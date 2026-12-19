@@ -23,7 +23,7 @@ unchanged.
 import "text" as { toUpper }     // import names; "fmt" as format renames; "math" as * imports all
 
 // Declarations: val can't be assigned, var can; declaring a name again shadows it
-fn sum(xs List<int>) int {
+fn sum(xs: List<int>) int {
 	var total = 0
 	for x in xs {                // for x in xs: the elements; for i, x in xs: with the index
 		total += x
@@ -34,20 +34,20 @@ fn sum(xs List<int>) int {
 
 // Types are declared keyword first; their functions go in an impl block
 pub struct Counter {
-	n int
-	pub name string
+	n: int
+	pub name: string
 }
 
 impl Counter {
-	pub fn new(name string) Self { return Self(n: 0, name: name) }  // static: Counter.new("a")
+	pub fn new(name: string) Self { return Self(n: 0, name: name) }  // static: Counter.new("a")
 	pub fn get(self) int { return self.n }      // self is a copy
 	pub fn inc(&self) { self.n++ }              // &self: self is a *Counter
 }
 
 // Enums (sum types) and pattern matching
 pub enum Shape {
-	Circle(r float)
-	Rect(w, h float)
+	Circle(r: float)
+	Rect(w: float, h: float)
 	Empty
 }
 
@@ -84,7 +84,7 @@ plus(a: 1, b: 2)
 plus(:a, :b)                      // a: a, b: b
 
 // Option, Result and ? (from the prelude, gloss/core)
-fn parsePort(s string) Result<int, error> {
+fn parsePort(s: string) Result<int, error> {
 	val p = text.toInt(s)?        // ? returns the error, or gives the value
 	if p <= 0 {
 		return Err(errors.new("port must be positive"))
@@ -102,7 +102,7 @@ for val Some(e) = cur {
 }
 
 // Unions with narrowing
-fn show(x int | string | nil) string {
+fn show(x: int | string | nil) string {
 	if x is string {
 		return x                  // x is a string here
 	}
@@ -110,7 +110,7 @@ fn show(x int | string | nil) string {
 }
 
 // Tuples
-fn divmod(a, b int) (int, int) { return a / b, a % b }
+fn divmod(a: int, b: int) (int, int) { return a / b, a % b }
 val t = divmod(7, 2)              // t: (int, int)
 val q, r = t
 
@@ -141,7 +141,7 @@ val f = float32(n)
 val bits = transmute(uint32) f
 
 // Implicit context: scoped to the function and its callees
-fn handle(r Request) {
+fn handle(r: Request) {
 	context.values = context.withValue(UserKey(), r.user)
 	sync.withTimeout(time.Second, () => fetch(r)) // fetch sees the user and the deadline
 }
@@ -152,20 +152,21 @@ val c = &Counter()
 c.inc()                                  // a val can't be assigned; it can change in place
 
 // Unfinished code
-fn validate(o Order) Result<Order, error> { todo "check stock levels" }
+fn validate(o: Order) Result<Order, error> { todo "check stock levels" }
 ```
 
 | Feature | Notes |
 |---|---|
-| Arrow functions | `x => e`, `(a, b int) => { ... }`; parameter types from the expected function type; result types from the body |
+| Arrow functions | `x => e`, `(a: int, b: int) => { ... }`; parameter types from the expected function type; result types from the body |
 | Type declarations | keyword first: `struct T { ... }`, `enum T { ... }`, `interface T { ... }`, generic as `struct Box<T any> { ... }`; other defined types and aliases keep `type` (`type Celsius float`, `type ID = int \| string`). Local types too (`struct Seg { ... }` in a function), without methods. `type T struct {...}` is an error |
-| Methods | declared in `impl T { ... }` blocks after the type, in any file of its package: `fn m(self)` has the receiver `self`, a copy of the value (immutable, like a parameter); `fn m(&self)` has `self` as a pointer (`*T`), so it can change the value. A function of the block without `self` is static, called by the type's name: `impl User { pub fn new(name string) Self { ... } }`, `User.new("ann")`; a generic type's are called `Stack.of(x)` (arguments inferred) or `Stack<int>.new()`, and `User.new` is a function value. `Self` is the block's type. `impl<T> Box<T> { ... }` names the type's parameters. A result of type `self` has the receiver's type (`*T` with `&self`), so `fn set(&self, v int) self { ...; return self }` chains: `x.set(1).set(2)`. An `&self` method with a result can be called on a value that isn't a variable, `new().set(1).set(2)`: it changes a copy, kept through the result; one without a result is an error there, since its change would be lost. `impl I for T { ... }` also declares that T implements the interface I: only T's own package can write it, and T must then implement I, or it is an error at the declaration. An `impl` of any other type declares extension methods: of another package's type (`impl string { pub fn shout(self) string { ... } }`), of one instantiation (`impl Door<Closed> { pub fn open(self) Door<Open> { ... } }`, for typestate), or of the types that fit (`impl<T Number> List<T> { pub fn total(self) T { ... } }`); they have no static functions. `x.m()` calls one when x's type has no field or method `m` of its own (own methods win; an extension method that one hides gets a warning) and the extension's type matches x's. A file sees the extension methods of its package and of the packages it imports, not of the packages those import; two that match are an error at the call. Extension methods are only called (`x.m` without a call is an error), and don't make a type implement interfaces. The older forms still compile until the toolchain's own code moves to `impl`: methods in a type's braces with an implicit `self` (`fn m()`, `mut fn m()`), `extend T { ... }` and `extend T: I, J { ... }` (`glosstool impl` rewrites them). Methods with Go's receiver syntax, `fn (r T) m()`, are an error (`glosstool v1` rewrites them) |
+| Methods | declared in `impl T { ... }` blocks after the type, in any file of its package: `fn m(self)` has the receiver `self`, a copy of the value (immutable, like a parameter); `fn m(&self)` has `self` as a pointer (`*T`), so it can change the value. A function of the block without `self` is static, called by the type's name: `impl User { pub fn new(name: string) Self { ... } }`, `User.new("ann")`; a generic type's are called `Stack.of(x)` (arguments inferred) or `Stack<int>.new()`, and `User.new` is a function value. `Self` is the block's type. `impl<T> Box<T> { ... }` names the type's parameters. A result of type `self` has the receiver's type (`*T` with `&self`), so `fn set(&self, v: int) self { ...; return self }` chains: `x.set(1).set(2)`. An `&self` method with a result can be called on a value that isn't a variable, `new().set(1).set(2)`: it changes a copy, kept through the result; one without a result is an error there, since its change would be lost. `impl I for T { ... }` also declares that T implements the interface I: only T's own package can write it, and T must then implement I, or it is an error at the declaration. An `impl` of any other type declares extension methods: of another package's type (`impl string { pub fn shout(self) string { ... } }`), of one instantiation (`impl Door<Closed> { pub fn open(self) Door<Open> { ... } }`, for typestate), or of the types that fit (`impl<T Number> List<T> { pub fn total(self) T { ... } }`); they have no static functions. `x.m()` calls one when x's type has no field or method `m` of its own (own methods win; an extension method that one hides gets a warning) and the extension's type matches x's. A file sees the extension methods of its package and of the packages it imports, not of the packages those import; two that match are an error at the call. Extension methods are only called (`x.m` without a call is an error), and don't make a type implement interfaces. The older forms still compile until the toolchain's own code moves to `impl`: methods in a type's braces with an implicit `self` (`fn m()`, `mut fn m()`), `extend T { ... }` and `extend T: I, J { ... }` (`glosstool impl` rewrites them). Methods with Go's receiver syntax, `fn (r T) m()`, are an error (`glosstool v1` rewrites them) |
 | Interfaces | `interface I { fn m(self) int }`: a type implements an interface by having its methods, without declaring it (structurally), as in Go; `fn m(&self)` is a method of `*T`. A method that implements a `pub` method of an interface must be `pub`. A method of a declared interface may have a body, its default: `fn describe(self) string { return self.name() }`, where `self` has the type `Self` of the implementing type and can call the interface's methods. A type that declares it implements the interface, `impl I for T { ... }`, gets each default method it doesn't declare itself (a method of `*T` when T's methods of the interface include an `&self` one); a type that implements it structurally gets none and must have every method. An interface type written in place (`interface { ... }`) has no defaults |
 | Generics | type parameters and arguments are written in angle brackets: `fn keys<K comparable, V any>(m Map<K, V>) List<K>`, `struct Pair<K, V any> { ... }`, `List<List<int>>`. In an expression, `name<` starts type arguments when what follows up to the matching `>` is a list of types and the `>` is followed by a token that can follow an operand (`(`, `.`, `)`, `,`, `{`, `=>`, `|>`, ...), so `List<int>()`, `sync.spawn<int>(f)` and `xs \|> List<string>` are instantiations and `a < b && c > d` is a comparison (like C#'s rule; `f(a < b, c > (d))` reads as a call with type arguments). Square brackets are for indexing and slicing only |
 | Imports | `import "fmt" as format` renames a package; `import "text" as { toUpper, repeat }` declares the named members in the file (written lowerCamel, as they are called) without declaring the package; `import "math" as *` declares everything the package exports. Go's `import f "fmt"` and `import . "fmt"` are errors |
-| Functions | declared with `fn`; `pub` marks what other packages can use (`pub fn`, `pub struct`, `pub enum`, `pub interface`, `pub type`, `pub var`, `pub const`, methods), and capitalization doesn't decide visibility: functions, methods and local variables are lowerCamelCase, and a `pub` function's Go name is capitalized (`pub fn words` is Go's `Words`, so a `pub fn string()` method satisfies `fmt.Stringer`). A `pub` function may share its name, but for case, with a type of its package: `pub fn lexer` beside `struct Lexer` is Go's `Lexer_`. Types, constants and package variables start with a capital letter: `time.Saturday`, `math.Pi`, `utf8.RuneError` (a `pub const` or `pub var` named otherwise is an error). A name is written as it is declared: `math.pi` or `fmt.Println` is an error that says to write `math.Pi` or `fmt.println`; a leading initialism is lower case (`utf8.validString`). A struct field marked `pub` (`pub name string`) is visible to other packages (and to Go's reflection, as in `encoding/json`); other fields are private to the package. The methods of a `pub` interface are pub (so `pub` methods and Go's implement it), and a method of another interface can be marked `pub` (`pub flush() error`). A private field and a `pub` method may share a name (`next`): `x.next()` calls the method, and `(x.next)()` a function the field holds. Keywords can follow `.` (`xs.map`, `errors.is`) |
+| Typed names | a name's type follows a colon: parameters `fn say(word: string) string`, variadic `xs: ...int`, named results `(n: int, err: error)`, struct fields `pub name: string = "x"`, enum payloads `Circle(r: f64)`, `val x: int = 1`, `var buf: List<byte>`, `const Limit: int = 10`; each name has its own type (`a: int, b: int`, not `a, b int`). A function's result type follows its `)` without a colon or arrow. Struct fields written this way aren't aligned by `gloss fmt`. The older `name Type` and Go's grouped `a, b int` still compile until the toolchain's own code moves (`glosstool colons` rewrites them) |
+| Functions | declared with `fn`; `pub` marks what other packages can use (`pub fn`, `pub struct`, `pub enum`, `pub interface`, `pub type`, `pub var`, `pub const`, methods), and capitalization doesn't decide visibility: functions, methods and local variables are lowerCamelCase, and a `pub` function's Go name is capitalized (`pub fn words` is Go's `Words`, so a `pub fn string()` method satisfies `fmt.Stringer`). A `pub` function may share its name, but for case, with a type of its package: `pub fn lexer` beside `struct Lexer` is Go's `Lexer_`. Types, constants and package variables start with a capital letter: `time.Saturday`, `math.Pi`, `utf8.RuneError` (a `pub const` or `pub var` named otherwise is an error). A name is written as it is declared: `math.pi` or `fmt.Println` is an error that says to write `math.Pi` or `fmt.println`; a leading initialism is lower case (`utf8.validString`). A struct field marked `pub` (`pub name: string`) is visible to other packages (and to Go's reflection, as in `encoding/json`); other fields are private to the package. The methods of a `pub` interface are pub (so `pub` methods and Go's implement it), and a method of another interface can be marked `pub` (`pub flush() error`). A private field and a `pub` method may share a name (`next`): `x.next()` calls the method, and `(x.next)()` a function the field holds. Keywords can follow `.` (`xs.map`, `errors.is`) |
 | Labeled arguments | `f(a: 1, b: 2)` in any order, `f(:a)` for `f(a: a)`; a call is all positional or all labeled |
-| Default values | `fn dial(host string, port int = 80, tls bool = false)`: trailing parameters of a declared function or method can have constant default values; a call leaves them out from the end, or labels the others (`dial(host: "x", tls: true)`). A function value's type has no defaults. Each default is a hidden package constant (`GlossDefault_dial_port`), so callers in other packages see it |
+| Default values | `fn dial(host: string, port: int = 80, tls: bool = false)`: trailing parameters of a declared function or method can have constant default values; a call leaves them out from the end, or labels the others (`dial(host: "x", tls: true)`). A function value's type has no defaults. Each default is a hidden package constant (`GlossDefault_dial_port`), so callers in other packages see it |
 | Constructors | `T(f: v, ...)` or positionally `T(a, b)` constructs a struct value (all fields, in order); `T()` is the zero value; an object literal `{f: v, ...}` or `{a, b}` takes its type from the context (assignment, argument, `append` element, return, field, element, comparison operand). Converting between struct types is `T(x)` |
 | Spread | `T(...src, f: v)` copies same-named fields; later elements win. A field whose source has the wrong type is an error only if its value is used: not when a later element sets it, nor when its type has size zero (a marker type: `Server<Connected>(...s)`) |
 | Lists, arrays and maps | the collection types are named generics: `List<T>` (Go's slice), `Array<T, N>` (Go's array; `N` is a constant expression, and `Array<T, _>` takes the length from the literal) and `Map<K, V>` (Go's map). Literals: `[a, b, c]` and `{k: v, ...}` (`{}` is empty); with no expected type, a literal is a list or map whose element type is the first typed element's (`[Shape.Circle(r: 1), Empty]`) or the default type of the constants (`[1, 2.5]` is `List<float>`); `[]` and `{}` need an expected type, and arrays take list literals too. Every list and map has the chainable methods (`map`, `filter`, `reduce`, `find`, `groupBy`, ..., `keys`, `values`, `entries`, `get`), declared in the prelude; indexing, `len`, `append` and `for ... in` work as for Go's slices and maps. `[]T`, `[N]T`, `[...]T` and `map<K, V>`, and the wrapping conversions `List(xs)` and `Map(m)`, are errors that name the new form (`glosstool collections` rewrites them) |
@@ -177,11 +178,11 @@ fn validate(o Order) Result<Order, error> { todo "check stock levels" }
 | Tuples | `(a, b)`, `t.0`, destructuring, `f(...t)`; multi-valued calls are tuples where a value is expected; `f(...xs)` and `append(xs, ...ys)` also spread lists, like Go's `xs...`; there is no empty tuple `()` |
 | Sized numbers | written as in Odin: `i8` `i16` `i32` `i64`, `u8` `u16` `u32` `u64`, `f32` `f64` (Go's `int32`, `uint8`, `float64`, ...); `int`, `uint`, `uintptr`, `byte` (`u8`), `rune` (`i32`) and `complex64`/`complex128` keep their names. There is no `char`: a string's bytes are `u8`, its code points `rune`. An integer type's limits are its constants `Min` and `Max` (`i8.Max`, `u64.Max`), a float type's `Max` and `SmallestNonzero` (`f64.Max`), each of the type (math has no `MaxInt8`). Messages and `%T` use the short names; `reflect`'s kinds are `reflect.i32` and so on. Predeclared in Gloss code only |
 | `void` | the unit type, Go's `struct{}` (and printed `void`); its value is `void()`, and a variant whose payload is `void` is constructed and matched without arguments: `Result<void, error>`, `Ok()` and the pattern `Ok()`. A predeclared name in Gloss code only |
-| Enums | `enum T { ... }`: unit `V`, tuple `V(T, U)` and struct `V(f T, g U)` variants, constructed `V(a, b)` or `V(f: a, g: b)`; generic enums; methods in an `impl` block; `T.V`, or `V` alone where the type is expected (including arguments and `==` operands; `.V` also works); an enum can hold itself (`Add(Expr, Expr)`, `Node(Tree<T>, T, Tree<T>)`, also through structs, tuples, arrays and `?Expr`): such a variant's payload is stored apart, behind a pointer the compiler allocates and copies share (payloads can't be changed in place), and compares, hashes, clones and prints by value; the first variant can't hold one, since it is the zero value; the zero value is the first variant (`None` for `Option`) |
-| Pointers | Go's `*T`, `&x` (of any variable, field or element), `*p` and `&self` methods; `&T(...)` makes a new value (there is no `new`). A pointer is never nil in Gloss code: `nil` is not a pointer, an absent one is `?*T` (`Option<*T>`, stored as the bare pointer with nil for `None`), and a type holding a pointer has no zero value, so `var x T` needs a value, a constructor must give pointer fields, `make(List<*T>, n)` must be empty (`make(List<*T>, 0, n)`), and a map of pointers is read with `m.get(k)`. The standard library (`gloss/...`) and the base layer (the runtime layer, and the toolchain's copy of the library Go had, translated with Go's rules: `runtime`, `cmd/glossc/internal/golang/os`, ...) are exempt: ported from Go, they still use nil pointers, so a pointer it returns may be nil, and its types keep Go's zero values. `&` of a value that isn't a variable boxes a copy (`&f(x)`, `&0`, `&int(0)`). There is no `Ref` |
+| Enums | `enum T { ... }`: unit `V`, tuple `V(T, U)` and struct `V(f: T, g: U)` variants, constructed `V(a, b)` or `V(f: a, g: b)`; generic enums; methods in an `impl` block; `T.V`, or `V` alone where the type is expected (including arguments and `==` operands; `.V` also works); an enum can hold itself (`Add(Expr, Expr)`, `Node(Tree<T>, T, Tree<T>)`, also through structs, tuples, arrays and `?Expr`): such a variant's payload is stored apart, behind a pointer the compiler allocates and copies share (payloads can't be changed in place), and compares, hashes, clones and prints by value; the first variant can't hold one, since it is the zero value; the zero value is the first variant (`None` for `Option`) |
+| Pointers | Go's `*T`, `&x` (of any variable, field or element), `*p` and `&self` methods; `&T(...)` makes a new value (there is no `new`). A pointer is never nil in Gloss code: `nil` is not a pointer, an absent one is `?*T` (`Option<*T>`, stored as the bare pointer with nil for `None`), and a type holding a pointer has no zero value, so `var x: T` needs a value, a constructor must give pointer fields, `make(List<*T>, n)` must be empty (`make(List<*T>, 0, n)`), and a map of pointers is read with `m.get(k)`. The standard library (`gloss/...`) and the base layer (the runtime layer, and the toolchain's copy of the library Go had, translated with Go's rules: `runtime`, `cmd/glossc/internal/golang/os`, ...) are exempt: ported from Go, they still use nil pointers, so a pointer it returns may be nil, and its types keep Go's zero values. `&` of a value that isn't a variable boxes a copy (`&f(x)`, `&0`, `&int(0)`). There is no `Ref` |
 | Directives | compiler directives are written `//gloss:name`, such as `//gloss:noinline` and `//gloss:linkname local pkg.name`; the base layer's `//go:name` spelling means the same |
 | Immutable parameters | parameters and `self` can't be assigned or changed in place (`p.x = 1`, `n++`); local variables can. What a parameter points to can change: the value of a `*T`, and the elements of lists and maps, so an `&self` method changes the value through `self`. An `&self` method can be called on a local variable (it takes its address) |
-| Declarations | `val x = v` declares a name that can't be assigned (`x = 1`, `x++` are errors; its fields, elements and `&self` methods can still change it), `var x = v` one that can; `val a, b = f()`, `val x T = v`, `var x T`. Each declares all its names: a name already declared in the block is shadowed for the rest of it, possibly with another type (`val srv = connect(srv)`), so there is no "no new variables" error. A `val` whose values are all constant is a constant (`val n = 4; var buf [n]byte`). An unused `val` or `var` is an error. They work in statement headers (`if val x = f(); x > 0`, `for var i = 0; i < n; i++`, `switch val x = v; x`). Go's `x := v` is an error (`glosstool valvar` rewrites it) |
+| Declarations | `val x = v` declares a name that can't be assigned (`x = 1`, `x++` are errors; its fields, elements and `&self` methods can still change it), `var x = v` one that can; `val a, b = f()`, `val x: T = v`, `var x: T`. Each declares all its names: a name already declared in the block is shadowed for the rest of it, possibly with another type (`val srv = connect(srv)`), so there is no "no new variables" error. A `val` whose values are all constant is a constant (`val n = 4; var buf [n]byte`). An unused `val` or `var` is an error. They work in statement headers (`if val x = f(); x > 0`, `for var i = 0; i < n; i++`, `switch val x = v; x`). Go's `x := v` is an error (`glosstool valvar` rewrites it) |
 | Range loops | `for x in xs` gives the elements of a list, array or string (its runes), and the keys of a map; `for i, x in xs` and `for k, v in m` give both; `for i in n` counts from 0 to n-1, and `for v in ch` receives until the channel is closed. Iterators (`Seq<T>`, generators) work the same way. Go's `for k, v := range x` is an error |
 | Patterns in `if` and `for` | `if val pattern = x { ... } else ...`: the block runs if the enum, tuple, union or list value `x` matches the pattern, with its bindings in scope; need not be exhaustive (`if val Some(u) = users.get(id)`, `if val .Rect(w, h) = s`, `if val (a, 0) = t`). `for val pattern = x { ... }` loops while `x` matches |
 | Constants | `const`, at package level, as in Go without `iota`; in a function, a `val` of constant values is a constant (`const` there is an error) |
@@ -199,7 +200,7 @@ fn validate(o Order) Result<Order, error> { todo "check stock levels" }
 | Template literals | `` `hello ${name}, ${n + 1}` ``: backtick strings interpolate `${expr}` (strings as they are, other values as `fmt.sprint` formats them, enums and tuples included); `\${` is a literal `${`; without `${` they are Go raw strings |
 | Multiline strings | a `"..."` string may span lines: each line break is a `\n` in its value (a `\r\n` too); escapes work as usual |
 | Elements | written as in JSX: `<Div class="x" onClick={f}>text {x}</Div>`, `<Br/>`, fragments `<>...</>`. A tag is a struct type or a function in scope (`<html.Div>`, `<greeting>`). For a type, the element constructs it, each attribute setting the field of its name by the field's type: a reactive property (an enum with variants `Static(T)` and `Reactive(fn() T)`, gloss/ui's `Prop`) gets `.Static("text")` or `.Reactive(() => x)`, an `Option` field `Some(x)`, other fields `x`; a bare attribute is `true`; an unknown or dashed name (`data-id`) goes to the `attrs` map; children go to `children` (a list of `Node<I>`), text between tags (trimmed as in JSX) as that package's `text`, and `{x}` as its `child` (nodes, lists of nodes, or text). A function tag is a lazy component: `<F a={x}>c</F>` is `component(() => F(a: x, children: [c]))`. See [doc/gloss/ui.md](doc/gloss/ui.md) |
-| Keywords as names | a struct field, a label and an object-literal key may be a keyword: `struct Input { type string; for string }`, `Input(type: "text")`, `x.type` |
+| Keywords as names | a struct field, a label and an object-literal key may be a keyword: `struct Input { type: string; for: string }`, `Input(type: "text")`, `x.type` |
 | `echo` | `echo x` (or `echo(x)`) prints `file:line` and `x` in Gloss syntax (`inspect(x)`) to standard error and evaluates to `x`; the compiler warns about each one |
 | `todo` | `todo` and `todo "message"` (the message is the rest of the expression: `todo "area of " + name`): an expression of any (expected) type, or a statement ending a function, that panics if evaluated; the compiler warns about each one. `todo("message")` is an error |
 | `inspect` | `inspect(v)` returns `v` in Gloss syntax: `Point(X: 1)`, `[1, 2]`, `{"a": 1}`, `Shape.Rect(w: 2, h: 3)`, `Some(3)` |
@@ -354,6 +355,10 @@ earlier syntax: `glosstool v1` then brings it up to date).
   or `&self` for a `mut fn`), and rewrites `extend T` to `impl T` and
   `extend T: I` to `impl I for T`, in `.gl` files and the ```` ```gloss ````
   blocks of `.md` files.
+- `glosstool colons [-w] [paths...]` rewrites typed names to `name: Type`
+  (parameters, results, payloads, fields, `val`/`var`/`const`), writing
+  out groups: `(a, b int)` is `(a: int, b: int)`, and a field or
+  declaration of several names becomes one per name.
 - `go tool glosstool valvar [-n] packages...` rewrites `:=`, range loops,
   `if P := v` and local constants to `val`, `var`, `for ... in` and
   `if val P = v`, using the code's types: a name becomes `var` where it is

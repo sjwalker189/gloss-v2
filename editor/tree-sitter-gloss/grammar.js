@@ -329,7 +329,15 @@ module.exports = grammar(Go, {
     // var x T: the names may be new and make (which Go's grammar keeps
     // for calls) and send and recv (channel directions)
     var_spec: ($) =>
-      seq(
+      choice(
+        // val x: int = 1, var buf: List<byte>
+        seq(
+          field("name", choice($.identifier, alias(choice("new", "make", "send", "recv"), $.identifier))),
+          ":",
+          field("type", $._type),
+          optional(seq("=", field("value", $.expression_list))),
+        ),
+        seq(
         commaSep1(
           field(
             "name",
@@ -341,8 +349,16 @@ module.exports = grammar(Go, {
           seq("=", field("value", $.expression_list)),
         ),
       ),
+      ),
 
-    // var x T, var x T = v; val x T = v in a function
+    // const Limit: int = 10
+    const_spec: ($, original) =>
+      choice(
+        original,
+        seq(field("name", $.identifier), ":", field("type", $._type), "=", field("value", $.expression_list)),
+      ),
+
+    // var x: T, var x: T = v; val x: T = v in a function
     var_declaration: ($) =>
       seq(
         optional("pub"),
@@ -350,7 +366,19 @@ module.exports = grammar(Go, {
         choice($.var_spec, $.var_spec_list),
       ),
     // pub name T: a struct field visible to other packages
-    field_declaration: ($, original) => seq(optional("pub"), original),
+    // name: Type, pub name: Type = v
+    field_declaration: ($, original) =>
+      choice(
+        seq(optional("pub"), original),
+        seq(
+          optional("pub"),
+          field("name", $._field_identifier),
+          ":",
+          field("type", $._type),
+          field("tag", optional($._string_literal)),
+          optional(seq("=", field("default", $._expression))),
+        ),
+      ),
 
     // fn area = { areaCircle, areaRect }
     overload_declaration: ($) =>
@@ -628,16 +656,28 @@ module.exports = grammar(Go, {
 
     // fn f(recv Ref[T]): `send` and `recv` are names except before `chan`
     parameter_declaration: ($) =>
-      seq(
-        optional(
-          commaSep1(
-            field("name", choice($.identifier, alias(choice("send", "recv"), $.identifier))),
-          ),
+      choice(
+        // fn dial(host: string, port: int = 80)
+        seq(
+          field("name", choice($.identifier, alias(choice("send", "recv"), $.identifier))),
+          ":",
+          field("type", $._type),
+          optional(seq("=", field("default", $._expression))),
         ),
-        field("type", $._type),
-        // fn dial(host string, port int = 80)
-        optional(seq("=", field("default", $._expression))),
+        seq(
+          optional(
+            commaSep1(
+              field("name", choice($.identifier, alias(choice("send", "recv"), $.identifier))),
+            ),
+          ),
+          field("type", $._type),
+          optional(seq("=", field("default", $._expression))),
+        ),
       ),
+
+    // xs: ...int, or the older xs ...int
+    variadic_parameter_declaration: ($, original) =>
+      choice(original, seq(field("name", $.identifier), ":", "...", field("type", $._type))),
 
     // interface { pub read(p []byte) Result[int, error] }
     // describe() string { ... }: a default method, with a body

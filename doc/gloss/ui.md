@@ -753,7 +753,7 @@ fn main() {
   (`GLOSS_GUI_UPDATE=1` writes them):
 
   ```gloss
-  pub fn testCounter(t *testing.T) {
+  pub fn testCounter(t: *testing.T) {
   	val a = mount(app, 420, 300)
   	a.settle()
   	a.clickText("Click me")

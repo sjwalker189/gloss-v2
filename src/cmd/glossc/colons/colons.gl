@@ -1,0 +1,373 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package colons rewrites Gloss code's typed names to name: Type
+// (glosstool colons):
+//
+//	glosstool colons [-w] [paths...]
+//
+// Parameters, named results, enum payloads, struct fields and val, var
+// and const declarations written name Type become name: Type. A group
+// that shares a type is written out: (a, b int) is (a: int, b: int), a
+// field a, b int is a field per name, and var a, b int a declaration per
+// name. A path is a .gl file, a .md file (its ```gloss blocks) or a
+// directory (every .gl and .md file under it). Without -w it lists the
+// files that would change.
+package colons
+
+import (
+	"../cst"
+	"../syntax"
+	"fmt"
+	"fs"
+	"internal/strings"
+)
+
+// An Edit replaces del bytes at an offset of a file with text.
+struct Edit {
+	off  u32
+	del  u32
+	text string
+}
+
+// run is glosstool colons' main.
+pub fn run(args List<string>) int {
+	var write = false
+	var paths List<string>
+	for a in args {
+		if a == "-w" {
+			write = true
+		} else if strings.hasPrefix(a, "-") {
+			fmt.eprintln("usage: glosstool colons [-w] [paths...]")
+			return 2
+		} else {
+			paths.push(a)
+		}
+	}
+	if len(paths) == 0 {
+		paths = ["."]
+	}
+	var files List<string>
+	for p in paths {
+		if fs.isDir(p) {
+			match fs.walk(p).collect() {
+				Ok(entries) => for e in entries {
+					if e.kind == fs.Kind.RegularFile && (strings.hasSuffix(e.path, ".gl") || strings.hasSuffix(e.path, ".md")) && !strings.contains(e.path, "/testdata/") {
+						files.push(e.path)
+					}
+				},
+				Err(e) => {
+					fmt.eprintln(e.error())
+					return 1
+				},
+			}
+		} else {
+			files.push(p)
+		}
+	}
+	var changed = 0
+	for path in files {
+		val read = fs.readText(path)
+		if val Err(e) = read {
+			fmt.eprintln(e.error())
+			return 1
+		}
+		val src = read.unwrap("")
+		val out = switch {
+			case strings.hasSuffix(path, ".md"): rewriteMarkdown(src)
+			default: rewrite(src)
+		}
+		if out == src {
+			continue
+		}
+		changed++
+		if write {
+			if val Err(e) = fs.write(path, out) {
+				fmt.eprintln(e.error())
+				return 1
+			}
+		} else {
+			fmt.println(path)
+		}
+	}
+	if write {
+		fmt.eprintf("glosstool colons: %d files rewritten\n", changed)
+	}
+	return 0
+}
+
+// rewriteMarkdown rewrites the ```gloss blocks of a Markdown file.
+fn rewriteMarkdown(src string) string {
+	var b strings.Builder
+	var rest = src
+	for {
+		val open = strings.index(rest, "```gloss\n").unwrap(-1)
+		if open < 0 {
+			break
+		}
+		val bodyStart = open + len("```gloss\n")
+		val close = strings.index(rest[bodyStart:], "```").unwrap(-1)
+		if close < 0 {
+			break
+		}
+		b.writeString(rest[:bodyStart])
+		b.writeString(rewrite(rest[bodyStart:bodyStart + close]))
+		rest = rest[bodyStart + close:]
+	}
+	b.writeString(rest)
+	return b.string()
+}
+
+// rewrite returns the Gloss source src with its typed names written
+// name: Type.
+pub fn rewrite(src string) string {
+	val tree = cst.parse(src)
+	if len(tree.errors()) > 0 {
+		return src // (not Gloss this can read)
+	}
+	val r = &Rewriter(src: src)
+	r.visit(tree.root())
+	if len(r.edits) == 0 {
+		return src
+	}
+	return apply(src, r.edits)
+}
+
+// A Rewriter collects the edits of a file.
+struct Rewriter {
+	src   string
+	edits List<Edit>
+
+	mut fn visit(n cst.Node) {
+		match n.kind() {
+			Param => self.param(n),
+			FieldDecl => self.field(n),
+			VarDecl | ConstDecl => self.value(n),
+			_ => {},
+		}
+		for c in n.children() {
+			self.visit(c)
+		}
+	}
+
+	// param rewrites a parameter, a payload or a named result: name Type,
+	// name ...Type and, in a group, name.
+	mut fn param(n cst.Node) {
+		if n.hasToken(syntax.TokenKind.Colon) {
+			return
+		}
+		val name = nameToken(n)
+		if val None = name {
+			return
+		}
+		val nt = name.unwrap(cst.SyntaxToken())
+		if val Some(t) = typeNode(n) {
+			// name Type, name ...Type: the space between is ": ".
+			var next = firstStart(t)
+			if val Some(e) = n.token(syntax.TokenKind.Ellipsis) {
+				next = e.start()
+			}
+			self.edits.push(Edit(off: nt.end(), del: next - nt.end(), text: ": "))
+			return
+		}
+		// a in (a, b int): the type of the next parameter with one.
+		if val Some(p) = n.parent() {
+			var after = false
+			for s in p.childrenOf(cst.NodeKind.Param) {
+				if s.start() == n.start() {
+					after = true
+					continue
+				}
+				if !after {
+					continue
+				}
+				if val Some(t) = typeNode(s) {
+					if s.hasToken(syntax.TokenKind.Ellipsis) {
+						return
+					}
+					self.edits.push(Edit(off: nt.end(), del: 0, text: ": " + self.src[firstStart(t):lastEnd(t)]))
+					return
+				}
+			}
+		}
+	}
+
+	// field rewrites a struct field: [pub] a, b Type [tag] [= v] is a
+	// field per name.
+	mut fn field(n cst.Node) {
+		if n.hasToken(syntax.TokenKind.Colon) {
+			return
+		}
+		if val Some(p) = n.parent() {
+			if p.kind() != cst.NodeKind.StructDecl && p.kind() != cst.NodeKind.StructType {
+				return
+			}
+		}
+		self.split(n)
+	}
+
+	// value rewrites val, var and const declarations: name Type, and
+	// var a, b Type a declaration per name.
+	mut fn value(n cst.Node) {
+		if n.hasToken(syntax.TokenKind.Colon) {
+			return
+		}
+		self.split(n)
+	}
+
+	// split writes the names before n's type name: Type, one declaration
+	// per name.
+	mut fn split(n cst.Node) {
+		val ty = typeNode(n)
+		if val None = ty {
+			return
+		}
+		val t = ty.unwrap(n)
+		val ts = firstStart(t)
+		var names List<cst.SyntaxToken>
+		for tk in n.tokens() {
+			if tk.start() >= ts {
+				break
+			}
+			if cst.isNameLike(tk.kind()) && !isModifier(tk.kind()) && !(len(names) == 0 && isKeyword(n, tk)) {
+				names.push(tk)
+			}
+		}
+		if len(names) == 0 {
+			return // an embedded field
+		}
+		if len(names) == 1 {
+			val nt = names[0]
+			self.edits.push(Edit(off: nt.end(), del: ts - nt.end(), text: ": "))
+			return
+		}
+		// Values for several names can't be split here.
+		if n.hasToken(syntax.TokenKind.Assign) {
+			return
+		}
+		val start = firstStart(n)
+		val prefix = self.src[start:names[0].start()]
+		val rest = self.src[ts:lastEnd(n)]
+		val indent = self.indentAt(start)
+		var parts List<string>
+		for nt in names {
+			parts.push(prefix + nt.text() + ": " + rest)
+		}
+		self.edits.push(Edit(off: start, del: lastEnd(n) - start, text: strings.join(parts, "\n" + indent)))
+	}
+
+	// indentAt returns the white space starting the line at off.
+	fn indentAt(off u32) string {
+		var s = off
+		for s > 0 && self.src[s - 1] != '\n' {
+			s--
+		}
+		var e = s
+		for e < off && (self.src[e] == ' ' || self.src[e] == '\t') {
+			e++
+		}
+		return self.src[s:e]
+	}
+}
+
+// isKeyword reports whether tk is the keyword of the declaration n:
+// val, var or const.
+fn isKeyword(n cst.Node, tk cst.SyntaxToken) bool {
+	if n.kind() != cst.NodeKind.VarDecl && n.kind() != cst.NodeKind.ConstDecl {
+		return false
+	}
+	switch tk.kind() {
+	case Val, Var, Const: return true
+	default: return tk.kind() == syntax.TokenKind.Ident && tk.text() == "val"
+	}
+}
+
+fn isModifier(k syntax.TokenKind) bool {
+	switch k {
+	case Pub, Mut, Extern, Foreign: return true
+	default: return false
+	}
+}
+
+// nameToken returns a parameter's name, if it has one.
+fn nameToken(n cst.Node) ?cst.SyntaxToken {
+	var end = n.end()
+	if val Some(t) = typeNode(n) {
+		end = firstStart(t)
+	}
+	for tk in n.tokens() {
+		if tk.start() >= end {
+			break
+		}
+		if tk.kind() == syntax.TokenKind.Mut || tk.kind() == syntax.TokenKind.Ellipsis {
+			continue
+		}
+		if cst.isNameLike(tk.kind()) {
+			return Some(tk)
+		}
+	}
+	return None
+}
+
+// typeNode returns a declaration's type: its first child that is a type.
+fn typeNode(n cst.Node) ?cst.Node {
+	for c in n.children() {
+		if isTypeKind(c.kind()) {
+			return Some(c)
+		}
+	}
+	return None
+}
+
+fn isTypeKind(k cst.NodeKind) bool {
+	return match k {
+		NameType | PointerType | SliceType | FnType | TupleType | UnionType | OptionType | TildeType | ChanType | InterfaceType | StructType => true,
+		_ => false,
+	}
+}
+
+// firstStart and lastEnd are the offsets of a node's first and last
+// tokens, trivia aside.
+fn firstStart(n cst.Node) u32 {
+	for el in n.elements() {
+		match el {
+			ChildNode(c) => return firstStart(c),
+			ChildToken(t) => if !syntax.isTrivia(t.kind()) {
+				return t.start()
+			},
+		}
+	}
+	return n.start()
+}
+
+fn lastEnd(n cst.Node) u32 {
+	val els = n.elements()
+	for var i = len(els) - 1; i >= 0; i-- {
+		match els[i] {
+			ChildNode(c) => return lastEnd(c),
+			ChildToken(t) => if !syntax.isTrivia(t.kind()) {
+				return t.end()
+			},
+		}
+	}
+	return n.end()
+}
+
+// apply makes the edits, which don't overlap, to src.
+fn apply(src string, edits List<Edit>) string {
+	var sorted = edits
+	sorted.sortBy((a Edit, b Edit) => int(a.off) - int(b.off))
+	var b strings.Builder
+	var at u32 = 0
+	for e in sorted {
+		if e.off < at {
+			continue
+		}
+		b.writeString(src[at:e.off])
+		b.writeString(e.text)
+		at = e.off + e.del
+	}
+	b.writeString(src[at:])
+	return b.string()
+}
