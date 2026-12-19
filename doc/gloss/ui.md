@@ -731,7 +731,7 @@ fn app() Node {
 		<Text heading={1} size={28} weight={Weight.Bold}>Clicked {count.get()} times</Text>
 		<Button onPress={() => count.update(n => n + 1)} fill={linear(135, blue, violet)} color={white}
 			hover={Sheet(scale: Some(1.05))} transition={transition(0.15)}>Click me</Button>
-		<Switch checked={th.get().dark} onToggle={d => th.set(switch { case d: dark; default: light; })}>Dark</Switch>
+		<Switch checked={th.get().dark} onToggle={d => th.set(if d { dark } else { light })}>Dark</Switch>
 	</Box>;
 }
 

@@ -106,7 +106,7 @@ fn show(x: int | string | nil) string {
 	if x is string {
 		return x                  // x is a string here
 	}
-	return switch x { case int: text.fromInt(x); case nil: "none" }
+	return match x { int => text.fromInt(x), nil => "none" }
 }
 
 // Tuples
@@ -184,16 +184,16 @@ fn validate(o: Order) Result<Order, error> { todo "check stock levels" }
 | Pointers | Go's `*T`, `&x` (of any variable, field or element), `*p` and `&self` methods; `&T(...)` makes a new value (there is no `new`). A pointer is never nil in Gloss code: `nil` is not a pointer, an absent one is `?*T` (`Option<*T>`, stored as the bare pointer with nil for `None`), and a type holding a pointer has no zero value, so `var x: T` needs a value, a constructor must give pointer fields, `make(List<*T>, n)` must be empty (`make(List<*T>, 0, n)`), and a map of pointers is read with `m.get(k)`. The standard library (`gloss/...`) and the base layer (the runtime layer, and the toolchain's copy of the library Go had, translated with Go's rules: `runtime`, `cmd/glossc/internal/golang/os`, ...) are exempt: ported from Go, they still use nil pointers, so a pointer it returns may be nil, and its types keep Go's zero values. `&` of a value that isn't a variable boxes a copy (`&f(x)`, `&0`, `&int(0)`). There is no `Ref` |
 | Directives | compiler directives are written `//gloss:name`, such as `//gloss:noinline` and `//gloss:linkname local pkg.name`; the base layer's `//go:name` spelling means the same |
 | Immutable parameters | parameters and `self` can't be assigned or changed in place (`p.x = 1`, `n++`); local variables can. What a parameter points to can change: the value of a `*T`, and the elements of lists and maps, so an `&self` method changes the value through `self`. An `&self` method can be called on a local variable (it takes its address) |
-| Declarations | `val x = v` declares a name that can't be assigned (`x = 1`, `x++` are errors; its fields, elements and `&self` methods can still change it), `var x = v` one that can; `val a, b = f()`, `val x: T = v`, `var x: T`. Each declares all its names: a name already declared in the block is shadowed for the rest of it, possibly with another type (`val srv = connect(srv)`), so there is no "no new variables" error. A `val` whose values are all constant is a constant (`val n = 4; var buf [n]byte`). An unused `val` or `var` is an error. They work in statement headers (`if val x = f(); x > 0`, `for var i = 0; i < n; i++`, `switch val x = v; x`). Go's `x := v` is an error (`glosstool valvar` rewrites it) |
+| Declarations | `val x = v` declares a name that can't be assigned (`x = 1`, `x++` are errors; its fields, elements and `&self` methods can still change it), `var x = v` one that can; `val a, b = f()`, `val x: T = v`, `var x: T`. Each declares all its names: a name already declared in the block is shadowed for the rest of it, possibly with another type (`val srv = connect(srv)`), so there is no "no new variables" error. A `val` whose values are all constant is a constant (`val n = 4; var buf [n]byte`). An unused `val` or `var` is an error. They work in statement headers (`if val x = f(); x > 0`, `for var i = 0; i < n; i++`). Go's `x := v` is an error (`glosstool valvar` rewrites it) |
 | Range loops | `for x in xs` gives the elements of a list, array or string (its runes), and the keys of a map; `for i, x in xs` and `for k, v in m` give both; `for i in n` counts from 0 to n-1, and `for v in ch` receives until the channel is closed. Iterators (`Seq<T>`, generators) work the same way. Go's `for k, v := range x` is an error |
 | Patterns in `if` and `for` | `if val pattern = x { ... } else ...`: the block runs if the enum, tuple, union or list value `x` matches the pattern, with its bindings in scope; need not be exhaustive (`if val Some(u) = users.get(id)`, `if val .Rect(w, h) = s`, `if val (a, 0) = t`). `for val pattern = x { ... }` loops while `x` matches |
 | Constants | `const`, at package level, as in Go without `iota`; in a function, a `val` of constant values is a constant (`const` there is an error) |
 | `float` | the predeclared `float` is `float64` |
-| Type match | `switch typeof(x) { case T: ... }` or `match typeof(x) { T => ... }` matches the type of an interface value (replacing Go's `x.(type)`, which Gloss rejects; `glosstool typeof` rewrites it), a union, or a type parameter's value; in each case `x` (a variable or a field path like `s.state`) has the case's type. On a type parameter limited to a list of types the cases must cover it, statically: no interface or dispatch is involved in the Odin compiler. Works as a switch expression |
+| Type match | `match typeof(x) { T => ..., A \| B => ..., _ => ... }` matches the type of an interface value (replacing Go's `x.(type)`, which Gloss rejects), a union, or a type parameter's value; in an arm naming one type, `x` (a variable or a field path like `s.state`) has that type. Each arm must be one of `x`'s types; on a union or a type parameter limited to a list of types the arms must cover them, otherwise there must be a `_` arm. On a type parameter this is static: no interface or dispatch is involved in the Odin compiler. Works as a value |
 | Union constraints | a union type used as a constraint is the set of its members: `type State = Pending \| Connected`; `type Server<T State> struct { state T }` |
-| Match | `match x { p => v, p if guard => v, a \| b => v, _ => v }` takes enums, tuples, unions and lists apart by patterns; `V(a, b)` binds payloads in order, `V(f: p)` by field name, bare `V` matches any payload; `[]`, `[x, y]` match lists (any `List` type) of that length, and one `...rest` (or bare `...`) matches the elements in between: `[first, ...rest]`, `[...init, last]`, `[a, ..., z]`; nested patterns, guards, exhaustiveness checking. An expression; as a statement an arm is a statement or a block (`Quit => return`, `Move(x, y) => { ... }`), and a statement arm ends at its `,` (in a file of line breaks, at the newline or a comma ending the line). `default =>` is an error: the catch-all is `_ =>`. `match (a, b)` matches a tuple (`match(a, b)` is a call), and `match` is still an ordinary name elsewhere. A match without `_` must be exhaustive, so one whose arms all return ends a function like a `return`. A `switch` with patterns works the same way |
+| Match | `match x { p => v, p if guard => v, a \| b => v, _ => v }` takes enums, tuples, unions and lists apart by patterns; `V(a, b)` binds payloads in order, `V(f: p)` by field name, bare `V` matches any payload; `[]`, `[x, y]` match lists (any `List` type) of that length, and one `...rest` (or bare `...`) matches the elements in between: `[first, ...rest]`, `[...init, last]`, `[a, ..., z]`; nested patterns, guards, exhaustiveness checking. An expression; as a statement an arm is a statement or a block (`Quit => return`, `Move(x, y) => { ... }`), and a statement arm ends at its `,` (in a file of line breaks, at the newline or a comma ending the line). `default =>` is an error: the catch-all is `_ =>`. `match (a, b)` matches a tuple (`match(a, b)` is a call), and `match` is still an ordinary name elsewhere. A match, statement or value, must be exhaustive (a match on a number or a string needs `_`), so one whose arms all return ends a function like a `return`. Literals, constants (`Max`, `pkg.C`, `i8.Max`) and enum variants are compared; any other name binds the value (`n if n < 0 => ...`). Arms don't fall through, and as in Rust a `break` or `continue` in an arm is the loop's around the match; `L: { ... break L; }` leaves a labeled block |
 | List destructuring | `val [a, b] = xs`, `val [head, ...tail] = xs`: binds names (or `_`) to a list's elements and the rest; panics if the list is too short (or, without `...`, has a different length). Element patterns other than names are an error: test them with `match` or `if val` |
-| Switch expressions | `switch x { case v: e ... }` as an expression, for values and conditions |
+| No `switch` | Gloss has `match` instead, and `if`/`else if` for conditions: `switch` and `fallthrough` are errors in a file of `;`s (the toolchain's own code keeps them until it moves). `glosstool match` rewrites switches: a switch on conditions as an `if` chain, `case a, b:` as `a \| b =>`, a case value that isn't a constant as a guard (`_ if x == f() =>`), `default:` as the last arm, `_` |
 | `?T`, `?.`, `??` | `?T` is `Option<T>` (`??T` is `Option<Option<T>>`). `x?.f...` is `None` when the Option `x` is, and otherwise `Some` of the rest of the chain (fields, methods, indexes) applied to its value; a chain whose value is itself an Option doesn't nest, and one whose method has no result is a statement. `x ?? y` is `x`'s value or else `y`, evaluated only when needed; with `y` an Option like `x`, it is the first with a value. `(x?).f` returns early, as `?` does. An enum with an empty first variant and a second holding one pointer (`Option<*T>`), or a second stored apart (`Tree<T>` with `Leaf` and `Node(Tree<T>, T, Tree<T>)`), is stored as the pointer |
 | `?` | on `Result`/`Option` (any enum with `Ok`/`Err` or `Some`/`None`) and on `error` values; works in functions returning `Result`, `Option` or `(..., error)` |
 | Unions | `A \| B \| nil`; implicit membership and widening; `x is T`; `u == nil`; narrowing in switches, `if` and `&&` chains; `[T A \| B]` is still a Go type-set constraint |
@@ -235,7 +235,7 @@ layer between Gloss and Go):
 | Type parameters and arguments in `[]`: `fn f[T any]`, `List[int]`, `map[K, V]`, Go's `map[K]V` | `fn f<T any>`, `List<int>`, `Map<K, V>` |
 | Go's names of the sized numeric types: `int32`, `uint8`, `float64` | `i32`, `u8`, `f64` (`glosstool v1 -types` rewrites them) |
 | `iota` | enums |
-| `goto`, `fallthrough` | labeled `break`/`continue`, several values in one `case` |
+| `goto`, `switch`, `fallthrough` | labeled `break`/`continue`, `match`, `\|` between patterns |
 | `complex64`, `complex128`, `complex`, `real`, `imag` | (none) |
 | `uintptr`, `unsafe.Pointer` | in a file that imports `unsafe`: `uintptr`, and `rawptr` |
 | Struct embedding | a named field, and spread (`T(...base, x: 1)`) to copy fields; interface embedding stays |
@@ -312,7 +312,7 @@ earlier syntax: `glosstool v1` then brings it up to date).
   completion (scope, fields, methods, package members, and the variants
   of the enum a pattern, argument, assignment or returned value expects),
   document and workspace symbols,
-  formatting, and code actions: add the missing cases of a switch, remove
+  formatting, and code actions: add the missing arms of a match, remove
   an unused import, import a standard package for an undefined name, and
   organize imports. Columns are UTF-16, as the protocol has them. A panic
   in the checker is reported as a diagnostic, not a crash.
@@ -400,8 +400,8 @@ earlier syntax: `glosstool v1` then brings it up to date).
   debug information has the string as two fields, `s.ptr` and `s.len`,
   which the lldb formatters join.
 - Stack allocation of changed contexts.
-- `?` and switch expressions in `for` post statements, `case` expressions
-  and `select` cases; `?` in arrow functions whose result type is
+- `?` and match expressions in `for` post statements and `select`
+  cases; `?` in arrow functions whose result type is
   inferred.
 - Go packages importing Gloss packages; `go vet` on Gloss packages.
 - `echo` and `todo` are predeclared names, not keywords, so they can be
