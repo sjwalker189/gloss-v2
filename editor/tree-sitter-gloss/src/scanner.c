@@ -1,5 +1,6 @@
 // The external scanner of tree-sitter-gloss: the keywords val and unsafe,
-// and |> at the start of a line. unsafe is a keyword only before {.
+// |> at the start of a line, and the line breaks before lines that
+// continue an expression. unsafe is a keyword only before {.
 //
 // val is contextual in Gloss, as in the compiler's parser: it declares
 // only when a name follows it (val x = v, val Some(x) = v), or a space and
@@ -10,7 +11,7 @@
 
 #include <stdbool.h>
 
-enum TokenType { VAL, PIPE_NEWLINE, UNSAFE };
+enum TokenType { VAL, PIPE_NEWLINE, UNSAFE, LINE_CONTINUE };
 
 void *tree_sitter_gloss_external_scanner_create(void) { return NULL; }
 void tree_sitter_gloss_external_scanner_destroy(void *payload) {}
@@ -61,7 +62,70 @@ static bool scan_pipe_newline(TSLexer *lexer) {
   return true;
 }
 
+// scan_line_continue scans a line break (with the blank lines after it)
+// before a line that starts with . (not .. or .5), &&, || or ??: the
+// expression goes on, as a file of `;`s reads it, and the line break is
+// white space. A |> that starts the line is a pipeline's (PIPE_NEWLINE).
+static bool scan_line_continue(TSLexer *lexer, const bool *valid_symbols) {
+  while (lexer->lookahead == ' ' || lexer->lookahead == '\t' || lexer->lookahead == '\r') {
+    lexer->advance(lexer, true);
+  }
+  if (lexer->lookahead != '\n') {
+    return false;
+  }
+  // The line break, and blank and // comment lines.
+  for (;;) {
+    while (lexer->lookahead == ' ' || lexer->lookahead == '\t' || lexer->lookahead == '\r' || lexer->lookahead == '\n') {
+      lexer->advance(lexer, false);
+    }
+    if (lexer->lookahead != '/') {
+      break;
+    }
+    lexer->mark_end(lexer);
+    lexer->advance(lexer, false);
+    if (lexer->lookahead != '/') {
+      return false;
+    }
+    while (lexer->lookahead != '\n' && !lexer->eof(lexer)) {
+      lexer->advance(lexer, false);
+    }
+  }
+  lexer->mark_end(lexer);
+  int32_t c = lexer->lookahead;
+  if (c == '.') {
+    lexer->advance(lexer, false);
+    if (lexer->lookahead == '.' || (lexer->lookahead >= '0' && lexer->lookahead <= '9')) {
+      return false;
+    }
+  } else if (c == '&' || c == '?') {
+    lexer->advance(lexer, false);
+    if (lexer->lookahead != c) {
+      return false;
+    }
+  } else if (c == '|') {
+    lexer->advance(lexer, false);
+    if (lexer->lookahead == '>' && valid_symbols[PIPE_NEWLINE]) {
+      lexer->advance(lexer, false);
+      lexer->mark_end(lexer);
+      lexer->result_symbol = PIPE_NEWLINE;
+      return true;
+    }
+    if (lexer->lookahead != '|') {
+      return false;
+    }
+  } else {
+    return false;
+  }
+  lexer->result_symbol = LINE_CONTINUE;
+  return true;
+}
+
 bool tree_sitter_gloss_external_scanner_scan(void *payload, TSLexer *lexer, const bool *valid_symbols) {
+  // (All valid: error recovery.)
+  bool recovering = valid_symbols[VAL] && valid_symbols[UNSAFE] && valid_symbols[PIPE_NEWLINE] && valid_symbols[LINE_CONTINUE];
+  if (valid_symbols[LINE_CONTINUE] && !valid_symbols[VAL] && !valid_symbols[UNSAFE] && !recovering) {
+    return scan_line_continue(lexer, valid_symbols);
+  }
   if (valid_symbols[PIPE_NEWLINE] && !valid_symbols[VAL] && scan_pipe_newline(lexer)) {
     return true;
   }

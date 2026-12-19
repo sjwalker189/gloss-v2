@@ -133,6 +133,7 @@
 ] @keyword.coroutine
 
 "for" @keyword.repeat
+"loop" @keyword.repeat
 
 [
   "import"

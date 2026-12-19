@@ -14,6 +14,8 @@
 const Go = require("./go");
 
 const terminator = choice(/\n/, ";", "\0");
+// Between a struct's fields and an enum's variants: `,` in a file of `;`s.
+const memberSep = choice(/\n/, ";", ",", "\0");
 
 const PREC = {
   primary: 7,
@@ -26,7 +28,12 @@ module.exports = grammar(Go, {
   name: "gloss",
 
   // val is a keyword only where a name follows it (src/scanner.c).
-  externals: ($) => [$._val, $._pipe_newline, $._unsafe],
+  externals: ($) => [$._val, $._pipe_newline, $._unsafe, $._line_continue],
+
+  // A line break before a line that continues an expression (it starts
+  // with . && || or ??) doesn't end the statement: a method chain can
+  // lead its lines (src/scanner.c).
+  extras: ($, original) => original.concat([$._line_continue]),
 
   reserved: {
     // Go's keywords, with `fn` for `func`.
@@ -126,6 +133,15 @@ module.exports = grammar(Go, {
       [$.parameter_declaration, $.expression_list],
       [$.special_argument_list, $.tuple_type],
       [$.parenthesized_type, $.special_argument_list],
+      [$._statement, $._expression],
+      [$.break_statement, $._expression],
+      [$.field_declaration],
+      [$.break_statement, $._expression, $.qualified_type],
+      [$._simple_type, $.generic_type, $.break_statement, $._expression],
+      [$._simple_type, $.break_statement, $._expression],
+      [$._expression, $.match_arm],
+      [$.for_statement, $._expression],
+      [$.defer_statement, $._expression],
     ]),
 
   rules: {
@@ -224,12 +240,19 @@ module.exports = grammar(Go, {
       seq(
         "{",
         optional(
-          seq($._struct_member, repeat(seq(terminator, $._struct_member)), optional(terminator)),
+          seq($._struct_member, repeat(seq(memberSep, $._struct_member)), optional(memberSep)),
         ),
         "}",
       ),
 
     _struct_member: ($) => choice($.field_declaration, $.method_declaration),
+
+    field_declaration_list: ($) =>
+      seq(
+        "{",
+        optional(seq($.field_declaration, repeat(seq(memberSep, $.field_declaration)), optional(memberSep))),
+        "}",
+      ),
 
     // enum Shape { Circle(r float); Empty; fn area() float { ... } }
     enum_declaration: ($) =>
@@ -247,8 +270,8 @@ module.exports = grammar(Go, {
         optional(
           seq(
             choice($.variant, $.method_declaration),
-            repeat(seq(terminator, choice($.variant, $.method_declaration))),
-            optional(terminator),
+            repeat(seq(memberSep, choice($.variant, $.method_declaration))),
+            optional(memberSep),
           ),
         ),
         "}",
@@ -428,7 +451,7 @@ module.exports = grammar(Go, {
         "enum",
         "{",
         optional(
-          seq($.variant, repeat(seq(choice(/\n/, ";"), $.variant)), optional(choice(/\n/, ";"))),
+          seq($.variant, repeat(seq(choice(/\n/, ";", ","), $.variant)), optional(choice(/\n/, ";", ","))),
         ),
         "}",
       ),
@@ -511,7 +534,18 @@ module.exports = grammar(Go, {
         $.spawn_expression,
         $.element,
         $.fragment,
+        // In a file of `;`s, as in Rust: if/else and a loop are values.
+        // (So is a block: here it reads as an object literal.)
+        prec.dynamic(-1, alias($.if_statement, $.if_expression)),
+        alias($.loop_statement, $.loop_expression),
       ),
+
+    // loop { ... break value; }
+    loop_statement: ($) => seq("loop", field("body", $.block)),
+
+    // break, break label, break value (a loop's value)
+    break_statement: ($) =>
+      seq("break", optional(choice(prec.dynamic(1, alias($.identifier, $.label_name)), $._expression))),
 
     // Field names may be keywords: struct { type string; for string }
     _field_identifier: ($) => alias(reserved("properties", $.identifier), $.field_identifier),
@@ -728,6 +762,7 @@ module.exports = grammar(Go, {
       choice(
         original,
         $.yield_statement,
+        $.loop_statement,
         $.unsafe_block,
         $.struct_declaration,
         $.enum_declaration,
@@ -1023,7 +1058,8 @@ module.exports = grammar(Go, {
         field("keyword", choice(alias($._val, "val"), "var")),
         field("left", $.expression_list),
         "=",
-        field("right", $.expression_list),
+        // val v = { stmts; value } (a file of `;`s)
+        field("right", choice($.expression_list, prec.dynamic(-1, alias($.block, $.block_expression)))),
       ),
 
     // select { case val v = <-ch: ... }
