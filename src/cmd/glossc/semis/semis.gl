@@ -1,0 +1,394 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package semis rewrites Gloss code that ends statements with line
+// breaks to end them with `;`, as Rust does (glosstool semis):
+//
+//	glosstool semis [-w] [-l] [paths...]
+//
+// Each statement gets a `;`, but for those that end in a block (if, for,
+// switch, match, a block); so does each declaration that doesn't end in
+// braces, and the package clause. Struct fields and enum variants get a
+// `,`, an interface's methods without bodies a `;`, and a match's arms
+// a `,` unless they end in a block. An import group becomes an import
+// per line. A path is a .gl file, a .md file (its ```gloss blocks) or a
+// directory (every .gl and .md file under it). Without -w it lists the
+// files that would change; -l lists the files that already end their
+// statements with `;`.
+package semis
+
+import (
+	"../cst"
+	"../syntax"
+	"fmt"
+	"fs"
+	"internal/strings"
+)
+
+// verbose: say why a file isn't rewritten.
+var verbose = false
+
+// An Edit replaces del bytes at an offset of a file with text.
+struct Edit {
+	off  u32
+	del  u32
+	text string
+}
+
+// run is glosstool semis' main.
+pub fn run(args List<string>) int {
+	var write = false
+	var listSemis = false
+	var paths List<string>
+	for a in args {
+		if a == "-w" {
+			write = true
+		} else if a == "-v" {
+			verbose = true
+		} else if a == "-l" {
+			listSemis = true
+		} else if strings.hasPrefix(a, "-") {
+			fmt.eprintln("usage: glosstool semis [-w] [-l] [paths...]")
+			return 2
+		} else {
+			paths.push(a)
+		}
+	}
+	if len(paths) == 0 {
+		paths = ["."]
+	}
+	var files List<string>
+	for p in paths {
+		if fs.isDir(p) {
+			match fs.walk(p).collect() {
+				Ok(entries) => for e in entries {
+					if e.kind == fs.Kind.RegularFile && (strings.hasSuffix(e.path, ".gl") || strings.hasSuffix(e.path, ".md")) && !strings.contains(e.path, "/testdata/") {
+						files.push(e.path)
+					}
+				},
+				Err(e) => {
+					fmt.eprintln(e.error())
+					return 1
+				},
+			}
+		} else {
+			files.push(p)
+		}
+	}
+	var changed = 0
+	for path in files {
+		val read = fs.readText(path)
+		if val Err(e) = read {
+			fmt.eprintln(e.error())
+			return 1
+		}
+		val src = read.unwrap("")
+		if listSemis {
+			if strings.hasSuffix(path, ".gl") && cst.parse(src).semis() {
+				fmt.println(path)
+			}
+			continue
+		}
+		val out = switch {
+			case strings.hasSuffix(path, ".md"): rewriteMarkdown(src)
+			default: rewrite(src)
+		}
+		if out == src {
+			continue
+		}
+		changed++
+		if write {
+			if val Err(e) = fs.write(path, out) {
+				fmt.eprintln(e.error())
+				return 1
+			}
+		} else {
+			fmt.println(path)
+		}
+	}
+	if write {
+		fmt.eprintf("glosstool semis: %d files rewritten\n", changed)
+	}
+	return 0
+}
+
+// rewriteMarkdown rewrites the ```gloss blocks of a Markdown file.
+fn rewriteMarkdown(src string) string {
+	var b strings.Builder
+	var rest = src
+	for {
+		val open = strings.index(rest, "```gloss\n").unwrap(-1)
+		if open < 0 {
+			break
+		}
+		val bodyStart = open + len("```gloss\n")
+		val close = strings.index(rest[bodyStart:], "```").unwrap(-1)
+		if close < 0 {
+			break
+		}
+		b.writeString(rest[:bodyStart])
+		b.writeString(rewrite(rest[bodyStart:bodyStart + close]))
+		rest = rest[bodyStart + close:]
+	}
+	b.writeString(rest)
+	return b.string()
+}
+
+// rewrite returns the Gloss source src ending its statements with `;`.
+pub fn rewrite(src string) string {
+	val tree = cst.parse(src)
+	if len(tree.errors()) > 0 || tree.semis() {
+		if verbose && len(tree.errors()) > 0 {
+			fmt.eprintln("glosstool semis: doesn't parse:", tree.errors()[0].message)
+		}
+		return src // (not Gloss this can read, or already rewritten)
+	}
+	val r = &Rewriter(src: src, next: {})
+	r.index(tree.root())
+	r.visit(tree.root())
+	if len(r.edits) == 0 {
+		return src
+	}
+	val out = apply(src, r.edits)
+	// What it wrote must read as a file of `;`s, with no errors.
+	val check = cst.parse(out)
+	if !check.semis() || len(check.errors()) > 0 {
+		if verbose {
+			for e in check.errors() {
+				fmt.eprintln("glosstool semis:", e.start, e.message, strings.trimSpace(out[max(0, int(e.start) - 40):min(len(out), int(e.start) + 20)]))
+			}
+			if !check.semis() {
+				fmt.eprintln("glosstool semis: not read as a file of `;`s")
+			}
+		}
+		return src
+	}
+	return out
+}
+
+// A Rewriter collects the edits of a file.
+struct Rewriter {
+	src   string
+	edits List<Edit>
+	// The kind of the significant token after each one, by its end.
+	next Map<u32, syntax.TokenKind>
+	prev ?cst.SyntaxToken
+
+	mut fn index(n cst.Node) {
+		for el in n.elements() {
+			match el {
+				ChildNode(c) => self.index(c),
+				ChildToken(t) => if !syntax.isTrivia(t.kind()) {
+					if val Some(p) = self.prev {
+						self.next[p.end()] = t.kind()
+					}
+					self.prev = Some(t)
+				},
+			}
+		}
+	}
+
+	// after returns the kind of the token after the one ending at off.
+	fn after(off u32) syntax.TokenKind {
+		return self.next.get(off) ?? syntax.TokenKind.EOF
+	}
+
+	// add puts text after the node n unless the token after it is one
+	// of the separators.
+	mut fn add(n cst.Node, text string) {
+		val e = lastEnd(n)
+		val k = self.after(e)
+		if k == syntax.TokenKind.SemiColon || k == syntax.TokenKind.Comma {
+			return
+		}
+		self.edits.push(Edit(off: e, del: 0, text: text))
+	}
+
+	mut fn visit(n cst.Node) {
+		match n.kind() {
+			SourceFile => for c in n.children() {
+				self.topLevel(c)
+			},
+			Block => for c in n.children() {
+				self.statement(c)
+			},
+			CaseClause => {
+				// Its statements follow its `:`.
+				var colon = n.end()
+				if val Some(t) = n.token(syntax.TokenKind.Colon) {
+					colon = t.start()
+				}
+				for c in n.children() {
+					if c.start() > colon {
+						self.statement(c)
+					}
+				}
+			},
+			StructDecl | StructType => for c in n.childrenOf(cst.NodeKind.FieldDecl) {
+				self.add(c, ",")
+			},
+			EnumDecl => for c in n.childrenOf(cst.NodeKind.Variant) {
+				self.add(c, ",")
+			},
+			InterfaceDecl | InterfaceType => for c in n.children() {
+				if c.kind() == cst.NodeKind.GenericParamList {
+					continue
+				}
+				if !endsInBrace(c) {
+					self.add(c, ";")
+				}
+			},
+			DeclGroup => for c in n.children() {
+				self.add(c, ";")
+			},
+			MatchExpr => for c in n.childrenOf(cst.NodeKind.MatchArm) {
+				if !endsInBrace(c) {
+					self.add(c, ",")
+				}
+			},
+			_ => {},
+		}
+		for c in n.children() {
+			self.visit(c)
+		}
+	}
+
+	// topLevel ends a declaration with `;` unless it ends in braces; an
+	// import group becomes an import per line.
+	mut fn topLevel(d cst.Node) {
+		match d.kind() {
+			ImportGroup => {
+				var lines List<string>
+				var from = firstStart(d)
+				for spec in d.childrenOf(cst.NodeKind.ImportDecl) {
+					// The comments above it and after it on its line.
+					for line in strings.split(self.src[from:firstStart(spec)], "\n") {
+						val l = strings.trimSpace(line)
+						if strings.hasPrefix(l, "//") {
+							lines.push(l)
+						}
+					}
+					var line = "import " + self.src[firstStart(spec):lastEnd(spec)] + ";"
+					var end = lastEnd(spec)
+					for int(end) < len(self.src) && self.src[end] != '\n' {
+						end++
+					}
+					val rest = strings.trimSpace(self.src[lastEnd(spec):end])
+					if strings.hasPrefix(rest, "//") {
+						line += " " + rest
+					}
+					lines.push(line)
+					from = end
+				}
+				val s = firstStart(d)
+				self.edits.push(Edit(off: s, del: lastEnd(d) - s, text: strings.join(lines, "\n")))
+			},
+			DeclGroup => {},
+			_ => if !endsInBrace(d) {
+				self.add(d, ";")
+			},
+		}
+	}
+
+	// statement ends a statement with `;` unless it ends in a block.
+	mut fn statement(s cst.Node) {
+		if !isStatement(s.kind()) || blockLike(s) {
+			return
+		}
+		self.add(s, ";")
+	}
+}
+
+// blockLike reports whether the statement s ends in a block that ends
+// it: if, for, switch, a match statement, a block, a declaration in
+// braces.
+fn blockLike(s cst.Node) bool {
+	match s.kind() {
+		IfStmt | ForStmt | SwitchStmt | Block | SelectStmt | UnsafeStmt | FnDecl | StructDecl | EnumDecl | InterfaceDecl | ExtendDecl => return endsInBrace(s),
+		LabeledStmt => {
+			for c in s.children() {
+				return blockLike(c)
+			}
+			return false
+		},
+		ExprStmt | DeferStmt | GoStmt => {
+			// match x { ... } as a statement; defer { ... }
+			for c in s.children() {
+				if c.kind() == cst.NodeKind.MatchExpr || c.kind() == cst.NodeKind.Block {
+					return endsInBrace(s)
+				}
+			}
+			return false
+		},
+		_ => return false,
+	}
+}
+
+// endsInBrace reports whether n's last token is a `}`.
+fn endsInBrace(n cst.Node) bool {
+	val els = n.elements()
+	for var i = len(els) - 1; i >= 0; i-- {
+		match els[i] {
+			ChildNode(c) => return endsInBrace(c),
+			ChildToken(t) => if !syntax.isTrivia(t.kind()) {
+				return t.kind() == syntax.TokenKind.RBrace
+			},
+		}
+	}
+	return false
+}
+
+// isStatement reports whether a node of the kind is a statement (not a
+// switch expression's case value).
+fn isStatement(k cst.NodeKind) bool {
+	return match k {
+		ExprStmt | DeclareStmt | AssignStmt | ReturnStmt | BreakStmt | ContinueStmt | DeferStmt | YieldStmt | EchoStmt | IncDecStmt | SendStmt | GotoStmt | FallthroughStmt | GoStmt | VarDecl | ConstDecl | TypeDecl | LabeledStmt | IfStmt | ForStmt | SwitchStmt | Block | SelectStmt | UnsafeStmt | FnDecl | StructDecl | EnumDecl | InterfaceDecl | DeclGroup => true,
+		_ => false,
+	}
+}
+
+// firstStart and lastEnd are the offsets of a node's first and last
+// tokens, trivia aside.
+fn firstStart(n cst.Node) u32 {
+	for el in n.elements() {
+		match el {
+			ChildNode(c) => return firstStart(c),
+			ChildToken(t) => if !syntax.isTrivia(t.kind()) {
+				return t.start()
+			},
+		}
+	}
+	return n.start()
+}
+
+fn lastEnd(n cst.Node) u32 {
+	val els = n.elements()
+	for var i = len(els) - 1; i >= 0; i-- {
+		match els[i] {
+			ChildNode(c) => return lastEnd(c),
+			ChildToken(t) => if !syntax.isTrivia(t.kind()) {
+				return t.end()
+			},
+		}
+	}
+	return n.end()
+}
+
+// apply makes the edits, which don't overlap, to src.
+fn apply(src string, edits List<Edit>) string {
+	var sorted = edits
+	sorted.sortBy((a Edit, b Edit) => int(a.off) - int(b.off))
+	var b strings.Builder
+	var at u32 = 0
+	for e in sorted {
+		if e.off < at {
+			continue
+		}
+		b.writeString(src[at:e.off])
+		b.writeString(e.text)
+		at = e.off + e.del
+	}
+	b.writeString(src[at:])
+	return b.string()
+}

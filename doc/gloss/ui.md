@@ -720,27 +720,25 @@ A window is a function returning a node. Signals hold the state; an
 attribute or `{...}` that reads one follows it:
 
 ```gloss
-import (
-	"gloss/ui"
-	"gloss/ui/gui" as *
-	"os"
-)
+import "gloss/ui";
+import "gloss/ui/gui" as *;
+import "os";
 
 fn app() Node {
-	val th = useTheme()
-	val count = ui.signal(0)
+	val th = useTheme();
+	val count = ui.signal(0);
 	return <Box grow={1} padding={24} gap={12} align={Align.Center} justify={Justify.Center} bg={th.get().bg}>
 		<Text heading={1} size={28} weight={Weight.Bold}>Clicked {count.get()} times</Text>
 		<Button onPress={() => count.update(n => n + 1)} fill={linear(135, blue, violet)} color={white}
 			hover={Sheet(scale: Some(1.05))} transition={transition(0.15)}>Click me</Button>
-		<Switch checked={th.get().dark} onToggle={d => th.set(switch { case d: dark; default: light })}>Dark</Switch>
-	</Box>
+		<Switch checked={th.get().dark} onToggle={d => th.set(switch { case d: dark; default: light; })}>Dark</Switch>
+	</Box>;
 }
 
 fn main() {
 	if val err = run(app: app, title: "Counter", width: 420, height: 300); err != nil {
-		os.stderr.writeString(err.error() + "\n")
-		os.exit(1)
+		os.stderr.writeString(err.error() + "\n");
+		os.exit(1);
 	}
 }
 ```
@@ -754,14 +752,14 @@ fn main() {
 
   ```gloss
   pub fn testCounter(t: *testing.T) {
-  	val a = mount(app, 420, 300)
-  	a.settle()
-  	a.clickText("Click me")
-  	a.settle()
+  	val a = mount(app, 420, 300);
+  	a.settle();
+  	a.clickText("Click me");
+  	a.settle();
   	if val None = a.find("Clicked 1 times") {
-  		t.fatal("the count didn't change")
+  		t.fatal("the count didn't change");
   	}
-  	guitest.golden(t, "testdata", "counter", app, 420, 300)
+  	guitest.golden(t, "testdata", "counter", app, 420, 300);
   }
   ```
 
