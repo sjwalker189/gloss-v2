@@ -1,0 +1,364 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package impls rewrites Gloss code's methods to impl blocks (glosstool
+// impl):
+//
+//	glosstool impl [-w] [paths...]
+//
+// The methods in a struct's, enum's or type's braces move to an impl
+// block after it; each method, there and in interfaces and extend
+// blocks, gets its receiver: self, or &self for a mut fn, whose mut goes.
+// extend T { ... } is impl T { ... }, and extend T: I { ... } is impl I
+// for T { ... }. A path is a .gl file, a .md file (its ```gloss blocks)
+// or a directory (every .gl and .md file under it). Without -w it lists
+// the files that would change.
+package impls
+
+import (
+	"../cst"
+	"../syntax"
+	"fmt"
+	"fs"
+	"internal/strings"
+)
+
+// An Edit replaces del bytes at an offset of a file with text.
+struct Edit {
+	off  u32
+	del  u32
+	text string
+}
+
+// run is glosstool impl's main.
+pub fn run(args List<string>) int {
+	var write = false
+	var paths List<string>
+	for a in args {
+		if a == "-w" {
+			write = true
+		} else if strings.hasPrefix(a, "-") {
+			fmt.eprintln("usage: glosstool impl [-w] [paths...]")
+			return 2
+		} else {
+			paths.push(a)
+		}
+	}
+	if len(paths) == 0 {
+		paths = ["."]
+	}
+	var files List<string>
+	for p in paths {
+		if fs.isDir(p) {
+			match fs.walk(p).collect() {
+				Ok(entries) => for e in entries {
+					if e.kind == fs.Kind.RegularFile && (strings.hasSuffix(e.path, ".gl") || strings.hasSuffix(e.path, ".md")) && !strings.contains(e.path, "/testdata/") {
+						files.push(e.path)
+					}
+				},
+				Err(e) => {
+					fmt.eprintln(e.error())
+					return 1
+				},
+			}
+		} else {
+			files.push(p)
+		}
+	}
+	var changed = 0
+	for path in files {
+		val read = fs.readText(path)
+		if val Err(e) = read {
+			fmt.eprintln(e.error())
+			return 1
+		}
+		val src = read.unwrap("")
+		val out = switch {
+			case strings.hasSuffix(path, ".md"): rewriteMarkdown(src)
+			default: rewrite(src)
+		}
+		if out == src {
+			continue
+		}
+		changed++
+		if write {
+			if val Err(e) = fs.write(path, out) {
+				fmt.eprintln(e.error())
+				return 1
+			}
+		} else {
+			fmt.println(path)
+		}
+	}
+	if write {
+		fmt.eprintf("glosstool impl: %d files rewritten\n", changed)
+	}
+	return 0
+}
+
+// rewriteMarkdown rewrites the ```gloss blocks of a Markdown file.
+fn rewriteMarkdown(src string) string {
+	var b strings.Builder
+	var rest = src
+	for {
+		val open = strings.index(rest, "```gloss\n").unwrap(-1)
+		if open < 0 {
+			break
+		}
+		val bodyStart = open + len("```gloss\n")
+		val close = strings.index(rest[bodyStart:], "```").unwrap(-1)
+		if close < 0 {
+			break
+		}
+		b.writeString(rest[:bodyStart])
+		b.writeString(rewrite(rest[bodyStart:bodyStart + close]))
+		rest = rest[bodyStart + close:]
+	}
+	b.writeString(rest)
+	return b.string()
+}
+
+// rewrite returns the Gloss source src with its methods in impl blocks.
+pub fn rewrite(src string) string {
+	val tree = cst.parse(src)
+	if len(tree.errors()) > 0 {
+		return src // (not Gloss this can read)
+	}
+	val r = &Rewriter(src: src)
+	for d in tree.root().children() {
+		match d.kind() {
+			StructDecl | EnumDecl | TypeDecl => r.moveMethods(d),
+			InterfaceDecl => for m in d.childrenOf(cst.NodeKind.FnDecl) {
+				r.receiver(m, &r.edits)
+				// read(p List<byte>) int: fn read(...).
+				if !m.hasToken(syntax.TokenKind.Fn) {
+					if val Some(n) = m.token(syntax.TokenKind.Ident) ?? m.token(syntax.TokenKind.TypeIdent) {
+						r.edits.push(Edit(off: n.start(), del: 0, text: "fn "))
+					}
+				}
+			},
+			ExtendDecl => r.extend(d),
+			_ => {},
+		}
+	}
+	if len(r.edits) == 0 {
+		return src
+	}
+	return apply(src, r.edits, 0, u32(len(src)))
+}
+
+// A Rewriter collects the edits of a file.
+struct Rewriter {
+	src   string
+	edits List<Edit>
+
+	// receiver adds the method m's receiver to edits, and drops its mut.
+	fn receiver(m cst.Node, edits *List<Edit>) {
+		val list = m.firstChild(cst.NodeKind.ParamList)
+		if val None = list {
+			return
+		}
+		val pl = list.unwrap(m)
+		if pl.firstChild(cst.NodeKind.SelfParam).isSome() {
+			return
+		}
+		val open = pl.token(syntax.TokenKind.LParen)
+		if val None = open {
+			return
+		}
+		var recv = "self"
+		if val Some(mt) = m.token(syntax.TokenKind.Mut) {
+			recv = "&self"
+			var del = mt.end() - mt.start()
+			for int(mt.start() + del) < len(self.src) && self.src[mt.start() + del] == ' ' {
+				del++
+			}
+			edits.push(Edit(off: mt.start(), del: del, text: ""))
+		}
+		if len(pl.childrenOf(cst.NodeKind.Param)) > 0 {
+			recv += ", "
+		}
+		edits.push(Edit(off: open.unwrap(cst.SyntaxToken()).end(), del: 0, text: recv))
+	}
+
+	// moveMethods moves the methods in the braces of the declaration d to
+	// an impl block after it.
+	mut fn moveMethods(d cst.Node) {
+		val ms = d.childrenOf(cst.NodeKind.FnDecl)
+		if len(ms) == 0 {
+			return
+		}
+		val start = firstStart(d)
+		val end = lastEnd(d)
+		var dels List<Edit>
+		var bodies List<string>
+		for m in ms {
+			val s = self.leadingStart(firstStart(m))
+			val e = self.lineEnd(lastEnd(m))
+			dels.push(Edit(off: s, del: e - s, text: ""))
+			var own List<Edit>
+			self.receiver(m, &own)
+			bodies.push(apply(self.src, own, s, e))
+		}
+		var decl = tidy(apply(self.src, dels, start, end))
+		// type Name string: no braces.
+		if d.kind() == cst.NodeKind.TypeDecl && strings.hasSuffix(decl, " {}") {
+			decl = decl[:len(decl) - 3]
+		}
+		var name = ""
+		if val Some(t) = d.token(syntax.TokenKind.TypeIdent) ?? d.token(syntax.TokenKind.Ident) {
+			name = t.text()
+		}
+		var params List<string>
+		if val Some(gl) = d.firstChild(cst.NodeKind.GenericParamList) {
+			for gp in gl.childrenOf(cst.NodeKind.GenericParam) {
+				if val Some(t) = gp.token(syntax.TokenKind.TypeIdent) ?? gp.token(syntax.TokenKind.Ident) {
+					params.push(t.text())
+				}
+			}
+		}
+		var header = "impl " + name
+		if len(params) > 0 {
+			val ps = strings.join(params, ", ")
+			header = `impl<${ps}> ${name}<${ps}>`
+		}
+		val text = decl + "\n\n" + header + " {\n" + strings.join(bodies, "\n") + "}"
+		self.edits.push(Edit(off: start, del: end - start, text: text))
+	}
+
+	// extend rewrites extend T { ... } as impl T { ... }, and extend T: I
+	// as impl I for T.
+	mut fn extend(d cst.Node) {
+		val kw = d.token(syntax.TokenKind.Ident)
+		if val None = kw {
+			return
+		}
+		val k = kw.unwrap(cst.SyntaxToken())
+		if k.text() != "extend" {
+			return
+		}
+		self.edits.push(Edit(off: k.start(), del: k.end() - k.start(), text: "impl"))
+		if d.hasToken(syntax.TokenKind.Colon) {
+			var types List<cst.Node>
+			for c in d.children() {
+				if c.kind() != cst.NodeKind.GenericParamList && c.kind() != cst.NodeKind.FnDecl && c.kind() != cst.NodeKind.Error {
+					types.push(c)
+				}
+			}
+			// One interface: impl I for T.
+			if len(types) == 2 && !d.hasToken(syntax.TokenKind.Comma) {
+				val t = types[0]
+				val i = types[1]
+				val tText = self.src[firstStart(t):lastEnd(t)]
+				val iText = self.src[firstStart(i):lastEnd(i)]
+				self.edits.push(Edit(off: firstStart(t), del: lastEnd(i) - firstStart(t), text: iText + " for " + tText))
+			}
+		}
+		for m in d.childrenOf(cst.NodeKind.FnDecl) {
+			self.receiver(m, &self.edits)
+		}
+	}
+
+	// leadingStart returns the start of the line at off, or of the
+	// comments right above it.
+	fn leadingStart(off u32) u32 {
+		var s = self.lineStart(off)
+		for s > 0 {
+			val prev = self.lineStart(s - 1)
+			val line = strings.trimSpace(self.src[prev:s])
+			if !strings.hasPrefix(line, "//") {
+				break
+			}
+			s = prev
+		}
+		return s
+	}
+
+	fn lineStart(off u32) u32 {
+		var s = off
+		for s > 0 && self.src[s - 1] != '\n' {
+			s--
+		}
+		return s
+	}
+
+	// lineEnd returns the offset after the line break ending the line at
+	// off.
+	fn lineEnd(off u32) u32 {
+		var e = off
+		for int(e) < len(self.src) && self.src[e] != '\n' {
+			e++
+		}
+		if int(e) < len(self.src) {
+			e++
+		}
+		return e
+	}
+}
+
+// tidy drops the blank lines a declaration's moved methods leave: two in
+// a row, after its { and before its }; braces left empty are {}.
+fn tidy(decl string) string {
+	var s = decl
+	for strings.contains(s, "\n\n\n") {
+		s = strings.replaceAll(s, "\n\n\n", "\n\n")
+	}
+	if val Some(i) = strings.index(s, "{\n\n") {
+		s = s[:i + 2] + s[i + 3:]
+	}
+	if strings.hasSuffix(s, "\n\n}") {
+		s = s[:len(s) - 3] + "\n}"
+	}
+	if val Some(i) = strings.lastIndex(s, "{") {
+		if strings.trimSpace(s[i + 1:len(s) - 1]) == "" && strings.hasSuffix(s, "}") {
+			s = s[:i] + "{}"
+		}
+	}
+	return s
+}
+
+// firstStart and lastEnd are the offsets of a node's first and last
+// tokens, trivia aside.
+fn firstStart(n cst.Node) u32 {
+	for el in n.elements() {
+		match el {
+			ChildNode(c) => return firstStart(c),
+			ChildToken(t) => if !syntax.isTrivia(t.kind()) {
+				return t.start()
+			},
+		}
+	}
+	return n.start()
+}
+
+fn lastEnd(n cst.Node) u32 {
+	val els = n.elements()
+	for var i = len(els) - 1; i >= 0; i-- {
+		match els[i] {
+			ChildNode(c) => return lastEnd(c),
+			ChildToken(t) => if !syntax.isTrivia(t.kind()) {
+				return t.end()
+			},
+		}
+	}
+	return n.end()
+}
+
+// apply returns src[start:end] with the edits inside it made.
+fn apply(src string, edits List<Edit>, start, end u32) string {
+	var sorted = edits.filter(e => e.off >= start && e.off + e.del <= end).collect()
+	sorted.sortBy((a Edit, b Edit) => int(a.off) - int(b.off))
+	var b strings.Builder
+	var at = start
+	for e in sorted {
+		if e.off < at {
+			continue
+		}
+		b.writeString(src[at:e.off])
+		b.writeString(e.text)
+		at = e.off + e.del
+	}
+	b.writeString(src[at:end])
+	return b.string()
+}

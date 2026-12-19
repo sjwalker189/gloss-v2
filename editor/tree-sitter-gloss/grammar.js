@@ -277,14 +277,37 @@ module.exports = grammar(Go, {
     // declared in another file; extend Square: Shape { ... } also declares
     // the interfaces the type implements. Of any other type (extend string,
     // extend Door<Closed>, extend<T Number> List<T>): extension methods
+    // impl User { ... }, impl<T> Box<T> { ... }, impl Shape for Sq { ... },
+    // and the older extend T { ... } and extend T: I, J { ... }.
     extend_declaration: ($) =>
       seq(
-        "extend",
+        choice("impl", "extend"),
         field("type_parameters", optional($.type_parameter_list)),
-        field("name", $._type),
-        optional(seq(":", commaSep1(field("interface", $._type)))),
+        choice(
+          seq(field("interface", $._type), "for", field("name", $._type)),
+          seq(field("name", $._type), optional(seq(":", commaSep1(field("interface", $._type))))),
+        ),
         field("body", $.method_block),
       ),
+
+    // (&self, x int): a method's receiver, first. (A plain self parses
+    // as a parameter of type self.)
+    parameter_list: ($) =>
+      seq(
+        "(",
+        optional(
+          seq(
+            choice(
+              seq($.self_parameter, repeat(seq(",", choice($.parameter_declaration, $.variadic_parameter_declaration)))),
+              commaSep1(choice($.parameter_declaration, $.variadic_parameter_declaration)),
+            ),
+            optional(","),
+          ),
+        ),
+        ")",
+      ),
+
+    self_parameter: ($) => seq("&", field("name", $.identifier)),
 
     // type Celsius float { fn fahrenheit() float { ... } }
     method_block: ($) =>

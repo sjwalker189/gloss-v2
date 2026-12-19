@@ -120,6 +120,7 @@
   "struct"
   "interface"
   "extend"
+  "impl"
 ] @keyword.type
 
 "fn" @keyword.function
@@ -300,6 +301,12 @@
 
 (extend_declaration
   name: (type_identifier) @type)
+
+(extend_declaration
+  interface: (type_identifier) @type)
+
+(self_parameter
+  name: (identifier) @variable.builtin)
 
 (extend_declaration
   name: (generic_type
