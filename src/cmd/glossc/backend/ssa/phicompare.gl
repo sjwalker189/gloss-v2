@@ -1,0 +1,354 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ssa;
+
+// phiCompare finds the blocks that branch on a comparison of a constant
+// with a phi of constants, and sends each path that knows the answer
+// straight to where the branch would send it.
+//
+// An enum's variant is a small integer, and code that makes a variant
+// and hands it on (Some(x) to map, map's result to unwrap, a function's
+// Result to ?) comes, once it is inlined, to
+//
+//	b: <- p q
+//	   tag = Phi <uint8> (Const8 [1]) x
+//	   v = Phi <int> a b
+//	   c = Eq8 <bool> tag (Const8 [0])
+//	   If c -> t u
+//
+// where p knows which way b will go. shortcircuitBlock does this for a
+// phi of booleans, as && and || make, in the shapes it knows how to
+// repair b's other phis in. Here p goes to u through a new block e,
+// and each other phi of b that is used after b is repaired in general:
+// it is a variable with one more definition (its argument from p, at
+// e), and a use of it takes what reaches it, through new phis where
+// paths from b and e meet. Nothing is copied, so no code grows: b has
+// only phis and its control.
+//
+// What the abstraction was is then gone: the variant is tested once,
+// where it was made.
+fn phiCompare(f: *Func) {
+	if !f.debugHashMatch() {
+		return;
+	}
+	// What one round repairs may be a phi of constants for the next (a
+	// chain of three calls is three rounds).
+	for var round = 0; round < 4; round++ {
+		var changed = false;
+		// Blocks added in the round wait for the next.
+		val n = len(f.blocks);
+		for i in n {
+			if threadBlock(f, f.blocks[i]) {
+				changed = true;
+			}
+		}
+		if !changed {
+			return;
+		}
+		// A loop whose way in knew it would not run is now cut off.
+		copyelim_(f);
+		deadcode_(f);
+		fuse(f, fuseTypePlain);
+	}
+}
+
+// decides reports which way a block that compares its phi with k goes
+// when the phi is a: known is false if a does not say.
+fn phiDecides(a: *Value, k: *Value, eq: bool) (taken: bool, known: bool) {
+	if k == nil {
+		if a.op != opConstBool {
+			return false, false;
+		}
+		return a.auxInt != 0, true;
+	}
+	if a.op != k.op {
+		return false, false;
+	}
+	return (a.auxInt == k.auxInt) == eq, true;
+}
+
+// A threaded is one path taken out of a block: the block that stands
+// on the new edge, and what each of the block's phis was along it.
+struct threaded {
+	e: *Block,
+	args: List<*Value>,
+}
+
+fn threadBlock(f: *Func, b: *Block) bool {
+	if b.kind != blockIf || len(b.preds) < 2 || b.succs[0].b == b.succs[1].b {
+		return false;
+	}
+	val c = b.controls[0];
+	if c.block != b || c.uses != 1 {
+		return false;
+	}
+	// The control is a phi of booleans, or a comparison of a phi with a
+	// constant.
+	var phi = c;
+	var k: *Value;
+	var eq = true;
+	if c.op != opPhi {
+		match c.op {
+			opEq8 | opEq16 | opEq32 | opEq64 => {},
+			opNeq8 | opNeq16 | opNeq32 | opNeq64 => eq = false,
+			_ => return false,
+		}
+		phi = c.args[0];
+		k = c.args[1];
+		if phi.op != opPhi {
+			phi = c.args[1];
+			k = c.args[0];
+		}
+		if phi.op != opPhi || phi.block != b {
+			return false;
+		}
+		match k.op {
+			opConst8 | opConst16 | opConst32 | opConst64 => {},
+			_ => return false,
+		}
+	}
+	var known = false;
+	for a in phi.args {
+		val _, ok = phiDecides(a, k, eq);
+		if ok {
+			known = true;
+			break;
+		}
+	}
+	if !known {
+		return false;
+	}
+	// b is its phis and its control. A mark of an inlined call can move
+	// to the blocks after it, when they are b's alone.
+	var phis: List<*Value>;
+	var marks = false;
+	for v in b.values {
+		if v == c && c != phi {
+			continue;
+		}
+		if v.op == opPhi {
+			phis = append(phis, v);
+			continue;
+		}
+		if v.op != opInlMark {
+			return false;
+		}
+		marks = true;
+	}
+	// A phi of b that is another's argument is its value a turn of a
+	// loop ago; once b has one way in, the two would be taken for the
+	// same value.
+	for w in phis {
+		for a in w.args {
+			if a != w && a.block == b && a.op == opPhi {
+				return false;
+			}
+		}
+	}
+	for e in b.succs {
+		if e.b == b || (marks && len(e.b.preds) != 1) {
+			return false;
+		}
+	}
+	if marks {
+		for var i = 0; i < len(b.values); i++ {
+			val m = b.values[i];
+			if m.op != opInlMark {
+				continue;
+			}
+			b.succs[1].b.newValue1I(m.pos, opInlMark, m.Type, m.auxInt, m.args[0]);
+			m.moveTo(b.succs[0].b, i);
+			i--;
+		}
+	}
+
+	var out: List<threaded>;
+	for len(b.preds) > 1 && phi.op == opPhi {
+		// A path that knows.
+		var at = -1;
+		var taken: bool;
+		for i, a in phi.args {
+			val way, ok = phiDecides(a, k, eq);
+			if ok && b.preds[i].b != b {
+				at = i;
+				taken = way;
+				break;
+			}
+		}
+		if at < 0 {
+			break;
+		}
+		val p = b.preds[at].b;
+		val pi = b.preds[at].i;
+		var te = b.succs[1];
+		if taken {
+			te = b.succs[0];
+		}
+		val t = te.b;
+
+		val args = make(List<*Value>, len(phis));
+		for j, w in phis {
+			if w.op == opPhi {
+				args[j] = w.args[at];
+			} else {
+				args[j] = w.args[0]; // every path's was the same
+			}
+		}
+		// p -> e -> t in place of p -> b.
+		val e = f.newBlock(blockPlain);
+		e.pos = p.pos;
+		b.removePred(at);
+		for w in phis {
+			if w.op == opPhi {
+				b.removePhiArg(w, at);
+			}
+		}
+		p.succs[pi] = Edge(e, 0);
+		e.preds = append(e.preds, Edge(p, pi));
+		e.addEdgeTo(t);
+		// t's phis have from e what they had from b, as it was along p.
+		for v in t.values {
+			if v.op != opPhi {
+				continue;
+			}
+			var a = v.args[te.i];
+			for j, w in phis {
+				if a == w {
+					a = args[j];
+					break;
+				}
+			}
+			v.addArg(a);
+		}
+		out = append(out, threaded(e, args));
+	}
+	if len(out) == 0 {
+		return marks;
+	}
+	f.invalidateCFG();
+
+	// Each phi used after b has a definition at each new block.
+	var live: List<int>;
+	for j, w in phis {
+		var here: i32 = 0;
+		if w == phi {
+			here = 1; // the control's
+		}
+		if w.uses > here {
+			live = append(live, j);
+		}
+	}
+	if len(live) == 0 {
+		return true;
+	}
+	val reach = make(List<phiReach>, len(phis));
+	for j in live {
+		reach[j] = phiReach(w: phis[j], b: b, at: make(Map<ID, *Value>));
+		for th in out {
+			reach[j].at[th.e.ID] = th.args[j];
+		}
+	}
+	val index = fn(a: *Value) int {
+		if a.block != b {
+			return -1;
+		}
+		for j in live {
+			if phis[j] == a {
+				return j;
+			}
+		}
+		return -1;
+	};
+	for var bi = 0; bi < len(f.blocks); bi++ {
+		val x = f.blocks[bi];
+		// (In b itself, a phi's argument from the end of a loop is
+		// what reaches the end of the loop.)
+		for var vi = 0; vi < len(x.values); vi++ {
+			val v = x.values[vi];
+			for ai, a in v.args {
+				val j = index(a);
+				if j < 0 {
+					continue;
+				}
+				var nv: *Value;
+				if v.op == opPhi {
+					nv = reach[j].atEnd(x.preds[ai].b);
+				} else {
+					nv = reach[j].atStart(x);
+				}
+				if nv != a {
+					v.setArg(ai, nv);
+				}
+			}
+		}
+		for ci, cv in x.controlValues() {
+			val j = index(cv);
+			if j >= 0 && x != b {
+				x.replaceControl(ci, reach[j].atStart(x));
+			}
+		}
+	}
+	// The phis that turned out to join one value are that value.
+	for j in live {
+		for var again = true; again; {
+			again = false;
+			for v in reach[j].made {
+				if v.op == opPhi && phielimValue(v) {
+					again = true;
+				}
+			}
+		}
+	}
+	return true;
+}
+
+// A phiReach finds which definition of a variable reaches a place: the
+// variable is the phi w of block b, also defined at the blocks of at.
+// Paths that meet with different definitions get a phi (Braun et al.,
+// Simple and Efficient Construction of Static Single Assignment Form).
+struct phiReach {
+	w: *Value,
+	b: *Block,
+	at: Map<ID, *Value>,   // by block: the variable at its end
+	made: List<*Value>,
+}
+
+impl phiReach {
+	fn atEnd(&self, x: *Block) *Value {
+		return self.atStart(x);
+	}
+
+	fn atStart(&self, x: *Block) *Value {
+		// Up through the blocks with one way in, to a definition or to
+		// where paths meet.
+		var x_ = x;
+		for var steps = 0; ; steps++ {
+			if x_ == self.b {
+				return self.w;
+			}
+			val have, ok = self.at[x_.ID];
+			if ok {
+				return have;
+			}
+			if len(x_.preds) != 1 {
+				break;
+			}
+			if steps > self.b.Func.numBlocks() {
+				return self.w; // a loop that nothing reaches
+			}
+			x_ = x_.preds[0].b;
+		}
+		if len(x_.preds) == 0 {
+			return self.w; // not reachable
+		}
+		val v = x_.newValue0(x_.pos, opPhi, self.w.Type);
+		self.at[x_.ID] = v;
+		self.made = append(self.made, v);
+		for e in x_.preds {
+			v.addArg(self.atStart(e.b));
+		}
+		return v;
+	}
+}
