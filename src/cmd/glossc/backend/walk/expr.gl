@@ -15,6 +15,7 @@ import "cmd/glossc/backend/noder";
 import "cmd/glossc/backend/objw";
 import "cmd/glossc/backend/reflectdata";
 import "cmd/glossc/backend/rttype";
+import "cmd/glossc/backend/ssa";
 import "cmd/glossc/backend/staticdata";
 import "cmd/glossc/backend/typecheck";
 import "cmd/glossc/backend/types";
@@ -654,6 +655,14 @@ fn walkCall1(n: *ir.CallExpr, init: *ir.Nodes) {
 	n.fun = walkExpr(n.fun, init);
 	walkExprList(args, init);
 
+	// The last argument that might call, if any.
+	var lastCall = -1;
+	for i, arg in args {
+		if mayCall(arg) {
+			lastCall = i;
+		}
+	}
+
 	for i, arg in args {
 		// Validate argument and parameter types match.
 		val param = params[i];
@@ -664,6 +673,19 @@ fn walkCall1(n: *ir.CallExpr, init: *ir.Nodes) {
 		// For any argument whose evaluation might require a function call,
 		// store that argument into a temporary variable,
 		// to prevent that calls from clobbering arguments already on the stack.
+		//
+		// But not a large value read from where it is (ms[i], p.field,
+		// *p), when nothing after it can call: the one call its
+		// evaluation might make is to panic, which is made, if at all,
+		// when its address is taken and before any argument is stored;
+		// and the value is copied from there to its place among the
+		// arguments at the call, with nothing between to change it. The
+		// temporary was a second copy of all of it: a method of a
+		// 128-byte value, called and not inlined, took 4 times what the
+		// same through a pointer did (misc/gloss/perf/zerocost, SelfFar).
+		if i == lastCall && !ssa.canSSA(param.Type) && readsInPlace(arg) {
+			continue;
+		}
 		if mayCall(arg) {
 			// assignment of arg to Temp
 			val tmp = typecheck.tempAt(base.pos, ir.curFunc, param.Type);
@@ -1253,4 +1275,29 @@ fn usefield(n: *ir.SelectorExpr) {
 		ir.curFunc.fieldTrack = make(Map<*obj.LSym, struct{}>);
 	}
 	ir.curFunc.fieldTrack[sym] = struct{}();
+}
+
+// readsInPlace reports whether n is a variable, or an element, a field
+// or the target of a pointer reached from one with no call on the way:
+// something that has an address, and whose evaluation does nothing but
+// find it (or panic).
+fn readsInPlace(n: ir.Node) bool {
+	if base.flag.cfg.instrumenting || len(n.init()) != 0 {
+		return false;
+	}
+	match n.op() {
+		ir.oname => {
+			val n = n.(*ir.Name);
+			return n.class == ir.pauto || n.class == ir.pparam || n.class == ir.pextern;
+		}
+		ir.oliteral => return true,
+		ir.odot | ir.odotptr => return readsInPlace(n.(*ir.SelectorExpr).x),
+		ir.oderef => return readsInPlace(n.(*ir.StarExpr).x),
+		ir.oconvnop => return readsInPlace(n.(*ir.ConvExpr).x),
+		ir.oindex => {
+			val n = n.(*ir.IndexExpr);
+			return !n.x.Type().isMap() && readsInPlace(n.x) && readsInPlace(n.index);
+		}
+		_ => return false,
+	}
 }
