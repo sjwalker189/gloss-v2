@@ -776,7 +776,7 @@ extend Checker {
 					self.error(t.syntax(), `cannot assign to ${t.syntax().text()}`)
 				} else if self.shrunk && isSome(self.narrowedPrefix(t.syntax().text())) {
 					val k = self.narrowedPrefix(t.syntax().text()).unwrap("")
-					self.error(t.syntax(), `cannot assign to ${strings.trimSpace(t.syntax().text())} in a case of switch typeof(${k}): its type is narrowed there`)
+					self.error(t.syntax(), `cannot assign to ${strings.trimSpace(t.syntax().text())} in an arm of match typeof(${k}): its type is narrowed there`)
 				} else if x.readonly {
 					self.error(t.syntax(), `cannot assign to ${t.syntax().text()}: ${self.readonlyReason(t)}`)
 				}
@@ -1772,36 +1772,50 @@ extend Checker {
 				}
 			}
 		}
-		if val Some(missing) = self.missingCase(subject, m.arms()) {
+		// match typeof(x): x's type's members, or None for an interface.
+		var members = Option<List<types.Type>>.None
+		if typeofMatch {
+			members = self.typeofMembers(must(m.subject()), subject)
+		} else if val Some(missing) = self.missingCase(subject, m.arms()) {
 			self.error(m.syntax(), `match on ${subject.string()} is not exhaustive: missing case ${missing}`)
 		}
+		var covered List<types.Type>
 		var result = hint
 		var any = false
 		for arm in m.arms() {
 			val outer = self.scope
 			self.scope = types.newScope(Some(outer))
-			if val Some(p) = arm.pattern() {
-				// match typeof(x) of an interface or a type parameter: the
-				// arms are types; with one, x has it in the arm.
-				if typeofMatch && !isUnionType(subject) {
-					val ts = self.ifaceArmTypes(p)
-					if len(ts) == 1 {
-						if val Some(Some(at)) = ts.first() {
-							if val Some(ast.Expr.Name(n)) = matchedName(m.subject()) {
-								if val Some(tok) = n.name() {
-									val nv = &types.Var(name: tok.text(), typ: at, pkg: Some(self.pkg), isVal: true)
-									self.scope.elems[tok.text()] = nv
-									self.recordImplicit(arm.syntax(), nv)
-								}
+			val savedPaths = self.pathNarrow
+			if typeofMatch && arm.pattern().isSome() {
+				// match typeof(x): the arms are types; with one, x (or the
+				// path x.f) has it in the arm.
+				val ts = self.typeofArmTypes(must(arm.pattern()), members, subject)
+				for t in ts {
+					if val Some(x) = t {
+						covered.push(x)
+					}
+				}
+				if len(ts) == 1 {
+					if val Some(Some(at)) = ts.first() {
+						if val Some(ast.Expr.Name(n)) = matchedName(m.subject()) {
+							if val Some(tok) = n.name() {
+								self.narrow(tok.text(), at, arm.syntax())
 							}
+						} else if val Some(path) = typeofPath(must(m.subject())) {
+							var pm = Map<string, types.Type>({})
+							for k, v in savedPaths {
+								pm[k] = v
+							}
+							pm[path] = at
+							self.pathNarrow = pm
 						}
 					}
-				} else {
-					self.pattern(p, subject)
 				}
+			} else if val Some(p) = arm.pattern() {
+				self.pattern(p, subject)
 				// int => ..., List<JSON> => ...: a type arm, on a union.
 				if val Some(at) = self.armType(p, subject) {
-					if val Some(ast.Expr.Name(n)) = m.subject() {
+					if val Some(ast.Expr.Name(n)) = matchedName(m.subject()) {
 						if val Some(tok) = n.name() {
 							val nv = &types.Var(name: tok.text(), typ: at, pkg: Some(self.pkg), isVal: true)
 							self.scope.elems[tok.text()] = nv
@@ -1872,12 +1886,83 @@ extend Checker {
 					},
 				}
 			}
+			self.pathNarrow = savedPaths
 			self.scope = outer
+		}
+		if typeofMatch && !m.arms().any(a => isWildcardArm(a)) {
+			match members {
+				Some(ms) => for mt in ms {
+					if !covered.any(c => types.identical(c, mt)) {
+						self.error(m.syntax(), `match ${strings.trimSpace(must(m.subject()).syntax().text())} is not exhaustive: missing case ${self.localString(mt)}`)
+						break
+					}
+				},
+				None => if subject != types.Invalid {
+					self.error(m.syntax(), `match ${strings.trimSpace(must(m.subject()).syntax().text())} needs a _ arm: ${self.localString(subject)} has any number of types`)
+				},
+			}
 		}
 		if any {
 			return value(result ?? types.Invalid)
 		}
 		return noValue()
+	}
+
+	// typeofMembers returns the types of x in match typeof(x) (None for
+	// an interface's), reporting a value that has one type.
+	mut fn typeofMembers(s ast.Expr, st types.Type) ?List<types.Type> {
+		if st == types.Invalid {
+			return None
+		}
+		if val tp, ok = types.unalias(st).(*types.TypeParam); ok {
+			// (T any: any number of types.)
+			val ms = setMembers(tp.constraint)
+			if len(ms) == 0 {
+				return None
+			}
+			return Some(ms)
+		}
+		if val u, ok = st.underlying().(*types.Union); ok {
+			return Some(u.members)
+		}
+		if val _, ok = st.underlying().(*types.Interface); ok {
+			return None
+		}
+		var text = strings.trimSpace(s.syntax().text())
+		text = strings.trimSuffix(strings.trimPrefix(text, "typeof("), ")")
+		self.error(s.syntax(), `typeof(${text}): ${st.string()} is not a union, interface or type parameter value`)
+		return None
+	}
+
+	// typeofArmTypes returns the types an arm of match typeof(x) names
+	// (None for nil): members of x's type, if it has them.
+	mut fn typeofArmTypes(p ast.Pattern, members ?List<types.Type>, subject types.Type) List<?types.Type> {
+		var out List<?types.Type>
+		for t in self.ifaceArmTypes(p) {
+			match t {
+				Some(at) => {
+					if val Some(ms) = members {
+						var found = Option<types.Type>.None
+						for mt in ms {
+							if found.isNone() && sameArmType(mt, at) {
+								found = Some(mt)
+							}
+						}
+						match found {
+							Some(mt) => out.push(Some(mt)),
+							None => {
+								self.error(p.syntax(), `${self.localString(at)} is not one of the types of ${self.localString(subject)}`)
+								out.push(Some(at))
+							},
+						}
+					} else {
+						out.push(Some(at))
+					}
+				},
+				None => out.push(None),
+			}
+		}
+		return out
 	}
 
 	// pattern checks a pattern against a value of type t, declaring its
@@ -2729,6 +2814,14 @@ fn terminates(list List<ast.Stmt>) bool {
 		return switchTerminates(sw)
 	case .Labeled(l):
 		if val Some(inner) = l.stmt() {
+			// L: { ... break L ... } goes on after the block.
+			if val .Block(_) = inner {
+				if val Some(lt) = l.label() {
+					if breaksTo(inner.syntax(), lt.text()) {
+						return false
+					}
+				}
+			}
 			return terminates([inner])
 		}
 		return false
@@ -3052,7 +3145,10 @@ extend Checker {
 		match p {
 			Wildcard(_) => {},
 			Type(tp) => if val Some(tr) = tp.typ() {
-				out.push(Some(self.typeOf(tr, self.scope)))
+				val t = self.typeOf(tr, self.scope)
+				// (Lowering reads the arm's type here.)
+				self.recordType(p.syntax(), typeOperand(t))
+				out.push(Some(t))
 			},
 			Or(op) => for alt in op.alternatives() {
 				out.push(...self.ifaceArmTypes(alt))
@@ -3068,16 +3164,32 @@ extend Checker {
 				val text = strings.trimSpace(p.syntax().text())
 				val path = strings.split(text, ".")
 				var found = Option<types.Type>.None
-				val toks = p.syntax().tokens()
-				if val Some((_, o)) = self.scope.lookupParent(path[0]) {
-					if len(path) == 1 {
-						if val tn, ok = o.(*types.TypeName); ok {
-							if len(toks) > 0 {
-								self.recordUse(toks[0], tn)
+				if len(path) == 1 {
+					found = self.typeCaseName(p.syntax())
+					// Node<I>, List<Node<I>>: instantiated.
+					if val Some(args) = p.syntax().firstChild(cst.NodeKind.GenericArgList) {
+						val nodes = args.children().filter(c => ast.typeRef(c).isSome() || ast.expr(c).isSome()).collect()
+						val toks = p.syntax().tokens()
+						if val Some(t) = found {
+							if val Some((_, o)) = self.scope.lookupParent(toks[0].text()) {
+								if types.isCollectionName(o) {
+									found = Some(self.collectionType(toks[0], p.syntax(), nodes, self.scope))
+								} else {
+									var targs List<types.Type>
+									for c in nodes {
+										if val Some(tr) = ast.typeRef(c) {
+											targs.push(self.typeOf(tr, self.scope))
+										} else {
+											targs.push(types.Invalid)
+										}
+									}
+									found = Some(types.instantiate(t, targs))
+								}
 							}
-							found = Some(tn.objType())
 						}
-					} else if val pn, ok = o.(*types.PkgName); ok && len(path) == 2 {
+					}
+				} else if val Some((_, o)) = self.scope.lookupParent(path[0]) {
+					if val pn, ok = o.(*types.PkgName); ok && len(path) == 2 {
 						if val Some(x) = pn.imported.scope.lookup(path[1]) {
 							if val tn, ok = x.(*types.TypeName); ok {
 								found = Some(tn.objType())
@@ -3086,7 +3198,10 @@ extend Checker {
 					}
 				}
 				match found {
-					Some(t) => out.push(Some(t)),
+					Some(t) => {
+						self.recordType(p.syntax(), typeOperand(t))
+						out.push(Some(t))
+					},
 					None => self.error(p.syntax(), `${text} is not a type`),
 				}
 			},
@@ -3119,5 +3234,76 @@ extend Checker {
 	}
 }
 
+extend Checker {
+	// typeCaseName resolves the name n (an arm of match typeof(x)) as a
+	// type: a type of the package's or the universe's, before a
+	// package-level function of the same name (log's error), or a pub
+	// type by its Go name (Cstring for cstring).
+	mut fn typeCaseName(n cst.Node) ?types.Type {
+		val toks = n.tokens()
+		if len(toks) == 0 {
+			return None
+		}
+		val tok = toks[0]
+		val name = tok.text()
+		var obj = Option<types.Object>.None
+		if val Some((_, o)) = self.scope.lookupParent(name) {
+			if val _, ok = o.(*types.TypeName); ok {
+				obj = Some(o)
+			} else if val Some(b) = types.universeScope().lookup(name) {
+				if val _, ok = b.(*types.TypeName); ok {
+					obj = Some(b)
+				}
+			}
+		} else if val Some(o) = self.pkg.scope.lookup(flipCase(name)) {
+			obj = Some(o)
+		}
+		if val Some(o) = obj {
+			if val tn, ok = o.(*types.TypeName); ok {
+				self.recordUse(tok, tn)
+				return Some(tn.objType())
+			}
+		}
+		return None
+	}
+}
+
 // NoSwitch is the error a switch gets in a file of `;`s.
 const NoSwitch = "Gloss has no switch: use match (match x { 1 | 2 => ..., _ => ... }), or if/else if for conditions"
+
+// sameArmType reports whether a type an arm names is the member m: the
+// same type, or an instance of the same generic type.
+fn sameArmType(m types.Type, t types.Type) bool {
+	if types.identical(m, t) {
+		return true
+	}
+	if val mn, ok = types.unalias(m).(*types.Named); ok {
+		if val tn, ok2 = types.unalias(t).(*types.Named); ok2 {
+			return (mn.origin ?? mn) == (tn.origin ?? tn) && len(tn.targs) == 0
+		}
+	}
+	return false
+}
+
+fn isWildcardArm(a ast.MatchArm) bool {
+	if val Some(ast.Pattern.Wildcard(_)) = a.pattern() {
+		return isNone(a.guard())
+	}
+	return false
+}
+
+// breaksTo reports whether n holds break label.
+fn breaksTo(n cst.Node, label string) bool {
+	for c in n.children() {
+		if c.kind() == cst.NodeKind.BreakStmt {
+			val ts = c.tokens()
+			if len(ts) >= 2 && ts[1].text() == label {
+				return true
+			}
+		}
+		if breaksTo(c, label) {
+			return true
+		}
+	}
+	return false
+}
