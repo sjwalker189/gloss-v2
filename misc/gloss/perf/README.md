@@ -42,3 +42,14 @@ both counting what earlier pins used up.
 misc/gloss/perfgate.sh           # both
 misc/gloss/perfgate.sh runtime   # one
 ```
+
+## Abstractions that cost nothing
+
+`zerocost` holds pairs of functions that compute the same thing, one
+with an abstraction of the language or the prelude (`pipelineAbs`: a
+lazy `filter().map().reduce()`), one written out by hand without it
+(`pipelineHand`: a loop). `../zerocost.sh` runs them and fails if an
+abstraction takes more than a quarter longer than its twin; CI runs it.
+`zerocost/known` lists the pairs that are not there yet, each held to
+about what it measured when it was listed. A new abstraction gets a
+pair; a pair comes off the list when its cost is gone.

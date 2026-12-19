@@ -65,6 +65,9 @@ the tag without `bootstrap-`), `gloss-bootstrap-<os>-<arch>.tar.gz` and
   The anchor file says how to move the pin, and holds, with its
   reason, any benchmark's own limit on a platform (the same machine
   code can run slower at another address);
+- `misc/gloss/zerocost.sh`: an abstraction takes no more than a quarter
+  longer than the same thing written out by hand, for each pair of
+  `misc/gloss/perf/zerocost` not in its list of known costs;
 - the tests (`misc/gloss/testgloss`, `gloss test ./gloss/... ./cmd/glossc/...`).
 
 Some golden files are per architecture (`gloss/std/math`'s
