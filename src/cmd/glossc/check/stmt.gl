@@ -520,7 +520,11 @@ extend Checker {
 		}
 	}
 
-	mut fn localValue(vd ast.ValueDecl, isConst bool) {
+	mut fn localValue(vd ast.ValueDecl, isConst0 bool) {
+		// val x: T = v: a val, as val x = v is.
+		val toks = vd.syntax().tokens()
+		val isVal = len(toks) > 0 && toks[0].text() == "val"
+		val isConst = isConst0 || isVal
 		val names = vd.names()
 		if len(names) > 1 {
 			var t = types.Invalid
@@ -574,6 +578,9 @@ extend Checker {
 					t = types.defaultType(x.typ)
 				} else {
 					self.assign(x, t, e.syntax(), "declaration")
+					if isVal && self.typedConst(n, t, x, true) {
+						return
+					}
 				}
 			} else if isNone(vd.typ()) {
 				self.errorTok(n, `${n.text()} needs a type or a value`)
@@ -588,6 +595,28 @@ extend Checker {
 				self.unassigned.push(lv)
 			}
 		}
+	}
+
+	// typedConst declares val n: t = x, x a constant of a basic type t,
+	// as a constant (as val n = x is), reporting whether it did.
+	mut fn typedConst(n cst.SyntaxToken, t types.Type, x Operand, isVal bool) bool {
+		if !isVal || x.mode != Mode.Constant || n.text() == "_" {
+			return false
+		}
+		if val _, ok = t.underlying().(*types.Basic); !ok {
+			return false
+		}
+		if val Some(cv) = x.val {
+			if val Err(_) = types.assignable(x.typ, t) {
+				return false
+			}
+			val dc = &types.Const(name: n.text(), typ: t, pkg: Some(self.pkg), pos: self.posOf(n), value: cv)
+			self.scope.insert(dc)
+			self.recordDef(n, dc)
+			self.localConsts.push((dc, n))
+			return true
+		}
+		return false
 	}
 
 	// refutableIfInit reports a pattern that could fail to match in
@@ -1540,8 +1569,10 @@ extend Checker {
 	mut fn isOpen(t types.Type) bool {
 		switch val u = types.unalias(t); typeof(u) {
 		case *types.TypeParam:
+			// (In impl<T> Box<T>, T names Box's parameter by an object of
+			// its own.)
 			if val Some((_, o)) = self.scope.lookupParent(u.obj.name) {
-				return o != u.obj
+				return o != u.obj && o.objType() != u
 			}
 			return true
 		case *types.Slice:
@@ -1989,8 +2020,9 @@ extend Checker {
 					}
 					// A constant's name is compared, not bound.
 					if val Some(k) = self.constNamed(n.text()) {
+						self.uses[k] = true
 						self.recordUse(n, k)
-						self.recordType(b.syntax(), constantOf(t, k.value))
+						self.recordType(b.syntax(), constantOf(patternConstType(t, k.typ), k.value))
 						return
 					}
 					val bv = &types.Var(name: n.text(), typ: t, pkg: Some(self.pkg), pos: self.posOf(n), isVal: true)
@@ -2564,8 +2596,17 @@ extend Checker {
 		// pkg.C, i8.Max of a value that isn't an enum: the constant,
 		// compared.
 		if val _, isEnum = derefEnum(t).underlying().(*types.Enum); !isEnum && len(path) == 2 && len(vp.args()) == 0 && len(vp.fields()) == 0 {
-			if val Some(v) = self.pathConst(path[0], name) {
-				self.recordType(vp.syntax(), constantOf(t, v))
+			if val Some((v, kt)) = self.pathConst(path[0], name) {
+				self.recordType(vp.syntax(), constantOf(patternConstType(t, kt), v))
+				return
+			}
+		}
+		// Max of a value that isn't an enum: the constant, compared.
+		if val _, isEnum = derefEnum(t).underlying().(*types.Enum); !isEnum && len(path) == 1 && len(vp.args()) == 0 && len(vp.fields()) == 0 {
+			if val Some(k) = self.constNamed(name) {
+				self.uses[k] = true
+				self.recordUse(path[0], k)
+				self.recordType(vp.syntax(), constantOf(patternConstType(t, k.typ), k.value))
 				return
 			}
 		}
@@ -3018,6 +3059,13 @@ extend Checker {
 			if val k, ok = o.(*types.Const); ok {
 				return Some(k)
 			}
+			return None
+		}
+		// None for pub const none, by its Go name (as an expression may).
+		if val Some((_, o)) = self.scope.lookupParent(flipCase(name)) {
+			if val k, ok = o.(*types.Const); ok && k.name != name {
+				return Some(k)
+			}
 		}
 		return None
 	}
@@ -3061,7 +3109,7 @@ extend Checker {
 				if lp.isNegative() {
 					val_ = constant.unaryOp(token.SUB, cv, 0)
 				}
-				val typ = switch { case t == types.Invalid: ut; default: t }
+				val typ = switch { case t == types.Invalid: ut; default: patternConstType(t, ut) }
 				self.recordType(lp.syntax(), constantOf(typ, val_))
 			}
 		}
@@ -3149,7 +3197,17 @@ extend Checker {
 				val t = self.typeOf(tr, self.scope)
 				// (Lowering reads the arm's type here.)
 				self.recordType(p.syntax(), typeOperand(t))
-				out.push(Some(t))
+				// *A | *B written as one type: its types, each an arm's.
+				if val u, ok = t.(*types.Union); ok {
+					for mt in u.members {
+						out.push(Some(mt))
+					}
+					if u.hasNil {
+						out.push(None)
+					}
+				} else {
+					out.push(Some(t))
+				}
 			},
 			Or(op) => for alt in op.alternatives() {
 				out.push(...self.ifaceArmTypes(alt))
@@ -3214,20 +3272,22 @@ extend Checker {
 extend Checker {
 	// pathConst returns the constant q.name names: a package's constant,
 	// or a numeric type's (i8.Max).
-	mut fn pathConst(q cst.SyntaxToken, name string) ?constant.Value {
+	mut fn pathConst(q cst.SyntaxToken, name string) ?(constant.Value, types.Type) {
 		if val Some((_, o)) = self.scope.lookupParent(q.text()) {
 			if val pn, ok = o.(*types.PkgName); ok {
 				if val Some(x) = pn.imported.scope.lookup(name) {
 					if val k, ok = x.(*types.Const); ok {
 						self.recordUse(q, pn)
-						return Some(k.value)
+						return Some((k.value, k.typ))
 					}
 				}
 				return None
 			}
 			if val tn, ok = o.(*types.TypeName); ok {
 				if val b, ok = tn.objType().underlying().(*types.Basic); ok {
-					return basicConst(b, name)
+					if val Some(v) = basicConst(b, name) {
+						return Some((v, tn.objType()))
+					}
 				}
 			}
 		}
@@ -3307,4 +3367,14 @@ fn breaksTo(n cst.Node, label string) bool {
 		}
 	}
 	return false
+}
+
+// patternConstType is the type of a constant pattern of a match on a
+// value of type t: t, or the constant's own (default) type on an
+// interface, which no constant has.
+fn patternConstType(t types.Type, kt types.Type) types.Type {
+	if types.isInterface(t) {
+		return types.defaultType(kt)
+	}
+	return t
 }
