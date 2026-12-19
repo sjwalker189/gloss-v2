@@ -125,8 +125,10 @@ Run `selfhost.bash` before pushing any change to the compiler, assembler,
 linker or build command. It checks that the toolchain is a fixed point:
 the first and second builds must come out byte-identical.
 
-Compile speed is a design goal. When you change the compiler, compare
-compile times before and after.
+Compile speed and the speed of built programs are design goals, and CI
+holds both to a pinned release: run `misc/gloss/perfgate.sh` after a
+change to the compiler, the runtime or the standard library
+(`misc/gloss/perf/baseline.md` has where Gloss stands against Go).
 
 ### Where things live
 

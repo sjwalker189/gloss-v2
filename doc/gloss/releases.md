@@ -56,9 +56,13 @@ the tag without `bootstrap-`), `gloss-bootstrap-<os>-<arch>.tar.gz` and
 - `misc/gloss/selfhost.bash`: the installed toolchain builds the
   toolchain, that one builds it again, and the two must be the same
   bytes (the compiler has reached its fixed point);
-- `misc/gloss/compiletime.sh`: building the compiler with the tree's
-  toolchain takes no more than 10% longer than with the bootstrap
-  release's;
+- `misc/gloss/perfgate.sh`, the performance gates. Both measure the
+  tree against the release `misc/gloss/perf/anchor` pins, and count
+  what earlier pins had already used, so the limits are on the total
+  change since the first pin: building the compiler may take 10% more
+  CPU time (`compiletime.sh`), and the benchmarks of `misc/gloss/perf`
+  may run 5% slower overall, none of them 30% slower (`runtime.sh`).
+  The anchor file says how to move the pin;
 - the tests (`misc/gloss/testgloss`, `gloss test ./gloss/... ./cmd/glossc/...`).
 
 Some golden files are per architecture (`gloss/std/math`'s

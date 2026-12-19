@@ -8,25 +8,31 @@
 # to build the same sources: both compile, assemble and link this tree's
 # cmd/glossc and everything it imports, from scratch (-a).
 #
-#	misc/gloss/compiletime.sh [-max ratio] [-runs n] bootstrap-dir
+#	misc/gloss/compiletime.sh [-max ratio] [-spent ratio] [-runs n] bootstrap-dir
 #
 # The runs alternate between the two toolchains, so drift in the
-# machine's speed shows up in both. It prints the fastest run of each and
-# their ratio, and fails when the tree's toolchain is more than -max
-# (default 1.10, so 10%) slower. bootstrap-dir is a toolchain as
-# install.sh takes it (misc/gloss/fetch-bootstrap.sh prints one).
+# machine's speed shows up in both. It measures CPU time (user and
+# system, of the build and every tool it runs), which a busy machine
+# changes less than the time on the clock; it prints the least of each
+# toolchain's runs and their ratio, and fails when the ratio times
+# -spent (default 1) is more than -max (default 1.10, so 10%).
+# misc/gloss/perfgate.sh runs it with the anchor's numbers.
+# bootstrap-dir is a toolchain as install.sh takes it
+# (misc/gloss/fetch-bootstrap.sh prints one).
 set -euo pipefail
 max=1.10
+spent=1
 runs=3
 while [ $# -gt 1 ]; do
 	case $1 in
 	-max) max=$2; shift 2 ;;
+	-spent) spent=$2; shift 2 ;;
 	-runs) runs=$2; shift 2 ;;
 	*) break ;;
 	esac
 done
 if [ $# -ne 1 ]; then
-	echo "usage: compiletime.sh [-max ratio] [-runs n] bootstrap-dir" >&2
+	echo "usage: compiletime.sh [-max ratio] [-spent ratio] [-runs n] bootstrap-dir" >&2
 	exit 2
 fi
 boot=$(cd "$1" && pwd)
@@ -56,28 +62,19 @@ for name in new old; do
 	done
 done
 
-# now: the time in seconds, to the millisecond where the shell or perl
-# can tell it.
-now() {
-	if [ -n "${EPOCHREALTIME:-}" ]; then
-		echo "$EPOCHREALTIME"
-	elif command -v perl >/dev/null 2>&1; then
-		perl -MTime::HiRes=time -e 'printf "%.3f\n", time'
-	else
-		date +%s
-	fi
-}
-
 # build name: one build of cmd/glossc with that root's toolchain; prints
-# the seconds it took.
+# the CPU seconds and the seconds on the clock it took.
 build() {
 	r=$work/$1
 	rm -rf "$work/cache-$1"
-	start=$(now)
-	(cd "$work" && GLOSSROOT=$r GOROOT=$r GLOSSCACHE=$work/cache-$1 \
-		"$r/bin/gloss" build -a -trimpath -o "$work/glossc-$1" cmd/glossc) >&2
-	end=$(now)
-	echo "$start $end" | awk '{printf "%.2f\n", $2 - $1}'
+	TIMEFORMAT='%U %S %R'
+	if ! { time (cd "$work" && GLOSSROOT=$r GOROOT=$r GLOSSCACHE=$work/cache-$1 \
+		"$r/bin/gloss" build -a -trimpath -o "$work/glossc-$1" cmd/glossc >&2); } 2>"$work/time-$1"; then
+		cat "$work/time-$1" >&2
+		echo "compiletime.sh: the $1 toolchain didn't build cmd/glossc" >&2
+		kill $$
+	fi
+	tail -n 1 "$work/time-$1" | awk '{printf "%.2f %.2f\n", $1 + $2, $3}'
 }
 
 # least a b: the smaller of a and b, a being "" before the first run.
@@ -93,18 +90,19 @@ best_new=
 best_old=
 for i in $(seq "$runs"); do
 	for name in old new; do
-		t=$(build $name)
-		echo "run $i $name: ${t}s" >&2
+		read -r cpu wall <<<"$(build $name)"
+		echo "run $i $name: ${cpu}s CPU, ${wall}s" >&2
 		if [ $name = new ]; then
-			best_new=$(least "$best_new" "$t")
+			best_new=$(least "$best_new" "$cpu")
 		else
-			best_old=$(least "$best_old" "$t")
+			best_old=$(least "$best_old" "$cpu")
 		fi
 	done
 done
 ratio=$(echo "$best_new $best_old" | awk '{printf "%.3f", $1 / $2}')
-echo "build cmd/glossc: tree ${best_new}s, bootstrap ${best_old}s, ratio $ratio (max $max)"
-if awk -v r="$ratio" -v m="$max" 'BEGIN { exit !(r > m) }'; then
-	echo "compiletime.sh: the tree's toolchain is more than $max times slower than the bootstrap's" >&2
+total=$(echo "$ratio $spent" | awk '{printf "%.3f", $1 * $2}')
+echo "build cmd/glossc: tree ${best_new}s CPU, bootstrap ${best_old}s CPU, ratio $ratio, with spent $spent: $total (max $max)"
+if awk -v r="$total" -v m="$max" 'BEGIN { exit !(r > m) }'; then
+	echo "compiletime.sh: the tree's toolchain compiles more than $max times slower than the anchor" >&2
 	exit 1
 fi
