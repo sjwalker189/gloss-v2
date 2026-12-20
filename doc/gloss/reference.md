@@ -2088,7 +2088,8 @@ A match must be **exhaustive**: for every possible value some arm
 without a condition must match. The compiler checks this for an enum
 (every variant), a union (every member type), a `bool` (both values),
 an `Option` and `Result`, a list (every length) and tuples of those,
-and names a case that is missing. Any other type needs a `_` arm or
+and names a case that is missing. Any other type (a number, a
+string, an interface such as `error`, a pointer) needs a `_` arm or
 an arm that is a bare name.
 
 An arm that no value can get to is an error where the compiler sees
@@ -2282,7 +2283,7 @@ fail, in `val` and `var`.
 | `_` | anything | nothing |
 | `name` | anything | the value, as `name` |
 | a literal: `0`, `"go"`, `'a'`, `true`, `nil` | a value equal to it | |
-| a constant's name | a value equal to the constant | |
+| a constant's name | a value equal to the constant, by `==` | |
 | `Variant` | that variant of an enum, with any payload | |
 | `Variant(p, q)` | that variant, its payload matching `p` and `q` in order | what `p` and `q` bind |
 | `Variant(field: p)` | that variant, the named field matching `p`; fields left out are not tested, and the two forms do not mix | what `p` binds |
@@ -2294,8 +2295,41 @@ fail, in `val` and `var`.
 
 A name in a pattern is a new `val`, unless it is the name of a
 variant of the enum being matched or of a constant, which is tested
-instead. Patterns nest to any depth. An enum's variants are written
-without the enum's name.
+instead. The constant may be a computed one
+([Constants](#constants)), such as a package's error, if `==`
+compares its type. A name that starts with a capital letter is never
+a new `val`: it is a variant or a constant, or an error. A variable
+is not tested by a pattern; a condition does that, `x if x == limit`.
+Patterns nest to any depth. An enum's variants are written without
+the enum's name.
+
+```gloss
+import "errors";
+import "fmt";
+
+const ErrEmpty = errors.new("empty");
+const Limit = 3;
+
+fn describe(r: Result<int, error>) string {
+	match r {
+		Ok(Limit) => "at the limit",
+		Ok(n) if n > Limit => "over",
+		Ok(n) => `under by ${Limit - n}`,
+		Err(ErrEmpty) => "nothing there",
+		Err(e) => e.error(),
+	}
+}
+
+fn main() {
+	fmt.println(describe(Ok(3)), describe(Ok(9)), describe(Ok(1)));
+	fmt.println(describe(Err(ErrEmpty)), describe(Err(errors.new("broken"))));
+}
+```
+
+```output
+at the limit over under by 2
+nothing there broken
+```
 
 `val a, b = t` takes a tuple apart and `val [x, ...rest] = xs` a
 list; the second panics if the list has too few elements. A variant

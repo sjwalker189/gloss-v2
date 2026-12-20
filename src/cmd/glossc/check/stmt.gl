@@ -2176,6 +2176,11 @@ impl Checker {
 						self.recordType(b.syntax(), constantOf(patternConstType(t, k.typ), k.value));
 						return;
 					}
+					// A computed constant's too.
+					if val Some(v) = self.fixedNamed(n.text()) {
+						self.fixedPattern(b.syntax(), n, v, t);
+						return;
+					}
 					val bv = &types.Var(name: n.text(), typ: t, pkg: Some(self.pkg), pos: self.posOf(n), isVal: true);
 					self.scope.elems[n.text()] = bv;
 					self.recordDef(n, bv);
@@ -2551,6 +2556,14 @@ impl Checker {
 						return Some("nil");
 					}
 				}
+				*types.Interface | *types.Pointer | *types.Signature | *types.MapType | *types.Chan => {
+					// A value of an interface, a pointer: only an arm
+					// that matches anything covers the rest. (Code
+					// translated from Go has switches without a default.)
+					if !translatedPkg(self.pkg.path) {
+						return Some("_");
+					}
+				}
 				_ => {},
 			}
 		}
@@ -2627,6 +2640,9 @@ impl Checker {
 					if val Some(_) = self.constNamed(n) {
 						return false;
 					}
+					if val Some(_) = self.fixedNamed(n) {
+						return false;
+					}
 				}
 				return true;
 			},
@@ -2646,6 +2662,9 @@ impl Checker {
 				}
 				if val Some(n) = b.name() {
 					if val Some(_) = self.constNamed(n.text()) {
+						return [];
+					}
+					if val Some(_) = self.fixedNamed(n.text()) {
 						return [];
 					}
 				}
@@ -2787,6 +2806,22 @@ impl Checker {
 				self.recordType(vp.syntax(), constantOf(patternConstType(t, kt), v));
 				return;
 			}
+			// pkg.ErrEmpty: a computed constant of the package.
+			if val Some((_, o)) = self.scope.lookupParent(path[0].text()) {
+				if val pn, ok = o.(*types.PkgName); ok {
+					if val Some(x) = pn.imported.scope.lookup(name) {
+						if val v, ok = x.(*types.Var); ok && v.fixed {
+							self.recordUse(path[0], pn);
+							pn.used = true;
+							if !v.pub_ {
+								self.errorTok(path[1], `${name} is not pub in package ${pn.imported.name}`);
+							}
+							self.fixedPattern(vp.syntax(), path[1], v, t);
+							return;
+						}
+					}
+				}
+			}
 		}
 		// Max of a value that isn't an enum: the constant, compared.
 		if val _, isEnum = derefEnum(t).underlying().(*types.Enum); !isEnum && len(path) == 1 && len(vp.args()) == 0 && len(vp.fields()) == 0 {
@@ -2794,6 +2829,10 @@ impl Checker {
 				self.uses[k] = true;
 				self.recordUse(path[0], k);
 				self.recordType(vp.syntax(), constantOf(patternConstType(t, k.typ), k.value));
+				return;
+			}
+			if val Some(v) = self.fixedNamed(name) {
+				self.fixedPattern(vp.syntax(), path[0], v, t);
 				return;
 			}
 		}
@@ -2817,6 +2856,18 @@ impl Checker {
 			}
 		} else if val _, ok = t.underlying().(*types.Struct); ok {
 			self.error(vp.syntax(), `a pattern takes apart an enum, a tuple or a list, and this is a struct, ${t.string()}: name the value and read its fields`);
+		}
+		// A name that is no constant, against a value that is no enum's:
+		// there is nothing for it to test.
+		if t != types.Invalid && !self.patternNamed(vp, t) {
+			val text = strings.trimSpace(vp.syntax().text());
+			var why = "a pattern tests for a literal, a constant or an enum's variant";
+			if val Some((_, o)) = self.scope.lookupParent(name) {
+				if val _, ok = o.(*types.Var); ok && len(path) == 1 {
+					why = `${name} is a variable, and a pattern tests for a constant: write a condition, x if x == ${name}`;
+				}
+			}
+			self.error(vp.syntax(), `${text} can't match a value of type ${self.localString(t)}: ${why}`);
 		}
 		if len(vp.args()) > 0 && len(vp.fields()) > 0 {
 			self.error(vp.syntax(), `a payload is matched all in order or all by name: write ${name}'s other fields by name too`);
@@ -3297,6 +3348,61 @@ impl Checker {
 	// literalPattern records a literal pattern's value, as a constant of
 	// the matched part's type t: 0, -1, "a", 'x', true.
 	// constNamed returns the constant a pattern's name denotes, if any.
+	// patternNamed reports whether the variant pattern vp has something
+	// to test in a value of type t, or an error says it has not.
+	fn patternNamed(&self, vp: ast.VariantPat, t: types.Type) bool {
+		val u = derefEnum(t).underlying();
+		match typeof(u) {
+			*types.Enum | *types.Tuple | *types.Struct | *types.Union => return true,
+			*types.Interface => {
+				val path = vp.path();
+				if len(path) == 1 {
+					if val Some((_, o)) = self.scope.lookupParent(path[0].text()) {
+						if val _, isType = o.(*types.TypeName); isType {
+							return true;
+						}
+					}
+				}
+			}
+			_ => {},
+		}
+		if val _, ok = types.unalias(t).(*types.TypeParam); ok {
+			return true;
+		}
+		return false;
+	}
+
+	// fixedNamed returns the computed constant a pattern's name denotes,
+	// if any.
+	fn fixedNamed(&self, name: string) ?*types.Var {
+		if val Some((_, o)) = self.scope.lookupParent(name) {
+			if val v, ok = o.(*types.Var); ok && v.fixed {
+				return Some(v);
+			}
+		}
+		return None;
+	}
+
+	// fixedPattern checks a computed constant used as a pattern against
+	// a value of type t: the value is compared with it.
+	fn fixedPattern(&self, at: cst.Node, tok: cst.SyntaxToken, v: *types.Var, t: types.Type) {
+		self.used[v] = true;
+		self.recordUse(tok, v);
+		if v.typ == types.Invalid {
+			self.resolvePackageVar(v);
+		}
+		if v.typ == types.Invalid || t == types.Invalid {
+			return;
+		}
+		if !types.identical(v.typ, t) && !types.assignable(v.typ, t).isOk() {
+			self.error(at, `${tok.text()} has type ${self.localString(v.typ)}, and the value matched has type ${self.localString(t)}`);
+			return;
+		}
+		if !types.isComparable(v.typ) {
+			self.error(at, `${tok.text()} has type ${self.localString(v.typ)}, which == does not compare: a pattern cannot test for it`);
+		}
+	}
+
 	fn constNamed(&self, name: string) ?*types.Const {
 		if val Some((_, o)) = self.scope.lookupParent(name) {
 			if val k, ok = o.(*types.Const); ok {
