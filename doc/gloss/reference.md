@@ -1187,16 +1187,83 @@ fn main() {
 4 4 12.676506002282293 100 12
 ```
 
-```gloss-error
-fn now() int { 1 }
+A `const` whose value is not a constant expression (a call of a
+function, a list, a map, a struct or an enum value) is a **computed
+constant**. Its value is worked out once, when the program starts,
+with the package's variables and in the same order
+([Packages and programs](#packages-and-programs)). After that nothing
+changes it: the name cannot be assigned, nor a field or an element
+reached through it, nor its address taken, nor a method called on it
+that takes `&self`. It is how a package names an error, a table or a
+default value.
 
-const Start = now();
+A computed constant is a value of the running program, so it cannot
+be used where the compiler needs a number, as the length of an array
+is. A list or map copied out of one (`var mine = Primes;`) still
+refers to the same elements, as any copy of a list does; `clone`
+makes a separate one.
 
-fn main() {}
+```gloss
+import "errors";
+import "fmt";
+
+struct Point {
+	x: int,
+	y: int,
+}
+
+const ErrEmpty = errors.new("empty");
+const Primes = [2, 3, 5, 7];
+const Origin = Point(x: 0, y: 0);
+const Total = sum(Primes);
+
+fn sum(xs: List<int>) int {
+	var n = 0;
+	for x in xs {
+		n += x;
+	}
+	n
+}
+
+fn first(xs: List<int>) Result<int, error> {
+	if len(xs) == 0 {
+		return Err(ErrEmpty);
+	}
+	Ok(xs[0])
+}
+
+fn main() {
+	fmt.println(first([]) == Err(ErrEmpty), first(Primes), Origin, Total);
+}
 ```
 
 ```output
-now() is not constant
+true Ok(2) {0 0} 17
+```
+
+```gloss-error
+import "errors";
+
+const ErrEmpty = errors.new("empty");
+const Primes = [2, 3, 5, 7];
+const Size = len(Primes);
+
+var table: Array<int, Size>;
+
+fn main() {
+	ErrEmpty = errors.new("other");
+	Primes[0] = 1;
+	Primes.push(11);
+	val p = &Primes;
+}
+```
+
+```output
+array length Size is not a constant integer
+cannot assign to ErrEmpty: ErrEmpty is a constant
+cannot assign to Primes[0]: Primes is a constant
+cannot call &self method push on Primes: Primes is a constant
+cannot take the address of Primes: Primes is a constant
 ```
 
 ### Functions

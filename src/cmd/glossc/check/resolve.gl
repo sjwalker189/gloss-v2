@@ -27,6 +27,13 @@ impl Checker {
 			}
 			self.collect(f);
 		}
+		for fc in self.laterConsts {
+			val f, vd = fc;
+			self.file = Some(f);
+			for n in vd.names() {
+				self.declare(Some(n), DeclInfo.ValueInfo(f, vd, true));
+			}
+		}
 		// A name the package declares is its own, not an import "p" as *'s.
 		for fw in wild {
 			val f, n = fw;
@@ -266,9 +273,11 @@ impl Checker {
 				Enum(ed) => self.declare(ed.name(), DeclInfo.EnumInfo(f, ed)),
 				Interface(id) => self.declare(id.name(), DeclInfo.InterfaceInfo(f, id)),
 				Type(td) => self.declare(td.name(), DeclInfo.TypeInfo(f, td)),
-				Const(vd) => for n in vd.names() {
-					self.capitalized(n, vd.isPub(), "constant");
-					self.declare(Some(n), DeclInfo.ValueInfo(f, vd, true));
+				Const(vd) => {
+					for n in vd.names() {
+						self.capitalized(n, vd.isPub(), "constant");
+					}
+					self.laterConsts.push((f, vd));
 				},
 				Var(vd) => for n in vd.names() {
 					self.capitalized(n, vd.isPub(), "variable");
@@ -367,7 +376,10 @@ impl Checker {
 			.OverloadInfo(_, d) => {
 				return &types.OverloadSet(name: name, funcs: nil, pkg: Some(self.pkg), pos: pos, pub_: d.isPub());
 			}
-			.ValueInfo(_, d, isConst) => {
+			.ValueInfo(f, d, isConst) => {
+				if isConst && self.computedConst(f, d, name) {
+					return &types.Var(name: name, typ: types.Invalid, pkg: Some(self.pkg), pos: pos, pub_: d.isPub(), isVal: true, fixed: true);
+				}
 				if isConst {
 					return &types.Const(name: name, typ: types.Invalid, pkg: Some(self.pkg), pos: pos, pub_: d.isPub());
 				}
@@ -1281,4 +1293,162 @@ fn absentPackage(dir: string, path: string) ?string {
 		}
 	}
 	return Some(`: there are no Gloss files in ${path}`);
+}
+
+impl Checker {
+	// computedConst reports whether the const declaration d gives name
+	// a value worked out when the program starts, not when it is
+	// compiled: const ErrNone = errors.new("none"). Such a constant is
+	// a variable that nothing may change (types.Var.fixed). It is told
+	// by the value's form, before types are known: a call of a function,
+	// a list, map or struct value, or a name that is not a constant's.
+	fn computedConst(&self, f: *File, d: ast.ValueDecl, name: string) bool {
+		if translatedPkg(self.pkg.path) {
+			return false;
+		}
+		val vals = d.values();
+		val names = d.names();
+		if len(vals) != len(names) {
+			return false;
+		}
+		for i, n in names {
+			if n.text() == name {
+				if self.classifying[name] {
+					return false;
+				}
+				self.classifying[name] = true;
+				val c = self.computedExpr(f, vals[i]);
+				delete(self.classifying, name);
+				return c;
+			}
+		}
+		return false;
+	}
+
+	fn computedExpr(&self, f: *File, e: ast.Expr) bool {
+		match e {
+			Literal(_) => return false,
+			Paren(p) => return p.inner().map(x => self.computedExpr(f, x)).unwrap(false),
+			Prefix(p) => {
+				if val Some(op) = p.op() {
+					if op.text() == "&" || op.text() == "*" {
+						return true;
+					}
+				}
+				return p.operand().map(x => self.computedExpr(f, x)).unwrap(false);
+			},
+			Binary(b) => {
+				return b.lhs().map(x => self.computedExpr(f, x)).unwrap(false) || b.rhs().map(x => self.computedExpr(f, x)).unwrap(false);
+			},
+			Name(n) => {
+				val text = n.name().map(t => t.text()).unwrap("");
+				return self.computedName(f, text);
+			},
+			Field(fe) => {
+				// pkg.Name: a constant of the package or not.
+				if val Some(ast.Expr.Name(b)) = fe.base() {
+					val base = b.name().map(t => t.text()).unwrap("");
+					if val Some(o) = f.scope.lookup(base) {
+						if val pn, ok = o.(*types.PkgName); ok {
+							val member = fe.field().map(t => t.text()).unwrap("");
+							match pn.imported.scope.lookup(member) ?? pn.imported.scope.lookup(flipCase(member)) {
+								Some(m) => {
+									match typeof(m) {
+										*types.Var | *types.Func | *types.OverloadSet => return true,
+										_ => return false,
+									}
+								},
+								None => return false,
+							}
+						}
+					}
+				}
+				return true;
+			},
+			Call(c) => {
+				// A conversion or a builtin (len of a constant) is as
+				// constant as what it is given.
+				val callee = match c.callee() {
+					Some(x) => x,
+					None => return false,
+				};
+				match callee {
+					Name(n) => {
+						val text = n.name().map(t => t.text()).unwrap("");
+						if val Some(info) = self.decls.get(text) {
+							match info {
+								StructInfo(_, _) | EnumInfo(_, _) => return true,
+								TypeInfo(_, _) | InterfaceInfo(_, _) => {},
+								_ => return true,
+							}
+						} else if val Some(o) = f.scope.lookup(text) {
+							if val _, ok = o.(*types.TypeName); !ok {
+								return true;
+							}
+						} else if val Some(o) = types.universeScope().lookup(text) {
+							// A predeclared type or len, min, max.
+							if val _, ok = o.(*types.TypeName); !ok && !["len", "cap", "min", "max", "sizeof", "alignof", "offsetof", "complex", "real", "imag"].contains(text) {
+								return true;
+							}
+						} else {
+							return true;
+						}
+					},
+					Field(_) => {
+						if self.computedExpr(f, callee) {
+							return true;
+						}
+					},
+					_ => return true,
+				}
+				for a in c.args() {
+					if val Some(v) = a.value() {
+						if self.computedExpr(f, v) {
+							return true;
+						}
+					}
+				}
+				return false;
+			},
+			_ => return true,
+		}
+	}
+
+	// computedName reports whether a name is something other than a
+	// constant worked out when the program is compiled.
+	fn computedName(&self, f: *File, text: string) bool {
+		if val Some(info) = self.decls.get(text) {
+			match info {
+				ValueInfo(_, _, false) => return true,
+				FnInfo(_, _) | OverloadInfo(_, _) => return true,
+				_ => {},
+			}
+			if val Some(o) = self.pkg.scope.lookup(text) {
+				if val _, ok = o.(*types.Var); ok {
+					return true;
+				}
+			}
+			return false;
+		}
+		// A const declared later.
+		for fc in self.laterConsts {
+			val cf, vd = fc;
+			for n in vd.names() {
+				if n.text() == text {
+					return self.computedConst(cf, vd, text);
+				}
+			}
+		}
+		// A name an import "p" as { name } or as * brings in.
+		if val Some(o) = f.scope.lookup(text) {
+			match typeof(o) {
+				*types.Var | *types.Func | *types.OverloadSet => return true,
+				_ => {},
+			}
+			return false;
+		}
+		// A predeclared constant; any other name (None, an enum's
+		// variant) is a value.
+		return !["true", "false", "nil", "iota", "_"].contains(text);
+	}
 }
