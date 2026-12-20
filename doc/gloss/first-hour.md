@@ -216,8 +216,10 @@ vim.lsp.enable('gloss')
 ```
 
 Syntax highlighting comes from the tree-sitter grammar in
-[editor/tree-sitter-gloss](../../editor/tree-sitter-gloss), whose README
-shows how to register it.
+[editor/tree-sitter-gloss](../../editor/tree-sitter-gloss).
+
+[editor](../../editor) has a package for Neovim, Visual Studio Code and
+Zed that sets both up, and the settings for Helix.
 
 ## Where next
 
