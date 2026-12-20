@@ -36,6 +36,11 @@ known=$root/misc/gloss/perf/zerocost/known
 (cd "$root/misc/gloss/perf" && GLOSSROOT=$root GOROOT=$root \
 	"$root/bin/gloss" test -c -o "$work/zerocost.test" ./zerocost)
 
+# (The processor: some pairs differ by its model, not by the compiler.)
+if [ -r /proc/cpuinfo ]; then
+	grep -m1 'model name' /proc/cpuinfo || true
+fi
+
 run() {
 	"$work/zerocost.test" -test.run '^$' -test.bench "$1" -test.benchtime "$benchtime" |
 		awk '/^Benchmark/ { sub(/-[0-9]+$/, "", $1); sub(/^Benchmark/, "", $1); print $1, $3 }' >>"$work/times"
