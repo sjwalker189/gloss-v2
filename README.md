@@ -6,6 +6,8 @@ Gleam-style syntax for values, compiled to native code as fast as Go's.
 It is written in Gloss: its compiler, assembler, linker, build command,
 runtime and libraries.
 
+- [Your first hour](doc/gloss/first-hour.md): install a release, write
+  a program with a package and tests, build it for another machine.
 - [GLOSS.md](GLOSS.md): the language reference, building and testing.
 - [Gloss by Example](doc/byexample): annotated example programs.
 - [doc/gloss](doc/gloss): the design (`plan.md`), the standard library
@@ -77,12 +79,15 @@ so a stock Go's don't get in the way.
 ### 4. Check it works
 
 ```sh
-cat > /tmp/hello.gl <<'EOF'
-package main
+mkdir /tmp/hello && cd /tmp/hello
+cat > main.gl <<'EOF'
+import "fmt";
 
-fn main() { println("hello, gloss") }
+fn main() {
+	fmt.println("hello, gloss");
+}
 EOF
-gloss run /tmp/hello.gl
+gloss run .
 ```
 
 `gloss` works like Go's command: `gloss build`, `gloss run`,
@@ -94,7 +99,7 @@ gloss run /tmp/hello.gl
 
   ```lua
   vim.filetype.add({ extension = { gl = 'gloss' } })
-  vim.lsp.config('gloss', { cmd = { 'gloss', 'lsp' }, filetypes = { 'gloss' }, root_markers = { 'go.mod', '.git' } })
+  vim.lsp.config('gloss', { cmd = { 'gloss', 'lsp' }, filetypes = { 'gloss' }, root_markers = { '.git' } })
   vim.lsp.enable('gloss')
   ```
 
