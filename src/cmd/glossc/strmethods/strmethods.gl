@@ -1,0 +1,320 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package strmethods rewrites calls of gloss/std/text's string functions
+// as calls of string's methods (glosstool strmethods):
+//
+//	glosstool strmethods [-w] [paths...]
+//
+// text.trim(s) is s.trim(), text.split(a + b, ",") is (a + b).split(","),
+// and an import of text that nothing uses any more is removed. Only the
+// functions that string has as methods (the prelude's Text) are
+// rewritten, and only called ones: text.trim passed as a value stays.
+// The rewrite works on the syntax tree, in a file that imports "text"
+// under its own name. A path is a .gl file, a .md file (its ```gloss
+// blocks) or a directory (every .gl and .md file under it). Without -w it
+// lists the files that would change.
+package strmethods;
+
+import "../cst";
+import "../syntax";
+import "fmt";
+import "fs";
+import "internal/strings";
+
+// methods are text's functions that are string's methods, with the
+// string they work on first.
+var methods = ["contains", "startsWith", "endsWith", "indexOf", "lastIndexOf", "indexAny",
+	"count", "equalFold", "compare", "split", "cut", "cutLast", "cutPrefix", "cutSuffix",
+	"lines", "words", "splitOn", "runes", "trim", "trimStart", "trimEnd", "trimPrefix",
+	"trimSuffix", "trimChars", "trimStartChars", "trimEndChars", "replace", "replaceFirst",
+	"toLower", "toUpper", "capitalize", "repeat", "reverse", "width", "padStart", "padEnd"];
+
+// An Edit replaces del bytes at an offset of a file with text.
+struct Edit {
+	off: u32,
+	del: u32,
+	text: string,
+	// Of edits at one offset, the deeper node's goes first.
+	depth: int,
+}
+
+// run is glosstool strmethods' main.
+pub fn run(args: List<string>) int {
+	var write = false;
+	var paths: List<string>;
+	for a in args {
+		if a == "-w" {
+			write = true;
+		} else if strings.hasPrefix(a, "-") {
+			fmt.eprintln("usage: glosstool strmethods [-w] [paths...]");
+			return 2;
+		} else {
+			paths.push(a);
+		}
+	}
+	if len(paths) == 0 {
+		paths = ["."];
+	}
+	var files: List<string>;
+	for p in paths {
+		if fs.isDir(p) {
+			match fs.walk(p).collect() {
+				Ok(entries) => for e in entries {
+					if e.kind == fs.Kind.RegularFile && (strings.hasSuffix(e.path, ".gl") || strings.hasSuffix(e.path, ".md")) && !strings.contains(e.path, "/testdata/") {
+						files.push(e.path);
+					}
+				},
+				Err(e) => {
+					fmt.eprintln(e.error());
+					return 1;
+				},
+			}
+		} else {
+			files.push(p);
+		}
+	}
+	var changed = 0;
+	for path in files {
+		val read = fs.readText(path);
+		if val Err(e) = read {
+			fmt.eprintln(e.error());
+			return 1;
+		}
+		val src = read.unwrap("");
+		val out = if strings.hasSuffix(path, ".md") {
+			rewriteMarkdown(src)
+		} else {
+			rewrite(src)
+		};
+		if out == src {
+			continue;
+		}
+		changed++;
+		if write {
+			if val Err(e) = fs.write(path, out) {
+				fmt.eprintln(e.error());
+				return 1;
+			}
+		} else {
+			fmt.println(path);
+		}
+	}
+	if write {
+		fmt.eprintf("glosstool strmethods: %d files rewritten\n", changed);
+	}
+	return 0;
+}
+
+// rewriteMarkdown rewrites the ```gloss blocks of a Markdown file.
+fn rewriteMarkdown(src: string) string {
+	var b: strings.Builder;
+	var rest = src;
+	for {
+		val open = strings.index(rest, "```gloss\n").unwrap(-1);
+		if open < 0 {
+			break;
+		}
+		val bodyStart = open + len("```gloss\n");
+		val close = strings.index(rest[bodyStart:], "```").unwrap(-1);
+		if close < 0 {
+			break;
+		}
+		b.writeString(rest[:bodyStart]);
+		b.writeString(rewrite(rest[bodyStart:bodyStart + close]));
+		rest = rest[bodyStart + close:];
+	}
+	b.writeString(rest);
+	return b.string();
+}
+
+// rewrite returns the Gloss source src with text's string functions
+// called as methods.
+pub fn rewrite(src: string) string {
+	if !importsText(src) {
+		return src;
+	}
+	val tree = cst.parse(src);
+	val r = &Rewriter(src: src);
+	r.visit(tree.root(), 0);
+	if len(r.edits) == 0 {
+		return src;
+	}
+	val out = apply(src, r.edits);
+	if usesText(cst.parse(out).root()) {
+		return out;
+	}
+	return dropImport(out);
+}
+
+// importsText reports whether src imports "text" under its own name.
+fn importsText(src: string) bool {
+	for line in strings.split(src, "\n") {
+		if isTextImport(line) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// isTextImport reports whether line is import "text"; alone, or "text"
+// in a group of imports.
+fn isTextImport(line: string) bool {
+	val l = strings.trimSpace(line);
+	return l == "import \"text\";" || l == "import \"text\"" || l == "\"text\";" || l == "\"text\"";
+}
+
+// dropImport removes the import of text from src.
+fn dropImport(src: string) string {
+	val lines = strings.split(src, "\n");
+	var out: List<string>;
+	for line in lines {
+		if isTextImport(line) {
+			continue;
+		}
+		out.push(line);
+	}
+	return strings.join(out, "\n");
+}
+
+// usesText reports whether the tree has a selector text.x.
+fn usesText(n: cst.Node) bool {
+	if n.kind() == cst.NodeKind.FieldExpr {
+		val kids = n.children();
+		if len(kids) > 0 && kids[0].kind() == cst.NodeKind.NameExpr && strings.trimSpace(kids[0].text()) == "text" {
+			return true;
+		}
+	}
+	for c in n.children() {
+		if usesText(c) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// A Rewriter collects the edits of a file.
+struct Rewriter {
+	src: string,
+	edits: List<Edit>,
+}
+
+impl Rewriter {
+	fn visit(&self, n: cst.Node, depth: int) {
+		if n.kind() == cst.NodeKind.CallExpr {
+			self.call(n, depth);
+		}
+		for c in n.children() {
+			self.visit(c, depth + 1);
+		}
+	}
+
+	// call rewrites text.f(s, args...) as s.f(args...).
+	fn call(&self, n: cst.Node, depth: int) {
+		val kids = n.children();
+		if len(kids) != 2 || kids[0].kind() != cst.NodeKind.FieldExpr || kids[1].kind() != cst.NodeKind.ArgList {
+			return;
+		}
+		val callee = kids[0];
+		val ck = callee.children();
+		if len(ck) != 1 || ck[0].kind() != cst.NodeKind.NameExpr || strings.trimSpace(ck[0].text()) != "text" {
+			return;
+		}
+		var name = "";
+		for t in callee.tokens() {
+			if t.kind() == syntax.TokenKind.Ident {
+				name = t.text();
+			}
+		}
+		if !methods.contains(name) {
+			return;
+		}
+		var args: List<cst.Node>;
+		for a in kids[1].children() {
+			if a.kind() == cst.NodeKind.Arg {
+				args.push(a);
+			}
+		}
+		if len(args) == 0 {
+			return;
+		}
+		val first = args[0];
+		val vals = first.children();
+		if len(vals) != 1 || len(first.tokens()) != 0 {
+			return; // labeled or spread
+		}
+		val v = vals[0];
+		val parens = needsParens(v.kind());
+		val start = firstStart(n);
+		val vs = firstStart(v);
+		val ve = lastEnd(v);
+		self.edits.push(Edit(off: start, del: vs - start, text: if parens { "(" } else { "" }, depth: depth));
+		val close = if parens { ")" } else { "" };
+		if len(args) == 1 {
+			self.edits.push(Edit(off: ve, del: lastEnd(n) - ve, text: `${close}.${name}()`, depth: depth));
+		} else {
+			self.edits.push(Edit(off: ve, del: firstStart(args[1]) - ve, text: `${close}.${name}(`, depth: depth));
+		}
+	}
+}
+
+// needsParens reports whether an expression of the kind needs parentheses
+// to be a method's receiver: a + b, not s or f(x).
+fn needsParens(k: cst.NodeKind) bool {
+	return match k {
+		NameExpr | Literal | CallExpr | FieldExpr | IndexExpr | SliceExpr | ParenExpr | TemplateExpr => false,
+		_ => true,
+	};
+}
+
+// firstStart and lastEnd are the offsets of a node's first and last
+// tokens, trivia aside.
+fn firstStart(n: cst.Node) u32 {
+	for el in n.elements() {
+		match el {
+			ChildNode(c) => return firstStart(c),
+			ChildToken(t) => if !syntax.isTrivia(t.kind()) {
+				return t.start();
+			},
+		}
+	}
+	return n.start();
+}
+
+fn lastEnd(n: cst.Node) u32 {
+	val els = n.elements();
+	for var i = len(els) - 1; i >= 0; i-- {
+		match els[i] {
+			ChildNode(c) => return lastEnd(c),
+			ChildToken(t) => if !syntax.isTrivia(t.kind()) {
+				return t.end();
+			},
+		}
+	}
+	return n.end();
+}
+
+// apply makes the edits, which don't overlap (a call's edits are around
+// those of the calls in its arguments), to src.
+fn apply(src: string, edits: List<Edit>) string {
+	var sorted = edits;
+	sorted.sortBy((a: Edit, b: Edit) => {
+		if a.off != b.off {
+			return int(a.off) - int(b.off);
+		}
+		return b.depth - a.depth;
+	});
+	var b: strings.Builder;
+	var at: u32 = 0;
+	for e in sorted {
+		if e.off < at {
+			continue;
+		}
+		b.writeString(src[at:e.off]);
+		b.writeString(e.text);
+		at = e.off + e.del;
+	}
+	b.writeString(src[at:]);
+	return b.string();
+}
