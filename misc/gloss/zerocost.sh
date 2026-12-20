@@ -78,10 +78,19 @@ report() {
 	}' "$known" "$work/times"
 }
 
+# A pair over its limit is measured again, each side in a process of its
+# own and in place of the times above: there the abstraction runs just
+# before its twin, in whatever state the benchmarks before it left, and
+# the first pair's abstraction is the first thing the process does (on
+# a runner, a push that compiles to its twin's instructions measured
+# 1.5 times it).
 for name in $(report 1 || true); do
 	echo "again: $name" >&2
+	grep -v -E "^${name}(Abs|Hand) " "$work/times" >"$work/times.kept" || true
+	mv "$work/times.kept" "$work/times"
 	for i in 1 2 3 4 5; do
-		run "^Benchmark${name}(Abs|Hand)\$"
+		run "^Benchmark${name}Abs\$"
+		run "^Benchmark${name}Hand\$"
 	done
 done
 report 0 || {
