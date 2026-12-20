@@ -242,7 +242,12 @@ no escapes: \n, and a literal ${n}
 A package is a directory of `.gl` files, and its name is the
 directory's (`my-lexer/` is `my_lexer`). The files of a package share
 one scope: a declaration in one file is visible in all of them, in any
-order. There is no `package` line.
+order.
+
+A file may begin with a package clause, `package name;`, before its
+imports. It gives the package that name in place of the directory's,
+and the files of a directory that have one must say the same. Most
+packages leave it out.
 
 A program is a package that declares a function `main` with no
 parameters and no result. It starts by setting the package-level
@@ -307,11 +312,10 @@ A package-level declaration, a field of a struct and a method are
 private to their package unless marked `pub`. The case of a name has
 nothing to do with it. The variants of a `pub` enum are all visible.
 
-> The compiler today enforces this for names that start with a
-> lower-case letter. A private name that starts with an upper-case
-> letter, as a type's usually does, can still be named from another
-> package. A program must not rely on that: it is a fault to be fixed
-> before 1.0, and such a program will stop compiling.
+Outside its package a private type cannot be named, a private
+function called, a private field read or set, or a private method
+called. A struct with a private field can therefore be made only by
+its own package, which is how a package keeps a rule about its values.
 
 ```gloss-error
 // file: main.gl
@@ -319,17 +323,62 @@ import "fmt";
 import "./shapes";
 
 fn main() {
-	fmt.println(shapes.inner());
+	val h: shapes.Hidden = shapes.make();
+	val c = shapes.Circle(r: 1.0, id: 7);
+	fmt.println(shapes.inner(), c.id, c.check(), h);
 }
 // file: shapes/shapes.gl
-pub fn outer() int { inner() }
+pub struct Circle {
+	pub r: f64,
+	id: int,
+}
+
+impl Circle {
+	fn check(self) bool { self.r > 0.0 }
+}
+
+struct Hidden {
+	n: int,
+}
+
+pub fn make() Hidden { Hidden(n: inner()) }
 
 fn inner() int { 1 }
 ```
 
 ```output
-inner
+Hidden is not pub in package shapes
+id is a private field of shapes.Circle: only package shapes can set it
+inner is not pub in package shapes
+id is a private field of shapes.Circle
+check is a private method of shapes.Circle
 ```
+
+A value of a private type can still reach another package, as the
+result of a `pub` function; that package can hold and pass it on, and
+cannot name its type.
+
+### Tests
+
+A file whose name ends in `_test.gl` holds a package's tests. It is
+part of the package, and sees its private names, but is compiled only
+by `gloss test`. A test file may instead begin `package name_test;`
+and be a package of its own, which imports the one it tests and sees what
+any importer does.
+
+`gloss test` runs the functions of these forms, each declared at the
+start of a line:
+
+```gloss-part
+pub fn testName(t: *testing.T) { }      // a test
+pub fn benchmarkName(b: *testing.B) { } // a benchmark, with -bench
+pub fn fuzzName(f: *testing.F) { }      // a fuzz target, with -fuzz
+pub fn exampleName() { }                // an example, if it ends with an // Output: comment
+pub fn testMain(m: *testing.M) { }      // runs in place of the tests, and calls m.run()
+```
+
+The letter after `test`, `benchmark`, `fuzz` or `example` is not a
+lower-case one: `testing(t)` is not a test.
 
 ### Scopes
 
