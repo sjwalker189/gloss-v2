@@ -1,0 +1,298 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package build;
+
+import "fs";
+import "os";
+import "process";
+import "internal/strings";
+import "sync";
+import "text";
+import "time";
+
+// gloss watch: run a program, and build and start it again whenever
+// its source changes.
+//
+// A build that fails prints its errors and leaves the program that is
+// running alone. With -hot the program is told where to keep its state
+// (GLOSS_HOT names a directory), and gloss/ui keeps each signal's value
+// there: the new program starts where the old one was.
+
+// A watched is the state of the files a program is built from: each
+// one's size and time of change.
+type watched = Map<string, (i64, i64)>;
+
+// runArgs splits the arguments of run and watch after their flags into
+// the package (or the files) and the program's arguments.
+fn runArgs(rest: List<string>) (List<string>, List<string>) {
+	if len(rest) > 0 && strings.hasSuffix(rest[0], ".gl") {
+		var i = 0;
+		for i < len(rest) && strings.hasSuffix(rest[i], ".gl") {
+			i++;
+		}
+		return (rest.take(i).collect(), rest.skip(i).collect());
+	}
+	if len(rest) > 0 {
+		return ([rest[0]], rest.skip(1).collect());
+	}
+	return ([], []);
+}
+
+// A watchBuild is one build of the watched program.
+struct watchBuild {
+	exe: string,       // the program, or "" if the build failed
+	work: string,      // the build's work directory, or ""
+	dirs: List<string>, // the directories of the packages it is built from
+	embeds: List<string>, // the files and directories those packages embed
+}
+
+// buildWatched builds the program of pkgArgs. It says what failed
+// itself, as gloss build does.
+fn buildWatched(opts: Options, pkgArgs: List<string>, old: watchBuild) watchBuild {
+	val failed = (msg: string) => {
+		fmt_eprint("gloss: " + msg + "\n");
+		return watchBuild(exe: "", work: "", dirs: old.dirs, embeds: old.embeds);
+	};
+	val cfg = match loadConfig() {
+		Ok(c) => c,
+		Err(e) => return failed(e),
+	};
+	var ld = &newLoader(cfg, opts.tags);
+	val pkgs = match ld.packages(pkgArgs) {
+		Ok(p) => p,
+		Err(e) => return failed(e),
+	};
+	ld.loadDeps(pkgs, false);
+	val all = match ld.deps(pkgs, false) {
+		Ok(a) => a,
+		Err(e) => return failed(e),
+	};
+	if len(pkgs) != 1 {
+		return failed("watch runs one program");
+	}
+	// The tree's own packages change only for a program in the tree.
+	var dirs: List<string>;
+	var embeds: List<string>;
+	for p in all {
+		if (!p.tree || pkgs[0].tree) && p.dir != "" && !dirs.contains(p.dir) {
+			dirs.push(p.dir);
+			for e in p.embeds {
+				// A pattern's files are those of the directory it is in.
+				var path = fs.join(p.dir, e);
+				if strings.containsAny(e, "*?[") {
+					path = fs.dir(fs.join(p.dir, strings.cut(e, "*").map(c => c.0).unwrap(e) + "x"));
+				}
+				embeds.push(path);
+			}
+		}
+	}
+	if len(dirs) == 0 {
+		dirs = old.dirs;
+		embeds = old.embeds;
+	}
+	if pkgs[0].name != "main" && len(pkgs[0].errors) == 0 {
+		fmt_eprint("gloss: package " + pkgs[0].display(cfg.cwd) + " is not a main package\n");
+		return watchBuild(exe: "", work: "", dirs: dirs, embeds: embeds);
+	}
+	val b = match newBuilder(cfg, opts, ld) {
+		Ok(b) => b,
+		Err(e) => return failed(e),
+	};
+	val u = b.unit(pkgs[0]);
+	u.omitDebug = true;
+	val exe = fs.join(b.work, "exe", programName(pkgs[0]));
+	_ = fs.mkdir(fs.dir(exe));
+	if !b.link(u, exe, false) {
+		_ = fs.remove(path: b.work, recursive: true);
+		return watchBuild(exe: "", work: "", dirs: dirs, embeds: embeds);
+	}
+	return watchBuild(exe: exe, work: b.work, dirs: dirs, embeds: embeds);
+}
+
+// lookAt returns the state of the files b is built from: the source
+// files in its packages' directories, and what they embed. Other files
+// there aren't looked at: a program may write beside its source.
+fn lookAt(b: watchBuild) watched {
+	var w: watched = {};
+	val note = (path: string) => {
+		if val Ok(info) = fs.info(path) {
+			w[path] = (info.size, info.modified.unixNanos());
+		}
+	};
+	for d in b.dirs {
+		for entry in fs.list(d).collect().unwrap([]) {
+			if entry.isDir() || strings.hasPrefix(entry.name, ".") {
+				continue;
+			}
+			if entry.name == "gloss.mod" || [".gl", ".s", ".h"].any(x => strings.hasSuffix(entry.name, x)) {
+				note(entry.path);
+			}
+		}
+	}
+	for e in b.embeds {
+		if fs.isDir(e) {
+			for entry in fs.walk(e).collect().unwrap([]) {
+				if !entry.isDir() {
+					note(entry.path);
+				}
+			}
+		} else {
+			note(e);
+		}
+	}
+	return w;
+}
+
+// changedIn returns a file that differs between a and b, or "".
+fn changedIn(a: watched, b: watched) string {
+	for p, s in b {
+		match a.get(p) {
+			Some(old) => {
+				if old != s {
+					return p;
+				}
+			}
+			None => return p,
+		}
+	}
+	for p, _ in a {
+		if b.get(p).isNone() {
+			return p;
+		}
+	}
+	return "";
+}
+
+// A running is the watched program, started.
+struct running {
+	child: process.Child,
+	done: sync.Channel<void>, // closed when it has ended
+	work: string,
+}
+
+impl running {
+	// stop ends the program: it is asked to, and then made to.
+	fn stop(self) {
+		_ = self.child.signal(os.Signal.Terminate);
+		val ended = sync.select(
+			self.done.onReceive(_ => true),
+			sync.after(3 * time.Second).onReceive(_ => false),
+		);
+		if !ended {
+			_ = self.child.kill();
+			_ = self.done.receive();
+		}
+		_ = fs.remove(path: self.work, recursive: true);
+	}
+}
+
+fn watch(args: List<string>) {
+	val f = parseFlags(args);
+	val hot = f.set.get("hot").map(v => v != "false").unwrap(false);
+	for name, _ in f.set {
+		if name != "hot" {
+			fail("watch: unknown flag -" + name);
+		}
+	}
+	val pkgArgs, progArgs = runArgs(f.rest);
+	val cfg = config();
+	var hotDir = "";
+	if hot {
+		hotDir = fs.join(cfg.cache, "work", "gloss-hot" + text.fromInt(i64(os.pid())));
+		if val Err(e) = fs.mkdir(hotDir) {
+			fail(e.error());
+		}
+	}
+	val sigs = os.signals(os.Signal.Interrupt, os.Signal.Terminate);
+	var prog: Option<running> = None;
+	var generation = 0;
+	val current = sync.guard(0);
+	var last = watchBuild(exe: "", work: "", dirs: [], embeds: []);
+
+	val start = fn(b: watchBuild) Option<running> {
+		var cmd = process.command(b.exe, ...progArgs).terminal().allowFailure();
+		if hot {
+			cmd = cmd.env("GLOSS_HOT", hotDir);
+		}
+		val child = match cmd.spawn() {
+			Ok(c) => c,
+			Err(e) => {
+				fmt_eprint("gloss: " + e.error() + "\n");
+				_ = fs.remove(path: b.work, recursive: true);
+				return None;
+			},
+		};
+		generation++;
+		val mine = generation;
+		current.change(g => { *g = mine; });
+		val done = sync.Channel<void>();
+		sync.spawnVoid(() => {
+			val r = child.wait();
+			// The program ending by itself is worth a word; ending
+			// because it was replaced isn't.
+			if current.read(g => g) == mine {
+				match r {
+					Ok(out) => {
+						if out.code != 0 {
+							fmt_eprint("gloss: the program ended with code " + text.fromInt(out.code) + "\n");
+						}
+					},
+					Err(e) => fmt_eprint("gloss: " + e.error() + "\n"),
+				}
+			}
+			done.close();
+		});
+		return Some(running(child: child, done: done, work: b.work));
+	};
+
+	val quit = (code: int) => {
+		current.change(g => { *g = -1; });
+		if val Some(p) = prog {
+			p.stop();
+		}
+		if hotDir != "" {
+			_ = fs.remove(path: hotDir, recursive: true);
+		}
+		os.exit(code);
+	};
+
+	for {
+		val b = buildWatched(f.opts, pkgArgs, last);
+		last = b;
+		if len(b.dirs) == 0 {
+			// Nothing was loaded: there is nothing to watch.
+			quit(1);
+		}
+		val seen = lookAt(b);
+		if b.exe != "" {
+			if val Some(p) = prog {
+				current.change(g => { *g = -1; });
+				p.stop();
+			}
+			prog = start(b);
+		}
+		// Wait for a file to change, and for the change to be whole: an
+		// editor may write a file in several steps.
+		var changed = "";
+		for changed == "" {
+			val stop = sync.select(
+				sigs.onReceive(_ => true),
+				sync.after(250 * time.Millisecond).onReceive(_ => false),
+			);
+			if stop {
+				quit(130);
+			}
+			changed = changedIn(seen, lookAt(b));
+		}
+		for {
+			val before = lookAt(b);
+			_ = time.sleep(60 * time.Millisecond);
+			if changedIn(before, lookAt(b)) == "" {
+				break;
+			}
+		}
+		fmt_eprint("gloss: " + fs.relative(cfg.cwd, changed).unwrap(changed) + " changed\n");
+	}
+}

@@ -58,6 +58,7 @@ fn main() {
 gloss run .              # compile and run
 gloss build -o hello .   # or build the program, then run it
 ./hello
+gloss watch .            # run it, and again whenever its source changes
 ```
 
 Statements end with `;`. A line break is only white space.

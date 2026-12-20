@@ -48,6 +48,28 @@ to the value it read.
   the renderer's loop runs it. Each live HTML session and each `tui.run`
   has its own runtime.
 
+## Developing: `gloss watch -hot`
+
+`gloss watch .` runs a program and builds and starts it again whenever a
+file of its packages changes. A build that fails prints its errors and
+leaves the running program alone.
+
+With `-hot` the new program starts where the old one was:
+
+- **Signals keep their values.** A runtime that is kept (`rt.keep(name)`;
+  each live HTML session and each `tui.run` is) writes its signals'
+  values, as JSON, whenever one changes, and the next program's signals
+  start with them. Signals are matched by the order they are made in and
+  by type: a signal an edit adds, moves or gives another type starts
+  afresh. Only plain data is kept: numbers, strings, booleans, and the
+  lists, maps and structs (of pub fields) of those. A signal holding
+  anything else, such as a list of rows with signals of their own,
+  starts afresh.
+- **A live HTML page isn't loaded again.** Its stream of operations
+  reconnects to the new server, which draws the page in place.
+- **A program that isn't run by `gloss watch -hot` pays nothing**: `keep`
+  does nothing unless `GLOSS_HOT` names the directory to keep state in.
+
 ## Nodes
 
 A node is a description. Mounting it builds instances once.
