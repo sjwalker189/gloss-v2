@@ -80,11 +80,10 @@ wordcount/
 `count/count.gl`. Only `pub` declarations are visible to importers:
 
 ```gloss
-import "text";
 
 // words returns the words of s in lower case, without punctuation.
 pub fn words(s: string) List<string> {
-	return text.splitOn(text.toLower(s), r => !(r >= 'a' && r <= 'z' || r == '\''))
+	return s.toLower().splitOn(r => !(r >= 'a' && r <= 'z' || r == '\''))
 		.filter(w => w != "")
 		.collect();
 }
@@ -102,7 +101,7 @@ pub fn top(s: string, n: int) List<(string, int)> {
 		if a.1 != b.1 {
 			return b.1 - a.1;
 		}
-		return text.compare(a.0, b.0);
+		return a.0.compare(b.0);
 	});
 	return pairs.take(n).collect();
 }
