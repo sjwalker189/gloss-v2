@@ -1009,6 +1009,1207 @@ fn main() {
 0x3ff0000000000000
 ```
 
+## Declarations
+
+### Variables
+
+```gloss-part
+val name = value;
+val name: Type = value;
+var name = value;
+var name: Type;
+val a, b = value, value;
+val a, b = tuple;
+```
+
+`val` and `var` declare a name in a function. A `var` may be assigned
+again and a `val` may not. That is all `val` promises: it fixes the
+name, not what the value holds, so the fields of a struct held in a
+`val` and the elements of a list held in one can still be changed.
+
+The type is the one written, or else the type of the value; an
+untyped constant gives its default type ([Constants](#constants)).
+A `var` with a type and no value holds the zero value
+([Zero values](#zero-values)).
+
+Several names take several values, or the elements of one tuple, such
+as the results of a call.
+
+A `val` whose value is a constant expression is itself a constant: it
+may give an array its length.
+
+At package level a variable is declared with `var`, optionally `pub`.
+Package-level variables are set before `main` runs, each after the
+ones its value uses, whatever order they are written in.
+
+```gloss
+import "fmt";
+
+var total = base * 2;
+var base = 21;
+
+struct Point {
+	x: int,
+	y: int,
+}
+
+fn main() {
+	val p = Point(1, 2);
+	p.x = 10;
+	var n: int;
+	n += total;
+	val q, r = n / 5, n % 5;
+	val size = 2 + 1;
+	var grid: Array<int, size>;
+	fmt.println(p, n, q, r, len(grid));
+}
+```
+
+```output
+{10 2} 42 8 2 3
+```
+
+```gloss-error
+fn main() {
+	val x = 1;
+	x = 2;
+}
+```
+
+```output
+cannot assign to x: it is declared with val
+```
+
+### Constants
+
+```gloss-part
+const Name = value;
+const Name: Type = value;
+```
+
+`const` declares a constant at package level. Its value is a constant
+expression: literals, other constants, operators, conversions, and
+`len` of a constant string, worked out when the program is compiled.
+
+A constant declared without a type, like a literal, is *untyped*. An
+untyped numeric constant has no size: it is exact, however large, and
+takes the type its use needs, which must be able to hold it. Where
+nothing gives a type, an integer constant is an `int`, a
+floating-point one an `f64`, a character a `rune`, a string a
+`string` and a boolean a `bool`.
+
+```gloss
+import "fmt";
+
+const Big = 1 << 100;
+const Small = Big >> 98;
+const Limit: i8 = 100;
+const Greeting = "hello, " + "world";
+
+fn main() {
+	var a: u8 = Small;
+	var b: f32 = Small;
+	fmt.println(a, b, Big / 1e29, Limit, len(Greeting));
+}
+```
+
+```output
+4 4 12.676506002282293 100 12
+```
+
+```gloss-error
+fn now() int { 1 }
+
+const Start = now();
+
+fn main() {}
+```
+
+```output
+now() is not constant
+```
+
+### Functions
+
+```gloss-part
+fn name(param: Type, param: Type = default, rest: ...Type) Result {
+	body
+}
+```
+
+A function has parameters, and a result type or none. The body's
+last expression, written without a `;`, is the result
+([Blocks as values](#blocks-as-values)); `return value;` returns from
+anywhere. A function with a result must give one on every path.
+
+**Parameters** are immutable: a function cannot assign to a parameter
+or to a field of one. It changes a caller's variable through a
+pointer, and what a list or map parameter refers to is shared with
+the caller.
+
+A trailing parameter may have a **default**, an expression evaluated
+by each call that leaves the argument out. Every parameter after one
+with a default has one too.
+
+The last parameter may be **variadic**, `name: ...T`: the call gives
+any number of `T`s, which the function receives as a `List<T>`.
+`...xs` in a call passes the list `xs` as those arguments.
+
+A **call** gives its arguments in order, or all by name in any order:
+`f(a: 1, b: 2)`. `:name` is short for `name: name`. A call with names
+may leave out any parameter that has a default. `...t` in a call
+gives the elements of the tuple `t` as arguments.
+
+A function with several **results** has a tuple as its result type,
+and `return a, b;` returns one. The call is used as a tuple, or its
+results are named apart: `val q, r = divmod(7, 2);`.
+
+```gloss
+import "fmt";
+
+fn divmod(a: int, b: int) (int, int) {
+	return a / b, a % b;
+}
+
+fn greet(name: string, greeting: string = "hello", times: int = 1) string {
+	var out = "";
+	for _ in times {
+		out += greeting + " " + name + "! ";
+	}
+	out
+}
+
+fn sum(base: int, rest: ...int) int {
+	var total = base;
+	for n in rest {
+		total += n;
+	}
+	total
+}
+
+fn main() {
+	val q, r = divmod(17, 5);
+	val both = divmod(17, 5);
+	fmt.println(q, r, both.0, divmod(...both));
+	fmt.println(greet("ada"), greet("bob", "hi"), greet(times: 2, name: "cy"));
+	val name = "dee";
+	fmt.println(greet(:name), sum(1), sum(1, 2, 3), sum(1, ...[4, 5]));
+}
+```
+
+```output
+3 2 3 (1, 1)
+hello ada!  hi bob!  hello cy! hello cy! 
+hello dee!  1 6 10
+```
+
+```gloss-error
+fn bump(n: int) {
+	n = n + 1;
+}
+
+fn main() {
+	bump(1);
+}
+```
+
+```output
+cannot assign to n: parameter n is immutable
+```
+
+Functions are declared at package level or in an `impl`, in any
+order, and may call themselves and each other. Inside a function, a
+function is a value made by an arrow function.
+
+### Arrow functions
+
+```gloss-part
+(a: Type, b: Type) => expression
+(a: Type, b: Type) => { statements }
+x => expression
+```
+
+An arrow function is a function value. Where the context gives its
+type (an argument for a parameter of function type, a variable
+declared with one), the parameter types are left out, and it may name
+fewer parameters than the type has. Its result type is that of its
+body.
+
+It is a closure: it uses the variables in scope where it is written,
+and those variables live as long as it does. Each time round a loop
+is a new set of the loop's variables.
+
+```gloss
+import "fmt";
+
+fn counter() fn() int {
+	var n = 0;
+	return () => {
+		n++;
+		n
+	};
+}
+
+fn apply<T, U any>(xs: List<T>, f: fn(T) U) List<U> {
+	var out: List<U> = [];
+	for x in xs {
+		out.push(f(x));
+	}
+	out
+}
+
+fn main() {
+	val next = counter();
+	next();
+	val double = (x: int) => x * 2;
+	var each: List<fn() int> = [];
+	for i in 3 {
+		each.push(() => i * 10);
+	}
+	fmt.println(next(), double(21), apply([1, 2], x => fmt.sprint("#", x)), each[0](), each[2]());
+}
+```
+
+```output
+2 42 [#1 #2] 0 20
+```
+
+### Methods
+
+```gloss-part
+impl Type {
+	fn method(self, param: Type) Result { body }
+	fn changing(&self, param: Type) { body }
+	fn static(param: Type) Self { body }
+}
+```
+
+An `impl` block gives a type its functions. A type may have several
+blocks, in any files of its package.
+
+A function whose first parameter is `self` is a **method**, called on
+a value: `v.method(a)`. `self` is that value, immutable like any
+parameter. With `&self` the method works on the variable it is called
+on and can change it; it can be called only on something that has an
+address: a variable, a field or element of one, or through a pointer.
+The address is taken by the call.
+
+A function without `self` is **static**, called on the type:
+`Type.static(a)`. In an `impl`, `Self` is the block's type.
+
+A method named `string`, taking `self` and returning a `string`, is
+how the `fmt` package prints the value.
+
+`v.method` without a call is a function value bound to `v`, and
+`Type.method` is the method as a function whose first parameter is
+the value.
+
+```gloss
+import "fmt";
+
+struct Rect {
+	width: int,
+	height: int,
+}
+
+impl Rect {
+	fn square(side: int) Self {
+		Self(width: side, height: side)
+	}
+
+	fn area(self) int { self.width * self.height }
+
+	fn scale(&self, by: int) {
+		self.width *= by;
+		self.height *= by;
+	}
+
+	pub fn string(self) string {
+		fmt.sprint(self.width, "x", self.height)
+	}
+}
+
+fn main() {
+	val r = Rect.square(2);
+	r.scale(3);
+	val area = r.area;
+	val grid = [Rect(1, 1)];
+	grid[0].scale(5);
+	fmt.println(r, area(), Rect.area(r), grid);
+}
+```
+
+```output
+6x6 36 36 [5x5]
+```
+
+```gloss-error
+struct Counter {
+	n: int,
+}
+
+impl Counter {
+	fn bump(self) {
+		self.n++;
+	}
+}
+
+fn main() {}
+```
+
+```output
+receiver self is immutable: take &self to change it
+```
+
+### Implementing an interface
+
+A type implements an interface by having its methods; nothing need be
+declared. `impl Interface for Type { ... }` declares it, which does
+two things: the compiler checks there that the type implements the
+interface, and the type gets the interface's default methods that it
+does not write itself. The block may hold methods of the interface.
+
+```gloss
+import "fmt";
+
+interface Shape {
+	fn area(self) f64;
+	fn name(self) string { "shape" }
+	fn describe(self) string {
+		fmt.sprint(self.name(), " of area ", self.area())
+	}
+}
+
+struct Square {
+	side: f64,
+}
+
+impl Shape for Square {
+	fn area(self) f64 { self.side * self.side }
+	fn name(self) string { "square" }
+}
+
+struct Blob {}
+
+impl Shape for Blob {
+	fn area(self) f64 { 1.5 }
+}
+
+fn main() {
+	val shapes: List<Shape> = [Square(side: 2), Blob()];
+	for s in shapes {
+		fmt.println(s.describe());
+	}
+}
+```
+
+```output
+square of area 4
+shape of area 1.5
+```
+
+```gloss-error
+interface Shape {
+	fn area(self) f64;
+}
+
+struct Blob {}
+
+impl Shape for Blob {}
+
+fn main() {}
+```
+
+```output
+Blob does not implement Shape: missing method area
+```
+
+### Extension methods
+
+An `impl` may name a type its package does not declare: a built-in
+type, a type of another package, one instance of a generic type
+(`impl Door<Open>`), or every instance that meets a constraint
+(`impl<T Number> List<T>`). Its methods are *extension methods*.
+
+An extension method is called like any other, in the files of the
+package that declares it and in files that import that package. A
+method the type declares itself wins over an extension method of the
+same name. Calling a name that two imported packages both add to a
+type is an error.
+
+```gloss
+import "fmt";
+
+interface Number { ~int | ~f64; }
+
+impl string {
+	fn shout(self) string { self + "!" }
+}
+
+impl<T Number> List<T> {
+	fn total(self) T {
+		var t: T;
+		for x in self {
+			t += x;
+		}
+		t
+	}
+}
+
+fn main() {
+	fmt.println("hello".shout(), [1, 2, 3].total(), [0.5, 0.25].total());
+}
+```
+
+```output
+hello! 6 0.75
+```
+
+### Overload sets
+
+`fn name = { f, g, h }` names a set of functions. A call of the name
+calls the one member whose parameters the arguments fit, chosen when
+the program is compiled; the members stay ordinary functions.
+
+```gloss
+import "fmt";
+
+fn showInt(n: int) string { fmt.sprint("int ", n) }
+fn showText(s: string) string { "text " + s }
+fn showPair(a: int, b: int) string { fmt.sprint("pair ", a, ",", b) }
+
+fn show = { showInt, showText, showPair }
+
+fn main() {
+	fmt.println(show(1), show("one"), show(1, 2));
+}
+```
+
+```output
+int 1 text one pair 1,2
+```
+
+## Expressions
+
+### Operators
+
+From the loosest binding to the tightest. Operators on one row bind
+equally and group from the left.
+
+| Operators | |
+|---|---|
+| `\|\|` `??` | or; an Option's value or a default |
+| `&&` | and |
+| `==` `!=` `<` `<=` `>` `>=` `is` | comparison; a union's member type |
+| `\|>` | pipeline |
+| `+` `-` `\|` `^` | sum, difference, bitwise or, bitwise exclusive or |
+| `*` `/` `%` `<<` `>>` `&` `&^` | product, quotient, remainder, shifts, bitwise and, bit clear |
+| `-x` `+x` `!x` `^x` `&x` `*x` `clone x` `echo x` | prefix: negation, not, bitwise complement, address, pointer's variable, deep copy, trace |
+| `x.f` `x?.f` `x[i]` `x[i:j]` `x(args)` `x?` `x.(T)` | postfix |
+
+The two operands of an arithmetic operator, a comparison or a bitwise
+operator have the same type, which is the type of the result (`bool`
+for a comparison). An untyped constant takes the other operand's
+type. Nothing else converts: an `int` and an `i64` do not mix.
+
+```gloss-error
+fn main() {
+	var a: int = 1;
+	var b: i64 = 2;
+	_ = a + b;
+}
+```
+
+```output
+mismatched types int and i64
+```
+
+**Integers.** `+`, `-` and `*` wrap round on overflow, in two's
+complement. `/` drops the fraction, rounding toward zero, and `%` is
+the remainder of that division, with the sign of the left operand;
+dividing by zero panics. `x << n` and `x >> n` shift by `n` bits,
+where `n` is any integer; a shift by the type's width or more gives 0
+(or -1, shifting a negative number right, which keeps the sign), and
+a negative count panics.
+
+**Floats.** `+`, `-`, `*` and `/` follow IEEE 754: dividing by zero
+gives an infinity or a NaN, not a panic. There is no `%` of floats.
+
+**Strings.** `+` joins two strings.
+
+**Comparison.** `==` and `!=` compare two values of one comparable
+type: numbers, strings, booleans, pointers, and the tuples, arrays,
+structs, enums, unions and Options made of them. Lists, maps and
+functions compare only with `nil`. `<`, `<=`, `>` and `>=` order
+numbers and strings.
+
+**Logic.** `a && b` and `a || b` evaluate `b` only when `a` does not
+decide the result.
+
+```gloss
+import "fmt";
+
+fn main() {
+	var a: i8 = 127;
+	a++;
+	var n = 70;
+	var one = 1;
+	var zero = 0.0;
+	fmt.println(a, 7 / 2, -7 / 2, -7 % 3, one << n, -8 >> 1, 6 &^ 2, 6 ^ 3, ^1);
+	fmt.println(1 / zero, 1 + 2 * 3, 1 | 2 & 3, 1 < 2 && !(2 < 1), "a" + "b" < "b");
+}
+```
+
+```output
+-128 3 -3 -1 0 -4 4 5 -2
++Inf 7 3 true true
+```
+
+Operands are evaluated from left to right, and the arguments of a
+call in order.
+
+### Deep copies and comparison
+
+`clone x` is a copy of `x` that shares nothing changeable with it:
+lists, maps and what pointers point to are copied all the way down.
+Strings and functions are shared.
+
+`matches(a, b)` reports whether two values of one type are equal all
+the way down: lists and maps by their contents, pointers by what they
+point to. It compares types `==` cannot.
+
+```gloss
+import "fmt";
+
+struct Team {
+	name: string,
+	members: List<string>,
+}
+
+fn main() {
+	val a = Team(name: "red", members: ["ada"]);
+	val shared = a;
+	val copy = clone a;
+	shared.members[0] = "bob";
+	fmt.println(a.members, copy.members, matches(a, shared), matches(a, copy));
+}
+```
+
+```output
+[bob] [ada] true false
+```
+
+### Pipelines
+
+`x |> f` is `f(x)`. With arguments the value goes first, `x |> f(a)`
+being `f(x, a)`, unless `_` places it: `x |> f(a, _)` is `f(a, x)`,
+and `x |> _.m(a)` is `x.m(a)`.
+
+```gloss
+import "fmt";
+
+fn double(n: int) int { n * 2 }
+fn clamp(lo: int, x: int, hi: int) int { min(max(x, lo), hi) }
+
+fn main() {
+	fmt.println(3 |> double |> clamp(0, _, 5), [1, 2] |> _.map(double) |> _.collect());
+}
+```
+
+```output
+5 [2 4]
+```
+
+### Tracing and placeholders
+
+`echo x` prints `x` in Gloss syntax, with its file and line, to
+standard error, and is `x`. `todo`, or `todo "why"`, stands for code
+not yet written: it has whatever type its place needs, and reaching
+it panics. The compiler warns about each `echo` and `todo`.
+`inspect(x)` is the text `echo` prints for `x`.
+
+### Blocks as values
+
+A block's value is its last expression, when that is written without
+a `;`. This is what makes these expressions:
+
+- `{ statements; value }`, a block;
+- `if c { a } else { b }`, whose branches have one type, and which
+  needs its `else`;
+- `match v { p => a, q => b }`, whose arms have one type, and which
+  must cover every value ([Match](#match));
+- `loop { ... break value; ... }`, whose value is that of the `break`
+  that ends it.
+
+A function's body is such a block: its last expression is its result.
+A block that ends in a statement, or in an expression with its `;`,
+has no value.
+
+```gloss
+import "fmt";
+
+fn sign(n: int) int {
+	if n < 0 {
+		-1
+	} else if n == 0 {
+		0
+	} else {
+		1
+	}
+}
+
+fn main() {
+	val n = 42;
+	val size = {
+		val tens = n / 10;
+		if tens > 3 { "big" } else { "small" }
+	};
+	var k = 1;
+	val over = loop {
+		k *= 3;
+		if k > 50 {
+			break k;
+		}
+	};
+	fmt.println(sign(-5), sign(0), size, over);
+}
+```
+
+```output
+-1 0 big 81
+```
+
+```gloss-error
+fn main() {
+	val x = if true { 1 };
+	_ = x;
+}
+```
+
+```output
+an if without an else has no value: add an else
+```
+
+## Statements
+
+A block is statements between braces, run in order. A declaration in
+it ([Variables](#variables)) lasts to its end. An expression is a
+statement when it is a call or another expression that does
+something: a value computed and dropped, `1 + 2;`, is an error.
+
+### Assignment
+
+```gloss-part
+place = value;
+a, b = value, value;
+place += value;
+place++;
+```
+
+A place is a `var` name, a field of a place, an element of a list,
+array or map, or `*p`. `=` stores a value of the place's type in it.
+With several places, every value is evaluated before any is stored,
+so `a, b = b, a` swaps; one tuple on the right is taken apart.
+
+`x op= v` is `x = x op v` for an arithmetic or bitwise operator, with
+`x` evaluated once. `x++` and `x--` add and subtract 1. Assignments
+are statements, and have no value.
+
+```gloss
+import "fmt";
+
+fn main() {
+	var a, b = 1, 2;
+	a, b = b, a + b;
+	var xs = [1, 2, 3];
+	xs[0], xs[2] = xs[2], xs[0];
+	xs[1] *= 10;
+	var s = "a";
+	s += "b";
+	a++;
+	fmt.println(a, b, xs, s);
+}
+```
+
+```output
+3 3 [3 20 1] ab
+```
+
+### If
+
+```gloss-part
+if condition { ... } else if condition { ... } else { ... }
+if statement; condition { ... }
+if val pattern = value { ... } else { ... }
+```
+
+The condition is a `bool`, written without parentheses; the braces
+are required. A statement before the condition, usually a
+declaration, runs first, and its names are in scope in every branch.
+
+`if val pattern = value` runs its block when the value matches the
+pattern ([Patterns](#patterns)), with the pattern's names bound in
+that block only. It takes no further condition: test one inside the
+block.
+
+```gloss
+import "fmt";
+
+fn find(xs: List<string>, x: string) ?int {
+	for i, y in xs {
+		if y == x {
+			return Some(i);
+		}
+	}
+	None
+}
+
+fn main() {
+	val names = ["ada", "bob"];
+	if val n = len(names); n > 1 {
+		fmt.println("several:", n);
+	} else {
+		fmt.println("at most one:", n);
+	}
+	if val Some(i) = find(names, "bob") {
+		fmt.println("bob is at", i);
+	}
+	if val Some(i) = find(names, "cy") {
+		fmt.println("cy is at", i);
+	} else {
+		fmt.println("no cy");
+	}
+}
+```
+
+```output
+several: 2
+bob is at 1
+no cy
+```
+
+### For
+
+```gloss-part
+for condition { ... }
+for init; condition; post { ... }
+for name in sequence { ... }
+for a, b in sequence { ... }
+for val pattern = value { ... }
+for { ... }
+loop { ... }
+```
+
+`for condition` runs its block while the condition holds, and
+`for init; condition; post` runs `init` once and `post` after each
+turn. `for val pattern = value` runs while the value, evaluated
+afresh each turn, matches. `for` alone and `loop` run until a `break`
+or `return`; a `loop` may be used as a value
+([Blocks as values](#blocks-as-values)).
+
+`for ... in` visits the parts of a value:
+
+| Over | One name | Two names |
+|---|---|---|
+| an integer `n` | 0 up to `n - 1` | |
+| a list or array | each element | its index and the element |
+| a string | each code point | the byte index it starts at, and the code point |
+| a map | each key | the key and its value |
+| a channel | each value received, until it is closed | |
+| an `iter.Seq<T>` | each value | when `T` is a tuple of two, its two elements |
+
+The names are new variables for each turn. A list is visited as it
+was when the loop began: elements appended during the loop are not
+visited.
+
+`break` ends the innermost loop and `continue` starts its next turn.
+A loop may have a label, `name: for ...`, and `break name` and
+`continue name` then apply to that loop from inside another. A
+`break` in a `match` arm ends the loop around the match.
+
+```gloss
+import "fmt";
+
+fn main() {
+	var n = 0;
+	for n < 3 {
+		n++;
+	}
+	for var i = 0; i < 3; i++ {
+		n += i;
+	}
+	for i in 3 {
+		n += i;
+	}
+	for i, x in [10, 20] {
+		n += i * x;
+	}
+	for i, r in "hé!" {
+		fmt.print(i, ":", string(r), " ");
+	}
+	fmt.println(n);
+	var next: ?int = Some(3);
+	for val Some(k) = next {
+		fmt.print(k, " ");
+		next = if k > 1 { Some(k - 1) } else { None };
+	}
+	rows: for i in 3 {
+		for j in 3 {
+			if j == 2 {
+				continue rows;
+			}
+			if i == 2 {
+				break rows;
+			}
+			fmt.print(i, "-", j, " ");
+		}
+	}
+	fmt.println();
+}
+```
+
+```output
+0:h 1:é 3:! 29
+3 2 1 0-0 0-1 1-0 1-1 
+```
+
+### Generators
+
+A function whose result type is `iter.Seq<T>` and whose body uses
+`yield value;` is a generator: calling it returns a sequence, and
+the body runs as a `for ... in` asks for values, stopping at each
+`yield` until the next is wanted. When the loop ends early the
+generator's body ends there too. A sequence also has the prelude's
+lazy methods (`map`, `filter`, `take`, `collect` and the rest).
+
+```gloss
+import "fmt";
+import "iter";
+
+fn fib() iter.Seq<int> {
+	var a, b = 1, 1;
+	loop {
+		yield a;
+		a, b = b, a + b;
+	}
+}
+
+fn pairs(xs: List<string>) iter.Seq<(string, int)> {
+	for x in xs {
+		yield (x, len(x));
+	}
+}
+
+fn main() {
+	for n in fib() {
+		if n > 20 {
+			break;
+		}
+		fmt.print(n, " ");
+	}
+	for word, n in pairs(["a", "bcd"]) {
+		fmt.print(word, "=", n, " ");
+	}
+	fmt.println(fib().filter(n => n % 2 == 0).take(3).collect());
+}
+```
+
+```output
+1 1 2 3 5 8 13 a=1 bcd=3 [2 8 34]
+```
+
+```gloss-error
+fn next() int {
+	yield 1;
+}
+
+fn main() {}
+```
+
+```output
+yield gives the next value of a sequence
+```
+
+### Match
+
+```gloss-part
+match value {
+	pattern => expression,
+	pattern | pattern => expression,
+	pattern if condition => expression,
+	pattern => { statements },
+	_ => expression,
+}
+```
+
+`match` evaluates its value once, tries each arm's pattern from the
+top ([Patterns](#patterns)), and runs the first arm that matches and
+whose `if` condition, if it has one, holds. Only that arm runs: there
+is no falling through.
+
+A match must be **exhaustive**: for every possible value some arm
+without a condition must match. The compiler checks this for an enum
+(every variant), a union (every member type), a `bool` (both values),
+an `Option` and `Result`, a list (every length) and tuples of those,
+and names a case that is missing. Any other type needs a `_` arm or
+an arm that is a bare name.
+
+As a statement, an arm is an expression, a statement or a block. As
+a value ([Blocks as values](#blocks-as-values)), the arms' values
+have one type, or all go where the context's type is expected; an arm
+that leaves (`return`, `break`, `continue`, `panic`) needs no value.
+
+```gloss
+import "fmt";
+
+enum Light {
+	Red,
+	Green,
+	Flashing(times: int),
+}
+
+fn next(l: Light) Light {
+	match l {
+		Red => Green,
+		Green => Flashing(times: 2),
+		Flashing(n) if n > 1 => Flashing(times: n - 1),
+		Flashing(_) => Red,
+	}
+}
+
+fn describe(n: int) string {
+	match n {
+		0 => "none",
+		1 | 2 => "few",
+		big if big > 100 => "lots",
+		_ => "some",
+	}
+}
+
+fn main() {
+	var l = Light.Red;
+	for _ in 4 {
+		l = next(l);
+	}
+	fmt.println(l == Light.Red, describe(0), describe(2), describe(50), describe(500));
+}
+```
+
+```output
+true none few some lots
+```
+
+```gloss-error
+enum Light {
+	Red,
+	Green,
+}
+
+fn name(l: Light) string {
+	match l {
+		Red => "red",
+	}
+}
+
+fn main() {}
+```
+
+```output
+match on Light is not exhaustive: missing case Green
+```
+
+**Matching on a type.** A match on a union names its member types,
+and `match typeof(v)` names the types an interface value `v` may
+hold, with `_` for the rest. In an arm that names one type, the value
+matched has that type.
+
+```gloss
+import "fmt";
+
+type Value = int | string | List<string> | nil;
+
+fn describe(v: Value) string {
+	match v {
+		nil => "nothing",
+		int => fmt.sprint("number ", v * 2),
+		string => "text " + v,
+		List<string> => fmt.sprint(len(v), " items"),
+	}
+}
+
+fn kind(v: any) string {
+	match typeof(v) {
+		bool => if v { "yes" } else { "no" },
+		int | i64 => "an integer",
+		_ => "something",
+	}
+}
+
+fn main() {
+	fmt.println(describe(21), describe("hi"), describe(["a"]), describe(nil));
+	fmt.println(kind(true), kind(7), kind("x"));
+}
+```
+
+```output
+number 42 text hi 1 items nothing
+yes an integer something
+```
+
+### Defer
+
+`defer call;` and `defer { ... }` run the call or block when the
+function around them returns, by a `return`, by reaching its end or
+by a panic. Deferred work runs in the reverse of the order it was
+deferred in. The arguments of a deferred call are evaluated at the
+`defer`, not when it runs.
+
+### Return
+
+`return;` leaves a function without a result, `return value;` leaves
+one with it, and `return a, b;` one with several. The value goes
+where the function's result type is expected, so a struct, list or
+enum variant may be written in its short form.
+
+### Panics
+
+`panic(value)` stops the function and each function that called it,
+running their deferred work on the way, and ends the program with
+the value and a trace of the calls. Indexing outside a list, dividing
+an integer by zero, a failed `v.(T)` and `expect` on a `None` or
+`Err` panic in the same way.
+
+`recover()` in deferred work stops a panic in progress and returns
+its value, and the function returns normally to its caller with
+whatever its named results then hold; otherwise it returns `nil`. A
+panic is for a mistake in the program. A failure the program expects
+is a `Result` ([Errors and missing values](#errors-and-missing-values)).
+
+```gloss
+import "fmt";
+
+fn attempt(f: fn()) (outcome: string) {
+	defer {
+		if val problem = recover(); problem != nil {
+			outcome = fmt.sprint("recovered: ", problem);
+		}
+	}
+	defer fmt.println("leaving");
+	f();
+	return "fine";
+}
+
+fn main() {
+	var zero = 0;
+	fmt.println(attempt(() => {}));
+	fmt.println(attempt(() => { fmt.println(1 / zero); }));
+}
+```
+
+```output
+leaving
+fine
+leaving
+recovered: runtime error: integer divide by zero
+```
+
+## Patterns
+
+A pattern tests a value and names its parts. Patterns appear in the
+arms of a `match`, in `if val` and `for val`, and, where they cannot
+fail, in `val` and `var`.
+
+| Pattern | Matches | Binds |
+|---|---|---|
+| `_` | anything | nothing |
+| `name` | anything | the value, as `name` |
+| a literal: `0`, `"go"`, `'a'`, `true`, `nil` | a value equal to it | |
+| a constant's name | a value equal to the constant | |
+| `Variant` | that variant of an enum, with any payload | |
+| `Variant(p, q)` | that variant, its payload matching `p` and `q` in order | what `p` and `q` bind |
+| `Variant(field: p)` | that variant, the named field matching `p`; fields left out are not tested, and the two forms do not mix | what `p` binds |
+| `(p, q)` | a tuple whose elements match | what `p` and `q` bind |
+| `[p, q]` | a list of exactly two elements that match | what `p` and `q` bind |
+| `[p, ...rest, q]` | a list of at least two; `...` alone names nothing | the middle as a list, `rest` |
+| `p \| q` | what either matches | nothing: the alternatives bind no names |
+| a type's name, in a match on a union or on `typeof(v)` | a value of that type | |
+
+A name in a pattern is a new `val`, unless it is the name of a
+variant of the enum being matched or of a constant, which is tested
+instead. Patterns nest to any depth. An enum's variants are written
+without the enum's name.
+
+`val a, b = t` takes a tuple apart and `val [x, ...rest] = xs` a
+list; the second panics if the list has too few elements. A variant
+cannot be taken apart this way, since it may not be the one the value
+holds: use `if val` or `match`. A struct is not taken apart by a
+pattern.
+
+```gloss
+import "fmt";
+
+enum Event {
+	Key(rune),
+	Click(x: int, y: int),
+	Quit,
+}
+
+fn describe(e: Event) string {
+	match e {
+		Key('q') | Quit => "quit",
+		Key(r) => fmt.sprint("key ", string(r)),
+		Click(x: 0, y: y) => fmt.sprint("left edge at ", y),
+		Click(x, y) => fmt.sprint("click ", x, ",", y),
+	}
+}
+
+fn total(xs: List<int>) int {
+	match xs {
+		[] => 0,
+		[x, ...rest] => x + total(rest),
+	}
+}
+
+fn classify(o: ?(int, string)) string {
+	match o {
+		Some((0, _)) => "zero",
+		Some((n, name)) if n < 0 => "negative " + name,
+		Some((_, name)) => name,
+		None => "nothing",
+	}
+}
+
+fn main() {
+	fmt.println(describe(Key('q')), describe(Key('x')), describe(Click(x: 0, y: 4)), describe(Click(2, 3)));
+	val [first, ...others] = [1, 2, 3];
+	fmt.println(total([1, 2, 3]), first, others, classify(Some((-1, "minus"))), classify(None));
+}
+```
+
+```output
+quit key x left edge at 4 click 2,3
+6 1 [2 3] negative minus nothing
+```
+
+```gloss-error
+enum Side {
+	Left(int),
+	Right(int),
+}
+
+fn value(s: Side) int {
+	match s {
+		Left(n) | Right(n) => n,
+	}
+}
+
+fn main() {}
+```
+
+```output
+the alternatives of | bind no names
+```
+
 ## Still to be written
 
 Packages and imports; types (numbers, strings, lists, maps, tuples,
