@@ -1,0 +1,210 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Refcheck holds the language reference to the compiler.
+//
+//	gloss run ./misc/gloss/refcheck [-k text] [doc/gloss/reference.md]
+//
+// It runs each fenced block of the reference with the gloss on the PATH:
+//
+//	```gloss        a program: it must compile and run. A block
+//	                ```output that follows it is what it must print.
+//	```gloss-error  a program that must not compile. Each line of a
+//	                block ```output that follows it is text the errors
+//	                must contain.
+//	```gloss-part   a part of a program, shown for its shape: not run.
+//
+// A program of several files starts each with a line // file: path,
+// and is run from the directory they are in.
+//
+// It prints each block that fails, with its line and the section it is
+// in, and exits 1 if any did. -k runs only the blocks whose section or
+// text contains the text given.
+package main;
+
+import "cli";
+import "fmt";
+import "fs";
+import "os";
+import "process";
+import "text";
+
+pub struct Args {
+	pub only: Option<string> `cli:"short=k" help:"run only the blocks whose section or text contains this"`,
+	pub file: string      `cli:"positional" default:"doc/gloss/reference.md" help:"the reference"`,
+}
+
+struct Block {
+	kind: string,
+	body: string,
+	line: int,
+	section: string,
+	output: Option<string>,
+}
+
+fn main() {
+	val args = match cli.parse<Args>() {
+		Ok(a) => a,
+		Err(e) => e.exit(),
+	};
+	val src = match fs.readText(args.file) {
+		Ok(s) => s,
+		Err(e) => {
+			fmt.eprintln("refcheck:", e.error());
+			os.exit(2);
+			return;
+		},
+	};
+	var failed, ran = 0, 0;
+	for b in blocks(src) {
+		if b.kind != "gloss" && b.kind != "gloss-error" {
+			continue;
+		}
+		if val Some(k) = args.only {
+			if !text.contains(b.section, k) && !text.contains(b.body, k) {
+				continue;
+			}
+		}
+		ran++;
+		val why = check(b);
+		if why != "" {
+			failed++;
+			fmt.printf("%s:%d: (%s) %s\n\n", args.file, b.line, b.section, why);
+		}
+	}
+	fmt.printf("refcheck: %d of %d blocks as the reference says\n", ran - failed, ran);
+	if failed > 0 {
+		os.exit(1);
+	}
+}
+
+// blocks returns the fenced blocks of the reference src, each output
+// block given to the program before it.
+fn blocks(src: string) List<Block> {
+	var out: List<Block> = [];
+	var section = "";
+	var kind = "";
+	var inBlock = false;
+	var body: List<string> = [];
+	var start = 0;
+	var n = 0;
+	for line in text.lines(src) {
+		n++;
+		if !inBlock {
+			if text.startsWith(line, "```") && len(line) > 3 {
+				inBlock = true;
+				kind = text.trim(line[3:]);
+				body = [];
+				start = n;
+			} else if text.startsWith(line, "#") {
+				section = text.trim(text.trimStartChars(line, "#"));
+			}
+			continue;
+		}
+		if !text.startsWith(line, "```") {
+			body.push(line);
+			continue;
+		}
+		inBlock = false;
+		val content = text.join(body, "\n") + "\n";
+		if kind == "output" {
+			if len(out) > 0 && out[len(out) - 1].output == None {
+				out[len(out) - 1].output = Some(content);
+			}
+			continue;
+		}
+		out.push(Block(kind: kind, body: content, line: start, section: section, output: None));
+	}
+	return out;
+}
+
+// check runs the block b and returns how it differs from what the
+// reference says of it, or "".
+fn check(b: Block) string {
+	val dir = match fs.tempDir("refcheck") {
+		Ok(d) => d,
+		Err(e) => return e.error(),
+	};
+	defer fs.remove(dir, true);
+	if val Some(e) = writeFiles(dir, b.body) {
+		return e;
+	}
+	val bin = fs.join(dir, "prog.out");
+	val built, errs = run(process.command("gloss", "build", "-o", bin, ".").dir(dir));
+	if b.kind == "gloss-error" {
+		if built {
+			return "compiles, and the reference says it is an error";
+		}
+		if text.contains(errs, "internal compiler error") || text.contains(errs, "panic:") {
+			return "the compiler fails rather than report an error:\n" + clip(errs);
+		}
+		for want in text.lines(b.output.unwrap("")) {
+			val w = text.trim(want);
+			if w != "" && !text.contains(errs, w) {
+				return "its errors are\n" + clip(errs) + "\nwithout\n" + w;
+			}
+		}
+		return "";
+	}
+	if !built {
+		return "does not compile:\n" + clip(errs);
+	}
+	val ok, got = run(process.command(bin).dir(dir));
+	if !ok {
+		return "does not run:\n" + clip(got);
+	}
+	if val Some(want) = b.output {
+		if text.trim(got) != text.trim(want) {
+			return "prints\n" + text.trim(got) + "\nand the reference says\n" + text.trim(want);
+		}
+	}
+	return "";
+}
+
+// writeFiles writes the program body under dir: main.gl, or the files
+// its // file: lines name.
+fn writeFiles(dir: string, body: string) Option<string> {
+	var name = "main.gl";
+	var lines: List<string> = [];
+	var files: List<(string, string)> = [];
+	for line in text.lines(body) {
+		if text.startsWith(line, "// file: ") {
+			if len(lines) > 0 {
+				files.push((name, text.join(lines, "\n") + "\n"));
+			}
+			name = text.trim(text.trimPrefix(line, "// file: "));
+			lines = [];
+			continue;
+		}
+		lines.push(line);
+	}
+	files.push((name, text.join(lines, "\n") + "\n"));
+	for f in files {
+		val path = fs.join(dir, f.0);
+		if val Err(e) = fs.mkdir(fs.dir(path)) {
+			return Some(e.error());
+		}
+		if val Err(e) = fs.write(path, f.1) {
+			return Some(e.error());
+		}
+	}
+	return None;
+}
+
+// run runs c and returns whether it succeeded and what it wrote, its
+// standard output and error together.
+fn run(c: process.Command) (bool, string) {
+	return match c.mergeOutput().allowFailure().run() {
+		Ok(out) => (out.code == 0, out.stdout),
+		Err(e) => (false, e.error()),
+	};
+}
+
+fn clip(s: string) string {
+	val t = text.trim(s);
+	if len(t) > 2000 {
+		return t[:2000];
+	}
+	return t;
+}

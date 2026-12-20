@@ -4,7 +4,7 @@
 teaches it. The sections present are complete; the list at the end says
 which are still to be written.
 
-Every program here is run by `misc/gloss/refcheck.py`, so what the
+Every program here is run by `misc/gloss/refcheck`, so what the
 reference shows is what the compiler does: a block marked `gloss` must
 compile and print the output that follows it, and one marked
 `gloss-error` must be rejected with the error that follows it.
