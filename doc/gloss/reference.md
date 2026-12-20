@@ -113,11 +113,19 @@ type      unsafe    var       yield
 keywords only where the grammar expects them, and are ordinary names
 elsewhere. `true`, `false` and `nil` are literals.
 
-> The compiler today accepts most reserved words as the name of a
-> variable (`val break = 1`), for the sake of code translated from Go;
-> only `fn`, `if`, `interface`, `range`, `struct` and `switch` are
-> refused there. A program should not rely on this: whether 1.0 refuses
-> them all is an open decision.
+A reserved word cannot name a variable, a parameter, a constant or a
+type. It can name what is written after a dot: a field, a method, or
+a package's function (`input.type`, `errors.is`).
+
+```gloss-error
+fn main() {
+	val break = 1;
+}
+```
+
+```output
+break is a reserved word, and cannot name a variable, a parameter, a constant or a type
+```
 
 ### Integer literals
 
