@@ -19,13 +19,11 @@ gloss=$work/gloss/bin/gloss
 "$gloss" version
 mkdir "$work/hello"
 cat >"$work/hello/main.gl" <<'GL'
-package main
-
-import "fmt"
+import "fmt";
 
 fn main() {
-	val greet = (who string) => "hello, " + who
-	fmt.println(greet("gloss"))
+	val greet = (who: string) => "hello, " + who;
+	fmt.println(greet("gloss"));
 }
 GL
 cd "$work/hello"
