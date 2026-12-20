@@ -8,7 +8,9 @@ runtime and libraries.
 
 - [Your first hour](doc/gloss/first-hour.md): install a release, write
   a program with a package and tests, build it for another machine.
-- [GLOSS.md](GLOSS.md): the language reference, building and testing.
+- [doc/gloss/reference.md](doc/gloss/reference.md): the language
+  reference. Every program in it is run against the compiler.
+- [GLOSS.md](GLOSS.md): building, testing, and where things live.
 - [Gloss by Example](doc/byexample): annotated example programs.
 - [doc/gloss](doc/gloss): the design (`plan.md`), the standard library
   (`stdlib.md`), and how Gloss came to build itself (`selfhost.md`).

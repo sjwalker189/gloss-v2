@@ -14,6 +14,11 @@ translated parser and type checker.
 
 ## The language
 
+> **The language is defined by [doc/gloss/reference.md](doc/gloss/reference.md).**
+> This section is an older summary: its examples predate the `;` syntax
+> and some of what it says has changed. It is kept for its notes on how
+> features are implemented, until those move elsewhere.
+
 Gloss is Go, minus some of Go (see [Removed from Go](#removed-from-go)),
 plus the following. Every feature is lowered to ordinary Go before code
 generation, so the optimizer, the garbage collector and the debugger work

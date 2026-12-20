@@ -1,13 +1,28 @@
 # The Gloss language reference
 
-**In progress.** This defines the language; [Gloss by Example](../byexample)
-teaches it. The sections present are complete; the list at the end says
-which are still to be written.
+This defines the language. [Gloss by Example](../byexample) teaches
+it, [Your first hour](first-hour.md) gets a program running, and the
+standard library has [its own reference](../reference).
 
-Every program here is run by `misc/gloss/refcheck`, so what the
-reference shows is what the compiler does: a block marked `gloss` must
-compile and print the output that follows it, and one marked
-`gloss-error` must be rejected with the error that follows it.
+Every program here is run by `misc/gloss/refcheck` on each change to
+the compiler, so what the reference shows is what the compiler does: a
+program must compile and print the output shown after it, and one
+shown as an error must be refused with that error.
+
+1. [Source text](#source-text)
+2. [Packages and programs](#packages-and-programs)
+3. [Types](#types)
+4. [Declarations](#declarations)
+5. [Expressions](#expressions)
+6. [Statements](#statements)
+7. [Patterns](#patterns)
+8. [Generics](#generics)
+9. [Errors and missing values](#errors-and-missing-values)
+10. [Tasks, channels and the context](#tasks-channels-and-the-context)
+11. [Elements](#elements)
+12. [Compile-time forms and attributes](#compile-time-forms-and-attributes)
+13. [Unsafe and foreign code](#unsafe-and-foreign-code)
+14. [Not in 1.0](#not-in-10)
 
 ## Source text
 
@@ -291,6 +306,12 @@ A SQUARE OF 3 3
 A package-level declaration, a field of a struct and a method are
 private to their package unless marked `pub`. The case of a name has
 nothing to do with it. The variants of a `pub` enum are all visible.
+
+> The compiler today enforces this for names that start with a
+> lower-case letter. A private name that starts with an upper-case
+> letter, as a type's usually does, can still be named from another
+> package. A program must not rely on that: it is a fault to be fixed
+> before 1.0, and such a program will stop compiling.
 
 ```gloss-error
 // file: main.gl
@@ -2210,12 +2231,551 @@ fn main() {}
 the alternatives of | bind no names
 ```
 
-## Still to be written
+## Generics
 
-Packages and imports; types (numbers, strings, lists, maps, tuples,
-structs, enums, unions, options, pointers, functions, interfaces);
-declarations (`val`, `var`, `const`, functions, `impl`); expressions
-and operators; blocks as values; statements (`if`, `for`, `loop`,
-`match`, `defer`, `return`); patterns; generics and constraints; error
-handling (`Result`, `?`, `??`); tasks, channels and the implicit
-context; attributes, `#build`, `unsafe` and `foreign`.
+A function, a struct, an enum, a type declaration and an `impl` may
+take **type parameters**, written in angle brackets after the name.
+Each has a **constraint**, which says what types it may stand for and
+so what the code may do with its values.
+
+```gloss-part
+fn name<T Constraint, U Constraint>(x: T) U { ... }
+struct Name<T Constraint> { field: T }
+enum Name<T Constraint> { Variant(T) }
+type Name<T Constraint> = (T, T);
+impl<T> Name<T> { ... }
+impl<T Constraint> Name<T> { ... }
+```
+
+### Constraints
+
+| Constraint | Types allowed | What the code may do |
+|---|---|---|
+| `any`, or none written | every type | assign, pass, store, `clone`, `matches`, `match typeof(x)` |
+| `comparable` | types with `==` | also `==` and `!=`, and use as a map's key |
+| an interface of methods | types that implement it | also call those methods |
+| types, `int \| f64` | those types | also the operators all of them have |
+| `~int \| ~f64` | those types and every type declared from them | the same |
+
+An interface may list types in its body, `interface Number { ~int |
+~f64; }`, to name such a constraint, and may combine them with
+methods and with other interfaces. Package `cmp` declares `Ordered`,
+the types with `<`.
+
+```gloss
+import "cmp";
+import "fmt";
+
+interface Number { ~int | ~f64; }
+
+type Meters f64;
+
+fn sum<T Number>(xs: List<T>) T {
+	var total: T;
+	for x in xs {
+		total += x;
+	}
+	total
+}
+
+fn largest<T cmp.Ordered>(xs: List<T>) ?T {
+	var best = xs.first()?;
+	for x in xs {
+		if x > best {
+			best = x;
+		}
+	}
+	Some(best)
+}
+
+fn indexOf<T comparable>(xs: List<T>, want: T) ?int {
+	for i, x in xs {
+		if x == want {
+			return Some(i);
+		}
+	}
+	None
+}
+
+fn main() {
+	fmt.println(sum([1, 2, 3]), sum([Meters(1.5), Meters(2)]));
+	fmt.println(largest(["pear", "fig"]), largest(List<int>([])), indexOf([3, 5], 5));
+}
+```
+
+```output
+6 3.5
+Some(pear) None Some(1)
+```
+
+Code that does more with a value than its constraint allows is an
+error where it is written, not where the function is used:
+
+```gloss-error
+fn same<T any>(a: T, b: T) bool {
+	a == b
+}
+
+fn main() {}
+```
+
+```output
+operator == not defined on T, which may be any type
+```
+
+```gloss-error
+interface Number { ~int | ~f64; }
+
+fn double<T Number>(x: T) T { x + x }
+
+fn main() {
+	_ = double("a");
+}
+```
+
+```output
+string does not satisfy Number
+```
+
+### Type arguments
+
+A generic type is used with its type arguments, `Stack<int>`. A
+generic function is called with them, `first<string>(xs)`, or without:
+the compiler then works each out from the arguments, from the type
+the result is wanted as, and from the results of arrow functions
+passed to it. A struct's are worked out from the fields given, and a
+variant's from the type expected. What cannot be worked out must be
+written.
+
+`<` after a name starts type arguments only when what follows reads
+as types up to a `>` that is followed by `(` or `.`; otherwise it is
+less-than.
+
+```gloss
+import "fmt";
+
+struct Pair<A any, B any> {
+	first: A,
+	second: B,
+}
+
+impl<A, B> Pair<A, B> {
+	fn swap(self) Pair<B, A> {
+		Pair(first: self.second, second: self.first)
+	}
+
+	fn mapFirst<C any>(self, f: fn(A) C) Pair<C, B> {
+		Pair(first: f(self.first), second: self.second)
+	}
+}
+
+enum Tree<T any> {
+	Leaf,
+	Node(Tree<T>, T, Tree<T>),
+}
+
+fn size<T any>(t: Tree<T>) int {
+	match t {
+		Leaf => 0,
+		Node(l, _, r) => size(l) + 1 + size(r),
+	}
+}
+
+fn zero<T any>() T {
+	var z: T;
+	z
+}
+
+fn main() {
+	val p = Pair(first: 1, second: "one");
+	val t: Tree<int> = Node(Leaf, 1, Node(Leaf, 2, Leaf));
+	val n: f64 = zero();
+	fmt.println(p.swap(), p.mapFirst(n => n > 0), size(t), n, zero<string>() == "", 1 < 2);
+}
+```
+
+```output
+{one 1} {true one} 2 0 true true
+```
+
+```gloss-error
+fn zero<T any>() T {
+	var z: T;
+	z
+}
+
+fn main() {
+	_ = zero();
+}
+```
+
+```output
+cannot infer T
+```
+
+Each use of a generic function or type with different type arguments
+is a different function or type: `Stack<int>` and `Stack<string>`
+share nothing but their source.
+
+## Errors and missing values
+
+Gloss has no exceptions and no nil pointers. A value that may be
+missing is an `Option`, and an operation that may fail returns a
+`Result`. Both are enums of the prelude.
+
+```gloss-part
+enum Option<T> { None, Some(T) }
+enum Result<T, E> { Ok(T), Err(E) }
+```
+
+`?T` is `Option<T>`. `Ok()` is `Ok(void())`, for a
+`Result<void, E>`. `E` is any type; the standard library uses
+`error`, the interface with one method, `error() string`, and so any
+type with that method is an error.
+
+Both are taken apart by `match` and `if val`, and have these
+operators:
+
+| Operator | On | Value |
+|---|---|---|
+| `x?` | an `Option` | the `Some`'s value; on `None`, the function returns `None` |
+| `x?` | a `Result` | the `Ok`'s value; on `Err(e)`, the function returns `Err(e)` |
+| `x?.f`, `x?.m()` | an `Option` | `None` when `x` is, else `Some` of the field or call; an Option inside is not wrapped again |
+| `x ?? d` | an `Option` | the `Some`'s value, else `d`, which is evaluated only then; `d` may itself be an Option |
+
+`x?` may be used only in a function that can return the failure:
+for an `Option`, one returning an `Option`; for a `Result<T, E>`, one
+returning a `Result` whose error type an `E` goes into, or an
+`error`. An error of a type with an `error` method goes into a
+`Result<_, error>`.
+
+Their methods include `isSome`, `isNone`, `isOk`, `isErr`, `map`,
+`unwrap(default)`, which gives the value or the default, and
+`expect(message)`, which gives the value or panics.
+
+```gloss
+import "fmt";
+import "text";
+
+struct User {
+	name: string,
+	manager: ?*User,
+}
+
+enum ParseError {
+	Empty,
+	NotANumber(string),
+}
+
+impl ParseError {
+	pub fn error(self) string {
+		match self {
+			Empty => "nothing to parse",
+			NotANumber(s) => "not a number: " + s,
+		}
+	}
+}
+
+fn parse(s: string) Result<int, ParseError> {
+	if s == "" {
+		return Err(Empty);
+	}
+	match text.toInt(s) {
+		Ok(n) => Ok(n),
+		Err(_) => Err(NotANumber(s)),
+	}
+}
+
+fn sum(a: string, b: string) Result<int, error> {
+	Ok(parse(a)? + parse(b)?)
+}
+
+fn bossName(u: *User) ?string {
+	val boss = u.manager?;
+	Some(boss.name)
+}
+
+fn main() {
+	val ada = &User(name: "ada", manager: None);
+	val bob = &User(name: "bob", manager: Some(ada));
+	fmt.println(bossName(bob), bossName(ada), bob.manager?.name ?? "nobody", ada.manager?.manager?.name);
+	fmt.println(sum("1", "2"), sum("1", "x"), sum("", "2"));
+	fmt.println(parse("7").unwrap(0), parse("x").unwrap(0), parse("x").isErr(), parse("7").map(n => n * 2));
+	match parse("") {
+		Ok(n) => fmt.println("parsed", n),
+		Err(Empty) => fmt.println("empty"),
+		Err(NotANumber(s)) => fmt.println("bad:", s),
+	}
+}
+```
+
+```output
+Some(ada) None ada None
+Ok(3) Err(not a number: x) Err(nothing to parse)
+7 0 true Ok(14)
+empty
+```
+
+```gloss-error
+fn half(n: int) ?int {
+	if n % 2 == 0 { Some(n / 2) } else { None }
+}
+
+fn quarter(n: int) int {
+	half(half(n)?)?
+}
+
+fn main() {}
+```
+
+```output
+? of an Option returns None from the function, which returns int
+```
+
+A function may also return an `error` as the last of several results,
+`(T, error)`, with `nil` for success; `?` on such a call returns the
+error if there is one and gives the rest. `Result` is the usual form.
+
+## Tasks, channels and the context
+
+Concurrency is in the standard library, package `sync`; the language
+adds only the `context`.
+
+`sync.spawn(f)` runs the function `f` in a new task, a lightweight
+thread the runtime schedules over the machine's cores, and returns a
+`Task<T>`, where `T` is `f`'s result; `task.wait()` waits for the
+result. A program ends when `main` returns, whatever tasks are still
+running.
+
+`sync.Channel<T>()` makes a channel that passes values of `T` between
+tasks: `send` waits until a `receive` takes the value, unless the
+channel was made with a buffer that has room. `receive` gives an
+`Option`, `None` once the channel is closed and empty, and `for v in
+channel` receives until then. `sync.select` waits on several channel
+operations at once.
+
+Tasks share the variables they capture. Access to a shared variable
+from two tasks, one of them writing, must be guarded:
+`sync.guard(value)` keeps a value behind a lock, and atomic counters
+need none.
+
+```gloss
+import "fmt";
+import "sync";
+
+fn main() {
+	val squares = [1, 2, 3].map(n => sync.spawn(() => n * n)).collect();
+	fmt.println(squares.map(t => t.wait()).collect());
+
+	val jobs = sync.Channel<int>();
+	val total = sync.guard(0);
+	val worker = sync.spawn(() => {
+		for n in jobs {
+			total.change(t => { *t += n; });
+		}
+	});
+	for n in 4 {
+		jobs.send(n);
+	}
+	jobs.close();
+	worker.wait();
+	fmt.println(total.get(), jobs.receive());
+}
+```
+
+```output
+[1 4 9]
+6 None
+```
+
+### The context
+
+Every task has a `context`, a predeclared value carrying a logger, a
+deadline, a `done` channel and a map of values. A function reads it
+without it being passed. Assigning to one of its fields changes it
+for the rest of that function and for everything the function calls,
+and the change is undone when the function returns, however it
+returns. A task starts with the context of the task that spawned it.
+
+```gloss
+import "fmt";
+
+struct Tagged {
+	tag: string,
+}
+
+impl Tagged {
+	pub fn print(self, v: ...any) {
+		fmt.println(self.tag, fmt.sprint(v...));
+	}
+}
+
+fn handle(path: string) {
+	context.logger = Tagged(tag: "[" + path + "]");
+	work();
+}
+
+fn work() {
+	context.log("working");
+}
+
+fn main() {
+	work();
+	handle("/a");
+	fmt.println(context.logger == nil);
+}
+```
+
+```output
+[/a] working
+true
+```
+
+## Elements
+
+An element is an expression in the style of JSX, for building trees
+of interface nodes with the `gloss/ui` packages.
+
+```gloss-part
+<Tag attribute="text" attribute={expression} flag>children</Tag>
+<Tag attribute={expression} />
+<>children</>
+```
+
+The tag is a name in scope. If it names a struct type, the element
+is a value of that type with the attributes as its fields; if it
+names a function, the element is a call with the attributes as its
+labeled arguments. What is between the tags is given as the field or
+parameter named `children`: text, nested elements, and `{expression}`
+for any value. An attribute without a value is `true`. `<>...</>`
+groups children without a tag of its own.
+
+```gloss
+import "fmt";
+import "gloss/ui/html" as *;
+
+fn badge(label: string, children: List<Node>) Node {
+	return <Span class="badge">{label}: {children}</Span>;
+}
+
+fn main() {
+	val items = ["one", "two"];
+	val page = <Div id="app">
+		<Input type="search" disabled />
+		<badge label="new"><Em>hi</Em></badge>
+		<Ul>{items.map(s => <Li>{s}</Li>)}</Ul>
+		<>{len(items)} items</>
+	</Div>;
+	fmt.println(renderToString(page));
+}
+```
+
+```output
+<div id="app"><input type="search" disabled><span class="badge">new: <em>hi</em></span><ul><li>one</li><li>two</li></ul>2 items</div>
+```
+
+## Compile-time forms and attributes
+
+`#build expression` as the first thing in a file says when the file
+is part of its package: a boolean expression over tags, of which the
+operating system (`darwin`, `linux`) and architecture (`arm64`,
+`amd64`) are always set, and `ignore` never is. A file is also
+limited by its name: `name_linux.gl`, `name_arm64.gl`,
+`name_linux_amd64.gl`.
+
+`#embed("path")` is the contents of a file of the package's
+directory, read when the program is compiled: a string constant, or
+a `List<u8>` where one is expected.
+
+An attribute is `@name` or `@name(arguments)` before a declaration:
+
+| Attribute | On | Meaning |
+|---|---|---|
+| `@default` | a variant | the variant `Enum()` makes |
+| `@default(value)` | a type declaration | the value `Type()` makes |
+| `@noinline` | a function | calls to it are never inlined |
+| `@linkname("pkg.name")` | a function or variable, in a file that imports `unsafe` | it is the other package's symbol |
+
+The runtime has further attributes for its own functions. A struct
+field may be followed by a backquoted string of `key:"value"` tags,
+which libraries read by reflection: `cli:"short=v"`.
+
+## Unsafe and foreign code
+
+Everything above is memory-safe: no program written in it reads
+memory it was not given. A file that imports `"unsafe"` may step
+outside that, inside `unsafe { }` blocks.
+
+`rawptr` is a pointer to anything, which may be `nil`. Making one
+from a `*T`, passing it and comparing it are safe; reading or writing
+through it (`*(*T)(p)`), `unsafe.add`, `unsafe.slice`,
+`unsafe.string` and calls of foreign functions must be inside an
+`unsafe` block. `unsafe.sizeof`, `alignof` and `offsetof` are
+constants and need no block.
+
+```gloss
+import "fmt";
+import "unsafe";
+
+fn sum(p: rawptr, n: int) i32 {
+	var total: i32 = 0;
+	unsafe {
+		for i in n {
+			total += *(*i32)(unsafe.add(p, i * 4));
+		}
+	}
+	total
+}
+
+fn main() {
+	val xs = List<i32>([1, 2, 3, 4]);
+	fmt.println(sum(rawptr(&xs[0]), len(xs)), unsafe.sizeof(xs[0]));
+}
+```
+
+```output
+10 4
+```
+
+**Foreign functions.** `foreign import name "system:lib";` names a C
+library (`system:c` is the system's libc; anything else is a path),
+and a `foreign name { fn ...; }` block declares functions of it, with
+the C types of package `c`. They are called in `unsafe` blocks,
+directly, with C's calling convention; no C compiler is involved.
+
+`extern struct` declares a struct with C's layout, whose fields are C
+types. `export fn` declares a function C can call by that name, from
+any thread; `c.funcptr(f)` is its address.
+
+```gloss
+import "c";
+import "fmt";
+import "unsafe";
+
+foreign import libc "system:c";
+
+foreign libc {
+	fn strlen(s: c.cstring) c.size_t;
+	fn abs(n: c.int) c.int;
+}
+
+fn main() {
+	var n: c.size_t;
+	var m: c.int;
+	unsafe {
+		n = strlen(c.cstring("hello"));
+		m = abs(-7);
+	}
+	fmt.println(n, m);
+}
+```
+
+```output
+5 7
+```
+
+## Not in 1.0
+
+These are designed or reserved, and the compiler does not accept
+them: type parameters that are constants (`Vec<N const int>`),
+`goto`, complex numbers, and patterns that take a struct apart.
