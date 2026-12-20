@@ -9,11 +9,12 @@ package build;
 // target, and reading their headers.
 //
 // Packages are named by import paths: a package of the tree (src/P) is P,
-// one under a gloss.mod is the module's path and its directory below the
-// gloss.mod (the file's module line; Gloss has no module downloads), and
-// any other directory D is _D. A program imports its own packages by
-// relative path ("./syntax"); the standard library by its paths, which in
-// a Gloss package mean gloss/std's packages where they exist.
+// one of a project (a directory with a gloss.toml, packages.gl) is the
+// project's name and its directory below the gloss.toml, and any other
+// directory D is _D. A program imports its own packages by relative path
+// ("./syntax"); the packages its project depends on by their names
+// ("acme/ui/forms"); and the standard library by its paths, which in a
+// Gloss package mean gloss/std's packages where they exist.
 
 import "fs";
 import "internal/strings";
@@ -149,7 +150,9 @@ struct Loader {
 	tags: Tags,
 	pkgs: Map<string, *Package>, // by import path
 	glDirs: Map<string, bool>,     // whether a directory has .gl files
-	modules: Map<string, string>,   // a directory's module path ("" if none), by directory
+	projectDirs: Map<string, string>, // the directory of a directory's gloss.toml ("" if none), by directory
+	projects: Map<string, *Project>,  // by directory
+	fetch: Fetch,                     // whether to fetch packages from git
 }
 
 impl Loader {
@@ -208,37 +211,84 @@ impl Loader {
 		return self.relocated(parent, path);
 	}
 
-	// module returns the gloss.mod directory above dir and its module
-	// path, if there is one.
-	fn module(&self, dir: string) Option<(string, string)> {
-		var d = dir;
-		for {
-			if val Some(m) = self.modules.get(d) {
-				if m == "" {
-					return None;
-				}
-				return Some((d, m));
-			}
-			if val Ok(text) = fs.readText(fs.join(d, "gloss.mod")) {
-				var m = "";
-				for line in strings.split(text, "\n") {
-					if val Some(rest) = strings.cutPrefix(strings.trimSpace(line), "module ") {
-						m = strings.trim(strings.trimSpace(rest), "\"");
+	// project returns the project dir is in: the gloss.toml at or above
+	// it. The first time a project is met that isn't a package another
+	// one uses, its dependencies are resolved.
+	fn project(&self, dir: string) Option<*Project> {
+		var pd = "";
+		if val Some(d) = self.projectDirs.get(dir) {
+			pd = d;
+		} else {
+			pd = findProject(dir).unwrap("");
+			self.projectDirs[dir] = pd;
+		}
+		if pd == "" {
+			return None;
+		}
+		if val Some(p) = self.projects.get(pd) {
+			return Some(p);
+		}
+		val p = match readManifest(pd) {
+			Ok(m) => &Project(dir: pd, name: m.package.name, manifest: m, deps: {}, resolved: false, err: ""),
+			Err(e) => &Project(dir: pd, name: "", manifest: Manifest(package: PackageInfo(name: "", version: None, description: None, license: None), dependencies: None), deps: {}, resolved: true, err: e),
+		};
+		self.projects[pd] = p;
+		if p.err != "" {
+			return Some(p);
+		}
+		if val Some(e) = checkOwner(self.cfg.src(), p.name) {
+			p.err = e;
+			p.resolved = true;
+			return Some(p);
+		}
+		match resolve(p, self.fetch) {
+			Ok(res) => {
+				for q in res.projects {
+					if q == p {
+						continue;
+					}
+					if val Some(e) = checkOwner(self.cfg.src(), q.name) {
+						p.err = e;
 						break;
 					}
+					if self.projects.get(q.dir).isSome() {
+						// Already met (as a project of its own, or a package
+						// of another): it keeps what it was resolved with.
+						continue;
+					}
+					self.projects[q.dir] = q;
 				}
-				if m != "" {
-					self.modules[d] = m;
-					return Some((d, m));
-				}
-			}
-			val up = fs.dir(d);
-			if up == d {
-				return None;
-			}
-			d = up;
+			},
+			Err(e) => p.err = e,
 		}
-		return None;
+		p.resolved = true;
+		return Some(p);
+	}
+
+	// depDir returns the directory of the package path, imported by a
+	// package in from, if path names one of a project's dependencies (or
+	// the project's own packages): None if it's a path of the tree,
+	// Some(Err) if it's no package from can import.
+	fn depDir(&self, path: string, from: string) Option<Result<string, string>> {
+		val first = strings.cut(path, "/").map(c => c.0).unwrap(path);
+		if !strings.contains(path, "/") || first == "_" || isBasePath(first) || fs.isDir(fs.join(self.cfg.src(), first)) || self.hasGloss(fs.join(self.cfg.src(), "gloss/std", path)) || fs.isDir(fs.join(self.cfg.src(), "gloss/std", first)) {
+			return None;
+		}
+		val proj = self.project(from);
+		if val Some(p) = proj {
+			if p.err != "" {
+				return Some(Err(p.err));
+			}
+			if path == p.name || strings.hasPrefix(path, p.name + "/") {
+				return Some(Ok(fs.join(p.dir, path[len(p.name):])));
+			}
+			val name = strings.join(strings.split(path, "/").take(2).collect().slice(), "/");
+			if val Some(d) = p.deps.get(name) {
+				return Some(Ok(fs.join(d, path[len(name):])));
+			}
+			return Some(Err(`cannot find package "${path}": ${name} is not in the [dependencies] of ${fs.join(p.dir, manifestFile)}`));
+		}
+		return Some(Err(`cannot find package "${path}": there is no such standard package, and a package of another project is imported by a project, a directory with a gloss.toml listing it in [dependencies] (gloss new makes one)`));
 	}
 
 	// pathOf returns the import path of the package in dir.
@@ -250,11 +300,13 @@ impl Loader {
 		if strings.hasPrefix(dir, src + "/") {
 			return dir[len(src) + 1:];
 		}
-		if val Some((mdir, m)) = self.module(dir) {
-			if dir == mdir {
-				return m;
+		if val Some(p) = self.project(dir) {
+			if p.name != "" {
+				if dir == p.dir {
+					return p.name;
+				}
+				return p.name + "/" + dir[len(p.dir) + 1:];
 			}
-			return m + "/" + dir[len(mdir) + 1:];
 		}
 		return "_" + dir;
 	}
@@ -265,20 +317,15 @@ impl Loader {
 		if val Some(d) = strings.cutPrefix(path, "_/") {
 			return Ok("/" + d);
 		}
+		if val Some(r) = self.depDir(path, from) {
+			return r;
+		}
 		if isStandard(path) {
 			val dir = fs.join(self.cfg.src(), path);
 			if self.hasGloss(dir) {
 				return Ok(dir);
 			}
 			return Err(`cannot find package "${path}" in ${dir}`);
-		}
-		if val Some((mdir, m)) = self.module(from) {
-			if path == m {
-				return Ok(mdir);
-			}
-			if val Some(rest) = strings.cutPrefix(path, m + "/") {
-				return Ok(fs.join(mdir, rest));
-			}
 		}
 		return Err(`cannot find package "${path}": there is no such standard package, and a program's own packages are imported by relative path, as in import "./syntax"`);
 	}
@@ -294,6 +341,11 @@ impl Loader {
 		if !p.tree {
 			if val Some(e) = internalImport(p.path, path) {
 				return Err(e);
+			}
+			// A project's dependency: only those of the importer's own
+			// project are visible to it.
+			if val Some(r) = self.depDir(path, p.dir) {
+				return Ok(self.load(path, r?));
 			}
 		}
 		if !isStandard(path) && p.tree {
@@ -324,6 +376,13 @@ impl Loader {
 			files: [], asmFiles: [], testFiles: [], xtestFiles: [], imports: [], testImports: [], xtestImports: [],
 			embeds: [], testEmbeds: [], errors: [], cmdline: false, absent: false, missing: []);
 		self.pkgs[path] = p;
+		if !p.tree {
+			if val Some(proj) = self.project(dir) {
+				if proj.err != "" {
+					p.errors.push(proj.err);
+				}
+			}
+		}
 		val entries = fs.list(dir).collect();
 		if val Err(e) = entries {
 			p.errors.push(`cannot find package "${path}": ${e.error()}`);
@@ -411,13 +470,15 @@ impl Loader {
 		}
 		p.name = named;
 		if named == "" && implicit {
-			p.name = if hasMain { "main" } else { dirName(p.dir) };
+			// The last element of its path: a package from git is in a
+			// directory named by its commit.
+			p.name = if hasMain { "main" } else { dirName(p.path) };
 		}
 		if p.name == "" && xname != "" {
 			p.name = strings.trimSuffix(xname, "_test");
 		}
 		if p.name == "" && len(p.testFiles) > 0 {
-			p.name = dirName(p.dir);
+			p.name = dirName(p.path);
 		}
 		if p.name == "main" && len(p.xtestFiles) > 0 && xname == "main_test" {
 			// (fine: main's external tests)
@@ -518,5 +579,5 @@ fn dedupe(xs: List<string>) List<string> {
 }
 
 fn newLoader(cfg: Config, user: List<string>) Loader {
-	return Loader(cfg: cfg, tags: Tags(os: cfg.os, arch: cfg.arch, user: user), pkgs: {}, glDirs: {}, modules: {});
+	return Loader(cfg: cfg, tags: Tags(os: cfg.os, arch: cfg.arch, user: user), pkgs: {}, glDirs: {}, projectDirs: {}, projects: {}, fetch: Fetch.Never);
 }

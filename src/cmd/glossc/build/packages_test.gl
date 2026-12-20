@@ -1,0 +1,194 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package build;
+
+import "fs";
+import "os";
+import "process";
+import "internal/strings";
+import "testing";
+
+fn put(t: *testing.T, path: string, data: string) {
+	if val Err(e) = fs.mkdir(fs.dir(path)) {
+		t.fatal(e.error());
+	}
+	if val Err(e) = fs.write(path, data) {
+		t.fatal(e.error());
+	}
+}
+
+fn project(t: *testing.T, dir: string) *Project {
+	match readManifest(dir) {
+		Ok(m) => return &Project(dir: dir, name: m.package.name, manifest: m, deps: {}, resolved: false, err: ""),
+		Err(e) => {
+			t.fatal(e);
+			return &Project(dir: dir, name: "", manifest: Manifest(package: PackageInfo(name: "", version: None, description: None, license: None), dependencies: None), deps: {}, resolved: false, err: e);
+		},
+	}
+}
+
+fn gitIn(t: *testing.T, dir: string, args: ...string) string {
+	val r = process.command("git", ...args).dir(dir)
+		.env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t")
+		.env("GIT_CONFIG_GLOBAL", "/dev/null").run();
+	match r {
+		Ok(o) => return strings.trimSpace(o.stdout),
+		Err(e) => {
+			t.fatal("git " + strings.join(args.slice(), " ") + ": " + e.error());
+			return "";
+		},
+	}
+}
+
+pub fn testCheckName(t: *testing.T) {
+	for name in ["acme/ui", "my-org/ui_kit", "a1/b2"] {
+		if val Some(e) = checkName(name) {
+			t.error(`checkName(${name}) = ${e}`);
+		}
+	}
+	for name in ["ui", "acme/ui/forms", "Acme/ui", "acme/my-ui", "acme/1ui", "fmt/ui", "gloss/ui", "acme/", "/ui"] {
+		if val None = checkName(name) {
+			t.error(`checkName(${name}) is fine`);
+		}
+	}
+}
+
+pub fn testManifestErrors(t: *testing.T) {
+	val dir = t.tempDir();
+	for tc in List<(string, string)>([
+		("[package]\nname = \"acme/app\"\nnope = 1\n", "nope"),
+		("[package]\nname = \"app\"\n", "owner/name"),
+		("[package]\nname = \"acme/app\"\n[dependencies]\n\"acme/ui\" = { git = \"x\", path = \"y\" }\n", "not both"),
+		("[package]\nname = \"acme/app\"\n[dependencies]\n\"acme/ui\" = { tag = \"v1\" }\n", "git = "),
+		("[package]\nname = \"acme/app\"\n[dependencies]\n\"acme/ui\" = { path = \"../ui\", tag = \"v1\" }\n", "are for git"),
+		("[package]\nname = \"acme/app\"\n[dependencies]\n\"acme/ui\" = { git = \"x\", tag = \"v1\", branch = \"main\" }\n", "one of"),
+	]) {
+		val text, want = tc;
+		put(t, fs.join(dir, manifestFile), text);
+		match readManifest(dir) {
+			Ok(_) => t.error(`${text}: no error`),
+			Err(e) => if !strings.contains(e, want) {
+				t.error(`${text}: error ${e}, want one saying ${want}`);
+			},
+		}
+	}
+}
+
+// testResolvePaths checks packages from directories: each project sees
+// its own dependencies, and two versions of one package are an error
+// until the root chooses.
+pub fn testResolvePaths(t: *testing.T) {
+	val dir = t.tempDir();
+	put(t, fs.join(dir, "a/gloss.toml"), "[package]\nname = \"acme/a\"\n[dependencies]\n\"acme/c\" = { path = \"../c1\" }\n");
+	put(t, fs.join(dir, "b/gloss.toml"), "[package]\nname = \"acme/b\"\n[dependencies]\n\"acme/c\" = { path = \"../c2\" }\n");
+	put(t, fs.join(dir, "c1/gloss.toml"), "[package]\nname = \"acme/c\"\n");
+	put(t, fs.join(dir, "c2/gloss.toml"), "[package]\nname = \"acme/c\"\n");
+	put(t, fs.join(dir, "app/gloss.toml"), "[package]\nname = \"acme/app\"\n[dependencies]\n\"acme/a\" = { path = \"../a\" }\n\"acme/b\" = { path = \"../b\" }\n");
+	match resolve(project(t, fs.join(dir, "app")), Fetch.Never) {
+		Ok(_) => t.error("two versions of acme/c: no error"),
+		Err(e) => if !strings.contains(e, "acme/c") || !strings.contains(e, "to choose") {
+			t.error(`two versions of acme/c: ${e}`);
+		},
+	}
+	put(t, fs.join(dir, "app/gloss.toml"), "[package]\nname = \"acme/app\"\n[dependencies]\n\"acme/a\" = { path = \"../a\" }\n\"acme/b\" = { path = \"../b\" }\n\"acme/c\" = { path = \"../c2\" }\n");
+	val root = project(t, fs.join(dir, "app"));
+	val res = match resolve(root, Fetch.Never) {
+		Ok(r) => r,
+		Err(e) => {
+			t.fatal(e);
+			return;
+		},
+	};
+	if len(res.pkgs) != 3 {
+		t.error(`${len(res.pkgs)} packages, want 3`);
+	}
+	for p in res.projects {
+		if p.name == "acme/a" {
+			if p.deps.get("acme/c") != Some(fs.join(dir, "c2")) || p.deps.get("acme/b").isSome() {
+				t.error(`acme/a sees ${p.deps}`);
+			}
+		}
+	}
+	if root.deps.get("acme/c") != Some(fs.join(dir, "c2")) {
+		t.error(`acme/app sees ${root.deps}`);
+	}
+	// A name that isn't the package's.
+	put(t, fs.join(dir, "app/gloss.toml"), "[package]\nname = \"acme/app\"\n[dependencies]\n\"acme/x\" = { path = \"../c1\" }\n");
+	if val Ok(_) = resolve(project(t, fs.join(dir, "app")), Fetch.Never) {
+		t.error("acme/x in a directory of acme/c: no error");
+	}
+}
+
+// testResolveGit checks packages from git: the lock, fetching only what
+// is missing, and gloss update.
+pub fn testResolveGit(t: *testing.T) {
+	if val None = process.which("git") {
+		t.skip("no git");
+	}
+	val dir = t.tempDir();
+	os.setEnv("GLOSSPACKAGES", fs.join(dir, "cache"));
+	defer {
+		os.unsetEnv("GLOSSPACKAGES");
+	}
+	val repo = fs.join(dir, "ui");
+	put(t, fs.join(repo, "gloss.toml"), "[package]\nname = \"acme/ui\"\n");
+	put(t, fs.join(repo, "ui.gl"), "pub fn v() int { return 1; }\n");
+	gitIn(t, repo, "init", "-q", "-b", "main");
+	gitIn(t, repo, "add", "-A");
+	gitIn(t, repo, "commit", "-qm", "one");
+	val one = gitIn(t, repo, "rev-parse", "HEAD");
+	put(t, fs.join(dir, "app/gloss.toml"), `[package]` + "\nname = \"acme/app\"\n[dependencies]\n\"acme/ui\" = { git = \"" + repo + "\", branch = \"main\" }\n");
+	val app = fs.join(dir, "app");
+	if val Ok(_) = resolve(project(t, app), Fetch.Never) {
+		t.error("resolved without fetching");
+	}
+	val res = match resolve(project(t, app), Fetch.Missing) {
+		Ok(r) => r,
+		Err(e) => {
+			t.fatal(e);
+			return;
+		},
+	};
+	if res.pkgs[0].commit != one || !fs.isFile(fs.join(res.pkgs[0].dir, "ui.gl")) {
+		t.fatal(`acme/ui at ${res.pkgs[0].commit} in ${res.pkgs[0].dir}, want ${one}`);
+	}
+	val lock = fs.readText(fs.join(app, lockFile)).unwrap("");
+	if !strings.contains(lock, one) {
+		t.error(`gloss.lock has no ${one}:\n${lock}`);
+	}
+	// A new commit: the lock keeps the old one until gloss update.
+	put(t, fs.join(repo, "ui.gl"), "pub fn v() int { return 2; }\n");
+	gitIn(t, repo, "commit", "-qam", "two");
+	val two = gitIn(t, repo, "rev-parse", "HEAD");
+	for fetch in [Fetch.Never, Fetch.Missing] {
+		match resolve(project(t, app), fetch) {
+			Ok(r) => if r.pkgs[0].commit != one {
+				t.error(`after a new commit, acme/ui is at ${r.pkgs[0].commit}, want the locked ${one}`);
+			},
+			Err(e) => t.error(e),
+		}
+	}
+	match resolve(project(t, app), Fetch.Update([])) {
+		Ok(r) => {
+			if r.pkgs[0].commit != two {
+				t.error(`after gloss update, acme/ui is at ${r.pkgs[0].commit}, want ${two}`);
+			}
+			if len(r.changed) != 1 {
+				t.error(`gloss update changed ${r.changed}`);
+			}
+		},
+		Err(e) => t.error(e),
+	}
+	if !strings.contains(fs.readText(fs.join(app, lockFile)).unwrap(""), two) {
+		t.error("gloss.lock not updated");
+	}
+	// The lock read back.
+	match readLock(app) {
+		Ok(ls) => if len(ls) != 1 || ls[0].name != "acme/ui" || ls[0].commit != two || ls[0].source.branch != Some("main") {
+			t.error(`readLock = ${ls}`);
+		},
+		Err(e) => t.error(e),
+	}
+}

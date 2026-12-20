@@ -3,5 +3,5 @@
 return {
   cmd = { 'gloss', 'lsp' },
   filetypes = { 'gloss' },
-  root_markers = { 'gloss.mod', '.git' },
+  root_markers = { 'gloss.toml', '.git' },
 }

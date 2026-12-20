@@ -24,7 +24,7 @@ Add to `~/.config/helix/languages.toml`:
 name = "gloss"
 scope = "source.gloss"
 file-types = ["gl"]
-roots = ["gloss.mod", ".git"]
+roots = ["gloss.toml", ".git"]
 comment-token = "//"
 block-comment-tokens = { start = "/*", end = "*/" }
 indent = { tab-width = 4, unit = "\t" }

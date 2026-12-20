@@ -194,6 +194,25 @@ PASS
 ok  	./count	0.319s
 ```
 
+## Using other projects
+
+`gloss new acme/hello` makes a project: a directory with a `gloss.toml`
+naming it, and a program with a test. A project lists the other
+projects it uses, from git or from a directory, and imports their
+packages by name:
+
+```toml
+[dependencies]
+"acme/ui" = { git = "https://example.com/acme/ui.git", tag = "v1.2.0" }
+```
+
+```gloss
+import "acme/ui";
+```
+
+`gloss build` fetches what is missing, and `gloss.lock` records the
+exact commits. [Projects and packages](packages.md) has the details.
+
 ## Formatting, and a binary for another machine
 
 ```sh
@@ -211,7 +230,7 @@ files. In Neovim 0.11 or later:
 
 ```lua
 vim.filetype.add({ extension = { gl = 'gloss' } })
-vim.lsp.config('gloss', { cmd = { 'gloss', 'lsp' }, filetypes = { 'gloss' }, root_markers = { '.git' } })
+vim.lsp.config('gloss', { cmd = { 'gloss', 'lsp' }, filetypes = { 'gloss' }, root_markers = { 'gloss.toml', '.git' } })
 vim.lsp.enable('gloss')
 ```
 

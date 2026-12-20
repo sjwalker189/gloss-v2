@@ -74,8 +74,9 @@ These changes have no tool and are made by hand:
 
 ## 4. Packages and builds (by hand)
 
-- There are no modules: delete `gloss.mod` and `gloss.sum`. A program
+- There are no Go modules: delete `gloss.mod` and `gloss.sum`. A program
   imports its own packages by relative path (`import "./parser"`), and
+  other projects by name through a `gloss.toml` (doc/gloss/packages.md);
   the `package` clause is optional (`main` when the package has
   `fn main`, otherwise the directory's name).
 - Build constraints are `#build expr` (`#build darwin || linux`), not

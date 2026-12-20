@@ -248,7 +248,10 @@ no escapes: \n, and a literal ${n}
 ## Packages and programs
 
 A package is a directory of `.gl` files, and its name is the
-directory's (`my-lexer/` is `my_lexer`). The files of a package share
+directory's (`my-lexer/` is `my_lexer`). In a project (a directory with
+a `gloss.toml`, [packages.md](packages.md)) it is the last element of
+the package's path: the project `acme/ui` is named `ui` wherever its
+directory is. The files of a package share
 one scope: a declaration in one file is visible in all of them, in any
 order.
 
@@ -297,8 +300,12 @@ main
 ### Imports
 
 An import names a package by its path: a standard package by its name
-(`"fmt"`, `"gloss/ui/html"`), and a package of the same program by its
-path from the importing file's directory (`"./count"`, `"../util"`).
+(`"fmt"`, `"gloss/ui/html"`), a package of the same program by its
+path from the importing file's directory (`"./count"`, `"../util"`),
+and a package of another project by that project's name and its
+directory below it (`"acme/ui"`, `"acme/ui/forms"`). The importing
+package's project must list that project in the `[dependencies]` of its
+`gloss.toml` ([packages.md](packages.md)).
 Imports come before a file's other declarations, and bind names in
 that file only.
 

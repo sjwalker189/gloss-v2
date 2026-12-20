@@ -19,7 +19,7 @@ function start() {
     { run, debug: run },
     {
       documentSelector: [{ scheme: 'file', language: 'gloss' }],
-      synchronize: { fileEvents: vscode.workspace.createFileSystemWatcher('**/{*.gl,gloss.mod}') },
+      synchronize: { fileEvents: vscode.workspace.createFileSystemWatcher('**/{*.gl,gloss.toml,gloss.lock}') },
     },
   );
   return client.start().catch((err) => {
