@@ -27,6 +27,10 @@ package ssa;
 // paths from b and e meet. Nothing is copied, so no code grows: b has
 // only phis and its control.
 //
+// The same is done for a block that branches on a value a way in has
+// branched on already (if c { x = a } else { x = b }; if c ...), which
+// is what the first of those becomes when the paths into it are known.
+//
 // What the abstraction was is then gone: the variant is tested once,
 // where it was made.
 fn phiCompare(f: *Func) {
@@ -69,6 +73,25 @@ fn phiDecides(a: *Value, k: *Value, eq: bool) (taken: bool, known: bool) {
 	return (a.auxInt == k.auxInt) == eq, true;
 }
 
+// branchDecides reports which way a block that branches on c goes when
+// entered by e, if e comes from a branch on c with nothing joining it
+// on the way.
+fn branchDecides(e: Edge, c: *Value) (taken: bool, known: bool) {
+	var p = e.b;
+	var i = e.i;
+	for steps in 4 {
+		if p.kind == blockIf && p.controls[0] == c {
+			return i == 0, true;
+		}
+		if p.kind != blockPlain || len(p.preds) != 1 {
+			break;
+		}
+		i = p.preds[0].i;
+		p = p.preds[0].b;
+	}
+	return false, false;
+}
+
 // A threaded is one path taken out of a block: the block that stands
 // on the new edge, and what each of the block's phis was along it.
 struct threaded {
@@ -77,41 +100,92 @@ struct threaded {
 }
 
 fn threadBlock(f: *Func, b: *Block) bool {
-	if b.kind != blockIf || len(b.preds) < 2 || b.succs[0].b == b.succs[1].b {
+	if b.kind != blockIf || b.succs[0].b == b.succs[1].b {
 		return false;
 	}
 	val c = b.controls[0];
-	if c.block != b || c.uses != 1 {
-		return false;
-	}
-	// The control is a phi of booleans, or a comparison of a phi with a
-	// constant.
-	var phi = c;
-	var k: *Value;
-	var eq = true;
-	if c.op != opPhi {
+	// What the last round left: a comparison of two constants. opt
+	// would find it, but only after branchelim has passed over the
+	// branches it stands between.
+	if c.block == b && len(c.args) == 2 && c.args[0].op == c.args[1].op {
+		var same = true;
+		var is = true;
 		match c.op {
 			opEq8 | opEq16 | opEq32 | opEq64 => {},
-			opNeq8 | opNeq16 | opNeq32 | opNeq64 => eq = false,
-			_ => return false,
+			opNeq8 | opNeq16 | opNeq32 | opNeq64 => same = false,
+			_ => is = false,
 		}
-		phi = c.args[0];
-		k = c.args[1];
-		if phi.op != opPhi {
-			phi = c.args[1];
-			k = c.args[0];
-		}
-		if phi.op != opPhi || phi.block != b {
-			return false;
-		}
-		match k.op {
-			opConst8 | opConst16 | opConst32 | opConst64 => {},
-			_ => return false,
+		if is {
+			val way, ok = phiDecides(c.args[0], c.args[1], same);
+			match c.args[1].op {
+				opConst8 | opConst16 | opConst32 | opConst64 => {},
+				_ => is = false,
+			}
+			if is && ok {
+				b.reset(blockFirst);
+				if !way {
+					b.swapSuccessors();
+				}
+				f.invalidateCFG();
+				return true;
+			}
 		}
 	}
+	// The control is a phi of booleans or a comparison of a phi with a
+	// constant, in b; or it is a value from before b that a way in has
+	// already branched on (phi is nil).
+	var phi: *Value;
+	var k: *Value;
+	var eq = true;
+	if c.block == b {
+		if c.uses != 1 {
+			return false;
+		}
+		phi = c;
+		if c.op != opPhi {
+			match c.op {
+				opEq8 | opEq16 | opEq32 | opEq64 => {},
+				opNeq8 | opNeq16 | opNeq32 | opNeq64 => eq = false,
+				_ => return false,
+			}
+			phi = c.args[0];
+			k = c.args[1];
+			if phi.op != opPhi {
+				phi = c.args[1];
+				k = c.args[0];
+			}
+			if phi.op != opPhi || phi.block != b {
+				return false;
+			}
+			match k.op {
+				opConst8 | opConst16 | opConst32 | opConst64 => {},
+				_ => return false,
+			}
+		}
+	}
+	if len(b.preds) < 2 {
+		return false;
+	}
+	// decides reports which way b goes when entered by its i'th way in,
+	// if that is known.
+	val decides = fn(i: int) (taken: bool, known: bool) {
+		if b.preds[i].b == b {
+			return false, false;
+		}
+		if phi == nil {
+			return branchDecides(b.preds[i], c);
+		}
+		if phi.op == opPhi {
+			return phiDecides(phi.args[i], k, eq);
+		}
+		if phi.op == opCopy {
+			return phiDecides(phi.args[0], k, eq); // every way in had the same
+		}
+		return false, false;
+	};
 	var known = false;
-	for a in phi.args {
-		val _, ok = phiDecides(a, k, eq);
+	for i in len(b.preds) {
+		val _, ok = decides(i);
 		if ok {
 			known = true;
 			break;
@@ -165,13 +239,13 @@ fn threadBlock(f: *Func, b: *Block) bool {
 	}
 
 	var out: List<threaded>;
-	for len(b.preds) > 1 && phi.op == opPhi {
+	for len(b.preds) > 1 {
 		// A path that knows.
 		var at = -1;
 		var taken: bool;
-		for i, a in phi.args {
-			val way, ok = phiDecides(a, k, eq);
-			if ok && b.preds[i].b != b {
+		for i in len(b.preds) {
+			val way, ok = decides(i);
+			if ok {
 				at = i;
 				taken = way;
 				break;
@@ -228,12 +302,26 @@ fn threadBlock(f: *Func, b: *Block) bool {
 		return marks;
 	}
 	f.invalidateCFG();
+	// With one way in left that knows too, b does not choose. Said now
+	// and not left for opt to find: until the way b never goes is cut,
+	// what b's values are where it led looks like a choice between two,
+	// and branchelim makes it one (a conditional move on a test the
+	// branch before it has just made).
+	if len(b.preds) == 1 {
+		val way, ok = decides(0);
+		if ok {
+			b.reset(blockFirst);
+			if !way {
+				b.swapSuccessors();
+			}
+		}
+	}
 
 	// Each phi used after b has a definition at each new block.
 	var live: List<int>;
 	for j, w in phis {
 		var here: i32 = 0;
-		if w == phi {
+		if phi != nil && w == phi {
 			here = 1; // the control's
 		}
 		if w.uses > here {
