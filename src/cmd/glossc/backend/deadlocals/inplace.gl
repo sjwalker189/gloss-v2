@@ -1,0 +1,373 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package deadlocals;
+
+import "cmd/glossc/backend/ir";
+import "cmd/glossc/backend/types";
+
+// A method with &self, inlined, leaves
+//
+//	self := &st
+//	n := len(*self); x := (*self)[n-1]; *self = (*self)[:n-1]
+//
+// in its caller, and st, its address taken, is then kept in memory for
+// the whole function: read and written there at each use, where a
+// variable whose address is not taken is in registers. st.pop() in a
+// loop took 2.6 times the same written on st (misc/gloss/perf/zerocost,
+// Stack).
+//
+// A pointer that is only ever the address of one variable, and is only
+// ever looked through, is that variable: inPlace writes *self as st and
+// self.f as st.f. The pointer is then unused, the pass this file is
+// part of removes its assignment, and untake finds st's address no
+// longer taken.
+
+// inPlace rewrites the uses of such pointers in fn, and returns the
+// variables they pointed to.
+fn inPlace(fn_: *ir.Func) List<*ir.Name> {
+	val c = &inPlacer(
+		target: make(Map<*ir.Name, *ir.Name>),
+		copyOf: make(Map<*ir.Name, *ir.Name>),
+		other:  make(Map<*ir.Name, bool>),
+		stored: make(Map<*ir.Name, bool>),
+		forget: make(Map<*ir.Name, fn()>),
+	);
+	c.nodes(fn_.body);
+	if len(c.order) == 0 {
+		return nil;
+	}
+	// A pointer is good if it is assigned once, an address or a good
+	// pointer, and all its uses look through it or copy it to a good
+	// pointer.
+	val bad = make(Map<*ir.Name, bool>);
+	for p in c.order {
+		if c.other[p] {
+			bad[p] = true;
+		}
+		// *p stored to other than by *p = v, when p points to x as a
+		// type that is not x's own (a list's method on a []int): there
+		// is no writing that as a store to x.
+		if val Some(x) = c.root(p) {
+			// Nor a store to a part of x: a field of x as another
+			// type is not a place. (A slice's element is, the slice
+			// being a value that points to it.)
+			if !types.identical(p.Type().elem(), x.Type()) && (c.stored[p] || x.Type().isStruct() || x.Type().isArray()) {
+				bad[p] = true;
+			}
+		}
+	}
+	for var changed = true; changed; {
+		changed = false;
+		for p in c.order {
+			val q, isCopy = c.copyOf[p];
+			if !isCopy {
+				continue;
+			}
+			val _, known = c.target[q];
+			val _, knownCopy = c.copyOf[q];
+			if !bad[p] && (bad[q] || (!known && !knownCopy)) {
+				bad[p] = true;
+				changed = true;
+			}
+			if bad[p] && !bad[q] {
+				bad[q] = true; // q is copied to a pointer that goes elsewhere
+				changed = true;
+			}
+		}
+	}
+	val to = make(Map<*ir.Name, *ir.Name>);
+	var vars: List<*ir.Name>;
+	for p in c.order {
+		if bad[p] {
+			continue;
+		}
+		if val Some(x) = c.root(p) {
+			to[p] = x;
+			vars = append(vars, x);
+			// p is not used again, and its assignment is the taking of
+			// x's address that this is to be rid of.
+			c.forget[p]();
+		}
+	}
+	if len(to) == 0 {
+		return nil;
+	}
+	// as returns x as a value of type t.
+	val as = fn(t: *types.Type, x: ir.Node) ir.Node {
+		if types.identical(t, x.Type()) {
+			return x;
+		}
+		val c = ir.newConvExpr(x.pos(), ir.oconvnop, t, x);
+		c.setTypecheck(1);
+		return c;
+	};
+	// pointee returns x for n = *p, p a pointer that is x's address.
+	val pointee = fn(n: ir.Node) ?*ir.Name {
+		if n == nil || n.op() != ir.oderef {
+			return None;
+		}
+		if val p, ok = n.(*ir.StarExpr).x.(*ir.Name); ok {
+			if val x, ok = to[p]; ok {
+				return Some(x);
+			}
+		}
+		return None;
+	};
+	var edit: fn(ir.Node) ir.Node;
+	edit = fn(n: ir.Node) ir.Node {
+		if n == nil {
+			return n;
+		}
+		match n.op() {
+			ir.oas => {
+				// *p = v is x = v, as a value of x's type.
+				val n = n.(*ir.AssignStmt);
+				if val Some(x) = pointee(n.x) {
+					n.x = x;
+					if n.y != nil {
+						n.y = as(x.Type(), edit(n.y));
+					}
+					return n;
+				}
+			}
+			ir.oderef => {
+				if val Some(x) = pointee(n) {
+					return as(n.Type(), x);
+				}
+			}
+			ir.odotptr => {
+				val n = n.(*ir.SelectorExpr);
+				if val p, ok = n.x.(*ir.Name); ok {
+					if val x, ok = to[p]; ok {
+						n.x = as(p.Type().elem(), x);
+						n.setOp(ir.odot);
+						return n;
+					}
+				}
+			}
+			ir.oclosure => {
+				val n = n.(*ir.ClosureExpr);
+				for i, s in n.Func.body {
+					n.Func.body[i] = edit(s);
+				}
+			}
+			_ => {},
+		}
+		ir.editChildrenWithHidden(n, edit);
+		return n;
+	};
+	for i, s in fn_.body {
+		fn_.body[i] = edit(s);
+	}
+	return vars;
+}
+
+// untake clears the address-taken mark of each of vars that nothing in
+// fn takes the address of any more.
+fn untake(fn_: *ir.Func, vars: List<*ir.Name>) {
+	if len(vars) == 0 {
+		return;
+	}
+	val taken = make(Map<*ir.Name, bool>);
+	var visit: fn(ir.Node) bool;
+	visit = fn(n: ir.Node) bool {
+		if n == nil {
+			return false;
+		}
+		match n.op() {
+			ir.oaddr => {
+				val n = n.(*ir.AddrExpr);
+				if val x, ok = ir.outerValue(n.x).(*ir.Name); ok {
+					taken[x.canonical()] = true;
+				}
+			}
+			ir.oclosure => {
+				val n = n.(*ir.ClosureExpr);
+				// What a closure holds may be held by reference.
+				for cv in n.Func.closureVars {
+					taken[cv.canonical()] = true;
+				}
+				for s in n.Func.body {
+					visit(s);
+				}
+			}
+			_ => {},
+		}
+		return ir.doChildrenWithHidden(n, visit);
+	};
+	for s in fn_.body {
+		visit(s);
+	}
+	for x in vars {
+		if !taken[x] {
+			x.setAddrtaken(false);
+		}
+	}
+}
+
+struct inPlacer {
+	// target[p] is x for a pointer defined p := &x.
+	target: Map<*ir.Name, *ir.Name>,
+	// copyOf[p] is q for a pointer defined p := q.
+	copyOf: Map<*ir.Name, *ir.Name>,
+	// other[p]: p is used some other way than looked through.
+	other: Map<*ir.Name, bool>,
+	// stored[p]: *p is stored to by other than *p = v.
+	stored: Map<*ir.Name, bool>,
+	// forget[p] makes p's definition p := nil.
+	forget: Map<*ir.Name, fn()>,
+	order: List<*ir.Name>,
+}
+
+impl inPlacer {
+	// root returns the variable p is the address of, through copies.
+	fn root(&self, p: *ir.Name) ?*ir.Name {
+		var q = p;
+		for {
+			val next, isCopy = self.copyOf[q];
+			if !isCopy {
+				break;
+			}
+			q = next;
+		}
+		if val x, ok = self.target[q]; ok {
+			return Some(x);
+		}
+		return None;
+	}
+
+	fn nodes(&self, list: ir.Nodes) {
+		for n in list {
+			self.node(n);
+		}
+	}
+
+	// store notes that l is stored to, in a statement that is not l = v.
+	fn store(&self, l: ir.Node) {
+		if l != nil && l.op() == ir.oderef {
+			if val p, ok = l.(*ir.StarExpr).x.(*ir.Name); ok {
+				self.stored[p] = true;
+			}
+		}
+	}
+
+	fn node(&self, n: ir.Node) bool {
+		if n == nil {
+			return false;
+		}
+		if val a, ok = n.(*ir.AssignListStmt); ok {
+			for l in a.lhs {
+				self.store(l);
+			}
+		}
+		if val a, ok = n.(*ir.AssignOpStmt); ok {
+			self.store(a.x);
+		}
+		if val r, ok = n.(*ir.RangeStmt); ok {
+			self.store(r.key);
+			self.store(r.value);
+		}
+		match n.op() {
+			ir.odcl => return false,
+			ir.oname => {
+				val n = n.(*ir.Name);
+				self.other[n] = true;
+				return false;
+			}
+			ir.oclosure => {
+				val n = n.(*ir.ClosureExpr);
+				self.nodes(n.init());
+				for cv in n.Func.closureVars {
+					self.other[cv.canonical()] = true;
+					self.other[cv] = true;
+				}
+				self.nodes(n.Func.body);
+				return false;
+			}
+			ir.oderef => {
+				val n = n.(*ir.StarExpr);
+				if val _, ok = n.x.(*ir.Name); ok && len(n.init()) == 0 {
+					return false; // looked through
+				}
+			}
+			ir.odotptr => {
+				val n = n.(*ir.SelectorExpr);
+				if val _, ok = n.x.(*ir.Name); ok && len(n.init()) == 0 {
+					return false;
+				}
+			}
+			ir.oas => {
+				val n = n.(*ir.AssignStmt);
+				self.nodes(n.init());
+				if !self.define(n, n.x, n.y, () => { n.y = ir.newNilExpr(n.pos(), n.x.Type()); }) {
+					self.node(n.x);
+					self.node(n.y);
+				}
+				return false;
+			}
+			ir.oas2 => {
+				val n = n.(*ir.AssignListStmt);
+				self.nodes(n.init());
+				if len(n.lhs) != len(n.rhs) {
+					self.nodes(n.lhs);
+					self.nodes(n.rhs);
+					return false;
+				}
+				for i, _ in n.lhs {
+					val at = i;
+					if !self.define(n, n.lhs[i], n.rhs[i], () => { n.rhs[at] = ir.newNilExpr(n.pos(), n.lhs[at].Type()); }) {
+						self.node(n.lhs[i]);
+						self.node(n.rhs[i]);
+					}
+				}
+				return false;
+			}
+			_ => {},
+		}
+		ir.doChildrenWithHidden(n, self.node);
+		return false;
+	}
+
+	// define notes p := &x and p := q, the one definition of a local
+	// pointer p, and reports whether lhs := rhs was one.
+	fn define(&self, stmt: ir.Node, lhs: ir.Node, rhs: ir.Node, forget: fn()) bool {
+		val p, ok = lhs.(*ir.Name);
+		var rhs_ = rhs;
+
+		// (A pointer to a []int as a pointer to a List<int>.)
+		for rhs_ != nil && rhs_.op() == ir.oconvnop && rhs_.Type().isPtr() && len(rhs_.init()) == 0 {
+			rhs_ = rhs_.(*ir.ConvExpr).x;
+		}
+		if !ok || rhs_ == nil || p.class != ir.pauto || p.defn != stmt || p.isClosureVar() || p.addrtaken() || !p.Type().isPtr() || len(rhs_.init()) != 0 {
+			return false;
+		}
+		if val _, again = self.target[p]; again {
+			return false;
+		}
+		if val _, again = self.copyOf[p]; again {
+			return false;
+		}
+		match rhs_.op() {
+			ir.oaddr => {
+				val x, isName = rhs_.(*ir.AddrExpr).x.(*ir.Name);
+				if !isName || (x.class != ir.pauto && x.class != ir.pparam) || x.isClosureVar() || x.curfn != p.curfn {
+					return false;
+				}
+				self.target[p] = x;
+			}
+			ir.oname => {
+				val q = rhs_.(*ir.Name);
+				if q.class != ir.pauto || q.isClosureVar() || q.curfn != p.curfn {
+					return false;
+				}
+				self.copyOf[p] = q;
+			}
+			_ => return false,
+		}
+		self.order = append(self.order, p);
+		self.forget[p] = forget;
+		return true;
+	}
+}
