@@ -229,6 +229,7 @@ module.exports = grammar(Go, {
     struct_declaration: ($) =>
       seq(
         optional("pub"),
+        optional("opaque"),
         optional("extern"),
         "struct",
         field("name", alias($.identifier, $.type_identifier)),
@@ -258,6 +259,7 @@ module.exports = grammar(Go, {
     enum_declaration: ($) =>
       seq(
         optional("pub"),
+        optional("opaque"),
         "enum",
         field("name", alias($.identifier, $.type_identifier)),
         field("type_parameters", optional($.type_parameter_list)),
@@ -348,7 +350,7 @@ module.exports = grammar(Go, {
 
     // pub const (...), pub type T ..., pub var x = 1
     const_declaration: ($, original) => seq(optional("pub"), original),
-    type_declaration: ($, original) => seq(optional("pub"), original),
+    type_declaration: ($, original) => seq(optional("pub"), optional("opaque"), original),
     // var x T: the names may be new and make (which Go's grammar keeps
     // for calls) and send and recv (channel directions)
     var_spec: ($) =>

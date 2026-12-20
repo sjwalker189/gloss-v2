@@ -109,7 +109,8 @@ type      unsafe    var       yield
 `switch`, `case`, `default` and `range` belong to no construct:
 `match` replaced `switch`, and `for x in xs` replaced `range`.
 
-`val`, `in`, `impl`, `loop`, `self`, `Self`, `typeof` and `select` are
+`val`, `in`, `impl`, `loop`, `self`, `Self`, `typeof`, `select` and
+`opaque` (before `struct`, `enum` or `type`) are
 keywords only where the grammar expects them, and are ordinary names
 elsewhere. `true`, `false` and `nil` are literals.
 
@@ -403,6 +404,95 @@ check is a private method of shapes.Circle
 A value of a private type can still reach another package, as the
 result of a `pub` function; that package can hold and pass it on, and
 cannot name its type.
+
+### Opaque types
+
+`opaque` before a `pub` struct, enum or new type (`type T U`) keeps
+the making of its values to its own package. Other packages can name
+the type, hold, pass and compare its values, read its `pub` fields and
+call its `pub` methods, but they cannot:
+
+- construct it, `T(...)` or `T{...}`, or convert to or from it;
+- declare a variable of it without a value, or leave out a field of
+  it when constructing a struct that holds one (its zero value is the
+  package's to make);
+- name or match an opaque enum's variants;
+- give an untyped constant where an opaque new type is wanted.
+
+Its values come from the package's functions, so the package can keep
+a rule about them however its fields are marked. An alias cannot be
+opaque, and nor can a type that isn't `pub`.
+
+```gloss-error
+// file: main.gl
+import "fmt";
+import "./server";
+
+fn main() {
+	val s = server.Server(host: "localhost", port: 8080);
+	var t: server.Server;
+	val st = server.State.Idle;
+	val id: server.Id = 7;
+	fmt.println(s, t, st, id);
+}
+// file: server/server.gl
+pub opaque struct Server {
+	host: string,
+	port: int,
+}
+
+pub opaque enum State {
+	Idle,
+	Busy(n: int),
+}
+
+pub opaque type Id int;
+```
+
+```output
+server.Server is opaque: only package server can make one, so it can't be constructed here
+t needs a value: server.Server is opaque: only package server can make one, so it has no zero value here
+server.State is opaque: only package server can make one, so its variant Idle can't be named here
+server.Id is opaque: only package server can make one, so the constant 7 can't become one here
+```
+
+```gloss
+// file: main.gl
+import "fmt";
+import "./server";
+
+fn main() {
+	val s = server.new();
+	fmt.println(s.address(), s.state() == server.idle());
+}
+// file: server/server.gl
+import "text";
+
+pub opaque struct Server {
+	host: string,
+	port: int,
+	state: State,
+}
+
+pub opaque enum State {
+	Idle,
+	Busy(n: int),
+}
+
+pub fn new() *Server { &Server(host: "localhost", port: 8080, state: State.Idle) }
+
+pub fn idle() State { State.Idle }
+
+impl Server {
+	pub fn address(self) string { self.host + ":" + text.fromInt(self.port) }
+
+	pub fn state(self) State { self.state }
+}
+```
+
+```output
+localhost:8080 true
+```
 
 ### Tests
 

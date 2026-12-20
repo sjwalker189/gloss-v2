@@ -228,6 +228,7 @@
   "foreign"
   "extern"
   "export"
+  "opaque"
 ] @keyword
 
 (foreign_function name: (identifier) @function)
