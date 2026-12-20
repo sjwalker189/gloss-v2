@@ -1,0 +1,795 @@
+// Copyright 2009 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+/*
+Package macho implements access to Mach-O object files.
+
+# Security
+
+This package is not designed to be hardened against adversarial inputs, and is
+outside the scope of https://go.dev/security/policy. In particular, only basic
+validation is done when parsing object files. As such, care should be taken when
+parsing untrusted inputs, as parsing malformed files may consume significant
+resources, or cause panics.
+*/
+package macho;
+
+// High level access to low level data structures.
+
+import "golang/bytes";
+import "golang/compress/zlib";
+import "cmd/glossc/internal/debug/dwarf";
+import "golang/encoding/binary";
+import "golang/fmt";
+import "cmd/glossc/internal/saferio";
+import "golang/io";
+import "golang/os";
+import "golang/strings";
+
+// A File represents an open Mach-O file.
+pub struct File {
+	FileHeader: FileHeader,
+	pub ByteOrder: binary.ByteOrder,
+	pub Loads: List<Load>,
+	pub Sections: List<*Section>,
+
+	pub Symtab: *Symtab,
+	pub Dysymtab: *Dysymtab,
+
+	closer: io.Closer,
+}
+
+impl File {
+	// Close closes the [File].
+	// If the [File] was created using [NewFile] directly instead of [Open],
+	// Close has no effect.
+	pub fn Close(&self) error {
+		var err: error;
+		if self.closer != nil {
+			err = self.closer.Close();
+			self.closer = nil;
+		}
+		return err;
+	}
+
+	fn parseSymtab(&self, symdat: List<byte>, strtab: List<byte>, cmddat: List<byte>, hdr: *SymtabCmd, offset: i64) (*Symtab, error) {
+		val bo = self.ByteOrder;
+		val c = saferio.SliceCap<Symbol>(u64(hdr.Nsyms));
+		if c < 0 {
+			return nil, &FormatError(offset, "too many symbols", nil);
+		}
+		var symtab = make(List<Symbol>, 0, c);
+		val b = bytes.NewReader(symdat);
+		for var i = 0; i < int(hdr.Nsyms); i++ {
+			var n: Nlist64;
+			if self.FileHeader.Magic == Magic64 {
+				if val err = binary.Read(b, bo, &n); err != nil {
+					return nil, err;
+				}
+			} else {
+				var n32: Nlist32;
+				if val err = binary.Read(b, bo, &n32); err != nil {
+					return nil, err;
+				}
+				n.Name = n32.Name;
+				n.Type = n32.Type;
+				n.Sect = n32.Sect;
+				n.Desc = n32.Desc;
+				n.Value = u64(n32.Value);
+			}
+			if n.Name >= u32(len(strtab)) {
+				return nil, &FormatError(offset, "invalid name in symbol table", n.Name);
+			}
+			// We add "_" to Go symbols. Strip it here. See issue 33808.
+			var name = cstring(strtab[n.Name:]);
+			if strings.Contains(name, ".") && name[0] == '_' {
+				name = name[1:];
+			}
+			symtab = append(symtab, Symbol(
+				Name:  name,
+				Type:  n.Type,
+				Sect:  n.Sect,
+				Desc:  n.Desc,
+				Value: n.Value,
+			));
+		}
+		val st = new(Symtab);
+		st.LoadBytes = LoadBytes(cmddat);
+		st.Syms = symtab;
+		return st, nil;
+	}
+
+	fn pushSection(&self, sh: *Section, r: io.ReaderAt) error {
+		self.Sections = append(self.Sections, sh);
+		sh.sr = io.NewSectionReader(r, i64(sh.SectionHeader.Offset), i64(sh.SectionHeader.Size));
+		sh.ReaderAt = sh.sr;
+
+		if sh.SectionHeader.Nreloc > 0 {
+			val reldat, err = saferio.ReadDataAt(r, u64(sh.SectionHeader.Nreloc) * 8, i64(sh.SectionHeader.Reloff));
+			if err != nil {
+				return err;
+			}
+			val b = bytes.NewReader(reldat);
+
+			val bo = self.ByteOrder;
+
+			sh.Relocs = make(List<Reloc>, sh.SectionHeader.Nreloc);
+			for i, _ in sh.Relocs {
+				val rel = &sh.Relocs[i];
+
+				var ri: relocInfo;
+				if val err = binary.Read(b, bo, &ri); err != nil {
+					return err;
+				}
+
+				if ri.Addr & (1 << 31) != 0 { // scattered
+					rel.Addr = ri.Addr & (1 << 24 - 1);
+					rel.Type = u8((ri.Addr >> 24) & (1 << 4 - 1));
+					rel.Len = u8((ri.Addr >> 28) & (1 << 2 - 1));
+					rel.Pcrel = ri.Addr & (1 << 30) != 0;
+					rel.Value = ri.Symnum;
+					rel.Scattered = true;
+				} else {
+					match bo {
+						_ if bo == binary.LittleEndian => {
+							rel.Addr = ri.Addr;
+							rel.Value = ri.Symnum & (1 << 24 - 1);
+							rel.Pcrel = ri.Symnum & (1 << 24) != 0;
+							rel.Len = u8((ri.Symnum >> 25) & (1 << 2 - 1));
+							rel.Extern = ri.Symnum & (1 << 27) != 0;
+							rel.Type = u8((ri.Symnum >> 28) & (1 << 4 - 1));
+						}
+						_ if bo == binary.BigEndian => {
+							rel.Addr = ri.Addr;
+							rel.Value = ri.Symnum >> 8;
+							rel.Pcrel = ri.Symnum & (1 << 7) != 0;
+							rel.Len = u8((ri.Symnum >> 5) & (1 << 2 - 1));
+							rel.Extern = ri.Symnum & (1 << 4) != 0;
+							rel.Type = u8(ri.Symnum & (1 << 4 - 1));
+						}
+						_ => {
+							panic("unreachable");
+						}
+					}
+				}
+			}
+		}
+
+		return nil;
+	}
+
+	// Segment returns the first Segment with the given name, or nil if no such segment exists.
+	pub fn Segment(&self, name: string) *Segment {
+		for l in self.Loads {
+			if val s, ok = l.(*Segment); ok && s.SegmentHeader.Name == name {
+				return s;
+			}
+		}
+		return nil;
+	}
+
+	// Section returns the first section with the given name, or nil if no such
+	// section exists.
+	pub fn Section(&self, name: string) *Section {
+		for s in self.Sections {
+			if s.SectionHeader.Name == name {
+				return s;
+			}
+		}
+		return nil;
+	}
+
+	// DWARF returns the DWARF debug information for the Mach-O file.
+	pub fn DWARF(&self) (*dwarf.Data, error) {
+		val dwarfSuffix = fn(s: *Section) string {
+			var sectname = s.SectionHeader.Name;
+			var pfx: int;
+			if strings.HasPrefix(sectname, "__debug_") {
+				pfx = 8;
+			} else if strings.HasPrefix(sectname, "__zdebug_") {
+				pfx = 9;
+			} else {
+				return "";
+			}
+			// Mach-O executables truncate section names to 16 characters, mangling some DWARF sections.
+			// As of DWARFv5 these are the only problematic section names (see DWARFv5 Appendix G).
+			for longname in List<string>([
+				"__debug_str_offsets",
+				"__zdebug_line_str",
+				"__zdebug_loclists",
+				"__zdebug_pubnames",
+				"__zdebug_pubtypes",
+				"__zdebug_rnglists",
+				"__zdebug_str_offsets",
+			]) {
+				if sectname == longname[:16] {
+					sectname = longname;
+					break;
+				}
+			}
+			return sectname[pfx:];
+		};
+		val sectionData = fn(s: *Section) (List<byte>, error) {
+			var b, err = s.Data();
+			if err != nil && u64(len(b)) < s.SectionHeader.Size {
+				return nil, err;
+			}
+
+			if len(b) >= 12 && string(b[:4]) == "ZLIB" {
+				val dlen = binary.BigEndian.Uint64(b[4:12]);
+				val r, err = zlib.NewReader(bytes.NewBuffer(b[12:]));
+				if err != nil {
+					return nil, err;
+				}
+				val dbuf, err = saferio.ReadData(r, dlen);
+				if err != nil {
+					return nil, err;
+				}
+				if val err = r.Close(); err != nil {
+					return nil, err;
+				}
+				b = dbuf;
+			}
+			return b, nil;
+		};
+
+		// There are many other DWARF sections, but these
+		// are the ones the debug/dwarf package uses.
+		// Don't bother loading others.
+		var dat = Map<string, List<byte>>({"abbrev": nil, "info": nil, "str": nil, "line": nil, "ranges": nil});
+		for s in self.Sections {
+			val suffix = dwarfSuffix(s);
+			if suffix == "" {
+				continue;
+			}
+			if val _, ok = dat[suffix]; !ok {
+				continue;
+			}
+			val b, err = sectionData(s);
+			if err != nil {
+				return nil, err;
+			}
+			dat[suffix] = b;
+		}
+
+		val d, err = dwarf.New(dat["abbrev"], nil, nil, dat["info"], dat["line"], nil, dat["ranges"], dat["str"]);
+		if err != nil {
+			return nil, err;
+		}
+
+		// Look for DWARF4 .debug_types sections and DWARF5 sections.
+		for i, s in self.Sections {
+			val suffix = dwarfSuffix(s);
+			if suffix == "" {
+				continue;
+			}
+			if val _, ok = dat[suffix]; ok {
+				// Already handled.
+				continue;
+			}
+
+			var b, err = sectionData(s);
+			if err != nil {
+				return nil, err;
+			}
+
+			if suffix == "types" {
+				err = d.AddTypes(fmt.Sprintf("types-%d", i), b);
+			} else {
+				err = d.AddSection(".debug_" + suffix, b);
+			}
+			if err != nil {
+				return nil, err;
+			}
+		}
+
+		return d, nil;
+	}
+
+	// ImportedSymbols returns the names of all symbols
+	// referred to by the binary f that are expected to be
+	// satisfied by other libraries at dynamic load time.
+	pub fn ImportedSymbols(&self) (List<string>, error) {
+		if self.Symtab == nil {
+			return nil, &FormatError(0, "missing symbol table", nil);
+		}
+
+		val st = self.Symtab;
+		val dt = self.Dysymtab;
+		var all: List<string>;
+		if dt != nil {
+			for s in st.Syms[dt.DysymtabCmd.Iundefsym : dt.DysymtabCmd.Iundefsym + dt.DysymtabCmd.Nundefsym] {
+				all = append(all, s.Name);
+			}
+		} else {
+			// From Darwin's include/mach-o/nlist.h
+			val N_TYPE = 0x0e;
+			val N_UNDF = 0x0;
+			val N_EXT = 0x01;
+			for s in st.Syms {
+				if s.Type & N_TYPE == N_UNDF && s.Type & N_EXT != 0 {
+					all = append(all, s.Name);
+				}
+			}
+		}
+		return all, nil;
+	}
+
+	// ImportedLibraries returns the paths of all libraries
+	// referred to by the binary f that are expected to be
+	// linked with the binary at dynamic link time.
+	pub fn ImportedLibraries(&self) (List<string>, error) {
+		var all: List<string>;
+		for l in self.Loads {
+			if val lib, ok = l.(*Dylib); ok {
+				all = append(all, lib.Name);
+			}
+		}
+		return all, nil;
+	}
+}
+
+// A Load represents any Mach-O load command.
+pub interface Load {
+	pub fn Raw(self) List<byte>;
+}
+
+// A LoadBytes is the uninterpreted bytes of a Mach-O load command.
+pub type LoadBytes List<byte>;
+
+impl LoadBytes {
+	pub fn Raw(self) List<byte> { return self; }
+}
+
+// A SegmentHeader is the header for a Mach-O 32-bit or 64-bit load segment command.
+pub struct SegmentHeader {
+	pub Cmd: LoadCmd,
+	pub Len: u32,
+	pub Name: string,
+	pub Addr: u64,
+	pub Memsz: u64,
+	pub Offset: u64,
+	pub Filesz: u64,
+	pub Maxprot: u32,
+	pub Prot: u32,
+	pub Nsect: u32,
+	pub Flag: u32,
+}
+
+// A Segment represents a Mach-O 32-bit or 64-bit load segment command.
+pub struct Segment {
+	LoadBytes: LoadBytes,
+	SegmentHeader: SegmentHeader,
+
+	// Embed ReaderAt for ReadAt method.
+	// Do not embed SectionReader directly
+	// to avoid having Read and Seek.
+	// If a client wants Read and Seek it must use
+	// Open() to avoid fighting over the seek offset
+	// with other clients.
+	io.ReaderAt,
+	sr: *io.SectionReader,
+}
+
+impl Segment {
+	// Data reads and returns the contents of the segment.
+	pub fn Data(&self) (List<byte>, error) {
+		return saferio.ReadDataAt(self.sr, self.SegmentHeader.Filesz, 0);
+	}
+
+	// Open returns a new ReadSeeker reading the segment.
+	pub fn Open(&self) io.ReadSeeker { return io.NewSectionReader(self.sr, 0, 1 << 63 - 1); }
+}
+
+pub struct SectionHeader {
+	pub Name: string,
+	pub Seg: string,
+	pub Addr: u64,
+	pub Size: u64,
+	pub Offset: u32,
+	pub Align: u32,
+	pub Reloff: u32,
+	pub Nreloc: u32,
+	pub Flags: u32,
+}
+
+// A Reloc represents a Mach-O relocation.
+pub struct Reloc {
+	pub Addr: u32,
+	pub Value: u32,
+	// when Scattered == false && Extern == true, Value is the symbol number.
+	// when Scattered == false && Extern == false, Value is the section number.
+	// when Scattered == true, Value is the value that this reloc refers to.
+	pub Type: u8,
+	pub Len: u8, // 0=byte, 1=word, 2=long, 3=quad
+	pub Pcrel: bool,
+	pub Extern: bool, // valid if Scattered == false
+	pub Scattered: bool,
+}
+
+pub struct Section {
+	SectionHeader: SectionHeader,
+	pub Relocs: List<Reloc>,
+
+	// Embed ReaderAt for ReadAt method.
+	// Do not embed SectionReader directly
+	// to avoid having Read and Seek.
+	// If a client wants Read and Seek it must use
+	// Open() to avoid fighting over the seek offset
+	// with other clients.
+	io.ReaderAt,
+	sr: *io.SectionReader,
+}
+
+impl Section {
+	// Data reads and returns the contents of the Mach-O section.
+	pub fn Data(&self) (List<byte>, error) {
+		return saferio.ReadDataAt(self.sr, self.SectionHeader.Size, 0);
+	}
+
+	// Open returns a new ReadSeeker reading the Mach-O section.
+	pub fn Open(&self) io.ReadSeeker { return io.NewSectionReader(self.sr, 0, 1 << 63 - 1); }
+}
+
+// A Dylib represents a Mach-O load dynamic library command.
+pub struct Dylib {
+	LoadBytes: LoadBytes,
+	pub Name: string,
+	pub Time: u32,
+	pub CurrentVersion: u32,
+	pub CompatVersion: u32,
+}
+
+// A Symtab represents a Mach-O symbol table command.
+pub struct Symtab {
+	LoadBytes: LoadBytes,
+	SymtabCmd: SymtabCmd,
+	pub Syms: List<Symbol>,
+}
+
+// A Dysymtab represents a Mach-O dynamic symbol table command.
+pub struct Dysymtab {
+	LoadBytes: LoadBytes,
+	DysymtabCmd: DysymtabCmd,
+	pub IndirectSyms: List<u32>, // indices into Symtab.Syms
+}
+
+// A Rpath represents a Mach-O rpath command.
+pub struct Rpath {
+	LoadBytes: LoadBytes,
+	pub Path: string,
+}
+
+// A Symbol is a Mach-O 32-bit or 64-bit symbol table entry.
+pub struct Symbol {
+	pub Name: string,
+	pub Type: u8,
+	pub Sect: u8,
+	pub Desc: u16,
+	pub Value: u64,
+}
+
+/*
+ * Mach-O reader
+ */
+
+// FormatError is returned by some operations if the data does
+// not have the correct format for an object file.
+pub struct FormatError {
+	off: i64,
+	msg: string,
+	val: any,
+}
+
+impl FormatError {
+	pub fn Error(&self) string {
+		var msg = self.msg;
+		if self.val != nil {
+			msg += fmt.Sprintf(" '%v'", self.val);
+		}
+		msg += fmt.Sprintf(" in record at byte %#x", self.off);
+		return msg;
+	}
+}
+
+// Open opens the named file using [os.Open] and prepares it for use as a Mach-O binary.
+pub fn Open(name: string) (*File, error) {
+	val f, err = os.Open(name);
+	if err != nil {
+		return nil, err;
+	}
+	val ff, err = NewFile(f);
+	if err != nil {
+		f.Close();
+		return nil, err;
+	}
+	ff.closer = f;
+	return ff, nil;
+}
+
+// NewFile creates a new [File] for accessing a Mach-O binary in an underlying reader.
+// The Mach-O binary is expected to start at position 0 in the ReaderAt.
+pub fn NewFile(r: io.ReaderAt) (*File, error) {
+	val f = new(File);
+	val sr = io.NewSectionReader(r, 0, 1 << 63 - 1);
+
+	// Read and decode Mach magic to determine byte order, size.
+	// Magic32 and Magic64 differ only in the bottom bit.
+	var ident: Array<byte, 4>;
+	if val _, err = r.ReadAt(ident[0:], 0); err != nil {
+		return nil, err;
+	}
+	val be = binary.BigEndian.Uint32(ident[0:]);
+	val le = binary.LittleEndian.Uint32(ident[0:]);
+	match Magic32 &^ 1 {
+		v if v == (be &^ 1) => {
+			f.ByteOrder = binary.BigEndian;
+			f.FileHeader.Magic = be;
+		}
+		v if v == (le &^ 1) => {
+			f.ByteOrder = binary.LittleEndian;
+			f.FileHeader.Magic = le;
+		}
+		_ => {
+			return nil, &FormatError(0, "invalid magic number", nil);
+		}
+	}
+
+	// Read entire file header.
+	if val err = binary.Read(sr, f.ByteOrder, &f.FileHeader); err != nil {
+		return nil, err;
+	}
+
+	// Then load commands.
+	var offset = i64(fileHeaderSize32);
+	if f.FileHeader.Magic == Magic64 {
+		offset = fileHeaderSize64;
+	}
+	var dat, err = saferio.ReadDataAt(r, u64(f.FileHeader.Cmdsz), offset);
+	if err != nil {
+		return nil, err;
+	}
+	val c = saferio.SliceCap<Load>(u64(f.FileHeader.Ncmd));
+	if c < 0 {
+		return nil, &FormatError(offset, "too many load commands", nil);
+	}
+	f.Loads = make(List<Load>, 0, c);
+	val bo = f.ByteOrder;
+	for var i = u32(0); i < f.FileHeader.Ncmd; i++ {
+		// Each load command begins with uint32 command and length.
+		if len(dat) < 8 {
+			return nil, &FormatError(offset, "command block too small", nil);
+		}
+		val cmd, siz = LoadCmd(bo.Uint32(dat[0:4])), bo.Uint32(dat[4:8]);
+		if siz < 8 || siz > u32(len(dat)) {
+			return nil, &FormatError(offset, "invalid command block size", nil);
+		}
+		var cmddat: List<byte>;
+		cmddat, dat = dat[0:siz], dat[siz:];
+		offset += i64(siz);
+		var s: *Segment;
+		match cmd {
+			LoadCmdRpath => {
+				var hdr: RpathCmd;
+				val b = bytes.NewReader(cmddat);
+				if val err = binary.Read(b, bo, &hdr); err != nil {
+					return nil, err;
+				}
+				val l = new(Rpath);
+				if hdr.Path >= u32(len(cmddat)) {
+					return nil, &FormatError(offset, "invalid path in rpath command", hdr.Path);
+				}
+				l.Path = cstring(cmddat[hdr.Path:]);
+				l.LoadBytes = LoadBytes(cmddat);
+				f.Loads = append(f.Loads, l);
+			}
+			LoadCmdDylib => {
+				var hdr: DylibCmd;
+				val b = bytes.NewReader(cmddat);
+				if val err = binary.Read(b, bo, &hdr); err != nil {
+					return nil, err;
+				}
+				val l = new(Dylib);
+				if hdr.Name >= u32(len(cmddat)) {
+					return nil, &FormatError(offset, "invalid name in dynamic library command", hdr.Name);
+				}
+				l.Name = cstring(cmddat[hdr.Name:]);
+				l.Time = hdr.Time;
+				l.CurrentVersion = hdr.CurrentVersion;
+				l.CompatVersion = hdr.CompatVersion;
+				l.LoadBytes = LoadBytes(cmddat);
+				f.Loads = append(f.Loads, l);
+			}
+			LoadCmdSymtab => {
+				var hdr: SymtabCmd;
+				val b = bytes.NewReader(cmddat);
+				if val err = binary.Read(b, bo, &hdr); err != nil {
+					return nil, err;
+				}
+				val strtab, err = saferio.ReadDataAt(r, u64(hdr.Strsize), i64(hdr.Stroff));
+				if err != nil {
+					return nil, err;
+				}
+				var symsz: int;
+				if f.FileHeader.Magic == Magic64 {
+					symsz = 16;
+				} else {
+					symsz = 12;
+				}
+				val symdat, err = saferio.ReadDataAt(r, u64(hdr.Nsyms) * u64(symsz), i64(hdr.Symoff));
+				if err != nil {
+					return nil, err;
+				}
+				val st, err = f.parseSymtab(symdat, strtab, cmddat, &hdr, offset);
+				if err != nil {
+					return nil, err;
+				}
+				f.Loads = append(f.Loads, st);
+				f.Symtab = st;
+			}
+			LoadCmdDysymtab => {
+				var hdr: DysymtabCmd;
+				val b = bytes.NewReader(cmddat);
+				if val err = binary.Read(b, bo, &hdr); err != nil {
+					return nil, err;
+				}
+				if f.Symtab == nil {
+					return nil, &FormatError(offset, "dynamic symbol table seen before any ordinary symbol table", nil);
+				} else if hdr.Iundefsym > u32(len(f.Symtab.Syms)) {
+					return nil, &FormatError(offset, fmt.Sprintf(
+						"undefined symbols index in dynamic symbol table command is greater than symbol table length (%d > %d)",
+						hdr.Iundefsym, len(f.Symtab.Syms)), nil);
+				} else if hdr.Iundefsym + hdr.Nundefsym > u32(len(f.Symtab.Syms)) {
+					return nil, &FormatError(offset, fmt.Sprintf(
+						"number of undefined symbols after index in dynamic symbol table command is greater than symbol table length (%d > %d)",
+						hdr.Iundefsym + hdr.Nundefsym, len(f.Symtab.Syms)), nil);
+				}
+				val dat, err = saferio.ReadDataAt(r, u64(hdr.Nindirectsyms) * 4, i64(hdr.Indirectsymoff));
+				if err != nil {
+					return nil, err;
+				}
+				val x = make(List<u32>, hdr.Nindirectsyms);
+				if val err = binary.Read(bytes.NewReader(dat), bo, x); err != nil {
+					return nil, err;
+				}
+				val st = new(Dysymtab);
+				st.LoadBytes = LoadBytes(cmddat);
+				st.DysymtabCmd = hdr;
+				st.IndirectSyms = x;
+				f.Loads = append(f.Loads, st);
+				f.Dysymtab = st;
+			}
+			LoadCmdSegment => {
+				var seg32: Segment32;
+				val b = bytes.NewReader(cmddat);
+				if val err = binary.Read(b, bo, &seg32); err != nil {
+					return nil, err;
+				}
+				s = new(Segment);
+				s.LoadBytes = cmddat;
+				s.SegmentHeader.Cmd = cmd;
+				s.SegmentHeader.Len = siz;
+				s.SegmentHeader.Name = cstring(seg32.Name[0:]);
+				s.SegmentHeader.Addr = u64(seg32.Addr);
+				s.SegmentHeader.Memsz = u64(seg32.Memsz);
+				s.SegmentHeader.Offset = u64(seg32.Offset);
+				s.SegmentHeader.Filesz = u64(seg32.Filesz);
+				s.SegmentHeader.Maxprot = seg32.Maxprot;
+				s.SegmentHeader.Prot = seg32.Prot;
+				s.SegmentHeader.Nsect = seg32.Nsect;
+				s.SegmentHeader.Flag = seg32.Flag;
+				f.Loads = append(f.Loads, s);
+				for var i = 0; i < int(s.SegmentHeader.Nsect); i++ {
+					var sh32: Section32;
+					if val err = binary.Read(b, bo, &sh32); err != nil {
+						return nil, err;
+					}
+					val sh = new(Section);
+					sh.SectionHeader.Name = cstring(sh32.Name[0:]);
+					sh.SectionHeader.Seg = cstring(sh32.Seg[0:]);
+					sh.SectionHeader.Addr = u64(sh32.Addr);
+					sh.SectionHeader.Size = u64(sh32.Size);
+					sh.SectionHeader.Offset = sh32.Offset;
+					sh.SectionHeader.Align = sh32.Align;
+					sh.SectionHeader.Reloff = sh32.Reloff;
+					sh.SectionHeader.Nreloc = sh32.Nreloc;
+					sh.SectionHeader.Flags = sh32.Flags;
+					if val err = f.pushSection(sh, r); err != nil {
+						return nil, err;
+					}
+				}
+			}
+			LoadCmdSegment64 => {
+				var seg64: Segment64;
+				val b = bytes.NewReader(cmddat);
+				if val err = binary.Read(b, bo, &seg64); err != nil {
+					return nil, err;
+				}
+				s = new(Segment);
+				s.LoadBytes = cmddat;
+				s.SegmentHeader.Cmd = cmd;
+				s.SegmentHeader.Len = siz;
+				s.SegmentHeader.Name = cstring(seg64.Name[0:]);
+				s.SegmentHeader.Addr = seg64.Addr;
+				s.SegmentHeader.Memsz = seg64.Memsz;
+				s.SegmentHeader.Offset = seg64.Offset;
+				s.SegmentHeader.Filesz = seg64.Filesz;
+				s.SegmentHeader.Maxprot = seg64.Maxprot;
+				s.SegmentHeader.Prot = seg64.Prot;
+				s.SegmentHeader.Nsect = seg64.Nsect;
+				s.SegmentHeader.Flag = seg64.Flag;
+				f.Loads = append(f.Loads, s);
+				for var i = 0; i < int(s.SegmentHeader.Nsect); i++ {
+					var sh64: Section64;
+					if val err = binary.Read(b, bo, &sh64); err != nil {
+						return nil, err;
+					}
+					val sh = new(Section);
+					sh.SectionHeader.Name = cstring(sh64.Name[0:]);
+					sh.SectionHeader.Seg = cstring(sh64.Seg[0:]);
+					sh.SectionHeader.Addr = sh64.Addr;
+					sh.SectionHeader.Size = sh64.Size;
+					sh.SectionHeader.Offset = sh64.Offset;
+					sh.SectionHeader.Align = sh64.Align;
+					sh.SectionHeader.Reloff = sh64.Reloff;
+					sh.SectionHeader.Nreloc = sh64.Nreloc;
+					sh.SectionHeader.Flags = sh64.Flags;
+					if val err = f.pushSection(sh, r); err != nil {
+						return nil, err;
+					}
+				}
+			}
+			_ => f.Loads = append(f.Loads, LoadBytes(cmddat)),
+		}
+		if s != nil {
+			if i64(s.SegmentHeader.Offset) < 0 {
+				return nil, &FormatError(offset, "invalid section offset", s.SegmentHeader.Offset);
+			}
+			if i64(s.SegmentHeader.Filesz) < 0 {
+				return nil, &FormatError(offset, "invalid section file size", s.SegmentHeader.Filesz);
+			}
+			s.sr = io.NewSectionReader(r, i64(s.SegmentHeader.Offset), i64(s.SegmentHeader.Filesz));
+			s.ReaderAt = s.sr;
+		}
+	}
+	return f, nil;
+}
+
+struct relocInfo {
+	pub Addr: u32,
+	pub Symnum: u32,
+}
+
+fn cstring(b: List<byte>) string {
+	var i = bytes.IndexByte(b, 0);
+	if i == -1 {
+		i = len(b);
+	}
+	return string(b[0:i]);
+}
+
+// Symtab's methods of the types it holds.
+impl Symtab {
+	pub fn Raw(self) List<byte> { return self.LoadBytes.Raw(); }
+}
+
+// Dylib's methods of the types it holds.
+impl Dylib {
+	pub fn Raw(self) List<byte> { return self.LoadBytes.Raw(); }
+}
+
+// Dysymtab's methods of the types it holds.
+impl Dysymtab {
+	pub fn Raw(self) List<byte> { return self.LoadBytes.Raw(); }
+}
+
+// Rpath's methods of the types it holds.
+impl Rpath {
+	pub fn Raw(self) List<byte> { return self.LoadBytes.Raw(); }
+}
+
+// Segment's methods of the types it holds.
+impl Segment {
+	pub fn Raw(self) List<byte> { return self.LoadBytes.Raw(); }
+}

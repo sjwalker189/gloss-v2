@@ -1,0 +1,413 @@
+// Copyright 2025 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package token;
+
+// tree is a self-balancing AVL tree; see
+// Lewis & Denenberg, Data Structures and Their Algorithms.
+//
+// An AVL tree is a binary tree in which the difference between the
+// heights of a node's two subtrees--the node's "balance factor"--is
+// at most one. It is more strictly balanced than a red/black tree,
+// and thus favors lookups at the expense of updates, which is the
+// appropriate trade-off for FileSet.
+//
+// Insertion at a node may cause its ancestors' balance factors to
+// temporarily reach ±2, requiring rebalancing of each such ancestor
+// by a rotation.
+//
+// Each key is the pos-end range of a single File.
+// All Files in the tree must have disjoint ranges.
+//
+// The implementation is simplified from Russ Cox's github.com/rsc/omap.
+
+import "golang/fmt";
+import "golang/iter";
+
+// A tree is a tree-based ordered map:
+// each value is a *File, keyed by its Pos range.
+// All map entries cover disjoint ranges.
+//
+// The zero value of tree is an empty map ready to use.
+struct tree {
+	root: *node,
+}
+
+impl tree {
+	// locate returns a pointer to the variable that holds the node
+	// identified by k, along with its parent, if any. If the key is not
+	// present, it returns a pointer to the node where the key should be
+	// inserted by a subsequent call to [tree.set].
+	fn locate(&self, k: key) (pos: **node, parent: *node) {
+		var x: *node;
+		pos, x = &self.root, self.root;
+		for x != nil {
+			val sign = compareKey(k, x.key);
+			if sign < 0 {
+				pos, x, parent = &x.left, x.left, x;
+			} else if sign > 0 {
+				pos, x, parent = &x.right, x.right, x;
+			} else {
+				break;
+			}
+		}
+		return pos, parent;
+	}
+
+	// all returns an iterator over the tree t.
+	// If t is modified during the iteration,
+	// some files may not be visited.
+	// No file will be visited multiple times.
+	fn all(&self) iter.Seq<*File> {
+		return fn(yield_: fn(*File) bool) {
+			if self == nil {
+				return;
+			}
+			var x = self.root;
+			if x != nil {
+				for x.left != nil {
+					x = x.left;
+				}
+			}
+			for x != nil && yield_(x.file) {
+				if x.height >= 0 {
+					// still in tree
+					x = x.next();
+				} else {
+					// deleted
+					x = self.nextAfter(self.locate(x.key));
+				}
+			}
+		};
+	}
+
+	// nextAfter returns the node in the key sequence following
+	// (pos, parent), a result pair from [tree.locate].
+	fn nextAfter(&self, pos: **node, parent: *node) *node {
+		if *pos != nil {
+			return (*pos).next();
+		} else if parent == nil {
+			return nil;
+		} else if pos == &parent.left {
+			return parent;
+		} else {
+			return parent.next();
+		}
+	}
+
+	fn setRoot(&self, x: *node) {
+		self.root = x;
+		if x != nil {
+			x.parent = nil;
+		}
+	}
+
+	fn replaceChild(&self, parent: *node, old: *node, new: *node) {
+		if parent == nil {
+			if self.root != old {
+				panic("corrupt tree");
+			}
+			self.setRoot(new);
+		} else if parent.left == old {
+			parent.setLeft(new);
+		} else if parent.right == old {
+			parent.setRight(new);
+		} else {
+			panic("corrupt tree");
+		}
+	}
+
+	// rebalanceUp visits each excessively unbalanced ancestor
+	// of x, restoring balance by rotating it.
+	//
+	// x is a node that has just been mutated, and so the height and
+	// balance of x and its ancestors may be stale, but the children of x
+	// must be in a valid state.
+	fn rebalanceUp(&self, x: *node) {
+		var x = x;
+		for x != nil {
+			val h = x.height;
+			x.update();
+			match x.balance {
+				-2 => {
+					if x.left.balance == 1 {
+						self.rotateLeft(x.left);
+					}
+					x = self.rotateRight(x);
+				}
+				_ if x.balance == (+2) => {
+					if x.right.balance == -1 {
+						self.rotateRight(x.right);
+					}
+					x = self.rotateLeft(x);
+				}
+				_ => {},
+			}
+			if x.height == h {
+				// x's height has not changed, so the height
+				// and balance of its ancestors have not changed;
+				// no further rebalancing is required.
+				return;
+			}
+			x = x.parent;
+		}
+	}
+
+	// rotateRight rotates the subtree rooted at node y.
+	// turning (y (x a b) c) into (x a (y b c)).
+	fn rotateRight(&self, y: *node) *node {
+		// p -> (y (x a b) c)
+		val p = y.parent;
+		val x = y.left;
+		val b = x.right;
+
+		x.checkBalance();
+		y.checkBalance();
+
+		x.setRight(y);
+		y.setLeft(b);
+		self.replaceChild(p, y, x);
+
+		y.update();
+		x.update();
+		return x;
+	}
+
+	// rotateLeft rotates the subtree rooted at node x.
+	// turning (x a (y b c)) into (y (x a b) c).
+	fn rotateLeft(&self, x: *node) *node {
+		// p -> (x a (y b c))
+		val p = x.parent;
+		val y = x.right;
+		val b = y.left;
+
+		x.checkBalance();
+		y.checkBalance();
+
+		y.setLeft(x);
+		x.setRight(b);
+		self.replaceChild(p, x, y);
+
+		x.update();
+		y.update();
+		return y;
+	}
+
+	// add inserts file into the tree, if not present.
+	// It panics if file overlaps with another.
+	fn add(&self, file: *File) {
+		val pos, parent = self.locate(file.key());
+		if *pos == nil {
+			self.set(file, pos, parent); // missing; insert
+			return;
+		}
+		if val prev = (*pos).file; prev != file {
+			panic(fmt.Sprintf("file %s (%d-%d) overlaps with file %s (%d-%d)",
+				prev.Name(), prev.Base(), prev.End(),
+				file.Name(), file.Base(), file.End()));
+		}
+	}
+
+	// set updates the existing node at (pos, parent) if present, or
+	// inserts a new node if not, so that it refers to file.
+	fn set(&self, file: *File, pos: **node, parent: *node) {
+		if val x = *pos; x != nil {
+			// This code path isn't currently needed
+			// because FileSet never updates an existing entry.
+			// Remove this assertion if things change.
+			if true { // defeat vet's unreachable pass
+				panic("unreachable according to current FileSet requirements");
+			}
+			x.file = file;
+			return;
+		}
+		val x = &node(file: file, key: file.key(), parent: parent, height: -1);
+		*pos = x;
+		self.rebalanceUp(x);
+	}
+
+	// delete deletes the node at pos.
+	fn delete(&self, pos: **node) {
+		self.root.check(nil);
+
+		val x = *pos;
+		if x == nil {
+			// This code path isn't currently needed because FileSet
+			// only calls delete after a positive locate.
+			// Remove this assertion if things change.
+			if true { // defeat vet's unreachable pass
+				panic("unreachable according to current FileSet requirements");
+			}
+			return;
+		} else if x.left == nil {
+			if *pos = x.right; *pos != nil {
+				(*pos).parent = x.parent;
+			}
+			self.rebalanceUp(x.parent);
+		} else if x.right == nil {
+			*pos = x.left;
+			x.left.parent = x.parent;
+			self.rebalanceUp(x.parent);
+		} else {
+			self.deleteSwap(pos);
+		}
+
+		x.balance = -100;
+		x.parent = nil;
+		x.left = nil;
+		x.right = nil;
+		x.height = -1;
+		self.root.check(nil);
+	}
+
+	// deleteSwap deletes a node that has two children by replacing
+	// it by its in-order successor, then triggers a rebalance.
+	fn deleteSwap(&self, pos: **node) {
+		val x = *pos;
+		val z = self.deleteMin(&x.right);
+
+		*pos = z;
+		var unbalanced = z.parent; // lowest potentially unbalanced node
+		if unbalanced == x {
+			unbalanced = z; // (x a (z nil b)) -> (z a b)
+		}
+		z.parent = x.parent;
+		z.height = x.height;
+		z.balance = x.balance;
+		z.setLeft(x.left);
+		z.setRight(x.right);
+
+		self.rebalanceUp(unbalanced);
+	}
+
+	// deleteMin updates the subtree rooted at *zpos to delete its minimum
+	// (leftmost) element, which may be *zpos itself. It returns the
+	// deleted node.
+	fn deleteMin(&self, zpos: **node) (z: *node) {
+		var zpos = zpos;
+		for (*zpos).left != nil {
+			zpos = &(*zpos).left;
+		}
+		z = *zpos;
+		*zpos = z.right;
+		if *zpos != nil {
+			(*zpos).parent = z.parent;
+		}
+		return z;
+	}
+}
+
+struct node {
+	// We use the notation (parent left right) in many comments.
+	parent: *node,
+	left: *node,
+	right: *node,
+	file: *File,
+	key: key,   // = file.key(), but improves locality (25% faster)
+	balance: i32, // at most ±2
+	height: i32,
+}
+
+impl node {
+	// check asserts that each node's height, subtree, and parent link is
+	// correct.
+	fn check(&self, parent: *node) {
+		val debugging = false;
+		if debugging {
+			if self == nil {
+				return;
+			}
+			if self.parent != parent {
+				panic("bad parent");
+			}
+			self.left.check(self);
+			self.right.check(self);
+			self.checkBalance();
+		}
+	}
+
+	fn checkBalance(&self) {
+		val lheight, rheight = self.left.safeHeight(), self.right.safeHeight();
+		val balance = rheight - lheight;
+		if balance != self.balance {
+			panic("bad node.balance");
+		}
+		if !(-2 <= balance && balance <= +2) {
+			panic(fmt.Sprintf("node.balance out of range: %d", balance));
+		}
+		val h = 1 + max(lheight, rheight);
+		if h != self.height {
+			panic("bad node.height");
+		}
+	}
+
+	fn next(&self) *node {
+		if self.right == nil {
+			for self.parent != nil && self.parent.right == self {
+				self = self.parent;
+			}
+			return self.parent;
+		}
+		self = self.right;
+		for self.left != nil {
+			self = self.left;
+		}
+		return self;
+	}
+
+	fn setLeft(&self, y: *node) {
+		self.left = y;
+		if y != nil {
+			y.parent = self;
+		}
+	}
+
+	fn setRight(&self, y: *node) {
+		self.right = y;
+		if y != nil {
+			y.parent = self;
+		}
+	}
+
+	fn safeHeight(&self) i32 {
+		if self == nil {
+			return -1;
+		}
+		return self.height;
+	}
+
+	fn update(&self) {
+		val lheight, rheight = self.left.safeHeight(), self.right.safeHeight();
+		self.height = max(lheight, rheight) + 1;
+		self.balance = rheight - lheight;
+	}
+}
+
+// A key represents the Pos range of a File.
+struct key { start: int,
+	end: int, }
+
+impl File {
+	fn key(&self) key {
+		return key(self.base, self.base + self.size);
+	}
+}
+
+// compareKey reports whether x is before y (-1),
+// after y (+1), or overlapping y (0).
+// This is a total order so long as all
+// files in the tree have disjoint ranges.
+//
+// All files are separated by at least one unit.
+// This allows us to use strict < comparisons.
+// Use key{p, p} to search for a zero-width position
+// even at the start or end of a file.
+fn compareKey(x: key, y: key) int {
+	if x.end < y.start {
+		return -1;
+	} else if y.end < x.start {
+		return +1;
+	}
+	return 0;
+}

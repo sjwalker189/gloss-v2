@@ -1,0 +1,472 @@
+// Copyright 2019 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package profile;
+
+import "golang/fmt";
+import "golang/sort";
+import "golang/strconv";
+import "golang/strings";
+
+// Merge merges all the profiles in profs into a single Profile.
+// Returns a new profile independent of the input profiles. The merged
+// profile is compacted to eliminate unused samples, locations,
+// functions and mappings. Profiles must have identical profile sample
+// and period types or the merge will fail. profile.Period of the
+// resulting profile will be the maximum of all profiles, and
+// profile.TimeNanos will be the earliest nonzero one.
+pub fn Merge(srcs: List<*Profile>) (*Profile, error) {
+	if len(srcs) == 0 {
+		return nil, fmt.Errorf("no profiles to merge");
+	}
+	val p, err = combineHeaders(srcs);
+	if err != nil {
+		return nil, err;
+	}
+
+	val pm = &profileMerger(
+		p:         p,
+		samples:   make(Map<sampleKey, *Sample>, len(srcs[0].Sample)),
+		locations: make(Map<locationKey, *Location>, len(srcs[0].Location)),
+		functions: make(Map<functionKey, *Function>, len(srcs[0].Function)),
+		mappings:  make(Map<mappingKey, *Mapping>, len(srcs[0].Mapping)),
+	);
+
+	for src in srcs {
+		// Clear the profile-specific hash tables
+		pm.locationsByID = make(Map<u64, *Location>, len(src.Location));
+		pm.functionsByID = make(Map<u64, *Function>, len(src.Function));
+		pm.mappingsByID = make(Map<u64, mapInfo>, len(src.Mapping));
+
+		if len(pm.mappings) == 0 && len(src.Mapping) > 0 {
+			// The Mapping list has the property that the first mapping
+			// represents the main binary. Take the first Mapping we see,
+			// otherwise the operations below will add mappings in an
+			// arbitrary order.
+			pm.mapMapping(src.Mapping[0]);
+		}
+
+		for s in src.Sample {
+			if !isZeroSample(s) {
+				pm.mapSample(s);
+			}
+		}
+	}
+
+	for s in p.Sample {
+		if isZeroSample(s) {
+			// If there are any zero samples, re-merge the profile to GC
+			// them.
+			return Merge(List<*Profile>([p]));
+		}
+	}
+
+	return p, nil;
+}
+
+impl Profile {
+	// Normalize normalizes the source profile by multiplying each value in profile by the
+	// ratio of the sum of the base profile's values of that sample type to the sum of the
+	// source profile's value of that sample type.
+	pub fn Normalize(&self, pb: *Profile) error {
+
+		if val err = self.compatible(pb); err != nil {
+			return err;
+		}
+
+		val baseVals = make(List<i64>, len(self.SampleType));
+		for s in pb.Sample {
+			for i, v in s.Value {
+				baseVals[i] += v;
+			}
+		}
+
+		val srcVals = make(List<i64>, len(self.SampleType));
+		for s in self.Sample {
+			for i, v in s.Value {
+				srcVals[i] += v;
+			}
+		}
+
+		val normScale = make(List<f64>, len(baseVals));
+		for i, _ in baseVals {
+			if srcVals[i] == 0 {
+				normScale[i] = 0.0;
+			} else {
+				normScale[i] = f64(baseVals[i]) / f64(srcVals[i]);
+			}
+		}
+		self.ScaleN(normScale);
+		return nil;
+	}
+
+	// compatible determines if two profiles can be compared/merged.
+	// returns nil if the profiles are compatible; otherwise an error with
+	// details on the incompatibility.
+	fn compatible(&self, pb: *Profile) error {
+		if !equalValueType(self.PeriodType, pb.PeriodType) {
+			return fmt.Errorf("incompatible period types %v and %v", self.PeriodType, pb.PeriodType);
+		}
+
+		if len(self.SampleType) != len(pb.SampleType) {
+			return fmt.Errorf("incompatible sample types %v and %v", self.SampleType, pb.SampleType);
+		}
+
+		for i, _ in self.SampleType {
+			if !equalValueType(self.SampleType[i], pb.SampleType[i]) {
+				return fmt.Errorf("incompatible sample types %v and %v", self.SampleType, pb.SampleType);
+			}
+		}
+		return nil;
+	}
+}
+
+fn isZeroSample(s: *Sample) bool {
+	for v in s.Value {
+		if v != 0 {
+			return false;
+		}
+	}
+	return true;
+}
+
+struct profileMerger {
+	p: *Profile,
+
+	// Memoization tables within a profile.
+	locationsByID: Map<u64, *Location>,
+	functionsByID: Map<u64, *Function>,
+	mappingsByID: Map<u64, mapInfo>,
+
+	// Memoization tables for profile entities.
+	samples: Map<sampleKey, *Sample>,
+	locations: Map<locationKey, *Location>,
+	functions: Map<functionKey, *Function>,
+	mappings: Map<mappingKey, *Mapping>,
+}
+
+impl profileMerger {
+	fn mapSample(&self, src: *Sample) *Sample {
+		val s = &Sample(
+			Location: make(List<*Location>, len(src.Location)),
+			Value:    make(List<i64>, len(src.Value)),
+			Label:    make(Map<string, List<string>>, len(src.Label)),
+			NumLabel: make(Map<string, List<i64>>, len(src.NumLabel)),
+			NumUnit:  make(Map<string, List<string>>, len(src.NumLabel)),
+		);
+		for i, l in src.Location {
+			s.Location[i] = self.mapLocation(l);
+		}
+		for k, v in src.Label {
+			val vv = make(List<string>, len(v));
+			copy(vv, v);
+			s.Label[k] = vv;
+		}
+		for k, v in src.NumLabel {
+			val u = src.NumUnit[k];
+			val vv = make(List<i64>, len(v));
+			val uu = make(List<string>, len(u));
+			copy(vv, v);
+			copy(uu, u);
+			s.NumLabel[k] = vv;
+			s.NumUnit[k] = uu;
+		}
+		// Check memoization table. Must be done on the remapped location to
+		// account for the remapped mapping. Add current values to the
+		// existing sample.
+		val k = s.key();
+		if val ss, ok = self.samples[k]; ok {
+			for i, v in src.Value {
+				ss.Value[i] += v;
+			}
+			return ss;
+		}
+		copy(s.Value, src.Value);
+		self.samples[k] = s;
+		self.p.Sample = append(self.p.Sample, s);
+		return s;
+	}
+
+	fn mapLocation(&self, src: *Location) *Location {
+		if src == nil {
+			return nil;
+		}
+
+		if val l, ok = self.locationsByID[src.ID]; ok {
+			self.locationsByID[src.ID] = l;
+			return l;
+		}
+
+		val mi = self.mapMapping(src.Mapping);
+		val l = &Location(
+			ID:       u64(len(self.p.Location) + 1),
+			Mapping:  mi.m,
+			Address:  u64(i64(src.Address) + mi.offset),
+			Line:     make(List<Line>, len(src.Line)),
+			IsFolded: src.IsFolded,
+		);
+		for i, ln in src.Line {
+			l.Line[i] = self.mapLine(ln);
+		}
+		// Check memoization table. Must be done on the remapped location to
+		// account for the remapped mapping ID.
+		val k = l.key();
+		if val ll, ok = self.locations[k]; ok {
+			self.locationsByID[src.ID] = ll;
+			return ll;
+		}
+		self.locationsByID[src.ID] = l;
+		self.locations[k] = l;
+		self.p.Location = append(self.p.Location, l);
+		return l;
+	}
+
+	fn mapMapping(&self, src: *Mapping) mapInfo {
+		if src == nil {
+			return mapInfo();
+		}
+
+		if val mi, ok = self.mappingsByID[src.ID]; ok {
+			return mi;
+		}
+
+		// Check memoization tables.
+		val mk = src.key();
+		if val m, ok = self.mappings[mk]; ok {
+			val mi = mapInfo(m, i64(m.Start) - i64(src.Start));
+			self.mappingsByID[src.ID] = mi;
+			return mi;
+		}
+		val m = &Mapping(
+			ID:              u64(len(self.p.Mapping) + 1),
+			Start:           src.Start,
+			Limit:           src.Limit,
+			Offset:          src.Offset,
+			File:            src.File,
+			BuildID:         src.BuildID,
+			HasFunctions:    src.HasFunctions,
+			HasFilenames:    src.HasFilenames,
+			HasLineNumbers:  src.HasLineNumbers,
+			HasInlineFrames: src.HasInlineFrames,
+		);
+		self.p.Mapping = append(self.p.Mapping, m);
+
+		// Update memoization tables.
+		self.mappings[mk] = m;
+		val mi = mapInfo(m, 0);
+		self.mappingsByID[src.ID] = mi;
+		return mi;
+	}
+
+	fn mapLine(&self, src: Line) Line {
+		val ln = Line(
+			Function: self.mapFunction(src.Function),
+			Line:     src.Line,
+		);
+		return ln;
+	}
+
+	fn mapFunction(&self, src: *Function) *Function {
+		if src == nil {
+			return nil;
+		}
+		if val f, ok = self.functionsByID[src.ID]; ok {
+			return f;
+		}
+		val k = src.key();
+		if val f, ok = self.functions[k]; ok {
+			self.functionsByID[src.ID] = f;
+			return f;
+		}
+		val f = &Function(
+			ID:         u64(len(self.p.Function) + 1),
+			Name:       src.Name,
+			SystemName: src.SystemName,
+			Filename:   src.Filename,
+			StartLine:  src.StartLine,
+		);
+		self.functions[k] = f;
+		self.functionsByID[src.ID] = f;
+		self.p.Function = append(self.p.Function, f);
+		return f;
+	}
+}
+
+struct mapInfo {
+	m: *Mapping,
+	offset: i64,
+}
+
+impl Sample {
+	// key generates sampleKey to be used as a key for maps.
+	fn key(&self) sampleKey {
+		val ids = make(List<string>, len(self.Location));
+		for i, l in self.Location {
+			ids[i] = strconv.FormatUint(l.ID, 16);
+		}
+
+		var labels = make(List<string>, 0, len(self.Label));
+		for k, v in self.Label {
+			labels = append(labels, fmt.Sprintf("%q%q", k, v));
+		}
+		sort.Strings(labels);
+
+		var numlabels = make(List<string>, 0, len(self.NumLabel));
+		for k, v in self.NumLabel {
+			numlabels = append(numlabels, fmt.Sprintf("%q%x%x", k, v, self.NumUnit[k]));
+		}
+		sort.Strings(numlabels);
+
+		return sampleKey(
+			strings.Join(ids, "|"),
+			strings.Join(labels, ""),
+			strings.Join(numlabels, ""),
+		);
+	}
+}
+
+struct sampleKey {
+	locations: string,
+	labels: string,
+	numlabels: string,
+}
+
+impl Location {
+	// key generates locationKey to be used as a key for maps.
+	fn key(&self) locationKey {
+		val key = locationKey(
+			addr:     self.Address,
+			isFolded: self.IsFolded,
+		);
+		if self.Mapping != nil {
+			// Normalizes address to handle address space randomization.
+			key.addr -= self.Mapping.Start;
+			key.mappingID = self.Mapping.ID;
+		}
+		val lines = make(List<string>, len(self.Line) * 2);
+		for i, line in self.Line {
+			if line.Function != nil {
+				lines[i * 2] = strconv.FormatUint(line.Function.ID, 16);
+			}
+			lines[i * 2 + 1] = strconv.FormatInt(line.Line, 16);
+		}
+		key.lines = strings.Join(lines, "|");
+		return key;
+	}
+}
+
+struct locationKey {
+	addr: u64,
+	mappingID: u64,
+	lines: string,
+	isFolded: bool,
+}
+
+impl Mapping {
+	// key generates encoded strings of Mapping to be used as a key for
+	// maps.
+	fn key(&self) mappingKey {
+		// Normalize addresses to handle address space randomization.
+		// Round up to next 4K boundary to avoid minor discrepancies.
+		val mapsizeRounding = 0x1000;
+
+		var size = self.Limit - self.Start;
+		size = size + mapsizeRounding - 1;
+		size = size - (size % mapsizeRounding);
+		val key = mappingKey(
+			size:   size,
+			offset: self.Offset,
+		);
+
+		if self.BuildID != "" {
+			key.buildIDOrFile = self.BuildID;
+		} else if self.File != "" {
+			key.buildIDOrFile = self.File;
+		}
+		return key;
+	}
+}
+
+struct mappingKey {
+	size: u64,
+	offset: u64,
+	buildIDOrFile: string,
+}
+
+impl Function {
+	// key generates a struct to be used as a key for maps.
+	fn key(&self) functionKey {
+		return functionKey(
+			self.StartLine,
+			self.Name,
+			self.SystemName,
+			self.Filename,
+		);
+	}
+}
+
+struct functionKey {
+	startLine: i64,
+	name: string,
+	systemName: string,
+	fileName: string,
+}
+
+// combineHeaders checks that all profiles can be merged and returns
+// their combined profile.
+fn combineHeaders(srcs: List<*Profile>) (*Profile, error) {
+	for s in srcs[1:] {
+		if val err = srcs[0].compatible(s); err != nil {
+			return nil, err;
+		}
+	}
+
+	var timeNanos: i64;
+	var durationNanos: i64;
+	var period: i64;
+	var comments: List<string>;
+	val seenComments = Map<string, bool>({});
+	var defaultSampleType: string;
+	for s in srcs {
+		if timeNanos == 0 || s.TimeNanos < timeNanos {
+			timeNanos = s.TimeNanos;
+		}
+		durationNanos += s.DurationNanos;
+		if period == 0 || period < s.Period {
+			period = s.Period;
+		}
+		for c in s.Comments {
+			if val seen = seenComments[c]; !seen {
+				comments = append(comments, c);
+				seenComments[c] = true;
+			}
+		}
+		if defaultSampleType == "" {
+			defaultSampleType = s.DefaultSampleType;
+		}
+	}
+
+	val p = &Profile(
+		SampleType: make(List<*ValueType>, len(srcs[0].SampleType)),
+
+		DropFrames: srcs[0].DropFrames,
+		KeepFrames: srcs[0].KeepFrames,
+
+		TimeNanos:     timeNanos,
+		DurationNanos: durationNanos,
+		PeriodType:    srcs[0].PeriodType,
+		Period:        period,
+
+		Comments:          comments,
+		DefaultSampleType: defaultSampleType,
+	);
+	copy(p.SampleType, srcs[0].SampleType);
+	return p, nil;
+}
+
+// equalValueType returns true if the two value types are semantically
+// equal. It ignores the internal fields used during encode/decode.
+fn equalValueType(st1: *ValueType, st2: *ValueType) bool {
+	return st1.Type == st2.Type && st1.Unit == st2.Unit;
+}

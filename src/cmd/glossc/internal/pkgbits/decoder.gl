@@ -1,0 +1,530 @@
+// Copyright 2021 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package pkgbits;
+
+import "golang/encoding/binary";
+import "golang/errors";
+import "golang/fmt";
+import "cmd/glossc/internal/go/constant";
+import "cmd/glossc/internal/go/token";
+import "golang/io";
+import "golang/math/big";
+import "golang/os";
+import "golang/runtime";
+import "golang/strings";
+
+// A PkgDecoder provides methods for decoding a package's Unified IR
+// export data.
+pub struct PkgDecoder {
+	// version is the file format version.
+	version: Version,
+
+	// sync indicates whether the file uses sync markers.
+	sync: bool,
+
+	// pkgPath is the package path for the package to be decoded.
+	//
+	// TODO(mdempsky): Remove; unneeded since CL 391014.
+	pkgPath: string,
+
+	// elemData is the full data payload of the encoded package.
+	// Elements are densely and contiguously packed together.
+	//
+	// The last 8 bytes of elemData are the package fingerprint.
+	elemData: string,
+
+	// elemEnds stores the byte-offset end positions of element
+	// bitstreams within elemData.
+	//
+	// For example, element I's bitstream data starts at elemEnds[I-1]
+	// (or 0, if I==0) and ends at elemEnds[I].
+	//
+	// Note: elemEnds is indexed by absolute indices, not
+	// section-relative indices.
+	elemEnds: List<u32>,
+
+	// elemEndsEnds stores the index-offset end positions of relocation
+	// sections within elemEnds.
+	//
+	// For example, section K's end positions start at elemEndsEnds[K-1]
+	// (or 0, if K==0) and end at elemEndsEnds[K].
+	elemEndsEnds: Array<u32, numRelocs>,
+
+	scratchRelocEnt: List<RefTableEntry>,
+}
+
+impl PkgDecoder {
+	// PkgPath returns the package path for the package
+	//
+	// TODO(mdempsky): Remove; unneeded since CL 391014.
+	pub fn PkgPath(&self) string { return self.pkgPath; }
+
+	// SyncMarkers reports whether pr uses sync markers.
+	pub fn SyncMarkers(&self) bool { return self.sync; }
+
+	// NumElems returns the number of elements in section k.
+	pub fn NumElems(&self, k: SectionKind) int {
+		var count = int(self.elemEndsEnds[k]);
+		if k > 0 {
+			count -= int(self.elemEndsEnds[k - 1]);
+		}
+		return count;
+	}
+
+	// TotalElems returns the total number of elements across all sections.
+	pub fn TotalElems(&self) int {
+		return len(self.elemEnds);
+	}
+
+	// Fingerprint returns the package fingerprint.
+	pub fn Fingerprint(&self) Array<byte, 8> {
+		var fp: Array<byte, 8>;
+		copy(fp[:], self.elemData[len(self.elemData) - 8:]);
+		return fp;
+	}
+
+	// AbsIdx returns the absolute index for the given (section, index)
+	// pair.
+	pub fn AbsIdx(&self, k: SectionKind, idx: RelElemIdx) int {
+		var absIdx = int(idx);
+		if k > 0 {
+			absIdx += int(self.elemEndsEnds[k - 1]);
+		}
+		if absIdx >= int(self.elemEndsEnds[k]) {
+			panicf("%v:%v is out of bounds; %v", k, idx, self.elemEndsEnds);
+		}
+		return absIdx;
+	}
+
+	// DataIdx returns the raw element bitstream for the given (section,
+	// index) pair.
+	pub fn DataIdx(&self, k: SectionKind, idx: RelElemIdx) string {
+		val absIdx = self.AbsIdx(k, idx);
+
+		var start: u32;
+		if absIdx > 0 {
+			start = self.elemEnds[absIdx - 1];
+		}
+		val end = self.elemEnds[absIdx];
+
+		return self.elemData[start:end];
+	}
+
+	// StringIdx returns the string value for the given string index.
+	pub fn StringIdx(&self, idx: RelElemIdx) string {
+		return self.DataIdx(SectionString, idx);
+	}
+
+	// NewDecoder returns a Decoder for the given (section, index) pair,
+	// and decodes the given SyncMarker from the element bitstream.
+	pub fn NewDecoder(&self, k: SectionKind, idx: RelElemIdx, marker: SyncMarker) Decoder {
+		val r = self.NewDecoderRaw(k, idx);
+		r.Sync(marker);
+		return r;
+	}
+
+	// TempDecoder returns a Decoder for the given (section, index) pair,
+	// and decodes the given SyncMarker from the element bitstream.
+	// If possible the Decoder should be RetireDecoder'd when it is no longer
+	// needed, this will avoid heap allocations.
+	pub fn TempDecoder(&self, k: SectionKind, idx: RelElemIdx, marker: SyncMarker) Decoder {
+		val r = self.TempDecoderRaw(k, idx);
+		r.Sync(marker);
+		return r;
+	}
+
+	pub fn RetireDecoder(&self, d: *Decoder) {
+		self.scratchRelocEnt = d.Relocs;
+		d.Relocs = nil;
+	}
+
+	// NewDecoderRaw returns a Decoder for the given (section, index) pair.
+	//
+	// Most callers should use NewDecoder instead.
+	pub fn NewDecoderRaw(&self, k: SectionKind, idx: RelElemIdx) Decoder {
+		val r = Decoder(
+			common: self,
+			k:      k,
+			Idx:    idx,
+		);
+
+		r.Data.Reset(self.DataIdx(k, idx));
+		r.Sync(SyncRelocs);
+		r.Relocs = make(List<RefTableEntry>, r.Len());
+		for i, _ in r.Relocs {
+			r.Sync(SyncReloc);
+			r.Relocs[i] = RefTableEntry(SectionKind(r.Len()), RelElemIdx(r.Len()));
+		}
+
+		return r;
+	}
+
+	pub fn TempDecoderRaw(&self, k: SectionKind, idx: RelElemIdx) Decoder {
+		val r = Decoder(
+			common: self,
+			k:      k,
+			Idx:    idx,
+		);
+
+		r.Data.Reset(self.DataIdx(k, idx));
+		r.Sync(SyncRelocs);
+		val l = r.Len();
+		if cap(self.scratchRelocEnt) >= l {
+			r.Relocs = self.scratchRelocEnt[:l];
+			self.scratchRelocEnt = nil;
+		} else {
+			r.Relocs = make(List<RefTableEntry>, l);
+		}
+		for i, _ in r.Relocs {
+			r.Sync(SyncReloc);
+			r.Relocs[i] = RefTableEntry(SectionKind(r.Len()), RelElemIdx(r.Len()));
+		}
+
+		return r;
+	}
+
+	// PeekPkgPath returns the package path for the specified package
+	// index.
+	pub fn PeekPkgPath(&self, idx: RelElemIdx) string {
+		var path: string;
+		{
+			val r = self.TempDecoder(SectionPkg, idx, SyncPkgDef);
+			path = r.String();
+			self.RetireDecoder(&r);
+		}
+		if path == "" {
+			path = self.pkgPath;
+		}
+		return path;
+	}
+
+	// PeekObj returns the package path, object name, and CodeObj for the
+	// specified object index.
+	pub fn PeekObj(&self, idx: RelElemIdx) (string, string, CodeObj) {
+		var ridx: RelElemIdx;
+		var name: string;
+		var rcode: int;
+		{
+			val r = self.TempDecoder(SectionName, idx, SyncObject1);
+			r.Sync(SyncSym);
+			r.Sync(SyncPkg);
+			ridx = r.Reloc(SectionPkg);
+			name = r.String();
+			rcode = r.Code(SyncCodeObj);
+			self.RetireDecoder(&r);
+		}
+
+		val path = self.PeekPkgPath(ridx);
+		assert(name != "");
+
+		val tag = CodeObj(rcode);
+
+		return path, name, tag;
+	}
+}
+
+// NewPkgDecoder returns a PkgDecoder initialized to read the Unified
+// IR export data from input. pkgPath is the package path for the
+// compilation unit that produced the export data.
+pub fn NewPkgDecoder(pkgPath: string, input: string) PkgDecoder {
+	val pr = PkgDecoder(
+		pkgPath: pkgPath,
+	);
+
+	// TODO(mdempsky): Implement direct indexing of input string to
+	// avoid copying the position information.
+
+	val r = strings.NewReader(input);
+
+	var ver: u32;
+	assert(binary.Read(r, binary.LittleEndian, &ver) == nil);
+	pr.version = Version(ver);
+
+	if pr.version >= numVersions {
+		panic(fmt.Errorf("cannot decode %q, export data version %d is greater than maximum supported version %d", pkgPath, pr.version, numVersions - 1));
+	}
+
+	if pr.version.Has(Flags) {
+		var flags: u32;
+		assert(binary.Read(r, binary.LittleEndian, &flags) == nil);
+		pr.sync = flags & flagSyncMarkers != 0;
+	}
+
+	assert(binary.Read(r, binary.LittleEndian, pr.elemEndsEnds[:]) == nil);
+
+	pr.elemEnds = make(List<u32>, pr.elemEndsEnds[len(pr.elemEndsEnds) - 1]);
+	assert(binary.Read(r, binary.LittleEndian, pr.elemEnds[:]) == nil);
+
+	val pos, err = r.Seek(0, io.SeekCurrent);
+	assert(err == nil);
+
+	pr.elemData = input[pos:];
+
+	val fingerprintSize = 8;
+	assert(len(pr.elemData) - fingerprintSize == int(pr.elemEnds[len(pr.elemEnds) - 1]));
+
+	return pr;
+}
+
+// A Decoder provides methods for decoding an individual element's
+// bitstream data.
+pub struct Decoder {
+	common: *PkgDecoder,
+
+	pub Relocs: List<RefTableEntry>,
+	pub Data: strings.Reader,
+
+	k: SectionKind,
+	pub Idx: RelElemIdx,
+}
+
+impl Decoder {
+	fn checkErr(&self, err: error) {
+		if err != nil {
+			panicf("unexpected decoding error: %w", err);
+		}
+	}
+
+	fn rawUvarint(&self) u64 {
+		val x, err = readUvarint(&self.Data);
+		self.checkErr(err);
+		return x;
+	}
+
+	fn rawVarint(&self) i64 {
+		val ux = self.rawUvarint();
+
+		// Zig-zag decode.
+		var x = i64(ux >> 1);
+		if ux & 1 != 0 {
+			x = ^x;
+		}
+		return x;
+	}
+
+	fn rawReloc(&self, k: SectionKind, idx: int) RelElemIdx {
+		val e = self.Relocs[idx];
+		assert(e.Kind == k);
+		return e.Idx;
+	}
+
+	// Sync decodes a sync marker from the element bitstream and asserts
+	// that it matches the expected marker.
+	//
+	// If EnableSync is false, then Sync is a no-op.
+	pub fn Sync(&self, mWant: SyncMarker) {
+		if !self.common.sync {
+			return;
+		}
+
+		val pos, _ = self.Data.Seek(0, io.SeekCurrent);
+		val mHave = SyncMarker(self.rawUvarint());
+		val writerPCs = make(List<int>, self.rawUvarint());
+		for i, _ in writerPCs {
+			writerPCs[i] = int(self.rawUvarint());
+		}
+
+		if mHave == mWant {
+			return;
+		}
+
+		// There's some tension here between printing:
+		//
+		// (1) full file paths that tools can recognize (e.g., so emacs
+		//     hyperlinks the "file:line" text for easy navigation), or
+		//
+		// (2) short file paths that are easier for humans to read (e.g., by
+		//     omitting redundant or irrelevant details, so it's easier to
+		//     focus on the useful bits that remain).
+		//
+		// The current formatting favors the former, as it seems more
+		// helpful in practice. But perhaps the formatting could be improved
+		// to better address both concerns. For example, use relative file
+		// paths if they would be shorter, or rewrite file paths to contain
+		// "$GOROOT" (like objabi.AbsFile does) if tools can be taught how
+		// to reliably expand that again.
+
+		fmt.Printf("export data desync: package %q, section %v, index %v, offset %v\n", self.common.pkgPath, self.k, self.Idx, pos);
+
+		fmt.Printf("\nfound %v, written at:\n", mHave);
+		if len(writerPCs) == 0 {
+			fmt.Printf("\t[stack trace unavailable; recompile package %q with -d=syncframes]\n", self.common.pkgPath);
+		}
+		for pc in writerPCs {
+			fmt.Printf("\t%s\n", self.common.StringIdx(self.rawReloc(SectionString, pc)));
+		}
+
+		fmt.Printf("\nexpected %v, reading at:\n", mWant);
+		var readerPCs: Array<uintptr, 32>; // TODO(mdempsky): Dynamically size?
+		val n = runtime.Callers(2, readerPCs[:]);
+		for pc in fmtFrames(readerPCs[:n]...) {
+			fmt.Printf("\t%s\n", pc);
+		}
+
+		// We already printed a stack trace for the reader, so now we can
+		// simply exit. Printing a second one with panic or base.Fatalf
+		// would just be noise.
+		os.Exit(1);
+	}
+
+	// Bool decodes and returns a bool value from the element bitstream.
+	pub fn Bool(&self) bool {
+		self.Sync(SyncBool);
+		val x, err = self.Data.ReadByte();
+		self.checkErr(err);
+		assert(x < 2);
+		return x != 0;
+	}
+
+	// Int64 decodes and returns an int64 value from the element bitstream.
+	pub fn Int64(&self) i64 {
+		self.Sync(SyncInt64);
+		return self.rawVarint();
+	}
+
+	// Uint64 decodes and returns a uint64 value from the element bitstream.
+	pub fn Uint64(&self) u64 {
+		self.Sync(SyncUint64);
+		return self.rawUvarint();
+	}
+
+	// Len decodes and returns a non-negative int value from the element bitstream.
+	pub fn Len(&self) int { val x = self.Uint64(); val v = int(x); assert(u64(v) == x); return v; }
+
+	// Int decodes and returns an int value from the element bitstream.
+	pub fn Int(&self) int { val x = self.Int64(); val v = int(x); assert(i64(v) == x); return v; }
+
+	// Uint decodes and returns a uint value from the element bitstream.
+	pub fn Uint(&self) uint { val x = self.Uint64(); val v = uint(x); assert(u64(v) == x); return v; }
+
+	// Code decodes a Code value from the element bitstream and returns
+	// its ordinal value. It's the caller's responsibility to convert the
+	// result to an appropriate Code type.
+	//
+	// TODO(mdempsky): Ideally this method would have signature "Code[T
+	// Code] T" instead, but we don't allow generic methods and the
+	// compiler can't depend on generics yet anyway.
+	pub fn Code(&self, mark: SyncMarker) int {
+		self.Sync(mark);
+		return self.Len();
+	}
+
+	// Reloc decodes a relocation of expected section k from the element
+	// bitstream and returns an index to the referenced element.
+	pub fn Reloc(&self, k: SectionKind) RelElemIdx {
+		self.Sync(SyncUseReloc);
+		return self.rawReloc(k, self.Len());
+	}
+
+	// String decodes and returns a string value from the element
+	// bitstream.
+	pub fn String(&self) string {
+		self.Sync(SyncString);
+		return self.common.StringIdx(self.Reloc(SectionString));
+	}
+
+	// Strings decodes and returns a variable-length slice of strings from
+	// the element bitstream.
+	pub fn Strings(&self) List<string> {
+		val res = make(List<string>, self.Len());
+		for i, _ in res {
+			res[i] = self.String();
+		}
+		return res;
+	}
+
+	// Value decodes and returns a constant.Value from the element
+	// bitstream.
+	pub fn Value(&self) constant.Value {
+		self.Sync(SyncValue);
+		val isComplex = self.Bool();
+		var val = self.scalar();
+		if isComplex {
+			val = constant.BinaryOp(val, token.ADD, constant.MakeImag(self.scalar()));
+		}
+		return val;
+	}
+
+	fn scalar(&self) constant.Value {
+		{
+			val tag = CodeVal(self.Code(SyncVal));
+			match tag {
+				ValBool => {
+					return constant.MakeBool(self.Bool());
+				}
+				ValString => {
+					return constant.MakeString(self.String());
+				}
+				ValInt64 => {
+					return constant.MakeInt64(self.Int64());
+				}
+				ValBigInt => {
+					return constant.Make(self.bigInt());
+				}
+				ValBigRat => {
+					val num = self.bigInt();
+					val denom = self.bigInt();
+					return constant.Make(new(big.Rat).SetFrac(num, denom));
+				}
+				ValBigFloat => {
+					return constant.Make(self.bigFloat());
+				}
+				_ => {
+					panic(fmt.Errorf("unexpected scalar tag: %v", tag));
+				}
+			}
+		}
+	}
+
+	fn bigInt(&self) *big.Int {
+		val v = new(big.Int).SetBytes(List<byte>(self.String()));
+		if self.Bool() {
+			v.Neg(v);
+		}
+		return v;
+	}
+
+	fn bigFloat(&self) *big.Float {
+		val v = new(big.Float).SetPrec(512);
+		assert(v.UnmarshalText(List<byte>(self.String())) == nil);
+		return v;
+	}
+
+	// Version reports the version of the bitstream.
+	pub fn Version(&self) Version { return self.common.version; }
+}
+
+// readUvarint is a type-specialized copy of encoding/binary.ReadUvarint.
+// This avoids the interface conversion and thus has better escape properties,
+// which flows up the stack.
+fn readUvarint(r: *strings.Reader) (u64, error) {
+	var x: u64;
+	var s: uint;
+	for var i = 0; i < binary.MaxVarintLen64; i++ {
+		var b, err = r.ReadByte();
+		if err != nil {
+			if i > 0 && err == io.EOF {
+				err = io.ErrUnexpectedEOF;
+			}
+			return x, err;
+		}
+		if b < 0x80 {
+			if i == binary.MaxVarintLen64 - 1 && b > 1 {
+				return x, overflow;
+			}
+			return x | u64(b) << s, nil;
+		}
+		x |= u64(b & 0x7f) << s;
+		s += 7;
+	}
+	return x, overflow;
+}
+
+var overflow = errors.New("pkgbits: readUvarint overflows a 64-bit integer");
+
+// @@@ Helpers
+
+// TODO(mdempsky): These should probably be removed. I think they're a
+// smell that the export data format is not yet quite right.
