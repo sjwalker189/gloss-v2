@@ -1628,10 +1628,11 @@ type, a type of another package, one instance of a generic type
 (`impl<T Number> List<T>`). Its methods are *extension methods*.
 
 An extension method is called like any other, in the files of the
-package that declares it and in files that import that package. A
-method the type declares itself wins over an extension method of the
-same name. Calling a name that two imported packages both add to a
-type is an error.
+package that declares it and in files that import that package. An
+extension method with the name of a field or method the type has
+itself is an error: the type's own would always be the one found.
+Calling a name that two imported packages both add to a type is an
+error.
 
 ```gloss
 import "fmt";
