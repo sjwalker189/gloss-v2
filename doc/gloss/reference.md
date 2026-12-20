@@ -2024,6 +2024,27 @@ an `Option` and `Result`, a list (every length) and tuples of those,
 and names a case that is missing. Any other type needs a `_` arm or
 an arm that is a bare name.
 
+An arm that no value can get to is an error where the compiler sees
+it: an arm after one that matches every value, and an arm whose
+pattern an earlier arm without a condition already has.
+
+```gloss-error
+import "fmt";
+
+fn main() {
+	val n = 2;
+	match n {
+		1 => fmt.println("one"),
+		_ => fmt.println("other"),
+		1 => fmt.println("one again"),
+	}
+}
+```
+
+```output
+this arm is never reached: the arm _ before it matches every value
+```
+
 As a statement, an arm is an expression, a statement or a block. As
 a value ([Blocks as values](#blocks-as-values)), the arms' values
 have one type, or all go where the context's type is expected; an arm
