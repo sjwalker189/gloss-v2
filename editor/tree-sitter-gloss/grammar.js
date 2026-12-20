@@ -579,6 +579,14 @@ module.exports = grammar(Go, {
 
     // Type parameters and arguments are written in angle brackets:
     // fn f<T any>, List<int>, Map<K, V>, Array<u8, 4>.
+    // T any; a constant parameter, N const int; and a bare name, the
+    // parameter of an impl: impl<T, N> Ring<T, N>.
+    type_parameter_declaration: ($) =>
+      seq(
+        field("name", $.identifier),
+        optional(seq(optional("const"), field("type", alias($.type_elem, $.type_constraint)))),
+      ),
+
     type_parameter_list: ($) =>
       seq("<", commaSep1($.type_parameter_declaration), optional(","), ">"),
 
@@ -587,7 +595,9 @@ module.exports = grammar(Go, {
     type_arguments: ($) =>
       prec.dynamic(2, seq("<", commaSep1(choice($.type_elem, $._array_length)), optional(","), ">")),
 
-    _array_length: ($) => choice($.int_literal, $.parenthesized_expression, $.array_length),
+    // A constant parameter's argument may be a bool: describe<32, true>().
+    _array_length: ($) =>
+      choice($.int_literal, $.true, $.false, $.parenthesized_expression, $.array_length),
 
     // N * 2, 1 << 4: arithmetic, which a > would end.
     array_length: ($) =>
@@ -602,7 +612,16 @@ module.exports = grammar(Go, {
     // As in the compiler, a < that can start type arguments does:
     // Option<int>.None, f(a < b, c > (d)).
     type_instantiation_expression: ($) =>
-      prec.dynamic(3, seq(field("type", $._type), "<", commaSep1($._type), optional(","), ">")),
+      prec.dynamic(
+        3,
+        seq(
+          field("type", $._type),
+          "<",
+          commaSep1(choice($._type, $.int_literal, $.true, $.false)),
+          optional(","),
+          ">",
+        ),
+      ),
 
     map_type: ($) =>
       prec.dynamic(1, seq("map", "<", field("key", $._type), ",", field("value", $._type), ">")),

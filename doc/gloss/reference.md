@@ -628,7 +628,8 @@ fn main() {
 ### Arrays
 
 An `Array<T, N>` holds exactly `N` elements of `T` in place, where
-`N` is a constant integer expression. It is a value: assigning or
+`N` is a constant integer expression, or a constant parameter
+([Constant parameters](#constant-parameters)). It is a value: assigning or
 passing one copies its elements. `Array<T, N>([a, b, c])` makes one
 from a list literal, `Array<T, _>([...])` takes `N` from the literal,
 and a list literal where an array is expected is an array. Arrays are
@@ -2471,6 +2472,7 @@ so what the code may do with its values.
 
 ```gloss-part
 fn name<T Constraint, U Constraint>(x: T) U { ... }
+fn name<N const int, B const bool>(xs: Array<T, N>) { ... }
 struct Name<T Constraint> { field: T }
 enum Name<T Constraint> { Variant(T) }
 type Name<T Constraint> = (T, T);
@@ -2647,6 +2649,100 @@ cannot infer T
 Each use of a generic function or type with different type arguments
 is a different function or type: `Stack<int>` and `Stack<string>`
 share nothing but their source.
+
+### Constant parameters
+
+A type parameter written `N const int` or `B const bool` stands for a
+constant, not a type. Its argument is a constant expression of that
+type, an `int` one not negative: `Vec<3>`, `Ring<string, size * 2>`,
+`describe<32, true>()`. As with types, each different constant makes
+a different type or function: `Vec<3>` and `Vec<4>` are not the same
+type, and a `Vec<4>` is not accepted where a `Vec<3>` is wanted.
+
+In the code it is a parameter of, the name is a value of its type. It
+is not a constant expression there (it may not be a `const`'s value,
+nor a `match` arm's pattern), but the compiler knows it in each
+instance, so a loop to `N` has a fixed count and an `if` on a `bool`
+parameter costs nothing. `Array<T, N>` may have an `int` parameter,
+and only the parameter itself, for its length; the parameter is then
+worked out from an array argument's length. An `impl` names the
+type's constant parameters as it does its others, `impl<T, N>`.
+
+```gloss
+import "fmt";
+
+struct Matrix<R const int, C const int> {
+	rows: Array<Array<f64, C>, R>,
+}
+
+impl<R, C> Matrix<R, C> {
+	fn transpose(self) Matrix<C, R> {
+		var out: Matrix<C, R>;
+		for r in R {
+			for c in C {
+				out.rows[c][r] = self.rows[r][c];
+			}
+		}
+		out
+	}
+}
+
+fn sum<N const int>(xs: Array<int, N>) int {
+	var total = 0;
+	for i in N {
+		total += xs[i];
+	}
+	total
+}
+
+fn name<Bits const int, Signed const bool>() string {
+	if Signed { `i${Bits}` } else { `u${Bits}` }
+}
+
+const size = 2;
+
+fn main() {
+	val m = Matrix<size, 3>(rows: [[1, 2, 3], [4, 5, 6]]);
+	fmt.println(m.transpose().rows);
+	fmt.println(sum(Array<int, 4>([1, 2, 3, 4])), sum<size>([5, 6]));
+	fmt.println(name<32, true>(), name<8, false>());
+}
+```
+
+```output
+[[1 4] [2 5] [3 6]]
+10 11
+i32 u8
+```
+
+```gloss-error
+struct Vec<N const int> {
+	at: Array<f64, N>,
+}
+
+fn dot<N const int>(a: Vec<N>, b: Vec<N>) f64 { 0.0 }
+
+fn main() {
+	_ = dot(Vec<3>(at: [1, 2, 3]), Vec<4>(at: [1, 2, 3, 4]));
+}
+```
+
+```output
+as Vec<3> value in argument to dot
+```
+
+```gloss-error
+fn buffer<N const int>() {
+	var extra: Array<u8, N + 1>;
+	_ = extra;
+}
+
+fn main() {}
+```
+
+```output
+array length N + 1 is not a constant integer
+```
 
 ## Errors and missing values
 

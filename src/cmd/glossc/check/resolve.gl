@@ -635,15 +635,30 @@ impl Checker {
 		// constraint.
 		var next = types.Type(types.AnyType);
 		var hasNext = false;
+		var nextConst: ?types.Type = None;
 		for var i = len(params) - 1; i >= 0; i-- {
 			if val Some(c) = params[i].constraint() {
 				next = self.typeOf(c, sc);
 				hasNext = true;
+				nextConst = None;
+				if params[i].isConst() {
+					// N const int: its argument is a constant, and N is
+					// one in the code.
+					if !types.identical(next, types.Int) && !types.identical(next, types.Bool) {
+						if next != types.Invalid {
+							self.error(c.syntax(), `a constant parameter is an int or a bool, not ${next.string()}`);
+						}
+						next = types.Int;
+					}
+					nextConst = Some(next);
+					next = types.AnyType;
+				}
 			} else if !hasNext {
 				continue;
 			}
 			if i < len(tps) {
 				tps[i].constraint = next;
+				tps[i].constOf = nextConst;
 			}
 		}
 		if val Some(n) = named {
@@ -926,15 +941,18 @@ impl Checker {
 				}
 			}
 		}
-		val args = n.args().map(a => self.typeOf(a, scope)).collect();
 		if len(path) == 0 {
+			for a in n.args() {
+				self.typeOf(a, scope);
+			}
 			self.error(n.syntax(), "missing type name");
 			return types.Invalid;
 		}
 		var obj: ?types.Object = None;
 		if len(path) == 1 {
 			val name = path[0].text();
-			if name == "map" && len(args) == 2 {
+			if name == "map" && len(n.args()) == 2 {
+				val args = n.args().map(a => self.typeOf(a, scope)).collect();
 				val texts = n.args().map(a => strings.trimSpace(a.syntax().text())).collect();
 				self.error(n.syntax(), `write Map<${texts[0]}, ${texts[1]}>, not map<${texts[0]}, ${texts[1]}>`);
 				return &types.MapType(key: args[0], elem: args[1]);
@@ -980,6 +998,34 @@ impl Checker {
 			}
 		}
 		val last = path[len(path) - 1];
+		// The arguments: types, and for a constant parameter (N const
+		// int) a constant.
+		var args: List<types.Type>;
+		var constParams: List<*types.TypeParam>;
+		if val Some(found) = obj {
+			if val tn, ok = found.(*types.TypeName); ok {
+				constParams = constParamsOf(tn.objType());
+			}
+		}
+		if len(constParams) > 0 {
+			val nodes = n.argNodes();
+			if len(nodes) > 0 && len(nodes) != len(constParams) {
+				self.error(n.syntax(), `${last.text()} takes ${len(constParams)} type ${if len(constParams) == 1 { "argument" } else { "arguments" }}, not ${len(nodes)}`);
+				return types.Invalid;
+			}
+			for i, c in nodes {
+				if i < len(constParams) && constParams[i].constOf.isSome() {
+					args.push(self.constArg(c, scope, constParams[i]));
+				} else if val Some(t) = ast.typeRef(c) {
+					args.push(self.typeOf(t, scope));
+				} else {
+					self.error(c, `${strings.trimSpace(c.text())} is not a type`);
+					args.push(types.Invalid);
+				}
+			}
+		} else {
+			args = n.args().map(a => self.typeOf(a, scope)).collect();
+		}
 		if val None = obj {
 			if len(path) == 1 && path[0].text() == "rawptr" && self.shrunk && !types.NilPointers {
 				self.errorTok(last, "rawptr needs import \"unsafe\" in its file");
@@ -1003,6 +1049,10 @@ impl Checker {
 				}
 			}
 			val t = tn.objType();
+			if val tp, isParam = t.(*types.TypeParam); isParam && tp.constOf.isSome() {
+				self.errorTok(last, `${last.text()} is a constant parameter, not a type`);
+				return types.Invalid;
+			}
 			if len(args) > 0 {
 				return types.instantiate(t, args);
 			}
@@ -1103,7 +1153,113 @@ impl Checker {
 			},
 			_ => {},
 		}
+		if val Some(tp) = self.constParamNamed(nodes[1], scope) {
+			if !types.identical(tp.constOf.unwrap(types.Int), types.Int) {
+				self.error(nodes[1], `array length ${tp.obj.name} is a bool: a length is an int`);
+			}
+			return &types.Array(len: 0, elem: elems[0], lenOf: Some(tp));
+		}
 		return &types.Array(len: self.arrayLen(nodes[1], scope), elem: elems[0]);
+	}
+
+	// constParamNamed returns the constant type parameter the node c
+	// names (the N of Array<T, N>, where N const int), if it names one.
+	fn constParamNamed(&self, c: cst.Node, scope: *types.Scope) ?*types.TypeParam {
+		val text = strings.trimSpace(c.text());
+		if text == "" || !isIdentifier(text) {
+			return None;
+		}
+		if val Some((_, o)) = scope.lookupParent(text) {
+			if val tn, ok = o.(*types.TypeName); ok {
+				if val tp, isParam = tn.objType().(*types.TypeParam); isParam && tp.constOf.isSome() {
+					if val Some(ast.TypeRef.Name(nt)) = ast.typeRef(c) {
+						if val path = nt.path(); len(path) == 1 {
+							self.recordUse(path[0], tn);
+						}
+					}
+					return Some(tp);
+				}
+			}
+		}
+		return None;
+	}
+
+	// constArg resolves the argument c of the constant parameter p: a
+	// constant expression of p's type, or a constant parameter of the
+	// code c is in (the N of Vec<N> in fn dot<N const int>).
+	fn constArg(&self, c: cst.Node, scope: *types.Scope, p: *types.TypeParam) types.Type {
+		val want = p.constOf.unwrap(types.Int);
+		if val Some(tp) = self.constParamNamed(c, scope) {
+			if !types.identical(tp.constOf.unwrap(types.Int), want) {
+				self.error(c, `${tp.obj.name} is ${tp.constOf.unwrap(types.Int).string()}, and ${p.obj.name} is ${want.string()}`);
+				return types.Invalid;
+			}
+			return tp;
+		}
+		val text = strings.trimSpace(c.text());
+		if types.identical(want, types.Bool) {
+			match text {
+				"true" => return &types.ConstArg(value: 1, typ: types.Bool),
+				"false" => return &types.ConstArg(value: 0, typ: types.Bool),
+				_ => {},
+			}
+			if val Some(v) = self.constValueOf(c, scope) {
+				if v.kind() == constant.Bool {
+					return &types.ConstArg(value: if constant.boolVal(v) { 1 } else { 0 }, typ: types.Bool);
+				}
+			}
+			self.error(c, `${text} is not a constant bool, which ${p.obj.name} is`);
+			return types.Invalid;
+		}
+		if val Some(v) = self.constValueOf(c, scope) {
+			if val (n, true) = constant.int64Val(constant.toInt(v)) {
+				if n < 0 {
+					self.error(c, `${text} is negative: a constant int parameter is 0 or more`);
+					return types.Invalid;
+				}
+				return &types.ConstArg(value: n, typ: types.Int);
+			}
+		}
+		self.error(c, `${text} is not a constant int, which ${p.obj.name} is`);
+		return types.Invalid;
+	}
+
+	// constValueOf returns the value of the constant the node c is: an
+	// expression, or the name of a constant (which parses as a type).
+	fn constValueOf(&self, c: cst.Node, scope: *types.Scope) ?constant.Value {
+		if val Some(e) = ast.expr(c) {
+			val saved = self.scope;
+			self.scope = scope;
+			val x = self.valueExpr(e, None);
+			self.scope = saved;
+			return x.val;
+		}
+		if val Some(ast.TypeRef.Name(nt)) = ast.typeRef(c) {
+			val path = nt.path();
+			if len(nt.argNodes()) == 0 && len(path) > 0 && len(path) <= 2 {
+				var obj: ?types.Object = None;
+				if val Some((_, o)) = scope.lookupParent(path[0].text()) {
+					obj = Some(o);
+					if len(path) == 2 {
+						obj = None;
+						if val pn, ok = o.(*types.PkgName); ok {
+							pn.used = true;
+							self.recordUse(path[0], pn);
+							obj = pn.imported.scope.lookup(path[1].text());
+						}
+					}
+				}
+				if val Some(o) = obj {
+					if val k, ok = o.(*types.Const); ok {
+						self.resolvePackageConst(k);
+						self.uses[k] = true;
+						self.recordUse(path[len(path) - 1], k);
+						return Some(k.value);
+					}
+				}
+			}
+		}
+		return None;
 	}
 
 	// arrayLen returns the length N of Array<T, N>: a constant integer, or
@@ -1454,4 +1610,29 @@ impl Checker {
 		// variant) is a value.
 		return !["true", "false", "nil", "iota", "_"].contains(text);
 	}
+}
+
+// constParamsOf returns the type parameters of the generic type t if one
+// of them is a constant's, and nil otherwise.
+fn constParamsOf(t: types.Type) List<*types.TypeParam> {
+	var tps: List<*types.TypeParam>;
+	match typeof(t) {
+		*types.Named => tps = t.tparams,
+		*types.Alias => tps = t.tparams,
+		_ => {},
+	}
+	if tps.any(tp => tp.constOf.isSome()) {
+		return tps;
+	}
+	return nil;
+}
+
+// isIdentifier reports whether s is one name.
+fn isIdentifier(s: string) bool {
+	for i, r in s {
+		if !(r == '_' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || i > 0 && r >= '0' && r <= '9') {
+			return false;
+		}
+	}
+	return s != "";
 }
