@@ -1,0 +1,251 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package check;
+
+import "../ast";
+import "../cst";
+import "../types";
+import "cmp";
+import "slices";
+import "internal/strings";
+
+// A package's variables and computed constants are set in the order
+// their values need: one after those its value refers to, directly or
+// through the package's functions it calls. A variable whose value
+// needs the variable itself has no such order. It would be read before
+// it is set, as its zero value, so it is an error (as it is in Go).
+
+// An InitVar is a package variable with a value.
+struct InitVar {
+	v: *types.Var,
+	file: int,
+	node: cst.Node, // the value
+	name: cst.SyntaxToken,
+}
+
+// A UseAt is a name's position and the object it denotes.
+struct UseAt {
+	start: u32,
+	end: u32,
+	obj: types.Object,
+}
+
+// An InitGraph is what the variables' values refer to.
+struct InitGraph {
+	c: *Checker,
+	uses: List<List<UseAt>>, // by file, in order
+	bodies: Map<*types.Func, (cst.Node, int)>,
+}
+
+impl Checker {
+	// initCycles reports the package variables whose values need
+	// themselves.
+	fn initCycles(&self) {
+		if translatedPkg(self.pkg.path) {
+			return;
+		}
+		var inits: List<InitVar>;
+		for i, f in self.files {
+			for d in f.root.decls() {
+				val vd = match d {
+					Var(vd) => vd,
+					Const(vd) => vd,
+					_ => continue,
+				};
+				val values = vd.values();
+				val names = vd.names();
+				if len(values) == 0 {
+					continue;
+				}
+				for j, tok in names {
+					if val Some(o) = self.pkg.scope.lookup(tok.text()) {
+						if val v, ok = o.(*types.Var); ok {
+							val node = if len(values) == len(names) { values[j].syntax() } else { vd.syntax() };
+							inits.push(InitVar(v: v, file: i, node: node, name: tok));
+						}
+					}
+				}
+			}
+		}
+		if len(inits) == 0 {
+			return;
+		}
+		val g = &InitGraph(c: self, uses: [], bodies: {});
+		g.index();
+		var initOf: Map<*types.Var, int> = {};
+		for i, in in inits {
+			initOf[in.v] = i;
+		}
+		var deps: List<List<int>>;
+		for in in inits {
+			var seen: Map<types.Object, bool> = {};
+			var ds: List<int>;
+			g.refs(in.file, in.node, seen, o => {
+				if val v, ok = o.(*types.Var); ok {
+					if val Some(j) = initOf.get(v) {
+						ds.push(j);
+					}
+				}
+			});
+			deps.push(ds);
+		}
+		// Depth first: a variable met again while its own values are
+		// being followed is in a cycle.
+		var state: List<int> = make(List<int>, len(inits)); // 1 on the path, 2 done
+		var path: List<int>;
+		var reported: Map<int, bool> = {};
+		var visit: fn(int);
+		visit = i => {
+			if state[i] == 2 {
+				return;
+			}
+			if state[i] == 1 {
+				var at = 0;
+				for k, p in path {
+					if p == i {
+						at = k;
+					}
+				}
+				val cycle = path[at:];
+				if cycle.any(k => reported[k]) {
+					return;
+				}
+				for k in cycle {
+					reported[k] = true;
+				}
+				val first = inits[cycle[0]];
+				var msg = "";
+				if len(cycle) == 1 {
+					msg = `initialization cycle: the value of ${first.v.name} uses ${first.v.name} itself, which is not set until it has its value`;
+					if !first.v.fixed {
+						msg += ": give it that value in fn init()";
+					}
+				} else {
+					var names: List<string>;
+					for k in cycle[1:] {
+						names.push(inits[k].v.name);
+					}
+					msg = `initialization cycle: ${first.v.name} needs ${strings.join(names, ", which needs ")}, which needs ${first.v.name}`;
+				}
+				val saved = self.file;
+				self.file = Some(self.files[first.file]);
+				self.errorTok(first.name, msg);
+				self.file = saved;
+				return;
+			}
+			state[i] = 1;
+			path.push(i);
+			for j in deps[i] {
+				visit(j);
+			}
+			path = path[:len(path) - 1];
+			state[i] = 2;
+		};
+		for i, _ in inits {
+			visit(i);
+		}
+	}
+}
+
+impl InitGraph {
+	// index sorts each file's uses by position and finds the bodies of
+	// the package's functions and methods.
+	fn index(&self) {
+		val c = self.c;
+		for _ in c.files {
+			self.uses.push([]);
+		}
+		for kv in c.info.uses.entries() {
+			val k, o = kv;
+			if k.file >= 0 && k.file < len(self.uses) {
+				self.uses[k.file].push(UseAt(start: k.start, end: k.end, obj: o));
+			}
+		}
+		for i, _ in self.uses {
+			slices.sortUnstableBy(self.uses[i], (a, b) => cmp.compare(a.start, b.start));
+		}
+		for i, f in c.files {
+			for d in f.root.decls() {
+				match d {
+					Fn(fd) => {
+						if val Some(name) = fd.name() {
+							if val Some(o) = c.info.defs.get(tokenKey(i, name)) {
+								if val fn_, ok = o.(*types.Func); ok {
+									self.body(fn_, fd, i);
+								}
+							}
+						}
+					},
+					Struct(sd) => self.methods(sd.name(), sd.methods(), i),
+					Enum(ed) => self.methods(ed.name(), ed.methods(), i),
+					Type(td) => self.methods(td.name(), td.methods(), i),
+					Extend(ed) => if val Some(ast.TypeRef.Name(nt)) = ed.typ() {
+						val path = nt.path();
+						if len(path) == 1 {
+							self.methods(Some(path[0]), ed.methods(), i);
+						}
+					},
+					_ => {},
+				}
+			}
+		}
+		// Static functions, extension methods and interfaces' defaults.
+		for fn_, df in c.info.defaultBodies {
+			val fd, file = df;
+			self.body(fn_, fd, file);
+		}
+	}
+
+	fn methods(&self, name: ?cst.SyntaxToken, ms: List<ast.FnDecl>, file: int) {
+		if val Some(n) = name {
+			if val Some(o) = self.c.pkg.scope.lookup(n.text()) {
+				if val named, ok = o.objType().(*types.Named); ok {
+					for m in ms {
+						if val Some(mn) = m.name() {
+							if val Some(f) = named.method(mn.text()) {
+								self.body(f, m, file);
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	fn body(&self, f: *types.Func, fd: ast.FnDecl, file: int) {
+		if val Some(b) = fd.body() {
+			self.bodies[f] = (b.syntax(), file);
+		}
+	}
+
+	// refs calls f with the objects the names within n refer to, and
+	// those the bodies of the package's functions among them refer to.
+	fn refs(&self, file: int, n: cst.Node, seen: Map<types.Object, bool>, f: fn(types.Object)) {
+		val us = self.uses[file];
+		var lo = 0;
+		var hi = len(us);
+		for lo < hi {
+			val mid = (lo + hi) / 2;
+			if us[mid].start < n.start() {
+				lo = mid + 1;
+			} else {
+				hi = mid;
+			}
+		}
+		for var i = lo; i < len(us) && us[i].start < n.end(); i++ {
+			val o = us[i].obj;
+			if us[i].end > n.end() || seen[o] {
+				continue;
+			}
+			seen[o] = true;
+			f(o);
+			if val fn_, ok = o.(*types.Func); ok {
+				if val Some((body, bfile)) = self.bodies.get(fn_) {
+					self.refs(bfile, body, seen, f);
+				}
+			}
+		}
+	}
+}

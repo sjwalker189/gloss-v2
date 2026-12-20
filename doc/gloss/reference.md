@@ -255,6 +255,37 @@ variables of every package it uses, each package after the ones it
 imports, and then calls `main`; when `main` returns, the program ends
 with status 0.
 
+A package may declare functions named `init`, any number of them,
+with no parameters and no result. They run once, in the order they
+are written, after the package's variables are set and before the
+packages that import it start. `init` is not a name: nothing can
+call it.
+
+```gloss
+import "fmt";
+
+var ready = note("variables");
+
+fn note(s: string) bool {
+	fmt.println(s);
+	true
+}
+
+fn init() {
+	fmt.println("init", ready);
+}
+
+fn main() {
+	fmt.println("main");
+}
+```
+
+```output
+variables
+init true
+main
+```
+
 ### Imports
 
 An import names a package by its path: a standard package by its name
@@ -1110,7 +1141,13 @@ may give an array its length.
 
 At package level a variable is declared with `var`, optionally `pub`.
 Package-level variables are set before `main` runs, each after the
-ones its value uses, whatever order they are written in.
+ones its value uses, whatever order they are written in. A value
+uses a variable if it names it, or names a function of the package
+that does, whether or not the function is called then. A variable
+whose value uses the variable itself, or two that use each other,
+have no such order and are an error; a function `init`, which runs
+after the package's variables are set, can give such a variable its
+value.
 
 ```gloss
 import "fmt";
@@ -1137,6 +1174,20 @@ fn main() {
 
 ```output
 {10 2} 42 8 2 3
+```
+
+```gloss-error
+var limit = clamp(10);
+
+fn clamp(n: int) int {
+	if n > limit { limit } else { n }
+}
+
+fn main() {}
+```
+
+```output
+initialization cycle: the value of limit uses limit itself
 ```
 
 ```gloss-error
