@@ -1,7 +1,7 @@
 # Gloss 1 and the future of Gloss programs
 
-**Draft.** The five questions at the end are open; the rest follows
-decisions already made (4 December 2026) and `doc/gloss/releases.md`.
+It follows the decisions of 4 and 20 December 2026 and
+`doc/gloss/releases.md`.
 
 ## The promise
 
@@ -46,9 +46,11 @@ meaning before Gloss 2, and there is no plan for a Gloss 2.
 - **Security.** A flaw that cannot be fixed compatibly will be fixed
   anyway. The release notes will say what changed.
 - **Text meant for people.** Compiler error messages, the wording of
-  errors a library returns, `debug` and `inspect` output, the format of
-  `gloss test`'s output, and what `gloss fmt` makes of a given file. Match
-  on an error's type or variant, not its text.
+  errors a library returns, `debug` and `inspect` output, everything
+  the `gloss` command prints (`gloss list`, `gloss env` and
+  `gloss test` included), and what `gloss fmt` makes of a given file.
+  Match on an error's type or variant, not its text; a script goes by
+  a command's exit status.
 - **The toolchain's insides.** `glossc`, `glossasm`, `glosslink` and
   `glosstool`, their flags, object files, the build cache, and debug
   information beyond what debuggers need.
@@ -59,45 +61,32 @@ New packages; new `pub` functions, types, constants and methods in
 existing packages; new optional parameters with defaults; new language
 features whose syntax was an error before; new commands and flags.
 
-Three kinds of addition can break a program that was correct, and the
-promise needs a rule for each (see the open questions):
+Three kinds of addition could break a program that was correct, and
+each has a rule:
 
-- a method added to a type a program has extended with a method of
-  that name;
-- a variant added to a `pub` enum a program matches exhaustively;
-- a field added to a `pub` struct a program builds by position.
+- **A method added to a type a program has extended.** An extension
+  method with the name of a method the type has itself is a compile
+  error. So a program that had extended a std type with a name std
+  later takes stops compiling, and the fix is to rename its method; it
+  never goes on compiling with a different meaning. This is the one
+  addition the promise lets break a program.
+- **A variant added to a `pub` enum.** Only an enum marked `@open`
+  gains variants. A match on one in another package needs a `_` arm,
+  so it compiles before and after. Every other `pub` enum in
+  `gloss/std` keeps exactly its variants.
+- **A field added to a `pub` struct.** Only a struct marked `@open`
+  gains fields, each with a default value. Another package constructs
+  one with its fields named, never by position. Every other `pub`
+  struct in `gloss/std` keeps exactly its `pub` fields.
 
 ## Deprecation
 
-A name that has a better replacement is marked deprecated in its doc
-comment, with what to use instead, and keeps working for all of
-Gloss 1. (There is no way yet for the tools to show this: question 5.)
+A name that has a better replacement is marked
+`@deprecated("use x")`, and keeps working for all of Gloss 1. The
+compiler warns of its uses in other packages, without failing, and
+the language server marks them for an editor to strike out.
 
 ## Bootstrapping
 
 Each release builds with the release before it. A release may use
 language features only after a release that has them.
-
-## Open questions
-
-1. **Extension methods against later additions.** Today a type's own
-   method silently wins over a program's extension method of the same
-   name: `impl List<int> { fn first(self) ... }` compiles and is never
-   called. So adding a method to a std type could change what a program
-   does without an error. Options: make a clashing extension a compile
-   error (a std addition then breaks loudly, and the fix is a rename);
-   or let the program's extension win inside its own package (nothing
-   breaks, but two meanings of one name).
-2. **Enums in `gloss/std`.** 60 are `pub`. Either the promise says no
-   variant is ever added to one, or enums that may grow are marked so
-   and a match on one needs a `_` arm.
-3. **Struct construction.** Either `pub` structs in std never gain
-   fields, or the ones that may are built only by field name or by a
-   constructor function.
-4. **The `gloss` command's output.** Whether the text of `gloss list`
-   and `gloss env` is promised (scripts parse them) or only their exit
-   status.
-5. **Marking deprecation.** Nothing in the language or the tools knows
-   a name is deprecated. Either a doc comment convention is enough for
-   1.0, or an attribute (`@deprecated("use x")`) that the language
-   server shows is added before the freeze.

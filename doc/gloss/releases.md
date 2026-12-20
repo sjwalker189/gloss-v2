@@ -16,7 +16,7 @@ gloss version gloss0.2-devel darwin/arm64 (bootstrap-20261203-0bab2730a8)
 - A release says `gloss<major>.<minor>.<patch>`: `gloss1.0.0`.
 - Versions follow semantic versioning from 1.0 on: a patch release only
   fixes bugs, a minor release adds and doesn't break, and nothing breaks
-  within a major version (doc/gloss/compatibility.md, a draft, says
+  within a major version (doc/gloss/compatibility.md says
   what "break" covers).
 
 A distribution carries a `RELEASE` file (the release's tag and commit),

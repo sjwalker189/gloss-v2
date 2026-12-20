@@ -2924,8 +2924,71 @@ An attribute is `@name` or `@name(arguments)` before a declaration:
 |---|---|---|
 | `@default` | a variant | the variant `Enum()` makes |
 | `@default(value)` | a type declaration | the value `Type()` makes |
+| `@open` | a `pub` struct or enum | it may gain fields or variants in a later version |
+| `@deprecated("use x")` | a function, method, type, constant or variable | it works, and its uses in other packages are warned of |
 | `@noinline` | a function | calls to it are never inlined |
 | `@linkname("pkg.name")` | a function or variable, in a file that imports `unsafe` | it is the other package's symbol |
+
+A package that others import marks with `@open` the structs and enums
+it means to add to. Another package's match on an `@open` enum needs
+a `_` arm, and it constructs an `@open` struct with its fields named,
+so neither stops compiling when the variant or the field arrives. The
+package that declares the type is held to neither.
+
+```gloss-error
+// file: main.gl
+import "fmt";
+import "./events";
+
+fn main() {
+	val e = events.Event.Opened;
+	val what = match e {
+		Opened => "opened",
+		Closed => "closed",
+	};
+	fmt.println(what, events.Options("log", 3));
+}
+// file: events/events.gl
+@open
+pub enum Event {
+	Opened,
+	Closed,
+}
+
+@open
+pub struct Options {
+	pub name: string,
+	pub retries: int = 0,
+}
+```
+
+```output
+match on events.Event needs a _ arm: events.Event is @open, and may gain variants
+events.Options is @open, and may gain fields: name the ones given, events.Options(name: ...)
+```
+
+`@deprecated` says what to use instead. The name goes on working; the
+compiler warns of each use of it in another package, without failing,
+and an editor strikes it out.
+
+```gloss
+// file: main.gl
+import "fmt";
+import "./old";
+
+fn main() {
+	fmt.println(old.size("abc"), old.length("abc"));
+}
+// file: old/old.gl
+@deprecated("use length")
+pub fn size(s: string) int { length(s) }
+
+pub fn length(s: string) int { len(s) }
+```
+
+```output
+3 3
+```
 
 The runtime has further attributes for its own functions. A struct
 field may be followed by a backquoted string of `key:"value"` tags,
