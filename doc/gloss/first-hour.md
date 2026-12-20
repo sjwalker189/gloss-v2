@@ -197,7 +197,7 @@ ok  	./count	0.319s
 ## Using other projects
 
 `gloss new acme/hello` makes a project: a directory with a `gloss.toml`
-naming it, and a program with a test. A project lists the other
+naming it, a library in `lib/` with a test, and a program in `bin/`. A project lists the other
 projects it uses, from git or from a directory, and imports their
 packages by name:
 

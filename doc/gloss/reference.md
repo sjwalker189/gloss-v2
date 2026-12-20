@@ -303,7 +303,7 @@ An import names a package by its path: a standard package by its name
 (`"fmt"`, `"gloss/ui/html"`), a package of the same program by its
 path from the importing file's directory (`"./count"`, `"../util"`),
 and a package of another project by that project's name and its
-directory below it (`"acme/ui"`, `"acme/ui/forms"`). The importing
+directory below that project's `lib/` (`"acme/ui"`, `"acme/ui/forms"`). The importing
 package's project must list that project in the `[dependencies]` of its
 `gloss.toml` ([packages.md](packages.md)).
 Imports come before a file's other declarations, and bind names in

@@ -15,10 +15,15 @@ gloss new -lib acme/ui      # a library for other projects, in ./ui
 ```
 hello/
 	gloss.toml
-	main.gl
-	main_test.gl
+	lib/
+		hello.gl         the library: package acme/hello
+		hello_test.gl
+	bin/
+		main.gl          the program hello, which imports "acme/hello"
 	.gitignore
 ```
+
+`gloss new -lib` writes the same without `bin/`.
 
 ```toml
 [package]
@@ -40,21 +45,33 @@ package's path (`fmt`, `gloss`, `text`, ...), so `import "acme/ui"`
 never means a standard package. Use your organisation's name or your
 own as the owner.
 
-The packages of a project are the directories below its `gloss.toml`.
-Each is named by the project's name and its directory below the
-`gloss.toml`. The package in the `gloss.toml`'s own directory has the
-project's name. A project `acme/ui` with these files
+## Layout
 
-```
-ui/
-	gloss.toml
-	ui.gl
-	forms/
-		field.gl
-```
+A project keeps its library in `lib/` and its programs in `bin/`:
 
-has the packages `acme/ui`, named `ui` in code, and `acme/ui/forms`,
-named `forms`.
+- **`lib/`** is what other projects can import. `lib/` itself is the
+  package with the project's name, and each directory below it is a
+  package named by its path: in a project `acme/ui`, `lib/` is `acme/ui`
+  (named `ui` in code) and `lib/forms/` is `acme/ui/forms` (named
+  `forms`).
+- **`bin/`** holds the programs. `bin/` itself is the program named as
+  the project (`ui`), and each directory below it is a program named as
+  the directory (`bin/migrate/` is `migrate`). Nothing imports them.
+- Any other directory, such as `examples/` or `tools/`, holds packages of
+  the project that nothing imports by name.
+
+Every package of the project can import `lib/` by name or by relative
+path (`import "acme/ui"` from `bin/main.gl` is the same package as
+`import "../lib"`). A package of `lib/` imports only `lib/`'s packages,
+so the library never depends on the programs.
+
+In the project's directory, with no packages named:
+
+| Command | Means |
+|---|---|
+| `gloss run` | the program in `bin/`, if there is one; otherwise name it: `gloss run ./bin/migrate` |
+| `gloss build`, `gloss install` | every program in `bin/`. `build` writes them to the project's directory |
+| `gloss test`, `gloss list` | every package of the project (`./...`) |
 
 ## Dependencies
 
@@ -91,9 +108,29 @@ fn main() {
 - A project can import only the packages in its own `[dependencies]`,
   not the ones those packages use. Each package can do the same, and
   never sees the packages of the program that uses it.
-- `internal` works as for the standard library: `acme/ui/internal/x`
-  can be imported only by the packages of `acme/ui`.
+- Only `lib/` can be imported, less the packages the project lists as
+  private (see below).
 - What isn't `pub` stays private to its package.
+
+## Private packages
+
+A library lists the packages of `lib/` that only its own packages may
+import:
+
+```toml
+[package]
+name = "acme/ui"
+private = ["render", "codec/tables"]
+```
+
+`"render"` is `lib/render`, and the packages below it are private too.
+Any package of `acme/ui` can import `acme/ui/render`, but another
+project's `import "acme/ui/render"` is an error. Each entry must be a
+directory of `lib/`.
+
+This takes the place of Go's `internal` directories: in a project,
+`internal` is a name like any other. (The standard library's own
+`gloss/std/internal` packages are still closed to programs.)
 
 ## Versions
 
