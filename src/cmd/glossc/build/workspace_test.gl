@@ -1,0 +1,469 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package build;
+
+import "fs";
+import "os";
+import "process";
+import "internal/strings";
+import "testing";
+
+// pkg writes the gloss.toml of the project owner/name in dir, with the
+// lines of extra after its [package].
+fn pkg(t: *testing.T, dir: string, name: string, extra: string = "") {
+	put(t, fs.join(dir, manifestFile), "[package]\nname = \"" + name + "\"\n" + extra);
+}
+
+// workspaceIn loads the workspace in root, or fails the test.
+fn workspaceIn(t: *testing.T, root: string) *Workspace {
+	match loadWorkspace(root) {
+		Ok(ws) => return ws,
+		Err(e) => {
+			t.fatal(e);
+			return &Workspace(dir: root, info: WorkspaceInfo(members: None, exclude: None, defaultMembers: None, package: None, dependencies: None), members: [], defaults: []);
+		},
+	}
+}
+
+fn names(ps: List<*Project>) string {
+	return strings.join(ps.map(p => p.name).collect().slice(), " ");
+}
+
+// wantErr checks that r failed, saying each of wants.
+fn wantErr<T any>(t: *testing.T, what: string, r: Result<T, string>, wants: ...string) {
+	match r {
+		Ok(_) => t.error(`${what}: no error`),
+		Err(e) => for w in wants {
+			if !strings.contains(e, w) {
+				t.error(`${what}: error ${e}, want one saying ${w}`);
+			}
+		},
+	}
+}
+
+// testWorkspaceMembers checks which projects are a workspace's members:
+// those members names, a * for the directories that are projects, less
+// exclude, and the projects below the root that a member uses by path.
+pub fn testWorkspaceMembers(t: *testing.T) {
+	val dir = fs.clean(t.tempDir());
+	put(t, fs.join(dir, manifestFile), "[workspace]\nmembers = [\"std\", \"tools/*\", \"x-*/lib*\"]\nexclude = [\"tools/old\"]\n");
+	pkg(t, fs.join(dir, "std"), "acme/std");
+	pkg(t, fs.join(dir, "tools/gen"), "acme/gen", "[dependencies]\n\"acme/std\" = { path = \"../../std\" }\n\"acme/vendored\" = { path = \"../../vendor/v\" }\n\"acme/far\" = { path = \"../../../far\" }\n");
+	pkg(t, fs.join(dir, "tools/fmt"), "acme/fmt");
+	pkg(t, fs.join(dir, "tools/old"), "acme/old");
+	pkg(t, fs.join(dir, "x-one/libfoo"), "acme/foo");
+	pkg(t, fs.join(dir, "vendor/v"), "acme/vendored");
+	pkg(t, fs.join(dir, "other"), "acme/other");
+	pkg(t, fs.join(fs.dir(dir), "far"), "acme/far");
+	put(t, fs.join(dir, "tools/notes/readme.txt"), "not a project\n");
+	put(t, fs.join(dir, "tools/.hidden/gloss.toml"), "[package]\nname = \"acme/hidden\"\n");
+	val ws = workspaceIn(t, dir);
+	if names(ws.members) != "acme/std acme/fmt acme/gen acme/vendored acme/foo" {
+		t.error(`members: ${names(ws.members)}`);
+	}
+	if names(ws.defaults) != names(ws.members) {
+		t.error(`a root without [package] means ${names(ws.defaults)}, want every member`);
+	}
+	// A root that is a project is a member, the first, and what a command
+	// in it means; default-members says otherwise.
+	put(t, fs.join(dir, manifestFile), "[package]\nname = \"acme/root\"\n[workspace]\nmembers = [\"std\"]\n");
+	val both = workspaceIn(t, dir);
+	if names(both.members) != "acme/root acme/std" || names(both.defaults) != "acme/root" {
+		t.error(`root with [package]: members ${names(both.members)}, defaults ${names(both.defaults)}`);
+	}
+	put(t, fs.join(dir, manifestFile), "[workspace]\nmembers = [\"std\", \"tools/*\"]\ndefault-members = [\"tools/gen\"]\n");
+	if names(workspaceIn(t, dir).defaults) != "acme/gen" {
+		t.error(`default-members: ${names(workspaceIn(t, dir).defaults)}`);
+	}
+	for tc in List<(string, string)>([
+		("[workspace]\nmembers = [\"nope\"]\n", "there is no"),
+		("[workspace]\nmembers = [\"std\"]\nexclude = [\"std\"]\n", "take it out of one"),
+		("[workspace]\nmembers = [\".\"]\n", "no [package]"),
+		("[workspace]\nmembers = [\"std\"]\ndefault-members = [\"other\"]\n", "is not a member"),
+		("[workspace]\nmembers = [\"std\", \"other\"]\n", "two members are named"),
+	]) {
+		val text, want = tc;
+		put(t, fs.join(dir, manifestFile), text);
+		pkg(t, fs.join(dir, "other"), if strings.contains(want, "two") { "acme/std" } else { "acme/other" });
+		wantErr(t, text, loadWorkspace(dir), want, manifestFile);
+	}
+	// A member can't be a workspace itself.
+	put(t, fs.join(dir, manifestFile), "[workspace]\nmembers = [\"std\"]\n");
+	pkg(t, fs.join(dir, "std"), "acme/std", "[workspace]\n");
+	wantErr(t, "a member with [workspace]", loadWorkspace(dir), "can't have a [workspace] itself", "exclude");
+}
+
+// testWorkspaceManifest checks what a gloss.toml may say of workspaces.
+pub fn testWorkspaceManifest(t: *testing.T) {
+	val dir = fs.clean(t.tempDir());
+	for tc in List<(string, string)>([
+		("[workspace]\nmembers = []\nnope = 1\n", "workspace.nope"),
+		("[workspace]\nmembers = [\"a/**\"]\n", "no **"),
+		("[workspace]\nmembers = [\"/abs\"]\n", "path from this file"),
+		("[workspace]\nexclude = [\"tools/*\"]\n", "without *"),
+		("[workspace]\n[dependencies]\n\"acme/ui\" = { path = \"ui\" }\n", "[workspace.dependencies]"),
+		("[workspace]\n[workspace.package]\nname = \"acme/x\"\n", "workspace.package.name"),
+		("[workspace]\n[workspace.dependencies]\n\"acme/ui\" = { workspace = true }\n", "is for a member"),
+		("[workspace]\n[workspace.dependencies]\n\"acme/ui\" = { tag = \"v1\" }\n", "git = "),
+		("[package]\nname = \"acme/app\"\nworkspace = \"..\"\n[workspace]\n", "take one out"),
+		("[package]\nname = \"acme/app\"\nversion = { workspace = false }\n", "version.workspace = true"),
+		("[package]\nname = \"acme/app\"\nversion = 2\n", "version.workspace = true"),
+		("[package]\nname = \"acme/app\"\nname.workspace = true\n", "name"),
+		("[package]\nname = \"acme/app\"\n[dependencies]\n\"acme/ui\" = { workspace = true, path = \"../ui\" }\n", "give nothing else"),
+		("[package]\nname = \"acme/app\"\n[dependencies]\n\"acme/ui\" = { workspace = false }\n", "leave it out"),
+		("[dependencies]\n", "no [package]"),
+	]) {
+		val text, want = tc;
+		put(t, fs.join(dir, manifestFile), text);
+		wantErr(t, text, readManifest(dir), want, manifestFile);
+	}
+	put(t, fs.join(dir, manifestFile), "[workspace]\nmembers = [\"a\"]\n");
+	match readManifest(dir) {
+		Ok(m) => if !m.isVirtual || m.workspace.isNone() {
+			t.error("a gloss.toml with only [workspace] is not read as a workspace's root");
+		},
+		Err(e) => t.error(e),
+	}
+}
+
+// testWorkspaceInherit checks what a member takes from the workspace:
+// the keys of [workspace.package], and its dependencies' sources.
+pub fn testWorkspaceInherit(t: *testing.T) {
+	val dir = fs.clean(t.tempDir());
+	val root = "[workspace]\nmembers = [\"app\", \"std\"]\n[workspace.package]\nversion = \"1.2.0\"\nlicense = \"MIT\"\n[workspace.dependencies]\n\"acme/shared\" = { path = \"vendor/shared\" }\n";
+	put(t, fs.join(dir, manifestFile), root);
+	pkg(t, fs.join(dir, "std"), "acme/std", "version = \"0.3.0\"\n");
+	pkg(t, fs.join(dir, "vendor/shared"), "acme/shared");
+	pkg(t, fs.join(dir, "app"), "acme/app", "version.workspace = true\nlicense = { workspace = true }\n[dependencies]\n\"acme/shared\" = { workspace = true }\n\"acme/std\" = { workspace = true }\n");
+	val ws = workspaceIn(t, dir);
+	val app = ws.member(fs.join(dir, "app")).expect("app");
+	val std = ws.member(fs.join(dir, "std")).expect("std");
+	if app.manifest.package.version != Some("1.2.0") || app.manifest.package.license != Some("MIT") || std.manifest.package.version != Some("0.3.0") {
+		t.error(`app ${app.manifest.package.version} ${app.manifest.package.license}, std ${std.manifest.package.version}`);
+	}
+	// [workspace.dependencies] first (its path is from the root), then
+	// the member of that name.
+	val deps = app.manifest.dependencies.unwrap({});
+	if deps.get("acme/shared").map(s => s.path.unwrap("")) != Some(fs.join(dir, "vendor/shared")) || deps.get("acme/std").map(s => s.path.unwrap("")) != Some(fs.join(dir, "std")) {
+		t.error(`app's dependencies: ${deps}`);
+	}
+	match resolveAll(ws.members, ws.dir, true, Fetch.Never) {
+		Ok(_) => if app.deps.get("acme/std") != Some(fs.join(dir, "std")) || app.deps.get("acme/shared") != Some(fs.join(dir, "vendor/shared")) || len(std.deps) != 0 {
+			t.error(`app sees ${app.deps}, std sees ${std.deps}`);
+		},
+		Err(e) => t.error(e),
+	}
+	pkg(t, fs.join(dir, "app"), "acme/app", "description.workspace = true\n");
+	wantErr(t, "description from a workspace without one", loadWorkspace(dir), "description.workspace = true", "[workspace.package]", "app/gloss.toml");
+	pkg(t, fs.join(dir, "app"), "acme/app", "[dependencies]\n\"acme/nope\" = { workspace = true }\n");
+	wantErr(t, "a dependency the workspace doesn't have", loadWorkspace(dir), "acme/nope", "[workspace.dependencies]", "no member of that name");
+	// Outside a workspace there is nothing to take.
+	val lone = fs.clean(t.tempDir());
+	pkg(t, lone, "acme/lone", "version.workspace = true\n");
+	wantErr(t, "version.workspace in no workspace", projectWorkspace(lone, project(t, lone).manifest, loadWorkspace), "version.workspace = true", "in none");
+	pkg(t, lone, "acme/lone", "[dependencies]\n\"acme/x\" = { workspace = true }\n");
+	wantErr(t, "workspace = true in no workspace", resolve(project(t, lone), Fetch.Never), "acme/x", "in none");
+}
+
+// testWorkspaceFind checks how a project finds its workspace, and that
+// one below a root that isn't a member is told what to write.
+pub fn testWorkspaceFind(t: *testing.T) {
+	val dir = fs.clean(t.tempDir());
+	val root = fs.join(dir, "ws");
+	put(t, fs.join(root, manifestFile), "[workspace]\nmembers = [\"a\", \"../out\"]\nexclude = [\"scratch\"]\n");
+	pkg(t, fs.join(root, "a"), "acme/a");
+	pkg(t, fs.join(root, "stray/deep"), "acme/stray");
+	pkg(t, fs.join(root, "scratch/x"), "acme/x");
+	pkg(t, fs.join(dir, "out"), "acme/out", "workspace = \"../ws\"\n");
+	pkg(t, fs.join(dir, "alone"), "acme/alone");
+	val find = (d: string) => projectWorkspace(d, project(t, d).manifest, loadWorkspace);
+	for d in [fs.join(root, "a"), fs.join(dir, "out"), root] {
+		match find(d) {
+			Ok(Some(ws)) => if ws.dir != root {
+				t.error(`${d}: workspace ${ws.dir}`);
+			},
+			Ok(None) => t.error(`${d}: in no workspace`),
+			Err(e) => t.error(e),
+		}
+	}
+	for d in [fs.join(root, "scratch/x"), fs.join(dir, "alone")] {
+		match find(d) {
+			Ok(Some(ws)) => t.error(`${d}: in the workspace ${ws.dir}`),
+			Ok(None) => {},
+			Err(e) => t.error(e),
+		}
+	}
+	wantErr(t, "a project below a root that doesn't list it", find(fs.join(root, "stray/deep")),
+		fs.join(root, "stray/deep", manifestFile), fs.join(root, manifestFile), `add "stray/deep" to the members`, "exclude");
+	// package.workspace names a root that must have the project.
+	pkg(t, fs.join(dir, "alone"), "acme/alone", "workspace = \"../ws\"\n");
+	wantErr(t, "package.workspace of a root that doesn't list it", find(fs.join(dir, "alone")), `add "../alone" to the members`);
+	pkg(t, fs.join(dir, "alone"), "acme/alone", "workspace = \"../nowhere\"\n");
+	wantErr(t, "package.workspace of no root", find(fs.join(dir, "alone")), "package.workspace", "nowhere");
+	// The nearest root that doesn't exclude it.
+	put(t, fs.join(root, "scratch/x/inner/gloss.toml"), "[package]\nname = \"acme/inner\"\n");
+	put(t, fs.join(root, "scratch", manifestFile), "[workspace]\nmembers = [\"x/inner\"]\n");
+	match find(fs.join(root, "scratch/x/inner")) {
+		Ok(Some(ws)) => if ws.dir != fs.join(root, "scratch") {
+			t.error(`inner: workspace ${ws.dir}`);
+		},
+		_ => t.error("inner: no workspace"),
+	}
+}
+
+// testWorkspaceResolve checks that the members have one version of each
+// package: a member's choice counts for the packages they use, and two
+// members that choose differently are an error.
+pub fn testWorkspaceResolve(t: *testing.T) {
+	val dir = fs.clean(t.tempDir());
+	put(t, fs.join(dir, manifestFile), "[workspace]\nmembers = [\"a\", \"b\"]\n");
+	pkg(t, fs.join(dir, "a"), "acme/a", "[dependencies]\n\"acme/c\" = { path = \"../../c1\" }\n");
+	pkg(t, fs.join(dir, "b"), "acme/b", "[dependencies]\n\"acme/c\" = { path = \"../../c2\" }\n");
+	pkg(t, fs.join(fs.dir(dir), "c1"), "acme/c");
+	pkg(t, fs.join(fs.dir(dir), "c2"), "acme/c");
+	pkg(t, fs.join(fs.dir(dir), "d"), "acme/d", "[dependencies]\n\"acme/c\" = { path = \"../c1\" }\n");
+	val ws = workspaceIn(t, dir);
+	wantErr(t, "two members, two versions", resolveAll(ws.members, ws.dir, true, Fetch.Never),
+		"acme/c", "acme/a and acme/b", "[workspace.dependencies]", fs.join(dir, manifestFile), "{ workspace = true }");
+	// One entry for both.
+	put(t, fs.join(dir, manifestFile), "[workspace]\nmembers = [\"a\", \"b\"]\n[workspace.dependencies]\n\"acme/c\" = { path = \"../c2\" }\n");
+	pkg(t, fs.join(dir, "a"), "acme/a", "[dependencies]\n\"acme/c\" = { workspace = true }\n\"acme/d\" = { path = \"../../d\" }\n");
+	pkg(t, fs.join(dir, "b"), "acme/b", "[dependencies]\n\"acme/c\" = { workspace = true }\n\"acme/a\" = { path = \"../a\" }\n");
+	val two = workspaceIn(t, dir);
+	val c2 = fs.join(fs.dir(dir), "c2");
+	match resolveAll(two.members, two.dir, true, Fetch.Never) {
+		Ok(res) => {
+			// acme/d asks for c1: the members' choice counts.
+			for p in res.projects {
+				if p.name != "acme/c" && p.deps.get("acme/c") != Some(c2) {
+					t.error(`${p.name} sees ${p.deps}`);
+				}
+			}
+			val b = two.member(fs.join(dir, "b")).expect("b");
+			if b.deps.get("acme/a") != Some(fs.join(dir, "a")) || b.deps.get("acme/d").isSome() {
+				t.error(`acme/b sees ${b.deps}`);
+			}
+			// A member another uses is the member, not a second project.
+			if res.projects.count(p => p.name == "acme/a") != 1 {
+				t.error(`projects: ${names(res.projects)}`);
+			}
+		},
+		Err(e) => t.error(e),
+	}
+	// A member is not had from elsewhere.
+	pkg(t, fs.join(dir, "b"), "acme/b", "[dependencies]\n\"acme/a\" = { path = \"../../c1\" }\n");
+	val elsewhere = workspaceIn(t, dir);
+	wantErr(t, "a member from another directory", resolveAll(elsewhere.members, elsewhere.dir, true, Fetch.Never), "is a member of the workspace", "{ workspace = true }");
+}
+
+// testWorkspaceLock checks that the members have one gloss.lock, the
+// root's, and that a repository that is a workspace gives its members by
+// name.
+pub fn testWorkspaceLock(t: *testing.T) {
+	if val None = process.which("git") {
+		t.skip("no git");
+	}
+	val dir = fs.clean(t.tempDir());
+	os.setEnv("GLOSS_PACKAGES", fs.join(dir, "cache"));
+	defer {
+		os.unsetEnv("GLOSS_PACKAGES");
+	}
+	// A repository that is a workspace: kit uses its member base.
+	val repo = fs.join(dir, "repo");
+	put(t, fs.join(repo, manifestFile), "[workspace]\nmembers = [\"*\"]\n[workspace.package]\nversion = \"2.0.0\"\n");
+	pkg(t, fs.join(repo, "base"), "acme/base", "version.workspace = true\n");
+	pkg(t, fs.join(repo, "kit"), "acme/kit", "[dependencies]\n\"acme/base\" = { workspace = true }\n");
+	gitIn(t, repo, "init", "-q", "-b", "main");
+	gitIn(t, repo, "add", "-A");
+	gitIn(t, repo, "commit", "-qm", "one");
+	val one = gitIn(t, repo, "rev-parse", "HEAD");
+	val root = fs.join(dir, "ws");
+	put(t, fs.join(root, manifestFile), "[workspace]\nmembers = [\"a\", \"b\"]\n[workspace.dependencies]\n\"acme/kit\" = { git = \"" + repo + "\", branch = \"main\" }\n");
+	pkg(t, fs.join(root, "a"), "acme/a", "[dependencies]\n\"acme/kit\" = { workspace = true }\n");
+	pkg(t, fs.join(root, "b"), "acme/b", "[dependencies]\n\"acme/kit\" = { workspace = true }\n\"acme/a\" = { workspace = true }\n");
+	val ws = workspaceIn(t, root);
+	val res = match resolveAll(ws.members, ws.dir, true, Fetch.Missing) {
+		Ok(r) => r,
+		Err(e) => {
+			t.fatal(e);
+			return;
+		},
+	};
+	val kit = res.pkgs.find(r => r.name == "acme/kit").expect("acme/kit");
+	if kit.commit != one || fs.base(kit.dir) != "kit" || !fs.isFile(fs.join(kit.dir, manifestFile)) {
+		t.error(`acme/kit at ${kit.commit} in ${kit.dir}`);
+	}
+	// kit's own dependency is the member of its workspace, with the
+	// workspace's version.
+	match res.projects.find(p => p.name == "acme/base") {
+		Some(base) => if base.manifest.package.version != Some("2.0.0") || base.dir != fs.join(fs.dir(kit.dir), "base") {
+			t.error(`acme/base ${base.manifest.package.version} in ${base.dir}`);
+		},
+		None => t.error(`acme/base is not resolved: ${names(res.projects)}`),
+	}
+	if !strings.contains(fs.readText(fs.join(root, lockFile)).unwrap(""), one) {
+		t.error("the root's gloss.lock doesn't have the commit");
+	}
+	for m in ["a", "b"] {
+		if fs.exists(fs.join(root, m, lockFile)) {
+			t.error(`the member ${m} has a gloss.lock`);
+		}
+	}
+	if val Err(e) = ws.checkLocks() {
+		t.error(e);
+	}
+	put(t, fs.join(root, "a", lockFile), "");
+	wantErr(t, "a member with a gloss.lock", ws.checkLocks(), fs.join(root, "a", lockFile), "delete");
+	// A member the repository doesn't have.
+	put(t, fs.join(root, manifestFile), "[workspace]\nmembers = [\"a\"]\n[workspace.dependencies]\n\"acme/kit\" = { git = \"" + repo + "\", branch = \"main\" }\n");
+	pkg(t, fs.join(root, "a"), "acme/a", "[dependencies]\n\"acme/nope\" = { git = \"" + repo + "\", branch = \"main\" }\n");
+	_ = fs.remove(fs.join(root, "a", lockFile));
+	val nope = workspaceIn(t, root);
+	wantErr(t, "a member the repository doesn't have", resolveAll(nope.members, nope.dir, true, Fetch.Missing), "none of its members is named acme/nope", "acme/base, acme/kit");
+}
+
+// testSelectPackages checks what the commands mean in a workspace: in
+// its root, with -p and with --workspace.
+pub fn testSelectPackages(t: *testing.T) {
+	val dir = fs.clean(t.tempDir());
+	put(t, fs.join(dir, manifestFile), "[workspace]\nmembers = [\"std\", \"tools/*\"]\n");
+	pkg(t, fs.join(dir, "std"), "acme/std");
+	put(t, fs.join(dir, "std/lib/std.gl"), "pub fn f() {}\n");
+	pkg(t, fs.join(dir, "tools/gen"), "acme/gen");
+	put(t, fs.join(dir, "tools/gen/bin/main.gl"), "fn main() {}\n");
+	pkg(t, fs.join(dir, "tools/std"), "other/std");
+	put(t, fs.join(dir, "tools/std/bin/main.gl"), "fn main() {}\n");
+	val gen = fs.join(dir, "tools/gen");
+	val sel = (cwd: string, args: List<string>, members: List<string>, workspace: bool, all: bool) => match selectPackages(cwd, args, members, workspace, all) {
+		Ok(s) => strings.join(s.args.slice(), " "),
+		Err(e) => "error: " + e,
+	};
+	for tc in List<(string, string, string)>([
+		// In the root: every member; a library is built too.
+		("root", sel(dir, [], [], false, false), "./std/lib/... ./tools/gen/bin/... ./tools/std/bin/..."),
+		("root, all", sel(dir, [], [], false, true), "./std/... ./tools/gen/... ./tools/std/..."),
+		("root, named", sel(dir, ["./std/lib"], [], false, true), "./std/lib"),
+		// In a member: the member, as in any project.
+		("member", sel(gen, [], [], false, false), "./bin/..."),
+		("member, all", sel(gen, [], [], false, true), "./..."),
+		("member, --workspace", sel(gen, [], [], true, true), "../../std/... ./... ../std/..."),
+		("member, -p", sel(gen, [], ["acme/std"], false, true), "../../std/..."),
+		("-p twice", sel(dir, [], ["acme/gen", "other/std", "gen"], false, false), "./tools/gen/bin/... ./tools/std/bin/..."),
+		("-p by name", sel(dir, [], ["gen"], false, false), "./tools/gen/bin/..."),
+	]) {
+		val what, got, want = tc;
+		if got != want {
+			t.error(`${what}: ${got}, want ${want}`);
+		}
+	}
+	for tc in List<(string, string, string)>([
+		("-p of two", sel(dir, [], ["std"], false, false), "acme/std and other/std have that name"),
+		("-p of none", sel(dir, [], ["acme/nope"], false, false), "there are acme/std, acme/gen, other/std"),
+		("-p and packages", sel(dir, ["./std/..."], ["gen"], false, false), "not both"),
+		("-p in no project", sel(fs.dir(dir), [], ["gen"], false, false), "no gloss.toml"),
+	]) {
+		val what, got, want = tc;
+		if !strings.hasPrefix(got, "error: ") || !strings.contains(got, want) {
+			t.error(`${what}: ${got}, want an error saying ${want}`);
+		}
+	}
+	// A root that is a project means itself; -p names any member.
+	put(t, fs.join(dir, manifestFile), "[package]\nname = \"acme/root\"\n[workspace]\nmembers = [\"std\"]\n");
+	if sel(dir, [], [], false, true) != "./..." || sel(dir, [], [], true, true) != "./... ./std/..." || sel(dir, [], ["std"], false, true) != "./std/..." {
+		t.error(`a root with [package]: ${sel(dir, [], [], false, true)}; ${sel(dir, [], [], true, true)}; ${sel(dir, [], ["std"], false, true)}`);
+	}
+	// A project in no workspace is the one -p can name.
+	val lone = fs.clean(t.tempDir());
+	pkg(t, lone, "acme/lone");
+	if sel(lone, [], ["lone"], false, true) != "./..." || sel(lone, [], [], true, true) != "./..." {
+		t.error(`a project in no workspace: ${sel(lone, [], ["lone"], false, true)}; ${sel(lone, [], [], true, true)}`);
+	}
+	if projectDir([dir, gen], fs.join(gen, "bin"), "/cwd") != gen || projectDir([gen], fs.join(dir, "std"), "/cwd") != "/cwd" {
+		t.error("projectDir");
+	}
+}
+
+// testAddMember checks that gloss new's project joins the members as
+// the gloss.toml writes them, unless a * has it already.
+pub fn testAddMember(t: *testing.T) {
+	for tc in List<(string, string)>([
+		("[workspace]\nmembers = [\"std\"]\n", "[workspace]\nmembers = [\"std\", \"tools/new\"]\n"),
+		("[workspace]\nmembers = []\n", "[workspace]\nmembers = [\"tools/new\"]\n"),
+		("[workspace]\nmembers = [\"std\",] # ours\n", "[workspace]\nmembers = [\"std\", \"tools/new\"] # ours\n"),
+		("[workspace]\nmembers = [\n\t\"std\",\n]\nexclude = [\"old\"]\n", "[workspace]\nmembers = [\n\t\"std\",\n\t\"tools/new\",\n]\nexclude = [\"old\"]\n"),
+		("[workspace]\nmembers = [\n  \"std\"\n]\n", "[workspace]\nmembers = [\n  \"std\",\n  \"tools/new\",\n]\n"),
+		("# ours\n[workspace]\n\n[workspace.package]\nversion = \"1\"\n", "# ours\n[workspace]\nmembers = [\"tools/new\"]\n\n[workspace.package]\nversion = \"1\"\n"),
+		// Already a member, or kept out: nothing to write.
+		("[workspace]\nmembers = [\"std\", \"tools/*\"]\n", ""),
+		("[workspace]\nmembers = [\"std\"]\nexclude = [\"tools\"]\n", ""),
+	]) {
+		val before, after = tc;
+		val dir = fs.clean(t.tempDir());
+		put(t, fs.join(dir, manifestFile), before);
+		pkg(t, fs.join(dir, "std"), "acme/std");
+		pkg(t, fs.join(dir, "tools/new"), "acme/new");
+		match addMember(dir, fs.join(dir, "tools/new")) {
+			Ok(added) => {
+				val got = fs.readText(fs.join(dir, manifestFile)).unwrap("");
+				if after == "" {
+					if added != "" || got != before {
+						t.error(`${before}: added ${added}:\n${got}`);
+					}
+				} else if added != "tools/new" || got != after {
+					t.error(`${before}: added ${added}:\n${got}\nwant:\n${after}`);
+				}
+			},
+			Err(e) => t.error(`${before}: ${e}`),
+		}
+	}
+	// Written some other way: said, and the file left as it was.
+	val dir = fs.clean(t.tempDir());
+	val inline = "workspace = { members = [\"std\"] }\n";
+	put(t, fs.join(dir, manifestFile), inline);
+	pkg(t, fs.join(dir, "std"), "acme/std");
+	pkg(t, fs.join(dir, "new"), "acme/new");
+	wantErr(t, "members in an inline table", addMember(dir, fs.join(dir, "new")), `add "new" to the members`);
+	if fs.readText(fs.join(dir, manifestFile)).unwrap("") != inline {
+		t.error("the gloss.toml was changed");
+	}
+}
+
+// testLoaderWorkspace checks that a package of a member imports what
+// the workspace resolved for it, and that a project that should be a
+// member says so when it imports.
+pub fn testLoaderWorkspace(t: *testing.T) {
+	val cfg = match loadConfig() {
+		Ok(c) => c,
+		Err(e) => {
+			t.skip(e);
+			return;
+		},
+	};
+	val dir = fs.clean(t.tempDir());
+	put(t, fs.join(dir, manifestFile), "[workspace]\nmembers = [\"base\", \"app\"]\n");
+	pkg(t, fs.join(dir, "base"), "acme/base");
+	put(t, fs.join(dir, "base/lib/base.gl"), "pub fn one() int { return 1; }\n");
+	pkg(t, fs.join(dir, "app"), "acme/app", "[dependencies]\n\"acme/base\" = { workspace = true }\n");
+	put(t, fs.join(dir, "app/bin/main.gl"), "import acme.base;\n\nfn main() {\n\t_ = base.one();\n}\n");
+	pkg(t, fs.join(dir, "stray"), "acme/stray", "[dependencies]\n\"acme/base\" = { path = \"../base\" }\n");
+	put(t, fs.join(dir, "stray/bin/main.gl"), "import acme.base;\n\nfn main() {\n\t_ = base.one();\n}\n");
+	var ld = &newLoader(cfg, []);
+	val main = ld.load("_" + fs.join(dir, "app/bin"), fs.join(dir, "app/bin"));
+	ld.loadDeps([main], false);
+	if len(main.errors) + len(main.missing) > 0 {
+		t.error(`app: ${main.errors} ${main.missing}`);
+	}
+	match ld.pkgs.get("acme/base") {
+		Some(p) => if p.dir != fs.join(dir, "base/lib") {
+			t.error(`acme/base is in ${p.dir}`);
+		},
+		None => t.error("acme/base is not loaded"),
+	}
+	val stray = ld.load("_" + fs.join(dir, "stray/bin"), fs.join(dir, "stray/bin"));
+	ld.loadDeps([stray], false);
+	if !stray.missing.concat(stray.errors).any(e => strings.contains(e, `add "stray" to the members`)) {
+		t.error(`stray: ${stray.errors} ${stray.missing}`);
+	}
+}

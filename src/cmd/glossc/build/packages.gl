@@ -59,6 +59,13 @@ const lockFile = "gloss.lock";
 struct Manifest {
 	pub package: PackageInfo,
 	pub dependencies: Option<Map<string, Source>>,
+	// Its [workspace], if it is a workspace's root (workspace.gl).
+	workspace: Option<WorkspaceInfo> = None,
+	// isVirtual is set for a workspace's root that has no [package].
+	isVirtual: bool = false,
+	// The keys of [package] it takes from its workspace (version.workspace
+	// = true), until the workspace fills them in.
+	inherits: List<string> = [],
 }
 
 struct PackageInfo {
@@ -69,6 +76,43 @@ struct PackageInfo {
 	// Packages of lib/ (and those below them) that only the project's
 	// own packages may import: "render" is lib/render.
 	pub private: Option<List<string>>,
+	// The directory of the workspace the project is a member of, for one
+	// that isn't below it.
+	pub workspace: Option<string> = None,
+}
+
+// A gloss.toml as it is written: a key a member takes from its
+// workspace is a table (version.workspace = true), not text.
+struct rawManifest {
+	pub package: Option<rawPackage>,
+	pub dependencies: Option<Map<string, Source>>,
+	pub workspace: Option<WorkspaceInfo>,
+}
+
+struct rawPackage {
+	pub name: string,
+	pub version: Option<toml.Value>,
+	pub description: Option<toml.Value>,
+	pub license: Option<toml.Value>,
+	pub private: Option<List<string>>,
+	pub workspace: Option<string>,
+}
+
+// A WorkspaceInfo is the [workspace] of a workspace's root.
+struct WorkspaceInfo {
+	pub members: Option<List<string>>,
+	pub exclude: Option<List<string>>,
+	pub defaultMembers: Option<List<string>> `toml:"default-members"`,
+	pub package: Option<WorkspacePackage>,
+	pub dependencies: Option<Map<string, Source>>,
+}
+
+// A WorkspacePackage is [workspace.package]: what members take with
+// version.workspace = true.
+struct WorkspacePackage {
+	pub version: Option<string>,
+	pub description: Option<string>,
+	pub license: Option<string>,
 }
 
 // A Source is where a package comes from: a git repository at a tag, a
@@ -79,6 +123,8 @@ struct Source {
 	pub branch: Option<string>,
 	pub rev: Option<string>,
 	pub path: Option<string>,
+	// workspace = true, alone: the source is the workspace's.
+	pub workspace: Option<bool> = None,
 }
 
 impl Project {
@@ -150,9 +196,45 @@ struct Locked {
 fn readManifest(dir: string) Result<Manifest, string> {
 	val file = fs.join(dir, manifestFile);
 	val data = fs.readText(file).mapErr(e => e.error())?;
-	val m = toml.decode<Manifest>(data: data, strict: true).mapErr(e => `${file}: ${e.error()}`)?;
+	val raw = toml.decode<rawManifest>(data: data, strict: true).mapErr(e => `${file}: ${e.error()}`)?;
+	var m = Manifest(package: PackageInfo(name: "", version: None, description: None, license: None, private: None), dependencies: raw.dependencies,
+		workspace: raw.workspace);
+	match raw.package {
+		Some(rp) => {
+			var inherits: List<string>;
+			m.package = PackageInfo(name: rp.name,
+				version: inheritable(file, "version", rp.version, &inherits)?,
+				description: inheritable(file, "description", rp.description, &inherits)?,
+				license: inheritable(file, "license", rp.license, &inherits)?,
+				private: rp.private, workspace: rp.workspace);
+			m.inherits = inherits;
+		},
+		None => {
+			if val None = raw.workspace {
+				return Err(`${file}: there is no [package]: a project has a [package] with name = "owner/name", and a workspace's root a [workspace]`);
+			}
+			if val Some(_) = raw.dependencies {
+				return Err(`${file}: [dependencies] without [package]: a workspace's root that is not a project itself has none of its own. What the members share goes in [workspace.dependencies]`);
+			}
+			m.isVirtual = true;
+		},
+	}
+	if val Some(ws) = m.workspace {
+		checkWorkspace(file, ws)?;
+		if val Some(_) = m.package.workspace {
+			return Err(`${file}: package.workspace names another workspace, and this gloss.toml has a [workspace] of its own: take one out`);
+		}
+	}
+	if m.isVirtual {
+		return Ok(m);
+	}
 	if val Some(e) = checkName(m.package.name) {
 		return Err(`${file}: package name ${text.quote(m.package.name)}: ${e}`);
+	}
+	if val Some(w) = m.package.workspace {
+		if w == "" {
+			return Err(`${file}: package.workspace: name the directory of the workspace's gloss.toml, as in workspace = "../.."`);
+		}
 	}
 	for p in m.package.private.unwrap([]) {
 		if p == "" || fs.isAbsolute(p) || p != fs.clean(p) || strings.hasPrefix(p, "..") || strings.hasPrefix(p, "lib/") || p == "." {
@@ -163,22 +245,66 @@ fn readManifest(dir: string) Result<Manifest, string> {
 		}
 	}
 	for name, s in m.dependencies.unwrap({}) {
-		if val Some(e) = checkName(name) {
-			return Err(`${file}: dependency ${text.quote(name)}: ${e}`);
-		}
-		val refs = [s.tag, s.branch, s.rev].count(o => o.isSome());
-		match (s.git, s.path) {
-			(Some(_), Some(_)) => return Err(`${file}: dependency ${name}: give git or path, not both`),
-			(None, None) => return Err(`${file}: dependency ${name}: give git = "url" or path = "dir"`),
-			(None, Some(_)) => if refs > 0 {
-				return Err(`${file}: dependency ${name}: tag, branch and rev are for git`);
-			},
-			(Some(_), None) => if refs > 1 {
-				return Err(`${file}: dependency ${name}: give one of tag, branch and rev`);
-			},
+		if val Some(e) = checkSource(name, s, true) {
+			return Err(`${file}: ${e}`);
 		}
 	}
 	return Ok(m);
+}
+
+// inheritable returns the text of the key of [package], or none for one
+// that is absent or the workspace's (key.workspace = true), which it
+// adds to inherits.
+fn inheritable(file: string, key: string, v: Option<toml.Value>, inherits: *List<string>) Result<Option<string>, string> {
+	match v {
+		None => return Ok(None),
+		Some(toml.Value.String(s)) => return Ok(Some(s)),
+		Some(toml.Value.Object(es)) => {
+			if len(es) == 1 && es[0].0 == "workspace" {
+				if val toml.Value.Bool(b) = es[0].1 {
+					if b {
+						inherits.push(key);
+						return Ok(None);
+					}
+				}
+			}
+		},
+		_ => {},
+	}
+	return Err(`${file}: package.${key}: give text, or ${key}.workspace = true to take the workspace's`);
+}
+
+// checkSource returns what is wrong with the dependency name as a
+// gloss.toml lists it; member is unset for [workspace.dependencies],
+// which can't say workspace = true itself.
+fn checkSource(name: string, s: Source, member: bool) Option<string> {
+	if val Some(e) = checkName(name) {
+		return Some(`dependency ${text.quote(name)}: ${e}`);
+	}
+	val refs = [s.tag, s.branch, s.rev].count(o => o.isSome());
+	if val Some(w) = s.workspace {
+		if !member {
+			return Some(`[workspace.dependencies] ${name}: workspace = true is for a member's [dependencies]: give git = "url" or path = "dir" here`);
+		}
+		if !w {
+			return Some(`dependency ${name}: workspace = false says nothing: leave it out`);
+		}
+		if refs > 0 || s.git.isSome() || s.path.isSome() {
+			return Some(`dependency ${name}: workspace = true takes the source from the workspace: give nothing else`);
+		}
+		return None;
+	}
+	match (s.git, s.path) {
+		(Some(_), Some(_)) => return Some(`dependency ${name}: give git or path, not both`),
+		(None, None) => return Some(`dependency ${name}: give git = "url" or path = "dir"`),
+		(None, Some(_)) => if refs > 0 {
+			return Some(`dependency ${name}: tag, branch and rev are for git`);
+		},
+		(Some(_), None) => if refs > 1 {
+			return Some(`dependency ${name}: give one of tag, branch and rev`);
+		},
+	}
+	return None;
 }
 
 // The first elements of import paths a package name can't start with:
@@ -349,6 +475,12 @@ struct Resolved {
 	dir: string,
 	commit: string,
 	wantedBy: string, // the project that chose its version
+	// direct is set if that project is the one being built, or a member
+	// of the workspace being built: its choice counts for all.
+	direct: bool = false,
+	// asked is the directory its source named, which for a member of
+	// another workspace is that workspace's root.
+	asked: string = "",
 }
 
 // A Resolution is the packages of a project, each once.
@@ -361,33 +493,66 @@ struct Resolution {
 // resolve finds the packages the project in root uses, fetching as fetch
 // says, and writes gloss.lock if it fetched.
 fn resolve(root: *Project, fetch: Fetch) Result<Resolution, string> {
-	val locked = readLock(root.dir)?;
-	var res = Resolution(pkgs: [], projects: [root], changed: []);
+	return resolveAll([root], root.dir, false, fetch);
+}
+
+// resolveAll finds the packages the projects in roots use, each package
+// once for all of them: roots is one project, or the members of a
+// workspace (inWs), whose gloss.lock is the one in lockDir.
+fn resolveAll(roots: List<*Project>, lockDir: string, inWs: bool, fetch: Fetch) Result<Resolution, string> {
+	val locked = readLock(lockDir)?;
+	var res = Resolution(pkgs: [], projects: [], changed: []);
+	res.projects.push(...roots);
 	var byName: Map<string, int> = {}; // index in res.pkgs
-	// Those the root lists come first, so its choice counts for all.
+	var others: Map<string, *Workspace> = {}; // the workspaces of packages, by root
+	// Those the roots list come first, so their choice counts for all.
 	var queue: List<Want>;
-	for name, s in root.manifest.dependencies.unwrap({}) {
-		queue.push(Want(name: name, source: s, from: root));
+	for root in roots {
+		var wants: List<Want>;
+		for name, s in root.manifest.dependencies.unwrap({}) {
+			wants.push(Want(name: name, source: s, from: root));
+		}
+		wants.sortBy((a, b) => strings.compare(a.name, b.name));
+		queue.push(...wants);
 	}
-	queue.sortBy((a, b) => strings.compare(a.name, b.name));
 	var i = 0;
 	for i < len(queue) {
 		val w = queue[i];
 		i++;
 		var src = w.source;
+		if val Some(_) = src.workspace {
+			return Err(`${fs.join(w.from.dir, manifestFile)}: dependency ${w.name}: workspace = true takes the source from a workspace, and ${w.from.name} is in none`);
+		}
 		var dir = "";
 		if val Some(p) = src.path {
 			dir = fs.clean(if fs.isAbsolute(p) { p } else { fs.join(w.from.dir, p) });
 		}
 		if val Some(k) = byName.get(w.name) {
 			val have = res.pkgs[k];
-			val same = if dir != "" { have.dir == dir } else { have.source.path.isNone() && have.source.same(src) };
-			if !same && have.wantedBy != root.name {
-				return Err(`${w.name}: ${have.wantedBy} uses ${have.source.describe()} and ${w.from.name} uses ${src.describe()}: list ${w.name} in the [dependencies] of ${fs.join(root.dir, manifestFile)} to choose one`);
+			val same = if dir != "" { have.asked == dir || have.dir == dir } else { have.source.path.isNone() && have.source.same(src) };
+			if !same {
+				if !have.direct {
+					if inWs {
+						return Err(`${w.name}: ${have.wantedBy} uses ${have.source.describe()} and ${w.from.name} uses ${src.describe()}: list ${w.name} in the [dependencies] of a member of the workspace in ${lockDir} to choose one`);
+					}
+					return Err(`${w.name}: ${have.wantedBy} uses ${have.source.describe()} and ${w.from.name} uses ${src.describe()}: list ${w.name} in the [dependencies] of ${fs.join(lockDir, manifestFile)} to choose one`);
+				}
+				if roots.contains(w.from) {
+					return Err(`${w.name}: the workspace's members ${have.wantedBy} and ${w.from.name} use different versions, ${have.source.describe()} and ${src.describe()}: list "${w.name}" once in the [workspace.dependencies] of ${fs.join(lockDir, manifestFile)}, and write "${w.name}" = { workspace = true } in both`);
+				}
 			}
 			continue;
 		}
+		if inWs {
+			if val Some(mp) = roots.find(r => r.name == w.name) {
+				if dir != mp.dir {
+					return Err(`${fs.join(w.from.dir, manifestFile)}: dependency ${w.name}: ${w.name} is a member of the workspace, in ${mp.dir}, and this says ${src.describe()}: write "${w.name}" = { workspace = true }`);
+				}
+			}
+		}
 		var commit = "";
+		var repo = ""; // the files of its repository, for a package from git
+		var asked = dir;
 		if val Some(_) = src.git {
 			val lk = locked.find(l => l.name == w.name && l.source.same(src));
 			val again = match fetch {
@@ -397,6 +562,8 @@ fn resolve(root: *Project, fetch: Fetch) Result<Resolution, string> {
 			val c, d = fetchGit(w.name, src, if again { None } else { lk.map(l => l.commit) }, fetch)?;
 			commit = c;
 			dir = d;
+			repo = d;
+			asked = "";
 			if again {
 				if val Some(l) = lk {
 					if l.commit != c {
@@ -409,19 +576,58 @@ fn resolve(root: *Project, fetch: Fetch) Result<Resolution, string> {
 		} else if !fs.isDir(dir) {
 			return Err(`${w.name}: there is no directory ${dir} (${w.from.name} uses ${src.describe()})`);
 		}
-		val m = readManifest(dir).mapErr(e => `${w.name}: ${e}`)?;
-		if m.package.name != w.name {
-			return Err(`${w.name}: the package in ${dir} is named ${m.package.name}`);
+		// A member of the workspace being built is the project it is.
+		var proj = if inWs { roots.find(r => r.dir == dir) } else { Option<*Project>.None };
+		if val None = proj {
+			var m = readManifest(dir).mapErr(e => `${w.name}: ${e}`)?;
+			if m.workspace.isSome() || m.package.workspace.isSome() || usesWorkspace(m).isSome() {
+				// A package of another workspace: its root, a member by
+				// its name (for a repository that is a workspace), or a
+				// member by its directory. It takes from that workspace
+				// what it says it does.
+				val ws = otherWorkspace(others, dir, m).mapErr(e => `${w.name}: ${e}`)?;
+				others[ws.dir] = ws;
+				val byItsName = m.workspace.isSome() && (m.isVirtual || m.package.name != w.name);
+				val q = if byItsName { ws.members.find(q => q.name == w.name) } else { ws.member(dir) };
+				match q {
+					Some(q) => {
+						dir = q.dir;
+						m = q.manifest;
+					},
+					None => {
+						if byItsName {
+							return Err(`${w.name}: ${src.describe()} is a workspace, and none of its members is named ${w.name}: it has ${strings.join(ws.members.map(q => q.name).collect().slice(), ", ")}`);
+						}
+						return Err(`${w.name}: ${strayMember(dir, ws.dir)}`);
+					},
+				}
+				if inWs {
+					proj = roots.find(r => r.dir == dir);
+				}
+			}
+			if val None = proj {
+				if m.package.name != w.name {
+					return Err(`${w.name}: the package in ${dir} is named ${m.package.name}`);
+				}
+				val np = &Project(dir: dir, name: w.name, manifest: m, deps: {}, resolved: false, err: "");
+				res.projects.push(np);
+				proj = Some(np);
+			}
 		}
-		val p = &Project(dir: dir, name: w.name, manifest: m, deps: {}, resolved: false, err: "");
-		res.projects.push(p);
+		val p = proj.expect("project");
+		if p.name != w.name {
+			return Err(`${w.name}: the package in ${dir} is named ${p.name}`);
+		}
 		byName[w.name] = len(res.pkgs);
-		res.pkgs.push(Resolved(name: w.name, source: src, dir: dir, commit: commit, wantedBy: w.from.name));
+		res.pkgs.push(Resolved(name: w.name, source: src, dir: dir, commit: commit, wantedBy: w.from.name, direct: roots.contains(w.from), asked: asked));
+		if roots.contains(p) {
+			continue; // what it uses is in the queue
+		}
 		var more: List<Want>;
-		for name, s in m.dependencies.unwrap({}) {
+		for name, s in p.manifest.dependencies.unwrap({}) {
 			if commit != "" {
 				if val Some(sp) = s.path {
-					if fs.isAbsolute(sp) || !isWithin(fs.clean(fs.join(dir, sp)), dir) {
+					if !isWithin(fs.clean(if fs.isAbsolute(sp) { sp } else { fs.join(dir, sp) }), repo) {
 						return Err(`${w.name}: its dependency ${name} is the directory ${sp}, outside its repository`);
 					}
 				}
@@ -449,7 +655,7 @@ fn resolve(root: *Project, fetch: Fetch) Result<Resolution, string> {
 			lock.push(Locked(name: r.name, source: r.source, commit: r.commit));
 		}
 	}
-	writeLock(root.dir, lock)?;
+	writeLock(lockDir, lock)?;
 	return Ok(res);
 }
 
@@ -575,9 +781,18 @@ fn defaultArgs(cwd: string, args: List<string>, all: bool) List<string> {
 
 // The commands
 
-// rootProject returns the project of the working directory, resolved as
-// fetch says, or fails.
-fn rootProject(fetch: Fetch) (*Project, Resolution) {
+// A Root is what the working directory's gloss.lock is for: its
+// project, or the members of the workspace it is in.
+struct Root {
+	projects: List<*Project>,
+	dir: string,  // of gloss.lock
+	name: string, // as messages name it
+	inWs: bool,
+}
+
+// loadRoot returns the project of the working directory, or its
+// workspace's members, or fails.
+fn loadRoot() Root {
 	val cfg = config();
 	val found = findProject(cfg.cwd);
 	if val None = found {
@@ -585,21 +800,38 @@ fn rootProject(fetch: Fetch) (*Project, Resolution) {
 	}
 	val dir = found.unwrap("");
 	val m = orFail(readManifest(dir));
-	if val Some(e) = checkOwner(cfg.src(), m.package.name) {
-		fail(e);
+	var root = Root(projects: [], dir: dir, name: m.package.name, inWs: false);
+	match orFail(projectWorkspace(dir, m, loadWorkspace)) {
+		Some(ws) => {
+			orFail(ws.checkLocks());
+			root = Root(projects: ws.members, dir: ws.dir, name: "the workspace in " + relPath(cfg.cwd, ws.dir), inWs: true);
+		},
+		None => root.projects = [&Project(dir: dir, name: m.package.name, manifest: m, deps: {}, resolved: false, err: "")],
 	}
-	val p = &Project(dir: dir, name: m.package.name, manifest: m, deps: {}, resolved: false, err: "");
-	val res = orFail(resolve(p, fetch));
+	for p in root.projects {
+		if val Some(e) = checkOwner(cfg.src(), p.name) {
+			fail(e);
+		}
+	}
+	return root;
+}
+
+// rootProject returns the project of the working directory (or its
+// workspace), resolved as fetch says, or fails.
+fn rootProject(fetch: Fetch) (Root, Resolution) {
+	val cfg = config();
+	val root = loadRoot();
+	val res = orFail(resolveAll(root.projects, root.dir, root.inWs, fetch));
 	for q in res.projects {
 		if val Some(e) = checkOwner(cfg.src(), q.name) {
 			fail(e);
 		}
 	}
-	return (p, res);
+	return (root, res);
 }
 
 // printPackages prints the packages of a resolution, one a line.
-fn printPackages(root: *Project, res: Resolution) {
+fn printPackages(root: Root, res: Resolution) {
 	var ps = res.pkgs;
 	ps.sortBy((a, b) => strings.compare(a.name, b.name));
 	for r in ps {
@@ -609,15 +841,15 @@ fn printPackages(root: *Project, res: Resolution) {
 		} else {
 			line += relPath(root.dir, r.dir);
 		}
-		if r.wantedBy != root.name {
+		if !r.direct {
 			line += " (for " + r.wantedBy + ")";
 		}
 		fmt_print(line + "\n");
 	}
 }
 
-// deps fetches the packages of the working directory's project, writes
-// gloss.lock and lists them.
+// deps fetches the packages of the working directory's project (or its
+// workspace), writes gloss.lock and lists them.
 fn depsCmd(args: List<string>) {
 	if len(args) > 0 {
 		fail("usage: gloss deps");
@@ -635,7 +867,9 @@ fn updateCmd(args: List<string>) {
 			fail(`${a} is not a package of ${root.name}`);
 		}
 	}
-	val res = orFail(resolve(&Project(dir: root.dir, name: root.name, manifest: root.manifest, deps: {}, resolved: false, err: ""), Fetch.Update(args)));
+	// (Resolving fills in the projects: these are read again.)
+	val again = loadRoot();
+	val res = orFail(resolveAll(again.projects, again.dir, again.inWs, Fetch.Update(args)));
 	if len(res.changed) == 0 {
 		fmt_print("all packages are up to date\n");
 	}
@@ -674,8 +908,13 @@ fn newCmd(args: List<string>) {
 	if fs.exists(abs) && len(fs.list(abs).collect().unwrap([])) > 0 {
 		fail(`${dir} exists and is not empty`);
 	}
+	// In a workspace's root (and in no member) it becomes a member.
+	var wsRoot = "";
 	if val Some(outer) = findProject(fs.dir(abs)) {
-		fail(`${dir} would be inside the project in ${relPath(cfg.cwd, outer)}: make it elsewhere, or use a directory of that project`);
+		if orFail(readManifest(outer)).workspace.isNone() {
+			fail(`${dir} would be inside the project in ${relPath(cfg.cwd, outer)}: make it elsewhere, or use a directory of that project`);
+		}
+		wsRoot = outer;
 	}
 	val manifest = "[package]\nname = " + text.quote(name) + "\nversion = \"0.1.0\"\n\n[dependencies]\n";
 	val test = "pub fn testGreeting(t: *testing.T) {\n\tval got = greeting(\"gloss\");\n\tif got != \"hello, gloss\" {\n\t\tt.error(`greeting(\"gloss\") = ${got}`);\n\t}\n}\n";
@@ -705,6 +944,15 @@ fn newCmd(args: List<string>) {
 	}
 	val what = if lib { "library" } else { "program" };
 	fmt_print(`made the ${what} ${name} in ${relPath(cfg.cwd, abs)}` + "\n");
+	if wsRoot != "" {
+		val file = relPath(cfg.cwd, fs.join(wsRoot, manifestFile));
+		match addMember(wsRoot, abs) {
+			Ok(added) => if added != "" {
+				fmt_print(`added ${text.quote(added)} to the members of the workspace in ${file}` + "\n");
+			},
+			Err(e) => fail(e),
+		}
+	}
 }
 
 // A Library is a project's lib/ as the language server lists it: the
@@ -727,9 +975,24 @@ pub fn projectPackages(dir: string) Option<List<Library>> {
 		return None;
 	}
 	val m = read.expect("manifest");
-	val p = &Project(dir: pd, name: m.package.name, manifest: m, deps: {}, resolved: false, err: "");
+	if m.isVirtual {
+		return None;
+	}
+	var p = &Project(dir: pd, name: m.package.name, manifest: m, deps: {}, resolved: false, err: "");
+	var roots = [p];
+	var lockDir = pd;
+	var inWs = false;
+	// A member of a workspace has the workspace's versions.
+	if val Ok(Some(ws)) = projectWorkspace(pd, m, loadWorkspace) {
+		if val Some(q) = ws.member(pd) {
+			p = q;
+			roots = ws.members;
+			lockDir = ws.dir;
+			inWs = true;
+		}
+	}
 	var out: List<Library> = [Library(name: p.name, dir: fs.join(pd, "lib"), private: [])];
-	if val Ok(res) = resolve(p, Fetch.Never) {
+	if val Ok(res) = resolveAll(roots, lockDir, inWs, Fetch.Never) {
 		for q in res.projects {
 			if q != p && p.deps.get(q.name).isSome() {
 				out.push(Library(name: q.name, dir: fs.join(q.dir, "lib"), private: q.manifest.package.private.unwrap([])));

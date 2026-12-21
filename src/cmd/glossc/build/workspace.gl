@@ -1,0 +1,625 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package build;
+
+// Workspaces: projects that are built together.
+//
+// A workspace's root is a gloss.toml with a [workspace]:
+//
+//	[workspace]
+//	members = ["std", "tools/*"]
+//	exclude = ["tools/old"]
+//	default-members = ["std"]
+//
+//	[workspace.package]
+//	version = "1.2.0"
+//
+//	[workspace.dependencies]
+//	"acme/ui" = { git = "https://example.com/acme/ui.git", tag = "v1.2.0" }
+//
+// Its members are the projects in the directories members names (a * is
+// any run of characters of one directory's name), less those in or
+// below exclude; the root itself, if it has a [package]; and the
+// projects below the root that a member uses by path. A project finds
+// its workspace above it: the nearest gloss.toml with a [workspace] that
+// doesn't exclude it, or the one its package.workspace names, which must
+// have it as a member.
+//
+// The members have one gloss.lock, the root's, and one version of each
+// package between them. A member takes what its gloss.toml says it does
+// from the root: version.workspace = true (and description, license)
+// from [workspace.package], and a dependency { workspace = true } from
+// [workspace.dependencies], or, if it is not there, the member of that
+// name.
+
+import "fs";
+import "internal/strings";
+import "text";
+
+// A Workspace is a workspace's root, as loaded, and its members.
+struct Workspace {
+	dir: string,
+	info: WorkspaceInfo,
+	// The members, by directory, the root's own project first. What they
+	// take from the workspace is filled in.
+	members: List<*Project>,
+	// What a command in the root means: default-members, or the root's
+	// project, or, without one, every member.
+	defaults: List<*Project>,
+}
+
+impl Workspace {
+	// member returns the member in dir.
+	fn member(self, dir: string) Option<*Project> {
+		return self.members.find(p => p.dir == dir);
+	}
+
+	// excluded reports whether dir is in or below one of exclude.
+	fn excluded(self, dir: string) bool {
+		return self.info.exclude.unwrap([]).any(x => isWithin(dir, fs.clean(fs.join(self.dir, x))));
+	}
+
+	// add makes the project in dir a member.
+	fn add(&self, dir: string) Result<void, string> {
+		val file = fs.join(dir, manifestFile);
+		val rootFile = fs.join(self.dir, manifestFile);
+		val m = readManifest(dir)?;
+		if val Some(_) = m.workspace {
+			return Err(`${file}: a member of the workspace in ${rootFile} can't have a [workspace] itself: take the table out, or add ${text.quote(relTo(self.dir, dir))} to the exclude of ${rootFile}`);
+		}
+		if val Some(w) = m.package.workspace {
+			if fs.clean(if fs.isAbsolute(w) { w } else { fs.join(dir, w) }) != self.dir {
+				return Err(`${file}: package.workspace names ${w}, and the project is a member of the workspace in ${rootFile}: take one out`);
+			}
+		}
+		if val Some(q) = self.members.find(q => q.name == m.package.name) {
+			return Err(`${rootFile}: two members are named ${m.package.name}: ${q.dir} and ${dir}`);
+		}
+		self.members.push(&Project(dir: dir, name: m.package.name, manifest: m, deps: {}, resolved: false, err: ""));
+		return Ok(());
+	}
+
+	// inherit fills in what the member p takes from the workspace.
+	fn inherit(self, p: *Project) Result<void, string> {
+		val file = fs.join(p.dir, manifestFile);
+		val rootFile = fs.join(self.dir, manifestFile);
+		val wp = self.info.package.unwrap(WorkspacePackage(version: None, description: None, license: None));
+		for key in p.manifest.inherits {
+			val v = match key {
+				"version" => wp.version,
+				"description" => wp.description,
+				_ => wp.license,
+			};
+			if val None = v {
+				return Err(`${file}: ${key}.workspace = true, and the [workspace.package] of ${rootFile} has no ${key}`);
+			}
+			match key {
+				"version" => p.manifest.package.version = v,
+				"description" => p.manifest.package.description = v,
+				_ => p.manifest.package.license = v,
+			}
+		}
+		p.manifest.inherits = [];
+		val shared = self.info.dependencies.unwrap({});
+		var deps: Map<string, Source> = {};
+		for name, s in p.manifest.dependencies.unwrap({}) {
+			if val None = s.workspace {
+				deps[name] = s;
+				continue;
+			}
+			if val Some(w) = shared.get(name) {
+				// Its path is from the root.
+				var src = w;
+				if val Some(sp) = w.path {
+					src.path = Some(fs.clean(if fs.isAbsolute(sp) { sp } else { fs.join(self.dir, sp) }));
+				}
+				deps[name] = src;
+			} else if val Some(q) = self.members.find(q => q.name == name) {
+				deps[name] = Source(git: None, tag: None, branch: None, rev: None, path: Some(q.dir));
+			} else {
+				return Err(`${file}: dependency ${name}: workspace = true, and ${rootFile} has no "${name}" in [workspace.dependencies] and no member of that name`);
+			}
+		}
+		if val Some(_) = p.manifest.dependencies {
+			p.manifest.dependencies = Some(deps);
+		}
+		return Ok(());
+	}
+
+	// checkLocks returns an error for a member with a gloss.lock of its
+	// own: the workspace has one, the root's.
+	fn checkLocks(self) Result<void, string> {
+		for p in self.members {
+			val file = fs.join(p.dir, lockFile);
+			if p.dir != self.dir && fs.exists(file) {
+				return Err(`${file}: the members of a workspace have one ${lockFile}, the one in ${self.dir}: delete this one`);
+			}
+		}
+		return Ok(());
+	}
+}
+
+// relTo returns dir as a path from root, as members lists it.
+fn relTo(root: string, dir: string) string {
+	return fs.relative(root, dir).unwrap(dir);
+}
+
+// checkWorkspace returns an error for what is wrong with a [workspace]
+// before its members are looked at.
+fn checkWorkspace(file: string, ws: WorkspaceInfo) Result<void, string> {
+	for list in [("members", ws.members), ("exclude", ws.exclude), ("default-members", ws.defaultMembers)] {
+		val key, paths = list;
+		for p in paths.unwrap([]) {
+			if p == "" || fs.isAbsolute(p) {
+				return Err(`${file}: workspace ${key} ${text.quote(p)}: name a directory by its path from this file's, as in "tools/gen"`);
+			}
+			if strings.contains(p, "**") {
+				return Err(`${file}: workspace ${key} ${text.quote(p)}: a * stands for one directory's name, or part of it; there is no **. List each level: "tools/*", "tools/*/*"`);
+			}
+			if key == "exclude" && strings.contains(p, "*") {
+				return Err(`${file}: workspace exclude ${text.quote(p)}: exclude names directories, without *`);
+			}
+		}
+	}
+	for name, s in ws.dependencies.unwrap({}) {
+		if val Some(e) = checkSource(name, s, false) {
+			return Err(`${file}: ${if strings.hasPrefix(e, "[") { e } else { "[workspace.dependencies] " + e }}`);
+		}
+	}
+	return Ok(());
+}
+
+// globMatch reports whether name matches pattern, in which a * is any
+// run of characters.
+fn globMatch(pattern: string, name: string) bool {
+	var p = 0;
+	var n = 0;
+	var star = -1;
+	var mark = 0;
+	for n < len(name) {
+		if p < len(pattern) && pattern[p] == '*' {
+			star = p;
+			mark = n;
+			p++;
+		} else if p < len(pattern) && pattern[p] == name[n] {
+			p++;
+			n++;
+		} else if star >= 0 {
+			p = star + 1;
+			mark++;
+			n = mark;
+		} else {
+			return false;
+		}
+	}
+	for p < len(pattern) && pattern[p] == '*' {
+		p++;
+	}
+	return p == len(pattern);
+}
+
+// expandMember returns the directories that pattern, one of members,
+// names in root: for a pattern with a *, those there are, in order.
+fn expandMember(root: string, pattern: string) List<string> {
+	var dirs: List<string> = [root];
+	for seg in strings.split(pattern, "/") {
+		var next: List<string>;
+		for d in dirs {
+			if !strings.contains(seg, "*") {
+				next.push(fs.clean(fs.join(d, seg)));
+				continue;
+			}
+			var names: List<string>;
+			for e in fs.list(d).collect().unwrap([]) {
+				if e.isDir() && !strings.hasPrefix(e.name, ".") && globMatch(seg, e.name) {
+					names.push(e.name);
+				}
+			}
+			names.sortBy((a, b) => strings.compare(a, b));
+			for n in names {
+				next.push(fs.join(d, n));
+			}
+		}
+		dirs = next;
+	}
+	return dirs;
+}
+
+// loadWorkspace loads the workspace whose root is the directory root:
+// its gloss.toml and its members'.
+fn loadWorkspace(at: string) Result<*Workspace, string> {
+	val root = fs.clean(at);
+	val file = fs.join(root, manifestFile);
+	val m = readManifest(root)?;
+	val info = match m.workspace {
+		Some(i) => i,
+		None => return Err(`${file}: there is no [workspace] in it`),
+	};
+	var ws = &Workspace(dir: root, info: info, members: [], defaults: []);
+	if !m.isVirtual {
+		ws.members.push(&Project(dir: root, name: m.package.name, manifest: m, deps: {}, resolved: false, err: ""));
+	}
+	for pattern in info.members.unwrap([]) {
+		val glob = strings.contains(pattern, "*");
+		for d in expandMember(root, pattern) {
+			if d == root {
+				if m.isVirtual {
+					return Err(`${file}: workspace members ${text.quote(pattern)} is this directory, which has no [package]`);
+				}
+				continue;
+			}
+			if ws.member(d).isSome() {
+				continue;
+			}
+			if ws.excluded(d) {
+				if glob {
+					continue;
+				}
+				return Err(`${file}: ${text.quote(pattern)} is in the members and the exclude of [workspace]: take it out of one`);
+			}
+			if !fs.isFile(fs.join(d, manifestFile)) {
+				// A * takes the directories that are projects.
+				if glob {
+					continue;
+				}
+				return Err(`${file}: workspace members ${text.quote(pattern)}: there is no ${fs.join(d, manifestFile)} (gloss new makes a project, and adds it to members)`);
+			}
+			ws.add(d)?;
+		}
+	}
+	// A project below the root that a member uses by path is a member
+	// too, without being listed.
+	var i = 0;
+	for i < len(ws.members) {
+		val p = ws.members[i];
+		i++;
+		var paths: List<string>;
+		for name, s in p.manifest.dependencies.unwrap({}) {
+			if val Some(sp) = s.path {
+				paths.push(fs.clean(if fs.isAbsolute(sp) { sp } else { fs.join(p.dir, sp) }));
+			} else if val Some(_) = s.workspace {
+				if val Some(w) = info.dependencies.unwrap({}).get(name) {
+					if val Some(sp) = w.path {
+						paths.push(fs.clean(if fs.isAbsolute(sp) { sp } else { fs.join(root, sp) }));
+					}
+				}
+			}
+		}
+		paths.sortBy((a, b) => strings.compare(a, b));
+		for d in paths {
+			if d == root || !isWithin(d, root) || ws.member(d).isSome() || ws.excluded(d) {
+				continue;
+			}
+			// (One with a workspace of its own stays in that.)
+			if val Ok(dm) = readManifest(d) {
+				if dm.workspace.isNone() && dm.package.workspace.isNone() {
+					ws.add(d)?;
+				}
+			}
+		}
+	}
+	ws.members.sortBy((a, b) => if a.dir == root { -1 } else if b.dir == root { 1 } else { strings.compare(a.dir, b.dir) });
+	for p in ws.members {
+		ws.inherit(p)?;
+	}
+	match info.defaultMembers {
+		Some(ds) => {
+			for pattern in ds {
+				var any = false;
+				for d in expandMember(root, pattern) {
+					if val Some(p) = ws.member(d) {
+						any = true;
+						if !ws.defaults.contains(p) {
+							ws.defaults.push(p);
+						}
+					}
+				}
+				if !any {
+					return Err(`${file}: workspace default-members ${text.quote(pattern)} is not a member of the workspace`);
+				}
+			}
+		},
+		None => ws.defaults = if m.isVirtual { ws.members } else { ws.members.take(1).collect() },
+	}
+	return Ok(ws);
+}
+
+// usesWorkspace returns what m takes from a workspace, if anything.
+fn usesWorkspace(m: Manifest) Option<string> {
+	if len(m.inherits) > 0 {
+		return Some(m.inherits[0] + ".workspace = true");
+	}
+	for name, s in m.dependencies.unwrap({}) {
+		if val Some(_) = s.workspace {
+			return Some(`"${name}" = { workspace = true }`);
+		}
+	}
+	return None;
+}
+
+// findWorkspace returns the root of the workspace that the project in
+// dir, with the gloss.toml m, says or seems to be in: its own directory
+// if it has a [workspace], the one its package.workspace names, or the
+// nearest above it that has a [workspace] and doesn't exclude it.
+fn findWorkspace(dir: string, m: Manifest) Result<Option<string>, string> {
+	if val Some(_) = m.workspace {
+		return Ok(Some(dir));
+	}
+	if val Some(w) = m.package.workspace {
+		return Ok(Some(fs.clean(if fs.isAbsolute(w) { w } else { fs.join(dir, w) })));
+	}
+	var d = dir;
+	for {
+		val up = fs.dir(d);
+		if up == d {
+			return Ok(None);
+		}
+		d = up;
+		// (Nearly every gloss.toml above a project is no workspace's, and
+		// is not looked into.)
+		if val Ok(data) = fs.readText(fs.join(d, manifestFile)) {
+			if strings.contains(data, "workspace") {
+				val wm = readManifest(d)?;
+				if val Some(info) = wm.workspace {
+					if !info.exclude.unwrap([]).any(x => isWithin(dir, fs.clean(fs.join(d, x)))) {
+						return Ok(Some(d));
+					}
+				}
+			}
+		}
+	}
+	return Ok(None);
+}
+
+// strayMember says that the project in dir is in the workspace of root
+// by where it is (or by its package.workspace) and is not one of its
+// members.
+fn strayMember(dir: string, root: string) string {
+	val rootFile = fs.join(root, manifestFile);
+	val rel = relTo(root, dir);
+	return `${fs.join(dir, manifestFile)}: the project takes ${rootFile} for its workspace, which doesn't have it as a member: add ${text.quote(rel)} to the members of its [workspace], or to its exclude to keep the project out of the workspace`;
+}
+
+// projectWorkspace returns the workspace of the project in dir, with the
+// gloss.toml m: none for a project that is in none. load loads a
+// workspace by its root. A project that should be a member and isn't one
+// is an error that says what to write.
+fn projectWorkspace(dir: string, m: Manifest, load: fn(string) Result<*Workspace, string>) Result<Option<*Workspace>, string> {
+	val file = fs.join(dir, manifestFile);
+	val root = match findWorkspace(dir, m)? {
+		Some(r) => r,
+		None => {
+			if val Some(what) = usesWorkspace(m) {
+				return Err(`${file}: ${what} takes from a workspace, and the project is in none: no ${manifestFile} above it has a [workspace]`);
+			}
+			return Ok(None);
+		},
+	};
+	if root != dir && !fs.isFile(fs.join(root, manifestFile)) {
+		return Err(`${file}: package.workspace: there is no ${fs.join(root, manifestFile)}`);
+	}
+	val ws = load(root)?;
+	if root != dir && ws.member(dir).isNone() {
+		return Err(strayMember(dir, root));
+	}
+	return Ok(Some(ws));
+}
+
+// otherWorkspace returns the workspace of a package another project
+// uses, in dir with the gloss.toml m: one of loaded, by its root, or as
+// it is loaded now.
+fn otherWorkspace(loaded: Map<string, *Workspace>, dir: string, m: Manifest) Result<*Workspace, string> {
+	val root = match findWorkspace(dir, m)? {
+		Some(r) => r,
+		None => return Err(`${fs.join(dir, manifestFile)}: ${usesWorkspace(m).unwrap("it")} takes from a workspace, and the project is in none`),
+	};
+	if val Some(ws) = loaded.get(root) {
+		return Ok(ws);
+	}
+	return loadWorkspace(root);
+}
+
+// A Selection is the packages a command means.
+struct Selection {
+	args: List<string>, // as the command line names packages
+	// The projects chosen, if projects were: gloss build puts each one's
+	// programs in its directory.
+	dirs: List<string>,
+	// inWs is set if members of a workspace were chosen: with -p or
+	// --workspace, or in a workspace's root.
+	inWs: bool,
+}
+
+// selectPackages returns the packages a command names with args and its
+// -p (members) and --workspace flags, in the directory cwd. With none of
+// them, in a project's directory, they are the project's (defaultArgs);
+// in the root of a workspace that isn't a project itself, the members';
+// all is set for the commands that mean every package, not the programs.
+fn selectPackages(cwd: string, args: List<string>, members: List<string>, workspace: bool, all: bool) Result<Selection, string> {
+	if len(members) == 0 && !workspace {
+		val plain = () => {
+			val d = defaultArgs(cwd, args, all);
+			return Selection(args: d, dirs: if len(args) == 0 && len(d) > 0 { [cwd] } else { [] }, inWs: false);
+		};
+		if len(args) > 0 {
+			return Ok(plain());
+		}
+		// (Nearly every project is no workspace's root.)
+		match fs.readText(fs.join(cwd, manifestFile)) {
+			Ok(data) => if !strings.contains(data, "workspace") {
+				return Ok(plain());
+			},
+			Err(_) => return Ok(plain()),
+		}
+		val m = readManifest(cwd)?;
+		match m.workspace {
+			// A root that is a project means itself, unless it says.
+			Some(info) => if !m.isVirtual && info.defaultMembers.isNone() {
+				return Ok(plain());
+			},
+			None => return Ok(plain()),
+		}
+		val ws = loadWorkspace(cwd)?;
+		return Ok(selectProjects(cwd, ws.defaults, all));
+	}
+	if len(args) > 0 {
+		return Err("-p and --workspace choose projects, all of each one: give them or name packages, not both");
+	}
+	val pd = match findProject(cwd) {
+		Some(d) => d,
+		None => return Err(`-p and --workspace choose the projects of a workspace: there is no ${manifestFile} here or above`),
+	};
+	val m = readManifest(pd)?;
+	val projects = match projectWorkspace(pd, m, loadWorkspace)? {
+		Some(ws) => ws.members,
+		None => [&Project(dir: pd, name: m.package.name, manifest: m, deps: {}, resolved: false, err: "")],
+	};
+	var chosen: List<*Project>;
+	if workspace {
+		chosen = projects;
+	}
+	val names = strings.join(projects.map(p => p.name).collect().slice(), ", ");
+	for name in members {
+		var found = projects.filter(p => p.name == name).collect();
+		if len(found) == 0 {
+			// The name without its owner, if one project has it.
+			found = projects.filter(p => strings.hasSuffix(p.name, "/" + name)).collect();
+		}
+		if len(found) == 0 {
+			return Err(`-p ${name}: no project here has that name: there ${if len(projects) == 1 { "is" } else { "are" }} ${names}`);
+		}
+		if len(found) > 1 {
+			return Err(`-p ${name}: ${strings.join(found.map(p => p.name).collect().slice(), " and ")} have that name: give the owner too`);
+		}
+		if !chosen.contains(found[0]) {
+			chosen.push(found[0]);
+		}
+	}
+	return Ok(selectProjects(cwd, chosen, all));
+}
+
+// selectProjects returns the selection of the projects ps: each one's
+// programs (a library's packages, for one without programs), or with all
+// every package of it.
+fn selectProjects(cwd: string, ps: List<*Project>, all: bool) Selection {
+	var sel = Selection(args: [], dirs: [], inWs: true);
+	for p in ps {
+		sel.dirs.push(p.dir);
+		val rel = relPath(cwd, p.dir);
+		if all {
+			sel.args.push(rel + "/...");
+		} else if fs.list(p.dir).collect().unwrap([]).any(e => !e.isDir() && strings.hasSuffix(e.name, ".gl")) {
+			sel.args.push(rel);
+		} else if fs.isDir(fs.join(p.dir, "bin")) {
+			sel.args.push(rel + "/bin/...");
+		} else if fs.isDir(fs.join(p.dir, "lib")) {
+			sel.args.push(rel + "/lib/...");
+		}
+	}
+	return sel;
+}
+
+// projectDir returns the one of dirs that dir is in or below, or cwd.
+fn projectDir(dirs: List<string>, dir: string, cwd: string) string {
+	var best = "";
+	for d in dirs {
+		if isWithin(dir, d) && len(d) > len(best) {
+			best = d;
+		}
+	}
+	return if best == "" { cwd } else { best };
+}
+
+// addMember adds the project in dir to the members of the workspace in
+// root, unless it is one already (a * of members names it) or is in
+// exclude. It returns the path it added, or "".
+fn addMember(root: string, dir: string) Result<string, string> {
+	val file = fs.join(root, manifestFile);
+	val ws = loadWorkspace(root)?;
+	if ws.member(dir).isSome() || ws.excluded(dir) {
+		return Ok("");
+	}
+	val rel = relTo(root, dir);
+	val old = fs.readText(file).mapErr(e => e.error())?;
+	val byHand = `add ${text.quote(rel)} to the members of the [workspace] in ${file}`;
+	val edited = match insertMember(old, rel) {
+		Some(e) => e,
+		None => return Err(`${file}: gloss new could not find where members is written: ${byHand}`),
+	};
+	fs.writeAtomic(file, edited).mapErr(e => e.error())?;
+	// What was written must read as it was meant.
+	val ok = match loadWorkspace(root) {
+		Ok(w) => w.member(dir).isSome(),
+		Err(_) => false,
+	};
+	if !ok {
+		fs.writeAtomic(file, old).mapErr(e => e.error())?;
+		return Err(`${file}: gloss new could not add to members as it is written: ${byHand}`);
+	}
+	return Ok(rel);
+}
+
+// insertMember returns the text of a gloss.toml with rel added to the
+// members of its [workspace], as the file writes them: on one line, or a
+// line each. None if it can't tell where.
+fn insertMember(data: string, rel: string) Option<string> {
+	var lines = strings.split(data, "\n");
+	val entry = text.quote(rel);
+	val head = lines.findIndex(l => strings.trimSpace(l) == "[workspace]")?;
+	// The table ends at the next one.
+	var end = len(lines);
+	for i in len(lines) {
+		if i > head && end == len(lines) && strings.hasPrefix(strings.trimSpace(lines[i]), "[") {
+			end = i;
+		}
+	}
+	var at = -1;
+	for i in len(lines) {
+		if i > head && i < end && at < 0 {
+			val rest = strings.trimSpace(lines[i]);
+			if strings.hasPrefix(rest, "members") && strings.hasPrefix(strings.trimSpace(rest[len("members"):]), "=") {
+				at = i;
+			}
+		}
+	}
+	var out: List<string>;
+	if at < 0 {
+		out = lines.take(head + 1).collect().concat([`members = [${entry}]`]).concat(lines.skip(head + 1).collect());
+		return Some(strings.join(out.slice(), "\n"));
+	}
+	val line = lines[at];
+	val open = strings.index(line, "[")?;
+	if val Some(close) = strings.lastIndex(line, "]") {
+		// On one line.
+		val inner = strings.trimSpace(line[open + 1:close]);
+		val sep = if inner == "" { "" } else if strings.hasSuffix(inner, ",") { " " } else { ", " };
+		lines[at] = line[:open + 1] + inner + sep + entry + line[close:];
+		return Some(strings.join(lines.slice(), "\n"));
+	}
+	// A line each: before the line that closes the list.
+	var close = -1;
+	for i in len(lines) {
+		if i > at && i < end && close < 0 && strings.hasPrefix(strings.trimSpace(lines[i]), "]") {
+			close = i;
+		}
+	}
+	if close < 0 {
+		return None;
+	}
+	var indent = "\t";
+	if close - 1 > at {
+		val last = lines[close - 1];
+		indent = last[:len(last) - len(strings.trimLeft(last, " \t"))];
+		val t = strings.trimSpace(last);
+		if t != "" && !strings.hasSuffix(t, ",") && !strings.hasPrefix(t, "#") {
+			if strings.contains(t, "#") {
+				return None;
+			}
+			lines[close - 1] = strings.trimRight(last, " \t") + ",";
+		}
+	}
+	out = lines.take(close).collect().concat([indent + entry + ","]).concat(lines.skip(close).collect());
+	return Some(strings.join(out.slice(), "\n"));
+}
