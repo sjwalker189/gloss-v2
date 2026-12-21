@@ -4,14 +4,15 @@ No-go step 5, the last open item in Toolchain and platforms. The user
 chose on 6 Dec 2026 to go all the way: the runtime drops its
 translated-code exemption (`types.isLegacyPkg`) completely, nil pointers
 included. That reverses the 4 Dec decision to keep the exemption through
-1.0.
+1.0. Done on 21 Dec 2026: see Where it stands.
 
 ## Scope
 
 The runtime layer: `runtime` and `internal/runtime/...` (allocator, GC,
 scheduler, maps, atomics, system calls), and the small `internal`
 packages they stand on (`abi`, `goarch`, `cpu`, `bytealg`,
-`stringslite`).
+`stringslite`, and `core`, their prelude). `types.isRuntimeLayer` is
+the list.
 
 Not in scope: `runtime/debug`, `runtime/metrics`, `runtime/pprof` and
 `runtime/trace`. Only the translated toolchain imports them; they are
@@ -20,19 +21,43 @@ the rest of the toolchain's copy of Go's library. (That copy is gone
 since 2026-12-21: what the toolchain uses of them is
 `cmd/glossc/internal/pprof`, `rtrace` and `metrics`.)
 
-## Where it stands (6 Dec)
+## Where it stands (21 Dec)
 
-Checked by Gloss's rules (`glosstool idiom -stats`, or check's TestStd
-with `GLOSSSTRICT=1`):
+Done. The runtime layer is out of `isLegacyPkg` and in `isShrunkPkg`:
+the compiler checks it by Gloss's rules on every build, for every
+target, and check's TestStd checks it with the standard library (111
+of 111 packages). `runtime` and `gloss/std/sync` are `types.isTaskPkg`,
+the two packages that may write `go`, `chan`, send, receive and
+`select` among those the rules check.
 
-| Package | Errors |
-|---|---|
-| runtime | ~1,700 after bd9e4af774, 1,195 of them nil pointers |
-| internal/runtime/... | ~90 |
-| internal/abi and friends | ~45 |
+Errors by Gloss's rules (`glosstool idiom -list`, one line an error,
+with `GLOSSOS` and `GLOSSARCH` for the Linux targets), other than
+goroutines and channels in `runtime` (51 on each target, legal there
+since step 8):
 
-These counts understate the work: there are 2,399 `uintptr` uses but 64
-`uintptr` errors, and each fix uncovers the next layer.
+| After | darwin/arm64 | linux/arm64 | linux/amd64 |
+|---|---|---|---|
+| 6 Dec, bd9e4af774 | ~1,835 | | |
+| 21 Dec, 8e9fd49e11 | 181 | 311 | 342 |
+| sizeof of `T()` (d28341f78d) | 156 | 286 | 315 |
+| the scheduler (ec28c12827) | 108 | 238 | 267 |
+| a const that is a sizeof (ed618a05a1) | 104 | 230 | 259 |
+| the allocator and the collector (d61929511f) | 56 | 182 | 211 |
+| channels, select, timers, the rest (bc6cc9e649) | 0 | 131 | 160 |
+| the Linux files (0fcd7b9249) | 0 | 0 | 0 |
+
+The counts understated the work while it went on: each fix uncovers
+the next layer.
+
+What the layer still is, on purpose: of the base layer (`isBasePkg`),
+with Go's names, internal/core for a prelude, and `uintptr` and
+`rawptr` wherever unsafe is imported, which is most of it.
+
+Still exempt (`isLegacyPkg`), and not this plan's: the Go-shaped
+packages beside the runtime (`reflect`, `strconv`, `syscall`, `math`,
+`sync`, `internal/strconv`, ..., and `runtime/cgo` and
+`runtime/secret`), `gloss/...` for nil pointers, and the toolchain's
+translated back end.
 
 ## Decisions
 
@@ -165,11 +190,28 @@ self-host check and the bootstrap check.
      330 call sites in reflect, runtime and the backend), then
      internal/runtime, then runtime by subsystem (scheduler,
      allocator, GC, the rest). Done in the runtime: sudog lists,
-     channels, timers and synctest bubbles, heap spans.
+     channels, timers and synctest bubbles, heap spans; then, each
+     with the runtime's code compared function by function before and
+     after, the scheduler (ec28c12827), the allocator and the
+     collector (d61929511f; malloc_generated.gl by hand, its
+     generator not being in the tree), channels, select, timers,
+     netpoll and the rest (bc6cc9e649), and the Linux files, for arm64
+     and amd64 (0fcd7b9249). Two rules of the compiler changed for
+     it: `unsafe.sizeof(T())` measures a type that has no zero value
+     without making one (d28341f78d), and a const that is a sizeof is
+     a constant (ed618a05a1).
 8. Remove the runtime layer from `isLegacyPkg` and `isShrunkPkg`, with
    a predicate for the two packages that implement tasks (runtime and
    gloss/std/sync) keeping `go`, `chan` and `select`;
    TestStd checks it strictly from then on. It stays in `isBasePkg`: its
    prelude is internal/core (gloss/core stands on the runtime), it
    resolves its imports to the base layer, and it keeps the symbol
-   names that assembly and linknames refer to.
+   names that assembly and linknames refer to. Done: 5ea58f9566,
+   `types.isRuntimeLayer` and `types.isTaskPkg`. The layer's sources
+   are accepted by the bootstrap release, which checks them by Go's
+   rules, and by this compiler, which does not; both build the same
+   code from them (the layer's listings are the same with the
+   predicate off and on, on the three targets). One constant had to
+   be respelled: by Gloss's rules `const n = len(T().field)` is a
+   value computed at startup, where translated code had it folded
+   (mProfCycleWrap, 513101627b).
