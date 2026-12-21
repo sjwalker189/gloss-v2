@@ -346,7 +346,7 @@ earlier syntax: `glosstool v1` then brings it up to date).
   by the pointer of an `Option<*T>`), and each enum variant `V` of `T`
   has a struct type `T.V` with its payload fields at their slots' offsets.
   gdb reads variant parts itself; lldb reads them only for Rust, so
-  `command script import $GLOSSROOT/misc/gloss/lldb/gloss.py` adds
+  `command script import $GLOSS_ROOT/misc/gloss/lldb/gloss.py` adds
   formatters that print `Shape.Rect(w: 2, h: 3)`, `Some(5)`, `(1, "a")`,
   a union as the value it holds, strings and lists, and show a variant's
   payload as its children. Maps print their length only. DWARF is not
@@ -482,8 +482,8 @@ using something an older toolchain cannot compile.
 `misc/gloss/bootstrap.sh dir [goos/goarch]` makes a bootstrap toolchain
 from an installed tree, for darwin/arm64, linux/arm64 or linux/amd64. `misc/gloss/gloss-wrapper.sh` runs the toolchain from
 anywhere: symlink it onto your `PATH` as `gloss`. The gloss command
-finds its tree from its own location (`GLOSSROOT` overrides it), and
-`GLOSSOS`/`GLOSSARCH` choose the target:
+finds its tree from its own location (`GLOSS_ROOT` overrides it), and
+`GLOSS_OS`/`GLOSS_ARCH` choose the target:
 
 ```sh
 export PATH=$PWD/bin:$PATH

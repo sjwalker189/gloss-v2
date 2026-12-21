@@ -7,7 +7,7 @@ Gloss 1.0 compatibility promise covers: a companion to
 
 - `gen/` is the generator, written in Gloss. It runs
   `gloss tool glosstool doc -json` over `src/gloss/std/...` of the tree
-  ($GLOSSROOT, $GOROOT, or `gloss env GLOSSROOT`) and renders an index of
+  ($GLOSS_ROOT, or `gloss env GLOSS_ROOT`) and renders an index of
   the packages, grouped by area, and a page per package. Packages under
   an `internal` directory are left out.
 - A package page has the package's doc comment, an index of its `pub`

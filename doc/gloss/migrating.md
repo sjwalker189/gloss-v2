@@ -12,7 +12,7 @@ its `glosstool` on your code:
 
 ```sh
 boot=$(GLOSS_BOOTSTRAP_TAG=bootstrap-20261129-cf071be399 misc/gloss/fetch-bootstrap.sh)
-host=$("$boot/bin/gloss" env GOHOSTOS)_$("$boot/bin/gloss" env GOHOSTARCH)
+host=$("$boot/bin/gloss" env GOHOSTOS)_$("$boot/bin/gloss" env GOHOSTARCH) # (that release's names)
 "$boot/pkg/tool/$host/glosstool" v1 ./...
 ```
 
@@ -88,10 +88,9 @@ These changes have no tool and are made by hand:
   is `@noinline`, `//go:nosplit` is `@nosplit`, `//go:linkname x pkg.y`
   is `@linkname("pkg.y")`, and so on. `//go:embed f` is `#embed("f")`.
   `//go:` lines are errors.
-- The `gloss` command is no longer Go's. Its environment is
-  `GLOSSROOT`, `GLOSSOS`, `GLOSSARCH` and `GLOSSCACHE`; the `GO*`
-  variables are ignored. `gloss env GOHOSTOS` and `GOHOSTARCH` still
-  answer, for scripts.
+- The `gloss` command is no longer Go's, and Go's `GO*` variables are
+  ignored. Its environment is `GLOSS_ROOT`, `GLOSS_OS`, `GLOSS_ARCH` and
+  `GLOSS_CACHE` (section 7 has every name).
 - Debug with lldb (or gdb on Linux), not Delve: the debug information
   no longer says its language is Go. `misc/gloss/dlv` is gone; load
   `misc/gloss/lldb/gloss.py` in lldb instead of `gloss.star` in Delve.
@@ -131,3 +130,88 @@ directory. It leaves `List(x)` and `Map(x)` alone in a package that
 declares its own `List` or `Map`, and it doesn't touch comments. The old
 forms are errors that name the new one: `write List<int>, not []int`,
 `write xs, not List(xs): every list has List's methods`.
+
+## 7. Environment variables (by hand)
+
+Every environment variable Gloss reads is named `GLOSS_<NAME>`, with an
+underscore: the `gloss` command's, the compiler's, assembler's and
+linker's, and those the runtime of every built program reads. Before,
+some were Go's (`GOMAXPROCS`, `GODEBUG`) and some were Gloss's without
+the underscore (`GLOSSROOT`, `GLOSSOS`).
+
+**The old names are ignored.** Nothing reads them, there is no fallback
+and no warning: a script that still sets `GLOSSOS=linux` builds for the
+machine it runs on, and a service started with `GOMAXPROCS=4` uses every
+processor. Rename them where they are set: shell profiles, scripts, CI
+configuration, service units, container images and editor settings.
+
+The `gloss` command (`gloss env` prints the first eight, by these names
+only):
+
+| Before | Now |
+|---|---|
+| `GLOSSROOT`, `GOROOT` | `GLOSS_ROOT` |
+| `GLOSSOS`, `GOOS` | `GLOSS_OS` |
+| `GLOSSARCH`, `GOARCH` | `GLOSS_ARCH` |
+| `GLOSSHOSTOS`, `GOHOSTOS` | `GLOSS_HOST_OS` |
+| `GLOSSHOSTARCH`, `GOHOSTARCH` | `GLOSS_HOST_ARCH` |
+| `GLOSSCACHE`, `GOCACHE` | `GLOSS_CACHE` |
+| `GLOSSTOOLDIR`, `GOTOOLDIR` | `GLOSS_TOOLDIR` |
+| `GLOSSVERSION`, `GOVERSION` | `GLOSS_VERSION` |
+| `GLOSSPACKAGES` | `GLOSS_PACKAGES` |
+| `GLOSSBIN` | `GLOSS_BIN` |
+
+Programs built by Gloss (the runtime):
+
+| Before | Now |
+|---|---|
+| `GOMAXPROCS` | `GLOSS_MAXPROCS` |
+| `GOGC` | `GLOSS_GC` |
+| `GOMEMLIMIT` | `GLOSS_MEMLIMIT` |
+| `GODEBUG` | `GLOSS_DEBUG` |
+| `GOTRACEBACK` | `GLOSS_TRACEBACK` |
+| `GOROOT` (what `runtime.GOROOT` reports) | `GLOSS_ROOT` |
+
+The settings inside `GLOSS_DEBUG` keep their names
+(`GLOSS_DEBUG=gctrace=1`), and so do the values of the others
+(`GLOSS_GC=off`, `GLOSS_TRACEBACK=all`, `GLOSS_MEMLIMIT=2GiB`).
+
+The compiler, assembler and linker, run by themselves (`gloss build`
+doesn't pass the first five on, as it didn't before: the build cache
+doesn't key by them):
+
+| Before | Now |
+|---|---|
+| `GOEXPERIMENT` | `GLOSS_EXPERIMENT` |
+| `GO386`, `GOAMD64`, `GOARM`, `GOARM64` | `GLOSS_386`, `GLOSS_AMD64`, `GLOSS_ARM`, `GLOSS_ARM64` |
+| `GOMIPS`, `GOMIPS64`, `GOPPC64`, `GORISCV64`, `GOWASM` | `GLOSS_MIPS`, `GLOSS_MIPS64`, `GLOSS_PPC64`, `GLOSS_RISCV64`, `GLOSS_WASM` |
+| `GOFIPS140` | `GLOSS_FIPS140` |
+| `GO_EXTLINK_ENABLED` | `GLOSS_EXTLINK_ENABLED` |
+| `GOCOMPILEDEBUG` | `GLOSS_COMPILEDEBUG` |
+| `GOSSAFUNC`, `GOSSADIR` | `GLOSS_SSAFUNC`, `GLOSS_SSADIR` |
+| `GOCLOBBERDEADHASH` | `GLOSS_CLOBBERDEADHASH` |
+| `GLOSSFRONTPROF`, `GLOSSFRONTTIME` | `GLOSS_FRONT_PROF`, `GLOSS_FRONT_TIME` |
+
+The toolchain's own tests:
+
+| Before | Now |
+|---|---|
+| `GLOSSTREE` | `GLOSS_TREE` |
+| `GLOSSSTRICT` | `GLOSS_STRICT` |
+| `GLOSSSURVEY`, `GLOSSPROG`, `GLOSSBYEXAMPLE` | `GLOSS_SURVEY`, `GLOSS_PROG`, `GLOSS_BYEXAMPLE` |
+
+`GOFLAGS`, `GOPATH`, `GOTOOLCHAIN` and `GORACE` have no successor: Gloss
+never read them. The names that already had the underscore are
+unchanged: `GLOSS_BOOTSTRAP` (and `_TAG`, `_REPO`), `GLOSS_HOT`,
+`GLOSS_UPDATE`, `GLOSS_GOLDEN_UPDATE`, `GLOSS_TLS_NETWORK` and the
+`GLOSS_GUI_...` family.
+
+What is not an environment variable keeps its name: `runtime.GOMAXPROCS`,
+`runtime.GOOS` and `runtime.GOARCH`, the assembler's `GOOS_linux`,
+`GOARCH_arm64` and `GOAMD64_v3` macros, and `#build` terms.
+
+A bootstrap release from before this change (up to
+`bootstrap-20261221-51c4169ff0`) reads the old names, so
+`misc/gloss/install.sh` sets both for it. If you run such a release's
+`gloss` yourself, as the example at the top of this page does, give it
+the names it knows.

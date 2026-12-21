@@ -187,7 +187,7 @@ package's repository. Programs that use a package don't run its tests.
 
 ## The cache
 
-Packages from git are kept in `$GLOSSPACKAGES`, or `gloss-packages` in
+Packages from git are kept in `$GLOSS_PACKAGES`, or `gloss-packages` in
 your cache directory (`~/Library/Caches` on macOS, `~/.cache` on
 Linux). Each project uses the same cache:
 

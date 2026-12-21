@@ -133,10 +133,10 @@ Fuzz the parser against v1's, as glosstool already does.
 
 **Status (2026-11-27):** the correctness gates pass; the speed gate
 doesn't yet.
-- test/gloss: 59 of 59 run programs match (`GLOSSSURVEY=1 gloss test -run
+- test/gloss: 59 of 59 run programs match (`GLOSS_SURVEY=1 gloss test -run
   UnitSurvey ./unified` in cmd/glossc).
 - byexample: 80 of 80 runnable examples match v1's output
-  (`GLOSSBYEXAMPLE=1 gloss test -run ByExample ./unified`).
+  (`GLOSS_BYEXAMPLE=1 gloss test -run ByExample ./unified`).
 - gloss/std: 18 of 18 packages' tests pass compiled by glossc's front end
   (`misc/gloss/frontend-test.sh`). It runs glossc with `GLOSSFRONT`, which
   makes glossc check the named packages itself and hand the unit to v1's
@@ -150,7 +150,7 @@ doesn't yet.
   - Most of the gain came from the enum layout (below), which shrank
     ast.Expr from 456 bytes to 24. What's left is spread across the
     writer and the parser.
-  - Tools: `GLOSSFRONTTIME`, `GLOSSFRONTPROF`, TestFrontBench
+  - Tools: `GLOSS_FRONT_TIME`, `GLOSS_FRONT_PROF`, TestFrontBench
     (FRONTBENCH=path,path) and TestWriteBench.
 - Enum layout (decided 2026-11-27). v1's layout is kept, with one
   change: a payload field of a named struct or array type gets a slot of

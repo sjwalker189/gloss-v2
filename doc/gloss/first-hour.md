@@ -217,7 +217,7 @@ exact commits. [Projects and packages](packages.md) has the details.
 
 ```sh
 gloss fmt .       # formats in place, and names the files it changed
-GLOSSOS=linux GLOSSARCH=amd64 gloss build -o wordcount-linux .
+GLOSS_OS=linux GLOSS_ARCH=amd64 gloss build -o wordcount-linux .
 ```
 
 The second builds a Linux program from any machine. It links nothing

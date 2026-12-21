@@ -22,7 +22,7 @@ meaning before Gloss 2, and there is no plan for a Gloss 2.
   `Stream`, `Bytes` and their methods, and the built-in functions.
 - **The `gloss` command**: `build`, `run`, `test`, `fmt`, `install`,
   `list`, `clean`, `env`, `version` and `lsp`, their documented flags,
-  and `GLOSSOS`, `GLOSSARCH`, `GLOSSROOT` and `GLOSSCACHE`.
+  and `GLOSS_OS`, `GLOSS_ARCH`, `GLOSS_ROOT` and `GLOSS_CACHE`.
 - **The platforms** 1.0 ships on: darwin/arm64, linux/arm64 and
   linux/amd64. One is dropped only when its vendor has stopped
   supporting it, and a release ahead says so.

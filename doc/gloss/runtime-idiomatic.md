@@ -31,7 +31,7 @@ the two packages that may write `go`, `chan`, send, receive and
 `select` among those the rules check.
 
 Errors by Gloss's rules (`glosstool idiom -list`, one line an error,
-with `GLOSSOS` and `GLOSSARCH` for the Linux targets), other than
+with `GLOSS_OS` and `GLOSS_ARCH` for the Linux targets), other than
 goroutines and channels in `runtime` (51 on each target, legal there
 since step 8):
 

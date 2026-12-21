@@ -73,10 +73,11 @@ export PATH=$PWD/bin:$PATH
 ln -s "$PWD/misc/gloss/gloss-wrapper.sh" ~/.local/bin/gloss   # any directory on PATH
 ```
 
-`GLOSSROOT` overrides the tree; `gloss env` shows the configuration
-(`GLOSSROOT`, `GLOSSOS`/`GLOSSARCH`, the target, and `GLOSSCACHE`, the
-build cache). Go's variables (`GOROOT`, `GOOS`, ...) mean nothing to it,
-so a stock Go's don't get in the way.
+`GLOSS_ROOT` overrides the tree; `gloss env` shows the configuration
+(`GLOSS_ROOT`, `GLOSS_OS`/`GLOSS_ARCH`, the target, and `GLOSS_CACHE`, the
+build cache). Every variable Gloss reads is named `GLOSS_...`: Go's
+(`GOROOT`, `GOOS`, ...) mean nothing to it, so a stock Go's don't get in
+the way.
 
 ### 4. Check it works
 
@@ -175,7 +176,7 @@ change to the compiler, the runtime or the standard library
 | Symptom | Fix |
 |---|---|
 | `install.sh: no Gloss toolchain to build with` | Ensure `curl` or `wget` is installed and you can reach GitHub, or point `GLOSS_BOOTSTRAP` at a toolchain directory made with `misc/gloss/bootstrap.sh` |
-| `gloss` can't find the Gloss tree | Run the checkout's `bin/gloss` (or a link to it), or set `GLOSSROOT` to the checkout |
+| `gloss` can't find the Gloss tree | Run the checkout's `bin/gloss` (or a link to it), or set `GLOSS_ROOT` to the checkout |
 | Your installed toolchain can't build an older commit | Build with the release made around that commit (see the [releases page](https://github.com/sjwalker189/gloss-v2/releases)): `GLOSS_BOOTSTRAP=$(GLOSS_BOOTSTRAP_TAG=bootstrap-<date>-<commit> misc/gloss/fetch-bootstrap.sh) misc/gloss/install.sh` |
 | Build changes don't show up in the editor | Run `misc/gloss/install.sh` again, then restart the language server |
 
