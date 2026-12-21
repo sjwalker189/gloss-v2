@@ -6,7 +6,7 @@
 # dist.sh packages this checkout's installed toolchain (install.sh's) for
 # the machine it was built on, as a release's assets:
 #
-#	misc/gloss/dist.sh outdir tag
+#	scripts/dist.sh outdir tag
 #
 # outdir gets gloss-<version>-<goos>-<goarch>.tar.gz (the version is the
 # tag, without a bootstrap- prefix), a distribution (the
@@ -25,7 +25,7 @@ goos=$("$root/bin/gloss" env GLOSS_HOST_OS)
 goarch=$("$root/bin/gloss" env GLOSS_HOST_ARCH)
 host=${goos}_$goarch
 if [ ! -x "$root/pkg/tool/$host/glossc" ]; then
-	echo "dist.sh: no toolchain installed for $host (run misc/gloss/install.sh)" >&2
+	echo "dist.sh: no toolchain installed for $host (run scripts/install.sh)" >&2
 	exit 2
 fi
 work=$(mktemp -d)

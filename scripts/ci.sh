@@ -6,10 +6,10 @@
 # ci.sh runs on this machine what .github/workflows/ci.yml runs on
 # GitHub's, in the same order, for this machine's platform:
 #
-#	misc/gloss/ci.sh           # every check
-#	misc/gloss/ci.sh -quick    # without the three performance gates
+#	scripts/ci.sh           # every check
+#	scripts/ci.sh -quick    # without the three performance gates
 #
-# It builds the toolchain of this checkout into it (misc/gloss/install.sh,
+# It builds the toolchain of this checkout into it (scripts/install.sh,
 # from the newest bootstrap release, fetched if the cache lacks it; or
 # from $GLOSS_BOOTSTRAP), so it changes bin/ and pkg/. It
 # stops at the first check that fails and says which; the performance

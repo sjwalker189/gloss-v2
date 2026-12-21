@@ -4,7 +4,7 @@
 # selection, drag and drop (XDND, between two of them) and an input
 # method (a stand-in IBus) reach it; the screenshot is left in
 # $HOME/.cache/gloss-x11/x11.png.
-# Usage: misc/gloss/ui/linux/x11.sh [arm64|amd64]
+# Usage: ui/tests/linux/x11.sh [arm64|amd64]
 set -e
 arch=${1:-arm64}
 here=$(cd "$(dirname "$0")" && pwd)

@@ -2,7 +2,7 @@
 # Runs a Gloss interface on a headless Wayland compositor (sway, in a
 # container) and checks typing and clicking reach it; the screenshot is
 # left in $HOME/.cache/gloss-wayland/wayland-input.png.
-# Usage: misc/gloss/ui/linux/wayland.sh [arm64|amd64]
+# Usage: ui/tests/linux/wayland.sh [arm64|amd64]
 set -e
 arch=${1:-arm64}
 here=$(cd "$(dirname "$0")" && pwd)

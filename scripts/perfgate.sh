@@ -4,12 +4,12 @@
 # license that can be found in the LICENSE file.
 
 # perfgate.sh runs the two performance gates against the release that
-# misc/gloss/perf/anchor pins, with the anchor's limits: compile time
-# (misc/gloss/compiletime.sh) and the speed of built programs
-# (misc/gloss/runtime.sh). It fetches the pinned release
-# (misc/gloss/fetch-bootstrap.sh) when the cache doesn't have it.
+# tools/perf/anchor pins, with the anchor's limits: compile time
+# (scripts/compiletime.sh) and the speed of built programs
+# (scripts/runtime.sh). It fetches the pinned release
+# (scripts/fetch-bootstrap.sh) when the cache doesn't have it.
 #
-#	misc/gloss/perfgate.sh [compile|runtime]
+#	scripts/perfgate.sh [compile|runtime]
 set -euo pipefail
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 . "$here/layout.sh"

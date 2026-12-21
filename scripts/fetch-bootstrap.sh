@@ -5,10 +5,10 @@
 
 # fetch-bootstrap.sh downloads a bootstrap toolchain for this machine from
 # the repository's GitHub releases (the release workflow publishes them:
-# misc/gloss/release-bootstrap.sh), checks it against the release's SHA256SUMS, unpacks it
+# scripts/release-bootstrap.sh), checks it against the release's SHA256SUMS, unpacks it
 # into a cache, and prints its directory, for GLOSS_BOOTSTRAP:
 #
-#	GLOSS_BOOTSTRAP=$(misc/gloss/fetch-bootstrap.sh) misc/gloss/install.sh
+#	GLOSS_BOOTSTRAP=$(scripts/fetch-bootstrap.sh) scripts/install.sh
 #
 # install.sh runs it itself when it has no toolchain to build with.
 #

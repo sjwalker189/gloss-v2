@@ -8,7 +8,7 @@ tasks, channels and object literals in `tour.gl`), with benchmarks and
 checksum tests:
 
 ```sh
-cd misc/gloss/perf
+cd tools/perf
 gloss test -run Checksums -v ./glbench
 gloss test -c -o /tmp/gl.test ./glbench
 for i in $(seq 10); do
@@ -39,8 +39,8 @@ these benchmarks (`../runtime.sh`), both against the pinned release and
 both counting what earlier pins used up.
 
 ```sh
-misc/gloss/perfgate.sh           # both
-misc/gloss/perfgate.sh runtime   # one
+scripts/perfgate.sh           # both
+scripts/perfgate.sh runtime   # one
 ```
 
 ## Abstractions that cost nothing

@@ -11,7 +11,7 @@ The tools of sections 1 to 3 are not in the current toolchain (section
 its `glosstool` on your code:
 
 ```sh
-boot=$(GLOSS_BOOTSTRAP_TAG=bootstrap-20261129-cf071be399 misc/gloss/fetch-bootstrap.sh)
+boot=$(GLOSS_BOOTSTRAP_TAG=bootstrap-20261129-cf071be399 scripts/fetch-bootstrap.sh)
 host=$("$boot/bin/gloss" env GOHOSTOS)_$("$boot/bin/gloss" env GOHOSTARCH) # (that release's names)
 "$boot/pkg/tool/$host/glosstool" v1 ./...
 ```
@@ -79,7 +79,7 @@ These changes have no tool and are made by hand:
 - There are no Go modules: delete `gloss.mod` and `gloss.sum`. A program
   imports its own packages by their path from its root (`import parser;`),
   and other projects by owner and name through a `gloss.toml`
-  (doc/gloss/packages.md);
+  (docs/packages.md);
   the `package` clause is optional (`main` when the package has
   `fn main`, otherwise the directory's name).
 - Build constraints are `#build expr` (`#build darwin || linux`), not
@@ -92,8 +92,8 @@ These changes have no tool and are made by hand:
   ignored. Its environment is `GLOSS_ROOT`, `GLOSS_OS`, `GLOSS_ARCH` and
   `GLOSS_CACHE` (section 7 has every name).
 - Debug with lldb (or gdb on Linux), not Delve: the debug information
-  no longer says its language is Go. `misc/gloss/dlv` is gone; load
-  `misc/gloss/lldb/gloss.py` in lldb instead of `gloss.star` in Delve.
+  no longer says its language is Go. `scripts/dlv` is gone; load
+  `scripts/lldb/gloss.py` in lldb instead of `gloss.star` in Delve.
 
 ## 5. Go packages
 
@@ -214,7 +214,7 @@ see the next section.
 
 A bootstrap release from before this change (up to
 `bootstrap-20261221-51c4169ff0`) reads the old names, so
-`misc/gloss/install.sh` sets both for it. If you run such a release's
+`scripts/install.sh` sets both for it. If you run such a release's
 `gloss` yourself, as the example at the top of this page does, give it
 the names it knows.
 

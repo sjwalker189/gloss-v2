@@ -8,7 +8,7 @@
 # to build the same sources: both compile, assemble and link this tree's
 # cmd/glossc and everything it imports, from scratch (-a).
 #
-#	misc/gloss/compiletime.sh [-max ratio] [-spent ratio] [-runs n] bootstrap-dir
+#	scripts/compiletime.sh [-max ratio] [-spent ratio] [-runs n] bootstrap-dir
 #
 # The runs alternate between the two toolchains, so drift in the
 # machine's speed shows up in both. It measures CPU time (user and
@@ -16,9 +16,9 @@
 # changes less than the time on the clock; it prints the least of each
 # toolchain's runs and their ratio, and fails when the ratio times
 # -spent (default 1) is more than -max (default 1.10, so 10%).
-# misc/gloss/perfgate.sh runs it with the anchor's numbers.
+# scripts/perfgate.sh runs it with the anchor's numbers.
 # bootstrap-dir is a toolchain as install.sh takes it
-# (misc/gloss/fetch-bootstrap.sh prints one).
+# (scripts/fetch-bootstrap.sh prints one).
 set -euo pipefail
 max=1.10
 spent=1

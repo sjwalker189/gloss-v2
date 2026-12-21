@@ -6,7 +6,7 @@
 
 Load them in a session with
 
-    (lldb) command script import $GLOSS_ROOT/misc/gloss/lldb/gloss.py
+    (lldb) command script import $GLOSS_ROOT/scripts/lldb/gloss.py
 
 (gloss env GLOSS_ROOT prints the directory), or add that line to
 ~/.lldbinit. Values then print as Gloss writes them:

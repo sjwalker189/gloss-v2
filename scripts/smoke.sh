@@ -7,7 +7,7 @@
 # its gloss, with no GLOSS_ROOT set, says its version, builds and runs a
 # program, and runs a package's tests.
 #
-#	misc/gloss/smoke.sh gloss-<tag>-<goos>-<goarch>.tar.gz
+#	scripts/smoke.sh gloss-<tag>-<goos>-<goarch>.tar.gz
 set -e
 tarball=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 work=$(mktemp -d)

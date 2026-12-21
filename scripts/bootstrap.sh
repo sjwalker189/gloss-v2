@@ -8,7 +8,7 @@
 # (GLOSS_BOOTSTRAP=dir). It is this checkout's installed toolchain, built
 # for the system given (default: this one):
 #
-#	misc/gloss/bootstrap.sh dir [goos/goarch]
+#	scripts/bootstrap.sh dir [goos/goarch]
 #
 # dir gets bin/gloss and pkg/tool/<goos>_<goarch>/{glossc,glossasm,
 # glosslink,glosstool}.

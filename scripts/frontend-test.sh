@@ -4,13 +4,13 @@
 # license that can be found in the LICENSE file.
 
 # frontend-test.sh runs packages' tests with the glossc of this checkout
-# (doc/gloss/selfhost.md): it builds cmd/glossc, then runs gloss test with
+# (docs/history/selfhost.md): it builds cmd/glossc, then runs gloss test with
 # that glossc as the compiler (-toolexec), so a change to the front end is
 # tested without installing it. A fresh build cache keeps other objects
 # out.
 #
-#	misc/gloss/frontend-test.sh                     # gloss/...
-#	misc/gloss/frontend-test.sh gloss/std/internal/strings
+#	scripts/frontend-test.sh                     # gloss/...
+#	scripts/frontend-test.sh gloss/std/internal/strings
 set -e
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 . "$here/layout.sh"

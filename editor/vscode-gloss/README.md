@@ -15,7 +15,7 @@ files:
 ## Requirements
 
 The `gloss` command on your `PATH` (see the repository's
-doc/gloss/first-hour.md), or its path in the `gloss.path` setting.
+docs/first-hour.md), or its path in the `gloss.path` setting.
 
 ## Settings
 

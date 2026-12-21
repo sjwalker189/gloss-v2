@@ -4,17 +4,17 @@ Gloss is a language with sum types, unions, tuples, arrow functions,
 exhaustive pattern matching and an implicit context, with Go's compile
 times and runtime performance. It began as a fork of the Go toolchain
 (go1.27.0); it is now written in Gloss: the compiler, assembler, linker,
-build command, runtime and libraries (doc/gloss/selfhost.md). The design is
-in [doc/gloss/plan.md](doc/gloss/plan.md).
+build command, runtime and libraries (docs/history/selfhost.md). The design is
+in [docs/history/plan.md](docs/history/plan.md).
 
 **Direction.** The compiler's back end, the runtime and the base library
 are Go's, translated to Gloss and still written in Go's style. glossc's
-own front end (`src/cmd/glossc/syntax`, `cst`, `ast`) is to replace the
+own front end (`compiler/lib/syntax`, `cst`, `ast`) is to replace the
 translated parser and type checker.
 
 ## The language
 
-> **The language is defined by [doc/gloss/reference.md](doc/gloss/reference.md).**
+> **The language is defined by [docs/reference.md](docs/reference.md).**
 > This section is an older summary: its examples predate the `;` syntax
 > and some of what it says has changed. It is kept for its notes on how
 > features are implemented, until those move elsewhere.
@@ -210,7 +210,7 @@ fn validate(o: Order) Result<Order, error> { todo "check stock levels" }
 | Implicit context | `context`: deadline, done channel, logger, values; stored in the task; inherited by new tasks |
 | Template literals | `` `hello ${name}, ${n + 1}` ``: backtick strings interpolate `${expr}` (strings as they are, other values as `fmt.sprint` formats them, enums and tuples included); `\${` is a literal `${`; without `${` they are Go raw strings |
 | Multiline strings | a `"..."` string may span lines: each line break is a `\n` in its value (a `\r\n` too); escapes work as usual |
-| Elements | written as in JSX: `<Div class="x" onClick={f}>text {x}</Div>`, `<Br/>`, fragments `<>...</>`. A tag is a struct type or a function in scope (`<html.Div>`, `<greeting>`, `<widgets.Card>`). For a type, the element constructs it, each attribute setting the field of its name by the field's type: a reactive property (an enum with variants `Static(T)` and `Reactive(fn() T)`, gloss/ui's `Prop`) gets `.Static("text")` or `.Reactive(() => x)`, an `Option` field `Some(x)`, other fields `x`; a bare attribute is `true`; an unknown or dashed name (`data-id`) goes to the `attrs` map; children go to `children` (a list of `Node<I>`), text between tags (trimmed as in JSX) as that package's `text`, and `{x}` as its `child` (nodes, lists of nodes, or text). A function tag is a lazy component: `<F a={x}>c</F>` is `component(() => F(a: x, children: [c]))`, for a function named `F` or `f`, written as it is declared. See [doc/gloss/ui.md](doc/gloss/ui.md) |
+| Elements | written as in JSX: `<Div class="x" onClick={f}>text {x}</Div>`, `<Br/>`, fragments `<>...</>`. A tag is a struct type or a function in scope (`<html.Div>`, `<greeting>`, `<widgets.Card>`). For a type, the element constructs it, each attribute setting the field of its name by the field's type: a reactive property (an enum with variants `Static(T)` and `Reactive(fn() T)`, gloss/ui's `Prop`) gets `.Static("text")` or `.Reactive(() => x)`, an `Option` field `Some(x)`, other fields `x`; a bare attribute is `true`; an unknown or dashed name (`data-id`) goes to the `attrs` map; children go to `children` (a list of `Node<I>`), text between tags (trimmed as in JSX) as that package's `text`, and `{x}` as its `child` (nodes, lists of nodes, or text). A function tag is a lazy component: `<F a={x}>c</F>` is `component(() => F(a: x, children: [c]))`, for a function named `F` or `f`, written as it is declared. See [docs/ui.md](docs/ui.md) |
 | Keywords as names | a struct field, a label and an object-literal key may be a keyword: `struct Input { type: string; for: string }`, `Input(type: "text")`, `x.type` |
 | `echo` | `echo x` (or `echo(x)`) prints `file:line` and `x` in Gloss syntax (`inspect(x)`) to standard error and evaluates to `x`; the compiler warns about each one |
 | `todo` | `todo` and `todo "message"` (the message is the rest of the expression: `todo "area of " + name`): an expression of any (expected) type, or a statement ending a function, that panics if evaluated; the compiler warns about each one. `todo("message")` is an error |
@@ -259,8 +259,8 @@ its own standard library is small.
 
 ### The standard library
 
-Gloss's standard library is written for Gloss (`src/gloss/std`; design
-and status in [doc/gloss/stdlib-v2.md](doc/gloss/stdlib-v2.md)): fallible
+Gloss's standard library is written for Gloss (`std/lib`; design
+and status in [docs/history/stdlib-v2.md](docs/history/stdlib-v2.md)): fallible
 calls return `Result`s with each package's own error enum, absence is an
 `Option`, many values are an `Iterator` or, when the source can fail partway, a
 `Stream`, the common case is one call, and the context carries deadlines,
@@ -329,7 +329,7 @@ earlier syntax: `glosstool v1` then brings it up to date).
   `-fuzz=FuzzCompiler` fuzzes `gloss build` against it: the compiler must
   not crash, and must report the errors the language server does, at the
   same places (`TestDiagnosticsAgree` checks that for every program of
-  `test/gloss` and `doc/byexample`).
+  `compiler/tests` and `docs/byexample`).
 - `fmt` prints Gloss values as Gloss writes them: `Shape.Rect(w: 2, h: 3)`,
   `(1, "a")` as `(1, a)`, a union as the value it holds, `void()`, and
   `Ok()` for `Ok(void())`; `%#v` writes Gloss literals (`Point(x: 1, y: 2)`,
@@ -347,7 +347,7 @@ earlier syntax: `glosstool v1` then brings it up to date).
   by the pointer of an `Option<*T>`), and each enum variant `V` of `T`
   has a struct type `T.V` with its payload fields at their slots' offsets.
   gdb reads variant parts itself; lldb reads them only for Rust, so
-  `command script import $GLOSS_ROOT/misc/gloss/lldb/gloss.py` adds
+  `command script import $GLOSS_ROOT/scripts/lldb/gloss.py` adds
   formatters that print `Shape.Rect(w: 2, h: 3)`, `Some(5)`, `(1, "a")`,
   a union as the value it holds, strings and lists, and show a variant's
   payload as its children. Maps print their length only. DWARF is not
@@ -410,8 +410,8 @@ earlier syntax: `glosstool v1` then brings it up to date).
   `List<T>([...])`; comments between a literal's type and its `{` are
   lost; an elided `{...}` inside an inferred literal becomes a tuple or
   struct value even if it was a list.
-- `doc/byexample` is Gloss by Example, a static site of runnable examples
-  (`gloss run ./doc/byexample/gen` regenerates it).
+- `docs/byexample` is Gloss by Example, a static site of runnable examples
+  (`gloss run ./docs/byexample/gen` regenerates it).
 
 ### Not yet supported
 
@@ -474,20 +474,20 @@ tree, in two stages, and installs it (`bin/gloss`, and `glossc`,
 `glossasm`, `glosslink` and `glosstool` in `pkg/tool/<os>_<arch>`):
 
 ```sh
-misc/gloss/install.sh                                   # with the toolchain installed here
-GLOSS_BOOTSTRAP=/path/to/toolchain misc/gloss/install.sh  # with a toolchain from elsewhere
+scripts/install.sh                                   # with the toolchain installed here
+GLOSS_BOOTSTRAP=/path/to/toolchain scripts/install.sh  # with a toolchain from elsewhere
 ```
 
 On a fresh checkout, with no toolchain installed and no `GLOSS_BOOTSTRAP`,
 `install.sh` downloads a bootstrap toolchain for this machine from the
 repository's newest `bootstrap-*` GitHub release
-(`misc/gloss/fetch-bootstrap.sh`; it caches the
-toolchain in `~/.cache/gloss`). `misc/gloss/release-bootstrap.sh`
+(`scripts/fetch-bootstrap.sh`; it caches the
+toolchain in `~/.cache/gloss`). `scripts/release-bootstrap.sh`
 publishes a new one from HEAD; do so when the compiler's source starts
 using something an older toolchain cannot compile.
 
-`misc/gloss/bootstrap.sh dir [goos/goarch]` makes a bootstrap toolchain
-from an installed tree, for darwin/arm64, linux/arm64 or linux/amd64. `misc/gloss/gloss-wrapper.sh` runs the toolchain from
+`scripts/bootstrap.sh dir [goos/goarch]` makes a bootstrap toolchain
+from an installed tree, for darwin/arm64, linux/arm64 or linux/amd64. `scripts/gloss-wrapper.sh` runs the toolchain from
 anywhere: symlink it onto your `PATH` as `gloss`. The gloss command
 finds its tree from its own location (`GLOSS_ROOT` overrides it), and
 `GLOSS_OS`/`GLOSS_ARCH` choose the target:
@@ -499,10 +499,10 @@ export PATH=$PWD/bin:$PATH
 ## Testing
 
 ```sh
-misc/gloss/selfhost.bash                 # the toolchain builds itself: stage 1 and 2 the same bytes
-gloss run ./misc/gloss/testgloss         # test/gloss/*.gl (run and errorcheck tests)
+scripts/selfhost.bash                 # the toolchain builds itself: stage 1 and 2 the same bytes
+gloss run ./tools/bin/testgloss         # compiler/tests/*.gl (run and errorcheck tests)
 gloss test gloss/... cmd/glossc/...
-cd doc/byexample && gloss run ./gen      # every Gloss by Example program
+cd docs/byexample && gloss run ./gen      # every Gloss by Example program
 ```
 
 A fuzz test, `pub fn fuzzName(f *testing.F)`, runs its seed inputs (and
@@ -522,16 +522,16 @@ reader, compress, crypto/x509 and time.
 
 | What | Where |
 |---|---|
-| The toolchain's commands | `src/cmd/glossc` (glossc), `glossasm`, `glosslink`, `glosstool`, `gloss` |
-| Parser (`GlossMode`, new nodes, keyword declarations, `extend`) | `src/cmd/glossc/backend/syntax` |
-| Type checking | `src/cmd/glossc/backend/types2` (`gloss*.gl`) |
-| Lowering to IR, middle and back end | `src/cmd/glossc/backend/{noder,ssa,ssagen,...}` |
-| Build command (`gloss`) | `src/cmd/glossc/build` |
-| Formatter and language server | `src/cmd/glossc/format`, `src/cmd/glossc/lsp`; `gloss fmt`, `gloss lsp` |
-| glossc's own front end (replacing the translated one) | `src/cmd/glossc/{syntax,cst,ast}` |
-| Prelude (`Option`, `Result`, collections, `Iterator`, `Context`) | `src/gloss/core` |
-| Standard library | `src/gloss/std`, and `src/gloss/sys` below it |
-| Base layer: the runtime (Gloss's rules, Go's names) and the Go-shaped packages beside it (Go's rules) | `src/runtime`, `src/internal/runtime`, `src/reflect`, `src/strconv`, ... |
-| `.gl` file facts shared by the build command and the compiler | `src/internal/gloss` |
+| The toolchain's commands | `compiler` (glossc), `glossasm`, `glosslink`, `glosstool`, `gloss` |
+| Parser (`GlossMode`, new nodes, keyword declarations, `extend`) | `compiler/lib/backend/syntax` |
+| Type checking | `compiler/lib/backend/types2` (`gloss*.gl`) |
+| Lowering to IR, middle and back end | `compiler/lib/backend/{noder,ssa,ssagen,...}` |
+| Build command (`gloss`) | `compiler/lib/build` |
+| Formatter and language server | `compiler/lib/format`, `compiler/lib/lsp`; `gloss fmt`, `gloss lsp` |
+| glossc's own front end (replacing the translated one) | `compiler/lib/{syntax,cst,ast}` |
+| Prelude (`Option`, `Result`, collections, `Iterator`, `Context`) | `prelude/lib` |
+| Standard library | `std/lib`, and `sys/lib` below it |
+| Base layer: the runtime (Gloss's rules, Go's names) and the Go-shaped packages beside it (Go's rules) | `runtime/lib`, `runtime/lib/internal/runtime`, `runtime/lib/reflect`, `runtime/lib/strconv`, ... |
+| `.gl` file facts shared by the build command and the compiler | `runtime/lib/internal/gloss` |
 | Tree-sitter grammar | `editor/tree-sitter-gloss` |
-| Tests | `test/gloss`, `src/gloss/**/*_test.gl`, `src/cmd/glossc/**/*_test.gl` |
+| Tests | `compiler/tests`, `{std,sys,ui}/lib/**/*_test.gl`, `compiler/lib/**/*_test.gl` |

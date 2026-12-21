@@ -1,7 +1,7 @@
 # Gloss 1 and the future of Gloss programs
 
 It follows the decisions of 4 and 20 December 2026 and
-`doc/gloss/releases.md`.
+`docs/releases.md`.
 
 ## The promise
 

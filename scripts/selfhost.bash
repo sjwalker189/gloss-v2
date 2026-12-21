@@ -3,7 +3,7 @@
 # Use of this source code is governed by a BSD-style
 # license that can be found in the LICENSE file.
 
-# selfhost.bash checks that Gloss builds itself (doc/gloss/selfhost.md).
+# selfhost.bash checks that Gloss builds itself (docs/history/selfhost.md).
 # The toolchain is glossc (compiler), glossasm (assembler), glosslink
 # (linker), glosstool (gloss fmt, gloss lsp) and gloss (the build command):
 #
@@ -14,7 +14,7 @@
 # with everything rebuilt (-a) and build IDs left out. Stage 1 and stage 2
 # must be the same bytes, and so must a program built by either.
 #
-#	misc/gloss/selfhost.bash
+#	scripts/selfhost.bash
 set -euo pipefail
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 . "$here/layout.sh"

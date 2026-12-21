@@ -7,10 +7,10 @@
 # which must be committed and pushed, for each platform Gloss supports
 # (darwin/arm64, linux/arm64, linux/amd64), as the release
 # bootstrap-<yyyymmdd>-<commit>. install.sh fetches its bootstrap
-# toolchains on a machine that has no Gloss (misc/gloss/fetch-bootstrap.sh).
+# toolchains on a machine that has no Gloss (scripts/fetch-bootstrap.sh).
 #
-#	misc/gloss/release-bootstrap.sh          # built natively, by GitHub Actions
-#	misc/gloss/release-bootstrap.sh -local   # cross-built here
+#	scripts/release-bootstrap.sh          # built natively, by GitHub Actions
+#	scripts/release-bootstrap.sh -local   # cross-built here
 #
 # By default it runs the release workflow (.github/workflows/release.yml)
 # on HEAD's branch and waits for it: each platform is built, tested and
@@ -63,6 +63,6 @@ done
 (cd "$work" && shasum -a 256 ./*.tar.gz | sed 's| \./| |' >SHA256SUMS)
 gh release create "$tag" -R "$repo" --target "$commit" \
 	--title "Bootstrap toolchain $tag" \
-	--notes "Gloss toolchains cross-built from $commit, for misc/gloss/install.sh on a machine with no Gloss (misc/gloss/fetch-bootstrap.sh)." \
+	--notes "Gloss toolchains cross-built from $commit, for scripts/install.sh on a machine with no Gloss (scripts/fetch-bootstrap.sh)." \
 	"$work"/*.tar.gz "$work/SHA256SUMS"
 echo "release-bootstrap.sh: published $tag"

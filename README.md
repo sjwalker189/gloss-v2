@@ -6,14 +6,15 @@ Gleam-style syntax for values, compiled to native code as fast as Go's.
 It is written in Gloss: its compiler, assembler, linker, build command,
 runtime and libraries.
 
-- [Your first hour](doc/gloss/first-hour.md): install a release, write
+- [Your first hour](docs/first-hour.md): install a release, write
   a program with a package and tests, build it for another machine.
-- [doc/gloss/reference.md](doc/gloss/reference.md): the language
+- [docs/reference.md](docs/reference.md): the language
   reference. Every program in it is run against the compiler.
 - [GLOSS.md](GLOSS.md): building, testing, and where things live.
-- [Gloss by Example](doc/byexample): annotated example programs.
-- [doc/gloss](doc/gloss): the design (`plan.md`), the standard library
-  (`stdlib.md`), and how Gloss came to build itself (`selfhost.md`).
+- [Gloss by Example](docs/byexample): annotated example programs.
+- [docs](docs): the guides. [docs/history](docs/history) has the design
+  (`plan.md`), the standard library's port (`stdlib.md`), and how Gloss
+  came to build itself (`selfhost.md`).
 
 ## Getting started
 
@@ -47,7 +48,7 @@ tar -xzf "$file" && export PATH=$PWD/gloss/bin:$PATH
 git clone https://github.com/sjwalker189/gloss-v2.git gloss
 cd gloss
 git checkout v1            # active development happens on v1
-misc/gloss/install.sh
+scripts/install.sh
 ```
 
 Because Gloss is written in Gloss, a Gloss toolchain has to build it. On a
@@ -70,7 +71,7 @@ on it:
 ```sh
 export PATH=$PWD/bin:$PATH
 # or
-ln -s "$PWD/misc/gloss/gloss-wrapper.sh" ~/.local/bin/gloss   # any directory on PATH
+ln -s "$PWD/scripts/gloss-wrapper.sh" ~/.local/bin/gloss   # any directory on PATH
 ```
 
 `GLOSS_ROOT` overrides the tree; `gloss env` shows the configuration
@@ -109,24 +110,24 @@ gloss run .
 - **Syntax highlighting:** the tree-sitter grammar is in
   [editor/tree-sitter-gloss](editor/tree-sitter-gloss). Its README shows
   how to register it with nvim-treesitter. After that,
-  `misc/gloss/install.sh -parser` also rebuilds and reinstalls the parser.
+  `scripts/install.sh -parser` also rebuilds and reinstalls the parser.
 
 ## Working on Gloss
 
 ### The edit–build–test loop
 
-1. Edit the `.gl` sources. The compiler, tools and libraries are all
-   under `src/`, and the table below shows where each part lives.
-2. Rebuild and reinstall: `misc/gloss/install.sh` (add `-parser` if you
+1. Edit the `.gl` sources. The compiler, tools and libraries are
+   each a project of the tree, and the table below shows where each part lives.
+2. Rebuild and reinstall: `scripts/install.sh` (add `-parser` if you
    changed the tree-sitter grammar). Run it after every change, so that
    `gloss` and the language server use your latest code.
 3. Run the tests:
 
 ```sh
-gloss run ./misc/gloss/testgloss                  # language tests in test/gloss/*.gl (~25s)
+gloss run ./tools/bin/testgloss                  # language tests in compiler/tests/*.gl (~25s)
 gloss test gloss/... cmd/glossc/...               # unit tests (~10s)
-(cd doc/byexample && gloss run ./gen)             # builds and runs every Gloss by Example program (~10s)
-misc/gloss/selfhost.bash                          # the toolchain rebuilds itself identically (~75s)
+(cd docs/byexample && gloss run ./gen)             # builds and runs every Gloss by Example program (~10s)
+scripts/selfhost.bash                          # the toolchain rebuilds itself identically (~75s)
 ```
 
 Run `selfhost.bash` before pushing any change to the compiler, assembler,
@@ -134,23 +135,39 @@ linker or build command. It checks that the toolchain is a fixed point:
 the first and second builds must come out byte-identical.
 
 Compile speed and the speed of built programs are design goals, and CI
-holds both to a pinned release: run `misc/gloss/perfgate.sh` after a
+holds both to a pinned release: run `scripts/perfgate.sh` after a
 change to the compiler, the runtime or the standard library
-(`misc/gloss/perf/baseline.md` has where Gloss stands against Go).
+(`tools/perf/baseline.md` has where Gloss stands against Go).
 
 ### Where things live
 
+The tree is a workspace of projects (`gloss.toml` at the root lists
+them). Each has a `gloss.toml`, a `README.md` that says what it is and
+how to work on it alone, a `lib/` with the packages others import, and
+perhaps a `bin/` with programs.
+
+| Project | What it is | Programs import it as |
+|---|---|---|
+| [`std`](std) | The standard library | `std.fmt`, `std.json`, ... |
+| [`prelude`](prelude) | What every package imports without saying so: `Option`, `Result`, collections, `Iterator`, `Context` | (nothing to write) |
+| [`sys`](sys) | The operating system, below the standard library | `std.sys.os`, ... |
+| [`ui`](ui) | User interfaces: signals, HTML, the terminal, native windows; demos in `ui/bin` | `std.ui`, `std.ui.html`, ... |
+| [`runtime`](runtime) | The runtime, and the packages the standard library is built on | `std.runtime`, `std.runtime.sync`, ... |
+| [`compiler`](compiler) | The toolchain: `bin/glossc`, `glossasm`, `glosslink`, `gloss`, `glosstool`; their packages in `lib`; the language tests in `tests` | |
+| [`tools`](tools) | The tree's own programs: test runners, benchmarks, the gates' anchor | |
+
+Beside them:
+
 | What | Where |
 |---|---|
-| Compiler, assembler, linker, tools, `gloss` command | `src/cmd/glossc` |
-| Parser, type checker, lowering, SSA back end | `src/cmd/glossc/backend/...` |
-| glossc's new front end (replacing the translated one) | `src/cmd/glossc/{syntax,cst,ast}` |
-| Prelude (`Option`, `Result`, collections, `Iterator`, `Context`) | `src/gloss/core` |
-| Standard library | `src/gloss/std`, on top of `src/gloss/sys` |
-| Runtime and base libraries (translated from Go) | `src/runtime`, `src/os`, `src/net`, ... |
-| Language tests | `test/gloss` |
-| Build, bootstrap and test scripts | `misc/gloss` |
-| Tree-sitter grammar | `editor/tree-sitter-gloss` |
+| Build, bootstrap, release and test scripts | [`scripts`](scripts) |
+| Documentation: the reference, guides, Gloss by Example, the generated API reference | [`docs`](docs) |
+| How Gloss got here: the design documents of their day | [`docs/history`](docs/history) |
+| Editor support: tree-sitter grammar, Neovim, VS Code, Zed | [`editor`](editor) |
+
+A project builds and tests alone (`cd std && gloss test`), and from
+anywhere in the tree by name (`gloss test -p std`); `gloss test
+--workspace` at the root tests them all.
 
 [GLOSS.md](GLOSS.md#where-gloss-lives) has the full map.
 
@@ -161,24 +178,24 @@ change to the compiler, the runtime or the standard library
   `tree-sitter-gloss: ...`.
 - **Gloss is implemented in Gloss.** Don't add Go source, or forward Gloss
   code to Go code to save effort.
-- **Releases:** `misc/gloss/release-bootstrap.sh` (after pushing) runs
+- **Releases:** `scripts/release-bootstrap.sh` (after pushing) runs
   the release workflow (`.github/workflows/release.yml`): GitHub Actions
   builds the toolchain natively on macOS arm64, Linux amd64 and Linux
   arm64, runs the language and unit tests on each, and
   publishes one release of all three. Pushing a `v*` tag does the same.
   Each platform builds from the newest release, so if the compiler's own
   source starts using a feature that release can't compile, publish a
-  cross-built bootstrap first, `misc/gloss/release-bootstrap.sh -local`,
+  cross-built bootstrap first, `scripts/release-bootstrap.sh -local`,
   then the release. If you skip this, fresh checkouts fail to build.
 
 ### Troubleshooting
 
 | Symptom | Fix |
 |---|---|
-| `install.sh: no Gloss toolchain to build with` | Ensure `curl` or `wget` is installed and you can reach GitHub, or point `GLOSS_BOOTSTRAP` at a toolchain directory made with `misc/gloss/bootstrap.sh` |
+| `install.sh: no Gloss toolchain to build with` | Ensure `curl` or `wget` is installed and you can reach GitHub, or point `GLOSS_BOOTSTRAP` at a toolchain directory made with `scripts/bootstrap.sh` |
 | `gloss` can't find the Gloss tree | Run the checkout's `bin/gloss` (or a link to it), or set `GLOSS_ROOT` to the checkout |
-| Your installed toolchain can't build an older commit | Build with the release made around that commit (see the [releases page](https://github.com/sjwalker189/gloss-v2/releases)): `GLOSS_BOOTSTRAP=$(GLOSS_BOOTSTRAP_TAG=bootstrap-<date>-<commit> misc/gloss/fetch-bootstrap.sh) misc/gloss/install.sh` |
-| Build changes don't show up in the editor | Run `misc/gloss/install.sh` again, then restart the language server |
+| Your installed toolchain can't build an older commit | Build with the release made around that commit (see the [releases page](https://github.com/sjwalker189/gloss-v2/releases)): `GLOSS_BOOTSTRAP=$(GLOSS_BOOTSTRAP_TAG=bootstrap-<date>-<commit> scripts/fetch-bootstrap.sh) scripts/install.sh` |
+| Build changes don't show up in the editor | Run `scripts/install.sh` again, then restart the language server |
 
 ## License
 

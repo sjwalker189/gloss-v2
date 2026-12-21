@@ -5,13 +5,13 @@
 
 # runtime.sh compares how fast programs built from this tree run with how
 # fast the same programs run built by an earlier release: the benchmarks
-# of misc/gloss/perf (glbench: the language; stdbench: the standard
+# of tools/perf (glbench: the language; stdbench: the standard
 # library), compiled by the tree's toolchain with the tree's library, and
 # by the release's toolchain with the library of the release's commit
 # (taken from git: commit is the release's tag, fetched if the checkout
 # doesn't have it, or any commit it does have).
 #
-#	misc/gloss/runtime.sh [-max ratio] [-each ratio] [-allow "Name=ratio ..."] [-spent ratio] [-runs n] [-time d] bootstrap-dir commit
+#	scripts/runtime.sh [-max ratio] [-each ratio] [-allow "Name=ratio ..."] [-spent ratio] [-runs n] [-time d] bootstrap-dir commit
 #
 # Each program is linked three times, with its functions in the usual
 # order and in two shuffled ones, and the runs alternate between the two
@@ -21,7 +21,7 @@
 # ratios times -spent (default 1) is more than -max (default 1.05), or
 # one benchmark's ratio is more than -each (default 1.30), or than its
 # own limit in -allow, after five more runs of it.
-# misc/gloss/perfgate.sh runs it with the anchor's numbers.
+# scripts/perfgate.sh runs it with the anchor's numbers.
 set -euo pipefail
 max=1.05
 each=1.30

@@ -3,7 +3,7 @@
 # in a container, the app on a headless sway, then on Xvfb, in a D-Bus
 # session): its
 # tree, a press by its action, and a focus event.
-# Usage: misc/gloss/ui/linux/atspi.sh [arm64|amd64]
+# Usage: ui/tests/linux/atspi.sh [arm64|amd64]
 set -e
 arch=${1:-arm64}
 here=$(cd "$(dirname "$0")" && pwd)

@@ -33,7 +33,7 @@ export PATH=$PWD/gloss/bin:$PATH
 gloss version
 ```
 
-To build Gloss from its source instead, see the [README](../../README.md).
+To build Gloss from its source instead, see the [README](../README.md).
 
 ## Hello
 
@@ -235,15 +235,15 @@ vim.lsp.enable('gloss')
 ```
 
 Syntax highlighting comes from the tree-sitter grammar in
-[editor/tree-sitter-gloss](../../editor/tree-sitter-gloss).
+[editor/tree-sitter-gloss](../editor/tree-sitter-gloss).
 
-[editor](../../editor) has a package for Neovim, Visual Studio Code and
+[editor](../editor) has a package for Neovim, Visual Studio Code and
 Zed that sets both up, and the settings for Helix.
 
 ## Where next
 
-- [Gloss by Example](../byexample): the language a feature at a time,
+- [Gloss by Example](byexample): the language a feature at a time,
   each a program you can run.
-- [The standard library reference](../reference).
+- [The standard library reference](reference).
 - `gloss help` and `gloss help <command>`.
 - [Migrating from 0.x](migrating.md), if you have older Gloss code.

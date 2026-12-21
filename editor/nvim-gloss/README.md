@@ -6,7 +6,7 @@ fold, indent and locals queries.
 
 ## Install
 
-`gloss` must be on your `PATH` (see doc/gloss/first-hour.md).
+`gloss` must be on your `PATH` (see docs/first-hour.md).
 
 The plugin is this directory of the Gloss repository. With a checkout of
 the repository, add it to the runtime path:

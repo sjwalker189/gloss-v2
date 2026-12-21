@@ -1,10 +1,10 @@
 # The Gloss language reference
 
-This defines the language. [Gloss by Example](../byexample) teaches
+This defines the language. [Gloss by Example](byexample) teaches
 it, [Your first hour](first-hour.md) gets a program running, and the
-standard library has [its own reference](../reference).
+standard library has [its own reference](reference).
 
-Every program here is run by `misc/gloss/refcheck` on each change to
+Every program here is run by `tools/bin/refcheck` on each change to
 the compiler, so what the reference shows is what the compiler does: a
 program must compile and print the output shown after it, and one
 shown as an error must be refused with that error.

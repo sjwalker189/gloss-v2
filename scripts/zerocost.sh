@@ -4,13 +4,13 @@
 # license that can be found in the LICENSE file.
 
 # zerocost.sh holds Gloss's abstractions to costing nothing: it runs the
-# pairs of misc/gloss/perf/zerocost, each an abstraction (FooAbs) and
+# pairs of tools/bin/zerocost, each an abstraction (FooAbs) and
 # the same thing written out by hand (FooHand), and fails if an
 # abstraction takes more than -max (default 1.25) of its hand-written
-# twin's time. misc/gloss/perf/zerocost/known lists the pairs that are
+# twin's time. tools/bin/zerocost/known lists the pairs that are
 # not there yet, each with the limit it is held to meanwhile.
 #
-#	misc/gloss/zerocost.sh [-max ratio] [-layouts n] [-runs n] [-time d]
+#	scripts/zerocost.sh [-max ratio] [-layouts n] [-runs n] [-time d]
 #
 # The pairs are built into -layouts programs (default 3), the same code
 # with its functions in a different order in each (the linker's

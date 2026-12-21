@@ -24,12 +24,12 @@ The generated static site is in `site/` (open `site/index.html`).
 With the Gloss toolchain on your `PATH`:
 
 ```sh
-cd doc/byexample
+cd docs/byexample
 gloss run ./gen                 # run every example and regenerate site/
 gloss run ./gen -check          # only run the examples
 gloss run ./gen -only enums     # rebuild some pages
 ```
 
-The index links to the standard library reference (`doc/reference`), at
+The index links to the standard library reference (`docs/reference`), at
 `../reference/index.html` unless `-reference URL` says where it is
 published.

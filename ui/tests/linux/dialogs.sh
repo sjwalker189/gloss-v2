@@ -2,7 +2,7 @@
 # Checks Linux's dialogs: file choosers through the desktop portal (a
 # stand-in, linux/portal) and an alert drawn by Gloss, answered by keys;
 # on sway and on Xvfb, in a container with a D-Bus session.
-# Usage: misc/gloss/ui/linux/dialogs.sh [arm64|amd64]
+# Usage: ui/tests/linux/dialogs.sh [arm64|amd64]
 set -e
 arch=${1:-arm64}
 here=$(cd "$(dirname "$0")" && pwd)

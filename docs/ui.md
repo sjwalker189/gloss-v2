@@ -1,13 +1,13 @@
 # gloss/ui
 
 A reactive interface library with renderers for any target. Code is in
-`src/gloss/ui`; examples are in `misc/gloss/ui`.
+`ui/lib`; examples are in `ui/bin`.
 
 ## Layers
 
 ```
 your code          components, and optionally your own primitives over
-                   several renderers (misc/gloss/ui/portable)
+                   several renderers (ui/bin/portable)
 renderers          gloss/ui/html   Div, Button, Input, ... ; renderToString, serve
                    gloss/ui/tui    Box, Text, Button, Input, Checkbox ; run, mount
                    gloss/ui/uitest El ; a recording renderer for tests
@@ -214,7 +214,7 @@ Renderers use keys to offer services, such as `html.Location` and
       desktop's own dialog. Its answer is a `Response` signal on a
       request path predicted from our name and a token, and subscribed
       to before asking. Alerts have no portal, so Gloss draws them in a
-      modal window of their own. `misc/gloss/ui/linux/dialogs.sh` checks
+      modal window of their own. `ui/tests/linux/dialogs.sh` checks
       them with a stand-in portal (`linux/portal`) on sway and on Xvfb.
 
     - decorations are the compositor's where it draws them. Where it
@@ -260,7 +260,7 @@ Renderers use keys to offer services, such as `html.Location` and
       first. Its preedit is shown marked in the field, and what it
       commits is typed. `GLOSS_GUI_NO_IME` leaves it out.
 
-    `misc/gloss/ui/linux/x11.sh [arm64|amd64]` runs the test app on
+    `ui/tests/linux/x11.sh [arm64|amd64]` runs the test app on
     Xvfb, typing and clicking with xdotool and checking the clipboard
     with xclip. It also drags between two app windows, and checks the
     primary selection both ways. Screen readers reach X11's windows
@@ -285,7 +285,7 @@ Renderers use keys to offer services, such as `html.Location` and
 
     The bridge works through the `A11yWindow` and `A11yHost`
     interfaces, which both Wayland's and X11's windows implement.
-    `misc/gloss/ui/linux/atspi.sh [arm64|amd64]` reads the test app
+    `ui/tests/linux/atspi.sh [arm64|amd64]` reads the test app
     with pyatspi in a D-Bus session, as Orca would, on sway and then on
     Xvfb. It walks the tree,
     presses the button by its action, moves the focus and hears the
@@ -296,7 +296,7 @@ Renderers use keys to offer services, such as `html.Location` and
     by hand.
     - `shaders/gloss.glsl` is the MSL translated to GLSL 450, compiled
       to SPIR-V (`shaders/*.spv`, embedded) by
-      `misc/gloss/ui/linux/shaders.sh`. Change it with the MSL and
+      `ui/tests/linux/shaders.sh`. Change it with the MSL and
       shade.gl.
     - Fragments can't read the target in Vulkan. So primitives blend by
       the pipeline, over or plus, in runs. The blend modes that read the
@@ -316,7 +316,7 @@ Renderers use keys to offer services, such as `html.Location` and
       draws synchronously), the frame is read back.
     - `gpu_linux_test.gl` compares Vulkan's drawing with the software
       renderer's on Mesa's lavapipe, in the container
-      `misc/gloss/ui/linux/vulkan/Dockerfile` builds.
+      `ui/tests/linux/vulkan/Dockerfile` builds.
 
     - Pipelines compile through a pipeline cache, kept between runs in
       `$XDG_CACHE_HOME/gloss`. lavapipe's own shader cache sits beside
@@ -325,7 +325,7 @@ Renderers use keys to offer services, such as `html.Location` and
     Not yet: dma-buf presentation, where the compositor reads the GPU's
     image with no copy at all. It needs a GPU to test, and containers
     have no DRM device.
-    `misc/gloss/ui/linux/wayland.sh [arm64|amd64]` runs a test app on a
+    `ui/tests/linux/wayland.sh [arm64|amd64]` runs a test app on a
     headless sway in a container. It types into the app by a virtual
     keyboard (wtype), clicks by a virtual pointer (`linux/vptr`), and
     checks both arrived. It also checks the clipboard both ways, and
@@ -354,9 +354,9 @@ Renderers use keys to offer services, such as `html.Location` and
     - Pictures are PNG, decoded by `gloss/std/image/png`.
 
     The Linux goldens (`testdata/*-linux.png`) are made in the
-    container `misc/gloss/ui/linux/Dockerfile` builds: Debian stable
+    container `ui/tests/linux/Dockerfile` builds: Debian stable
     with DejaVu, Noto Color Emoji and WenQuanYi Zen Hei. Run
-    `misc/gloss/ui/linux/test.sh [arm64|amd64] [flags]` for the suite;
+    `ui/tests/linux/test.sh [arm64|amd64] [flags]` for the suite;
     `GLOSS_GUI_UPDATE=1` remakes the goldens.
   - **Primitives.** Boxes have per-corner radii and round, cut or
     squircle corners. Borders are solid, dashed, dotted or double, and
@@ -728,12 +728,12 @@ Renderers use keys to offer services, such as `html.Location` and
       per platform. `GLOSS_GUI_UPDATE=1` writes them anew.
     - The inspector (Cmd-Option-I in any window) highlights elements and
       shows the tree, layout, style and frame timing.
-    - `misc/gloss/ui/guidev` reloads an app when its sources change. The
+    - `ui/bin/guidev` reloads an app when its sources change. The
       window's frame, the theme and values given to `gui.persist` are
       kept.
 
-  `misc/gloss/ui/gallery` shows every control, layout, style and
-  animation, each sample live beside its source. `misc/gloss/ui/todo-gui`
+  `ui/bin/gallery` shows every control, layout, style and
+  animation, each sample live beside its source. `ui/bin/todo-gui`
   is a stress test of all of it. `-demo` plays a scripted session.
 
 ## A first GUI app
@@ -766,7 +766,7 @@ fn main() {
 ```
 
 - **Run it** with `gloss run .` in its directory. Run it with
-  `gloss run ./misc/gloss/ui/guidev <dir>` to rebuild and restart it as
+  `gloss run ./ui/bin/guidev <dir>` to rebuild and restart it as
   you save. Cmd-Option-I opens the inspector.
 - **Test it** without a window. `mount` runs the interface, and
   `guitest.golden` compares its pixels with `testdata/<name>-<os>.png`
@@ -785,7 +785,7 @@ fn main() {
   }
   ```
 
-- **Find what to use** in `misc/gloss/ui/gallery` (`gloss run .`; toggle
+- **Find what to use** in `ui/bin/gallery` (`gloss run .`; toggle
   a sample's Source to see its code), and in the CSS table below.
   `-render dir` writes each of its sections as a PNG.
 
