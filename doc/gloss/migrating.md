@@ -97,7 +97,8 @@ These changes have no tool and are made by hand:
 
 ## 5. Go packages
 
-`import "golang/p"` still reaches Go's library, translated to Gloss, and
+`import std.runtime.p` (`import "golang/p"` before) still reaches Go's
+library, translated to Gloss, and
 a Go function's `(T, error)` results still arrive as a `Result`. Both
 are going away before 1.0: use `gloss/std` packages, which are the
 default for every import path they cover.

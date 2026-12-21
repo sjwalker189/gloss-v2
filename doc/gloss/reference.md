@@ -352,8 +352,8 @@ write; `glosstool imports -w` rewrites a file's imports, and the
 language server offers the same rewrite as a quick fix. Generated files
 (a `// Code generated ... DO NOT EDIT.` line at the top) and the Gloss
 tree's own sources, which the bootstrap release still compiles, don't
-warn. A path with no dotted form yet, `golang/...` or `runtime`, stays a
-string and doesn't warn.
+warn. The packages below the standard library, written `"golang/P"`,
+are `std.runtime.P`, and the runtime itself `std.runtime`.
 
 Packages may not import each other in a cycle.
 

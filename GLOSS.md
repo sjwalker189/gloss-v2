@@ -291,7 +291,8 @@ foreign blocks, export fns and the test runner compile to), which
 
 `import std.P` imports `gloss/std/P` (`import "P"` in the string form). Below the library is the runtime
 layer (`runtime`, `reflect`, `sync`, `syscall`, `strconv`, `math`,
-`unicode`, ...), which `import "golang/P"` names with Go's API. No other
+`unicode`, ...), which `import std.runtime.P` names with Go's API (`import std.runtime`
+for the runtime; `"golang/P"` and `"runtime/P"` in the string form). No other
 Go package is importable: the standard library, gloss/sys, gloss/ui and
 the tools are written on `gloss/std`. The translated toolchain kept a copy
 of the Go packages it was written against, in `cmd/glossc/internal/golang`,
@@ -380,9 +381,10 @@ earlier syntax: `glosstool v1` then brings it up to date).
   imports as dotted ones (`"fmt"` as `std.fmt`, `"./syntax"` as the
   path from the project's root) and orders them in three groups, in
   `.gl` files and the ```` ```gloss ```` blocks of `.md` files. It keeps
-  a file as it is when an import has no dotted form (`golang/...`, C,
-  `runtime`) or a comment follows an import on its line: the compiler's
-  warning names the spelling to write by hand there.
+  a file as it is when an import has no dotted form (`C`) or a comment
+  follows an import on its line: the compiler's warning names the
+  spelling to write by hand there. `"golang/P"` becomes
+  `std.runtime.P`.
 - `go tool glosstool valvar [-n] packages...` rewrites `:=`, range loops,
   `if P := v` and local constants to `val`, `var`, `for ... in` and
   `if val P = v`, using the code's types: a name becomes `var` where it is
