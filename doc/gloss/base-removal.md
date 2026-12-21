@@ -10,9 +10,10 @@ natively (stages 1 to 3). For the rest, the second decision
 library was the tree's own implementation under `gloss/internal`, behind
 the v2 API, and got native a package at a time. On 2026-12-04
 gloss/internal went (stage 7): the standard library, gloss/sys, gloss/ui
-and the tools are native, and the translated toolchain keeps the 85 Go
-packages it still uses in `cmd/glossc/internal/golang`. The root holds only
-the runtime layer, the toolchain (`cmd`) and `gloss`.
+and the tools are native, and the translated toolchain kept the 85 Go
+packages it still used in `cmd/glossc/internal/golang`. On 2026-12-21 that
+copy went too (stage 8). The root holds only the runtime layer, the
+toolchain (`cmd`) and `gloss`.
 
 ## What stays: the runtime layer
 
@@ -71,4 +72,5 @@ layer that `gloss/...` and `cmd/...` still depend on: 234 at the start.
 | 5 | done: Gloss-native code moved to the v2 API where it bypassed it (ui/html's live server on http, ui/tui and html/gen on the host layer and io, the portable example's web target). The translated toolchain keeps Go's API, now gloss/internal's; the go command's module code stays (unused: Gloss has no modules). Implementation imports of gloss/internal remain behind the v2 API (crypto, regexp, compress, math/big, encoding, TLS) |
 | 6 | done: no base-layer directories remain at the root but the runtime layer; golang/P names the runtime layer (and, inside the tree, gloss/internal/P) |
 | 7 | done 2026-12-04: gloss/internal deleted. Nothing outside the toolchain imported 132 of its 247 packages (Go's net, net/http, crypto/tls, x509, image, text/template, database/sql, coverage, ...): deleted, with runtime/coverage. gloss/std/fmt orders map keys itself (no internal/fmtsort); testgloss, guidev, gallery, todo-gui and the by-example generator run on gloss/std; the toolchain's SHA-256, HMAC, zlib and CRC-32 are gloss/std's (so Go's crypto goes too). The 85 packages the translated toolchain still uses (fmt, os, io, bufio, bytes, go/constant, debug/elf, encoding/json, math/big, regexp, ...) moved to src/cmd/glossc/internal/golang, resolved only there: golang/P outside the toolchain names the runtime layer. Bootstrapping across the move needs a toolchain from commit 781004f3f6 or later (it resolves cmd/glossc/internal/golang) |
+| 8 | done 2026-12-21: cmd/glossc/internal/golang deleted. The toolchain replaced the copy a group at a time with packages of its own in cmd/glossc/internal, each holding what the toolchain called and no more: fmt, log, flag, pathx and extcmd (subprocesses, on gloss/std's process); stream, bufstream, bytesx and binary (Go-shaped readers and writers, which the back end is written against); pprof, rtrace and metrics (the runtime supplies some of their functions); and last osfile, in place of os: files with stream's shapes and Go's error texts ("open x.o: no such file or directory") over gloss/sys/host and syscall, the program's arguments, environment and exit from gloss/std's os. The checker, the build and the linker still resolve the copy's paths (golang/P inside the toolchain tries cmd/glossc/internal/golang/P first), so that a bootstrap release made from this tree builds a tree that has the copy; that goes when no branch has it. The runtime still pushes its hooks to the copy's names (cmd/glossc/internal/golang/os.runtime_args, .../time.now, .../internal/poll.runtime_pollOpen, ...): gloss/sys/host pulls them by those names |
 | TLS | done 2026-12-04: gloss/std/crypto/tls (TLS 1.3 and 1.2, client and server, ECDHE with AES-GCM and ChaCha20-Poly1305), crypto/x509 (parsing, chain verification, name constraints, the macOS trust store and Linux bundles), crypto/pem, RSA-PSS and PKCS #1 signing and ECDSA signing are native; http/tls_go.gl is gone, and gloss/std, gloss/sys and gloss/ui import no golang/ package |

@@ -15,9 +15,10 @@ packages they stand on (`abi`, `goarch`, `cpu`, `bytealg`,
 
 Not in scope: `runtime/debug`, `runtime/metrics`, `runtime/pprof` and
 `runtime/trace`. Only the translated toolchain imports them; they are
-Go's API, and they move to `cmd/glossc/internal/golang/runtime/...` with
-the rest of the toolchain's copy of Go's library, which keeps its
-exemption through 1.x.
+Go's API, and they moved to `cmd/glossc/internal/golang/runtime/...` with
+the rest of the toolchain's copy of Go's library. (That copy is gone
+since 2026-12-21: what the toolchain uses of them is
+`cmd/glossc/internal/pprof`, `rtrace` and `metrics`.)
 
 ## Where it stands (6 Dec)
 

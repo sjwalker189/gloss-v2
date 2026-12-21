@@ -132,6 +132,9 @@ explicitly instantiated generic method, v.captures<Version>(s), first).
   attributes, `extend` on built-ins, field defaults, `?` widening).
 - Moving the translated compiler (src/cmd/glossc) from `golang/os`,
   `golang/io`, ... to the new packages, as part of its idiomatic rewrite.
+  (Since done another way: its copy of Go's library is gone, for
+  packages of its own in `cmd/glossc/internal`; see base-removal.md,
+  stage 8.)
 - Native replacements for what the packages take from the base layer
   (TLS, HTTP/1.1 and 2, regexp, crypto primitives, time zones, big
   integers, database/sql).

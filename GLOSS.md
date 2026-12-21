@@ -289,11 +289,10 @@ foreign blocks, export fns and the test runner compile to), which
 layer (`runtime`, `reflect`, `sync`, `syscall`, `strconv`, `math`,
 `unicode`, ...), which `import "golang/P"` names with Go's API. No other
 Go package is importable: the standard library, gloss/sys, gloss/ui and
-the tools are written on `gloss/std`. The translated toolchain alone keeps
-a copy of the Go packages it was written against, in
-`cmd/glossc/internal/golang`: in its packages, an `import "P"` that names
-neither `gloss/std/P` nor the runtime layer is
-`cmd/glossc/internal/golang/P`, and `golang/os` is Go's `os` there. `glosstool port` translates a Go package to a first draft (in the
+the tools are written on `gloss/std`. The translated toolchain kept a copy
+of the Go packages it was written against, in `cmd/glossc/internal/golang`,
+until 2026-12-21; what it used of them is now packages of its own beside
+it (`cmd/glossc/internal/stream`, `osfile`, ...). `glosstool port` translates a Go package to a first draft (in the
 earlier syntax: `glosstool v1` then brings it up to date).
 
 ### Tools

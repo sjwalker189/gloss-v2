@@ -1,0 +1,142 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package osfile;
+
+import "cmd/glossc/internal/stream";
+import "golang/runtime";
+import "golang/syscall";
+
+// On Linux a file is a stream.ReaderFrom, so that stream.copy and
+// stream.copyN from one file to another are done in the kernel, by
+// copy_file_range(2), without the bytes passing through the program: the
+// linker copies the host objects out of archives this way.
+
+// copyRangeOK is whether the kernel's copy_file_range is to be trusted:
+// before Linux 5.3 it could report a copy across file systems that it
+// had not made.
+var copyRangeOK = kernelAtLeast(5, 3);
+
+// maxCopyRound is the most one copy_file_range is asked for.
+const maxCopyRound = 0x7ffff000;
+
+impl File {
+	// readFrom writes to the file what r reads, until r ends, and returns
+	// the number of bytes copied. When r is another file, or a
+	// stream.LimitedReader of one, the kernel copies.
+	pub fn readFrom(&self, r: stream.Reader) (n: i64, err: error) {
+		if self == nil || self.sysfd < 0 {
+			return 0, self.check("write");
+		}
+		val written, handled, err = self.copyRange(r);
+		if handled {
+			return written, err;
+		}
+		// What the kernel didn't copy takes the loop of stream.copy, to a
+		// writer that is no ReaderFrom.
+		val rest, err = stream.copy(onlyWriter(f: self), r);
+		return written + rest, err;
+	}
+
+	// copyRange copies r to the file in the kernel, if r is a file (or
+	// the first n bytes of one) and the kernel can. Not handled means
+	// the rest of r, all of it if written is 0, is still to be copied.
+	fn copyRange(&self, r: stream.Reader) (written: i64, handled: bool, err: error) {
+		// copy_file_range refuses a destination opened with O_APPEND.
+		if !copyRangeOK || self.appendMode {
+			return 0, false, nil;
+		}
+		var remain: i64 = 1 << 62;
+		var limited: *stream.LimitedReader = nil;
+		var src = r;
+		if val l, ok = r.(*stream.LimitedReader); ok {
+			limited, src, remain = l, l.R, l.N;
+			if remain <= 0 {
+				return 0, true, nil;
+			}
+		}
+		val from, ok = src.(*File);
+		if !ok || from == nil || from.sysfd < 0 {
+			return 0, false, nil;
+		}
+		for remain > 0 {
+			val m, e = copyFileRange(from.sysfd, self.sysfd, int(min(remain, maxCopyRound)));
+			if e == syscall.EINTR {
+				continue;
+			}
+			if e != 0 {
+				match e {
+					// The kernel has no such call, or won't make this
+					// copy: across file systems, from a file that is not
+					// a regular one, in a sandbox that forbids the call.
+					syscall.ENOSYS | syscall.EXDEV | syscall.EINVAL | syscall.EIO | syscall.EOPNOTSUPP | syscall.EPERM => {
+						return written, false, nil;
+					}
+					_ => {
+						return written, true, &pathError(op: "write", path: self.path, err: &callError(call: "copy_file_range", err: e));
+					}
+				}
+			}
+			if m == 0 {
+				// The source has ended. If nothing was copied at all it
+				// may be a file whose size the kernel takes to be 0
+				// though it has contents (those of /proc): the loop
+				// reads it.
+				return written, written > 0, nil;
+			}
+			remain -= i64(m);
+			written += i64(m);
+			if limited != nil {
+				limited.N -= i64(m);
+			}
+		}
+		return written, true, nil;
+	}
+}
+
+// onlyWriter is a file as a stream.Writer and nothing else.
+struct onlyWriter {
+	f: *File,
+}
+
+impl onlyWriter {
+	pub fn write(self, p: List<byte>) (int, error) { return self.f.write(p); }
+}
+
+// copyFileRange is copy_file_range(2) from the offset of the file rfd to
+// that of wfd, moving both.
+fn copyFileRange(rfd: int, wfd: int, max: int) (int, syscall.Errno) {
+	val trap: uintptr = match runtime.GOARCH {
+		"amd64" => 326,
+		_ => 285,
+	};
+	val n, _, e = syscall.Syscall6(trap, uintptr(rfd), 0, uintptr(wfd), 0, uintptr(max), 0);
+	if e != 0 {
+		return 0, e;
+	}
+	return int(n), 0;
+}
+
+// kernelAtLeast reports whether the running kernel is of the version
+// major.minor or a later one.
+fn kernelAtLeast(major: int, minor: int) bool {
+	var u: syscall.Utsname;
+	if val err = syscall.Uname(&u); err != nil {
+		return false;
+	}
+	// The release is "5.15.0-91-generic": two numbers are wanted.
+	var v: Array<int, 2>;
+	var i = 0;
+	for c in u.Release {
+		if c >= '0' && c <= '9' {
+			v[i] = v[i] * 10 + int(c - '0');
+			continue;
+		}
+		i++;
+		if c != '.' || i == len(v) {
+			break;
+		}
+	}
+	return v[0] > major || v[0] == major && v[1] >= minor;
+}

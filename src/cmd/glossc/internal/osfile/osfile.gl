@@ -1,0 +1,353 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package osfile is the operating system as the compiler, assembler and
+// linker use it: files with the readers' and writers' shapes of package
+// stream, Read(p) (n, err) and Write(p) (n, err), the whole-file and
+// directory calls, and the program's arguments, environment and exit. It
+// holds what the toolchain called of Go's os and no more.
+//
+// Its errors read as Go's did, "open x.o: no such file or directory",
+// because the toolchain prints them: the operation, the path, and the
+// system's text for the error number.
+//
+// The program's side (arguments, environment, exit) and the calls whose
+// result reads the same either way are gloss/std's os and fs. Open files,
+// and the calls that take permissions or whose error is printed, go to
+// the system through gloss/sys/host and syscall, as gloss/std's fs does.
+// The files are regular files and the standard streams, and the calls
+// block: nothing here waits on the network poller.
+package osfile;
+
+import "cmd/glossc/internal/stream";
+import "gloss/sys/host";
+import "golang/syscall";
+import "unsafe";
+
+// The flags of openFile.
+pub const (
+	O_RDONLY = host.O_RDONLY; // open the file read-only
+	O_WRONLY = host.O_WRONLY; // open the file write-only
+	O_RDWR = host.O_RDWR; // open the file read-write
+	O_APPEND = host.O_APPEND; // append data to the file when writing
+	O_CREATE = host.O_CREATE; // create a new file if none exists
+	O_TRUNC = host.O_TRUNC; // truncate regular writable file when opened
+)
+
+// pathSeparator separates the elements of a path.
+pub const pathSeparator = '/';
+
+// maxRW is the most one read or write asks the system for: Darwin
+// refuses a count of 2GB or more.
+const maxRW = 1 << 30;
+
+// A File is an open file.
+pub struct File {
+	sysfd: int, // -1 once closed
+	path: string,
+	appendMode: bool, // opened with O_APPEND
+}
+
+// The standard streams.
+pub var (
+	stdin = &File(sysfd: 0, path: "/dev/stdin");
+	stdout = &File(sysfd: 1, path: "/dev/stdout");
+	stderr = &File(sysfd: 2, path: "/dev/stderr");
+)
+
+// open opens the file name for reading.
+pub fn open(name: string) (*File, error) {
+	return openFile(name, O_RDONLY, 0);
+}
+
+// create creates the file name, or empties it if it exists, with
+// permissions 0666 less the umask, and opens it for reading and writing.
+pub fn create(name: string) (*File, error) {
+	return openFile(name, O_RDWR | O_CREATE | O_TRUNC, 0o666);
+}
+
+// openFile opens the file name with the flags flag; a file it creates
+// has the permissions perm, less the umask.
+pub fn openFile(name: string, flag: int, perm: FileMode) (*File, error) {
+	val fd, e = host.open(name, flag, u32(perm.perm()));
+	if e != 0 {
+		return nil, &pathError(op: "open", path: name, err: e);
+	}
+	return &File(sysfd: fd, path: name, appendMode: flag & O_APPEND != 0), nil;
+}
+
+impl File {
+	// name returns the name the file was opened by.
+	pub fn name(&self) string { return self.path; }
+
+	// fd returns the file's descriptor.
+	pub fn fd(&self) uintptr {
+		if self == nil {
+			return ^uintptr(0);
+		}
+		return uintptr(self.sysfd);
+	}
+
+	// check returns the error of using a nil or closed file for op.
+	fn check(&self, op: string) error {
+		if self == nil {
+			return ErrInvalid;
+		}
+		if self.sysfd < 0 {
+			return &pathError(op: op, path: self.path, err: errClosed);
+		}
+		return nil;
+	}
+
+	// read reads up to len(p) bytes. At the end of the file it returns
+	// 0, stream.EOF.
+	pub fn read(&self, p: List<byte>) (n: int, err: error) {
+		if self == nil || self.sysfd < 0 {
+			return 0, self.check("read");
+		}
+		var b = p;
+		if len(b) > maxRW {
+			b = b[:maxRW];
+		}
+		for {
+			val m, e = syscall.Read(self.sysfd, b);
+			if e != nil {
+				if again(e) {
+					continue;
+				}
+				return 0, &pathError(op: "read", path: self.path, err: e);
+			}
+			if m == 0 && len(p) > 0 {
+				return 0, stream.EOF;
+			}
+			return m, nil;
+		}
+	}
+
+	// readAt reads len(p) bytes from the offset off. It returns
+	// stream.EOF with the count when the file ends first.
+	pub fn readAt(&self, p: List<byte>, off: i64) (n: int, err: error) {
+		if self == nil || self.sysfd < 0 {
+			return 0, self.check("read");
+		}
+		if off < 0 {
+			return 0, &pathError(op: "readat", path: self.path, err: errNegativeOffset);
+		}
+		var off = off;
+		for n < len(p) {
+			var b = p[n:];
+			if len(b) > maxRW {
+				b = b[:maxRW];
+			}
+			val m, e = syscall.Pread(self.sysfd, b, off);
+			if e != nil {
+				if again(e) {
+					continue;
+				}
+				return n, &pathError(op: "read", path: self.path, err: e);
+			}
+			if m == 0 {
+				return n, stream.EOF;
+			}
+			n += m;
+			off += i64(m);
+		}
+		return n, nil;
+	}
+
+	// write writes all of p, in as many system writes as it takes.
+	pub fn write(&self, p: List<byte>) (n: int, err: error) {
+		if self == nil || self.sysfd < 0 {
+			return 0, self.check("write");
+		}
+		for {
+			var b = p[n:];
+			if len(b) > maxRW {
+				b = b[:maxRW];
+			}
+			val m, e = syscall.Write(self.sysfd, b);
+			if m > 0 {
+				n += m;
+			}
+			if n == len(p) {
+				return n, nil;
+			}
+			if e != nil {
+				if again(e) {
+					continue;
+				}
+				return n, &pathError(op: "write", path: self.path, err: e);
+			}
+			if m == 0 {
+				return n, &pathError(op: "write", path: self.path, err: stream.ErrUnexpectedEOF);
+			}
+		}
+	}
+
+	// writeString is write of the bytes of s, without a copy of them.
+	pub fn writeString(&self, s: string) (n: int, err: error) { unsafe {
+		return self.write(unsafe.Slice(unsafe.StringData(s), len(s)));
+	}}
+
+	// writeAt writes all of p at the offset off.
+	pub fn writeAt(&self, p: List<byte>, off: i64) (n: int, err: error) {
+		if self == nil || self.sysfd < 0 {
+			return 0, self.check("write");
+		}
+		if self.appendMode {
+			return 0, errWriteAtInAppendMode;
+		}
+		if off < 0 {
+			return 0, &pathError(op: "writeat", path: self.path, err: errNegativeOffset);
+		}
+		var off = off;
+		for n < len(p) {
+			var b = p[n:];
+			if len(b) > maxRW {
+				b = b[:maxRW];
+			}
+			val m, e = syscall.Pwrite(self.sysfd, b, off);
+			if e != nil {
+				if again(e) {
+					continue;
+				}
+				return n, &pathError(op: "write", path: self.path, err: e);
+			}
+			if m == 0 {
+				return n, &pathError(op: "write", path: self.path, err: stream.ErrUnexpectedEOF);
+			}
+			n += m;
+			off += i64(m);
+		}
+		return n, nil;
+	}
+
+	// seek sets the offset of the next read or write: from the start
+	// (whence 0), the current offset (1) or the end (2). It returns the
+	// new offset from the start.
+	pub fn seek(&self, offset: i64, whence: int) (i64, error) {
+		if self == nil || self.sysfd < 0 {
+			return 0, self.check("seek");
+		}
+		val at, e = host.seek(self.sysfd, offset, whence);
+		if e != 0 {
+			return 0, &pathError(op: "seek", path: self.path, err: e);
+		}
+		return at, nil;
+	}
+
+	// stat describes the file.
+	pub fn stat(&self) (Info, error) {
+		if self == nil || self.sysfd < 0 {
+			return Info(), self.check("stat");
+		}
+		val st, e = host.fstat(self.sysfd);
+		if e != 0 {
+			return Info(), &pathError(op: "stat", path: self.path, err: e);
+		}
+		return infoOf(self.path, st), nil;
+	}
+
+	// truncate sets the file's size.
+	pub fn truncate(&self, size: i64) error {
+		if self == nil || self.sysfd < 0 {
+			return self.check("truncate");
+		}
+		for {
+			val e = host.truncate(self.sysfd, size);
+			if e == host.EINTR {
+				continue;
+			}
+			if e != 0 {
+				return &pathError(op: "truncate", path: self.path, err: e);
+			}
+			return nil;
+		}
+	}
+
+	// close closes the file. A second close is an error.
+	pub fn close(&self) error {
+		if self == nil || self.sysfd < 0 {
+			return self.check("close");
+		}
+		val e = host.close(self.sysfd);
+		self.sysfd = -1;
+		if e != 0 {
+			return &pathError(op: "close", path: self.path, err: e);
+		}
+		return nil;
+	}
+}
+
+// again reports whether the system call that failed with e is to be made
+// again: a signal interrupted it, or the descriptor is one of the
+// standard streams that another program set not to block (a pipe that is
+// full, a terminal that is slow), which is waited out a millisecond at a
+// time.
+fn again(e: error) bool {
+	if e == syscall.EINTR {
+		return true;
+	}
+	if e == syscall.EAGAIN {
+		host.sleep(1_000_000);
+		return true;
+	}
+	return false;
+}
+
+// readFile reads the whole of the file name: one open, one stat and, for
+// a regular file, one read of its size.
+pub fn readFile(name: string) (List<byte>, error) {
+	val fd, e = host.open(name, O_RDONLY, 0);
+	if e != 0 {
+		return nil, &pathError(op: "open", path: name, err: e);
+	}
+	defer host.close(fd);
+	var size = 0;
+	if val st, e2 = host.fstat(fd); e2 == 0 && st.kind == host.KindFile {
+		size = int(st.size);
+	}
+	// A file whose size the system tells is done when that many bytes
+	// are read, in one read if the system gives them at once. Any other
+	// (a pipe, a file of /proc, a file that has shrunk since) is read
+	// until the system says it has ended.
+	var data = make(List<byte>, 0, max(size, 512));
+	for {
+		var b = data[len(data):cap(data)];
+		if len(b) > maxRW {
+			b = b[:maxRW];
+		}
+		val n, e3 = syscall.Read(fd, b);
+		if e3 != nil {
+			if again(e3) {
+				continue;
+			}
+			return data, &pathError(op: "read", path: name, err: e3);
+		}
+		if n == 0 {
+			return data, nil;
+		}
+		data = data[:len(data) + n];
+		if len(data) == size {
+			return data, nil;
+		}
+		if len(data) == cap(data) {
+			data = append(data, 0)[:len(data)];
+		}
+	}
+}
+
+// writeFile writes data as the whole of the file name, which it creates
+// with the permissions perm (less the umask) if there is none.
+pub fn writeFile(name: string, data: List<byte>, perm: FileMode) error {
+	val f, err = openFile(name, O_WRONLY | O_CREATE | O_TRUNC, perm);
+	if err != nil {
+		return err;
+	}
+	val _, err = f.write(data);
+	if val err1 = f.close(); err1 != nil && err == nil {
+		return err1;
+	}
+	return err;
+}
