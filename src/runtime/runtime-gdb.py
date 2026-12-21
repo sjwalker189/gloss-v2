@@ -2,10 +2,10 @@
 # Use of this source code is governed by a BSD-style
 # license that can be found in the LICENSE file.
 
-"""GDB Pretty printers and convenience functions for Go's runtime structures.
+"""GDB Pretty printers and convenience functions for the Gloss runtime's structures.
 
 This script is loaded by GDB when it finds a .debug_gdb_scripts
-section in the compiled binary. The [68]l linkers emit this with a
+section in the compiled binary. The linker emits this with a
 path to this file based on the path to the runtime package.
 """
 
@@ -20,7 +20,7 @@ import re
 import sys
 import gdb
 
-print("Loading Go Runtime support.", file=sys.stderr)
+print("Loading Gloss Runtime support.", file=sys.stderr)
 #http://python3porting.com/differences.html
 if sys.version > '3':
 	xrange = range
@@ -28,7 +28,7 @@ if sys.version > '3':
 goobjfile = gdb.current_objfile() or gdb.objfiles()[0]
 goobjfile.pretty_printers = []
 
-# G state (runtime2.go)
+# G state (runtime2.gl)
 
 def read_runtime_const(varname, default):
   try:
@@ -105,7 +105,7 @@ class SliceValue:
 
 # The patterns for matching types are permissive because gdb 8.2 switched to matching on (we think) typedef names instead of C syntax names.
 class StringTypePrinter:
-	"Pretty print Go strings."
+	"Pretty print Gloss strings."
 
 	pattern = re.compile(r'^(struct string( \*)?|string)$')
 
@@ -529,11 +529,11 @@ def linked_list(ptr, linkfield):
 		ptr = ptr[linkfield]
 
 
-class GoroutinesCmd(gdb.Command):
-	"List all goroutines."
+class TasksCmd(gdb.Command):
+	"List all tasks."
 
 	def __init__(self):
-		gdb.Command.__init__(self, "info goroutines", gdb.COMMAND_STACK, gdb.COMPLETE_NONE)
+		gdb.Command.__init__(self, "info tasks", gdb.COMMAND_STACK, gdb.COMPLETE_NONE)
 
 	def invoke(self, _arg, _from_tty):
 		# args = gdb.string_to_argv(arg)
@@ -552,11 +552,11 @@ class GoroutinesCmd(gdb.Command):
 			print(s, ptr['goid'], "{0:8s}".format(st), blk.function)
 
 
-def find_goroutine(goid):
+def find_task(goid):
 	"""
-	find_goroutine attempts to find the goroutine identified by goid.
+	find_task attempts to find the task identified by goid.
 	It returns a tuple of gdb.Value's representing the stack pointer
-	and program counter pointer for the goroutine.
+	and program counter pointer for the task.
 
 	@param int goid
 
@@ -570,18 +570,18 @@ def find_goroutine(goid):
 			break
 	else:
 		return None, None
-	# Get the goroutine's saved state.
+	# Get the task's saved state.
 	pc, sp = ptr['sched']['pc'], ptr['sched']['sp']
 	status = ptr['atomicstatus']['value']&~G_SCAN
-	# Goroutine is not running nor in syscall, so use the info in goroutine
+	# Task is not running nor in syscall, so use the info in task
 	if status != G_RUNNING and status != G_SYSCALL:
 		return pc.cast(vp), sp.cast(vp)
 
-	# If the goroutine is in a syscall, use syscallpc/sp.
+	# If the task is in a syscall, use syscallpc/sp.
 	pc, sp = ptr['syscallpc'], ptr['syscallsp']
 	if sp != 0:
 		return pc.cast(vp), sp.cast(vp)
-	# Otherwise, the goroutine is running, so it doesn't have
+	# Otherwise, the task is running, so it doesn't have
 	# saved scheduler state. Find G's OS thread.
 	m = ptr['m']
 	if m == 0:
@@ -602,24 +602,24 @@ def find_goroutine(goid):
 	return pc.cast(vp), sp.cast(vp)
 
 
-class GoroutineCmd(gdb.Command):
-	"""Execute gdb command in the context of goroutine <goid>.
+class TaskCmd(gdb.Command):
+	"""Execute gdb command in the context of task <goid>.
 
-	Switch PC and SP to the ones in the goroutine's G structure,
+	Switch PC and SP to the ones in the task's G structure,
 	execute an arbitrary gdb command, and restore PC and SP.
 
-	Usage: (gdb) goroutine <goid> <gdbcmd>
+	Usage: (gdb) task <goid> <gdbcmd>
 
-	You could pass "all" as <goid> to apply <gdbcmd> to all goroutines.
+	You could pass "all" as <goid> to apply <gdbcmd> to all tasks.
 
-	For example: (gdb) goroutine all <gdbcmd>
+	For example: (gdb) task all <gdbcmd>
 
-	Note that it is ill-defined to modify state in the context of a goroutine.
+	Note that it is ill-defined to modify state in the context of a task.
 	Restrict yourself to inspecting values.
 	"""
 
 	def __init__(self):
-		gdb.Command.__init__(self, "goroutine", gdb.COMMAND_STACK, gdb.COMPLETE_NONE)
+		gdb.Command.__init__(self, "task", gdb.COMMAND_STACK, gdb.COMPLETE_NONE)
 
 	def invoke(self, arg, _from_tty):
 		goid_str, cmd = arg.split(None, 1)
@@ -635,9 +635,9 @@ class GoroutineCmd(gdb.Command):
 			self.invoke_per_goid(goid, cmd)
 
 	def invoke_per_goid(self, goid, cmd):
-		pc, sp = find_goroutine(goid)
+		pc, sp = find_task(goid)
 		if not pc:
-			print("No such goroutine: ", goid)
+			print("No such task: ", goid)
 			return
 		pc = pc_to_int(pc)
 		save_frame = gdb.selected_frame()
@@ -698,6 +698,6 @@ class GoIfaceCmd(gdb.Command):
 GoLenFunc()
 GoCapFunc()
 DTypeFunc()
-GoroutinesCmd()
-GoroutineCmd()
+TasksCmd()
+TaskCmd()
 GoIfaceCmd()
