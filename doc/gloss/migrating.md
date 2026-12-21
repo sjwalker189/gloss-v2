@@ -216,3 +216,33 @@ A bootstrap release from before this change (up to
 `misc/gloss/install.sh` sets both for it. If you run such a release's
 `gloss` yourself, as the example at the top of this page does, give it
 the names it knows.
+
+## 8. Capitalized `pub` functions (`glosstool rename`)
+
+A `pub fn` of a package whose name starts with a capital letter is an
+error where it is declared:
+
+```
+shapes/shapes.gl:3:8: name the pub function div: functions start with a lower-case letter
+```
+
+Other packages already had to call it by the lowerCamel name
+(`shapes.Div()` was the error `write shapes.div, not shapes.Div`), so
+only the declaration and the uses inside its own package change.
+Rename it there by hand, with the editor's rename, or with `glosstool
+rename`, which reads lines `dir name newName`:
+
+```sh
+echo "shapes Div div" | gloss tool glosstool rename -w -
+```
+
+A name that starts with several capitals was the exception: `pub fn
+URLPath` could be called as `shapes.URLPath()` as well as
+`shapes.urlPath()`. It is `urlPath` now, and a call by the old spelling
+in another package is `undefined: shapes.URLPath`: change those by
+hand.
+
+Not affected: private functions, methods and the static functions of a
+type, `export fn`s and foreign functions (their names are C's), and
+test functions, which `gloss test` finds as `pub fn testName` and as
+`fn TestName` alike.

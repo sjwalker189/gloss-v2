@@ -91,6 +91,33 @@ By convention a type, an enum's variant and an exported constant start
 with an upper-case letter and everything else with a lower-case one.
 The standard library follows this without exception.
 
+For two kinds of `pub` name the convention is a rule, because other
+packages write them only that way. A `pub` function of a package starts
+with a lower-case letter (`fmt.println`), and a `pub` constant or
+package variable with an upper-case one (`math.Pi`): one declared
+otherwise is an error where it is declared, and the error gives the
+name to use. Private names, methods and the static functions of a type
+are not checked.
+
+```gloss-error
+pub fn Div(a: int, b: int) int { a / b }
+
+pub fn URLPath() string { "/" }
+
+pub const limit = 10;
+
+fn main() {
+	_ = Div(limit, 2);
+	_ = URLPath();
+}
+```
+
+```output
+name the pub function div: functions start with a lower-case letter
+name the pub function urlPath: functions start with a lower-case letter
+name the pub constant Limit: constants and package variables start with a capital letter
+```
+
 `_` alone is the blank name. Assigning to it discards a value, and as a
 pattern it matches anything and binds nothing.
 
