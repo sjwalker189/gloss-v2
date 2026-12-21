@@ -3296,7 +3296,8 @@ from a `*T`, passing it and comparing it are safe; reading or writing
 through it (`*(*T)(p)`), `unsafe.add`, `unsafe.slice`,
 `unsafe.string` and calls of foreign functions must be inside an
 `unsafe` block. `unsafe.sizeof`, `alignof` and `offsetof` are
-constants and need no block.
+constants and need no block; their operand is measured, not evaluated,
+so it may be `T()` of a struct with no zero value.
 
 ```gloss
 import std.fmt;
