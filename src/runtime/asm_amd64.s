@@ -30,7 +30,7 @@ TEXT main(SB),NOSPLIT,$-8
 // We expect argc and argv to be passed in the usual C ABI registers
 // DI and SI.
 TEXT _rt0_amd64_lib(SB),NOSPLIT|NOFRAME,$0
-	// Transition from C ABI to Go ABI.
+	// Transition from C ABI to Gloss ABI.
 	PUSH_REGS_HOST_TO_ABI0()
 
 	MOVQ	DI, _rt0_amd64_lib_argc<>(SB)
@@ -49,7 +49,7 @@ TEXT _rt0_amd64_lib(SB),NOSPLIT|NOFRAME,$0
 	POP_REGS_HOST_TO_ABI0()
 	RET
 
-// rt0_lib_go initializes the Go runtime.
+// rt0_lib_go initializes the Gloss runtime.
 // This is started in a separate thread by _rt0_amd64_lib.
 TEXT runtime·rt0_lib_go<ABIInternal>(SB),NOSPLIT,$0
 	MOVQ	_rt0_amd64_lib_argc<>(SB), DI
@@ -148,7 +148,7 @@ TEXT runtime·rt0_go(SB),NOSPLIT|NOFRAME|TOPFRAME,$0
 	MOVQ	AX, 24(SP)
 	MOVQ	BX, 32(SP)
 
-	// This is typically the entry point for Go programs.
+	// This is typically the entry point for Gloss programs.
 	// Call stack unwinding must not proceed past this frame.
 	// Set the frame pointer register to 0 so that frame pointer-based unwinders
 	// (which don't use debug info for performance reasons)
@@ -383,7 +383,7 @@ TEXT runtime·asminit(SB),NOSPLIT,$0-0
 	RET
 
 TEXT runtime·mstart(SB),NOSPLIT|TOPFRAME|NOFRAME,$0
-	// This is the root frame of new Go-created OS threads.
+	// This is the root frame of new Gloss-created OS threads.
 	// Call stack unwinding must not proceed past this frame.
 	// Set the frame pointer register to 0 so that frame pointer-based unwinders
 	// (which don't use debug info for performance reasons)
@@ -789,7 +789,7 @@ TEXT NAME(SB), WRAPPER, $MAXSIZE-48;		\
 
 // callRet copies return values back at the end of call*. This is a
 // separate function so it can allocate stack space for the arguments
-// to reflectcallmove. It does not follow the Go ABI; it expects its
+// to reflectcallmove. It does not follow the Gloss ABI; it expects its
 // arguments in registers.
 TEXT callRet<>(SB), NOSPLIT, $40-0
 	NO_LOCAL_POINTERS
@@ -1005,7 +1005,7 @@ nosave:
 // Dummy TLS that's used on Windows so that we don't crash trying
 // to restore the G register in needm. needm and its callees are
 // very careful never to actually use the G, the TLS just can't be
-// unset since we're in Go code.
+// unset since we're in Gloss code.
 GLOBL zeroTLS<>(SB),RODATA,$const_tlsSize
 #endif
 
@@ -1026,8 +1026,8 @@ TEXT ·cgocallback(SB),NOSPLIT,$24-24
 	JMP	dropm
 
 loadg:
-	// If g is nil, Go did not create the current thread,
-	// or if this thread never called into Go on pthread platforms.
+	// If g is nil, Gloss did not create the current thread,
+	// or if this thread never called into Gloss on pthread platforms.
 	// Call needm to obtain one m for temporary use.
 	// In this case, we're running on the thread stack, so there's
 	// lots of space, but the linker doesn't know. Hide the call from
@@ -1057,7 +1057,7 @@ needm:
 	// On some platforms (Windows) we cannot call needm through
 	// an ABI wrapper because there's no TLS set up, and the ABI
 	// wrapper will try to restore the G register (R14) from TLS.
-	// Clear X15 because Go expects it and we're not calling
+	// Clear X15 because Gloss expects it and we're not calling
 	// through a wrapper, but otherwise avoid setting the G
 	// register in the wrapper and call needm directly. It
 	// takes no arguments and doesn't return any values so
@@ -1159,7 +1159,7 @@ havem:
 	// 1. for the duration of the call on non-pthread platforms,
 	// 2. or the duration of the C thread alive on pthread platforms.
 	// If the m on entry wasn't nil,
-	// 1. the thread might be a Go thread,
+	// 1. the thread might be a Gloss thread,
 	// 2. or it wasn't the first call from a C thread on pthread platforms,
 	//    since then we skip dropm to reuse the m in the first call.
 	MOVQ	savedm-8(SP), BX
@@ -1179,7 +1179,7 @@ dropm:
 	CALL	AX
 #ifdef GOOS_windows
 	// We need to clear the TLS pointer in case the next
-	// thread that comes into Go tries to reuse that space
+	// thread that comes into Gloss tries to reuse that space
 	// but uses the same M.
 	XORQ	DI, DI
 	CALL	runtime·settls(SB)
@@ -1266,7 +1266,7 @@ TEXT runtime·goexit(SB),NOSPLIT|TOPFRAME|NOFRAME,$0-0
 	// traceback from goexit1 must hit code range of goexit
 	BYTE	$0x90	// NOP
 
-// This is called from .init_array and follows the platform, not Go, ABI.
+// This is called from .init_array and follows the platform, not Gloss, ABI.
 TEXT runtime·addmoduledata(SB),NOSPLIT,$0-0
 	PUSHQ	R15 // The access to global variables below implicitly uses R15, which is callee-save
 	MOVQ	runtime·lastmoduledatap(SB), AX
@@ -1289,7 +1289,7 @@ TEXT ·sigpanic0(SB),NOSPLIT,$0-0
 //
 // gcWriteBarrier returns space in a write barrier buffer which
 // should be filled in by the caller.
-// gcWriteBarrier does NOT follow the Go ABI. It accepts the
+// gcWriteBarrier does NOT follow the Gloss ABI. It accepts the
 // number of bytes of buffer needed in R11, and returns a pointer
 // to the buffer space in R11.
 // It clobbers FLAGS. It does not clobber any general-purpose registers,
@@ -1436,7 +1436,7 @@ GLOBL	debugCallFrameTooLarge<>(SB), RODATA, $20	// Size duplicated below
 // a stack pointer to an escaping argument. debugCallV2 cannot check
 // this invariant.
 //
-// This is ABIInternal because Go code injects its PC directly into new
+// This is ABIInternal because Gloss code injects its PC directly into new
 // task stacks.
 TEXT runtime·debugCallV2<ABIInternal>(SB),NOSPLIT,$152-0
 	// Save all registers that may contain pointers so they can be

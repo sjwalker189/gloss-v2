@@ -498,7 +498,7 @@ TEXT runtime·sigprofNonGoWrapper<>(SB),NOSPLIT,$176
 // Called from c-abi, R0: sig, R1: info, R2: cxt
 TEXT runtime·cgoSigtramp(SB),NOSPLIT|NOFRAME,$0
 	// The stack unwinder, presumably written in C, may not be able to
-	// handle Go frame correctly. So, this function is NOFRAME, and we
+	// handle Gloss frame correctly. So, this function is NOFRAME, and we
 	// save/restore LR manually.
 	MOVD	LR, R10
 	// Save R27, g because they will be clobbered,
@@ -557,7 +557,7 @@ sigtramp:
 	B	runtime·sigtramp(SB)
 
 sigtrampnog:
-	// Signal arrived on a non-Go thread. If this is SIGPROF, get a
+	// Signal arrived on a non-Gloss thread. If this is SIGPROF, get a
 	// stack trace.
 	CMPW	$27, R0 // 27 == SIGPROF
 	BNE	sigtramp

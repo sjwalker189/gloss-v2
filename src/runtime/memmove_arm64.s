@@ -4,7 +4,7 @@
 
 #include "textflag.h"
 
-// See memmove Go doc for important implementation constraints.
+// See memmove Gloss doc for important implementation constraints.
 
 // Register map
 //

@@ -89,7 +89,7 @@ TEXT runtime·rt0_go(SB),NOSPLIT|TOPFRAME,$0
 	MOVW	R0, 8(RSP) // argc
 	MOVD	R1, 16(RSP) // argv
 
-	// This is typically the entry point for Go programs.
+	// This is typically the entry point for Gloss programs.
 	// Call stack unwinding must not proceed past this frame.
 	// Set the frame pointer register to 0 so that frame pointer-based unwinders
 	// (which don't use debug info for performance reasons)
@@ -236,7 +236,7 @@ TEXT runtime·asminit(SB),NOSPLIT|NOFRAME,$0-0
 	RET
 
 TEXT runtime·mstart(SB),NOSPLIT|TOPFRAME,$0
-	// This is the root frame of new Go-created OS threads.
+	// This is the root frame of new Gloss-created OS threads.
 	// Call stack unwinding must not proceed past this frame.
 	// Set the frame pointer register to 0 so that frame pointer-based unwinders
 	// (which don't use debug info for performance reasons)
@@ -636,7 +636,7 @@ TEXT NAME(SB), WRAPPER, $MAXSIZE-48;		\
 
 // callRet copies return values back at the end of call*. This is a
 // separate function so it can allocate stack space for the arguments
-// to reflectcallmove. It does not follow the Go ABI; it expects its
+// to reflectcallmove. It does not follow the Gloss ABI; it expects its
 // arguments in registers.
 TEXT callRet<>(SB), NOSPLIT, $48-0
 	NO_LOCAL_POINTERS
@@ -872,8 +872,8 @@ loadg:
 	// Load g from thread-local storage.
 	BL	runtime·load_g(SB)
 
-	// If g is nil, Go did not create the current thread,
-	// or if this thread never called into Go on pthread platforms.
+	// If g is nil, Gloss did not create the current thread,
+	// or if this thread never called into Gloss on pthread platforms.
 	// Call needm to obtain one for temporary use.
 	// In this case, we're running on the thread stack, so there's
 	// lots of space, but the linker doesn't know. Hide the call from
@@ -972,7 +972,7 @@ havem:
 	// 1. for the duration of the call on non-pthread platforms,
 	// 2. or the duration of the C thread alive on pthread platforms.
 	// If the m on entry wasn't nil,
-	// 1. the thread might be a Go thread,
+	// 1. the thread might be a Gloss thread,
 	// 2. or it wasn't the first call from a C thread on pthread platforms,
 	//    since then we skip dropm to reuse the m in the first call.
 	MOVD	savedm-8(SP), R6
@@ -1039,7 +1039,7 @@ TEXT runtime·goexit(SB),NOSPLIT|NOFRAME|TOPFRAME,$0-0
 	MOVD	R0, R0	// NOP
 	BL	runtime·goexit1(SB)	// does not return
 
-// This is called from .init_array and follows the platform, not Go, ABI.
+// This is called from .init_array and follows the platform, not Gloss, ABI.
 TEXT runtime·addmoduledata(SB),NOSPLIT,$0-0
 	SUB	$0x10, RSP
 	MOVD	R27, 8(RSP) // The access to global variables below implicitly uses R27, which is callee-save
@@ -1052,7 +1052,7 @@ TEXT runtime·addmoduledata(SB),NOSPLIT,$0-0
 
 // gcWriteBarrier informs the GC about heap pointer writes.
 //
-// gcWriteBarrier does NOT follow the Go ABI. It accepts the
+// gcWriteBarrier does NOT follow the Gloss ABI. It accepts the
 // number of bytes of buffer needed in R25, and returns a pointer
 // to the buffer space in R25.
 // It clobbers condition codes.
@@ -1182,7 +1182,7 @@ GLOBL	debugCallFrameTooLarge<>(SB), RODATA, $20	// Size duplicated below
 // a stack pointer to an escaping argument. debugCallV2 cannot check
 // this invariant.
 //
-// This is ABIInternal because Go code injects its PC directly into new
+// This is ABIInternal because Gloss code injects its PC directly into new
 // task stacks.
 TEXT runtime·debugCallV2<ABIInternal>(SB),NOSPLIT|NOFRAME,$0-0
 	STP	(R29, R30), -280(RSP)

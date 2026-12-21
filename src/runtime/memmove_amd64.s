@@ -28,7 +28,7 @@
 #include "go_asm.h"
 #include "textflag.h"
 
-// See memmove Go doc for important implementation constraints.
+// See memmove Gloss doc for important implementation constraints.
 
 // func memmove(to, from unsafe.Pointer, n uintptr)
 // ABIInternal for performance.

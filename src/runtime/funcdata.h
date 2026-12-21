@@ -3,7 +3,7 @@
 // license that can be found in the LICENSE file.
 
 // This file defines the IDs for PCDATA and FUNCDATA instructions
-// in Go binaries. It is included by assembly sources, so it must
+// in Gloss binaries. It is included by assembly sources, so it must
 // be written using #defines.
 //
 // These must agree with internal/abi/symtab.go.
@@ -32,7 +32,7 @@
 // to other functions that might be preempted or grow the stack.
 // NOSPLIT functions that make no calls do not need to use these macros.
 
-// GO_ARGS indicates that the Go prototype for this assembly function
+// GO_ARGS indicates that the Gloss prototype for this assembly function
 // defines the pointer map for the function's arguments.
 // GO_ARGS should be the first instruction in a function that uses it.
 // It can be omitted if there are no arguments at all.

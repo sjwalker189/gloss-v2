@@ -536,7 +536,7 @@ TEXT runtime·gloss_callbackasm(SB),NOSPLIT|NOFRAME,$0
 // its frame, calls gloss_callbackWrap through cgocallback, and returns
 // r[0], r[1] in R0, R1 and f[0..3] in F0-F3.
 //
-// It makes its frame itself (NOFRAME): a Go prologue would use R20 as a
+// It makes its frame itself (NOFRAME): a Gloss prologue would use R20 as a
 // temporary before it is saved. Frame, from RSP: 8-32 cgocallback's
 // arguments; 32-216 the glossCallbackArgs; 216-296 R19-R28; 296-360
 // F8-F15; 368-384 R29, R30.
