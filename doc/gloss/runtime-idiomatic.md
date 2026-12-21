@@ -128,7 +128,7 @@ translated back end.
   `KeepAlive`, `SetFinalizer`) while the translated toolchain calls them;
   renaming them is part of moving the toolchain off Go's library (1.x).
   Those that carried Go's name are renamed already (`MaxProcs`, `OS`,
-  `Arch`, `Root`, `Yield`, `ExitTask`: doc/gloss/migrating.md, section 8).
+  `Arch`, `Root`, `Yield`, `ExitTask`: doc/gloss/migrating.md, section 9).
 
 ## Steps
 
