@@ -53,6 +53,8 @@ def rules(names, packages):
             (B + r"src/gloss/core" + E, "prelude/lib"),
             (B + r"src/gloss/sys" + E, "sys/lib"),
             (B + r"src/gloss/ui" + E, "ui/lib"),
+            # (A glob over all of them, as GLOSS.md's table of tests has.)
+            (B + r"src/gloss/\*\*", "{std,sys,ui}/lib/**"),
         ]
         if names["program"]:
             out.append((B + r"src/cmd/glossc/" + alt(names["program"]) + E, r"compiler/bin/\1"))
