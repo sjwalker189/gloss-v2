@@ -338,8 +338,7 @@ fn main() {
 
 	exit(0);
 	for {
-		var x: *i32;
-		*x = 0;
+		unsafe { *(*i32)(rawptr(nil)) = 0; }
 	}
 }
 
@@ -521,7 +520,8 @@ fn acquireSudog() *sudog {
 		unlock(&sched.sudoglock);
 		// If the central cache is empty, allocate a new one.
 		if len(pp.sudogcache) == 0 {
-			pp.sudogcache = append(pp.sudogcache, Some(&sudog()));
+			// (Whoever acquires a sudog sets its g; a new one has ours.)
+			pp.sudogcache = append(pp.sudogcache, Some(&sudog(g: getg())));
 		}
 	}
 	val n = len(pp.sudogcache);
@@ -811,7 +811,7 @@ fn cpuinit(env: string) {
 // early before much of the runtime is initialized.
 //
 // Returns nil, false if OS doesn't provide env vars early in the init sequence.
-fn getGodebugEarly() (string, bool) { unsafe {
+fn getGodebugEarly() (string, bool) {
 	val prefix = "GODEBUG=";
 	var env: string;
 	match GOOS {
@@ -839,7 +839,7 @@ fn getGodebugEarly() (string, bool) { unsafe {
 		}
 	}
 	return env, true;
-}}
+}
 
 // The bootstrap sequence is:
 //
@@ -1744,7 +1744,7 @@ fn stopTheWorldWithSema(reason: stwReason) worldStop {
 
 	// Try to retake all P's in syscalls.
 	for pp in allp {
-		if val thread, ok = setBlockOnExitSyscall(pp); ok {
+		if val Some(thread) = setBlockOnExitSyscall(pp) {
 			thread.gcstopP();
 			thread.resume();
 		}
@@ -2258,7 +2258,7 @@ fn forEachPInternal(fn_: fn(*p)) {
 			// Already ran it.
 			continue;
 		}
-		if val thread, ok = setBlockOnExitSyscall(p2); ok {
+		if val Some(thread) = setBlockOnExitSyscall(p2) {
 			thread.takeP();
 			thread.resume();
 			handoffp(p2);
@@ -2400,17 +2400,17 @@ fn allocm(pp: ?*p, fn_: fn(), id: i64) *m {
 		unlock(&sched.lock);
 	}
 
-	val mp = &(&mPadded()).m;
-	mp.mstartfn = fn_;
-	mcommoninit(mp, id);
-
+	// An M is made with its g0.
 	// In case of cgo or Solaris or illumos or Darwin, pthread_create will make us a stack.
 	// Windows and Plan 9 will layout sched stack on OS stack.
-	if iscgo || mStackIsSystemAllocated() {
-		mp.g0 = malg(-1);
+	val g0 = if iscgo || mStackIsSystemAllocated() {
+		malg(-1)
 	} else {
-		mp.g0 = malg(16384 * sys.StackGuardMultiplier);
-	}
+		malg(16384 * sys.StackGuardMultiplier)
+	};
+	val mp = &(&mPadded(m: m(g0: g0))).m;
+	mp.mstartfn = fn_;
+	mcommoninit(mp, id);
 	mp.g0.m = Some(mp);
 
 	if pp != None && gp.mp().p.is(pp) {
@@ -2863,8 +2863,8 @@ fn unlockextra(mp: ?*m, delta: i32) {
 // contains or will soon contain at least one M.
 //
 @nosplit
-fn getExtraM() (mp: *m, last: bool) {
-	mp = lockextra(false);
+fn getExtraM() (*m, bool) {
+	val mp = lockextra(false);
 	extraMInUse.Add(1);
 	unlockextra(mp.schedlink.ptr(), -1);
 	return mp, mp.schedlink == 0;
@@ -2986,10 +2986,8 @@ fn newm(fn_: fn(), pp: ?*p, id: i64) {
 
 fn newm1(mp: *m) { unsafe {
 	if iscgo && _cgo_thread_start != nil {
-		var ts: cgothreadstart;
+		var ts = cgothreadstart(tls: (*u64)(unsafe.Pointer(&mp.tls[0])), fn_: unsafe.Pointer(abi.FuncPCABI0(mstart)));
 		ts.g.set(mp.g0);
-		ts.tls = (*u64)(unsafe.Pointer(&mp.tls[0]));
-		ts.fn_ = unsafe.Pointer(abi.FuncPCABI0(mstart));
 		if msanenabled {
 			msanwrite(unsafe.Pointer(&ts), unsafe.Sizeof(ts));
 		}
@@ -3466,7 +3464,7 @@ fn execute(gp: *g, inheritTime: bool) {
 // Tries to steal from other P's, get g from local or global queue, poll network.
 // tryWakeP indicates that the returned goroutine is not normal (GC worker, trace
 // reader) so the caller should try to wake a P.
-fn findRunnable() (gp: *g, inheritTime: bool, tryWakeP: bool) { unsafe {
+fn findRunnable() (*g, bool, bool) { unsafe {
 	val mp = curm();
 
 	// The conditions here and in handoffp must agree: if
@@ -4131,10 +4129,10 @@ fn injectglist(glist: *gList) {
 
 	// Mark all the goroutines as runnable before we put them
 	// on the run queues.
-	var tail: *g;
+	var tail: guintptr;
 	val trace = traceAcquire();
 	for var gp = glist.head.ptr(); gp != None; gp = gp.schedlink.ptr() {
-		tail = gp;
+		tail = gp.guintptr();
 		casgstatus(gp, _Gwaiting, _Grunnable);
 		if trace.ok() {
 			trace.GoUnpark(gp, 0);
@@ -4145,11 +4143,11 @@ fn injectglist(glist: *gList) {
 	}
 
 	// Turn the gList into a gQueue.
-	val q = gQueue(glist.head, tail.guintptr(), glist.size);
+	val q = gQueue(glist.head, tail, glist.size);
 	*glist = gList();
 
 	val startIdle = fn(n: i32) {
-		for ; n > 0; n-- {
+		for var n = n; n > 0; n-- {
 			val mp = acquirem(); // See comment in startm.
 			lock(&sched.lock);
 
@@ -5145,7 +5143,7 @@ fn exitsyscall() {
 fn exitsyscallTryGetP(oldp: ?*p) ?*p {
 	// Try to steal our old P back.
 	if oldp != None {
-		if val thread, ok = setBlockOnExitSyscall(oldp); ok {
+		if val Some(thread) = setBlockOnExitSyscall(oldp) {
 			thread.takeP();
 			decGSyscallNoP(curm()); // We got a P for ourselves.
 			thread.resume();
@@ -6869,37 +6867,29 @@ fn retake(now: i64) u32 {
 		incidlelocked(-1);
 
 		// Try to prevent the P from continuing in the syscall, if it's in one at all.
-		val thread, ok = setBlockOnExitSyscall(pp);
-		done: {
-			if !ok {
-				// Not in a syscall, or something changed out from under us.
-				break done;
-			}
-
+		// (Not in a syscall, or something changed out from under us:
+		// there is no thread.)
+		if val Some(thread) = setBlockOnExitSyscall(pp) {
 			// Retake the P if it's there for more than 1 sysmon tick (at least 20us).
 			if val syst = i64(pp.syscalltick); !sysretake && i64(pd.syscalltick) != syst {
 				pd.syscalltick = u32(syst);
 				pd.syscallwhen = now;
 				thread.resume();
-				break done;
-			}
-
-			// On the one hand we don't want to retake Ps if there is no other work to do,
-			// but on the other hand we want to retake them eventually
-			// because they can prevent the sysmon thread from deep sleep.
-			if runqempty(pp) && sched.nmspinning.Load() + sched.npidle.Load() > 0 && pd.syscallwhen + 10 * 1000 * 1000 > now {
+			} else if runqempty(pp) && sched.nmspinning.Load() + sched.npidle.Load() > 0 && pd.syscallwhen + 10 * 1000 * 1000 > now {
+				// On the one hand we don't want to retake Ps if there is no other work to do,
+				// but on the other hand we want to retake them eventually
+				// because they can prevent the sysmon thread from deep sleep.
 				thread.resume();
-				break done;
+			} else {
+				// Take the P. Note: because we have the scan bit, the goroutine
+				// is at worst stuck spinning in exitsyscall.
+				thread.takeP();
+				thread.resume();
+				n++;
+
+				// Handoff the P for some other thread to run it.
+				handoffp(pp);
 			}
-
-			// Take the P. Note: because we have the scan bit, the goroutine
-			// is at worst stuck spinning in exitsyscall.
-			thread.takeP();
-			thread.resume();
-			n++;
-
-			// Handoff the P for some other thread to run it.
-			handoffp(pp);
 		}
 		incidlelocked(1);
 		lock(&allpLock);
@@ -6975,9 +6965,9 @@ impl syscallingThread {
 // if pp is not in a system call, or exits a system call concurrently
 // with this function. However, this function is safe to call without
 // any additional synchronization.
-fn setBlockOnExitSyscall(pp: *p) (syscallingThread, bool) {
+fn setBlockOnExitSyscall(pp: *p) ?syscallingThread {
 	if pp.status != _Prunning {
-		return syscallingThread(), false;
+		return None;
 	}
 	// Be very careful here, these reads are intentionally racy.
 	// Once we notice the G is in _Gsyscall, acquire its scan bit,
@@ -6993,12 +6983,12 @@ fn setBlockOnExitSyscall(pp: *p) (syscallingThread, bool) {
 	val mp = pp.m.ptr();
 	if mp == None {
 		// Nothing to do.
-		return syscallingThread(), false;
+		return None;
 	}
 	val gp = mp.curg;
 	if gp == None {
 		// Nothing to do.
-		return syscallingThread(), false;
+		return None;
 	}
 	val status = readgstatus(gp) &^ _Gscan;
 
@@ -7007,18 +6997,18 @@ fn setBlockOnExitSyscall(pp: *p) (syscallingThread, bool) {
 	// extra M goroutine.
 	if status != _Gsyscall && status != _Gdeadextra {
 		// Not in a syscall, nothing to do.
-		return syscallingThread(), false;
+		return None;
 	}
 	if !castogscanstatus(gp, status, status | _Gscan) {
 		// Not in _Gsyscall or _Gdeadextra anymore. Nothing to do.
-		return syscallingThread(), false;
+		return None;
 	}
 	if !gp.runsOn(mp) || !gp.mp().p.is(pp) {
 		// This is not what we originally observed. Nothing to do.
 		casfrom_Gscanstatus(gp, status | _Gscan, status);
-		return syscallingThread(), false;
+		return None;
 	}
-	return syscallingThread(gp, mp, pp, status), true;
+	return Some(syscallingThread(gp, mp, pp, status));
 }
 
 // Tell all goroutines that they have been preempted and they should stop.
@@ -7716,7 +7706,7 @@ retry:
 }
 // Executed only by the owner P.
 fn runqputslow(pp: *p, gp: *g, h: u32, t: u32) bool {
-	var batch: Array<*g, len(pp.runq) / 2 + 1>;
+	var batch: Array<?*g, len(pp.runq) / 2 + 1>;
 
 	// First, grab a batch from local queue.
 	var n = t - h;
@@ -7725,12 +7715,12 @@ fn runqputslow(pp: *p, gp: *g, h: u32, t: u32) bool {
 		throw("runqputslow: queue is not full");
 	}
 	for var i = u32(0); i < n; i++ {
-		batch[i] = pp.runqAt(h + i);
+		batch[i] = Some(pp.runqAt(h + i));
 	}
 	if !atomic.CasRel(&pp.runqhead, h, h + n) { // cas-release, commits consume
 		return false;
 	}
-	batch[n] = gp;
+	batch[n] = Some(gp);
 
 	if randomizeScheduler {
 		for var i = u32(1); i <= n; i++ {
@@ -7741,10 +7731,17 @@ fn runqputslow(pp: *p, gp: *g, h: u32, t: u32) bool {
 
 	// Link the goroutines.
 	for var i = u32(0); i < n; i++ {
-		batch[i].schedlink.set(batch[i + 1]);
+		val g = batch[i];
+		if g == None {
+			throw("runqputslow: empty batch slot");
+		}
+		g.schedlink.store(batch[i + 1]);
 	}
 
-	val q = gQueue(batch[0].guintptr(), batch[n].guintptr(), i32(n + 1));
+	var head, tail: guintptr;
+	head.store(batch[0]);
+	tail.store(batch[n]);
+	val q = gQueue(head, tail, i32(n + 1));
 
 	// Now put the batch on global queue.
 	lock(&sched.lock);
