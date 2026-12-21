@@ -253,7 +253,7 @@ for d in misc/gloss/ui/*/; do
 		printf 'uitest\t%s\n' "$n" >>"$names"
 	fi
 done
-[ -z "$(ls -A misc/gloss/ui 2>/dev/null)" ] || die "misc/gloss/ui has files of its own: $(ls -A misc/gloss/ui)"
+[ -z "$(git ls-files misc/gloss/ui)" ] || die "misc/gloss/ui has files of its own: $(git ls-files misc/gloss/ui)"
 manifest ui ui "User interfaces: signals, HTML, the terminal and native windows"
 cat >ui/README.md <<'EOF'
 # ui: user interfaces
@@ -303,7 +303,10 @@ for d in src/*/; do
 	move "src/$n" "runtime/lib/$n"
 	printf 'runtime\t%s\n' "$n" >>"$names"
 done
-[ -z "$(find src -maxdepth 1 -type f)" ] || die "src has files of its own: $(find src -maxdepth 1 -type f)"
+# (Tracked ones: a checkout that has been worked in has files git does
+# not know, the Finder's and built programs, and they stay where they are.)
+own=$(git ls-files src | grep -v '^src/.*/' || true)
+[ -z "$own" ] || die "src has files of its own: $own"
 manifest runtime runtime "The runtime, and the packages below the standard library"
 cat >runtime/README.md <<'EOF'
 # runtime: the runtime, and what is below the standard library
@@ -370,7 +373,7 @@ for e in src/cmd/glossc/*; do
 done
 [ -n "$(ls compiler/bin/glossc)" ] || die "src/cmd/glossc had no files of its own: where is the program glossc?"
 move test/gloss compiler/tests
-[ ! -d test ] || rmdir test 2>/dev/null || die "test has more than test/gloss: $(ls -A test)"
+[ ! -d test ] || rmdir test 2>/dev/null || [ -z "$(git ls-files test)" ] || die "test has more than test/gloss: $(git ls-files test | head -5)"
 manifest compiler compiler "The Gloss toolchain: compiler, assembler, linker, build command, formatter and language server"
 cat >compiler/README.md <<'EOF'
 # compiler: the toolchain
@@ -450,7 +453,7 @@ for d in misc/gloss/*/; do
 done
 find misc/gloss -type d -empty -delete
 move misc/gloss scripts
-[ ! -d misc ] || rmdir misc 2>/dev/null || die "misc has more than misc/gloss: $(ls -A misc)"
+[ ! -d misc ] || rmdir misc 2>/dev/null || [ -z "$(git ls-files misc)" ] || die "misc has more than misc/gloss: $(git ls-files misc | head -5)"
 manifest tools tools "The Gloss tree's own programs: test runners and benchmarks"
 cat >tools/README.md <<'EOF'
 # tools: the tree's own programs
@@ -514,7 +517,7 @@ for e in doc/gloss/*; do
 	[ ! -e "docs/$n" ] || die "docs/$n exists already (moving $e)"
 	git mv "$e" "docs/$n"
 done
-rmdir doc/gloss doc 2>/dev/null || die "doc has more than was moved: $(find doc -type f | head -5)"
+rmdir doc/gloss doc 2>/dev/null || [ -z "$(git ls-files doc)" ] || die "doc has more than was moved: $(git ls-files doc | head -5)"
 done_step "docs: the documentation moves to docs
 
 relayout.sh: git mv doc/byexample and doc/reference to docs, the
@@ -528,7 +531,7 @@ git rm -q -r --ignore-unmatch go.env lib
 rm -f VERSION.cache
 rm -rf src/cmd/bin src/cmd/pkg
 find src -type d -empty -delete 2>/dev/null || true
-[ ! -e src ] || die "src still has: $(find src -type f | head -5)"
+[ ! -e src ] || [ -z "$(git ls-files src)" ] || die "src still has: $(git ls-files src | head -5)"
 
 cat >gloss.toml <<'EOF'
 # The Gloss tree is a workspace: each member is a project with a
