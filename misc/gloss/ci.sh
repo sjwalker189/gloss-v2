@@ -43,6 +43,28 @@ if [ -z "$GLOSS_BOOTSTRAP" ]; then
 	GLOSS_BOOTSTRAP=$(misc/gloss/fetch-bootstrap.sh)
 	export GLOSS_BOOTSTRAP
 fi
+# The release must read the toolchain's sources for every platform, the
+# files of the others included (*_linux.gl here on a Mac): CI builds
+# each with it, and a cross-build by the tree's own toolchain doesn't
+# tell. (The release's driver runs the tools of this checkout, so its
+# own are put there; the build below replaces them.)
+bootcross() {
+	local host t target
+	host=$("$GLOSS_BOOTSTRAP/bin/gloss" env GOHOSTOS)_$("$GLOSS_BOOTSTRAP/bin/gloss" env GOHOSTARCH)
+	mkdir -p "pkg/tool/$host"
+	for t in glossc glossasm glosslink; do
+		rm -f "pkg/tool/$host/$t"
+		cp "$GLOSS_BOOTSTRAP/pkg/tool/$host/$t" "pkg/tool/$host/$t"
+	done
+	for target in linux_amd64 linux_arm64 darwin_arm64; do
+		[ "$target" = "$host" ] && continue
+		for t in glossc glossc/glossasm glossc/glosslink glossc/glosstool glossc/gloss; do
+			(cd src/cmd && GLOSSOS=${target%_*} GLOSSARCH=${target#*_} GOOS=${target%_*} GOARCH=${target#*_} \
+				"$GLOSS_BOOTSTRAP/bin/gloss" build -o /dev/null "./$t") || return 1
+		done
+	done
+}
+step "the release builds the toolchain for the other platforms" bootcross
 step "build the toolchain with $(basename "$(dirname "$GLOSS_BOOTSTRAP")")" misc/gloss/install.sh
 step "fixed point" bash misc/gloss/selfhost.bash
 if [ -z "$quick" ]; then
