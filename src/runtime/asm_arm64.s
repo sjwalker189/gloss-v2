@@ -145,7 +145,7 @@ nocgo:
 	MOVD	R0, g_stackguard0(g)
 	MOVD	R0, g_stackguard1(g)
 
-	// set the per-goroutine and per-mach "registers"
+	// set the per-task and per-mach "registers"
 	MOVD	$runtime·m0(SB), R0
 
 	// save m->g0 = g0
@@ -180,7 +180,7 @@ nocgo:
 	BL	runtime·osinit(SB)
 	BL	runtime·schedinit(SB)
 
-	// create a new goroutine to start program
+	// create a new task to start program
 	MOVD	$runtime·mainPC(SB), R0		// entry
 	SUB	$16, RSP
 	MOVD	R0, 8(RSP) // arg
@@ -838,7 +838,7 @@ nosave:
 	// (see needm/dropm on Solaris, for example).
 	// This code is like the above sequence but without saving/restoring g
 	// and without worrying about the stack moving out from under us
-	// (because we're on a system stack, not a goroutine stack).
+	// (because we're on a system stack, not a task stack).
 	MOVD	fn+0(FP), R1
 	MOVD	arg+8(FP), R0
 	MOVD	RSP, R2
@@ -958,7 +958,7 @@ havem:
 	MOVD	R4, (g_sched+gobuf_sp)(g)
 
 	// Switch back to m->g0's stack and restore m->g0->sched.sp.
-	// (Unlike m->curg, the g0 goroutine never uses sched.pc,
+	// (Unlike m->curg, the g0 task never uses sched.pc,
 	// so we do not have to restore it.)
 	MOVD	g_m(g), R8
 	MOVD	m_g0(R8), g
@@ -1033,7 +1033,7 @@ TEXT runtime·abort(SB),NOSPLIT|NOFRAME,$0-0
 	MOVD	(R0), R0
 	UNDEF
 
-// The top-most function running on a goroutine
+// The top-most function running on a task
 // returns to goexit+PCQuantum.
 TEXT runtime·goexit(SB),NOSPLIT|NOFRAME|TOPFRAME,$0-0
 	MOVD	R0, R0	// NOP
@@ -1146,12 +1146,12 @@ DATA	debugCallFrameTooLarge<>+0x00(SB)/20, $"call frame too large"
 GLOBL	debugCallFrameTooLarge<>(SB), RODATA, $20	// Size duplicated below
 
 // debugCallV2 is the entry point for debugger-injected function
-// calls on running goroutines. It informs the runtime that a
+// calls on running tasks. It informs the runtime that a
 // debug call has been injected and creates a call frame for the
 // debugger to fill in.
 //
 // To inject a function call, a debugger should:
-// 1. Check that the goroutine is in state _Grunning and that
+// 1. Check that the task is in state _Grunning and that
 //    there are at least 288 bytes free on the stack.
 // 2. Set SP as SP-16.
 // 3. Store the current LR in (SP) (using the SP after step 2).
@@ -1161,13 +1161,13 @@ GLOBL	debugCallFrameTooLarge<>(SB), RODATA, $20	// Size duplicated below
 //    so they can be restored later by the debugger.
 // 7. Set the PC to debugCallV2 and resume execution.
 //
-// If the goroutine is in state _Grunnable, then it's not generally
+// If the task is in state _Grunnable, then it's not generally
 // safe to inject a call because it may return out via other runtime
 // operations. Instead, the debugger should unwind the stack to find
 // the return to non-runtime code, add a temporary breakpoint there,
 // and inject the call once that breakpoint is hit.
 //
-// If the goroutine is in any other state, it's not safe to inject a call.
+// If the task is in any other state, it's not safe to inject a call.
 //
 // This function communicates back to the debugger by setting R20 and
 // invoking BRK to raise a breakpoint signal. Note that the signal PC of
@@ -1183,7 +1183,7 @@ GLOBL	debugCallFrameTooLarge<>(SB), RODATA, $20	// Size duplicated below
 // this invariant.
 //
 // This is ABIInternal because Go code injects its PC directly into new
-// goroutine stacks.
+// task stacks.
 TEXT runtime·debugCallV2<ABIInternal>(SB),NOSPLIT|NOFRAME,$0-0
 	STP	(R29, R30), -280(RSP)
 	SUB	$272, RSP, RSP

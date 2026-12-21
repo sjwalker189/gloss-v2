@@ -6,7 +6,7 @@
 
 // Calls from C into Gloss, for gloss/sys/ffi: C function pointers
 // (gloss_callbackEntry) whose calls run a Gloss function on the
-// goroutine whose gloss_ffiCall is under them, as cgo's callbacks do.
+// task whose gloss_ffiCall is under them, as cgo's callbacks do.
 
 #include "go_asm.h"
 #include "go_tls.h"
