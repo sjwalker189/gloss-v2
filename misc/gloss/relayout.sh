@@ -188,8 +188,8 @@ of strings and numbers, `Context`, sorting and comparison.
 
 ```sh
 cd prelude
-gloss build      # compiles it: it has no tests of its own
-gloss test gloss/std/...    # what uses it tests it
+gloss build ./lib           # compiles it: it has no tests of its own
+gloss test gloss/std/...    # what is built on it tests it
 ```
 
 It is below the standard library, so it may import only `std.sys` and
@@ -224,7 +224,7 @@ is not under the compatibility promise.
 ```sh
 cd sys
 gloss test                  # every package
-gloss test ./lib/os         # one
+gloss test ./lib/ffi        # one
 ```
 
 It is the lowest of the Gloss packages: it does not import the prelude
@@ -327,13 +327,15 @@ the standard library's and is built on it).
 
 ```sh
 cd runtime
-gloss build ./lib/...       # compiles every package
-gloss test ./lib/strconv    # the tests of one that has them
+gloss build ./lib ./lib/sync    # compiles the runtime, and a package beside it
 ```
 
-After a change to `lib/` itself, build and run a program before
-installing (`gloss run docs/byexample/examples/hello-world` from the
-root): a toolchain built with a broken runtime does not run.
+It has no tests of its own: every program is one, and the language
+tests and the standard library's are what hold it. After a change to
+`lib/` itself, build and run a program before installing (`gloss run
+./docs/byexample/examples/hello-world` from the root): a toolchain
+built with a broken runtime does not run. (`lib/unsafe` is the
+compiler's own and is not built alone.)
 
 It imports nothing outside itself: not the prelude, not `sys`, not
 `std`. The compiler and the linker know its symbols by name, so a
