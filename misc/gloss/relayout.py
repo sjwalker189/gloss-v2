@@ -171,7 +171,7 @@ def links(args):
             print(rel)
 
 
-LEFT = re.compile(B + r"(src/(gloss|cmd|runtime|internal)|misc/gloss|test/gloss|doc/(gloss|byexample|reference))" + E)
+LEFT = re.compile(r"(?<!~/)" + B + r"(src/(gloss|cmd|runtime|internal)|misc/gloss|test/gloss|doc/(gloss|byexample|reference))" + E)
 
 
 def left(args):

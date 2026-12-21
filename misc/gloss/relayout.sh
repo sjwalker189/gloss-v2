@@ -368,8 +368,7 @@ for e in src/cmd/glossc/*; do
 done
 [ -n "$(ls compiler/bin/glossc)" ] || die "src/cmd/glossc had no files of its own: where is the program glossc?"
 move test/gloss compiler/tests
-# The programs are further from the packages they import.
-python3 "$work/relimports.py" moved "$map" "$root" | sed 's/^/	relative imports: /'
+[ ! -d test ] || rmdir test 2>/dev/null || die "test has more than test/gloss: $(ls -A test)"
 manifest compiler compiler "The Gloss toolchain: compiler, assembler, linker, build command, formatter and language server"
 cat >compiler/README.md <<'EOF'
 # compiler: the toolchain
@@ -425,8 +424,9 @@ done_step "compiler: the toolchain moves to compiler/lib and compiler/bin, the l
 relayout.sh: git mv each directory of src/cmd/glossc with a main to
 compiler/bin and the others to compiler/lib, the files of src/cmd/glossc
 itself to compiler/bin/glossc, and test/gloss to compiler/tests. The
-packages are cmd/glossc/... as before. The programs' relative imports
-are rewritten: they are a directory further from lib/."
+packages are cmd/glossc/... as before. (The programs' relative imports
+are rewritten in the last step, when every move has been made: they are
+a directory further from lib/.)"
 
 # ---------------------------------------------------- tools and scripts
 step "tools: the tree's programs and benchmarks; scripts: misc/gloss"
@@ -558,17 +558,23 @@ git add gloss.toml
 } >"$work/gitignore"
 cp "$work/gitignore" .gitignore
 
-# The links between the documents, then the paths written out in text.
-git ls-files -z '*.md' | xargs -0 python3 "$work/relayout.py" links "$map" "$root" | sed 's/^/	links: /'
+# Every move has been made. The relative imports first (once: a second
+# run would read what the first wrote as the layout of before): the
+# toolchain's programs are a directory further from the packages they
+# import. Then the links between the documents, then the paths written
+# out in text.
 python3 "$work/relimports.py" moved "$map" "$root" | sed 's/^/	relative imports: /'
+git ls-files -z '*.md' | xargs -0 python3 "$work/relayout.py" links "$map" "$root" | sed 's/^/	links: /'
 # Not rewritten: test data and the language tests (what they print is
-# compared), the anchor and the list of known pairs (the gates'), and
+# compared), the anchor and the list of known pairs (the gates'), the
+# documents of docs/history (they say what was so in their day), and
 # what describes or handles both layouts.
-keep='(^|/)testdata/|^compiler/tests/|^tools/perf/anchor$|^tools/bin/zerocost/known$|^scripts/(layout\.sh|relayout\.sh|relayout\.py|relimports\.py)$|^compiler/lib/internal/importpath/tree(_test)?\.gl$|^(LICENSE|PATENTS)$|\.golden$'
+keep='(^|/)testdata/|^compiler/tests/|^docs/history/|^tools/perf/anchor$|^tools/bin/zerocost/known$|^scripts/(layout\.sh|relayout\.sh|relayout\.py|relimports\.py)$|^compiler/lib/internal/importpath/tree(_test)?\.gl$|^(LICENSE|PATENTS)$|\.golden$'
 # A package's own source keeps what it says of src (the tree that has
-# one is still read); compiletime.sh lays a tree out as src.
+# one is still read), and only its source is touched, not what it
+# embeds or compares; compiletime.sh lays a tree out as src.
 packages='^(std|prelude|sys|runtime|compiler)/|^ui/lib/|^scripts/compiletime\.sh$'
-git ls-files | grep -Ev "$keep" | grep -E "$packages" | tr '\n' '\0' | xargs -0 python3 "$work/relayout.py" text -packages "$names" "$root" | sed 's/^/	text: /'
+git ls-files | grep -Ev "$keep" | grep -E "$packages" | grep -E '\.(gl|s|h|md|sh)$' | tr '\n' '\0' | xargs -0 python3 "$work/relayout.py" text -packages "$names" "$root" | sed 's/^/	text: /'
 git ls-files | grep -Ev "$keep" | grep -Ev "$packages" | tr '\n' '\0' | xargs -0 python3 "$work/relayout.py" text "$names" "$root" | sed 's/^/	text: /'
 
 # README.md is the map of the projects.
@@ -614,13 +620,16 @@ else:
     sys.stderr.write("relayout.sh: README.md has no \"### Where things live\": the map of the projects was not written\n")
 text = text.replace("The compiler, tools and libraries are all\n   under `src/`, and the table below shows where each part lives.",
                     "The compiler, tools and libraries are\n   each a project of the tree, and the table below shows where each part lives.")
+text = text.replace("- [docs](docs): the design (`plan.md`), the standard library\n  (`stdlib.md`), and how Gloss came to build itself (`selfhost.md`).",
+                    "- [docs](docs): the guides. [docs/history](docs/history) has the design\n  (`plan.md`), the standard library's port (`stdlib.md`), and how Gloss\n  came to build itself (`selfhost.md`).")
 open(path, "w", encoding="utf-8").write(text)
 EOF
 done_step "the tree is a workspace of projects
 
 relayout.sh: the root's gloss.toml lists the members; go.env and
-lib/time (Go's, which nothing read) go; the links between the documents
-and the paths that scripts, workflows and prose name are rewritten."
+lib/time (Go's, which nothing read) go; the relative imports of the
+toolchain's programs, the links between the documents and the paths
+that scripts, workflows and prose name are rewritten."
 
 echo "relayout.sh: moved. What still names the layout of before, to read by hand:"
 git ls-files | grep -Ev "$keep" | grep -Ev "$packages" | tr '\n' '\0' | xargs -0 python3 "$work/relayout.py" left "$root" || true
