@@ -124,9 +124,11 @@ translated back end.
   statement's closure is an explicit allocation. Step 8 gives these
   two packages their own predicate for `go`, `chan`, send, receive and
   `select`, instead of the translated-code exemption.
-- **The runtime keeps its Go-shaped public names** (`runtime.GC`,
+- **The runtime keeps its capitalised public names** (`runtime.GC`,
   `KeepAlive`, `SetFinalizer`) while the translated toolchain calls them;
   renaming them is part of moving the toolchain off Go's library (1.x).
+  Those that carried Go's name are renamed already (`MaxProcs`, `OS`,
+  `Arch`, `Root`, `Yield`, `ExitTask`: doc/gloss/migrating.md, section 8).
 
 ## Steps
 

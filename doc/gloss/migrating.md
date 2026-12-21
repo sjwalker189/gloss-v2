@@ -171,7 +171,7 @@ Programs built by Gloss (the runtime):
 | `GOMEMLIMIT` | `GLOSS_MEMLIMIT` |
 | `GODEBUG` | `GLOSS_DEBUG` |
 | `GOTRACEBACK` | `GLOSS_TRACEBACK` |
-| `GOROOT` (what `runtime.GOROOT` reports) | `GLOSS_ROOT` |
+| `GOROOT` (what `runtime.Root` reports) | `GLOSS_ROOT` |
 
 The settings inside `GLOSS_DEBUG` keep their names
 (`GLOSS_DEBUG=gctrace=1`), and so do the values of the others
@@ -207,9 +207,10 @@ unchanged: `GLOSS_BOOTSTRAP` (and `_TAG`, `_REPO`), `GLOSS_HOT`,
 `GLOSS_UPDATE`, `GLOSS_GOLDEN_UPDATE`, `GLOSS_TLS_NETWORK` and the
 `GLOSS_GUI_...` family.
 
-What is not an environment variable keeps its name: `runtime.GOMAXPROCS`,
-`runtime.GOOS` and `runtime.GOARCH`, the assembler's `GOOS_linux`,
-`GOARCH_arm64` and `GOAMD64_v3` macros, and `#build` terms.
+What is not an environment variable keeps its name: the assembler's
+`GOOS_linux`, `GOARCH_arm64` and `GOAMD64_v3` macros, and `#build` terms.
+The runtime's functions and constants of those names are renamed too:
+see the next section.
 
 A bootstrap release from before this change (up to
 `bootstrap-20261221-51c4169ff0`) reads the old names, so
@@ -246,3 +247,30 @@ Not affected: private functions, methods and the static functions of a
 type, `export fn`s and foreign functions (their names are C's), and
 test functions, which `gloss test` finds as `pub fn testName` and as
 `fn TestName` alike.
+
+## 9. The runtime's names (by hand)
+
+What package `runtime` shows under a name of Go's has a name of its own.
+The old names are gone: a use of one is an "undefined" error, and the
+fix is the rename.
+
+| Before | Now |
+|---|---|
+| `runtime.GOMAXPROCS(n)` | `runtime.MaxProcs(n)` |
+| `runtime.SetDefaultGOMAXPROCS()` | `runtime.SetDefaultMaxProcs()` |
+| `runtime.GOOS` | `runtime.OS` |
+| `runtime.GOARCH` | `runtime.Arch` |
+| `runtime.GOROOT()` | `runtime.Root()` |
+| `runtime.Gosched()` | `runtime.Yield()` |
+| `runtime.Goexit()` | `runtime.ExitTask()` |
+| `sys.Goarch` (`gloss/sys`) | `sys.Arch` |
+
+Nothing else about them changes. The runtime's messages name them the
+new way (`no tasks (main called runtime.ExitTask) - deadlock!`). What a
+tool reads keeps its text: a trace's stop reason `runtime.Gosched`, the
+stop-the-world reason `GOMAXPROCS`, the wait reason
+`GOMAXPROCS updater (idle)` in a task dump, and the metric
+`/sched/gomaxprocs:threads`.
+
+Programs seldom need these: `os.system()` and `os.arch()` report the
+target, and `GLOSS_MAXPROCS` sets the number of processors from outside.
