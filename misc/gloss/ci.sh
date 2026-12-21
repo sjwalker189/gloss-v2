@@ -10,7 +10,8 @@
 #	misc/gloss/ci.sh -quick    # without the three performance gates
 #
 # It builds the toolchain of this checkout into it (misc/gloss/install.sh,
-# from the newest bootstrap release), so it changes bin/ and pkg/. It
+# from the newest bootstrap release, fetched if the cache lacks it; or
+# from $GLOSS_BOOTSTRAP), so it changes bin/ and pkg/. It
 # stops at the first check that fails and says which; the performance
 # gates want a machine doing nothing else.
 
@@ -35,7 +36,14 @@ step() {
 	echo "ci.sh: ok: $name ($((SECONDS - start))s)"
 }
 
-step "build the toolchain" misc/gloss/install.sh
+# As CI does: built by the newest bootstrap release, not by whatever
+# toolchain this checkout has installed, which may accept what the
+# release doesn't (or refuse what it accepts).
+if [ -z "$GLOSS_BOOTSTRAP" ]; then
+	GLOSS_BOOTSTRAP=$(misc/gloss/fetch-bootstrap.sh)
+	export GLOSS_BOOTSTRAP
+fi
+step "build the toolchain with $(basename "$(dirname "$GLOSS_BOOTSTRAP")")" misc/gloss/install.sh
 step "fixed point" bash misc/gloss/selfhost.bash
 if [ -z "$quick" ]; then
 	step "compile time against the anchor" bash misc/gloss/perfgate.sh compile
