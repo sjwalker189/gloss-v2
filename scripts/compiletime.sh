@@ -39,7 +39,6 @@ boot=$(cd "$1" && pwd)
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 . "$here/layout.sh"
 unset GLOSS_OS GLOSS_ARCH
-unset GLOSSOS GLOSSARCH # (the release's names for them, until the anchor is a release that reads GLOSS_OS)
 host=$("$root/bin/gloss" env GLOSS_HOST_OS)_$("$root/bin/gloss" env GLOSS_HOST_ARCH)
 for d in "$root" "$boot"; do
 	if [ ! -x "$d/bin/gloss" ] || [ ! -x "$d/pkg/tool/$host/glossc" ]; then
@@ -71,7 +70,7 @@ done
 # out so. The packages are the same directories, linked; the toolchain's
 # programs are copied, their relative imports written as that layout has
 # them (import "../../lib/build" is "../build" there).
-if [ "$layout" = projects ] && ! GLOSS_ROOT=$work/old GLOSSROOT=$work/old "$work/old/bin/gloss" env GLOSS_ROOT >/dev/null 2>&1; then
+if [ "$layout" = projects ] && ! GLOSS_ROOT=$work/old "$work/old/bin/gloss" env GLOSS_ROOT >/dev/null 2>&1; then
 	r=$work/old
 	for m in $members; do
 		rm "$r/$m"
@@ -111,10 +110,7 @@ build() {
 	r=$work/$1
 	rm -rf "$work/cache-$1"
 	TIMEFORMAT='%U %S %R'
-	# (The release's gloss may read the earlier names, GLOSSROOT and
-	# GLOSSCACHE: both are set until the anchor is a release that reads
-	# GLOSS_ROOT.)
-	if ! { time (cd "$work" && GLOSS_ROOT=$r GLOSS_CACHE=$work/cache-$1 GLOSSROOT=$r GLOSSCACHE=$work/cache-$1 \
+	if ! { time (cd "$work" && GLOSS_ROOT=$r GLOSS_CACHE=$work/cache-$1 \
 		"$r/bin/gloss" build -a -trimpath -o "$work/glossc-$1" cmd/glossc >&2); } 2>"$work/time-$1"; then
 		cat "$work/time-$1" >&2
 		echo "compiletime.sh: the $1 toolchain didn't build cmd/glossc" >&2

@@ -49,7 +49,6 @@ commit=$2
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 . "$here/layout.sh"
 unset GLOSS_OS GLOSS_ARCH
-unset GLOSSOS GLOSSARCH # (the release's names for them, until the anchor is a release that reads GLOSS_OS)
 host=$("$root/bin/gloss" env GLOSS_HOST_OS)_$("$root/bin/gloss" env GLOSS_HOST_ARCH)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -90,10 +89,7 @@ for pkg in $pkgs; do
 	fi
 	(cd "$benches" && GLOSS_ROOT=$root \
 		"$root/bin/gloss" test -c -o "$work/new-0-$pkg.test" "./$pkg")
-	# (The release's gloss may read the earlier names, GLOSSROOT and
-	# GLOSSCACHE: both are set until the anchor is a release that reads
-	# GLOSS_ROOT.)
-	(cd "$oldbenches" && GLOSS_ROOT=$old GLOSS_CACHE=$work/cache GLOSSROOT=$old GLOSSCACHE=$work/cache \
+	(cd "$oldbenches" && GLOSS_ROOT=$old GLOSS_CACHE=$work/cache \
 		"$old/bin/gloss" test -c -o "$work/old-0-$pkg.test" "./$pkg")
 	# The same programs with their functions in two other orders. Where a
 	# function lands moves some benchmarks by a tenth or more on some
@@ -104,7 +100,7 @@ for pkg in $pkgs; do
 	for l in $shuffles; do
 		(cd "$benches" && GLOSS_ROOT=$root \
 			"$root/bin/gloss" test -c -ldflags=-randlayout=$l -o "$work/new-$l-$pkg.test" "./$pkg")
-		(cd "$oldbenches" && GLOSS_ROOT=$old GLOSS_CACHE=$work/cache GLOSSROOT=$old GLOSSCACHE=$work/cache \
+		(cd "$oldbenches" && GLOSS_ROOT=$old GLOSS_CACHE=$work/cache \
 			"$old/bin/gloss" test -c -ldflags=-randlayout=$l -o "$work/old-$l-$pkg.test" "./$pkg")
 	done
 done

@@ -213,10 +213,11 @@ The runtime's functions and constants of those names are renamed too:
 see the next section.
 
 A bootstrap release from before this change (up to
-`bootstrap-20261221-51c4169ff0`) reads the old names, so
-`scripts/install.sh` sets both for it. If you run such a release's
-`gloss` yourself, as the example at the top of this page does, give it
-the names it knows.
+`bootstrap-20261221-51c4169ff0`) reads the old names and not the new,
+and the scripts no longer set the old ones for it: build the tree with
+`bootstrap-20261221-bb1a8be828` or a later release. If you run an
+earlier release's `gloss` yourself, as the example at the top of this
+page does, give it the names it knows.
 
 ## 8. Functions and methods are written as declared (by hand)
 

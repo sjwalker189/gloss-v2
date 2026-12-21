@@ -23,13 +23,6 @@ here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 # from its bin), and the target is this machine.
 export GLOSS_ROOT="$root"
 unset GLOSS_OS GLOSS_ARCH
-# Until the next bootstrap release: the bootstrap's gloss and tools read
-# these variables by their earlier names (GLOSSROOT, GLOSSOS, GLOSSARCH,
-# GLOSSCACHE), which the toolchain of this tree ignores. Stage 0 is given
-# those too; the three marked lines go when the bootstrap reads GLOSS_ROOT.
-export GLOSSROOT="$root"                                 # until the next bootstrap
-unset GLOSSOS GLOSSARCH                                  # until the next bootstrap
-[ -z "$GLOSS_CACHE" ] || export GLOSSCACHE="$GLOSS_CACHE" # until the next bootstrap
 boot=${GLOSS_BOOTSTRAP:-$root}
 if [ -z "$GLOSS_BOOTSTRAP" ] && [ ! -x "$boot/bin/gloss" ]; then
 	# A fresh checkout: fetch a published bootstrap toolchain.
@@ -42,15 +35,7 @@ if [ ! -x "$boot/bin/gloss" ]; then
 	echo "install.sh: no Gloss toolchain in $boot (bin/gloss)" >&2
 	exit 2
 fi
-# glossenv prints a variable of the bootstrap's gloss env. (Until the
-# next bootstrap release it may know the variable by its earlier name
-# only, the second argument.)
-glossenv() {
-	v=$("$boot/bin/gloss" env "$1")
-	[ -n "$v" ] || v=$("$boot/bin/gloss" env "$2")
-	echo "$v"
-}
-host=$(glossenv GLOSS_HOST_OS GLOSSHOSTOS)_$(glossenv GLOSS_HOST_ARCH GLOSSHOSTARCH)
+host=$("$boot/bin/gloss" env GLOSS_HOST_OS)_$("$boot/bin/gloss" env GLOSS_HOST_ARCH)
 if [ ! -x "$boot/pkg/tool/$host/glossc" ]; then
 	echo "install.sh: $boot has no Gloss toolchain for $host (pkg/tool/$host/glossc)" >&2
 	exit 2
