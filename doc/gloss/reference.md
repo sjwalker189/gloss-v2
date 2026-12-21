@@ -466,7 +466,6 @@ fn main() {
 	fmt.println(s.address(), s.state() == server.idle());
 }
 // file: server/server.gl
-import "text";
 
 pub opaque struct Server {
 	host: string,
@@ -484,7 +483,7 @@ pub fn new() *Server { &Server(host: "localhost", port: 8080, state: State.Idle)
 pub fn idle() State { State.Idle }
 
 impl Server {
-	pub fn address(self) string { self.host + ":" + text.fromInt(self.port) }
+	pub fn address(self) string { self.host + ":" + self.port.toString() }
 
 	pub fn state(self) State { self.state }
 }
@@ -2879,7 +2878,6 @@ Their methods include `isSome`, `isNone`, `isOk`, `isErr`, `map`,
 
 ```gloss
 import "fmt";
-import "text";
 
 struct User {
 	name: string,
@@ -2904,7 +2902,7 @@ fn parse(s: string) Result<int, ParseError> {
 	if s == "" {
 		return Err(Empty);
 	}
-	match text.toInt(s) {
+	match int.parse(s) {
 		Ok(n) => Ok(n),
 		Err(_) => Err(NotANumber(s)),
 	}
