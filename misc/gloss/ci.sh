@@ -51,7 +51,7 @@ fi
 bootcross() {
 	local host t target
 	# (Both spellings of each variable, until a release reads the new.)
-	benv() { local v; v=$("$GLOSS_BOOTSTRAP/bin/gloss" env "$1"); [ -n "$v" ] || v=$("$GLOSS_BOOTSTRAP/bin/gloss" env "$2"); echo "$v"; }
+	benv() { local v; v=$(GLOSSROOT=$root "$GLOSS_BOOTSTRAP/bin/gloss" env "$1"); [ -n "$v" ] || v=$(GLOSSROOT=$root "$GLOSS_BOOTSTRAP/bin/gloss" env "$2"); echo "$v"; }
 	host=$(benv GLOSS_HOST_OS GLOSSHOSTOS)_$(benv GLOSS_HOST_ARCH GLOSSHOSTARCH)
 	mkdir -p "pkg/tool/$host"
 	for t in glossc glossasm glosslink; do
