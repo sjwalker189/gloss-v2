@@ -790,8 +790,8 @@ module.exports = grammar(Go, {
         $.interface_declaration,
       ),
 
-    // yield v, yield k, v
-    yield_statement: ($) => seq("yield", field("value", $.expression_list)),
+    // yield v, yield k, v, yield ...xs
+    yield_statement: ($) => seq("yield", field("value", choice($.expression_list, $.spread_element))),
 
     // xs |> map(f) |> strings.Join(_, ", "), and a pipeline continued
     // on the next lines, each step starting with |> (the newline before

@@ -144,7 +144,7 @@ change to the compiler, the runtime or the standard library
 | Compiler, assembler, linker, tools, `gloss` command | `src/cmd/glossc` |
 | Parser, type checker, lowering, SSA back end | `src/cmd/glossc/backend/...` |
 | glossc's new front end (replacing the translated one) | `src/cmd/glossc/{syntax,cst,ast}` |
-| Prelude (`Option`, `Result`, collections, `Seq`, `Context`) | `src/gloss/core` |
+| Prelude (`Option`, `Result`, collections, `Iterator`, `Context`) | `src/gloss/core` |
 | Standard library | `src/gloss/std`, on top of `src/gloss/sys` |
 | Runtime and base libraries (translated from Go) | `src/runtime`, `src/os`, `src/net`, ... |
 | Language tests | `test/gloss` |

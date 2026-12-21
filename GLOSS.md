@@ -120,10 +120,14 @@ val t = divmod(7, 2)              // t: (int, int)
 val q, r = t
 
 // Generators
-fn naturals() iter.Seq<int> {
+fn naturals() Iterator<int> {
 	for var i = 0; ; i++ {
 		yield i
 	}
+}
+fn framed() Iterator<int> {
+	yield 0
+	yield ...naturals().take(3)   // each of another's values
 }
 
 // Tasks and channels: library types, no syntax
@@ -190,7 +194,7 @@ fn validate(o: Order) Result<Order, error> { todo "check stock levels" }
 | Directives | compiler directives are written `//gloss:name`, such as `//gloss:noinline` and `//gloss:linkname local pkg.name`; the base layer's `//go:name` spelling means the same |
 | Immutable parameters | parameters and `self` can't be assigned or changed in place (`p.x = 1`, `n++`); local variables can. What a parameter points to can change: the value of a `*T`, and the elements of lists and maps, so an `&self` method changes the value through `self`. An `&self` method can be called on a local variable (it takes its address) |
 | Declarations | `val x = v` declares a name that can't be assigned (`x = 1`, `x++` are errors; its fields, elements and `&self` methods can still change it), `var x = v` one that can; `val a, b = f()`, `val x: T = v`, `var x: T`. Each declares all its names: a name already declared in the block is shadowed for the rest of it, possibly with another type (`val srv = connect(srv)`), so there is no "no new variables" error. A `val` whose values are all constant is a constant (`val n = 4; var buf [n]byte`). An unused `val` or `var` is an error. They work in statement headers (`if val x = f(); x > 0`, `for var i = 0; i < n; i++`). Go's `x := v` is an error (`glosstool valvar` rewrites it) |
-| Range loops | `for x in xs` gives the elements of a list, array or string (its runes), and the keys of a map; `for i, x in xs` and `for k, v in m` give both; `for i in n` counts from 0 to n-1, and `for v in ch` receives until the channel is closed. Iterators (`Seq<T>`, generators) work the same way. Go's `for k, v := range x` is an error |
+| Range loops | `for x in xs` gives the elements of a list, array or string (its runes), and the keys of a map; `for i, x in xs` and `for k, v in m` give both; `for i in n` counts from 0 to n-1, and `for v in ch` receives until the channel is closed. Iterators (`Iterator<T>`, from generators) work the same way. Go's `for k, v := range x` is an error |
 | Patterns in `if` and `for` | `if val pattern = x { ... } else ...`: the block runs if the enum, tuple, union or list value `x` matches the pattern, with its bindings in scope; need not be exhaustive (`if val Some(u) = users.get(id)`, `if val .Rect(w, h) = s`, `if val (a, 0) = t`). `for val pattern = x { ... }` loops while `x` matches |
 | Constants | `const`, at package level, as in Go without `iota`; in a function, a `val` of constant values is a constant (`const` there is an error) |
 | `float` | the predeclared `float` is `float64` |
@@ -202,7 +206,7 @@ fn validate(o: Order) Result<Order, error> { todo "check stock levels" }
 | `?T`, `?.`, `??` | `?T` is `Option<T>` (`??T` is `Option<Option<T>>`). `x?.f...` is `None` when the Option `x` is, and otherwise `Some` of the rest of the chain (fields, methods, indexes) applied to its value; a chain whose value is itself an Option doesn't nest, and one whose method has no result is a statement. `x ?? y` is `x`'s value or else `y`, evaluated only when needed; with `y` an Option like `x`, it is the first with a value. `(x?).f` returns early, as `?` does. An enum with an empty first variant and a second holding one pointer (`Option<*T>`), or a second stored apart (`Tree<T>` with `Leaf` and `Node(Tree<T>, T, Tree<T>)`), is stored as the pointer |
 | `?` | on `Result`/`Option` (any enum with `Ok`/`Err` or `Some`/`None`) and on `error` values; works in functions returning `Result`, `Option` or `(..., error)` |
 | Unions | `A \| B \| nil`; implicit membership and widening; `x is T`; `u == nil`; narrowing in switches, `if` and `&&` chains; `[T A \| B]` is still a Go type-set constraint |
-| Collection methods | iteration is lazy: a List's `map`, `filter`, `flatMap` and `reverse`, and a Map's `keys`, `values` and `entries`, return a `Seq`, whose `map`, `filter`, `flatMap`, `take` and `skip` add steps; nothing runs until it is consumed by `collect()` (a List), `reduce`, `forEach`, `find`, `any`, `all`, `count`, `first` or a `for` loop. Lists also have `reduce`, `forEach` (with the index), `find`, `findIndex` (an Option), `any`, `all`, `count`, `first`, `last`, `get(i)` (an Option), `isEmpty`, `contains(x)` and `indexOf(x)` (an Option; elements compare as `matches` does), `take` and `skip` (a Seq), `concat`, `sortedBy(cmp)` (a sorted copy), `isSortedBy(cmp)`, `binarySearchBy(target, cmp)` (`Ok(i)` found, `Err(i)` where it would go), `minBy` and `maxBy` (Options), `chunk(n)` (a Seq of lists), `groupBy` (a `Map<K, List<T>>`) and `iter()`, and Maps `get`. `&self` methods change a List in place: `push(xs...)`, `pop()` (an Option), `insert(i, xs...)`, `removeAt(i)` (an Option), `remove(x)`, `retain(f)`, `clear()`, `removeRange(i, j)`, `compactBy(eq)`, `reverseInPlace()` and `sortBy(cmp)` (stable). Package slices has the same operations as functions on any list type, `slices.sortBy(xs, cmp)` for `xs.sortBy(cmp)`, and adds those needing ordered or comparable elements: `slices.sort(xs)`, `slices.binarySearch(xs, x)`, `slices.min`, `slices.max`, `slices.compact`, `slices.equal`. On a list variable an `&self` method changes the variable, `xs.push(3)`; on a parameter, a map element or a call's result it is an error. A List (or slice) is a `Seq` where a `Seq` is expected, `total(xs)` for `fn total(q Seq<int>)`: its `iter()`. Chains with arrow-function literals are expanded by the compiler into a single loop, so they compile like hand-written loops |
+| Collection methods | iteration is lazy: a List's `map`, `filter`, `flatMap` and `reverse`, and a Map's `keys`, `values` and `entries`, return an `Iterator`, whose `map`, `filter`, `flatMap`, `take` and `skip` add steps; nothing runs until it is consumed by `collect()` (a List), `reduce`, `forEach`, `find`, `any`, `all`, `count`, `first` or a `for` loop. Lists also have `reduce`, `forEach` (with the index), `find`, `findIndex` (an Option), `any`, `all`, `count`, `first`, `last`, `get(i)` (an Option), `isEmpty`, `contains(x)` and `indexOf(x)` (an Option; elements compare as `matches` does), `take` and `skip` (an Iterator), `concat`, `sortedBy(cmp)` (a sorted copy), `isSortedBy(cmp)`, `binarySearchBy(target, cmp)` (`Ok(i)` found, `Err(i)` where it would go), `minBy` and `maxBy` (Options), `chunk(n)` (an Iterator of lists), `groupBy` (a `Map<K, List<T>>`) and `iter()`, and Maps `get`. `&self` methods change a List in place: `push(xs...)`, `pop()` (an Option), `insert(i, xs...)`, `removeAt(i)` (an Option), `remove(x)`, `retain(f)`, `clear()`, `removeRange(i, j)`, `compactBy(eq)`, `reverseInPlace()` and `sortBy(cmp)` (stable). Package slices has the same operations as functions on any list type, `slices.sortBy(xs, cmp)` for `xs.sortBy(cmp)`, and adds those needing ordered or comparable elements: `slices.sort(xs)`, `slices.binarySearch(xs, x)`, `slices.min`, `slices.max`, `slices.compact`, `slices.equal`. On a list variable an `&self` method changes the variable, `xs.push(3)`; on a parameter, a map element or a call's result it is an error. A List (or slice) is an `Iterator` where one is expected, `total(xs)` for `fn total(q: Iterator<int>)`: its `iter()`. Chains with arrow-function literals are expanded by the compiler into a single loop, so they compile like hand-written loops |
 | Implicit context | `context`: deadline, done channel, logger, values; stored in the goroutine; inherited by new goroutines |
 | Template literals | `` `hello ${name}, ${n + 1}` ``: backtick strings interpolate `${expr}` (strings as they are, other values as `fmt.sprint` formats them, enums and tuples included); `\${` is a literal `${`; without `${` they are Go raw strings |
 | Multiline strings | a `"..."` string may span lines: each line break is a `\n` in its value (a `\r\n` too); escapes work as usual |
@@ -213,7 +217,7 @@ fn validate(o: Order) Result<Order, error> { todo "check stock levels" }
 | `inspect` | `inspect(v)` returns `v` in Gloss syntax: `Point(X: 1)`, `[1, 2]`, `{"a": 1}`, `Shape.Rect(w: 2, h: 3)`, `Some(3)` |
 | `unwrap`, `okOr` | `o.unwrap(fallback)` on `Option` and `Result` always takes the value to use instead; nothing in the prelude panics. `o.okOr(err)` turns an `Option` into a `Result`, for `?`: `val k, v = text.cut(s, "=").okOr(errBad)?` |
 | `clone`, `matches` | `clone x` is a deep copy (lists, arrays, maps, pointers, structs, enums, tuples; strings are shared, channels and functions copied as references); `matches(a, b)` is deep equality (nil and empty lists or maps are equal). For types known at compile time the compiler generates a copy or comparison function per type (`reflectdata/gloss_deep.go`); generic code uses the prelude's reflective versions |
-| Generators | a function returning `Seq<T>` (`iter.Seq<T>` is the same type) with `yield v` statements is an iterator; stopping the loop early stops it. A sequence of pairs is a `Seq<(K, V)>`: `yield (k, v)`, and `for k, v in it` gives each pair's elements. There is no `Seq2` |
+| Generators | a function returning `Iterator<T>` with `yield v` statements is a generator; `yield ...xs` gives each value of an Iterator or List, `return` ends it, and stopping the loop early stops it. `Iterator` is opaque: only generators (and the prelude's `iter()` and lazy methods) make one; a `fn(yield)` closure is not an iterator and an iterator is not called. An iterator of pairs is an `Iterator<(K, V)>`: `yield (k, v)`, and `for k, v in it` gives each pair's elements. There is no `Seq`/`Seq2` (`iter.Seq` is a deprecated alias until the next bootstrap) |
 | Tasks | no syntax: `sync.spawn(() => f(x))` runs a function in a new goroutine and returns a `sync.Task<T>` of its result; `t.wait()` waits and returns it, `t.done()` reports whether it has. An arrow function whose block returns no value, `spawn(() => { work() })`, gives a `Task<void>` (it calls `sync.spawnVoid`). `go`, `spawn f(x)` and `spawn { ... }` are errors in Gloss code |
 | Channels | no syntax: `sync.Channel<T>` (a named `chan T` with methods) is made with `Channel<T>()`, `Channel<T>(n)` or `Channel<T>(buffer: n)`; `ch.send(v)`, `ch.receive()` (an `Option<T>`, None once closed and empty), `ch.close()`; `for v in ch` until closed. `sync.after(d)` is a Channel that receives the time once, after d. Channel types (`chan T`), `<-ch` and `ch <- v` are errors in Gloss code |
 | Select | `sync.select(cases...)` waits for the first ready case and returns its function's result: `ch.onReceive(v => ...)` (v an Option), `ch.onSend(x, () => ...)`, `sync.otherwise(() => ...)` (when nothing is ready). A call whose cases are written in it compiles to Go's `select` statement (the parser lowers it, inlining the cases' arrow functions); cases built elsewhere (`select(...cases)`) run through reflection. The `select` statement is an error in Gloss code |
@@ -258,13 +262,13 @@ its own standard library is small.
 Gloss's standard library is written for Gloss (`src/gloss/std`; design
 and status in [doc/gloss/stdlib-v2.md](doc/gloss/stdlib-v2.md)): fallible
 calls return `Result`s with each package's own error enum, absence is an
-`Option`, many values are a `Seq` or, when the source can fail partway, a
+`Option`, many values are an `Iterator` or, when the source can fail partway, a
 `Stream`, the common case is one call, and the context carries deadlines,
 cancellation, the clock, randomness and the logger.
 
 | Tier | Packages |
 |---|---|
-| Prelude | `Option`, `Result`, `List`, `Map`, `Set`, `Seq`, `Stream`, `Bytes`, `ParseError`; `enumerate`, `zip`, `chunks`, `sliding`, `rangeOf`, `sum` |
+| Prelude | `Option`, `Result`, `List`, `Map`, `Set`, `Iterator`, `Stream`, `Bytes`, `ParseError`; `enumerate`, `zip`, `chunks`, `sliding`, `rangeOf`, `sum` |
 | Foundation | `text`, `fs`, `io`, `os`, `process`, `time`, `sync`, `math`, `random`, `regex`, `log`, `test` |
 | Data and network | `codec`, `json`, `toml`, `csv`, `url`, `net`, `http` |
 | Application | `cli`, `config`, `sql`, `crypto`, `id` |
@@ -417,7 +421,7 @@ earlier syntax: `glosstool v1` then brings it up to date).
   treats them as keywords (so `echo.New()` from a package named echo
   highlights oddly).
 - Variant constructors as function values.
-- The prelude's methods of `List`, `Map`, `Seq`, `Option` and `Result`,
+- The prelude's methods of `List`, `Map`, `Iterator`, `Option` and `Result`,
   and those of `sync`'s `Channel` and `Task`, are called statically only:
   they don't satisfy interfaces (an `Option` is no `fmt.Stringer`). This
   lets the compiler instantiate each one only where it is called, instead
@@ -511,7 +515,7 @@ reader, compress, crypto/x509 and time.
 | Build command (`gloss`) | `src/cmd/glossc/build` |
 | Formatter and language server | `src/cmd/glossc/format`, `src/cmd/glossc/lsp`; `gloss fmt`, `gloss lsp` |
 | glossc's own front end (replacing the translated one) | `src/cmd/glossc/{syntax,cst,ast}` |
-| Prelude (`Option`, `Result`, collections, `Seq`, `Context`) | `src/gloss/core` |
+| Prelude (`Option`, `Result`, collections, `Iterator`, `Context`) | `src/gloss/core` |
 | Standard library | `src/gloss/std`, and `src/gloss/sys` below it |
 | Base layer: the runtime and the library Go had (Gloss, Go's rules) | `src/runtime`, `src/os`, `src/net`, ... |
 | `.gl` file facts shared by the build command and the compiler | `src/internal/gloss` |

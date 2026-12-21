@@ -232,7 +232,7 @@ code idiomatic removes the helpers.
 | `errors` | done: `new`, `is`, `join` as Go's; `as<E>(err) Option<E>` replaces `As` and `AsType`; `unwrap` returns `Option<error>`; comparability check through `gloss/sys` |
 | `internal/stringslite` | done (shadows Go's for the Gloss packages) |
 | `strings` | internal since 1.0: `internal/strings`, for std's own code (`text` is the public API); index functions return `Option<int>`; `cut`, `cutLast` return `Option<(string, string)>`, `cutPrefix`, `cutSuffix` `Option<string>`; splitters return `List<string>`; `Map` is `mapRunes`, `Clone` is `duplicate`; no `title`; identical to Go on differential tests; 1.0x Go (`trim` 0.65x). Made with `misc/gloss/stdport/{pre,post}/strings.py` |
-| `iter` | done: `Seq` is the prelude's `Seq` (pairs are `Seq<(K, V)>`; there is no `Seq2`); `pull`'s next returns `Option<V>` |
+| `iter` | done: the type is the prelude's opaque `Iterator<T>`, made by generators (pairs are `Iterator<(K, V)>`; there is no `Seq2`); `pull`'s next returns `Option<V>`; `iter.Seq` is a deprecated alias until the next bootstrap |
 | `slices` | done: `index`, `indexFunc` return `Option<int>`; `min`, `max`, `minFunc`, `maxFunc` return `Option<E>` instead of panicking; `Clone` is `duplicate`; identical to Go (sorts compared on random data); 1.01x Go |
 | `sync/atomic` | moved to `gloss/sys/atomic`, outside the standard library: `sync`'s Atomic and AtomicInt are the public atomics |
 | `sync` | done: the types are Go's (aliases through `gloss/sys`): they rest on the runtime; `onceFunc`, `onceValue`, `onceValues`. Gloss's concurrency API is here too (`tasks.gl`): `spawn`/`Task`, `Channel`, `select` with `onReceive`/`onSend`/`otherwise`, `after`; it imports Go's `reflect` (select's fallback) and `time` |

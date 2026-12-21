@@ -19,6 +19,8 @@ struct FuncCtx {
 	// its body: the first return's type.
 	infer: bool,
 	inferred: ?types.Type,
+	// generator is set for a body that yields: its return has no value.
+	generator: bool,
 }
 
 impl Checker {
@@ -339,13 +341,15 @@ impl Checker {
 			self.localConsts = nil;
 			self.unassigned = nil;
 		}
-		self.fctx = Some(&FuncCtx(results: sig.results, infer: false, inferred: None));
+		val generator = bodyYields(body);
+		self.fctx = Some(&FuncCtx(results: sig.results, infer: false, inferred: None, generator: generator));
 		self.scope = sc;
 		if val Some(b) = body {
 			self.recordScope(b.syntax(), sc);
-			// The body's last expression, without a ;, is its result.
+			// The body's last expression, without a ;, is its result (not
+			// a generator's, whose values are yielded).
 			var tail = false;
-			if len(sig.results) > 0 {
+			if len(sig.results) > 0 && !generator {
 				tail = self.routeTail(b.syntax(), &TailCtx(ret: true, result: None, any: false, need: true, what: "function"));
 			}
 			val savedLoops = self.loops;
@@ -356,7 +360,7 @@ impl Checker {
 			// missing return on top of that error.
 			val f0 = self.file.unwrap(self.files[0]);
 			val broken = !b.syntax().hasToken(syntax.TokenKind.RBrace) || f0.tree.errors().any(e => e.start >= b.syntax().start() && e.start <= b.syntax().end());
-			if len(sig.results) > 0 && !broken && !tail && !self.terminates(b.stmts()) && !strings.contains(b.syntax().text(), "yield") {
+			if len(sig.results) > 0 && !broken && !tail && !self.terminates(b.stmts()) && !generator {
 				self.errorAt(self.file.unwrap(self.files[0]), b.syntax().end() - 1, "missing return");
 			}
 			if topLevel && len(self.unassigned) > 0 && self.recording && !broken {
@@ -453,18 +457,24 @@ impl Checker {
 			Defer(k) => self.keywordStmt(k),
 			Yield(k) => {
 				// yield v: in a function that returns a sequence.
+				var elem = Option<types.Type>.None;
 				if val Some(c) = self.fctx {
 					var seq = false;
 					if len(c.results) == 1 {
 						if val sig, ok = c.results[0].typ.underlying().(*types.Signature); ok {
 							seq = len(sig.params) == 1;
+							if seq {
+								if val ys, ok2 = sig.params[0].typ.underlying().(*types.Signature); ok2 && len(ys.params) == 1 {
+									elem = Some(ys.params[0].typ);
+								}
+							}
 						}
 					}
-					if !seq && !c.infer {
-						self.error(k.syntax(), "yield gives the next value of a sequence: it belongs to a function that returns an iter.Seq<T>");
+					if !seq && !c.infer && !(len(c.results) == 1 && c.results[0].typ == types.Invalid) {
+						self.error(k.syntax(), "yield gives the next value of an iterator: it belongs to a generator, a function that returns an Iterator<T>");
 					}
 				}
-				self.keywordStmt(k);
+				self.yieldStmt(k, elem);
 			},
 			Echo(k) => self.keywordStmt(k),
 			Unsafe(u) => {
@@ -486,6 +496,45 @@ impl Checker {
 			Decl(d) => self.localDecl(d),
 			_ => self.moreStmt(s),
 		}
+	}
+
+	// yieldStmt checks yield v, whose value is the generator's next (of
+	// type elem, when that is known), or yield ...xs, which gives each
+	// value of the Iterator or List xs in turn.
+	fn yieldStmt(&self, k: ast.KeywordStmt, elem: ?types.Type) {
+		val vs = k.values();
+		if len(vs) == 1 {
+			if val ast.Expr.Spread(sp) = vs[0] {
+				val inner = sp.value();
+				if val None = inner {
+					return;
+				}
+				val v = must(inner);
+				val x = self.valueExpr(v, None);
+				if !x.isValid() || x.typ == types.Invalid {
+					return;
+				}
+				var got = types.iteratorElem(x.typ);
+				if val None = got {
+					got = types.listElem(x.typ);
+				}
+				match got {
+					Some(g) => if val Some(t) = elem {
+						if !types.identical(g, t) {
+							self.error(sp.syntax(), `yield ...${strings.trimSpace(v.syntax().text())} gives ${g.string()} values, and the generator's are ${t.string()}`);
+						}
+					},
+					None => self.error(sp.syntax(), `yield ... takes an Iterator or a List, not ${x.typ.string()}`),
+				}
+				return;
+			}
+			if val Some(t) = elem {
+				val x = self.valueExpr(vs[0], Some(t));
+				self.assign(x, t, vs[0].syntax(), "yield");
+				return;
+			}
+		}
+		self.keywordStmt(k);
 	}
 
 	fn keywordStmt(&self, k: ast.KeywordStmt) {
@@ -1137,13 +1186,13 @@ impl Checker {
 								if len(y.params) == 1 {
 									key = y.params[0].typ;
 									elem = key;
-									// for k, v in a Seq<(K, V)>: the pair's elements.
+									// for k, v in an Iterator<(K, V)>: the pair's elements.
 									if len(targets) == 2 {
 										if val tt, ok = key.underlying().(*types.Tuple); ok && len(tt.elems) == 2 {
 											key = tt.elems[0];
 											elem = tt.elems[1];
 										} else {
-											self.error(over.syntax(), `range over ${x.typ.string()} permits only one iteration variable (two for a Seq of pairs)`);
+											self.error(over.syntax(), `range over ${x.typ.string()} permits only one iteration variable (two for an Iterator of pairs)`);
 										}
 									}
 								} else if len(y.params) == 2 {
@@ -1544,6 +1593,16 @@ impl Checker {
 				}
 				return;
 			}
+			// A generator's return ends it: its values are yielded.
+			if ctx.generator {
+				if len(values) > 0 {
+					self.error(at, "a generator's values are yielded: return ends it, and has no value");
+					for v in values {
+						self.expr(v, None);
+					}
+				}
+				return;
+			}
 			val want = ctx.results;
 			if len(values) == 1 && len(want) > 1 {
 				// return (a, b), or return f() of as many results: a tuple
@@ -1770,11 +1829,26 @@ impl Checker {
 				return;
 			}
 		}
-		// A list where a Seq is expected: its elements, lazily.
-		if val Some(et) = types.seqElem(t) {
+		// A list where an Iterator is expected: its elements, lazily.
+		if val Some(et) = types.iteratorElem(t) {
 			if val Some(le) = types.listElem(x.typ) {
 				if types.identical(et, le) {
 					self.recordConversion(at, ConversionKind.ToSeq, x.typ, t);
+					return;
+				}
+			}
+		}
+		// An opaque type's values come from its package: not from a value
+		// of its underlying type (a function literal where an Iterator is
+		// wanted), and they don't become one.
+		if !types.identical(x.typ, t) {
+			if val Some(p) = self.opaqueOf(t) {
+				self.error(at, self.opaqueMsg(t, p, `a ${x.typ.string()} can't become one in ${context}`));
+				return;
+			}
+			if val Some(p) = self.opaqueOf(x.typ) {
+				if !types.isInterface(t) {
+					self.error(at, self.opaqueMsg(x.typ, p, `it can't be used as ${t.string()} in ${context}`));
 					return;
 				}
 			}
@@ -1870,7 +1944,7 @@ impl Checker {
 		}
 		if val Some(e) = a.value() {
 			// x => e (a ? in e returns from the arrow function).
-			val ectx = &FuncCtx(results: nil, infer: true, inferred: wantResult);
+			val ectx = &FuncCtx(results: nil, infer: true, inferred: wantResult, generator: false);
 			if val Some(w) = want {
 				if len(w.results) > 0 && !w.results.any(r => self.isOpen(r.typ)) {
 					ectx.results = w.results;
@@ -1909,7 +1983,7 @@ impl Checker {
 				}
 			}
 		} else if val Some(b) = a.block() {
-			val ctx = &FuncCtx(results: nil, infer: true, inferred: wantResult);
+			val ctx = &FuncCtx(results: nil, infer: true, inferred: wantResult, generator: false);
 			if val Some(w) = want {
 				if !w.results.any(r => self.isOpen(r.typ)) {
 					ctx.results = w.results;
@@ -3759,4 +3833,29 @@ fn patternConstType(t: types.Type, kt: types.Type) types.Type {
 		return types.defaultType(kt);
 	}
 	return t;
+}
+
+// yieldsIn reports whether n (not the functions in it) has a yield
+// statement: whether a body is a generator's.
+fn yieldsIn(n: cst.Node) bool {
+	if n.kind() == cst.NodeKind.YieldStmt {
+		return true;
+	}
+	for c in n.children() {
+		if c.kind() == cst.NodeKind.FnLit || c.kind() == cst.NodeKind.ArrowFn || c.kind() == cst.NodeKind.FnDecl {
+			continue;
+		}
+		if yieldsIn(c) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// bodyYields reports whether a function's body is a generator's.
+fn bodyYields(body: ?ast.Block) bool {
+	if val Some(b) = body {
+		return yieldsIn(b.syntax());
+	}
+	return false;
 }

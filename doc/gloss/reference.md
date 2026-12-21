@@ -2110,7 +2110,7 @@ or `return`; a `loop` may be used as a value
 | a string | each code point | the byte index it starts at, and the code point |
 | a map | each key | the key and its value |
 | a channel | each value received, until it is closed | |
-| an `iter.Seq<T>` | each value | when `T` is a tuple of two, its two elements |
+| an `Iterator<T>` | each value | when `T` is a tuple of two, its two elements |
 
 The names are new variables for each turn. A list is visited as it
 was when the loop began: elements appended during the loop are not
@@ -2169,18 +2169,26 @@ fn main() {
 
 ### Generators
 
-A function whose result type is `iter.Seq<T>` and whose body uses
-`yield value;` is a generator: calling it returns a sequence, and
-the body runs as a `for ... in` asks for values, stopping at each
-`yield` until the next is wanted. When the loop ends early the
-generator's body ends there too. A sequence also has the prelude's
-lazy methods (`map`, `filter`, `take`, `collect` and the rest).
+A function whose result type is `Iterator<T>` and whose body uses
+`yield` is a generator: calling it returns an iterator, and the body
+runs as a `for ... in` asks for values, stopping at each `yield` until
+the next is wanted. When the loop ends early the generator's body ends
+there too.
+
+- `yield value;` gives the next value, of type `T`.
+- `yield ...xs;` gives each value of `xs`, an `Iterator<T>` or a
+  `List<T>`, in turn: a generator built from others.
+- `return;` ends the generator. It has no value: a generator's values
+  are the ones it yields.
+
+An iterator also has the prelude's lazy methods (`map`, `filter`,
+`take`, `collect` and the rest), and an `Iterator<(K, V)>` is the
+iterator of pairs that `for k, v in` takes apart.
 
 ```gloss
 import "fmt";
-import "iter";
 
-fn fib() iter.Seq<int> {
+fn fib() Iterator<int> {
 	var a, b = 1, 1;
 	loop {
 		yield a;
@@ -2188,9 +2196,24 @@ fn fib() iter.Seq<int> {
 	}
 }
 
-fn pairs(xs: List<string>) iter.Seq<(string, int)> {
+fn pairs(xs: List<string>) Iterator<(string, int)> {
 	for x in xs {
 		yield (x, len(x));
+	}
+}
+
+fn framed(n: int) Iterator<int> {
+	yield 0;
+	yield ...fib().take(n);
+	yield ...[-1, -2];
+}
+
+fn upTo(limit: int) Iterator<int> {
+	for n in fib() {
+		if n > limit {
+			return;
+		}
+		yield n;
 	}
 }
 
@@ -2205,12 +2228,20 @@ fn main() {
 		fmt.print(word, "=", n, " ");
 	}
 	fmt.println(fib().filter(n => n % 2 == 0).take(3).collect());
+	fmt.println(framed(4).collect(), upTo(10).collect());
 }
 ```
 
 ```output
 1 1 2 3 5 8 13 a=1 bcd=3 [2 8 34]
+[0 1 1 2 3 -1 -2] [1 1 2 3 5 8]
 ```
+
+`Iterator<T>` is [opaque](#opaque-types): generators make iterators,
+as do the prelude's `iter()` and lazy methods of lists, maps, sets and
+strings. A function value is not an iterator, an iterator is not
+called, and there is no zero iterator (a variable of the type needs a
+value).
 
 ```gloss-error
 fn next() int {
@@ -2221,7 +2252,33 @@ fn main() {}
 ```
 
 ```output
-yield gives the next value of a sequence
+yield gives the next value of an iterator
+```
+
+```gloss-error
+fn ones() Iterator<int> {
+	return fn(emit: fn(int) bool) {
+		for emit(1) {}
+	};
+}
+
+fn main() {}
+```
+
+```output
+Iterator<int> is opaque: a generator makes one
+```
+
+```gloss-error
+fn words() Iterator<string> {
+	yield ...[1, 2];
+}
+
+fn main() {}
+```
+
+```output
+yield ...[1, 2] gives int values, and the generator's are string
 ```
 
 ### Match
