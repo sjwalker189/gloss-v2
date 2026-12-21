@@ -85,7 +85,9 @@ In the project's directory, with no packages named:
 For `git`, give a `tag`, a `branch` or a `rev` (a commit), or none of
 them for the default branch. A `path` is relative to the `gloss.toml`
 that has it. The name on the left must be the `name` in the package's
-own `gloss.toml`. The repository's `gloss.toml` is at its root.
+own `gloss.toml`. The repository's `gloss.toml` is at its root (or, in a
+repository that is a [workspace](#workspaces), a member's is in the
+member's directory).
 
 A program imports them by owner and name, with the import syntax it
 uses for everything else:
@@ -159,6 +161,133 @@ listing it with `path` in place of `git`.
 The `gloss.lock` files of dependencies are ignored. Only the project
 being built has its versions chosen.
 
+## Workspaces
+
+A workspace is several projects that are built together: one
+`gloss.lock`, and one version of each package, for all of them. Its root
+is a `gloss.toml` with a `[workspace]`:
+
+```toml
+[workspace]
+members = ["std", "tools/*"]
+exclude = ["tools/old"]
+```
+
+```
+gloss.toml           the workspace's root
+gloss.lock           the one lock file
+std/
+	gloss.toml       the member acme/std
+	lib/
+tools/
+	gen/
+		gloss.toml   the member acme/gen
+		bin/
+```
+
+- **`members`** lists the directories of the member projects, by their
+  path from the root. A `*` stands for one directory's name, or part of
+  it: `"tools/*"` is each directory of `tools/` that has a `gloss.toml`.
+- **`exclude`** lists directories that are not in the workspace, with
+  everything below them.
+- A project below the root that a member uses by `path` is a member
+  too, without being listed.
+
+The root can be a project itself, with a `[package]` beside its
+`[workspace]`, or have only the `[workspace]`. With only that, it has no
+`[dependencies]` of its own and no packages that import other projects.
+
+A project finds its workspace in the directories above it: the nearest
+`gloss.toml` with a `[workspace]` that doesn't exclude it. A member
+elsewhere names the root:
+
+```toml
+[package]
+name = "acme/shared"
+workspace = "../main"       # and ../main lists it: members = ["../shared"]
+```
+
+A project below a workspace's root that isn't a member is an error, and
+the error says what to write: add it to `members`, or to `exclude`. A
+member can't have a `[workspace]` of its own, or a `gloss.lock`: the
+root's is the only one, and `gloss deps` and `gloss update` in any
+member write that one.
+
+### What members share
+
+```toml
+# gloss.toml of the root
+[workspace]
+members = ["std", "app"]
+
+[workspace.package]
+version = "1.4.0"
+license = "MIT"
+
+[workspace.dependencies]
+"acme/ui" = { git = "https://example.com/acme/ui.git", tag = "v1.2.0" }
+```
+
+```toml
+# app/gloss.toml
+[package]
+name = "acme/app"
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+"acme/ui" = { workspace = true }
+"acme/std" = { workspace = true }
+```
+
+- `version`, `description` and `license` can be taken from
+  `[workspace.package]` with `.workspace = true`.
+- A dependency with `{ workspace = true }` is the one of that name in
+  `[workspace.dependencies]`, where a `path` is from the root. If the
+  name isn't there, it is the member of that name: `"acme/std"` above
+  is the project in `std/`. A member can also name another by its
+  `path`, as any project can.
+- `[workspace.dependencies]` only says where packages come from. A
+  member uses a package by listing it in its own `[dependencies]`.
+
+The members have one version of each package between them. What a
+member lists counts for the packages they use, as a project's own
+`[dependencies]` do. Two members that list different versions of one
+package are an error: list it once in `[workspace.dependencies]` and
+write `{ workspace = true }` in both.
+
+### Commands in a workspace
+
+In a member's directory the commands mean that member, as in any
+project. In the root, with no packages named:
+
+| The root | `gloss build`, `test`, `fmt`, `list`, `install` mean |
+|---|---|
+| has only `[workspace]` | every member |
+| is a project too | that project, as without the `[workspace]` |
+| lists `default-members = ["app"]` | those members |
+
+In the root or in any member:
+
+```sh
+gloss test -p acme/std          # one member
+gloss build -p std -p gen       # the name without its owner, if one member has it
+gloss test --workspace          # every member
+```
+
+`gloss build` writes each program to its own member's directory. For a
+member without programs it builds the library, so the build says what is
+wrong with it. `gloss run` and `gloss watch` in the root need a `-p`
+unless the members have one program between them. `gloss clean` removes
+the build cache, which all projects share.
+
+`gloss new` in a workspace's root makes the project a member: it adds
+the directory to `members` unless a `*` there has it already.
+
+A repository that is a workspace gives its members by name: a project
+that lists `"acme/gen" = { git = "..." }` gets the member named
+`acme/gen`, wherever it is in the repository.
+
 ## The commands
 
 | Command | Does |
@@ -168,6 +297,7 @@ being built has its versions chosen.
 | `gloss update [names]` | moves packages from git to what their tag or branch names now |
 | `gloss build`, `run`, `test`, `install`, `watch` | fetch what is missing, then build |
 | `gloss list`, `gloss lsp` | never fetch: they say to run `gloss deps` |
+| `-p owner/name`, `--workspace` | with `build`, `run`, `test`, `fmt`, `list`, `install`, `watch`: choose members of a workspace |
 
 `gloss test ./...` tests the project's own packages. It stops at a
 directory with a `gloss.toml` of its own, which is another project.
