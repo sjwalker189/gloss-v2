@@ -218,35 +218,39 @@ A bootstrap release from before this change (up to
 `gloss` yourself, as the example at the top of this page does, give it
 the names it knows.
 
-## 8. Capitalized `pub` functions (`glosstool rename`)
+## 8. Functions and methods are written as declared (by hand)
 
-A `pub fn` of a package whose name starts with a capital letter is an
-error where it is declared:
+A function or method may be named with a capital letter or without one
+(`pub fn Div`, a method `Get`, a component `fn Card`), and is written
+as it is declared, in its own package and in the ones that import it.
+Before, another package had to write a function lowerCamel whatever its
+declaration said, and a method was found by either case of its first
+letter. Nothing changes for code that declares its functions and
+methods lowerCamel and calls them so, as the standard library does.
 
-```
-shapes/shapes.gl:3:8: name the pub function div: functions start with a lower-case letter
-```
+What does change, each with an error that gives the name to write:
 
-Other packages already had to call it by the lowerCamel name
-(`shapes.Div()` was the error `write shapes.div, not shapes.Div`), so
-only the declaration and the uses inside its own package change.
-Rename it there by hand, with the editor's rename, or with `glosstool
-rename`, which reads lines `dir name newName`:
+| Before | Now |
+|---|---|
+| `shapes.div()` for a `pub fn Div` (the only spelling allowed outside the package) | `shapes.Div()`: `write shapes.Div, not shapes.div`; likewise `import shapes.{Div}` and `<shapes.Card/>` |
+| `shapes.urlPath()` or `shapes.URLPath()` for a `pub fn URLPath` | `shapes.URLPath()` only |
+| `xs.Map(f)`, `opt.Unwrap(0)`: a method by the other case | `xs.map(f)`: `write map, not Map: a method is called by the name it is declared with` |
+| a method `print` implementing an interface's `Print`, or the reverse | `missing method Print (it has print: a method is named as it is declared)`: name them alike. A private interface implemented by `pub` methods marks its methods `pub` (`pub fn replace(self, s: string) string;`) |
+| `pub fn div` beside another `Div` (or a private `fn Div`), two methods `get` and `Get` with `get` pub | an error where the second is declared: they are linked under one name (the back end failed on these before) |
+
+There is no rewriting tool: each error names its fix at its position.
+`glosstool rename` (lines `dir name newName`) renames a declaration and
+its uses, if you would rather make the declaration lowerCamel than
+change its callers:
 
 ```sh
 echo "shapes Div div" | gloss tool glosstool rename -w -
 ```
 
-A name that starts with several capitals was the exception: `pub fn
-URLPath` could be called as `shapes.URLPath()` as well as
-`shapes.urlPath()`. It is `urlPath` now, and a call by the old spelling
-in another package is `undefined: shapes.URLPath`: change those by
-hand.
-
-Not affected: private functions, methods and the static functions of a
-type, `export fn`s and foreign functions (their names are C's), and
-test functions, which `gloss test` finds as `pub fn testName` and as
-`fn TestName` alike.
+Not changed: a `pub const` or `pub var` starts with a capital letter;
+the fields of a struct are found as before; `gloss test` finds
+`pub fn testName`, `pub fn TestName` and `fn TestName` (and examples as
+`pub fn exampleName` or `pub fn ExampleName`).
 
 ## 9. The runtime's names (by hand)
 

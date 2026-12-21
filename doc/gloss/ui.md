@@ -853,7 +853,7 @@ types of the tag's fields, before anything in them is checked:
 | `data-id="x"`, a name no field has | `attrs: {"data-id": ...}` |
 | text between tags | `ui.text<I>("...")`, with white space trimmed as in JSX |
 | `{e}` between tags | `ui.child<I>(() => e)`: a node, a list or sequence of nodes, an Option of one, or any value shown as text, followed reactively |
-| `<counter start={1}/>`, `counter` a function | `ui.component<I>(() => counter(start: 1))` |
+| `<Counter start={1}/>`, `Counter` a function (or `<counter/>`, for a `fn counter`: a function tag is written as the function is declared) | `ui.component<I>(() => Counter(start: 1))` |
 | `<>...</>` | `ui.fragment<I>(...)`, with `Node<I>` the expected type |
 
 `I` comes from the field's (or function result's) type `Node<I>`, and

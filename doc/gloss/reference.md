@@ -91,30 +91,100 @@ By convention a type, an enum's variant and an exported constant start
 with an upper-case letter and everything else with a lower-case one.
 The standard library follows this without exception.
 
-For two kinds of `pub` name the convention is a rule, because other
-packages write them only that way. A `pub` function of a package starts
-with a lower-case letter (`fmt.println`), and a `pub` constant or
-package variable with an upper-case one (`math.Pi`): one declared
-otherwise is an error where it is declared, and the error gives the
-name to use. Private names, methods and the static functions of a type
-are not checked.
+For a function or a method it is only a convention. `pub fn Div` and
+`fn div` are both allowed, `pub` or not, and so are a method `Get` and
+an element's tag `Card`. Each is written as it is declared, in its own
+package and in every package that imports it: the other case of the
+first letter is an error that gives the name to write.
 
-```gloss-error
+```gloss
+// file: main.gl
+import std.fmt;
+
+import shapes;
+import shapes.{Area};
+
+fn main() {
+	val s = shapes.Square.New(3);
+	fmt.println(shapes.Div(8, 2), shapes.half(8), Area(s), s.Side(), s.sides());
+}
+// file: shapes/shapes.gl
+pub struct Square {
+	side: int,
+}
+
+impl Square {
+	pub fn New(side: int) Square { Square(side: side) }
+	pub fn Side(self) int { self.side }
+	pub fn sides(self) int { 4 }
+}
+
 pub fn Div(a: int, b: int) int { a / b }
 
-pub fn URLPath() string { "/" }
+pub fn half(a: int) int { Div(a, 2) }
 
+pub fn Area(s: Square) int { s.Side() * s.Side() }
+```
+
+```output
+4 4 9 3 4
+```
+
+```gloss-error
+// file: main.gl
+import std.fmt;
+
+import figures;
+
+fn main() {
+	val s = figures.Square(width: 3);
+	fmt.println(figures.div(8, 2), figures.Half(8), s.side(), s.Sides());
+	fmt.Println([1, 2].Map(x => x + 1).collect());
+}
+// file: figures/figures.gl
+pub struct Square {
+	pub width: int,
+}
+
+impl Square {
+	pub fn Side(self) int { self.width }
+	pub fn sides(self) int { 4 }
+}
+
+pub fn Div(a: int, b: int) int { a / b }
+
+pub fn half(a: int) int { Div(a, 2) }
+```
+
+```output
+write figures.Div, not figures.div
+write figures.half, not figures.Half
+write Side, not side
+write sides, not Sides
+write fmt.println, not fmt.Println
+write map, not Map
+```
+
+An interface's method is implemented by a method of the same name as
+declared: `run` does not implement `Run`. Two functions of a package,
+or two methods of a type, whose names differ only in the case of the
+first letter cannot both be declared if the lower-case one is `pub`
+(they are linked under one name); a type and a function may differ so
+(`struct Lexer`, `pub fn lexer`).
+
+For a `pub` constant or package variable the convention is a rule: it
+starts with an upper-case letter (`math.Pi`), and one declared
+otherwise is an error where it is declared.
+
+```gloss-error
 pub const limit = 10;
 
 fn main() {
-	_ = Div(limit, 2);
-	_ = URLPath();
+	_ = limit;
 }
 ```
 
 ```output
-name the pub function div: functions start with a lower-case letter
-name the pub function urlPath: functions start with a lower-case letter
 name the pub constant Limit: constants and package variables start with a capital letter
 ```
 
