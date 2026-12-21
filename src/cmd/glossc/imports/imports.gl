@@ -1,0 +1,433 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package imports rewrites string imports as dotted ones (glosstool
+// imports):
+//
+//	glosstool imports [-w] [-exclude file] [paths...]
+//
+// import "fmt" is import std.fmt, "gloss/ui/html" as { Div } is
+// std.ui.html.{Div}, "acme/ui" as * is acme.ui.*, and "./syntax" is the
+// package's path from the project's root (import syntax;), or, for the
+// project's library, its name (import app.forms;). The imports are then
+// written one to a line in three groups, a blank line between them: the
+// standard library's, dependencies', and the project's own, each sorted by
+// path. A comment on the line above an import moves with it.
+//
+// A file keeps its string imports if one of them has no dotted form
+// (golang/..., C, a package outside the project's root, a path that isn't
+// a list of identifiers) or its import lines hold a comment after code.
+// The directories listed in the -exclude file (one a line) and those
+// below them are left alone, as is testdata. A path is a .gl file, a .md
+// file (its ```gloss blocks) or a directory. Without -w it lists the files
+// that would change.
+package imports;
+
+import "../ast";
+import "../cst";
+import "../internal/importpath";
+import "fmt";
+import "fs";
+import "os";
+import "internal/strings";
+
+// run is glosstool imports' main.
+pub fn run(args: List<string>) int {
+	var write = false;
+	var paths: List<string>;
+	var excludeFile = "";
+	var i = 0;
+	for i < len(args) {
+		val a = args[i];
+		if a == "-w" {
+			write = true;
+		} else if a == "-exclude" && i + 1 < len(args) {
+			i++;
+			excludeFile = args[i];
+		} else if strings.hasPrefix(a, "-") {
+			fmt.eprintln("usage: glosstool imports [-w] [-exclude file] [paths...]");
+			return 2;
+		} else {
+			paths.push(a);
+		}
+		i++;
+	}
+	if len(paths) == 0 {
+		paths = ["."];
+	}
+	var excluded: List<string>;
+	if excludeFile != "" {
+		match fs.readText(excludeFile) {
+			Ok(t) => for l in strings.split(t, "\n") {
+				val d = strings.trimSpace(l);
+				if d != "" {
+					excluded.push(fs.clean(absolute(d)));
+				}
+			},
+			Err(e) => {
+				fmt.eprintln(e.error());
+				return 1;
+			},
+		}
+	}
+	val isExcluded = (path: string) => {
+		val d = fs.dir(fs.clean(absolute(path)));
+		return excluded.any(x => d == x || strings.hasPrefix(d, x + "/"));
+	};
+	var files: List<string>;
+	for p in paths {
+		if fs.isDir(p) {
+			match fs.walk(p).collect() {
+				Ok(entries) => for e in entries {
+					if e.kind == fs.Kind.RegularFile && (strings.hasSuffix(e.path, ".gl") || strings.hasSuffix(e.path, ".md")) && !strings.contains(e.path, "/testdata/") && !isExcluded(e.path) {
+						files.push(e.path);
+					}
+				},
+				Err(e) => {
+					fmt.eprintln(e.error());
+					return 1;
+				},
+			}
+		} else if !isExcluded(p) {
+			files.push(p);
+		}
+	}
+	val std = stdDirs();
+	var changed = 0;
+	var kept = 0;
+	for path in files {
+		val read = fs.readText(path);
+		if val Err(e) = read {
+			fmt.eprintln(e.error());
+			return 1;
+		}
+		val src = read.unwrap("");
+		val dir = fs.dir(absolute(path));
+		val proj = importpath.find(dir);
+		val r = if strings.hasSuffix(path, ".md") {
+			rewriteMarkdown(src, dir, proj, std)
+		} else {
+			rewrite(src, dir, proj, std)
+		};
+		if r.1 {
+			kept++;
+		}
+		if r.0 == src {
+			continue;
+		}
+		changed++;
+		if write {
+			if val Err(e) = fs.write(path, r.0) {
+				fmt.eprintln(e.error());
+				return 1;
+			}
+		} else {
+			fmt.println(path);
+		}
+	}
+	if write {
+		fmt.eprintf("glosstool imports: %d files rewritten, %d kept string imports\n", changed, kept);
+	}
+	return 0;
+}
+
+fn absolute(p: string) string {
+	if fs.isAbsolute(p) {
+		return p;
+	}
+	return fs.join(os.workingDir().unwrap("."), p);
+}
+
+// stdDirs returns the first elements of the standard packages' paths:
+// the directories of src/gloss/std.
+fn stdDirs() List<string> {
+	var out: List<string>;
+	val root = os.env("GLOSSROOT") ?? os.env("GOROOT") ?? "";
+	if root == "" {
+		return out;
+	}
+	if val Ok(es) = fs.list(fs.join(root, "src/gloss/std")).collect() {
+		for e in es {
+			if e.isDir() {
+				out.push(e.name);
+			}
+		}
+	}
+	return out;
+}
+
+// rewriteMarkdown rewrites the ```gloss blocks of a Markdown file; it
+// reports whether one kept string imports.
+fn rewriteMarkdown(src: string, dir: string, proj: importpath.Project, std: List<string>) (string, bool) {
+	var b: strings.Builder;
+	var rest = src;
+	var kept = false;
+	for {
+		val open = strings.index(rest, "```gloss\n").unwrap(-1);
+		if open < 0 {
+			break;
+		}
+		val bodyStart = open + len("```gloss\n");
+		val close = strings.index(rest[bodyStart:], "```").unwrap(-1);
+		if close < 0 {
+			break;
+		}
+		b.writeString(rest[:bodyStart]);
+		val r = rewrite(rest[bodyStart:bodyStart + close], dir, proj, std);
+		kept = kept || r.1;
+		b.writeString(r.0);
+		rest = rest[bodyStart + close:];
+	}
+	b.writeString(rest);
+	return (b.string(), kept);
+}
+
+// rewrite returns src with its imports dotted and ordered, and whether
+// it kept its string imports because one has no dotted form.
+pub fn rewrite(src: string, dir: string, proj: importpath.Project, std: List<string>) (string, bool) {
+	val tree = cst.parse(src);
+	val imps = ast.sourceFile(tree).imports();
+	if len(imps) == 0 {
+		return (src, false);
+	}
+	val lines = strings.split(src, "\n");
+	val starts = lineStarts(src);
+	val lineOf = (off: u32) => {
+		var lo = 0;
+		var hi = len(starts);
+		for hi - lo > 1 {
+			val mid = (lo + hi) / 2;
+			if starts[mid] <= off {
+				lo = mid;
+			} else {
+				hi = mid;
+			}
+		}
+		return lo;
+	};
+	// The lines of the import declarations and groups.
+	var first = len(lines);
+	var last = -1;
+	for n in tree.root().children() {
+		if n.kind() == cst.NodeKind.ImportDecl || n.kind() == cst.NodeKind.ImportGroup {
+			first = min(first, lineOf(n.start()));
+			last = max(last, lineOf(n.end() - 1));
+		}
+	}
+	if last < 0 {
+		return (src, false);
+	}
+	// Each import's dotted spec, with the comment lines just above it.
+	var specs: List<string>;
+	var comments: Map<string, List<string>> = {};
+	var specLines: List<int>;
+	for imp in imps {
+		val spec = dottedSpec(imp, dir, proj, std);
+		if val None = spec {
+			return (src, true);
+		}
+		val s = importpath.normalize(spec.unwrap(""));
+		val l = lineOf(imp.syntax().start());
+		specLines.push(l);
+		var above: List<string>;
+		var k = l - 1;
+		for k >= first && isComment(lines[k]) {
+			above.insert(0, strings.trimSpace(lines[k]));
+			k--;
+		}
+		if len(above) > 0 {
+			comments[s] = (comments.get(s) ?? []).concat(above);
+		}
+		specs.push(s);
+	}
+	// A comment after code on an import line: keep the file as it is.
+	var l = first;
+	for ; l <= last; l++ {
+		val t = strings.trimSpace(lines[l]);
+		if !isComment(lines[l]) && (strings.contains(t, "//") || strings.contains(t, "/*")) {
+			return (src, true);
+		}
+		// A comment line that isn't above an import (one at the end of a
+		// group, say) would be lost.
+		if isComment(lines[l]) {
+			var k = l;
+			for k <= last && isComment(lines[k]) {
+				k++;
+			}
+			if !specLines.contains(k) {
+				return (src, true);
+			}
+		}
+	}
+	val term = if specLines.any(l => strings.hasSuffix(strings.trimSpace(lines[l]), ";")) || semicolonStyle(src) { ";" } else { "" };
+	var block: List<string>;
+	for s in importpath.arrange(specs, proj) {
+		if s == "" {
+			block.push("");
+			continue;
+		}
+		for c in comments.get(s) ?? [] {
+			block.push(c);
+		}
+		block.push("import " + s + term);
+	}
+	var out: List<string>;
+	for l in lines[:first] {
+		out.push(l);
+	}
+	for l in block {
+		out.push(l);
+	}
+	for l in lines[last + 1:] {
+		out.push(l);
+	}
+	return (strings.join(out.slice(), "\n"), false);
+}
+
+// semicolonStyle reports whether src ends its statements with
+// semicolons.
+fn semicolonStyle(src: string) bool {
+	for l in strings.split(src, "\n") {
+		if strings.hasSuffix(strings.trimSpace(l), ";") {
+			return true;
+		}
+	}
+	return false;
+}
+
+fn isComment(line: string) bool {
+	val t = strings.trimSpace(line);
+	return strings.hasPrefix(t, "//");
+}
+
+fn lineStarts(src: string) List<u32> {
+	var out: List<u32> = [0];
+	var i = 0;
+	for i < len(src) {
+		if src[i] == '\n' {
+			out.push(u32(i + 1));
+		}
+		i++;
+	}
+	return out;
+}
+
+// dottedSpec returns the dotted spec of an import (without import and
+// its end), or None if it has none.
+pub fn dottedSpec(imp: ast.ImportDecl, dir: string, proj: importpath.Project, std: List<string>) ?string {
+	if imp.isDotted() {
+		val t = strings.trimSpace(imp.syntax().text());
+		return Some(strings.trimSpace(strings.trimSuffix(strings.trimSpace(strings.trimPrefix(t, "import")), ";")));
+	}
+	val p = imp.pathString();
+	if val None = p {
+		return None;
+	}
+	val path = dottedPath(p.unwrap(""), dir, proj, std);
+	if val None = path {
+		return None;
+	}
+	var spec = path.unwrap("");
+	if imp.wildcard() {
+		spec += ".*";
+	} else if len(imp.names()) > 0 {
+		spec += ".{" + strings.join(imp.names().map(t => t.text()).collect().slice(), ", ") + "}";
+	} else if val Some(a) = imp.alias() {
+		spec += " as " + a.text();
+	}
+	return Some(spec);
+}
+
+// dottedPath returns the dotted path of the string import path, imported
+// by a file in dir, or None if it has none.
+pub fn dottedPath(path: string, dir: string, proj: importpath.Project, std: List<string>) ?string {
+	if path == "unsafe" {
+		return Some("std.unsafe");
+	}
+	if path == "C" || strings.hasPrefix(path, "golang/") {
+		return None;
+	}
+	if strings.hasPrefix(path, "./") || strings.hasPrefix(path, "../") || path == "." || path == ".." {
+		val target = fs.clean(fs.join(dir, path));
+		if proj.name != "" {
+			val lib = fs.join(proj.root, "lib");
+			if target == lib {
+				return segments(shortName(proj.name));
+			}
+			if strings.hasPrefix(target, lib + "/") {
+				return segments(shortName(proj.name) + "/" + target[len(lib) + 1:]);
+			}
+		}
+		if !strings.hasPrefix(target, proj.root + "/") {
+			return None;
+		}
+		val rel = target[len(proj.root) + 1:];
+		// The project's own owner or a dependency's would mean something
+		// else.
+		val first = strings.cut(rel, "/").map(c => c.0).unwrap(rel);
+		if first == "std" || (proj.name != "" && first == shortName(proj.name)) || proj.deps.any(d => strings.cut(d, "/").map(c => c.0).unwrap(d) == first) {
+			return None;
+		}
+		return segments(rel);
+	}
+	if val Some(rest) = strings.cutPrefix(path, "gloss/std/") {
+		return segments("std/" + rest);
+	}
+	if val Some(rest) = strings.cutPrefix(path, "gloss/") {
+		val first = strings.cut(rest, "/").map(c => c.0).unwrap(rest);
+		if first == "ui" || first == "sys" || first == "core" {
+			return segments("std/" + rest);
+		}
+		return None;
+	}
+	val first = strings.cut(path, "/").map(c => c.0).unwrap(path);
+	// The project's own library, by its owner/name.
+	if proj.name != "" && (path == proj.name || strings.hasPrefix(path, proj.name + "/")) {
+		return segments(shortName(proj.name) + path[len(proj.name):]);
+	}
+	// A dependency.
+	if proj.deps.any(d => path == d || strings.hasPrefix(path, d + "/")) {
+		return segments(path);
+	}
+	// A standard package.
+	if std.contains(first) {
+		return segments("std/" + path);
+	}
+	return None;
+}
+
+fn shortName(name: string) string {
+	if val Some(c) = strings.cut(name, "/") {
+		return c.1;
+	}
+	return name;
+}
+
+// segments returns the dotted form of a slash-separated path, or None if
+// an element isn't an identifier.
+fn segments(path: string) ?string {
+	val parts = strings.split(path, "/");
+	for p in parts {
+		if !isIdent(p) {
+			return None;
+		}
+	}
+	return Some(strings.join(parts.slice(), "."));
+}
+
+fn isIdent(s: string) bool {
+	if s == "" {
+		return false;
+	}
+	var i = 0;
+	for ; i < len(s); i++ {
+		val c = s[i];
+		val letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+		val digit = c >= '0' && c <= '9';
+		if !letter && !(digit && i > 0) {
+			return false;
+		}
+	}
+	return true;
+}

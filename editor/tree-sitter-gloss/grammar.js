@@ -205,20 +205,35 @@ module.exports = grammar(Go, {
       ),
 
     // import "fmt" as format, import "fmt" as { printf, println },
-    // import "fmt" as *
+    // import "fmt" as *, import std.fmt, import std.text as t,
+    // import std.ui.html.{Div, P}, import std.ui.html.*
     import_spec: ($) =>
-      seq(
-        field("path", $._string_literal),
-        optional(
-          seq(
-            "as",
-            field(
-              "name",
-              choice($.blank_identifier, $._package_identifier, $.import_names, $.import_all),
+      choice(
+        seq(
+          field("path", $._string_literal),
+          optional(
+            seq(
+              "as",
+              field(
+                "name",
+                choice($.blank_identifier, $._package_identifier, $.import_names, $.import_all),
+              ),
+            ),
+          ),
+        ),
+        seq(
+          field("path", $.import_path),
+          optional(
+            choice(
+              seq(".", field("name", choice($.import_names, $.import_all))),
+              seq("as", field("name", choice($.blank_identifier, $._package_identifier))),
             ),
           ),
         ),
       ),
+
+    // std.ui.html: a dotted import path, one token.
+    import_path: (_) => token(seq(/[A-Za-z_][A-Za-z0-9_]*/, repeat(seq(".", /[A-Za-z_][A-Za-z0-9_]*/)))),
 
     import_all: (_) => "*",
 

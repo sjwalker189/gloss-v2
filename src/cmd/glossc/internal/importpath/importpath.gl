@@ -1,0 +1,271 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package importpath turns the dotted import paths of
+//
+//	import std.fmt;
+//	import std.ui.html.{Div, P};
+//	import acme.ui;
+//	import syntax;
+//
+// into the string paths the rest of the toolchain resolves.
+//
+// A path that starts with std is a standard package and maps to its
+// string path at once: std.fmt is "fmt", std.crypto.sha256 is
+// "crypto/sha256", and std.ui.html, std.sys.x and std.core.x are
+// "gloss/ui/html", "gloss/sys/x" and "gloss/core/x".
+//
+// Any other path depends on the project the importing file is in, so
+// fromDotted gives it as a rooted path, "@/acme/ui" or "@/syntax", and
+// resolve turns that into what it means for a file in a directory: the
+// project's own library ("acme/app" for import app; in a project
+// acme/app), a dependency ("acme/ui", whose owner is acme), or a
+// package of the project by its path from the project's root ("./syntax"
+// or "../syntax", from the file's directory).
+package importpath;
+
+import "fs";
+import "internal/strings";
+import "toml";
+
+// Rooted is the prefix of a dotted path that resolve still has to place.
+pub const rooted = "@/";
+
+// The directories under src/gloss that std names directly: the rest of
+// std.x is gloss/std/x.
+var glossTrees: List<string> = ["ui", "sys", "core"];
+
+// fromDotted returns the string path of the dotted path segs, such as
+// ["std", "fmt"]: a standard package's string path, or a rooted path
+// for resolve.
+pub fn fromDotted(segs: List<string>) string {
+	if len(segs) == 0 {
+		return "";
+	}
+	if segs[0] == "std" && len(segs) > 1 {
+		val rest = segs[1:];
+		val p = strings.join(rest.slice(), "/");
+		if glossTrees.any(t => t == rest[0]) {
+			return "gloss/" + p;
+		}
+		return p;
+	}
+	return rooted + strings.join(segs.slice(), "/");
+}
+
+// isRooted reports whether path is a rooted path that resolve places.
+pub fn isRooted(path: string) bool {
+	return strings.hasPrefix(path, rooted);
+}
+
+// A Project is what resolve needs to know of the project a file is in.
+pub struct Project {
+	// root is the directory of its gloss.toml, or, for a program
+	// without one, the highest directory above the file that still has
+	// .gl files.
+	pub root: string,
+	// name is the project's owner/name, "" without a gloss.toml.
+	pub name: string,
+	// deps are the owner/name of its dependencies.
+	pub deps: List<string>,
+}
+
+// resolve returns the string path that the rooted path means to a file
+// in dir, of the project p.
+pub fn resolve(path: string, dir: string, p: Project) string {
+	if !isRooted(path) {
+		return path;
+	}
+	val rest = path[len(rooted):];
+	val segs = strings.split(rest, "/");
+	val first = segs[0];
+	// The project's own library, by its name without the owner.
+	if p.name != "" {
+		val own = shortName(p.name);
+		if first == own {
+			return p.name + rest[len(own):];
+		}
+	}
+	// A dependency, by its owner.
+	for d in p.deps {
+		if val Some(c) = strings.cut(d, "/") {
+			if c.0 == first {
+				return rest;
+			}
+		}
+	}
+	// A package of the project, by its path from the root.
+	val target = fs.join(p.root, rest);
+	if val Some(r) = fs.relative(dir, target) {
+		if strings.hasPrefix(r, "..") {
+			return r;
+		}
+		return "./" + r;
+	}
+	return "./" + rest;
+}
+
+// shortName returns the name part of owner/name.
+fn shortName(name: string) string {
+	if val Some(c) = strings.cut(name, "/") {
+		return c.1;
+	}
+	return name;
+}
+
+// The parts of a gloss.toml that resolve uses.
+pub struct Manifest {
+	pub package: Option<ManifestPackage>,
+	pub dependencies: Option<Map<string, toml.Value>>,
+}
+
+pub struct ManifestPackage {
+	pub name: Option<string>,
+}
+
+// find returns the project of a file in dir: the gloss.toml at or above
+// it, or, without one, the program dir belongs to.
+pub fn find(dir: string) Project {
+	var d = dir;
+	for {
+		val file = fs.join(d, "gloss.toml");
+		if fs.isFile(file) {
+			var p = Project(root: d, name: "", deps: []);
+			if val Ok(data) = fs.readText(file) {
+				if val Ok(m) = toml.decode<Manifest>(data: data) {
+					if val Some(pk) = m.package {
+						p.name = pk.name.unwrap("");
+					}
+					for name, _ in m.dependencies.unwrap({}) {
+						p.deps.push(name);
+					}
+				}
+			}
+			return p;
+		}
+		val up = fs.dir(d);
+		if up == d {
+			break;
+		}
+		d = up;
+	}
+	return Project(root: programRoot(dir), name: "", deps: []);
+}
+
+// programRoot returns the root of a program without a gloss.toml: the
+// highest directory at or above dir that has .gl files, with every
+// directory between them having some too.
+pub fn programRoot(dir: string) string {
+	var root = dir;
+	for {
+		val up = fs.dir(root);
+		if up == root || !hasGloss(up) {
+			return root;
+		}
+		root = up;
+	}
+	return root;
+}
+
+fn hasGloss(dir: string) bool {
+	if val Ok(es) = fs.list(dir).collect() {
+		return es.any(e => !e.isDir() && strings.hasSuffix(e.name, ".gl"));
+	}
+	return false;
+}
+
+// A spec is the text of a dotted import after import and before its
+// end: std.text as t, std.ui.html.{Div, P}, std.ui.html.*.
+
+// parts splits a spec into its dotted path, its suffix (".{...}",
+// ".*" or "") and its as name ("" if none).
+pub fn parts(spec: string) (string, string, string) {
+	var s = strings.trimSpace(spec);
+	var alias = "";
+	if val Some(c) = strings.cut(s, " as ") {
+		s = strings.trimSpace(c.0);
+		alias = strings.trimSpace(c.1);
+	}
+	if val Some(c) = strings.cut(s, ".{") {
+		return (c.0, ".{" + c.1, alias);
+	}
+	if val Some(p) = strings.cutSuffix(s, ".*") {
+		return (p, ".*", alias);
+	}
+	return (s, "", alias);
+}
+
+// normalize returns spec with the names of a .{ } sorted and spaced as
+// .{a, b}.
+pub fn normalize(spec: string) string {
+	val path, suffix, alias = parts(spec);
+	var out = path;
+	if strings.hasPrefix(suffix, ".{") {
+		val inner = strings.trimSuffix(strings.trimPrefix(suffix, ".{"), "}");
+		var names: List<string>;
+		for n in strings.split(inner, ",") {
+			val t = strings.trimSpace(n);
+			if t != "" && !names.contains(t) {
+				names.push(t);
+			}
+		}
+		names.sortBy(strings.compare);
+		out += ".{" + strings.join(names.slice(), ", ") + "}";
+	} else {
+		out += suffix;
+	}
+	if alias != "" {
+		out += " as " + alias;
+	}
+	return out;
+}
+
+// group returns the group of the dotted path, in the order imports are
+// written: 0 for the standard library, 1 for dependencies, 2 for the
+// project's own packages.
+pub fn group(path: string, p: Project) int {
+	val first = strings.cut(path, ".").map(c => c.0).unwrap(path);
+	if first == "std" {
+		return 0;
+	}
+	if p.deps.any(d => strings.cut(d, "/").map(c => c.0).unwrap(d) == first) {
+		return 1;
+	}
+	return 2;
+}
+
+// sortKey orders specs within a group: by the dotted path segment by
+// segment, a plain import before the suffix forms of its path.
+fn sortKey(spec: string) string {
+	val path, suffix, _ = parts(spec);
+	val rank = if suffix == "" { "0" } else if strings.hasPrefix(suffix, ".{") { "1" } else { "2" };
+	return strings.join(strings.split(path, ".").slice(), "\x00") + "\x01" + rank;
+}
+
+// arrange returns specs in the order they are written, normalized,
+// without duplicates, with "" between the groups.
+pub fn arrange(specs: List<string>, p: Project) List<string> {
+	var groups: List<List<string>> = [[], [], []];
+	for s in specs {
+		val n = normalize(s);
+		val g = group(parts(n).0, p);
+		if !groups[g].contains(n) {
+			groups[g].push(n);
+		}
+	}
+	var out: List<string>;
+	for g in groups {
+		if len(g) == 0 {
+			continue;
+		}
+		if len(out) > 0 {
+			out.push("");
+		}
+		val sorted = g.sortedBy((a, b) => strings.compare(sortKey(a), sortKey(b)));
+		for s in sorted {
+			out.push(s);
+		}
+	}
+	return out;
+}

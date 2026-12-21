@@ -317,6 +317,8 @@
 (import_names
   (identifier) @function)
 
+(import_path) @module
+
 "is" @keyword.operator
 
 [

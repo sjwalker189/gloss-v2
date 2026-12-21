@@ -9,6 +9,7 @@ import "../ast";
 import "../cst";
 import "../syntax";
 import "../importer";
+import "../internal/importpath";
 import "../types";
 import "fs";
 import "internal/strconv";
@@ -94,11 +95,17 @@ impl Checker {
 	}
 
 	// imports declares the names a file's imports declare in its scope,
-	// and returns those of its import "p" as *s.
+	// and returns those of its import "p" as *s and import a.b.*s.
+	//
+	// A dotted import (import std.ui.html, .{Div, P} or .*) always binds
+	// the path's last segment, or its as name. Its named imports beat
+	// glob ones, and a name two globs export is an error where used.
 	fn imports(&self, f: *File) List<string> {
 		var wild: List<string>;
+		var wildFrom: Map<string, string>; // a glob-imported name's package
+		var named: Map<string, bool>;     // the names import a.b.{c} imports
 		for d in f.root.imports() {
-			val tok = d.path();
+			val tok = d.pathToken();
 			if val None = tok {
 				continue;
 			}
@@ -106,9 +113,21 @@ impl Checker {
 			if val Some(t) = tok {
 				pathTok = t;
 			}
-			val path = strconv.unquote(pathTok.text()).unwrap("");
+			var path = d.pathString().unwrap("");
+			val shown = if d.isDotted() { strings.join(d.segments().map(t => t.text()).collect().slice(), ".") } else { path };
 			var pkg = Option<*types.Package>.None;
-			if strings.hasPrefix(path, "./") || strings.hasPrefix(path, "../") {
+			val rooted = importpath.isRooted(path);
+			if rooted {
+				// A dotted path of the project: the build maps it in the
+				// importcfg; elsewhere, it's found from this file's
+				// directory.
+				pkg = okOf(self.imp.importPkg(path));
+				if val None = pkg {
+					path = importpath.resolve(path, f.dir, importpath.find(f.dir));
+				}
+			}
+			if val Some(_) = pkg {
+			} else if strings.hasPrefix(path, "./") || strings.hasPrefix(path, "../") {
 				// A package of the program, by its path from this file's
 				// directory.
 				// (When compiling, the importcfg maps the relative path.)
@@ -119,7 +138,7 @@ impl Checker {
 			} else if (path == "strings" || path == "strconv") && !self.belowStd() {
 				// Inside the standard library they are internal/strings
 				// and internal/strconv: text is the string API.
-				self.errorTok(pathTok, `package ${path} is internal to the standard library: use text`);
+				self.errorTok(pathTok, `package ${shown} is internal to the standard library: use ${if d.isDotted() { "std.text" } else { "text" }}`);
 				continue;
 			} else {
 				pkg = self.importPath(path);
@@ -136,7 +155,11 @@ impl Checker {
 				if val Some(w) = absentPackage(f.dir, path) {
 					why = w;
 				}
-				self.errorTok(pathTok, `could not import ${path}${why}`);
+				if rooted && strings.hasPrefix(why, ": there is no directory") {
+					val segs = d.segments();
+					why = `: ${segs[0].text()} is not the project's own name, the owner of one of its dependencies, or a directory of the project (a standard package is std.${segs[0].text()})`;
+				}
+				self.errorTok(pathTok, `could not import ${shown}${why}`);
 				continue;
 			}
 			val p = pkg.unwrap(self.pkg);
@@ -151,16 +174,53 @@ impl Checker {
 			if !self.pkg.imports.any(q => q == p) {
 				self.pkg.imports.push(p);
 			}
+			if d.isDotted() {
+				// Every dotted form binds the package's name.
+				val name = d.dottedName();
+				if name != "_" {
+					f.dottedPkgs[name] = strings.join(d.segments().map(t => t.text()).collect().slice(), ".");
+					if val Some(old) = f.scope.elems.get(name) {
+						if wildFrom.get(name).isSome() {
+							// A glob's name gives way to a package's.
+							delete(wildFrom, name);
+							f.scope.elems[name] = &types.PkgName(name: name, imported: p, pos: self.posOf(pathTok));
+						} else if val pn, ok = old.(*types.PkgName); ok {
+							// The same package again (import a.b and
+							// import a.b.{c}) is fine.
+							if pn.imported != p {
+								self.errorTok(pathTok, `${name} imported twice: ${shown} has the last segment of another import; give one of them as name`);
+							}
+						} else {
+							self.errorTok(pathTok, `${name} imported twice`);
+						}
+					} else {
+						f.scope.elems[name] = &types.PkgName(name: name, imported: p, pos: self.posOf(pathTok));
+					}
+				}
+			}
 			if d.wildcard() {
-				// import "p" as *: all of p's pub names.
+				// import "p" as * or import a.b.*: all of p's pub names.
 				for n in p.scope.names() {
 					if val Some(o) = p.scope.lookup(n) {
-						if o.isPub() {
-							// By each name the package has it under.
-							if val None = f.scope.lookup(n) {
-								f.scope.elems[n] = o;
-								wild.push(n);
+						if !o.isPub() {
+							continue;
+						}
+						if val Some(from) = wildFrom.get(n) {
+							if d.isDotted() && from != shown {
+								// Two globs: an error only where it's used.
+								delete(f.scope.elems, n);
+								f.ambiguous[n] = `${from} and ${shown}`;
 							}
+							continue;
+						}
+						if f.ambiguous.get(n).isSome() || named.get(n).isSome() {
+							continue;
+						}
+						// By each name the package has it under.
+						if val None = f.scope.lookup(n) {
+							f.scope.elems[n] = o;
+							wild.push(n);
+							wildFrom[n] = shown;
 						}
 					}
 				}
@@ -168,18 +228,30 @@ impl Checker {
 			}
 			val names = d.names();
 			if len(names) > 0 {
-				// import "p" as { a, b }
+				// import "p" as { a, b } or import a.b.{c, d}
 				for n in names {
 					match p.scope.lookup(n.text()) {
 						Some(o) => {
 							if !o.isPub() {
-								self.errorTok(n, `${n.text()} is not pub in ${path}`);
+								self.errorTok(n, `${n.text()} is not pub in ${shown}`);
+							}
+							if d.isDotted() {
+								// An explicit name beats a glob's.
+								if wildFrom.get(n.text()).isSome() {
+									delete(wildFrom, n.text());
+									delete(f.scope.elems, n.text());
+								}
+								delete(f.ambiguous, n.text());
+								named[n.text()] = true;
 							}
 							f.scope.insert(o);
 						},
-						None => self.errorTok(n, `${path} has no ${n.text()}`),
+						None => self.errorTok(n, `${shown} has no ${n.text()}`),
 					}
 				}
+				continue;
+			}
+			if d.isDotted() {
 				continue;
 			}
 			var name = p.name;
@@ -196,6 +268,27 @@ impl Checker {
 			}
 		}
 		return wild;
+	}
+
+	// hidesPackage warns of a local that hides a package a dotted import
+	// of the current file binds.
+	fn hidesPackage(&self, n: cst.SyntaxToken) {
+		if val Some(f) = self.file {
+			if val Some(path) = f.dottedPkgs.get(n.text()) {
+				self.warnTok(n, `${n.text()} hides package ${path}`);
+			}
+		}
+	}
+
+	// ambiguity returns the error for a name two of the current file's
+	// glob imports export, if name is one.
+	fn ambiguity(&self, name: string) ?string {
+		if val Some(f) = self.file {
+			if val Some(pkgs) = f.ambiguous.get(name) {
+				return Some(`${name} is exported by both ${pkgs}: import it by name, as in import a.b.{${name}}`);
+			}
+		}
+		return None;
 	}
 
 	// errText returns ": " and r's error, or "".
@@ -1032,6 +1125,12 @@ impl Checker {
 			if len(path) == 1 && path[0].text() == "rawptr" && self.shrunk && !types.NilPointers {
 				self.errorTok(last, "rawptr needs import \"unsafe\" in its file");
 				return types.Invalid;
+			}
+			if len(path) == 1 {
+				if val Some(e) = self.ambiguity(path[0].text()) {
+					self.errorTok(last, e);
+					return types.Invalid;
+				}
 			}
 			val written = strings.join(path.map(t => t.text()).collect(), ".");
 			if written == "Seq" || written == "iter.Seq" {

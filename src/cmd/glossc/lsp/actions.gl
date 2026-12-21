@@ -13,8 +13,10 @@ package lsp;
 
 import "../ast";
 import "../cst";
+import "../internal/importpath";
 import "../syntax";
 import "../types";
+import "fs";
 import "json";
 import "internal/strconv";
 import "internal/strings";
@@ -245,13 +247,7 @@ impl Actions {
 			if !inGroup && !strings.hasPrefix(strings.trimSpace(self.lines[line]), "import") {
 				return None;
 			}
-			val title = "Remove unused import " + {
-				val t = imp.path();
-				match t {
-					Some(tok) => tok.text(),
-					_ => "",
-				}
-			};
+			val title = "Remove unused import " + importText(imp);
 			return Some(self.action(title, "quickfix", Some(d), true, [deleteLine(line)]));
 		}
 		return None;
@@ -263,7 +259,8 @@ impl Actions {
 		val paths = stdPackages().get(name) ?? [];
 		for p in paths {
 			if val Some(e) = self.importEdit(p) {
-				out.push(self.action(`Add import "${p}"`, "quickfix", Some(d), len(paths) == 1, [e]));
+				val shown = if self.dottedStyle() { dottedStd(p) } else { strconv.quote(p) };
+				out.push(self.action(`Add import ${shown}`, "quickfix", Some(d), len(paths) == 1, [e]));
 			}
 		}
 		return out;
@@ -274,13 +271,14 @@ impl Actions {
 	// after the package clause (above the first declaration if it has
 	// none). None if the file imports it already.
 	fn importEdit(self, path: string) ?json.Value {
-		val quoted = strconv.quote(path);
+		val dotted = self.dottedStyle();
+		// The spec as written, and its text in the file.
+		val quoted = if dotted { dottedStd(path) } else { strconv.quote(path) };
+		val term = if dotted { ";" } else { "" };
 		val imps = self.imports();
 		for imp in imps {
-			if val Some(t) = imp.path() {
-				if t.text() == quoted {
-					return None;
-				}
+			if imp.pathString() == Some(path) {
+				return None;
 			}
 		}
 		val at = (line: int, text: string) => {
@@ -290,7 +288,7 @@ impl Actions {
 		if len(imps) == 0 {
 			val root = self.root();
 			if val Some(pc) = root.firstChild(cst.NodeKind.PackageClause) {
-				return at(self.lineOf(pc) + 1, "\nimport " + quoted + "\n");
+				return at(self.lineOf(pc) + 1, "\nimport " + quoted + term + "\n");
 			}
 			// No package clause: above the first declaration and its doc
 			// comment.
@@ -301,7 +299,29 @@ impl Actions {
 			for line > 0 && line <= len(self.lines) && strings.hasPrefix(strings.trimSpace(self.lines[line - 1]), "//") {
 				line--;
 			}
-			return at(line, "import " + quoted + "\n\n");
+			return at(line, "import " + quoted + term + "\n\n");
+		}
+		if dotted {
+			// Above the first import that sorts after it in the standard
+			// library's group, else after the last of that group.
+			var after = -1;
+			for imp in imps {
+				if !imp.isDotted() {
+					continue;
+				}
+				val t = importText(imp);
+				if importpath.group(t, importpath.Project(root: "", name: "", deps: [])) != 0 {
+					continue;
+				}
+				if t > quoted {
+					return at(self.lineOf(imp.syntax()), "import " + quoted + term + "\n");
+				}
+				after = self.lineOf(imp.syntax());
+			}
+			if after >= 0 {
+				return at(after + 1, "import " + quoted + term + "\n");
+			}
+			return at(self.lineOf(imps[0].syntax()), "import " + quoted + term + "\n\n");
 		}
 		val group = imps.filter(i => {
 			val p = i.syntax().parent();
@@ -333,6 +353,9 @@ impl Actions {
 		val imps = self.imports();
 		if len(imps) == 0 {
 			return None;
+		}
+		if imps.all(i => i.isDotted()) {
+			return self.organizeDotted(imps);
 		}
 		// The lines of the import declarations and groups.
 		var first = len(self.lines);
@@ -385,6 +408,60 @@ impl Actions {
 		}
 		val e = textEdit(jrange(Position(line: first, character: 0), Position(line: last + 1, character: 0)), b);
 		return Some(self.action("Organize imports", "source.organizeImports", None, false, [e]));
+	}
+
+	// organizeDotted is organizeImports for a file whose imports are all
+	// dotted: one import a line, in three groups (the standard library,
+	// dependencies, the project's own), sorted.
+	fn organizeDotted(&self, imps: List<ast.ImportDecl>) ?json.Value {
+		var first = len(self.lines);
+		var last = -1;
+		for n in self.root().children() {
+			if n.kind() == cst.NodeKind.ImportDecl || n.kind() == cst.NodeKind.ImportGroup {
+				first = min(first, self.lineOf(n));
+				last = max(last, self.ps.position(self.fi, n.end()).line);
+			}
+		}
+		if last < 0 || last >= len(self.lines) {
+			return None;
+		}
+		for l in self.lines[first:last + 1] {
+			if strings.contains(l, "//") || strings.contains(l, "/*") {
+				return None;
+			}
+		}
+		var unused: List<int>;
+		for d in self.ps.diags {
+			if d.file == self.path && strings.hasSuffix(d.msg, " imported and not used") {
+				unused.push(d.line);
+			}
+		}
+		val term = if strings.hasSuffix(strings.trimSpace(self.lines[first]), ";") { ";" } else { "" };
+		var specs: List<string>;
+		for imp in imps {
+			if unused.contains(self.lineOf(imp.syntax())) {
+				continue;
+			}
+			var spec = strings.trimSpace(imp.syntax().text());
+			spec = strings.trimSpace(strings.trimSuffix(strings.trimPrefix(spec, "import"), ";"));
+			specs.push(spec);
+		}
+		var b = "";
+		for s in importpath.arrange(specs, importpath.find(fs.dir(self.path))) {
+			b += if s == "" { "\n" } else { "import " + s + term + "\n" };
+		}
+		val old = strings.join(self.lines[first:last + 1], "\n") + "\n";
+		if b == old {
+			return None;
+		}
+		val e = textEdit(jrange(Position(line: first, character: 0), Position(line: last + 1, character: 0)), b);
+		return Some(self.action("Organize imports", "source.organizeImports", None, false, [e]));
+	}
+
+	// dottedStyle reports whether the file writes its imports dotted:
+	// all of them, or it has none.
+	fn dottedStyle(self) bool {
+		return self.imports().all(i => i.isDotted());
 	}
 
 	// collectSeq collects the lazy Iterator indexed or sliced at d into a
@@ -496,6 +573,29 @@ fn variantName(p: cst.Node) string {
 // deleteLine is the edit deleting line n.
 fn deleteLine(n: int) json.Value {
 	return textEdit(jrange(Position(line: n, character: 0), Position(line: n + 1, character: 0)), "");
+}
+
+// importText returns an import's path as written: "fmt" or std.fmt.
+fn importText(imp: ast.ImportDecl) string {
+	if imp.isDotted() {
+		return strings.join(imp.segments().map(t => t.text()).collect().slice(), ".");
+	}
+	if val Some(t) = imp.path() {
+		return t.text();
+	}
+	return "";
+}
+
+// dottedStd returns the dotted path of a standard package's string
+// path: std.text for text, std.ui.html for gloss/ui/html.
+fn dottedStd(path: string) string {
+	var p = path;
+	if val Some(r) = strings.cutPrefix(p, "gloss/std/") {
+		p = r;
+	} else if val Some(r) = strings.cutPrefix(p, "gloss/") {
+		p = r;
+	}
+	return "std." + strings.replaceAll(p, "/", ".");
 }
 
 fn specPath(spec: string) string {
