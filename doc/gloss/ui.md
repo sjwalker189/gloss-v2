@@ -41,10 +41,10 @@ to the value it read.
   disposes of what it made during its last run. `root` makes an owner
   that its parent doesn't dispose of. `onCleanup` registers a function to
   run when the current owner is disposed of.
-- **Runtimes.** A graph is a `ui.Runtime`, used from one goroutine. That
-  goroutine names it in its implicit context (`withRuntime`). Signals and
+- **Runtimes.** A graph is a `ui.Runtime`, used from one task. That
+  task names it in its implicit context (`withRuntime`). Signals and
   effects keep a pointer to their runtime, so reads and writes never look
-  it up. Other goroutines hand work to a runtime with `rt.post(f)`, and
+  it up. Other tasks hand work to a runtime with `rt.post(f)`, and
   the renderer's loop runs it. Each live HTML session and each `tui.run`
   has its own runtime.
 
@@ -113,7 +113,7 @@ Renderers use keys to offer services, such as `html.Location` and
 
 - **html.** `renderToString(node)` for static pages, `renderPage` for a
   whole document. `serve(app:, title:, head:)` serves an app live: each
-  page view runs on the server in its own goroutine and runtime, from
+  page view runs on the server in its own task and runtime, from
   the request for the page, which arrives rendered. A ~70-line script
   attaches to it (hydration: the server sends the ids of the page's
   nodes in document order) and then applies tree operations streamed as
@@ -304,7 +304,7 @@ Renderers use keys to offer services, such as `html.Location` and
     - Groups (filters, masks, opacity, drop shadows) and backdrops get
       their passes, as on Metal. Images stay in the general layout, with
       a barrier between passes.
-    - On Wayland, frames are drawn on a GPU worker goroutine
+    - On Wayland, frames are drawn on a GPU worker task
       (`gpuworker_linux.gl`). The main thread builds the scene and hands
       it over with the `wl_shm` buffer it goes into. The worker draws it
       and wakes the loop through a pipe, and the loop commits the
@@ -626,7 +626,7 @@ Renderers use keys to offer services, such as `html.Location` and
     are timed by display links. With `GLOSS_GUI_DEBUG=1`, both threads
     report their frame gaps every two seconds.
   - **Platforms.** `driver.gl` is the one loop every platform runs: it
-    waits for events, runs what other goroutines posted, opens the
+    waits for events, runs what other tasks posted, opens the
     windows asked for, shows the key window's menus, closes windows, and
     serves each one. A platform provides two things:
     - a `Platform`: open a window, wait for and dispatch events, the key
