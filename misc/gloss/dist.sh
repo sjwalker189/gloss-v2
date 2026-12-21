@@ -15,7 +15,8 @@
 # toolchain alone, for install.sh on a machine with no Gloss
 # (fetch-bootstrap.sh).
 set -e
-root=$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+. "$here/layout.sh"
 out=${1:?usage: dist.sh outdir tag}
 tag=${2:?usage: dist.sh outdir tag}
 mkdir -p "$out"

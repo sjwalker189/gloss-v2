@@ -11,14 +11,15 @@
 #
 #	misc/gloss/perfgate.sh [compile|runtime]
 set -euo pipefail
-root=$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+. "$here/layout.sh"
 # shellcheck source=/dev/null
-. "$root/misc/gloss/perf/anchor"
-dir=$(GLOSS_BOOTSTRAP_TAG=$pin "$root/misc/gloss/fetch-bootstrap.sh")
+. "$perf/anchor"
+dir=$(GLOSS_BOOTSTRAP_TAG=$pin "$here/fetch-bootstrap.sh")
 which=${1:-all}
 status=0
 if [ "$which" = all ] || [ "$which" = compile ]; then
-	bash "$root/misc/gloss/compiletime.sh" -max "$compile_max" -spent "$compile_spent" "$dir" || status=1
+	bash "$here/compiletime.sh" -max "$compile_max" -spent "$compile_spent" "$dir" || status=1
 fi
 if [ "$which" = all ] || [ "$which" = runtime ]; then
 	# The anchor's allowances for this platform: runtime_allow_linux_amd64.
@@ -28,6 +29,6 @@ if [ "$which" = all ] || [ "$which" = runtime ]; then
 	*) arch=$(uname -m) ;;
 	esac
 	allow=runtime_allow_$(uname -s | tr '[:upper:]' '[:lower:]')_$arch
-	bash "$root/misc/gloss/runtime.sh" -max "$runtime_max" -each "$runtime_each" -allow "${!allow:-}" -spent "$runtime_spent" "$dir" "$pin" || status=1
+	bash "$here/runtime.sh" -max "$runtime_max" -each "$runtime_each" -allow "${!allow:-}" -spent "$runtime_spent" "$dir" "$pin" || status=1
 fi
 exit $status

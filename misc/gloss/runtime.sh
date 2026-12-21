@@ -46,7 +46,8 @@ if [ $# -ne 2 ]; then
 fi
 boot=$(cd "$1" && pwd)
 commit=$2
-root=$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+. "$here/layout.sh"
 unset GLOSS_OS GLOSS_ARCH
 unset GLOSSOS GLOSSARCH # (the release's names for them, until the anchor is a release that reads GLOSS_OS)
 host=$("$root/bin/gloss" env GLOSS_HOST_OS)_$("$root/bin/gloss" env GLOSS_HOST_ARCH)
@@ -59,7 +60,21 @@ if ! git -C "$root" cat-file -e "$commit^{commit}" 2>/dev/null; then
 fi
 old=$work/old
 mkdir -p "$old/bin" "$old/pkg/tool/$host"
-git -C "$root" archive "$commit" src | tar -x -C "$old"
+# (Its packages are in src, or, in a release whose tree is a workspace of
+# projects, in each project's lib.)
+if git -C "$root" cat-file -e "$commit:std/lib" 2>/dev/null; then
+	git -C "$root" archive "$commit" std prelude sys ui runtime | tar -x -C "$old"
+else
+	git -C "$root" archive "$commit" src | tar -x -C "$old"
+fi
+# The release builds the benchmarks where they are, or, in a tree of
+# projects, a copy of them: they are in the project tools there, whose
+# gloss.toml an earlier release does not read.
+oldbenches=$benches
+if [ "$layout" = projects ]; then
+	oldbenches=$work/benches
+	mkdir "$oldbenches"
+fi
 ln -s "$root/pkg/include" "$old/pkg/include"
 cp "$boot/bin/gloss" "$old/bin/gloss"
 for t in glossc glossasm glosslink; do
@@ -70,12 +85,15 @@ pkgs="glbench stdbench"
 shuffles="1 2"
 layouts="0 $shuffles"
 for pkg in $pkgs; do
-	(cd "$root/misc/gloss/perf" && GLOSS_ROOT=$root \
+	if [ "$layout" = projects ]; then
+		cp -R "$benches/$pkg" "$oldbenches/$pkg"
+	fi
+	(cd "$benches" && GLOSS_ROOT=$root \
 		"$root/bin/gloss" test -c -o "$work/new-0-$pkg.test" "./$pkg")
 	# (The release's gloss may read the earlier names, GLOSSROOT and
 	# GLOSSCACHE: both are set until the anchor is a release that reads
 	# GLOSS_ROOT.)
-	(cd "$root/misc/gloss/perf" && GLOSS_ROOT=$old GLOSS_CACHE=$work/cache GLOSSROOT=$old GLOSSCACHE=$work/cache \
+	(cd "$oldbenches" && GLOSS_ROOT=$old GLOSS_CACHE=$work/cache GLOSSROOT=$old GLOSSCACHE=$work/cache \
 		"$old/bin/gloss" test -c -o "$work/old-0-$pkg.test" "./$pkg")
 	# The same programs with their functions in two other orders. Where a
 	# function lands moves some benchmarks by a tenth or more on some
@@ -84,9 +102,9 @@ for pkg in $pkgs; do
 	# benchmark is the median of its three orders (zerocost.sh does the
 	# same).
 	for l in $shuffles; do
-		(cd "$root/misc/gloss/perf" && GLOSS_ROOT=$root \
+		(cd "$benches" && GLOSS_ROOT=$root \
 			"$root/bin/gloss" test -c -ldflags=-randlayout=$l -o "$work/new-$l-$pkg.test" "./$pkg")
-		(cd "$root/misc/gloss/perf" && GLOSS_ROOT=$old GLOSS_CACHE=$work/cache GLOSSROOT=$old GLOSSCACHE=$work/cache \
+		(cd "$oldbenches" && GLOSS_ROOT=$old GLOSS_CACHE=$work/cache GLOSSROOT=$old GLOSSCACHE=$work/cache \
 			"$old/bin/gloss" test -c -ldflags=-randlayout=$l -o "$work/old-$l-$pkg.test" "./$pkg")
 	done
 done

@@ -12,11 +12,12 @@
 #	misc/gloss/frontend-test.sh                     # gloss/...
 #	misc/gloss/frontend-test.sh gloss/std/internal/strings
 set -e
-root=$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+. "$here/layout.sh"
 export GLOSS_ROOT="$root"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-(cd "$root/src/cmd/glossc" && gloss build -o "$work/glossc" .)
+(cd "$(tooldir glossc)" && gloss build -o "$work/glossc" .)
 cat > "$work/toolexec" <<EOF
 #!/bin/sh
 tool="\$1"; shift
@@ -26,5 +27,11 @@ glossc) exec "$work/glossc" "\$@" ;;
 esac
 EOF
 chmod +x "$work/toolexec"
-cd "$root/src"
+# (Packages are named by their import paths, or, in a tree that has it,
+# by their directories in src.)
+if [ "$layout" = src ]; then
+	cd "$root/src"
+else
+	cd "$root"
+fi
 GLOSS_CACHE="$work/cache" gloss test -toolexec="$work/toolexec" "${@:-gloss/...}"

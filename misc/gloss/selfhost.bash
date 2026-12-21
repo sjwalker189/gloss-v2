@@ -16,7 +16,8 @@
 #
 #	misc/gloss/selfhost.bash
 set -euo pipefail
-root=$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+. "$here/layout.sh"
 # (Stage 1's gloss runs outside the tree's bin: GLOSS_ROOT names the tree.)
 export GLOSS_ROOT="$root" PATH="$root/bin:$PATH"
 work=$(mktemp -d)
@@ -38,25 +39,26 @@ flags=(-a -trimpath -ldflags=-buildid=)
 # tool) and no Mach-O UUID (a hash of what the linker wrote; without one,
 # macOS won't run the program, so stage 1 is built both ways).
 cmpflags=(-a -trimpath "-ldflags=-buildid= -B none -X=cmd/glossc/internal/objabi.buildID=")
-tools=(glossc glossc/glossasm glossc/glosslink glossc/glosstool glossc/gloss)
+tools=(glossc glossasm glosslink glosstool gloss)
 
-cd "$root/src/cmd"
 echo "stage 1: built by the installed toolchain"
 for t in "${tools[@]}"; do
-	gloss build "${flags[@]}" -o "$work/stage1/$(basename "$t")" "./$t"
-	gloss build "${cmpflags[@]}" -o "$work/stage1cmp/$(basename "$t")" "./$t"
+	cd "$(tooldir "$t")"
+	gloss build "${flags[@]}" -o "$work/stage1/$t" .
+	gloss build "${cmpflags[@]}" -o "$work/stage1cmp/$t" .
 done
 echo "stage 2: built by stage 1"
 for t in "${tools[@]}"; do
-	"$work/stage1/gloss" build "${cmpflags[@]}" -toolexec="$work/exec.sh" -o "$work/stage2/$(basename "$t")" "./$t"
+	cd "$(tooldir "$t")"
+	"$work/stage1/gloss" build "${cmpflags[@]}" -toolexec="$work/exec.sh" -o "$work/stage2/$t" .
 done
 for t in "${tools[@]}"; do
-	b=$(basename "$t")
+	b=$t
 	cmp "$work/stage1cmp/$b" "$work/stage2/$b"
 	echo "ok: $b: stage 1 and stage 2 are the same ($(wc -c <"$work/stage2/$b" | tr -d ' ') bytes)"
 done
 
-cd "$root/doc/byexample/examples/hello-world"
+cd "$examples/hello-world"
 gloss build "${flags[@]}" -o "$work/hello.1" .
 "$work/stage1/gloss" build "${flags[@]}" -toolexec="$work/exec.sh" -o "$work/hello.2" .
 cmp "$work/hello.1" "$work/hello.2"

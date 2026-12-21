@@ -36,7 +36,8 @@ if [ $# -ne 1 ]; then
 	exit 2
 fi
 boot=$(cd "$1" && pwd)
-root=$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+. "$here/layout.sh"
 unset GLOSS_OS GLOSS_ARCH
 unset GLOSSOS GLOSSARCH # (the release's names for them, until the anchor is a release that reads GLOSS_OS)
 host=$("$root/bin/gloss" env GLOSS_HOST_OS)_$("$root/bin/gloss" env GLOSS_HOST_ARCH)
@@ -55,13 +56,54 @@ for name in new old; do
 	if [ $name = new ]; then from=$root; else from=$boot; fi
 	r=$work/$name
 	mkdir -p "$r/bin" "$r/pkg/tool/$host"
-	ln -s "$root/src" "$r/src"
+	for m in $members; do
+		ln -s "$root/$m" "$r/$m"
+	done
 	ln -s "$root/pkg/include" "$r/pkg/include"
 	cp "$from/bin/gloss" "$r/bin/gloss"
 	for t in glossc glossasm glosslink; do
 		cp "$from/pkg/tool/$host/$t" "$r/pkg/tool/$host/$t"
 	done
 done
+
+# A release from before the tree was a workspace of projects reads a tree
+# with everything in src, and no other: it gets this tree's sources laid
+# out so. The packages are the same directories, linked; the toolchain's
+# programs are copied, their relative imports written as that layout has
+# them (import "../../lib/build" is "../build" there).
+if [ "$layout" = projects ] && ! GLOSS_ROOT=$work/old GLOSSROOT=$work/old "$work/old/bin/gloss" env GLOSS_ROOT >/dev/null 2>&1; then
+	r=$work/old
+	for m in $members; do
+		rm "$r/$m"
+	done
+	mkdir -p "$r/src/gloss" "$r/src/cmd/glossc"
+	ln -s "$root/std/lib" "$r/src/gloss/std"
+	ln -s "$root/prelude/lib" "$r/src/gloss/core"
+	ln -s "$root/sys/lib" "$r/src/gloss/sys"
+	ln -s "$root/ui/lib" "$r/src/gloss/ui"
+	ln -s "$root/runtime/lib" "$r/src/runtime"
+	for d in "$root"/runtime/lib/*/; do
+		n=$(basename "$d")
+		case $n in
+		cgo | secret | testdata) ;;
+		*) ln -s "$root/runtime/lib/$n" "$r/src/$n" ;;
+		esac
+	done
+	printf 'compiler/lib\tsrc/cmd/glossc\n' >"$work/srcmap"
+	for d in "$root"/compiler/lib/*/; do
+		n=$(basename "$d")
+		ln -s "$root/compiler/lib/$n" "$r/src/cmd/glossc/$n"
+	done
+	for d in "$root"/compiler/bin/*/; do
+		n=$(basename "$d")
+		if [ "$n" = glossc ]; then
+			printf 'compiler/bin/glossc\tsrc/cmd/glossc\tcopy\n' >>"$work/srcmap"
+		else
+			printf 'compiler/bin/%s\tsrc/cmd/glossc/%s\tcopy\n' "$n" "$n" >>"$work/srcmap"
+		fi
+	done
+	python3 "$here/relimports.py" copy "$work/srcmap" "$root" "$r"
+fi
 
 # build name: one build of cmd/glossc with that root's toolchain; prints
 # the CPU seconds and the seconds on the clock it took.

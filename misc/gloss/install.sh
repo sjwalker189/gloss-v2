@@ -17,7 +17,8 @@
 # toolchain twice: with the bootstrap (stage 1), then with stage 1
 # (stage 2, which is installed).
 set -e
-root=$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+. "$here/layout.sh"
 # GLOSS_ROOT names the tree to the stages' gloss commands (they don't run
 # from its bin), and the target is this machine.
 export GLOSS_ROOT="$root"
@@ -32,7 +33,7 @@ unset GLOSSOS GLOSSARCH                                  # until the next bootst
 boot=${GLOSS_BOOTSTRAP:-$root}
 if [ -z "$GLOSS_BOOTSTRAP" ] && [ ! -x "$boot/bin/gloss" ]; then
 	# A fresh checkout: fetch a published bootstrap toolchain.
-	boot=$("$root/misc/gloss/fetch-bootstrap.sh") || {
+	boot=$("$here/fetch-bootstrap.sh") || {
 		echo "install.sh: no Gloss toolchain to build with: set GLOSS_BOOTSTRAP to one (see misc/gloss/bootstrap.sh)" >&2
 		exit 2
 	}
@@ -61,7 +62,7 @@ trap 'rm -rf "$work"' EXIT
 # The headers the runtime's assembly includes.
 mkdir -p "$root/pkg/include"
 for h in textflag.h funcdata.h asm_amd64.h; do
-	cp "$root/src/runtime/$h" "$root/pkg/include/$h"
+	cp "$rtlib/$h" "$root/pkg/include/$h"
 done
 
 # Stage 0 is the bootstrap's (copied: the stages replace the tools of
@@ -79,8 +80,8 @@ stage() {
 		rm -f "$tooldir/$t"
 		cp "$work/$1/$t" "$tooldir/$t"
 	done
-	for t in glossc glossc/glossasm glossc/glosslink glossc/glosstool glossc/gloss; do
-		(cd "$root/src/cmd" && "$work/$1/gloss" build -o "$work/$2/$(basename "$t")" "./$t")
+	for t in glossc glossasm glosslink glosstool gloss; do
+		(cd "$(tooldir "$t")" && "$work/$1/gloss" build -o "$work/$2/$t" .)
 	done
 }
 stage s0 s1

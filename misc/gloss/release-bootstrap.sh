@@ -21,7 +21,8 @@
 # Both need gh, signed in to the repository ($GLOSS_BOOTSTRAP_REPO,
 # default sjwalker189/gloss-v2).
 set -e
-root=$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+. "$here/layout.sh"
 repo=${GLOSS_BOOTSTRAP_REPO:-sjwalker189/gloss-v2}
 platforms="darwin/arm64 linux/arm64 linux/amd64"
 cd "$root"
@@ -55,7 +56,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 for p in $platforms; do
 	name=gloss-bootstrap-${p%/*}-${p#*/}
-	misc/gloss/bootstrap.sh "$work/$name" "$p"
+	"$here/bootstrap.sh" "$work/$name" "$p"
 	# (No extended attributes: macOS adds its own, which GNU tar warns about.)
 	COPYFILE_DISABLE=1 tar --no-xattrs -C "$work" -czf "$work/$name.tar.gz" "$name"
 done
