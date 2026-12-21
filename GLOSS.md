@@ -377,14 +377,19 @@ earlier syntax: `glosstool v1` then brings it up to date).
   declarations with `;`, fields and variants with `,` and an import group
   with an import per line, for files that end statements with line
   breaks; `-l` lists the files already read with `;`s.
-- `glosstool imports [-w] [-exclude file] [paths...]` rewrites string
+- `glosstool imports [-w] [-exclude file] [-rename old=new]... [-rebase prefix] [paths...]` rewrites string
   imports as dotted ones (`"fmt"` as `std.fmt`, `"./syntax"` as the
   path from the project's root) and orders them in three groups, in
   `.gl` files and the ```` ```gloss ```` blocks of `.md` files. It keeps
   a file as it is when an import has no dotted form (`C`) or a comment
   follows an import on its line: the compiler's warning names the
   spelling to write by hand there. `"golang/P"` becomes
-  `std.runtime.P`.
+  `std.runtime.P`. For a package that moved, it rewrites dotted imports
+  too: `-rename std.core=std.prelude` replaces a path and the paths
+  below it, and `-rebase compiler` puts `compiler.` before each import
+  of the project's own packages (`import ast;` is
+  `import compiler.ast;`). A plain import whose last segment changes
+  keeps its name with an `as`.
 - `go tool glosstool valvar [-n] packages...` rewrites `:=`, range loops,
   `if P := v` and local constants to `val`, `var`, `for ... in` and
   `if val P = v`, using the code's types: a name becomes `var` where it is
