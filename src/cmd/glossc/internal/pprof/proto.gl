@@ -5,15 +5,15 @@
 package pprof;
 
 import "golang/bytes";
-import "golang/compress/gzip";
-import "golang/fmt";
+import "compress";
+import "cmd/glossc/internal/fmt";
 import "golang/internal/abi";
 import "golang/io";
 import "golang/runtime";
-import "golang/strconv";
-import "golang/strings";
-import "golang/time";
-import "unsafe";
+import "internal/strconv";
+import "internal/strings";
+import "time";
+import "unsafe" as _; // for rawptr
 
 // lostProfileEvent is the function to which lost profiling
 // events are attributed.
@@ -23,15 +23,15 @@ fn lostProfileEvent() { lostProfileEvent(); }
 // A profileBuilder writes a profile incrementally from a
 // stream of profile samples delivered by the runtime.
 struct profileBuilder {
-	start: time.Time,
-	end: time.Time,
+	start: time.Instant,
+	end: time.Instant,
 	havePeriod: bool,
 	period: i64,
 	m: profMap,
 
-	// encoding state
+	// encoding state: pb holds the whole profile until build compresses
+	// it and writes it to w.
 	w: io.Writer,
-	zw: *gzip.Writer,
 	pb: protobuf,
 	strings: List<string>,
 	stringMap: Map<string, int>,
@@ -54,14 +54,6 @@ impl profileBuilder {
 		return i64(id);
 	}
 
-	fn flush(&self) {
-		val dataFlush = 4096;
-		if self.pb.nest == 0 && len(self.pb.data) > dataFlush {
-			self.zw.Write(self.pb.data);
-			self.pb.data = self.pb.data[:0];
-		}
-	}
-
 	// pbValueType encodes a ValueType message to b.pb.
 	fn pbValueType(&self, tag: int, typ: string, unit: string) {
 		val start = self.pb.startMessage();
@@ -79,7 +71,6 @@ impl profileBuilder {
 			labels();
 		}
 		self.pb.endMessage(tagProfile_Sample, start);
-		self.flush();
 	}
 
 	// pbLabel encodes a Label message to b.pb.
@@ -130,10 +121,10 @@ impl profileBuilder {
 		if !self.havePeriod {
 			// first record is period
 			if len(data) < 3 {
-				return fmt.Errorf("truncated profile");
+				return fmt.errorf("truncated profile");
 			}
 			if data[0] != 3 || data[2] == 0 {
-				return fmt.Errorf("malformed profile");
+				return fmt.errorf("malformed profile");
 			}
 			// data[2] is sampling rate in Hz. Convert to sampling
 			// period in nanoseconds.
@@ -162,18 +153,17 @@ impl profileBuilder {
 		// using the b.m profMap.
 		for len(data) > 0 {
 			if len(data) < 3 || data[0] > u64(len(data)) {
-				return fmt.Errorf("truncated profile");
+				return fmt.errorf("truncated profile");
 			}
 			if data[0] < 3 || tags != nil && len(tags) < 1 {
-				return fmt.Errorf("malformed profile");
+				return fmt.errorf("malformed profile");
 			}
 			if len(tags) < 1 {
-				return fmt.Errorf("mismatched profile records and tags");
+				return fmt.errorf("mismatched profile records and tags");
 			}
 			var count = data[2];
 			var stk = data[3:data[0]];
 			data = data[data[0]:];
-			val tag = tags[0];
 			tags = tags[1:];
 
 			if count == 0 && len(stk) == 1 {
@@ -186,24 +176,24 @@ impl profileBuilder {
 					u64(abi.FuncPCABIInternal(lostProfileEvent) + 1),
 				]);
 			}
-			self.m.lookup(stk, tag).count += i64(count);
+			self.m.lookup(stk).count += i64(count);
 		}
 
 		if len(tags) != 0 {
-			return fmt.Errorf("mismatched profile records and tags");
+			return fmt.errorf("mismatched profile records and tags");
 		}
 		return nil;
 	}
 
 	// build completes and returns the constructed profile.
 	fn build(&self) error {
-		self.end = time.Now();
+		self.end = time.now();
 
-		self.pb.int64Opt(tagProfile_TimeNanos, self.start.UnixNano());
+		self.pb.int64Opt(tagProfile_TimeNanos, self.start.unixNanos());
 		if self.havePeriod { // must be CPU profile
 			self.pbValueType(tagProfile_SampleType, "samples", "count");
 			self.pbValueType(tagProfile_SampleType, "cpu", "nanoseconds");
-			self.pb.int64Opt(tagProfile_DurationNanos, self.end.Sub(self.start).Nanoseconds());
+			self.pb.int64Opt(tagProfile_DurationNanos, self.end.sub(self.start).nanos());
 			self.pbValueType(tagProfile_PeriodType, "cpu", "nanoseconds");
 			self.pb.int64Opt(tagProfile_Period, self.period);
 		}
@@ -215,18 +205,8 @@ impl profileBuilder {
 			values[0] = e.count;
 			values[1] = e.count * self.period;
 
-			var labels: fn();
-			if e.tag != nil {
-				labels = fn() { unsafe {
-					for lbl in (*labelMap)(e.tag).Set.List {
-						self.pbLabel(tagSample_Label, lbl.Key, lbl.Value, 0);
-					}
-				}};
-			}
-
 			locs = self.appendLocsForStack(locs[:0], e.stk);
-
-			self.pbSample(values, locs, labels);
+			self.pbSample(values, locs, nil);
 		}
 
 		for i, m in self.mem {
@@ -238,11 +218,10 @@ impl profileBuilder {
 		// TODO: Anything for tagProfile_KeepFrames?
 
 		self.pb.strings(tagProfile_StringTable, self.strings);
-		val _, err = self.zw.Write(self.pb.data);
-		if err != nil {
-			return err;
-		}
-		return self.zw.Close();
+		// The profile is compressed whole, at level 1 (the fastest: the
+		// level Go wrote it at).
+		val _, err = self.w.Write(List<byte>(compress.gzip(Bytes(self.pb.data), 1)));
+		return err;
 	}
 
 	// appendLocsForStack appends the location IDs for the given stack trace to the given
@@ -298,7 +277,7 @@ impl profileBuilder {
 				// limit, expandFinalInlineFrame above has already
 				// fixed the truncation, ensuring it is long enough.
 				if len(l.pcs) > len(stk) {
-					panic(fmt.Sprintf("stack too short to match cached location; stk = %#x, l.pcs = %#x, original stk = %#x", stk, l.pcs, origStk));
+					panic(fmt.sprintf("stack too short to match cached location; stk = %#x, l.pcs = %#x, original stk = %#x", stk, l.pcs, origStk));
 				}
 				stk = stk[len(l.pcs):];
 				continue;
@@ -413,7 +392,6 @@ impl profileBuilder {
 			self.pb.endMessage(tagProfile_Function, start);
 		}
 
-		self.flush();
 		return id;
 	}
 
@@ -569,11 +547,9 @@ struct locInfo {
 // by calling b.addCPUData, and then the eventual profile
 // can be obtained by calling b.finish.
 fn newProfileBuilder(w: io.Writer) *profileBuilder {
-	val zw, _ = gzip.NewWriterLevel(w, gzip.BestSpeed);
 	val b = &profileBuilder(
 		w:         w,
-		zw:        zw,
-		start:     time.Now(),
+		start:     time.now(),
 		strings:   List<string>([""]),
 		stringMap: Map<string, int>({"": 0}),
 		locs:      Map<uintptr, locInfo>({}),
@@ -720,15 +696,18 @@ fn parseProcSelfMaps(data: List<byte>, addMapping: fn(lo: u64, hi: u64, offset: 
 	for len(data) > 0 {
 		line, data, _ = bytes.Cut(data, newline);
 		val addr = next();
-		val loStr, hiStr, ok = strings.Cut(string(addr), "-");
-		if !ok {
+		var loStr = "";
+		var hiStr = "";
+		if val Some((before, after)) = strings.cut(string(addr), "-") {
+			loStr, hiStr = before, after;
+		} else {
 			continue;
 		}
-		val lo, err = strconv.ParseUint(loStr, 16, 64);
+		val lo, err = strconv.parseUint(loStr, 16, 64).get();
 		if err != nil {
 			continue;
 		}
-		val hi, err = strconv.ParseUint(hiStr, 16, 64);
+		val hi, err = strconv.parseUint(hiStr, 16, 64).get();
 		if err != nil {
 			continue;
 		}
@@ -737,7 +716,7 @@ fn parseProcSelfMaps(data: List<byte>, addMapping: fn(lo: u64, hi: u64, offset: 
 			// Only interested in executable mappings.
 			continue;
 		}
-		val offset, err = strconv.ParseUint(string(next()), 16, 64);
+		val offset, err = strconv.parseUint(string(next()), 16, 64).get();
 		if err != nil {
 			continue;
 		}

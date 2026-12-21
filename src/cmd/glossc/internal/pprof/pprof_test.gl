@@ -1,0 +1,197 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package pprof;
+
+import "golang/bytes";
+import "cmd/glossc/internal/fmt";
+import "cmd/glossc/internal/profile";
+import "golang/runtime";
+import "internal/strings";
+import "testing";
+import "time";
+
+// The text the aligned writer writes is what Go's text/tabwriter wrote
+// (these outputs are its own, for NewWriter(w, 1, 8, 1, '\t', 0)).
+pub fn testTabWriter(t: *testing.T) {
+	val cases = [
+		["", ""],
+		["\n", "\n"],
+		["a\n", "a\n"],
+		["a\tb\n", "a\tb\n"],
+		["a\tb\tc\naa\tbb\tcc\n", "a\tb\tc\naa\tbb\tcc\n"],
+		["x\t\ty\n\t\tz\n", "x\t\ty\n\t\tz\n"],
+		["a\t\n", "a\t\n"],
+		["a\tb", "a\tb"],
+		["a\tb\nc", "a\tb\nc"],
+		["ends with a tab\tb\t", "ends with a tab\tb"],
+		// A heap profile's record: the names make a column.
+		["0: 0 [1: 16] @ 0x1 0x2\n#\t0x100637f0f\truntime.mallocgc+0x7f\t/src/runtime/malloc.gl:1140\n#\t0x1005f6a5b\truntime.newobject+0x2b\t/src/runtime/malloc.gl:2166\n#\t0x10062e667\truntime.ReadTrace.func1+0x27\t/src/runtime/trace.gl:895\n\n# runtime.MemStats\n",
+			"0: 0 [1: 16] @ 0x1 0x2\n#\t0x100637f0f\truntime.mallocgc+0x7f\t\t/src/runtime/malloc.gl:1140\n#\t0x1005f6a5b\truntime.newobject+0x2b\t\t/src/runtime/malloc.gl:2166\n#\t0x10062e667\truntime.ReadTrace.func1+0x27\t/src/runtime/trace.gl:895\n\n# runtime.MemStats\n"],
+		// Widths are in characters, not bytes.
+		["é\tb\tc\n日本語のテキスト\tb\n12345678\tb\tc\td\n1234567\t\n", "é\t\tb\tc\n日本語のテキスト\tb\n12345678\tb\tc\td\n1234567\t\t\n"],
+		// A line without a tab ends the columns; so does a line with
+		// fewer cells, for the columns it lacks.
+		["a\tb\tc\n\naa\tb\nx\naaaaaaaa\tbbbbbbbbbbbbbbbb\tc\na\tb\tc\tlast", "a\tb\tc\n\naa\tb\nx\naaaaaaaa\tbbbbbbbbbbbbbbbb\tc\na\t\tb\t\t\tc\tlast"],
+	];
+	for c in cases {
+		// However the text is cut into writes.
+		for var cut = 0; cut <= len(c[0]); cut++ {
+			var got: bytes.Buffer;
+			val w = newTabWriter(&got);
+			w.write(List<byte>(c[0][:cut]));
+			w.write(List<byte>(c[0][cut:]));
+			if val err = w.flush(); err != nil {
+				t.fatal(fmt.sprintf("flush: %v", err));
+			}
+			if got.String() != c[1] {
+				t.fatal(fmt.sprintf("%q cut at %d:\n got %q\nwant %q", c[0], cut, got.String(), c[1]));
+			}
+		}
+	}
+}
+
+var sink: List<List<byte>>;
+
+// work spends CPU time and allocates, for the profiles to sample.
+fn work(d: time.Duration) {
+	val start = time.now();
+	var x: u64 = 1;
+	for time.since(start) < d {
+		for var i = 0; i < 100_000; i++ {
+			x = x * 6364136223846793005 + 1442695040888963407;
+		}
+		sink = append(sink, make(List<byte>, 64 << 10));
+		if len(sink) > 64 {
+			sink = nil;
+		}
+	}
+	sink = append(sink, make(List<byte>, int(x & 1)));
+}
+
+// parsed reads a profile as the toolchain's reader of them does (it is
+// what reads a profile for -pgo), and checks the names of its sample
+// types.
+fn parsed(t: *testing.T, what: string, data: List<byte>, types: List<string>) *profile.Profile {
+	if len(data) < 2 || data[0] != 0x1f || data[1] != 0x8b {
+		t.fatal(fmt.sprintf("%s profile: not gzip: % x", what, data[:min(len(data), 8)]));
+	}
+	val p, err = profile.Parse(bytes.NewReader(data));
+	if err != nil {
+		t.fatal(fmt.sprintf("%s profile: %v", what, err));
+	}
+	if val err = p.CheckValid(); err != nil {
+		t.fatal(fmt.sprintf("%s profile: %v", what, err));
+	}
+	var got: List<string>;
+	for st in p.SampleType {
+		got = append(got, st.Type + "/" + st.Unit);
+	}
+	if strings.join(got, " ") != strings.join(types, " ") {
+		t.fatal(fmt.sprintf("%s profile: sample types %v, want %v", what, got, types));
+	}
+	return p;
+}
+
+// hasFunction reports whether a sample of p has a frame in a function
+// whose name has the given text in it.
+fn hasFunction(p: *profile.Profile, text: string) bool {
+	for s in p.Sample {
+		for loc in s.Location {
+			for line in loc.Line {
+				if line.Function != nil && strings.contains(line.Function.Name, text) {
+					return true;
+				}
+			}
+		}
+	}
+	return false;
+}
+
+pub fn testCPUProfile(t: *testing.T) {
+	var buf: bytes.Buffer;
+	if val err = StartCPUProfile(&buf); err != nil {
+		t.fatal(fmt.sprintf("StartCPUProfile: %v", err));
+	}
+	if val err = StartCPUProfile(&buf); err == nil || err.error() != "cpu profiling already in use" {
+		t.error(fmt.sprintf("a second StartCPUProfile: %v", err));
+	}
+	work(500 * time.Millisecond);
+	StopCPUProfile();
+	StopCPUProfile(); // (nothing to stop)
+	val p = parsed(t, "cpu", buf.Bytes(), ["samples/count", "cpu/nanoseconds"]);
+	if p.Period != 10_000_000 || p.PeriodType == nil || p.PeriodType.Type != "cpu" {
+		t.error(fmt.sprintf("period %d of %v, want 10ms of cpu", p.Period, p.PeriodType));
+	}
+	if p.DurationNanos < 400_000_000 || p.DurationNanos > 60_000_000_000 {
+		t.error(fmt.sprintf("duration %dns, want about 500ms", p.DurationNanos));
+	}
+	if len(p.Sample) == 0 {
+		t.fatal("no samples in 500ms of work");
+	}
+	if !hasFunction(p, "cmd/glossc/internal/pprof.work") {
+		t.error("no sample in cmd/glossc/internal/pprof.work");
+	}
+	if len(p.Mapping) == 0 {
+		t.error("no mapping");
+	}
+}
+
+pub fn testHeapProfile(t: *testing.T) {
+	val rate = runtime.MemProfileRate;
+	runtime.MemProfileRate = 4096;
+	defer fn() { runtime.MemProfileRate = rate; }();
+	work(50 * time.Millisecond);
+	runtime.GC();
+
+	var buf: bytes.Buffer;
+	if val err = Lookup("heap").WriteTo(&buf, 0); err != nil {
+		t.fatal(fmt.sprintf("heap: %v", err));
+	}
+	val types = ["alloc_objects/count", "alloc_space/bytes", "inuse_objects/count", "inuse_space/bytes"];
+	var p = parsed(t, "heap", buf.Bytes(), types);
+	if !hasFunction(p, "cmd/glossc/internal/pprof.work") {
+		t.error("heap: no allocation in cmd/glossc/internal/pprof.work");
+	}
+	if p.Period != 4096 || p.PeriodType == nil || p.PeriodType.Type != "space" {
+		t.error(fmt.sprintf("heap: period %d of %v, want 4096 of space", p.Period, p.PeriodType));
+	}
+	buf.Reset();
+	if val err = WriteHeapProfile(&buf); err != nil {
+		t.fatal(fmt.sprintf("WriteHeapProfile: %v", err));
+	}
+	parsed(t, "heap", buf.Bytes(), types);
+
+	// The text form.
+	buf.Reset();
+	if val err = Lookup("heap").WriteTo(&buf, 1); err != nil {
+		t.fatal(fmt.sprintf("heap, as text: %v", err));
+	}
+	val text = buf.String();
+	if !strings.hasPrefix(text, "heap profile: ") || !strings.contains(strings.cut(text, "\n").map(c => c.0).unwrap(""), "] @ heap/8192") {
+		t.error(fmt.sprintf("heap, as text: starts %q", text[:min(len(text), 80)]));
+	}
+	for want in ["\n#\t0x", "cmd/glossc/internal/pprof.work+0x", "/pprof_test.gl:", "\n\n# runtime.MemStats\n# Alloc = ", "\n# PauseNs = [", "\n# GCCPUFraction = ", "\n# DebugGC = false\n", "\n# MaxRSS = "] {
+		if !strings.contains(text, want) {
+			t.error(fmt.sprintf("heap, as text: no %q in it", want));
+		}
+	}
+}
+
+pub fn testContentionProfiles(t: *testing.T) {
+	for name in ["block", "mutex"] {
+		val p = Lookup(name);
+		if p == nil || p.Name() != name {
+			t.fatal(fmt.sprintf("Lookup(%q): %v", name, p));
+		}
+		var buf: bytes.Buffer;
+		if val err = p.WriteTo(&buf, 0); err != nil {
+			t.fatal(fmt.sprintf("%s: %v", name, err));
+		}
+		parsed(t, name, buf.Bytes(), ["contentions/count", "delay/nanoseconds"]);
+	}
+	if Lookup("goroutine") != nil {
+		t.error("Lookup finds a goroutine profile");
+	}
+}
