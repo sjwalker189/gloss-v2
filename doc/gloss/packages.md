@@ -189,7 +189,10 @@ tools/
   path from the root. A `*` stands for one directory's name, or part of
   it: `"tools/*"` is each directory of `tools/` that has a `gloss.toml`.
 - **`exclude`** lists directories that are not in the workspace, with
-  everything below them.
+  everything below them. Under a root that is no project itself, what
+  is in them is in no project: a program there builds as one without a
+  `gloss.toml` does (examples, say, or documentation with programs in
+  it).
 - A project below the root that a member uses by `path` is a member
   too, without being listed.
 

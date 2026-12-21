@@ -8,7 +8,8 @@ package build;
 // and the import paths of its imports, choosing its files for the
 // target, and reading their headers.
 //
-// Packages are named by import paths: a package of the tree (src/P) is P,
+// Packages are named by import paths: a package of the tree is P wherever
+// the tree keeps it (src/P, or a project's lib/: importpath's tree.gl),
 // one of a project's lib/ (a directory with a gloss.toml, packages.gl) is
 // the project's name and its directory below lib/, and any other
 // directory D (a project's bin/ and the rest included) is _D. A program imports its own packages by relative path
@@ -25,7 +26,7 @@ struct Package {
 	path: string, // import path
 	dir: string, // absolute directory
 	name: string, // package name
-	tree: bool,   // in the tree's src
+	tree: bool,   // a standard package, in its place in the tree
 	files: List<string>, // its .gl files, by name in dir
 	asmFiles: List<string>, // its .s files
 	testFiles: List<string>, // the _test.gl files in the package
@@ -152,6 +153,7 @@ struct Loader {
 	pkgs: Map<string, *Package>, // by import path
 	glDirs: Map<string, bool>,     // whether a directory has .gl files
 	projectDirs: Map<string, string>, // the directory of a directory's gloss.toml ("" if none), by directory
+	excluded: Map<string, List<string>>, // the directories a root that is no project excludes, by root
 	projects: Map<string, *Project>,  // by directory
 	workspaces: Map<string, *Workspace>, // by root, as loaded and resolved
 	workspaceErrs: Map<string, string>,  // why a workspace can't be had, by root
@@ -181,10 +183,10 @@ impl Loader {
 		if !isStandard(path) || path == "C" || path == "unsafe" || strings.hasPrefix(path, "gloss/") || strings.hasPrefix(path, "cmd/") {
 			return path;
 		}
-		if self.hasGloss(fs.join(self.cfg.src(), path)) {
+		if self.hasGloss(self.cfg.dir(path)) {
 			return path;
 		}
-		if (strings.hasPrefix(parent, "cmd/") || isBasePath(parent)) && self.hasGloss(fs.join(self.cfg.src(), "cmd/glossc/internal/golang", path)) {
+		if (strings.hasPrefix(parent, "cmd/") || isBasePath(parent)) && self.hasGloss(self.cfg.dir("cmd/glossc/internal/golang/" + path)) {
 			return "cmd/glossc/internal/golang/" + path;
 		}
 		return path;
@@ -209,7 +211,7 @@ impl Loader {
 		if !isStandard(path) || path == "C" || path == "unsafe" || strings.hasPrefix(path, "gloss/") {
 			return path;
 		}
-		if self.hasGloss(fs.join(self.cfg.src(), "gloss/std", path)) {
+		if self.hasGloss(self.cfg.dir("gloss/std/" + path)) {
 			return "gloss/std/" + path;
 		}
 		return self.relocated(parent, path);
@@ -224,6 +226,11 @@ impl Loader {
 			pd = d;
 		} else {
 			pd = findProject(dir).unwrap("");
+			if pd != "" && pd != dir && self.excludes(pd, dir) {
+				// A directory that a workspace's root excludes, where
+				// the root is no project: it is in none.
+				pd = "";
+			}
 			self.projectDirs[dir] = pd;
 		}
 		if pd == "" {
@@ -259,7 +266,7 @@ impl Loader {
 				return Some(p);
 			},
 		}
-		if val Some(e) = checkOwner(self.cfg.src(), p.name) {
+		if val Some(e) = checkOwner(self.cfg.root, p.name) {
 			p.err = e;
 			p.resolved = true;
 			return Some(p);
@@ -270,7 +277,7 @@ impl Loader {
 					if q == p {
 						continue;
 					}
-					if val Some(e) = checkOwner(self.cfg.src(), q.name) {
+					if val Some(e) = checkOwner(self.cfg.root, q.name) {
 						p.err = e;
 						break;
 					}
@@ -286,6 +293,30 @@ impl Loader {
 		}
 		p.resolved = true;
 		return Some(p);
+	}
+
+	// excludes reports whether dir is in or below a directory that the
+	// gloss.toml in pd excludes from its workspace, and pd is no project
+	// itself (it has no [package]): what is there is in no project, and
+	// builds as a program without a gloss.toml does.
+	fn excludes(&self, pd: string, dir: string) bool {
+		var ex: List<string>;
+		if val Some(x) = self.excluded.get(pd) {
+			ex = x;
+		} else {
+			// (Nearly every project is no workspace's root.)
+			if strings.contains(fs.readText(fs.join(pd, manifestFile)).unwrap(""), "exclude") {
+				if val Ok(m) = readManifest(pd) {
+					if m.isVirtual {
+						if val Some(info) = m.workspace {
+							ex = info.exclude.unwrap([]).map(x => fs.clean(fs.join(pd, x))).collect();
+						}
+					}
+				}
+			}
+			self.excluded[pd] = ex;
+		}
+		return ex.any(x => isWithin(dir, x));
 	}
 
 	// workspace returns the workspace whose root is the directory root,
@@ -311,7 +342,7 @@ impl Loader {
 		}
 		for q in ws.members {
 			self.projects[q.dir] = q;
-			if val Some(e) = checkOwner(self.cfg.src(), q.name) {
+			if val Some(e) = checkOwner(self.cfg.root, q.name) {
 				err = e;
 			}
 		}
@@ -319,7 +350,7 @@ impl Loader {
 			match resolveAll(ws.members, ws.dir, true, self.fetch) {
 				Ok(res) => {
 					for q in res.projects {
-						if val Some(e) = checkOwner(self.cfg.src(), q.name) {
+						if val Some(e) = checkOwner(self.cfg.root, q.name) {
 							err = e;
 							break;
 						}
@@ -364,7 +395,7 @@ impl Loader {
 	// Some(Err) if it's no package from can import.
 	fn depDir(&self, path: string, from: string) Option<Result<string, string>> {
 		val first = strings.cut(path, "/").map(c => c.0).unwrap(path);
-		if !strings.contains(path, "/") || first == "_" || isBasePath(first) || fs.isDir(fs.join(self.cfg.src(), first)) || self.hasGloss(fs.join(self.cfg.src(), "gloss/std", path)) || fs.isDir(fs.join(self.cfg.src(), "gloss/std", first)) {
+		if !strings.contains(path, "/") || first == "_" || isBasePath(first) || importpath.treeHasTop(self.cfg.root, first) || self.hasGloss(self.cfg.dir("gloss/std/" + path)) || fs.isDir(self.cfg.dir("gloss/std/" + first)) {
 			return None;
 		}
 		val proj = self.project(from);
@@ -397,12 +428,11 @@ impl Loader {
 
 	// pathOf returns the import path of the package in dir.
 	fn pathOf(&self, dir: string) string {
-		val src = self.cfg.src();
-		if dir == src {
-			return "_" + dir;
+		if val Some(p) = importpath.treePath(self.cfg.root, dir) {
+			return p;
 		}
-		if strings.hasPrefix(dir, src + "/") {
-			return dir[len(src) + 1:];
+		if dir == self.cfg.src() {
+			return "_" + dir;
 		}
 		if val Some(p) = self.project(dir) {
 			if p.name != "" {
@@ -430,7 +460,7 @@ impl Loader {
 			return r;
 		}
 		if isStandard(path) {
-			val dir = fs.join(self.cfg.src(), path);
+			val dir = self.cfg.dir(path);
 			if self.hasGloss(dir) {
 				return Ok(dir);
 			}
@@ -496,7 +526,7 @@ impl Loader {
 		if val Some(p) = self.pkgs.get(path) {
 			return p;
 		}
-		val p = &Package(path: path, dir: dir, name: "", tree: strings.hasPrefix(dir, self.cfg.src() + "/"),
+		val p = &Package(path: path, dir: dir, name: "", tree: importpath.treePath(self.cfg.root, dir).isSome(),
 			files: [], asmFiles: [], testFiles: [], xtestFiles: [], imports: [], testImports: [], xtestImports: [],
 			embeds: [], testEmbeds: [], errors: [], cmdline: false, absent: false, missing: []);
 		self.pkgs[path] = p;
@@ -637,7 +667,7 @@ impl Loader {
 			out.push(Import(raw: prelude, path: prelude));
 		}
 		// The base layer's prelude, internal/core, once the tree has it.
-		if withPrelude && isBasePath(p.path) && p.path != basePrelude && !out.any(i => i.path == basePrelude) && self.hasGloss(fs.join(self.cfg.src(), basePrelude)) {
+		if withPrelude && isBasePath(p.path) && p.path != basePrelude && !out.any(i => i.path == basePrelude) && self.hasGloss(self.cfg.dir(basePrelude)) {
 			out.push(Import(raw: basePrelude, path: basePrelude));
 		}
 		return out;
@@ -703,5 +733,5 @@ fn dedupe(xs: List<string>) List<string> {
 }
 
 fn newLoader(cfg: Config, user: List<string>) Loader {
-	return Loader(cfg: cfg, tags: Tags(os: cfg.os, arch: cfg.arch, user: user), pkgs: {}, glDirs: {}, projectDirs: {}, projects: {}, workspaces: {}, workspaceErrs: {}, fetch: Fetch.Never);
+	return Loader(cfg: cfg, tags: Tags(os: cfg.os, arch: cfg.arch, user: user), pkgs: {}, glDirs: {}, projectDirs: {}, excluded: {}, projects: {}, workspaces: {}, workspaceErrs: {}, fetch: Fetch.Never);
 }
