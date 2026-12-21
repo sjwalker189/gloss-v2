@@ -501,7 +501,7 @@ export PATH=$PWD/bin:$PATH
 ```sh
 misc/gloss/selfhost.bash                 # the toolchain builds itself: stage 1 and 2 the same bytes
 gloss run ./misc/gloss/testgloss         # test/gloss/*.gl (run and errorcheck tests)
-cd src && gloss test ./gloss/... ./cmd/glossc/...
+gloss test gloss/... cmd/glossc/...
 cd doc/byexample && gloss run ./gen      # every Gloss by Example program
 ```
 

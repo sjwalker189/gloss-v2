@@ -124,7 +124,7 @@ gloss run .
 
 ```sh
 gloss run ./misc/gloss/testgloss                  # language tests in test/gloss/*.gl (~25s)
-(cd src && gloss test ./gloss/... ./cmd/glossc/...) # unit tests (~10s)
+gloss test gloss/... cmd/glossc/...               # unit tests (~10s)
 (cd doc/byexample && gloss run ./gen)             # builds and runs every Gloss by Example program (~10s)
 misc/gloss/selfhost.bash                          # the toolchain rebuilds itself identically (~75s)
 ```
