@@ -743,8 +743,8 @@ attribute or `{...}` that reads one follows it:
 
 ```gloss
 import std.os;
-import std.ui.gui.*;
 import std.ui;
+import std.ui.gui.*;
 
 fn app() Node {
 	val th = useTheme();

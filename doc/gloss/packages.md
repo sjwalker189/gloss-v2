@@ -19,7 +19,7 @@ hello/
 		hello.gl         the library: package acme/hello
 		hello_test.gl
 	bin/
-		main.gl          the program hello, which imports "acme/hello"
+		main.gl          the program hello, which imports lib/: import hello;
 	.gitignore
 ```
 
