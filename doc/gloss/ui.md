@@ -742,9 +742,9 @@ A window is a function returning a node. Signals hold the state; an
 attribute or `{...}` that reads one follows it:
 
 ```gloss
-import "gloss/ui";
-import "gloss/ui/gui" as *;
-import "os";
+import std.os;
+import std.ui.gui.*;
+import std.ui;
 
 fn app() Node {
 	val th = useTheme();

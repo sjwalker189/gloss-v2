@@ -58,8 +58,9 @@ These changes have no tool and are made by hand:
   `Channel<T>(n)` has `send`, `receive` and `close`, and `sync.select(...)`
   chooses among `ch.onReceive(...)`, `ch.onSend(...)` and `otherwise(...)`.
 - Typestate (methods on instantiations, move types) is gone.
-- `import "p" as name`, `import "p" as { a, b }` and `import "p" as *`
-  replace Go's import forms.
+- `import std.p as name`, `import std.p.{a, b}` and `import std.p.*`
+  replace Go's import forms. String paths (`import "p" as { a, b }`)
+  still compile; `glosstool imports` rewrites them as dotted ones.
 
 ## 3. Declarations (`glosstool valvar`)
 
@@ -75,8 +76,9 @@ These changes have no tool and are made by hand:
 ## 4. Packages and builds (by hand)
 
 - There are no Go modules: delete `gloss.mod` and `gloss.sum`. A program
-  imports its own packages by relative path (`import "./parser"`), and
-  other projects by name through a `gloss.toml` (doc/gloss/packages.md);
+  imports its own packages by their path from its root (`import parser;`),
+  and other projects by owner and name through a `gloss.toml`
+  (doc/gloss/packages.md);
   the `package` clause is optional (`main` when the package has
   `fn main`, otherwise the directory's name).
 - Build constraints are `#build expr` (`#build darwin || linux`), not

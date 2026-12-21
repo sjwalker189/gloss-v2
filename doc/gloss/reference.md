@@ -51,7 +51,7 @@ The last expression of a block may be left without a `;`: it is then
 the block's value ([Blocks as values](#blocks-as-values)).
 
 ```gloss
-import "fmt";
+import std.fmt;
 
 fn main() {
 	val total = 1 +
@@ -71,7 +71,7 @@ fn main() {
 A file whose statements end with line breaks is an error:
 
 ```gloss-error
-import "fmt"
+import std.fmt
 
 fn main() {
 	fmt.println("no semicolons")
@@ -143,7 +143,7 @@ the integer 1. A floating-point literal is an untyped constant that
 becomes `f64` when nothing says otherwise.
 
 ```gloss
-import "fmt";
+import std.fmt;
 
 fn main() {
 	fmt.println(1_000_000, 0xff, 0o17, 0b1010);
@@ -195,7 +195,7 @@ it, and may contain these escapes:
 Any other escape is an error.
 
 ```gloss
-import "fmt";
+import std.fmt;
 
 fn main() {
 	fmt.println("\x41\101\u00e9\U0001F600", len("\000"), "two
@@ -229,7 +229,7 @@ expression's value, as `fmt.println` would print it. `\${` is a literal
 `${`.
 
 ```gloss
-import "fmt";
+import std.fmt;
 
 fn main() {
 	val name = "Ada";
@@ -274,7 +274,7 @@ packages that import it start. `init` is not a name: nothing can
 call it.
 
 ```gloss
-import "fmt";
+import std.fmt;
 
 var ready = note("variables");
 
@@ -300,39 +300,70 @@ main
 
 ### Imports
 
-An import names a package by its path: a standard package by its name
-(`"fmt"`, `"gloss/ui/html"`), a package of the same program by its
-path from the importing file's directory (`"./count"`, `"../util"`),
-and a package of another project by that project's name and its
-directory below that project's `lib/` (`"acme/ui"`, `"acme/ui/forms"`). The importing
-package's project must list that project in the `[dependencies]` of its
-`gloss.toml` ([packages.md](packages.md)).
+An import names a package by a dotted path. A path starts with one of
+three things:
+
+- `std`, the standard library: `std.fmt`, `std.crypto.sha256`, and
+  `std.ui.html`, `std.sys.os` and `std.core` for the packages under
+  `gloss/ui`, `gloss/sys` and `gloss/core`.
+- The owner of a dependency, as in `acme.ui` and `acme.ui.forms`: a
+  package of another project, by that project's name and its directory
+  below that project's `lib/`. The importing package's project must
+  list that project in the `[dependencies]` of its `gloss.toml`
+  ([packages.md](packages.md)).
+- A package of the importing project, by its path from the project's
+  root, the directory of its `gloss.toml`: `import server;`,
+  `import tools.gen;`. The project's own `lib/` is its name without the
+  owner: in a project `acme/app`, `import app;` is `lib/` and
+  `import app.forms;` is `lib/forms`. A program without a `gloss.toml`
+  has as its root the highest directory above the file that still has
+  `.gl` files.
+
 Imports come before a file's other declarations, and bind names in
-that file only.
+that file only. Every form binds the path's last segment (or its `as`
+name), so `html.Div` works after any import of `std.ui.html`.
 
 | Form | Binds |
 |---|---|
-| `import "text";` | `text`, the package's name: its `pub` names are `text.name` |
-| `import "text" as t;` | `t` in its place |
-| `import "math" as { sqrt, Pi };` | the names listed, used without a qualifier |
-| `import "slices" as *;` | every `pub` name of the package, without a qualifier |
-| `import "os" as _;` | nothing: the package is only linked in and set up |
+| `import std.text;` | `text`: its `pub` names are `text.name` |
+| `import std.text as t;` | `t` in its place |
+| `import std.math.{sqrt, Pi};` | `math`, and the names listed without a qualifier |
+| `import std.slices.*;` | `slices`, and every `pub` name of the package without a qualifier |
+| `import std.os as _;` | nothing: the package is only linked in and set up |
+
+`as` only renames a package: `.{ }` and `.*` take no `as`. A path's
+last segment names one package per file, so importing `std.os` and
+`std.sys.os` is an error until one has an `as`; the same package may be
+imported in two forms. When names clash, a local beats a name imported
+by `.{ }`, which beats one imported by `.*` (a local that hides an
+imported package gets a warning), and a name that two `.*` imports
+both export is an error only where it is used.
+
+`gloss fmt` leaves imports as they are; `glosstool imports` writes them
+one a line in three groups, a blank line between them: the standard
+library's, dependencies', then the project's own, each sorted by path,
+a plain import before the `.{ }` and `.*` of the same path.
+
+Earlier Gloss wrote the path as a string, `import "fmt";`,
+`import "gloss/ui/html" as { Div };`, `import "./shapes";`. The compiler
+still reads it, and `glosstool imports` rewrites it.
 
 Packages may not import each other in a cycle.
 
 ```gloss
 // file: main.gl
-import "fmt";
-import "math" as { sqrt };
-import "text" as t;
-import "./shapes";
+import std.fmt;
+import std.math.{sqrt};
+import std.text as t;
+
+import shapes;
 
 fn main() {
 	val s = shapes.Square(side: 3);
 	fmt.println(t.toUpper(shapes.describe(s)), sqrt(s.area()));
 }
 // file: shapes/shapes.gl
-import "fmt";
+import std.fmt;
 
 pub struct Square {
 	pub side: f64,
@@ -366,8 +397,9 @@ its own package, which is how a package keeps a rule about its values.
 
 ```gloss-error
 // file: main.gl
-import "fmt";
-import "./shapes";
+import std.fmt;
+
+import shapes;
 
 fn main() {
 	val h: shapes.Hidden = shapes.make();
@@ -425,8 +457,9 @@ opaque, and nor can a type that isn't `pub`.
 
 ```gloss-error
 // file: main.gl
-import "fmt";
-import "./server";
+import std.fmt;
+
+import server;
 
 fn main() {
 	val s = server.Server(host: "localhost", port: 8080);
@@ -458,8 +491,9 @@ server.Id is opaque: only package server can make one, so the constant 7 can't b
 
 ```gloss
 // file: main.gl
-import "fmt";
-import "./server";
+import std.fmt;
+
+import server;
 
 fn main() {
 	val s = server.new();
@@ -528,7 +562,7 @@ declare a `val` or `var` name again: the new name hides the old one
 from there on, and may have another type.
 
 ```gloss
-import "fmt";
+import std.fmt;
 
 fn main() {
 	val n = "42";
@@ -597,7 +631,7 @@ variable of such a type must be given a value before it is read; the
 compiler follows every path to check.
 
 ```gloss
-import "fmt";
+import std.fmt;
 
 fn main() {
 	var i: int;
@@ -662,7 +696,7 @@ code points, each copying; `string(r)` of a `rune` is that code point
 in UTF-8.
 
 ```gloss
-import "fmt";
+import std.fmt;
 
 fn main() {
 	val s = "héllo";
@@ -700,7 +734,7 @@ Lists are not compared with `==`, but for a list against `nil`;
 `matches(a, b)` compares them element by element.
 
 ```gloss
-import "fmt";
+import std.fmt;
 
 fn main() {
 	var xs = [1, 2, 3];
@@ -734,7 +768,7 @@ its elements), and arrays of comparable elements are compared with
 `==`.
 
 ```gloss
-import "fmt";
+import std.fmt;
 
 fn main() {
 	val a = Array<int, 3>([1, 2, 3]);
@@ -770,7 +804,7 @@ A `for` over a map visits its entries in no particular order, which
 may differ from one run to the next.
 
 ```gloss
-import "fmt";
+import std.fmt;
 
 fn main() {
 	val ages = {"ada": 36, "bob": 41};
@@ -814,7 +848,7 @@ A tuple is taken apart by naming its elements without parentheses:
 ([Functions](#functions)).
 
 ```gloss
-import "fmt";
+import std.fmt;
 
 fn main() {
 	val t = (1, "one", true);
@@ -865,7 +899,7 @@ an anonymous struct type, the same type wherever it is written with
 the same fields.
 
 ```gloss
-import "fmt";
+import std.fmt;
 
 struct Options {
 	name: string,
@@ -923,7 +957,7 @@ An enum may hold itself in a variant other than its first: the
 compiler keeps such a variant behind a pointer it manages.
 
 ```gloss
-import "fmt";
+import std.fmt;
 
 enum Shape {
 	Empty,
@@ -983,7 +1017,7 @@ the test says it is present: in the block of `if p != None`, after
 right of `p != None &&`. Assigning to it ends that.
 
 ```gloss
-import "fmt";
+import std.fmt;
 
 struct Node {
 	value: int,
@@ -1063,7 +1097,7 @@ holds another type; `val x, ok = v.(T)` reports that instead.
 `match typeof(v)` chooses by the type held ([Match](#match)).
 
 ```gloss
-import "fmt";
+import std.fmt;
 
 interface Shape {
 	fn area(self) f64;
@@ -1118,7 +1152,7 @@ A union with `nil` has the zero value `nil`; another has none. Unions
 of comparable types are compared with `==`.
 
 ```gloss
-import "fmt";
+import std.fmt;
 
 type ID = int | string;
 type JSON f64 | string | bool | List<JSON> | Map<string, JSON> | nil;
@@ -1158,7 +1192,7 @@ declares an alias: the same type under another name. Both may take
 type parameters.
 
 ```gloss
-import "fmt";
+import std.fmt;
 
 type Celsius f64;
 type Pair<T any> = (T, T);
@@ -1199,7 +1233,7 @@ A constant converted to a type must fit it.
 neither type may hold a pointer.
 
 ```gloss
-import "fmt";
+import std.fmt;
 
 fn main() {
 	var big = 1e10;
@@ -1255,7 +1289,7 @@ after the package's variables are set, can give such a variable its
 value.
 
 ```gloss
-import "fmt";
+import std.fmt;
 
 var total = base * 2;
 var base = 21;
@@ -1325,7 +1359,7 @@ floating-point one an `f64`, a character a `rune`, a string a
 `string` and a boolean a `bool`.
 
 ```gloss
-import "fmt";
+import std.fmt;
 
 const Big = 1 << 100;
 const Small = Big >> 98;
@@ -1360,8 +1394,8 @@ refers to the same elements, as any copy of a list does; `clone`
 makes a separate one.
 
 ```gloss
-import "errors";
-import "fmt";
+import std.errors;
+import std.fmt;
 
 struct Point {
 	x: int,
@@ -1398,7 +1432,7 @@ true Ok(2) {0 0} 17
 ```
 
 ```gloss-error
-import "errors";
+import std.errors;
 
 const ErrEmpty = errors.new("empty");
 const Primes = [2, 3, 5, 7];
@@ -1458,7 +1492,7 @@ and `return a, b;` returns one. The call is used as a tuple, or its
 results are named apart: `val q, r = divmod(7, 2);`.
 
 ```gloss
-import "fmt";
+import std.fmt;
 
 fn divmod(a: int, b: int) (int, int) {
 	return a / b, a % b;
@@ -1533,7 +1567,7 @@ and those variables live as long as it does. Each time round a loop
 is a new set of the loop's variables.
 
 ```gloss
-import "fmt";
+import std.fmt;
 
 fn counter() fn() int {
 	var n = 0;
@@ -1598,7 +1632,7 @@ how the `fmt` package prints the value.
 the value.
 
 ```gloss
-import "fmt";
+import std.fmt;
 
 struct Rect {
 	width: int,
@@ -1663,7 +1697,7 @@ interface, and the type gets the interface's default methods that it
 does not write itself. The block may hold methods of the interface.
 
 ```gloss
-import "fmt";
+import std.fmt;
 
 interface Shape {
 	fn area(self) f64;
@@ -1732,7 +1766,7 @@ Calling a name that two imported packages both add to a type is an
 error.
 
 ```gloss
-import "fmt";
+import std.fmt;
 
 interface Number { ~int | ~f64; }
 
@@ -1766,7 +1800,7 @@ calls the one member whose parameters the arguments fit, chosen when
 the program is compiled; the members stay ordinary functions.
 
 ```gloss
-import "fmt";
+import std.fmt;
 
 fn showInt(n: int) string { fmt.sprint("int ", n) }
 fn showText(s: string) string { "text " + s }
@@ -1841,7 +1875,7 @@ numbers and strings.
 decide the result.
 
 ```gloss
-import "fmt";
+import std.fmt;
 
 fn main() {
 	var a: i8 = 127;
@@ -1873,7 +1907,7 @@ the way down: lists and maps by their contents, pointers by what they
 point to. It compares types `==` cannot.
 
 ```gloss
-import "fmt";
+import std.fmt;
 
 struct Team {
 	name: string,
@@ -1900,7 +1934,7 @@ being `f(x, a)`, unless `_` places it: `x |> f(a, _)` is `f(a, x)`,
 and `x |> _.m(a)` is `x.m(a)`.
 
 ```gloss
-import "fmt";
+import std.fmt;
 
 fn double(n: int) int { n * 2 }
 fn clamp(lo: int, x: int, hi: int) int { min(max(x, lo), hi) }
@@ -1940,7 +1974,7 @@ A block that ends in a statement, or in an expression with its `;`,
 has no value.
 
 ```gloss
-import "fmt";
+import std.fmt;
 
 fn sign(n: int) int {
 	if n < 0 {
@@ -2010,7 +2044,7 @@ so `a, b = b, a` swaps; one tuple on the right is taken apart.
 are statements, and have no value.
 
 ```gloss
-import "fmt";
+import std.fmt;
 
 fn main() {
 	var a, b = 1, 2;
@@ -2047,7 +2081,7 @@ that block only. It takes no further condition: test one inside the
 block.
 
 ```gloss
-import "fmt";
+import std.fmt;
 
 fn find(xs: List<string>, x: string) ?int {
 	for i, y in xs {
@@ -2122,7 +2156,7 @@ A loop may have a label, `name: for ...`, and `break name` and
 `break` in a `match` arm ends the loop around the match.
 
 ```gloss
-import "fmt";
+import std.fmt;
 
 fn main() {
 	var n = 0;
@@ -2186,7 +2220,7 @@ An iterator also has the prelude's lazy methods (`map`, `filter`,
 iterator of pairs that `for k, v in` takes apart.
 
 ```gloss
-import "fmt";
+import std.fmt;
 
 fn fib() Iterator<int> {
 	var a, b = 1, 1;
@@ -2311,7 +2345,7 @@ it: an arm after one that matches every value, and an arm whose
 pattern an earlier arm without a condition already has.
 
 ```gloss-error
-import "fmt";
+import std.fmt;
 
 fn main() {
 	val n = 2;
@@ -2333,7 +2367,7 @@ have one type, or all go where the context's type is expected; an arm
 that leaves (`return`, `break`, `continue`, `panic`) needs no value.
 
 ```gloss
-import "fmt";
+import std.fmt;
 
 enum Light {
 	Red,
@@ -2397,7 +2431,7 @@ hold, with `_` for the rest. In an arm that names one type, the value
 matched has that type.
 
 ```gloss
-import "fmt";
+import std.fmt;
 
 type Value = int | string | List<string> | nil;
 
@@ -2459,7 +2493,7 @@ panic is for a mistake in the program. A failure the program expects
 is a `Result` ([Errors and missing values](#errors-and-missing-values)).
 
 ```gloss
-import "fmt";
+import std.fmt;
 
 fn attempt(f: fn()) (outcome: string) {
 	defer {
@@ -2518,8 +2552,8 @@ Patterns nest to any depth. An enum's variants are written without
 the enum's name.
 
 ```gloss
-import "errors";
-import "fmt";
+import std.errors;
+import std.fmt;
 
 const ErrEmpty = errors.new("empty");
 const Limit = 3;
@@ -2552,7 +2586,7 @@ holds: use `if val` or `match`. A struct is not taken apart by a
 pattern.
 
 ```gloss
-import "fmt";
+import std.fmt;
 
 enum Event {
 	Key(rune),
@@ -2649,8 +2683,8 @@ methods and with other interfaces. Package `cmp` declares `Ordered`,
 the types with `<`.
 
 ```gloss
-import "cmp";
-import "fmt";
+import std.cmp;
+import std.fmt;
 
 interface Number { ~int | ~f64; }
 
@@ -2738,7 +2772,7 @@ as types up to a `>` that is followed by `(` or `.`; otherwise it is
 less-than.
 
 ```gloss
-import "fmt";
+import std.fmt;
 
 struct Pair<A any, B any> {
 	first: A,
@@ -2822,7 +2856,7 @@ worked out from an array argument's length. An `impl` names the
 type's constant parameters as it does its others, `impl<T, N>`.
 
 ```gloss
-import "fmt";
+import std.fmt;
 
 struct Matrix<R const int, C const int> {
 	rows: Array<Array<f64, C>, R>,
@@ -2934,7 +2968,7 @@ Their methods include `isSome`, `isNone`, `isOk`, `isErr`, `map`,
 `expect(message)`, which gives the value or panics.
 
 ```gloss
-import "fmt";
+import std.fmt;
 
 struct User {
 	name: string,
@@ -3039,8 +3073,8 @@ from two tasks, one of them writing, must be guarded:
 need none.
 
 ```gloss
-import "fmt";
-import "sync";
+import std.fmt;
+import std.sync;
 
 fn main() {
 	val squares = [1, 2, 3].map(n => sync.spawn(() => n * n)).collect();
@@ -3077,7 +3111,7 @@ and the change is undone when the function returns, however it
 returns. A task starts with the context of the task that spawned it.
 
 ```gloss
-import "fmt";
+import std.fmt;
 
 struct Tagged {
 	tag: string,
@@ -3130,8 +3164,8 @@ for any value. An attribute without a value is `true`. `<>...</>`
 groups children without a tag of its own.
 
 ```gloss
-import "fmt";
-import "gloss/ui/html" as *;
+import std.fmt;
+import std.ui.html.*;
 
 fn badge(label: string, children: List<Node>) Node {
 	return <Span class="badge">{label}: {children}</Span>;
@@ -3185,8 +3219,9 @@ package that declares the type is held to neither.
 
 ```gloss-error
 // file: main.gl
-import "fmt";
-import "./events";
+import std.fmt;
+
+import events;
 
 fn main() {
 	val e = events.Event.Opened;
@@ -3221,8 +3256,9 @@ and an editor strikes it out.
 
 ```gloss
 // file: main.gl
-import "fmt";
-import "./old";
+import std.fmt;
+
+import old;
 
 fn main() {
 	fmt.println(old.size("abc"), old.length("abc"));
@@ -3256,8 +3292,8 @@ through it (`*(*T)(p)`), `unsafe.add`, `unsafe.slice`,
 constants and need no block.
 
 ```gloss
-import "fmt";
-import "unsafe";
+import std.fmt;
+import std.unsafe;
 
 fn sum(p: rawptr, n: int) i32 {
 	var total: i32 = 0;
@@ -3290,9 +3326,9 @@ types. `export fn` declares a function C can call by that name, from
 any thread; `c.funcptr(f)` is its address.
 
 ```gloss
-import "c";
-import "fmt";
-import "unsafe";
+import std.c;
+import std.fmt;
+import std.unsafe;
 
 foreign import libc "system:c";
 

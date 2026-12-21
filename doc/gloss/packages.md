@@ -41,7 +41,7 @@ one to use other projects.
 A project's name is `owner/name`, in lower-case letters, digits, `_` and
 `-`. The `name` part names the package in code, so it starts with a
 letter and has no `-`. The owner can't be the first part of a standard
-package's path (`fmt`, `gloss`, `text`, ...), so `import "acme/ui"`
+package's path (`fmt`, `gloss`, `text`, ...) or `std`, so `import acme.ui`
 never means a standard package. Use your organisation's name or your
 own as the owner.
 
@@ -60,9 +60,9 @@ A project keeps its library in `lib/` and its programs in `bin/`:
 - Any other directory, such as `examples/` or `tools/`, holds packages of
   the project that nothing imports by name.
 
-Every package of the project can import `lib/` by name or by relative
-path (`import "acme/ui"` from `bin/main.gl` is the same package as
-`import "../lib"`). A package of `lib/` imports only `lib/`'s packages,
+Every package of the project imports `lib/` by the project's name
+without its owner: in `acme/ui`, `import ui;` from `bin/main.gl` is
+`lib/`, and `import ui.forms;` is `lib/forms`. A package of `lib/` imports only `lib/`'s packages,
 so the library never depends on the programs.
 
 In the project's directory, with no packages named:
@@ -87,14 +87,16 @@ them for the default branch. A `path` is relative to the `gloss.toml`
 that has it. The name on the left must be the `name` in the package's
 own `gloss.toml`. The repository's `gloss.toml` is at its root.
 
-A program imports them by name, with the import syntax it uses for
-everything else:
+A program imports them by owner and name, with the import syntax it
+uses for everything else:
 
 ```gloss
-import "fmt";
-import "acme/ui";
-import "acme/ui/forms";
-import "./server";
+import std.fmt;
+
+import acme.ui;
+import acme.ui.forms;
+
+import server;
 
 fn main() {
 	fmt.println(ui.button("Save"), forms.field("name"));
@@ -102,9 +104,11 @@ fn main() {
 }
 ```
 
-- The files of a project import each other by relative path, as any
-  program's do (`import "./forms"`). They mean the same in the project
-  itself as in a program that uses it.
+- The files of a project import each other by their path from the
+  project's root, the directory of its `gloss.toml` (`import server;`,
+  `import tools.gen;`), and its `lib/` by the project's name
+  (`import ui.forms;`). They mean the same in the project itself as in
+  a program that uses it.
 - A project can import only the packages in its own `[dependencies]`,
   not the ones those packages use. Each package can do the same, and
   never sees the packages of the program that uses it.
@@ -125,7 +129,7 @@ private = ["render", "codec/tables"]
 
 `"render"` is `lib/render`, and the packages below it are private too.
 Any package of `acme/ui` can import `acme/ui/render`, but another
-project's `import "acme/ui/render"` is an error. Each entry must be a
+project's `import acme.ui.render;` is an error. Each entry must be a
 directory of `lib/`.
 
 This takes the place of Go's `internal` directories: in a project,

@@ -47,7 +47,7 @@ mkdir hello && cd hello
 `main.gl`:
 
 ```gloss
-import "fmt";
+import std.fmt;
 
 fn main() {
 	fmt.println("hello, gloss");
@@ -111,10 +111,11 @@ pub fn top(s: string, n: int) List<(string, int)> {
 both of its cases:
 
 ```gloss
-import "fmt";
-import "fs";
-import "os";
-import "./count";
+import std.fmt;
+import std.fs;
+import std.os;
+
+import count;
 
 fn main() {
 	val args = os.args();
@@ -162,7 +163,7 @@ functions whose names start with `test`.
 `count/count_test.gl`:
 
 ```gloss
-import "testing";
+import std.testing;
 
 pub fn testWords(t: *testing.T) {
 	val got = words("Don't panic. DON'T!");
