@@ -60,7 +60,8 @@ These changes have no tool and are made by hand:
 - Typestate (methods on instantiations, move types) is gone.
 - `import std.p as name`, `import std.p.{a, b}` and `import std.p.*`
   replace Go's import forms. String paths (`import "p" as { a, b }`)
-  still compile; `glosstool imports` rewrites them as dotted ones.
+  are deprecated and are removed before 1.0: they compile with a
+  warning, and `glosstool imports -w` rewrites them as dotted ones.
 
 ## 3. Declarations (`glosstool valvar`)
 

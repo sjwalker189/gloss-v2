@@ -345,8 +345,15 @@ library's, dependencies', then the project's own, each sorted by path,
 a plain import before the `.{ }` and `.*` of the same path.
 
 Earlier Gloss wrote the path as a string, `import "fmt";`,
-`import "gloss/ui/html" as { Div };`, `import "./shapes";`. The compiler
-still reads it, and `glosstool imports` rewrites it.
+`import "gloss/ui/html" as { Div };`, `import "./shapes";`. That form is
+deprecated and is removed before 1.0. Until then the compiler still
+reads it and warns once for each import, naming the dotted import to
+write; `glosstool imports -w` rewrites a file's imports, and the
+language server offers the same rewrite as a quick fix. Generated files
+(a `// Code generated ... DO NOT EDIT.` line at the top) and the Gloss
+tree's own sources, which the bootstrap release still compiles, don't
+warn. A path with no dotted form yet, `golang/...` or `runtime`, stays a
+string and doesn't warn.
 
 Packages may not import each other in a cycle.
 
