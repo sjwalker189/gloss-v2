@@ -13,8 +13,11 @@
 #
 #	misc/gloss/runtime.sh [-max ratio] [-each ratio] [-allow "Name=ratio ..."] [-spent ratio] [-runs n] [-time d] bootstrap-dir commit
 #
-# The runs alternate between the two. It prints each benchmark's least
-# time in both and the ratio, and fails when the geometric mean of the
+# Each program is linked three times, with its functions in the usual
+# order and in two shuffled ones, and the runs alternate between the two
+# toolchains. A benchmark's time on a side is the median, over the three
+# orders, of its least time in each. It prints that time in both and the
+# ratio, and fails when the geometric mean of the
 # ratios times -spent (default 1) is more than -max (default 1.05), or
 # one benchmark's ratio is more than -each (default 1.30), or than its
 # own limit in -allow, after five more runs of it.
@@ -64,21 +67,37 @@ for t in glossc glossasm glosslink; do
 done
 
 pkgs="glbench stdbench"
+shuffles="1 2"
+layouts="0 $shuffles"
 for pkg in $pkgs; do
 	(cd "$root/misc/gloss/perf" && GLOSS_ROOT=$root \
-		"$root/bin/gloss" test -c -o "$work/new-$pkg.test" "./$pkg")
+		"$root/bin/gloss" test -c -o "$work/new-0-$pkg.test" "./$pkg")
 	# (The release's gloss may read the earlier names, GLOSSROOT and
 	# GLOSSCACHE: both are set until the anchor is a release that reads
 	# GLOSS_ROOT.)
 	(cd "$root/misc/gloss/perf" && GLOSS_ROOT=$old GLOSS_CACHE=$work/cache GLOSSROOT=$old GLOSSCACHE=$work/cache \
-		"$old/bin/gloss" test -c -o "$work/old-$pkg.test" "./$pkg")
+		"$old/bin/gloss" test -c -o "$work/old-0-$pkg.test" "./$pkg")
+	# The same programs with their functions in two other orders. Where a
+	# function lands moves some benchmarks by a tenth or more on some
+	# processors, the release's code as much as the tree's, so one order
+	# each way compares the luck of two links. Each side's time for a
+	# benchmark is the median of its three orders (zerocost.sh does the
+	# same).
+	for l in $shuffles; do
+		(cd "$root/misc/gloss/perf" && GLOSS_ROOT=$root \
+			"$root/bin/gloss" test -c -ldflags=-randlayout=$l -o "$work/new-$l-$pkg.test" "./$pkg")
+		(cd "$root/misc/gloss/perf" && GLOSS_ROOT=$old GLOSS_CACHE=$work/cache GLOSSROOT=$old GLOSSCACHE=$work/cache \
+			"$old/bin/gloss" test -c -ldflags=-randlayout=$l -o "$work/old-$l-$pkg.test" "./$pkg")
+	done
 done
 
 for i in $(seq "$runs"); do
-	for name in old new; do
-		for pkg in $pkgs; do
-			"$work/$name-$pkg.test" -test.run '^$' -test.bench . -test.benchtime "$benchtime" |
-				awk -v n=$name '/^Benchmark/ { sub(/-[0-9]+$/, "", $1); print n, $1, $3 }' >>"$work/times"
+	for l in $layouts; do
+		for name in old new; do
+			for pkg in $pkgs; do
+				"$work/$name-$l-$pkg.test" -test.run '^$' -test.bench . -test.benchtime "$benchtime" |
+					awk -v n=$name -v l=$l '/^Benchmark/ { sub(/-[0-9]+$/, "", $1); print n, $1, $3, l }' >>"$work/times"
+			done
 		done
 	done
 	echo "run $i done" >&2
@@ -89,14 +108,26 @@ done
 # runner with a few shared processors) has slow runs that are not the
 # tree's doing, and its least time settles. One that is slower stays so.
 slow=$(awk -v each="$each" -v allow="$allow" '
+function side(s, k,   i, j, t, c, v) {
+	c = 0
+	for (i = 1; i <= nl; i++) if ((s, k, ls[i]) in least) v[++c] = least[s, k, ls[i]]
+	if (c == 0) return 0
+	for (i = 1; i <= c; i++) for (j = i + 1; j <= c; j++) if (v[j] < v[i]) { t = v[i]; v[i] = v[j]; v[j] = t }
+	return v[int((c + 1) / 2)]
+}
 BEGIN {
 	na = split(allow, as, " ")
 	for (i = 1; i <= na; i++) { split(as[i], kv, "="); own[kv[1]] = kv[2] + 0 }
 }
-{ if (!(($1, $2) in best) || $3 + 0 < best[$1, $2]) best[$1, $2] = $3 + 0; seen[$2] = 1 }
+{
+	if (!(($1, $2, $4) in least) || $3 + 0 < least[$1, $2, $4]) least[$1, $2, $4] = $3 + 0
+	seen[$2] = 1
+	if (!($4 in lseen)) { lseen[$4] = 1; ls[++nl] = $4 }
+}
 END {
 	for (k in seen) {
-		if (!(("old", k) in best) || !(("new", k) in best)) continue
+		best["old", k] = side("old", k); best["new", k] = side("new", k)
+		if (best["old", k] == 0 || best["new", k] == 0) continue
 		name = k; sub(/^Benchmark/, "", name)
 		lim = (name in own) ? own[name] : each
 		if (best["new", k] / best["old", k] > lim) print k
@@ -105,16 +136,25 @@ END {
 for b in $slow; do
 	echo "again: ${b#Benchmark}" >&2
 	for i in 1 2 3 4 5; do
-		for name in old new; do
-			for pkg in $pkgs; do
-				"$work/$name-$pkg.test" -test.run '^$' -test.bench "^$b\$" -test.benchtime "$benchtime" |
-					awk -v n=$name '/^Benchmark/ { sub(/-[0-9]+$/, "", $1); print n, $1, $3 }' >>"$work/times"
+		for l in $layouts; do
+			for name in old new; do
+				for pkg in $pkgs; do
+					"$work/$name-$l-$pkg.test" -test.run '^$' -test.bench "^$b\$" -test.benchtime "$benchtime" |
+						awk -v n=$name -v l=$l '/^Benchmark/ { sub(/-[0-9]+$/, "", $1); print n, $1, $3, l }' >>"$work/times"
+				done
 			done
 		done
 	done
 done
 
 awk -v max="$max" -v each="$each" -v spent="$spent" -v allow="$allow" '
+function side(s, k,   i, j, t, c, v) {
+	c = 0
+	for (i = 1; i <= nl; i++) if ((s, k, ls[i]) in least) v[++c] = least[s, k, ls[i]]
+	if (c == 0) return 0
+	for (i = 1; i <= c; i++) for (j = i + 1; j <= c; j++) if (v[j] < v[i]) { t = v[i]; v[i] = v[j]; v[j] = t }
+	return v[int((c + 1) / 2)]
+}
 BEGIN {
 	na = split(allow, as, " ")
 	for (i = 1; i <= na; i++) { split(as[i], kv, "="); own[kv[1]] = kv[2] + 0 }
@@ -122,13 +162,15 @@ BEGIN {
 {
 	k = $2
 	if (!(k in seen)) { seen[k] = 1; order[++n] = k }
-	if (!(($1, k) in best) || $3 + 0 < best[$1, k]) best[$1, k] = $3 + 0
+	if (!(($1, k, $4) in least) || $3 + 0 < least[$1, k, $4]) least[$1, k, $4] = $3 + 0
+	if (!($4 in lseen)) { lseen[$4] = 1; ls[++nl] = $4 }
 }
 END {
-	printf "%-34s %12s %12s %7s\n", "benchmark (ns/op)", "tree", "release", "ratio"
+	printf "%-34s %12s %12s %7s\n", "benchmark (ns/op, median of 3 layouts)", "tree", "release", "ratio"
 	for (i = 1; i <= n; i++) {
 		k = order[i]
-		if (!(("old", k) in best) || !(("new", k) in best)) continue
+		best["old", k] = side("old", k); best["new", k] = side("new", k)
+		if (best["old", k] == 0 || best["new", k] == 0) continue
 		r = best["new", k] / best["old", k]
 		sum += log(r); m++
 		flag = ""
@@ -139,7 +181,7 @@ END {
 		printf "%-34s %12.1f %12.1f %7.3f%s\n", name, best["new", k], best["old", k], r, flag
 	}
 	g = exp(sum / m)
-	printf "runtime: geometric mean of %d ratios %.3f, with spent %s: %.3f (max %s; each at most %s)\n", m, g, spent, g * spent, max, each
+	printf "runtime: geometric mean of %d ratios (median of 3 layouts) %.3f, with spent %s: %.3f (max %s; each at most %s)\n", m, g, spent, g * spent, max, each
 	if (g * spent > max || bad > 0) exit 1
 }' "$work/times" || {
 	echo "runtime.sh: programs built from the tree run slower than the anchor allows" >&2

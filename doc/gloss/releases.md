@@ -61,7 +61,9 @@ the tag without `bootstrap-`), `gloss-bootstrap-<os>-<arch>.tar.gz` and
   what earlier pins had already used, so the limits are on the total
   change since the first pin: building the compiler may take 10% more
   CPU time (`compiletime.sh`), and the benchmarks of `misc/gloss/perf`
-  may run 5% slower overall, none of them 30% slower (`runtime.sh`).
+  may run 5% slower overall, none of them 30% slower (`runtime.sh`); each benchmark's time is the
+  median of three orders of the program's functions, since where code
+  lands moves some of them by a tenth or more.
   The anchor file says how to move the pin, and holds, with its
   reason, any benchmark's own limit on a platform (the same machine
   code can run slower at another address);
