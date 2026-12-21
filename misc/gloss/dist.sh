@@ -20,8 +20,8 @@ out=${1:?usage: dist.sh outdir tag}
 tag=${2:?usage: dist.sh outdir tag}
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
-goos=$("$root/bin/gloss" env GLOSSHOSTOS)
-goarch=$("$root/bin/gloss" env GLOSSHOSTARCH)
+goos=$("$root/bin/gloss" env GLOSS_HOST_OS)
+goarch=$("$root/bin/gloss" env GLOSS_HOST_ARCH)
 host=${goos}_$goarch
 if [ ! -x "$root/pkg/tool/$host/glossc" ]; then
 	echo "dist.sh: no toolchain installed for $host (run misc/gloss/install.sh)" >&2

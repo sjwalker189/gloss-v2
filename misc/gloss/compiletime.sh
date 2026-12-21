@@ -37,8 +37,9 @@ if [ $# -ne 1 ]; then
 fi
 boot=$(cd "$1" && pwd)
 root=$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)
-unset GLOSSOS GLOSSARCH GOOS GOARCH GOFLAGS
-host=$("$root/bin/gloss" env GOHOSTOS)_$("$root/bin/gloss" env GOHOSTARCH)
+unset GLOSS_OS GLOSS_ARCH
+unset GLOSSOS GLOSSARCH # (the release's names for them, until the anchor is a release that reads GLOSS_OS)
+host=$("$root/bin/gloss" env GLOSS_HOST_OS)_$("$root/bin/gloss" env GLOSS_HOST_ARCH)
 for d in "$root" "$boot"; do
 	if [ ! -x "$d/bin/gloss" ] || [ ! -x "$d/pkg/tool/$host/glossc" ]; then
 		echo "compiletime.sh: no toolchain in $d (bin/gloss, pkg/tool/$host/glossc)" >&2
@@ -68,7 +69,10 @@ build() {
 	r=$work/$1
 	rm -rf "$work/cache-$1"
 	TIMEFORMAT='%U %S %R'
-	if ! { time (cd "$work" && GLOSSROOT=$r GOROOT=$r GLOSSCACHE=$work/cache-$1 \
+	# (The release's gloss may read the earlier names, GLOSSROOT and
+	# GLOSSCACHE: both are set until the anchor is a release that reads
+	# GLOSS_ROOT.)
+	if ! { time (cd "$work" && GLOSS_ROOT=$r GLOSS_CACHE=$work/cache-$1 GLOSSROOT=$r GLOSSCACHE=$work/cache-$1 \
 		"$r/bin/gloss" build -a -trimpath -o "$work/glossc-$1" cmd/glossc >&2); } 2>"$work/time-$1"; then
 		cat "$work/time-$1" >&2
 		echo "compiletime.sh: the $1 toolchain didn't build cmd/glossc" >&2

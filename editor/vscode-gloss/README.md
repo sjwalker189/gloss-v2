@@ -20,7 +20,7 @@ doc/gloss/first-hour.md), or its path in the `gloss.path` setting.
 ## Settings
 
 - `gloss.path`: the gloss command (default `gloss`).
-- `gloss.root`: `GLOSSROOT` for the language server, if the command isn't
+- `gloss.root`: `GLOSS_ROOT` for the language server, if the command isn't
   in its own tree's `bin`.
 - `gloss.trace.server`: trace the messages to and from the server.
 

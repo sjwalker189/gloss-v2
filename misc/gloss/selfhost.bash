@@ -17,8 +17,8 @@
 #	misc/gloss/selfhost.bash
 set -euo pipefail
 root=$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)
-# (Stage 1's gloss runs outside the tree's bin: GLOSSROOT names the tree.)
-export GLOSSROOT="$root" PATH="$root/bin:$PATH"
+# (Stage 1's gloss runs outside the tree's bin: GLOSS_ROOT names the tree.)
+export GLOSS_ROOT="$root" PATH="$root/bin:$PATH"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/stage1" "$work/stage1cmp" "$work/stage2"

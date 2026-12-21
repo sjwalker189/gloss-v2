@@ -10,7 +10,7 @@ function start() {
   const env = { ...process.env };
   const root = config.get('root');
   if (root) {
-    env.GLOSSROOT = root;
+    env.GLOSS_ROOT = root;
   }
   const run = { command, args: ['lsp'], transport: TransportKind.stdio, options: { env } };
   client = new LanguageClient(

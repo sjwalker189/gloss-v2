@@ -13,7 +13,7 @@
 #	misc/gloss/frontend-test.sh gloss/std/internal/strings
 set -e
 root=$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)
-export GLOSSROOT="$root"
+export GLOSS_ROOT="$root"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 (cd "$root/src/cmd/glossc" && gloss build -o "$work/glossc" .)
@@ -27,4 +27,4 @@ esac
 EOF
 chmod +x "$work/toolexec"
 cd "$root/src"
-GLOSSCACHE="$work/cache" gloss test -toolexec="$work/toolexec" "${@:-gloss/...}"
+GLOSS_CACHE="$work/cache" gloss test -toolexec="$work/toolexec" "${@:-gloss/...}"

@@ -1,10 +1,10 @@
 # Times the compiler on one package, running `gloss tool glossc` directly
 # so only compilation is measured (no build command, no cache).
 #
-#	python3 compiletime.py $GOROOT $GOROOT/bin/gloss pkgdir pkgpath runs
+#	python3 compiletime.py $GLOSS_ROOT $GLOSS_ROOT/bin/gloss pkgdir pkgpath runs
 import os, statistics, subprocess, sys, tempfile, time
 goroot, glossbin, pkgdir, pkgpath, runs = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])
-env = dict(os.environ, GOROOT=goroot)
+env = dict(os.environ, GLOSS_ROOT=goroot)
 files = sorted(os.path.join(pkgdir, f) for f in os.listdir(pkgdir)
                if f.endswith(".gl") and "_test" not in f)
 cfg = subprocess.run([glossbin, "list", "-export", "-deps", "-f",

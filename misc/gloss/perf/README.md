@@ -25,7 +25,7 @@ sorting, maps, formatting, an HTTP request over loopback).
 `compiletime.py` times the compiler alone on a package:
 
 ```sh
-python3 compiletime.py $GOROOT $GOROOT/bin/gloss glbench glbench 20
+python3 compiletime.py $GLOSS_ROOT $GLOSS_ROOT/bin/gloss glbench glbench 20
 ```
 
 Compare runs from before and after a change, interleaved: running all of

@@ -4,7 +4,7 @@
 # license that can be found in the LICENSE file.
 
 # smoke.sh checks a distribution (dist.sh's) works where it's unpacked:
-# its gloss, with no GLOSSROOT set, says its version, builds and runs a
+# its gloss, with no GLOSS_ROOT set, says its version, builds and runs a
 # program, and runs a package's tests.
 #
 #	misc/gloss/smoke.sh gloss-<tag>-<goos>-<goarch>.tar.gz
@@ -13,8 +13,8 @@ tarball=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 tar -C "$work" -xzf "$tarball"
-unset GLOSSROOT GLOSSOS GLOSSARCH
-export GLOSSCACHE="$work/cache" HOME="$work"
+unset GLOSS_ROOT GLOSS_OS GLOSS_ARCH
+export GLOSS_CACHE="$work/cache" HOME="$work"
 gloss=$work/gloss/bin/gloss
 "$gloss" version
 mkdir "$work/hello"

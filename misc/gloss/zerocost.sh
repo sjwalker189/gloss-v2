@@ -35,7 +35,7 @@ while [ $# -gt 0 ]; do
 	esac
 done
 root=$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)
-unset GLOSSOS GLOSSARCH GOOS GOARCH GOFLAGS
+unset GLOSS_OS GLOSS_ARCH
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 known=$root/misc/gloss/perf/zerocost/known
@@ -43,7 +43,7 @@ known=$root/misc/gloss/perf/zerocost/known
 # (-ldflags needs the all= pattern: a test's main package isn't one the
 # command line names.)
 for l in $(seq "$layouts"); do
-	(cd "$root/misc/gloss/perf" && GLOSSROOT=$root GOROOT=$root \
+	(cd "$root/misc/gloss/perf" && GLOSS_ROOT=$root \
 		"$root/bin/gloss" test -c "-ldflags=all=-randlayout=$l" -o "$work/zerocost$l.test" ./zerocost)
 done
 

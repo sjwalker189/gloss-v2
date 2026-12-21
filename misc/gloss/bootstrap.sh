@@ -15,13 +15,13 @@
 set -e
 root=$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)
 dir=${1:?usage: bootstrap.sh dir [goos/goarch]}
-target=${2:-$("$root/bin/gloss" env GLOSSHOSTOS)/$("$root/bin/gloss" env GLOSSHOSTARCH)}
+target=${2:-$("$root/bin/gloss" env GLOSS_HOST_OS)/$("$root/bin/gloss" env GLOSS_HOST_ARCH)}
 goos=${target%/*}
 goarch=${target#*/}
 mkdir -p "$dir/bin" "$dir/pkg/tool/${goos}_$goarch"
 cd "$root/src/cmd"
 for t in glossc glossc/glossasm glossc/glosslink glossc/glosstool; do
-	GLOSSOS=$goos GLOSSARCH=$goarch "$root/bin/gloss" build -o "$dir/pkg/tool/${goos}_$goarch/$(basename "$t")" "./$t"
+	GLOSS_OS=$goos GLOSS_ARCH=$goarch "$root/bin/gloss" build -o "$dir/pkg/tool/${goos}_$goarch/$(basename "$t")" "./$t"
 done
-GLOSSOS=$goos GLOSSARCH=$goarch "$root/bin/gloss" build -o "$dir/bin/gloss" ./glossc/gloss
+GLOSS_OS=$goos GLOSS_ARCH=$goarch "$root/bin/gloss" build -o "$dir/bin/gloss" ./glossc/gloss
 echo "bootstrap.sh: a Gloss toolchain for $target in $dir"

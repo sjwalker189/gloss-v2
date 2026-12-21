@@ -44,8 +44,9 @@ fi
 boot=$(cd "$1" && pwd)
 commit=$2
 root=$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)
-unset GLOSSOS GLOSSARCH GOOS GOARCH GOFLAGS
-host=$("$root/bin/gloss" env GOHOSTOS)_$("$root/bin/gloss" env GOHOSTARCH)
+unset GLOSS_OS GLOSS_ARCH
+unset GLOSSOS GLOSSARCH # (the release's names for them, until the anchor is a release that reads GLOSS_OS)
+host=$("$root/bin/gloss" env GLOSS_HOST_OS)_$("$root/bin/gloss" env GLOSS_HOST_ARCH)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -64,9 +65,12 @@ done
 
 pkgs="glbench stdbench"
 for pkg in $pkgs; do
-	(cd "$root/misc/gloss/perf" && GLOSSROOT=$root GOROOT=$root \
+	(cd "$root/misc/gloss/perf" && GLOSS_ROOT=$root \
 		"$root/bin/gloss" test -c -o "$work/new-$pkg.test" "./$pkg")
-	(cd "$root/misc/gloss/perf" && GLOSSROOT=$old GOROOT=$old GLOSSCACHE=$work/cache \
+	# (The release's gloss may read the earlier names, GLOSSROOT and
+	# GLOSSCACHE: both are set until the anchor is a release that reads
+	# GLOSS_ROOT.)
+	(cd "$root/misc/gloss/perf" && GLOSS_ROOT=$old GLOSS_CACHE=$work/cache GLOSSROOT=$old GLOSSCACHE=$work/cache \
 		"$old/bin/gloss" test -c -o "$work/old-$pkg.test" "./$pkg")
 done
 

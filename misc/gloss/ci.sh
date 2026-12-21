@@ -18,7 +18,7 @@
 set -eo pipefail
 root=$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)
 cd "$root"
-export GOROOT=$root GLOSSROOT=$root PATH=$root/bin:$PATH
+export GLOSS_ROOT=$root PATH=$root/bin:$PATH
 quick=
 if [ "$1" = -quick ]; then
 	quick=1
