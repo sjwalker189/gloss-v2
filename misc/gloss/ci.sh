@@ -50,7 +50,9 @@ fi
 # own are put there; the build below replaces them.)
 bootcross() {
 	local host t target
-	host=$("$GLOSS_BOOTSTRAP/bin/gloss" env GOHOSTOS)_$("$GLOSS_BOOTSTRAP/bin/gloss" env GOHOSTARCH)
+	# (Both spellings of each variable, until a release reads the new.)
+	benv() { local v; v=$("$GLOSS_BOOTSTRAP/bin/gloss" env "$1"); [ -n "$v" ] || v=$("$GLOSS_BOOTSTRAP/bin/gloss" env "$2"); echo "$v"; }
+	host=$(benv GLOSS_HOST_OS GLOSSHOSTOS)_$(benv GLOSS_HOST_ARCH GLOSSHOSTARCH)
 	mkdir -p "pkg/tool/$host"
 	for t in glossc glossasm glosslink; do
 		rm -f "pkg/tool/$host/$t"
@@ -59,7 +61,7 @@ bootcross() {
 	for target in linux_amd64 linux_arm64 darwin_arm64; do
 		[ "$target" = "$host" ] && continue
 		for t in glossc glossc/glossasm glossc/glosslink glossc/glosstool glossc/gloss; do
-			(cd src/cmd && GLOSSOS=${target%_*} GLOSSARCH=${target#*_} GOOS=${target%_*} GOARCH=${target#*_} \
+			(cd src/cmd && GLOSS_OS=${target%_*} GLOSS_ARCH=${target#*_} GLOSSOS=${target%_*} GLOSSARCH=${target#*_} GLOSSROOT=$root \
 				"$GLOSS_BOOTSTRAP/bin/gloss" build -o /dev/null "./$t") || return 1
 		done
 	done
