@@ -1733,7 +1733,8 @@ how the `fmt` package prints the value.
 
 `v.method` without a call is a function value bound to `v`, and
 `Type.method` is the method as a function whose first parameter is
-the value.
+the value. An `&self` method is a function of a pointer, written
+`(*Type).method`: `Type.method` is an error for one.
 
 ```gloss
 import std.fmt;
