@@ -533,7 +533,7 @@ class TasksCmd(gdb.Command):
 	"List all tasks."
 
 	def __init__(self):
-		gdb.Command.__init__(self, "info tasks", gdb.COMMAND_STACK, gdb.COMPLETE_NONE)
+		gdb.Command.__init__(self, "info gloss-tasks", gdb.COMMAND_STACK, gdb.COMPLETE_NONE)
 
 	def invoke(self, _arg, _from_tty):
 		# args = gdb.string_to_argv(arg)
@@ -608,18 +608,18 @@ class TaskCmd(gdb.Command):
 	Switch PC and SP to the ones in the task's G structure,
 	execute an arbitrary gdb command, and restore PC and SP.
 
-	Usage: (gdb) task <goid> <gdbcmd>
+	Usage: (gdb) gloss-task <goid> <gdbcmd>
 
 	You could pass "all" as <goid> to apply <gdbcmd> to all tasks.
 
-	For example: (gdb) task all <gdbcmd>
+	For example: (gdb) gloss-task all <gdbcmd>
 
 	Note that it is ill-defined to modify state in the context of a task.
 	Restrict yourself to inspecting values.
 	"""
 
 	def __init__(self):
-		gdb.Command.__init__(self, "task", gdb.COMMAND_STACK, gdb.COMPLETE_NONE)
+		gdb.Command.__init__(self, "gloss-task", gdb.COMMAND_STACK, gdb.COMPLETE_NONE)
 
 	def invoke(self, arg, _from_tty):
 		goid_str, cmd = arg.split(None, 1)
