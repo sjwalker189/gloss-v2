@@ -4,8 +4,9 @@ The one package that every Gloss package imports without saying so:
 `Option` and `Result`, `List`, `Map` and `Set`, `Iterator`, the methods
 of strings and numbers, `Context`, sorting and comparison.
 
-- `lib/` is the package. Its path is `gloss/core` (`std.core` where it is
-  named), not the project's name; a later change renames it.
+- `lib/` is the package. Its path is `gloss/prelude`, the project's
+  name, and `std.prelude` where an import names it (few do: its names
+  are there without one).
 - There is no `bin/`.
 
 ```sh

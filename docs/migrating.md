@@ -279,3 +279,35 @@ stop-the-world reason `GOMAXPROCS`, the wait reason
 
 Programs seldom need these: `os.system()` and `os.arch()` report the
 target, and `GLOSS_MAXPROCS` sets the number of processors from outside.
+
+## 10. The prelude is `std.prelude` (`glosstool imports -rename`)
+
+The prelude, the package every file imports without saying so, is
+`gloss/prelude`, and `std.prelude` where an import names it. It was
+`gloss/core` and `std.core`. Few programs name it: its names (`Option`,
+`List`, the methods of strings) need no import. One that does, to
+qualify a name a declaration of its own hides, gets a warning with the
+line to write:
+
+```
+main.gl:3:12: warning: std.core is now std.prelude, and the old name goes before 1.0: write import std.prelude as core; (glosstool imports -rename std.core=std.prelude rewrites a file's imports)
+```
+
+```sh
+gloss tool glosstool imports -w -rename std.core=std.prelude .
+```
+
+The old name is read for one release. What changes:
+
+- `import std.core;` still binds `core`, and the rewrite keeps that name
+  with an `as`; a `.{names}` or `.*` import is rewritten as it is.
+- A string import, `import "gloss/core";`, is read as the prelude too,
+  but binds the name the package declares, which is now `prelude`:
+  `core.x` there is an "undefined: core" error. `glosstool imports -w`
+  (which rewrites string imports) writes `import std.prelude;`; change
+  the uses, or add `as core`.
+- The prelude's own functions and types are `gloss/prelude.Name` in a
+  stack trace, a profile and the debug information, and
+  `reflect.Type.pkgPath()` of its types is `gloss/prelude`. `Option` and
+  `Result` are `internal/core.Option` and `internal/core.Result` there,
+  as before.

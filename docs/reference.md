@@ -401,8 +401,8 @@ An import names a package by a dotted path. A path starts with one of
 three things:
 
 - `std`, the standard library: `std.fmt`, `std.crypto.sha256`, and
-  `std.ui.html`, `std.sys.os` and `std.core` for the packages under
-  `gloss/ui`, `gloss/sys` and `gloss/core`.
+  `std.ui.html` and `std.sys.os` for the packages under `gloss/ui` and
+  `gloss/sys`, and `std.prelude` for the prelude, `gloss/prelude`.
 - The owner of a dependency, as in `acme.ui` and `acme.ui.forms`: a
   package of another project, by that project's name and its directory
   below that project's `lib/`. The importing package's project must
@@ -699,7 +699,7 @@ These are in scope in every file.
 
 `clone`, `matches`, `echo` and `todo` are operators
 ([Operators](#operators)). The methods every list, map, string,
-`Option` and `Result` has come from the prelude, package `gloss/core`,
+`Option` and `Result` has come from the prelude, package `gloss/prelude`,
 which every file imports without saying so.
 
 ## Types

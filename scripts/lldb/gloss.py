@@ -13,7 +13,7 @@ Load them in a session with
 
     (lldb) frame variable shape opt pair id name xs
     (main.Shape) shape = Shape.Rect(w: 2, h: 3)
-    (gloss/core.Option[int]) opt = Some(5)
+    (internal/core.Option[int]) opt = Some(5)
     (struct { F0 int ...; F1 string ... }) pair = (1, "a")
     (struct { _tag uint8 ...; V1 int; V2 string }) id = "x"
     (string) name = "gloss"
@@ -83,7 +83,7 @@ def is_map(t, _dict=None):
 # Values.
 
 def _short(name):
-    # "main.Shape" -> "Shape", "gloss/core.Option[int]" -> "Option"
+    # "main.Shape" -> "Shape", "internal/core.Option[int]" -> "Option"
     base = name.split("[")[0]
     return base.split("/")[-1].split(".")[-1]
 

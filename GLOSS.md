@@ -88,7 +88,7 @@ val evens = xs.filter(x => x%2 == 0).map(x => x * x).collect()
 plus(a: 1, b: 2)
 plus(:a, :b)                      // a: a, b: b
 
-// Option, Result and ? (from the prelude, gloss/core)
+// Option, Result and ? (from the prelude, gloss/prelude)
 fn parsePort(s: string) Result<int, error> {
 	val p = text.toInt(s)?        // ? returns the error, or gives the value
 	if p <= 0 {
