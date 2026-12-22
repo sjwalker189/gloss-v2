@@ -16,6 +16,10 @@
 # gates want a machine doing nothing else.
 
 set -eo pipefail
+# Without GLOSS_ROOT, as the runners are: the toolchain finds the tree
+# it was built from, and what only works with the variable set (a
+# shell that has worked in the tree sets it) fails here and not there.
+unset GLOSS_ROOT
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 . "$here/layout.sh"
 cd "$root"
