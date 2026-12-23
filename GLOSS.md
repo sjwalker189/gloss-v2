@@ -9,22 +9,23 @@ in [docs/history/plan.md](docs/history/plan.md).
 
 **Direction.** The compiler's back end, the runtime and the base library
 are Go's, translated to Gloss and still written in Go's style. glossc's
-own front end (`compiler/lib/syntax`, `cst`, `ast`) is to replace the
-translated parser and type checker.
+own front end (`compiler/lib/syntax`, `cst`, `ast`, `check`) has
+replaced the translated parser and type checker.
 
 ## The language
 
 > **The language is defined by [docs/reference.md](docs/reference.md).**
 > This section is an older summary: its examples predate the `;` syntax
-> and some of what it says has changed. It is kept for its notes on how
-> features are implemented, until those move elsewhere.
+> (their fences are marked old, so `scripts/check-docs.sh` does not
+> read them) and some of what it says has changed. It is kept for its
+> notes on how features are implemented, until those move elsewhere.
 
 Gloss is Go, minus some of Go (see [Removed from Go](#removed-from-go)),
 plus the following. Every feature is lowered to ordinary Go before code
 generation, so the optimizer, the garbage collector and the debugger work
 unchanged.
 
-```gloss
+```gloss old
 import std.text.{toUpper}        // import names; std.fmt as format renames; std.math.* imports all
 
 // Declarations: val can't be assigned, var can; declaring a name again shadows it
@@ -168,7 +169,7 @@ fn validate(o: Order) Result<Order, error> { todo "check stock levels" }
 |---|---|
 | Arrow functions | `x => e`, `(a: int, b: int) => { ... }`; parameter types from the expected function type; result types from the body |
 | Type declarations | keyword first: `struct T { ... }`, `enum T { ... }`, `interface T { ... }`, generic as `struct Box<T any> { ... }`; other defined types and aliases keep `type` (`type Celsius float`, `type ID = int \| string`). Local types too (`struct Seg { ... }` in a function), without methods. `type T struct {...}` is an error |
-| Methods | declared in `impl T { ... }` blocks after the type, in any file of its package: `fn m(self)` has the receiver `self`, a copy of the value (immutable, like a parameter); `fn m(&self)` has `self` as a pointer (`*T`), so it can change the value. A function of the block without `self` is static, called by the type's name: `impl User { pub fn new(name: string) Self { ... } }`, `User.new("ann")`; a generic type's are called `Stack.of(x)` (arguments inferred) or `Stack<int>.new()`, and `User.new` is a function value. `Self` is the block's type. `impl<T> Box<T> { ... }` names the type's parameters. A result of type `self` has the receiver's type (`*T` with `&self`), so `fn set(&self, v: int) self { ...; return self }` chains: `x.set(1).set(2)`. An `&self` method with a result can be called on a value that isn't a variable, `new().set(1).set(2)`: it changes a copy, kept through the result; one without a result is an error there, since its change would be lost. `impl I for T { ... }` also declares that T implements the interface I: only T's own package can write it, and T must then implement I, or it is an error at the declaration. An `impl` of any other type declares extension methods: of another package's type (`impl string { pub fn shout(self) string { ... } }`), of one instantiation (`impl Door<Closed> { pub fn open(self) Door<Open> { ... } }`, for typestate), or of the types that fit (`impl<T Number> List<T> { pub fn total(self) T { ... } }`); they have no static functions. `x.m()` calls one when x's type has no field or method `m` of its own (own methods win; an extension method that one hides gets a warning) and the extension's type matches x's. A file sees the extension methods of its package and of the packages it imports, not of the packages those import; two that match are an error at the call. Extension methods are only called (`x.m` without a call is an error), and don't make a type implement interfaces. The older forms are errors: methods in a type's braces with an implicit `self` (`fn m()`, `mut fn m()`), `extend T { ... }` and `extend T: I, J { ... }` (`glosstool impl` rewrites them). Methods with Go's receiver syntax, `fn (r T) m()`, are an error (`glosstool v1` rewrites them) |
+| Methods | declared in `impl T { ... }` blocks after the type, in any file of its package: `fn m(self)` has the receiver `self`, a copy of the value (immutable, like a parameter); `fn m(&self)` has `self` as a pointer (`*T`), so it can change the value. A function of the block without `self` is static, called by the type's name: `impl User { pub fn new(name: string) Self { ... } }`, `User.new("ann")`; a generic type's are called `Stack.of(x)` (arguments inferred) or `Stack<int>.new()`, and `User.new` is a function value. `Self` is the block's type. `impl<T> Box<T> { ... }` names the type's parameters. A result of type `self` has the receiver's type (`*T` with `&self`), so `fn set(&self, v: int) self { ...; return self }` chains: `x.set(1).set(2)`. An `&self` method with a result can be called on a value that isn't a variable, `new().set(1).set(2)`: it changes a copy, kept through the result; one without a result is an error there, since its change would be lost. `impl I for T { ... }` also declares that T implements the interface I: only T's own package can write it, and T must then implement I, or it is an error at the declaration. An `impl` of any other type declares extension methods: of another package's type (`impl string { pub fn shout(self) string { ... } }`), of one instantiation (`impl Door<Closed> { pub fn open(self) Door<Open> { ... } }`, for typestate), or of the types that fit (`impl<T Number> List<T> { pub fn total(self) T { ... } }`); they have no static functions. `x.m()` calls one when x's type has no field or method `m` of its own (own methods win; an extension method that one hides gets a warning) and the extension's type matches x's. A file sees the extension methods of its package and of the packages it imports, not of the packages those import; two that match are an error at the call. Extension methods are only called (`x.m` without a call is an error), and don't make a type implement interfaces. The older forms are errors: methods in a type's braces with an implicit `self` (`fn m()`, `mut fn m()`), `extend T { ... }` and `extend T: I, J { ... }` (`glosstool impl` rewrites them). Methods with Go's receiver syntax, `fn (r T) m()`, are an error |
 | Interfaces | `interface I { fn m(self) int }`: a type implements an interface by having its methods, without declaring it (structurally), as in Go; `fn m(&self)` is a method of `*T`. A method that implements a `pub` method of an interface must be `pub`. A method of a declared interface may have a body, its default: `fn describe(self) string { return self.name() }`, where `self` has the type `Self` of the implementing type and can call the interface's methods. A type that declares it implements the interface, `impl I for T { ... }`, gets each default method it doesn't declare itself (a method of `*T` when T's methods of the interface include an `&self` one); a type that implements it structurally gets none and must have every method. An interface type written in place (`interface { ... }`) has no defaults |
 | Generics | type parameters and arguments are written in angle brackets: `fn keys<K comparable, V any>(m Map<K, V>) List<K>`, `struct Pair<K, V any> { ... }`, `List<List<int>>`. In an expression, `name<` starts type arguments when what follows up to the matching `>` is a list of types and the `>` is followed by a token that can follow an operand (`(`, `.`, `)`, `,`, `{`, `=>`, `|>`, ...), so `List<int>()`, `sync.spawn<int>(f)` and `xs \|> List<string>` are instantiations and `a < b && c > d` is a comparison (like C#'s rule; `f(a < b, c > (d))` reads as a call with type arguments). Square brackets are for indexing and slicing only |
 | Imports | a dotted path: `std.` and a standard package (`import std.fmt`, `import std.ui.html` for gloss/ui/html), a dependency by its owner (`import acme.ui`), or a package of the project by its path from the project's root (`import syntax`; its own `lib/` by its name, `import app.forms`). Every form binds the last segment: `import std.fmt as format` renames it; `import std.text.{toUpper, repeat}` also declares the named members in the file (written as they are declared); `import std.math.*` also declares everything the package exports. A local beats a named import, which beats a `.*` one; two `.*` imports of one name are an error where it is used. The string form, `import "fmt" as { println }`, is deprecated and goes before 1.0: it compiles with a warning, and `glosstool imports -w` rewrites it. Go's `import f "fmt"` and `import . "fmt"` are errors |
@@ -193,7 +194,7 @@ fn validate(o: Order) Result<Order, error> { todo "check stock levels" }
 | Pointers | Go's `*T`, `&x` (of any variable, field or element), `*p` and `&self` methods; `&T(...)` makes a new value (there is no `new`). A pointer is never nil in Gloss code: `nil` is not a pointer, an absent one is `?*T` (`Option<*T>`, stored as the bare pointer with nil for `None`), and a type holding a pointer has no zero value, so `var x: T` needs a value, a constructor must give pointer fields, `make(List<*T>, n)` must be empty (`make(List<*T>, 0, n)`), and a map of pointers is read with `m.get(k)`. The standard library (`gloss/...`), the Go-shaped packages beside the runtime (`reflect`, `strconv`, `syscall`, ...) and the toolchain's translated back end are exempt: ported from Go, they still use nil pointers, so a pointer one returns may be nil, and their types keep Go's zero values. The runtime layer (`runtime`, `internal/runtime/...`, and `internal/abi`, `goarch`, `cpu`, `bytealg`, `stringslite` and `core`) was exempt and since 21 Dec 2026 is not: it follows these rules, and of the packages they check only `runtime` and `gloss/std/sync`, which tasks and channels are made of, may write `go`, `chan`, `<-` and `select`. `&` of a value that isn't a variable boxes a copy (`&f(x)`, `&0`, `&int(0)`). There is no `Ref` |
 | Directives | compiler directives are written `//gloss:name`, such as `//gloss:noinline` and `//gloss:linkname local pkg.name`; the base layer's `//go:name` spelling means the same |
 | Immutable parameters | parameters and `self` can't be assigned or changed in place (`p.x = 1`, `n++`); local variables can. What a parameter points to can change: the value of a `*T`, and the elements of lists and maps, so an `&self` method changes the value through `self`. An `&self` method can be called on a local variable (it takes its address) |
-| Declarations | `val x = v` declares a name that can't be assigned (`x = 1`, `x++` are errors; its fields, elements and `&self` methods can still change it), `var x = v` one that can; `val a, b = f()`, `val x: T = v`, `var x: T`. Each declares all its names: a name already declared in the block is shadowed for the rest of it, possibly with another type (`val srv = connect(srv)`), so there is no "no new variables" error. A `val` whose values are all constant is a constant (`val n = 4; var buf [n]byte`). An unused `val` or `var` is an error. They work in statement headers (`if val x = f(); x > 0`, `for var i = 0; i < n; i++`). Go's `x := v` is an error (`glosstool valvar` rewrites it) |
+| Declarations | `val x = v` declares a name that can't be assigned (`x = 1`, `x++` are errors; its fields, elements and `&self` methods can still change it), `var x = v` one that can; `val a, b = f()`, `val x: T = v`, `var x: T`. Each declares all its names: a name already declared in the block is shadowed for the rest of it, possibly with another type (`val srv = connect(srv)`), so there is no "no new variables" error. A `val` whose values are all constant is a constant (`val n = 4; var buf [n]byte`). An unused `val` or `var` is an error. They work in statement headers (`if val x = f(); x > 0`, `for var i = 0; i < n; i++`). Go's `x := v` is an error |
 | Range loops | `for x in xs` gives the elements of a list, array or string (its runes), and the keys of a map; `for i, x in xs` and `for k, v in m` give both; `for i in n` counts from 0 to n-1, and `for v in ch` receives until the channel is closed. Iterators (`Iterator<T>`, from generators) work the same way. Go's `for k, v := range x` is an error |
 | Patterns in `if` and `for` | `if val pattern = x { ... } else ...`: the block runs if the enum, tuple, union or list value `x` matches the pattern, with its bindings in scope; need not be exhaustive (`if val Some(u) = users.get(id)`, `if val .Rect(w, h) = s`, `if val (a, 0) = t`). `for val pattern = x { ... }` loops while `x` matches |
 | Constants | `const`, at package level, as in Go without `iota`; in a function, a `val` of constant values is a constant (`const` there is an error) |
@@ -242,7 +243,7 @@ layer between Gloss and Go):
 | `move struct`, `Ref[T]` | `match typeof`, pointers |
 | `go`, `chan T`, `<-`, `select`, and Gloss's `spawn`/`chan[T]` | `sync.spawn`, `sync.Channel<T>`, `sync.select` |
 | Type parameters and arguments in `[]`: `fn f[T any]`, `List[int]`, `map[K, V]`, Go's `map[K]V` | `fn f<T any>`, `List<int>`, `Map<K, V>` |
-| Go's names of the sized numeric types: `int32`, `uint8`, `float64` | `i32`, `u8`, `f64` (`glosstool v1 -types` rewrites them) |
+| Go's names of the sized numeric types: `int32`, `uint8`, `float64` | `i32`, `u8`, `f64` |
 | `iota` | enums |
 | `goto`, `switch`, `fallthrough` | labeled `break`/`continue`, `match`, `\|` between patterns |
 | `complex64`, `complex128`, `complex`, `real`, `imag` | (none) |
@@ -275,7 +276,7 @@ cancellation, the clock, randomness and the logger.
 | Go-shaped (kept) | `fmt`, `errors`, `cmp`, `slices`, `iter`, `unicode`, `testing` |
 | Internal to std | `strings`, `strconv`, `reflect` and the codec engine are `internal/strings`, `internal/strconv`, `internal/reflect` and `internal/codec`, for the standard library and the toolchain; importing one from outside the Gloss tree is an error (for strings and strconv it points at `text`) |
 
-```gloss
+```gloss old
 val cfg = config.load<Settings>(file: "app.toml", envPrefix: "APP")?
 val users = json.decode<List<User>>(fs.readText("users.json")?)?
 val counts = fs.lines("access.log").flatMap(l => text.words(l).collect()).countBy(w => w)?
@@ -297,8 +298,7 @@ Go package is importable: the standard library, gloss/sys, gloss/ui and
 the tools are written on `gloss/std`. The translated toolchain kept a copy
 of the Go packages it was written against, in `cmd/glossc/internal/golang`,
 until 2026-12-21; what it used of them is now packages of its own beside
-it (`cmd/glossc/internal/stream`, `osfile`, ...). `glosstool port` translates a Go package to a first draft (in the
-earlier syntax: `glosstool v1` then brings it up to date).
+it (`cmd/glossc/internal/stream`, `osfile`, ...).
 
 ### Tools
 
@@ -309,8 +309,8 @@ earlier syntax: `glosstool v1` then brings it up to date).
   program, and any other is named after its directory (`my-lexer` is
   `my_lexer`); an explicit `package` line still works. The `gloss` command
   shows a program's packages relative to the current directory
-  (`./syntax`). (Run as `go`, the command keeps Go's modules.)
-- `gloss fmt` formats Gloss files (`go tool glosstool fmt` reads standard
+  (`./syntax`).
+- `gloss fmt` formats Gloss files (`gloss tool glosstool fmt` reads standard
   input): it normalizes indentation and white space, keeping all tokens,
   comments and line breaks, and aligns struct fields like gofmt.
 - `gloss lsp` is a language server: diagnostics (parse and type
@@ -335,8 +335,6 @@ earlier syntax: `glosstool v1` then brings it up to date).
   `Ok()` for `Ok(void())`; `%#v` writes Gloss literals (`Point(x: 1, y: 2)`,
   `[1, 2]`, `{"a": 1}`, or a `Debug` value's `debugString()`). `%T` writes type names
   in Gloss syntax: `main.Stack<int>`, `Map<string, int>`, `List<u8>`, `fn(int) bool`.
-- `glosstool port` translates a Go package to Gloss v1, and `glosstool v1`
-  migrates Gloss written before v1.
 - `editor/tree-sitter-gloss` is a tree-sitter grammar (Go's, extended)
   with highlight, local, indent and fold queries.
 - Debugging: lldb, and gdb on Linux (build with
@@ -355,12 +353,6 @@ earlier syntax: `glosstool v1` then brings it up to date).
   sections. Delve is not supported: it treats non-Go units as C. On
   macOS, debugging a running program needs developer mode
   (`sudo DevToolsSecurity -enable`).
-- `go tool glosstool v1 [-ref] [-decls] [-lazy] [-generics] dirs...` migrates code to
-  the v1 language using its types: `Ref` to pointers, `type T struct`
-  and receiver methods to `struct T { ... }` with methods in the braces
-  (moving methods across files and renaming receivers to `self`), and
-  `.collect()` where an eager collection method's result was used as a
-  list, and type parameters and arguments from `[]` to `<>`.
 - `glosstool impl`, `colons`, `semis` and `match` move code written in
   the older forms, which are now errors, to the current ones; run them in
   that order.
@@ -390,26 +382,11 @@ earlier syntax: `glosstool v1` then brings it up to date).
   of the project's own packages (`import ast;` is
   `import compiler.ast;`). A plain import whose last segment changes
   keeps its name with an `as`.
-- `go tool glosstool valvar [-n] packages...` rewrites `:=`, range loops,
-  `if P := v` and local constants to `val`, `var`, `for ... in` and
-  `if val P = v`, using the code's types: a name becomes `var` where it is
-  assigned (or a constant would mean something else: converted, shifted,
-  a divisor), and a `:=` that assigned a result, or a captured or
-  addressed variable, becomes declarations and an assignment, since a
-  `val` would shadow the old variable. It type-checks each package for
-  this system, then for the others its files need. The patterns are
-  packages (`std`, `cmd`, `./...`) or directories of test programs.
-  `glosstool port` runs it on what it writes.
-- `go tool glosstool fix -tour [-w] files...` rewrites the `gleam-syntax`
-  forms to the current syntax (`func`, `N :: v`, `if let`, `(f: v)`,
-  `[k: v]`, `UnwrapOr`); they are compile errors now.
-- `go tool glosstool fix [-w] files...` rewrites the Go-style syntax
-  (`T{...}`, `{...}`, `[]T{...}`, `map[K]V{...}`, `[]T`, `map[K]V`,
-  `V{ f T }` variants, `.V{a, b}` patterns, `const` declarations) to constructors, lists, maps
-  and paren variants. Where a literal has no expected type it writes
-  `List<T>([...])`; comments between a literal's type and its `{` are
-  lost; an elided `{...}` inside an inferred literal becomes a tuple or
-  struct value even if it was a list.
+- The rewrites that brought code from the forms before these (Go-style
+  literals, `:=`, `Ref`, methods with receivers; and the translator of
+  Go packages) did their work on the tree and are no longer in the
+  toolchain: [docs/migrating.md](docs/migrating.md) says what each
+  changed and which bootstrap release still has them.
 - `docs/byexample` is Gloss by Example, a static site of runnable examples
   (`gloss run ./docs/byexample/gen` regenerates it).
 
@@ -428,7 +405,6 @@ earlier syntax: `glosstool v1` then brings it up to date).
 - `?` and match expressions in `for` post statements and `select`
   cases; `?` in arrow functions whose result type is
   inferred.
-- Go packages importing Gloss packages; `go vet` on Gloss packages.
 - `echo` and `todo` are predeclared names, not keywords, so they can be
   shadowed; with a shadowed `echo`, `echo x` is an error and `echo(x)`,
   `echo - x` and `echo[i]` keep their Go meaning. The tree-sitter grammar
@@ -523,15 +499,13 @@ reader, compress, crypto/x509 and time.
 | What | Where |
 |---|---|
 | The toolchain's commands | `compiler` (glossc), `glossasm`, `glosslink`, `glosstool`, `gloss` |
-| Parser (`GlossMode`, new nodes, keyword declarations, `extend`) | `compiler/lib/backend/syntax` |
-| Type checking | `compiler/lib/backend/types2` (`gloss*.gl`) |
-| Lowering to IR, middle and back end | `compiler/lib/backend/{noder,ssa,ssagen,...}` |
+| Parser and syntax trees | `compiler/lib/{syntax,cst,ast}` |
+| Type checking | `compiler/lib/check`, `compiler/lib/types` |
+| Lowering to IR, middle and back end | `compiler/lib/unified`, `compiler/lib/backend/{noder,ssa,ssagen,...}` |
 | Build command (`gloss`) | `compiler/lib/build` |
 | Formatter and language server | `compiler/lib/format`, `compiler/lib/lsp`; `gloss fmt`, `gloss lsp` |
-| glossc's own front end (replacing the translated one) | `compiler/lib/{syntax,cst,ast}` |
 | Prelude (`Option`, `Result`, collections, `Iterator`, `Context`) | `prelude/lib` |
 | Standard library | `std/lib`, and `sys/lib` below it |
 | Base layer: the runtime (Gloss's rules, Go's names) and the Go-shaped packages beside it (Go's rules) | `runtime/lib`, `runtime/lib/internal/runtime`, `runtime/lib/reflect`, `runtime/lib/strconv`, ... |
-| `.gl` file facts shared by the build command and the compiler | `runtime/lib/internal/gloss` |
 | Tree-sitter grammar | `editor/tree-sitter-gloss` |
 | Tests | `compiler/tests`, `{std,sys,ui}/lib/**/*_test.gl`, `compiler/lib/**/*_test.gl` |

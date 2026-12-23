@@ -36,7 +36,7 @@ Geometric mean 0.90 (was 2.34).
 
 ## glbench: the language
 
-The Go side is `tools/perf/gobench` as of 5ca6703f12^ (git history
+The Go side is `tools/perf/gobench` as of 5ca6703f12^ (git history <!-- doccheck: ignore -->
 has it): each workload written the way Go would have it.
 
 | Benchmark | Gloss | Go | Ratio |

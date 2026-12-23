@@ -8,7 +8,7 @@ and builds itself.
 - `bin/` has the programs: `bin/glossc` (the compiler), `bin/glossasm`
   (the assembler), `bin/glosslink` (the linker), `bin/gloss` (the build
   command: `gloss build`, `gloss test`, `gloss new`) and `bin/glosstool`
-  (`gloss fmt`, `gloss lsp`, `gloss doc`, and the rewrites that migrate
+  (`gloss fmt`, `gloss lsp`, `glosstool doc`, `glosstool api`, and the rewrites that migrate
   source).
 - `lib/` has their packages: the front end (`lib/syntax`, `lib/cst`,
   `lib/ast`, `lib/check`, `lib/types`, `lib/unified`, `lib/importer`),

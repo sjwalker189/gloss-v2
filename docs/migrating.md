@@ -20,6 +20,8 @@ Most passes use the types of the code, so the code must type-check with
 that release before a pass runs. Run them in this order, committing in
 between, and read the diffs.
 
+<!-- doccheck: off -->
+
 ## 1. Constructions (`glosstool fix`)
 
 Go-style composite literals became Gleam-style constructor calls.
@@ -74,6 +76,8 @@ These changes have no tool and are made by hand:
 
 `:=` is an error.
 
+<!-- doccheck: on -->
+
 ## 4. Packages and builds (by hand)
 
 - There are no Go modules: delete `gloss.mod` and `gloss.sum`. A program
@@ -92,7 +96,7 @@ These changes have no tool and are made by hand:
   ignored. Its environment is `GLOSS_ROOT`, `GLOSS_OS`, `GLOSS_ARCH` and
   `GLOSS_CACHE` (section 7 has every name).
 - Debug with lldb (or gdb on Linux), not Delve: the debug information
-  no longer says its language is Go. `scripts/dlv` is gone; load
+  no longer says its language is Go. `scripts/dlv` is gone; load <!-- doccheck: ignore -->
   `scripts/lldb/gloss.py` in lldb instead of `gloss.star` in Delve.
 
 ## 5. Go packages

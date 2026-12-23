@@ -6,6 +6,9 @@ who work on it. Nothing here ships to someone who only uses Gloss.
 - `bin/testgloss` runs the language tests of `compiler/tests`.
 - `bin/refcheck` runs every program of the language reference
   (`docs/reference.md`) against the compiler.
+- `bin/doccheck` holds the documents to the tree: the paths, commands
+  and flags they name, and the syntax of their examples
+  (`scripts/check-docs.sh` runs it).
 - `bin/glbench` and `bin/stdbench` are the benchmarks the performance
   gate times (the language's own workloads; the standard library where a
   network program leans on it), and `bin/cmd/glmain` runs the workloads
@@ -21,6 +24,7 @@ who work on it. Nothing here ships to someone who only uses Gloss.
 ```sh
 gloss run ./tools/bin/testgloss      # from the root: the language tests
 gloss run ./tools/bin/refcheck       # the reference's programs
+scripts/check-docs.sh                # the documents, by doccheck
 cd tools
 gloss test ./bin/glbench             # the benchmarks' checksums
 gloss build                          # every program, into this directory

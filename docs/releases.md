@@ -8,7 +8,7 @@ program, `os.build().gloss` returns it, and `gloss version` prints it:
 
 ```
 $ gloss version
-gloss version gloss0.2-devel darwin/arm64 (bootstrap-20261203-0bab2730a8)
+gloss version gloss1.0-devel darwin/arm64 (bootstrap-20261223-9330706190)
 ```
 
 - Between releases the tree says `gloss<major>.<minor>-devel`, naming

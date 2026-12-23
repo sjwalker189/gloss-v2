@@ -18,7 +18,7 @@ meaning before Gloss 2, and there is no plan for a Gloss 2.
   its types, and what each construct means.
 - **`gloss/std`**: every `pub` name in the standard library reference,
   with its type and its documented behaviour.
-- **The prelude**: `Option`, `Result`, `List`, `Map`, `Set`, `Seq`,
+- **The prelude**: `Option`, `Result`, `List`, `Map`, `Set`, `Iterator`,
   `Stream`, `Bytes` and their methods, and the built-in functions.
 - **The `gloss` command**: `build`, `run`, `test`, `fmt`, `install`,
   `list`, `clean`, `env`, `version` and `lsp`, their documented flags,
@@ -86,7 +86,91 @@ A name that has a better replacement is marked
 compiler warns of its uses in other packages, without failing, and
 the language server marks them for an editor to strike out.
 
+## Holding to it
+
+The promise is kept by checks, not by care alone.
+
+**The API.** `api/1.0.txt` records the `pub` API of 1.0: every `pub`
+name of `gloss/std` (its `internal` packages are no other tree's to
+import), every `pub` name of the prelude, the methods of strings and
+numbers among them, with the `Option`, `Result` and `ContextError` it
+re-exports, and the names the compiler predeclares. It has a line for
+each declaration, as written in the source:
+
+```
+fs: fn readText: pub fn readText(path: string) Result<string, Error>
+http: struct Cookie: pub struct Cookie {name, value, path, maxAge, httpOnly, secure}
+http: field Cookie.name: pub name: string
+gloss/prelude: method List.push: pub fn push(&self, xs: ...T)
+```
+
+`glosstool api` writes the listing from the source, for all three
+platforms on whichever machine runs it: a declaration that only some
+have ends `[only linux/amd64, linux/arm64]`. `scripts/check-api.sh`
+compares the tree with what is recorded, and fails when
+
+- a recorded line is **removed**: the name is gone, or is no longer
+  `pub`, or is spelled in another case;
+- a recorded line is **changed**: a parameter, a result, a field's
+  type, a default value, a constant's value. The line of a struct that
+  is not `@open` lists its fields and that of an enum its variants, so
+  one more is a change to it; an `@open` type's line does not, so there
+  it is an addition. An interface's line lists its methods;
+- a line is **added** and not recorded.
+
+An addition is promised from the release that has it, so it is made
+on purpose: `scripts/check-api.sh -record` writes it to
+`api/next.txt`, which is committed with the change that adds the name.
+At a minor release `next.txt` becomes that release's file (`1.1.txt`),
+never to change either, and a new one is begun.
+
+Until `v1.0.0` is tagged, `scripts/check-api.sh -freeze` writes
+`api/1.0.txt` anew from the tree, for a change the release candidates
+still allow; the change to the file shows in review what it took away.
+Once the tag exists the script refuses, and `1.0.txt` is not edited.
+
+Two kinds of change the promise allows still alter a recorded line,
+and are entered by hand in `api/except.txt`, the line as recorded
+under a comment that says why, with the new line recorded by
+`-record`:
+
+- a function that gains a parameter with a default (its callers
+  compile as before);
+- what [the promise does not cover](#what-it-does-not-cover): a bug or
+  a security flaw whose fix cannot keep the declaration.
+
+The listing is of declarations as they are spelled, so it cannot tell
+a change of spelling that changes no meaning (a type written through
+another alias) from one that does: such a change is entered in
+`except.txt` too. And it knows nothing of behaviour: that a function
+goes on doing what its documentation says is for its tests.
+
+**Programs.** There is no corpus of programs kept from an earlier
+release, because the release candidates before 1.0 changed the
+language on purpose ([migrating.md](migrating.md) lists how). The
+programs of 1.0 are the corpus from 1.0 on: each program of the
+language reference is compiled and run on every push
+(`tools/bin/refcheck`), with the language tests of `compiler/tests`,
+and `gloss run ./gen -check` in `docs/byexample` runs every example of
+Gloss by Example. A program or a test taken out, or changed to keep
+compiling, after 1.0 is a change the promise forbids, and is reviewed
+as one.
+
+**The documents.** `scripts/check-docs.sh` fails when a document names
+a path, a command or a flag that the tree does not have, when this
+page names a prelude type or a command that is not there, and when a
+Gloss example outside the reference is not today's syntax.
+
 ## Bootstrapping
 
 Each release builds with the release before it. A release may use
 language features only after a release that has them.
+
+What is checked is this: on every push the tree is built from nothing
+but the newest published release (`scripts/install.sh` fetches it), on
+each platform, as the release workflow builds it too; that build then
+builds the toolchain again, and again, and the last two must be the
+same bytes (`scripts/selfhost.bash`). So the tree at any commit builds with
+the release before it, and a release with its predecessor. It does not
+check that a release builds with one older than that: to come forward
+several releases, build each in turn.

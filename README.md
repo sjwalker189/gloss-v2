@@ -128,7 +128,13 @@ gloss run ./tools/bin/testgloss                  # language tests in compiler/te
 gloss test gloss/... cmd/glossc/...               # unit tests (~10s)
 (cd docs/byexample && gloss run ./gen)             # builds and runs every Gloss by Example program (~10s)
 scripts/selfhost.bash                          # the toolchain rebuilds itself identically (~75s)
+scripts/check-api.sh                           # the pub API is the one recorded in api/ (~1s)
+scripts/check-docs.sh                          # the documents name what the tree has (~2s)
 ```
+
+A change that adds a `pub` name to the standard library or the prelude
+records it with `scripts/check-api.sh -record` (docs/compatibility.md
+says why, and what a removed or changed name means).
 
 Run `selfhost.bash` before pushing any change to the compiler, assembler,
 linker or build command. It checks that the toolchain is a fixed point:
