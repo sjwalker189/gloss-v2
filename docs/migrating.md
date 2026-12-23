@@ -372,3 +372,43 @@ The old name is read for one release. What changes:
   `reflect.Type.pkgPath()` of its types is `gloss/prelude`. `Option` and
   `Result` are `internal/core.Option` and `internal/core.Result` there,
   as before.
+
+## 11. The `gloss` command checks what it is given (by hand)
+
+After 1.0.0-rc.1 the command stopped accepting what it had ignored.
+Scripts and `gloss.toml` files that relied on that need a look:
+
+- **Flags.** A flag a command doesn't have is an error (`gloss build
+  -zzz` built; now it prints the usage). `gloss help <command>` lists
+  each command's flags. Go's test flags that mean nothing here
+  (`-json`, `-cover`, `-coverprofile`, `-covermode`, `-coverpkg`,
+  `-vet`, `-exec`, `-cpu`, `-parallel`, `-shuffle`) are still taken and
+  ignored.
+- **Exit status.** A command line that is wrong (an unknown command,
+  flag or help topic, a flag without its value) exits with 2; a command
+  that fails at what it was asked exits with 1, as before. An unknown
+  command used to exit with 1.
+- **`gloss env -json`** prints one JSON object. It printed
+  `"NAME": "value"` lines, which no JSON reader took.
+- **`gloss clean`** takes `-trim` and `-size` and no other argument (it
+  ignored them), and refuses to remove a `GLOSS_CACHE` directory that
+  holds anything but a build cache. The build cache now trims itself
+  (README.md, section 3; `GLOSS_CACHE_TRIM=off` turns that off).
+- **`gloss install`** makes `$GLOSS_BIN` if it isn't there; it wrote
+  the program to a file of that name. `gloss build -o dir/` and
+  `-o dir/name` make `dir`.
+- **`gloss run`** and **`gloss watch`** with no package, in a project
+  with `bin/main.gl` and other programs below `bin/`, mean `bin/`; they
+  said to name one.
+- **`git =` in `gloss.toml`** is `https://`, `ssh://` or
+  `user@host:path`; in your own project also `http://`, `git://`,
+  `file://` or a directory by its whole path. A directory that isn't a
+  whole path (`git = "../ui"`) was taken from wherever `gloss` ran: use
+  `path = "../ui"`, or the whole path. A package from git can no longer
+  name `http://`, `git://`, `file://` or a directory at all.
+- **`tag =` and `branch =`** have letters, digits and `. - _ / + @`
+  only, and **`rev =`** is hexadecimal (4 to 64 digits): `rev = "HEAD~2"`
+  and `rev = "main"` are errors. Use `branch`, or the commit's name.
+- **Packages from git** are refused if a commit has a symbolic link
+  that leads up (`..`) or to a whole path, two names that differ only
+  by case, or a file named `..` or `.git` (docs/packages.md, Trust).
