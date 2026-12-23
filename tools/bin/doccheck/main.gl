@@ -1,0 +1,566 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Doccheck holds the tree's documents to the tree.
+//
+//	gloss run ./tools/bin/doccheck [--root dir]
+//
+// It reads every Markdown file of the tree (but docs/history, which is
+// of its time, and the generated sites) and reports:
+//
+//   - a path of the tree that is not there: a word that starts with one
+//     of the tree's directories (scripts/install.sh, compiler/lib/check)
+//     or with one the tree had before its layout changed (misc/gloss,
+//     doc/gloss, src/gloss), in code or in prose, and the target of a
+//     link. A path may also be one of the document's own directory. One
+//     with a placeholder (std/lib/<name>, *_test.gl) is checked as far
+//     as the placeholder. The projects' names begin import paths too
+//     (runtime/cgo), so a path into one is read as a path only when it
+//     goes on lib, bin or tests.
+//   - a command the tools do not have: in code, gloss followed by a word
+//     that is not one of gloss help's commands, glosstool followed by one
+//     that its usage does not name, gloss tool by what is not a tool, a
+//     flag straight after a command that its help does not mention, and
+//     Go's own command (go tool, go build), which the tree no longer has.
+//   - a ```gloss block that is not today's syntax, by glosstool syntax
+//     -part: the compiler's parser and its errors for the older forms. A
+//     block is a file, the files its // file: lines name, or statements.
+//     The reference's blocks are left to refcheck, which runs them. A
+//     block fenced ```gloss old is an older form shown on purpose (as
+//     docs/migrating.md shows what to change), and is not read; nor is
+//     ```gloss-part or ```gloss-error.
+//
+// A document names what is gone on purpose where it says that it went.
+// A line with <!-- doccheck: ignore --> on it, or straight after one
+// that has only that, is not checked for paths and commands, nor are
+// the lines from <!-- doccheck: off --> to <!-- doccheck: on -->. It
+// prints file:line: and what is wrong, and exits 1 if anything is.
+package main;
+
+import std.cli;
+import std.fmt;
+import std.fs;
+import std.os;
+import std.process;
+import std.text;
+
+pub struct Args {
+	pub root: string `cli:"long=root" default:"." help:"the tree"`,
+}
+
+// The directories of the tree a path in a document starts with, and
+// those it had before: nothing is under the old ones.
+var top: List<string> = ["scripts", "compiler", "std", "prelude", "sys", "ui", "runtime", "tools", "docs", "editor", "api", ".github"];
+// The projects among them, whose names also begin import paths
+// (runtime/cgo is a package): a path into one goes on with one of parts.
+var projects: List<string> = ["compiler", "std", "prelude", "sys", "ui", "runtime"];
+var parts: List<string> = ["lib", "bin", "tests", "README.md", "gloss.toml"];
+var old: List<string> = ["misc/gloss", "doc/gloss", "src/gloss", "src/cmd", "src/runtime", "src/internal"];
+
+// A Finding is something wrong at a line of a document.
+struct Finding {
+	file: string,
+	line: int,
+	what: string,
+}
+
+// A Block is a ```gloss block of a document.
+struct Block {
+	file: string,
+	line: int, // of its first line of code
+	body: string,
+}
+
+// What the tools have: gloss's commands with the flags the help of each
+// mentions, glosstool's with those of its usage, and the tools.
+struct Tools {
+	gloss: Map<string, string>,
+	glosstool: Map<string, string>,
+	tools: List<string>,
+}
+
+fn main() {
+	val args = match cli.parse<Args>() {
+		Ok(a) => a,
+		Err(e) => e.exit(),
+	};
+	val root = fs.absolute(args.root).unwrap(args.root);
+	val tools = match toolsOf() {
+		Ok(t) => t,
+		Err(e) => {
+			fmt.eprintln("doccheck:", e);
+			os.exit(2);
+			return;
+		},
+	};
+	var findings: List<Finding> = [];
+	var blocks: List<Block> = [];
+	val files = documents(root, "");
+	for rel in files {
+		val src = match fs.readText(fs.join(root, rel)) {
+			Ok(s) => s,
+			Err(e) => {
+				fmt.eprintln("doccheck:", e.error());
+				os.exit(2);
+				return;
+			},
+		};
+		val r = scan(rel, src, tools, p => exists(root, rel, p));
+		findings.push(...r.0);
+		if rel != "docs/reference.md" {
+			blocks.push(...r.1);
+		}
+	}
+	match syntax(blocks) {
+		Ok(fs) => findings.push(...fs),
+		Err(e) => {
+			fmt.eprintln("doccheck:", e);
+			os.exit(2);
+		},
+	}
+	for f in findings {
+		fmt.printf("%s:%d: %s\n", f.file, f.line, f.what);
+	}
+	fmt.printf("doccheck: %d documents, %d gloss blocks, %d wrong\n", len(files), len(blocks), len(findings));
+	if len(findings) > 0 {
+		os.exit(1);
+	}
+}
+
+// documents returns the Markdown files under dir of the tree, as paths
+// from the root, sorted.
+fn documents(root: string, dir: string) List<string> {
+	var out: List<string> = [];
+	var names: List<(string, bool)> = [];
+	for e in fs.list(fs.join(root, dir)).collect().unwrap([]) {
+		names.push((e.name, e.isDir()));
+	}
+	names.sortBy((a, b) => text.compare(a.0, b.0));
+	for n in names {
+		val rel = if dir == "" { n.0 } else { dir + "/" + n.0 };
+		if n.1 {
+			// Not the history, what is generated or built, what tests
+			// read, or what other tools bring.
+			if n.0.startsWith(".") || n.0 == "site" || n.0 == "testdata" || n.0 == "node_modules" || rel == "docs/history" || rel == "pkg" || rel == "bin" {
+				continue;
+			}
+			out.push(...documents(root, rel));
+		} else if n.0.endsWith(".md") {
+			out.push(rel);
+		}
+	}
+	return out;
+}
+
+// exists reports whether the path p, written in the document doc, is in
+// the tree: from its root, or from the document's directory.
+fn exists(root: string, doc: string, p: string) bool {
+	return fs.exists(fs.join(root, p)) || fs.exists(fs.join(root, fs.dir(doc), p));
+}
+
+// scan reads the document src, named file, and returns what is wrong in
+// its paths and commands, and its gloss blocks.
+fn scan(file: string, src: string, tools: Tools, exists: fn(string) bool) (List<Finding>, List<Block>) {
+	var findings: List<Finding> = [];
+	var blocks: List<Block> = [];
+	var fence = "";      // the fence's info inside a block: "sh", "gloss"; "-" for none
+	var inBlock = false;
+	var body: List<string> = [];
+	var start = 0;
+	var n = 0;
+	var skipNext = false;
+	var off = false;
+	for line in src.lines() {
+		n++;
+		val at = n;
+		val bad = (what: string) => {
+			findings.push(Finding(file: file, line: at, what: what));
+		};
+		if line.trim() == "<!-- doccheck: off -->" {
+			off = true;
+		} else if line.trim() == "<!-- doccheck: on -->" {
+			off = false;
+		}
+		val skip = off || skipNext || line.contains("<!-- doccheck: ignore -->");
+		skipNext = line.trim() == "<!-- doccheck: ignore -->";
+		val t = line.trim();
+		if t.startsWith("```") {
+			if !inBlock {
+				inBlock = true;
+				fence = t[3:].trim();
+				body = [];
+				start = n + 1;
+			} else {
+				inBlock = false;
+				if fence == "gloss" {
+					blocks.push(Block(file: file, line: start, body: text.join(body, "\n") + "\n"));
+				}
+			}
+			continue;
+		}
+		if inBlock {
+			body.push(line);
+			// Not code in Gloss, what a program printed, or an example
+			// of another tool's configuration.
+			if skip || !(fence == "" || fence == "sh" || fence == "console" || fence == "text") {
+				continue;
+			}
+			// A shell session, or text: commands and paths as they are.
+			for p in paths(words(line)) {
+				if !exists(pathPrefix(p)) {
+					bad("no " + p + " in the tree");
+				}
+			}
+			for c in commands(words(line), tools) {
+				bad(c);
+			}
+			continue;
+		}
+		if skip {
+			continue;
+		}
+		// Prose: paths anywhere in it, commands in its code.
+		for p in paths(words(line)) {
+			if !exists(pathPrefix(p)) {
+				bad("no " + p + " in the tree");
+			}
+		}
+		for l in links(withoutSpans(line)) {
+			// (One that is a path of the tree is already reported.)
+			if !exists(l) && len(paths([l])) == 0 {
+				bad("the link to " + l + " leads nowhere");
+			}
+		}
+		for span in spans(line) {
+			for c in commands(words(span), tools) {
+				bad(c);
+			}
+		}
+	}
+	return (findings, blocks);
+}
+
+// words splits a line at white space and at what surrounds a word in
+// prose and in code.
+fn words(line: string) List<string> {
+	var out: List<string> = [];
+	var cur = "";
+	for i in len(line) {
+		val c = line[i];
+		if c == ' ' || c == '\t' || c == '`' || c == '"' || c == '\'' || c == '(' || c == ')' || c == ',' || c == ';' || c == '[' || c == ']' || c == '=' || c == '|' || c == '&' {
+			if cur != "" {
+				out.push(cur);
+				cur = "";
+			}
+			continue;
+		}
+		cur += line[i:i + 1];
+	}
+	if cur != "" {
+		out.push(cur);
+	}
+	return out;
+}
+
+// spans returns the text of each `code span` of a line of prose.
+fn spans(line: string) List<string> {
+	var out: List<string> = [];
+	val parts = line.split("`").collect();
+	for i, p in parts {
+		if i % 2 == 1 && i < len(parts) - 1 {
+			out.push(p);
+		}
+	}
+	return out;
+}
+
+// withoutSpans is a line of prose without its `code spans`.
+fn withoutSpans(line: string) string {
+	var out = "";
+	for i, p in line.split("`").collect() {
+		if i % 2 == 0 {
+			out += p;
+		}
+	}
+	return out;
+}
+
+// links returns the targets of a line's [text](target) links that are
+// files of the tree: not URLs, and without #fragment.
+fn links(line: string) List<string> {
+	var out: List<string> = [];
+	var rest = line;
+	for {
+		val i = match rest.indexOf("](") {
+			Some(i) => i,
+			None => break,
+		};
+		rest = rest[i + 2:];
+		val j = match rest.indexOf(")") {
+			Some(j) => j,
+			None => break,
+		};
+		var target = rest[:j];
+		rest = rest[j:];
+		if val Some(h) = target.indexOf("#") {
+			target = target[:h];
+		}
+		if target == "" || target.contains("://") || target.startsWith("mailto:") || target.contains(" ") {
+			continue;
+		}
+		out.push(target);
+	}
+	return out;
+}
+
+// paths returns the words that are paths of the tree, or of the tree as
+// it was laid out before.
+fn paths(ws: List<string>) List<string> {
+	var out: List<string> = [];
+	for word in ws {
+		// A sentence's full stop, a file:line, a trailing slash.
+		var w = word.trimEndChars(".:!?");
+		if val Some(c) = w.indexOf(":") {
+			w = w[:c];
+		}
+		if val Some(c) = w.indexOf("#") {
+			w = w[:c]; // a link's fragment
+		}
+		w = w.trimPrefix("./");
+		if !w.contains("/") || w.contains("://") || w.startsWith("/") {
+			continue;
+		}
+		val segs = w.split("/").collect();
+		if old.any(o => w == o || w.startsWith(o + "/")) {
+			out.push(w);
+		} else if top.contains(segs[0]) && (!projects.contains(segs[0]) || parts.contains(segs[1])) {
+			out.push(w);
+		}
+	}
+	return out;
+}
+
+// pathPrefix is the path as far as it names something: up to the
+// directory before a placeholder (<name>, *, $x, {a,b}, ...).
+fn pathPrefix(p: string) string {
+	var cut = len(p);
+	for mark in ["<", "*", "$", "{", "...", "…", "%"] {
+		if val Some(i) = p.indexOf(mark) {
+			if i < cut {
+				cut = i;
+			}
+		}
+	}
+	if cut == len(p) {
+		return p.trimEndChars("/");
+	}
+	return match p[:cut].lastIndexOf("/") {
+		Some(i) => p[:i],
+		None => "",
+	};
+}
+
+// commands returns what is wrong with the commands in the words of a
+// piece of code: gloss and glosstool with a command they do not have,
+// or with a flag it does not have straight after it.
+fn commands(ws: List<string>, tools: Tools) List<string> {
+	var out: List<string> = [];
+	for i, w in ws {
+		if i + 1 >= len(ws) {
+			break;
+		}
+		val next = ws[i + 1];
+		if !isCommandWord(next) {
+			continue;
+		}
+		if w == "go" && (next == "tool" || next == "build" || next == "run" || next == "test" || next == "install" || next == "vet") {
+			out.push("there is no go command: go " + next);
+		} else if w == "gloss" {
+			if i > 0 && ws[i - 1] == "version" {
+				continue; // what gloss version prints: gloss version gloss1.0 ...
+			}
+			match tools.gloss.get(next) {
+				None => out.push("gloss has no command " + next),
+				Some(flags) => {
+					if next == "tool" && i + 2 < len(ws) && isCommandWord(ws[i + 2]) && !tools.tools.contains(ws[i + 2]) {
+						out.push("gloss tool has no " + ws[i + 2]);
+					}
+					out.push(...badFlags("gloss " + next, flags, ws[i + 2:]));
+				},
+			}
+		} else if w == "glosstool" {
+			match tools.glosstool.get(next) {
+				None => out.push("glosstool has no command " + next),
+				Some(flags) => out.push(...badFlags("glosstool " + next, flags, ws[i + 2:])),
+			}
+		}
+	}
+	return out;
+}
+
+// isCommandWord reports whether w could be a command: lower-case
+// letters, and digits after the first.
+fn isCommandWord(w: string) bool {
+	if w == "" {
+		return false;
+	}
+	for i in len(w) {
+		val digit = i > 0 && w[i] >= '0' && w[i] <= '9';
+		if (w[i] < 'a' || w[i] > 'z') && !digit {
+			return false;
+		}
+	}
+	return true;
+}
+
+// badFlags returns the flags at the start of rest that the text flags,
+// a command's help, does not mention.
+fn badFlags(cmd: string, flags: string, rest: List<string>) List<string> {
+	var out: List<string> = [];
+	for w in rest {
+		if !w.startsWith("-") || w == "-" || w == "--" {
+			break;
+		}
+		val name = w.trimEndChars(".:");
+		if len(name) > 1 && name[1] >= '0' && name[1] <= '9' {
+			break; // a number
+		}
+		if !words(flags).any(f => f == name || f.startsWith(name + "=")) {
+			out.push(cmd + " has no flag " + name);
+		}
+	}
+	return out;
+}
+
+// toolsOf asks the tools on the PATH what they have.
+fn toolsOf() Result<Tools, string> {
+	var t = Tools(gloss: {}, glosstool: {}, tools: []);
+	val help = output(process.command("gloss", "help"))?;
+	var inTable = false;
+	for line in help.lines() {
+		if line.contains("The commands are:") {
+			inTable = true;
+			continue;
+		}
+		if !inTable {
+			continue;
+		}
+		val ws = words(line);
+		if len(ws) == 0 {
+			if len(t.gloss) > 0 {
+				break;
+			}
+			continue;
+		}
+		t.gloss[ws[0]] = "";
+	}
+	if len(t.gloss) == 0 {
+		return Err("gloss help lists no commands");
+	}
+	// The flags of each are those its help mentions; build's are run's,
+	// test's and install's too.
+	val build = output(process.command("gloss", "help", "build"))?;
+	for name in t.gloss.keys().collect() {
+		var flags = output(process.command("gloss", "help", name))?;
+		if flags.contains("build flags") {
+			flags += build;
+		}
+		t.gloss[name] = flags;
+	}
+	t.gloss["help"] = "";
+	val listed = output(process.command("gloss", "tool"))?;
+	for line in listed.lines() {
+		if line.trim() != "" {
+			t.tools.push(line.trim());
+		}
+	}
+	// glosstool's usage has a line for each command, with its flags.
+	val usage = output(process.command("gloss", "tool", "glosstool"))?;
+	for line in usage.lines() {
+		val ws = words(line);
+		for i, w in ws {
+			if w == "glosstool" && i + 1 < len(ws) {
+				t.glosstool[ws[i + 1]] = line;
+				break;
+			}
+		}
+	}
+	if len(t.glosstool) == 0 {
+		return Err("glosstool's usage names no commands");
+	}
+	return Ok(t);
+}
+
+// output runs c and returns what it wrote, to either stream, whatever
+// its status (a usage message comes with status 2).
+fn output(c: process.Command) Result<string, string> {
+	return match c.mergeOutput().allowFailure().run() {
+		Ok(out) => Ok(out.stdout),
+		Err(e) => Err(e.error()),
+	};
+}
+
+// syntax returns the syntax errors of the blocks, by glosstool syntax
+// -part, each at its line of its document.
+fn syntax(blocks: List<Block>) Result<List<Finding>, string> {
+	if len(blocks) == 0 {
+		return Ok([]);
+	}
+	val dir = fs.tempDir("doccheck").mapErr(e => e.error())?;
+	defer fs.remove(dir, true);
+	// Each file written, with the block it is of and the line of the
+	// document its first line is.
+	var names: List<string> = [];
+	val from = Map<string, (Block, int)>({});
+	for i, b in blocks {
+		for f in filesOf(b.body) {
+			val name = fmt.sprintf("block%03d_%s", i, text.replace(f.0, "/", "_"));
+			fs.write(fs.join(dir, name), f.2).mapErr(e => e.error())?;
+			names.push(name);
+			from[name] = (b, b.line + f.1);
+		}
+	}
+	val out = output(process.command("gloss", "tool", "glosstool", "syntax", "-part").args(names...).dir(dir))?;
+	var findings: List<Finding> = [];
+	for line in out.lines() {
+		// name:line:col: message
+		val parts = line.split(":", 4).collect();
+		if len(parts) < 4 || from.get(parts[0]).isNone() {
+			if line.trim() != "" {
+				return Err("glosstool syntax: " + line);
+			}
+			continue;
+		}
+		val b, first = from[parts[0]];
+		val n = int.parse(parts[1]).unwrap(1);
+		findings.push(Finding(file: b.file, line: first + n - 1, what: "not today's Gloss:" + parts[3]));
+	}
+	return Ok(findings);
+}
+
+// filesOf splits a block at its // file: lines, into (name, the line of
+// the block it starts at from 0, text); a block without them is one
+// file.
+fn filesOf(body: string) List<(string, int, string)> {
+	var out: List<(string, int, string)> = [];
+	var name = "main.gl";
+	var start = 0;
+	var lines: List<string> = [];
+	var n = 0;
+	for line in body.lines() {
+		if line.startsWith("// file: ") {
+			if len(lines) > 0 {
+				out.push((name, start, text.join(lines, "\n") + "\n"));
+			}
+			name = line.trimPrefix("// file: ").trim();
+			lines = [];
+			start = n + 1;
+		} else {
+			lines.push(line);
+		}
+		n++;
+	}
+	out.push((name, start, text.join(lines, "\n") + "\n"));
+	return out;
+}
