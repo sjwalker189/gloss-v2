@@ -59,21 +59,12 @@ if ! git -C "$root" cat-file -e "$commit^{commit}" 2>/dev/null; then
 fi
 old=$work/old
 mkdir -p "$old/bin" "$old/pkg/tool/$host"
-# (Its packages are in src, or, in a release whose tree is a workspace of
-# projects, in each project's lib.)
-if git -C "$root" cat-file -e "$commit:std/lib" 2>/dev/null; then
-	git -C "$root" archive "$commit" std prelude sys ui runtime | tar -x -C "$old"
-else
-	git -C "$root" archive "$commit" src | tar -x -C "$old"
-fi
-# The release builds the benchmarks where they are, or, in a tree of
-# projects, a copy of them: they are in the project tools there, whose
-# gloss.toml an earlier release does not read.
-oldbenches=$benches
-if [ "$layout" = projects ]; then
-	oldbenches=$work/benches
-	mkdir "$oldbenches"
-fi
+# (Its packages are in each project's lib.)
+git -C "$root" archive "$commit" std prelude sys ui runtime | tar -x -C "$old"
+# The release builds a copy of the benchmarks, outside this tree's
+# workspace (they are in its project tools).
+oldbenches=$work/benches
+mkdir "$oldbenches"
 ln -s "$root/pkg/include" "$old/pkg/include"
 cp "$boot/bin/gloss" "$old/bin/gloss"
 for t in glossc glossasm glosslink; do
@@ -84,9 +75,7 @@ pkgs="glbench stdbench"
 shuffles="1 2"
 layouts="0 $shuffles"
 for pkg in $pkgs; do
-	if [ "$layout" = projects ]; then
-		cp -R "$benches/$pkg" "$oldbenches/$pkg"
-	fi
+	cp -R "$benches/$pkg" "$oldbenches/$pkg"
 	(cd "$benches" && GLOSS_ROOT=$root \
 		"$root/bin/gloss" test -c -o "$work/new-0-$pkg.test" "./$pkg")
 	(cd "$oldbenches" && GLOSS_ROOT=$old GLOSS_CACHE=$work/cache \

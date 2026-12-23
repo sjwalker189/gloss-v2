@@ -27,11 +27,6 @@ glossc) exec "$work/glossc" "\$@" ;;
 esac
 EOF
 chmod +x "$work/toolexec"
-# (Packages are named by their import paths, or, in a tree that has it,
-# by their directories in src.)
-if [ "$layout" = src ]; then
-	cd "$root/src"
-else
-	cd "$root"
-fi
+# (Packages are named by their import paths.)
+cd "$root"
 GLOSS_CACHE="$work/cache" gloss test -toolexec="$work/toolexec" "${@:-gloss/...}"

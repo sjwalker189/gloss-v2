@@ -1,5 +1,5 @@
 // The GPU shaders of the Vulkan renderer (vulkan_linux.gl): GLSL 450,
-// compiled to SPIR-V by misc/gloss/ui/linux/shaders.sh (shaders/*.spv).
+// compiled to SPIR-V by ui/tests/linux/shaders.sh (shaders/*.spv).
 // They mirror metal_darwin.gl's MSL function by function, and so
 // shade.gl: change all three together. Each entry is a variant of this
 // file (-D VMAIN, FMAIN, FCOMPOSITE, FBACKDROP, FBLUR; SPECIAL for the
