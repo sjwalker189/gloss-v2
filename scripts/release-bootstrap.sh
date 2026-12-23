@@ -61,7 +61,9 @@ for p in $platforms; do
 	COPYFILE_DISABLE=1 tar --no-xattrs -C "$work" -czf "$work/$name.tar.gz" "$name"
 done
 (cd "$work" && shasum -a 256 ./*.tar.gz | sed 's| \./| |' >SHA256SUMS)
-gh release create "$tag" -R "$repo" --target "$commit" \
+# (--latest: the newest release is the one fetch-bootstrap.sh takes,
+# as the workflow's are.)
+gh release create "$tag" -R "$repo" --target "$commit" --latest \
 	--title "Bootstrap toolchain $tag" \
 	--notes "Gloss toolchains cross-built from $commit, for scripts/install.sh on a machine with no Gloss (scripts/fetch-bootstrap.sh)." \
 	"$work"/*.tar.gz "$work/SHA256SUMS"

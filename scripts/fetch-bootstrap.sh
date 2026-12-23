@@ -12,11 +12,55 @@
 #
 # install.sh runs it itself when it has no toolchain to build with.
 #
-# It takes the newest release (bootstrap-* or v*), or $GLOSS_BOOTSTRAP_TAG, from
-# $GLOSS_BOOTSTRAP_REPO (default sjwalker189/gloss-v2), and caches it in
+# It takes the newest release (bootstrap-* or v*) that is no draft and
+# no pre-release, or $GLOSS_BOOTSTRAP_TAG, from $GLOSS_BOOTSTRAP_REPO
+# (default sjwalker189/gloss-v2), and caches it in
 # ${XDG_CACHE_HOME:-~/.cache}/gloss/<tag>.
+#
+# A release candidate (v1.0.0-rc.2) is published as a pre-release
+# (.github/workflows/release.yml), so it is never the newest here, by
+# either way of asking: GitHub's "latest" release leaves pre-releases
+# out, and so does pick_tag below. Name one with GLOSS_BOOTSTRAP_TAG to
+# build with it.
+#
+#	scripts/fetch-bootstrap.sh -pick releases.json
+#
+# prints the tag it would take from a saved answer of GitHub's
+# releases API, and fetches nothing (scripts/check-fetch-bootstrap.sh).
 set -e
 repo=${GLOSS_BOOTSTRAP_REPO:-sjwalker189/gloss-v2}
+
+# pick_tag prints the newest release to bootstrap from in the file $1,
+# an answer of GitHub's releases API (as GitHub prints it: a field to a
+# line): the bootstrap-* or v* release published last that is neither a
+# draft nor a pre-release. (The list's order is not always by date. A
+# field is only read at the start of its line: a release's notes are one
+# line, whatever they quote.)
+pick_tag() {
+	awk '
+	function val(line,   s) {
+		s = line
+		sub(/^[^:]*:[[:space:]]*"/, "", s)
+		sub(/",?[[:space:]]*$/, "", s)
+		return s
+	}
+	/^[[:space:]]*"tag_name":/ { tag = val($0); skip = 0; pub = "" }
+	/^[[:space:]]*"(draft|prerelease)":[[:space:]]*true/ { skip = 1 }
+	/^[[:space:]]*"published_at":[[:space:]]*"/ {
+		pub = val($0)
+		if (!skip && (tag ~ /^bootstrap-/ || tag ~ /^v/) && pub > best_pub) {
+			best_pub = pub
+			best_tag = tag
+		}
+	}
+	END { if (best_tag != "") print best_tag }
+	' "$1"
+}
+
+if [ "$1" = -pick ]; then
+	pick_tag "${2:?usage: fetch-bootstrap.sh -pick releases.json}"
+	exit
+fi
 
 case $(uname -s) in
 Darwin) goos=darwin ;;
@@ -69,28 +113,11 @@ latest_tag() {
 		;;
 	esac
 
-	# Fallback: query the releases API and pick the newest bootstrap-* or v*
-	# release by published_at (the API list order is not always chronological).
+	# Otherwise ask the releases API (which allows an address few
+	# questions an hour, so it is not asked first).
 	api=$(mktemp)
 	if download "https://api.github.com/repos/$repo/releases?per_page=100" "$api"; then
-		awk '
-		function val(line,   s) {
-			s = line
-			sub(/^[^:]*:[[:space:]]*"/, "", s)
-			sub(/",?[[:space:]]*$/, "", s)
-			return s
-		}
-		/"tag_name":/ { tag = val($0); draft = 0; pub = "" }
-		/"draft":[[:space:]]*true/ { draft = 1 }
-		/"published_at":/ {
-			pub = val($0)
-			if (!draft && (tag ~ /^bootstrap-/ || tag ~ /^v/) && pub > best_pub) {
-				best_pub = pub
-				best_tag = tag
-			}
-		}
-		END { if (best_tag != "") print best_tag }
-		' "$api"
+		pick_tag "$api"
 	fi
 	rm -f "$api"
 }
