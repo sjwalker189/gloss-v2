@@ -1,0 +1,539 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package runtimetest;
+
+import std.fmt;
+import std.runtime;
+import std.runtime.sync as rsync;
+import std.sync;
+import std.test;
+import std.testing;
+import std.time;
+
+// The locks below std.sync (std.runtime.sync: Mutex, RWMutex, Cond,
+// Once, WaitGroup, Pool, Map), which the library and the toolchain are
+// built on, and std.sync's own under contention and cancellation.
+
+pub fn testMutex(t: *testing.T) {
+	for procs in procCounts() {
+		withProcs(procs, () => {
+			var mu: rsync.Mutex;
+			var count = 0;
+			var inside = 0;
+			var overlapped = false;
+			val tasks = rangeOf(0, 16).map(_ => sync.spawn(() => {
+				for i in 2000 {
+					mu.Lock();
+					inside++;
+					if inside != 1 {
+						overlapped = true;
+					}
+					count++;
+					if i % 64 == 0 {
+						runtime.Yield(); // a holder that is switched out
+					}
+					inside--;
+					mu.Unlock();
+				}
+			})).collect();
+			for task in tasks {
+				task.wait();
+			}
+			test.eq(t, (count, overlapped), (16 * 2000, false));
+		});
+	}
+	var mu: rsync.Mutex;
+	test.isTrue(t, mu.TryLock() && !mu.TryLock(), "TryLock takes a free lock and not a held one");
+	mu.Unlock();
+	test.isTrue(t, mu.TryLock());
+	mu.Unlock();
+}
+
+pub fn testMutexHandsOver(t: *testing.T) {
+	// A task that takes the lock again the moment it has released it
+	// does not keep one that waits out for ever: a waiter that has
+	// waited a millisecond is handed the lock.
+	var mu: rsync.Mutex;
+	val stop = sync.atomicInt();
+	val greedy = sync.spawn(() => {
+		for stop.load() == 0 {
+			mu.Lock();
+			var n = 0;
+			for i in 2000 {
+				n += i;
+			}
+			mu.Unlock();
+		}
+	});
+	within(t, "100 turns with the lock beside a task that never lets go of it for long", () => {
+		for i in 100 {
+			mu.Lock();
+			mu.Unlock();
+		}
+	});
+	stop.store(1);
+	greedy.wait();
+}
+
+pub fn testRWMutex(t: *testing.T) {
+	for procs in procCounts() {
+		withProcs(procs, () => {
+			var mu: rsync.RWMutex;
+			val readers = sync.atomicInt();
+			val writers = sync.atomicInt();
+			val broken = sync.atomicInt();
+			val together = sync.atomicInt();
+			var value = 0;
+			val reading = rangeOf(0, 12).map(_ => sync.spawn(() => {
+				for i in 1000 {
+					mu.RLock();
+					val n = readers.add(1);
+					if writers.load() != 0 {
+						broken.add(1);
+					}
+					if n > 1 {
+						together.add(1);
+					}
+					val seen = value;
+					if i % 50 == 0 {
+						runtime.Yield();
+					}
+					if value != seen {
+						broken.add(1);
+					}
+					readers.add(-1);
+					mu.RUnlock();
+				}
+			})).collect();
+			val writing = rangeOf(0, 4).map(_ => sync.spawn(() => {
+				for i in 500 {
+					mu.Lock();
+					if writers.add(1) != 1 || readers.load() != 0 {
+						broken.add(1);
+					}
+					value++;
+					writers.add(-1);
+					mu.Unlock();
+				}
+			})).collect();
+			for task in reading.concat(writing) {
+				task.wait();
+			}
+			test.eq(t, (value, broken.load()), (4 * 500, i64(0)));
+		});
+	}
+	// Readers read together; a writer waits for them, and those that
+	// come after it wait for the writer.
+	var mu: rsync.RWMutex;
+	mu.RLock();
+	mu.RLock();
+	test.isTrue(t, !mu.TryLock() && mu.TryRLock(), "a read lock keeps writers out and lets readers in");
+	mu.RUnlock();
+	val writer = sync.spawn(() => {
+		mu.Lock();
+		mu.Unlock();
+	});
+	eventually(t, "the writer waits, which keeps new readers out", () => !mu.TryRLock() || releaseRead(&mu));
+	test.isTrue(t, !writer.done());
+	mu.RUnlock();
+	mu.RUnlock();
+	writer.wait();
+	test.isTrue(t, mu.TryLock());
+	mu.Unlock();
+}
+
+// releaseRead gives back the read lock a TryRLock got, and is false.
+fn releaseRead(mu: *rsync.RWMutex) bool {
+	mu.RUnlock();
+	return false;
+}
+
+pub fn testCond(t: *testing.T) {
+	var mu: rsync.Mutex;
+	val cond = rsync.NewCond(&mu);
+	var ready = 0;
+	var woken = 0;
+	val waiters = rangeOf(0, 20).map(_ => sync.spawn(() => {
+		mu.Lock();
+		ready++;
+		for woken == 0 {
+			cond.Wait();
+		}
+		woken--;
+		mu.Unlock();
+	})).collect();
+	val waiting = () => {
+		mu.Lock();
+		val n = ready;
+		mu.Unlock();
+		return n;
+	};
+	eventually(t, "20 tasks wait on the condition", () => waiting() == 20);
+	// Signal wakes one: five signals, five through.
+	for i in 5 {
+		mu.Lock();
+		woken++;
+		mu.Unlock();
+		cond.Signal();
+	}
+	eventually(t, "five signals wake five", () => len(waiters.filter(w => w.done()).collect()) == 5);
+	_ = time.sleep(time.Millisecond);
+	test.eq(t, len(waiters.filter(w => w.done()).collect()), 5);
+	// Broadcast wakes the rest.
+	mu.Lock();
+	woken += 15;
+	mu.Unlock();
+	cond.Broadcast();
+	for w in waiters {
+		w.wait();
+	}
+	test.eq(t, woken, 0);
+}
+
+pub fn testOnce(t: *testing.T) {
+	for procs in procCounts() {
+		withProcs(procs, () => {
+			for round in 200 {
+				var once: rsync.Once;
+				val calls = sync.atomicInt();
+				val early = sync.atomicInt();
+				val tasks = rangeOf(0, 8).map(_ => sync.spawn(() => {
+					once.Do(() => {
+						runtime.Yield();
+						calls.add(1);
+					});
+					// Do returns to nobody before the call has ended.
+					if calls.load() != 1 {
+						early.add(1);
+					}
+				})).collect();
+				for task in tasks {
+					task.wait();
+				}
+				test.eq(t, (calls.load(), early.load()), (i64(1), i64(0)));
+			}
+		});
+	}
+	// A call that panics has still been made.
+	var once: rsync.Once;
+	test.eq(t, fmt.sprint(test.panics(t, () => { once.Do(() => { panic("in once"); }); })), "in once");
+	var again = false;
+	once.Do(() => { again = true; });
+	test.isTrue(t, !again);
+	// std.sync's Lazy, under the same contention.
+	val made = sync.atomicInt();
+	val lazy = sync.lazy(() => {
+		runtime.Yield();
+		return fmt.sprint("made ", made.add(1));
+	});
+	val got = rangeOf(0, 32).map(_ => sync.spawn(() => lazy.get())).collect();
+	for g in got {
+		test.eq(t, g.wait(), "made 1");
+	}
+}
+
+pub fn testWaitGroup(t: *testing.T) {
+	for procs in procCounts() {
+		withProcs(procs, () => {
+			for round in 100 {
+				var wg: rsync.WaitGroup;
+				val done = sync.atomicInt();
+				wg.Add(50);
+				for i in 50 {
+					sync.spawn(() => {
+						if i % 7 == 0 {
+							runtime.Yield();
+						}
+						done.add(1);
+						wg.Done();
+					});
+				}
+				// Several tasks wait: all are woken, none early.
+				val waiters = rangeOf(0, 4).map(_ => sync.spawn(() => {
+					wg.Wait();
+					return done.load();
+				})).collect();
+				wg.Wait();
+				test.eq(t, done.load(), i64(50));
+				for w in waiters {
+					test.eq(t, w.wait(), i64(50));
+				}
+			}
+		});
+	}
+	var wg: rsync.WaitGroup;
+	wg.Add(1);
+	wg.Done();
+	test.eq(t, fmt.sprint(test.panics(t, () => { wg.Done(); })), "sync: negative WaitGroup counter");
+}
+
+pub fn testPool(t: *testing.T) {
+	// A pool gives back what was put, or makes anew; what is in it may
+	// be dropped by a collection, and what it gives is never a value
+	// that was freed.
+	var pool: rsync.Pool;
+	val made = sync.atomicInt();
+	pool.New = () => {
+		made.add(1);
+		return any(leaf(-1));
+	};
+	val stop = sync.atomicInt();
+	val collector = sync.spawn(() => {
+		for stop.load() == 0 {
+			runtime.GC();
+		}
+	});
+	val bad = sync.atomicInt();
+	val tasks = rangeOf(0, 8).map(w => sync.spawn(() => {
+		for i in 5000 {
+			val v = pool.Get();
+			val l, ok = v.(*Leaf);
+			// As it was made, or as the last task to have it left it.
+			if !ok || l.name != fmt.sprint("leaf-", l.n) {
+				bad.add(1);
+				continue;
+			}
+			val n = w * 10_000 + i;
+			l.n = n;
+			l.name = fmt.sprint("leaf-", n);
+			pool.Put(l);
+		}
+	})).collect();
+	for task in tasks {
+		task.wait();
+	}
+	stop.store(1);
+	collector.wait();
+	test.eq(t, bad.load(), i64(0));
+	test.isTrue(t, made.load() >= 1 && made.load() <= 8 * 5000);
+}
+
+pub fn testSyncMap(t: *testing.T) {
+	for procs in procCounts() {
+		withProcs(procs, () => {
+			var m: rsync.Map;
+			val bad = sync.atomicInt();
+			// Each task has keys of its own, which it stores, loads,
+			// swaps and deletes, and all share one that they count
+			// with compare-and-swap.
+			m.Store("shared", 0);
+			val tasks = rangeOf(0, 8).map(w => sync.spawn(() => {
+				for i in 1000 {
+					val key = fmt.sprint(w, "/", i % 100);
+					m.Store(key, i);
+					val v, ok = m.Load(key);
+					val n, isInt = v.(int);
+					if !ok || !isInt || n != i {
+						bad.add(1);
+					}
+					if i % 3 == 0 {
+						val old, loaded = m.LoadAndDelete(key);
+						val was, _ = old.(int);
+						if !loaded || was != i {
+							bad.add(1);
+						}
+						val _, still = m.Load(key);
+						if still {
+							bad.add(1);
+						}
+					}
+					for {
+						val cur, _ = m.Load("shared");
+						val c, _ = cur.(int);
+						if m.CompareAndSwap("shared", c, c + 1) {
+							break;
+						}
+					}
+				}
+			})).collect();
+			for task in tasks {
+				task.wait();
+			}
+			val shared, _ = m.Load("shared");
+			test.eq(t, fmt.sprint(shared), "8000");
+			test.eq(t, bad.load(), i64(0));
+			var keys = 0;
+			m.Range((k, v) => {
+				keys++;
+				return true;
+			});
+			// Of each task's 100 keys, those last stored by an i that
+			// is no multiple of 3 are left: i in 900..999, 66 of them.
+			test.eq(t, keys, 1 + 8 * 66);
+		});
+	}
+}
+
+pub fn testGuardedAndAtomic(t: *testing.T) {
+	for procs in procCounts() {
+		withProcs(procs, () => {
+			val g = sync.guard<Map<string, int>>({});
+			val counter = sync.atomicInt();
+			val text = sync.atomic("");
+			val tasks = rangeOf(0, 16).map(w => sync.spawn(() => {
+				for i in 1000 {
+					g.change(m => { (*m)[fmt.sprint("k", i % 10)] = m.get(fmt.sprint("k", i % 10)).unwrap(0) + 1; });
+					counter.update(n => n + 2);
+					text.update(s => if len(s) < 8 { s + "x" } else { "" });
+				}
+			})).collect();
+			for task in tasks {
+				task.wait();
+			}
+			test.eq(t, g.read(m => {
+				var sum = 0;
+				for _, n in m {
+					sum += n;
+				}
+				return sum;
+			}), 16_000);
+			test.eq(t, counter.load(), i64(32_000));
+			test.eq(t, len(text.load()), 16_000 % 9);
+		});
+	}
+}
+
+pub fn testLimit(t: *testing.T) {
+	val limit = sync.limit(3);
+	val running = sync.atomicInt();
+	val peak = sync.atomicInt();
+	val tasks = rangeOf(0, 200).map(i => sync.spawn(() => limit.run(() => {
+		val n = running.add(1);
+		peak.update(p => max(p, n));
+		runtime.Yield();
+		running.add(-1);
+		return i;
+	}))).collect();
+	for i, task in tasks {
+		test.eqOk(t, task.wait(), i);
+	}
+	test.isTrue(t, peak.load() <= 3, fmt.sprint(peak.load(), " ran at once under a limit of 3"));
+}
+
+pub fn testCancellation(t: *testing.T) {
+	// withCancel: the function's own cancel wakes its sleep, and what
+	// it spawned in a scope sees it.
+	val r = sync.withCancel(cancel => {
+		sync.spawn(() => {
+			_ = time.sleep(time.Millisecond);
+			cancel();
+		});
+		test.isTrue(t, !sync.isCancelled() && sync.checkCancelled().isOk());
+		val slept = time.sleep(time.Hour);
+		return (slept.isErr(), sync.isCancelled(), sync.checkCancelled());
+	});
+	test.eq(t, r, (true, true, Err(Cancelled(byDeadline: false))));
+	// It is over with the call.
+	test.isTrue(t, !sync.isCancelled());
+
+	// withDeadline: at an instant, the sooner of two when nested.
+	val start = time.now();
+	val d = sync.withDeadline(start.add(time.Hour), () => sync.withDeadline(start.add(5 * time.Millisecond), () => sync.withDeadline(start.add(time.Hour), () => {
+		val slept = time.sleep(time.Hour);
+		return [slept == Err(Cancelled(byDeadline: true)), sync.checkCancelled() == Err(Cancelled(byDeadline: true))];
+	})));
+	test.eq(t, d, [true, true]);
+	test.isTrue(t, time.since(start) >= 5 * time.Millisecond && time.since(start) < patience);
+	test.isTrue(t, !sync.isCancelled(), "a deadline that has passed is over with its call");
+
+	// A scope within a scope: the outer one's failure cancels the
+	// tasks of the inner, however deep.
+	val woken = sync.atomicInt();
+	val outer = sync.scope<int, string>(s => {
+		val started = sync.Channel<void>(64);
+		for i in 8 {
+			s.spawnVoid(() => {
+				_ = sync.scope<int, string>(inner => {
+					for j in 8 {
+						inner.spawnVoid(() => {
+							started.send(void());
+							if time.sleep(time.Hour).isErr() {
+								woken.add(1);
+							}
+						});
+					}
+					return Ok(0);
+				});
+			});
+		}
+		for i in 64 {
+			started.receive();
+		}
+		return Err("the outer scope failed");
+	});
+	test.eqErr(t, outer, "the outer scope failed");
+	test.eq(t, woken.load(), i64(64));
+
+	// Scope.cancel, with the scope's function still running.
+	val cancelled = sync.scope<int, string>(s => {
+		val tasks = rangeOf(0, 50).map(_ => s.spawn(() => time.sleep(time.Hour).isErr())).collect();
+		s.cancel();
+		return Ok(len(tasks.filter(task => task.wait()).collect()));
+	});
+	test.eqOk(t, cancelled, 50);
+
+	// race cancels the functions that lost.
+	val lost = sync.Channel<bool>(1);
+	val won = sync.race<string, string>([
+		() => {
+			lost.send(time.sleep(time.Hour).isErr());
+			return Err("slow");
+		},
+		() => Ok("fast"),
+	]);
+	test.eqOk(t, won, "fast");
+	test.eqSome(t, lost.receive(), true);
+}
+
+pub fn testCancelledSleepLeavesNoTask(t: *testing.T) {
+	// KNOWN FAILURE. A sleep that is cancelled returns at once, but the
+	// task it started to do the sleeping (std/lib/time/time.gl, sleep)
+	// stays until the whole duration has passed, since nothing in the
+	// library can stop a timer: 100 cancelled one-hour sleeps are 100
+	// tasks for an hour. sync.after has the same cause: its task lives
+	// for its duration whether or not anybody still has the channel.
+	// Remove the skip when sleep stops its timer.
+	t.skip("known failure: a cancelled time.sleep leaves its timer's task behind until the duration has passed");
+	val before = runtime.NumTasks();
+	val r = sync.withCancel(cancel => {
+		val tasks = rangeOf(0, 100).map(_ => sync.spawn(() => time.sleep(time.Hour).isErr())).collect();
+		_ = time.sleep(time.Millisecond);
+		cancel();
+		return len(tasks.filter(task => task.wait()).collect());
+	});
+	test.eq(t, r, 100);
+	noTasksLeft(t, before);
+}
+
+pub fn testAtomicCounters(t: *testing.T) {
+	// The lock-free operations the scheduler itself is made of, as a
+	// program gets them: every add counted, every swap seen once.
+	for procs in procCounts() {
+		withProcs(procs, () => {
+			val n = sync.atomicInt();
+			val token = sync.atomicInt(1);
+			val holders = sync.atomicInt();
+			val bad = sync.atomicInt();
+			val tasks = rangeOf(0, 16).map(_ => sync.spawn(() => {
+				for i in 5000 {
+					n.add(1);
+					// A lock made of compare-and-swap.
+					for !token.compareAndSwap(1, 0) {
+						runtime.Yield();
+					}
+					if holders.add(1) != 1 {
+						bad.add(1);
+					}
+					holders.add(-1);
+					token.store(1);
+				}
+			})).collect();
+			for task in tasks {
+				task.wait();
+			}
+			test.eq(t, (n.load(), bad.load(), token.load()), (i64(80_000), i64(0), i64(1)));
+		});
+	}
+}
