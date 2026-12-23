@@ -154,6 +154,9 @@ own. Neither workflow nor `ci.sh` needs editing. The ones there now:
 - `check-cross.sh` builds every package, the toolchain and a linked
   program for the two other platforms with the tree's own compiler;
 - `check-fetch-bootstrap.sh`: which release a build starts from (above);
+- `check-testgloss.sh`: the language tests' runner kills a program
+  that hangs, with what it started, and fails the test; it fails a file
+  with no directive;
 - `check-shell.sh`: every shell script of the tree parses (most run in
   no check);
 - `check-programs.sh` builds the programs no package's tests build
