@@ -1,0 +1,759 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package api lists the pub API of Gloss packages one declaration to a
+// line, and compares a listing with a recorded one, for glosstool api:
+//
+//	glosstool api [-builtin] dir...
+//	glosstool api -check file,... [-except file] [-record file] [-builtin] dir...
+//
+// It is how the tree holds itself to docs/compatibility.md: the API of
+// a release is recorded in api/ (scripts/check-api.sh), and a change
+// that removes or alters a recorded line fails.
+//
+// The packages are read from source by glosstool doc's reader
+// (dir/... names every package below dir but those in an internal
+// directory; dir:Name,... lists only those names of the package in dir,
+// with their fields, variants and methods, for a package of which
+// another re-exports a part), so a line is the declaration as it is
+// written, with the case and the types of the source:
+//
+//	fmt: fn println: pub fn println(args: ...any)
+//	fs: struct Entry: pub struct Entry {name, path, kind}
+//	fs: field Entry.name: pub name: string
+//	fs: method Entry.isDir: pub fn isDir(self) bool
+//	gloss/prelude: enum ParseError: pub enum ParseError {Empty, InvalidSyntax, OutOfRange, InvalidUtf8}
+//	gloss/prelude: variant ParseError.Empty: Empty
+//
+// A line is "package: kind name: declaration". The kinds are fn, struct,
+// enum, interface, type, const, var and overload for a package's names;
+// field, variant and method for a type's (an impl block's methods are
+// its type's when the package declares the type, and otherwise
+// "extension impl<T> List<T>.total"; the pub methods of a private type
+// are listed too, since its values can reach other packages, and the
+// prelude declares the methods of string on its private Text and those
+// of the numbers likewise); impl for an impl I for T;
+// default for an interface's method that has a body; deprecated for a
+// name marked @deprecated; and, with -builtin, type, fn, const and
+// value of the package "builtin", for the names the compiler
+// predeclares.
+//
+// What a line of a type says follows the promise. A struct lists its
+// pub fields in order, with "private" if it has others, since a struct
+// that isn't @open keeps exactly its fields; one marked @open lists
+// "..." and an opaque one nothing, since no other package can depend on
+// more. An enum lists its variants likewise, an @open one only its
+// first (its zero value). An interface lists its methods: to add one,
+// with a default or without, breaks a type that had implemented it.
+// @deprecated and an interface method's default have lines of their own
+// so that adding one is an addition and not a change.
+//
+// The listing is the same whatever machine makes it: every package is
+// read as each of the platforms Gloss ships on builds it, and a
+// declaration that not all of them have, or that differs between them,
+// ends "  [only darwin/arm64]". Lines are sorted.
+//
+// With -check the listing is compared with the lines of the recorded
+// files (a line starting # is a comment), platform by platform:
+//
+//   - a recorded line whose name is gone is "removed";
+//   - a recorded line whose name now says something else is "changed";
+//   - a line that isn't recorded is "added".
+//
+// Any of them makes the command fail, an addition too: what is added
+// is promised from then on, so it is recorded on purpose. -record file
+// writes the additions into file (keeping what it had, sorted) in
+// place of reporting them. A line of the -except file is a recorded
+// line that is no longer held to, for the cases the promise leaves
+// open (a bug, a security fix).
+package api;
+
+import std.fmt;
+import std.fs;
+import std.internal.strings;
+import std.io;
+import std.text;
+
+import bin.glosstool.doc;
+import compiler.types;
+
+// Targets are the platforms the API is listed for: those 1.0 ships on.
+pub var Targets: List<string> = ["darwin/arm64", "linux/amd64", "linux/arm64"];
+
+// A Line is one declaration of the API.
+pub struct Line {
+	pub pkg: string,
+	pub key: string,     // the kind and the name: "fn println", "method File.close"
+	pub text: string,    // the declaration
+	pub only: List<string>, // the targets that have it; empty for all of them
+}
+
+impl Line {
+	// name is what the line is of: "fmt: fn println".
+	pub fn name(self) string { return self.pkg + ": " + self.key; }
+
+	// string is the line as a listing has it.
+	pub fn string(self) string {
+		var s = self.pkg + ": " + self.key + ": " + self.text;
+		if len(self.only) > 0 {
+			s += "  [only " + strings.join(self.only, ", ") + "]";
+		}
+		return s;
+	}
+}
+
+// A Problem is a difference between a recorded API and the tree's.
+pub struct Problem {
+	pub kind: string, // removed, changed or added
+	pub pkg: string,
+	pub key: string,
+	pub was: string,        // the recorded declaration; "" for an addition
+	pub now: string,        // the tree's; "" for a removal
+	pub on: List<string>, // the targets it is found on; empty for all
+}
+
+impl Problem {
+	pub fn string(self) string {
+		var where = "";
+		if len(self.on) > 0 {
+			where = " (on " + strings.join(self.on, ", ") + ")";
+		}
+		val name = self.pkg + ": " + self.key;
+		return match self.kind {
+			"removed" => "removed: " + name + where + "\n\twas: " + self.was,
+			"changed" => "changed: " + name + where + "\n\twas: " + self.was + "\n\tnow: " + self.now,
+			_ => "added, and not recorded: " + name + where + "\n\tnow: " + self.now,
+		};
+	}
+}
+
+fn usage() int {
+	fmt.eprint("usage: glosstool api [-builtin] dir...\n       glosstool api -check file,... [-except file] [-record file] [-builtin] dir...\n");
+	return 2;
+}
+
+// run is glosstool api.
+pub fn run(args: List<string>) int {
+	var builtin = false;
+	var check = "";
+	var except = "";
+	var record = "";
+	var dirs: List<string> = [];
+	var i = 0;
+	for i < len(args) {
+		val a = args[i];
+		i++;
+		match a {
+			"-builtin" => {
+				builtin = true;
+			},
+			"-check" | "-except" | "-record" => {
+				if i >= len(args) {
+					fmt.eprintf("glosstool api: %s needs a file\n", a);
+					return usage();
+				}
+				val v = args[i];
+				i++;
+				if a == "-check" {
+					check = v;
+				} else if a == "-except" {
+					except = v;
+				} else {
+					record = v;
+				}
+			},
+			_ => {
+				if len(a) > 1 && a[0] == '-' {
+					fmt.eprintf("glosstool api: unknown flag %s\n", a);
+					return usage();
+				}
+				dirs.push(a);
+			},
+		}
+	}
+	if len(dirs) == 0 || check == "" && (except != "" || record != "") {
+		return usage();
+	}
+	var current: List<Line> = [];
+	match listing(dirs) {
+		Ok(ls) => {
+			current = ls;
+		},
+		Err(e) => {
+			fmt.eprintln("glosstool api:", e);
+			return 1;
+		},
+	}
+	if builtin {
+		current.push(...builtins());
+		current = sorted(current);
+	}
+	if check == "" {
+		_ = io.write(io.stdout(), render(current));
+		return 0;
+	}
+
+	var golden: List<Line> = [];
+	for f in text.split(check, ",") {
+		match readLines(f) {
+			Ok(ls) => golden.push(...ls),
+			Err(e) => {
+				fmt.eprintln("glosstool api:", e);
+				return 1;
+			},
+		}
+	}
+	var excepted: List<Line> = [];
+	if except != "" {
+		match readLines(except) {
+			Ok(ls) => {
+				excepted = ls;
+			},
+			Err(e) => {
+				fmt.eprintln("glosstool api:", e);
+				return 1;
+			},
+		}
+	}
+	val problems = compare(golden, excepted, current);
+	var failed = 0;
+	var added: List<Line> = [];
+	for p in problems {
+		if p.kind == "added" && record != "" {
+			added.push(Line(pkg: p.pkg, key: p.key, text: p.now, only: p.on));
+			continue;
+		}
+		failed++;
+		fmt.eprintln("api: " + p.string());
+	}
+	// (Nothing is recorded beside a removal or a change: what was added
+	// may be the other half of it.)
+	if len(added) > 0 && failed > 0 {
+		fmt.eprintf("api: %d lines added, and not recorded until the differences above are gone\n", len(added));
+	}
+	if len(added) > 0 && failed == 0 {
+		if val Err(e) = recordIn(record, added) {
+			fmt.eprintln("glosstool api:", e);
+			return 1;
+		}
+		fmt.eprintf("api: %d lines added to %s\n", len(added), record);
+	}
+	if failed > 0 {
+		fmt.eprintf("api: %d differences from the recorded API\n", failed);
+		return 1;
+	}
+	return 0;
+}
+
+// readLines reads the listing in the file path.
+fn readLines(path: string) Result<List<Line>, string> {
+	val src = fs.readText(path).mapErr(e => e.error())?;
+	return parse(src).mapErr(e => path + ": " + e);
+}
+
+// recordIn adds the lines to the listing in the file path, which keeps
+// the comment it starts with.
+fn recordIn(path: string, lines: List<Line>) Result<void, string> {
+	var head = "";
+	var all: List<Line> = [];
+	if fs.exists(path) {
+		val src = fs.readText(path).mapErr(e => e.error())?;
+		for l in text.split(src, "\n") {
+			if !text.startsWith(l, "#") {
+				break;
+			}
+			head += l + "\n";
+		}
+		all = parse(src).mapErr(e => path + ": " + e)?;
+	}
+	all.push(...lines);
+	if head != "" {
+		head += "\n";
+	}
+	return fs.write(path, head + render(sorted(all))).mapErr(e => e.error());
+}
+
+// listing is the API of the packages in dirs, for every target, sorted.
+pub fn listing(dirs: List<string>) Result<List<Line>, string> {
+	var expanded: List<string> = [];
+	val names = Map<string, List<string>>({}); // of dir:Name,... by dir
+	for arg in dirs {
+		var d = arg;
+		if val Some(c) = strings.cut(arg, ":") {
+			d = c.0;
+			names[d] = text.split(c.1, ",").collect();
+		}
+		for dir in doc.expandDirs(d)? {
+			if strings.hasSuffix(d, "/...") && isInternal(dir[len(d) - len("/..."):]) {
+				continue;
+			}
+			expanded.push(dir);
+		}
+	}
+	var perTarget: List<List<Line>> = [];
+	for t in Targets {
+		val parts = text.split(t, "/").collect();
+		var lines: List<Line> = [];
+		var found = 0;
+		for dir in expanded {
+			match doc.loadFor(dir, parts[0], parts[1]) {
+				Ok(p) => {
+					found++;
+					for l in describe(p) {
+						if names.get(dir).isSome() && !names[dir].contains(owner(l.key)) {
+							continue;
+						}
+						lines.push(l);
+					}
+				},
+				Err(e) => {
+					// A package of other platforms only is not an error.
+					if e != "no Gloss files" {
+						return Err(if strings.hasPrefix(e, dir) { e } else { dir + ": " + e });
+					}
+				},
+			}
+		}
+		if found == 0 && len(expanded) > 0 && t == Targets[0] {
+			// (Nothing anywhere is a mistake in the arguments.)
+			var any = false;
+			for dir in expanded {
+				for u in Targets[1:] {
+					val up = text.split(u, "/").collect();
+					if doc.loadFor(dir, up[0], up[1]).isOk() {
+						any = true;
+					}
+				}
+			}
+			if !any {
+				return Err("no Gloss packages in " + strings.join(dirs, " "));
+			}
+		}
+		perTarget.push(lines);
+	}
+	if len(expanded) == 0 {
+		return Err("no Gloss packages in " + strings.join(dirs, " "));
+	}
+	return Ok(merge(perTarget));
+}
+
+// owner is the package-level name a line's key is of: Option of
+// "method Option.map" and of "enum Option", and Point of
+// "impl Sized for Point", an impl being its type's.
+fn owner(key: string) string {
+	var name = key;
+	for {
+		// (Past the kind, and "deprecated" before one.)
+		match strings.cut(name, " ") {
+			Some(c) => {
+				name = c.1;
+			},
+			None => break,
+		}
+	}
+	return match strings.cut(name, ".") {
+		Some(c) => c.0,
+		None => name,
+	};
+}
+
+// isInternal reports whether the path below a dir/... has an internal
+// directory in it: such a package is no other tree's to import.
+fn isInternal(rel: string) bool {
+	return text.split(rel, "/").any(p => p == "internal");
+}
+
+// merge makes one listing of the listings of each of Targets: a line
+// that not every target has is marked with those that do.
+pub fn merge(perTarget: List<List<Line>>) List<Line> {
+	var order: List<string> = [];
+	val lineOf = Map<string, Line>({});
+	val on = Map<string, List<string>>({});
+	for i, lines in perTarget {
+		for l in lines {
+			val s = l.string();
+			if !lineOf.get(s).isSome() {
+				lineOf[s] = l;
+				on[s] = [];
+				order.push(s);
+			}
+			var ts = on[s];
+			if !ts.contains(Targets[i]) {
+				ts.push(Targets[i]);
+			}
+			on[s] = ts;
+		}
+	}
+	var out: List<Line> = [];
+	for s in order {
+		var l = lineOf[s];
+		if len(on[s]) < len(perTarget) {
+			l.only = on[s];
+		}
+		out.push(l);
+	}
+	return sorted(out);
+}
+
+// sorted returns the lines in the order of a listing: by package, then
+// kind and name, then declaration.
+pub fn sorted(lines: List<Line>) List<Line> {
+	var out: List<Line> = [];
+	out.push(...lines);
+	out.sortBy((a, b) => {
+		if a.pkg != b.pkg {
+			return strings.compare(a.pkg, b.pkg);
+		}
+		if a.key != b.key {
+			return strings.compare(a.key, b.key);
+		}
+		if a.text != b.text {
+			return strings.compare(a.text, b.text);
+		}
+		return strings.compare(strings.join(a.only, ","), strings.join(b.only, ","));
+	});
+	return out;
+}
+
+// render is the text of a listing, a line each.
+pub fn render(lines: List<Line>) string {
+	var b = text.Builder();
+	for l in lines {
+		b.add(l.string()).add("\n");
+	}
+	return b.string();
+}
+
+// parse reads a listing: the lines render wrote, blank lines and
+// # comments.
+pub fn parse(src: string) Result<List<Line>, string> {
+	var out: List<Line> = [];
+	var n = 0;
+	for raw in text.split(src, "\n") {
+		n++;
+		var l = text.trimEnd(raw);
+		if l == "" || text.startsWith(l, "#") {
+			continue;
+		}
+		var only: List<string> = [];
+		if text.endsWith(l, "]") {
+			if val Some(at) = strings.lastIndex(l, "  [only ") {
+				only = text.split(l[at + len("  [only "):len(l) - 1], ", ").collect();
+				for t in only {
+					if !Targets.contains(t) {
+						return Err(fmt.sprintf("line %d: unknown platform %s", n, t));
+					}
+				}
+				l = l[:at];
+			}
+		}
+		val pkg, rest = match strings.cut(l, ": ") {
+			Some(c) => c,
+			None => return Err(fmt.sprintf("line %d: not \"package: kind name: declaration\": %s", n, raw)),
+		};
+		val key, decl = match strings.cut(rest, ": ") {
+			Some(c) => c,
+			None => return Err(fmt.sprintf("line %d: not \"package: kind name: declaration\": %s", n, raw)),
+		};
+		out.push(Line(pkg: pkg, key: key, text: decl, only: only));
+	}
+	return Ok(out);
+}
+
+// compare returns how the API current differs from the recorded golden,
+// leaving out the recorded lines that are in excepted. The differences
+// are found for each target and reported once.
+pub fn compare(golden: List<Line>, excepted: List<Line>, current: List<Line>) List<Problem> {
+	val skip = Map<string, bool>({});
+	for l in excepted {
+		skip[l.pkg + ": " + l.key + ": " + l.text] = true;
+	}
+	var order: List<string> = [];
+	val found = Map<string, Problem>({});
+	val on = Map<string, List<string>>({});
+	val report = (t: string, p: Problem) => {
+		val id = p.kind + "\x00" + p.pkg + "\x00" + p.key + "\x00" + p.was + "\x00" + p.now;
+		if !found.get(id).isSome() {
+			found[id] = p;
+			on[id] = [];
+			order.push(id);
+		}
+		var ts = on[id];
+		ts.push(t);
+		on[id] = ts;
+	};
+	for t in Targets {
+		val was = byName(golden, t);
+		val now = byName(current, t);
+		// Names whose recorded declaration is gone: a change accounts for
+		// the declaration they have now.
+		val changed = Map<string, bool>({});
+		for l in golden {
+			if !has(l, t) || skip.get(l.pkg + ": " + l.key + ": " + l.text).isSome() {
+				continue;
+			}
+			val name = l.name();
+			if !now.get(name).isSome() {
+				report(t, Problem(kind: "removed", pkg: l.pkg, key: l.key, was: l.text, now: "", on: []));
+				continue;
+			}
+			if !now[name].contains(l.text) {
+				changed[name] = true;
+				report(t, Problem(kind: "changed", pkg: l.pkg, key: l.key, was: l.text, now: strings.join(now[name], " | "), on: []));
+			}
+		}
+		for l in current {
+			if !has(l, t) {
+				continue;
+			}
+			val name = l.name();
+			if was.get(name).isSome() && was[name].contains(l.text) || changed.get(name).isSome() {
+				continue;
+			}
+			report(t, Problem(kind: "added", pkg: l.pkg, key: l.key, was: "", now: l.text, on: []));
+		}
+	}
+	var out: List<Problem> = [];
+	for id in order {
+		var p = found[id];
+		if len(on[id]) < len(Targets) {
+			p.on = on[id];
+		}
+		out.push(p);
+	}
+	out.sortBy((a, b) => {
+		if a.kind != b.kind {
+			return rank(a.kind) - rank(b.kind);
+		}
+		if a.pkg != b.pkg {
+			return strings.compare(a.pkg, b.pkg);
+		}
+		if a.key != b.key {
+			return strings.compare(a.key, b.key);
+		}
+		return strings.compare(a.now, b.now);
+	});
+	return out;
+}
+
+fn rank(kind: string) int {
+	return match kind {
+		"removed" => 0,
+		"changed" => 1,
+		_ => 2,
+	};
+}
+
+// has reports whether the target t has the line l.
+fn has(l: Line, t: string) bool { return len(l.only) == 0 || l.only.contains(t); }
+
+// byName is the declarations the target t has under each name.
+fn byName(lines: List<Line>, t: string) Map<string, List<string>> {
+	val out = Map<string, List<string>>({});
+	for l in lines {
+		if !has(l, t) {
+			continue;
+		}
+		val name = l.name();
+		var ds: List<string> = [];
+		if out.get(name).isSome() {
+			ds = out[name];
+		}
+		ds.push(l.text);
+		out[name] = ds;
+	}
+	return out;
+}
+
+// describe is the lines of the package p.
+pub fn describe(p: doc.Package) List<Line> {
+	var out: List<Line> = [];
+	val add = (key: string, decl: string) => {
+		out.push(Line(pkg: p.importPath, key: clean(key), text: oneLine(decl), only: []));
+	};
+	// member adds the lines of a method of the type named owner.
+	val member = (kind: string, owner: string, m: doc.Decl, isInterface: bool) => {
+		if text.startsWith(m.name, "Gloss_") {
+			return; // a hook, as below
+		}
+		add(kind + " " + owner + "." + m.name, m.decl);
+		if isInterface && m.hasBody {
+			add("default " + owner + "." + m.name, "it has a default");
+		}
+		if val Some(a) = deprecation(m) {
+			add("deprecated " + kind + " " + owner + "." + m.name, a);
+		}
+	};
+	for d in p.all() {
+		if text.startsWith(d.name, "Gloss_") {
+			continue; // a hook the compiler's output calls: no part of the API
+		}
+		if val Some(a) = deprecation(d) {
+			add("deprecated " + d.kind + " " + d.name, a);
+		}
+		match d.kind {
+			"struct" => {
+				val fields = d.fields ?? [];
+				var names: List<string> = [];
+				for f in fields {
+					names.push(f.name);
+				}
+				if text.contains(d.header ?? "", "// has private fields") {
+					names.push("private");
+				}
+				add("struct " + d.name, attrs(d) + head(d) + members(d, names));
+				for f in fields {
+					add("field " + d.name + "." + f.name, f.decl);
+					if val Some(a) = deprecation(f) {
+						add("deprecated field " + d.name + "." + f.name, a);
+					}
+				}
+			},
+			"enum" => {
+				val variants = d.variants ?? [];
+				var names: List<string> = [];
+				for v in variants {
+					names.push(v.name);
+				}
+				add("enum " + d.name, attrs(d) + head(d) + members(d, names));
+				if !isOpaque(d) {
+					for v in variants {
+						add("variant " + d.name + "." + v.name, attrs(v) + v.decl);
+					}
+				}
+			},
+			"interface" => {
+				// What it embeds and the types it lists, then its methods.
+				var names: List<string> = [];
+				val lines = text.split(d.header ?? "", "\n").collect();
+				for i, l in lines {
+					if i > 0 && i < len(lines) - 1 {
+						names.push(text.trim(l));
+					}
+				}
+				for m in d.methods ?? [] {
+					names.push(m.name);
+				}
+				add("interface " + d.name, attrs(d) + head(d) + " {" + strings.join(names, ", ") + "}");
+			},
+			"extend" => {
+				if text.contains(d.name, " for ") {
+					add("impl " + text.trim(text.trimPrefix(d.name, "impl")), d.name);
+				}
+			},
+			_ => add(d.kind + " " + d.name, attrs(d) + head(d)),
+		}
+		for m in d.methods ?? [] {
+			if d.kind == "extend" {
+				member("extension", d.name, m, false);
+			} else {
+				member("method", d.name, m, d.kind == "interface");
+			}
+		}
+	}
+	// The pub methods of the package's private types.
+	for d in p.hidden {
+		if text.startsWith(d.name, "Gloss_") {
+			continue;
+		}
+		for m in d.methods ?? [] {
+			member("method", d.name, m, false);
+		}
+	}
+	return out;
+}
+
+// head is the declaration of d without its members: up to its brace.
+fn head(d: doc.Decl) string {
+	val s = d.header ?? d.decl;
+	return match d.kind {
+		"struct" | "enum" | "interface" => match strings.index(s, " {") {
+			Some(i) => s[:i],
+			None => s,
+		},
+		_ => s,
+	};
+}
+
+// members is what the line of the struct or enum d says of its fields
+// or variants, whose names are given.
+fn members(d: doc.Decl, names: List<string>) string {
+	if isOpaque(d) {
+		return ""; // no other package makes one, or names a variant
+	}
+	if !isOpen(d) {
+		return " {" + strings.join(names, ", ") + "}";
+	}
+	// It may gain members, after those it has; an enum's first variant
+	// is its zero value.
+	if d.kind == "enum" && len(names) > 0 {
+		return " {" + names[0] + ", ...}";
+	}
+	return " {...}";
+}
+
+fn isOpaque(d: doc.Decl) bool {
+	return text.split(head(d), " ").any(w => w == "opaque");
+}
+
+fn isOpen(d: doc.Decl) bool {
+	return (d.attributes ?? []).any(a => a == "@open");
+}
+
+// attrs is the attributes of d that say something of its API, each
+// followed by a space: @open, @default. @deprecated has a line of its
+// own, and the others (@noinline) are how a function is compiled.
+fn attrs(d: doc.Decl) string {
+	var s = "";
+	for a in d.attributes ?? [] {
+		if a == "@open" || text.startsWith(a, "@default") {
+			s += a + " ";
+		}
+	}
+	return s;
+}
+
+// deprecation is d's @deprecated attribute.
+fn deprecation(d: doc.Decl) Option<string> {
+	for a in d.attributes ?? [] {
+		if text.startsWith(a, "@deprecated") {
+			return Some(a);
+		}
+	}
+	return None;
+}
+
+// oneLine is s on a line, as a listing needs it.
+fn oneLine(s: string) string {
+	return strings.replaceAll(strings.replaceAll(strings.replaceAll(s, "\r", ""), "\n", "\\n"), "\t", " ");
+}
+
+// clean is a line's name without what ends a name in a listing.
+fn clean(key: string) string {
+	return strings.replaceAll(oneLine(key), ": ", ":");
+}
+
+// builtins is the lines of the names the compiler predeclares, as the
+// package "builtin".
+pub fn builtins() List<Line> {
+	var out: List<Line> = [];
+	val scope = types.universeScope();
+	for name in scope.names() {
+		if types.removedUniverse(name) != "" {
+			continue;
+		}
+		val o = match scope.lookup(name) {
+			Some(o) => o,
+			None => continue,
+		};
+		val kind = match typeof(o) {
+			*types.TypeName => "type",
+			*types.Builtin => "fn",
+			*types.Const => "const",
+			_ => "value",
+		};
+		out.push(Line(pkg: "builtin", key: kind + " " + name, text: name, only: []));
+	}
+	return out;
+}
