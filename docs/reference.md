@@ -308,6 +308,13 @@ fn main() {
 Failure does not implement error: missing method error (it has Error: a method is named as it is declared)
 ```
 
+The methods the standard library looks for in a value when the program
+runs are found the same way: `string` (by `fmt`, `${x}`, `inspect` and
+a panic's message), `format`, `debugString`, and an error's `unwrap`,
+`is` and `as`. A method `String` or `Unwrap` is another method, which
+they do not call; the compiler has no error for it, since a value that
+is printed is not assigned to `fmt.Stringer`.
+
 A method declared with a capital letter is linked under its name
 followed by `~`, and a `pub` method declared without one under its
 name with a capital letter: `main.T.Get~` is `fn Get` in a stack
