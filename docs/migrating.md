@@ -247,6 +247,8 @@ What does change, each with an error that gives the name to write:
 | inside a package, `Scale(p)` for `fn scale`, `limit` for `const Limit`, `point` for `struct Point` | `write scale, not Scale: a name is written as it is declared` |
 | `p.Name`, `P(Name: v)`, `{Name: v}` or `<P Name="x"/>` for a field `name`; `s.url` or `s.Url` for a field `URL`, in the package or outside it | `write name, not Name: a field is written as it is declared` |
 | `c.Count`, uncalled, for a method `Count` beside a field `count`: the field | the method `Count`, as written: the two are different names |
+| `some(1)`, `ok(v)`, `err(e)`, `Inspect(x)`: the prelude's `Some`, `Ok`, `Err` and `inspect` by the other case | `write Some, not some: a name is written as it is declared` |
+| `c.Int`, `c.Cstring`, `c.Malloc(n)` for `std.c`'s `int`, `cstring` and `malloc`; `unsafe.Sizeof(x)`, `unsafe.Slice(p, n)` | `write c.int, not c.Int`; `write unsafe.sizeof, not unsafe.Sizeof` |
 | a pattern `Circle(radius: r)` for a variant `Circle(Radius: f64)`; a field name the variant doesn't have was not checked | `write Radius, not radius: a field is written as it is declared`, or `Circle has no field depth` |
 | another package's variant field `Radius`, constructed and matched as `radius` | written `Radius`, as declared |
 | a pattern `limit` beside `const Limit`: compared with the constant | binds a new name `limit`, as any other name does. No error says so: look for patterns that name a constant in the other case |

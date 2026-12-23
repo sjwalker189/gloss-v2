@@ -99,7 +99,9 @@ Every name is written as it is declared: a function, a method, a type,
 a constant, a variable, a field of a struct or of a variant's payload,
 in its own package and in every package that imports it. Names that
 differ in case are different names, and a name written in another case
-than its declaration's is an error that gives the name to write.
+than its declaration's is an error that gives the name to write. The
+prelude's names are no exception (`Some`, `Ok`, `Err`, `inspect`), nor
+are `std.c`'s (`c.int`, `c.malloc`) and `std.unsafe`'s (`unsafe.sizeof`).
 
 ```gloss
 // file: main.gl
