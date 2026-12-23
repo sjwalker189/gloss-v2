@@ -25,34 +25,69 @@ of a `-devel` tree still says which build it is.
 
 ## Releases
 
-`.github/workflows/release.yml` builds, tests and packages the toolchain
-on each platform and publishes them as one GitHub release. There are two
-kinds:
+`.github/workflows/release.yml` checks and packages the toolchain on
+each platform (macOS arm64, Linux amd64 and arm64) and publishes them as
+one GitHub release. The checks are the ones every push gets (below), run
+on the commit being released. The archives each platform made are then
+used on a machine that did not build them and has nothing installed for
+Gloss (an older Ubuntu, a plain macOS runner: `scripts/smoke.sh`).
+Nothing is published unless every platform passed all of it, and a run
+with `publish` off does everything but publish. There are two kinds:
 
 - **Bootstrap releases**, tagged `bootstrap-<yyyymmdd>-<commit>`, made
   from any commit (`scripts/release-bootstrap.sh`, or the workflow's
   Run button). `install.sh` builds the tree with the newest one, so one
   is needed whenever the tree starts using something the last release's
-  compiler doesn't know.
-- **Versioned releases**, made by pushing a tag `v<major>.<minor>.<patch>`.
-  The workflow checks that the tree's version is `gloss` and the tag
-  without its `v` (tag `v1.0.0`, version `gloss1.0.0`), and fails if not.
+  compiler doesn't know. (A commit the last release cannot build cannot
+  pass the workflow's checks either: `scripts/release-bootstrap.sh -local`
+  publishes toolchains cross-built on your machine, unchecked, for that.)
+- **Versioned releases**, made by pushing a tag `v<major>.<minor>.<patch>`,
+  or `v<major>.<minor>.<patch>-rc.<n>` for a release candidate.
+  The checks include that the tree's version is `gloss` and the tag
+  without its `v` (tag `v1.0.0`, version `gloss1.0.0`; tag `v1.0.0-rc.2`,
+  version `gloss1.0.0-rc.2`), and that `gloss.toml`'s
+  `[workspace.package]` version is the tag without its `v`.
 
 To make a versioned release:
 
-1. Set `version` to `gloss<x.y.z>` and commit.
+1. Set `version` to `gloss<x.y.z>` and `gloss.toml`'s
+   `[workspace.package]` version to `<x.y.z>`, and commit.
+   `scripts/ci.sh -tag v<x.y.z>` checks on your machine what the
+   workflow will.
 2. Push the tag `v<x.y.z>` for that commit.
-3. Set `version` to the next `gloss<x.y+1>-devel` and commit.
+3. Set `version` to the next `gloss<x.y+1>-devel` (and `gloss.toml`'s to
+   match) and commit.
 
 Both kinds publish `gloss-<version>-<os>-<arch>.tar.gz` (the version is
 the tag without `bootstrap-`), `gloss-bootstrap-<os>-<arch>.tar.gz` and
-`SHA256SUMS`.
+`SHA256SUMS`; the workflow downloads what it published and checks it
+against the sums.
+
+A tag with a pre-release suffix (`v1.0.0-rc.2`: anything after a `-`) is
+published as a GitHub **pre-release**. Every other release is marked the
+latest. This matters to more than the release page:
+`scripts/fetch-bootstrap.sh` builds the tree with the newest release
+that is neither a draft nor a pre-release, so a release candidate never
+becomes what every checkout and every CI run builds with
+(`GLOSS_BOOTSTRAP_TAG=v1.0.0-rc.2` asks for one by name).
+`scripts/check-fetch-bootstrap.sh` checks that choice against a saved
+answer of GitHub's API.
 
 ## Checks on every push
 
-`.github/workflows/ci.yml` runs on pushes and pull requests:
+`scripts/ci.sh` is the list of checks, and the only one.
+`.github/workflows/checks.yml` runs it on each of the three platforms,
+for `.github/workflows/ci.yml` (pushes to `v1` and `gloss`, pull
+requests) and for `release.yml` before it publishes. Run it yourself to
+know what they will say: `scripts/ci.sh`, or `scripts/ci.sh -quick`
+without the performance gates; `scripts/ci.sh -list` prints the steps,
+and `-only <regexp>` runs the ones whose names match, for working on one.
+In order:
 
-- it builds the toolchain with the newest bootstrap release;
+- the newest bootstrap release builds the toolchain's five programs for
+  the two platforms that are not the machine's (it must read their
+  files too), and then builds the toolchain (`scripts/install.sh`);
+- the version, against the tag when the tag is a `v` one;
 - `scripts/selfhost.bash`: the installed toolchain builds the
   toolchain, that one builds it again, and the two must be the same
   bytes (the compiler has reached its fixed point);
@@ -73,7 +108,59 @@ the tag without `bootstrap-`), `gloss-bootstrap-<os>-<arch>.tar.gz` and
 - `gloss run ./tools/bin/refcheck`: each program in the language reference
   (`docs/reference.md`) runs and prints what the reference says,
   and each one it calls an error is refused with that error;
-- the tests (`tools/bin/testgloss`, `gloss test ./gloss/... ./cmd/glossc/...`).
+- the language tests (`scripts/test.sh language`: `tools/bin/testgloss`
+  over `compiler/tests`). A test's program that has not ended in two
+  minutes is killed and fails, and a file there that is not marked as a
+  test fails;
+- the packages' tests (`scripts/test.sh packages`:
+  `gloss test gloss/... cmd/glossc/...`);
+- every executable `scripts/check-*.sh`, in the order of their names
+  (below);
+- the release's archives are made (`scripts/dist.sh`) and used where
+  they are unpacked (`scripts/smoke.sh`): the distribution says its
+  version and tag, builds and runs a program and runs two packages'
+  tests; and the bootstrap toolchain builds the tree from nothing, the
+  way every later build starts.
+
+The three performance gates run on macOS arm64 and Linux amd64, the
+platforms their limits were measured on, and not on Linux arm64;
+everything else runs on all three. `scripts/ci.sh -quick` leaves them
+out, and says so in its last line.
+
+### Skipped tests
+
+A test that skips itself passes, so one that has stopped running looks
+like one that ran. `scripts/test.sh` lists the tests that skipped, and
+fails when one of them is not allowed on the platform by
+`scripts/skips.allow`, which gives the reason for each: add a line
+there, or make the test run. (Linux's runners install what the tests
+want of the machine, `openssl` and `git` among it, for this reason: the
+list is in `checks.yml`.)
+
+### Adding a check
+
+A check that is a script of its own joins the list by being there:
+`scripts/ci.sh` runs every executable `scripts/check-<name>.sh` after
+the tests, in the order of their names, from the root of the tree, with
+the tree's `bin` first on `PATH`, no `GLOSS_ROOT` and no arguments. It
+fails by exiting with a status other than 0, and should print what
+failed last. It runs on every push on all three platforms, so it should
+take seconds, need nothing of the network, and leave the tree as it
+found it; a longer variant belongs behind a flag or a variable of its
+own. Neither workflow nor `ci.sh` needs editing. The ones there now:
+
+- `check-byexample.sh` runs every program of Gloss by Example and
+  compares what it prints with its page (`gloss run ./gen -check`);
+- `check-cross.sh` builds every package, the toolchain and a linked
+  program for the two other platforms with the tree's own compiler;
+- `check-fetch-bootstrap.sh`: which release a build starts from (above);
+- `check-shell.sh`: every shell script of the tree parses (most run in
+  no check);
+- `check-programs.sh` builds the programs no package's tests build
+  (`ui/bin`, `tools/bin`, the generators of `docs/`, `ui/tests/linux`)
+  and runs the tests of `ui/bin` and `tools/bin`. A program known not to
+  build is in `scripts/programs.broken`, with the reason; the check
+  fails when one listed there builds after all.
 
 Some golden files are per architecture (`gloss/std/math`'s
 `testdata/*-amd64.golden`): run the workflow by hand with

@@ -1,6 +1,13 @@
 # Releases Gloss: the toolchain built natively on each platform it
-# supports (macOS arm64, Linux amd64 and arm64), each tested where it was
+# supports (macOS arm64, Linux amd64 and arm64), each checked where it was
 # built, then published together as one GitHub release.
+#
+# The checks are those of every push (checks.yml, which runs
+# scripts/ci.sh), on the commit being released, with the version checked
+# against the tag: nothing is published unless every platform passed
+# all of them. A tag with a pre-release suffix (v1.0.0-rc.2) is published
+# as a pre-release, which is never GitHub's "latest" release and never
+# what scripts/fetch-bootstrap.sh takes unasked.
 #
 # Run it from the Actions tab or with scripts/release-bootstrap.sh
 # (gh workflow run release.yml), or push a v* tag. Each platform builds
@@ -39,6 +46,7 @@ concurrency:
 jobs:
   tag:
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
     steps:
@@ -50,77 +58,58 @@ jobs:
             echo "tag=bootstrap-$(date -u +%Y%m%d)-$(echo "$GITHUB_SHA" | cut -c1-10)" >>"$GITHUB_OUTPUT"
           fi
 
-  build:
+  # Every check of every push, with the tag (a v* tag's version is
+  # checked against the tree's), keeping each platform's archives.
+  checks:
     needs: tag
+    uses: ./.github/workflows/checks.yml
+    permissions:
+      contents: read
+    with:
+      tag: ${{ needs.tag.outputs.tag }}
+      bootstrap: ${{ inputs.bootstrap || '' }}
+      upload: true
+
+  # The archives that will be published, used on machines that did not
+  # build them and have nothing installed for Gloss: no Debian container
+  # with the libraries the tests want, and an older Ubuntu. Each runs the
+  # smoke test the archive carries (scripts/smoke.sh): the distribution
+  # works, and its bootstrap toolchain builds the tree.
+  verify:
+    needs: [tag, checks]
     strategy:
       fail-fast: false
       matrix:
         include:
-          # other-fonts: the runner's system fonts aren't those
-          # gloss/ui/gui's golden images were drawn with (macOS 27's).
-          - { runner: macos-15, platform: darwin-arm64, container: "", other-fonts: "1" }
-          - { runner: ubuntu-24.04, platform: linux-amd64, container: "debian:stable-slim", other-fonts: "" }
-          - { runner: ubuntu-24.04-arm, platform: linux-arm64, container: "debian:stable-slim", other-fonts: "" }
+          - { runner: macos-15, platform: darwin-arm64 }
+          - { runner: ubuntu-22.04, platform: linux-amd64 }
+          - { runner: ubuntu-22.04-arm, platform: linux-arm64 }
     runs-on: ${{ matrix.runner }}
-    # Linux builds in Debian, the system gloss/ui/gui's golden images are
-    # drawn with (its fonts).
-    container: ${{ matrix.container }}
-    name: build ${{ matrix.platform }}
+    name: verify ${{ matrix.platform }}
+    timeout-minutes: 20
     env:
-      GLOSS_BOOTSTRAP_REPO: ${{ github.repository }}
-      GLOSS_BOOTSTRAP_TAG: ${{ inputs.bootstrap }}
+      TAG: ${{ needs.tag.outputs.tag }}
+      PLATFORM: ${{ matrix.platform }}
     steps:
-      - name: Linux packages
-        if: runner.os == 'Linux'
-        run: |
-          apt-get update -qq
-          apt-get install -y -qq --no-install-recommends git ca-certificates curl tzdata \
-            libfreetype6 libharfbuzz0b libfontconfig1 fonts-dejavu-core fonts-noto-color-emoji fonts-wqy-zenhei
-      - uses: actions/checkout@v4
-      - name: Trust the checkout
-        # In the container the checkout is another user's, which git
-        # refuses (dist.sh runs git archive).
-        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-      - name: Build the toolchain
-        run: scripts/install.sh
-      - name: Check the version against the tag
-        # A v<x.y.z> tag releases the tree whose version is gloss<x.y.z>
-        # (docs/releases.md).
-        run: |
-          tag="${{ needs.tag.outputs.tag }}"
-          version=$(bin/gloss version | awk '{print $3}')
-          case $tag in
-          v*)
-            if [ "$version" != "gloss${tag#v}" ]; then
-              echo "the tree's version is $version; tag $tag needs gloss${tag#v}" >&2
-              exit 1
-            fi
-            ;;
-          esac
-          echo "tag $tag, version $version"
-      - name: Test
-        env:
-          GLOSS_GUI_OTHER_FONTS: ${{ matrix.other-fonts }}
-        run: |
-          export PATH=$PWD/bin:$PATH
-          gloss run ./tools/bin/testgloss
-          gloss test gloss/... cmd/glossc/...
-      - name: Package
-        run: scripts/dist.sh dist "${{ needs.tag.outputs.tag }}"
-      - name: Smoke test the package
-        run: |
-          tag="${{ needs.tag.outputs.tag }}"
-          scripts/smoke.sh "dist/gloss-${tag#bootstrap-}-${{ matrix.platform }}.tar.gz"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
           name: gloss-${{ matrix.platform }}
-          path: dist/*.tar.gz
-          retention-days: 7
+          path: dist
+      - name: Smoke test the archives
+        run: |
+          archive="dist/gloss-${TAG#bootstrap-}-$PLATFORM.tar.gz"
+          mkdir script
+          tar -C script -xzf "$archive" gloss/scripts/smoke.sh
+          sh script/gloss/scripts/smoke.sh "$archive" "$TAG"
 
   release:
-    needs: [tag, build]
-    if: github.event_name == 'push' || inputs.publish
+    needs: [tag, checks, verify]
+    # Only if every platform's checks passed (a job that needs a failed
+    # one is skipped; success() says so aloud), and not for a run that
+    # was asked only to build and check.
+    if: success() && (github.event_name == 'push' || inputs.publish)
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     env:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ needs.tag.outputs.tag }}
@@ -128,13 +117,40 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: dist
+          pattern: gloss-*
           merge-multiple: true
       - name: Publish
         run: |
           cd dist
+          # All of it or none: both archives of each platform.
+          version=${TAG#bootstrap-}
+          for p in darwin-arm64 linux-amd64 linux-arm64; do
+            for f in "gloss-$version-$p.tar.gz" "gloss-bootstrap-$p.tar.gz"; do
+              if [ ! -s "$f" ]; then
+                echo "::error::$f is missing: nothing is published"
+                exit 1
+              fi
+            done
+          done
           sha256sum ./*.tar.gz | sed 's| \./| |' >SHA256SUMS
           cat SHA256SUMS
-          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+          # A version with a pre-release suffix (v1.0.0-rc.2) is a
+          # pre-release: not "latest", and not what fetch-bootstrap.sh
+          # takes. Any other release is the latest, whatever its name,
+          # since the newest is what the tree builds with.
+          case $TAG in
+          v*-*) kind=--prerelease ;;
+          *) kind=--latest ;;
+          esac
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" "$kind" \
             --title "Gloss $TAG" \
             --notes "Gloss built from $GITHUB_SHA, natively on each platform: macOS arm64, Linux amd64 and arm64. gloss-<version>-<os>-<arch>.tar.gz is the tree with its toolchain built (unpack it and put gloss/bin on PATH); gloss-bootstrap-<os>-<arch>.tar.gz is the toolchain alone, for scripts/install.sh (scripts/fetch-bootstrap.sh)." \
             ./*.tar.gz SHA256SUMS
+      - name: Check what was published
+        # What a machine will download is what was built.
+        run: |
+          mkdir published
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D published
+          cd published
+          sha256sum -c SHA256SUMS
+          cmp SHA256SUMS ../dist/SHA256SUMS
