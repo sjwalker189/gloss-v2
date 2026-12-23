@@ -14,11 +14,17 @@
 //	                    directories of their own, the packages it imports
 //	// errorcheckdir    as errorcheck, for that program: each of its
 //	                    files has its // ERROR comments
-//	// skip             nothing
+//	// skip             nothing: it is listed, so that a test that has
+//	                    stopped running is seen (scripts/skips.allow)
+//
+// A file with none of these is a mistake, and fails. A program that has
+// not ended after -timeout seconds (120; building it counts) is killed,
+// with whatever it started, and the test fails saying so: a program
+// that hangs must not hang the run.
 //
 // Usage, from the Gloss tree:
 //
-//	gloss run ./tools/bin/testgloss [-run regexp] [-v] [dir]
+//	gloss run ./tools/bin/testgloss [-run regexp] [-timeout seconds] [-v] [dir]
 package main;
 
 import std.cli;
@@ -27,10 +33,13 @@ import std.fs;
 import std.os;
 import std.process;
 import std.regex;
+import std.sync;
 import std.text;
+import std.time;
 
 pub struct Args {
 	pub run: Option<string> `cli:"short=run" help:"run only the tests whose file names match this regular expression"`,
+	pub timeout: int        `cli:"short=timeout" default:"120" help:"seconds a test's program may take before it is killed and the test fails"`,
 	pub verbose: bool           `cli:"short=v" help:"list each test as it runs"`,
 	pub dir: string         `cli:"positional" default:"compiler/tests" help:"the directory of the tests"`,
 }
@@ -40,12 +49,18 @@ fn main() {
 		Ok(a) => a,
 		Err(e) => e.exit(),
 	};
+	if args.timeout <= 0 {
+		fmt.eprintln("testgloss: -timeout must be a positive number of seconds");
+		os.exit(2);
+	}
+	timeout = time.Duration(args.timeout) * time.Second;
 	var filter: Option<regex.Regex> = None;
 	if val Some(p) = args.run {
 		filter = Some(orFail(regex.compile(p)));
 	}
 	val entries = orFail(fs.list(args.dir).collect());
 	var failed, ran = 0, 0;
+	var skipped: List<string> = [];
 	for e in entries {
 		if !e.name.endsWith(".gl") {
 			continue;
@@ -59,19 +74,20 @@ fn main() {
 		val src = orFail(fs.readText(name));
 		val first = src.lines().first().unwrap("");
 		val words = first.trim().trimPrefix("//").words().collect();
-		if len(words) == 0 {
-			continue;
-		}
 		var problem: string;
 		match words[0] {
 			"run" => problem = runTest(name),
 			"errorcheck" => problem = errorCheck(name, src, words[1:]),
 			"rundir" => problem = runDir(name),
 			"errorcheckdir" => problem = errorCheckDir(name),
-			_ => {
+			"skip" => {
+				skipped.push(name);
+				fmt.printf("SKIP %s\n", name);
 				continue;
 			}
-			// skip, or not a test
+			// Not a test: a file left without its first line would
+			// otherwise never run, and nobody would know.
+			_ => problem = "the first line is not // run, // errorcheck, // rundir, // errorcheckdir or // skip",
 		}
 		ran++;
 		if problem != "" {
@@ -85,7 +101,30 @@ fn main() {
 		fmt.printf("%d of %d tests failed\n", failed, ran);
 		os.exit(1);
 	}
-	fmt.printf("ok: %d tests\n", ran);
+	if ran == 0 {
+		// (A directory that isn't the tests', or a -run that matches nothing.)
+		fmt.printf("no tests ran in %s\n", args.dir);
+		os.exit(1);
+	}
+	fmt.printf("ok: %d tests, %d skipped\n", ran, len(skipped));
+}
+
+// timeout is how long a test's program may run, and its build.
+var timeout = 120 * time.Second;
+
+// perl is the perl command, if the machine has one: it starts each
+// program in a process group of its own, so that all of a hung one can
+// be killed, what it started included (a compiler the gloss command
+// was waiting for, which holds the pipe we read).
+var perl = process.which("perl");
+
+// command returns the command of a test: the program argv[0] with
+// argv[1:], run in dir.
+fn command(dir: string, argv: ...string) process.Command {
+	if val Some(p) = perl {
+		return process.command(p, ...["-e", "setpgrp(0, 0); exec { $ARGV[0] } @ARGV or die qq($ARGV[0]: $!\n)"].concat(argv)).dir(dir);
+	}
+	return process.command(argv[0], ...argv[1:]).dir(dir);
 }
 
 // runTest builds and runs the program name, and reports how its output
@@ -98,11 +137,11 @@ fn runTest(name: string) string {
 	};
 	defer fs.remove(tmp, true);
 	val bin = fs.join(tmp, "prog");
-	val build = run(process.command("gloss", "build", "-o", bin, fs.base(name)).dir(fs.dir(name)));
+	val build = run(command(fs.dir(name), "gloss", "build", "-o", bin, fs.base(name)));
 	if build.0 != "" {
 		return "build: " + build.0 + "\n" + build.1;
 	}
-	val ran = run(process.command(bin).dir(fs.dir(name)));
+	val ran = run(command(fs.dir(name), bin));
 	if ran.0 != "" {
 		return ran.0 + "\n" + ran.1;
 	}
@@ -114,15 +153,41 @@ fn runTest(name: string) string {
 	return "";
 }
 
-// run runs c with its standard output and error together, and returns
-// why it failed ("" if it didn't) and what it wrote.
+// run runs c (command's) with its standard output and error together,
+// and returns why it failed ("" if it didn't) and what it wrote. After
+// timeout it kills the program and what it started, and that is why.
 fn run(c: process.Command) (string, string) {
-	return match c.mergeOutput().allowFailure().run() {
+	val child = match c.mergeOutput().allowFailure().spawn() {
+		Ok(ch) => ch,
+		Err(e) => return (e.error(), ""),
+	};
+	val done = sync.Channel<Result<process.Output, process.Error>>(1);
+	sync.spawnVoid(() => { done.send(child.wait()); });
+	val hung = sync.select(
+		done.onReceive((r: Option<Result<process.Output, process.Error>>) => {
+			done.send(r.expect("the program's end"));
+			return false;
+		}),
+		sync.after(timeout).onReceive((_: Option<time.Instant>) => true),
+	);
+	if hung {
+		// The group, if the program leads one (it does not if it could
+		// not be started: then there is none, and this does nothing).
+		if val Some(p) = perl {
+			_ = process.command(p, "-e", "kill 'KILL', -$ARGV[0]", i64(child.pid()).toString()).allowFailure().run();
+		}
+		_ = child.kill();
+	}
+	val why, out = match done.receive().expect("the program's end") {
 		Ok(out) if out.code != 0 => ("exit status " + i64(out.code).toString(), out.stdout),
 		Ok(out) => ("", out.stdout),
 		Err(Killed(_, signal)) => ("signal: " + signal.string(), ""),
 		Err(e) => (e.error(), ""),
 	};
+	if hung {
+		return (fmt.sprintf("HUNG: killed after %d seconds (-timeout)", i64(timeout / time.Second)), out);
+	}
+	return (why, out);
 }
 
 // diag matches a diagnostic of the compiler: file:line:col: message.
@@ -138,7 +203,10 @@ fn errorCheck(name: string, src: string, flags: List<string>) string {
 		}
 	}
 	val base = fs.base(name);
-	val _, out = run(process.command("gloss", "build", "-gcflags=" + gcflags, "-o", "/dev/null", base).dir(fs.dir(name)));
+	val why, out = run(command(fs.dir(name), "gloss", "build", "-gcflags=" + gcflags, "-o", "/dev/null", base));
+	if why.startsWith("HUNG") {
+		return why + "\n" + out;
+	}
 	return text.join(compare(out, base, src, true).iter(), "\n");
 }
 
@@ -160,11 +228,11 @@ fn runDir(name: string) string {
 	val dir = fs.join(tmp, "src");
 	_ = orFail(copyProgram(dirOf(name), dir));
 	val bin = fs.join(tmp, "prog");
-	val build = run(process.command("gloss", "build", "-o", bin, ".").dir(dir));
+	val build = run(command(dir, "gloss", "build", "-o", bin, "."));
 	if build.0 != "" {
 		return "build: " + build.0 + "\n" + build.1;
 	}
-	val ran = run(process.command(bin).dir(dir));
+	val ran = run(command(dir, bin));
 	if ran.0 != "" {
 		return ran.0 + "\n" + ran.1;
 	}
@@ -187,7 +255,10 @@ fn errorCheckDir(name: string) string {
 	};
 	defer fs.remove(tmp, true);
 	val files = orFail(copyProgram(dirOf(name), tmp));
-	val _, out = run(process.command("gloss", "build", "-gcflags=-e", "-o", "/dev/null", ".").dir(tmp));
+	val why, out = run(command(tmp, "gloss", "build", "-gcflags=-e", "-o", "/dev/null", "."));
+	if why.startsWith("HUNG") {
+		return why + "\n" + out;
+	}
 	var problems: List<string> = [];
 	for i, f in files {
 		val src = orFail(fs.readText(fs.join(tmp, f)));
