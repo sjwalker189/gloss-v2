@@ -1,0 +1,327 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package build;
+
+// gloss watch and gloss watch -hot, run as a command (cmd_test.gl) on a
+// program that says when it starts. Nothing here waits a fixed time:
+// each step polls for what it expects, for at most a minute.
+
+import std.fs;
+import std.internal.strings;
+import std.os;
+import std.process;
+import std.sync;
+import std.sys.host;
+import std.testing;
+import std.text;
+import std.time;
+
+// The watched program writes "<version> <pid> <count>" to the file its
+// first argument names when it starts, and then waits to be stopped.
+// count is 1; with ui it is a gloss/ui signal the program adds one to,
+// which gloss watch -hot keeps from one start to the next.
+fn watchedProgram(version: string, ui: bool) string {
+	val head = "import std.fs;\nimport std.os;\nimport std.text;\nimport std.time;\n" + if ui { "import std.ui;\n" } else { "" };
+	val count = if ui {
+		"\tval rt = ui.newRuntime();\n\trt.keep(\"page\");\n\tval n = ui.withRuntime(rt, () => {\n\t\tval count = ui.signal(0);\n\t\tcount.set(count.peek() + 1);\n\t\treturn count.peek();\n\t});\n"
+	} else {
+		"\tval n = 1;\n"
+	};
+	return head + "\nfn main() {\n" + count +
+		"\t_ = fs.append(os.args()[0], \"" + version + " \" + text.fromInt(os.pid()) + \" \" + text.fromInt(n) + \"\\n\");\n" +
+		"\tfor {\n\t\t_ = time.sleep(time.Second);\n\t}\n}\n";
+}
+
+// A watching is a gloss watch that is running.
+struct watching {
+	child: process.Child,
+	dir: string,   // the program's directory
+	log: string,   // the file gloss watch's output, and the program's, goes to
+	marks: string, // the file the program writes a line to when it starts
+}
+
+// startWatch starts gloss watch with flags on the program in dir, and
+// stops it, and the program, when the test ends.
+fn startWatch(t: *testing.T, g: cmdEnv, dir: string, flags: ...string) watching {
+	val log = dir + ".log";
+	val marks = dir + ".marks";
+	_ = fs.remove(log);
+	_ = fs.remove(marks);
+	// A shell sends the output to a file, to be read while the command
+	// runs, and becomes the gloss command: it is the process signalled.
+	val script = `exec "$0" watch "$@" >"$WATCH_LOG" 2>&1`;
+	val args = List<string>(["-c", script, g.bin]).concat(flags).concat([".", marks]);
+	val child = g.with(process.command("sh", ...args).dir(dir)).env("WATCH_LOG", log).spawn().mapErr(e => e.error()).expect("starting gloss watch");
+	val w = watching(child: child, dir: dir, log: log, marks: marks);
+	t.cleanup(() => {
+		// Whatever the test left running.
+		_ = host.kill(child.pid(), host.SIGKILL);
+		for s in w.starts() {
+			_ = host.kill(s.pid, host.SIGKILL);
+		}
+	});
+	return w;
+}
+
+// A started is one start of the watched program.
+struct started {
+	version: string,
+	pid: int,
+	count: int,
+}
+
+impl watching {
+	// starts returns the starts of the program so far.
+	fn starts(self) List<started> {
+		var out: List<started>;
+		for line in strings.split(fs.readText(self.marks).unwrap(""), "\n") {
+			val f = strings.fields(line);
+			if len(f) == 3 {
+				out.push(started(version: f[0], pid: text.toInt(f[1]).unwrap(0), count: text.toInt(f[2]).unwrap(0)));
+			}
+		}
+		return out;
+	}
+
+	// printed returns what gloss watch and the program have printed.
+	fn printed(self) string {
+		return fs.readText(self.log).unwrap("");
+	}
+
+	// eventually waits until cond holds, for at most a minute, and
+	// reports whether it did; if not, the test fails with what.
+	fn eventually(self, t: *testing.T, what: string, cond: fn() bool) bool {
+		val start = time.now();
+		for time.since(start) < time.Minute {
+			if cond() {
+				return true;
+			}
+			_ = time.sleep(10 * time.Millisecond);
+		}
+		t.error(what + ": not within a minute.\ngloss watch printed:\n" + self.printed() + "the program started:\n" + fs.readText(self.marks).unwrap(""));
+		return false;
+	}
+
+	// restarted waits for the program's start number n (from 1), which
+	// must be of version, and for the program of the start before it to
+	// have ended. It returns the start.
+	fn restarted(self, t: *testing.T, what: string, n: int, version: string) started {
+		if !self.eventually(t, what + `: start ${n} of the program`, () => len(self.starts()) >= n) {
+			t.failNow();
+		}
+		val all = self.starts();
+		val s = all[n - 1];
+		if len(all) != n || s.version != version {
+			t.fatal(`${what}: the program has started ${len(all)} times, the last as ${all[len(all) - 1].version}; want ${n} times, the last as ${version}` + "\n" + self.printed());
+		}
+		if n > 1 {
+			val old = all[n - 2].pid;
+			_ = self.eventually(t, what + `: the program of start ${n - 1} ended`, () => !alive(old));
+		}
+		if !alive(s.pid) {
+			t.error(`${what}: the program just started is not running`);
+		}
+		return s;
+	}
+
+	// edit writes the file name of the program.
+	fn edit(self, t: *testing.T, name: string, text: string) {
+		// (Written whole and moved into place, as editors do: the
+		// watcher never sees half a file.)
+		if val Err(e) = fs.writeAtomic(fs.join(self.dir, name), text) {
+			t.fatal(e.error());
+		}
+	}
+
+	// stop sends gloss watch sig and returns its exit status, or -1 if
+	// it didn't end within a minute (and was killed).
+	fn stop(self, t: *testing.T, sig: os.Signal) int {
+		val ended = sync.Channel<int>(1);
+		val child = self.child;
+		sync.spawnVoid(() => {
+			match child.wait() {
+				Ok(o) => ended.send(o.code),
+				Err(_) => ended.send(-2),
+			}
+		});
+		_ = child.signal(sig);
+		return sync.select(
+			ended.onReceive(c => c.unwrap(-2)),
+			sync.after(time.Minute).onReceive(_ => {
+				_ = child.kill();
+				return -1;
+			}),
+		);
+	}
+}
+
+// alive reports whether the process pid is running.
+fn alive(pid: int) bool {
+	return pid > 0 && host.kill(pid, 0) != host.ESRCH;
+}
+
+// workOf returns the work directories in the cache of the gloss command
+// that was process pid.
+fn workOf(g: cmdEnv, pid: int) List<string> {
+	return fs.list(fs.join(g.cache, "work")).collect().unwrap([]).map(e => e.name)
+		.filter(n => strings.hasPrefix(n, `gloss-build${pid}-`) || n == `gloss-hot${pid}`).collect();
+}
+
+// testCmdWatch checks gloss watch: the program starts, and starts
+// again when a file of it changes, is added, removed or renamed; a
+// build that fails says so and leaves the program running; the next
+// that works replaces it; a program that ends is said to have; and an
+// interrupt stops the program and the command, leaving nothing.
+pub fn testCmdWatch(t: *testing.T) {
+	if testing.short() {
+		t.skip("slow");
+	}
+	val g = cmdSetup(t);
+	val dir = fs.join(tmp(t), "prog");
+	files(t, dir, ("main.gl", watchedProgram("v1", false)));
+	val w = startWatch(t, g, dir);
+	val v1 = w.restarted(t, "gloss watch", 1, "v1");
+
+	// A change: built and started again, and the old program stopped.
+	w.edit(t, "main.gl", watchedProgram("v2", false));
+	val v2 = w.restarted(t, "after an edit", 2, "v2");
+	if v2.pid == v1.pid {
+		t.error("the program after the edit is the same process");
+	}
+	if !strings.contains(w.printed(), "gloss: main.gl changed\n") {
+		t.error("gloss watch didn't say which file changed:\n" + w.printed());
+	}
+
+	// A change that doesn't compile: the errors, and the old program
+	// left running. Then one that does.
+	w.edit(t, "main.gl", strings.replaceAll(watchedProgram("broken", false), "val n = 1;", "val n = undefinedName;"));
+	_ = w.eventually(t, "the errors of a build that fails", () => strings.contains(w.printed(), "main.gl:7:") && strings.contains(w.printed(), "undefinedName"));
+	if !alive(v2.pid) || len(w.starts()) != 2 {
+		t.error("after a build that failed, the program that was running isn't: " + fs.readText(w.marks).unwrap(""));
+	}
+	if !alive(w.child.pid()) {
+		t.fatal("gloss watch ended when a build failed");
+	}
+	w.edit(t, "main.gl", watchedProgram("v3", false));
+	val v3 = w.restarted(t, "after the fix", 3, "v3");
+
+	// A file that isn't source, written beside it: not a change. Then a
+	// source file added (one start for the two), removed, and renamed.
+	w.edit(t, "notes.txt", "written by the program, say");
+	w.edit(t, "data.json", "{}");
+	w.edit(t, "more.gl", "fn more() int {\n\treturn 1;\n}\n");
+	_ = w.restarted(t, "a file added", 4, "v3");
+	if strings.contains(w.printed(), "notes.txt") || strings.contains(w.printed(), "data.json") || !strings.contains(w.printed(), "gloss: more.gl changed\n") {
+		t.error("after adding more.gl beside two files that aren't source:\n" + w.printed());
+	}
+	_ = fs.remove(fs.join(dir, "more.gl"));
+	_ = w.restarted(t, "a file removed", 5, "v3");
+	if val Err(e) = fs.move(fs.join(dir, "main.gl"), fs.join(dir, "program.gl")) {
+		t.fatal(e.error());
+	}
+	_ = w.restarted(t, "a file renamed", 6, "v3");
+	if alive(v3.pid) {
+		t.error("the program of the third start is still running");
+	}
+
+	// A program that ends by itself: said, and the next edit runs.
+	w.edit(t, "program.gl", "import std.fs;\nimport std.os;\nimport std.text;\n\nfn main() {\n\t_ = fs.append(os.args()[0], \"ends \" + text.fromInt(os.pid()) + \" 1\\n\");\n\tos.exit(3);\n}\n");
+	_ = w.eventually(t, "a program that exits with 3", () => len(w.starts()) == 7 && strings.contains(w.printed(), "gloss: the program ended with code 3\n"));
+	if !alive(w.child.pid()) {
+		t.fatal("gloss watch ended when the program did");
+	}
+	w.edit(t, "program.gl", watchedProgram("v4", false));
+	val last = w.restarted(t, "after the program ended", 8, "v4");
+
+	// An interrupt: the program is stopped, the command exits with 130,
+	// and nothing of it is left in the cache.
+	val pid = w.child.pid();
+	if len(workOf(g, pid)) == 0 {
+		t.error("no work directory of the running gloss watch in the cache: this test no longer knows where they are");
+	}
+	if val code = w.stop(t, os.Signal.Interrupt); code != 130 {
+		t.error(`gloss watch, interrupted, exited with ${code}, want 130`);
+	}
+	_ = w.eventually(t, "the program stopped with gloss watch", () => !alive(last.pid));
+	for s in w.starts() {
+		if alive(s.pid) {
+			t.error(`the program of pid ${s.pid} (${s.version}) outlived gloss watch`);
+		}
+	}
+	if len(workOf(g, pid)) != 0 {
+		t.error(`gloss watch left ${workOf(g, pid)} in the cache`);
+	}
+}
+
+// testCmdWatchHot checks gloss watch -hot: the new program starts where
+// the old one was (a gloss/ui signal keeps its value), through a build
+// that fails too; without -hot it starts afresh; and a terminate signal
+// ends it as an interrupt does.
+pub fn testCmdWatchHot(t: *testing.T) {
+	if testing.short() {
+		t.skip("slow");
+	}
+	val g = cmdSetup(t);
+	val dir = fs.join(tmp(t), "prog");
+	files(t, dir, ("main.gl", watchedProgram("v1", true)));
+	val w = startWatch(t, g, dir, "-hot");
+	val counts = () => strings.join(w.starts().map(s => text.fromInt(s.count)).collect().slice(), " ");
+	_ = w.restarted(t, "gloss watch -hot", 1, "v1");
+	w.edit(t, "main.gl", watchedProgram("v2", true));
+	_ = w.restarted(t, "-hot, after an edit", 2, "v2");
+	w.edit(t, "main.gl", "fn main() {\n\tundefinedName();\n}\n");
+	_ = w.eventually(t, "-hot, the errors of a build that fails", () => strings.contains(w.printed(), "undefinedName"));
+	w.edit(t, "main.gl", watchedProgram("v3", true));
+	_ = w.restarted(t, "-hot, after the fix", 3, "v3");
+	if counts() != "1 2 3" {
+		t.error(`under -hot the signal was ${counts()} at the three starts, want 1 2 3: each start adds one to what the last left`);
+	}
+	val pid = w.child.pid();
+	if !workOf(g, pid).contains(`gloss-hot${pid}`) {
+		t.error("no gloss-hot directory of the running gloss watch -hot in the cache");
+	}
+	if val code = w.stop(t, os.Signal.Terminate); code != 130 {
+		t.error(`gloss watch -hot, terminated, exited with ${code}, want 130`);
+	}
+	if w.starts().any(s => alive(s.pid)) || len(workOf(g, pid)) != 0 {
+		t.error(`gloss watch -hot left a program running, or ${workOf(g, pid)} in the cache`);
+	}
+
+	// The same without -hot: each start is the first.
+	val cold = startWatch(t, g, dir);
+	_ = cold.restarted(t, "gloss watch", 1, "v3");
+	cold.edit(t, "main.gl", watchedProgram("v4", true));
+	val s = cold.restarted(t, "after an edit", 2, "v4");
+	if s.count != 1 || cold.starts()[0].count != 1 {
+		t.error("without -hot the program kept its state");
+	}
+	if val code = cold.stop(t, os.Signal.Interrupt); code != 130 {
+		t.error(`gloss watch, interrupted, exited with ${code}, want 130`);
+	}
+}
+
+// testCmdWatchNothing checks what gloss watch does with nothing to
+// run: no package at all ends it; a package that is no program is said,
+// and watched, until it is one.
+pub fn testCmdWatchNothing(t: *testing.T) {
+	if testing.short() {
+		t.skip("slow");
+	}
+	val g = cmdSetup(t);
+	val dir = fs.join(tmp(t), "prog");
+	g.run(t, fs.dir(dir), "watch", "./nothing").exits(t, 1).quiet(t);
+	files(t, dir, ("lib.gl", "package lib;\n\npub fn f() int {\n\treturn 1;\n}\n"));
+	val w = startWatch(t, g, dir);
+	_ = w.eventually(t, "a package that is no program", () => strings.contains(w.printed(), "is not a main package"));
+	if !alive(w.child.pid()) || len(w.starts()) != 0 {
+		t.fatal("gloss watch of a library ended, or ran something");
+	}
+	_ = fs.remove(fs.join(dir, "lib.gl"));
+	w.edit(t, "main.gl", watchedProgram("v1", false));
+	_ = w.restarted(t, "once the package is a program", 1, "v1");
+	if val code = w.stop(t, os.Signal.Interrupt); code != 130 {
+		t.error(`gloss watch, interrupted, exited with ${code}, want 130`);
+	}
+}
