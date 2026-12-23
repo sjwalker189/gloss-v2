@@ -228,8 +228,90 @@ An interface's method is implemented by a method of the same name as
 declared: `run` does not implement `Run`. Two functions of a package,
 or two methods of a type, whose names differ only in the case of the
 first letter cannot both be declared if the lower-case one is `pub`
-(they are linked under one name); a type and a function may differ so
+(they are exported under one name); a type and a function may differ so
 (`struct Lexer`, `pub fn lexer`).
+
+The program goes by the same names when it runs. `v.(I)`, and an arm
+of `match typeof(v)` that names an interface, ask whether the type `v`
+holds has the interface's methods as they are declared, in whichever
+packages the two are: where the compiler would refuse the assignment,
+the assertion fails.
+
+```gloss
+// file: main.gl
+import std.fmt;
+
+import shapes;
+
+struct Exact {}
+
+impl Exact {
+	pub fn Sides(self) int { 4 }
+}
+
+struct Lower {}
+
+impl Lower {
+	pub fn sides(self) int { 3 }
+}
+
+fn main() {
+	for v in List<any>([Exact(), Lower(), shapes.Square()]) {
+		val _, sided = v.(shapes.Sided);
+		val _, lower = v.(interface { pub fn sides(self) int; });
+		fmt.println(sided, lower, shapes.count(v));
+	}
+}
+// file: shapes/shapes.gl
+pub interface Sided {
+	fn Sides(self) int;
+}
+
+pub struct Square {}
+
+impl Square {
+	pub fn Sides(self) int { 4 }
+}
+
+pub fn count(v: any) int {
+	match typeof(v) {
+		Sided => v.Sides(),
+		_ => 0,
+	}
+}
+```
+
+```output
+true false 4
+false true 0
+true false 4
+```
+
+The method of `error`, and those of the interfaces of the packages
+below the standard library, are the ones written without a capital
+letter: `pub fn error(self) string` implements `error`, and a method
+`Error` is another method, which does not.
+
+```gloss-error
+struct Failure {}
+
+impl Failure {
+	pub fn Error(self) string { "failed" }
+}
+
+fn main() {
+	val _: error = Failure();
+}
+```
+
+```output
+Failure does not implement error: missing method error (it has Error: a method is named as it is declared)
+```
+
+A method declared with a capital letter is linked under its name
+followed by `~`, and a `pub` method declared without one under its
+name with a capital letter: `main.T.Get~` is `fn Get` in a stack
+trace, and `main.T.Get` is `pub fn get`.
 
 There is one name with two spellings. A `pub` function named as a
 predeclared function or type (`pub fn max`, `pub fn int`) does not hide
@@ -1266,7 +1348,9 @@ equal when they hold the same type and equal values; comparing ones
 that hold a type without `==` panics.
 
 `v.(T)` is the `T` held by the interface value `v`, and panics if it
-holds another type; `val x, ok = v.(T)` reports that instead.
+holds another type; `val x, ok = v.(T)` reports that instead. When `T`
+is an interface, it is `v` as a `T`, if the type `v` holds implements
+`T` ([by its methods' names as declared](#names)).
 `match typeof(v)` chooses by the type held ([Match](#match)).
 `typeof(v)` is written only there, as a match's subject: it is not a
 value, and `inspect(v)` is the text of what `v` holds.

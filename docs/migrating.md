@@ -253,7 +253,10 @@ What does change, each with an error that gives the name to write:
 | another package's variant field `Radius`, constructed and matched as `radius` | written `Radius`, as declared |
 | a pattern `limit` beside `const Limit`: compared with the constant | binds a new name `limit`, as any other name does. No error says so: look for patterns that name a constant in the other case |
 | a method `print` implementing an interface's `Print`, or the reverse | `missing method Print (it has print: a method is named as it is declared)`: name them alike. A private interface implemented by `pub` methods marks its methods `pub` (`pub fn replace(self, s: string) string;`) |
-| `pub fn div` beside another `Div` (or a private `fn Div`), two methods `get` and `Get` with `get` pub, two fields `name` and `Name` with `name` pub, a `pub` field `size` beside a method `Size` | an error where the second is declared: they are linked under one name (the back end failed on these before) |
+| `pub fn div` beside another `Div` (or a private `fn Div`), two methods `get` and `Get` with `get` pub, two fields `name` and `Name` with `name` pub, a `pub` field `size` beside a method `Size` | an error where the second is declared: they are exported under one name (the back end failed on these before) |
+| `v.(I)`, or `match typeof(v) { I => ... }`, finding a method `get` for an interface's `Get` when the program runs (1.0.0-rc.1 did, though the compiler refused the assignment) | the assertion fails, as the assignment does: name them alike |
+| a method `Error` implementing `error`, or another method declared with a capital letter implementing an interface of a package below the standard library; `error` assigned to an interface that declares `Error` | `missing method error (it has Error: a method is named as it is declared)`: declare it `pub fn error(self) string` |
+| an interface written in a signature, `fn take(x: interface { pub fn Get(self) int; })`, accepting another package's type with `get` | the same error as for a named interface |
 
 A type of a package that a file doesn't import (the result of another
 package's function) follows the same rules now: its private fields are
@@ -270,6 +273,13 @@ change its callers:
 ```sh
 echo "shapes Div div" | gloss tool glosstool rename -w -
 ```
+
+A running program tells `fn Get` from `pub fn get` by the names they
+are linked under, and those names show in stack traces and debuggers: a
+method declared with a capital letter is its name followed by `~`
+(`main.T.Get~`), and a `pub` method declared without one is, as
+before, its name with a capital letter (`main.T.Get`). Calls and
+dispatch cost what they did.
 
 Not changed: a `pub const` or `pub var` starts with a capital letter;
 `gloss test` finds `pub fn testName`, `pub fn TestName` and
