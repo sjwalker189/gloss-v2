@@ -57,6 +57,10 @@ import compiler.internal.importpath;
 const manifestFile = "gloss.toml";
 const lockFile = "gloss.lock";
 
+// The most bytes of a gloss.toml or a gloss.lock that are read: the
+// files of packages from git are other people's.
+const maxManifest = 1 << 20;
+
 // A Manifest is a gloss.toml.
 struct Manifest {
 	pub package: PackageInfo,
@@ -185,6 +189,10 @@ struct Project {
 	deps: Map<string, string>,
 	resolved: bool,
 	err: string, // why its dependencies can't be had
+	// repo is the directory of the files of its repository, for a
+	// project that came from git (or by path from one that did): its
+	// gloss.toml is not the user's own, and may name less (checkRemote).
+	repo: string = "",
 }
 
 // A Locked is a package of gloss.lock: its source and its commit.
@@ -197,6 +205,11 @@ struct Locked {
 // readManifest reads the gloss.toml in dir.
 fn readManifest(dir: string) Result<Manifest, string> {
 	val file = fs.join(dir, manifestFile);
+	if val Ok(info) = fs.info(file) {
+		if info.size > maxManifest {
+			return Err(`${file}: is ${info.size} bytes: a ${manifestFile} is at most ${maxManifest}`);
+		}
+	}
 	val data = fs.readText(file).mapErr(e => e.error())?;
 	val raw = toml.decode<rawManifest>(data: data, strict: true).mapErr(e => `${file}: ${e.error()}`)?;
 	var m = Manifest(package: PackageInfo(name: "", version: None, description: None, license: None, private: None), dependencies: raw.dependencies,
@@ -302,9 +315,179 @@ fn checkSource(name: string, s: Source, member: bool) Option<string> {
 		(None, Some(_)) => if refs > 0 {
 			return Some(`dependency ${name}: tag, branch and rev are for git`);
 		},
-		(Some(_), None) => if refs > 1 {
-			return Some(`dependency ${name}: give one of tag, branch and rev`);
+		(Some(url), None) => {
+			if refs > 1 {
+				return Some(`dependency ${name}: give one of tag, branch and rev`);
+			}
+			if val Some(e) = checkGitURL(url, false) {
+				return Some(`dependency ${name}: git = ${text.quote(url)}: ${e}`);
+			}
+			for tc in List<(string, Option<string>)>([("tag", s.tag), ("branch", s.branch)]) {
+				val kind, ref = tc;
+				if val Some(r) = ref {
+					if val Some(e) = checkRefName(r) {
+						return Some(`dependency ${name}: ${kind} = ${text.quote(r)}: ${e}`);
+					}
+				}
+			}
+			if val Some(r) = s.rev {
+				if len(r) < 4 || len(r) > 64 || !allBytes(r, c => '0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F') {
+					return Some(`dependency ${name}: rev = ${text.quote(r)}: a rev is a commit's hexadecimal name, or the start of it`);
+				}
+			}
 		},
+	}
+	return None;
+}
+
+// What gloss.toml may say, and what is given to git
+//
+// The git, tag, branch and rev of a dependency are given to the git
+// command, and a project's own gloss.toml is not the only one read: so
+// are those of the packages it uses, and of theirs, which other people
+// wrote. None of them may say what git would take for an option or for
+// a program to run, and those from git may name only repositories on
+// the network: not the files of this machine.
+
+// checkGitURL returns what is wrong with a dependency's git: a URL of a
+// kind git is let fetch. It is https://, ssh:// or user@host:path
+// anywhere; and, in a gloss.toml that is not from git itself (remote
+// unset), also http://, git://, file:// and an absolute directory.
+fn checkGitURL(url: string, remote: bool) Option<string> {
+	if url == "" {
+		return Some("give the repository's URL");
+	}
+	if !allBytes(url, c => c > ' ' && c != 0x7f || c == ' ') {
+		return Some("a URL has no control characters or line ends");
+	}
+	if url[0] == '-' {
+		return Some("a URL does not start with -, which git would take for an option");
+	}
+	val everywhere = "https://, ssh:// or user@host:path";
+	if url[0] == '/' {
+		if remote {
+			return Some(`a package from git names its own by ${everywhere}, not by a directory of this machine`);
+		}
+		return None;
+	}
+	if strings.contains(url, " ") {
+		return Some("a URL has no spaces");
+	}
+	if val Some((scheme, rest)) = strings.cut(url, "://") {
+		val local = match scheme {
+			"https" | "ssh" => false,
+			"http" | "git" | "file" => true,
+			_ => return Some(`${scheme}:// is not a kind of URL gloss fetches: give ${everywhere}`),
+		};
+		if local && remote {
+			return Some(`a package from git names its own by ${everywhere}, not ${scheme}://`);
+		}
+		if scheme == "file" {
+			if !strings.hasPrefix(rest, "/") {
+				return Some("a file:// URL names an absolute directory: file:///dir/repo.git");
+			}
+			return None;
+		}
+		val authority = strings.cut(rest, "/").map(c => c.0).unwrap(rest);
+		var host = authority;
+		if val Some(i) = strings.lastIndexByte(authority, '@') {
+			if i == 0 || authority[0] == '-' {
+				return Some("the user of a URL does not start with -");
+			}
+			host = authority[i + 1:];
+		}
+		return checkHost(host, true);
+	}
+	// user@host:path, as ssh and scp write it: git takes anything with
+	// a : before the first / for one, and name::address for a program
+	// to run.
+	val first = strings.cut(url, "/").map(c => c.0).unwrap(url);
+	if val Some((who, path)) = strings.cut(first, ":") {
+		if strings.hasPrefix(path, ":") {
+			return Some(`this is not a kind of URL gloss fetches: give ${everywhere}`);
+		}
+		if len(who) + 1 == len(url) || url[len(who) + 1] == '-' {
+			return Some("it names no repository of its host");
+		}
+		var host = who;
+		if val Some(i) = strings.lastIndexByte(who, '@') {
+			if i == 0 || who[0] == '-' {
+				return Some("the user of a URL does not start with -");
+			}
+			host = who[i + 1:];
+		}
+		return checkHost(host, false);
+	}
+	if remote {
+		return Some(`give ${everywhere}`);
+	}
+	return Some(`give ${everywhere}, or a directory by its whole path (a directory beside the project is path = "../dir")`);
+}
+
+// checkHost returns what is wrong with the host of a URL, which may
+// have a :port (or be an [address]) if port is set.
+fn checkHost(host: string, port: bool) Option<string> {
+	var h = host;
+	if port {
+		if strings.hasPrefix(h, "[") {
+			if val Some(i) = strings.indexByte(h, ']') {
+				val addr = h[1:i];
+				val after = h[i + 1:];
+				if addr != "" && allBytes(addr, c => '0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F' || c == ':' || c == '.') &&
+					(after == "" || after[0] == ':' && len(after) > 1 && allBytes(after[1:], c => '0' <= c && c <= '9')) {
+					return None;
+				}
+			}
+			return Some("its host is not an address");
+		}
+		if val Some((name, p)) = strings.cut(h, ":") {
+			if p == "" || !allBytes(p, c => '0' <= c && c <= '9') {
+				return Some("its port is not a number");
+			}
+			h = name;
+		}
+	}
+	if h == "" {
+		return Some("it names no host");
+	}
+	if h[0] == '-' {
+		return Some("a host does not start with -, which ssh would take for an option");
+	}
+	if !allBytes(h, c => 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || c == '.' || c == '-' || c == '_') {
+		return Some("its host has letters, digits, ., - and _ only");
+	}
+	return None;
+}
+
+// checkRefName returns what is wrong with a tag or a branch as a
+// gloss.toml names it.
+fn checkRefName(r: string) Option<string> {
+	if r == "" {
+		return Some("it is empty: leave it out for the default branch");
+	}
+	if !allBytes(r, c => 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || c == '.' || c == '-' || c == '_' || c == '/' || c == '+' || c == '@') {
+		return Some("a tag or branch has letters, digits, ., -, _, /, + and @ only");
+	}
+	if r[0] == '-' || r[0] == '/' || r[0] == '.' || strings.hasSuffix(r, "/") || strings.hasSuffix(r, ".") || strings.hasSuffix(r, ".lock") ||
+		strings.contains(r, "..") || strings.contains(r, "//") || strings.contains(r, "/.") || strings.contains(r, "@{") || r == "@" {
+		return Some("git has no tag or branch of that name");
+	}
+	return None;
+}
+
+// checkRemote returns what is wrong with the dependency name of a
+// project that came from git, whose files are in repo: it names
+// repositories on the network, and directories of its own repository.
+fn checkRemote(name: string, s: Source, dir: string, repo: string) Option<string> {
+	if val Some(sp) = s.path {
+		if !isWithin(fs.clean(if fs.isAbsolute(sp) { sp } else { fs.join(dir, sp) }), repo) {
+			return Some(`its dependency ${name} is the directory ${sp}, outside its repository`);
+		}
+	}
+	if val Some(url) = s.git {
+		if val Some(e) = checkGitURL(url, true) {
+			return Some(`its dependency ${name}: git = ${text.quote(url)}: ${e}`);
+		}
 	}
 	return None;
 }
@@ -322,8 +505,8 @@ fn checkName(name: string) Option<string> {
 		return Some(`a package's name is owner/name, as in "acme/ui"`);
 	}
 	for p in parts {
-		if p == "" || !allBytes(p, c => 'a' <= c && c <= 'z' || '0' <= c && c <= '9' || c == '_' || c == '-') {
-			return Some("its parts have lower-case letters, digits, _ and - only");
+		if p == "" || p[0] == '-' || !allBytes(p, c => 'a' <= c && c <= 'z' || '0' <= c && c <= '9' || c == '_' || c == '-') {
+			return Some("its parts have lower-case letters, digits, _ and - only, and don't start with -");
 		}
 	}
 	val last = parts[1];
@@ -410,6 +593,11 @@ fn readLock(dir: string) Result<List<Locked>, string> {
 	val file = fs.join(dir, lockFile);
 	if !fs.exists(file) {
 		return Ok([]);
+	}
+	if val Ok(info) = fs.info(file) {
+		if info.size > maxManifest {
+			return Err(`${file}: is ${info.size} bytes: a ${lockFile} is at most ${maxManifest}`);
+		}
 	}
 	val data = fs.readText(file).mapErr(e => e.error())?;
 	val lf = toml.decode<LockFile>(data: data, strict: true).mapErr(e => `${file}: ${e.error()}: put back the version from git, or delete the file to choose versions again`)?;
@@ -575,7 +763,9 @@ fn resolveAll(roots: List<*Project>, lockDir: string, inWs: bool, fetch: Fetch) 
 			}
 		}
 		var commit = "";
-		var repo = ""; // the files of its repository, for a package from git
+		// The files of its repository, for a package from git, or one
+		// such a package names by path.
+		var repo = w.from.repo;
 		var asked = dir;
 		if val Some(_) = src.git {
 			val lk = locked.find(l => l.name == w.name && l.source.same(src));
@@ -583,7 +773,7 @@ fn resolveAll(roots: List<*Project>, lockDir: string, inWs: bool, fetch: Fetch) 
 				Fetch.Update(names) => len(names) == 0 || names.contains(w.name),
 				_ => false,
 			};
-			val c, d = fetchGit(w.name, src, if again { None } else { lk.map(l => l.commit) }, fetch)?;
+			val c, d = fetchGit(w.name, src, if again { None } else { lk.map(l => l.commit) }, fetch, w.from.repo != "")?;
 			commit = c;
 			dir = d;
 			repo = d;
@@ -633,7 +823,7 @@ fn resolveAll(roots: List<*Project>, lockDir: string, inWs: bool, fetch: Fetch) 
 				if m.package.name != w.name {
 					return Err(`${w.name}: the package in ${dir} is named ${m.package.name}`);
 				}
-				val np = &Project(dir: dir, name: w.name, manifest: m, deps: {}, resolved: false, err: "");
+				val np = &Project(dir: dir, name: w.name, manifest: m, deps: {}, resolved: false, err: "", repo: repo);
 				res.projects.push(np);
 				proj = Some(np);
 			}
@@ -649,11 +839,9 @@ fn resolveAll(roots: List<*Project>, lockDir: string, inWs: bool, fetch: Fetch) 
 		}
 		var more: List<Want>;
 		for name, s in p.manifest.dependencies.unwrap({}) {
-			if commit != "" {
-				if val Some(sp) = s.path {
-					if !isWithin(fs.clean(if fs.isAbsolute(sp) { sp } else { fs.join(dir, sp) }), repo) {
-						return Err(`${w.name}: its dependency ${name} is the directory ${sp}, outside its repository`);
-					}
+			if repo != "" {
+				if val Some(e) = checkRemote(name, s, dir, repo) {
+					return Err(`${w.name}: ${e}`);
 				}
 			}
 			more.push(Want(name: name, source: s, from: p));
@@ -691,10 +879,15 @@ fn isWithin(dir: string, parent: string) bool {
 // fetchGit returns the commit and the directory of the package name from
 // git: the commit locked if there is one, else the one its tag, branch
 // or revision names now. It fetches what the cache doesn't have, unless
-// fetch is Never.
-fn fetchGit(name: string, src: Source, locked: Option<string>, fetch: Fetch) Result<(string, string), string> {
+// fetch is Never. remote is set for a package that one from git names,
+// which is fetched from the network only.
+fn fetchGit(name: string, src: Source, locked: Option<string>, fetch: Fetch, remote: bool = false) Result<(string, string), string> {
 	val cache = packageCache();
 	val url = src.git.unwrap("");
+	// (Checked where gloss.toml is read too; nothing else reaches git.)
+	if val Some(e) = checkGitURL(url, remote) {
+		return Err(`${name}: git = ${text.quote(url)}: ${e}`);
+	}
 	val owner, short = strings.cut(name, "/").unwrap((name, name));
 	if val Some(c) = locked {
 		val dir = fs.join(cache, "src", owner, short, c);
@@ -714,7 +907,7 @@ fn fetchGit(name: string, src: Source, locked: Option<string>, fetch: Fetch) Res
 		fs.mkdir(fs.dir(repo)).mapErr(e => e.error())?;
 		val tmp = repo + ".tmp" + text.fromInt(os.pid());
 		_ = fs.remove(path: tmp, recursive: true);
-		git(["clone", "--bare", "--quiet", url, tmp], "").mapErr(e => `fetching ${name}: ${e}`)?;
+		git(["clone", "--bare", "--quiet", "--", url, tmp], "").mapErr(e => `fetching ${name}: ${e}`)?;
 		if val Err(e) = fs.move(tmp, repo) {
 			// Another gloss put it there in the meantime, which is as good.
 			_ = fs.remove(path: tmp, recursive: true);
@@ -749,6 +942,7 @@ fn fetchGit(name: string, src: Source, locked: Option<string>, fetch: Fetch) Res
 	if fs.isDir(dir) {
 		return Ok((commit, dir));
 	}
+	checkTree(repo, commit).mapErr(e => `${name}: ${url} at ${commit[:12]}: ${e}`)?;
 	fs.mkdir(fs.dir(dir)).mapErr(e => e.error())?;
 	val tmp = dir + ".tmp" + text.fromInt(os.pid());
 	_ = fs.remove(path: tmp, recursive: true);
@@ -775,9 +969,61 @@ fn gitFetch(repo: string, name: string) Result<void, string> {
 	return Ok(());
 }
 
-// git runs the git command in dir and returns what it printed.
+// checkTree returns what is wrong with the files of a commit as a
+// package's: they are written to the package cache, and none may be
+// written, or lead, outside the commit's own directory there. So no
+// name is .. or .git, no symbolic link leads up or to a whole path, and
+// (for the file systems that fold case) no two names differ only by
+// case.
+fn checkTree(repo: string, commit: string) Result<void, string> {
+	val listing = git(["ls-tree", "-r", "-t", "-z", "--full-tree", commit], repo)?;
+	var seen: Map<string, string> = {}; // names by their lower case
+	for entry in strings.split(listing, "\x00") {
+		val info, path = match strings.cut(entry, "\t") {
+			Some(c) => c,
+			None => continue,
+		};
+		if path == "" || path[0] == '/' || !allBytes(path, c => c >= ' ' && c != 0x7f && c != '\\') {
+			return Err(`the file name ${text.quote(path)} can't be a package's`);
+		}
+		for part in strings.split(path, "/") {
+			if part == "" || part == "." || part == ".." || strings.toLower(part) == ".git" {
+				return Err(`the file name ${text.quote(path)} can't be a package's`);
+			}
+		}
+		val folded = strings.toLower(path);
+		if val Some(other) = seen.get(folded) {
+			if other != path {
+				return Err(`the files ${other} and ${path} differ only by case`);
+			}
+		}
+		seen[folded] = path;
+		val fields = strings.fields(info);
+		if len(fields) == 3 && fields[0] == "120000" {
+			val target = git(["cat-file", "blob", fields[2]], repo)?;
+			if target == "" || target[0] == '/' || strings.split(target, "/").contains("..") || !allBytes(target, c => c >= ' ' && c != 0x7f) {
+				return Err(`the symbolic link ${path} leads to ${text.quote(target)}: a package's links lead to its own files, below where they are`);
+			}
+		}
+	}
+	return Ok(());
+}
+
+// The kinds of URL git may fetch from, as GIT_ALLOW_PROTOCOL lists
+// them: never ext::, or another that runs a program. (What a
+// gloss.toml may name is less, checkGitURL: this is for what git makes
+// of a URL itself, and the user's own git configuration may send an
+// https:// URL to a mirror in a directory.)
+const gitProtocols = "https:ssh:http:git:file";
+
+// git runs the git command in dir and returns what it printed. It asks
+// nothing (a URL that needs a password typed fails), and fetches only
+// by gitProtocols, unless the environment lists others itself.
 fn git(args: List<string>, dir: string) Result<string, string> {
 	var c = process.command("git", ...args).env("GIT_TERMINAL_PROMPT", "0");
+	if env("GIT_ALLOW_PROTOCOL") == "" {
+		c = c.env("GIT_ALLOW_PROTOCOL", gitProtocols);
+	}
 	if dir != "" {
 		c = c.dir(dir);
 	}

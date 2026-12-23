@@ -1,0 +1,658 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package build;
+
+// Packages from git, fetched from repositories the tests make: nothing
+// here uses the network. The second half is what a gloss.toml written
+// by someone else may not do (docs/packages.md, Trust).
+
+import std.fs;
+import std.internal.strings;
+import std.process;
+import std.testing;
+import std.text;
+import std.toml;
+
+// fetchEnv gives the test a package cache and a git configuration of
+// its own, and returns its directory. The configuration sends
+// https://fixtures.invalid/x to the repository remote/x there, as a
+// mirror would: a package from git may name others only by https:// and
+// ssh://.
+fn fetchEnv(t: *testing.T) string {
+	if val None = process.which("git") {
+		t.skip("no git");
+	}
+	val dir = fs.clean(t.tempDir());
+	t.setEnv("GLOSS_PACKAGES", fs.join(dir, "packages"));
+	put(t, fs.join(dir, "gitconfig"), "[url \"file://" + dir + "/remote/\"]\n\tinsteadOf = https://fixtures.invalid/\n");
+	t.setEnv("GIT_CONFIG_GLOBAL", fs.join(dir, "gitconfig"));
+	t.setEnv("GIT_CONFIG_NOSYSTEM", "1");
+	return dir;
+}
+
+// commitAll commits everything in repo and returns the commit.
+fn commitAll(t: *testing.T, repo: string, msg: string) string {
+	gitIn(t, repo, "add", "-A");
+	gitIn(t, repo, "commit", "-q", "--allow-empty", "-m", msg);
+	return gitIn(t, repo, "rev-parse", "HEAD");
+}
+
+// makeRepo makes the repository of the package name in repo, with
+// rest as the rest of its gloss.toml, and returns its first commit.
+fn makeRepo(t: *testing.T, repo: string, name: string, rest: string) string {
+	put(t, fs.join(repo, manifestFile), "[package]\nname = \"" + name + "\"\n" + rest);
+	val short = strings.cut(name, "/").map(c => c.1).unwrap(name);
+	put(t, fs.join(repo, "lib", short + ".gl"), "pub fn v() int { return 1; }\n");
+	gitIn(t, repo, "init", "-q", "-b", "main");
+	return commitAll(t, repo, "one");
+}
+
+// appWith writes the project acme/app in dir with the dependencies deps
+// (lines of [dependencies]) and returns it.
+fn appWith(t: *testing.T, dir: string, deps: string) *Project {
+	put(t, fs.join(dir, manifestFile), "[package]\nname = \"acme/app\"\n[dependencies]\n" + deps);
+	return project(t, dir);
+}
+
+// mustResolve resolves p, which must work.
+fn mustResolve(t: *testing.T, p: *Project, fetch: Fetch) Resolution {
+	match resolve(p, fetch) {
+		Ok(r) => return r,
+		Err(e) => {
+			t.fatal(e);
+			return Resolution(pkgs: [], projects: [], changed: []);
+		},
+	}
+}
+
+// commitOf returns the commit res has for the package name.
+fn commitOf(res: Resolution, name: string) string {
+	return res.pkgs.find(r => r.name == name).map(r => r.commit).unwrap("none");
+}
+
+// refused checks that r is an error that says want.
+fn refused(t: *testing.T, what: string, r: Result<Resolution, string>, want: string) {
+	match r {
+		Ok(_) => t.error(`${what}: no error, want one saying ${want}`),
+		Err(e) => if !strings.contains(e, want) {
+			t.error(`${what}: the error is\n\t${e}\nwant one saying ${want}`);
+		},
+	}
+}
+
+// testFetchRefs checks each way of naming a version: a tag (plain and
+// annotated), a branch, a rev (whole and short), the default branch, by
+// directory and by file:// URL; and a ref the repository lacks.
+pub fn testFetchRefs(t: *testing.T) {
+	val dir = fetchEnv(t);
+	val repo = fs.join(dir, "remote/ui");
+	val one = makeRepo(t, repo, "acme/ui", "");
+	gitIn(t, repo, "tag", "v1.0.0");
+	gitIn(t, repo, "checkout", "-q", "-b", "dev");
+	put(t, fs.join(repo, "lib/ui.gl"), "pub fn v() int { return 2; }\n");
+	val two = commitAll(t, repo, "two");
+	gitIn(t, repo, "tag", "-a", "-m", "annotated", "v2.0.0");
+	gitIn(t, repo, "checkout", "-q", "main");
+	put(t, fs.join(repo, "lib/ui.gl"), "pub fn v() int { return 3; }\n");
+	val three = commitAll(t, repo, "three");
+	for i, tc in List<(string, string)>([
+		(`git = "${repo}", tag = "v1.0.0"`, one),
+		(`git = "${repo}", tag = "v2.0.0"`, two),
+		(`git = "${repo}", branch = "dev"`, two),
+		(`git = "${repo}", rev = "${one}"`, one),
+		(`git = "${repo}", rev = "${two[:10]}"`, two),
+		(`git = "${repo}"`, three),
+		(`git = "file://${repo}", tag = "v1.0.0"`, one),
+		(`git = "https://fixtures.invalid/ui", branch = "main"`, three),
+	]) {
+		val src, want = tc;
+		val app = fs.join(dir, `app${i}`);
+		val res = mustResolve(t, appWith(t, app, `"acme/ui" = { ${src} }` + "\n"), Fetch.Missing);
+		if commitOf(res, "acme/ui") != want {
+			t.error(`${src}: acme/ui is at ${commitOf(res, "acme/ui")}, want ${want}`);
+		}
+		if !strings.contains(fs.readText(fs.join(app, lockFile)).unwrap(""), `commit = "${want}"`) {
+			t.error(`${src}: gloss.lock lacks the commit ${want}`);
+		}
+	}
+	for tc in List<(string, string)>([
+		(`git = "${repo}", tag = "v9.9.9"`, "has no refs/tags/v9.9.9"),
+		(`git = "${repo}", branch = "gone"`, "has no refs/heads/gone"),
+		(`git = "${repo}", rev = "0123456789abcdef0123456789abcdef01234567"`, "has no 0123456789abcdef"),
+		(`git = "${dir}/remote/nothing"`, "fetching acme/ui"),
+	]) {
+		val src, want = tc;
+		val app = fs.join(dir, "bad");
+		refused(t, src, resolve(appWith(t, app, `"acme/ui" = { ${src} }` + "\n"), Fetch.Missing), want);
+		if fs.exists(fs.join(app, lockFile)) {
+			t.error(`${src}: a gloss.lock was written for a package that wasn't fetched`);
+		}
+	}
+}
+
+// testLockFile checks what gloss.lock holds, that resolving again
+// doesn't write it, and that a file that isn't a lock is refused.
+pub fn testLockFile(t: *testing.T) {
+	val dir = fetchEnv(t);
+	val ui = makeRepo(t, fs.join(dir, "remote/ui"), "acme/ui", "");
+	val base = makeRepo(t, fs.join(dir, "remote/base"), "acme/base", "");
+	gitIn(t, fs.join(dir, "remote/base"), "tag", "v1");
+	val app = fs.join(dir, "app");
+	val deps = `"acme/ui" = { git = "${dir}/remote/ui", branch = "main" }` + "\n" + `"acme/base" = { git = "${dir}/remote/base", tag = "v1" }` + "\n";
+	_ = mustResolve(t, appWith(t, app, deps), Fetch.Missing);
+	val want = "# Written by gloss: the exact version of each package from git. Keep this file in git.\n" +
+		"\n[[package]]\nname = \"acme/base\"\n" + `git = "${dir}/remote/base"` + "\ntag = \"v1\"\n" + `commit = "${base}"` + "\n" +
+		"\n[[package]]\nname = \"acme/ui\"\n" + `git = "${dir}/remote/ui"` + "\nbranch = \"main\"\n" + `commit = "${ui}"` + "\n";
+	val lock = fs.join(app, lockFile);
+	if fs.readText(lock).unwrap("") != want {
+		t.fatal(`gloss.lock is\n${fs.readText(lock).unwrap("")}\nwant\n${want}`);
+	}
+	// It is written once: the same answer leaves the file alone.
+	val before = fs.info(lock).map(i => i.modified.unixNanos()).unwrap(0);
+	for fetch in [Fetch.Missing, Fetch.Never, Fetch.Update([])] {
+		_ = mustResolve(t, project(t, app), fetch);
+		if fs.readText(lock).unwrap("") != want || fs.info(lock).map(i => i.modified.unixNanos()).unwrap(1) != before {
+			t.error("resolving again wrote gloss.lock");
+		}
+	}
+	// A dependency taken out leaves the lock.
+	_ = mustResolve(t, appWith(t, app, `"acme/ui" = { git = "${dir}/remote/ui", branch = "main" }` + "\n"), Fetch.Missing);
+	if strings.contains(fs.readText(lock).unwrap(""), "acme/base") {
+		t.error("gloss.lock still has acme/base, which the project no longer uses");
+	}
+	// A lock for another source is not this dependency's.
+	put(t, lock, "[[package]]\nname = \"acme/ui\"\n" + `git = "${dir}/remote/ui"` + "\ntag = \"v0\"\ncommit = \"" + strings.repeat("0", 40) + "\"\n");
+	if commitOf(mustResolve(t, project(t, app), Fetch.Missing), "acme/ui") != ui {
+		t.error("a lock entry for a tag was used for the branch");
+	}
+	for tc in List<(string, string)>([
+		("[[package]]\nname = \"acme/ui\"\n" + `git = "${dir}/remote/ui"` + "\nbranch = \"main\"\ncommit = \"main\"\n", "is not a commit"),
+		("[[package]]\nname = \"acme/ui\"\n" + `git = "${dir}/remote/ui"` + "\nbranch = \"main\"\ncommit = \"--upload-pack=x\"\n", "is not a commit"),
+		("[[package]]\nname = \"acme/ui\"\n" + `git = "${dir}/remote/ui"` + "\nbranch = \"main\"\ncommit = \"" + strings.repeat("A", 40) + "\"\n", "is not a commit"),
+		("[[package]]\nname = 3\n", "gloss.lock"),
+		("not toml at all {{{", "gloss.lock"),
+		("[[package]]\nname = \"acme/ui\"\ngit = \"x\"\ncommit = \"" + strings.repeat("0", 40) + "\"\nextra = 1\n", "gloss.lock"),
+	]) {
+		val text, wantE = tc;
+		put(t, lock, text);
+		refused(t, "gloss.lock " + text, resolve(project(t, app), Fetch.Missing), wantE);
+	}
+	// The commit of the lock, which the repository lacks.
+	put(t, lock, "[[package]]\nname = \"acme/ui\"\n" + `git = "${dir}/remote/ui"` + "\nbranch = \"main\"\ncommit = \"" + strings.repeat("0", 40) + "\"\n");
+	refused(t, "a lock naming a commit that isn't there", resolve(project(t, app), Fetch.Missing), "of gloss.lock is not in");
+}
+
+// testFetchCache checks how the package cache is laid out, that a
+// project builds from it with its repositories gone, and what happens
+// when it can't.
+pub fn testFetchCache(t: *testing.T) {
+	val dir = fetchEnv(t);
+	val repo = fs.join(dir, "remote/ui");
+	val one = makeRepo(t, repo, "acme/ui", "");
+	val app = fs.join(dir, "app");
+	val deps = `"acme/ui" = { git = "${repo}", branch = "main" }` + "\n";
+	val res = mustResolve(t, appWith(t, app, deps), Fetch.Missing);
+	val cache = fs.join(dir, "packages");
+	val src = fs.join(cache, "src/acme/ui", one);
+	if res.pkgs[0].dir != src || !fs.isFile(fs.join(src, "lib/ui.gl")) || !fs.isFile(fs.join(src, manifestFile)) {
+		t.fatal(`acme/ui is in ${res.pkgs[0].dir}, want its files in ${src}`);
+	}
+	if fs.exists(fs.join(src, ".git")) {
+		t.error("the files of a commit have a .git");
+	}
+	val repos = fs.list(fs.join(cache, "repos")).collect().unwrap([]);
+	if len(repos) != 1 || !strings.hasPrefix(repos[0].name, "acme-ui-") || !fs.isFile(fs.join(repos[0].path, "HEAD")) {
+		t.error(`repos/ has ${repos.map(e => e.name).collect()}, want one bare clone acme-ui-<hash>`);
+	}
+	for e in fs.walk(cache).collect().unwrap([]) {
+		if strings.contains(e.name, ".tmp") {
+			t.error(`${e.path} was left behind`);
+		}
+	}
+	// A new commit upstream, and then no upstream at all: the lock and
+	// the cache are enough, for a build and for a cache that lost the
+	// commit's files but has the clone.
+	put(t, fs.join(repo, "lib/ui.gl"), "pub fn v() int { return 2; }\n");
+	_ = commitAll(t, repo, "two");
+	if val Err(e) = fs.move(repo, repo + ".away") {
+		t.fatal(e.error());
+	}
+	for fetch in [Fetch.Never, Fetch.Missing] {
+		if commitOf(mustResolve(t, project(t, app), fetch), "acme/ui") != one {
+			t.error("without its repository, the locked commit isn't used");
+		}
+	}
+	_ = fs.remove(path: fs.join(cache, "src"), recursive: true);
+	refused(t, "gloss list after the files went", resolve(project(t, app), Fetch.Never), "has not been fetched: run gloss deps");
+	if commitOf(mustResolve(t, project(t, app), Fetch.Missing), "acme/ui") != one || !fs.isFile(fs.join(src, "lib/ui.gl")) {
+		t.error("the files of the locked commit weren't written again from the clone");
+	}
+	// What needs the repository says so.
+	refused(t, "gloss update without the repository", resolve(project(t, app), Fetch.Update([])), "fetching acme/ui");
+	if !strings.contains(fs.readText(fs.join(app, lockFile)).unwrap(""), one) {
+		t.error("a failed update changed gloss.lock");
+	}
+	// The repository back, with its history rewritten and the cache
+	// gone: the locked commit can't be had, and that is the error.
+	if val Err(e) = fs.move(repo + ".away", repo) {
+		t.fatal(e.error());
+	}
+	gitIn(t, repo, "checkout", "-q", "--orphan", "fresh");
+	_ = commitAll(t, repo, "rewritten");
+	gitIn(t, repo, "branch", "-q", "-M", "main");
+	gitIn(t, repo, "reflog", "expire", "--expire=now", "--all");
+	gitIn(t, repo, "gc", "-q", "--prune=now");
+	_ = fs.remove(path: cache, recursive: true);
+	refused(t, "a locked commit that was rewritten away", resolve(project(t, app), Fetch.Missing), `the commit ${one} of gloss.lock is not in`);
+}
+
+// testFetchTransitive checks a package from git that uses another, a
+// cycle of them, and who sees what.
+pub fn testFetchTransitive(t: *testing.T) {
+	val dir = fetchEnv(t);
+	val uiSrc = `"acme/ui" = { git = "https://fixtures.invalid/ui", branch = "main" }` + "\n";
+	val baseSrc = `"acme/base" = { git = "https://fixtures.invalid/base", branch = "main" }` + "\n";
+	// ui uses base, and base uses ui.
+	val ui = makeRepo(t, fs.join(dir, "remote/ui"), "acme/ui", "[dependencies]\n" + baseSrc);
+	val base = makeRepo(t, fs.join(dir, "remote/base"), "acme/base", "[dependencies]\n" + uiSrc);
+	val app = fs.join(dir, "app");
+	val root = appWith(t, app, uiSrc);
+	val res = mustResolve(t, root, Fetch.Missing);
+	if len(res.pkgs) != 2 || commitOf(res, "acme/ui") != ui || commitOf(res, "acme/base") != base {
+		t.fatal(`resolved ${res.pkgs.map(r => r.name + "@" + r.commit).collect()}, want acme/ui@${ui} and acme/base@${base}`);
+	}
+	val b = res.pkgs.find(r => r.name == "acme/base").expect("acme/base");
+	if b.direct || b.wantedBy != "acme/ui" {
+		t.error(`acme/base is wanted by ${b.wantedBy} (direct ${b.direct}), want acme/ui`);
+	}
+	// A project sees only what it lists itself.
+	if root.deps.get("acme/base").isSome() || root.deps.get("acme/ui").isNone() {
+		t.error(`acme/app sees ${root.deps}, want acme/ui only`);
+	}
+	for p in res.projects {
+		if p.name == "acme/ui" && p.deps.get("acme/base") != Some(b.dir) {
+			t.error(`acme/ui sees ${p.deps}, want acme/base in ${b.dir}`);
+		}
+	}
+	val lock = fs.readText(fs.join(app, lockFile)).unwrap("");
+	if !strings.contains(lock, ui) || !strings.contains(lock, base) {
+		t.error(`gloss.lock lacks a commit of the two:\n${lock}`);
+	}
+	// Two packages that want different versions of a third, which the
+	// project doesn't list: an error that says what to write.
+	gitIn(t, fs.join(dir, "remote/base"), "tag", "v1");
+	_ = makeRepo(t, fs.join(dir, "remote/kit"), "acme/kit", "[dependencies]\n" + `"acme/base" = { git = "https://fixtures.invalid/base", tag = "v1" }` + "\n");
+	val two = fs.join(dir, "two");
+	refused(t, "two versions of acme/base", resolve(appWith(t, two, uiSrc + `"acme/kit" = { git = "https://fixtures.invalid/kit" }` + "\n"), Fetch.Missing), "to choose one");
+	// The project's own choice counts for all.
+	val chosen = mustResolve(t, appWith(t, two, uiSrc + `"acme/kit" = { git = "https://fixtures.invalid/kit" }` + "\n" + `"acme/base" = { git = "https://fixtures.invalid/base", tag = "v1" }` + "\n"), Fetch.Missing);
+	if len(chosen.pkgs) != 3 || commitOf(chosen, "acme/base") != base {
+		t.error(`with the project's own choice: ${chosen.pkgs.map(r => r.name).collect()}`);
+	}
+}
+
+// What a gloss.toml may not say.
+
+// testGitURLs checks the URLs a gloss.toml may give git: in the
+// project's own, and in one that came from git itself.
+pub fn testGitURLs(t: *testing.T) {
+	// (url, fine in the project's own, fine in a package's)
+	for tc in List<(string, bool, bool)>([
+		("https://example.com/acme/ui.git", true, true),
+		("https://user@example.com:8443/acme/ui.git", true, true),
+		("https://[2001:db8::1]:8443/ui.git", true, true),
+		("https://example.com/odd;name$(x)`y`&z.git", true, true), // no shell reads it
+		("ssh://git@example.com/acme/ui.git", true, true),
+		("ssh://git@example.com:2222/acme/ui.git", true, true),
+		("git@example.com:acme/ui.git", true, true),
+		("example.com:acme/ui.git", true, true),
+		("/srv/git/ui.git", true, false),
+		("/srv/my repos/ui.git", true, false),
+		("file:///srv/git/ui.git", true, false),
+		("http://example.com/ui.git", true, false),
+		("git://example.com/ui.git", true, false),
+		// Options of git and of ssh.
+		("", false, false),
+		("-u", false, false),
+		("--upload-pack=touch pwned", false, false),
+		("--upload-pack=touch${IFS}pwned", false, false),
+		("--config=core.sshCommand=touch${IFS}pwned", false, false),
+		("-oProxyCommand=touch${IFS}pwned:repo", false, false),
+		("ssh://-oProxyCommand=touch${IFS}pwned/repo", false, false),
+		("ssh://git@-oProxyCommand=x/repo", false, false),
+		("ssh://-l@example.com/repo", false, false),
+		("git@-oProxyCommand=x:repo", false, false),
+		("-l@example.com:repo", false, false),
+		("git@example.com:-repo", false, false),
+		("git@example.com:", false, false),
+		("@example.com:repo", false, false),
+		("git@:repo", false, false),
+		// Programs.
+		("ext::sh -c touch% pwned", false, false),
+		("ext::touch", false, false),
+		("fd::3", false, false),
+		("transport::https://example.com/x", false, false),
+		// Other kinds, and what is no URL.
+		("ftp://example.com/ui.git", false, false),
+		("git+ssh://example.com/ui.git", false, false),
+		("HTTPS://example.com/ui.git", false, false),
+		("file://relative/ui.git", false, false),
+		("https://", false, false),
+		("https:///ui.git", false, false),
+		("https://example.com:port/ui.git", false, false),
+		("https://exa$(touch pwned)mple.com/ui.git", false, false),
+		("https://example.com;x/ui.git", false, false),
+		("https://example.com /ui.git", false, false),
+		("https://example.com/ui .git", false, false),
+		("https://example.com/ui.git\n--upload-pack=x", false, false),
+		("https://example.com/\tui.git", false, false),
+		("https://example.com/ui.git\x00", false, false),
+		("../ui", false, false),
+		("./ui", false, false),
+		("ui", false, false),
+		("~/ui", false, false),
+	]) {
+		val url, own, pkg = tc;
+		for remote in [false, true] {
+			val want = if remote { pkg } else { own };
+			val got = checkGitURL(url, remote);
+			if got.isNone() != want {
+				t.error(`checkGitURL(${text.quote(url)}, remote: ${remote}) = ${got.unwrap("fine")}, want ` + if want { "fine" } else { "an error" });
+			}
+		}
+	}
+}
+
+// testHostileManifests checks that a gloss.toml with such a URL, or a
+// tag, branch, rev or name that isn't one, is refused where it is read,
+// and that resolving it runs nothing: each could make git or ssh run
+// "touch pwned" if it reached them.
+pub fn testHostileManifests(t: *testing.T) {
+	val dir = fetchEnv(t);
+	val repo = fs.join(dir, "remote/ui");
+	_ = makeRepo(t, repo, "acme/ui", "");
+	val app = fs.join(dir, "app");
+	t.setWorkingDir(dir);
+	val q = (s: string) => "\"" + strings.replaceAll(strings.replaceAll(s, "\\", "\\\\"), "\"", "\\\"") + "\"";
+	for src in [
+		`git = "--upload-pack=touch pwned"`,
+		`git = "-u", branch = "touch pwned"`,
+		`git = "ext::sh -c touch% pwned"`,
+		`git = "ssh://-oProxyCommand=touch pwned/x"`,
+		`git = "-oProxyCommand=touch pwned:x"`,
+		`git = "fixtures"`,
+		`git = "file://fixtures"`,
+		`git = ${q(repo)}, tag = "--upload-pack=touch pwned"`,
+		`git = ${q(repo)}, tag = "-x"`,
+		`git = ${q(repo)}, tag = ""`,
+		`git = ${q(repo)}, tag = "v1 --all"`,
+		`git = ${q(repo)}, tag = "v1\n"`,
+		`git = ${q(repo)}, tag = "../heads/main"`,
+		`git = ${q(repo)}, tag = "v1.lock"`,
+		`git = ${q(repo)}, branch = "--upload-pack=touch pwned"`,
+		`git = ${q(repo)}, branch = "-b"`,
+		`git = ${q(repo)}, branch = "main@{1}"`,
+		`git = ${q(repo)}, branch = "a..b"`,
+		`git = ${q(repo)}, branch = "/main"`,
+		`git = ${q(repo)}, branch = "main/"`,
+		`git = ${q(repo)}, branch = "ma in"`,
+		`git = ${q(repo)}, branch = "main;touch pwned"`,
+		`git = ${q(repo)}, rev = "--all"`,
+		`git = ${q(repo)}, rev = "HEAD"`,
+		`git = ${q(repo)}, rev = "HEAD~1"`,
+		`git = ${q(repo)}, rev = "main"`,
+		`git = ${q(repo)}, rev = "abc"`,
+		`git = ${q(repo)}, rev = "-abcdef0"`,
+		`git = ${q(repo)}, rev = "${strings.repeat("a", 65)}"`,
+		`git = ${q(repo)}, rev = "abcdef0 --all"`,
+	] {
+		put(t, fs.join(app, manifestFile), "[package]\nname = \"acme/app\"\n[dependencies]\n\"acme/ui\" = { " + src + " }\n");
+		match readManifest(app) {
+			Ok(m) => {
+				t.error(`{ ${src} }: gloss.toml is read without an error`);
+				// What would have happened next.
+				_ = resolve(&Project(dir: app, name: "acme/app", manifest: m, deps: {}, resolved: false, err: ""), Fetch.Missing);
+			},
+			Err(e) => if !strings.contains(e, "dependency acme/ui") {
+				t.error(`{ ${src} }: the error doesn't name the dependency: ${e}`);
+			},
+		}
+		// And for a source that got past the reading, as fetchGit sees it.
+		if val Some(m) = sourceOf(src) {
+			_ = fetchGit("acme/ui", m, None, Fetch.Missing);
+		}
+	}
+	// Names that are paths: the cache's directories are made from them.
+	for name in ["../x", "../../x", "acme/..", "..", "/abs/x", "/x", "acme/.x", "acme/x/../y", "acme\\\\x", "Acme/ui", "acme/UI", "acme/ui ", "acme/u i", "acme/ui\\n", "-acme/ui", "acme/-ui", "--upload-pack=x/ui", "a/b/c", "acme//ui", "~/ui"] {
+		put(t, fs.join(app, manifestFile), "[package]\nname = \"acme/app\"\n[dependencies]\n\"" + name + "\" = { git = " + q(repo) + " }\n");
+		if val Ok(_) = readManifest(app) {
+			t.error(`a dependency named "${name}": gloss.toml is read without an error`);
+		}
+		put(t, fs.join(app, manifestFile), "[package]\nname = \"" + name + "\"\n");
+		if val Ok(_) = readManifest(app) {
+			t.error(`a project named "${name}": gloss.toml is read without an error`);
+		}
+	}
+	// Two names that differ by case are not two packages: only one of
+	// them is a name.
+	put(t, fs.join(app, manifestFile), "[package]\nname = \"acme/app\"\n[dependencies]\n\"acme/ui\" = { git = " + q(repo) + " }\n\"acme/Ui\" = { git = " + q(repo) + " }\n");
+	if val Ok(_) = readManifest(app) {
+		t.error("acme/ui and acme/Ui in one gloss.toml: no error");
+	}
+	for e in fs.walk(dir).collect().unwrap([]) {
+		if strings.contains(e.name, "pwned") {
+			t.error(`${e.path} was made: a gloss.toml ran a program`);
+		}
+	}
+	if fs.exists(fs.join(dir, "packages")) {
+		for e in fs.walk(fs.join(dir, "packages")).collect().unwrap([]) {
+			if !strings.hasPrefix(e.path, fs.join(dir, "packages/repos/acme-ui-")) && e.path != fs.join(dir, "packages/repos") && !strings.hasPrefix(e.path, fs.join(dir, "packages/src")) {
+				t.error(`${e.path} is in the package cache`);
+			}
+		}
+	}
+}
+
+// A sourceDoc is a file with one source, for sourceOf.
+struct sourceDoc {
+	pub s: Source,
+}
+
+// sourceOf returns the Source a gloss.toml's { src } is, unchecked.
+fn sourceOf(src: string) Option<Source> {
+	match toml.decode<sourceDoc>(data: "s = { " + src + " }\n", strict: true) {
+		Ok(d) => return Some(d.s),
+		Err(_) => return None,
+	}
+}
+
+// testRemoteManifests checks what the gloss.toml of a package from git
+// may name: repositories by https:// and ssh://, and directories of
+// its own repository. It is someone else's file, and it is read to
+// build the user's program.
+pub fn testRemoteManifests(t: *testing.T) {
+	val dir = fetchEnv(t);
+	val repo = fs.join(dir, "remote/ui");
+	_ = makeRepo(t, repo, "acme/ui", "");
+	_ = makeRepo(t, fs.join(dir, "remote/base"), "acme/base", "");
+	// A directory outside every repository, which a package may not reach.
+	put(t, fs.join(dir, "private/gloss.toml"), "[package]\nname = \"acme/base\"\n");
+	put(t, fs.join(dir, "private/lib/base.gl"), "pub fn secret() int { return 42; }\n");
+	val app = fs.join(dir, "app");
+	val root = appWith(t, app, `"acme/ui" = { git = "https://fixtures.invalid/ui", branch = "main" }` + "\n");
+	_ = mustResolve(t, root, Fetch.Missing);
+	// with commits ui's gloss.toml with deps and files, and resolves the
+	// app at the new commit.
+	val with = (deps: string, files: List<(string, string)>) => {
+		put(t, fs.join(repo, manifestFile), "[package]\nname = \"acme/ui\"\n[dependencies]\n" + deps);
+		for f in files {
+			put(t, fs.join(repo, f.0), f.1);
+		}
+		_ = commitAll(t, repo, "next");
+		return resolve(project(t, app), Fetch.Update([]));
+	};
+	val sub = [("sub/gloss.toml", "[package]\nname = \"acme/base\"\n"), ("sub/lib/base.gl", "pub fn v() int { return 1; }\n")];
+	// What it may do.
+	match with(`"acme/base" = { path = "sub" }` + "\n", sub) {
+		Ok(r) => if len(r.pkgs) != 2 {
+			t.error(`a package in a directory of its repository: ${r.pkgs.map(p => p.name).collect()}`);
+		},
+		Err(e) => t.error("a package in a directory of its repository: " + e),
+	}
+	match with(`"acme/base" = { git = "https://fixtures.invalid/base" }` + "\n", []) {
+		Ok(r) => if len(r.pkgs) != 2 {
+			t.error(`a package by https: ${r.pkgs.map(p => p.name).collect()}`);
+		},
+		Err(e) => t.error("a package by https: " + e),
+	}
+	// What it may not.
+	for tc in List<(string, string)>([
+		(`"acme/base" = { path = "../../../../private" }`, "outside its repository"),
+		(`"acme/base" = { path = "${dir}/private" }`, "outside its repository"),
+		(`"acme/base" = { path = "/" }`, "outside its repository"),
+		(`"acme/base" = { path = ".." }`, "outside its repository"),
+		(`"acme/base" = { git = "${dir}/remote/base" }`, "not by a directory of this machine"),
+		(`"acme/base" = { git = "file://${dir}/remote/base" }`, "not file://"),
+		(`"acme/base" = { git = "http://fixtures.invalid/base" }`, "not http://"),
+		(`"acme/base" = { git = "git://fixtures.invalid/base" }`, "not git://"),
+		(`"acme/base" = { git = "ext::touch pwned" }`, "dependency acme/base"),
+		(`"acme/base" = { git = "--upload-pack=touch pwned" }`, "dependency acme/base"),
+		(`"acme/base" = { git = "https://fixtures.invalid/base", tag = "--upload-pack=touch pwned" }`, "dependency acme/base"),
+		(`"../../x" = { git = "https://fixtures.invalid/base" }`, "dependency"),
+	]) {
+		val deps, want = tc;
+		refused(t, "acme/ui with " + deps, with(deps + "\n", []), want);
+	}
+	// By way of a directory of its own: what that names is held to the
+	// same, with the repository as the limit.
+	for tc in List<(string, string)>([
+		(`"acme/core" = { path = "../../../../../private" }`, "outside its repository"),
+		(`"acme/core" = { path = "${dir}/private" }`, "outside its repository"),
+		(`"acme/core" = { git = "file://${dir}/remote/base" }`, "not file://"),
+		(`"acme/core" = { git = "${dir}/remote/base" }`, "not by a directory of this machine"),
+	]) {
+		val deps, want = tc;
+		val files = [("sub/gloss.toml", "[package]\nname = \"acme/base\"\n[dependencies]\n" + deps + "\n"), ("sub/lib/base.gl", "pub fn v() int { return 1; }\n")];
+		refused(t, "acme/ui's sub with " + deps, with(`"acme/base" = { path = "sub" }` + "\n", files), want);
+	}
+	// The project's own gloss.toml may name directories and file://: it
+	// is the user's. So may a package it has by path, which is too.
+	put(t, fs.join(dir, "local/gloss.toml"), "[package]\nname = \"acme/local\"\n[dependencies]\n" + `"acme/base" = { git = "file://${dir}/remote/base" }` + "\n");
+	put(t, fs.join(dir, "local/lib/local.gl"), "pub fn v() int { return 1; }\n");
+	val own = mustResolve(t, appWith(t, fs.join(dir, "own"), `"acme/local" = { path = "../local" }` + "\n"), Fetch.Missing);
+	if len(own.pkgs) != 2 {
+		t.error(`a package by path that uses file://: ${own.pkgs.map(p => p.name).collect()}`);
+	}
+	if fs.walk(dir).collect().unwrap([]).any(e => strings.contains(e.name, "pwned")) {
+		t.error("a package's gloss.toml ran a program");
+	}
+}
+
+// testHostileTrees checks the files of a commit before they are
+// written to the package cache: none may be written outside its
+// directory, or lead out of it.
+pub fn testHostileTrees(t: *testing.T) {
+	val dir = fetchEnv(t);
+	val repo = fs.join(dir, "remote/ui");
+	_ = makeRepo(t, repo, "acme/ui", "");
+	val app = fs.join(dir, "app");
+	_ = mustResolve(t, appWith(t, app, `"acme/ui" = { git = "${repo}", branch = "main" }` + "\n"), Fetch.Missing);
+	val link = (target: string, name: string) => {
+		_ = fs.mkdir(fs.dir(fs.join(repo, name)));
+		if val Err(e) = process.run("ln", "-s", target, fs.join(repo, name)) {
+			t.fatal(e.error());
+		}
+	};
+	val update = () => resolve(project(t, app), Fetch.Update([]));
+	// A link to the package's own files is one.
+	link("ui.gl", "lib/alias.gl");
+	link("lib", "library");
+	_ = commitAll(t, repo, "links within");
+	match update() {
+		Ok(r) => if fs.readText(fs.join(r.pkgs[0].dir, "library/alias.gl")).unwrap("") != "pub fn v() int { return 1; }\n" {
+			t.error("the links to the package's own files aren't in the cache as they were");
+		},
+		Err(e) => t.error("links within the package: " + e),
+	}
+	_ = fs.remove(fs.join(repo, "lib/alias.gl"));
+	_ = fs.remove(fs.join(repo, "library"));
+	// Links out of it.
+	put(t, fs.join(dir, "secret.gl"), "pub fn secret() int { return 42; }\n");
+	for target in ["/etc/passwd", fs.join(dir, "secret.gl"), "../../../../../../secret.gl", "..", "../lib/ui.gl", "sub/../../x", "/", "lib/../../.."] {
+		link(target, "lib/out.gl");
+		val commit = commitAll(t, repo, "a link to " + target);
+		refused(t, "a link to " + target, update(), "the symbolic link lib/out.gl leads to");
+		if fs.exists(fs.join(dir, "packages/src/acme/ui", commit)) {
+			t.error(`a link to ${target}: the commit's files were written`);
+		}
+		_ = fs.remove(fs.join(repo, "lib/out.gl"));
+	}
+	_ = commitAll(t, repo, "no links");
+	if val Err(e) = update() {
+		t.fatal(e);
+	}
+	// Trees no git checkout makes, written as a server could send them:
+	// a directory named .., one named .git, and two names that are one
+	// to a file system that folds case.
+	val blob = gitIn(t, repo, "rev-parse", "HEAD:lib/ui.gl");
+	val manifest = gitIn(t, repo, "rev-parse", "HEAD:gloss.toml");
+	val tree = (entries: string) => {
+		val r = process.command("git", "mktree").dir(repo).input(entries).run();
+		match r {
+			Ok(o) => return strings.trimSpace(o.stdout),
+			Err(e) => {
+				t.fatal("git mktree: " + e.error());
+				return "";
+			},
+		}
+	};
+	val evil = tree(`100644 blob ${blob}` + "\tevil.gl\n");
+	for tc in List<(string, string)>([
+		(`040000 tree ${evil}` + "\t..\n", "can't be a package's"),
+		(`040000 tree ${evil}` + "\t.git\n", "can't be a package's"),
+		(`040000 tree ${evil}` + "\t.GIT\n", "can't be a package's"),
+		(`100644 blob ${blob}` + "\tREADME\n" + `100644 blob ${blob}` + "\treadme\n", "differ only by case"),
+		(`040000 tree ${evil}` + "\tDocs\n" + `100644 blob ${blob}` + "\tdocs\n", "differ only by case"),
+		(`100644 blob ${blob}` + "\tline\\nend\n", "can't be a package's"),
+	]) {
+		val entries, want = tc;
+		val top = tree(entries + `100644 blob ${manifest}` + "\tgloss.toml\n");
+		val commit = gitIn(t, repo, "commit-tree", "-m", "odd tree", top);
+		gitIn(t, repo, "update-ref", "refs/heads/main", commit);
+		refused(t, "a tree with " + strings.trimSpace(entries), update(), want);
+		if fs.exists(fs.join(dir, "packages/src/acme/ui", commit)) {
+			t.error(`a tree with ${entries}: the commit's files were written`);
+		}
+	}
+	for e in fs.walk(dir).collect().unwrap([]) {
+		if e.name == "evil.gl" && !strings.hasPrefix(e.path, repo) {
+			t.error(`${e.path} was written outside the package's directory`);
+		}
+	}
+}
+
+// testManifestLimits checks that a gloss.toml or gloss.lock that is
+// enormous, or nested without end, is an error and not a crash.
+pub fn testManifestLimits(t: *testing.T) {
+	val dir = fs.clean(t.tempDir());
+	val head = "[package]\nname = \"acme/app\"\n";
+	for tc in List<(string, string)>([
+		("enormous", head + "description = \"" + strings.repeat("x", 2 << 20) + "\"\n"),
+		("many keys", head + "[dependencies]\n" + strings.repeat("\"acme/ui\" = { path = \"x\" }\n", 60_000)),
+		("nested lists", head + "private = " + strings.repeat("[", 20_000) + strings.repeat("]", 20_000) + "\n"),
+		("nested tables", head + "[dependencies]\n\"acme/ui\" = " + strings.repeat("{ a = ", 20_000) + "1" + strings.repeat(" }", 20_000) + "\n"),
+		("a long key", head + "[" + strings.repeat("a.", 100_000) + "a]\n"),
+	]) {
+		val what, text = tc;
+		put(t, fs.join(dir, manifestFile), text);
+		if val Ok(_) = readManifest(dir) {
+			t.error(`a gloss.toml with ${what}: no error`);
+		}
+		put(t, fs.join(dir, lockFile), text);
+		if val Ok(_) = readLock(dir) {
+			t.error(`a gloss.lock with ${what}: no error`);
+		}
+	}
+}
