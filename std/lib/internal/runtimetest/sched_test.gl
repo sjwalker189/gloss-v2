@@ -1,0 +1,240 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package runtimetest;
+
+import std.fmt;
+import std.runtime;
+import std.sync;
+import std.test;
+import std.testing;
+import std.time;
+
+// The scheduler: many tasks, one processor and several, tasks that
+// yield, tasks that never call anything, tasks that end.
+
+pub fn testManyTasks(t: *testing.T) {
+	val before = runtime.NumTasks();
+	for procs in procCounts() {
+		withProcs(procs, () => {
+			val n = 10_000;
+			val sum = sync.atomicInt();
+			val tasks = make(List<sync.Task<int>>, 0, n);
+			for i in n {
+				tasks.push(sync.spawn(() => {
+					sum.add(i64(i));
+					return i * 2;
+				}));
+			}
+			var total = 0;
+			for task in tasks {
+				total += task.wait();
+				test.isTrue(t, task.done(), "a task waited for is done");
+			}
+			test.eq(t, total, n * (n - 1));
+			test.eq(t, sum.load(), i64(n * (n - 1) / 2));
+		});
+	}
+	noTasksLeft(t, before);
+}
+
+pub fn testTaskTree(t: *testing.T) {
+	// Tasks that start tasks: 2^12 leaves, each of which counts.
+	val before = runtime.NumTasks();
+	val leaves = sync.atomicInt();
+	var grow: fn(depth: int);
+	grow = depth => {
+		if depth == 0 {
+			leaves.add(1);
+			return;
+		}
+		val l = sync.spawn(() => { grow(depth - 1); });
+		val r = sync.spawn(() => { grow(depth - 1); });
+		l.wait();
+		r.wait();
+	};
+	grow(12);
+	test.eq(t, leaves.load(), i64(1 << 12));
+	noTasksLeft(t, before);
+}
+
+pub fn testYield(t: *testing.T) {
+	// With one processor a task runs until it yields or is stopped:
+	// of two that yield after every step, neither runs to its end
+	// before the other has got half way. (They do not take turns step
+	// for step from the first: the one that is running is some tens of
+	// steps ahead before the new one is first chosen.)
+	withProcs(1, () => {
+		val steps = 1000;
+		var a, b = 0, 0;
+		var worst = 0;
+		val other = sync.spawn(() => {
+			for i in steps {
+				b++;
+				runtime.Yield();
+			}
+		});
+		for i in steps {
+			a++;
+			worst = max(worst, a - b);
+			runtime.Yield();
+		}
+		other.wait();
+		test.eq(t, (a, b), (steps, steps));
+		test.isTrue(t, worst < steps / 2, fmt.sprintf("tasks that yield take turns: one was %d steps ahead", worst));
+	});
+}
+
+pub fn testYieldMany(t: *testing.T) {
+	for procs in procCounts() {
+		withProcs(procs, () => {
+			val count = sync.atomicInt();
+			val tasks = rangeOf(0, 100).map(_ => sync.spawn(() => {
+				for i in 200 {
+					count.add(1);
+					runtime.Yield();
+				}
+			})).collect();
+			for task in tasks {
+				task.wait();
+			}
+			test.eq(t, count.load(), i64(100 * 200));
+		});
+	}
+}
+
+pub fn testPreemptTightLoop(t: *testing.T) {
+	if settingOn("asyncpreemptoff") || settingOn("gccheckmark") {
+		// (gccheckmark turns it off: a task stopped at any instruction
+		// is not what the check of the marking can read.)
+		t.skip("the run has turned preemption off: a loop that calls nothing is never stopped");
+	}
+	// A loop that calls nothing has no point at which it gives way: the
+	// runtime must stop it, for the main task to run on the only
+	// processor and for the collector to stop the world.
+	for procs in [1, 2] {
+		withProcs(procs, () => {
+			val stop = sync.atomicInt();
+			val spinners = rangeOf(0, 3).map(_ => sync.spawn(() => {
+				var n = 0;
+				for stop.load() == 0 {
+					n++;
+				}
+				return n;
+			})).collect();
+			within(t, "a sleep and two collections beside loops that call nothing", () => {
+				_ = time.sleep(2 * time.Millisecond);
+				// (Collections that allocation starts: runtime.GC
+				// also sweeps the whole heap, yielding to the loops
+				// span by span.)
+				val until = collections() + 2;
+				var junk: List<byte> = [];
+				for collections() < until {
+					for i in 64 {
+						junk = make(List<byte>, 64 << 10);
+						junk[i] = 1;
+					}
+				}
+				_ = time.sleep(2 * time.Millisecond);
+			});
+			stop.store(1);
+			for s in spinners {
+				test.isTrue(t, s.wait() > 0, "the loop ran");
+			}
+		});
+	}
+}
+
+pub fn testSleepersWakeBesideBusyTasks(t: *testing.T) {
+	// More busy tasks than processors: a task that sleeps still wakes.
+	val stop = sync.atomicInt();
+	val busy = rangeOf(0, runtime.MaxProcs(0) + 2).map(_ => sync.spawn(() => {
+		var n = 0;
+		for stop.load() == 0 {
+			n++;
+			if n % 1000 == 0 {
+				runtime.Yield();
+			}
+		}
+	})).collect();
+	within(t, "100 sleeps beside busy tasks", () => {
+		val sleepers = rangeOf(0, 100).map(_ => sync.spawn(() => { _ = time.sleep(time.Millisecond); })).collect();
+		for s in sleepers {
+			s.wait();
+		}
+	});
+	stop.store(1);
+	for b in busy {
+		b.wait();
+	}
+}
+
+pub fn testExitTask(t: *testing.T) {
+	// ExitTask ends the task that calls it, after its deferred calls,
+	// and nothing else.
+	val before = runtime.NumTasks();
+	val ran = sync.Channel<string>(4);
+	sync.spawn(() => {
+		defer ran.send("deferred");
+		leave();
+		ran.send("after");
+	});
+	test.eqSome(t, ran.receive(), "deferred");
+	noTasksLeft(t, before);
+	test.eq(t, sync.select(ran.onReceive(v => v.unwrap("")), sync.otherwise(() => "nothing")), "nothing");
+}
+
+fn leave() {
+	defer fn() {
+		// A deferred call cannot stop it by recovering: it is no panic.
+		_ = recover();
+	}();
+	runtime.ExitTask();
+}
+
+pub fn testLockOSThread(t: *testing.T) {
+	// Tasks that keep a thread to themselves still take turns with the
+	// others, and give the thread back.
+	val before = runtime.NumTasks();
+	val tasks = rangeOf(0, 8).map(i => sync.spawn(() => {
+		runtime.LockOSThread();
+		defer runtime.UnlockOSThread();
+		var sum = 0;
+		for j in 100 {
+			sum += sync.spawn(() => j).wait();
+			runtime.Yield();
+		}
+		return sum + i;
+	})).collect();
+	for i, task in tasks {
+		test.eq(t, task.wait(), 4950 + i);
+	}
+	// One that ends without unlocking takes its thread with it.
+	sync.spawn(() => { runtime.LockOSThread(); }).wait();
+	noTasksLeft(t, before);
+}
+
+pub fn testMaxProcsChanges(t: *testing.T) {
+	// The number of processors changes under running tasks.
+	val stop = sync.atomicInt();
+	val count = sync.atomicInt();
+	val workers = rangeOf(0, 16).map(_ => sync.spawn(() => {
+		for stop.load() == 0 {
+			count.add(1);
+			runtime.Yield();
+		}
+	})).collect();
+	val old = runtime.MaxProcs(0);
+	for i in 40 {
+		test.isTrue(t, runtime.MaxProcs(1 + i % 4) >= 1);
+		val seen = count.load();
+		eventually(t, "the workers run on", () => count.load() > seen);
+	}
+	runtime.MaxProcs(old);
+	test.eq(t, runtime.MaxProcs(0), old);
+	stop.store(1);
+	for w in workers {
+		w.wait();
+	}
+}

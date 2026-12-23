@@ -1,0 +1,737 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package runtimetest;
+
+import std.fmt;
+import std.iter;
+import std.runtime;
+import std.sync;
+import std.test;
+import std.testing;
+import std.text;
+
+// The collector and the values that are Gloss's own. The collector
+// finds what a value holds from a map of its words that the compiler
+// writes, and Gloss lays values out as Go never did: an enum's variants
+// share their words (a pointer of one where another has a number), a
+// recursive enum is boxed without being asked, an Option of a pointer
+// is the pointer, a generator is a task's state kept between values. A
+// map that is wrong is a value freed while something holds it.
+//
+// Each test builds values, collects (churn, which also writes over
+// what was freed), and reads them back; the last does all of it in
+// many tasks at once while another collects without rest.
+
+struct Leaf {
+	name: string,
+	n: int,
+}
+
+fn leaf(i: int) *Leaf {
+	return &Leaf(name: fmt.sprint("leaf-", i), n: i);
+}
+
+fn isLeaf(l: *Leaf, i: int) bool {
+	return l.n == i && l.name == fmt.sprint("leaf-", i);
+}
+
+// Variants that put different things in the same words: a pointer, a
+// string (two words, the first a pointer), numbers only, a list (three
+// words), a closure, an interface, and nothing.
+enum Shape {
+	Empty,
+	Ptr(*Leaf),
+	Text(string),
+	Nums(a: u64, b: u64, c: u64),
+	Mixed(n: i8, p: *Leaf, s: string),
+	Many(List<*Leaf>),
+	Fn(fn() string),
+	Any(any),
+	Pair(first: string, second: string),
+	Maybe(?*Leaf),
+}
+
+fn shape(i: int) Shape {
+	return match i % 10 {
+		0 => Shape.Empty,
+		1 => Shape.Ptr(leaf(i)),
+		2 => Shape.Text(fmt.sprint("text-", i)),
+		3 => Shape.Nums(a: u64(i), b: 0xffff_ffff_ffff_fff1, c: u64(i) << 40 | 1),
+		4 => Shape.Mixed(n: i8(i % 100), p: leaf(i), s: fmt.sprint("mixed-", i)),
+		5 => Shape.Many([leaf(i), leaf(i + 1), leaf(i + 2)]),
+		6 => {
+			val l = leaf(i);
+			Shape.Fn(() => l.name)
+		}
+		7 => Shape.Any(leaf(i)),
+		8 => Shape.Pair(first: fmt.sprint("first-", i), second: fmt.sprint("second-", i)),
+		_ => Shape.Maybe(if i % 20 == 9 { Some(leaf(i)) } else { None }),
+	};
+}
+
+fn isShape(s: Shape, i: int) bool {
+	return match s {
+		Empty => i % 10 == 0,
+		Ptr(l) => i % 10 == 1 && isLeaf(l, i),
+		Text(t) => i % 10 == 2 && t == fmt.sprint("text-", i),
+		Nums(a, b, c) => i % 10 == 3 && a == u64(i) && b == 0xffff_ffff_ffff_fff1 && c == u64(i) << 40 | 1,
+		Mixed(n, p, t) => i % 10 == 4 && n == i8(i % 100) && isLeaf(p, i) && t == fmt.sprint("mixed-", i),
+		Many(ls) => i % 10 == 5 && len(ls) == 3 && isLeaf(ls[0], i) && isLeaf(ls[1], i + 1) && isLeaf(ls[2], i + 2),
+		Fn(f) => i % 10 == 6 && f() == fmt.sprint("leaf-", i),
+		Any(v) => i % 10 == 7 && isAnyLeaf(v, i),
+		Pair(a, b) => i % 10 == 8 && a == fmt.sprint("first-", i) && b == fmt.sprint("second-", i),
+		Maybe(o) => i % 10 == 9 && match o {
+			Some(l) => i % 20 == 9 && isLeaf(l, i),
+			None => i % 20 == 19,
+		},
+	};
+}
+
+fn isAnyLeaf(v: any, i: int) bool {
+	val l, ok = v.(*Leaf);
+	return ok && isLeaf(l, i);
+}
+
+pub fn testCollectEnums(t: *testing.T) {
+	// In a list, in a map, in a struct beside other fields, behind a
+	// pointer, and in a variable whose variant changes: the words that
+	// held a pointer hold a number next, and the reverse.
+	val n = 2000;
+	val list = rangeOf(0, n).map(i => shape(i)).collect();
+	var byName: Map<string, Shape> = {};
+	for i in n {
+		byName[fmt.sprint("shape-", i)] = shape(i);
+	}
+	struct Holder {
+		before: string,
+		s: Shape,
+		after: *Leaf,
+	}
+	val held = rangeOf(0, n).map(i => &Holder(before: fmt.sprint("before-", i), s: shape(i), after: leaf(i))).collect();
+	var changing = shape(0);
+	churn();
+	for i in n {
+		test.isTrue(t, isShape(list[i], i), fmt.sprint("the shape ", i, " of the list"));
+		test.isTrue(t, isShape(byName[fmt.sprint("shape-", i)], i), fmt.sprint("the shape ", i, " of the map"));
+		val h = held[i];
+		test.isTrue(t, h.before == fmt.sprint("before-", i) && isShape(h.s, i) && isLeaf(h.after, i), fmt.sprint("the holder ", i));
+		changing = shape(i);
+		if i % 97 == 0 {
+			runtime.GC();
+		}
+		test.isTrue(t, isShape(changing, i), fmt.sprint("the variable as shape ", i));
+	}
+}
+
+// A recursive enum, which the compiler boxes: a tree is pointers that
+// nobody wrote.
+enum Expr {
+	Num(int),
+	Name(string),
+	Add(Expr, Expr),
+	Neg(Expr),
+	Call(name: string, args: List<Expr>),
+}
+
+fn expr(depth: int, seed: int) Expr {
+	if depth == 0 {
+		return if seed % 2 == 0 { Expr.Num(seed) } else { Expr.Name(fmt.sprint("v", seed)) };
+	}
+	return match seed % 3 {
+		0 => Expr.Add(expr(depth - 1, seed + 1), expr(depth - 1, seed + 2)),
+		1 => Expr.Neg(expr(depth - 1, seed + 1)),
+		_ => Expr.Call(name: fmt.sprint("f", seed), args: [expr(depth - 1, seed + 1), expr(depth - 1, seed + 2), expr(0, seed)]),
+	};
+}
+
+fn show(e: Expr) string {
+	return match e {
+		Num(n) => fmt.sprint(n),
+		Name(s) => s,
+		Add(l, r) => "(" + show(l) + "+" + show(r) + ")",
+		Neg(x) => "-" + show(x),
+		Call(name, args) => name + "(" + text.join(args.map(a => show(a)), ",") + ")",
+	};
+}
+
+// A generic one whose first variant has nothing: stored as a bare
+// pointer.
+enum Tree<T> {
+	Tip,
+	Node(left: Tree<T>, value: T, right: Tree<T>),
+}
+
+fn insert(t: Tree<string>, v: string) Tree<string> {
+	return match t {
+		.Tip => Tree<string>.Node(left: .Tip, value: v, right: .Tip),
+		.Node(l, x, r) => if v < x {
+			Tree<string>.Node(left: insert(l, v), value: x, right: r)
+		} else {
+			Tree<string>.Node(left: l, value: x, right: insert(r, v))
+		},
+	};
+}
+
+fn walk(t: Tree<string>, out: *List<string>) {
+	if val .Node(l, x, r) = t {
+		walk(l, out);
+		out.push(x);
+		walk(r, out);
+	}
+}
+
+pub fn testCollectRecursiveEnums(t: *testing.T) {
+	val trees = rangeOf(0, 40).map(i => expr(7, i)).collect();
+	val want = trees.map(e => show(e)).collect();
+	var words = Tree<string>.Tip;
+	for i in 3000 {
+		// (Each insert makes a new path from the root: the old one is
+		// garbage, and what it shares with the new one is not.)
+		words = insert(words, fmt.sprint("w", i * 7919 % 3000));
+		if i % 500 == 0 {
+			runtime.GC();
+		}
+	}
+	churn();
+	for i, e in trees {
+		test.eq(t, show(e), want[i]);
+		test.eq(t, show(e), show(expr(7, i)));
+	}
+	var sorted: List<string> = [];
+	walk(words, &sorted);
+	var again = rangeOf(0, 3000).map(i => fmt.sprint("w", i)).collect();
+	again.sort();
+	test.eq(t, sorted, again);
+}
+
+struct Chain {
+	value: *Leaf,
+	next: ?*Chain,
+	other: Option<*Leaf>,
+	label: ?string,
+}
+
+pub fn testCollectOptions(t: *testing.T) {
+	// An Option of a pointer is the pointer, and None is no pointer: a
+	// chain through them, with Options of other things beside.
+	var head: ?*Chain = None;
+	for i in 5000 {
+		head = Some(&Chain(value: leaf(i), next: head, other: if i % 3 == 0 { Some(leaf(i * 2)) } else { None }, label: if i % 2 == 0 { Some(fmt.sprint("label-", i)) } else { None }));
+	}
+	val results = rangeOf(0, 1000).map(i => if i % 2 == 0 { Ok<*Leaf, string>(leaf(i)) } else { Err<*Leaf, string>(fmt.sprint("err-", i)) }).collect();
+	var nested: List<Option<Option<*Leaf>>> = [];
+	for i in 1000 {
+		nested.push(match i % 3 {
+			0 => None,
+			1 => Some(Some(leaf(i))),
+			_ => Some(None),
+		});
+	}
+	churn();
+	var i = 4999;
+	var at = head;
+	for {
+		val c = match at {
+			Some(c) => c,
+			None => break,
+		};
+		test.isTrue(t, isLeaf(c.value, i), fmt.sprint("link ", i));
+		test.eq(t, c.other.map(l => isLeaf(l, i * 2)), if i % 3 == 0 { Some(true) } else { None });
+		test.eq(t, c.label, if i % 2 == 0 { Some(fmt.sprint("label-", i)) } else { None });
+		at = c.next;
+		i--;
+	}
+	test.eq(t, i, -1);
+	for i, r in results {
+		match r {
+			Ok(l) => test.isTrue(t, i % 2 == 0 && isLeaf(l, i)),
+			Err(e) => test.eq(t, e, fmt.sprint("err-", i)),
+		}
+	}
+	for i, o in nested {
+		val want = match i % 3 {
+			0 => "none",
+			1 => "some",
+			_ => "some none",
+		};
+		val got = match o {
+			None => "none",
+			Some(Some(l)) => if isLeaf(l, i) { "some" } else { "another leaf" },
+			Some(None) => "some none",
+		};
+		test.eq(t, got, want);
+	}
+}
+
+interface Named {
+	fn title(self) string;
+}
+
+struct Small {
+	n: int,
+}
+
+struct Big {
+	l: *Leaf,
+	s: string,
+	pad: Array<int, 6>,
+}
+
+impl Named for Small {
+	fn title(self) string { return fmt.sprint("small-", self.n); }
+}
+
+impl Named for Big {
+	fn title(self) string { return fmt.sprint("big-", self.l.name, "-", self.s); }
+}
+
+// (One word, a pointer: an interface holds it as it is.)
+struct Ref {
+	l: *Leaf,
+}
+
+impl Named for Ref {
+	fn title(self) string { return "ptr-" + self.l.name; }
+}
+
+fn named(i: int) Named {
+	return match i % 3 {
+		0 => Small(n: i),
+		1 => Big(l: leaf(i), s: fmt.sprint("s", i)),
+		_ => Ref(l: leaf(i)),
+	};
+}
+
+fn titleOf(i: int) string {
+	return match i % 3 {
+		0 => fmt.sprint("small-", i),
+		1 => fmt.sprint("big-leaf-", i, "-s", i),
+		_ => fmt.sprint("ptr-leaf-", i),
+	};
+}
+
+fn isAny(v: any, i: int) bool {
+	match i % 4 {
+		0 => {
+			val n, ok = v.(int);
+			return ok && n == i;
+		}
+		1 => {
+			val s, ok = v.(string);
+			return ok && s == fmt.sprint("any-", i);
+		}
+		2 => return isAnyLeaf(v, i),
+		_ => {
+			val s, ok = v.(Shape);
+			return ok && isShape(s, i);
+		}
+	}
+}
+
+pub fn testCollectInterfacesAndClosures(t: *testing.T) {
+	val n = 3000;
+	val values = rangeOf(0, n).map(i => named(i)).collect();
+	val anys: List<any> = rangeOf(0, n).map(i => match i % 4 {
+		0 => any(i),
+		1 => any(fmt.sprint("any-", i)),
+		2 => any(leaf(i)),
+		_ => any(shape(i)),
+	}).collect();
+	// Closures: over a value, over a pointer, over a variable they
+	// change, over another closure, and one that makes more.
+	var counters: List<fn() int> = [];
+	var readers: List<fn() string> = [];
+	for i in n {
+		var count = i;
+		val l = leaf(i);
+		val label = fmt.sprint("closure-", i);
+		val inner = () => l.name + "/" + label;
+		counters.push(() => {
+			count += 1;
+			return count;
+		});
+		readers.push(() => inner() + "/" + fmt.sprint(count));
+	}
+	churn();
+	for i in n {
+		test.eq(t, values[i].title(), titleOf(i));
+		test.isTrue(t, isAny(anys[i], i), fmt.sprint("the any ", i));
+		test.eq(t, counters[i](), i + 1);
+		if i % 500 == 0 {
+			runtime.GC();
+		}
+		test.eq(t, counters[i](), i + 2);
+		test.eq(t, readers[i](), fmt.sprint("leaf-", i, "/closure-", i, "/", i + 2));
+	}
+}
+
+pub fn testCollectCollections(t: *testing.T) {
+	val n = 5000;
+	// Maps: by string and by number, of pointers, of lists, of maps;
+	// grown from nothing, with deletions, so their tables are rebuilt
+	// while what they hold is all that holds it.
+	var byName: Map<string, *Leaf> = {};
+	var byNumber: Map<int, List<*Leaf>> = {};
+	var nested: Map<string, Map<int, string>> = {};
+	var byPointer: Map<*Leaf, string> = {};
+	var set = setOf<string>();
+	var pointers = setOf<*Leaf>();
+	var lists: List<List<*Leaf>> = [];
+	var all: List<*Leaf> = [];
+	for i in n {
+		val l = leaf(i);
+		all.push(l);
+		byName[l.name] = l;
+		byNumber[i] = [l, leaf(i + 1)];
+		nested[fmt.sprint("m", i % 50)] = nested.get(fmt.sprint("m", i % 50)).unwrap({});
+		nested[fmt.sprint("m", i % 50)][i] = fmt.sprint("nested-", i);
+		byPointer[l] = fmt.sprint("of-", i);
+		set.add(fmt.sprint("member-", i));
+		pointers.add(l);
+		lists.push(rangeOf(0, i % 7).map(j => leaf(i + j)).collect());
+		if i % 3 == 0 {
+			delete(byName, fmt.sprint("leaf-", i / 3 * 2));
+			delete(byNumber, i / 3 * 2);
+		}
+		if i % 1000 == 999 {
+			runtime.GC();
+		}
+	}
+	churn();
+	var gone = 0;
+	for i in n {
+		val deleted = i % 2 == 0 && i / 2 * 3 < n;
+		match byName.get(fmt.sprint("leaf-", i)) {
+			Some(l) => test.isTrue(t, !deleted && isLeaf(l, i), fmt.sprint("byName ", i)),
+			None => {
+				test.isTrue(t, deleted, fmt.sprint("byName lost ", i));
+				gone++;
+			}
+		}
+		match byNumber.get(i) {
+			Some(ls) => test.isTrue(t, !deleted && len(ls) == 2 && isLeaf(ls[0], i) && isLeaf(ls[1], i + 1), fmt.sprint("byNumber ", i)),
+			None => test.isTrue(t, deleted, fmt.sprint("byNumber lost ", i)),
+		}
+		test.eqSome(t, nested[fmt.sprint("m", i % 50)].get(i), fmt.sprint("nested-", i));
+		test.eqSome(t, byPointer.get(all[i]), fmt.sprint("of-", i));
+		test.isTrue(t, set.contains(fmt.sprint("member-", i)) && pointers.contains(all[i]));
+		test.eq(t, len(lists[i]), i % 7);
+		for j, l in lists[i] {
+			test.isTrue(t, isLeaf(l, i + j));
+		}
+	}
+	test.eq(t, (len(byName), len(byNumber), set.len(), pointers.len(), len(nested)), (n - gone, n - gone, n, n, 50));
+	// A map read while it is walked and collected.
+	var seen = 0;
+	for name, l in byName {
+		if seen % 500 == 0 {
+			runtime.GC();
+		}
+		test.eq(t, name, l.name);
+		seen++;
+	}
+	test.eq(t, seen, n - gone);
+	// A list that grows by appending to slices of itself: what the old
+	// arrays held is held by the new.
+	var grown: List<*Leaf> = [];
+	for i in 20_000 {
+		grown.push(leaf(i));
+		if i % 5000 == 4999 {
+			grown = grown[1000:].concat([]);
+			runtime.GC();
+		}
+	}
+	test.isTrue(t, isLeaf(grown[0], 4000) && isLeaf(grown[len(grown) - 1], 19_999));
+}
+
+pub fn testCollectStrings(t: *testing.T) {
+	// Strings: built, sliced (a slice holds the whole), joined, turned
+	// to bytes and back, interpolated.
+	val n = 3000;
+	var whole: List<string> = [];
+	var parts: List<string> = [];
+	var bytes: List<Bytes> = [];
+	var built: List<string> = [];
+	for i in n {
+		val s = fmt.sprint("the string number ", i, " of ", n);
+		whole.push(s);
+		parts.push(s[11:18 + len(fmt.sprint(i))]);
+		bytes.push(Bytes(s.toUpper()));
+		var b = text.Builder();
+		for j in 1 + i % 5 {
+			b.add(`<${i}:${j}>`);
+		}
+		built.push(b.string());
+	}
+	churn();
+	for i in n {
+		test.eq(t, whole[i], fmt.sprint("the string number ", i, " of ", n));
+		test.eq(t, parts[i], fmt.sprint("number ", i));
+		test.eq(t, string(bytes[i]), fmt.sprint("THE STRING NUMBER ", i, " OF ", n));
+		test.eq(t, built[i], text.join(rangeOf(0, 1 + i % 5).map(j => fmt.sprint("<", i, ":", j, ">")), ""));
+	}
+}
+
+fn leaves(from: int) Iterator<*Leaf> {
+	var i = from;
+	loop {
+		// What the generator holds between values: a pointer, a
+		// string, a list.
+		val l = leaf(i);
+		val label = fmt.sprint("gen-", i);
+		val both = [l, leaf(i + 1)];
+		yield l;
+		if label != fmt.sprint("gen-", i) || !isLeaf(both[1], i + 1) || !isLeaf(l, i) {
+			yield leaf(-1);
+		}
+		i++;
+	}
+}
+
+fn chained(depth: int, from: int) Iterator<*Leaf> {
+	if depth == 0 {
+		yield ...leaves(from).take(3);
+		return;
+	}
+	yield leaf(from);
+	yield ...chained(depth - 1, from + 1);
+}
+
+pub fn testCollectGenerators(t: *testing.T) {
+	// Generators stopped between two values while the collector runs:
+	// what their bodies hold is held.
+	struct Pulled {
+		next: fn() Option<*Leaf>,
+		stop: fn(),
+	}
+	val gens = rangeOf(0, 200).map(i => {
+		val next, stop = iter.pull(leaves(i * 1000));
+		return Pulled(next: next, stop: stop);
+	}).collect();
+	for round in 20 {
+		for i, g in gens {
+			val l = test.some(t, g.next());
+			test.isTrue(t, isLeaf(l, i * 1000 + round), fmt.sprint("generator ", i, " round ", round));
+		}
+		if round % 5 == 0 {
+			churn();
+		} else {
+			runtime.GC();
+		}
+	}
+	val before = runtime.NumTasks();
+	for g in gens {
+		g.stop();
+	}
+	// Lazy chains of iterators, a generator of generators, and one
+	// dropped half way (nobody stops it: the collector takes it).
+	for i in 200 {
+		val got = leaves(i).filter(l => l.n % 2 == 0).map(l => l.name).take(50).collect();
+		test.eq(t, (len(got), got[49]), (50, fmt.sprint("leaf-", i + i % 2 + 98)));
+		test.eq(t, chained(10, i).map(l => l.n).collect(), rangeOf(i, i + 13).collect());
+		for l in leaves(i) {
+			if l.n > i + 3 {
+				break;
+			}
+		}
+		if i % 50 == 0 {
+			runtime.GC();
+		}
+	}
+	noTasksLeft(t, before);
+}
+
+struct Grid<T any, N const int> {
+	cells: Array<T, N>,
+	name: string,
+}
+
+fn grid<T any, N const int>(name: string, make: fn(i: int) T) *Grid<T, N> {
+	var g = &Grid<T, N>(name: name);
+	for i in N {
+		g.cells[i] = make(i);
+	}
+	return g;
+}
+
+pub fn testCollectArrays(t: *testing.T) {
+	// Arrays whose length is a type's constant: of pointers, of
+	// strings, of enums, of arrays; in the heap and in a frame.
+	val pointers = rangeOf(0, 300).map(i => grid<?*Leaf, 5>(fmt.sprint("p", i), j => Some(leaf(i * 10 + j)))).collect();
+	val strings = rangeOf(0, 300).map(i => grid<string, 17>(fmt.sprint("s", i), j => fmt.sprint("cell-", i, "-", j))).collect();
+	val shapes = rangeOf(0, 300).map(i => grid<Shape, 10>(fmt.sprint("e", i), j => shape(i * 10 + j))).collect();
+	var local: Array<Array<?*Leaf, 4>, 4>;
+	for i in 4 {
+		for j in 4 {
+			local[i][j] = Some(leaf(i * 4 + j));
+		}
+	}
+	val tuples = rangeOf(0, 1000).map(i => (leaf(i), fmt.sprint("tuple-", i), i, Some(leaf(i + 1)))).collect();
+	churn();
+	for i in 300 {
+		test.eq(t, (pointers[i].name, strings[i].name, shapes[i].name), (fmt.sprint("p", i), fmt.sprint("s", i), fmt.sprint("e", i)));
+		for j in 5 {
+			test.isTrue(t, pointers[i].cells[j].map(l => isLeaf(l, i * 10 + j)).unwrap(false));
+		}
+		for j in 17 {
+			test.eq(t, strings[i].cells[j], fmt.sprint("cell-", i, "-", j));
+		}
+		for j in 10 {
+			test.isTrue(t, isShape(shapes[i].cells[j], i * 10 + j));
+		}
+	}
+	for i in 4 {
+		for j in 4 {
+			test.isTrue(t, local[i][j].map(l => isLeaf(l, i * 4 + j)).unwrap(false));
+		}
+	}
+	for i, tu in tuples {
+		test.isTrue(t, isLeaf(tu.0, i) && tu.1 == fmt.sprint("tuple-", i) && tu.2 == i && tu.3.map(l => isLeaf(l, i + 1)).unwrap(false));
+	}
+}
+
+pub fn testCollectTasks(t: *testing.T) {
+	// A task's result is kept by its Task until it is read, long after
+	// the task is gone; what a waiting task holds is held by its stack.
+	val tasks = rangeOf(0, 2000).map(i => sync.spawn(() => (leaf(i), shape(i)))).collect();
+	val gate = sync.Channel<void>();
+	val waiting = rangeOf(0, 500).map(i => sync.spawn(() => {
+		val l = leaf(i);
+		val s = shape(i);
+		val e = expr(3, i);
+		gate.receive();
+		return isLeaf(l, i) && isShape(s, i) && show(e) == show(expr(3, i));
+	})).collect();
+	for task in tasks {
+		task.wait();
+	}
+	churn();
+	gate.close();
+	for i, task in tasks {
+		val got = task.wait();
+		test.isTrue(t, isLeaf(got.0, i) && isShape(got.1, i), fmt.sprint("the result of task ", i));
+	}
+	for i, task in waiting {
+		test.isTrue(t, task.wait(), fmt.sprint("what task ", i, " held while it waited"));
+	}
+}
+
+pub fn testCollectUnderLoad(t: *testing.T) {
+	// All of it at once: tasks that build and read every kind of value
+	// while another collects without rest, on one processor and on
+	// several.
+	val before = runtime.NumTasks();
+	for procs in procCounts() {
+		withProcs(procs, () => {
+			val stop = sync.atomicInt();
+			val collector = sync.spawn(() => {
+				for stop.load() == 0 {
+					runtime.GC();
+					runtime.Yield();
+				}
+			});
+			val rounds = if testing.short() { 3 } else { 10 };
+			val workers = rangeOf(0, 8).map(w => sync.spawn(() => {
+				var bad: List<string> = [];
+				for round in rounds {
+					val base = w * 1000 + round * 10;
+					val shapes = rangeOf(base, base + 200).map(i => shape(i)).collect();
+					val exprs = rangeOf(base, base + 10).map(i => expr(5, i)).collect();
+					var m: Map<string, Shape> = {};
+					for i in 200 {
+						m[fmt.sprint(base + i)] = shapes[i];
+					}
+					val next, stopGen = iter.pull(leaves(base));
+					val first = next();
+					val names = rangeOf(base, base + 50).map(i => named(i)).collect();
+					runtime.Yield();
+					for i in 200 {
+						if !isShape(shapes[i], base + i) || !isShape(m[fmt.sprint(base + i)], base + i) {
+							bad.push(fmt.sprint("shape ", base + i));
+						}
+					}
+					for i in 10 {
+						if show(exprs[i]) != show(expr(5, base + i)) {
+							bad.push(fmt.sprint("expr ", base + i));
+						}
+					}
+					for i in 50 {
+						if names[i].title() != titleOf(base + i) {
+							bad.push(fmt.sprint("named ", base + i));
+						}
+					}
+					val second = next();
+					if !first.map(l => isLeaf(l, base)).unwrap(false) || !second.map(l => isLeaf(l, base + 1)).unwrap(false) {
+						bad.push(fmt.sprint("generator ", base));
+					}
+					stopGen();
+				}
+				return bad;
+			})).collect();
+			for worker in workers {
+				test.eq(t, worker.wait(), []);
+			}
+			stop.store(1);
+			collector.wait();
+		});
+	}
+	noTasksLeft(t, before);
+}
+
+pub fn testFinalizerAndCleanup(t: *testing.T) {
+	// A finalizer runs once its value is unreachable, and not before;
+	// the collector's own tasks run it.
+	val finalized = sync.atomicInt();
+	var kept: List<*Leaf> = [];
+	fn() {
+		for i in 100 {
+			val l = leaf(i);
+			runtime.SetFinalizer(l, (l: *Leaf) => {
+				if isLeaf(l, i) {
+					finalized.add(1);
+				}
+			});
+			if i % 2 == 0 {
+				kept.push(l);
+			}
+		}
+	}();
+	eventually(t, "the finalizers of the 50 dropped values", () => {
+		runtime.GC();
+		return finalized.load() >= 50;
+	});
+	runtime.GC();
+	test.eq(t, finalized.load(), i64(50));
+	for i, l in kept {
+		test.isTrue(t, isLeaf(l, i * 2));
+	}
+	runtime.KeepAlive(kept);
+}
+
+pub fn testHeapReturnsToBaseline(t: *testing.T) {
+	// Memory that is dropped is found: after rounds that each make and
+	// drop 32 MB, the heap is no larger than after the first.
+	val round = () => {
+		var junk: List<List<*Leaf>> = [];
+		for i in 400 {
+			junk.push(rangeOf(0, 1000).map(j => leaf(j)).collect());
+			if i % 8 == 7 {
+				junk = [];
+			}
+		}
+		junk = [];
+		runtime.GC();
+		runtime.GC();
+		var m: runtime.MemStats;
+		runtime.ReadMemStats(&m);
+		return i64(m.HeapAlloc);
+	};
+	val first = round();
+	var last = first;
+	for i in 4 {
+		last = round();
+	}
+	test.isTrue(t, last < first + (8 << 20), fmt.sprintf("the heap grew from %d to %d bytes over rounds that keep nothing", first, last));
+}

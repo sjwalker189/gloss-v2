@@ -1,0 +1,300 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package runtimetest;
+
+import std.fmt;
+import std.runtime;
+import std.sync;
+import std.test;
+import std.testing;
+import std.time;
+
+// Channels and select.
+
+pub fn testUnbufferedChannel(t: *testing.T) {
+	// A send waits for its receiver: the sender is not past the send
+	// before the value has been taken.
+	val c = sync.Channel<int>();
+	val sent = sync.atomicInt();
+	val sender = sync.spawn(() => {
+		for i in 100 {
+			c.send(i);
+			sent.add(1);
+		}
+		c.close();
+	});
+	for i in 100 {
+		test.isTrue(t, sent.load() <= i64(i), "a send returned before its value was received");
+		test.eqSome(t, c.receive(), i);
+	}
+	test.none(t, c.receive());
+	test.none(t, c.receive());
+	sender.wait();
+}
+
+pub fn testBufferedChannel(t: *testing.T) {
+	val c = sync.Channel<string>(3);
+	test.eq(t, (len(c), cap(c)), (0, 3));
+	for s in ["a", "b", "c"] {
+		c.send(s);
+	}
+	test.eq(t, len(c), 3);
+	// Full: a fourth send waits for room.
+	val fourth = sync.spawn(() => { c.send("d"); });
+	_ = time.sleep(time.Millisecond);
+	test.isTrue(t, !fourth.done(), "a send to a full channel waits");
+	test.isTrue(t, !sync.select(c.onSend("e", () => true), sync.otherwise(() => false)), "a full channel is not ready to send to");
+	// In the order sent.
+	test.eqSome(t, c.receive(), "a");
+	fourth.wait();
+	c.close();
+	// Closed: what is in it still comes, then nothing.
+	var rest: List<string> = [];
+	for v in c {
+		rest.push(v);
+	}
+	test.eq(t, rest, ["b", "c", "d"]);
+	test.none(t, c.receive());
+}
+
+pub fn testChannelClose(t: *testing.T) {
+	// A close wakes every task waiting to receive.
+	val c = sync.Channel<int>();
+	val waiting = rangeOf(0, 50).map(_ => sync.spawn(() => c.receive().isNone())).collect();
+	_ = time.sleep(time.Millisecond);
+	c.close();
+	for w in waiting {
+		test.isTrue(t, w.wait(), "a receiver woken by close gets nothing");
+	}
+	// What cannot be done to a closed channel is a panic, which can be
+	// recovered; so is a send that was waiting when the close came.
+	test.eq(t, fmt.sprint(test.panics(t, () => { c.send(1); })), "send on closed channel");
+	test.eq(t, fmt.sprint(test.panics(t, () => { c.close(); })), "close of closed channel");
+	val full = sync.Channel<int>(1);
+	full.send(1);
+	val blocked = sync.spawn(() => {
+		var what = "";
+		fn() {
+			defer fn() { what = fmt.sprint(recover()); }();
+			full.send(2);
+		}();
+		return what;
+	});
+	_ = time.sleep(time.Millisecond);
+	full.close();
+	test.eq(t, blocked.wait(), "send on closed channel");
+	test.eqSome(t, full.receive(), 1);
+	test.none(t, full.receive());
+}
+
+pub fn testChannelManyToMany(t: *testing.T) {
+	// Every value sent is received once, whatever the buffer and
+	// however many processors.
+	val before = runtime.NumTasks();
+	for procs in procCounts() {
+		for buffer in [0, 1, 64] {
+			withProcs(procs, () => {
+				val c = sync.Channel<int>(buffer);
+				val senders, receivers, each = 8, 8, 500;
+				val sending = rangeOf(0, senders).map(s => sync.spawn(() => {
+					for i in each {
+						c.send(s * each + i);
+					}
+				})).collect();
+				val receiving = rangeOf(0, receivers).map(_ => sync.spawn(() => {
+					var sum, n = 0, 0;
+					for v in c {
+						sum += v;
+						n++;
+					}
+					return (sum, n);
+				})).collect();
+				for s in sending {
+					s.wait();
+				}
+				c.close();
+				var sum, n = 0, 0;
+				for r in receiving {
+					val got = r.wait();
+					sum += got.0;
+					n += got.1;
+				}
+				val total = senders * each;
+				test.eq(t, (n, sum), (total, total * (total - 1) / 2));
+			});
+		}
+	}
+	noTasksLeft(t, before);
+}
+
+pub fn testChannelOrderPerSender(t: *testing.T) {
+	// One sender's values arrive in the order it sent them.
+	val c = sync.Channel<(int, int)>(4);
+	val senders = rangeOf(0, 4).map(s => sync.spawn(() => {
+		for i in 1000 {
+			c.send((s, i));
+		}
+	})).collect();
+	sync.spawn(() => {
+		for s in senders {
+			s.wait();
+		}
+		c.close();
+	});
+	var next = [0, 0, 0, 0];
+	for v in c {
+		test.eq(t, v.1, next[v.0]);
+		next[v.0]++;
+	}
+	test.eq(t, next, [1000, 1000, 1000, 1000]);
+}
+
+pub fn testChannelOfPointers(t: *testing.T) {
+	// Values waiting in a channel's buffer are held by it through
+	// collections.
+	struct Box {
+		label: string,
+		n: int,
+	}
+	val c = sync.Channel<*Box>(256);
+	for i in 256 {
+		c.send(&Box(label: fmt.sprint("box ", i), n: i));
+	}
+	churn();
+	for i in 256 {
+		val b = test.some(t, c.receive());
+		test.eq(t, (b.label, b.n), (fmt.sprint("box ", i), i));
+	}
+}
+
+pub fn testSelect(t: *testing.T) {
+	val a = sync.Channel<int>(1);
+	val b = sync.Channel<string>(1);
+	// Nothing ready.
+	test.eq(t, sync.select(
+		a.onReceive(_ => "a"),
+		b.onReceive(_ => "b"),
+		sync.otherwise(() => "nothing"),
+	), "nothing");
+	b.send("x");
+	test.eq(t, sync.select(
+		a.onReceive(_ => "a"),
+		b.onReceive(v => "b " + v.unwrap("")),
+		sync.otherwise(() => "nothing"),
+	), "b x");
+	// A send case, taken when there is room and not when there is none.
+	test.eq(t, sync.select(a.onSend(1, () => "sent"), sync.otherwise(() => "full")), "sent");
+	test.eq(t, sync.select(a.onSend(2, () => "sent"), sync.otherwise(() => "full")), "full");
+	test.eqSome(t, a.receive(), 1);
+	// A closed channel is always ready to receive from.
+	a.close();
+	test.eq(t, sync.select(a.onReceive(v => v.isNone()), b.onReceive(_ => false)), true);
+	// A select that waits is woken by the case that comes.
+	val later = sync.Channel<int>();
+	val never = sync.Channel<int>();
+	sync.spawn(() => {
+		_ = time.sleep(time.Millisecond);
+		later.send(7);
+	});
+	test.eq(t, sync.select(never.onReceive(_ => -1), later.onReceive(v => v.unwrap(0))), 7);
+	// And by a timeout.
+	val start = time.now();
+	test.eq(t, sync.select(
+		never.onReceive(_ => "value"),
+		sync.after(5 * time.Millisecond).onReceive(_ => "timeout"),
+	), "timeout");
+	test.isTrue(t, time.since(start) >= 5 * time.Millisecond, "the timeout came early");
+}
+
+pub fn testSelectIsFair(t: *testing.T) {
+	// Of cases that are all ready, each is chosen some of the time:
+	// 4 cases, 4000 selects, about 1000 each. Fewer than 700 for one
+	// is 12 standard deviations out.
+	val chans = rangeOf(0, 4).map(_ => sync.Channel<int>(1)).collect();
+	var counts = [0, 0, 0, 0];
+	for round in 4000 {
+		for c in chans {
+			sync.select(c.onSend(round, () => void()), sync.otherwise(() => void()));
+		}
+		val i = sync.select(
+			chans[0].onReceive(_ => 0),
+			chans[1].onReceive(_ => 1),
+			chans[2].onReceive(_ => 2),
+			chans[3].onReceive(_ => 3),
+		);
+		counts[i]++;
+	}
+	for n in counts {
+		test.isTrue(t, n > 700, fmt.sprintf("select chose its cases %v times", counts));
+	}
+	// The same through a list of cases, which select takes by reflection.
+	counts = [0, 0, 0, 0];
+	for round in 4000 {
+		for c in chans {
+			sync.select(c.onSend(round, () => void()), sync.otherwise(() => void()));
+		}
+		val cases = rangeOf(0, 4).map(i => chans[i].onReceive(_ => i)).collect();
+		counts[sync.select(...cases)]++;
+	}
+	for n in counts {
+		test.isTrue(t, n > 700, fmt.sprintf("select over a list chose its cases %v times", counts));
+	}
+}
+
+pub fn testSelectManyCases(t: *testing.T) {
+	// A select over 100 channels, 100 tasks each sending to one: every
+	// value comes through the one select.
+	val before = runtime.NumTasks();
+	val chans = rangeOf(0, 100).map(_ => sync.Channel<int>()).collect();
+	val cases = chans.map(c => c.onReceive(v => v.unwrap(-1))).collect();
+	for i, c in chans {
+		sync.spawn(() => {
+			for j in 20 {
+				c.send(i * 20 + j);
+			}
+		});
+	}
+	var seen = make(List<bool>, 2000);
+	for round in 2000 {
+		val v = sync.select(...cases);
+		test.isTrue(t, v >= 0 && !seen[v], "a value came twice or not at all");
+		seen[v] = true;
+	}
+	noTasksLeft(t, before);
+}
+
+pub fn testSelectSendAndReceiveRace(t: *testing.T) {
+	// Tasks that select between sending and receiving on the same two
+	// channels: what is sent is what is received.
+	for procs in procCounts() {
+		withProcs(procs, () => {
+			val a = sync.Channel<int>();
+			val b = sync.Channel<int>(2);
+			val sent = sync.atomicInt();
+			val received = sync.atomicInt();
+			val done = sync.Channel<void>();
+			val tasks = rangeOf(0, 8).map(_ => sync.spawn(() => {
+				for {
+					val stop = sync.select(
+						a.onSend(1, () => { sent.add(1); return false; }),
+						b.onSend(1, () => { sent.add(1); return false; }),
+						a.onReceive(_ => { received.add(1); return false; }),
+						b.onReceive(_ => { received.add(1); return false; }),
+						done.onReceive(_ => true),
+					);
+					if stop {
+						return;
+					}
+				}
+			})).collect();
+			eventually(t, "20000 values through the selects", () => received.load() > 20_000);
+			done.close();
+			for task in tasks {
+				task.wait();
+			}
+			test.eq(t, sent.load(), received.load() + i64(len(b)));
+		});
+	}
+}

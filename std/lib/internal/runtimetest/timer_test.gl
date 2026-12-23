@@ -1,0 +1,145 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package runtimetest;
+
+import std.fmt;
+import std.runtime;
+import std.sync;
+import std.test;
+import std.testing;
+import std.time;
+
+// Timers and sleep. A test here asserts that nothing is early and that
+// everything comes; how late a timer may be on a busy machine it does
+// not say.
+
+pub fn testSleep(t: *testing.T) {
+	for d in [0 * time.Millisecond, time.Microsecond, time.Millisecond, 10 * time.Millisecond] {
+		val start = time.now();
+		test.isTrue(t, time.sleep(d).isOk());
+		test.isTrue(t, time.since(start) >= d, "woke before " + d.string());
+	}
+	// A sleep of no time or less returns at once.
+	val start = time.now();
+	test.isTrue(t, time.sleep(-time.Hour).isOk());
+	test.isTrue(t, time.since(start) < patience);
+}
+
+pub fn testManyTimers(t: *testing.T) {
+	// Thousands of sleeping tasks with their timers in every order:
+	// each wakes, none early, on one processor and on several.
+	val before = runtime.NumTasks();
+	for procs in procCounts() {
+		withProcs(procs, () => {
+			val n = 4000;
+			val early = sync.atomicInt();
+			val tasks = rangeOf(0, n).map(i => sync.spawn(() => {
+				// 0 to 19.75 ms, neither rising nor falling with i.
+				val d = time.Duration(i * 7919 % 80) * 250 * time.Microsecond;
+				val start = time.now();
+				_ = time.sleep(d);
+				if time.since(start) < d {
+					early.add(1);
+				}
+			})).collect();
+			for task in tasks {
+				task.wait();
+			}
+			test.eq(t, early.load(), i64(0));
+		});
+	}
+	noTasksLeft(t, before);
+}
+
+pub fn testTimersInOrder(t: *testing.T) {
+	// Sleepers started together wake in the order of their durations
+	// when those are far enough apart.
+	val woke = sync.Channel<int>(8);
+	val start = sync.Channel<void>();
+	val tasks = [40, 10, 30, 0, 20].map(ms => sync.spawn(() => {
+		start.receive();
+		_ = time.sleep(time.Duration(ms) * time.Millisecond);
+		woke.send(ms);
+	})).collect();
+	_ = time.sleep(time.Millisecond);
+	start.close();
+	var order: List<int> = [];
+	for i in 5 {
+		order.push(test.some(t, woke.receive()));
+	}
+	test.eq(t, order, [0, 10, 20, 30, 40]);
+	for task in tasks {
+		task.wait();
+	}
+}
+
+pub fn testAfter(t: *testing.T) {
+	val start = time.now();
+	val at = test.some(t, sync.after(5 * time.Millisecond).receive());
+	test.isTrue(t, time.since(start) >= 5 * time.Millisecond, "after came early");
+	test.isTrue(t, !at.isBefore(start), "after's instant is before it was asked for");
+	// Many at once, most of which nobody waits for: they cost nothing
+	// once they are dropped.
+	val before = runtime.NumTasks();
+	for i in 2000 {
+		val c = sync.after(time.Duration(i % 10) * time.Millisecond);
+		if i % 100 == 0 {
+			test.isTrue(t, c.receive().isSome());
+		}
+	}
+	noTasksLeft(t, before);
+}
+
+pub fn testTimeoutCancelsSleep(t: *testing.T) {
+	// A deadline wakes a sleep: thousands of them, their deadlines
+	// before and after their sleeps' ends, each one way or the other.
+	val wrong = sync.atomicInt();
+	val tasks = rangeOf(0, 2000).map(i => sync.spawn(() => {
+		val first = i % 2 == 0;
+		val limit, nap = if first { (time.Millisecond, time.Hour) } else { (time.Hour, time.Millisecond) };
+		val r = sync.withTimeout(limit, () => time.sleep(nap));
+		if r.isErr() != first {
+			wrong.add(1);
+		}
+	})).collect();
+	within(t, "2000 sleeps under deadlines", () => {
+		for task in tasks {
+			task.wait();
+		}
+	});
+	test.eq(t, wrong.load(), i64(0));
+}
+
+pub fn testTimersUnderCollection(t: *testing.T) {
+	// Timers set, fired and dropped while the collector runs.
+	val stop = sync.atomicInt();
+	val collector = sync.spawn(() => {
+		var n = 0;
+		for stop.load() == 0 {
+			runtime.GC();
+			n++;
+		}
+		return n;
+	});
+	val fired = sync.atomicInt();
+	val never = sync.Channel<int>();
+	val tasks = rangeOf(0, 200).map(i => sync.spawn(() => {
+		for j in 20 {
+			val got = sync.select(
+				sync.after(time.Duration(j % 3) * time.Millisecond).onReceive(_ => fmt.sprint(i, " ", j)),
+				never.onReceive(_ => "never"),
+			);
+			if got == fmt.sprint(i, " ", j) {
+				fired.add(1);
+			}
+		}
+	})).collect();
+	for task in tasks {
+		task.wait();
+	}
+	stop.store(1);
+	test.isTrue(t, collector.wait() > 0);
+	test.eq(t, fired.load(), i64(200 * 20));
+}

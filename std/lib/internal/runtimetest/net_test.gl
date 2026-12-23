@@ -1,0 +1,210 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package runtimetest;
+
+import std.fmt;
+import std.net;
+import std.runtime;
+import std.sync;
+import std.test;
+import std.testing;
+import std.time;
+
+// The network poller: tasks that wait for sockets, which the runtime
+// parks and the system's poller (kqueue, epoll) wakes. Everything is on
+// the loopback interface, at a port the system picks.
+//
+// The tests make some 600 connections between them and no more: a
+// closed connection keeps its port for a while, a system has a few
+// thousand to give (macOS 16,000), and a run that repeats these tests
+// many times (scripts/runtime-stress.sh) must not use them up.
+
+// echo serves l: each connection gets back what it sends.
+fn echo(l: net.Listener) {
+	for {
+		val conn = match l.accept() {
+			Ok(c) => c,
+			Err(_) => return, // the listener was closed
+		};
+		sync.spawn(() => {
+			defer conn.close();
+			var buf = make(List<u8>, 4096);
+			for {
+				match conn.read(buf) {
+					Ok(Some(n)) => {
+						if conn.write(buf[:n]).isErr() {
+							return;
+						}
+					}
+					_ => return,
+				}
+			}
+		});
+	}
+}
+
+// exchange sends message over a new connection, piece by piece, and
+// returns what comes back.
+fn exchange(port: int, message: string) Result<string, string> {
+	val conn = match net.connect("127.0.0.1", port) {
+		Ok(c) => c,
+		Err(e) => return Err("connect: " + e.error()),
+	};
+	defer conn.close();
+	val data = Bytes(message);
+	var got: List<u8> = [];
+	var buf = make(List<u8>, 1024);
+	var sent = 0;
+	for sent < len(data) {
+		val n = min(len(data) - sent, 1 + sent % 700);
+		if val Err(e) = conn.write(data[sent:sent + n]) {
+			return Err("write: " + e.error());
+		}
+		sent += n;
+		// Read as much back: the server never has more than a piece
+		// to hold.
+		for len(got) < sent {
+			match conn.read(buf) {
+				Ok(Some(k)) => got.push(...buf[:k]),
+				Ok(None) => return Err("the server closed the connection"),
+				Err(e) => return Err("read: " + e.error()),
+			}
+		}
+	}
+	return Ok(string(got));
+}
+
+pub fn testManyConnections(t: *testing.T) {
+	val before = runtime.NumTasks();
+	for procs in procCounts() {
+		withProcs(procs, () => {
+			val l = test.ok(t, net.listen(0, "127.0.0.1"));
+			val port = l.address().port;
+			val server = sync.spawn(() => { echo(l); });
+			// 100 connections at once, each a conversation of some
+			// kilobytes in pieces. (No more: a listener's queue of
+			// those it has not yet accepted is 128 where it is
+			// shortest, and connections beyond it are refused.)
+			val clients = rangeOf(0, 100).map(i => sync.spawn(() => {
+				val message = fmt.sprint("client ", i, ": ").repeat(50 + i);
+				return exchange(port, message).map(got => got == message);
+			})).collect();
+			for c in clients {
+				test.eqOk(t, c.wait(), true);
+			}
+			l.close();
+			server.wait();
+		});
+	}
+	noTasksLeft(t, before);
+}
+
+pub fn testConnectionsOneAfterAnother(t: *testing.T) {
+	// Descriptors are used again as connections close: a wakeup meant
+	// for an old connection must not reach the new one that has its
+	// number.
+	val l = test.ok(t, net.listen(0, "127.0.0.1"));
+	val port = l.address().port;
+	val server = sync.spawn(() => { echo(l); });
+	val workers = rangeOf(0, 4).map(w => sync.spawn(() => {
+		for i in 50 {
+			val message = fmt.sprint("worker ", w, " message ", i);
+			val got = exchange(port, message);
+			if got != Ok(message) {
+				return fmt.sprint("worker ", w, " message ", i, ": ", got);
+			}
+		}
+		return "";
+	})).collect();
+	for w in workers {
+		test.eq(t, w.wait(), "");
+	}
+	l.close();
+	server.wait();
+}
+
+pub fn testReadDeadlines(t: *testing.T) {
+	// Readers with nothing to read, each under a deadline of its own:
+	// every one is woken by its deadline, and none before it.
+	val before = runtime.NumTasks();
+	val l = test.ok(t, net.listen(0, "127.0.0.1"));
+	val port = l.address().port;
+	val held = sync.guard<List<net.Conn>>([]);
+	val server = sync.spawn(() => {
+		for {
+			match l.accept() {
+				Ok(c) => held.change(cs => { cs.push(c); }), // kept open, never written to
+				Err(_) => return,
+			}
+		}
+	});
+	val readers = rangeOf(0, 50).map(i => sync.spawn(() => {
+		val conn = match net.connect("127.0.0.1", port) {
+			Ok(c) => c,
+			Err(e) => return "connect: " + e.error(),
+		};
+		defer conn.close();
+		val limit = time.Duration(1 + i % 20) * time.Millisecond;
+		val start = time.now();
+		val r = sync.withTimeout(limit, () => conn.read(make(List<u8>, 16)));
+		if r.isOk() {
+			return "the read returned with nothing to read";
+		}
+		if time.since(start) < limit {
+			return "the read ended before its deadline";
+		}
+		return "";
+	})).collect();
+	for r in readers {
+		test.eq(t, r.wait(), "");
+	}
+	l.close();
+	server.wait();
+	for c in held.get() {
+		c.close();
+	}
+	noTasksLeft(t, before);
+}
+
+pub fn testCloseWakesReader(t: *testing.T) {
+	// A task waiting to read a connection that another task closes is
+	// woken with an error; one whose other end closes reads the end.
+	val l = test.ok(t, net.listen(0, "127.0.0.1"));
+	val port = l.address().port;
+	val accepted = sync.Channel<net.Conn>(64);
+	val server = sync.spawn(() => {
+		for {
+			match l.accept() {
+				Ok(c) => accepted.send(c),
+				Err(_) => return,
+			}
+		}
+	});
+	for i in 30 {
+		val conn = test.ok(t, net.connect("127.0.0.1", port));
+		val theirs = test.some(t, accepted.receive());
+		val reading = sync.Channel<void>();
+		val reader = sync.spawn(() => {
+			reading.close();
+			return conn.read(make(List<u8>, 16));
+		});
+		reading.receive();
+		if i % 5 == 0 {
+			_ = time.sleep(100 * time.Microsecond); // let it park
+		}
+		if i % 2 == 0 {
+			conn.close();
+			test.isTrue(t, reader.wait().isErr(), "a read of a connection closed under it is an error");
+			theirs.close();
+		} else {
+			theirs.close();
+			test.eqOk(t, reader.wait(), None);
+			conn.close();
+		}
+	}
+	// A listener closed under an accept: the accept is an error.
+	l.close();
+	within(t, "the accept of a closed listener", () => { server.wait(); });
+}
