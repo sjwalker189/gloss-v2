@@ -19,7 +19,7 @@ gloss=$work/gloss/bin/gloss
 "$gloss" version
 mkdir "$work/hello"
 cat >"$work/hello/main.gl" <<'GL'
-import "fmt";
+import std.fmt;
 
 fn main() {
 	val greet = (who: string) => "hello, " + who;
