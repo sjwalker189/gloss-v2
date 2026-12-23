@@ -1,0 +1,236 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package runtimetest;
+
+import std.fmt;
+import std.fs;
+import std.os;
+import std.process;
+import std.regex;
+import std.sync;
+import std.testing;
+import std.text;
+import std.time;
+
+// The program testdata/crasher, built by the first test that runs it
+// and removed by testMain.
+var crasherDir = "";
+var crasherBuilt = sync.lazy<Result<string, string>>(() => {
+	val dir = match fs.tempDir("runtimetest") {
+		Ok(d) => d,
+		Err(e) => return Err(e.error()),
+	};
+	crasherDir = dir;
+	val bin = fs.join(dir, "crasher");
+	// Built with the settings of a plain build, whatever the tests
+	// run under: the compiler is not what is being tested.
+	val build = process.command("gloss", "build", "-o", bin, ".").dir("testdata/crasher").
+		unsetEnv(...runtimeSettings).mergeOutput().allowFailure().run();
+	return match build {
+		Ok(out) if out.code == 0 => Ok(bin),
+		Ok(out) => Err("building testdata/crasher: " + out.stdout),
+		Err(e) => Err("building testdata/crasher: " + e.error()),
+	};
+});
+
+// The variables that change what the runtime of a program does. A run
+// of the crasher has only those its test gives it, but for the ones the
+// whole run is held to (inherited): a test that asserts what a setting
+// does names it itself.
+var runtimeSettings: List<string> = ["GLOSS_TRACEBACK", "GLOSS_GC", "GLOSS_MEMLIMIT", "GLOSS_DEBUG", "GLOSS_MAXPROCS"];
+var inherited: List<string> = ["GLOSS_MAXPROCS", "GLOSS_DEBUG"];
+
+pub fn testMain(m: *testing.M) {
+	val code = m.run();
+	if crasherDir != "" {
+		_ = fs.remove(crasherDir, true);
+	}
+	os.exit(code);
+}
+
+// How a run of the crasher ended.
+struct Ended {
+	code: int,                 // its exit status, -1 if a signal ended it
+	signal: Option<os.Signal>, // the signal that ended it
+	stdout: string,
+	stderr: string,
+}
+
+impl Ended {
+	// lines returns the lines of what it wrote to standard error.
+	fn lines(self) List<string> {
+		return self.stderr.split("\n").collect();
+	}
+}
+
+// A run of the crasher: the scenario and its arguments, and the
+// environment it adds.
+struct Run {
+	args: List<string>,
+	env: List<(string, string)>,
+}
+
+// crasher returns a run of the scenario.
+fn crasher(args: ...string) Run {
+	return Run(args: args, env: []);
+}
+
+// How long a run of the crasher may take. None takes a second on an
+// idle machine but the stack overflow; a loaded one is given room.
+const crasherDeadline = 2 * time.Minute;
+
+impl Run {
+	// with returns the run with the variable set.
+	fn with(self, name: string, value: string) Run {
+		return Run(args: self.args, env: self.env.concat([(name, value)]));
+	}
+
+	fn command(self, t: *testing.T) process.Command {
+		val bin = match crasherBuilt.get() {
+			Ok(b) => b,
+			Err(e) => {
+				t.fatal(e);
+				return process.command("false");
+			}
+		};
+		var c = process.command(bin, ...self.args).allowFailure();
+		for name in runtimeSettings {
+			if !inherited.contains(name) || self.env.any(kv => kv.0 == name) {
+				c = c.unsetEnv(name);
+			}
+		}
+		for kv in self.env {
+			c = c.env(kv.0, kv.1);
+		}
+		return c;
+	}
+
+	// run runs it to its end.
+	fn run(self, t: *testing.T) Ended {
+		val c = self.command(t);
+		return ended(t, sync.withTimeout(crasherDeadline, () => c.run()));
+	}
+
+	// start starts it and returns once it has said it is ready.
+	fn start(self, t: *testing.T) Started {
+		val file = fs.join(t.tempDir(), "notes");
+		val child = match self.command(t).env("CRASHER_NOTES", file).spawn() {
+			Ok(c) => c,
+			Err(e) => {
+				t.fatal(e.error());
+				panic("unreachable");
+			}
+		};
+		val s = Started(child: child, t: t, notes: file);
+		s.wantNotes("ready");
+		return s;
+	}
+}
+
+// A crasher that is running.
+struct Started {
+	child: process.Child,
+	t: *testing.T,
+	notes: string, // the file it notes where it has got to in
+}
+
+impl Started {
+	// wantNotes waits until its notes are the given lines, and fails the
+	// test (and kills it) if they are others or do not come.
+	fn wantNotes(self, lines: ...string) {
+		self.t.helper();
+		val want = text.join(lines.iter(), "\n") + "\n";
+		val limit = time.now().add(crasherDeadline);
+		var got = "";
+		for {
+			got = fs.readText(self.notes).unwrap("");
+			if got == want {
+				return;
+			}
+			if !want.startsWith(got) || time.now().isAfter(limit) {
+				break;
+			}
+			_ = time.sleep(time.Millisecond);
+		}
+		_ = self.child.kill();
+		val end = self.wait();
+		self.t.fatal(fmt.sprintf("the crasher noted %q, want %q; it wrote:\n%s%s", got, want, end.stdout, end.stderr));
+	}
+
+	fn signal(self, s: os.Signal) {
+		if val Err(e) = self.child.signal(s) {
+			self.t.fatal(e.error());
+		}
+	}
+
+	// wait waits for it to end, and kills it if it will not.
+	fn wait(self) Ended {
+		val child = self.child;
+		val done = sync.Channel<bool>(1);
+		sync.spawn(() => {
+			sync.select(
+				done.onReceive(_ => void()),
+				sync.after(crasherDeadline).onReceive(_ => { _ = child.kill(); }),
+			);
+		});
+		val r = child.wait();
+		done.send(true);
+		return ended(self.t, r);
+	}
+}
+
+fn ended(t: *testing.T, r: Result<process.Output, process.Error>) Ended {
+	return match r {
+		Ok(out) => Ended(code: out.code, signal: None, stdout: out.stdout, stderr: out.stderr),
+		Err(Killed(_, s)) => Ended(code: -1, signal: Some(s), stdout: "", stderr: ""),
+		Err(e) => {
+			t.fatal(e.error());
+			Ended(code: -1, signal: None, stdout: "", stderr: "")
+		}
+	};
+}
+
+// wantLine fails the test unless a line of text matches the pattern
+// whole.
+fn wantLine(t: *testing.T, text: string, pattern: string) {
+	t.helper();
+	val rx = regex.must("^(?:" + pattern + ")$");
+	if !text.split("\n").any(l => rx.matches(l)) {
+		t.error(fmt.sprintf("no line matches %s in:\n%s", pattern, text));
+	}
+}
+
+// wantNoLine fails the test if a line of text matches the pattern.
+fn wantNoLine(t: *testing.T, text: string, pattern: string) {
+	t.helper();
+	val rx = regex.must("^(?:" + pattern + ")$");
+	for l in text.split("\n") {
+		if rx.matches(l) {
+			t.error(fmt.sprintf("the line %q matches %s in:\n%s", l, pattern, text));
+			return;
+		}
+	}
+}
+
+// wantCrash fails the test unless the run ended as a Gloss program that
+// fails does: status 2, nothing on standard output but what is given,
+// the message first on standard error, then the trace of the task that
+// failed.
+fn wantCrash(t: *testing.T, e: Ended, first: string, task: string) {
+	t.helper();
+	if e.code != 2 {
+		t.error(fmt.sprintf("exit status %d (signal %v), want 2; it wrote:\n%s", e.code, e.signal.map(s => s.string()), e.stderr));
+		return;
+	}
+	val lines = e.lines();
+	if !regex.must("^(?:" + first + ")$").matches(lines[0]) {
+		t.error(fmt.sprintf("the first line is %q, want %s; it wrote:\n%s", lines[0], first, e.stderr));
+	}
+	wantLine(t, e.stderr, task);
+}
+
+// The header of the trace of a task that was running when it failed.
+const running = `task \d+ \[running\]:`;
+const mainRunning = `task 1 \[running\]:`;
