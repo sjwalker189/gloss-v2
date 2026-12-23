@@ -1,0 +1,1094 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package build;
+
+// The gloss command, end to end: these tests run the installed
+// bin/gloss of the tree in directories of their own, with a build cache
+// and a package cache of their own, and check what it prints and how it
+// exits. They are skipped in a tree with no bin/gloss. gloss watch's
+// (watch_test.gl) are skipped with -short, and the slowest parts (the
+// programs of other systems, building everything again) run only with
+// GLOSS_CMD_TESTS=all, which scripts/check-cmd.sh sets.
+
+import std.fs;
+import std.internal.strings;
+import std.json;
+import std.os;
+import std.process;
+import std.sync;
+import std.sys.host;
+import std.testing;
+import std.text;
+import std.time;
+
+// A cmdEnv is a gloss command with caches of its own.
+struct cmdEnv {
+	bin: string,
+	root: string,
+	cache: string,
+	packages: string,
+	bindir: string,
+}
+
+// A ran is what a command printed and how it exited.
+struct ran {
+	out: string,
+	err: string,
+	code: int,
+	what: string, // the command, for messages
+}
+
+// allCmdTests reports whether the slowest parts are to run too.
+fn allCmdTests() bool {
+	return os.env("GLOSS_CMD_TESTS") == Some("all");
+}
+
+// The caches the tests share, made by the first to want them and
+// removed by testMain.
+var cmdShared: Option<cmdEnv> = None;
+
+// cmdSetup returns the command to test, or skips the test.
+fn cmdSetup(t: *testing.T) cmdEnv {
+	if val Some(e) = cmdShared {
+		return e;
+	}
+	val cfg = match loadConfig() {
+		Ok(c) => c,
+		Err(e) => {
+			t.skip(e);
+			return cmdEnv(bin: "", root: "", cache: "", packages: "", bindir: "");
+		},
+	};
+	val bin = fs.join(cfg.root, "bin", "gloss");
+	if !fs.isFile(bin) || !fs.isFile(cfg.tool("glossc")) {
+		t.skip("no installed gloss command in " + cfg.root);
+	}
+	val dir = match fs.tempDir("gloss-cmd-test") {
+		Ok(d) => fs.clean(d),
+		Err(e) => {
+			t.fatal(e.error());
+			return cmdEnv(bin: "", root: "", cache: "", packages: "", bindir: "");
+		},
+	};
+	val e = cmdEnv(bin: bin, root: cfg.root, cache: fs.join(dir, "cache"), packages: fs.join(dir, "packages"), bindir: fs.join(dir, "bin"));
+	cmdShared = Some(e);
+	return e;
+}
+
+// testMain runs the package's tests, and then removes the caches the
+// command's tests shared.
+pub fn testMain(m: *testing.M) {
+	val code = m.run();
+	if val Some(e) = cmdShared {
+		_ = fs.remove(path: fs.dir(e.cache), recursive: true);
+	}
+	os.exit(code);
+}
+
+impl cmdEnv {
+	// with returns c with this environment's caches, and nothing of the
+	// caller's that the gloss command reads.
+	fn with(self, c: process.Command) process.Command {
+		return c.env("GLOSS_ROOT", self.root).env("GLOSS_CACHE", self.cache).env("GLOSS_PACKAGES", self.packages).env("GLOSS_BIN", self.bindir)
+			.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1")
+			.unsetEnv("GLOSS_OS", "GLOSS_ARCH", "GLOSS_HOT", "GLOSS_CACHE_TRIM", "GLOSS_BOOTSTRAP", "GIT_ALLOW_PROTOCOL")
+			.allowFailure();
+	}
+
+	// command returns gloss with args, to run in dir.
+	fn command(self, dir: string, args: List<string>) process.Command {
+		return self.with(process.command(self.bin, ...args).dir(dir));
+	}
+
+	// runner returns a function that runs gloss in dir.
+	fn runner(self, t: *testing.T, dir: string) glossIn {
+		return glossIn(env: self, t: t, dir: dir);
+	}
+
+	// run runs gloss with args in dir.
+	fn run(self, t: *testing.T, dir: string, args: ...string) ran {
+		return finished(t, "gloss " + strings.join(args.slice(), " "), self.command(dir, args).run());
+	}
+}
+
+// A glossIn runs gloss in one directory.
+struct glossIn {
+	env: cmdEnv,
+	t: *testing.T,
+	dir: string,
+}
+
+impl glossIn {
+	fn run(self, args: ...string) ran {
+		return self.env.run(self.t, self.dir, args...);
+	}
+}
+
+fn finished(t: *testing.T, what: string, r: Result<process.Output, process.Error>) ran {
+	match r {
+		Ok(o) => return ran(out: o.stdout, err: o.stderr, code: o.code, what: what),
+		Err(e) => {
+			t.fatal(what + ": " + e.error());
+			return ran(out: "", err: "", code: -1, what: what);
+		},
+	}
+}
+
+impl ran {
+	// exits checks the exit status.
+	fn exits(self, t: *testing.T, code: int) ran {
+		if self.code != code {
+			t.error(`${self.what}: exit status ${self.code}, want ${code}` + "\nstdout:\n" + self.out + "stderr:\n" + self.err);
+		}
+		return self;
+	}
+
+	// prints checks that standard output has each of the texts.
+	fn prints(self, t: *testing.T, wants: ...string) ran {
+		for w in wants {
+			if !strings.contains(self.out, w) {
+				t.error(`${self.what}: standard output lacks ${text.quote(w)}:` + "\n" + self.out + "stderr:\n" + self.err);
+			}
+		}
+		return self;
+	}
+
+	// says checks that standard error has each of the texts.
+	fn says(self, t: *testing.T, wants: ...string) ran {
+		for w in wants {
+			if !strings.contains(self.err, w) {
+				t.error(`${self.what}: standard error lacks ${text.quote(w)}:` + "\n" + self.err + "stdout:\n" + self.out);
+			}
+		}
+		return self;
+	}
+
+	// lacks checks that neither output has any of the texts.
+	fn lacks(self, t: *testing.T, wants: ...string) ran {
+		for w in wants {
+			if strings.contains(self.out, w) || strings.contains(self.err, w) {
+				t.error(`${self.what}: the output has ${text.quote(w)}:` + "\n" + self.out + self.err);
+			}
+		}
+		return self;
+	}
+
+	// quiet checks that standard output is empty.
+	fn quiet(self, t: *testing.T) ran {
+		if self.out != "" {
+			t.error(`${self.what}: wrote to standard output:` + "\n" + self.out);
+		}
+		return self;
+	}
+
+	// usage checks that the command refused its arguments: status 2,
+	// the usage on standard error, nothing on standard output.
+	fn usage(self, t: *testing.T, wants: ...string) ran {
+		return self.exits(t, 2).quiet(t).says(t, wants...);
+	}
+}
+
+// tmp returns a directory of the test's own, by its real path: the one
+// the gloss command, run in it, takes for its working directory.
+fn tmp(t: *testing.T) string {
+	val dir = t.tempDir();
+	match process.command("pwd", "-P").dir(dir).run() {
+		Ok(o) => return strings.trimSpace(o.stdout),
+		Err(_) => return fs.clean(dir),
+	}
+}
+
+// files writes the files (name, text) below dir.
+fn files(t: *testing.T, dir: string, fs_: ...(string, string)) {
+	for f in fs_ {
+		put(t, fs.join(dir, f.0), f.1);
+	}
+}
+
+const helloMain = "import std.fmt;\n\nfn main() {\n\tfmt.println(\"hello\");\n}\n";
+
+// testCmdUsage checks the command line itself: commands, flags and
+// help topics that don't exist exit with 2 and say how the command is
+// used, on standard error; help is on standard output.
+pub fn testCmdUsage(t: *testing.T) {
+	val g = cmdSetup(t);
+	val dir = t.tempDir();
+	g.run(t, dir).usage(t, "Usage:", "gloss <command> [arguments]");
+	g.run(t, dir, "frobnicate").usage(t, `unknown command "frobnicate"`, "gloss help");
+	g.run(t, dir, "Build").usage(t, `unknown command "Build"`);
+	g.run(t, dir, "help", "frobnicate").usage(t, `unknown help topic "frobnicate"`);
+	for cmd in ["build", "install", "run", "watch", "test", "list", "fmt", "env", "new", "clean", "deps", "update"] {
+		g.run(t, dir, cmd, "-frobnicate").usage(t, "gloss " + cmd + ": unknown flag -frobnicate", "usage: gloss " + cmd, "gloss help " + cmd);
+	}
+	// A flag of another command is not this one's.
+	g.run(t, dir, "build", "-run", "X").usage(t, "unknown flag -run");
+	g.run(t, dir, "run", "-hot", "main.gl").usage(t, "unknown flag -hot");
+	g.run(t, dir, "list", "-c").usage(t, "unknown flag -c");
+	// A flag without its value.
+	g.run(t, dir, "build", "-o").usage(t, "flag needs an argument: -o");
+	g.run(t, dir, "test", "-run").usage(t, "flag needs an argument: -run");
+	g.run(t, dir, "new").usage(t, "owner/name");
+	g.run(t, dir, "new", "a/b", "c", "d").usage(t, "too many arguments");
+	g.run(t, dir, "deps", "extra").usage(t, "deps takes no arguments");
+	g.run(t, dir, "clean", "extra").usage(t, "clean takes no arguments");
+	// Help: the usage, and each command it lists.
+	val top = g.run(t, dir, "help").exits(t, 0).prints(t, "Usage:", "The commands are:");
+	if top.err != "" {
+		t.error("gloss help wrote to standard error: " + top.err);
+	}
+	for flag in ["-h", "-help", "--help"] {
+		if g.run(t, dir, flag).exits(t, 0).out != top.out {
+			t.error(`gloss ${flag} is not gloss help`);
+		}
+	}
+	var n = 0;
+	val listed = strings.cut(top.out, "The commands are:").map(c => c.1).unwrap("");
+	for line in strings.split(strings.cut(listed, "Use \"gloss help").map(c => c.0).unwrap(listed), "\n") {
+		val words = strings.fields(line);
+		if len(words) < 2 {
+			continue;
+		}
+		n++;
+		g.run(t, dir, "help", words[0]).exits(t, 0).prints(t, "usage: gloss " + words[0]);
+	}
+	if n < 15 {
+		t.error(`gloss help lists ${n} commands`);
+	}
+	g.run(t, dir, "help", "packages").exits(t, 0).prints(t, "gloss.toml");
+	g.run(t, dir, "help", "workspaces").exits(t, 0).prints(t, "[workspace]");
+	// What failed is not a usage error: status 1.
+	g.run(t, dir, "build", "./nothing").exits(t, 1).quiet(t);
+	g.run(t, dir, "tool", "frobnicate").exits(t, 1).says(t, `no such tool "frobnicate"`);
+	g.run(t, dir, "tool").exits(t, 0).prints(t, "glossc\n", "glosslink\n", "glossasm\n", "glosstool\n");
+}
+
+// testCmdEnv checks gloss env and gloss version: each variable, by
+// name and all together, as JSON, and without GLOSS_ROOT.
+pub fn testCmdEnv(t: *testing.T) {
+	val g = cmdSetup(t);
+	val dir = t.tempDir();
+	val one = (name: string) => strings.trimSuffix(g.run(t, dir, "env", name).exits(t, 0).out, "\n");
+	val hostOS = one("GLOSS_HOST_OS");
+	val hostArch = one("GLOSS_HOST_ARCH");
+	if !["darwin", "linux"].contains(hostOS) || !["arm64", "amd64"].contains(hostArch) {
+		t.error(`the host is ${hostOS}/${hostArch}`);
+	}
+	val want: Map<string, string> = {
+		"GLOSS_ROOT": g.root,
+		"GLOSS_OS": hostOS,
+		"GLOSS_ARCH": hostArch,
+		"GLOSS_HOST_OS": hostOS,
+		"GLOSS_HOST_ARCH": hostArch,
+		"GLOSS_CACHE": g.cache,
+		"GLOSS_TOOLDIR": fs.join(g.root, "pkg", "tool", hostOS + "_" + hostArch),
+		"GLOSS_VERSION": one("GLOSS_VERSION"),
+	};
+	if want["GLOSS_VERSION"] == "" {
+		t.error("GLOSS_VERSION is empty");
+	}
+	val all = g.run(t, dir, "env").exits(t, 0);
+	val lines = strings.split(strings.trimSuffix(all.out, "\n"), "\n");
+	if len(lines) != len(want) {
+		t.error(`gloss env prints ${len(lines)} lines, want ${len(want)}:` + "\n" + all.out);
+	}
+	for name, v in want {
+		if one(name) != v {
+			t.error(`gloss env ${name} = ${one(name)}, want ${v}`);
+		}
+		if !lines.contains(name + "=" + text.quote(v)) {
+			t.error(`gloss env lacks ${name}=${text.quote(v)}:` + "\n" + all.out);
+		}
+	}
+	// As JSON: one object.
+	match json.decode<Map<string, string>>(g.run(t, dir, "env", "-json").exits(t, 0).out) {
+		Ok(m) => {
+			if len(m) != len(want) {
+				t.error(`gloss env -json has ${len(m)} names, want ${len(want)}`);
+			}
+			for name, v in want {
+				if m.get(name) != Some(v) {
+					t.error(`gloss env -json: ${name} is ${m.get(name)}, want ${v}`);
+				}
+			}
+		},
+		Err(e) => t.error("gloss env -json is not JSON: " + e.error()),
+	}
+	match json.decode<Map<string, string>>(g.run(t, dir, "env", "-json", "GLOSS_OS", "NO_SUCH").exits(t, 0).out) {
+		Ok(m) => if len(m) != 2 || m.get("GLOSS_OS") != Some(hostOS) || m.get("NO_SUCH") != Some("") {
+			t.error(`gloss env -json GLOSS_OS NO_SUCH = ${m}`);
+		},
+		Err(e) => t.error("gloss env -json GLOSS_OS NO_SUCH is not JSON: " + e.error()),
+	}
+	// Several names, and one that is no variable: a line each.
+	if g.run(t, dir, "env", "GLOSS_OS", "NO_SUCH", "GLOSS_ARCH").exits(t, 0).out != hostOS + "\n\n" + hostArch + "\n" {
+		t.error("gloss env GLOSS_OS NO_SUCH GLOSS_ARCH doesn't print a line for each");
+	}
+	// The target and the cache are the environment's.
+	val other = finished(t, "GLOSS_OS=linux GLOSS_ARCH=amd64 gloss env",
+		g.command(dir, ["env", "GLOSS_OS", "GLOSS_ARCH", "GLOSS_HOST_OS", "GLOSS_CACHE"]).env("GLOSS_OS", "linux").env("GLOSS_ARCH", "amd64").env("GLOSS_CACHE", "/elsewhere").run());
+	if other.exits(t, 0).out != "linux\namd64\n" + hostOS + "\n/elsewhere\n" {
+		t.error("with GLOSS_OS, GLOSS_ARCH and GLOSS_CACHE set, gloss env prints\n" + other.out);
+	}
+	// Without GLOSS_ROOT the tree is the one the command is in, and
+	// without GLOSS_CACHE the cache is the user's.
+	val found = finished(t, "gloss env without GLOSS_ROOT", process.command(g.bin, "env", "GLOSS_ROOT", "GLOSS_CACHE").dir(dir).unsetEnv("GLOSS_ROOT", "GLOSS_CACHE").allowFailure().run()).exits(t, 0);
+	val got = strings.split(found.out, "\n");
+	if len(got) != 3 || got[0] != g.root || fs.base(got[1]) != "gloss-build" || !fs.isAbsolute(got[1]) {
+		t.error("without GLOSS_ROOT and GLOSS_CACHE, gloss env prints\n" + found.out + `want ${g.root} and a directory gloss-build`);
+	}
+	// A GLOSS_ROOT that is no tree.
+	finished(t, "GLOSS_ROOT=/nowhere gloss env", g.command(dir, ["env"]).env("GLOSS_ROOT", "/nowhere").run()).exits(t, 1).says(t, "can't find the Gloss tree", "GLOSS_ROOT");
+	// gloss version.
+	val v = g.run(t, dir, "version").exits(t, 0);
+	if !strings.hasPrefix(v.out, "gloss version " + want["GLOSS_VERSION"] + " " + hostOS + "/" + hostArch) || strings.count(v.out, "\n") != 1 {
+		t.error("gloss version prints " + v.out);
+	}
+}
+
+// testCmdNew checks that what gloss new writes builds, runs and passes
+// its test, and what it refuses.
+pub fn testCmdNew(t: *testing.T) {
+	val g = cmdSetup(t);
+	val dir = tmp(t);
+	g.run(t, dir, "new", "acme/hello").exits(t, 0).prints(t, "made the program acme/hello in ./hello");
+	val hello = fs.join(dir, "hello");
+	for f in ["gloss.toml", "lib/hello.gl", "lib/hello_test.gl", "bin/main.gl", ".gitignore"] {
+		if !fs.isFile(fs.join(hello, f)) {
+			t.error(`gloss new didn't write ${f}`);
+		}
+	}
+	g.run(t, hello, "run").exits(t, 0).prints(t, "hello, gloss\n");
+	g.run(t, hello, "test").exits(t, 0).prints(t, "ok  \tacme/hello\t");
+	// gloss build writes the program to the project's directory, where
+	// the .gitignore has it.
+	g.run(t, hello, "build").exits(t, 0).quiet(t);
+	if !fs.isFile(fs.join(hello, "hello")) || strings.trimSpace(fs.readText(fs.join(hello, ".gitignore")).unwrap("")) != "/hello" {
+		t.error("gloss build in the project didn't write ./hello, or .gitignore doesn't name it");
+	}
+	finished(t, "./hello", process.command(fs.join(hello, "hello")).allowFailure().run()).exits(t, 0).prints(t, "hello, gloss\n");
+	// What it wrote is formatted.
+	g.run(t, hello, "fmt").exits(t, 0).quiet(t);
+	// A library, in a directory named.
+	g.run(t, dir, "new", "-lib", "acme/ui", "kit").exits(t, 0).prints(t, "made the library acme/ui in ./kit");
+	if fs.exists(fs.join(dir, "kit/bin")) || !fs.isFile(fs.join(dir, "kit/lib/ui.gl")) {
+		t.error("gloss new -lib wrote a bin/, or no lib/ui.gl");
+	}
+	g.run(t, fs.join(dir, "kit"), "test").exits(t, 0).prints(t, "ok  \tacme/ui\t");
+	g.run(t, fs.join(dir, "kit"), "build").exits(t, 0);
+	// What it refuses, each with status 1 and nothing written.
+	for tc in List<(List<string>, string)>([
+		(["new", "hello"], "owner/name"),
+		(["new", "Acme/hello"], "lower-case"),
+		(["new", "acme/my-app"], "names the package in code"),
+		(["new", "std/app"], "standard library"),
+		(["new", "gloss/app"], "standard library"),
+		(["new", "../x/y"], "owner/name"),
+		(["new", "acme/hello"], "exists and is not empty"),
+		(["new", "acme/inner", "hello/inner"], "inside the project"),
+	]) {
+		val args, want = tc;
+		g.run(t, dir, args...).exits(t, 1).quiet(t).says(t, want);
+	}
+	val names = fs.list(dir).collect().unwrap([]).map(e => e.name).collect().sortedBy(strings.compare);
+	if strings.join(names.slice(), " ") != "hello kit" {
+		t.error(`after the refusals the directory has ${names}`);
+	}
+	// In a workspace's root the project becomes a member.
+	val ws = fs.join(dir, "ws");
+	files(t, ws, ("gloss.toml", "[workspace]\nmembers = [\"libs/*\"]\n"));
+	g.run(t, ws, "new", "acme/tool").exits(t, 0).prints(t, "made the program acme/tool in ./tool", `added "tool" to the members`);
+	g.run(t, ws, "new", "-lib", "acme/core", "libs/core").exits(t, 0).lacks(t, "added");
+	val manifest = fs.readText(fs.join(ws, "gloss.toml")).unwrap("");
+	if !strings.contains(manifest, `"tool"`) || strings.contains(manifest, "core") {
+		t.error("the workspace's gloss.toml after two gloss new:\n" + manifest);
+	}
+	g.run(t, ws, "test").exits(t, 0).prints(t, "ok  \tacme/tool\t", "ok  \tacme/core\t");
+}
+
+// fileKind returns what kind of program a file is: "elf amd64",
+// "elf arm64", "macho arm64", or its first bytes.
+fn fileKind(path: string) string {
+	val b = fs.readBytes(path).unwrap(Bytes(""));
+	if len(b) < 20 {
+		return "short";
+	}
+	if b[0] == 0x7f && b[1] == 'E' && b[2] == 'L' && b[3] == 'F' {
+		val machine = int(b[18]) | int(b[19]) << 8;
+		return match machine {
+			62 => "elf amd64",
+			183 => "elf arm64",
+			_ => "elf " + text.fromInt(machine),
+		};
+	}
+	if b[0] == 0xcf && b[1] == 0xfa && b[2] == 0xed && b[3] == 0xfe {
+		val cpu = int(b[4]) | int(b[5]) << 8 | int(b[6]) << 16 | int(b[7]) << 24;
+		return if cpu == 0x0100000c { "macho arm64" } else { "macho " + text.fromInt(cpu) };
+	}
+	return "unknown";
+}
+
+// testCmdBuild checks gloss build and gloss install: where the program
+// goes, the build flags, a program that doesn't compile, and the
+// programs of other systems.
+pub fn testCmdBuild(t: *testing.T) {
+	val g = cmdSetup(t);
+	val dir = tmp(t);
+	val app = fs.join(dir, "app");
+	files(t, app, ("main.gl", helloMain));
+	val host = strings.trimSpace(g.run(t, dir, "env", "GLOSS_HOST_OS").out) + " " + strings.trimSpace(g.run(t, dir, "env", "GLOSS_HOST_ARCH").out);
+	val hostKind = (if strings.hasPrefix(host, "darwin") { "macho " } else { "elf " }) + strings.fields(host)[1];
+	// By default the program is named as the directory, in it.
+	g.run(t, app, "build").exits(t, 0).quiet(t);
+	if fileKind(fs.join(app, "app")) != hostKind {
+		t.error(`gloss build wrote a program that is ${fileKind(fs.join(app, "app"))}, want ${hostKind}`);
+	}
+	finished(t, "./app", process.command(fs.join(app, "app")).allowFailure().run()).exits(t, 0).prints(t, "hello\n");
+	// -o names it: a file, a directory, or nothing kept.
+	g.run(t, app, "build", "-o", "out/named", ".").exits(t, 0);
+	_ = fs.mkdir(fs.join(app, "bindir"));
+	g.run(t, app, "build", "-o", "bindir", ".").exits(t, 0);
+	g.run(t, app, "build", "-o=eq", "main.gl").exits(t, 0);
+	g.run(t, app, "build", "-o", "/dev/null", ".").exits(t, 0);
+	for f in ["out/named", "bindir/app", "eq"] {
+		if fileKind(fs.join(app, f)) != hostKind {
+			t.error(`gloss build -o: no program ${f}`);
+		}
+	}
+	// -x prints the commands.
+	g.run(t, app, "build", "-x", "-o", "/dev/null", ".").exits(t, 0).says(t, "WORK=", "glosslink");
+	// -tags chooses files.
+	files(t, fs.join(dir, "tagged"),
+		("main.gl", "import std.fmt;\n\nfn main() {\n\tfmt.println(which());\n}\n"),
+		("a.gl", "#build special\n\nfn which() string { return \"special\"; }\n"),
+		("b.gl", "#build !special\n\nfn which() string { return \"plain\"; }\n"));
+	g.run(t, fs.join(dir, "tagged"), "run", ".").exits(t, 0).prints(t, "plain\n");
+	g.run(t, fs.join(dir, "tagged"), "run", "-tags", "special", ".").exits(t, 0).prints(t, "special\n");
+	// A program that doesn't compile: its errors by file and line, on
+	// standard error, status 1, and no program.
+	files(t, fs.join(dir, "bad"), ("main.gl", "fn main() {\n\tval x: int = \"text\";\n}\n"));
+	g.run(t, fs.join(dir, "bad"), "build").exits(t, 1).quiet(t).says(t, "./main.gl:2:");
+	if fs.exists(fs.join(dir, "bad/bad")) {
+		t.error("a program was written for a package that doesn't compile");
+	}
+	// A library builds and writes nothing.
+	files(t, fs.join(dir, "lib"), ("lib.gl", "package lib;\n\npub fn f() int { return 1; }\n"));
+	g.run(t, fs.join(dir, "lib"), "build").exits(t, 0).quiet(t);
+	if len(fs.list(fs.join(dir, "lib")).collect().unwrap([])) != 1 {
+		t.error("gloss build of a library wrote a file");
+	}
+	// No packages, and a directory that isn't there.
+	g.run(t, dir, "build", "./nothing").exits(t, 1);
+	// gloss install puts the program in $GLOSS_BIN.
+	g.run(t, app, "install").exits(t, 0).quiet(t);
+	if fileKind(fs.join(g.bindir, "app")) != hostKind {
+		t.error("gloss install: no program in $GLOSS_BIN");
+	}
+	// Several programs and one -o file.
+	files(t, fs.join(dir, "two"), ("a/main.gl", helloMain), ("b/main.gl", helloMain));
+	g.run(t, fs.join(dir, "two"), "build", "-o", "one", "./a", "./b").exits(t, 1).says(t, "-o names one file");
+	g.run(t, fs.join(dir, "two"), "build", "-o", "both/", "./a", "./b").exits(t, 0);
+	if fileKind(fs.join(dir, "two/both/a")) != hostKind || fileKind(fs.join(dir, "two/both/b")) != hostKind {
+		t.error("gloss build -o dir/ ./a ./b: not both programs");
+	}
+	if !allCmdTests() {
+		return;
+	}
+	// -a builds everything again, and -v names the packages built.
+	val rebuilt = g.run(t, app, "build", "-a", "-v", "-o", "/dev/null", ".").exits(t, 0);
+	if !strings.contains(rebuilt.out + rebuilt.err, "gloss/std/fmt\n") {
+		t.error("gloss build -a -v doesn't name gloss/std/fmt:\n" + rebuilt.out + rebuilt.err);
+	}
+	g.run(t, app, "build", "-v", "-o", "/dev/null", ".").exits(t, 0).lacks(t, "gloss/std/fmt\n");
+	// The other systems: the file is that system's program.
+	for tc in List<(string, string, string)>([("linux", "amd64", "elf amd64"), ("linux", "arm64", "elf arm64"), ("darwin", "arm64", "macho arm64")]) {
+		val os_, arch, kind = tc;
+		val out = fs.join(dir, os_ + "-" + arch);
+		finished(t, `GLOSS_OS=${os_} GLOSS_ARCH=${arch} gloss build`, g.command(app, ["build", "-o", out, "."]).env("GLOSS_OS", os_).env("GLOSS_ARCH", arch).run()).exits(t, 0).quiet(t);
+		if fileKind(out) != kind {
+			t.error(`GLOSS_OS=${os_} GLOSS_ARCH=${arch}: the program is ${fileKind(out)}, want ${kind}`);
+		}
+	}
+	// A system Gloss doesn't build for.
+	finished(t, "GLOSS_OS=plan9 gloss build", g.command(app, ["build", "-o", "/dev/null", "."]).env("GLOSS_OS", "plan9").run()).exits(t, 1);
+}
+
+// testCmdRun checks gloss run: the program's arguments, input, output
+// and exit status are its own.
+pub fn testCmdRun(t: *testing.T) {
+	val g = cmdSetup(t);
+	val dir = tmp(t);
+	files(t, dir, ("main.gl", `import std.fmt;
+import std.io;
+import std.os;
+import std.text;
+
+fn main() {
+	val args = os.args();
+	fmt.println("args:", len(args), text.join(args, "|"));
+	if len(args) > 0 && args[0] == "exit" {
+		fmt.eprintln("leaving");
+		os.exit(text.toInt(args[1]).unwrap(99));
+	}
+	if len(args) > 0 && args[0] == "panic" {
+		panic("oh no");
+	}
+	if len(args) > 0 && args[0] == "cat" {
+		val input = io.readAll(io.stdin()).unwrap(Bytes(""));
+		fmt.print("in:" + string(input));
+	}
+}
+`), ("lib/lib.gl", "package lib;\n"));
+	g.run(t, dir, "run", ".").exits(t, 0).prints(t, "args: 0 \n");
+	g.run(t, dir, "run", "main.gl", "a", "-b", "--c=d", "e f").exits(t, 0).prints(t, "args: 4 a|-b|--c=d|e f\n");
+	// (After the package, flags are the program's.)
+	g.run(t, dir, "run", ".", "-o", "x", "-v").exits(t, 0).prints(t, "args: 3 -o|x|-v\n");
+	for code in [1, 3, 42] {
+		g.run(t, dir, "run", ".", "exit", text.fromInt(code)).exits(t, code).prints(t, "args: 2").says(t, "leaving\n");
+	}
+	g.run(t, dir, "run", ".", "panic").exits(t, 2).says(t, "panic: oh no");
+	finished(t, "gloss run . cat", g.command(dir, ["run", ".", "cat"]).input("line one\nline two\n").run()).exits(t, 0).prints(t, "in:line one\nline two\n");
+	// What can't be run.
+	g.run(t, dir, "run", "./lib").exits(t, 1).quiet(t).says(t, "is not a main package");
+	g.run(t, dir, "run", "./nothing").exits(t, 1).quiet(t);
+	files(t, dir, ("bad/main.gl", "fn main() {\n\tundefined();\n}\n"));
+	g.run(t, dir, "run", "./bad").exits(t, 1).quiet(t).says(t, "main.gl:2:");
+	// It leaves nothing in the directory, and no work directory.
+	if fs.list(dir).collect().unwrap([]).any(e => e.name != "main.gl" && e.name != "lib" && e.name != "bad") {
+		t.error("gloss run left a file in the program's directory");
+	}
+	if len(fs.list(fs.join(g.cache, "work")).collect().unwrap([])) != 0 {
+		t.error("gloss run left a work directory in the cache");
+	}
+}
+
+const testedLib = `// greeting returns a greeting for who.
+pub fn greeting(who: string) string {
+	return "hello, " + who;
+}
+`;
+
+// (The sources of test files are written a tab in, and source takes it
+// off: gloss test finds tests by the start of their lines, in this file
+// too.)
+const testedTests = `	import std.fmt;
+	import std.os;
+	import std.testing;
+	import std.time;
+
+	pub fn testGreeting(t: *testing.T) {
+		if greeting("x") != "hello, x" {
+			t.error("greeting");
+		}
+		t.log("logged by TestGreeting");
+	}
+
+	pub fn testOther(t: *testing.T) {
+		if testing.short() {
+			t.skip("short");
+		}
+	}
+
+	pub fn testArgs(t: *testing.T) {
+		t.log(fmt.sprint("args:", os.args()));
+	}
+
+	pub fn benchmarkGreeting(b: *testing.B) {
+		for b.loop() {
+			_ = greeting("x");
+		}
+	}
+
+	pub fn fuzzGreeting(f: *testing.F) {
+		f.add("a");
+		f.fuzz((t: *testing.T, s: string) => {
+			if len(greeting(s)) != len(s) + 7 {
+				t.error("length");
+			}
+		});
+	}
+
+	pub fn exampleGreeting() {
+		fmt.println(greeting("gloss"));
+		// Output: hello, gloss
+	}
+`;
+
+const failingTests = `	import std.testing;
+	import std.time;
+
+	pub fn testFails(t: *testing.T) {
+		t.log("about to fail");
+		t.error("this one fails");
+	}
+
+	pub fn testFatal(t: *testing.T) {
+		t.fatal("stops here");
+		t.error("never reached");
+	}
+
+	pub fn testSkips(t: *testing.T) {
+		t.skip("not today");
+		t.error("never reached");
+	}
+
+	pub fn testPanics(t: *testing.T) {
+		var xs: List<int> = [];
+		if len(xs) == 0 {
+			panic("boom");
+		}
+	}
+
+	pub fn testSlow(t: *testing.T) {
+		_ = time.sleep(time.Minute);
+	}
+
+	pub fn testPasses(t: *testing.T) {}
+`;
+
+// source returns text with the first tab of each line taken off.
+fn source(text: string) string {
+	return strings.join(strings.split(text, "\n").map(l => strings.trimPrefix(l, "\t")).collect().slice(), "\n");
+}
+
+// testCmdTest checks gloss test: what it prints for tests that pass,
+// fail, skip and panic, its exit status, and each of its flags.
+pub fn testCmdTest(t: *testing.T) {
+	val g = cmdSetup(t);
+	val dir = tmp(t);
+	val good = fs.join(dir, "good");
+	files(t, good, ("gloss.toml", "[package]\nname = \"acme/good\"\n"), ("lib/good.gl", testedLib), ("lib/good_test.gl", source(testedTests)), ("bin/main.gl", helloMain));
+	// Everything passes: ok and the package, and status 0.
+	val all = g.run(t, good, "test").exits(t, 0).prints(t, "ok  \tacme/good\t", "[no test files]").lacks(t, "FAIL", "logged by", "=== RUN");
+	if all.err != "" {
+		t.error("gloss test wrote to standard error:\n" + all.err);
+	}
+	// -v names each test, and prints what they log.
+	g.run(t, good, "test", "-v", "./lib").exits(t, 0).prints(t, "=== RUN   TestGreeting\n", "--- PASS: TestGreeting (", "logged by TestGreeting", "=== RUN   ExampleGreeting\n", "--- PASS: ExampleGreeting", "=== RUN   FuzzGreeting\n", "PASS\nok  \tacme/good\t");
+	// -run and -skip choose; the flags may follow the packages.
+	g.run(t, good, "test", "-v", "-run", "Greeting", "./lib").exits(t, 0).prints(t, "TestGreeting", "ExampleGreeting").lacks(t, "TestOther", "TestArgs");
+	g.run(t, good, "test", "./lib", "-v", "-run=^TestOther$").exits(t, 0).prints(t, "--- PASS: TestOther").lacks(t, "TestGreeting");
+	g.run(t, good, "test", "-v", "-skip", "Greeting", "./lib").exits(t, 0).prints(t, "TestOther").lacks(t, "TestGreeting");
+	g.run(t, good, "test", "-run", "NoSuchTest", "./lib").exits(t, 0).prints(t, "no tests to run");
+	// -count runs each again.
+	val twice = g.run(t, good, "test", "-v", "-count", "2", "-run", "TestOther", "./lib").exits(t, 0);
+	if strings.count(twice.out, "=== RUN   TestOther\n") != 2 {
+		t.error("-count 2 ran TestOther\n" + twice.out);
+	}
+	// -short reaches the tests.
+	g.run(t, good, "test", "-v", "-short", "-run", "TestOther", "./lib").exits(t, 0).prints(t, "--- SKIP: TestOther", "short");
+	// -list lists and runs nothing.
+	val listed = g.run(t, good, "test", "-list", ".", "./lib").exits(t, 0).lacks(t, "=== RUN");
+	for name in ["TestGreeting", "TestOther", "TestArgs", "BenchmarkGreeting", "FuzzGreeting", "ExampleGreeting"] {
+		if !strings.contains(listed.out, name + "\n") {
+			t.error(`-list . lacks ${name}:` + "\n" + listed.out);
+		}
+	}
+	// -args passes the rest to the test binary.
+	g.run(t, good, "test", "-v", "-run", "TestArgs", "./lib", "-args", "-mine", "two words").exits(t, 0).prints(t, "-mine", "two words");
+	// -bench runs benchmarks, -benchtime how long.
+	val bench = g.run(t, good, "test", "-run", "^$", "-bench", ".", "-benchtime", "7x", "-benchmem", "./lib").exits(t, 0).prints(t, "BenchmarkGreeting", "ns/op", "allocs/op", "ok  \tacme/good\t");
+	if !strings.split(bench.out, "\n").any(l => strings.hasPrefix(l, "BenchmarkGreeting") && strings.fields(l).get(1) == Some("7")) {
+		t.error("-benchtime 7x didn't run the benchmark 7 times:\n" + bench.out);
+	}
+	// -fuzz fuzzes for -fuzztime, the same inputs for the same seed.
+	val fuzz = g.run(t, good, "test", "-run", "FuzzGreeting", "-fuzz", "FuzzGreeting", "-fuzztime", "300x", "-fuzzseed", "7", "./lib").exits(t, 0).prints(t, "fuzz: FuzzGreeting: seed 7", "no failures", "ok  \tacme/good\t");
+	if !strings.contains(fuzz.out, "300 inputs") {
+		t.error("-fuzztime 300x:\n" + fuzz.out);
+	}
+	// -c builds the test binary and doesn't run it.
+	val binary = fs.join(dir, "good.test");
+	g.run(t, good, "test", "-c", "-o", binary, "./lib").exits(t, 0).quiet(t);
+	finished(t, "good.test -test.v -test.run TestGreeting", process.command(binary, "-test.v", "-test.run", "TestGreeting").allowFailure().run()).exits(t, 0).prints(t, "--- PASS: TestGreeting");
+	// A flag gloss test doesn't have.
+	g.run(t, good, "test", "-bogus", "./lib").usage(t, "unknown flag -bogus");
+
+	// Tests that fail.
+	val bad = fs.join(dir, "bad");
+	files(t, bad, ("gloss.toml", "[package]\nname = \"acme/bad\"\n"), ("lib/bad.gl", "pub fn f() int { return 1; }\n"), ("lib/bad_test.gl", source(failingTests)),
+		("lib/fine/fine.gl", "pub fn f() int { return 1; }\n"), ("lib/fine/fine_test.gl", "import std.testing;\n\npub fn testFine(t: *testing.T) {}\n"));
+	// One failure: its message with file and line, FAIL for the
+	// package and for the run, status 1; the passing package is ok.
+	g.run(t, bad, "test", "-run", "Fails|Passes|Fine").exits(t, 1).prints(t, "--- FAIL: TestFails (", "bad_test.gl:6: this one fails", "about to fail", "FAIL\nFAIL\tacme/bad\t", "ok  \tacme/bad/fine\t").lacks(t, "TestPasses", "panic");
+	if !strings.hasSuffix(g.run(t, bad, "test", "-run", "Fails", "./lib").out, "FAIL\n") {
+		t.error("a failing run doesn't end with FAIL");
+	}
+	// t.fatal stops the test; t.skip is no failure.
+	g.run(t, bad, "test", "-v", "-run", "Fatal|Skips|Passes", "./lib").exits(t, 1).prints(t, "--- FAIL: TestFatal", "stops here", "--- SKIP: TestSkips", "not today", "--- PASS: TestPasses").lacks(t, "never reached");
+	g.run(t, bad, "test", "-v", "-run", "Skips|Passes", "./lib").exits(t, 0).prints(t, "--- SKIP: TestSkips", "PASS\nok  \tacme/bad\t");
+	// A panic fails the package, with the panic and where it was.
+	g.run(t, bad, "test", "-run", "Panics|Passes", "./lib").exits(t, 1).prints(t, "--- FAIL: TestPanics", "panic: boom", "bad_test.gl:22", "FAIL\tacme/bad\t");
+	// -failfast stops at the first failure.
+	g.run(t, bad, "test", "-v", "-failfast", "-run", "Fails|Fatal|Passes", "./lib").exits(t, 1).prints(t, "--- FAIL: TestFails").lacks(t, "TestFatal", "TestPasses");
+	// -timeout ends a package that runs too long, naming the test.
+	val start = time.now();
+	g.run(t, bad, "test", "-run", "Slow", "-timeout", "1s", "./lib").exits(t, 1).prints(t, "panic: test timed out after 1s", "TestSlow", "FAIL\tacme/bad\t");
+	if time.since(start) > 30 * time.Second {
+		t.error(`-timeout 1s took ${time.since(start)}`);
+	}
+	// A test file that doesn't compile: [build failed], status 1, and
+	// the other package still runs.
+	files(t, bad, ("lib/bad_test.gl", "import std.testing;\n\npub fn testBroken(t: *testing.T) {\n\tundefined();\n}\n"));
+	g.run(t, bad, "test").exits(t, 1).prints(t, "FAIL\tacme/bad [build failed]", "ok  \tacme/bad/fine\t").says(t, "bad_test.gl:4:");
+}
+
+// testCmdList checks gloss list: paths, -f, -json, -deps and -e.
+pub fn testCmdList(t: *testing.T) {
+	val g = cmdSetup(t);
+	val dir = tmp(t);
+	files(t, dir, ("gloss.toml", "[package]\nname = \"acme/app\"\n"), ("lib/app.gl", "import std.text;\n\npub fn f() string { return text.trim(\" x \"); }\n"),
+		("lib/app_test.gl", "import std.testing;\n\npub fn testF(t: *testing.T) {}\n"), ("lib/sub/sub.gl", "pub fn g() int { return 1; }\n"), ("bin/main.gl", "import app;\n\nfn main() {\n\t_ = app.f();\n}\n"));
+	val paths = g.run(t, dir, "list").exits(t, 0);
+	for p in ["acme/app\n", "acme/app/sub\n"] {
+		if !strings.contains(paths.out, p) {
+			t.error("gloss list lacks " + p + paths.out);
+		}
+	}
+	if strings.count(paths.out, "\n") != 3 {
+		t.error("gloss list in the project lists\n" + paths.out + "want its three packages");
+	}
+	if g.run(t, dir, "list", "-f", "{{.Name}} {{.Dir}}", "./lib").exits(t, 0).out != "app " + fs.join(dir, "lib") + "\n" {
+		t.error("gloss list -f '{{.Name}} {{.Dir}}' ./lib");
+	}
+	g.run(t, dir, "list", "-f", "{{range .GoFiles}}<{{.}}>{{end}}{{if .Export}}built{{end}}", "./lib").exits(t, 0).prints(t, "<app.gl>\n");
+	g.run(t, dir, "list", "-f", "{{.Nope", "./lib").exits(t, 1);
+	// -json: an object for each package.
+	val listed = g.run(t, dir, "list", "-json", "./lib").exits(t, 0);
+	match json.parse(listed.out) {
+		Ok(v) => {
+			val s = json.render(v);
+			for want in [`"ImportPath":"acme/app"`, `"Name":"app"`, `"Dir":"${fs.join(dir, "lib")}"`, `"gloss/std/text"`] {
+				if !strings.contains(s, want) {
+					t.error(`gloss list -json lacks ${want}:` + "\n" + listed.out);
+				}
+			}
+		},
+		Err(e) => t.error("gloss list -json is not JSON: " + e.error() + "\n" + listed.out),
+	}
+	// -deps: what the packages import too, each once, imports first.
+	val deps = strings.split(strings.trimSpace(g.run(t, dir, "list", "-deps", "./bin").exits(t, 0).out), "\n");
+	val at = (p: string) => deps.indexOf(p).unwrap(-1);
+	if at("gloss/std/text") < 0 || at("acme/app") < at("gloss/std/text") || at("acme/app") < 0 || deps.any(d => deps.count(x => x == d) != 1) {
+		t.error(`gloss list -deps ./bin: ${deps}`);
+	}
+	// -export builds, and names the files.
+	val export = strings.trimSpace(g.run(t, dir, "list", "-export", "-f", "{{.Export}}", "./lib").exits(t, 0).out);
+	if !fs.isFile(export) || !strings.hasPrefix(export, g.cache) {
+		t.error(`gloss list -export names ${export}, which is no file of the cache`);
+	}
+	// A package that is not there: an error, or with -e listed.
+	g.run(t, dir, "list", "./nothing").exits(t, 1).quiet(t);
+	files(t, dir, ("lib/broken/broken.gl", "import nowhere.atall;\n"));
+	g.run(t, dir, "list", "-deps", "./lib/broken").exits(t, 1);
+	g.run(t, dir, "list", "-e", "-f", "{{.ImportPath}}:{{.Error}}", "./lib/broken").exits(t, 0).prints(t, "acme/app/broken:");
+}
+
+// testCmdFmt checks gloss fmt: it rewrites what isn't formatted, names
+// it, and leaves the rest.
+pub fn testCmdFmt(t: *testing.T) {
+	val g = cmdSetup(t);
+	val dir = tmp(t);
+	val ugly = "import std.fmt;\nfn main() {\n        fmt.println(\"hello\");\n}\n";
+	files(t, dir, ("main.gl", ugly), ("fine.gl", "fn fine() {}\n"), ("sub/sub.gl", "package sub;\n\npub fn f() int {\n  return 1;\n}\n"), ("notes.txt", "  not  gloss  "));
+	g.run(t, dir, "fmt").exits(t, 0).prints(t, "main.gl\n").lacks(t, "fine.gl", "sub.gl");
+	val formatted = fs.readText(fs.join(dir, "main.gl")).unwrap("");
+	if formatted == ugly || !strings.contains(formatted, "\tfmt.println(\"hello\");\n") {
+		t.error("gloss fmt left main.gl as\n" + formatted);
+	}
+	g.run(t, dir, "fmt").exits(t, 0).quiet(t);
+	g.run(t, dir, "fmt", "./...").exits(t, 0).prints(t, "sub/sub.gl\n");
+	// A file by name; one that doesn't parse is an error, and not rewritten.
+	files(t, dir, ("main.gl", ugly), ("broken.gl", "fn broken( {\n"));
+	g.run(t, dir, "fmt", "main.gl").exits(t, 0).prints(t, "main.gl\n");
+	val broken = g.run(t, dir, "fmt", "broken.gl");
+	if broken.code == 0 || !strings.contains(broken.err, "broken.gl") || !strings.contains(broken.err, "1:12") || fs.readText(fs.join(dir, "broken.gl")).unwrap("") != "fn broken( {\n" {
+		t.error(`gloss fmt of a file that doesn't parse: status ${broken.code}:` + "\n" + broken.err);
+	}
+	if fs.readText(fs.join(dir, "notes.txt")).unwrap("") != "  not  gloss  " {
+		t.error("gloss fmt rewrote a file that isn't Gloss");
+	}
+	// What it writes still builds.
+	_ = fs.remove(fs.join(dir, "broken.gl"));
+	g.run(t, dir, "run", ".").exits(t, 0).prints(t, "hello\n");
+}
+
+// testCmdClean checks gloss clean, on a cache of this test's own: it
+// says what GLOSS_CACHE it would remove before it is asked to.
+pub fn testCmdClean(t: *testing.T) {
+	val g = cmdSetup(t);
+	val dir = tmp(t);
+	val cache = fs.join(dir, "cache");
+	var own = g;
+	own.cache = cache;
+	val gloss = own.runner(t, dir);
+	// The cache the command means is this test's, and nothing else.
+	if strings.trimSpace(gloss.run("env", "GLOSS_CACHE").out) != cache || !strings.hasPrefix(cache, fs.clean(host.tempDir())) && !strings.contains(cache, "TestCmdClean") {
+		t.fatal(`gloss clean would remove ${strings.trimSpace(gloss.run("env", "GLOSS_CACHE").out)}, not this test's ${cache}: not run`);
+	}
+	// A cache that isn't there.
+	gloss.run("clean").exits(t, 0).quiet(t);
+	gloss.run("clean", "-size").exits(t, 0).prints(t, cache + ": 0 files, 0 KB\n");
+	// A real one, from a build.
+	files(t, dir, ("app/main.gl", helloMain));
+	finished(t, "gloss build", g.command(fs.join(dir, "app"), ["build", "-o", "/dev/null", "."]).env("GLOSS_CACHE", cache).run()).exits(t, 0);
+	val size = gloss.run("clean", "-size").exits(t, 0);
+	val words = strings.fields(strings.trimPrefix(size.out, cache + ": "));
+	if len(words) != 4 || text.toInt(words[0]).unwrap(0) < 10 || words[1] != "files," || text.toInt(words[2]).unwrap(0) < 1 || words[3] != "MB" {
+		t.error("gloss clean -size of a cache with a build in it: " + size.out);
+	}
+	if !fs.isFile(fs.join(cache, "trim.txt")) {
+		t.error("the build didn't note the cache's first day in trim.txt");
+	}
+	// -trim removes nothing so new, and the build is still cached.
+	gloss.run("clean", "-trim").exits(t, 0).prints(t, "removed 0 files, 0 KB, not used for 5 days\n");
+	finished(t, "GLOSS_CACHE_TRIM=30 gloss clean -trim", g.command(dir, ["clean", "-trim"]).env("GLOSS_CACHE", cache).env("GLOSS_CACHE_TRIM", "30").run()).exits(t, 0).prints(t, "not used for 30 days");
+	finished(t, "gloss build -v", g.command(fs.join(dir, "app"), ["build", "-v", "-o", "/dev/null", "."]).env("GLOSS_CACHE", cache).run()).exits(t, 0).lacks(t, "gloss/std/fmt");
+	// -cache is the same as none; it removes the directory.
+	gloss.run("clean", "-cache").exits(t, 0).quiet(t);
+	if fs.exists(cache) {
+		t.error("gloss clean left the cache");
+	}
+	// A directory that is no cache is not removed.
+	files(t, cache, ("thesis.txt", "years of work"), ("aa/x", "x"));
+	gloss.run("clean").exits(t, 1).quiet(t).says(t, "is not a build cache", "thesis.txt", "nothing is removed");
+	gloss.run("clean", "-trim").exits(t, 1).says(t, "is not a build cache");
+	if fs.readText(fs.join(cache, "thesis.txt")).unwrap("") != "years of work" || !fs.isFile(fs.join(cache, "aa/x")) {
+		t.error("gloss clean removed files of a directory that is no cache");
+	}
+}
+
+// uiProject writes the project acme/ui in dir: a library with a
+// private package and an opaque type, and a program.
+fn uiProject(t: *testing.T, dir: string) {
+	files(t, dir,
+		("gloss.toml", "[package]\nname = \"acme/ui\"\nversion = \"1.0.0\"\nprivate = [\"render\"]\n"),
+		("lib/ui.gl", "import ui.render;\n\npub fn button(label: string) string {\n\treturn render.box(label);\n}\n\n" +
+				"pub opaque struct Handle {\n\tpub id: int,\n}\n\npub fn open(id: int) Handle {\n\treturn Handle(id: id);\n}\n"),
+		("lib/render/render.gl", "pub fn box(s: string) string {\n\treturn \"[\" + s + \"]\";\n}\n"),
+		("lib/forms/forms.gl", "import ui;\n\npub fn field(name: string) string {\n\treturn ui.button(name) + \":\";\n}\n"),
+		("lib/ui_test.gl", "import std.testing;\n\npub fn testButton(t: *testing.T) {\n\tif button(\"x\") != \"[x]\" {\n\t\tt.error(button(\"x\"));\n\t}\n}\n"),
+		("bin/main.gl", "import std.fmt;\n\nimport ui;\n\nfn main() {\n\tfmt.println(ui.button(\"demo\"));\n}\n"),
+		("bin/extra/main.gl", "import std.fmt;\n\nimport ui.forms;\n\nfn main() {\n\tfmt.println(forms.field(\"extra\"));\n}\n"));
+}
+
+// testCmdPackages checks a project that uses another by path: lib/ and
+// bin/, what a project's commands mean without packages named, private
+// packages and opaque types across projects.
+pub fn testCmdPackages(t: *testing.T) {
+	val g = cmdSetup(t);
+	val dir = tmp(t);
+	val ui = fs.join(dir, "ui");
+	uiProject(t, ui);
+	// In the project: run is bin/, build is every program, test and
+	// list are every package.
+	g.run(t, ui, "run").exits(t, 0).prints(t, "[demo]\n");
+	g.run(t, ui, "run", "./bin/extra").exits(t, 0).prints(t, "[extra]:\n");
+	g.run(t, ui, "build").exits(t, 0);
+	if !fs.isFile(fs.join(ui, "ui")) || !fs.isFile(fs.join(ui, "extra")) {
+		t.error("gloss build in a project didn't write its two programs, ui and extra");
+	}
+	g.run(t, ui, "test").exits(t, 0).prints(t, "ok  \tacme/ui\t");
+	g.run(t, ui, "install").exits(t, 0);
+	if !fs.isFile(fs.join(g.bindir, "ui")) || !fs.isFile(fs.join(g.bindir, "extra")) {
+		t.error("gloss install in a project didn't install its two programs");
+	}
+	// Another project uses it by path.
+	val app = fs.join(dir, "app");
+	val main = (body: string, imports: string) => "import std.fmt;\n\n" + imports + "\nfn main() {\n" + body + "}\n";
+	files(t, app, ("gloss.toml", "[package]\nname = \"acme/app\"\n[dependencies]\n\"acme/ui\" = { path = \"../ui\" }\n"),
+		("bin/main.gl", main("\tval h = ui.open(7);\n\tfmt.println(ui.button(\"ok\"), forms.field(\"name\"), h.id);\n", "import acme.ui;\nimport acme.ui.forms;\n")));
+	g.run(t, app, "run").exits(t, 0).prints(t, "[ok] [name]: 7\n");
+	g.run(t, app, "deps").exits(t, 0).prints(t, "acme/ui ../ui\n");
+	if fs.exists(fs.join(app, "gloss.lock")) {
+		t.error("a project with no packages from git has a gloss.lock");
+	}
+	// Its private package is its own.
+	files(t, app, ("bin/main.gl", main("\tfmt.println(render.box(\"x\"));\n", "import acme.ui.render;\n")));
+	g.run(t, app, "build").exits(t, 1).says(t, "acme/ui/render", "private to acme/ui");
+	// Its opaque type is made only by it.
+	files(t, app, ("bin/main.gl", main("\tval h = ui.Handle(id: 1);\n\tfmt.println(h.id);\n", "import acme.ui;\n")));
+	g.run(t, app, "build").exits(t, 1).says(t, "main.gl:6:", "ui.Handle is opaque");
+	// A package it doesn't list is not there, even one its dependency has.
+	files(t, app, ("bin/main.gl", main("\tfmt.println(1);\n", "import acme.other;\n")));
+	g.run(t, app, "build").exits(t, 1).says(t, "acme/other is not in the [dependencies]");
+	// A dependency that isn't there, or isn't the package named.
+	files(t, app, ("bin/main.gl", main("\tfmt.println(1);\n", "")), ("gloss.toml", "[package]\nname = \"acme/app\"\n[dependencies]\n\"acme/gone\" = { path = \"../gone\" }\n"));
+	g.run(t, app, "build").exits(t, 1).says(t, "acme/gone", "there is no directory");
+	files(t, app, ("gloss.toml", "[package]\nname = \"acme/app\"\n[dependencies]\n\"acme/kit\" = { path = \"../ui\" }\n"));
+	g.run(t, app, "build").exits(t, 1).says(t, "is named acme/ui");
+	// A gloss.toml that is wrong says which key.
+	files(t, app, ("gloss.toml", "[package]\nname = \"acme/app\"\nfrobnicate = true\n"));
+	g.run(t, app, "build").exits(t, 1).says(t, "gloss.toml", "frobnicate");
+}
+
+// testCmdWorkspace checks a workspace from its root and its members:
+// members, exclude, default-members, -p, --workspace, and what members
+// take from [workspace.package] and [workspace.dependencies].
+pub fn testCmdWorkspace(t: *testing.T) {
+	val g = cmdSetup(t);
+	val dir = tmp(t);
+	val ws = fs.join(dir, "ws");
+	val lib = (name: string) => "pub fn name() string {\n\treturn \"" + name + "\";\n}\n";
+	val libTest = (name: string) => "import std.testing;\n\npub fn testName(t: *testing.T) {\n\tif name() != \"" + name + "\" {\n\t\tt.error(name());\n\t}\n}\n";
+	files(t, fs.join(dir, "shared"), ("gloss.toml", "[package]\nname = \"acme/shared\"\n"), ("lib/shared.gl", lib("shared")));
+	files(t, ws,
+		("gloss.toml", "[workspace]\nmembers = [\"app\", \"libs/*\"]\nexclude = [\"libs/old\"]\ndefault-members = [\"libs/core\"]\n\n" +
+				"[workspace.package]\nversion = \"1.4.0\"\nlicense = \"MIT\"\n\n[workspace.dependencies]\n\"acme/shared\" = { path = \"../shared\" }\n"),
+		("app/gloss.toml", "[package]\nname = \"acme/app\"\nversion.workspace = true\n\n[dependencies]\n\"acme/core\" = { workspace = true }\n\"acme/shared\" = { workspace = true }\n"),
+		("app/bin/main.gl", "import std.fmt;\n\nimport acme.core;\nimport acme.shared;\n\nfn main() {\n\tfmt.println(core.name(), shared.name());\n}\n"),
+		("libs/core/gloss.toml", "[package]\nname = \"acme/core\"\nversion.workspace = true\nlicense.workspace = true\n"),
+		("libs/core/lib/core.gl", lib("core")), ("libs/core/lib/core_test.gl", libTest("core")),
+		("libs/util/gloss.toml", "[package]\nname = \"acme/util\"\n"),
+		("libs/util/lib/util.gl", lib("util")), ("libs/util/lib/util_test.gl", libTest("util")),
+		("libs/old/gloss.toml", "[package]\nname = \"acme/old\"\n"),
+		("libs/old/lib/old.gl", "this does not compile\n"), ("libs/old/lib/old_test.gl", libTest("old")));
+	// In the root the commands mean default-members.
+	g.run(t, ws, "test").exits(t, 0).prints(t, "ok  \tacme/core\t").lacks(t, "acme/util", "acme/old", "acme/app");
+	if g.run(t, ws, "list").exits(t, 0).out != "acme/core\n" {
+		t.error("gloss list in the root isn't default-members' packages");
+	}
+	// --workspace is every member, and never what exclude lists.
+	g.run(t, ws, "test", "--workspace").exits(t, 0).prints(t, "ok  \tacme/core\t", "ok  \tacme/util\t").lacks(t, "acme/old");
+	val every = g.run(t, ws, "list", "--workspace").exits(t, 0).lacks(t, "acme/old", "libs/old");
+	if strings.count(every.out, "\n") != 3 {
+		t.error("gloss list --workspace lists\n" + every.out + "want the packages of app, core and util");
+	}
+	// -p chooses members: by name, by the name without its owner, several.
+	g.run(t, ws, "test", "-p", "acme/util").exits(t, 0).prints(t, "ok  \tacme/util\t").lacks(t, "acme/core");
+	g.run(t, ws, "test", "-p", "util", "-p", "core").exits(t, 0).prints(t, "ok  \tacme/util\t", "ok  \tacme/core\t");
+	g.run(t, ws, "test", "-p=acme/util").exits(t, 0).prints(t, "ok  \tacme/util\t");
+	g.run(t, ws, "test", "-p", "acme/nothing").exits(t, 1).says(t, "acme/nothing");
+	g.run(t, ws, "test", "-p", "acme/old").exits(t, 1).says(t, "acme/old");
+	// gloss run: the member's program, by -p or in its directory, with
+	// what it takes from the workspace.
+	g.run(t, ws, "run", "-p", "app").exits(t, 0).prints(t, "core shared\n");
+	g.run(t, fs.join(ws, "app"), "run").exits(t, 0).prints(t, "core shared\n");
+	// In a member the commands mean the member; -p reaches the others.
+	g.run(t, fs.join(ws, "libs/util"), "test").exits(t, 0).prints(t, "ok  \tacme/util\t").lacks(t, "acme/core");
+	g.run(t, fs.join(ws, "libs/util"), "test", "-p", "core").exits(t, 0).prints(t, "ok  \tacme/core\t").lacks(t, "acme/util");
+	// gloss build writes each program to its member's directory.
+	g.run(t, ws, "build", "--workspace").exits(t, 0);
+	if !fs.isFile(fs.join(ws, "app/app")) || fs.exists(fs.join(ws, "app.exe")) || fs.exists(fs.join(ws, "main")) {
+		t.error("gloss build --workspace didn't write app/app");
+	}
+	// gloss fmt -p formats the member's files.
+	files(t, ws, ("libs/util/lib/util.gl", "pub fn name() string {\n    return \"util\";\n}\n"));
+	g.run(t, ws, "fmt", "-p", "core").exits(t, 0).quiet(t);
+	g.run(t, ws, "fmt", "-p", "util").exits(t, 0).prints(t, "util.gl\n");
+	g.run(t, ws, "fmt", "--workspace").exits(t, 0).quiet(t);
+	// One lock for all: a member has none, and deps lists what all use.
+	g.run(t, fs.join(ws, "app"), "deps").exits(t, 0).prints(t, "acme/shared", "acme/core");
+	if fs.exists(fs.join(ws, "app/gloss.lock")) {
+		t.error("a member has a gloss.lock of its own");
+	}
+	// A project below the root that is neither member nor excluded.
+	files(t, ws, ("stray/gloss.toml", "[package]\nname = \"acme/stray\"\n"), ("stray/lib/stray.gl", lib("stray")));
+	g.run(t, fs.join(ws, "stray"), "deps").exits(t, 1).says(t, "members", "exclude");
+	g.run(t, fs.join(ws, "stray"), "list").exits(t, 1).says(t, "members", "exclude");
+	_ = fs.remove(path: fs.join(ws, "stray"), recursive: true);
+	// What a member can't take: a key the workspace doesn't give.
+	files(t, ws, ("libs/util/gloss.toml", "[package]\nname = \"acme/util\"\ndescription.workspace = true\n"));
+	g.run(t, ws, "test", "-p", "util").exits(t, 1).says(t, "description");
+	// Outside a workspace -p means nothing.
+	files(t, fs.join(dir, "alone"), ("main.gl", helloMain));
+	g.run(t, fs.join(dir, "alone"), "build", "-p", "acme/app").exits(t, 1).says(t, "workspace");
+}
+
+// gitRepo makes a repository of the package name in dir, with a
+// function v that returns n, and returns its commit.
+fn gitRepo(t: *testing.T, dir: string, name: string, n: int, deps: string) string {
+	val short = strings.cut(name, "/").map(c => c.1).unwrap(name);
+	files(t, dir, ("gloss.toml", "[package]\nname = \"" + name + "\"\n" + deps), ("lib/" + short + ".gl", `pub fn v() int {` + "\n\treturn " + text.fromInt(n) + ";\n}\n"));
+	if !fs.isDir(fs.join(dir, ".git")) {
+		gitIn(t, dir, "init", "-q", "-b", "main");
+	}
+	return commitAll(t, dir, "v" + text.fromInt(n));
+}
+
+// testCmdDeps checks gloss deps and gloss update with packages from
+// git, from repositories the test makes: what they print, gloss.lock,
+// that a build fetches what is missing and gloss list never does, two
+// commands fetching at once, and a gloss.toml that would have git run a
+// program.
+pub fn testCmdDeps(t: *testing.T) {
+	if val None = process.which("git") {
+		t.skip("no git");
+	}
+	val g = cmdSetup(t);
+	val dir = tmp(t);
+	val packages = fs.join(dir, "packages");
+	var own = g;
+	own.packages = packages;
+	val base = gitRepo(t, fs.join(dir, "remote/base"), "acme/base", 1, "");
+	gitIn(t, fs.join(dir, "remote/base"), "tag", "v1.0.0");
+	val ui = gitRepo(t, fs.join(dir, "remote/ui"), "acme/ui", 10, "");
+	val app = fs.join(dir, "app");
+	val manifest = "[package]\nname = \"acme/app\"\n[dependencies]\n" + `"acme/ui" = { git = "file://${dir}/remote/ui", branch = "main" }` + "\n" + `"acme/base" = { git = "${dir}/remote/base", tag = "v1.0.0" }` + "\n";
+	files(t, app, ("gloss.toml", manifest),
+		("bin/main.gl", "import std.fmt;\n\nimport acme.base;\nimport acme.ui;\n\nfn main() {\n\tfmt.println(base.v(), ui.v());\n}\n"));
+	// gloss list never fetches, and says what to run.
+	own.run(t, app, "list").exits(t, 1).says(t, "has not been fetched: run gloss deps");
+	if fs.exists(packages) || fs.exists(fs.join(app, "gloss.lock")) {
+		t.error("gloss list fetched, or wrote gloss.lock");
+	}
+	// gloss deps fetches, writes the lock and lists the packages.
+	val deps = own.run(t, app, "deps").exits(t, 0);
+	if deps.out != `acme/base ${dir}/remote/base tag v1.0.0 ${base[:12]}` + "\n" + `acme/ui file://${dir}/remote/ui branch main ${ui[:12]}` + "\n" {
+		t.error("gloss deps prints\n" + deps.out);
+	}
+	val lock = fs.readText(fs.join(app, "gloss.lock")).unwrap("");
+	if !strings.contains(lock, `commit = "${ui}"`) || !strings.contains(lock, `commit = "${base}"`) {
+		t.error("gloss.lock after gloss deps:\n" + lock);
+	}
+	own.run(t, app, "list").exits(t, 0);
+	own.run(t, app, "run").exits(t, 0).prints(t, "1 10\n");
+	// New commits upstream: the lock holds until gloss update.
+	val ui2 = gitRepo(t, fs.join(dir, "remote/ui"), "acme/ui", 20, "");
+	_ = gitRepo(t, fs.join(dir, "remote/base"), "acme/base", 2, "");
+	own.run(t, app, "deps").exits(t, 0).prints(t, ui[:12]);
+	own.run(t, app, "run").exits(t, 0).prints(t, "1 10\n");
+	own.run(t, app, "update", "acme/base").exits(t, 0).prints(t, "all packages are up to date\n"); // the tag hasn't moved
+	own.run(t, app, "update", "acme/nothing").exits(t, 1).says(t, "acme/nothing is not a package of acme/app");
+	if own.run(t, app, "update").exits(t, 0).out != `acme/ui: ${ui[:12]} -> ${ui2[:12]}` + "\n" {
+		t.error("gloss update doesn't say what it moved");
+	}
+	own.run(t, app, "update").exits(t, 0).prints(t, "all packages are up to date\n");
+	own.run(t, app, "run").exits(t, 0).prints(t, "1 20\n");
+	// Someone else's checkout: the lock, and an empty package cache. A
+	// build fetches what is missing, at the lock's commits.
+	_ = gitRepo(t, fs.join(dir, "remote/ui"), "acme/ui", 30, "");
+	_ = fs.remove(path: packages, recursive: true);
+	own.run(t, app, "run").exits(t, 0).prints(t, "1 20\n");
+	if fs.readText(fs.join(app, "gloss.lock")).unwrap("") != fs.readText(fs.join(app, "gloss.lock")).unwrap("x") || !strings.contains(fs.readText(fs.join(app, "gloss.lock")).unwrap(""), ui2) {
+		t.error("a build changed gloss.lock");
+	}
+	// Two commands fetching into an empty cache at once.
+	_ = fs.remove(path: packages, recursive: true);
+	val first = sync.spawn(() => g.command(app, ["deps"]).env("GLOSS_PACKAGES", packages).run());
+	val second = sync.spawn(() => g.command(app, ["build"]).env("GLOSS_PACKAGES", packages).run());
+	finished(t, "gloss deps, beside a gloss build", first.wait()).exits(t, 0).prints(t, "acme/ui");
+	finished(t, "gloss build, beside a gloss deps", second.wait()).exits(t, 0);
+	for e in fs.walk(packages).collect().unwrap([]) {
+		if strings.contains(e.name, ".tmp") {
+			t.error(`two fetches at once left ${e.path}`);
+		}
+	}
+	// A gloss.toml that would have git run a program: refused before
+	// git sees it, by every command that reads it.
+	for src in [`git = "--upload-pack=touch pwned"`, `git = "ext::sh -c touch% pwned"`, `git = "file://${dir}/remote/ui", branch = "--upload-pack=touch pwned"`, `git = "ssh://-oProxyCommand=touch pwned/x"`] {
+		files(t, app, ("gloss.toml", "[package]\nname = \"acme/app\"\n[dependencies]\n\"acme/ui\" = { " + src + " }\n"));
+		for cmd in ["deps", "build", "run", "update", "list"] {
+			own.run(t, app, cmd).exits(t, 1).quiet(t).says(t, "gloss.toml: dependency acme/ui:");
+		}
+	}
+	for e in fs.walk(dir).collect().unwrap([]) {
+		if strings.contains(e.name, "pwned") {
+			t.error(`${e.path} was made: a gloss.toml ran a program`);
+		}
+	}
+	// And one from a package: acme/ui now names a directory of this machine.
+	_ = gitRepo(t, fs.join(dir, "remote/ui"), "acme/ui", 40, "[dependencies]\n" + `"acme/base" = { git = "${dir}/remote/base" }` + "\n");
+	files(t, app, ("gloss.toml", manifest));
+	own.run(t, app, "update").exits(t, 1).says(t, "acme/ui: its dependency acme/base", "not by a directory of this machine");
+}
