@@ -246,6 +246,7 @@ What does change, each with an error that gives the name to write:
 | `xs.Map(f)`, `opt.Unwrap(0)`: a method by the other case | `xs.map(f)`: `write map, not Map: a method is called by the name it is declared with` |
 | inside a package, `Scale(p)` for `fn scale`, `limit` for `const Limit`, `point` for `struct Point` | `write scale, not Scale: a name is written as it is declared` |
 | `p.Name`, `P(Name: v)`, `{Name: v}` or `<P Name="x"/>` for a field `name`; `s.url` or `s.Url` for a field `URL`, in the package or outside it | `write name, not Name: a field is written as it is declared` |
+| `c.Count`, uncalled, for a method `Count` beside a field `count`: the field | the method `Count`, as written: the two are different names |
 | a pattern `Circle(radius: r)` for a variant `Circle(Radius: f64)`; a field name the variant doesn't have was not checked | `write Radius, not radius: a field is written as it is declared`, or `Circle has no field depth` |
 | another package's variant field `Radius`, constructed and matched as `radius` | written `Radius`, as declared |
 | a pattern `limit` beside `const Limit`: compared with the constant | binds a new name `limit`, as any other name does. No error says so: look for patterns that name a constant in the other case |
