@@ -91,18 +91,28 @@ the language server marks them for an editor to strike out.
 The promise is kept by checks, not by care alone.
 
 **The API.** `api/1.0.txt` records the `pub` API of 1.0: every `pub`
-name of `gloss/std` (its `internal` packages are no other tree's to
-import), every `pub` name of the prelude, the methods of strings and
-numbers among them, with the `Option`, `Result` and `ContextError` it
-re-exports, and the names the compiler predeclares. It has a line for
-each declaration, as written in the source:
+name of `gloss/std`, every `pub` name of the prelude, the methods of
+strings and numbers among them, and the names the compiler predeclares.
+An `internal` package is no other tree's to import, but a type of one
+that a promised package re-exports or names is promised like any
+other, and is recorded with its variants, fields and methods: the
+prelude's `Option`, `Result` and `ContextError`; `json.Value` and the
+`Error` of `json`, `toml`, `csv` and `codec` (one type, with
+`url.DecodeError`); and `crypto/hash`'s `Hash`. The check fails when a
+recorded declaration names a type that no recorded line declares, so
+such a type cannot be left out. The file has a line for each
+declaration, as written in the source:
 
 ```
 fs: fn readText: pub fn readText(path: string) Result<string, Error>
 http: struct Cookie: pub struct Cookie {name, value, path, maxAge, httpOnly, secure}
 http: field Cookie.name: pub name: string
-gloss/prelude: method List.push: pub fn push(&self, xs: ...T)
+gloss/prelude: method List.push: pub fn push(&self, xs: ...T)  in impl<T> List<T>
 ```
+
+(A method's line ends with the header of the `impl` block that
+declares it when the block has type parameters: to constrain one is to
+take the method from the types that do not meet the constraint.)
 
 `glosstool api` writes the listing from the source, for all three
 platforms on whichever machine runs it: a declaration that only some

@@ -4,11 +4,12 @@
 # license that can be found in the LICENSE file.
 
 # check-api.sh holds the tree to the API docs/compatibility.md promises:
-# every pub name of gloss/std (but its internal packages), the prelude
-# with the Option and Result it re-exports, and the names the compiler
-# predeclares. glosstool api lists them from the source, one declaration
-# to a line, for every platform Gloss ships on whatever machine this
-# runs on, and the listing is compared with the recorded one in api/:
+# every pub name of gloss/std, the prelude and the names the compiler
+# predeclares, with the types of internal packages that they re-export
+# (json.Value is internal/codec's, the prelude's Option the runtime's).
+# glosstool api lists them from the source, one declaration to a line,
+# for every platform Gloss ships on whatever machine this runs on, and
+# the listing is compared with the recorded one in api/:
 #
 #	api/1.0.txt     the API of 1.0: no line of it is removed or changed
 #	api/next.txt    what has been added since, promised from the next
@@ -34,11 +35,24 @@ export GLOSS_ROOT=$root PATH=$root/bin:$PATH
 # matter, and this keeps it from mattering to the build of the tool.)
 unset GLOSS_OS GLOSS_ARCH
 
-# What the promise covers. gloss/sys and gloss/ui are not in it; the
-# prelude's Option, Result and ContextError are the runtime's
-# internal/core's, of which nothing else can be named by a program.
-dirs=(std/lib/... prelude/lib runtime/lib/internal/core:Option,Result,ContextError)
-api=(gloss tool glosstool api -builtin)
+# What the promise covers. gloss/sys and gloss/ui are not in it. An
+# internal package is no other tree's to import, but a type of one that
+# a promised package re-exports or names is promised with its variants,
+# fields and methods, so it is listed here by name: the prelude's
+# Option, Result and ContextError are the runtime's internal/core's;
+# the Value, Error and DecodeError of json, toml, csv, url and codec,
+# and the Step of json's Parser, are internal/codec's; crypto/hash's
+# Hash is crypto/internal/hashing's. -closed makes the listing fail
+# when a promised declaration names a type that no listed one declares,
+# so the next such type cannot be left out.
+dirs=(
+	std/lib/...
+	prelude/lib
+	runtime/lib/internal/core:Option,Result,ContextError
+	std/lib/internal/codec:Value,Error,Step
+	std/lib/crypto/internal/hashing:Hash
+)
+api=(gloss tool glosstool api -builtin -closed)
 
 frozen=api/1.0.txt
 next=api/next.txt
