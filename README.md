@@ -80,6 +80,21 @@ build cache). Every variable Gloss reads is named `GLOSS_...`: Go's
 (`GOROOT`, `GOOS`, ...) mean nothing to it, so a stock Go's don't get in
 the way.
 
+The build cache (`gloss env GLOSS_CACHE`: `gloss-build` in your cache
+directory unless `GLOSS_CACHE` names another) keeps every package as
+it was compiled, so that only what changed is built again. Once a day
+a command that builds removes from it what no build has used for five
+days; `GLOSS_CACHE_TRIM` sets another number of days, or `off`.
+
+```sh
+gloss clean -size     # how many files it has, and how big they are
+gloss clean -trim     # remove what hasn't been used for five days, now
+gloss clean           # remove all of it: everything is built again
+```
+
+`gloss clean` removes the directory only if it holds nothing but a
+build cache.
+
 ### 4. Check it works
 
 ```sh

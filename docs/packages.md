@@ -330,8 +330,12 @@ Linux). Each project uses the same cache:
 - `src/owner/name/commit/` holds the files of each commit that a project
   uses.
 
-You can delete it at any time. `gloss clean` removes the build cache,
-not this one.
+You can delete it at any time. `gloss clean` removes the build cache
+(compiled packages, `gloss env GLOSS_CACHE`), not this one. The build
+cache trims itself: once a day a command that builds removes what no
+build has used for five days (`GLOSS_CACHE_TRIM` sets the days, or
+`off`), and `gloss clean -trim` does that now. The package cache is
+never trimmed.
 
 ## Trust
 

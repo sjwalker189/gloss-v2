@@ -1,0 +1,287 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package build;
+
+import std.fs;
+import std.internal.strings;
+import std.os;
+import std.process;
+import std.testing;
+import std.text;
+import std.time;
+
+// entry writes a cache entry for the action whose name starts with
+// first (two hexadecimal digits) and digit, with an archive of size
+// bytes, and returns the action.
+fn entry(t: *testing.T, cache: string, first: string, size: int) string {
+	val action = first + strings.repeat("0", 62);
+	put(t, fs.join(cache, first, action + "-a"), strings.repeat("c", 64) + "\n");
+	put(t, fs.join(cache, first, action + "-d"), strings.repeat("x", size));
+	return action;
+}
+
+// aged sets the time of the files to days before now (by touch: the
+// library sets no file's time).
+fn aged(t: *testing.T, days: int, files: ...string) {
+	val at = time.now().unixNanos() / 1_000_000_000 - i64(days) * 24 * 60 * 60;
+	// touch -t takes local time; date makes it of the seconds.
+	val stamp = match process.run("date", "-r", text.fromInt(at), "+%Y%m%d%H%M.%S") {
+		Ok(o) => strings.trimSpace(o.stdout),
+		Err(_) => match process.run("date", "-d", "@" + text.fromInt(at), "+%Y%m%d%H%M.%S") {
+			Ok(o) => strings.trimSpace(o.stdout),
+			Err(e) => {
+				t.fatal(e.error());
+				return;
+			},
+		},
+	};
+	for f in files {
+		if val Err(e) = process.run("touch", "-h", "-t", stamp, f) {
+			t.fatal(e.error());
+		}
+	}
+}
+
+fn has(cache: string, action: string, suffix: string) bool {
+	return fs.exists(fs.join(cache, action[:2], action + suffix));
+}
+
+// testTrimCache checks what a trim removes: the entries not used for
+// the days given, with their archives, and nothing that is not the
+// cache's own.
+pub fn testTrimCache(t: *testing.T) {
+	val cache = fs.join(t.tempDir(), "cache");
+	val now = time.now().unixNanos();
+	val fresh = entry(t, cache, "aa", 1000);
+	val week = entry(t, cache, "bb", 2000);
+	val four = entry(t, cache, "cc", 3000);
+	val file = (a: string, suffix: string) => fs.join(cache, a[:2], a + suffix);
+	aged(t, 7, file(week, "-a"), file(week, "-d"));
+	aged(t, 4, file(four, "-a"), file(four, "-d"));
+	// An archive that is old, of an entry that was used yesterday: the
+	// archive is written once, and the -a file is the entry's time.
+	val inUse = entry(t, cache, "dd", 4000);
+	aged(t, 30, file(inUse, "-d"));
+	aged(t, 1, file(inUse, "-a"));
+	// An archive without its -a (a build that was killed), old and new.
+	val orphan = entry(t, cache, "ee", 500);
+	_ = fs.remove(file(orphan, "-a"));
+	aged(t, 9, file(orphan, "-d"));
+	val orphanNew = entry(t, cache, "ef", 500);
+	_ = fs.remove(file(orphanNew, "-a"));
+	// What a link noted, and what a write left behind.
+	put(t, file(week, "-l"), "stamp");
+	put(t, file(fresh, "-l"), "stamp");
+	put(t, file(week, "-d.tmp123"), "half");
+	put(t, file(fresh, "-d.tmp456"), "half");
+	aged(t, 7, file(week, "-l"), file(week, "-d.tmp123"));
+	// What is not the cache's, however old.
+	val others = [
+		fs.join(cache, "aa", "notes.txt"),
+		fs.join(cache, "aa", strings.repeat("0", 64)),
+		fs.join(cache, "aa", strings.repeat("0", 64) + "-x"),
+		fs.join(cache, "aa", strings.repeat("G", 64) + "-a"),
+		fs.join(cache, "zz", "bb" + strings.repeat("0", 62) + "-a"),
+		fs.join(cache, "abc", "bb" + strings.repeat("0", 62) + "-a"),
+		fs.join(cache, "README"),
+		fs.join(cache, "src", "main.gl"),
+		fs.join(cache, trimFile),
+	];
+	for o in others {
+		put(t, o, "mine");
+		aged(t, 400, o);
+	}
+	// A directory with an entry's name is not an entry.
+	val dirEntry = fs.join(cache, "aa", "ab" + strings.repeat("0", 62) + "-a");
+	put(t, fs.join(dirEntry, "keep"), "mine");
+	aged(t, 400, dirEntry);
+	// Work directories: of a process that has ended, old and new; of
+	// one that is running (this one); and one that isn't a command's.
+	val dead = deadPid(t);
+	val work = fs.join(cache, "work");
+	val oldDead = fs.join(work, `gloss-build${dead}-123`);
+	val newDead = fs.join(work, `gloss-build${dead}-456`);
+	val oldLive = fs.join(work, `gloss-build${os.pid()}-789`);
+	val hotDead = fs.join(work, `gloss-hot${dead}`);
+	val hotLive = fs.join(work, `gloss-hot${os.pid()}`);
+	val stranger = fs.join(work, "mine");
+	for d in [oldDead, newDead, oldLive, hotDead, hotLive, stranger] {
+		put(t, fs.join(d, "b1/_pkg_.a"), strings.repeat("x", 100));
+	}
+	aged(t, 3, oldDead, oldLive, hotDead, hotLive, stranger);
+
+	val got = trimCache(cache, now, 5 * dayNanos);
+	for tc in List<(string, bool, string)>([
+		(file(fresh, "-a"), true, "an entry made now"),
+		(file(fresh, "-d"), true, "its archive"),
+		(file(week, "-a"), false, "an entry not used for a week"),
+		(file(week, "-d"), false, "its archive"),
+		(file(four, "-a"), true, "an entry used four days ago"),
+		(file(four, "-d"), true, "its archive"),
+		(file(inUse, "-a"), true, "an entry used yesterday"),
+		(file(inUse, "-d"), true, "its archive, written a month ago"),
+		(file(orphan, "-d"), false, "an old archive without its entry"),
+		(file(orphanNew, "-d"), true, "a new archive without its entry (a build is writing it)"),
+		(file(week, "-l"), false, "an old link note"),
+		(file(fresh, "-l"), true, "a new link note"),
+		(file(week, "-d.tmp123"), false, "an old half-written file"),
+		(file(fresh, "-d.tmp456"), true, "a new half-written file"),
+		(fs.join(dirEntry, "keep"), true, "a directory named as an entry"),
+		(oldDead, false, "the old work directory of a process that ended"),
+		(newDead, true, "the new work directory of a process that ended"),
+		(oldLive, true, "the old work directory of a running process"),
+		(hotDead, false, "the old -hot directory of a process that ended"),
+		(hotLive, true, "the -hot directory of a running process"),
+		(stranger, true, "a directory in work/ that no command made"),
+	]) {
+		val path, want, what = tc;
+		if fs.exists(path) != want {
+			t.error(`${what}: ` + if want { "removed" } else { "still there" });
+		}
+	}
+	for o in others {
+		if fs.readText(o).unwrap("") != "mine" {
+			t.error(`${o}, which is not the cache's, was removed`);
+		}
+	}
+	// -a and -d of week, the orphan, the note, the half file, and the
+	// two work directories' archives.
+	if got.files != 7 || got.bytes != 65 + 2000 + 500 + 5 + 4 + 200 {
+		t.error(`trimCache removed ${got.files} files, ${got.bytes} bytes; want 7 files, ${65 + 2000 + 500 + 5 + 4 + 200} bytes`);
+	}
+	// Again removes nothing.
+	val again = trimCache(cache, now, 5 * dayNanos);
+	if again.files != 0 {
+		t.error(`a second trim removed ${again.files} files`);
+	}
+	// A cache that isn't there is no error.
+	_ = trimCache(fs.join(cache, "none"), now, 5 * dayNanos);
+}
+
+// deadPid returns the process ID of a process that has ended.
+fn deadPid(t: *testing.T) int {
+	match process.command("true").spawn() {
+		Ok(c) => {
+			val pid = c.pid();
+			_ = c.wait();
+			return pid;
+		},
+		Err(e) => {
+			t.fatal(e.error());
+			return 0;
+		},
+	}
+}
+
+// testUsed checks that using an entry more than a day old makes it new,
+// that one used today is left alone, and so that a trim spares what a
+// build is using.
+pub fn testUsed(t: *testing.T) {
+	val cache = fs.join(t.tempDir(), "cache");
+	val now = time.now().unixNanos();
+	val old = entry(t, cache, "aa", 10);
+	val today = entry(t, cache, "bb", 10);
+	val a = (action: string) => fs.join(cache, action[:2], action + "-a");
+	aged(t, 30, a(old), fs.join(cache, "aa", old + "-d"));
+	val mtime = (f: string) => fs.info(f).map(i => i.modified.unixNanos()).unwrap(0);
+	val before = mtime(a(today));
+	for action in [old, today] {
+		val text = fs.readText(a(action)).unwrap("");
+		used(a(action), text, mtime(a(action)), now);
+		if fs.readText(a(action)).unwrap("") != text {
+			t.error("using an entry changed it");
+		}
+	}
+	if now - mtime(a(old)) > dayNanos {
+		t.error("an entry a month old that a build used is still a month old");
+	}
+	if mtime(a(today)) != before {
+		t.error("an entry made today was written again when used");
+	}
+	if trimCache(cache, now, 5 * dayNanos).files != 0 || !has(cache, old, "-d") {
+		t.error("a trim removed an entry a build had just used");
+	}
+}
+
+// testMaybeTrim checks when a command trims: not in a cache's first
+// day, then at most once a day, and never with GLOSS_CACHE_TRIM=off.
+pub fn testMaybeTrim(t: *testing.T) {
+	val cache = fs.join(t.tempDir(), "cache");
+	val now = time.now().unixNanos();
+	val old = entry(t, cache, "aa", 10);
+	aged(t, 30, fs.join(cache, "aa", old + "-a"));
+	val stamp = () => text.toInt(strings.trimSpace(fs.readText(fs.join(cache, trimFile)).unwrap("0"))).map(n => i64(n)).unwrap(0);
+	t.setEnv("GLOSS_CACHE_TRIM", "");
+	// A cache never trimmed: noted, and left for a day.
+	maybeTrim(cache, now);
+	if stamp() != now || !has(cache, old, "-a") {
+		t.fatal(`the first command: trim.txt has ${stamp()}, want ${now}, and the old entry kept`);
+	}
+	maybeTrim(cache, now + dayNanos - 1);
+	if stamp() != now || !has(cache, old, "-a") {
+		t.error("trimmed again within a day");
+	}
+	t.setEnv("GLOSS_CACHE_TRIM", "off");
+	maybeTrim(cache, now + 2 * dayNanos);
+	if stamp() != now || !has(cache, old, "-a") {
+		t.error("trimmed with GLOSS_CACHE_TRIM=off");
+	}
+	t.setEnv("GLOSS_CACHE_TRIM", "60");
+	maybeTrim(cache, now + 2 * dayNanos);
+	if stamp() != now + 2 * dayNanos || !has(cache, old, "-a") {
+		t.error("with GLOSS_CACHE_TRIM=60, an entry 32 days old was removed, or the trim wasn't noted");
+	}
+	t.setEnv("GLOSS_CACHE_TRIM", "");
+	maybeTrim(cache, now + 4 * dayNanos);
+	if stamp() != now + 4 * dayNanos || has(cache, old, "-a") || has(cache, old, "-d") {
+		t.error("a day after the last trim, the old entry is still there");
+	}
+	// A clock set back doesn't stop trimming for ever, and a trim.txt
+	// that says nothing is an old one.
+	maybeTrim(cache, now);
+	if stamp() != now {
+		t.error("with trim.txt in the future, nothing was noted");
+	}
+	put(t, fs.join(cache, trimFile), "yesterday\n");
+	maybeTrim(cache, now);
+	if stamp() != now {
+		t.error("a trim.txt that isn't a time was left");
+	}
+	// No cache: none is made.
+	maybeTrim(fs.join(cache, "none"), now);
+	if fs.exists(fs.join(cache, "none")) {
+		t.error("a trim made the cache's directory");
+	}
+	for tc in List<(string, int)>([("", 5), ("off", 0), ("0", 0), ("1", 1), ("30", 30), ("-3", 5), ("soon", 5)]) {
+		t.setEnv("GLOSS_CACHE_TRIM", tc.0);
+		if trimDays() != tc.1 {
+			t.error(`GLOSS_CACHE_TRIM=${tc.0}: ${trimDays()} days, want ${tc.1}`);
+		}
+	}
+}
+
+// testIsCache checks what gloss clean takes for a build cache: it
+// removes the whole directory, and GLOSS_CACHE may name anything.
+pub fn testIsCache(t: *testing.T) {
+	val dir = t.tempDir();
+	val cache = fs.join(dir, "cache");
+	if isCache(cache).isSome() {
+		t.error("a directory that isn't there is not removable");
+	}
+	_ = entry(t, cache, "aa", 10);
+	put(t, fs.join(cache, "work/gloss-build1-2/x"), "x");
+	put(t, fs.join(cache, trimFile), "1\n");
+	if val Some(odd) = isCache(cache) {
+		t.error(`a cache is not one: it has ${odd}`);
+	}
+	for odd in ["Documents/thesis.txt", "main.gl", ".ssh/id", "aaa/x", "trim.txt/x"] {
+		val home = fs.join(dir, "home" + text.fromInt(len(odd)));
+		_ = entry(t, home, "aa", 10);
+		put(t, fs.join(home, odd), "mine");
+		if isCache(home) != Some(strings.cut(odd, "/").map(c => c.0).unwrap(odd)) {
+			t.error(`a directory with ${odd} is taken for a cache`);
+		}
+	}
+}

@@ -1,0 +1,284 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package build;
+
+// Trimming the build cache.
+//
+// The cache holds an archive for every version of every package that
+// was ever built, and nothing in a build says when one will not be
+// wanted again: so it is what hasn't been used for a while that goes.
+// An entry's time is that of its -a file, which a build that uses the
+// entry writes again if it is more than a day old (the archive itself
+// is never written twice). Once a day, a command that builds removes
+// the entries not used for trimDays, and the work directories that
+// commands which were killed left behind. A build can't lose an archive
+// it is using: it has just made its entry less than a day old.
+//
+// Only files the cache itself names are removed: an entry is
+// xx/<64 hexadecimal digits>-a, -d or -l, and a work directory is
+// work/gloss-build<pid>-<n> or work/gloss-hot<pid>, of a process that
+// has ended. Whatever else is in the directory stays.
+
+import std.fs;
+import std.internal.strings;
+import std.sys.host;
+import std.text;
+import std.time;
+
+// trimFile holds when the cache was last trimmed: Unix nanoseconds.
+const trimFile = "trim.txt";
+
+const dayNanos: i64 = 24 * 60 * 60 * 1_000_000_000;
+
+// The days an entry stays without being used, by default.
+const defaultTrimDays = 5;
+
+// trimDays returns the days an unused entry stays, from
+// GLOSS_CACHE_TRIM: a number of days, or off (or 0) for never trimming.
+fn trimDays() int {
+	val v = env("GLOSS_CACHE_TRIM");
+	if v == "" {
+		return defaultTrimDays;
+	}
+	if v == "off" {
+		return 0;
+	}
+	match text.toInt(v) {
+		Ok(n) => return if n < 0 { defaultTrimDays } else { n },
+		Err(_) => return defaultTrimDays,
+	}
+}
+
+// A Trimmed is what a trim removed, or a count of what a cache holds.
+struct Trimmed {
+	files: int,
+	bytes: i64,
+}
+
+// isHex reports whether s is n lower-case hexadecimal digits.
+fn isHex(s: string, n: int) bool {
+	return len(s) == n && allBytes(s, c => '0' <= c && c <= '9' || 'a' <= c && c <= 'f');
+}
+
+// entryOf returns the action and the suffix (-a, -d, -l, or the rest,
+// for a file a write left behind) of a cache file's name, or none for
+// a file that isn't the cache's.
+fn entryOf(name: string) Option<(string, string)> {
+	if len(name) < 66 || !isHex(name[:64], 64) || name[64] != '-' {
+		return None;
+	}
+	val suffix = name[64:];
+	if suffix == "-a" || suffix == "-d" || suffix == "-l" || strings.hasPrefix(suffix[2:], ".tmp") {
+		return Some((name[:64], suffix));
+	}
+	return None;
+}
+
+// used notes that a build is using the entry whose -a file is file,
+// holding entry, last written at modified: an entry more than a day
+// old is written again, which makes it new.
+fn used(file: string, entry: string, modified: i64, now: i64) {
+	if now - modified > dayNanos {
+		_ = fs.writeAtomic(file, entry);
+	}
+}
+
+// maybeTrim trims the cache if it wasn't trimmed in the last day. A
+// cache that was never trimmed is new, or older than trimming: it is
+// trimmed from tomorrow.
+fn maybeTrim(cache: string, now: i64) {
+	val days = trimDays();
+	if days == 0 {
+		return;
+	}
+	val file = fs.join(cache, trimFile);
+	val stamp = text.fromInt(now) + "\n";
+	match fs.readText(file) {
+		Ok(t) => {
+			val last = text.toInt(strings.trimSpace(t)).map(n => i64(n)).unwrap(0);
+			if now - last < dayNanos && last <= now {
+				return;
+			}
+		},
+		Err(_) => {
+			if fs.isDir(cache) {
+				_ = fs.write(file, stamp);
+			}
+			return;
+		},
+	}
+	// (Written first: other commands starting now leave it to this one.)
+	_ = fs.write(file, stamp);
+	_ = trimCache(cache, now, i64(days) * dayNanos);
+}
+
+// trimCache removes from the cache the entries not used in the maxAge
+// (nanoseconds) before now, and the work directories more than a day
+// old of processes that have ended. It returns what it removed.
+fn trimCache(cache: string, now: i64, maxAge: i64) Trimmed {
+	var out = Trimmed(files: 0, bytes: 0);
+	val drop = (path: string, size: i64) => {
+		if fs.remove(path).isOk() {
+			out.files++;
+			out.bytes += size;
+		}
+	};
+	for d in fs.list(cache).collect().unwrap([]) {
+		if !d.isDir() || !isHex(d.name, 2) {
+			continue;
+		}
+		for e in fs.list(d.path).collect().unwrap([]) {
+			val action, suffix = match entryOf(e.name) {
+				Some(x) => x,
+				None => continue,
+			};
+			val info = match e.info() {
+				Ok(i) => i,
+				Err(_) => continue,
+			};
+			if !info.isFile() {
+				continue;
+			}
+			val age = now - info.modified.unixNanos();
+			match suffix {
+				"-a" => if age > maxAge {
+					// The -a first: an archive is found by it.
+					val archive = fs.join(d.path, action + "-d");
+					val size = fs.info(archive).map(i => i.size).unwrap(0);
+					drop(e.path, info.size);
+					drop(archive, size);
+				},
+				"-d" => if age > maxAge && !fs.exists(fs.join(d.path, action + "-a")) {
+					drop(e.path, info.size);
+				},
+				"-l" => if age > maxAge {
+					drop(e.path, info.size);
+				},
+				_ => if age > dayNanos {
+					drop(e.path, info.size);
+				},
+			}
+		}
+	}
+	for e in fs.list(fs.join(cache, "work")).collect().unwrap([]) {
+		val pid = match workPid(e.name) {
+			Some(p) => p,
+			None => continue,
+		};
+		val info = match e.info() {
+			Ok(i) => i,
+			Err(_) => continue,
+		};
+		if !info.isDir() || now - info.modified.unixNanos() <= dayNanos || host.kill(pid, 0) != host.ESRCH {
+			continue;
+		}
+		val had = sizeOf(e.path);
+		if fs.remove(path: e.path, recursive: true).isOk() {
+			out.files += had.files;
+			out.bytes += had.bytes;
+		}
+	}
+	return out;
+}
+
+// workPid returns the process of the work directory name:
+// gloss-build<pid>-<n> or gloss-hot<pid>.
+fn workPid(name: string) Option<int> {
+	var rest = "";
+	if val Some(r) = strings.cutPrefix(name, "gloss-build") {
+		rest = strings.cut(r, "-").map(c => c.0).unwrap("");
+	} else if val Some(r) = strings.cutPrefix(name, "gloss-hot") {
+		rest = r;
+	}
+	if rest == "" || !allBytes(rest, c => '0' <= c && c <= '9') {
+		return None;
+	}
+	match text.toInt(rest) {
+		Ok(n) => return if n > 0 { Some(n) } else { None },
+		Err(_) => return None,
+	}
+}
+
+// sizeOf counts the files below dir and their bytes.
+fn sizeOf(dir: string) Trimmed {
+	var out = Trimmed(files: 0, bytes: 0);
+	for e in fs.walk(dir).collect().unwrap([]) {
+		if e.isDir() {
+			continue;
+		}
+		if val Ok(i) = e.info() {
+			out.files++;
+			out.bytes += i.size;
+		}
+	}
+	return out;
+}
+
+// isCache returns none if dir is a build cache, or can be removed as
+// one: it is not there, is empty, or holds what a cache does. Else it
+// returns a name in it that no cache has: gloss clean removes the
+// directory GLOSS_CACHE names, whatever that is.
+fn isCache(dir: string) Option<string> {
+	for e in fs.list(dir).collect().unwrap([]) {
+		if e.isDir() && (isHex(e.name, 2) || e.name == "work") || !e.isDir() && e.name == trimFile {
+			continue;
+		}
+		return Some(e.name);
+	}
+	return None;
+}
+
+// bytesText writes a size as people read it.
+fn bytesText(n: i64) string {
+	if n < 1 << 20 {
+		return text.fromInt(n >> 10) + " KB";
+	}
+	if n < 10 << 30 {
+		return text.fromInt(n >> 20) + " MB";
+	}
+	return text.fromInt(n >> 30) + " GB";
+}
+
+// cleanCmd is gloss clean: remove the build cache, or with -trim what
+// of it hasn't been used lately, or with -size say how big it is.
+fn cleanCmd(args: List<string>) {
+	val cfg = config();
+	var trim = false;
+	var size = false;
+	for a in args {
+		if !strings.hasPrefix(a, "-") {
+			usageFail("clean", "clean takes no arguments");
+		}
+		val name = strings.trimLeft(a, "-");
+		if name == "trim" {
+			trim = true;
+		} else if name == "size" {
+			size = true;
+		} else if name != "cache" {
+			usageFail("clean", "unknown flag " + a);
+		}
+	}
+	if size {
+		val s = sizeOf(cfg.cache);
+		fmt_print(`${cfg.cache}: ${s.files} files, ${bytesText(s.bytes)}` + "\n");
+		if !trim {
+			return;
+		}
+	}
+	if val Some(odd) = isCache(cfg.cache) {
+		fail(`${cfg.cache} is not a build cache (it has ${odd}): nothing is removed. GLOSS_CACHE names the cache`);
+	}
+	if trim {
+		val days = if trimDays() == 0 { defaultTrimDays } else { trimDays() };
+		val now = time.now().unixNanos();
+		_ = fs.write(fs.join(cfg.cache, trimFile), text.fromInt(now) + "\n");
+		val t = trimCache(cfg.cache, now, i64(days) * dayNanos);
+		fmt_print(`removed ${t.files} files, ${bytesText(t.bytes)}, not used for ${days} days` + "\n");
+		return;
+	}
+	if val Err(e) = fs.remove(path: cfg.cache, recursive: true) {
+		fail(e.error());
+	}
+}
