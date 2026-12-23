@@ -1199,6 +1199,8 @@ that hold a type without `==` panics.
 `v.(T)` is the `T` held by the interface value `v`, and panics if it
 holds another type; `val x, ok = v.(T)` reports that instead.
 `match typeof(v)` chooses by the type held ([Match](#match)).
+`typeof(v)` is written only there, as a match's subject: it is not a
+value, and `inspect(v)` is the text of what `v` holds.
 
 ```gloss
 import std.fmt;
