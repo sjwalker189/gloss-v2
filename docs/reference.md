@@ -91,11 +91,15 @@ By convention a type, an enum's variant and an exported constant start
 with an upper-case letter and everything else with a lower-case one.
 The standard library follows this without exception.
 
-For a function or a method it is only a convention. `pub fn Div` and
-`fn div` are both allowed, `pub` or not, and so are a method `Get` and
-an element's tag `Card`. Each is written as it is declared, in its own
-package and in every package that imports it: the other case of the
-first letter is an error that gives the name to write.
+For a function, a method and a field it is only a convention. `pub fn
+Div` and `fn div` are both allowed, `pub` or not, and so are a method
+`Get`, a field `Name` and an element's tag `Card`.
+
+Every name is written as it is declared: a function, a method, a type,
+a constant, a variable, a field of a struct or of a variant's payload,
+in its own package and in every package that imports it. Names that
+differ in case are different names, and a name written in another case
+than its declaration's is an error that gives the name to write.
 
 ```gloss
 // file: main.gl
@@ -106,17 +110,21 @@ import shapes.{Area};
 
 fn main() {
 	val s = shapes.Square.New(3);
-	fmt.println(shapes.Div(8, 2), shapes.half(8), Area(s), s.Side(), s.sides());
+	fmt.println(shapes.Div(8, 2), shapes.half(8), Area(s), s.Side(), s.corners());
+	val t = shapes.Square(Label: "two", sides: 4);
+	fmt.println(t.Label, t.sides);
 }
 // file: shapes/shapes.gl
 pub struct Square {
 	side: int,
+	pub Label: string,
+	pub sides: int,
 }
 
 impl Square {
-	pub fn New(side: int) Square { Square(side: side) }
+	pub fn New(side: int) Square { Square(side: side, Label: "new") }
 	pub fn Side(self) int { self.side }
-	pub fn sides(self) int { 4 }
+	pub fn corners(self) int { 4 }
 }
 
 pub fn Div(a: int, b: int) int { a / b }
@@ -128,6 +136,7 @@ pub fn Area(s: Square) int { s.Side() * s.Side() }
 
 ```output
 4 4 9 3 4
+two 4
 ```
 
 ```gloss-error
@@ -137,14 +146,18 @@ import std.fmt;
 import figures;
 
 fn main() {
-	val s = figures.Square(width: 3);
+	val s = figures.Square(Width: 3, url: "s");
 	fmt.println(figures.div(8, 2), figures.Half(8), s.side(), s.Sides());
 	fmt.Println([1, 2].Map(x => x + 1).collect());
+	fmt.println(s.Url, figures.urlMax);
 }
 // file: figures/figures.gl
 pub struct Square {
 	pub width: int,
+	pub URL: string,
 }
+
+pub const URLMax = 2048;
 
 impl Square {
 	pub fn Side(self) int { self.width }
@@ -157,13 +170,57 @@ pub fn half(a: int) int { Div(a, 2) }
 ```
 
 ```output
+write width, not Width
+write URL, not url
 write figures.Div, not figures.div
 write figures.half, not figures.Half
 write Side, not side
 write sides, not Sides
 write fmt.println, not fmt.Println
 write map, not Map
+write URL, not Url
+write figures.URLMax, not figures.urlMax
 ```
+
+The same holds inside the package that declares the names:
+
+```gloss-error
+struct Point {
+	x: int,
+	Y: int,
+}
+
+enum Shape {
+	Circle(Radius: f64),
+	Dot,
+}
+
+const Limit = 10;
+
+fn scale(p: Point, k: int) Point { Point(x: p.x * k, Y: p.Y * k) }
+
+fn main() {
+	val p = Scale(Point(X: 1, y: 2), limit);
+	_ = p.X;
+	val q: point = p;
+	match Shape.Dot {
+		Circle(radius: r) => _ = r,
+		Dot => _ = q,
+	}
+}
+```
+
+```output
+write scale, not Scale
+write x, not X
+write Y, not y
+write Limit, not limit
+write Point, not point
+write Radius, not radius
+```
+
+A pattern's bare name is a constant only by the constant's own name:
+beside `const Limit`, the pattern `limit` binds a new name.
 
 An interface's method is implemented by a method of the same name as
 declared: `run` does not implement `Run`. Two functions of a package,
@@ -171,6 +228,16 @@ or two methods of a type, whose names differ only in the case of the
 first letter cannot both be declared if the lower-case one is `pub`
 (they are linked under one name); a type and a function may differ so
 (`struct Lexer`, `pub fn lexer`).
+
+There is one name with two spellings. A `pub` function named as a
+predeclared function or type (`pub fn max`, `pub fn int`) does not hide
+it in its own package: there the bare name stays the predeclared one,
+and the package calls its own function with a capital letter,
+`Max(xs)`. Other packages write it as declared, `slices.max(xs)`.
+
+The toolchain's own packages that were translated from Go, and the
+runtime's, keep Go's names and find them by either case of the first
+letter. No other package does.
 
 For a `pub` constant or package variable the convention is a rule: it
 starts with an upper-case letter (`math.Pi`), and one declared

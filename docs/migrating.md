@@ -219,15 +219,22 @@ and the scripts no longer set the old ones for it: build the tree with
 earlier release's `gloss` yourself, as the example at the top of this
 page does, give it the names it knows.
 
-## 8. Functions and methods are written as declared (by hand)
+## 8. Names are written as declared (by hand)
 
-A function or method may be named with a capital letter or without one
-(`pub fn Div`, a method `Get`, a component `fn Card`), and is written
-as it is declared, in its own package and in the ones that import it.
+A function, a method or a field may be named with a capital letter or
+without one (`pub fn Div`, a method `Get`, a field `Name`, a component
+`fn Card`), and every name is written as it is declared, in its own
+package and in the ones that import it: functions, methods, types,
+constants, variables, and the fields of structs and of variants. Names
+that differ in case are different names.
+
 Before, another package had to write a function lowerCamel whatever its
-declaration said, and a method was found by either case of its first
-letter. Nothing changes for code that declares its functions and
-methods lowerCamel and calls them so, as the standard library does.
+declaration said; a method and a struct's field were found by either
+case of the first letter (a field also by the lowerCamel form of its
+name, `url` for `URL`); and inside a package a function, type, constant
+or variable was found by the other case of its first letter too.
+Nothing changes for code that writes each name as its declaration
+does, as the standard library does.
 
 What does change, each with an error that gives the name to write:
 
@@ -235,11 +242,24 @@ What does change, each with an error that gives the name to write:
 |---|---|
 | `shapes.div()` for a `pub fn Div` (the only spelling allowed outside the package) | `shapes.Div()`: `write shapes.Div, not shapes.div`; likewise `import shapes.{Div}` and `<shapes.Card/>` |
 | `shapes.urlPath()` or `shapes.URLPath()` for a `pub fn URLPath` | `shapes.URLPath()` only |
+| `shapes.urlMax` for a `pub const URLMax`, found without a word | `write shapes.URLMax, not shapes.urlMax`; the same for a variable or a type of several words |
 | `xs.Map(f)`, `opt.Unwrap(0)`: a method by the other case | `xs.map(f)`: `write map, not Map: a method is called by the name it is declared with` |
+| inside a package, `Scale(p)` for `fn scale`, `limit` for `const Limit`, `point` for `struct Point` | `write scale, not Scale: a name is written as it is declared` |
+| `p.Name`, `P(Name: v)`, `{Name: v}` or `<P Name="x"/>` for a field `name`; `s.url` or `s.Url` for a field `URL`, in the package or outside it | `write name, not Name: a field is written as it is declared` |
+| a pattern `Circle(radius: r)` for a variant `Circle(Radius: f64)`; a field name the variant doesn't have was not checked | `write Radius, not radius: a field is written as it is declared`, or `Circle has no field depth` |
+| another package's variant field `Radius`, constructed and matched as `radius` | written `Radius`, as declared |
+| a pattern `limit` beside `const Limit`: compared with the constant | binds a new name `limit`, as any other name does. No error says so: look for patterns that name a constant in the other case |
 | a method `print` implementing an interface's `Print`, or the reverse | `missing method Print (it has print: a method is named as it is declared)`: name them alike. A private interface implemented by `pub` methods marks its methods `pub` (`pub fn replace(self, s: string) string;`) |
-| `pub fn div` beside another `Div` (or a private `fn Div`), two methods `get` and `Get` with `get` pub | an error where the second is declared: they are linked under one name (the back end failed on these before) |
+| `pub fn div` beside another `Div` (or a private `fn Div`), two methods `get` and `Get` with `get` pub, two fields `name` and `Name` with `name` pub, a `pub` field `size` beside a method `Size` | an error where the second is declared: they are linked under one name (the back end failed on these before) |
 
-There is no rewriting tool: each error names its fix at its position.
+A type of a package that a file doesn't import (the result of another
+package's function) follows the same rules now: its private fields are
+private there, and its methods and fields are written as declared.
+Before, such a type's private fields with a capital letter could be
+read, and a method declared with one (`Get`) had to be written `get`.
+
+There is no rewriting tool: each error names its fix at its position,
+and the language server offers it as a quick fix.
 `glosstool rename` (lines `dir name newName`) renames a declaration and
 its uses, if you would rather make the declaration lowerCamel than
 change its callers:
@@ -249,9 +269,13 @@ echo "shapes Div div" | gloss tool glosstool rename -w -
 ```
 
 Not changed: a `pub const` or `pub var` starts with a capital letter;
-the fields of a struct are found as before; `gloss test` finds
-`pub fn testName`, `pub fn TestName` and `fn TestName` (and examples as
-`pub fn exampleName` or `pub fn ExampleName`).
+`gloss test` finds `pub fn testName`, `pub fn TestName` and
+`fn TestName` (and examples as `pub fn exampleName` or
+`pub fn ExampleName`). A `pub` function named as a predeclared one
+(`pub fn max`) is still called `Max` inside its own package, where
+`max` alone is the predeclared function. The toolchain's packages that
+keep Go's names (the code translated from Go, and the runtime's) find
+their names by either case, as before.
 
 ## 9. The runtime's names (by hand)
 
