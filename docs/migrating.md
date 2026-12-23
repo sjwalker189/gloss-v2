@@ -236,8 +236,8 @@ or variable was found by the other case of its first letter too.
 Nothing changes for code that writes each name as its declaration
 does, as the standard library does.
 
-What does change, each but the last with an error that gives the name
-to write:
+What does change, each with an error that gives the name to write (the
+last, which is a program that still builds, with a warning):
 
 | Before | Now |
 |---|---|
@@ -258,17 +258,21 @@ to write:
 | `v.(I)`, or `match typeof(v) { I => ... }`, finding a method `get` for an interface's `Get` when the program runs (1.0.0-rc.1 did, though the compiler refused the assignment) | the assertion fails, as the assignment does: name them alike |
 | a method `Error` implementing `error`, or another method declared with a capital letter implementing an interface of a package below the standard library; `error` assigned to an interface that declares `Error` | `missing method error (it has Error: a method is named as it is declared)`: declare it `pub fn error(self) string` |
 | an interface written in a signature, `fn take(x: interface { pub fn Get(self) int; })`, accepting another package's type with `get` | the same error as for a named interface |
-| `pub fn String`, `Error`, `Format`, `Unwrap`, `Is` or `As`: a method the standard library looks for when the program runs, declared with a capital letter, and found by `fmt`, `${x}`, `inspect`, a panic's message and `errors.is`/`errors.as` | **no error, and other output**: the method is not found and nothing calls it. Declare it `pub fn string`, `error`, `format`, `unwrap`, `is`, `as` |
+| `pub fn String`, `Error`, `Format`, `Unwrap`, `Is` or `As`: a method the standard library looks for when the program runs, declared with a capital letter, and found by `fmt`, `${x}`, `inspect`, a panic's message and `errors.is`/`errors.as` | **a warning, and other output**: `warning: String is not the method fmt and ${} call: that is string (a method is found by the name it is declared with)`. The program builds, the method is not found and nothing calls it. Declare it `pub fn string`, `error`, `format`, `unwrap`, `is`, `as` |
 
-The last row is the one to look for by hand, because the compiler
-cannot: a type that is printed, or passed as an `error` it already is
-by another method, is never assigned to the interface whose method it
-means to have, so nothing is refused. The program builds, and prints
-the value's fields (`{1}`) where it printed what `String` returned, a
-panic with the value prints `(main.T) 0x...`, and `errors.is` and
-`errors.as` stop at the error whose `Unwrap`, `Is` or `As` they called
-before. The same holds for any method a library finds with `v.(I)`
-rather than by a parameter's type. To find them:
+The last row has a warning where the others have an error, because
+the compiler has nothing to refuse: a type that is printed, or passed
+as an `error` it already is by another method, is never assigned to
+the interface whose method it means to have. The program builds, and
+prints the value's fields (`{1}`) where it printed what `String`
+returned, a panic with the value prints `(main.T) 0x...`, and
+`errors.is` and `errors.as` stop at the error whose `Unwrap`, `Is` or
+`As` they called before. The warning is at the method's declaration,
+for `String`, `Error`, `DebugString`, `Format`, `Unwrap`, `Is` and `As`
+with the signatures the standard library looks for, in a type that
+doesn't also have the method by its own name; build with it gone. No
+warning tells of a method another library finds with `v.(I)` rather
+than by a parameter's type, for which the same holds. To find them all:
 
 ```sh
 rg 'fn (String|Error|Format|DebugString|Unwrap|Is|As)\('

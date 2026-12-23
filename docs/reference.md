@@ -312,8 +312,12 @@ The methods the standard library looks for in a value when the program
 runs are found the same way: `string` (by `fmt`, `${x}`, `inspect` and
 a panic's message), `format`, `debugString`, and an error's `unwrap`,
 `is` and `as`. A method `String` or `Unwrap` is another method, which
-they do not call; the compiler has no error for it, since a value that
-is printed is not assigned to `fmt.Stringer`.
+they do not call. A value that is printed is not assigned to
+`fmt.Stringer`, so no assignment is there for the compiler to refuse:
+it warns instead where such a method is declared, `String is not the
+method fmt and ${} call: that is string`, if it has the signature the
+library looks for and the type doesn't have `string` as well. The
+program builds, and prints the value's fields.
 
 A method declared with a capital letter is linked under its name
 followed by `~`, and a `pub` method declared without one under its
