@@ -10,7 +10,7 @@
 set -e
 arch=${1:-arm64}
 here=$(cd "$(dirname "$0")" && pwd)
-root=$(cd "$here/../../../.." && pwd)
+root=$(cd "$here/../../.." && pwd)
 out="$HOME/.cache/gloss-wayland"
 mkdir -p "$out"
 docker build -q --platform "linux/$arch" -t "gloss-fonts:$arch" "$here" >/dev/null

@@ -7,7 +7,7 @@
 # renderer embeds (shaders/*.spv), with glslang in a container.
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
-root=$(cd "$here/../../../.." && pwd)
+root=$(cd "$here/../../.." && pwd)
 docker build -q --platform linux/arm64 -t gloss-fonts:arm64 "$here" >/dev/null
 docker build -q --platform linux/arm64 --build-arg ARCH=arm64 -t gloss-vulkan:arm64 "$here/vulkan" >/dev/null
 docker run --rm --platform linux/arm64 -v "$root/ui/lib/gui/shaders":/s -w /s gloss-vulkan:arm64 sh -c '
