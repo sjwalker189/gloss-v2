@@ -1275,8 +1275,8 @@ A struct value is made by calling the type: `T(a, b)` gives every
 field in order, and `T(f: a, g: b)` gives fields by name, in any
 order, the rest taking their defaults. A field's default is the value
 written after `=` in its declaration, evaluated each time it is
-needed, and otherwise the zero value of its type. The two forms do not
-mix. Where the context expects the struct type, the name may be left
+needed, and otherwise the zero value of its type. (In a generic struct
+it cannot depend on the type parameters.) The two forms do not mix. Where the context expects the struct type, the name may be left
 out: `{f: a}` or `{a, b}`.
 
 `T(...v, f: a)` copies into the new value each field of the struct `v`
@@ -1600,7 +1600,11 @@ on a type parameter ([Generics](#generics)).
 
 A union type `A | B` holds a value of one of its member types. The
 order of the members does not matter, and `nil` may be a member. A
-value of a member type goes wherever the union is expected.
+value of a member type goes wherever the union is expected. A constant
+is of its own type's member (an `int`, for `1`) if that is one that
+can hold it, and otherwise of the first member that can. An alias of a
+union stands for its members in another; a type declared from one
+(`type U A | B;`) is a member of its own.
 
 `v is T` reports whether the union `v` holds a `T` (or, `v is nil`,
 holds nothing). Where a test of a variable is known to have passed
@@ -3307,6 +3311,11 @@ fn main() {
 6 3.5
 Some(pear) None Some(1)
 ```
+
+Each set of type arguments a program gives a generic is an
+**instance** of it. A generic that needs an instance of itself for a
+larger type, and that one for a larger type still (`f<T>` that calls
+`f<List<T>>`), has no end of them and is an error.
 
 Code that does more with a value than its constraint allows is an
 error where it is written, not where the function is used:
