@@ -374,9 +374,9 @@ it (`cmd/glossc/internal/stream`, `osfile`, ...).
   (`"fmt"` as `std.fmt`, `"./syntax"` as the path from the project's
   root) and orders imports in three groups, in `.gl` files and in the
   blocks of `.md` files fenced as `gloss`. It keeps a file as it is,
-  and says which import, when one has no dotted form (`C`) or a comment
-  follows an import on its line: the compiler's error names the
-  spelling to write by hand there. `"golang/P"` becomes
+  and says which import and why, when one has no dotted form (a
+  directory whose name is a keyword, `C`) or its import lines hold a
+  `/* */` comment or other code. `"golang/P"` becomes
   `std.runtime.P`. For a package that moved, it rewrites dotted imports
   too: `-rename std.core=std.prelude` replaces a path and the paths
   below it, and `-rebase compiler` puts `compiler.` before each import
