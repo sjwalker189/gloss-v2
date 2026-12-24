@@ -463,7 +463,9 @@ What the tool leaves to you, saying which file and import:
   `gloss.toml`, docs/packages.md), an `"owner/name"` that `gloss.toml`
   doesn't list.
 - A file whose import lines hold a `/* */` comment, or a comment that
-  is above no import, is kept too: write its imports by hand.
+  is above no import, is kept too: write its imports by hand. So is one
+  whose import lines hold other code or don't parse (Go's
+  `import f "fmt"`).
 - A plain string import bound the name its package declares, a dotted
   one the path's last segment. Where they differ the tool adds an `as`
   with the declared name.
