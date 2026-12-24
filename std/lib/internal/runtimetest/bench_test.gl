@@ -1,0 +1,230 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package runtimetest;
+
+import std.runtime;
+import std.runtime.sync as rsync;
+import std.sync;
+import std.testing;
+import std.time;
+
+// Benchmarks of what the runtime does for a program and no benchmark
+// measured: locks with and without contention, channels and select,
+// timers, allocation beside a live heap, a collection, defer and
+// recover, a task started and waited for. They report; nothing holds
+// them to a limit (the performance gates are scripts/perfgate.sh's, over
+// tools/perf's benchmarks). To see them:
+//
+//	gloss test -run '^$' -bench . -benchmem gloss/std/internal/runtimetest
+
+var benchSink: int;
+var benchKeep: List<u8>;
+
+pub fn benchmarkMutexAlone(b: *testing.B) {
+	var mu: rsync.Mutex;
+	for b.loop() {
+		mu.Lock();
+		benchSink++;
+		mu.Unlock();
+	}
+}
+
+// contend runs work in four tasks at once, a quarter of the loop each.
+fn contend(b: *testing.B, work: fn()) {
+	val start = sync.Channel<int>(4);
+	val done = sync.Channel<bool>(4);
+	for _ in 4 {
+		sync.spawn(() => {
+			for {
+				val n = start.receive().unwrap(-1);
+				if n < 0 {
+					return;
+				}
+				for _ in n {
+					work();
+				}
+				done.send(true);
+			}
+		});
+	}
+	for b.loop() {
+		for _ in 4 {
+			start.send(250);
+		}
+		for _ in 4 {
+			done.receive();
+		}
+	}
+	start.close();
+}
+
+// A thousand locked additions by four tasks.
+pub fn benchmarkMutexFourTasks(b: *testing.B) {
+	var mu: rsync.Mutex;
+	contend(b, () => {
+		mu.Lock();
+		benchSink++;
+		mu.Unlock();
+	});
+}
+
+pub fn benchmarkRWMutexFourReaders(b: *testing.B) {
+	var mu: rsync.RWMutex;
+	contend(b, () => {
+		mu.RLock();
+		mu.RUnlock();
+	});
+}
+
+pub fn benchmarkAtomicFourTasks(b: *testing.B) {
+	val n = sync.atomicInt();
+	contend(b, () => { n.add(1); });
+}
+
+// A value there and back between two tasks, on channels with no room.
+pub fn benchmarkChannelPingPong(b: *testing.B) {
+	val ping = sync.Channel<int>();
+	val pong = sync.Channel<int>();
+	sync.spawn(() => {
+		for v in ping {
+			pong.send(v);
+		}
+	});
+	for b.loop() {
+		ping.send(1);
+		benchSink += pong.receive().unwrap(0);
+	}
+	ping.close();
+}
+
+pub fn benchmarkChannelBuffered(b: *testing.B) {
+	val c = sync.Channel<int>(1);
+	for b.loop() {
+		c.send(1);
+		benchSink += c.receive().unwrap(0);
+	}
+}
+
+pub fn benchmarkSelectTwoReady(b: *testing.B) {
+	val x = sync.Channel<int>(1);
+	val y = sync.Channel<int>(1);
+	for b.loop() {
+		x.send(1);
+		benchSink += sync.select(x.onReceive(v => v.unwrap(0)), y.onReceive(v => v.unwrap(0)));
+	}
+}
+
+pub fn benchmarkSelectEightOneReady(b: *testing.B) {
+	val chans = rangeOf(0, 8).map(_ => sync.Channel<int>(1)).collect();
+	for b.loop() {
+		chans[5].send(1);
+		benchSink += sync.select(...chans.map(c => c.onReceive(v => v.unwrap(0))).collect());
+	}
+}
+
+pub fn benchmarkSpawnAndWait(b: *testing.B) {
+	for b.loop() {
+		benchSink += sync.spawn(() => 1).wait();
+	}
+}
+
+pub fn benchmarkYield(b: *testing.B) {
+	for b.loop() {
+		runtime.Yield();
+	}
+}
+
+// A timer made and stopped: a sleep under a scope that is cancelled.
+pub fn benchmarkSleepCancelled(b: *testing.B) {
+	for b.loop() {
+		sync.withCancel(cancel => {
+			cancel();
+			return time.sleep(time.Hour).isErr();
+		});
+	}
+}
+
+pub fn benchmarkSleepMicrosecond(b: *testing.B) {
+	for b.loop() {
+		_ = time.sleep(time.Microsecond);
+	}
+}
+
+pub fn benchmarkAllocSmall(b: *testing.B) {
+	b.reportAllocs();
+	for b.loop() {
+		benchKeep = make(List<u8>, 64);
+	}
+}
+
+pub fn benchmarkAllocLarge(b: *testing.B) {
+	b.reportAllocs();
+	for b.loop() {
+		benchKeep = make(List<u8>, 1 << 20);
+	}
+}
+
+// Small allocations beside 64 MB of live pointers: what the collector
+// costs a program that has a heap.
+pub fn benchmarkAllocBesideLiveHeap(b: *testing.B) {
+	val live = rangeOf(0, 1 << 20).map(i => leaf(i)).collect();
+	b.resetTimer();
+	for b.loop() {
+		benchKeep = make(List<u8>, 64);
+	}
+	runtime.KeepAlive(live);
+}
+
+// One collection of a heap of a million objects.
+pub fn benchmarkCollectMillionObjects(b: *testing.B) {
+	val live = rangeOf(0, 1 << 20).map(i => leaf(i)).collect();
+	b.resetTimer();
+	for b.loop() {
+		runtime.GC();
+	}
+	runtime.KeepAlive(live);
+}
+
+fn deferred(n: int) (out: int) {
+	defer fn() { out = n + 1; }();
+	return n;
+}
+
+pub fn benchmarkDefer(b: *testing.B) {
+	for b.loop() {
+		benchSink += deferred(1);
+	}
+}
+
+fn recovered() (out: int) {
+	defer fn() {
+		if recover() != nil {
+			out = 1;
+		}
+	}();
+	panic("benchmark");
+}
+
+pub fn benchmarkPanicAndRecover(b: *testing.B) {
+	for b.loop() {
+		benchSink += recovered();
+	}
+}
+
+// A stack grown from new to 64 KB and thrown away.
+pub fn benchmarkStackGrowth(b: *testing.B) {
+	for b.loop() {
+		benchSink += sync.spawn(() => benchDescend(500)).wait();
+	}
+}
+
+fn benchDescend(n: int) int {
+	var pad: Array<u64, 8>;
+	pad[n % 8] = u64(n);
+	if n == 0 {
+		return 1;
+	}
+	return benchDescend(n - 1) + int(pad[(n + 1) % 8]);
+}
