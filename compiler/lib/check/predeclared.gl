@@ -93,7 +93,11 @@ impl Checker {
 				if warns.unwrap(false) {
 					self.file = Some(f);
 					if val Some(t) = tok {
-						self.warnTok(t, `${name} is the predeclared ${predeclKind(b)} inside this package, which cannot ${useVerb(o)} its own ${ownKind(o)} ${name}: rename it` + (if isTypeObject(o) { "" } else { ", or put its body in a private function for the package to call" }));
+						self.warnTok(t, if isTypeObject(o) {
+							`${name} is the predeclared ${predeclKind(b)} in this package's expressions, which have no name for its own pub type ${name}: rename it`
+						} else {
+							`${name} is the predeclared ${predeclKind(b)} inside this package, which cannot call its own ${ownKind(o)} ${name}: rename it, or put its body in a private function for the package to call`
+						});
 					}
 				}
 			}
@@ -138,13 +142,6 @@ impl Checker {
 	// ownNamed reports the name at t, which can only be meant for o, the
 	// package's own function or type named as the predeclared b.
 	fn ownNamed(&self, t: cst.SyntaxToken, o: types.Object, b: types.Object) {
-		if val Some(f) = self.file {
-			// (An arrow function may be checked more than once.)
-			val at = f.pos(t.start());
-			if self.diags.any(d => d.pos == at && !d.warning) {
-				return;
-			}
-		}
 		val name = o.objName();
 		val own = `${ownKind(o)} ${name}`;
 		val fix = if isTypeObject(o) {
@@ -152,50 +149,100 @@ impl Checker {
 		} else {
 			"rename the function, or call a private function that has its body"
 		};
-		if t.text() == name {
-			self.errorTok(t, `${name} is the predeclared ${predeclKind(b)} inside this package, which cannot ${useVerb(o)} its own ${own}: ${fix}`);
+		if t.text() == name && isTypeObject(o) {
+			self.errorTok(t, `${name} is the predeclared ${predeclKind(b)} in this package's expressions, which have no name for its own ${own}: ${fix}`);
+		} else if t.text() == name {
+			self.errorTok(t, `${name} is the predeclared ${predeclKind(b)} inside this package, which cannot call its own ${own}: ${fix}`);
 		} else {
 			self.errorTok(t, `${t.text()} does not name this package's ${own}, and ${name} is the predeclared ${predeclKind(b)} here: ${fix}`);
 		}
 	}
 
+	// nameHere looks name up from the current scope, for what may be a
+	// type: a name of predecls is the predeclared one's.
+	fn nameHere(&self, name: string) ?types.Object {
+		val sc, o = self.scope.lookupParent(name)?;
+		if len(self.predecls) > 0 && sc == self.pkg.scope {
+			if val Some(b) = self.predecls.get(name) {
+				return Some(b);
+			}
+		}
+		return Some(o);
+	}
+
 	// ownCall checks c, a call by a name of predecls, whose callee is f:
 	// the predeclared one's, or an error if it doesn't take the arguments
-	// and the package's own must be meant. None: c calls something else.
+	// and the package's own does. None: c calls something else.
+	//
+	// The call is checked as the predeclared one's, and only if that has
+	// errors as the package's own too. So that calls within calls aren't
+	// checked 2^depth times, the second check is not made of those inside
+	// a call that is being checked the second time: they are what the
+	// first check found (ownCalls), or else the predeclared one's.
 	fn ownCall(&self, c: ast.CallExpr, f: Operand, args: List<ast.Arg>, hint: ?types.Type) ?Operand {
-		val t = calleeName(c)?;
+		val t = nameOf(c.callee()?)?;
 		val b = self.predecls.get(t.text())?;
 		// (A local variable or an import of that name is what it is.)
 		val _, o = self.scope.lookupParent(t.text())?;
 		if self.pkg.scope.elems.get(t.text()) != Some(o) {
 			return None;
 		}
-		if self.refuses(b, c, args) {
+		val asPredeclared = () => if f.mode == Mode.TypeExpr { self.construct(c, f.typ, args) } else { self.builtin(c, b.objName(), args, hint) };
+		val key = OwnCall(at: t.start(), scope: self.scope, hinted: hint.isSome());
+		var known = self.ownCalls.get(key);
+		if known.isNone() && self.ownSecond {
+			// (The package's own may expect a type of its argument where
+			// the predeclared one doesn't, or the other way round.)
+			known = self.ownCalls.get(OwnCall(at: key.at, scope: key.scope, hinted: !key.hinted));
+		}
+		if val Some(own) = known {
+			if !own {
+				return Some(asPredeclared());
+			}
 			self.ownNamed(t, o, b);
-			return Some(self.callOwn(c, o, args, hint));
+			return Some(self.callOwn(c, t, o, args, hint));
+		}
+		self.ownDepth++;
+		defer {
+			self.ownDepth--;
+			if self.ownDepth == 0 {
+				self.ownCalls = {};
+			}
 		}
 		val before = len(self.diags);
-		val x = if f.mode == Mode.TypeExpr { self.construct(c, f.typ, args) } else { self.builtin(c, b.objName(), args, hint) };
-		if !self.diags[before:].any(d => !d.warning) {
+		val x = asPredeclared();
+		// (The predeclared ones have no parameters' names to give.)
+		val labeled = args.any(a => isLabeled(a));
+		val errs = self.diags.skip(before).filter(d => !d.warning).collect();
+		if self.ownSecond || len(errs) == 0 && !labeled {
 			return Some(x);
 		}
-		// It has errors. If the package's own takes the arguments, it is
-		// what was meant: append(xs, x => x + 1).
-		val errs = self.diags.skip(before).collect();
+		// If the package's own has none but errors of the arguments
+		// themselves, it is what was meant: append(xs, x => x + 1).
+		val first = self.diags.skip(before).collect();
 		self.diags = self.diags.take(before).collect();
-		val y = self.callOwn(c, o, args, hint);
-		val fits = !self.diags[before:].any(d => !d.warning);
+		self.ownSecond = true;
+		val y = self.callOwn(c, t, o, args, hint);
+		self.ownSecond = false;
+		val second = self.diags.skip(before).collect();
 		self.diags = self.diags.take(before).collect();
-		if fits {
+		val left = second.filter(d => !d.warning).collect();
+		val own = (labeled || len(left) < len(errs)) && left.all(d => errs.any(e => e.pos == d.pos && e.msg == d.msg));
+		self.ownCalls[key] = own;
+		if own {
 			self.ownNamed(t, o, b);
+			self.diags.push(...second);
 			return Some(y);
 		}
-		self.diags.push(...errs);
+		self.diags.push(...first);
+		self.recordUse(t, b);
+		self.recordType(must(c.callee()).syntax(), f);
 		return Some(x);
 	}
 
-	// callOwn checks c as a call of o, the package's own.
-	fn callOwn(&self, c: ast.CallExpr, o: types.Object, args: List<ast.Arg>, hint: ?types.Type) Operand {
+	// callOwn checks c as a call of o, the package's own, by the name t.
+	fn callOwn(&self, c: ast.CallExpr, t: cst.SyntaxToken, o: types.Object, args: List<ast.Arg>, hint: ?types.Type) Operand {
+		self.recordUse(t, o);
 		if val f, ok = o.(*types.Func); ok {
 			return self.callOwnFunc(c, f, args, hint);
 		}
@@ -204,80 +251,25 @@ impl Checker {
 		}
 		return self.construct(c, o.objType(), args);
 	}
-
-	// refuses reports whether the predeclared b can't take the arguments
-	// of c by their number or kind.
-	fn refuses(&self, b: types.Object, c: ast.CallExpr, args: List<ast.Arg>) bool {
-		if args.any(a => isLabeled(a)) {
-			return true;
-		}
-		if val tn, ok = b.(*types.TypeName); ok {
-			if len(args) != 1 {
-				return true;
-			}
-			val to = tn.objType();
-			val basic = basicOf(to).isSome() || types.isInterface(to);
-			if !basic {
-				return false;
-			}
-			match self.givenType(args[0]) {
-				Some(t) => return !convertible(t, to),
-				None => return isArrowArg(args[0]) && !types.isInterface(to),
-			}
-		}
-		val name = b.objName();
-		val least, most = builtinArity(name);
-		if len(args) < least || most >= 0 && len(args) > most {
-			return true;
-		}
-		for i, a in args {
-			if i > 0 && name != "min" && name != "max" && name != "copy" {
-				break;
-			}
-			if isArrowArg(a) {
-				return ["len", "cap", "append", "copy", "clear", "delete", "min", "max", "make", "close"].contains(name);
-			}
-			val t = match self.givenType(a) {
-				Some(t) => t,
-				None => continue,
-			};
-			val takes = match name {
-				"min" | "max" => types.isTypeParam(t) || isOrdered(t) || isSpreadArg(a) || hasDots(c),
-				// (Its first argument is a type.)
-				"make" => false,
-				"copy" => builtinTakes(if i == 0 { "copy" } else { "len" }, t),
-				_ => builtinTakes(name, t),
-			};
-			if !takes {
-				return true;
-			}
-		}
-		return false;
-	}
-
-	// givenType returns the type of the argument a, if it is a value of one.
-	fn givenType(&self, a: ast.Arg) ?types.Type {
-		val t = self.peekType(a.value()?)?;
-		if t == types.Invalid {
-			return None;
-		}
-		return Some(t);
-	}
 }
 
-// calleeName returns the name c calls, if its callee is just that.
-fn calleeName(c: ast.CallExpr) ?cst.SyntaxToken {
-	return match c.callee()? {
+// An OwnCall is a call by a name of predecls while it is checked: where
+// its name is, the scope it is checked in (an arrow function's is new each
+// time its parameters are given types) and whether a type is expected.
+pub struct OwnCall {
+	at: u32,
+	scope: *types.Scope,
+	hinted: bool,
+}
+
+// nameOf returns the name e is, if it is just that, or that in
+// parentheses.
+fn nameOf(e: ast.Expr) ?cst.SyntaxToken {
+	return match e {
 		Name(n) => n.name(),
+		Paren(p) => nameOf(p.inner()?),
 		_ => None,
 	};
-}
-
-fn isArrowArg(a: ast.Arg) bool {
-	if val Some(ast.Expr.Arrow(_)) = a.value() {
-		return true;
-	}
-	return false;
 }
 
 // valuePlace reports whether the name n is written where a value goes:
@@ -293,9 +285,9 @@ fn valuePlace(n: cst.Node, b: types.Object) bool {
 		};
 		match p.kind() {
 			ParenExpr => {},
-			// max<int>(xs): of the predeclared, only transmute and the
-			// collections have type arguments.
-			InstantiateExpr => if b.objName() != "transmute" && !types.isCollectionName(b) { return true; },
+			// max<int>(xs): of the predeclared, only the collections have
+			// type arguments.
+			InstantiateExpr => if !types.isCollectionName(b) { return true; },
 			// x |> max(y) needs a function as x |> max does.
 			CallExpr => return !isType && pipedInto(p),
 			FieldExpr => return !isType,
@@ -318,6 +310,19 @@ fn pipedInto(n: cst.Node) bool {
 	return false;
 }
 
+// takesFirst reports whether the function o may take a t as its first
+// argument.
+fn takesFirst(o: types.Object, t: types.Type) bool {
+	return match typeof(o) {
+		*types.Func => match paramAt(o.sig, 0) {
+			Some(p) => len(o.sig.tparams) > 0 || types.assignable(t, p).isOk(),
+			None => false,
+		},
+		*types.OverloadSet => o.funcs.any(f => takesFirst(f, t)),
+		_ => true,
+	};
+}
+
 fn isTypeObject(o: types.Object) bool {
 	if val _, ok = o.(*types.TypeName); ok {
 		return true;
@@ -335,8 +340,4 @@ fn ownKind(o: types.Object) string {
 		*types.OverloadSet => "overload",
 		_ => "pub fn",
 	};
-}
-
-fn useVerb(o: types.Object) string {
-	return if isTypeObject(o) { "construct" } else { "call" };
 }
