@@ -1,0 +1,705 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// The host layer: files, processes, clocks and sockets as the operating
+// system gives them, with its error numbers. An external test: testing is
+// built on this package.
+package host_test;
+
+import std.sys.host;
+import std.test;
+import std.testing;
+
+fn writeFile(t: *testing.T, path: string, text: string) {
+	val fd, e = host.open(path, host.O_WRONLY | host.O_CREATE | host.O_TRUNC, 0o644);
+	if e != 0 {
+		t.fatal(`open ${path}: errno ${int(e)}`);
+	}
+	val n, e2 = host.write(fd, List<u8>(text));
+	test.eq(t, (n, int(e2)), (len(text), 0));
+	test.eq(t, int(host.close(fd)), 0);
+}
+
+fn readFile(t: *testing.T, path: string) string {
+	val fd, e = host.open(path, host.O_RDONLY, 0);
+	if e != 0 {
+		t.fatal(`open ${path}: errno ${int(e)}`);
+	}
+	var out: List<u8>;
+	val buf = make(List<u8>, 7); // small, so that a file takes several reads
+	loop {
+		val n, e2 = host.read(fd, buf);
+		if e2 != 0 {
+			t.fatal(`read ${path}: errno ${int(e2)}`);
+		}
+		if n == 0 {
+			break;
+		}
+		out = append(out, buf[:n]...);
+	}
+	test.eq(t, int(host.close(fd)), 0);
+	return string(out);
+}
+
+pub fn testFiles(t: *testing.T) {
+	val dir = t.tempDir();
+	val path = dir + "/file";
+	writeFile(t, path, "hello, world\n");
+	test.eq(t, readFile(t, path), "hello, world\n");
+
+	val st, e = host.stat(path);
+	test.eq(t, (int(e), st.kind, st.size, st.perm & 0o777), (0, host.KindFile, i64(13), u32(0o644)));
+	val now = host.wallNanos();
+	test.isTrue(t, st.modNanos > now - 60_000_000_000 && st.modNanos <= now + 1_000_000_000, "modified just now");
+
+	// O_APPEND adds; O_TRUNC empties; O_EXCL refuses a file that exists.
+	val fd, e2 = host.open(path, host.O_WRONLY | host.O_APPEND, 0);
+	test.eq(t, int(e2), 0);
+	_ = host.write(fd, List<u8>("more\n"));
+	_ = host.close(fd);
+	test.eq(t, readFile(t, path), "hello, world\nmore\n");
+	val _, e3 = host.open(path, host.O_WRONLY | host.O_CREATE | host.O_EXCL, 0o644);
+	test.eq(t, e3, host.EEXIST);
+	writeFile(t, path, "");
+	test.eq(t, readFile(t, path), "");
+
+	// seek, read at the end, truncate, fstat.
+	writeFile(t, path, "0123456789");
+	val rw, e4 = host.open(path, host.O_RDWR, 0);
+	test.eq(t, int(e4), 0);
+	val off, e5 = host.seek(rw, 4, 0);
+	test.eq(t, (off, int(e5)), (i64(4), 0));
+	val buf = make(List<u8>, 3);
+	val n, _ = host.read(rw, buf);
+	test.eq(t, string(buf[:n]), "456");
+	val cur, _ = host.seek(rw, 0, 1);
+	test.eq(t, cur, i64(7));
+	val end, _ = host.seek(rw, -2, 2);
+	test.eq(t, end, i64(8));
+	val n2, e6 = host.read(rw, make(List<u8>, 10));
+	test.eq(t, (n2, int(e6)), (2, 0)); // a short read: what there is
+	val n3, e7 = host.read(rw, make(List<u8>, 10));
+	test.eq(t, (n3, int(e7)), (0, 0)); // the end: 0 bytes and no error
+	val n4, e8 = host.read(rw, nil);
+	test.eq(t, (n4, int(e8)), (0, 0));
+	val _, e9 = host.seek(rw, -1, 0);
+	test.eq(t, e9, host.EINVAL);
+	test.eq(t, int(host.truncate(rw, 4)), 0);
+	val fst, _ = host.fstat(rw);
+	test.eq(t, (fst.size, fst.kind), (i64(4), host.KindFile));
+	test.eq(t, int(host.truncate(rw, 8)), 0); // longer: filled with zeros
+	test.eq(t, int(host.fsync(rw)), 0);
+	test.eq(t, readFile(t, path), "0123\x00\x00\x00\x00");
+	// A second descriptor shares the offset of the first.
+	val d, e10 = host.dup(rw);
+	test.eq(t, int(e10), 0);
+	_, _ = host.seek(rw, 1, 0);
+	val n5, _ = host.read(d, buf[:1]);
+	test.eq(t, string(buf[:n5]), "1");
+	test.eq(t, int(host.close(d)), 0);
+	test.eq(t, int(host.close(rw)), 0);
+	test.isTrue(t, !host.isCharDevice(rw), "a closed descriptor is no terminal");
+
+	// A large write arrives whole.
+	val big = "0123456789abcdef".repeat(1 << 16); // 1 MiB
+	writeFile(t, path, big);
+	test.isTrue(t, readFile(t, path) == big, "1 MiB written and read back");
+}
+
+// Each failure by its error number.
+pub fn testFileErrors(t: *testing.T) {
+	val dir = t.tempDir();
+	val file = dir + "/file";
+	writeFile(t, file, "x");
+	test.eq(t, int(host.mkdir(dir + "/sub", 0o755)), 0);
+	writeFile(t, dir + "/sub/inner", "y");
+
+	val _, e1 = host.open(dir + "/absent", host.O_RDONLY, 0);
+	test.eq(t, e1, host.ENOENT);
+	val _, e2 = host.open(dir + "/absent/deeper", host.O_WRONLY | host.O_CREATE, 0o644);
+	test.eq(t, e2, host.ENOENT);
+	val _, e3 = host.open(file + "/below", host.O_RDONLY, 0);
+	test.eq(t, e3, host.ENOTDIR);
+	val _, e4 = host.open(dir + "/sub", host.O_WRONLY, 0);
+	test.eq(t, e4, host.EISDIR);
+	val _, e5 = host.open("", host.O_RDONLY, 0);
+	test.eq(t, e5, host.ENOENT);
+	val _, e6 = host.stat(dir + "/absent");
+	test.eq(t, e6, host.ENOENT);
+	val _, e7 = host.lstat(dir + "/absent");
+	test.eq(t, e7, host.ENOENT);
+	val _, e8 = host.readDir(dir + "/absent");
+	test.eq(t, e8, host.ENOENT);
+	val _, e9 = host.readDir(file);
+	test.eq(t, e9, host.ENOTDIR);
+	test.eq(t, host.mkdir(dir + "/sub", 0o755), host.EEXIST);
+	test.eq(t, host.mkdir(file, 0o755), host.EEXIST);
+	test.eq(t, host.mkdir(dir + "/a/b", 0o755), host.ENOENT);
+	test.eq(t, host.rmdir(dir + "/sub"), host.ENOTEMPTY);
+	test.eq(t, host.rmdir(file), host.ENOTDIR);
+	test.eq(t, host.rmdir(dir + "/absent"), host.ENOENT);
+	test.eq(t, host.unlink(dir + "/absent"), host.ENOENT);
+	test.isTrue(t, host.unlink(dir + "/sub") != 0, "unlink of a directory fails"); // EPERM on darwin, EISDIR on linux
+	test.eq(t, host.rename(dir + "/absent", dir + "/other"), host.ENOENT);
+	test.eq(t, host.rename(dir + "/sub", dir + "/sub/inside"), host.EINVAL);
+	test.eq(t, host.chmod(dir + "/absent", 0o644), host.ENOENT);
+	val _, e10 = host.readlink(file);
+	test.eq(t, e10, host.EINVAL); // not a link
+	val _, e11 = host.readlink(dir + "/absent");
+	test.eq(t, e11, host.ENOENT);
+	test.eq(t, host.chdir(dir + "/absent"), host.ENOENT);
+	test.eq(t, host.chdir(file), host.ENOTDIR);
+
+	// A descriptor that isn't open.
+	val fd, _ = host.open(file, host.O_RDONLY, 0);
+	test.eq(t, int(host.close(fd)), 0);
+	test.eq(t, host.close(fd), host.EBADF);
+	val _, e12 = host.read(fd, make(List<u8>, 1));
+	test.eq(t, e12, host.EBADF);
+	val _, e13 = host.write(fd, List<u8>("x"));
+	test.eq(t, e13, host.EBADF);
+	val _, e14 = host.fstat(fd);
+	test.eq(t, e14, host.EBADF);
+	val _, e15 = host.seek(fd, 0, 0);
+	test.eq(t, e15, host.EBADF);
+	// Writing to a file opened for reading, and reading one opened for
+	// writing.
+	val ro, _ = host.open(file, host.O_RDONLY, 0);
+	val _, e16 = host.write(ro, List<u8>("x"));
+	test.eq(t, e16, host.EBADF);
+	_ = host.close(ro);
+	val wo, _ = host.open(file, host.O_WRONLY, 0);
+	val _, e17 = host.read(wo, make(List<u8>, 1));
+	test.eq(t, e17, host.EBADF);
+	_ = host.close(wo);
+
+	// A name longer than a file system allows, and a path longer than the
+	// system does: errors, not truncated names.
+	val _, e18 = host.open(dir + "/" + "n".repeat(300), host.O_WRONLY | host.O_CREATE, 0o644);
+	test.isTrue(t, e18 != 0 && e18 != host.ENOENT, `a 300-byte name: errno ${int(e18)}`);
+	val _, e19 = host.stat(dir + "/d".repeat(3000));
+	test.isTrue(t, e19 != 0, "a 6000-byte path");
+	// A NUL in a path can't be passed to the system.
+	val _, e20 = host.open(dir + "/a\x00b", host.O_WRONLY | host.O_CREATE, 0o644);
+	test.eq(t, e20, host.EINVAL);
+	val names, _ = host.readDir(dir);
+	test.eq(t, len(names), 2); // and nothing was made under a cut-off name
+}
+
+pub fn testPermissions(t: *testing.T) {
+	val dir = t.tempDir();
+	val file = dir + "/secret";
+	writeFile(t, file, "x");
+	test.eq(t, int(host.chmod(file, 0o600)), 0);
+	val st, _ = host.stat(file);
+	test.eq(t, st.perm & 0o777, u32(0o600));
+	test.eq(t, int(host.chmod(file, 0)), 0);
+	val st2, _ = host.stat(file);
+	test.eq(t, st2.perm & 0o777, u32(0));
+	val probe, e = host.open(file, host.O_RDONLY, 0);
+	if e == 0 {
+		_ = host.close(probe);
+		t.skip("running as root, who may read everything");
+	}
+	test.eq(t, e, host.EACCES);
+	val _, e2 = host.open(file, host.O_WRONLY, 0);
+	test.eq(t, e2, host.EACCES);
+	// A directory that can't be searched or written.
+	test.eq(t, int(host.mkdir(dir + "/locked", 0o755)), 0);
+	writeFile(t, dir + "/locked/inner", "y");
+	test.eq(t, int(host.chmod(dir + "/locked", 0)), 0);
+	t.cleanup(() => { _ = host.chmod(dir + "/locked", 0o755); });
+	val _, e3 = host.stat(dir + "/locked/inner");
+	test.eq(t, e3, host.EACCES);
+	val _, e4 = host.readDir(dir + "/locked");
+	test.eq(t, e4, host.EACCES);
+	val _, e5 = host.open(dir + "/locked/new", host.O_WRONLY | host.O_CREATE, 0o644);
+	test.eq(t, e5, host.EACCES);
+	test.eq(t, host.unlink(dir + "/locked/inner"), host.EACCES);
+	// lookPath wants a file that may be run.
+	writeFile(t, dir + "/script", "#!/bin/sh\n");
+	val _, e6 = host.lookPath(dir + "/script");
+	test.eq(t, e6, host.EACCES);
+	test.eq(t, int(host.chmod(dir + "/script", 0o755)), 0);
+	val p, e7 = host.lookPath(dir + "/script");
+	test.eq(t, (p, int(e7)), (dir + "/script", 0));
+	val _, e8 = host.lookPath(dir);
+	test.eq(t, e8, host.EACCES); // a directory is no program
+}
+
+pub fn testLinksAndDirs(t: *testing.T) {
+	val dir = t.tempDir();
+	writeFile(t, dir + "/target", "data");
+	test.eq(t, int(host.symlink("target", dir + "/link")), 0);
+	test.eq(t, host.symlink("target", dir + "/link"), host.EEXIST);
+	val dest, e = host.readlink(dir + "/link");
+	test.eq(t, (dest, int(e)), ("target", 0));
+	test.eq(t, readFile(t, dir + "/link"), "data");
+	val followed, _ = host.stat(dir + "/link");
+	val itself, _ = host.lstat(dir + "/link");
+	test.eq(t, (followed.kind, itself.kind), (host.KindFile, host.KindSymlink));
+	test.eq(t, followed.size, i64(4));
+	val target, _ = host.stat(dir + "/target");
+	test.eq(t, (followed.dev, followed.ino), (target.dev, target.ino));
+
+	// A link to nothing: lstat sees the link, stat and open the absence.
+	test.eq(t, int(host.symlink(dir + "/nowhere", dir + "/broken")), 0);
+	val _, e2 = host.stat(dir + "/broken");
+	test.eq(t, e2, host.ENOENT);
+	val b, e3 = host.lstat(dir + "/broken");
+	test.eq(t, (int(e3), b.kind), (0, host.KindSymlink));
+	val _, e4 = host.open(dir + "/broken", host.O_RDONLY, 0);
+	test.eq(t, e4, host.ENOENT);
+	val bd, _ = host.readlink(dir + "/broken");
+	test.eq(t, bd, dir + "/nowhere");
+	// A long target comes back whole.
+	val long = "x".repeat(700);
+	test.eq(t, int(host.symlink(long, dir + "/long")), 0);
+	val ld, _ = host.readlink(dir + "/long");
+	test.eq(t, ld, long);
+	// A link to itself.
+	test.eq(t, int(host.symlink("loop", dir + "/loop")), 0);
+	val _, e5 = host.stat(dir + "/loop");
+	test.isTrue(t, e5 != 0 && e5 != host.ENOENT, "a link to itself can't be followed"); // ELOOP
+
+	// readDir: every name but . and .., the links as themselves.
+	test.eq(t, int(host.mkdir(dir + "/sub", 0o700)), 0);
+	writeFile(t, dir + "/.hidden", "");
+	writeFile(t, dir + "/héllo 日本", "");
+	var names, e6 = host.readDir(dir);
+	test.eq(t, int(e6), 0);
+	names.sort();
+	test.eq(t, names, [".hidden", "broken", "héllo 日本", "link", "long", "loop", "sub", "target"]);
+	val none, e7 = host.readDir(dir + "/sub");
+	test.eq(t, (len(none), int(e7)), (0, 0));
+	val sub, _ = host.stat(dir + "/sub");
+	test.eq(t, (sub.kind, sub.perm & 0o777), (host.KindDir, u32(0o700)));
+	// A directory of many entries, more than one read of it returns.
+	for i in 1000 {
+		writeFile(t, `${dir}/sub/f${i}`, "");
+	}
+	val many, _ = host.readDir(dir + "/sub");
+	test.eq(t, len(many), 1000);
+	test.eq(t, (many.iter() |> toSet).len(), 1000);
+
+	// rename replaces a file in one step and moves directories.
+	writeFile(t, dir + "/new", "new");
+	test.eq(t, int(host.rename(dir + "/new", dir + "/target")), 0);
+	test.eq(t, readFile(t, dir + "/link"), "new");
+	val _, e8 = host.stat(dir + "/new");
+	test.eq(t, e8, host.ENOENT);
+	test.eq(t, int(host.rename(dir + "/sub", dir + "/moved")), 0);
+	val moved, _ = host.readDir(dir + "/moved");
+	test.eq(t, len(moved), 1000);
+	test.eq(t, host.rename(dir + "/target", dir + "/moved"), host.EISDIR); // a file over a directory
+	test.eq(t, host.rename(dir + "/moved", dir + "/target"), host.ENOTDIR); // and a directory over a file
+
+	// unlink removes the link, not what it names.
+	test.eq(t, int(host.unlink(dir + "/link")), 0);
+	test.eq(t, readFile(t, dir + "/target"), "new");
+	test.isTrue(t, host.tempDir() != "", "tempDir");
+	val tmp, e9 = host.stat(host.tempDir());
+	test.eq(t, (int(e9), tmp.kind), (0, host.KindDir));
+}
+
+pub fn testEnvAndDir(t: *testing.T) {
+	val key = "GLOSS_HOST_TEST_VARIABLE";
+	val _, was = host.getenv(key);
+	test.eq(t, was, false);
+	test.eq(t, int(host.setenv(key, "a=b c")), 0);
+	val v, ok = host.getenv(key);
+	test.eq(t, (v, ok), ("a=b c", true));
+	test.isTrue(t, host.environ().contains(key + "=a=b c"), "environ has it");
+	test.eq(t, int(host.setenv(key, "")), 0); // set, and empty
+	val v2, ok2 = host.getenv(key);
+	test.eq(t, (v2, ok2), ("", true));
+	test.eq(t, int(host.unsetenv(key)), 0);
+	val _, ok3 = host.getenv(key);
+	test.eq(t, ok3, false);
+	test.eq(t, int(host.unsetenv(key)), 0); // twice is fine
+	// A key the system can't hold.
+	test.eq(t, host.setenv("", "x"), host.EINVAL);
+	test.eq(t, host.setenv("A=B", "x"), host.EINVAL);
+	val _, ok4 = host.getenv("");
+	test.eq(t, ok4, false);
+	for kv in host.environ() {
+		if !kv.contains("=") {
+			t.error(`environ entry without =: ${inspect(kv)}`);
+		}
+	}
+
+	val start, e = host.getwd();
+	test.eq(t, int(e), 0);
+	test.isTrue(t, start.startsWith("/"), "the working directory is absolute");
+	val dir = t.tempDir();
+	test.eq(t, int(host.chdir(dir)), 0);
+	t.cleanup(() => { _ = host.chdir(start); });
+	val here, _ = host.getwd();
+	val a, _ = host.stat(here);
+	val b, _ = host.stat(dir);
+	test.eq(t, (a.dev, a.ino), (b.dev, b.ino)); // perhaps by another name (/tmp is a link on darwin)
+	writeFile(t, "relative", "r");
+	test.eq(t, readFile(t, dir + "/relative"), "r");
+	// A stale $PWD isn't believed.
+	_ = host.setenv("PWD", "/");
+	val real, _ = host.getwd();
+	test.isTrue(t, real != "/", "getwd checks $PWD against the directory itself");
+	_ = host.setenv("PWD", start);
+	test.eq(t, int(host.chdir(start)), 0);
+
+	test.isTrue(t, host.getpid() > 1, "getpid");
+	test.isTrue(t, len(host.args()) >= 1, "args has the program");
+	val name, e2 = host.hostname();
+	test.isTrue(t, e2 == 0 && name != "", "hostname");
+	if host.programPath() != "" {
+		val prog, e3 = host.stat(host.programPath());
+		test.eq(t, (int(e3), prog.kind), (0, host.KindFile));
+	}
+}
+
+// run runs /bin/sh -c script and returns how it ended and what it wrote
+// to standard output.
+fn run(t: *testing.T, script: string, env: List<string> = [], dir: string = "") (host.Exit, string) {
+	val r, w, e = host.pipe();
+	test.eq(t, int(e), 0);
+	val null, _ = host.open("/dev/null", host.O_RDWR, 0);
+	val pid, e2 = host.spawn("/bin/sh", ["sh", "-c", script], env, dir, [null, w, null]);
+	if e2 != 0 {
+		t.fatal(`spawn: errno ${int(e2)}`);
+	}
+	_ = host.close(w);
+	_ = host.close(null);
+	var out: List<u8>;
+	val buf = make(List<u8>, 4096);
+	loop {
+		val n, e3 = host.read(r, buf);
+		if n == 0 || e3 != 0 {
+			break;
+		}
+		out = append(out, buf[:n]...);
+	}
+	_ = host.close(r);
+	val exit, e4 = host.wait(pid);
+	test.eq(t, int(e4), 0);
+	return exit, string(out);
+}
+
+pub fn testProcesses(t: *testing.T) {
+	val ok, out = run(t, "echo hello");
+	test.eq(t, (ok, out), (host.Exit(code: 0, signal: 0), "hello\n"));
+	for code in [1, 2, 42, 255] {
+		val exit, _ = run(t, `exit ${code}`);
+		test.eq(t, exit, host.Exit(code: code, signal: 0));
+	}
+	// A process ended by a signal: code -1 and the signal.
+	val killed, _ = run(t, "kill -TERM $$");
+	test.eq(t, killed, host.Exit(code: -1, signal: host.SIGTERM));
+	val killed9, _ = run(t, "kill -KILL $$");
+	test.eq(t, killed9, host.Exit(code: -1, signal: host.SIGKILL));
+
+	// The environment is exactly what is given, and the directory too.
+	val _, env = run(t, "echo $A-$B-$HOME", ["A=1", "B=two words"]);
+	test.eq(t, env, "1-two words-\n");
+	val dir = t.tempDir();
+	val _, real = run(t, "pwd -P", [], dir);
+	val a, _ = host.stat(real.trimSuffix("\n"));
+	val b, _ = host.stat(dir);
+	test.eq(t, (a.dev, a.ino), (b.dev, b.ino));
+	// Its standard input is what was given: here /dev/null, at its end.
+	val _, eof = run(t, "cat; echo done");
+	test.eq(t, eof, "done\n");
+	// More output than a pipe holds: read as it is written, none lost.
+	val _, big = run(t, "i=0; while [ $i -lt 3000 ]; do echo 0123456789012345678901234567890123456789012345678901234567890123456789; i=$((i+1)); done");
+	test.eq(t, len(big), 3000 * 71);
+	// Descriptors that weren't passed aren't open in the child.
+	val extra, _ = host.open("/dev/null", host.O_RDONLY, 0);
+	val _, fds = run(t, `if [ -e /dev/fd/${extra} ]; then echo open; else echo closed; fi`);
+	test.eq(t, fds, "closed\n");
+	_ = host.close(extra);
+
+	// A program that doesn't exist, or can't be run, or a directory.
+	val _, e = host.spawn(dir + "/absent", ["absent"], [], "", [0, 1, 2]);
+	test.eq(t, e, host.ENOENT);
+	writeFile(t, dir + "/data", "not a program");
+	val _, e2 = host.spawn(dir + "/data", ["data"], [], "", [0, 1, 2]);
+	test.eq(t, e2, host.EACCES);
+	val _, e3 = host.spawn("/bin/sh", ["sh", "-c", "true"], [], dir + "/absent", [0, 1, 2]);
+	test.eq(t, e3, host.ENOENT);
+	// Waiting for a process that isn't a child.
+	val _, e4 = host.wait(1);
+	test.isTrue(t, e4 != 0, "wait for a process that isn't ours fails");
+
+	// kill ends a process that would run for ever; a pid that is gone is
+	// an error.
+	val null, _ = host.open("/dev/null", host.O_RDWR, 0);
+	val pid, e5 = host.spawn("/bin/sh", ["sh", "-c", "while :; do sleep 1; done"], [], "", [null, null, null]);
+	test.eq(t, int(e5), 0);
+	_ = host.close(null);
+	test.eq(t, int(host.kill(pid, 0)), 0); // signal 0: is it there?
+	test.eq(t, int(host.kill(pid, host.SIGKILL)), 0);
+	val end, _ = host.wait(pid);
+	test.eq(t, end, host.Exit(code: -1, signal: host.SIGKILL));
+	test.isTrue(t, host.kill(pid, 0) != 0, "kill of a pid that is gone fails"); // ESRCH
+
+	val sh, e6 = host.lookPath("sh");
+	test.isTrue(t, e6 == 0 && sh.endsWith("/sh"), `lookPath("sh") = ${sh}`);
+	val _, e7 = host.lookPath("no-such-program-gloss-host-test");
+	test.eq(t, e7, host.ENOENT);
+	val _, e8 = host.lookPath("");
+	test.eq(t, e8, host.ENOENT);
+}
+
+pub fn testPipes(t: *testing.T) {
+	val r, w, e = host.pipe();
+	test.eq(t, int(e), 0);
+	val n, _ = host.write(w, List<u8>("abc"));
+	test.eq(t, n, 3);
+	val buf = make(List<u8>, 10);
+	val got, _ = host.read(r, buf);
+	test.eq(t, string(buf[:got]), "abc"); // what is there, not the 10 asked for
+	val st, _ = host.fstat(r);
+	test.eq(t, st.kind, host.KindOther);
+
+	// Far more than a pipe holds, written by one task as another reads:
+	// write returns only when all of it is written.
+	val total = 4 << 20;
+	val wrote = make(chan int, 1);
+	go {
+		val data = make(List<u8>, total);
+		for i in total {
+			data[i] = u8(i * 31);
+		}
+		val done, _ = host.write(w, data);
+		_ = host.close(w);
+		wrote <- done;
+	}
+	var read = 0;
+	var sound = true;
+	val chunk = make(List<u8>, 65536);
+	loop {
+		val k, e2 = host.read(r, chunk);
+		if k == 0 || e2 != 0 {
+			break;
+		}
+		for i in k {
+			if chunk[i] != u8((read + i) * 31) {
+				sound = false;
+			}
+		}
+		read += k;
+	}
+	test.eq(t, (read, <-wrote, sound), (total, total, true));
+	_ = host.close(r);
+
+	// Writing to a pipe nobody reads is EPIPE, not the end of the
+	// program.
+	val r2, w2, _ = host.pipe();
+	_ = host.close(r2);
+	val _, e3 = host.write(w2, List<u8>("x"));
+	test.eq(t, e3, host.EPIPE);
+	_ = host.close(w2);
+	// Reading a pipe nobody writes is its end.
+	val r3, w3, _ = host.pipe();
+	_ = host.close(w3);
+	val k3, e4 = host.read(r3, buf);
+	test.eq(t, (k3, int(e4)), (0, 0));
+	_ = host.close(r3);
+
+	// dup2 points one descriptor at another's file.
+	val r4, w4, _ = host.pipe();
+	val spare, _ = host.open("/dev/null", host.O_WRONLY, 0);
+	test.eq(t, int(host.dup2(w4, spare)), 0);
+	_, _ = host.write(spare, List<u8>("via dup2"));
+	val k4, _ = host.read(r4, buf);
+	test.eq(t, string(buf[:k4]), "via dup2");
+	test.eq(t, host.dup2(-1, spare), host.EBADF);
+	_ = host.close(spare);
+	_ = host.close(r4);
+	_ = host.close(w4);
+}
+
+pub fn testClocks(t: *testing.T) {
+	val wall = host.wallNanos();
+	test.isTrue(t, wall > 1_700_000_000 * 1_000_000_000, "the wall clock is after 2023");
+	var last = host.monoNanos();
+	for _ in 100000 {
+		val now = host.monoNanos();
+		if now < last {
+			t.fatal(`the monotonic clock went back: ${last} then ${now}`);
+		}
+		last = now;
+	}
+	val before = host.monoNanos();
+	host.sleep(20_000_000);
+	val slept = host.monoNanos() - before;
+	test.isTrue(t, slept >= 20_000_000, `sleep(20ms) took ${slept}ns`);
+	test.isTrue(t, slept < 5_000_000_000, `sleep(20ms) took ${slept}ns`);
+	host.sleep(0);
+	host.sleep(-5); // returns at once
+
+	val a = make(List<u8>, 32);
+	val b = make(List<u8>, 32);
+	host.randomBytes(a);
+	host.randomBytes(b);
+	test.isTrue(t, string(a) != string(b), "two random readings differ");
+	test.isTrue(t, a.any(x => x != 0), "and aren't zeros");
+	host.randomBytes(nil);
+}
+
+fn outer() List<host.Frame> { return inner(); }
+
+fn inner() List<host.Frame> { return host.callers(0, 10); }
+
+fn outerSkipped() List<host.Frame> { return skipped1(); }
+
+fn skipped1() List<host.Frame> { return host.callers(1, 10); }
+
+fn skipped() List<host.Frame> { return outerSkipped(); }
+
+fn named() string { return host.callerName(0); }
+
+pub fn testCallers(t: *testing.T) {
+	val frames = outer();
+	test.isTrue(t, len(frames) >= 2 && len(frames) <= 10, `callers gave ${len(frames)} frames`);
+	test.isTrue(t, frames[0].function.endsWith(".inner"), `the first frame is the caller of callers: ${frames[0].function}`);
+	test.isTrue(t, frames[0].file.endsWith("host_test.gl") && frames[0].line > 0, `at ${frames[0].file}:${frames[0].line}`);
+	test.isTrue(t, frames[1].function.endsWith(".outer"), `then its caller: ${frames[1].function}`);
+	test.isTrue(t, frames[2].function.contains("estCallers"), `then the test: ${frames[2].function}`);
+	test.eq(t, len(host.callers(0, 1)), 1);
+	test.isTrue(t, skipped()[0].function.endsWith(".outerSkipped"), "callers(1, ...) starts a frame higher");
+	test.isTrue(t, named().endsWith(".named"), `callerName(0) = ${named()}`);
+	test.eq(t, host.callerName(1000), "");
+}
+
+fn loopback(port: int) host.SockAddr {
+	var a = host.SockAddr(is4: true, port: port);
+	a.ip[10], a.ip[11], a.ip[12], a.ip[15] = 0xff, 0xff, 127, 1;
+	return a;
+}
+
+// Sockets over the loopback interface only.
+pub fn testSockets(t: *testing.T) {
+	val l, e = host.socket(host.AF_INET, host.SOCK_STREAM);
+	test.eq(t, int(e), 0);
+	test.eq(t, int(l.bind(loopback(0))), 0);
+	test.eq(t, int(l.listen()), 0);
+	val at = l.local();
+	test.isTrue(t, at.is4 && at.port > 0 && at.ip[12] == 127, "bound to a port of 127.0.0.1");
+
+	// A second socket can't have the port.
+	val l2, _ = host.socket(host.AF_INET, host.SOCK_STREAM);
+	test.eq(t, l2.bind(loopback(at.port)), host.EADDRINUSE);
+	l2.close();
+
+	val served = make(chan string, 1);
+	go {
+		val c, from, e2 = l.accept();
+		if e2 != 0 {
+			served <- `accept: errno ${int(e2)}`;
+			return;
+		}
+		defer c.close();
+		if !from.is4 || from.ip[12] != 127 {
+			served <- "accept: not from 127.0.0.1";
+			return;
+		}
+		// Echo until the client stops writing.
+		val buf = make(List<u8>, 4096);
+		var total = 0;
+		loop {
+			val n, e3 = c.read(buf);
+			if e3 != 0 {
+				served <- `read: errno ${int(e3)}`;
+				return;
+			}
+			if n == 0 {
+				break;
+			}
+			total += n;
+			val _, e4 = c.write(buf[:n]);
+			if e4 != 0 {
+				served <- `write: errno ${int(e4)}`;
+				return;
+			}
+		}
+		served <- `echoed ${total}`;
+	}
+
+	val c, _ = host.socket(host.AF_INET, host.SOCK_STREAM);
+	test.eq(t, int(c.connect(at)), 0);
+	test.eq(t, c.remote().port, at.port);
+	// More than the socket buffers hold, written as it is read back.
+	val total = 1 << 20;
+	val sent = make(chan int, 1);
+	go {
+		val data = make(List<u8>, total);
+		for i in total {
+			data[i] = u8(i * 7);
+		}
+		val n, _ = c.write(data);
+		_ = c.shutdownWrite();
+		sent <- n;
+	}
+	var got = 0;
+	var sound = true;
+	val buf = make(List<u8>, 8192);
+	loop {
+		val n, e5 = c.read(buf);
+		if n == 0 || e5 != 0 {
+			break;
+		}
+		for i in n {
+			if buf[i] != u8((got + i) * 7) {
+				sound = false;
+			}
+		}
+		got += n;
+	}
+	test.eq(t, (<-sent, got, sound), (total, total, true));
+	test.eq(t, <-served, `echoed ${total}`);
+	c.close();
+	c.close(); // twice is fine
+	val _, e6 = c.read(buf);
+	test.eq(t, e6, host.EBADF);
+
+	// A deadline ends a wait: accept with nobody connecting.
+	l.setDeadline(host.monoNanos() + 30_000_000, 'r');
+	val start = host.monoNanos();
+	val _, _, e7 = l.accept();
+	test.eq(t, e7, host.ETIMEDOUT);
+	test.isTrue(t, host.monoNanos() - start >= 25_000_000, "after the deadline, not before");
+	// A deadline that has passed fails at once, and 0 removes it.
+	l.setDeadline(host.monoNanos() - 1, 'r');
+	val _, _, e8 = l.accept();
+	test.eq(t, e8, host.ETIMEDOUT);
+	l.setDeadline(0, 'r');
+	// close wakes an accept that is waiting.
+	val woke = make(chan host.Errno, 1);
+	go {
+		val _, _, e9 = l.accept();
+		woke <- e9;
+	}
+	host.sleep(10_000_000);
+	l.close();
+	test.eq(t, <-woke, host.EBADF);
+
+	// Nobody listening.
+	val d, _ = host.socket(host.AF_INET, host.SOCK_STREAM);
+	test.eq(t, d.connect(at), host.ECONNREFUSED);
+	d.close();
+
+	// Datagrams.
+	val u1, _ = host.socket(host.AF_INET, host.SOCK_DGRAM);
+	val u2, _ = host.socket(host.AF_INET, host.SOCK_DGRAM);
+	test.eq(t, int(u1.bind(loopback(0))), 0);
+	test.eq(t, int(u2.bind(loopback(0))), 0);
+	test.eq(t, int(u2.sendTo(List<u8>("ping"), u1.local())), 0);
+	val n, from, e10 = u1.recvFrom(buf);
+	test.eq(t, (string(buf[:n]), from.port, int(e10)), ("ping", u2.local().port, 0));
+	test.eq(t, int(u1.sendTo(nil, u2.local())), 0); // an empty datagram is one
+	val n2, _, e11 = u2.recvFrom(buf);
+	test.eq(t, (n2, int(e11)), (0, 0));
+	u1.close();
+	u2.close();
+}
