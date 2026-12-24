@@ -26,9 +26,10 @@
 #
 # The environment says how hard to look:
 #
-#	FUZZTIME      each target's budget: a duration, or Nx for N inputs
-#	              (4s; nineteen targets and their builds take about a
-#	              minute and a half). FUZZTIME=10m is a night's work.
+#	FUZZTIME      each target's budget: a duration (4s, 1m30s, 1.5h), or
+#	              Nx for N inputs (4s; nineteen targets and their builds
+#	              take about a minute and a half). FUZZTIME=10m is a
+#	              night's work. What is neither is an error.
 #	FUZZSEED      the seed of the generator (a number). By default it
 #	              is made from the commit, so that a run of the same
 #	              commit generates the same inputs again and each new
@@ -70,12 +71,41 @@ fi
 
 # The budget in seconds, for the limit this script holds a run to: a
 # count of inputs (Nx) has none of its own, and is given ten minutes.
+# A duration is what the engine takes: numbers, with fractions or
+# without, each with its unit, one after another (90s, 1m30s, 1.5h).
+# One the engine would not take is an error here: the engine would run
+# its default ten seconds in its place, and say nothing.
 case $budget in
-*h) limit=$((${budget%h} * 3600)) ;;
-*ms) limit=1 ;;
-*m) limit=$((${budget%m} * 60)) ;;
-*s) limit=${budget%s}; limit=${limit%.*} ;;
-*) limit=600 ;;
+*[!0-9]*x | x)
+	echo "check-fuzz: FUZZTIME=$budget: a count is a whole number and x, such as 1000x" >&2
+	exit 2
+	;;
+*x) limit=600 ;;
+*)
+	limit=$(LC_ALL=C awk -v s="$budget" 'BEGIN {
+		total = 0
+		if (s == "") exit 1
+		while (s != "") {
+			if (!match(s, /^([0-9]+\.?[0-9]*|\.[0-9]+)/)) exit 1
+			n = substr(s, 1, RLENGTH) + 0
+			s = substr(s, RLENGTH + 1)
+			if (!match(s, /^(ns|us|ms|s|m|h)/)) exit 1
+			u = substr(s, 1, RLENGTH)
+			s = substr(s, RLENGTH + 1)
+			if (u == "h") n *= 3600
+			else if (u == "m") n *= 60
+			else if (u == "ms") n /= 1000
+			else if (u == "us") n /= 1000000
+			else if (u == "ns") n /= 1000000000
+			total += n
+		}
+		if (total > 100000000) exit 1
+		printf "%d\n", total + 0.999999
+	}') || {
+		echo "check-fuzz: FUZZTIME=$budget: not a duration (such as 4s, 1m30s or 1.5h) or a count of inputs (such as 1000x)" >&2
+		exit 2
+	}
+	;;
 esac
 limit=$((limit + 300))
 
