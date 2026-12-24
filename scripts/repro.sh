@@ -3,7 +3,7 @@
 # Use of this source code is governed by a BSD-style
 # license that can be found in the LICENSE file.
 
-# check-repro.sh checks that a release's files can be built again from
+# repro.sh checks that a release's files can be built again from
 # its commit: it builds HEAD's toolchain twice (scripts/install.sh, from
 # the pinned bootstrap), packages each (scripts/dist.sh), and compares
 # the five programs and both tarballs byte for byte. The two builds
@@ -12,8 +12,8 @@
 # the locale, the umask, and the time (the second starts when the first
 # has finished).
 #
-#	scripts/check-repro.sh           # build twice and compare
-#	scripts/check-repro.sh -keep     # and leave the work directory
+#	scripts/repro.sh           # build twice and compare
+#	scripts/repro.sh -keep     # and leave the work directory
 #
 # It prints "same" or "DIFFERENT" for each file; for a tarball that
 # differs, the members whose bytes or whose listing (mode, owner, size,
@@ -32,7 +32,7 @@ if [ "$1" = -keep ]; then
 fi
 cd "$root"
 if ! git diff --quiet HEAD; then
-	echo "check-repro.sh: note: the tree has uncommitted changes; HEAD is what is built" >&2
+	echo "repro.sh: note: the tree has uncommitted changes; HEAD is what is built" >&2
 fi
 commit=$(git rev-parse HEAD)
 boot=${GLOSS_BOOTSTRAP:-$("$here/fetch-bootstrap.sh")}
@@ -44,14 +44,14 @@ tag=repro-$(git rev-parse --short=10 HEAD)
 # HEAD as it is now, for both builds.
 git clone -q --depth 1 "file://$root" "$work/src"
 if [ "$(git -C "$work/src" rev-parse HEAD)" != "$commit" ]; then
-	echo "check-repro.sh: HEAD moved while it was cloned" >&2
+	echo "repro.sh: HEAD moved while it was cloned" >&2
 	exit 2
 fi
 
 # build n dir zone locale umask: a clone of HEAD in dir, built and packaged.
 build() {
 	local n=$1 dir=$2
-	echo "check-repro.sh: build $n in $dir (TZ=$3 LC_ALL=$4 umask $5)"
+	echo "repro.sh: build $n in $dir (TZ=$3 LC_ALL=$4 umask $5)"
 	mkdir -p "$dir" "$work/home$n" "$work/tmp$n" "$work/cache$n"
 	(
 		umask "$5"
@@ -106,10 +106,10 @@ for f in "$work/out1"/*.tar.gz; do
 	fi
 done
 if [ -n "$keep" ]; then
-	echo "check-repro.sh: left $work"
+	echo "repro.sh: left $work"
 fi
 if [ "$status" != 0 ]; then
-	echo "check-repro.sh: FAILED: two builds of $commit differ" >&2
+	echo "repro.sh: FAILED: two builds of $commit differ" >&2
 	exit 1
 fi
-echo "check-repro.sh: ok: two builds of $commit are the same bytes"
+echo "repro.sh: ok: two builds of $commit are the same bytes"

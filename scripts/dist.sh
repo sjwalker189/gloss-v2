@@ -19,7 +19,7 @@
 # The tarballs are the same bytes whenever they are made from the same
 # files on the same system: members in sorted order, owned by 0, with
 # the modes of a umask of 022 and the commit's time, and no time in the
-# gzip header. (scripts/check-repro.sh builds twice and compares; the
+# gzip header. (scripts/repro.sh builds twice and compares; the
 # programs themselves are the same bytes only when built with
 # scripts/install.sh -release.)
 set -e

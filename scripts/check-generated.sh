@@ -14,8 +14,8 @@
 #                                cd editor/tree-sitter-gloss && tree-sitter generate
 #     The last needs the tree-sitter CLI, of the version that wrote the
 #     files (another version writes another parser for the same
-#     grammar): without it, as on CI's machines, that one is skipped
-#     and the script says so.
+#     grammar): without it, as on CI's machines, that one is SKIPPED
+#     and the script says so; the others are still checked.
 #   - no other tracked .gl, .s or .h file says "Code generated ... DO
 #     NOT EDIT.": a file with that header and no generator here can
 #     only be edited by hand, so the header would be false. (The files
@@ -33,6 +33,7 @@ cd "$root"
 export GLOSS_ROOT=$root PATH=$root/bin:$PATH
 unset GLOSS_OS GLOSS_ARCH
 status=0
+skipped=
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -100,7 +101,8 @@ if [ "$have" = "$treesitter" ]; then
 		status=1
 	fi
 else
-	echo "check-generated.sh: skipped: editor/tree-sitter-gloss/src (wants tree-sitter $treesitter; ${have:+this is }${have:-there is none})"
+	skipped=" (editor/tree-sitter-gloss/src was SKIPPED)"
+	echo "check-generated.sh: ******** SKIPPED: editor/tree-sitter-gloss/src was not held to grammar.js (wants tree-sitter $treesitter; ${have:+this is }${have:-there is none}) ********" >&2
 fi
 
 # The files regen covers, one a line.
@@ -126,4 +128,4 @@ if [ "$status" != 0 ]; then
 	echo "check-generated.sh: FAILED" >&2
 	exit 1
 fi
-echo "check-generated.sh: ok: generated files are their generators'; no other file says DO NOT EDIT ($(git grep -lE '^// Originally generated' -- '*.gl' '*.s' '*.h' | wc -l | tr -d ' ') say they once were generated: docs/generated.md)"
+echo "check-generated.sh: ok$skipped: generated files are their generators'; no other file says DO NOT EDIT ($(git grep -lE '^// Originally generated' -- '*.gl' '*.s' '*.h' | wc -l | tr -d ' ') say they once were generated: docs/generated.md)"

@@ -3,7 +3,7 @@
 # Use of this source code is governed by a BSD-style
 # license that can be found in the LICENSE file.
 
-# test-pack.sh tests that the scripts a release is packed and checked
+# check-pack.sh tests that the scripts a release is packed and checked
 # with fail when they should, on trees and tarballs made up here:
 #
 #   - scripts/pack.sh writes the same bytes for the same files whatever
@@ -14,7 +14,7 @@
 #     PATENTS or NOTICE, and when git cannot list the tree's files or
 #     lists none (it once passed, having checked nothing).
 #
-#	scripts/test-pack.sh
+#	scripts/check-pack.sh
 #
 # It takes a second or two and needs no toolchain and no network.
 # ($GLOSS_TEST_PACK and $GLOSS_TEST_LICENCE name other copies of the two
@@ -34,7 +34,7 @@ else
 	sha256() { shasum -a 256 "$1" | awk '{print $1}'; }
 fi
 fail() {
-	echo "test-pack.sh: FAIL: $*" >&2
+	echo "check-pack.sh: FAIL: $*" >&2
 	failed=1
 }
 # passes name command...: the command must succeed.
@@ -170,7 +170,7 @@ fails "licence, a truncated tarball" "cannot be read as a tarball" check "$work/
 fails "licence, a tarball that is not there" "cannot be read as a tarball" check "$work/absent.tar.gz"
 
 if [ "$failed" != 0 ]; then
-	echo "test-pack.sh: FAILED" >&2
+	echo "check-pack.sh: FAILED" >&2
 	exit 1
 fi
-echo "test-pack.sh: ok"
+echo "check-pack.sh: ok"

@@ -25,7 +25,7 @@
 # -release builds with -trimpath, and a third time: the programs name
 # their sources by package (cmd/glossc/check/resolve.gl), not by where
 # this checkout is, so the same commit and bootstrap give the same bytes
-# in any directory (scripts/check-repro.sh checks that they do). Without
+# in any directory (scripts/repro.sh checks that they do). Without
 # it they hold this checkout's paths, which a debugger opens.
 set -e
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)

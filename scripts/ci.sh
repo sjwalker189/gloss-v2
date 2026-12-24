@@ -18,8 +18,9 @@
 #	                               # working on one (the toolchain must be built)
 #
 # It builds the toolchain of this checkout into it (scripts/install.sh,
-# from the newest bootstrap release, fetched if the cache lacks it; or
-# from $GLOSS_BOOTSTRAP), so it changes bin/ and pkg/. It stops at the
+# from the bootstrap release the tree pins, scripts/bootstrap.sums,
+# fetched if the cache lacks it; or from $GLOSS_BOOTSTRAP), so it changes
+# bin/ and pkg/. It stops at the
 # first check that fails and says which; the performance gates want a
 # machine doing nothing else. docs/releases.md describes the checks.
 #
@@ -27,7 +28,10 @@
 # tests, every executable scripts/check-*.sh is run, in the order of
 # their names, from the root of the tree with its bin first on PATH and
 # no arguments. It fails by exiting with a status other than 0, and
-# should say what failed last.
+# should say what failed last. One that needs a program the machine may
+# lack (CI's Linux is a bare Debian) says SKIPPED, loudly, for the step
+# it leaves out, and still does the rest: it never passes having checked
+# nothing.
 
 set -eo pipefail
 # Without GLOSS_ROOT, as the runners are: the toolchain finds the tree
@@ -107,7 +111,7 @@ step() {
 	echo "ci.sh: ok: $name ($((SECONDS - start))s)"
 }
 
-# As CI does: built by the newest bootstrap release, not by whatever
+# As CI does: built by the pinned bootstrap release, not by whatever
 # toolchain this checkout has installed, which may accept what the
 # release doesn't (or refuse what it accepts).
 if [ -z "$GLOSS_BOOTSTRAP" ] && [ -z "$list" ] && [ -z "$only" ]; then
@@ -172,14 +176,16 @@ version() {
 	esac
 }
 
-# The release's archives, made and then used where they are unpacked.
+# The release's archives, made, held to carry the licence and the
+# notices, and then used where they are unpacked.
 package() {
 	"$here/dist.sh" "$dist" "$tag" &&
+		"$here/check-licence.sh" "$dist"/*.tar.gz &&
 		"$here/smoke.sh" "$dist/gloss-${tag#bootstrap-}-$(gloss env GLOSS_HOST_OS)-$(gloss env GLOSS_HOST_ARCH).tar.gz" "$tag"
 }
 
 step "the release builds the toolchain for the other platforms" bootcross
-step "build the toolchain with ${GLOSS_BOOTSTRAP:+$(basename "$(dirname "$GLOSS_BOOTSTRAP")")}${list:+the newest bootstrap release}" "$here/install.sh"
+step "build the toolchain with ${GLOSS_BOOTSTRAP:+$(basename "$(dirname "$GLOSS_BOOTSTRAP")")}${list:+the pinned bootstrap release}" "$here/install.sh"
 step "the version against the tag" version
 step "fixed point" bash "$here/selfhost.bash"
 if [ -z "$quick" ]; then
@@ -195,6 +201,8 @@ for check in "$here"/check-*.sh; do
 	[ -x "$check" ] || continue
 	step "$(basename "$check")" "$check"
 done
+# A report, with no limit: a jump shows in the log of the push that made it.
+step "sizes, and the time and memory of building (a report)" "$here/report-size.sh"
 step "package a release and use it" package
 [ -n "$list" ] && exit 0
 if [ -n "$only" ]; then

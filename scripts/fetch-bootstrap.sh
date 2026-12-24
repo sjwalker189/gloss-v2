@@ -43,7 +43,7 @@
 #
 # The releases are $GLOSS_BOOTSTRAP_REPO's (default sjwalker189/gloss-v2),
 # cached in ${XDG_CACHE_HOME:-~/.cache}/gloss/<tag>. For the script's own
-# test (scripts/test-fetch-bootstrap.sh), $GLOSS_BOOTSTRAP_SUMS names
+# test (scripts/check-fetch-bootstrap.sh), $GLOSS_BOOTSTRAP_SUMS names
 # another bootstrap.sums and $GLOSS_BOOTSTRAP_URL another place the
 # releases' files are (<url>/<tag>/<file>; a file:// URL is copied).
 set -e

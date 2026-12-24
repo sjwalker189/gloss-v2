@@ -108,12 +108,12 @@ To move the pin, when the tree needs a newer bootstrap:
    (`tools/perf/anchor` says how its numbers move).
 4. Commit `scripts/bootstrap.sums` and `tools/perf/anchor` together, in
    one commit, before any commit that needs the new release.
-   `scripts/test-fetch-bootstrap.sh` fails if the gates' pin has no
+   `scripts/check-fetch-bootstrap.sh` fails if the gates' pin has no
    digests.
 
 What this does not cover: the pin says the binaries are the ones that
 were published when it was set, not that they were built from the
-commit their tag names. `scripts/check-repro.sh` (below) is the check
+commit their tag names. `scripts/repro.sh` (below) is the check
 of that, for the platform it runs on.
 
 ## Building a release again
@@ -136,7 +136,7 @@ from its commit with its bootstrap:
   beside the programs, and runs `scripts/check-licence.sh` on them
   before it publishes. `-pack dir` makes the same tarballs in `dir` and
   publishes nothing.
-- `scripts/check-repro.sh` builds HEAD twice that way, in two
+- `scripts/repro.sh` builds HEAD twice that way, in two
   directories of different lengths, with different `GLOSS_CACHE`,
   `HOME`, `TMPDIR`, time zone, locale and umask, one after the other,
   and compares the five programs and both tarballs byte for byte. It
@@ -161,9 +161,12 @@ machine. What it does not show:
 
 ## Checks of what is fetched and shipped
 
-Each is a script that exits with a failure, for CI or a release to run:
+Each is a script that exits with a failure. The `check-` ones run on
+every push ("Adding a check", below); `scripts/ci.sh` also runs
+`check-licence.sh` on the archives it packages, and prints
+`report-size.sh`'s table:
 
-- `scripts/test-fetch-bootstrap.sh` (seconds, no network): how
+- `scripts/check-fetch-bootstrap.sh` (seconds, no network): how
   `fetch-bootstrap.sh` holds a tarball and a cached toolchain to
   `scripts/bootstrap.sums`, with releases made up for the test, and
   that `bootstrap.sums` is whole.
@@ -176,11 +179,12 @@ Each is a script that exits with a failure, for CI or a release to run:
   tarballs given hold `LICENSE`, `PATENTS` and `NOTICE`. It fails when
   git cannot list the tree's files: it needs a checkout, not an
   unpacked tarball.
-- `scripts/test-pack.sh` (seconds, no toolchain): `pack.sh` writes the
+- `scripts/check-pack.sh` (seconds, no toolchain): `pack.sh` writes the
   same bytes for the same files and fails when `tar` does, and
   `check-licence.sh` fails on each thing it looks for, on trees and
   tarballs made up for the test.
-- `scripts/check-repro.sh` (minutes; for a release): above.
+- `scripts/repro.sh` (minutes; for a release, by hand: no workflow
+  runs it): above.
 - `scripts/report-size.sh [-pin]` (half a minute; a report, with no
   limits): the bytes of hello world and of the toolchain's programs,
   and the CPU time and peak memory of building the compiler and hello
@@ -261,7 +265,17 @@ fails by exiting with a status other than 0, and should print what
 failed last. It runs on every push on all three platforms, so it should
 take seconds, need nothing of the network, and leave the tree as it
 found it; a longer variant belongs behind a flag or a variable of its
-own. Neither workflow nor `ci.sh` needs editing. The ones there now:
+own. Neither workflow nor `ci.sh` needs editing.
+
+CI's Linux machines are a bare Debian with what
+`.github/workflows/checks.yml` installs, and nothing else: no `python3`,
+`node`, `lldb`, `tree-sitter`, `docker`, `strings`, `ps` or `kill`
+program. A check that needs a program the machine may lack either has
+it installed there, deliberately, or leaves that step out and prints
+`SKIPPED` and why, loudly, while still doing the rest: a check never
+passes having checked nothing. (`check-debug.sh`, `check-editor.sh` and
+`check-ui.sh` take `-strict`, which makes a skipped step a failure, for
+a machine that should have the tools.) The ones there now:
 
 - `check-api.sh`: the `pub` API is the one recorded in `api/`
   (docs/compatibility.md, "Holding to it");
@@ -277,9 +291,30 @@ own. Neither workflow nor `ci.sh` needs editing. The ones there now:
   the other systems, building everything again); about a minute;
 - `check-cross.sh` builds every package, the toolchain and a linked
   program for the two other platforms with the tree's own compiler;
+- `check-debug.sh`: the debug information of a built program (lines,
+  variables, the gdb script's path), the debuggers' Python scripts
+  (`python3`; `runtime-gdb.py` against a stand-in for gdb), and an lldb
+  session printing a program's values (`lldb`); up to half a minute;
 - `check-docs.sh`: the documents name paths, commands and flags the
   tree has, and their Gloss is today's syntax;
-- `check-fetch-bootstrap.sh`: which release a build starts from (above);
+- `check-editor.sh`: the editors' grammars have the compiler's words;
+  with `tree-sitter`, the grammar's tests pass and it parses every file
+  of the tree but those of its `test/known-failures.txt`; with `node`,
+  the Visual Studio Code extension's files parse;
+- `check-fetch-bootstrap.sh`: which release a build starts from, held
+  to `scripts/bootstrap.sums`, and which is the newest (above);
+- `check-fmt.sh`: the formatter's tests, over every file of the tree
+  (formatting twice is formatting once, and no token is lost); it counts
+  the files that are not as `gloss fmt` writes them, and fails on them
+  only with `-strict`, which waits for the tree to be formatted;
+- `check-fuzz.sh` fuzzes every fuzz target of the standard library for
+  four seconds each, from a seed made of the commit; about a minute and
+  a half, the longest of these. `FUZZTIME=10m` is a night's work, by
+  hand. An input that fails is written to the package's `testdata/fuzz`
+  and copied to `$FUZZ_CRASHERS`, which the workflow uploads;
+- `check-generated.sh`, `check-licence.sh` and `check-pack.sh`: above
+  ("Checks of what is fetched and shipped"). Without `tree-sitter` of
+  the version that wrote it, the parser is not held to its grammar;
 - `check-notpanic.sh` fuzzes the compiler for a fixed number of
   inputs from a fixed seed: it never crashes, and what the checker
   accepts the rest of the compiler compiles; about a minute;
@@ -290,13 +325,22 @@ own. Neither workflow nor `ci.sh` needs editing. The ones there now:
   with no directive;
 - `check-shell.sh`: every shell script of the tree parses (most run in
   no check);
+- `check-stddocs.sh`: the examples in the doc comments of the standard
+  library and the prelude parse and compile (they are not run);
+- `check-sys-linux.sh` compiles for Linux, both architectures, the
+  layers under the standard library with their tests, the GUI's tests
+  and the Linux harnesses' programs. `-run` also runs the layers' tests
+  in containers (`docker`), by hand;
 - `check-programs.sh` builds the programs no package's tests build
   (`ui/bin`, `tools/bin`, the generators of `docs/`, `ui/tests/linux`)
   and runs the tests of `ui/bin` and `tools/bin`. A program known not to
   build is in `scripts/programs.broken`, with the reason; the check
   fails when one listed there builds after all;
 - `check-tmp.sh`: `gloss build`, `run` and `test` leave the temporary
-  directory as empty as they found it.
+  directory as empty as they found it;
+- `check-ui.sh` builds the programs of `ui/bin` and the Linux
+  harnesses, runs `todo-tui` on a pseudo terminal (`python3`) and the
+  page script of `gloss/ui/html` against `todo-web` (`node`).
 
 ## The runtime's tests
 
