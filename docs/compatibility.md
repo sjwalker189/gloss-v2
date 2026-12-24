@@ -177,7 +177,8 @@ Each release builds with the release before it. A release may use
 language features only after a release that has them.
 
 What is checked is this: on every push the tree is built from nothing
-but the newest published release (`scripts/install.sh` fetches it), on
+but the published release it pins (`scripts/install.sh` fetches it, and
+holds it to the SHA-256 in `scripts/bootstrap.sums`), on
 each platform, as the release workflow builds it too; that build then
 builds the toolchain again, and again, and the last two must be the
 same bytes (`scripts/selfhost.bash`). So the tree at any commit builds with

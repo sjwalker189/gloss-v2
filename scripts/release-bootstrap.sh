@@ -14,12 +14,20 @@
 #
 # By default it runs the release workflow (.github/workflows/release.yml)
 # on HEAD's branch and waits for it: each platform is built, tested and
-# packaged on a machine of its own, from the newest release's bootstrap.
+# packaged on a machine of its own, from the pinned release's bootstrap
+# (scripts/bootstrap.sums).
 # A change that release can't build (the compiler's, or the std's it
 # uses) needs -local first: it builds the bootstrap toolchains with this
 # checkout's installed one, for every platform, and uploads them alone.
 # Both need gh, signed in to the repository ($GLOSS_BOOTSTRAP_REPO,
 # default sjwalker189/gloss-v2).
+#
+# Publishing a release does not make the tree build from it: the tree
+# builds from the release scripts/bootstrap.sums pins, held to the
+# digests there. To move the pin (docs/releases.md), run
+# scripts/fetch-bootstrap.sh -pin <tag>, compare the digests it writes
+# with the ones this script (or the workflow's Publish step) printed,
+# move tools/perf/anchor's pin with it, and commit the two together.
 set -e
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 . "$here/layout.sh"
@@ -47,7 +55,10 @@ if [ "$1" != "-local" ]; then
 	run=$(gh run list -R "$repo" --workflow release.yml --branch "$branch" --limit 1 --json databaseId --jq '.[0].databaseId')
 	echo "release-bootstrap.sh: running https://github.com/$repo/actions/runs/$run"
 	gh run watch "$run" -R "$repo" --exit-status
-	echo "release-bootstrap.sh: published $(gh release list -R "$repo" --limit 1 --json tagName --jq '.[0].tagName')"
+	tag=$(gh release list -R "$repo" --limit 1 --json tagName --jq '.[0].tagName')
+	echo "release-bootstrap.sh: published $tag"
+echo "release-bootstrap.sh: to build the tree from it: scripts/fetch-bootstrap.sh -pin $tag (docs/releases.md)"
+	echo "release-bootstrap.sh: to build the tree from it: scripts/fetch-bootstrap.sh -pin $tag (docs/releases.md)"
 	exit 0
 fi
 
@@ -61,8 +72,9 @@ for p in $platforms; do
 	COPYFILE_DISABLE=1 tar --no-xattrs -C "$work" -czf "$work/$name.tar.gz" "$name"
 done
 (cd "$work" && shasum -a 256 ./*.tar.gz | sed 's| \./| |' >SHA256SUMS)
-# (--latest: the newest release is the one fetch-bootstrap.sh takes,
-# as the workflow's are.)
+cat "$work/SHA256SUMS"
+# (--latest: the newest release is the one fetch-bootstrap.sh -newest
+# and -pin take, as the workflow's are.)
 gh release create "$tag" -R "$repo" --target "$commit" --latest \
 	--title "Bootstrap toolchain $tag" \
 	--notes "Gloss toolchains cross-built from $commit, for scripts/install.sh on a machine with no Gloss (scripts/fetch-bootstrap.sh)." \

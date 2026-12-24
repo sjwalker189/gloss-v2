@@ -456,11 +456,13 @@ GLOSS_BOOTSTRAP=/path/to/toolchain scripts/install.sh  # with a toolchain from e
 
 On a fresh checkout, with no toolchain installed and no `GLOSS_BOOTSTRAP`,
 `install.sh` downloads a bootstrap toolchain for this machine from the
-repository's newest `bootstrap-*` GitHub release
-(`scripts/fetch-bootstrap.sh`; it caches the
+GitHub release the tree pins, and refuses one that is not the bytes the
+tree says it is (`scripts/fetch-bootstrap.sh` and `scripts/bootstrap.sums`,
+the pinned tag and each platform's SHA-256; it caches the
 toolchain in `~/.cache/gloss`). `scripts/release-bootstrap.sh`
 publishes a new one from HEAD; do so when the compiler's source starts
-using something an older toolchain cannot compile.
+using something an older toolchain cannot compile, and move the pin to
+it (docs/releases.md).
 
 `scripts/bootstrap.sh dir [goos/goarch]` makes a bootstrap toolchain
 from an installed tree, for darwin/arm64, linux/arm64 or linux/amd64. `scripts/gloss-wrapper.sh` runs the toolchain from

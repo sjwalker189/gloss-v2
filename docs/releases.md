@@ -36,10 +36,11 @@ with `publish` off does everything but publish. There are two kinds:
 
 - **Bootstrap releases**, tagged `bootstrap-<yyyymmdd>-<commit>`, made
   from any commit (`scripts/release-bootstrap.sh`, or the workflow's
-  Run button). `install.sh` builds the tree with the newest one, so one
-  is needed whenever the tree starts using something the last release's
-  compiler doesn't know. (A commit the last release cannot build cannot
-  pass the workflow's checks either: `scripts/release-bootstrap.sh -local`
+  Run button). `install.sh` builds the tree with the one the tree pins
+  (below), so a new one is needed, and the pin moved to it, whenever the
+  tree starts using something the pinned release's compiler doesn't
+  know. (A commit the pinned release cannot build cannot pass the
+  workflow's checks either: `scripts/release-bootstrap.sh -local`
   publishes toolchains cross-built on your machine, unchecked, for that.)
 - **Versioned releases**, made by pushing a tag `v<major>.<minor>.<patch>`,
   or `v<major>.<minor>.<patch>-rc.<n>` for a release candidate.
@@ -66,12 +67,53 @@ against the sums.
 A tag with a pre-release suffix (`v1.0.0-rc.2`: anything after a `-`) is
 published as a GitHub **pre-release**. Every other release is marked the
 latest. This matters to more than the release page:
-`scripts/fetch-bootstrap.sh` builds the tree with the newest release
-that is neither a draft nor a pre-release, so a release candidate never
-becomes what every checkout and every CI run builds with
+the newest release, to `scripts/fetch-bootstrap.sh -newest` and `-pin`,
+is the newest that is neither a draft nor a pre-release, so a release
+candidate never becomes what the pin is moved to by being the newest
 (`GLOSS_BOOTSTRAP_TAG=v1.0.0-rc.2` asks for one by name).
 `scripts/check-fetch-bootstrap.sh` checks that choice against a saved
 answer of GitHub's API.
+
+## The pinned bootstrap
+
+The tree is built from binaries, so it says exactly which:
+`scripts/bootstrap.sums` holds the tag of one bootstrap release (`pin=`)
+and the SHA-256 of that release's `gloss-bootstrap-<os>-<arch>.tar.gz`
+for each platform. `scripts/fetch-bootstrap.sh` (which `install.sh`,
+`ci.sh` and the workflows run) downloads the pinned release, not the
+newest, and refuses a tarball whose SHA-256 is not the tree's. A
+release's own `SHA256SUMS` is not what it trusts: whoever can replace a
+release's tarball can replace that file too. A cached toolchain is used
+only when it was unpacked from the pinned tarball (the digest is kept
+beside it in the cache); one an older script cached is fetched once
+more.
+
+`GLOSS_BOOTSTRAP=<dir>` still builds with any toolchain directory, and
+`GLOSS_BOOTSTRAP_TAG=<tag>` (or `fetch-bootstrap.sh -newest`) still
+fetches another release. A release with no digests in `bootstrap.sums`
+is checked against its own `SHA256SUMS` only, and the script warns that
+the tree does not vouch for it.
+
+To move the pin, when the tree needs a newer bootstrap:
+
+1. Publish the release from a commit the pinned release can still
+   build: `scripts/release-bootstrap.sh` (it prints the tag).
+2. `scripts/fetch-bootstrap.sh -pin <tag>` downloads the three
+   bootstrap tarballs, checks each against the release's `SHA256SUMS`
+   and rewrites `scripts/bootstrap.sums`. Compare the digests with what
+   the release workflow's Publish step printed (or, for
+   `release-bootstrap.sh -local`, with what that run printed): this is
+   the one moment the release's own word is taken.
+3. Move the performance gates' pin to the same tag
+   (`tools/perf/anchor` says how its numbers move).
+4. Commit `scripts/bootstrap.sums` and `tools/perf/anchor` together, in
+   one commit, before any commit that needs the new release.
+   `scripts/test-fetch-bootstrap.sh` fails if the gates' pin has no
+   digests.
+
+What this does not cover: the pin says the binaries are the ones that
+were published when it was set, not that they were built from the
+commit their tag names.
 
 ## Checks on every push
 
@@ -84,9 +126,10 @@ without the performance gates; `scripts/ci.sh -list` prints the steps,
 and `-only <regexp>` runs the ones whose names match, for working on one.
 In order:
 
-- the newest bootstrap release builds the toolchain's five programs for
-  the two platforms that are not the machine's (it must read their
-  files too), and then builds the toolchain (`scripts/install.sh`);
+- the pinned bootstrap release (`scripts/bootstrap.sums`) builds the
+  toolchain's five programs for the two platforms that are not the
+  machine's (it must read their files too), and then builds the
+  toolchain (`scripts/install.sh`);
 - the version, against the tag when the tag is a `v` one;
 - `scripts/selfhost.bash`: the installed toolchain builds the
   toolchain, that one builds it again, and the two must be the same
