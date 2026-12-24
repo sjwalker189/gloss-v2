@@ -163,7 +163,9 @@ own. Neither workflow nor `ci.sh` needs editing. The ones there now:
   (`ui/bin`, `tools/bin`, the generators of `docs/`, `ui/tests/linux`)
   and runs the tests of `ui/bin` and `tools/bin`. A program known not to
   build is in `scripts/programs.broken`, with the reason; the check
-  fails when one listed there builds after all.
+  fails when one listed there builds after all;
+- `check-tmp.sh`: `gloss build`, `run` and `test` leave the temporary
+  directory as empty as they found it.
 
 Some golden files are per architecture (`gloss/std/math`'s
 `testdata/*-amd64.golden`): run the workflow by hand with
