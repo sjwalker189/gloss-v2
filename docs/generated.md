@@ -13,6 +13,14 @@ check runs it too and fails when the file differs.
 | File | Generator | To regenerate |
 | --- | --- | --- |
 | `ui/lib/html/tags.gl` | `ui/lib/html/gen` | `cd ui/lib/html && gloss run ./gen >tags.gl` |
+| `editor/zed-gloss/languages/gloss/highlights.scm` | `editor/zed-gloss/queries.sh`, from the grammar's `queries/highlights.scm` | `editor/zed-gloss/queries.sh` |
+| `editor/tree-sitter-gloss/src/parser.c`, `grammar.json`, `node-types.json` | the tree-sitter CLI (0.26.8; not in the tree), from `grammar.js` | `cd editor/tree-sitter-gloss && tree-sitter generate` |
+
+The check regenerates the parser only where the tree-sitter CLI of
+that version is installed (another version writes another parser for
+the same grammar); CI's machines do not have it, so there the parser is
+not checked. Run `scripts/check-generated.sh` on a machine that has it
+after changing `grammar.js`.
 
 The two sites (`docs/byexample/site`, `docs/reference/site`) are also
 generated, by `docs/byexample/gen` and `docs/reference/gen`; they are

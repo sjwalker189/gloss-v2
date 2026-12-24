@@ -8,6 +8,14 @@
 #   - each file a generator in the tree writes is what the generator
 #     writes now (it is run and the two compared):
 #         ui/lib/html/tags.gl    cd ui/lib/html && gloss run ./gen
+#         editor/zed-gloss/languages/gloss/highlights.scm
+#                                editor/zed-gloss/queries.sh
+#         editor/tree-sitter-gloss/src/{parser.c,grammar.json,node-types.json}
+#                                cd editor/tree-sitter-gloss && tree-sitter generate
+#     The last needs the tree-sitter CLI, of the version that wrote the
+#     files (another version writes another parser for the same
+#     grammar): without it, as on CI's machines, that one is skipped
+#     and the script says so.
 #   - no other tracked .gl, .s or .h file says "Code generated ... DO
 #     NOT EDIT.": a file with that header and no generator here can
 #     only be edited by hand, so the header would be false. (The files
@@ -47,6 +55,54 @@ regen() {
 }
 regen ui/lib/html/tags.gl ui/lib/html gloss run ./gen
 
+# incopy file...: copies of the files and directories named, in $work/copy,
+# for a generator that writes where it is.
+incopy() {
+	rm -rf "$work/copy"
+	mkdir -p "$work/copy"
+	git ls-files -z -- "$@" | tar --null -T - -cf - | tar -C "$work/copy" -xf -
+}
+# written file how: the copy's file must be the tree's.
+written() {
+	if ! cmp -s "$work/copy/$1" "$1"; then
+		echo "check-generated.sh: $1 is not what its generator writes ($2):" >&2
+		(diff "$1" "$work/copy/$1" || true) | head -n 20 | sed 's/^/  /' >&2
+		status=1
+	else
+		echo "check-generated.sh: ok: $1"
+	fi
+}
+
+# Zed's highlights, from the grammar's (written for Neovim).
+incopy editor/zed-gloss editor/tree-sitter-gloss/queries
+if sh "$work/copy/editor/zed-gloss/queries.sh" >"$work/err" 2>&1; then
+	written editor/zed-gloss/languages/gloss/highlights.scm editor/zed-gloss/queries.sh
+else
+	echo "check-generated.sh: editor/zed-gloss/queries.sh failed:" >&2
+	sed 's/^/  /' "$work/err" >&2
+	status=1
+fi
+
+# The tree-sitter parser, from grammar.js, when the CLI that wrote it is
+# here. (Its version is not in the files it writes: this is where it is
+# kept. Change it when the files are written by another.)
+treesitter="0.26.8"
+have=$(tree-sitter --version 2>/dev/null | awk '{print $2; exit}' || true)
+if [ "$have" = "$treesitter" ]; then
+	incopy editor/tree-sitter-gloss
+	if (cd "$work/copy/editor/tree-sitter-gloss" && tree-sitter generate) >"$work/err" 2>&1; then
+		for f in parser.c grammar.json node-types.json; do
+			written "editor/tree-sitter-gloss/src/$f" "cd editor/tree-sitter-gloss && tree-sitter generate"
+		done
+	else
+		echo "check-generated.sh: tree-sitter generate failed:" >&2
+		sed 's/^/  /' "$work/err" >&2
+		status=1
+	fi
+else
+	echo "check-generated.sh: skipped: editor/tree-sitter-gloss/src (wants tree-sitter $treesitter; ${have:+this is }${have:-there is none})"
+fi
+
 # The files regen covers, one a line.
 cat >"$work/known" <<'KNOWN'
 ui/lib/html/tags.gl
@@ -70,4 +126,4 @@ if [ "$status" != 0 ]; then
 	echo "check-generated.sh: FAILED" >&2
 	exit 1
 fi
-echo "check-generated.sh: ok: $(wc -l <"$work/known" | tr -d ' ') generated file is its generator's; no other file says DO NOT EDIT ($(git grep -lE '^// Originally generated' -- '*.gl' '*.s' '*.h' | wc -l | tr -d ' ') say they once were generated: docs/generated.md)"
+echo "check-generated.sh: ok: generated files are their generators'; no other file says DO NOT EDIT ($(git grep -lE '^// Originally generated' -- '*.gl' '*.s' '*.h' | wc -l | tr -d ' ') say they once were generated: docs/generated.md)"
