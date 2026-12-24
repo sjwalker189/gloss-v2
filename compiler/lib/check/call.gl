@@ -1078,6 +1078,120 @@ impl Checker {
 		return value(t);
 	}
 
+	// builtinArgs reports whether the arguments of a predeclared function
+	// are of types it takes, with an error for the first that is not.
+	// The back end checked them, in words of its own, and not all:
+	// copy(1, 2) and max(true, false) stopped it, and min(a, "s") was
+	// compiled. (A type parameter's are still its to check, an instance
+	// at a time.)
+	fn builtinArgs(&self, name: string, args: List<ast.Arg>, xs: List<Operand>) bool {
+		if len(xs) != len(args) || !self.shrunk {
+			return true;
+		}
+		for x in xs {
+			if !x.isValid() || x.typ == types.Invalid || types.isTypeParam(x.typ) {
+				return true;
+			}
+		}
+		val bad = (i: int, takes: string) => {
+			self.error(args[i].syntax(), `${name} takes ${takes}: ${strings.trimSpace(args[i].syntax().text())} (${self.operandDesc(xs[i])}) is not one`);
+			return false;
+		};
+		val kindOf = (t: types.Type) => {
+			var u = t.underlying();
+			if val p, ok = u.(*types.Pointer); ok {
+				if val _, isArray = p.elem.underlying().(*types.Array); isArray {
+					u = p.elem.underlying();
+				}
+			}
+			return match typeof(u) {
+				*types.Slice => "list",
+				*types.Array => "array",
+				*types.MapType => "map",
+				*types.Chan => "channel",
+				_ => if isString(t) { "string" } else { "" },
+			};
+		};
+		match name {
+			"len" => {
+				if kindOf(xs[0].typ) == "" {
+					return bad(0, "a string, a list, an array or a map");
+				}
+			}
+			"cap" => {
+				val k = kindOf(xs[0].typ);
+				if k != "list" && k != "array" && k != "channel" {
+					return bad(0, "a list or an array");
+				}
+			}
+			"append" => {
+				if kindOf(xs[0].typ) != "list" {
+					return bad(0, "a list to add to");
+				}
+			}
+			"clear" => {
+				val k = kindOf(xs[0].typ);
+				if k != "list" && k != "map" {
+					return bad(0, "a list or a map");
+				}
+			}
+			"delete" => {
+				return bad(0, "a map and a key of it");
+			}
+			"close" => {
+				if kindOf(xs[0].typ) != "channel" {
+					return bad(0, "a channel");
+				}
+			}
+			"copy" => {
+				val dst, ok = xs[0].typ.underlying().(*types.Slice);
+				if !ok {
+					return bad(0, "a list to copy into");
+				}
+				if isString(xs[1].typ) {
+					if !types.identical(dst.elem, types.U8) {
+						return bad(1, `a list of ${self.localString(dst.elem)} to copy from`);
+					}
+				} else {
+					val src, isList = xs[1].typ.underlying().(*types.Slice);
+					if !isList || !types.identical(src.elem, dst.elem) {
+						return bad(1, `a list of ${self.localString(dst.elem)} to copy from`);
+					}
+				}
+			}
+			"min" | "max" => {
+				for i, x in xs {
+					if !isOrdered(x.typ) {
+						return bad(i, "numbers or strings");
+					}
+				}
+				// All of one type: the typed operand's, if there is one.
+				match xs.find(x => !types.isUntyped(x.typ)) {
+					Some(t) => {
+						for i, x in xs {
+							if types.isUntyped(x.typ) {
+								self.assign(x, t.typ, args[i].syntax(), "argument to " + name);
+							} else if !types.identical(x.typ, t.typ) {
+								self.error(args[i].syntax(), `mismatched types ${self.localString(t.typ)} and ${self.localString(x.typ)} in call to ${name}`);
+								return false;
+							}
+						}
+					}
+					None => {
+						for i, x in xs {
+							if isString(x.typ) != isString(xs[0].typ) {
+								self.error(args[i].syntax(), `mismatched types ${xs[0].typ.string()} and ${x.typ.string()} in call to ${name}`);
+								return false;
+							}
+						}
+					}
+				}
+			}
+			_ => {},
+		}
+		return true;
+	}
+
 	// builtin checks a call of a predeclared function.
 	fn builtin(&self, c: ast.CallExpr, name: string, args: List<ast.Arg>, hint: ?types.Type) Operand {
 		val vals = (h: ?types.Type) => {
@@ -1106,6 +1220,9 @@ impl Checker {
 		match name {
 			"len" | "cap" => {
 				val xs = vals(None);
+				if !self.builtinArgs(name, args, xs) {
+					return invalid();
+				}
 				// len of an array, or of a constant string, is a constant.
 				if len(xs) == 1 {
 					var at = xs[0].typ.underlying();
@@ -1156,7 +1273,7 @@ impl Checker {
 						}
 					}
 				}
-				if len(xs) > 0 {
+				if len(xs) > 0 && self.builtinArgs(name, args[:1], xs) {
 					return value(xs[0].typ);
 				}
 				return invalid();
@@ -1183,6 +1300,16 @@ impl Checker {
 				}
 				// A list is made with its length; a map with no more than
 				// a size. (The back end said so of []int and map[K]V.)
+				if self.shrunk && t != types.Invalid && !types.isTypeParam(t) {
+					val made = coreType(t);
+					match typeof(made) {
+						*types.Slice | *types.MapType | *types.Chan => {},
+						_ => {
+							self.error(c.syntax(), `make takes the type of a list or a map, and ${strings.trimSpace(args[0].syntax().text())} is not one`);
+							return invalid();
+						}
+					}
+				}
 				if self.shrunk {
 					if val _, ok = coreType(t).(*types.Slice); ok {
 						if len(args) == 1 {
@@ -1196,8 +1323,35 @@ impl Checker {
 				}
 				return value(t);
 			}
-			"delete" | "panic" | "print" | "println" | "clear" | "copy" => {
-				vals(None);
+			"delete" => {
+				// delete(m, k): k is a key of m.
+				var key = Option<types.Type>.None;
+				for i, a in args {
+					if val Some(v) = a.value() {
+						if i == 0 {
+							val m = self.valueExpr(v, None);
+							if val mt, ok = coreType(m.typ).(*types.MapType); ok {
+								key = Some(mt.key);
+							} else if !self.builtinArgs(name, args[:1], [m]) {
+								key = None;
+							}
+						} else {
+							val k = self.valueExpr(v, key);
+							if val Some(kt) = key {
+								if self.shrunk {
+									self.assign(k, kt, v.syntax(), "argument to delete");
+								}
+							}
+						}
+					}
+				}
+				return noValue();
+			}
+			"panic" | "print" | "println" | "clear" | "copy" => {
+				val xs = vals(None);
+				if !self.builtinArgs(name, args, xs) {
+					return if name == "copy" { invalid() } else { noValue() };
+				}
 				if name == "copy" {
 					return value(types.Int);
 				}
@@ -1207,7 +1361,7 @@ impl Checker {
 				return value(types.AnyType);
 			}
 			"close" => {
-				vals(None);
+				self.builtinArgs(name, args, vals(None));
 				return noValue();
 			}
 			"real" | "imag" => {
@@ -1241,7 +1395,7 @@ impl Checker {
 			}
 			"min" | "max" => {
 				val xs = vals(hint);
-				if len(xs) == 0 {
+				if len(xs) == 0 || !self.builtinArgs(name, args, xs) {
 					return invalid();
 				}
 				// The typed operand's type: max(1, n) is n's.
