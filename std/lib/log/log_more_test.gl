@@ -1,0 +1,236 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package log;
+
+import std.io;
+import std.json as jsonenc;
+import std.math;
+import std.os;
+import std.process;
+import std.sync;
+import std.sys.host;
+import std.test;
+import std.testing;
+import std.time;
+
+// Which records are written at each least level, and what each function
+// logs at.
+pub fn testLevels(t: *testing.T) {
+	val all = () => {
+		debug("d");
+		info("i");
+		warn("w");
+		Error("e");
+		return 0;
+	};
+	val cases = [(Level.Debug, ["d", "i", "w", "e"]), (Level.Info, ["i", "w", "e"]), (Level.Warn, ["w", "e"]), (Level.Error, ["e"])];
+	for c in cases {
+		val m = memory();
+		_ = withSink(m, () => withLevel(c.0, all));
+		test.eq(t, m.messages(), c.1);
+	}
+	// Without withLevel: Info and above.
+	val m = memory();
+	_ = withSink(m, all);
+	test.eq(t, m.records().map(r => (r.level, r.message)).collect(), [(Level.Info, "i"), (Level.Warn, "w"), (Level.Error, "e")]);
+	test.eq(t, [Level.Debug.string(), Level.Info.string(), Level.Warn.string(), Level.Error.string()], ["DEBUG", "INFO", "WARN", "ERROR"]);
+	// The innermost level holds, and the outer one again after it.
+	val nested = memory();
+	_ = withSink(nested, () => withLevel(Level.Error, () => {
+		_ = withLevel(Level.Debug, () => {
+			debug("inner");
+			return 0;
+		});
+		warn("outer: not written");
+		return 0;
+	}));
+	test.eq(t, nested.messages(), ["inner"]);
+}
+
+// Fields: the context's first, outermost first, then the call's; a
+// record's time is the context clock's.
+pub fn testFieldsAndContext(t: *testing.T) {
+	val clock = time.fakeClock(time.Date(2026, time.Month.January, 2));
+	val m = memory();
+	_ = time.withClock(clock, () => withSink(m, () => with([("service", "api"), ("n", 1)], () => {
+		info("plain");
+		_ = with([("request", "r-1")], () => {
+			clock.advance(time.Second);
+			info("inner", ("ms", 12), ("request", "shadow"));
+			return 0;
+		});
+		info("after");
+		return 0;
+	})));
+	val rs = m.records();
+	test.eq(t, rs.map(r => r.fields.map(f => f.0).collect()).collect(), [["service", "n"], ["service", "n", "request", "ms", "request"], ["service", "n"]]);
+	test.eq(t, rs[1].get("request"), Some<any>("r-1")); // get gives the first of a name
+	test.eq(t, (rs[1].get("ms"), rs[1].get("absent")), (Some<any>(12), None));
+	test.eq(t, rs[1].time.sub(rs[0].time), time.Second);
+	test.eq(t, rs[0].time.string(), "2026-01-02T00:00:00Z");
+	test.eq(t, m.messages(), ["plain", "inner", "after"]);
+	// A task has the settings of the one that started it.
+	val inTask = memory();
+	_ = withSink(inTask, () => with([("from", "parent")], () => {
+		sync.spawn(() => {
+			info("in a task");
+			return 0;
+		}).wait();
+		return 0;
+	}));
+	test.eq(t, inTask.records().map(r => (r.message, r.get("from"))).collect(), [("in a task", Some<any>("parent"))]);
+	// Outside withSink nothing went to these sinks.
+	test.eq(t, len(m.records()), 3);
+	_ = withSink(discard(), () => {
+		Error("dropped");
+		return 0;
+	});
+}
+
+// The text sink: one line a record, values quoted when a reader couldn't
+// tell where they end.
+pub fn testTextSink(t: *testing.T) {
+	val clock = time.fakeClock(time.Date(2026, time.Month.November, 27).at(time.TimeOfDay(9, 30, 0, 123_456_789)));
+	val line = (f: fn() int) => {
+		val out = &io.Buffer();
+		_ = time.withClock(clock, () => withSink(text(out), f));
+		return out.text();
+	};
+	val prefix = "2026-11-27T09:30:00.123Z ";
+	test.eq(t, line(() => {
+		warn("msg");
+		return 0;
+	}), prefix + "WARN msg\n");
+	val values: List<(any, string)> = [
+		("plain", "plain"), ("", `""`), ("two words", `"two words"`), ("a=b", `"a=b"`), (`say "hi"`, `"say \"hi\""`), ("line\nbreak", `"line\nbreak"`),
+		(42, "42"), (-1.5, "-1.5"), (true, "true"), (math.nan(), "NaN"), (u8(7), "7"), (Option<int>.None, "None"), (Some(3), "Some(3)"),
+		([1, 2], `"[1 2]"`), (time.Second * 90, "1m30s"), (io.Error.Closed, "closed"), ("é☃", "é☃"),
+	];
+	for v in values {
+		test.eq(t, line(() => {
+			info("m", ("k", v.0));
+			return 0;
+		}), prefix + "INFO m k=" + v.1 + "\n");
+	}
+	// A message's line breaks don't make a second line.
+	val broken = line(() => {
+		info("first\nsecond\r\nthird");
+		return 0;
+	});
+	test.eq(t, broken, prefix + "INFO first\\nsecond\\r\\nthird\n");
+	test.eq(t, line(() => {
+		info("");
+		info("m", ("a", 1), ("b", 2));
+		return 0;
+	}), prefix + "INFO \n" + prefix + "INFO m a=1 b=2\n");
+}
+
+// The JSON sink: each line an object that parses, with the values' types.
+pub fn testJsonSink(t: *testing.T) {
+	val clock = time.fakeClock(time.Date(2026, time.Month.November, 27));
+	val out = &io.Buffer();
+	_ = time.withClock(clock, () => withSink(json(out), () => {
+		info("a \"quoted\"\nmessage", ("s", "text"), ("i", -3), ("f", 1.5), ("b", true), ("big", 9007199254740993), ("nan", math.nan()), ("list", [1, 2]), ("err", io.Error.Closed), ("é", "☃"));
+		debug("not written");
+		Error("second");
+		return 0;
+	}));
+	val lines = out.text().lines().collect();
+	test.eq(t, len(lines), 2);
+	test.eq(t, lines[0], `{"time":"2026-11-27T00:00:00Z","level":"INFO","msg":"a \"quoted\"\nmessage","s":"text","i":-3,"f":1.5,"b":true,"big":9007199254740993,"nan":null,"list":"[1 2]","err":"closed","é":"☃"}`);
+	test.eq(t, lines[1], `{"time":"2026-11-27T00:00:00Z","level":"ERROR","msg":"second"}`);
+	for l in lines {
+		val v = test.ok(t, jsonenc.parse(l));
+		test.isTrue(t, v.get("msg").isSome() && v.get("level").isSome() && v.get("time").isSome(), l);
+	}
+}
+
+// A writer that counts what it was given, a write at a time.
+struct Lines {
+	st: *LinesState,
+}
+
+struct LinesState {
+	writes: List<string>,
+}
+
+impl Lines {
+	pub fn write(self, data: List<u8>) Result<void, io.Error> {
+		self.st.writes.push(string(data));
+		return Ok();
+	}
+}
+
+// Many tasks logging at once: every record arrives whole, one write
+// each, none lost; and to a Memory, all are kept.
+pub fn testConcurrentLogging(t: *testing.T) {
+	val tasks = 16;
+	val each = 200;
+	for make in [text, json] {
+		val w = Lines(&LinesState(writes: []));
+		val m = memory();
+		_ = withSink(make(w), () => sync.scope<void, string>(s => {
+			for k in tasks {
+				s.spawnVoid(() => {
+					for i in each {
+						info("record", ("task", k), ("i", i), ("pad", "x".repeat(i % 50)));
+						_ = withSink(m, () => {
+							info("kept");
+							return 0;
+						});
+					}
+				});
+			}
+			return Ok();
+		}));
+		test.eq(t, len(w.st.writes), tasks * each);
+		test.isTrue(t, w.st.writes.all(l => l.endsWith("\n") && l.count("\n") == 1 && l.contains("record")), "a record was written in parts");
+		test.eq(t, len(m.records()), tasks * each);
+	}
+}
+
+// A sink that fails to write doesn't fail the program that logs.
+pub fn testFailingWriter(t: *testing.T) {
+	val r, w, e = host.pipe();
+	test.eq(t, int(e), 0);
+	_ = io.Fd(r).close();
+	_ = io.Fd(w).close();
+	_ = withSink(text(io.Fd(w)), () => {
+		info("to a closed descriptor");
+		return 0;
+	});
+	_ = withSink(json(io.Fd(w)), () => {
+		info("to a closed descriptor");
+		return 0;
+	});
+}
+
+const fatalVar = "GLOSS_LOG_TEST_FATAL";
+
+// fatal logs at Error, to the default sink (standard error), and ends
+// the program with status 1; setDefault changes where that is.
+pub fn testFatal(t: *testing.T) {
+	match os.env(fatalVar).unwrap("") {
+		"" => {},
+		"default" => {
+			info("before", ("n", 1));
+			debug("not written");
+			fatal("could not start", ("port", 80));
+		}
+		_ => {
+			setDefault(json(io.stdout()));
+			fatal("to standard output");
+		}
+	}
+	val exe = test.some(t, os.executable());
+	val out = test.ok(t, process.command(exe, "-test.run", "^TestFatal$").env(fatalVar, "default").allowFailure().run());
+	test.eq(t, out.code, 1);
+	val lines = out.stderr.lines().collect();
+	test.eq(t, len(lines), 2);
+	test.isTrue(t, lines[0].endsWith(" INFO before n=1") && lines[1].endsWith(" ERROR could not start port=80"), out.stderr);
+	val set = test.ok(t, process.command(exe, "-test.run", "^TestFatal$").env(fatalVar, "set").allowFailure().run());
+	test.eq(t, (set.code, set.stderr), (1, ""));
+	test.contains(t, set.stdout, `"level":"ERROR","msg":"to standard output"}`);
+}
