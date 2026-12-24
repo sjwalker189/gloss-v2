@@ -1,3 +1,6 @@
+#!/bin/bash
+# (Read by bash scripts with ".", never run: the line above names the
+# shell whose syntax this is, for check-shell.sh.)
 # Copyright 2026 The Gloss Authors. All rights reserved.
 # Use of this source code is governed by a BSD-style
 # license that can be found in the LICENSE file.
