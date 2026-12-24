@@ -1,0 +1,208 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package html;
+
+import std.fmt;
+import std.http;
+import std.internal.strings;
+import std.testing;
+import std.ui;
+
+// browserNodes returns the nodes a browser makes of the page's HTML, in
+// the order the page's script gives them the server's ids (the y
+// operation of live.gl): elements by their tags, t for a text, m for a
+// comment. The script passes over the comment | that keeps two texts
+// apart, takes the comment t for an empty text, and does not look inside
+// a textarea or raw HTML.
+fn browserNodes(t: *testing.T, html: string) List<string> {
+	var out: List<string>;
+	var i = 0;
+	// The elements open, and for those the script does not look inside,
+	// how many.
+	var open: List<string>;
+	var hidden = 0;
+	val add = (n: string) => {
+		if hidden == 0 {
+			out.push(n);
+		}
+	};
+	for i < len(html) {
+		val rest = html[i:];
+		if strings.hasPrefix(rest, "<!--") {
+			val end = strings.index(rest, "-->").unwrap(-1);
+			if end < 0 {
+				t.fatal("a comment that does not end in " + html);
+			}
+			match rest[4:end] {
+				"|" => {},
+				"t" => add("t"),
+				"" => add("m"),
+				_ => if hidden == 0 {
+					t.fatal("the comment " + rest[:end + 3] + ", which the script does not know");
+				},
+			}
+			i += end + 3;
+		} else if strings.hasPrefix(rest, "</") {
+			val end = strings.index(rest, ">").unwrap(-1);
+			val tag = rest[2:end];
+			if len(open) == 0 || open[len(open) - 1] != tag {
+				t.fatal(fmt.sprintf("</%s> closes %v in %s", tag, open, html));
+			}
+			open = open[:len(open) - 1];
+			if hidden > 0 {
+				hidden--;
+			}
+			i += end + 1;
+		} else if rest[0] == '<' {
+			val end = strings.index(rest, ">").unwrap(-1);
+			val head = rest[1:end];
+			val tag = strings.split(head, " ")[0];
+			add(tag);
+			i += end + 1;
+			if voidElements[tag] {
+				continue;
+			}
+			open.push(tag);
+			if hidden > 0 || tag == "textarea" || strings.contains(head, " data-graw") {
+				hidden++;
+			}
+		} else {
+			// A text: adjacent texts would be one node to a browser.
+			val end = strings.index(rest, "<").unwrap(len(rest));
+			if len(out) > 0 && hidden == 0 && out[len(out) - 1] == "t" && !strings.hasSuffix(html[:i], ">") {
+				t.fatal("two texts with nothing between them in " + html);
+			}
+			add("t");
+			i += end;
+		}
+	}
+	if len(open) != 0 {
+		t.fatal(fmt.sprintf("%v not closed in %s", open, html));
+	}
+	return out;
+}
+
+// serverNodes returns the server's nodes in the order of preorderIds,
+// described as browserNodes describes the browser's.
+fn serverNodes(e: *Elem) List<string> {
+	var out: List<string>;
+	for c in e.children {
+		out.push(match c.kind {
+			Element => c.tag,
+			Text => "t",
+			Marker => "m",
+			Raw => "span",
+		});
+		if c.kind == Kind.Element && c.tag != "textarea" {
+			out.push(...serverNodes(c));
+		}
+	}
+	return out;
+}
+
+// testHydrationOrder checks that the page's HTML gives a browser the
+// nodes the server has, in the order of the ids the server sends: the
+// script names the page's nodes by walking them, so one node more or
+// less on either side and every listener and update after it lands on
+// the wrong node. The interface has what is hard: texts side by side,
+// empty texts, lists and conditions (markers), a textarea, raw HTML
+// with elements of its own, and it is checked again after each change.
+pub fn testHydrationOrder(t: *testing.T) {
+	val items = ui.signalOf(List<string>(["a", ""]));
+	val on = ui.signal(false);
+	val note = ui.signal("");
+	val root = newRoot(true);
+	val dispose = ui.render(Div(children: [
+		P(children: [text("one "), textOf(note.get), text(""), text(" four")]),
+		Ul(children: [each<string>(items.get, (s, i) => Li(children: [textOf(() => fmt.sprint(i())), text(s)]))]),
+		showElse(on.get, Textarea(value: Reactive(note.get)), fragment(text("off"), text("!"))),
+		raw("<b>raw <i>html</i></b><!--not the script's-->"),
+		Input(type: Static("checkbox"), checked: Reactive(on.get)),
+		show(on.get, raw("")),
+		text("end"),
+		]), root);
+	defer dispose();
+	val check = (when: string) => {
+		val page = root.hydrationHTML();
+		val browser = browserNodes(t, page);
+		val server = serverNodes(root);
+		if len(root.preorderIds()) != len(server) || strings.join(browser, " ") != strings.join(server, " ") {
+			t.fatal(fmt.sprintf("%s: the browser makes of the page\n  %s\nand the server sends %d ids for\n  %s\nthe page: %s", when, strings.join(browser, " "), len(root.preorderIds()), strings.join(server, " "), page));
+		}
+	};
+	val rt = ui.current();
+	check("at first");
+	rt.batch(() => note.set("two"));
+	check("with the text set");
+	rt.batch(() => on.set(true));
+	check("with the condition true");
+	rt.batch(() => items.set([]));
+	check("with the list empty");
+	rt.batch(() => items.set(["", "", "x"]));
+	check("with the list longer");
+	rt.batch(() => {
+		on.set(false);
+		note.set("");
+	});
+	check("back again");
+}
+
+// testEventStreamFraming reads the live stream's bytes: the response is
+// text/event-stream and is not cached, and each batch of operations is
+// one event of the format: a line data: with the batch as JSON, then an
+// empty line.
+pub fn testEventStreamFraming(t: *testing.T) {
+	val srv = http.testServer(serve(app: liveCounter));
+	defer srv.close();
+	val page = get(t, srv.url + "/");
+	val session = strings.cut(strings.cut(page, `data-session="`).unwrap(("", "")).1, `"`).unwrap(("", "")).0;
+	val events = openEvents(t, srv, "/_gloss/events?s=" + session);
+	defer events.close();
+	val line = () => {
+		match events.r.readLine() {
+			Ok(Some(l)) => return strings.trimRight(l, "\r\n"),
+			_ => {
+				t.fatal("the stream ended");
+				return "";
+			},
+		}
+	};
+	if val status = line(); status != "HTTP/1.1 200 OK" {
+		t.fatal("the stream answers " + status);
+	}
+	var headers: Map<string, string> = {};
+	for {
+		val l = line();
+		if l == "" {
+			break;
+		}
+		val k, v = strings.cut(l, ":").unwrap((l, ""));
+		headers[strings.toLower(k)] = strings.trimSpace(v);
+	}
+	if !strings.hasPrefix(headers.get("content-type").unwrap(""), "text/event-stream") {
+		t.error(fmt.sprintf("the stream's Content-Type is %q, want text/event-stream", headers.get("content-type").unwrap("")));
+	}
+	if !strings.contains(headers.get("cache-control").unwrap(""), "no-cache") && !strings.contains(headers.get("cache-control").unwrap(""), "no-store") {
+		t.error(fmt.sprintf("the stream's Cache-Control is %q: a cached stream is a page that does not update", headers.get("cache-control").unwrap("")));
+	}
+	// The body may be chunked: a chunk's size is a line of hex digits.
+	val chunked = headers.get("transfer-encoding").unwrap("") == "chunked";
+	val bodyLine = () => {
+		for {
+			val l = line();
+			if chunked && l != "" && !strings.hasPrefix(l, "data:") && !strings.contains(l, ":") {
+				continue;
+			}
+			return l;
+		}
+	};
+	val first = bodyLine();
+	if first != `data: [["y",[1,2,3,4,5,6]],["l",5,"click"]]` {
+		t.fatal(fmt.sprintf("the first event's line is %q", first));
+	}
+	if val after = bodyLine(); after != "" {
+		t.fatal(fmt.sprintf("the event is followed by %q, want an empty line", after));
+	}
+}
