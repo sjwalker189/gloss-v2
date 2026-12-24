@@ -52,8 +52,19 @@ done
 
 # Each source file's notice, from its first 60 lines: "go", "gloss",
 # "other" (a holder's line follows, for NOTICE), "exempt" or "none".
-git ls-files -z -- '*.gl' '*.s' '*.h' '*.c' '*.sh' '*.bash' '*.py' '*.js' '*.lua' '*.scm' |
-	xargs -0 awk '
+# (git writes a file, not a pipe: the shell would not see it fail, and a
+# tree git cannot read would pass with nothing checked.)
+if ! git ls-files -z -- '*.gl' '*.s' '*.h' '*.c' '*.sh' '*.bash' '*.py' '*.js' '*.lua' '*.scm' >"$work/files"; then
+	echo "check-licence.sh: git cannot list $root's files: nothing was checked" >&2
+	echo "check-licence.sh: FAILED" >&2
+	exit 1
+fi
+if [ ! -s "$work/files" ]; then
+	echo "check-licence.sh: git lists no source files in $root: nothing was checked" >&2
+	echo "check-licence.sh: FAILED" >&2
+	exit 1
+fi
+xargs -0 awk <"$work/files" '
 	function finish() {
 		if (file == "") return
 		if (go) class = "go"
@@ -84,6 +95,13 @@ git ls-files -z -- '*.gl' '*.s' '*.h' '*.c' '*.sh' '*.bash' '*.py' '*.js' '*.lua
 	}
 	END { finish() }
 	' >"$work/classes"
+# Every file git listed has a class: awk read them all.
+listed=$(tr -cd '\0' <"$work/files" | wc -c | tr -d ' ')
+classed=$(awk -F '\t' '$1 != "holder"' "$work/classes" | wc -l | tr -d ' ')
+if [ "$listed" != "$classed" ]; then
+	echo "check-licence.sh: git lists $listed source files and $classed were read" >&2
+	status=1
+fi
 
 count() { awk -F '\t' -v c="$1" '$1 == c { n++ } END { print n + 0 }' "$work/classes"; }
 echo "check-licence.sh: source files: $(count go) of the Go Authors, $(count gloss) of the Gloss Authors alone, $(count other) with another notice, $(count exempt) that go without, $(count none) with none"
@@ -102,7 +120,11 @@ done <"$work/holders"
 echo "check-licence.sh: $(wc -l <"$work/holders" | tr -d ' ') other copyright holders, each named in NOTICE: $(tr '\n' ';' <"$work/holders" | sed 's/;$//; s/;/; /g')"
 
 for t in "$@"; do
-	tar -tzf "$t" >"$work/list"
+	if ! tar -tzf "$t" >"$work/list" || [ ! -s "$work/list" ]; then
+		echo "check-licence.sh: $t cannot be read as a tarball" >&2
+		status=1
+		continue
+	fi
 	top=$(head -n 1 "$work/list" | sed 's|/.*||')
 	for f in LICENSE PATENTS NOTICE; do
 		if ! grep -qx "$top/$f" "$work/list"; then

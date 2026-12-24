@@ -128,8 +128,14 @@ from its commit with its bootstrap:
   `-release` the programs hold the checkout's paths, for a debugger.)
 - `scripts/dist.sh` writes its tarballs with the members sorted, owned
   by 0, with the modes of a umask of 022 and the commit's time, and no
-  time in the gzip header. It warns when the toolchain it packages was
-  not built with `-release`.
+  time in the gzip header (`scripts/pack.sh`, which fails, and writes
+  no tarball, when `tar` cannot hold a file). It warns when the
+  toolchain it packages was not built with `-release`.
+- `scripts/release-bootstrap.sh -local` packs its cross-built
+  toolchains the same way, with `LICENSE`, `PATENTS` and `NOTICE`
+  beside the programs, and runs `scripts/check-licence.sh` on them
+  before it publishes. `-pack dir` makes the same tarballs in `dir` and
+  publishes nothing.
 - `scripts/check-repro.sh` builds HEAD twice that way, in two
   directories of different lengths, with different `GLOSS_CACHE`,
   `HOME`, `TMPDIR`, time zone, locale and umask, one after the other,
@@ -167,7 +173,13 @@ Each is a script that exits with a failure, for CI or a release to run:
 - `scripts/check-licence.sh [tarball...]` (seconds): every source file
   has a copyright notice or is of a kind that goes without, `NOTICE`
   names every other copyright holder the sources name, and the
-  tarballs given hold `LICENSE`, `PATENTS` and `NOTICE`.
+  tarballs given hold `LICENSE`, `PATENTS` and `NOTICE`. It fails when
+  git cannot list the tree's files: it needs a checkout, not an
+  unpacked tarball.
+- `scripts/test-pack.sh` (seconds, no toolchain): `pack.sh` writes the
+  same bytes for the same files and fails when `tar` does, and
+  `check-licence.sh` fails on each thing it looks for, on trees and
+  tarballs made up for the test.
 - `scripts/check-repro.sh` (minutes; for a release): above.
 - `scripts/report-size.sh [-pin]` (half a minute; a report, with no
   limits): the bytes of hello world and of the toolchain's programs,

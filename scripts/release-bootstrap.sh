@@ -11,6 +11,7 @@
 #
 #	scripts/release-bootstrap.sh          # built natively, by GitHub Actions
 #	scripts/release-bootstrap.sh -local   # cross-built here
+#	scripts/release-bootstrap.sh -pack dir   # -local's tarballs in dir, not published
 #
 # By default it runs the release workflow (.github/workflows/release.yml)
 # on HEAD's branch and waits for it: each platform is built, tested and
@@ -21,6 +22,14 @@
 # checkout's installed one, for every platform, and uploads them alone.
 # Both need gh, signed in to the repository ($GLOSS_BOOTSTRAP_REPO,
 # default sjwalker189/gloss-v2).
+#
+# -local's tarballs hold what scripts/dist.sh's bootstrap tarball holds:
+# the five programs and the licence (LICENSE, PATENTS, NOTICE), packed
+# by scripts/pack.sh (the commit's time, owned by 0) and checked by
+# scripts/check-licence.sh before anything is published. -pack dir
+# builds, packs and checks them the same way and leaves them and their
+# SHA256SUMS in dir: nothing is published, HEAD need not be pushed, and
+# gh is not needed.
 #
 # Publishing a release does not make the tree build from it: the tree
 # builds from the release scripts/bootstrap.sums pins, held to the
@@ -39,12 +48,16 @@ if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
 	exit 2
 fi
 commit=$(git rev-parse HEAD)
-if [ -z "$(git branch -r --contains "$commit")" ]; then
+if [ "$1" = "-pack" ]; then
+	packdir=${2:?usage: release-bootstrap.sh -pack dir}
+	mkdir -p "$packdir"
+	packdir=$(cd "$packdir" && pwd)
+elif [ -z "$(git branch -r --contains "$commit")" ]; then
 	echo "release-bootstrap.sh: HEAD ($commit) is not pushed" >&2
 	exit 2
 fi
 
-if [ "$1" != "-local" ]; then
+if [ "$1" != "-local" ] && [ "$1" != "-pack" ]; then
 	branch=$(git rev-parse --abbrev-ref HEAD)
 	if [ "$(git rev-parse "origin/$branch" 2>/dev/null)" != "$commit" ]; then
 		echo "release-bootstrap.sh: HEAD is not origin/$branch's head, which the workflow builds" >&2
@@ -64,14 +77,27 @@ fi
 tag=bootstrap-$(date -u +%Y%m%d)-$(git rev-parse --short=10 HEAD)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+# The licence goes with the programs (the BSD licence asks that binaries
+# carry it), and the tarballs are packed as scripts/dist.sh packs its
+# own (scripts/pack.sh): the committed files' time, owned by 0.
+mkdir "$work/stamp"
+git archive --format=tar -o "$work/stamp.tar" HEAD LICENSE PATENTS NOTICE
+tar -C "$work/stamp" -xf "$work/stamp.tar"
+rm "$work/stamp.tar"
 for p in $platforms; do
 	name=gloss-bootstrap-${p%/*}-${p#*/}
 	"$here/bootstrap.sh" "$work/$name" "$p"
-	# (No extended attributes: macOS adds its own, which GNU tar warns about.)
-	COPYFILE_DISABLE=1 tar --no-xattrs -C "$work" -czf "$work/$name.tar.gz" "$name"
+	cp "$work/stamp/LICENSE" "$work/stamp/PATENTS" "$work/stamp/NOTICE" "$work/$name/"
+	"$here/pack.sh" "$work/$name" "$work/stamp/LICENSE" "$work/$name.tar.gz"
 done
+"$here/check-licence.sh" "$work"/*.tar.gz
 (cd "$work" && shasum -a 256 ./*.tar.gz | sed 's| \./| |' >SHA256SUMS)
 cat "$work/SHA256SUMS"
+if [ -n "$packdir" ]; then
+	cp "$work"/*.tar.gz "$work/SHA256SUMS" "$packdir/"
+	echo "release-bootstrap.sh: packed in $packdir, and not published"
+	exit 0
+fi
 # (--latest: the newest release is the one fetch-bootstrap.sh -newest
 # and -pin take, as the workflow's are.)
 gh release create "$tag" -R "$repo" --target "$commit" --latest \

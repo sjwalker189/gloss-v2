@@ -43,27 +43,19 @@ if grep -qaF "$root/" "$root/bin/gloss"; then
 fi
 
 # pack dir file writes $work/dir to $out/file: the same bytes for the
-# same files, whoever packs them, wherever and whenever.
-if tar --version 2>/dev/null | grep -q 'GNU tar'; then
-	owner="--owner=0 --group=0 --numeric-owner"
-else
-	owner="--uid 0 --gid 0 --numeric-owner"
-fi
+# same files, whoever packs them, wherever and whenever, with the time
+# of the commit (which git archive gave the first file it wrote).
 pack() {
-	# The modes of a umask of 022, whatever the umask is; the time of
-	# the commit (which git archive gave the first file it wrote).
-	chmod -R u+rwX,go+rX,go-w "$work/$1"
-	find "$work/$1" -type l -exec chmod -h 755 {} + 2>/dev/null || true
-	find "$work/$1" -exec touch -h -r "$work/stamp" {} +
-	(cd "$work" && find "$1" -print | LC_ALL=C sort >"$work/list")
-	# (No extended attributes: macOS adds its own, which GNU tar warns about.)
-	(cd "$work" && COPYFILE_DISABLE=1 tar --no-xattrs --format=ustar $owner --no-recursion -cf - -T "$work/list") | gzip -n >"$out/$2"
+	"$here/pack.sh" "$work/$1" "$work/stamp" "$out/$2"
 }
 
 # The distribution: what's committed, and the toolchain.
 d=$work/gloss
 mkdir -p "$d"
-(cd "$root" && git archive --format=tar HEAD) | tar -C "$d" -xf -
+# (Through a file: the shell would not see git archive fail in a pipe.)
+(cd "$root" && git archive --format=tar -o "$work/tree.tar" HEAD)
+tar -C "$d" -xf "$work/tree.tar"
+rm "$work/tree.tar"
 mkdir -p "$d/bin" "$d/pkg/tool/$host" "$d/pkg/include"
 cp "$root/bin/gloss" "$d/bin/"
 cp "$root/pkg/tool/$host/"* "$d/pkg/tool/$host/"
