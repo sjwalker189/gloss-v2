@@ -171,6 +171,59 @@ a path, a command or a flag that the tree does not have, when this
 page names a prelude type or a command that is not there, and when a
 Gloss example outside the reference is not today's syntax.
 
+## Operating system versions
+
+The promise names three platforms. This is what is known of the
+versions of each, as of 24 December 2026: what the programs record,
+what is tested, and what nobody has tried. No minimum version is
+promised yet; the oldest version below that is *tested* is the only one
+there is evidence for.
+
+**darwin/arm64**
+
+- Every program the linker writes records macOS 13.0 as its minimum
+  (`LC_BUILD_VERSION`, `minos 13.0`): the constant in
+  `compiler/lib/backend/link/ld/macho.gl`. macOS refuses to start it on
+  anything older.
+- Programs are dynamically linked against `/usr/lib/libSystem.B.dylib`
+  alone; a `gloss/ui/gui` program also against `libobjc`, AppKit,
+  CoreGraphics, CoreText, CoreFoundation and Metal.
+- Tested: macOS 15 (the `macos-15` runner, every push and every
+  release) and macOS 27.2 (`scripts/ci.sh` on a developer's Mac).
+- Not tested: macOS 13, 14 and 26. That a program starts on 13 or 14
+  rests on the recorded minimum and nothing else.
+
+**linux/amd64 and linux/arm64**
+
+- A program is a statically linked ELF executable with no interpreter
+  and no shared libraries, unless it imports `gloss/sys/ffi`, itself or
+  through a package that calls C (`gloss/ui/gui` does, for fonts and
+  Vulkan). It makes system calls itself and does not use
+  the system's C library, so it does not depend on glibc or its
+  version. A linux/arm64 hello world built on a Mac ran unchanged on
+  Debian 13 (glibc 2.41), Ubuntu 22.04 (glibc 2.35), Ubuntu 24.04
+  (glibc 2.39) and Alpine 3.25 (musl), in containers on one kernel
+  (7.0); that was done by hand once, on 24 December 2026, and no
+  check repeats it.
+- A program that imports `gloss/sys/ffi` is dynamically linked against
+  `libc.so.6` (interpreter `/lib64/ld-linux-x86-64.so.2` on amd64) and
+  needs glibc; docs/ui.md gives 2.34 as the oldest. It will not start
+  on a musl system. Neither statement is tested: such programs run
+  only on Debian stable's glibc in CI.
+- Tested: Debian stable (`debian:stable-slim`, today Debian 13 with
+  glibc 2.41) on GitHub's `ubuntu-24.04` runners, whose kernel the
+  container shares (amd64 on every push; arm64 when a release is
+  built).
+- Not tested: any other distribution or libc for the toolchain itself
+  and the test suite; any kernel older than the runners'. The tree
+  states no minimum kernel. One test skips itself on a kernel before
+  5.3 (`copy_file_range`), so older ones were had in mind, but none has
+  been run.
+
+The toolchain's own programs (`gloss`, `glossc`, `glossasm`,
+`glosslink`, `glosstool`) are ordinary programs in this sense: static
+on Linux, libSystem alone on macOS.
+
 ## Bootstrapping
 
 Each release builds with the release before it. A release may use

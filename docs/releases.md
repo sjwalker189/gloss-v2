@@ -153,6 +153,27 @@ machine. What it does not show:
 - anything of releases made before this: their programs hold the paths
   of the machines that built them.
 
+## Checks of what is fetched and shipped
+
+Each is a script that exits with a failure, for CI or a release to run:
+
+- `scripts/test-fetch-bootstrap.sh` (seconds, no network): how
+  `fetch-bootstrap.sh` holds a tarball and a cached toolchain to
+  `scripts/bootstrap.sums`, with releases made up for the test, and
+  that `bootstrap.sums` is whole.
+- `scripts/check-generated.sh` (seconds): generated files are what
+  their generators write, and no file says `DO NOT EDIT` without a
+  generator in the tree (docs/generated.md).
+- `scripts/check-licence.sh [tarball...]` (seconds): every source file
+  has a copyright notice or is of a kind that goes without, `NOTICE`
+  names every other copyright holder the sources name, and the
+  tarballs given hold `LICENSE`, `PATENTS` and `NOTICE`.
+- `scripts/check-repro.sh` (minutes; for a release): above.
+- `scripts/report-size.sh [-pin]` (half a minute; a report, with no
+  limits): the bytes of hello world and of the toolchain's programs,
+  and the CPU time and peak memory of building the compiler and hello
+  world, for the tree and, with `-pin`, the pinned release.
+
 ## Checks on every push
 
 `scripts/ci.sh` is the list of checks, and the only one.
