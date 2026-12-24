@@ -231,6 +231,7 @@
   "foreign"
   "extern"
   "export"
+  "opaque"
 ] @keyword
 
 (foreign_function name: (identifier) @function)
@@ -315,6 +316,8 @@
 
 (import_names
   (identifier) @function)
+
+(import_path) @namespace
 
 "is" @keyword.operator
 
