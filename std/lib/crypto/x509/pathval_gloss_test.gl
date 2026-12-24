@@ -1,0 +1,715 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package x509;
+
+// Path validation, case by case, in the manner of NIST's PKITS and of
+// x509-limbo but written here from RFC 5280 (section 6 and the
+// extensions of section 4.2.1) and RFC 6125/9525 for host names: no
+// vectors of theirs are copied. Every certificate is made by
+// internal/testcert as the test runs, from keys derived from names, so
+// each case says in a few lines what its chain is.
+//
+// Where this package is stricter than the RFC, or does not check
+// something the RFC asks for, a case pins what it does and says so:
+// search for "deviation".
+
+import std.internal.testcert;
+import std.test;
+import std.testing;
+import std.text;
+import std.time;
+
+// When the cases verify: a second into the templates' validity.
+const pvNow: i64 = testcert.NotBefore + 86400;
+
+fn made(t: testing.TB, tm: testcert.Template, issuer: testcert.Template) Certificate {
+	return test.ok(t, parse(testcert.create(tm, issuer).mutable()));
+}
+
+// check verifies leaf for name with roots and intermediates.
+fn check(leaf: Certificate, name: string, roots: List<Certificate>, intermediates: List<Certificate> = [], at: i64 = pvNow) Result<List<Certificate>, Error> {
+	return leaf.verify(VerifyOptions(dnsName: if name == "" { Option<string>.None } else { Some(name) }, intermediates: poolOf(intermediates), roots: Some(poolOf(roots)), currentTime: Some(time.fromUnix(at))));
+}
+
+// kind names an error's variant, for cases that don't care about its
+// fields.
+fn kind(r: Result<List<Certificate>, Error>) string {
+	return match r {
+		Ok(chain) => `ok(${len(chain)})`,
+		Err(Malformed(_)) => "Malformed",
+		Err(Pem(_)) => "Pem",
+		Err(Unsupported(_)) => "Unsupported",
+		Err(Expired(_, _, _)) => "Expired",
+		Err(UnknownAuthority(_, _, _)) => "UnknownAuthority",
+		Err(HostnameMismatch(_, _)) => "HostnameMismatch",
+		Err(NotAuthorizedToSign(_)) => "NotAuthorizedToSign",
+		Err(TooManyIntermediates(_)) => "TooManyIntermediates",
+		Err(IncompatibleUsage(_)) => "IncompatibleUsage",
+		Err(NameConstraint(_, _)) => "NameConstraint",
+		Err(UnhandledCriticalExtension(_, _)) => "UnhandledCriticalExtension",
+		Err(NoRoots(_)) => "NoRoots",
+	};
+}
+
+// A chain root -> inter -> leaf, each a template the case may change
+// before it is made.
+struct Chain {
+	root: testcert.Template,
+	inter: testcert.Template,
+	leaf: testcert.Template,
+}
+
+fn chain() Chain {
+	return Chain(testcert.authority("PV Root"), testcert.authority("PV Intermediate"), testcert.leaf("PV Leaf", "www.example.com"));
+}
+
+impl Chain {
+	// run makes the three certificates and verifies the leaf for name
+	// through the intermediate.
+	fn run(self, t: testing.TB, name: string = "www.example.com", at: i64 = pvNow) string {
+		val root = made(t, self.root, self.root);
+		val inter = made(t, self.inter, self.root);
+		val leaf = made(t, self.leaf, self.inter);
+		return kind(check(leaf, name, [root], [inter], at));
+	}
+
+	// direct is run without the intermediate: the root signs the leaf.
+	fn direct(self, t: testing.TB, name: string = "www.example.com", at: i64 = pvNow) string {
+		val root = made(t, self.root, self.root);
+		val leaf = made(t, self.leaf, self.root);
+		return kind(check(leaf, name, [root], [], at));
+	}
+}
+
+pub fn testPathBasics(t: *testing.T) {
+	val c = chain();
+	test.eq(t, c.run(t), "ok(3)");
+	test.eq(t, c.direct(t), "ok(2)");
+	val root = made(t, c.root, c.root);
+	val inter = made(t, c.inter, c.root);
+	val leaf = made(t, c.leaf, c.inter);
+	// The chain is the leaf first and the root last.
+	val got = test.ok(t, check(leaf, "www.example.com", [root], [inter]));
+	test.isTrue(t, got[0].equals(leaf) && got[1].equals(inter) && got[2].equals(root), "the chain's order");
+	// Without the intermediate, or with another root, there is no path.
+	test.eq(t, kind(check(leaf, "www.example.com", [root])), "UnknownAuthority");
+	test.eq(t, kind(check(leaf, "www.example.com", [made(t, testcert.authority("Other Root"), testcert.authority("Other Root"))], [inter])), "UnknownAuthority");
+	test.eq(t, kind(check(leaf, "www.example.com", [], [inter, root])), "UnknownAuthority");
+	// An intermediate is not a root because it is offered.
+	test.eq(t, kind(check(leaf, "www.example.com", [], [inter])), "UnknownAuthority");
+	// A root of the same name with another key signed nothing here; the
+	// right one beside it is found.
+	var impostor = testcert.authority("PV Root");
+	impostor.keyName = "impostor";
+	val fake = made(t, impostor, impostor);
+	test.eq(t, kind(check(leaf, "www.example.com", [fake], [inter])), "UnknownAuthority");
+	test.eq(t, kind(check(leaf, "www.example.com", [fake, root], [inter])), "ok(3)");
+	// The name is checked before anything else, and only the leaf's.
+	test.eq(t, kind(check(leaf, "other.example.com", [root], [inter])), "HostnameMismatch");
+	test.eq(t, kind(check(leaf, "", [root], [inter])), "ok(3)");
+}
+
+pub fn testPathSignatures(t: *testing.T) {
+	// A signature that doesn't verify, at each place in the chain.
+	var c = chain();
+	c.leaf.badSignature = true;
+	test.eq(t, c.run(t), "UnknownAuthority");
+	c = chain();
+	c.inter.badSignature = true;
+	test.eq(t, c.run(t), "UnknownAuthority");
+	// A certificate that claims another algorithm than the one that
+	// signed it (the issuer's key is Ed25519): the claim is what is
+	// checked, and the key can't have made such a signature.
+	for claimed in ["1.2.840.10045.4.3.2", "1.2.840.10045.4.3.3", "1.2.840.113549.1.1.4", "1.2.840.113549.1.1.5", "1.2.3.4.5"] {
+		c = chain();
+		c.leaf.signatureOid = claimed;
+		test.eq(t, c.run(t), "UnknownAuthority");
+		c = chain();
+		c.inter.signatureOid = claimed;
+		test.eq(t, c.run(t), "UnknownAuthority");
+	}
+	// The algorithm is in the certificate twice (RFC 5280, 4.1.1.2): a
+	// certificate whose two copies differ is not read.
+	c = chain();
+	val der = testcert.create(c.leaf, c.inter).mutable();
+	val ed = testcert.oid("1.3.101.112");
+	val last = test.some(t, text.lastIndexOf(string(der), string(ed)));
+	der[last + len(ed) - 1] ^= 1;
+	test.eqErr(t, parse(der), Error.Malformed("certificate"));
+	// A signed part changed after signing.
+	val der2 = testcert.create(c.leaf, c.inter).mutable();
+	val at = test.some(t, text.indexOf(string(der2), "www.example.com"));
+	der2[at] = 'x';
+	val forged = test.ok(t, parse(der2));
+	test.eq(t, forged.dnsNames, ["xww.example.com"]);
+	test.eq(t, kind(check(forged, "xww.example.com", [made(t, c.root, c.root)], [made(t, c.inter, c.root)])), "UnknownAuthority");
+}
+
+pub fn testPathValidity(t: *testing.T) {
+	val before = testcert.NotBefore;
+	val after = testcert.NotAfter;
+	// The period includes both of its ends (RFC 5280, 4.1.2.5).
+	val c = chain();
+	test.eq(t, c.run(t, "www.example.com", before), "ok(3)");
+	test.eq(t, c.run(t, "www.example.com", after), "ok(3)");
+	test.eq(t, c.run(t, "www.example.com", before - 1), "Expired");
+	test.eq(t, c.run(t, "www.example.com", after + 1), "Expired");
+	// Each certificate's own period counts: the leaf's, the
+	// intermediate's, and the root's.
+	for who in 3 {
+		for early in [true, false] {
+			var x = chain();
+			var tm = if who == 0 { &x.leaf } else if who == 1 { &x.inter } else { &x.root };
+			if early {
+				tm.notBefore = pvNow + 3600;
+			} else {
+				tm.notAfter = pvNow - 3600;
+			}
+			test.eq(t, x.run(t), "Expired");
+			// (And is all that is wrong: an hour either way it passes.)
+			test.eq(t, x.run(t, "www.example.com", if early { pvNow + 3600 } else { pvNow - 3600 }), "ok(3)");
+		}
+	}
+	// A period after 2049 is written as a GeneralizedTime, before as a
+	// UTCTime; both are read.
+	var far = chain();
+	far.leaf.notBefore = 2524608000; // 2050-01-01
+	test.eq(t, far.run(t, "www.example.com", 2524608000), "ok(3)");
+	test.eq(t, far.run(t, "www.example.com", 2524607999), "Expired");
+}
+
+pub fn testPathBasicConstraints(t: *testing.T) {
+	// An intermediate must say it is a CA's.
+	var c = chain();
+	c.inter.ca = false;
+	test.eq(t, c.run(t), "NotAuthorizedToSign");
+	c = chain();
+	c.inter.noBasicConstraints = true;
+	test.eq(t, c.run(t), "NotAuthorizedToSign");
+	c = chain();
+	c.inter.version1 = true;
+	test.eq(t, c.run(t), "NotAuthorizedToSign");
+	// A server's certificate signs nothing, whatever its key can do.
+	c = chain();
+	c.inter = testcert.leaf("PV Intermediate", "ca.example.com");
+	test.eq(t, c.run(t), "NotAuthorizedToSign");
+	// Its key usage, if it has one, must include keyCertSign.
+	c = chain();
+	c.inter.keyUsage = [testcert.DigitalSignature, testcert.CrlSign];
+	test.eq(t, c.run(t), "NotAuthorizedToSign");
+	c = chain();
+	c.inter.keyUsage = [];
+	test.eq(t, c.run(t), "NotAuthorizedToSign");
+	c = chain();
+	c.inter.hasKeyUsage = false;
+	test.eq(t, c.run(t), "ok(3)");
+	// A root is trusted as it is: version 1, or without the extensions.
+	c = chain();
+	c.root.version1 = true;
+	test.eq(t, c.run(t), "ok(3)");
+	c = chain();
+	c.root.noBasicConstraints = true;
+	c.root.hasKeyUsage = false;
+	test.eq(t, c.run(t), "ok(3)");
+}
+
+// deepChain returns a leaf under n intermediates under a root, the root
+// and the intermediates; set changes intermediate i's template (0 is
+// the one the root signs).
+fn deepChain(t: testing.TB, n: int, set: fn(i: int, tm: *testcert.Template) = (i, tm) => {}, setRoot: fn(tm: *testcert.Template) = tm => {}) (Certificate, Certificate, List<Certificate>) {
+	var rootT = testcert.authority("Deep Root");
+	setRoot(&rootT);
+	val root = made(t, rootT, rootT);
+	var issuer = rootT;
+	var inters: List<Certificate> = [];
+	for i in n {
+		var tm = testcert.authority(`Deep Intermediate ${i}`);
+		set(i, &tm);
+		inters.push(made(t, tm, issuer));
+		issuer = tm;
+	}
+	return (made(t, testcert.leaf("Deep Leaf", "www.example.com"), issuer), root, inters);
+}
+
+fn deep(t: testing.TB, n: int, set: fn(i: int, tm: *testcert.Template) = (i, tm) => {}, setRoot: fn(tm: *testcert.Template) = tm => {}) string {
+	val leaf, root, inters = deepChain(t, n, set, setRoot);
+	return kind(check(leaf, "www.example.com", [root], inters));
+}
+
+fn noChange(i: int, tm: *testcert.Template) {}
+
+pub fn testPathLength(t: *testing.T) {
+	// pathLenConstraint is how many intermediates may follow (RFC 5280,
+	// 4.2.1.9): 0 allows a leaf and no CA.
+	test.eq(t, deep(t, 0, noChange, tm => { tm.pathLen = 0; }), "ok(2)");
+	test.eq(t, deep(t, 1, noChange, tm => { tm.pathLen = 0; }), "TooManyIntermediates");
+	test.eq(t, deep(t, 1, noChange, tm => { tm.pathLen = 1; }), "ok(3)");
+	test.eq(t, deep(t, 2, noChange, tm => { tm.pathLen = 1; }), "TooManyIntermediates");
+	test.eq(t, deep(t, 1, (i, tm) => { tm.pathLen = 0; }), "ok(3)");
+	test.eq(t, deep(t, 2, (i, tm) => { if i == 0 { tm.pathLen = 0; } }), "TooManyIntermediates");
+	test.eq(t, deep(t, 2, (i, tm) => { if i == 1 { tm.pathLen = 0; } }), "ok(4)");
+	test.eq(t, deep(t, 3, (i, tm) => { if i == 0 { tm.pathLen = 2; } }), "ok(5)");
+	test.eq(t, deep(t, 3, (i, tm) => { if i == 0 { tm.pathLen = 1; } }), "TooManyIntermediates");
+	// The tightest of several counts.
+	test.eq(t, deep(t, 3, (i, tm) => { tm.pathLen = if i == 1 { 0 } else { 5 }; }), "TooManyIntermediates");
+	test.eq(t, deep(t, 3, (i, tm) => { tm.pathLen = 2 - i; }), "ok(5)");
+	// Chains are built to ten certificates and no longer.
+	test.eq(t, deep(t, 8), "ok(10)");
+	test.eq(t, deep(t, 9), "UnknownAuthority");
+}
+
+pub fn testPathUsages(t: *testing.T) {
+	// The usage asked for (a server's, unless said) must be allowed by
+	// every certificate that restricts usages; one with no extended key
+	// usage allows all.
+	var c = chain();
+	c.leaf.extKeyUsage = [testcert.ClientAuth];
+	test.eq(t, c.run(t), "IncompatibleUsage");
+	c = chain();
+	c.leaf.extKeyUsage = [];
+	test.eq(t, c.run(t), "ok(3)");
+	c = chain();
+	c.leaf.extKeyUsage = [testcert.ClientAuth, testcert.ServerAuth];
+	test.eq(t, c.run(t), "ok(3)");
+	c = chain();
+	c.leaf.extKeyUsage = [testcert.AnyUsage];
+	test.eq(t, c.run(t), "ok(3)");
+	c = chain();
+	c.leaf.extKeyUsage = ["1.3.6.1.5.5.7.3.4"]; // emailProtection
+	test.eq(t, c.run(t), "IncompatibleUsage");
+	// An intermediate's usages bound what is under it.
+	c = chain();
+	c.inter.extKeyUsage = [testcert.ClientAuth];
+	test.eq(t, c.run(t), "IncompatibleUsage");
+	c = chain();
+	c.inter.extKeyUsage = [testcert.ServerAuth];
+	test.eq(t, c.run(t), "ok(3)");
+	c = chain();
+	c.inter.extKeyUsage = [testcert.AnyUsage];
+	test.eq(t, c.run(t), "ok(3)");
+	// The same usage all the way: a leaf for both under a CA for
+	// clients serves clients only.
+	c = chain();
+	c.inter.extKeyUsage = [testcert.ClientAuth];
+	c.leaf.extKeyUsage = [testcert.ClientAuth, testcert.ServerAuth];
+	test.eq(t, c.run(t), "IncompatibleUsage");
+	val root = made(t, c.root, c.root);
+	val inter = made(t, c.inter, c.root);
+	val leaf = made(t, c.leaf, c.inter);
+	var o = VerifyOptions(intermediates: poolOf([inter]), roots: Some(poolOf([root])), currentTime: Some(time.fromUnix(pvNow)), keyUsages: [ClientAuth]);
+	test.isTrue(t, leaf.verify(o).isOk(), "client authentication");
+	o.keyUsages = [ServerAuth, ClientAuth];
+	test.isTrue(t, leaf.verify(o).isOk(), "either");
+	o.keyUsages = [ServerAuth];
+	test.isTrue(t, leaf.verify(o).isErr(), "server authentication");
+	o.keyUsages = [Any];
+	test.isTrue(t, leaf.verify(o).isOk(), "any");
+}
+
+struct NcCase {
+	what: string,
+	// On the intermediate.
+	permitted: List<string>,
+	excluded: List<string>,
+	// The leaf's names.
+	names: List<string>,
+	want: string,
+}
+
+pub fn testPathNameConstraints(t: *testing.T) {
+	val none: List<string> = [];
+	val nc = "NameConstraint";
+	val cases = [
+		// DNS names (RFC 5280, 4.2.1.10): a constraint is satisfied by
+		// the name itself and by names made by adding labels on the left.
+		NcCase("the domain itself", ["example.com"], none, ["example.com"], "ok(3)"),
+		NcCase("a subdomain", ["example.com"], none, ["www.example.com"], "ok(3)"),
+		NcCase("a deeper subdomain", ["example.com"], none, ["a.b.c.example.com"], "ok(3)"),
+		NcCase("another domain", ["example.com"], none, ["example.org"], nc),
+		NcCase("a name ending in the constraint's letters", ["example.com"], none, ["notexample.com"], nc),
+		NcCase("the constraint as a label to the left", ["example.com"], none, ["example.com.evil.org"], nc),
+		NcCase("the parent domain", ["www.example.com"], none, ["example.com"], nc),
+		NcCase("one name in, one out", ["example.com"], none, ["www.example.com", "www.example.org"], nc),
+		NcCase("several permitted, one matches", ["example.org", "example.com"], none, ["www.example.com"], "ok(3)"),
+		NcCase("case differs", ["EXAMPLE.com"], none, ["www.Example.COM"], "ok(3)"),
+		NcCase("a trailing dot on the name", ["example.com"], none, ["www.example.com."], "ok(3)"),
+		NcCase("the empty constraint permits all", [""], none, ["anything.test"], "ok(3)"),
+		// A leading dot means subdomains only.
+		NcCase("leading dot, a subdomain", [".example.com"], none, ["www.example.com"], "ok(3)"),
+		NcCase("leading dot, the domain itself", [".example.com"], none, ["example.com"], nc),
+		NcCase("leading dot, look-alike", [".example.com"], none, ["wwwexample.com"], nc),
+		// Excluded.
+		NcCase("excluded itself", none, ["bad.example.com"], ["bad.example.com"], nc),
+		NcCase("under the excluded", none, ["bad.example.com"], ["x.bad.example.com"], nc),
+		NcCase("beside the excluded", none, ["bad.example.com"], ["good.example.com"], "ok(3)"),
+		NcCase("above the excluded", none, ["bad.example.com"], ["example.com"], "ok(3)"),
+		NcCase("excluded wins over permitted", ["example.com"], ["bad.example.com"], ["bad.example.com"], nc),
+		NcCase("permitted and not excluded", ["example.com"], ["bad.example.com"], ["ok.example.com"], "ok(3)"),
+		NcCase("excluded in another case", none, ["BAD.example.com"], ["bad.EXAMPLE.com"], nc),
+		NcCase("everything excluded", none, [""], ["www.example.com"], nc),
+		// Wildcards: a wildcard name stands for names that may be
+		// excluded, so it is.
+		NcCase("wildcard within the permitted", ["example.com"], none, ["*.example.com"], "ok(3)"),
+		NcCase("wildcard above the permitted", ["www.example.com"], none, ["*.example.com"], nc),
+		NcCase("wildcard that covers an excluded name", none, ["bad.example.com"], ["*.example.com"], nc),
+		NcCase("wildcard under the excluded", none, ["example.com"], ["*.example.com"], nc),
+		NcCase("wildcard beside the excluded", none, ["bad.example.com"], ["*.example.org"], "ok(3)"),
+		// IP addresses, by range.
+		NcCase("address in the range", ["10.0.0.0/8"], none, ["10.1.2.3"], "ok(3)"),
+		NcCase("address outside the range", ["10.0.0.0/8"], none, ["11.0.0.1"], nc),
+		NcCase("the range's first and last", ["192.0.2.0/24"], none, ["192.0.2.0", "192.0.2.255"], "ok(3)"),
+		NcCase("one past the range", ["192.0.2.0/24"], none, ["192.0.3.0"], nc),
+		NcCase("a single address", ["192.0.2.7/32"], none, ["192.0.2.7"], "ok(3)"),
+		NcCase("beside a single address", ["192.0.2.7/32"], none, ["192.0.2.6"], nc),
+		NcCase("address excluded", none, ["10.1.0.0/16"], ["10.1.2.3"], nc),
+		NcCase("address beside the excluded", none, ["10.1.0.0/16"], ["10.2.2.3"], "ok(3)"),
+		NcCase("excluded within permitted", ["10.0.0.0/8"], ["10.1.0.0/16"], ["10.1.2.3"], nc),
+		NcCase("IPv6 in the range", ["2001:db8::/32"], none, ["2001:db8::1"], "ok(3)"),
+		NcCase("IPv6 outside the range", ["2001:db8::/32"], none, ["2001:db9::1"], nc),
+		NcCase("IPv4 against an IPv6 range", ["2001:db8::/32"], none, ["192.0.2.1"], nc),
+		NcCase("all IPv4 excluded", none, ["0.0.0.0/0"], ["192.0.2.1"], nc),
+		// A form that isn't constrained is free (4.2.1.10: "If no name of
+		// the type is in the certificate, the certificate is acceptable"
+		// and the converse for types without constraints).
+		NcCase("DNS constrained, an address", ["example.com"], none, ["192.0.2.1"], "ok(3)"),
+		NcCase("addresses constrained, a DNS name", ["10.0.0.0/8"], none, ["www.example.com"], "ok(3)"),
+		NcCase("both constrained, both within", ["example.com", "10.0.0.0/8"], none, ["www.example.com", "10.0.0.1"], "ok(3)"),
+		NcCase("both constrained, the address out", ["example.com", "10.0.0.0/8"], none, ["www.example.com", "192.0.2.1"], nc),
+	];
+	for cs in cases {
+		t.run(cs.what, t => {
+			var c = chain();
+			for p in cs.permitted {
+				if text.contains(p, "/") {
+					c.inter.permittedIps.push(p);
+				} else {
+					c.inter.permittedDns.push(p);
+				}
+			}
+			for p in cs.excluded {
+				if text.contains(p, "/") {
+					c.inter.excludedIps.push(p);
+				} else {
+					c.inter.excludedDns.push(p);
+				}
+			}
+			c.leaf = testcert.leaf("PV Leaf", ...cs.names);
+			test.eq(t, c.run(t, ""), cs.want);
+		});
+	}
+
+	// Constraints at two levels both hold: the root's and the
+	// intermediate's.
+	var c = chain();
+	c.root.permittedDns = ["example.com"];
+	c.inter.permittedDns = ["sub.example.com"];
+	c.leaf = testcert.leaf("PV Leaf", "a.sub.example.com");
+	test.eq(t, c.run(t, ""), "ok(3)");
+	c.leaf = testcert.leaf("PV Leaf", "www.example.com");
+	test.eq(t, c.run(t, ""), nc);
+	c.inter.permittedDns = ["example.org"];
+	c.leaf = testcert.leaf("PV Leaf", "www.example.org");
+	test.eq(t, c.run(t, ""), nc);
+	// They hold for the names of the CAs under them too, not only the
+	// leaf's (RFC 5280, 6.1.4 (b) and (c) apply to every certificate
+	// in the path).
+	c = chain();
+	c.root.permittedDns = ["example.com"];
+	c.inter.dns = ["ca.example.org"];
+	test.eq(t, c.run(t, ""), nc);
+	c.inter.dns = ["ca.example.com"];
+	test.eq(t, c.run(t, ""), "ok(3)");
+	c = chain();
+	c.root.excludedIps = ["10.0.0.0/8"];
+	c.inter.ips = ["10.0.0.1"];
+	test.eq(t, c.run(t, ""), nc);
+	// A root's constraints hold for a leaf it signs itself.
+	c = chain();
+	c.root.excludedDns = ["example.com"];
+	test.eq(t, c.direct(t, ""), nc);
+
+	// Email constraints are read but not matched (deviation: stricter
+	// than RFC 5280): under a CA that constrains email addresses at all,
+	// a certificate with one is refused, and one without is not.
+	c = chain();
+	c.inter.permittedEmails = ["example.com"];
+	test.eq(t, c.run(t), "ok(3)");
+	c.leaf.emails = ["someone@example.com"];
+	test.eq(t, c.run(t), nc);
+	c = chain();
+	c.inter.excludedEmails = ["example.org"];
+	c.leaf.emails = ["someone@example.com"];
+	test.eq(t, c.run(t), nc);
+	c = chain();
+	c.leaf.emails = ["someone@example.com"];
+	test.eq(t, c.run(t), "ok(3)");
+
+	// The subject's common name is not a DNS name: constraints don't
+	// read it, and neither does anything that matches a host.
+	c = chain();
+	c.inter.permittedDns = ["example.com"];
+	c.leaf = testcert.leaf("evil.example.org");
+	test.eq(t, c.run(t, ""), "ok(3)");
+	test.eq(t, c.run(t, "evil.example.org"), "HostnameMismatch");
+}
+
+pub fn testPathSelfSignedAndCrossSigned(t: *testing.T) {
+	// A self-signed leaf is trusted only as a root, and still for its
+	// names and period only.
+	val selfT = testcert.leaf("Self", "self.example.com");
+	val selfCert = made(t, selfT, selfT);
+	test.eq(t, kind(check(selfCert, "self.example.com", [])), "UnknownAuthority");
+	test.eq(t, kind(check(selfCert, "self.example.com", [], [selfCert])), "UnknownAuthority");
+	test.eq(t, kind(check(selfCert, "self.example.com", [selfCert])), "ok(1)");
+	test.eq(t, kind(check(selfCert, "other.example.com", [selfCert])), "HostnameMismatch");
+	test.eq(t, kind(check(selfCert, "self.example.com", [selfCert], [], testcert.NotAfter + 1)), "Expired");
+
+	// One CA key certified by two roots: either root will do, and a
+	// third won't.
+	val a = testcert.authority("Root A");
+	val b = testcert.authority("Root B");
+	val other = testcert.authority("Root C");
+	val shared = testcert.authority("Shared CA");
+	val rootA = made(t, a, a);
+	val rootB = made(t, b, b);
+	val rootC = made(t, other, other);
+	val byA = made(t, shared, a);
+	val byB = made(t, shared, b);
+	val leaf = made(t, testcert.leaf("Cross Leaf", "www.example.com"), shared);
+	for inters in [[byA, byB], [byB, byA]] {
+		test.eq(t, kind(check(leaf, "www.example.com", [rootA], inters)), "ok(3)");
+		test.eq(t, kind(check(leaf, "www.example.com", [rootB], inters)), "ok(3)");
+		test.eq(t, kind(check(leaf, "www.example.com", [rootC], inters)), "UnknownAuthority");
+	}
+	test.eq(t, kind(check(leaf, "www.example.com", [rootB], [byA])), "UnknownAuthority");
+	// The path that fails doesn't hide the one that works: by A the CA
+	// has expired, by B it has not.
+	var old = shared;
+	old.notAfter = pvNow - 1;
+	val expiredByA = made(t, old, a);
+	test.eq(t, kind(check(leaf, "www.example.com", [rootA, rootB], [expiredByA, byB])), "ok(3)");
+	test.eq(t, kind(check(leaf, "www.example.com", [rootA], [expiredByA])), "Expired");
+
+	// A new root cross-signed by an old one: trusted through the old
+	// root's store, and directly by the new.
+	val newRoot = testcert.authority("New Root");
+	val newSelf = made(t, newRoot, newRoot);
+	val newByA = made(t, newRoot, a);
+	val under = made(t, testcert.leaf("Under New", "www.example.com"), newRoot);
+	test.eq(t, kind(check(under, "www.example.com", [rootA], [newByA])), "ok(3)");
+	test.eq(t, kind(check(under, "www.example.com", [newSelf], [newByA])), "ok(2)");
+	test.eq(t, kind(check(under, "www.example.com", [rootA], [newSelf])), "UnknownAuthority");
+}
+
+pub fn testPathLoops(t: *testing.T) {
+	// Two CAs that certify each other, and no root: the search ends.
+	val a = testcert.authority("Loop A");
+	val b = testcert.authority("Loop B");
+	val aByB = made(t, a, b);
+	val bByA = made(t, b, a);
+	val leaf = made(t, testcert.leaf("Loop Leaf", "www.example.com"), a);
+	test.eq(t, kind(check(leaf, "www.example.com", [], [aByB, bByA])), "UnknownAuthority");
+	val r = testcert.authority("Loop Root");
+	val root = made(t, r, r);
+	test.eq(t, kind(check(leaf, "www.example.com", [root], [aByB, bByA, made(t, a, a)])), "UnknownAuthority");
+	// With a way out of the loop, it is found.
+	test.eq(t, kind(check(leaf, "www.example.com", [root], [aByB, bByA, made(t, b, r)])), "ok(4)");
+	// (Through the loop first or not: the chain found may hold A twice,
+	// certified by B and by the root.)
+	val out = kind(check(leaf, "www.example.com", [root], [aByB, bByA, made(t, a, r)]));
+	test.isTrue(t, out == "ok(3)" || out == "ok(5)", out);
+	test.eq(t, kind(check(leaf, "www.example.com", [root], [made(t, a, r), aByB, bByA])), "ok(3)");
+
+	// Many CAs, each certified by every other, several times over with
+	// different serial numbers: thousands of paths, none to a root. The
+	// search gives up after a bounded number of signature checks.
+	var cas: List<testcert.Template> = [];
+	for i in 6 {
+		cas.push(testcert.authority(`Mesh ${i}`));
+	}
+	var mesh: List<Certificate> = [];
+	for i, x in cas {
+		for j, y in cas {
+			if i != j {
+				for serial in 3 {
+					var tm = x;
+					tm.serial = 100 + serial;
+					mesh.push(made(t, tm, y));
+				}
+			}
+		}
+	}
+	val meshLeaf = made(t, testcert.leaf("Mesh Leaf", "www.example.com"), cas[0]);
+	val start = time.now();
+	match check(meshLeaf, "www.example.com", [root], mesh) {
+		Err(UnknownAuthority(_, _, reason)) => test.eq(t, reason, "too many signatures to check"),
+		other => t.error(`the mesh: ${kind(other)}`),
+	}
+	test.isTrue(t, time.since(start) < 20 * time.Second, "the search is not bounded");
+	// And with a root for one of them it may or may not be found within
+	// the bound, but ends either way.
+	_ = check(meshLeaf, "www.example.com", [root], append(mesh, made(t, cas[5], r)));
+}
+
+pub fn testPathExtensions(t: *testing.T) {
+	val unknown = testcert.Extension("1.2.3.4.5.6", true, [0x05, 0x00]);
+	// A critical extension that isn't known refuses the certificate it
+	// is in, wherever in the chain (RFC 5280, 4.2).
+	var c = chain();
+	c.leaf.extensions = [unknown];
+	test.eq(t, c.run(t), "UnhandledCriticalExtension");
+	c = chain();
+	c.inter.extensions = [unknown];
+	test.eq(t, c.run(t), "UnhandledCriticalExtension");
+	c = chain();
+	c.root.extensions = [unknown];
+	test.eq(t, c.run(t), "UnhandledCriticalExtension");
+	// Not critical, it is ignored.
+	c = chain();
+	c.leaf.extensions = [testcert.Extension("1.2.3.4.5.6", false, [0x05, 0x00])];
+	c.inter.extensions = [testcert.Extension("1.2.3.4.5.6", false, [0xff, 0xff, 0xff])];
+	test.eq(t, c.run(t), "ok(3)");
+	// Certificate policies are not processed, critical or not
+	// (deviation: RFC 5280 6.1 has policy processing; no web client
+	// does it).
+	c = chain();
+	c.leaf.extensions = [testcert.Extension("2.5.29.32", true, testcert.seq(testcert.seq(testcert.oid("2.23.140.1.2.1"))))];
+	test.eq(t, c.run(t), "ok(3)");
+
+	// An extension may appear once (RFC 5280, 4.2): a certificate with
+	// two of a kind is not read, whether or not the two agree.
+	val dup = [
+		testcert.Extension("2.5.29.17", false, testcert.seq(testcert.enc(0x82, List<u8>("evil.example.org")))),
+		testcert.Extension("2.5.29.19", true, testcert.seq([0x01, 0x01, 0xff])),
+		testcert.Extension("2.5.29.15", true, [0x03, 0x02, 0x02, 0x04]),
+		testcert.Extension("2.5.29.37", false, testcert.seq(testcert.oid(testcert.AnyUsage))),
+		testcert.Extension("2.5.29.30", true, testcert.seq(testcert.enc(0xa0, testcert.seq(testcert.enc(0x82, List<u8>("")))))),
+		testcert.Extension("2.5.29.14", false, testcert.enc(0x04, [1, 2, 3])),
+	];
+	for e in dup {
+		var tm = testcert.authority("Dup");
+		tm.dns = ["www.example.com"];
+		tm.extKeyUsage = [testcert.ServerAuth];
+		tm.permittedDns = ["example.com"];
+		tm.extensions = [e];
+		test.eqErr(t, parse(testcert.create(tm, tm).mutable()), Error.Malformed("certificate"));
+	}
+	var twice = testcert.leaf("Twice", "www.example.com");
+	twice.extensions = [testcert.Extension("1.2.3.4", false, [0x05, 0x00]), testcert.Extension("1.2.3.4", false, [0x05, 0x00])];
+	test.eqErr(t, parse(testcert.create(twice, twice).mutable()), Error.Malformed("certificate"));
+
+	// Extensions that don't parse.
+	val bad = [
+		testcert.Extension("2.5.29.17", false, [0x30, 0x05, 0x82, 0x09, 'a']), // a name longer than the extension
+		testcert.Extension("2.5.29.17", false, testcert.seq(testcert.enc(0x82, [0xc3, 0xa9]))), // not IA5
+		testcert.Extension("2.5.29.17", false, testcert.seq(testcert.enc(0x87, [1, 2, 3]))), // an address of 3 bytes
+		testcert.Extension("2.5.29.19", true, testcert.seq([0x02, 0x01, 0xff])), // a negative path length
+		testcert.Extension("2.5.29.19", true, [0x30, 0x03, 0x01, 0x01]), // truncated
+		testcert.Extension("2.5.29.37", false, [0x30, 0x00]), // no usages
+		testcert.Extension("2.5.29.30", true, testcert.seq(testcert.enc(0xa0, testcert.seq(testcert.enc(0x87, [10, 0, 0, 0, 255]))))), // a range of 5 bytes
+	];
+	for e in bad {
+		var tm = testcert.Template(name: "Bad", serial: 3, notBefore: testcert.NotBefore, notAfter: testcert.NotAfter, noBasicConstraints: true, pathLen: -1, extensions: [e]);
+		test.eqErr(t, parse(testcert.create(tm, tm).mutable()), Error.Malformed("certificate"));
+	}
+}
+
+struct HostCase {
+	// The certificate's names (addresses become IP names).
+	names: List<string>,
+	host: string,
+	ok: bool,
+}
+
+pub fn testHostnames(t: *testing.T) {
+	val cases = [
+		// Whole names, in any case, with or without the root's dot.
+		HostCase(["example.com"], "example.com", true),
+		HostCase(["example.com"], "EXAMPLE.Com", true),
+		HostCase(["Example.COM"], "example.com", true),
+		HostCase(["example.com"], "example.com.", true),
+		HostCase(["example.com."], "example.com", true),
+		HostCase(["example.com"], "www.example.com", false),
+		HostCase(["www.example.com"], "example.com", false),
+		HostCase(["example.com"], "example.co", false),
+		HostCase(["example.com"], "xexample.com", false),
+		HostCase(["example.com"], "", false),
+		HostCase(["example.com"], ".", false),
+		HostCase(["example.com"], " example.com", false),
+		HostCase(["example.com"], "example.com ", false),
+		HostCase(["a.example.com", "b.example.com"], "b.example.com", true),
+		HostCase(["a.example.com", "b.example.com"], "c.example.com", false),
+		// A wildcard is the whole first label and stands for one label
+		// (RFC 9525, 6.3).
+		HostCase(["*.example.com"], "www.example.com", true),
+		HostCase(["*.example.com"], "WWW.EXAMPLE.COM", true),
+		HostCase(["*.EXAMPLE.com"], "www.example.com", true),
+		HostCase(["*.example.com"], "example.com", false),
+		HostCase(["*.example.com"], "a.b.example.com", false),
+		HostCase(["*.example.com"], ".example.com", false),
+		HostCase(["*.example.com"], "www.example.org", false),
+		HostCase(["*.example.com"], "www.example.com.evil.org", false),
+		HostCase(["*.example.com"], "wwwexample.com", false),
+		// Not a wildcard: part of a label, not the first label, two.
+		HostCase(["w*.example.com"], "www.example.com", false),
+		HostCase(["*w.example.com"], "www.example.com", false),
+		HostCase(["w*w.example.com"], "www.example.com", false),
+		HostCase(["www.*.com"], "www.example.com", false),
+		HostCase(["*.*.com"], "www.example.com", false),
+		HostCase(["www.example.*"], "www.example.com", false),
+		HostCase(["*"], "localhost", false),
+		HostCase(["*."], "localhost", false),
+		HostCase(["**.example.com"], "www.example.com", false),
+		// Internationalized names are matched as A-labels; a U-label is
+		// not converted (the caller connects to the A-label name).
+		HostCase(["xn--bcher-kva.example"], "xn--bcher-kva.example", true),
+		HostCase(["xn--bcher-kva.example"], "XN--BCHER-KVA.example", true),
+		HostCase(["xn--bcher-kva.example"], "b\u00fccher.example", false),
+		HostCase(["*.example"], "xn--bcher-kva.example", true),
+		HostCase(["xn--*.example"], "xn--bcher-kva.example", false),
+		// IP addresses match IP names only, as addresses.
+		HostCase(["192.0.2.1"], "192.0.2.1", true),
+		HostCase(["192.0.2.1"], "192.0.2.2", false),
+		HostCase(["192.0.2.1"], "192.0.2.1.", false),
+		HostCase(["2001:db8::1"], "2001:db8::1", true),
+		HostCase(["2001:db8::1"], "[2001:db8::1]", true),
+		HostCase(["2001:db8::1"], "2001:DB8:0:0:0:0:0:1", true),
+		HostCase(["2001:db8::1"], "2001:db8::2", false),
+		HostCase(["example.com"], "192.0.2.1", false),
+		HostCase(["192.0.2.1"], "example.com", false),
+		// Other spellings of an address are neither it nor a name.
+		HostCase(["192.0.2.1"], "192.0.2.01", false),
+		HostCase(["192.0.2.1"], "0xc0.0.2.1", false),
+		HostCase(["192.0.2.1"], "3221225985", false),
+		HostCase(["192.0.2.1"], "192.0.513", false),
+		HostCase(["*.0.2.1"], "192.0.2.1", false),
+		// A NUL doesn't end a name.
+		HostCase(["www.example.com"], "www.example.com\x00.evil.org", false),
+		HostCase(["www.example.com\x00.evil.org"], "www.example.com", false),
+		HostCase(["www.example.com\x00.evil.org"], "evil.org", false),
+	];
+	for cs in cases {
+		val tm = testcert.leaf("Host", ...cs.names);
+		val c = made(t, tm, tm);
+		val got = c.verifyHostname(cs.host);
+		test.isTrue(t, got.isOk() == cs.ok, `names ${cs.names}, host ${text.quote(cs.host)}: ${got}`);
+	}
+
+	// A DNS name that reads as an address is not an address.
+	var asDns = testcert.leaf("Host");
+	asDns.dns = ["192.0.2.1"];
+	test.isTrue(t, made(t, asDns, asDns).verifyHostname("192.0.2.1").isErr(), "an address as a DNS name");
+	// The common name is never matched (RFC 9525, 6.3 and RFC 6125
+	// before it), alone or beside other names; nor are email addresses
+	// and URIs.
+	val cnOnly = testcert.leaf("cn.example.com");
+	test.isTrue(t, made(t, cnOnly, cnOnly).verifyHostname("cn.example.com").isErr(), "the common name alone");
+	val cnAndSan = testcert.leaf("cn.example.com", "san.example.com");
+	test.isTrue(t, made(t, cnAndSan, cnAndSan).verifyHostname("cn.example.com").isErr(), "the common name beside a DNS name");
+	var others = testcert.leaf("Host");
+	others.emails = ["www.example.com", "user@www.example.com"];
+	others.uris = ["https://www.example.com/", "www.example.com"];
+	test.isTrue(t, made(t, others, others).verifyHostname("www.example.com").isErr(), "an email address or URI");
+}
