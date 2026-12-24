@@ -1,0 +1,118 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package lsp;
+
+import std.fs;
+import std.internal.strings;
+import std.json;
+import std.testing;
+
+const ShapesSrc = "// Package shapes has a square.\npackage shapes;\n\npub const Sides = 4;\n\npub struct Square {\n\tpub side: int,\n}\n\nimpl Square {\n\tpub fn area(self) int { return self.side * self.side; }\n}\n\npub fn unit() Square { return Square(side: 1); }\n";
+
+const ShapesApp = "import std.fmt;\n\nimport geo.shapes;\n\nfn main() {\n\tval s = shapes.unit();\n\tval t = shapes.Square(side: 2);\n\tfmt.println(s.area(), s.side, shapes.Sides, t.area(), shapes.unit().side);\n}\n";
+
+// geoProject makes the project acme/geo: lib/shapes, and bin/app, which
+// imports it by its dotted path.
+fn geoProject(t: *testing.T) (string, string) {
+	val dir = fs.clean(module(t, "acme/geo"));
+	for d in ["lib/shapes", "bin/app"] {
+		if val Err(e) = fs.mkdir(fs.join(dir, d)) {
+			t.fatal(`${e}`);
+		}
+	}
+	val lib = fs.join(dir, "lib/shapes/shapes.gl");
+	val app = fs.join(dir, "bin/app/main.gl");
+	writeFile(t, lib, ShapesSrc);
+	writeFile(t, app, ShapesApp);
+	return (lib, app);
+}
+
+// editsIn counts a rename's edits of the file path.
+fn editsIn(res: json.Value, path: string) int {
+	return len(elems(res.field("changes").map(ch => ch.field(pathToURI(path)) ?? jnull()).unwrap(jnull())));
+}
+
+// testImportsPackageDotted checks that a package that imports another
+// by a dotted path is known to import it: references and renames find
+// the importers by it.
+pub fn testImportsPackageDotted(t: *testing.T) {
+	needsToolchain(t);
+	val lib, app = geoProject(t);
+	val libDir = fs.dir(lib);
+	if !importsPackage(fs.dir(app), libDir, packagePath(libDir)) {
+		t.error("importsPackage: bin/app, which has import geo.shapes;, is not seen to import lib/shapes");
+	}
+	if importsPackage(libDir, fs.dir(app), packagePath(fs.dir(app))) {
+		t.error("importsPackage: lib/shapes is seen to import bin/app");
+	}
+	// A standard package, by std.fmt.
+	val fmtDir = fs.join(goroot(), "std/lib/fmt");
+	if !importsPackage(fs.dir(app), fmtDir, "gloss/std/fmt") {
+		t.error("importsPackage: bin/app, which has import std.fmt;, is not seen to import gloss/std/fmt");
+	}
+	if importsPackage(fs.dir(app), fs.join(goroot(), "std/lib/fs"), "gloss/std/fs") {
+		t.error("importsPackage: bin/app is seen to import gloss/std/fs");
+	}
+}
+
+// testReferencesAcrossDottedImports checks that the references of a pub
+// function, constant, field and method include their uses in a package
+// that imports theirs by a dotted path.
+pub fn testReferencesAcrossDottedImports(t: *testing.T) {
+	needsToolchain(t);
+	val lib, app = geoProject(t);
+	val c = startLSP(t);
+	c.open(lib, ShapesSrc);
+	for tc in List<(string, string, int)>([
+		// The declaration, the name, its uses in main.gl.
+		("pub fn unit", "unit", 2),
+		("pub const Sides", "Sides", 1),
+		("\tpub side", "side", 3), // s.side, Square(side: 2), unit().side
+		("\tpub fn area", "area", 2),
+	]) {
+		val line, col = lineOf(ShapesSrc, tc.0);
+		val res = c.call("textDocument/references", obj({"textDocument": docOf(lib), "position": pos(line, col - 1), "context": obj({"includeDeclaration": jbool(true)})}));
+		val inApp = len(elems(res).filter(r => getStr(r, "uri") == pathToURI(app)).collect());
+		if inApp != tc.2 {
+			t.error(`references of ${tc.1} in main.gl = ${inApp}, want ${tc.2}: ${str(res)}`);
+		}
+	}
+}
+
+// testRenameAcrossDottedImports checks that a rename renames the uses
+// in a package importing by a dotted path, and at the declaration a
+// method's name in an impl block (from a use of it) and a field's name
+// where a value is made: T(name: v).
+pub fn testRenameAcrossDottedImports(t: *testing.T) {
+	needsToolchain(t);
+	val lib, app = geoProject(t);
+	val c = startLSP(t);
+	c.open(lib, ShapesSrc);
+	for tc in List<(string, string, int, int)>([
+		// Where, the new name, the edits of shapes.gl and of main.gl.
+		("\tpub fn area", "surface", 1, 2),
+		("return self.side", "edge", 4, 3),
+		("pub fn unit", "one", 1, 2),
+		("pub const Sides", "Edges", 1, 1),
+	]) {
+		val line, col = lineOf(ShapesSrc, tc.0);
+		val res = c.call("textDocument/rename", obj({"textDocument": docOf(lib), "position": pos(line, col - 1), "newName": jstr(tc.1)}));
+		if editsIn(res, lib) != tc.2 || editsIn(res, app) != tc.3 {
+			t.error(`rename at ${strings.trimSpace(tc.0)}: ${editsIn(res, lib)} edits in shapes.gl and ${editsIn(res, app)} in main.gl, want ${tc.2} and ${tc.3}: ${str(res)}`);
+		}
+	}
+	// From a use of the method in its own package, the declaration in
+	// the impl block is renamed too.
+	val src = "struct P {\n\tn: int,\n}\n\nimpl P {\n\tfn twice(self) int { return 2 * self.n; }\n}\n\nfn main() {\n\t_ = P(n: 1).twice();\n}\n";
+	val dir = module(t, "acme/m");
+	val path = fs.join(dir, "main.gl");
+	writeFile(t, path, src);
+	c.open(path, src);
+	val line, col = lineOf(src, ").twice");
+	val res = c.call("textDocument/rename", obj({"textDocument": docOf(path), "position": pos(line, col - 1), "newName": jstr("double")}));
+	if editsIn(res, path) != 2 {
+		t.error(`rename of a method at its use: ${editsIn(res, path)} edits, want 2 (the use and the declaration in impl P): ${str(res)}`);
+	}
+}
