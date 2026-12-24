@@ -149,6 +149,8 @@ take seconds, need nothing of the network, and leave the tree as it
 found it; a longer variant belongs behind a flag or a variable of its
 own. Neither workflow nor `ci.sh` needs editing. The ones there now:
 
+- `check-api.sh`: the `pub` API is the one recorded in `api/`
+  (docs/compatibility.md, "Holding to it");
 - `check-byexample.sh` runs every program of Gloss by Example: each
   must build and exit as its `run.sh` says. On macOS, where the pages
   of `docs/byexample/site` are written, it also compares the pages the
@@ -156,9 +158,19 @@ own. Neither workflow nor `ci.sh` needs editing. The ones there now:
   so a program whose output changed, or a stale page, fails; on Linux
   it only runs them (`gloss run ./gen -run`), since a page may show the
   system it was written on. `BYEXAMPLE_COMPARE=1` compares anywhere;
+- `check-cmd.sh` runs every end-to-end test of the `gloss` command,
+  the parts the package tests leave out among them (the programs of
+  the other systems, building everything again); about a minute;
 - `check-cross.sh` builds every package, the toolchain and a linked
   program for the two other platforms with the tree's own compiler;
+- `check-docs.sh`: the documents name paths, commands and flags the
+  tree has, and their Gloss is today's syntax;
 - `check-fetch-bootstrap.sh`: which release a build starts from (above);
+- `check-notpanic.sh` fuzzes the compiler for a fixed number of
+  inputs from a fixed seed: it never crashes, and what the checker
+  accepts the rest of the compiler compiles; about a minute;
+- `check-runtime.sh` runs the runtime's tests under its settings
+  (below); about a minute;
 - `check-testgloss.sh`: the language tests' runner kills a program
   that hangs, with what it started, and fails the test; it fails a file
   with no directive;
