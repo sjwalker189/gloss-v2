@@ -18,6 +18,15 @@
 # It builds the
 # toolchain twice: with the bootstrap (stage 1), then with stage 1
 # (stage 2, which is installed).
+#
+#	scripts/install.sh            # for working in this checkout
+#	scripts/install.sh -release   # for packaging (scripts/dist.sh)
+#
+# -release builds with -trimpath, and a third time: the programs name
+# their sources by package (cmd/glossc/check/resolve.gl), not by where
+# this checkout is, so the same commit and bootstrap give the same bytes
+# in any directory (scripts/check-repro.sh checks that they do). Without
+# it they hold this checkout's paths, which a debugger opens.
 set -e
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 . "$here/layout.sh"
@@ -43,6 +52,18 @@ if [ ! -x "$boot/pkg/tool/$host/glossc" ]; then
 	exit 2
 fi
 tooldir=$root/pkg/tool/$host
+flags=
+parser=
+for arg; do
+	case $arg in
+	-release) flags=-trimpath ;;
+	-parser) parser=1 ;;
+	*)
+		echo "usage: install.sh [-release] [-parser]" >&2
+		exit 2
+		;;
+	esac
+done
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -68,11 +89,20 @@ stage() {
 		cp "$work/$1/$t" "$tooldir/$t"
 	done
 	for t in glossc glossasm glosslink glosstool gloss; do
-		(cd "$(tooldir "$t")" && "$work/$1/gloss" build -o "$work/$2/$t" .)
+		(cd "$(tooldir "$t")" && "$work/$1/gloss" build $flags -o "$work/$2/$t" .)
 	done
 }
 stage s0 s1
 stage s1 s2
+if [ -n "$flags" ]; then
+	# A third time for a release. Stage 1 is the bootstrap's work and
+	# may say where it was built (a bootstrap from before -trimpath was
+	# whole does); stage 2 does not, but its build IDs hold stage 1's;
+	# stage 3 holds only stage 2's.
+	stage s2 s3
+	rm -rf "$work/s2"
+	mv "$work/s3" "$work/s2"
+fi
 # Each tool is removed before it is copied: macOS kills a signed binary
 # overwritten in place, as the kernel still holds the old file's signature.
 for t in glossc glossasm glosslink glosstool; do
@@ -84,7 +114,7 @@ rm -f "$root/bin/gloss"
 cp "$work/s2/gloss" "$root/bin/gloss"
 echo "gloss: $("$root/bin/gloss" version)"
 
-if [ "$1" = "-parser" ] && command -v nvim >/dev/null 2>&1; then
+if [ -n "$parser" ] && command -v nvim >/dev/null 2>&1; then
 	nvim --headless -c "lua require('nvim-treesitter').install({'gloss'}, {force = true}):wait(240000)" -c 'qa!' 2>&1 | tail -1
 	echo
 fi

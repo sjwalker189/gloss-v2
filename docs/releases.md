@@ -113,7 +113,45 @@ To move the pin, when the tree needs a newer bootstrap:
 
 What this does not cover: the pin says the binaries are the ones that
 were published when it was set, not that they were built from the
-commit their tag names.
+commit their tag names. `scripts/check-repro.sh` (below) is the check
+of that, for the platform it runs on.
+
+## Building a release again
+
+A release's files are meant to be the same bytes whoever builds them
+from its commit with its bootstrap:
+
+- `scripts/install.sh -release` builds the toolchain with `-trimpath`,
+  so the programs name their sources by package and not by where the
+  checkout was, and builds it a third time, so that nothing of the
+  bootstrap's own build IDs is left in what is installed. (Without
+  `-release` the programs hold the checkout's paths, for a debugger.)
+- `scripts/dist.sh` writes its tarballs with the members sorted, owned
+  by 0, with the modes of a umask of 022 and the commit's time, and no
+  time in the gzip header. It warns when the toolchain it packages was
+  not built with `-release`.
+- `scripts/check-repro.sh` builds HEAD twice that way, in two
+  directories of different lengths, with different `GLOSS_CACHE`,
+  `HOME`, `TMPDIR`, time zone, locale and umask, one after the other,
+  and compares the five programs and both tarballs byte for byte. It
+  takes several minutes, so it runs for a release and not on every push
+  (where `scripts/selfhost.bash` checks the fixed point).
+
+What it shows is that the build does not depend on those things on one
+machine. What it does not show:
+
+- that two machines agree. The programs should (the compiler reads
+  nothing of the machine but its sources and flags), but nothing here
+  has compared two. The tarballs are compressed by the system's `gzip`
+  and laid out by its `tar` (GNU tar on Linux, bsdtar on macOS):
+  another version of either may write other bytes for the same files.
+  Compare the unpacked files, not the tarballs, across machines;
+- that the programs for one platform are the same built on another
+  (`scripts/release-bootstrap.sh -local` cross-builds all three on a
+  Mac; the release workflow builds each natively). Nothing has compared
+  the two;
+- anything of releases made before this: their programs hold the paths
+  of the machines that built them.
 
 ## Checks on every push
 
