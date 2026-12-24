@@ -15,6 +15,7 @@ package png;
 
 import std.compress;
 import std.fmt;
+import std.runtime;
 import std.test;
 import std.testing;
 
@@ -439,18 +440,109 @@ pub fn testConformanceCorrupt(t: *testing.T) {
 	}
 }
 
-// An image as large as the package reads (2^28 pixels, a gigabyte once
-// decoded) costs nothing to claim: the header is 13 bytes. Without the
-// data to fill it, it is refused before anything of that size is made.
+// allocated returns the bytes f allocates, of whatever lifetime: what a
+// decoder was made to ask for, whether or not it kept it.
+fn allocated(f: fn()) int {
+	var ms: runtime.MemStats;
+	runtime.ReadMemStats(&ms);
+	val before = ms.TotalAlloc;
+	f();
+	runtime.ReadMemStats(&ms);
+	return int(ms.TotalAlloc - before);
+}
+
+// What refusing a file may cost: far below any image worth the name of
+// large, far above what reading a small file takes.
+const refusalCost = 1 << 20;
+
+// An image of 2^28 pixels (a gigabyte once decoded) costs nothing to
+// claim: the header is 13 bytes. Without the data to fill it, it is
+// refused, and before anything of that size is made: the error alone
+// would not say so, since a decoder that allocates the image first and
+// then finds the data short returns the same one.
 pub fn testConformanceLargeClaims(t: *testing.T) {
 	val end = refChunk("IEND", []);
 	val small = refChunk("IDAT", zlib(make(List<u8>, 1000)));
 	for size in [(1 << 14, 1 << 14), (1 << 24, 16), (16, 1 << 24), (1 << 24, 1)] {
 		for f in [(6, 8), (6, 16), (0, 1), (2, 8)] {
 			for interlace in [0, 1] {
-				val r = decode(file(ihdr(size.0, size.1, f.1, f.0, interlace), small, end));
-				test.eqErr(t, r.map(i => (i.width, i.height)), Malformed("image data too short"));
+				val data = file(ihdr(size.0, size.1, f.1, f.0, interlace), small, end);
+				val cost = allocated(() => {
+					val r = decodeWithin(data, 1 << 28);
+					test.eqErr(t, r.map(i => (i.width, i.height)), Malformed("image data too short"));
+				});
+				if cost > refusalCost {
+					t.error(fmt.sprintf("%dx%d type %d depth %d interlace %d: %d bytes allocated to refuse %d bytes of file", size.0, size.1, f.0, f.1, interlace, cost, len(data)));
+				}
 			}
 		}
 	}
+}
+
+// Image data may decompress to more than the image has: 32 MiB of it
+// here, in 32 KiB of file, for an image of one pixel. What the image
+// needs is read and the rest is not decompressed.
+pub fn testConformanceDataBeyondTheImage(t: *testing.T) {
+	val data = file(ihdr(1, 1, 8, 0), refChunk("IDAT", zlib(make(List<u8>, 32 << 20))), refChunk("IEND", []));
+	if len(data) > 64 << 10 {
+		t.fatal(fmt.sprintf("the file is %d bytes", len(data)));
+	}
+	val cost = allocated(() => {
+		test.eq(t, decode(data).map(i => (i.width, i.height, List<u8>(i.pixels))), Ok((1, 1, List<u8>([0, 0, 0, 255]))));
+	});
+	// (The chunks' data is gathered once: the file's size again.)
+	if cost > refusalCost {
+		t.error(fmt.sprintf("%d bytes allocated to read one pixel of %d bytes of file", cost, len(data)));
+	}
+}
+
+// A decoded image is four bytes a pixel, and a real image of one colour
+// is a small file: 8 KiB for 8192×8192. So the size of what decode
+// reads is bounded, at MaxPixels unless the caller says, and an image
+// over the bound is refused on its header, with nothing allocated.
+pub fn testConformancePixelLimit(t: *testing.T) {
+	test.eq(t, MaxPixels, 1 << 26);
+	val end = refChunk("IEND", []);
+	val small = refChunk("IDAT", zlib(make(List<u8>, 1000)));
+	val tooLarge: Result<(int, int), Error> = Err(Unsupported("image size"));
+	val tooShort: Result<(int, int), Error> = Err(Malformed("image data too short"));
+	// (width, height, the bound or 0 for decode's own, within it)
+	val cases = [
+		(1 << 13, 1 << 13, 0, true),
+		(1 << 13 + 1, 1 << 13, 0, false),
+		(1 << 13, 1 << 13 + 1, 0, false),
+		(1 << 24, 4, 0, true),
+		(1 << 24, 5, 0, false),
+		(1 << 14, 1 << 14, 0, false),
+		(1 << 14, 1 << 14, 1 << 28, true),
+		(1 << 14, 1 << 14, 1 << 28 - 1, false),
+		(1 << 24, 1 << 24, 1 << 48, true),
+		(1 << 24 + 1, 1, 1 << 48, false),
+		(1, 1 << 24 + 1, 1 << 48, false),
+		(100, 100, 10000, true),
+		(100, 100, 9999, false),
+		(1, 1, 0, false),
+		(1, 1, -1, false),
+	];
+	for c in cases {
+		for f in [(6, 8), (0, 1)] {
+			val data = file(ihdr(c.0, c.1, f.1, f.0), small, end);
+			val bound = if c.2 == 0 && c.0 > 1 { MaxPixels } else { c.2 };
+			val cost = allocated(() => {
+				val r = if c.2 == 0 && c.0 > 1 { decode(data) } else { decodeWithin(data, bound) };
+				test.eq(t, r.map(i => (i.width, i.height)), if c.3 { tooShort } else { tooLarge });
+			});
+			if cost > refusalCost {
+				t.error(fmt.sprintf("%dx%d within %d: %d bytes allocated to refuse it", c.0, c.1, bound, cost));
+			}
+		}
+	}
+	// Within the bound to the pixel, an image is read, and it is the
+	// image decode reads.
+	val s = Spec(w: 31, h: 17, depth: 8, colorType: 6, filter: 5);
+	val whole = file(ihdr(s.w, s.h, s.depth, s.colorType), refChunk("IDAT", zlib(imageData(s))), end);
+	val want = decode(whole).map(i => (i.width, i.height, List<u8>(i.pixels)));
+	test.eq(t, want.map(i => (i.0, i.1)), Ok((31, 17)));
+	test.eq(t, decodeWithin(whole, 31 * 17).map(i => (i.width, i.height, List<u8>(i.pixels))), want);
+	test.eq(t, decodeWithin(whole, 31 * 17 - 1).map(i => (i.width, i.height)), tooLarge);
 }
