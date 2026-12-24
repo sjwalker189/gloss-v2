@@ -374,3 +374,111 @@ pub fn testStackArguments(t: *testing.T) {
 		t.fatal(`snprintf: "${got}"`);
 	}
 }
+
+// A nested is a C struct in bytes with fields that point at other
+// memory, as gloss/sys/vulkan lays its structs out: the bytes, and what
+// they point to.
+struct nested {
+	b: List<byte>,
+	keep: List<List<byte>>,
+}
+
+// nestedAlone returns an argument that is an array of n struct iovec
+// (a pointer and a length each) whose strings nothing holds but the
+// argument, through the nested it is within.
+@noinline
+fn nestedAlone(n: int) Arg {
+	val s = &nested(b: make(List<byte>, 16 * n), keep: nil);
+	for i in n {
+		val text = List<byte>(`nested string ${i}.`);
+		s.keep = append(s.keep, text);
+		*(*uintptr)(unsafe.Pointer(&s.b[16 * i])) = uintptr(unsafe.Pointer(&text[0]));
+		*(*uintptr)(unsafe.Pointer(&s.b[16 * i + 8])) = uintptr(len(text));
+	}
+	return within(&s.b[0], s);
+}
+
+// churn collects, and allocates enough of the strings' size to be
+// given their memory were it freed.
+fn churn() List<List<byte>> {
+	var fill: List<List<byte>>;
+	for round in 4 {
+		runtime.GC();
+		for k in 3 * 4096 {
+			// 16, 24 and 32 bytes: the strings' size, whichever
+			// class the allocator gave them.
+			val b = make(List<byte>, 16 + 8 * (k % 3));
+			for i in len(b) {
+				b[i] = '#';
+			}
+			fill = append(fill, b);
+		}
+	}
+	return fill;
+}
+
+// An argument made by within keeps all that its owner holds: C reads
+// the struct at the address and follows its pointers. Here writev reads
+// eight strings through an array of iovec, after collections, with
+// nothing holding array or strings but the argument.
+pub fn testWithinKeepsWhatItsOwnerHolds(t: *testing.T) {
+	val c = libc(t);
+	var fds = Array<i32, 2>([0, 0]);
+	if call(c.symbol("pipe"), addr(&fds)).int() != 0 {
+		t.fatal("pipe failed");
+	}
+	val a = nestedAlone(8);
+	val fill = churn();
+	val wrote = call(c.symbol("writev"), num(int(fds[1])), a, num(8)).int();
+	val buf = make(List<byte>, 512);
+	var got = "";
+	if wrote > 0 {
+		val n = call(c.symbol("read"), num(int(fds[0])), bytes(buf), num(len(buf))).int();
+		got = string(buf[:max(n, 0)]);
+	}
+	call(c.symbol("close"), num(int(fds[0])));
+	call(c.symbol("close"), num(int(fds[1])));
+	var want = "";
+	for i in 8 {
+		want += `nested string ${i}.`;
+	}
+	if got != want {
+		t.fatal(`writev wrote ${wrote} bytes, ${quoted(got)}, want ${quoted(want)}: nothing kept what the struct points at`);
+	}
+	runtime.KeepAlive(fill);
+}
+
+// The same with the collections during the call: qsort sorts an array
+// of pointers to strings, and its comparison, called from C, collects
+// and fills before it reads the strings C gave it the addresses of.
+pub fn testWithinKeepsThroughACall(t: *testing.T) {
+	val c = libc(t);
+	var fill: List<List<byte>>;
+	var calls = 0;
+	var bad = "";
+	val cmp = callback(f => {
+		if calls == 0 {
+			fill = churn();
+		}
+		calls++;
+		// Each element is an iovec: the string's address and length.
+		val x = *(*Array<uintptr, 2>)(unsafe.Pointer(f.arg(0)));
+		val y = *(*Array<uintptr, 2>)(unsafe.Pointer(f.arg(1)));
+		val xs = string(unsafe.slice((*byte)(unsafe.Pointer(x[0])), 14));
+		val ys = string(unsafe.slice((*byte)(unsafe.Pointer(y[0])), 14));
+		if xs != "nested string " || ys != "nested string " {
+			if bad == "" {
+				bad = quoted(xs) + " and " + quoted(ys);
+			}
+		}
+		f.retInt(if x[1] < y[1] { 1 } else if x[1] > y[1] { -1 } else { 0 });
+	});
+	call(c.symbol("qsort"), nestedAlone(12), num(12), num(16), ptr(cmp));
+	if calls == 0 {
+		t.fatal("qsort never compared");
+	}
+	if bad != "" {
+		t.fatal(`after collections during the call the comparison read ${bad}: nothing kept what the struct points at`);
+	}
+	runtime.KeepAlive(fill);
+}

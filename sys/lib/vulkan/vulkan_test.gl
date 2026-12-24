@@ -1,0 +1,146 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+#build linux && (arm64 || amd64)
+
+package vulkan;
+
+import std.runtime;
+import std.runtime.sync;
+import std.sys.ffi;
+import std.testing;
+
+// There is no Vulkan device where the tests run. What is tested is how
+// the package hands memory to C, with the C library as the callee: the
+// structs it lays out, their arguments, and the handles C writes.
+
+fn libc(t: *testing.T) ffi.Library {
+	val lib, err = ffi.open("libc.so.6");
+	if err != nil {
+		t.fatal(`${err}`);
+	}
+	return lib;
+}
+
+// iovecsAlone returns the argument of an array of n struct iovec, laid
+// out as the package lays out Vulkan's arrays of structs that point at
+// names and other structs: nothing holds the array or the strings once
+// it returns but the argument.
+@noinline
+fn iovecsAlone(n: int) ffi.Arg {
+	var items: List<*S>;
+	for i in n {
+		val text = List<byte>(`nested string ${i}.`);
+		items = append(items, st(16).bytes(0, text).u64(8, u64(len(text))));
+	}
+	return array(items, 16).p();
+}
+
+// chainAlone returns the argument of two iovecs: the first eight bytes
+// of another struct, pointed at with ptr, and a text.
+@noinline
+fn chainAlone() ffi.Arg {
+	val text = List<byte>("through a pointer to a struct.");
+	val inner = st(24).u32(0, 0x64636261).u32(4, 0x68676665);
+	return st(32).ptr(0, inner).u64(8, 8).bytes(16, text).u64(24, u64(len(text))).p();
+}
+
+// churn collects, and allocates enough of the strings' sizes to be
+// given their memory were it freed.
+fn churn() List<List<byte>> {
+	var fill: List<List<byte>>;
+	for round in 4 {
+		runtime.GC();
+		for k in 3 * 4096 {
+			val b = make(List<byte>, 16 + 8 * (k % 3));
+			for i in len(b) {
+				b[i] = '#';
+			}
+			fill = append(fill, b);
+		}
+	}
+	return fill;
+}
+
+// written returns what writev writes of count iovecs at a, read back
+// through a pipe.
+fn written(t: *testing.T, a: ffi.Arg, count: int) string {
+	val c = libc(t);
+	var fds = Array<i32, 2>([0, 0]);
+	if ffi.call(c.symbol("pipe"), ffi.addr(&fds)).int() != 0 {
+		t.fatal("pipe failed");
+	}
+	val wrote = ffi.call(c.symbol("writev"), n(int(fds[1])), a, n(count)).int();
+	val buf = make(List<byte>, 1024);
+	var got = "";
+	if wrote > 0 {
+		val k = ffi.call(c.symbol("read"), n(int(fds[0])), ffi.bytes(buf), n(len(buf))).int();
+		got = string(buf[:max(k, 0)]);
+	}
+	ffi.call(c.symbol("close"), n(int(fds[0])));
+	ffi.call(c.symbol("close"), n(int(fds[1])));
+	return got;
+}
+
+// A struct's argument keeps what the struct points at: C follows the
+// pointers after collections, with nothing holding struct or strings
+// but the argument. (p was once the address of the bytes alone, and the
+// callers that did not hold the struct to the end of the call, most of
+// them, gave Vulkan pointers to freed memory.)
+pub fn testAStructsArgumentKeepsWhatItPointsAt(t: *testing.T) {
+	val a = iovecsAlone(8);
+	val fill = churn();
+	val got = written(t, a, 8);
+	var want = "";
+	for i in 8 {
+		want += `nested string ${i}.`;
+	}
+	if got != want {
+		t.fatal(`writev wrote "${got}", want "${want}": nothing kept what the structs point at`);
+	}
+	runtime.KeepAlive(fill);
+}
+
+pub fn testAStructsArgumentKeepsStructsItPointsAt(t: *testing.T) {
+	val a = chainAlone();
+	val fill = churn();
+	val got = written(t, a, 2);
+	if val want = "abcdefghthrough a pointer to a struct."; got != want {
+		t.fatal(`writev wrote "${got}", want "${want}": nothing kept what the struct points at`);
+	}
+	runtime.KeepAlive(fill);
+}
+
+// deep uses n kilobytes of stack, so that a task's stack grows and
+// moves.
+@noinline
+fn deep(k: int) int {
+	var pad: Array<byte, 1024>;
+	pad[k % 1024] = byte(k);
+	if k == 0 {
+		return int(pad[0]);
+	}
+	return deep(k - 1) + int(pad[k % 1024]);
+}
+
+// A handle C writes is not in a stack: the task's stack moves between
+// the making of the argument and the call (as it may inside the call),
+// and C still writes to the variable. (out was once the variable's
+// address as a number, of where it was.)
+pub fn testAHandleWrittenSurvivesStackGrowth(t: *testing.T) {
+	val memset = libc(t).symbol("memset");
+	var got: Handle = 0;
+	var wg: sync.WaitGroup;
+	wg.Go(() => {
+		var hd: Handle = 0;
+		val a = out(&hd);
+		deep(256);
+		ffi.call(memset, a, n(0x5a), n(8));
+		got = hd;
+	});
+	wg.Wait();
+	if got != 0x5a5a_5a5a_5a5a_5a5a {
+		t.fatal(`C wrote ${uintptr(got)} through out after the stack moved: the handle was not where the address said`);
+	}
+}

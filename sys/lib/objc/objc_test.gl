@@ -7,7 +7,10 @@
 package objc;
 
 import std.runtime;
+import std.runtime.sync;
+import std.sys.ffi;
 import std.testing;
+import std.unsafe;
 
 pub fn testStrings(t: *testing.T) {
 	val pool = poolPush();
@@ -133,5 +136,148 @@ pub fn testCallbacks(t: *testing.T) {
 	}
 	if caught != "boom" {
 		t.fatal(`panic "${caught}"`);
+	}
+}
+
+// argumentsAlone returns n arguments, of bytes, f32s, ints and addr in
+// turn, whose memory nothing else holds once it returns.
+@noinline
+fn argumentsAlone(n: int) List<Arg> {
+	var args: List<Arg>;
+	for i in n {
+		match i % 4 {
+			0 => {
+				args = append(args, bytes(cstring(`argument ${i} of bytes`)));
+			},
+			1 => {
+				args = append(args, f32s(List<f32>([1.5, 2.5, 3.5, 4.5, 5.5, 6.5])));
+			},
+			2 => {
+				args = append(args, ints(List<int>([11, 22, 33])));
+			},
+			_ => {
+				var x = Array<u64, 3>([0x0807_0605_0403_0201, 7, 9]);
+				args = append(args, addr(&x));
+			},
+		}
+	}
+	return args;
+}
+
+// churn collects, and allocates enough of the arguments' sizes to be
+// given their memory were it freed.
+fn churn() List<List<byte>> {
+	var fill: List<List<byte>>;
+	for round in 4 {
+		runtime.GC();
+		for k in 3 * 4096 {
+			val b = make(List<byte>, 16 + 8 * (k % 3));
+			for i in len(b) {
+				b[i] = '#';
+			}
+			fill = append(fill, b);
+		}
+	}
+	return fill;
+}
+
+fn held(a: Arg, i: int) bool {
+	match i % 4 {
+		0 => {
+			val want = `argument ${i} of bytes`;
+			return string(unsafe.slice((*byte)(unsafe.Pointer(a.x)), len(want))) == want;
+		},
+		1 => {
+			val f = *(*Array<f32, 6>)(unsafe.Pointer(a.x));
+			return f == Array<f32, 6>([1.5, 2.5, 3.5, 4.5, 5.5, 6.5]);
+		},
+		2 => {
+			val n = *(*Array<int, 3>)(unsafe.Pointer(a.x));
+			return n == Array<int, 3>([11, 22, 33]);
+		},
+		_ => {
+			val n = *(*Array<u64, 3>)(unsafe.Pointer(a.x));
+			return n == Array<u64, 3>([0x0807_0605_0403_0201, 7, 9]);
+		},
+	}
+}
+
+// An argument made by bytes, f32s, ints or addr keeps what it is the
+// address of, as ffi's do: the address is a number, which keeps
+// nothing, and a caller that has made its arguments holds nothing else.
+pub fn testArgumentsKeepTheirMemory(t: *testing.T) {
+	val args = argumentsAlone(64);
+	val fill = churn();
+	for i, a in args {
+		if !held(a, i) {
+			t.fatal(`argument ${i} points at other memory after collections: nothing kept its own`);
+		}
+	}
+	runtime.KeepAlive(fill);
+	runtime.KeepAlive(args);
+}
+
+// A call keeps its arguments until C returns. qsort sorts numbers that
+// nothing holds but the call's argument, and its comparison, called
+// from C, collects and fills before it reads them.
+pub fn testCallKeepsItsArguments(t: *testing.T) {
+	val qsort = ffi.process().symbol("qsort");
+	if qsort == 0 {
+		t.fatal("no qsort");
+	}
+	var fill: List<List<byte>>;
+	var calls = 0;
+	var bad = 0;
+	val cmp = callback(f => {
+		if calls == 0 {
+			fill = churn();
+		}
+		calls++;
+		val x = *(*int)(unsafe.Pointer(f.arg(0)));
+		val y = *(*int)(unsafe.Pointer(f.arg(1)));
+		if x % 11 != 0 || y % 11 != 0 || x > 33 || y > 33 {
+			bad++;
+		}
+		f.retInt(if x > y { -1 } else if x < y { 1 } else { 0 });
+	});
+	cfunc(qsort, ints(List<int>([11, 22, 33])), num(3), num(8), num(int(cmp)));
+	if calls == 0 {
+		t.fatal("qsort never compared");
+	}
+	if bad != 0 {
+		t.fatal(`${bad} comparisons read other memory after collections during the call: the call did not keep its arguments`);
+	}
+	runtime.KeepAlive(fill);
+}
+
+// deep uses n kilobytes of stack, so that a task's stack grows and
+// moves.
+@noinline
+fn deep(n: int) int {
+	var pad: Array<byte, 1024>;
+	pad[n % 1024] = byte(n);
+	if n == 0 {
+		return int(pad[0]);
+	}
+	return deep(n - 1) + int(pad[n % 1024]);
+}
+
+// What idPtr gives C the address of is not in a stack: the task's stack
+// moves between the making of the argument and the call (as it may
+// inside the call), and C still writes to the variable.
+pub fn testOutParameterSurvivesStackGrowth(t: *testing.T) {
+	val memset = ffi.process().symbol("memset");
+	var got: Id = 0;
+	var wg: sync.WaitGroup;
+	wg.Go(() => {
+		var e: Id = 0;
+		val a = idPtr(&e);
+		deep(256);
+		cfunc(memset, a, num(0x5a), num(8));
+		got = e;
+	});
+	wg.Wait();
+	if got != 0x5a5a_5a5a_5a5a_5a5a {
+		t.fatal(`C wrote ${uintptr(got)} through idPtr after the stack moved: the variable was not where the address said`);
 	}
 }
