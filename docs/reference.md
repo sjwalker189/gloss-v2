@@ -40,6 +40,29 @@ A comment is `//` to the end of the line, or `/*` to the next `*/`.
 Block comments do not nest. A comment directly above a declaration is
 its documentation.
 
+```gloss
+import std.fmt;
+
+// add returns the sum of a and b.
+fn add(a: int, b: int) int {
+	return a /* the first */ + b; // the second
+}
+
+fn main() {
+	val total = add(
+		1,
+		2,
+	)
+	+ 3;
+	fmt
+		.println(total);
+}
+```
+
+```output
+6
+```
+
 ### Semicolons
 
 A statement ends with `;`. One that ends with a block (`if`, `for`,
@@ -436,6 +459,25 @@ fn main() {
 
 One character or one escape between single quotes, `'a'`, is the number
 of that Unicode code point, of type `rune`.
+
+```gloss
+import std.fmt;
+
+fn main() {
+	val a = 'a';
+	val nl: rune = '\n';
+	fmt.println(a, nl, 'é', '\u00e9', '\'', 'a' + 1);
+	fmt.println(string(a), string('a' + 1), inspect(a));
+	val b: u8 = 'a';
+	fmt.println(b);
+}
+```
+
+```output
+97 10 233 233 39 98
+a b 97
+97
+```
 
 ### String literals
 
@@ -864,6 +906,35 @@ These are in scope in every file.
 `Option` and `Result` has come from the prelude, package `gloss/prelude`,
 which every file imports without saying so.
 
+```gloss
+import std.fmt;
+
+fn main() {
+	var xs: List<int> = make(List<int>, 2, 8);
+	xs = append(xs, 5, 7);
+	fmt.println(xs, len(xs), cap(xs), min(3, 1, 2), max(1.5, 2));
+	val ys = make(List<int>, 2);
+	fmt.println(copy(ys, xs[2:]), ys);
+	var m: Map<string, int> = {"a": 1, "b": 2};
+	delete(m, "a");
+	fmt.println(m, len(m));
+	clear(m);
+	fmt.println(len(m), inspect("a"), inspect(Some(1)));
+	val o: ?int = None;
+	val r: Result<int, string> = Err("no");
+	val e: ?error = nil;
+	fmt.println(o, r, e == nil, true && !false);
+}
+```
+
+```output
+[0 0 5 7] 4 8 1 2
+2 [5 7]
+map[b:2] 1
+0 "a" Some(1)
+None Err(no) true true
+```
+
 ## Types
 
 Every value has one type, known when the program is compiled. Two
@@ -946,6 +1017,40 @@ Node has no zero value (it holds a pointer)
 
 There are no implicit conversions between numeric types: `T(x)`
 converts ([Conversions](#conversions)). There are no complex numbers.
+
+```gloss
+import std.fmt;
+
+fn main() {
+	var a: int = 7;
+	val b: i64 = i64(a);
+	var c: u8 = 250;
+	var f: float = 2.5;
+	val r: rune = 'x';
+	val by: byte = 1;
+	fmt.println(a, b, c + 10, f64(a) * f, i32(r) == r, u8(by) == by);
+	fmt.println(int(f), int(-f), u8(a) << 7, i64(a) * b);
+}
+```
+
+```output
+7 7 4 17.5 true true
+2 -2 128 49
+```
+
+```gloss-error
+fn main() {
+	val a: int = 7;
+	val b: i64 = a;
+	val c: f64 = a;
+	_, _ = b, c;
+}
+```
+
+```output
+cannot use a (constant of type int) as i64 value in declaration
+cannot use a (constant of type int) as f64 value in declaration
+```
 
 ### Strings
 
@@ -1264,6 +1369,35 @@ and `None`: a value that may be missing. Its zero value is `None`.
 [Errors and missing values](#errors-and-missing-values) gives its
 operators.
 
+```gloss
+import std.fmt;
+
+fn find(xs: List<string>, want: string) ?int {
+	for i, x in xs {
+		if x == want {
+			return Some(i);
+		}
+	}
+	return None;
+}
+
+fn main() {
+	val xs = ["a", "b"];
+	var zero: Option<int>;
+	fmt.println(find(xs, "b"), find(xs, "z"), zero);
+	if val Some(i) = find(xs, "a") {
+		fmt.println("at", i);
+	}
+	fmt.println(find(xs, "z") ?? -1, find(xs, "b").isSome());
+}
+```
+
+```output
+Some(1) None None
+at 0
+-1 true
+```
+
 ### Pointers
 
 A `*T` points to a variable of type `T`. `&x` is a pointer to the
@@ -1331,6 +1465,40 @@ returning an `R`; `fn(A)` returns nothing, and `fn() (R, S)` returns
 two results. Parameters may be named in the type, which changes
 nothing. The zero value is `nil`, and calling it panics. Function
 values are compared only with `nil`.
+
+```gloss
+import std.fmt;
+
+fn apply(f: fn(int, int) int, a: int, b: int) int {
+	return f(a, b);
+}
+
+fn divmod(a: int, b: int) (int, int) {
+	return a / b, a % b;
+}
+
+fn main() {
+	val add: fn(a: int, b: int) int = (a, b) => a + b;
+	val both: fn(int, int) (int, int) = divmod;
+	val log: fn(string) = s => { fmt.println("log:", s); };
+	var later: ?fn() int = None;
+	fmt.println(apply(add, 2, 3), later.isNone());
+	val q, r = both(7, 2);
+	fmt.println(q, r);
+	log("done");
+	later = Some(() => 4);
+	if val Some(f) = later {
+		fmt.println(f());
+	}
+}
+```
+
+```output
+5 true
+3 1
+log: done
+4
+```
 
 ### Interfaces
 
@@ -2227,6 +2395,31 @@ not yet written: it has whatever type its place needs, and reaching
 it panics. The compiler warns about each `echo` and `todo`.
 `inspect(x)` is the text `echo` prints for `x`.
 
+```gloss
+import std.fmt;
+
+struct Point {
+	x: int,
+	y: int,
+}
+
+fn area(p: Point) int {
+	todo "areas"
+}
+
+fn main() {
+	val p = Point(x: 1, y: 2);
+	fmt.println(inspect(p), inspect("a"), inspect([1, 2]), inspect(Some(p.x)));
+	if p.x > 1 {
+		fmt.println(area(p));
+	}
+}
+```
+
+```output
+Point(x: 1, y: 2) "a" [1, 2] Some(1)
+```
+
 ### Blocks as values
 
 A block's value is its last expression, when that is written without
@@ -2742,12 +2935,106 @@ by a panic. Deferred work runs in the reverse of the order it was
 deferred in. The arguments of a deferred call are evaluated at the
 `defer`, not when it runs.
 
+```gloss
+import std.fmt;
+
+fn work(n: int) int {
+	defer fmt.println("first deferred, last run");
+	var i = 1;
+	defer fmt.println("deferred with i =", i);
+	i = 2;
+	defer {
+		fmt.println("the block sees i =", i);
+	}
+	if n > 0 {
+		return n * 2;
+	}
+	fmt.println("the end of work");
+	return 0;
+}
+
+fn main() {
+	fmt.println(work(1));
+	fmt.println(work(0));
+}
+```
+
+```output
+the block sees i = 2
+deferred with i = 1
+first deferred, last run
+2
+the end of work
+the block sees i = 2
+deferred with i = 1
+first deferred, last run
+0
+```
+
 ### Return
 
 `return;` leaves a function without a result, `return value;` leaves
 one with it, and `return a, b;` one with several. The value goes
 where the function's result type is expected, so a struct, list or
 enum variant may be written in its short form.
+
+```gloss
+import std.fmt;
+
+struct Point {
+	x: int,
+	y: int,
+}
+
+enum Shape {
+	Dot,
+	Circle(r: f64),
+}
+
+fn log(s: string) {
+	if s == "" {
+		return;
+	}
+	fmt.println(s);
+}
+
+fn origin() Point {
+	return {x: 0, y: 0};
+}
+
+fn shape(r: f64) Shape {
+	if r == 0 {
+		return .Dot;
+	}
+	return .Circle(r: r);
+}
+
+fn minmax(xs: List<int>) (int, int) {
+	var lo = xs[0];
+	var hi = xs[0];
+	for x in xs {
+		lo = min(lo, x);
+		hi = max(hi, x);
+	}
+	return lo, hi;
+}
+
+fn evens() List<int> {
+	return [2, 4];
+}
+
+fn main() {
+	log("");
+	log("logged");
+	val lo, hi = minmax([3, 1, 2]);
+	fmt.println(origin(), shape(0), shape(1.5), lo, hi, evens());
+}
+```
+
+```output
+logged
+{0 0} Shape.Dot Shape.Circle(r: 1.5) 1 3 [2 4]
+```
 
 ### Panics
 
