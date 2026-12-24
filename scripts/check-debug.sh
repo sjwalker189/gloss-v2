@@ -31,8 +31,9 @@
 #
 #	scripts/check-debug.sh [-strict]
 #
-# It takes about twenty seconds (lldb is slow to start), and wants the tree's toolchain installed
-# (scripts/install.sh).
+# It takes about twenty-five seconds, some sixteen of them
+# testGlossVariantParts and the rest mostly lldb, and wants the tree's
+# toolchain installed (scripts/install.sh).
 
 set -o pipefail
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
@@ -102,20 +103,26 @@ lldb_session() {
 		return
 	fi
 	# lldb is given a minute: a program it cannot start may leave it
-	# waiting. (Python keeps its compiled files out of the tree.)
-	(
-		PYTHONDONTWRITEBYTECODE=1 lldb -b \
-			-o "command script import $root/scripts/lldb/gloss.py" \
-			-o "breakpoint set -f main.gl -l $line" \
-			-o run \
-			-o 'frame variable name xs words ages some none ptr shape empty pair id' \
-			-o kill "$tmp/app" >"$tmp/lldb.out" 2>&1 &
-		pid=$!
-		(sleep 60 && kill -9 $pid 2>/dev/null) &
-		watch=$!
-		wait $pid
-		kill $watch 2>/dev/null
-	)
+	# waiting. The wait is this shell's own, looking five times a second:
+	# a sleep left behind would hold the script's output open, and a
+	# caller reading it through a pipe would wait the minute out.
+	# (Python keeps its compiled files out of the tree.)
+	PYTHONDONTWRITEBYTECODE=1 lldb -b \
+		-o "command script import $root/scripts/lldb/gloss.py" \
+		-o "breakpoint set -f main.gl -l $line" \
+		-o run \
+		-o 'frame variable name xs words ages some none ptr shape empty pair id' \
+		-o kill "$tmp/app" >"$tmp/lldb.out" 2>&1 </dev/null &
+	pid=$!
+	deadline=$((SECONDS + 60))
+	while kill -0 $pid 2>/dev/null; do
+		if [ $SECONDS -ge $deadline ]; then
+			kill -9 $pid 2>/dev/null
+			break
+		fi
+		sleep 0.2
+	done
+	wait $pid 2>/dev/null
 	if ! grep -q 'stop reason = breakpoint' "$tmp/lldb.out"; then
 		# lldb could not run the program to the breakpoint. Where the
 		# machine forbids debugging (no developer mode, a container
