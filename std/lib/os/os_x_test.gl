@@ -1,0 +1,455 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// These tests are outside the package: they run programs (this test
+// binary, as a helper) to see what ending one and signalling one do, and
+// package process imports os.
+package os_test;
+
+import std.fs;
+import std.os;
+import std.process;
+import std.sync;
+import std.sys.host;
+import std.test;
+import std.testing;
+import std.time;
+
+const helperVar = "GLOSS_OS_TEST_HELPER";
+
+// testHelperProcess isn't a test: run by the others with helperVar set,
+// it is the program whose end and signals they watch.
+pub fn testHelperProcess(t: *testing.T) {
+	val mode = os.env(helperVar).unwrap("");
+	match mode {
+		"" => {
+			return;
+		}
+		"exit" => {
+			defer say("deferred call ran");
+			say("exiting");
+			os.exit(3);
+		}
+		"exit-default" => os.exit(),
+		"fail" => os.fail("could not go on"),
+		"args" => {
+			say(`program=${os.program() == host.args()[0]}`);
+			for a in os.args() {
+				say(`arg=<${a}>`);
+			}
+			say(`pid=${os.pid()}`);
+			say(`cwd=${os.workingDir().unwrap("?")}`);
+			say(`exe=${os.executable().unwrap("?")}`);
+		}
+		"signals" => {
+			val ch = os.signals(os.Signal.User1, os.Signal.Hangup);
+			ready();
+			for _ in 2 {
+				say(`got ${ch.receive().map(s => s.string()).unwrap("closed")}`);
+			}
+		}
+		"default" => {
+			// Interrupt and Terminate when none are named.
+			val ch = os.signals();
+			ready();
+			say(`got ${ch.receive().map(s => s.string()).unwrap("closed")}`);
+			say(`got ${ch.receive().map(s => s.string()).unwrap("closed")}`);
+		}
+		"two-channels" => {
+			val a = os.signals(os.Signal.User1);
+			val b = os.signals(os.Signal.User1, os.Signal.User2);
+			ready();
+			say(`a got ${a.receive().map(s => s.string()).unwrap("closed")}`);
+			say(`b got ${b.receive().map(s => s.string()).unwrap("closed")}`);
+			os.stopSignals(a);
+			say(`a then ${a.receive().map(s => s.string()).unwrap("closed")}`);
+			say("stopped a");
+			// b still gets them.
+			say(`b got ${b.receive().map(s => s.string()).unwrap("closed")}`);
+		}
+		"stop" => {
+			val ch = os.signals(os.Signal.Terminate);
+			os.stopSignals(ch);
+			say(`after stop: ${ch.receive().map(s => s.string()).unwrap("closed")}`);
+			ready();
+			hang();
+		}
+		"until" => {
+			val r = os.untilInterrupted(() => {
+				ready();
+				val done = context.done;
+				_ = <-done;
+				return `stopped cleanly, cancelled=${sync.isCancelled()}`;
+			});
+			say(r);
+			// The cancelled context was its function's, not ours.
+			say(`cancelled=${sync.isCancelled()}`);
+			// The signals have their default action again.
+			say("again");
+			hang();
+		}
+		"until-twice" => {
+			_ = os.untilInterrupted(() => {
+				ready();
+				hang();
+				return 0;
+			});
+		}
+		_ => say(`unknown mode ${mode}`),
+	}
+	os.exit(0);
+}
+
+fn say(s: string) { _, _ = host.write(1, List<u8>("helper: " + s + "\n")); }
+
+fn ready() { say(`ready ${os.pid()}`); }
+
+// hang waits to be ended by a signal (for a while: a helper left behind
+// by a failed test ends by itself).
+fn hang() { host.sleep(i64(60 * time.Second)); }
+
+// helper returns the command that runs this binary as the helper in mode.
+fn helper(t: *testing.T, mode: string, args: ...string) process.Command {
+	val exe = test.some(t, os.executable());
+	return process.command(exe, "-test.run", "^TestHelperProcess$").args(args...).env(helperVar, mode);
+}
+
+// said returns what the helper said, a line each, from its output.
+fn said(out: string) List<string> {
+	return out.lines().filter(l => l.startsWith("helper: ")).map(l => l.trimPrefix("helper: ")).collect();
+}
+
+// drive runs the helper in mode and calls on with each thing it says, and
+// its process ID once it has said it is ready; it returns what it said
+// and how it ended.
+fn drive(t: *testing.T, mode: string, on: fn(line: string, pid: int)) (List<string>, Result<void, process.Error>) {
+	var lines: List<string>;
+	var pid = 0;
+	val r = sync.withTimeout(30 * time.Second, () => helper(t, mode).lines().forEach(l => {
+		if !l.startsWith("helper: ") {
+			return;
+		}
+		val line = l.trimPrefix("helper: ");
+		if line.startsWith("ready ") {
+			pid = int.parse(line.trimPrefix("ready ")).unwrap(0);
+			lines.push("ready");
+			on("ready", pid);
+			return;
+		}
+		lines.push(line);
+		on(line, pid);
+	}));
+	return lines, r;
+}
+
+fn send(t: *testing.T, pid: int, s: os.Signal) {
+	if pid < 1 {
+		t.fatal("the helper gave no process ID");
+	}
+	test.eq(t, int(host.kill(pid, s.number())), 0);
+}
+
+// exit ends the program with its status, at once: no deferred call runs.
+// fail says why on standard error and ends it with 1.
+pub fn testExitAndFail(t: *testing.T) {
+	val out = test.ok(t, helper(t, "exit").allowFailure().run());
+	test.eq(t, (said(out.stdout), out.code), (["exiting"], 3));
+	test.eqOk(t, helper(t, "exit-default").run().map(o => o.code), 0);
+	val failed = test.ok(t, helper(t, "fail").allowFailure().run());
+	test.eq(t, (failed.stderr, failed.code), ("could not go on\n", 1));
+}
+
+// What a program is told of itself.
+pub fn testArgsOfHelper(t: *testing.T) {
+	val dir = t.tempDir();
+	val out = test.ok(t, helper(t, "args", "", "two words", "-x", "é").dir(dir).run());
+	val lines = said(out.stdout);
+	test.eq(t, lines[:6], ["program=true", "arg=<-test.run>", "arg=<^TestHelperProcess$>", "arg=<>", "arg=<two words>", "arg=<-x>"]);
+	test.eq(t, lines[6], "arg=<é>");
+	test.isTrue(t, lines[7].startsWith("pid=") && lines[7] != `pid=${os.pid()}`, lines[7]);
+	// Its working directory is the one it was started in, by its real name.
+	val cwd = lines[8].trimPrefix("cwd=");
+	val a, _ = host.stat(cwd);
+	val b, _ = host.stat(dir);
+	test.eq(t, (a.dev, a.ino), (b.dev, b.ino));
+	// And its executable is this one.
+	val x, _ = host.stat(lines[9].trimPrefix("exe="));
+	val y, _ = host.stat(test.some(t, os.executable()));
+	test.eq(t, (x.dev, x.ino), (y.dev, y.ino));
+
+	test.isTrue(t, fs.isFile(test.some(t, os.executable())) && fs.isAbsolute(test.some(t, os.executable())));
+	test.isTrue(t, os.program() != "" && os.pid() >= 1); // 1 in a container
+	test.eq(t, [os.program()].concat(os.args()), host.args());
+}
+
+// signals: each asked for arrives on the channel instead of ending the
+// program, in the order sent.
+pub fn testSignals(t: *testing.T) {
+	val lines, r = drive(t, "signals", (line, pid) => {
+		match line {
+			"ready" => send(t, pid, os.Signal.User1),
+			"got user1" => send(t, pid, os.Signal.Hangup),
+			_ => {},
+		}
+	});
+	test.eq(t, lines, ["ready", "got user1", "got hangup"]);
+	test.ok(t, r);
+
+	val defaults, r2 = drive(t, "default", (line, pid) => {
+		match line {
+			"ready" => send(t, pid, os.Signal.Interrupt),
+			"got interrupt" => send(t, pid, os.Signal.Terminate),
+			_ => {},
+		}
+	});
+	test.eq(t, defaults, ["ready", "got interrupt", "got terminate"]);
+	test.ok(t, r2);
+
+	// A signal not asked for still ends the program.
+	val _, r3 = drive(t, "signals", (line, pid) => {
+		if line == "ready" {
+			send(t, pid, os.Signal.Terminate);
+		}
+	});
+	test.eqErr(t, r3, process.Error.Killed(test.some(t, os.executable()), os.Signal.Terminate));
+}
+
+// Two channels for one signal both get it; one stopped is closed, and
+// the other goes on.
+pub fn testSignalChannels(t: *testing.T) {
+	val lines, r = drive(t, "two-channels", (line, pid) => {
+		match line {
+			"ready" => send(t, pid, os.Signal.User1),
+			"stopped a" => send(t, pid, os.Signal.User2),
+			_ => {},
+		}
+	});
+	test.eq(t, lines, ["ready", "a got user1", "b got user1", "a then closed", "stopped a", "b got user2"]);
+	test.ok(t, r);
+}
+
+// stopSignals of the last channel for a signal gives it its default
+// action back: the program can be ended again.
+pub fn testStopSignals(t: *testing.T) {
+	val lines, r = drive(t, "stop", (line, pid) => {
+		if line == "ready" {
+			send(t, pid, os.Signal.Terminate);
+		}
+	});
+	test.eq(t, lines, ["after stop: closed", "ready"]);
+	test.eqErr(t, r, process.Error.Killed(test.some(t, os.executable()), os.Signal.Terminate));
+}
+
+// untilInterrupted: the first signal cancels the context and its function
+// returns; after it the signals end the program as they did before. A
+// second signal while it still runs ends the program at once, with 130.
+pub fn testUntilInterrupted(t: *testing.T) {
+	val lines, r = drive(t, "until", (line, pid) => {
+		match line {
+			"ready" => send(t, pid, os.Signal.Interrupt),
+			"again" => send(t, pid, os.Signal.Interrupt),
+			_ => {},
+		}
+	});
+	test.eq(t, lines, ["ready", "stopped cleanly, cancelled=true", "cancelled=false", "again"]);
+	test.eqErr(t, r, process.Error.Killed(test.some(t, os.executable()), os.Signal.Interrupt));
+
+	// Signalled until it ends: the first is taken, a later one ends it.
+	val child = test.ok(t, helper(t, "until-twice").allowFailure().spawn());
+	val ended = sync.Channel<Result<process.Output, process.Error>>(1);
+	sync.spawn(() => { ended.send(child.wait()); });
+	val start = time.now();
+	var result: Option<Result<process.Output, process.Error>> = None;
+	for result.isNone() {
+		_ = child.signal(os.Signal.Terminate);
+		result = sync.select(ended.onReceive(r => r), sync.after(50 * time.Millisecond).onReceive(_ => Option<Result<process.Output, process.Error>>.None));
+		if time.since(start) > 30 * time.Second {
+			_ = child.kill();
+			t.fatal("the helper didn't end");
+		}
+	}
+	match result.expect("ended") {
+		Ok(o) => test.eq(t, o.code, 130),
+		// Signalled before it asked for the signals, it is just ended.
+		Err(e) => test.eq(t, e, process.Error.Killed(test.some(t, os.executable()), os.Signal.Terminate)),
+	}
+}
+
+pub fn testEnvTable(t: *testing.T) {
+	val name = "GLOSS_OS_TEST_VALUE";
+	t.setEnv(name, "");
+	// Set and empty is not unset.
+	test.eqSome(t, os.env(name), "");
+	test.isTrue(t, os.envInt(name).isErr() && os.envBool(name).isErr(), "an empty value is no number");
+	test.ok(t, os.unsetEnv(name));
+	test.eq(t, (os.env(name), os.envInt(name), os.envBool(name)), (None, Ok(None), Ok(None)));
+	test.ok(t, os.unsetEnv(name)); // again: fine
+	test.isTrue(t, !os.environ().get(name).isSome());
+
+	val ints: List<(string, Option<int>)> = [
+		("0", Some(0)), ("42", Some(42)), ("-7", Some(-7)), (" 8081\n", Some(8081)), ("+5", Some(5)),
+		("9223372036854775807", Some(9223372036854775807)), ("9223372036854775808", None), ("1.5", None), ("0x10", None), ("ten", None), ("1 2", None),
+	];
+	for c in ints {
+		test.ok(t, os.setEnv(name, c.0));
+		match c.1 {
+			Some(n) => test.eqOk(t, os.envInt(name), Some(n)),
+			None => test.isTrue(t, os.envInt(name).isErr(), `envInt of ${inspect(c.0)}`),
+		}
+	}
+	val bools: List<(string, Option<bool>)> = [
+		("true", Some(true)), ("false", Some(false)), ("1", Some(true)), ("0", Some(false)), ("TRUE", Some(true)), ("False", Some(false)),
+		("t", Some(true)), ("F", Some(false)), (" true ", Some(true)), ("yes", None), ("2", None), ("on", None),
+	];
+	for c in bools {
+		test.ok(t, os.setEnv(name, c.0));
+		match c.1 {
+			Some(b) => test.eqOk(t, os.envBool(name), Some(b)),
+			None => test.isTrue(t, os.envBool(name).isErr(), `envBool of ${inspect(c.0)}`),
+		}
+	}
+
+	// Values are kept as they are; names and values the system can't hold
+	// are refused, and nothing is set.
+	for v in ["a=b=c", " spaces ", "é☃", "new\nline", "x".repeat(100_000)] {
+		test.ok(t, os.setEnv(name, v));
+		test.eqSome(t, os.env(name), v);
+		test.eqSome(t, os.environ().get(name), v);
+	}
+	test.eqErr(t, os.setEnv("", "v"), ParseError.Empty);
+	test.eqErr(t, os.setEnv("A=B", "v"), ParseError.InvalidSyntax("A=B", 1, "an environment variable name"));
+	test.eqErr(t, os.setEnv("=", "v"), ParseError.InvalidSyntax("=", 0, "an environment variable name"));
+	test.eqErr(t, os.setEnv("A\x00B", "v"), ParseError.InvalidSyntax("A\x00B", 1, "an environment variable name"));
+	test.eqErr(t, os.setEnv(name, "v\x00w"), ParseError.InvalidSyntax("v\x00w", 1, "a value without NUL bytes"));
+	test.eqErr(t, os.unsetEnv(""), ParseError.Empty);
+	test.eqErr(t, os.unsetEnv("A=B"), ParseError.InvalidSyntax("A=B", 1, "an environment variable name"));
+	test.eqSome(t, os.env(name), "x".repeat(100_000));
+	test.eq(t, os.env("A=B"), None);
+	test.eq(t, os.env(""), None);
+	// A program started now has what was set.
+	test.ok(t, os.setEnv(name, "for the child"));
+	test.eqOk(t, process.run("sh", "-c", "echo $" + name).map(o => o.stdout), "for the child\n");
+}
+
+pub fn testExpandEnv(t: *testing.T) {
+	t.setEnv("GLOSS_A", "a");
+	t.setEnv("GLOSS_B2", "b two");
+	t.setEnv("GLOSS_EMPTY", "");
+	t.setEnv("GLOSS_DOLLAR", "$GLOSS_A");
+	test.ok(t, os.unsetEnv("GLOSS_UNSET"));
+	val cases: List<(string, string)> = [
+		("", ""),
+		("plain", "plain"),
+		("$GLOSS_A", "a"),
+		("${GLOSS_A}", "a"),
+		("<$GLOSS_A>", "<a>"),
+		("$GLOSS_A$GLOSS_A", "aa"),
+		("${GLOSS_A}b", "ab"),
+		("$GLOSS_Ab", ""), // the longest name: GLOSS_Ab, which isn't set
+		("$GLOSS_A-b", "a-b"),
+		("$GLOSS_A.b/$GLOSS_B2", "a.b/b two"),
+		("$GLOSS_UNSET|${GLOSS_UNSET}|$GLOSS_EMPTY|", "|||"),
+		("$GLOSS_DOLLAR", "$GLOSS_A"), // a value isn't expanded again
+		("$", "$"),
+		("a$", "a$"),
+		("$$", "$$"),
+		("$ x", "$ x"),
+		("$é", "$é"),
+		("100%", "100%"),
+		("${GLOSS_A", "${GLOSS_A"), // not closed: as written
+		("${}", ""),
+		("${GLOSS_A}}", "a}"),
+		("é$GLOSS_Aé", "éaé"),
+	];
+	for c in cases {
+		test.eq(t, (c.0, os.expandEnv(c.0)), c);
+	}
+}
+
+pub fn testDirectories(t: *testing.T) {
+	val start = test.ok(t, os.workingDir());
+	test.isTrue(t, fs.isAbsolute(start) && fs.isDir(start));
+	val dir = t.tempDir();
+	t.cleanup(() => { _ = os.setWorkingDir(start); });
+	test.ok(t, os.setWorkingDir(dir));
+	val here = test.ok(t, os.workingDir());
+	val a, _ = host.stat(here);
+	val b, _ = host.stat(dir);
+	test.eq(t, (a.dev, a.ino), (b.dev, b.ino));
+	test.ok(t, fs.write("relative.txt", "r"));
+	test.eqOk(t, fs.readText(fs.join(dir, "relative.txt")), "r");
+	test.ok(t, fs.mkdir("sub"));
+	test.ok(t, os.setWorkingDir("sub"));
+	test.ok(t, os.setWorkingDir(".."));
+	test.eqOk(t, os.workingDir(), here);
+	test.eqErr(t, os.setWorkingDir(fs.join(dir, "absent")), fs.Error.NotFound(fs.join(dir, "absent")));
+	test.eqErr(t, os.setWorkingDir("relative.txt"), fs.Error.NotADirectory("relative.txt"));
+	test.eqErr(t, os.setWorkingDir(""), fs.Error.NotFound(""));
+	test.eqOk(t, os.workingDir(), here); // a failure leaves it where it was
+	// A working directory that is removed: an error (Linux), or the name
+	// it had (macOS), which names nothing now.
+	test.ok(t, fs.mkdir("gone"));
+	test.ok(t, os.setWorkingDir("gone"));
+	test.ok(t, fs.remove(fs.join(dir, "gone")));
+	if val Ok(d) = os.workingDir() {
+		test.isTrue(t, d.endsWith("/gone") && !fs.exists(d), d);
+	}
+	test.ok(t, os.setWorkingDir(start));
+
+	// The user's directories follow HOME, and are unknown without it.
+	t.setEnv("HOME", "/users/ada");
+	t.setEnv("XDG_CONFIG_HOME", "");
+	t.setEnv("XDG_CACHE_HOME", "");
+	test.eqSome(t, os.home(), "/users/ada");
+	if os.system() == os.System.MacOS {
+		test.eqSome(t, os.configDir(), "/users/ada/Library/Application Support");
+		test.eqSome(t, os.cacheDir(), "/users/ada/Library/Caches");
+	} else {
+		test.eqSome(t, os.configDir(), "/users/ada/.config");
+		test.eqSome(t, os.cacheDir(), "/users/ada/.cache");
+		t.setEnv("XDG_CONFIG_HOME", "/xdg/config");
+		t.setEnv("XDG_CACHE_HOME", "/xdg/cache");
+		test.eqSome(t, os.configDir(), "/xdg/config");
+		test.eqSome(t, os.cacheDir(), "/xdg/cache");
+		t.setEnv("XDG_CONFIG_HOME", "");
+		t.setEnv("XDG_CACHE_HOME", "");
+	}
+	t.setEnv("HOME", "");
+	test.eq(t, (os.home(), os.configDir(), os.cacheDir()), (None, None, None));
+}
+
+pub fn testSystem(t: *testing.T) {
+	// (signal, name, also the signal of its number)
+	val sigs = [
+		(os.Signal.Interrupt, "interrupt", host.SIGINT), (os.Signal.Terminate, "terminate", host.SIGTERM),
+		(os.Signal.Hangup, "hangup", host.SIGHUP), (os.Signal.User1, "user1", host.SIGUSR1),
+		(os.Signal.User2, "user2", host.SIGUSR2), (os.Signal.Resize, "resize", host.SIGWINCH),
+		(os.Signal.Quit, "quit", host.SIGQUIT), (os.Signal.Kill, "kill", host.SIGKILL),
+	];
+	val seen = make(Map<int, bool>);
+	for s in sigs {
+		test.eq(t, (s.0.string(), s.0.number()), (s.1, s.2));
+		test.eq(t, os.signal(s.2), s.0);
+		test.isTrue(t, !seen.get(s.2).isSome(), "two signals with one number");
+		seen[s.2] = true;
+	}
+	test.eq(t, os.signal(host.SIGPIPE), os.Signal.Other(host.SIGPIPE));
+	test.eq(t, os.Signal.Other(63).string(), "signal 63");
+	test.eq(t, os.Signal.Other(63).number(), 63);
+	test.eq(t, os.signal(0), os.Signal.Other(0));
+
+	test.eq(t, [os.System.Linux.string(), os.System.MacOS.string(), os.System.Windows.string(), os.System.FreeBSD.string(), os.System.Other("plan9").string()], ["linux", "macos", "windows", "freebsd", "plan9"]);
+	test.eq(t, [os.Arch.Arm64.string(), os.Arch.Amd64.string(), os.Arch.Other("riscv64").string()], ["arm64", "amd64", "riscv64"]);
+	test.isTrue(t, os.system() == os.System.MacOS || os.system() == os.System.Linux, os.system().string());
+	test.isTrue(t, os.arch() == os.Arch.Arm64 || os.arch() == os.Arch.Amd64, os.arch().string());
+	// The machine agrees.
+	test.eqOk(t, process.run("uname", "-s").map(o => o.stdout.trim().toLower()), if os.system() == os.System.MacOS { "darwin" } else { "linux" });
+	val machine = test.ok(t, process.run("uname", "-m")).stdout.trim();
+	test.eq(t, os.arch().string(), if machine == "x86_64" { "amd64" } else if machine == "aarch64" { "arm64" } else { machine });
+	test.isTrue(t, os.cpus() >= 1 && os.cpus() <= 4096);
+	val name = test.some(t, os.hostname());
+	test.isTrue(t, name != "" && !name.contains("\n"));
+	val b = os.build();
+	test.isTrue(t, b.gloss.startsWith("gloss") && b.version != "", inspect(b));
+}
