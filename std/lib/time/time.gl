@@ -30,6 +30,7 @@
 // $ZONEINFO), read as TZif files.
 package time;
 
+import std.math.bits;
 import std.sys.host;
 import std.text;
 
@@ -237,17 +238,40 @@ pub fn parseDuration(s: string) Result<Duration, ParseError> {
 	if rest == "" {
 		return Err(bad);
 	}
-	var total: f64 = 0;
+	// In whole nanoseconds throughout: a decimal fraction is what it says
+	// ("1.001ms" is 1001µs, which a float's product isn't), and what a
+	// Duration can't hold is out of range.
+	val limit: u64 = 1 << 63;
+	var total: u64 = 0;
 	for rest != "" {
+		var whole: u64 = 0;
+		var frac: u64 = 0;
+		var scale: u64 = 1;
 		var i = 0;
-		for i < len(rest) && (rest[i] >= '0' && rest[i] <= '9' || rest[i] == '.') {
+		var digits = 0;
+		var tooBig = false;
+		for i < len(rest) && rest[i] >= '0' && rest[i] <= '9' {
+			if whole > (1 << 60) {
+				tooBig = true;
+			} else {
+				whole = whole * 10 + u64(rest[i] - '0');
+			}
 			i++;
+			digits++;
 		}
-		if i == 0 {
-			return Err(bad);
+		if i < len(rest) && rest[i] == '.' {
+			i++;
+			for i < len(rest) && rest[i] >= '0' && rest[i] <= '9' {
+				// (Eighteen digits: more than a nanosecond of a day needs.)
+				if scale < 1_000_000_000_000_000_000 {
+					frac = frac * 10 + u64(rest[i] - '0');
+					scale *= 10;
+				}
+				i++;
+				digits++;
+			}
 		}
-		val num = text.toFloat(rest[:i]).unwrap(-1);
-		if num < 0 {
+		if digits == 0 {
 			return Err(bad);
 		}
 		rest = rest[i:];
@@ -255,26 +279,43 @@ pub fn parseDuration(s: string) Result<Duration, ParseError> {
 		for j < len(rest) && !(rest[j] >= '0' && rest[j] <= '9' || rest[j] == '.') {
 			j++;
 		}
-		val unit = match rest[:j] {
-			"ns" => 1.0,
-			"us" | "µs" => 1e3,
-			"ms" => 1e6,
-			"s" => 1e9,
-			"m" => 6e10,
-			"h" => 3.6e12,
-			"d" => 8.64e13,
-			_ => -1.0,
+		val unit: u64 = match rest[:j] {
+			"ns" => 1,
+			"us" | "µs" => 1000,
+			"ms" => 1_000_000,
+			"s" => 1_000_000_000,
+			"m" => 60_000_000_000,
+			"h" => 3_600_000_000_000,
+			"d" => 86_400_000_000_000,
+			_ => 0,
 		};
-		if unit < 0 {
+		if unit == 0 {
 			return Err(bad);
 		}
-		total += num * unit;
 		rest = rest[j:];
+		if tooBig || whole > limit / unit {
+			return Err(OutOfRange(s));
+		}
+		val fracNanos = mulDiv(frac, unit, scale);
+		total += whole * unit + fracNanos;
+		if total > limit {
+			return Err(OutOfRange(s));
+		}
 	}
 	if neg {
-		total = -total;
+		return Ok(Duration(-i64(total - 1) - 1));
 	}
-	return Ok(Duration(total));
+	if total == limit {
+		return Err(OutOfRange(s));
+	}
+	return Ok(Duration(i64(total)));
+}
+
+// mulDiv returns a*b/c, for a < c, without the product overflowing.
+fn mulDiv(a: u64, b: u64, c: u64) u64 {
+	val hi, lo = bits.mul64(a, b);
+	val q, _ = bits.div64(hi, lo, c);
+	return q;
 }
 
 // Instants
@@ -658,12 +699,18 @@ impl DateTime {
 	// the change.
 	pub fn atZone(self, zone: Zone) ZonedDateTime {
 		val local = self.localNanos();
-		// The offset in effect at the instant local would be with the
-		// offset in effect at local read as UTC, refined once.
-		var off = zone.offsetAt(floorDiv64(local, 1_000_000_000));
-		val off2 = zone.offsetAt(floorDiv64(local, 1_000_000_000) - i64(off));
-		if off2 != off {
-			off = zone.offsetAt(floorDiv64(local, 1_000_000_000) - i64(off2));
+		val sec = floorDiv64(local, 1_000_000_000);
+		// The offsets a day either side: before and after a change, if
+		// one is near. The time is on the clock with an offset if, at the
+		// instant that offset makes it, the offset is in effect. Before
+		// is taken if it is (the first of a time the clock shows twice),
+		// and if neither is (a time skipped: it is the instant the clock
+		// would have shown it, had it not changed).
+		val before = zone.offsetAt(sec - 86400 - i64(zone.offsetAt(sec - 86400)));
+		val after = zone.offsetAt(sec + 86400 - i64(zone.offsetAt(sec + 86400)));
+		var off = before;
+		if after != before && zone.offsetAt(sec - i64(before)) != before && zone.offsetAt(sec - i64(after)) == after {
+			off = after;
 		}
 		return zoned(local - i64(off) * 1_000_000_000, zone);
 	}
@@ -898,6 +945,9 @@ pub fn parseZoned(s: string, zoneName: string = "UTC") Result<ZonedDateTime, Err
 	} else if len(s) > 6 && (s[len(s) - 6] == '+' || s[len(s) - 6] == '-') && s[len(s) - 3] == ':' {
 		val hh = digits(s, len(s) - 5, 2).okOr(bad)?;
 		val mm = digits(s, len(s) - 2, 2).okOr(bad)?;
+		if hh > 23 || mm > 59 {
+			return Err(Error.Parse(ParseError.OutOfRange(s)));
+		}
 		var o = hh * 3600 + mm * 60;
 		if s[len(s) - 6] == '-' {
 			o = -o;
@@ -1039,7 +1089,16 @@ fn formatFields(f: Fields, pattern: string) string {
 				i += 2;
 				continue;
 			}
-			for j < len(p) && p[j] != '\'' {
+			for j < len(p) {
+				if p[j] == '\'' {
+					// '' is a quote inside quoted text too.
+					if j + 1 < len(p) && p[j + 1] == '\'' {
+						b.add("'");
+						j += 2;
+						continue;
+					}
+					break;
+				}
 				b.addRune(p[j]);
 				j++;
 			}
