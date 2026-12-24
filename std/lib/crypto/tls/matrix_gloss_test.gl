@@ -1,0 +1,922 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package tls;
+
+// The handshake and the record layer, case by case, with both ends in
+// the test: each kind of key and signature with each version and
+// suite, the versions two ends allow, chains checked by crypto/x509,
+// and what an end does when the other, or someone between them, breaks
+// the protocol: records changed, replayed, dropped or put out of order,
+// a handshake changed in transit, the downgrade mark of RFC 8446
+// 4.1.3, records that are not TLS, messages out of place, a handshake
+// cut short, and what may and may not follow a handshake.
+//
+// The cases are written from RFC 8446 and RFC 5246, in the manner of
+// BoringSSL's BoGo and tlsfuzzer, of which nothing is copied.
+//
+// What this package doesn't do has no cases: session resumption (a TLS
+// 1.3 NewSessionTicket is ignored, which is tested), 0-RTT,
+// renegotiation (refused, tested), and client certificates (a server
+// here can't ask for one; a client asked for one sends none).
+
+import std.crypto.x509;
+import std.fs;
+import std.io;
+import std.net;
+import std.sync;
+import std.test;
+import std.testing;
+import std.time;
+
+// An Edit changes the records one end writes before they are sent.
+type Edit = fn(w: *Wire, records: List<List<u8>>) List<List<u8>>;
+
+// A Wire is a transport whose writes pass through an Edit, record by
+// record: the someone between the two ends.
+struct Wire {
+	inner: Transport,
+	edit: Edit,
+	armed: bool,              // set by a test when its edit is to act
+	written: int,             // records written before this write
+	first: List<u8>,          // the first record written
+}
+
+impl Wire {
+	pub fn read(&self, buf: List<u8>) Result<Option<int>, io.Error> { return self.inner.read(buf); }
+
+	pub fn write(&self, data: List<u8>) Result<void, io.Error> {
+		val records = splitRecords(data);
+		if self.written == 0 && len(records) > 0 {
+			self.first = records[0];
+		}
+		val edited = self.edit(self, records);
+		self.written += len(records);
+		var out: List<u8> = [];
+		for r in edited {
+			out = append(out, ...r);
+		}
+		if len(out) == 0 {
+			return Ok();
+		}
+		return self.inner.write(out);
+	}
+
+	pub fn close(&self) { self.inner.close(); }
+}
+
+fn untouched(w: *Wire, records: List<List<u8>>) List<List<u8>> { return records; }
+
+// splitRecords returns the records of what one write holds.
+fn splitRecords(data: List<u8>) List<List<u8>> {
+	var out: List<List<u8>> = [];
+	var rest = data;
+	for len(rest) >= 5 {
+		val n = 5 + (int(rest[3]) << 8 | int(rest[4]));
+		if n > len(rest) {
+			break;
+		}
+		out.push(append(List<u8>([]), ...rest[:n]));
+		rest = rest[n:];
+	}
+	if len(rest) > 0 {
+		out.push(append(List<u8>([]), ...rest));
+	}
+	return out;
+}
+
+// The two ends of a connection after their handshakes.
+struct Ends {
+	client: Conn,
+	server: Conn,
+	clientResult: Result<void, Error>,
+	serverResult: Result<void, Error>,
+	clientWire: *Wire,
+	serverWire: *Wire,
+}
+
+impl Ends {
+	fn close(self) {
+		self.client.close();
+		self.server.close();
+	}
+}
+
+// connectEnds runs a handshake over loopback between a client for name
+// and a server with cert, each end writing through its Edit, and
+// returns both ends whether or not the handshakes succeeded. An end
+// whose handshake fails closes its connection.
+fn connectEnds(cert: Certificate, cc: ClientConfig, sc: ServerConfig, name: string = "localhost", clientEdit: Edit = untouched, serverEdit: Edit = untouched) Ends {
+	val l = net.listen(0, "127.0.0.1").expect("listen");
+	val task = sync.spawn(() => {
+		val tcp = l.accept().expect("accept");
+		l.close();
+		val w = &Wire(inner: tcp, edit: serverEdit);
+		val s = server(w, cert, sc);
+		val r = s.handshake();
+		if r.isErr() {
+			tcp.close();
+		}
+		return (s, r, w);
+	});
+	val tcp = net.connect("127.0.0.1", l.address().port).expect("connect");
+	val w = &Wire(inner: tcp, edit: clientEdit);
+	val c = client(w, name, cc);
+	val cr = c.handshake();
+	if cr.isErr() {
+		tcp.close();
+	}
+	val s, sr, sw = task.wait();
+	return Ends(c, s, cr, sr, w, sw);
+}
+
+// within runs a test's connections with a deadline, so that an end left
+// waiting for the other fails the test instead of hanging it.
+fn within(f: fn()) {
+	_ = sync.withTimeout(30 * time.Second, () => {
+		f();
+		return true;
+	});
+}
+
+// outcome says how a handshake or a read ended, for tables.
+fn outcome<T any>(r: Result<T, Error>) string {
+	return match r {
+		Ok(_) => "ok",
+		Err(Sent(a, _)) => "sent " + a.string(),
+		Err(Received(a)) => "received " + a.string(),
+		Err(Io(_)) => "io",
+		Err(BadCertificate(_)) => "bad certificate",
+		Err(Closed) => "closed",
+	};
+}
+
+fn only(version: Version) ClientConfig { return clientConfig(version); }
+
+// readSome reads once from an end, as the package's own Error.
+fn readSome(c: Conn) Result<string, Error> {
+	var buf = make(List<u8>, 70000);
+	return match c.st.read(buf) {
+		Ok(Some(n)) => Ok(string(buf[:n])),
+		Ok(None) => Ok("<end>"),
+		Err(e) => Err(e),
+	};
+}
+
+// readAll reads from an end until n bytes have come.
+fn readN(t: *testing.T, c: Conn, n: int) List<u8> {
+	var got: List<u8> = [];
+	var buf = make(List<u8>, 20000);
+	for len(got) < n {
+		match c.st.read(buf) {
+			Ok(Some(k)) => got = append(got, ...buf[:k]),
+			Ok(None) => {
+				t.fatal(`the end after ${len(got)} of ${n} bytes`);
+			}
+			Err(e) => t.fatal(`read: ${e}`),
+		}
+	}
+	return got;
+}
+
+// Keys and chains of crypto/x509's test data (see its gen.sh): each
+// kind of key a server may have.
+struct Keyed {
+	kind: string,
+	chain: List<string>,
+	key: string,
+	rsa: bool,
+}
+
+fn keyed() List<Keyed> {
+	return [
+		Keyed("ed25519", ["leaf-pss.pem", "inter.pem"], "key-ed25519-pkcs8.pem", false),
+		Keyed("p256", ["root.pem"], "key-p256-pkcs8.pem", false),
+		Keyed("p384", ["leaf.pem", "inter.pem"], "key-ec-pkcs8.pem", false),
+		Keyed("rsa", ["leaf-sha512.pem", "inter.pem"], "key-rsa-pkcs8.pem", true),
+	];
+}
+
+fn x509Data(t: *testing.T, name: string) string { return test.ok(t, fs.readText("../x509/testdata/" + name)); }
+
+fn certificateOf(t: *testing.T, k: Keyed) Certificate {
+	var chain = "";
+	for f in k.chain {
+		chain += x509Data(t, f);
+	}
+	return test.ok(t, certificateFromPem(chain, x509Data(t, k.key)));
+}
+
+// Every kind of server key, with both versions and every suite it can
+// sign for. (TLS 1.2's suites name the key: ECDSA, which Ed25519 keys
+// go under too, or RSA.)
+pub fn testKeyKinds(t: *testing.T) {
+	val v13 = [CipherSuite.Aes128GcmSha256, Aes256GcmSha384, Chacha20Poly1305Sha256];
+	val ecdsa = [CipherSuite.EcdheEcdsaAes128GcmSha256, EcdheEcdsaAes256GcmSha384, EcdheEcdsaChacha20Poly1305];
+	val rsa = [CipherSuite.EcdheRsaAes128GcmSha256, EcdheRsaAes256GcmSha384, EcdheRsaChacha20Poly1305];
+	for k in keyed() {
+		val cert = certificateOf(t, k);
+		val mine = if k.rsa { rsa } else { ecdsa };
+		val others = if k.rsa { ecdsa } else { rsa };
+		for suite in [...v13, ...mine] {
+			t.run(k.kind + "/" + suite.string(), t => within(() => {
+				var cc = only(suite.version());
+				cc.suites = [suite];
+				val e = connectEnds(cert, cc, ServerConfig());
+				defer e.close();
+				test.ok(t, e.clientResult);
+				test.ok(t, e.serverResult);
+				test.eqSome(t, e.client.cipherSuite(), suite);
+				test.eqSome(t, e.server.cipherSuite(), suite);
+				test.eq(t, len(e.client.peerCertificates()), len(k.chain));
+				test.ok(t, e.client.write(pattern(3000)));
+				test.isTrue(t, equalBytes(readN(t, e.server, 3000), pattern(3000)), "what the server read differs");
+				test.ok(t, e.server.write(pattern(17000)));
+				test.isTrue(t, equalBytes(readN(t, e.client, 17000), pattern(17000)), "what the client read differs");
+			}));
+		}
+		// A TLS 1.2 client whose suites are all for the other kind of key.
+		t.run(k.kind + "/no suite for the key", t => within(() => {
+			var cc = only(Version.Tls12);
+			cc.suites = others;
+			val e = connectEnds(cert, cc, ServerConfig());
+			defer e.close();
+			test.eq(t, outcome(e.clientResult), "received handshake failure");
+			test.eq(t, outcome(e.serverResult), "sent handshake failure");
+		}));
+	}
+}
+
+// Chains checked by crypto/x509 against a root, for a name, with no
+// verifier of the test's in the way.
+pub fn testChainsAreVerified(t: *testing.T) {
+	val leaf = certificateOf(t, Keyed("p384", ["leaf.pem", "inter.pem"], "key-ec-pkcs8.pem", false));
+	val alone = certificateOf(t, Keyed("p384", ["leaf.pem"], "key-ec-pkcs8.pem", false));
+	val expired = certificateOf(t, Keyed("rsa", ["expired.pem", "inter.pem"], "key-rsa-pkcs8.pem", true));
+	val roots = x509.poolOf(test.ok(t, x509.parsePem(x509Data(t, "root.pem"))));
+	val otherRoots = x509.poolOf(test.ok(t, x509.parsePem(x509Data(t, "root-ed.pem"))));
+	for version in [Version.Tls13, Tls12] {
+		val check = (what: string, cert: Certificate, pool: x509.Pool, name: string, trusted: bool) => {
+			t.run(version.string() + "/" + what, t => within(() => {
+				val cc = ClientConfig(roots: Some(pool), minVersion: Some(version), maxVersion: Some(version));
+				val e = connectEnds(cert, cc, ServerConfig(), name);
+				defer e.close();
+				if trusted {
+					test.ok(t, e.clientResult);
+					test.ok(t, e.serverResult);
+					test.eq(t, e.client.serverName(), name);
+				} else {
+					test.eq(t, outcome(e.clientResult), "bad certificate");
+					test.eq(t, outcome(e.serverResult), "received bad certificate");
+					test.none(t, e.client.version());
+				}
+			}));
+		};
+		check("the name", leaf, roots, "example.com", true);
+		check("a name under the wildcard", leaf, roots, "www.example.com", true);
+		check("an address", leaf, roots, "192.0.2.1", true);
+		check("another name", leaf, roots, "example.org", false);
+		check("two labels under the wildcard", leaf, roots, "a.b.example.com", false);
+		check("another address", leaf, roots, "192.0.2.2", false);
+		check("no intermediate sent", alone, roots, "example.com", false);
+		check("another root", leaf, otherRoots, "example.com", false);
+		check("no roots", leaf, x509.Pool(), "example.com", false);
+		check("expired", expired, roots, "plain.example.com", false);
+	}
+}
+
+// The mark a server that allows TLS 1.3 leaves in its random when it
+// negotiates TLS 1.2: the end of the first record it writes, a
+// ServerHello (5 bytes of record, 4 of message, 2 of version, then the
+// 32 of the random).
+fn downgradeMark(w: *Wire) string {
+	if len(w.first) < 43 {
+		return "";
+	}
+	return string(w.first[35:43]);
+}
+
+// Every pair of version ranges: what is negotiated, or how it fails,
+// and when the server leaves the downgrade mark.
+pub fn testVersionRanges(t: *testing.T) {
+	val ranges = [(Version.Tls12, Version.Tls12), (Version.Tls12, Version.Tls13), (Version.Tls13, Version.Tls13)];
+	for c in ranges {
+		for s in ranges {
+			t.run(`client ${c.0}-${c.1}, server ${s.0}-${s.1}`, t => within(() => {
+				val cc = ClientConfig(verify: Some(trustAnything), minVersion: Some(c.0), maxVersion: Some(c.1));
+				val sc = ServerConfig(minVersion: Some(s.0), maxVersion: Some(s.1));
+				val e = connectEnds(testCertificate(), cc, sc);
+				defer e.close();
+				if c.0 == Version.Tls13 && s.1 == Version.Tls12 || c.1 == Version.Tls12 && s.0 == Version.Tls13 {
+					test.eq(t, outcome(e.clientResult), "received protocol version not supported");
+					test.eq(t, outcome(e.serverResult), "sent protocol version not supported");
+					return;
+				}
+				test.ok(t, e.clientResult);
+				test.ok(t, e.serverResult);
+				val want = if c.1 == Version.Tls13 && s.1 == Version.Tls13 { Version.Tls13 } else { Version.Tls12 };
+				test.eqSome(t, e.client.version(), want);
+				test.eqSome(t, e.server.version(), want);
+				val marked = downgradeMark(e.serverWire) == "DOWNGRD\x01";
+				test.eq(t, marked, want == Version.Tls12 && s.1 == Version.Tls13);
+			}));
+		}
+	}
+	// A range with nothing in it fails before anything is sent.
+	within(() => {
+		val cc = ClientConfig(verify: Some(trustAnything), minVersion: Some(Version.Tls13), maxVersion: Some(Version.Tls12));
+		val e = connectEnds(testCertificate(), cc, ServerConfig());
+		defer e.close();
+		test.eq(t, outcome(e.clientResult), "sent internal error");
+		test.isTrue(t, e.serverResult.isErr());
+	});
+}
+
+// A client that offered TLS 1.3 and is answered in TLS 1.2 with the
+// downgrade mark in the server's random stops there: someone between
+// the two took TLS 1.3 out of what it offered.
+pub fn testDowngradeMarkIsRefused(t: *testing.T) {
+	for mark in ["DOWNGRD\x01", "DOWNGRD\x00"] {
+		within(() => {
+			val cc = ClientConfig(verify: Some(trustAnything));
+			val sc = ServerConfig(maxVersion: Some(Version.Tls12));
+			val e = connectEnds(testCertificate(), cc, sc, "localhost", untouched, (w, records) => {
+				if w.written == 0 && len(records) > 0 && len(records[0]) >= 43 {
+					copy(records[0][35:43], List<u8>(mark));
+				}
+				return records;
+			});
+			defer e.close();
+			test.eqErr(t, e.clientResult, Error.Sent(Alert.IllegalParameter, "downgrade from TLS 1.3 detected"));
+			test.eq(t, outcome(e.serverResult), "received illegal parameter");
+		});
+	}
+	// A client that offered TLS 1.2 alone has nothing to be taken down
+	// from: testVersionRanges has it accept the mark.
+}
+
+// No cipher suite in common, in each version.
+pub fn testNoSuiteInCommon(t: *testing.T) {
+	val pairs = [
+		(CipherSuite.Aes128GcmSha256, CipherSuite.Chacha20Poly1305Sha256),
+		(CipherSuite.EcdheEcdsaAes128GcmSha256, CipherSuite.EcdheEcdsaAes256GcmSha384),
+	];
+	for p in pairs {
+		within(() => {
+			var cc = only(p.0.version());
+			cc.suites = [p.0];
+			val sc = ServerConfig(suites: [p.1]);
+			val e = connectEnds(testCertificate(), cc, sc);
+			defer e.close();
+			test.eq(t, outcome(e.clientResult), "received handshake failure");
+			test.eq(t, outcome(e.serverResult), "sent handshake failure");
+		});
+	}
+}
+
+// The name a client asks for reaches the server and the verifier; an
+// address is not sent as a name (RFC 6066 section 3).
+pub fn testServerName(t: *testing.T) {
+	for version in [Version.Tls13, Tls12] {
+		for c in [("localhost", "localhost"), ("a.b.example", "a.b.example"), ("127.0.0.1", ""), ("::1", "")] {
+			within(() => {
+				var seen = sync.atomicInt();
+				var cc = only(version);
+				cc.verify = Some((chain, name) => {
+					if name == c.0 {
+						_ = seen.add(1);
+					}
+					return Ok();
+				});
+				val e = connectEnds(testCertificate(), cc, ServerConfig(), c.0);
+				defer e.close();
+				test.ok(t, e.clientResult);
+				test.ok(t, e.serverResult);
+				test.eq(t, e.server.serverName(), c.1);
+				test.eq(t, seen.load(), 1);
+			});
+		}
+	}
+}
+
+// The six AEAD suites, by version.
+fn aeadSuites() List<CipherSuite> {
+	return [
+		CipherSuite.Aes128GcmSha256, Aes256GcmSha384, Chacha20Poly1305Sha256,
+		EcdheEcdsaAes128GcmSha256, EcdheEcdsaAes256GcmSha384, EcdheEcdsaChacha20Poly1305,
+	];
+}
+
+struct Tamper {
+	name: string,
+	size: int, // bytes the client writes
+	edit: Edit,
+	// What the server reads before the failure, in bytes.
+	before: int,
+}
+
+// Records changed, replayed, dropped or put out of order after the
+// handshake: the end that reads them fails with bad_record_mac, tells
+// the other, and gives the application nothing of the record.
+pub fn testTamperedRecords(t: *testing.T) {
+	val cases = [
+		Tamper("the tag", 100, (w, r) => {
+			r[0][len(r[0]) - 1] ^= 1;
+			return r;
+		}, 0),
+		Tamper("the first byte", 100, (w, r) => {
+			r[0][5] ^= 0x80;
+			return r;
+		}, 0),
+		Tamper("a byte in the middle", 100, (w, r) => {
+			r[0][len(r[0]) / 2] ^= 4;
+			return r;
+		}, 0),
+		Tamper("cut short by one byte", 100, (w, r) => {
+			val n = len(r[0]) - 6;
+			var cut = append(List<u8>([]), ...r[0][:len(r[0]) - 1]);
+			cut[3] = u8(n >> 8);
+			cut[4] = u8(n);
+			return [cut];
+		}, 0),
+		Tamper("replayed", 100, (w, r) => [r[0], r[0]], 100),
+		Tamper("out of order", 20000, (w, r) => [r[1], r[0]], 0),
+		Tamper("the first of two dropped", 20000, (w, r) => [r[1]], 0),
+	];
+	for suite in aeadSuites() {
+		for c in cases {
+			t.run(suite.string() + "/" + c.name, t => within(() => {
+				var cc = only(suite.version());
+				cc.suites = [suite];
+				val e = connectEnds(testCertificate(), cc, ServerConfig(), "localhost", (w, r) => {
+					if !w.armed {
+						return r;
+					}
+					w.armed = false;
+					return c.edit(w, r);
+				});
+				defer e.close();
+				test.ok(t, e.clientResult);
+				test.ok(t, e.serverResult);
+				// Untouched records pass.
+				test.ok(t, e.client.write(List<u8>("sound")));
+				test.eqOk(t, readSome(e.server), "sound");
+				e.clientWire.armed = true;
+				test.ok(t, e.client.write(pattern(c.size)));
+				if c.before > 0 {
+					test.eq(t, len(readN(t, e.server, c.before)), c.before);
+				}
+				test.eq(t, outcome(readSome(e.server)), "sent bad record MAC");
+				// It stays failed, and the client is told.
+				test.eq(t, outcome(readSome(e.server)), "sent bad record MAC");
+				test.isTrue(t, e.server.write(List<u8>("more")).isErr(), "a write after the failure");
+				test.eq(t, outcome(readSome(e.client)), "received bad record MAC");
+			}));
+		}
+	}
+}
+
+struct Flip {
+	name: string,
+	fromClient: bool,
+	record: int, // which record the end writes
+	offset: int, // the byte in it; negative from the end
+	bit: u8,
+}
+
+// A handshake changed in transit fails: each byte of it is under a
+// signature, a Finished or a record's protection.
+pub fn testTamperedHandshake(t: *testing.T) {
+	val cases = [
+		Flip("ClientHello random", true, 0, 11, 1),
+		Flip("ClientHello last byte", true, 0, -1, 1),
+		Flip("ServerHello random", false, 0, 11, 1),
+		// The suite the server chose, to another the client offered
+		// (0x1301 to 0x1302; 0xc02b to 0xc02c): the byte after the
+		// random and the session ID.
+		Flip("ServerHello suite", false, 0, -1000, 0),
+		Flip("server's second record", false, 1, -1, 1),
+		Flip("client's second record", true, 1, -1, 1),
+	];
+	for version in [Version.Tls13, Tls12] {
+		for c in cases {
+			t.run(version.string() + "/" + c.name, t => within(() => {
+				val edit: Edit = (w, records) => {
+					for i, r in records {
+						if w.written + i != c.record {
+							continue;
+						}
+						if c.offset == -1000 {
+							// 5 + 4 + 2 + 32, the session ID, two bytes of suite.
+							val at = 43 + 1 + int(r[43]) + 1;
+							r[at] = if r[at] == 0x01 { 0x02 } else { 0x2c };
+						} else if c.offset < 0 {
+							r[len(r) + c.offset] ^= c.bit;
+						} else {
+							r[c.offset] ^= c.bit;
+						}
+					}
+					return records;
+				};
+				val cc = only(version);
+				val e = if c.fromClient {
+					connectEnds(testCertificate(), cc, ServerConfig(), "localhost", edit)
+				} else {
+					connectEnds(testCertificate(), cc, ServerConfig(), "localhost", untouched, edit)
+				};
+				defer e.close();
+				// The end that reads the changed record fails. The end
+				// that wrote it may have had the last word of the
+				// handshake, and then learns on its first read.
+				val reader, writer = if c.fromClient { (e.serverResult, e.clientResult) } else { (e.clientResult, e.serverResult) };
+				test.isTrue(t, reader.isErr(), "the handshake of the end that read the change succeeded");
+				if writer.isOk() {
+					val r = readSome(if c.fromClient { e.client } else { e.server });
+					test.isTrue(t, r.isErr(), `the end that wrote the change read ${r}`);
+				}
+				test.none(t, if c.fromClient { e.server.version() } else { e.client.version() });
+			}));
+		}
+	}
+}
+
+// A handshake message split over several records is put together (RFC
+// 8446 section 5.1): here the ClientHello, in records of 50 bytes.
+pub fn testFragmentedClientHello(t: *testing.T) {
+	for version in [Version.Tls13, Tls12] {
+		within(() => {
+			val e = connectEnds(testCertificate(), only(version), ServerConfig(), "localhost", (w, records) => {
+				if w.written != 0 {
+					return records;
+				}
+				var out: List<List<u8>> = [];
+				var rest = records[0][5:];
+				for len(rest) > 0 {
+					val n = min(50, len(rest));
+					out.push(append(List<u8>([22, 3, 3, 0, u8(n)]), ...rest[:n]));
+					rest = rest[n:];
+				}
+				return append(out, ...records[1:]);
+			});
+			defer e.close();
+			test.ok(t, e.clientResult);
+			test.ok(t, e.serverResult);
+			test.ok(t, e.client.write(List<u8>("whole")));
+			test.eqOk(t, readSome(e.server), "whole");
+		});
+	}
+}
+
+// A Sink takes what a client writes and has nothing for it to read.
+struct Sink {
+	data: List<u8>,
+}
+
+impl Sink {
+	pub fn read(&self, buf: List<u8>) Result<Option<int>, io.Error> { return Ok(None); }
+
+	pub fn write(&self, data: List<u8>) Result<void, io.Error> {
+		self.data = append(self.data, ...data);
+		return Ok();
+	}
+
+	pub fn close(&self) {}
+}
+
+// helloRecord returns the record a client of config first writes: its
+// ClientHello.
+fn helloRecord(config: ClientConfig) List<u8> {
+	val sink = &Sink();
+	_ = client(sink, "localhost", config).handshake();
+	return sink.data;
+}
+
+fn record(kind: int, content: List<u8>) List<u8> {
+	return append(List<u8>([u8(kind), 3, 3, u8(len(content) >> 8), u8(len(content))]), ...content);
+}
+
+// alertIn returns the alert in what an end wrote before it closed: the
+// last record, if it is an unprotected alert.
+fn alertIn(answer: List<u8>) string {
+	val records = splitRecords(answer);
+	if len(records) == 0 {
+		return "nothing";
+	}
+	val last = records[len(records) - 1];
+	if len(last) != 7 || last[0] != recordAlert {
+		return "no alert";
+	}
+	return (if last[5] == 2 { "fatal " } else { "warning " }) + alertOf(last[6]).string();
+}
+
+struct Raw {
+	name: string,
+	bytes: List<u8>,
+	outcome: string,
+	answer: string,
+}
+
+// What a server does with bytes that are not a client's handshake: it
+// fails, says why in an alert, and closes.
+pub fn testServerRefusesRawRecords(t: *testing.T) {
+	val hello = helloRecord(ClientConfig(verify: Some(trustAnything)));
+	test.isTrue(t, len(hello) > 100 && hello[0] == recordHandshake, "no ClientHello to work from");
+	var old = ClientHello(version: 0x0302, random: make(List<u8>, 32), suites: [0xc02b, 0xc02f, 0x002f]);
+	var unknownSuites = ClientHello(version: 0x0303, random: make(List<u8>, 32), suites: [0x002f, 0x0035, 0x000a]);
+	unknownSuites.groups = [Group.X25519.code()];
+	unknownSuites.schemes = [SignatureScheme.Ed25519.code()];
+	var wrongMajor = append(List<u8>([]), ...hello);
+	wrongMajor[1] = 2;
+	val cases = [
+		Raw("not TLS", List<u8>("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"), "sent unexpected message", "fatal unexpected message"),
+		Raw("SSL 2 hello", [0x80, 0x2e, 0x01, 0x00, 0x02, 0x00, 0x15, 0x00, 0x00, 0x00, 0x10], "sent unexpected message", "fatal unexpected message"),
+		Raw("record of another major version", wrongMajor, "sent protocol version not supported", "fatal protocol version not supported"),
+		Raw("record too large", [22, 3, 1, 0xff, 0xff], "sent record overflow", "fatal record overflow"),
+		Raw("record just too large", [22, 3, 1, 0x48, 0x01], "sent record overflow", "fatal record overflow"),
+		Raw("empty handshake record", record(recordHandshake, []), "sent unexpected message", "fatal unexpected message"),
+		Raw("application data first", record(recordApplicationData, [1, 2, 3]), "sent unexpected message", "fatal unexpected message"),
+		Raw("change_cipher_spec first", record(recordChangeCipherSpec, [1]), "sent unexpected message", "fatal unexpected message"),
+		Raw("Finished first", record(recordHandshake, handshakeMessage(typeFinished, make(List<u8>, 32))), "sent unexpected message", "fatal unexpected message"),
+		Raw("ServerHello first", record(recordHandshake, handshakeMessage(typeServerHello, make(List<u8>, 40))), "sent unexpected message", "fatal unexpected message"),
+		Raw("ClientHello of one byte", record(recordHandshake, handshakeMessage(typeClientHello, [3])), "sent error decoding message", "fatal error decoding message"),
+		Raw("ClientHello cut short inside", record(recordHandshake, handshakeMessage(typeClientHello, hello[9:60])), "sent error decoding message", "fatal error decoding message"),
+		Raw("ClientHello with bytes after it", record(recordHandshake, handshakeMessage(typeClientHello, append(append(List<u8>([]), ...hello[9:]), 0))), "sent error decoding message", "fatal error decoding message"),
+		Raw("message of 16 MB", record(recordHandshake, [typeClientHello, 0xff, 0xff, 0xff]), "sent record overflow", "fatal record overflow"),
+		Raw("TLS 1.1 ClientHello", record(recordHandshake, old.encode()), "sent protocol version not supported", "fatal protocol version not supported"),
+		Raw("suites of RSA key exchange and CBC only", record(recordHandshake, unknownSuites.encode()), "sent handshake failure", "fatal handshake failure"),
+		Raw("fatal alert", record(recordAlert, [2, 80]), "received internal error", "nothing"),
+		Raw("close_notify", record(recordAlert, [1, 0]), "closed", "nothing"),
+		Raw("alert of one byte", record(recordAlert, [2]), "sent error decoding message", "fatal error decoding message"),
+		Raw("nothing", [], "io", "nothing"),
+		Raw("half a record header", hello[:3], "io", "nothing"),
+		Raw("half a ClientHello", hello[:len(hello) / 2], "io", "nothing"),
+	];
+	for c in cases {
+		t.run(c.name, t => within(() => {
+			val l = net.listen(0, "127.0.0.1").expect("listen");
+			val task = sync.spawn(() => {
+				val tcp = l.accept().expect("accept");
+				l.close();
+				val r = server(tcp, testCertificate()).handshake();
+				tcp.close();
+				return r;
+			});
+			val tcp = net.connect("127.0.0.1", l.address().port).expect("connect");
+			defer tcp.close();
+			if len(c.bytes) > 0 {
+				test.ok(t, tcp.write(c.bytes));
+			}
+			tcp.closeWrite();
+			val answer = test.ok(t, io.readAll(tcp));
+			test.eq(t, outcome(task.wait()), c.outcome);
+			test.eq(t, alertIn(answer.mutable()), c.answer);
+		}));
+	}
+}
+
+// What a client does with a server that doesn't answer with a
+// handshake.
+pub fn testClientRefusesRawRecords(t: *testing.T) {
+	var random = make(List<u8>, 32);
+	val v11 = ServerHello(version: 0x0302, random: random, suite: 0xc02b);
+	val v12 = ServerHello(version: 0x0303, random: random, suite: 0xc02b);
+	val notOffered = ServerHello(version: 0x0303, random: random, suite: 0x002f);
+	val v13NoShare = ServerHello(version: 0x0303, random: random, suite: 0x1301, supportedVersion: 0x0304);
+	val v14 = ServerHello(version: 0x0303, random: random, suite: 0x1301, supportedVersion: 0x0305);
+	val both = ClientConfig(verify: Some(trustAnything));
+	val cases = [
+		(Raw("not TLS", List<u8>("HTTP/1.1 400 Bad Request\r\n\r\n"), "sent unexpected message", "fatal unexpected message"), both),
+		(Raw("record of another major version", [22, 2, 0, 0, 1, 0], "sent protocol version not supported", "fatal protocol version not supported"), both),
+		(Raw("record too large", [22, 3, 3, 0x48, 0x01], "sent record overflow", "fatal record overflow"), both),
+		(Raw("application data first", record(recordApplicationData, [1, 2, 3]), "sent unexpected message", "fatal unexpected message"), both),
+		(Raw("ClientHello back", record(recordHandshake, handshakeMessage(typeClientHello, make(List<u8>, 40))), "sent unexpected message", "fatal unexpected message"), both),
+		(Raw("ServerHello of one byte", record(recordHandshake, handshakeMessage(typeServerHello, [3])), "sent error decoding message", "fatal error decoding message"), both),
+		(Raw("TLS 1.1 ServerHello", record(recordHandshake, v11.encode()), "sent protocol version not supported", "fatal protocol version not supported"), both),
+		(Raw("TLS 1.2 ServerHello to a TLS 1.3 client", record(recordHandshake, v12.encode()), "sent protocol version not supported", "fatal protocol version not supported"), only(Version.Tls13)),
+		(Raw("TLS 1.3 ServerHello to a TLS 1.2 client", record(recordHandshake, v13NoShare.encode()), "sent illegal parameter", "fatal illegal parameter"), only(Version.Tls12)),
+		(Raw("a version that doesn't exist", record(recordHandshake, v14.encode()), "sent illegal parameter", "fatal illegal parameter"), both),
+		(Raw("a suite that wasn't offered", record(recordHandshake, notOffered.encode()), "sent illegal parameter", "fatal illegal parameter"), both),
+		(Raw("fatal alert", record(recordAlert, [2, 40]), "received handshake failure", "nothing"), both),
+		(Raw("nothing", [], "io", "nothing"), both),
+		(Raw("half a ServerHello", record(recordHandshake, v12.encode())[:30], "io", "nothing"), both),
+	];
+	for pair in cases {
+		val c, config = pair;
+		t.run(c.name, t => within(() => {
+			val l = net.listen(0, "127.0.0.1").expect("listen");
+			val task = sync.spawn(() => {
+				val tcp = l.accept().expect("accept");
+				l.close();
+				defer tcp.close();
+				// The ClientHello, then the answer, then whatever the
+				// client says to it.
+				var buf = make(List<u8>, 4096);
+				_ = tcp.read(buf);
+				if len(c.bytes) > 0 {
+					_ = tcp.write(c.bytes);
+				}
+				tcp.closeWrite();
+				return io.readAll(tcp);
+			});
+			val tcp = net.connect("127.0.0.1", l.address().port).expect("connect");
+			val conn = client(tcp, "localhost", config);
+			val r = conn.handshake();
+			tcp.close();
+			test.eq(t, outcome(r), c.outcome);
+			test.none(t, conn.version());
+			val answer = test.ok(t, task.wait());
+			test.eq(t, alertIn(answer.mutable()), c.answer);
+		}));
+	}
+}
+
+// What may follow a handshake, and what may not.
+pub fn testAfterTheHandshake(t: *testing.T) {
+	val ticket = handshakeMessage(typeNewSessionTicket, make(List<u8>, 30));
+	t.run("NewSessionTicket to a client is ignored", t => within(() => {
+		val e = connectEnds(testCertificate(), only(Version.Tls13), ServerConfig());
+		defer e.close();
+		test.ok(t, e.serverResult);
+		test.ok(t, e.server.st.writeRecord(recordHandshake, concat(ticket, ticket)));
+		test.ok(t, e.server.write(List<u8>("after")));
+		test.eqOk(t, readSome(e.client), "after");
+	}));
+	t.run("NewSessionTicket to a server", t => within(() => {
+		val e = connectEnds(testCertificate(), only(Version.Tls13), ServerConfig());
+		defer e.close();
+		test.ok(t, e.clientResult);
+		test.ok(t, e.client.st.writeRecord(recordHandshake, ticket));
+		test.eq(t, outcome(readSome(e.server)), "sent unexpected message");
+		test.eq(t, outcome(readSome(e.client)), "received unexpected message");
+	}));
+	t.run("a second ClientHello (renegotiation)", t => within(() => {
+		for version in [Version.Tls13, Tls12] {
+			val e = connectEnds(testCertificate(), only(version), ServerConfig());
+			test.ok(t, e.clientResult);
+			test.ok(t, e.client.st.writeRecord(recordHandshake, helloRecord(only(version))[5:]));
+			test.eq(t, outcome(readSome(e.server)), "sent unexpected message");
+			test.eq(t, outcome(readSome(e.client)), "received unexpected message");
+			e.close();
+		}
+	}));
+	t.run("HelloRequest to a TLS 1.2 client", t => within(() => {
+		val e = connectEnds(testCertificate(), only(Version.Tls12), ServerConfig());
+		defer e.close();
+		test.ok(t, e.serverResult);
+		test.ok(t, e.server.st.writeRecord(recordHandshake, handshakeMessage(0, [])));
+		test.eq(t, outcome(readSome(e.client)), "sent unexpected message");
+	}));
+	t.run("KeyUpdate that asks for neither", t => within(() => {
+		val e = connectEnds(testCertificate(), only(Version.Tls13), ServerConfig());
+		defer e.close();
+		test.ok(t, e.clientResult);
+		test.ok(t, e.client.st.writeRecord(recordHandshake, handshakeMessage(typeKeyUpdate, [2])));
+		test.isTrue(t, readSome(e.server).isErr(), "a KeyUpdate of 2 was taken");
+	}));
+	t.run("change_cipher_spec", t => within(() => {
+		for version in [Version.Tls13, Tls12] {
+			val e = connectEnds(testCertificate(), only(version), ServerConfig());
+			test.ok(t, e.clientResult);
+			test.ok(t, e.client.transport().write(record(recordChangeCipherSpec, [1])));
+			test.isTrue(t, readSome(e.server).isErr(), `${version}: a change_cipher_spec after the handshake was taken`);
+			e.close();
+		}
+	}));
+	t.run("unprotected records", t => within(() => {
+		for version in [Version.Tls13, Tls12] {
+			for kind in [recordApplicationData, recordAlert, recordHandshake] {
+				val e = connectEnds(testCertificate(), only(version), ServerConfig());
+				test.ok(t, e.clientResult);
+				test.ok(t, e.client.transport().write(record(kind, List<u8>("injected: not protected"))));
+				val r = readSome(e.server);
+				test.isTrue(t, r.isErr(), `${version}: an unprotected record of type ${kind} was read as ${r}`);
+				e.close();
+			}
+		}
+	}));
+	t.run("a record of more than 2^14 bytes", t => within(() => {
+		for version in [Version.Tls13, Tls12] {
+			val e = connectEnds(testCertificate(), only(version), ServerConfig());
+			test.ok(t, e.clientResult);
+			// The most a record may hold passes.
+			test.ok(t, e.client.write(pattern(maxPlaintext)));
+			test.eq(t, len(readN(t, e.server, maxPlaintext)), maxPlaintext);
+			// One byte more, sealed with the connection's own keys.
+			val payload = e.client.st.out.seal(recordApplicationData, pattern(maxPlaintext + 1));
+			test.ok(t, e.client.transport().write(record(recordApplicationData, payload)));
+			test.eq(t, outcome(readSome(e.server)), "sent record overflow");
+			test.eq(t, outcome(readSome(e.client)), "received record overflow");
+			e.close();
+		}
+	}));
+	t.run("empty records", t => within(() => {
+		for version in [Version.Tls13, Tls12] {
+			val e = connectEnds(testCertificate(), only(version), ServerConfig());
+			test.ok(t, e.clientResult);
+			for _ in 3 {
+				test.ok(t, e.client.st.writeRecord(recordApplicationData, []));
+			}
+			test.ok(t, e.client.write(List<u8>("then this")));
+			test.eqOk(t, readSome(e.server), "then this");
+			e.close();
+		}
+	}));
+	t.run("a fatal alert", t => within(() => {
+		for version in [Version.Tls13, Tls12] {
+			val e = connectEnds(testCertificate(), only(version), ServerConfig());
+			test.ok(t, e.clientResult);
+			test.ok(t, e.server.st.sendAlert(Alert.InternalError));
+			test.eq(t, outcome(readSome(e.client)), "received internal error");
+			test.eq(t, outcome(readSome(e.client)), "received internal error");
+			test.isTrue(t, e.client.write(List<u8>("more")).isErr(), "a write after a fatal alert");
+			e.close();
+		}
+	}));
+}
+
+// Keys changed by either end, any number of times, with data both ways
+// between; TLS 1.2 has no KeyUpdate, and updateKeys does nothing there.
+pub fn testKeyUpdatesBothWays(t: *testing.T) {
+	for version in [Version.Tls13, Tls12] {
+		within(() => {
+			val e = connectEnds(testCertificate(), only(version), ServerConfig());
+			defer e.close();
+			test.ok(t, e.clientResult);
+			test.ok(t, e.serverResult);
+			val exchange = (n: int) => {
+				test.ok(t, e.client.write(pattern(n)));
+				test.isTrue(t, equalBytes(readN(t, e.server, n), pattern(n)), "to the server");
+				test.ok(t, e.server.write(pattern(n + 1)));
+				test.isTrue(t, equalBytes(readN(t, e.client, n + 1), pattern(n + 1)), "to the client");
+			};
+			exchange(10);
+			for i in 4 {
+				test.ok(t, e.server.updateKeys());
+				exchange(100 + i);
+				test.ok(t, e.client.updateKeys());
+				test.ok(t, e.client.updateKeys());
+				exchange(200 + i);
+			}
+		});
+	}
+}
+
+// The end of a connection: close_notify ends the peer's reading, for
+// good; and so, as things are, does a transport closed without one.
+pub fn testClosing(t: *testing.T) {
+	for version in [Version.Tls13, Tls12] {
+		within(() => {
+			val e = connectEnds(testCertificate(), only(version), ServerConfig());
+			test.ok(t, e.clientResult);
+			test.ok(t, e.client.write(List<u8>("last words")));
+			e.client.close();
+			test.eqOk(t, readSome(e.server), "last words");
+			test.eqOk(t, readSome(e.server), "<end>");
+			test.eqOk(t, readSome(e.server), "<end>");
+			test.isTrue(t, e.client.write(List<u8>("x")).isErr(), "a write after close");
+			e.server.close();
+		});
+		// Records after a close_notify are not read.
+		within(() => {
+			val e = connectEnds(testCertificate(), only(version), ServerConfig());
+			test.ok(t, e.clientResult);
+			test.ok(t, e.client.st.sendAlert(Alert.CloseNotify));
+			test.ok(t, e.client.write(List<u8>("after the end")));
+			test.eqOk(t, readSome(e.server), "<end>");
+			test.eqOk(t, readSome(e.server), "<end>");
+			e.close();
+		});
+		// A transport that ends between records with no close_notify
+		// reads as the end too. RFC 8446 section 6.1 would have this an
+		// error, since someone between the ends can cut a stream short
+		// this way; it is what the package does, and what http relies
+		// on for servers that never send close_notify. A protocol whose
+		// messages don't say their own length must not take this end as
+		// the message's. A transport that ends inside a record is an
+		// error.
+		within(() => {
+			val e = connectEnds(testCertificate(), only(version), ServerConfig());
+			test.ok(t, e.clientResult);
+			test.ok(t, e.client.write(List<u8>("cut")));
+			e.client.transport().close();
+			test.eqOk(t, readSome(e.server), "cut");
+			test.eqOk(t, readSome(e.server), "<end>");
+			e.server.close();
+		});
+		within(() => {
+			val e = connectEnds(testCertificate(), only(version), ServerConfig(), "localhost", (w, r) => {
+				if !w.armed {
+					return r;
+				}
+				return [r[0][:len(r[0]) - 3]];
+			});
+			test.ok(t, e.clientResult);
+			e.clientWire.armed = true;
+			test.ok(t, e.client.write(List<u8>("cut inside a record")));
+			e.client.transport().close();
+			test.eq(t, outcome(readSome(e.server)), "io");
+			e.server.close();
+		});
+	}
+}
