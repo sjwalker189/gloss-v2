@@ -1,0 +1,476 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package io_test;
+
+import std.io;
+import std.sync;
+import std.sys.host;
+import std.test;
+import std.testing;
+import std.time;
+
+// A reader that gives its data n bytes at a time, counts its reads, and
+// may fail after its data instead of ending.
+struct Slow {
+	data: List<u8>,
+	n: int,
+	reads: int,
+	fail: Option<io.Error>,
+}
+
+impl Slow {
+	pub fn read(&self, buf: List<u8>) Result<Option<int>, io.Error> {
+		self.reads++;
+		if len(self.data) == 0 {
+			if val Some(e) = self.fail {
+				return Err(e);
+			}
+			return Ok(None);
+		}
+		val n = min(min(self.n, len(buf)), len(self.data));
+		for i in n {
+			buf[i] = self.data[i];
+		}
+		self.data = self.data[n:];
+		return Ok(Some(n));
+	}
+}
+
+fn slow(s: string, n: int = 1) *Slow { return &Slow(data: List<u8>(s), n: n, reads: 0, fail: None); }
+
+fn failing(s: string, e: io.Error) *Slow { return &Slow(data: List<u8>(s), n: 3, reads: 0, fail: Some(e)); }
+
+// A writer that takes limit bytes and then fails, and counts its writes.
+struct Full {
+	got: List<u8>,
+	limit: int,
+	writes: int,
+	closed: int,
+}
+
+impl Full {
+	pub fn write(&self, data: List<u8>) Result<void, io.Error> {
+		self.writes++;
+		if len(self.got) + len(data) > self.limit {
+			return Err(io.Error.Io(host.EPIPE));
+		}
+		self.got = append(self.got, data...);
+		return Ok();
+	}
+
+	pub fn close(&self) Result<void, io.Error> {
+		self.closed++;
+		return Ok();
+	}
+}
+
+pub fn testErrors(t: *testing.T) {
+	val cases: List<(io.Error, string)> = [
+		(io.Error.Closed, "closed"),
+		(io.Error.UnexpectedEnd, "unexpected end of data"),
+		(io.Error.Timeout, "timed out"),
+		(io.Error.LineTooLong(80), "line longer than 80 bytes"),
+		(io.Error.Io(host.EPIPE), host.EPIPE.error()),
+	];
+	for c in cases {
+		test.eq(t, c.0.error(), c.1);
+	}
+	test.eq(t, io.Error.Io(host.EPIPE).unwrap(), Some<error>(host.EPIPE));
+	test.eq(t, io.Error.Closed.unwrap(), Option<error>.None);
+}
+
+// lines, whatever pieces the data arrives in.
+pub fn testLinesTable(t: *testing.T) {
+	val cases: List<(string, List<string>)> = [
+		("", []),
+		("\n", [""]),
+		("\n\n", ["", ""]),
+		("a", ["a"]),
+		("a\n", ["a"]),
+		("a\nb", ["a", "b"]),
+		("a\r\nb\r\n", ["a", "b"]),
+		("a\rb\n", ["a\rb"]), // a lone \r is part of the line
+		("a\r", ["a"]), // ...except at the very end
+		("\r\n", [""]),
+		("a\r\r\n", ["a\r"]),
+		("é\n☃", ["é", "☃"]),
+		("\xff\n\x00", ["\xff", "\x00"]),
+	];
+	for c in cases {
+		for n in [1, 2, 3, 1000] {
+			test.eqOk(t, io.lines(slow(c.0, n)).collect(), c.1);
+		}
+	}
+	// A line across many reads, and longer than the buffer read into.
+	val long = "x".repeat(100_000);
+	test.eqOk(t, io.lines(slow(long + "\r\n" + long + "\ny", 777)).map(l => len(l)).collect(), [100_000, 100_000, 1]);
+	// The lines before a failure, then the failure.
+	var got: List<string>;
+	val r = io.lines(failing("one\ntwo\npart", io.Error.Timeout)).forEach(l => { got.push(l); });
+	test.eq(t, got, ["one", "two"]);
+	test.eqErr(t, r, io.Error.Timeout);
+	// Stopping early reads no further than it has.
+	val s = slow("1\n2\n3\n4\n", 2);
+	test.eqOk(t, io.lines(s).first(), Some("1"));
+	test.eq(t, s.reads, 1);
+}
+
+pub fn testReadAllAndChunks(t: *testing.T) {
+	for n in [0, 1, 511, 512, 513, 5000, 100_000] {
+		val data = "abcdefg".repeat(n / 7 + 1)[:n];
+		test.eqOk(t, io.readText(slow(data, 100)), data);
+		test.eqOk(t, io.readAll(io.fromText(data)).map(b => b.len()), n);
+		test.eqOk(t, io.chunks(io.fromText(data), 512).map(b => b.len()).reduce((a, b) => a + b, 0), n);
+	}
+	test.eqErr(t, io.readText(failing("some", io.Error.UnexpectedEnd)), io.Error.UnexpectedEnd);
+	test.eqErr(t, io.readAll(failing("", io.Error.Closed)).map(b => b.len()), io.Error.Closed);
+
+	// Pieces are as large as a read gave, and no larger than asked.
+	test.eqOk(t, io.chunks(slow("abcdefg", 2), 3).map(b => string(b)).collect(), ["ab", "cd", "ef", "g"]);
+	test.eqOk(t, io.chunks(io.fromText(""), 3).count(), 0);
+	test.eqOk(t, io.chunks(io.fromText("abc"), 1).count(), 3);
+	// Each piece is its own: a later read doesn't change an earlier one.
+	val pieces = test.ok(t, io.chunks(io.fromText("aaabbb"), 3).collect());
+	test.eq(t, (string(pieces[0]), string(pieces[1])), ("aaa", "bbb"));
+	// A size of nothing still reads to the end.
+	test.eqOk(t, sync.withTimeout(10 * time.Second, () => io.chunks(io.fromText("abc"), 0).map(b => string(b)).collect()), ["a", "b", "c"]);
+	var seen = 0;
+	test.eqErr(t, io.chunks(failing("123456", io.Error.Timeout), 3).forEach(b => { seen += b.len(); }), io.Error.Timeout);
+	test.eq(t, seen, 6);
+}
+
+pub fn testCopy(t: *testing.T) {
+	val out = &io.Buffer();
+	test.eqOk(t, io.copy(io.fromText(""), out), i64(0));
+	val data = "0123456789".repeat(10_000);
+	test.eqOk(t, io.copy(slow(data, 999), out), i64(100_000));
+	test.eq(t, out.text() == data, true);
+	test.eqOk(t, io.copy(io.fromText(data), io.discard()), i64(100_000));
+	// The reader's failure, and the writer's; what was copied stays.
+	val part = &io.Buffer();
+	test.eqErr(t, io.copy(failing("abcdef", io.Error.Timeout), part), io.Error.Timeout);
+	test.eq(t, part.text(), "abcdef");
+	val full = &Full(got: [], limit: 5, writes: 0, closed: 0);
+	test.isTrue(t, io.copy(slow("abcdefgh", 2), full).isErr());
+	test.eq(t, string(full.got), "abcd");
+}
+
+pub fn testLimitTeeConcat(t: *testing.T) {
+	for c in [(i64(0), ""), (1, "h"), (5, "hello"), (11, "hello world"), (100, "hello world"), (-1, "")] {
+		test.eqOk(t, io.readText(io.limit(slow("hello world", 3), c.0)), c.1);
+	}
+	// What a limit didn't read is still there for the next reader.
+	val r = io.fromText("headbody");
+	test.eqOk(t, io.readText(io.limit(r, 4)), "head");
+	test.eqOk(t, io.readText(r), "body");
+	// A limit of nothing reads nothing from its reader.
+	val untouched = slow("x");
+	test.eqOk(t, io.readText(io.limit(untouched, 0)), "");
+	test.eq(t, untouched.reads, 0);
+	test.eqErr(t, io.readText(io.limit(failing("ab", io.Error.Timeout), 100)), io.Error.Timeout);
+
+	// tee copies exactly what was read, as it is read; its writer's
+	// failure is the read's.
+	val copyTo = &io.Buffer();
+	val tee = io.tee(slow("abcdef", 4), copyTo);
+	val buf = make(List<u8>, 10);
+	test.eqOk(t, tee.read(buf), Some(4));
+	test.eq(t, copyTo.text(), "abcd");
+	test.eqOk(t, io.readText(tee), "ef");
+	test.eq(t, copyTo.text(), "abcdef");
+	val full = &Full(got: [], limit: 2, writes: 0, closed: 0);
+	test.isTrue(t, io.readText(io.tee(io.fromText("abc"), full)).isErr());
+
+	test.eqOk(t, io.readText(io.concat()), "");
+	test.eqOk(t, io.readText(io.concat(io.fromText(""), io.fromText(""))), "");
+	test.eqOk(t, io.readText(io.concat(slow("ab"), io.fromText(""), slow("cd", 2), io.fromText("e"))), "abcde");
+	// A read doesn't span two readers, and a failure stops at its reader.
+	val joined = io.concat(io.fromText("ab"), io.fromText("cd"));
+	test.eqOk(t, joined.read(buf), Some(2));
+	test.eqOk(t, joined.read(buf), Some(2));
+	test.eqOk(t, joined.read(buf), None);
+	test.eqOk(t, joined.read(buf), None); // and again
+	val after = slow("never");
+	test.eqErr(t, io.readText(io.concat(failing("ab", io.Error.Closed), after)), io.Error.Closed);
+	test.eq(t, after.reads, 0);
+}
+
+pub fn testBuffer(t: *testing.T) {
+	var b: io.Buffer; // the zero value is ready
+	test.eq(t, (b.len(), b.text(), b.bytes().len()), (0, "", 0));
+	val buf = make(List<u8>, 4);
+	test.eqOk(t, b.read(buf), None);
+	test.eqOk(t, b.read(buf[:0]), Some(0));
+	test.ok(t, b.write(List<u8>("hello ")));
+	b.writeText("world");
+	test.ok(t, b.write([]));
+	b.writeText("");
+	test.eq(t, (b.len(), b.text()), (11, "hello world"));
+	// Reading takes from the front; text and bytes are what is unread.
+	test.eqOk(t, b.read(buf), Some(4));
+	test.eq(t, (string(buf), b.len(), b.text(), string(b.bytes())), ("hell", 7, "o world", "o world"));
+	// Writing after reading appends; nothing read comes back.
+	b.writeText("!");
+	test.eqOk(t, io.readText(&b), "o world!");
+	test.eqOk(t, b.read(buf), None);
+	test.eq(t, b.len(), 0);
+	b.writeText("more");
+	test.eq(t, b.text(), "more");
+	b.clear();
+	test.eq(t, (b.len(), b.text()), (0, ""));
+	b.clear();
+	b.writeText("after clear");
+	test.eq(t, b.text(), "after clear");
+	// What it was given is copied: changing that afterwards changes nothing.
+	val given = List<u8>("abc");
+	var c: io.Buffer;
+	test.ok(t, c.write(given));
+	given[0] = 'X';
+	test.eq(t, c.text(), "abc");
+	val fromBytes = io.fromBytes(Bytes(given));
+	given[1] = 'Y';
+	test.eqOk(t, io.readText(fromBytes), "Xbc");
+	// Large, in small writes.
+	var big: io.Buffer;
+	for i in 20_000 {
+		big.writeText("0123456789");
+	}
+	test.eq(t, big.len(), 200_000);
+	test.eqOk(t, io.chunks(&big, 4096).map(p => p.len()).reduce((a, b) => a + b, 0), 200_000);
+}
+
+pub fn testWriteHelpers(t: *testing.T) {
+	val out = &io.Buffer();
+	test.ok(t, io.write(out, ""));
+	test.ok(t, io.write(out, Bytes([0xff, 0])));
+	test.ok(t, io.writeLine(out, ""));
+	test.ok(t, io.writeLine(out, "é"));
+	test.eq(t, List<u8>(out.bytes()), [u8(0xff), 0, '\n', 0xc3, 0xa9, '\n']);
+	// fanOut writes to each in turn, and stops at the first that fails.
+	val a = &io.Buffer();
+	val full = &Full(got: [], limit: 3, writes: 0, closed: 0);
+	val c = &io.Buffer();
+	val w = io.fanOut(a, full, c);
+	test.ok(t, io.write(w, "abc"));
+	test.isTrue(t, io.write(w, "d").isErr());
+	test.eq(t, (a.text(), string(full.got), c.text()), ("abcd", "abc", "abc"));
+	test.ok(t, io.write(io.fanOut(), "to nobody"));
+	test.ok(t, io.write(io.discard(), "x".repeat(100_000)));
+}
+
+pub fn testBufferedWriterTable(t: *testing.T) {
+	val under = &Full(got: [], limit: 1_000_000, writes: 0, closed: 0);
+	val w = io.bufferedWriter(under, 8);
+	test.ok(t, io.write(w, "abc"));
+	test.ok(t, io.write(w, "de"));
+	test.eq(t, under.writes, 0); // gathered
+	test.ok(t, io.write(w, "fgh")); // fills it exactly: still gathered
+	test.eq(t, (under.writes, string(under.got)), (0, ""));
+	test.ok(t, io.write(w, "i")); // no room: what was gathered goes first
+	test.eq(t, (under.writes, string(under.got)), (1, "abcdefgh"));
+	test.ok(t, io.write(w, "0123456789")); // larger than the buffer: flushed, then written whole
+	test.eq(t, (under.writes, string(under.got)), (3, "abcdefghi0123456789"));
+	test.ok(t, w.flush());
+	test.ok(t, w.flush()); // nothing gathered: no write
+	test.eq(t, under.writes, 3);
+	// Copies share the buffer; close flushes and closes what it writes to.
+	val copy = w;
+	test.ok(t, io.write(copy, "x"));
+	test.ok(t, io.write(w, "y"));
+	test.ok(t, w.close());
+	test.eq(t, (string(under.got), under.closed), ("abcdefghi0123456789xy", 1));
+	// Closing one over a writer that isn't a Closer just flushes.
+	val plain = &io.Buffer();
+	val pw = io.bufferedWriter(plain);
+	test.ok(t, io.write(pw, "kept"));
+	test.eq(t, plain.text(), "");
+	test.ok(t, pw.close());
+	test.eq(t, plain.text(), "kept");
+	// A failure of the writer under it is flush's, or the write's that
+	// had to flush.
+	val full = &Full(got: [], limit: 4, writes: 0, closed: 0);
+	val fw = io.bufferedWriter(full, 4);
+	test.ok(t, io.write(fw, "abcd"));
+	test.ok(t, io.write(fw, "e"));
+	test.ok(t, io.write(fw, "f"));
+	test.isTrue(t, fw.flush().isErr());
+	test.eq(t, string(full.got), "abcd");
+	// Many small writes come out in order, in few large ones.
+	val counted = &Full(got: [], limit: 1_000_000, writes: 0, closed: 0);
+	val bw = io.bufferedWriter(counted);
+	for i in 10_000 {
+		test.ok(t, io.write(bw, "0123456789"[i % 10:i % 10 + 1]));
+	}
+	test.ok(t, bw.flush());
+	test.eq(t, len(counted.got), 10_000);
+	test.eq(t, string(counted.got[:20]), "01234567890123456789");
+	test.isTrue(t, counted.writes <= 4, `${counted.writes} writes of 4096 bytes`);
+}
+
+pub fn testBufferedReaderTable(t: *testing.T) {
+	// Lines, whatever pieces the data arrives in and whatever the buffer.
+	val text = "first\r\n\nthird line\rwith a return\nlast";
+	val want = [Some("first"), Some(""), Some("third line\rwith a return"), Some("last"), None, None];
+	for size in [1, 16, 17, 4096] {
+		for n in [1, 5, 1000] {
+			val r = io.bufferedReader(slow(text, n), size);
+			for w in want {
+				test.eqOk(t, r.readLine(), w);
+			}
+		}
+	}
+	test.eqOk(t, io.bufferedReader(io.fromText("")).readLine(), None);
+	test.eqOk(t, io.bufferedReader(io.fromText("\n")).readLine(), Some(""));
+	test.eqOk(t, io.bufferedReader(io.fromText("a\r")).readLine(), Some("a"));
+
+	// A line longer than max is LineTooLong wherever its end is: in the
+	// buffer already, or not yet read. One of exactly max is a line.
+	for size in [16, 4096] {
+		val r = io.bufferedReader(io.fromText("12345678\n123456789\nshort\n"), size);
+		test.eqOk(t, r.readLine(8), Some("12345678"));
+		test.eqErr(t, r.readLine(8), io.Error.LineTooLong(8));
+		val unended = io.bufferedReader(io.fromText("x".repeat(100)), size);
+		test.eqErr(t, unended.readLine(50), io.Error.LineTooLong(50));
+	}
+	val crlf = io.bufferedReader(io.fromText("12345678\r\n"));
+	test.eqOk(t, crlf.readLine(8), Some("12345678")); // the ending isn't counted
+
+	// readExactly, read and readLine take from one stream, in order.
+	val r = io.bufferedReader(slow("HEADline one\nBODYBODYrest", 3), 16);
+	test.eqOk(t, r.readExactly(4).map(b => string(b)), "HEAD");
+	test.eqOk(t, r.readExactly(0).map(b => b.len()), 0);
+	test.eqOk(t, r.readLine(), Some("line one"));
+	test.eqOk(t, r.readExactly(8).map(b => string(b)), "BODYBODY");
+	val buf = make(List<u8>, 2);
+	test.eqOk(t, r.read(buf), Some(2));
+	test.eq(t, string(buf), "re");
+	test.eqOk(t, r.read(buf[:0]), Some(0));
+	test.eqErr(t, r.readExactly(5).map(b => b.len()), io.Error.UnexpectedEnd);
+	test.eqOk(t, r.read(buf), None);
+	test.eqOk(t, r.readLine(), None);
+	// Larger than the buffer, across many reads.
+	val big = io.bufferedReader(slow("ab".repeat(50_000), 1000), 64);
+	test.eqOk(t, big.readExactly(99_999).map(b => b.len()), 99_999);
+	test.eqOk(t, big.readExactly(1).map(b => string(b)), "b");
+	test.eqErr(t, big.readExactly(1).map(b => b.len()), io.Error.UnexpectedEnd);
+
+	// It reads ahead: buffered says how much, and copies share it.
+	val under = slow("abcdefghij", 10);
+	val ahead = io.bufferedReader(under, 16);
+	test.eq(t, ahead.buffered(), 0);
+	test.eqOk(t, ahead.readExactly(1).map(b => string(b)), "a");
+	test.eq(t, (ahead.buffered(), under.reads), (9, 1));
+	val same = ahead;
+	test.eqOk(t, same.readExactly(2).map(b => string(b)), "bc");
+	test.eq(t, ahead.buffered(), 7);
+	// A failure of the reader under it, after the data before it.
+	val f = io.bufferedReader(failing("ok\npart", io.Error.Timeout), 16);
+	test.eqOk(t, f.readLine(), Some("ok"));
+	test.eqErr(t, f.readLine(), io.Error.Timeout);
+}
+
+// The in-memory pipe: a write waits for its reader, closing ends the
+// data, and a closed pipe says so.
+pub fn testPipeTable(t: *testing.T) {
+	val r, w = io.pipe();
+	val wrote = sync.atomicInt();
+	val writer = sync.spawn(() => {
+		for part in ["one ", "", "two ", "three"] {
+			if w.write(List<u8>(part)).isErr() {
+				return false;
+			}
+			wrote.add(1);
+		}
+		return w.close().isOk();
+	});
+	val buf = make(List<u8>, 2);
+	test.eqOk(t, r.read(buf), Some(2)); // a read smaller than a write takes part of it
+	test.eq(t, string(buf), "on");
+	test.eqOk(t, io.readText(r), "e two three");
+	test.isTrue(t, writer.wait());
+	test.eq(t, wrote.load(), i64(4));
+	test.eqOk(t, r.read(buf), None); // and stays ended
+	// Closed: writing fails, closing again is fine.
+	test.eqErr(t, w.write([1]), io.Error.Closed);
+	test.eqErr(t, w.write([]), io.Error.Closed);
+	test.ok(t, w.close());
+
+	// What is written is copied: the writer may reuse its bytes.
+	val r2, w2 = io.pipe();
+	val data = List<u8>("abc");
+	val t2 = sync.spawn(() => {
+		_ = w2.write(data);
+		data[0] = 'X';
+		_ = w2.write(data);
+		return w2.close().isOk();
+	});
+	test.eqOk(t, io.readText(r2), "abcXbc");
+	test.isTrue(t, t2.wait());
+
+	// A writer waiting for a reader when the pipe is closed is told so.
+	val _, w3 = io.pipe();
+	val blocked = sync.spawn(() => w3.write([1, 2, 3]));
+	_ = time.sleep(10 * time.Millisecond);
+	test.ok(t, w3.close());
+	test.eqErr(t, blocked.wait(), io.Error.Closed);
+
+	// Megabytes through it, from many writers, none lost.
+	val r4, w4 = io.pipe();
+	val writers = 8;
+	val done = sync.spawn(() => {
+		_ = sync.mapAll<int, int, io.Error>(make(List<int>, writers), _ => {
+			val piece = make(List<u8>, 1000);
+			for _ in 250 {
+				w4.write(piece)?;
+			}
+			return Ok(0);
+		});
+		return w4.close().isOk();
+	});
+	test.eqOk(t, io.copy(r4, io.discard()), i64(writers * 250 * 1000));
+	test.isTrue(t, done.wait());
+}
+
+// Descriptors: a real pipe's short reads and its end, a closed one, and
+// standard input's end.
+pub fn testFd(t: *testing.T) {
+	val r, w, e = host.pipe();
+	test.eq(t, int(e), 0);
+	val rd = io.Fd(r);
+	val wr = io.Fd(w);
+	test.ok(t, wr.write(List<u8>("hello")));
+	test.ok(t, wr.write([]));
+	val buf = make(List<u8>, 64);
+	test.eqOk(t, rd.read(buf[:0]), Some(0)); // no room asks for nothing
+	test.eqOk(t, rd.read(buf[:2]), Some(2));
+	test.eqOk(t, rd.read(buf), Some(3)); // what is there, not what was asked
+	// More than a pipe holds: written in parts while a task reads.
+	val reader = sync.spawn(() => io.readAll(rd).map(b => b.len()));
+	val big = make(List<u8>, 1 << 20);
+	test.ok(t, wr.write(big));
+	test.ok(t, wr.close());
+	test.eqOk(t, reader.wait(), 1 << 20);
+	test.eqOk(t, rd.read(buf), None); // the writer is gone: the end
+	test.ok(t, rd.close());
+	// Closed: reads, writes and another close all say so.
+	test.eqErr(t, rd.read(buf), io.Error.Closed);
+	test.eqErr(t, wr.write([1]), io.Error.Closed);
+	test.eqErr(t, rd.close(), io.Error.Closed);
+	test.eqErr(t, io.Fd(-1).read(buf), io.Error.Closed);
+	// Writing to a pipe nobody reads is an error, not the program's end.
+	val r2, w2, _ = host.pipe();
+	_ = host.close(r2);
+	test.eqErr(t, io.Fd(w2).write([1]), io.Error.Io(host.EPIPE));
+	_ = host.close(w2);
+	// Reading the wrong end.
+	val r3, w3, _ = host.pipe();
+	test.isTrue(t, io.Fd(w3).read(buf).isErr() && io.Fd(r3).write([1]).isErr());
+	_ = host.close(r3);
+	_ = host.close(w3);
+
+	test.eq(t, (io.stdin(), io.stdout(), io.stderr()), (io.Reader(io.Fd(0)), io.Writer(io.Fd(1)), io.Writer(io.Fd(2))));
+	test.ok(t, io.write(io.stdout(), ""));
+	test.ok(t, io.write(io.stderr(), ""));
+}

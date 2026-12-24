@@ -10,6 +10,7 @@
 // bodies cover the common cases.
 package io;
 
+import std.sys;
 import std.sys.host;
 
 // An Error says why a read or write failed.
@@ -206,7 +207,8 @@ pub fn lines(r: Reader) Stream<string, Error> {
 pub fn chunks(r: Reader, size: int = 65536) Stream<Bytes, Error> {
 	return stream<Bytes, Error>(emit => {
 		for {
-			val buf = make(List<u8>, size);
+			// (A piece of no bytes would be read without end.)
+			val buf = make(List<u8>, max(size, 1));
 			match r.read(buf) {
 				Ok(Some(n)) => {
 					if n > 0 && !emit(Bytes(buf[:n])) {
@@ -489,7 +491,7 @@ pub fn bufferedWriter(w: Writer, size: int = 4096) BufferedWriter {
 // Writer is read from the Reader. Closing the Writer ends the Reader's
 // data.
 pub fn pipe() (Reader, PipeWriter) {
-	val st = &PipeState(ch: make(chan Bytes));
+	val st = &PipeState(ch: make(chan Bytes), done: make(chan void));
 	return (&PipeReader(st, nil), PipeWriter(st));
 }
 
@@ -497,6 +499,10 @@ pub fn pipe() (Reader, PipeWriter) {
 // strings imports io, and sync imports strings (through time and text).
 struct PipeState {
 	ch: chan Bytes,
+	// done is closed when the writing end is.
+	done: chan void,
+	mu: sys.Mutex,
+	closed: bool,
 }
 
 struct PipeReader {
@@ -507,11 +513,12 @@ struct PipeReader {
 impl PipeReader {
 	pub fn read(&self, buf: List<u8>) Result<Option<int>, Error> {
 		if len(self.left) == 0 {
-			val b, ok = <-self.st.ch;
-			if !ok {
+			select {
+			case val b = <-self.st.ch:
+				self.left = b;
+			case <-self.st.done:
 				return Ok(None);
 			}
-			self.left = b;
 		}
 		val n = copy(buf, self.left);
 		self.left = self.left[n:];
@@ -525,20 +532,35 @@ pub struct PipeWriter {
 }
 
 impl PipeWriter {
-	// write sends data to the reading end, waiting until it is read.
+	// write sends data to the reading end, waiting until it is read. On
+	// a closed pipe it fails with Closed.
 	pub fn write(self, data: List<u8>) Result<void, Error> {
+		select {
+		case <-self.st.done:
+			return Err(Closed);
+		default:
+		}
 		if len(data) == 0 {
 			return Ok();
 		}
 		val b = make(List<u8>, len(data));
 		copy(b, data);
-		self.st.ch <- Bytes(b);
-		return Ok();
+		select {
+		case self.st.ch <- Bytes(b):
+			return Ok();
+		case <-self.st.done:
+			return Err(Closed);
+		}
 	}
 
-	// close ends the data of the reading end.
+	// close ends the data of the reading end; closing again does nothing.
 	pub fn close(self) Result<void, Error> {
-		close(self.st.ch);
+		self.st.mu.Lock();
+		if !self.st.closed {
+			self.st.closed = true;
+			close(self.st.done);
+		}
+		self.st.mu.Unlock();
 		return Ok();
 	}
 }
