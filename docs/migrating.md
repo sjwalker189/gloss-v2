@@ -251,6 +251,8 @@ last, which is a program that still builds, with a warning):
 | inside a package, `Scale(p)` for `fn scale`, `limit` for `const Limit`, `point` for `struct Point` | `write scale, not Scale: a name is written as it is declared` |
 | `p.Name`, `P(Name: v)`, `{Name: v}` or `<P Name="x"/>` for a field `name`; `s.url` or `s.Url` for a field `URL`, in the package or outside it | `write name, not Name: a field is written as it is declared` |
 | `c.Count`, uncalled, for a method `Count` beside a field `count`: the field | the method `Count`, as written: the two are different names |
+| inside a package, `Max(xs)` for its own `pub fn max` (a `pub` function named as a predeclared function or type), or `copy(a, b)` for its own `pub fn copy` where the predeclared `copy` doesn't take the arguments | `Max does not name this package's pub fn max, and max is the predeclared function here`: the package has no name for it. Rename the function, or move its body to a private function and call that from both (below) |
+| `New(s)` for a package's own `pub fn new` | `new(s)`: `new`, `close` and `complex` are not predeclared, so the name is the function's. (`new(s)` compiled before, and was Go's `new`: a pointer) |
 | `some(1)`, `ok(v)`, `err(e)`, `Inspect(x)`: the prelude's `Some`, `Ok`, `Err` and `inspect` by the other case | `write Some, not some: a name is written as it is declared` |
 | `c.Int`, `c.Cstring`, `c.Malloc(n)` for `std.c`'s `int`, `cstring` and `malloc`; `unsafe.Sizeof(x)`, `unsafe.Slice(p, n)` | `write c.int, not c.Int`; `write unsafe.sizeof, not unsafe.Sizeof` |
 | a pattern `Circle(radius: r)` for a variant `Circle(Radius: f64)`; a field name the variant doesn't have was not checked | `write Radius, not radius: a field is written as it is declared`, or `Circle has no field depth` |
@@ -281,6 +283,18 @@ than by a parameter's type, for which the same holds. To find them all:
 rg 'fn (String|Error|Format|DebugString|Unwrap|Is|As)\('
 ```
 
+A `pub` function named as a predeclared one is a warning now where it is
+declared (`max is the predeclared function inside this package, which
+cannot call its own pub fn max`), and the program builds. Other packages
+call it as before, `stats.max(xs)`. If its own package, its tests
+included, called it `Max`, give the body a private name:
+
+```gloss
+pub fn max(xs: List<int>) int { return largest(xs); }
+
+fn largest(xs: List<int>) int { ... } // what the package calls
+```
+
 A type of a package that a file doesn't import (the result of another
 package's function) follows the same rules now: its private fields are
 private there, and its methods and fields are written as declared.
@@ -307,9 +321,7 @@ dispatch cost what they did.
 Not changed: a `pub const` or `pub var` starts with a capital letter;
 `gloss test` finds `pub fn testName`, `pub fn TestName` and
 `fn TestName` (and examples as `pub fn exampleName` or
-`pub fn ExampleName`). A `pub` function named as a predeclared one
-(`pub fn max`) is still called `Max` inside its own package, where
-`max` alone is the predeclared function. The toolchain's packages that
+`pub fn ExampleName`). The toolchain's packages that
 keep Go's names (the code translated from Go, and the runtime's) find
 their names by either case, as before.
 

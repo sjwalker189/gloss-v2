@@ -347,11 +347,37 @@ followed by `~`, and a `pub` method declared without one under its
 name with a capital letter: `main.T.Get~` is `fn Get` in a stack
 trace, and `main.T.Get` is `pub fn get`.
 
-There is one name with two spellings. A `pub` function named as a
-predeclared function or type (`pub fn max`, `pub fn int`) does not hide
-it in its own package: there the bare name stays the predeclared one,
-and the package calls its own function with a capital letter,
-`Max(xs)`. Other packages write it as declared, `slices.max(xs)`.
+A `pub` function named as a [predeclared](#predeclared-names) function
+or type (`pub fn max`, `pub fn int`) does not hide it in its own
+package: there the bare name stays the predeclared one, and nothing
+names the package's own function. Declaring one is a warning, and using
+it in its package is an error, whether as a call that the predeclared
+one doesn't take, as a value or as `Max(xs)`. Other packages write it as
+declared, `slices.max(xs)`. A package that needs the function itself
+puts its body in a private one, which both it and the `pub` one call;
+otherwise give it another name.
+
+```gloss-error
+pub fn max(xs: List<int>) int {
+	var most = xs[0];
+	for x in xs {
+		most = max(most, x);
+	}
+	return most;
+}
+
+fn main() {
+	_ = max([1, 5, 3]);
+}
+```
+
+```output
+warning: max is the predeclared function inside this package, which cannot call its own pub fn max: rename it, or put its body in a private function for the package to call
+max is the predeclared function inside this package, which cannot call its own pub fn max: rename the function, or call a private function that has its body
+```
+
+A method or a field may have such a name: it is always written after a
+dot.
 
 The toolchain's own packages that were translated from Go, and the
 runtime's, keep Go's names and find them by either case of the first
@@ -883,7 +909,9 @@ lower-case one: `testing(t)` is not a test.
 
 Names are looked up from the innermost block outwards: the block, the
 blocks and function around it, the file's imports, the package, and
-last the predeclared names ([Predeclared names](#predeclared-names)).
+last the predeclared names ([Predeclared names](#predeclared-names)),
+which a `pub` function of the package does not hide
+([Names](#names)).
 A name is in scope from the end of its declaration to the end of its
 block; package-level names are in scope everywhere in the package.
 
