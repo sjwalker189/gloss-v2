@@ -1,0 +1,410 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http;
+
+// Requests a server must refuse, and how it frames what it accepts: the
+// shapes of request smuggling (RFC 9112, 6.3 and 11.2), the limits on a
+// request's head and body, and the connection's fate after each. Every
+// request is written to a server on loopback as bytes, so nothing of
+// the client's own care is in the way.
+
+import std.io;
+import std.log;
+import std.net;
+import std.sync;
+import std.test;
+import std.testing;
+import std.text as txt;
+import std.time;
+
+// talk sends request and returns what the server answers until it
+// closes the connection, which it must do within ten seconds.
+fn talk(t: *testing.T, srv: TestServer, request: string) string {
+	val addr = test.ok(t, net.parseAddress(srv.url[len("http://"):]));
+	val c = test.ok(t, net.connect(addr.host, addr.port));
+	defer c.close();
+	// (A server that answers and closes early may refuse the rest.)
+	_ = c.write(List<u8>(request));
+	match sync.withTimeout(10 * time.Second, () => io.readAll(c)) {
+		Ok(b) => return string(b),
+		Err(e) => {
+			t.error(`the connection was not closed after ${txt.quote(txt.truncate(request, 120))}: ${e}`);
+			return "";
+		},
+	}
+}
+
+// statuses returns the status codes of the responses in an answer. (No
+// body in these tests holds "HTTP/1.1 ".)
+fn statuses(answer: string) List<string> {
+	var out: List<string> = [];
+	for i, part in txt.split(answer, "HTTP/1.1 ").collect() {
+		if i > 0 && len(part) >= 3 {
+			out.push(part[:3]);
+		}
+	}
+	return out;
+}
+
+// A server that counts the requests its handlers see.
+struct Counted {
+	srv: TestServer,
+	seen: sync.AtomicInt,
+	smuggled: sync.AtomicInt,
+}
+
+fn countingServer(set: fn(s: *Server) = s => {}) Counted {
+	val seen = sync.atomicInt();
+	val smuggled = sync.atomicInt();
+	val app = Router().
+		get("/hello", _ => {
+			_ = seen.add(1);
+			return Ok(text("hi"));
+		}).
+		post("/echo", req => {
+			val body = req.text()?;
+			_ = seen.add(1);
+			return Ok(text("[" + body + "]"));
+		}).
+		post("/ignore", _ => {
+			_ = seen.add(1);
+			return Ok(text("ignored"));
+		}).
+		any("/smuggled", _ => {
+			_ = smuggled.add(1);
+			return Ok(text("smuggled"));
+		});
+	val l = net.listen(0, "127.0.0.1").expect("listen on a local port");
+	val srv = newServer(handlerOf(app), 0);
+	set(srv);
+	go fn() { _ = runServer(srv, l); }();
+	return Counted(TestServer(url: "http://" + l.address().string(), srv: srv, l: l), seen, smuggled);
+}
+
+// What follows a request in the same write: if the server took the
+// request's body to end somewhere else than it does, this is read as a
+// request of its own, or the server answers twice.
+const follower = "GET /smuggled HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+
+struct Refused {
+	name: string,
+	request: string,
+	status: string,
+}
+
+pub fn testAmbiguousFramingIsRefused(t: *testing.T) {
+	val post = "POST /echo HTTP/1.1\r\nHost: x\r\n";
+	val chunked = post + "Transfer-Encoding: chunked\r\n\r\n";
+	val cases = [
+		// Content-Length and Transfer-Encoding together.
+		Refused("CL then TE", post + "Content-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", "400"),
+		Refused("TE then CL", post + "Transfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n0\r\n\r\n", "400"),
+		Refused("TE and CL 0", post + "Transfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n0\r\n\r\n", "400"),
+		// Content-Length more than once, or not a number.
+		Refused("CL twice, differing", post + "Content-Length: 0\r\nContent-Length: 44\r\n\r\n", "400"),
+		Refused("CL twice, differing, other order", post + "Content-Length: 44\r\nContent-Length: 0\r\n\r\n", "400"),
+		Refused("CL list", post + "Content-Length: 0, 0\r\n\r\n", "400"),
+		Refused("CL plus sign", post + "Content-Length: +0\r\n\r\n", "400"),
+		Refused("CL minus zero", post + "Content-Length: -0\r\n\r\n", "400"),
+		Refused("CL negative", post + "Content-Length: -1\r\n\r\n", "400"),
+		Refused("CL hex", post + "Content-Length: 0x0\r\n\r\n", "400"),
+		Refused("CL inner space", post + "Content-Length: 0 0\r\n\r\n", "400"),
+		Refused("CL underscore", post + "Content-Length: 1_0\r\n\r\n0123456789", "400"),
+		Refused("CL decimal point", post + "Content-Length: 0.0\r\n\r\n", "400"),
+		Refused("CL exponent", post + "Content-Length: 0e0\r\n\r\n", "400"),
+		Refused("CL empty", post + "Content-Length:\r\n\r\n", "400"),
+		Refused("CL overflow", post + "Content-Length: 18446744073709551616\r\n\r\n", "400"),
+		Refused("CL 2^63", post + "Content-Length: 9223372036854775808\r\n\r\n", "400"),
+		Refused("CL vertical tab", post + "Content-Length: \x0b0\r\n\r\n", "400"),
+		// Transfer-Encoding that is not exactly chunked.
+		Refused("TE gzip, chunked", post + "Transfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n", "501"),
+		Refused("TE chunked, chunked", post + "Transfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n", "501"),
+		Refused("TE chunked, identity", post + "Transfer-Encoding: chunked, identity\r\n\r\n0\r\n\r\n", "501"),
+		Refused("TE identity", post + "Transfer-Encoding: identity\r\n\r\n", "501"),
+		Refused("TE xchunked", post + "Transfer-Encoding: xchunked\r\n\r\n0\r\n\r\n", "501"),
+		Refused("TE twice", post + "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", "501"),
+		Refused("TE twice, second identity", post + "Transfer-Encoding: chunked\r\nTransfer-Encoding: identity\r\n\r\n0\r\n\r\n", "501"),
+		Refused("TE empty", post + "Transfer-Encoding:\r\n\r\n", "501"),
+		Refused("TE with a vertical tab", post + "Transfer-Encoding: \x0bchunked\r\n\r\n0\r\n\r\n", "400"),
+		Refused("TE with a form feed after", post + "Transfer-Encoding: chunked\x0c\r\n\r\n0\r\n\r\n", "400"),
+		Refused("TE name with a space", post + "Transfer-Encoding : chunked\r\n\r\n0\r\n\r\n", "400"),
+		Refused("TE name with a tab", post + "Transfer-Encoding\t: chunked\r\n\r\n0\r\n\r\n", "400"),
+		Refused("TE folded", post + "Transfer-Encoding:\r\n chunked\r\n\r\n0\r\n\r\n", "400"),
+		Refused("TE in HTTP/1.0", "POST /echo HTTP/1.0\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", "400"),
+		// Chunk sizes.
+		Refused("chunk size not hex", chunked + "g\r\nabc\r\n0\r\n\r\n", "400"),
+		Refused("chunk size empty", chunked + "\r\nabc\r\n0\r\n\r\n", "400"),
+		Refused("chunk size 0x", chunked + "0x3\r\nabc\r\n0\r\n\r\n", "400"),
+		Refused("chunk size plus", chunked + "+3\r\nabc\r\n0\r\n\r\n", "400"),
+		Refused("chunk size minus", chunked + "-3\r\nabc\r\n0\r\n\r\n", "400"),
+		Refused("chunk size leading space", chunked + " 3\r\nabc\r\n0\r\n\r\n", "400"),
+		Refused("chunk size inner space", chunked + "3 3\r\nabc\r\n0\r\n\r\n", "400"),
+		Refused("chunk size 16 digits", chunked + "0000000000000003\r\nabc\r\n0\r\n\r\n", "400"),
+		Refused("chunk size 2^64", chunked + "10000000000000000\r\nabc\r\n0\r\n\r\n", "400"),
+		Refused("chunk size bare LF", chunked + "3\nabc\r\n0\r\n\r\n", "400"),
+		Refused("chunk data without CRLF", chunked + "3\r\nabcd\r\n0\r\n\r\n", "400"),
+		Refused("chunk data ending in bare LF", chunked + "3\r\nabc\n0\r\n\r\n", "400"),
+		Refused("chunk extension with a bare LF", chunked + "3;a=b\n\r\nabc\r\n0\r\n\r\n", "400"),
+		Refused("chunk extension with a bare CR", chunked + "3;a=\rb\r\nabc\r\n0\r\n\r\n", "400"),
+		Refused("chunk extension with a NUL", chunked + "3;a=\x00\r\nabc\r\n0\r\n\r\n", "400"),
+		Refused("last chunk with bare LFs", chunked + "3\r\nabc\r\n0\n\n", "400"),
+		Refused("trailer without a colon", chunked + "0\r\nnot a field\r\n\r\n", "400"),
+		Refused("trailer name with a space", chunked + "0\r\nX y: 1\r\n\r\n", "400"),
+		Refused("too many trailers", chunked + "0\r\n" + txt.repeat("T: 1\r\n", 100) + "\r\n", "400"),
+		Refused("trailer too long", chunked + "0\r\nT: " + txt.repeat("a", 20000) + "\r\n\r\n", "400"),
+		// The head.
+		Refused("folded field", "GET /hello HTTP/1.1\r\nHost: x\r\nX-A: 1\r\n 2\r\n\r\n", "400"),
+		Refused("folded first field", "GET /hello HTTP/1.1\r\n Host: x\r\n\r\n", "400"),
+		Refused("field without a colon", "GET /hello HTTP/1.1\r\nHost: x\r\nnonsense\r\n\r\n", "400"),
+		Refused("empty field name", "GET /hello HTTP/1.1\r\nHost: x\r\n: 1\r\n\r\n", "400"),
+		Refused("field name with a space", "GET /hello HTTP/1.1\r\nHost: x\r\nX A: 1\r\n\r\n", "400"),
+		Refused("field name with a paren", "GET /hello HTTP/1.1\r\nHost: x\r\nX(A): 1\r\n\r\n", "400"),
+		Refused("field name not ASCII", "GET /hello HTTP/1.1\r\nHost: x\r\nX-\xc3\xa9: 1\r\n\r\n", "400"),
+		Refused("NUL in a field name", "GET /hello HTTP/1.1\r\nHost: x\r\nX\x00A: 1\r\n\r\n", "400"),
+		Refused("NUL in a value", "GET /hello HTTP/1.1\r\nHost: x\r\nX-A: 1\x002\r\n\r\n", "400"),
+		Refused("bare CR in a value", "GET /hello HTTP/1.1\r\nHost: x\r\nX-A: 1\rX-B: 2\r\n\r\n", "400"),
+		Refused("CR CR LF", "GET /hello HTTP/1.1\r\nHost: x\r\r\n\r\n", "400"),
+		Refused("escape in a value", "GET /hello HTTP/1.1\r\nHost: x\r\nX-A: \x1b[31m\r\n\r\n", "400"),
+		Refused("NUL in the request line", "GET /hel\x00lo HTTP/1.1\r\nHost: x\r\n\r\n", "400"),
+		// The request line.
+		Refused("no version", "GET /hello\r\nHost: x\r\n\r\n", "400"),
+		Refused("two spaces", "GET  /hello HTTP/1.1\r\nHost: x\r\n\r\n", "400"),
+		Refused("tab for a space", "GET\t/hello HTTP/1.1\r\nHost: x\r\n\r\n", "400"),
+		Refused("trailing space", "GET /hello HTTP/1.1 \r\nHost: x\r\n\r\n", "400"),
+		Refused("four parts", "GET /hello world HTTP/1.1\r\nHost: x\r\n\r\n", "400"),
+		Refused("method not a token", "G@T /hello HTTP/1.1\r\nHost: x\r\n\r\n", "400"),
+		Refused("HTTP/2.0", "GET /hello HTTP/2.0\r\nHost: x\r\n\r\n", "505"),
+		Refused("HTTP/1.2", "GET /hello HTTP/1.2\r\nHost: x\r\n\r\n", "505"),
+		Refused("HTTP/1.10", "GET /hello HTTP/1.10\r\nHost: x\r\n\r\n", "505"),
+		Refused("lower-case version", "GET /hello http/1.1\r\nHost: x\r\n\r\n", "400"),
+		Refused("no version name", "GET /hello FTP/1.1\r\nHost: x\r\n\r\n", "400"),
+		Refused("target not a path or URL", "GET hello HTTP/1.1\r\nHost: x\r\n\r\n", "400"),
+		Refused("target of another scheme", "GET ftp://x/hello HTTP/1.1\r\nHost: x\r\n\r\n", "400"),
+		Refused("asterisk for GET", "GET * HTTP/1.1\r\nHost: x\r\n\r\n", "400"),
+		Refused("CONNECT", "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n", "501"),
+		// Host.
+		Refused("no Host", "GET /hello HTTP/1.1\r\n\r\n", "400"),
+		Refused("empty Host", "GET /hello HTTP/1.1\r\nHost:\r\n\r\n", "400"),
+		Refused("two Hosts", "GET /hello HTTP/1.1\r\nHost: x\r\nHost: y\r\n\r\n", "400"),
+		Refused("Host with a path", "GET /hello HTTP/1.1\r\nHost: x/smuggled?\r\n\r\n", "400"),
+		Refused("Host with a query", "GET /hello HTTP/1.1\r\nHost: x?a=\r\n\r\n", "400"),
+		Refused("Host with a fragment", "GET /hello HTTP/1.1\r\nHost: x#\r\n\r\n", "400"),
+		Refused("Host with user information", "GET /hello HTTP/1.1\r\nHost: a@x\r\n\r\n", "400"),
+		Refused("Host with a space", "GET /hello HTTP/1.1\r\nHost: x y\r\n\r\n", "400"),
+	];
+	val c = log.withSink(log.discard(), () => countingServer());
+	defer c.srv.close();
+	for cs in cases {
+		t.run(cs.name, t => {
+			val before = c.seen.load();
+			val answer = talk(t, c.srv, cs.request + follower);
+			// One response, the refusal, and then the connection closed:
+			// what followed the request was not read as another.
+			test.eq(t, statuses(answer), [cs.status]);
+			test.contains(t, answer, "Connection: close\r\n");
+			test.eq(t, c.seen.load(), before);
+		});
+	}
+	test.eq(t, c.smuggled.load(), 0);
+}
+
+struct Accepted {
+	name: string,
+	request: string,
+	body: string,
+}
+
+pub fn testFramingAccepted(t: *testing.T) {
+	val post = "POST /echo HTTP/1.1\r\nHost: x\r\nConnection: close\r\n";
+	val chunked = post + "Transfer-Encoding: chunked\r\n\r\n";
+	val cases = [
+		Accepted("Content-Length", post + "Content-Length: 3\r\n\r\nabc", "[abc]"),
+		Accepted("Content-Length with leading zeros", post + "Content-Length: 003\r\n\r\nabc", "[abc]"),
+		Accepted("Content-Length with spaces around", post + "Content-Length: \t 3 \t\r\n\r\nabc", "[abc]"),
+		Accepted("Content-Length twice, the same", post + "Content-Length: 3\r\nContent-Length: 3\r\n\r\nabc", "[abc]"),
+		Accepted("no body", post + "\r\n", "[]"),
+		Accepted("Content-Length 0", post + "Content-Length: 0\r\n\r\n", "[]"),
+		Accepted("chunked", chunked + "3\r\nabc\r\n0\r\n\r\n", "[abc]"),
+		Accepted("Chunked in capitals", post + "Transfer-Encoding: CHUNKED\r\n\r\n3\r\nabc\r\n0\r\n\r\n", "[abc]"),
+		Accepted("chunk sizes in hex, either case", chunked + "a\r\n0123456789\r\nB\r\n0123456789a\r\n0\r\n\r\n", "[01234567890123456789a]"),
+		Accepted("chunk size with leading zeros", chunked + "0003\r\nabc\r\n000\r\n\r\n", "[abc]"),
+		Accepted("chunk extensions", chunked + "3;a=b;c\r\nabc\r\n0;last\r\n\r\n", "[abc]"),
+		Accepted("chunk extension after a space", chunked + "3 ;a=b\r\nabc\r\n0\r\n\r\n", "[abc]"),
+		Accepted("trailer", chunked + "3\r\nabc\r\n0\r\nX-Checksum: 1\r\nX-Other: 2\r\n\r\n", "[abc]"),
+		Accepted("chunk data that looks like framing", chunked + "9\r\n0\r\n\r\nGET \r\n0\r\n\r\n", "[0\r\n\r\nGET ]"),
+		Accepted("empty chunked body", chunked + "0\r\n\r\n", "[]"),
+		// A lone LF ends a line of the head (RFC 9112, 2.2 allows it).
+		Accepted("bare LF in the head", "POST /echo HTTP/1.1\nHost: x\nConnection: close\nContent-Length: 3\n\nabc", "[abc]"),
+		Accepted("blank lines before the request", "\r\n\r\n" + post + "Content-Length: 3\r\n\r\nabc", "[abc]"),
+		Accepted("no space after the colon", "POST /echo HTTP/1.1\r\nHost:x\r\nConnection:close\r\nContent-Length:3\r\n\r\nabc", "[abc]"),
+		Accepted("HTTP/1.0", "POST /echo HTTP/1.0\r\nContent-Length: 3\r\n\r\nabc", "[abc]"),
+		Accepted("a whole URL as the target", "POST http://other.example/echo HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 3\r\n\r\nabc", "[abc]"),
+	];
+	val c = countingServer();
+	defer c.srv.close();
+	for cs in cases {
+		t.run(cs.name, t => {
+			val answer = talk(t, c.srv, cs.request);
+			test.eq(t, statuses(answer), ["200"]);
+			test.isTrue(t, txt.endsWith(answer, "\r\n\r\n" + cs.body), `the answer is ${txt.quote(answer)}`);
+		});
+	}
+}
+
+pub fn testHeadLimits(t: *testing.T) {
+	val c = countingServer();
+	defer c.srv.close();
+	val get = "GET /hello HTTP/1.1\r\nHost: x\r\n";
+	val end = "Connection: close\r\n\r\n";
+
+	// 199 fields are answered; 201 are too many.
+	test.eq(t, statuses(talk(t, c.srv, get + txt.repeat("X-A: 1\r\n", 197) + end)), ["200"]);
+	test.eq(t, statuses(talk(t, c.srv, get + txt.repeat("X-A: 1\r\n", 201) + end + follower)), ["431"]);
+	// A field of 60 KiB is answered; one of 70 KiB is too long, and so
+	// are 20 of 60 KiB together (1 MiB in all is the limit).
+	val big = "X-Big: " + txt.repeat("a", 60 << 10) + "\r\n";
+	test.eq(t, statuses(talk(t, c.srv, get + big + end)), ["200"]);
+	test.eq(t, statuses(talk(t, c.srv, get + "X-Big: " + txt.repeat("a", 70 << 10) + "\r\n" + end + follower)), ["431"]);
+	test.eq(t, statuses(talk(t, c.srv, get + txt.repeat(big, 20) + end + follower)), ["431"]);
+	// A request line of 8 KiB at most.
+	test.eq(t, statuses(talk(t, c.srv, "GET /hello?" + txt.repeat("a", 4000) + " HTTP/1.1\r\nHost: x\r\n" + end)), ["200"]);
+	test.eq(t, statuses(talk(t, c.srv, "GET /hello?" + txt.repeat("a", 9000) + " HTTP/1.1\r\nHost: x\r\n" + end + follower)), ["414"]);
+	// A head that never ends, without a line break at all.
+	test.eq(t, statuses(talk(t, c.srv, txt.repeat("a", 100 << 10))), ["414"]);
+	test.eq(t, c.smuggled.load(), 0);
+}
+
+pub fn testBodyLimit(t: *testing.T) {
+	val c = log.withSink(log.discard(), () => countingServer());
+	defer c.srv.close();
+	val limit = int(maxBodyBytes);
+	val head = "POST /echo HTTP/1.1\r\nHost: x\r\nConnection: close\r\n";
+	// A body of the limit is read whole.
+	val atLimit = talk(t, c.srv, head + "Content-Length: " + txt.fromInt(i64(limit)) + "\r\n\r\n" + txt.repeat("a", limit));
+	test.eq(t, statuses(atLimit), ["200"]);
+	test.contains(t, atLimit, "Content-Length: " + txt.fromInt(i64(limit + 2)) + "\r\n");
+	// One byte more is refused, not cut short: by its declared length,
+	test.eq(t, statuses(talk(t, c.srv, head + "Content-Length: " + txt.fromInt(i64(limit + 1)) + "\r\n\r\n" + txt.repeat("a", limit + 1) + follower)), ["413"]);
+	// and in chunks, where the length is known only by reading.
+	val piece = "10000\r\n" + txt.repeat("a", 65536) + "\r\n";
+	val over = txt.repeat(piece, limit / 65536) + "1\r\na\r\n0\r\n\r\n";
+	test.eq(t, statuses(talk(t, c.srv, head + "Transfer-Encoding: chunked\r\n\r\n" + over + follower)), ["413"]);
+	// A handler that doesn't read a small body leaves the connection
+	// usable; one that leaves a large body unread has it closed.
+	val small = talk(t, c.srv, "POST /ignore HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello" + "GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+	test.eq(t, statuses(small), ["200", "200"]);
+	val large = talk(t, c.srv, "POST /ignore HTTP/1.1\r\nHost: x\r\nContent-Length: 1048576\r\n\r\n" + txt.repeat("a", 1 << 20) + follower);
+	test.eq(t, statuses(large), ["200"]);
+	test.contains(t, large, "Connection: close\r\n");
+	test.eq(t, c.smuggled.load(), 0);
+}
+
+pub fn testSlowHeadTimesOut(t: *testing.T) {
+	// A client that sends part of a head and stalls (slowloris) is
+	// answered 408 when the head's time is up, and the connection closed.
+	val c = countingServer(s => {
+		s.headerTimeout = 150 * time.Millisecond;
+		s.idleTimeout = 150 * time.Millisecond;
+	});
+	defer c.srv.close();
+	val start = time.now();
+	test.eq(t, statuses(talk(t, c.srv, "GET /hello HTTP/1.1\r\nHost: x\r\nX-Slow: ")), ["408"]);
+	test.eq(t, statuses(talk(t, c.srv, "GET /hel")), ["408"]);
+	// A connection that sends nothing is told so too (RFC 9110, 15.5.9
+	// lets a server say 408 on an idle connection), and so is a kept
+	// connection whose next request doesn't come, or stalls.
+	test.eq(t, statuses(talk(t, c.srv, "")), ["408"]);
+	test.eq(t, statuses(talk(t, c.srv, "GET /hello HTTP/1.1\r\nHost: x\r\n\r\n")), ["200", "408"]);
+	test.eq(t, statuses(talk(t, c.srv, "GET /hello HTTP/1.1\r\nHost: x\r\n\r\nGET /hello HTT")), ["200", "408"]);
+	test.isTrue(t, time.since(start) < 8 * time.Second, "the head's timeout is not the one set");
+	test.eq(t, c.seen.load(), 2);
+}
+
+pub fn testKeepAliveAndPipelining(t: *testing.T) {
+	val c = countingServer();
+	defer c.srv.close();
+	val last = "GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+	// Requests written together are answered in order.
+	val piped = talk(t, c.srv, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\none" + "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\ntwo\r\n0\r\n\r\n" + "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nthree" + last);
+	test.eq(t, statuses(piped), ["200", "200", "200", "200"]);
+	val one = test.some(t, txt.indexOf(piped, "[one]"));
+	val two = test.some(t, txt.indexOf(piped, "[two]"));
+	val three = test.some(t, txt.indexOf(piped, "[three]"));
+	test.isTrue(t, one < two && two < three, "answers out of order");
+	// A handler's error (a 404, a 405) is an answer like any other: the
+	// connection goes on. A refused request ends it.
+	test.eq(t, statuses(talk(t, c.srv, "GET /missing HTTP/1.1\r\nHost: x\r\n\r\n" + "DELETE /hello HTTP/1.1\r\nHost: x\r\n\r\n" + last)), ["404", "405", "200"]);
+	test.eq(t, statuses(talk(t, c.srv, "GET /hello HTTP/1.1\r\nHost: x\r\n\r\n" + "GET /hello HTTP/1.1\r\nHost: x\r\nContent-Length: x\r\n\r\n" + last)), ["200", "400"]);
+	// HTTP/1.0 closes unless asked to keep the connection; 1.1 keeps it
+	// unless asked to close.
+	test.eq(t, statuses(talk(t, c.srv, "GET /hello HTTP/1.0\r\n\r\n" + last)), ["200"]);
+	test.eq(t, statuses(talk(t, c.srv, "GET /hello HTTP/1.0\r\nConnection: keep-alive\r\n\r\n" + last)), ["200", "200"]);
+	test.eq(t, statuses(talk(t, c.srv, "GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n" + last)), ["200"]);
+	// The body's end is where the next request starts, whatever the body
+	// holds.
+	val inner = "GET /smuggled HTTP/1.1\r\nHost: x\r\n\r\n";
+	val wrapped = talk(t, c.srv, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: " + txt.fromInt(i64(len(inner))) + "\r\n\r\n" + inner + last);
+	test.eq(t, statuses(wrapped), ["200", "200"]);
+	test.eq(t, c.smuggled.load(), 0);
+}
+
+pub fn testBodilessResponses(t: *testing.T) {
+	val app = Router().
+		get("/text", _ => Ok(text("body"))).
+		get("/none", _ => Ok(noContent())).
+		get("/none-with-text", _ => Ok(text("must not be sent").withStatus(204))).
+		get("/unchanged", _ => Ok(text("must not be sent").withStatus(304))).
+		get("/chunks", _ => Ok(chunks(streamOf<Bytes, Error>([Bytes("ab"), Bytes("cd")].iter())))).
+		post("/continue", req => Ok(text(req.text()?)));
+	val srv = testServer(app);
+	defer srv.close();
+	val next = "GET /text HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+	val tail = "HTTP/1.1 200 OK\r\n";
+
+	// HEAD: the header fields GET would have, and no body; the next
+	// response follows at once.
+	val head = talk(t, srv, "HEAD /text HTTP/1.1\r\nHost: x\r\n\r\n" + next);
+	test.eq(t, statuses(head), ["200", "200"]);
+	test.contains(t, head, "Content-Length: 4\r\n");
+	test.eq(t, txt.count(head, "body"), 1);
+	val headChunks = talk(t, srv, "HEAD /chunks HTTP/1.1\r\nHost: x\r\n\r\n" + next);
+	test.eq(t, statuses(headChunks), ["200", "200"]);
+	test.isTrue(t, !txt.contains(headChunks, "ab"), "a HEAD response has a body");
+
+	// 204: no body and no Content-Length, even if the handler gave one.
+	for path in ["/none", "/none-with-text"] {
+		val r = talk(t, srv, "GET " + path + " HTTP/1.1\r\nHost: x\r\n\r\n" + next);
+		test.eq(t, statuses(r), ["204", "200"]);
+		val first = r[:test.some(t, txt.indexOf(r, tail))];
+		test.isTrue(t, !txt.contains(first, "Content-Length") && !txt.contains(first, "Transfer-Encoding"), `a 204 says a length: ${txt.quote(first)}`);
+		test.isTrue(t, txt.endsWith(first, "\r\n\r\n") && !txt.contains(r, "must not"), "a 204 has a body");
+	}
+	// 304: no body.
+	val unchanged = talk(t, srv, "GET /unchanged HTTP/1.1\r\nHost: x\r\n\r\n" + next);
+	test.eq(t, statuses(unchanged), ["304", "200"]);
+	test.isTrue(t, !txt.contains(unchanged, "must not"), "a 304 has a body");
+
+	// A chunked response, as written.
+	val ch = talk(t, srv, "GET /chunks HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+	test.contains(t, ch, "Transfer-Encoding: chunked\r\n");
+	test.isTrue(t, !txt.contains(ch, "Content-Length"), "chunked and a length");
+	test.isTrue(t, txt.endsWith(ch, "\r\n\r\n2\r\nab\r\n2\r\ncd\r\n0\r\n\r\n"), `the chunks are ${txt.quote(ch)}`);
+
+	// Expect: 100-continue is answered before the body is read, when
+	// there is one to read.
+	val cont = talk(t, srv, "POST /continue HTTP/1.1\r\nHost: x\r\nConnection: close\r\nExpect: 100-continue\r\nContent-Length: 3\r\n\r\nabc");
+	test.isTrue(t, txt.startsWith(cont, "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n"), `the answer is ${txt.quote(cont)}`);
+	test.isTrue(t, txt.endsWith(cont, "abc"));
+	val none = talk(t, srv, "POST /continue HTTP/1.1\r\nHost: x\r\nConnection: close\r\nExpect: 100-continue\r\nContent-Length: 0\r\n\r\n");
+	test.eq(t, statuses(none), ["200"]);
+	// The client reads past a 100 Continue (and the rest of this test's
+	// responses) to the answer.
+	test.eq(t, test.ok(t, client().send(request("POST", srv.url + "/continue").withBody("xyz").withHeader("Expect", "100-continue"))).text(), "xyz");
+	test.eq(t, test.ok(t, get(srv.url + "/none-with-text")).text(), "");
+	test.eq(t, test.ok(t, get(srv.url + "/unchanged")).text(), "");
+	test.eq(t, test.ok(t, get(srv.url + "/chunks")).text(), "abcd");
+	test.eq(t, test.ok(t, client().send(request("HEAD", srv.url + "/text"))).text(), "");
+	test.eq(t, test.ok(t, get(srv.url + "/text")).text(), "body");
+}

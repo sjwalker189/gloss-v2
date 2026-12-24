@@ -29,6 +29,25 @@
 // in its context, so sql, http's client and time.sleep stop with it.
 // serve stops, finishing the requests in flight, when its context is
 // cancelled.
+//
+// # Limits
+//
+// The server bounds what a client can make it hold or wait for:
+//
+//   - a request line of 8 KiB (414), a header field of 64 KiB, and 200
+//     fields or 1 MiB of them in all (431);
+//   - 10 seconds for a connection's first request head to arrive (408),
+//     120 seconds between requests on a kept connection;
+//   - Request.bytes, text, json and form read a body of 10 MiB at most
+//     (413); Request.body has no limit, for uploads the handler bounds;
+//   - a chunked body's trailer of 32 fields or 16 KiB;
+//   - a WebSocket message of 64 MiB, whole or in fragments (close code
+//     1009), and control frames of 125 bytes (1002).
+//
+// A request whose framing two readers could take two ways is refused
+// with 400 and its connection closed, never guessed at: see bodyOf in
+// proto.gl. A response whose header fields hold a CR, LF or other
+// control character is not sent: the client gets a 500.
 package http;
 
 import std.fs;
@@ -179,12 +198,32 @@ impl Request {
 		return url.decodeQuery<T>(q).mapErr(e => Error.Decode(e));
 	}
 
-	// text reads the body as text (at most 10 MB).
+	// text reads the body as text (at most 10 MB; a longer one is a 413).
 	pub fn text(self) Result<string, Error> { return self.bytes().map(b => string(b)); }
 
-	// bytes reads the body (at most 10 MB).
+	// bytes reads the body (at most 10 MB; a longer one is a 413, and a
+	// malformed one a 400).
 	pub fn bytes(self) Result<Bytes, Error> {
-		return io.readAll(io.limit(self.bodyReader(), 10 << 20)).mapErr(e => Error.Io(e));
+		val tooLarge = Error.Status(413, "request body larger than 10 MB");
+		if self.body != nil && self.body.kind == BodyKind.Length && self.body.remaining > maxBodyBytes {
+			return Err(tooLarge);
+		}
+		match io.readAll(io.limit(self.bodyReader(), maxBodyBytes + 1)) {
+			Ok(data) => {
+				// (One byte past the limit was asked for, to tell a body
+				// of the limit from a longer one cut short.)
+				if i64(len(data)) > maxBodyBytes {
+					return Err(tooLarge);
+				}
+				return Ok(data);
+			},
+			Err(e) => {
+				if self.body != nil && self.body.malformed {
+					return Err(Status(400, "malformed request body: " + e.error()));
+				}
+				return Err(Error.Io(e));
+			},
+		}
 	}
 
 	// body returns the body as it arrives, for large uploads.
@@ -214,6 +253,9 @@ impl Request {
 		return None;
 	}
 }
+
+// The longest body Request.bytes (and text, json, form) reads.
+const maxBodyBytes: i64 = 10 << 20;
 
 // boundaryOf returns the boundary parameter of a multipart content type.
 fn boundaryOf(ct: string) Option<string> {
@@ -482,7 +524,7 @@ pub fn serve(app: Handler | Router, port: int = 8080, host: string = "", timeout
 
 // serveOn answers HTTP requests from listener l, as serve does.
 pub fn serveOn(l: net.Listener, app: Handler | Router, timeout: time.Duration = 30 * time.Second) Result<void, net.Error> {
-	val srv = &Server(handler: handlerOf(app), timeout: timeout, conns: sync.guard(make(Map<int, ConnState>)), stopping: sync.atomicInt(), nextId: sync.atomicInt());
+	val srv = newServer(handlerOf(app), timeout);
 	val c = Gloss_current();
 	if c.done != nil {
 		val done = c.done;
@@ -506,6 +548,15 @@ struct Server {
 	conns: sync.Guarded<Map<int, ConnState>>,
 	stopping: sync.AtomicInt,
 	nextId: sync.AtomicInt,
+	// headerTimeout is how long a new connection's first request head
+	// may take to arrive; idleTimeout how long a kept connection may
+	// wait for its next.
+	headerTimeout: time.Duration,
+	idleTimeout: time.Duration,
+}
+
+fn newServer(handler: Handler, timeout: time.Duration) *Server {
+	return &Server(handler: handler, timeout: timeout, conns: sync.guard(make(Map<int, ConnState>)), stopping: sync.atomicInt(), nextId: sync.atomicInt(), headerTimeout: headerTimeout, idleTimeout: idleTimeout);
 }
 
 fn runServer(srv: *Server, l: net.Listener) Result<void, net.Error> {
@@ -583,7 +634,7 @@ fn serveConn(srv: *Server, id: int, conn: net.Conn) {
 			return;
 		}
 		// Waiting for a request: the idle timeout, then the header's.
-		val head = readHeadWithin(br, if first { headerTimeout } else { idleTimeout });
+		val head = readHeadWithin(br, if first { srv.headerTimeout } else { srv.idleTimeout });
 		first = false;
 		var h = Head("", Headers([]));
 		match head {
@@ -617,22 +668,72 @@ fn writeHeadError(conn: net.Conn, e: HeadError) {
 	val msg = "HTTP/1.1 " + txt.fromInt(i64(e.status)) + " " + statusText(e.status) + "\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: " + txt.fromInt(i64(len(body))) + "\r\nConnection: close\r\n\r\n" + body;
 	context.deadline = time.now().add(5 * time.Second).Gloss_toMono();
 	_ = conn.write(List<u8>(msg));
+	linger(conn);
+}
+
+// linger ends a connection whose client may still be sending (a request
+// refused before its end): closing at once would reset the connection,
+// and the client might never read the response that says why. So the
+// writing side closes, and what arrives is dropped until the client
+// closes too, for a second and 16 MiB at most.
+fn linger(conn: net.Conn) {
+	conn.closeWrite();
+	context.deadline = time.now().add(time.Second).Gloss_toMono();
+	val buf = make(List<u8>, 16 << 10);
+	var total = 0;
+	for total < 16 << 20 {
+		match conn.read(buf) {
+			Ok(Some(n)) => total += n,
+			_ => return,
+		}
+	}
+}
+
+// validHost reports whether a Host field's value is a host and
+// perhaps a port, and nothing that would become part of the path or
+// query of the URL the request is given.
+fn validHost(host: string) bool {
+	for i in len(host) {
+		val c = host[i];
+		if c <= ' ' || c == '/' || c == '?' || c == '#' || c == '@' || c == '\\' || c >= 0x7f {
+			return false;
+		}
+	}
+	return true;
 }
 
 // serveRequest answers one request: whether the connection stays open.
 fn serveRequest(srv: *Server, conn: net.Conn, br: io.BufferedReader, head: Head) bool {
 	val parts = txt.split(head.line, " ").collect();
-	if len(parts) != 3 || !txt.startsWith(parts[2], "HTTP/1.") {
+	if len(parts) != 3 || !isToken(parts[0]) || parts[1] == "" {
 		writeHeadError(conn, HeadError(400, "malformed request line"));
 		return false;
 	}
 	val method = parts[0];
 	val target = parts[1];
 	val proto = parts[2];
+	if proto != "HTTP/1.1" && proto != "HTTP/1.0" {
+		if txt.startsWith(proto, "HTTP/") {
+			writeHeadError(conn, HeadError(505, "HTTP version not supported"));
+		} else {
+			writeHeadError(conn, HeadError(400, "malformed request line"));
+		}
+		return false;
+	}
 	val h = head.headers;
-	val hostHeader = h.get("Host").unwrap("");
+	val hosts = h.all("Host");
+	val hostHeader = if len(hosts) > 0 { hosts[0] } else { "" };
 	if proto == "HTTP/1.1" && hostHeader == "" {
 		writeHeadError(conn, HeadError(400, "missing Host header"));
+		return false;
+	}
+	if len(hosts) > 1 || !validHost(hostHeader) {
+		writeHeadError(conn, HeadError(400, "invalid Host header"));
+		return false;
+	}
+	if proto == "HTTP/1.0" && h.has("Transfer-Encoding") {
+		// (RFC 9112, 6.1: its framing can't be trusted.)
+		writeHeadError(conn, HeadError(400, "Transfer-Encoding in an HTTP/1.0 request"));
 		return false;
 	}
 	val bodyResult = bodyOf(br, h, true);
@@ -641,11 +742,22 @@ fn serveRequest(srv: *Server, conn: net.Conn, br: io.BufferedReader, head: Head)
 		return false;
 	}
 	val body = bodyResult.expect("body");
-	val parsed = url.parse(if txt.startsWith(target, "/") {
-		"http://" + hostHeader + target
-		} else {
-			target
-	});
+	// The target's forms (RFC 9112, 3.2): a path, a whole URL, "*" for
+	// OPTIONS, and CONNECT's host and port, which this server doesn't do.
+	if method == "CONNECT" {
+		writeHeadError(conn, HeadError(501, "CONNECT is not supported"));
+		return false;
+	}
+	var full = target;
+	if txt.startsWith(target, "/") {
+		full = "http://" + hostHeader + target;
+	} else if target == "*" && method == "OPTIONS" {
+		full = "http://" + hostHeader;
+	} else if !txt.startsWith(txt.toLower(target), "http://") && !txt.startsWith(txt.toLower(target), "https://") {
+		writeHeadError(conn, HeadError(400, "malformed request target"));
+		return false;
+	}
+	val parsed = url.parse(full);
 	if parsed.isErr() {
 		writeHeadError(conn, HeadError(400, "malformed request target"));
 		return false;
@@ -654,25 +766,36 @@ fn serveRequest(srv: *Server, conn: net.Conn, br: io.BufferedReader, head: Head)
 	if u.scheme == "" {
 		u.scheme = "http";
 	}
+	if target == "*" {
+		u.path = "*";
+	}
 	val connection = txt.toLower(h.get("Connection").unwrap(""));
 	var keep = if proto == "HTTP/1.1" {
 		!txt.contains(connection, "close")
 	} else {
 		txt.contains(connection, "keep-alive")
 	};
-	if txt.toLower(h.get("Expect").unwrap("")) == "100-continue" && !body.done {
+	if txt.toLower(h.get("Expect").unwrap("")) == "100-continue" && !body.done && proto == "HTTP/1.1" {
 		_ = conn.write(List<u8>("HTTP/1.1 100 Continue\r\n\r\n"));
 	}
 	val req = Request(method: method, url: u, headers: h, remote: conn.remote(), body: body, vars: make(Map<string, string>));
 	val res = handle(srv, req);
-	// What the handler didn't read of the body is dropped, if it is small.
-	if !body.done && !body.drain(256 << 10) {
+	// What the handler didn't read of the body is dropped, if it is small
+	// and well formed; otherwise where the next request starts isn't
+	// known, and the connection closes.
+	var unread = false;
+	if body.failed.isSome() || !body.done && !body.drain(256 << 10) {
 		keep = false;
+		unread = true;
 	}
 	if srv.stopping.load() > 0 {
 		keep = false;
 	}
-	return writeResponse(conn, br, req, res, keep);
+	val kept = writeResponse(conn, br, req, res, keep);
+	if unread {
+		linger(conn);
+	}
+	return kept;
 }
 
 // handle runs the handler with the request's deadline and ID, and turns
@@ -716,13 +839,30 @@ fn errorResponse(req: Request, e: Error) Response {
 // to drain.
 var noReader: io.BufferedReader;
 
-fn writeResponse(conn: net.Conn, br: io.BufferedReader, req: Request, res: Response, keep0: bool) bool {
+fn writeResponse(conn: net.Conn, br: io.BufferedReader, req: Request, res0: Response, keep0: bool) bool {
 	context.deadline = 0;
 	var keep = keep0;
+	var res = res0;
+	// A field that would split the response (a CR or LF in a value a
+	// handler took from its request, say) is not written.
+	if val Some(name) = invalidField(res.headers) {
+		log.error("response header field is invalid, so a 500 is sent", ("path", req.url.path), ("field", txt.quote(name)));
+		res = response(500, "text/plain; charset=utf-8", Body.Text("internal error\n"));
+	}
+	if res.status < 100 || res.status > 999 {
+		log.error("response status is invalid, so a 500 is sent", ("path", req.url.path), ("status", res.status));
+		res = response(500, "text/plain; charset=utf-8", Body.Text("internal error\n"));
+	}
 	var h = res.headers;
 	var status = int(res.status);
 	val head = req.method == "HEAD";
 	val noBody = head || status == 204 || status == 304 || status < 200;
+	// A 1xx or 204 response has no body, and says no length (RFC 9110,
+	// 8.6).
+	if status == 204 || status < 200 && status != 101 {
+		h = h.without("Content-Length");
+		return send(conn, status, h, keep, List<u8>("")) && keep;
+	}
 	match res.body {
 		Empty => {
 			if !noBody {
@@ -744,20 +884,7 @@ fn writeResponse(conn: net.Conn, br: io.BufferedReader, req: Request, res: Respo
 			if !send(conn, status, h, false, List<u8>("")) || head {
 				return false;
 			}
-			_ = s.feed(e => {
-				val b = txt.Builder();
-				if e.id != "" {
-					b.add("id: " + e.id + "\n");
-				}
-				if e.name != "" {
-					b.add("event: " + e.name + "\n");
-				}
-				for line in txt.lines(e.data) {
-					b.add("data: " + line + "\n");
-				}
-				b.add("\n");
-				return conn.write(chunk(List<u8>(b.string()))).isOk();
-			});
+			_ = s.feed(e => conn.write(chunk(List<u8>(eventText(e)))).isOk());
 			_ = conn.write(List<u8>(lastChunk));
 			return false;
 		},
@@ -788,6 +915,30 @@ fn writeResponse(conn: net.Conn, br: io.BufferedReader, req: Request, res: Respo
 		},
 	}
 }
+
+// eventText frames a server-sent event. A client ends a line at CR LF,
+// LF or CR alone, so data is split at all three, and they are dropped
+// from id and name (where a line break would start a field of the
+// writer's choosing); an id with a NUL is left out, as clients ignore it.
+fn eventText(e: Event) string {
+	val b = txt.Builder();
+	val id = oneLine(e.id);
+	if id != "" && !txt.contains(id, "\x00") {
+		b.add("id: " + id + "\n");
+	}
+	val name = oneLine(e.name);
+	if name != "" {
+		b.add("event: " + name + "\n");
+	}
+	val data = txt.replace(txt.replace(e.data, "\r\n", "\n"), "\r", "\n");
+	for line in txt.split(data, "\n") {
+		b.add("data: " + line + "\n");
+	}
+	b.add("\n");
+	return b.string();
+}
+
+fn oneLine(s: string) string { return txt.replace(txt.replace(s, "\r", ""), "\n", ""); }
 
 // send writes a response's status line, header fields and body.
 fn send(conn: net.Conn, status: int, h: Headers, keep: bool, body: List<u8>) bool {
@@ -946,7 +1097,7 @@ impl TestServer {
 // testServer starts serving app on a free local port.
 pub fn testServer(app: Handler | Router) TestServer {
 	val l = net.listen(0, "127.0.0.1").expect("listen on a local port");
-	val srv = &Server(handler: handlerOf(app), timeout: 0, conns: sync.guard(make(Map<int, ConnState>)), stopping: sync.atomicInt(), nextId: sync.atomicInt());
+	val srv = newServer(handlerOf(app), 0);
 	go fn() { _ = runServer(srv, l); }();
 	return TestServer(url: "http://" + l.address().string(), srv: srv, l: l);
 }

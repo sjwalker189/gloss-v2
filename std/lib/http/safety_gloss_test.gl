@@ -1,0 +1,500 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http;
+
+// What a server and a client must not be made to write or serve:
+// response splitting through header fields, request injection through
+// the client, files outside a static directory, events that carry
+// fields of the sender's choosing; and the WebSocket handshake and
+// frames (RFC 6455) a peer must refuse.
+
+import std.fs;
+import std.io;
+import std.log;
+import std.net;
+import std.sync;
+import std.test;
+import std.testing;
+import std.text as txt;
+import std.time;
+
+pub fn testResponseSplitting(t: *testing.T) {
+	// Handlers that put what the client sent into header fields, as a
+	// redirect to a "next" parameter does.
+	val app = Router().
+		get("/echo", req => Ok(text("body").withHeader("X-Echo", req.url.queryParam("v").unwrap("")))).
+		get("/go", req => Ok(redirect(req.url.queryParam("to").unwrap("")))).
+		get("/cookie", req => Ok(text("body").withCookie(cookie("sid", req.url.queryParam("v").unwrap(""))))).
+		get("/name", req => Ok(text("body").withHeader(req.url.queryParam("n").unwrap(""), "1"))).
+		get("/type", req => Ok(binary(Bytes("body"), req.url.queryParam("v").unwrap(""))));
+	val srv = log.withSink(log.discard(), () => testServer(app));
+	defer srv.close();
+	val end = " HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+	// The query is percent-decoded by the server, so the handler has
+	// the raw characters.
+	val attacks = ["a%0d%0aInjected:%201", "a%0d%0a%0d%0a<script>", "a%0aInjected:%201", "a%0dInjected:%201", "a%00b", "%0d%0aSet-Cookie:%20admin=1", "a%7fb", "a%1bb"];
+	for path in ["/echo?v=", "/go?to=", "/cookie?v=", "/type?v="] {
+		for a in attacks {
+			val answer = talk(t, srv, "GET " + path + a + end);
+			test.eq(t, statuses(answer), ["500"]);
+			val head = answer[:test.some(t, txt.indexOf(answer, "\r\n\r\n"))];
+			test.isTrue(t, !txt.contains(head, "Injected") && !txt.contains(head, "admin=1") && !txt.contains(answer, "script"), `${path}${a} is answered ${txt.quote(answer)}`);
+			test.isTrue(t, txt.endsWith(answer, "\r\n\r\ninternal error\n"), "the body of the 500");
+		}
+	}
+	// A field name that isn't a token.
+	for n in ["X-A%0d%0aInjected", "Bad%20Name", "", "X:Y", "X-%c3%a9"] {
+		test.eq(t, statuses(talk(t, srv, "GET /name?n=" + n + end)), ["500"]);
+	}
+	// What a value may hold is sent: spaces, tabs, text that isn't ASCII.
+	for ok in ["plain", "two%20words", "a%09b", "caf%c3%a9", "a%3a%20b"] {
+		test.eq(t, statuses(talk(t, srv, "GET /echo?v=" + ok + end)), ["200"]);
+	}
+	test.contains(t, talk(t, srv, "GET /echo?v=two%20words" + end), "X-Echo: two words\r\n");
+}
+
+pub fn testClientRefusesInjection(t: *testing.T) {
+	val c = countingServer();
+	defer c.srv.close();
+	val url = c.srv.url + "/hello";
+	val bad = [
+		request("GET", url).withHeader("X-A", "1\r\nInjected: 1"),
+		request("GET", url).withHeader("X-A", "1\nInjected: 1"),
+		request("GET", url).withHeader("X-A", "1\rInjected: 1"),
+		request("GET", url).withHeader("X-A", "a\x00b"),
+		request("GET", url).withHeader("X-A\r\nInjected", "1"),
+		request("GET", url).withHeader("Bad Name", "1"),
+		request("GET", url).withHeader("", "1"),
+		request("GET", url).withHeader("Host", "x\r\nInjected: 1"),
+		request("GET /smuggled HTTP/1.1\r\nHost: x\r\n\r\nGET", url),
+		request("GET ", url),
+		request("", url),
+		request("GET", url + "\r\nInjected: 1"),
+		request("GET", url + " HTTP/1.1\r\nInjected: 1\r\n\r\n"),
+		request("GET", c.srv.url + "\r\n/hello"),
+		request("GET", "http://127.0.0.1\r\nInjected: 1/hello"),
+	];
+	for i, r in bad {
+		match client().send(r) {
+			Err(Status(400, _)) => {},
+			other => t.error(`request ${i} (${txt.quote(r.method)} ${txt.quote(r.url)}): ${other}`),
+		}
+	}
+	// None of it reached the server.
+	test.eq(t, c.seen.load(), 0);
+	test.eq(t, c.smuggled.load(), 0);
+	// A space or a line break's escape in a URL is sent escaped.
+	val spaced = Router().get("/a b", _ => Ok(text("spaced"))).get("/x", req => Ok(text(req.url.queryParam("q").unwrap(""))));
+	val srv = testServer(spaced);
+	defer srv.close();
+	test.eq(t, test.ok(t, get(srv.url + "/a b")).text(), "spaced");
+	test.eq(t, test.ok(t, get(srv.url + "/a%20b")).text(), "spaced");
+	test.eq(t, test.ok(t, get(srv.url + "/x?q=a%0d%0ab")).text(), "a\r\nb");
+}
+
+pub fn testStaticStaysInItsDirectory(t: *testing.T) {
+	val dir = t.tempDir();
+	test.ok(t, fs.mkdir(fs.join(dir, "pub")));
+	test.ok(t, fs.mkdir(fs.join(dir, "pub", "sub")));
+	test.ok(t, fs.write(fs.join(dir, "pub", "a.txt"), "public"));
+	test.ok(t, fs.write(fs.join(dir, "pub", "sub", "b.txt"), "public too"));
+	test.ok(t, fs.write(fs.join(dir, "secret.txt"), "SECRET"));
+	test.ok(t, fs.mkdir(fs.join(dir, "pubx")));
+	test.ok(t, fs.write(fs.join(dir, "pubx", "c.txt"), "SECRET"));
+	val app = Router().
+		static("/static", fs.join(dir, "pub")).
+		get("/hello", _ => Ok(text("hi"))).
+		get("/admin/panel", _ => Ok(text("admin")));
+	val srv = log.withSink(log.discard(), () => testServer(app));
+	defer srv.close();
+	val end = " HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+	val escapes = [
+		"/static/../secret.txt",
+		"/static/../../secret.txt",
+		"/static/sub/../../secret.txt",
+		"/static/%2e%2e/secret.txt",
+		"/static/%2E%2E/secret.txt",
+		"/static/.%2e/secret.txt",
+		"/static/..%2fsecret.txt",
+		"/static/..%2Fsecret.txt",
+		"/static/%2e%2e%2fsecret.txt",
+		"/static/..%5csecret.txt",
+		"/static/..\\secret.txt",
+		"/static//../secret.txt",
+		"/static/./../secret.txt",
+		"/static/..;/secret.txt",
+		"/static/%252e%252e/secret.txt",
+		"/static/..%252fsecret.txt",
+		"/static/..%c0%afsecret.txt",
+		"/static/../pubx/c.txt",
+		"/static/..%2fpubx%2fc.txt",
+		"/static/../pub/../secret.txt",
+		"/static/sub/..%2f..%2fsecret.txt",
+		"/static/%2e%2e%2f%2e%2e%2fsecret.txt",
+		"/static/....//secret.txt",
+		"/static/..%00/secret.txt",
+		"/static" + fs.join(dir, "secret.txt"),
+		"/static/" + fs.join(dir, "secret.txt"),
+		"/static//" + fs.join(dir, "secret.txt"),
+	];
+	for target in escapes {
+		val answer = talk(t, srv, "GET " + target + end);
+		test.isTrue(t, !txt.contains(answer, "SECRET"), `${target} serves a file outside the directory`);
+		test.eq(t, len(statuses(answer)), 1);
+	}
+	// What is in the directory is served, by its plain name and by
+	// names that come to the same within it.
+	for target in ["/static/a.txt", "/static//a.txt", "/static/./a.txt", "/static/sub/../a.txt", "/static/%61.txt", "/static/sub/%2e%2e/a.txt"] {
+		val answer = talk(t, srv, "GET " + target + end);
+		test.isTrue(t, txt.endsWith(answer, "\r\n\r\npublic"), `${target} is answered ${txt.quote(answer)}`);
+	}
+	test.isTrue(t, txt.endsWith(talk(t, srv, "GET /static/sub/b.txt" + end), "public too"));
+
+	// Routing: a path's escapes are decoded and its empty segments
+	// dropped before it is matched; "." and ".." are segments like any
+	// other, so a path with them matches no route of other segments.
+	val routed = [
+		("/hello", "200"), ("/hello/", "200"), ("//hello", "200"), ("/%68ello", "200"), ("/hello?x=/../admin/panel", "200"),
+		("/x/../hello", "404"), ("/./hello", "404"), ("/hello/..", "404"), ("/hello/.", "404"), ("/Hello", "404"), ("/hello%00", "404"),
+		("/admin/panel", "200"), ("/admin//panel", "200"), ("/admin%2fpanel", "200"),
+		("/x/../admin/panel", "404"), ("/admin/x/../panel", "404"), ("/admin/panel/..", "404"), ("/admin/./panel", "404"),
+	];
+	for r in routed {
+		val target, want = r;
+		test.eq(t, (target, statuses(talk(t, srv, "GET " + target + end))), (target, [want]));
+	}
+}
+
+pub fn testEventFraming(t: *testing.T) {
+	// A client ends a line at LF, CR LF or CR: each starts a new data
+	// field, and none gets a field into the event that the data didn't
+	// ask for.
+	test.eq(t, eventText(event("one")), "data: one\n\n");
+	test.eq(t, eventText(event("")), "data: \n\n");
+	test.eq(t, eventText(event("a\nb")), "data: a\ndata: b\n\n");
+	test.eq(t, eventText(event("a\r\nb")), "data: a\ndata: b\n\n");
+	test.eq(t, eventText(event("a\rb")), "data: a\ndata: b\n\n");
+	test.eq(t, eventText(event("a\n\nb")), "data: a\ndata: \ndata: b\n\n");
+	test.eq(t, eventText(event("a\n")), "data: a\ndata: \n\n");
+	test.eq(t, eventText(event("a\rid: 9\revent: forged\r\rdata: next")), "data: a\ndata: id: 9\ndata: event: forged\ndata: \ndata: data: next\n\n");
+	test.eq(t, eventText(event(": not a comment")), "data: : not a comment\n\n");
+	// The id and the name are one line each.
+	test.eq(t, eventText(event("x").withName("tick").withId("7")), "id: 7\nevent: tick\ndata: x\n\n");
+	test.eq(t, eventText(event("x").withName("tick\ndata: forged")), "event: tickdata: forged\ndata: x\n\n");
+	test.eq(t, eventText(event("x").withName("tick\r\n\r\ndata: forged")), "event: tickdata: forged\ndata: x\n\n");
+	test.eq(t, eventText(event("x").withId("7\n\nretry: 0")), "id: 7retry: 0\ndata: x\n\n");
+	test.eq(t, eventText(event("x").withId("7\x008")), "data: x\n\n");
+
+	// On the wire: each event a chunk, and the last chunk at the end.
+	val app = Router().get("/events", _ => Ok(events(streamOf<Event, Error>([event("one"), event("two\rthree").withName("n\nx")].iter()))));
+	val srv = testServer(app);
+	defer srv.close();
+	val answer = talk(t, srv, "GET /events HTTP/1.1\r\nHost: x\r\n\r\n");
+	test.contains(t, answer, "Content-Type: text/event-stream\r\n");
+	test.contains(t, answer, "Cache-Control: no-cache\r\n");
+	test.contains(t, answer, "Transfer-Encoding: chunked\r\n");
+	test.isTrue(t, txt.endsWith(answer, "\r\n\r\nb\r\ndata: one\n\n\r\n21\r\nevent: nx\ndata: two\ndata: three\n\n\r\n0\r\n\r\n"), `the events are ${txt.quote(answer)}`);
+	test.eq(t, test.ok(t, get(srv.url + "/events")).text(), "data: one\n\nevent: nx\ndata: two\ndata: three\n\n");
+}
+
+// WebSocket
+
+const wsKey = "dGhlIHNhbXBsZSBub25jZQ==";
+
+fn wsApp() Router {
+	return Router().get("/ws", req => Ok(upgrade(req, s => {
+		for m in s.messages().iter() {
+			match m {
+				Message.Text(text) => {
+					_ = s.send("echo " + text);
+				},
+				Message.Binary(data) => {
+					_ = s.send("binary " + txt.fromInt(i64(len(data))));
+				},
+			}
+		}
+	}))).get("/hello", _ => Ok(text("hi")));
+}
+
+fn wsHandshake(extra: string) string {
+	return "GET /ws HTTP/1.1\r\nHost: x\r\n" + extra + "\r\n";
+}
+
+pub fn testWebSocketHandshake(t: *testing.T) {
+	val srv = testServer(wsApp());
+	defer srv.close();
+	val after = "GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+	val good = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: " + wsKey + "\r\n";
+	val refused = [
+		("no key", "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n", "400"),
+		("a short key", "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: AAAA\r\n", "400"),
+		("a long key", "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: " + wsKey + "AAAA\r\n", "400"),
+		("a key that isn't base64", "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: !!!!!!!!!!!!!!!!!!!!!!==\r\n", "400"),
+		("version 8", "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 8\r\nSec-WebSocket-Key: " + wsKey + "\r\n", "426"),
+		("no version", "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " + wsKey + "\r\n", "426"),
+		("no Connection: Upgrade", "Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: " + wsKey + "\r\n", "400"),
+		("Connection: keep-alive", "Upgrade: websocket\r\nConnection: keep-alive\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: " + wsKey + "\r\n", "400"),
+		("no Upgrade", "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: " + wsKey + "\r\n", "400"),
+		("Upgrade to something else", "Upgrade: h2c\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: " + wsKey + "\r\n", "400"),
+		("Upgrade: notwebsocket", "Upgrade: notwebsocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: " + wsKey + "\r\n", "400"),
+	];
+	for r in refused {
+		val name, fields, want = r;
+		val answer = talk(t, srv, wsHandshake(fields) + after);
+		// Refused, and the connection goes on as HTTP.
+		test.eq(t, (name, statuses(answer)), (name, [want, "200"]));
+		if want == "426" {
+			test.contains(t, txt.toLower(answer), "sec-websocket-version: 13\r\n");
+		}
+	}
+	test.eq(t, statuses(talk(t, srv, "POST /ws HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n" + good + "\r\n" + after)), ["405", "200"]);
+
+	// Accepted: the key's answer is RFC 6455's own example (1.3).
+	for fields in [good, "upgrade: WebSocket\r\nconnection: keep-alive, upgrade\r\nsec-websocket-version: 13\r\nsec-websocket-key: " + wsKey + "\r\n"] {
+		val c, br = wsOpen(t, srv, fields);
+		c.close();
+		_ = br;
+	}
+}
+
+// wsOpen opens a WebSocket by hand and returns the connection after the
+// server's 101.
+fn wsOpen(t: *testing.T, srv: TestServer, fields: string = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: " + wsKey + "\r\n") (net.Conn, io.BufferedReader) {
+	val addr = test.ok(t, net.parseAddress(srv.url[len("http://"):]));
+	val c = test.ok(t, net.connect(addr.host, addr.port));
+	test.ok(t, c.write(List<u8>(wsHandshake(fields))));
+	val br = io.bufferedReader(c, 4096);
+	val head = sync.withTimeout(10 * time.Second, () => readHead(br));
+	match head {
+		Ok(Some(h)) => {
+			test.eq(t, h.line, "HTTP/1.1 101 Switching Protocols");
+			test.eq(t, h.headers.get("Sec-WebSocket-Accept"), Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+			test.eq(t, h.headers.get("Upgrade").map(v => txt.toLower(v)), Some("websocket"));
+			test.eq(t, h.headers.get("Connection").map(v => txt.toLower(v)), Some("upgrade"));
+		},
+		_ => t.fatal("no answer to the handshake"),
+	}
+	return (c, br);
+}
+
+// wsFrame returns a frame: its first byte (FIN, RSV, opcode), masked or
+// not, with the payload's length written in form: 0 the shortest, 126
+// and 127 the two longer ones whatever the length.
+fn wsFrame(first: u8, payload: List<u8>, masked: bool = true, form: int = 0) List<u8> {
+	val n = len(payload);
+	val maskBit: u8 = if masked { 0x80 } else { 0 };
+	var out = List<u8>([first]);
+	if form == 126 || form == 0 && n >= 126 && n < 65536 {
+		out = append(out, maskBit | 126, u8(n >> 8), u8(n));
+	} else if form == 127 || form == 0 && n >= 65536 {
+		out = append(out, maskBit | 127);
+		for i in 8 {
+			out = append(out, u8(u64(n) >> uint(56 - 8 * i)));
+		}
+	} else {
+		out = append(out, maskBit | u8(n));
+	}
+	if masked {
+		val key = List<u8>([0x12, 0x34, 0x56, 0x78]);
+		out = append(out, key...);
+		for i, b in payload {
+			out = append(out, b ^ key[i % 4]);
+		}
+		return out;
+	}
+	return append(out, payload...);
+}
+
+// wsRead reads the frame a server sends next: its first byte and its
+// payload; (0, "end") when it closes the connection instead.
+fn wsRead(t: *testing.T, br: io.BufferedReader) (u8, string) {
+	return sync.withTimeout(10 * time.Second, () => {
+		val hdr = match br.readExactly(2) {
+			Ok(b) => b,
+			Err(io.Error.Timeout) => {
+				t.error("no frame within ten seconds");
+				return (u8(0), "timeout");
+			},
+			Err(_) => return (u8(0), "end"),
+		};
+		test.isTrue(t, hdr[1] & 0x80 == 0, "a server's frame is masked");
+		var n = int(hdr[1] & 0x7f);
+		if n == 126 {
+			val b = test.ok(t, br.readExactly(2));
+			n = int(b[0]) << 8 | int(b[1]);
+		} else if n == 127 {
+			val b = test.ok(t, br.readExactly(8));
+			n = int(b[4]) << 24 | int(b[5]) << 16 | int(b[6]) << 8 | int(b[7]);
+		}
+		return (hdr[0], string(test.ok(t, br.readExactly(n))));
+	});
+}
+
+// closeCode returns the status code of a close frame's payload.
+fn closeCode(payload: string) int {
+	if len(payload) < 2 {
+		return 0;
+	}
+	return int(payload[0]) << 8 | int(payload[1]);
+}
+
+struct BadFrames {
+	what: string,
+	frames: List<List<u8>>,
+	code: int,
+}
+
+pub fn testWebSocketFrames(t: *testing.T) {
+	val srv = testServer(wsApp());
+	defer srv.close();
+	val saved = maxMessageBytes;
+	maxMessageBytes = 100000;
+	defer { maxMessageBytes = saved; }
+	val text = List<u8>("hi");
+
+	// Messages: whole, in fragments, with a ping between the fragments,
+	// empty, and long enough for each form of length.
+	val c, br = wsOpen(t, srv);
+	test.ok(t, c.write(wsFrame(0x81, text)));
+	test.eq(t, wsRead(t, br), (u8(0x81), "echo hi"));
+	test.ok(t, c.write(append(append(wsFrame(0x01, List<u8>("he")), wsFrame(0x89, List<u8>("p"))...), wsFrame(0x00, List<u8>("l"))...)));
+	test.eq(t, wsRead(t, br), (u8(0x8a), "p"));
+	test.ok(t, c.write(append(wsFrame(0x00, []), wsFrame(0x80, List<u8>("lo"))...)));
+	test.eq(t, wsRead(t, br), (u8(0x81), "echo hello"));
+	test.ok(t, c.write(wsFrame(0x81, [])));
+	test.eq(t, wsRead(t, br), (u8(0x81), "echo "));
+	test.ok(t, c.write(wsFrame(0x82, make(List<u8>, 125))));
+	test.eq(t, wsRead(t, br), (u8(0x81), "binary 125"));
+	test.ok(t, c.write(wsFrame(0x82, make(List<u8>, 126))));
+	test.eq(t, wsRead(t, br), (u8(0x81), "binary 126"));
+	test.ok(t, c.write(wsFrame(0x82, make(List<u8>, 65536))));
+	test.eq(t, wsRead(t, br), (u8(0x81), "binary 65536"));
+	test.ok(t, c.write(wsFrame(0x82, make(List<u8>, 100000))));
+	test.eq(t, wsRead(t, br), (u8(0x81), "binary 100000"));
+	test.ok(t, c.write(wsFrame(0x8a, List<u8>("unasked pong"))));
+	test.ok(t, c.write(wsFrame(0x89, make(List<u8>, 125))));
+	test.eq(t, wsRead(t, br), (u8(0x8a), string(make(List<u8>, 125))));
+	// Closing: the status code comes back, and the connection ends.
+	test.ok(t, c.write(wsFrame(0x88, [0x03, 0xe9, 'b', 'y', 'e'])));
+	test.eq(t, wsRead(t, br), (u8(0x88), "\x03\xe9"));
+	test.eq(t, wsRead(t, br), (u8(0), "end"));
+	c.close();
+
+	val big = make(List<u8>, 60000);
+	val cases = [
+		BadFrames("no mask", [wsFrame(0x81, text, false)], 1002),
+		BadFrames("no mask on a ping", [wsFrame(0x89, text, false)], 1002),
+		BadFrames("RSV1", [wsFrame(0xc1, text)], 1002),
+		BadFrames("RSV2", [wsFrame(0xa1, text)], 1002),
+		BadFrames("RSV3", [wsFrame(0x91, text)], 1002),
+		BadFrames("opcode 3", [wsFrame(0x83, text)], 1002),
+		BadFrames("opcode 7", [wsFrame(0x87, text)], 1002),
+		BadFrames("opcode 11", [wsFrame(0x8b, text)], 1002),
+		BadFrames("opcode 15", [wsFrame(0x8f, text)], 1002),
+		BadFrames("a ping of 126 bytes", [wsFrame(0x89, make(List<u8>, 126))], 1002),
+		BadFrames("a close of 126 bytes", [wsFrame(0x88, make(List<u8>, 126))], 1002),
+		BadFrames("a fragmented ping", [wsFrame(0x09, text)], 1002),
+		BadFrames("a fragmented close", [wsFrame(0x08, [0x03, 0xe8])], 1002),
+		BadFrames("a close with half a code", [wsFrame(0x88, [0x03])], 1002),
+		BadFrames("a continuation of nothing", [wsFrame(0x80, text)], 1002),
+		BadFrames("an unfinished continuation of nothing", [wsFrame(0x00, text)], 1002),
+		BadFrames("a message inside a message", [wsFrame(0x01, text), wsFrame(0x81, text)], 1002),
+		BadFrames("a binary message inside a text one", [wsFrame(0x01, text), wsFrame(0x02, text)], 1002),
+		BadFrames("a length of 2 in 16 bits", [wsFrame(0x81, text, true, 126)], 1002),
+		BadFrames("a length of 2 in 64 bits", [wsFrame(0x81, text, true, 127)], 1002),
+		BadFrames("a length of 200 in 64 bits", [wsFrame(0x82, make(List<u8>, 200), true, 127)], 1002),
+		BadFrames("a length with its top bit set", [[0x82, 0xff, 0x80, 0, 0, 0, 0, 0, 0, 1]], 1002),
+		BadFrames("text that isn't UTF-8", [wsFrame(0x81, [0xff, 0xfe])], 1007),
+		BadFrames("text cut inside a character", [wsFrame(0x81, [0xe2, 0x82])], 1007),
+		BadFrames("a surrogate in text", [wsFrame(0x81, [0xed, 0xa0, 0x80])], 1007),
+		BadFrames("fragments that aren't UTF-8 together", [wsFrame(0x01, [0xe2]), wsFrame(0x80, [0x28, 0xa1])], 1007),
+		// Too big: said in the header alone (nothing of the payload is
+		// sent, so it wasn't waited for), and summed over fragments.
+		BadFrames("a frame of 2^62 bytes", [[0x82, 0xff, 0x40, 0, 0, 0, 0, 0, 0, 0]], 1009),
+		BadFrames("a frame one over the limit", [[0x82, 0xff, 0, 0, 0, 0, 0, 0x01, 0x86, 0xa1]], 1009),
+		BadFrames("fragments over the limit together", [wsFrame(0x02, big), wsFrame(0x80, big)], 1009),
+		BadFrames("many fragments over the limit together", [wsFrame(0x02, big), wsFrame(0x00, big[:30000]), wsFrame(0x00, big[:10000]), wsFrame(0x00, [1])], 1009),
+	];
+	for cs in cases {
+		t.run(cs.what, t => {
+			val c, br = wsOpen(t, srv);
+			defer c.close();
+			for f in cs.frames {
+				_ = c.write(f);
+			}
+			// The connection fails: a close frame with the code, and
+			// then nothing; in particular no echo.
+			val first, payload = wsRead(t, br);
+			test.eq(t, (first, closeCode(payload)), (u8(0x88), cs.code));
+			test.eq(t, wsRead(t, br), (u8(0), "end"));
+		});
+	}
+	// A whole text message in two valid halves of one character.
+	val c2, br2 = wsOpen(t, srv);
+	test.ok(t, c2.write(append(wsFrame(0x01, [0xe2, 0x82]), wsFrame(0x80, [0xac])...)));
+	test.eq(t, wsRead(t, br2), (u8(0x81), "echo \u20ac"));
+	c2.close();
+}
+
+// fakeWebSocketServer answers one WebSocket handshake by hand, changed
+// by answer, then writes frames and closes.
+fn fakeWebSocketServer(t: *testing.T, frames: List<u8>, answer: fn(accept: string) string = accept => "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n") string {
+	val l = test.ok(t, net.listen(0, "127.0.0.1"));
+	go fn() {
+		defer l.close();
+		val c = match l.accept() {
+			Ok(c) => c,
+			Err(_) => return,
+		};
+		defer c.close();
+		val br = io.bufferedReader(c, 4096);
+		if val Ok(Some(h)) = sync.withTimeout(10 * time.Second, () => readHead(br)) {
+			_ = c.write(List<u8>(answer(acceptKey(h.headers.get("Sec-WebSocket-Key").unwrap("")))));
+			_ = c.write(frames);
+			// Until the client has read them and closed.
+			_ = sync.withTimeout(10 * time.Second, () => io.readAll(br));
+		}
+	}();
+	return "ws://" + l.address().string() + "/";
+}
+
+pub fn testWebSocketClient(t: *testing.T) {
+	// A server's frames are not masked; a client refuses one that is,
+	// and the other frames a server may not send.
+	val good = test.ok(t, connectWebSocket(fakeWebSocketServer(t, wsFrame(0x81, List<u8>("hello"), false))));
+	test.eqOk(t, good.messages().first(), Some(Message.Text("hello")));
+	good.close();
+	val bad = [
+		("masked", wsFrame(0x81, List<u8>("hello"), true)),
+		("RSV1", wsFrame(0xc1, List<u8>("hello"), false)),
+		("a long ping", wsFrame(0x89, make(List<u8>, 200), false)),
+		("a continuation of nothing", wsFrame(0x80, List<u8>("hello"), false)),
+		("opcode 5", wsFrame(0x85, List<u8>("hello"), false)),
+	];
+	for b in bad {
+		val name, frame = b;
+		val s = test.ok(t, connectWebSocket(fakeWebSocketServer(t, frame)));
+		match s.messages().first() {
+			Err(Status(1002, _)) => {},
+			other => t.error(`${name}: ${other}`),
+		}
+		s.close();
+	}
+	// The handshake's answer is checked: the key's digest, and that it
+	// is an upgrade to websocket.
+	val answers: List<fn(accept: string) string> = [
+		accept => "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+		accept => "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+		accept => "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n",
+		accept => "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n",
+		accept => "HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n",
+		accept => "HTTP/1.1 200 OK\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n",
+		accept => "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n",
+	];
+	for i, answer in answers {
+		test.isTrue(t, connectWebSocket(fakeWebSocketServer(t, [], answer)).isErr(), `answer ${i} is taken for a WebSocket`);
+	}
+	test.isTrue(t, connectWebSocket("ftp://127.0.0.1/").isErr(), "an ftp URL");
+}

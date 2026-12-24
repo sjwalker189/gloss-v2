@@ -86,11 +86,34 @@ impl Socket {
 			}
 		}
 		val frame = append(head, body...);
-		return self.st.writing.with(_ => {
+		// The guarded number is 1 once a close frame has been sent, after
+		// which nothing more is (RFC 6455, 5.5.1).
+		return self.st.writing.with(closed => {
+			if *closed != 0 {
+				return Err<void, Error>(Io(io.Error.Closed));
+			}
+			if op == 8 {
+				*closed = 1;
+			}
 			return self.st.conn.write(frame).map(_ => void()).mapErr(e => Error.Io(e));
 		});
 	}
 
+	// fail closes the connection for a frame that breaks the protocol,
+	// with the close code that says how (RFC 6455, 7.4.1).
+	fn fail(self, code: int, reason: string) Result<Option<Message>, Error> {
+		_ = self.writeFrame(8, append(List<u8>([u8(code >> 8), u8(code)]), List<u8>(reason)...));
+		return Err(Status(code, reason));
+	}
+
+	// readMessage reads the next message, answering pings and dropping
+	// pongs on the way: None when the other end closes. What RFC 6455
+	// says a receiver must fail the connection for, fails it: reserved
+	// bits and opcodes; a client's frame without a mask, or a server's
+	// with one; a control frame that is fragmented or over 125 bytes; a
+	// length not in its shortest form; a continuation of nothing, or a
+	// new message inside another; text that isn't UTF-8; and a message,
+	// whole or in fragments, over maxMessageBytes.
 	fn readMessage(self) Result<Option<Message>, Error> {
 		val br = self.st.br;
 		var data: List<u8>;
@@ -107,19 +130,34 @@ impl Socket {
 			val fin = hdr[0] & 0x80 != 0;
 			val op = hdr[0] & 0x0f;
 			val masked = hdr[1] & 0x80 != 0;
+			if hdr[0] & 0x70 != 0 {
+				return self.fail(1002, "reserved bits set");
+			}
+			if masked == self.st.client {
+				return self.fail(1002, if masked { "masked frame from a server" } else { "unmasked frame from a client" });
+			}
 			var n = u64(hdr[1] & 0x7f);
+			if op >= 8 && (n > 125 || !fin) {
+				return self.fail(1002, "control frame fragmented or longer than 125 bytes");
+			}
 			if n == 126 {
 				val b = br.readExactly(2).mapErr(e => Error.Io(e))?;
 				n = u64(b[0]) << 8 | u64(b[1]);
+				if n < 126 {
+					return self.fail(1002, "length not in its shortest form");
+				}
 			} else if n == 127 {
 				val b = br.readExactly(8).mapErr(e => Error.Io(e))?;
 				n = 0;
 				for i in 8 {
 					n = n << 8 | u64(b[i]);
 				}
+				if n < 65536 || n >> 63 != 0 {
+					return self.fail(1002, "length not in its shortest form");
+				}
 			}
-			if n > 64 << 20 {
-				return Err(Status(1009, "message too big"));
+			if n > maxMessageBytes || u64(len(data)) + n > maxMessageBytes {
+				return self.fail(1009, "message too big");
 			}
 			var key = Bytes("\x00\x00\x00\x00");
 			if masked {
@@ -133,8 +171,11 @@ impl Socket {
 			}
 			match op {
 				8 => {
-					// close
-					_ = self.writeFrame(8, payload);
+					// close: its status code, if any, is echoed.
+					if len(payload) == 1 {
+						return self.fail(1002, "close frame with half a status code");
+					}
+					_ = self.writeFrame(8, payload[:min(len(payload), 2)]);
 					return Ok(None);
 				}
 				9 => {
@@ -149,14 +190,25 @@ impl Socket {
 					continue;
 				}
 				1 | 2 => {
+					if kind != 0 {
+						return self.fail(1002, "new message inside a fragmented one");
+					}
 					kind = op;
 					data = payload;
 				}
-				0 => data = append(data, payload...),
-				_ => {},
+				0 => {
+					if kind == 0 {
+						return self.fail(1002, "continuation of no message");
+					}
+					data = append(data, payload...);
+				}
+				_ => return self.fail(1002, "unknown opcode"),
 			}
 			if fin {
 				if kind == 1 {
+					if !txt.isValidUtf8(string(data)) {
+						return self.fail(1007, "text message is not UTF-8");
+					}
 					return Ok(Some(Message.Text(string(data))));
 				}
 				return Ok(Some(Message.Binary(Bytes(data))));
@@ -164,6 +216,10 @@ impl Socket {
 		}
 	}
 }
+
+// The longest message read, whole or in fragments. (A variable for the
+// tests, which lower it.)
+var maxMessageBytes: u64 = 64 << 20;
 
 struct SocketState {
 	conn: Transport,
@@ -188,9 +244,17 @@ fn acceptKey(key: string) string { return Bytes(sha1(List<u8>(key + wsGuid))).to
 //		}
 //	})));
 pub fn upgrade(req: Request, f: fn(s: Socket)) Response {
+	// The opening handshake (RFC 6455, 4.2.1): a GET asking to upgrade
+	// to websocket, version 13, with a key of 16 bytes.
 	val key = req.header("Sec-WebSocket-Key").unwrap("");
-	if key == "" || !txt.contains(txt.toLower(req.header("Upgrade").unwrap("")), "websocket") {
+	if req.method != "GET" || !hasToken(req.headers, "Connection", "upgrade") || !hasToken(req.headers, "Upgrade", "websocket") {
 		return text("expected a WebSocket handshake").withStatus(400);
+	}
+	if req.header("Sec-WebSocket-Version").unwrap("") != "13" {
+		return text("unsupported WebSocket version").withStatus(426).withHeader("Sec-WebSocket-Version", "13");
+	}
+	if txt.decodeBase64(key).map(b => len(b)).unwrap(0) != 16 || len(key) != 24 {
+		return text("invalid Sec-WebSocket-Key").withStatus(400);
 	}
 	val run = (conn: net.Conn, br: io.BufferedReader) => {
 		val s = Socket(&SocketState(conn: Transport(conn), br: br, writing: sync.guard(0), client: false));
@@ -198,6 +262,19 @@ pub fn upgrade(req: Request, f: fn(s: Socket)) Response {
 		f(s);
 	};
 	return Response(status: 101, headers: headers(("Upgrade", "websocket"), ("Connection", "Upgrade"), ("Sec-WebSocket-Accept", acceptKey(key))), body: Body.Upgrade(Takeover(run)));
+}
+
+// hasToken reports whether one of the field name's values lists token,
+// in any case: "keep-alive, Upgrade" has upgrade.
+fn hasToken(h: Headers, name: string, token: string) bool {
+	for v in h.all(name) {
+		for part in txt.split(v, ",") {
+			if txt.toLower(trimOws(part)) == token {
+				return true;
+			}
+		}
+	}
+	return false;
 }
 
 // connectWebSocket opens a WebSocket connection to url ("ws://...",
@@ -235,7 +312,7 @@ pub fn connectWebSocket(address: string) Result<Socket, Error> {
 	}
 	val parts = txt.split(head.line, " ").collect();
 	val status = if len(parts) >= 2 { txt.toInt(parts[1]).unwrap(0) } else { 0 };
-	if status != 101 || head.headers.get("Sec-WebSocket-Accept").unwrap("") != acceptKey(key) {
+	if status != 101 || head.headers.get("Sec-WebSocket-Accept").unwrap("") != acceptKey(key) || !hasToken(head.headers, "Connection", "upgrade") || !hasToken(head.headers, "Upgrade", "websocket") {
 		c.t.close();
 		return Err(Status(status, "WebSocket handshake refused"));
 	}

@@ -116,6 +116,56 @@ fn compareText(a: string, b: string) int {
 	return if a < b { -1 } else if a > b { 1 } else { 0 };
 }
 
+// isToken reports whether s is a token (RFC 9110, 5.6.2): what a field
+// name and a method are.
+fn isToken(s: string) bool {
+	for i in len(s) {
+		if !isTokenChar(s[i]) {
+			return false;
+		}
+	}
+	return s != "";
+}
+
+// cleanText reports whether s has no control character but a tab: what a
+// line of a message's head may hold, and a field's value (RFC 9110, 5.5).
+// A CR, LF or NUL in a value would start another field, or end the head,
+// for whoever reads the message next.
+fn cleanText(s: string) bool {
+	for i in len(s) {
+		val c = s[i];
+		if c < 0x20 && c != '\t' || c == 0x7f {
+			return false;
+		}
+	}
+	return true;
+}
+
+// trimOws returns s without the spaces and tabs around it.
+fn trimOws(s: string) string {
+	var a = 0;
+	var b = len(s);
+	for a < b && (s[a] == ' ' || s[a] == '\t') {
+		a++;
+	}
+	for b > a && (s[b - 1] == ' ' || s[b - 1] == '\t') {
+		b--;
+	}
+	return s[a:b];
+}
+
+// invalidField returns the name of a field of h that can't be written:
+// its name isn't a token, or its value has a control character (a CR or
+// LF there would split the message in two).
+fn invalidField(h: Headers) Option<string> {
+	for f in h.fields {
+		if !isToken(f.0) || !cleanText(f.1) {
+			return Some(f.0);
+		}
+	}
+	return None;
+}
+
 fn isTokenChar(c: u8) bool {
 	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.' || c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' || c == '*' || c == '+' || c == '^' || c == '`' || c == '|' || c == '~';
 }
@@ -218,11 +268,14 @@ fn readHead(br: io.BufferedReader) Result<Option<Head>, HeadError> {
 				if l == "" {
 					continue;
 				}
+				if !cleanText(l) {
+					return Err(HeadError(400, "invalid character in the start line"));
+				}
 				line = l;
 			},
 			Ok(None) => return Ok(None),
 			Err(io.Error.Timeout) => return Err(HeadError(408, "timed out")),
-			Err(io.Error.Io(_)) => return Err(HeadError(414, "request line too long")),
+			Err(io.Error.LineTooLong(_)) => return Err(HeadError(414, "request line too long")),
 			Err(_) => return Ok(None),
 		}
 		break;
@@ -242,19 +295,25 @@ fn readHead(br: io.BufferedReader) Result<Option<Head>, HeadError> {
 				if l[0] == ' ' || l[0] == '\t' {
 					return Err(HeadError(400, "folded header field"));
 				}
+				// A control character is refused before the value is trimmed,
+				// so "Transfer-Encoding: \vchunked" is not read as chunked
+				// here and as something else by a proxy in front.
+				if !cleanText(l) {
+					return Err(HeadError(400, "invalid character in a header field"));
+				}
 				match txt.cut(l, ":") {
 					Some((name, value)) => {
-						if name == "" || txt.trim(name) != name {
+						if !isToken(name) {
 							return Err(HeadError(400, "invalid header field name"));
 						}
-						fields.push((canonicalKey(name), txt.trim(value)));
+						fields.push((canonicalKey(name), trimOws(value)));
 					},
 					None => return Err(HeadError(400, "malformed header field")),
 				}
 			},
 			Ok(None) => return Err(HeadError(400, "unexpected end of the header")),
 			Err(io.Error.Timeout) => return Err(HeadError(408, "timed out")),
-			Err(io.Error.Io(_)) => return Err(HeadError(431, "header field too long")),
+			Err(io.Error.LineTooLong(_)) => return Err(HeadError(431, "header field too long")),
 			Err(_) => return Err(HeadError(400, "unexpected end of the header")),
 		}
 	}
@@ -276,10 +335,34 @@ struct BodyReader {
 	remaining: i64,
 	done: bool,
 	read_: i64,
+	// failed is the error that ended the body early: its framing is
+	// lost, so every later read fails too and the connection can't be
+	// used for another message.
+	failed: Option<io.Error>,
+	// malformed is whether the body's framing was wrong, rather than the
+	// connection failing.
+	malformed: bool,
 }
 
 impl BodyReader {
 	pub fn read(&self, buf: List<u8>) Result<Option<int>, io.Error> {
+		if val Some(e) = self.failed {
+			return Err(e);
+		}
+		val r = self.read1(buf);
+		if val Err(e) = r {
+			self.failed = Some(e);
+			if val io.Error.Io(_) = e {
+				self.malformed = true;
+			}
+			if e == io.Error.UnexpectedEnd {
+				self.malformed = true;
+			}
+		}
+		return r;
+	}
+
+	fn read1(&self, buf: List<u8>) Result<Option<int>, io.Error> {
 		if self.done {
 			return Ok(None);
 		}
@@ -323,8 +406,8 @@ impl BodyReader {
 						self.read_ += i64(n);
 						if self.remaining == 0 {
 							// The chunk's CRLF.
-							match self.br.readLine(16) {
-								Ok(Some("")) => {},
+							match readCrlfLine(self.br, 2) {
+								Ok("") => {},
 								Ok(_) => return Err(io.Error.Io(Malformed("missing CRLF after a chunk"))),
 								Err(e) => return Err(e),
 							}
@@ -349,14 +432,19 @@ impl BodyReader {
 	}
 
 	// nextChunk reads a chunk's size line (and, after the last chunk,
-	// the trailer).
+	// the trailer, which is checked and dropped). The size is 1 to 15
+	// hexadecimal digits and nothing else: no sign, no 0x, no space
+	// before it.
 	fn nextChunk(&self) Result<i64, io.Error> {
-		val line = (self.br.readLine(4096)?).okOr(io.Error.UnexpectedEnd)?;
+		val line = readCrlfLine(self.br, 4096)?;
 		var sizeText = line;
 		if val Some((s, _)) = txt.cut(line, ";") {
 			sizeText = s;
 		}
-		sizeText = txt.trim(sizeText);
+		// (Space before a chunk extension was once allowed.)
+		for len(sizeText) > 0 && (sizeText[len(sizeText) - 1] == ' ' || sizeText[len(sizeText) - 1] == '\t') {
+			sizeText = sizeText[:len(sizeText) - 1];
+		}
 		var size: i64 = 0;
 		if sizeText == "" || len(sizeText) > 15 {
 			return Err(io.Error.Io(Malformed("invalid chunk size")));
@@ -369,10 +457,25 @@ impl BodyReader {
 			size = size * 16 + i64(d);
 		}
 		if size == 0 {
+			var fields = 0;
+			var total = 0;
 			for {
-				val t = (self.br.readLine(65536)?).okOr(io.Error.UnexpectedEnd)?;
+				val t = readCrlfLine(self.br, 8192)?;
 				if t == "" {
 					break;
+				}
+				fields++;
+				total += len(t);
+				if fields > maxTrailerFields || total > maxTrailerBytes {
+					return Err(io.Error.Io(Malformed("trailer too large")));
+				}
+				match txt.cut(t, ":") {
+					Some((name, _)) => {
+						if !isToken(name) {
+							return Err(io.Error.Io(Malformed("invalid trailer field")));
+						}
+					},
+					None => return Err(io.Error.Io(Malformed("invalid trailer field"))),
 				}
 			}
 		}
@@ -400,6 +503,46 @@ impl BodyReader {
 	}
 }
 
+// The most trailer fields after a chunked body, and their most bytes.
+// (They are dropped: nothing reads a trailer.)
+const maxTrailerFields = 32;
+const maxTrailerBytes = 16 << 10;
+
+// readCrlfLine reads a line of a chunked body's framing, without its
+// CRLF. Unlike a message's head, where a lone LF ends a line (RFC 9112,
+// 2.2), the framing is held to the letter: a lone LF or CR, or another
+// control character, is malformed, since a proxy in front that reads
+// them differently would see the body end elsewhere.
+fn readCrlfLine(br: io.BufferedReader, max: int) Result<string, io.Error> {
+	var line: List<u8>;
+	val one = make(List<u8>, 1);
+	for {
+		match br.read(one)? {
+			Some(n) => {
+				if n == 0 {
+					continue;
+				}
+			},
+			None => return Err(io.Error.UnexpectedEnd),
+		}
+		val c = one[0];
+		val afterCr = len(line) > 0 && line[len(line) - 1] == '\r';
+		if c == '\n' {
+			if !afterCr {
+				return Err(io.Error.Io(Malformed("line feed without a carriage return in chunked framing")));
+			}
+			return Ok(string(line[:len(line) - 1]));
+		}
+		if afterCr || c < 0x20 && c != '\t' && c != '\r' || c == 0x7f {
+			return Err(io.Error.Io(Malformed("control character in chunked framing")));
+		}
+		line = append(line, c);
+		if len(line) > max + 1 {
+			return Err(io.Error.Io(Malformed("line too long in chunked framing")));
+		}
+	}
+}
+
 // Malformed is the cause of an error reading a malformed body.
 struct Malformed {
 	what: string,
@@ -422,24 +565,48 @@ fn hexValue(c: u8) int {
 }
 
 // bodyOf returns the reader of a message's body, from its header fields
-// (RFC 9112, 6.3): Err for a length it can't use.
+// (RFC 9112, 6.3): Err for a length it can't use. What two readers
+// could take two ways is refused rather than guessed at, since a request
+// whose length this server and a proxy in front disagree about is how
+// one is smuggled past the proxy:
+//
+//   - a Transfer-Encoding other than exactly "chunked", or two of them;
+//   - a request with both Transfer-Encoding and Content-Length;
+//   - Content-Length fields that differ, or one that isn't only digits
+//     ("+5", "0x5", "5, 5", "5 5").
+//
+// A response with both is read as chunked (as section 6.3 says), and
+// its connection isn't used again.
 fn bodyOf(br: io.BufferedReader, h: Headers, isRequest: bool) Result<*BodyReader, HeadError> {
-	if val Some(te) = h.get("Transfer-Encoding") {
-		if txt.toLower(txt.trim(te)) != "chunked" {
-			return Err(HeadError(501, "unsupported transfer encoding " + te));
+	val tes = h.all("Transfer-Encoding");
+	val cls = h.all("Content-Length");
+	if len(tes) > 0 {
+		if len(tes) > 1 || txt.toLower(tes[0]) != "chunked" {
+			return Err(HeadError(501, "unsupported transfer encoding " + txt.join(tes.iter(), ", ")));
+		}
+		if isRequest && len(cls) > 0 {
+			return Err(HeadError(400, "both Transfer-Encoding and Content-Length"));
 		}
 		return Ok(&BodyReader(br: br, kind: BodyKind.Chunked));
 	}
-	if val Some(cl) = h.get("Content-Length") {
-		match txt.toInt(txt.trim(cl)) {
-			Ok(n) => {
-				if n < 0 {
-					return Err(HeadError(400, "invalid Content-Length"));
-				}
-				return Ok(&BodyReader(br: br, kind: BodyKind.Length, remaining: i64(n), done: n == 0));
-			},
-			Err(_) => return Err(HeadError(400, "invalid Content-Length")),
+	if len(cls) > 0 {
+		val cl = cls[0];
+		for other in cls {
+			if other != cl {
+				return Err(HeadError(400, "conflicting Content-Length fields"));
+			}
 		}
+		if cl == "" || len(cl) > 18 {
+			return Err(HeadError(400, "invalid Content-Length"));
+		}
+		var n: i64 = 0;
+		for i in len(cl) {
+			if cl[i] < '0' || cl[i] > '9' {
+				return Err(HeadError(400, "invalid Content-Length"));
+			}
+			n = n * 10 + i64(cl[i] - '0');
+		}
+		return Ok(&BodyReader(br: br, kind: BodyKind.Length, remaining: n, done: n == 0));
 	}
 	if isRequest {
 		return Ok(&BodyReader(br: br, kind: BodyKind.NoBody, done: true));
