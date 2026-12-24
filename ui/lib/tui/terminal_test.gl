@@ -1,0 +1,316 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package tui;
+
+import std.fmt;
+import std.internal.strings;
+import std.testing;
+import std.ui;
+
+// A screen is a terminal for the tests: it takes what run writes to
+// one, the escape sequences of diff, and keeps the characters and
+// which are in reverse video, as a terminal does. It does what
+// terminals do with wide characters: one takes two cells, and writing
+// over half of one blanks the other half.
+struct screen {
+	w: int,
+	h: int,
+	cells: List<rune>, // 0: the second cell of a wide character
+	reverse: List<bool>,
+	x: int,
+	y: int,
+	reversed: bool,
+	// wrong is what a terminal would not have understood, or would
+	// have shown elsewhere.
+	wrong: List<string>,
+}
+
+fn newScreen(w: int, h: int) *screen {
+	val s = &screen(w: w, h: h, cells: make(List<rune>, w * h), reverse: make(List<bool>, w * h));
+	s.clear();
+	return s;
+}
+
+impl screen {
+	fn clear(&self) {
+		for i in len(self.cells) {
+			self.cells[i] = ' ';
+			self.reverse[i] = false;
+		}
+	}
+
+	fn put(&self, r: rune) {
+		val wide = runeWidth(r);
+		if wide == 0 {
+			// A combining mark joins the character before it.
+			return;
+		}
+		if self.y < 0 || self.y >= self.h || self.x < 0 || self.x + wide > self.w {
+			self.wrong.push(fmt.sprintf("%q written at column %d of row %d, outside the %d×%d screen", r, self.x, self.y, self.w, self.h));
+			return;
+		}
+		val i = self.y * self.w + self.x;
+		// Half of a wide character written over: the other half goes.
+		if self.cells[i] == 0 && self.x > 0 {
+			self.cells[i - 1] = ' ';
+		}
+		val last = i + wide - 1;
+		if self.x + wide < self.w && self.cells[last + 1] == 0 {
+			self.cells[last + 1] = ' ';
+		}
+		self.cells[i] = r;
+		self.reverse[i] = self.reversed;
+		if wide == 2 {
+			self.cells[i + 1] = 0;
+			self.reverse[i + 1] = self.reversed;
+		}
+		self.x += wide;
+	}
+
+	// write takes the terminal's input.
+	fn write(&self, out: string) {
+		val rs = List<rune>(out);
+		var i = 0;
+		for i < len(rs) {
+			val r = rs[i];
+			if r != 0x1b {
+				self.put(r);
+				i++;
+				continue;
+			}
+			if i + 1 >= len(rs) || rs[i + 1] != '[' {
+				self.wrong.push("an escape that is not a control sequence");
+				i++;
+				continue;
+			}
+			// ESC [ parameters final.
+			var j = i + 2;
+			var params = "";
+			for j < len(rs) && (rs[j] < 0x40 || rs[j] > 0x7e) {
+				params += string(rs[j]);
+				j++;
+			}
+			if j >= len(rs) {
+				self.wrong.push("a control sequence that does not end: " + params);
+				return;
+			}
+			val final = rs[j];
+			i = j + 1;
+			if final == 'H' {
+				val parts = strings.split(params, ";");
+				var row, col = 1, 1;
+				if len(parts) == 2 {
+					row = number(parts[0]);
+					col = number(parts[1]);
+				}
+				self.y = row - 1;
+				self.x = col - 1;
+			} else if final == 'J' && params == "2" {
+				self.clear();
+			} else if final == 'm' {
+				for p in strings.split(params, ";") {
+					if p == "0" || p == "" {
+						self.reversed = false;
+					} else if p == "7" {
+						self.reversed = true;
+					}
+				}
+			} else {
+				self.wrong.push(fmt.sprintf("the control sequence ESC[%s%c, which diff is not known to write", params, final));
+			}
+		}
+	}
+
+	// string is the screen's text, as Buffer.string gives a buffer's.
+	fn string(self) string {
+		var lines: List<string>;
+		for y in self.h {
+			var b: strings.Builder;
+			for x in self.w {
+				if val ch = self.cells[y * self.w + x]; ch != 0 {
+					b.writeRune(ch);
+				}
+			}
+			lines.push(strings.trimRight(b.string(), " "));
+		}
+		return strings.trimRight(strings.join(lines, "\n"), "\n");
+	}
+}
+
+fn number(s: string) int {
+	var n = 0;
+	for c in s {
+		n = n * 10 + int(c - '0');
+	}
+	return n;
+}
+
+// A session is an App and the terminal that shows it, kept in step as
+// run keeps them: each frame reaches the terminal as its difference
+// from the one before.
+struct session {
+	t: *testing.T,
+	app: *App,
+	term: *screen,
+	shown: Buffer,
+	bytes: int,
+}
+
+fn newSession(t: *testing.T, app: fn() Node, w: int, h: int) *session {
+	val s = &session(t: t, app: mount(app, w, h), term: newScreen(w, h), shown: newBuffer(0, 0));
+	s.redraw("at the start");
+	return s;
+}
+
+impl session {
+	// redraw sends the terminal the frame, and checks that it then shows
+	// what the frame holds.
+	fn redraw(&self, when: string) {
+		self.t.helper();
+		val f = self.app.frame();
+		if f.w != self.term.w || f.h != self.term.h {
+			// The terminal was resized: it keeps what fits.
+			self.term = newScreen(f.w, f.h);
+		}
+		var b: strings.Builder;
+		diff(self.shown, f, &b);
+		self.bytes = len(b.string());
+		self.term.write(b.string());
+		self.shown = f;
+		if len(self.term.wrong) > 0 {
+			self.t.fatal(fmt.sprintf("%s: the terminal was sent %s\nin %q", when, strings.join(self.term.wrong, "; "), b.string()));
+		}
+		if self.term.string() != f.string() {
+			self.t.fatal(fmt.sprintf("%s: the terminal shows\n%s\nand the frame is\n%s\nafter %q", when, self.term.string(), f.string(), b.string()));
+		}
+		for y in f.h {
+			for x in f.w {
+				val c = f.at(x, y);
+				if c.ch != 0 && (c.attrs & attrReverse != 0) != self.term.reverse[y * f.w + x] {
+					self.t.fatal(fmt.sprintf("%s: the cell at column %d of row %d (%q) is in reverse video in one of the frame and the terminal, and not the other", when, x, y, c.ch));
+				}
+			}
+		}
+	}
+}
+
+// testTerminalFollowsFrames drives an interface with keys and sends each
+// frame's escape sequences to a terminal: after every one the terminal
+// shows the frame, text and focus highlight both. Wide characters come
+// and go under the changes, and the terminal is resized both ways.
+pub fn testTerminalFollowsFrames(t: *testing.T) {
+	val s = newSession(t, () => {
+		val items = ui.signalOf(List<string>());
+		val draft = ui.signal("");
+		return Box(border: Static(Border.Single), title: Static("買い物"), children: [
+			Input(
+				value: Reactive(draft.get),
+				placeholder: Static("new item"),
+				width: Static(12),
+				onInput: Some(draft.set),
+				onSubmit: Some(text => {
+					items.update(xs => xs.concat([text]));
+					draft.set("");
+				}),
+			),
+			each<string>(items.get, (item, i) => Checkbox(children: [textOf(() => `${i() + 1}. ${item}`)])),
+			Button(onPress: Some(() => items.set([])), children: [text("clear")]),
+		]);
+		}, 24, 8);
+	val a = s.app;
+	if !strings.contains(s.term.string(), "new item") || !strings.contains(s.term.string(), "[ clear ]") {
+		t.fatal("the first frame:\n" + s.term.string());
+	}
+	val first = s.bytes;
+
+	// Typed text, a character at a time: narrow, then wide over it.
+	for step in ["m", "i", "l", "k"] {
+		a.typeText(step);
+		s.redraw("after typing " + step);
+	}
+	// (A key changes a few cells: the terminal is not sent the screen.)
+	if s.bytes >= first / 2 {
+		t.error(fmt.sprintf("typing a character sent %d bytes, and the first frame was %d: the difference is not one", s.bytes, first));
+	}
+	a.press("backspace", "backspace", "backspace", "backspace");
+	s.redraw("after erasing the text");
+	a.typeText("牛乳");
+	s.redraw("after typing wide characters");
+	a.press("backspace");
+	s.redraw("after erasing a wide character");
+	a.typeText("a乳b");
+	s.redraw("after wide and narrow characters");
+	a.press("enter");
+	s.redraw("after adding an item");
+	a.typeText("eggs");
+	a.press("enter");
+	a.typeText("e\u0301clair 👍");
+	a.press("enter");
+	s.redraw("after three items");
+	if !strings.contains(s.term.string(), "[ ] 1. 牛a乳b") || !strings.contains(s.term.string(), "[ ] 2. eggs") {
+		t.fatal("the items:\n" + s.term.string());
+	}
+
+	// Focus moves: the highlight moves with it, and a box is checked.
+	for key in ["tab", "space", "tab", "tab", "backtab", "space", "up", "down"] {
+		a.press(key);
+		s.redraw("after " + key);
+	}
+	if !strings.contains(s.term.string(), "[x] 1. 牛a乳b") {
+		t.fatal("the first item is not checked:\n" + s.term.string());
+	}
+
+	// The terminal is made smaller, then larger: the whole screen is
+	// drawn again each time.
+	for size in [(14, 5), (9, 3), (40, 12), (24, 8)] {
+		a.resize(size.0, size.1);
+		s.redraw(fmt.sprintf("at %d×%d", size.0, size.1));
+	}
+
+	// The list is cleared: its rows are blanked.
+	val focused = () => {
+		for y, line in strings.split(s.term.string(), "\n") {
+			if strings.contains(line, "[ clear ]") {
+				return s.term.reverse[y * s.term.w + 1];
+			}
+		}
+		return false;
+	};
+	for _ in [1, 2, 3, 4, 5, 6] {
+		if focused() {
+			break;
+		}
+		a.press("tab");
+		s.redraw("looking for the button");
+	}
+	if !focused() {
+		t.fatal("tab does not reach the button:\n" + s.term.string());
+	}
+	a.press("enter");
+	s.redraw("after clear");
+	if strings.contains(s.term.string(), "eggs") || strings.contains(s.term.string(), "牛") {
+		t.fatal("the items are still on the terminal:\n" + s.term.string());
+	}
+	a.close();
+}
+
+// testParseKeysTogether checks keys as a terminal sends them in one read:
+// several at once, escape alone, and characters of more than one byte.
+pub fn testParseKeysTogether(t: *testing.T) {
+	val cases = {
+		"\x1b": "esc",
+		"\x1b[H\x1b[F": "home end",
+		"\x1b[C\x1b[D\x1b[B": "right left down",
+		"日本\r": "日 本 enter",
+		" \x04\x08": "space ctrl+d backspace",
+		"a\x01b": "a b", // an unknown control character is dropped
+	};
+	for input, want in cases {
+		val got = strings.join(parseKeys(List<byte>(input)).map(k => k.string()).collect(), " ");
+		if got != want {
+			t.error(fmt.sprintf("parseKeys(%q) = %q, want %q", input, got, want));
+		}
+	}
+}
