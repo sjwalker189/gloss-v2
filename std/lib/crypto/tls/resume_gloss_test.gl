@@ -15,6 +15,7 @@ package tls;
 import std.crypto.x509;
 import std.internal.testcert;
 import std.io;
+import std.net;
 import std.sync;
 import std.test;
 import std.testing;
@@ -44,6 +45,9 @@ fn talk(t: *testing.T, e: Ends) {
 	test.ok(t, e.server.write(List<u8>("pong")));
 	test.eqOk(t, readSome(e.client), "pong");
 }
+
+// newest takes a session as a client that any chain passes for does.
+fn newest(s: SessionStore, name: string, suites: List<CipherSuite>, now: i64) Option<Session> { return s.take(name, suites, now, _ => true); }
 
 fn held(s: SessionStore) List<Session> { return s.held.get().slice(); }
 
@@ -89,6 +93,15 @@ pub fn testResumes(t: *testing.T) {
 	}
 }
 
+fn allDiffer<T comparable>(xs: List<T>) bool {
+	for i, x in xs {
+		if xs[:i].contains(x) {
+			return false;
+		}
+	}
+	return true;
+}
+
 // The (EC)DHE keys of a resumed connection are its own, and the PSK of
 // each ticket too.
 pub fn testResumedKeysAreFresh(t: *testing.T) {
@@ -96,14 +109,19 @@ pub fn testResumedKeysAreFresh(t: *testing.T) {
 		val sessions, tickets = sessionStore(), ticketKeys();
 		var psks: List<string> = [];
 		var secrets: List<string> = [];
-		for i in 3 {
+		var ageAdds: List<int> = [];
+		for i in 8 {
 			val e = resume(sessions, tickets);
 			secrets.push(hexOf(e.client.st.inSecret));
 			finish(t, e, i > 0);
 			psks.push(hexOf(held(sessions)[0].psk));
+			ageAdds.push(held(sessions)[0].ageAdd);
 		}
-		test.isTrue(t, psks[0] != psks[1] && psks[1] != psks[2] && psks[0] != psks[2], `the PSKs are ${psks}`);
-		test.isTrue(t, secrets[0] != secrets[1] && secrets[1] != secrets[2] && secrets[0] != secrets[2], `the secrets are ${secrets}`);
+		test.isTrue(t, allDiffer(psks), `the PSKs are ${psks}`);
+		test.isTrue(t, allDiffer(secrets), `the secrets are ${secrets}`);
+		// And each ticket's ticket_age_add, which hides from who watches how
+		// old the ticket is, is random: of all its 32 bits.
+		test.isTrue(t, allDiffer(ageAdds) && ageAdds.any(a => a >= 1 << 24), `the ticket_age_adds are ${ageAdds}`);
 	});
 }
 
@@ -152,7 +170,7 @@ pub fn testResumesAfterKeyUpdate(t: *testing.T) {
 		val sessions, tickets = sessionStore(), ticketKeys();
 		val first = resume(sessions, tickets);
 		talk(t, first);
-		_ = sessions.take("localhost", allSuites, time.now().unixMillis());
+		_ = newest(sessions, "localhost", allSuites, time.now().unixMillis());
 		test.ok(t, first.client.updateKeys());
 		test.ok(t, first.server.updateKeys());
 		talk(t, first);
@@ -215,7 +233,7 @@ pub fn testNoEarlyData(t: *testing.T) {
 		talk(t, first);
 		// The server's own ticket ends with no extensions; send it again
 		// with early_data of 16 KB.
-		val s = sessions.take("localhost", allSuites, time.now().unixMillis()).expect("a session");
+		val s = newest(sessions, "localhost", allSuites, time.now().unixMillis()).expect("a session");
 		var b = Builder();
 		b.put32(3600);
 		b.put32(s.ageAdd);
@@ -311,10 +329,12 @@ pub fn testSessionIsVerifiedAnew(t: *testing.T) {
 				test.eq(t, outcome(e.clientResult), "bad certificate");
 				test.eq(t, outcome(e.serverResult), "received bad certificate");
 				test.isTrue(t, !e.client.resumed());
-				// The session wasn't so much as offered, and is gone.
+				// The session wasn't so much as offered, and is there still for
+				// the client it is good for.
 				test.isTrue(t, !extensionsOf(e.clientWire.first).contains(extPreSharedKey), "the session was offered");
-				test.eq(t, len(held(sessions)), 0);
+				test.eq(t, len(held(sessions)), 1);
 				e.close();
+				finish(t, resume(sessions: sessions, tickets: tickets, cc: lax, cert: cert), true);
 			}));
 		}
 	}
@@ -325,6 +345,36 @@ pub fn testSessionIsVerifiedAnew(t: *testing.T) {
 		finish(t, resume(sessions: sessions, tickets: tickets, cc: trusting(), cert: cert), false);
 		finish(t, resume(sessions: sessions, tickets: tickets, cc: ClientConfig(roots: Some(roots)), cert: cert), true);
 	});
+	// Of several sessions the newest that passes is offered, and those
+	// that don't are left as they were.
+	within(t, () => {
+		val sessions, tickets = sessionStore(), ticketKeys();
+		val passing = sessionWith(t, tickets, trusting(), cert);
+		val failing = sessionWith(t, tickets, trusting(), certified("CA two").0);
+		for s in [passing, passing, failing, failing] {
+			sessions.put(s);
+		}
+		val e = resume(sessions: sessions, tickets: tickets, cc: ClientConfig(roots: Some(roots)), cert: cert);
+		test.ok(t, e.clientResult);
+		test.isTrue(t, e.client.resumed());
+		test.eq(t, held(sessions).map(s => hexOf(s.ticket)).collect(), [passing, failing, failing].map(s => hexOf(s.ticket)).collect());
+		e.close();
+	});
+	// A session that another task takes while it is being checked is that
+	// task's, and the next is tried.
+	val raced = sessionStore();
+	raced.put(sessionOf("a", 1));
+	raced.put(sessionOf("a", 2));
+	var others: List<Session> = [];
+	val got = raced.take("a", allSuites, 1, s => {
+		if len(others) == 0 {
+			others.push(newest(raced, "a", allSuites, 1).expect("a session"));
+		}
+		return true;
+	});
+	test.eq(t, others[0].ticket, [2]);
+	test.eq(t, test.some(t, got).ticket, [1]);
+	test.eq(t, len(held(raced)), 0);
 	// The verifier sees the first handshake's chain and the name, once.
 	within(t, () => {
 		val sessions, tickets = sessionStore(), ticketKeys();
@@ -433,7 +483,7 @@ pub fn testStoreIsBounded(t: *testing.T) {
 		one.put(sessionOf("a", i));
 	}
 	test.eq(t, held(one).map(s => int(s.ticket[0])).collect(), [96, 97, 98, 99]);
-	test.eq(t, test.some(t, one.take("a", allSuites, 1)).ticket, [99]);
+	test.eq(t, test.some(t, newest(one, "a", allSuites, 1)).ticket, [99]);
 	// Over all names; and one name's sessions push out no other's until
 	// the store is full.
 	val all = sessionStore();
@@ -449,14 +499,14 @@ pub fn testStoreIsBounded(t: *testing.T) {
 	test.eq(t, held(all)[0].serverName, "host136");
 	// The expired go when the store is looked in, and one from the future
 	// (the clock was put back) isn't used.
-	test.none(t, all.take("host199", allSuites, 1000));
+	test.none(t, newest(all, "host199", allSuites, 1000));
 	test.eq(t, len(held(all)), 0);
 	all.put(sessionOf("a", 1));
-	test.none(t, all.take("a", allSuites, -1));
+	test.none(t, newest(all, "a", allSuites, -1));
 	// A suite of the session's hash must be on offer.
 	all.put(sessionOf("a", 1));
-	test.none(t, all.take("a", [CipherSuite.Aes256GcmSha384, EcdheRsaAes128GcmSha256], 1));
-	test.isTrue(t, all.take("a", [CipherSuite.Chacha20Poly1305Sha256], 1).isSome());
+	test.none(t, newest(all, "a", [CipherSuite.Aes256GcmSha384, EcdheRsaAes128GcmSha256], 1));
+	test.isTrue(t, newest(all, "a", [CipherSuite.Chacha20Poly1305Sha256], 1).isSome());
 }
 
 // What a client makes of a ticket: how long it keeps it, if it does, and
@@ -847,8 +897,183 @@ pub fn testUnusableTickets(t: *testing.T) {
 	test.eq(t, answerTo(hello: offering([(s.ticket, s.psk)]), tickets: Some(tickets), sc: sha384), "full");
 	val chacha = ServerConfig(suites: [CipherSuite.Chacha20Poly1305Sha256]);
 	test.eq(t, answerTo(hello: offering([(s.ticket, s.psk)]), tickets: Some(tickets), sc: chacha), "resumes 0");
+	// It opens with the secret of the key that sealed it, and not because
+	// of the key's name, which anyone can read in it: keys of that name
+	// and their own secret are another server's, or a guess.
+	val now = time.now().unixMillis();
+	val sealer = tickets.sealing(now);
+	test.eq(t, sealer.name, s.ticket[:ticketNameSize]);
+	val named = ticketKeys();
+	var k = named.sealing(now);
+	k.name = sealer.name;
+	named.ring.set(KeyRing(current: Some(k)));
+	test.eq(t, answer(s.ticket, named), "full");
+	k.secret = sealer.secret;
+	named.ring.set(KeyRing(current: Some(k)));
+	test.eq(t, answer(s.ticket, named), "resumes 0");
 	// It is encrypted: neither the PSK nor the name is there to read.
 	test.isTrue(t, !hexOf(s.ticket).contains(hexOf(s.psk)) && !string(s.ticket).contains("localhost"), "the ticket is in the clear");
+}
+
+// Each ticket is sealed with a key of its own, from a salt: AES-GCM's
+// nonce is always the same here, so two tickets of one key would give
+// away the difference of their contents, and the means to forge more.
+pub fn testTicketsAreSealedApart(t: *testing.T) {
+	val tickets = ticketKeys();
+	val sealed = SealedSession(suite: CipherSuite.Aes128GcmSha256, psk: make(List<u8>, 32), expires: 2000, verifiedAt: 0);
+	val saltEnd = ticketNameSize + ticketSaltSize;
+	var salts: List<string> = [];
+	var contents: List<string> = [];
+	for _ in 20 {
+		val ticket = tickets.seal(sealed, [1], 1000);
+		test.eqSome(t, tickets.open(ticket, [1], 1000).map(s => s.psk), sealed.psk);
+		salts.push(hexOf(ticket[ticketNameSize:saltEnd]));
+		contents.push(hexOf(ticket[saltEnd:]));
+	}
+	test.isTrue(t, allDiffer(salts), `the salts are ${salts}`);
+	test.isTrue(t, allDiffer(contents), `one session, sealed again and again, is ${contents}`);
+}
+
+// Old keys go when a connection comes, whatever the connection needs of
+// them, and not only when a new one is made.
+pub fn testOldKeysAreForgotten(t: *testing.T) {
+	val clock = time.fakeClock(time.fromUnix(1_800_000_000));
+	clocked(clock, () => {
+		var tls12 = aHello();
+		tls12.versions = [Version.Tls12.code()];
+		val hellos = [
+			("an offer", offering([(List<u8>("junk"), List<u8>("what?"))])),
+			("no offer", aHello().encode()),
+			("TLS 1.2", tls12.encode()),
+		];
+		val made = (tickets: TicketKeys) => {
+			val ring = tickets.ring.get();
+			var at: List<i64> = [];
+			for k in [ring.previous, ring.current] {
+				if val Some(k) = k {
+					at.push(k.made);
+				}
+			}
+			return at;
+		};
+		val connect = (hello: List<u8>, tickets: TicketKeys) => {
+			_ = resumingServer(&Answer(input: record(recordHandshake, hello)), testCertificate(), tickets).handshake();
+		};
+		for h in hellos {
+			val tickets = ticketKeys();
+			val start = clock.now().unixMillis();
+			_ = tickets.sealing(start);
+			clock.advance(24 * time.Hour);
+			val second = clock.now().unixMillis();
+			_ = tickets.sealing(second);
+			test.eq(t, made(tickets), [start, second]);
+			clock.advance(24 * time.Hour - time.Second);
+			connect(h.1, tickets);
+			test.isTrue(t, made(tickets).contains(start), h.0 + ": a key whose tickets are good is gone");
+			clock.advance(time.Second);
+			connect(h.1, tickets);
+			test.isTrue(t, !made(tickets).contains(start) && made(tickets).contains(second), h.0 + ": the first key is still held");
+			clock.advance(30 * 24 * time.Hour);
+			connect(h.1, tickets);
+			test.isTrue(t, !made(tickets).contains(second), h.0 + ": the second key is still held");
+		}
+		// The key before one made late is too old to keep.
+		val tickets = ticketKeys();
+		_ = tickets.sealing(clock.now().unixMillis());
+		clock.advance(30 * 24 * time.Hour);
+		_ = tickets.sealing(clock.now().unixMillis());
+		test.eq(t, made(tickets), [clock.now().unixMillis()]);
+		// And one made later than now, the clock having been put back, would
+		// be kept for longer than its time.
+		clock.advance(-time.Hour);
+		connect(aHello().encode(), tickets);
+		test.eq(t, made(tickets), []);
+	});
+}
+
+// A Closing is a transport whose write number at fails, and no other.
+struct Closing {
+	inner: Transport,
+	at: int,
+	error: io.Error,
+	writes: int,
+}
+
+impl Closing {
+	pub fn read(&self, buf: List<u8>) Result<Option<int>, io.Error> { return self.inner.read(buf); }
+
+	pub fn write(&self, data: List<u8>) Result<void, io.Error> {
+		self.writes++;
+		if self.writes == self.at {
+			return Err(self.error);
+		}
+		return self.inner.write(data);
+	}
+
+	pub fn close(&self) { self.inner.close(); }
+}
+
+// A client may say what it has to and close without reading its ticket.
+// What it said is read all the same, but nothing more is written after a
+// record that may be cut short. A deadline that passes is still one.
+pub fn testClientGoneBeforeItsTicket(t: *testing.T) {
+	val broken = io.Error.Io(io.Error.UnexpectedEnd);
+	for c in [(io.Error.Closed, true), (broken, true), (io.Error.Timeout, false)] {
+		t.run(c.0.error(), t => within(t, () => {
+			val l = test.ok(t, net.listen(0, "127.0.0.1"));
+			val port = l.address().port;
+			val task = sync.spawn(() => {
+				val sessions = sessionStore();
+				val conn = resumingClient(net.connect("127.0.0.1", port).expect("connect"), "localhost", sessions, trusting());
+				val r = conn.write(List<u8>("one line of log"));
+				conn.close();
+				return r;
+			});
+			// The ServerHello, change_cipher_spec, the rest of the flight, and
+			// then the ticket.
+			val w = &Closing(inner: test.ok(t, l.accept()), at: 4, error: c.0);
+			l.close();
+			val s = resumingServer(w, testCertificate(), ticketKeys());
+			val r = s.handshake();
+			test.eq(t, w.writes, 4);
+			test.ok(t, task.wait());
+			if c.1 {
+				test.ok(t, r);
+				test.eqOk(t, readSome(s), "one line of log");
+				test.eqOk(t, readSome(s), "<end>");
+				test.eqErr(t, s.st.write(List<u8>("more")), Error.Io(c.0));
+				test.eqErr(t, s.updateKeys(), Error.Io(c.0));
+			} else {
+				test.eqErr(t, r, Error.Io(c.0));
+			}
+			s.close();
+			test.eq(t, w.writes, 4);
+		}));
+	}
+}
+
+// A connection has resumed once its handshake is done, and not if it
+// fails at the last message of all.
+pub fn testNotResumedUntilDone(t: *testing.T) {
+	within(t, () => {
+		val sessions, tickets = sessionStore(), ticketKeys();
+		finish(t, resume(sessions, tickets), false);
+		// The first protected record a client writes is its Finished.
+		val e = resume(sessions: sessions, tickets: tickets, clientEdit: (w, records) => {
+			for r in records {
+				if r[0] == recordApplicationData && w.changed == 0 {
+					r[len(r) - 1] ^= 1;
+					w.changed++;
+				}
+			}
+			return records;
+		});
+		test.eq(t, e.clientWire.changed, 1);
+		test.eq(t, outcome(e.serverResult), "sent bad record MAC");
+		test.isTrue(t, e.server.st.resumed, "the handshake failed before there was a session");
+		test.isTrue(t, !e.server.resumed(), "a failed handshake resumed");
+		e.close();
+	});
 }
 
 // Tickets expire, and the keys that seal them change every day and are
@@ -871,6 +1096,8 @@ pub fn testTicketsExpire(t: *testing.T) {
 		test.eq(t, answer(first), "full");
 		val third = sessionWith(t, tickets);
 		test.isTrue(t, name(third) != name(first), "the key hasn't changed in a day");
+		val ring = tickets.ring.get();
+		test.isTrue(t, !equalBytes(ring.current.expect("a key").secret, ring.previous.expect("a key").secret), "the key's secret hasn't changed");
 		clock.advance(22 * time.Hour);
 		test.eq(t, answer(second), "resumes 0");
 		test.eq(t, answer(third), "resumes 0");

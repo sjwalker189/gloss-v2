@@ -78,19 +78,33 @@ impl SessionStore {
 	}
 
 	// take removes and returns the newest session for serverName that
-	// goes with one of suites and can be used now, removing those that no
-	// longer can.
-	fn take(self, serverName: string, suites: List<CipherSuite>, now: i64) Option<Session> {
-		return self.held.with(held => {
+	// goes with one of suites and passes, and removes those that can no
+	// longer be used by anyone. One that doesn't pass stays, for a client
+	// with other settings. The store isn't held while passes runs, which
+	// may be the caller's code; a session another task takes meanwhile is
+	// that task's.
+	fn take(self, serverName: string, suites: List<CipherSuite>, now: i64, passes: fn(s: Session) bool) Option<Session> {
+		val candidates = self.held.with(held => {
 			held.retain(h => now >= h.received && now < h.expires);
-			for var i = len(*held) - 1; i >= 0; i-- {
-				val s = (*held)[i];
-				if s.serverName == serverName && suites.any(c => c.version() == Version.Tls13 && hashOf(c) == hashOf(s.suite)) {
-					_ = held.removeAt(i);
-					return Some(s);
-				}
+			return held.filter(s => s.serverName == serverName &&
+					suites.any(c => c.version() == Version.Tls13 && hashOf(c) == hashOf(s.suite))).collect();
+		});
+		for var i = len(candidates) - 1; i >= 0; i-- {
+			if passes(candidates[i]) && self.remove(candidates[i]) {
+				return Some(candidates[i]);
 			}
-			return Option<Session>.None;
+		}
+		return None;
+	}
+
+	// remove removes s, and reports whether it was still there.
+	fn remove(self, s: Session) bool {
+		return self.held.with(held => {
+			val i = held.findIndex(h => h.serverName == s.serverName && equalBytes(h.ticket, s.ticket));
+			if val Some(at) = i {
+				_ = held.removeAt(at);
+			}
+			return i.isSome();
 		});
 	}
 }
@@ -101,16 +115,11 @@ impl SessionStore {
 // None. Resuming skips the server's certificate, so what a full
 // handshake would check of it is checked here, of the chain the
 // session's first handshake had: by this connection's own settings,
-// whatever the settings of that one were. A session that fails is let
-// go, and the full handshake says what is wrong.
+// whatever the settings of that one were. If none passes, the full
+// handshake says what is wrong.
 fn offerSession(st: *State, suites: List<CipherSuite>) Option<Session> {
-	val sessions = st.sessions?;
-	for {
-		val s = sessions.take(st.serverName, suites, time.now().unixMillis())?;
-		if checkChain(st.clientConfig, st.serverName, s.chain).isOk() {
-			return Some(s);
-		}
-	}
+	return st.sessions?.take(st.serverName, suites, time.now().unixMillis(),
+		s => checkChain(st.clientConfig, st.serverName, s.chain).isOk());
 }
 
 // encodeOffering returns hello offering session, if there is one, with
@@ -247,11 +256,14 @@ const ticketLife: i64 = 24 * 3600 * 1000;
 
 // TicketKeys seal the tickets a server gives its clients, for
 // resumingServer. A ticket holds its session, encrypted and
-// authenticated, and is good for a day; the keys are random, change
-// every day and are forgotten a day later. One TicketKeys is for all the
-// connections of a server: a ticket is only read with the TicketKeys
-// that sealed it, so another process, or this one started again, makes a
-// full handshake. Copies share the keys, and tasks may use one at once.
+// authenticated, and is good for a day. The keys are random: each seals
+// for a day, and is let go at the first connection after the last of its
+// tickets has expired, a day later. (Until there is a connection it is
+// still held, so a server that none comes to has the keys of its last
+// day.) One TicketKeys is for all the connections of a server: a ticket
+// is only read with the TicketKeys that sealed it, so another process, or
+// this one started again, makes a full handshake. Copies share the keys,
+// and tasks may use one at once.
 pub opaque struct TicketKeys {
 	ring: sync.Guarded<KeyRing>,
 }
@@ -295,13 +307,29 @@ impl TicketKey {
 	}
 }
 
+impl KeyRing {
+	// forget lets go of the keys whose tickets have all expired, and of
+	// one made later than now (the clock was put back). Their secrets
+	// aren't wiped: another task may be using one.
+	fn forget(&self, now: i64) {
+		val live = (k: TicketKey) => now >= k.made && now < k.made + 2 * ticketLife;
+		self.current = self.current.filter(live);
+		self.previous = self.previous.filter(live);
+	}
+}
+
 impl TicketKeys {
+	// forget is KeyRing.forget: every handshake of a server calls it, for
+	// many need no key, and the old ones are to go all the same.
+	fn forget(self, now: i64) { self.ring.change(ring => ring.forget(now)); }
+
 	// sealing returns the key to seal with, making one when there is none
 	// of the last day.
 	fn sealing(self, now: i64) TicketKey {
 		return self.ring.with(ring => {
+			ring.forget(now);
 			if val Some(k) = ring.current {
-				if now >= k.made && now < k.made + ticketLife {
+				if now < k.made + ticketLife {
 					return k;
 				}
 			}
@@ -316,9 +344,10 @@ impl TicketKeys {
 	// have all expired.
 	fn opening(self, name: List<u8>, now: i64) Option<TicketKey> {
 		return self.ring.with(ring => {
+			ring.forget(now);
 			for k in [ring.current, ring.previous] {
 				if val Some(k) = k {
-					if equalBytes(k.name, name) && now >= k.made && now < k.made + 2 * ticketLife {
+					if equalBytes(k.name, name) {
 						return Some(k);
 					}
 				}
@@ -472,6 +501,12 @@ fn ticketBinding(st: *State) List<u8> {
 impl State {
 	// sendTicket sends the client a ticket for this connection's session,
 	// unless there is no time left for one to be used in.
+	//
+	// The client is done by then: it may have sent all it had to say and
+	// closed, and be gone. So a ticket that can't be written is no failure
+	// of the handshake, and what the client sent can be read; but nothing
+	// more is written, as part of the ticket's record may have been. The
+	// caller's deadline is another matter: it ends the handshake.
 	fn sendTicket(&self, master: List<u8>) Result<void, Error> {
 		val now = time.now().unixMillis();
 		val leaf = match x509.parse(self.certificate.chain.first().unwrap(Bytes("")).mutable()) {
@@ -489,6 +524,13 @@ impl State {
 		val s = SealedSession(suite: self.suite, psk: ticketPsk(self.suite, master, nonce), expires: expires, verifiedAt: self.verifiedAt);
 		val m = NewSessionTicket(lifetime: int((expires - now) / 1000), ageAdd: age.get32().expect("4 bytes"), nonce: nonce,
 			ticket: self.tickets.expect("a server that resumes").seal(s, ticketBinding(self), now));
-		return self.writeRecord(recordHandshake, m.encode());
+		val r = self.writeRecord(recordHandshake, m.encode());
+		if val Err(Io(cause)) = r {
+			if val Timeout = cause {
+				return r;
+			}
+			self.writeFailure = Some(Error.Io(cause));
+		}
+		return Ok();
 	}
 }
