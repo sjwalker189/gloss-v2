@@ -377,7 +377,13 @@ max is the predeclared function inside this package, which cannot call its own p
 ```
 
 A method or a field may have such a name: it is always written after a
-dot.
+dot. A `pub` type named as a predeclared function (`pub enum max`) has
+its name where a type is written, `fn f(m: max)`, and nowhere else in
+its package: that is a warning too, and `max.A` or `max(n: 1)` there an
+error. A type named as a predeclared type hides it. So does anything
+named as what the prelude declares, which every file imports: `inspect`,
+`Option`, `Result`, `Some`, `None`, `Ok` and `Err` are the package's own
+in a package that declares them, without a warning.
 
 The toolchain's own packages that were translated from Go, and the
 runtime's, keep Go's names and find them by either case of the first
