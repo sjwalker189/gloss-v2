@@ -38,7 +38,7 @@ if [ ! -x "$root/pkg/tool/$host/glossc" ]; then
 fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-if strings -a "$root/bin/gloss" | grep -q "^$root/"; then
+if grep -qaF "$root/" "$root/bin/gloss"; then
 	echo "dist.sh: warning: bin/gloss names this directory ($root): it was not built with scripts/install.sh -release, and another build of this commit will not be the same bytes" >&2
 fi
 
