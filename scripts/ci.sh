@@ -72,6 +72,10 @@ while [ $# -gt 0 ]; do
 done
 # What is packaged is named as a release's is: by the tag given, or as a
 # bootstrap release of this commit would be.
+release=
+if [ -n "$tag" ]; then
+	release=1
+fi
 if [ -z "$tag" ]; then
 	tag=bootstrap-$(date -u +%Y%m%d)-$(git rev-parse --short=10 HEAD)
 fi
@@ -177,8 +181,16 @@ version() {
 }
 
 # The release's archives, made, held to carry the licence and the
-# notices, and then used where they are unpacked.
+# notices, and then used where they are unpacked. For a release (-tag)
+# the toolchain is first built as a release's is, install.sh -release:
+# its programs name their sources by package and not by this
+# directory, and are the same bytes built again from the commit
+# (docs/releases.md; scripts/repro.sh compares two builds). The checks
+# above ran with the toolchain as a checkout has it.
 package() {
+	if [ -n "$release" ]; then
+		"$here/install.sh" -release || return 1
+	fi
 	"$here/dist.sh" "$dist" "$tag" &&
 		"$here/check-licence.sh" "$dist"/*.tar.gz &&
 		"$here/smoke.sh" "$dist/gloss-${tag#bootstrap-}-$(gloss env GLOSS_HOST_OS)-$(gloss env GLOSS_HOST_ARCH).tar.gz" "$tag"

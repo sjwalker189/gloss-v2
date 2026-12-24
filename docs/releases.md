@@ -126,6 +126,9 @@ from its commit with its bootstrap:
   checkout was, and builds it a third time, so that nothing of the
   bootstrap's own build IDs is left in what is installed. (Without
   `-release` the programs hold the checkout's paths, for a debugger.)
+  `scripts/ci.sh -tag <tag>`, which is how the release workflow checks
+  and packages, builds that way before it packages: the checks before
+  it ran with the toolchain as a checkout has it.
 - `scripts/dist.sh` writes its tarballs with the members sorted, owned
   by 0, with the modes of a umask of 022 and the commit's time, and no
   time in the gzip header (`scripts/pack.sh`, which fails, and writes
