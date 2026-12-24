@@ -1,0 +1,283 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package build;
+
+import std.fs;
+import std.internal.strings;
+import std.os;
+import std.process;
+import std.runtime;
+import std.testing;
+
+// The build cache keeps a package's archive under a hash of what went
+// into it. These tests build a program of two packages with a cache of
+// their own, change the package it imports, and check two things after
+// each change: which packages gloss build compiled again (-v names
+// them), and that the program says what its source now says. A cache
+// that reuses too much gives yesterday's program; one that reuses too
+// little is only slow, and is checked too.
+
+// A CacheProgram is a project in a directory of its own: a main package
+// and the package greet it imports, built with its own cache.
+struct CacheProgram {
+	t: *testing.T,
+	root: string, // the Gloss tree
+	dir: string,
+	cache: string,
+}
+
+const cacheGreet = `package greet;
+
+pub const Greeting = "hello";
+
+pub fn greet(who: string) string {
+	return Greeting + ", " + tail(who);
+}
+
+fn tail(who: string) string {
+	return who;
+}
+`;
+
+const cacheMain = `package main;
+
+import greet;
+
+fn main() {
+	println(greet.greet("gloss"));
+}
+`;
+
+// newCacheProgram writes the program, or returns None where there is no
+// gloss to build it with (the test is skipped).
+fn newCacheProgram(t: *testing.T) ?CacheProgram {
+	var root = runtime.Root();
+	if val Some(r) = os.env("GLOSS_ROOT") {
+		if r != "" {
+			root = r;
+		}
+	}
+	if !fs.isFile(fs.join(root, "bin", "gloss")) {
+		t.skip("no bin/gloss in " + root);
+		return None;
+	}
+	val p = CacheProgram(t: t, root: root, dir: t.tempDir(), cache: t.tempDir());
+	put(t, fs.join(p.dir, "gloss.toml"), "[package]\nname = \"acme/cached\"\n");
+	put(t, fs.join(p.dir, "main.gl"), cacheMain);
+	put(t, fs.join(p.dir, "greet", "greet.gl"), cacheGreet);
+	return Some(p);
+}
+
+impl CacheProgram {
+	// build builds the program and returns the packages gloss build
+	// compiled, as -v names them, in order: "./greet" and "." are the
+	// program's own.
+	fn build(self, env: ...(string, string)) List<string> {
+		var c = process.command(fs.join(self.root, "bin", "gloss"), "build", "-v", "-o", fs.join(self.dir, "prog"), ".").dir(self.dir)
+			.env("GLOSS_ROOT", self.root).env("GLOSS_CACHE", self.cache).unsetEnv("GLOSS_OS", "GLOSS_ARCH");
+		for e in env {
+			c = c.env(e.0, e.1);
+		}
+		match c.allowFailure().run() {
+			Ok(o) => {
+				if o.code != 0 {
+					self.t.fatal(`gloss build: status ${o.code}\n${o.stdout}${o.stderr}`);
+				}
+				return strings.split(o.stdout + o.stderr, "\n").filter(l => l != "").collect();
+			},
+			Err(e) => {
+				self.t.fatal("gloss build: " + e.error());
+				return [];
+			},
+		}
+	}
+
+	// own returns the program's own packages among those compiled.
+	fn own(self, compiled: List<string>) string {
+		return strings.join(compiled.filter(l => l == "." || strings.hasPrefix(l, "./")).collect(), " ");
+	}
+
+	// output runs the program built and returns what it prints.
+	fn output(self) string {
+		match process.command(fs.join(self.dir, "prog")).allowFailure().run() {
+			Ok(o) => return strings.trimSpace(o.stdout + o.stderr),
+			Err(e) => {
+				self.t.fatal("the program: " + e.error());
+				return "";
+			},
+		}
+	}
+
+	// step builds after a change, and checks the program's packages
+	// compiled (want, as "./greet ." or "") and what the program prints.
+	fn step(self, what: string, want: string, prints: string) {
+		val got = self.own(self.build());
+		if got != want {
+			self.t.error(`${what}: compiled [${got}], want [${want}]`);
+		}
+		val out = self.output();
+		if out != prints {
+			self.t.error(`${what}: the program prints ${out}, want ${prints}`);
+		}
+	}
+
+	fn greet(self, src: string) {
+		put(self.t, fs.join(self.dir, "greet", "greet.gl"), src);
+	}
+}
+
+// testCacheRebuilds checks what is compiled again, and what the program
+// prints, after each kind of change to the package the program imports.
+pub fn testCacheRebuilds(t: *testing.T) {
+	val p = match newCacheProgram(t) {
+		Some(p) => p,
+		None => return,
+	};
+	// The first build compiles everything: the runtime and the prelude
+	// too, the cache being new.
+	val first = p.build();
+	if p.own(first) != "./greet ." {
+		t.fatal(`the first build compiled [${strings.join(first, " ")}], want it to end ./greet .`);
+	}
+	if !first.contains("runtime") {
+		t.error(`the first build, with an empty cache, did not compile runtime: [${strings.join(first, " ")}]`);
+	}
+	if p.output() != "hello, gloss" {
+		t.fatal("the program prints " + p.output());
+	}
+
+	// Nothing changed: nothing is compiled, the tree's packages neither.
+	val again = p.build();
+	if len(again) != 0 {
+		t.error(`a build with nothing changed compiled [${strings.join(again, " ")}]`);
+	}
+
+	// The same text written again (a newer file, the same content):
+	// the cache goes by content.
+	p.greet(cacheGreet);
+	p.step("the file written again unchanged", "", "hello, gloss");
+
+	// A comment: greet is compiled again, as its source differs, but
+	// its archive may be the same, and then main is not.
+	p.greet(cacheGreet + "\n// A comment.\n");
+	val commented = p.own(p.build());
+	if commented != "./greet" && commented != "./greet ." {
+		t.error(`a comment added to greet: compiled [${commented}], want ./greet (and . if greet's archive changed)`);
+	}
+	if p.output() != "hello, gloss" {
+		t.error("a comment added to greet: the program prints " + p.output());
+	}
+
+	// A private function's body: greet again; main too, or not, as
+	// greet's archive (which has the bodies of what can be inlined)
+	// decides. The program must print the new text either way.
+	p.greet(cacheGreet.replace("return who;", "return who + \"!\";"));
+	val body = p.own(p.build());
+	if !strings.hasPrefix(body, "./greet") {
+		t.error(`a private body changed: compiled [${body}], want ./greet first`);
+	}
+	if p.output() != "hello, gloss!" {
+		t.error("a private body changed: the program prints " + p.output() + ", want hello, gloss!");
+	}
+
+	// A constant the importer's code has in it.
+	p.greet(cacheGreet.replace("\"hello\"", "\"hi\""));
+	p.step("a constant changed", "./greet .", "hi, gloss");
+
+	// A pub function's signature: both, and main is checked against the
+	// new one (a parameter with a default: the call still compiles).
+	p.greet(cacheGreet.replace("pub fn greet(who: string) string {\n\treturn Greeting + \", \" + tail(who);", "pub fn greet(who: string, mark: string = \"?\") string {\n\treturn Greeting + \", \" + tail(who) + mark;"));
+	p.step("a pub signature changed", "./greet .", "hello, gloss?");
+
+	// A file added to the package.
+	put(t, fs.join(p.dir, "greet", "more.gl"), "package greet;\n\npub fn more() string {\n\treturn \"more\";\n}\n");
+	val added = p.own(p.build());
+	if !strings.hasPrefix(added, "./greet") {
+		t.error(`a file added to greet: compiled [${added}], want ./greet first`);
+	}
+	if p.output() != "hello, gloss?" {
+		t.error("a file added to greet: the program prints " + p.output());
+	}
+
+	// And taken away, the first source back: everything is in the cache
+	// from the first build.
+	if val Err(e) = fs.remove(fs.join(p.dir, "greet", "more.gl")) {
+		t.fatal(e.error());
+	}
+	p.greet(cacheGreet);
+	p.step("the first source back", "", "hello, gloss");
+
+	// main alone.
+	put(t, fs.join(p.dir, "main.gl"), cacheMain.replace("\"gloss\"", "\"cache\""));
+	p.step("main changed", ".", "hello, cache");
+}
+
+// testCacheTargets checks that a build for another system shares
+// nothing with the host's: each has its own archives, and going back to
+// the host's finds them still its own.
+pub fn testCacheTargets(t: *testing.T) {
+	if testing.short() {
+		t.skip("builds the runtime for a second target");
+	}
+	val p = match newCacheProgram(t) {
+		Some(p) => p,
+		None => return,
+	};
+	val first = p.build();
+	if p.own(first) != "./greet ." || p.output() != "hello, gloss" {
+		t.fatal(`the first build compiled [${strings.join(first, " ")}]; the program prints ${p.output()}`);
+	}
+	val host = match fs.readBytes(fs.join(p.dir, "prog")) {
+		Ok(b) => b,
+		Err(e) => {
+			t.fatal(e.error());
+			return;
+		},
+	};
+	// Another target: linux/amd64, or linux/arm64 where that is the host.
+	var arch = "amd64";
+	var machine: u8 = 0x3e; // EM_X86_64
+	if len(host) > 18 && host[0] == 0x7f && host[1] == 'E' && host[18] == 0x3e {
+		arch = "arm64";
+		machine = 0xb7; // EM_AARCH64
+	}
+	val cross = p.build(("GLOSS_OS", "linux"), ("GLOSS_ARCH", arch));
+	if p.own(cross) != "./greet ." {
+		t.error(`the build for linux/${arch} compiled [${p.own(cross)}] of the program, want ./greet .: it reused the host's archives`);
+	}
+	if !cross.contains("runtime") {
+		t.error(`the build for linux/${arch} did not compile runtime: it reused the host's`);
+	}
+	match fs.readBytes(fs.join(p.dir, "prog")) {
+		Ok(b) => {
+			if len(b) < 20 || b[0] != 0x7f || b[1] != 'E' || b[2] != 'L' || b[3] != 'F' || b[18] != machine {
+				t.error(`the program built for linux/${arch} is not an ELF file for it`);
+			}
+		},
+		Err(e) => t.fatal(e.error()),
+	}
+	// The same again: all of it cached.
+	val crossAgain = p.build(("GLOSS_OS", "linux"), ("GLOSS_ARCH", arch));
+	if len(crossAgain) != 0 {
+		t.error(`the build for linux/${arch} again compiled [${strings.join(crossAgain, " ")}]`);
+	}
+	// The host's: nothing to compile, and the program is the host's own
+	// again, byte for byte.
+	val back = p.build();
+	if len(back) != 0 {
+		t.error(`the host's build after the other compiled [${strings.join(back, " ")}]`);
+	}
+	if p.output() != "hello, gloss" {
+		t.error("the host's program prints " + p.output());
+	}
+	match fs.readBytes(fs.join(p.dir, "prog")) {
+		Ok(b) => {
+			if len(b) != len(host) {
+				t.error(`the host's program is ${len(b)} bytes after the other target's build, and was ${len(host)}`);
+			}
+		},
+		Err(e) => t.fatal(e.error()),
+	}
+}
