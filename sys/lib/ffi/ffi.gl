@@ -24,6 +24,8 @@ package ffi;
 import std.runtime;
 import std.runtime.errors;
 import std.runtime.internal.abi;
+import std.runtime.sync;
+import std.runtime.sync.atomic;
 import std.unsafe;
 
 // Call is the struct the runtime's gloss_ffi_trampoline reads and writes.
@@ -235,18 +237,34 @@ impl Frame {
 
 var callbacks: List<fn(f: *Frame)>;
 
-// panicked holds a panic of a callback until the call into C under it
-// returns, to panic again there: a panic must not unwind C's frames.
-var panicked: any = nil;
-var didPanic = false;
+// callbackTask is provided by the runtime (gloss_callbackTask).
+fn callbackTask() (task: uintptr, called: bool);
+
+// panicked holds the panic of a callback until the call into C under it
+// returns, to panic again there: a panic must not unwind C's frames. It
+// is kept by task, since the call that must panic is the one under the
+// callback, on the same task, and not whichever call returns next.
+var panickedMu: sync.Mutex;
+var panicked: Map<uintptr, any> = {};
+var panics: atomic.Int32; // len(panicked), for calls to read without the lock
 
 fn handle(index: int, frame: unsafe.Pointer) {
+	val task, called = callbackTask();
+	if !called {
+		// A thread of C's own called, with no Gloss call under it to
+		// take a panic: one that nobody recovers ends the program, as
+		// it does anywhere.
+		callbacks[index]((*Frame)(frame));
+		return;
+	}
 	defer fn() {
 		if val p = recover(); p != nil {
-			if !didPanic {
-				didPanic = true;
-				panicked = p;
+			panickedMu.Lock();
+			if val _, already = panicked[task]; !already {
+				panicked[task] = p;
+				panics.Add(1);
 			}
+			panickedMu.Unlock();
 		}
 	}();
 	callbacks[index]((*Frame)(frame));
@@ -274,12 +292,24 @@ pub fn register(f: fn(f: *Frame)) int {
 	return len(callbacks) - 1;
 }
 
-// repanic panics with what a callback panicked with during a call.
+// repanic panics with what a callback panicked with during the call
+// that has just returned on this task.
 fn repanic() {
-	if didPanic {
-		val p = panicked;
-		didPanic = false;
-		panicked = nil;
+	if panics.Load() != 0 {
+		repanicHeld();
+	}
+}
+
+fn repanicHeld() {
+	val task, _ = callbackTask();
+	panickedMu.Lock();
+	val p, ok = panicked[task];
+	if ok {
+		delete(panicked, task);
+		panics.Add(-1);
+	}
+	panickedMu.Unlock();
+	if ok {
 		panic(p);
 	}
 }
