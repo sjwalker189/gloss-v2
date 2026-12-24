@@ -5,7 +5,15 @@
 package format;
 
 import std.fmt;
+import std.fs;
+import std.internal.strings;
+import std.os;
+import std.process;
+import std.runtime;
 import std.testing;
+
+import compiler.check;
+import compiler.syntax;
 
 // formats checks that src formats as want, and want as itself.
 fn formats(t: *testing.T, name: string, src: string, want: string) {
@@ -23,6 +31,11 @@ fn formats(t: *testing.T, name: string, src: string, want: string) {
 		Err(e) => t.error(`${name}: ${e}`),
 	}
 }
+
+// The tests from here to testToday are of files in Gloss's older forms
+// (switch, name Type fields, statements ended by their lines), which the
+// formatter still takes: a file on its way through glosstool's rewriters
+// can be formatted. Today's forms are the fixtures of testdata.
 
 pub fn testIndent(t: *testing.T) {
 	formats(t, "indent",
@@ -81,4 +94,140 @@ pub fn testSemicolons(t: *testing.T) {
 	}
 	val tail = "fn f() int {\n\tval a = 1;\n\tif a > 0 {\n\t\tg();\n\t}\n\ta\n}\n";
 	formats(t, "tail", tail, tail);
+}
+
+// tokens returns the tokens of src, comments among them, a space
+// between them: what formatting must keep. (A comment's trailing space
+// goes, and an element's text is indented with its lines.)
+fn tokens(src: string) string {
+	var list: List<string>;
+	for tk in syntax.tokenize(src) {
+		if tk.kind == syntax.TokenKind.Whitespace || tk.kind == syntax.TokenKind.EOF {
+			continue;
+		}
+		var text = src[tk.start:tk.start + tk.len];
+		if tk.kind == syntax.TokenKind.Comment {
+			text = strings.trimRight(text, " \t\r");
+		}
+		if tk.kind == syntax.TokenKind.ElementText {
+			text = strings.join(strings.fields(text), " ");
+		}
+		list.push(text);
+	}
+	return strings.join(list, " ");
+}
+
+// testToday formats each fixture of testdata, name.input, and wants
+// name.golden; the golden text formats as itself; and both are today's
+// Gloss: they have no syntax error, nor any of the older forms the
+// compiler refuses.
+pub fn testToday(t: *testing.T) {
+	var n = 0;
+	for e in fs.list("testdata").collect().unwrap([]) {
+		if !strings.hasSuffix(e.name, ".input") {
+			continue;
+		}
+		n++;
+		val name = strings.trimSuffix(e.name, ".input");
+		val src = fs.readText(fs.join("testdata", e.name)).unwrap("");
+		val want = fs.readText(fs.join("testdata", name + ".golden")).unwrap("");
+		if src == "" || want == "" {
+			t.error(`${name}: no input or no golden text`);
+			continue;
+		}
+		formats(t, name, src, want);
+		formats(t, name + " (golden)", want, want);
+		for text in [src, want] {
+			for d in check.syntaxErrors(name + ".gl", text) {
+				t.error(`${name}: not today's syntax: ${d.string()}`);
+			}
+		}
+		if tokens(src) != tokens(want) {
+			t.error(`${name}: the golden text has other tokens than the input`);
+		}
+	}
+	if n < 4 {
+		t.error(`testdata has ${n} fixtures, want the 4 there were at least`);
+	}
+}
+
+// Refused are the files of the tree that the formatter may refuse: what
+// does not parse on purpose. Besides these, an errorcheck test of
+// compiler/tests (its name ends _err.gl) may be refused.
+const Refused = ["compiler/tests/shrunk.gl"];
+
+// treeFiles returns the .gl files of the Gloss tree at root, by their
+// paths from it: those git tracks, or, without git, those found.
+fn treeFiles(root: string) List<string> {
+	if val Ok(out) = process.command("git", "ls-files", "*.gl").dir(root).run() {
+		val files = strings.split(strings.trimSpace(out.stdout), "\n").filter(f => f != "").collect();
+		if len(files) > 0 {
+			return files;
+		}
+	}
+	var files: List<string>;
+	for e in fs.walk(root, "**/*.gl").collect().unwrap([]) {
+		if val Some(rel) = fs.relative(root, e.path) {
+			if !strings.hasPrefix(rel, "pkg/") && !strings.hasPrefix(rel, ".") {
+				files.push(rel);
+			}
+		}
+	}
+	return files;
+}
+
+// testTree formats every .gl file of the tree. What it formats must
+// format as itself the second time, and keep the file's tokens, its
+// comments among them; what it refuses must be a test of syntax errors.
+// (That the tree's files are formatted already is not asked here:
+// scripts/check-fmt.sh counts those that are not.)
+pub fn testTree(t: *testing.T) {
+	val root = os.env("GLOSS_ROOT").filter(r => r != "").unwrap(runtime.Root());
+	if !fs.isDir(fs.join(root, "compiler/lib/format")) {
+		t.skip("no Gloss tree at " + root + ": the toolchain is not run from its sources");
+	}
+	val files = treeFiles(root);
+	if len(files) < 1000 {
+		t.fatal(`${len(files)} .gl files found in ${root}: the tree has some thousands`);
+	}
+	var refused = 0;
+	var failed = 0;
+	for f in files {
+		if failed >= 20 {
+			t.fatal("(and perhaps more)");
+		}
+		val read = fs.readText(fs.join(root, f));
+		if val Err(e) = read {
+			// Tracked and deleted in a working tree: not the formatter's.
+			t.log(`${f}: ${e}`);
+			continue;
+		}
+		val src = read.unwrap("");
+		match source(src) {
+			Err(e) => {
+				refused++;
+				if !(strings.hasPrefix(f, "compiler/tests/") && strings.hasSuffix(f, "_err.gl")) && !Refused.contains(f) {
+					failed++;
+					t.error(`${f}: not formatted: ${e}`);
+				}
+			},
+			Ok(got) => {
+				if tokens(got) != tokens(src) {
+					failed++;
+					t.error(`${f}: formatting changes its tokens`);
+				}
+				match source(got) {
+					Ok(again) => if again != got {
+						failed++;
+						t.error(`${f}: formatting it twice is not formatting it once`);
+					},
+					Err(e) => {
+						failed++;
+						t.error(`${f}: formatted, it does not parse: ${e}`);
+					},
+				}
+			},
+		}
+	}
+	t.log(`${len(files)} files, ${refused} refused`);
 }
