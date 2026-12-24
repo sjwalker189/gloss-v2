@@ -149,8 +149,13 @@ take seconds, need nothing of the network, and leave the tree as it
 found it; a longer variant belongs behind a flag or a variable of its
 own. Neither workflow nor `ci.sh` needs editing. The ones there now:
 
-- `check-byexample.sh` runs every program of Gloss by Example and
-  compares what it prints with its page (`gloss run ./gen -check`);
+- `check-byexample.sh` runs every program of Gloss by Example: each
+  must build and exit as its `run.sh` says. On macOS, where the pages
+  of `docs/byexample/site` are written, it also compares the pages the
+  examples give now with the committed ones (`gloss run ./gen -check`),
+  so a program whose output changed, or a stale page, fails; on Linux
+  it only runs them (`gloss run ./gen -run`), since a page may show the
+  system it was written on. `BYEXAMPLE_COMPARE=1` compares anywhere;
 - `check-cross.sh` builds every package, the toolchain and a linked
   program for the two other platforms with the tree's own compiler;
 - `check-fetch-bootstrap.sh`: which release a build starts from (above);

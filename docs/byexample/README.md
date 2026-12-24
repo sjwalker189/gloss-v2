@@ -26,7 +26,8 @@ With the Gloss toolchain on your `PATH`:
 ```sh
 cd docs/byexample
 gloss run ./gen                 # run every example and regenerate site/
-gloss run ./gen -check          # only run the examples
+gloss run ./gen -check          # run the examples; fail if site/ is not what they give
+gloss run ./gen -run            # only run the examples (off macOS: a page may show its system)
 gloss run ./gen -only enums     # rebuild some pages
 ```
 
