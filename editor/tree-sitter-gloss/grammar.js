@@ -225,9 +225,14 @@ module.exports = grammar(Go, {
         field("result", optional($._result)),
       ),
 
-    // import "fmt" as format, import "fmt" as { printf, println },
-    // import "fmt" as *, import std.fmt, import std.text as t,
-    // import std.ui.html.{Div, P}, import std.ui.html.*
+    // import std.fmt, import std.text as t, import std.ui.html.{Div, P},
+    // import std.ui.html.*
+    //
+    // And the string imports of Gloss before 1.0, which the compiler
+    // reports as errors: import "fmt" as format, import "fmt" as
+    // { printf, println }, import "fmt" as *, and the group import ( ).
+    // The grammar keeps them, so that a file that still has them is
+    // highlighted (the path as a string) while its imports are rewritten.
     import_spec: ($) =>
       choice(
         seq(

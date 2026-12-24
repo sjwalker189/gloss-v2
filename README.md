@@ -100,7 +100,7 @@ build cache.
 ```sh
 mkdir /tmp/hello && cd /tmp/hello
 cat > main.gl <<'EOF'
-import "fmt";
+import std.fmt;
 
 fn main() {
 	fmt.println("hello, gloss");

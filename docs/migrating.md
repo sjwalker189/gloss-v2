@@ -61,9 +61,8 @@ These changes have no tool and are made by hand:
   chooses among `ch.onReceive(...)`, `ch.onSend(...)` and `otherwise(...)`.
 - Typestate (methods on instantiations, move types) is gone.
 - `import std.p as name`, `import std.p.{a, b}` and `import std.p.*`
-  replace Go's import forms. String paths (`import "p" as { a, b }`)
-  are deprecated and are removed before 1.0: they compile with a
-  warning, and `glosstool imports -w` rewrites them as dotted ones.
+  replace Go's import forms. String paths (`import "p" as { a, b }`),
+  which came between, are errors now: section 12.
 
 ## 3. Declarations (`glosstool valvar`)
 
@@ -101,7 +100,7 @@ These changes have no tool and are made by hand:
 
 ## 5. Go packages
 
-`import std.runtime.p` (`import "golang/p"` before) still reaches Go's
+`import std.runtime.p` (`import "golang/p"` before, an error now: section 12) still reaches Go's
 library, translated to Gloss, and
 a Go function's `(T, error)` results still arrive as a `Result`. Both
 are going away before 1.0: use `gloss/std` packages, which are the
@@ -347,26 +346,26 @@ The prelude, the package every file imports without saying so, is
 `gloss/prelude`, and `std.prelude` where an import names it. It was
 `gloss/core` and `std.core`. Few programs name it: its names (`Option`,
 `List`, the methods of strings) need no import. One that does, to
-qualify a name a declaration of its own hides, gets a warning with the
+qualify a name a declaration of its own hides, gets an error with the
 line to write:
 
 ```
-main.gl:3:12: warning: std.core is now std.prelude, and the old name goes before 1.0: write import std.prelude as core; (glosstool imports -rename std.core=std.prelude rewrites a file's imports)
+main.gl:3:12: std.core is now std.prelude: write import std.prelude as core; (glosstool imports -rename std.core=std.prelude rewrites a file's imports)
 ```
 
 ```sh
 gloss tool glosstool imports -w -rename std.core=std.prelude .
 ```
 
-The old name is read for one release. What changes:
+1.0.0-rc.2 read the old name with a warning; it is gone since. What
+changes:
 
-- `import std.core;` still binds `core`, and the rewrite keeps that name
-  with an `as`; a `.{names}` or `.*` import is rewritten as it is.
-- A string import, `import "gloss/core";`, is read as the prelude too,
-  but binds the name the package declares, which is now `prelude`:
-  `core.x` there is an "undefined: core" error. `glosstool imports -w`
-  (which rewrites string imports) writes `import std.prelude;`; change
-  the uses, or add `as core`.
+- `import std.core;` bound `core`, and the rewrite keeps that name with
+  an `as`; a `.{names}` or `.*` import is rewritten as it is.
+- A string import, `import "gloss/core";`, is an error as every string
+  import is (section 12). `glosstool imports -w` writes
+  `import std.prelude;`, which binds `prelude` where the string bound
+  `core`: change the uses, or add `as core`.
 - The prelude's own functions and types are `gloss/prelude.Name` in a
   stack trace, a profile and the debug information, and
   `reflect.Type.pkgPath()` of its types is `gloss/prelude`. `Option` and
@@ -412,3 +411,64 @@ Scripts and `gloss.toml` files that relied on that need a look:
 - **Packages from git** are refused if a commit has a symbolic link
   that leads up (`..`) or to a whole path, two names that differ only
   by case, or a file named `..` or `.git` (docs/packages.md, Trust).
+
+## 12. String imports are gone (`glosstool imports`)
+
+An import is a dotted path, `import std.fmt;` (docs/reference.md,
+Packages and imports). The forms that wrote the path as a string are
+not part of Gloss 1, and each is a compile error that names the import
+to write:
+
+```
+main.gl:1:8: string imports are no longer part of Gloss: write import std.fmt; (glosstool imports rewrites a file's imports)
+```
+
+| Before | After |
+|---|---|
+| `import "fmt";` | `import std.fmt;` |
+| `import "text" as t;` | `import std.text as t;` |
+| `import "math" as { sqrt, Pi };` | `import std.math.{sqrt, Pi};` |
+| `import "slices" as *;` | `import std.slices.*;` |
+| `import "os" as _;` | `import std.os as _;` |
+| `import ( "fmt"; "os" )`, a group | an import a line |
+| `import "gloss/ui/html";`, `"gloss/sys/x"` | `import std.ui.html;`, `import std.sys.x;` |
+| `import "golang/strconv";`, `import "runtime/strconv";` | `import std.runtime.strconv;` |
+| `import "unsafe";` | `import std.unsafe;` |
+| `import "acme/ui/forms";`, of a dependency in `gloss.toml` | `import acme.ui.forms;` |
+| `import "acme/app/forms";`, in the project `acme/app` itself | `import app.forms;` |
+| `import "./shapes";`, `import "../shapes";`, by the path from the file | `import shapes;`, by the path from the project's root (or `import app.shapes;` for `lib/shapes`) |
+
+```sh
+gloss tool glosstool imports -w .
+```
+
+rewrites the imports of every `.gl` file below the directory, and of
+the ```` ```gloss ```` blocks of its `.md` files, and orders them in
+three groups: the standard library's, dependencies', the project's own.
+In an editor, the error's quick fix does the same for one file.
+
+Which release you come from:
+
+- **1.0.0-rc.2** compiled string imports and `import std.core;` with a
+  warning for each, which named the same line to write. Code that
+  built there without those warnings needs nothing.
+- **1.0.0-rc.1** and **0.x** compiled them silently. Run the tool, and
+  section 10's for `std.core`.
+
+What the tool leaves to you, saying which file and import:
+
+- A path with no dotted form keeps its file as it was: a directory
+  whose name is no identifier (`"./my-dir/x"`: rename the directory), a
+  package outside the project's root (make it a dependency in
+  `gloss.toml`, docs/packages.md), an `"owner/name"` that `gloss.toml`
+  doesn't list.
+- A file whose import lines hold a `/* */` comment, or a comment that
+  is above no import, is kept too: write its imports by hand.
+- A plain string import bound the name its package declares, a dotted
+  one the path's last segment. Where they differ the tool adds an `as`
+  with the declared name.
+
+A foreign import is no import of a package and keeps its string:
+`foreign import libc "system:c";`. So do the paths of `#embed("file")`,
+`gloss.toml`, and the package paths the `gloss` command takes and
+prints (`gloss test gloss/std/fmt`, `acme/ui` in `[dependencies]`).

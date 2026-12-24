@@ -645,16 +645,33 @@ one a line in three groups, a blank line between them: the standard
 library's, dependencies', then the project's own, each sorted by path,
 a plain import before the `.{ }` and `.*` of the same path.
 
-Earlier Gloss wrote the path as a string, `import "fmt";`,
-`import "gloss/ui/html" as { Div };`, `import "./shapes";`. That form is
-deprecated and is removed before 1.0. Until then the compiler still
-reads it and warns once for each import, naming the dotted import to
-write; `glosstool imports -w` rewrites a file's imports, and the
-language server offers the same rewrite as a quick fix. Generated files
-(a `// Code generated ... DO NOT EDIT.` line at the top) and the Gloss
-tree's own sources, which the bootstrap release still compiles, don't
-warn. The packages below the standard library, written `"golang/P"`,
-are `std.runtime.P`, and the runtime itself `std.runtime`.
+Gloss before 1.0 wrote the path as a string, `import "fmt";`,
+`import "gloss/ui/html" as { Div };`, `import "./shapes";`, and several
+in a group, `import ( "fmt"; "os" )`. That form is not part of Gloss 1:
+each such import is a compile error that names the dotted import to
+write.
+
+```gloss-error
+import "fmt";
+import "math" as { sqrt };
+
+fn main() {
+	fmt.println(sqrt(4.0));
+}
+```
+
+```output
+string imports are no longer part of Gloss: write import std.fmt; (glosstool imports rewrites a file's imports)
+string imports are no longer part of Gloss: write import std.math.{sqrt}; (glosstool imports rewrites a file's imports)
+```
+
+`glosstool imports -w` rewrites a file's imports, and the language
+server offers the same rewrite as the error's quick fix
+([migrating.md](migrating.md), section 12). The packages below the
+standard library, once written `"golang/P"`, are `std.runtime.P`, and
+the runtime itself `std.runtime`. Only a foreign import still names
+what it imports with a string, a C library and no package:
+`foreign import libc "system:c";` ([Unsafe and foreign code](#unsafe-and-foreign-code)).
 
 Packages may not import each other in a cycle.
 

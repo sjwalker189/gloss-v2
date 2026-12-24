@@ -12,6 +12,7 @@ const onig = require('vscode-oniguruma');
 const source = `// A comment.
 import std.fmt;
 import std.sync.{spawn, Channel};
+import "acme/shapes" as older;
 
 @open
 pub enum Shape { Circle(r: f64), Rect(w: f64, h: f64) }
@@ -48,6 +49,9 @@ const want = [
   ['// A comment.', 'comment.line'],
   ['import', 'keyword.control.import'],
   ['fmt', 'entity.name.namespace'],
+  // (A string import, an error since 1.0, is still a string.)
+  ['acme/shapes', 'string.quoted.double'],
+  ['older', 'entity.name.namespace'],
   ['open', 'storage.type.annotation'],
   ['opaque', 'storage.modifier'],
   ['yield', 'keyword.control'],

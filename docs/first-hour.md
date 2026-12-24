@@ -66,8 +66,8 @@ Statements end with `;`. A line break is only white space.
 ## A program with a package of its own
 
 A package is a directory of `.gl` files, named after the directory. A
-program imports its own packages by relative path and the standard
-library's by name. This one counts the words in a file:
+program imports its own packages by their path from its root and the
+standard library's after `std`. This one counts the words in a file:
 
 ```
 wordcount/
@@ -207,7 +207,7 @@ packages by name:
 ```
 
 ```gloss
-import "acme/ui";
+import acme.ui;
 ```
 
 `gloss build` fetches what is missing, and `gloss.lock` records the

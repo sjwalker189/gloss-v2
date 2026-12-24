@@ -86,6 +86,14 @@ A name that has a better replacement is marked
 compiler warns of its uses in other packages, without failing, and
 the language server marks them for an editor to strike out.
 
+What the release candidates deprecated is not part of Gloss 1 at
+all. Two things 1.0.0-rc.2 still read with a warning are errors in 1.0:
+an import whose path is a string (`import "fmt";`; an import is
+`import std.fmt;`), and the prelude by its earlier name, `std.core`
+(it is `std.prelude`). The error names the line to write, and
+`glosstool imports` rewrites a tree ([migrating.md](migrating.md),
+sections 10 and 12).
+
 ## Holding to it
 
 The promise is kept by checks, not by care alone.
