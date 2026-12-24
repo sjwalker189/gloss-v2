@@ -620,6 +620,11 @@ three things:
   has as its root the highest directory above the file that still has
   `.gl` files.
 
+Each segment is an identifier. A keyword may be one after the first
+(`import app.match as m;`), and not the first: a directory `match` at a
+project's root can't be imported until it is renamed, or moved into
+`lib/`.
+
 Imports come before a file's other declarations, and bind names in
 that file only. Every form binds the path's last segment (or its `as`
 name), so `html.Div` works after any import of `std.ui.html`.
@@ -649,7 +654,7 @@ Gloss before 1.0 wrote the path as a string, `import "fmt";`,
 `import "gloss/ui/html" as { Div };`, `import "./shapes";`, and several
 in a group, `import ( "fmt"; "os" )`. That form is not part of Gloss 1:
 each such import is a compile error that names the dotted import to
-write.
+write, or says why its path has none.
 
 ```gloss-error
 import "fmt";
@@ -3856,7 +3861,7 @@ which libraries read by reflection: `cli:"short=v"`.
 ## Unsafe and foreign code
 
 Everything above is memory-safe: no program written in it reads
-memory it was not given. A file that imports `"unsafe"` may step
+memory it was not given. A file with `import std.unsafe;` may step
 outside that, inside `unsafe { }` blocks.
 
 `rawptr` is a pointer to anything, which may be `nil`. Making one

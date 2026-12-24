@@ -449,23 +449,37 @@ In an editor, the error's quick fix does the same for one file.
 
 Which release you come from:
 
-- **1.0.0-rc.2** compiled string imports and `import std.core;` with a
-  warning for each, which named the same line to write. Code that
-  built there without those warnings needs nothing.
+- **1.0.0-rc.2** compiled string imports and `import std.core;`, and
+  warned of those it had another line to write for. It was silent for a
+  path that has no dotted form (the list below) and for every string
+  import of a file with a `// Code generated` header, and these are
+  errors now too. So a build without warnings there doesn't say that
+  nothing is left: run the tool, which names each file it can't
+  rewrite. Have a generator write dotted imports.
 - **1.0.0-rc.1** and **0.x** compiled them silently. Run the tool, and
   section 10's for `std.core`.
 
 What the tool leaves to you, saying which file and import:
 
-- A path with no dotted form keeps its file as it was: a directory
-  whose name is no identifier (`"./my-dir/x"`: rename the directory), a
-  package outside the project's root (make it a dependency in
-  `gloss.toml`, docs/packages.md), an `"owner/name"` that `gloss.toml`
-  doesn't list.
+- A path with no dotted form keeps its file as it was. The compiler's
+  error and the tool say why, and what to do:
+
+  | The path | What to do |
+  |---|---|
+  | goes through a directory whose name is no identifier (`"./my-dir/x"`) | rename the directory |
+  | starts, from the project's root, with a directory whose name is a keyword (`"./match"`, `"./type"`) | rename the directory, or move it into `lib/`: `import app.match as m;` |
+  | goes anywhere through a directory named `struct`, `interface`, `fn`, `pub` or `mut` | rename the directory |
+  | starts, from the project's root, with a directory named `std`, as the project itself or as the owner of a dependency, which a dotted path means instead | rename the directory, or move it into `lib/` |
+  | is outside the project's root | make it a dependency in `gloss.toml` (docs/packages.md) |
+  | is an `"owner/name"` that `gloss.toml` doesn't list | list it in `[dependencies]` |
+  | is `"strings"` or `"strconv"` | `import std.text;`, whose functions differ |
+  | is another `internal` package of the Gloss tree's, or `"C"` | no program imports these |
+
 - A file whose import lines hold a `/* */` comment, or a comment that
   is above no import, is kept too: write its imports by hand. So is one
   whose import lines hold other code or don't parse (Go's
   `import f "fmt"`).
+- A foreign import among the imports is moved after them.
 - A plain string import bound the name its package declares, a dotted
   one the path's last segment. Where they differ the tool adds an `as`
   with the declared name.
