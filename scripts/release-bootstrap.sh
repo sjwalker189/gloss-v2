@@ -57,7 +57,6 @@ if [ "$1" != "-local" ]; then
 	gh run watch "$run" -R "$repo" --exit-status
 	tag=$(gh release list -R "$repo" --limit 1 --json tagName --jq '.[0].tagName')
 	echo "release-bootstrap.sh: published $tag"
-echo "release-bootstrap.sh: to build the tree from it: scripts/fetch-bootstrap.sh -pin $tag (docs/releases.md)"
 	echo "release-bootstrap.sh: to build the tree from it: scripts/fetch-bootstrap.sh -pin $tag (docs/releases.md)"
 	exit 0
 fi
