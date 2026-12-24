@@ -144,7 +144,9 @@ from its commit with its bootstrap:
   `HOME`, `TMPDIR`, time zone, locale and umask, one after the other,
   and compares the five programs and both tarballs byte for byte. It
   takes several minutes, so it runs for a release and not on every push
-  (where `scripts/selfhost.bash` checks the fixed point).
+  (where `scripts/selfhost.bash` checks the fixed point): the `repro`
+  job of `release.yml` runs it on each platform, and a release is not
+  published unless every one of them says the bytes are the same.
 
 What it shows is that the build does not depend on those things on one
 machine. What it does not show:
@@ -186,8 +188,8 @@ every push ("Adding a check", below); `scripts/ci.sh` also runs
   same bytes for the same files and fails when `tar` does, and
   `check-licence.sh` fails on each thing it looks for, on trees and
   tarballs made up for the test.
-- `scripts/repro.sh` (minutes; for a release, by hand: no workflow
-  runs it): above.
+- `scripts/repro.sh` (minutes; for a release: `release.yml` runs it on
+  each platform before it publishes): above.
 - `scripts/report-size.sh [-pin]` (half a minute; a report, with no
   limits): the bytes of hello world and of the toolchain's programs,
   and the CPU time and peak memory of building the compiler and hello
