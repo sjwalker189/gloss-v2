@@ -292,7 +292,8 @@ included, called it `Max`, give the body a private name:
 ```gloss
 pub fn max(xs: List<int>) int { return largest(xs); }
 
-fn largest(xs: List<int>) int { ... } // what the package calls
+// largest is what the package calls.
+fn largest(xs: List<int>) int { return xs.reduce((a, b) => max(a, b), xs[0]); }
 ```
 
 A type of a package that a file doesn't import (the result of another
