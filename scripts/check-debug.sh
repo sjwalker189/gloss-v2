@@ -137,9 +137,11 @@ lldb_session() {
 		return
 	fi
 	# An lldb that stops in main and finds none of its variables does
-	# not read Gloss's debug information at all (seen with the lldb of
-	# GitHub's macos-15 image, older than the one the script was
-	# written against). That is the debugger's version, not the
+	# not read Gloss's debug information at all. The lldb of GitHub's
+	# macos-15 image (lldb-1700) was one while the compile units named
+	# a language of their own (GLOSS.md, "Debugging"; they name none
+	# now, and LLVM 19's lldb reads them). That is the debugger's
+	# version, not the
 	# formatters: said loudly, with the session, and not a failure
 	# unless GLOSS_TEST_REQUIRE names lldb.
 	if [ "$(grep -c "error: no variable named" "$tmp/lldb.out")" -eq 11 ]; then

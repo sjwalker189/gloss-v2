@@ -338,9 +338,25 @@ it (`cmd/glossc/internal/stream`, `osfile`, ...).
 - `editor/tree-sitter-gloss` is a tree-sitter grammar (Go's, extended)
   with highlight, local, indent and fold queries.
 - Debugging: lldb, and gdb on Linux (build with
-  `gloss build -gcflags=all="-N -l"`). The debug information names its
-  units' language DW_LANG_Gloss (0x8e10, a vendor code), not Go: lldb
-  has no Go support and reads nothing from Go units. Enums and unions
+  `gloss build -gcflags=all="-N -l"`). The debug information's units
+  name no language (no DW_AT_language): lldb has no Go support and
+  reads nothing from Go units, and an lldb older than LLVM 20 reads no
+  variable from a unit whose language is a code it does not know
+  (0x8e10, DW_LANG_Gloss, was written until 25 Dec 2026: GitHub's
+  macos-15 lldb-1700 stopped at breakpoints and found no variable in
+  any frame). What has been seen to read the test program's variables
+  (`scripts/lldb/testdata`, the session `scripts/check-debug.sh` runs)
+  with the formatters below: lldb-2103 on macOS arm64, with the code
+  and without; lldb 19.1.7 on Linux arm64 (Debian's, the LLVM that
+  lldb-1700 is made from), which found none with the code and all
+  without. lldb-1700 itself has not been run on a program built
+  without the code. gdb 16.3 on Linux arm64 stops at the line and
+  prints the locals the same with and without it (to gdb both are its
+  "minimal" language), with `runtime/lib/runtime-gdb.py` loaded. On
+  Linux tell lldb to pass the runtime's preemption signal on without
+  stopping, before `run`:
+  `process handle SIGURG -s false -n false -p true` (gdb:
+  `handle SIGURG nostop noprint pass`). Enums and unions
   carry DWARF variant parts (DW_TAG_variant_part, chosen by the tag, or
   by the pointer of an `Option<*T>`), and each enum variant `V` of `T`
   has a struct type `T.V` with its payload fields at their slots' offsets.
