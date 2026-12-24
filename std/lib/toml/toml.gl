@@ -81,10 +81,13 @@ pub fn parse(data: string | Bytes) Result<Value, Error> {
 		Bytes => string(data),
 	};
 	var p = Parser(s: s, i: 0, line: 1, lineStart: 0);
+	if !utf8.valid(s) {
+		return Err(p.fail("the text is not UTF-8"));
+	}
 	val root = newTable();
 	var cur = root;
 	for {
-		p.skipBlank();
+		p.skipBlank()?;
 		if p.i >= len(p.s) {
 			break;
 		}
@@ -148,32 +151,44 @@ impl Parser {
 		self.lineStart = self.i;
 	}
 
+	// crlf reports whether a carriage return and line feed are at i.
+	fn crlf(self, i: int) bool { return i + 1 < len(self.s) && self.s[i] == '\r' && self.s[i + 1] == '\n'; }
+
 	// skipBlank skips white space, comments and line breaks.
-	fn skipBlank(&self) {
+	fn skipBlank(&self) Result<void, Error> {
 		for self.i < len(self.s) {
 			val c = self.s[self.i];
-			if c == ' ' || c == '\t' || c == '\r' {
+			if c == ' ' || c == '\t' || self.crlf(self.i) {
 				self.i++;
 			} else if c == '\n' {
 				self.newline();
 			} else if c == '#' {
-				for self.i < len(self.s) && self.s[self.i] != '\n' {
-					self.i++;
-				}
+				self.comment()?;
 			} else {
-				return;
+				break;
 			}
 		}
+		return Ok();
+	}
+
+	// comment skips a comment, to the end of its line. Of the control
+	// characters only a tab may be in one.
+	fn comment(&self) Result<void, Error> {
+		for self.i < len(self.s) && self.s[self.i] != '\n' && !self.crlf(self.i) {
+			if isControl(self.s[self.i]) {
+				return Err(self.fail("control character in a comment"));
+			}
+			self.i++;
+		}
+		return Ok();
 	}
 
 	fn endOfLine(&self) Result<void, Error> {
 		self.spaces();
 		if self.peek() == '#' {
-			for self.i < len(self.s) && self.s[self.i] != '\n' {
-				self.i++;
-			}
+			self.comment()?;
 		}
-		if self.peek() == '\r' {
+		if self.crlf(self.i) {
 			self.i++;
 		}
 		if self.i < len(self.s) && self.s[self.i] != '\n' {
@@ -212,7 +227,12 @@ impl Parser {
 		}
 	}
 
-	fn headerTable(self, root: *Table, keys: List<string>) Result<*Table, Error> {
+	// headerTable returns the table a header [keys] names, making it and
+	// the tables above it as needed. With define, the header defines the
+	// table, which it may do once; without, keys are the tables above an
+	// array of tables' ([[a.b]] has a above it), which are made but not
+	// defined: [a] may come before or after.
+	fn headerTable(self, root: *Table, keys: List<string>, define: bool = true) Result<*Table, Error> {
 		var t = root;
 		for i, k in keys {
 			var it = t.items.get(k).unwrap(nil);
@@ -225,7 +245,7 @@ impl Parser {
 				if sub.inline {
 					return Err(self.fail("can't add to the inline table " + k));
 				}
-				if i == len(keys) - 1 {
+				if define && i == len(keys) - 1 {
 					if sub.defined {
 						return Err(self.fail("table " + text.join(keys.iter(), ".") + " defined twice"));
 					}
@@ -233,6 +253,9 @@ impl Parser {
 				}
 				t = sub;
 			} else if val Some(ts) = it.tables {
+				if define && i == len(keys) - 1 {
+					return Err(self.fail(text.join(keys.iter(), ".") + " is an array of tables"));
+				}
 				t = ts[len(ts) - 1];
 			} else {
 				return Err(self.fail("key " + k + " is already a value"));
@@ -242,7 +265,7 @@ impl Parser {
 	}
 
 	fn arrayTable(self, root: *Table, keys: List<string>) Result<*Table, Error> {
-		val parent = self.headerTable(root, keys[:len(keys) - 1]).map(t => t)?;
+		val parent = self.headerTable(root, keys[:len(keys) - 1], false)?;
 		val k = keys[len(keys) - 1];
 		var it = parent.items.get(k).unwrap(nil);
 		if it == nil {
@@ -323,13 +346,13 @@ impl Parser {
 		self.i++;
 		var xs: List<Value> = [];
 		for {
-			self.skipBlank();
+			self.skipBlank()?;
 			if self.peek() == ']' {
 				self.i++;
 				return Ok(Value.Array(xs));
 			}
 			xs.push(self.value()?);
-			self.skipBlank();
+			self.skipBlank()?;
 			if self.peek() == ',' {
 				self.i++;
 				continue;
@@ -386,7 +409,7 @@ impl Parser {
 			}
 			if c == ' ' {
 				// A date and time may have a space between them.
-				if self.i + 1 < len(self.s) && self.s[self.i + 1] >= '0' && self.s[self.i + 1] <= '9' && looksLikeDate(self.s[start:self.i]) {
+				if self.i + 1 < len(self.s) && self.s[self.i + 1] >= '0' && self.s[self.i + 1] <= '9' && self.i - start == 10 && looksLikeDate(self.s[start:self.i]) {
 					self.i++;
 					continue;
 				}
@@ -399,7 +422,11 @@ impl Parser {
 			return Err(self.fail("expected a value"));
 		}
 		if looksLikeDate(lit) || looksLikeTime(lit) {
-			return Ok(Value.String(lit));
+			if validDateTime(lit) {
+				return Ok(Value.String(lit));
+			}
+			self.i = start;
+			return Err(self.fail("invalid date or time " + text.quote(lit)));
 		}
 		match lit {
 			"inf" | "+inf" => {
@@ -413,19 +440,23 @@ impl Parser {
 			}
 			_ => {},
 		}
+		// strconv reads more than TOML's numbers (leading zeros, a point
+		// with nothing by it, underscores anywhere once they are taken
+		// out), so the form is checked first.
 		val clean = text.replace(lit, "_", "");
-		if text.startsWith(clean, "0x") || text.startsWith(clean, "0o") || text.startsWith(clean, "0b") {
-			if val Ok(n) = strconv.parseInt(clean, 0, 64) {
-				return Ok(Value.Int(n));
+		match numberForm(lit) {
+			1 => {
+				val base = if len(clean) > 1 && (clean[1] == 'x' || clean[1] == 'o' || clean[1] == 'b') { 0 } else { 10 };
+				if val Ok(n) = strconv.parseInt(clean, base, 64) {
+					return Ok(Value.Int(n));
+				}
 			}
-		} else if !text.contains(clean, ".") && !text.contains(clean, "e") && !text.contains(clean, "E") {
-			if val Ok(n) = strconv.parseInt(clean, 10, 64) {
-				return Ok(Value.Int(n));
+			2 => {
+				if val Ok(f) = strconv.parseFloat(clean, 64) {
+					return Ok(Value.Float(f));
+				}
 			}
-		} else {
-			if val Ok(f) = strconv.parseFloat(clean, 64) {
-				return Ok(Value.Float(f));
-			}
+			_ => {},
 		}
 		self.i = start;
 		return Err(self.fail("invalid value " + text.quote(lit)));
@@ -441,6 +472,8 @@ impl Parser {
 				return Ok(b.string());
 			} else if c == '\n' {
 				return Err(self.fail("line break in a string"));
+			} else if isControl(c) {
+				return Err(self.fail("control character in a string"));
 			} else if c == '\\' {
 				self.escape(&b)?;
 			} else {
@@ -501,7 +534,11 @@ impl Parser {
 				'\n' => {
 					return Err(self.fail("line break in a string"));
 				}
-				_ => {},
+				_ => {
+					if isControl(self.s[self.i]) {
+						return Err(self.fail("control character in a string"));
+					}
+				}
 			}
 			self.i++;
 		}
@@ -533,12 +570,15 @@ impl Parser {
 				// A backslash at the end of a line trims the line break and
 				// the white space after it.
 				var j = self.i + 1;
-				for j < len(self.s) && (self.s[j] == ' ' || self.s[j] == '\t' || self.s[j] == '\r') {
+				for j < len(self.s) && (self.s[j] == ' ' || self.s[j] == '\t') {
+					j++;
+				}
+				if self.crlf(j) {
 					j++;
 				}
 				if j < len(self.s) && self.s[j] == '\n' {
 					self.i = j;
-					for self.i < len(self.s) && (self.s[self.i] == '\n' || self.s[self.i] == ' ' || self.s[self.i] == '\t' || self.s[self.i] == '\r') {
+					for self.i < len(self.s) && (self.s[self.i] == '\n' || self.s[self.i] == ' ' || self.s[self.i] == '\t' || self.crlf(self.i)) {
 						if self.s[self.i] == '\n' {
 							self.newline();
 						} else {
@@ -555,6 +595,9 @@ impl Parser {
 				self.newline();
 				continue;
 			}
+			if isControl(c) && !self.crlf(self.i) {
+				return Err(self.fail("control character in a string"));
+			}
 			b.add(self.s[self.i:self.i + 1]);
 			self.i++;
 		}
@@ -564,6 +607,9 @@ impl Parser {
 	fn multiLiteral(&self) Result<string, Error> {
 		self.i += 3;
 		if self.peek() == '\n' {
+			self.newline();
+		} else if self.crlf(self.i) {
+			self.i++;
 			self.newline();
 		}
 		val start = self.i;
@@ -579,6 +625,8 @@ impl Parser {
 			}
 			if self.s[self.i] == '\n' {
 				self.newline();
+			} else if isControl(self.s[self.i]) && !self.crlf(self.i) {
+				return Err(self.fail("control character in a string"));
 			} else {
 				self.i++;
 			}
@@ -598,12 +646,152 @@ fn isBare(c: u8) bool {
 	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-';
 }
 
-fn looksLikeDate(s: string) bool {
-	return len(s) >= 10 && s[4] == '-' && s[7] == '-' && isDigits(s[:4]);
+// isControl reports whether c is a control character other than a tab:
+// none may be in a comment or, unescaped, in a string. (A line feed is
+// one; where line breaks are allowed they are seen first.)
+fn isControl(c: u8) bool { return c < 0x20 && c != '\t' || c == 0x7f; }
+
+// looksLikeDate and looksLikeTime tell a date or time from a number by
+// how it starts; validDateTime then holds it to the form.
+fn looksLikeDate(s: string) bool { return len(s) >= 5 && s[4] == '-' && isDigits(s[:4]); }
+
+fn looksLikeTime(s: string) bool { return len(s) >= 3 && s[2] == ':' && isDigits(s[:2]); }
+
+// two returns the number two digits at s[i:] write, or -1.
+fn two(s: string, i: int) int {
+	if i + 2 > len(s) || !isDigits(s[i:i + 2]) {
+		return -1;
+	}
+	return int(s[i] - '0') * 10 + int(s[i + 1] - '0');
 }
 
-fn looksLikeTime(s: string) bool {
-	return len(s) >= 5 && s[2] == ':' && isDigits(s[:2]);
+// validDateTime reports whether s is one of TOML's four forms (RFC
+// 3339's): a date, a time, or a date and time with or without an offset.
+fn validDateTime(s: string) bool {
+	var i = 0;
+	if looksLikeDate(s) {
+		if len(s) < 10 || s[7] != '-' {
+			return false;
+		}
+		val year = two(s, 0) * 100 + two(s, 2);
+		val month = two(s, 5);
+		val day = two(s, 8);
+		if month < 1 || month > 12 || day < 1 {
+			return false;
+		}
+		var days = 31;
+		if month == 4 || month == 6 || month == 9 || month == 11 {
+			days = 30;
+		} else if month == 2 {
+			days = if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 29 } else { 28 };
+		}
+		if day > days {
+			return false;
+		}
+		if len(s) == 10 {
+			return true;
+		}
+		if s[10] != 'T' && s[10] != 't' && s[10] != ' ' {
+			return false;
+		}
+		i = 11;
+	}
+	val date = i > 0;
+	// The time: hh:mm:ss, a fraction, and after a date an offset.
+	val hour = two(s, i);
+	val minute = two(s, i + 3);
+	val second = two(s, i + 6);
+	if hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 60 || s[i + 2] != ':' || s[i + 5] != ':' {
+		return false;
+	}
+	i += 8;
+	if i < len(s) && s[i] == '.' {
+		i++;
+		val start = i;
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++;
+		}
+		if i == start {
+			return false;
+		}
+	}
+	if i == len(s) {
+		return true;
+	}
+	if !date {
+		return false;
+	}
+	if s[i] == 'Z' || s[i] == 'z' {
+		return i + 1 == len(s);
+	}
+	if s[i] != '+' && s[i] != '-' {
+		return false;
+	}
+	val oh = two(s, i + 1);
+	val om = two(s, i + 4);
+	return len(s) == i + 6 && s[i + 3] == ':' && oh >= 0 && oh <= 23 && om >= 0 && om <= 59;
+}
+
+// digitRun returns where a run of base's digits at s[i:] ends, single
+// underscores allowed between digits, or -1 if no digit is at i.
+fn digitRun(s: string, i: int, base: int) int {
+	if !isDigitOf(at(s, i), base) {
+		return -1;
+	}
+	var j = i + 1;
+	for j < len(s) {
+		if isDigitOf(s[j], base) {
+			j++;
+		} else if s[j] == '_' && isDigitOf(at(s, j + 1), base) {
+			j += 2;
+		} else {
+			break;
+		}
+	}
+	return j;
+}
+
+fn isDigitOf(c: u8, base: int) bool {
+	match base {
+		2 => return c == '0' || c == '1',
+		8 => return c >= '0' && c <= '7',
+		10 => return c >= '0' && c <= '9',
+		_ => return c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F',
+	}
+}
+
+// numberForm reports whether s has the form of a TOML integer (1) or
+// float (2), or of neither (0).
+fn numberForm(s: string) int {
+	if len(s) > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'o' || s[1] == 'b') {
+		val base = if s[1] == 'x' { 16 } else if s[1] == 'o' { 8 } else { 2 };
+		return if digitRun(s, 2, base) == len(s) { 1 } else { 0 };
+	}
+	var i = 0;
+	if at(s, 0) == '+' || at(s, 0) == '-' {
+		i = 1;
+	}
+	var j = digitRun(s, i, 10);
+	if j < 0 || s[i] == '0' && j > i + 1 {
+		return 0; // no digits, or a leading zero
+	}
+	if j == len(s) {
+		return 1;
+	}
+	if s[j] == '.' {
+		j = digitRun(s, j + 1, 10);
+		if j < 0 {
+			return 0;
+		}
+	}
+	if j < len(s) && (s[j] == 'e' || s[j] == 'E') {
+		j++;
+		if at(s, j) == '+' || at(s, j) == '-' {
+			j++;
+		}
+		j = digitRun(s, j, 10);
+	}
+	return if j == len(s) { 2 } else { 0 };
 }
 
 fn isDigits(s: string) bool {
