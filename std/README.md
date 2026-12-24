@@ -48,6 +48,7 @@ the same of itself.
 | `lib/time/zone_gloss_test.gl` | RFC 8536 (TZif), POSIX `TZ` | the zone files are made by a writer in the test |
 | `lib/http/framing_gloss_test.gl`, `safety_gloss_test.gl` | RFC 9112, RFC 9110, RFC 6455 | the request-smuggling and response-splitting shapes |
 | `lib/crypto/tls/matrix_gloss_test.gl` | RFC 8446, RFC 5246 | each version, suite, group and key kind against itself, and records tampered with |
+| `lib/crypto/tls/resume_gloss_test.gl` | RFC 8446 sections 4.2.9 to 4.2.11 and 4.6.1 | what is resumed, and the offers, tickets and sessions that must not be |
 | `lib/crypto/x509/pathval_gloss_test.gl` | RFC 5280 section 6 | the kinds of path NIST's PKITS has; the chains are made by `lib/internal/testcert` |
 
 The Wycheproof vectors under `lib/crypto/internal/wycheproof` are the

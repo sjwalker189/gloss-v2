@@ -1,0 +1,494 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package tls;
+
+// Resumption in TLS 1.3 (RFC 8446 sections 2.2, 4.2.9 to 4.2.11 and
+// 4.6.1): a server gives a client a ticket, and the client's next
+// handshake with it uses a pre-shared key of the first in place of the
+// certificate, always with an (EC)DHE exchange besides (psk_dhe_ke).
+// There is no 0-RTT: what a ticket says of early data is ignored, and a
+// server here never says anything of it. External PSKs, psk_ke and the
+// tickets and session IDs of TLS 1.2 are not supported either.
+
+import std.crypto.gcm;
+import std.crypto.hash;
+import std.crypto.hkdf;
+import std.crypto.subtle;
+import std.crypto.x509;
+import std.sync;
+import std.time;
+
+// The PskKeyExchangeMode of a PSK with (EC)DHE.
+const pskDheKe = 1;
+
+// The longest a session is used, in milliseconds: from its ticket, as
+// RFC 8446 section 4.6.1 has it, and from the handshake in which the
+// server last signed, however many tickets have followed.
+const maxSessionAge: i64 = 7 * 24 * 3600 * 1000;
+
+// The most sessions a store holds, and holds for one server name.
+const (
+	maxSessions     = 64;
+	maxNameSessions = 4;
+)
+
+// A session a client may resume.
+struct Session {
+	serverName: string,
+	suite: CipherSuite, // whose hash the PSK goes with
+	psk: List<u8>,
+	ticket: List<u8>,
+	ageAdd: int,
+	// When the ticket came, when the session is no longer to be used, and
+	// when the server's certificate was verified, in unix milliseconds.
+	received: i64,
+	expires: i64,
+	verifiedAt: i64,
+	chain: List<x509.Certificate>, // the server's, the leaf first
+}
+
+// A SessionStore keeps the sessions of a program's TLS 1.3 connections
+// for resumingClient to resume: up to 64, and of those up to 4 for one
+// server name, the oldest going first. Each is used once, within 7 days,
+// and while the server's certificate is valid. They are held in memory
+// alone. Copies share the sessions, and tasks may use one at once.
+pub opaque struct SessionStore {
+	held: sync.Guarded<List<Session>>, // the oldest first
+}
+
+// sessionStore returns an empty SessionStore.
+pub fn sessionStore() SessionStore {
+	val none: List<Session> = [];
+	return SessionStore(sync.guard(none));
+}
+
+impl SessionStore {
+	// put keeps s, letting older sessions go to make room.
+	fn put(self, s: Session) {
+		self.held.change(held => {
+			if held.count(h => h.serverName == s.serverName) >= maxNameSessions {
+				_ = held.removeAt(held.findIndex(h => h.serverName == s.serverName).expect("counted"));
+			} else if len(*held) >= maxSessions {
+				_ = held.removeAt(0);
+			}
+			held.push(s);
+		});
+	}
+
+	// take removes and returns the newest session for serverName that
+	// goes with one of suites and can be used now, removing those that no
+	// longer can.
+	fn take(self, serverName: string, suites: List<CipherSuite>, now: i64) Option<Session> {
+		return self.held.with(held => {
+			held.retain(h => now >= h.received && now < h.expires);
+			for var i = len(*held) - 1; i >= 0; i-- {
+				val s = (*held)[i];
+				if s.serverName == serverName && suites.any(c => c.version() == Version.Tls13 && hashOf(c) == hashOf(s.suite)) {
+					_ = held.removeAt(i);
+					return Some(s);
+				}
+			}
+			return Option<Session>.None;
+		});
+	}
+}
+
+// The client
+
+// offerSession takes from st's store the session to offer the server, or
+// None. Resuming skips the server's certificate, so what a full
+// handshake would check of it is checked here, of the chain the
+// session's first handshake had: by this connection's own settings,
+// whatever the settings of that one were. A session that fails is let
+// go, and the full handshake says what is wrong.
+fn offerSession(st: *State, suites: List<CipherSuite>) Option<Session> {
+	val sessions = st.sessions?;
+	for {
+		val s = sessions.take(st.serverName, suites, time.now().unixMillis())?;
+		if checkChain(st.clientConfig, st.serverName, s.chain).isOk() {
+			return Some(s);
+		}
+	}
+}
+
+// encodeOffering returns hello offering session, if there is one, with
+// the binder that shows the client has its PSK: it is of the transcript
+// before hello and of hello up to the binders.
+fn encodeOffering(hello: *ClientHello, session: Option<Session>, before: List<u8>) List<u8> {
+	val s = match session {
+		Some(s) => s,
+		None => {
+			hello.psk = None;
+			return hello.encode();
+		}
+	};
+	val age = time.now().unixMillis() - s.received;
+	val size = hashOf(s.suite).size();
+	var b = Builder();
+	val identities = b.open(2);
+	b.vec16(s.ticket);
+	b.put32((int(age) + s.ageAdd) & 0xffffffff);
+	b.close(identities);
+	val binders = b.open(2);
+	b.vec8(make(List<u8>, size));
+	b.close(binders);
+	hello.psk = Some(b.b);
+	val msg = hello.encode();
+	val bindersAt = len(msg) - (2 + 1 + size);
+	copy(msg[bindersAt + 3:], binderOf(s.suite, s.psk, concat(before, msg[:bindersAt])));
+	return msg;
+}
+
+// binderOf returns the binder of a resumption PSK over a transcript that
+// ends where the binders begin (RFC 8446 section 4.2.11.2).
+fn binderOf(suite: CipherSuite, psk: List<u8>, transcript: List<u8>) List<u8> {
+	val sched = schedule(suite, psk);
+	return sched.finished(sched.derive("res binder", []), transcript);
+}
+
+// resumedSession returns the session the server chose to resume with sh,
+// which must be the one offered, or None if it chose none.
+fn resumedSession(suite: CipherSuite, sh: ServerHello, offered: Option<Session>) Result<Option<Session>, Error> {
+	if sh.selectedPsk.isNone() {
+		return Ok(None);
+	}
+	if offered.isNone() {
+		return fail(Alert.UnsupportedExtension, "the server resumes a session, and none was offered");
+	}
+	if sh.selectedPsk != Some(0) {
+		return fail(Alert.IllegalParameter, "the server resumes a session that wasn't offered");
+	}
+	if hashOf(offered.expect("checked").suite) != hashOf(suite) {
+		return fail(Alert.IllegalParameter, "the server resumes a session with a suite of another hash");
+	}
+	return Ok(offered);
+}
+
+// A NewSessionTicket message. Its extensions, of which there is only
+// early_data, are not kept.
+struct NewSessionTicket {
+	lifetime: int, // seconds
+	ageAdd: int,
+	nonce: List<u8>,
+	ticket: List<u8>,
+}
+
+impl NewSessionTicket {
+	fn encode(self) List<u8> {
+		var b = Builder();
+		b.put32(self.lifetime);
+		b.put32(self.ageAdd);
+		b.vec8(self.nonce);
+		b.vec16(self.ticket);
+		b.put16(0);
+		return handshakeMessage(typeNewSessionTicket, b.b);
+	}
+}
+
+fn parseNewSessionTicket(body: List<u8>) Option<NewSessionTicket> {
+	var r = Reader(body);
+	val m = NewSessionTicket(lifetime: r.get32()?, ageAdd: r.get32()?, nonce: r.vec8()?, ticket: r.vec16()?);
+	var exts = Reader(r.vec16()?);
+	for !exts.done() {
+		_ = exts.get16()?;
+		_ = exts.vec16()?;
+	}
+	if len(m.ticket) == 0 || !r.done() {
+		return None;
+	}
+	return Some(m);
+}
+
+// ticketPsk is the PSK of the ticket with nonce, from a connection's
+// resumption_master_secret (RFC 8446 section 4.6.1).
+fn ticketPsk(suite: CipherSuite, master: List<u8>, nonce: List<u8>) List<u8> {
+	val of = hashOf(suite);
+	return expandLabel(of, master, "resumption", nonce, of.size());
+}
+
+// The longest ticket a client keeps: it goes back in a ClientHello, with
+// all else that has to fit there.
+const maxTicket = 16384;
+
+impl State {
+	// keepTicket keeps the session of a NewSessionTicket, if this client
+	// keeps sessions.
+	fn keepTicket(&self, body: List<u8>) Result<void, Error> {
+		val sessions = match self.sessions {
+			Some(s) => s,
+			None => return Ok(),
+		};
+		val m = decoded(parseNewSessionTicket(body), "NewSessionTicket")?;
+		val now = time.now().unixMillis();
+		val expires = min(now + i64(m.lifetime) * 1000, self.sessionEnd(now, self.peerCerts[0]));
+		if self.serverName != "" && len(m.ticket) <= maxTicket && expires > now {
+			sessions.put(Session(serverName: self.serverName, suite: self.suite,
+				psk: ticketPsk(self.suite, self.resumption, m.nonce), ticket: m.ticket, ageAdd: m.ageAdd,
+				received: now, expires: expires, verifiedAt: self.verifiedAt, chain: self.peerCerts));
+		}
+		return Ok();
+	}
+
+	// sessionEnd returns when a session of this connection must no longer
+	// be used, whatever its ticket's lifetime: when leaf, the server's
+	// certificate, ends, or long enough after the server last signed.
+	fn sessionEnd(self, now: i64, leaf: x509.Certificate) i64 {
+		return min(now + maxSessionAge, self.verifiedAt + maxSessionAge, leaf.notAfter.unixMillis());
+	}
+}
+
+// The server
+
+// How long a ticket is good for, and one key seals tickets, in
+// milliseconds.
+const ticketLife: i64 = 24 * 3600 * 1000;
+
+// TicketKeys seal the tickets a server gives its clients, for
+// resumingServer. A ticket holds its session, encrypted and
+// authenticated, and is good for a day; the keys are random, change
+// every day and are forgotten a day later. One TicketKeys is for all the
+// connections of a server: a ticket is only read with the TicketKeys
+// that sealed it, so another process, or this one started again, makes a
+// full handshake. Copies share the keys, and tasks may use one at once.
+pub opaque struct TicketKeys {
+	ring: sync.Guarded<KeyRing>,
+}
+
+// The key that seals, and the one before it, which only opens.
+struct KeyRing {
+	current: Option<TicketKey>,
+	previous: Option<TicketKey>,
+}
+
+struct TicketKey {
+	name: List<u8>, // goes in the ticket, to find the key by
+	secret: List<u8>,
+	made: i64,
+}
+
+// ticketKeys returns new TicketKeys.
+pub fn ticketKeys() TicketKeys { return TicketKeys(sync.guard(KeyRing())); }
+
+// What a ticket holds.
+struct SealedSession {
+	suite: CipherSuite,
+	psk: List<u8>,
+	// When the ticket is no longer good and when the server signed the
+	// session's first handshake, in unix milliseconds.
+	expires: i64,
+	verifiedAt: i64,
+}
+
+const (
+	ticketNameSize = 16;
+	ticketSaltSize = 32;
+)
+
+impl TicketKey {
+	// aead returns the cipher of the one ticket with salt: each has a key
+	// of its own, so the nonce can be zero and a key seals any number.
+	fn aead(self, salt: List<u8>) gcm.Aead {
+		val key = hkdf.key(hash.Algorithm.Sha256, self.secret, 32, salt, List<u8>("gloss tls ticket"));
+		return gcm.withKey(key.mutable()).expect("a 32-byte key");
+	}
+}
+
+impl TicketKeys {
+	// sealing returns the key to seal with, making one when there is none
+	// of the last day.
+	fn sealing(self, now: i64) TicketKey {
+		return self.ring.with(ring => {
+			if val Some(k) = ring.current {
+				if now >= k.made && now < k.made + ticketLife {
+					return k;
+				}
+			}
+			val k = TicketKey(randomBytes(ticketNameSize), randomBytes(32), now);
+			ring.previous = ring.current;
+			ring.current = Some(k);
+			return k;
+		});
+	}
+
+	// opening returns the key with name, unless the tickets it sealed
+	// have all expired.
+	fn opening(self, name: List<u8>, now: i64) Option<TicketKey> {
+		return self.ring.with(ring => {
+			for k in [ring.current, ring.previous] {
+				if val Some(k) = k {
+					if equalBytes(k.name, name) && now >= k.made && now < k.made + 2 * ticketLife {
+						return Some(k);
+					}
+				}
+			}
+			return Option<TicketKey>.None;
+		});
+	}
+
+	// seal returns a ticket holding s. It opens only with the same
+	// binding.
+	fn seal(self, s: SealedSession, binding: List<u8>, now: i64) List<u8> {
+		val k = self.sealing(now);
+		val salt = randomBytes(ticketSaltSize);
+		var b = Builder();
+		b.put16(s.suite.code());
+		b.put64(u64(s.expires));
+		b.put64(u64(s.verifiedAt));
+		b.vec8(s.psk);
+		return concat(k.name, salt, k.aead(salt).seal(make(List<u8>, 12), b.b, binding).expect("a 12-byte nonce"));
+	}
+
+	// open returns what ticket holds, or None if these keys didn't seal
+	// it with binding or it has expired.
+	fn open(self, ticket: List<u8>, binding: List<u8>, now: i64) Option<SealedSession> {
+		var r = Reader(ticket);
+		val k = self.opening(r.take(ticketNameSize)?, now)?;
+		val salt = r.take(ticketSaltSize)?;
+		var b = match k.aead(salt).open(make(List<u8>, 12), r.b, binding) {
+			Ok(plain) => Reader(plain.mutable()),
+			Err(_) => return None,
+		};
+		val s = SealedSession(suite: suiteOf(b.get16()?)?, expires: i64(b.uint(8)?), verifiedAt: i64(b.uint(8)?), psk: b.vec8()?);
+		if now >= s.expires || now < s.verifiedAt {
+			return None;
+		}
+		return Some(s);
+	}
+}
+
+// What a ClientHello offers to resume.
+struct Offer {
+	dheKe: bool, // the client takes a PSK with (EC)DHE
+	identities: List<List<u8>>,
+	binders: List<List<u8>>,
+	bindersSize: int, // of the end of the message that is the binders
+}
+
+// readOffer reads what hello offers, on a server that resumes. An offer
+// against the protocol's rules is refused; one for a mode other than
+// psk_dhe_ke counts as none.
+fn readOffer(st: *State, hello: ClientHello) Result<Offer, Error> {
+	if st.tickets.isNone() {
+		return Ok(Offer());
+	}
+	if hello.psk.isSome() && hello.pskModes.isNone() {
+		return fail(Alert.MissingExtension, "the client offers a session without saying in which modes");
+	}
+	if hello.psk.isSome() && !hello.pskLast {
+		return fail(Alert.IllegalParameter, "the client's pre_shared_key isn't its last extension");
+	}
+	if val Some(modes) = hello.pskModes {
+		var r = Reader(modes);
+		val list = decoded(r.vec8(), "psk_key_exchange_modes")?;
+		if len(list) == 0 || !r.done() {
+			return fail(Alert.DecodeError, "malformed psk_key_exchange_modes");
+		}
+		if !list.contains(pskDheKe) {
+			return Ok(Offer());
+		}
+	}
+	if val Some(psk) = hello.psk {
+		val offer = decoded(parsePreSharedKey(psk), "pre_shared_key")?;
+		if len(offer.identities) != len(offer.binders) {
+			return fail(Alert.IllegalParameter, "the client's binders don't match the sessions it offers");
+		}
+		return Ok(offer);
+	}
+	return Ok(Offer(dheKe: hello.pskModes.isSome()));
+}
+
+// parsePreSharedKey reads the contents of a ClientHello's pre_shared_key.
+fn parsePreSharedKey(body: List<u8>) Option<Offer> {
+	var r = Reader(body);
+	var offer = Offer(dheKe: true);
+	var identities = Reader(r.vec16()?);
+	for !identities.done() {
+		val ticket = identities.vec16()?;
+		if len(ticket) == 0 {
+			return None;
+		}
+		offer.identities.push(ticket);
+		// The ticket's age, obfuscated. It is there to tell a fresh hello
+		// from a replayed one before accepting 0-RTT; without 0-RTT
+		// nothing depends on it (RFC 8446 section 4.2.11), and whether a
+		// ticket has expired is told by this end's clock.
+		_ = identities.get32()?;
+	}
+	offer.bindersSize = len(r.b);
+	var binders = Reader(r.vec16()?);
+	for !binders.done() {
+		val binder = binders.vec8()?;
+		if len(binder) < 32 {
+			return None;
+		}
+		offer.binders.push(binder);
+	}
+	if len(offer.identities) == 0 || len(offer.binders) == 0 || !r.done() {
+		return None;
+	}
+	return Some(offer);
+}
+
+// choosePsk returns the first session offered that this server can
+// resume with the suite chosen, and its place in the offer; None is a
+// full handshake. The transcript ends with the hello that offered it,
+// whose binder must be right: a client that has the ticket and not its
+// PSK is refused, not given a full handshake.
+fn choosePsk(st: *State, offer: Offer, transcript: List<u8>) Result<Option<(int, SealedSession)>, Error> {
+	if len(offer.identities) == 0 {
+		return Ok(None);
+	}
+	val tickets = st.tickets.expect("a server that resumes");
+	val binding = ticketBinding(st);
+	val now = time.now().unixMillis();
+	for i, ticket in offer.identities {
+		if val Some(s) = tickets.open(ticket, binding, now) {
+			if hashOf(s.suite) != hashOf(st.suite) {
+				continue;
+			}
+			val binder = binderOf(s.suite, s.psk, transcript[:len(transcript) - offer.bindersSize]);
+			if !subtle.equal(offer.binders[i], binder) {
+				return fail(Alert.DecryptError, "the client's binder is wrong");
+			}
+			return Ok(Some((i, s)));
+		}
+	}
+	return Ok(None);
+}
+
+// ticketBinding is what a ticket is good for besides its session: the
+// server name the client asked for and the certificate chain it got.
+fn ticketBinding(st: *State) List<u8> {
+	var b = Builder();
+	b.vec16(List<u8>(st.serverName));
+	for c in st.certificate.chain {
+		b.vec24(c.mutable());
+	}
+	return digest(hash.Algorithm.Sha256, b.b);
+}
+
+impl State {
+	// sendTicket sends the client a ticket for this connection's session,
+	// unless there is no time left for one to be used in.
+	fn sendTicket(&self, master: List<u8>) Result<void, Error> {
+		val now = time.now().unixMillis();
+		val leaf = match x509.parse(self.certificate.chain.first().unwrap(Bytes("")).mutable()) {
+			Ok(c) => c,
+			// No client could have read it either.
+			Err(_) => return Ok(),
+		};
+		val expires = min(now + ticketLife, self.sessionEnd(now, leaf));
+		if expires - now < 1000 {
+			return Ok();
+		}
+		var age = Reader(randomBytes(4));
+		// One ticket is sent on a connection, so its nonce is any.
+		val nonce = List<u8>([0]);
+		val s = SealedSession(suite: self.suite, psk: ticketPsk(self.suite, master, nonce), expires: expires, verifiedAt: self.verifiedAt);
+		val m = NewSessionTicket(lifetime: int((expires - now) / 1000), ageAdd: age.get32().expect("4 bytes"), nonce: nonce,
+			ticket: self.tickets.expect("a server that resumes").seal(s, ticketBinding(self), now));
+		return self.writeRecord(recordHandshake, m.encode());
+	}
+}

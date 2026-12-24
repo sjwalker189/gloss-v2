@@ -7,6 +7,7 @@ package tls;
 import std.fmt;
 import std.io;
 import std.testing;
+import std.time;
 
 // fuzzMessages: reading handshake messages never panics, and a hello
 // that is read is written as one that reads the same.
@@ -120,6 +121,84 @@ pub fn fuzzRecords(f: *testing.F) {
 		var buf = make(List<u8>, 64);
 		if conn.read(buf).isOk() {
 			t.error("a read succeeded after a failed handshake");
+		}
+	});
+}
+
+// fuzzTickets: reading what resumption adds to the messages, and
+// tickets, never panics; a ticket message that is read is written as one
+// that reads the same; and nothing but what the keys sealed opens.
+pub fn fuzzTickets(f: *testing.F) {
+	val tickets = ticketKeys();
+	val binding = List<u8>("a binding");
+	val sealed = SealedSession(suite: CipherSuite.Aes128GcmSha256, psk: make(List<u8>, 32), expires: 2000, verifiedAt: 0);
+	val ticket = tickets.seal(sealed, binding, 1000);
+	f.add(unhex(nst)[4:]);
+	f.add(NewSessionTicket(lifetime: 60, ageAdd: 7, nonce: [0], ticket: ticket).encode()[4:]);
+	f.add(parseClientHello(unhex(resClientHello)[4:]).expect("a hello").psk.expect("an offer"));
+	f.add(List<u8>([1, 1]));
+	f.add(changed(ticket, 20));
+	f.add(ticket[:60]);
+	f.fuzz((t: *testing.T, body: List<u8>) => {
+		if val Some(m) = parseNewSessionTicket(body) {
+			val again = m.encode();
+			match parseNewSessionTicket(again[4:]) {
+				Some(m2) => {
+					if !equalBytes(m2.encode(), again) {
+						t.error(fmt.sprintf("the ticket read from %x is written as %x, and that as %x", body, again, m2.encode()));
+					}
+				},
+				None => t.error(fmt.sprintf("the ticket read from %x is written as %x, which isn't read", body, again)),
+			}
+		}
+		if val Some(offer) = parsePreSharedKey(body) {
+			// The binders are the end of the message: no more is left out of
+			// what they are of, and no less.
+			var size = 2;
+			for b in offer.binders {
+				size += 1 + len(b);
+			}
+			if size != offer.bindersSize || size > len(body) {
+				t.error(fmt.sprintf("the binders of %x take %d bytes, not %d", body, size, offer.bindersSize));
+			}
+		}
+		// With the keys' own name before it, so that there is a key to try.
+		for sealed in [body, concat(ticket[:ticketNameSize], body)] {
+			if tickets.open(sealed, binding, 1000).isSome() && !equalBytes(sealed, ticket) {
+				t.error(fmt.sprintf("%x opened, which nobody sealed", sealed));
+			}
+		}
+	});
+}
+
+// fuzzOffers: a server that resumes, given a hello that offers whatever
+// bytes, in whatever modes, answers with a full handshake or an alert.
+// It never panics, and never resumes: the one ticket that is good comes
+// with a binder that isn't.
+pub fn fuzzOffers(f: *testing.F) {
+	val tickets = ticketKeys();
+	val binding = bindingFor("localhost", testCertificate());
+	val now = time.now().unixMillis();
+	val sealed = SealedSession(suite: CipherSuite.Aes128GcmSha256, psk: make(List<u8>, 32), expires: now + ticketLife, verifiedAt: now);
+	val ticket = tickets.seal(sealed, binding, now);
+	val offer = (msg: List<u8>) => parseClientHello(msg[4:]).expect("a hello").psk.expect("an offer");
+	val both = List<u8>([1, pskDheKe]);
+	f.add(offer(offering([(ticket, [9])])), both);
+	f.add(offer(offering([(List<u8>("junk"), [9])])), both);
+	f.add(offer(offering([(List<u8>("junk"), [9]), (ticket, [9])])), both);
+	f.add(offer(offering([(ticket, [9])])), List<u8>([1, 0]));
+	f.add(List<u8>([]), List<u8>([]));
+	val hello = aHello();
+	f.fuzz((t: *testing.T, psk: List<u8>, modes: List<u8>) => {
+		var h = hello;
+		h.psk = Some(psk);
+		h.pskModes = Some(modes);
+		if len(psk) + len(modes) > 60000 {
+			return;
+		}
+		val answer = answerTo(h.encode(), Some(tickets));
+		if answer != "full" && !answer.contains("sent ") {
+			t.error(fmt.sprintf("the server answers an offer of %x in modes %x: %s", psk, modes, answer));
 		}
 	});
 }

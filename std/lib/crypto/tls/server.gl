@@ -8,6 +8,7 @@ package tls;
 
 import std.crypto.ecdh;
 import std.crypto.subtle;
+import std.time;
 
 fn serverHandshake(st: *State) Result<void, Error> {
 	val config = st.serverConfig;
@@ -76,6 +77,8 @@ fn server13(st: *State, hello0: ClientHello, chMsg: List<u8>, group: Group, sche
 	var hello = hello0;
 	var transcript = chMsg;
 	var sentCcs = false;
+	// What the client offers to resume.
+	var offer = readOffer(st, hello)?;
 	var share = hello.keyShares.find(ks => ks.group == group.code());
 	if share.isNone() {
 		// Ask for a key share of the group (RFC 8446 section 4.1.4).
@@ -96,13 +99,16 @@ fn server13(st: *State, hello0: ClientHello, chMsg: List<u8>, group: Group, sche
 			!hello.suites.contains(st.suite.code()) || !hello.versions.contains(Version.Tls13.code()) {
 			return fail(Alert.IllegalParameter, "the second ClientHello doesn't follow the HelloRetryRequest");
 		}
+		offer = readOffer(st, hello)?;
 		transcript = concat(transcript, msg);
 	}
+	val chosen = choosePsk(st, offer, transcript)?;
 	val key = ecdh.generate(curveOf(group));
 	val secret = sharedSecret(key, share.expect("checked").data)?;
 
 	val sh = ServerHello(version: 0x0303, random: randomBytes(32), sessionId: hello.sessionId,
-		suite: st.suite.code(), supportedVersion: Version.Tls13.code(), keyShare: Some(KeyShare(group.code(), key.public().bytes())));
+		suite: st.suite.code(), supportedVersion: Version.Tls13.code(), keyShare: Some(KeyShare(group.code(), key.public().bytes())),
+		selectedPsk: chosen.map(c => c.0));
 	val shMsg = sh.encode();
 	st.writeRecord(recordHandshake, shMsg)?;
 	transcript = concat(transcript, shMsg);
@@ -110,30 +116,43 @@ fn server13(st: *State, hello0: ClientHello, chMsg: List<u8>, group: Group, sche
 		st.sendChangeCipherSpec()?;
 	}
 
-	var sched = schedule(st.suite);
+	var sched = schedule(st.suite, chosen.map(c => c.1.psk).unwrap([]));
 	sched.next(secret);
 	val clientSecret = sched.derive("c hs traffic", transcript);
 	val serverSecret = sched.derive("s hs traffic", transcript);
 	st.out = sched.protection(serverSecret);
 	st.setIn(sched.protection(clientSecret))?;
 
-	val flight = concat(encryptedExtensions(st.alpn), certificateMessage(Version.Tls13, st.certificate.chain));
-	transcript = concat(transcript, flight);
-	val sig = st.certificate.signer.sign(scheme, signedContent13(true, digest(sched.hash(), transcript)))?;
-	val verify = handshakeMessage(typeCertificateVerify, signed(scheme, sig));
-	transcript = concat(transcript, verify);
+	var flight = encryptedExtensions(st.alpn);
+	if val Some(c) = chosen {
+		// The PSK stands for the certificate.
+		transcript = concat(transcript, flight);
+		st.verifiedAt = c.1.verifiedAt;
+		st.resumed = true;
+	} else {
+		flight = concat(flight, certificateMessage(Version.Tls13, st.certificate.chain));
+		transcript = concat(transcript, flight);
+		val sig = st.certificate.signer.sign(scheme, signedContent13(true, digest(sched.hash(), transcript)))?;
+		val verify = handshakeMessage(typeCertificateVerify, signed(scheme, sig));
+		transcript = concat(transcript, verify);
+		flight = concat(flight, verify);
+		st.verifiedAt = time.now().unixMillis();
+	}
 	val finished = handshakeMessage(typeFinished, sched.finished(serverSecret, transcript));
 	transcript = concat(transcript, finished);
-	st.writeRecord(recordHandshake, concat(flight, verify, finished))?;
+	st.writeRecord(recordHandshake, concat(flight, finished))?;
 
 	sched.next([]);
 	val clientApp = sched.derive("c ap traffic", transcript);
 	val serverApp = sched.derive("s ap traffic", transcript);
 	st.out = sched.protection(serverApp);
 
-	val body, _ = st.expect(typeFinished)?;
+	val body, msg = st.expect(typeFinished)?;
 	if !subtle.equal(body, sched.finished(clientSecret, transcript)) {
 		return fail(Alert.DecryptError, "the client's Finished is wrong");
+	}
+	if offer.dheKe {
+		st.sendTicket(sched.derive("res master", concat(transcript, msg)))?;
 	}
 	st.setIn(sched.protection(clientApp))?;
 	st.schedule = sched;

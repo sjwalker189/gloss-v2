@@ -1,0 +1,963 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package tls;
+
+// Resumption, case by case: what is resumed, and everything that must
+// not be. The two ends talk over loopback (connectEnds) where the case
+// is of a connection; where it is of a ClientHello no client here would
+// send, a server is given the hello and its answer read (answerTo). The
+// cases are written from RFC 8446 sections 4.2.9 to 4.2.11 and 4.6.1.
+// RFC 8448's trace of a resumed handshake is in rfc8448_gloss_test.gl,
+// and the openssl command's sessions in openssl_gloss_test.gl.
+
+import std.crypto.x509;
+import std.internal.testcert;
+import std.io;
+import std.sync;
+import std.test;
+import std.testing;
+import std.time;
+
+// resume connects a client that resumes with sessions to a server with
+// tickets.
+fn resume(sessions: SessionStore, tickets: TicketKeys, cc: ClientConfig = trusting(), sc: ServerConfig = ServerConfig(), name: string = "localhost", cert: Certificate = testCertificate(), clientEdit: Edit = untouched, serverEdit: Edit = untouched) Ends {
+	return connectEnds(cert, cc, sc, name, clientEdit, serverEdit, Some(sessions), Some(tickets));
+}
+
+fn trusting() ClientConfig { return ClientConfig(verify: Some(trustAnything)); }
+
+// finish checks that both ends finished, having resumed or not, has them
+// talk, so that the client reads its ticket, and closes them.
+fn finish(t: *testing.T, e: Ends, resumed: bool, what: string = "") {
+	test.ok(t, e.clientResult);
+	test.ok(t, e.serverResult);
+	test.eq(t, (what, e.client.resumed(), e.server.resumed()), (what, resumed, resumed));
+	talk(t, e);
+	e.close();
+}
+
+fn talk(t: *testing.T, e: Ends) {
+	test.ok(t, e.client.write(List<u8>("ping")));
+	test.eqOk(t, readSome(e.server), "ping");
+	test.ok(t, e.server.write(List<u8>("pong")));
+	test.eqOk(t, readSome(e.client), "pong");
+}
+
+fn held(s: SessionStore) List<Session> { return s.held.get().slice(); }
+
+// clocked runs f with clock as everyone's.
+fn clocked(clock: *time.FakeClock, f: fn()) {
+	_ = time.withClock(clock, () => {
+		f();
+		return true;
+	});
+}
+
+// A session of localhost's with tickets.
+fn sessionWith(t: *testing.T, tickets: TicketKeys, cc: ClientConfig = trusting(), cert: Certificate = testCertificate()) Session {
+	val sessions = sessionStore();
+	finish(t, resume(sessions: sessions, tickets: tickets, cc: cc, cert: cert), false);
+	test.eq(t, len(held(sessions)), 1);
+	return held(sessions)[0];
+}
+
+// Each suite and group, resumed twice over, the second time with the
+// ticket of the first resumption.
+pub fn testResumes(t: *testing.T) {
+	for suite in [CipherSuite.Aes128GcmSha256, Aes256GcmSha384, Chacha20Poly1305Sha256] {
+		for group in allGroups {
+			t.run(suite.string() + "/" + group.string(), t => within(t, () => {
+				val sessions, tickets = sessionStore(), ticketKeys();
+				var cc = trusting();
+				cc.suites = [suite];
+				cc.groups = [group];
+				for i in 3 {
+					val e = resume(sessions, tickets, cc);
+					test.eqSome(t, e.client.cipherSuite(), suite);
+					test.isTrue(t, !e.client.st.retried);
+					// The chain is the first handshake's, which a resumed
+					// one doesn't send.
+					test.eq(t, e.client.peerCertificates().map(c => hexOf(c.raw.mutable())).collect(), [ed25519Cert]);
+					test.eq(t, e.server.serverName(), "localhost");
+					finish(t, e, i > 0);
+				}
+				test.eq(t, len(held(sessions)), 1);
+			}));
+		}
+	}
+}
+
+// The (EC)DHE keys of a resumed connection are its own, and the PSK of
+// each ticket too.
+pub fn testResumedKeysAreFresh(t: *testing.T) {
+	within(t, () => {
+		val sessions, tickets = sessionStore(), ticketKeys();
+		var psks: List<string> = [];
+		var secrets: List<string> = [];
+		for i in 3 {
+			val e = resume(sessions, tickets);
+			secrets.push(hexOf(e.client.st.inSecret));
+			finish(t, e, i > 0);
+			psks.push(hexOf(held(sessions)[0].psk));
+		}
+		test.isTrue(t, psks[0] != psks[1] && psks[1] != psks[2] && psks[0] != psks[2], `the PSKs are ${psks}`);
+		test.isTrue(t, secrets[0] != secrets[1] && secrets[1] != secrets[2] && secrets[0] != secrets[2], `the secrets are ${secrets}`);
+	});
+}
+
+// Resumption with a HelloRetryRequest: the binder of the second hello is
+// of both hellos and the request.
+pub fn testResumesAfterRetry(t: *testing.T) {
+	for suite in [CipherSuite.Aes128GcmSha256, Aes256GcmSha384] {
+		within(t, () => {
+			val sessions, tickets = sessionStore(), ticketKeys();
+			val sc = ServerConfig(groups: [Group.P256]);
+			var cc = trusting();
+			cc.suites = [suite];
+			for i in 3 {
+				val e = resume(sessions, tickets, cc, sc);
+				test.isTrue(t, e.client.st.retried && e.server.st.retried, "no HelloRetryRequest");
+				finish(t, e, i > 0);
+			}
+		});
+	}
+}
+
+// A HelloRetryRequest with a suite of another hash than the session's:
+// the client takes the offer out of its second hello.
+pub fn testRetryWithAnotherHash(t: *testing.T) {
+	within(t, () => {
+		val sessions, tickets = sessionStore(), ticketKeys();
+		finish(t, resume(sessions, tickets), false);
+		var offers: List<bool> = [];
+		val e = resume(sessions: sessions, tickets: tickets, cc: trusting(), sc: ServerConfig(groups: [Group.P256], suites: [CipherSuite.Aes256GcmSha384]), clientEdit: (w, records) => {
+			for r in records {
+				if r[0] == recordHandshake {
+					offers.push(parseClientHello(r[9:]).expect("a ClientHello").psk.isSome());
+				}
+			}
+			return records;
+		});
+		finish(t, e, false);
+		test.eq(t, offers, [true, false]);
+	});
+}
+
+// The keys of the records may change before a ticket comes, and after a
+// resumption: the PSK is of the handshake, not of them.
+pub fn testResumesAfterKeyUpdate(t: *testing.T) {
+	within(t, () => {
+		val sessions, tickets = sessionStore(), ticketKeys();
+		val first = resume(sessions, tickets);
+		talk(t, first);
+		_ = sessions.take("localhost", allSuites, time.now().unixMillis());
+		test.ok(t, first.client.updateKeys());
+		test.ok(t, first.server.updateKeys());
+		talk(t, first);
+		test.ok(t, first.server.st.sendTicket(first.client.st.resumption));
+		finish(t, first, false);
+		test.eq(t, len(held(sessions)), 1);
+		val e = resume(sessions, tickets);
+		test.ok(t, e.clientResult);
+		for _ in 3 {
+			test.ok(t, e.client.updateKeys());
+			talk(t, e);
+			test.ok(t, e.server.updateKeys());
+			talk(t, e);
+		}
+		finish(t, e, true);
+	});
+}
+
+// extensionsOf returns the kinds of the extensions of the ClientHello in
+// a record.
+fn extensionsOf(hello: List<u8>) List<int> {
+	var r = Reader(hello[9 + 2 + 32:]);
+	_ = r.vec8();
+	_ = r.vec16();
+	_ = r.vec8();
+	var exts = Reader(r.vec16().expect("extensions"));
+	var out: List<int> = [];
+	for !exts.done() {
+		out.push(exts.get16().expect("a kind"));
+		_ = exts.vec16().expect("an extension");
+	}
+	return out;
+}
+
+// Only what asks to resume does, and what it doesn't ask for is not on
+// the wire: neither end alone makes the other do anything it didn't.
+pub fn testResumptionIsAskedFor(t: *testing.T) {
+	within(t, () => {
+		val sessions, tickets = sessionStore(), ticketKeys();
+		for _ in 2 {
+			val e = connectEnds(cert: testCertificate(), cc: trusting(), sc: ServerConfig(), sessions: Some(sessions));
+			finish(t, e, false);
+			val e2 = connectEnds(cert: testCertificate(), cc: trusting(), sc: ServerConfig(), tickets: Some(tickets));
+			// (No ticket is sent, so what comes first is the answer.)
+			test.eq(t, e2.server.st.out.seq, 0);
+			finish(t, e2, false);
+		}
+		test.eq(t, len(held(sessions)), 0);
+	});
+	val plain = extensionsOf(helloRecord(trusting()));
+	test.isTrue(t, !plain.contains(extPskModes) && !plain.contains(extPreSharedKey), `a plain client's extensions: ${plain}`);
+}
+
+// 0-RTT is neither offered, whatever a ticket says of it, nor invited.
+pub fn testNoEarlyData(t: *testing.T) {
+	val earlyData = 42;
+	within(t, () => {
+		val sessions, tickets = sessionStore(), ticketKeys();
+		val first = resume(sessions, tickets);
+		talk(t, first);
+		// The server's own ticket ends with no extensions; send it again
+		// with early_data of 16 KB.
+		val s = sessions.take("localhost", allSuites, time.now().unixMillis()).expect("a session");
+		var b = Builder();
+		b.put32(3600);
+		b.put32(s.ageAdd);
+		b.vec8([0]);
+		b.vec16(s.ticket);
+		b.vec16([0, u8(earlyData), 0, 4, 0, 0, 0x40, 0]);
+		test.ok(t, first.server.st.writeRecord(recordHandshake, handshakeMessage(typeNewSessionTicket, b.b)));
+		finish(t, first, false);
+		test.eq(t, len(held(sessions)), 1);
+		val e = resume(sessions, tickets);
+		val exts = extensionsOf(e.clientWire.first);
+		test.isTrue(t, exts.contains(extPreSharedKey) && !exts.contains(earlyData), `the extensions are ${exts}`);
+		test.eq(t, exts[len(exts) - 1], extPreSharedKey);
+		finish(t, e, true);
+	});
+	val m = NewSessionTicket(lifetime: 1, ageAdd: 2, nonce: [0], ticket: [9]).encode();
+	test.eq(t, m[len(m) - 2:], [0, 0]);
+}
+
+// ALPN is negotiated on a resumed connection as on any: a session is not
+// of a protocol (RFC 8446 section 4.2.10 ties only 0-RTT to one).
+pub fn testResumedAlpn(t: *testing.T) {
+	within(t, () => {
+		val sessions, tickets = sessionStore(), ticketKeys();
+		val offering = (protocols: List<string>) => ClientConfig(verify: Some(trustAnything), alpn: protocols);
+		val sc = ServerConfig(alpn: ["h2", "http/1.1"]);
+		val first = resume(sessions, tickets, offering(["http/1.1"]), sc);
+		test.eqSome(t, first.client.alpn(), "http/1.1");
+		finish(t, first, false);
+		val second = resume(sessions, tickets, offering(["http/1.1", "h2"]), sc);
+		test.eqSome(t, second.client.alpn(), "h2");
+		test.eqSome(t, second.server.alpn(), "h2");
+		finish(t, second, true);
+		// None in common is refused, session or no session.
+		val third = resume(sessions, tickets, offering(["spdy/3"]), sc);
+		test.eq(t, outcome(third.serverResult), "sent no application protocol");
+		test.eq(t, outcome(third.clientResult), "received no application protocol");
+		third.close();
+		// And so is one the client didn't offer, chosen by a server that
+		// resumes.
+		finish(t, resume(sessions, tickets, offering(["h2"]), sc), false);
+		val fourth = resume(sessions: sessions, tickets: tickets, cc: offering(["h2"]), sc: sc, serverEdit: (w, records) => {
+			val st = w.conn.expect("the wire's end").st;
+			for i, r in records {
+				if r[0] != recordApplicationData || st.done || w.changed > 0 {
+					continue;
+				}
+				w.changed++;
+				var sealer = st.out;
+				sealer.seq = 0;
+				val payload = sealer.seal(recordHandshake, encryptedExtensions("gopher"));
+				records[i] = record(recordApplicationData, payload);
+			}
+			return records;
+		});
+		test.eqErr(t, fourth.clientResult, Error.Sent(Alert.IllegalParameter, "the server chose a protocol that wasn't offered"));
+		fourth.close();
+	});
+}
+
+// What the server's certificate must pass
+
+// A server that a CA of its own certifies, and the CA's pool.
+fn certified(ca: string, notAfter: i64 = testcert.NotAfter) (Certificate, x509.Pool) {
+	val root = testcert.authority(ca);
+	var leaf = testcert.leaf("server", "localhost", "other.test");
+	leaf.notAfter = notAfter;
+	val cert = Certificate(chain: [testcert.create(leaf, root)], signer: Ed25519Signer(leaf.key()));
+	return (cert, x509.poolOf([x509.parse(root.selfSigned().mutable()).expect("a root")]));
+}
+
+// Resuming skips the certificate, so the session's chain is held to the
+// checks of the connection that would resume it, not those of the one
+// that made it: with one store between them, a session that a lax client
+// made is no way past a strict one's checks.
+pub fn testSessionIsVerifiedAnew(t: *testing.T) {
+	val cert, roots = certified("CA one");
+	val _, otherRoots = certified("CA two");
+	val refused = x509.Error.NoRoots("refused");
+	val strict = [
+		("other roots", ClientConfig(roots: Some(otherRoots))),
+		("no roots", ClientConfig(roots: Some(x509.Pool()))),
+		("the system's roots", ClientConfig()),
+		("a verifier that refuses", ClientConfig(verify: Some((chain, name) => Err(refused)))),
+	];
+	for lax in [trusting(), ClientConfig(roots: Some(roots))] {
+		for c in strict {
+			t.run(c.0, t => within(t, () => {
+				val sessions, tickets = sessionStore(), ticketKeys();
+				finish(t, resume(sessions: sessions, tickets: tickets, cc: lax, cert: cert), false);
+				test.eq(t, len(held(sessions)), 1);
+				val e = resume(sessions: sessions, tickets: tickets, cc: c.1, cert: cert);
+				test.eq(t, outcome(e.clientResult), "bad certificate");
+				test.eq(t, outcome(e.serverResult), "received bad certificate");
+				test.isTrue(t, !e.client.resumed());
+				// The session wasn't so much as offered, and is gone.
+				test.isTrue(t, !extensionsOf(e.clientWire.first).contains(extPreSharedKey), "the session was offered");
+				test.eq(t, len(held(sessions)), 0);
+				e.close();
+			}));
+		}
+	}
+	// Clients that would each accept the server share sessions, whoever
+	// made them.
+	within(t, () => {
+		val sessions, tickets = sessionStore(), ticketKeys();
+		finish(t, resume(sessions: sessions, tickets: tickets, cc: trusting(), cert: cert), false);
+		finish(t, resume(sessions: sessions, tickets: tickets, cc: ClientConfig(roots: Some(roots)), cert: cert), true);
+	});
+	// The verifier sees the first handshake's chain and the name, once.
+	within(t, () => {
+		val sessions, tickets = sessionStore(), ticketKeys();
+		val seen = sync.guard(List<string>([]));
+		val cc = ClientConfig(verify: Some((chain, name) => {
+			seen.change(s => { s.push(name + " " + hexOf(chain[0].raw.mutable())); });
+			return Ok();
+		}));
+		val want = "localhost " + hexOf(cert.chain[0].mutable());
+		finish(t, resume(sessions: sessions, tickets: tickets, cc: cc, cert: cert), false);
+		test.eq(t, seen.get(), [want]);
+		finish(t, resume(sessions: sessions, tickets: tickets, cc: cc, cert: cert), true);
+		test.eq(t, seen.get(), [want, want]);
+	});
+}
+
+// A session ends with the server's certificate, for the client and for
+// the server, though the client's verifier doesn't mind the date.
+pub fn testCertificateExpires(t: *testing.T) {
+	within(t, () => {
+		val clock = time.fakeClock(time.fromUnix(1_800_000_000));
+		clocked(clock, () => {
+			val end: i64 = 1_800_000_000 + 3600;
+			val cert, _ = certified("CA", end);
+			val sessions, tickets = sessionStore(), ticketKeys();
+			finish(t, resume(sessions: sessions, tickets: tickets, cert: cert), false);
+			// The ticket says so too, and holds it.
+			val s = held(sessions)[0];
+			test.eq(t, s.expires, end * 1000);
+			val binding = ticketBinding(server(&Sink(), cert).st);
+			clock.advance(59 * time.Minute);
+			test.isTrue(t, tickets.open(s.ticket, bindingFor("localhost", cert), clock.now().unixMillis()).isSome());
+			test.isTrue(t, tickets.open(s.ticket, binding, clock.now().unixMillis()).isNone(), "the ticket is good for no name");
+			finish(t, resume(sessions: sessions, tickets: tickets, cert: cert), true);
+			test.eq(t, held(sessions)[0].expires, end * 1000);
+			clock.advance(2 * time.Minute);
+			test.isTrue(t, tickets.open(s.ticket, bindingFor("localhost", cert), clock.now().unixMillis()).isNone(), "the ticket outlives the certificate");
+			val late = resume(sessions: sessions, tickets: tickets, cert: cert);
+			test.isTrue(t, !extensionsOf(late.clientWire.first).contains(extPreSharedKey), "the session was offered");
+			finish(t, late, false);
+			// And there is no session to be had of it now.
+			test.eq(t, len(held(sessions)), 0);
+			// Whatever lifetime a server gives its ticket.
+			val e = resume(sessions: sessions, tickets: tickets, cert: cert);
+			test.ok(t, e.server.st.writeRecord(recordHandshake, NewSessionTicket(lifetime: 600, ageAdd: 1, nonce: [1], ticket: [1]).encode()));
+			finish(t, e, false);
+			test.eq(t, len(held(sessions)), 0);
+		});
+	});
+}
+
+fn bindingFor(name: string, cert: Certificate) List<u8> {
+	val st = server(&Sink(), cert).st;
+	st.serverName = name;
+	return ticketBinding(st);
+}
+
+// The client's store
+
+// A session is for the server name it was made with, exactly, and a
+// connection with no name has none.
+pub fn testSessionsAreOfOneName(t: *testing.T) {
+	within(t, () => {
+		val sessions, tickets = sessionStore(), ticketKeys();
+		finish(t, resume(sessions: sessions, tickets: tickets, name: "localhost"), false);
+		for name in ["other.test", "localhost.", "sub.localhost", "127.0.0.1", ""] {
+			val e = resume(sessions: sessions, tickets: tickets, name: name);
+			test.isTrue(t, !extensionsOf(e.clientWire.first).contains(extPreSharedKey), "offered to " + name);
+			finish(t, e, false, name);
+		}
+		test.isTrue(t, !held(sessions).any(s => s.serverName == ""), "a session with no name");
+		finish(t, resume(sessions: sessions, tickets: tickets, name: "127.0.0.1"), true);
+		finish(t, resume(sessions: sessions, tickets: tickets, name: "localhost"), true);
+	});
+}
+
+// A session is used once: it leaves the store as it is offered, whatever
+// comes of the offer.
+pub fn testSessionsAreUsedOnce(t: *testing.T) {
+	within(t, () => {
+		val sessions, tickets = sessionStore(), ticketKeys();
+		finish(t, resume(sessions, tickets), false);
+		val ticket = held(sessions)[0].ticket;
+		// Two connections at once, before either has a new ticket.
+		val a = resume(sessions, tickets);
+		test.eq(t, len(held(sessions)), 0);
+		val b = resume(sessions, tickets);
+		finish(t, a, true);
+		finish(t, b, false);
+		test.isTrue(t, !held(sessions).any(s => equalBytes(s.ticket, ticket)), "the ticket is still held");
+		test.eq(t, len(held(sessions)), 2);
+		// Offered to a server that has other keys.
+		finish(t, connectEnds(cert: testCertificate(), cc: trusting(), sc: ServerConfig(), sessions: Some(sessions)), false);
+		test.eq(t, len(held(sessions)), 1);
+	});
+}
+
+fn sessionOf(name: string, n: int, expires: i64 = 1000) Session {
+	return Session(serverName: name, suite: CipherSuite.Aes128GcmSha256, ticket: [u8(n)], received: 0, expires: expires);
+}
+
+pub fn testStoreIsBounded(t: *testing.T) {
+	// For one name, the newest: which is also the one to be used first.
+	val one = sessionStore();
+	for i in 100 {
+		one.put(sessionOf("a", i));
+	}
+	test.eq(t, held(one).map(s => int(s.ticket[0])).collect(), [96, 97, 98, 99]);
+	test.eq(t, test.some(t, one.take("a", allSuites, 1)).ticket, [99]);
+	// Over all names; and one name's sessions push out no other's until
+	// the store is full.
+	val all = sessionStore();
+	all.put(sessionOf("first", 0));
+	for i in 100 {
+		all.put(sessionOf("a", i));
+	}
+	test.eq(t, held(all).map(s => s.serverName).collect(), ["first", "a", "a", "a", "a"]);
+	for i in 200 {
+		all.put(sessionOf(`host${i}`, i));
+	}
+	test.eq(t, len(held(all)), maxSessions);
+	test.eq(t, held(all)[0].serverName, "host136");
+	// The expired go when the store is looked in, and one from the future
+	// (the clock was put back) isn't used.
+	test.none(t, all.take("host199", allSuites, 1000));
+	test.eq(t, len(held(all)), 0);
+	all.put(sessionOf("a", 1));
+	test.none(t, all.take("a", allSuites, -1));
+	// A suite of the session's hash must be on offer.
+	all.put(sessionOf("a", 1));
+	test.none(t, all.take("a", [CipherSuite.Aes256GcmSha384, EcdheRsaAes128GcmSha256], 1));
+	test.isTrue(t, all.take("a", [CipherSuite.Chacha20Poly1305Sha256], 1).isSome());
+}
+
+// What a client makes of a ticket: how long it keeps it, if it does, and
+// the age it gives with it.
+pub fn testTicketsKept(t: *testing.T) {
+	val day = 24 * 3600;
+	val lifetimes = [(1, 1), (3600, 3600), (7 * day, 7 * day), (30 * day, 7 * day), (0xffffffff, 7 * day)];
+	within(t, () => clocked(time.fakeClock(time.fromUnix(1_800_000_000)), () => {
+		for c in lifetimes {
+			val sessions = sessionStore();
+			val e = connectEnds(cert: testCertificate(), cc: trusting(), sc: ServerConfig(), sessions: Some(sessions));
+			test.ok(t, e.server.st.writeRecord(recordHandshake, NewSessionTicket(lifetime: c.0, ageAdd: 1, nonce: [], ticket: [1]).encode()));
+			finish(t, e, false);
+			test.eq(t, held(sessions).map(s => s.expires - s.received).collect(), [i64(c.1) * 1000]);
+		}
+		// None: a lifetime of zero, a ticket too long to send back, and no
+		// name to keep it for.
+		for c in [(0, 1, "localhost"), (60, maxTicket + 1, "localhost"), (60, 1, "")] {
+			val sessions = sessionStore();
+			val e = connectEnds(cert: testCertificate(), cc: trusting(), sc: ServerConfig(), name: c.2, sessions: Some(sessions));
+			test.ok(t, e.server.st.writeRecord(recordHandshake, NewSessionTicket(lifetime: c.0, ageAdd: 1, nonce: [], ticket: make(List<u8>, c.1)).encode()));
+			finish(t, e, false);
+			test.eq(t, len(held(sessions)), 0);
+		}
+	}));
+	// The longest ticket kept fits in a hello, and any server answers it.
+	within(t, () => {
+		val sessions, tickets = sessionStore(), ticketKeys();
+		var s = sessionWith(t, tickets);
+		s.ticket = make(List<u8>, maxTicket);
+		sessions.put(s);
+		finish(t, resume(sessions, tickets), false);
+	});
+	// The age is in milliseconds, with ticket_age_add added modulo 2^32.
+	within(t, () => {
+		val clock = time.fakeClock(time.fromUnix(1_800_000_000));
+		clocked(clock, () => {
+			val sessions, tickets = sessionStore(), ticketKeys();
+			var s = sessionWith(t, tickets);
+			s.ageAdd = 0xffffff00;
+			sessions.put(s);
+			clock.advance(12_345 * time.Millisecond);
+			val e = resume(sessions, tickets);
+			val hello = parseClientHello(e.clientWire.first[9:]).expect("a ClientHello");
+			val psk = hello.psk.expect("an offer");
+			var age = Reader(psk[2 + 2 + len(s.ticket):]);
+			test.eqSome(t, age.get32(), 12_345 - 256);
+			finish(t, e, true);
+		});
+	});
+}
+
+// Malformed tickets, to a client that keeps sessions.
+pub fn testMalformedTickets(t: *testing.T) {
+	val good = NewSessionTicket(lifetime: 60, ageAdd: 1, nonce: [1, 2], ticket: [3, 4, 5]).encode()[4:];
+	test.isTrue(t, parseNewSessionTicket(good).isSome());
+	var bad: List<List<u8>> = [
+		append(append(List<u8>([]), ...good), 0),
+		NewSessionTicket(lifetime: 60, ageAdd: 1, nonce: [1], ticket: []).encode()[4:],
+		concat(good[:len(good) - 2], [0, 3, 0, 42, 0]),
+	];
+	for i in len(good) {
+		bad.push(good[:i]);
+	}
+	for body in bad {
+		test.isTrue(t, parseNewSessionTicket(body).isNone(), hexOf(body));
+	}
+	within(t, () => {
+		val sessions = sessionStore();
+		val e = connectEnds(cert: testCertificate(), cc: trusting(), sc: ServerConfig(), sessions: Some(sessions));
+		test.ok(t, e.server.st.writeRecord(recordHandshake, handshakeMessage(typeNewSessionTicket, bad[1])));
+		test.eq(t, outcome(readSome(e.client)), "sent error decoding message");
+		test.eq(t, outcome(readSome(e.server)), "received error decoding message");
+		test.eq(t, len(held(sessions)), 0);
+		e.close();
+	});
+}
+
+// What a client refuses of a server: a selection it can't have made of
+// what was offered.
+pub fn testWrongSelections(t: *testing.T) {
+	val cases = [
+		("the second of one", true, (sh: ServerHello) => {
+			var m = sh;
+			m.selectedPsk = Some(1);
+			return m;
+			}, ServerConfig(), "the server resumes a session that wasn't offered", Alert.IllegalParameter),
+		("another hash", true, (sh: ServerHello) => {
+			var m = sh;
+			m.suite = CipherSuite.Aes256GcmSha384.code();
+			return m;
+			}, ServerConfig(), "the server resumes a session with a suite of another hash", Alert.IllegalParameter),
+		("no key share", true, (sh: ServerHello) => {
+			var m = sh;
+			m.keyShare = None;
+			return m;
+			}, ServerConfig(), "the ServerHello has no key share", Alert.MissingExtension),
+		("none was offered", false, (sh: ServerHello) => {
+			var m = sh;
+			m.selectedPsk = Some(0);
+			return m;
+			}, ServerConfig(), "the server resumes a session, and none was offered", Alert.UnsupportedExtension),
+		("in a HelloRetryRequest", true, (sh: ServerHello) => {
+			var m = sh;
+			m.selectedPsk = Some(0);
+			return m;
+			}, ServerConfig(groups: [Group.P256]), "the HelloRetryRequest selects a session", Alert.UnsupportedExtension),
+	];
+	for c in cases {
+		val name, offering, change, sc, reason, alert = c;
+		t.run(name, t => within(t, () => {
+			val sessions, tickets = sessionStore(), ticketKeys();
+			if offering {
+				finish(t, resume(sessions, tickets), false);
+			}
+			val e = resume(sessions: sessions, tickets: tickets, cc: trusting(), sc: sc, serverEdit: (w, records) => {
+				if w.written == 0 {
+					val sh = parseServerHello(records[0][9:]).expect("a ServerHello");
+					records[0] = record(recordHandshake, change(sh).encode());
+				}
+				return records;
+			});
+			test.eqErr(t, e.clientResult, Error.Sent(alert, reason));
+			test.isTrue(t, e.serverResult.isErr());
+			test.isTrue(t, !e.client.resumed());
+			e.close();
+		}));
+	}
+	// A client that never resumes is no different.
+	within(t, () => {
+		val e = connectEnds(cert: testCertificate(), cc: trusting(), sc: ServerConfig(), serverEdit: (w, records) => {
+			if w.written == 0 {
+				var sh = parseServerHello(records[0][9:]).expect("a ServerHello");
+				sh.selectedPsk = Some(0);
+				records[0] = record(recordHandshake, sh.encode());
+			}
+			return records;
+		});
+		test.eq(t, outcome(e.clientResult), "sent unsupported extension");
+		e.close();
+	});
+}
+
+// The server
+
+// answerTo gives a server with tickets a ClientHello and says what it
+// answers: "full", "resumes n", or the alert.
+fn answerTo(hello: List<u8>, tickets: Option<TicketKeys>, cert: Certificate = testCertificate(), sc: ServerConfig = ServerConfig()) string {
+	val w = &Answer(input: record(recordHandshake, hello));
+	val s = match tickets {
+		Some(keys) => resumingServer(w, cert, keys, sc),
+		None => server(w, cert, sc),
+	};
+	val r = s.handshake();
+	val first = splitRecords(w.output)[0];
+	if first[0] == recordAlert {
+		return outcome(r);
+	}
+	val sh = parseServerHello(first[9:]).expect("a ServerHello");
+	return match sh.selectedPsk {
+		Some(i) => `resumes ${i}`,
+		None => "full",
+	};
+}
+
+struct Answer {
+	input: List<u8>,
+	output: List<u8>,
+}
+
+impl Answer {
+	pub fn read(&self, buf: List<u8>) Result<Option<int>, io.Error> {
+		if len(self.input) == 0 {
+			return Ok(None);
+		}
+		val n = copy(buf, self.input);
+		self.input = self.input[n:];
+		return Ok(Some(n));
+	}
+
+	pub fn write(&self, data: List<u8>) Result<void, io.Error> {
+		self.output = append(self.output, ...data);
+		return Ok();
+	}
+
+	pub fn close(&self) {}
+}
+
+// aHello is a client's hello, without an offer to resume.
+fn aHello() ClientHello {
+	val sink = &Sink();
+	_ = resumingClient(sink, "localhost", sessionStore(), trusting()).handshake();
+	return parseClientHello(sink.data[9:]).expect("a ClientHello");
+}
+
+// offering returns aHello offering tickets, each with a binder by the
+// PSK beside it.
+fn offering(offers: List<(List<u8>, List<u8>)>, hello0: ClientHello = aHello()) List<u8> {
+	var hello = hello0;
+	var b = Builder();
+	val identities = b.open(2);
+	for o in offers {
+		b.vec16(o.0);
+		b.put32(0);
+	}
+	b.close(identities);
+	val at = len(b.b);
+	val binders = b.open(2);
+	for _ in offers {
+		b.vec8(make(List<u8>, 32));
+	}
+	b.close(binders);
+	hello.psk = Some(b.b);
+	val msg = hello.encode();
+	val cut = len(msg) - (len(b.b) - at);
+	for i, o in offers {
+		copy(msg[cut + 2 + 33 * i + 1:], binderOf(CipherSuite.Aes128GcmSha256, o.1, msg[:cut]));
+	}
+	return msg;
+}
+
+fn offeringRaw(psk: List<u8>) List<u8> {
+	var hello = aHello();
+	hello.psk = Some(psk);
+	return hello.encode();
+}
+
+// withExtension returns the hello with one more extension at its end.
+fn withExtension(hello: List<u8>, kind: int) List<u8> {
+	var r = Reader(hello[4 + 34:]);
+	_ = r.vec8();
+	_ = r.vec16();
+	_ = r.vec8();
+	val at = len(hello) - len(r.b);
+	var b = Builder();
+	b.putBytes(hello[4:at]);
+	b.vec16(concat(r.b[2:], [u8(kind >> 8), u8(kind), 0, 0]));
+	return handshakeMessage(typeClientHello, b.b);
+}
+
+fn changed(b: List<u8>, at: int) List<u8> {
+	val c = concat(b);
+	c[at] ^= 1;
+	return c;
+}
+
+pub fn testOffers(t: *testing.T) {
+	val tickets = ticketKeys();
+	val s = sessionWith(t, tickets);
+	val good = (s.ticket, s.psk);
+	val junk = (List<u8>("junk"), List<u8>("what?"));
+	val wrongPsk = (s.ticket, changed(s.psk, 0));
+	val sound = offering([good]);
+	val body = parseClientHello(sound[4:]).expect("a hello").psk.expect("an offer");
+	val modes = (m: Option<List<u8>>) => {
+		var h = aHello();
+		h.pskModes = m;
+		return h;
+	};
+	val identity = concat([u8(len(s.ticket) >> 8), u8(len(s.ticket))], s.ticket, [0, 0, 0, 0]);
+	val binder = concat([32], make(List<u8>, 32));
+	val raw = (identities: List<u8>, binders: List<u8>) => {
+		var b = Builder();
+		b.vec16(identities);
+		b.vec16(binders);
+		return offeringRaw(b.b);
+	};
+	val cases = [
+		("one that is good", sound, "resumes 0"),
+		("none", aHello().encode(), "full"),
+		// A binder that is wrong ends the handshake: it is no reason for a
+		// full one.
+		("a wrong binder", changed(sound, len(sound) - 1), "sent error decrypting message"),
+		("another PSK's binder", offering([wrongPsk]), "sent error decrypting message"),
+		("a hello changed under its binder", changed(sound, 10), "sent error decrypting message"),
+		// Several: the first that can be used is, by its own binder.
+		("junk, then a good one", offering([junk, good]), "resumes 1"),
+		("two good ones", offering([good, good]), "resumes 0"),
+		("one with a wrong binder, then a good one", offering([wrongPsk, good]), "sent error decrypting message"),
+		("junk alone", offering([junk]), "full"),
+		("a hundred of junk", offering([0].concat(make(List<int>, 99)).map(_ => junk).collect()), "full"),
+		// The modes.
+		("in both modes", offering([good], modes(Some([2, 0, 1]))), "resumes 0"),
+		("in psk_ke alone", offering([good], modes(Some([1, 0]))), "full"),
+		("in a mode unheard of", offering([good], modes(Some([1, 9]))), "full"),
+		("in no mode", offering([good], modes(None)), "sent missing extension"),
+		("modes of no length", offering([good], modes(Some([]))), "sent error decoding message"),
+		("an empty list of modes", offering([good], modes(Some([0]))), "sent error decoding message"),
+		("modes with a byte after them", offering([good], modes(Some([1, 1, 1]))), "sent error decoding message"),
+		// The extension.
+		("not last", withExtension(sound, 0xfafa), "sent illegal parameter"),
+		("empty", offeringRaw([]), "sent error decoding message"),
+		("no identities", raw([], binder), "sent error decoding message"),
+		("no binders", raw(identity, []), "sent error decoding message"),
+		("an empty ticket", raw([0, 0, 0, 0, 0, 0], binder), "sent error decoding message"),
+		("a short binder", raw(identity, concat([31], make(List<u8>, 31))), "sent error decoding message"),
+		("two binders for one", raw(identity, concat(binder, binder)), "sent illegal parameter"),
+		("one binder for two", raw(concat(identity, identity), binder), "sent illegal parameter"),
+		("a byte after it", offeringRaw(concat(body, [0])), "sent error decoding message"),
+		("cut short", offeringRaw(body[:len(body) - 1]), "sent error decoding message"),
+	];
+	for c in cases {
+		t.run(c.0, t => {
+			test.eq(t, answerTo(c.1, Some(tickets)), c.2);
+			// To a server that doesn't resume it is all nothing.
+			test.eq(t, answerTo(c.1, None), "full");
+		});
+	}
+}
+
+// Two hellos: what a retried client offers is what its second hello
+// does, with a binder of the whole transcript.
+pub fn testBinderAfterRetry(t: *testing.T) {
+	// The client's second record of a handshake with a retry, or its
+	// second hello, with a bit of the binder changed.
+	within(t, () => {
+		val sessions, tickets = sessionStore(), ticketKeys();
+		val sc = ServerConfig(groups: [Group.P256]);
+		finish(t, resume(sessions, tickets, trusting(), sc), false);
+		val e = resume(sessions: sessions, tickets: tickets, cc: trusting(), sc: sc, clientEdit: (w, records) => {
+			for r in records {
+				if w.written > 0 && r[0] == recordHandshake {
+					r[len(r) - 1] ^= 1;
+					w.changed++;
+				}
+			}
+			return records;
+		});
+		test.eq(t, e.clientWire.changed, 1);
+		test.eqErr(t, e.serverResult, Error.Sent(Alert.DecryptError, "the client's binder is wrong"));
+		test.eq(t, outcome(e.clientResult), "received error decrypting message");
+		e.close();
+	});
+	// And a client with the ticket and not the PSK, with and without one.
+	for groups in [List<Group>([]), [Group.P256]] {
+		within(t, () => {
+			val sessions, tickets = sessionStore(), ticketKeys();
+			var s = sessionWith(t, tickets);
+			s.psk = changed(s.psk, 5);
+			sessions.put(s);
+			val e = resume(sessions, tickets, trusting(), ServerConfig(groups: groups));
+			test.eqErr(t, e.serverResult, Error.Sent(Alert.DecryptError, "the client's binder is wrong"));
+			test.eq(t, outcome(e.clientResult), "received error decrypting message");
+			e.close();
+		});
+	}
+}
+
+// Tickets the server can't use lead to a full handshake: no error, no
+// panic. (Their binders are not looked at: there is no PSK to check one
+// with.)
+pub fn testUnusableTickets(t: *testing.T) {
+	val tickets = ticketKeys();
+	val s = sessionWith(t, tickets);
+	val answer = (ticket: List<u8>, keys: TicketKeys) => answerTo(offering([(ticket, s.psk)]), Some(keys));
+	test.eq(t, answer(s.ticket, tickets), "resumes 0");
+	test.eq(t, answer(s.ticket, ticketKeys()), "full");
+	test.eq(t, answer(concat(s.ticket, [0]), tickets), "full");
+	for i in len(s.ticket) {
+		test.eq(t, (i, answer(changed(s.ticket, i), tickets)), (i, "full"));
+		if i > 0 {
+			test.eq(t, (i, answer(s.ticket[:i], tickets)), (i, "full"));
+		}
+	}
+	// A ticket is of the name it was issued for,
+	var other = aHello();
+	for name in ["other.test", "LOCALHOST", ""] {
+		other.serverName = name;
+		test.eq(t, (name, answerTo(offering([(s.ticket, s.psk)], other), Some(tickets))), (name, "full"));
+	}
+	// of the certificate,
+	val cert, _ = certified("CA");
+	test.eq(t, answerTo(offering([(s.ticket, s.psk)]), Some(tickets), cert), "full");
+	// and of a hash, which the suite chosen must have.
+	val sha384 = ServerConfig(suites: [CipherSuite.Aes256GcmSha384]);
+	test.eq(t, answerTo(hello: offering([(s.ticket, s.psk)]), tickets: Some(tickets), sc: sha384), "full");
+	val chacha = ServerConfig(suites: [CipherSuite.Chacha20Poly1305Sha256]);
+	test.eq(t, answerTo(hello: offering([(s.ticket, s.psk)]), tickets: Some(tickets), sc: chacha), "resumes 0");
+	// It is encrypted: neither the PSK nor the name is there to read.
+	test.isTrue(t, !hexOf(s.ticket).contains(hexOf(s.psk)) && !string(s.ticket).contains("localhost"), "the ticket is in the clear");
+}
+
+// Tickets expire, and the keys that seal them change every day and are
+// forgotten once no ticket of theirs is good.
+pub fn testTicketsExpire(t: *testing.T) {
+	val clock = time.fakeClock(time.fromUnix(1_800_000_000));
+	clocked(clock, () => {
+		val tickets = ticketKeys();
+		val answer = (s: Session) => answerTo(offering([(s.ticket, s.psk)]), Some(tickets));
+		val name = (s: Session) => hexOf(s.ticket[:ticketNameSize]);
+		val first = sessionWith(t, tickets);
+		test.eq(t, first.expires - first.received, ticketLife);
+		clock.advance(23 * time.Hour);
+		val second = sessionWith(t, tickets);
+		test.eq(t, name(second), name(first));
+		test.eq(t, answer(first), "resumes 0");
+		clock.advance(time.Hour);
+		// A day: the first is over, and the key that sealed it seals no
+		// more, but opens the second.
+		test.eq(t, answer(first), "full");
+		val third = sessionWith(t, tickets);
+		test.isTrue(t, name(third) != name(first), "the key hasn't changed in a day");
+		clock.advance(22 * time.Hour);
+		test.eq(t, answer(second), "resumes 0");
+		test.eq(t, answer(third), "resumes 0");
+		clock.advance(time.Hour);
+		test.eq(t, answer(second), "full");
+		test.eq(t, answer(third), "resumes 0");
+		clock.advance(time.Hour);
+		// Two days from the first: its key is gone, by its age and then by
+		// name.
+		val now = clock.now().unixMillis();
+		test.none(t, tickets.opening(first.ticket[:ticketNameSize], now));
+		val fourth = sessionWith(t, tickets);
+		val left = tickets.ring.get();
+		test.eq(t, [left.current, left.previous].map(k => k.map(k => hexOf(k.name))).collect(), [Some(name(fourth)), Some(name(third))]);
+		// The clock put back to before a ticket was issued.
+		clock.advance(-30 * time.Hour);
+		test.eq(t, answer(fourth), "full");
+	});
+}
+
+// However many tickets follow one another, a session ends 7 days after
+// the handshake the server signed: both ends see to it.
+pub fn testResumptionsEnd(t: *testing.T) {
+	within(t, () => {
+		val clock = time.fakeClock(time.fromUnix(1_800_000_000));
+		clocked(clock, () => {
+			val sessions, tickets = sessionStore(), ticketKeys();
+			val start = clock.now().unixMillis();
+			finish(t, resume(sessions, tickets), false);
+			for _ in 8 {
+				clock.advance(20 * time.Hour);
+				finish(t, resume(sessions, tickets), true);
+			}
+			// 160 hours: 8 are left, for the client,
+			val s = held(sessions)[0];
+			test.eq(t, s.verifiedAt, start);
+			test.eq(t, s.expires, start + maxSessionAge);
+			// and in the ticket,
+			val sealed = test.some(t, tickets.open(s.ticket, bindingFor("localhost", testCertificate()), clock.now().unixMillis()));
+			test.eq(t, sealed.verifiedAt, start);
+			test.eq(t, sealed.expires, start + maxSessionAge);
+			// whatever a server says.
+			val e = resume(sessions, tickets);
+			talk(t, e);
+			test.ok(t, e.server.st.writeRecord(recordHandshake, NewSessionTicket(lifetime: 7 * 24 * 3600, ageAdd: 1, nonce: [1], ticket: [1]).encode()));
+			talk(t, e);
+			test.eq(t, held(sessions).map(s => s.expires).collect(), [start + maxSessionAge, start + maxSessionAge]);
+			e.close();
+			clock.advance(9 * time.Hour);
+			finish(t, resume(sessions, tickets), false);
+			test.eq(t, held(sessions).map(s => s.verifiedAt).collect(), [clock.now().unixMillis()]);
+		});
+	});
+}
+
+// TLS 1.2 has no resumption: ends that would resume make full
+// handshakes, and a session of TLS 1.3 is not offered for it.
+pub fn testNoResumptionInTls12(t: *testing.T) {
+	within(t, () => {
+		val sessions, tickets = sessionStore(), ticketKeys();
+		finish(t, resume(sessions, tickets), false);
+		for _ in 2 {
+			val e = resume(sessions, tickets, clientConfig(Version.Tls12));
+			val exts = extensionsOf(e.clientWire.first);
+			test.isTrue(t, !exts.contains(extPskModes) && !exts.contains(extPreSharedKey), `the extensions are ${exts}`);
+			finish(t, e, false);
+		}
+		// A server that only has TLS 1.2 answers an offer in it.
+		val e = resume(sessions, tickets, trusting(), ServerConfig(maxVersion: Some(Version.Tls12)));
+		test.isTrue(t, extensionsOf(e.clientWire.first).contains(extPreSharedKey), "no offer");
+		test.eqSome(t, e.client.version(), Version.Tls12);
+		finish(t, e, false);
+	});
+}
+
+// One store and one TicketKeys used by many tasks at once.
+pub fn testResumesInParallel(t: *testing.T) {
+	within(t, () => {
+		val sessions, tickets = sessionStore(), ticketKeys();
+		val tasks = [0, 1, 2, 3, 4, 5, 6, 7].map(i => sync.spawn(() => {
+			var resumed = 0;
+			for _ in 5 {
+				val e = resume(sessions: sessions, tickets: tickets, name: `host${i % 2}`);
+				if e.clientResult.isErr() || e.serverResult.isErr() || e.client.resumed() != e.server.resumed() {
+					return -1;
+				}
+				if e.client.resumed() {
+					resumed++;
+				}
+				_ = e.server.write(List<u8>("x"));
+				_ = readSome(e.client);
+				e.close();
+			}
+			return resumed;
+		})).collect();
+		val resumed = tasks.map(k => k.wait()).collect();
+		test.isTrue(t, !resumed.contains(-1), `a connection failed: ${resumed}`);
+		// Each task has had a ticket of its own by its second connection,
+		// and no more than 4 of a name are held for the 4 tasks of it.
+		test.isTrue(t, resumed.any(n => n > 0), "nothing was resumed");
+	});
+}

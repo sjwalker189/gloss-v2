@@ -9,6 +9,7 @@ package tls;
 import std.crypto.ecdh;
 import std.crypto.subtle;
 import std.sys.host;
+import std.time;
 
 fn randomBytes(n: int) List<u8> {
 	val b = make(List<u8>, n);
@@ -101,7 +102,12 @@ fn clientHandshake(st: *State) Result<void, Error> {
 			hello.versions = append(hello.versions, Version.Tls12.code());
 		}
 	}
-	var chMsg = hello.encode();
+	var session = offerSession(st, suites);
+	if st.sessions.isSome() && hi == Version.Tls13 {
+		// Without the modes a server sends no tickets.
+		hello.pskModes = Some([1, pskDheKe]);
+	}
+	var chMsg = encodeOffering(&hello, session, []);
 	st.writeRecord(recordHandshake, chMsg)?;
 
 	var body, msg = st.expect(typeServerHello)?;
@@ -136,6 +142,9 @@ fn clientHandshake(st: *State) Result<void, Error> {
 
 	var transcript = chMsg;
 	if sh.isRetry() {
+		if sh.selectedPsk.isSome() {
+			return fail(Alert.UnsupportedExtension, "the HelloRetryRequest selects a session");
+		}
 		st.retried = true;
 		val group = groupOf(sh.selectedGroup);
 		if group.isNone() || !groups.contains(group.expect("checked")) || group.expect("checked") == groups[0] {
@@ -145,7 +154,13 @@ fn clientHandshake(st: *State) Result<void, Error> {
 		key = ecdh.generate(curveOf(group.expect("checked")));
 		hello.keyShares = [KeyShare(sh.selectedGroup, key.public().bytes())];
 		hello.cookie = sh.cookie;
-		chMsg = hello.encode();
+		if val Some(s) = session {
+			// A session of another hash can't go with the suite chosen.
+			if hashOf(s.suite) != hashOf(st.suite) {
+				session = None;
+			}
+		}
+		chMsg = encodeOffering(&hello, session, transcript);
 		st.writeRecord(recordHandshake, chMsg)?;
 		transcript = concat(transcript, chMsg);
 		body, msg = st.expect(typeServerHello)?;
@@ -156,12 +171,13 @@ fn clientHandshake(st: *State) Result<void, Error> {
 			return fail(Alert.IllegalParameter, "the ServerHello doesn't follow the HelloRetryRequest");
 		}
 	}
-	return client13(st, hello, sh, key, concat(transcript, msg));
+	return client13(st, hello, sh, key, session, concat(transcript, msg));
 }
 
-fn client13(st: *State, hello: ClientHello, sh: ServerHello, key: ecdh.PrivateKey, transcript0: List<u8>) Result<void, Error> {
+fn client13(st: *State, hello: ClientHello, sh: ServerHello, key: ecdh.PrivateKey, offered: Option<Session>, transcript0: List<u8>) Result<void, Error> {
 	val config = st.clientConfig;
 	var transcript = transcript0;
+	val resuming = resumedSession(st.suite, sh, offered)?;
 	val share = match sh.keyShare {
 		Some(ks) => ks,
 		None => return fail(Alert.MissingExtension, "the ServerHello has no key share"),
@@ -169,7 +185,7 @@ fn client13(st: *State, hello: ClientHello, sh: ServerHello, key: ecdh.PrivateKe
 	if share.group != hello.keyShares[0].group {
 		return fail(Alert.IllegalParameter, "the server's key share isn't for the group offered");
 	}
-	var sched = schedule(st.suite);
+	var sched = schedule(st.suite, resuming.map(s => s.psk).unwrap([]));
 	sched.next(sharedSecret(key, share.data)?);
 	val clientSecret = sched.derive("c hs traffic", transcript);
 	val serverSecret = sched.derive("s hs traffic", transcript);
@@ -185,33 +201,42 @@ fn client13(st: *State, hello: ClientHello, sh: ServerHello, key: ecdh.PrivateKe
 	}
 	transcript = concat(transcript, msg);
 
-	var kind = 0;
-	kind, body, msg = st.readMessage()?;
-	// A request for a client certificate: none is sent.
 	var requestContext: Option<List<u8>> = None;
-	if kind == typeCertificateRequest {
-		var r = Reader(body);
-		requestContext = Some(decoded(r.vec8(), "CertificateRequest")?);
-		transcript = concat(transcript, msg);
+	if val Some(s) = resuming {
+		// The server shows by the PSK that it is the one of the session,
+		// whose chain offerSession has checked: it sends no certificate.
+		st.peerCerts = s.chain;
+		st.verifiedAt = s.verifiedAt;
+		st.resumed = true;
+	} else {
+		var kind = 0;
 		kind, body, msg = st.readMessage()?;
-	}
-	if kind != typeCertificate {
-		return fail(Alert.UnexpectedMessage, "expected the server's Certificate");
-	}
-	val certs, publicKey = verifyChain(config, st.serverName, decoded(parseCertificate(Version.Tls13, body), "Certificate")?)?;
-	st.peerCerts = certs;
-	transcript = concat(transcript, msg);
+		// A request for a client certificate: none is sent.
+		if kind == typeCertificateRequest {
+			var r = Reader(body);
+			requestContext = Some(decoded(r.vec8(), "CertificateRequest")?);
+			transcript = concat(transcript, msg);
+			kind, body, msg = st.readMessage()?;
+		}
+		if kind != typeCertificate {
+			return fail(Alert.UnexpectedMessage, "expected the server's Certificate");
+		}
+		val certs, publicKey = verifyChain(config, st.serverName, decoded(parseCertificate(Version.Tls13, body), "Certificate")?)?;
+		st.peerCerts = certs;
+		transcript = concat(transcript, msg);
 
-	body, msg = st.expect(typeCertificateVerify)?;
-	var r = Reader(body);
-	val code, sig = decoded(parseSigned(&r), "CertificateVerify")?;
-	val scheme = schemeOf(code);
-	if scheme.isNone() || !r.done() {
-		return fail(Alert.IllegalParameter, "the server signed with a scheme that wasn't offered");
+		body, msg = st.expect(typeCertificateVerify)?;
+		var r = Reader(body);
+		val code, sig = decoded(parseSigned(&r), "CertificateVerify")?;
+		val scheme = schemeOf(code);
+		if scheme.isNone() || !r.done() {
+			return fail(Alert.IllegalParameter, "the server signed with a scheme that wasn't offered");
+		}
+		val signedHash = digest(sched.hash(), transcript);
+		verifySignature(Version.Tls13, publicKey, scheme.expect("checked"), signedContent13(true, signedHash), sig)?;
+		transcript = concat(transcript, msg);
+		st.verifiedAt = time.now().unixMillis();
 	}
-	val signedHash = digest(sched.hash(), transcript);
-	verifySignature(Version.Tls13, publicKey, scheme.expect("checked"), signedContent13(true, signedHash), sig)?;
-	transcript = concat(transcript, msg);
 
 	body, msg = st.expect(typeFinished)?;
 	if !subtle.equal(body, sched.finished(serverSecret, transcript)) {
@@ -232,8 +257,12 @@ fn client13(st: *State, hello: ClientHello, sh: ServerHello, key: ecdh.PrivateKe
 		transcript = concat(transcript, empty);
 		flight = empty;
 	}
-	flight = concat(flight, handshakeMessage(typeFinished, sched.finished(clientSecret, transcript)));
+	val clientFinished = sched.finished(clientSecret, transcript);
+	flight = concat(flight, handshakeMessage(typeFinished, clientFinished));
 	st.writeRecord(recordHandshake, flight)?;
+	if st.sessions.isSome() {
+		st.resumption = sched.derive("res master", concat(transcript, handshakeMessage(typeFinished, clientFinished)));
+	}
 
 	st.setIn(sched.protection(serverApp))?;
 	st.out = sched.protection(clientApp);

@@ -141,7 +141,8 @@ pub fn testOpensslServer(t: *testing.T) {
 			val child = test.ok(t, process.command("openssl", "s_server", "-accept", Gloss_str(port), "-cert", cert, "-key", key,
 				"-www", "-alpn", "http/1.1", versionFlag(c.version)).args(...c.flags).allowFailure().spawn());
 			defer child.kill();
-			val conn, page = test.ok(t, sync.withTimeout(20 * time.Second, () => fetchPage(port)));
+			val conn, page = test.ok(t, sync.withTimeout(20 * time.Second, () => fetchPage(port, sessionStore())));
+			test.isTrue(t, !conn.resumed());
 			test.eqSome(t, conn.version(), c.version);
 			test.eqSome(t, conn.cipherSuite(), c.suite);
 			test.eqSome(t, conn.alpn(), "http/1.1");
@@ -151,13 +152,13 @@ pub fn testOpensslServer(t: *testing.T) {
 }
 
 // fetchPage gets s_server's status page with the default client: any
-// version, suite and group.
-fn fetchPage(port: int) Result<(Conn, string), Error> {
+// version, suite and group, and the sessions given.
+fn fetchPage(port: int, sessions: SessionStore) Result<(Conn, string), Error> {
 	val tcp = match connectRetry(port) {
 		Ok(c) => c,
 		Err(e) => return Err(Error.Io(io.Error.Io(e))),
 	};
-	val conn = client(tcp, "localhost", ClientConfig(verify: Some(trustAnything), alpn: ["http/1.1"]));
+	val conn = resumingClient(tcp, "localhost", sessions, ClientConfig(verify: Some(trustAnything), alpn: ["http/1.1"]));
 	conn.handshake()?;
 	conn.st.write(List<u8>("GET / HTTP/1.0\r\n\r\n"))?;
 	var page: List<u8>;
@@ -181,12 +182,12 @@ struct ClientCase {
 }
 
 // serveLine accepts one connection on l, reads a line and answers it.
-fn serveLine(l: net.Listener, cert: Certificate) Result<Served, Error> {
+fn serveLine(l: net.Listener, cert: Certificate, tickets: TicketKeys) Result<Served, Error> {
 	val tcp = match l.accept() {
 		Ok(c) => c,
 		Err(e) => return Err(Error.Io(io.Error.Io(e))),
 	};
-	val conn = server(tcp, cert, ServerConfig(alpn: ["http/1.1"]));
+	val conn = resumingServer(tcp, cert, tickets, ServerConfig(alpn: ["http/1.1"]));
 	if val Err(e) = conn.handshake() {
 		tcp.close();
 		return Err(e);
@@ -202,7 +203,7 @@ fn serveLine(l: net.Listener, cert: Certificate) Result<Served, Error> {
 	}
 	conn.st.write(List<u8>("echo: " + string(line)))?;
 	conn.close();
-	return Ok(Served(conn.st.suite, conn.alpn().unwrap(""), conn.st.retried, conn.serverName(), len(line)));
+	return Ok(Served(conn.st.suite, conn.alpn().unwrap(""), conn.st.retried, conn.serverName(), len(line), conn.resumed()));
 }
 
 pub fn testOpensslClient(t: *testing.T) {
@@ -229,7 +230,7 @@ pub fn testOpensslClient(t: *testing.T) {
 			}
 			val l = test.ok(t, net.listen(0, "127.0.0.1"));
 			val port = l.address().port;
-			val task = sync.spawn(() => sync.withTimeout(20 * time.Second, () => serveLine(l, cert)));
+			val task = sync.spawn(() => sync.withTimeout(20 * time.Second, () => serveLine(l, cert, ticketKeys())));
 			val out = sync.withTimeout(20 * time.Second, () => process.command("openssl", "s_client", "-connect", "127.0.0.1:" + Gloss_str(port),
 				"-servername", "localhost", "-alpn", "http/1.1", "-quiet", versionFlag(c.version)).args(...c.flags).
 				input("hello\n").mergeOutput().allowFailure().run());
@@ -245,6 +246,99 @@ pub fn testOpensslClient(t: *testing.T) {
 			test.eq(t, served.alpn, "http/1.1");
 			test.eq(t, served.name, "localhost");
 			test.eq(t, served.retried, c.retried);
+		});
+	}
+}
+
+// This package's client resumes OpenSSL's sessions: s_server's status
+// page says so too.
+pub fn testOpensslServerResumes(t: *testing.T) {
+	if openssl(t) {
+		t.skip("LibreSSL's s_server sends no TLS 1.3 tickets");
+	}
+	val cert, key = makeCert(t, t.tempDir(), "p256");
+	val cases = [
+		(List<string>([]), false),
+		(["-ciphersuites", "TLS_AES_256_GCM_SHA384"], false),
+		(["-ciphersuites", "TLS_CHACHA20_POLY1305_SHA256"], false),
+		// A HelloRetryRequest each time.
+		(["-groups", "P-256"], true),
+		(["-groups", "P-384", "-ciphersuites", "TLS_AES_256_GCM_SHA384"], true),
+		// Tickets that invite 0-RTT, which the client doesn't send.
+		(["-early_data", "-max_early_data", "16384"], false),
+	];
+	for c in cases {
+		t.run(strings.join(c.0, " "), t => {
+			val port = freePort();
+			val child = test.ok(t, process.command("openssl", "s_server", "-accept", Gloss_str(port), "-cert", cert, "-key", key,
+				"-www", "-alpn", "http/1.1", "-tls1_3").args(...c.0).allowFailure().spawn());
+			defer child.kill();
+			val sessions = sessionStore();
+			for i in 3 {
+				val conn, page = test.ok(t, sync.withTimeout(20 * time.Second, () => fetchPage(port, sessions)));
+				test.eq(t, (i, conn.resumed()), (i, i > 0));
+				test.eq(t, conn.st.retried, c.1);
+				test.eq(t, len(conn.peerCertificates()), 1);
+				test.contains(t, page, "HTTP/1.0 200 ok");
+				test.contains(t, page, if i > 0 { "Reused, TLSv1.3" } else { "New, TLSv1.3" });
+			}
+		});
+	}
+}
+
+// OpenSSL's client resumes this package's sessions.
+pub fn testOpensslClientResumes(t: *testing.T) {
+	if openssl(t) {
+		t.skip("LibreSSL's s_client doesn't resume TLS 1.3 sessions");
+	}
+	val dir = t.tempDir();
+	val crt, key = makeCert(t, dir, "p256");
+	val cert = test.ok(t, certificateFromPem(test.ok(t, fs.readText(crt)), test.ok(t, fs.readText(key))));
+	val cases = [
+		(List<string>(["-ciphersuites", "TLS_AES_128_GCM_SHA256"]), List<string>([]), true, false),
+		(["-ciphersuites", "TLS_AES_256_GCM_SHA384"], [], true, false),
+		// A suite of the same hash, and of another.
+		(["-ciphersuites", "TLS_AES_128_GCM_SHA256"], ["-ciphersuites", "TLS_CHACHA20_POLY1305_SHA256"], true, false),
+		(["-ciphersuites", "TLS_AES_128_GCM_SHA256"], ["-ciphersuites", "TLS_AES_256_GCM_SHA384"], false, false),
+		// With a HelloRetryRequest.
+		(["-groups", "P-256:X25519"], [], true, true),
+		// A client that would do without (EC)DHE.
+		([], ["-allow_no_dhe_kex"], true, false),
+		// Another name.
+		([], ["-servername", "other.test"], false, false),
+	];
+	for i, c in cases {
+		t.run(strings.join(c.0, " ") + "/" + strings.join(c.1, " "), t => {
+			val first, second, resumes, retried = c;
+			val tickets = ticketKeys();
+			val session = dir + `/session${i}`;
+			// The first makes a session and each of the others resumes that of
+			// the one before.
+			for round in 3 {
+				val l = test.ok(t, net.listen(0, "127.0.0.1"));
+				val port = l.address().port;
+				val task = sync.spawn(() => sync.withTimeout(20 * time.Second, () => serveLine(l, cert, tickets)));
+				val sessionArgs = if round == 0 { ["-sess_out", session] } else { ["-sess_in", session, "-sess_out", session] };
+				val out = sync.withTimeout(20 * time.Second, () => process.command("openssl", "s_client", "-connect", "127.0.0.1:" + Gloss_str(port),
+					"-servername", "localhost", "-alpn", "http/1.1", "-ign_eof", "-tls1_3").args(...sessionArgs).args(...first).
+					args(...(if round == 0 { List<string>([]) } else { second })).input("hello\n").mergeOutput().allowFailure().run());
+				l.close();
+				val o = test.ok(t, out);
+				if val Err(e) = task.wait() {
+					t.fatal(fmt.sprintf("server: %v\nopenssl s_client:\n%s", e, o.stdout));
+				}
+				val served = task.wait().expect("checked");
+				test.contains(t, o.stdout, "echo: hello");
+				test.eq(t, served.retried, retried);
+				if round < 2 {
+					// (By the third, a session refused has been replaced by one
+					// that is good.)
+					test.eq(t, (round, served.resumed), (round, round > 0 && resumes));
+					test.contains(t, o.stdout, if round > 0 && resumes { "Reused, TLSv1.3" } else { "New, TLSv1.3" });
+				} else {
+					test.isTrue(t, served.resumed, "the last session isn't resumed");
+				}
+			}
 		});
 	}
 }
