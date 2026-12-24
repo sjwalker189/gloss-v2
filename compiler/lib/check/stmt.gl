@@ -296,10 +296,10 @@ impl Checker {
 	fn funcBody(&self, sig: *types.Signature, d: ast.FnDecl, outer: *types.Scope) {
 		val saved = self.funcStart();
 		if len(sig.tparams) > 0 {
-			self.calledFor = sig.recv.map(r => typeParamsOf(r.typ, [])).unwrap([]);
+			self.genericMethod = sig.recv.map(r => GenericMethod(tparams: typeParamsOf(r.typ, []), own: sig.tparams[0]));
 		}
 		self.funcBody0(sig, d, outer);
-		self.calledFor = [];
+		self.genericMethod = None;
 		self.funcEnd(saved);
 	}
 
@@ -725,7 +725,7 @@ impl Checker {
 				}
 				val lv = &types.Var(name: n.text(), typ: vt, pkg: Some(self.pkg), pos: self.posOf(n), isVal: isConst);
 				self.hidesPackage(n);
-				self.scope.insert(lv);
+				self.scope.elems[n.text()] = lv; // (hiding one of its name)
 				self.recordDef(n, lv);
 				self.locals.push((lv, n));
 				if len(values) == 0 && needsAssignment(vt) {
@@ -758,7 +758,7 @@ impl Checker {
 			}
 			val lv = &types.Var(name: n.text(), typ: t, pkg: Some(self.pkg), pos: self.posOf(n), isVal: isConst);
 			self.hidesPackage(n);
-			self.scope.insert(lv);
+			self.scope.elems[n.text()] = lv; // (hiding one of its name)
 			self.recordDef(n, lv);
 			self.locals.push((lv, n));
 			if isNone(vd.value()) && needsAssignment(t) {
@@ -781,7 +781,7 @@ impl Checker {
 				return false;
 			}
 			val dc = &types.Const(name: n.text(), typ: t, pkg: Some(self.pkg), pos: self.posOf(n), value: cv);
-			self.scope.insert(dc);
+			self.scope.elems[n.text()] = dc;
 			self.recordDef(n, dc);
 			self.localConsts.push((dc, n));
 			return true;
@@ -2065,7 +2065,12 @@ impl Checker {
 			return;
 		}
 		self.recordAssignConversion(at, x, t);
-		// An untyped constant must fit its type.
+		self.fitsWanted(x, t, at, context);
+	}
+
+	// fitsWanted reports an untyped constant x that isn't a value of the
+	// type t it becomes at at, which it can be assigned to.
+	fn fitsWanted(&self, x: Operand, t: types.Type, at: cst.Node, context: string) {
 		if val Some(v) = x.val {
 			if types.isUntyped(x.typ) {
 				if val Some(b) = basicOf(t) {
@@ -2541,6 +2546,7 @@ impl Checker {
 					if val _, isUnion = t.underlying().(*types.Union); isUnion {
 						if val Some((_, o)) = self.scope.lookupParent(n.text()) {
 							if val _, ok = o.(*types.TypeName); ok {
+								self.typeInPattern(b.syntax());
 								return;
 							}
 						}
@@ -2554,6 +2560,7 @@ impl Checker {
 					if val Some(k) = self.constNamed(n.text()) {
 						self.uses[k] = true;
 						self.recordUse(n, k);
+						self.constPattern(b.syntax(), constantOf(k.typ, k.value), t);
 						self.recordType(b.syntax(), constantOf(patternConstType(t, k.typ), k.value));
 						return;
 					}
@@ -3205,10 +3212,60 @@ impl Checker {
 				self.valueArm(alt, subject);
 			},
 			Literal(_) | Tuple(_) | List(_) | Rest(_) => if strings.trimSpace(p.syntax().text()) != "nil" {
-				self.errorOnce(p.syntax(), `a match on ${self.localString(subject)} has type arms, and ${strings.trimSpace(p.syntax().text())} is a value: match the type, and test the value in its arm`);
+				self.valueOfUnion(p.syntax(), subject);
 			},
 			_ => {},
 		}
+	}
+
+	// typeInPattern reports at, a pattern that names a type, where it is
+	// part of another (Some(int), (int, 1)): a type is a whole arm.
+	fn typeInPattern(&self, at: cst.Node) {
+		var up = at.parent();
+		for {
+			val n = match up {
+				Some(n) => n,
+				None => return,
+			};
+			match n.kind() {
+				cst.NodeKind.OrPat => up = n.parent(),
+				cst.NodeKind.TuplePat | cst.NodeKind.VariantPat | cst.NodeKind.FieldPat | cst.NodeKind.ListPat => {
+					self.errorOnce(at, `${strings.trimSpace(at.text())} is a type, which only a whole arm tests for: name the value here, and match on it`);
+					return;
+				}
+				_ => return,
+			}
+		}
+	}
+
+	// namesConst reports whether path, a pattern's name, is a constant's.
+	fn namesConst(&self, path: List<cst.SyntaxToken>) bool {
+		val name = path[len(path) - 1].text();
+		if len(path) == 1 {
+			return self.constNamed(name).isSome() || self.fixedNamed(name).isSome();
+		}
+		if len(path) != 2 {
+			return false;
+		}
+		if self.pathConst(path[0], name).isSome() {
+			return true;
+		}
+		if val Some((_, o)) = self.scope.lookupParent(path[0].text()) {
+			if val pn, ok = o.(*types.PkgName); ok {
+				if val Some(x) = pn.imported.scope.lookup(name) {
+					if val v, ok = x.(*types.Var); ok {
+						return v.fixed;
+					}
+				}
+			}
+		}
+		return false;
+	}
+
+	// valueOfUnion reports the pattern at at, which tests for a value
+	// where there is one of the union t.
+	fn valueOfUnion(&self, at: cst.Node, t: types.Type) {
+		self.errorOnce(at, `a match on ${self.localString(t)} has type arms, and ${strings.trimSpace(at.text())} is a value: match the type, and test the value in its arm`);
 	}
 
 	fn variantPattern(&self, vp: ast.VariantPat, t: types.Type) {
@@ -3221,6 +3278,10 @@ impl Checker {
 			if strings.hasPrefix(strings.trimSpace(vp.syntax().text()), ".") {
 				val n = path[len(path) - 1].text();
 				self.error(vp.syntax(), `a match on ${t.string()} has type arms: write ${n}, not .${n}`);
+			} else if len(vp.args()) == 0 && len(vp.fields()) == 0 && self.namesConst(path) {
+				self.valueOfUnion(vp.syntax(), t);
+			} else {
+				self.typeInPattern(vp.syntax());
 			}
 			return;
 		}
@@ -3232,6 +3293,7 @@ impl Checker {
 		// compared.
 		if val _, isEnum = derefEnum(t).underlying().(*types.Enum); !isEnum && len(path) == 2 && len(vp.args()) == 0 && len(vp.fields()) == 0 {
 			if val Some((v, kt)) = self.pathConst(path[0], name) {
+				self.constPattern(vp.syntax(), constantOf(kt, v), t);
 				self.recordType(vp.syntax(), constantOf(patternConstType(t, kt), v));
 				return;
 			}
@@ -3257,6 +3319,7 @@ impl Checker {
 			if val Some(k) = self.constNamed(name) {
 				self.uses[k] = true;
 				self.recordUse(path[0], k);
+				self.constPattern(vp.syntax(), constantOf(k.typ, k.value), t);
 				self.recordType(vp.syntax(), constantOf(patternConstType(t, k.typ), k.value));
 				return;
 			}
@@ -3898,6 +3961,63 @@ impl Checker {
 		return None;
 	}
 
+	// constPattern checks x, a constant a pattern tests a value of type t
+	// for: a literal, or a constant's name.
+	fn constPattern(&self, at: cst.Node, x: Operand, t: types.Type) {
+		if t == types.Invalid || x.typ == types.Invalid {
+			return;
+		}
+		val cannot = (msg: string) => {
+			self.error(at, self.cannotUse(x, t, at, msg, "pattern"));
+		};
+		// (A union is asked its type first.)
+		if val tp, ok = types.unalias(t).(*types.TypeParam); ok {
+			// Every type T may be must have the constant: each instance is
+			// compiled with it.
+			val ms = setMembers(tp.constraint);
+			if len(ms) == 0 {
+				cannot(`${t.string()} may be any type`);
+			}
+			for m in ms {
+				if types.assignable(x.typ, m).isErr() && !(integralFloat(x) && isInteger(m)) {
+					cannot(`${t.string()} may be ${self.localString(m)}`);
+					return;
+				}
+				if val (Some(v), Some(b)) = (x.val, basicOf(m)) {
+					if val Err(msg) = fits(v, b) {
+						cannot(`${t.string()} may be ${self.localString(m)}, and ${msg}`);
+						return;
+					}
+				}
+			}
+			return;
+		}
+		if isUnionType(t) {
+			self.valueOfUnion(at, t);
+			return;
+		}
+		if types.isInterface(t) {
+			// A constant is of its default type there, which must be one
+			// the interface's value may have: every one, of an any.
+			if val Err(msg) = types.assignable(types.defaultType(x.typ), t) {
+				cannot(msg);
+			} else {
+				self.fitsWanted(x, t, at, "pattern");
+			}
+			return;
+		}
+		// (A constant of another number type is compared by its value.)
+		if !types.isUntyped(x.typ) && isNumeric(x.typ) && isNumeric(t) {
+			if val (Some(v), Some(b)) = (x.val, basicOf(t)) {
+				if val Err(msg) = fits(v, b) {
+					cannot(msg);
+				}
+			}
+			return;
+		}
+		self.assign(x, t, at, "pattern");
+	}
+
 	fn literalPattern(&self, lp: ast.LiteralPat, t: types.Type) {
 		if val Some(tok) = lp.token() {
 			val text = tok.text();
@@ -3946,9 +4066,8 @@ impl Checker {
 				}
 				// (An interface's value may be of any type: it isn't equal,
 				// then.)
-				if t != types.Invalid && !types.isInterface(t) && !isUnionType(t) {
-					self.assign(constantOf(ut, val_), t, lp.syntax(), "pattern");
-				}
+				val x = constantOf(ut, val_);
+				self.constPattern(lp.syntax(), x, t);
 				val typ = if t == types.Invalid { ut } else { patternConstType(t, ut) };
 				self.recordType(lp.syntax(), constantOf(typ, val_));
 			}

@@ -1817,7 +1817,9 @@ expression: literals, other constants, operators, conversions, and
 
 A constant declared without a type, like a literal, is *untyped*. An
 untyped numeric constant has no size: it is exact, however large, and
-takes the type its use needs, which must be able to hold it. Where
+takes the type its use needs, which must be able to hold it: beside a
+`u64` it is a `u64`, which `-1` and `^7` are not (`x &^ 7` clears
+bits). Where
 nothing gives a type, an integer constant is an `int`, a
 floating-point one an `f64`, a character a `rune`, a string a
 `string` and a boolean a `bool`.
