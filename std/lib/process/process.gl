@@ -20,6 +20,7 @@
 // deadline and cancellation kill a program that is still running.
 package process;
 
+import std.fs;
 import std.io;
 import std.os;
 import std.sync;
@@ -59,7 +60,7 @@ impl Error {
 }
 
 fn failedText(p: string, code: int, stderr: string) string {
-	val first = text.lines(text.trim(stderr)).first().unwrap("");
+	val first = text.trim(text.lines(text.trim(stderr)).first().unwrap(""));
 	if first == "" {
 		return p + ": exit status " + text.fromInt(i64(code));
 	}
@@ -174,7 +175,9 @@ impl Command {
 	}
 
 	// pipe returns a command that runs c with its standard output going
-	// to next's standard input; its Output is next's.
+	// to next's standard input, both at once; its Output is next's. A
+	// failure of c is the command's, except being stopped by next
+	// reading no more of what it writes.
 	pub fn pipe(self, next: Command) Command {
 		val first = self;
 		return Command(program: next.program, args: next.args, dir: next.dir, env: next.env, unset: next.unset, stdin: None, failOk: next.failOk, terminal: next.terminal, merged: next.merged, next: Some(&first));
@@ -182,13 +185,43 @@ impl Command {
 
 	// run runs the command to its end.
 	pub fn run(self) Result<Output, Error> {
-		var input = self.stdin;
-		if val Some(prev) = self.next {
-			val out = prev.run()?;
-			input = Some(Bytes(out.stdout));
-		}
-		val child = self.start(input, true)?;
+		val child = self.startAll(-1, true)?;
 		return child.wait();
+	}
+
+	// startAll starts the command and those piped into it, first to
+	// last, the last writing to the descriptor out (or, with -1, to be
+	// read here: captured, with capture). The Child is the last's.
+	fn startAll(self, out: int, capture: bool) Result<Child, Error> {
+		val prev = match self.next {
+			Some(p) => p,
+			None => {
+				return self.start(self.stdin, capture, -1, out);
+			}
+		};
+		val r, w, e = host.pipe();
+		if e != 0 {
+			return Err(Io(self.program, e));
+		}
+		val before = prev.startAll(w, false);
+		host.close(w);
+		if val Err(e2) = before {
+			host.close(r);
+			return Err(e2);
+		}
+		val first = before.expect("started");
+		val started = self.start(None, capture, r, out);
+		host.close(r);
+		match started {
+			Ok(c) => {
+				c.st.before = Some(first);
+			}
+			Err(_) => {
+				_ = first.kill();
+				_ = first.wait();
+			}
+		}
+		return started;
 	}
 
 	// lines returns the lines the program writes to standard output, as it
@@ -196,11 +229,12 @@ impl Command {
 	pub fn lines(self) Stream<string, Error> {
 		val c = self;
 		return stream<string, Error>(emit => {
-			val started = c.start(c.stdin, false);
+			val started = c.startAll(-1, false);
 			if val Err(e) = started {
 				return Some(e);
 			}
 			val child = started.expect("started");
+			defer host.close(child.st.stdoutFd);
 			var stopped = false;
 			val readErr = io.lines(io.Fd(child.st.stdoutFd)).feed(l => {
 				if !emit(l) {
@@ -227,13 +261,27 @@ impl Command {
 	}
 
 	// spawn starts the command and returns at once.
-	pub fn spawn(self) Result<Child, Error> { return self.start(self.stdin, true); }
+	pub fn spawn(self) Result<Child, Error> { return self.startAll(-1, true); }
 
 	// start starts the program; with capture, tasks gather its output.
-	fn start(self, input: Option<Bytes>, capture: bool) Result<Child, Error> {
+	// It reads from the descriptor stdin, and writes to stdout, where
+	// they aren't -1 (they stay the caller's to close).
+	fn start(self, input: Option<Bytes>, capture0: bool, stdin: int = -1, stdout: int = -1) Result<Child, Error> {
+		val capture = capture0 && stdout < 0;
 		val path, e = host.lookPath(self.program);
 		if e != 0 {
 			return Err(NotFound(self.program));
+		}
+		if self.dir != "" {
+			// Said here, with the directory: from the system it is the
+			// error of a program that isn't there.
+			val st, e0 = host.stat(self.dir);
+			if e0 == host.ENOENT {
+				return Err(Io(self.program, fs.Error.NotFound(self.dir)));
+			}
+			if e0 == 0 && st.kind != host.KindDir {
+				return Err(Io(self.program, fs.Error.NotADirectory(self.dir)));
+			}
 		}
 		var env: List<string>;
 		for kv in host.environ() {
@@ -266,7 +314,9 @@ impl Command {
 			return Err(Io(self.program, if e1 != 0 { e1 } else if e2 != 0 { e2 } else { e3 }));
 		}
 		val argv = [self.program].concat(self.args);
-		val pid, e4 = host.spawn(path, argv.slice(), env, self.dir, [inR, outW, if self.merged { outW } else { errW }]);
+		val childIn = if stdin >= 0 { stdin } else { inR };
+		val childOut = if stdout >= 0 { stdout } else { outW };
+		val pid, e4 = host.spawn(path, argv.slice(), env, self.dir, [childIn, childOut, if self.merged { childOut } else { errW }]);
 		host.close(inR);
 		host.close(outW);
 		host.close(errW);
@@ -283,7 +333,9 @@ impl Command {
 		// writes before reading can't block us.
 		sync.spawn(() => {
 			if val Some(b) = input {
-				_ = host.write(inW, b);
+				if stdin < 0 {
+					_ = host.write(inW, b);
+				}
 			}
 			host.close(inW);
 		});
@@ -291,6 +343,8 @@ impl Command {
 			out: sync.Channel<string>(1), err: sync.Channel<string>(1), capture: capture);
 		if capture {
 			sync.spawn(() => { st.out.send(readAllFd(outR)); });
+		} else if stdout >= 0 {
+			host.close(outR);
 		}
 		sync.spawn(() => { st.err.send(readAllFd(errR)); });
 		st.watch = killOnCancel(pid);
@@ -344,8 +398,33 @@ impl Child {
 	// pid returns the program's process ID.
 	pub fn pid(self) int { return self.st.pid; }
 
-	// wait waits for the program to end.
+	// wait waits for the program to end. Asked again, it answers as it
+	// did the first time.
 	pub fn wait(self) Result<Output, Error> {
+		val st = self.st;
+		if val Some(r) = st.ended {
+			return r;
+		}
+		var r = self.wait1();
+		// The programs piped into it, which may only end when it reads no
+		// more: a failure of one is the command's, except being stopped
+		// by that.
+		if val Some(first) = st.before {
+			if val Err(e) = first.wait() {
+				var stopped = false;
+				if val Killed(_, sig) = e {
+					stopped = sig.number() == host.SIGPIPE;
+				}
+				if !stopped {
+					r = Err(e);
+				}
+			}
+		}
+		st.ended = Some(r);
+		return r;
+	}
+
+	fn wait1(self) Result<Output, Error> {
 		val st = self.st;
 		val exit, e = host.wait(st.pid);
 		st.watch();
@@ -367,8 +446,16 @@ impl Child {
 	// kill ends the program at once (Kill).
 	pub fn kill(self) Result<void, Error> { return self.signal(os.Signal.Kill); }
 
-	// signal sends the program s: Terminate asks it to stop cleanly.
+	// signal sends the program s: Terminate asks it to stop cleanly. A
+	// program that wait has seen end is sent nothing.
 	pub fn signal(self, s: os.Signal) Result<void, Error> {
+		if self.st.ended.isSome() {
+			// Its process ID may be another program's by now.
+			return Ok();
+		}
+		if val Some(first) = self.st.before {
+			_ = first.signal(s);
+		}
 		if val e = host.kill(self.st.pid, s.number()); e != 0 {
 			return Err(Io(self.st.program, e));
 		}
@@ -385,6 +472,10 @@ struct ChildState {
 	err: sync.Channel<string>,
 	capture: bool,
 	watch: fn(),
+	// ended is what wait returned, once it has.
+	ended: Option<Result<Output, Error>>,
+	// before is the program piped into this one, if one is.
+	before: Option<Child>,
 }
 
 fn signalName(s: os.Signal) string {

@@ -1,0 +1,308 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package process;
+
+import std.fs;
+import std.os;
+import std.sync;
+import std.sys.host as hostsys;
+import std.test;
+import std.testing;
+import std.time;
+
+// How a program ended: every exit status, and the signals.
+pub fn testExitStatus(t: *testing.T) {
+	for code in [1, 2, 3, 126, 127, 128, 255] {
+		val script = `exit ${code}`;
+		test.eqErr(t, run("sh", "-c", script).map(o => o.code), Failed("sh", code, ""));
+		test.eqOk(t, command("sh", "-c", script).allowFailure().run(), Output(stdout: "", stderr: "", code: code));
+	}
+	// A status is its low eight bits.
+	test.eqOk(t, command("sh", "-c", "exit 256").allowFailure().run().map(o => o.code), 0);
+	// Failed carries what was written to standard error, and Output both.
+	test.eqErr(t, run("sh", "-c", "echo out; echo first >&2; echo second >&2; exit 9").map(o => o.code), Failed("sh", 9, "first\nsecond\n"));
+	test.eqOk(t, command("sh", "-c", "echo out; echo err >&2; exit 9").allowFailure().run(), Output(stdout: "out\n", stderr: "err\n", code: 9));
+	test.eqOk(t, run("sh", "-c", "echo out; echo err >&2"), Output(stdout: "out\n", stderr: "err\n", code: 0));
+
+	// A signal is Killed, with or without allowFailure: it has no status.
+	val sigs = [("TERM", os.Signal.Terminate), ("KILL", os.Signal.Kill), ("INT", os.Signal.Interrupt), ("HUP", os.Signal.Hangup), ("USR1", os.Signal.User1)];
+	for s in sigs {
+		test.eqErr(t, run("sh", "-c", `kill -${s.0} $$`).map(o => o.code), Killed("sh", s.1));
+		test.eqErr(t, command("sh", "-c", `kill -${s.0} $$`).allowFailure().run().map(o => o.code), Killed("sh", s.1));
+	}
+
+	// The messages.
+	test.eq(t, Error.NotFound("p").error(), "p: program not found");
+	test.eq(t, Error.Failed("p", 2, "").error(), "p: exit status 2");
+	test.eq(t, Error.Failed("p", 2, "\n  why \nmore\n").error(), "p: exit status 2: why");
+	test.eq(t, Error.Killed("p", os.Signal.Terminate).error(), "p: killed by terminate");
+	test.eq(t, Error.Killed("p", os.signal(hostsys.SIGPIPE)).error(), "p: killed by broken pipe");
+	test.eq(t, Error.Io("p", hostsys.EPIPE).error(), "p: " + hostsys.EPIPE.error());
+	test.eq(t, Error.Io("p", hostsys.EPIPE).unwrap(), Some<error>(hostsys.EPIPE));
+	test.eq(t, Error.NotFound("p").unwrap(), Option<error>.None);
+}
+
+// What can't be run at all.
+pub fn testNotRunnable(t: *testing.T) {
+	val dir = t.tempDir();
+	test.eqErr(t, run("").map(o => o.code), NotFound(""));
+	test.eqErr(t, run("gloss-no-such-program", "arg").map(o => o.code), NotFound("gloss-no-such-program"));
+	test.eqErr(t, run(dir + "/absent").map(o => o.code), NotFound(dir + "/absent"));
+	test.eqErr(t, run(dir).map(o => o.code), NotFound(dir)); // a directory
+	val data = fs.join(dir, "data");
+	test.ok(t, fs.write(data, "not a program"));
+	test.eqErr(t, run(data).map(o => o.code), NotFound(data)); // not executable
+	test.eqErr(t, command("gloss-no-such-program").lines().collect(), NotFound("gloss-no-such-program"));
+	test.eq(t, which("gloss-no-such-program"), None);
+	test.eq(t, which(""), None);
+	test.eq(t, which(data), None);
+	test.eqSome(t, which("/bin/sh"), "/bin/sh");
+	test.isTrue(t, which("sh").unwrap("").endsWith("/sh"));
+
+	// A script without an interpreter line is no program to the system.
+	val script = fs.join(dir, "script");
+	test.ok(t, fs.write(script, "#!/bin/sh\necho ran $1\n"));
+	test.eq(t, int(hostsys.chmod(script, 0o755)), 0);
+	test.eqOk(t, run(script, "it").map(o => o.stdout), "ran it\n");
+	t.setEnv("PATH", dir + ":" + os.env("PATH").unwrap(""));
+	test.eqOk(t, run("script", "by name").map(o => o.stdout), "ran by name\n");
+	test.eqSome(t, which("script"), script);
+
+	// A working directory that isn't one says so, with its path.
+	test.eqErr(t, command("pwd").dir(dir + "/absent").run().map(o => o.code), Io("pwd", fs.Error.NotFound(dir + "/absent")));
+	test.eqErr(t, command("pwd").dir(data).run().map(o => o.code), Io("pwd", fs.Error.NotADirectory(data)));
+}
+
+// Arguments reach the program as they are: no shell reads them.
+pub fn testArguments(t: *testing.T) {
+	val odd = ["", " ", "two words", "$HOME", "*", "a;b", "'quoted'", "\"double\"", "back\\slash", "new\nline", "é☃", "-n", "--", "`cmd`", "tab\there"];
+	val out = test.ok(t, command("sh", "-c", "for a in \"$@\"; do printf '<%s>' \"$a\"; done", "sh").args(odd...).run());
+	var want = "";
+	for a in odd {
+		want += "<" + a + ">";
+	}
+	test.eq(t, out.stdout, want);
+	test.eqOk(t, command("sh", "-c", "echo $#", "sh").args().arg("a").args("b", "c").arg("").run().map(o => o.stdout), "4\n");
+	// Many, and long.
+	val many = make(List<string>, 2000);
+	for i in 2000 {
+		many[i] = `arg${i}`;
+	}
+	test.eqOk(t, command("sh", "-c", "echo $# ${2000}", "sh").args(many...).run().map(o => o.stdout), "2000 arg1999\n");
+	val long = "x".repeat(100_000);
+	test.eqOk(t, command("sh", "-c", "printf %s \"$1\" | wc -c", "sh", long).run().map(o => o.stdout.trim()), "100000");
+	// A command is a value: building on one leaves it as it was.
+	val base = command("echo", "base");
+	val more = base.arg("more");
+	test.eqOk(t, base.run().map(o => o.stdout), "base\n");
+	test.eqOk(t, more.run().map(o => o.stdout), "base more\n");
+	test.eqOk(t, base.run().map(o => o.stdout), "base\n"); // and runs again
+}
+
+// The environment and the working directory.
+pub fn testEnvAndDir(t: *testing.T) {
+	t.setEnv("GLOSS_PROC_INHERITED", "from parent");
+	t.setEnv("GLOSS_PROC_GONE", "here");
+	val show = "echo \"[$GLOSS_PROC_INHERITED][$GLOSS_PROC_SET][${GLOSS_PROC_GONE-unset}]\"";
+	test.eqOk(t, run("sh", "-c", show).map(o => o.stdout), "[from parent][][here]\n");
+	val c = command("sh", "-c", show).env("GLOSS_PROC_SET", "a b=c").env("GLOSS_PROC_INHERITED", "replaced").unsetEnv("GLOSS_PROC_GONE", "GLOSS_PROC_NEVER_SET");
+	test.eqOk(t, c.run().map(o => o.stdout), "[replaced][a b=c][unset]\n");
+	// Set twice: the last. Set to nothing: set, and empty.
+	test.eqOk(t, command("sh", "-c", "echo $X").env("X", "1").env("X", "2").run().map(o => o.stdout), "2\n");
+	test.eqOk(t, command("sh", "-c", "echo ${X-unset}${X:+full}").env("X", "").run().map(o => o.stdout), "\n");
+	// Each name once, the parent's own unchanged.
+	test.eqOk(t, command("sh", "-c", "env | grep -c '^GLOSS_PROC_INHERITED='").env("GLOSS_PROC_INHERITED", "x").run().map(o => o.stdout), "1\n");
+	test.eqSome(t, os.env("GLOSS_PROC_INHERITED"), "from parent");
+
+	val dir = t.tempDir();
+	val real = test.ok(t, command("pwd", "-P").dir(dir).run()).stdout.trim();
+	val a, _ = hostsys.stat(real);
+	val b, _ = hostsys.stat(dir);
+	test.eq(t, (a.dev, a.ino), (b.dev, b.ino));
+	test.ok(t, command("sh", "-c", "echo made > here.txt").dir(dir).run());
+	test.eqOk(t, fs.readText(fs.join(dir, "here.txt")), "made\n");
+	// A relative program is found from the command's directory... by the
+	// system; a relative dir is from ours.
+	val before = test.ok(t, os.workingDir());
+	t.setWorkingDir(dir);
+	test.ok(t, fs.mkdir("sub"));
+	test.eqOk(t, command("sh", "-c", "basename \"$(pwd)\"").dir("sub").run().map(o => o.stdout), "sub\n");
+	test.eqOk(t, os.workingDir().map(d => d != before), true);
+}
+
+// Standard input: what is given, then its end; nothing given is the end
+// at once. Output larger than a pipe holds, on both streams at once,
+// while input larger than one is still being written.
+pub fn testInputOutput(t: *testing.T) {
+	test.eqOk(t, command("cat").run().map(o => o.stdout), ""); // the end, not a wait
+	test.eqOk(t, command("cat").input("").run().map(o => o.stdout), "");
+	test.eqOk(t, command("cat").input("text").run().map(o => o.stdout), "text");
+	test.eqOk(t, command("cat").input(Bytes([0, 255, 10, 0])).run().map(o => List<u8>(o.stdout)), [u8(0), 255, 10, 0]);
+	test.eqOk(t, command("wc", "-l").input("a\nb\nc\n").run().map(o => o.stdout.trim()), "3");
+	test.eqOk(t, command("sh", "-c", "read a; read b; echo $b-$a; if read c; then echo more; else echo end; fi").input("1\n2\n").run().map(o => o.stdout), "2-1\nend\n");
+
+	val big = "0123456789abcdef".repeat(1 << 16); // 1 MiB
+	test.eqOk(t, command("cat").input(big).run().map(o => o.stdout == big), true);
+	// A program that reads none of its input, or some, and ends.
+	test.eqOk(t, command("true").input(big).run().map(o => o.code), 0);
+	test.eqOk(t, command("head", "-c", "5").input(big).run().map(o => o.stdout), "01234");
+	// Megabytes on both streams, interleaved, before it reads its input.
+	val both = "i=0; while [ $i -lt 20000 ]; do echo 0123456789012345678901234567890123456789012345678; echo 0123456789012345678901234567890123456789012345678 >&2; i=$((i+1)); done; wc -c";
+	val out = test.ok(t, command("sh", "-c", both).input(big).run());
+	test.eq(t, len(out.stderr), 20000 * 50);
+	test.isTrue(t, len(out.stdout) > 20000 * 50 && out.stdout.trim().endsWith("1048576"), "all of the output, then the count of the input");
+	// Merged: both in standard output, in the order written.
+	test.eqOk(t, command("sh", "-c", "echo 1; echo 2 >&2; echo 3; echo 4 >&2").mergeOutput().run(), Output(stdout: "1\n2\n3\n4\n", stderr: "", code: 0));
+	test.eqErr(t, command("sh", "-c", "echo why >&2; exit 1").mergeOutput().run().map(o => o.code), Failed("sh", 1, ""));
+	// Output that isn't text, and that doesn't end in a line.
+	test.eqOk(t, run("printf", "\\377\\000x").map(o => List<u8>(o.stdout)), [u8(255), 0, 'x']);
+}
+
+// A pipe runs both programs at once: the first may write without end,
+// and more than memory should hold.
+pub fn testPipe(t: *testing.T) {
+	test.eqOk(t, command("printf", "c\\na\\nb\\n").pipe(command("sort")).pipe(command("head", "-2")).run().map(o => o.stdout), "a\nb\n");
+	test.eqOk(t, command("cat").input("given\n").pipe(command("tr", "a-z", "A-Z")).run().map(o => o.stdout), "GIVEN\n");
+	val r = sync.withTimeout(20 * time.Second, () => command("yes").pipe(command("head", "-3")).run().map(o => o.stdout));
+	test.eqOk(t, r, "y\ny\ny\n");
+	val counted = sync.withTimeout(20 * time.Second, () => command("sh", "-c", "head -c 20000000 /dev/zero").pipe(command("wc", "-c")).run().map(o => o.stdout.trim()));
+	test.eqOk(t, counted, "20000000");
+	// The output and the failure are the last program's...
+	test.eqErr(t, command("echo", "x").pipe(command("sh", "-c", "cat >/dev/null; echo no >&2; exit 5")).run().map(o => o.code), Failed("sh", 5, "no\n"));
+	test.eqOk(t, command("echo", "x").pipe(command("sh", "-c", "cat; exit 5").allowFailure()).run().map(o => (o.stdout, o.code)), ("x\n", 5));
+	// ...unless one before it failed, which is then the command's.
+	test.eqErr(t, command("sh", "-c", "echo partial; echo bad >&2; exit 3").pipe(command("cat")).run().map(o => o.stdout), Failed("sh", 3, "bad\n"));
+	test.eqErr(t, command("gloss-no-such-program").pipe(command("cat")).run().map(o => o.stdout), NotFound("gloss-no-such-program"));
+	test.eqErr(t, command("yes").pipe(command("gloss-no-such-program")).run().map(o => o.stdout), NotFound("gloss-no-such-program"));
+	// Its lines, and a child of it, are the last program's too.
+	test.eqOk(t, command("printf", "b\\na\\n").pipe(command("sort")).lines().collect(), ["a", "b"]);
+	test.eqOk(t, command("yes", "no").pipe(command("tr", "no", "ok")).lines().take(2).collect(), ["ok", "ok"]);
+	val child = test.ok(t, command("echo", "piped").pipe(command("cat")).spawn());
+	test.eqOk(t, child.wait().map(o => o.stdout), "piped\n");
+}
+
+// lines: as they are written, an early stop ends the program, and a
+// failure ends the stream after its lines.
+pub fn testLines(t: *testing.T) {
+	test.eqOk(t, command("true").lines().collect(), []);
+	test.eqOk(t, command("printf", "a\\n\\nb\\r\\nlast").lines().collect(), ["a", "", "b", "last"]);
+	test.eqOk(t, command("cat").input("from\ninput\n").lines().collect(), ["from", "input"]);
+	// Before the program ends: the first line is read while it waits for
+	// a file only made after that line is seen.
+	val dir = t.tempDir();
+	val gate = fs.join(dir, "gate");
+	var seen: List<string>;
+	val script = `echo first; while [ ! -e '${gate}' ]; do sleep 0.01; done; echo second`;
+	test.ok(t, sync.withTimeout(20 * time.Second, () => command("sh", "-c", script).lines().forEach(l => {
+		seen.push(l);
+		_ = fs.write(gate, "");
+	})));
+	test.eq(t, seen, ["first", "second"]);
+	// Its lines, then how it failed.
+	var got: List<string>;
+	val failed = command("sh", "-c", "echo one; echo two; echo why >&2; exit 7").lines().forEach(l => { got.push(l); });
+	test.eq(t, got, ["one", "two"]);
+	test.eqErr(t, failed, Failed("sh", 7, "why\n"));
+	test.eqOk(t, command("sh", "-c", "echo one; exit 7").allowFailure().lines().collect(), ["one"]);
+	test.eqErr(t, command("sh", "-c", "echo one; kill -TERM $$").lines().collect(), Killed("sh", os.Signal.Terminate));
+
+	// Stopped early, the program is ended and its descriptors closed:
+	// done many times, no more are open than before.
+	val low = openFd(t);
+	for _ in 100 {
+		test.eqOk(t, command("yes").lines().first(), Some("y"));
+		test.eqOk(t, command("echo", "x").lines().collect(), ["x"]);
+		test.eqOk(t, run("true").map(o => o.code), 0);
+		test.eqErr(t, run("gloss-no-such-program").map(o => o.code), NotFound("gloss-no-such-program"));
+	}
+	// (The task that closes a program's input may be a moment behind.)
+	val deadline = time.now().add(10 * time.Second);
+	var high = openFd(t);
+	for high > low + 8 && time.now().isBefore(deadline) {
+		_ = time.sleep(5 * time.Millisecond);
+		high = openFd(t);
+	}
+	test.isTrue(t, high <= low + 8, `descriptors left open: the lowest free was ${low}, is ${high}`);
+}
+
+// openFd returns the lowest descriptor not in use.
+fn openFd(t: *testing.T) int {
+	val fd, e = hostsys.open("/dev/null", hostsys.O_RDONLY, 0);
+	test.eq(t, int(e), 0);
+	_ = hostsys.close(fd);
+	return fd;
+}
+
+// A child: signalled, waited for (twice), and after its end.
+pub fn testChild(t: *testing.T) {
+	val quick = test.ok(t, command("sh", "-c", "echo out; echo err >&2; exit 2").spawn());
+	test.isTrue(t, quick.pid() > 1 && quick.pid() != os.pid());
+	val first = quick.wait();
+	test.eqErr(t, first.map(o => o.code), Failed("sh", 2, "err\n"));
+	test.eq(t, quick.wait(), first); // asked again: the same answer, no wait
+	test.ok(t, quick.kill()); // nothing to end: not an error, and no other process's signal
+	test.ok(t, quick.signal(os.Signal.Terminate));
+
+	val slow = test.ok(t, command("sleep", "30").spawn());
+	val start = time.now();
+	test.ok(t, slow.signal(os.Signal.Terminate));
+	test.eqErr(t, slow.wait().map(o => o.code), Killed("sleep", os.Signal.Terminate));
+	val stubborn = test.ok(t, command("sh", "-c", "trap '' TERM; echo ready; sleep 30").spawn());
+	test.ok(t, stubborn.kill());
+	test.eqErr(t, stubborn.wait().map(o => o.code), Killed("sh", os.Signal.Kill));
+	test.isTrue(t, time.since(start) < 10 * time.Second);
+	// A program that handles a signal and exits: its status, not Killed.
+	val polite = test.ok(t, command("sh", "-c", "trap 'echo bye; exit 4' TERM; echo ready; while :; do sleep 0.01; done").allowFailure().spawn());
+	// (No way to read "ready" from a child: signal until it has ended.)
+	val ended = sync.Channel<Result<Output, Error>>(1);
+	sync.spawn(() => { ended.send(polite.wait()); });
+	var result: Option<Result<Output, Error>> = None;
+	for result.isNone() {
+		test.ok(t, polite.signal(os.Signal.Terminate));
+		result = sync.select(ended.onReceive(r => r), sync.after(20 * time.Millisecond).onReceive(_ => Option<Result<Output, Error>>.None));
+		if time.since(start) > 20 * time.Second {
+			t.fatal("the child didn't end");
+		}
+	}
+	match result.expect("ended") {
+		Ok(o) => test.eq(t, (o.code, o.stdout.endsWith("bye\n")), (4, true)),
+		// The signal may arrive before the shell has set its trap.
+		Err(e) => test.eq(t, e, Killed("sh", os.Signal.Terminate)),
+	}
+	// Many at once, each its own output.
+	val children = make(List<Child>, 0);
+	for i in 20 {
+		children.push(test.ok(t, command("sh", "-c", `echo ${i}`).spawn()));
+	}
+	for i, c in children {
+		test.eqOk(t, c.wait().map(o => o.stdout), `${i}` + "\n");
+	}
+}
+
+// Cancelling the context, by a deadline or a scope's failure, kills
+// what is running, however it was started.
+pub fn testCancelKills(t: *testing.T) {
+	val start = time.now();
+	test.eqErr(t, sync.withTimeout(50 * time.Millisecond, () => run("sleep", "30").map(o => o.code)), Killed("sleep", os.Signal.Kill));
+	test.eqErr(t, sync.withTimeout(50 * time.Millisecond, () => command("sleep", "30").lines().collect()), Killed("sleep", os.Signal.Kill));
+	test.eqErr(t, sync.withTimeout(50 * time.Millisecond, () => command("sleep", "30").pipe(command("cat")).run().map(o => o.code)), Killed("sleep", os.Signal.Kill));
+	// One that ignores every signal it can, with its output still open.
+	test.eqErr(t, sync.withTimeout(50 * time.Millisecond, () => run("sh", "-c", "trap '' TERM INT HUP; while :; do sleep 0.01; done").map(o => o.code)), Killed("sh", os.Signal.Kill));
+	// A deadline that never comes changes nothing.
+	test.eqOk(t, sync.withTimeout(time.Minute, () => run("echo", "in time").map(o => o.stdout)), "in time\n");
+
+	// A scope whose task fails: its other task's program is killed.
+	val r = sync.scope<int, string>(s => {
+		val a = s.spawn(() => run("sleep", "30").map(o => o.code).mapErr(e => e.error()));
+		val b = s.spawn(() => {
+			_ = time.sleep(20 * time.Millisecond);
+			return Err<int, string>("failed first");
+		});
+		val failed = b.wait()?; // the scope's function fails while a runs
+		return Ok(failed + a.wait()?);
+	});
+	test.eqErr(t, r, "failed first");
+	test.isTrue(t, time.since(start) < 20 * time.Second, "nothing waited for a sleep to end");
+}
