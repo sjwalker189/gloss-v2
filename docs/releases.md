@@ -207,6 +207,12 @@ scripts.
   bytes and objects, stacks, resident size) than a quarter of the way
   through. `-k` goes on after a failure and lists them all.
 
+Either may be run in the background or under `nohup`: a program
+started that way ignores Interrupt or Hangup, the programs the signal
+tests start inherit that, and the tests ask what they were started
+with and hold the runtime to it (the signal leaves the program
+running).
+
 A failure says how to run that test again with its settings. One that
 does not come back when run again is still a failure: a test that
 fails once in a hundred runs is a program that fails once in a hundred.
