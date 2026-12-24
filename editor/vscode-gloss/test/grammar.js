@@ -31,7 +31,7 @@ fn evens() Iterator<int> {
 	yield 2;
 }
 
-fn zeros<const N int>() Array<int, N> {
+fn zeros<N const int>() Array<int, N> {
 	var a: Array<int, N>;
 	return a;
 }
