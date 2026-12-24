@@ -36,6 +36,14 @@
 #	NOTPANIC_TIMEOUT=s   seconds a target may take before it is stopped
 #	                     as hung (600 times the scale)
 #
+# The fixed seed is what a push is held to: it says the compiler has not
+# got worse. Another seed is a search, and still finds programs: of the
+# seeds 1 to 32, a dozen each found one the checker accepted and the
+# compiler could not build, when this was written (each fixed, and
+# saved in testdata; a saved input also changes what the seeds after it
+# write). A run with a seed of the day belongs in a job that reports
+# and does not block.
+#
 # A failing input is made smaller by the test, written to
 # compiler/lib/lsp/testdata/fuzz/<target>/ and copied to NOTPANIC_KEEP,
 # with the test's whole output (<target>.log); the output says how to
