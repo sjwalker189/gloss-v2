@@ -1,0 +1,133 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package check;
+
+import compiler.cst;
+import compiler.types;
+
+// Each instance of a generic type or function is compiled apart, so a
+// generic that needs an instance of itself for a larger type
+//
+//	struct Nest<T> { v: T, rest: ?*Nest<List<T>> }
+//	fn f<T>(n: int, x: T) { if n > 0 { f(n - 1, [x]); } }
+//
+// needs one for a larger type still, and the compiler would never be
+// done. The types given to the package's own type parameters make a
+// graph: an edge from P to Q where Q is given P, or a type made of P.
+// A cycle with an edge of the second kind in it has no end, and is an
+// error.
+
+// An InstanceEdge is a type given to the type parameter to, made of the
+// type parameter from.
+struct InstanceEdge {
+	from: *types.TypeParam,
+	to: *types.TypeParam,
+	grows: bool, // the type is made of from, and isn't from itself
+	arg: types.Type,
+	file: *File,
+	at: u32,
+}
+
+impl Checker {
+	// gives records the types args, given at n to the type parameters
+	// tparams.
+	fn gives(&self, n: cst.Node, tparams: List<*types.TypeParam>, args: List<types.Type>) {
+		if !self.recording {
+			return;
+		}
+		for i, a in args {
+			if i >= len(tparams) || !types.hasTypeParams(a) {
+				continue;
+			}
+			val to = tparams[i];
+			if to.constOf.isSome() || !to.obj.pkg.map(p => p == self.pkg).unwrap(false) {
+				continue; // (another package's generic needs none of this one's)
+			}
+			val file = match self.file {
+				Some(f) => f,
+				None => return,
+			};
+			val whole = types.unalias(a);
+			for from in typeParamsOf(a, []) {
+				// (A method with type parameters of its own is compiled only
+				// for the calls of it: having the type doesn't need it.)
+				if self.calledFor.contains(from) {
+					continue;
+				}
+				val tp, isParam = whole.(*types.TypeParam);
+				self.instanceEdges.push(InstanceEdge(from: from, to: to, grows: !(isParam && tp == from), arg: a, file: file, at: n.start()));
+			}
+		}
+	}
+
+	// givesType is gives for t, an instance of a generic type.
+	fn givesType(&self, n: cst.Node, t: types.Type) {
+		if val nt, ok = t.(*types.Named); ok && len(nt.targs) > 0 {
+			if val Some(o) = nt.origin {
+				self.gives(n, o.tparams, nt.targs);
+			}
+		}
+	}
+
+	// endlessInstances reports the instances that need ever larger ones.
+	fn endlessInstances(&self) {
+		if !self.instanceEdges.any(e => e.grows) {
+			return;
+		}
+		var next: Map<*types.TypeParam, List<*types.TypeParam>> = {};
+		for e in self.instanceEdges {
+			next[e.from] = append(next.get(e.from) ?? [], e.to);
+		}
+		var said: List<(*File, u32)>;
+		for e in self.instanceEdges {
+			if !e.grows || said.any(s => s.0 == e.file && s.1 == e.at) {
+				continue;
+			}
+			var seen: Map<*types.TypeParam, bool> = {};
+			if leadsTo(e.to, e.from, next, &seen) {
+				said.push((e.file, e.at));
+				self.errorAt(e.file, e.at, `instances without end: ${e.to.obj.name} is ${e.arg.string()} here, which needs one for a larger type in turn, and so on`);
+			}
+		}
+	}
+}
+
+// leadsTo reports whether to is reached from from.
+fn leadsTo(from: *types.TypeParam, to: *types.TypeParam, next: Map<*types.TypeParam, List<*types.TypeParam>>, seen: *Map<*types.TypeParam, bool>) bool {
+	if from == to {
+		return true;
+	}
+	if seen.get(from) ?? false {
+		return false;
+	}
+	(*seen)[from] = true;
+	return (next.get(from) ?? []).any(n => leadsTo(n, to, next, seen));
+}
+
+// typeParamsOf returns the type parameters t is made of, after out.
+fn typeParamsOf(t: types.Type, out: List<*types.TypeParam>) List<*types.TypeParam> {
+	match typeof(t) {
+		*types.TypeParam => return if out.contains(t) { out } else { append(out, t) },
+		*types.Pointer => return typeParamsOf(t.elem, out),
+		*types.Slice => return typeParamsOf(t.elem, out),
+		*types.Array => return typeParamsOf(t.elem, out),
+		*types.Chan => return typeParamsOf(t.elem, out),
+		*types.MapType => return typeParamsOf(t.elem, typeParamsOf(t.key, out)),
+		*types.Alias => return typeParamsOf(types.unalias(t), out),
+		*types.Tuple => return typeParamsIn(t.elems, out),
+		*types.Union => return typeParamsIn(t.members, out),
+		*types.Named => return typeParamsIn(t.targs, out),
+		*types.Signature => return typeParamsIn(t.results.map(r => r.typ).collect(), typeParamsIn(t.params.map(p => p.typ).collect(), out)),
+		_ => return out,
+	}
+}
+
+fn typeParamsIn(ts: List<types.Type>, out: List<*types.TypeParam>) List<*types.TypeParam> {
+	var all = out;
+	for t in ts {
+		all = typeParamsOf(t, all);
+	}
+	return all;
+}
