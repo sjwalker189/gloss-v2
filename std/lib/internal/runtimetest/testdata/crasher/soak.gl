@@ -1,0 +1,250 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+import std.fmt;
+import std.iter;
+import std.net;
+import std.os;
+import std.process;
+import std.runtime;
+import std.sync;
+import std.time;
+
+// The soak: rounds of what a program that serves does (tasks started
+// and ended, stacks grown, channels, timers kept and cancelled,
+// connections made and closed, values built and dropped), each round
+// keeping nothing. After each the program must be back where it was:
+// the same tasks, and no more memory. It writes a line for a round
+// now and then,
+//
+//	round tasks heapBytes heapObjects stackBytes fromSystem residentKB
+//
+// and the test (../../soak_test.gl) holds the last to the first.
+
+enum Tree {
+	Tip,
+	Node(left: Tree, value: string, right: Tree),
+}
+
+fn tree(depth: int, i: int) Tree {
+	if depth == 0 {
+		return Tree.Tip;
+	}
+	return Tree.Node(left: tree(depth - 1, i), value: fmt.sprint("node-", depth, "-", i), right: tree(depth - 1, i + 1));
+}
+
+fn size(t: Tree) int {
+	return match t {
+		Tip => 0,
+		Node(l, _, r) => size(l) + 1 + size(r),
+	};
+}
+
+fn numbers(from: int) Iterator<string> {
+	for i in 1_000_000 {
+		yield fmt.sprint(from + i);
+	}
+}
+
+// grow uses n frames of stack, each with something in it, and returns 1.
+fn grow(n: int) int {
+	var here = [n, n + 1, n + 2, n + 3];
+	if n == 0 {
+		return here[1];
+	}
+	return grow(n - 1) + here[3] - here[2] - 1;
+}
+
+// serve gives each connection back what it sends.
+fn serve(l: net.Listener) {
+	for {
+		val conn = match l.accept() {
+			Ok(c) => c,
+			Err(_) => return,
+		};
+		sync.spawn(() => {
+			defer conn.close();
+			var buf = make(List<u8>, 1024);
+			for {
+				match conn.read(buf) {
+					Ok(Some(n)) => {
+						if conn.write(buf[:n]).isErr() {
+							return;
+						}
+					}
+					_ => return,
+				}
+			}
+		});
+	}
+}
+
+// ping sends a message over conn and reads it back.
+fn ping(conn: net.Conn, message: string) {
+	val data = Bytes(message);
+	check(conn.write(data).isOk(), "write to the echo server");
+	var buf = make(List<u8>, 1024);
+	var got = 0;
+	for got < len(data) {
+		match conn.read(buf) {
+			Ok(Some(n)) => got += n,
+			_ => check(false, "read from the echo server"),
+		}
+	}
+}
+
+fn check(ok: bool, what: string) {
+	if !ok {
+		os.fail("soak: failed: " + what);
+	}
+}
+
+// soakRound does everything once, and keeps nothing.
+fn soakRound(round: int, port: int, kept: List<net.Conn>, fresh: bool) {
+	// Tasks that come and go, some with deep stacks.
+	val sums = sync.Channel<int>(64);
+	for i in 500 {
+		sync.spawn(() => {
+			sums.send(grow(i % 7 * 100));
+		});
+	}
+	var sum = 0;
+	for _ in 500 {
+		sum += sums.receive().unwrap(0);
+	}
+	check(sum == 500 * 1, "500 tasks each answer 1");
+
+	// Many senders to many receivers.
+	val work = sync.Channel<string>();
+	val counted = sync.Channel<int>(8);
+	for w in 8 {
+		sync.spawn(() => {
+			var n = 0;
+			for s in work {
+				n += len(s);
+			}
+			counted.send(n);
+		});
+	}
+	val senders = rangeOf(0, 8).map(_ => sync.spawn(() => {
+		for i in 500 {
+			work.send("0123456789");
+		}
+		return 1;
+	})).collect();
+	var sent = 0;
+	for task in senders {
+		sent += task.wait();
+	}
+	work.close();
+	var total = 0;
+	for _ in 8 {
+		total += counted.receive().unwrap(0);
+	}
+	check(sent == 8 && total == 8 * 500 * 10, "every message is received once");
+
+	// Timers that fire, and long ones that are cancelled.
+	val short = rangeOf(0, 200).map(i => sync.spawn(() => time.sleep(time.Duration(i % 5) * 100 * time.Microsecond).isOk())).collect();
+	val slept = len(short.filter(t => t.wait()).collect());
+	check(slept == 200, "200 short sleeps finish");
+	val cut = sync.withCancel(cancel => {
+		val tasks = rangeOf(0, 100).map(_ => sync.spawn(() => time.sleep(time.Hour).isErr())).collect();
+		cancel();
+		return len(tasks.filter(t => t.wait()).collect());
+	});
+	check(cut == 100, "100 long sleeps are cancelled");
+	check(sync.withTimeout(time.Millisecond, () => time.sleep(time.Hour)).isErr(), "a deadline ends a sleep");
+
+	// The connections that stay, and (while fresh) some that come and go.
+	for i, conn in kept {
+		ping(conn, fmt.sprint("round ", round, " connection ", i));
+	}
+	if fresh {
+		for i in 4 {
+			match net.connect("127.0.0.1", port) {
+				Ok(conn) => {
+					ping(conn, "a connection for one message");
+					conn.close();
+				}
+				Err(e) => check(false, "connect: " + e.error()),
+			}
+		}
+	}
+
+	// Values of Gloss's own shapes, made and dropped.
+	var trees: List<Tree> = [];
+	var byName: Map<string, Tree> = {};
+	for i in 20 {
+		val t = tree(6, i);
+		trees.push(t);
+		byName[fmt.sprint("tree-", i)] = t;
+	}
+	check(size(trees[19]) == 63 && len(byName) == 20, "trees");
+	val evens = numbers(round).filter(s => len(s) % 2 == 0).take(100).collect();
+	check(len(evens) == 100, "a generator dropped before its end");
+	val next, stop = iter.pull(numbers(round));
+	check(next() == Some(fmt.sprint(round)), "a generator pulled once");
+	stop();
+	var fns: List<fn() int> = [];
+	for i in 1000 {
+		val held = [i, round];
+		fns.push(() => held[0] + held[1]);
+	}
+	check(fns[999]() == 999 + round, "closures");
+}
+
+fn resident() int {
+	return match process.run("ps", "-o", "rss=", "-p", fmt.sprint(os.pid())) {
+		Ok(out) => int.parse(out.stdout.trim()).unwrap(-1),
+		Err(_) => -1,
+	};
+}
+
+// soak runs the rounds its argument asks for, and reports some twenty of
+// them.
+fn soak(args: List<string>) {
+	val rounds = if len(args) > 1 { int.parse(args[1]).unwrap(20) } else { 20 };
+	val l = match net.listen(0, "127.0.0.1") {
+		Ok(l) => l,
+		Err(e) => os.fail("soak: listen: " + e.error()),
+	};
+	val port = l.address().port;
+	sync.spawn(() => { serve(l); });
+	var kept: List<net.Conn> = [];
+	for _ in 8 {
+		match net.connect("127.0.0.1", port) {
+			Ok(c) => kept.push(c),
+			Err(e) => os.fail("soak: connect: " + e.error()),
+		}
+	}
+	// A round before the count: what is made once (the poller, the
+	// first timers, the pool of ended tasks) is made.
+	soakRound(0, port, kept, true);
+	_ = time.sleep(10 * time.Millisecond);
+	val tasks = runtime.NumTasks();
+	val every = max(1, rounds / 20);
+	for round in rangeOf(1, rounds + 1) {
+		// New connections for the first thousand rounds only: a closed
+		// one keeps its port a while, and a system has so many.
+		soakRound(round, port, kept, round <= 1000);
+		if round % every != 0 && round != rounds {
+			continue;
+		}
+		// The round's tasks have been waited for, but a task that has
+		// answered is a moment from gone. (Seconds are for a machine
+		// with much else to do; a task that is still there after them
+		// is reported, and is the test's to fail.)
+		val limit = time.now().add(5 * time.Second);
+		for runtime.NumTasks() > tasks && time.now().isBefore(limit) {
+			_ = time.sleep(100 * time.Microsecond);
+		}
+		runtime.GC();
+		runtime.GC();
+		var m: runtime.MemStats;
+		runtime.ReadMemStats(&m);
+		fmt.println(round, runtime.NumTasks() - tasks, m.HeapAlloc, m.HeapObjects, m.StackInuse, m.Sys, resident());
+	}
+}
