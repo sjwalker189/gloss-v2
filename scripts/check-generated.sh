@@ -16,6 +16,10 @@
 #     files (another version writes another parser for the same
 #     grammar): without it, as on CI's machines, that one is SKIPPED
 #     and the script says so; the others are still checked.
+#         docs/reference/site    cd docs/reference && gloss run ./gen
+#     The reference's pages are the doc comments of gloss/std: a
+#     comment changed without the site written again is found here, and
+#     so is a [name] in a comment that names nothing (gen -check).
 #   - no other tracked .gl, .s or .h file says "Code generated ... DO
 #     NOT EDIT.": a file with that header and no generator here can
 #     only be edited by hand, so the header would be false. (The files
@@ -82,6 +86,29 @@ else
 	echo "check-generated.sh: editor/zed-gloss/queries.sh failed:" >&2
 	sed 's/^/  /' "$work/err" >&2
 	status=1
+fi
+
+# The standard library's reference, from its doc comments: every page,
+# and no page the generator no longer writes.
+incopy docs/reference docs/byexample/site/site.css
+rm -rf "$work/copy/docs/reference/site"
+if ! (cd docs/reference && gloss run ./gen -check) >"$work/out" 2>&1; then
+	echo "check-generated.sh: docs/reference: doc comments of gloss/std have [links] that name nothing (cd docs/reference && gloss run ./gen -check):" >&2
+	grep '^unresolved' "$work/out" | sed 's/^/  /' >&2 || sed 's/^/  /' "$work/out" >&2
+	status=1
+elif ! (cd "$work/copy/docs/reference" && gloss run ./gen) >"$work/err" 2>&1; then
+	echo "check-generated.sh: docs/reference/site: its generator failed (cd docs/reference && gloss run ./gen):" >&2
+	sed 's/^/  /' "$work/err" >&2
+	status=1
+elif [ "$(find "$work/copy/docs/reference/site" -name '*.html' | wc -l)" -lt 10 ]; then
+	echo "check-generated.sh: docs/reference/site: its generator wrote next to no pages: it has read the wrong tree" >&2
+	status=1
+elif ! diff -r docs/reference/site "$work/copy/docs/reference/site" >"$work/out" 2>&1; then
+	echo "check-generated.sh: docs/reference/site is not what its generator writes (cd docs/reference && gloss run ./gen):" >&2
+	head -n 20 "$work/out" | sed 's/^/  /' >&2
+	status=1
+else
+	echo "check-generated.sh: ok: docs/reference/site ($(find docs/reference/site -name '*.html' | wc -l | tr -d ' ') pages)"
 fi
 
 # The tree-sitter parser, from grammar.js, when the CLI that wrote it is

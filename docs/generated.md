@@ -14,6 +14,7 @@ check runs it too and fails when the file differs.
 | --- | --- | --- |
 | `ui/lib/html/tags.gl` | `ui/lib/html/gen` | `cd ui/lib/html && gloss run ./gen >tags.gl` |
 | `editor/zed-gloss/languages/gloss/highlights.scm` | `editor/zed-gloss/queries.sh`, from the grammar's `queries/highlights.scm` | `editor/zed-gloss/queries.sh` |
+| `docs/reference/site/` (the pages are not marked: they are HTML) | `docs/reference/gen`, from the doc comments of `std/lib` | `cd docs/reference && gloss run ./gen` |
 | `editor/tree-sitter-gloss/src/parser.c`, `grammar.json`, `node-types.json` | the tree-sitter CLI (0.26.8; not in the tree), from `grammar.js` | `cd editor/tree-sitter-gloss && tree-sitter generate` |
 
 The check regenerates the parser only where the tree-sitter CLI of
