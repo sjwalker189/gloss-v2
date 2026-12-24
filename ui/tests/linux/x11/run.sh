@@ -1,4 +1,8 @@
 #!/bin/sh
+# Copyright 2026 The Gloss Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style
+# license that can be found in the LICENSE file.
+
 # Inside the container: the test app on Xvfb (no window manager: its
 # window at the top left), typed into and clicked by xdotool, its
 # clipboard read and written by xclip.

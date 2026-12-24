@@ -1,4 +1,8 @@
 #!/bin/sh
+# Copyright 2026 The Gloss Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style
+# license that can be found in the LICENSE file.
+
 # Inside the container, in a D-Bus session: the dialogs app's file
 # choosers answered by the stand-in portal, its alert by keys (Tab to
 # the first button, Enter).

@@ -1,4 +1,8 @@
 #!/bin/sh
+# Copyright 2026 The Gloss Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style
+# license that can be found in the LICENSE file.
+
 # Inside the container: an input method (linux/ime) composes and commits
 # text into the test app's field, while a virtual keyboard holds the
 # focus there.

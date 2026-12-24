@@ -1,4 +1,8 @@
 #!/bin/sh
+# Copyright 2026 The Gloss Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style
+# license that can be found in the LICENSE file.
+
 # Writes languages/gloss/highlights.scm from the tree-sitter grammar's
 # queries, which are written for Neovim: Zed has its own names for some
 # captures and doesn't know Neovim's predicates. Run it after

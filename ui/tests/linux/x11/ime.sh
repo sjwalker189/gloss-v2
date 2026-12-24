@@ -1,4 +1,8 @@
 #!/bin/sh
+# Copyright 2026 The Gloss Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style
+# license that can be found in the LICENSE file.
+
 # Inside the container, in a D-Bus session: the test app on Xvfb, typed
 # into through the stand-in IBus (linux/ibus), which composes "nihao"
 # and commits 你好 on space.

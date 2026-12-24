@@ -1,4 +1,8 @@
 #!/bin/sh
+# Copyright 2026 The Gloss Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style
+# license that can be found in the LICENSE file.
+
 # Compiles ui/lib/gui/shaders/gloss.glsl to the SPIR-V the Vulkan
 # renderer embeds (shaders/*.spv), with glslang in a container.
 set -e

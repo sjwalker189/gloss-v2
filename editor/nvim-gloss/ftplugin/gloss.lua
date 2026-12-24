@@ -1,3 +1,7 @@
+-- Copyright 2026 The Gloss Authors. All rights reserved.
+-- Use of this source code is governed by a BSD-style
+-- license that can be found in the LICENSE file.
+
 -- Per-buffer settings for Gloss. `gloss fmt` indents with tabs.
 vim.bo.commentstring = '// %s'
 vim.bo.comments = 's1:/*,mb:*,ex:*/,://'

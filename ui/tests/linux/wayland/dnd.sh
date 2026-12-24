@@ -1,4 +1,8 @@
 #!/bin/sh
+# Copyright 2026 The Gloss Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style
+# license that can be found in the LICENSE file.
+
 # Inside the container: drags between the test app (left half) and the
 # dnd helper (right half), by a virtual pointer: text and a file into the
 # app, then the app's chip out to the helper.

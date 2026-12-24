@@ -1,3 +1,7 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
 // Checks the TextMate grammar: tokenizes a program and holds some of its
 // tokens to their scopes. Run with `npm run check`.
 const fs = require('fs');

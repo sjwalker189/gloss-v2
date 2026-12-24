@@ -1,3 +1,7 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
 // The external scanner of tree-sitter-gloss: the keywords val and unsafe,
 // |> at the start of a line, and the line breaks before lines that
 // continue an expression. unsafe is a keyword only before {.

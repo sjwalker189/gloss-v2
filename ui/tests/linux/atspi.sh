@@ -1,4 +1,8 @@
 #!/bin/sh
+# Copyright 2026 The Gloss Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style
+# license that can be found in the LICENSE file.
+
 # Reads a Gloss interface through AT-SPI2 as a screen reader does (pyatspi
 # in a container, the app on a headless sway, then on Xvfb, in a D-Bus
 # session): its

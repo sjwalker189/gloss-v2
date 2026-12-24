@@ -1,4 +1,8 @@
 #!/bin/sh
+# Copyright 2026 The Gloss Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style
+# license that can be found in the LICENSE file.
+
 # Inside the container: cursors from the Xcursor theme (GLOSS_GUI_XCURSOR,
 # as on compositors without cursor-shape-v1): the pointer over the text
 # field, captured with the cursor.

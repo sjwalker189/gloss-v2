@@ -1,4 +1,8 @@
 #!/bin/sh
+# Copyright 2026 The Gloss Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style
+# license that can be found in the LICENSE file.
+
 # Inside the container: the clipboard both ways, and the primary
 # selection, between the test app and wl-clipboard.
 GLOSS_GUI_SOFT=1 /t/wlinput > /t/wlinput.log 2>&1 &

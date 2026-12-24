@@ -1,4 +1,8 @@
 #!/bin/sh
+# Copyright 2026 The Gloss Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style
+# license that can be found in the LICENSE file.
+
 # Inside the container: the test app drawing its own decorations
 # (GLOSS_GUI_CSD), floating: its right edge dragged to widen it, its
 # title bar dragged to move it, then closed by its close button (run

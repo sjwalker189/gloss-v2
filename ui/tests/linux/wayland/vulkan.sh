@@ -1,4 +1,8 @@
 #!/bin/sh
+# Copyright 2026 The Gloss Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style
+# license that can be found in the LICENSE file.
+
 # Inside the container: the test app drawn by Vulkan (lavapipe), its
 # frames read back into wl_shm buffers: waits for its first frame.
 GLOSS_GUI_DEBUG=1 /t/wlinput > /t/wlvk.log 2>&1 &

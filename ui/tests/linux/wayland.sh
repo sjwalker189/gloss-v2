@@ -1,4 +1,8 @@
 #!/bin/sh
+# Copyright 2026 The Gloss Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style
+# license that can be found in the LICENSE file.
+
 # Runs a Gloss interface on a headless Wayland compositor (sway, in a
 # container) and checks typing and clicking reach it; the screenshot is
 # left in $HOME/.cache/gloss-wayland/wayland-input.png.

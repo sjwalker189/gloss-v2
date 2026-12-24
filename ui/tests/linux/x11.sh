@@ -1,4 +1,8 @@
 #!/bin/sh
+# Copyright 2026 The Gloss Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style
+# license that can be found in the LICENSE file.
+
 # Runs a Gloss interface on an X server (Xvfb, in a container, no window
 # manager) and checks typing, clicking, the clipboard, the primary
 # selection, drag and drop (XDND, between two of them) and an input

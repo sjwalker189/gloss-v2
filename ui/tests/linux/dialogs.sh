@@ -1,4 +1,8 @@
 #!/bin/sh
+# Copyright 2026 The Gloss Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style
+# license that can be found in the LICENSE file.
+
 # Checks Linux's dialogs: file choosers through the desktop portal (a
 # stand-in, linux/portal) and an alert drawn by Gloss, answered by keys;
 # on sway and on Xvfb, in a container with a D-Bus session.

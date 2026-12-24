@@ -1,4 +1,8 @@
 #!/bin/sh
+# Copyright 2026 The Gloss Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style
+# license that can be found in the LICENSE file.
+
 # Inside the container: runs the input test app, types into its field by
 # a virtual keyboard, clicks its button twice by a virtual pointer, and
 # screenshots it.

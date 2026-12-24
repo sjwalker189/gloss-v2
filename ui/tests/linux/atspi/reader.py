@@ -1,3 +1,7 @@
+# Copyright 2026 The Gloss Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style
+# license that can be found in the LICENSE file.
+
 # Reads the test app's accessibility tree through AT-SPI, as a screen
 # reader does, then presses its button by its action.
 import time

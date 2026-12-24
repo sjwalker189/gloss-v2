@@ -1,4 +1,8 @@
 #!/bin/sh
+# Copyright 2026 The Gloss Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style
+# license that can be found in the LICENSE file.
+
 # Inside the container (Xvfb, no window manager): two test apps side by
 # side. A's chip dragged into B's drop zone (XDND, source and target);
 # A's selection read as the primary selection; the primary selection
