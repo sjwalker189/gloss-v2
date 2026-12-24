@@ -145,6 +145,7 @@ gloss test gloss/... cmd/glossc/...               # unit tests (~10s)
 scripts/selfhost.bash                          # the toolchain rebuilds itself identically (~75s)
 scripts/check-api.sh                           # the pub API is the one recorded in api/ (~1s)
 scripts/check-docs.sh                          # the documents name what the tree has (~2s)
+scripts/check-fuzz.sh                          # fuzzes every fuzz target of the standard library (~90s; FUZZTIME=10m for longer)
 ```
 
 A change that adds a `pub` name to the standard library or the prelude
