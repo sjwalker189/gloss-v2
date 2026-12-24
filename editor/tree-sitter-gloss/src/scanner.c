@@ -2,9 +2,9 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-// The external scanner of tree-sitter-gloss: the keywords val and unsafe,
-// |> at the start of a line, and the line breaks before lines that
-// continue an expression. unsafe is a keyword only before {.
+// The external scanner of tree-sitter-gloss: the keywords val, unsafe and
+// loop, |> at the start of a line, and the line breaks before lines that
+// continue an expression. unsafe and loop are keywords only before {.
 //
 // val is contextual in Gloss, as in the compiler's parser: it declares
 // only when a name follows it (val x = v, val Some(x) = v), or a space and
@@ -15,7 +15,7 @@
 
 #include <stdbool.h>
 
-enum TokenType { VAL, PIPE_NEWLINE, UNSAFE, LINE_CONTINUE };
+enum TokenType { VAL, PIPE_NEWLINE, UNSAFE, LINE_CONTINUE, LOOP };
 
 void *tree_sitter_gloss_external_scanner_create(void) { return NULL; }
 void tree_sitter_gloss_external_scanner_destroy(void *payload) {}
@@ -127,20 +127,23 @@ static bool scan_line_continue(TSLexer *lexer, const bool *valid_symbols) {
 bool tree_sitter_gloss_external_scanner_scan(void *payload, TSLexer *lexer, const bool *valid_symbols) {
   // (All valid: error recovery.)
   bool recovering = valid_symbols[VAL] && valid_symbols[UNSAFE] && valid_symbols[PIPE_NEWLINE] && valid_symbols[LINE_CONTINUE];
-  if (valid_symbols[LINE_CONTINUE] && !valid_symbols[VAL] && !valid_symbols[UNSAFE] && !recovering) {
+  // (Where an expression may start, a line break is white space as it
+  // is: loop, a keyword only there and before {, is looked for instead.)
+  if (valid_symbols[LINE_CONTINUE] && !valid_symbols[VAL] && !valid_symbols[UNSAFE] && !valid_symbols[LOOP] && !recovering) {
     return scan_line_continue(lexer, valid_symbols);
   }
   if (valid_symbols[PIPE_NEWLINE] && !valid_symbols[VAL] && scan_pipe_newline(lexer)) {
     return true;
   }
-  if (!valid_symbols[VAL] && !valid_symbols[UNSAFE]) {
+  if (!valid_symbols[VAL] && !valid_symbols[UNSAFE] && !valid_symbols[LOOP]) {
     return false;
   }
   while (lexer->lookahead == ' ' || lexer->lookahead == '\t' || lexer->lookahead == '\r' || lexer->lookahead == '\n') {
     lexer->advance(lexer, true);
   }
-  if (valid_symbols[UNSAFE] && lexer->lookahead == 'u') {
-    const char *uk = "unsafe";
+  if ((valid_symbols[UNSAFE] && lexer->lookahead == 'u') || (valid_symbols[LOOP] && lexer->lookahead == 'l')) {
+    const bool loop = lexer->lookahead == 'l';
+    const char *uk = loop ? "loop" : "unsafe";
     for (int i = 0; uk[i]; i++) {
       if (lexer->lookahead != uk[i]) {
         return false;
@@ -157,7 +160,7 @@ bool tree_sitter_gloss_external_scanner_scan(void *payload, TSLexer *lexer, cons
     if (lexer->lookahead != '{') {
       return false;
     }
-    lexer->result_symbol = UNSAFE;
+    lexer->result_symbol = loop ? LOOP : UNSAFE;
     return true;
   }
   if (!valid_symbols[VAL]) {

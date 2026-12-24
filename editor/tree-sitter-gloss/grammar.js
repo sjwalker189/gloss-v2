@@ -27,13 +27,21 @@ const PREC = {
 module.exports = grammar(Go, {
   name: "gloss",
 
-  // val is a keyword only where a name follows it (src/scanner.c).
-  externals: ($) => [$._val, $._pipe_newline, $._unsafe, $._line_continue],
+  // val is a keyword only where a name follows it, and unsafe and loop
+  // only before { (src/scanner.c).
+  externals: ($) => [$._val, $._pipe_newline, $._unsafe, $._line_continue, $._loop],
 
   // A line break before a line that continues an expression (it starts
   // with . && || or ??) doesn't end the statement: a method chain can
   // lead its lines (src/scanner.c).
-  extras: ($, original) => original.concat([$._line_continue]),
+  //
+  // An attribute, @name or @name(args), goes before a declaration, a
+  // method, a field or a variant. It is read as one token wherever it
+  // stands, as a comment is: the compiler's parser says where it may.
+  //
+  // A linker directive of the tree's own lowest packages, #cgo_import_dynamic
+  // and its like, is a line of its own, read the same way.
+  extras: ($, original) => original.concat([$._line_continue, $.attribute, $.linker_directive]),
 
   reserved: {
     // Go's keywords, with `fn` for `func`.
@@ -142,6 +150,7 @@ module.exports = grammar(Go, {
       [$._expression, $.match_arm],
       [$.for_statement, $._expression],
       [$.defer_statement, $._expression],
+      [$._expression, $.rest_pattern],
     ]),
 
   rules: {
@@ -153,6 +162,18 @@ module.exports = grammar(Go, {
         repeat(seq(choice($._top_level_declaration, $._declaration), terminator)),
         optional(choice($._top_level_declaration, $._declaration)),
       ),
+
+    // @noinline, @deprecated("use f"), @default: see extras.
+    // (An argument may be a string with parentheses in it:
+    // @linkname("reflect.(*rtype).Align").)
+    attribute: (_) =>
+      token(seq("@", /[A-Za-z_][A-Za-z0-9_]*/, optional(seq("(", /([^()"\n]|"([^"\\\n]|\\.)*")*/, ")")))),
+
+    // #cgo_import_dynamic libc_open open "/usr/lib/libSystem.B.dylib"
+    linker_directive: (_) => token(seq("#cgo_", /[^\n]*/)),
+
+    // #embed("file"): the file's text or bytes, a constant.
+    embed_expression: ($) => seq("#embed", field("arguments", $.argument_list)),
 
     // unsafe { ... }: unsafe is a keyword only before { (src/scanner.c).
     unsafe_block: ($) => seq(alias($._unsafe, "unsafe"), $.block),
@@ -370,9 +391,11 @@ module.exports = grammar(Go, {
     // for calls) and send and recv (channel directions)
     var_spec: ($) =>
       choice(
-        // val x: int = 1, var buf: List<byte>
+        // val x: int = 1, var buf: List<byte>, var a, b: int = 1, 2
         seq(
-          field("name", choice($.identifier, alias(choice("new", "make", "send", "recv"), $.identifier))),
+          commaSep1(
+            field("name", choice($.identifier, alias(choice("new", "make", "send", "recv"), $.identifier))),
+          ),
           ":",
           field("type", $._type),
           optional(seq("=", field("value", $.expression_list))),
@@ -531,6 +554,7 @@ module.exports = grammar(Go, {
         // select(ch.onReceive(f), ...): sync's select, imported by name
         prec(1, alias("select", $.identifier)),
         $.arrow_function,
+        $.embed_expression,
         $.object_literal,
         $.tuple_expression,
         $.tuple_index_expression,
@@ -557,8 +581,9 @@ module.exports = grammar(Go, {
         alias($.loop_statement, $.loop_expression),
       ),
 
-    // loop { ... break value; }
-    loop_statement: ($) => seq("loop", field("body", $.block)),
+    // loop { ... break value; }: loop is a keyword only before {
+    // (src/scanner.c), and a name elsewhere.
+    loop_statement: ($) => seq(alias($._loop, "loop"), field("body", $.block)),
 
     // break, break label, break value (a loop's value)
     break_statement: ($) =>
@@ -664,6 +689,7 @@ module.exports = grammar(Go, {
             $.return_statement,
             $.break_statement,
             $.continue_statement,
+            $.for_statement,
           ),
         ),
         optional(choice(",", /\n/, ";")),
@@ -856,7 +882,7 @@ module.exports = grammar(Go, {
         -1,
         seq(
           "[",
-          optional(seq(commaSep1(choice($._expression, $.rest_pattern)), optional(","))),
+          optional(seq(commaSep1(choice($._expression, $.rest_pattern, $.spread_element)), optional(","))),
           "]",
         ),
       ),
