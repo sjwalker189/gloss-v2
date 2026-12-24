@@ -312,66 +312,90 @@ fn exchange(c: PooledConn, method: string, u: url.Url, h: Headers, body: Bytes) 
 		c.t.close();
 		return Err(ioError(e));
 	}
+	match readResponse(c.br, method) {
+		Ok((response, closing)) => {
+			if closing {
+				c.t.close();
+			} else {
+				putConn(poolKey(u), c);
+			}
+			return Ok(response);
+		},
+		Err(e) => {
+			c.t.close();
+			return Err(e);
+		},
+	}
+}
+
+// readResponse reads the response to a request of method from br, and
+// says whether the connection must be closed after it: it is not to be
+// trusted with another request, or the server said so.
+fn readResponse(br: io.BufferedReader, method: string) Result<(ClientResponse, bool), Error> {
 	// Informational responses (100 Continue) come before the answer.
 	var head = Head("", Headers([]));
+	var status = 0;
+	var version = "";
 	for {
-		match readHead(c.br) {
+		match readHead(br) {
 			Ok(Some(hd)) => {
 				head = hd;
 			},
 			Ok(None) => {
-				c.t.close();
 				return Err(Io(io.Error.UnexpectedEnd));
 			},
 			Err(e) => {
-				c.t.close();
 				return Err(match e.status {
 					408 => Error.Timeout,
 					_ => Error.Io(io.Error.Io(Malformed(e.message))),
 				});
 			},
 		}
+		// HTTP/1.x, a space, three digits, and a space before any reason
+		// (RFC 9112, 4). A status that is no number would be read as
+		// one with no body, and whatever followed as the next response.
 		val parts = txt.split(head.line, " ").collect();
-		if len(parts) < 2 || !txt.startsWith(parts[0], "HTTP/1.") {
-			c.t.close();
+		if len(parts) < 2 || parts[0] != "HTTP/1.1" && parts[0] != "HTTP/1.0" || !isStatusCode(parts[1]) {
 			return Err(Io(io.Error.Io(Malformed("malformed status line " + txt.quote(head.line)))));
 		}
-		val code = txt.toInt(parts[1]).unwrap(0);
-		if code >= 100 && code < 200 && code != 101 {
+		version = parts[0];
+		status = int(txt.toInt(parts[1]).unwrap(0));
+		if status >= 100 && status < 200 && status != 101 {
 			continue;
 		}
 		break;
 	}
-	val parts = txt.split(head.line, " ").collect();
-	val status = txt.toInt(parts[1]).unwrap(0);
 	val noBody = method == "HEAD" || status == 204 || status == 304 || status < 200;
-	var reader = &BodyReader(br: c.br, kind: BodyKind.NoBody, done: true);
+	var reader = &BodyReader(br: br, kind: BodyKind.NoBody, done: true);
 	if !noBody {
-		match bodyOf(c.br, head.headers, false) {
+		match bodyOf(br, head.headers, false) {
 			Ok(r) => {
 				reader = r;
 			},
 			Err(e) => {
-				c.t.close();
 				return Err(Io(io.Error.Io(Malformed(e.message))));
 			},
 		}
 	}
-	val read = io.readAll(reader);
-	if val Err(e) = read {
-		c.t.close();
-		return Err(ioError(e));
-	}
-	val data = read.expect("read");
+	val data = io.readAll(reader).mapErr(ioError)?;
 	// (A response with both a Transfer-Encoding and a Content-Length is
 	// read as chunked, and its connection not trusted with another.)
-	val closing = txt.contains(txt.toLower(head.headers.get("Connection").unwrap("")), "close") || reader.kind == BodyKind.UntilClose || parts[0] == "HTTP/1.0" || head.headers.has("Transfer-Encoding") && head.headers.has("Content-Length");
-	if closing {
-		c.t.close();
-	} else {
-		putConn(poolKey(u), c);
+	val closing = txt.contains(txt.toLower(head.headers.get("Connection").unwrap("")), "close") || reader.kind == BodyKind.UntilClose || version == "HTTP/1.0" || head.headers.has("Transfer-Encoding") && head.headers.has("Content-Length");
+	return Ok((ClientResponse(status: status, headers: head.headers, body: data), closing));
+}
+
+// isStatusCode reports whether s is a status code: three digits, the
+// first not 0.
+fn isStatusCode(s: string) bool {
+	if len(s) != 3 || s[0] == '0' {
+		return false;
 	}
-	return Ok(ClientResponse(status: status, headers: head.headers, body: data));
+	for i in 3 {
+		if s[i] < '0' || s[i] > '9' {
+			return false;
+		}
+	}
+	return true;
 }
 
 fn ioError(e: io.Error) Error {

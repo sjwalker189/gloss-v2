@@ -4,8 +4,12 @@
 
 package http;
 
+import std.fmt;
 import std.io;
+import std.net;
+import std.sync;
 import std.testing;
+import std.text as txt;
 
 // fuzzReadRequest: reading a request's head and body never panics.
 pub fn fuzzReadRequest(f: *testing.F) {
@@ -19,6 +23,73 @@ pub fn fuzzReadRequest(f: *testing.F) {
 		if val Ok(Some(h)) = readHead(br) {
 			if val Ok(body) = bodyOf(br, h.headers, true) {
 				_ = io.readAll(body);
+			}
+		}
+	});
+}
+
+// fuzzReadResponse: a client reading a response never panics, and what
+// it takes has a status code of three digits that is no interim one.
+pub fn fuzzReadResponse(f: *testing.F) {
+	f.add("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", "GET");
+	f.add("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX: y\r\n\r\n", "GET");
+	f.add("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n", "POST");
+	f.add("HTTP/1.0 200 OK\r\n\r\nuntil the end", "GET");
+	f.add("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", "HEAD");
+	f.add("HTTP/1.1 304 Not Modified\r\nContent-Length: 5\r\n\r\n", "GET");
+	f.add("HTTP/1.1 200 OK\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", "GET");
+	f.add("HTTP/1.1 abc OK\r\n\r\nHTTP/1.1 200 OK\r\n\r\n", "GET");
+	f.add("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n", "GET");
+	f.dict("\r\n", ": ", "HTTP/1.1 ", "HTTP/1.0 ", "200", "100", "204", "304", "Content-Length: ", "Transfer-Encoding: chunked", "Connection: close", "0\r\n", ";", "-1", "99999999999999999999");
+	f.fuzz((t: *testing.T, s: string, method: string) => {
+		if val Ok((r, _)) = readResponse(io.bufferedReader(io.fromText(s)), method) {
+			if r.status < 200 && r.status != 101 || r.status > 999 {
+				t.error(fmt.sprintf("a response of status %d was taken from %q", r.status, s));
+			}
+		}
+	});
+}
+
+// fuzzWebSocketFrames: reading frames, as a server and as a client,
+// never panics; a text message is UTF-8, and no message is over the
+// limit. (What the reader answers goes to a socket that is drained.)
+pub fn fuzzWebSocketFrames(f: *testing.F) {
+	val l = net.listen(0, "127.0.0.1").expect("listen");
+	val near = net.connect("127.0.0.1", l.address().port).expect("connect");
+	val far = l.accept().expect("accept");
+	l.close();
+	go fn() { _ = io.copy(far, io.discard()); }();
+	f.cleanup(() => {
+		near.close();
+		far.close();
+	});
+	val limit = maxMessageBytes;
+	maxMessageBytes = 1 << 16;
+	f.cleanup(() => { maxMessageBytes = limit; });
+
+	f.add(List<u8>([0x81, 0x85, 1, 2, 3, 4, 'h' ^ 1, 'e' ^ 2, 'l' ^ 3, 'l' ^ 4, 'o' ^ 1]), false);
+	f.add(List<u8>([0x81, 0x05, 'h', 'e', 'l', 'l', 'o']), true);
+	f.add(List<u8>([0x01, 0x02, 'h', 'e', 0x89, 0x00, 0x80, 0x03, 'l', 'l', 'o']), true);
+	f.add(List<u8>([0x82, 0x7e, 0x00, 0x7e]), true);
+	f.add(List<u8>([0x82, 0x7f, 0, 0, 0, 0, 0, 1, 0, 0]), true);
+	f.add(List<u8>([0x88, 0x02, 0x03, 0xe8]), true);
+	f.add(List<u8>([0x8a, 0x00, 0x89, 0x7e, 0x00, 0x7e]), true);
+	f.add(List<u8>([0x81, 0x02, 0xc3, 0x28]), true);
+	f.fuzz((t: *testing.T, data: List<u8>, client: bool) => {
+		val s = Socket(&SocketState(conn: Transport(near), br: io.bufferedReader(io.fromBytes(Bytes(data))), writing: sync.guard(0), client: client));
+		for _ in 64 {
+			match s.readMessage() {
+				Ok(Some(Text(m))) => {
+					if !txt.isValidUtf8(m) || u64(len(m)) > maxMessageBytes {
+						t.error(fmt.sprintf("a text message that is not UTF-8, or too long, from %x", data));
+					}
+				},
+				Ok(Some(Binary(m))) => {
+					if u64(len(m)) > maxMessageBytes {
+						t.error(fmt.sprintf("a message of %d bytes from %x", len(m), data));
+					}
+				},
+				_ => break,
 			}
 		}
 	});
