@@ -30,6 +30,7 @@
 package sync;
 
 import std.sys;
+import std.sys.host;
 import std.time;
 
 // Shared state
@@ -204,16 +205,35 @@ pub struct Limit {
 
 impl Limit {
 	// run calls f when a slot is free and returns what it returns, or
-	// Cancelled if the context is cancelled first.
+	// Cancelled if the context is cancelled, or its deadline passes,
+	// first.
 	pub fn run<T any>(self, f: fn() T) Result<T, Cancelled> {
 		val c = Gloss_current();
-		if c.done == nil {
+		if c.done == nil && c.deadline.isZero() {
 			self.slots <- void();
 		} else {
+			// Without waiting if a slot is free, whatever the context.
 			select {
 			case self.slots <- void():
-			case <-c.done:
-				return Err(Cancelled(byDeadline: false));
+			default:
+				checkCancelled()?;
+				var late: chan void = nil;
+				if !c.deadline.isZero() {
+					late = make(chan void, 1);
+					val woke = late;
+					val wait = i64(c.deadline) - i64(monoNow());
+					go fn() {
+						host.sleep(wait);
+						woke <- void();
+					}();
+				}
+				select {
+				case self.slots <- void():
+				case <-c.done:
+					return Err(Cancelled(byDeadline: false));
+				case <-late:
+					return Err(Cancelled(byDeadline: true));
+				}
 			}
 		}
 		defer { <-self.slots; }
@@ -272,43 +292,43 @@ pub fn withDeadline<T any>(at: time.Instant, f: fn() T) T {
 // withCancel runs f with a context that cancel cancels, and returns what
 // f returns. Tasks f spawns see the cancellation.
 pub fn withCancel<T any>(f: fn(cancel: fn()) T) T {
-	val ch = make(chan void);
-	val once = &sys.Once();
-	val cancel = () => { once.do(() => { close(ch); }); };
-	val done, stop = linkDone(ch);
-	defer stop();
-	// (Set here and not in linkDone: a function's change to the
-	// context is undone when it returns.)
+	val done, cancel, stop = linkDone();
+	// (Set here: a change to the context is undone when the function
+	// that made it returns.)
 	context.done = done;
+	defer stop();
 	return f(cancel);
 }
 
-// linkDone returns a done channel that closes when ch or the context's
-// own done channel closes, for the caller to make the context's, and a
-// function that ends the link.
-fn linkDone(ch: chan void) (chan void, fn()) {
+// linkDone returns a channel for the caller to make its context's done
+// channel, which closes when the function returned with it is called
+// (at once, and once) or when the context's present done channel closes;
+// and a function that ends that link.
+fn linkDone() (chan void, fn(), fn()) {
 	val parent = Gloss_current().done;
+	val ch = make(chan void);
+	val once = &sys.Once();
+	val cancel = () => { once.do(() => { close(ch); }); };
 	if parent == nil {
-		return (ch, () => {});
+		return ch, cancel, () => {};
 	}
-	val merged = make(chan void);
 	val quit = make(chan void);
 	go fn() {
 		select {
-		case <-ch:
-			close(merged);
 		case <-parent:
-			close(merged);
+			cancel();
+		case <-ch:
 		case <-quit:
 		}
 	}();
-	return (merged, () => { close(quit); });
+	return ch, cancel, () => { close(quit); };
 }
 
 // Structured concurrency
 
 // A Scope starts tasks that end with it: scope waits for them, and
-// cancels them when its function fails.
+// cancels them when its function fails, or the context it was made in
+// is cancelled.
 pub struct Scope {
 	st: *ScopeState,
 }
@@ -317,7 +337,7 @@ impl Scope {
 	// spawn runs f in a new task of the scope, with the scope's context.
 	pub fn spawn<T any>(self, f: fn() T) Task<T> {
 		self.st.wg.add(1);
-		val done = self.st.seen;
+		val done = self.st.done;
 		return spawn(() => {
 			defer self.st.wg.done();
 			context.done = done;
@@ -340,16 +360,11 @@ impl Scope {
 
 struct ScopeState {
 	wg: sys.WaitGroup,
-	done: chan void, // closed by cancel
-	// seen is the done channel of the context of the scope's tasks:
-	// closed when done is, or when the context the scope is in is
-	// cancelled.
-	seen: chan void,
-	once: sys.Once,
-}
-
-impl ScopeState {
-	fn cancel(&self) { self.once.do(() => { close(self.done); }); }
+	// done is the done channel of the context of the scope's tasks: it
+	// closes when the scope is cancelled, by cancel or with the context
+	// the scope was made in.
+	done: chan void,
+	cancel: fn(),
 }
 
 // scope runs f with a Scope for starting tasks, waits for the tasks to
@@ -364,14 +379,13 @@ impl ScopeState {
 //		return Ok((u.wait()?, o.wait()?))
 //	})?
 pub fn scope<T, E any>(f: fn(s: Scope) Result<T, E>) Result<T, E> {
-	val st = &ScopeState(done: make(chan void));
+	val done, cancel, stop = linkDone();
 	// The tasks' context is the linked one. f's own is left as it
 	// was: cancelling the scope cancels its tasks and not the function
 	// that started them, which goes on to wait for them, clean up, and
 	// say what happened (its sleeps and its calls are not cut short).
 	// What cancels the context scope was called in reaches both.
-	val seen, stop = linkDone(st.done);
-	st.seen = seen;
+	val st = &ScopeState(done: done, cancel: cancel);
 	val s = Scope(st);
 	val r = f(s);
 	if r.isErr() {
@@ -470,10 +484,15 @@ pub fn race<T, E any>(fs: List<fn() Result<T, E>>) Result<T, E> {
 	});
 }
 
-// after returns a channel that receives the time once, after d.
+// after returns a channel that receives the time once, after d: all of
+// d, whatever the context's deadline or cancellation.
 pub fn after(d: time.Duration) Channel<time.Instant> {
 	val ch = make(Channel<time.Instant>, 1);
 	go fn() {
+		// The task has the context it was started in, whose end would
+		// cut the sleep short.
+		context.done = nil;
+		context.deadline = Mono(0);
 		_ = time.sleep(d);
 		ch <- time.now();
 	}();

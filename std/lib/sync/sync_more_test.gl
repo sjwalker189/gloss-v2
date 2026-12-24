@@ -1,0 +1,612 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sync;
+
+import std.test;
+import std.testing;
+import std.time;
+
+// long is a sleep no test waits out: one that ends is a failure of
+// cancellation. within is what the wait for a cancelled one may take.
+const long = 30 * time.Second;
+const within = 10 * time.Second;
+
+// Many tasks changing one value: no change is lost, and what read sees
+// is never half a change.
+pub fn testGuardedContention(t: *testing.T) {
+	val tasks = 16;
+	val each = 2000;
+	val pair = guard((0, 0)); // always equal, outside a change
+	val torn = atomicInt();
+	_ = scope<void, error>(s => {
+		for _ in tasks {
+			s.spawnVoid(() => {
+				for i in each {
+					pair.change(p => { *p = ((*p).0 + 1, (*p).1 + 1); });
+					if i % 16 == 0 {
+						if !pair.read(p => p.0 == p.1) {
+							torn.add(1);
+						}
+						val got = pair.get();
+						if got.0 != got.1 {
+							torn.add(1);
+						}
+					}
+				}
+			});
+		}
+		return Ok();
+	});
+	test.eq(t, pair.get(), (tasks * each, tasks * each));
+	test.eq(t, torn.load(), i64(0));
+
+	// with returns what its function does; update's is applied whole.
+	val g = guard([1, 2, 3]);
+	test.eq(t, g.with(xs => {
+		xs.push(4);
+		return len(*xs);
+	}), 4);
+	test.eq(t, g.get(), [1, 2, 3, 4]);
+	g.set([]);
+	test.eq(t, g.read(xs => len(xs)), 0);
+	val n = guard(0);
+	_ = scope<void, error>(s => {
+		for _ in tasks {
+			s.spawnVoid(() => {
+				for _ in each {
+					_ = n.update(v => v + 1);
+				}
+			});
+		}
+		return Ok();
+	});
+	test.eq(t, n.get(), tasks * each);
+	// Copies share the value.
+	val copy = n;
+	copy.set(-1);
+	test.eq(t, n.get(), -1);
+	// Readers don't wait for each other: two hold it at once.
+	val both = Channel<void>();
+	val r = withTimeout(within, () => scope<void, string>(s => {
+		for _ in 2 {
+			s.spawnVoid(() => {
+				_ = n.read(_ => select(both.onSend(void(), () => 1), both.onReceive(_ => 2)));
+			});
+		}
+		return Ok();
+	}));
+	test.ok(t, r);
+}
+
+pub fn testAtomicsContention(t: *testing.T) {
+	val tasks = 16;
+	val each = 5000;
+	val n = atomicInt();
+	val viaUpdate = atomicInt(1);
+	val text = atomic("");
+	val list = atomic(List<int>([]));
+	_ = scope<void, error>(s => {
+		for k in tasks {
+			s.spawnVoid(() => {
+				for i in each {
+					n.add(1);
+					_ = viaUpdate.update(v => v + 2);
+					if i % 50 == 0 {
+						_ = text.update(v => v + "x");
+						_ = list.update(xs => xs.concat([k]));
+					}
+				}
+			});
+		}
+		return Ok();
+	});
+	test.eq(t, n.load(), i64(tasks * each));
+	test.eq(t, viaUpdate.load(), i64(1 + 2 * tasks * each));
+	test.eq(t, len(text.load()), tasks * each / 50);
+	test.eq(t, len(list.load()), tasks * each / 50);
+
+	val a = atomicInt(-5);
+	test.eq(t, (a.add(5), a.add(-1), a.swap(10), a.load()), (i64(0), -1, -1, 10));
+	a.store(9223372036854775807);
+	test.eq(t, a.add(1), i64(-9223372036854775808)); // it wraps
+	test.isTrue(t, a.compareAndSwap(-9223372036854775808, 0) && !a.compareAndSwap(1, 2) && a.load() == 0);
+	// An Atomic of a struct is replaced whole.
+	val pair = atomic((1, "one"));
+	test.eq(t, pair.swap((2, "two")), (1, "one"));
+	test.eq(t, pair.update(p => (p.0 + 1, p.1 + "!")), (3, "two!"));
+	test.eq(t, atomic(Option<int>.None).load(), None);
+}
+
+// A Lazy's function runs once however many tasks ask at once, and they
+// all get its value.
+pub fn testLazyOnce(t: *testing.T) {
+	val calls = atomicInt();
+	val l = lazy(() => {
+		calls.add(1);
+		_ = time.sleep(5 * time.Millisecond);
+		return [1, 2, 3];
+	});
+	test.eq(t, calls.load(), i64(0)); // not before it is asked for
+	val got = test.ok(t, mapAll<int, int, error>(make(List<int>, 32), _ => Ok(len(l.get()))));
+	test.eq(t, got.all(n => n == 3), true);
+	test.eq(t, calls.load(), i64(1));
+	val copy = l;
+	test.eq(t, copy.get(), [1, 2, 3]);
+	test.eq(t, calls.load(), i64(1));
+}
+
+pub fn testLimit(t: *testing.T) {
+	// Never more than n at once, and every call runs.
+	for n in [1, 3] {
+		val l = limit(n);
+		val running = atomicInt();
+		val peak = atomicInt();
+		val ran = atomicInt();
+		_ = scope<void, error>(s => {
+			for _ in 40 {
+				s.spawnVoid(() => {
+					_ = l.run(() => {
+						val now = running.add(1);
+						_ = peak.update(p => max(p, now));
+						_ = time.sleep(time.Millisecond);
+						running.add(-1);
+						return ran.add(1);
+					});
+				});
+			}
+			return Ok();
+		});
+		test.eq(t, ran.load(), i64(40));
+		test.isTrue(t, peak.load() <= i64(n) && peak.load() >= 1, `peak ${peak.load()} of ${n}`);
+	}
+	test.eqOk(t, limit(2).run(() => "value"), "value");
+	test.isTrue(t, test.panics(t, () => { _ = limit(0); }) != nil);
+	test.isTrue(t, test.panics(t, () => { _ = limit(-1); }) != nil);
+
+	// Waiting for a slot ends when the context is cancelled or its
+	// deadline passes; the slot's holder is undisturbed, and the slot is
+	// free again after it.
+	val l = limit(1);
+	val release = Channel<void>();
+	val holder = spawn(() => l.run(() => release.receive().isSome()));
+	// (Until the holder has the slot.)
+	for len(l.slots) == 0 {
+		_ = time.sleep(time.Millisecond);
+	}
+	val start = time.now();
+	test.eqErr(t, withTimeout(20 * time.Millisecond, () => l.run(() => 1)), Cancelled(byDeadline: true));
+	test.eqErr(t, withCancel(cancel => {
+		spawn(() => {
+			_ = time.sleep(10 * time.Millisecond);
+			cancel();
+		});
+		return l.run(() => 1);
+	}), Cancelled(byDeadline: false));
+	test.eqErr(t, withCancel(cancel => {
+		cancel();
+		return l.run(() => 1);
+	}), Cancelled(byDeadline: false));
+	test.isTrue(t, time.since(start) < within);
+	release.send(void());
+	test.eqOk(t, holder.wait(), true);
+	// A free slot is taken at once, even with a deadline.
+	test.eqOk(t, withTimeout(time.Minute, () => l.run(() => 2)), 2);
+	// A panic in the function gives the slot back.
+	_ = test.panics(t, () => { _ = l.run(() => panicking()); });
+	test.eqOk(t, withTimeout(within, () => l.run(() => 3)), 3);
+}
+
+fn panicking() int {
+	panic("in the limit");
+}
+
+pub fn testCancelled(t: *testing.T) {
+	// Without a deadline or anything to cancel it, a context never is.
+	test.isTrue(t, !isCancelled());
+	test.ok(t, checkCancelled());
+	test.eq(t, Cancelled(byDeadline: true).error(), "deadline exceeded");
+	test.eq(t, Cancelled(byDeadline: false).error(), "cancelled");
+
+	// withCancel: cancel is seen by its function, by what that calls and
+	// by tasks it starts, from wherever cancel is called.
+	test.eq(t, withCancel(cancel => {
+		val before = (isCancelled(), checkCancelled());
+		cancel();
+		cancel(); // again: nothing
+		return (before, isCancelled(), checkCancelled(), time.sleep(long));
+	}), ((false, Ok()), true, Err(Cancelled(byDeadline: false)), Err(Cancelled(byDeadline: false))));
+	val start = time.now();
+	test.eqErr(t, withCancel(cancel => {
+		val sleeper = spawn(() => time.sleep(long));
+		spawn(() => {
+			_ = time.sleep(5 * time.Millisecond);
+			cancel();
+		});
+		return sleeper.wait();
+	}), Cancelled(byDeadline: false));
+	// It is its function's context that is cancelled: not the caller's.
+	test.isTrue(t, !isCancelled());
+	test.ok(t, time.sleep(time.Millisecond));
+	// One inside another: the outer's cancel reaches the inner's function,
+	// the inner's doesn't reach out.
+	test.eq(t, withCancel(outer => withCancel(inner => {
+		inner();
+		return isCancelled();
+	}) && !isCancelled()), true);
+	test.eqErr(t, withCancel(outer => withCancel(inner => {
+		val sleeper = spawn(() => time.sleep(long));
+		outer();
+		return sleeper.wait();
+	})), Cancelled(byDeadline: false));
+	// cancel kept and called after its function returned does nothing.
+	var kept: fn() = () => {};
+	test.eq(t, withCancel(cancel => {
+		kept = cancel;
+		return 1;
+	}), 1);
+	kept();
+	test.isTrue(t, !isCancelled());
+
+	// Deadlines: the sooner of an outer and an inner one holds, and a
+	// deadline says so where a cancel says cancelled.
+	test.eqErr(t, withTimeout(10 * time.Millisecond, () => time.sleep(long)), Cancelled(byDeadline: true));
+	test.eqErr(t, withTimeout(10 * time.Millisecond, () => withTimeout(long, () => time.sleep(long))), Cancelled(byDeadline: true));
+	test.eqErr(t, withTimeout(long, () => withTimeout(10 * time.Millisecond, () => time.sleep(long))), Cancelled(byDeadline: true));
+	test.eqErr(t, withDeadline(time.now().add(10 * time.Millisecond), () => time.sleep(long)), Cancelled(byDeadline: true));
+	test.eqErr(t, withDeadline(time.now().add(-time.Hour), () => time.sleep(time.Millisecond)), Cancelled(byDeadline: true));
+	test.eq(t, withTimeout(0, () => (isCancelled(), checkCancelled())), (true, Err(Cancelled(byDeadline: true))));
+	test.eq(t, withTimeout(long, () => (isCancelled(), checkCancelled(), time.sleep(time.Millisecond))), (false, Ok(), Ok()));
+	// A task has the deadline of the one that started it.
+	test.eqErr(t, withTimeout(10 * time.Millisecond, () => spawn(() => time.sleep(long)).wait()), Cancelled(byDeadline: true));
+	// After its function the deadline is gone.
+	test.isTrue(t, !isCancelled());
+	// A loop that checks stops.
+	var turns = 0;
+	val r = withTimeout(20 * time.Millisecond, () => {
+		for {
+			if val Err(e) = checkCancelled() {
+				return e;
+			}
+			turns++;
+			_ = time.sleep(time.Millisecond);
+		}
+	});
+	test.eq(t, r, Cancelled(byDeadline: true));
+	test.isTrue(t, turns > 0);
+	test.isTrue(t, time.since(start) < within, "no sleep ran to its end");
+}
+
+pub fn testScopes(t: *testing.T) {
+	val start = time.now();
+	// The scope waits for its tasks, also those nobody waits for.
+	val finished = atomicInt();
+	test.eqOk(t, scope<int, string>(s => {
+		for _ in 10 {
+			s.spawnVoid(() => {
+				_ = time.sleep(5 * time.Millisecond);
+				finished.add(1);
+			});
+		}
+		val a = s.spawn(() => 20);
+		val b = s.spawn(() => 22);
+		return Ok(a.wait() + b.wait());
+	}), 42);
+	test.eq(t, finished.load(), i64(10));
+	test.eqOk(t, scope<int, string>(s => Ok(1)), 1); // with no tasks
+
+	// Its function failing cancels the tasks; succeeding doesn't.
+	val cancelled = atomicInt();
+	test.eqErr(t, scope<int, string>(s => {
+		for _ in 5 {
+			s.spawnVoid(() => {
+				if time.sleep(long).isErr() {
+					cancelled.add(1);
+				}
+			});
+		}
+		return Err("failed");
+	}), "failed");
+	test.eq(t, cancelled.load(), i64(5));
+	test.eqOk(t, scope<bool, string>(s => {
+		val task = s.spawn(() => time.sleep(5 * time.Millisecond).isOk());
+		return Ok(task.wait());
+	}), true);
+	// cancel, from the function or a task, and a task started after it.
+	test.eqOk(t, scope<List<bool>, string>(s => {
+		val a = s.spawn(() => time.sleep(long).isErr());
+		val b = s.spawn(() => {
+			s.cancel();
+			return time.sleep(long).isErr();
+		});
+		val seen = [a.wait(), b.wait()];
+		s.cancel(); // again: nothing
+		val late = s.spawn(() => time.sleep(long).isErr());
+		return Ok(seen.concat([late.wait()]));
+	}), [true, true, true]);
+	// The scope's own function is not cancelled with its tasks: it goes
+	// on, and its sleep is slept. (testCancellation of
+	// gloss/std/internal/runtimetest holds the same.)
+	test.eqOk(t, scope<(bool, bool, bool), string>(s => {
+		val before = isCancelled();
+		s.cancel();
+		return Ok((before, time.sleep(time.Millisecond).isOk(), isCancelled()));
+	}), (false, true, false));
+	test.isTrue(t, !isCancelled());
+
+	// What is outside reaches in: the caller's cancellation and deadline
+	// end a scope's tasks.
+	test.eqOk(t, withCancel(cancel => scope<bool, string>(s => {
+		val task = s.spawn(() => time.sleep(long).isErr());
+		cancel();
+		return Ok(task.wait());
+	})), true);
+	test.eqOk(t, withTimeout(10 * time.Millisecond, () => scope<Result<void, Cancelled>, string>(s => Ok(s.spawn(() => time.sleep(long)).wait()))), Err(Cancelled(byDeadline: true)));
+	// A scope in a scope's task: the outer failing ends the inner's tasks.
+	val inner = atomicInt();
+	test.eqErr(t, scope<int, string>(outer => {
+		val started = Channel<void>();
+		outer.spawnVoid(() => {
+			_ = scope<int, string>(s => {
+				val task = s.spawn(() => {
+					started.send(void());
+					return time.sleep(long).isErr();
+				});
+				if task.wait() {
+					inner.add(1);
+				}
+				return Ok(0);
+			});
+		});
+		_ = started.receive();
+		return Err("outer failed");
+	}), "outer failed");
+	test.eq(t, inner.load(), i64(1));
+	// ...and the inner failing doesn't end the outer's.
+	test.eqOk(t, scope<bool, string>(outer => {
+		val other = outer.spawn(() => time.sleep(5 * time.Millisecond).isOk());
+		val failed = scope<int, string>(s => Err("inner failed"));
+		return Ok(failed.isErr() && other.wait() && !isCancelled());
+	}), true);
+	test.isTrue(t, time.since(start) < within, "no sleep ran to its end");
+}
+
+pub fn testMapAllTable(t: *testing.T) {
+	val start = time.now();
+	test.eqOk(t, mapAll<int, int, string>([], n => Ok(n)), []);
+	test.eqOk(t, mapAll<int, string, string>([3, 1, 2], n => {
+		_ = time.sleep(time.Duration(n) * 2 * time.Millisecond); // finishing out of order
+		return Ok(`${n}`);
+	}), ["3", "1", "2"]);
+	val many = rangeOf(0, 500).collect();
+	for lim in [0, 1, 7, 1000] {
+		test.eqOk(t, mapAll<int, int, string>(many, n => Ok(n * 2), lim).map(xs => (len(xs), xs[0], xs[499])), (500, 0, 998));
+	}
+	// The first error is the result, and the calls still running are
+	// cancelled; with a limit, the ones not started never are.
+	val started = atomicInt();
+	val cancelled = atomicInt();
+	test.eqErr(t, mapAll<int, int, string>(rangeOf(0, 20).collect(), n => {
+		started.add(1);
+		if n == 3 {
+			_ = time.sleep(5 * time.Millisecond);
+			return Err("three");
+		}
+		if time.sleep(long).isErr() {
+			cancelled.add(1);
+			return Err("cancelled");
+		}
+		return Ok(n);
+	}), "three");
+	test.eq(t, (started.load(), cancelled.load()), (i64(20), 19));
+	started.store(0);
+	test.eqErr(t, mapAll<int, int, string>(rangeOf(0, 100).collect(), n => {
+		started.add(1);
+		if n == 0 {
+			return Err("first");
+		}
+		_ = time.sleep(long);
+		return Ok(n);
+	}, 2), "first");
+	test.isTrue(t, started.load() <= 4, `${started.load()} calls started after the first failed`);
+	// The caller's cancellation ends it, waiting for a slot or running.
+	test.eqErr(t, withCancel(cancel => {
+		spawn(() => {
+			_ = time.sleep(10 * time.Millisecond);
+			cancel();
+		});
+		return mapAll<int, int, string>([1, 2, 3, 4, 5, 6], n => {
+			if time.sleep(long).isErr() {
+				return Err("cancelled");
+			}
+			return Ok(n);
+		}, 2);
+	}), "cancelled");
+	test.isTrue(t, time.since(start) < within, "no sleep ran to its end");
+}
+
+pub fn testRaceTable(t: *testing.T) {
+	val start = time.now();
+	// The first success, though a failure came sooner.
+	test.eqOk(t, race<string, string>([
+		() => Err<string, string>("quick failure"),
+		() => {
+			_ = time.sleep(10 * time.Millisecond);
+			return Ok<string, string>("slow success");
+		},
+		() => {
+			_ = time.sleep(long);
+			return Ok<string, string>("never");
+		},
+	]), "slow success");
+	// The others are cancelled.
+	val loser = Channel<bool>(1);
+	test.eqOk(t, race<int, string>([
+		() => Ok<int, string>(1),
+		() => {
+			loser.send(time.sleep(long).isErr());
+			return Err<int, string>("lost");
+		},
+	]), 1);
+	test.eqSome(t, loser.receive(), true);
+	// All failing: the first failure.
+	test.eqErr(t, race<int, string>([
+		() => {
+			_ = time.sleep(10 * time.Millisecond);
+			return Err<int, string>("second");
+		},
+		() => Err<int, string>("first"),
+	]), "first");
+	test.eqOk(t, race<int, string>([() => Ok<int, string>(7)]), 7);
+	test.isTrue(t, test.panics(t, () => { _ = race<int, string>([]); }) != nil);
+	// The caller's deadline reaches the racers.
+	test.eqErr(t, withTimeout(10 * time.Millisecond, () => race<int, Cancelled>([
+		() => time.sleep(long).map(_ => 1),
+		() => time.sleep(long).map(_ => 2),
+	])), Cancelled(byDeadline: true));
+	test.isTrue(t, time.since(start) < within, "no sleep ran to its end");
+}
+
+pub fn testTasks(t: *testing.T) {
+	val gate = Channel<void>();
+	val task = spawn(() => {
+		_ = gate.receive();
+		return "result";
+	});
+	test.isTrue(t, !task.done());
+	gate.close();
+	test.eq(t, task.wait(), "result");
+	test.isTrue(t, task.done());
+	test.eq(t, task.wait(), "result"); // again, and from a copy
+	val copy = task;
+	test.eq(t, copy.wait(), "result");
+	// Many waiting for one.
+	val slow = spawn(() => {
+		_ = time.sleep(5 * time.Millisecond);
+		return 5;
+	});
+	test.eqOk(t, mapAll<int, int, string>(make(List<int>, 20), _ => Ok(slow.wait())).map(xs => xs.all(n => n == 5)), true);
+	// A task of nothing.
+	val ran = atomicInt();
+	val nothing = spawnVoid(() => { ran.add(1); });
+	nothing.wait();
+	test.eq(t, (ran.load(), nothing.done()), (i64(1), true));
+	val block = spawn(() => { ran.add(1); });
+	block.wait();
+	test.eq(t, ran.load(), i64(2));
+	// Thousands at once.
+	val total = atomicInt();
+	val tasks = rangeOf(0, 5000).map(n => spawn(() => total.add(i64(n)))).collect();
+	for task in tasks {
+		_ = task.wait();
+	}
+	test.eq(t, total.load(), i64(5000 * 4999 / 2));
+	// after: one value, after the time, whatever the context.
+	val began = time.now();
+	val ch = after(20 * time.Millisecond);
+	test.isTrue(t, ch.receive().map(at => !at.isBefore(began.add(20 * time.Millisecond))).unwrap(false), "after's time is after the wait");
+	test.isTrue(t, time.since(began) >= 20 * time.Millisecond);
+	val cut = withCancel(cancel => {
+		cancel();
+		val s = time.now();
+		_ = after(20 * time.Millisecond).receive();
+		return time.since(s);
+	});
+	test.isTrue(t, cut >= 20 * time.Millisecond, `after under a cancelled context came after ${cut.string()}`);
+}
+
+pub fn testChannels(t: *testing.T) {
+	// Buffered: sends until it is full don't wait; values come in order.
+	val ch = Channel<int>(3);
+	for n in 3 {
+		ch.send(n);
+	}
+	test.eq(t, select(ch.onSend(9, () => "sent"), otherwise(() => "full")), "full");
+	test.eq(t, [ch.receive(), ch.receive()], [Some(0), Some(1)]);
+	test.eq(t, select(ch.onSend(3, () => "sent"), otherwise(() => "full")), "sent");
+	// Closed: what is in it, then None, each time; for ends.
+	ch.close();
+	var got: List<int>;
+	for v in ch {
+		got.push(v);
+	}
+	test.eq(t, got, [2, 3]);
+	test.eq(t, [ch.receive(), ch.receive()], [None, None]);
+	test.eq(t, select(ch.onReceive(v => v), otherwise(() => Some(-1))), None); // a closed channel is ready
+	test.isTrue(t, test.panics(t, () => { ch.send(1); }) != nil, "a send on a closed channel panics");
+	test.isTrue(t, test.panics(t, () => { ch.close(); }) != nil, "closing twice panics");
+	val named = Channel<int>(buffer: 2);
+	named.send(1);
+	test.eq(t, (len(named), cap(named)), (1, 2));
+
+	// Unbuffered: a send waits for its receiver.
+	val un = Channel<string>();
+	test.eq(t, select(un.onSend("x", () => "sent"), otherwise(() => "nobody")), "nobody");
+	test.eq(t, select(un.onReceive(v => v), otherwise(() => Some("nothing"))), Some("nothing"));
+	val sender = spawn(() => {
+		un.send("handed over");
+		return true;
+	});
+	test.eqSome(t, un.receive(), "handed over");
+	test.isTrue(t, sender.wait());
+	// onSend blocks until there is room, then sends.
+	val one = Channel<int>(1);
+	one.send(1);
+	val blocked = spawn(() => select(one.onSend(2, () => "sent")));
+	_ = time.sleep(5 * time.Millisecond);
+	test.isTrue(t, !blocked.done());
+	test.eqSome(t, one.receive(), 1);
+	test.eq(t, blocked.wait(), "sent");
+	test.eqSome(t, one.receive(), 2);
+
+	// select over many channels takes the one that is ready, each of them.
+	val chans = rangeOf(0, 40).map(_ => Channel<int>(1)).collect();
+	for want in [0, 17, 39] {
+		chans[want].send(want * 10);
+		test.eq(t, select(chans.map(c => c.onReceive(v => v.unwrap(-1))).collect()...), want * 10);
+	}
+	// Of several ready, each is chosen some of the time.
+	val a = Channel<int>(1);
+	val b = Channel<int>(1);
+	var counts = [0, 0];
+	for _ in 400 {
+		a.send(0);
+		b.send(1);
+		counts[select(a.onReceive(v => v.unwrap(0)), b.onReceive(v => v.unwrap(1)))]++;
+		_ = select(a.onReceive(v => 0), b.onReceive(v => 0));
+	}
+	test.isTrue(t, counts[0] > 40 && counts[1] > 40, `chosen ${counts[0]} and ${counts[1]} times of 400`);
+	// Many senders and receivers: every value arrives once.
+	val work = Channel<int>(8);
+	val sum = atomicInt();
+	val count = atomicInt();
+	_ = scope<void, string>(s => {
+		val receivers = rangeOf(0, 4).map(_ => s.spawnVoid(() => {
+			for v in work {
+				sum.add(i64(v));
+				count.add(1);
+			}
+		})).collect();
+		val senders = rangeOf(0, 8).map(k => s.spawnVoid(() => {
+			for i in 500 {
+				work.send(k * 500 + i);
+			}
+		})).collect();
+		for task in senders {
+			task.wait();
+		}
+		work.close();
+		_ = receivers;
+		return Ok();
+	});
+	test.eq(t, (count.load(), sum.load()), (i64(4000), i64(4000 * 3999 / 2)));
+	// A select with a channel that never is ready and one that closes.
+	val never = Channel<int>();
+	val closing = Channel<int>();
+	spawn(() => {
+		_ = time.sleep(5 * time.Millisecond);
+		closing.close();
+	});
+	test.eq(t, select(never.onReceive(_ => "never"), closing.onReceive(v => if v.isNone() { "closed" } else { "value" })), "closed");
+}
