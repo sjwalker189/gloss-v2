@@ -29,6 +29,7 @@
 // its tasks' context.done, and time.sleep, http and sql calls stop.
 package sync;
 
+import std.internal.clockkey;
 import std.sys;
 import std.sys.host;
 import std.time;
@@ -490,55 +491,70 @@ pub fn race<T, E any>(fs: List<fn() Result<T, E>>) Result<T, E> {
 // leaves no task behind for the rest of d.
 pub fn after(d: time.Duration) Channel<time.Instant> {
 	val ch = make(Channel<time.Instant>, 1);
-	if fakeClocked() {
-		// A fake clock's sleep moves the clock and returns: the task is
-		// gone at once, having moved it by d.
-		go fn() {
-			_ = time.sleep(d);
-			ch <- time.now();
-		}();
-		return ch;
+	val clock = contextClock();
+	match typeof(clock) {
+		*time.FakeClock => {
+			// A fake clock's sleep moves the clock and returns: the task
+			// is gone at once, having moved it by d.
+			go fn() {
+				_ = time.sleep(d);
+				ch <- time.now();
+			}();
+			return ch;
+		}
+		_ => {},
 	}
-	val start = time.now();
 	if d <= 0 {
-		ch <- start;
+		ch <- time.now();
 		return ch;
 	}
-	host.afterFunc(i64(d), sendTime, &afterTimer(ch: ch, start: start, mono: host.monoNanos()));
+	if clock == nil {
+		host.afterFunc(i64(d), sendSystemTime, ch);
+	} else {
+		host.afterFunc(i64(d), sendClockTime, &clockTimer(ch: ch, clock: clock, ctx: Gloss_current()));
+	}
 	return ch;
 }
 
-// An afterTimer is what after's timer has when its time comes: the
-// channel, and when it was asked for, by the context's clock and by the
-// monotonic one.
-struct afterTimer {
-	ch: Channel<time.Instant>,
-	start: time.Instant,
-	mono: i64,
+// contextClock returns the clock that time.withClock put in the context,
+// or nil if there is none and the time is the system's.
+fn contextClock() time.Clock {
+	if val Some(c) = context.value(clockkey.Key()) {
+		return c.(time.Clock);
+	}
+	return nil;
 }
 
-// sendTime is what after's timer does. The runtime calls it from its
-// scheduler, on no task: there is no context to ask a clock of, so the
-// time is the one after was called at and what the monotonic clock says
-// has passed; and the channel has room for the one value.
-fn sendTime(arg: any, _: uintptr, _: i64) {
-	val a = arg.(*afterTimer);
+// sendSystemTime is what after's timer does when the context has no
+// clock of its own: it sends the system's time. The runtime calls it
+// from its scheduler, on no task, so it must not wait: the channel has
+// room for the one value.
+fn sendSystemTime(arg: any, _: uintptr, _: i64) {
 	select {
-	case a.ch <- a.start.add(time.Duration(host.monoNanos() - a.mono)):
+	case arg.(Channel<time.Instant>) <- time.systemClock().now():
 	default:
 	}
 }
 
-// fakeClocked reports whether the context's clock is a time.FakeClock,
-// for which a sleep is a move of the clock and no wait.
-fn fakeClocked() bool {
-	for _, v in context.values {
-		match typeof(v) {
-			*time.FakeClock => {
-				return true;
-			}
-			_ => {},
-		}
-	}
-	return false;
+// A clockTimer is what after's timer has under a clock of the user's:
+// the channel, the clock, and the context after was called in.
+struct clockTimer {
+	ch: Channel<time.Instant>,
+	clock: time.Clock,
+	ctx: *Context,
+}
+
+// sendClockTime is what after's timer does under a clock of the user's.
+// The clock is asked when the time has come, for it may have been moved
+// since; and on a task, started only now, for it is code that may wait
+// or read the context, which the scheduler must not do.
+fn sendClockTime(arg: any, _: uintptr, _: i64) {
+	val a = arg.(*clockTimer);
+	go fn() {
+		context = *a.ctx;
+		// The context's end does not cut an after short.
+		context.done = nil;
+		context.deadline = Mono(0);
+		a.ch <- a.clock.now();
+	}();
 }
