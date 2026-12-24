@@ -1,0 +1,362 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package lsp;
+
+import std.fmt;
+import std.fs;
+import std.internal.strings;
+import std.io;
+import std.json;
+import std.sync;
+import std.sys.host;
+import std.testing;
+import std.time;
+
+// An Editor is the other end of a language server started as an editor
+// starts it: the installed gloss lsp, a child process, spoken to over
+// its standard input and output.
+struct Editor {
+	t: *testing.T,
+	pid: int,
+	in: int, // the child's standard input
+	r: io.BufferedReader,
+	id: int,
+	// diags holds what the server last published for each file, by URI,
+	// and published how many times it has.
+	diags: Map<string, json.Value>,
+	published: Map<string, int>,
+	done: sync.Channel<bool>,
+	// logged receives what the server wrote to its standard error.
+	logged: sync.Channel<string>,
+}
+
+// startEditor starts gloss lsp in dir. A server that has not finished
+// within the limit is killed, which ends whatever read waits for it.
+fn startEditor(t: *testing.T, dir: string, limit: time.Duration) *Editor {
+	val gloss = fs.join(goroot(), "bin", "gloss");
+	val inR, inW, e1 = host.pipe();
+	val outR, outW, e2 = host.pipe();
+	val errR, errW, e3 = host.pipe();
+	if e1 != 0 || e2 != 0 || e3 != 0 {
+		t.fatal("pipe failed");
+	}
+	val env = host.environ().filter(kv => !strings.hasPrefix(kv, "GLOSS_ROOT=")).collect().concat(["GLOSS_ROOT=" + goroot()]);
+	val pid, e = host.spawn(gloss, ["gloss", "lsp"], env, dir, [inR, outW, errW]);
+	host.close(inR);
+	host.close(outW);
+	host.close(errW);
+	if e != 0 {
+		t.fatal(fmt.sprintf("starting %s lsp: %v", gloss, e));
+	}
+	val ed = &Editor(t: t, pid: pid, in: inW, r: io.bufferedReader(io.Fd(outR)), id: 0, diags: {}, published: {}, done: sync.Channel<bool>(1), logged: sync.Channel<string>(1));
+	val logged = ed.logged;
+	sync.spawnVoid(() => {
+		logged.send(string(io.readAll(io.Fd(errR)).unwrap(Bytes(""))));
+		host.close(errR);
+	});
+	val done = ed.done;
+	sync.spawnVoid(() => {
+		val late = sync.select(
+			done.onReceive(_ => false),
+			sync.after(limit).onReceive(_ => true),
+		);
+		if late {
+			_ = host.kill(pid, host.SIGKILL);
+		}
+	});
+	return ed;
+}
+
+impl Editor {
+	fn send(&self, msg: json.Value) {
+		val body = json.render(msg);
+		val _, e = host.write(self.in, Bytes(fmt.sprintf("Content-Length: %d\r\n\r\n", len(body)) + body));
+		if e != 0 {
+			self.t.fatal(fmt.sprintf("writing to the server: %v", e));
+		}
+	}
+
+	fn notify(&self, method: string, params: json.Value) {
+		self.send(jobj([("jsonrpc", jstr("2.0")), ("method", jstr(method)), ("params", params)]));
+	}
+
+	// next reads the server's next message, and keeps the diagnostics
+	// it publishes.
+	fn next(&self, waitingFor: string) json.Value {
+		match readMessage(self.r) {
+			Ok(Some(msg)) => {
+				if getStr(msg, "method") == "textDocument/publishDiagnostics" {
+					val uri = getStr(msg, "params.uri");
+					self.diags[uri] = msg.field("params").map(p => p.field("diagnostics") ?? jnull()).unwrap(jnull());
+					self.published[uri] = self.published.get(uri).unwrap(0) + 1;
+				}
+				return msg;
+			},
+			Ok(None) => {
+				self.t.fatal("the server closed its output (or was killed at the time limit) while the test waited for " + waitingFor);
+				return jnull();
+			},
+			Err(e) => {
+				self.t.fatal(fmt.sprintf("reading the server's output, waiting for %s: %v", waitingFor, e));
+				return jnull();
+			},
+		}
+	}
+
+	// call sends a request and returns its result.
+	fn call(&self, method: string, params: json.Value) json.Value {
+		self.id++;
+		self.send(jobj([("jsonrpc", jstr("2.0")), ("id", jint(self.id)), ("method", jstr(method)), ("params", params)]));
+		for {
+			val msg = self.next("the answer to " + method);
+			if !isSome(msg.field("id")) || getInt(msg, "id") != self.id {
+				continue;
+			}
+			if val Some(e) = msg.field("error") {
+				self.t.fatal(`${method}: ${getStr(e, "message")}`);
+			}
+			return msg.field("result") ?? jnull();
+		}
+	}
+
+	// diagnostics reads until the server has published the file's
+	// diagnostics more than since times, and returns them as text.
+	fn diagnostics(&self, path: string, since: int) string {
+		val uri = pathToURI(path);
+		for self.published.get(uri).unwrap(0) <= since {
+			self.next("the diagnostics of " + fs.base(path));
+		}
+		return str(self.diags.get(uri).unwrap(jnull()));
+	}
+
+	fn count(&self, path: string) int {
+		return self.published.get(pathToURI(path)).unwrap(0);
+	}
+
+	fn open(&self, path: string, text: string) {
+		self.notify("textDocument/didOpen", obj({"textDocument": obj({"uri": jstr(pathToURI(path)), "languageId": jstr("gloss"), "version": jint(1), "text": jstr(text)})}));
+	}
+
+	fn change(&self, path: string, version: int, text: string) {
+		self.notify("textDocument/didChange", obj({"textDocument": obj({"uri": jstr(pathToURI(path)), "version": jint(version)}), "contentChanges": jarr([obj({"text": jstr(text)})])}));
+	}
+
+	// exit closes the server's input and returns how it ended, and what
+	// it wrote to its standard error.
+	fn exit(&self) (host.Exit, string) {
+		host.close(self.in);
+		val exit, e = host.wait(self.pid);
+		self.done.send(true);
+		if e != 0 {
+			self.t.fatal(fmt.sprintf("waiting for the server: %v", e));
+		}
+		return exit, self.logged.receive().unwrap("");
+	}
+}
+
+// testShippedServer drives the installed language server, gloss lsp, as
+// an editor does: a child process, JSON-RPC over its standard input and
+// output, in a project of two packages, one importing the other by a
+// dotted path. A session from initialize to exit: diagnostics as the
+// file is edited, completion, hover, definition, references and rename
+// across the packages, formatting, a quick fix, save, close, and the
+// exit status.
+pub fn testShippedServer(t: *testing.T) {
+	needsToolchain(t);
+	val lib, app = geoProject(t);
+	val root = fs.dir(fs.dir(fs.dir(app)));
+	val ed = startEditor(t, root, 60 * time.Second);
+
+	val caps = str(ed.call("initialize", obj({"processId": jnull(), "rootUri": jstr(pathToURI(root)), "capabilities": obj({})})));
+	for want in [`"textDocumentSync":1`, `"hoverProvider":true`, `"renameProvider":true`, `"documentFormattingProvider":true`] {
+		if !strings.contains(caps, want) {
+			t.error(fmt.sprintf("initialize = %s, want %s", caps, want));
+		}
+	}
+	ed.notify("initialized", obj({}));
+
+	// A file with an error is opened: the error is published, at its
+	// place.
+	val broken = strings.replace(ShapesApp, "shapes.unit();", "shapes.unitt();", 1);
+	ed.open(app, broken);
+	var d = ed.diagnostics(app, 0);
+	val errLine, _ = lineOf(broken, "unitt");
+	if !strings.contains(d, "unitt") || !strings.contains(d, fmt.sprintf(`"line":%d`, errLine)) || !strings.contains(d, `"severity":1`) {
+		t.error(fmt.sprintf("diagnostics of the broken file = %s, want an error naming unitt on line %d", d, errLine));
+	}
+
+	// It is edited, a change at a time, as it is typed: each state is
+	// checked or superseded, and the last, which is right, has none.
+	var n = ed.count(app);
+	var version = 2;
+	for text in [
+		strings.replace(broken, "unitt();", "uni", 1),
+		strings.replace(broken, "unitt();", "unit(", 1),
+		strings.replace(broken, "unitt();", "unit()", 1),
+		ShapesApp,
+	] {
+		ed.change(app, version, text);
+		version++;
+	}
+	// A request is answered after the changes before it, with the last
+	// text: hover on unit, which the first texts do not have whole.
+	val unitLine, unitCol = lineOf(ShapesApp, "shapes.unit");
+	val hover = str(ed.call("textDocument/hover", at(app, unitLine, unitCol - 1)));
+	if !strings.contains(hover, "fn shapes.unit() shapes.Square") {
+		t.error(fmt.sprintf("hover on unit = %s, want its signature, fn shapes.unit() shapes.Square", hover));
+	}
+	d = ed.diagnostics(app, n);
+	for d != "[]" {
+		// (The states between may have been published first.)
+		d = ed.diagnostics(app, ed.count(app));
+	}
+
+	// Completion after shapes. offers the package's pub names.
+	val got = labels(ed.call("textDocument/completion", at(app, unitLine, unitCol - len("unit"))));
+	for want in ["unit", "Square", "Sides"] {
+		if !got.contains(want) {
+			t.error(fmt.sprintf("completion after shapes. = %v, want %s", got, want));
+		}
+	}
+
+	// The definition of unit is in the other package's file.
+	val def = str(ed.call("textDocument/definition", at(app, unitLine, unitCol - 1)));
+	val declLine, _ = lineOf(ShapesSrc, "pub fn unit");
+	// (The path may be the real one of a linked directory: /private/var.)
+	if !strings.contains(def, "/lib/shapes/shapes.gl\"") || !strings.contains(def, fmt.sprintf(`"line":%d`, declLine)) {
+		t.error(fmt.sprintf("definition of shapes.unit = %s, want shapes.gl line %d", def, declLine));
+	}
+
+	// Its references, asked at the declaration, include the two uses in
+	// the package that imports by import geo.shapes;.
+	ed.open(lib, ShapesSrc);
+	val _, declCol = lineOf(ShapesSrc, "pub fn unit");
+	val refs = elems(ed.call("textDocument/references", obj({"textDocument": docOf(lib), "position": pos(declLine, declCol - 1), "context": obj({"includeDeclaration": jbool(true)})})));
+	val inApp = len(refs.filter(r => getStr(r, "uri") == pathToURI(app)).collect());
+	if len(refs) != 3 || inApp != 2 {
+		t.error(fmt.sprintf("references of unit = %d, %d of them in main.gl; want 3 and 2", len(refs), inApp));
+	}
+
+	// The file's symbols are its declarations.
+	val syms = str(ed.call("textDocument/documentSymbol", obj({"textDocument": docOf(lib)})));
+	for want in [`"name":"Sides"`, `"name":"Square"`, `"name":"area"`, `"name":"unit"`] {
+		if !strings.contains(syms, want) {
+			t.error(fmt.sprintf("document symbols of shapes.gl = %s, want %s", syms, want));
+		}
+	}
+
+	// Renaming it edits both files.
+	val renamed = ed.call("textDocument/rename", obj({"textDocument": docOf(lib), "position": pos(declLine, declCol - 1), "newName": jstr("one")}));
+	if editsIn(renamed, lib) != 1 || editsIn(renamed, app) != 2 {
+		t.error(fmt.sprintf("rename of unit = %s, want 1 edit in shapes.gl and 2 in main.gl", str(renamed)));
+	}
+
+	// Formatting: a file that is formatted has no edits, and one that
+	// is not gets its formatted text.
+	val f = str(ed.call("textDocument/formatting", obj({"textDocument": docOf(app), "options": obj({"tabSize": jint(4), "insertSpaces": jbool(false)})})));
+	if f != "[]" {
+		t.error(fmt.sprintf("formatting a formatted file = %s, want no edits", f));
+	}
+	val ragged = strings.replace(ShapesApp, "\tval s = ", "      val s = ", 1);
+	n = ed.count(app);
+	ed.change(app, version, ragged);
+	version++;
+	val formatted = elems(ed.call("textDocument/formatting", obj({"textDocument": docOf(app), "options": obj({"tabSize": jint(4), "insertSpaces": jbool(false)})})));
+	if len(formatted) != 1 || getStr(formatted[0], "newText") != ShapesApp {
+		t.error(fmt.sprintf("formatting = %s, want one edit whose text is the formatted file", str(jarr(formatted))));
+	}
+	_ = ed.diagnostics(app, n);
+
+	// A quick fix: fmt.Println is written fmt.println.
+	n = ed.count(app);
+	val cased = strings.replace(ShapesApp, "fmt.println", "fmt.Println", 1);
+	ed.change(app, version, cased);
+	version++;
+	d = ed.diagnostics(app, n);
+	if !strings.contains(d, "write fmt.println, not fmt.Println") {
+		t.error(fmt.sprintf("diagnostics = %s, want write fmt.println, not fmt.Println", d));
+	}
+	val printLine, _ = lineOf(cased, "fmt.Println");
+	val actions = ed.call("textDocument/codeAction", obj({
+		"textDocument": docOf(app),
+		"range": obj({"start": pos(printLine, 0), "end": pos(printLine, 0)}),
+		"context": obj({"diagnostics": jarr([])}),
+	}));
+	val fixed = applyEdits(t, cased, actions, pathToURI(app), "Write fmt.println");
+	if fixed != ShapesApp {
+		t.error(fmt.sprintf("the quick fix of fmt.Println gives\n%s\nwant\n%s\nfrom %s", fixed, ShapesApp, str(actions)));
+	}
+
+	// The file is saved with the error in it, then closed: the server
+	// goes by the file on disk from then on, where the error now is.
+	writeFile(t, app, cased);
+	n = ed.count(app);
+	ed.notify("textDocument/didSave", obj({"textDocument": docOf(app)}));
+	d = ed.diagnostics(app, n);
+	if !strings.contains(d, "write fmt.println, not fmt.Println") {
+		t.error(fmt.sprintf("diagnostics after didSave = %s, want the error still", d));
+	}
+	// Closed, and the file put right on disk behind the server's back:
+	// the next check reads it.
+	writeFile(t, app, ShapesApp);
+	n = ed.count(app);
+	ed.notify("textDocument/didClose", obj({"textDocument": docOf(app)}));
+	d = ed.diagnostics(app, n);
+	if d != "[]" {
+		t.error(fmt.sprintf("diagnostics after didClose = %s, want none: the file on disk is right", d));
+	}
+
+	// An unknown request is answered with an error, and the server
+	// carries on.
+	ed.id++;
+	ed.send(jobj([("jsonrpc", jstr("2.0")), ("id", jint(ed.id)), ("method", jstr("gloss/noSuchMethod")), ("params", obj({}))]));
+	for {
+		val msg = ed.next("the answer to an unknown method");
+		if isSome(msg.field("id")) && getInt(msg, "id") == ed.id {
+			if getInt(msg, "error.code") != -32601 {
+				t.error(fmt.sprintf("an unknown method is answered %s, want error -32601", str(msg)));
+			}
+			break;
+		}
+	}
+
+	// shutdown is answered null, and after exit the process ends with
+	// status 0.
+	val r = str(ed.call("shutdown", jnull()));
+	if r != "null" {
+		t.error(fmt.sprintf("shutdown = %s, want null", r));
+	}
+	ed.notify("exit", jnull());
+	val exit, logged = ed.exit();
+	if exit.code != 0 || exit.signal != 0 {
+		t.error(fmt.sprintf("after shutdown and exit the server ended with status %d (signal %d), want 0", exit.code, exit.signal));
+	}
+	// (A request that panics is answered, and logged there.)
+	if logged != "" {
+		t.error("the server wrote to its standard error:\n" + logged);
+	}
+}
+
+// testShippedServerExitStatus checks how the server ends without a
+// shutdown: exit alone is status 1, as the protocol says, and so that
+// an editor can tell; and the end of its input, an editor that went
+// away, ends it too.
+pub fn testShippedServerExitStatus(t: *testing.T) {
+	needsToolchain(t);
+	val dir = module(t, "acme/m");
+	var ed = startEditor(t, dir, 30 * time.Second);
+	_ = ed.call("initialize", obj({"capabilities": obj({})}));
+	ed.notify("exit", jnull());
+	var exit, logged = ed.exit();
+	if exit.code != 1 || !strings.contains(logged, "exit without shutdown") {
+		t.error(fmt.sprintf("exit without shutdown: status %d (signal %d), saying %q; want 1, and why", exit.code, exit.signal, logged));
+	}
+	ed = startEditor(t, dir, 30 * time.Second);
+	_ = ed.call("initialize", obj({"capabilities": obj({})}));
+	exit, logged = ed.exit();
+	if exit.code != 0 || exit.signal != 0 || logged != "" {
+		t.error(fmt.sprintf("the end of input: status %d (signal %d), saying %q; want 0 and nothing", exit.code, exit.signal, logged));
+	}
+}
