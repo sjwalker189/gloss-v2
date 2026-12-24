@@ -1,0 +1,155 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package lsp;
+
+import std.fmt;
+import std.fs;
+import std.internal.strings;
+import std.testing;
+
+import compiler.internal.importpath;
+import compiler.syntax;
+
+// fuzzAccepted changes programs in ways that often leave them
+// programs (a name for another, a number, an operator, a statement
+// moved, removed or added) and, for each the checker accepts, builds it:
+// what the checker accepts the rest of the compiler compiles. A crash,
+// an internal compiler error, or an error only the back end reports is
+// a bug: the checker should have refused the program, or the unit's
+// writer should have had code for it.
+//
+// The checker runs here, in the test; only the programs it accepts are
+// built, so most of the time goes to those.
+//
+// gloss test -run=FuzzAccepted -fuzz=FuzzAccepted ./cmd/glossc/lsp
+// fuzzes it, from the run tests of compiler/tests and the programs of
+// testdata/fuzz/FuzzAccepted (the smallest programs found to reach each
+// place the unit's writer stopped: scripts/check-notpanic.sh).
+pub fn fuzzAccepted(f: *testing.F) {
+	f.add("package main;\n\nimport std.fmt;\n\nfn gen() Iterator<int> {\n\tyield 1;\n\tyield 2;\n}\n\nfn main() {\n\tval xs = [1, 2, 3];\n\tfor x in gen() {\n\t\tif x > 1 {\n\t\t\tbreak;\n\t\t}\n\t\tfmt.println(x, xs[0]);\n\t}\n}\n");
+	if testing.fuzzing() {
+		var paths: List<string>;
+		for e in fs.walk(importpath.treeFile(goroot(), "compiler/tests"), "*.gl").collect().unwrap([]) {
+			if !strings.hasSuffix(e.path, "_err.gl") {
+				paths.push(e.path);
+			}
+		}
+		paths.sortBy((a, b) => strings.compare(a, b));
+		for p in paths {
+			val text = readText(p);
+			// (One file, and no program of its own packages.)
+			if text != "" && strings.hasPrefix(text, "// run\n") {
+				f.add(text);
+			}
+		}
+	}
+	f.mutate((r: *testing.FuzzRand, src: string) => mutateValid(r, src));
+	f.fuzz((t: *testing.T, src: string) => {
+		if !isFile(fs.join(goroot(), "bin", "gloss")) {
+			return;
+		}
+		val dir = module(t, "acme/fuzz");
+		writeFile(t, fs.join(dir, "main.gl"), src);
+		checkPanicHook = Some((r: any, stack: string) => { t.error(fmt.sprintf("check: panic: %v\n%s", r, stack)); });
+		defer fn() { checkPanicHook = None; }();
+		if len(serverErrors(dir)) > 0 {
+			return; // refused: there is nothing to compile
+		}
+		val out = build(dir);
+		if val Some(why) = crashed(out) {
+			t.fatal("the checker accepts a program gloss build crashes on:\n" + why);
+		}
+		if val Some(why) = disagreement(dir, out) {
+			t.error(`the checker accepts a program gloss build refuses: ${why}`);
+		}
+	});
+}
+
+// snippets are statements put into a function's body: the forms the
+// unit's writer has had no code for in one place or another.
+var snippets: List<string> = [
+	"defer fmt.println(1);",
+	"break;",
+	"continue;",
+	"return;",
+	"yield 1;",
+	"echo 1;",
+	"val zz = 1;",
+	"for qq in 3 { }",
+	"loop { break; }",
+	"if true { }",
+	"match 1 { _ => {} }",
+	"defer { }",
+];
+
+// mutateValid returns src changed in a way that often leaves it a
+// program.
+fn mutateValid(rng: *testing.FuzzRand, src: string) string {
+	var s = src;
+	for _ in 1 + rng.intn(2) {
+		val toks = syntax.tokenize(s).filter(tk => !syntax.isTrivia(tk.kind) && tk.kind != syntax.TokenKind.EOF).collect();
+		if len(toks) == 0 {
+			return s;
+		}
+		var lines = strings.split(s, "\n");
+		// (Lines that are statements: the changes keep the braces.)
+		var stmts: List<int>;
+		for i, l in lines {
+			if strings.hasSuffix(strings.trimSpace(l), ";") && strings.hasPrefix(l, "\t") {
+				stmts.push(i);
+			}
+		}
+		match rng.intn(9) {
+			0 | 1 => s = swapToken(rng, s, toks, [syntax.TokenKind.Ident], []),
+			2 => s = swapToken(rng, s, toks, [syntax.TokenKind.Int], ["0", "1", "255", "1 << 40", "3"]),
+			3 => s = swapToken(rng, s, toks, [syntax.TokenKind.TypeIdent], ["int", "string", "any"]),
+			4 => {
+				// an operator for another
+				val ops = ["+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=", "&&", "||", "|>", "??"];
+				val of = toks.filter(tk => ops.contains(s[tk.start:tk.start + tk.len])).collect();
+				if len(of) > 0 {
+					val at = of[rng.intn(len(of))];
+					s = s[:at.start] + ops[rng.intn(len(ops))] + s[at.start + at.len:];
+				}
+			},
+			5 => if len(stmts) > 0 {
+				// remove a statement
+				val l = stmts[rng.intn(len(stmts))];
+				s = strings.join(lines[:l].concat(lines[l + 1:]), "\n");
+			},
+			6 => if len(stmts) > 1 {
+				// one statement where another is
+				val a = stmts[rng.intn(len(stmts))];
+				val b = stmts[rng.intn(len(stmts))];
+				val la = lines[a];
+				lines[a] = lines[b];
+				lines[b] = la;
+				s = strings.join(lines, "\n");
+			},
+			_ => if len(stmts) > 0 {
+				// a statement added after another
+				val l = stmts[rng.intn(len(stmts))];
+				val indent = lines[l][:len(lines[l]) - len(strings.trimLeft(lines[l], "\t"))];
+				s = strings.join(lines[:l + 1].concat([indent + snippets[rng.intn(len(snippets))]]).concat(lines[l + 1:]), "\n");
+			},
+		}
+	}
+	return s;
+}
+
+// swapToken returns s with one of its tokens of kinds replaced by the
+// text of another of them, or one of extra.
+fn swapToken(rng: *testing.FuzzRand, s: string, toks: List<syntax.Token>, kinds: List<syntax.TokenKind>, extra: List<string>) string {
+	val of = toks.filter(tk => kinds.contains(tk.kind)).collect();
+	if len(of) == 0 {
+		return s;
+	}
+	val at = of[rng.intn(len(of))];
+	var with = extra.concat();
+	for tk in of {
+		with.push(s[tk.start:tk.start + tk.len]);
+	}
+	return s[:at.start] + with[rng.intn(len(with))] + s[at.start + at.len:];
+}
