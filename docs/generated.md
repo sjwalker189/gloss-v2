@@ -23,9 +23,12 @@ the same grammar); CI's machines do not have it, so there the parser is
 not checked. Run `scripts/check-generated.sh` on a machine that has it
 after changing `grammar.js`.
 
-The two sites (`docs/byexample/site`, `docs/reference/site`) are also
-generated, by `docs/byexample/gen` and `docs/reference/gen`; they are
-HTML, not source, and this check does not cover them.
+The reference's pages are the same bytes wherever they are made: its
+generator reads the library as it is for linux/amd64, since a page lists
+its package's files and some packages have files of one platform.
+
+The site of Gloss by Example (`docs/byexample/site`) is also generated,
+by `docs/byexample/gen`; this check does not cover it.
 
 No other `.gl`, `.s` or `.h` file may carry the `DO NOT EDIT` header:
 the check fails on one. A new generator is added to

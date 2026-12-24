@@ -93,8 +93,13 @@ fi
 incopy docs/reference docs/byexample/site/site.css
 rm -rf "$work/copy/docs/reference/site"
 if ! (cd docs/reference && gloss run ./gen -check) >"$work/out" 2>&1; then
-	echo "check-generated.sh: docs/reference: doc comments of gloss/std have [links] that name nothing (cd docs/reference && gloss run ./gen -check):" >&2
-	grep '^unresolved' "$work/out" | sed 's/^/  /' >&2 || sed 's/^/  /' "$work/out" >&2
+	if grep '^unresolved' "$work/out" >"$work/links"; then
+		echo "check-generated.sh: docs/reference: doc comments of gloss/std have [links] that name nothing (cd docs/reference && gloss run ./gen -check):" >&2
+		sed 's/^/  /' "$work/links" >&2
+	else
+		echo "check-generated.sh: docs/reference: its generator failed (cd docs/reference && gloss run ./gen -check):" >&2
+		sed 's/^/  /' "$work/out" >&2
+	fi
 	status=1
 elif ! (cd "$work/copy/docs/reference" && gloss run ./gen) >"$work/err" 2>&1; then
 	echo "check-generated.sh: docs/reference/site: its generator failed (cd docs/reference && gloss run ./gen):" >&2
