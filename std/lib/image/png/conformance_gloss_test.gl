@@ -1,0 +1,456 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package png;
+
+// Conformance to the PNG specification (ISO/IEC 15948), in the
+// categories of Willem van Schaik's PngSuite: every colour type and bit
+// depth, interlaced and not, each filter, odd sizes, transparency,
+// chunks in pieces and chunks to skip, and files that are corrupt and
+// must be refused. No file of PngSuite is here: the images are made by
+// the encoder below, which is written from the specification and shares
+// nothing with the package's own, and their pixels are worked out from
+// the same samples by another road.
+
+import std.compress;
+import std.fmt;
+import std.test;
+import std.testing;
+
+// An image to make.
+struct Spec {
+	w: int,
+	h: int,
+	depth: int,
+	colorType: int,
+	interlaced: bool,
+	filter: int, // 0 to 4, or 5 for each in turn
+	entries: int, // of the palette
+	alphas: int, // of the palette's entries with an alpha in tRNS
+	key: bool, // gray and RGB: a tRNS chunk naming the sample of pixel (0, 0)
+}
+
+impl Spec {
+	fn channels(self) int {
+		return match self.colorType {
+			2 => 3,
+			4 => 2,
+			6 => 4,
+			_ => 1,
+		};
+	}
+
+	// sample is the value of channel c of the pixel at (x, y).
+	fn sample(self, x: int, y: int, c: int) int {
+		val v = x * 7 + y * 13 + c * 29 + x * y + (x ^ y) * 257;
+		if self.colorType == 3 {
+			return v % min(self.entries, 1 << self.depth);
+		}
+		return v & (1 << self.depth - 1);
+	}
+
+	fn name(self) string {
+		return fmt.sprintf("%dx%d type %d depth %d interlaced %v filter %d", self.w, self.h, self.colorType, self.depth, self.interlaced, self.filter);
+	}
+}
+
+// The palette's entry i.
+fn paletteEntry(i: int) (u8, u8, u8) { return (u8(i * 3 + 1), u8(255 - i), u8(i * 31)); }
+
+fn paletteAlpha(i: int) u8 { return u8(i * 40); }
+
+fn scaleTo8(v: int, depth: int) u8 {
+	if depth == 16 {
+		return u8(v >> 8);
+	}
+	if depth == 8 {
+		return u8(v);
+	}
+	return u8(v * 255 / (1 << depth - 1));
+}
+
+// expected returns the RGBA pixels a decoder must give for s.
+fn expected(s: Spec) List<u8> {
+	var out = make(List<u8>, 4 * s.w * s.h);
+	for y in s.h {
+		for x in s.w {
+			val o = 4 * (y * s.w + x);
+			val a = s.sample(x, y, 0);
+			match s.colorType {
+				0 => {
+					val v = scaleTo8(a, s.depth);
+					out[o], out[o + 1], out[o + 2], out[o + 3] = v, v, v, 255;
+					if s.key && a == s.sample(0, 0, 0) {
+						out[o + 3] = 0;
+					}
+				},
+				2 => {
+					val g = s.sample(x, y, 1);
+					val b = s.sample(x, y, 2);
+					out[o], out[o + 1], out[o + 2], out[o + 3] = scaleTo8(a, s.depth), scaleTo8(g, s.depth), scaleTo8(b, s.depth), 255;
+					if s.key && a == s.sample(0, 0, 0) && g == s.sample(0, 0, 1) && b == s.sample(0, 0, 2) {
+						out[o + 3] = 0;
+					}
+				},
+				3 => {
+					val r, g, b = paletteEntry(a);
+					out[o], out[o + 1], out[o + 2], out[o + 3] = r, g, b, if a < s.alphas { paletteAlpha(a) } else { 255 };
+				},
+				4 => {
+					val v = scaleTo8(a, s.depth);
+					out[o], out[o + 1], out[o + 2], out[o + 3] = v, v, v, scaleTo8(s.sample(x, y, 1), s.depth);
+				},
+				_ => {
+					for c in 4 {
+						out[o + c] = scaleTo8(s.sample(x, y, c), s.depth);
+					}
+				},
+			}
+		}
+	}
+	return out;
+}
+
+fn refPaeth(a: int, b: int, c: int) int {
+	val p = a + b - c;
+	val pa = if p > a { p - a } else { a - p };
+	val pb = if p > b { p - b } else { b - p };
+	val pc = if p > c { p - c } else { c - p };
+	if pa <= pb && pa <= pc {
+		return a;
+	}
+	return if pb <= pc { b } else { c };
+}
+
+// passData returns the filtered rows of the pixels (x0 + i*dx, y0 +
+// j*dy) of s: one pass, or with (0, 0, 1, 1) the whole image.
+fn passData(s: Spec, x0: int, y0: int, dx: int, dy: int) List<u8> {
+	val w = (s.w - x0 + dx - 1) / dx;
+	val h = (s.h - y0 + dy - 1) / dy;
+	var out: List<u8> = [];
+	if w <= 0 || h <= 0 {
+		return out;
+	}
+	val bits = s.channels() * s.depth;
+	val n = (w * bits + 7) / 8;
+	val bpp = max(1, bits / 8);
+	var prev = make(List<u8>, n);
+	for j in h {
+		var row = make(List<u8>, n);
+		var bit = 0;
+		for i in w {
+			for c in s.channels() {
+				val v = s.sample(x0 + i * dx, y0 + j * dy, c);
+				if s.depth == 16 {
+					row[bit / 8] = u8(v >> 8);
+					row[bit / 8 + 1] = u8(v);
+				} else if s.depth == 8 {
+					row[bit / 8] = u8(v);
+				} else {
+					row[bit / 8] |= u8(v << (8 - s.depth - bit % 8));
+				}
+				bit += s.depth;
+			}
+		}
+		val filter = if s.filter == 5 { j % 5 } else { s.filter };
+		out.push(u8(filter));
+		for i in n {
+			val left = if i >= bpp { int(row[i - bpp]) } else { 0 };
+			val up = int(prev[i]);
+			val upLeft = if i >= bpp { int(prev[i - bpp]) } else { 0 };
+			val predicted = match filter {
+				1 => left,
+				2 => up,
+				3 => (left + up) / 2,
+				4 => refPaeth(left, up, upLeft),
+				_ => 0,
+			};
+			out.push(u8(int(row[i]) - predicted));
+		}
+		prev = row;
+	}
+	return out;
+}
+
+fn be(n: int) List<u8> { return [u8(n >> 24), u8(n >> 16), u8(n >> 8), u8(n)]; }
+
+fn refChunk(kind: string, body: List<u8>) List<u8> {
+	val tagged = append(List<u8>(kind), ...body);
+	return append(append(be(len(body)), ...tagged), ...be(int(compress.crc32(Bytes(tagged)))));
+}
+
+fn ihdr(w: int, h: int, depth: int, colorType: int, interlace: int = 0, compression: int = 0, filter: int = 0) List<u8> {
+	return refChunk("IHDR", append(append(be(w), ...be(h)), u8(depth), u8(colorType), u8(compression), u8(filter), u8(interlace)));
+}
+
+fn file(chunks: ...List<u8>) Bytes {
+	var out = List<u8>(signature);
+	for c in chunks {
+		out = append(out, ...c);
+	}
+	return Bytes(out);
+}
+
+// imageData returns the image data of s, not yet compressed.
+fn imageData(s: Spec) List<u8> {
+	if !s.interlaced {
+		return passData(s, 0, 0, 1, 1);
+	}
+	var out: List<u8> = [];
+	val x0 = [0, 4, 0, 2, 0, 1, 0];
+	val y0 = [0, 0, 4, 0, 2, 0, 1];
+	val stepX = [8, 8, 4, 4, 2, 2, 1];
+	val stepY = [8, 8, 8, 4, 4, 2, 2];
+	for p in 7 {
+		out = append(out, ...passData(s, x0[p], y0[p], stepX[p], stepY[p]));
+	}
+	return out;
+}
+
+fn zlib(raw: List<u8>) List<u8> { return List<u8>(compress.encode(Bytes(raw), compress.Format.Zlib)); }
+
+// extras returns the PLTE and tRNS chunks of s.
+fn extras(s: Spec) List<List<u8>> {
+	var out: List<List<u8>> = [];
+	if s.colorType == 3 {
+		var plte: List<u8> = [];
+		for i in s.entries {
+			val r, g, b = paletteEntry(i);
+			plte = append(plte, r, g, b);
+		}
+		out.push(refChunk("PLTE", plte));
+		if s.alphas > 0 {
+			var trns: List<u8> = [];
+			for i in s.alphas {
+				trns.push(paletteAlpha(i));
+			}
+			out.push(refChunk("tRNS", trns));
+		}
+	} else if s.key {
+		var trns: List<u8> = [];
+		for c in s.channels() {
+			val v = s.sample(0, 0, c);
+			trns = append(trns, u8(v >> 8), u8(v));
+		}
+		out.push(refChunk("tRNS", trns));
+	}
+	return out;
+}
+
+fn pngOf(s: Spec) Bytes {
+	var chunks: List<List<u8>> = [ihdr(s.w, s.h, s.depth, s.colorType, if s.interlaced { 1 } else { 0 })];
+	chunks = append(chunks, ...extras(s));
+	chunks.push(refChunk("IDAT", zlib(imageData(s))));
+	chunks.push(refChunk("IEND", []));
+	return file(...chunks);
+}
+
+fn checkDecodes(t: *testing.T, name: string, data: Bytes, s: Spec) {
+	match decode(data) {
+		Ok(img) => sameImage(t, name, img, s.w, s.h, Bytes(expected(s))),
+		Err(e) => t.error(`${name}: ${e}`),
+	}
+}
+
+// The colour types with the bit depths each may have.
+fn formats() List<(int, int)> {
+	return [(0, 1), (0, 2), (0, 4), (0, 8), (0, 16), (2, 8), (2, 16), (3, 1), (3, 2), (3, 4), (3, 8), (4, 8), (4, 16), (6, 8), (6, 16)];
+}
+
+// Every colour type and depth, interlaced and not, with each filter, at
+// sizes that leave some of Adam7's passes empty or one pixel wide.
+pub fn testConformanceFormats(t: *testing.T) {
+	var count = 0;
+	for f in formats() {
+		for size in [(1, 1), (2, 3), (3, 1), (5, 7), (8, 8), (9, 17), (33, 2)] {
+			for interlaced in [false, true] {
+				for filter in 6 {
+					val s = Spec(w: size.0, h: size.1, depth: f.1, colorType: f.0, interlaced: interlaced, filter: filter, entries: 200);
+					checkDecodes(t, s.name(), pngOf(s), s);
+					count++;
+				}
+			}
+		}
+	}
+	test.eq(t, count, 15 * 7 * 2 * 6);
+}
+
+// Transparency: a palette's alphas, for all, some or one of its
+// entries, and the one transparent colour of gray and RGB images.
+pub fn testConformanceTransparency(t: *testing.T) {
+	for interlaced in [false, true] {
+		for alphas in [1, 3, 16] {
+			for depth in [4, 8] {
+				val s = Spec(w: 9, h: 6, depth: depth, colorType: 3, interlaced: interlaced, filter: 5, entries: 16, alphas: alphas);
+				checkDecodes(t, s.name() + " palette alphas", pngOf(s), s);
+			}
+		}
+		for f in [(0, 1), (0, 2), (0, 4), (0, 8), (0, 16), (2, 8), (2, 16)] {
+			val s = Spec(w: 11, h: 5, depth: f.1, colorType: f.0, interlaced: interlaced, filter: 5, key: true);
+			checkDecodes(t, s.name() + " transparent colour", pngOf(s), s);
+		}
+	}
+	// A palette of one entry, and of 256.
+	for entries in [1, 2, 256] {
+		val s = Spec(w: 20, h: 14, depth: 8, colorType: 3, filter: 4, entries: entries, alphas: entries);
+		checkDecodes(t, fmt.sprintf("palette of %d", entries), pngOf(s), s);
+	}
+	// An index past the palette's end is opaque black.
+	val img = test.ok(t, decode(file(ihdr(2, 1, 8, 3), refChunk("PLTE", [9, 9, 9, 8, 8, 8]), refChunk("IDAT", zlib([0, 1, 7])), refChunk("IEND", []))));
+	test.eq(t, List<u8>(img.pixels), [8, 8, 8, 255, 0, 0, 0, 255]);
+}
+
+// The image data in IDAT chunks of every size, empty ones too, and
+// chunks a decoder is to skip around them.
+pub fn testConformanceChunks(t: *testing.T) {
+	val s = Spec(w: 23, h: 9, depth: 8, colorType: 6, interlaced: true, filter: 5);
+	val data = zlib(imageData(s));
+	for size in [1, 2, 7, 100, len(data) - 1] {
+		var chunks: List<List<u8>> = [ihdr(s.w, s.h, s.depth, s.colorType, 1)];
+		var rest = data;
+		for len(rest) > 0 {
+			val n = min(size, len(rest));
+			chunks.push(refChunk("IDAT", rest[:n]));
+			chunks.push(refChunk("IDAT", []));
+			rest = rest[n:];
+		}
+		chunks.push(refChunk("IEND", []));
+		checkDecodes(t, fmt.sprintf("IDAT chunks of %d", size), file(...chunks), s);
+	}
+	val text = refChunk("tEXt", List<u8>("Title\x00a title"));
+	val gamma = refChunk("gAMA", be(45455));
+	val private = refChunk("zzZz", [1, 2, 3]);
+	val time = refChunk("tIME", [7, 234, 12, 24, 1, 2, 3]);
+	val idat = refChunk("IDAT", data);
+	val head = ihdr(s.w, s.h, s.depth, s.colorType, 1);
+	val end = refChunk("IEND", []);
+	checkDecodes(t, "chunks to skip", file(head, gamma, text, private, idat, time, text, end), s);
+	// Bytes after IEND are not the image's.
+	checkDecodes(t, "bytes after IEND", Bytes(append(List<u8>(file(head, idat, end)), ...List<u8>("trailing"))), s);
+	// A chunk that must be understood and isn't (its name's first letter
+	// is upper case).
+	test.eqErr(t, decode(file(head, refChunk("ZZzz", [1]), idat, end)), Unsupported("chunk ZZzz"));
+	// Data after what the image needs is not read: here 50 MB of it,
+	// which a decoder that decompressed first and looked after would
+	// make room for.
+	val one = Spec(w: 1, h: 1, depth: 8, colorType: 0);
+	val bomb = append(imageData(one), ...make(List<u8>, 50 << 20));
+	checkDecodes(t, "data after the image's", file(ihdr(1, 1, 8, 0), refChunk("IDAT", zlib(bomb)), end), one);
+}
+
+struct Corrupt {
+	name: string,
+	data: Bytes,
+}
+
+// Files that are not PNG images, or not ones this package reads: every
+// one is an error, none a panic, and none is paid for by its claims.
+pub fn testConformanceCorrupt(t: *testing.T) {
+	val s = Spec(w: 4, h: 3, depth: 8, colorType: 2);
+	val raw = imageData(s);
+	val idat = refChunk("IDAT", zlib(raw));
+	val head = ihdr(4, 3, 8, 2);
+	val end = refChunk("IEND", []);
+	val good = file(head, idat, end);
+	checkDecodes(t, "the good file", good, s);
+	val sig = List<u8>(signature);
+	val after = List<u8>(good)[8:];
+	val with = (b: List<u8>) => Bytes(append(append(List<u8>([]), ...b), ...after));
+	var badCrc = List<u8>(good);
+	badCrc[len(badCrc) - 13] ^= 1; // the last byte of IDAT's checksum
+	var badAdler = zlib(raw);
+	badAdler[len(badAdler) - 1] ^= 1;
+	var badFilter = append(List<u8>([]), ...raw);
+	badFilter[13] = 5; // the second row's filter byte
+	var cases = [
+		Corrupt("empty", Bytes([])),
+		Corrupt("the signature alone", Bytes(sig)),
+		Corrupt("signature: the first byte's high bit lost", with([0x09, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'])),
+		Corrupt("signature: line ends made LF", with([0x89, 'P', 'N', 'G', '\n', 0x1a, '\n'])),
+		Corrupt("signature: line ends made CR LF", with([0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\r', '\n'])),
+		Corrupt("signature: no control-Z", with([0x89, 'P', 'N', 'G', '\r', '\n', '\n'])),
+		Corrupt("signature: MNG's", with([0x8a, 'M', 'N', 'G', '\r', '\n', 0x1a, '\n'])),
+		Corrupt("no IHDR", file(idat, end)),
+		Corrupt("IHDR second", file(refChunk("gAMA", be(1)), head, idat, end)),
+		Corrupt("IHDR twice", file(head, head, idat, end)),
+		Corrupt("IHDR twice, of another size", file(head, ihdr(1, 1, 8, 2), idat, end)),
+		Corrupt("no IDAT", file(head, end)),
+		Corrupt("an empty IDAT alone", file(head, refChunk("IDAT", []), end)),
+		Corrupt("no IEND", file(head, idat)),
+		Corrupt("IHDR of 12 bytes", file(refChunk("IHDR", make(List<u8>, 12)), idat, end)),
+		Corrupt("IHDR of 14 bytes", file(refChunk("IHDR", append(append(be(4), ...be(3)), 8, 2, 0, 0, 0, 0)), idat, end)),
+		Corrupt("width 0", file(ihdr(0, 3, 8, 2), idat, end)),
+		Corrupt("height 0", file(ihdr(4, 0, 8, 2), idat, end)),
+		Corrupt("width 2^31", file(ihdr(1 << 31, 3, 8, 2), idat, end)),
+		Corrupt("width 2^32 - 1", file(ihdr(0xffffffff, 3, 8, 2), idat, end)),
+		Corrupt("width 2^24 + 1", file(ihdr(1 << 24 + 1, 1, 8, 2), idat, end)),
+		Corrupt("2^30 pixels", file(ihdr(1 << 15, 1 << 15, 8, 2), idat, end)),
+		Corrupt("compression method 1", file(ihdr(4, 3, 8, 2, 0, 1), idat, end)),
+		Corrupt("filter method 1", file(ihdr(4, 3, 8, 2, 0, 0, 1), idat, end)),
+		Corrupt("interlace method 2", file(ihdr(4, 3, 8, 2, 2), idat, end)),
+		Corrupt("IDAT's checksum", Bytes(badCrc)),
+		Corrupt("a chunk longer than the file", Bytes(append(List<u8>(file(head)), 0, 0, 1, 0, 'I', 'D', 'A', 'T', 1, 2, 3))),
+		Corrupt("a chunk of 2^31 bytes", Bytes(append(List<u8>(file(head)), 0x80, 0, 0, 0, 'I', 'D', 'A', 'T', 1, 2, 3, 4))),
+		Corrupt("a chunk of 2^32 - 1 bytes", Bytes(append(List<u8>(file(head)), 0xff, 0xff, 0xff, 0xff, 'I', 'D', 'A', 'T', 1, 2, 3, 4))),
+		Corrupt("image data that isn't zlib's", file(head, refChunk("IDAT", [1, 2, 3, 4, 5, 6, 7, 8]), end)),
+		Corrupt("image data cut short", file(head, refChunk("IDAT", zlib(raw)[:20]), end)),
+		Corrupt("image data's checksum", file(head, refChunk("IDAT", badAdler), end)),
+		Corrupt("a row missing", file(head, refChunk("IDAT", zlib(raw[:len(raw) - 13])), end)),
+		Corrupt("a byte missing", file(head, refChunk("IDAT", zlib(raw[:len(raw) - 1])), end)),
+		Corrupt("no image data in the stream", file(head, refChunk("IDAT", zlib([])), end)),
+		Corrupt("filter type 5", file(head, refChunk("IDAT", zlib(badFilter)), end)),
+		Corrupt("indexed with no palette", file(ihdr(4, 3, 8, 3), refChunk("IDAT", zlib(make(List<u8>, 15))), end)),
+		Corrupt("a palette of 4 bytes", file(ihdr(4, 3, 8, 3), refChunk("PLTE", [1, 2, 3, 4]), refChunk("IDAT", zlib(make(List<u8>, 15))), end)),
+		Corrupt("an empty palette", file(ihdr(4, 3, 8, 3), refChunk("PLTE", []), refChunk("IDAT", zlib(make(List<u8>, 15))), end)),
+		Corrupt("a palette of 257 entries", file(ihdr(4, 3, 8, 3), refChunk("PLTE", make(List<u8>, 3 * 257)), refChunk("IDAT", zlib(make(List<u8>, 15))), end)),
+		Corrupt("more alphas than palette entries", file(ihdr(4, 3, 8, 3), refChunk("PLTE", [1, 2, 3]), refChunk("tRNS", [1, 2]), refChunk("IDAT", zlib(make(List<u8>, 15))), end)),
+		Corrupt("alphas before the palette", file(ihdr(4, 3, 8, 3), refChunk("tRNS", [1]), refChunk("PLTE", [1, 2, 3]), refChunk("IDAT", zlib(make(List<u8>, 15))), end)),
+		Corrupt("a transparent gray of one byte", file(ihdr(4, 3, 8, 0), refChunk("tRNS", [1]), refChunk("IDAT", zlib(make(List<u8>, 15))), end)),
+		Corrupt("a transparent colour of 5 bytes", file(head, refChunk("tRNS", [0, 1, 0, 2, 0]), idat, end)),
+	];
+	// Each colour type that isn't one, and each depth a type can't have.
+	for colorType in 10 {
+		for depth in [0, 1, 2, 3, 4, 5, 7, 8, 16, 32, 99] {
+			if !formats().contains((colorType, depth)) {
+				cases.push(Corrupt(fmt.sprintf("colour type %d with depth %d", colorType, depth), file(ihdr(4, 3, depth, colorType), refChunk("PLTE", [1, 2, 3]), idat, end)));
+			}
+		}
+	}
+	for c in cases {
+		if val Ok(img) = decode(c.data) {
+			t.error(fmt.sprintf("%s: decoded as %dx%d", c.name, img.width, img.height));
+		}
+	}
+	// Cut short anywhere, it is an error.
+	for n in len(good) {
+		if decode(good[:n]).isOk() {
+			t.error(fmt.sprintf("the first %d of %d bytes decode", n, len(good)));
+		}
+	}
+	// One bit changed anywhere is an error: every byte is under a
+	// checksum, or is one.
+	for i in len(good) {
+		var flipped = List<u8>(good);
+		flipped[i] ^= 0x10;
+		if val Ok(img) = decode(Bytes(flipped)) {
+			t.error(fmt.sprintf("byte %d changed, and it decodes as %dx%d", i, img.width, img.height));
+		}
+	}
+}
+
+// An image as large as the package reads (2^28 pixels, a gigabyte once
+// decoded) costs nothing to claim: the header is 13 bytes. Without the
+// data to fill it, it is refused before anything of that size is made.
+pub fn testConformanceLargeClaims(t: *testing.T) {
+	val end = refChunk("IEND", []);
+	val small = refChunk("IDAT", zlib(make(List<u8>, 1000)));
+	for size in [(1 << 14, 1 << 14), (1 << 24, 16), (16, 1 << 24), (1 << 24, 1)] {
+		for f in [(6, 8), (6, 16), (0, 1), (2, 8)] {
+			for interlace in [0, 1] {
+				val r = decode(file(ihdr(size.0, size.1, f.1, f.0, interlace), small, end));
+				test.eqErr(t, r.map(i => (i.width, i.height)), Malformed("image data too short"));
+			}
+		}
+	}
+}
