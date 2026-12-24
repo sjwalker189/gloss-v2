@@ -1,0 +1,314 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ld;
+
+import std.fmt;
+import std.fs;
+import std.internal.strings;
+import std.process;
+import std.testing;
+
+import compiler.internal.debug.dwarf;
+import compiler.internal.debug.elf;
+import compiler.internal.debug.macho;
+
+// debugProgram is a program a debugger is shown: the comments name its
+// lines for the tests.
+const debugProgram = `package main;
+
+import std.fmt;
+import std.os;
+
+enum Shape {
+	Circle(r: f64),
+	Rect(w: f64, h: f64),
+	Empty,
+}
+
+fn area(s: Shape) f64 {
+	return match s { // area
+		Circle(r) => 3.14 * r * r,
+		Rect(w, h) => w * h,
+		Empty => 0,
+	};
+}
+
+fn main() { // main
+	var name = "gloss"; // name
+	if len(os.args()) > 100 {
+		name = "other";
+	}
+	val xs: List<int> = [1, 2, 3]; // xs
+	val ages: Map<string, int> = {"ada": 36, "alan": 41}; // ages
+	val some: Option<int> = Some(7); // some
+	val shape = Shape.Rect(w: 2, h: 3); // shape
+	fmt.println(name, xs, ages, some, area(shape)); // print
+} // end
+`;
+
+// lineOf returns the line of debugProgram that ends with the comment
+// // mark.
+fn debugLine(t: *testing.T, mark: string) int {
+	for i, line in strings.split(debugProgram, "\n") {
+		if strings.hasSuffix(line, "// " + mark) {
+			return i + 1;
+		}
+	}
+	t.fatal("debugProgram has no line marked " + mark);
+	return 0;
+}
+
+// A Debugged is a program built for a debugger (gloss build
+// -gcflags=all="-N -l", as Gloss by Example says to), and its debug
+// information.
+struct Debugged {
+	dir: string,
+	app: string,
+	data: *dwarf.Data,
+	// gdbScripts is the .debug_gdb_scripts section, if the program has
+	// one.
+	gdbScripts: List<byte>,
+}
+
+fn buildDebugged(t: *testing.T) Debugged {
+	val dir = fs.tempDir("glossdebug").expect("temp dir");
+	t.cleanup(() => { _ = fs.remove(dir, true); });
+	fs.write(fs.join(dir, "main.gl"), debugProgram).expect("write main.gl");
+	val app = fs.join(dir, "app");
+	match process.command("gloss", "build", "-gcflags=all=-N -l", "-o", app, "main.gl").dir(dir).run() {
+		Ok(out) => {
+			if out.code != 0 {
+				t.fatal(`gloss build: ${out.stderr}`);
+			}
+		},
+		Err(e) => t.fatal(`gloss build: ${e.error()}`),
+	}
+	if val mf, err = macho.Open(app); err == nil {
+		val d, err2 = mf.DWARF();
+		if err2 != nil {
+			t.fatal(`DWARF: ${err2}`);
+		}
+		var scripts: List<byte>;
+		// (A Mach-O section's name has sixteen bytes.)
+		val s = mf.Section("__debug_gdb_scri");
+		if s != nil {
+			scripts = s.Data().0;
+		}
+		mf.Close();
+		return Debugged(dir: dir, app: app, data: d, gdbScripts: scripts);
+	}
+	val ef, err = elf.Open(app);
+	if err != nil {
+		t.fatal(`open ${app}: ${err}`);
+	}
+	val d, err2 = ef.DWARF();
+	if err2 != nil {
+		t.fatal(`DWARF: ${err2}`);
+	}
+	var scripts: List<byte>;
+	val s = ef.Section(".debug_gdb_scripts");
+	if s != nil {
+		scripts = s.Data().0;
+	}
+	ef.Close();
+	return Debugged(dir: dir, app: app, data: d, gdbScripts: scripts);
+}
+
+// A debugFunc is a function as the debug information describes it.
+struct debugFunc {
+	unit: *dwarf.Entry,
+	low: u64,
+	high: u64,
+	declLine: int,
+	// vars are its variables' and parameters' types, by name.
+	vars: Map<string, string>,
+}
+
+fn entryName(e: *dwarf.Entry) string {
+	if val s, ok = e.Val(dwarf.AttrName).(string); ok {
+		return s;
+	}
+	return "";
+}
+
+// debugFuncs returns the functions of package main.
+fn debugFuncs(t: *testing.T, d: *dwarf.Data) Map<string, debugFunc> {
+	var out: Map<string, debugFunc> = {};
+	val r = d.Reader();
+	var unit: *dwarf.Entry = nil;
+	var current = "";
+	var depth = 0;
+	var funcDepth = -1;
+	for {
+		val e, err = r.Next();
+		if err != nil {
+			t.fatal(`reading DWARF: ${err}`);
+		}
+		if e == nil {
+			break;
+		}
+		if e.Tag == 0 {
+			depth--;
+			if depth <= funcDepth {
+				funcDepth = -1;
+				current = "";
+			}
+			continue;
+		}
+		val name = entryName(e);
+		match e.Tag {
+			dwarf.TagCompileUnit => {
+				unit = e;
+			}
+			dwarf.TagSubprogram => {
+				if strings.hasPrefix(name, "main.") && funcDepth < 0 {
+					var f = debugFunc(unit: unit, vars: {});
+					if val low, ok = e.Val(dwarf.AttrLowpc).(u64); ok {
+						f.low = low;
+					}
+					val high = e.Val(dwarf.AttrHighpc);
+					if val h, ok = high.(u64); ok {
+						f.high = h;
+					} else if val h, ok = high.(i64); ok {
+						f.high = f.low + u64(h);
+					}
+					if val l, ok = e.Val(dwarf.AttrDeclLine).(i64); ok {
+						f.declLine = int(l);
+					}
+					out[name] = f;
+					current = name;
+					funcDepth = depth;
+				}
+			}
+			dwarf.TagVariable | dwarf.TagFormalParameter => {
+				if current != "" {
+					if val off, ok = e.Val(dwarf.AttrType).(dwarf.Offset); ok {
+						val typ, err2 = d.Type(off);
+						if err2 != nil {
+							t.error(`the type of ${current}'s ${name}: ${err2}`);
+						} else {
+							var f = out[current];
+							// (A struct's name is its own: string, []int.)
+							f.vars[name] = typ.Common().Name;
+							if f.vars[name] == "" {
+								f.vars[name] = strings.trimPrefix(typ.String(), "struct ");
+							}
+							out[current] = f;
+						}
+					} else {
+						t.error(`${current}'s ${name} has no type`);
+					}
+				}
+			}
+			_ => {}
+		}
+		if e.Children {
+			depth++;
+		}
+	}
+	return out;
+}
+
+// testDebugLines checks the line table: the addresses of main.main are
+// lines of main.gl, each statement's among them, and none outside the
+// function; and the function is declared where it is.
+pub fn testDebugLines(t: *testing.T) {
+	val b = buildDebugged(t);
+	val funcs = debugFuncs(t, b.data);
+	for name, mark in {"main.main": "main", "main.area": "area"} {
+		val f, ok = funcs[name];
+		if !ok || f.low == 0 || f.high <= f.low {
+			t.fatal(fmt.sprintf("%s has no addresses in the debug information (%d functions of main found)", name, len(funcs)));
+		}
+		val decl = if name == "main.main" { debugLine(t, mark) } else { debugLine(t, mark) - 1 };
+		if f.declLine != decl {
+			t.error(fmt.sprintf("%s is declared on line %d, the debug information says %d", name, decl, f.declLine));
+		}
+	}
+	val f = funcs["main.main"];
+	val lr, err = b.data.LineReader(f.unit);
+	if err != nil || lr == nil {
+		t.fatal(`main's line table: ${err}`);
+	}
+	var lines: Map<int, bool> = {};
+	var entry: dwarf.LineEntry;
+	for {
+		if lr.Next(&entry) != nil {
+			break;
+		}
+		if entry.EndSequence || entry.Address < f.low || entry.Address >= f.high {
+			continue;
+		}
+		if entry.File == nil || fs.base(entry.File.Name) != "main.gl" {
+			t.error(fmt.sprintf("address %#x of main.main is of the file %v, not main.gl", entry.Address, entry.File));
+			continue;
+		}
+		if !strings.hasPrefix(entry.File.Name, "/") {
+			t.error("the line table names main.gl by " + entry.File.Name + ": a debugger finds a file by its full path");
+		}
+		lines[entry.Line] = true;
+	}
+	val first, last = debugLine(t, "main"), debugLine(t, "end");
+	for l, _ in lines {
+		if l < first || l > last {
+			t.error(fmt.sprintf("main.main has an address on line %d: it is lines %d to %d", l, first, last));
+		}
+	}
+	for mark in ["name", "xs", "ages", "some", "shape", "print"] {
+		if !lines.get(debugLine(t, mark)).unwrap(false) {
+			t.error(fmt.sprintf("no address of main.main is on line %d (// %s): a breakpoint there is never reached", debugLine(t, mark), mark));
+		}
+	}
+}
+
+// testDebugVariables checks that a function's variables and parameters
+// are in the debug information with their types, by the names the
+// debuggers' formatters go by (scripts/lldb/gloss.py,
+// runtime/lib/runtime-gdb.py).
+pub fn testDebugVariables(t: *testing.T) {
+	val b = buildDebugged(t);
+	val funcs = debugFuncs(t, b.data);
+	val want = {
+		"main.main": {"name": "string", "xs": "[]int", "ages": "map[string]int", "some": "internal/core.Option[int]", "shape": "main.Shape"},
+		"main.area": {"s": "main.Shape"},
+	};
+	for name, vars in want {
+		val f, ok = funcs[name];
+		if !ok {
+			t.error(name + " is not in the debug information");
+			continue;
+		}
+		for v, typ in vars {
+			val got, has = f.vars[v];
+			if !has {
+				t.error(fmt.sprintf("%s's %s is not in the debug information (it has %v)", name, v, f.vars));
+			} else if got != typ {
+				t.error(fmt.sprintf("%s's %s has the type %q in the debug information, want %q", name, v, got, typ));
+			}
+		}
+	}
+}
+
+// testGdbScript checks that a program tells gdb where the runtime's
+// script is: a .debug_gdb_scripts section naming runtime-gdb.py beside
+// the runtime's sources, where the tree and a distribution have it.
+pub fn testGdbScript(t: *testing.T) {
+	val b = buildDebugged(t);
+	if len(b.gdbScripts) < 3 {
+		t.fatal(fmt.sprintf("the program has no .debug_gdb_scripts section (%d bytes): gdb does not load runtime-gdb.py", len(b.gdbScripts)));
+	}
+	// A Python file's entry: 1, the path, 0.
+	val n = len(b.gdbScripts);
+	if b.gdbScripts[0] != 1 || b.gdbScripts[n - 1] != 0 {
+		t.fatal(fmt.sprintf(".debug_gdb_scripts = %q, want \\x01, a path and \\x00", string(b.gdbScripts)));
+	}
+	val path = string(b.gdbScripts[1:n - 1]);
+	if !strings.hasSuffix(path, "/runtime/lib/runtime-gdb.py") {
+		t.error(".debug_gdb_scripts names " + path + ", want runtime/lib/runtime-gdb.py of the tree");
+	}
+	if !fs.exists(path) {
+		t.error(".debug_gdb_scripts names " + path + ", which does not exist");
+	}
+}
