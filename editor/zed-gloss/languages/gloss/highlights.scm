@@ -122,7 +122,6 @@
   "type"
   "struct"
   "interface"
-  "extend"
   "impl"
 ] @keyword.type
 
@@ -130,10 +129,7 @@
 
 "return" @keyword.return
 
-[
-  "go"
-  "spawn"
-] @keyword.coroutine
+"go" @keyword.coroutine
 
 "for" @keyword.repeat
 "loop" @keyword.repeat
@@ -145,8 +141,6 @@
 
 [
   "else"
-  "case"
-  "switch"
   "match"
   "if"
 ] @keyword.conditional
@@ -159,15 +153,15 @@
 
 ((type_identifier) @type.builtin
   (#any-of? @type.builtin
-    "any" "bool" "byte" "comparable" "complex128" "complex64" "error" "f32" "f64" "int"
+    "any" "bool" "byte" "comparable" "complex128" "complex64" "error" "f32" "f64" "float" "int"
     "i16" "i32" "i64" "i8" "rawptr" "rune" "string" "uint" "u16" "u32" "u64" "u8"
     "uintptr" "void"))
 
 ; Builtin functions
 ((identifier) @function.builtin
   (#any-of? @function.builtin
-    "append" "cap" "clear" "close" "complex" "copy" "delete" "imag" "len" "make" "max" "min" "new" "typeof"
-    "panic" "print" "println" "real" "recover"))
+    "append" "cap" "clear" "close" "complex" "copy" "delete" "imag" "inspect" "len" "make" "matches" "max"
+    "min" "new" "typeof" "panic" "print" "println" "real" "recover"))
 
 ; Delimiters
 [
@@ -224,6 +218,13 @@
 
 ; Comments
 (build_constraint) @preproc
+
+(linker_directive) @preproc
+
+(embed_expression
+  "#embed" @preproc)
+
+(attribute) @attribute
 
 (unsafe_block "unsafe" @keyword)
 
@@ -376,21 +377,6 @@
 (arrow_parameters
   (identifier) @variable.parameter)
 
-(expression_arm
-  "case" @keyword.conditional)
-
-(default_arm
-  "default" @keyword.conditional)
-
-(switch_expression
-  "switch" @keyword.conditional)
-
-(expression_case
-  "if" @keyword.conditional)
-
-(expression_arm
-  "if" @keyword.conditional)
-
 ((identifier) @variable.special
   (#eq? @variable.special "context"))
 
@@ -437,7 +423,7 @@
 (map_type [ "<" ">" ] @punctuation.bracket)
 
 ((type_identifier) @type.builtin
-  (#any-of? @type.builtin "Option" "Result" "List" "Map" "void"))
+  (#any-of? @type.builtin "Option" "Result" "List" "Map" "Array" "void"))
 
 ; Types and constants start with a capital letter, functions and
 ; variables with a small one: Error.NotFound is a type and a variant,

@@ -10,6 +10,9 @@ const tm = require('vscode-textmate');
 const onig = require('vscode-oniguruma');
 
 const source = `// A comment.
+import std.fmt;
+import std.sync.{spawn, Channel};
+
 @open
 pub enum Shape { Circle(r: f64), Rect(w: f64, h: f64) }
 
@@ -22,6 +25,17 @@ impl Shape {
 	}
 }
 
+opaque struct Id { n: int }
+
+fn evens() Iterator<int> {
+	yield 2;
+}
+
+fn zeros<const N int>() Array<int, N> {
+	var a: Array<int, N>;
+	return a;
+}
+
 fn main() {
 	val name = "gloss\\n";
 	var total: int = 0x1f;
@@ -32,7 +46,13 @@ fn main() {
 
 const want = [
   ['// A comment.', 'comment.line'],
+  ['import', 'keyword.control.import'],
+  ['fmt', 'entity.name.namespace'],
   ['open', 'storage.type.annotation'],
+  ['opaque', 'storage.modifier'],
+  ['yield', 'keyword.control'],
+  ['const', 'storage.type'],
+  ['Array', 'support.type'],
   ['pub', 'storage.modifier'],
   ['enum', 'storage.type'],
   ['Shape', 'entity.name.type'],
