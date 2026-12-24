@@ -1,0 +1,257 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// The rewriters, as their users run them: gloss tool glosstool <name>
+// over files on disk. Each case is a file of testdata/rewrite:
+//
+//	# What the case shows.
+//	$ collections -w .
+//	$ colons -w .
+//	build .
+//	run . => 5 12
+//	-- in/main.gl --
+//	(the file before)
+//	-- out/main.gl --
+//	(the file after)
+//
+// A $ line is a glosstool command, run in a directory holding the in/
+// files; a line $N ..., for a digit N, expects that exit status and not
+// 0. Afterwards each file must be its out/ text (an in/ file with no
+// out/ must be unchanged). The commands are then run again, and must
+// change nothing, unless the case says once. build and run say that the
+// result is a program: gloss build must take the package, and gloss run
+// print the text after =>. The files of a case are not .gl files, so
+// that nothing that walks the tree takes the older forms in them for
+// its source.
+//
+// GLOSS_UPDATE_GOLDEN=1 gloss test cmd/glossc/glosstool rewrites the out/
+// sections with what the tools do now; read the diff before committing
+// it.
+
+import std.fmt;
+import std.fs;
+import std.internal.strings;
+import std.os;
+import std.process;
+import std.runtime;
+import std.testing;
+
+struct Case {
+	name: string,
+	head: List<string>, // the lines before the first file, as written
+	cmds: List<(int, List<string>)>, // exit status, arguments
+	builds: List<string>,
+	runs: List<(string, string)>, // package, output
+	once: bool,
+	ins: List<(string, string)>,
+	outs: List<(string, string)>,
+}
+
+fn parseCase(name: string, text: string) Result<Case, string> {
+	var c = Case(name: name, head: [], cmds: [], builds: [], runs: [], once: false, ins: [], outs: []);
+	var file = "";
+	var body = "";
+	var inFile = false;
+	val flush = () => {
+		if !inFile {
+			return;
+		}
+		if strings.hasPrefix(file, "in/") {
+			c.ins.push((file[3:], body));
+		} else {
+			c.outs.push((file[4:], body));
+		}
+	};
+	for line in strings.splitAfter(text, "\n") {
+		val l = strings.trimSuffix(line, "\n");
+		if strings.hasPrefix(l, "-- ") && strings.hasSuffix(l, " --") {
+			flush();
+			file = l[3:len(l) - 3];
+			if !strings.hasPrefix(file, "in/") && !strings.hasPrefix(file, "out/") {
+				return Err(`${name}: a file is in/... or out/..., not ${file}`);
+			}
+			body = "";
+			inFile = true;
+			continue;
+		}
+		if inFile {
+			body += line;
+			continue;
+		}
+		c.head.push(l);
+		if l == "" || strings.hasPrefix(l, "#") {
+			continue;
+		}
+		if l == "once" {
+			c.once = true;
+		} else if strings.hasPrefix(l, "build ") {
+			c.builds.push(l[6:]);
+		} else if strings.hasPrefix(l, "run ") {
+			match strings.cut(l[4:], " => ") {
+				Some((pkg, out)) => c.runs.push((pkg, out)),
+				None => return Err(`${name}: run needs its output: run pkg => text`),
+			}
+		} else if strings.hasPrefix(l, "$ ") {
+			c.cmds.push((0, strings.fields(l[2:])));
+		} else if len(l) > 3 && l[0] == '$' && l[1] >= '1' && l[1] <= '9' && l[2] == ' ' {
+			c.cmds.push((int(l[1] - '0'), strings.fields(l[3:])));
+		} else {
+			return Err(`${name}: unknown line: ${l}`);
+		}
+	}
+	flush();
+	if len(c.cmds) == 0 || len(c.ins) == 0 {
+		return Err(`${name}: a case needs a $ command and an in/ file`);
+	}
+	return Ok(c);
+}
+
+fn glossRoot() string {
+	return os.env("GLOSS_ROOT").filter(r => r != "").unwrap(runtime.Root());
+}
+
+// gloss runs the gloss command in dir, and returns its output (both
+// streams) and exit status.
+fn gloss(t: *testing.T, dir: string, args: List<string>) (string, int) {
+	val root = glossRoot();
+	match process.command(fs.join(root, "bin", "gloss"), ...args).dir(dir).env("GLOSS_ROOT", root).allowFailure().run() {
+		Ok(out) => return (out.stdout + out.stderr, out.code),
+		Err(e) => {
+			t.fatal(`gloss ${strings.join(args.slice(), " ")}: ${e.error()}`);
+			return ("", -1);
+		},
+	}
+}
+
+// runCommands runs a case's commands in dir.
+fn runCommands(t: *testing.T, c: Case, dir: string, pass: string) {
+	for cmd in c.cmds {
+		val want, args = cmd;
+		val out, code = gloss(t, dir, ["tool", "glosstool"].concat(args));
+		if code != want {
+			t.error(fmt.sprintf("%s: %sglosstool %s: exit status %d, want %d\n%s", c.name, pass, strings.join(args.slice(), " "), code, want, out));
+		}
+	}
+}
+
+// files returns the text of each file a case names, as it is in dir:
+// those of in/ and those of out/, in that order, once each.
+fn names(c: Case) List<string> {
+	var out: List<string>;
+	for f in c.ins {
+		out.push(f.0);
+	}
+	for f in c.outs {
+		if !out.contains(f.0) {
+			out.push(f.0);
+		}
+	}
+	return out;
+}
+
+fn read(dir: string, name: string) string {
+	return fs.readText(fs.join(dir, name)).unwrap("<no such file>\n");
+}
+
+fn textOf(files: List<(string, string)>, name: string) ?string {
+	for f in files {
+		if f.0 == name {
+			return Some(f.1);
+		}
+	}
+	return None;
+}
+
+pub fn testRewriters(t: *testing.T) {
+	val update = os.env("GLOSS_UPDATE_GOLDEN").unwrap("") != "";
+	var entries = fs.list("testdata/rewrite").collect().unwrap([]);
+	entries.sortBy((a, b) => strings.compare(a.name, b.name));
+	// Each tool that rewrites source has a case.
+	var covered: Map<string, bool> = {};
+	var n = 0;
+	for e in entries {
+		if !strings.hasSuffix(e.name, ".txt") {
+			continue;
+		}
+		n++;
+		val path = fs.join("testdata/rewrite", e.name);
+		val parsed = parseCase(e.name, fs.readText(path).unwrap(""));
+		if val Err(msg) = parsed {
+			t.error(msg);
+			continue;
+		}
+		val c = parsed.unwrap(Case(name: e.name, head: [], cmds: [], builds: [], runs: [], once: false, ins: [], outs: []));
+		for cmd in c.cmds {
+			covered[cmd.1[0]] = true;
+		}
+		val dir = fs.clean(t.tempDir());
+		for f in c.ins {
+			val p = fs.join(dir, f.0);
+			_ = fs.mkdir(fs.dir(p));
+			if val Err(err) = fs.write(p, f.1) {
+				t.fatal(`${err}`);
+			}
+		}
+		runCommands(t, c, dir, "");
+		if update {
+			var text = strings.join(c.head.slice(), "\n") + "\n";
+			for f in c.ins {
+				text += "-- in/" + f.0 + " --\n" + f.1;
+			}
+			for name in names(c) {
+				val now = read(dir, name);
+				if Some(now) != textOf(c.ins, name) {
+					text += "-- out/" + name + " --\n" + now;
+				}
+			}
+			if val Err(err) = fs.write(path, text) {
+				t.fatal(`${err}`);
+			}
+			continue;
+		}
+		var good = true;
+		for name in names(c) {
+			val want = textOf(c.outs, name) ?? textOf(c.ins, name) ?? "";
+			val got = read(dir, name);
+			if got != want {
+				good = false;
+				t.error(fmt.sprintf("%s: %s is\n%s\nwant\n%s", c.name, name, got, want));
+			}
+		}
+		if !good {
+			continue;
+		}
+		if !c.once {
+			runCommands(t, c, dir, "a second ");
+			for name in names(c) {
+				val want = textOf(c.outs, name) ?? textOf(c.ins, name) ?? "";
+				val got = read(dir, name);
+				if got != want {
+					t.error(fmt.sprintf("%s: a second run changed %s to\n%s\nfrom\n%s", c.name, name, got, want));
+				}
+			}
+		}
+		val bin = fs.join(t.tempDir(), "program");
+		for pkg in c.builds {
+			val out, code = gloss(t, dir, ["build", "-o", bin, pkg]);
+			if code != 0 || out != "" {
+				t.error(fmt.sprintf("%s: gloss build %s of the result: exit status %d\n%s", c.name, pkg, code, out));
+			}
+		}
+		for r in c.runs {
+			val out, code = gloss(t, dir, ["run", r.0]);
+			if code != 0 || strings.trimSpace(out) != r.1 {
+				t.error(fmt.sprintf("%s: gloss run %s of the result: exit status %d, printed\n%s\nwant %s", c.name, r.0, code, out, r.1));
+			}
+		}
+	}
+	if n == 0 {
+		t.fatal("no cases in testdata/rewrite");
+	}
+	for tool in ["collections", "colons", "impl", "semis", "strmethods", "imports", "match", "idiom", "rename", "fmt"] {
+		if !covered.get(tool).unwrap(false) {
+			t.error(`no case of testdata/rewrite runs glosstool ${tool}`);
+		}
+	}
+}
