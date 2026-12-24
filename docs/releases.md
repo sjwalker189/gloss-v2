@@ -172,6 +172,57 @@ own. Neither workflow nor `ci.sh` needs editing. The ones there now:
 - `check-tmp.sh`: `gloss build`, `run` and `test` leave the temporary
   directory as empty as they found it.
 
+## The runtime's tests
+
+The runtime (the scheduler, the collector, stacks, channels, timers,
+the network poller, signals) is tested as a program meets it, by the
+package `gloss/std/internal/runtimetest`, which `gloss test gloss/...`
+runs with the rest. Its tests that need a program to die (a panic
+nobody recovers, a deadlock, a stack that outgrows its limit, a signal)
+build and run the programs in its `testdata`, and assert the exit
+status and the shape of what was written. There is no race detector
+(`-race`, `-msan` and `-asan` are errors): what stands in for one is
+these tests run many times under the runtime's settings, by two
+scripts.
+
+- `scripts/check-runtime.sh`, for every push, about a minute. It runs
+  the runtime's tests, the tests of the packages that are tasks,
+  sockets, processes and calls into C (`sync`, `net`, `http`, `process`,
+  `time`, `os`, `c`, `ffi`, `atomic`), and the language tests that make
+  Gloss's own values, each with one processor (`GLOSS_MAXPROCS=1`),
+  with two, with a collection at every chance (`GLOSS_GC=1`), and with
+  the collector checking its own marking (`GLOSS_DEBUG=gccheckmark=1`);
+  the runtime's tests also with the processor's optional instructions
+  off (`GLOSS_DEBUG=cpu.all=off`), for the assembly's other paths.
+- `scripts/runtime-stress.sh`, before a release and after a change to
+  the runtime, to `gloss/std/sync` or to how the compiler lays values
+  out; about a quarter of an hour. Every test ten times (`-count`) with
+  each number of processors from one to twice the machine's, the
+  runtime's tests under each of the collector's settings (`GLOSS_GC=1`
+  and `off`, `gccheckmark`, `gcstoptheworld`, `clobberfree`,
+  `gcshrinkstackoff`, `asyncpreemptoff`, a small `GLOSS_MEMLIMIT`),
+  every language test with the collector at every chance, and the leak
+  check: 3000 rounds (`-soak`) of a server's work, after which the
+  program must have the tasks it started with and no more memory (heap
+  bytes and objects, stacks, resident size) than a quarter of the way
+  through. `-k` goes on after a failure and lists them all.
+
+A failure says how to run that test again with its settings. One that
+does not come back when run again is still a failure: a test that
+fails once in a hundred runs is a program that fails once in a hundred.
+
+`tools/bin/testgloss` gives each language test's build and program two
+minutes (`-timeout`): one that has not ended is sent `SIGQUIT`, so that
+it writes what each of its tasks was doing, and fails by name. `-env
+"NAME=value ..."` sets variables for the test programs and not for
+their builds.
+
+The package also has benchmarks of what the runtime does for a
+program (locks, channels, select, timers, allocation beside a live
+heap, a collection, defer and recover, a stack that grows): `gloss test
+-run '^$' -bench . -benchmem gloss/std/internal/runtimetest`. They
+report, and are held to no limit.
+
 Some golden files are per architecture (`gloss/std/math`'s
 `testdata/*-amd64.golden`): run the workflow by hand with
 `record-golden` (`gh workflow run ci.yml -f record-golden=true`) to
