@@ -5,7 +5,7 @@ place: 3
 need: Reference. Offsets, sizes, writers and readers are made from the source each time the site is; what a field holds is written by hand.
 search: Every field of the Gloss runtime's records of the heap: mheap, arenas, spans, the caches for each class and processor, the page allocator, special records such as finalizers, and the collector's work, with offsets for each machine, what it holds, and who writes and reads it.
 
-The heap is made of [[span => 8.2]]s, and what is known of each is in a record of the type `mspan`. The rest of these records exist to find the right span: for an address, for a size, for a processor, or for the sweep. [[8.2]] and [[8.3]] explain how they work together, and [[8.18]] and [[8.19]] what the collector does with them.
+The heap is made of [[spans]], and what is known of each is in a record of the type `mspan`. The rest of these records exist to find the right span: for an address, for a size, for a processor, or for the sweep. [[8.2]] and [[8.3]] explain how they work together, and [[8.18]] and [[8.19]] what the collector does with them.
 
 [Tasks and threads, field by field](task-records.md#how-to-read-the-tables) says how to read the columns.
 

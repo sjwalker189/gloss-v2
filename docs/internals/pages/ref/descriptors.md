@@ -5,7 +5,7 @@ place: 1
 need: Reference. Offsets, sizes and readers are made from the source each time the site is; what a field holds is written by hand.
 search: The records of Gloss's type descriptors: every field of Type, ArrayType, StructType, MapType, UncommonType, Method, ITab and the caches of type switches, with its offset, its size, what it holds, who writes it and who reads it, and a whole descriptor in bytes.
 
-The collector has to know where the pointers in an object are, a `match` on a type has to know the type, and printing a value has to know its fields. For all of this the compiler writes a [[type descriptor]] into the program for each type that needs one. The compiler that writes it and the runtime that reads it agree on nothing but the offsets below. [[8.1]] explains how the descriptors are used, and [[3.39]] how they are written.
+The [[garbage collector]] has to know where the pointers in an object are, a `match` on a type has to know the type, and printing a value has to know its fields. For all of this the compiler writes a [[type descriptor]] into the program for each type that needs one. The compiler that writes it and the runtime that reads it agree on nothing but the offsets below. [[8.1]] explains how the descriptors are used, and [[3.39]] how they are written.
 
 ## How to read the tables
 

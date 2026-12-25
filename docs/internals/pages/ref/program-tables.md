@@ -15,7 +15,7 @@ The linker writes `moduledata` by position: a number, then the next, without the
 
 ## Finding a function
 
-`ftab` has an entry for each function in the order of their addresses, and one more for the end. A search in it would take a step for each doubling of the program, and the runtime looks up an address for every frame of every stack that it scans. So `findfunctab` has a record of 20 bytes for each 4096 bytes of code, and this gives a function that is near:
+`ftab` has an entry for each function in the order of their addresses, and one more for the end. A search in it would take a step for each doubling of the program, and the runtime looks up an address for every frame of every stack that it scans. So `findfunctab`, the [[find-function index]], has a record of 20 bytes for each 4096 bytes of code, and this gives a function that is near:
 
 ```pseudo
 off = pc - moduledata.text
