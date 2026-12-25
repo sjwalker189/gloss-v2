@@ -88,7 +88,7 @@ An operation of 11 or more is a step in both the address and the line, and marks
 
 {{dump dwarf lines :: unit_length :: main.gl | line_base | The start of the table of lines of `main`: the header, the directories and the first three files.}}
 
-{{dump dwarf lines main :: DW_LNE_set_address :: DW_LNS_advance_pc +2 | : a row | The first operations of the function `main`. On the right is where the machine is after each: how far from the start of the function, and at which line.}}
+{{dump dwarf lines main :: DW_LNE_set_address :: DW_LNS_advance_pc +2 | | The first operations of the function `main`. On the right is where the machine is after each: how far from the start of the function, and at which line.}}
 
 ### The common record of frames
 
@@ -115,7 +115,7 @@ The last is the link register on arm64. On amd64 it is a number that stands for 
 
 {{dump dwarf frame | | The whole common record, on arm64.}}
 
-On arm64 they say: the frame's base is register 31, the stack pointer, and 0; register 30 has its value; register 31 was the base and 0. On amd64: the base is register 7, the stack pointer, and 8; and register 16 is at the base less 8, which is 2 times -4.
+The operations on arm64 say that the frame's base is register 31, the stack pointer, plus 0; that register 30 still has its value; and that register 31 was the base plus 0 before the call. Those on amd64 say that the base is register 7, the stack pointer, plus 8, and that register 16 is saved at the base less 8, which is 2 times -4.
 
 ### The record of a function's frame
 
