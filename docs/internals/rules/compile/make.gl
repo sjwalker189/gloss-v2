@@ -1,0 +1,332 @@
+// Copyright 2015 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The two sides of a rule, turned into steps.
+
+import std.fmt;
+import std.text;
+
+// A Maker collects the steps of one rule.
+struct Maker {
+	tables: *Tables,
+	machine: string,
+	steps: List<Step>,
+	known: Set<string>, // the variables of the rule that have a value
+	uses: Map<string, int>, // how often each variable stands in the match and the condition
+	made: Map<string, string>, // the values made for the result: text to variable
+	count: int, // how many were made
+}
+
+// reserved are the variables of the generated code itself.
+const reserved = ["v", "b", "config", "fe", "typ"];
+
+fn newMaker(tables: *Tables, machine: string) Maker {
+	return Maker(tables: tables, machine: machine, steps: [], known: setOf("nil", "true", "false"), uses: {}, made: {}, count: 0);
+}
+
+impl Maker {
+	fn let(&self, name: string, value: string) Result<void, string> {
+		if reserved.contains(name) {
+			return Err(`a variable cannot be named ${name}`);
+		}
+		self.known.add(name);
+		self.steps.push(Let(name, value));
+		return Ok();
+	}
+
+	// unless gives the rule up on a condition. Two conditions with no step
+	// between them become one.
+	fn unless(&self, fails: string) {
+		if val Some(Unless(before)) = self.steps.last() {
+			self.steps.pop();
+			self.steps.push(Unless(before + " || " + fails));
+		} else {
+			self.steps.push(Unless(fails));
+		}
+	}
+
+	fn do(&self, statement: string) {
+		self.steps.push(Do(statement));
+	}
+
+	// isNew reports whether code is a variable that has no value yet: the
+	// first use of a variable gives it one, and any other compares.
+	fn isNew(self, code: string) bool {
+		return isName(code) && !self.known.contains(code);
+	}
+
+	// field matches what a rule says of a field of a value or a block,
+	// which may be nothing.
+	fn field(&self, code: string, value: string) Result<void, string> {
+		if self.isNew(code) {
+			self.let(code, value)?;
+		} else if code != "" {
+			self.unless(value + " != " + code);
+		}
+		return Ok();
+	}
+
+	// aux matches the [auxInt] and the {aux} of a value or a block.
+	fn aux(&self, t: Term, kind: string, v: string) Result<void, string> {
+		val number, reference = auxTypes(t, kind)?;
+		if t.auxInt != "" {
+			self.field(t.auxInt, readAux("auxInt", number, v))?;
+		}
+		if t.aux != "" {
+			self.field(t.aux, readAux("aux", reference, v))?;
+		}
+		return Ok();
+	}
+
+	// matchValue matches the variable v, whose operation is known to be the
+	// one of t, with the rest of t. If named is true its arguments are in
+	// the variables v_0, v_1 and so on already. It returns the position
+	// that the result takes, or "" if this value has no say in it.
+	fn matchValue(&self, v: string, t: Term, named: bool) Result<string, string> {
+		val op = self.tables.op(self.machine, t)?;
+		var args = t.args;
+		if op.args < 0 {
+			// ___ at the end stands for any more arguments. It is a variable
+			// that nothing uses, so no code is left of it.
+			if len(args) == 0 || args[len(args) - 1].text != "___" {
+				self.unless(`len(${v}.args) != ${len(args)}`);
+			} else if len(args) > 1 {
+				self.unless(`len(${v}.args) < ${len(args) - 1}`);
+			}
+		}
+		self.field(t.typ, v + ".Type")?;
+		self.aux(t, op.aux, v)?;
+
+		// The arguments of a commutative operation are tried in both orders,
+		// unless that can make no difference: they are the same, or each is a
+		// variable that stands nowhere else.
+		val once = (a: Term) => self.uses.get(a.text) == Some(1);
+		val bothOrders = op.commutative && args[0].text != args[1].text && !(once(args[0]) && once(args[1]));
+		if !named {
+			// Read the last argument that matters first: then only that one
+			// needs a check that there are so many.
+			var last = len(args) - 1;
+			for last > 0 && args[last].text == "_" {
+				last--;
+			}
+			if last > 0 {
+				if self.isNew(args[last].text) && !(bothOrders && len(args) == 2) {
+					self.let(args[last].text, `${v}.args[${last}]`)?;
+					args = args[:last];
+				} else {
+					self.do(`_ = ${v}.args[${last}]`);
+				}
+			}
+			if bothOrders {
+				self.let(v + "_0", v + ".args[0]")?;
+				self.let(v + "_1", v + ".args[1]")?;
+			}
+		}
+		if bothOrders {
+			self.steps.push(BothOrders(v));
+		}
+
+		var pos = if op.faults { v + ".pos" } else { "" };
+		for i, a in args {
+			val value = if named || bothOrders && i < 2 { `${v}_${i}` } else { `${v}.args[${i}]` };
+			if a.text == "_" {
+				continue;
+			}
+			if a.op == "" {
+				if self.isNew(a.text) {
+					self.let(a.text, value)?;
+				} else {
+					self.unless(a.text + " != " + value);
+				}
+				continue;
+			}
+			val name = if a.name != "" { a.name } else { `${v}_${i}` };
+			if name != value {
+				self.let(name, value)?;
+			}
+			self.unless(`${name}.op != ${(self.tables.op(self.machine, a)?).constant()}`);
+			// The last operation with a position wins: an argument is computed
+			// before the value itself, and memory is the last argument.
+			val p = self.matchValue(name, a, false)?;
+			if p != "" {
+				pos = p;
+			}
+		}
+		return Ok(pos);
+	}
+
+	// replace makes the value v into the result of the rule. The values it
+	// needs are made at the position pos.
+	fn replace(&self, rule: Rule, pos: string) Result<void, string> {
+		val t = rule.right;
+		if rule.block != "" {
+			self.do("b = " + rule.block);
+		}
+		if t.op == "" {
+			// A variable, or code that gives a value.
+			self.do(`v.copyOf(${t.text.trimPrefix("{").trimSuffix("}")})`);
+			return Ok();
+		}
+		if rule.block != "" {
+			// In another block v itself cannot be the result.
+			val name = self.declare(t, pos)?;
+			self.do(`v.copyOf(${name})`);
+			return self.fill(name, t, pos);
+		}
+		self.do(`v.reset(${(self.tables.op(self.machine, t)?).constant()})`);
+		if t.typ != "" {
+			self.do("v.Type = " + t.typ);
+		}
+		return self.fill("v", t, pos);
+	}
+
+	// declare adds a new value for the term, without its arguments, and
+	// returns its variable.
+	fn declare(&self, t: Term, pos: string) Result<string, string> {
+		val op = self.tables.op(self.machine, t)?;
+		val typ = if t.typ != "" { t.typ } else if op.typ != "" { typeCode(op.typ) } else {
+			return Err(`${t.text} must say its type`);
+		};
+		val name = if t.name != "" { t.name } else { `v${self.count}` };
+		self.count++;
+		self.let(name, `b.newValue0(${pos}, ${op.constant()}, ${typ})`)?;
+		return Ok(name);
+	}
+
+	// fill gives the value v the auxInt, the aux and the arguments of t.
+	fn fill(&self, v: string, t: Term, pos: string) Result<void, string> {
+		self.setAux(t, (self.tables.op(self.machine, t)?).aux, v)?;
+		var args: List<string> = [];
+		for a in t.args {
+			args.push(self.argument(a, pos)?);
+		}
+		// addArg, addArg2 to addArg6, and addArgs for more.
+		if len(args) > 0 {
+			val which = if len(args) == 1 { "" } else if len(args) <= 6 { fmt.sprint(len(args)) } else { "s" };
+			self.do(`${v}.addArg${which}(${text.join(args, ", ")})`);
+		}
+		return Ok();
+	}
+
+	// argument returns the variable that holds the term, after making its
+	// value if it is an operation. Terms with the same text share one.
+	fn argument(&self, t: Term, pos: string) Result<string, string> {
+		if t.op == "" {
+			return Ok(t.text);
+		}
+		val key = t.text.trimPrefix(t.name + ":").trim();
+		if val Some(name) = self.made.get(key) {
+			return Ok(name);
+		}
+		val name = self.declare(t, pos)?;
+		self.fill(name, t, pos)?;
+		self.made[key] = name;
+		return Ok(name);
+	}
+
+	// setAux stores the [auxInt] and the {aux} of a value or a block.
+	fn setAux(&self, t: Term, kind: string, v: string) Result<void, string> {
+		val number, reference = auxTypes(t, kind)?;
+		if t.auxInt != "" {
+			self.do(writeAux("auxInt", number, v, t.auxInt));
+		}
+		if t.aux != "" {
+			self.do(writeAux("aux", reference, v, t.aux));
+		}
+		return Ok();
+	}
+}
+
+// auxTypes returns the types of what an operation or a block keeps in its
+// auxInt and its aux; t may only say what is there.
+fn auxTypes(t: Term, kind: string) Result<(string, string), string> {
+	val number, reference = auxKinds.get(kind).unwrap(("", ""));
+	if t.auxInt != "" && number == "" || t.aux != "" && reference == "" {
+		return Err(`${t.op} has no ${if number == "" { "auxInt" } else { "aux" }}`);
+	}
+	return Ok((number, reference));
+}
+
+// countUses counts the variables of a term, by name.
+fn countUses(t: Term, uses: *Map<string, int>) {
+	if t.name != "" {
+		(*uses)[t.name]++;
+	}
+	if t.op == "" {
+		(*uses)[t.text]++;
+	}
+	for a in t.args {
+		countUses(a, uses);
+	}
+}
+
+// valueRule returns the steps of a rule for a value, v.
+fn valueRule(tables: *Tables, machine: string, rule: Rule) Result<List<Step>, string> {
+	var m = newMaker(tables, machine);
+	countUses(rule.left, &m.uses);
+	for name in namesIn(rule.cond) {
+		m.uses[name]++;
+	}
+	val pos = m.matchValue("v", rule.left, (tables.op(machine, rule.left)?).args >= 0)?;
+	if rule.cond != "" {
+		m.unless(`!(${rule.cond})`);
+	}
+	m.replace(rule, if pos != "" { pos } else { "v.pos" })?;
+	return Ok(m.steps);
+}
+
+// blockRule returns the steps of a rule for a block, b, and the condition
+// on the operations of its controls, which is tested first. The arguments
+// of a block are its controls and then the blocks that can follow it.
+fn blockRule(tables: *Tables, machine: string, rule: Rule) Result<(string, List<Step>), string> {
+	var m = newMaker(tables, machine);
+	val from, to = rule.left, rule.right;
+	val old = tables.kind(machine, from.op).okOr(`no kind of block is ${from.op}`)?;
+	val new = tables.kind(machine, to.op).okOr(`no kind of block is ${to.op}`)?;
+	if len(from.args) < old.controls || len(to.args) < new.controls {
+		return Err("a block has too few controls");
+	}
+	var first: List<string> = [];
+	var pos: List<string> = []; // of each control
+	for i, c in from.args[:old.controls] {
+		val control = `b.controls[${i}]`;
+		if c.op == "" {
+			m.let(c.text, control)?;
+			pos.push(c.text + ".pos");
+			continue;
+		}
+		val name = if c.name != "" { c.name } else { `v_${i}` };
+		m.let(name, control)?;
+		first.push(`${control}.op == ${(tables.op(machine, c)?).constant()}`);
+		val p = m.matchValue(name, c, false)?;
+		pos.push(if p != "" { p } else { name + ".pos" });
+	}
+	m.aux(from, old.aux, "b")?;
+	if rule.cond != "" {
+		m.unless(`!(${rule.cond})`);
+	}
+
+	var controls: List<string> = [];
+	for i, c in to.args[:new.controls] {
+		controls.push(m.argument(c, pos.get(i).unwrap("b.pos"))?);
+	}
+	val kind = "block" + new.machine + new.name;
+	match new.controls {
+		0 => m.do(`b.reset(${kind})`),
+		1 => m.do(`b.resetWithControl(${kind}, ${controls[0]})`),
+		_ => m.do(`b.resetWithControl2(${kind}, ${controls[0]}, ${controls[1]})`),
+	}
+	m.setAux(to, new.aux, "b")?;
+
+	val next = (args: List<Term>) => text.join(args.map(a => a.text), " ");
+	val before, after = from.args[old.controls:], to.args[new.controls:];
+	if len(before) == 2 && next(after) == next([before[1], before[0]]) {
+		m.do("b.swapSuccessors()");
+	} else if next(after) != next(before) {
+		return Err("the blocks that follow can only be kept or exchanged");
+	}
+	return Ok((text.join(first, " && "), m.steps));
+}
