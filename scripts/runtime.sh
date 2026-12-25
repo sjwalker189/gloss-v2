@@ -55,7 +55,13 @@ trap 'rm -rf "$work"' EXIT
 
 # The release's root: its tools and its commit's library.
 if ! git -C "$root" cat-file -e "$commit^{commit}" 2>/dev/null; then
-	git -C "$root" fetch -q --depth 1 origin "refs/tags/$commit:refs/tags/$commit"
+	# (--depth in a whole clone would make it a shallow one, whose history
+	# ends at this commit; a runner's checkout is shallow already.)
+	depth=
+	if [ "$(git -C "$root" rev-parse --is-shallow-repository)" = true ]; then
+		depth="--depth 1"
+	fi
+	git -C "$root" fetch -q $depth origin "refs/tags/$commit:refs/tags/$commit"
 fi
 old=$work/old
 mkdir -p "$old/bin" "$old/pkg/tool/$host"
