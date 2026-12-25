@@ -285,7 +285,9 @@ rg 'fn (String|Error|Format|DebugString|Unwrap|Is|As)\('
 
 A `pub` function named as a predeclared one is a warning now where it is
 declared (`max is the predeclared function inside this package, which
-cannot call its own pub fn max`), and the program builds. Other packages
+cannot call its own pub fn max`), and the program builds. It is given
+for the packages of the project that is built, the members of its
+workspace included, and not for those it depends on. Other packages
 call it as before, `stats.max(xs)`. If its own package, its tests
 included, called it `Max`, give the body a private name:
 
@@ -546,6 +548,14 @@ it says; each is an error now, or does what docs/reference.md says.
   `&x` is an `int`, no longer a `u8` where one is wanted, nor an array's
   length: write `val x: u8 = 1`, or give the pointer a variable of its
   own.
+- **A constant has no address** (docs/reference.md, Constants). `&K`,
+  where `K` is declared with `const`, in this package or another,
+  pointed to a copy, and `K.grow()` changed one where `grow` takes
+  `&self` and returns something: what was stored there was lost. Both
+  are errors, as they were for a computed constant (`const Primes = [2,
+  3]`). Give the pointer a variable: `var v = K;` and `&v`. An array
+  that is a computed constant can't be sliced any more either, since
+  what is stored in the slice changed the constant.
 - **Type arguments satisfy the constraints** (docs/reference.md,
   Constraints). They were checked for a generic function and not for a
   generic type: with `struct Set<T comparable>`, `Set<List<int>>` was
@@ -561,3 +571,64 @@ it says; each is an error now, or does what docs/reference.md says.
   function was used for a type without `==`, and a `Map<T, V>` was not
   checked: write `<T comparable>`, or `a.isNone()` for `a == None`.
   `None == a` is refused where `a == None` is.
+
+## 14. A field's name in JSON is the name it is declared with (by hand)
+
+**This changes what programs write and read.** The codecs of the
+standard library (`json`, `toml`, `csv`, `sql`, `config`, `codec`, and
+the queries, forms and path parameters of `url` and `http`) wrote a
+field that is declared with a capital letter with a small one. They use
+the declared name now, for encoding, for decoding (which has always
+found a field by exactly its name) and in errors:
+
+| Field | Before | After |
+|---|---|---|
+| `pub Title: string` | `"title"` | `"Title"` |
+| `pub URLPath: string` | `"urlPath"` | `"URLPath"` |
+| `pub iOSVersion: string`, `pub uRL2: string` (a small letter, and then two capitals or more) | `"iosVersion"`, `"urL2"` | `"iOSVersion"`, `"uRL2"` |
+| `pub iD: int`, `pub xY: int` (a small letter and a capital, and no more) | `"id"`, `"xy"` | `"iD"`, `"xY"` |
+| `pub url: string`, `pub displayName: string` | `"url"`, `"displayName"` | the same |
+| `` pub Title: string `json:"title"` `` | `"title"` | the same |
+
+The fields of an enum variant's payload follow the same rule:
+`Circle(Radius: f64)` is `{"type": "circle", "Radius": 1}`. A variant's
+own name does not change: `Circle` is `"circle"`.
+
+Nothing in the compiler tells of it. To keep a format as it is, for the
+files and the programs that have it already, name the field:
+
+```gloss-part
+pub Title: string `json:"title"`,   // in JSON
+pub Pages: int `codec:"pages"`,     // in every format
+```
+
+or declare it with a small letter. To find the fields of structs, those
+of one line among them, and then those of variants (the second finds
+constructions with such a field as well):
+
+```sh
+rg '\bpub ([A-Z]\w*|[a-z][A-Z]([A-Z]\w*)?): '
+rg '\b[A-Z]\w*\(([^)]*, )?([A-Z]\w*|[a-z][A-Z]([A-Z]\w*)?): '
+```
+
+Two kinds of field were not what the documentation said, and are now. A
+field that is not `pub` but starts with a capital, `Secret: string`, was
+written, as `"secret"`, and read: it is left out, as every private field
+is. A `pub` field whose name does not start with a letter of ASCII,
+`pub _id` or `pub été`, was left out: it is written, and must be there
+to be read unless it is a `?T` or has a default. To keep
+what a program wrote, make the first `` pub Secret: string
+`codec:"secret"` ``, and give the second the tag `` `codec:"-"` ``.
+
+A column of a query (`sql`) finds the field of its name, or of its name
+in camelCase (`user_id` is `userId`), so a column `title` needs `pub
+title`, or `` pub Title: string `sql:"title"` ``. The flags of `cli` and
+the flags and environment variables of `config` have no capitals to
+keep, and stay as they were: `pub URL` is `--url` and `URL`, `pub
+iOSVersion` is `--ios-version` and `IOS_VERSION`, and `pub iD` is `--id`
+and `ID`. Only the key of `config`'s file is `URL` where it was `url`.
+
+A field of `cli` with a `codec` tag could not be set (`` pub Name:
+string `codec:"nm"` `` took `--name` and then missed `--nm`). Its flag is
+the field's own, `--name`; to give the flag another name write
+`` `cli:"name=nm"` ``.

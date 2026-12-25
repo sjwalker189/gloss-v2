@@ -350,7 +350,9 @@ trace, and `main.T.Get` is `pub fn get`.
 A `pub` function named as a [predeclared](#predeclared-names) function
 or type (`pub fn max`, `pub fn int`) does not hide it in its own
 package: there the bare name stays the predeclared one, and nothing
-names the package's own function. Declaring one is a warning, and using
+names the package's own function. Declaring one is a warning, given
+for the packages of the project that is built and not for those it
+depends on (below), and using
 it in its package is an error, whether as a call that the predeclared
 one doesn't take, as a value or as `Max(xs)`. Other packages write it as
 declared, `slices.max(xs)`. A package that needs the function itself
@@ -375,6 +377,15 @@ fn main() {
 warning: max is the predeclared function inside this package, which cannot call its own pub fn max: rename it, or put its body in a private function for the package to call
 max is the predeclared function inside this package, which cannot call its own pub fn max: rename the function, or call a private function that has its body
 ```
+
+The warning is for who can rename the function. `gloss` prints it for
+the packages of the projects it is asked to build, and for every member
+of their [workspace](packages.md), one that another member depends on
+by path included. It prints none for a package of a project that they
+depend on, by path or from git, unless that package is itself named on
+the command line. The language server shows it by the same rule, for
+the project of the folder that is open. The error is an error in every
+package.
 
 A method or a field may have such a name: it is always written after a
 dot. A `pub` type named as a predeclared function (`pub enum max`) has
@@ -1880,6 +1891,14 @@ nothing gives a type, an integer constant is an `int`, a
 floating-point one an `f64`, a character a `rune`, a string a
 `string` and a boolean a `bool`.
 
+A constant is a value and not a variable: it has no address. `&K` is
+an error, as is calling a `&self` method on it or taking one as a
+value (`K.grow`), for a constant of another package (`&math.Pi`), a
+type's own (`&i8.Max`) and a constant parameter too. Point to a
+variable that has its value: `var v = K;` and `&v`, or a `val` of it,
+which is a variable once its address is taken
+([Variables](#variables)).
+
 ```gloss
 import std.fmt;
 
@@ -1899,6 +1918,23 @@ fn main() {
 4 4 12.676506002282293 100 12
 ```
 
+```gloss-error
+import std.math;
+
+const Limit = 100;
+
+fn main() {
+	val p = &Limit;
+	val q = &math.Pi;
+	_, _ = p, q;
+}
+```
+
+```output
+cannot take the address of Limit: Limit is a constant: point to a variable that has its value (var v = Limit; then &v)
+cannot take the address of math.Pi: math.Pi is a constant
+```
+
 A `const` whose value is not a constant expression (a call of a
 function, a list, a map, a struct or an enum value) is a **computed
 constant**. Its value is worked out once, when the program starts,
@@ -1906,7 +1942,8 @@ with the package's variables and in the same order
 ([Packages and programs](#packages-and-programs)). After that nothing
 changes it: the name cannot be assigned, nor a field or an element
 reached through it, nor its address taken, nor a method called on it
-that takes `&self`. It is how a package names an error, a table or a
+that takes `&self`, nor an array sliced, since the slice shares its
+elements (`var v = Table;` and `v[:]`). It is how a package names an error, a table or a
 default value.
 
 A computed constant is a value of the running program, so it cannot
@@ -4067,7 +4104,12 @@ pub fn length(s: string) int { len(s) }
 
 The runtime has further attributes for its own functions. A struct
 field may be followed by a backquoted string of `key:"value"` tags,
-which libraries read by reflection: `cli:"short=v"`.
+which libraries read by reflection: `cli:"short=v"`. The standard
+library's codecs (`json`, `toml`, `csv`, `sql`, `config` and the
+queries and forms of `url` and `http`) name a field exactly as it is
+declared unless a tag names it: `pub Title` is `"Title"` in JSON,
+`pub url` is `"url"`, and `` pub Title: string `json:"title"` `` is
+`"title"`. The private fields of a struct are left out.
 
 ## Unsafe and foreign code
 
