@@ -18,17 +18,20 @@ show the rules.
 **The compiler does not use these files.** Its `rewrite*.gl` are edited by
 hand (`docs/generated.md`). After such an edit, change the rule here; the
 check says where. The other way round works as well: change a rule, run the
-rule compiler and copy the file, which then lacks the old comments.
+rule compiler, and copy the function it makes into the compiler's file. Do
+not copy the file: its first line, "Code generated ... DO NOT EDIT", would
+be false there, and `scripts/check-generated.sh` refuses it. Then run
+`gloss fmt` on the compiler's file.
 
 ## The rules
 
 | File | Rules as written | Written out | Renames | Applied by the pass |
 | --- | --- | --- | --- | --- |
-| `generic` | 1,015 | 1,656 | 0 | "opt", "middle opt" and "late opt", for every machine |
+| `generic` | 1,015 | 1,656 | 0 | "opt", "middle opt" and "late opt", for every machine; 21 of the rules never apply (below) |
 | `dec` | 47 | 47 | 0 | "decompose builtin": strings, lists, interfaces |
 | `dec64` | 118 | 129 | 1 | machines with registers of 32 bits: none in Gloss, so never |
 | `divisible` | 20 | 32 | 0 | "divisible": `x % c == 0` |
-| `divmod` | 29 | 29 | 0 | "divmod": division by a constant |
+| `divmod` | 29 | 29 | 0 | "divmod": division by a constant; 8 of the rules never apply (below) |
 | `ARM64`, `simdARM64` | 1,222 and 436 | 1,417 | 508 | "lower" for arm64 |
 | `ARM64latelower` | 69 | 82 | 0 | "late lower" for arm64 |
 | `AMD64`, `simdAMD64` | 1,004 and 3,769 | 4,961 | 1,131 | "lower" for amd64 |
@@ -41,6 +44,24 @@ They are read after the file of their machine, which has the few that must
 stand between other rules of the same operation.
 
 Counted on 26 December 2026; the check prints the sums.
+
+**Rules that never apply.** Both machines of Gloss have registers and
+pointers of 8 bytes, so these are only for a machine that Gloss does not
+have:
+
+- all of `dec64`;
+- the 8 rules of `divmod` with `config.regSize == 4`;
+- the 20 rules of `generic` with `config.ptrSize == 4`.
+
+One more rule of `generic` waits for a call of `unique.Make`, and the tree
+has no package `unique`. This list was made by searching the conditions for
+the size of registers and pointers and for the names of functions; there may
+be others that never apply for another reason.
+
+**Rules that look wrong.** Two vector rules of `simdAMD64`, `(KANDB
+(VCMPPD512 ...` and `(KANDW (VCMPPS512 ...`, turn "x is a NaN and y is a
+NaN" into something else. The compiler has them, so they are here, with a
+comment that says what is wrong. No operation of the tree meets them.
 
 ## The notation
 
@@ -125,7 +146,7 @@ MULLU 2 (uInt32,flags) - commutative
 ## What is checked
 
 The check runs the rule compiler and compares each file with the
-compiler's:
+compiler's. It says which function differs, and where:
 
 - The code: the same functions, with the same tokens in the same order,
   names of temporaries included. White space does not count, nor does a
@@ -136,7 +157,9 @@ compiler's:
   `int64(c)`, and the rules in Gloss's, `x.Type.isPtrShaped()` and `i64(c)`.
   The table `words` of the check has the words that differ. It also takes
   capitals and small letters for the same, which cannot hide a wrong
-  operation, as the code is compared as it is.
+  operation, as the code is compared as it is. A rule without its comments
+  is an error. 3,160 rules differ from their comments in spelling, and
+  `gloss run ./rules/check -spelling` lists them.
 - The names, arguments, aux and flags of `ops/`, against `opGen.gl`.
 
 Not checked here: the column of types where no rule needs it, and the
