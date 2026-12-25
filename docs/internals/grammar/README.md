@@ -53,6 +53,11 @@ Those are compared too. Only a sentence whose tree is the one that was meant
 counts for its choice. In the small set some choices are met only in an
 example or a file. In the full set these are listed; they are six.
 
+The small set was tried on wrong grammars: with each of the 149 questions of
+`gloss.ebnf` in turn (`<L7>`, `&( )`, `<arm>`) answered as the rule wants, the
+check failed for 147. The other two are `<!L4>` in `Field`, which the full set
+finds, and `<L2 "var">` in `VarDecl`, without which nothing changes.
+
 A file with foreign code is read twice, as it is written and as it is after
 the step that takes the foreign code out.
 
