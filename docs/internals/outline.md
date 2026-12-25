@@ -1582,7 +1582,7 @@ Found out for this plan, by reading the source or by running it:
 - `-N` runs 26 passes and the full list runs 56 for `area`; with every package built `-N -l` the program still prints "total 15.14".
 - The coverage phase has nothing to do because the build command never passes a coverage configuration. The `b.Loop` phase looks for a package path, "testing", that no Gloss package has.
 - One row of `mayMustAdj` in `compiler/lib/backend/inline/inlheur/scoring.gl` pairs a flag with itself. Whether that is a mistake is for the owner to say.
-- Two amd64 vector rules look wrong, in Go's text too: `compiler/lib/backend/ssa/rewriteAMD64.gl:26939` and `:26963` turn "x is a NaN and y is a NaN" into a comparison that drops y, or that means "or". Nothing in the tree makes these operations. They are marked in `rules/text/simdAMD64.rules`; R.18 must mark them too.
+- Two amd64 vector rules are not Go's: `(KORB ...` and `(KORW ...` of `rules/text/simdAMD64.rules`, which turn "x is a NaN or y is a NaN" into one comparison. Go has them for `KANDB` and `KANDW`, where they are wrong. Nothing in the tree makes these operations.
 - 158 of the 8,395 rules never apply in Gloss: 129 in `dec64`, 8 in `divmod` and 20 in `generic` are for machines of 32 bits, and one in `generic` looks for a package `unique`. There may be more for other reasons.
 
 Not settled: how the Linux builds behave when run; the number of grammar rules and of diagnostics, which are estimates.
