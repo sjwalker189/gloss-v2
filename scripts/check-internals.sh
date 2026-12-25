@@ -15,6 +15,12 @@
 # docs/internals/coverage.txt. It writes nothing in the tree, and takes
 # some seconds.
 #
+# It also checks that the short form of the rewrite rules, in
+# docs/internals/rules, gives the code of the compiler's rewrite*.gl
+# (gloss run ./rules/check), and holds the grammar in
+# docs/internals/grammar to the compiler's parser with a small set of
+# texts (gloss run ./grammar; -full is the large one).
+#
 #	scripts/check-internals.sh           # everything, as scripts/ci.sh does
 #	scripts/check-internals.sh -pages    # without comparing site/: for a
 #	                                     # writer's branch, which has no new one
@@ -52,4 +58,16 @@ if ! gloss run ./gen $mode $quick >"$log" 2>&1; then
 	exit 1
 fi
 grep -E "^(SKIPPED|left out)" "$log" || true
+echo "check-internals.sh: ok: $(tail -n 1 "$log")"
+if ! gloss run ./rules/check >"$log" 2>&1; then
+	head -n 40 "$log" >&2
+	echo "check-internals.sh: FAILED (cd docs/internals && gloss run ./rules/check)" >&2
+	exit 1
+fi
+echo "check-internals.sh: ok: $(tail -n 1 "$log")"
+if ! gloss run ./grammar >"$log" 2>&1; then
+	head -n 40 "$log" >&2
+	echo "check-internals.sh: FAILED (cd docs/internals && gloss run ./grammar)" >&2
+	exit 1
+fi
 echo "check-internals.sh: ok: $(tail -n 1 "$log")"

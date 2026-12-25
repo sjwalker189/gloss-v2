@@ -22,6 +22,8 @@ kind of block once (its source is `specimen/`).
 | `coverage.txt` | every package of the toolchain and the runtime with the chapters that teach it, or why none does |
 | `gen/` | the generator, written in Gloss. It imports the compiler's own lexer, parser and checker |
 | `specimen/` | pages with one of everything, for writers and for the check |
+| `rules/` | the compiler's rewrite rules in short form, with a rule compiler that makes the compiler's code of them: `rules/README.md` |
+| `grammar/` | the grammar as data, with a check that holds it to the compiler's parser: `grammar/README.md` |
 
 With the Gloss toolchain on your `PATH`:
 
@@ -36,6 +38,8 @@ gloss run ./gen -check                       # -check-pages, and fail if site/ i
 gloss run ./gen -text all.txt                # everything a reader sees, as plain text
 gloss run ./gen -measure -area lexer         # measure again: writes measured/lexer.txt
 gloss run ./gen -record init                 # run again: writes recorded/init.txt
+gloss run ./rules/check                      # are the rules what the compiler does?
+gloss run ./grammar                          # is the grammar what the parser reads? (-full: all of it)
 ```
 
 `-times` prints how long each step takes, and `-quick` leaves out what is

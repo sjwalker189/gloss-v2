@@ -55,7 +55,7 @@ shape comes from and what to read in Go's tree to understand it.
 
 | Files | Originally written by | What they are |
 | --- | --- | --- |
-| `compiler/lib/backend/ssa/rewrite*.gl` (10 files) | Go's `_gen/*.rules` and its rule compiler | The optimiser's rewrite rules, as code. About 195,000 lines; a rule is changed by editing the function for its op. |
+| `compiler/lib/backend/ssa/rewrite*.gl` (10 files) | Go's `_gen/*.rules` and its rule compiler | The optimiser's rewrite rules, as code. About 191,000 lines; a rule is changed by editing the function for its op, and its short form in `docs/internals/rules`, which a check holds to the code. |
 | `compiler/lib/backend/ssa/opGen.gl`, `allocators.gl`, `tern_helpers.gl` | Go's `_gen/*Ops.go`, `_gen/allocators.go`, `tmplgen` | The SSA op table and helpers. |
 | `compiler/lib/backend/{amd64,arm64}/simdssa.gl`, `ssagen/simd*intrinsics.gl` | `simdgen`, `wasmgen` | SIMD lowering tables. |
 | `compiler/lib/backend/ir/node_gen.gl`, `typecheck/builtin.gl`, `compiler/lib/internal/goobj/builtinlist.gl` | `mknode.go`, `mkbuiltin.go` | Node methods; the runtime functions the compiler calls. `builtin.gl` must agree with the runtime's declarations. |
