@@ -1,0 +1,1281 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// A reader of units and export data that knows no field of them: which
+// fields stand where it takes from the tables of the page R.7, as text.
+// What it has of its own is the container, the notation of the tables,
+// the conditions that the notation names, and as much of the types as
+// they ask for (is x a map?). It imports nothing of the compiler's.
+
+import std.fmt;
+import std.regex;
+import std.text;
+
+// The notation.
+
+// A UnitreadPart is one thing that a form asks for. A label is the number
+// of a name that something is remembered under, or -1.
+enum UnitreadPart {
+	Rule(label: int, rule: int), // x:expr
+	Ref(label: int, section: int), // ref.Type
+	Code(label: int, group: int, last: bool), // code.Types, and code.Statements... with last
+	Number(label: int, group: int), // number.Objects: the code, without its fields
+	Fields(group: int), // fields.Objects: those of a code that is known
+	Marker(marker: int), // @EOF
+	Maybe(label: int, id: int, yes: List<UnitreadPart>, no: List<UnitreadPart>), // [yes / no]
+	Count(id: int, body: List<UnitreadPart>), // {body}
+	If(what: string, id: int, yes: List<UnitreadPart>, no: List<UnitreadPart>), // (if what: yes / no)
+	Each(what: string, body: List<UnitreadPart>), // (each what: body)
+}
+
+// A UnitreadForm is a rule or a code with its fields.
+struct UnitreadForm {
+	name: string,
+	marker: int, // the sync marker before it, or 0
+	parts: List<UnitreadPart>,
+	means: bool, // whether UnitreadFile.result knows it
+}
+
+// A UnitreadGrammar is the tables of the page, read.
+struct UnitreadGrammar {
+	forms: List<UnitreadForm>,
+	rules: Map<string, int>, // the place of each rule in forms
+	codes: Map<string, List<int>>, // the forms of each group of codes, by number
+	groups: List<string>,
+	groupMarkers: List<int>,
+	sections: List<string>,
+	markers: List<string>, // by number
+	// For the trace: the names of the operations and of the basic types.
+	ops: List<string>,
+	basics: List<string>,
+	labels: List<string>,
+	labelAt: Map<string, int>, // the place of each in labels
+	sectionAt: Map<string, int>,
+	kept: List<bool>, // for each label, whether the reader needs what stands there
+	// How often each side of a condition or a choice was read, and what
+	// it is.
+	sides: List<string>,
+	taken: List<int>,
+	used: List<int>, // how often each form was read
+}
+
+const unitreadPrimitives = ["bool", "uint", "int"];
+
+// unitreadGrammar reads the tables: rules are (name, marker, fields), and
+// codes (group, marker of the group, name, fields) in the order of their
+// numbers.
+fn unitreadGrammar(sections: List<string>, markers: List<string>, rules: List<(string, string, string)>, codes: List<(string, string, string, string)>) Result<*UnitreadGrammar, string> {
+	val g = &UnitreadGrammar(forms: [], rules: {}, codes: {}, groups: [], groupMarkers: [], sections: sections, markers: markers, ops: [], basics: [], labels: [], labelAt: {}, sectionAt: {}, kept: [], sides: [], taken: [], used: []);
+	val marker = (name: string) => if name == "" { Ok<int, string>(0) } else { markers.indexOf(name).okOr(`there is no sync marker ${name}`) };
+	for i, s in sections {
+		g.sectionAt[s] = i;
+	}
+	for name in unitreadPrimitives {
+		g.rules[name] = len(g.forms);
+		g.forms.push(UnitreadForm(name: name, marker: 0, parts: [], means: false));
+	}
+	for r in rules {
+		if g.rules.get(r.0).isSome() {
+			return Err(`two rules are named ${r.0}`);
+		}
+		g.rules[r.0] = len(g.forms);
+		g.forms.push(UnitreadForm(name: r.0, marker: marker(r.1)?, parts: [], means: unitreadMeaning.contains(r.0)));
+	}
+	for c in codes {
+		if !g.groups.contains(c.0) {
+			g.groups.push(c.0);
+			g.groupMarkers.push(marker(c.1)?);
+			g.codes[c.0] = [];
+		}
+		g.codes[c.0] = g.codes[c.0].concat([len(g.forms)]);
+		g.forms.push(UnitreadForm(name: c.2, marker: 0, parts: [], means: true));
+	}
+	val first = len(unitreadPrimitives);
+	for i, r in rules {
+		g.forms[first + i].parts = g.read(r.0, r.2)?;
+	}
+	for i, c in codes {
+		g.forms[first + len(rules) + i].parts = g.read(c.2, c.3)?;
+	}
+	g.used = g.forms.map(_ => 0).collect();
+	g.taken = g.sides.map(_ => 0).collect();
+	return Ok(g);
+}
+
+impl UnitreadGrammar {
+	// read turns the text of a cell into parts.
+	fn read(&self, name: string, fields: string) Result<List<UnitreadPart>, string> {
+		val words = regex.must(`\((?:if|each|with) [^:]*:|[\[\]{}()/]|[^\s\[\]{}()/]+`).findAll(fields).map(m => m.groupAt(0).unwrap("")).collect();
+		val r = &UnitreadWords(g: self, name: name, words: words, at: 0);
+		val parts = r.parts([])?;
+		return if r.at == len(words) { Ok(parts) } else { Err(`${name}: ${words[r.at]} has no beginning`) };
+	}
+
+	fn label(&self, name: string) int {
+		if name == "" {
+			return -1;
+		}
+		if val Some(i) = self.labelAt.get(name) {
+			return i;
+		}
+		self.labelAt[name] = len(self.labels);
+		self.labels.push(name);
+		self.kept.push(unitreadKept.contains(name));
+		return len(self.labels) - 1;
+	}
+
+	fn section(self, name: string) int {
+		return self.sectionAt.get(name).unwrap(0);
+	}
+
+	// side gives a condition or a choice its two counters.
+	fn side(&self, name: string, yes: string, no: string) int {
+		self.sides.push(`${name}: ${yes}`, `${name}: ${no}`);
+		return len(self.sides) - 2;
+	}
+}
+
+struct UnitreadWords {
+	g: *UnitreadGrammar,
+	name: string,
+	words: List<string>,
+	at: int,
+}
+
+impl UnitreadWords {
+	// parts reads up to one of the words in ends.
+	fn parts(&self, ends: List<string>) Result<List<UnitreadPart>, string> {
+		var out: List<UnitreadPart> = [];
+		for self.at < len(self.words) && !["]", "}", ")", "/"].contains(self.words[self.at]) {
+			val label, w = self.words[self.at].cut(":").filter(_ => !self.words[self.at].startsWith("(")).unwrap(("", self.words[self.at]));
+			self.at++;
+			// (label:[...] is two words, the first with nothing after its
+			// colon.)
+			val word = if w == "" && self.at < len(self.words) {
+				self.at++;
+				self.words[self.at - 1]
+			} else {
+				w
+			};
+			out.push(self.part(self.g.label(label), word)?);
+		}
+		if len(ends) > 0 && (self.at == len(self.words) || !ends.contains(self.words[self.at])) {
+			return Err(`${self.name}: ${text.join(ends, " or ")} is missing`);
+		}
+		return Ok(out);
+	}
+
+	// said is the text from a word up to where the reading is, cut short
+	// if it is long.
+	fn said(self, from: int) string {
+		val whole = text.join(self.words[from:self.at], " ").replace("[ ", "[").replace(" ]", "]").replace("{ ", "{").replace(" }", "}").replace(" )", ")").replace("[/", "[ /");
+		val short = text.join(self.words[from:min(from + 5, self.at)], " ").replace("[ ", "[").replace("{ ", "{");
+		return if len(whole) > 60 { short + " ..." } else { whole };
+	}
+
+	// sides reads one part, or two with a / between them, and the end.
+	fn sides(&self, end: string) Result<(List<UnitreadPart>, List<UnitreadPart>), string> {
+		val yes = self.parts([end, "/"])?;
+		var no: List<UnitreadPart> = [];
+		if self.words[self.at] == "/" {
+			self.at++;
+			no = self.parts([end])?;
+		}
+		self.at++;
+		return Ok((yes, no));
+	}
+
+	fn part(&self, label: int, word: string) Result<UnitreadPart, string> {
+		val g = self.g;
+		if word == "[" {
+			val from = self.at - 1;
+			val yes, no = self.sides("]")?;
+			val id = g.side(self.name, self.said(from) + " is 1", self.said(from) + " is 0");
+			return Ok(Maybe(label, id, yes, no));
+		}
+		if word == "{" {
+			val from = self.at - 1;
+			val body = self.parts(["}"])?;
+			self.at++;
+			val id = g.side(self.name, self.said(from) + " is there", self.said(from) + " is empty");
+			return Ok(Count(id, body));
+		}
+		if val Some(what) = word.cutPrefix("(if ") {
+			val cond = what.trimSuffix(":");
+			if !unitreadConditions.contains(cond) {
+				return Err(`${self.name}: the condition ${text.quote(cond)} is not known`);
+			}
+			val id = g.side(self.name, "if " + cond, "not if " + cond);
+			val yes, no = self.sides(")")?;
+			return Ok(If(cond, id, yes, no));
+		}
+		if val Some(what) = word.cutPrefix("(with ") {
+			if what != "markers:" {
+				return Err(`${self.name}: (with ${what}`);
+			}
+			val yes, _ = self.sides(")")?;
+			return Ok(If("markers", g.side(self.name, "with markers", "without markers"), yes, []));
+		}
+		if val Some(what) = word.cutPrefix("(each ") {
+			val list = what.trimSuffix(":");
+			if !unitreadLists.contains(list) {
+				return Err(`${self.name}: the list ${text.quote(list)} is not known`);
+			}
+			val body = self.parts([")"])?;
+			self.at++;
+			return Ok(Each(list, body));
+		}
+		if val Some(s) = word.cutPrefix("ref.") {
+			return Ok(Ref(label, g.sections.indexOf(s).okOr(`${self.name}: there is no section ${s}`)?));
+		}
+		val group = (s: string) => g.groups.indexOf(s).okOr(`${self.name}: there is no group of codes ${s}`);
+		if val Some(s) = word.cutPrefix("code.") {
+			return Ok(Code(label, group(s.trimSuffix("..."))?, s.endsWith("...")));
+		}
+		if val Some(s) = word.cutPrefix("number.") {
+			return Ok(Number(label, group(s)?));
+		}
+		if val Some(s) = word.cutPrefix("fields.") {
+			return Ok(Fields(group(s)?));
+		}
+		if val Some(s) = word.cutPrefix("@") {
+			return Ok(Marker(g.markers.indexOf(s).okOr(`${self.name}: there is no sync marker ${s}`)?));
+		}
+		// (Without a label a rule's name is its label.)
+		return Ok(Rule(if label < 0 { g.label(word) } else { label }, g.rules.get(word).okOr(`${self.name}: there is no rule ${word}`)?));
+	}
+}
+
+// The file.
+
+// A UnitreadType is a type as the unit names it: an element, or a place
+// in the list derived of an object's dictionary.
+struct UnitreadType {
+	file: ?*UnitreadFile, // None: not known
+	index: int,
+	derived: bool,
+	owner: int, // the object whose dictionary it is of
+	args: List<UnitreadType>, // what stands for the owner's type parameters, if known
+}
+
+const unitreadNoType = UnitreadType(file: None, index: -1, derived: false, owner: -1, args: []);
+
+// A UnitreadValue is what a rule gives: which of the four depends on it.
+struct UnitreadValue {
+	n: int,
+	s: string,
+	p: string, // the package of the name s
+	t: UnitreadType,
+	ts: List<UnitreadType>,
+}
+
+// A UnitreadFrame is what is remembered of a rule that is being read.
+struct UnitreadFrame {
+	code: string, // the name of its code, if it is a code's
+	named: List<(int, UnitreadValue)>,
+	last: UnitreadValue,
+}
+
+// A UnitreadElement is one that is being read.
+struct UnitreadElement {
+	section: int,
+	index: int,
+	start: int, // the offset of its first byte
+	at: int,
+	end: int,
+	refs: List<(int, int)>,
+	used: int, // how many of them have been used: they come in the order of their first use
+	owner: int, // the object that it belongs to, or -1
+	// Of a body: the types of its receiver, parameters and results, of its
+	// locals so far, and of what it takes from around it.
+	types: List<UnitreadType>,
+	inputs: int, // how many of them are no results
+	locals: List<UnitreadType>,
+	captured: List<UnitreadType>,
+	kept: Map<int, UnitreadType>, // the temporaries
+}
+
+// A UnitreadFile is a unit, or export data.
+struct UnitreadFile {
+	g: *UnitreadGrammar,
+	path: string, // the package's
+	unit: bool, // whether it is one, and not export data
+	b: Bytes,
+	markers: bool,
+	ends: List<int>, // the number of elements up to the end of each section
+	elems: List<int>, // the end of each element
+	data: int,
+	e: UnitreadElement,
+	v: UnitreadValue, // what the last rule gave
+	wrong: string, // the first mistake
+	frames: Map<int, *UnitreadFrame>, // the elements that were read
+	reached: List<bool>, // the elements that another one names
+	byName: Map<string, int>, // the package's own objects: names
+	find: fn(string) ?*UnitreadFile, // another package's
+	// The fields of the element traced, for a reader to look at.
+	trace: ?*List<UnitreadLine>,
+	traced: (string, int),
+	depth: int,
+}
+
+// A UnitreadLine is a field, for a reader to look at.
+struct UnitreadLine {
+	at: int,
+	end: int,
+	depth: int,
+	label: string,
+	rule: string,
+	value: string,
+	whole: bool, // a rule that is one line: its bytes are shown
+}
+
+const unitreadDefer = 119; // ODEFER
+const unitreadDeref = 63; // ODEREF
+
+fn unitreadNumber(b: Bytes, at: int) int {
+	return int(b[at]) | int(b[at + 1]) << 8 | int(b[at + 2]) << 16 | int(b[at + 3]) << 24;
+}
+
+// unitreadOpen reads the container: the header, and where each element
+// is.
+fn unitreadOpen(g: *UnitreadGrammar, path: string, unit: bool, b: Bytes, find: fn(string) ?*UnitreadFile) Result<*UnitreadFile, string> {
+	if len(b) < 56 || unitreadNumber(b, 0) != 4 || unitreadNumber(b, 4) > 1 {
+		return Err(`${path}: not a file of version 4`);
+	}
+	var ends: List<int> = [];
+	for i in len(g.sections) {
+		ends.push(unitreadNumber(b, 8 + 4 * i));
+	}
+	val from = 8 + 4 * len(ends);
+	val n = ends[len(ends) - 1];
+	var sorted = true;
+	for i in len(ends) - 1 {
+		sorted = sorted && ends[i] <= ends[i + 1];
+	}
+	if !sorted || from + 4 * n + 8 > len(b) {
+		return Err(`${path}: the ends of the sections are ${ends}`);
+	}
+	var elems: List<int> = [];
+	for i in n {
+		elems.push(unitreadNumber(b, from + 4 * i));
+		if i > 0 && elems[i] < elems[i - 1] {
+			return Err(`${path}: the element ${i} ends before it begins`);
+		}
+	}
+	val data = from + 4 * n;
+	if n == 0 || data + elems[n - 1] + 8 != len(b) {
+		return Err(`${path}: the elements do not end 8 bytes before the end of the file`);
+	}
+	var reached: List<bool> = [];
+	for _ in n {
+		reached.push(false);
+	}
+	return Ok(&UnitreadFile(g: g, path: path, unit: unit, b: b, markers: unitreadNumber(b, 4) == 1, ends: ends, elems: elems, data: data, e: unitreadNoElement(), v: unitreadNothing(), wrong: "", frames: {}, reached: reached, byName: {}, find: find, trace: None, traced: ("", 0), depth: 0));
+}
+
+fn unitreadNoElement() UnitreadElement {
+	return UnitreadElement(section: -1, index: 0, start: 0, at: 0, end: 0, refs: [], used: 0, owner: -1, types: [], inputs: 0, locals: [], captured: [], kept: {});
+}
+
+fn unitreadNothing() UnitreadValue {
+	return UnitreadValue(n: 0, s: "", p: "", t: unitreadNoType, ts: []);
+}
+
+// The rules whose meaning the reader needs: UnitreadFile.result.
+const unitreadMeaning = [
+	"string", "typ", "obj", "pkg", "Pkg", "qualifiedIdent", "Name", "localIdent", "selector", "param", "params", "signature", "method", "value", "assign", "addLocal", "useLocal", "expr", "compLit", "compLitSpread",
+	"exprType", "rtype", "funcLit", "funcExt", "op", "assignList",
+];
+
+// The labels that UnitreadFile asks for.
+const unitreadKept = [
+	"text", "package", "path", "name", "derived", "type", "object", "targ", "param", "params", "results", "signature", "recv", "local", "captured", "useLocal", "x", "op", "elem", "field", "number", "compLit",
+	"compLitSpread", "method", "methods", "embeds", "implicits", "receivers", "explicits", "bound", "term", "parameter", "complex", "index", "length", "static", "guard", "depth", "assignee", "assignList", "callee",
+	"body", "expr", "stmts",
+];
+
+const unitreadConditions = [
+	"path is not builtin or unsafe", "it is a function", "it is a type", "it is a variable", "there are no methods and one embed", "op is ODEFER", "x is a map", "type is a map",
+	"the callee is append, copy, delete or unsafe.Slice", "complex", "index is negative", "static is 0 or more", "static is 0 or less", "the guard has a name", "field is negative", "length is negative",
+];
+
+const unitreadLists = [
+	"method", "embed", "receiver and explicit", "type parameter", "receiver, parameter and result", "receiver and parameter", "explicit", "receiver", "assignee that is not _", "of depth",
+	"step into an embedded field", "element of a struct", "element of a map", "element of a list or an array",
+];
+
+impl UnitreadFrame {
+	fn all(&self, label: int) List<UnitreadValue> {
+		return self.named.filter(p => p.0 == label).map(p => p.1).collect();
+	}
+
+	// get is the last value of the name.
+	fn get(&self, label: int) ?UnitreadValue {
+		for var i = len(self.named) - 1; i >= 0; i-- {
+			if self.named[i].0 == label {
+				return Some(self.named[i].1);
+			}
+		}
+		return None;
+	}
+}
+
+impl UnitreadFile {
+	fn fail(&self, why: string) {
+		if self.wrong == "" {
+			val e = self.e;
+			val where = if e.section >= 0 { `${self.g.sections[e.section]} ${e.index} at ${e.at - e.start}` } else { "" };
+			self.wrong = `${self.path}: ${where}: ${why}`;
+		}
+	}
+
+	// The three primitives.
+
+	fn varint(&self) u64 {
+		var n: u64 = 0;
+		for var shift = 0; shift < 70; shift += 7 {
+			if self.e.at >= self.e.end {
+				self.fail("a number goes on after the end of the element");
+				return 0;
+			}
+			val c = self.b[self.e.at];
+			self.e.at++;
+			n |= u64(c & 0x7f) << shift;
+			if c < 0x80 {
+				if c == 0 && shift > 0 {
+					self.fail("a number is longer than it has to be");
+				}
+				return n;
+			}
+		}
+		self.fail("a number has more than 64 bits");
+		return 0;
+	}
+
+	fn uint(&self) int {
+		self.marker("Uint64");
+		return int(self.varint());
+	}
+
+	fn int(&self) int {
+		self.marker("Int64");
+		val u = self.varint();
+		return if u & 1 != 0 { ^int(u >> 1) } else { int(u >> 1) };
+	}
+
+	fn bool(&self) bool {
+		self.marker("Bool");
+		if self.e.at >= self.e.end {
+			self.fail("a bool after the end of the element");
+			return false;
+		}
+		val c = self.b[self.e.at];
+		self.e.at++;
+		if c > 1 {
+			self.fail(`${c} in place of a bool`);
+		}
+		return c == 1;
+	}
+
+	fn marker(&self, name: string) {
+		if self.markers {
+			self.sync(self.g.markers.indexOf(name).unwrap(0));
+		}
+	}
+
+	fn sync(&self, want: int) {
+		if !self.markers || want == 0 {
+			return;
+		}
+		val have = int(self.varint());
+		for _ in int(self.varint()) {
+			_ = self.varint();
+		}
+		if have != want && self.wrong == "" {
+			self.fail(`the marker ${have} stands where ${self.g.markers[want]} has to be`);
+		}
+	}
+
+	// ref reads a reference to an element of a section.
+	fn ref(&self, section: int) int {
+		self.marker("UseReloc");
+		val k = self.uint();
+		if k >= len(self.e.refs) {
+			self.fail(`the reference ${k} of ${len(self.e.refs)}`);
+			return 0;
+		}
+		if self.linked() && self.e.used == 0 {
+			// The back end writes the path of a package again each time it
+			// puts it into export data: the last reference is the one that
+			// is used, and those before it are left over.
+			if k != len(self.e.refs) - 1 {
+				self.fail(`the path of a package is the reference ${k} of ${len(self.e.refs)}`);
+			}
+			self.e.used = 1;
+		} else if k > self.e.used {
+			self.fail(`the reference ${k} is used before ${self.e.used}`);
+		} else if k == self.e.used {
+			self.e.used++;
+		}
+		val r = self.e.refs[k];
+		if r.0 != section {
+			self.fail(`a reference to ${self.g.sections[r.0]} ${r.1} where one to ${self.g.sections[section]} has to be`);
+			return 0;
+		}
+		return r.1;
+	}
+
+	// linked reports whether the element is a package of export data.
+	fn linked(&self) bool {
+		return !self.unit && self.g.sections[self.e.section] == "Pkg";
+	}
+
+	fn count(self, section: int) int {
+		return self.ends[section] - (if section > 0 { self.ends[section - 1] } else { 0 });
+	}
+
+	fn place(self, section: int, index: int) int {
+		return index + (if section > 0 { self.ends[section - 1] } else { 0 });
+	}
+
+	fn string(self, index: int) string {
+		return string(self.b[self.data + (if index > 0 { self.elems[index - 1] } else { 0 }):self.data + self.elems[index]]);
+	}
+
+	// element reads one, by the rule of its section, once.
+	fn element(&self, section: int, index: int, rule: string, start: fn(*UnitreadElement) = _ => {}) *UnitreadFrame {
+		val abs = self.place(section, index);
+		if val Some(f) = self.frames.get(abs) {
+			return f;
+		}
+		val f = &UnitreadFrame(code: "", named: [], last: unitreadNothing());
+		self.frames[abs] = f;
+		val saved, depth = self.e, self.depth;
+		self.e = unitreadNoElement();
+		self.e.section = section;
+		self.e.index = index;
+		self.e.start = self.data + (if abs > 0 { self.elems[abs - 1] } else { 0 });
+		self.e.at = self.e.start;
+		self.e.end = self.data + self.elems[abs];
+		start(&self.e);
+		self.depth = 0;
+		self.marker("Relocs");
+		val n = self.uint();
+		for i in n {
+			val from = self.e.at;
+			self.marker("Reloc");
+			val k, x = self.uint(), self.uint();
+			if self.wrong != "" {
+				break;
+			}
+			if k >= len(self.ends) || x >= self.count(k) {
+				self.fail(`the reference ${i} is to ${k} ${x}, which is not there`);
+				break;
+			}
+			self.e.refs.push((k, x));
+			self.reached[self.place(k, x)] = true;
+			self.note(from, `reference ${i}`, "", `${self.g.sections[k]} ${x}` + (if k == 0 { " " + text.quote(self.string(x)) } else { "" }));
+		}
+		val form = self.g.rules[rule];
+		self.sync(self.g.forms[form].marker);
+		self.g.used[form]++;
+		self.run(self.g.forms[form].parts, f);
+		self.v = unitreadNothing();
+		if self.g.forms[form].means {
+			self.result(rule, f);
+		}
+		f.last = self.v;
+		if self.e.at != self.e.end {
+			self.fail(`${self.e.end - self.e.at} bytes are left`);
+		}
+		val over = if self.linked() { self.e.refs[min(self.e.used, len(self.e.refs)):] } else { [] };
+		if self.e.used != len(self.e.refs) - len(over) || over.any(r => r != over[len(over) - 1]) {
+			self.fail(`${len(self.e.refs)} references, and ${self.e.used} are used`);
+		}
+		self.e = saved;
+		self.depth = depth;
+		return f;
+	}
+
+	// tracing reports whether the element is the one to be looked at.
+	fn tracing(self) bool {
+		return self.trace.isSome() && self.g.sections[self.e.section] == self.traced.0 && self.e.index == self.traced.1;
+	}
+
+	// note adds a line to the trace.
+	fn note(&self, from: int, label: string, rule: string, value: string, whole: bool = true) {
+		if !self.tracing() {
+			return;
+		}
+		if val Some(t) = self.trace {
+			t.push(UnitreadLine(at: from - self.e.start, end: self.e.at - self.e.start, depth: self.depth, label: label, rule: rule, value: value, whole: whole));
+		}
+	}
+
+	// rule reads a rule or the fields of a code, and leaves what it gives
+	// in v.
+	fn rule(&self, form: int, label: int) {
+		val from = self.e.at;
+		val before = self.v.t;
+		self.v = unitreadNothing();
+		if form < 3 {
+			self.v.n = match form {
+				0 => if self.bool() { 1 } else { 0 },
+				1 => self.uint(),
+				_ => self.int(),
+			};
+			if self.tracing() {
+				self.note(from, self.labelled(label), unitreadPrimitives[form], fmt.sprint(self.v.n));
+			}
+			return;
+		}
+		val r = self.g.forms[form];
+		self.g.used[form]++;
+		self.sync(r.marker);
+		val f = &UnitreadFrame(code: r.name, named: [], last: unitreadNothing());
+		val tracing = self.tracing();
+		val line = self.trace.map(t => len(*t)).unwrap(0);
+		self.note(from, self.labelled(label), r.name, "", false);
+		self.depth++;
+		self.run(r.parts, f);
+		self.depth--;
+		self.v = unitreadNothing();
+		if r.name == "addLocal" {
+			// Its type stands before it.
+			self.e.locals.push(before);
+		} else if r.means {
+			self.result(r.name, f);
+		}
+		if !tracing {
+			return;
+		}
+		if val Some(t) = self.trace {
+			(*t)[line].end = self.e.at - self.e.start;
+			if val Some(short) = self.short(r.name, f) {
+				(*t)[line].value = short;
+				(*t)[line].whole = true;
+				*t = (*t)[:line + 1].concat();
+			}
+		}
+	}
+
+	// short is a small rule as one line of the trace.
+	fn short(&self, name: string, f: *UnitreadFrame) ?string {
+		val get = (label: string) => self.value(f, label);
+		return match name {
+			"pos" => Some(if len(self.values(f, "line")) == 0 { "none" } else { `line ${get("line").n}, column ${get("column").n}` }),
+			"string" => Some(text.quote(self.v.s)),
+			"localIdent" | "selector" => Some(self.v.s),
+			"typ" => Some(self.typeText(self.v.t)),
+			"obj" => Some(self.objectText(self.v.n) + (if len(self.v.ts) > 0 { "<" + text.join(self.v.ts.map(t => self.typeText(t)), ", ") + ">" } else { "" })),
+			"useLocal" => Some(if len(self.values(f, "local")) > 0 { `local ${get("local").n}` } else { `captured ${get("captured").n}` }),
+			"op" => Some(self.g.ops.get(self.v.n).unwrap(fmt.sprint(self.v.n))),
+			"value" => Some(match self.values(f, "value").first() {
+				Some(v) => if v.s != "" { text.quote(v.s) } else { fmt.sprint(v.n) },
+				None => f.code,
+			}),
+			_ => None,
+		};
+	}
+
+	fn objectText(&self, object: int) string {
+		val n = self.nameOf(object).last;
+		return if n.p == "builtin" || n.p == self.path { n.s } else { n.p + "." + n.s };
+	}
+
+	// typeText writes a type in a few words.
+	fn typeText(&self, of: UnitreadType) string {
+		var t = of;
+		if t.derived {
+			t.index = self.values(self.part("ObjDict", t.owner), "derived")[t.index].n;
+			t.derived = false;
+		}
+		val f = self.typeAt(t);
+		val elem = (label: string) => self.typeText(self.value(f, label).t);
+		return match f.code {
+			"TypeBasic" => self.g.basics.get(self.value(f, "basic").n).unwrap("?"),
+			"TypeNamed" => self.objectText(self.value(f, "object").n),
+			"TypePointer" => "*" + elem("elem"),
+			"TypeSlice" => `List<${elem("elem")}>`,
+			"TypeTypeParam" => `type parameter ${self.value(f, "parameter").n}`,
+			_ => f.code,
+		};
+	}
+
+	fn labelled(&self, label: int) string {
+		return if label < 0 { "" } else { self.g.labels[label] };
+	}
+
+	fn run(&self, parts: List<UnitreadPart>, f: *UnitreadFrame) {
+		for p in parts {
+			if self.wrong != "" {
+				return;
+			}
+			match p {
+				Rule(label, form) => {
+					self.rule(form, label);
+					self.keep(f, label);
+				},
+				Ref(label, section) => {
+					val from = self.e.at;
+					val i = self.ref(section);
+					self.v = unitreadNothing();
+					self.v.n = i;
+					self.note(from, self.labelled(label), "ref." + self.g.sections[section], fmt.sprint(i));
+					self.keep(f, label);
+				},
+				Code(label, group, last) => {
+					for {
+						val from = self.e.at;
+						val form = self.code(group);
+						if self.wrong != "" {
+							return;
+						}
+						self.note(from, self.labelled(label), "code", self.g.forms[form].name);
+						if last && form == self.g.codes[self.g.groups[group]][0] {
+							self.g.used[form]++;
+							break;
+						}
+						self.depth++;
+						self.g.used[form]++;
+						val c = &UnitreadFrame(code: self.g.forms[form].name, named: [], last: unitreadNothing());
+						self.run(self.g.forms[form].parts, c);
+						self.v = unitreadNothing();
+						self.expression(c);
+						f.code = c.code;
+						f.last = self.v;
+						f.named.push(...c.named);
+						self.depth--;
+						if !last {
+							break;
+						}
+					}
+				},
+				Number(label, group) => {
+					val from = self.e.at;
+					val form = self.code(group);
+					f.code = self.g.forms[form].name;
+					self.note(from, self.labelled(label), "code", f.code);
+				},
+				Fields(group) => {
+					val form = self.g.codes[self.g.groups[group]].find(i => self.g.forms[i].name == self.nameOf(self.e.index).code).unwrap(0);
+					self.g.used[form]++;
+					f.code = self.g.forms[form].name;
+					self.run(self.g.forms[form].parts, f);
+				},
+				Marker(m) => self.sync(m),
+				Maybe(label, id, yes, no) => {
+					val from = self.e.at;
+					val b = self.bool();
+					self.note(from, self.labelled(label), "bool", if b { "1" } else { "0" });
+					self.v = unitreadNothing();
+					self.v.n = if b { 1 } else { 0 };
+					self.keep(f, label);
+					self.g.taken[if b { id } else { id + 1 }]++;
+					self.run(if b { yes } else { no }, f);
+				},
+				Count(id, body) => {
+					val from = self.e.at;
+					val n = self.uint();
+					self.note(from, "", "uint", `${n} times`);
+					self.g.taken[if n > 0 { id } else { id + 1 }]++;
+					self.depth++;
+					for _ in n {
+						if self.wrong != "" {
+							return;
+						}
+						self.run(body, f);
+					}
+					self.depth--;
+				},
+				If(what, id, yes, no) => {
+					val b = self.holds(what, f);
+					self.g.taken[if b { id } else { id + 1 }]++;
+					self.run(if b { yes } else { no }, f);
+				},
+				Each(what, body) => {
+					val n = self.times(what, f);
+					for i in n {
+						if self.wrong != "" {
+							return;
+						}
+						if what == "receiver, parameter and result" {
+							self.v.t = self.e.types[i];
+						} else if what == "method" && self.g.sections[self.e.section] == "ObjExt" {
+							self.e.types = self.methods()[i].ts;
+							self.e.inputs = self.methods()[i].n;
+						}
+						self.run(body, f);
+					}
+				},
+			}
+		}
+	}
+
+	fn keep(&self, f: *UnitreadFrame, label: int) {
+		if label >= 0 && (self.g.kept[label] || self.trace.isSome()) {
+			f.named.push((label, self.v));
+		}
+	}
+
+	fn code(&self, group: int) int {
+		self.sync(self.g.groupMarkers[group]);
+		val n = self.uint();
+		val codes = self.g.codes[self.g.groups[group]];
+		if n >= len(codes) {
+			self.fail(`the code ${n} of ${self.g.groups[group]}`);
+			return codes[0];
+		}
+		return codes[n];
+	}
+
+	// Of an object: its name, its dictionary, its fields.
+
+	fn part(&self, section: string, index: int) *UnitreadFrame {
+		return self.element(self.g.section(section), index, section, e => {
+			e.owner = index;
+		});
+	}
+
+	fn nameOf(&self, object: int) *UnitreadFrame {
+		return self.part("Name", object);
+	}
+
+	fn value(&self, f: *UnitreadFrame, name: string) UnitreadValue {
+		return f.get(self.g.labelAt.get(name).unwrap(-2)).unwrap(unitreadNothing());
+	}
+
+	fn values(&self, f: *UnitreadFrame, name: string) List<UnitreadValue> {
+		return f.all(self.g.labelAt.get(name).unwrap(-2));
+	}
+
+	fn dict(&self) *UnitreadFrame {
+		return self.part("ObjDict", self.e.owner);
+	}
+
+	fn methods(&self) List<UnitreadValue> {
+		return self.values(self.part("Obj", self.e.index), "method");
+	}
+
+	// holds answers a condition of the notation.
+	fn holds(&self, what: string, f: *UnitreadFrame) bool {
+		val num = (name: string) => self.value(f, name).n;
+		return match what {
+			"markers" => self.markers,
+			"path is not builtin or unsafe" => !["builtin", "unsafe"].contains(self.value(f, "path").s),
+			"it is a function" => self.nameOf(self.e.index).code == "ObjFunc",
+			"it is a type" => self.nameOf(self.e.index).code == "ObjType",
+			"it is a variable" => self.nameOf(self.e.index).code == "ObjVar",
+			"there are no methods and one embed" => num("methods") == 0 && num("embeds") == 1,
+			"op is ODEFER" => num("op") == unitreadDefer,
+			"x is a map" => self.kind(self.value(f, "x").t, "x") == "TypeMap",
+			"type is a map" => self.literal(f) == "TypeMap",
+			"the callee is append, copy, delete or unsafe.Slice" => ["builtin.append", "builtin.copy", "builtin.delete", "unsafe.Slice"].contains(self.value(f, "callee").s),
+			"complex" => num("complex") == 1,
+			"index is negative" => num("index") < 0,
+			"field is negative" => num("field") < 0,
+			"length is negative" => num("length") < 0,
+			"static is 0 or more" => num("static") >= 0,
+			"static is 0 or less" => num("static") <= 0,
+			"the guard has a name" => num("guard") == 1,
+			_ => {
+				self.fail(`the condition ${what}`);
+				false
+			},
+		};
+	}
+
+	// times is the length of a list that the file does not write.
+	fn times(&self, what: string, f: *UnitreadFrame) int {
+		val num = (frame: *UnitreadFrame, name: string) => self.value(frame, name).n;
+		return match what {
+			"method" => if self.g.sections[self.e.section] == "ObjExt" { len(self.methods()) } else { num(f, "methods") },
+			"embed" => num(f, "embeds"),
+			"receiver and explicit" => num(f, "receivers") + num(f, "explicits"),
+			"type parameter" => num(f, "implicits") + num(f, "receivers") + num(f, "explicits"),
+			"receiver, parameter and result" => len(self.e.types),
+			"receiver and parameter" => self.e.inputs,
+			"explicit" => num(self.dict(), "explicits"),
+			"receiver" => num(self.dict(), "receivers"),
+			"assignee that is not _" => self.value(f, "assignList").n,
+			"of depth" => num(f, "depth"),
+			"step into an embedded field" => -num(f, "field"),
+			"element of a struct" => if self.literal(f) == "TypeStruct" { self.length(f) } else { 0 },
+			"element of a map" => if self.literal(f) == "TypeMap" { self.length(f) } else { 0 },
+			"element of a list or an array" => if ["TypeSlice", "TypeArray", "TypeGlossArrayOf"].contains(self.literal(f)) { self.length(f) } else { 0 },
+			_ => {
+				self.fail(`the list ${what}`);
+				0
+			},
+		};
+	}
+
+	fn length(&self, f: *UnitreadFrame) int {
+		val n = self.value(f, "length").n;
+		return if n < 0 { -n } else { n };
+	}
+
+	// parameters gives the types of a function's receiver, parameters and
+	// results, and in n how many are not results.
+	fn parameters(&self, object: int) UnitreadValue {
+		val f = self.part("Obj", object);
+		val sig = self.value(f, "signature");
+		val recv = self.values(f, "recv");
+		return UnitreadValue(...sig, n: len(recv) + sig.n, ts: recv.map(r => r.t).collect().concat(sig.ts));
+	}
+
+	// literal is the kind of the type of a composite value, or of what it
+	// points to.
+	fn literal(&self, f: *UnitreadFrame) string {
+		val t = self.value(f, "type").t;
+		val k = self.kind(t, "the type");
+		return if k == "TypePointer" { self.kind(self.inside(t, "elem"), "the type") } else { k };
+	}
+
+	// kind is what a type is, behind its names.
+	fn kind(&self, t: UnitreadType, what: string) string {
+		val f, _ = self.under(t);
+		if f == "" {
+			self.fail(`the type of ${what} is not known`);
+		}
+		return f;
+	}
+
+	// inside is a type that another one is made of.
+	fn inside(&self, t: UnitreadType, name: string) UnitreadType {
+		val _, u = self.under(t);
+		return match u.file {
+			Some(file) => UnitreadType(...file.value(file.typeAt(u), name).t, args: u.args),
+			None => unitreadNoType,
+		};
+	}
+
+	// typeAt is the element of a type that is not derived.
+	fn typeAt(&self, t: UnitreadType) *UnitreadFrame {
+		return self.element(self.g.section("Type"), t.index, "Type", e => {
+			e.owner = t.owner;
+		});
+	}
+
+	// under follows the names of a type, and the type parameters, to what
+	// it is: the name of its code, and the type itself. "" if that is not
+	// known.
+	fn under(&self, from: UnitreadType) (string, UnitreadType) {
+		var t = from;
+		for _ in 100 {
+			val file = match t.file {
+				Some(f) => f,
+				None => {
+					return "", unitreadNoType;
+				},
+			};
+			if t.derived {
+				val d = file.values(file.part("ObjDict", t.owner), "derived");
+				if t.index >= len(d) {
+					return "", unitreadNoType;
+				}
+				t = UnitreadType(...t, index: d[t.index].n, derived: false);
+			}
+			val f = file.typeAt(t);
+			if f.code == "TypeTypeParam" {
+				val n = file.value(f, "parameter").n;
+				if n < len(t.args) {
+					t = t.args[n];
+					continue;
+				}
+				// What the constraint allows: one type, or several of which
+				// none is a map, or all are.
+				val dict = file.part("ObjDict", t.owner);
+				val bounds = file.values(dict, "bound");
+				val i = n - file.value(dict, "implicits").n;
+				if i < 0 || i >= len(bounds) {
+					return "", unitreadNoType;
+				}
+				val allowed = self.allowed(bounds[i].t, 0);
+				if len(allowed) == 0 {
+					return "TypeInterface", unitreadNoType;
+				}
+				val kinds = allowed.map(a => self.under(a).0).collect();
+				if kinds.any(k => k == "" || (k == "TypeMap") != (kinds[0] == "TypeMap")) {
+					return "", unitreadNoType;
+				}
+				t = allowed[0];
+				continue;
+			}
+			if f.code != "TypeNamed" {
+				return f.code, t;
+			}
+			val o = file.value(f, "object");
+			val home, object = match file.declared(o.n) {
+				Some(d) => d,
+				// (any, error and comparable are interfaces.)
+				None => {
+					return (if file.nameOf(o.n).last.p == "builtin" { "TypeInterface" } else { "" }), unitreadNoType;
+				},
+			};
+			val args = o.ts.map(a => UnitreadType(...a, args: t.args)).collect();
+			t = UnitreadType(...home.value(home.part("Obj", object), "type").t, args: args);
+		}
+		return "", unitreadNoType;
+	}
+
+	// allowed is the types that a constraint names; none if it names
+	// methods only.
+	fn allowed(&self, constraint: UnitreadType, depth: int) List<UnitreadType> {
+		val k, t = self.under(constraint);
+		val inside = (label: string) => t.file.map(x => x.values(x.typeAt(t), label).map(v => v.t).collect()).unwrap([]);
+		if depth > 10 {
+			return [];
+		}
+		return match k {
+			"TypeInterface" => inside("bound").flatMap(b => self.allowed(b, depth + 1)).collect(),
+			"TypeUnion" => inside("term").flatMap(b => self.allowed(b, depth + 1)).collect(),
+			_ => [constraint],
+		};
+	}
+
+	// declared finds the object where it is declared, which may be another
+	// package's file; None for a predeclared one, or if there is no such
+	// file.
+	fn declared(&self, object: int) ?(*UnitreadFile, int) {
+		val n = self.nameOf(object);
+		if n.code != "ObjStub" {
+			return Some((self, object));
+		}
+		if n.last.p == "builtin" || n.last.p == "unsafe" {
+			return None;
+		}
+		val other = (self.find)(n.last.p)?;
+		val i = other.names().get(n.last.s)?;
+		return if other.nameOf(i).code == "ObjStub" { None } else { Some((other, i)) };
+	}
+
+	// names are the package's own objects.
+	fn names(&self) Map<string, int> {
+		if len(self.byName) == 0 {
+			for i in self.count(self.g.section("Name")) {
+				val f = self.nameOf(i);
+				if f.last.p == self.path && f.code != "ObjStub" {
+					self.byName[f.last.s] = i;
+				}
+			}
+		}
+		return self.byName;
+	}
+
+	// field is the type of a struct's field.
+	fn field(&self, of: UnitreadType, name: string) UnitreadType {
+		val k, t = self.under(of);
+		if k == "TypePointer" {
+			return self.field(self.inside(of, "elem"), name);
+		}
+		if k == "TypeStruct" {
+			if val Some(file) = t.file {
+				val f = file.typeAt(t);
+				if val Some(i) = file.values(f, "name").findIndex(v => v.s == name) {
+					return UnitreadType(...file.values(f, "field")[i].t, args: t.args);
+				}
+			}
+		}
+		return unitreadNoType;
+	}
+
+	// expression finds the type of an expression, if the fields give it.
+	fn expression(&self, f: *UnitreadFrame) {
+		val get = (label: string) => self.value(f, label);
+		match f.code {
+			"exprConst" | "exprZero" | "exprReshape" | "exprConvert" | "exprAssert" | "exprMake" | "exprGlossPack" | "exprGlossTransmute" => self.v.t = get("type").t,
+			"exprLocal" => self.v.t = get("useLocal").t,
+			"exprCompLit" => self.v.t = get("compLit").t,
+			"exprGlossSpreadLit" => self.v.t = get("compLitSpread").t,
+			"exprGlobal" => {
+				val o = get("object").n;
+				val n = self.nameOf(o).last;
+				self.v.s = n.p + "." + n.s;
+				if val Some((home, i)) = self.declared(o) {
+					self.v.t = home.value(home.part("Obj", i), "type").t;
+				}
+			},
+			"exprFieldVal" => self.v.t = self.field(get("x").t, get("name").s),
+			"exprUnaryOp" => self.v.t = if get("op").n == unitreadDeref { self.inside(get("x").t, "elem") } else { unitreadNoType },
+			"exprIndex" => self.v.t = self.inside(get("x").t, "elem"),
+			"exprSlice" => self.v.t = get("x").t,
+			"exprGlossTemp" => {
+				self.v.t = get("x").t;
+				self.e.kept[get("number").n] = self.v.t;
+			},
+			"exprGlossTempRef" => match self.e.kept.get(get("number").n) {
+				Some(t) => self.v.t = t,
+				None => self.fail(`the temporary ${get("number").n} is used before it is set`),
+			},
+			_ => {},
+		}
+	}
+
+	// body reads the body of a function.
+	fn body(&self, index: int, types: List<UnitreadType>, captured: List<UnitreadType>) {
+		val owner = self.e.owner;
+		val section = self.g.section("Body");
+		_ = self.element(section, index, "Body", e => {
+			e.owner = owner;
+			e.types = types;
+			e.captured = captured;
+		});
+	}
+
+	// result is what a rule or a code gives: here the reader knows the
+	// labels of the tables.
+	fn result(&self, name: string, f: *UnitreadFrame) {
+		val get = (label: string) => self.value(f, label);
+		match name {
+			"string" => self.v.s = self.string(get("text").n),
+			"Pkg" => self.v.s = get("path").s,
+			"pkg" => {
+				val p = self.element(self.g.section("Pkg"), get("package").n, "Pkg").last.s;
+				self.v.s = if p == "" { self.path } else { p };
+			},
+			"typ" => {
+				val derived = self.values(f, "derived");
+				val i = if len(derived) > 0 { derived[0].n } else { get("type").n };
+				self.v.t = UnitreadType(file: Some(self), index: i, derived: len(derived) > 0, owner: self.e.owner, args: []);
+			},
+			"obj" => {
+				self.v.n = get("object").n;
+				self.v.ts = self.values(f, "targ").map(v => v.t).collect();
+			},
+			"localIdent" | "selector" => self.v.s = get("name").s,
+			"qualifiedIdent" => {
+				self.v.s = get("name").s;
+				self.v.p = get("package").s;
+			},
+			"Name" => self.v = get("name"),
+			"op" => self.v.n = get("op").n,
+			"assignList" => self.v.n = self.values(f, "assignee").count(v => v.n != 0),
+			"assign" => self.v.n = if f.code == "assignBlank" { 0 } else { 1 },
+			"funcExt" => for b in self.values(f, "body") {
+				self.body(b.n, self.e.types, []);
+			},
+			"funcLit" => self.body(get("body").n, get("signature").ts, self.values(f, "useLocal").map(v => v.t).collect()),
+			"params" => self.v.ts = self.values(f, "param").map(v => v.t).collect(),
+			"signature" => {
+				self.v.ts = get("params").ts.concat(get("results").ts);
+				self.v.n = len(get("params").ts);
+			},
+			"method" => {
+				self.v.s = get("name").s;
+				self.v.ts = [get("recv").t].concat(get("signature").ts);
+				self.v.n = 1 + get("signature").n;
+			},
+			"useLocal" => {
+				val from = if len(self.values(f, "local")) > 0 { self.e.locals } else { self.e.captured };
+				val i = if len(self.values(f, "local")) > 0 { get("local").n } else { get("captured").n };
+				if i >= len(from) {
+					self.fail(`the variable ${i} of ${len(from)}`);
+					return;
+				}
+				self.v.t = from[i];
+			},
+			"expr" => self.v = f.last,
+			"param" | "exprType" | "rtype" | "compLit" | "compLitSpread" => self.v.t = get("type").t,
+			_ => {},
+		}
+	}
+
+	// read reads all of the file. Every element has to be reached from
+	// the two roots, and every byte of each to be read.
+	fn read(&self) {
+		self.reached[self.place(self.g.section("Meta"), 0)] = true;
+		self.reached[self.place(self.g.section("Meta"), 1)] = true;
+		val at = (s: string) => self.g.section(s);
+		// The types that are derived belong to an object.
+		for i in self.count(at("Obj")) {
+			for d in self.values(self.part("ObjDict", i), "derived") {
+				_ = self.typeAt(UnitreadType(...unitreadNoType, file: Some(self), index: d.n, owner: i));
+			}
+		}
+		for i in self.count(at("Type")) {
+			_ = self.element(at("Type"), i, "Type");
+		}
+		for i in self.count(at("Obj")) {
+			_ = self.part("Obj", i);
+			val named = self.nameOf(i);
+			if !self.unit && named.code == "ObjStub" && named.last.p != "builtin" && named.last.p != "unsafe" {
+				self.fail(`${named.last.p}.${named.last.s} is not declared here`);
+			}
+			val p = if self.nameOf(i).code == "ObjFunc" { self.parameters(i) } else { unitreadNothing() };
+			_ = self.element(at("ObjExt"), i, "ObjExt", e => {
+				e.owner = i;
+				e.types = p.ts;
+				e.inputs = p.n;
+			});
+		}
+		_ = self.element(at("Meta"), 0, "PublicRoot");
+		val root = self.element(at("Meta"), 1, if self.unit { "UnitRoot" } else { "ExportRoot" });
+		if !self.unit {
+			val paths, names = self.values(root, "path"), self.values(root, "name");
+			for i, b in self.values(root, "body") {
+				if i >= len(paths) || i >= len(names) {
+					self.fail("a body without a path and a name");
+					break;
+				}
+				self.named(paths[i].s, names[i].s, b.n);
+			}
+		}
+		for s in ["PosBase", "Pkg"] {
+			for i in self.count(at(s)) {
+				_ = self.element(at(s), i, s);
+			}
+		}
+		// An object is four elements of one number.
+		for s in ["Name", "ObjExt", "ObjDict"] {
+			if self.count(at(s)) != self.count(at("Obj")) {
+				self.fail(`${self.count(at(s))} elements in ${s}, and ${self.count(at("Obj"))} in Obj`);
+				return;
+			}
+			for i in self.count(at("Obj")) {
+				self.reached[self.place(at(s), i)] = self.reached[self.place(at("Obj"), i)];
+			}
+		}
+		for i, r in self.reached {
+			if !r {
+				self.fail(`no element refers to ${self.nameAt(i)}`);
+			} else if i >= self.ends[0] && self.frames.get(i).isNone() {
+				self.fail(`${self.nameAt(i)} was not read`);
+			}
+		}
+	}
+
+	// nameAt says which element one is, by its place among all.
+	fn nameAt(self, abs: int) string {
+		val s = self.ends.findIndex(n => abs < n).unwrap(0);
+		val i = abs - (if s > 0 { self.ends[s - 1] } else { 0 });
+		return `${self.g.sections[s]} ${i}` + (if s == 0 { " " + text.quote(self.string(i)) } else { "" });
+	}
+
+	// named reads a body that the root of export data gives by the
+	// function's symbol: f, T.m, (*T).m, or (*T[int]).m.
+	fn named(&self, path: string, name: string, body: int) {
+		val typ, method = name.cutLast(".").map(p => (p.0.trimPrefix("(*").trimSuffix(")").cut("[").map(c => c.0).unwrap(p.0.trimPrefix("(*").trimSuffix(")")), p.1)).unwrap(("", name));
+		var i = 0;
+		val n = self.count(self.g.section("Name"));
+		for i < n && !(self.nameOf(i).last.p == path && self.nameOf(i).last.s == (if typ == "" { name } else { typ }) && self.nameOf(i).code != "ObjStub") {
+			i++;
+		}
+		if i == n {
+			self.fail(`the root has the body of ${path}.${name}, and there is no such object`);
+			return;
+		}
+		self.e.owner = i;
+		if typ == "" {
+			self.body(body, self.parameters(i).ts, []);
+			return;
+		}
+		match self.values(self.part("Obj", i), "method").find(m => m.s == method) {
+			Some(m) => self.body(body, m.ts, []),
+			None => self.fail(`the root has the body of ${path}.${name}, and ${typ} has no such method`),
+		}
+	}
+}
