@@ -2,11 +2,11 @@
 
 This is what the site will hold when it is complete, chapter by chapter, and in what order it is written. It is for the people who write it. `README.md` has the format of a page and what is checked.
 
-The aim is the owner's: "Someone who reads the entire site should be able to implement the project again on their own." So the plan has **211 chapters on 237 pages**, and **36 reference pages** made from the source. **167 chapters are required** to build a working Gloss again; 44 are optional, and each says what is lost without it. That is about 660,000 words, estimated from the sizes of the chapters.
+The aim is the owner's: "Someone who reads the entire site should be able to implement the project again on their own." So the plan has **211 chapters on 242 pages**, and **36 reference pages** made from the source. **167 chapters are required** to build a working Gloss again; 44 are optional, and each says what is lost without it. That is about 690,000 words, estimated from the sizes of the chapters.
 
 The chapters are in reading order and in building order at once: none depends on a later one. Supporting chapters (system calls, testing, the prelude) stand where they are first needed, so their letters recur along the way.
 
-The site's check holds this file to the tree and to the site. Every source a chapter names exists, no chapter comes before one it builds on, and each is either planned in `pages/index.txt` under the same title or names the pages it was written as. `coverage.txt` says which chapter teaches each package.
+The site's check holds this file to the tree and to the site. Every source a chapter names exists, no chapter comes before one it builds on, and each is in `pages/index.txt` under the same title or names the pages it was written as. A page says at its start which chapter it is, so this file and the index stay as they are when a chapter is written. `coverage.txt` says which chapter teaches each package.
 
 | Part | Chapters | Pages | Required | Optional | Words, about |
 | --- | --: | --: | --: | --: | --: |
@@ -14,33 +14,33 @@ The site's check holds this file to the tree and to the site. Every source a cha
 | 1 Reading source | 11 | 11 | 10 | 1 | 28,800 |
 | 2 Understanding it | 18 | 23 | 18 | 0 | 61,700 |
 | 3 Lowering | 42 | 47 | 34 | 8 | 128,700 |
-| 4 SSA | 27 | 32 | 20 | 7 | 97,600 |
+| 4 SSA | 27 | 32 | 20 | 7 | 99,200 |
 | 5 Machine code | 16 | 18 | 10 | 6 | 53,200 |
 | The assembler's language (A) | 3 | 3 | 3 | 0 | 7,600 |
 | 6 The executable | 20 | 22 | 13 | 7 | 57,200 |
-| 7 Start-up | 10 | 10 | 10 | 0 | 24,800 |
+| 7 Start-up | 10 | 12 | 10 | 0 | 35,600 |
 | System calls (S) | 3 | 3 | 3 | 0 | 10,400 |
-| 8 The runtime | 32 | 37 | 25 | 7 | 115,500 |
+| 8 The runtime | 32 | 37 | 25 | 7 | 117,100 |
 | The prelude and the core of std (P) | 6 | 6 | 6 | 0 | 17,600 |
 | Building and caching (B) | 7 | 7 | 4 | 3 | 19,200 |
-| Bootstrapping (Z) | 3 | 3 | 2 | 1 | 8,800 |
+| Bootstrapping (Z) | 3 | 6 | 2 | 1 | 18,800 |
 | Testing and debugging each stage (T) | 6 | 6 | 6 | 0 | 13,200 |
 | Tools on the same trees (X) | 4 | 5 | 0 | 4 | 11,000 |
-| **All** | **211** | **237** | **167** | **44** | **663,900** |
+| **All** | **211** | **242** | **167** | **44** | **687,900** |
 
 ## What most threatens the aim
 
 1. **The 8,395 rewrite rules may not say what the code does.** The rules are comments beside code that is edited by hand. Only a rule compiler that regenerates the code, and a compiler built from it that gives the same bytes, would settle it. This should be done before part 4 is written.
 2. **What an operation computes, and its result type, are not in the source any more.** They are in the repository's history (the parent of 5ca6703f12). The reference pages must take them from there.
 3. **Two grammars are missing:** function bodies in the unit, and Gloss's syntax as the compiler parses it (the editor's tree-sitter grammar is a separate, second description). Both must be written, and checked by a decoder and a sentence generator made from the pages.
-4. **No one has built Gloss from nothing.** The first binary came from a Go fork. The smallest runtime (7.10) and the first compiler (Z.1) are new work, code included.
+4. **No one has built Gloss from nothing.** The first binary came from a Go fork. The smallest runtime (7.10) and the first compiler (Z.1) are new work, and the site has the code of both. The step after them, from a compiler for a small subset to one that can compile the toolchain, is long, and only a reader who takes it can show that nothing is missing.
 5. **The tests of instruction encoding are thin.** That the toolchain rebuilds itself says nothing about instructions it never uses. Every table row needs one assembled example and an independent disassembler.
 6. **The source moves.** Every number, table and dump on a page must come from the source by script, and the site's check must fail when it no longer does.
 
-## For the owner to decide
+## What the owner has decided
 
-- Is amd64 taught in full (as outlined: six optional chapters and four reference pages), or as differences from arm64? Full is the plan here, because the release supports it.
-- Rebuilding from nothing: does the site include a small first compiler as code, or only describe it? The outline assumes a description of the compiler and full code for the smallest runtime.
+- **amd64 is taught in full**, not as a list of differences from arm64. Its chapters say everything a rebuild for that machine needs, in the order and the depth of arm64's, even where the two are alike: a reader may build for amd64 alone. They come after arm64's and are marked optional only because one machine is enough for a working Gloss; for a reader whose machine is amd64 they are the required ones, and arm64's are not. A chapter of the runtime that has machine code in it has the code of both.
+- **The site includes a small first compiler as working code** (Z.1), beside the smallest runtime (7.10). Both are given whole, in pieces over their pages; the generator puts the pieces together, and the site's check compiles and runs them (`README.md`, "Code that readers copy").
 
 ## Milestones
 
@@ -62,18 +62,18 @@ What a reader can run after each group of chapters. "Real" means from the releas
 | B.6 | a build command | it builds the tree |
 | Z.2 | Gloss | it builds itself twice to the same bytes |
 
-Optional chapters can be read or skipped at their place. The exceptions to "optional" that matter: inlining (3.25) for speed, and the amd64 chapters for a second machine.
+Optional chapters can be read or skipped at their place. The exceptions to "optional" that matter: inlining (3.25) for speed, and the amd64 chapters (4.17, 5.6, 5.9, 5.13 to 5.15), which are the required ones for a reader who builds for amd64 in place of arm64.
 
 ## Rules for every page
 
 - It says what comes in, what goes out, and the stage's place on the way. A section ends with how to test one's own version, from the chapter's entry here. No quizzes and no exercises.
 - Required and optional are marked for the page and, where they differ, for the part of the page. An optional part says what is lost without it.
-- Every dump of `area` and `main` is made by the site's generator from the tree's own toolchain, never pasted. A number that changes with the tree is measured, and named.
+- Every dump of `area` and `main` is made by the site's generator from the tree's own toolchain, never pasted (`{{dump}}`, in `README.md`). A number that changes with the tree is measured, and named.
 - Code is given in full wherever a rebuild must agree to the byte or to the instruction. Elsewhere the page has the data structure, the invariant and the algorithm.
 - A function that quoted code calls is quoted too, or its page says what it does.
 - A table that a rebuilder copies is held to the source by a check, or run through the compiler. If neither is possible, the page or `README.md` says so.
 - What the compiler does wrongly is said to be wrong, with a check that fails when it is put right.
-- A term is explained where it is first used and is in one glossary, which all writers share.
+- A term is explained where it is first used and is in one glossary, `pages/glossary.md`, which all writers share.
 - Pages built on code translated from Go keep its licence notice; so do the pages of rules and tables.
 
 After a section is written, someone who has only its text builds the stage again. The lexer was the first: a lexer written from its pages gave the same tokens as the real one on 15,909 hidden inputs. The two places where its author had to guess were both functions that quoted code called and no page showed.
@@ -82,7 +82,7 @@ After a section is written, someone who has only its text builds the stage again
 
 Gloss has seams where one side can be replaced: the list of tokens, the tree, the unit (the file that the front end writes and the back end reads), the object archive, the executable, and the packages of the runtime. A stage built from the site is put between real stages of the released toolchain, and its output is compared with the real one. This was tried by hand for two of them: a unit written by a separate program went through the real back end, its archive through the real linker, and the program printed "total 15.14".
 
-Each chapter's entry has a line *Test* that says what to compare. These commands show the real state of a stage. `main.gl` is the running program, `$T` is `pkg/tool/` and the machine's name, such as `darwin_arm64`, and `area` is the function to look at. Use `-a`: messages are replayed from the build cache, and `GLOSS_SSAFUNC` is not a part of its key, so a second build may write nothing. `area` is copied into `main` in an ordinary build; `-gcflags='-N -l'` keeps it.
+Each chapter's entry has a line *Test* that says what to compare. These commands show the real state of a stage; on a page, `{{dump}}` shows most of them, for all three machines, and a block of commands is run by the check. `main.gl` is the running program, `$T` is `pkg/tool/` and the machine's name, such as `darwin_arm64`, and `area` is the function to look at. Use `-a`: messages are replayed from the build cache, and `GLOSS_SSAFUNC` is not a part of its key, so a second build may write nothing. `area` is copied into `main` in an ordinary build; `-gcflags='-N -l'` keeps it.
 
 | Stage | Command | Shows |
 | --- | --- | --- |
@@ -119,7 +119,7 @@ Sizes: S about 1,200 words, M 2,400, L 4,000, XL 3,500 for each page. "After" li
 ### L. The language and the plan
 
 **L.1 What you will build, and in what order** (required, S, 1 page)  
-The whole path on one page, with area() and main() at every stage. The six places where one side can be swapped for a rebuild (tokens, tree, unit, object archive, executable, runtime packages). The milestones table below. How a page marks required and optional, and what "optional" costs. Targets: darwin/arm64, linux/arm64, linux/amd64; the text builds arm64 first.  
+The whole path on one page, with area() and main() at every stage. The six places where one side can be swapped for a rebuild (tokens, tree, unit, object archive, executable, runtime packages). The milestones table below. How a page marks required and optional, and what "optional" costs. Targets: darwin/arm64, linux/arm64, linux/amd64; the text builds arm64 first, and amd64 after it in as much detail; which chapters a reader of amd64 alone can pass over.  
 *Test:* The running program, built by the released toolchain, prints "total 15.14".  
 *Sources:* `docs/history/selfhost.md`, `compiler/README.md`, `compiler/bin/glossc`
 
@@ -154,7 +154,7 @@ glossc from arguments to unit: the `parse` subcommand, else frontEnd() then comp
 **1.2 Tokens and the lexer** (required, M, 1 page)  
 *Written:* [From bytes to tokens](pages/lexer.md) and the pages after it, to [Cost and tests](pages/lexer-cost.md). One idea on a page made 15 pages of 1.2 and 1.3.  
 Token{kind, start, len}; the list covers every byte, trivia included, and ends with an empty EOF. Rule by first byte, longest match; upper-case first letter gives TypeIdent; characters outside ASCII in names, by the tables of Unicode; numbers (a '.' only before a digit, and no fraction after a dot: t.0.1), strings over lines, chars, block comments that do not nest, #forms; Error tokens. What is wrong with a number, an escape, a character or a name, as a list of messages with their places. Contextual words stay Ident, opaque becomes a keyword in a pass afterwards; which keywords may be names.  
-*Test:* Token lists of every .gl file from both lexers are equal, and so are the messages; the texts joined give the source. `docs/internals/gen/model.gl` does this for a lexer made from the pages' own tables.  
+*Test:* Token lists of every .gl file from both lexers are equal, and so are the messages; the texts joined give the source. `docs/internals/gen/lexer_model.gl` does this for a lexer made from the pages' own tables.  
 *After:* 1.1  
 *Sources:* `compiler/lib/syntax/{token,syntax,literal,semis}.gl`
 
@@ -621,8 +621,8 @@ Copying elements from the unit and from imports into one file that stands alone,
 
 ### Part 4. SSA
 
-**4.1 The calling convention** (required, M, 1 page)  
-How a value is given registers, all of it or none; results start again from the first register; the spill area; register lists of both machines; the older stack convention assembly uses; argument information for tracebacks. Worked on area: F0, F1, R0 in, F0 out.  
+**4.1 The calling convention** (required, L, 1 page)  
+How a value is given registers, all of it or none; results start again from the first register; the spill area; the register lists of arm64 and of amd64, each in full, with what each register is kept for; the older stack convention assembly uses; argument information for tracebacks. Worked on area for both machines: on arm64 F0, F1, R0 in and F0 out, on amd64 X0, X1, AX in and X0 out.  
 *Watch:* Parameters of size zero are always "on the stack".  
 *Test:* Assignments for many generated signatures against the "expand calls" dumps.  
 *After:* 3.14  
@@ -729,7 +729,7 @@ The 1,417 rules, 508 renames and 82 late rules by group: arithmetic, constants, 
 *Sources:* `compiler/lib/backend/ssa/{lower,rewriteARM64,rewriteARM64latelower}.gl`
 
 **4.17 Lowering to amd64** (optional, L, 1 page)  
-The same for amd64: two-address operations, loads folded into arithmetic, addressing modes, loads split again late.  
+The 4,961 rules, 1,131 renames and 42 late rules of amd64 by group, in full and not by comparison with arm64: arithmetic, constants, shifts, flags, addresses, moves, atomics, blocks. What only amd64 has: operations whose result takes the place of an operand, loads folded into arithmetic and split again late, addresses of a base, a scaled index and a constant. The least set: one rule for each operation. The 2,800 vector rules that nothing uses are on a page apart (R.18).  
 *Required or optional:* Needed only for the second machine.  
 *Test:* As 4.16.  
 *After:* 4.14  
@@ -839,7 +839,7 @@ Operations by shape, copies and clears, atomics with and without the newer instr
 *Sources:* `compiler/lib/backend/arm64`
 
 **5.6 amd64: what each operation becomes** (optional, L, 1 page)  
-Two-address forms, memory operands, moves by 16 bytes, division, float comparisons that need two branches, when a move may destroy flags.  
+Operations by shape, as in 5.5 and as completely: arithmetic on two addresses, memory operands, copies and clears by 16 bytes, division with its fixed registers, float comparisons that need two branches, atomics, calls, barriers, bounds failures, block endings, reserved registers, and when setting a register to 0 may destroy flags.  
 *Required or optional:* Needed only for the second machine.  
 *Test:* As 5.5 with GLOSS_ARCH=amd64.  
 *After:* 5.4, 4.17  
@@ -859,9 +859,9 @@ The frame, leaf functions, small and large frames, the three forms of check, the
 *Sources:* `compiler/lib/internal/obj/arm64/obj7.gl`, `runtime/lib/internal/abi/stack.gl`
 
 **5.9 amd64: prologue and stack check** (optional, M, 1 page)  
-The same with pushed frame pointers, the closure register kept, thread-local access, position-independent forms.  
+The frame with the return address that the call pushed and the frame pointer below it, leaf functions, small, large and huge frames, the three forms of check, the call that grows the stack and what it must keep (the closure register), rewriting returns, the current task in R14 and in thread-local storage, address forms and the position-independent ones.  
 *Required or optional:* Second machine.  
-*Test:* As 5.8.  
+*Test:* The frame sizes of 5.8, with GLOSS_ARCH=amd64.  
 *After:* 5.7  
 *Sources:* `compiler/lib/internal/obj/x86/obj6.gl`
 
@@ -1085,22 +1085,22 @@ Every field of g, m, p and sched that a rebuild needs, who writes it and under w
 *After:* 7.1, A.3  
 *Sources:* `runtime/lib/{runtime2,runtime,extern}.gl`
 
-**7.3 Atomics and bit operations** (required, M, 1 page)  
-Each operation as instructions on both machines, the memory order promised, typed wrappers, bits, overflow-checked products, byte orders.  
+**7.3 Atomics and bit operations** (required, L, 1 page)  
+Each operation as instructions on arm64, with and without the newer atomics, and on amd64, with the lock prefix and what needs none; the memory order promised, and why amd64 gives most of it unasked; typed wrappers, bits, overflow-checked products, byte orders.  
 *Test:* One function for each, with -S.  
 *After:* 7.1, 4.11  
 *Sources:* `runtime/lib/internal/runtime/{atomic,sys,math}`, `runtime/lib/math/bits`, `runtime/lib/sync/atomic`, `runtime/lib/internal/byteorder`, `runtime/lib/atomic_pointer.gl`
 
-**7.4 Copying, clearing, comparing, searching** (required, M, 1 page)  
-The simple correct version first, then the size ladder and vector loops of arm64, with amd64 in a table.  
+**7.4 Copying, clearing, comparing, searching** (required, XL, 2 pages)  
+Page 1: the simple correct version, then the size ladder and the vector loops of arm64. Page 2: the same routines on amd64 in full, with 16 and 32 bytes at a time, and the string instructions where they win.  
 *Required or optional:* A loop over words is enough; the rest is speed.  
 *Watch:* A pointer must never be copied in two halves: the collector may be reading it.  
 *Test:* The memory tests of runtimetest.  
 *After:* A.3  
 *Sources:* `runtime/lib/{memmove,memclr}_*.s`, `runtime/lib/internal/{bytealg,stringslite}`
 
-**7.5 Registers, the current task, switching stacks** (required, L, 1 page)  
-Where g lives, in a register and in thread-local storage; each routine in full: gogo, mcall, systemstack, goexit, asmcgocall; frame pointers at a root.  
+**7.5 Registers, the current task, switching stacks** (required, XL, 2 pages)  
+Page 1, arm64, and page 2, amd64: where g lives, in a register and in thread-local storage; each routine in full: gogo, mcall, systemstack, goexit, asmcgocall; frame pointers at a root.  
 *Test:* The page's code assembled gives the same bytes as in a program.  
 *After:* 7.2  
 *Sources:* `runtime/lib/asm_{arm64,amd64}.s`, `runtime/lib/tls_*`, `runtime/lib/{go_tls,textflag}.h`
@@ -1112,7 +1112,7 @@ No stable kernel interface, so everything goes through the system library: the t
 *Sources:* `runtime/lib/{sys_darwin,sys_libc,os_darwin,mem_darwin,defs_darwin_arm64}.gl`, `runtime/lib/sys_darwin_arm64.s`
 
 **S.2 System calls on Linux** (required, L, 1 page)  
-The two call conventions and their errors, clone and the child's first instructions, futex, the clock without a system call, signal return, counting processors; what changes when a C library is present.  
+The call conventions of arm64 and amd64 and their errors, clone and the child's first instructions on each, futex, the clock without a system call, signal return, counting processors; what changes when a C library is present.  
 *Required or optional:* The clock and random numbers without system calls are optional.  
 *Test:* strace -f, on Linux. The Linux builds have been made but not yet run for this plan.  
 *After:* 7.5  
@@ -1132,8 +1132,8 @@ The lock's word and its states, spinning, the stack of waiters, one-shot sleep a
 *After:* 7.6, 7.3  
 *Sources:* `runtime/lib/{lock_spinbit,lock_futex,lock_sema,lockrank,lfstack,tagptr_64bit,rwmutex,list_manual}.gl`
 
-**7.8 From the kernel to the first task** (required, M, 1 page)  
-The entry point, rt0_go line by line, arguments and environment, schedinit in its exact order and why each step is where it is. Parts taught later are named by what they must provide.  
+**7.8 From the kernel to the first task** (required, L, 1 page)  
+The entry point and rt0_go line by line, for arm64 and for amd64, arguments and environment, schedinit in its exact order and why each step is where it is. Parts taught later are named by what they must provide.  
 *Watch:* Random numbers before the allocator, the processor's features before hashing, hashing before any map.  
 *Test:* lldb prints the order in which the functions run.  
 *After:* 7.7, 6.10  
@@ -1146,7 +1146,7 @@ What the first task does, the init records, main, leaving while other tasks run,
 *Sources:* `runtime/lib/proc.gl`, `runtime/lib/internal/runtime/exithook`, `runtime/lib/panic.gl`
 
 **7.10 The first boot: the smallest runtime** (required, M, 1 page)  
-A runtime of a few hundred lines that runs area(): one thread, one task with a large stack, memory handed out and never taken back, print by write, panic by exit. Which of the 228 functions it must have and which may stop the program. The order in which part 8 replaces its pieces.  
+A runtime of a few hundred lines, given whole as code, that runs area(): one thread, one task with a large stack, memory handed out and never taken back, print by write, panic by exit. Which of the 228 functions it must have and which may stop the program. The order in which part 8 replaces its pieces.  
 *Test:* The page's code is built and prints "total 15.14". It does not exist yet: it must be written and tested with the page.  
 *After:* 7.9, 7.4  
 *Sources:* `runtime/lib/stubs.gl`, `runtime/lib/print.gl`, `compiler/lib/backend/typecheck/builtin.gl`
@@ -1174,7 +1174,7 @@ Page 1: states of memory, arenas, spans and finding one from an address, fixed-s
 *Sources:* `runtime/lib/{malloc,malloc_stubs,malloc_generated,malloc_tables_generated,mcache,mcentral,mspanset,msize}.gl`, `runtime/lib/internal/runtime/gc`
 
 **8.4 Equality and hashing** (required, M, 1 page)  
-Plain memory, floats, interfaces, unhashable types, the hash with AES and without, seeds.  
+Plain memory, floats, interfaces, unhashable types, the hash with the AES instructions of arm64 and of amd64 and without, seeds.  
 *Required or optional:* The AES form is optional.  
 *Test:* Fixed inputs and keys with cpu.all=off.  
 *After:* 8.1, 3.38  
@@ -1237,14 +1237,14 @@ Leaving a processor behind and taking it back, the monitor's intervals, stopping
 *Sources:* `runtime/lib/proc.gl`
 
 **8.14 Signals** (required, L, 1 page)  
-The table, stacks for handlers, the handler's decisions, a fault made into a panic, delivery to the program, ending with the right status; the saved registers of each target.  
+The table, stacks for handlers, the handler's decisions, a fault made into a panic, delivery to the program, ending with the right status; the record of saved registers of each of the three targets, field by field.  
 *Required or optional:* Delivery to programs is optional.  
 *Test:* Signal and crash tests.  
 *After:* 8.13, 8.9  
 *Sources:* `runtime/lib/{signal_unix,signal_arm64,signal_amd64,signal_darwin,sigtab_linux_generic,sigqueue}.gl`
 
-**8.15 Interrupting a task** (required, M, 1 page)  
-At a stack check, and anywhere by a signal: which places are safe, saving every register, continuing.  
+**8.15 Interrupting a task** (required, L, 1 page)  
+At a stack check, and anywhere by a signal: which places are safe, saving every register on arm64 and on amd64 (with the wide vector registers), continuing.  
 *Required or optional:* Without the signal, a loop with no calls can hold up a collection for ever.  
 *Test:* testPreemptTightLoop.  
 *After:* 8.14, 5.16  
@@ -1465,10 +1465,10 @@ Commands and exit statuses, run, install, list, watch, flags passed on, finding 
 
 ### Z. Bootstrapping
 
-**Z.1 A compiler with no compiler** (required, L, 1 page)  
-How this project got its first binary, and the way for someone with none: a first compiler in another language for the subset of L.2, with the plainest code it can make, the runtime of 7.10, the least of prelude and std, and a script in place of the build command.  
-*Watch:* New writing; the source only records history. No one has walked this path in this form.  
-*Test:* Its output, given as GLOSS_BOOTSTRAP, must lead to the same second stage as the published release.  
+**Z.1 A compiler with no compiler** (required, XL, 4 pages)  
+Page 1: how this project got its first binary, and the way for someone with none: the stages, and what each has to be able to compile. Pages 2 to 4: the first compiler, whole, as working code. Page 2: its lexer and parser for the smaller subset of L.2. Page 3: its types and its plain code: every value has a slot on the stack, and each operation is a load, an instruction and a store, for the reader's machine. Page 4: the executable it writes itself, linked with the runtime of 7.10, and the least of prelude and std in the form it can read; then how it is widened to the second subset, the one the toolchain's own source uses, and a script in place of the build command.  
+*Watch:* New writing; the source only records history, and no one has walked this path in this form. The compiler is small because its subset is. The site has the code for the first subset; for the second it says what to add, in what order, and how each step is tested. It is written in a language that a machine without Gloss has a compiler for, and in that language's plain parts (C is what the check can most often find); where there is none, the check says SKIPPED.  
+*Test:* The pieces on the pages are put together, compiled and run by the site's check: the first compiler compiles the running program, which prints "total 15.14", on arm64 and on amd64. For a reader who has widened it, its output, given as GLOSS_BOOTSTRAP, must lead to the same second stage as the published release.  
 *After:* B.2, L.2, 7.10  
 *Sources:* `docs/history/{selfhost,base-removal}.md`, `docs/releases.md`
 
@@ -1519,7 +1519,7 @@ Doc comments as JSON; the public surface as text and the check that holds it.
 
 ## Reference pages: how complete tables are given
 
-A chapter teaches the shape of a table and how to read it. The whole table is on a reference page that a script makes from the source each time the site is built, and the site's check fails if the two differ. "Script" means the rows come from the source without retyping; "by hand" means a person writes that column and the named test holds it.
+A chapter teaches the shape of a table and how to read it. R.1, R.19 and R.32 are written, as examples of the three ways to make one: all by script, by script with columns written by hand, and by a program that the page prints (`README.md`, "Reference pages"). The whole table is on a reference page that a script makes from the source each time the site is built, and the site's check fails if the two differ. "Script" means the rows come from the source without retyping; "by hand" means a person writes that column and the named test holds it.
 
 **Rewrite rules.** The notation is one rule on a line: `(Add64 (Const64 [c]) (Const64 [d])) => (Const64 [c+d])`, with a condition after `&&` where there is one. 4.6 defines it in full and gives the rule compiler. In the source every rule stands as three comments (`// match:`, `// cond:`, `// result:`); plain renames are one-line match arms. The shorter text, before alternatives such as (8|16|32) are written out, is in the history. An expansion of it equalled the comments except for 47 amd64 rules (41 and 6 late), and those examined differ only in how one configuration constant is spelled. So the page shows the short text, and the script expands it and compares with the tree.
 
@@ -1591,7 +1591,7 @@ Writers in one batch do not depend on one another's text. Each has its chapters'
 
 | Batch | Chapters | Why together |
 | --- | --- | --- |
-| 0 | The extractors and pages R.1 to R.36, the dump programs, the glossary, the rule compiler | Everything else quotes them. The rule compiler answers the first risk before anyone writes about rules |
+| 0 | The dumps, the glossary and R.1, R.19, R.32 (done); the other reference pages with their extractors; the rule compiler | Everything else quotes them. The rule compiler answers the first risk before anyone writes about rules |
 | 1, a trial | 1.2 and 1.3 (written), 3.1, 4.20, 8.5, 5.11 | One easy, one format, three of the hardest and one table-driven. Written ahead of the chapters they build on; rebuild each from its text, then fix the rules for pages |
 | 2 | L.1 to L.3, T.1, rest of part 1, 3.17, 5.1, 7.1, 7.2 | The formats and contracts others refer to |
 | 3 | Part 2 with P.1; 3.10 to 3.16; 4.1 to 4.7 | Three separate areas |
