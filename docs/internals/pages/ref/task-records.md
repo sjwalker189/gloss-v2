@@ -3,7 +3,7 @@ tab: Task and thread records
 chapter: R.31
 place: 1
 need: Reference. Offsets, sizes, writers and readers are made from the source each time the site is; what a field holds is written by hand.
-search: Every field of the records of the Gloss runtime for a task (g), its saved registers, a place in a queue (sudog), a deferred call, a panic, a thread (m), a lock and a note, with offsets for each machine, what it holds, and the functions that write and read it.
+search: Every field of the records of the Gloss runtime for a task (g), its saved registers, a place in a queue (sudog), a deferred call, a panic, a thread (m), a lock, a note, a function value and a channel, with offsets for each machine, what it holds, and the functions that write and read it.
 
 A [[task]] is a record of the type `g`, and a [[thread]] one of the type `m`. The runtime's code in assembly and the compiled code of every function reach into both by offset, and a mistake in one offset is not found by any compiler. [[7.2]] explains how the records work together; these are their fields, all of them.
 

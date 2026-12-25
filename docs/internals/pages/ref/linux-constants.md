@@ -13,4 +13,4 @@ One value is wrong: `O_TMPFILE` on arm64 is 0x410000 here, and 0x404000 in the k
 
 {{table system-constants | Linux}}
 
-The values for arm64 were once compared with the headers of glibc and Linux, on 26 December 2026. Besides `O_TMPFILE` only those differed that count what a kernel has, such as `AF_MAX`, `RTM_MAX` and `SOMAXCONN`, and `MS_RMT_MASK`: a newer system has more. 231 names were not in the headers that were included.
+The values were once compared with the headers of glibc and Linux for both machines, on 26 December 2026. Besides `O_TMPFILE` only those differed that count what a kernel has, such as `AF_MAX`, `RTM_MAX` and `SOMAXCONN`, and `MS_RMT_MASK`: a newer system has more. `MS_NOUSER` is the highest of 32 bits, which C takes for a positive number. Several hundred names were not in the headers that were included, most of them sizes and names that only this package has.

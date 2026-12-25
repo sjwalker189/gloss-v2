@@ -21,6 +21,7 @@ fn init() {
 		name: "kernel",
 		tables: {
 			"linux-calls": kernelLinuxCalls,
+			"vdso-symbols": kernelVdso,
 			"macos-calls": kernelMacCalls,
 			"std-calls": kernelStdCalls,
 			"call-numbers": kernelNumbers,
@@ -101,8 +102,8 @@ fn kernelUnion(lists: List<List<(string, string)>>) Result<List<(string, List<st
 fn kernelTexts(src: string) List<(string, string)> {
 	var out: List<(string, string)> = [];
 	for l in src.lines() {
-		if val Some(m) = regex.must(`^TEXT\s+(?:[\w∕]*·)?(\w+)(?:<>)?\(SB\)`).find(l) {
-			out.push((m.groupAt(1).unwrap(""), ""));
+		if l.startsWith("TEXT") {
+			out.push((recordsText(l).expect("the name of a function: " + l), ""));
 		} else if len(out) > 0 {
 			out[len(out) - 1].1 += l.cut("//").unwrap((l, "")).0 + "\n";
 		}
@@ -124,7 +125,13 @@ fn kernelLinuxCalls(s: *Site) Result<Rows, string> {
 		users[name] = all;
 	};
 	for i, arch in ["arm64", "amd64"] {
-		val asm = sourceOf(s.root, `runtime/lib/sys_linux_${arch}.s`)?;
+		var asm = "";
+		val files = fs.list(fs.join(s.root, "runtime/lib")).collect().mapErr(e => e.error())?;
+		for e in files.sortedBy((a, b) => text.compare(a.name, b.name)) {
+			if e.name.endsWith(`_linux_${arch}.s`) {
+				asm += sourceOf(s.root, "runtime/lib/" + e.name)?;
+			}
+		}
 		val set = (name: string, n: string) => {
 			var all = numbers.get(name).unwrap(["", ""]);
 			val twice = all[i] != "" && all[i] != n;
@@ -145,6 +152,15 @@ fn kernelLinuxCalls(s: *Site) Result<Rows, string> {
 			}
 		}
 		for f in kernelTexts(asm) {
+			if f.0 == "sigreturn__sigaction" {
+				// Its number is written in bytes: 48 c7 c0 0f 00 00 00.
+				if !f.1.contains("BYTE $0x0f; BYTE $0x00; BYTE $0x00; BYTE $0x00") {
+					return Err(`${f.0} for ${arch} makes another call than number 15`);
+				}
+				use("rt_sigreturn", i, f.0);
+			} else if regex.must(`(?m)^\s*(SVC|SYSCALL)\s*$`).find(f.1).isSome() && !f.1.contains("$SYS_") {
+				return Err(`${f.0} for ${arch} makes a call without a name`);
+			}
 			for m in regex.must(`\$SYS_(\w+)`).findAll(f.1) {
 				use(kernelSpelled(m.groupAt(1).unwrap("")), i, f.0);
 			}
@@ -166,9 +182,55 @@ fn kernelLinuxCalls(s: *Site) Result<Rows, string> {
 	for name in numbers.keys().collect().sortedBy(text.compare) {
 		val by = users.get(name).unwrap([[], []]);
 		val same = by[0].concat(by[1].filter(b => !by[0].contains(b)).collect());
-		rows.push(Row(key: name, cells: [name, numbers[name][0], numbers[name][1], text.join(same.map(b => "`" + b + "`"), ", ")]));
+		rows.push(Row(key: name, cells: [name, numbers[name][0], numbers[name][1], if len(same) == 0 { "-" } else { text.join(same.map(b => "`" + b + "`"), ", ") }]));
 	}
 	return Ok(Rows(what: "calls", columns: [column("Call", Code), column("arm64", Number), column("amd64", Number), column("What the runtime does with it", Written), column("Called in", Marked)], rows: rows));
+}
+
+// kernelVdso: the functions of the kernel's own library that the runtime
+// looks for, with their version and the hashes of their names.
+fn kernelVdso(s: *Site) Result<Rows, string> {
+	var rows: List<Row> = [];
+	for arch in ["arm64", "amd64"] {
+		val file = `runtime/lib/vdso_linux_${arch}.gl`;
+		val src = sourceOf(s.root, file)?;
+		val version = regex.must(`vdsoLinuxVersion = vdsoVersionKey\("([^"]+)", (0x\w+)\);`).find(src).okOr(`${file} has no version`)?;
+		val found = regex.must(`(?m)^\tvdsoSymbolKey\("(\w+)", (0x\w+), (0x\w+), &(\w+)\),`).findAll(src).collect();
+		if len(found) != src.count("vdsoSymbolKey(") {
+			return Err(`${file}: ${len(found)} of ${src.count("vdsoSymbolKey(")} symbols were read`);
+		}
+		val row = (name: string, version: string, elf: string, gnu: string) => rows.push(Row(key: `${arch}.${name}`, group: arch, cells: [name, version, elf, gnu]));
+		for m in found {
+			val g = (i: int) => m.groupAt(i).unwrap("");
+			if int.parse(g(2), 0) != Ok(kernelElfHash(g(1))) || int.parse(g(3), 0) != Ok(kernelGnuHash(g(1))) {
+				return Err(`${file}: a hash of ${g(1)} is not that of its name`);
+			}
+			row(g(1), version.groupAt(1).unwrap(""), g(2), g(3));
+		}
+		val name, hash = version.groupAt(1).unwrap(""), version.groupAt(2).unwrap("");
+		if int.parse(hash, 0) != Ok(kernelElfHash(name)) {
+			return Err(`${file}: the hash of ${name} is not that of its name`);
+		}
+		row(name, "the version itself", hash, "");
+	}
+	return Ok(Rows(what: "names", columns: [column("Name", Code), column("Version"), column("Hash of ELF", Number), column("Hash of GNU", Number)], rows: rows));
+}
+
+fn kernelElfHash(name: string) int {
+	var h: u32 = 0;
+	for c in Bytes(name) {
+		h = h << 4 + u32(c);
+		h = (h ^ h >> 28 << 4) & 0x0fffffff;
+	}
+	return int(h);
+}
+
+fn kernelGnuHash(name: string) int {
+	var h: u32 = 5381;
+	for c in Bytes(name) {
+		h = h * 33 + u32(c);
+	}
+	return int(h);
 }
 
 // kernelSpelled: the file for amd64 has one name with a slip of the pen.
@@ -416,7 +478,7 @@ fn kernelStructs(lab: *Lab, machine: string) Result<(List<(string, string, strin
 	out = [];
 	for n in names {
 		out.push((n, "", ""));
-		for f in regex.must(`(?m)^\t(?:pub )?(\w+): ([^\n]*?),?(?:\s*//.*)?$`).findAll(quoted(lab.root, "runtime/lib/syscall/" + fs.base(file), n)?) {
+		for f in regex.must(`(?m)^\t(?:pub )?(\w+): ([^\n]*?),?(?:\s*(?://.*|/\*.*\*/))?$`).findAll(quoted(lab.root, "runtime/lib/syscall/" + fs.base(file), n)?) {
 			if f.groupAt(1).unwrap("") != "_" {
 				out.push((n, f.groupAt(1).unwrap(""), f.groupAt(2).unwrap("").trimSuffix(",")));
 			}
@@ -441,7 +503,7 @@ fn kernelHeaders(s: *Site) Result<List<string>, string> {
 	val out = process.command(fs.join(s.lab.dir, "headers")).run().mapErr(e => `the headers of the system: ${failure(e)}`)?;
 	val ls = out.stdout.lines().collect();
 	val n = int.parse(ls.last().unwrap("").cut(" ").unwrap(("", "")).0).unwrap(0);
-	return Ok(if n < 200 { [`the headers of the system: only ${n} numbers could be compared`] } else { ls[:len(ls) - 1].concat() });
+	return Ok(if n < 700 { [`the headers of the system: only ${n} numbers could be compared`] } else { ls[:len(ls) - 1].concat() });
 }
 
 // The runtime's structures as C calls them.
@@ -452,14 +514,94 @@ const kernelInC = [
 	("pthreadcond", "pthread_cond_t"), ("pthreadcondattr", "pthread_condattr_t"),
 ];
 
+// The structures of the package syscall as C calls them, with what stands
+// before a field's name there: Stat_t.Dev is st_dev of struct stat. Not
+// here are RawSockaddrAny, which C does not have, Ustat_t and
+// Fbootstraptransfer_t, which its headers have no longer, and Log2phys_t,
+// which is wrong on macOS: page system-structures.md.
+const kernelStdInC = [
+	("Cmsghdr", "struct cmsghdr", "cmsg_"), ("Dirent", "struct dirent", "d_"), ("Flock_t", "struct flock", "l_"), ("Iovec", "struct iovec", "iov_"), ("Linger", "struct linger", "l_"), ("Msghdr", "struct msghdr", "msg_"),
+	("IPMreq", "struct ip_mreq", "imr_"), ("IPv6Mreq", "struct ipv6_mreq", "ipv6mr_"), ("IPv6MTUInfo", "struct ip6_mtuinfo", "ip6m_"), ("Inet6Pktinfo", "struct in6_pktinfo", "ipi6_"), ("Inet4Pktinfo", "struct in_pktinfo", "ipi_"),
+	("RawSockaddr", "struct sockaddr", "sa_"), ("RawSockaddrInet4", "struct sockaddr_in", "sin_"), ("RawSockaddrInet6", "struct sockaddr_in6", "sin6_"), ("RawSockaddrUnix", "struct sockaddr_un", "sun_"), ("Rlimit", "struct rlimit", "rlim_"),
+	("Rusage", "struct rusage", "ru_"), ("Stat_t", "struct stat", "st_"), ("Statfs_t", "struct statfs", "f_"), ("Termios", "struct termios", "c_"), ("Timespec", "struct timespec", "tv_"), ("Timeval", "struct timeval", "tv_"),
+	("ICMPv6Filter", "struct icmp6_filter", "icmp6_"), ("Fsid", "fsid_t", ""), ("FdSet", "fd_set", "fds_"),
+	// Linux.
+	("EpollEvent", "struct epoll_event", ""), ("IPMreqn", "struct ip_mreqn", "imr_"), ("IfAddrmsg", "struct ifaddrmsg", "ifa_"), ("IfInfomsg", "struct ifinfomsg", "ifi_"), ("InotifyEvent", "struct inotify_event", ""), ("NlAttr", "struct nlattr", "nla_"),
+	("NlMsgerr", "struct nlmsgerr", ""), ("NlMsghdr", "struct nlmsghdr", "nlmsg_"), ("RawSockaddrLinklayer", "struct sockaddr_ll", "sll_"), ("RawSockaddrNetlink", "struct sockaddr_nl", "nl_"), ("RtAttr", "struct rtattr", "rta_"),
+	("RtGenmsg", "struct rtgenmsg", "rtgen_"), ("RtMsg", "struct rtmsg", "rtm_"), ("RtNexthop", "struct rtnexthop", "rtnh_"), ("SockFilter", "struct sock_filter", ""), ("SockFprog", "struct sock_fprog", ""), ("Sysinfo_t", "struct sysinfo", ""),
+	("TCPInfo", "struct tcp_info", "tcpi_"), ("Timex", "struct timex", ""), ("Tms", "struct tms", "tms_"), ("Ucred", "struct ucred", ""), ("Utimbuf", "struct utimbuf", ""), ("Utsname", "struct utsname", ""), ("pollFd", "struct pollfd", ""),
+	("PtraceRegs", "struct user_regs_struct", ""),
+	// macOS.
+	("BpfHdr", "struct bpf_hdr", "bh_"), ("BpfInsn", "struct bpf_insn", ""), ("BpfProgram", "struct bpf_program", "bf_"), ("BpfStat", "struct bpf_stat", "bs_"), ("BpfVersion", "struct bpf_version", "bv_"), ("Fstore_t", "fstore_t", "fst_"),
+	("IfData", "struct if_data", "ifi_"), ("IfMsghdr", "struct if_msghdr", "ifm_"), ("IfaMsghdr", "struct ifa_msghdr", "ifam_"), ("IfmaMsghdr", "struct ifma_msghdr", "ifmam_"), ("IfmaMsghdr2", "struct ifma_msghdr2", "ifmam_"),
+	("Kevent_t", "struct kevent", ""), ("Radvisory_t", "struct radvisory", "ra_"), ("RawSockaddrDatalink", "struct sockaddr_dl", "sdl_"), ("RtMetrics", "struct rt_metrics", "rmx_"), ("RtMsghdr", "struct rt_msghdr", "rtm_"),
+	("Timeval32", "struct timeval32", "tv_"),
+];
+
+// The fields that have another name in C than the rule gives.
+const kernelStdNames: Map<string, string> = {
+	"EpollEvent.Fd":     "data",
+	"ICMPv6Filter.Data": "icmp6_filt",
+	"Fsid.X__val":       "__val",
+	"Sysinfo_t.Unit":    "mem_unit",
+};
+
+// kernelStdCompared is the lines of C that compare the structures of the
+// package syscall: each size, and the offset and the size of each field
+// but for those that only fill up.
+fn kernelStdCompared(s: *Site, i: int) Result<string, string> {
+	val linux = !machinesKnown[i].startsWith("darwin");
+	var out = "";
+	var left: List<string> = [];
+	for r in (kernelStdFields(s)?).rows {
+		val here = (cell: string) => {
+			val each = cell.split("\u00a0/\u00a0").collect();
+			return each[if len(each) == 1 { 0 } else { i }];
+		};
+		val size = here(r.cells[2]);
+		val c = kernelStdInC.find(c => c.0 == r.group);
+		if size == "none" {
+			continue;
+		}
+		if c.isNone() {
+			if r.cells[0] == "the whole" {
+				left.push(r.group);
+			}
+			continue;
+		}
+		val _, typ, before = c.unwrap(("", "", ""));
+		if r.cells[0] == "the whole" {
+			// (An empty list at the end takes 4 bytes in Gloss, so that its
+			// address is one inside, and none in C.)
+			val less = if r.group == "InotifyEvent" { 4 } else { 0 };
+			out += "\tis(\"the size of " + r.group + `", ${size} - ${less}, sizeof(${typ}));` + "\n";
+			continue;
+		}
+		val name = kernelStdNames.get(r.group + "." + r.cells[0]).unwrap(before + r.cells[0].toLower());
+		if regex.must(`^(Pad|X_|Unused|Reserved|Filler|Spare|Lspare|Zero)`).find(r.cells[0]).isSome() && name != "__val" {
+			continue;
+		}
+		out += "\tis(\"the offset of " + r.group + "." + r.cells[0] + `", ${here(r.cells[1])}, offsetof(${typ}, ${name}));` + "\n";
+		// (C has a union of 8 bytes in the place of Fd and Pad, and a list
+		// of no length for a name.)
+		if name != "data" && size != "0" {
+			out += "\tis(\"the size of " + r.group + "." + r.cells[0] + `", ${size}, sizeof(((${typ} *)0)->${name}));` + "\n";
+		}
+	}
+	val known = if linux { ["RawSockaddrAny", "Ustat_t"] } else { ["Fbootstraptransfer_t", "Log2phys_t", "RawSockaddrAny"] };
+	return if text.join(left, " ") == text.join(known, " ") { Ok(out) } else { Err(`${text.join(left, ", ")} have no counterpart in C, and ${text.join(known, ", ")} should be all`) };
+}
+
 // kernelProgram is a program in C that prints what differs, and then
 // how many numbers it compared.
 fn kernelProgram(s: *Site, host: string) Result<string, string> {
 	val i = machinesKnown.findIndex(m => m == host).okOr(`${host} has no numbers here`)?;
 	val linux = host.startsWith("linux");
-	var out = "#define _GNU_SOURCE\n";
-	val both = ["stdio.h", "errno.h", "signal.h", "fcntl.h", "time.h", "sys/mman.h", "sys/time.h", "sys/socket.h", "sys/un.h", "pthread.h"];
-	for h in both.concat(if linux { ["sys/epoll.h", "sys/eventfd.h", "sched.h"] } else { ["sys/event.h", "sys/sysctl.h", "mach/mach_time.h", "sys/ucontext.h"] }) {
+	var out = "#define _GNU_SOURCE\n#define __APPLE_USE_RFC_3542\n";
+	val both = ["stdio.h", "stddef.h", "errno.h", "signal.h", "fcntl.h", "time.h", "sys/types.h", "sys/mman.h", "sys/time.h", "sys/socket.h", "sys/un.h", "pthread.h", "dirent.h", "termios.h", "sys/stat.h", "sys/resource.h", "netinet/in.h", "netinet/icmp6.h", "net/if.h"];
+	val linuxOnly = ["sys/epoll.h", "sys/eventfd.h", "sched.h", "netinet/tcp.h", "sys/statfs.h", "sys/inotify.h", "sys/sysinfo.h", "sys/timex.h", "sys/times.h", "sys/utsname.h", "sys/user.h", "utime.h", "poll.h", "netpacket/packet.h", "linux/netlink.h", "linux/rtnetlink.h", "linux/filter.h"];
+	val macOnly = ["sys/event.h", "sys/sysctl.h", "mach/mach_time.h", "sys/ucontext.h", "sys/mount.h", "net/bpf.h", "net/if_dl.h", "net/route.h"];
+	for h in both.concat(if linux { linuxOnly } else { macOnly }) {
 		out += `#include <${h}>` + "\n";
 	}
 	out += "int n;\nvoid is(const char *what, long long page, long long system) {\n\tn++;\n\tif (page != system) printf(\"%s is %lld here, and %lld in the headers of the system\\n\", what, page, system);\n}\nint main() {\n";
@@ -498,6 +640,7 @@ fn kernelProgram(s: *Site, host: string) Result<string, string> {
 			out += "\tis(\"the size of " + x.0 + `", ${size}, sizeof(${x.1}));` + "\n";
 		}
 	}
+	out += kernelStdCompared(s, i)?;
 	return Ok(out + "\tprintf(\"%d compared\\n\", n);\n\treturn 0;\n}\n");
 }
 

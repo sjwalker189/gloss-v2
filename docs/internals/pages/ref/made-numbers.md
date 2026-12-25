@@ -5,18 +5,21 @@ place: 1
 need: Reference. The programs are run by the site's check, and their output is compared with the files of the runtime.
 search: Programs in Gloss that print tables of the Gloss runtime: the 696 powers of ten with 128 bits that turn numbers into text, the 33 logarithms of the memory profile, and the ranges of printable characters.
 
-Some files of the runtime hold nothing but a long table that follows from a short rule. For these the site prints the rule and not the table: a program in Gloss that writes the file. There are six, on four pages.
+Some files of the runtime hold nothing but a long table that follows from a short rule. For these the site prints the rule and not the table: a program in Gloss that writes the file. There are seven, on four pages.
 
 | Program | Writes |
 | --- | --- |
 | `pow10.gl` | `internal/strconv/pow10tab.gl` |
 | `log2.gl` | `fastlog2table.gl` |
 | `isprint.gl` | `strconv/isprint.gl` |
+| `bits.gl` | `math/bits/bits_tables.gl` |
 | `ucd.gl`, on [the next page](made-unicode.md) | `unicode/tables.gl` |
 | `malloc.gl`, on [the page after it](made-allocators.md) | `malloc_generated.gl`, `malloc_tables_generated.gl` |
 | `preempt.gl`, on [the last](made-registers.md) | `preempt_arm64.s`, `preempt_amd64.s` and the two files with their structs |
 
-The files were written by programs of Go's, which are not in Gloss's tree, and have been edited since. These programs are new, and give the files as they are now. Each prints what stands after the line `package`, or in assembly after the first comment, since the lines above it say where the file came from and are written by hand. Below each program are the commands that compare its output with the file, byte for byte, and the site's check runs them. [Size classes](size-classes.md) has a seventh table of this kind.
+The files were written by programs of Go's, which are not in Gloss's tree, and have been edited since. These programs are new, and give the files as they are now. Each prints what stands after the line `package`, or in assembly after the first comment, since the lines above it say where the file came from and are written by hand. Below each program are the commands that compare its output with the file, byte for byte, and the site's check runs them. [Size classes](size-classes.md) has an eighth table of this kind.
+
+Two more kinds of files in the runtime were written by programs, and are not given here. `slices/zsortordered.gl` and `zsortanyfunc.gl` are the same sort twice, once with `<` and once with a function. `internal/runtime/gc/scan/expand_amd64.s` has 2,600 lines for processors with AVX-512, which make the collector faster and nothing else: without them it goes the way it goes on every other processor.
 
 ## Powers of ten
 
@@ -288,3 +291,62 @@ sed '1,/^package /d' "$ROOT/runtime/lib/strconv/isprint.gl" | cmp - isprint.txt
 ```
 
 This program takes what `unicode` says for granted. Where that comes from is the subject of [the next page](made-unicode.md).
+
+## The bits of a byte
+
+The package `math.bits` counts and turns the bits of a number byte by byte, where the processor has no instruction for it, with four tables of 256 bytes: how many zeros a byte ends with, how many ones it has, its bits in the opposite order, and how many bits it needs. Each table is one text, so that it is data that nobody can change.
+
+```file made/bits.gl | Four functions of a byte, each for all 256.
+// Copyright 2017 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Prints the tables of the package math/bits.
+
+import std.fmt;
+
+fn ones(b: int) int {
+	return if b == 0 { 0 } else { b & 1 + ones(b >> 1) };
+}
+
+fn length(b: int) int {
+	return if b == 0 { 0 } else { 1 + length(b >> 1) };
+}
+
+fn zeros(b: int) int {
+	return if b == 0 { 8 } else if b & 1 == 1 { 0 } else { 1 + zeros(b >> 1) };
+}
+
+fn turned(b: int) int {
+	var out = 0;
+	for i in 8 {
+		out = out << 1 | b >> i & 1;
+	}
+	return out;
+}
+
+fn table(name: string, of: fn(int) int) {
+	fmt.print("\nconst " + name + ` = "" +`);
+	for b in 256 {
+		if b % 16 == 0 {
+			fmt.print("\n\t\"");
+		}
+		fmt.printf("\\x%02x", of(b));
+		if b % 16 == 15 {
+			fmt.print(if b < 255 { "\" +" } else { "\";\n" });
+		}
+	}
+}
+
+fn main() {
+	table("ntz8tab", zeros);
+	table("pop8tab", ones);
+	table("rev8tab", turned);
+	table("len8tab", length);
+}
+```
+
+```run
+gloss run made/bits.gl >bits.txt
+sed '1,/^package /d' "$ROOT/runtime/lib/math/bits/bits_tables.gl" | cmp - bits.txt
+```
