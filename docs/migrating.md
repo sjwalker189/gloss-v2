@@ -515,3 +515,10 @@ it says; each is an error now, or does what docs/reference.md says.
   ...rest] = xs` took the list apart once and ran for ever; it tests the
   list before each turn. New: `Some(1)` in a `match` tests a union's
   value, as it did in `if val`, and `Some(v)` names it.
+- **A `val` of a constant whose address is taken**, by `&x` or a call of
+  a `&self` method, is a variable (docs/reference.md, Variables). It was
+  a constant, `&x` pointed to a copy, and what was stored there was
+  lost. It has the constant's default type, so a `val x = 1` with an
+  `&x` is an `int`, no longer a `u8` where one is wanted, nor an array's
+  length: write `val x: u8 = 1`, or give the pointer a variable of its
+  own.

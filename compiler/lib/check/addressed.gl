@@ -1,0 +1,166 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package check;
+
+// A val of a constant is a constant, with no place in memory, unless its
+// address is taken: by &x, or by a call of a &self method, x.inc(). It
+// is a variable then, as a val of any other value is, and what the
+// pointer changes is what x reads. Its declaration is checked before
+// what follows it, so the function is searched for those here. (One the
+// search misses is an error where the address is taken: prefix.)
+
+import std.internal.strings;
+
+import compiler.ast;
+import compiler.cst;
+import compiler.syntax;
+import compiler.types;
+
+// The Addressed is what a function (a file's outermost declaration)
+// takes the address of: the names x of its &x, and of its calls x.m().
+struct Addressed {
+	at: cst.Node,
+	refs: Map<string, List<cst.Node>>,
+	calls: Map<string, List<cst.Node>>, // the callees, x.m
+}
+
+impl Checker {
+	// addressTaken reports whether the address of the val of a constant
+	// that tok declares, of type t, is taken in its scope.
+	fn addressTaken(&self, decl: cst.Node, tok: cst.SyntaxToken, t: types.Type) bool {
+		val scope = match decl.parent() {
+			Some(n) => n,
+			None => return false,
+		};
+		val name = tok.text();
+		val a = self.addressedIn(decl);
+		if a.refs.get(name).unwrap([]).any(n => reaches(n, name, scope, decl)) {
+			return true;
+		}
+		return a.calls.get(name).unwrap([]).any(n => self.changes(n, t) && reaches(n, name, scope, decl));
+	}
+
+	// changes reports whether the callee x.m is a &self method of a t.
+	fn changes(&self, callee: cst.Node, t: types.Type) bool {
+		if val Some(ast.Expr.Field(f)) = ast.expr(callee) {
+			if val Some(m) = f.field() {
+				val dt = types.defaultType(t);
+				return match types.lookup(dt, m.text()) {
+					MethodSel(mf, _) => mf.mut_,
+					_ => self.extsNamed(m.text()).any(e => extMatch(e, dt).map(s => s.addr).unwrap(false)),
+				};
+			}
+		}
+		return false;
+	}
+
+	fn addressedIn(&self, n: cst.Node) *Addressed {
+		var top = n;
+		for val Some(p) = top.parent() {
+			if p.parent().isNone() {
+				break;
+			}
+			top = p;
+		}
+		if val Some(a) = self.addressed {
+			if a.at == top {
+				return a;
+			}
+		}
+		val a = &Addressed(at: top, refs: {}, calls: {});
+		a.search(top);
+		self.addressed = Some(a);
+		return a;
+	}
+}
+
+impl Addressed {
+	fn search(&self, n: cst.Node) {
+		for i in n.rawCount() {
+			val c = match n.rawNode(i) {
+				Some(c) => c,
+				None => continue,
+			};
+			match c.kind() {
+				cst.NodeKind.PrefixExpr => if val Some(ast.Expr.Prefix(p)) = ast.expr(c) {
+					if p.op().map(o => o.kind() == syntax.TokenKind.BitwiseAnd).unwrap(false) {
+						if val Some(t) = p.operand().andThen(e => nameOf(e)) {
+							add(&self.refs, t.text(), c);
+						}
+					}
+				},
+				cst.NodeKind.CallExpr => if val Some(ast.Expr.Call(call)) = ast.expr(c) {
+					if val Some(ast.Expr.Field(f)) = call.callee() {
+						if val Some(t) = f.base().andThen(e => nameOf(e)) {
+							add(&self.calls, t.text(), f.syntax());
+						}
+					}
+				},
+				_ => {},
+			}
+			self.search(c);
+		}
+	}
+}
+
+fn add(m: *Map<string, List<cst.Node>>, name: string, n: cst.Node) {
+	var ns = (*m).get(name).unwrap([]);
+	ns.push(n);
+	(*m)[name] = ns;
+}
+
+// reaches reports whether name at at is the one decl, a child of scope,
+// declares: at is in scope, after decl, and nothing between them
+// declares the name again.
+fn reaches(at: cst.Node, name: string, scope: cst.Node, decl: cst.Node) bool {
+	if at.start() < decl.end() {
+		return false;
+	}
+	var n = at;
+	for val Some(p) = n.parent() {
+		for c in p.children() {
+			if c.start() >= n.start() {
+				break;
+			}
+			if (p != scope || c.start() > decl.start()) && declares(c, name) {
+				return false;
+			}
+		}
+		if p == scope {
+			return true;
+		}
+		if val Some(ast.Expr.Arrow(a)) = ast.expr(p) {
+			if a.params().any(q => q.syntax().tokens().any(t => t.text() == name)) {
+				return false;
+			}
+		}
+		n = p;
+	}
+	return false;
+}
+
+// declares reports whether n, a statement, a function's parameters or an
+// arm's pattern, declares name for what follows it.
+fn declares(n: cst.Node, name: string) bool {
+	match n.kind() {
+		cst.NodeKind.DeclareStmt => {
+			if val Some(ast.Stmt.Declare(d)) = ast.stmt(n) {
+				if val Some(p) = d.listPattern() {
+					return mentionsName(p.syntax(), name);
+				}
+				return d.targets().any(e => mentionsName(e.syntax(), name));
+			}
+			return false;
+		}
+		cst.NodeKind.VarDecl | cst.NodeKind.ConstDecl | cst.NodeKind.Param => return n.tokens().any(t => t.text() == name),
+		cst.NodeKind.ParamList => return n.children().any(c => declares(c, name)),
+		cst.NodeKind.BindPat | cst.NodeKind.VariantPat | cst.NodeKind.TuplePat | cst.NodeKind.ListPat => return mentionsName(n, name),
+		_ => return false,
+	}
+}
+
+fn mentionsName(n: cst.Node, name: string) bool {
+	return n.tokens().any(t => t.text() == name) || n.children().any(c => mentionsName(c, name));
+}

@@ -1774,7 +1774,25 @@ Several names take several values, or the elements of one tuple, such
 as the results of a call.
 
 A `val` whose value is a constant expression is itself a constant: it
-may give an array its length.
+may give an array its length. One whose address the function takes, by
+`&x` or by calling a `&self` method on it, is not: it is a variable of
+the constant's default type, and like any other `val` it holds what is
+stored through the pointer.
+
+```gloss
+import std.fmt;
+
+fn main() {
+	val x = 1;
+	val p = &x;
+	*p = 3;
+	fmt.println(x);
+}
+```
+
+```output
+3
+```
 
 At package level a variable is declared with `var`, optionally `pub`.
 Package-level variables are set before `main` runs, each after the
