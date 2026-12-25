@@ -1,0 +1,165 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Runs the table of intrinsics against the compiler: a program calls each
+// function that a program can be made to call, is compiled for both
+// machines, and the compiler writes down what it built of each call. It
+// must have the operations that the table names, and a call only where the
+// table says so.
+
+import std.fmt;
+import std.fs;
+import std.regex;
+import std.sync;
+import std.text;
+
+fn init() {
+	areas.push(Area(name: "intrinsicsrun", whole: [Whole(name: "the intrinsics, compiled", slow: true, run: intrinsicsrunCheck)]));
+}
+
+// The packages whose functions the program calls, and what it imports for
+// them: the runtime's own go by another name, as in opsrun.gl.
+const intrinsicsrunPackages = [
+	("gloss/std/math", "std.math"),
+	("gloss/std/math/bits", "std.math.bits"),
+	("gloss/sys/atomic", "low.shared"),
+	("internal/runtime/atomic", "low.tiny"),
+	("internal/runtime/math", "low.words"),
+	("internal/runtime/sys", "low.system"),
+	("math", "low.plain"),
+	("math/bits", "low.sized"),
+	("sync/atomic", "low.older"),
+];
+
+// An IntrinsicsrunCall is a function of the program: it calls the function
+// of the table's row.
+struct IntrinsicsrunCall {
+	row: Row,
+	name: string,
+	code: string,
+}
+
+// intrinsicsrunSources is the source of a package for a machine.
+fn intrinsicsrunSources(root: string, pkg: string, arch: string) Result<string, string> {
+	val dir = fs.join(root, if val Some(p) = pkg.cutPrefix("gloss/std/") { "std/lib/" + p } else if val Some(p) = pkg.cutPrefix("gloss/sys/") { "sys/lib/" + p } else { "runtime/lib/" + pkg });
+	val other = if arch == "arm64" { "_amd64.gl" } else { "_arm64.gl" };
+	var b = text.Builder();
+	for e in fs.list(dir).collect().mapErr(e => e.error())? {
+		if e.name.endsWith(".gl") && !e.name.endsWith("_test.gl") && !e.name.endsWith(other) {
+			b.add(fs.readText(e.path).mapErr(e => e.error())?);
+		}
+	}
+	return Ok(b.string());
+}
+
+// intrinsicsrunTypes are the types of a list of parameters or results. In
+// "x, y: u64" the last type is that of both.
+fn intrinsicsrunTypes(list: string) List<string> {
+	val parts = list.split(",").map(p => p.trim()).filter(p => p != "").collect();
+	var out: List<string> = [];
+	for i, p in parts {
+		val typed = parts[i:].find(q => q.contains(":")).unwrap(p);
+		out.push(typed.cut(":").map(c => c.1.trim()).unwrap(p));
+	}
+	return out;
+}
+
+// intrinsicsrunCalls writes the functions of the program for a machine.
+fn intrinsicsrunCalls(root: string, t: Rows, arch: string) Result<List<IntrinsicsrunCall>, string> {
+	var sources: Map<string, string> = {};
+	for p in intrinsicsrunPackages {
+		sources[p.0] = intrinsicsrunSources(root, p.0, arch)?;
+	}
+	var out: List<IntrinsicsrunCall> = [];
+	for r in t.rows {
+		val src = match sources.get(r.group) {
+			Some(src) => src,
+			None => continue,
+		};
+		// One with a small letter is not for other packages. One that is pub
+		// has a small letter in the source.
+		val name = r.cells[0];
+		if name[0] >= 'a' {
+			continue;
+		}
+		val small = name[:1].toLower() + name[1:];
+		val m = match regex.must(`(?m)^(?:fn (${name})|pub fn (${small}))\(([^)]*)\) ?([^{;]*)[{;]`).find(src) {
+			Some(m) => m,
+			None => continue,
+		};
+		val called = m.groupAt(1).unwrap("") + m.groupAt(2).unwrap("");
+		val params = intrinsicsrunTypes(m.groupAt(3).unwrap(""));
+		val result = m.groupAt(4).unwrap("").trim();
+		val gives = if val Some(l) = result.cutPrefix("(") {
+			val all = intrinsicsrunTypes(l.trimSuffix(")"));
+			if len(all) == 1 { all[0] } else { `(${text.join(all, ", ")})` }
+		} else {
+			result
+		};
+		val pkg = intrinsicsrunPackages.find(p => p.0 == r.group).map(p => p.1).unwrap("").cutLast(".").map(c => c.1).unwrap("");
+		val f = fmt.sprintf("t%d", len(out));
+		val names = rangeOf(0, len(params)).map(i => fmt.sprintf("x%d", i)).collect();
+		val code = "@noinline\nfn " + f + "(" + text.join(names.map(n => n + ": " + params[int.parse(n[1:]).unwrap(0)]), ", ") + ") " + gives + " { " + (if gives == "" { "" } else { "return " }) + pkg + "." + called + "(" + text.join(names, ", ") + "); }\n";
+		out.push(IntrinsicsrunCall(row: r, name: f, code: code));
+	}
+	return Ok(out);
+}
+
+// intrinsicsrunMachine compiles the program for a machine and compares.
+fn intrinsicsrunMachine(s: *Site, t: Rows, arch: string) Result<List<string>, string> {
+	val calls = intrinsicsrunCalls(s.root, t, arch)?;
+	val at = t.columns.findIndex(c => c.title == arch).okOr(arch)?;
+	if len(calls) < 150 {
+		return Err(`only ${len(calls)} of the intrinsics were found in the source for ${arch}`);
+	}
+	val dir = fs.join(s.lab.dir, "intrinsicsrun-" + arch);
+	fs.mkdir(dir).mapErr(e => e.error())?;
+	val imports = text.join(intrinsicsrunPackages.map(p => `import ${p.1};` + "\n"), "");
+	val main = calls.map(c => "\t_ = " + c.name + ";\n");
+	fs.write(fs.join(dir, "main.gl"), "package main;\n\nimport std.unsafe;\n" + imports + "\n" + text.join(calls.map(c => c.code), "\n") + "\nfn main() {\n" + text.join(main, "") + "}\n").mapErr(e => e.error())?;
+	val machine = "linux/" + arch;
+	val packages = s.lab.command(s.root, machine, "gloss", "list", "-trimpath", "-deps", "-export", "-f", "{{if .Export}}packagefile {{.ImportPath}}={{.Export}}{{end}}", ...intrinsicsrunPackages.map(p => p.0).collect()).run().mapErr(e => `the packages with intrinsics, for ${machine}: ${failure(e)}`)?;
+	val hidden = intrinsicsrunPackages.filter(p => p.1.startsWith("low.")).map(p => `importmap @/${p.1.replace(".", "/")}=${p.0}` + "\n");
+	fs.write(fs.join(dir, "importcfg"), text.join(packages.stdout.lines().filter(l => l != ""), "\n") + "\n" + text.join(hidden, "")).mapErr(e => e.error())?;
+	val flags = "-d=" + text.join(calls.map(c => "ssa/number_lines/dump=" + c.name), ",");
+	_ = s.lab.compiler(dir, machine, "main", dir + "=>", "importcfg", "main.a", [flags, "main.gl"]).mergeOutput().run().mapErr(e => `compiling the calls of the intrinsics for ${machine}: ${failure(e)}`)?;
+	var dumps: Map<string, string> = {};
+	for e in fs.list(dir).collect().mapErr(e => e.error())? {
+		if e.name.endsWith(".dump") {
+			dumps[e.name.cut("_").unwrap((e.name, "")).0] = fs.readText(e.path).mapErr(e => e.error())?;
+		}
+	}
+	var wrong: List<string> = [];
+	for c in calls {
+		val dump = dumps.get(c.name).okOr(`the compiler did not write down the call of ${c.row.key} for ${arch}`)?;
+		val made = regex.must(`= (?:ARM64|AMD64)?(\w+)`).findAll(dump).map(m => m.groupAt(1).unwrap("")).collect();
+		val want = c.row.cells[at].words().collect();
+		// A function that is not replaced is called, or its body stands there.
+		val called = regex.must(`= Static(?:LE)?Call .*AuxCall\{([^}]*)\}`).findAll(dump).map(m => m.groupAt(1).unwrap("")).filter(f => !f.startsWith("runtime.panic")).collect();
+		if len(want) == 0 {
+			continue;
+		}
+		// The operations for pointers of 4 bytes, and for processors that
+		// gloss build does not ask for, are in the table and not here.
+		val absent = want.filter(w => !made.contains(w) && !["Mul32uover"].contains(w)).collect();
+		if len(absent) > 0 {
+			wrong.push(`the table of intrinsics: ${c.row.key} on ${arch}: the compiler made no ${text.join(absent, " ")}`);
+		}
+		// Behind a test the function itself is called: on amd64 for what v1
+		// does not have.
+		val tested = arch == "amd64" && ["Floor", "Ceil", "Trunc", "RoundToEven", "FMA", "PopCount16", "PopCount32", "PopCount64"].any(o => want.contains(o));
+		if tested != (len(called) > 0) || tested != made.contains("HasCPUFeature") {
+			wrong.push(`the table of intrinsics: ${c.row.key} on ${arch}: ${if tested { "no call behind a test" } else { `a call of ${text.join(called, ", ")} is left` }}`);
+		}
+	}
+	return Ok(wrong);
+}
+
+fn intrinsicsrunCheck(s: *Site) Result<List<string>, string> {
+	val t = (s.tableOf("intrinsics").okOr("there is no table of intrinsics")?).rows;
+	val both = sync.mapAll(intrinsicsMachines, arch => intrinsicsrunMachine(s, t, arch))?;
+	return Ok(both[0].concat(both[1]));
+}
