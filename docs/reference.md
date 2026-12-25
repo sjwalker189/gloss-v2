@@ -3188,7 +3188,9 @@ A name in a pattern is a new `val`, unless it is the name of a
 variant of the enum being matched or of a constant, which is tested
 instead. The constant may be a computed one
 ([Constants](#constants)), such as a package's error, if `==`
-compares its type. A name that starts with a capital letter is never
+compares its type. A constant that has a type is compared only with
+a value of that type, as with `==`: `Y` of a `const Y: i32` is an error
+where the value is an `int`. A name that starts with a capital letter is never
 a new `val`: it is a variant or a constant, or an error. A variable
 is not tested by a pattern; a condition does that, `x if x == limit`.
 Patterns nest to any depth. An enum's variants are written without

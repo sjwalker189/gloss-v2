@@ -527,6 +527,12 @@ it says; each is an error now, or does what docs/reference.md says.
   be the enum: `Other.Leaf` was taken for the `Leaf` of whatever enum was
   matched. An `if val` whose pattern is any other expression (`Some(a +
   1)`) is an error: name the part and compare it.
+- **A constant in a pattern has the value's type**, or none of its own
+  (docs/reference.md, Patterns), as `==` asks. A `match` compared one of
+  another number type by its value: `Y` of a `const Y: i32`, or `u8.Max`,
+  was an arm of a `match` on an `int`. Leave the type out (`const Y = 3`),
+  or match with a condition, `x if x == int(Y)`. `if val Y = n` was an
+  error already.
 - **A `val` of a constant whose address is taken**, by `&x` or a
   `&self` method, is a variable (docs/reference.md, Variables). It was
   a constant, `&x` pointed to a copy, and what was stored there was
