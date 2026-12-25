@@ -331,7 +331,9 @@ what they print, if a page says it
   Linux is a bare Debian, without a C compiler. Say on the page what a
   reader sees; never give an output that was not made.
 - `slow` is for a block of more than a few seconds: `-quick` leaves it out.
-- The files are in `site/code/`, and each piece links to its file.
+- The files are in `site/code/`, and each piece links to its file. There
+  the notice of Gloss's licence is put above a file that has no notice.
+  Code that comes from Go has Go's in its first piece.
 - "Every command is run by the site's check", in the plan, means these
   blocks.
 
