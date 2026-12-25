@@ -1,0 +1,174 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Running the tree's own tools on the running program, and on the other
+// programs of running/, for any of the three machines Gloss supports.
+//
+// The tools are run by hand, not by gloss build: each compilation is a
+// fresh process whose output nothing keeps, so a setting that is not a
+// part of the build cache's key (GLOSS_SSAFUNC) can leave nothing there.
+// The packages that a program imports do come from the cache, built as
+// any build builds them, but with -trimpath, so that what they hold does
+// not depend on where this tree is. What a run gives is kept while the
+// generator runs, and asked for once.
+
+import std.fmt;
+import std.fs;
+import std.os;
+import std.process;
+import std.sync;
+import std.text;
+
+// The machines a dump can be for. The first is the one meant when a dump
+// names none.
+const machinesKnown = ["linux/arm64", "linux/amd64", "darwin/arm64"];
+
+struct Lab {
+	root: string, // the tree
+	dir: string, // where it works; the caller removes it
+	host: string, // this machine: "darwin/arm64"
+	tools: string, // the directory of glossc, glosslink and glossasm
+	memo: sync.Guarded<Map<string, sync.Lazy<Result<string, string>>>>,
+}
+
+// The variables that change what a tool does or prints. None of them
+// reaches a tool from the shell that started the generator.
+const settings = ["GLOSS_SSAFUNC", "GLOSS_SSADIR", "GLOSS_DEBUG", "GLOSS_GC", "GLOSS_MEMLIMIT", "GLOSS_MAXPROCS", "GLOSS_TRACEBACK", "GLOSS_OS", "GLOSS_ARCH", "GLOSS_FLAGS", "GLOSS_FRONT_TIME", "GLOSS_FRONT_PROF", "GLOSS_ICE_TRACE"];
+
+fn newLab(root: string) Result<Lab, string> {
+	val env = process.command("gloss", "env", "GLOSS_HOST_OS", "GLOSS_HOST_ARCH").unsetEnv(...settings).run().mapErr(e => e.error())?;
+	val w = env.stdout.words().collect();
+	return Ok(Lab(
+		root: root,
+		dir: fs.tempDir("internals").mapErr(e => e.error())?,
+		host: w[0] + "/" + w[1],
+		tools: fs.join(root, "pkg", "tool", w[0] + "_" + w[1]),
+		memo: sync.guard<Map<string, sync.Lazy<Result<string, string>>>>({}),
+	));
+}
+
+impl Lab {
+	// once runs make the first time key is asked for, whichever task
+	// asks, and gives what it gave from then on.
+	fn once(self, key: string, make: fn() Result<string, string>) Result<string, string> {
+		val lazy = self.memo.with(m => {
+			if val Some(l) = m.get(key) {
+				return l;
+			}
+			val l = sync.lazy(make);
+			(*m)[key] = l;
+			return l;
+		});
+		return lazy.get();
+	}
+
+	// command is a tool or gloss, to be run for a machine.
+	fn command(self, dir: string, machine: string, program: string, args: ...string) process.Command {
+		val osName, arch = machine.cut("/").unwrap((machine, ""));
+		return process.command(program, ...args).dir(dir).unsetEnv(...settings).env("GLOSS_ROOT", self.root).env("GLOSS_OS", osName).env("GLOSS_ARCH", arch);
+	}
+
+	// place is the directory of a program, with its source in it: from its
+	// first import, as the pages show it, so that a line has the same
+	// number there and in a dump.
+	fn place(self, program: string) Result<string, string> {
+		return self.once("place " + program, () => {
+			val src = programSource(program)?;
+			val dir = fs.join(self.dir, program.replace("/", "-").trimSuffix(".gl"));
+			fs.mkdir(dir).mapErr(e => e.error())?;
+			fs.write(fs.join(dir, fs.base(program)), src).mapErr(e => e.error())?;
+			return Ok(dir);
+		});
+	}
+
+	// imports is the file that says where each package a program imports
+	// is, compiled for the machine: an importcfg.
+	fn imports(self, program: string, machine: string) Result<string, string> {
+		val dir = self.place(program)?;
+		return self.once(`imports ${program} ${machine}`, () => {
+			val out = self.command(dir, machine, "gloss", "list", "-trimpath", "-deps", "-export", "-f", "{{if .Export}}packagefile {{.ImportPath}}={{.Export}}{{end}}", fs.base(program)).run().mapErr(e => `the packages that ${program} imports, for ${machine}: ${failure(e)}`)?;
+			val file = "importcfg." + machine.replace("/", ".");
+			// (The program itself is in the list, as command-line-arguments.)
+			val lines = out.stdout.lines().filter(l => l != "" && !l.startsWith("packagefile command-line-arguments=")).collect();
+			fs.write(fs.join(dir, file), text.join(lines, "\n") + "\n").mapErr(e => e.error())?;
+			return Ok(file);
+		});
+	}
+
+	// compile runs glossc on a program, with more flags and variables, and
+	// returns all it prints.
+	fn compile(self, program: string, machine: string, flags: List<string>, env: List<(string, string)>) Result<string, string> {
+		val dir = self.place(program)?;
+		val cfg = self.imports(program, machine)?;
+		return self.once(`compile ${program} ${machine} ${text.join(flags, " ")} ${env}`, () => {
+			// Every run has an archive of its own: several run at once.
+			val name = fmt.sprintf("scratch%d.a", scratch.add(1));
+			var c = self.command(dir, machine, fs.join(self.tools, "glossc"), "-p", "main", "-c=1", "-trimpath", dir + "=>", "-importcfg", cfg, "-pack", "-o", name, ...flags, fs.base(program));
+			for kv in env {
+				c = c.env(kv.0, kv.1);
+			}
+			val out = c.mergeOutput().run().mapErr(e => `compiling ${program} for ${machine}: ${failure(e)}`)?;
+			_ = fs.remove(fs.join(dir, name));
+			return Ok(out.stdout);
+		});
+	}
+
+	// archive is the file of a program's compiled package, compiled with
+	// flags or without.
+	fn archive(self, program: string, machine: string, flags: List<string>) Result<string, string> {
+		val dir = self.place(program)?;
+		val cfg = self.imports(program, machine)?;
+		return self.once(`archive ${program} ${machine} ${flags}`, () => {
+			val name = "program" + text.join(flags, "") + "." + machine.replace("/", ".") + ".a";
+			self.command(dir, machine, fs.join(self.tools, "glossc"), "-p", "main", "-c=1", "-trimpath", dir + "=>", "-importcfg", cfg, "-pack", "-o", name, ...flags, fs.base(program)).mergeOutput().run().mapErr(e => `compiling ${program} for ${machine}: ${failure(e)}`)?;
+			return Ok(fs.join(dir, name));
+		});
+	}
+
+	// executable is the file of a program that is linked.
+	fn executable(self, program: string, machine: string, flags: List<string>) Result<string, string> {
+		val from = self.archive(program, machine, flags)?;
+		val dir = self.place(program)?;
+		return self.once(`link ${program} ${machine} ${flags}`, () => {
+			val name = fs.base(from).trimSuffix(".a");
+			self.command(dir, machine, fs.join(self.tools, "glosslink"), "-importcfg", self.imports(program, machine)?, "-o", name, from).mergeOutput().run().mapErr(e => `linking ${program} for ${machine}: ${failure(e)}`)?;
+			return Ok(fs.join(dir, name));
+		});
+	}
+
+	// output is what a program prints on this machine.
+	fn output(self, program: string, env: List<(string, string)>) Result<string, string> {
+		val file = self.executable(program, self.host, [])?;
+		return self.once(`run ${program} ${env}`, () => {
+			var c = process.command(file).dir(self.dir).unsetEnv(...settings);
+			for kv in env {
+				c = c.env(kv.0, kv.1);
+			}
+			return sync.withTimeout(runLimit, () => c.mergeOutput().run().map(o => o.stdout).mapErr(e => `running ${program}: ${failure(e)}`));
+		});
+	}
+}
+
+var scratch = sync.atomicInt();
+
+// programSource is a program of running/ from its first import: the
+// licence above it is the tree's, not the reader's.
+fn programSource(program: string) Result<string, string> {
+	val src = fs.readText(program).mapErr(e => e.error())?;
+	val from = src.indexOf("\nimport ").map(i => i + 1).unwrap(if src.startsWith("import ") { 0 } else { -1 });
+	if from >= 0 {
+		return Ok(src[from:]);
+	}
+	// (Without an import, from the first line that is no comment.)
+	val ls = src.split("\n").collect();
+	val i = ls.findIndex(l => l != "" && !l.startsWith("//")).unwrap(0);
+	return Ok(text.join(ls[i:], "\n"));
+}
+
+// failure is what a program that failed said.
+fn failure(e: process.Error) string {
+	return e.error();
+}

@@ -16,7 +16,7 @@ One small program goes through every stage. It has an enum, a function with a ma
 
 ## What is written
 
-The section on the lexer, in part 1, is complete. All other chapters are planned, and listed below each part under their numbers in the plan of the site. No page describes a planned one as if it existed.
+The section on the lexer, in part 1, is complete, and so are the [glossary](glossary.md) and the reference pages that have a link below. All other chapters are planned, and listed below each part under their numbers in the plan of the site. No page describes a planned one as if it existed.
 
 ## How to read it
 

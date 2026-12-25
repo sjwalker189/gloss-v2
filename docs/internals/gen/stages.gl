@@ -4,24 +4,19 @@
 
 package main;
 
-// The running program at each stage: what the front page shows. It is
-// built and run by the tree's toolchain each time the site is generated
-// or checked, for one target (linux/arm64) whatever the machine, so the
-// pages are the same wherever they are made.
+// The running program at each stage: what the front page shows, taken
+// from the same dumps as any page's (dumps.gl), and what it prints.
 
 import std.cmd.glossc.check;
 import std.cmd.glossc.cst;
 import std.cmd.glossc.importer;
 import std.fmt;
-import std.fs;
-import std.process;
 import std.regex;
 import std.text;
 
 const programFile = "running/main.gl";
 const programLine = "total += area(s);";
 const programOutput = "total 15.14\n";
-const target = "linux/arm64";
 
 // A Cell is a block of a tape: what it shows, and what stands under it.
 struct Cell {
@@ -43,7 +38,8 @@ struct Stages {
 	output: string,
 }
 
-fn stagesOf(program: string) Result<Stages, string> {
+fn stagesOf(lab: *Lab) Result<Stages, string> {
+	val program = programSource(programFile)?;
 	val at = program.indexOf(programLine).okOr(`${programFile} has no line ${programLine}`)?;
 	val lineNo = program[:at].count("\n") + 1;
 
@@ -62,26 +58,9 @@ fn stagesOf(program: string) Result<Stages, string> {
 		}
 	}
 
-	val dir = fs.tempDir("internals").mapErr(e => e.error())?;
-	defer {
-		_ = fs.remove(path: dir, recursive: true);
-	}
-	fs.write(fs.join(dir, "main.gl"), program).mapErr(e => e.error())?;
-	// First without the settings below, so that the packages it imports are
-	// in the build cache as any build puts them there: GLOSS_SSAFUNC=main
-	// makes the compiler print a line for runtime.main too, and the cache
-	// would give that line to every later build.
-	process.command("gloss", "build", "-o", "program", ".").dir(dir).
-		env("GLOSS_OS", "linux").env("GLOSS_ARCH", "arm64").
-		mergeOutput().run().mapErr(e => "building the running program: " + e.error())?;
-	val out = process.command("gloss", "build", "-gcflags=-S -W", "-o", "program", ".").dir(dir).
-		env("GLOSS_OS", "linux").env("GLOSS_ARCH", "arm64").env("GLOSS_SSAFUNC", "main").env("GLOSS_SSADIR", dir).
-		mergeOutput().run().map(o => o.stdout).mapErr(e => "building the running program: " + e.error())?;
-
 	// The compound assignment in the IR, and its two operands.
 	val where = `main\.gl:${lineNo}`;
-	val _, fromMain = out.cut("before walk main\n").okOr("no IR of main")?;
-	val main, _ = fromMain.cut("after walk main\n").okOr("no end of main's IR")?;
+	val main = dumpIr(lab, readAsked("ir main before walk")?)?;
 	val op = regex.must(`(ASOP-\w+)[^\n]*# ${where}:\d+\n[.\s]*NAME-([^\s]+)[^\n]* (\w+) tc\(1\)[^\n]*\n[.\s]*NAME-([^\s]+)[^\n]* (\w+) tc\(1\)`).find(main).okOr("no ASOP at the running line in the IR")?;
 	val g = (i: int) => op.groupAt(i).unwrap("");
 	val ir = [
@@ -91,50 +70,41 @@ fn stagesOf(program: string) Result<Stages, string> {
 	];
 
 	// The value that adds, when SSA is first built and when it is done.
-	val ssaFile = fs.list(dir).collect().unwrap([]).find(e => e.name.startsWith("main.main,") && e.name.endsWith(".html")).okOr("the compiler wrote no SSA of main.main")?;
-	val ssa = fs.readText(fs.join(dir, ssaFile.name)).mapErr(e => "the SSA of main: " + e.error())?;
-	val first = ssaValue(ssa, "start", lineNo)?;
-	val last = ssaValue(ssa, "trim", lineNo)?;
+	val first = ssaValue(dumpSsa(lab, readAsked("ssa main start")?)?, lineNo)?;
+	val last = ssaValue(dumpSsa(lab, readAsked("ssa main trim")?)?, lineNo)?;
 
-	// The instruction, and its bytes in the listing's dump of main.main.
-	val _, listing = out.cut("main.main STEXT size=").okOr("no listing of main.main")?;
-	val size = int.parse(listing.words().first().unwrap("")).mapErr(e => "main.main's size")?;
-	val ins = regex.must(`0x([0-9a-f]{4}) \d+ \([^)]*${where}\)\t(F\w+)\t([^\n]*)`).find(listing).okOr("no instruction at the running line")?;
-	val off = int.parse(s: ins.groupAt(1).unwrap(""), base: 16).unwrap(0);
-	val row = regex.must(fmt.sprintf(`\t0x%04x ((?:[0-9a-f]{2} )+)`, off / 16 * 16)).find(listing).okOr("no bytes for the instruction")?;
-	val bs = row.groupAt(1).unwrap("").words().collect();
+	// The instruction, and its bytes.
+	val list, _ = instructionsOf(lab, readAsked("asm main")?, "main")?;
+	val ins = list.find(x => x.line == `main.gl:${lineNo}` && x.text.startsWith("F") && !x.text.startsWith("FUNCDATA")).okOr("no instruction at the running line")?;
+	val head = listingOf(lab, readAsked("asm main")?, "main")?[0];
+	val size = int.parse(head.cut("size=").unwrap(("", "")).1.words().first().unwrap("")).mapErr(e => "main.main's size")?;
 	var bytes: List<Cell> = [];
-	for var i = off % 16; i < off % 16 + 4 && i < len(bs); i++ {
-		bytes.push(Cell(text: bs[i], label: "", offset: fmt.sprintf("%#x", off / 16 * 16 + i)));
+	for i, b in ins.bytes {
+		bytes.push(Cell(text: b, label: "", offset: fmt.sprintf("%#x", ins.at + i)));
 	}
 
-	val ran = process.command("gloss", "run", ".").dir(dir).run().map(o => o.stdout).mapErr(e => "running the program: " + e.error())?;
+	val ran = lab.output(programFile, [])?;
 	if ran != programOutput {
 		return Err(`the running program printed ${text.quote(ran)}, not ${text.quote(programOutput)}`);
 	}
-	return Ok(Stages(program: program, tree: stmt, types: types, ir: ir, ssaFirst: first, ssaLast: last, asm: ins.groupAt(2).unwrap("") + " " + ins.groupAt(3).unwrap(""), bytes: bytes, size: size, output: ran));
+	return Ok(Stages(program: program, tree: stmt, types: types, ir: ir, ssaFirst: first, ssaLast: last, asm: ins.text, bytes: bytes, size: size, output: ran));
 }
 
-// ssaValue returns the value of main that adds at the line, in the
-// column of the phase of the SSA page.
-fn ssaValue(page: string, phase: string, line: int) Result<List<Cell>, string> {
-	val _, rest = page.cut(`<td id="${phase}-exp"`).okOr(`no phase ${phase} in the SSA of main`)?;
-	val col, _ = rest.cut("</td>").unwrap((rest, ""));
-	val tag = regex.must(`<[^>]*>`);
-	for li in col.split("<li class=\"ssa-long-value") {
-		val body = li.cut(">").unwrap(("", "")).1.cut("</li>").unwrap(("", "")).0;
-		val t = tag.replace(body, "").replace("&lt;", "<").replace("&gt;", ">");
-		if (t.contains("Add64F") || t.contains("FADDD")) && t.contains(`${line})`) {
-			val ws = t.words().collect();
-			// v74 (19) = Add64F <float64> v72 v73 (total[float64])
-			var out = [Cell(text: ws[0], label: "this value", offset: ""), Cell(text: ws[3], label: "operation", offset: ""), Cell(text: ws[4].trimChars("<>"), label: "type", offset: ""), Cell(text: ws[5], label: "argument", offset: ""), Cell(text: ws[6], label: "argument", offset: "")];
+// ssaValue returns the value that adds at the line, in SSA as it is
+// printed.
+fn ssaValue(dump: string, line: int) Result<List<Cell>, string> {
+	for l in dump.lines() {
+		if (l.contains("Add64F") || l.contains("FADDD")) && l.contains(`${line})`) {
+			val ws = l.words().collect();
+			// (19) v74 = Add64F <float64> v72 v73 (total[float64])
+			var out = [Cell(text: ws[1], label: "this value", offset: ""), Cell(text: ws[3], label: "operation", offset: ""), Cell(text: ws[4].trimChars("<>"), label: "type", offset: ""), Cell(text: ws[5], label: "argument", offset: ""), Cell(text: ws[6], label: "argument", offset: "")];
 			if len(ws) > 8 && ws[7] == ":" {
 				out.push(Cell(text: ws[8], label: "register", offset: ""));
 			}
 			return Ok(out);
 		}
 	}
-	return Err(`no addition at line ${line} in ${phase}`);
+	return Err(`no addition at line ${line}`);
 }
 
 // statementAt returns the smallest node that covers src[at:at+n-1], the

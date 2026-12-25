@@ -1,0 +1,631 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Readers for the files that pass between the stages: the unit, the
+// archive with its object, and the executable in both formats. Each part
+// is shown as records: for every field its offset, its bytes, its name
+// and its value. They are written from the formats and import nothing of
+// the toolchain's (whose readers other programs may not import), so they
+// also hold the writers to the formats.
+
+import std.fmt;
+import std.fs;
+import std.text;
+
+// A Field is a part of a record: its size in bytes, its name, and what
+// its value means, if the number alone does not say.
+struct Field {
+	size: int,
+	name: string,
+	means: fn(u64) string,
+}
+
+fn field(size: int, name: string, means: fn(u64) string = _ => "") Field {
+	return Field(size: size, name: name, means: means);
+}
+
+// A Blob is the bytes of a file, read as little-endian numbers.
+struct Blob {
+	b: Bytes,
+}
+
+impl Blob {
+	// number reads size bytes at an offset. (size is at most 8.)
+	fn number(self, at: int, size: int) u64 {
+		var n: u64 = 0;
+		for i in size {
+			n |= u64(self.b[at + i]) << (8 * i);
+		}
+		return n;
+	}
+
+	fn int(self, at: int, size: int) int {
+		return int(self.number(at, size));
+	}
+
+	fn text(self, at: int, size: int) string {
+		return string(self.b[at:at + size]);
+	}
+
+	// name reads text that ends with a zero byte, or after most bytes.
+	fn name(self, at: int, most: int = 1 << 20) string {
+		var end = at;
+		for end < len(self.b) && end < at + most && self.b[end] != 0 {
+			end++;
+		}
+		return string(self.b[at:end]);
+	}
+
+	// varint reads an unsigned number of 7 bits to a byte, and the offset
+	// after it.
+	fn varint(self, at: int) (u64, int) {
+		var n: u64 = 0;
+		var i = at;
+		for var shift = 0; ; shift += 7 {
+			n |= u64(self.b[i] & 0x7f) << shift;
+			i++;
+			if self.b[i - 1] < 0x80 {
+				return n, i;
+			}
+		}
+	}
+}
+
+// hexOf writes bytes as pairs of digits.
+fn hexOf(b: Bytes) string {
+	return text.join(b.map(c => fmt.sprintf("%02x", int(c))), " ");
+}
+
+// record shows the fields of a record that starts at an offset: a line
+// for each eight bytes of a field, with its name and value on the first.
+// base is taken from the offsets shown.
+fn record(f: Blob, at: int, fields: List<Field>, base: int = 0) string {
+	var rows: List<List<string>> = [];
+	var pos = at;
+	for d in fields {
+		var value = "";
+		if d.size <= 8 {
+			val n = f.number(pos, d.size);
+			val m = d.means(n);
+			value = if m != "" { m } else if n < 10 { fmt.sprint(n) } else { fmt.sprintf("%d (%#x)", n, n) };
+		} else {
+			value = text.quote(f.name(pos, d.size));
+		}
+		for var i = 0; i < d.size; i += 8 {
+			val b = hexOf(f.b[pos + i:pos + min(i + 8, d.size)]);
+			rows.push([fmt.sprintf("%04x", pos + i - base), b, if i == 0 { d.name } else { "" }, if i == 0 { value } else { "" }]);
+		}
+		pos += d.size;
+	}
+	return aligned(rows);
+}
+
+// aligned sets cells in columns, two spaces apart.
+fn aligned(rows: List<List<string>>) string {
+	var wide: List<int> = [];
+	for r in rows {
+		for i, c in r {
+			if i >= len(wide) {
+				wide.push(0);
+			}
+			wide[i] = max(wide[i], text.width(c));
+		}
+	}
+	return text.join(rows.map(r => {
+		var l = "";
+		for i, c in r {
+			l += if i == len(r) - 1 { c } else { c.padEnd(wide[i] + 2 + len(c.runes().collect()) - text.width(c)) };
+		}
+		return l.trimEnd();
+	}), "\n") + "\n";
+}
+
+fn readRaw(file: string) Result<Blob, string> {
+	return Ok(Blob(fs.readBytes(file).mapErr(e => e.error())?));
+}
+
+// named gives a number's name, from a list of pairs.
+fn named(names: List<(int, string)>) fn(u64) string {
+	return n => names.find(p => u64(p.0) == n).map(p => fmt.sprintf("%#x, %s", n, p.1)).unwrap("");
+}
+
+// The unit, and export data: the container of pkgbits.
+
+const unitSections = ["String", "Meta", "PosBase", "Pkg", "Name", "Type", "Obj", "ObjExt", "ObjDict", "Body"];
+
+struct UnitFile {
+	raw: Blob,
+	ends: List<int>, // for each section, the number of elements up to its end
+	elems: List<int>, // for each element, the end of its bytes in the data
+	data: int, // the offset of the data
+}
+
+fn readUnit(raw: Blob) UnitFile {
+	var ends: List<int> = [];
+	for i in len(unitSections) {
+		ends.push(raw.int(8 + 4 * i, 4));
+	}
+	val from = 8 + 4 * len(unitSections);
+	var elems: List<int> = [];
+	for i in ends[len(ends) - 1] {
+		elems.push(raw.int(from + 4 * i, 4));
+	}
+	return UnitFile(raw: raw, ends: ends, elems: elems, data: from + 4 * len(elems));
+}
+
+impl UnitFile {
+	fn count(self, section: int) int {
+		return self.ends[section] - (if section > 0 { self.ends[section - 1] } else { 0 });
+	}
+
+	// bounds are the offsets of an element's bytes in the file.
+	fn bounds(self, section: int, index: int) (int, int) {
+		val i = index + (if section > 0 { self.ends[section - 1] } else { 0 });
+		return self.data + (if i > 0 { self.elems[i - 1] } else { 0 }), self.data + self.elems[i];
+	}
+
+	// show gives a part: "header", "sections", "strings", or a section and
+	// the index of an element in it.
+	fn show(self, part: List<string>) Result<string, string> {
+		val raw = self.raw;
+		if part.first() == Some("header") {
+			var fields = [field(4, "version"), field(4, "flags")];
+			for s in unitSections {
+				fields.push(field(4, "end of " + s, n => fmt.sprint(n, " elements up to here")));
+			}
+			return Ok(record(raw, 0, fields));
+		}
+		if part.first() == Some("sections") {
+			var rows = [["section", "number", "elements", "bytes"]];
+			for i, s in unitSections {
+				val n = self.count(i);
+				val from, _ = if n > 0 { self.bounds(i, 0) } else { (0, 0) };
+				val _, to = if n > 0 { self.bounds(i, n - 1) } else { (0, 0) };
+				rows.push([s, fmt.sprint(i), fmt.sprint(n), fmt.sprint(to - from)]);
+			}
+			rows.push(["fingerprint", "", "", "8"]);
+			return Ok(aligned(rows));
+		}
+		if part.first() == Some("strings") {
+			var out = "";
+			for i in self.count(0) {
+				val from, to = self.bounds(0, i);
+				out += fmt.sprintf("String %-3d ", i) + text.quote(raw.text(from, to - from)) + "\n";
+			}
+			return Ok(out);
+		}
+		val section = unitSections.indexOf(part.first().unwrap("")).okOr(`a part of the unit is header, sections, strings, or a section (${text.join(unitSections, ", ")}) and a number`)?;
+		val index = int.parse(part[len(part) - 1]).mapErr(e => "the number of an element")?;
+		if index >= self.count(section) {
+			return Err(`the section ${unitSections[section]} has ${self.count(section)} elements`);
+		}
+		val from, to = self.bounds(section, index);
+		if section == 0 {
+			return Ok(record(raw, from, [field(to - from, "text")], from));
+		}
+		// Its table of references first: how many, and a section and an
+		// index for each.
+		var rows: List<List<string>> = [];
+		val number = (at: int, name: string, means: fn(u64) string) => {
+			val n, next = raw.varint(at);
+			rows.push([fmt.sprintf("%04x", at - from), hexOf(raw.b[at:next]), name, means(n)]);
+			return next;
+		};
+		val n, _ = raw.varint(from);
+		var at = number(from, "references", n => fmt.sprint(n));
+		for i in int(n) {
+			val k, mid = raw.varint(at);
+			val x, next = raw.varint(mid);
+			val what = if k == 0 {
+				val a, z = self.bounds(0, int(x));
+				" " + text.quote(raw.text(a, z - a))
+			} else {
+				""
+			};
+			rows.push([fmt.sprintf("%04x", at - from), hexOf(raw.b[at:next]), fmt.sprintf("reference %d", i), unitSections[int(k)] + " " + fmt.sprint(x) + what]);
+			at = next;
+		}
+		for var i = at; i < to; i += 8 {
+			rows.push([fmt.sprintf("%04x", i - from), hexOf(raw.b[i:min(i + 8, to)]), if i == at { "the element" } else { "" }, ""]);
+		}
+		return Ok(aligned(rows));
+	}
+}
+
+// The archive, and the object in it.
+
+struct Member {
+	name: string,
+	at: int, // of its 60-byte header
+	size: int, // without the header
+}
+
+fn membersOf(raw: Blob) List<Member> {
+	var out: List<Member> = [];
+	var at = 8;
+	for at + 60 <= len(raw.b) {
+		val size = int.parse(raw.text(at + 48, 10).trim()).unwrap(0);
+		out.push(Member(name: raw.text(at, 16).trim(), at: at, size: size));
+		at += 60 + size + size % 2;
+	}
+	return out;
+}
+
+const objectBlocks = [
+	("Autolib", 16), ("PkgIndex", 8), ("Files", 8), ("SymbolDefs", 21), ("Hashed64Defs", 21), ("HashedDefs", 21), ("NonPkgDefs", 21), ("NonPkgRefs", 21), ("RefFlags", 10),
+	("Hash64", 8), ("Hash", 16), ("RelocIndex", 4), ("AuxIndex", 4), ("DataIndex", 4), ("Relocs", 23), ("Aux", 9), ("Data", 1), ("RefNames", 16), ("End", 0),
+];
+
+const symbolKinds = [
+	"0", "STEXT", "STEXTFIPS", "SRODATA", "SRODATAFIPS", "SNOPTRDATA", "SNOPTRDATAFIPS", "SDATA", "SDATAFIPS", "SBSS", "SNOPTRBSS", "STLSBSS",
+	"SDWARFCUINFO", "SDWARFCONST", "SDWARFFCN", "SDWARFABSFCN", "SDWARFTYPE", "SDWARFVAR", "SDWARFRANGE", "SDWARFLOC", "SDWARFLINES", "SDWARFADDR",
+];
+
+const auxKinds = [
+	"Gotype", "FuncInfo", "Funcdata", "DwarfInfo", "DwarfLoc", "DwarfRanges", "DwarfLines", "Pcsp", "Pcfile", "Pcline", "Pcinline", "Pcdata", "WasmImport", "WasmType", "SehUnwindInfo",
+];
+
+struct ObjectFile {
+	raw: Blob,
+	base: int, // the offset of the object's magic in the archive
+	relocNames: List<(int, string)>,
+}
+
+// readObject finds the object in an archive: after the lines of text
+// that begin its member.
+fn readObject(raw: Blob, relocNames: List<(int, string)>) Result<ObjectFile, string> {
+	for m in membersOf(raw) {
+		if m.name == "_go_.o" || m.name.endsWith(".o") {
+			val body = raw.text(m.at + 60, m.size);
+			val i = body.indexOf("\x00go120ld").okOr(`${m.name} has no object`)?;
+			return Ok(ObjectFile(raw: raw, base: m.at + 60 + i, relocNames: relocNames));
+		}
+	}
+	return Err("the archive has no object");
+}
+
+impl ObjectFile {
+	fn block(self, i: int) int {
+		return self.base + self.raw.int(self.base + 20 + 4 * i, 4);
+	}
+
+	fn entries(self, i: int) int {
+		return if objectBlocks[i].1 == 0 { 0 } else { (self.block(i + 1) - self.block(i)) / objectBlocks[i].1 };
+	}
+
+	// textAt reads a string: its length, and its offset in the object.
+	fn textAt(self, at: int) string {
+		return self.raw.text(self.base + self.raw.int(at + 4, 4), self.raw.int(at, 4));
+	}
+
+	// defined counts the symbols that the object defines: blocks 3 to 6.
+	fn defined(self) int {
+		return self.entries(3) + self.entries(4) + self.entries(5) + self.entries(6);
+	}
+
+	// record is the offset of the i-th symbol's, whichever block it is in.
+	fn symbolAt(self, i: int) int {
+		return self.block(3) + 21 * i;
+	}
+
+	// refName is the name of what a relocation or an aux refers to.
+	fn refName(self, at: int) string {
+		val pkg = self.raw.int(at, 4);
+		val sym = self.raw.int(at + 4, 4);
+		val first = match pkg {
+			0 => return "none",
+			2147483643 => 0,
+			2147483646 => self.entries(3),
+			2147483645 => self.entries(3) + self.entries(4),
+			2147483647 => self.entries(3) + self.entries(4) + self.entries(5),
+			_ => {
+				for i in self.entries(17) {
+					val r = self.block(17) + 16 * i;
+					if self.raw.int(r, 4) == pkg && self.raw.int(r + 4, 4) == sym {
+						return self.textAt(r + 8);
+					}
+				}
+				return if pkg == 2147483644 { fmt.sprint("built-in ", sym) } else { fmt.sprintf("%s, symbol %d", self.textAt(self.block(1) + 8 * pkg), sym) };
+			},
+		};
+		return self.textAt(self.symbolAt(first + sym));
+	}
+
+	fn relocs(self, i: int) List<string> {
+		var out: List<string> = [];
+		val from = self.raw.int(self.block(11) + 4 * i, 4);
+		val to = self.raw.int(self.block(11) + 4 * (i + 1), 4);
+		for var k = from; k < to; k++ {
+			val r = self.block(14) + 23 * k;
+			val kind = self.raw.int(r + 5, 2);
+			out.push(fmt.sprintf("relocation at %#x, %d bytes, %s, %s", self.raw.int(r, 4), self.raw.int(r + 4, 1), self.relocNames.find(p => p.0 == kind).map(p => p.1).unwrap(fmt.sprint(kind)), self.refName(r + 15)) + (if self.raw.number(r + 7, 8) != 0 { fmt.sprintf(" + %d", self.raw.int(r + 7, 8)) } else { "" }));
+		}
+		return out;
+	}
+
+	fn show(self, part: List<string>) Result<string, string> {
+		match part.first().unwrap("") {
+			"header" => {
+				var fields = [field(8, "magic", _ => text.quote("\x00go120ld")), field(8, "fingerprint", n => fmt.sprintf("%016x", n)), field(4, "flags")];
+				for b in objectBlocks {
+					fields.push(field(4, "offset of " + b.0));
+				}
+				return Ok(record(self.raw, self.base, fields, self.base));
+			},
+			"blocks" => {
+				var rows = [["block", "name", "offset", "size", "one", "entries"]];
+				for i, b in objectBlocks {
+					if b.0 != "End" {
+						rows.push([fmt.sprint(i), b.0, fmt.sprintf("%#x", self.block(i) - self.base), fmt.sprint(self.block(i + 1) - self.block(i)), fmt.sprint(b.1), fmt.sprint(self.entries(i))]);
+					}
+				}
+				return Ok(aligned(rows));
+			},
+			"symbols" => {
+				var rows = [["index", "block", "kind", "size", "align", "name"]];
+				var i = 0;
+				for b in [3, 4, 5, 6] {
+					for _ in self.entries(b) {
+						val at = self.symbolAt(i);
+						rows.push([fmt.sprint(i), objectBlocks[b].0, symbolKinds.get(self.raw.int(at + 10, 1)).unwrap("?"), fmt.sprint(self.raw.int(at + 13, 4)), fmt.sprint(self.raw.int(at + 17, 4)), self.textAt(at)]);
+						i++;
+					}
+				}
+				return Ok(aligned(rows));
+			},
+			"symbol" => {
+				val name = text.join(part[1:], " ");
+				for i in self.defined() {
+					val at = self.symbolAt(i);
+					if self.textAt(at) != name {
+						continue;
+					}
+					var out = record(self.raw, at, [
+						field(4, "length of name"), field(4, "offset of name", _ => text.quote(name)), field(2, "calling convention", n => if n == 0xffff { "static" } else { fmt.sprint(n) }), field(1, "kind", n => symbolKinds.get(int(n)).unwrap("?")),
+						field(1, "flags", n => fmt.sprintf("%#x", n)), field(1, "more flags", n => fmt.sprintf("%#x", n)), field(4, "size"), field(4, "align"),
+					], self.base);
+					val d = self.block(16) + self.raw.int(self.block(13) + 4 * i, 4);
+					val end = self.block(16) + self.raw.int(self.block(13) + 4 * (i + 1), 4);
+					for var k = d; k < end; k += 16 {
+						out += fmt.sprintf("%04x  %s  data at %#x\n", k - self.base, hexOf(self.raw.b[k:min(k + 16, end)]), k - d);
+					}
+					for r in self.relocs(i) {
+						out += r + "\n";
+					}
+					val from = self.raw.int(self.block(12) + 4 * i, 4);
+					val to = self.raw.int(self.block(12) + 4 * (i + 1), 4);
+					for var k = from; k < to; k++ {
+						val a = self.block(15) + 9 * k;
+						out += "aux " + auxKinds.get(self.raw.int(a, 1)).unwrap("?") + ": " + (if self.refName(a + 1) == "" { "a symbol without a name" } else { self.refName(a + 1) }) + "\n";
+					}
+					return Ok(out);
+				}
+				return Err(`the object defines no symbol ${name}`);
+			},
+			_ => return Err("a part of the object is header, blocks, symbols or symbol NAME"),
+		}
+	}
+}
+
+// ELF.
+
+struct ElfFile {
+	raw: Blob,
+}
+
+const elfSection = [(0, "none"), (1, "PROGBITS"), (2, "SYMTAB"), (3, "STRTAB"), (4, "RELA"), (5, "HASH"), (6, "DYNAMIC"), (7, "NOTE"), (8, "NOBITS"), (11, "DYNSYM")];
+const elfSegment = [(1, "LOAD"), (2, "DYNAMIC"), (3, "INTERP"), (4, "NOTE"), (6, "PHDR"), (7, "TLS"), (0x6474e551, "GNU_STACK"), (0x6474e552, "GNU_RELRO")];
+
+impl ElfFile {
+	fn sectionAt(self, i: int) int {
+		return self.raw.int(0x28, 8) + 64 * i;
+	}
+
+	fn sectionName(self, i: int) string {
+		val table = self.sectionAt(self.raw.int(0x3e, 2));
+		return self.raw.name(self.raw.int(table + 0x18, 8) + self.raw.int(self.sectionAt(i), 4));
+	}
+
+	// symbols are the address, size, kind and name of each.
+	fn symbols(self) List<Placed> {
+		var out: List<Placed> = [];
+		val n = self.raw.int(0x3c, 2);
+		for i in n {
+			val at = self.sectionAt(i);
+			if self.raw.int(at + 4, 4) != 2 {
+				continue;
+			}
+			val names = self.raw.int(self.sectionAt(self.raw.int(at + 0x28, 4)) + 0x18, 8);
+			val from = self.raw.int(at + 0x18, 8);
+			for k in self.raw.int(at + 0x20, 8) / 24 {
+				val s = from + 24 * k;
+				val sect = self.raw.int(s + 6, 2);
+				out.push(Placed(at: self.raw.number(s + 8, 8), size: self.raw.int(s + 16, 8), section: if sect == 0 || sect > n { "" } else { self.sectionName(sect) }, name: self.raw.name(names + self.raw.int(s, 4))));
+			}
+		}
+		return out;
+	}
+
+	fn show(self, part: List<string>) Result<string, string> {
+		val raw = self.raw;
+		return match part.first().unwrap("") {
+			"header" => Ok(record(raw, 0, [
+				field(4, "magic", _ => text.quote("\x7fELF")), field(1, "class", named([(1, "32 bits"), (2, "64 bits")])), field(1, "byte order", named([(1, "little-endian"), (2, "big-endian")])), field(1, "version"), field(1, "system"),
+				field(8, "padding"), field(2, "type", named([(2, "EXEC"), (3, "DYN")])), field(2, "machine", named([(183, "AArch64"), (62, "x86-64")])), field(4, "version"), field(8, "entry"),
+				field(8, "offset of program headers"), field(8, "offset of section headers"), field(4, "flags"), field(2, "size of this header"), field(2, "size of a program header"), field(2, "program headers"),
+				field(2, "size of a section header"), field(2, "section headers"), field(2, "section with the names"),
+			])),
+			"segments" => {
+				var rows = [["segment", "flags", "offset", "address", "in file", "in memory", "align"]];
+				for i in raw.int(0x38, 2) {
+					val at = raw.int(0x20, 8) + 56 * i;
+					val f = raw.int(at + 4, 4);
+					rows.push([
+						named(elfSegment)(raw.number(at, 4)).cut(", ").map(c => c.1).unwrap(fmt.sprintf("%#x", raw.int(at, 4))), (if f & 4 != 0 { "r" } else { "-" }) + (if f & 2 != 0 { "w" } else { "-" }) + (if f & 1 != 0 { "x" } else { "-" }),
+						fmt.sprintf("%#x", raw.int(at + 8, 8)), fmt.sprintf("%#x", raw.int(at + 16, 8)), fmt.sprintf("%#x", raw.int(at + 32, 8)), fmt.sprintf("%#x", raw.int(at + 40, 8)), fmt.sprintf("%#x", raw.int(at + 48, 8)),
+					]);
+				}
+				Ok(aligned(rows))
+			},
+			"segment" => {
+				val i = int.parse(part[1]).mapErr(e => "the number of a segment")?;
+				Ok(record(raw, raw.int(0x20, 8) + 56 * i, [
+					field(4, "type", named(elfSegment)), field(4, "flags"), field(8, "offset"), field(8, "virtual address"), field(8, "physical address"), field(8, "size in the file"), field(8, "size in memory"), field(8, "align"),
+				]))
+			},
+			"sections" => {
+				var rows = [["section", "type", "address", "offset", "size", "align"]];
+				for i in raw.int(0x3c, 2) {
+					val at = self.sectionAt(i);
+					rows.push([self.sectionName(i), named(elfSection)(raw.number(at + 4, 4)).cut(", ").map(c => c.1).unwrap(fmt.sprintf("%#x", raw.int(at + 4, 4))), fmt.sprintf("%#x", raw.int(at + 16, 8)), fmt.sprintf("%#x", raw.int(at + 24, 8)), fmt.sprintf("%#x", raw.int(at + 32, 8)), fmt.sprint(raw.int(at + 48, 8))]);
+				}
+				Ok(aligned(rows))
+			},
+			"section" => {
+				for i in raw.int(0x3c, 2) {
+					if self.sectionName(i) == part[1] {
+						return Ok(record(raw, self.sectionAt(i), [
+							field(4, "offset of name", _ => text.quote(part[1])), field(4, "type", named(elfSection)), field(8, "flags"), field(8, "address"), field(8, "offset"), field(8, "size"), field(4, "link"), field(4, "info"), field(8, "align"), field(8, "size of an entry"),
+						]));
+					}
+				}
+				Err(`there is no section ${part[1]}`)
+			},
+			_ => Err("a part of an ELF file is header, segments, segment N, sections or section NAME"),
+		};
+	}
+}
+
+// A Placed is a symbol of an executable.
+struct Placed {
+	at: u64,
+	size: int, // 0 in Mach-O, which does not say
+	section: string,
+	name: string,
+}
+
+// Mach-O.
+
+struct MachFile {
+	raw: Blob,
+}
+
+const loadCommands = [
+	(0x19, "LC_SEGMENT_64"), (0x2, "LC_SYMTAB"), (0xb, "LC_DYSYMTAB"), (0xe, "LC_LOAD_DYLINKER"), (0xc, "LC_LOAD_DYLIB"), (0x1b, "LC_UUID"), (0x32, "LC_BUILD_VERSION"), (0x24, "LC_VERSION_MIN_MACOSX"), (0x80000028, "LC_MAIN"), (0x5, "LC_UNIXTHREAD"),
+	(0x80000022, "LC_DYLD_INFO_ONLY"), (0x80000034, "LC_DYLD_CHAINED_FIXUPS"), (0x80000033, "LC_DYLD_EXPORTS_TRIE"), (0x1d, "LC_CODE_SIGNATURE"), (0x26, "LC_FUNCTION_STARTS"), (0x29, "LC_DATA_IN_CODE"), (0x2a, "LC_SOURCE_VERSION"),
+];
+
+impl MachFile {
+	// commands are the offset, the number and the size of each.
+	fn commands(self) List<(int, int, int)> {
+		var out: List<(int, int, int)> = [];
+		var at = 32;
+		for _ in self.raw.int(16, 4) {
+			out.push((at, self.raw.int(at, 4), self.raw.int(at + 4, 4)));
+			at += self.raw.int(at + 4, 4);
+		}
+		return out;
+	}
+
+	fn commandName(self, n: int) string {
+		return loadCommands.find(p => p.0 == n).map(p => p.1).unwrap(fmt.sprintf("%#x", n));
+	}
+
+	fn sections(self) List<int> {
+		var out: List<int> = [];
+		for c in self.commands() {
+			if c.1 == 0x19 {
+				for i in self.raw.int(c.0 + 64, 4) {
+					out.push(c.0 + 72 + 80 * i);
+				}
+			}
+		}
+		return out;
+	}
+
+	fn symbols(self) List<Placed> {
+		var out: List<Placed> = [];
+		val sects = self.sections();
+		for c in self.commands() {
+			if c.1 == 0x2 {
+				val from = self.raw.int(c.0 + 8, 4);
+				val names = self.raw.int(c.0 + 16, 4);
+				for k in self.raw.int(c.0 + 12, 4) {
+					val s = from + 16 * k;
+					val sect = self.raw.int(s + 5, 1);
+					// (Those that a debugger alone reads are left out.)
+					if self.raw.int(s + 4, 1) & 0xe0 == 0 {
+						out.push(Placed(at: self.raw.number(s + 8, 8), size: 0, section: if sect == 0 { "" } else { self.raw.name(sects[sect - 1], 16) }, name: self.raw.name(names + self.raw.int(s, 4)).trimPrefix("_")));
+					}
+				}
+			}
+		}
+		return out;
+	}
+
+	fn show(self, part: List<string>) Result<string, string> {
+		val raw = self.raw;
+		return match part.first().unwrap("") {
+			"header" => Ok(record(raw, 0, [
+				field(4, "magic", n => fmt.sprintf("%#x", n)), field(4, "processor", named([(0x100000c, "arm64")])), field(4, "kind of processor"), field(4, "type", named([(2, "an executable")])), field(4, "load commands"), field(4, "their size"), field(4, "flags", n => fmt.sprintf("%#x", n)), field(4, "reserved"),
+			])),
+			"commands" => {
+				var rows = [["offset", "command", "size", "of"]];
+				for c in self.commands() {
+					val of = match self.commandName(c.1) {
+						"LC_SEGMENT_64" => raw.name(c.0 + 8, 16) + fmt.sprintf(", %d sections", raw.int(c.0 + 64, 4)),
+						"LC_LOAD_DYLIB" => raw.name(c.0 + raw.int(c.0 + 8, 4)),
+						"LC_LOAD_DYLINKER" => raw.name(c.0 + raw.int(c.0 + 8, 4)),
+						_ => "",
+					};
+					rows.push([fmt.sprintf("%04x", c.0), self.commandName(c.1), fmt.sprint(c.2), of]);
+				}
+				Ok(aligned(rows))
+			},
+			"segment" => {
+				for c in self.commands() {
+					if c.1 == 0x19 && raw.name(c.0 + 8, 16) == part[1] {
+						return Ok(record(raw, c.0, [
+							field(4, "command", named(loadCommands)), field(4, "size of the command"), field(16, "name"), field(8, "address"), field(8, "size in memory"), field(8, "offset"), field(8, "size in the file"), field(4, "most protection"), field(4, "protection"), field(4, "sections"), field(4, "flags"),
+						]));
+					}
+				}
+				Err(`there is no segment ${part[1]}`)
+			},
+			"section" => {
+				for at in self.sections() {
+					if raw.name(at, 16) == part[1] {
+						return Ok(record(raw, at, [
+							field(16, "section"), field(16, "segment"), field(8, "address"), field(8, "size"), field(4, "offset"), field(4, "align", n => fmt.sprintf("2 to the power %d", n)), field(4, "offset of relocations"), field(4, "relocations"), field(4, "flags", n => fmt.sprintf("%#x", n)), field(4, "reserved 1"), field(4, "reserved 2"), field(4, "reserved 3"),
+						]));
+					}
+				}
+				Err(`there is no section ${part[1]}`)
+			},
+			"command" => {
+				for c in self.commands() {
+					if self.commandName(c.1) == part[1] {
+						var fields = [field(4, "command", named(loadCommands)), field(4, "size of the command")];
+						// Its other words, by number: what each is differs
+						// from command to command, and is for the page to say.
+						for i in (c.2 - 8) / 4 {
+							fields.push(field(4, fmt.sprint("word ", i + 1)));
+						}
+						return Ok(record(raw, c.0, fields));
+					}
+				}
+				Err(`there is no load command ${part[1]}`)
+			},
+			_ => Err("a part of a Mach-O file is header, commands, command NAME, segment NAME or section NAME"),
+		};
+	}
+}
+
+// symbolList shows symbols in the order of their addresses.
+fn symbolList(list: List<Placed>, prefix: string) string {
+	val some = list.filter(s => s.name.startsWith(prefix) && s.section != "").collect().sortedBy((a, b) => if a.at < b.at { -1 } else if a.at > b.at { 1 } else { text.compare(a.name, b.name) });
+	return aligned([["address", "size", "section", "name"], ...some.map(s => [fmt.sprintf("%#x", s.at), if s.size == 0 { "" } else { fmt.sprint(s.size) }, s.section, s.name]).collect()]);
+}

@@ -1,0 +1,554 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The stages of a program, as text: what {{dump STAGE ...}} shows. Each
+// is made by the tree's own toolchain (lab.gl) for the machine that is
+// asked for, whatever machine this one is, and cut down to what is the
+// same on every one: no times, no paths of this tree.
+
+import std.cmd.glossc.check;
+import std.cmd.glossc.cst;
+import std.cmd.glossc.importer;
+import std.cmd.glossc.types;
+import std.cmd.glossc.unified;
+import std.fmt;
+import std.fs;
+import std.io;
+import std.regex;
+import std.sync;
+import std.text;
+import std.ui.html.*;
+
+// An Asked is what a page asks for:
+//
+//	{{dump STAGE WORDS [on MACHINE] [in FILE] [of PACKAGE] [plain] [:: FIRST [:: LAST]] | POINTS | CAPTION}}
+struct Asked {
+	stage: string,
+	words: List<string>, // what stands after the stage's name
+	machine: string, // "linux/arm64"
+	program: string, // "running/main.gl"
+	of: string, // a package of the tree, in place of the program
+	plain: bool, // without optimization: the compiler's -N -l
+}
+
+impl Asked {
+	// key names the text that is asked for.
+	fn key(self) string {
+		return fmt.sprint(self);
+	}
+
+	fn word(self, i: int) string {
+		return self.words.get(i).unwrap("");
+	}
+
+	// rest is the words from the i-th on: a pass's name may have several.
+	fn rest(self, i: int) string {
+		return text.join(self.words[min(i, len(self.words)):], " ");
+	}
+
+	fn flags(self) List<string> {
+		return if self.plain { ["-N", "-l"] } else { [] };
+	}
+
+	// linkName is the compiler's name of a function: a name without a
+	// package is the program's.
+	fn linkName(self, name: string) string {
+		return if name.contains(".") || self.of != "" { name } else { "main." + name };
+	}
+}
+
+fn readAsked(spec: string) Result<Asked, string> {
+	var w = spec.words().collect();
+	if len(w) == 0 {
+		return Err("a dump names a stage");
+	}
+	var a = Asked(stage: w[0], words: [], machine: machinesKnown[0], program: programFile, of: "", plain: false);
+	w = w[1:].concat();
+	for len(w) > 0 {
+		val n = len(w);
+		if w[n - 1] == "plain" {
+			a.plain = true;
+			w = w[:n - 1].concat();
+		} else if n > 1 && w[n - 2] == "on" {
+			if !machinesKnown.contains(w[n - 1]) {
+				return Err(`${w[n - 1]} is not one of ${text.join(machinesKnown, ", ")}`);
+			}
+			a.machine = w[n - 1];
+			w = w[:n - 2].concat();
+		} else if n > 1 && w[n - 2] == "in" {
+			a.program = w[n - 1];
+			w = w[:n - 2].concat();
+		} else if n > 1 && w[n - 2] == "of" {
+			a.of = w[n - 1];
+			w = w[:n - 2].concat();
+		} else {
+			break;
+		}
+	}
+	a.words = w;
+	return Ok(a);
+}
+
+fn init() {
+	areas.push(Area(name: "dumps", dumps: {
+		"tree": dumpTree,
+		"types": dumpTypes,
+		"unit": dumpUnit,
+		"export": dumpExport,
+		"ir": dumpIr,
+		"inline": (lab, a) => dumpNotes(lab, a, "-m=2"),
+		"live": (lab, a) => dumpNotes(lab, a, "-live"),
+		"ssa": dumpSsa,
+		"asm": dumpAsm,
+		"listing": dumpListing,
+		"pctab": dumpPctab,
+		"archive": dumpArchive,
+		"object": dumpObject,
+		"symbols": dumpSymbols,
+		"elf": dumpElf,
+		"macho": dumpMacho,
+	}));
+}
+
+// The stages whose numbers move with any change of the packages that a
+// program is linked with: offsets, sizes and addresses. The site's check
+// compares the rest of their text.
+const moving = ["export", "archive", "object", "symbols", "elf", "macho"];
+
+// output is what the compiler prints of a program with a flag, or of a
+// package of the tree. (A package is built by gloss build, whose cache
+// has the flags in its keys.)
+fn output(lab: *Lab, a: Asked, flag: string) Result<string, string> {
+	if a.of == "" {
+		return lab.compile(a.program, a.machine, [flag, ...a.flags()], []);
+	}
+	return lab.once(`package ${a.of} ${a.machine} ${flag} ${a.plain}`, () => {
+		val o = lab.command(lab.dir, a.machine, "gloss", "build", "-trimpath", "-o", "/dev/null", "-gcflags=" + a.of + "=-c=1 " + text.join([flag, ...a.flags()], " "), a.of).mergeOutput().run().mapErr(e => `building ${a.of} for ${a.machine}: ${failure(e)}`)?;
+		return Ok(o.stdout);
+	});
+}
+
+// (The checker and the unit's writer keep state in variables of their
+// packages: one runs at a time.)
+const frontEnd = sync.guard(0);
+
+// A Front is a program as the front end leaves it.
+struct Front {
+	src: string,
+	file: *check.File,
+	info: check.Info,
+	pkg: *types.Package,
+	dir: string,
+}
+
+// front parses and checks a program with the packages of the machine.
+fn front(lab: *Lab, a: Asked) Result<Front, string> {
+	val dir = lab.place(a.program)?;
+	val cfg = fs.readText(fs.join(dir, lab.imports(a.program, a.machine)?)).mapErr(e => e.error())?;
+	val src = programSource(a.program)?;
+	val file = check.parseFile(fs.join(dir, fs.base(a.program)), src);
+	val find = (path: string) => {
+		val line = cfg.lines().find(l => l.startsWith("packagefile " + path + "=")).okOr(fmt.errorf("no export data for %s", path))?;
+		return fs.open(line.cut("=").unwrap(("", "")).1).map(f => {
+			val r: io.Reader = f;
+			return r;
+		}).mapErr(e => {
+			val err: error = e;
+			return err;
+		});
+	};
+	val pkg, info, diags = check.checkPackage("main", [file], importer.newImporterWith(find));
+	if val Some(d) = diags.find(d => !d.warning) {
+		return Err(`${a.program}: ${d.msg}`);
+	}
+	return Ok(Front(src: src, file: file, info: info, pkg: pkg, dir: dir));
+}
+
+// dumpTree: the syntax tree, a line for each node with its offsets and
+// for each token. {{dump tree}}, or {{dump tree area}} for a function.
+fn dumpTree(lab: *Lab, a: Asked) Result<string, string> {
+	val all = cst.dump(cst.parse(programSource(a.program)?));
+	if a.word(0) == "" {
+		return Ok(all);
+	}
+	val ls = all.split("\n").collect();
+	for i, l in ls {
+		if l.startsWith("  FnDecl ") {
+			var end = i + 1;
+			for end < len(ls) && ls[end].startsWith("   ") {
+				end++;
+			}
+			if ls[i:end].any(l => l == `    Ident "${a.word(0)}"`) {
+				return Ok(text.dedent(text.join(ls[i:end], "\n")));
+			}
+		}
+	}
+	return Err(`${a.program} has no function ${a.word(0)}`);
+}
+
+// dumpTypes: what the checker says of each expression: its offset, its
+// text, its type, what it is (a constant, a variable, ...), and a
+// constant's value.
+fn dumpTypes(lab: *Lab, a: Asked) Result<string, string> {
+	return frontEnd.with(_ => {
+		val f = front(lab, a)?;
+		var rows = [["offset", "expression", "type", "mode", "value"]];
+		eachNode(f.file.root.syntax(), n => {
+			if val Some(tm) = f.info.types.get(check.nodeKey(0, n)) {
+				rows.push([fmt.sprint(n.start()), text.join(n.text().split("\n").map(l => l.trim()), " "), tm.typ.string().replace("main.", ""), fmt.sprint(tm.mode).trimPrefix("Mode."), tm.val.map(v => v.string()).unwrap("")]);
+			}
+		});
+		return Ok(aligned(rows));
+	});
+}
+
+// dumpUnit: a part of the file that the front end writes for the back
+// end: {{dump unit header}}, sections, strings, or Obj 0.
+fn dumpUnit(lab: *Lab, a: Asked) Result<string, string> {
+	val file = lab.once(`unit ${a.program} ${a.machine}`, () => frontEnd.with(_ => {
+		val f = front(lab, a)?;
+		val to = fs.join(f.dir, "unit." + a.machine.replace("/", "."));
+		unified.TrimPath = Some((p: string) => p.trimPrefix(f.dir + "/"));
+		val out = fs.create(to).mapErr(e => e.error())?;
+		unified.writeUnitTo(f.pkg, f.info, f.dir, out);
+		_ = out.close();
+		return Ok(to);
+	}))?;
+	return readUnit(readRaw(file)?).show(a.words);
+}
+
+// dumpExport: the same container as the compiler leaves it for the
+// packages that import this one: the member __.PKGDEF of the archive.
+fn dumpExport(lab: *Lab, a: Asked) Result<string, string> {
+	val raw = readRaw(lab.archive(a.program, a.machine, a.flags())?)?;
+	val m = membersOf(raw).find(m => m.name == "__.PKGDEF").okOr("the archive has no __.PKGDEF")?;
+	val body = raw.text(m.at + 60, m.size);
+	val i = body.indexOf("$$B\nu").okOr("__.PKGDEF has no export data")?;
+	return readUnit(Blob(raw.b[m.at + 60 + i + 5:m.at + 60 + m.size])).show(a.words);
+}
+
+// dumpIr: the back end's tree of a function before or after a step:
+// {{dump ir area before walk}}.
+fn dumpIr(lab: *Lab, a: Asked) Result<string, string> {
+	val out = output(lab, a, "-W=2")?;
+	val name = a.word(0);
+	val step = a.rest(1);
+	val head = regex.must(`^(before|after) .* \S+$`);
+	var taken: List<string> = [];
+	var steps: List<string> = [];
+	var on = false;
+	for l in out.split("\n") {
+		if head.matches(l) {
+			if l.endsWith(" " + name) {
+				steps.push(l.trimSuffix(" " + name));
+			}
+			on = l == step + " " + name;
+		} else if on && l != "" {
+			taken.push(l);
+		}
+	}
+	if len(taken) == 0 {
+		return Err(`the compiler prints no tree of ${name} ${step}, only ${text.join(steps, ", ")}`);
+	}
+	return Ok(text.join(taken, "\n") + "\n");
+}
+
+// dumpNotes: lines that the compiler prints of its decisions, those that
+// have the words asked for.
+fn dumpNotes(lab: *Lab, a: Asked, flag: string) Result<string, string> {
+	val out = output(lab, a, flag)?;
+	val ls = out.lines().filter(l => l.contains(a.rest(0))).collect();
+	return if len(ls) == 0 { Err(`no line of ${flag} has ${a.rest(0)}`) } else { Ok(text.join(ls, "\n") + "\n") };
+}
+
+// dumpSsa: a function in SSA after a pass: {{dump ssa area late opt}};
+// "start" is before the first, and "genssa" the instructions made from
+// it.
+fn dumpSsa(lab: *Lab, a: Asked) Result<string, string> {
+	if a.of != "" {
+		return Err("ssa is for the programs of running/, not of a package");
+	}
+	val name = a.word(0);
+	val pass = a.rest(1);
+	val out = lab.compile(a.program, a.machine, a.flags(), [("GLOSS_SSAFUNC", name + "+"), ("GLOSS_SSADIR", lab.dir)])?;
+	val began = regex.must(`^  pass (.*) begin$`);
+	val ended = regex.must(`^  pass (.*) end`);
+	var at = "";
+	var taken: List<string> = [];
+	var passes = ["start"];
+	for l in out.split("\n") {
+		if l == "compiling " + name {
+			at = "start";
+		} else if l == "genssa " + name {
+			at = "genssa";
+			passes.push(at);
+		} else if l.startsWith("dumped SSA for ") {
+			at = "";
+		} else if began.matches(l) {
+			at = "";
+		} else if val Some(m) = ended.find(l) {
+			at = m.groupAt(1).unwrap("");
+			passes.push(at);
+		} else if at == pass && at != "" {
+			taken.push(l.replace(lab.dir + "/", ""));
+		}
+	}
+	if len(taken) == 0 {
+		return Err(`the compiler prints no SSA of ${name} after ${text.quote(pass)}, only after ${text.join(passes, ", ")}`);
+	}
+	return Ok(text.join(taken, "\n").trimEnd() + "\n");
+}
+
+// listingOf is the compiler's own listing of a function, -S.
+fn listingOf(lab: *Lab, a: Asked, name: string) Result<List<string>, string> {
+	val all = output(lab, a, "-S")?;
+	val ls = all.split("\n").collect();
+	val from = ls.findIndex(l => l.startsWith(a.linkName(name) + " S")).okOr(`the compiler's listing has no ${a.linkName(name)}`)?;
+	var to = from + 1;
+	for to < len(ls) && ls[to].startsWith("\t") {
+		to++;
+	}
+	return Ok(ls[from:to].concat());
+}
+
+// dumpListing: it as it is: {{dump listing area}}.
+fn dumpListing(lab: *Lab, a: Asked) Result<string, string> {
+	return Ok(text.join(listingOf(lab, a, a.word(0))?, "\n") + "\n");
+}
+
+// An Instruction is one of a function's: its offset, its bytes, the line
+// of the source, and its text. What the assembler only notes (PCDATA)
+// has no bytes.
+struct Instruction {
+	at: int,
+	bytes: List<string>,
+	line: string,
+	text: string,
+}
+
+fn instructionsOf(lab: *Lab, a: Asked, name: string) Result<(List<Instruction>, List<string>), string> {
+	val ls = listingOf(lab, a, name)?;
+	val ins = regex.must(`^\t0x([0-9a-f]+) \d+ \((.*?)\)\t(.*)$`);
+	val row = regex.must(`^\t0x[0-9a-f]+ ((?:[0-9a-f]{2} )+)`);
+	var out: List<Instruction> = [];
+	var bytes: List<string> = [];
+	var relocs: List<string> = [];
+	for l in ls {
+		if val Some(m) = ins.find(l) {
+			out.push(Instruction(at: int.parse(s: m.groupAt(1).unwrap(""), base: 16).unwrap(0), bytes: [], line: m.groupAt(2).unwrap(""), text: m.groupAt(3).unwrap("").replace("\t", " ")));
+		} else if val Some(m) = row.find(l) {
+			bytes.push(...m.groupAt(1).unwrap("").words().collect());
+		} else if l.startsWith("\trel ") {
+			relocs.push(l.trim());
+		}
+	}
+	for i in len(out) {
+		val next = out[i + 1:].find(x => x.at > out[i].at).map(x => x.at).unwrap(len(bytes));
+		if i + 1 == len(out) || out[i + 1].at > out[i].at {
+			out[i].bytes = bytes[out[i].at:min(next, len(bytes))].concat();
+		}
+	}
+	return Ok((out, relocs));
+}
+
+// dumpAsm: a function's instructions, each with its offset and bytes, and
+// then its relocations: {{dump asm area}}.
+fn dumpAsm(lab: *Lab, a: Asked) Result<string, string> {
+	val ins, relocs = instructionsOf(lab, a, a.word(0))?;
+	val lineOf = regex.must(`^[^:]*:`);
+	var rows: List<List<string>> = [];
+	for x in ins {
+		if x.text.startsWith("FUNCDATA") || x.text.startsWith("PCDATA") {
+			continue;
+		}
+		for var i = 0; i == 0 || i < len(x.bytes); i += 8 {
+			rows.push([fmt.sprintf("%04x", x.at + i), text.join(x.bytes[i:min(i + 8, len(x.bytes))], " "), if i == 0 { lineOf.replace(x.line, "") } else { "" }, if i == 0 { x.text } else { "" }]);
+		}
+	}
+	return Ok(aligned(rows) + text.join(relocs.map(r => r + "\n"), ""));
+}
+
+// dumpPctab: one of the tables by program counter: {{dump pctab main
+// pctospadj}}: only the instructions where the value changes.
+fn dumpPctab(lab: *Lab, a: Asked) Result<string, string> {
+	val out = output(lab, a, "-d=pctab=" + a.word(1))?;
+	val head = `funcpctab ${a.linkName(a.word(0))} [valfunc=${a.word(1)}]`;
+	val ls = out.split("\n").collect();
+	val from = ls.findIndex(l => l == head).okOr(`the compiler prints no table ${a.word(1)} of ${a.word(0)} (pctofile, pctoline, pctoinline, pctopcdata, pctospadj)`)?;
+	val change = regex.must(`^ *([0-9a-f]+) +(-?\d+) \d+ \((.*?)\)\t(.*)$`);
+	var rows = [["offset", "value", "at"]];
+	var bytes = "";
+	for l in ls[from + 1:] {
+		if l.startsWith("funcpctab ") {
+			break;
+		}
+		if val Some(m) = change.find(l) {
+			rows.push([m.groupAt(1).unwrap("").padStart(4, '0'), m.groupAt(2).unwrap(""), m.groupAt(4).unwrap("").replace("\t", " ")]);
+		} else if l.startsWith("wrote ") {
+			// (Where it wrote them is an address of the compiler's.)
+			bytes = l.cut(" to ").unwrap((l, "")).0 + "\n";
+			break;
+		}
+	}
+	return Ok(aligned(rows) + bytes);
+}
+
+// dumpArchive: the members of the compiled package.
+fn dumpArchive(lab: *Lab, a: Asked) Result<string, string> {
+	val raw = readRaw(lab.archive(a.program, a.machine, a.flags())?)?;
+	if a.word(0) == "member" {
+		val m = membersOf(raw).find(m => m.name == a.word(1)).okOr(`the archive has no member ${a.word(1)}`)?;
+		return Ok(record(raw, m.at, [field(16, "name"), field(12, "date"), field(6, "owner", _ => "0"), field(6, "group", _ => "0"), field(8, "mode", _ => "644"), field(10, "size"), field(2, "end", _ => "a backquote and a line break")], m.at));
+	}
+	var rows = [["offset", "size", "member"], ["0", "8", "!<arch> and a line break"]];
+	for m in membersOf(raw) {
+		rows.push([fmt.sprint(m.at), "60 + " + fmt.sprint(m.size), m.name]);
+	}
+	return Ok(aligned(rows));
+}
+
+// dumpObject: the object in it: {{dump object symbol main.area}}.
+fn dumpObject(lab: *Lab, a: Asked) Result<string, string> {
+	val src = fs.readText(fs.join(lab.root, "compiler/lib/internal/objabi/reloctype.gl")).mapErr(e => e.error())?;
+	val names = regex.must(`(?m)^\t(r_\w+): RelocType = (\d+);`).findAll(src).map(m => (int.parse(m.groupAt(2).unwrap("")).unwrap(0), m.groupAt(1).unwrap("").toUpper())).collect();
+	val object = readObject(readRaw(lab.archive(a.program, a.machine, a.flags())?)?, names)?;
+	return object.show(a.words);
+}
+
+// dumpSymbols: the symbols of the executable whose names begin so:
+// {{dump symbols main.}}.
+fn dumpSymbols(lab: *Lab, a: Asked) Result<string, string> {
+	val raw = readRaw(lab.executable(a.program, a.machine, a.flags())?)?;
+	val list = if a.machine.startsWith("darwin") { MachFile(raw).symbols() } else { ElfFile(raw).symbols() };
+	if !list.any(s => s.name.startsWith(a.word(0)) && s.section != "") {
+		return Err(`the executable has no symbol that begins with ${a.word(0)}`);
+	}
+	return Ok(symbolList(list, a.word(0)));
+}
+
+fn dumpElf(lab: *Lab, a: Asked) Result<string, string> {
+	if a.machine.startsWith("darwin") {
+		return Err("macOS does not use ELF: name a linux machine");
+	}
+	return ElfFile(readRaw(lab.executable(a.program, a.machine, a.flags())?)?).show(a.words);
+}
+
+fn dumpMacho(lab: *Lab, a: Asked) Result<string, string> {
+	val b = Asked(...a, machine: "darwin/arm64");
+	return MachFile(readRaw(lab.executable(b.program, b.machine, b.flags())?)?).show(a.words);
+}
+
+// linesOf takes the lines of a dump from the first that has a text to
+// the next that has another: "" is the first line, and "$" the last;
+// "+2" after a text is two lines more.
+fn linesOf(all: string, first: string, last: string) Result<List<string>, string> {
+	val ls = all.trimEnd().split("\n").collect();
+	val i = if first == "" { 0 } else { ls.findIndex(l => l.contains(first)).okOr(`no line has ${text.quote(first)}`)? };
+	if last == "" {
+		return Ok([ls[i]]);
+	}
+	if last == "$" {
+		return Ok(ls[i:].concat());
+	}
+	val word, more = if last.startsWith("+") { ("", last[1:]) } else { last.cutLast(" +").unwrap((last, "0")) };
+	val extra = int.parse(more).mapErr(e => `${last}: not a number of lines`)?;
+	val n = if word == "" { 0 } else { ls[i:].findIndex(l => l.contains(word)).okOr(`no line has ${text.quote(word)} after the one with ${text.quote(first)}`)? };
+	return Ok(ls[i:min(i + n + 1 + extra, len(ls))].concat());
+}
+
+// The most lines that a dump on a page has.
+const mostLines = 200;
+
+impl Site {
+	// dumpText gives the text that a page asks for, made once.
+	fn dumpText(&self, a: Asked) Result<string, string> {
+		val make = self.known.dumps.get(a.stage).okOr(`there is no stage ${a.stage}, only ${text.join(self.known.dumps.keys().collect().sortedBy(text.compare), ", ")}`)?;
+		val lab = self.lab;
+		return lab.once("dump " + a.key(), () => make(lab, a));
+	}
+
+	// dump is {{dump ...}}.
+	fn dump(&self, args: string) Shown {
+		val fields = cells(args);
+		if len(fields) != 3 || fields[2] == "" {
+			return self.bad(`{{dump ${args}}}: a dump is what to show, the parts to point at, and a caption, split by |`);
+		}
+		val spec = fields[0].split(" :: ").map(s => s.trim()).collect();
+		val shown = (() => {
+			val a = readAsked(spec[0])?;
+			val all = self.dumpText(a)?;
+			val ls = if len(spec) == 1 { all.trimEnd().split("\n").collect() } else { linesOf(all, spec[1], if len(spec) > 2 { spec[2] } else { "" })? };
+			return Ok<(Asked, List<string>), string>((a, ls));
+		})();
+		val a, ls = match shown {
+			Ok(s) => s,
+			Err(e) => return self.bad(`{{dump ${spec[0]}}}: ${e}`),
+		};
+		if len(ls) > mostLines {
+			return self.bad(`{{dump ${spec[0]}}}: ${len(ls)} lines, and a page shows ${mostLines} at most: say which, by the first and the last`);
+		}
+		val body = text.dedent(text.join(ls, "\n")).trimEnd();
+		var markup = attr(body);
+		for p in fields[1].split(", ").filter(p => p != "") {
+			if !body.contains(p) {
+				self.wrong(`{{dump ${spec[0]}}}: the lines shown have no ${p} to point at`);
+			}
+			markup = markup.replace(attr(p), "\x01" + attr(p) + "\x02");
+		}
+		markup = markup.replace("\x01", `<b class="at">`).replace("\x02", "</b>");
+		val on = if ["tree", "types"].contains(a.stage) { "" } else { ` (${match a.stage {
+			"macho" => "darwin/arm64",
+			"trace" => self.known.traces.get(a.word(0)).map(t => t.on).unwrap(""),
+			_ => a.machine,
+		}}${if a.plain { ", not optimized" } else { "" }})` };
+		val open = if moving.contains(a.stage) { `<code class="moves">` } else { "<code>" };
+		return self.captioned("listing dump", [Shown(node: raw(`<pre tabindex="0">` + open + markup + "</code></pre>"), text: text.join(body.split("\n").map(l => "    " + l), "\n"))], fields[2] + on);
+	}
+
+	// flow is {{flow FUNC PASS [on MACHINE] | POINTS | CAPTION}}: the blocks
+	// of a function after a pass, as a graph.
+	fn flow(&self, args: string) Shown {
+		val fields = cells(args);
+		if len(fields) != 3 || fields[2] == "" {
+			return self.bad(`{{flow ${args}}}: a function and a pass, the blocks to point at, and a caption, split by |`);
+		}
+		val made = (() => {
+			val a = readAsked("ssa " + fields[0])?;
+			return flowGraph(self.dumpText(a)?, fields[1].split(", ").collect()).map(g => (a, g));
+		})();
+		return match made {
+			Ok((a, g)) => self.figure(id => graphOf(g, id, self.plain(fields[2])), fields[2] + ` (${a.machine})`),
+			Err(e) => self.bad(`{{flow ${fields[0]}}}: ${e}`),
+		};
+	}
+}
+
+// flowGraph reads the blocks of an SSA dump.
+fn flowGraph(dump: string, points: List<string>) Result<Graph, string> {
+	val head = regex.must(`^  (b\d+):`);
+	val ends = regex.must(`^    (\S+)(.*?) -> (.*?)(?: \((.*)\))?$`);
+	var g = Graph(right: false, nodes: [], edges: []);
+	for l in dump.split("\n") {
+		if val Some(m) = head.find(l) {
+			val b = m.groupAt(1).unwrap("");
+			g.nodes.push(GraphNode(id: b, rows: [b], point: points.contains(b)));
+		} else if len(g.nodes) > 0 && ends.matches(l) {
+			val m = ends.find(l).expect("a match");
+			val from = g.nodes[len(g.nodes) - 1];
+			val kind = m.groupAt(1).unwrap("");
+			val to = m.groupAt(3).unwrap("").words().collect();
+			if kind != "Plain" {
+				from.rows.push(kind + m.groupAt(2).unwrap(""));
+			}
+			for i, t in to {
+				g.edges.push(GraphEdge(from: from.id, to: t, label: if len(to) == 2 { if i == 0 { "yes" } else { "no" } } else { "" }));
+			}
+		} else if len(g.nodes) > 0 && regex.must(`^    (Ret|Exit|RetJmp)`).matches(l) {
+			g.nodes[len(g.nodes) - 1].rows.push(l.trim());
+		}
+	}
+	return if len(g.nodes) == 0 { Err("the dump has no blocks") } else { Ok(g) };
+}

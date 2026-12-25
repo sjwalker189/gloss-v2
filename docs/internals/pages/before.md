@@ -111,7 +111,7 @@ For that first version, prefer the plain parts of the language you choose: recor
 
 ## How large it is
 
-These are the lines of Gloss in the tree, tests left out, counted on {{m date}} at commit `{{m commit}}`.
+These are the lines of Gloss in the tree, tests left out, counted on {{m tree.date}} at commit `{{m tree.commit}}`.
 
 | Part | Lines |
 |---|---|

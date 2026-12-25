@@ -39,7 +39,7 @@ The two stacks are empty in most files, and take memory only when an element or 
 
 ## Time
 
-On an {{m machine}}, on {{m date}}, the lexer read {{m lexer.speed}} million bytes in a second, which is {{m lexer.nanosPerToken}} nanoseconds for each token. All of the toolchain's source took {{m lexer.milliseconds}} milliseconds.
+On an {{m lexer.machine}}, on {{m lexer.date}}, the lexer read {{m lexer.speed}} million bytes in a second, which is {{m lexer.nanosPerToken}} nanoseconds for each token. All of the toolchain's source took {{m lexer.milliseconds}} milliseconds.
 
 How it was measured: all `.gl` files under `compiler/lib` were read into memory first. Then each was given to `tokenize`, which finds the errors too, one after another, in one task, fifteen times over, and the fastest of the fifteen rounds was taken. The time includes making the lists and collecting the old ones. The command is `gloss run ./gen -measure` in `docs/internals`. Another machine gives other numbers.
 

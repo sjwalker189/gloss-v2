@@ -7,7 +7,6 @@ package main;
 // Turning the pages' blocks into what a reader sees, as HTML and as text.
 
 import std.cmd.glossc.syntax;
-import std.fmt;
 import std.text;
 import std.ui;
 import std.ui.html.*;
@@ -15,43 +14,41 @@ import std.ui.html.*;
 struct Site {
 	root: string, // the tree
 	groups: List<Group>,
-	pages: List<Page>,
-	tables: Tables,
-	machines: Map<string, Machine>, // by figure: number of the machine and its caption
+	pages: List<Page>, // in reading order
+	known: Known, // what the areas add
+	lab: *Lab,
+	lexer: Tables, // the lexer that the pages describe
+	machines: Map<string, Machine>, // by the figure's caption
 	stages: Stages,
 	measured: Map<string, string>,
 	coverage: List<Covered>,
-	errors: List<string>,
-	page: string, // the page being made, for errors
-	heading: string, // the heading above, which names a table
-	quotes: List<Quote>, // the code quoted so far
-	figures: int, // how many figures the page has had that need an id
+	terms: Map<string, Term>, // the glossary, by every name
+	others: List<Page>, // in the specimen, the site's own pages: one directory up
+	ran: List<Ran>, // what came of the pages' ```run blocks
+	// What follows changes while the pages are made.
+	errors: List<string> = [],
+	notes: List<string> = [], // what the checks say when all is right
+	page: string = "", // the page being made
+	heading: string = "", // the heading above, which names a table
+	quotes: List<Quote> = [], // the code quoted so far
+	figures: int = 0, // how many figures the page has had that need an id
+	files: Map<string, List<Piece>> = {}, // the code that readers copy
+	nextRun: int = 0,
+	made: Map<string, Full> = {}, // the tables made from the source
+	failed: List<string> = [], // and those that could not be
+	shownRows: Map<string, int> = {}, // "table:key", and how often a page has it
+	rowsOnPage: int = 0,
+	linked: Map<string, bool> = {}, // the terms that some page links to
+
 }
 
 impl Site {
 	fn wrong(&self, what: string) {
-		self.errors.push(`pages/${self.page}.md: ${what}`);
+		self.errors.push(`pages/${self.pageOf(self.page).map(p => p.file).unwrap(self.page)}.md: ${what}`);
 	}
 
 	fn pageOf(self, slug: string) Option<Page> {
 		return self.pages.find(p => p.slug == slug);
-	}
-
-	// href is the link to a page's Markdown file as one to its HTML.
-	fn href(&self, to: string) string {
-		if to.contains("://") {
-			return to;
-		}
-		val file, anchor = to.cut("#").unwrap((to, ""));
-		val slug = if file == "" { self.page } else { file.trimSuffix(".md") };
-		match self.pageOf(slug) {
-			None => self.wrong(`a link to ${to}, which is no page`),
-			Some(p) => if anchor != "" && !p.anchors().contains(anchor) {
-				self.wrong(`a link to ${to}: the page has no such heading`);
-			},
-		}
-		val url = if file == "" { "" } else { slug + ".html" };
-		return if anchor == "" { url } else { url + "#" + anchor };
 	}
 
 	// fill puts the measured figures in place of {{m name}}.
@@ -66,7 +63,7 @@ impl Site {
 			val name, tail = after.cut("}}").unwrap((after, ""));
 			out += before + self.measured.get(name).unwrap("?");
 			if !self.measured.get(name).isSome() {
-				self.wrong(`measured.txt has no ${name}`);
+				self.wrong(`measured/ has no ${name}`);
 			}
 			rest = tail;
 		}
@@ -81,7 +78,7 @@ impl Site {
 				Code(s) => "<code>" + attr(if s == " " { "·" } else { s }) + "</code>",
 				Strong(s) => "<strong>" + self.inline(s) + "</strong>",
 				Em(s) => "<em>" + self.inline(s) + "</em>",
-				Link(s, to) => `<a href="${attr(self.href(to))}">` + self.inline(s) + "</a>",
+				Link(s, to) => self.anchorOf(to, self.inline(s)),
 			};
 		}
 		return out;
@@ -96,7 +93,7 @@ impl Site {
 				Code(s) => s,
 				Strong(s) => self.plain(s),
 				Em(s) => self.plain(s),
-				Link(s, _) => self.plain(s),
+				Link(s, to) => self.linkText(to, self.plain(s)),
 			};
 		}
 		return out;
@@ -127,6 +124,9 @@ impl Site {
 	}
 
 	fn table(&self, t: TableOf) Shown {
+		if t.check == "glossary" {
+			return self.glossary();
+		}
 		val node = <Div class="wide" tabindex="0" role="region" aria-label={"Table: " + self.heading}><Table>
 			<Thead><Tr>{t.head.map(h => <Th scope="col">{raw(self.inline(h))}</Th>)}</Tr></Thead>
 			<Tbody>{t.rows.map(r => <Tr>{r.map(c => <Td>{raw(self.inline(c))}</Td>)}</Tr>)}</Tbody>
@@ -171,51 +171,19 @@ impl Site {
 				None => self.bad(`no machine ${caption}`),
 			},
 			"lex" => self.lexed(ws[1:].concat(), body, caption),
-			"text" | "" => self.listing(body, attr(body), caption),
-			_ => self.bad(`a fence of ${spec}, which is no kind of block`),
+			"text" | "output" | "" => self.listing(body, attr(body), caption),
+			"file" => self.filePiece(spec.trimPrefix("file").trim(), body, caption),
+			"run" => self.ranBlock(spec.trimPrefix("run").trim(), body, caption),
+			_ => match self.known.fences.get(ws[0]) {
+				Some(show) => show(self, Fenced(args: spec.trimPrefix(ws[0]).trim(), body: body, caption: caption)),
+				None => self.bad(`a fence of ${spec}, which is no kind of block`),
+			},
 		};
 	}
 
 	fn bad(&self, what: string) Shown {
 		self.wrong(what);
 		return Shown(node: empty(), text: "");
-	}
-
-	// lexed shows a sample as the compiler's lexer reads it.
-	fn lexed(&self, opts: List<string>, body: string, caption: string) Shown {
-		if caption == "" {
-			return self.bad("a lex block without a caption");
-		}
-		val src = if opts.contains("bytes") { unescape(body) } else { body };
-		val real, faults = realScan(src);
-		val steps = modelSteps(&self.tables, src);
-		val mine, _ = modelTokens(&self.tables, src);
-		if !same(real, mine) {
-			return self.bad(`the pages' rules read ${text.quote(src)} as ${says(src, mine)}, and the compiler's lexer as ${says(src, real)}`);
-		}
-		val points = opts.filter(o => o.startsWith("point=")).map(o => o.trimPrefix("point=")).collect();
-		var parts: List<Shown> = [];
-		for o in opts {
-			match o {
-				"tape" => parts.push(tape(src, real, 0, points)),
-				"table" => parts.push(tokenTable(src, real)),
-				"errors" => parts.push(plainTable(["at", "covers", "message"], faults.map(f => [fmt.sprint(f.start), visible(covered(src, real, f.start)), f.message]).collect(), [1], "tokens", "What the lexer says of the sample")),
-				"match" => parts.push(matchTable(src, real, self.tables.operators)),
-				"trace" => {
-					// (The pass for opaque is after the loop: its change is not
-					// in the steps.)
-					val cols = opts.filter(o => ["depth", "templates", "elements", "mode"].contains(o)).collect();
-					parts.push(traceTable(src, steps, cols, "Trace: " + self.heading));
-				},
-				"stack=templates" => parts.push(stackTape(src, steps, "templates", points)),
-				"stack=elements" => parts.push(stackTape(src, steps, "elements", points)),
-				"bytes" | "depth" | "templates" | "elements" | "mode" => {},
-				_ => if !o.startsWith("point=") {
-					self.wrong(`a lex block's option ${o}`);
-				},
-			}
-		}
-		return self.captioned("figure", parts, caption);
 	}
 
 	fn directive(&self, name: string, args: string) Shown {
@@ -229,11 +197,18 @@ impl Site {
 				}
 				self.programTape(fs[0], fs[1], fs[2])
 			},
-			"bytes" => self.captioned("figure", [byteGrid(self.tables.first)], args),
+			"bytes" => self.captioned("figure", [byteGrid(self.lexer.first)], args),
 			"map" => self.map(),
 			"tree" => self.captioned("figure", [treeOf(self.stages.tree)], args),
 			"coverage" => self.coverageTable(),
-			_ => self.bad(`{{${name}}}, which is no directive`),
+			"table" => self.sourceTable(args),
+			"dump" => self.dump(args),
+			"flow" => self.flow(args),
+			"file" => self.wholeFile(args),
+			_ => match self.known.directives.get(name) {
+				Some(show) => show(self, args),
+				None => self.bad(`{{${name}}}, which is no directive`),
+			},
 		};
 	}
 
@@ -258,20 +233,6 @@ impl Site {
 		return self.listing(src, highlight(src), note);
 	}
 
-	// programTape is the tape of a piece of the running program, its
-	// offsets those of the file: {{tape text | points | caption}}.
-	fn programTape(&self, piece: string, points: string, caption: string) Shown {
-		val src = self.stages.program;
-		if src.count(piece) != 1 {
-			return self.bad(`the running program has ${piece} ${src.count(piece)} times, not once`);
-		}
-		val at = src.indexOf(piece).unwrap(0);
-		// Lexed with the whole program, not alone: the tokens are the
-		// file's.
-		val toks = realTokens(src).filter(t => t.start >= at && t.end <= at + len(piece) && t.kind != "EOF").map(t => Tok(kind: t.kind, start: t.start - at, end: t.end - at)).collect();
-		return self.captioned("figure", [tape(piece, toks, at, points.split(", ").collect())], caption);
-	}
-
 	// map is the front page's: each part, the running line as it is there,
 	// and its pages.
 	fn map(&self) Shown {
@@ -279,16 +240,16 @@ impl Site {
 		var says: List<string> = [];
 		for g in self.groups {
 			val forms = self.formsOf(g.number);
-			val title = if g.number > 0 { `Part ${g.number}: ${g.title}` } else { g.title };
+			val title = g.name();
 			val list = <Ul class="pages">
 				{g.pages.map(s => match self.pageOf(s) {
 					Some(p) => fragment(<Li><A href={s + ".html"}>{p.title()}</A></Li>),
 					None => empty(),
 				})}
 			</Ul>;
-			val plan = if len(g.planned) == 0 { empty() } else { fragment(
+			val plan = if len(g.planned()) == 0 { empty() } else { fragment(
 				<P class="planned">Planned, not written yet:</P>,
-				<Ul class="plan">{g.planned.map(p => <Li><Span class="num">{p.id}</Span><Span>{p.title}{if p.optional { fragment(<Span class="tag">optional</Span>) } else { empty() }}</Span></Li>)}</Ul>,
+				<Ul class="plan">{g.planned().map(p => <Li><Span class="num">{p.id}</Span><Span>{p.title}{if p.optional { fragment(<Span class="tag">optional</Span>) } else { empty() }}</Span></Li>)}</Ul>,
 			) };
 			nodes.push(<Section class="part" id={slugOf(title)}>
 				<H2>{title}</H2>
@@ -304,7 +265,7 @@ impl Site {
 			for s in g.pages {
 				says.push("- " + self.pageOf(s).map(p => p.title()).unwrap("") + " (written)");
 			}
-			for p in g.planned {
+			for p in g.planned() {
 				says.push(`- ${p.id} ${p.title} (planned${if p.optional { ", optional" } else { "" }})`);
 			}
 			says.push("");
@@ -337,48 +298,19 @@ impl Site {
 		var rows: List<List<string>> = [];
 		for c in self.coverage {
 			val by = c.by.split(";").first().unwrap("").trim();
-			if val Some(p) = self.pageOf(by) {
-				rows.push([c.dir, p.title()]);
+			var taught: List<string> = [by];
+			if val Some(list) = by.cutPrefix("chapters: ") {
+				// Once all of its chapters are written.
+				val chapters = chaptersIn(list).map(id => self.groups.flatMap(g => g.chapters).find(c => c.id == id)).collect();
+				taught = if chapters.all(c => c.map(c => len(c.pages) > 0).unwrap(false)) { chapters.flatMap(c => c.map(c => c.pages).unwrap([])).collect() } else { [] };
+			}
+			val titles = taught.flatMap(s => self.pageOf(s).map(p => [p.title()]).unwrap([])).collect();
+			if len(titles) > 0 {
+				rows.push([c.dir, text.join(titles, ", ")]);
 			}
 		}
 		return plainTable(["package", "page"], rows, [0], "tokens", "Packages taught so far");
 	}
-}
-
-fn says(src: string, toks: List<Tok>) string {
-	return text.join(toks.map(t => `${t.kind}(${text.quote(src[t.start:t.end])})`), " ");
-}
-
-fn same(a: List<Tok>, b: List<Tok>) bool {
-	if len(a) != len(b) {
-		return false;
-	}
-	for i, t in a {
-		if t.start != b[i].start || t.end != b[i].end || t.kind != b[i].kind {
-			return false;
-		}
-	}
-	return true;
-}
-
-// unescape reads \xNN, \n and \r in a sample.
-fn unescape(s: string) string {
-	var out: List<u8> = [];
-	for var i = 0; i < len(s); i++ {
-		if s[i:].startsWith("\\x") && i + 3 < len(s) {
-			out.push(u8(hexDigit(s[i + 2]) * 16 + hexDigit(s[i + 3])));
-			i += 3;
-		} else if s[i:].startsWith("\\n") {
-			out.push('\n');
-			i++;
-		} else if s[i:].startsWith("\\r") {
-			out.push('\r');
-			i++;
-		} else {
-			out.push(s[i]);
-		}
-	}
-	return string(out);
 }
 
 // attr escapes text for HTML.
@@ -442,55 +374,4 @@ impl Tagged {
 		parent.insert(e, before);
 		return () => [e];
 	}
-}
-
-// The page around a page's text.
-fn layout(site: *Site, p: Page, shown: List<Shown>) string {
-	val order = site.pages;
-	val at = order.findIndex(q => q.slug == p.slug).unwrap(0);
-	val nav = () => <Nav aria-label="Contents">
-		<P class="home"><A href="index.html">Gloss internals</A></P>
-		{site.groups.map(g => {
-			val title = if g.number > 0 { `Part ${g.number}: ${g.title}` } else { g.title };
-			if len(g.pages) == 0 {
-				return <Div><P class="planned"><A href={"index.html#" + slugOf(title)}>{title}</A><Span class="tag">planned</Span></P></Div>;
-			}
-			val links = site.pages.filter(q => g.pages.contains(q.slug)).map(q => <Li>{if q.slug == p.slug { <A href={q.slug + ".html"} aria-current="page">{q.title()}</A> } else { <A href={q.slug + ".html"}>{q.title()}</A> }}</Li>);
-			val more = if len(g.planned) > 0 { fragment(<P class="planned"><A href={"index.html#" + slugOf(title)}>{fmt.sprint(len(g.planned))} more</A><Span class="tag">planned</Span></P>) } else { empty() };
-			return <Div>
-				<P class="group">{title}</P>
-				<Ul>{links}</Ul>
-				{more}
-			</Div>;
-		})}
-	</Nav>;
-	val need = p.field("need");
-	val page = <Html lang="en">
-		<Head>
-			<Meta charset="utf-8" />
-			<Meta name="viewport" content="width=device-width, initial-scale=1" />
-			<Title>{p.field("tab")}</Title>
-			<Meta name="claude:search" content={p.field("search")} />
-			{raw(fonts)}
-			<Link rel="stylesheet" href="site.css" />
-		</Head>
-		<Body>
-			<A class="skip" href="#text">Skip to the text</A>
-			<Div class="frame">
-				<Aside class="side">{nav()}</Aside>
-				<Details class="top"><Summary>Contents</Summary>{nav()}</Details>
-				<Main id="text">
-					<H1>{p.title()}</H1>
-					{if need == "" { empty() } else { <P class="need">{raw(site.inline(need))}</P> }}
-					{shown.map(s => s.node)}
-					<Nav class="turn" aria-label="Previous and next page">
-						{if at > 0 { fragment(<A href={order[at - 1].slug + ".html"} rel="prev"><Span>Previous</Span>{order[at - 1].title()}</A>) } else { fragment(<Span></Span>) }}
-						{if at + 1 < len(order) { fragment(<A href={order[at + 1].slug + ".html"} rel="next"><Span>Next</Span>{order[at + 1].title()}</A>) } else { fragment(<Span></Span>) }}
-					</Nav>
-				</Main>
-			</Div>
-			{raw(`<script src="site.js" defer></script>`)}
-		</Body>
-	</Html>;
-	return renderPage(page) + "\n";
 }
