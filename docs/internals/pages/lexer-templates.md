@@ -13,6 +13,7 @@ So the whole cannot be one token. The parser needs the expression's tokens. And 
 
 The template is cut at its insertions. Each piece of text is a token, and each piece takes the marks next to it.
 
+{{check pieces}}
 | Kind | Starts with | Ends with |
 |---|---|---|
 | `String` | `` ` `` | `` ` `` (nothing is inserted) |
@@ -22,7 +23,7 @@ The template is cut at its insertions. Each piece of text is a token, and each p
 
 Between a head and the next middle or tail stand the tokens of one expression, with the usual rules. A template with *n* insertions has one head, *n* − 1 middles and one tail.
 
-```lex tape table | Two insertions.
+```lex tape | Two insertions: a head, a middle and a tail, and code between them.
 `${a} and ${b + 1}`
 ```
 
@@ -30,9 +31,11 @@ Between a head and the next middle or tail stand the tokens of one expression, w
 
 Counting does it. `braceDepth` is the number of braces open at this point. An opening brace adds one, a closing brace takes one away, and the `${` of a template adds one too. When a `${` is read, the depth it has just made is pushed on the stack `templates`. A `}` ends the insertion if the depth is the number on top of that stack: every brace opened since has been closed.
 
-The depth alone would not do. In `` `${ {a: 1} }` `` the first `}` closes the inner brace at depth 2, and the second is met at depth 1, where the stack says that a template waits.
+The depth alone does not say what a `}` closes. In `fn f() { g(); }` the `}` is met at depth 1 and ends a block. In `` `${a}` `` the `}` is also met at depth 1, and ends an insertion. What differs is that a template is waiting at that depth, and this is what the stack records.
 
-```lex stack=templates | The stack after each step, above it. The first `}` is met at depth 2 and the top of the stack is 1, so it is an ordinary brace. The second is met at depth 1.
+In `` `n ${ {a: 1} } m` `` there are two `}`. The first is met at depth 2, and the top of the stack is 1, so it is an ordinary brace. The second is met at depth 1, equal to the top, so it ends the insertion.
+
+```lex stack=templates point=} point=}·m` | The stack and the depth after each step. To see what a `}` meets, look at the block before it: before the first the depth is 2 and the top is 1; before the second the depth is 1, equal to the top.
 `n ${ {a: 1} } m`
 ```
 
@@ -52,12 +55,15 @@ on '{':
     push LBrace
 
 on '}':
-    if templates is not empty and its top = braceDepth:
+    if templates is not empty
+            and its top = braceDepth:
         remove the top
         braceDepth <- braceDepth - 1
-        read template text, for a token that starts at this '}'
+        read template text, for a token
+            that starts at this '}'
     else:
-        if braceDepth > 0: braceDepth <- braceDepth - 1
+        if braceDepth > 0:
+            braceDepth <- braceDepth - 1
         push RBrace
 ```
 

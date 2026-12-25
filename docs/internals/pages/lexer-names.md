@@ -34,7 +34,7 @@ Otherwise the whole word is looked up.
 | `is` | `Is` | tests the type a value holds |
 | `pub` | `Pub` | makes a declaration usable from other packages |
 | `fn` | `Fn` | a function |
-| `mut` | `Mut` | marked a method that changes its value in older Gloss, where `&self` does today |
+| `mut` | `Mut` | none in today's Gloss: it marked a method that changes its value, which `&self` does today |
 | `var` | `Var` | a variable |
 | `const` | `Const` | a constant |
 | `interface` | `Interface` | an interface type |
@@ -66,7 +66,7 @@ Otherwise the whole word is looked up.
 
 The words are matched exactly, in lower case. `Match` is a `TypeIdent`, and `match_` and `match2` are each an `Ident`.
 
-Four of the words do nothing in today's Gloss but keep their kinds, so that the parser can say what replaced them. They are still reserved.
+Five of the words belong to no construct of today's Gloss: `mut`, `range`, `default`, `switch` and `case`. They keep their kinds, so that the parser can say what replaced them, and they are still reserved. For `mut` it does not say it yet: `mut fn f(self)` is accepted, and means `fn f(&self)`.
 
 ## Words that are keywords only somewhere
 
@@ -81,6 +81,11 @@ Some words mean something only in one place of the grammar, and are ordinary nam
 | `impl` | where a declaration starts | the parser, by the word's text |
 | `export` | before `fn`, at the start of a declaration | a [rewrite of the source](lexer-parser.md#what-comes-between) made before parsing |
 | `self` `Self` `typeof` `select` | in methods, in types, in calls | the parser and the checker, by the word's text |
+| `cast` `transmute` | before a `(`, a type, a `)` and an operand | the parser, by the word's text |
+| `auto_cast` | before an operand | the parser, by the word's text |
+| `todo` | alone, or before a string: code still to be written | the parser, by the word's text |
+| `chan` `send` `recv` `go` `goto` `fallthrough` `map` | in statements and types that only the packages below the library may use, or none | the parser, by the word's text |
+| `extend` `move` `spawn` | forms of older Gloss, or of other languages | the parser, by the word's text, so that it can say what to write |
 
 Here `val` is once the start of a declaration and once a name. Both are `Ident` in the lexer's list.
 
@@ -90,7 +95,18 @@ val val = 2;
 
 ## Names after a dot
 
-Reserved words may be used as names where they cannot be mistaken: for a field, for a method, for a parameter that has its type after it, and after a dot. `input.type` is a field. The lexer takes no part in this. It gives `type` the kind `Type` in every place, and the parser accepts a longer list of kinds where only a name can stand. The list is on the page on [what the parser is left with](lexer-parser.md#keywords-as-names).
+A reserved word may name what is written after a dot: a field, a method, or a function of a package. `input.type` is a field. It may not name a variable, a parameter, a constant or a type.
+
+The lexer takes no part in this. It gives `type` the kind `Type` in every place, and the parser accepts a longer list of kinds where only a name can stand. That list is on the page on [what the parser is left with](lexer-parser.md#keywords-as-names). The parser takes more than the language allows, a parameter named `type` for example, and the checker then reports it, with a message that can name the word.
+
+{{check diagnostics}}
+| Program | What the compiler says |
+|---|---|
+| `struct Input { type: string }` | accepted |
+| `struct S { n: int } impl S { fn match(self) int { self.n } }` | accepted |
+| `struct S { n: int } impl S { mut fn f(self) { self.n = 1; } }` | accepted |
+| `fn f(type: int) int { 1 }` | `type is a reserved word` |
+| `val break = 1;` | `break is a reserved word` |
 
 ```lex tape point=Type | A field named type. The word has its keyword's kind.
 input.type

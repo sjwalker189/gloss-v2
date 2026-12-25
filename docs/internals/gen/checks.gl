@@ -1,0 +1,330 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The checks that run what a table says: through the compiler's lexer,
+// its parser, its checker, or the whole compiler. verify.gl has those
+// that compare a table with the source. README.md lists them by name.
+
+import std.cmd.glossc.check;
+import std.cmd.glossc.cst;
+import std.cmd.glossc.importer;
+import std.fmt;
+import std.fs;
+import std.process;
+import std.regex;
+import std.sync;
+import std.text;
+
+// runTables runs the tables of samples.
+fn runTables(root: string, pages: List<Page>) Result<List<string>, string> {
+	var wrong: List<string> = [];
+	wrong.push(...checkParts(pages, "tag", "<a=")?);
+	wrong.push(...checkParts(pages, "content", "<a><")?);
+	wrong.push(...checkErrors(root, pages)?);
+	wrong.push(...checkPieces(pages)?);
+	wrong.push(...checkSplits(pages)?);
+	wrong.push(...checkVal(pages)?);
+	wrong.push(...checkDiagnostics(pages)?);
+	wrong.push(...checkFields(root, pages)?);
+	wrong.push(...checkEscapes(pages)?);
+	wrong.push(...checkFaults(pages)?);
+	return Ok(wrong);
+}
+
+// checkParts holds {{check tag}} and {{check content}}: what a turn of
+// the lexer gives for each byte that may come next. A row is the bytes,
+// or their class in words, and the kind; every one of the 256 bytes is
+// tried after the text before.
+fn checkParts(pages: List<Page>, name: string, before: string) Result<List<string>, string> {
+	var wrong: List<string> = [];
+	val rows = rowsOf(pages, name)?;
+	for i in 256 {
+		val b = string(Bytes([u8(i)]));
+		// Two bytes that belong together are a row before one of them is.
+		for next in ["", ">"] {
+			val src = b + next;
+			val row = rows.find(r => codeOf(r[0]).contains(src)).orElse(() => rows.find(r => codeOf(r[0]).contains(b))).orElse(() => rows.find(r => {
+				return r[0] == "white space" && isSpace(u8(i)) || r[0].contains("ASCII letter") && isLetterOf(u8(i)) || r[0] == "anything else";
+			}));
+			val want = row.andThen(r => codeOf(r[1]).first()).unwrap("");
+			// (A quote needs its other half to be a string.)
+			val got = realTokens(before + src + "\"").find(t => t.start >= len(before) || name == "content" && t.start == len(before) - 1).map(t => t.kind).unwrap("");
+			if got != want {
+				wrong.push(`the table ${name}: ${text.quote(src)} gives ${got}, not ${want}`);
+			}
+		}
+	}
+	return Ok(wrong);
+}
+
+// checkErrors holds {{check errors}}: for each place that gives an Error
+// token, the function of the lexer, a sample, and the token's text. The
+// functions are all those that push one.
+fn checkErrors(root: string, pages: List<Page>) Result<List<string>, string> {
+	var wrong: List<string> = [];
+	var listed: List<string> = [];
+	for r in rowsOf(pages, "errors")? {
+		val name = one(r[2])?;
+		if !listed.contains(name) {
+			listed.push(name);
+		}
+		val src = inputOf(r[3]);
+		val got = realTokens(src).find(t => t.kind == "Error").map(t => src[t.start:t.end]);
+		val want = if r[4] == "no bytes" { "" } else { one(r[4])? };
+		if got != Some(want) {
+			wrong.push(`the table of errors: ${text.quote(src)} gives the Error ${got}, not ${text.quote(want)}`);
+		}
+	}
+	var give: List<string> = [];
+	var at = "";
+	val start = regex.must(`^\t?(?:pub )?fn (\w+)\(`);
+	val push = regex.must(`(?:push|consume|consumeN|consumeOr)\([^)]*\bError\b`);
+	val source = fs.readText(fs.join(root, lexerFile)).mapErr(e => e.error())?;
+	for l in source.lines() {
+		if val Some(m) = start.find(l) {
+			at = m.groupAt(1).unwrap("");
+		}
+		if push.matches(l) && !give.contains(at) {
+			give.push(at);
+		}
+	}
+	wrong.push(...differ("the functions that give an Error", listed, give));
+	return Ok(wrong);
+}
+
+// checkPieces holds {{check pieces}}: a kind, and what its tokens start
+// and end with.
+fn checkPieces(pages: List<Page>) Result<List<string>, string> {
+	var wrong: List<string> = [];
+	for r in rowsOf(pages, "pieces")? {
+		val kind = one(r[0])?;
+		var seen = false;
+		for src in ["`a`", "`a${b}c${d}e`", "`${b}${d}`"] {
+			for t in realTokens(src) {
+				if t.kind == kind {
+					seen = true;
+					val s = src[t.start:t.end];
+					if !s.startsWith(codeOf(r[1]).first().unwrap("?")) || !s.endsWith(codeOf(r[2]).first().unwrap("?")) {
+						wrong.push(`the pieces of a template: ${kind} is ${s} in ${src}`);
+					}
+				}
+			}
+		}
+		if !seen {
+			wrong.push(`the pieces of a template: no sample has a ${kind}`);
+		}
+	}
+	return Ok(wrong);
+}
+
+// leavesOf returns the tokens of a tree, in order.
+fn leavesOf(n: cst.Node) List<cst.SyntaxToken> {
+	var out: List<cst.SyntaxToken> = [];
+	for e in n.elements() {
+		match e {
+			ChildNode(c) => out.push(...leavesOf(c)),
+			ChildToken(t) => out.push(t),
+		}
+	}
+	return out;
+}
+
+// checkSplits holds {{check splits}}: the kind of a token before the
+// parser, those of the pieces it is in the end, and a statement.
+fn checkSplits(pages: List<Page>) Result<List<string>, string> {
+	var wrong: List<string> = [];
+	for r in rowsOf(pages, "splits")? {
+		val src = "fn f() { " + codeOf(r[2])[0] + " }";
+		val kind = codeOf(r[0]).last().unwrap("");
+		val want = text.join(codeOf(r[1]), " ");
+		val met = realTokens(src).find(t => t.kind == kind).okOr(`the table of splits: ${src} has no ${kind}`)?;
+		val tree = cst.parse(src);
+		val got = text.join(leavesOf(tree.root()).filter(t => int(t.start()) >= met.start && int(t.end()) <= met.end).map(t => fmt.sprint(t.kind()).trimPrefix("TokenKind.")), " ");
+		if got != want || len(tree.errors()) > 0 {
+			wrong.push(`the table of splits: the ${kind} of ${src} becomes ${got}, not ${want} (${len(tree.errors())} errors)`);
+		}
+	}
+	return Ok(wrong);
+}
+
+// checkVal holds {{check val}}: whether the parser makes the word val of
+// a statement a keyword.
+fn checkVal(pages: List<Page>) Result<List<string>, string> {
+	var wrong: List<string> = [];
+	for r in rowsOf(pages, "val")? {
+		// (On a line of its own, so that its ; ends one.)
+		val src = "fn f() {\n" + inputOf(r[2]) + "\n}\n";
+		val keyword = leavesOf(cst.parse(src).root()).find(t => t.text() == "val").map(t => t.kind() == Val).unwrap(false);
+		if keyword != r[1].startsWith("yes") {
+			wrong.push(`the table of val: in ${src} val is ${if keyword { "" } else { "not " }}the keyword`);
+		}
+	}
+	return Ok(wrong);
+}
+
+// diagnosticsOf returns what the parser and the checker say of a file, or
+// of a statement (which is put in a function).
+fn diagnosticsOf(sample: string) List<string> {
+	val file = ["fn ", "struct ", "#", "//"].any(w => sample.startsWith(w));
+	val src = if file { sample } else { "fn main() { " + sample + " }" };
+	val _, _, diags = check.checkPackage("sample", [check.parseFile("sample.gl", src)], importer.newImporter());
+	return diags.map(d => d.msg).collect();
+}
+
+// checkDiagnostics holds {{check diagnostics}}: a file or a statement,
+// and a part of what the compiler says of it, or "accepted".
+fn checkDiagnostics(pages: List<Page>) Result<List<string>, string> {
+	var wrong: List<string> = [];
+	for r in rowsOf(pages, "diagnostics")? {
+		val src = inputOf(r[0]);
+		val said = diagnosticsOf(src);
+		val ok = if r[1].startsWith("accepted") { len(said) == 0 } else { said.any(m => m.contains(codeOf(r[1]).first().unwrap("?"))) };
+		if !ok {
+			wrong.push(`the compiler says ${said} of ${src}, not ${r[1]}`);
+		}
+	}
+	return Ok(wrong);
+}
+
+// checkFields holds {{check fields FILE NAME}}: the fields of a struct,
+// and their types where a column has them.
+fn checkFields(root: string, pages: List<Page>) Result<List<string>, string> {
+	var wrong: List<string> = [];
+	for p in pages {
+		for b in p.blocks {
+			if val Table(t) = b {
+				if val Some(args) = t.check.cutPrefix("fields ") {
+					val file, name = args.cut(" ").okOr(`{{check ${t.check}}}: a file and a struct`)?;
+					var source: List<string> = [];
+					val typed = len(t.head) > 1 && t.head[1] == "Type";
+					for m in regex.must(`(?m)^\t(?:pub )?(\w+): (.*?),`).findAll(quoted(root, file, name)?) {
+						source.push(m.groupAt(1).unwrap("") + (if typed { " " + m.groupAt(2).unwrap("") } else { "" }));
+					}
+					var listed: List<string> = [];
+					for r in t.rows {
+						listed.push(one(r[0])? + (if typed { " " + one(r[1])? } else { "" }));
+					}
+					wrong.push(...differ("the fields of " + name, listed, source));
+				}
+			}
+		}
+	}
+	return Ok(wrong);
+}
+
+// ran runs a program and returns all it and the compiler print.
+fn ran(source: string) string {
+	return fs.withTempDir(dir => {
+		_ = fs.write(fs.join(dir, "main.gl"), source);
+		return process.command("gloss", "run", ".").dir(dir).mergeOutput().allowFailure().run().map(o => o.stdout).unwrap("");
+	}).unwrap("");
+}
+
+// checkEscapes holds {{check escapes}}: an escape's example, the literals
+// that may have it, and its code point.
+fn checkEscapes(pages: List<Page>) Result<List<string>, string> {
+	var wrong: List<string> = [];
+	var body = "";
+	var want: List<string> = [];
+	for r in rowsOf(pages, "escapes")? {
+		val example = one(r[3])?;
+		for quote in ["\"", "'"] {
+			val literal = quote + example + quote;
+			val allowed = r[1] == "both" || r[1] == (if quote == "\"" { "strings" } else { "characters" });
+			if (len(diagnosticsOf("_ = " + literal + ";")) == 0) != allowed {
+				wrong.push(`the escapes: the compiler does ${if allowed { "not " } else { "" }}take ${literal}`);
+			} else if allowed {
+				body += if quote == "'" { "\tfmt.println(" + literal + ");\n" } else { "\tfor r in " + literal + " { fmt.println(r); }\n" };
+				want.push(one(r[4])?);
+			}
+		}
+	}
+	if len(wrong) == 0 {
+		val got = ran("import std.fmt;\n\nfn main() {\n" + body + "}\n");
+		if got.trim() != text.join(want, "\n") {
+			wrong.push(`the escapes have the values ${got.trim().replace("\n", " ")}, not ${text.join(want, " ")}`);
+		}
+	}
+	return Ok(wrong);
+}
+
+// checkFaults holds {{check faults}}: literals that today's compiler
+// treats wrongly, and what it does: a value it prints, or an internal
+// error. When one is put right the check fails, and the page is changed.
+fn checkFaults(pages: List<Page>) Result<List<string>, string> {
+	val rows = rowsOf(pages, "faults")?;
+	val tasks = rows.map(r => sync.spawn(() => ran("import std.fmt;\n\nfn main() {\n\tfmt.println(" + codeOf(r[0])[0] + ");\n}\n"))).collect();
+	var wrong: List<string> = [];
+	for i, r in rows {
+		val got = tasks[i].wait().trim();
+		val as_ = if val Some(v) = codeOf(r[1]).first() { got == v } else { got.contains("internal compiler error") };
+		if !as_ {
+			wrong.push(`a page says of ${codeOf(r[0])[0]}: ${r[1]}. The compiler now says: ${got}`);
+		}
+	}
+	return Ok(wrong);
+}
+
+// A Quote is a piece of code on a page, and the file it is from.
+struct Quote {
+	page: string,
+	file: string,
+	name: string,
+	code: string,
+}
+
+// missingHelpers returns the functions of a quoted file that quoted code
+// calls, and that no page quotes or names: a reader cannot know what they
+// do.
+fn missingHelpers(root: string, quotes: List<Quote>, pages: List<Page>) List<string> {
+	var named: Map<string, bool> = {};
+	val word = regex.must(`^(?:\w+\.)?(\w+)(?:\(.*\))?$`);
+	val note = (s: string) => {
+		for c in codeOf(s) {
+			if val Some(m) = word.find(c) {
+				named[m.groupAt(1).unwrap("")] = true;
+			}
+		}
+	};
+	for p in pages {
+		for b in p.blocks {
+			match b {
+				Heading(_, s, _) => note(s),
+				Para(s) => note(s),
+				Items(_, items) => {
+					for s in items {
+						note(s);
+					}
+				},
+				Table(t) => {
+					for r in t.rows {
+						for s in r {
+							note(s);
+						}
+					}
+				},
+				_ => {},
+			}
+		}
+	}
+	for q in quotes {
+		named[q.name.cutLast(".").unwrap(("", q.name)).1] = true;
+	}
+	var wrong: List<string> = [];
+	val called = regex.must(`\b(\w+)\(`);
+	for q in quotes {
+		val src = fs.readText(fs.join(root, q.file)).unwrap("");
+		var seen: List<string> = [];
+		for m in called.findAll(q.code) {
+			val f = m.groupAt(1).unwrap("");
+			if !named[f] && !seen.contains(f) && (src.contains(`fn ${f}(`) || src.contains(`fn ${f}<`)) {
+				seen.push(f);
+				wrong.push(`pages/${q.page}.md: ${q.name} calls ${f}, which no page quotes or names`);
+			}
+		}
+	}
+	return wrong;
+}

@@ -22,9 +22,13 @@ The lexer has no variable that says which mode it is in. It works the mode out a
 Each entry has the depth of braces at the element's `<`, and whether its opening tag is still being read. The mode follows from the top entry:
 
 ```pseudo | The mode at the start of each turn of the loop.
-if the stack is empty, or braceDepth is not the top's depth:  code
-else if the top is in its opening tag:                        tag
-else:                                                         content
+if the stack is empty, or braceDepth
+        is not the depth of the top:
+    code
+else if the top is in its opening tag:
+    tag
+else:
+    content
 ```
 
 The depth is what makes `{` work without any special case. A `{` in the content is read by code's rule, which adds one to `braceDepth`. Now the depth is not the element's, so the mode is code. When the matching `}` brings the depth back, the mode is content again.
@@ -33,24 +37,9 @@ The depth is what makes `{` work without any special case. A `{` in the content 
 
 {{code compiler/lib/syntax/syntax.gl Lexer.inOpenTag}}
 
-## How the modes change
-
-```machine | The changes of mode. When an element ends, the lexer is back in the mode around the element: code, or the content of its parent.
-state code 80 230 "code"
-state tag 420 60 "tag"
-state content 760 230 "content"
-edge code tag "<name, or } back" bend -14 : on <name }
-edge code content "<>, or } back" bend -4 : on <> }
-edge tag content ">, or /> into the parent" bend -14 : on > />
-edge tag code "/>, or {" bend -6 : on /> {
-edge content code "</name>, </>, or {" bend -10 : on </name> </> {
-edge content tag "<name" bend -6 : on <name
-edge content content "<>, </name>, </>" bend -1 : on <> </name> </>
-```
-
 ## In the tag
 
-The opening tag begins with two tokens, made in one step: `ElementOpenStart` for the `<`, and `ElementIdent` for the name. The name is ASCII letters, digits and dots, so `ui.Button` is one name. Then the element goes on the stack.
+The opening tag begins with two tokens, made in one step: `ElementOpenStart` for the `<`, and `ElementIdent` for the name. The name goes on while the bytes are [tag name bytes](lexer-loop.md#classes-of-bytes): letters, digits and dots, so `ui.Button` is one name. Then the element goes on the stack.
 
 {{code compiler/lib/syntax/syntax.gl Lexer.readOpenTag}}
 
@@ -58,34 +47,42 @@ The opening tag begins with two tokens, made in one step: `ElementOpenStart` for
 
 Until the `>`, each turn reads one part.
 
-| First byte | What is read |
-|---|---|
-| white space | a `Whitespace` token |
-| `>` | `ElementOpenEnd`; the top entry leaves its opening tag, and its content begins |
-| `/` and then `>` | `ElementVoidEnd`; the element is over, and its entry is removed |
-| `=` | `Assign` |
-| `"` | a `String`, by the rule for [strings](lexer-strings.md) |
-| an ASCII letter | an `ElementAttr`: letters, digits and `-`, as in `data-id` |
-| `{` | `LBrace`, by code's rule: an attribute's value, or `{...props}` |
-| anything else | an `Error` of one character |
+{{check tag}}
+| Next | Token | What happens |
+|---|---|---|
+| white space | `Whitespace` | the whole run is one token |
+| `/>` | `ElementVoidEnd` | the element is over, and its entry is removed |
+| `>` | `ElementOpenEnd` | the top entry leaves its opening tag, and its content begins |
+| `=` | `Assign` | |
+| `"` | `String` | read by the rule for [strings](lexer-strings.md); an `Error` if it is not closed |
+| an ASCII letter | `ElementAttr` | an attribute's name: letters, digits and `-`, as in `data-id` |
+| `{` | `LBrace` | by code's rule, and code follows: an attribute's value, or `{...props}` |
+| anything else | `Error` | one character. For a byte that is not ASCII the token has [two to four bytes](lexer-errors.md#how-long-a-character-is) |
 
 {{code compiler/lib/syntax/syntax.gl Lexer.readTagPart}}
 
-Comments are not among the parts. In a tag `/* note */` gives errors, and so does an attribute's value without quotes that is not a word. Neither a tag's name nor an attribute's may have a `_`.
+{{code compiler/lib/syntax/syntax.gl Lexer.readAttributeName}}
+
+{{code compiler/lib/syntax/syntax.gl Lexer.popElement}}
+
+Comments are not among the parts: in a tag `/* note */` gives errors. So does an attribute's value that has no quotes and is not a word. Neither a tag's name nor an attribute's may have a `_`.
 
 ## In the content
 
 Everything up to the next `<` or `{` is one `ElementText`, white space and line breaks too. The mark `}` alone is text. So are quotes and `//`.
 
+{{code compiler/lib/syntax/syntax.gl Lexer.readElementText}}
+
 At a `<` the next byte decides.
 
-| After `<` | What is read | The stack |
-|---|---|---|
-| `/>` | `FragmentClose` | the top entry is removed |
-| `/` | a closing tag, below | removed, if the tag is complete |
-| `>` | `FragmentOpen` | an entry is added, already past its opening tag |
-| an ASCII letter | an opening tag | an entry is added |
-| anything else | an `Error` for the `<` alone | as it was |
+{{check content}}
+| After `<` | First token | What is read | The stack |
+|---|---|---|---|
+| `/>` | `FragmentClose` | three bytes | the top entry is removed |
+| `/` | `ElementCloseStart` | a closing tag, below | the top entry is removed, if the tag is complete |
+| `>` | `FragmentOpen` | two bytes | an entry is added, already past its opening tag |
+| an ASCII letter | `ElementOpenStart` | an opening tag, to the end of its name | an entry is added |
+| anything else | `Error` | the `<` alone | as it was |
 
 {{code compiler/lib/syntax/syntax.gl Lexer.readTagInContent}}
 
@@ -93,15 +90,36 @@ The previous-token rule plays no part here: in the content, a `<` is always a ta
 
 ## The closing tag
 
-`</name>` is read in one step. White space may stand around the name.
+`</name>` is read in one step. White space may stand before the name and after it. Any run of the six bytes of [white space](lexer-loop.md#classes-of-bytes), line breaks among them, is one `Whitespace` token; where there is none, nothing is pushed.
 
 {{code compiler/lib/syntax/syntax.gl Lexer.readCloseTag}}
+
+{{code compiler/lib/syntax/syntax.gl Lexer.readInlineWhitespace}}
 
 The name is not compared with the opening tag's. The parser does that, and can say which tag it expected. If the name or the `>` is missing, an `Error` token of no bytes marks the place, and the element stays open. What follows is then text of the element.
 
 ## Fragments
 
 `<>` and `</>` hold several elements together without one around them. A fragment has no tag to read, so its entry starts in the content. `</>` closes whatever element is on top, and `</name>` closes a fragment too. The parser reports the mismatch.
+
+{{code compiler/lib/syntax/syntax.gl Lexer.readFragmentOpen}}
+
+## How the modes change
+
+This is all of it in one figure. A `{` always leads to code, and the `}` that matches it leads back to the mode the `{` was met in.
+
+```machine | The changes of mode. When an element ends, the lexer is back in the mode around it: code for the outermost element, the content of its parent for a child.
+state code 110 250 "code"
+state tag 420 50 "tag"
+state content 710 250 "content"
+edge code tag "<name, or matching }" bend -16 : on <name }
+edge tag code "/> (outermost), or {" bend -6 at 45 side -1 : on /> {
+edge tag content ">, or /> (child)" bend -16 : on > />
+edge content tag "<name" bend -6 at 50 side -1 : on <name
+edge code content "<>, or matching }" bend -5 : on <> }
+edge content code "</name> or </> (outermost), or {" bend -14 side -1 : on </name> </> {
+edge content content "<>, or </name> or </> (child)" bend -1 : on <> </name> </>
+```
 
 ## The stack at work
 
@@ -122,16 +140,17 @@ The child `Li` is opened in code, at depth 1. Its entry has depth 1, and the par
 {{check cases}}
 | Input | Tokens | Note |
 |---|---|---|
-| `<a>it's // fine</a>` | `<` `a` `>` `ElementText` `</` `a` `>` | one text: no character literal, no comment |
-| `<a>x > y</a>` | `<` `a` `>` `x > y` `</` `a` `>` | `>` ends nothing in the content |
-| `<a>1 < 2</a>` | `<` `a` `>` `ElementText` `Error` `ElementText` `</` `a` `>` | the error is the `<` |
-| `<a b=c/>` | `<` `a` `ElementAttr` `Assign` `ElementAttr` `ElementVoidEnd` | the parser reports that a value is a string or `{` |
-| `<a b="x\"y"/>` | `<` `a` `ElementAttr` `Assign` `String` `ElementVoidEnd` | the backslash escapes the quote, unlike in HTML |
-| `<my_tag/>` | `<` `my` `Error` `ElementAttr` `/>` | the error is the `_` |
+| `<a>it's // fine</a>` | `ElementOpenStart` `ElementIdent` `ElementOpenEnd` `ElementText` `ElementCloseStart` `ElementIdent` `ElementCloseEnd` | one text: no character literal, no comment |
+| `<a>x > y</a>` | `ElementOpenStart` `ElementIdent` `ElementOpenEnd` `ElementText` `ElementCloseStart` `ElementIdent` `ElementCloseEnd` | `>` ends nothing in the content |
+| `<a>1 < 2</a>` | `ElementOpenStart` `ElementIdent` `ElementOpenEnd` `ElementText` `Error` `ElementText` `ElementCloseStart` `ElementIdent` `ElementCloseEnd` | the error is the second `<` |
+| `<a b=c/>` | `ElementOpenStart` `ElementIdent` `ElementAttr` `Assign` `ElementAttr` `ElementVoidEnd` | the parser reports that a value is a string or `{` |
+| `<a b="x\"y"/>` | `ElementOpenStart` `ElementIdent` `ElementAttr` `Assign` `String` `ElementVoidEnd` | the backslash escapes the quote, unlike in HTML |
+| `<my_tag/>` | `ElementOpenStart` `ElementIdent` `Error` `ElementAttr` `ElementVoidEnd` | the error is the `_` |
 | `<a` at the end of the file | `ElementOpenStart` `ElementIdent` `EOF` | the parser reports the missing `>` |
-| `<a>b; f(1);` | `<` `a` `>` `ElementText` | an element never closed: the code after it is its text |
-| `<a></b>` | `<` `a` `>` `</` `b` `ElementCloseEnd` | closed, to the lexer; the parser reports the name |
-| `<a></a x></a>` | `<` `a` `>` `</` `a` `Error` `x>` `</` `a` `>` | the error has no bytes; the last tag closes the element |
+| `<a>b; f(1);` | `ElementOpenStart` `ElementIdent` `ElementOpenEnd` `ElementText` | an element never closed: the code after it is its text |
+| `<a></b>` | `ElementOpenStart` `ElementIdent` `ElementOpenEnd` `ElementCloseStart` `ElementIdent` `ElementCloseEnd` | closed, to the lexer; the parser reports the name |
+| the bytes `<a></ a\n>` | `ElementOpenStart` `ElementIdent` `ElementOpenEnd` `ElementCloseStart` `Whitespace` `ElementIdent` `Whitespace` `ElementCloseEnd` | white space around the name, a line break too |
+| `<a></a x></a>` | `ElementOpenStart` `ElementIdent` `ElementOpenEnd` `ElementCloseStart` `ElementIdent` `Whitespace` `Error` `ElementText` `ElementCloseStart` `ElementIdent` `ElementCloseEnd` | the error has no bytes, and `x>` is text; the last tag closes the element |
 
 The names of characters like `&amp;` are not special anywhere. The text of an element is taken as it is written, and the lowering trims the white space of its lines.
 

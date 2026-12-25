@@ -21,6 +21,7 @@ Nothing is skipped before the first token. In particular a byte order mark, the 
 
 A token does not hold its text. It says where the text is: `len` bytes of the source from the offset `start`. Whoever wants the text cuts it from the source, which stays in memory anyway.
 
+{{check fields compiler/lib/syntax/token.gl Token}}
 | Field | Type | Meaning |
 |---|---|---|
 | `kind` | `TokenKind` | which sort of token: an enum whose variants have no fields |
@@ -71,7 +72,7 @@ The pages that follow take the lexer apart, one idea on each. Read in order they
 - [Operators](lexer-operators.md), [names](lexer-names.md), [numbers](lexer-numbers.md), [strings](lexer-strings.md) and [templates](lexer-templates.md) are the ordinary tokens.
 - [When < opens an element](lexer-elements.md) and [inside an element](lexer-modes.md) are the part of the language that looks like HTML.
 - [Comments and # forms](lexer-comments.md) and [errors](lexer-errors.md) complete the loop.
-- [After the loop](lexer-after.md) has two passes over the finished list.
+- [After the loop](lexer-after.md) has the pass that finishes the list, and the check for files of older Gloss.
 - [What the parser is left with](lexer-parser.md) and [cost and tests](lexer-cost.md) end the section.
 
 ## Why a list, and why all at once

@@ -3,14 +3,17 @@
 A site that explains the compiler and the runtime, from the bytes of a
 source file to the running program, in enough detail to write them
 again. The generated static site is in `site/` (open `site/index.html`;
-it needs no server). Planned pages are marked as such.
+it needs no server). Chapters that are only planned are marked as such.
 
+- `outline.md` is the plan of the whole site: every chapter, what it says,
+  its sources, how it is tested, and the order of writing. Read it before
+  writing a page.
 - `pages/index.txt` lists the parts, their pages in reading order, and
-  the pages that are planned.
+  the chapters that are planned, by their numbers in the outline.
 - `pages/<name>.md` is the text of a page, in the format below.
 - `running/main.gl` is the program that is followed through every stage.
 - `coverage.txt` lists every package of the toolchain and the runtime with
-  the page that teaches it, the part that will, or why none does.
+  the page that teaches it, the chapters that will, or why none does.
 - `measured.txt` holds what changes with every commit and machine: sizes
   and speeds, with their date. Pages name them.
 - `gen/` is the generator, written in Gloss. It imports the compiler's own
@@ -59,19 +62,20 @@ A directive is a line of its own:
 | `{{bytes CAPTION}}` | the 256 bytes, by the first-byte table |
 | `{{map}}` | the front page's list of parts, with the running line in each |
 | `{{coverage}}` | the packages taught by written pages |
-| `{{check NAME}}` | nothing: the table after it is held to the source, see below |
+| `{{check NAME}}` | nothing: the table after it is held to the source or run, see below |
 
 A fenced block has a kind, and most take a caption after a `|`:
 
 | Fence | What it shows |
 | --- | --- |
 | `gloss`, `gloss-part`, `text` | a listing; `scripts/check-docs.sh` checks the syntax of a plain `gloss` one |
-| `pseudo` | pseudocode; `-- ` starts a comment |
+| `pseudo` | pseudocode; `-- ` starts a comment. A line has at most 42 characters, which is what a phone shows |
 | `lex OPTIONS` | a sample as the compiler's lexer reads it |
-| `machine` | a state machine, drawn from its states and edges |
+| `machine` | a state machine, drawn from its states and edges, and the same as a table |
 
 The options of `lex` are what to show, in order: `tape`, `table` (offsets,
-lengths, kinds), `trace` (a row for each turn of the lexer's loop),
+lengths, kinds), `match` (how the longest operator is chosen), `trace`
+(a row for each turn of the lexer's loop, with the state after it),
 `stack=templates` and `stack=elements` (a tape with the stack above each
 token). `depth`, `templates`, `elements` and `mode` add columns to the
 trace, `point=X` points at tokens with the text or the kind `X`, and
@@ -79,31 +83,57 @@ trace, `point=X` points at tokens with the text or the kind `X`, and
 
 The lines of a `machine` are
 `state ID X Y "label" [gives KIND [unless BYTES]]` and
-`edge FROM TO "label" [bend N] : BYTES`, where bytes are written
-`0-9 _ 0x80-0xff`. In the figure of the lexer's modes an edge has
+`edge FROM TO "label" [bend N] [at N] [side -1] : BYTES`, where bytes are
+written `0-9 _ 0x80-0xff`. The label stands beside the line, `at` so many
+hundredths of the way, above it or, with `side -1`, below. In the figure of the lexer's modes an edge has
 `on EVENTS` in place of bytes.
 
 ## What is checked
 
 - Samples of tokens, tapes and traces are the output of the compiler's
   lexer. Nothing is typed by hand.
-- Quoted code is found by the name of its declaration, which must exist.
-- The generator has a second lexer (`gen/model.gl`) that works from the
-  pages' own tables and figures. It is compared with the compiler's on
-  every short string of operators and of digits, on every source file of
-  the tree, and on generated input. So a wrong table, or a new operator,
-  fails the check.
-- Tables after a `{{check NAME}}` are compared with the source: `kinds`,
-  `kinds-parser`, `kinds-unused`, `keywords`, `operators`, `first-byte`,
-  `operand`, `name-like`, `bare`. Tables of edge cases are run: `cases`
-  (an input and its tokens, as kinds or as text), `angle` (an input and
-  whether its first `<` is an operator or an element) and `semis`. `tests`
-  is a table of tests that must exist.
+- Quoted code is found by the name of its declaration, which must exist. A
+  function of the same file that it calls must be quoted too, or named on
+  some page.
+- The generator has a second lexer (`gen/model.gl`), whose tables are the
+  pages' own: the first bytes, the classes of bytes, the operators, the
+  keywords, the kinds that end an operand, and the two machines for
+  numbers. Its rules for strings, templates, elements and comments are
+  code. It is compared with the compiler's lexer on every short string of
+  operators, every byte after every state of the machines, every source
+  file of the tree, and generated input. So a wrong row in one of these
+  tables, or a new operator, fails the check.
+- The tables after a `{{check NAME}}`, listed below.
 - The running program is compiled for linux/arm64 and its forms at each
   stage are read from the compiler; it is also run.
-- `coverage.txt` has every package and no other.
+- `outline.md`: its chapters are those of `pages/index.txt`, or name the
+  pages they were written as; their sources are in the tree; none builds on
+  a later one.
+- `coverage.txt` has every package and no other, and names planned chapters.
 - The sizes in `measured.txt` are within a fifth of the tree's. Speeds are
   not checked.
 
-The prose itself is not checked by a program. Read it again when the code
-beside it changes.
+| Check | The table | Held to |
+| --- | --- | --- |
+| `kinds`, `kinds-parser`, `kinds-unused` | every token kind | the source; each sample is run |
+| `keywords`, `operand`, `name-like`, `bare` | words and lists of kinds | the source |
+| `operators`, `first-byte`, `classes` | operators, bytes | the comparison of the two lexers |
+| `fields FILE NAME` | a struct's fields, and their types in a column `Type` | the source |
+| `cases` | an input and its tokens, as kinds or as text | the lexer |
+| `angle` | an input and whether its first `<` is an operator or an element | the lexer |
+| `tag`, `content` | what each byte gives inside an element | the lexer, for all 256 bytes |
+| `errors` | each `Error` token: the function, a sample, the token's text | the lexer; the functions are all that give one |
+| `pieces` | how the tokens of a template start and end | the lexer |
+| `semis` | a file, whether it is of today's Gloss, and its first bare line | `usesSemicolons` and `firstBareLine` |
+| `splits`, `val` | what the parser makes of a token | the parser |
+| `diagnostics` | a file or statement, and a part of what the compiler says of it, or "accepted" | the checker |
+| `escapes` | each escape, where it is allowed, and its value | the checker, and a program that is run |
+| `faults` | a literal and what today's compiler wrongly does with it | the compiler; when it is put right, the check asks for the page to be changed |
+| `tests` | tests that a page names | the source |
+
+Everything else is not checked by a program: the prose, the speeds, and the
+tables without a `{{check}}`, such as the one of contextual words on the page
+on names and the one of files that end too early. Read them again when the
+code beside them changes. A new table that a reader would copy should have a
+check: `gen/checks.gl` has those that run something, `gen/verify.gl` those
+that read the source.

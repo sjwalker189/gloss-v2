@@ -29,8 +29,8 @@ A `/` that starts neither is an operator. A comment can start only in code. In s
 The byte `#` begins a few forms that are addressed to the tools and not to the program.
 
 ```pseudo | The rule at a '#'.
-if the source goes on with '#embed(' here:
-    push Ident, for the 6 bytes '#embed'
+if the source goes on with '#embed(':
+    push Ident, for the bytes '#embed'
 else if a letter follows:
     read a line comment, from the '#'
 else:
@@ -39,7 +39,11 @@ else:
 
 {{code compiler/lib/syntax/syntax.gl Lexer.tokenize :: '#' => { :: self.consume(Error) +3}}
 
+A letter is an [ASCII letter](lexer-loop.md#classes-of-bytes), as everywhere. `#_` and `#é` are each an `Error` and a name.
+
 `#build linux` at the top of a file says for which systems the file is compiled. The build command reads this line itself, before the compiler sees the file, to choose the files of a package. For the compiler there is nothing left to do, so the lexer makes the line a `Comment`. Later the checker looks through the comments, and reports a `#` line with a word it does not know, and a `#build` that comes after code. Besides `build` it knows a few words that start with `cgo_`, which only the lowest packages use to speak to the linker.
+
+The two readers do not agree on where the line may start. To the lexer and the checker a `#` line may begin anywhere: `x = 1; #todo` ends in a comment too, and a `#build` may be indented. The build command takes `#build` only at the very start of a line, and stops at an indented one, so that it misses the imports after it as well. The compiler then reports that it cannot import them. A rebuild should let the checker refuse an indented `#build`.
 
 `#embed("file")` is different. It is an expression, whose value is the content of a file. So it has to be tokens that the parser can use. The lexer makes `#embed` a name, and the rest is an ordinary call: a parenthesis, a string, a parenthesis.
 
@@ -50,7 +54,19 @@ val s = #embed("a.txt");
 
 The seven bytes `#embed(` must stand together. With a space before the parenthesis the line is a comment to its end, and the checker reports `unknown #embed`.
 
-A `#` line does not have to start at the margin. `x = 1; #todo` ends in a comment too.
+## Comments that are errors
+
+Before Gloss had attributes, some line comments spoke to the compiler: those that begin `//go:` or `//gloss:`, such as `//go:nosplit`. To the lexer they are comments like any other. The checker finds them by their text, at the start of a line, and reports each with the form that replaced it.
+
+{{check diagnostics}}
+| Program | What the compiler says |
+|---|---|
+| the bytes `//go:nosplit\nfn f() {}` | `directive is written @nosplit` |
+| the bytes `//go:build linux\nfn f() {}` | `a build constraint is written #build linux` |
+| `// go:nosplit` | accepted: with a space it is only a comment |
+| `#frob x` | `unknown #frob` |
+
+Assembly files are not read by this lexer, and there `//go:build` is still the way to say for which systems a file is.
 
 ## Attributes are not comments
 
@@ -68,6 +84,8 @@ A line such as `@nosplit` before a function also speaks to the compiler. It is n
 | `a /b` | `a` `Div` `b` | |
 | `#` | `Error` | no letter follows |
 | `#1` | `Error` `Int` | |
+| `#_` | `Error` `Ident` | `_` is no letter |
+| `#é` | `Error` `Ident` | nor is a byte outside ASCII |
 | `#embed` | `Comment` | no parenthesis |
 
 ## Why comments are kept

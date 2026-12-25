@@ -13,23 +13,29 @@ So this one never fails. What it cannot read becomes a token of the kind `Error`
 
 ## Every error token
 
-This list is complete.
+This list is complete: the functions named are all those of the lexer that push an `Error`.
 
-| Where | What is wrong | What the token covers |
-|---|---|---|
-| code | a byte that starts no token: `$`, `\`, a control character, or a `#` without a letter after it | the byte |
-| code | `0x`, `0o` or `0b` without a digit | the two bytes |
-| code or tag | a `"` that is not closed | from the quote to the end of the file |
-| code | a template's text that is not closed | from the backquote, or from the `}` that ended the last insertion, to the end of the file |
-| code | a `'` that is not closed on its line | from the quote up to the line break, or to the end of the file |
-| code | a `/*` that is not closed | from there to the end of the file |
-| content | a `<` that starts no tag | the `<` |
-| content | `</` without a name after it, or a name without a `>` | nothing: the token has no bytes, and marks the place |
-| tag | a byte that starts no part of a tag | one character, by the rule below |
+{{check errors}}
+| Where | What is wrong | Read by | Sample | The token |
+|---|---|---|---|---|
+| code | a byte that starts no token: `$`, `\` or a control character | `tokenize` | `5 $ 6` | `$` |
+| code | a `#` without a letter after it | `tokenize` | `#1` | `#` |
+| code | `0x`, `0o` or `0b` without a digit | `readNumber` | `0xg` | `0x` |
+| code or tag | a `"` that is not closed: from the quote to the end of the file | `readString` | `f("a);` | `"a);` |
+| code | a template's text that is not closed: from the backquote to the end of the file | `readTemplatePart` | `` `a; b `` | `` `a; b `` |
+| code | the same after an insertion: from the `}` to the end of the file | `readTemplatePart` | `` `${a}b; c `` | `}b; c` |
+| code | a `'` that is not closed on its line: up to the line break, or to the end of the file | `readChar` | `'a` and a line break | `'a` |
+| code | a `/*` that is not closed: to the end of the file | `readBlockComment` | `a /* b` | `/* b` |
+| content | a `<` that starts no tag | `readTagInContent` | `<a>1 < 2</a>` | `<` |
+| content | `</` without a name after it | `readCloseTag` | `<a></1>` | no bytes |
+| content | a closing tag's name without a `>` | `readCloseTag` | `<a></a b>` | no bytes |
+| tag | a character that starts no part of a tag | `readTagPart` | `<a *>` | `*` |
+
+A token without bytes marks the place where something is missing.
 
 ## How long a character is
 
-Outside a tag, a stray byte is always ASCII, and the token has one byte. In a tag, a character outside ASCII is an error too, and the token should cover all of it. A function guesses the length from the first byte, as UTF-8 defines it.
+Every stray character is taken by `consume`, one character long. In code and in content it is always ASCII, and the token has one byte. In a tag, a character outside ASCII is an error too, and the token should cover all of it. `utf8_len` gives the length from the first byte, as UTF-8 defines it.
 
 {{code compiler/lib/syntax/syntax.gl utf8_len}}
 
@@ -68,4 +74,6 @@ A missing `"` can do worse if the file has another string further on. The two qu
 
 ## Why there are no messages
 
-A list of messages beside the list of tokens would let the lexer say "this string is not closed". It says only `Error`, and today's compiler reports `expected an expression` at the opening quote. The place is right and the words could be better. A rebuild that wants better ones can look at the first byte of the `Error` token, which tells all the cases in the table apart.
+A list of messages beside the list of tokens would let the lexer say "this string is not closed". It says only `Error`, and today's compiler reports `expected an expression` at the opening quote. The place is right and the words could be better.
+
+A rebuild that wants better ones can tell the cases apart without a list. In code the first byte of the `Error` token is enough: a quote of one of the three kinds, a `}`, a `/`, a `0`, a `#`, or a stray byte. Inside an element the same bytes mean something else. In a tag only `"` is an unclosed string, and a `'` or a `/` is a stray character; in the content the token is a `<` or has no bytes. So the mode has to be known too. It follows from the element tokens before the error, or the lexer can note it as it pushes one.

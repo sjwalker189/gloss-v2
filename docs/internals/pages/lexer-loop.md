@@ -11,6 +11,7 @@ The lexer stands at some offset in the source, with everything before it already
 
 {{code compiler/lib/syntax/syntax.gl Lexer}}
 
+{{check fields compiler/lib/syntax/syntax.gl Lexer}}
 | Field | At the start | What it holds |
 |---|---|---|
 | `src` | the file | the source; never changed |
@@ -21,25 +22,47 @@ The lexer stands at some offset in the source, with everything before it already
 | `elements` | empty | a stack of the open [elements](lexer-modes.md) |
 | `templates` | empty | a stack for the open `${` of [templates](lexer-templates.md) |
 
+An **operand** is a piece of code that stands for a value and that an operator can be applied to: in `a + f(2)` the operands of `+` are `a` and `f(2)`. The last token of an operand can be a name, a literal or a closing bracket, and never an operator or a word such as `return`. Two rules, the one for `<` and the one for `.`, ask whether the token before them can end one. That is what `prev` is for.
+
 `Whitespace` as the first value of `prev` is the value that an unset field has, since it is the first variant of the enum. Any kind that cannot end an operand would do, and before the first token none has been seen.
 
-A lexer for a language without templates and elements needs only the first three.
+A lexer for a language without templates and elements needs only the first four.
 
 ## The loop
 
 ```pseudo | The loop. Each turn takes at least one byte, so it ends.
 while pos < length of src:
     c <- src[pos]
-    if inside the content of an element and c is not '{':
-        read text, or the tag that '<' starts
-    else if inside an opening tag and c is not '{':
+    if c is not '{' and we are
+            in the content of an element:
+        read text, or a tag at a '<'
+    else if c is not '{' and we are
+            in an opening tag:
         read one part of the tag
     else:
-        read the token that c starts      -- the table below
+        -- by the table of first bytes
+        read the token that c starts
 push EOF at pos, with length 0
 ```
 
 The first two branches matter only inside [elements](lexer-modes.md). In ordinary code every turn takes the third.
+
+## Classes of bytes
+
+The rules on all pages speak of these classes. A byte is in a class by its value alone; nothing is decoded, and no setting of the machine's language matters.
+
+{{check classes}}
+| Class | Bytes | In the source |
+|---|---|---|
+| white space | `0x09`-`0x0d` `0x20` | `isWhitespace` |
+| digit | `0`-`9` | `isDigit` |
+| hexadecimal digit | `0`-`9` `a`-`f` `A`-`F` | `isHexDigit` |
+| letter | `a`-`z` `A`-`Z` | `isLetter`; `isLetterByte` is the same test; `isLowerCase` and `isUpperCase` are its halves |
+| name byte | `a`-`z` `A`-`Z` `0`-`9` `_` `0x80`-`0xff` | `isIdentChar` |
+| tag name byte | `a`-`z` `A`-`Z` `0`-`9` `.` | in `readElementIdent` |
+| attribute byte | `a`-`z` `A`-`Z` `0`-`9` `-` | in `readAttributeName` |
+
+A letter is always an ASCII letter. `_` is not one, and neither is any byte of `é`. Both are name bytes, and both may start a name, but the rules that ask for a letter, those for `<`, `#`, tags and the `i` after a number, do not take them.
 
 ## The first byte
 
@@ -70,7 +93,9 @@ In the source the first rows are tests in an `if` chain and the rest are the arm
 
 ## White space
 
-A run of white space is one token, however long, and may hold line breaks. The six bytes are the space, the tab (`0x09`), the line feed (`0x0a`), the vertical tab (`0x0b`), the form feed (`0x0c`) and the carriage return (`0x0d`). No other space counts: the no-break space of Unicode is two bytes from `0x80` up, and so becomes part of a name.
+A run of white space is one token, however long, and may hold line breaks. The six bytes of the class are the space, the tab (`0x09`), the line feed (`0x0a`), the vertical tab (`0x0b`), the form feed (`0x0c`) and the carriage return (`0x0d`). No other space counts: the no-break space of Unicode is two bytes from `0x80` up, and so becomes part of a name.
+
+The build command, which reads the imports of a file with a [scanner of its own](lexer-parser.md#what-comes-between), knows only four of the six there. A file with a vertical tab or a form feed among its imports does not build, although the lexer has no trouble with it.
 
 {{code compiler/lib/syntax/syntax.gl Lexer.readWhitespace}}
 
@@ -91,6 +116,8 @@ The rules look at most two bytes past the one they are at, with one exception, `
 {{code compiler/lib/syntax/syntax.gl Lexer.peek}}
 
 Past the end they give 0. A real zero byte in the source also gives 0, and no rule asks whether the next byte *is* 0, so the two are never confused.
+
+The small functions that take a token of a known length are on the page on [operators](lexer-operators.md#in-the-source): `consumeN` and `consumeOr`. `consume` takes one character, and is on the page on [errors](lexer-errors.md#how-long-a-character-is), where its length matters.
 
 ## A trace
 

@@ -13,8 +13,8 @@ The rule is old and simple: take the longest operator that the coming bytes spel
 
 ```pseudo | Reading an operator, given the table below.
 for n in 3, 2, 1:
-    if the next n bytes are an operator in the table:
-        push its kind with length n
+    if the next n bytes are in the table:
+        push their kind with length n
         pos <- pos + n
         stop
 ```
@@ -97,10 +97,10 @@ The operators with only one longer form share a function.
 
 A table in memory and code that tests bytes give the same tokens. The code touches no memory but the source.
 
-## A trace
+## Choosing, step by step
 
-```lex tape table | A shift, an and-not and a pipeline. The two `>` are one token.
-x >> 2 &^ y |> f
+```lex tape match | For each operator, the longest candidate is tried first, and the first that is in the table is taken. The last row is a surprise: the two bytes `<-` are an operator, so `<` and `-1` are never considered.
+x >> 2 &^ y |> f + a<-1
 ```
 
 ## Edge cases
@@ -121,7 +121,7 @@ The longest match never goes back. If the bytes after it make no sense, the pars
 | `r?.f` | `r` `?.` `f` | not "`r?`, then its field `f`": write `(r?).f` |
 | `List<List<int>>` | `List` `<` `List` `<` `int` `>>` | the [parser splits it](lexer-parser.md#splitting-a-closing-angle) |
 
-`a<-1` compares nothing: `<-` is the channel operator, which only a few packages of the runtime may use, and in any other place the parser reports an error.
+`a<-1` compares nothing: `<-` is the channel operator, which only a few packages of the runtime may use, and in any other place the compiler reports an error.
 
 ## Why the longest
 

@@ -127,8 +127,8 @@ Each reserved word has a kind of its own, named as the word with a capital. What
 | `Bang` | `!` | logic |
 | `BitwiseOr` | `\|` | bits, and alternatives |
 | `BitwiseAnd` | `&` | bits, and taking an address |
-| `Caret` | `^` | bits: exclusive or |
-| `BitwiseNot` | `~` | a type set in a constraint |
+| `Caret` | `^` | bits: exclusive or; before an operand, its complement |
+| `BitwiseNot` | `~` | bits: the complement; in a constraint, a type set |
 | `BitshiftL` | `<<` | bits |
 | `BitshiftR` | `>>` | bits |
 | `AndNot` | `&^` | bits: and with the other's complement |
@@ -168,7 +168,7 @@ Gloss has a notation for trees of user interface elements that looks like HTML: 
 
 ## Kinds the lexer never gives
 
-Four kinds are given to tokens by the parser, which knows from the grammar what the lexer cannot. It changes the token in the list. What each change is about is on the page on [what the parser is left with](lexer-parser.md).
+Four kinds are given to tokens by the parser, which knows from the grammar what the lexer cannot. It changes the token in the list. (It also gives `Ident` to a keyword and `For` to the word `loop` in places, but the lexer gives those kinds too.) What each change is about is on the page on [what the parser is left with](lexer-parser.md).
 
 {{check kinds-parser}}
 | Kind | Given to |

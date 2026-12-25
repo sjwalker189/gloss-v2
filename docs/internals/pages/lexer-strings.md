@@ -3,23 +3,30 @@ tab: Lexing strings
 need: Required.
 search: How the Gloss lexer finds the end of a string and of a character literal. It covers escapes, line breaks inside strings, and what is left to the checker, such as whether an escape exists.
 
-{{tape fmt.println(`total ${total}`); | | A string with something inserted is several tokens, which the next page is about. This page has the ones that are a single token.}}
+```lex tape point=String | One token. The second quote has a backslash before it, so it belongs to the text. The third ends the string.
+val s = "a\"b";
+```
 
 Inside quotes the usual rules stop. Spaces count, `//` is not a comment, and a brace is only a brace. The lexer's one task is to find the quote that ends the string, and not to be fooled by a quote that belongs to the text.
+
+This page has the strings that are a single token. One between backquotes with something inserted is several, and has [the next page](lexer-templates.md).
 
 ## Strings
 
 A string between double quotes ends at the next `"` that is not escaped. A backslash escapes whatever byte comes after it, so the rule is to step over both.
 
 ```pseudo | Finding the end of a string.
-pos <- pos + 1                      -- the opening quote
+pos <- pos + 1      -- the opening quote
 while pos < length of src:
     if src[pos] = '"':
-        push String, the closing quote included
-        stop
-    if src[pos] = '\\': pos <- pos + 2
-    else:               pos <- pos + 1
-push Error, from the opening quote to the end of the file
+        -- with both its quotes
+        push String and stop
+    if src[pos] = '\\':
+        pos <- pos + 2
+    else:
+        pos <- pos + 1
+push Error, from the opening quote
+    to the end of the file
 ```
 
 A line break may stand in a string and is part of it. So a string whose closing quote was forgotten runs on to the next `"` in the file, however far away.
@@ -46,18 +53,47 @@ The lexer does not count what is between the quotes. `''` and `'abc'` are both a
 
 ## What is left to the checker
 
-A token of the kind `String` or `Char` only has its end right. The checker takes its text apart later, and there finds an escape that does not exist. This is all that a string between double quotes, or a character, may have after a backslash:
+A token of the kind `String` or `Char` only has its end right. The checker takes its text apart later, and there finds an escape that does not exist. This is all that may stand after a backslash, in a string between double quotes or in a character:
 
-| Escape | Meaning |
+{{check escapes}}
+| Escape | Allowed in | Meaning | Example | Its value |
+|---|---|---|---|---|
+| `\n` | both | line feed | `\n` | `10` |
+| `\r` | both | carriage return | `\r` | `13` |
+| `\t` | both | tab | `\t` | `9` |
+| `\\` | both | the backslash | `\\` | `92` |
+| `\"` | strings | the double quote | `\"` | `34` |
+| `\'` | characters | the single quote | `\'` | `39` |
+| `\a` | both | bell | `\a` | `7` |
+| `\b` | both | backspace | `\b` | `8` |
+| `\f` | both | form feed | `\f` | `12` |
+| `\v` | both | vertical tab | `\v` | `11` |
+| `\xhh` | both | the byte with this value, two hexadecimal digits | `\x7E` | `126` |
+| `\ooo` | both | the byte with this value, three octal digits, at most `\377` | `\101` | `65` |
+| `\uhhhh` | both | the code point with this value, four hexadecimal digits | `\u00e9` | `233` |
+| `\Uhhhhhhhh` | both | the same with eight digits, at most `\U0010ffff` | `\U0001f600` | `128512` |
+
+A quote is escaped only where it would end the literal. In the other kind of literal it needs no backslash, and may not have one. In a string `\x` and `\ooo` put in one byte, whatever it is, and `\u` and `\U` the bytes of the character in UTF-8. The values from `d800` to `dfff`, which UTF-16 uses for halves of characters, are no code points, and are refused.
+
+{{check diagnostics}}
+| Statement | What the compiler says |
 |---|---|
-| `\n` `\r` `\t` | line feed, carriage return, tab |
-| `\\` `\"` `\'` | the character itself |
-| `\a` `\b` `\f` `\v` | bell, backspace, form feed, vertical tab |
-| `\xhh` | the byte with this value, two hexadecimal digits |
-| `\ooo` | the byte with this value, three octal digits |
-| `\uhhhh` `\Uhhhhhhhh` | the code point with this value, in UTF-8 |
+| `_ = "\'";` | `has an escape that is not one` |
+| `_ = '\"';` | `is not one character` |
+| `_ = "\400";` | `has an escape that is not one` |
+| `_ = "\ud800";` | `has an escape that is not one` |
+| `_ = "\U00110000";` | `has an escape that is not one` |
+| `_ = "\q";` | `has an escape that is not one` |
+| `_ = '';` | `is not one character` |
 
-The checker should also refuse a character with more than one code point between its quotes. It refuses `''`. At commit `{{m commit}}` it accepts `'ab'` and gives it the value of `a`.
+The message lists both escaped quotes for both kinds of literal, which is one too many for each.
+
+The checker should also refuse a character with more than one code point between its quotes. Today's does not:
+
+{{check faults}}
+| Literal | What the compiler does today |
+|---|---|
+| `'ab'` | gives it the value `97`, that of the first letter |
 
 ## A trace
 

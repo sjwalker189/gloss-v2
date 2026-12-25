@@ -13,17 +13,19 @@ So the lexer cannot leave this choice to the parser. It must know at the `<`, an
 
 ## The idea
 
-A comparison needs an operand on its left. An element is an operand itself, so it stands where one *begins*. After `a` or `f()` an operand has just ended, and only an operator can follow. After `return`, `=` or `(` nothing has ended, and an operand must follow.
+A comparison needs an [operand](lexer-loop.md#the-state) on its left. An element is an operand itself, so it stands where one *begins*. After `a` or `f()` an operand has just ended, and only an operator can follow. After `return`, `=` or `(` nothing has ended, and an operand must follow.
 
 **The previous-token rule:** if the last token that is not trivia can end an operand, `<` is an operator. If not, and the byte after `<` is an ASCII letter or `>`, it opens an element.
 
 ```pseudo | The whole decision at a `<` in code.
-if prev cannot end an operand and the next byte is a letter:
+if prev can end an operand:
+    read an operator
+else if the next byte is a letter:
     read an opening tag
-else if prev cannot end an operand and the next byte is '>':
+else if the next byte is '>':
     read the opening of a fragment
 else:
-    read an operator: '<<=' '<<' '<=' '<-' or '<'
+    read an operator
 ```
 
 {{code compiler/lib/syntax/syntax.gl Lexer.tokenize :: '<' => { :: self.consume(Lt) +3}}
@@ -56,7 +58,7 @@ The last row is without effect, and a rebuild can leave it out.
 
 ## Where the rule goes wrong
 
-The rule looks at one token, and one token does not always say enough. These are the cases where it gives an element and the programmer meant a comparison.
+The rule looks at one token, and one token does not always say enough. In three cases it gives an element where the programmer meant a comparison, and a space puts it right.
 
 {{check angle}}
 | Input | Read as | What to write |
@@ -65,13 +67,15 @@ The rule looks at one token, and one token does not always say enough. These are
 | `{a: 1} <b` | an element: a `}` usually ends a block, after which a statement begins | put a space after `<` |
 | `r? <n` | an element: `?` is not in the list | `r? < n` |
 
-One of them has no such way out. A function or method with type parameters is declared as `fn name<T>`, with the letter straight after the `<`. If its name is a reserved word that is not in the list, `fn range<T any>(...)`, the `<T` opens an element, everything after it is read as a tag, and the parser reports errors far from the cause. Such names work only for functions without type parameters, unless they are one of the five in the list.
+A fourth case has no way round it. A function or method with type parameters is declared as `fn name<T>`, with the letter straight after the `<`. If its name is a reserved word that is not in the list, as in `fn range<T any>(...)`, the `<T` opens an element, everything after it is read as a tag, and the parser reports errors far from the cause. Of the reserved words only the five in the list can name such a function.
+
+The [rule for the dot](lexer-numbers.md#a-number-that-starts-with-a-dot) uses the same list, and has the same trouble after a field with such a name.
 
 In the other direction the rule fails only after a word that is a keyword to the parser and a name to the lexer. In `for x in <A/>` the token before the `<` is the `Ident` `in`, so the `<` is an operator. An element is no sequence to loop over, so no correct program has this. After a real operand no element can stand.
 
 ## A trace
 
-The column shows the mode the lexer is in after each step. The next page is about the modes.
+The mode is one of code, tag and content. The next page is about them.
 
 ```lex trace mode | A comparison, then an element.
 ok = a <b || is(<Br/>)
@@ -96,4 +100,4 @@ ok = a <b || is(<Br/>)
 
 The language could have marked elements with a character of their own. It chose the look of HTML, and pays with this rule.
 
-The parser could decide, if it asked the lexer for each token and told it which mode it is in. JavaScript's `/` is read this way in many compilers, since it may divide or start a regular expression, and so is JSX, the notation that these elements resemble. In Gloss the list of tokens is finished before the parser starts, which every tool relies on. The previous-token rule is the price, and with a space after each comparison, as the formatter writes it, no one meets its faults.
+The parser could decide, if it asked the lexer for each token and told it which mode it is in. JavaScript's `/` is read this way in many compilers, since it may divide or start a regular expression, and so is JSX, the notation that these elements resemble. In Gloss the list of tokens is finished before the parser starts, which every tool relies on. The previous-token rule is the price. With a space after each comparison, as the formatter writes it, one fault is left: a generic function cannot be named with a reserved word outside the list.
