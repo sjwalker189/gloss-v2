@@ -31,7 +31,7 @@ The site's check holds this file to the tree and to the site. Every source a cha
 ## What most threatens the aim
 
 1. **Settled: the 8,395 rewrite rules say what the code does.** The rules are comments beside code that is edited by hand. `rules/` has them in short form, with a rule compiler in Gloss that makes the same code from them, token for token, and a compiler built from that code is the same, byte for byte (26 December 2026). `gloss run ./rules/check` keeps it so.
-2. **What an operation computes, and its result type, are not in the compiler's source any more.** The result types are in `rules/ops/*.ops`, taken from the repository's history, for all 6,457 operations. What an operation computes is only in that history (the parent of 5ca6703f12), and the reference pages must take it from there.
+2. **What an operation computes, and its result type, are not in the compiler's source any more.** The result types are in `rules/ops/*.ops`, taken from the repository's history, for all 6,457 operations. What an operation computes was only in that history (the parent of 5ca6703f12). R.12 to R.14 now have it, as formulas that the site's check runs against the compiler.
 3. **Two grammars are missing:** function bodies in the unit, and Gloss's syntax as the compiler parses it (the editor's tree-sitter grammar is a separate, second description). Both must be written, and checked by a decoder and a sentence generator made from the pages.
 4. **No one has built Gloss from nothing.** The first binary came from a Go fork. The smallest runtime (7.10) and the first compiler (Z.1) are new work, and the site has the code of both. The step after them, from a compiler for a small subset to one that can compile the toolchain, is long, and only a reader who takes it can show that nothing is missing.
 5. **The tests of instruction encoding are thin.** That the toolchain rebuilds itself says nothing about instructions it never uses. Every table row needs one assembled example and an independent disassembler.
@@ -649,11 +649,11 @@ Postorder, dominators, ancestor tests in constant time, lowest common ancestor, 
 *Sources:* `compiler/lib/backend/ssa/{dom,sparsetree,lca,likelyadjust,sparseset,sparsemap,uses}.gl`
 
 **4.5 The operation table** (required, L, 1 page)  
-Every field of an operation's entry and what later passes rely on it for; register constraints (143 different shapes, so they get names); auxiliary values; both machines' registers. How to read R.12 to R.14.  
-*Watch:* The compiler's table has no result type and no description of what an operation computes. Both are needed. The result types are in `rules/ops/*.ops`; the descriptions are only in the repository's history.  
+Every field of an operation's entry and what later passes rely on it for; register constraints (143 different ones, made of about ten sets for each machine); auxiliary values; both machines' registers. How to read R.12 to R.14.  
+*Watch:* The compiler's table has no result type and no description of what an operation computes. Both are needed. The result types are in `rules/ops/*.ops`; what each computes is in R.12 to R.14.  
 *Test:* The compact table expanded equals opcodeTable field by field.  
 *After:* 4.2  
-*Sources:* `compiler/lib/backend/ssa/{op,opGen,config}.gl`, `docs/internals/rules/ops/*.ops`, `git 5ca6703f12^ _gen/*Ops.go` for what an operation computes
+*Sources:* `compiler/lib/backend/ssa/{op,opGen,config}.gl`, `docs/internals/rules/ops/*.ops`
 
 **4.6 The rewrite language and its compiler** (required, L, 1 page)  
 The rule notation in full; matching, commutative operands, conditions, results, how alternatives expand; the driver that runs to a fixed point and notices a cycle. The rule compiler of `rules/compile`, given in full; the compiler itself does not use it.  
@@ -1523,7 +1523,7 @@ A chapter teaches the shape of a table and how to read it. R.1, R.19 and R.32 ar
 
 **Rewrite rules.** The notation is one rule on a line: `(Add64 (Const64 [c]) (Const64 [d])) => (Const64 [c+d])`, with a condition after `&&` where there is one. 4.6 defines it in full and gives the rule compiler. In the source every rule stands as three comments (`// match:`, `// cond:`, `// result:`); plain renames are one-line match arms. The shorter text, before alternatives such as (8|16|32) are written out, is in `rules/text`, and `rules/README.md` has the notation. The code in the short text is in Gloss's spelling, and in the comments it is in Go's (`i64(c)`, `int64(c)`). The page shows the short text; `rules/check` holds it to the comments and to the code.
 
-**Operations.** One line each: name, number of arguments, result type, register shape, instruction, auxiliary value, flags, what it computes. The 4,445 machine operations have only 143 register shapes, so shapes get names in a table of their own.
+**Operations.** One line each: name, what it computes, number of arguments, result type, registers, instruction, auxiliary value, flags, number. The registers are written with the names of about ten sets for each machine, `gpg gpg -> gp`, which are in a table of their own.
 
 **Vector operations.** 4,978 of the 6,457 operations, 2,757 of the 4,961 amd64 rules and 99 of the 1,417 arm64 rules serve an experiment that is off, and the library that would call them is not in the tree. They are in files of their own, `rules/ops/simd*.ops` and `rules/text/simd*.rules`, and go on separate pages, marked unused.
 
@@ -1544,9 +1544,9 @@ A chapter teaches the shape of a table and how to read it. R.1, R.19 and R.32 ar
 | R.9 | Tree operations | 150 | `backend/ir/node.gl, node_gen.gl` | operation, struct, fields, meaning | script |
 | R.10 | Runtime functions the compiler calls | 228, and 299 by number | `typecheck/builtin.gl, goobj/builtinlist.gl` | Gloss signature, construct, chapter; the number is part of the object format | script; construct by hand |
 | R.11 | Compiler flags and -d settings | all | `backend/base/{flag,debug}.gl` | name, meaning | script |
-| R.12 | General SSA operations | 455 in the old source, 2,012 in the table with vectors | `rules/ops/{generic,simdgeneric}.ops; history genericOps.go for what it computes` | one line: name, arguments, result type, aux, flags, what it computes | script; compared field by field with opcodeTable |
-| R.13 | arm64 operations | 660 | `rules/ops/{ARM64,simdARM64}.ops, ssa/opGen.gl for registers and instruction; history ARM64Ops.go for what it computes` | as R.12, with a named register shape and the instruction | script |
-| R.14 | amd64 operations | 3,785, most of them vectors | `rules/ops/{AMD64,simdAMD64}.ops, ssa/opGen.gl for registers and instruction; history AMD64Ops.go for what it computes` | as R.13 | script; vectors apart |
+| R.12 | General SSA operations | 455 in the old source, 2,012 in the table with vectors | `rules/ops/{generic,simdgeneric}.ops; history genericOps.go for what it computes` | one line: name, arguments, result type, aux, flags, what it computes | script, compared field by field with opcodeTable; what it computes by hand, and run |
+| R.13 | arm64 operations | 660 | `rules/ops/{ARM64,simdARM64}.ops, ssa/opGen.gl for registers and instruction; history ARM64Ops.go for what it computes` | as R.12, with the registers and the instruction | script; what it computes by hand, and run |
+| R.14 | amd64 operations | 3,785, most of them vectors | `rules/ops/{AMD64,simdAMD64}.ops, ssa/opGen.gl for registers and instruction; history AMD64Ops.go for what it computes` | as R.13 | script; what it computes by hand, and run; vectors apart |
 | R.15 | General rules | 1,656 (1,015 before alternatives expand) | `rules/text/generic.rules` | rule notation of 4.6, by root operation and topic; the 21 that never apply marked | script |
 | R.16 | Rules for aggregates and division | 47, 129, 32, 29 | `rules/text/{dec,dec64,divisible,divmod}.rules` | as R.15; dec64 and 8 of the 29 in divmod are for 32-bit machines, marked unused | script |
 | R.17 | arm64 rules | 1,417 and 508 renames, 82 late | `rules/text/{ARM64,ARM64latelower,simdARM64}.rules` | as R.15 | script |
