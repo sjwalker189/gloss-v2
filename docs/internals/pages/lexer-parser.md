@@ -74,12 +74,12 @@ This is more than the language allows. A reserved word cannot name a variable, a
 | `pub` or `mut` | yes; the checker then refuses the name | `val mut = 1;` |
 | a space and then `[`, `(` or `.`, on the same line | yes: a pattern follows, which takes a value apart | `val [a, b] = xs;` |
 | `(`, `[` or `.` with no space | no: a call, an index or a field | `val(1);` |
-| a literal, in the head of an `if` | yes: a pattern that is a value | `if val 0 = n {}` |
+| a literal, or a `-`, a number and a `=`, in the head of an `if` or a `for` | yes: a pattern that is a value | `if val 0 = n {}` |
 | anything else | no | `val = 1;` |
 
 {{code compiler/lib/cst/parser.gl Parser.atVal}}
 
-`nthIndex(n)` is the place in the list of the *n*th token from here that is not trivia, and `nth(n)` its kind. `nthIsWord(n, w)` asks whether it is an `Ident` with the text `w`, and `text(i)` is the text of the token at the place `i`. `hasNewline` looks for a line break in a text. `newlineBeforeNth(n)` asks whether a line break stands before the *n*th token, and in a file of `;`s the answer is always no, since line breaks mean nothing there. The row about literals is a function of its own, `valueAfterVal`, which is asked only in the head of a statement.
+`nthIndex(n)` is the place in the list of the *n*th token from here that is not trivia, and `nth(n)` its kind. `nthIsWord(n, w)` asks whether it is an `Ident` with the text `w`, and `text(i)` is the text of the token at the place `i`. `hasNewline` looks for a line break in a text. `newlineBeforeNth(n)` asks whether a line break stands before the *n*th token, and in a file of `;`s the answer is always no, since line breaks mean nothing there. The row about literals is a function of its own, `valueAfterVal`, which is asked only in such a head.
 
 ## The values of literals
 
@@ -102,7 +102,7 @@ Before anything is compiled, the build command reads each file too. It needs to 
 - the files that `#embed("...")` names, from anywhere in it;
 - whether the file has a `main` function, which makes a program of a package without a package clause.
 
-For the last two it runs the lexer over the file. The [embedded files](lexer-comments.md#embedded-files) are strings among the tokens, and `main` is a name between an `fn` and a `(` outside all braces. Both are skipped if a search of the text does not find `#embed(` or `main`.
+For the last two it runs the lexer over the file. The [embedded files](lexer-comments.md#embedded-files) are strings among the tokens, and `main` is a name between an `fn` and a `(` outside all braces. If a `}` is missing in the file, an `fn` at the start of a line inside them counts too. Both are skipped if a search of the text does not find `#embed(` or `main`.
 
 The beginning of the file is read by a small scanner of its own, which stops at the first declaration. It would be a waste to cut a whole file into tokens for a few lines at its top. A second reader can disagree with the first, so it shares what it can with the lexer: the byte order mark, `isWhitespace`, and [`form`](lexer-comments.md#lines-that-start-with-a-hash) for the lines that start with a `#`. Tests give both the same files. A rebuild can use the lexer here as well.
 

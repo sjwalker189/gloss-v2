@@ -78,7 +78,7 @@ The rule looks at two tokens, and they do not always say enough. In these cases 
 | `{a: 1} <b` | an element: a `}` usually ends a block, after which a statement begins | put a space after `<` |
 | `yield<int>(1)` | an element, if `yield` is a function of the package: a `yield` is usually followed by a value | `yield(1)`, or another name for the function |
 
-The second case comes up for a function with type parameters that is named with a word after which an expression may follow, such as `return`, `yield`, `match`, `break`, `defer` or `echo`. It can be declared, and called after a dot. In its own package it can be called without type arguments. For a call with them the parser and the checker report the element with a message that says so: "< after the reserved word yield starts an element". The text is made by `wordArgsError`, in the lexer's file.
+The second case comes up for a function with type parameters that is named with a word after which an expression may follow, such as `return`, `yield`, `match`, `break`, `defer` or `echo`. It can be declared, and called after a dot. In its own package it can be called without type arguments where a value is expected; at the start of a statement, `return(1)` is a `return`. For a call with them the parser and the checker report the element with a message that says so: "< after the reserved word yield starts an element". The text is made by `wordArgsError`, in the lexer's file.
 
 The [rule for the dot](lexer-numbers.md#dots-and-numbers) asks the same question of the tokens before.
 

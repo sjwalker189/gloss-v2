@@ -55,7 +55,7 @@ What the line's first word is, both ask of one function. It returns the name and
 
 The name goes on over [name bytes](lexer-loop.md#classes-of-bytes), so `#build!linux` is the form `build`, and `#builder` another one.
 
-To the lexer a `#` line may begin anywhere: `x = 1; #todo` ends in a comment too. The checker looks through the comments afterwards, and is stricter. It reports a word it does not know, a `#build` that comes after code, and a `#build` that does not start its line. Only white space may stand before it there, and a byte order mark at the start of the file. Besides `build` it knows a few words that start with `cgo_`, which only the lowest packages use to speak to the linker. The build command takes a `#build` in just the places that the checker allows. It reports one that has no expression, and a second one in a file.
+To the lexer a `#` line may begin anywhere: `x = 1; #todo` ends in a comment too. The checker looks through the comments afterwards, and is stricter. It reports a word it does not know, a `#build` that comes after code, and a `#build` that does not start its line. Only white space may stand before it there, and a byte order mark at the start of the file. Besides `build` it knows a few words that start with `cgo_`, which only the lowest packages use to speak to the linker. The build command takes a `#build` in the places that the checker allows, and also after a line with nothing but a `;`, which is code to the checker. It reports one that has no expression, and a second one in a file.
 
 {{check diagnostics}}
 | Program | What the compiler says |

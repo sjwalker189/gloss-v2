@@ -11,7 +11,7 @@ A piece is a **token**: a run of bytes that the grammar treats as one thing, wit
 
 ## The input
 
-The input is the whole file in memory, as one string of bytes, which should be UTF-8. All the punctuation and keywords of Gloss are ASCII, and in UTF-8 every byte of a character outside ASCII is `0x80` or more, so such a character can never be mistaken for one of them. The lexer therefore works on bytes, and decodes a character only where it meets a byte from `0x80` up in code or in a tag, to see [whether it is a letter](lexer-names.md#characters-outside-ascii). Inside strings, comments and the text of elements such bytes are passed over as they are, valid or not.
+The input is the whole file in memory, as one string of bytes, which should be UTF-8. All the punctuation and keywords of Gloss are ASCII, and in UTF-8 every byte of a character outside ASCII is `0x80` or more, so such a character can never be mistaken for one of them. The lexer therefore works on bytes, and decodes a character only where it meets a byte from `0x80` up in code or in a tag, to see [whether it is a letter](lexer-names.md#characters-outside-ascii), and between [single quotes](lexer-strings.md#characters), to see whether it is one. Inside strings, comments and the text of elements such bytes are passed over as they are, valid or not.
 
 Some editors put a byte order mark, the bytes `ef bb bf`, at the start of a file. It says only that the file is UTF-8. If the file starts with these three bytes they become a `Whitespace` token of their own, before anything else is read. Nothing else is skipped, and the mark is an error in any other place in code.
 

@@ -50,7 +50,7 @@ The decision is made at each token that follows a line break. It needs the token
 
 ## Going through the lines
 
-One function goes over the tokens, and calls a given function for each line's end with two things: the last token before it, and whether the break is bare. The end of a line is a `Whitespace` token with a line feed in it that comes after some token. It is judged when the next token that is no trivia is reached, `EOF` included. So these follow:
+One function goes over the tokens, and calls a given function for each line's end with two things: the last token before it, and whether the break is bare. The end of a line is a `Whitespace` token with a line feed in it that comes after some token that is not trivia. It is judged when the next token that is no trivia is reached, `EOF` included. So these follow:
 
 - Blank lines, and lines that hold only a comment, are not lines of their own.
 - A line break inside a block comment is not seen.
@@ -106,7 +106,7 @@ Four kinds depend on more:
 
 - `Fn` starts a type if a `(` follows it, `fn(int) int`, and a declaration if not.
 - `Struct` and `Interface` start a type if a `{` follows, and a declaration if not.
-- `If` starts a statement, unless it is the guard of a match's arm. It is one if a `=>` comes after it before any `{`, `}` or `;`. A `=>` in parentheses or square brackets does not count, while a brace or a `;` ends the search there too. Before a guard the break is not bare.
+- `If` starts a statement, unless it is the guard of a match's arm, which `isGuard`, below, finds out. It looks for a `=>` from the `if` on, and gives up at a `{`, a `}`, a `;` or the end of the file. A `=>` counts only where the depth of brackets is exactly 0. Parentheses and square brackets share that one number, so a `)` or a `]` without its opening takes it below 0, and a `=>` after it does not count. Before a guard the break is not bare.
 - `EOF` makes the break bare if the present statement starts with `package`, and not bare if it does not. A package clause is the one thing that needs its `;` at the end of a file too.
 
 After any other kind the break is not bare. Those are the operators, the brackets, the `;`, and the words that go on with what stands before, such as `else`. A `String` is among them, although it is an operand: a string under a field of a struct is the field's tags.
@@ -142,15 +142,19 @@ bare
 
 The two uses of `before` are attributes and type parameters. In `@open` and `@deprecated("x")`, before the name stands an `@`, and a declaration may follow on the next line. In `<T any` the name after a `<` is followed by a type.
 
-The `(` that belongs to a `)` is looked for from the `)` backwards, but not further than the start of the statement. If it is not found, there is no `p` and no `before`.
+The `(` that belongs to a `)` is looked for from the `)` backwards. Each `)` on the way adds one, the first included, and each `(` takes one away, until none is open. Other brackets are not looked at. The first token of the statement is the last one that is tried. If the `(` is not found, there is no `p` and no `before`.
 
 A break is **in a header** if the statement it is in is a declaration that has not come to its braces. The function looks at the statement's tokens from the first, up to the one before the break. It steps over `pub`, `mut`, `extern`, `opaque`, the name `export`, and attributes: `@`, a name, and if a `(` follows, everything up to the next `)`. If the first token after these is `fn`, `struct`, `enum`, `type`, `interface`, `foreign`, or the name `impl` or `extend`, the break is in a header. If it is anything else, or if none is left, it is not.
 
 {{code compiler/lib/syntax/semis.gl LineBreak.isBare}}
 
+{{code compiler/lib/syntax/semis.gl LineBreak.isGuard}}
+
+{{code compiler/lib/syntax/semis.gl LineBreak.opening}}
+
 {{code compiler/lib/syntax/semis.gl LineBreak.inHeader}}
 
-In these functions a token is given by its place in the list. `kind(i)` is its kind, or `EOF` for a place below 0, and `text(i)` its text. `after(i)` is the place of the next token that is not trivia, and never past the last one. The method `before(i)` is the place of the one before, or a number below 0. `opening()` finds the `(`, and `isGuard()` the arm's `=>`.
+In these functions a token is given by its place in the list. `kind(i)` is its kind, or `EOF` for a place below 0, and `text(i)` its text. `after(i)` is the place of the next token that is not trivia, and never past the last one. The method `before(i)` is the place of the one before, or a number below 0 if there is none; so it is for an `i` below 0 too, such as the -1 that `opening()` gives if it finds no `(`.
 
 ## Which kind of file it is
 
@@ -201,6 +205,10 @@ The message says what to do: "this file ends its statements with line breaks: Gl
 | the bytes `interface I {\na()\nint;\n}` | today's | none | the method's result |
 | the bytes `match x {\nA\nif b => 1,\n}` | today's | none | the `if` is a guard |
 | the bytes `match x {\nA\nif b { }\n}` | older | 11 | this `if` is a statement |
+| the bytes `x\nif b) => 1;` | older | 1 | after a `)` without its `(` the depth is -1, and the `=>` does not count |
+| the bytes `@a(b(c))\nfn f() {}` | today's | none | the `(` of the last `)` is the first one, with the attribute's name before it |
+| the bytes `@a([)\nfn f() {}` | today's | none | a square bracket is not looked at on the way back |
+| the bytes `@{(x)\nfn f() {}` | today's | none | the statement starts at the `(`, which is still looked at |
 | the bytes `return\nx\n` | today's | none | the value may be on the next line |
 | the bytes `` x = `a\nb`\n `` | today's | none | a line break in a string is in no `Whitespace` |
 | the bytes `}\nx = 1\ny = 2\n` | today's | none | the accident above: at depth -1 an operand after the break does not count |

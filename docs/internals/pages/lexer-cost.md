@@ -13,7 +13,7 @@ Each byte is looked at a small number of times: once to choose the rule, once or
 
 One rule looks further ahead: the dot in a hexadecimal number is followed over all digits after it. If no exponent comes, those bytes are read again as a name. That happens once for each of them, so the time still grows in step.
 
-The [pass for `opaque`](lexer-after.md#the-word-opaque) goes over the tokens once more, and so does the [search for bare line breaks](lexer-after.md#going-through-the-lines). They look at kinds, and at the text of a few tokens. At a line break the second looks back to the start of the statement, which is seldom far.
+The [pass for `opaque`](lexer-after.md#the-word-opaque) goes over the tokens once more, and so does the [search for bare line breaks](lexer-after.md#going-through-the-lines). They look at kinds, and at the text of a few tokens. At a line break the second looks back to the start of the statement, and before an `if` ahead to the next brace or `;`. Neither is far as a rule.
 
 ## The list is made at about the right size
 
@@ -58,7 +58,7 @@ The package `compiler/lib/syntax` has tests of its own, and more hold it by what
 |---|---|
 | `testKinds` in `compiler/lib/syntax` | a sample of every keyword and operator, and of each kind that comes only with others |
 | `testAfterName` in `compiler/lib/syntax` | what a number and a `<` are after a dot, `fn`, a `?` or a reserved word |
-| `testErrors` in `compiler/lib/syntax` | each message, and its place |
+| `testErrors` in `compiler/lib/syntax` | what is reported of some two dozen wrong inputs, and where |
 | `testValues` in `compiler/lib/syntax` | the values of strings and characters, and what has none |
 | `testUsesSemicolons` in `compiler/lib/syntax` | which files are today's, and where the first bare line of the others is |
 | `testBrokenLines` in `compiler/lib/syntax` | a file of the compiler with every space a line break is still today's, and without its semicolons it is not |
