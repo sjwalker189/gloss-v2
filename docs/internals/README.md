@@ -16,6 +16,8 @@ it needs no server). Chapters that are only planned are marked as such.
   the page that teaches it, the chapters that will, or why none does.
 - `measured.txt` holds what changes with every commit and machine: sizes
   and speeds, with their date. Pages name them.
+- `grammar/` has the grammar that the pages on the parser use, and a program
+  that holds it to the compiler's parser; it has a `README.md` of its own.
 - `gen/` is the generator, written in Gloss. It imports the compiler's own
   lexer, parser and checker.
 

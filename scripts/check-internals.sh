@@ -10,7 +10,9 @@
 # the code a page quotes is still there, the tables of token kinds,
 # keywords and operators are complete, the lexer the pages describe gives
 # the tokens the compiler's does, and every package of the toolchain and
-# the runtime is in docs/internals/coverage.txt. It writes nothing in the
+# the runtime is in docs/internals/coverage.txt. Then it holds the grammar
+# in docs/internals/grammar to the compiler's parser, with a small set of
+# texts (gloss run ./grammar; -full is the large one). It writes nothing in the
 # tree, and takes some seconds.
 #
 #	scripts/check-internals.sh
@@ -27,6 +29,12 @@ trap 'rm -f "$log"' EXIT
 if ! gloss run ./gen -check >"$log" 2>&1; then
 	cat "$log" >&2
 	echo "check-internals.sh: FAILED (cd docs/internals && gloss run ./gen -check)" >&2
+	exit 1
+fi
+echo "check-internals.sh: ok: $(tail -n 1 "$log")"
+if ! gloss run ./grammar >"$log" 2>&1; then
+	cat "$log" >&2
+	echo "check-internals.sh: FAILED (cd docs/internals && gloss run ./grammar)" >&2
 	exit 1
 fi
 echo "check-internals.sh: ok: $(tail -n 1 "$log")"

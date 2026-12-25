@@ -1,0 +1,635 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The grammar, read from gloss.ebnf. Nothing of Gloss is known here but the
+// notation: the rules, the sets and the examples all come from the file.
+
+import std.cmd.glossc.cst;
+import std.cmd.glossc.syntax;
+import std.fmt;
+import std.text;
+
+// Kinds is a set of token kinds, by their numbers in Names.
+struct Kinds {
+	lo: u64,
+	hi: u64,
+}
+
+impl Kinds {
+	fn of(k: int) Kinds {
+		if k < 64 { Kinds(lo: 1 << u64(k), hi: 0) } else { Kinds(lo: 0, hi: 1 << u64(k - 64)) }
+	}
+
+	fn has(self, k: int) bool {
+		if k < 64 { self.lo >> u64(k) & 1 == 1 } else { self.hi >> u64(k - 64) & 1 == 1 }
+	}
+
+	fn with(self, o: Kinds) Kinds { Kinds(lo: self.lo | o.lo, hi: self.hi | o.hi) }
+
+	fn without(self, o: Kinds) Kinds { Kinds(lo: self.lo &^ o.lo, hi: self.hi &^ o.hi) }
+
+	fn meets(self, o: Kinds) bool { self.lo & o.lo != 0 || self.hi & o.hi != 0 }
+
+	fn isEmpty(self) bool { self.lo == 0 && self.hi == 0 }
+}
+
+// Names numbers the kinds of tokens and of nodes by their names, as they are
+// met: neither the grammar nor the compiler lists them for us.
+struct Names {
+	tokens: List<string>, // FN, IDENT
+	nodes: List<string>, // FnDecl
+	tokenIds: Map<string, int>,
+	nodeIds: Map<string, int>,
+	ofToken: Map<syntax.TokenKind, int>,
+	ofNode: Map<cst.NodeKind, int>,
+	spelling: Map<int, string>, // of the kinds that gloss.ebnf writes as "fn"
+}
+
+impl Names {
+	fn new() Names {
+		Names(tokens: [], nodes: [], tokenIds: {}, nodeIds: {}, ofToken: {}, ofNode: {}, spelling: {})
+	}
+
+	fn token(&self, name: string) int {
+		if val Some(id) = self.tokenIds.get(name) {
+			return id;
+		}
+		self.tokens.push(name);
+		self.tokenIds[name] = len(self.tokens) - 1;
+		return len(self.tokens) - 1;
+	}
+
+	fn node(&self, name: string) int {
+		if val Some(id) = self.nodeIds.get(name) {
+			return id;
+		}
+		self.nodes.push(name);
+		self.nodeIds[name] = len(self.nodes) - 1;
+		return len(self.nodes) - 1;
+	}
+
+	fn tokenKind(&self, k: syntax.TokenKind) int {
+		if val Some(id) = self.ofToken.get(k) {
+			return id;
+		}
+		val id = self.token(fmt.sprint(k).trimPrefix("TokenKind.").toUpper());
+		self.ofToken[k] = id;
+		return id;
+	}
+
+	fn nodeKind(&self, k: cst.NodeKind) int {
+		if val Some(id) = self.ofNode.get(k) {
+			return id;
+		}
+		val id = self.node(fmt.sprint(k).trimPrefix("NodeKind."));
+		self.ofNode[k] = id;
+		return id;
+	}
+}
+
+// Op is what an Item of the grammar is.
+enum Op {
+	Token, // one of set, with the text word if that is not ""
+	Rule, // the rule n
+	Seq, // the kids in order
+	Alt, // the first of the kids that can start here
+	Maybe, // [ kid ]
+	Repeat, // { kid }
+	List, // kid ** ","
+	List1, // kid ++ ","
+	Wrap, // ^Kind: n is the node's kind
+	Look, // <L7 kid>: n is the number, and the kid what its brackets name
+	Peek, // &(kid)
+	On, // <arm>: n is the switch
+	With, // arm+(kid), arm-(kid): n is the switch, on its new state
+}
+
+// An Item is a part of a rule's right side. The items of all rules stand in
+// one list, and kids are places in it.
+struct Item {
+	op: Op,
+	line: int,
+	kids: List<int> = [],
+	n: int = 0,
+	set: Kinds = Kinds(0, 0),
+	word: string = "", // the text of the name, for 'val'
+	spelling: string = "", // as the file has it: "fn", IDENT, Word
+	kind: int = -1, // the kind that the token gets in the tree
+	split: bool = false, // ~">", where n is the kind of a > alone
+	negate: bool = false, // <!L7>, !(X), <!arm>
+	on: bool = false,
+	mark: string = "", // %base, of a Seq
+	// Worked out from the kids: the kinds it can start with, whether it can
+	// read nothing, and whether the kind alone says that it can start.
+	first: Kinds = Kinds(0, 0),
+	empty: bool = false,
+	plain: bool = false,
+	cost: int = 1 << 30, // of the cheapest way to write it, for the Maker
+}
+
+struct Rule {
+	name: string,
+	kind: int, // the node's, or -1
+	part: bool, // its text stands where its name does
+	body: int,
+	line: int,
+	section: string,
+	wrap: string,
+	examples: List<string>,
+	refused: List<string>, // what both parsers refuse
+	text: string,
+}
+
+// An OddProgram has a form that the grammar marks. The compiler refuses it
+// with a message that has says in it, or takes it if says is "".
+struct OddProgram {
+	src: string,
+	says: string,
+	line: int,
+}
+
+struct Grammar {
+	names: *Names,
+	items: List<Item>,
+	rules: List<Rule>,
+	ruleIds: Map<string, int>,
+	sets: Map<string, Kinds>,
+	switches: List<string>,
+	looks: List<int>, // the numbers of the look-ahead rules that are used
+	marks: List<string>, // for each item, the mark that it is under
+	odd: List<OddProgram>,
+	comma: int,
+	eof: int,
+	ident: int,
+}
+
+// A Meta is a token of the notation.
+struct Meta {
+	kind: string, // "name", "token", "word", or the character(s) themselves
+	text: string,
+	line: int,
+}
+
+// metaTokens cuts a rule's text.
+fn metaTokens(src: string, line: int) Result<List<Meta>, string> {
+	var out: List<Meta> = [];
+	var at = line;
+	var i = 0;
+	for i < len(src) {
+		val c = src[i];
+		if c == '\n' {
+			at++;
+		}
+		if c == ' ' || c == '\t' || c == '\n' {
+			i++;
+			continue;
+		}
+		if c == '"' || c == '\'' {
+			var j = i + 1;
+			for j < len(src) && src[j] != c {
+				j++;
+			}
+			if j >= len(src) {
+				return Err(`line ${at}: no closing ${string(rune(c))}`);
+			}
+			out.push(Meta(kind: if c == '"' { "token" } else { "word" }, text: src[i + 1:j], line: at));
+			i = j + 1;
+			continue;
+		}
+		if isWordByte(c) {
+			var j = i;
+			for j < len(src) && isWordByte(src[j]) {
+				j++;
+			}
+			out.push(Meta(kind: "name", text: src[i:j], line: at));
+			i = j;
+			continue;
+		}
+		val two = if i + 1 < len(src) { src[i:i + 2] } else { "" };
+		if two == "**" || two == "++" {
+			out.push(Meta(kind: two, text: two, line: at));
+			i += 2;
+			continue;
+		}
+		out.push(Meta(kind: src[i:i + 1], text: src[i:i + 1], line: at));
+		i++;
+	}
+	out.push(Meta(kind: "end", text: "", line: at));
+	return Ok(out);
+}
+
+fn isWordByte(c: byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_';
+}
+
+// readGrammar reads gloss.ebnf.
+fn readGrammar(src: string, names: *Names) Result<Grammar, string> {
+	var g = Grammar(names: names, items: [], rules: [], ruleIds: {}, sets: {}, switches: [], looks: [], marks: [], odd: [], comma: names.token("COMMA"), eof: names.token("EOF"), ident: names.token("IDENT"));
+	var section = "";
+	var wrap = "@";
+	var head = "";
+	var start = 0;
+	var body = text.Builder();
+	var examples: List<string> = [];
+	var refused: List<string> = [];
+	// (After the last line, to end the last rule.)
+	val lines = (src + "\n--").split("\n").collect();
+	var bodies: List<(string, int)> = [];
+	for i, line in lines {
+		if line.startsWith("\t") {
+			body.add(line + "\n");
+			continue;
+		}
+		if line.startsWith("  e.g. ") {
+			examples.push(line[7:]);
+			continue;
+		}
+		if line.startsWith("  not. ") {
+			refused.push(line[7:]);
+			continue;
+		}
+		if line.startsWith("  bad. ") || line.startsWith("  odd. ") {
+			val src, says = match line.lastIndexOf(" => ") {
+				Some(at) if line.startsWith("  bad. ") => (line[7:at], line[at + 4:]),
+				_ => (line[7:], ""),
+			};
+			if (says == "") != line.startsWith("  odd. ") {
+				return Err(`line ${i + 1}: a bad. has a message, and an odd. none`);
+			}
+			g.odd.push(OddProgram(src: src, says: says, line: i + 1));
+			continue;
+		}
+		if line.trim() != "" && head != "" {
+			val left, right = body.string().cut("=").okOr(`line ${start}: no = in ${head}`)?;
+			if val Some(name) = left.trim().cutPrefix("set ") {
+				g.sets[name] = g.readSet(right, start)?;
+			} else {
+				val name, kind = match left.cut(":") {
+					Some((n, k)) => (n.trim(), names.node(k.trim())),
+					None => (left.trim(), -1),
+				};
+				if g.ruleIds.get(name).isSome() {
+					return Err(`line ${start}: a second rule ${name}`);
+				}
+				g.ruleIds[name] = len(g.rules);
+				g.rules.push(Rule(name: name, kind: kind, part: name[0] >= 'a', body: -1, line: start, section: section, wrap: wrap, examples: examples, refused: refused, text: body.string().trimEnd()));
+				bodies.push((right, start));
+			}
+			head = "";
+			body = text.Builder();
+			examples = [];
+			refused = [];
+		}
+		if line.trim() == "" || line.startsWith("--") {
+			continue;
+		}
+		if val Some(s) = line.cutPrefix("== ") {
+			section = s;
+			wrap = "@";
+			continue;
+		}
+		if val Some(s) = line.cutPrefix("wrap ") {
+			wrap = s;
+			continue;
+		}
+		head = line;
+		start = i + 1;
+		body.add(line + "\n");
+	}
+	for i, b in bodies {
+		val src, line = b;
+		var p = MetaParser(g: &g, toks: metaTokens(src, line)?, pos: 0);
+		g.rules[i].body = p.alternatives()?;
+		p.expect("end")?;
+	}
+	g.workOut();
+	for _ in g.items {
+		g.marks.push("");
+	}
+	for r in g.rules {
+		g.mark(r.body, "");
+	}
+	return Ok(g);
+}
+
+impl Grammar {
+	fn add(&self, it: Item) int {
+		self.items.push(it);
+		return len(self.items) - 1;
+	}
+
+	// kindOf returns the kind of a token written "fn": what the lexer makes
+	// of the text alone.
+	fn kindOf(&self, s: string) int {
+		// (opaque alone is a name.)
+		val kind = if s == "opaque" { self.names.token("OPAQUE") } else { self.names.tokenKind(syntax.tokenize(s)[0].kind) };
+		self.names.spelling[kind] = s;
+		return kind;
+	}
+
+	// readSet reads the right side of a set: names of sets and kinds and
+	// tokens, and after a - those that are not in it.
+	fn readSet(&self, src: string, line: int) Result<Kinds, string> {
+		var out = Kinds(0, 0);
+		var minus = false;
+		for m in metaTokens(src, line)? {
+			if m.kind == "end" {
+				break;
+			}
+			if m.kind == "-" {
+				minus = true;
+				continue;
+			}
+			val one = match m.kind {
+				"token" => Kinds.of(self.kindOf(m.text)),
+				"name" => match self.sets.get(m.text) {
+					Some(s) => s,
+					None => if m.text.toUpper() == m.text {
+						Kinds.of(self.names.token(m.text))
+					} else {
+						return Err(`line ${m.line}: no set ${m.text} above`);
+					},
+				},
+				_ => return Err(`line ${m.line}: ${m.text} in a set`),
+			};
+			out = if minus { out.without(one) } else { out.with(one) };
+		}
+		return Ok(out);
+	}
+
+	fn switchOf(&self, name: string) int {
+		if val Some(i) = self.switches.indexOf(name) {
+			return i;
+		}
+		self.switches.push(name);
+		return len(self.switches) - 1;
+	}
+
+	// mark notes the marks. A choice that is offered only under a mark is
+	// under it, and so is what is written in it, but not the rules it names.
+	fn mark(&self, i: int, around: string) {
+		val it = self.items[i];
+		self.marks[i] = if it.mark != "" { it.mark } else { around };
+		for k in it.kids {
+			self.mark(k, self.marks[i]);
+		}
+	}
+
+	// workOut fills in what follows from the kids, until nothing changes.
+	fn workOut(&self) {
+		for i, _ in self.items {
+			self.items[i].plain = true;
+		}
+		var changed = true;
+		for changed {
+			changed = false;
+			for i, it in self.items {
+				var first = Kinds(0, 0);
+				var empty = false;
+				var plain = true;
+				var cost = 0;
+				match it.op {
+					Token => {
+						first = it.set;
+						plain = it.word == "";
+						cost = 4;
+					},
+					Rule => {
+						val b = self.items[self.rules[it.n].body];
+						first = b.first;
+						empty = b.empty;
+						plain = b.plain;
+						cost = b.cost;
+					},
+					Seq => {
+						empty = true;
+						for k in it.kids {
+							val kid = self.items[k];
+							if empty {
+								first = first.with(kid.first);
+								plain = plain && kid.plain;
+								empty = kid.empty;
+							}
+							cost += kid.cost;
+						}
+						cost += if it.mark != "" { 20 } else { 0 };
+					},
+					Alt => {
+						cost = 1 << 30;
+						for k in it.kids {
+							val kid = self.items[k];
+							first = first.with(kid.first);
+							empty = empty || kid.empty;
+							plain = plain && kid.plain;
+							cost = min(cost, kid.cost);
+						}
+					},
+					Maybe | Repeat | Op.List => {
+						val kid = self.items[it.kids[0]];
+						first = kid.first;
+						plain = kid.plain;
+						empty = true;
+					},
+					List1 | With => {
+						val kid = self.items[it.kids[0]];
+						first = kid.first;
+						plain = kid.plain;
+						empty = kid.empty;
+						cost = kid.cost;
+					},
+					Wrap => empty = true,
+					Look | Peek | On => {
+						empty = true;
+						plain = false;
+						cost = 1; // (what is asked may not hold)
+					},
+				}
+				cost = min(cost, 1 << 30);
+				if first != it.first || empty != it.empty || plain != it.plain || cost != it.cost {
+					self.items[i].first = first;
+					self.items[i].empty = empty;
+					self.items[i].plain = plain;
+					self.items[i].cost = cost;
+					changed = true;
+				}
+			}
+		}
+	}
+}
+
+// A MetaParser reads the right side of a rule.
+struct MetaParser {
+	g: *Grammar,
+	toks: List<Meta>,
+	pos: int,
+}
+
+impl MetaParser {
+	fn at(self, kind: string) bool { self.toks[self.pos].kind == kind }
+
+	fn next(&self) Meta {
+		val m = self.toks[self.pos];
+		self.pos = min(self.pos + 1, len(self.toks) - 1);
+		return m;
+	}
+
+	fn eat(&self, kind: string) bool {
+		if self.at(kind) {
+			self.pos = min(self.pos + 1, len(self.toks) - 1);
+			return true;
+		}
+		return false;
+	}
+
+	fn expect(&self, kind: string) Result<Meta, string> {
+		val m = self.toks[self.pos];
+		if m.kind != kind {
+			return Err(`line ${m.line}: ${m.text} where ${kind} should be`);
+		}
+		return Ok(self.next());
+	}
+
+	// alternatives reads X | Y | Z. Each is a Seq, so that a mark has a place.
+	fn alternatives(&self) Result<int, string> {
+		val line = self.toks[self.pos].line;
+		var kids = [self.sequence()?];
+		for self.eat("|") {
+			kids.push(self.sequence()?);
+		}
+		if len(kids) == 1 {
+			return Ok(kids[0]);
+		}
+		return Ok(self.g.add(Item(op: Op.Alt, line: line, kids: kids)));
+	}
+
+	fn sequence(&self) Result<int, string> {
+		val line = self.toks[self.pos].line;
+		var mark = "";
+		var kids: List<int> = [];
+		for {
+			val m = self.toks[self.pos];
+			if m.kind == "|" || m.kind == ")" || m.kind == "]" || m.kind == "}" || m.kind == "end" || m.kind == ">" {
+				break;
+			}
+			if self.eat("%") {
+				mark = (self.expect("name")?).text;
+				continue;
+			}
+			var item = self.one()?;
+			if self.at("**") || self.at("++") {
+				val op = self.next().kind;
+				if (self.expect("token")?).text != "," {
+					return Err(`line ${m.line}: a list with another separator than a comma`);
+				}
+				item = self.g.add(Item(op: if op == "**" { Op.List } else { Op.List1 }, line: line, kids: [item]));
+			}
+			kids.push(item);
+		}
+		return Ok(self.g.add(Item(op: Op.Seq, line: line, kids: kids, mark: mark)));
+	}
+
+	// group reads (X).
+	fn group(&self) Result<int, string> {
+		self.expect("(")?;
+		val x = self.alternatives()?;
+		self.expect(")")?;
+		return Ok(x);
+	}
+
+	fn one(&self) Result<int, string> {
+		val m = self.next();
+		var item = -1;
+		match m.kind {
+			"token" => item = self.g.add(Item(op: Op.Token, line: m.line, set: Kinds.of(self.g.kindOf(m.text)), spelling: `"${m.text}"`)),
+			"word" => item = self.g.add(Item(op: Op.Token, line: m.line, set: Kinds.of(self.g.names.token("IDENT")), word: m.text, spelling: `'${m.text}'`)),
+			"~" => {
+				val t = self.expect("token")?;
+				// The token itself, and those that start with it.
+				var set = Kinds.of(self.g.kindOf(t.text));
+				for longer in if t.text == ">" { [">>", ">=", ">>="] } else { ["??"] } {
+					set = set.with(Kinds.of(self.g.kindOf(longer)));
+				}
+				item = self.g.add(Item(op: Op.Token, line: m.line, n: self.g.kindOf(t.text), set: set, spelling: `"${t.text}"`, split: true));
+			},
+			"(" => {
+				item = self.alternatives()?;
+				self.expect(")")?;
+			},
+			"[" => {
+				val x = self.alternatives()?;
+				self.expect("]")?;
+				return Ok(self.g.add(Item(op: Op.Maybe, line: m.line, kids: [x])));
+			},
+			"{" => {
+				val x = self.alternatives()?;
+				self.expect("}")?;
+				return Ok(self.g.add(Item(op: Op.Repeat, line: m.line, kids: [x])));
+			},
+			"^" => {
+				return Ok(self.g.add(Item(op: Op.Wrap, line: m.line, n: self.g.names.node((self.expect("name")?).text))));
+			},
+			"&" | "!" => {
+				val x = self.group()?;
+				return Ok(self.g.add(Item(op: Op.Peek, line: m.line, kids: [x], negate: m.kind == "!")));
+			},
+			"<" => {
+				val not = self.eat("!");
+				val name = (self.expect("name")?).text;
+				var it = Item(op: Op.On, line: m.line, negate: not);
+				if name[0] == 'L' {
+					it.op = Op.Look;
+					it.n = int.parse(name[1:]).mapErr(e => `line ${m.line}: ${name}`)?;
+					if !self.g.looks.contains(it.n) {
+						self.g.looks.push(it.n);
+					}
+					if !self.at(">") {
+						it.kids.push(self.alternatives()?);
+					}
+				} else {
+					it.n = self.g.switchOf(name);
+				}
+				self.expect(">")?;
+				return Ok(self.g.add(it));
+			},
+			"name" => {
+				if self.at("+") || self.at("-") {
+					val on = self.next().kind == "+";
+					val x = if self.at("(") { self.group()? } else { self.one()? };
+					return Ok(self.g.add(Item(op: Op.With, line: m.line, kids: [x], n: self.g.switchOf(m.text), on: on)));
+				}
+				if val Some(set) = self.g.sets.get(m.text) {
+					item = self.g.add(Item(op: Op.Token, line: m.line, set: set, spelling: m.text));
+				} else if val Some(r) = self.g.ruleIds.get(m.text) {
+					item = self.g.add(Item(op: Op.Rule, line: m.line, n: r));
+				} else if m.text == "ANY" {
+					item = self.g.add(Item(op: Op.Token, line: m.line, set: Kinds(lo: ^u64(0), hi: ^u64(0)).without(Kinds.of(self.g.eof)), spelling: m.text));
+				} else if m.text.toUpper() == m.text {
+					item = self.g.add(Item(op: Op.Token, line: m.line, set: Kinds.of(self.g.names.token(m.text)), spelling: m.text));
+				} else {
+					return Err(`line ${m.line}: no rule or set ${m.text}`);
+				}
+			},
+			_ => return Err(`line ${m.line}: ${m.text} is not of the notation`),
+		}
+		if self.eat("/") {
+			// X/Kind, of a token or a choice of tokens.
+			self.retag(item, self.g.names.token((self.expect("name")?).text.toUpper()), m.line)?;
+		}
+		return Ok(item);
+	}
+
+	fn retag(&self, item: int, kind: int, line: int) Result<(), string> {
+		val it = self.g.items[item];
+		match it.op {
+			Token => self.g.items[item].kind = kind,
+			Alt | Seq => for k in it.kids {
+				self.retag(k, kind, line)?;
+			},
+			_ => return Err(`line ${line}: a kind after what is not one token`),
+		}
+		return Ok(());
+	}
+}

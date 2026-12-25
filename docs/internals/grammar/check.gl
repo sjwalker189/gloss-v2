@@ -1,0 +1,397 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+import std.cmd.glossc.syntax;
+import std.fmt;
+import std.fs;
+import std.process;
+import std.text;
+import std.time;
+
+// A Check gathers what is wrong.
+struct Check {
+	g: *Grammar,
+	root: string,
+	random: Random,
+	wrong: List<string>,
+	met: List<bool>, // the choices met in examples and files
+	declarations: List<string> = [], // of the files, short ones
+	compared: int = 0,
+	known: int = 0, // differences of the kind of misread
+}
+
+impl Check {
+	// notation holds the two files to each other and to the program.
+	fn notation(&self, looks: List<LookRule>) {
+		for i, l in looks {
+			if l.n != i + 1 {
+				self.wrong.push(`lookahead.txt: L${l.n} stands at place ${i + 1}`);
+			}
+			if !self.g.looks.contains(l.n) {
+				self.wrong.push(`gloss.ebnf has no <L${l.n}>, which lookahead.txt explains`);
+			}
+			if len(l.samples) == 0 {
+				self.wrong.push(`lookahead.txt: L${l.n} has no sample`);
+			}
+		}
+		for n in self.g.looks {
+			if n < 1 || n > lookCount || !looks.any(l => l.n == n) {
+				self.wrong.push(`gloss.ebnf has <L${n}>, which lookahead.txt does not explain`);
+			}
+		}
+		// Every rule is used by another, or is the file's.
+		val used = make(List<bool>, len(self.g.rules));
+		for it in self.g.items {
+			if it.op == Op.Rule {
+				used[it.n] = true;
+			}
+		}
+		for i, r in self.g.rules {
+			if !used[i] && r.name != "SourceFile" {
+				self.wrong.push(`gloss.ebnf:${r.line}: no rule uses ${r.name}`);
+			}
+			if len(r.examples) == 0 && !r.part {
+				self.wrong.push(`gloss.ebnf:${r.line}: ${r.name} has no example`);
+			}
+		}
+	}
+
+	// compare compares one text, and notes a difference.
+	fn compare(&self, what: string, src: string, asWritten: bool = true) Verdict {
+		val v = compare(self.g, src, asWritten);
+		self.compared++;
+		if v.accepted && v.compiler {
+			for i, t in v.reader.taken {
+				if t {
+					self.met[i] = true;
+				}
+			}
+		}
+		if v.known {
+			self.known++;
+		}
+		if v.differs != "" {
+			// The same in fewer words.
+			val less = self.shrink(src, asWritten);
+			self.wrong.push(`${what}: ${v.differs}` + (if len(less) < 600 { `: ${text.quote(less)}: ${compare(self.g, less, asWritten).differs}` } else { "" }));
+		}
+		return v;
+	}
+
+	// shrink takes tokens out of src for as long as the two still differ.
+	fn shrink(self, src: string, asWritten: bool) string {
+		var out = src;
+		var size = len(src) / 2;
+		if len(src) > 20000 {
+			return src;
+		}
+		for size > 0 {
+			var at = 0;
+			var less = false;
+			for at < len(out) {
+				val rest = out[:at] + out[min(at + size, len(out)):];
+				if compare(self.g, rest, asWritten).differs != "" {
+					out = rest;
+					less = true;
+				} else {
+					at += size;
+				}
+			}
+			if !less || size > 1 {
+				size = size / 2;
+			}
+		}
+		return out;
+	}
+
+	// examples holds each rule's examples: both parsers take them, and the
+	// rule is met. Both refuse what stands after not.
+	fn examples(&self) {
+		var count = 0;
+		for r in self.g.rules {
+			for e in r.examples {
+				count++;
+				val v = self.compare(`gloss.ebnf:${r.line}: the example ${e}`, r.wrap.replace("@", e));
+				if v.lexical || v.older || !v.accepted {
+					self.wrong.push(`gloss.ebnf:${r.line}: the example ${e} is refused: ` + (if v.accepted || v.message != "" { v.message } else { v.reader.refusal() }));
+				} else if !v.reader.used[self.g.ruleIds[r.name]] {
+					self.wrong.push(`gloss.ebnf:${r.line}: the example ${e} does not use ${r.name}`);
+				}
+			}
+		}
+		var refused = 0;
+		for r in self.g.rules {
+			for e in r.refused {
+				refused++;
+				val v = self.compare(`gloss.ebnf:${r.line}: ${e}`, r.wrap.replace("@", e));
+				if v.lexical || v.older || v.accepted {
+					self.wrong.push(`gloss.ebnf:${r.line}: ${e} is not refused by the parser`);
+				}
+			}
+		}
+		fmt.printf("%d rules, %d examples, %d of what is refused\n", len(self.g.rules), count, refused);
+	}
+
+	// lookSamples asks each look-ahead rule its samples.
+	fn lookSamples(&self, looks: List<LookRule>) {
+		var count = 0;
+		for l in looks {
+			for s in l.samples {
+				count++;
+				val v = self.compare(`lookahead.txt:${s.line}`, s.src);
+				if v.lexical || v.older {
+					self.wrong.push(`lookahead.txt:${s.line}: ${v.message}`);
+					continue;
+				}
+				var r = newReader(self.g, s.src, tokensOf(self.g.names, s.src, syntax.tokenize(s.src)));
+				r.asking = l.n;
+				r.askedAt = s.at;
+				r.askedFor = s.what;
+				_ = r.readFile();
+				if len(r.answers) == 0 || r.answers.any(a => a != s.yes) {
+					self.wrong.push(`lookahead.txt:${s.line}: L${l.n} answers ${r.answers}`);
+				}
+			}
+		}
+		fmt.printf("%d look-ahead rules, %d samples\n", len(looks), count);
+	}
+
+	// oddPrograms holds the marks. Each choice under %refused, %base or
+	// %loose has a program, bad. or odd., that both parsers take. With build,
+	// the whole compiler reads them: it refuses a bad. with the words that
+	// the line has, and takes an odd., which is wrong of it.
+	fn oddPrograms(&self, build: bool) {
+		val began = time.now();
+		var shown = make(List<bool>, len(self.g.items));
+		val dir = match fs.tempDir("grammar") {
+			Ok(d) => d,
+			Err(e) => {
+				self.wrong.push(e.error());
+				return;
+			},
+		};
+		defer {
+			_ = fs.remove(path: dir, recursive: true);
+		}
+		for o in self.g.odd {
+			val v = self.compare(`gloss.ebnf:${o.line}: the program ${o.src}`, o.src);
+			if v.lexical || v.older || !v.accepted {
+				self.wrong.push(`gloss.ebnf:${o.line}: the program is refused by the parser: ${v.message}`);
+			}
+			for i, t in v.reader.taken {
+				shown[i] = shown[i] || t && (self.g.items[i].mark == "loose") == (o.says == "");
+			}
+			if build {
+				val file = fs.join(dir, "main.gl");
+				_ = fs.write(file, o.src);
+				val run = process.command("gloss", "build", "-o", fs.join(dir, "out"), file).mergeOutput().allowFailure().run();
+				val said = match run {
+					Ok(out) => if out.code == 0 { "" } else { out.stdout },
+					Err(e) => e.error(),
+				};
+				if o.says == "" && said != "" || !said.contains(o.says) {
+					self.wrong.push(`gloss.ebnf:${o.line}: the compiler says ${text.quote(said)}, not ${text.quote(o.says)}`);
+				}
+			}
+		}
+		for i, it in self.g.items {
+			if ["refused", "loose", "base"].contains(it.mark) && !shown[i] {
+				self.wrong.push(`gloss.ebnf:${it.line}: no bad. or odd. program has %${it.mark} ${self.g.shown(i)}`);
+			}
+		}
+		fmt.printf("%d programs with a marked form%s (%s)\n", len(self.g.odd), if build { ", compiled" } else { "" }, time.since(began));
+	}
+
+	// files compares files of the tree: all, or one in forty.
+	fn files(&self, paths: List<string>, all: bool) {
+		val began = time.now();
+		var count, bytes, refused, lexical, older = 0, 0, 0, 0, 0;
+		var errs, errsRefused = 0, 0;
+		for i, p in paths {
+			if !all && i % 40 != 0 {
+				continue;
+			}
+			val name = p.trimPrefix(self.root + "/");
+			val src = fs.readText(p).unwrap("");
+			val v = self.compare(name, src);
+			count++;
+			bytes += len(src);
+			if v.lexical {
+				lexical++;
+			} else if v.older {
+				older++;
+			} else if !v.compiler {
+				refused++;
+			}
+			if v.accepted {
+				val tree = v.reader.tree;
+				val file = tree.branches[len(tree.branches) - 1];
+				for c in tree.children[file.first:file.first + file.count] {
+					if c % 2 == 1 && tree.endOf(c) - tree.startOf(c) < 1500 {
+						self.declarations.push(v.reader.src[tree.startOf(c):tree.endOf(c)]);
+					}
+				}
+			}
+			if p.endsWith("_err.gl") {
+				errs++;
+				if v.lexical || !v.accepted {
+					errsRefused++;
+				}
+			}
+		}
+		fmt.printf("%d files, %d bytes: %d are refused by both, %d by the lexer, %d are of older Gloss (%s)\n", count, bytes, refused, lexical, older, time.since(began));
+		fmt.printf("%d of them are named _err.gl, and %d of these are refused for their syntax\n", errs, errsRefused);
+	}
+
+	// sentences makes for each choice of the grammar some sentences that
+	// have it, and compares them, with those that did not come out as meant.
+	// With few tries, an example or a file may show the choice instead.
+	fn sentences(&self, each: int, tries: int) {
+		val began = time.now();
+		val sites = self.g.sites();
+		val users = self.g.users();
+		var made, tried, taken, older, elsewhere = 0, 0, 0, 0, 0;
+		for site in sites {
+			val near = self.g.waysTo(users, site);
+			var good = 0;
+			for var n = 0; n < tries && good < each; n++ {
+				val src, tree = makeSentence(self.g, &self.random, near);
+				val v = self.compare("a sentence", src, false);
+				tried++;
+				if v.lexical {
+					continue;
+				}
+				if v.accepted && v.compiler {
+					taken++;
+				}
+				if v.accepted && v.reader.taken[site] && v.reader.tree.same(tree) {
+					good++;
+					if v.older && !self.marked(v.reader) {
+						older++;
+						if older <= 3 {
+							fmt.printf("taken for a file of older Gloss, though the grammar has it: %q\n", src);
+						}
+					}
+				}
+			}
+			made += good;
+			if good == 0 && self.met[site] {
+				elsewhere++;
+				if each > 1 {
+					fmt.printf("met only in an example or a file: gloss.ebnf:%d: %s\n", self.g.items[site].line, self.g.shown(site));
+				}
+			} else if good == 0 {
+				self.wrong.push(`gloss.ebnf:${self.g.items[site].line}: no sentence has ${self.g.shown(site)}`);
+			}
+			if len(self.wrong) > 200 {
+				break;
+			}
+		}
+		fmt.printf("%d choices of the grammar: %d sentences with the tree that was meant, and %d choices met only in examples and files (%s)\n", len(sites), made, elsewhere, time.since(began));
+		fmt.printf("%d sentences compared, %d taken by both parsers; %d without an older form were taken for files of older Gloss\n", tried, taken, older);
+	}
+
+	// marked reports whether the file has a form that is not of the language:
+	// what tells today's files from older ones does not reckon with them.
+	fn marked(self, r: Reader) bool {
+		for i, t in r.taken {
+			if t && self.g.marks[i] != "" {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// mistakes changes declarations of the tree at one or two tokens, and
+	// compares what comes out: most of them are refused by both.
+	fn mistakes(&self, count: int) {
+		val began = time.now();
+		var words = ["a", "T", "1", "\"s\"", "val", "in", "loop", "self", "`t ${", "} t`", "<P>", "</P>", "/>", "<>"];
+		for _, s in self.g.names.spelling {
+			words.push(s);
+		}
+		words.sort(); // (a map has no order)
+		var both, neither, lexical, older = 0, 0, 0, 0;
+		for _ in count {
+			var src = self.random.pick(self.declarations);
+			for _ in 1 + self.random.below(2) {
+				src = self.damage(src, words);
+			}
+			// (Lines with a ; at their ends, so that it is a file of today's.)
+			val v = self.compare("a changed declaration", "const a = 1;\nconst b = 1;\nconst c = 1;\n" + src, false);
+			if v.lexical {
+				lexical++;
+			} else if v.older {
+				older++;
+			} else if v.accepted {
+				both++;
+			} else {
+				neither++;
+			}
+			if len(self.wrong) > 200 {
+				break;
+			}
+		}
+		fmt.printf("%d changed declarations: both parsers take %d, with the same tree, and refuse %d; the lexer refuses %d, and %d are taken for older Gloss (%s)\n", count, both, neither, lexical, older, time.since(began));
+	}
+
+	// damage changes src at one token.
+	fn damage(&self, src: string, words: List<string>) string {
+		val toks = syntax.tokenize(src).filter(t => !syntax.isTrivia(t.kind)).collect();
+		if len(toks) < 3 {
+			return src;
+		}
+		val i = self.random.below(len(toks) - 2);
+		val from, to = int(toks[i].start), int(toks[i].start + toks[i].len);
+		val end = int(toks[i + 1].start + toks[i + 1].len);
+		return match self.random.below(6) {
+			0 => src[:from] + src[to:],
+			1 => src[:to] + " " + src[from:to] + src[to:],
+			2 => src[:from] + src[to:end] + " " + src[from:to] + src[end:],
+			3 | 4 => src[:from] + self.random.pick(words) + src[to:],
+			_ => src[:from] + self.random.pick(words) + " " + src[from:],
+		};
+	}
+}
+
+// printUsage prints for each choice of the grammar how many files of each part
+// of the tree have it. (The files that are errors on purpose are left out.)
+fn printUsage(g: *Grammar, root: string, files: List<string>) {
+	val parts: Map<string, List<int>> = {};
+	for p in files {
+		if p.endsWith("_err.gl") {
+			continue;
+		}
+		val v = compare(g, fs.readText(p).unwrap(""), true);
+		if !v.accepted {
+			continue;
+		}
+		val names = p.trimPrefix(root + "/").split("/").collect();
+		val part = if names[0] == "compiler" && names[1] == "tests" { "compiler/tests" } else { names[0] };
+		if parts.get(part).isNone() {
+			parts[part] = make(List<int>, len(g.items));
+		}
+		for i, t in v.reader.taken {
+			if t {
+				parts[part][i]++;
+			}
+		}
+	}
+	val order = parts.keys().collect().sortedBy((a, b) => if a < b { -1 } else { 1 });
+	var rule = "";
+	for i in g.sites() {
+		val it = g.items[i];
+		val r = g.rules.filter(r => r.line <= it.line).last();
+		if val Some(r) = r {
+			if r.name != rule {
+				rule = r.name;
+				fmt.println(rule);
+			}
+		}
+		val seen = order.filter(p => parts[p][i] > 0).map(p => `${p} ${parts[p][i]}`).collect();
+		fmt.printf("    %-9s %-50.50s %s\n", if it.mark == "" { "" } else { "%" + it.mark }, g.shown(i), if len(seen) == 0 { "-" } else { text.join(seen, ", ") });
+	}
+}
