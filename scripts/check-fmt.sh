@@ -16,13 +16,22 @@
 # syntax, format as their golden texts. The package's tests do it
 # (testToday, testTree), so gloss test cmd/glossc/... runs the same.
 #
-# It then counts the files that gloss fmt would change. The tree is not
-# formatted today (the translated packages of the compiler's back end
-# and the runtime mostly), so the count is reported and does not fail;
-# -strict makes it fail, for the day the tree is formatted, and -l lists
-# the files.
+# It then fails on a tracked file that gloss fmt would change, and lists
+# those there are: run gloss fmt on them. Two kinds of file are left out,
+# by what they are:
 #
-#	scripts/check-fmt.sh [-strict] [-l]
+#   - a file the formatter refuses, since it has no formatted form. Which
+#     files may be refused is the package's test's to say (above): the
+#     layout of the tests of errors that do parse is held like any other;
+#   - what a program of Gloss by Example's page on formatting formats
+#     (docs/byexample/examples/formatting/testdata): the page shows it
+#     unformatted, so its layout is what it is there for. The formatter's
+#     own fixtures are named .input and .golden, not .gl.
+#
+# No file is left out for being generated: a generator writes what gloss
+# fmt would (scripts/check-generated.sh compares its output).
+#
+#	scripts/check-fmt.sh
 #
 # It takes about ten seconds, and wants the tree's toolchain installed
 # (scripts/install.sh).
@@ -34,18 +43,10 @@ cd "$root"
 export GLOSS_ROOT=$root PATH=$root/bin:$PATH
 unset GLOSS_OS GLOSS_ARCH
 
-strict=false
-list=false
-for a in "$@"; do
-	case $a in
-	-strict) strict=true ;;
-	-l) list=true ;;
-	*)
-		echo "usage: scripts/check-fmt.sh [-strict] [-l]" >&2
-		exit 2
-		;;
-	esac
-done
+if [ $# != 0 ]; then
+	echo "usage: scripts/check-fmt.sh" >&2
+	exit 2
+fi
 
 status=0
 gloss test cmd/glossc/format || status=1
@@ -67,7 +68,7 @@ fi
 # The files gloss fmt would change. Those it refuses are testTree's to
 # judge, and their errors are not shown again; but they are all it may
 # say: a line that is not a tracked file's syntax error, or a failure
-# with no such line, is the formatter's own failure, not a count.
+# with no such line, is the formatter's own failure, not a finding.
 fmtstatus=0
 unformatted=$(git ls-files -z '*.gl' | xargs -0 -n 400 gloss tool glosstool fmt -l 2>"$tmp/err") || fmtstatus=$?
 refused=$(sed -n 's/^\([^ :]*\.gl\): [0-9][0-9]*:[0-9][0-9]*: .*/\1/p' "$tmp/err" | sort -u)
@@ -76,32 +77,23 @@ other=$(grep -v '^[^ :]*\.gl: [0-9][0-9]*:[0-9][0-9]*: ' "$tmp/err" || true)
 # one does that was given a file it refuses.)
 if [ -n "$other" ] || { [ $fmtstatus != 0 ] && { { [ $fmtstatus != 1 ] && [ $fmtstatus != 123 ]; } || [ -z "$refused" ]; }; } ||
 	[ -n "$(comm -23 <(printf '%s\n%s\n' "$unformatted" "$refused" | sed '/^$/d' | sort -u) <(git ls-files '*.gl' | sort))" ]; then
-	echo "check-fmt.sh: FAILED: gloss tool glosstool fmt -l failed over the tree (status $fmtstatus); the files were not counted. It said:" >&2
+	echo "check-fmt.sh: FAILED: gloss tool glosstool fmt -l failed over the tree (status $fmtstatus). It said:" >&2
 	head -20 "$tmp/err" >&2
 	exit 1
 fi
 if [ -n "$refused" ]; then
 	echo "check-fmt.sh: $(wc -l <<<"$refused" | tr -d ' ') files are refused for their syntax (the package's test says which may be)"
 fi
+unformatted=$(grep -v '^docs/byexample/examples/formatting/testdata/' <<<"$unformatted" | sed '/^$/d' || true)
 total=$(git ls-files '*.gl' | wc -l | tr -d ' ')
-count=0
 if [ -n "$unformatted" ]; then
-	count=$(wc -l <<<"$unformatted" | tr -d ' ')
-fi
-if $list && [ -n "$unformatted" ]; then
 	echo "$unformatted"
-fi
-echo "check-fmt.sh: $count of $total tracked .gl files are not as gloss fmt writes them"
-if [ "$count" != 0 ]; then
-	sed 's|^\([^/]*/[^/]*\)/.*|\1|' <<<"$unformatted" | sort | uniq -c | sort -rn | sed 's/^/check-fmt.sh:   /'
-	if $strict; then
-		echo "check-fmt.sh: FAILED (-strict): run gloss fmt on them" >&2
-		status=1
-	fi
+	echo "check-fmt.sh: FAILED: these files, $(wc -l <<<"$unformatted" | tr -d ' ') of $total tracked, are not as gloss fmt writes them: run gloss fmt on them" >&2
+	status=1
 fi
 
 if [ $status != 0 ]; then
 	echo "check-fmt.sh: FAILED" >&2
 	exit 1
 fi
-echo "check-fmt.sh: ok"
+echo "check-fmt.sh: ok: $total tracked .gl files"

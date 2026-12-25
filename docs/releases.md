@@ -309,9 +309,10 @@ a machine that should have the tools.) The ones there now:
 - `check-fetch-bootstrap.sh`: which release a build starts from, held
   to `scripts/bootstrap.sums`, and which is the newest (above);
 - `check-fmt.sh`: the formatter's tests, over every file of the tree
-  (formatting twice is formatting once, and no token is lost); it counts
-  the files that are not as `gloss fmt` writes them, and fails on them
-  only with `-strict`, which waits for the tree to be formatted;
+  (formatting twice is formatting once, and no token is lost), and then
+  every tracked `.gl` file is as `gloss fmt` writes it. Those it refuses,
+  the tests of syntax errors, have no such form; the one other left out
+  is the file that Gloss by Example shows being formatted;
 - `check-fuzz.sh` fuzzes every fuzz target of the standard library for
   four seconds each, from a seed made of the commit; about a minute and
   a half, the longest of these. `FUZZTIME=10m` is a night's work, by
