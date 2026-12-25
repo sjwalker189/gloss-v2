@@ -350,7 +350,9 @@ trace, and `main.T.Get` is `pub fn get`.
 A `pub` function named as a [predeclared](#predeclared-names) function
 or type (`pub fn max`, `pub fn int`) does not hide it in its own
 package: there the bare name stays the predeclared one, and nothing
-names the package's own function. Declaring one is a warning, and using
+names the package's own function. Declaring one is a warning, given
+for the packages of the project that is built and not for those it
+depends on (below), and using
 it in its package is an error, whether as a call that the predeclared
 one doesn't take, as a value or as `Max(xs)`. Other packages write it as
 declared, `slices.max(xs)`. A package that needs the function itself
@@ -375,6 +377,15 @@ fn main() {
 warning: max is the predeclared function inside this package, which cannot call its own pub fn max: rename it, or put its body in a private function for the package to call
 max is the predeclared function inside this package, which cannot call its own pub fn max: rename the function, or call a private function that has its body
 ```
+
+The warning is for who can rename the function. `gloss` prints it for
+the packages of the projects it is asked to build, and for every member
+of their [workspace](packages.md), one that another member depends on
+by path included. It prints none for a package of a project that they
+depend on, by path or from git, unless that package is itself named on
+the command line. The language server shows it by the same rule, for
+the project of the folder that is open. The error is an error in every
+package.
 
 A method or a field may have such a name: it is always written after a
 dot. A `pub` type named as a predeclared function (`pub enum max`) has

@@ -285,7 +285,9 @@ rg 'fn (String|Error|Format|DebugString|Unwrap|Is|As)\('
 
 A `pub` function named as a predeclared one is a warning now where it is
 declared (`max is the predeclared function inside this package, which
-cannot call its own pub fn max`), and the program builds. Other packages
+cannot call its own pub fn max`), and the program builds. It is given
+for the packages of the project that is built, the members of its
+workspace included, and not for those it depends on. Other packages
 call it as before, `stats.max(xs)`. If its own package, its tests
 included, called it `Max`, give the body a private name:
 
