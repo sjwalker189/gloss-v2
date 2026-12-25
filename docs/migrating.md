@@ -596,7 +596,9 @@ it says; each is an error now, or does what docs/reference.md says.
   inside the compiler, and is an error.
 - **`#build` starts its line.** Blanks may come before it: such a line was
   skipped by `gloss build`, with the imports after it, so the file was
-  in every build. After a comment on its line it is an error.
+  in every build. After a comment on its line it is an error, and so are
+  a `#build` with nothing after it and a second one, which replaced the
+  first, and a no-break space in one.
 
 ## 14. A field's name in JSON is the name it is declared with (by hand)
 

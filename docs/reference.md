@@ -475,7 +475,10 @@ In its own package such a function is called as any other,
 `if`, `interface`, `mut`, `pub`, `range`, `struct` and `switch` name a
 function only where another package can write it after a dot. One that
 is not `pub`, or is in a program's main package, could not be called, and
-is an error.
+is an error. After the words that an expression may follow, such as
+`return` and `yield`, a `<` starts an element: there a generic function so
+named is called without type arguments, `yield(1)`, and with them after a
+dot, `gen.yield<int>(1)`.
 
 ```gloss-error
 fn range(n: int) int { n }
@@ -4097,7 +4100,8 @@ says when the file is part of its package: a boolean expression over tags, of wh
 operating system (`darwin`, `linux`) and architecture (`arm64`,
 `amd64`) are always set, and `ignore` never is. A file is also
 limited by its name: `name_linux.gl`, `name_arm64.gl`,
-`name_linux_amd64.gl`.
+`name_linux_amd64.gl`. A file has one `#build` line at most, and a
+`#build` without an expression is an error.
 
 `#embed("path")` is the contents of a file of the package's
 directory, read when the program is compiled: a string constant, or
