@@ -27,7 +27,7 @@ be false there, and `scripts/check-generated.sh` refuses it. Then run
 
 | File | Rules as written | Written out | Renames | Applied by the pass |
 | --- | --- | --- | --- | --- |
-| `generic` | 1,015 | 1,656 | 0 | "opt", "middle opt" and "late opt", for every machine; 21 of the rules never apply (below) |
+| `generic` | 1,015 | 1,656 | 0 | "opt", "middle opt" and "late opt", for every machine; some of the rules never apply (below) |
 | `dec` | 47 | 47 | 0 | "decompose builtin": strings, lists, interfaces |
 | `dec64` | 118 | 129 | 1 | machines with registers of 32 bits: none in Gloss, so never |
 | `divisible` | 20 | 32 | 0 | "divisible": `x % c == 0` |
@@ -55,8 +55,12 @@ have:
 
 One more rule of `generic` waits for a call of `unique.Make`, and the tree
 has no package `unique`. This list was made by searching the conditions for
-the size of registers and pointers and for the names of functions; there may
-be others that never apply for another reason.
+the size of registers and pointers and for the names of functions.
+
+The site's pages with the rules mark these and what `gen/rules.gl` finds
+besides: two rules of `generic` for the race detector, those for `VPTEST`
+in `AMD64`, and 54 rules, written out, that an earlier rule for the same
+operation keeps from ever being reached. There may be more.
 
 **Rules that look wrong.** Two vector rules of `simdAMD64`, `(KANDB
 (VCMPPD512 ...` and `(KANDW (VCMPPS512 ...`, turn "x is a NaN and y is a
