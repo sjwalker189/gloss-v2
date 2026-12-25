@@ -66,8 +66,16 @@ The checker asks once for a package and keeps the answers:
 | `belowStd` | `gloss/sys`, what is under it, and the base layer |
 | `removedOk` | with Go's features, or another name than `new`, `uintptr` and those of complex numbers |
 | `isBasePath` | the importer's own copy of `isBasePkg` |
+| `Prelude`, `GlossPreludePath` | `gloss/prelude`, in the front end and in the back end |
+| `BasePrelude` | `internal/core` |
+| `isCorePkg` | one of these two |
+| `compilingRuntime` | the package is compiled with `-std` and is one of [the back end's list](#the-runtime-s-packages-to-the-back-end) |
+| `runtimeSymName`, `reflectSymName` | the name of a function or a type, if it is one of `runtime` or of `reflect` |
+| `isRuntimePkg`, `isNoInstrumentPkg`, `isNoRacePkg` | the same list, asked about another package |
 
-The table has every function of the front end that asks one of these, and every one of both ends that compares a path with a text, which is then shown. What changes is written by hand. In a line like "with Go's features: ..." the rest of the sentence holds for such packages, and the opposite for all others.
+The table has every function of the two ends that asks one of these or compares a path with a text, which is then shown. The functions above are left out. To hold the list to the source, this page's check looks in a second way: every text that is a path, such as `"internal/abi"`, has to stand in a function of the table. Six functions are excepted, for they only name things of the packages: the list of [[intrinsic functions => 4.11]], a place that looks one of them up, and in the linker and the assembler's part the names of symbols, of packages to load and of a kind of program. The packages without a `/`, such as `runtime`, are found in the first way only.
+
+What changes is written by hand. *Runtime* in the part of the back end is `compilingRuntime`. In a line like "with Go's features: ..." the rest of the sentence holds for such packages, and the opposite for all others.
 
 {{table path-rules}}
 
