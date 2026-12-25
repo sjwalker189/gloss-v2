@@ -79,7 +79,6 @@ module.exports = grammar(Go, {
     original.concat([
       [$.call_expression, $.binary_expression, $.cast_expression],
       [$.call_expression, $.binary_expression],
-      [$.call_expression, $.binary_expression, $.auto_cast_expression],
       [$.call_expression, $.binary_expression, $.echo_expression],
       [$.call_expression, $.binary_expression, $.clone_expression],
       [$.call_expression, $.binary_expression, $.spawn_expression],
@@ -536,7 +535,8 @@ module.exports = grammar(Go, {
         seq(
           optional(choice("pub", "export")),
           "fn",
-          field("name", choice($.identifier, alias("select", $.identifier))),
+          // Any keyword can name a function: pub fn is, pub fn default
+          field("name", reserved("properties", $.identifier)),
           field("type_parameters", optional($.type_parameter_list)),
           field("parameters", $.parameter_list),
           field("result", optional($._result)),
@@ -571,7 +571,6 @@ module.exports = grammar(Go, {
         $.switch_expression,
         $.is_expression,
         $.cast_expression,
-        $.auto_cast_expression,
         $.echo_expression,
         $.todo_expression,
         $.pipe_expression,
@@ -1009,21 +1008,18 @@ module.exports = grammar(Go, {
         seq(field("operand", $._expression), "is", field("type", choice($._type, $.nil))),
       ),
 
-    // cast(float32) x, transmute(uint64) f
+    // transmute(u64) f
     cast_expression: ($) =>
       prec.right(
         PREC.unary,
         seq(
-          field("operator", choice("cast", "transmute")),
+          field("operator", "transmute"),
           "(",
           field("type", $._type),
           ")",
           field("operand", $._expression),
         ),
       ),
-
-    auto_cast_expression: ($) =>
-      prec.right(PREC.unary, seq("auto_cast", field("operand", $._expression))),
 
     // switch s { case .Circle{r}: r * r; default: 0 }
     switch_expression: ($) =>

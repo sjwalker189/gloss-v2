@@ -4,8 +4,12 @@
 
 package build;
 
+import std.fmt;
 import std.internal.strings;
 import std.testing;
+
+import compiler.cst;
+import compiler.syntax;
 
 // testHeaderImports checks that the header's reader finds the imports
 // the parser does, where white space is: a new line is a blank, around
@@ -65,6 +69,131 @@ pub fn testHeaderStringImports(t: *testing.T) {
 		val b = readHeader(bad, false);
 		if b.err == "" && len(b.imports) == 0 {
 			t.error(`${bad}: no import read and no error`);
+		}
+	}
+}
+
+// testHeaderBlanks checks that what is white space to the compiler is
+// white space here: form feeds and vertical tabs too, wherever an import
+// has one, and a byte order mark at the start of the file. (An import
+// after one was not read, and the compiler could not import it.)
+pub fn testHeaderBlanks(t: *testing.T) {
+	val cases = [
+		"\x0cimport std.fmt;\nimport std.fs;", "import std.fmt;\x0c\nimport std.fs;", "import std.fmt;\n\x0b\x0c\r\n\timport std.fs;",
+		"import\x0cstd.fmt;\nimport std\x0b.\x0cfs;", "import std.fmt\x0c;\nimport std.fs\x0bas\x0cf;", "\x0c;import std.fmt;import std.fs;",
+	];
+	for start in ["", "\uFEFF", "package main;\n", "\uFEFFpackage main;\x0c", "#build darwin || linux\n\x0c", "\uFEFF#build darwin || linux\n"] {
+		for c in cases {
+			val h = readHeader(start + c + "\n\nfn main() {}\n", false);
+			if val got = strings.join(h.imports.map(i => i.path).collect(), " "); got != "fmt fs" || h.err != "" {
+				t.error(fmt.sprintf("%q: the imports are [%s] (%s), want [fmt fs]", start + c, got, h.err));
+			}
+			if !h.hasMain && !strings.contains(start, "package") {
+				t.error(fmt.sprintf("%q: no main", start + c));
+			}
+		}
+	}
+	if !readHeader("\uFEFFfn main() {}\n", false).hasMain {
+		t.error("a main function right after a byte order mark is not seen");
+	}
+}
+
+// testHeaderBuildLine checks which #build lines count: one that starts its
+// line, blanks aside, before the file's code. The compiler refuses any
+// other (compiler/tests/build_err.gl), so none is written and not read.
+pub fn testHeaderBuildLine(t: *testing.T) {
+	val cases: List<(string, string, int)> = [
+		("#build linux\n", "linux", 1), ("  #build linux\n", "linux", 1), ("\t \x0c#build\tlinux && arm64\r\n", "linux && arm64", 1),
+		("// a comment\n\n\t#build linux", "linux", 3), ("/* a\n */\n #build linux\n", "linux", 3), ("#build!linux\n", "!linux", 1),
+		("#build(linux)\n", "(linux)", 1), ("\uFEFF#build linux\n", "linux", 1), ("\uFEFF  #build linux\n", "linux", 1),
+		("#builder linux\n", "", 0), ("/* a */ #build linux\n", "", 0), ("; #build linux\n", "", 0), ("package p; #build linux\n", "", 0),
+		("package p;\n#build linux\n", "", 0),
+	];
+	for c in cases {
+		val src, want, line = c;
+		val h = readHeader(src + "\nimport std.fmt;\n", false);
+		if h.constraint != want || h.constraintLine != line {
+			t.error(fmt.sprintf("%q: the constraint is %q, line %d, want %q, line %d", src, h.constraint, h.constraintLine, want, line));
+		}
+		if want != "" && (len(h.imports) != 1 || h.imports[0].path != "fmt") {
+			t.error(fmt.sprintf("%q hides the import after it", src));
+		}
+	}
+}
+
+// testHeaderComments checks that a comment is a blank to the header's
+// reader wherever the parser takes one, whatever it has in it.
+pub fn testHeaderComments(t: *testing.T) {
+	val cases = [
+		"import std .fmt ;", "import std . fmt as f ;", "import std.fmt . { println , print } ;", "import std.fmt . * ;",
+		"import std.fmt. { println } ; import std . fs ;", "foreign import libc \"system:c\" ; import std.fmt ;",
+	];
+	for c in cases {
+		val plain = strings.join(readHeader(c, false).imports.map(i => i.path).collect(), " ");
+		for blank in [" /* c */ ", "/* } ; as */", "\n// } as \"x\"\n", " /*\n\n*/ ", "\n#cgo_ldflag \"}\"\n"] {
+			val src = strings.replaceAll(c, " ", blank);
+			if val errs = cst.parse(syntax.desugarForeign(src).0).errors(); len(errs) > 0 {
+				t.error(fmt.sprintf("%q: the parser says %s", src, errs[0].message));
+			}
+			val h = readHeader(src + "\nimport std.last;\n", false);
+			if val got = strings.join(h.imports.map(i => i.path).collect(), " "); got != plain + " last" || h.err != "" {
+				t.error(fmt.sprintf("%q: the imports are [%s] (%s), want [%s last]", src, got, h.err, plain));
+			}
+			if val last = h.imports[len(h.imports) - 1].line; last != strings.count(src, "\n") + 2 {
+				t.error(fmt.sprintf("%q: the last import is on line %d", src, last));
+			}
+		}
+	}
+	// A #form that is not #build hides nothing.
+	val h = readHeader("#build linux\n#cgo_ldflag \"-lm\"\nimport std.fmt;\n#other\nimport std.fs;\n", false);
+	if h.constraint != "linux" || len(h.imports) != 2 {
+		t.error(`#forms: the constraint is ${h.constraint}, and there are ${len(h.imports)} imports, want 2`);
+	}
+}
+
+// testHeaderMain checks that a main function is found as the compiler
+// finds it: by its tokens, at the top level.
+pub fn testHeaderMain(t: *testing.T) {
+	val cases: List<(string, bool)> = [
+		("fn main() {}", true), ("import std.fmt; fn main() {}", true), ("import std.fmt;\n\x0cfn main() {}", true), ("\x0b fn main() {}", true),
+		("fn  main() {}", true), ("fn\nmain\n() {}", true), ("fn /* c */ main /* d */ () {}", true), ("pub fn main() {}", true),
+		("fn f() { g(`${x}`); }\nfn main() {}", true),
+		// A } is missing above it.
+		("fn f() {\n\nfn main() {}\n", true),
+		("", false), ("fn mainly() {}", false), ("fn f() { main(); }", false), ("// fn main() {}\n/*\nfn main() {}\n*/", false),
+		("const x = `\nfn main() {}\n`;", false), ("const x = \"\nfn main() {}\n\";", false), ("struct S {}\nimpl S {\nfn main(self) {}\n}\n", false),
+	];
+	for c in cases {
+		val src, want = c;
+		if readHeader(src, false).hasMain != want {
+			t.error(fmt.sprintf("%q: a main function is seen: %v, want %v", src, !want, want));
+		}
+	}
+}
+
+// testConstraintErrors checks the #build lines that are errors, which a
+// file is not built with, nor left out for without a word.
+pub fn testConstraintErrors(t: *testing.T) {
+	val cases: List<(string, int, string)> = [
+		("#build\n", 1, "#build has no expression"), ("  #build  \n", 1, "#build has no expression"),
+		("#build linux\n#build\n", 2, "a file has one #build line, and line 1 is one"),
+		("#build linux\n\n#build darwin\n", 3, "a file has one #build line, and line 1 is one"),
+		("#build\u00a0linux\n", 1, "a no-break space (U+00A0)"), ("#build linux\u00a0&& arm64\n", 1, "a no-break space (U+00A0)"),
+		("#build linux\u00a0\n", 1, "a no-break space (U+00A0)"), ("#build “linux”\n", 1, "U+201C"),
+		("#build linux &&\n", 1, "expected a tag"), ("#build linux arm64\n", 1, "unexpected arm64"),
+	];
+	for c in cases {
+		val src, line, want = c;
+		match constraintError(src + "fn main() {}\n") {
+			Some((l, e)) => if l != line || !strings.contains(e, want) {
+				t.error(fmt.sprintf("%q: line %d: %s, want line %d: %s", src, l, e, line, want));
+			},
+			None => t.error(fmt.sprintf("%q: no error, want %s", src, want)),
+		}
+	}
+	for src in ["", "#build linux\n", "#build tagé || x.y\n", "//go:build\n"] {
+		if val Some((_, e)) = constraintError(src + "fn main() {}\n") {
+			t.error(fmt.sprintf("%q: %s", src, e));
 		}
 	}
 }

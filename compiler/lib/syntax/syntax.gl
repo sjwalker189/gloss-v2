@@ -4,6 +4,10 @@
 
 package syntax;
 
+import std.internal.strings;
+import std.unicode;
+import std.unicode.utf8;
+
 // An element whose closing tag (or `/>`) has not been reached yet.
 struct Element {
 	// Brace depth when the element was opened. Code inside `{...}` within
@@ -13,13 +17,21 @@ struct Element {
 	inOpenTag: bool,
 }
 
+// A LexError is what is wrong with the text of a token.
+pub struct LexError {
+	pub message: string,
+	pub start: u32,
+}
+
 struct Lexer {
 	src: string,
 	pos: int,
 	tokens: List<Token>,
+	errors: List<LexError>,
 
-	// Kind of the last non-trivia token.
+	// Kind of the last non-trivia token, and of the one before it.
 	prev: TokenKind,
+	before: TokenKind,
 
 	braceDepth: int,
 	elements: List<Element>,
@@ -31,6 +43,12 @@ struct Lexer {
 
 impl Lexer {
 	pub fn tokenize(&self) List<Token> {
+		// A byte order mark at the start of a file, which some editors
+		// write, says only that it is UTF-8.
+		if strings.hasPrefix(self.src, ByteOrderMark) {
+			self.consumeN(Whitespace, len(ByteOrderMark));
+		}
+
 		for self.pos < len(self.src) {
 			val ch = self.src[self.pos];
 
@@ -55,11 +73,15 @@ impl Lexer {
 				self.readWhitespace();
 			} else if isUpperCase(ch) {
 				self.readTypeIdent();
-			} else if isLowerCase(ch) || ch == '_' || ch >= 0x80 {
+			} else if isLowerCase(ch) || ch == '_' {
 				self.readIdent();
+			} else if ch >= 0x80 {
+				if !self.readNoText() {
+					self.readIdent();
+				}
 			} else if isDigit(ch) {
 				self.readNumber();
-			} else if ch == '.' && isDigit(self.peek()) && !endsOperand(self.prev) {
+			} else if ch == '.' && isDigit(self.peek()) && !self.afterOperand() && self.prev != Period && self.prev != QDot {
 				self.readNumber();
 			} else {
 				{
@@ -184,9 +206,9 @@ impl Lexer {
 							{
 								// Whether `<` is generic is the parser's call; the
 								// lexer only tells elements from operators.
-								if !endsOperand(self.prev) && isLetter(self.peek()) {
+								if !self.afterOperand() && isLetter(self.peek()) {
 									self.readOpenTag();
-								} else if !endsOperand(self.prev) && self.peek() == '>' {
+								} else if !self.afterOperand() && self.peek() == '>' {
 									self.readFragmentOpen();
 								} else if self.peek() == '<' && self.at(self.pos + 2) == '=' {
 									self.consumeN(ShlAssign, 3);
@@ -233,7 +255,7 @@ impl Lexer {
 								// #embed("file"): a name, called.
 								if string(self.src[self.pos:min(self.pos + 7, len(self.src))]) == "#embed(" {
 									self.consumeN(Ident, 6);
-								} else if isLetterByte(self.at(self.pos + 1)) {
+								} else if isLetter(self.peek()) {
 									self.readLineComment();
 								} else {
 									self.consume(Error);
@@ -338,7 +360,12 @@ impl Lexer {
 			self.readString('"');
 		} else if isLetter(ch) {
 			self.readAttributeName();
-		} else {
+		} else if ch < 0x80 || !self.readNoText() {
+			if val Rune(r, _) = utf8.decodeRune(self.src[self.pos:]) {
+				if ch >= 0x80 && !unicode.isLetter(r) {
+					self.errorHere(nameError(r));
+				}
+			}
 			self.consume(Error);
 		}
 	}
@@ -395,10 +422,7 @@ impl Lexer {
 	}
 
 	fn consume(&self, kind: TokenKind) {
-		var length = utf8_len(self.src[self.pos]);
-		if self.pos + length > len(self.src) {
-			length = len(self.src) - self.pos;
-		}
+		val length = charLen(self.src, self.pos);
 		self.push(kind, self.pos, length);
 		self.pos += length;
 	}
@@ -427,18 +451,72 @@ impl Lexer {
 			self.pos += 1;
 		}
 		// Unterminated block comment.
+		self.errorAt("the comment that starts here has no closing */", start);
 		self.push(Error, start, self.pos - start);
+	}
+
+	// readNoText reads what is at pos, a byte from 0x80 up, if no token has
+	// it: a byte that is not UTF-8, or white space other than the
+	// language's (a no-break space). It reports whether it did.
+	fn readNoText(&self) bool {
+		match utf8.decodeRune(self.src[self.pos:]) {
+			Rune(r, n) => {
+				if val Some(why) = blankError(r) {
+					self.errorHere(why);
+					self.consumeN(Whitespace, n);
+					return true;
+				}
+				return false;
+			},
+			_ => {
+				self.errorHere(`the byte 0x${hex(u32(self.src[self.pos]), 2)} is not UTF-8, which a source file is`);
+				self.consumeN(Error, 1);
+				return true;
+			},
+		}
+	}
+
+	// readName reads the rest of the name that starts at start. A name has
+	// letters, digits and _; one with another character is read whole, and
+	// reported.
+	fn readName(&self, start: int) {
+		self.advanceWhile(isIdentChar);
+		if self.at(self.pos) < 0x80 {
+			return;
+		}
+		var bad = false;
+		for self.pos < len(self.src) {
+			if self.src[self.pos] < 0x80 {
+				if !isIdentChar(self.src[self.pos]) {
+					return;
+				}
+				self.pos++;
+				continue;
+			}
+			val r, n = match utf8.decodeRune(self.src[self.pos:]) {
+				Rune(r, n) => (r, n),
+				_ => return,
+			};
+			if unicode.isSpace(r) {
+				return;
+			}
+			if !bad && !unicode.isLetter(r) && !(unicode.isDigit(r) && self.pos > start) {
+				bad = true;
+				self.errorHere(blankError(r).unwrap(nameError(r)));
+			}
+			self.pos += n;
+		}
 	}
 
 	fn readTypeIdent(&self) {
 		val start = self.pos;
-		self.advanceWhile(isIdentChar);
+		self.readName(start);
 		self.push(TypeIdent, start, self.pos - start);
 	}
 
 	fn readIdent(&self) {
 		val start = self.pos;
-		self.advanceWhile(isIdentChar);
+		self.readName(start);
 		val text = self.src[start:self.pos];
 		val kind = match keyword(text) {
 			Some(k) => k,
@@ -453,70 +531,81 @@ impl Lexer {
 	}
 
 	// Int:   123, 1_000, 0x1F, 0o17, 0b1010
-	// Float: 1.5, 1e9, 2.5e-3
+	// Float: 1.5, 1e9, 2.5e-3, 0x1.8p-3
+	//
+	// The letters and digits after a number are read with it, and the
+	// number reported: 0b12, 0o9, 1e, 2i, 12px.
 	fn readNumber(&self) {
 		val start = self.pos;
-
-		if self.src[self.pos] == '0' {
-			val radix = self.peek();
-			if radix == 'x' || radix == 'o' || radix == 'b' {
-				self.pos += 2;
-				val digits = self.pos;
-				self.advanceWhile(ch => ch == '_' || isHexDigit(ch));
-				if self.pos == digits {
-					self.push(Error, start, self.pos - start);
-					return;
-				}
-				var kind = TokenKind.Int;
-				// A hexadecimal float: 0x1.8p3, 0x1p-2.
-				if radix == 'x' && self.at(self.pos) == '.' && isHexDigit(self.peek()) {
-					self.pos += 1;
-					self.advanceWhile(ch => ch == '_' || isHexDigit(ch));
-				}
-				if radix == 'x' && (self.at(self.pos) == 'p' || self.at(self.pos) == 'P') {
-					kind = TokenKind.Float;
-					self.pos += 1;
-					if self.at(self.pos) == '+' || self.at(self.pos) == '-' {
-						self.pos += 1;
-					}
-					self.advanceWhile(isDigit);
-				}
-				self.push(kind, start, self.pos - start);
-				return;
-			}
-		}
-
 		var kind = TokenKind.Int;
-		self.advanceWhile(ch => ch == '_' || isDigit(ch));
 
-		// Only a fraction if a digit follows the '.', so `1.method()` and
-		// `0..n` still lex as Int Period.
-		if self.at(self.pos) == '.' && isDigit(self.peek()) {
-			kind = TokenKind.Float;
-			self.pos += 1;
-			self.advanceWhile(ch => ch == '_' || isDigit(ch));
-		}
-
-		if self.at(self.pos) == 'e' || self.at(self.pos) == 'E' {
-			val next = self.peek();
-			val sign = next == '+' || next == '-';
-			if isDigit(next) || (sign && isDigit(self.at(self.pos + 2))) {
+		if self.prev == Period || self.prev == QDot {
+			// A tuple's element: t.0.1 is t.0's element 1, not an element
+			// 0.1 of t.
+			self.advanceWhile(isDigit);
+		} else if self.src[start] == '0' && (self.peek() == 'x' || self.peek() == 'o' || self.peek() == 'b') {
+			val radix = self.peek();
+			self.pos += 2;
+			self.advanceWhile(ch => ch == '_' || isHexDigit(ch));
+			if self.at(self.pos) == '.' && self.fractionOf(radix) {
 				kind = TokenKind.Float;
 				self.pos += 1;
-				if sign {
+				self.advanceWhile(ch => ch == '_' || isHexDigit(ch));
+			}
+			if radix == 'x' && (self.at(self.pos) == 'p' || self.at(self.pos) == 'P') {
+				kind = TokenKind.Float;
+				self.pos += 1;
+				if self.at(self.pos) == '+' || self.at(self.pos) == '-' {
 					self.pos += 1;
 				}
 				self.advanceWhile(isDigit);
 			}
-		}
-		// 2i, 0.5i: an imaginary constant (the base layer's complex
-		// numbers), a Float token ending in i.
-		if self.at(self.pos) == 'i' && !isLetter(self.peek()) && !isDigit(self.peek()) {
-			kind = TokenKind.Float;
-			self.pos += 1;
-		}
+		} else {
+			self.advanceWhile(ch => ch == '_' || isDigit(ch));
 
+			// Only a fraction if a digit follows the '.', so `1.method()` and
+			// `0..n` still lex as Int Period.
+			if self.at(self.pos) == '.' && isDigit(self.peek()) {
+				kind = TokenKind.Float;
+				self.pos += 1;
+				self.advanceWhile(ch => ch == '_' || isDigit(ch));
+			}
+
+			if self.at(self.pos) == 'e' || self.at(self.pos) == 'E' {
+				val next = self.peek();
+				if isDigit(next) || (next == '+' || next == '-') && isDigit(self.at(self.pos + 2)) {
+					kind = TokenKind.Float;
+					self.pos += 2;
+					self.advanceWhile(isDigit);
+				}
+			}
+		}
+		self.advanceWhile(isIdentChar);
+
+		if self.pos - start > 1 {
+			if val Some(why) = numberError(self.src[start:self.pos]) {
+				self.errorAt(why, start);
+			}
+		}
 		self.push(kind, start, self.pos - start);
+	}
+
+	// fractionOf reports whether the `.` at pos, after the digits of a
+	// number that starts with 0 and the letter radix, starts a fraction:
+	// 0x1.8p1, 0x1.ap1, and 0x1.8, which lacks its exponent, but not
+	// 0xff.clamp(a, b).
+	fn fractionOf(self, radix: byte) bool {
+		if isDigit(self.peek()) {
+			return true;
+		}
+		var i = self.pos + 1;
+		for isHexDigit(self.at(i)) || self.at(i) == '_' {
+			i++;
+		}
+		if radix != 'x' || i == self.pos + 1 || self.at(i) != 'p' && self.at(i) != 'P' {
+			return false;
+		}
+		return isDigit(self.at(i + 1)) || (self.at(i + 1) == '+' || self.at(i + 1) == '-') && isDigit(self.at(i + 2));
 	}
 
 	// Double-quoted strings support backslash escapes; both kinds may span
@@ -524,14 +613,19 @@ impl Lexer {
 	fn readString(&self, quote: byte) {
 		val start = self.pos;
 		self.pos += 1;
+		var bad = false; // an escape in it is not one
 		for self.pos < len(self.src) {
 			val ch = self.src[self.pos];
 			if ch == quote {
 				self.pos += 1;
+				if bad {
+					self.errorAt(`${self.src[start:self.pos]} has an escape that is not one: the escapes are ${Escapes}`, start);
+				}
 				self.push(String, start, self.pos - start);
 				return;
 			}
 			if quote == '"' && ch == '\\' {
+				bad = bad || escape(self.src, self.pos).isNone();
 				self.pos += 1;
 			}
 			self.pos += 1;
@@ -540,6 +634,7 @@ impl Lexer {
 		if self.pos > len(self.src) {
 			self.pos = len(self.src);
 		}
+		self.errorAt("the string that starts here has no closing \"", start);
 		self.push(Error, start, self.pos - start);
 	}
 
@@ -579,6 +674,7 @@ impl Lexer {
 			self.pos += 1;
 		}
 		// Unterminated string.
+		self.errorAt(if continuing { "the string that goes on after this } has no closing `" } else { "the string that starts here has no closing `" }, start);
 		self.push(Error, start, self.pos - start);
 	}
 
@@ -589,13 +685,16 @@ impl Lexer {
 			val ch = self.src[self.pos];
 			if ch == '\'' {
 				self.pos += 1;
+				if charValue(self.src[start:self.pos]).isNone() {
+					self.errorAt(`${self.src[start:self.pos]} is not one character: a character is one code point or one escape (${Escapes})`, start);
+				}
 				self.push(Char, start, self.pos - start);
 				return;
 			}
 			if ch == '\n' {
 				break;
 			}
-			if ch == '\\' {
+			if ch == '\\' && self.peek() != '\n' {
 				self.pos += 1;
 			}
 			self.pos += 1;
@@ -604,11 +703,28 @@ impl Lexer {
 		if self.pos > len(self.src) {
 			self.pos = len(self.src);
 		}
+		self.errorAt("the character that starts here has no closing ' on its line", start);
 		self.push(Error, start, self.pos - start);
+	}
+
+	// afterOperand reports whether the last token ends an operand: by its
+	// kind, or as a reserved word that is a name there, x.default < 3 and
+	// fn default<T>().
+	fn afterOperand(self) bool {
+		return endsOperand(self.prev) || (self.before == Period || self.before == QDot || self.before == Fn) && isWord(self.prev);
+	}
+
+	fn errorHere(&self, message: string) {
+		self.errorAt(message, self.pos);
+	}
+
+	fn errorAt(&self, message: string, start: int) {
+		self.errors.push(LexError(message: message, start: u32(start)));
 	}
 
 	fn push(&self, kind: TokenKind, start: int, len: int) {
 		if kind != Whitespace && kind != Comment {
+			self.before = self.prev;
 			self.prev = kind;
 		}
 		self.tokens.push(Token(
@@ -630,11 +746,15 @@ impl Lexer {
 }
 
 // All tokens of `src`, trivia included, ending with EOF.
-fn isLetterByte(c: u8) bool {
-	return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z';
+pub fn tokenize(src: string) List<Token> {
+	val tokens, _ = scan(src);
+	return tokens;
 }
 
-pub fn tokenize(src: string) List<Token> {
+// scan returns all tokens of src, as tokenize does, and what is wrong with
+// them, in the order of the text: a number that is none, a string without
+// an end, a name with a character no name has.
+pub fn scan(src: string) (List<Token>, List<LexError>) {
 	val lexer = newLexer(src);
 	var tokens = lexer.tokenize();
 	// opaque is a keyword only before struct, enum or type: elsewhere it
@@ -651,13 +771,55 @@ pub fn tokenize(src: string) List<Token> {
 			tokens[i].kind = Opaque;
 		}
 	}
-	return tokens;
+	if len(lexer.errors) > 1 {
+		// (A name's error is found before the name's end, a string's after.)
+		lexer.errors.sortBy((a, b) => int(a.start) - int(b.start));
+	}
+	return tokens, lexer.errors;
+}
+
+// embeds returns the paths of the files src embeds: every string written
+// in the parentheses of an #embed(...), wherever that is code. The build
+// command, which rebuilds a package when such a file changes, and the
+// compiler read the same tokens, so neither finds one the other doesn't.
+// (A string that is more than the call's whole argument is an error to
+// the compiler.)
+pub fn embeds(src: string) List<string> {
+	var out: List<string> = [];
+	if !strings.contains(src, "#embed(") {
+		return out;
+	}
+	var depth = 0; // of parentheses, from the call's
+	var called = false; // the last token was #embed
+	for t in tokenize(src) {
+		if isTrivia(t.kind) {
+			continue;
+		}
+		val text = src[t.start:t.start + t.len];
+		match t.kind {
+			LParen => if called || depth > 0 {
+				depth++;
+			},
+			RParen => if depth > 0 {
+				depth--;
+			},
+			String => if depth > 0 {
+				if val Some(path) = stringValue(text) {
+					out.push(path);
+				}
+			},
+			_ => {},
+		}
+		called = t.kind == Ident && text == "#embed";
+	}
+	return out;
 }
 
 pub fn newLexer(src: string) Lexer {
 	return Lexer(
 		src: src,
 		tokens: make(List<Token>, 0, len(src) / 3 + 16),
+		errors: [],
 	);
 }
 
@@ -672,11 +834,25 @@ fn endsOperand(prev: TokenKind) bool {
 		prev == RParen || prev == RBracket || prev == RAngle ||
 		prev == ElementCloseEnd || prev == ElementVoidEnd || prev == FragmentClose ||
 		prev == TemplateTail ||
+		// r? < 3: a ? before a type, ?T, has no < after it.
+		prev == Question ||
 		// keywords that are also names: errors.as<E>(err), x.type < 3
-		prev == As || prev == Is || prev == Unsafe || prev == Matches || prev == Type || prev == In || prev == Val;
+		prev == As || prev == Is || prev == Unsafe || prev == Matches || prev == Type || prev == In || prev == Val ||
+		// and those no expression follows: default<int>(3), which calls a
+		// function of the package, and never default <div>
+		prev == Default || prev == Case || prev == Continue || prev == Enum || prev == Extern || prev == Foreign ||
+		prev == Import || prev == Package || prev == Const || prev == Var;
 }
 
-fn isWhitespace(c: byte) bool {
+// wordArgsError returns the error for word<T>(x), a call of a function
+// named by the reserved word, after which < starts an element.
+pub fn wordArgsError(word: string) string {
+	return `< after the reserved word ${word} starts an element: call the function ${word} without type arguments, ${word}(...), or give it another name`;
+}
+
+// isWhitespace reports whether c is white space: a space, a tab, a
+// carriage return, a line break, a form feed or a vertical tab.
+pub fn isWhitespace(c: byte) bool {
 	return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == 0x0c || c == 0x0b;
 }
 
@@ -688,9 +864,10 @@ fn isHexDigit(c: byte) bool {
 	return isDigit(c) || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F';
 }
 
-// Bytes of non-ASCII characters count as letters: `δ`.
+// isIdentChar reports whether c is a name's, of ASCII (see readName for
+// the rest).
 fn isIdentChar(c: byte) bool {
-	return c == '_' || isLetter(c) || isDigit(c) || c >= 0x80;
+	return c == '_' || isLetter(c) || isDigit(c);
 }
 
 fn isUpperCase(c: byte) bool {
@@ -705,16 +882,102 @@ fn isLetter(c: byte) bool {
 	return c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z';
 }
 
-// Length in bytes of the UTF-8 sequence starting with lead byte `c` (so an
-// unknown multibyte char becomes one Error_Token, not several).
-fn utf8_len(c: byte) int {
-	if c <= 0x7f {
-		return 1;
-	} else if c >= 0xc0 && c <= 0xdf {
-		return 2;
-	} else if c >= 0xe0 && c <= 0xef {
-		return 3;
-	} else {
-		return 4;
+// isName reports whether s, the text of an Ident or TypeIdent token, is a
+// name.
+pub fn isName(s: string) bool {
+	for i, r in s {
+		if r >= 0x80 && !unicode.isLetter(r) && !(unicode.isDigit(r) && i > 0) {
+			return false;
+		}
 	}
+	return true;
+}
+
+// nameProblem returns the error for the first character of s that is not
+// ASCII and belongs in no name.
+pub fn nameProblem(s: string) ?string {
+	for r in s.runes() {
+		if r >= 0x80 && !unicode.isLetter(r) && !unicode.isDigit(r) {
+			return Some(blankError(r).unwrap(nameError(r)));
+		}
+	}
+	return None;
+}
+
+// form returns the name and the rest of line if it is a #form, which the
+// lexer reads as a comment: #build linux. The build command and the
+// checker both read one with it.
+pub fn form(line: string) ?(string, string) {
+	if len(line) < 2 || line[0] != '#' || !isLetter(line[1]) || strings.hasPrefix(line, "#embed(") {
+		return None;
+	}
+	var n = 1;
+	for n < len(line) && isIdentChar(line[n]) {
+		n++;
+	}
+	return Some((line[1:n], line[n:]));
+}
+
+// ByteOrderMark is the U+FEFF that may start a file.
+pub const ByteOrderMark = "\uFEFF";
+
+// charLen returns the length in bytes of the character at s[i], or 1 for a
+// byte that is not UTF-8.
+fn charLen(s: string, i: int) int {
+	if s[i] < 0x80 {
+		return 1;
+	}
+	return match utf8.decodeRune(s[i:]) {
+		Rune(_, n) => n,
+		_ => 1,
+	};
+}
+
+// blankError returns the error for r in a program's code, where r is
+// white space elsewhere, or not to be seen at all.
+fn blankError(r: rune) ?string {
+	if r == 0xa0 {
+		return Some("a no-break space (U+00A0) is not white space in a program: write a space");
+	}
+	if r == 0xfeff {
+		return Some("a byte order mark (U+FEFF) belongs at the start of a file: take it out");
+	}
+	if 0x200b <= r && r <= 0x200f || 0x202a <= r && r <= 0x202e || 0x2060 <= r && r <= 0x2064 {
+		return Some(`the invisible character ${codePoint(r)} is not white space in a program: take it out`);
+	}
+	if unicode.isSpace(r) {
+		return Some(`${codePoint(r)} is not white space in a program: write a space`);
+	}
+	return None;
+}
+
+// nameError returns the error for r, no letter, in a name or alone.
+fn nameError(r: rune) string {
+	val shown = if unicode.isPrint(r) { `${string(r)} (${codePoint(r)})` } else { codePoint(r) };
+	return match r {
+		0x201c | 0x201d | 0x201e | 0x201f | 0xab | 0xbb => `${shown} is no quote of a program: a string is between two "`,
+		0x2018 | 0x2019 | 0x201a | 0x201b => `${shown} is no quote of a program: a character is between two '`,
+		_ => if unicode.isDigit(r) {
+			`${shown} starts a name, which starts with a letter or _`
+		} else {
+			`${shown} is not a letter or a digit, and cannot be in a name`
+		},
+	};
+}
+
+// codePoint returns r as U+00A0.
+fn codePoint(r: rune) string {
+	return "U+" + hex(u32(r), 4);
+}
+
+// hex returns v in upper-case hexadecimal, of at least width digits.
+fn hex(v: u32, width: int) string {
+	var out = "";
+	var rest = v;
+	for rest > 0 || len(out) < width {
+		val d = int(rest & 15);
+		out = "0123456789ABCDEF"[d:d + 1] + out;
+		rest = rest >> 4;
+	}
+	return out;
 }
