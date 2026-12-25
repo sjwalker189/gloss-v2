@@ -1,0 +1,565 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The proof of reference page R.21. Every example of its tables goes this
+// way: the operands are read and classed, the row is looked for as the
+// page says, the formula of the row's case gives the words, and these are
+// compared with the bytes that glossasm makes of the same line. Where the
+// machine has LLVM's disassembler, it reads the words back, and what it
+// says is compared with the column in ARM's syntax.
+
+import std.fmt;
+import std.fs;
+import std.process;
+import std.regex;
+import std.text;
+import std.ui.html.*;
+
+fn init() {
+	areas.push(Area(name: "arm64proof", checks: {
+		"arm64-refused": arm64proofRefused,
+		"arm64-unchecked": arm64proofUnchecked,
+	}, fences: {
+		"arm64-case": arm64proofShow,
+		"arm64-def": arm64proofShow,
+	}, whole: [
+		Whole(name: "every arm64 row and opcode, by the page's formulas and by glossasm", holds: ["arm64-refused", "arm64-unchecked"], run: arm64proofExamples),
+	]));
+}
+
+// arm64proofShow shows a formula. A case has an address, #case-12.
+fn arm64proofShow(s: *Site, f: Fenced) Shown {
+	val shown = s.listing(f.body, pseudo(f.body), (if f.args == "" { "" } else { `**Case ${f.args}.** ` }) + f.caption);
+	return if f.args == "" { shown } else { Shown(node: <Div id={"case-" + f.args}>{shown.node}</Div>, text: shown.text) };
+}
+
+struct Arm64proofBench {
+	all: Arm64rowsAll,
+	defs: Map<string, Arm64formulaDef>,
+	cases: Map<int, List<Arm64formulaLine>>,
+	kept: Map<string, (Arm64formulaMade, Arm64rowsOne)>, // what has been made already
+	used: Map<string, bool>, // the base words that a formula has asked for: "REG ADD"
+}
+
+// arm64proofBench collects the formulas of the pages.
+fn arm64proofBench(s: *Site, all: Arm64rowsAll) Result<Arm64proofBench, string> {
+	var defs: Map<string, Arm64formulaDef> = {};
+	var cases: Map<int, List<Arm64formulaLine>> = {};
+	for p in s.pages {
+		for b in p.blocks {
+			if val Fence(info, body) = b {
+				val spec = info.cut("|").unwrap((info, "")).0.trim();
+				if spec == "arm64-def" {
+					for k, d in arm64formulaDefs(body)? {
+						defs[k] = d;
+					}
+				} else if val Some(n) = spec.cutPrefix("arm64-case ") {
+					val form = int.parse(n.trim()).mapErr(_ => `arm64-case ${n}: a number`)?;
+					if cases.get(form).isSome() {
+						return Err(`the case ${form} has two formulas`);
+					}
+					cases[form] = arm64formulaRead(body).mapErr(e => `the formula of case ${form}: ${e}`)?;
+				}
+			}
+		}
+	}
+	return Ok(Arm64proofBench(all: all, defs: defs, cases: cases, kept: {}, used: {}));
+}
+
+const arm64proofSlots = ["from", "reg", "from3", "to", "to2"];
+
+// arm64proofPlaces says which operand of the instruction each written one
+// is, by their number and the opcode.
+fn arm64proofPlaces(op: string, n: int, atomic: bool) Result<List<string>, string> {
+	val jump = arm64rowsTheme(op) == "Branches and addresses";
+	return match n {
+		0 => Ok([]),
+		1 => Ok(if jump || arm64operandsAmong(op, "WORD DWORD CLREX") { ["to"] } else { ["from"] }),
+		2 => Ok(if arm64operandsAmong(op, "CMP CMPW CMN CMNW TST TSTW FCMPS FCMPD FCMPES FCMPED") { ["from", "reg"] } else { ["from", "to"] }),
+		3 => Ok(if atomic { ["from", "to", "to2"] } else if arm64operandsAmong(op, "VTBL VTBX") { ["from", "from3", "to"] } else { ["from", "reg", "to"] }),
+		4 => Ok(["from", "reg", "from3", "to"]),
+		_ => Err(`${op} with ${n} operands`),
+	};
+}
+
+// An Arm64proofAsk is an example taken apart.
+struct Arm64proofAsk {
+	flag: string, // "-shared" or "-dynlink", or ""
+	op: string,
+	suffix: string,
+	slots: Map<string, Arm64operandsOne>,
+}
+
+impl Arm64proofBench {
+	fn read(self, example: string) Result<Arm64proofAsk, string> {
+		val flag, line = if example.startsWith("-") { example.cut(" ").unwrap((example, "")) } else { ("", example) };
+		val word, rest = line.cut(" ").unwrap((line, ""));
+		val op, suffix = word.cut(".").map(c => (c.0, "." + c.1)).unwrap((word, ""));
+		val parts = arm64operandsSplit(rest);
+		val places = arm64proofPlaces(op, len(parts), arm64rowsTheme(op) == "Atomic instructions" && len(parts) == 3)?;
+		var slots: Map<string, Arm64operandsOne> = {};
+		for i, p in places {
+			slots[p] = arm64operandsRead(parts[i], self.all.names)?;
+		}
+		if op == "RET" {
+			// Whatever is written, the return is through the memory form.
+			val r = slots.get("to").map(o => o.number("base")).unwrap(30);
+			slots["to"] = Arm64operandsOne(text: "RET", class: "ZOREG", value: Name("memory"), attrs: {"base": Int(r), "off": Int(0)});
+			return Ok(Arm64proofAsk(flag: flag, op: op, suffix: suffix, slots: slots));
+		}
+		for p in places {
+			val o = slots[p];
+			slots[p] = Arm64operandsOne(...o, class: self.classOf(op, suffix, p, o, flag));
+		}
+		// $0 is the zero register where the instruction has no form for it.
+		if val Some(o) = slots.get("from") {
+			val zero = arm64operandsAmong(op, "MOVD MOVW MOVWU MOVH MOVHU MOVB MOVBU SBC SBCW SBCS SBCSW ADC ADCW ADCS ADCSW FMOVD FMOVS MSR");
+			val isZero = match o.value {
+				Int(n) => o.text.startsWith("$") && n == 0,
+				_ => o.class == "FCON" && o.number("bits") == 0,
+			};
+			if zero && isZero {
+				slots["from"] = Arm64operandsOne(text: "ZR", class: "ZREG", value: Int(31), attrs: {});
+			}
+			// A shifted register beside the stack pointer is written as an
+			// extended one: there is no other form.
+			if o.class == "SHIFT" && ["reg", "to"].any(p => slots.get(p).map(x => x.class == "RSP").unwrap(false)) && o.number("kind") == 0 {
+				slots["from"] = Arm64operandsOne(...o, class: "EXTREG");
+			}
+		}
+		return Ok(Arm64proofAsk(flag: flag, op: op, suffix: suffix, slots: slots));
+	}
+
+	// classOf is the class of an operand, where the opcode has a say in it.
+	fn classOf(self, op: string, suffix: string, slot: string, o: Arm64operandsOne, flag: string) string {
+		if o.class == "TLS_LE" && flag == "-shared" {
+			return "TLS_IE";
+		}
+		if o.class == "VCONADDR" && flag == "-dynlink" {
+			return "GOTADDR";
+		}
+		if o.text.contains("(SB)") && arm64operandsAmong(op, "B BL RET") {
+			return "SBRA";
+		}
+		if slot == "from" && o.text.startsWith("$") {
+			if val Int(v) = o.value {
+				val add = arm64operandsAmong(op, "ADD ADDS SUB SUBS CMN CMP");
+				val and = arm64operandsAmong(op, "AND ORR EOR ANDS TST BIC EON ORN BICS");
+				val short = arm64operandsAmong(op, "MOVW ADDW ADDSW SUBW SUBSW CMNW CMPW ANDW ORRW EORW ANDSW TSTW BICW EONW ORNW BICSW");
+				var class = if short { arm64operandsConstant(v & 0xffffffff, 32) } else { o.class };
+				if class == "ADDCON2" && arm64operandsAmong(op, "ADDS ADDSW SUBS SUBSW") {
+					class = "LCON"; // two additions would set the flags twice
+				}
+				if (add || and || op == "MOVD") && (class == "LCON" || class == "VCON") {
+					class = arm64operandsLong(v);
+				}
+				return class;
+			}
+		}
+		if suffix == "" && (o.class.endsWith("AUTO") || o.class.endsWith("OREG") || o.class.contains("AUTO") || o.class.contains("OREG")) {
+			val off = o.number("off");
+			val kind = if o.class.contains("AUTO") { "LAUTO" } else { "LOREG" };
+			// Loads and stores: does it take a constant after the code?
+			val scale = match op {
+				"MOVB" | "MOVBU" => 0,
+				"MOVH" | "MOVHU" => 1,
+				"MOVW" | "MOVWU" | "FMOVS" => 2,
+				"MOVD" | "FMOVD" => 3,
+				"FMOVQ" => 4,
+				_ => -1,
+			};
+			val near = off >= -4095 && off <= 4095;
+			if scale >= 0 && !near && !(off % (1 << scale) == 0 && off >= 0 && off >> scale <= 0xfff) && !arm64proofSplits(off, scale) {
+				return kind + "POOL";
+			}
+			if arm64operandsAmong(op, "LDP LDPW STP STPW FLDPQ FSTPQ") && !near && !arm64proofSplits(off, 0) {
+				return kind + "POOL";
+			}
+		}
+		return o.class;
+	}
+
+	// find looks for the row, as the page says: the first that takes all
+	// the operands.
+	fn find(self, a: Arm64proofAsk) Result<Arm64rowsOne, string> {
+		val first = self.all.share.get(a.op).okOr(`${a.op} has no rows`)?;
+		val classes = arm64proofSlots.map(p => a.slots.get(p).map(o => o.class).unwrap("")).collect();
+		val row = self.all.rows.find(r => r.op == first && r.suffix == a.suffix && [0, 1, 2, 3, 4].all(i => r.classes[i] == classes[i] || r.classes[i] != "" && self.all.accepts.get(r.classes[i]).unwrap([]).contains(classes[i])));
+		return row.okOr(`no row of ${first} takes ${text.join(classes, ",")}`);
+	}
+
+	// made gives the words of an example, and the row they are made by.
+	fn made(self, example: string) Result<(Arm64formulaMade, Arm64rowsOne), string> {
+		if val Some(k) = self.kept.get(example) {
+			return Ok(k);
+		}
+		val a = self.read(example).mapErr(e => `${example}: ${e}`)?;
+		val row = self.find(a).mapErr(e => `${example}: ${e}`)?;
+		val lines = self.cases.get(row.form).okOr(`the case ${row.form} has no formula, and ${example} needs it`)?;
+		val out = arm64formulaDo(lines, self.scope(a, row)).mapErr(e => `${example}, case ${row.form}: ${e}`)?;
+		self.kept[example] = (out, row);
+		return Ok((out, row));
+	}
+
+	fn scope(self, a: Arm64proofAsk, row: Arm64rowsOne) Arm64formulaScope {
+		val slot = (n: string) => a.slots.get(n);
+		return Arm64formulaScope(
+			name: n => if arm64proofSlots.contains(n) {
+				Some(slot(n).map(o => o.value).unwrap(Absent))
+			} else {
+				match n {
+					"op" => Some(Arm64formulaValue.Name(a.op)),
+					"size" => Some(Arm64formulaValue.Int(row.size)),
+					"post" => Some(Arm64formulaValue.Bool(a.suffix == ".P")),
+					"pre" => Some(Arm64formulaValue.Bool(a.suffix == ".W")),
+					// The literal stands after the code, here behind the
+					// word 0 that ends it.
+					"there" => Some(Arm64formulaValue.Int(row.size + 4)),
+					"REG" | "IMM" | "MEM" => {
+						self.used[n + " " + a.op] = true;
+						self.all.base[n].get(a.op).map(w => Arm64formulaValue.Int(w))
+					},
+					_ => if self.all.opcodes.contains(n) || self.all.classes.contains(n) || arm64operandsShape(n).isSome() || self.all.names.special.contains(n) || self.all.names.system.get(n).isSome() || n.startsWith("ADDR") || n.startsWith("CALL") || n.startsWith("ARM64_") {
+						Some(Arm64formulaValue.Name(n))
+					} else {
+						None
+					},
+				}
+			},
+			attr: (of, name) => {
+				val o = match slot(of) {
+					Some(o) => o,
+					None => return Ok(if ["SP", "ZR", "R"].contains(name) { Bool(false) } else { Absent }),
+				};
+				return match name {
+					"SP" => Ok(Bool(o.class == "RSP" || o.text.contains("(RSP)"))),
+					"ZR" => Ok(Bool(o.class == "ZREG")),
+					"R" => Ok(Bool(["REG", "ZREG", "RSP"].contains(o.class))),
+					"class" => Ok(Name(o.class)),
+					_ => Ok(o.attrs.get(name).unwrap(Absent)),
+				};
+			},
+			index: (table, key) => {
+				self.used[table + " " + key] = true;
+				val of = self.all.base.get(table).unwrap(self.all.special.get(table).unwrap({}));
+				if table == "NEEDS" {
+					return self.all.needsReg.get(key).map(b => Arm64formulaValue.Bool(b)).okOr(`${table}[${key}]`);
+				}
+				return of.get(key).map(w => Arm64formulaValue.Int(w)).okOr(`${table} has no ${key}`);
+			},
+			call: (name, args) => match (name, args) {
+				("bitmask", [Int(v), Int(w)]) => Some(Ok(Int(arm64operandsBitmask(v, w)))),
+				("load", [Int(rd), Int(v), Int(w)]) => Some(Ok(Items(arm64operandsLoad(rd, v, w).map(x => Arm64formulaValue.Int(x)).collect()))),
+				_ => None,
+			},
+			defs: self.defs,
+		);
+	}
+}
+
+// arm64proofSplits says whether an offset is a part for an addition, of
+// 12 bits or 12 bits shifted by 12, and one for the load itself, of 12
+// bits times 1 << scale.
+fn arm64proofSplits(off: int, scale: int) bool {
+	val most = 0xfff << scale;
+	if off < 0 || off > 0xfff000 + most {
+		return false;
+	}
+	val near = max(off - most, off & (1 << scale - 1));
+	val far = min(off - (off >> scale & 0xfff) << scale, 0xfff000);
+	return near <= 0xfff || far & 0xfff == 0 && (off - far) & (1 << scale - 1) == 0;
+}
+
+// An Arm64proofSaid is what glossasm makes of an example.
+struct Arm64proofSaid {
+	bytes: string, // in hexadecimal, all of the function's
+	relocs: List<string>,
+}
+
+// arm64proofAssemble has glossasm assemble the examples, each in a
+// function of its own. It returns what it makes of each, and the lines
+// that it refuses, by the examples' places.
+fn arm64proofAssemble(s: *Site, name: string, flags: List<string>, list: List<string>) Result<(Map<int, Arm64proofSaid>, Map<int, string>), string> {
+	var src = "GLOBL ·tls(SB), 256, $8\n";
+	var after = "";
+	for i in arm64proofAfter {
+		after += `; L${4 * (i + 1)}: NOOP`;
+	}
+	for i, e in list {
+		// (516 is NOSPLIT and NOFRAME. What a branch goes to has to be there.)
+		src += `TEXT ·e${i}(SB), 516, $0; ${if e.contains(" M20") { "M20: NOOP; NOOP; NOOP; NOOP; NOOP; " } else { "" }}${e}${if arm64proofJumps(e) { after } else { "" }}` + "\n";
+	}
+	val lab = s.lab;
+	val file = fs.join(lab.dir, name + ".s");
+	fs.write(file, src).mapErr(e => e.error())?;
+	val out = lab.command(lab.dir, "linux/arm64", fs.join(lab.tools, "glossasm"), "-e", "-S", ...flags, "-o", fs.join(lab.dir, name + ".o"), file).env("GLOSS_EXPERIMENT", "simd").allowFailure().run().mapErr(e => failure(e))?;
+	var refused: Map<int, string> = {};
+	for m in regex.must(`(?m)^(.*?)${name}\.s:(\d+)(.*)$`).findAll(out.stderr) {
+		val line = int.parse(m.groupAt(2).unwrap("")).unwrap(0) - 2;
+		if refused.get(line).isNone() {
+			refused[line] = m.groupAt(1).unwrap("") + m.groupAt(3).unwrap("");
+		}
+	}
+	if out.code != 0 && len(refused) == 0 {
+		return Err(`glossasm: ${out.stderr}`);
+	}
+	var made: Map<int, Arm64proofSaid> = {};
+	var at = -1;
+	var bytes = "";
+	var relocs: List<string> = [];
+	for l in out.stdout.lines() {
+		if val Some(m) = regex.must(`^<unlinkable>\.e(\d+) STEXT`).find(l) {
+			at = int.parse(m.groupAt(1).unwrap("")).unwrap(-1);
+			bytes, relocs = "", [];
+		} else if !l.startsWith("\t") {
+			at = -1;
+		} else if at >= 0 {
+			if val Some(m) = regex.must(`^\t0x[0-9a-f]+ ((?:[0-9a-f]{2} )+) `).find(l) {
+				bytes += m.groupAt(1).unwrap("").replace(" ", "");
+			} else if val Some(m) = regex.must(`^\trel (.*)$`).find(l) {
+				relocs.push(m.groupAt(1).unwrap("").replace("<unlinkable>.", "·"));
+			}
+			made[at] = Arm64proofSaid(bytes: bytes, relocs: relocs);
+		}
+	}
+	return Ok((made, refused));
+}
+
+// arm64proofRefusals finds the examples that glossasm refuses, with what
+// it says. It is asked again without them, until it refuses none: a line
+// that cannot be read keeps it from looking at what the others mean.
+fn arm64proofRefusals(s: *Site, name: string, list: List<string>) Result<Map<int, string>, string> {
+	var out: Map<int, string> = {};
+	for {
+		var places: List<int> = [];
+		var some: List<string> = [];
+		for i, e in list {
+			if out.get(i).isNone() {
+				places.push(i);
+				some.push(e);
+			}
+		}
+		val _, refused = arm64proofAssemble(s, name, [], some)?;
+		if len(refused) == 0 {
+			return Ok(out);
+		}
+		for i, why in refused {
+			val at = places.get(i).okOr(`glossasm: ${why}`)?;
+			out[at] = why;
+		}
+	}
+}
+
+// How many instructions follow an example with a place in the code.
+const arm64proofAfter = 8;
+
+fn arm64proofJumps(example: string) bool {
+	return example.contains("(PC)") || regex.must(` [LM]\d+\b`).matches(example);
+}
+
+// arm64proofBytes is all of an example's function, by the page.
+fn arm64proofBytes(made: Arm64formulaMade, example: string) string {
+	var out = "";
+	val put = (v: int, size: int) => {
+		for i in size {
+			out += fmt.sprintf("%02x", v >> (8 * i) & 0xff);
+		}
+	};
+	for _ in (if example.contains(" M20") { 5 } else { 0 }) {
+		put(0xd503201f, 4); // what stands before the instruction
+	}
+	for w in made.words {
+		put(w, 4);
+	}
+	if arm64proofJumps(example) {
+		for _ in arm64proofAfter {
+			put(0xd503201f, 4);
+		}
+	}
+	if len(made.literals) > 0 {
+		put(0, 4);
+	}
+	for l in made.literals {
+		put(l.0, l.1);
+	}
+	return out + "0".repeat((32 - len(out) % 32) % 32);
+}
+
+fn arm64proofRelocs(made: Arm64formulaMade, a: Arm64proofAsk) List<string> {
+	return made.relocs.map(r => {
+		val o = a.slots.get(r.of);
+		val sym = match o.andThen(o => o.attrs.get("sym")) {
+			Some(Name(s)) => s,
+			_ => "",
+		};
+		val off = o.map(o => o.number("off")).unwrap(0);
+		return `0+${r.size} t=R_${r.kind} ${sym}+${off}`;
+	}).collect();
+}
+
+// arm64proofList is every example of the two tables, with what the page
+// says it is in ARM's syntax, and where it stands.
+fn arm64proofList(all: Arm64rowsAll) Result<List<(string, string, string)>, string> {
+	var out: List<(string, string, string)> = [];
+	for t in ["arm64-rows", "arm64-opcodes"] {
+		val _, lines = readWritten(`data/${t}.txt`)?;
+		for k in lines.keys().collect().sortedBy(text.compare) {
+			if lines[k][1].startsWith("`") {
+				out.push((codeOf(lines[k][1]).first().unwrap(""), codeOf(lines[k][2]).first().unwrap(""), `data/${t}.txt: ${k}`));
+			}
+		}
+	}
+	return Ok(out);
+}
+
+// arm64proofCompare holds what the page makes of examples to glossasm.
+fn arm64proofCompare(s: *Site, bench: Arm64proofBench, name: string, list: List<(string, string)>) Result<List<string>, string> {
+	var wrong: List<string> = [];
+	for flag in ["", "-shared", "-dynlink"] {
+		val some = list.filter(e => (if e.0.startsWith("-") { e.0.cut(" ").unwrap(("", "")).0 } else { "" }) == flag).collect();
+		if len(some) == 0 {
+			continue;
+		}
+		val said, refused = arm64proofAssemble(s, name + flag, if flag == "" { [] } else { [flag] }, some.map(e => e.0.trimPrefix(flag).trim()).collect())?;
+		for i, e in some {
+			if val Some(why) = refused.get(i) {
+				wrong.push(`${e.1}: glossasm refuses ${e.0}: ${why}`);
+				continue;
+			}
+			val result = bench.made(e.0);
+			if val Err(x) = result {
+				wrong.push(`${e.1}: ${x}`);
+				continue;
+			}
+			val made = result.expect("a formula's words").0;
+			if made.refused != "" {
+				wrong.push(`${e.1}: the page's formula refuses ${e.0}: ${made.refused}`);
+				continue;
+			}
+			if len(refused) > 0 {
+				continue; // it says nothing of the others
+			}
+			val got = said.get(i).unwrap(Arm64proofSaid(bytes: "nothing", relocs: []));
+			val want = arm64proofBytes(made, e.0);
+			if got.bytes != want {
+				wrong.push(`${e.1}: ${e.0}: the page's formula gives ${want}, and glossasm ${got.bytes}`);
+			}
+			val relocs = arm64proofRelocs(made, (bench.read(e.0)?));
+			if text.join(relocs, "; ") != text.join(got.relocs, "; ") {
+				wrong.push(`${e.1}: ${e.0}: the page's formula has the relocations ${relocs}, and glossasm ${got.relocs}`);
+			}
+		}
+	}
+	return Ok(wrong);
+}
+
+fn arm64proofExamples(s: *Site) Result<List<string>, string> {
+	val all = arm64rowsRead(s)?;
+	val bench = arm64proofBench(s, all)?;
+	val list = arm64proofList(all)?;
+	var wrong = arm64proofCompare(s, bench, "arm64rows", list.map(e => (e.0, e.2)).collect())?;
+	// An example of a row is made by that row, and one of an opcode has it.
+	for e in list {
+		if val Ok((made, row)) = bench.made(e.0) {
+			val key = e.2.cut(": ").unwrap(("", "")).1;
+			val op = (bench.read(e.0)?).op;
+			if key != (if e.2.startsWith("data/arm64-rows") { row.key() } else { op }) {
+				wrong.push(`${e.2}: ${e.0} uses the row ${row.key()}`);
+			}
+			if len(made.words) * 4 != row.size && !(row.size == 12 && len(made.words) == 2) {
+				wrong.push(`${e.2}: ${e.0} is ${len(made.words)} words, and the size in the row is ${row.size}`);
+			}
+		}
+	}
+	wrong.push(...arm64proofReadBack(s, bench, list)?);
+	for r in all.rows {
+		if bench.cases.get(r.form).isNone() {
+			wrong.push(`the row ${r.key()} has the case ${r.form}, for which no page has a formula`);
+		}
+	}
+	for n in bench.cases.keys() {
+		if !all.rows.any(r => r.form == n) {
+			wrong.push(`a page has a formula for the case ${n}, which no row has`);
+		}
+	}
+	return Ok(wrong);
+}
+
+// arm64proofReadBack has the disassembler read the words that the page
+// makes of the examples, and compares it with the column in ARM's syntax.
+fn arm64proofReadBack(s: *Site, bench: Arm64proofBench, list: List<(string, string, string)>) Result<List<string>, string> {
+	val found = arm64objdumpFind();
+	if val Err(why) = found {
+		s.notes.push(`SKIPPED: reading the examples of arm64 back with a disassembler (${why})`);
+		return Ok([]);
+	}
+	var words: List<List<int>> = [];
+	for e in list {
+		words.push(bench.made(e.0).map(m => m.0.words).unwrap([]));
+	}
+	val said = arm64objdumpRead(s, (found?).0, "arm64back", words)?;
+	var wrong: List<string> = [];
+	for i, e in list {
+		// (What is not an instruction has nothing in the column.)
+		val none = e.1 == "" && (said[i] == "" || e.0.startsWith("WORD ") || e.0.startsWith("DWORD "));
+		if said[i] != e.1 && !none {
+			wrong.push(`${e.2}: ${e.0} is "${e.1}" on the page, and LLVM reads "${said[i]}"`);
+		}
+	}
+	return Ok(wrong);
+}
+
+// arm64proofRefused holds {{check arm64-refused}}: an instruction that
+// both the page and glossasm refuse.
+fn arm64proofRefused(s: *Site, t: Checked) Result<List<string>, string> {
+	val bench = arm64proofBench(s, arm64rowsRead(s)?)?;
+	val list = t.table.rows.map(r => codeOf(r[0]).first().unwrap("")).collect();
+	val refused = arm64proofRefusals(s, "arm64refused", list)?;
+	var wrong: List<string> = [];
+	for i, e in list {
+		if refused.get(i).isNone() {
+			wrong.push(`glossasm accepts ${e}`);
+		}
+		if val Ok((made, _)) = bench.made(e) {
+			if made.refused == "" {
+				wrong.push(`the page's formula accepts ${e}`);
+			}
+		}
+	}
+	return Ok(wrong);
+}
+
+// arm64proofUnchecked holds {{check arm64-unchecked}}: an instruction
+// that the page refuses or has other words for, those that glossasm makes
+// of it, and the opcodes for which it is so.
+fn arm64proofUnchecked(s: *Site, t: Checked) Result<List<string>, string> {
+	val bench = arm64proofBench(s, arm64rowsRead(s)?)?;
+	val list = t.table.rows.map(r => codeOf(r[0]).first().unwrap("")).collect();
+	val said, refused = arm64proofAssemble(s, "arm64unchecked", [], list)?;
+	var wrong: List<string> = [];
+	for i, e in list {
+		if val Some(why) = refused.get(i) {
+			wrong.push(`glossasm refuses ${e}: ${why}`);
+			continue;
+		}
+		val want = codeOf(t.table.rows[i][1]).first().unwrap("");
+		if val Ok((made, _)) = bench.made(e) {
+			if made.refused == "" && arm64rowsHex(made.words) == want {
+				wrong.push(`the page's formula gives the same for ${e}`);
+			}
+		}
+		val got = said.get(i).map(g => g.bytes).unwrap("");
+		var words: List<string> = [];
+		for var at = 0; at + 8 <= len(got) && got[at:at + 8] != "1f2003d5"; at += 8 {
+			words.push(got[at + 6:at + 8] + got[at + 4:at + 6] + got[at + 2:at + 4] + got[at:at + 2]);
+		}
+		val zero = text.join(words[len(want.words().collect()):], "").replace("0", "");
+		if text.join(words[:len(want.words().collect())], " ") != want || zero != "" {
+			wrong.push(`glossasm makes ${text.join(words, " ")} of ${e}, and the page says ${want}`);
+		}
+	}
+	return Ok(wrong);
+}
