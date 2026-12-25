@@ -1879,6 +1879,14 @@ nothing gives a type, an integer constant is an `int`, a
 floating-point one an `f64`, a character a `rune`, a string a
 `string` and a boolean a `bool`.
 
+A constant is a value and not a variable: it has no address. `&K` is
+an error, as is calling a `&self` method on it or taking one as a
+value (`K.grow`), for a constant of another package (`&math.Pi`), a
+type's own (`&i8.Max`) and a constant parameter too. Point to a
+variable that has its value: `var v = K;` and `&v`, or a `val` of it,
+which is a variable once its address is taken
+([Variables](#variables)).
+
 ```gloss
 import std.fmt;
 
@@ -1898,6 +1906,23 @@ fn main() {
 4 4 12.676506002282293 100 12
 ```
 
+```gloss-error
+import std.math;
+
+const Limit = 100;
+
+fn main() {
+	val p = &Limit;
+	val q = &math.Pi;
+	_, _ = p, q;
+}
+```
+
+```output
+cannot take the address of Limit: Limit is a constant: point to a variable that has its value (var v = Limit; then &v)
+cannot take the address of math.Pi: math.Pi is a constant
+```
+
 A `const` whose value is not a constant expression (a call of a
 function, a list, a map, a struct or an enum value) is a **computed
 constant**. Its value is worked out once, when the program starts,
@@ -1905,7 +1930,8 @@ with the package's variables and in the same order
 ([Packages and programs](#packages-and-programs)). After that nothing
 changes it: the name cannot be assigned, nor a field or an element
 reached through it, nor its address taken, nor a method called on it
-that takes `&self`. It is how a package names an error, a table or a
+that takes `&self`, nor an array sliced, since the slice shares its
+elements (`var v = Table;` and `v[:]`). It is how a package names an error, a table or a
 default value.
 
 A computed constant is a value of the running program, so it cannot

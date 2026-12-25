@@ -534,6 +534,14 @@ it says; each is an error now, or does what docs/reference.md says.
   `&x` is an `int`, no longer a `u8` where one is wanted, nor an array's
   length: write `val x: u8 = 1`, or give the pointer a variable of its
   own.
+- **A constant has no address** (docs/reference.md, Constants). `&K`,
+  where `K` is declared with `const`, in this package or another,
+  pointed to a copy, and `K.grow()` changed one where `grow` takes
+  `&self` and returns something: what was stored there was lost. Both
+  are errors, as they were for a computed constant (`const Primes = [2,
+  3]`). Give the pointer a variable: `var v = K;` and `&v`. An array
+  that is a computed constant can't be sliced any more either, since
+  what is stored in the slice changed the constant.
 - **Type arguments satisfy the constraints** (docs/reference.md,
   Constraints). They were checked for a generic function and not for a
   generic type: with `struct Set<T comparable>`, `Set<List<int>>` was
