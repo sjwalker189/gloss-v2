@@ -141,6 +141,8 @@ A term is explained in full where it first appears. This page has a short defini
 | loop header | | 4.4 | The block through which a loop is entered. |
 | sparse set | | 4.4 | A set of small numbers in two arrays that is emptied in one step. |
 | rewrite rule | rule | 4.6 | A pattern of values and what replaces it, with a condition: `(Add64 x (Const64 [0])) => x`. |
+| root operation | | 4.6 | The outermost operation of a rule's left side: the rule is tried only for values with it. |
+| rename | | 4.6 | A rewrite rule that changes the operation of a value and nothing else: `(AddPtr ...) => (ADDQ ...)`. |
 | fixed point | | 4.6 | The state in which another round changes nothing. |
 | intrinsic | | 4.11 | A function whose call the compiler replaces by an operation. |
 | copy | | 4.12 | A value that is another value. Passes leave copies behind, and a later one removes them. |
