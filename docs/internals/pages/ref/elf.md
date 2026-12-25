@@ -65,4 +65,4 @@ The linker also knows numbers for other systems and machines, and one for each r
 
 ## How the page is checked
 
-The table has every name of these groups that the linker's code uses, with the value that the source gives it. A name without a group fails the check. `docs/internals/gen/execsread.gl` reads the headers, the sections and the symbols of the two executables, and looks up every type, flag, binding, machine and version in the table. One that is not there fails, and so does a wrong word under *Seen*. The values that no executable has are compared with the source only.
+The table has every name of these groups that the linker's code uses, with the value that the source gives it. A name without a group fails the check. `docs/internals/gen/execsread.gl` reads the headers, the sections, the notes and the symbols of the two executables, and looks up every type, flag, binding, machine and version in the table. One that is not there fails, and so does a wrong word under *Seen*. The values that no executable has are compared with the source only.
