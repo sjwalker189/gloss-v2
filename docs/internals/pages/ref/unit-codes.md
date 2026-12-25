@@ -140,6 +140,10 @@ The parameter and the result of `area` have the locals 0 and 1, `.t1` is 2 and `
 
 The back end does not read the list of imports in `Pkg`, which is copied for the importer, nor the field *generic* of `ObjType`. That is for the importer too, which would otherwise not know that these functions are methods.
 
+### Whose dictionary
+
+A place in a dictionary, as `derived` in `typ`, says nothing of whose it is. It is that of the object that is being read: the `Obj`, `ObjExt` and `ObjDict` of one number, the bodies that this `ObjExt` names, and the functions without a name in those. An element of `Type` that has such a place is made of type parameters itself. It is in the list `derived` of an object, and has that object's.
+
 ## The codes
 
 The names are those of the source. The codes of types, objects and constants are in `pkgbits/codes.gl`, the others in `noder/codes.gl` and once more in `unified/codes.gl`, and the check compares the two. Those that begin with `exprGloss`, and `TypeGlossArrayOf` and `ObjOverload`, are Gloss's own; the others come from Go.
@@ -155,7 +159,7 @@ The back end writes it when it has compiled the package. It copies elements out 
 - Element 1 of `Meta` is `ExportRoot`.
 - An object of another package that is needed is there whole, copied from that package's file. The kind `ObjStub` is left for what `builtin` and `unsafe` declare.
 - In `ObjExt`, the package's own functions and types have been compiled. A function has the first form of `funcExt`, without a body, and *index* is the symbol's number in the object where it was -1. A generic function keeps its body, for it is compiled where it is used.
-- The section `Body` has the functions that may be inlined, which `ExportRoot` lists, those that are generic, and the functions without a name inside both.
+- The section `Body` has the functions that may be inlined, which `ExportRoot` lists, those that are generic, and the functions without a name inside both. The list has the symbol of a function without its package: `f`, `T.m` for a method, or `(*T).m` if its receiver is a pointer, with `[...]` after `T` if the type has arguments. A reader needs the object of `f` or `T` before it can read the body, which begins with the parameters.
 - The path of the package itself is written out, not empty.
 - An element of `Pkg` has references that no field uses. Each time one is copied, the back end adds the path to the end of its list of references and leaves those that were there. So the path is the last reference, and a package that has been handed on through four others names it four times more than it has to.
 
@@ -181,7 +185,7 @@ No file has them. The front end always leaves them out. The back end puts them i
 
 ## What does not occur
 
-A reader has to be ready for all of the above. But these are in no unit and no export data of the tree, nor in those of the running program and of `running/unitform.gl`, a program made of what the tree does not use. If you have only Gloss's own front end to read from, you can leave out what it never writes. *is there* and *is empty* are said of a list, 1 and 0 of a bool.
+A reader has to be ready for all of the above. But these are in no unit and no export data of the tree, nor in those of the running program and of `running/unitform.gl`, a program made of what the tree does not use. If you have only Gloss's own front end to read from, you can leave out what it never writes. *is there* and *is empty* are said of a list, 1 and 0 of a bool. *each* and *no* are said of a list whose length stands elsewhere: that it had something, or nothing.
 
 {{table unit-never}}
 
