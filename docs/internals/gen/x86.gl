@@ -1,0 +1,239 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Reference pages R.23 and R.24: the instructions of amd64. This file
+// reads the assembler's tables from its source. x86enc.gl encodes an
+// instruction by them and by the formulas of data/, as the pages say it
+// is done; x86ex.gl makes an example for each row, and holds what comes
+// out to the assembler and to a disassembler.
+
+import std.fmt;
+import std.regex;
+import std.text;
+
+const x86dir = "compiler/lib/internal/obj/x86/";
+
+// An X86Line is a line of a list of forms: which operands it takes, the
+// case that writes them, and how many bytes of the instruction's row
+// belong to it.
+struct X86Line {
+	operands: List<string>,
+	zcase: string,
+	step: int,
+}
+
+// An X86Row is an instruction: its list of forms, its prefix, and the
+// bytes of its row, which the lines share out.
+struct X86Row {
+	name: string,
+	list: string,
+	prefix: string,
+	bytes: List<int>,
+	parts: List<string>, // the same bytes as the source writes them
+	wide: bool, // whether it is of the table of VEX and EVEX
+}
+
+// An X86Move is a row of the second table, of moves to and from special
+// registers.
+struct X86Move {
+	name: string,
+	operands: List<string>,
+	zcase: string,
+	bytes: List<int>,
+	parts: List<string>,
+}
+
+struct X86 {
+	classes: List<string>, // the operand classes, in the order of their numbers
+	cases: List<string>, // the cases, likewise
+	prefixes: List<(string, int)>,
+	covers: Map<string, bool>, // "from > to"
+	lists: List<(string, List<X86Line>)>,
+	rows: List<X86Row>,
+	moves: List<X86Move>,
+	values: Map<string, int>, // the constants that rows are written with
+}
+
+impl X86 {
+	fn list(self, name: string) List<X86Line> {
+		return self.lists.find(l => l.0 == name).map(l => l.1).unwrap([]);
+	}
+
+	fn covered(self, from: string, to: string) bool {
+		return from == to || self.covers.get(from + " > " + to).isSome();
+	}
+}
+
+var x86read: Option<X86> = None;
+
+// x86of reads the tables, once.
+fn x86of(root: string) Result<X86, string> {
+	if val Some(x) = x86read {
+		return Ok(x);
+	}
+	val asm = sourceOf(root, x86dir + "asm6.gl")?;
+	val avx = sourceOf(root, x86dir + "avx_optabs.gl")?;
+	val evex = sourceOf(root, x86dir + "evex.gl")?;
+	var values: Map<string, int> = {};
+	for src in [asm, evex] {
+		x86constants(src, &values)?;
+	}
+	val known = (prefix: string) => values.keys().collect().filter(k => k.startsWith(prefix)).collect();
+	val order = (names: List<string>) => names.sortedBy((a, b) => values[a] - values[b]);
+	val lists = x86lists(asm)?;
+	var x = X86(
+		classes: order(known("y")),
+		cases: order(known("z")),
+		prefixes: order(known("p")).map(n => (n, values[n])).collect(),
+		covers: {},
+		lists: lists.concat(x86lists(avx)?),
+		rows: [],
+		moves: x86moves(asm, values)?,
+		values: values,
+	);
+	if len(x.classes) != values["ymax"] + 1 || len(x.cases) != values["zmax"] + 1 {
+		return Err(`${x86dir}asm6.gl: ${len(x.classes)} classes and ${len(x.cases)} cases were read, and it counts ${values["ymax"]} and ${values["zmax"]}`);
+	}
+	val pairs = regex.must(`(?m)^\tycover\[(\w+) \* ymax \+ (\w+)\] = 1;`).findAll(asm).collect();
+	if len(pairs) != asm.count("\n\tycover[") {
+		return Err(`${x86dir}asm6.gl: ${len(pairs)} pairs of ycover were read of ${asm.count("\n\tycover[")}`);
+	}
+	for m in pairs {
+		x.covers[m.groupAt(1).unwrap("") + " > " + m.groupAt(2).unwrap("")] = true;
+	}
+	x.rows = x86rows(asm, avx, values)?;
+	for r in x.rows {
+		if r.list != "nil" && len(x.list(r.list)) == 0 {
+			return Err(`${x86dir}: ${r.name} has the list ${r.list}, which was not read`);
+		}
+	}
+	x86read = Some(x);
+	return Ok(x);
+}
+
+// x86constants reads the lines NAME = VALUE; of the const blocks.
+fn x86constants(src: string, values: *Map<string, int>) Result<void, string> {
+	for m in regex.must(`(?m)^\t(\w+) *= ([^;"{}]+);`).findAll(src) {
+		val name = m.groupAt(1).unwrap("");
+		val v = match x86value(m.groupAt(2).unwrap(""), *values) {
+			Ok(v) => v,
+			Err(_) => continue, // an assignment in a function
+		};
+		if values.get(name).isNone() {
+			(*values)[name] = v;
+		}
+	}
+	return Ok(());
+}
+
+// x86value works out a constant: numbers and names with | and <<.
+fn x86value(expr: string, values: Map<string, int>) Result<int, string> {
+	var all = 0;
+	for part in expr.split("|") {
+		val w = part.trim();
+		if val Some((a, b)) = w.cut("<<") {
+			all |= x86value(a, values)? << x86value(b, values)?;
+			continue;
+		}
+		if val Some(v) = values.get(w) {
+			all |= v;
+			continue;
+		}
+		val hex = w.toLower().cutPrefix("0x");
+		all |= (match hex {
+			Some(h) => int.parse(s: h, base: 16),
+			None => int.parse(w),
+		}).mapErr(_ => `${w}: neither a number nor a constant`)?;
+	}
+	return Ok(all);
+}
+
+// x86lists reads the lists of forms of a file, in both ways of writing a
+// line.
+fn x86lists(src: string) Result<List<(string, List<X86Line>)>, string> {
+	val one = regex.must(`^\t[({](?:zcase: )?(\w+), (?:zoffset: )?(\d+), (?:args: )?ArgList\(\[([\w, ]*)\]\)[)}],`);
+	var out: List<(string, List<X86Line>)> = [];
+	var name = "";
+	var lines: List<X86Line> = [];
+	for l in src.lines() {
+		if val Some(m) = regex.must(`^var (\w+) = List<Ytab>\(\[$`).find(l) {
+			name = m.groupAt(1).unwrap("");
+			lines = [];
+		} else if name != "" && l == "]);" {
+			out.push((name, lines));
+			name = "";
+		} else if name != "" && !l.trim().startsWith("//") && l.trim() != "" {
+			val m = one.find(l).okOr(`${x86dir}: ${name}: the line ${l.trim()} was not understood`)?;
+			lines.push(X86Line(operands: m.groupAt(3).unwrap("").split(", ").filter(s => s != "").collect(), zcase: m.groupAt(1).unwrap(""), step: int.parse(m.groupAt(2).unwrap("")).unwrap(0)));
+		}
+	}
+	return if len(out) == src.count(" = List<Ytab>([") { Ok(out) } else { Err(`${x86dir}: ${len(out)} lists of forms were read of ${src.count(" = List<Ytab>([")}`) };
+}
+
+// x86name is an instruction's name as the assembler reads it: the
+// constant without its A, or, for one that every machine has, obj.acall,
+// in capitals.
+fn x86name(constant: string) string {
+	return if val Some(n) = constant.cutPrefix("obj.a") { n.toUpper() } else { constant.trimPrefix("A") };
+}
+
+fn x86bytes(list: string, values: Map<string, int>) Result<(List<int>, List<string>), string> {
+	val parts = list.split(",").map(s => s.trim()).filter(s => s != "").collect();
+	var out: List<int> = [];
+	for p in parts {
+		out.push(x86value(p, values)?);
+	}
+	return Ok((out, parts));
+}
+
+// x86rows reads both tables of instructions.
+fn x86rows(asm: string, avx: string, values: Map<string, int>) Result<List<X86Row>, string> {
+	var out: List<X86Row> = [];
+	val said = regex.must(`Array<Optab, (\d+)>\(\[`);
+	for m in regex.must(`(?m)^\t\t\((obj\.a\w+|A\w+), (\w+), (\w+), OpBytes\(\[([^\]]*)\]\)\),`).findAll(asm) {
+		val name = m.groupAt(1).unwrap("");
+		if name == "obj.axxx" {
+			continue;
+		}
+		val bytes, parts = x86bytes(m.groupAt(4).unwrap(""), values)?;
+		out.push(X86Row(name: x86name(name), list: m.groupAt(2).unwrap(""), prefix: m.groupAt(3).unwrap(""), bytes: bytes, parts: parts, wide: false));
+	}
+	// (Besides the rows it has an empty one at each end.)
+	val narrow = said.find(asm).andThen(m => m.groupAt(1)).unwrap("");
+	if fmt.sprint(len(out) + 2) != narrow {
+		return Err(`${x86dir}asm6.gl: ${len(out)} instructions were read, and optab has ${narrow} entries with the two at its ends`);
+	}
+	val before = len(out);
+	for m in regex.must(`(?s)\n\t\{as: (A\w+), ytab: (\w+), prefix: (\w+), op: OpBytes\(\[(.*?)\]\)\},`).findAll(avx) {
+		val bytes, parts = x86bytes(m.groupAt(4).unwrap(""), values)?;
+		out.push(X86Row(name: x86name(m.groupAt(1).unwrap("")), list: m.groupAt(2).unwrap(""), prefix: m.groupAt(3).unwrap(""), bytes: bytes, parts: parts, wide: true));
+	}
+	val wide = said.find(avx).andThen(m => m.groupAt(1)).unwrap("");
+	if fmt.sprint(len(out) - before) != wide {
+		return Err(`${x86dir}avx_optabs.gl: ${len(out) - before} instructions were read, and avxOptab has ${wide}`);
+	}
+	return Ok(out);
+}
+
+// x86moves reads the second table, ymovtab.
+fn x86moves(asm: string, values: Map<string, int>) Result<List<X86Move>, string> {
+	val _, rest = asm.cut("var ymovtab = List<Movtab>([\n").okOr(`${x86dir}asm6.gl has no ymovtab`)?;
+	val body = rest.cut("\n]);").unwrap((rest, "")).0;
+	val one = regex.must(`^\t\((A\w+), (\w+), (\w+), (\w+), (\w+), Array<u8, 4>\(\[([^\]]*)\]\)\),$`);
+	var out: List<X86Move> = [];
+	var comment = false;
+	for l in body.lines() {
+		comment = comment || l.trim().startsWith("/*");
+		if !comment && l.trim() != "" && !l.trim().startsWith("//") && !l.startsWith("\t(0, 0,") {
+			val m = one.find(l).okOr(`${x86dir}asm6.gl: ymovtab: the line ${l.trim()} was not understood`)?;
+			val word = (i: int) => m.groupAt(i).unwrap("");
+			val bytes, parts = x86bytes(word(6), values)?;
+			out.push(X86Move(name: x86name(word(1)), operands: [word(2), word(3), word(4)].filter(o => o != "ynone").collect(), zcase: word(5), bytes: bytes, parts: parts));
+		}
+		comment = comment && !l.contains("*/");
+	}
+	return Ok(out);
+}

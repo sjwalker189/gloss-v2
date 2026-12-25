@@ -1,0 +1,275 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The examples of amd64 read back by LLVM's disassembler, which shares
+// nothing with Gloss's assembler. What it says is kept in
+// measured/x86.txt, with the bytes it was asked about (gloss run ./gen
+// -measure -area x86), so that a machine without LLVM can still see
+// whether the bytes are those. x86disAgrees holds the operands that it
+// reads to those of the example.
+
+import std.fmt;
+import std.fs;
+import std.process;
+import std.regex;
+import std.text;
+
+const x86disVersion = "LLVM version 22.";
+
+// x86disTool finds llvm-mc of the version that measured/x86.txt is from:
+// another one may write an instruction in another way.
+fn x86disTool() Option<string> {
+	for t in ["llvm-mc", "/opt/homebrew/opt/llvm@22/bin/llvm-mc", "/usr/lib/llvm-22/bin/llvm-mc"] {
+		if val Ok(o) = process.run(t, "--version") {
+			if o.stdout.contains(x86disVersion) {
+				return Some(t);
+			}
+		}
+	}
+	return None;
+}
+
+const x86disFeatures = "+mmx,+x87,+sse4.2,+aes,+pclmul,+sha,+avx2,+fma,+f16c,+bmi,+bmi2,+lzcnt,+popcnt,+movbe,+adx,+rdrnd,+rdseed,+rdpid,+fsgsbase,+cldemote,+clflushopt,+clwb,+waitpkg,+rtm,+xsave,+xsaves,+xsavec,+xsaveopt,+invpcid,+pku,+prfchw,+avx512f,+avx512cd,+avx512bw,+avx512dq,+avx512vl,+avx512ifma,+avx512vbmi,+avx512vbmi2,+avx512vnni,+avx512bitalg,+avx512vpopcntdq,+vaes,+vpclmulqdq,+gfni,+cx16,+fxsr,+sahf";
+
+// x86disRead gives what LLVM reads in the bytes of each instruction, in
+// Intel's way of writing. It fails if one is not read as a single
+// instruction, or if LLVM's own encoder makes other bytes of it: that
+// shows a prefix that does nothing.
+fn x86disRead(tool: string, all: List<(string, string)>) Result<List<string>, string> {
+	// Two interrupts stand after each.
+	val mark = ["0xcd 0x5a", "0xcd 0x5b"];
+	val input = text.join(all.map(a => text.join(a.1.words().map(w => "0x" + w), " ") + "\n" + text.join(mark, "\n") + "\n"), "");
+	val out = process.command(tool, "--disassemble", "-triple=x86_64", "-output-asm-variant=1", "-mattr=" + x86disFeatures, "--show-encoding").input(input).run().mapErr(e => e.error())?;
+	val encoded = regex.must(`encoding: \[(.*)\]`);
+	var got: List<string> = [];
+	var here: List<string> = [];
+	var bytes = "";
+	var wrong: List<string> = [];
+	for l in out.stdout.lines() {
+		val what, note = l.cut("#").unwrap((l, ""));
+		val said = text.join(what.words(), " ");
+		if said == "int 90" {
+			continue;
+		}
+		if said != "int 91" {
+			if said != "" {
+				here.push(said);
+				bytes += encoded.find(note).andThen(m => m.groupAt(1)).unwrap("").replace("0x", "").replace(",", " ");
+			}
+			continue;
+		}
+		val key, was = all.get(len(got)).unwrap(("", ""));
+		// (A place that the linker fills in, or a jump, is a letter there.)
+		val same = bytes == was || regex.must(`[A-Z]`).matches(bytes) || x86disLoose.contains(key.cut(".").unwrap((key, "")).0);
+		if len(here) != 1 || !same {
+			wrong.push(`${key}: LLVM reads ${was} as ${here}, and would write ${bytes}`);
+		}
+		got.push(here.first().unwrap(""));
+		here = [];
+		bytes = "";
+	}
+	if len(got) != len(all) {
+		return Err(`LLVM read ${len(got)} instructions of ${len(all)}`);
+	}
+	return if len(wrong) == 0 { Ok(got) } else { Err(text.join(wrong.take(20), "\n")) };
+}
+
+// The instructions whose prefix 66 or REX.W changes nothing, so that
+// LLVM leaves it away.
+const x86disLoose = ["LEAVEW", "SYSENTER64", "STRW", "STRQ", "SLDTW", "SMSWW", "SMSWQ"];
+
+// x86disIntel writes an operand of Intel's in a way that both sides can be
+// brought to: a register by kind and number, the lowest byte of a
+// constant, or the parts of an address.
+fn x86disIntel(s: string) string {
+	val sizes = regex.must(`^(\w+ )?(byte|word|dword|qword|xmmword|ymmword|zmmword|tbyte|fword) ptr `);
+	val o = regex.must(`\{1to\d+\}`).replace(sizes.replace(s.trim(), ""), "").trim();
+	val name = (r: string) => {
+		for size in ["byte", "general"] {
+			val names = x86encKinds.find(k => k.0 == size).map(k => k.1.words().collect()).unwrap([]);
+			for i, n in names {
+				val l = n.toLower();
+				val spelled = if size == "byte" { [if i < 4 || i > 7 { l } else { ["spl", "bpl", "sil", "dil"][i - 4] }] } else if i < 8 { [l, "e" + l, "r" + l] } else { [l, l + "d", l + "w", l + "b"] };
+				if spelled.contains(r) {
+					return `r${i}`;
+				}
+			}
+		}
+		val st = r.replace("st(", "f").replace(")", "");
+		return if r == "st" { "f0" } else { st.replace("xmm", "x").replace("ymm", "y").replace("zmm", "z").replace("mm", "m") };
+	};
+	if val Some((seg, rest)) = o.cut("[") {
+		var base, index = "", "";
+		var scale = "1";
+		var plus = 0;
+		for t in rest.trimSuffix("]").replace(" - ", " + -").split(" + ") {
+			if val Some((by, r)) = t.cut("*") {
+				index = name(r);
+				scale = by;
+			} else if val Ok(n) = int.parse(t) {
+				plus += n;
+			} else if base == "" {
+				base = if t == "rip" { t } else { name(t) };
+			} else {
+				index = name(t);
+			}
+		}
+		return `${base} ${index} ${if index == "" { "1" } else { scale }} ${plus}`;
+	}
+	return if val Ok(n) = int.parse(o) { `$${n & 0xff}` } else { name(o) };
+}
+
+// x86disOurs writes an operand of the assembler's in the same way.
+fn x86disOurs(o: X86encOperand) string {
+	val name = (r: X86encReg) => match r.kind {
+		"" => "",
+		"byte" => `r${r.number}`,
+		"general" => `r${r.number}`,
+		"high" => ["ah", "ch", "dh", "bh"][r.number - 4],
+		"segment" => ["es", "cs", "ss", "ds", "fs", "gs"][r.number],
+		_ => `${r.kind.toLower()}${r.number}`,
+	};
+	return match o.kind {
+		Register => name(o.reg),
+		Registers => name(o.reg),
+		Constant => `$${o.value & 0xff}`,
+		Memory => `${name(o.reg)} ${name(o.index)} ${if o.index.kind == "" { 1 } else { o.scale }} ${o.value}`,
+		_ => "rip  1 0",
+	};
+}
+
+// x86disAgrees says whether LLVM reads the operands of an example as the
+// assembler's language has them: the other way round, the result first.
+fn x86disAgrees(name: string, ops: List<X86encOperand>, said: string) bool {
+	val _, rest = said.cut(" ").unwrap((said, ""));
+	var theirs: List<string> = [];
+	if rest != "" {
+		// The mask stands behind the result, or alone.
+		for o in rest.replace(" {k", ", {k").split(", ") {
+			theirs.push(x86disIntel(o.replace("{z}", "").replace("{", "").replace("}", "")));
+		}
+	}
+	var ours = ops.map(x86disOurs).collect();
+	if len(ops) == 0 || ops[len(ops) - 1].kind == X86encKind.Branch || name == "CALL" && ops[0].kind == X86encKind.Constant || name == "JMP" && ops[0].kind == X86encKind.Constant {
+		return true; // the operands are implied, or a place
+	}
+	val back = ours.reverse().collect();
+	var ways = [back];
+	val has = (names: List<string>) => names.any(n => name.startsWith(n));
+	if has(["CMP", "TEST", "XCHG"]) {
+		ways.push(ours);
+	}
+	if len(ours) == 3 && has(["CMPPD", "CMPPS", "CMPSD", "CMPSS"]) {
+		ways.push([ours[1], ours[0], ours[2]]);
+	}
+	if name.startsWith("F") {
+		// F0 is implied.
+		ways.push(back.filter(o => o != "f0").collect(), ours);
+		if name.endsWith("PP") {
+			ways.push([]); // and F1 with it
+		}
+	}
+	// The name says which table of the system it is.
+	ways.push(back.filter(o => !o.startsWith("table")).collect());
+	if has(["RO", "RC", "SA", "SH"]) && ours[0] == "$1" || name == "CALL" {
+		ways.push([ours[len(ours) - 1]]);
+	}
+	if name.startsWith("IMUL") && len(ours) == 2 {
+		ways.push([ours[1], ours[1], ours[0]]);
+	}
+	if has(["VCMP", "VPCMP"]) && ours[0].startsWith("$") {
+		ways.push(back[:len(back) - 1]); // the constant is in the name
+	}
+	if has(["VGATHERPF", "VSCATTERPF"]) {
+		ways.push(ours);
+	}
+	if has(["IN", "OUT"]) && len(ours) == 1 {
+		return theirs.contains(ours[0]);
+	}
+	return ways.any(w => text.join(w, ", ") == text.join(theirs, ", "));
+}
+
+// x86disReason says why LLVM is not asked about an example.
+fn x86disReason(d: X86exDone) string {
+	val name = d.ex.row;
+	if d.bytes == "" {
+		return "no bytes";
+	}
+	if ["BYTE", "WORD", "LONG", "QUAD"].contains(name) {
+		return "data, and no instruction";
+	}
+	if ["LOCK", "REP", "REPN", "XACQUIRE", "XRELEASE"].contains(name) {
+		return "a prefix of the next instruction";
+	}
+	if name == "ICEBP" || ["FCOMD.3", "FCOMDP.3"].contains(d.ex.key) {
+		return "LLVM does not know it";
+	}
+	if name == "UD1" {
+		return "LLVM wants operands after it";
+	}
+	if ["BOUNDW", "PUSHAW", "POPAW"].contains(name) || d.ex.operands.any(o => ["CS", "SS", "DS", "ES"].contains(o)) && (name.startsWith("PUSH") || name.startsWith("POP")) || d.ex.operands.any(o => o.startsWith("TR") || o == "TR6") {
+		return "a processor in 64-bit mode does not have it";
+	}
+	return "";
+}
+
+fn x86disKey(d: X86exDone) string {
+	return "x86." + d.ex.key;
+}
+
+// x86disAsked are the examples for LLVM, each with its bytes.
+fn x86disAsked(root: string) Result<List<X86exDone>, string> {
+	val all = x86exAll(root)?;
+	return Ok(all.filter(d => d.ex.why == "" && x86disReason(d) == "").collect());
+}
+
+// x86disMeasure asks LLVM about each example, for measured/x86.txt.
+fn x86disMeasure(root: string) Result<List<(string, string)>, string> {
+	val tool = x86disTool().okOr(`no llvm-mc of ${x86disVersion} here`)?;
+	val all = x86disAsked(root)?;
+	val got = x86disRead(tool, all.map(d => (d.ex.key, d.bytes)).collect())?;
+	var out: List<(string, string)> = [("x86.llvm", x86disVersion.trimSuffix("."))];
+	for i, d in all {
+		out.push((x86disKey(d), d.bytes + " : " + got[i]));
+	}
+	return Ok(out);
+}
+
+// x86disWhole holds what measured/x86.txt has to the examples: the bytes,
+// and the operands that LLVM read. If LLVM is here it is asked again.
+fn x86disWhole(s: *Site) Result<List<string>, string> {
+	val all = x86disAsked(s.root)?;
+	val again = "(gloss run ./gen -measure -area x86)";
+	var wrong: List<string> = [];
+	var known: Map<string, string> = {};
+	for d in all {
+		val bytes, said = s.measured.get(x86disKey(d)).unwrap("").cut(" : ").unwrap(("", ""));
+		if bytes != d.bytes {
+			wrong.push(`measured/x86.txt: ${d.ex.key}: LLVM was asked about ${if bytes == "" { "nothing" } else { bytes }}, and the bytes are ${d.bytes} ${again}`);
+		} else if !x86disAgrees(d.ex.row, d.ex.read(), said) {
+			wrong.push(`${d.ex.key}: ${d.ex.text()} is ${d.bytes}, which LLVM reads as ${said}`);
+		}
+		known[x86disKey(d)] = said;
+	}
+	for k in s.measured.keys() {
+		if k.startsWith("x86.") && k.contains(".") && known.get(k).isNone() && !["x86.llvm", "x86.date", "x86.commit", "x86.machine"].contains(k) {
+			wrong.push(`measured/x86.txt: ${k} is no example any more ${again}`);
+		}
+	}
+	if len(wrong) == 0 {
+		if val Some(tool) = x86disTool() {
+			val got = x86disRead(tool, all.map(d => (d.ex.key, d.bytes)).collect())?;
+			for i, d in all {
+				if got[i] != known[x86disKey(d)] {
+					wrong.push(`measured/x86.txt: ${d.ex.key}: LLVM reads ${got[i]} now, and not ${known[x86disKey(d)]} ${again}`);
+				}
+			}
+		} else {
+			s.notes.push(`SKIPPED: asking LLVM again about the examples of amd64 (no llvm-mc of ${x86disVersion} here); what it said before was compared`);
+		}
+	}
+	return Ok(if len(wrong) > 12 { wrong[:12].concat([`amd64 by LLVM: ${len(wrong)} are wrong`]) } else { wrong });
+}
