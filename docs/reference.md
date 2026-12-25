@@ -3404,7 +3404,9 @@ passed on as one (the `T` of a field `Set<T>`) must have a constraint
 that implies the other: every type it may stand for must satisfy it.
 A constraint may name the parameters before it and those of the type
 around it: the method `put<L List<T>>` of a `Box<int>` takes a
-`List<int>`.
+`List<int>`. It may name the type it is a constraint of, too:
+`struct Rec<T Less<Rec<T>>>` holds a `T` that is compared with such a
+`Rec`. An alias, `type A<T C> = ...`, can't be named so.
 
 An interface may list types in its body, `interface Number { ~int |
 ~f64; }`, to name such a constraint, and may combine them with
