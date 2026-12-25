@@ -1,0 +1,732 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The check of reference pages R.25 and R.27 against executables. The
+// linker's work is done backwards: from a function whose address the
+// symbol table gives, each relocation's row says which bits of the place
+// hold V and how V was made, so the address of the symbol it names comes
+// out. There the bytes have to be those of the symbol in its object,
+// apart from its own relocations, which are followed in turn. A row that
+// is wrong leads to a place that holds something else.
+
+import std.compress;
+import std.fmt;
+import std.regex;
+import std.sync;
+import std.text;
+
+fn init() {
+	areas.push(Area(name: "relocread", whole: [Whole(name: "the relocations and sections of the executables, by R.25 and R.27", holds: ["relocread-marks"], slow: true, run: relocreadAll)]));
+}
+
+// RelocreadBits is one "30-29 = V 13-12": bits of the place, and of V.
+struct RelocreadBits {
+	low: int, // in the place, from the lowest bit of its first byte
+	size: int,
+	from: int, // in V
+}
+
+struct RelocreadType {
+	name: string,
+	terms: List<(int, string)>, // the sum: +1 or -1, and S, Page(P), 16
+	bits: List<RelocreadBits>, // none for LEB128
+	orLess: bool, // V may also be -1, for a symbol that was left out
+}
+
+const relocreadTerms = ["S", "A", "P", "N", "Page(P)", "Sect(S)", "Unit(S)", "Index(S)"];
+
+// relocreadType reads the notation of a row.
+fn relocreadType(name: string, size: int, v: string, bits: string) Result<RelocreadType, string> {
+	var t = RelocreadType(name: name, terms: [], bits: [], orLess: v.endsWith(", or -1"));
+	var sign = 1;
+	for w in codeOf(v).first().unwrap("").split(" ") {
+		if w == "+" || w == "-" {
+			sign = if w == "+" { 1 } else { -1 };
+		} else if relocreadTerms.contains(w) || int.parse(w).isOk() {
+			t.terms.push((sign, w));
+		} else {
+			return Err(`${name}: V has ${w}`);
+		}
+	}
+	val b = codeOf(bits).first().unwrap("");
+	if b == "LEB128 = V" {
+		if v != "`Index(S)`" {
+			return Err(`${name}: V is not Index(S), and is written as LEB128`);
+		}
+		return Ok(t);
+	}
+	if b == "all = V" {
+		t.bits.push(RelocreadBits(low: 0, size: 8 * size, from: 0));
+		return Ok(t);
+	}
+	for word in b.split("; ") {
+		val n, list = word.cut(": ").okOr(`${name}: ${word} does not begin with the number of a word`)?;
+		for one in list.split(", ") {
+			val m = regex.must(`^(\d+)-(\d+) = V (\d+)-(\d+)$`).find(one).okOr(`${name}: ${one} is not HIGH-LOW = V HIGH-LOW`)?;
+			val at = (i: int) => int.parse(m.groupAt(i).unwrap("")).unwrap(0);
+			if at(1) - at(2) != at(3) - at(4) || at(1) > 31 {
+				return Err(`${name}: ${one} gives bits to more or fewer bits`);
+			}
+			t.bits.push(RelocreadBits(low: 32 * (int.parse(n).unwrap(1) - 1) + at(2), size: at(1) - at(2) + 1, from: at(4)));
+		}
+	}
+	return Ok(t);
+}
+
+impl RelocreadType {
+	// value takes V out of the place, which is read as one number: as a
+	// signed number from its highest bit on.
+	fn value(self, place: u64) int {
+		var v: u64 = 0;
+		var high = 0;
+		for b in self.bits {
+			v |= (place >> b.low & self.ones(b.size)) << b.from;
+			high = max(high, b.from + b.size);
+		}
+		return if high < 64 { int(i64(v << (64 - high)) >> (64 - high)) } else { int(v) };
+	}
+
+	fn ones(self, size: int) u64 {
+		return if size == 64 { ^u64(0) } else { (u64(1) << size) - 1 };
+	}
+
+	// mask is the bits of the place that V is not in.
+	fn mask(self) u64 {
+		var m = ^u64(0);
+		for b in self.bits {
+			m &^= self.ones(b.size) << b.low;
+		}
+		return m;
+	}
+}
+
+// RelocreadSection is a section of an executable that is in memory.
+struct RelocreadSection {
+	name: string,
+	segment: string,
+	at: int, // its address. Debug information has none on Linux: one is made up
+	size: int,
+	bytes: Blob, // nothing, if it is all zero
+}
+
+// The addresses that the sections of debug information get here.
+const relocreadDebug = 1 << 44;
+
+// RelocreadSym is a definition: an object of the set, and a symbol's
+// number in it.
+struct RelocreadSym {
+	object: int,
+	index: int,
+}
+
+struct RelocreadWalk {
+	machine: string,
+	set: *ObjreadSet,
+	types: Map<int, RelocreadType>,
+	kinds: Map<string, (string, string)>, // the sections of a kind, on Linux and macOS
+	become: Map<string, string>, // the linker's kind for an object's
+	sections: List<RelocreadSection>,
+	named: Map<string, int>, // the addresses of the symbol table
+	left: Map<string, string>, // where a weak relocation of a type leads if its symbol is not there
+	byName: Map<string, List<RelocreadSym>>, // the definitions that have a name
+	first: Map<string, int>, // the first object of a package
+	placed: Map<string, int>, // where each symbol was found: by its key
+	queue: List<(RelocreadSym, int)>,
+	units: Map<string, int>, // the start of an object's unit, or its table of addresses
+	bySymKey: Map<string, RelocreadSym>,
+	counts: Map<string, int>, // how many of each type were followed
+	found: Map<string, int>, // how many symbols of each kind
+	wrong: List<string>,
+}
+
+impl RelocreadWalk {
+	fn bad(&self, what: string) {
+		if len(self.wrong) < 20 {
+			self.wrong.push(`${self.machine}: ${what}`);
+		}
+	}
+
+	fn sectionAt(&self, at: int) Option<RelocreadSection> {
+		return self.sections.find(s => s.at <= at && at < s.at + max(s.size, 1));
+	}
+
+	// number is what the executable has at an address.
+	fn number(&self, sect: RelocreadSection, at: int, size: int) u64 {
+		return if at - sect.at + size > len(sect.bytes.b) { 0 } else { sect.bytes.number(at - sect.at, size) };
+	}
+
+	// target finds the definitions that a reference may mean: one, unless
+	// several packages define the same symbol.
+	fn target(&self, o: *ObjreadObject, me: int, at: int) List<RelocreadSym> {
+		val p = o.field(at, "symbol.PkgIdx");
+		val i = o.field(at, "symbol.SymIdx");
+		if p == o.l.packages["Builtin"] {
+			return self.chosen(o.l.builtins[i], o.l.builtinAbis[i]);
+		}
+		val here = o.symbol(at);
+		if here < 0 {
+			if p == 0 {
+				return [];
+			}
+			val path = o.textAt(o.entry("PkgIndex", p));
+			return self.first.get(path).map(k => self.sameName(RelocreadSym(object: k, index: i))).unwrap([]);
+		}
+		if here < o.count("SymbolDefs") {
+			return self.sameName(RelocreadSym(object: me, index: here));
+		}
+		if here < o.defined() - o.count("NonPkgDefs") {
+			return [RelocreadSym(object: me, index: here)];
+		}
+		return self.chosen(o.nameOf(here), o.field(o.entry("SymbolDefs", here), "SymbolDefs.ABI"));
+	}
+
+	// sameName is for a symbol of a package that is referred to by its
+	// number: another object may define its name too.
+	fn sameName(&self, s: RelocreadSym) List<RelocreadSym> {
+		val name = self.set.objects[s.object].nameOf(s.index);
+		return if name == "" || self.field(s, "ABI") > 1 { [s] } else { self.chosen(name, self.field(s, "ABI")) };
+	}
+
+	// chosen is the definition that the linker takes of a name, if several
+	// objects have it, by the rules of R.27. (A function may be there for
+	// each of the two calling conventions.)
+	fn chosen(&self, name: string, abi: int) List<RelocreadSym> {
+		val all = self.byName.get(name).unwrap([]);
+		val same = all.filter(x => self.field(x, "ABI") == abi).collect();
+		var best: Option<RelocreadSym> = None;
+		for x in if len(same) > 0 { same } else { all } {
+			if val Some(b) = best {
+				if self.better(x, b) {
+					best = Some(x);
+				}
+			} else {
+				best = Some(x);
+			}
+		}
+		return best.map(b => [b]).unwrap([]);
+	}
+
+	// better says whether a definition takes the place of one before it.
+	fn better(&self, x: RelocreadSym, b: RelocreadSym) bool {
+		val weak = (s: RelocreadSym) => self.field(s, "Flag") & 1 != 0; // Dupok
+		if weak(x) != weak(b) {
+			return weak(b);
+		}
+		val full = (s: RelocreadSym) => len(self.set.objects[s.object].dataOf(s.index)) > 0;
+		if full(x) != full(b) {
+			return full(x);
+		}
+		return self.field(x, "Size") > self.field(b, "Size");
+	}
+
+	fn hashed(&self, s: RelocreadSym) bool {
+		val o = &self.set.objects[s.object];
+		return s.index >= o.count("SymbolDefs") && s.index < o.defined() - o.count("NonPkgDefs");
+	}
+
+	fn field(&self, s: RelocreadSym, name: string) int {
+		val o = &self.set.objects[s.object];
+		return o.field(o.entry("SymbolDefs", s.index), "SymbolDefs." + name);
+	}
+
+	// address is what the symbol table says of a definition. A function
+	// that is there for both conventions has .abi0 after the name of one.
+	// Those that are known by a hash may have the same name and differ.
+	fn address(&self, s: RelocreadSym) Option<int> {
+		if self.hashed(s) {
+			return None;
+		}
+		val name = self.set.objects[s.object].nameOf(s.index).replace("·", ".");
+		val both = self.byName.get(self.set.objects[s.object].nameOf(s.index)).unwrap([]).any(x => self.field(x, "ABI") == 1);
+		return self.named.get(if self.field(s, "ABI") == 0 && both { name + ".abi0" } else { name });
+	}
+
+	fn followAll(&self) {
+		for {
+			match self.queue.pop() {
+				Some((x, at)) => self.follow(x, at),
+				None => return,
+			}
+		}
+	}
+
+	// follow holds the bytes at an address to a symbol, and finds from its
+	// relocations where others are.
+	fn follow(&self, s: RelocreadSym, at: int) {
+		val o = &self.set.objects[s.object];
+		val name = o.nameOf(s.index);
+		val from, to = o.index("RelocIndex", s.index);
+		val sect = match self.sectionAt(at) {
+			Some(x) => x,
+			None => {
+				self.bad(`${name} at ${fmt.sprintf("%#x", at)} is in no section`);
+				return;
+			},
+		};
+		val data = o.dataOf(s.index);
+		val i = if self.made(name) { -1 } else { self.differs(s, at) };
+		if i >= 0 {
+			self.bad(`${name}, ${o.kindOf(s.index)}, at ${fmt.sprintf("%#x", at)}: byte ${i} is not that of the object`);
+			return;
+		}
+		self.bySymKey[self.key(s)] = s;
+		self.found[o.kindOf(s.index)] = self.found.get(o.kindOf(s.index)).unwrap(0) + 1;
+		self.section(o, s.index, name, to > from, sect);
+		for var k = from; k < to; k++ {
+			val r = o.entry("Relocs", k);
+			val size = o.field(r, "Relocs.Size");
+			if size > 0 {
+				self.reloc(o, s, name, at, sect, r, size, data);
+			}
+		}
+	}
+
+	// reloc follows one relocation.
+	fn reloc(&self, o: *ObjreadObject, s: RelocreadSym, name: string, at: int, sect: RelocreadSection, r: int, size: int, data: Bytes) {
+		val typ = o.field(r, "Relocs.Type") & 0x7fff;
+		val weak = o.field(r, "Relocs.Type") >= 0x8000;
+		val t = match self.types.get(typ) {
+			Some(t) => t,
+			None => {
+				self.bad(`${name} has a relocation of the type ${typ}, which the page does not say how to do`);
+				return;
+			},
+		};
+		val off = o.field(r, "Relocs.Off");
+		val place = self.number(sect, at + off, size);
+		// The bits that V is not in are the instruction's.
+		var before: u64 = 0;
+		for i in size {
+			before |= u64(data.get(off + i).unwrap(0)) << (8 * i);
+		}
+		if len(t.bits) == 0 {
+			self.byIndex(o, s, r, name, t.name, sect, at + off, size);
+			return;
+		}
+		val inPlace = if size == 8 { ^u64(0) } else { (u64(1) << (8 * size)) - 1 };
+		val there = `${name}+${off} on ${self.machine}, ${t.name}`;
+		if (place ^ before) & t.mask() & inPlace != 0 {
+			self.bad(`${there}: the place has ${fmt.sprintf("%#x", place)}, and ${fmt.sprintf("%#x", before)} in the object, outside of the bits for V`);
+			return;
+		}
+		if before & ^t.mask() != 0 {
+			self.bad(`${there}: the object has ${fmt.sprintf("%#x", before)}, and not zeros where V goes`);
+			return;
+		}
+		val v = t.value(place);
+		if t.orLess && v == -1 {
+			return; // the method was left out
+		}
+		val to = self.target(o, s.object, r + o.l.at["Relocs.Sym"].0);
+		val a = o.field(r, "Relocs.Add");
+		// All of the sum but S.
+		var rest = 0;
+		var hasS = false;
+		var bySection = false;
+		var byUnit = false;
+		for k in t.terms {
+			match k.1 {
+				"S" => hasS = true,
+				"Sect(S)" => bySection = true,
+				"Unit(S)" => byUnit = true,
+				"A" => rest += k.0 * a,
+				"P" => rest += k.0 * (at + off),
+				"Page(P)" => rest += k.0 * ((at + off) &^ 0xfff),
+				"N" => rest += k.0 * size,
+				_ => rest += k.0 * int.parse(k.1).unwrap(0),
+			}
+		}
+		if !hasS {
+			if v != rest {
+				self.bad(`${there}: V is ${v}, and the sum ${rest}`);
+				return;
+			}
+			self.count(t.name);
+			return;
+		}
+		if len(to) == 0 {
+			return; // a symbol of the linker's, or of a shared library
+		}
+		val other = &self.set.objects[to[0].object];
+		if other.kindOf(to[0].index) == "STLSBSS" {
+			if v != rest {
+				self.bad(`${there}: V is ${v}, and the sum ${rest} for the first bytes of the block`);
+				return;
+			}
+			self.count(t.name);
+			return;
+		}
+		if weak {
+			// What the page says of a symbol that was left out.
+			val left = self.left.get(t.name).unwrap("");
+			if bySection && left == "0" && v == 0 || !bySection && self.named.get(left) == Some(v - rest) {
+				self.count("weak " + t.name);
+				return;
+			}
+		}
+		if byUnit {
+			// The address of the function is known: the unit's start follows,
+			// and is the same for all of the object.
+			if val Some(y) = self.placed.get(self.key(to[0])) {
+				val unit = y + rest - v;
+				val path = other.path + ", " + other.member;
+				if self.units.get(path).unwrap(unit) != unit {
+					self.bad(`${there}: the unit of ${path} begins at ${fmt.sprintf("%#x", unit)}, and at ${fmt.sprintf("%#x", self.units[path])}`);
+				}
+				self.units[path] = unit;
+				self.count(t.name);
+			}
+			return;
+		}
+		// Sect(S) is the start of the section that S is in, and S is not
+		// known: each may be tried.
+		val tries = if bySection { self.sections.filter(x => 0 <= v - rest && v - rest < x.size).map(x => x.at + v - rest).collect() } else { [v - rest] };
+		var fits: List<(RelocreadSym, int)> = [];
+		for x in to {
+			for y in tries {
+				if self.fits(x, y) {
+					fits.push((x, y));
+				}
+			}
+		}
+		if len(fits) == 0 {
+			if self.made(other.nameOf(to[0].index)) {
+				return;
+			}
+			self.bad(`${there}: V is ${v}, and ${other.nameOf(to[0].index)} is not at ${fmt.sprintf("%#x", tries.first().unwrap(0))}`);
+			return;
+		}
+		self.count(t.name);
+		val x, y = fits[0];
+		val key = self.key(x);
+		if val Some(before) = self.placed.get(key) {
+			if !fits.any(f => f.1 == before) {
+				self.bad(`${there}: ${other.nameOf(to[0].index)} is at ${fmt.sprintf("%#x", y)}, and was at ${fmt.sprintf("%#x", before)}`);
+			}
+			return;
+		}
+		if len(fits) == 1 || !bySection {
+			self.placed[key] = y;
+			self.queue.push((x, y));
+		}
+	}
+
+	// byIndex follows a relocation whose V is the index of an address in
+	// the table of a unit, which is an object of a package: LEB128, filled up with 0x80 to the
+	// size. .debug_addr has these tables one after the other, behind 8
+	// bytes: a length, a version, and the sizes of an address and a segment.
+	fn byIndex(&self, o: *ObjreadObject, s: RelocreadSym, r: int, name: string, typ: string, sect: RelocreadSection, at: int, size: int) {
+		var v = 0;
+		for i in size {
+			val b = int(self.number(sect, at + i, 1));
+			if (b & 0x80 != 0) != (i < size - 1) {
+				self.bad(`${name}: ${typ} is not ${size} bytes of LEB128`);
+				return;
+			}
+			v |= (b & 0x7f) << (7 * i);
+		}
+		val to = self.target(o, s.object, r + o.l.at["Relocs.Sym"].0);
+		val want = match to.first().andThen(x => self.placed.get(self.key(x))) {
+			Some(y) => y,
+			None => return,
+		};
+		val path = self.set.objects[to[0].object].path + ", " + self.set.objects[to[0].object].member;
+		val table = self.sections.find(x => x.name == ".debug_addr").expect(".debug_addr").bytes;
+		// Where the unit's part begins, if the function is this entry of it.
+		var starts: List<int> = [];
+		for var t = 8 + 8 * v; t < len(table.b); t += 8 {
+			if table.int(t, 8) == want {
+				starts.push(t - 8 * v);
+			}
+		}
+		// (Of a function that several packages have, the linker may have
+		// taken another's than this check.)
+		val several = len(self.byName.get(self.set.objects[to[0].object].nameOf(to[0].index)).unwrap([])) > 1;
+		val unit = if several { starts.first().unwrap(-1) } else { self.units.get(path).unwrap(starts.first().unwrap(-1)) };
+		if !starts.contains(unit) {
+			self.bad(`${name}: ${typ}, the entry ${v} of ${path} is not ${fmt.sprintf("%#x", want)}`);
+			return;
+		}
+		if several {
+			self.count(typ);
+			return;
+		}
+		self.units[path] = unit;
+		self.count(typ);
+	}
+
+	// debugged looks for the descriptions of functions: the bytes before
+	// the first relocation begin with the name. They stand in the order of
+	// the functions.
+	fn debugged(&self) {
+		val name = if self.machine.startsWith("darwin") { "__debug_info" } else { ".debug_info" };
+		val sect = self.sections.find(x => x.name == name).expect(name);
+		var from = 0;
+		val functions = self.placed.entries().collect().sortedBy((a, b) => a.1 - b.1);
+		for f in functions {
+			val x = match self.bySymKey.get(f.0) {
+				Some(x) => x,
+				None => continue,
+			};
+			val o = &self.set.objects[x.object];
+			val a0, a1 = o.index("AuxIndex", x.index);
+			for var k = a0; k < a1; k++ {
+				val a = o.entry("Aux", k);
+				if o.l.aux[o.field(a, "Aux.Type")] != "DwarfInfo" || o.kindOf(x.index) != "STEXT" {
+					continue;
+				}
+				val d = o.symbol(a + o.l.at["Aux.Sym"].0);
+				val r0, r1 = o.index("RelocIndex", d);
+				val data = o.dataOf(d);
+				val head = if r1 > r0 { o.field(o.entry("Relocs", r0), "Relocs.Off") } else { len(data) };
+				if head < 8 {
+					continue; // it was inlined somewhere, and has its name there
+				}
+				val near = sect.bytes.b[from:min(from + 1 << 15, sect.size)].indexOf(data[:head]).map(i => from + i);
+				// (Functions of one name may be there several times.)
+				val s = RelocreadSym(object: x.object, index: d);
+				var i = near.unwrap(0);
+				for {
+					match sect.bytes.b[i:].indexOf(data[:head]) {
+						Some(k) => i += k,
+						None => break,
+					}
+					if self.differs(s, sect.at + i) < 0 {
+						from = i;
+						self.placed[self.key(s)] = sect.at + i;
+						self.queue.push((s, sect.at + i));
+						break;
+					}
+					i++;
+				}
+			}
+		}
+	}
+
+	// unitsFit holds each start of a unit, on macOS an address, to the
+	// functions: one has to begin there.
+	fn unitsFit(&self) {
+		if !self.machine.startsWith("darwin") {
+			return;
+		}
+		var starts: Map<int, bool> = {};
+		for _, at in self.named {
+			starts[at] = true;
+		}
+		for path, at in self.units {
+			if !starts[at] {
+				self.bad(`the unit of ${path} begins at ${fmt.sprintf("%#x", at)}, where no function does`);
+			}
+		}
+	}
+
+	// sectionsNamed finds a kind on the page for each section that is in
+	// memory.
+	fn sectionsNamed(&self) {
+		for x in self.sections {
+			if x.at >= relocreadDebug || x.segment == "__DWARF" || x.name.startsWith(".note.") {
+				continue;
+			}
+			if !self.kinds.entries().any(k => (if x.segment == "" { k.1.0 } else { k.1.1 }).startsWith("`" + x.name + "`")) {
+				self.bad(`no kind on the page has the section ${x.name}`);
+			}
+		}
+	}
+
+	fn count(&self, name: string) {
+		self.counts[name] = self.counts.get(name).unwrap(0) + 1;
+	}
+
+	// key names a symbol the same way in every object.
+	fn key(&self, s: RelocreadSym) string {
+		val o = &self.set.objects[s.object];
+		return if s.index >= o.defined() - o.count("NonPkgDefs") { `${self.field(s, "ABI")} ${o.nameOf(s.index)}` } else { `${s.object} ${s.index}` };
+	}
+
+	// fits says whether a symbol can be at an address: its bytes are
+	// there, but for those of its relocations, and the symbol table, if it
+	// has the name, agrees.
+	fn fits(&self, s: RelocreadSym, at: int) bool {
+		if val Some(known) = self.address(s) {
+			if known != at && self.key(s) != "" {
+				return false;
+			}
+		}
+		return self.sectionAt(at).isSome() && self.differs(s, at) < 0;
+	}
+
+	// differs is the first byte of a symbol that the executable does not
+	// have at the address, or -1.
+	fn differs(&self, s: RelocreadSym, at: int) int {
+		val o = &self.set.objects[s.object];
+		val sect = self.sectionAt(at).expect("a section");
+		val from, to = o.index("RelocIndex", s.index);
+		val data = o.dataOf(s.index);
+		var k = from;
+		for var i = 0; i < len(data); i++ {
+			for k < to && i >= o.field(o.entry("Relocs", k), "Relocs.Off") + o.field(o.entry("Relocs", k), "Relocs.Size") {
+				k++;
+			}
+			if k < to && i >= o.field(o.entry("Relocs", k), "Relocs.Off") {
+				continue;
+			}
+			if u8(self.number(sect, at + i, 1)) != data[i] {
+				return i;
+			}
+		}
+		return -1;
+	}
+
+	// made says of a symbol whether the linker makes its contents.
+	fn made(self, name: string) bool {
+		return ["runtime.firstmoduledata", "runtime.lastmoduledatap", "runtime.runtime_inittasks", "runtime.buildVersion", "runtime.disableMemoryProfiling"].contains(name);
+	}
+
+	// section holds a symbol to the section that R.27 has for its kind.
+	fn section(&self, o: *ObjreadObject, i: int, name: string, points: bool, sect: RelocreadSection) {
+		if self.made(name) {
+			return;
+		}
+		val kind = symkindInLinker(self.become[o.kindOf(i)], name, points && self.machine.startsWith("darwin"));
+		val elf, macho = self.kinds[kind];
+		val want = if self.machine.startsWith("darwin") { macho } else { elf };
+		val has = "`" + sect.name + "`" + (if want.contains(" of ") { " of `" + sect.segment + "`" } else { "" });
+		if want != has {
+			self.bad(`${name}, ${kind}, is in ${has}, and the page says ${want}`);
+		}
+		self.found["link " + kind] = self.found.get("link " + kind).unwrap(0) + 1;
+	}
+}
+
+// relocreadOpen reads the sections and the symbol table of an executable.
+fn relocreadOpen(file: string, machine: string) Result<(List<RelocreadSection>, Map<string, int>), string> {
+	val raw = readRaw(file)?;
+	var sections: List<RelocreadSection> = [];
+	var symbols: List<Placed> = [];
+	if machine.startsWith("darwin") {
+		val f = MachFile(raw: raw);
+		for at in f.sections() {
+			val zero = raw.int(at + 64, 4) & 0xff == 1;
+			val from, size = raw.int(at + 48, 4), raw.int(at + 40, 8);
+			sections.push(RelocreadSection(name: raw.name(at, 16), segment: raw.name(at + 16, 16), at: raw.int(at + 32, 8), size: size, bytes: Blob(if zero { raw.b[:0] } else { raw.b[from:from + size] })));
+		}
+		symbols = f.symbols();
+	} else {
+		val f = ElfFile(raw: raw);
+		for i in raw.int(0x3c, 2) {
+			val at = f.sectionAt(i);
+			val from = raw.int(at + 24, 8);
+			var bytes = if raw.int(at + 4, 4) == 8 { raw.b[:0] } else { raw.b[from:from + raw.int(at + 32, 8)] };
+			if raw.int(at + 8, 8) & 0x800 != 0 {
+				// Compressed: a header of 24 bytes, and zlib's format.
+				bytes = compress.decode(bytes[24:], Zlib).mapErr(e => `${f.sectionName(i)} of ${machine}: ${e.error()}`)?;
+			}
+			val addr = raw.int(at + 16, 8);
+			sections.push(RelocreadSection(name: f.sectionName(i), segment: "", at: if addr == 0 { relocreadDebug + i << 32 } else { addr }, size: max(len(bytes), raw.int(at + 32, 8)), bytes: Blob(bytes)));
+		}
+		symbols = f.symbols();
+	}
+	var named: Map<string, int> = {};
+	for s in symbols {
+		if s.section != "" {
+			named[s.name] = int(s.at);
+		}
+	}
+	return Ok((sections, named));
+}
+
+fn relocreadMachine(s: *Site, l: *ObjreadLayout, machine: string) Result<RelocreadWalk, string> {
+	val set = objreadSet(l, objreadList(s, machine, false)?);
+	val sections, named = relocreadOpen(s.lab.executable(programFile, machine, [])?, machine)?;
+	var w = RelocreadWalk(machine: machine, set: &set, types: {}, kinds: {}, become: {}, sections: sections, named: named, left: {}, byName: {}, first: {}, placed: {}, queue: [], units: {}, bySymKey: {}, counts: {}, found: {}, wrong: []);
+	val table = (name: string) => s.tableOf(name).okOr(`no table ${name}`).map(t => t.rows.rows);
+	for r in table("reloc-types")? {
+		val c = r.cells;
+		w.types[int.parse(c[0]).unwrap(0)] = relocreadType(c[1], int.parse(c[2]).unwrap(0), c[4], c[5])?;
+	}
+	for r in rowsOf(s.pages, "reloc-weak")? {
+		w.left[codeOf(r[0])[0]] = codeOf(r[2])[0];
+	}
+	for r in table("symkind-link")? {
+		w.kinds[r.key] = (r.cells[3], r.cells[4]);
+	}
+	for r in table("symkind-object")? {
+		w.become[r.key] = r.cells[2];
+	}
+	for k in len(set.objects) {
+		val o = &set.objects[k];
+		if w.first.get(o.path).isNone() {
+			w.first[o.path] = k;
+		}
+		for i in o.defined() {
+			val name = o.nameOf(i);
+			if name != "" && !w.hashed(RelocreadSym(object: k, index: i)) {
+				var list = w.byName.get(name).unwrap([]);
+				list.push(RelocreadSym(object: k, index: i));
+				w.byName[name] = list;
+			}
+		}
+	}
+	// It starts at the functions and variables that one object defines and
+	// the symbol table names.
+	for name, _ in w.byName {
+		for abi in 2 {
+			for x in w.chosen(name, abi) {
+				val at = w.address(x).unwrap(-1);
+				if at >= 0 && w.placed.get(w.key(x)).isNone() {
+					w.placed[w.key(x)] = at;
+					w.queue.push((x, at));
+				}
+			}
+		}
+	}
+	w.followAll();
+	w.debugged();
+	w.followAll();
+	w.unitsFit();
+	w.sectionsNamed();
+	return Ok(w);
+}
+
+fn relocreadAll(s: *Site) Result<List<string>, string> {
+	val l = objreadLayout(s)?;
+	var wrong: List<string> = [];
+	var kinds: Map<string, bool> = {};
+	val rows = (name: string) => s.tableOf(name).map(t => t.rows.rows).unwrap([]);
+	for m in machinesKnown {
+		val w = relocreadMachine(s, &l, m)?;
+		wrong.push(...w.wrong);
+		for r in rowsOf(s.pages, "relocread-marks")? {
+			val at = codeOf(r[0]).map(n => w.named.get(n).unwrap(-1)).collect();
+			if at.any(n => n < 0) || at[0] > at[len(at) - 1] {
+				wrong.push(`${m}: the symbols ${r[0]} are at ${at}`);
+			}
+		}
+		// Each type has to be there, or its row would be held to nothing.
+		for r in rows("reloc-types") {
+			if relocMachines(r.cells[3]).contains(m) && w.counts.get(r.key).isNone() {
+				wrong.push(`${m}: no ${r.key} was followed`);
+			}
+		}
+		for t, _ in w.left {
+			if w.counts.get("weak " + t).isNone() && w.counts.get(t).isSome() {
+				wrong.push(`${m}: no weak ${t} to a symbol that was left out`);
+			}
+		}
+		for k, _ in w.found {
+			if val Some(kind) = k.cutPrefix("link ") {
+				kinds[kind] = true;
+			}
+		}
+	}
+	for r in rows("symkind-link") {
+		val found = if kinds.get(r.key).isSome() { "yes" } else { "no" };
+		if r.cells[6] != found {
+			wrong.push(`the table symkind-link: ${r.key} is seen: ${found}, and the page says ${r.cells[6]}`);
+		}
+	}
+	return Ok(wrong);
+}
