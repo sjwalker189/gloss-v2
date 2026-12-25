@@ -105,8 +105,9 @@ item is one line, however long. `{{m name}}` in the text is a value of
 | `[[phi]]`, `[[phis]]` | a term of the glossary, in the singular or the plural, by any of its names |
 | `[[4.20]]` | a chapter, with its title as the words |
 | `[[passes:lower]]` | a row of a table made from the source, by the table's name and the row's key |
+| `[[rule:FnDecl]]`, `[[look:7]]` | a rule or a set of the grammar, and a look-ahead rule |
 | `[[code:first/main.c]]` | a file that the pages build, on whichever page |
-| `[[any words => 4.20]]` | any of the four, with words of your own |
+| `[[any words => 4.20]]` | any of the five, with words of your own |
 
 The check fails for a link to what is not there.
 
@@ -396,6 +397,7 @@ fn init() {
 | `dumps` | a stage for `{{dump}}`: a function from what is asked to the text |
 | `traces` | runs for `-record` and `{{dump trace NAME}}` |
 | `directives`, `fences` | more kinds of block |
+| `goals` | links to what the area shows and is no table: `[[rule:FnDecl]]` asks the function of the name `rule` |
 | `measure` | what `-measure` writes to `measured/<area>.txt`, as names and values |
 | `style` | rules for the style sheet, with the variables of `gen/style.gl` for colours |
 
