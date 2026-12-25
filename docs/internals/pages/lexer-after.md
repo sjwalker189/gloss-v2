@@ -69,9 +69,9 @@ On its way the function keeps what the decision needs:
 | `groupStart` `groupEnd` | the places of the latest group's parentheses. A **group** is what stands in `const ( ... )`: its `(` follows `const`, `var`, `type` or `import` directly |
 | `paramsEnd` | the place of the `)` of the latest parameters. The `(` of parameters is the first one after an `fn`, so that type parameters may stand between |
 | `braces` | how many braces are open |
-| `methods` | the depth of braces inside the interface that is being read, or -1. An interface's `{` is the first one after the word `interface` |
+| `methods` | the depth of braces inside the interface that is being read, or `None` outside of one. An interface's `{` is the first one after the word `interface` |
 
-A `)` without its `(` finds the stack empty and changes nothing. A `}` without its `{` takes `braces` below 0. At exactly -1 the number is equal to the first value of `methods`, and the lines there are judged as an interface's. This is an accident of the source, which only a file with a `}` too many can show. A rebuild that wants the same answer for every input has to copy it.
+A `)` without its `(` finds the stack empty and changes nothing. A `}` without its `{` takes `braces` below 0, and the lines after it are judged as they would be without it. So "in no interface" must be a value that no depth can have. A number such as -1 will not do: one `}` too many gives that depth.
 
 ## Whether a line break is bare
 
@@ -211,7 +211,7 @@ The message says what to do: "this file ends its statements with line breaks: Gl
 | the bytes `@{(x)\nfn f() {}` | today's | none | the statement starts at the `(`, which is still looked at |
 | the bytes `return\nx\n` | today's | none | the value may be on the next line |
 | the bytes `` x = `a\nb`\n `` | today's | none | a line break in a string is in no `Whitespace` |
-| the bytes `}\nx = 1\ny = 2\n` | today's | none | the accident above: at depth -1 an operand after the break does not count |
+| the bytes `}\nx = 1\ny = 2\n` | older | 7 | a `}` too many takes the depth to -1, which is in no interface |
 
 ## Why it is done on tokens
 
