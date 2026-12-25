@@ -29,7 +29,7 @@ gloss run ./grammar -usage            # which parts of the tree use each form
 
 `scripts/check-internals.sh` runs the first. On the machine that it was
 written on (Apple M-series, 26 December 2026) the small set takes about a
-second and the full one 43 seconds. After a change of the parser, run the full one.
+second and the full one 45 seconds. After a change of the parser, run the full one.
 
 ## What is checked
 
@@ -58,7 +58,8 @@ Each must be in some sentence. The sentences are made without the look-ahead
 rules, so many come out with another meaning than was intended, or with none.
 Those are compared too. Only a sentence whose tree is the one that was meant
 counts for its choice. In the small set some choices are met only in an
-example or a file. In the full set these are listed; they are six.
+example or a file. In the full set these are listed; they are six or seven,
+by the random choices.
 
 A file with foreign code is read twice, as it is written and as it is after
 the step that takes the foreign code out.
@@ -100,13 +101,7 @@ without it. But not all. Of 50 of them that were tried with `-full`, it found
 
 ## Where the two differ
 
-Three differences are known, and `misread` in `compare.gl` lets them pass.
-The compiler's parser is wrong in all three:
-
-- `struct S { @a pub: int }`, a field that is named by a modifier: the
-  attribute gets no node, and even `@: int` is read as a field.
-- `@() import std.fmt;` is read as a group of imports, as `import ( )` is.
-- A file that ends directly after the `${` of a template gets no error.
+Nowhere that is known, in what is compared.
 
 Not compared: the messages of the parser, where it reports them, and the
 tree of a file with errors. Files that are taken for ones of older Gloss,
