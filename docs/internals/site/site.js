@@ -1,3 +1,7 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
 document.querySelectorAll("table.trace").forEach(function (table) {
 	var rows = table.tBodies[0].rows, at = -1;
 	if (rows.length < 3) return;
