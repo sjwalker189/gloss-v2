@@ -15,7 +15,7 @@ The rules before made `ADDconst [c]` for any `c`, because such constants can sti
 
 ## Extensions that are done already
 
-A load has cleared the upper bits of its register or filled them with the sign, and so has an extension. Another extension after it is a move, `MOVDreg`. These rules come late because an instruction could still change into one that does not extend. `zeroUpper32Bits` looks through up to three instructions.
+A load has cleared the upper bits of its register or filled them with the sign, and so has an extension. Another extension after it is a move, `MOVDreg`. These rules come late because an instruction could still change into one that does not extend. `zeroUpper32Bits` knows the instructions that clear the upper half, and looks through phis and selections from a pair, up to three deep.
 
 {{rules ARM64latelower | MOVBreg MOVBUreg MOVHreg MOVHUreg MOVWreg MOVWUreg}}
 

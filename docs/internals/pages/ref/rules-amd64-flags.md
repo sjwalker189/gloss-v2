@@ -41,6 +41,8 @@ A branch on a bool becomes one on the flags behind it. No number without a sign 
 
 ## Exchanged operands, and known flags
 
+`InvertFlags` is taken in by asking for the opposite order: "less" becomes "greater", and "equal" stays. If the flags are known, a bool is a constant and a branch goes one way.
+
 {{rules AMD64 | SET(EQ|NE|L|LE|G|GE|B|BE|A|AE) EQ NE LT LE GT GE ULT ULE UGT UGE :: (SETL (InvertFlags x)) :: ((SETEQ|SETL|SETLE|SETB|SETBE) (FlagGT_UGT))}}
 
 ## Flags that an operation has set

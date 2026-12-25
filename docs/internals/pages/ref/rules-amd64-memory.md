@@ -19,6 +19,8 @@ A store needs no extension before it. Flags can be stored as a byte directly, an
 
 {{rules AMD64 | MOV(Q|L|W|B|SS|SD|O)store MOVBE(Q|L|W)store}}
 
+For stores of a constant, the offset is a part of the number `vo`, and `canAdd32` says whether the sum still fits. Two stores of 8 zero bytes side by side are one of 16.
+
 {{rules AMD64 | MOV(Q|L|W|B|O)storeconst}}
 
 ## Flags stored as bytes
@@ -33,12 +35,18 @@ If what is loaded was just stored from a register of the other kind, a move betw
 
 {{rules AMD64 | (ADD|SUB|AND|OR|XOR)(Q|L)load (ADD|SUB|MUL|DIV)(SS|SD)load}}
 
+A comparison that loads its first operand can have a constant as its second.
+
 {{rules AMD64 | CMP(Q|L|W|B)load CMP(Q|L|W|B)constload}}
 
 ## Operations on memory
 
+These load a word, change it and store it at the same place. Offsets and symbols move in as above.
+
 {{rules AMD64 | (ADD|SUB|AND|OR|XOR)(Q|L)modify (ADD|AND|OR|XOR)(Q|L)constmodify}}
 
 ## Atomic operations
+
+Offsets move into these too. A symbol moves only into a load and an exchange, and into an exchange not if it is the address of a global variable.
 
 {{rules AMD64 | MOV(Q|L|B)atomicload XCHGQ XCHGL XADDQlock XADDLlock CMPXCHGQlock CMPXCHGLlock}}

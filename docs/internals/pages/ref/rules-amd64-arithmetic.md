@@ -13,6 +13,8 @@ Constants go into the instruction. A sum with a shifted number, or of two number
 
 {{rules AMD64 | ADDQ ADDL SUBQ SUBL :: (ADD(L|Q) (SHR(L|Q)const [1] x) (SHR(L|Q)const [1] x)) :: (SUB(Q|L) x x)}}
 
+The same where a constant is in the instruction already: it joins the constant of an address, or a second one. A negated difference is the difference the other way round.
+
 {{rules AMD64 | ADDQconst ADDLconst SUBQconst SUBLconst NEGQ NEGL}}
 
 ## Sums written as addresses
@@ -22,6 +24,8 @@ Constants go into the instruction. A sum with a shifted number, or of two number
 {{rules AMD64 | LEAQ LEAL LEAQ1 LEAL1 LEAQ2 LEAL2 LEAQ4 LEAL4 LEAQ8 LEAL8}}
 
 ## Carries
+
+A sum of several words hands the carry flag on. A constant goes into the instruction, and with a carry that is known to be 0 the plain addition is enough. `SBBQcarrymask` makes 0 or -1 of the flag, which is worked out for known flags.
 
 {{rules AMD64 | ADCQ ADCQconst ADDQcarry SBBQ SBBQconst SUBQborrow SBBQcarrymask SBBLcarrymask}}
 
@@ -65,11 +69,17 @@ Only the lowest 5 or 6 bits of a distance count, so a mask or a sum that leaves 
 
 {{rules AMD64 | SHLQ SHLL SHRQ SHRL SHRW SHRB SARQ SARL SARW SARB}}
 
+By a constant distance. A shift by 0 goes, one of a constant is worked out, and a shift to the left by 1 is a sum.
+
 {{rules AMD64 | SHLQconst SHLLconst SHRQconst SHRLconst SHRWconst SHRBconst SARQconst SARLconst SARWconst SARBconst}}
+
+A shift that loads what it shifts takes its distance from a register only. If the distance turns out to be constant, the two are taken apart again.
 
 {{rules AMD64 | SHLXQload SHLXLload SHRXQload SHRXLload SARXQload SARXLload}}
 
 ## Rotations and the order of bytes
+
+A rotation by a negated distance is one the other way, and with a constant distance all are rotations to the left. Exchanging the bytes twice does nothing. From level 3 on, `MOVBE` loads and exchanges in one instruction.
 
 {{rules AMD64 | ROL(Q|L|W|B) ROR(Q|L|W|B) ROL(Q|L|W|B)const BSWAPQ BSWAPL}}
 
@@ -80,6 +90,8 @@ A load can extend what it loads. It is made in the block of the old load (`@x.bl
 {{rules AMD64 | MOVBQZX MOVBQSX MOVWQZX MOVWQSX MOVLQZX MOVLQSX}}
 
 ## Floating point
+
+The second operand can be a load. From level 3 on, a product and a sum are one instruction, `VFMADD231SD`, which rounds once and not twice; `useFMA` can forbid it. A rounding to a whole number that was done with 64 bits for a number of 32 is done with 32.
 
 {{rules AMD64 | ADDSD ADDSS SUBSD SUBSS MULSD MULSS DIVSD DIVSS CVTSD2SS}}
 

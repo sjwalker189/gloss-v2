@@ -40,15 +40,15 @@ Of the rules for one operation, the first in the file whose left side and condit
 
 For an operation whose first two arguments can be exchanged, both orders are tried, and the condition with each. That holds at every place of the left side, and the page of the operations says which ones those are, [[R.12 => R.12]].
 
-One round goes through the blocks in their order. In each block, the rule for the block is tried first, and then one rule for each value from the first to the last. Values that nothing uses are skipped, and most passes remove them. Rounds follow each other until one changes nothing. A rule that undoes what another did would go on for ever, so each group of rules has a direction, such as constants outwards. The driver counts the rounds: beyond 20, or the number of blocks if that is more, it keeps a hash of the function after each. If one comes back, it prints the rewrites of one more turn of the cycle and stops the compiler.
+One round goes through the blocks in their order. In each block, the rule for the block is tried first, and then one rule for each value from the first to the last. A value that nothing uses is skipped, unless it does something besides giving a result, and most passes remove it. Before a value or a block is tried, each argument that is a copy is replaced by what was copied, so no rule has to look through a `Copy`. Rounds follow each other until one changes nothing. A rule that undoes what another did would go on for ever, so each group of rules has a direction, such as constants outwards. The driver counts the rounds: beyond 20, or the number of blocks if that is more, it keeps a hash of the function after each. If one comes back, it prints the rewrites of one more turn of the cycle and stops the compiler.
 
 ## Rules that never apply
 
 Some rules can never be applied in Gloss. They are here because the compiler has them. Those that a program can find are marked in grey, with the reason:
 
 - The condition asks for registers or pointers of 4 bytes. Both machines of Gloss have 8.
-- The condition asks for something that the tree does not have, or the rule is for a vector operation, which nothing makes.
-- An earlier rule for the same operation fits every value that this one fits, and its condition asks for nothing more. For `(Less64U x (Const64 <t> [1]))` there are two rules, and the second is never reached. This is worked out by comparing the left sides, and finds only what follows from their shape.
+- The condition asks for something that the tree does not have, or the left side has an operation that nothing makes: `VPTEST`, which is for vectors, and `Mul32uhilo`, which only the rules of `dec64` make.
+- An earlier rule for the same operation fits every value that this one fits, and its condition asks for nothing more, or only for what holds on both machines, such as `config.regSize == 8`. For `(Less64U x (Const64 <t> [1]))` there are two rules, and the second is never reached. This is worked out by comparing the left sides, and finds only what follows from their shape.
 
 A rebuild can leave the marked rules out. There may be more of them: that `IsInBounds` never compares numbers of 32 bits here follows from what makes it, and not from the rule.
 

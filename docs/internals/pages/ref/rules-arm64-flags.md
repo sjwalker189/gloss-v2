@@ -13,6 +13,8 @@ A comparison sets four flags, and everything here reads them or avoids them. Thr
 
 {{rules ARM64 | CMP CMPW CMPconst CMPWconst CMN CMNW CMNconst CMNWconst TST TSTW TSTconst TSTWconst}}
 
+With a shifted second operand. If one of the two is a constant, the instruction takes that in, and the shift is worked out or becomes an operation of its own.
+
 {{rules ARM64 | CMPshift* CMNshift* TSTshift*}}
 
 Floating point is compared with 0 without a register for the 0.
@@ -38,6 +40,8 @@ One of the rules is wrong, here and in Go. `CSINV` with a condition that is know
 The kinds of blocks are named for their conditions: `LT` is less with a sign, `ULT` without, `FLT` for floating point. With known flags the branch goes one way. A comparison with 0 needs no instruction of its own for equality, or for the sign.
 
 {{rules ARM64 | EQ NE LT LE GT GE LTnoov LEnoov GTnoov GEnoov}}
+
+The same without a sign, and for floating point. A number without a sign is not below 0, so "at most 0" is "equal to 0".
 
 {{rules ARM64 | ULT ULE UGT UGE FLT FLE FGT FGE}}
 

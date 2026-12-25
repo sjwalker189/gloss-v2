@@ -9,7 +9,7 @@ These two sets undo in part what the rules of [[passes:lower]] have done, so the
 
 ## Late rules
 
-The pass [[passes:late lower]] applies these. From level 3 on, the machine has shifts that take the distance from any register; the older ones need it in `CX`. An extension goes if the upper bits are 0 already, which `zeroUpper32Bits` and the others find out by looking through up to three instructions.
+The pass [[passes:late lower]] applies these. From level 3 on, the machine has shifts that take the distance from any register; the older ones need it in `CX`. An extension goes if the upper bits are 0 already, which `zeroUpper32Bits` and the others know from the instruction that made the value. They look through phis and selections from a pair, up to three deep.
 
 {{rules AMD64latelower | SAR(Q|L) SHL(Q|L) SHR(Q|L) MOVLQZX MOVWQZX MOVBQZX}}
 

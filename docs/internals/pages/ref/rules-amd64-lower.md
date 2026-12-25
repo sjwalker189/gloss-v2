@@ -21,6 +21,8 @@ One instruction gives both, as a pair. It faults if the smallest number is divid
 
 ## And, or, not
 
+Numbers of 8 and 16 bits use the instructions for 32 here as well. A bool is 0 or 1 in a register, so its opposite is an exclusive or with 1.
+
 {{rules AMD64 | And(8|16|32|64) Or(8|16|32|64) Xor(8|16|32|64) Com(8|16|32|64) AndB OrB Not}}
 
 ## Floating point
@@ -69,9 +71,13 @@ The next two are made only with the compiler's flag `-spectre`. They keep a proc
 
 ## Addresses
 
+The address of a variable is a `LEAQ` with its symbol. An offset of more than 32 bits needs a register. The address of a variable on the stack that holds pointers is tied to the state of memory (`SPanchored`), so that it is not computed before the variable begins to live.
+
 {{rules AMD64 | OffPtr Addr LocalAddr}}
 
 ## Loads and stores
+
+The type decides on the instruction: the size, and the kind of register.
 
 {{rules AMD64 | Load Store}}
 
@@ -83,9 +89,13 @@ Up to 15 bytes are cleared by one or two stores of a constant, which may overlap
 
 ## Copying memory
 
+As for clearing: up to 16 bytes by one or two loads and stores, which may overlap, then a sequence, from 192 bytes on a loop, and beyond 1408 bytes the machine's own instruction for copying, 8 bytes at a time. If the length is no multiple of 8, the first 8 bytes are copied by themselves, and the rest may overlap them.
+
 {{rules AMD64 | Move}}
 
 ## Calls and what the runtime asks for
+
+Each kind of call is one operation of the machine. The others ask for what only the code itself can know, such as the address it returns to, and are `Lowered` operations. `GetG` has a rule only for functions that take their arguments on the stack: in all others a register always holds `g`.
 
 {{rules AMD64 | StaticCall ClosureCall InterCall TailCall TailCallInter GetG GetClosurePtr GetCallerPC GetCallerSP HasCPUFeature WB PrefetchCache PrefetchCacheStreamed}}
 

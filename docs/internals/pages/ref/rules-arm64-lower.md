@@ -21,6 +21,8 @@ The machine divides 32 and 64 bits. The number of a signed division is `[true]` 
 
 ## And, or, not
 
+These work on all 64 bits whatever the width, as each bit depends only on those at its place.
+
 {{rules ARM64 | And(8|16|32|64) Or(8|16|32|64) Xor(8|16|32|64) Com(8|16|32|64)}}
 
 A bool is 0 or 1 in a register.
@@ -28,6 +30,8 @@ A bool is 0 or 1 in a register.
 {{rules ARM64 | AndB OrB EqB NeqB Not}}
 
 ## Floating point
+
+The machine has an instruction for each. That for the minimum and the maximum gives a NaN if one side is one, and takes -0 for less than 0. On amd64 several instructions are needed for that.
 
 {{rules ARM64 | Add(32|64)F Sub(32|64)F Mul(32|64)F Div(32|64)F Neg(32|64)F Min(32|64)F Max(32|64)F Abs Sqrt Sqrt32 Ceil Floor Round RoundToEven Trunc FMA Round(32|64)F}}
 
@@ -50,6 +54,8 @@ The instruction uses only the lowest 6 bits of the distance, and a distance of 6
 {{rules ARM64 | Lsh* Rsh*}}
 
 ## Constants, widths and conversions
+
+Every constant is one of 64 bits, `MOVDconst`, with its sign. A truncation is a copy, and an extension is the instruction for the narrower width, always up to 64 bits. `Slicemask` copies the sign of `-x` to all bits.
 
 {{rules ARM64 | Const* Slicemask Trunc(16|32|64)to8 Trunc(32|64)to16 Trunc64to32 ZeroExt* SignExt*}}
 
@@ -92,6 +98,8 @@ As for clearing, with loads and stores of up to 32 bytes at once.
 {{rules ARM64 | Move}}
 
 ## Calls and what the runtime asks for
+
+Each kind of call is one operation of the machine. The others ask for what only the code itself can know, such as the address it returns to, and are `Lowered` operations. `PubBarrier` is `DMB` with the number of the barrier for stores.
 
 {{rules ARM64 | StaticCall ClosureCall InterCall TailCall TailCallInter GetClosurePtr GetCallerSP GetCallerPC MemEq WB PubBarrier PrefetchCache PrefetchCacheStreamed}}
 

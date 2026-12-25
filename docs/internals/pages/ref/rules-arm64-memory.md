@@ -29,4 +29,6 @@ A store writes the lower bits of a register, so an extension before it does noth
 
 ## Stores with an index
 
+As for loads: a constant index becomes an offset, a shifted one is left to the instruction, and an extension of what is stored goes.
+
 {{rules ARM64 | MOVBstoreidx MOVHstoreidx* MOVWstoreidx* MOVDstoreidx* FMOVSstoreidx* FMOVDstoreidx*}}

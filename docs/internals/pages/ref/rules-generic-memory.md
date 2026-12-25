@@ -67,11 +67,11 @@ A check goes if the pointer is known not to be `nil`: the address of a variable,
 
 ## Calls of the runtime
 
-Two pieces of memory of up to 8 constant bytes are compared by loads. An empty list needs no allocation. Interfaces that hold pointers are compared as pointers. A string that is made of bytes only to look it up in a map need not be made.
+A comparison of 1 to 8 bytes with a constant string becomes a load, or two joined into one number, and a comparison with a constant. An empty list needs no allocation. Interfaces that hold pointers are compared as pointers. A string that is made of bytes only to look it up in a map need not be made.
 
 {{rules generic | StaticLECall StaticCall}}
 
-`MemEq` is the same comparison where neither side is known. Up to 32 bytes it becomes loads of 8 bytes, of which the last two may overlap.
+`MemEq` is a comparison of two pieces of memory as one operation. For a constant length of up to 32 bytes it becomes loads of at most 8 bytes, of which the last two may overlap. If one side is a constant string, a [rule for loads](#loads) then works its bytes out.
 
 {{rules generic | MemEq}}
 

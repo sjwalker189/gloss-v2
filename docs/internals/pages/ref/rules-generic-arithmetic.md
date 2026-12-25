@@ -11,7 +11,7 @@ Most of them are for whole numbers of 8, 16, 32 and 64 bits alike. The number of
 
 ## Sums
 
-Two constants become their sum. A sum with 0 or with a negated number becomes something simpler, and so does one in which a number is added and taken away again. `x + x` becomes a shift, because more rules know what to do with shifts; amd64 turns it back.
+Two constants become their sum. A sum with 0 or with a negated number becomes something simpler, and so does one in which a number is added and taken away again. `x + x` becomes a shift, because more rules know what to do with shifts; both machines turn it back in the end.
 
 {{rules generic | Add(8|16|32|64) :: (Add8 (Const8 [c]) (Const8 [d])) :: (Add(64|32|16|8) x (Add(64|32|16|8) y (Sub(64|32|16|8) z x)))}}
 

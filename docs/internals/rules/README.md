@@ -31,7 +31,7 @@ be false there, and `scripts/check-generated.sh` refuses it. Then run
 | `dec` | 47 | 47 | 0 | "decompose builtin": strings, lists, interfaces |
 | `dec64` | 118 | 129 | 1 | machines with registers of 32 bits: none in Gloss, so never |
 | `divisible` | 20 | 32 | 0 | "divisible": `x % c == 0` |
-| `divmod` | 29 | 29 | 0 | "divmod": division by a constant; 8 of the rules never apply (below) |
+| `divmod` | 29 | 29 | 0 | "divmod": division by a constant; 9 of the rules never apply (below) |
 | `ARM64`, `simdARM64` | 1,222 and 436 | 1,417 | 508 | "lower" for arm64 |
 | `ARM64latelower` | 69 | 82 | 0 | "late lower" for arm64 |
 | `AMD64`, `simdAMD64` | 1,004 and 3,769 | 4,961 | 1,131 | "lower" for amd64 |
@@ -58,9 +58,10 @@ has no package `unique`. This list was made by searching the conditions for
 the size of registers and pointers and for the names of functions.
 
 The site's pages with the rules mark these and what `gen/rules.gl` finds
-besides: two rules of `generic` for the race detector, those for `VPTEST`
-in `AMD64`, and 54 rules, written out, that an earlier rule for the same
-operation keeps from ever being reached. There may be more.
+besides: two rules of `generic` for the race detector, one for `Mul32uhilo`,
+which only the rules of `dec64` make, those for `VPTEST` in `AMD64`, and 55
+rules, written out, that an earlier rule for the same operation keeps from
+ever being reached. There may be more.
 
 **Rules that look wrong.** Two vector rules of `simdAMD64`, `(KANDB
 (VCMPPD512 ...` and `(KANDW (VCMPPS512 ...`, turn "x is a NaN and y is a

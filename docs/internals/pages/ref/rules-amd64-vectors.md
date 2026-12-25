@@ -13,6 +13,8 @@ A mask says for each part of a vector whether something is done to it. It is eit
 
 ## Masks and numbers
 
+A mask that is made of a number goes through a mask register. The other way, vectors of 128 and 256 bits have an instruction that collects the highest bit of each part, unless the parts have 16 bits: `VPMOVMSKB128` is the one for 8 bits. A load or store of such a number uses the mask register directly.
+
 {{rules simdAMD64 | * :: (Cvt16toMask8x16 <t> x) :: (KMOVQk l:(MOVQload}}
 
 ## Loads and stores
@@ -38,5 +40,7 @@ An `and` with a mask is a move that leaves out the other parts.
 {{rules simdAMD64 | * :: (VPANDQ512 x (VPMOVMToVec64x8 k)) :: (VPAND256 x (VPMOVMToVec64x4 k))}}
 
 ## Single parts and addresses
+
+One number put into a vector of zeros is a move into the vector register, which clears the rest. If it was just loaded, the vector register loads it. Offsets and symbols move into loads and stores of whole vectors.
 
 {{rules simdAMD64 | * :: (VPINSRQ128 [0] (Zero128 <t>) y) :: (VMOVDQUstore(128|256|512) [off1] {sym1} x:(LEAQ}}

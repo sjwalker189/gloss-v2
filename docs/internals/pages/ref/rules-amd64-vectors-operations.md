@@ -15,6 +15,8 @@ Where a comparison of 512 bits gives a mask register, `VPMOVMToVec` makes the ve
 
 ## From E to N
 
+A comparison of floating point holds its condition as a number: 0 is equal, 1 less, 2 less or equal, 4 not equal, 13 greater or equal, 14 greater. `GetLo` and `GetHi` take out half of a vector, and `Expand` needs its mask in a mask register.
+
 {{rules simdAMD64 | * :: (EqualFloat32x4 x y) :: (NotEqualUint64x8 x y)}}
 
 ## From O to X

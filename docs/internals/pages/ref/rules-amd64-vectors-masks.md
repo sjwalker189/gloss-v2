@@ -9,6 +9,8 @@ An instruction for vectors can take a mask, and then gives a result only for the
 
 ## The other parts are zero
 
+`VMOVDQU8Masked128 x mask` keeps the parts of `x` that the mask chooses and makes the others 0. An instruction and this move after it are the masked form of the instruction.
+
 {{rules simdAMD64 | * :: (VMOVDQU8Masked128 (VPABSB128 x) mask) :: (VMOVDQU64Masked512 (VPSRLQ512const [a] x) mask)}}
 
 ## The other parts come from another vector
