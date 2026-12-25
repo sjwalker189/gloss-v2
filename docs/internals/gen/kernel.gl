@@ -1,0 +1,532 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Reference page R.35: what the runtime and the package syscall know of
+// the two systems: the calls with their numbers or their names in the
+// library, the errors, the constants and the structures. All of it is
+// read from the source.
+
+import std.fmt;
+import std.fs;
+import std.process;
+import std.regex;
+import std.sync;
+import std.text;
+
+fn init() {
+	areas.push(Area(
+		name: "kernel",
+		tables: {
+			"linux-calls": kernelLinuxCalls,
+			"macos-calls": kernelMacCalls,
+			"std-calls": kernelStdCalls,
+			"call-numbers": kernelNumbers,
+			"system-errors": kernelErrors,
+			"runtime-constants": kernelRuntimeConstants,
+			"system-constants": kernelConstants,
+			"std-fields": kernelStdFields,
+		},
+		directives: {"assembly": kernelAssembly},
+		whole: [Whole(name: "the numbers of the system against its headers", slow: true, run: kernelHeaders)],
+	));
+}
+
+// kernelConsts reads the constants of a file, NAME = VALUE, with an Errno
+// or a Signal around the value or without.
+fn kernelConsts(s: *Site, file: string) Result<List<(string, string)>, string> {
+	val src = sourceOf(s.root, "runtime/lib/" + file)?;
+	var out: List<(string, string)> = [];
+	var inside = false;
+	var open = false;
+	for l in src.lines() {
+		if open {
+			// The rest of a sum over several lines, which no table shows.
+			open = !l.contains(";") && !l.startsWith("\t\t0");
+		} else if inside && l.endsWith("*/") && !l.contains(";") {
+			open = true;
+		} else if l == "const (" {
+			inside = true;
+		} else if l == ")" {
+			inside = false;
+		} else if inside && l.trim() != "" && !l.trim().startsWith("//") {
+			val m = regex.must(`^\t(\w+)(?:: \w+)?\s*= (?:Errno\(|Signal\()?([^;)]+)\)?;`).find(l).okOr(`${file}: not a constant: ${l.trim()}`)?;
+			out.push((m.groupAt(1).unwrap(""), m.groupAt(2).unwrap("")));
+		}
+	}
+	return Ok(out);
+}
+
+fn kernelNumber(v: string) Option<int> {
+	val n = v.trimPrefix("-");
+	return match int.parse(n, 0) {
+		Ok(x) => Some(if n == v { x } else { -x }),
+		Err(_) => None,
+	};
+}
+
+// kernelShown is a value as readers see it: small ones as they are, and
+// others in hexadecimal too.
+fn kernelShown(v: string) string {
+	return match kernelNumber(v) {
+		Some(n) => if n > -10 && n < 10 { fmt.sprint(n) } else if n < 0 { fmt.sprintf("%d (-%#x)", n, -n) } else { fmt.sprintf("%d (%#x)", n, n) },
+		None => v,
+	};
+}
+
+// kernelUnion puts constants of several files side by side, by name, in
+// the order of the first file that has one.
+fn kernelUnion(lists: List<List<(string, string)>>) Result<List<(string, List<string>)>, string> {
+	var out: List<(string, List<string>)> = [];
+	var at: Map<string, int> = {};
+	for i, l in lists {
+		for c in l {
+			val k = at.get(c.0).unwrap(len(out));
+			if k == len(out) {
+				at[c.0] = k;
+				out.push((c.0, lists.map(_ => "").collect()));
+			}
+			if out[k].1[i] != "" && out[k].1[i] != c.1 {
+				return Err(`${c.0} has two values`);
+			}
+			out[k].1[i] = c.1;
+		}
+	}
+	return Ok(out);
+}
+
+// kernelTexts is the functions of a file in assembly with their code.
+fn kernelTexts(src: string) List<(string, string)> {
+	var out: List<(string, string)> = [];
+	for l in src.lines() {
+		if val Some(m) = regex.must(`^TEXT\s+(?:[\w∕]*·)?(\w+)(?:<>)?\(SB\)`).find(l) {
+			out.push((m.groupAt(1).unwrap(""), ""));
+		} else if len(out) > 0 {
+			out[len(out) - 1].1 += l.cut("//").unwrap((l, "")).0 + "\n";
+		}
+	}
+	return out;
+}
+
+// kernelLinuxCalls: the system calls of the runtime itself, with their
+// numbers on both machines and the functions that make them.
+fn kernelLinuxCalls(s: *Site) Result<Rows, string> {
+	var numbers: Map<string, List<string>> = {};
+	var users: Map<string, List<List<string>>> = {};
+	val linux = "internal/runtime/syscall/linux/";
+	val use = (name: string, i: int, by: string) => {
+		var all = users.get(name).unwrap([[], []]);
+		if !all[i].contains(by) {
+			all[i].push(by);
+		}
+		users[name] = all;
+	};
+	for i, arch in ["arm64", "amd64"] {
+		val asm = sourceOf(s.root, `runtime/lib/sys_linux_${arch}.s`)?;
+		val set = (name: string, n: string) => {
+			var all = numbers.get(name).unwrap(["", ""]);
+			val twice = all[i] != "" && all[i] != n;
+			all[i] = n;
+			numbers[name] = all;
+			return twice;
+		};
+		for m in regex.must(`(?m)^#define SYS_(\w+)\s+(\d+)`).findAll(asm) {
+			if set(kernelSpelled(m.groupAt(1).unwrap("")), m.groupAt(2).unwrap("")) {
+				return Err(`${m.groupAt(1).unwrap("")} has two numbers on ${arch}`);
+			}
+		}
+		for c in kernelConsts(s, `${linux}defs_linux_${arch}.gl`)? {
+			if val Some(name) = c.0.cutPrefix("SYS_") {
+				if set(name.toLower(), c.1) {
+					return Err(`${name} has two numbers on ${arch}`);
+				}
+			}
+		}
+		for f in kernelTexts(asm) {
+			for m in regex.must(`\$SYS_(\w+)`).findAll(f.1) {
+				use(kernelSpelled(m.groupAt(1).unwrap("")), i, f.0);
+			}
+		}
+		// Those that go through Syscall6, in Gloss.
+		for file in [linux + "syscall_linux.gl", "os_linux.gl", "mem_linux.gl", "set_vma_name_linux.gl", "nbpipe_pipe2.gl", "vgetrandom_linux.gl"] {
+			var by = "";
+			for l in (sourceOf(s.root, "runtime/lib/" + file)?).lines() {
+				if val Some(m) = regex.must(`^fn (\w+)`).find(l) {
+					by = m.groupAt(1).unwrap("");
+				}
+				for m in regex.must(`yscall6\((?:linux\.)?SYS_(\w+)`).findAll(l) {
+					use(m.groupAt(1).unwrap("").toLower(), i, by);
+				}
+			}
+		}
+	}
+	var rows: List<Row> = [];
+	for name in numbers.keys().collect().sortedBy(text.compare) {
+		val by = users.get(name).unwrap([[], []]);
+		val same = by[0].concat(by[1].filter(b => !by[0].contains(b)).collect());
+		rows.push(Row(key: name, cells: [name, numbers[name][0], numbers[name][1], text.join(same.map(b => "`" + b + "`"), ", ")]));
+	}
+	return Ok(Rows(what: "calls", columns: [column("Call", Code), column("arm64", Number), column("amd64", Number), column("What the runtime does with it", Written), column("Called in", Marked)], rows: rows));
+}
+
+// kernelSpelled: the file for amd64 has one name with a slip of the pen.
+fn kernelSpelled(name: string) string {
+	return if name == "setittimer" { "setitimer" } else { name };
+}
+
+// kernelMacCalls: the functions of the system's library that the runtime
+// calls, with the function in assembly that does and who calls that.
+fn kernelMacCalls(s: *Site) Result<Rows, string> {
+	val src = sourceOf(s.root, "runtime/lib/sys_darwin.gl")? + sourceOf(s.root, "runtime/lib/sys_darwin_arm64.gl")? + sourceOf(s.root, "runtime/lib/sys_libc.gl")?;
+	val asm = kernelTexts(sourceOf(s.root, "runtime/lib/sys_darwin_arm64.s")?);
+	var rows: List<Row> = [];
+	for m in regex.must(`(?m)^#cgo_import_dynamic (\w+) (\w+) "([^"]+)"`).findAll(src) {
+		val local, name = m.groupAt(1).unwrap(""), m.groupAt(2).unwrap("");
+		if m.groupAt(3).unwrap("") != "/usr/lib/libSystem.B.dylib" {
+			return Err(`${name} is of another library`);
+		}
+		val into = asm.filter(f => regex.must(`\b${local}\(SB\)`).find(f.1).isSome()).map(f => f.0).collect();
+		var by: List<string> = [];
+		var inside = "";
+		for l in src.lines() {
+			if val Some(f) = regex.must(`^fn (\w+)`).find(l) {
+				inside = f.groupAt(1).unwrap("");
+			}
+			if into.any(t => l.contains(`(${t})`)) && !by.contains(inside) {
+				by.push(inside);
+			}
+		}
+		val shown = (l: List<string>) => if len(l) == 0 { "-" } else { text.join(l.map(b => "`" + b + "`"), ", ") };
+		rows.push(Row(key: name, cells: [name, shown(into), shown(by)]));
+	}
+	return Ok(Rows(what: "functions", columns: [column("Function", Code), column("What the runtime does with it", Written), column("In assembly", Marked), column("Called by", Marked)], rows: rows.sortedBy((a, b) => text.compare(a.key, b.key))));
+}
+
+struct KernelCall {
+	name: string,
+	signature: string,
+	call: string, // SYS_X, or the library's name
+	thread: string, // whether the scheduler is told
+}
+
+// kernelCalls reads the functions of a zsyscall file.
+fn kernelCalls(s: *Site, machine: string) Result<List<KernelCall>, string> {
+	val file = `runtime/lib/syscall/zsyscall_${machine}.gl`;
+	var out: List<KernelCall> = [];
+	var at = false;
+	for l in (sourceOf(s.root, file)?).lines() {
+		if val Some(m) = regex.must(`^fn (\w+)(\(.*) \{$`).find(l) {
+			out.push(KernelCall(name: m.groupAt(1).unwrap(""), signature: m.groupAt(2).unwrap(""), call: "", thread: ""));
+			at = true;
+		} else if at {
+			if val Some(m) = regex.must(`\b([rR]aw)?[sS]yscall(?:X|Ptr|6X|6|9|NoError)*\((?:abi\.FuncPCABI0\(libc_(\w+)_trampoline\)|(_?SYS_\w+))`).find(l) {
+				val c = &out[len(out) - 1];
+				c.call = m.groupAt(2).unwrap("") + m.groupAt(3).unwrap("");
+				c.thread = if m.groupAt(1).unwrap("") == "" { "told" } else { "not told" };
+				at = false;
+			}
+		}
+	}
+	for c in out {
+		if c.call == "" {
+			return Err(`${file}: no call found in ${c.name}`);
+		}
+	}
+	return Ok(out);
+}
+
+// kernelStdCalls: the functions of the package syscall that only make a
+// call.
+fn kernelStdCalls(s: *Site) Result<Rows, string> {
+	val arm, amd, mac = kernelCalls(s, "linux_arm64")?, kernelCalls(s, "linux_amd64")?, kernelCalls(s, "darwin_arm64")?;
+	var rows: List<Row> = [];
+	for g in [("Linux", arm, amd), ("macOS", mac, mac)] {
+		for c in g.1 {
+			val other = g.2.find(o => o.name == c.name);
+			val on = if other.isNone() { "arm64" } else { "both" };
+			val call = match other {
+				Some(o) => if o.call == c.call { c.call } else { `${c.call} on arm64, ${o.call} on amd64` },
+				None => c.call,
+			};
+			rows.push(Row(key: `${g.0}.${c.name}`, group: g.0, cells: [c.name, c.signature, call, c.thread, if g.0 == "macOS" { "arm64" } else { on }]));
+		}
+		for c in g.2 {
+			if !g.1.any(o => o.name == c.name) {
+				rows.push(Row(key: `${g.0}.${c.name}`, group: g.0, cells: [c.name, c.signature, c.call, c.thread, "amd64"]));
+			}
+		}
+	}
+	return Ok(Rows(what: "functions", columns: [column("Function", Code), column("Parameters and results", Code), column("Call", Code), column("Scheduler"), column("On")], rows: rows));
+}
+
+const kernelMachines = ["linux_arm64", "linux_amd64", "darwin_arm64"];
+
+// kernelNumbers: every number that the package syscall names.
+fn kernelNumbers(s: *Site) Result<Rows, string> {
+	val lists = kernelMachines.map(m => kernelConsts(s, `syscall/zsysnum_${m}.gl`)).collect();
+	var rows: List<Row> = [];
+	for c in kernelUnion([lists[0]?, lists[1]?])? {
+		rows.push(Row(key: "Linux." + c.0, group: "Linux", cells: [c.0, c.1[0], c.1[1]]));
+	}
+	for c in lists[2]? {
+		rows.push(Row(key: "macOS." + c.0, group: "macOS", cells: [c.0, c.1, ""]));
+	}
+	return Ok(Rows(what: "calls", columns: [column("Name", Code), column("arm64", Number), column("amd64", Number)], rows: rows));
+}
+
+// kernelErrors: the numbers and the texts of the errors.
+fn kernelErrors(s: *Site) Result<Rows, string> {
+	var lists: List<List<(string, string)>> = [];
+	var texts: List<Map<string, string>> = [];
+	for m in kernelMachines {
+		val file = `syscall/zerrors_${m}.gl`;
+		val src = sourceOf(s.root, "runtime/lib/" + file)?;
+		val names = regex.must(`(?m)^\t(\w+)\s*= Errno\(`).findAll(src).map(m => m.groupAt(1).unwrap("")).collect();
+		lists.push((kernelConsts(s, file)?).filter(c => names.contains(c.0)).collect());
+		var says: Map<string, string> = {};
+		val table = src.cut("var errors = ").unwrap(("", "")).1.cut("\n});").unwrap(("", "")).0;
+		for x in regex.must(`(?m)^\t(\d+):\s+"([^"]*)",`).findAll(table) {
+			says[x.groupAt(1).unwrap("")] = x.groupAt(2).unwrap("");
+		}
+		if len(says) < 100 {
+			return Err(`${file}: ${len(says)} texts of errors were read`);
+		}
+		texts.push(says);
+	}
+	var rows: List<Row> = [];
+	val all = (kernelUnion(lists)?).sortedBy((a, b) => text.compare(a.0, b.0));
+	for c in all {
+		if c.1[0] != c.1[1] && c.1[0] != "" && c.1[1] != "" {
+			return Err(`${c.0} differs between the machines with Linux`);
+		}
+		val n = (i: int) => if c.1[i] == "" { "" } else { fmt.sprint(kernelNumber(c.1[i]).unwrap(-1)) };
+		val say = (i: int) => texts[i].get(n(i)).unwrap("");
+		if n(0) != "" && n(1) != "" && say(0) != say(1) {
+			return Err(`the text of ${c.0} differs between the machines with Linux`);
+		}
+		rows.push(Row(key: c.0, cells: [c.0, if n(0) != "" && n(1) == "" { n(0) + ", arm64 only" } else { n(0) + (if n(0) == "" && n(1) != "" { n(1) + ", amd64 only" } else { "" }) }, n(2), say(0), say(2)]));
+	}
+	return Ok(Rows(what: "errors", columns: [column("Name", Code), column("Linux", Number), column("macOS", Number), column("Text on Linux"), column("Text on macOS")], rows: rows));
+}
+
+// The groups of the runtime's own constants, by how their names begin.
+const kernelTopics = [
+	("Errors", ["_E[A-Z]+$"]),
+	("Memory", ["_PROT", "_MAP", "_MADV"]),
+	("Handlers and masks", ["_SA_", "_SIG_", "_SS_", "_NSIG"]),
+	("Why a signal came", ["_SI_", "_si_max", "_FPE", "_BUS", "_SEGV", "_SYS_SECCOMP"]),
+	("Numbers of signals", ["_SIG[A-Z]"]),
+	("Timers and clocks", ["_ITIMER", "_CLOCK", "_SIGEV", "_sigev_max"]),
+	("Files and sockets", ["_O_", "_F_", "_AF", "_SOCK", "O_", "AT_FDCWD", "ENOENT"]),
+	("Events", ["_EV", "_NOTE", "EPOLL", "EFD"]),
+	("Locks and threads", ["_PTHREAD", "_FUTEX", "_CLONE", "cloneFlags"]),
+	("Facts about the machine", ["_AT_", "_CTL", "_HW", "_KERN", "_VM", "PR_"]),
+];
+
+fn kernelRuntimeConstants(s: *Site) Result<Rows, string> {
+	val linux = "internal/runtime/syscall/linux/";
+	var lists: List<List<(string, string)>> = [];
+	for files in [["defs_linux_arm64.gl", "os_linux_generic.gl", "os_linux.gl", linux + "defs_linux.gl", linux + "defs_linux_arm64.gl"], ["defs_linux_amd64.gl", "os_linux_generic.gl", "os_linux.gl", linux + "defs_linux.gl", linux + "defs_linux_amd64.gl"], ["defs_darwin_arm64.gl", "os_darwin.gl"]] {
+		var all: List<(string, string)> = [];
+		for f in files {
+			// (Constants of the runtime's own are worked out from others.)
+			all.push(...(kernelConsts(s, f)?).filter(c => kernelNumber(c.1).isSome() && !c.0.startsWith("SYS_")).collect());
+		}
+		lists.push(all);
+	}
+	var rows: List<Row> = [];
+	for t in kernelTopics {
+		for c in kernelUnion(lists)? {
+			val topic = kernelTopics.find(t => t.1.any(p => regex.must("^" + p).find(c.0).isSome())).okOr(`${c.0} has no group`)?;
+			if topic.0 != t.0 {
+				continue;
+			}
+			rows.push(Row(key: c.0, group: t.0, cells: [c.0, kernelShown(c.1[0]), kernelShown(c.1[1]), kernelShown(c.1[2])]));
+		}
+	}
+	return Ok(Rows(what: "constants", columns: [column("Name", Code), column("linux/arm64", Number), column("linux/amd64", Number), column("darwin/arm64", Number)], rows: rows));
+}
+
+// kernelConstants: every other constant of the package syscall.
+fn kernelConstants(s: *Site) Result<Rows, string> {
+	val read = (m: string) => {
+		val file = `syscall/zerrors_${m}.gl`;
+		val src = sourceOf(s.root, "runtime/lib/" + file)?;
+		val skip = regex.must(`(?m)^\t(\w+)\s*= (?:Errno|Signal)\(`).findAll(src).map(m => m.groupAt(1).unwrap("")).collect();
+		return Ok<List<(string, string)>, string>((kernelConsts(s, file)?).concat(kernelConsts(s, `syscall/ztypes_${m}.gl`)?).filter(c => !skip.contains(c.0)).collect());
+	};
+	// The page says that this one is wrong.
+	if !(read("linux_arm64")?).contains(("O_TMPFILE", "0x410000")) {
+		return Err("O_TMPFILE is no longer 0x410000 on arm64: correct pages/ref/linux-constants.md");
+	}
+	var rows: List<Row> = [];
+	for g in [("Linux", ["linux_arm64", "linux_amd64"]), ("macOS", ["darwin_arm64"])] {
+		var lists: List<List<(string, string)>> = [];
+		for m in g.1 {
+			lists.push(read(m)?);
+		}
+		for c in (kernelUnion(lists)?).sortedBy((a, b) => text.compare(a.0, b.0)) {
+			rows.push(Row(key: `${g.0}.${c.0}`, group: g.0, cells: [c.0, kernelShown(c.1[0]), if len(c.1) > 1 { kernelShown(c.1[1]) } else { "" }]));
+		}
+	}
+	return Ok(Rows(what: "constants", columns: [column("Name", Code), column("arm64", Number), column("amd64", Number)], rows: rows));
+}
+
+// kernelStdFields: the structures of the package syscall.
+fn kernelStdFields(s: *Site) Result<Rows, string> {
+	var fields: List<(string, List<RecordsField>)> = [];
+	val lab = s.lab;
+	val made = sync.mapAll(machinesKnown, m => Ok<Result<(List<(string, string, string)>, Map<string, int>), string>, string>(kernelStructs(lab, m)), 3)?;
+	for i, r in made {
+		val list, sizes = r?;
+		for x in list {
+			val k = fields.findIndex(f => f.0 == x.0).unwrap(len(fields));
+			if k == len(fields) {
+				fields.push((x.0, []));
+			}
+			val at = if x.1 == "" { (0, sizes["size " + x.0]) } else { (sizes[`offset ${x.0} ${x.1}`], sizes[`size ${x.0} ${x.1}`]) };
+			val name = if x.1 == "" { "the whole" } else { x.1 };
+			match fields[k].1.findIndex(f => f.path == name && f.typ == x.2) {
+				Some(j) => fields[k].1[j].at[i] = at,
+				None => fields[k].1.push(RecordsField(path: name, typ: x.2, at: [0, 1, 2].map(j => if j == i { at } else { (-1, -1) }).collect(), writes: {}, passes: {}, reads: {})),
+			}
+		}
+	}
+	var rows: List<Row> = [];
+	for f in fields.sortedBy((a, b) => text.compare(a.0, b.0)) {
+		for x in f.1 {
+			rows.push(Row(key: `${f.0}.${x.path}.${x.typ}`, group: f.0, cells: [x.path, if x.path == "the whole" { "" } else { recordsEach(x.at.map(a => a.0).collect()) }, recordsEach(x.at.map(a => a.1).collect()), x.typ]));
+		}
+	}
+	return Ok(Rows(what: "fields", columns: [column("Field", Code), column("Offset", Number), column("Size", Number), column("Type", Code)], rows: rows));
+}
+
+// kernelStructs is the structs of a machine's ztypes file, each field
+// with its type and one entry for the whole, and their sizes.
+fn kernelStructs(lab: *Lab, machine: string) Result<(List<(string, string, string)>, Map<string, int>), string> {
+	val file = fs.join(lab.root, "runtime/lib/syscall", `ztypes_${machine.replace("/", "_")}.gl`);
+	val src = fs.readText(file).mapErr(e => e.error())?;
+	var out: List<(string, string, string)> = [];
+	for m in regex.must(`(?m)^struct (\w+) \{`).findAll(src) {
+		out.push((m.groupAt(1).unwrap(""), "", ""));
+	}
+	val names = out.map(x => x.0).collect();
+	out = [];
+	for n in names {
+		out.push((n, "", ""));
+		for f in regex.must(`(?m)^\t(?:pub )?(\w+): ([^\n]*?),?(?:\s*//.*)?$`).findAll(quoted(lab.root, "runtime/lib/syscall/" + fs.base(file), n)?) {
+			if f.groupAt(1).unwrap("") != "_" {
+				out.push((n, f.groupAt(1).unwrap(""), f.groupAt(2).unwrap("").trimSuffix(",")));
+			}
+		}
+	}
+	return Ok((out, recordsSizes(lab, "syscall", machine, out.map(x => (x.0, x.1)).collect())?));
+}
+
+// kernelHeaders holds the numbers to the headers of this machine's
+// system, with a C compiler: the errors, the numbers of signals, the
+// runtime's own constants, and the sizes of its structures that C has
+// too. Without a C compiler nothing is compared, and it says so.
+fn kernelHeaders(s: *Site) Result<List<string>, string> {
+	val src = kernelProgram(s, s.lab.host)?;
+	if process.command("cc", "--version").run().isErr() {
+		fmt.println("SKIPPED: the numbers of this system against its headers: there is no C compiler");
+		return Ok([]);
+	}
+	val file = fs.join(s.lab.dir, "headers.c");
+	fs.write(file, src).mapErr(e => e.error())?;
+	process.command("cc", "-w", "-o", fs.join(s.lab.dir, "headers"), file).run().mapErr(e => `the headers of the system: ${failure(e)}`)?;
+	val out = process.command(fs.join(s.lab.dir, "headers")).run().mapErr(e => `the headers of the system: ${failure(e)}`)?;
+	val ls = out.stdout.lines().collect();
+	val n = int.parse(ls.last().unwrap("").cut(" ").unwrap(("", "")).0).unwrap(0);
+	return Ok(if n < 200 { [`the headers of the system: only ${n} numbers could be compared`] } else { ls[:len(ls) - 1].concat() });
+}
+
+// The runtime's structures as C calls them.
+const kernelInC = [
+	("siginfo", "siginfo_t"), ("stackt", "stack_t"), ("timespec", "struct timespec"), ("timeval", "struct timeval"), ("itimerval", "struct itimerval"), ("itimerspec", "struct itimerspec"),
+	("sigevent", "struct sigevent"), ("sockaddr_un", "struct sockaddr_un"), ("usigactiont", "struct sigaction"), ("mcontext64", "struct __darwin_mcontext64"), ("regs64", "struct __darwin_arm_thread_state64"), ("neonstate64", "struct __darwin_arm_neon_state64"),
+	("exceptionstate64", "struct __darwin_arm_exception_state64"), ("keventt", "struct kevent"), ("machTimebaseInfo", "mach_timebase_info_data_t"), ("pthreadattr", "pthread_attr_t"), ("pthreadmutex", "pthread_mutex_t"), ("pthreadmutexattr", "pthread_mutexattr_t"),
+	("pthreadcond", "pthread_cond_t"), ("pthreadcondattr", "pthread_condattr_t"),
+];
+
+// kernelProgram is a program in C that prints what differs, and then
+// how many numbers it compared.
+fn kernelProgram(s: *Site, host: string) Result<string, string> {
+	val i = machinesKnown.findIndex(m => m == host).okOr(`${host} has no numbers here`)?;
+	val linux = host.startsWith("linux");
+	var out = "#define _GNU_SOURCE\n";
+	val both = ["stdio.h", "errno.h", "signal.h", "fcntl.h", "time.h", "sys/mman.h", "sys/time.h", "sys/socket.h", "sys/un.h", "pthread.h"];
+	for h in both.concat(if linux { ["sys/epoll.h", "sys/eventfd.h", "sched.h"] } else { ["sys/event.h", "sys/sysctl.h", "mach/mach_time.h", "sys/ucontext.h"] }) {
+		out += `#include <${h}>` + "\n";
+	}
+	out += "int n;\nvoid is(const char *what, long long page, long long system) {\n\tn++;\n\tif (page != system) printf(\"%s is %lld here, and %lld in the headers of the system\\n\", what, page, system);\n}\nint main() {\n";
+	val constant = (name: string, value: string) => {
+		out += `#ifdef ${name}` + "\n\tis(\"" + name + `", ${value}, (long long)(${name}));` + "\n#endif\n";
+	};
+	for r in (kernelErrors(s)?).rows {
+		val n = r.cells[if linux { 1 } else { 2 }].cut(",").unwrap((r.cells[if linux { 1 } else { 2 }], "")).0;
+		// (ELAST is the last number, and grows with the system.)
+		if n != "" && r.key != "ELAST" {
+			constant(r.key, n);
+		}
+	}
+	for x in signalsOf(s, signalsSystems[if linux { 0 } else { 1 }].1, signalsSystems[if linux { 0 } else { 1 }].2)? {
+		if x.name.startsWith("SIG") {
+			constant(x.name, fmt.sprint(x.number));
+		}
+	}
+	for r in (kernelRuntimeConstants(s)?).rows {
+		val v = r.cells[1 + i];
+		// (The runtime takes the kernel's 65 for NSIG, and has a value of
+		// its own for SI_USER on macOS. The first two signals from 32 on
+		// belong to glibc, so its SIGRTMIN is 34, and its O_LARGEFILE is
+		// another than the kernel's.)
+		if v != "" && !["_NSIG", "_SI_USER", "O_LARGEFILE", "_SA_RESTORER", "_SIGRTMIN"].contains(r.key) {
+			constant(r.key.trimPrefix("_"), v.cut(" (").unwrap((v, "")).0);
+		}
+	}
+	val records = recordsOf(s.lab)?;
+	for x in kernelInC {
+		// C fills up these two at their end, for the alignment of the
+		// vector registers, and the runtime does not: page signals.md.
+		val more = if ["mcontext64", "neonstate64"].contains(x.0) { 8 } else { 0 };
+		val size = records.sizes[x.0][i].0 + more;
+		if size > more {
+			out += "\tis(\"the size of " + x.0 + `", ${size}, sizeof(${x.1}));` + "\n";
+		}
+	}
+	return Ok(out + "\tprintf(\"%d compared\\n\", n);\n\treturn 0;\n}\n");
+}
+
+// kernelAssembly is {{assembly FILE NAME | CAPTION}}: a function of a
+// file in assembly.
+fn kernelAssembly(s: *Site, args: string) Shown {
+	val what, caption = args.cut("|").unwrap((args, ""));
+	val file, name = what.trim().cut(" ").unwrap((what, ""));
+	val src = match sourceOf(s.root, file) {
+		Ok(t) => t,
+		Err(e) => return s.bad(e),
+	};
+	var out: List<string> = [];
+	for l in src.lines() {
+		if l.startsWith("TEXT ") {
+			if len(out) > 0 {
+				break;
+			}
+			if regex.must(`·${name}\b`).find(l).isNone() {
+				continue;
+			}
+			out.push(l);
+		} else if len(out) > 0 && !l.startsWith("//") {
+			out.push(l);
+		}
+	}
+	if len(out) == 0 {
+		return s.bad(`${file} has no function ${name}`);
+	}
+	val code = text.join(out, "\n").trimEnd();
+	return s.listing(code, highlight(code), caption.trim());
+}
