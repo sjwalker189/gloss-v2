@@ -2474,8 +2474,11 @@ equally and group from the left.
 | `\|>` | pipeline |
 | `+` `-` `\|` `^` | sum, difference, bitwise or, bitwise exclusive or |
 | `*` `/` `%` `<<` `>>` `&` `&^` | product, quotient, remainder, shifts, bitwise and, bit clear |
-| `-x` `+x` `!x` `^x` `&x` `*x` `clone x` `echo x` | prefix: negation, not, bitwise complement, address, pointer's variable, deep copy, trace |
+| `-x` `+x` `!x` `^x` `&x` `*x` `clone x` | prefix: negation, not, bitwise complement, address, pointer's variable, deep copy |
 | `x.f` `x?.f` `x[i]` `x[i:j]` `x(args)` `x?` `x.(T)` | postfix |
+
+`echo` takes everything after it as its operand: `echo n * 2` prints
+and is `n * 2`.
 
 The two operands of an arithmetic operator, a comparison or a bitwise
 operator have the same type, which is the type of the result (`bool`
@@ -3674,8 +3677,10 @@ expected its type arguments may be left out: they are those that make it
 one of that type.
 
 `<` after a name starts type arguments only when what follows reads
-as types up to a `>` that is followed by `(` or `.`; otherwise it is
-less-than.
+as types up to a `>` and the token after that can follow a value: `(`,
+`)`, `]`, `{`, `}`, `.`, `?.`, `,`, `;`, `:`, `=>` or `|>`. Otherwise it
+is less-than. So `f(a < b, c > (d))` calls `f` with one argument, and
+`f(a < b, c > d)` with two.
 
 ```gloss
 import std.fmt;
@@ -4274,5 +4279,4 @@ fn main() {
 ## Not in 1.0
 
 These are designed or reserved, and the compiler does not accept
-them: type parameters that are constants (`Vec<N const int>`),
-`goto`, complex numbers, and patterns that take a struct apart.
+them: `goto`, complex numbers, and patterns that take a struct apart.

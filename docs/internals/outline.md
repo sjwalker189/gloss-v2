@@ -193,7 +193,7 @@ Precedence climbing with six levels: || and ??; &&; comparisons, is, matches; |>
 *Sources:* `compiler/lib/cst/parser.gl`
 
 **1.8 Parsing statements, blocks and patterns** (required, L, 1 page)  
-Statement and pattern grammar. The `;` rule (needed unless the statement ends in '}'; the last one without it is the block's value). Statement and value arms of match. How a file is judged to be the older line-ended kind is on [After the loop](pages/lexer-after.md). The base layer's switch, select, go and goto.  
+Statement and pattern grammar. The `;` rule (needed unless the statement ends in '}'; the last one without it is the block's value). Statement and value arms of match. How a file is judged to be the older line-ended kind is on [After the loop](pages/lexer-after.md). The base layer's select, go and goto (switch and fallthrough are refused everywhere).  
 *Required or optional:* The base layer's forms are required only to compile the runtime as it is written.  
 *Test:* Dump comparison over compiler/tests and docs/byexample.  
 *After:* 1.7  
