@@ -49,7 +49,6 @@ The classes, the way an operand is written, and its values in the order in which
 | `PREGZM` | `P1.Z`, `P1.M` | register, `Z` or `M` |
 | `ARNGIDX` | `Z1.H[3]` | register, size, index |
 | `PREGIDX`, `ZREGIDX` | `PN8[1]`, `Z1[1]` | register, nothing, index |
-| `PREGSEL` | `[R12, $1](P2.S)` | predicate, size, general register, 0, number |
 | `SPZGREG`, `VREG` | `R1`, `RSP`, `V1` | 0, register |
 | `IMM` | `$3`, `$(0.5)` | the constant |
 | `REGLIST1` to `REGLIST4` | `[Z1.B, Z2.B]` | register and size of the first, then of the next, and so on |
@@ -81,14 +80,6 @@ def place512(v, z) {
 	must 0 <= v && v < 64>>z
 	w = v<<(1 + z)
 	(w & 31)<<16 | w>>5<<22
-}
-```
-
-```arm64-def | And for an index that is added to a register.
-def place24(v, z) {
-	must z <= 3 && 0 <= v && v < 16>>z
-	w = v<<(1 + z)
-	(w & 7)<<18 | w>>3<<22
 }
 ```
 

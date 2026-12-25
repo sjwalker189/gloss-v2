@@ -27,9 +27,9 @@ So in `ADD R1, R2, R3` the first register is `from`, the second `reg`, and the r
 Before the search, a few instructions are rewritten:
 
 - `$0` becomes `ZR` in `MOVD`, `MOVW`, `MOVWU`, `MOVH`, `MOVHU`, `MOVB`, `MOVBU`, `ADC` and `SBC` in all their forms, and `MSR`; and `$(0.0)` in `FMOVS` and `FMOVD`.
-- Another floating-point constant that does not [fit 8 bits](arm64-cases.md#helpers), and also `$(2.0)`, whose 8 bits are all 0, and any constant of `VMOVS`, `VMOVD` and `VMOVQ`, is put into a symbol of its own, and the operand becomes that symbol.
+- Another floating-point constant that does not [fit 8 bits](arm64-cases.md#helpers), and also `$(2.0)`, whose 8 bits are all 0, and any constant of `VMOVS`, `VMOVD` and `VMOVQ`, is put into a [[symbol]] of its own, and the operand becomes that symbol.
 - A register shifted by `<<`, beside an `RSP` in `reg` or `to`, becomes an extended register: its class is `EXTREG` and not `SHIFT`.
-- `RET` always gets the form `(R30)`, or that of the register it names. `B`, `BL` and `RET` with a symbol get the class of a place in the code. A `RET` in a function with a frame becomes several instructions ([[5.8 => 5.8]]), of which the return is the last.
+- `RET` always gets the form `(R30)`, or that of the register it names. `B`, `BL` and `RET` with a symbol get the class of a place in the code. A `RET` in a function with a [[frame]] becomes several instructions ([[5.8 => 5.8]]), of which the return is the last.
 
 ## The class of a constant
 
@@ -144,7 +144,8 @@ These instructions are wrong, and the assembler of the tree accepts them. A rebu
 | Instruction | Words | Opcodes | What is wrong |
 | --- | --- | --- | --- |
 | `MOVWU $0x12340000, R4` | `00000000` | `MOVWU` | A constant for `MOVWU` gives the word 0, which stops the program. `MOVW` and `MOVD` are right |
-| `SWPD R1, x-0(SP), R2` | `f8218002` | `SWPD` | With a named place at the bottom of the frame the base register is lost, and the word has `R0`. So it is for all opcodes with the rows of `SWPD` and `CASPD` |
+| `SWPD R1, x-0(SP), R2` | `f8218002` | `SWPD` | With a named place at the bottom of the frame the base register is lost, and the word has `R0`. So it is for all opcodes with the rows of `SWPD` |
+| `CASPD (R2, R3), x-0(SP), (R4, R5)` | `48227c04` | `CASPD CASPW` | The same |
 | `ADR 5(PC), R4` | `10000004` | `ADR` | A distance in instructions counts as 0, also in `ADRP`. A label is right |
 | `CCMN EQ, R1, $33, $1` | `ba410821` | `CCMN CCMNW CCMP CCMPW` | A constant above 31 loses its upper bits |
 | `CCMN EQ, R1, R2, $77` | `ba42006d` | `CCMN CCMNW CCMP CCMPW` | A value above 15 for the flags spoils other fields |
@@ -167,3 +168,4 @@ These instructions are wrong, and the assembler of the tree accepts them. A rebu
 | `HINT $133` | `d50320bf` | `HINT` | The same |
 | `CLREX $33` | `d503315f` | `CLREX` | The same |
 | `STXP (R2, RSP), (R1), R6` | `c8267c22` | `STXP STXPW STLXP STLXPW` | `RSP` in a pair is taken for `ZR`. `STP` and `LDP` refuse it |
+| `LDXP (R1), (RSP, R5)` | `c87f143f` | `LDXP LDXPW LDAXP LDAXPW` | The same |
