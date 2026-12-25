@@ -1,7 +1,7 @@
 title: The grammar
 tab: The grammar
 search: The complete grammar of Gloss as its compiler parses it, in EBNF, with the kind of node that each rule makes. It has 21 numbered look-ahead rules, which decide where one token is not enough, among them type arguments or less-than, arrow function or parentheses, and object or block.
-need: Required. Forms marked elements, foreign, base, refused or loose can be left out, as the page says.
+need: Required. Forms marked elements, foreign, base, unused, refused or loose can be left out, as the page says.
 
 ```text | One statement of the running program, and the rules that read it.
 total += area(s);
@@ -17,7 +17,9 @@ statementEnd       ";"
 
 This page has the whole grammar. The pages on the parser explain how each part is read and why it is so. Here you look a rule up, or copy it.
 
-The grammar is one that a program can follow. A small parser that knows nothing of Gloss reads the same two files as this page, and gives the same tree as the compiler's for every file of the Gloss tree. So nothing that matters is left to the text around the rules.
+The grammar is one that a program can follow. A small parser reads the rules below from the same file as this page, and has no others. It gives the same tree as the compiler's parser for every file of the Gloss tree.
+
+The look-ahead rules are in words, which a program cannot read. That parser has them as a second program, written by hand from the words. So their words are held to the compiler only by the samples under each rule. The lists of tokens that they name are sets of the grammar, and are read.
 
 ## What it reads
 
@@ -47,6 +49,7 @@ The grammar is for files of today's Gloss, whose statements end with `;`. [After
 | `<L7>` `<!L7>` | look-ahead rule 7 says yes here, or no |
 | `&(X)` `!(X)` | the next tokens are X, or are not. They are not read yet |
 | `arm+( X )` `arm-( X )` | the switch *arm* is on, or off, while X is read |
+| `arm- header- ( X )` | several switches for the same X. `arm- X`, without parentheses, holds for the one thing after it |
 | `<arm>` `<!arm>` | the switch is on, or off |
 | `%base` and the like | what follows is not for every program, see below |
 
@@ -92,11 +95,16 @@ A switch must also go back. When X of `arm-( X )` has been read, `arm` is again 
 | none | the language | always |
 | `%elements` | [elements](../pages/lexer-elements.md), `<P>text</P>` | for programs that have them |
 | `%foreign` | foreign blocks and `export fn`. They are taken out of the text before the parser reads it | for programs that call C, or are called by it |
-| `%base` | forms that the checker takes only in packages below the standard library | to compile the prelude, the runtime and the standard library as they are written |
-| `%refused` | the parser reads it, and the checker refuses it with a message that says what to write | never. It is how older Gloss and habits from other languages get a good message |
-| `%loose` | the parser reads it, nothing refuses it, and it has no meaning | never. These are gaps in the compiler |
+| `%base` | forms that the checker takes only in packages below the standard library | to compile the prelude, the runtime, the standard library and the compiler's back end as they are written |
+| `%unused` | the same, but no file of the Gloss tree has it | never |
+| `%refused` | the parser reads it, and the checker or the back end refuses it in every package | never. Most of these are here so that older Gloss and habits from other languages get a good message |
+| `%loose` | the parser reads it, nothing refuses it, and it means nothing | never, but for one field, see below |
 
-The forms under `%base` are Go's tasks and channels, and types embedded in structs: `go f(x)`, `select`, `goto`, `chan T`, `ch <- v` and `<-ch`, a struct's field without a name. The runtime uses all of them. The back end of the compiler, the prelude and the lowest packages of the standard library use some. `const` in a function is allowed there too, but nothing uses it.
+The forms under `%base` are Go's tasks and channels, types embedded in structs, and `unsafe.Pointer`: `go f(x)`, `select`, `goto`, `chan T`, `ch <- v` and `<-ch`, a struct's field without a name. The runtime uses nearly all of them. The back end of the compiler, the prelude and the lowest packages of the standard library use some. `const` in a function and a method with type parameters in an interface are among the `%unused` ones.
+
+One line of the compiler needs a form under `%loose`. In `compiler/lib/backend/base/debug.gl` a struct has the field `pub nil int`, without a colon, as older Gloss wrote it. To read that file, take the alternative for `nil` in `OldWordField`, or put a colon in the line.
+
+A form without a mark is one that some program may have. It may still be wrong where it stands, and the checker says so: `val type = 1;` is of the grammar, though a variable may not be called `type`, and so is `extern const A = 1;`, where `extern` means nothing.
 
 `switch` and `fallthrough` are not among them. The parser still reads them, but the checker refuses them in every package, so no source has them. The same is true of `[]T`, `[4]T` and `map<K, V>`.
 
@@ -185,6 +193,8 @@ The first four are refused although they mean something. The others are taken al
 
 ## How to test your own
 
-`gloss run ./grammar -tree FILE`, in `docs/internals`, prints the tree of a file by this grammar, in the form of the parser's own dump: a line for each node with its start and end, and one for each token. `-sentences 1000` prints files made from the grammar, one on a line. Give both to your parser, and compare the trees. Then do the same with the `.gl` files of the Gloss tree. The sentences find other mistakes than the files, since a program that somebody wrote never has `a |> b matches -1 ?? c` in it.
+`gloss run ./grammar -tree FILE`, in `docs/internals`, prints the tree of a file by this grammar, in the form of the parser's own `cst.dump`: a line for each node with its start and end, and one for each token. A file with foreign code is shown as it is written, with the foreign code as tokens of the file.
+
+`-sentences 1000` prints files made from the grammar, one on a line. They have no form with a mark, so your parser must take them all. If you have built marked forms too, name the marks: `-sentences 1000 -marks elements,base`. Give the files and the sentences to your parser, and compare the trees. Then do the same with the `.gl` files of the Gloss tree. The sentences find other mistakes than the files, since a program that somebody wrote never has `a |> b matches -1 ?? c` in it.
 
 Test what is refused as well. The lines that start with `not.` in the grammar are the start. A better source is a good file with one token changed: about nine of ten are errors then, and the tenth is a program that nobody would have thought of.

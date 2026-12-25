@@ -4,6 +4,9 @@
 
 package main;
 
+import std.cmd.glossc.check;
+import std.cmd.glossc.cst;
+import std.cmd.glossc.importer;
 import std.cmd.glossc.syntax;
 import std.fmt;
 import std.fs;
@@ -18,9 +21,24 @@ struct Check {
 	random: Random,
 	wrong: List<string>,
 	met: List<bool>, // the choices met in examples and files
+	used: List<bool>, // those that a file of the tree has
+	plain: List<bool>, // those that the compiler takes in a program
 	declarations: List<string> = [], // of the files, short ones
 	compared: int = 0,
 	known: int = 0, // differences of the kind of misread
+}
+
+// basePackages are paths under which the checker applies the rules of the
+// base layer, all of them for the first one.
+const basePackages = ["internal/x", "runtime", "gloss/std/sync"];
+
+// internalError is said by the back end of what the checker lets through.
+const internalError = "internal compiler error";
+
+// saidOf returns what the parser and the checker say of a package of one file.
+fn saidOf(path: string, src: string, imp: *importer.Importer) List<string> {
+	val _, _, diags = check.checkPackage(path, [check.parseFile("main.gl", src)], imp);
+	return diags.map(d => d.msg).collect();
 }
 
 impl Check {
@@ -159,13 +177,95 @@ impl Check {
 		fmt.printf("%d look-ahead rules, %d samples\n", len(looks), count);
 	}
 
-	// oddPrograms holds the marks. Each choice under %refused, %base or
-	// %loose has a program, bad. or odd., that both parsers take. With build,
-	// the whole compiler reads them: it refuses a bad. with the words that
-	// the line has, and takes an odd., which is wrong of it.
-	fn oddPrograms(&self, build: bool) {
+	// programs holds the marks to the compiler's checker, with the programs
+	// that stand under the rules. One with a form under %refused is refused
+	// with the words that its line has, in every package. One with a form
+	// under %base or %unused is refused as a program and taken as a package
+	// of the base layer. One with a form under %loose is taken, which is
+	// wrong of the compiler, and so is an ok. program, which has no mark.
+	// With build, the whole compiler reads them too.
+	fn programs(&self, build: bool) {
 		val began = time.now();
-		var shown = make(List<bool>, len(self.g.items));
+		val shown = make(List<bool>, len(self.g.items));
+		val imp = importer.newImporter();
+		for p in self.g.programs {
+			val at = `gloss.ebnf:${p.line}: ${p.src}`;
+			val v = self.compare(at, p.src);
+			if v.lexical || v.older || !v.accepted {
+				self.wrong.push(`${at}: the program is refused by the parser: ${v.message}`);
+				continue;
+			}
+			val marks = self.marksOf(v.reader);
+			val refused = marks.contains("refused");
+			if match p.form {
+				"ok" => len(marks) > 0,
+				"odd" => marks.any(m => m != "loose") || len(marks) == 0,
+				_ => !refused && !marks.contains("base") && !marks.contains("unused"),
+			} {
+				self.wrong.push(`${at}: the program is ${p.form}. and the marks of its forms are ${marks}`);
+			}
+			for i, t in v.reader.taken {
+				if t && p.form == "ok" {
+					self.plain[i] = true;
+				}
+				// (A form of the base layer is not shown by a program that
+				// has a refused one too: that one is refused there.)
+				shown[i] = shown[i] || t && match self.g.items[i].mark {
+					"loose" => p.form == "odd",
+					"refused" => p.form == "bad",
+					_ => p.form == "bad" && !refused && p.says != internalError,
+				};
+			}
+			// (What fails after the checker shows only in a build. And the
+			// package of the elements takes a second to load.)
+			if p.says != internalError && (build || !p.src.contains("import std.ui.")) {
+				self.expect(at + " (as a program)", saidOf(if p.src.startsWith("package a;") { "a" } else { "main" }, p.src, imp), p.says);
+				if p.form == "bad" {
+					for path in basePackages {
+						val said = saidOf(path, p.src, imp);
+						if refused {
+							// (With another message, it may be.)
+							self.expect(at + ` (as the package ${path})`, said, if len(said) > 0 { said[0] } else { p.says });
+						} else if path == basePackages[0] {
+							self.expect(at + ` (as the package ${path})`, said, "");
+						}
+					}
+				}
+			}
+		}
+		if build {
+			self.buildPrograms();
+		}
+		for i, it in self.g.items {
+			if ["refused", "loose", "base", "unused"].contains(it.mark) && !shown[i] {
+				self.wrong.push(`gloss.ebnf:${it.line}: no bad. or odd. program has %${it.mark} ${self.g.shown(i)}`);
+			}
+		}
+		fmt.printf("%d programs that show what a mark says, or that a form has none%s (%s)\n", len(self.g.programs), if build { ", also built" } else { "" }, time.since(began));
+	}
+
+	// marksOf returns the marks of the choices that were made in the file.
+	// (Foreign code and elements are of the language.)
+	fn marksOf(self, r: Reader) List<string> {
+		var out: List<string> = [];
+		for i, t in r.taken {
+			val m = self.g.marks[i];
+			if t && !["", "foreign", "elements"].contains(m) && !out.contains(m) {
+				out.push(m);
+			}
+		}
+		return out;
+	}
+
+	// expect holds what the compiler said to a part of a message, or to
+	// silence.
+	fn expect(&self, at: string, said: List<string>, says: string) {
+		if if says == "" { len(said) > 0 } else { !said.any(m => m.contains(says)) } {
+			self.wrong.push(`${at}: the compiler says ${said}, not ${text.quote(says)}`);
+		}
+	}
+
+	fn buildPrograms(&self) {
 		val dir = match fs.tempDir("grammar") {
 			Ok(d) => d,
 			Err(e) => {
@@ -176,33 +276,106 @@ impl Check {
 		defer {
 			_ = fs.remove(path: dir, recursive: true);
 		}
-		for o in self.g.odd {
-			val v = self.compare(`gloss.ebnf:${o.line}: the program ${o.src}`, o.src);
-			if v.lexical || v.older || !v.accepted {
-				self.wrong.push(`gloss.ebnf:${o.line}: the program is refused by the parser: ${v.message}`);
+		for p in self.g.programs {
+			val file = fs.join(dir, "main.gl");
+			_ = fs.write(file, p.src);
+			val run = process.command("gloss", "build", "-o", fs.join(dir, "out"), file).mergeOutput().allowFailure().run();
+			val said: List<string> = match run {
+				Ok(out) => if out.code == 0 { List<string>() } else { [out.stdout] },
+				Err(e) => [e.error()],
+			};
+			self.expect(`gloss.ebnf:${p.line}: ${p.src} (built)`, said, p.says);
+		}
+	}
+
+	// uses notes which choices a file of the tree has, and holds the marks
+	// to it: what is under %refused, %loose or %unused is in no file, but
+	// for those that a line used. names. Files that are there to be wrong
+	// do not count, nor do the compiler's tests.
+	fn uses(&self, name: string, r: Reader) {
+		if name.endsWith("_err.gl") || name.startsWith("compiler/tests/") {
+			return;
+		}
+		// (These follow the rules for programs, and are compiled.)
+		val program = ["tools/", "ui/", "docs/"].any(d => name.startsWith(d));
+		for i, t in r.taken {
+			if !t {
+				continue;
 			}
+			self.used[i] = true;
+			self.plain[i] = self.plain[i] || program;
+			val it = self.g.items[i];
+			if ["refused", "loose", "unused"].contains(it.mark) && !self.g.exceptions.any(u => u.file == name && self.g.ruleAt(it.line) == u.rule) {
+				self.wrong.push(`gloss.ebnf:${it.line}: ${name} has %${it.mark} ${self.g.shown(i)}`);
+			}
+		}
+	}
+
+	// exceptions holds the lines used. of the grammar.
+	fn exceptions(&self) {
+		for u in self.g.exceptions {
+			val v = self.compare(u.file, fs.readText(fs.join(self.root, u.file)).unwrap(""));
+			var has = false;
 			for i, t in v.reader.taken {
-				shown[i] = shown[i] || t && (self.g.items[i].mark == "loose") == (o.says == "");
+				has = has || t && self.g.items[i].mark != "" && self.g.ruleAt(self.g.items[i].line) == u.rule;
 			}
-			if build {
-				val file = fs.join(dir, "main.gl");
-				_ = fs.write(file, o.src);
-				val run = process.command("gloss", "build", "-o", fs.join(dir, "out"), file).mergeOutput().allowFailure().run();
-				val said = match run {
-					Ok(out) => if out.code == 0 { "" } else { out.stdout },
-					Err(e) => e.error(),
-				};
-				if o.says == "" && said != "" || !said.contains(o.says) {
-					self.wrong.push(`gloss.ebnf:${o.line}: the compiler says ${text.quote(said)}, not ${text.quote(o.says)}`);
-				}
+			if !has {
+				self.wrong.push(`gloss.ebnf:${u.line}: ${u.file} has no marked form of ${u.rule} any more`);
 			}
 		}
-		for i, it in self.g.items {
-			if ["refused", "loose", "base"].contains(it.mark) && !shown[i] {
-				self.wrong.push(`gloss.ebnf:${it.line}: no bad. or odd. program has %${it.mark} ${self.g.shown(i)}`);
+	}
+
+	// everyMark holds the marks to all files: what is under %base is in one,
+	// and each choice without a mark is in one that follows the rules for
+	// programs, or in an ok. program.
+	fn everyMark(&self) {
+		val open = self.g.unmarked();
+		for i in self.g.sites() {
+			val it = self.g.items[i];
+			if it.mark == "base" && !self.used[i] {
+				self.wrong.push(`gloss.ebnf:${it.line}: no file has %base ${self.g.shown(i)}`);
+			}
+			if open[i] && !self.plain[i] {
+				self.wrong.push(`gloss.ebnf:${it.line}: no program shows that the compiler takes ${self.g.shown(i)}`);
 			}
 		}
-		fmt.printf("%d programs with a marked form%s (%s)\n", len(self.g.odd), if build { ", compiled" } else { "" }, time.since(began));
+	}
+
+	// probes puts each token that there is in the place of the $ of each
+	// probe, and compares. So a set with a member too many or too few gives
+	// a difference.
+	fn probes(&self) {
+		val began = time.now();
+		var random = Random(1);
+		// (Not those of the grammar: one that it lacks would not be tried.)
+		var words = oddNames.concat(spellings.split(" ").collect());
+		for _, s in self.g.names.spelling {
+			if !words.contains(s) {
+				self.wrong.push(`gloss.ebnf: ${s} is not among the spellings of maker.gl`);
+			}
+		}
+		for name in ["IDENT", "TYPEIDENT", "INT", "FLOAT", "STRING", "CHAR", "TEMPLATEHEAD", "TEMPLATEMIDDLE", "TEMPLATETAIL", "FRAGMENTOPEN", "ELEMENTOPENSTART"] {
+			words.push(sampleOf(&random, name));
+		}
+		var count = 0;
+		for p in self.g.probes {
+			for w in words {
+				self.compare(`gloss.ebnf:${p.line}: ${p.src} with ${w}`, p.src.replace("$", w), false);
+				count++;
+			}
+		}
+		fmt.printf("%d probes of the sets, with every token: %d texts (%s)\n", len(self.g.probes), count, time.since(began));
+	}
+
+	// dumps holds what -tree prints to the compiler's own dump.
+	fn dumps(&self) {
+		for name in ["docs/internals/running/main.gl", "docs/internals/grammar/reader.gl"] {
+			val src = fs.readText(fs.join(self.root, name)).unwrap("");
+			val v = compare(self.g, src);
+			if !v.accepted || treeText(self.g, v.reader) != cst.dump(cst.parse(src)) {
+				self.wrong.push(`${name}: -tree prints another tree than cst.dump`);
+			}
+		}
 	}
 
 	// files compares files of the tree: all, or one in forty.
@@ -227,6 +400,7 @@ impl Check {
 				refused++;
 			}
 			if v.accepted {
+				self.uses(name, v.reader);
 				val tree = v.reader.tree;
 				val file = tree.branches[len(tree.branches) - 1];
 				for c in tree.children[file.first:file.first + file.count] {
@@ -297,12 +471,7 @@ impl Check {
 	// marked reports whether the file has a form that is not of the language:
 	// what tells today's files from older ones does not reckon with them.
 	fn marked(self, r: Reader) bool {
-		for i, t in r.taken {
-			if t && self.g.marks[i] != "" {
-				return true;
-			}
-		}
-		return false;
+		return len(self.marksOf(r)) > 0;
 	}
 
 	// mistakes changes declarations of the tree at one or two tokens, and
@@ -384,12 +553,9 @@ fn printUsage(g: *Grammar, root: string, files: List<string>) {
 	var rule = "";
 	for i in g.sites() {
 		val it = g.items[i];
-		val r = g.rules.filter(r => r.line <= it.line).last();
-		if val Some(r) = r {
-			if r.name != rule {
-				rule = r.name;
-				fmt.println(rule);
-			}
+		if g.ruleAt(it.line) != rule {
+			rule = g.ruleAt(it.line);
+			fmt.println(rule);
 		}
 		val seen = order.filter(p => parts[p][i] > 0).map(p => `${p} ${parts[p][i]}`).collect();
 		fmt.printf("    %-9s %-50.50s %s\n", if it.mark == "" { "" } else { "%" + it.mark }, g.shown(i), if len(seen) == 0 { "-" } else { text.join(seen, ", ") });
