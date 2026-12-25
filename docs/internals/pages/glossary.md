@@ -203,6 +203,9 @@ A term is explained in full where it first appears. This page has a short defini
 | SIB | | 5.14 | The byte after ModRM for an address of a base and a scaled index. |
 | REX prefix | REX | 5.14 | The byte before an amd64 opcode that chooses 64 bits and the registers from R8 up. |
 | displacement | | 5.14 | A constant in an instruction that is added to an address. |
+| list of forms | ytab | R.23 | The lines of the amd64 assembler that say, for all instructions with the same kinds of operands, which operands go together and how each choice is written. |
+| encoding case | zcase | R.23 | The name of a formula by which the amd64 assembler writes the bytes of a line of forms. |
+| compressed displacement | disp8*N | R.24 | A displacement of one byte that counts in units of the operand's size, in instructions with EVEX. |
 | VEX | | 5.15 | The prefix of amd64's instructions on vectors of 128 and 256 bits. |
 | EVEX | | 5.15 | The longer prefix for vectors of 512 bits, masks and broadcasts. |
 | table by program counter | pctab, pcvalue table | 5.16 | Pairs of a change of a value and a distance in code, from which the value at any instruction follows. |
