@@ -573,7 +573,8 @@ found a field by exactly its name) and in errors:
 |---|---|---|
 | `pub Title: string` | `"title"` | `"Title"` |
 | `pub URLPath: string` | `"urlPath"` | `"URLPath"` |
-| `pub iD: int`, `pub xY: int` (a small letter, and then capitals to the end) | `"id"`, `"xy"` | `"iD"`, `"xY"` |
+| `pub iOSVersion: string`, `pub uRL2: string` (a small letter, and then two capitals or more) | `"iosVersion"`, `"urL2"` | `"iOSVersion"`, `"uRL2"` |
+| `pub iD: int`, `pub xY: int` (a small letter and a capital, and no more) | `"id"`, `"xy"` | `"iD"`, `"xY"` |
 | `pub url: string`, `pub displayName: string` | `"url"`, `"displayName"` | the same |
 | `` pub Title: string `json:"title"` `` | `"title"` | the same |
 
@@ -589,10 +590,13 @@ pub Title: string `json:"title"`,   // in JSON
 pub Pages: int `codec:"pages"`,     // in every format
 ```
 
-or declare it with a small letter. To find the fields:
+or declare it with a small letter. To find the fields of structs, those
+of one line among them, and then those of variants (the second finds
+constructions with such a field as well):
 
 ```sh
-rg '^\s*pub ([A-Z]\w*|[a-z][A-Z]+): '
+rg '\bpub ([A-Z]\w*|[a-z][A-Z]([A-Z]\w*)?): '
+rg '\b[A-Z]\w*\(([^)]*, )?([A-Z]\w*|[a-z][A-Z]([A-Z]\w*)?): '
 ```
 
 Two kinds of field were not what the documentation said, and are now. A
@@ -608,5 +612,11 @@ A column of a query (`sql`) finds the field of its name, or of its name
 in camelCase (`user_id` is `userId`), so a column `title` needs `pub
 title`, or `` pub Title: string `sql:"title"` ``. The flags of `cli` and
 the flags and environment variables of `config` have no capitals to
-keep: `pub URL` is still `--url` and `URL`, and only the key of
-`config`'s file is `URL` where it was `url`.
+keep, and stay as they were: `pub URL` is `--url` and `URL`, `pub
+iOSVersion` is `--ios-version` and `IOS_VERSION`, and `pub iD` is `--id`
+and `ID`. Only the key of `config`'s file is `URL` where it was `url`.
+
+A field of `cli` with a `codec` tag could not be set (`` pub Name:
+string `codec:"nm"` `` took `--name` and then missed `--nm`). Its flag is
+the field's own, `--name`; to give the flag another name write
+`` `cli:"name=nm"` ``.
