@@ -26,6 +26,12 @@ The column *Bytes* says how many bytes of the row belong to the line. The row is
 
 {{table amd64-forms}}
 
+## Other names
+
+A few instructions have more than one name in the language of the assembler. The first column is the name that the tables use, and that `glossasm -S` prints. For a jump the last one says when it is taken. The instructions that begin with `SET` and `CMOV` end in the same letters as the jumps, `SETHI` like `JHI`, but have no other names. `MOVD` is `MOVQ` and so moves 64 bits, though Intel's `movd` moves 32.
+
+{{table amd64-names}}
+
 ## Instructions
 
 The bytes are those of the source. Where a row has fewer than a line asks for, the rest are zero, and some rows end with a zero that means the end of an opcode. Four instructions have no forms. `ADJSP` becomes an addition to `SP`, or a subtraction, before anything is encoded, `END` is the end of a file, and `ENTER` and `FFREE` cannot be used.

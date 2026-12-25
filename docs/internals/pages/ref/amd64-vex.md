@@ -74,7 +74,7 @@ A suffix stands behind the name. A row says in its column *Allows* which it take
 | --- | --- | --- |
 | `.Z` | `Z` in the row, and a mask | z = 1 |
 | `.BCST` | a number under *Copies*, and memory | b = 1: one element of so many bytes is read and used for all |
-| `.SAE` | `SAE` in the row, and registers only | b = 1: no exceptions are raised |
+| `.SAE` | `SAE` in the row, and registers only | b = 1: no exceptions are raised. L'L stays as in the row. LLVM writes 0 there, and reads both alike |
 | `.RN_SAE`, `.RD_SAE`, `.RU_SAE`, `.RZ_SAE` | `RC` in the row, and registers only | b = 1, and L'L is 0, 1, 2 or 3: rounds to the nearest, down, up, or toward zero |
 
 `.Z` may follow one of the others and is always last. No other two go together. An instruction with a suffix passes over the lines of VEX, even if one fits.
@@ -146,4 +146,11 @@ The bytes of a row, for a line of VEX, are `op`, the fields of the prefix; `z1`,
 | `VADDPD.BCST Z1, Z2, Z3` | `refused` | Broadcast without memory. |
 | `VADDPD Z1, Z2, K0, Z3` | `refused` | `K0` as a mask. |
 
-The encoder on this page does not look for the first two. The rest it refuses, and the check gives it every form of EVEX with every suffix.
+The encoder on this page does not look for the first two. The rest it refuses, and the check gives it every form of EVEX with every suffix. Whatever it accepts is read by LLVM as well, with a displacement of three units.
+
+One thing is accepted and should not be:
+
+{{check amd64-faults}}
+| Instruction | `glossasm` makes | What is wrong |
+| --- | --- | --- |
+| `VMOVUPD.Z Z1, K1, (AX)` | `62 f1 fd c9 11 08` | A processor does not zero parts of memory, and stops the program at this. The same is true of `.Z` in every other instruction that takes it and whose result is in memory. |

@@ -43,7 +43,7 @@ If no line fits, the second table, of [special moves](#moves-to-and-from-special
 
 ## Registers
 
-A register has a kind and a number. The number is its place in the row, from 0. Four bits of it are used by most instructions: three in the byte that names the operands, and the fourth in a prefix.
+A register has a kind and a number. The numbers go up in the order of the row. Four bits of a number are used by most instructions: three in the byte that names the operands, and the fourth in a prefix.
 
 {{table amd64-registers}}
 
@@ -63,7 +63,20 @@ What an operand's own class is, this function says. For memory it is decided by 
 
 An address with `SP` as its index has no encoding, hence the class `yxxx`, which no line has. The classes with `Multi4` are for a list such as `[Z4-Z7]`, whose registers are four in a row. The first does not have to be a multiple of four: the assembler does not look.
 
-The operands are taken as the steps before leave them. A name on the stack is already an offset from `SP`, and `8(AX)(TLS*1)` has become `8(TLS)`: see [[5.9]].
+### What has been changed before
+
+Earlier steps have replaced some instructions, and the tables see only what they left. A name on the stack is already an offset from `SP`: see [[5.9]]. Some instructions have a second name, such as `JZ` for `JEQ`, and [a table](amd64-table.md#other-names) has them all. These are the other changes to a single instruction, in a program for Linux that is not a shared library:
+
+{{check amd64-same}}
+| Written | Encoded as | Which |
+| --- | --- | --- |
+| `MOVQ $x·y+8(SB), AX` | `LEAQ x·y+8(SB), AX` | `MOVQ` and `MOVL` of an address |
+| `MOVQ $8(SP), AX` | `LEAQ 8(SP), AX` | the same |
+| `CMPPS X1, X2, 0` | `CMPPS X1, X2, $0` | `CMPPS`, `CMPPD`, `CMPSS` and `CMPSD`, whose last operand may be written without its `$` |
+| `MOVSD $(0.0), X9` | `XORPS X9, X9` | `MOVSD`, `MOVSS`, `VMOVSD` and `VMOVSS` of zero to `X0` to `X15`, but not of `-0.0` |
+| `ADDSD $(1.5), X9` | `ADDSD x·y(SB), X9` | any other constant with a point, in the instructions for one `f32` or `f64`: the assembler makes a variable for it |
+| `MOVQ TLS, AX` | `NOP` | `MOVQ` and `MOVL` of `TLS` to a register: nothing is written |
+| `MOVQ 8(AX)(TLS*1), BX` | `MOVQ 8(TLS), BX` | an address with `TLS` as its index, in the first operand or the last: the base goes |
 
 ## Prefixes of a row
 
@@ -71,7 +84,11 @@ What the prefix writes is the first thing after the byte of a segment. `W` stand
 
 {{table amd64-prefixes}}
 
-A memory operand on a segment register, `8(FS)` or `(AX)(GS*1)`, puts a byte before all of this: `26` for `ES`, `2E` for `CS`, `3E` for `DS`, `64` for `FS` and `65` for `GS`. `(TLS)` is `64` as well.
+A memory operand on a segment register, `8(FS)` or `(AX)(GS*1)`, puts a byte before all of this: `26` for `ES`, `2E` for `CS`, `3E` for `DS`, `64` for `FS` and `65` for `GS`. `(TLS)` is `64` on Linux as well. `SS` has none. In 64-bit mode a processor obeys only the bytes of `FS` and `GS`, so nothing is lost by that.
+
+The assembler looks for a segment in the first operand and the last. In three operands or more, memory may stand between them, and there [the byte is forgotten](#what-the-assembler-does-wrongly). An encoder of your own should look at every operand.
+
+{{code docs/internals/gen/x86enc.gl x86encSegment}}
 
 ## Formulas
 
@@ -152,7 +169,7 @@ The exceptions come from the numbers 4 and 5, which are used for something else:
 | `MOVQ 100, CX` | `48 8b 0c 25 64 00 00 00` | no base |
 | `MOVQ x·y+8(SB), CX` | `48 8b 0d 00 00 00 00` | the linker fills in the distance |
 
-A displacement has to fit in 32 bits with its sign. The one exception is `LEAL`, where a larger one is cut to 32 bits.
+A displacement has to fit in 32 bits with its sign, and a larger one is an error. The one exception is `LEAL`, where it is cut to its lowest 32 bits before anything else is decided: `LEAL 4294967296(AX), BX` has none.
 
 ### Notes for the linker
 
@@ -186,9 +203,11 @@ The processor ignores a REX that is not directly before the opcode, so it goes b
 
 ## Jumps
 
-A jump inside a function has a short form with one byte for the distance, and most have a long one with four. The row of a jump has the opcode of each. `JCXZL`, `JCXZW`, `JCXZQ`, `LOOP`, `LOOPEQ` and `LOOPNE` have the short form only, and a target out of reach is an error. `XBEGIN` has the long one only.
+A jump inside a function has a short form with one byte for the distance, and most have a long one with four. The row of a jump has the opcode of each. `JCXZL`, `JCXZW`, `JCXZQ`, `LOOP`, `LOOPEQ` and `LOOPNE` have the short form only, and a target out of reach is an error. `XBEGIN` has the long one only. Before the target of a conditional jump there may be `$0` or `$1`. It was a hint for old processors, and nothing is written for it.
 
 {{code docs/internals/gen/x86enc.gl X86encState.jump}}
+
+A jump that was once made long stays long. When all lengths are settled, some targets would be near enough for the short form, and the long one is there all the same: the code of the compiler has such jumps.
 
 The distance given here is from the start of the jump to its target. The one written is from the end of the jump. How the assembler finds the lengths when jumps depend on each other, and where it puts padding, is told in [[5.14]]. `JMP` to the name of a function has always the long form, with a note `R_CALL`.
 
@@ -218,8 +237,6 @@ The parts above, put together. `vex` and `evex` are on [the page on VEX and EVEX
 
 {{code docs/internals/gen/x86enc.gl X86encState.number}}
 
-{{code docs/internals/gen/x86enc.gl x86encSegment}}
-
 {{code docs/internals/gen/x86enc.gl x86encByte}}
 
 {{code docs/internals/gen/x86enc.gl x86encArgument}}
@@ -239,10 +256,11 @@ These are mistakes of Gloss's assembler. The bytes are what it writes now, and t
 | `BOUNDW BP, (R9)` | `66 41 62 29` | The instruction is not there in 64-bit mode, where `62` starts EVEX. `PUSHAW`, `POPAW`, and `PUSHL` and `POPL` or `PUSHW` and `POPW` of `CS`, `SS`, `DS` and `ES`, are not refused either. |
 | `FUCOMPP F0, F7` | `da ef` | Only `F1` has an encoding. The same is true of `FCOMDPP`. |
 | `FLDENV (R9)` | `refused` | The operand counts as one that is written, and the case looks for one that is read. |
+| `IMUL3Q $7, 8(GS), R9` | `4c 6b 0c 25 08 00 00 00 07` | The byte `65` for `GS` is missing, because the memory is neither the first operand nor the last. This reads another place in memory. The same is true of every instruction with memory between two others, as `PSHUFD $1, (AX)(FS*1), X2`. |
 | `CALL 0(PC)` | `crash` | A call of a place in the same function is reported, and then the assembler reads through a null pointer. |
 
 `JCXZW` is the same instruction as `JCXZQ`: on amd64 there is none that tests 16 bits of `CX`.
 
 ## Testing your own encoder
 
-Encode [the example of each line](amd64-examples.md) and compare the bytes. That finds a wrong row, and not a wrong rule for addresses. For those, encode `MOVQ` with every base, every index and scale, and the displacements 0, 127, 128, -128 and -129, and compare with `glossasm -S`, or give the bytes to a disassembler. The check of the site does this for the code on this page, and with every register in every place and the constants around each limit.
+Encode [the example of each line](amd64-examples.md) and compare the bytes. That finds a wrong row, and not a wrong rule for addresses. For those, encode `MOVQ` with every base, every index and scale, and the displacements 0, 127, 128, -128 and -129, and compare with `glossasm -S`, or give the bytes to a disassembler. The check of the site does this for the code on this page, and with every register in every place and the constants around each limit. Last, it encodes all assembly that the runtime, the compiler and the library have for amd64, some 11,000 instructions in files that end in `.s`, and compares each with what `glossasm -S` prints. That is a good last test of any encoder.
