@@ -3,8 +3,9 @@
 // license that can be found in the LICENSE file.
 
 // The external scanner of tree-sitter-gloss: the keywords val, unsafe and
-// loop, |> at the start of a line, and the line breaks before lines that
-// continue an expression. unsafe and loop are keywords only before {.
+// loop, |> at the start of a line, the line breaks before lines that
+// continue an expression, and the text of a template. unsafe and loop are
+// keywords only before {.
 //
 // val is contextual in Gloss, as in the compiler's parser: it declares
 // only when a name follows it (val x = v, val Some(x) = v), a space and
@@ -16,7 +17,7 @@
 
 #include <stdbool.h>
 
-enum TokenType { VAL, PIPE_NEWLINE, UNSAFE, LINE_CONTINUE, LOOP };
+enum TokenType { VAL, PIPE_NEWLINE, UNSAFE, LINE_CONTINUE, LOOP, TEMPLATE_TEXT };
 
 void *tree_sitter_gloss_external_scanner_create(void) { return NULL; }
 void tree_sitter_gloss_external_scanner_destroy(void *payload) {}
@@ -125,9 +126,38 @@ static bool scan_line_continue(TSLexer *lexer, const bool *valid_symbols) {
   return true;
 }
 
+// scan_template_text scans the text of a template up to its ` or to a ${.
+// As in the compiler, a \ escapes only a $.
+static bool scan_template_text(TSLexer *lexer) {
+  bool any = false;
+  while (!lexer->eof(lexer) && lexer->lookahead != '`') {
+    if (lexer->lookahead == '$') {
+      lexer->mark_end(lexer);
+      lexer->advance(lexer, false);
+      if (lexer->lookahead == '{') {
+        break;
+      }
+    } else if (lexer->lookahead == '\\') {
+      lexer->advance(lexer, false);
+      if (lexer->lookahead == '$') {
+        lexer->advance(lexer, false);
+      }
+    } else {
+      lexer->advance(lexer, false);
+    }
+    any = true;
+    lexer->mark_end(lexer);
+  }
+  lexer->result_symbol = TEMPLATE_TEXT;
+  return any;
+}
+
 bool tree_sitter_gloss_external_scanner_scan(void *payload, TSLexer *lexer, const bool *valid_symbols) {
   // (All valid: error recovery.)
   bool recovering = valid_symbols[VAL] && valid_symbols[UNSAFE] && valid_symbols[PIPE_NEWLINE] && valid_symbols[LINE_CONTINUE];
+  if (valid_symbols[TEMPLATE_TEXT] && !recovering) {
+    return scan_template_text(lexer);
+  }
   // (Where an expression may start, a line break is white space as it
   // is: loop, a keyword only there and before {, is looked for instead.)
   if (valid_symbols[LINE_CONTINUE] && !valid_symbols[VAL] && !valid_symbols[UNSAFE] && !valid_symbols[LOOP] && !recovering) {
