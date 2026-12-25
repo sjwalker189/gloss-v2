@@ -5,33 +5,77 @@ source file to the running program, in enough detail to write them
 again. The generated static site is in `site/` (open `site/index.html`;
 it needs no server). Chapters that are only planned are marked as such.
 
-- `outline.md` is the plan of the whole site: every chapter, what it says,
-  its sources, how it is tested, and the order of writing. Read it before
-  writing a page.
-- `pages/index.txt` lists the parts, their pages in reading order, and
-  the chapters that are planned, by their numbers in the outline.
-- `pages/<name>.md` is the text of a page, in the format below.
-- `running/main.gl` is the program that is followed through every stage.
-- `coverage.txt` lists every package of the toolchain and the runtime with
-  the page that teaches it, the chapters that will, or why none does.
-- `measured.txt` holds what changes with every commit and machine: sizes
-  and speeds, with their date. Pages name them.
-- `gen/` is the generator, written in Gloss. It imports the compiler's own
-  lexer, parser and checker.
+This file is for the people who write it. Read it, and `outline.md`,
+before writing a page; then look at `site/specimen/`, which shows every
+kind of block once (its source is `specimen/`).
+
+| Where | What |
+| --- | --- |
+| `outline.md` | the plan of the whole site: every chapter, what it says, its sources, how it is tested, the rules for every page, and the order of writing |
+| `pages/index.txt` | the parts and the numbers and titles of their chapters, in reading order |
+| `pages/<name>.md`, `pages/<directory>/<name>.md` | the text of a page. The reference pages are in `pages/ref/` |
+| `pages/glossary.md` | one line for each term |
+| `running/main.gl` | the program that is followed through every stage. Other programs that a page shows stand beside it |
+| `data/<table>.txt` | the columns of a table that a person writes, by the rows' keys |
+| `recorded/<trace>.txt` | runs of a program whose output is never the same twice |
+| `measured/<area>.txt` | sizes and speeds, with their date, commit and machine |
+| `coverage.txt` | every package of the toolchain and the runtime with the chapters that teach it, or why none does |
+| `gen/` | the generator, written in Gloss. It imports the compiler's own lexer, parser and checker |
+| `specimen/` | pages with one of everything, for writers and for the check |
 
 With the Gloss toolchain on your `PATH`:
 
 ```sh
 cd docs/internals
-gloss run ./gen                  # write site/
-gloss run ./gen -check           # fail if site/ is stale or a page is wrong
-gloss run ./gen -text all.txt    # everything a reader sees, as plain text
-gloss run ./gen -measure         # measure again: writes measured.txt
+gloss run ./gen -out /tmp/x -page ssa/phis   # only pages/ssa/phis.md and its checks: under a second
+gloss run ./gen -out /tmp/x                  # the whole site, somewhere else
+gloss run ./gen -check-pages                 # is every page right? (site/ is not compared)
+gloss run ./gen -terms ssa/phis              # terms of the glossary the page uses and never links
+gloss run ./gen                              # write site/
+gloss run ./gen -check                       # -check-pages, and fail if site/ is stale
+gloss run ./gen -text all.txt                # everything a reader sees, as plain text
+gloss run ./gen -measure -area lexer         # measure again: writes measured/lexer.txt
+gloss run ./gen -record init                 # run again: writes recorded/init.txt
 ```
 
-`scripts/check-internals.sh` runs the check, and so does `scripts/ci.sh`.
-After a change of the compiler that a page quotes or describes, run the
-generator, read what it says, and correct the page.
+`-times` prints how long each step takes, and `-quick` leaves out what is
+marked slow and says so. `scripts/check-internals.sh` runs `-check`, and
+so does `scripts/ci.sh`; `scripts/check-internals.sh -pages` is for a
+writer's branch. After a change of the compiler that a page quotes or
+describes, run the generator, read what it says, and correct the page.
+
+## Many writers at once
+
+Each writes on a branch of their own, and somebody puts the branches
+together. These rules keep the branches from meeting.
+
+- **Do not commit `site/`.** It is made from everything, so any two
+  branches would differ in it. Look at your pages with `-out`, check them
+  with `scripts/check-internals.sh -pages`, and leave `site/` as it was
+  (`git checkout site` if you wrote it by mistake). Whoever merges runs
+  `gloss run ./gen` once at the end and commits the result.
+- **A new page needs no other file changed.** It says at its start which
+  chapter it is, `chapter: 4.20`, and the site puts it there. The files
+  `pages/index.txt`, `outline.md` and `coverage.txt` name chapters and
+  not pages, so they stay as they are. Change your own chapter's entry in
+  `outline.md` only when it turns out to be wrong, and a title there and
+  in the index together.
+- **Put your pages in a directory of your own**, `pages/ssa/phis.md`. All
+  HTML files are in one directory, so this page is `ssa-phis.html`; the
+  check says if two pages would be the same file.
+- **Put what you add to the generator in files of your own**, an area to
+  a file (see below). Nothing else names them. Do not change the shared
+  files of `gen/`; if one lacks something or is wrong, say so.
+- **The glossary** has one line for a term, in no order. Git keeps both
+  lines when two branches add at one place (`.gitattributes`), and the
+  check finds a term that is defined twice. Look for your term, in the
+  second column too, before you add it.
+- **Tables, traces, measurements and programs** have a file each, under a
+  name that begins with your area's.
+- **To name what is not written yet**, link its chapter by number:
+  `[[register allocation => 4.20]]`. The site shows the words with a mark
+  that the chapter is planned, and makes it a link by itself when the
+  chapter is there.
 
 ## The format of a page
 
@@ -43,12 +87,24 @@ A page starts with `name: value` lines, up to the first blank one:
 | `tab:` | the title of the browser's tab, two to four words |
 | `search:` | two or three sentences that describe the page |
 | `need:` | (may be left out) whether a rebuild requires the subject, shown under the heading |
+| `chapter:` | the number of the chapter in `outline.md` that the page is, or a part of |
+| `place:` | which of the chapter's pages it is, if there are several: 1, 2, 3 |
 
 The text is Markdown: `##` and `###` headings, paragraphs, lists, tables,
-`code` (`` ` `` for a backquote), **strong**, *stress*. A link to a page
-names its Markdown file, `[names](lexer-names.md#where-a-name-ends)`, and
-fails the check if the page or the heading is not there. `{{m name}}` in
-the text is a value of `measured.txt`.
+`code` (`` ` `` for a backquote), **strong**, *stress*. A paragraph or an
+item is one line, however long. `{{m name}}` in the text is a value of
+`measured/`.
+
+| Link | To |
+| --- | --- |
+| `[names](lexer-names.md#where-a-name-ends)` | a page, or a heading of it: the file as seen from this one, so `../lexer.md` from a directory |
+| `[[phi]]`, `[[phis]]` | a term of the glossary, in the singular or the plural, by any of its names |
+| `[[4.20]]` | a chapter, with its title as the words |
+| `[[passes:lower]]` | a row of a table made from the source, by the table's name and the row's key |
+| `[[code:first/main.c]]` | a file that the pages build |
+| `[[any words => 4.20]]` | any of the four, with words of your own |
+
+The check fails for a link to what is not there.
 
 A directive is a line of its own:
 
@@ -56,13 +112,17 @@ A directive is a line of its own:
 | --- | --- |
 | `{{code FILE NAME}}` | the declaration `NAME` of `FILE` (`Type.method` for a method), with its comment |
 | `{{code FILE NAME :: FIRST :: LAST}}` | its lines from the one that starts with `FIRST` to the next that starts with `LAST`; `LAST +2` is two more |
+| `{{dump STAGE ... \| POINTS \| CAPTION}}` | a stage of a program, made by the toolchain: see "Stages of the program" |
+| `{{flow FUNC PASS \| POINTS \| CAPTION}}` | the blocks of a function after a pass, as a graph |
+| `{{table NAME}}`, `{{table NAME \| GROUP \| GROUP}}` | a table made from the source, or some of its groups: see "Reference pages" |
+| `{{file PATH \| CAPTION}}` | the whole of a file that the pages have built so far |
 | `{{tape TEXT \| POINTS \| CAPTION}}` | the tokens of a piece of the running program; those with a text of `POINTS` (split by `, `) are pointed at |
 | `{{program CAPTION}}` | the whole running program |
 | `{{tree CAPTION}}` | the syntax tree of the running line |
 | `{{bytes CAPTION}}` | the 256 bytes, by the first-byte table |
 | `{{map}}` | the front page's list of parts, with the running line in each |
 | `{{coverage}}` | the packages taught by written pages |
-| `{{check NAME}}` | nothing: the table after it is held to the source or run, see below |
+| `{{check NAME}}` | nothing: the table after it is held to the source or run, see "What is checked" |
 
 A fenced block has a kind, and most take a caption after a `|`:
 
@@ -70,8 +130,10 @@ A fenced block has a kind, and most take a caption after a `|`:
 | --- | --- |
 | `gloss`, `gloss-part`, `text` | a listing; `scripts/check-docs.sh` checks the syntax of a plain `gloss` one |
 | `pseudo` | pseudocode; `-- ` starts a comment. A line has at most 42 characters, which is what a phone shows |
+| `bits`, `layout`, `graph`, `tree`, `timeline` | a drawing: see "Drawings" |
+| `file`, `run`, `output` | code that readers copy, and commands: see "Code that readers copy" |
 | `lex OPTIONS` | a sample as the compiler's lexer reads it |
-| `machine` | a state machine, drawn from its states and edges, and the same as a table |
+| `machine` | a state machine of the lexer, drawn from its states and edges, and the same as a table. For any other, use `graph` |
 
 The options of `lex` are what to show, in order: `tape`, `table` (offsets,
 lengths, kinds), `match` (how the longest operator is chosen), `trace`
@@ -88,15 +150,251 @@ written `0-9 _ 0x80-0xff`. The label stands beside the line, `at` so many
 hundredths of the way, above it or, with `side -1`, below. In the figure of the lexer's modes an edge has
 `on EVENTS` in place of bytes.
 
+## Drawings
+
+A few lines make each, and all of their text stays text: it can be
+searched and read aloud, it follows the light and the dark theme, and it
+fits a phone. A `*` before a name points at it, in red; point at one
+thing, or two. Notes after ` : ` take the marks of a paragraph. The page
+`specimen/drawings.md` has one of each.
+
+```text
+```bits 32 1e610800 | The word in hexadecimal is optional: with it the values are filled in and checked
+31-24 = 00011110
+23-22 ftype = 01 : the operands are `f64`
+...                        every bit once, from the highest down
+
+```layout 24 of=FILE:STRUCT | SIZE NAME : NOTE. The offsets are added up and the total is checked
+8 _0 : `r` of `Circle`     of=: the names must be the struct's fields, in order
+7 -                        - is padding, and ? a size that differs
+                           from=N: the first offset. down: the highest first, as in a stack
+
+```graph | Boxes and arrows, placed by the program. graph right goes from left to right
+entry -> body, exit        arrows to two boxes
+body -> body : again       a label
+*body : v1 = Phi / v2 = 1  the lines in a box
+s.1 -> bytes               in graph right: from the first line of the box s
+
+```tree | NAME : NOTE, two spaces deeper than the parent
+```timeline | Time goes down, and each that acts has a column
+lanes M0 | M1
+1 | lock() |               an empty cell: idle
+2 | "      | spins         ": goes on with what is above
+```
+
+A program of your own that draws a figure is an area's directive or
+fence. Build it from HTML and these parts first; a drawing in SVG needs
+the same facts as text beside it.
+
+## Stages of the program
+
+`{{dump}}` shows a stage of `area` and `main` made by the tree's own
+toolchain, on any machine, for the machine that is asked for. Nothing
+that a tool printed is ever pasted into a page.
+
+```text
+{{dump STAGE WORDS [on MACHINE] [in FILE] [of PACKAGE] [plain] :: FIRST :: LAST | POINTS | CAPTION}}
+
+{{dump ssa area late opt on linux/amd64 :: b6: :: Plain | FMULD | The first arm.}}
+```
+
+- `on`: `linux/arm64` (if it is left out), `linux/amd64`, `darwin/arm64`.
+- `in running/maps.gl`: another program than `running/main.gl`. Keep it
+  as small as that one. `of runtime`: a package of the tree, for `ir`,
+  `inline`, `live`, `asm`, `listing` and `pctab`.
+- `plain`: compiled with `-N -l`: only the required passes, nothing
+  inlined.
+- `FIRST` and `LAST` are texts in the first and the last line to show;
+  `LAST +2` is two lines more, `+5` five lines after the first, `$` the
+  end, and without `LAST` it is one line. Without either, all; a page
+  shows 200 lines at most. Choose few: a reader looks at each.
+- `POINTS`, split by `, `, are the parts to point at. They must be there.
+- The line numbers in a dump are those of the program as `{{program}}`
+  shows it, from its first import.
+
+| Stage | What it shows |
+| --- | --- |
+| `tree`, `tree FUNC` | the syntax tree: nodes with their offsets, and tokens |
+| `types` | each expression with its type, mode and constant value |
+| `unit header`, `unit sections`, `unit strings`, `unit SECTION N` | the file from the front end to the back end; the last is one element, its references and bytes |
+| `export` with the same words | the export data in the archive |
+| `ir FUNC STEP` | the back end's tree: `before order`, `before walk`, `after walk` and the others the compiler prints |
+| `inline WORDS`, `live WORDS` | the lines of `-m=2` and of `-live` that have the words |
+| `ssa FUNC PASS` | SSA after a pass; `start` is before the first, `genssa` the instructions made from it |
+| `asm FUNC` | offset, bytes, line and text of each instruction, then the relocations |
+| `listing FUNC` | the compiler's own `-S` |
+| `pctab FUNC TABLE` | where a table by program counter changes: `pctofile`, `pctoline`, `pctoinline`, `pctopcdata`, `pctospadj` |
+| `archive`, `archive member NAME` | the members of the compiled package, or the header of one |
+| `object header`, `object blocks`, `object symbols`, `object symbol NAME` | the object in it; the last has the symbol's record, data, relocations and auxiliary symbols |
+| `symbols PREFIX` | the symbols of the executable whose names begin so |
+| `elf header`, `elf segments`, `elf segment N`, `elf sections`, `elf section NAME` | the executable on Linux |
+| `macho header`, `macho commands`, `macho command NAME`, `macho segment NAME`, `macho section NAME` | the executable on macOS |
+| `trace NAME` | a recorded run, see below |
+
+The offsets, sizes and addresses in an archive or an executable move with
+every change of the packages below the program. So the check of `site/`
+lets the numbers in `export`, `archive`, `object`, `symbols`, `elf` and
+`macho` differ, and holds the rest. Do not repeat such a number in the
+text.
+
+What the runtime says of its start, its collector and its scheduler is
+never the same twice. An area names such a run as a `Trace`: the
+variables that make the runtime speak, a program, and the machine.
+`gloss run ./gen -record NAME` runs it there and writes
+`recorded/NAME.txt`, which the pages show. On a machine of the same kind
+the check runs it again, and compares the lines without their numbers.
+
+`gen/lab.gl` runs the tools. It calls `glossc` and `glosslink` by hand, in
+a directory that is removed: `GLOSS_SSAFUNC` is not a part of the build
+cache's key, so output made with it in a build would come back in other
+builds. A dump of your own belongs in an area, and goes through
+`lab.compile`, `lab.archive`, `lab.executable` and `lab.once`, which run
+each command once however many pages want it. `record` in
+`gen/formats.gl` writes bytes with their fields' names and values.
+
+## Reference pages
+
+A table that a reader copies is made from the source each time the site
+is. An area has a function that gives its rows, and a page has
+`{{table NAME}}`. There are three ways, with an example of each:
+
+| Way | Example | |
+| --- | --- | --- |
+| all from the source | R.1: `gen/tokens.gl`, `pages/ref/tokens.md` | the function reads the source by name, or asks the compiler's own packages |
+| with columns by hand | R.19: `gen/passes.gl`, `data/passes.txt` | a column of the kind `Written` is taken from the file of the table's name |
+| worked out by a program | R.32: `gen/sizes.gl` | the page prints the program, and the function returns an error if the tree's own table differs |
+
+```gloss-part
+fn passesTable(s: *Site) Result<Rows, string> {
+	...
+	rows.push(Row(key: name, group: "", cells: [number, name, when]));
+	...
+	return Ok(Rows(what: "passes", columns: [column("No.", Number), column("Pass", Code), column("With -N"), column("What it does", Written)], rows: rows));
+}
+```
+
+- A **key** is unique and stays the same from one version to the next: a
+  name, never a row's number. It is the row's address,
+  `ref-passes.html#passes.lower`, and what `[[passes:lower]]` names.
+- `data/NAME.txt` starts with the titles, the key's first, and has a line
+  for each key: `key | cell | cell`. A line starting with `# ` is a
+  comment, `\|` a bar in a cell, and `-` says that there is nothing to
+  say. The check fails for a row without a line, for a line without a row,
+  for a key that is there twice, and for an empty cell.
+- Kinds of columns: `Words`, `Code`, `Number`, `Marked` (with the marks of
+  a paragraph) and `Written`.
+- Rows with a `group` stand under headings, with links to them above the
+  table. A page has 2,000 rows at most: a larger table is split over
+  pages by its groups, `{{table rules-amd64 | Shifts | Flags}}`. Once one
+  page shows a table, every row of it has to be on one page, and on one
+  only.
+- Count what you read, and compare the count with one that the source
+  says or that another way of counting gives. A pattern that no longer
+  fits the source must fail, and not give a shorter table.
+- The page says what the columns mean, and which chapter teaches the
+  subject. It gets a box that narrows the rows by itself.
+
+## Code that readers copy
+
+The smallest runtime and the first compiler are given whole. A page shows
+a file in pieces, and the pieces of all pages, in reading order, with an
+empty line between two, are the file:
+
+````text
+```file first/main.c | The caption may say what the piece is for.
+...
+```
+
+```file first/main.c replace int emit( | A later version of the piece that starts so.
+...
+```
+
+```run on=linux/arm64 needs=cc | Commands, run by sh -eu.
+cc -o first first/main.c
+./first main.gl >out.s
+```
+
+```output
+what they print, if a page says it
+```
+````
+
+- A `run` block works in a directory that has the files as they are at
+  that place, and the running program as `main.gl`. The blocks of one
+  page share the directory, in order. `$T` is the directory of `glossc`,
+  `glossasm` and `glosslink`, and `$ROOT` the tree.
+- It fails the check if a command fails, or, with `fails`, if none does;
+  and if an `output` block follows it, if they print anything else.
+- `on=` is for a block that can run on one kind of machine only, and
+  `needs=` names the programs it needs besides the toolchain and those of
+  every Unix. Where it cannot run, the check prints a line SKIPPED. CI's
+  Linux is a bare Debian, without a C compiler. Say on the page what a
+  reader sees; never give an output that was not made.
+- `slow` is for a block of more than a few seconds: `-quick` leaves it out.
+- The files are in `site/code/`, and each piece links to its file.
+- "Every command is run by the site's check", in the plan, means these
+  blocks.
+
+## Adding to the generator
+
+An **area** is a file, `gen/<area>.gl`, that adds itself to the list:
+
+```gloss-part
+fn init() {
+	areas.push(Area(
+		name: "liveness",
+		tables: {"liveness-maps": livenessMaps},
+		checks: {"liveness-points": livenessPoints},
+		whole: [Whole(name: "the live pointers of every sample", slow: false, run: livenessAll)],
+	));
+}
+```
+
+| Field | What it adds |
+| --- | --- |
+| `checks` | `{{check NAME ARGS}}`: a function that gets the site and the table after it, and returns what is wrong |
+| `whole` | a check of several tables or of the source; `holds` lists the `{{check}}`s it is for. `slow` if it takes more than a second |
+| `tables` | `{{table NAME}}` |
+| `dumps` | a stage for `{{dump}}`: a function from what is asked to the text |
+| `traces` | runs for `-record` and `{{dump trace NAME}}` |
+| `directives`, `fences` | more kinds of block |
+| `measure` | what `-measure` writes to `measured/<area>.txt`, as names and values |
+| `style` | rules for the style sheet, with the variables of `gen/style.gl` for colours |
+
+Every name that the file declares at its top begins with the area's name,
+`livenessMaps`, so that two areas never clash; the check fails otherwise.
+A method of a type of your own needs no such name. An area that grows is
+split into files that each are an area. The name of a file does not end
+in `_linux`, `_arm64` or the like, which would compile it for that
+machine only. Helpers that all may use: `quoted`, `part` and `sourceOf`
+(`gen/source.gl`), `rowsOf`, `one`, `codeOf`, `inputOf`, `differ`,
+`diagnosticsOf` (`gen/checks.gl`), `plainTable` (`gen/figures.gl`),
+`aligned` and `record` (`gen/formats.gl`).
+
+**Keeping it fast.** All of the site's check takes about nine seconds
+today, two of them for the comparison of the two lexers and three for the
+specimen's commands. A made-up site of 245 pages, with 1,400 dumps and 60
+blocks of commands, took eighteen. That is because a tool is run once for
+each program, machine and set of flags, and many run side by side. Before
+you add something slow, make it smaller: a sample in place of the whole
+tree. If it still takes more than a second, mark it `slow`. CI runs
+everything, slow or not; nothing may be left out there.
+
+**The same on every machine.** The site is generated on one machine and
+checked on three. So a page has no path, time or number of cores, a dump
+is for a machine that it names, and what can only be seen by running a
+program on one system is a trace, or a block with `on=`.
+
 ## What is checked
 
 - Samples of tokens, tapes, traces and errors are the output of the
-  compiler's lexer. Nothing is typed by hand.
+  compiler's lexer, and dumps that of the toolchain. Nothing is typed by
+  hand.
 - Quoted code is found by the name of its declaration, which must exist. A
   function of the same file that it calls must be quoted too, or named on
   some page.
-- The generator has a second lexer (`gen/model.gl`), whose tables are the
-  pages' own: the first bytes, the classes of bytes, the operators, the
+- The generator has a second lexer (`gen/lexer_model.gl`), whose tables are
+  the pages' own: the first bytes, the classes of bytes, the operators, the
   keywords, the kinds that end an operand, the three machines for
   numbers, and the messages. Its rules for names, strings, templates,
   elements and comments, and for what is wrong with a number, are code.
@@ -105,15 +403,22 @@ hundredths of the way, above it or, with `side -1`, below. In the figure of the 
   of the machines, every character of Unicode, every source file of the
   tree, and generated input. So a wrong row in one of these tables, a
   changed message, or a new operator, fails the check.
-- The tables after a `{{check NAME}}`, listed below.
-- The running program is compiled for linux/arm64 and its forms at each
-  stage are read from the compiler; it is also run.
+- The tables after a `{{check NAME}}`, listed below. A name that no area
+  has fails.
+- Tables made from the source, their hand-written columns, and that each
+  row is on one page.
+- Links, headings that are there twice, terms that are defined twice.
+- The commands of `run` blocks, and the files that the pages build.
+- The running program is compiled for all three machines, linked, and run.
 - `outline.md`: its chapters are those of `pages/index.txt`, or name the
   pages they were written as; their sources are in the tree; none builds on
   a later one.
-- `coverage.txt` has every package and no other, and names planned chapters.
-- The sizes in `measured.txt` are within a fifth of the tree's. Speeds are
-  not checked.
+- `coverage.txt` has every package and no other, and names chapters that
+  exist.
+- The sizes in `measured/tree.txt` are within a fifth of the tree's. Speeds
+  are not checked.
+- The specimen, so that a change of the generator is seen in each kind of
+  block.
 
 | Check | The table | Held to |
 | --- | --- | --- |
@@ -132,12 +437,85 @@ hundredths of the way, above it or, with `side -1`, below. In the figure of the 
 | `splits`, `val` | what the parser makes of a token | the parser |
 | `diagnostics` | a file or statement, and a part of what the compiler says of it, or "accepted" | the checker |
 | `escapes` | each escape and its value, in a string and in a character | the checker, and a program that is run |
-| `tests` | tests that a page names | the source |
+| `tests` | tests that a page names, with their directories | the source |
+| `glossary` | the terms, on their page | each once, with a chapter of the plan |
 
 Everything else is not checked by a program: the prose, among it the rules
 for a bare line break, the speeds, and the tables without a `{{check}}`,
 such as the one of contextual words on the page on names and the one of
 files that end too early. Read them again when the code beside them
-changes. A new table that a reader would copy should have a check:
-`gen/checks.gl` has those that run something, `gen/verify.gl` those that
-read the source.
+changes. A new table that a reader would copy should have a check, or be
+made from the source.
+
+## How the pages are written
+
+The pages on the lexer set the style, and the owner has approved it. Read
+`pages/lexer.md`, `pages/lexer-numbers.md` and `pages/lexer-after.md`
+before your first page, and one of them again after it.
+
+- **The start.** Most pages open with a figure from the running program,
+  and then a problem that the reader can see: "Many operators begin with
+  the same byte. After a `<` the token may be `<`, `<<`, `<<=`, `<=` or
+  `<-`." The rule comes after the problem, never before.
+- **One idea on a page**, and a heading that says it in plain words:
+  "Names after a dot", "Why the sign is not part of the number".
+- **The order inside**: the problem, the data, the algorithm, the code of
+  the source with what it does not say about itself, a trace of an
+  example, a table of edge cases, and last why it is made this way and
+  what the other ways would cost.
+- **Sentences are short**, in the present tense, and say one thing. The
+  words are ordinary ones. The subject is the thing that acts: the lexer
+  cuts, the parser asks. "You" is for what the reader does, and "we" does
+  not occur.
+- **A term** is in **strong** once, where it is explained, and used freely
+  after. Its line in the glossary is written with it. Link a term from
+  another part at its first use on a page, and no further.
+- **Exact and complete.** A number, a limit and an exception are given
+  where the rule is. "This list is complete" is said when it is so and
+  checked. "Usually" is said only with what happens otherwise.
+- **What is wrong is said to be wrong**, and so is what is only a habit:
+  "The number is a guess that has worked." A reason is given for each
+  choice, or the text says that it could have been otherwise.
+- **Tables** for what is looked up, prose for what is understood. A table
+  has a sentence before it that says how to read it.
+- **Nothing beside the matter**: no greeting, no summary of what was just
+  said, no praise of the design, no joke, no exercise and no quiz. No
+  exclamation marks, no dashes in the middle of a sentence, no emoji.
+- **A caption** is a whole sentence that says what to see.
+- Spelling is British (behaviour, colour), with -ize.
+
+## A checklist for a page
+
+1. Its chapter's entry in `outline.md` is read, with "Rules for every
+   page", and the pages named under *After* that exist.
+2. `chapter:`, and `place:` if there are several; `need:` says required or
+   optional, and what is lost without it.
+3. It says what comes in, what goes out, and where in the whole it stands.
+4. Every number, name, table and dump is from the source, by a directive.
+   Every table that a rebuilder copies has a `{{check}}` or is a
+   `{{table}}`.
+5. A function that quoted code calls is quoted or explained.
+6. Someone who has only this page and those before it could write the
+   stage: format to the byte, order, ties, limits, errors.
+7. Both machines are there in full where the chapter has machine code.
+8. New terms are in the glossary; `-terms` lists those it uses and does
+   not link.
+9. The section ends with how to test one's own version.
+10. Looked at in a browser, at 1280 and at 390 pixels, light and dark.
+    Nothing but listings, wide tables and graphs scrolls sideways.
+11. `scripts/check-internals.sh -pages` and `scripts/check-docs.sh` pass,
+    and `gloss fmt` changes nothing in your files of `gen/`.
+12. `site/` is not in the commit. What you found wrong in the compiler,
+    the runtime or std is reported, and not changed.
+
+## Putting the branches together
+
+Merge them one after another, and only then:
+
+1. `gloss run ./gen -check-pages`: two definitions of a term, a chapter
+   with two pages of the same place, and two areas with one name show here.
+2. Read the pages in their order across the seams between writers: a term
+   that is used before it is explained is found by no program.
+3. `gloss run ./gen`, look at the front page, and commit `site/`.
+4. `scripts/check-internals.sh`, `scripts/check-docs.sh`,
+   `scripts/ci.sh -quick`.
