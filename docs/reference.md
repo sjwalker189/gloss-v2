@@ -1778,9 +1778,9 @@ as the results of a call.
 
 A `val` whose value is a constant expression is itself a constant: it
 may give an array its length. One whose address the function takes, by
-`&x` or by calling a `&self` method on it, is not: it is a variable of
-the constant's default type, and like any other `val` it holds what is
-stored through the pointer.
+`&x` or by a `&self` method of it, called or taken as a value, is not:
+it is a variable of the constant's default type, and like any other
+`val` it holds what is stored through the pointer.
 
 ```gloss
 import std.fmt;
