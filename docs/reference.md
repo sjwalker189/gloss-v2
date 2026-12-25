@@ -3159,7 +3159,7 @@ fail, in `val` and `var`.
 | `[p, q]` | a list of exactly two elements that match | what `p` and `q` bind |
 | `[p, ...rest, q]` | a list of at least two; `...` alone names nothing | the middle as a list, `rest` |
 | `p \| q` | what either matches | nothing: the alternatives bind no names |
-| a type's name, in a match on a union or on `typeof(v)` | a value of that type | |
+| a type's name, as a whole arm of a match on a union or on `typeof(v)` | a value of that type | |
 
 A name in a pattern is a new `val`, unless it is the name of a
 variant of the enum being matched or of a constant, which is tested
@@ -3170,6 +3170,56 @@ a new `val`: it is a variant or a constant, or an error. A variable
 is not tested by a pattern; a condition does that, `x if x == limit`.
 Patterns nest to any depth. An enum's variants are written without
 the enum's name.
+
+Where a part of the value is a union, a literal or a constant there is
+compared with it, as `==` does, and a name is given the union. A type
+is only tested by a whole arm, so `Some(int)` is an error: name the
+part, and match on it. (The whole value of an `if val` or a `for val`
+is not tested for a type or, if it is a union, a constant: write
+`if v is int` or `if v == Limit`.)
+
+```gloss
+import std.fmt;
+
+fn describe(o: ?(int | string)) string {
+	match o {
+		Some(0) => "zero",
+		Some("") => "empty",
+		Some(v) => match v {
+			int => fmt.sprint("the number ", v),
+			string => "the text " + v,
+		},
+		None => "nothing",
+	}
+}
+
+fn main() {
+	fmt.println(describe(Some(0)), describe(Some(5)), describe(Some("go")), describe(None));
+	if val Some(0) = Option<int | string>.Some(0) {
+		fmt.println("zero too");
+	}
+}
+```
+
+```output
+zero the number 5 the text go nothing
+zero too
+```
+
+```gloss-error
+fn number(o: ?(int | string)) bool {
+	match o {
+		Some(int) => true,
+		_ => false,
+	}
+}
+
+fn main() {}
+```
+
+```output
+int is a type, which only a whole arm tests for: name the value here, and match on it
+```
 
 ```gloss
 import std.errors;

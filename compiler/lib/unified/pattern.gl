@@ -274,9 +274,55 @@ impl B {
 		return -1;
 	}
 
+	// unionConst returns the member of the union t that the constant
+	// pattern at tests for, v of type kt (Invalid: the one checking
+	// recorded).
+	fn unionConst(&self, t: types.Type, at: cst.Node, v: constant.Value, kt: types.Type) types.Type {
+		val u = t.underlying().(*types.Union);
+		var ct = kt;
+		if ct == types.Invalid {
+			if val Some(tm) = self.u.info.types.get(self.key(at)) {
+				ct = tm.typ;
+			}
+		}
+		if types.isUntyped(ct) {
+			if val Some(i) = check.constMember(u, ct, v) {
+				return u.members[i];
+			}
+		}
+		if val Some(m) = u.members.find(m => types.identical(m, ct)) {
+			return m;
+		}
+		self.fail(at, "a constant that is of no member of a union");
+		return types.Invalid;
+	}
+
+	// unionEq is the condition that the union a holds an m, and one for
+	// which test(the m) holds.
+	fn unionEq(&self, a: Access, m: types.Type, at: cst.Node, test: fn(Access) fn()) fn() {
+		val conds = [self.typeCond(a, Some(m), at), test(self.narrowAccess(a, m, at))];
+		return () => self.writeAnd(conds, at);
+	}
+
 	// exprPattern adds what a pattern written as an expression (a case of
 	// a switch, if val's) tests and declares, matched against a.
 	fn exprPattern(&self, p: ast.Expr, a: Access, m: *PatMatch) {
+		if isUnion(a.typ) {
+			if strings.trimSpace(p.syntax().text()) == "nil" {
+				m.conds.push(self.typeCond(a, None, p.syntax()));
+				return;
+			}
+			// Some(1) of a ?(int | string): a constant is of a member's
+			// type.
+			if val Some(cv) = self.recordedConst(p.syntax()) {
+				m.conds.push(self.constEq(a, p.syntax(), cv, types.Invalid));
+				return;
+			}
+			if val Some(v) = self.fixedOf(p) {
+				m.conds.push(self.fixedEq(a, p.syntax(), v));
+				return;
+			}
+		}
 		match p {
 			Paren(pe) => self.exprPattern(must(pe.inner()), a, m),
 			List(le) => if val Some(_) = sliceElemOf(a.typ) {
@@ -448,6 +494,10 @@ impl B {
 				// nil: the value is its type's zero (a nil error, pointer...).
 				if val Some(tok) = lp.token() {
 					if tok.kind() == syntax.TokenKind.Nil {
+						if isUnion(a.typ) {
+							m.conds.push(self.typeCond(a, None, lp.syntax()));
+							return;
+						}
 						m.conds.push(() => {
 							self.w.e.code(exprBinaryOp);
 							self.op(opEq);
@@ -1248,7 +1298,7 @@ impl B {
 		self.posOf(st.syntax());
 		self.w.e.sync(pkgbits.syncStmts);
 		self.hoistIn(value);
-		self.defineStmt(tmp, () => self.convExpr(None, value, true));
+		self.defineStmt(tmp, () => self.convExpr(Some(t), value, true));
 		self.w.e.code(stmtEnd);
 		self.w.e.sync(pkgbits.syncStmtsEnd);
 		self.writeAnd(m.conds, st.syntax());
@@ -1840,7 +1890,6 @@ impl B {
 	// else { break } }: v is matched again before each iteration.
 	fn forVal(&self, st: ast.ForStmt, d: ast.DeclareStmt) {
 		val value = d.values()[0];
-		val target = d.targets()[0];
 		val at = st.syntax();
 		val body = must(st.body());
 		self.w.e.sync(pkgbits.syncForStmt);
@@ -1854,17 +1903,20 @@ impl B {
 		self.openScope(body.syntax().start());
 		self.w.e.sync(pkgbits.syncStmts);
 
-		val t = self.typeOf(value);
+		val t = defaultType(self.typeOf(value));
 		val tmp = self.newTemp(t, value.syntax());
 		var m = PatMatch();
-		self.exprPattern(target, self.localAccess(tmp), &m);
+		match d.listPattern() {
+			Some(lp) => self.pattern(lp, self.localAccess(tmp), &m),
+			None => self.exprPattern(d.targets()[0], self.localAccess(tmp), &m),
+		}
 		self.w.e.code(stmtIf);
 		self.w.e.sync(pkgbits.syncIfStmt);
 		self.openScope(body.syntax().start());
 		self.posOf(at);
 		self.w.e.sync(pkgbits.syncStmts);
 		self.hoistIn(value);
-		self.defineStmt(tmp, () => self.convExpr(None, value, true));
+		self.defineStmt(tmp, () => self.convExpr(Some(t), value, true));
 		self.w.e.code(stmtEnd);
 		self.w.e.sync(pkgbits.syncStmtsEnd);
 		self.writeAnd(m.conds, at);
@@ -2282,11 +2334,26 @@ fn collectHoistSites(n: cst.Node, out: *List<u32>) {
 }
 
 impl B {
-	// constEq returns the condition a == v, v the constant pattern at (of
-	// type kt, if known). On an interface a, v has its own type (kt, or
-	// the one checking recorded for the pattern) and is converted.
+	// fixedOf returns the computed constant p names, if it is one's name.
+	fn fixedOf(&self, p: ast.Expr) ?*types.Var {
+		val tok = match p {
+			Name(n) => n.name()?,
+			Field(f) => f.field()?,
+			_ => return None,
+		};
+		if val Some(o) = self.use(tok) {
+			if val v, ok = o.(*types.Var); ok && v.fixed {
+				return Some(v);
+			}
+		}
+		return None;
+	}
+
 	// fixedEq is the test a == v, v a computed constant.
 	fn fixedEq(&self, a: Access, at: cst.Node, v: *types.Var) fn() {
+		if isUnion(a.typ) && !types.identical(v.typ, a.typ) {
+			return self.unionEq(a, v.typ, at, ma => self.fixedEq(ma, at, v));
+		}
 		return () => {
 			self.w.e.code(exprBinaryOp);
 			self.op(opEq);
@@ -2300,7 +2367,14 @@ impl B {
 		};
 	}
 
+	// constEq returns the condition a == v, v the constant pattern at (of
+	// type kt, if known). On an interface a, v has its own type (kt, or
+	// the one checking recorded for the pattern) and is converted; on a
+	// union, a has the type of the member v is of.
 	fn constEq(&self, a: Access, at: cst.Node, v: constant.Value, kt: types.Type) fn() {
+		if isUnion(a.typ) {
+			return self.unionEq(a, self.unionConst(a.typ, at, v, kt), at, ma => self.constEq(ma, at, v, kt));
+		}
 		var ct = a.typ;
 		if types.isInterface(a.typ) {
 			if kt != types.Invalid {
@@ -2331,6 +2405,13 @@ impl B {
 		}
 		return None;
 	}
+}
+
+// isUnion reports whether t is a union (not a type parameter whose
+// constraint is one).
+fn isUnion(t: types.Type) bool {
+	val _, ok = t.underlying().(*types.Union);
+	return ok && !isTypeParam(t);
 }
 
 fn isTypeofSubject(s: ast.Expr) bool {

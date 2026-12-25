@@ -501,3 +501,17 @@ A foreign import is no import of a package and keeps its string:
 `foreign import libc "system:c";`. So do the paths of `#embed("file")`,
 `gloss.toml`, and the package paths the `gloss` command takes and
 prints (`gloss test gloss/std/fmt`, `acme/ui` in `[dependencies]`).
+
+## 13. Checks 1.0.0-rc.2 did not make (by hand)
+
+A program that did one of these compiled, and did something other than
+it says; each is an error now, or does what docs/reference.md says.
+
+- **Patterns** are the same in `match`, `if val` and `for val`
+  (docs/reference.md, Patterns). `if val Some(int) = v`, where `v` holds
+  a union, named the union `int`; a type is tested by a whole arm of a
+  `match`, and this is an error. `if val Limit = n` and `for val Limit =
+  n` declared a new `Limit`; they test for the constant. `for val [x,
+  ...rest] = xs` took the list apart once and ran for ever; it tests the
+  list before each turn. New: `Some(1)` in a `match` tests a union's
+  value, as it did in `if val`, and `Some(v)` names it.

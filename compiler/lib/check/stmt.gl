@@ -809,9 +809,9 @@ impl Checker {
 		val targets = d.targets();
 		val values = d.values();
 		val isVal = !d.isVar();
+		val tests = self.testing && isVal;
+		self.testing = false;
 		if val Some(lp) = d.listPattern() {
-			val inIf = self.inIfVal;
-			self.inIfVal = false;
 			var els: List<ast.Pattern>;
 			if val ast.Pattern.List(l) = lp {
 				els = l.elements();
@@ -819,7 +819,7 @@ impl Checker {
 			if els.count(e => isRestPat(e)) > 1 {
 				self.error(lp.syntax(), "a list pattern can have only one ...");
 			}
-			if !inIf {
+			if !tests {
 				for e in els {
 					if !isRestPat(e) && !irrefutable(e) {
 						self.error(e.syntax(), `val [...] = v binds names (or _) to elements; to test ${strings.trimSpace(e.syntax().text())}, use match or if val`);
@@ -857,7 +857,18 @@ impl Checker {
 						return;
 					}
 				}
+				self.inTest = tests;
 				self.bindPattern(targets[0], x.typ);
+				self.inTest = false;
+				return;
+			}
+			if tests && self.testsName(targets[0]) {
+				// if val Limit = n: a constant's name, compared.
+				val x = self.valueExpr(values[0], None);
+				if x.mode == Mode.NoValue {
+					self.error(values[0].syntax(), `${values[0].syntax().text()} has no value`);
+				}
+				self.testName(targets[0], self.defaultOf(x, values[0].syntax()));
 				return;
 			}
 		}
@@ -915,6 +926,10 @@ impl Checker {
 					var typ = types.Invalid;
 					if i < len(declared) {
 						typ = declared[i];
+					}
+					if tests && len(targets) == 1 && isUnionType(typ) && self.namesType(t) {
+						self.error(t.syntax(), `${tok.text()} is a type: to test whether the value holds one, write if v is ${tok.text()}, or a match`);
+						continue;
 					}
 					if tok.text() != "_" {
 						self.hidesPackage(tok);
@@ -1200,9 +1215,9 @@ impl Checker {
 			if i.condition().isNone() {
 				self.scope = types.newScope(Some(header));
 			}
-			self.inIfVal = true;
+			self.testing = i.condition().isNone();
 			self.declareStmt(b);
-			self.inIfVal = false;
+			self.testing = false;
 		}
 		var narrowed: List<(string, types.Type)>;
 		var someThen: List<(string, NilNarrowing)>;
@@ -1271,7 +1286,10 @@ impl Checker {
 			self.rangeClause(f);
 		} else {
 			if val Some(init) = ast.forInit(f) {
+				// for val P = v: a pattern, tested before each iteration.
+				self.testing = ast.isForVal(f);
 				self.stmt(init);
+				self.testing = false;
 			} else if val Some(e) = f.clauseExpr(0) {
 				self.expr(e, None);
 			}
@@ -2641,6 +2659,10 @@ impl Checker {
 					if self.isVariant(tok.text(), t) {
 						return;
 					}
+					if self.inTest && isUnionType(t) && self.namesType(p) {
+						self.typeWithin(p.syntax());
+						return;
+					}
 					if self.constNamed(tok.text()).isSome() || self.fixedNamed(tok.text()).isSome() {
 						val x = self.valueExpr(p, optType(t));
 						if t != types.Invalid {
@@ -2753,6 +2775,8 @@ impl Checker {
 			_ => {
 				if t == types.Invalid {
 					self.valueExpr(p, None);
+				} else if self.inTest && isUnionType(t) && self.namesType(p) {
+					self.typeWithin(p.syntax());
 				} else {
 					val x = self.valueExpr(p, Some(t));
 					if x.isValid() && !isNilType(x.typ) {
@@ -3242,9 +3266,10 @@ impl Checker {
 			}
 		}
 		// n => ...: a name that is no type. An arm of a union's match
-		// names one of its types, or is _ for the others.
+		// names one of its types, or is _ for the others. (Within another
+		// pattern, Some(n), it names the value.)
 		if val Bind(_) = p {
-			if name != "nil" && name != "_" {
+			if name != "nil" && name != "_" && !withinPattern(p.syntax()) {
 				self.errorOnce(p.syntax(), `a match on ${self.localString(subject)} has type arms, and ${name} is no type: write _ for the others (the value keeps its name)`);
 			}
 		}
@@ -3265,24 +3290,78 @@ impl Checker {
 		}
 	}
 
+	// testsName reports whether p, the whole pattern of an if val or a
+	// for val, is a constant's name, which it tests for (any other name
+	// but a variant's is given the value).
+	fn testsName(&self, p: ast.Expr) bool {
+		if val Some(t) = nameOf(p) {
+			return self.constNamed(t.text()).isSome() || self.fixedNamed(t.text()).isSome();
+		}
+		return false;
+	}
+
+	// testName checks p, for which testsName, against a value of type t.
+	fn testName(&self, p: ast.Expr, t: types.Type) {
+		if isUnionType(t) && !types.isTypeParam(t) {
+			val name = strings.trimSpace(p.syntax().text());
+			self.error(p.syntax(), `${name} is a value, and a union is asked its type first: write if v == ${name}`);
+			self.valueExpr(p, None);
+			return;
+		}
+		self.bindPattern(p, t);
+	}
+
+	// namesType reports whether p, a pattern written as an expression,
+	// is a type: int, pkg.T, List<int>.
+	fn namesType(&self, p: ast.Expr) bool {
+		match p {
+			Name(n) => if val Some(t) = n.name() {
+				return self.typePath([t]);
+			},
+			Field(f) => if val (Some(b), Some(t)) = (f.base(), f.field()) {
+				if val Some(q) = nameOf(b) {
+					return self.typePath([q, t]);
+				}
+			},
+			TypeValue(_) => return true,
+			_ => {},
+		}
+		return false;
+	}
+
+	// typePath reports whether path, a pattern's name, is a type's: int,
+	// pkg.T.
+	fn typePath(&self, path: List<cst.SyntaxToken>) bool {
+		if len(path) == 1 {
+			if val Some(o) = self.nameHere(path[0].text()) {
+				val _, ok = o.(*types.TypeName);
+				return ok || types.isCollectionName(o);
+			}
+			return false;
+		}
+		if len(path) == 2 {
+			if val Some((_, o)) = self.scope.lookupParent(path[0].text()) {
+				if val pn, ok = o.(*types.PkgName); ok {
+					if val Some(x) = pn.imported.scope.lookup(path[1].text()) {
+						val _, isType = x.(*types.TypeName);
+						return isType;
+					}
+				}
+			}
+		}
+		return false;
+	}
+
 	// typeInPattern reports at, a pattern that names a type, where it is
 	// part of another (Some(int), (int, 1)): a type is a whole arm.
 	fn typeInPattern(&self, at: cst.Node) {
-		var up = at.parent();
-		for {
-			val n = match up {
-				Some(n) => n,
-				None => return,
-			};
-			match n.kind() {
-				cst.NodeKind.OrPat => up = n.parent(),
-				cst.NodeKind.TuplePat | cst.NodeKind.VariantPat | cst.NodeKind.FieldPat | cst.NodeKind.ListPat => {
-					self.errorOnce(at, `${strings.trimSpace(at.text())} is a type, which only a whole arm tests for: name the value here, and match on it`);
-					return;
-				}
-				_ => return,
-			}
+		if withinPattern(at) {
+			self.typeWithin(at);
 		}
+	}
+
+	fn typeWithin(&self, at: cst.Node) {
+		self.errorOnce(at, `${strings.trimSpace(at.text())} is a type, which only a whole arm tests for: name the value here, and match on it`);
 	}
 
 	// namesConst reports whether path, a pattern's name, is a constant's.
@@ -3325,12 +3404,21 @@ impl Checker {
 			if strings.hasPrefix(strings.trimSpace(vp.syntax().text()), ".") {
 				val n = path[len(path) - 1].text();
 				self.error(vp.syntax(), `a match on ${t.string()} has type arms: write ${n}, not .${n}`);
-			} else if len(vp.args()) == 0 && len(vp.fields()) == 0 && self.namesConst(path) {
-				self.valueOfUnion(vp.syntax(), t);
-			} else {
-				self.typeInPattern(vp.syntax());
+				return;
 			}
-			return;
+			if len(vp.args()) > 0 || len(vp.fields()) > 0 || !self.namesConst(path) {
+				if withinPattern(vp.syntax()) && !self.typePath(path) {
+					self.error(vp.syntax(), `${strings.trimSpace(vp.syntax().text())} can't match a value of type ${self.localString(t)}: a pattern tests for a literal, a constant or an enum's variant`);
+					return;
+				}
+				self.typeInPattern(vp.syntax());
+				return;
+			}
+			if !withinPattern(vp.syntax()) {
+				self.valueOfUnion(vp.syntax(), t);
+				return;
+			}
+			// (Some(Limit): compared, below.)
 		}
 		val name = path[len(path) - 1].text();
 		var fields: List<*types.Var>;
@@ -3898,6 +3986,24 @@ fn shortName(s: string) string {
 	return name;
 }
 
+// withinPattern reports whether at, a pattern, is part of another
+// (Some(int), (int, 1)), and not a whole arm or an alternative of one.
+fn withinPattern(at: cst.Node) bool {
+	var up = at.parent();
+	for {
+		val n = match up {
+			Some(n) => n,
+			None => return false,
+		};
+		match n.kind() {
+			cst.NodeKind.OrPat => up = n.parent(),
+			cst.NodeKind.TuplePat | cst.NodeKind.VariantPat | cst.NodeKind.FieldPat | cst.NodeKind.ListPat => return true,
+			_ => return false,
+		}
+	}
+}
+
+// isRestPat reports whether p is a list pattern's ... or ...rest.
 fn isRestPat(p: ast.Pattern) bool {
 	if val ast.Pattern.Rest(_) = p {
 		return true;
@@ -4038,7 +4144,9 @@ impl Checker {
 			}
 			return;
 		}
-		if isUnionType(t) {
+		// (Within another pattern, Some(1), it is compared, as if val's
+		// is: with the member it is a value of.)
+		if isUnionType(t) && !withinPattern(at) {
 			self.valueOfUnion(at, t);
 			return;
 		}
@@ -4413,8 +4521,12 @@ fn breaksTo(n: cst.Node, label: string) bool {
 
 // patternConstType is the type of a constant pattern of a match on a
 // value of type t: t, or the constant's own (default) type on an
-// interface, which no constant has.
+// interface, which no constant has. On a union it is the constant's own
+// too, which says the member it is a value of (constMember).
 fn patternConstType(t: types.Type, kt: types.Type) types.Type {
+	if isUnionType(t) && !types.isTypeParam(t) {
+		return kt;
+	}
 	if types.isInterface(t) {
 		return types.defaultType(kt);
 	}
