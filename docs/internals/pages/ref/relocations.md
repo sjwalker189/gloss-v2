@@ -83,6 +83,6 @@ Each has a number, so that the numbers of the types above are what they are. Not
 
 ## How the page is checked
 
-The notation is read by a program, `docs/internals/gen/relocread.gl`. It does the linker's work backwards, on the executables of the running program for the three machines. It begins with each function and variable whose address the symbol table gives. For each relocation it takes V out of the place, by *Bits*, and works out S by *V*. At S have to be the bytes that the symbol has in its object, except those of its own relocations, and so on from there. Every symbol has to be at one address, however many lead to it. A program for one machine has about 45,000 relocations that are followed so.
+The notation is read by a program, `docs/internals/gen/relocread.gl`. It does the linker's work backwards, on the executables of the running program for the three machines. It begins with each function and variable whose address the symbol table gives. For each relocation it takes V out of the place, by *Bits*, and works out S by *V*. At S have to be the bytes that the symbol has in its object, except those of its own relocations, and so on from there. Every symbol has to be at one address, however many lead to it. A program for one machine has some 50,000 relocations that are followed so.
 
 A wrong term, a wrong bit or a wrong size in the first table makes this fail, and so does a row that no relocation was found for. What it does not prove is *Limits*, which are read from the linker's code, and the tables after the first.
