@@ -1,6 +1,8 @@
 title: The grammar
 tab: The grammar
-search: The complete grammar of Gloss as its compiler parses it, in EBNF, with the kind of node that each rule makes. It has 21 numbered look-ahead rules, which decide where one token is not enough, among them type arguments or less-than, arrow function or parentheses, and object or block.
+chapter: R.3
+place: 1
+search: How to read the grammar of Gloss: its notation in EBNF, the switches that the parser keeps, which forms a rebuild can leave out, where a semicolon may be missing, what the compiler's parser gets wrong, and how to test a parser of your own.
 need: Required. Forms marked elements, foreign, base, unused, refused or loose can be left out, as the page says.
 
 ```text | One statement of the running program, and the rules that read it.
@@ -15,17 +17,17 @@ Statement          SimpleStmt
 statementEnd       ";"
 ```
 
-This page has the whole grammar. The pages on the parser explain how each part is read and why it is so. Here you look a rule up, or copy it.
+The grammar is on three pages. This one has the notation and what holds for all of it. [The rules](grammar-rules.md) are on the second, and [the look-ahead rules](grammar-lookahead.md), which decide where one token is not enough, on the third. The [[chapters on the parser => 1.5]] explain how each part is read and why it is so. Here you look a rule up, or copy it.
 
-The grammar is one that a program can follow. A small parser reads the rules below from the same file as this page, and has no others. It gives the same tree as the compiler's parser for every file of the Gloss tree.
+The grammar is one that a program can follow. A small parser reads the rules from the file that the second page shows, and has no others. It gives the same tree as the compiler's parser for every file of the Gloss tree.
 
 The look-ahead rules are in words, which a program cannot read. That parser has them as a second program, written by hand from the words. So their words are held to the compiler only by the samples under each rule. The lists of tokens that they name are sets of the grammar, and are read.
 
 ## What it reads
 
-The input is the list of tokens that [the lexer](../pages/lexer.md) gives, without white space and comments. The space between two tokens matters in seven look-ahead rules (4, 5, 8 and 10 to 13), and nowhere else.
+The input is the list of tokens that [the lexer](../lexer.md) gives, without white space and comments. The space between two tokens matters in seven look-ahead rules (4, 5, 8 and 10 to 13), and nowhere else.
 
-The grammar is for files of today's Gloss, whose statements end with `;`. [After the loop](../pages/lexer-after.md) says how an older file is told from them. It describes files without errors. What the parser does at an error, and where it reports it, is the subject of another page.
+The grammar is for files of today's Gloss, whose statements end with `;`. [After the loop](../lexer-after.md) says how an older file is told from them. It describes files without errors. What the parser does at an error, and where it reports it, is the subject of [[1.9]].
 
 ## The notation
 
@@ -35,6 +37,7 @@ The grammar is for files of today's Gloss, whose statements end with `;`. [After
 | `Name = ...` | a rule that makes no node of its own |
 | `name = ...` | a part of a rule: read it as if its text stood where its name is |
 | `set Name = ...` | a set of token kinds. Its name stands for one token of the set |
+| `Word - Name "if"` | in a set: the tokens of `Word`, without those of `Name` and without `if` |
 | `"fn"` | the token with this spelling |
 | `'val'` | an `Ident` with this text. The lexer does not know such words |
 | `IDENT` | any token of the kind `Ident`; all kinds are written like this. `ANY` is any token |
@@ -93,7 +96,7 @@ A switch must also go back. When X of `arm-( X )` has been read, `arm` is again 
 | Mark | What it means | Needed |
 |---|---|---|
 | none | the language | always |
-| `%elements` | [elements](../pages/lexer-elements.md), `<P>text</P>` | for programs that have them |
+| `%elements` | [elements](../lexer-elements.md), `<P>text</P>` | for programs that have them |
 | `%foreign` | foreign blocks and `export fn`. They are taken out of the text before the parser reads it | for programs that call C, or are called by it |
 | `%base` | forms that the checker takes only in packages below the standard library | to compile the prelude, the runtime, the standard library and the compiler's back end as they are written |
 | `%unused` | the same, but no file of the Gloss tree has it | never |
@@ -102,60 +105,23 @@ A switch must also go back. When X of `arm-( X )` has been read, `arm` is again 
 
 The forms under `%base` are Go's tasks and channels, types embedded in structs, and `unsafe.Pointer`: `go f(x)`, `select`, `goto`, `chan T`, `ch <- v` and `<-ch`, a struct's field without a name. The runtime uses nearly all of them. The back end of the compiler, the prelude and the lowest packages of the standard library use some. `const` in a function and a method with type parameters in an interface are among the `%unused` ones.
 
-One line of the compiler needs a form under `%loose`. In `compiler/lib/backend/base/debug.gl` a struct has the field `pub nil int`, without a colon, as older Gloss wrote it. To read that file, take the alternative for `nil` in `OldWordField`, or put a colon in the line.
+One line of the compiler needs a form under `%loose`. In `compiler/lib/backend/base/debug.gl` a struct has the field `pub nil int`, without a colon, as older Gloss wrote it. To read that file, take the alternative for `nil` in [[rule:OldWordField]], or put a colon in the line.
 
 A form without a mark is one that some program may have. It may still be wrong where it stands, and the checker says so: `val type = 1;` is of the grammar, though a variable may not be called `type`, and so is `extern const A = 1;`, where `extern` means nothing.
 
 `switch` and `fallthrough` are not among them. The parser still reads them, but the checker refuses them in every package, so no source has them. The same is true of `[]T`, `[4]T` and `map<K, V>`.
 
-## The rules
-
-{{grammar}}
-
-## The look-ahead rules
-
-Most choices need one token. The others are 21 questions, which are numbered and are asked in the grammar by their numbers. They only look. Whatever they find, the next token to be read is the same as before.
-
-{{lookahead}}
-
-### Why these are needed
-
-**Less-than or type arguments (6, 7, 17).** `f(a < b, c > (d))` can be read as a call of `a<b, c>` or as two comparisons. Gloss reads types whenever it can: if the tokens up to the matching `>` can be types, and the token after it can follow a value, they are type arguments. It is a decision by the look of the tokens. Whether `a` is a generic function is not asked, since the parser does not know what names mean.
-
-| Input | Read as |
-|---|---|
-| `f(a < b, c > (d))` | a call with one argument, the call `a<b, c>(d)` |
-| `f(a < b, c > d)` | a call with two arguments, both comparisons |
-| `List<List<int>>()` | types, where `>>` closes both |
-| `a < b && c > (d)` | comparisons: `&&` is in no type |
-
-After a type's name, `List<int>` is a `TypeExpr`. After any other name, `f<int>` is an `InstantiateExpr` with the name's node in it.
-
-**Constants among them (6).** `Array<int, N>` and `Array<int, N * 2>` start the same. A name alone is read as a type, and the checker finds out that it is a constant. Only a constant with an operator, a literal or a call is read as an expression.
-
-**Arrow function or parentheses (18).** `(a, b)` is a tuple, and `(a, b) => a` a function. The parser finds the closing `)` and looks at the token behind it. A brace or a `;` ends the search, so a default with an object in it makes the parameters unreadable: `(a: T = {}) => a` is an error.
-
-**Object or block (20).** `{ a }` could be both. As a value, braces are a block if they start with a word that starts a statement, or if there is a `;` directly inside. So `{ a }` is an object with the entry `a`, and `{ g(); a }` a block with the value `a`. As a statement, and after `if`, `for`, `=>` and a function's parameters, braces are always a block. In the arm of a match that gives a value they are one only by this rule.
-
-**List or type (19).** `[4]int` is a type of Go, and `[4]` a list. Today's Gloss has no type that starts with a bracket. A parser that leaves the rule out reads fewer wrong programs, and all right ones.
-
-**Names in a list of parameters (3).** `fn(int, string)` lists types, and `fn(a: int, b: string)` names with types. The answer is one for the whole list. In `fn(int, b: string)` the `int` is then a name without a type. A rebuild that needs no older forms can use a simpler rule: an entry is named if a `:` follows its first token.
-
-**Words that are also names (9 to 16).** `match`, `echo`, `clone`, `yield`, `val`, `in`, `todo`, `loop` and `transmute` may name functions and variables. What follows the word decides. White space counts in rules 10, 11 and 12: `yield (a, b);` gives a pair of values, and `yield(a, b);` calls a function.
-
-**Fields, tags and functions (4, 5, 8, 21).** Rule 4 gives a better message for an embedded type, rule 5 is for a form of the channel type, and rule 8 finds the place where a `}` is missing. A rebuild can leave the three out if it takes the few files that are refused by rule 8. Rule 21, on the names of an element's two tags, is needed with elements.
-
 ## Tokens that are cut in two
 
-`~">"` reads one `>`. If the token there is `>>`, `>=` or `>>=`, its first character is read, and the rest stays as the next token: `>`, `=` or `>=`. In the same way `~"?"` takes the first half of a `??`. [Lexer and parser](../pages/lexer-parser.md#splitting-a-closing-angle) shows how.
+`~">"` reads one `>`. If the token there is `>>`, `>=` or `>>=`, its first character is read, and the rest stays as the next token: `>`, `=` or `>=`. In the same way `~"?"` takes the first half of a `??`. [Lexer and parser](../lexer-parser.md#splitting-a-closing-angle) shows how.
 
-The look-ahead rules come before the cut. In rule 7 a `>>` counts as two, and a `>=` ends the search with a no. So `val x: List<int>= y;` can be read, and `x = List<int>=y;` is two comparisons.
+The look-ahead rules come before the cut. In [[rule 7 => look:7]] a `>>` counts as two, and a `>=` ends the search with a no. So `val x: List<int>= y;` can be read, and `x = List<int>=y;` is two comparisons.
 
 ## Where the semicolon may be left out
 
 `declEnd`, `statementEnd`, `memberEnd` and `armEnd` are all there is:
 
-- After a `}`, whatever it closes. `val p = {a: 1} g();` is two statements, although the first ends in an object and not in a block. Rule 1 asks for the token, and not for what it was a part of.
+- After a `}`, whatever it closes. `val p = {a: 1} g();` is two statements, although the first ends in an object and not in a block. [[Rule 1 => look:1]] asks for the token, and not for what it was a part of.
 - Before a `}`. In a block the last statement is then the block's value.
 - At the end of the file, after a declaration. A package clause needs its `;` even there.
 - After the `)` of a group, `const ( ... )`, outside of functions. In a function a group needs it.
@@ -164,13 +130,13 @@ A `,` does what a `;` does between the members of a type. Between the arms of a 
 
 ## Keywords as names
 
-The set `Word` holds the keywords that may stand where only a name can: after `fn`, before a `:`, after a dot. `Member` has seven more, for the place after a dot. `WordValue` is for a keyword at the start of an operand, `defer(1)` in `x = defer(1);`. A keyword that starts a statement wins there, as in `defer (1);`, but for `match`, `yield`, `echo` and `unsafe`, which may be names at that place too.
+The set [[rule:Word]] holds the keywords that may stand where only a name can: after `fn`, before a `:`, after a dot. [[rule:Member]] has seven more, for the place after a dot. [[rule:WordValue]] is for a keyword at the start of an operand, `defer(1)` in `x = defer(1);`. A keyword that starts a statement wins there, as in `defer (1);`, but for `match`, `yield`, `echo` and `unsafe`, which may be names at that place too.
 
 That a variable may not be called `type` is not in the grammar. The parser reads `val type = 1;`, and the checker refuses it.
 
 ## Operators
 
-The levels are the rules from `OrExpr` to `MulExpr`, and the page on expressions has them as a table. One thing does not show there. After `x is T` and `x matches P` the loop goes on with the operators of every tighter level too. `x is T * b + c` is `((x is T) * b) + c`. The type has been read by then, so there is no right operand that the `*` could belong to. In the grammar these are the last three alternatives of `CompareExpr`. A parser with one loop and a table of levels does it without a rule.
+The levels are the rules from [[rule:OrExpr]] to [[rule:MulExpr]]. One thing does not show there. After `x is T` and `x matches P` the loop goes on with the operators of every tighter level too. `x is T * b + c` is `((x is T) * b) + c`. The type has been read by then, so there is no right operand that the `*` could belong to. In the grammar these are the last three alternatives of [[rule:CompareExpr]]. A parser with one loop and a table of levels does it without a rule.
 
 `echo` is no operator in this sense. It takes a whole expression: `echo a + b` prints the sum.
 
@@ -178,16 +144,18 @@ The levels are the rules from `OrExpr` to `MulExpr`, and the page on expressions
 
 A rebuild should do these differently. The compiler's parser is not changed for this page, and the grammar here says what it does.
 
+{{check grammar-parses}}
+
 | Input | What happens |
 |---|---|
 | `if Debug { rows: for x in xs {} }` | refused: the label after a name with a capital letter and a `{` is taken for a field, `T{a: 1}` |
 | `for spawn in xs {}` | refused: `spawn` before a word is taken for `spawn f()` |
-| ``todo `a ${b}` `` | refused, though `todo "a"` is read: the message cannot have insertions |
-| ``transmute(T) `a ${b}` `` | not read as a cast: a template is missing in the set `OperandStart` |
+| `` todo `a ${b}`; `` | refused, though `todo "a"` is read: the message cannot have insertions |
+| `` x = transmute(T) `a ${b}`; `` | refused, for it is not read as a cast: a template is missing in the set [[rule:OperandStart]] |
 | `fn 3 = { f }` | taken: any token may be the name of a set of functions |
-| `struct S { @a pub: int }` | the attribute gets no node |
+| `struct S { @a pub: int }` | taken, but the attribute gets no node |
 | `a, b++;` | taken. With `a` 1 and `b` 2 before, they are 0 and 2 after |
-| a file that ends in `` `a ${ `` | taken by the parser, without a message that the template has no end |
+| `` const A = `a ${ ``, the end of the file | taken, without a message that the template has no end |
 
 The first four are refused although they mean something. The others are taken although they do not.
 
