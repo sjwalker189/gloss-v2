@@ -1,0 +1,307 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Reference page R.29: the numbers of ELF, Mach-O and DWARF that the
+// toolchain writes. A name is a row if the code uses it, and its value is
+// that of the source. execsread.gl and execsdwarf.gl read the executables
+// of the running program with these tables, every number of a header and
+// every byte of the debug information, and hold the column Seen to what
+// they find.
+
+import std.fmt;
+import std.regex;
+import std.text;
+
+fn init() {
+	areas.push(Area(name: "execs", tables: {
+		"elf-constants": execsElf,
+		"macho-constants": execsMacho,
+		"macho-commands": execsCommands,
+		"dwarf-constants": execsDwarf,
+		"dwarf-abbrevs": execsAbbrevs,
+	}, style: `
+tr[id^="elf-constants."] .w:last-child { min-width: 0; }
+tr[id^="macho-constants."] .w:last-child { min-width: 0; }
+tr[id^="dwarf-constants."] .w:last-child { min-width: 0; }
+tr[id^="dwarf-abbrevs."] .w:last-child { min-width: 0; }
+tr[id^="dwarf-abbrevs."] td:nth-child(4) { min-width: 300px; }
+`));
+}
+
+const execsLinker = "compiler/lib/backend/link/";
+
+// execsValue works out a constant's value: 0x10, 1 << 24 | 12, or a name
+// that was defined before.
+fn execsValue(s: string, known: Map<string, int>) Option<int> {
+	var n = 0;
+	for t in s.split(" | ") {
+		var v = 0;
+		for i, w in t.trim().trimPrefix("(").trimSuffix(")").split(" << ").collect() {
+			val one = match known.get(w) {
+				Some(k) => k,
+				None => if w.startsWith("0x") { objreadHex(w.toLower()) } else { match int.parse(w) {
+					Ok(k) => k,
+					Err(_) => return None,
+				} },
+			};
+			v = if i == 0 { one } else { v << one };
+		}
+		n |= v;
+	}
+	return Some(n);
+}
+
+const execsLine = regex.must(`^\t(\w+)(?:: \w+)?\s*=\s*([^;]+);`);
+
+// execsDefined is the constants of a file, by their names in the case of
+// the standards.
+fn execsDefined(src: string) Map<string, int> {
+	var out: Map<string, int> = {};
+	for l in src.lines() {
+		if val Some(m) = execsLine.find(l) {
+			val name = m.groupAt(1).unwrap("");
+			if val Some(v) = execsValue(m.groupAt(2).unwrap("").trim(), out) {
+				out[execsName(name)] = v;
+			}
+		}
+	}
+	return out;
+}
+
+// execsName is a constant's name as the standards write it. The first
+// word has small letters in the source, where the name is not pub or is
+// used from another package.
+fn execsName(name: string) string {
+	val first, rest = name.cut("_").unwrap((name, ""));
+	return if rest == "" { name } else { first.toUpper() + "_" + rest };
+}
+
+// execsUsed is the names that files use and a file defines. A comment and
+// the line that defines a name are no use of it. A name that begins with
+// all has to be defined there.
+fn execsUsed(s: *Site, files: List<string>, defined: Map<string, int>, all: string = "?") Result<Map<string, bool>, string> {
+	var out: Map<string, bool> = {};
+	val word = regex.must(`(?:elf\.|imacho\.)?\b[A-Za-z]+_\w+`);
+	for f in files {
+		for l in (sourceOf(s.root, f)?).lines() {
+			val code = l.cut("//").unwrap((l, "")).0;
+			val own = execsLine.find(l).andThen(m => m.groupAt(1)).unwrap("");
+			for m in word.findAll(code) {
+				val w = m.groupAt(0).unwrap("");
+				val name = execsName(w.trimPrefix("elf.").trimPrefix("imacho."));
+				if w != own && defined.get(name).isSome() {
+					out[name] = true;
+				} else if w.startsWith(all) && !["R_INFO", "R_INFO32", "ST_INFO", "ST_TYPE", "R_AARCH64", "R_X86_64"].contains(name) {
+					return Err(`${f} uses ${w}, whose value was not found`);
+				}
+			}
+		}
+	}
+	return Ok(out);
+}
+
+// execsRows puts the names that are used under headings, by how they
+// begin, in the order of the values. A name that no heading has is an
+// error, and one that is for other systems is left out by hand: each in
+// left has to be used, or the list is out of date.
+fn execsRows(what: string, defined: Map<string, int>, used: Map<string, bool>, groups: List<(string, string)>, left: List<string>) Result<Rows, string> {
+	var rows: List<Row> = [];
+	for g in groups {
+		var some = used.keys().filter(n => n.startsWith(g.0) && !left.contains(n) && !groups.any(h => len(h.0) > len(g.0) && h.0.startsWith(g.0) && n.startsWith(h.0))).collect();
+		some = some.sortedBy((a, b) => if defined[a] != defined[b] { if defined[a] < defined[b] { -1 } else { 1 } } else { text.compare(a, b) });
+		for n in some {
+			val v = defined[n];
+			rows.push(Row(key: n, group: g.1, cells: [n, if v >= 0 && v < 10 { fmt.sprint(v) } else if v < 0 { fmt.sprint(v) } else { fmt.sprintf("%#x", v) }]));
+		}
+	}
+	for n in used.keys().collect().sortedBy(text.compare) {
+		if !left.contains(n) && !groups.any(g => n.startsWith(g.0)) {
+			return Err(`the code uses ${n}, which no group of the table has`);
+		}
+	}
+	for n in left {
+		if used.get(n).isNone() {
+			return Err(`${n} is left out of the table, and the code does not use it`);
+		}
+	}
+	return Ok(Rows(what: what, columns: [column("Name", Code), column("Value", Code), column("Written for", Written), column("Seen", Written)], rows: rows));
+}
+
+fn execsElf(s: *Site) Result<Rows, string> {
+	val defined = execsDefined(sourceOf(s.root, "compiler/lib/internal/debug/elf/elf.gl")?);
+	val used = execsUsed(s, ["ld/elf.gl", "ld/link.gl", "ld/symtab.gl", "ld/dwarf.gl", "ld/data.gl", "ld/lib.gl", "amd64/asm.gl", "arm64/asm.gl"].map(f => execsLinker + f).collect(), defined, "elf.")?;
+	return execsRows("ELF constants", defined, used, [
+		("EI_", "The first 16 bytes"),
+		("ELFOSABI_", "The first 16 bytes"),
+		("EV_", "The first 16 bytes"),
+		("ET_", "The kind of file and the machine"),
+		("EM_", "The kind of file and the machine"),
+		("PT_", "Segments"),
+		("PF_", "Segments"),
+		("SHT_", "Sections"),
+		("SHF_", "Sections"),
+		("SHN_", "Sections"),
+		("COMPRESS_", "Sections"),
+		("STB_", "Symbols"),
+		("STT_", "Symbols"),
+		("STV_", "Symbols"),
+		("DT_", "Dynamic linking"),
+		("DF_", "Dynamic linking"),
+		("R_AARCH64_", "Relocations of arm64"),
+		("R_X86_64_", "Relocations of amd64"),
+	], execsElfLeft);
+}
+
+// What the linker's files use for the systems and machines that Gloss does
+// not have.
+const execsElfLeft = [
+	"ELFOSABI_FREEBSD", "ELFOSABI_NETBSD", "ELFOSABI_OPENBSD", "EM_386", "EM_ARM", "EM_LOONGARCH", "EM_MIPS", "EM_PPC64", "EM_RISCV", "EM_S390",
+	"PT_MIPS_ABIFLAGS", "PT_OPENBSD_NOBTCFI", "PT_SUNWSTACK", "SHT_MIPS_ABIFLAGS", "SHT_REL", "DT_PPC64_OPT", "DT_REL", "DT_RELENT", "DT_RELSZ",
+	"R_386_32", "R_390_64", "R_ARM_ABS32", "R_ARM_CALL", "R_ARM_JUMP24", "R_ARM_PC24", "R_LARCH_64", "R_LARCH_B26", "R_PPC64_ADDR64",
+];
+
+fn execsMacho(s: *Site) Result<Rows, string> {
+	val file = execsLinker + "ld/macho.gl";
+	val defined = execsDefined(sourceOf(s.root, file)?);
+	val used = execsUsed(s, [file, execsLinker + "arm64/asm.gl"], defined)?;
+	return execsRows("Mach-O constants", defined, used, [
+		("MH_", "Header"),
+		("MACHO_CPU_", "Header"),
+		("MACHO_SUBCPU_", "Header"),
+		("S_", "Sections"),
+		("PLATFORM_", "The system"),
+		("REBASE_", "Pointers to move"),
+		("BIND_", "Pointers to fill in"),
+		("MACHO_ARM64_RELOC_", "Relocations"),
+	], ["MH_MAGIC", "MACHO_CPU_AMD64", "MACHO_SUBCPU_X86", "PLATFORM_IOS", "PLATFORM_WATCHOS", "PLATFORM_TVOS", "PLATFORM_MACCATALYST"]);
+}
+
+// execsCommands is the load commands that the linker writes, with the
+// number of their words after the first two.
+fn execsCommands(s: *Site) Result<Rows, string> {
+	val defined = execsDefined(sourceOf(s.root, "compiler/lib/internal/macho/macho.gl")?);
+	val src = sourceOf(s.root, execsLinker + "ld/macho.gl")? + sourceOf(s.root, execsLinker + "ld/link.gl")?;
+	var rows: List<Row> = [];
+	val made = regex.must(`newMachoLoad\([\w.]+, imacho\.lc_(\w+), ([^;]+)\);`);
+	var sizes: Map<string, string> = {"SEGMENT_64": "16"};
+	for m in made.findAll(src) {
+		sizes[m.groupAt(1).unwrap("")] = m.groupAt(2).unwrap("");
+	}
+	_ = sizes.get("UNIXTHREAD").okOr("macho.gl makes no LC_UNIXTHREAD")?; // amd64 only
+	delete(sizes, "UNIXTHREAD");
+	for n in sizes.keys().collect().sortedBy(text.compare) {
+		val v = defined.get("LC_" + n).okOr(`macho.gl has no LC_${n}`)?;
+		val some = if int.parse(sizes[n]).isOk() { sizes[n] } else { "4 and the name" };
+		rows.push(Row(key: "LC_" + n, cells: [fmt.sprintf("%#x", v), "LC_" + n, some]));
+	}
+	return if len(rows) == 10 { Ok(Rows(what: "load commands", columns: [column("Value", Code), column("Command", Code), column("Words", Number), column("The words, after the command and its size", Written)], rows: rows)) } else { Err(`${len(rows)} load commands, not 10`) };
+}
+
+const execsDwarfDefs = "compiler/lib/internal/dwarf/dwarf_defs.gl";
+const execsDwarfFile = "compiler/lib/internal/dwarf/dwarf.gl";
+
+fn execsDwarfDefined(s: *Site) Result<Map<string, int>, string> {
+	// (The attributes of Gloss's own are in dwarf.gl.)
+	return Ok(execsDefined(sourceOf(s.root, execsDwarfDefs)? + (sourceOf(s.root, execsDwarfFile)?).cut("var abbrevs_ =").unwrap(("", "")).0));
+}
+
+fn execsDwarf(s: *Site) Result<Rows, string> {
+	val defined = execsDwarfDefined(s)?;
+	val used = execsUsed(s, [
+		execsDwarfFile, "compiler/lib/internal/dwarf/putvarabbrevgen.gl", execsLinker + "ld/dwarf.gl", "compiler/lib/internal/obj/dwarf.gl", "compiler/lib/internal/obj/link.gl", "compiler/lib/backend/dwarfgen/dwarf.gl",
+		"compiler/lib/backend/ssa/debug.gl",
+	], defined)?;
+	val ours = used.entries().filter(e => !e.0.startsWith("DW_ABRV_") && !e.0.startsWith("DW_CLS_")).collect();
+	var some: Map<string, bool> = {};
+	for e in ours {
+		some[e.0] = true;
+	}
+	return execsRows("DWARF constants", defined, some, [
+		("DW_TAG_", "Tags of entries"),
+		("DW_AT_", "Attributes"),
+		("DW_AT_go_", "Attributes of Go's"),
+		("DW_FORM_", "Forms of attributes"),
+		("DW_CHILDREN_", "Forms of attributes"),
+		("DW_ATE_", "Values of attributes"),
+		("DW_INL_", "Values of attributes"),
+		("DW_UT_", "Values of attributes"),
+		("DW_OP_", "Places"),
+		("DW_LLE_", "Lists of places and of code"),
+		("DW_RLE_", "Lists of places and of code"),
+		("DW_LNS_", "Lines"),
+		("DW_LNE_", "Lines"),
+		("DW_LNCT_", "Lines"),
+		("DW_CFA_", "Frames"),
+	], [
+		// Forms that nothing writes and only a function that could knows,
+		// and the names of the table for what is worked out later.
+		"DW_FORM_block", "DW_FORM_block2", "DW_FORM_block4", "DW_FORM_data2", "DW_FORM_data8", "DW_FORM_hi_pc_pseudo", "DW_FORM_indirect",
+		"DW_FORM_lo_pc_pseudo", "DW_FORM_ref1", "DW_FORM_ref2", "DW_FORM_ref4", "DW_FORM_ref8", "DW_FORM_ref_udata", "DW_FORM_strp", "DW_FORM_udata_pseudo",
+	]);
+}
+
+// ExecsAbbrev is an entry of the table of abbreviations.
+struct ExecsAbbrev {
+	number: int,
+	name: string,
+	tag: string,
+	children: bool,
+	attrs: List<(string, string)>, // the attribute, and its form in the source
+}
+
+// execsAbbrevList reads the two tables of the source, one after the
+// other.
+fn execsAbbrevList(s: *Site) Result<List<ExecsAbbrev>, string> {
+	val src = sourceOf(s.root, execsDwarfFile)?;
+	val list = (src: string) => src.cut("List<DwAbbrev>([\n").unwrap(("", "")).1.cut("\n]);").unwrap(("", "")).0;
+	val body = list(src);
+	val more = list(sourceOf(s.root, "compiler/lib/internal/dwarf/putvarabbrevgen.gl")?);
+	var names: Map<int, string> = {};
+	for m in regex.must(`(?m)^\tDW_ABRV_(\w+) = (\d+);`).findAll(src) {
+		names[int.parse(m.groupAt(2).unwrap("")).unwrap(-1)] = m.groupAt(1).unwrap("");
+	}
+	var out: List<ExecsAbbrev> = [];
+	val attr = regex.must(`^\t\t\t\(DW_AT_(\w+), DW_FORM_(\w+)\),`);
+	for l in (body + "\n" + more).lines() {
+		if l == "\t(" {
+			val i = len(out) + 1;
+			out.push(ExecsAbbrev(number: i, name: if i >= 36 { "variable " + fmt.sprint(i) } else { names.get(i).unwrap("?") }, tag: "", children: false, attrs: []));
+		} else if val Some(t) = l.cutPrefix("\t\tDW_TAG_") {
+			out[len(out) - 1].tag = t.trimSuffix(",");
+		} else if l.startsWith("\t\tDW_CHILDREN_") {
+			out[len(out) - 1].children = l == "\t\tDW_CHILDREN_yes,";
+		} else if val Some(m) = attr.find(l) {
+			out[len(out) - 1].attrs.push((m.groupAt(1).unwrap(""), m.groupAt(2).unwrap("")));
+		}
+	}
+	return if names.get(36) == Some("PUTVAR_START") && len(names) == 37 { Ok(out) } else { Err(`dwarf.gl has ${len(names)} names of abbreviations, not 37`) };
+}
+
+// execsForm is what a form of the source is in the version of DWARF for
+// Linux, 5, and for macOS, 4.
+fn execsForm(form: string, five: bool) string {
+	return match form {
+		"udata_pseudo" => if five { "udata" } else { "data4" },
+		"lo_pc_pseudo" => if five { "addrx" } else { "addr" },
+		"hi_pc_pseudo" => if five { "udata" } else { "addr" },
+		_ => form,
+	};
+}
+
+fn execsAbbrevs(s: *Site) Result<Rows, string> {
+	var rows: List<Row> = [];
+	for a in execsAbbrevList(s)? {
+		val attrs = a.attrs.map(t => {
+			val five, four = execsForm(t.1, true), execsForm(t.1, false);
+			return "`" + t.0 + "` " + (if five == four { five } else { `${five} (${four} on macOS)` });
+		}).collect();
+		if a.name == "COMPUNIT" {
+			attrs.push("`addr_base` sec_offset (not on macOS)");
+		}
+		rows.push(Row(key: a.name, cells: [fmt.sprint(a.number), a.tag, if a.children { "yes" } else { "no" }, if len(attrs) == 0 { "none" } else { text.join(attrs, ", ") }]));
+	}
+	return Ok(Rows(what: "abbreviations", columns: [column("No.", Number), column("Tag", Code), column("Children"), column("Attributes and their forms", Marked), column("Describes", Written), column("Seen", Written)], rows: rows));
+}
