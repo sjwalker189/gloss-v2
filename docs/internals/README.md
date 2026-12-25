@@ -356,8 +356,8 @@ what they print, if a page says it
 - `on=` is for a block that can run on one kind of machine only, and
   `needs=` names the programs it needs besides the toolchain and those of
   every Unix. Where it cannot run, the check prints a line SKIPPED. CI's
-  Linux is a bare Debian, without a C compiler. Say on the page what a
-  reader sees; never give an output that was not made.
+  Linux is a bare Debian, without a C compiler and without `make`. Say on
+  the page what a reader sees; never give an output that was not made.
 - `slow` is for a block of more than a few seconds: `-quick` leaves it out.
 - The files are in `site/code/`, and each piece links to its file. The
   notice of Gloss's licence is put above a file that has no notice, below

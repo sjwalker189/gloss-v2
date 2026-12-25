@@ -82,15 +82,21 @@ echo started
 ```
 
 ```run
-make -s -C small
 sh small/start.sh
 head -n 1 small/start.sh
 ```
 
 ```output
-made
 started
 #!/bin/sh
+```
+
+```run needs=make | A command that not every machine has.
+make -s -C small
+```
+
+```output
+made
 ```
 
 ## Links
