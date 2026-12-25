@@ -196,7 +196,6 @@
 
 (float_literal) @number.float
 
-(imaginary_literal) @number
 
 [
   (true)
@@ -334,9 +333,7 @@
   ] @punctuation.special)
 
 [
-  "cast"
   "transmute"
-  "auto_cast"
 ] @keyword.operator
 
 [

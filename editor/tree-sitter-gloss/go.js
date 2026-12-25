@@ -33,36 +33,32 @@ const octalDigit = /[0-7]/;
 const decimalDigit = /[0-9]/;
 const binaryDigit = /[01]/;
 
+// Gloss's numbers: a _ is between two digits, the prefixes 0x, 0o and 0b
+// are in lower case, a decimal integer has no 0 before it, a . has digits
+// on both sides, or after it at least, and there are no imaginary ones.
 const hexDigits = seq(hexDigit, repeat(seq(optional('_'), hexDigit)));
 const octalDigits = seq(octalDigit, repeat(seq(optional('_'), octalDigit)));
 const decimalDigits = seq(decimalDigit, repeat(seq(optional('_'), decimalDigit)));
 const binaryDigits = seq(binaryDigit, repeat(seq(optional('_'), binaryDigit)));
 
-const hexLiteral = seq('0', choice('x', 'X'), optional('_'), hexDigits);
-const octalLiteral = seq('0', optional(choice('o', 'O')), optional('_'), octalDigits);
+const hexLiteral = seq('0x', hexDigits);
+const octalLiteral = seq('0o', octalDigits);
 const decimalLiteral = choice('0', seq(/[1-9]/, optional(seq(optional('_'), decimalDigits))));
-const binaryLiteral = seq('0', choice('b', 'B'), optional('_'), binaryDigits);
+const binaryLiteral = seq('0b', binaryDigits);
 
 const intLiteral = choice(binaryLiteral, decimalLiteral, octalLiteral, hexLiteral);
 
 const decimalExponent = seq(choice('e', 'E'), optional(choice('+', '-')), decimalDigits);
 const decimalFloatLiteral = choice(
-  seq(decimalDigits, '.', optional(decimalDigits), optional(decimalExponent)),
+  seq(decimalDigits, '.', decimalDigits, optional(decimalExponent)),
   seq(decimalDigits, decimalExponent),
   seq('.', decimalDigits, optional(decimalExponent)),
 );
 
 const hexExponent = seq(choice('p', 'P'), optional(choice('+', '-')), decimalDigits);
-const hexMantissa = choice(
-  seq(optional('_'), hexDigits, '.', optional(hexDigits)),
-  seq(optional('_'), hexDigits),
-  seq('.', hexDigits),
-);
-const hexFloatLiteral = seq('0', choice('x', 'X'), hexMantissa, hexExponent);
+const hexFloatLiteral = seq('0x', hexDigits, optional(seq('.', hexDigits)), hexExponent);
 
 const floatLiteral = choice(decimalFloatLiteral, hexFloatLiteral);
-
-const imaginaryLiteral = seq(choice(decimalDigits, intLiteral, floatLiteral), 'i');
 
 module.exports = grammar({
   name: 'go',
@@ -674,7 +670,6 @@ module.exports = grammar({
       $._string_literal,
       $.int_literal,
       $.float_literal,
-      $.imaginary_literal,
       $.rune_literal,
       $.nil,
       $.true,
@@ -886,9 +881,9 @@ module.exports = grammar({
     escape_sequence: _ => token.immediate(seq(
       '\\',
       choice(
-        /[^xuU]/,
-        /\d{2,3}/,
-        /x[0-9a-fA-F]{2,}/,
+        /[abfnrtv\\'"]/,
+        /[0-3][0-7]{2}/,
+        /x[0-9a-fA-F]{2}/,
         /u[0-9a-fA-F]{4}/,
         /U[0-9a-fA-F]{8}/,
       ),
@@ -897,8 +892,6 @@ module.exports = grammar({
     int_literal: _ => token(intLiteral),
 
     float_literal: _ => token(floatLiteral),
-
-    imaginary_literal: _ => token(imaginaryLiteral),
 
     rune_literal: _ => token(seq(
       '\'',
