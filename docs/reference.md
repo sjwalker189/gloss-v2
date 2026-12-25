@@ -32,9 +32,12 @@ the package is tested.
 
 ### White space and comments
 
-Spaces, tabs, carriage returns and line breaks separate tokens and mean
-nothing else: a statement may be broken across lines anywhere between
-tokens, and a line break does not end one.
+Spaces, tabs, carriage returns, line breaks, form feeds and vertical
+tabs separate tokens and mean nothing else: a statement may be broken
+across lines anywhere between tokens, and a line break does not end one.
+Any other space of Unicode's, such as a no-break space, is an error
+outside strings and comments. So is a byte order mark (U+FEFF), but at
+the start of a file, where it is ignored.
 
 A comment is `//` to the end of the line, or `/*` to the next `*/`.
 Block comments do not nest. A comment directly above a declaration is
@@ -108,7 +111,20 @@ this file ends its statements with line breaks: Gloss ends them with ;
 ### Names
 
 A name is a letter or `_` followed by letters, digits and `_`. A letter
-is any Unicode letter. Names are case-sensitive.
+is any Unicode letter, and a digit any Unicode decimal digit. Names are
+case-sensitive.
+
+```gloss-error
+fn main() {
+	val price€ = 3;
+	val greeting = “hello”;
+}
+```
+
+```output
+€ (U+20AC) is not a letter or a digit, and cannot be in a name
+“ (U+201C) is no quote of a program: a string is between two "
+```
 
 By convention a type, an enum's variant and an exported constant start
 with an upper-case letter and everything else with a lower-case one.
@@ -431,8 +447,9 @@ mut       package   pub       range     return    struct    switch
 type      unsafe    var       yield
 ```
 
-`switch`, `case`, `default` and `range` belong to no construct:
-`match` replaced `switch`, and `for x in xs` replaced `range`.
+`switch`, `case`, `default`, `range` and `mut` belong to no construct:
+`match` replaced `switch`, `for x in xs` replaced `range`, and a method
+that changes its receiver takes `&self`, where it was a `mut fn`.
 
 `val`, `in`, `impl`, `loop`, `self`, `Self`, `typeof`, `select` and
 `opaque` (before `struct`, `enum` or `type`) are
@@ -453,26 +470,47 @@ fn main() {
 break is a reserved word, and cannot name a variable, a parameter, a constant or a type
 ```
 
+In its own package such a function is called as any other,
+`matches(a, b)`, unless its name has another meaning before a `(`: `fn`,
+`if`, `interface`, `mut`, `pub`, `range`, `struct` and `switch` name a
+function only where another package can write it after a dot. One that
+is not `pub`, or is in a program's main package, could not be called, and
+is an error.
+
+```gloss-error
+fn range(n: int) int { n }
+
+fn main() {}
+```
+
+```output
+range is a reserved word, and names a function only after a dot, in another package: make the function pub, or give it another name
+```
+
 ### Integer literals
 
 Decimal digits, or a prefix and digits: `0x` hexadecimal, `0o` octal,
-`0b` binary. `_` may separate digits. An integer literal is an untyped
-constant: it takes the type its context needs, and `int` when nothing
-says otherwise.
+`0b` binary. The prefix is in lower case. A decimal literal other than
+`0` does not start with a `0`, which some languages read as octal: `010`
+is an error. One `_` may stand between two digits. An integer literal is
+an untyped constant: it takes the type its context needs, and `int` when
+nothing says otherwise.
 
 ### Floating-point literals
 
 Digits with a fraction (`1.5`), an exponent (`1e9`, `2.5e-3`), or both.
 The `.` must be followed by a digit, so `1.method()` calls a method on
-the integer 1. A floating-point literal is an untyped constant that
-becomes `f64` when nothing says otherwise.
+the integer 1. A hexadecimal literal with an exponent, a power of 2 after
+`p`, is one too, and may have a fraction: `0x1p-2` is 0.25 and `0x1.8p1` is 3.
+A floating-point literal is an untyped constant that becomes `f64` when
+nothing says otherwise. There are no imaginary literals.
 
 ```gloss
 import std.fmt;
 
 fn main() {
 	fmt.println(1_000_000, 0xff, 0o17, 0b1010);
-	fmt.println(1.5, 1e3, 2.5e-3);
+	fmt.println(1.5, 1e3, 2.5e-3, 0x1.8p1);
 	val small: u8 = 200;
 	val ratio: f32 = 1;
 	fmt.println(small, ratio);
@@ -481,8 +519,27 @@ fn main() {
 
 ```output
 1000000 255 15 10
-1.5 1000 0.0025
+1.5 1000 0.0025 3
 200 1
+```
+
+What starts with a digit and is none of these is an error at the literal:
+
+```gloss-error
+import std.fmt;
+
+fn main() {
+	fmt.println(0b12, 010, 0x1.8, 1__000, 2i, 12px);
+}
+```
+
+```output
+0b12 is not a number: a binary number's digits are 0 and 1
+010 starts with a 0: write 10, or 0o10 for an octal number
+0x1.8 has no exponent: a hexadecimal number with a fraction needs one, 0x1.8p0
+1__000 has a _ that is not between two digits
+2i is not a number: Gloss has no imaginary numbers
+12px is not a number, and a name does not start with a digit
 ```
 
 A constant that does not fit the type it is given is an error:
@@ -501,7 +558,10 @@ fn main() {
 ### Character literals
 
 One character or one escape between single quotes, `'a'`, is the number
-of that Unicode code point, of type `rune`.
+of that Unicode code point, of type `rune`. The escapes are a string's
+([String literals](#string-literals)); `'\xhh'` and `'\ooo'` are the number
+written. No character, or more than one, is an error, as is a line
+break.
 
 ```gloss
 import std.fmt;
@@ -522,6 +582,16 @@ a b 97
 97
 ```
 
+```gloss-error
+fn main() {
+	val s = 'ab';
+}
+```
+
+```output
+'ab' is not one character
+```
+
 ### String literals
 
 A string between double quotes may span lines, its line breaks part of
@@ -533,10 +603,12 @@ it, and may contain these escapes:
 | `\\` `\"` `\'` | a backslash, a double quote, a single quote |
 | `\a` `\b` `\f` `\v` | bell, backspace, form feed, vertical tab |
 | `\xhh` | the byte with the two-digit hexadecimal value `hh` |
-| `\ooo` | the byte with the three-digit octal value `ooo` |
+| `\ooo` | the byte with the three-digit octal value `ooo`, at most `377` |
 | `\uhhhh` `\Uhhhhhhhh` | the code point with that four- or eight-digit hexadecimal value, in UTF-8 |
 
-Any other escape is an error.
+A character literal has the same ones. Any other escape is an error: a
+`\` before a line break too, and a `\u` or `\U` of a surrogate (`D800` to
+`DFFF`) or of more than `10FFFF`.
 
 ```gloss
 import std.fmt;
@@ -1277,8 +1349,8 @@ List<int> cannot be a map's key
 ### Tuples
 
 A tuple type `(A, B)` holds one value of each of its types, in order.
-`(a, b)` makes one, `t.0` and `t.1` are its elements, and `(a,)` is a
-tuple of one. A tuple is a value: assigning copies it. Tuples of
+`(a, b)` makes one, `t.0` and `t.1` are its elements (`t.0.1` is an
+element of the tuple `t.0`), and `(a,)` is a tuple of one. A tuple is a value: assigning copies it. Tuples of
 comparable types are compared with `==`.
 
 Where a tuple type is expected each element of a literal converts to
@@ -1297,11 +1369,14 @@ fn main() {
 	var pair: (string, int) = ("a", 1);
 	pair.1 = 2;
 	fmt.println(t.0, n, name, pair, t == (1, "one", true));
+	val nested = ((1, 2), 3);
+	fmt.println(nested.0.1);
 }
 ```
 
 ```output
 1 1 one (a, 2) true
+2
 ```
 
 `void` is the type with one value, `void()`: the result of a function
@@ -4017,8 +4092,8 @@ fn main() {
 
 ## Compile-time forms and attributes
 
-`#build expression` as the first thing in a file says when the file
-is part of its package: a boolean expression over tags, of which the
+`#build expression` as the first thing in a file, on a line of its own,
+says when the file is part of its package: a boolean expression over tags, of which the
 operating system (`darwin`, `linux`) and architecture (`arm64`,
 `amd64`) are always set, and `ignore` never is. A file is also
 limited by its name: `name_linux.gl`, `name_arm64.gl`,
@@ -4026,7 +4101,9 @@ limited by its name: `name_linux.gl`, `name_arm64.gl`,
 
 `#embed("path")` is the contents of a file of the package's
 directory, read when the program is compiled: a string constant, or
-a `List<u8>` where one is expected.
+a `List<u8>` where one is expected. Its argument is a string literal. A
+change to the file is a change to the program: the next `gloss build`
+compiles it again.
 
 An attribute is `@name` or `@name(arguments)` before a declaration:
 
