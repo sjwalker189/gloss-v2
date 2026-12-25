@@ -78,7 +78,7 @@ Some forms mean something else inside others. The parser keeps a few flags for t
 | Switch | On in | Effect |
 |---|---|---|
 | `header` | what stands between `if` or `for` and its block | `loop {` is the name `loop` and the block. Off again in a block |
-| `head` | the same, but not in brackets there | `Debug {` is a name and the block, also before a label, `if Debug { rows: for ... }`. Elsewhere `T{a: 1}` is an error with a message of its own. Off again in a block, in a match and a switch, in parentheses, arguments, lists and objects |
+| `head` | the same, but not in brackets there | `Debug {` is a name and the block, also before a label, `if Debug { rows: for ... }`. Elsewhere `T{a: 1}` is an error with a message of its own. Off again in a block, in a match and a switch, in parentheses, arguments, lists, objects, an index, a template and the `{ }` of an element |
 | `guard` | the condition after an arm's pattern | the `=>` ends the condition: `x => e` is no arrow function there. Off again in parentheses, arguments, lists and objects |
 | `args` | a constant among type arguments | `>` ends the arguments. Only the operators `+ - * / % << & &^ ^` are read. Off again in parentheses |
 | `arm` | the statement or value of a match's arm | a `,` ends the arm and does not go on with a list. Off again in a block and in a match inside |

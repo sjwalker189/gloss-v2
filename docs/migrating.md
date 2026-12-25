@@ -610,7 +610,8 @@ it says; each is an error now, or does what docs/reference.md says.
 - **`a, b++`** took 1 from `a` and left `b` as it was, and is an error:
   write a statement for each. A label needs a statement after it.
 - **`...xs`** stands in a call, a list, a struct value or a `yield`. Elsewhere
-  it failed inside the compiler. In an element, `<Div {x}>` and `<Div
+  it failed inside the compiler, or was taken as `xs`; a conversion,
+  `List<int>(...xs)`, is no such call, and takes one value. In an element, `<Div {x}>` and `<Div
   {...props}>` were ignored, whatever `x` was: write each attribute with
   its name; for a list of children write `{xs}`, not `{...xs}`.
 - New: a label may open the block of an `if Debug { rows: for ... }`, a
