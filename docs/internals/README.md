@@ -77,7 +77,7 @@ The options of `lex` are what to show, in order: `tape`, `table` (offsets,
 lengths, kinds), `match` (how the longest operator is chosen), `trace`
 (a row for each turn of the lexer's loop, with the state after it),
 `stack=templates` and `stack=elements` (a tape with the stack above each
-token). `depth`, `templates`, `elements` and `mode` add columns to the
+token), `errors` (what the lexer says is wrong). `depth`, `templates`, `elements` and `mode` add columns to the
 trace, `point=X` points at tokens with the text or the kind `X`, and
 `bytes` reads `\xNN`, `\n` and `\r` in the sample.
 
@@ -90,19 +90,21 @@ hundredths of the way, above it or, with `side -1`, below. In the figure of the 
 
 ## What is checked
 
-- Samples of tokens, tapes and traces are the output of the compiler's
-  lexer. Nothing is typed by hand.
+- Samples of tokens, tapes, traces and errors are the output of the
+  compiler's lexer. Nothing is typed by hand.
 - Quoted code is found by the name of its declaration, which must exist. A
   function of the same file that it calls must be quoted too, or named on
   some page.
 - The generator has a second lexer (`gen/model.gl`), whose tables are the
   pages' own: the first bytes, the classes of bytes, the operators, the
-  keywords, the kinds that end an operand, and the two machines for
-  numbers. Its rules for strings, templates, elements and comments are
-  code. It is compared with the compiler's lexer on every short string of
-  operators, every byte after every state of the machines, every source
-  file of the tree, and generated input. So a wrong row in one of these
-  tables, or a new operator, fails the check.
+  keywords, the kinds that end an operand, the three machines for
+  numbers, and the messages. Its rules for names, strings, templates,
+  elements and comments, and for what is wrong with a number, are code.
+  Its tokens and its errors are compared with those of the compiler's
+  lexer on every short string of operators, every byte after every state
+  of the machines, every character of Unicode, every source file of the
+  tree, and generated input. So a wrong row in one of these tables, a
+  changed message, or a new operator, fails the check.
 - The tables after a `{{check NAME}}`, listed below.
 - The running program is compiled for linux/arm64 and its forms at each
   stage are read from the compiler; it is also run.
@@ -116,24 +118,26 @@ hundredths of the way, above it or, with `side -1`, below. In the figure of the 
 | Check | The table | Held to |
 | --- | --- | --- |
 | `kinds`, `kinds-parser`, `kinds-unused` | every token kind | the source; each sample is run |
-| `keywords`, `operand`, `name-like`, `bare` | words and lists of kinds | the source |
+| `keywords`, `operand`, `name-like`, `bare`, `bare-operand`, `bare-statement` | words and lists of kinds | the source |
 | `operators`, `first-byte`, `classes` | operators, bytes | the comparison of the two lexers |
 | `fields FILE NAME` | a struct's fields, and their types in a column `Type` | the source |
 | `cases` | an input and its tokens, as kinds or as text | the lexer |
 | `angle` | an input and whether its first `<` is an operator or an element | the lexer |
 | `tag`, `content` | what each byte gives inside an element | the lexer, for all 256 bytes |
-| `errors` | each `Error` token: the function, a sample, the token's text | the lexer; the functions are all that give one |
+| `errors` | each `Error` token: the function, a sample, the token's text, who reports it | the lexer; the functions are all that give one |
+| `messages` | each message of the lexer: what is wrong, a sample, the text the error covers, and the message, its words in capitals to be filled in | the comparison of the two lexers; the sample is run |
+| `embeds` | code, and the files it embeds | `embeds` of the lexer |
 | `pieces` | how the tokens of a template start and end | the lexer |
-| `semis` | a file, whether it is of today's Gloss, and its first bare line | `usesSemicolons` and `firstBareLine` |
+| `semis` | a file, whether it is of today's Gloss, and where its first bare line ends | `usesSemicolons` and `firstBareLine` |
 | `splits`, `val` | what the parser makes of a token | the parser |
 | `diagnostics` | a file or statement, and a part of what the compiler says of it, or "accepted" | the checker |
-| `escapes` | each escape, where it is allowed, and its value | the checker, and a program that is run |
-| `faults` | a literal and what today's compiler wrongly does with it | the compiler; when it is put right, the check asks for the page to be changed |
+| `escapes` | each escape and its value, in a string and in a character | the checker, and a program that is run |
 | `tests` | tests that a page names | the source |
 
-Everything else is not checked by a program: the prose, the speeds, and the
-tables without a `{{check}}`, such as the one of contextual words on the page
-on names and the one of files that end too early. Read them again when the
-code beside them changes. A new table that a reader would copy should have a
-check: `gen/checks.gl` has those that run something, `gen/verify.gl` those
-that read the source.
+Everything else is not checked by a program: the prose, among it the rules
+for a bare line break, the speeds, and the tables without a `{{check}}`,
+such as the one of contextual words on the page on names and the one of
+files that end too early. Read them again when the code beside them
+changes. A new table that a reader would copy should have a check:
+`gen/checks.gl` has those that run something, `gen/verify.gl` those that
+read the source.

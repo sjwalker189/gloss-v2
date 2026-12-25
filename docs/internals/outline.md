@@ -153,14 +153,14 @@ glossc from arguments to unit: the `parse` subcommand, else frontEnd() then comp
 
 **1.2 Tokens and the lexer** (required, M, 1 page)  
 *Written:* [From bytes to tokens](pages/lexer.md) and the pages after it, to [Cost and tests](pages/lexer-cost.md). One idea on a page made 15 pages of 1.2 and 1.3.  
-Token{kind, start, len}; the list covers every byte, trivia included, and ends with an empty EOF. Rule by first byte, longest match; upper-case first letter gives TypeIdent; bytes from 0x80 are letters; numbers (a '.' only before a digit), strings over lines, chars, block comments that do not nest, #forms; Error tokens. Contextual words stay Ident, opaque becomes a keyword in a pass afterwards; which keywords may be names.  
-*Test:* Token lists of every .gl file from both lexers are equal; the texts joined give the source. `docs/internals/gen/model.gl` does this for a lexer made from the pages' own tables.  
+Token{kind, start, len}; the list covers every byte, trivia included, and ends with an empty EOF. Rule by first byte, longest match; upper-case first letter gives TypeIdent; characters outside ASCII in names, by the tables of Unicode; numbers (a '.' only before a digit, and no fraction after a dot: t.0.1), strings over lines, chars, block comments that do not nest, #forms; Error tokens. What is wrong with a number, an escape, a character or a name, as a list of messages with their places. Contextual words stay Ident, opaque becomes a keyword in a pass afterwards; which keywords may be names.  
+*Test:* Token lists of every .gl file from both lexers are equal, and so are the messages; the texts joined give the source. `docs/internals/gen/model.gl` does this for a lexer made from the pages' own tables.  
 *After:* 1.1  
-*Sources:* `compiler/lib/syntax/{token,syntax}.gl`
+*Sources:* `compiler/lib/syntax/{token,syntax,literal,semis}.gl`
 
 **1.3 Lexer modes: templates and elements** (required, S, 1 page)  
 *Written:* [Templates](pages/lexer-templates.md), [When < opens an element](pages/lexer-elements.md), [Inside an element](pages/lexer-modes.md)  
-The three things the lexer remembers: brace depth, the depth inside each open ${, the open elements. TemplateHead, Middle and Tail. When '<' starts an element: the previous significant token does not end an operand, and a letter or '>' follows. Content, tag and code modes.  
+The three things the lexer remembers: brace depth, the depth inside each open ${, the open elements. TemplateHead, Middle and Tail. When '<' starts an element: the previous significant token does not end an operand, nor is a reserved word used as a name, and a letter or '>' follows. Content, tag and code modes.  
 *Required or optional:* Templates are required (the running program has one); element mode only for JSX-like syntax.  
 *Test:* As 1.2 over ui/ and docs/byexample, plus a<b, f()<3, return <div>.  
 *After:* 1.2  
@@ -200,7 +200,7 @@ Statement and pattern grammar. The `;` rule (needed unless the statement ends in
 *Sources:* `compiler/lib/cst/parser.gl`, `compiler/lib/syntax/semis.gl`
 
 **1.9 Syntax errors and recovery** (required, M, 1 page)  
-Parsing never fails: one error for each position, Error nodes, closers never eaten, every loop must move. Where a missing ';' is reported; resynchronising at declarations; the "is a } missing above?" rule. Tailored messages for other languages' habits and for older Gloss.  
+Parsing never fails: one error for each position, the lexer's among them, Error nodes, closers never eaten, every loop must move. Where a missing ';' is reported; resynchronising at declarations; the "is a } missing above?" rule. Tailored messages for other languages' habits and for older Gloss.  
 *Required or optional:* The tailored messages are optional.  
 *Test:* The fuzz corpora of lsp/testdata must end with a lossless tree; `glossc parse` on every *_err.gl.  
 *After:* 1.8  
