@@ -1,0 +1,820 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Holds the formulas of the operations, in data/ops-*.txt, to the
+// compiler. The functions of opscases.gl are compiled for both machines,
+// and the compiler writes each of them down after several passes. Here
+// they are worked out, value by value, with nothing but the formulas,
+// and what comes out is compared with what the same functions give when
+// they run. A formula says "run" in the table if that was done with its
+// operation, and if a wrong result of the operation would have been seen.
+
+import std.fmt;
+import std.fs;
+import std.process;
+import std.sync;
+import std.text;
+
+fn init() {
+	areas.push(Area(name: "opsrun", whole: [Whole(name: "the formulas of the operations, run against the compiler", slow: true, run: opsrunCheck)]));
+}
+
+// The passes after which the compiler writes the functions down. The
+// first four leave general operations, the others those of the machine.
+const opsrunPasses = ["number lines", "opt", "decompose builtin", "memcombine", "lower", "late lower", "trim"];
+
+// The machines, each with a variable that lets it use more instructions.
+const opsrunMachines = [
+	("linux/arm64", "ARM64", "", ""),
+	("linux/amd64", "AMD64", "", ""),
+	("linux/amd64", "AMD64", "GLOSS_AMD64", "v3"),
+];
+
+// An OpsrunValue is a line of a function that the compiler wrote down:
+// v7 = Add64 <uint64> {aux} [auxint] v5 v6.
+struct OpsrunValue {
+	id: int,
+	op: string,
+	typ: string,
+	aux: string,
+	number: string, // auxInt, as it is written
+	args: List<int>,
+}
+
+struct OpsrunBlock {
+	id: int,
+	from: List<int>, // the blocks that lead here, in their order
+	values: List<OpsrunValue>,
+	kind: string,
+	number: string,
+	controls: List<int>,
+	to: List<int>,
+}
+
+// A OpsrunFunc is a function after a pass.
+struct OpsrunFunc {
+	name: string,
+	machine: string, // "ARM64"
+	where_: string, // for a message: "opt, linux/arm64"
+	text: string,
+	blocks: Map<int, OpsrunBlock>,
+	first: int,
+	values: Map<int, OpsrunValue>,
+	home: Map<int, int>, // the block of each value
+}
+
+// opsrunRead reads what the compiler wrote.
+fn opsrunRead(src: string, name: string, machine: string, where_: string) Result<OpsrunFunc, string> {
+	var f = OpsrunFunc(name: name, machine: machine, where_: where_, text: src, blocks: {}, first: -1, values: {}, home: {});
+	val number = (w: string) => int.parse(w.trimStartChars("bv")).mapErr(_ => `${where_}: ${w}: not a number`);
+	var b = OpsrunBlock(id: -1, from: [], values: [], kind: "", number: "", controls: [], to: []);
+	for l in src.lines().skip(1) {
+		if l.startsWith("name ") {
+			break;
+		}
+		if val Some(rest) = l.cutPrefix("  b") {
+			val head, from = rest.cut(":").okOr(l)?;
+			b = OpsrunBlock(id: number(head)?, from: [], values: [], kind: "", number: "", controls: [], to: []);
+			for w in from.words().filter(w => w != "<-") {
+				b.from.push(number(w)?);
+			}
+			if f.first < 0 {
+				f.first = b.id;
+			}
+			continue;
+		}
+		val t = l.trim();
+		if t.startsWith("(") {
+			val _, line = t.cut(") v").okOr(l)?;
+			val id, what = line.cut(" = ").okOr(l)?;
+			val v = opsrunValue(number(id)?, what)?;
+			b.values.push(v);
+			f.values[v.id] = v;
+			f.home[v.id] = b.id;
+		} else if t != "" {
+			val left, right = t.cut(" ->").unwrap((t, ""));
+			val kind, more = left.cut(" ").unwrap((left, ""));
+			b.kind = kind;
+			var rest = more;
+			if rest.startsWith("{") {
+				rest = rest.cut("}").unwrap((rest, "")).1.trim();
+			}
+			if rest.startsWith("[") {
+				val n, after = rest[1:].cut("]").okOr(l)?;
+				b.number = n;
+				rest = after;
+			}
+			for w in rest.words() {
+				b.controls.push(number(w)?);
+			}
+			for w in right.words().filter(w => w.startsWith("b")) {
+				b.to.push(number(w)?);
+			}
+			f.blocks[b.id] = b;
+		}
+	}
+	return Ok(f);
+}
+
+// opsrunValue reads what stands after the =.
+fn opsrunValue(id: int, line: string) Result<OpsrunValue, string> {
+	var v = OpsrunValue(id: id, op: "", typ: "", aux: "", number: "", args: []);
+	val n = line.indexAny(" [").unwrap(len(line));
+	v.op = line[:n];
+	var rest = line[n:].trimStart();
+	for pair in ["<>", "{}", "[]"] {
+		if !rest.startsWith(pair[:1]) {
+			continue;
+		}
+		// To the bracket that ends it.
+		var deep, end = 0, 0;
+		for i in len(rest) {
+			if rest[i] == pair[0] {
+				deep++;
+			} else if rest[i] == pair[1] {
+				deep--;
+				if deep == 0 {
+					end = i;
+					break;
+				}
+			}
+		}
+		val inside = rest[1:end];
+		match pair {
+			"<>" => {
+				v.typ = inside;
+			},
+			"{}" => {
+				v.aux = inside;
+			},
+			_ => {
+				v.number = inside;
+			},
+		}
+		rest = rest[end + 1:].trimStart();
+	}
+	for w in rest.words() {
+		if !w.startsWith("v") {
+			break;
+		}
+		v.args.push(int.parse(w[1:]).mapErr(_ => line)?);
+	}
+	return Ok(v);
+}
+
+// opsrunSize is the size in bytes of a type that a register holds, 0 for
+// one that is none.
+fn opsrunSize(typ: string) int {
+	return match typ {
+		"bool" | "int8" | "uint8" => 1,
+		"int16" | "uint16" => 2,
+		"int32" | "uint32" | "float32" => 4,
+		"int64" | "uint64" | "float64" | "int" | "uint" | "uintptr" => 8,
+		"vec128" | "int128" => 16,
+		"mem" | "flags" | "void" | "" => 0,
+		_ => if typ.startsWith("*") || typ == "unsafe.Pointer" { 8 } else if val Some((n, of)) = typ.trimPrefix("[").cut("]") { int.parse(n).unwrap(0) * opsrunSize(of) } else if typ == "main.Pair" { 16 } else { 0 },
+	};
+}
+
+// A OpsrunRules is all that the evaluation of a function needs of the
+// tables: the formulas of the general operations and of the machine's,
+// and those of the kinds of blocks.
+struct OpsrunRules {
+	general: Map<string, OpsformExpr>,
+	machine: Map<string, OpsformExpr>,
+	blocks: Map<string, OpsformExpr>,
+}
+
+// opsrunRules reads the formulas of a table's cells.
+fn opsrunRules(s: *Site, table: string, title: string) Result<Map<string, OpsformExpr>, string> {
+	val t = (s.tableOf(table).okOr(`there is no table ${table}`)?).rows;
+	val at = t.columns.findIndex(c => c.title == title).okOr(title)?;
+	var out: Map<string, OpsformExpr> = {};
+	for r in t.rows {
+		if val Some(f) = opsformOf(r.cells[at]) {
+			out[r.key] = opsformRead(f).mapErr(e => `data/${table}.txt: ${r.key}: ${e}`)?;
+		}
+	}
+	return Ok(out);
+}
+
+// An OpsrunCall is one call of a function when the program ran.
+struct OpsrunCall {
+	args: List<u64>,
+	before: List<u8>,
+	results: List<u64>,
+	after: List<u8>,
+	line: string,
+}
+
+// An OpsrunTurn is the state while a function is worked out.
+struct OpsrunTurn {
+	f: *OpsrunFunc,
+	rules: *OpsrunRules,
+	params: List<string>, // as OpscasesFn has them
+	call: *OpsrunCall,
+	features: bool,
+	env: Map<int, OpsformVal>,
+	met: *Map<string, bool>, // the operations whose formulas were used
+	bend: string, // the operation that gives a wrong result
+	how: int, // which bits of it are wrong: a place in opsrunWrongs
+}
+
+// opsrunJunk is what stands in the bits that a value does not promise.
+fn opsrunJunk(n: OpsnumberInt, size: int, id: int) OpsnumberInt {
+	val junk = opsnumberU(0xa5c396e15a3c691e ^ u64(id) * 0x9e3779b97f4a7c15).shl(opsnumberU(u64(size)));
+	return n.unsigned(size).or(junk).unsigned(64);
+}
+
+impl OpsrunTurn {
+	// register turns the value of a formula into the bits of a register.
+	fn register(self, x: OpsformVal, v: OpsrunValue, typ: string, general: bool) OpsformVal {
+		return match x {
+			Float(b, size) => Int(opsrunJunk(opsnumberU(b), size, v.id)),
+			Truth(b) => {
+				// (arm64 writes the whole register, amd64 its lowest byte.)
+				val n = opsnumberU(if b { 1 } else { 0 });
+				Int(if !general && self.f.machine == "ARM64" { n } else { opsrunJunk(n, 8, v.id) })
+			},
+			Low(n, size) => Int(opsrunJunk(n, size, v.id)),
+			Int(n) => {
+				val size = opsrunSize(typ);
+				if size == 16 {
+					Int(n.unsigned(128))
+				} else if general && size > 0 {
+					Int(opsrunJunk(n, size * 8, v.id))
+				} else {
+					Int(n.unsigned(64))
+				}
+			},
+			_ => x,
+		};
+	}
+
+	// parameter is the words of a parameter from an offset on.
+	fn parameter(self, name: string, offset: int, typ: string, id: int) OpsformVal {
+		val i = "abcd".indexOf(name).unwrap(-1);
+		if i < 0 || i >= len(self.params) {
+			return Failed(`no parameter ${name}`);
+		}
+		val p = self.params[i];
+		val given = self.call.args[i];
+		val words = match p[0] {
+			'&' => [opsformBase],
+			'$' => [opsformBase, given],
+			'[' => [opsformBase, given, u64(opscasesCount(p[1:]))],
+			_ => [given],
+		};
+		if typ.startsWith("[]") || typ == "string" {
+			return Many(words.map(w => {
+				val out: OpsformVal = Int(opsnumberU(w));
+				return out;
+			}).collect());
+		}
+		val n = words.get(offset / 8).map(opsnumberU).unwrap(opsnumberU(0));
+		return Int(opsrunJunk(n, opsrunSize(typ) * 8, id));
+	}
+
+	// number reads auxInt as the compiler writes it.
+	fn number(self, v: OpsrunValue, aux: string, size: int) Map<string, OpsformVal> {
+		var out: Map<string, OpsformVal> = {};
+		val plain = (s: string) => {
+			val n: OpsformVal = match i64.parse(s) {
+				Ok(n) => Int(opsnumberI(n)),
+				Err(_) => match s {
+					"true" => Int(opsnumberU(1)),
+					"false" => Int(opsnumberU(0)),
+					_ => match f64.parse(s) {
+						Ok(x) => opsformF(x, 64),
+						Err(_) => Condition(s),
+					},
+				},
+			};
+			return n;
+		};
+		if v.number.contains("=") {
+			for p in v.number.split(",") {
+				val k, x = p.cut("=").unwrap(("", p));
+				out[k] = plain(x);
+			}
+		} else if v.number == "" {
+			out[""] = Int(opsnumberU(0));
+		} else if v.op.contains("const") && (v.typ.startsWith("float") || v.typ == "") || v.op.startsWith("Const") && v.op.endsWith("F") {
+			out[""] = f64.parse(v.number).map(x => opsformF(x, 64)).unwrap(plain(v.number));
+		} else {
+			out[""] = plain(v.number);
+		}
+		return out;
+	}
+
+	// symbol is the address of what aux names: the test's memory, or a
+	// switch for a feature of the processor.
+	fn symbol(self, aux: string) OpsformVal {
+		if aux.startsWith("main.buf_") {
+			return Int(opsnumberU(opsformBase));
+		}
+		if val Some(n) = aux.cutPrefix(".autotmp_") {
+			// A place on the stack, after the test's own memory.
+			return Int(opsnumberU(opsformBase + u64(len(self.call.before) + int.parse(n).unwrap(0) % 8 * 16)));
+		}
+		if aux.contains("HasATOMICS") || aux.contains("Has") {
+			return Int(opsnumberU(opsformFeature));
+		}
+		return if aux == "" { Int(opsnumberU(0)) } else { Failed(`the symbol ${aux}`) };
+	}
+
+	// value works out one value, whose arguments are known or in the same
+	// block.
+	fn value(&self, id: int) OpsformVal {
+		if val Some(x) = self.env.get(id) {
+			return x;
+		}
+		val v = match self.f.values.get(id) {
+			Some(v) => v,
+			None => return Failed(`v${id} is nowhere`),
+		};
+		self.env[id] = Failed(`v${id} needs itself`);
+		val out = self.work(v);
+		self.env[id] = out;
+		return out;
+	}
+
+	fn work(&self, v: OpsrunValue) OpsformVal {
+		match v.op {
+			"InitMem" => return Memory(OpsformMemory(bytes: self.call.before.concat(List<u8>(" ".repeat(128))), features: self.features)),
+			"SP" | "SB" => return Int(opsnumberU(0)),
+			"Arg" => return self.parameter(v.aux, int.parse(v.number).unwrap(0), v.typ, v.id),
+			"ArgIntReg" | "ArgFloatReg" => {
+				val name, offset = v.aux.cut("+").unwrap((v.aux, "0"));
+				return self.parameter(name, int.parse(offset).unwrap(0), v.typ, v.id);
+			},
+			"LoweredHasCPUFeature" => return Int(opsnumberU(if self.features { 1 } else { 0 })),
+			"HasCPUFeature" => return Truth(self.features),
+			"VarDef" | "VarLive" => return self.value(v.args[0]),
+			"KeepAlive" => return self.value(v.args[1]),
+			_ => {},
+		}
+		val args = v.args.map(a => self.value(a)).collect();
+		if v.op == "MakeResult" {
+			return Many(args);
+		}
+		for a in args {
+			if val Failed(_) = a {
+				return a;
+			}
+		}
+		val general = self.rules.general.get(v.op).isSome();
+		val formula = match self.rules.general.get(v.op).orElse(() => self.rules.machine.get(v.op)) {
+			Some(f) => f,
+			None => return Failed("no formula for " + v.op),
+		};
+		var memory = OpsformMemory(bytes: [], features: false);
+		for a in args {
+			if val Memory(m) = a {
+				memory = m;
+			}
+		}
+		val of = if general && (v.op.startsWith("Store") || v.op.startsWith("Move") || v.op.startsWith("Zero")) && v.aux != "" { v.aux } else { v.typ };
+		val self_ = *self;
+		val scope = &OpsformScope(
+			args: args,
+			number: self.number(v, "", 0),
+			symbol: self.symbol(if of == v.aux { "" } else { v.aux }),
+			size: opsrunSize(of),
+			element: opsrunSize(v.typ.trimPrefix("*")),
+			memory: memory,
+			intel: self.f.machine == "AMD64",
+			holds: (name, flags) => match self_.rules.machine.get(name) {
+				Some(f) => {
+					val inner = &OpsformScope(args: [flags], number: {}, symbol: Failed(""), size: 0, element: 0, memory: memory, intel: false, holds: (a, b) => Failed(""), bend: false);
+					(*self_.met)[name] = true;
+					match inner.eval(f) {
+						Ok(x) => x,
+						Err(e) => Failed(e),
+					}
+				},
+				None => Failed(`${name} is no condition`),
+			},
+			bend: v.op == self.bend,
+		);
+		(*self.met)[v.op] = true;
+		var x = match scope.eval(formula) {
+			Ok(x) => x,
+			Err(e) => return Failed(`${v.op}: ${e}`),
+		};
+		if v.op == self.bend {
+			x = opsrunBent(x, opsrunWrongs[self.how]);
+		}
+		if val Memory(m) = x {
+			return x;
+		}
+		// The type says whether memory is a part of the result.
+		if v.typ == "mem" {
+			return Memory(scope.memory);
+		}
+		// (What only hands a register on leaves all of its bits.)
+		val handed = match formula {
+			Name(w) => w != "n",
+			Call("part", _) => true,
+			_ => false,
+		};
+		if handed {
+			return x;
+		}
+		val types = opsrunParts(v.typ);
+		if val Many(xs) = x {
+			var parts: List<OpsformVal> = [];
+			for i, x in xs {
+				parts.push(self.register(x, v, types.get(i).unwrap(""), general));
+			}
+			return Many(parts);
+		}
+		if len(types) == 2 && types[1] == "mem" {
+			return Many([self.register(x, v, types[0], general), Memory(scope.memory)]);
+		}
+		return self.register(x, v, v.typ, general);
+	}
+
+	// run follows the blocks from the first to the one that returns, and
+	// gives the results and the memory.
+	fn run(&self) Result<(List<OpsnumberInt>, List<u8>), string> {
+		var at = self.f.first;
+		var from = -1;
+		for _ in 5000 {
+			val b = self.f.blocks.get(at).okOr(`no block b${at}`)?;
+			// The phis take their values together, from before the block.
+			var phis: List<(int, OpsformVal)> = [];
+			for v in b.values {
+				if v.op == "Phi" {
+					val k = b.from.indexOf(from).okOr(`b${at} is not reached from b${from}`)?;
+					phis.push((v.id, self.value(v.args[k])));
+				}
+			}
+			for v in b.values {
+				delete(self.env, v.id);
+			}
+			for p in phis {
+				self.env[p.0] = p.1;
+			}
+			for v in b.values {
+				_ = self.value(v.id);
+			}
+			match b.kind {
+				"Ret" => {
+					val xs = match self.value(b.controls[0]) {
+						Many(xs) => xs,
+						Memory(m) => {
+							val only: OpsformVal = Memory(m);
+							[only]
+						},
+						Failed(e) => return Err(e),
+						_ => return Err("the function returns no result"),
+					};
+					var out: List<OpsnumberInt> = [];
+					var memory: List<u8> = [];
+					for x in xs {
+						match x {
+							Memory(m) => {
+								memory = m.bytes;
+							},
+							Many(parts) => {
+								for p in parts {
+									out.push(opsformInt(p)?);
+								}
+							},
+							x => out.push(opsformInt(x)?),
+						}
+					}
+					return Ok((out, memory));
+				},
+				"Exit" | "RetJmp" => return Err("the function does not return"),
+				"JumpTable" | "JUMPTABLE" => {
+					from = at;
+					val k = (opsformInt(self.value(b.controls[0]))?).low();
+					at = b.to.get(int(min(k, 1000))).okOr("a jump beyond the table")?;
+					continue;
+				},
+				"Plain" | "First" | "Defer" => {
+					from = at;
+					at = b.to[0];
+					continue;
+				},
+				_ => {},
+			}
+			val rule = self.rules.blocks.get(b.kind).okOr(`no formula for a block ${b.kind}`)?;
+			val scope = &OpsformScope(args: b.controls.map(c => self.value(c)).collect(), number: {"": Int(opsnumberU(u64.parse(b.number).unwrap(0)))}, symbol: Failed(""), size: 0, element: 0, memory: OpsformMemory(bytes: [], features: false), intel: false, holds: (a, b) => Failed(""), bend: false);
+			(*self.met)["block " + b.kind] = true;
+			val goes = opsformTruth(scope.eval(rule)?)? != (self.bend == "block " + b.kind);
+			from = at;
+			at = b.to[if goes { 0 } else { 1 }];
+			if len(b.to) != 2 {
+				return Err(`${b.kind} has ${len(b.to)} successors`);
+			}
+		}
+		return Err("the function does not end");
+	}
+}
+
+// opsrunParts splits a type of several parts: "uint64,flags".
+fn opsrunParts(typ: string) List<string> {
+	return typ.trimPrefix("(").trimSuffix(")").split(",").collect();
+}
+
+// opsrunWrongs are the ways in which a result is made wrong. One of them
+// has to be noticed: what follows may drop the lowest bits, or the highest.
+const opsrunWrongs: Array<u64, 3> = [1, 0x78, 0x8000000080008080];
+
+// opsrunBent is a value that is wrong.
+fn opsrunBent(x: OpsformVal, bits: u64) OpsformVal {
+	return match x {
+		Int(n) => Int(n.xor(opsnumberU(bits))),
+		Low(n, size) => Low(n.xor(opsnumberU(bits)), size),
+		Truth(b) => Truth(!b),
+		Float(b, size) => Float(b ^ (1 | 1 << (size - 1)), size),
+		Flags(f) => {
+			var all: Map<string, bool> = {};
+			for k, b in f.bits {
+				all[k] = !b;
+			}
+			Flags(OpsformFlags(bits: all))
+		},
+		Many(xs) => Many(xs.map(x => opsrunBent(x, bits)).collect()),
+		_ => x,
+	};
+}
+
+// opsrunSame compares what the formulas gave with what the program did.
+fn opsrunSame(call: *OpsrunCall, results: List<string>, got: List<OpsnumberInt>, memory: List<u8>) bool {
+	if len(got) != len(results) {
+		return false;
+	}
+	for i, r in results {
+		val size = opsrunWidth(r);
+		val p, q = got[i].unsigned(size).low(), opsnumberU(call.results[i]).unsigned(size).low();
+		val none = (x: u64) => r == "f64" && x << 1 > 0xffe0000000000000 || r == "f32" && x << 33 > 0xff000000 << 32;
+		if p != q && !(none(p) && none(q)) {
+			return false;
+		}
+	}
+	if len(call.after) == 0 {
+		return true;
+	}
+	return string(memory[:len(call.after)]) == string(call.after);
+}
+
+fn opsrunWidth(t: string) int {
+	return if t == "bool" { 8 } else if t == "int" { 64 } else { int.parse(t[1:]).unwrap(64) };
+}
+
+// opsrunCalls reads what the program printed.
+fn opsrunCalls(out: string) Result<Map<string, List<OpsrunCall>>, string> {
+	var calls: Map<string, List<OpsrunCall>> = {};
+	val digit = (c: u8) => if c >= 'a' { c - 'a' + 10 } else { c - '0' };
+	val bytes = (s: string) => {
+		var b: List<u8> = [];
+		for var i = 0; i + 1 < len(s); i += 2 {
+			b.push(digit(s[i]) << 4 | digit(s[i + 1]));
+		}
+		return b;
+	};
+	for l in out.lines() {
+		var c = OpsrunCall(args: [], before: [], results: [], after: [], line: l);
+		var given = true;
+		var name = "";
+		for i, w in enumerate(l.words()) {
+			if i == 0 {
+				name = w;
+			} else if w == "=" {
+				given = false;
+			} else if val Some(m) = w.cutPrefix("@") {
+				if len(c.before) == 0 { c.before = bytes(m); } else { c.after = bytes(m); }
+			} else {
+				val n = u64.parse(w, 16).mapErr(_ => l)?;
+				if given { c.args.push(n); } else { c.results.push(n); }
+			}
+		}
+		calls[name] = calls.get(name).unwrap([]).concat([c]);
+	}
+	return Ok(calls);
+}
+
+// An OpsrunDone is what came out of one function.
+struct OpsrunDone {
+	wrong: List<string>,
+	left: List<string>, // what could not be worked out, and why
+	ran: List<string>, // "arm64 ADD": noticed when it is wrong
+	compared: int,
+}
+
+// opsrunOne works a function out after every pass, for every call, and
+// then once more for each operation it met, with a wrong result of it,
+// unless another function has shown that such a result is noticed.
+fn opsrunOne(c: OpscasesFn, funcs: List<OpsrunFunc>, calls: List<OpsrunCall>, rules: Map<string, *OpsrunRules>, shown: sync.Guarded<Map<string, bool>>) OpsrunDone {
+	var done = OpsrunDone(wrong: [], left: [], ran: [], compared: 0);
+	val results = c.result.split(", ").filter(r => r != "").collect();
+	var seen: Map<string, bool> = {};
+	for f in funcs {
+		if seen[f.machine + f.text] {
+			continue;
+		}
+		seen[f.machine + f.text] = true;
+		var met: Map<string, bool> = {};
+		val mine = rules.get(f.machine).expect("the rules of a machine");
+		val turn = (call: OpsrunCall, features: bool, bend: string, how: int, met: *Map<string, bool>) => {
+			val t = &OpsrunTurn(f: &f, rules: mine, params: c.params, call: &call, features: features, env: {}, met: met, bend: bend, how: how);
+			return t.run().map(r => opsrunSame(&call, results, r.0, r.1));
+		};
+		// Which switch gives a way that can be worked out.
+		var ways: List<bool> = [];
+		for features in if f.text.contains("Has") { [true, false] } else { [true] } {
+			var fine = true;
+			for call in calls {
+				match turn(call, features, "", 0, &met) {
+					Ok(true) => {
+						done.compared++;
+					},
+					Ok(false) => {
+						if len(done.wrong) < 1 {
+							done.wrong.push(`${f.where_}: the formulas do not give what the program did: ${call.line.cut(" @").unwrap((call.line, "")).0}, in ${c.body}` + "\n" + f.text);
+						}
+						fine = false;
+					},
+					Err(e) => {
+						val why = `${c.name}, ${f.where_}: ${e}`;
+						if !done.left.contains(why) {
+							done.left.push(why);
+						}
+						fine = false;
+					},
+				}
+				if !fine {
+					break;
+				}
+			}
+			if fine {
+				ways.push(features);
+			}
+		}
+		for op in met.keys().collect() {
+			val key = (if val Some(k) = op.cutPrefix("block ") {
+				`ops-${if k == "If" { "generic" } else { f.machine.toLower() }}-blocks ${k}`
+			} else {
+				`ops-${if mine.general.get(op).isSome() { "generic" } else { f.machine.toLower() }} ${op}`
+			});
+			if shown.read(m => m.get(key).isSome()) {
+				continue;
+			}
+			var none: Map<string, bool> = {};
+			if ways.any(w => [0, 1, 2].any(how => calls.any(call => !turn(call, w, op, how, &none).unwrap(false)))) {
+				done.ran.push(key);
+				shown.change(m => {
+					(*m)[key] = true;
+				});
+			}
+		}
+	}
+	return done;
+}
+
+// opsrunHidden are packages whose functions the compiler turns into
+// operations, and which programs cannot import: the program has them under
+// these names.
+const opsrunHidden = [
+	("sys/atomic", "gloss/sys/atomic"),
+	("low/math", "math"),
+	("low/sized", "math/bits"),
+	("low/tiny", "internal/runtime/atomic"),
+	("low/words", "internal/runtime/math"),
+];
+
+// opsrunCompile compiles the program, with the packages it needs from the
+// build cache.
+fn opsrunCompile(lab: *Lab, dir: string, machine: string, to: string, flags: List<string>, env: List<(string, string)>) Result<string, string> {
+	val cfg = "importcfg." + machine.replace("/", ".") + text.join(env.map(kv => "." + kv.1), "");
+	if !fs.isFile(fs.join(dir, cfg)) {
+		val packages = ["gloss/std/fmt", "gloss/std/math", "gloss/std/math/bits", "gloss/std/text", ...opsrunHidden.map(p => p.1).collect()];
+		val out = lab.command(lab.root, machine, "gloss", "list", "-trimpath", "-deps", "-export", "-f", "{{if .Export}}packagefile {{.ImportPath}}={{.Export}}{{end}}", ...packages).run().mapErr(e => `the packages of the functions, for ${machine}: ${failure(e)}`)?;
+		var lines = text.join(out.stdout.lines().filter(l => l != ""), "\n") + "\n";
+		if len(env) > 0 {
+			// gloss builds packages for the level v1 only, and the compiler
+			// wants all of one level. It needs no more of them than what
+			// they declare: copies that say v3 do.
+			var copies: List<string> = [];
+			for i, l in enumerate(lines.lines()) {
+				val name, file = l.cut("=").okOr(l)?;
+				val to = fs.join(dir, fmt.sprintf("package%d.a", i));
+				fs.write(to, (fs.readText(file).mapErr(e => e.error())?).replace("GOAMD64=v1", "GOAMD64=" + env[0].1)).mapErr(e => e.error())?;
+				copies.push(name + "=" + to);
+			}
+			lines = text.join(copies, "\n") + "\n";
+		}
+		fs.write(fs.join(dir, "link" + cfg), lines).mapErr(e => e.error())?;
+		fs.write(fs.join(dir, cfg), lines + text.join(opsrunHidden.map(p => `importmap @/${p.0}=${p.1}` + "\n"), "")).mapErr(e => e.error())?;
+	}
+	var c = lab.compiler(dir, machine, "main", dir + "=>", cfg, to, flags.concat(["opscases.gl"]));
+	for kv in env {
+		c = c.env(kv.0, kv.1);
+	}
+	return c.mergeOutput().run().map(o => o.stdout).mapErr(e => `compiling the functions for ${machine}: ${failure(e)}`);
+}
+
+// opsrunPlace makes a directory with the program in it.
+fn opsrunPlace(lab: *Lab, name: string, cases: List<OpscasesFn>) Result<string, string> {
+	val dir = fs.join(lab.dir, "opsrun-" + name);
+	fs.mkdir(dir).mapErr(e => e.error())?;
+	fs.write(fs.join(dir, "opscases.gl"), opscasesProgram(cases)).mapErr(e => e.error())?;
+	return Ok(dir);
+}
+
+// opsrunOutput is what the program prints on this machine.
+fn opsrunOutput(lab: *Lab, cases: List<OpscasesFn>) Result<string, string> {
+	val dir = opsrunPlace(lab, "host", cases)?;
+	_ = opsrunCompile(lab, dir, lab.host, "host.a", [], [])?;
+	val pie = if lab.host.startsWith("darwin") { ["-buildmode=pie"] } else { [] };
+	lab.command(dir, lab.host, fs.join(lab.tools, "glosslink"), ...pie, "-importcfg", "linkimportcfg." + lab.host.replace("/", "."), "-o", "opscases", "host.a").mergeOutput().run().mapErr(e => `linking the functions: ${failure(e)}`)?;
+	return process.command(fs.join(dir, "opscases")).dir(dir).unsetEnv(...settings).mergeOutput().run().map(o => o.stdout).mapErr(e => `running the functions: ${failure(e)}`);
+}
+
+// opsrunAll compiles and runs the functions and works them out.
+fn opsrunAll(s: *Site) Result<OpsrunDone, string> {
+	val cases = opscasesAll();
+	val general = opsrunRules(s, "ops-generic", "What it computes")?;
+	var rules: Map<string, *OpsrunRules> = {};
+	for m in ["ARM64", "AMD64"] {
+		val blocks = opsrunRules(s, `ops-${m.toLower()}-blocks`, "Goes to its first successor")?;
+		for k, f in opsrunRules(s, "ops-generic-blocks", "Goes to its first successor")? {
+			blocks[k] = f;
+		}
+		rules[m] = &OpsrunRules(general: general, machine: opsrunRules(s, "ops-" + m.toLower(), "What it computes")?, blocks: blocks);
+	}
+	var funcs: Map<string, List<OpsrunFunc>> = {};
+	// The program is run here, and beside it compiled for each machine, in a
+	// directory of its own: the compiler writes the functions into the one
+	// it runs in.
+	val ran_ = sync.spawn(() => opsrunOutput(s.lab, cases));
+	val dumped = sync.mapAll(opsrunMachines, m => {
+		val place = opsrunPlace(s.lab, m.1 + m.3, cases)?;
+		val phases = "~^(" + text.join(opsrunPasses, "|").replace(" ", "_") + ")$";
+		val flags = "-d=" + text.join(cases.map(c => `ssa/${phases}/dump=${c.name}`), ",");
+		val env: List<(string, string)> = if m.2 == "" { [] } else { [(m.2, m.3)] };
+		_ = opsrunCompile(s.lab, place, m.0, "opscases.a", [flags], env)?;
+		var out: List<(string, OpsrunFunc)> = [];
+		for e in (fs.list(place).collect().mapErr(e => e.error())?).filter(e => e.name.endsWith(".dump")) {
+			val src = fs.readText(e.path).mapErr(e => e.error())?;
+			val name, rest = e.name.trimSuffix(".dump").cutLast("__").okOr(e.name)?;
+			val fn_, nth = name.cutLast("_").okOr(e.name)?;
+			out.push((nth, opsrunRead(src, fn_, m.1, `${fn_} after "${rest.replace("_", " ")}" on ${m.0}${if m.3 == "" { "" } else { " " + m.3 }}`)?));
+		}
+		return Ok<List<(string, OpsrunFunc)>, string>(out.sortedBy((a, b) => text.compare(a.0, b.0)));
+	})?;
+	for list in dumped {
+		for t in list {
+			funcs[t.1.name] = funcs.get(t.1.name).unwrap([]).concat([t.1]);
+		}
+	}
+	val calls = opsrunCalls(ran_.wait()?)?;
+	val shown = sync.guard<Map<string, bool>>({});
+	val all = sync.mapAll(cases, c => {
+		val fs_ = funcs.get(c.name).unwrap([]);
+		if len(fs_) < len(opsrunMachines) * 4 {
+			return Err<OpsrunDone, string>(`the compiler wrote ${c.name} down ${len(fs_)} times`);
+		}
+		return Ok<OpsrunDone, string>(opsrunOne(c, fs_, calls.get(c.name).unwrap([]), rules, shown));
+	})?;
+	var out = OpsrunDone(wrong: [], left: [], ran: [], compared: 0);
+	var ran: Map<string, bool> = {};
+	for d in all {
+		out.wrong.push(...d.wrong);
+		out.left.push(...d.left);
+		out.compared += d.compared;
+		for r in d.ran {
+			ran[r] = true;
+		}
+	}
+	out.ran = ran.keys().collect().sortedBy(text.compare);
+	return Ok(out);
+}
+
+// opsrunCheck compares the column "Checked" of the tables with what was
+// run.
+fn opsrunCheck(s: *Site) Result<List<string>, string> {
+	val done = opsrunAll(s)?;
+	var wrong = done.wrong;
+	for table in ["ops-generic", "ops-arm64", "ops-amd64", "ops-generic-blocks", "ops-arm64-blocks", "ops-amd64-blocks"] {
+		val t = (s.tableOf(table).okOr(`there is no table ${table}`)?).rows;
+		val at = t.columns.findIndex(c => c.title == "Checked").okOr(table)?;
+		for r in t.rows {
+			val said = r.cells[at] == "run";
+			val was = done.ran.contains(`${table} ${r.key}`);
+			if said && !was {
+				wrong.push(`data/${table}.txt: ${r.key} says run, and no function of gen/opscases.gl shows its formula to be right`);
+			} else if was && !said {
+				wrong.push(`data/${table}.txt: ${r.key} was run: say so`);
+			}
+		}
+	}
+	return Ok(wrong);
+}

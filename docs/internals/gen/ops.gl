@@ -1,0 +1,733 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Reference pages R.12, R.13 and R.14: the operations of the SSA form,
+// their kinds of blocks and their registers, from the compiler's table
+// ssa/opGen.gl. The type of a result is in rules/ops, and what each
+// operation computes in data/ops-*.txt, by hand; opsrun.gl holds those
+// to the compiler.
+
+import std.fmt;
+import std.math.bits;
+import std.sync;
+import std.text;
+
+fn init() {
+	areas.push(Area(
+		name: "ops",
+		tables: {
+			"ops-generic": s => opsTable(s, "", false),
+			"ops-generic-vectors": s => opsTable(s, "", true),
+			"ops-arm64": s => opsTable(s, "ARM64", false),
+			"ops-arm64-vectors": s => opsTable(s, "ARM64", true),
+			"ops-amd64": s => opsTable(s, "AMD64", false),
+			"ops-amd64-vectors": s => opsTable(s, "AMD64", true),
+			"ops-generic-blocks": s => opsBlocks(s, ""),
+			"ops-arm64-blocks": s => opsBlocks(s, "ARM64"),
+			"ops-amd64-blocks": s => opsBlocks(s, "AMD64"),
+			"ops-arm64-registers": s => opsRegisters(s, "ARM64"),
+			"ops-amd64-registers": s => opsRegisters(s, "AMD64"),
+			"ops-arm64-sets": s => opsSets(s, "ARM64"),
+			"ops-amd64-sets": s => opsSets(s, "AMD64"),
+			"ops-flags": opsFlagsTable,
+			"ops-aux": opsAuxTable,
+		},
+		style: `
+			/* The word "run" needs no room, and the registers of an operation stay on one line. */
+			table.rows tr[id^="ops-"] td.w:nth-child(3) { min-width: 0; }
+			table.rows tr[id^="ops-a"] td:nth-child(6) code { white-space: nowrap; }
+			table.rows tr[id^="ops-a"] td:nth-child(9) { min-width: 22rem; }
+			table.rows tr[id^="ops-generic"] td:nth-child(7) { min-width: 14rem; }
+			table.rows tr[id*="-registers."] td.w:nth-child(3) { min-width: 14rem; }
+			`,
+		whole: [Whole(name: "the tables of operations give the compiler's table again", slow: false, run: opsAgain)],
+	));
+}
+
+const opsFile = "compiler/lib/backend/ssa/opGen.gl";
+const opsAbout = "compiler/lib/backend/ssa/op.gl";
+
+// An OpsEntry is an operation's entry in the compiler's table, with its
+// result's type from rules/ops.
+struct OpsEntry {
+	number: int, // of the operation's constant
+	machine: string, // "", "AMD64" or "ARM64"
+	name: string,
+	args: int, // -1 for any number
+	aux: string, // "" for nothing
+	asm: string, // the instruction, "" for none: "addsd"
+	flags: List<string>, // its fields of the type bool that are true, and scale and symEffect with their values; sorted
+	inputs: List<(int, u64)>, // an argument and the registers it may be in, in the table's order
+	outputs: List<(int, u64)>,
+	clobbers: u64,
+	typ: string, // of the result, as rules/ops has it
+	vector: bool, // whether it is in one of rules/ops/simd*.ops
+}
+
+const opsKept = sync.guard<Map<string, List<OpsEntry>>>({});
+
+// opsEntries reads the compiler's table and rules/ops, once.
+fn opsEntries(root: string) Result<List<OpsEntry>, string> {
+	return opsKept.with(m => {
+		if val Some(l) = m.get(root) {
+			return Ok(l);
+		}
+		val l = opsRead(root)?;
+		(*m)[root] = l;
+		return Ok(l);
+	});
+}
+
+// opsConsts reads a block of constants: each one's name, less the
+// prefix, in order. Their values are 0, 1, 2 and so on.
+fn opsConsts(src: string, prefix: string, typ: string) Result<List<string>, string> {
+	var out: List<string> = [];
+	val _, rest = src.cut(`${prefix}Invalid: ${typ} = 0;`).okOr(`${opsFile} has no ${prefix}Invalid`)?;
+	for l in rest.lines() {
+		if l == ")" {
+			return Ok(out);
+		}
+		if l.trim() == "" {
+			continue;
+		}
+		val want = `: ${typ} = ${len(out) + 1};`;
+		val name = l.trim().cutPrefix(prefix).andThen(n => n.cutSuffix(want)).okOr(`${opsFile}: ${l.trim()}: not the constant that follows`)?;
+		out.push(name);
+	}
+	return Err(`${opsFile}: the constants of ${typ} do not end`);
+}
+
+fn opsRead(root: string) Result<List<OpsEntry>, string> {
+	val src = sourceOf(root, opsFile)?;
+	val names = opsConsts(src, "op", "Op")?;
+	val typed = opsTyped(root)?;
+	val _, rest = src.cut("\nvar opcodeTable = Array<OpInfo, ").okOr(`${opsFile} has no opcodeTable`)?;
+	val said, body = rest.cut(">([\n\t{name: \"OpInvalid\"},\n").okOr(`${opsFile}: the table does not start with OpInvalid`)?;
+	var out: List<OpsEntry> = [];
+	var lines: List<string> = [];
+	for l in body.lines() {
+		if l == "]);" {
+			break;
+		} else if l == "\t{" {
+			lines = [];
+		} else if l == "\t}," {
+			val n = len(out);
+			val full = names.get(n).okOr(`${opsFile}: more entries than constants`)?;
+			val e = opsEntry(lines, n + 1, full)?;
+			val t = typed.get(e.machine + " " + e.name).okOr(`rules/ops has no ${full}`)?;
+			if t.args != e.args || t.aux != e.aux || t.commutative != e.flags.contains("commutative") {
+				return Err(`rules/ops and ${opsFile} differ on ${full}`);
+			}
+			out.push(OpsEntry(...e, typ: t.typ, vector: t.vector));
+		} else if l != "" {
+			lines.push(l.trim());
+		}
+	}
+	if fmt.sprint(len(out) + 1) != said || len(out) != len(names) || len(out) != len(typed) {
+		return Err(`${opsFile} says there are ${said} operations with OpInvalid; ${len(out)} were read, there are ${len(names)} constants, and rules/ops has ${len(typed)}`);
+	}
+	return Ok(out);
+}
+
+// An OpsTyped is a line of rules/ops.
+struct OpsTyped {
+	args: int,
+	typ: string,
+	aux: string,
+	commutative: bool,
+	vector: bool,
+}
+
+fn opsTyped(root: string) Result<Map<string, OpsTyped>, string> {
+	var out: Map<string, OpsTyped> = {};
+	for m in ["", "ARM64", "AMD64"] {
+		for vector in [false, true] {
+			val file = `docs/internals/rules/ops/${if vector { "simd" } else { "" }}${if m == "" { "generic" } else { m }}.ops`;
+			for l in (sourceOf(root, file)?).lines() {
+				if l == "" || l.startsWith("//") || l.startsWith("block ") {
+					continue;
+				}
+				val w = l.words().collect();
+				val less = (s: string) => if s == "-" { "" } else { s };
+				if out.get(m + " " + w[0]).isSome() {
+					return Err(`${file}: ${w[0]} is there twice`);
+				}
+				out[m + " " + w[0]] = OpsTyped(args: int.parse(w[1].replace("*", "-1")).unwrap(-2), typ: less(w[2]), aux: less(w[3]), commutative: w.contains("commutative"), vector: vector);
+			}
+		}
+	}
+	return Ok(out);
+}
+
+// opsEntry reads the lines of one entry. A line that it does not know is
+// an error, so nothing that the table says can be missed.
+fn opsEntry(lines: List<string>, number: int, full: string) Result<OpsEntry, string> {
+	var e = OpsEntry(number: number, machine: "", name: "", args: 0, aux: "", asm: "", flags: [], inputs: [], outputs: [], clobbers: 0, typ: "", vector: false);
+	var generic = false;
+	var into = "";
+	for l in lines {
+		val code = l.cut("//").unwrap((l, "")).0.trim();
+		val key, value = code.trimSuffix(",").cut(":").map(p => (p.0.trim(), p.1.trim())).unwrap((code.trimSuffix(","), ""));
+		if val Some(pair) = code.cutPrefix("(") {
+			val i, mask = pair.trimSuffix("),").cut(", ").okOr("")?;
+			val one = (int.parse(i).mapErr(_ => l)?, opsMask(mask)?);
+			if into == "inputs" { e.inputs.push(one); } else { e.outputs.push(one); }
+			continue;
+		}
+		match key {
+			"name" => {
+				e.name = value.trimChars("\"");
+			},
+			"argLen" => {
+				e.args = int.parse(value).mapErr(_ => l)?;
+			},
+			"auxType" => {
+				e.aux = value.trimPrefix("aux");
+			},
+			"asm" => {
+				// (Some of the constants have capitals in them: vcvtudq2PD.)
+				e.asm = value.trimPrefix("x86.a").trimPrefix("arm64.a").toLower();
+			},
+			"scale" => e.flags.push("scale=" + value),
+			"symEffect" => e.flags.push("symEffect=" + opsEffect(value)?),
+			"generic" => {
+				generic = true;
+			},
+			"reg" => {},
+			"inputs" => {
+				into = key;
+			},
+			"outputs" => {
+				into = key;
+			},
+			"clobbers" => {
+				e.clobbers = opsMask(value)?;
+			},
+			"])" => {},
+			")" => {},
+			_ => {
+				if value != "true" {
+					return Err(`${opsFile}: ${full}: ${l}: not understood`);
+				}
+				e.flags.push(key);
+			},
+		}
+	}
+	e.machine = if generic { "" } else { full.trimSuffix(e.name) };
+	if e.machine + e.name != full || !["", "AMD64", "ARM64"].contains(e.machine) {
+		return Err(`${opsFile}: the entry for the constant op${full} is ${e.name}`);
+	}
+	e.flags = e.flags.sortedBy(text.compare);
+	return Ok(e);
+}
+
+fn opsEffect(value: string) Result<string, string> {
+	return match value {
+		"symRead" => Ok("read"),
+		"symWrite" => Ok("write"),
+		"symRdWr" => Ok("read+write"),
+		"symRead | symWrite" => Ok("read+write"),
+		"symAddr" => Ok("addr"),
+		"symNone" => Ok("none"),
+		_ => Err(`the effect ${value} is not known`),
+	};
+}
+
+// opsMask reads RegMask(v1: N, v2: 0). Both machines have 64 registers at
+// most, so the second word is 0.
+fn opsMask(s: string) Result<u64, string> {
+	val n = s.trimSuffix(",").cutPrefix("RegMask(v1: ").andThen(n => n.cutSuffix(", v2: 0)")).okOr(`${s}: not a mask of 64 registers`)?;
+	return u64.parse(n).mapErr(_ => `${s}: not a mask`);
+}
+
+// opsNames are the names of a machine's registers, by their numbers, and
+// the constants the assembler has for them.
+fn opsNames(root: string, machine: string) Result<List<(string, string)>, string> {
+	val src = sourceOf(root, opsFile)?;
+	val _, rest = src.cut(`var registers${machine} = Array<Register, `).okOr(`${opsFile} has no registers of ${machine}`)?;
+	val said, body = rest.cut(">([\n").okOr("no list of registers")?;
+	var out: List<(string, string)> = [];
+	for l in body.lines() {
+		if l == "]);" {
+			break;
+		}
+		val w = l.trim().trimPrefix("(").trimSuffix("),").split(", ").collect();
+		if len(w) != 3 || w[0] != fmt.sprint(len(out)) {
+			return Err(`${opsFile}: ${l}: not the register ${len(out)}`);
+		}
+		out.push((w[2].trimChars("\""), w[1]));
+	}
+	return if fmt.sprint(len(out)) == said { Ok(out) } else { Err(`${opsFile} says ${machine} has ${said} registers, and ${len(out)} were read`) };
+}
+
+// An OpsSet is a set of registers that many operations use, with a name.
+struct OpsSet {
+	name: string,
+	of: string, // other sets and registers, split by spaces; A-B is a range of the machine's list
+}
+
+fn opsSetsOf(machine: string) List<OpsSet> {
+	return if machine == "ARM64" {
+		[
+			OpsSet(name: "gp", of: "R0-R26 R30"),
+			OpsSet(name: "gpg", of: "gp g"),
+			OpsSet(name: "gpz", of: "gpg ZERO"),
+			OpsSet(name: "gpsp", of: "gp SP"),
+			OpsSet(name: "gpspg", of: "gpg SP"),
+			OpsSet(name: "addr", of: "gpspg SB"),
+			OpsSet(name: "low", of: "R0-R15"),
+			OpsSet(name: "fp", of: "F0-F31"),
+			OpsSet(name: "all", of: "gpg fp"),
+		]
+	} else {
+		[
+			OpsSet(name: "gp", of: "AX-BX BP-R13 R15"),
+			OpsSet(name: "gpsp", of: "gp SP"),
+			OpsSet(name: "gpspsb", of: "gpsp SB"),
+			OpsSet(name: "addr", of: "gpspsb g"),
+			OpsSet(name: "fp", of: "X0-X14"),
+			OpsSet(name: "fpz", of: "fp X15"),
+			OpsSet(name: "wide", of: "fp X16-X31"),
+			OpsSet(name: "widez", of: "wide X15"),
+			OpsSet(name: "mask", of: "K1-K7"),
+			OpsSet(name: "all", of: "gp g wide mask"),
+		]
+	};
+}
+
+// An OpsNamer turns masks into names and back.
+struct OpsNamer {
+	registers: List<string>,
+	sets: List<(string, u64)>,
+}
+
+fn opsNamer(root: string, machine: string) Result<OpsNamer, string> {
+	var n = OpsNamer(registers: (opsNames(root, machine)?).map(r => r.0).collect(), sets: []);
+	for s in opsSetsOf(machine) {
+		var mask: u64 = 0;
+		for w in s.of.split(" ") {
+			val one = match w.cut("-") {
+				Some((from, to)) => {
+					var m: u64 = 0;
+					for i in rangeOf(n.at(from)?, n.at(to)? + 1) {
+						m |= 1 << i;
+					}
+					m
+				},
+				None => n.mask(w)?,
+			};
+			mask |= one;
+		}
+		n.sets.push((s.name, mask));
+	}
+	return Ok(n);
+}
+
+impl OpsNamer {
+	fn at(self, register: string) Result<int, string> {
+		return self.registers.indexOf(register).okOr(`no register is named ${register}`);
+	}
+
+	// name is the shortest way to write a mask: a set, a set with some
+	// registers more or fewer, or registers.
+	fn name(self, mask: u64) string {
+		if mask == 0 {
+			return "none";
+		}
+		if val Some(s) = self.sets.find(s => s.1 == mask) {
+			return s.0;
+		}
+		val list = (m: u64) => rangeOf(0, len(self.registers)).filter(i => m >> i & 1 == 1).map(i => self.registers[i]).collect();
+		var best = text.join(list(mask), "+");
+		var least = bits.onesCount(mask);
+		for s in self.sets {
+			val more, fewer = mask &^ s.1, s.1 &^ mask;
+			val n = 1 + bits.onesCount(more) + bits.onesCount(fewer);
+			if n < least {
+				least = n;
+				best = s.0 + text.join(list(more).map(r => "+" + r), "") + text.join(list(fewer).map(r => "-" + r), "");
+			}
+		}
+		return best;
+	}
+
+	// mask is the reverse of name.
+	fn mask(self, name: string) Result<u64, string> {
+		if name == "none" {
+			return Ok(0);
+		}
+		var out: u64 = 0;
+		var sign = '+';
+		var rest = name;
+		for rest != "" {
+			val n = rest.indexAny("+-").unwrap(len(rest));
+			val word = rest[:n];
+			val one = match self.sets.find(s => s.0 == word) {
+				Some(s) => s.1,
+				None => 1 << self.at(word)?,
+			};
+			out = if sign == '+' { out | one } else { out &^ one };
+			if n == len(rest) {
+				break;
+			}
+			sign = rune(rest[n]);
+			rest = rest[n + 1:];
+		}
+		return Ok(out);
+	}
+
+	// shape writes an operation's registers: the arguments in their order,
+	// - for one that is in none, the results after ->, and what else is
+	// overwritten.
+	fn shape(self, e: OpsEntry) string {
+		val side = (l: List<(int, u64)>) => {
+			val n = l.reduce((n, i) => max(n, i.0 + 1), 0);
+			return rangeOf(0, n).map(i => l.find(p => p.0 == i).map(p => self.name(p.1)).unwrap("-")).collect();
+		};
+		var out = side(e.inputs);
+		if len(e.outputs) > 0 {
+			out.push("->", ...side(e.outputs));
+		}
+		if e.clobbers != 0 {
+			out.push("!" + self.name(e.clobbers));
+		}
+		return text.join(out, " ");
+	}
+
+	// registersOf is the reverse of shape: the inputs, the outputs and the
+	// clobbers. The compiler has the arguments, and the results too, in the
+	// order in which the register allocator picks for them, those with the
+	// fewest registers first.
+	fn registersOf(self, shape: string) Result<(List<(int, u64)>, List<(int, u64)>, u64), string> {
+		var inputs: List<(int, u64)> = [];
+		var outputs: List<(int, u64)> = [];
+		var clobbers: u64 = 0;
+		var after = false;
+		var i = 0;
+		for w in shape.words() {
+			if w == "->" {
+				after = true;
+				i = 0;
+			} else if val Some(m) = w.cutPrefix("!") {
+				clobbers = self.mask(m)?;
+			} else {
+				if w != "-" {
+					if after { outputs.push((i, self.mask(w)?)); } else { inputs.push((i, self.mask(w)?)); }
+				}
+				i++;
+			}
+		}
+		val byCount = (a: (int, u64), b: (int, u64)) => bits.onesCount(a.1) - bits.onesCount(b.1);
+		return Ok((inputs.sortedBy(byCount), outputs.sortedBy(byCount), clobbers));
+	}
+}
+
+// opsTable is the table of a machine's operations, or of its vector
+// operations, which have no written column.
+fn opsTable(s: *Site, machine: string, vector: bool) Result<Rows, string> {
+	val all = opsEntries(s.root)?;
+	val namer: ?OpsNamer = if machine == "" { None } else { Some(opsNamer(s.root, machine)?) };
+	val heads = opsGroups(machine);
+	var group = "";
+	var met = 0;
+	var rows: List<Row> = [];
+	for e in all {
+		if e.machine != machine || e.vector != vector {
+			continue;
+		}
+		if vector {
+			group = opsVectorGroup(e);
+		} else if met < len(heads) && heads[met].0 == e.name {
+			group = heads[met].1;
+			met++;
+		}
+		var cells = [e.name, if e.args < 0 { "any" } else { fmt.sprint(e.args) }, e.typ];
+		if val Some(n) = namer {
+			cells.push(n.shape(e), e.asm.toUpper());
+		}
+		cells.push(e.aux, text.join(e.flags, " "), fmt.sprint(e.number));
+		rows.push(Row(key: e.name, group: group, cells: cells));
+	}
+	if !vector && met < len(heads) {
+		return Err(`no operation of ${machine} is named ${heads[met].0}, where a group starts`);
+	}
+	if vector {
+		// (The groups are not in the order of the numbers.)
+		val order = rows.map(r => r.group).collect();
+		rows = rows.sortedBy((a, b) => order.indexOf(a.group).unwrap(0) - order.indexOf(b.group).unwrap(0));
+	}
+	var columns = [column("Operation", Code)];
+	if !vector {
+		columns.push(column("What it computes", Written), column("Checked", Written));
+	}
+	columns.push(column("Args", Number), column("Type", Code));
+	if namer.isSome() {
+		columns.push(column("Registers", Code), column("Instruction", Code));
+	}
+	columns.push(column("Aux", Code), column("Flags"), column("No.", Number));
+	return Ok(Rows(what: "operations", columns: columns, rows: rows));
+}
+
+// opsGroups are the headings of a machine's table: the first operation
+// under each.
+fn opsGroups(machine: string) List<(string, string)> {
+	return match machine {
+		"ARM64" => [
+			("ADCSflags", "Arithmetic"),
+			("FADDS", "Floating point"),
+			("AND", "Bits"),
+			("MVN", "One number"),
+			("FMADDS", "A product added to a number"),
+			("SLL", "Shifts"),
+			("CMP", "Comparisons"),
+			("MVNshiftLL", "With a shifted number"),
+			("BFI", "Fields of bits"),
+			("MOVDconst", "Constants and addresses"),
+			("MOVBload", "Loads"),
+			("MOVBstore", "Stores"),
+			("FMOVDgpfp", "Moves and conversions"),
+			("FRINTAD", "Rounding to whole numbers"),
+			("CSEL", "Choices"),
+			("CALLstatic", "Calls"),
+			("LoweredNilCheck", "Checks of memory"),
+			("Equal", "Conditions"),
+			("LoweredZero", "Blocks of memory"),
+			("LoweredGetClosurePtr", "Questions of the runtime"),
+			("FlagConstant", "Flags for the rules"),
+			("LDAR", "Atomic operations"),
+			("LoweredWB", "Write barrier, panics and the rest"),
+		],
+		"AMD64" => [
+			("ADDSS", "Floating point"),
+			("ADDQ", "Arithmetic"),
+			("NEGLflags", "Arithmetic with flags"),
+			("ANDQ", "Bits"),
+			("CMPQ", "Comparisons"),
+			("BTL", "Single bits"),
+			("TESTQ", "Tests"),
+			("SHLQ", "Shifts and turns"),
+			("ADDLload", "With a number in memory"),
+			("ADDQmodify", "On a number in memory"),
+			("NEGQ", "One number"),
+			("CMOVQEQ", "Choices"),
+			("BSWAPQ", "Bytes, bits and rounding"),
+			("SBBQcarrymask", "Conditions"),
+			("SETEQstore", "Conditions into memory"),
+			("SETEQF", "Conditions of floating-point numbers"),
+			("MOVBQSX", "Moves and conversions"),
+			("LEAQ", "Addresses"),
+			("MOVBload", "Loads and stores"),
+			("MOVBstoreconst", "Stores of constants"),
+			("LoweredZero", "Blocks of memory and calls"),
+			("InvertFlags", "The runtime, checks and panics"),
+			("FlagEQ", "Flags for the rules"),
+			("MOVBatomicload", "Atomic operations"),
+			("PrefetchT0", "The cache"),
+			("ANDNQ", "Bits, on newer processors"),
+			("MOVBEWstore", "Loads and stores of swapped bytes, on newer processors"),
+			("SARXQ", "Shifts, on newer processors"),
+			("PUNPCKLBW", "Groups of a map"),
+			("VMOVDQUload128", "Vectors and masks, unused"),
+		],
+		_ => [
+			("Last", "Arithmetic"),
+			("And8", "Bits"),
+			("Lsh8x8", "Shifts"),
+			("Eq8", "Comparisons"),
+			("CondSelect", "Choices and truth values"),
+			("Neg8", "One number"),
+			("Sqrt", "Floating point, smaller and larger"),
+			("Phi", "Values, constants and parameters"),
+			("Addr", "Addresses of variables"),
+			("Load", "Memory"),
+			("PanicBounds", "Panics and calls"),
+			("SignExt8to16", "Conversions"),
+			("IsNonNil", "Checks"),
+			("GetG", "Questions of the runtime"),
+			("PtrIndex", "Addresses, lists, strings, interfaces and structs"),
+			("StoreReg", "Notes between passes"),
+			("Int64Make", "Halves, carries and masks"),
+			("Cvt32Uto32F", "More conversions"),
+			("Select0", "Several results"),
+			("AtomicLoad8", "Atomic operations"),
+			("PubBarrier", "The processor, and the rest"),
+			("ZeroSIMD", "Vectors, unused"),
+		],
+	};
+}
+
+// opsVectorGroup puts the vector operations under headings: by the kind
+// of the elements, or by the size of a register on amd64, where the first
+// 128, 256 or 512 after the instruction's name is that of the operands.
+fn opsVectorGroup(e: OpsEntry) string {
+	if e.machine == "ARM64" {
+		return "";
+	}
+	if e.machine == "" {
+		val kinds = ["Float32", "Float64", "Int8", "Int16", "Int32", "Int64", "Uint8", "Uint16", "Uint32", "Uint64"];
+		return "Vectors of " + kinds.find(k => e.name.contains(k + "x") && (k[0] != 'I' || !e.name.contains("U" + k[1:].replace("nt", "int") + "x"))).unwrap("other elements");
+	}
+	val name = e.name.trimPrefix("SHA256");
+	val size = ["128", "256", "512"].map(n => (n, name.indexOf(n).unwrap(1000))).collect().minBy((a, b) => a.1 - b.1).unwrap(("", 0)).0;
+	return `${size} bits, ${if e.aux.startsWith("Sym") { "an operand in memory" } else { "registers" }}`;
+}
+
+// opsBlocks is the kinds of blocks of a machine.
+fn opsBlocks(s: *Site, machine: string) Result<Rows, string> {
+	val all = opsConsts(sourceOf(s.root, opsFile)?, "block", "BlockKind")?;
+	val file = `docs/internals/rules/ops/${if machine == "" { "generic" } else { machine }}.ops`;
+	var rows: List<Row> = [];
+	for l in (sourceOf(s.root, file)?).lines() {
+		val w = l.words().collect();
+		if len(w) < 3 || w[0] != "block" {
+			continue;
+		}
+		val n = all.indexOf(machine + w[1]).okOr(`${opsFile} has no kind of block ${machine}${w[1]}`)?;
+		rows.push(Row(key: w[1], cells: [w[1], fmt.sprint(n + 1), w[2], w.get(3).unwrap("")]));
+	}
+	val real = all.filter(k => if machine == "" { !k.startsWith("AMD64") && !k.startsWith("ARM64") } else { k.startsWith(machine) }).collect();
+	if len(real) != len(rows) {
+		return Err(`${opsFile} has ${len(real)} kinds of blocks, and ${file} ${len(rows)}`);
+	}
+	return Ok(Rows(what: "kinds of blocks", columns: [column("Block", Code), column("No.", Number), column("Controls", Number), column("Aux", Code), column("Goes to its first successor", Written), column("Checked", Written)], rows: rows));
+}
+
+// opsRegisters is a machine's registers as the register allocator numbers
+// them.
+fn opsRegisters(s: *Site, machine: string) Result<Rows, string> {
+	val src = sourceOf(s.root, opsFile)?;
+	val list = (what: string) => {
+		val _, rest = src.cut(`var param${what}Reg${machine} = List<i8>([`).okOr(`${opsFile} has no param${what}Reg${machine}`)?;
+		return Ok<List<string>, string>(rest.cut("])").unwrap(("", "")).0.split(", ").collect());
+	};
+	val ints, floats = list("Int")?, list("Float")?;
+	val namer = opsNamer(s.root, machine)?;
+	var rows: List<Row> = [];
+	for i, r in opsNames(s.root, machine)? {
+		val nth = match (ints.indexOf(fmt.sprint(i)), floats.indexOf(fmt.sprint(i))) {
+			(Some(n), _) => `integer ${n}`,
+			(_, Some(n)) => `float ${n}`,
+			_ => "",
+		};
+		val sets = namer.sets.filter(t => t.1 >> i & 1 == 1).map(t => t.0).collect();
+		rows.push(Row(key: r.0, cells: [fmt.sprint(i), r.0, nth, text.join(sets, " ")]));
+	}
+	return Ok(Rows(what: "registers", columns: [column("No.", Number), column("Register", Code), column("Argument or result"), column("In the sets", Code), column("Kept for", Written)], rows: rows));
+}
+
+// opsSets is the named sets of registers of a machine, with the masks of
+// the compiler that are the same.
+fn opsSets(s: *Site, machine: string) Result<Rows, string> {
+	val src = sourceOf(s.root, opsFile)?;
+	val namer = opsNamer(s.root, machine)?;
+	val all = opsEntries(s.root)?;
+	for what, want in {"gp": "gp", "fp": "fp"} {
+		val _, rest = src.cut(`var ${what}RegMask${machine} = `).okOr(`no ${what}RegMask${machine}`)?;
+		if opsMask(rest.cut(";").unwrap(("", "")).0)? != namer.mask(want)? {
+			return Err(`the set ${want} of ${machine} is not the compiler's ${what}RegMask`);
+		}
+	}
+	var rows: List<Row> = [];
+	for i, t in namer.sets {
+		val uses = all.count(e => e.machine == machine && (e.clobbers == t.1 || e.inputs.any(p => p.1 == t.1) || e.outputs.any(p => p.1 == t.1)));
+		val list = rangeOf(0, len(namer.registers)).filter(r => t.1 >> r & 1 == 1).map(r => namer.registers[r]).collect();
+		rows.push(Row(key: t.0, cells: [t.0, opsSetsOf(machine)[i].of, fmt.sprint(len(list)), text.join(list, " "), fmt.sprintf("%#x", t.1), fmt.sprint(uses)]));
+	}
+	return Ok(Rows(what: "sets of registers", columns: [column("Set", Code), column("Made of", Code), column("Size", Number), column("Registers", Code), column("Mask", Code), column("Operations", Number)], rows: rows));
+}
+
+// opsFlagsTable is the fields of an entry that are not in columns of
+// their own.
+fn opsFlagsTable(s: *Site) Result<Rows, string> {
+	val src = sourceOf(s.root, opsAbout)?;
+	val all = opsEntries(s.root)?;
+	val columns = ["name", "reg", "auxType", "argLen", "asm", "generic", "inputs", "clobbers", "outputs"];
+	var rows: List<Row> = [];
+	for struct_ in ["OpInfo", "RegInfo"] {
+		val _, rest = src.cut(`struct ${struct_} {` + "\n").okOr(`${opsAbout} has no ${struct_}`)?;
+		for l in rest.cut("\n}").unwrap(("", "")).0.lines().filter(l => !l.trim().startsWith("//")) {
+			val name, _ = l.trim().cut(":").okOr(`${opsAbout}: ${l}`)?;
+			if columns.contains(name) {
+				continue;
+			}
+			val n = (m: string) => fmt.sprint(all.count(e => e.machine == m && !e.vector && e.flags.any(f => f == name || f.startsWith(name + "="))));
+			rows.push(Row(key: name, cells: [name, n(""), n("ARM64"), n("AMD64")]));
+		}
+	}
+	for e in all {
+		for f in e.flags {
+			val name = f.cut("=").unwrap((f, "")).0;
+			if !rows.any(r => r.key == name) {
+				return Err(`${e.name} has the flag ${name}, which is no field of ${opsAbout}`);
+			}
+		}
+	}
+	return Ok(Rows(what: "flags", columns: [column("Flag", Code), column("Meaning", Written), column("Read by", Written), column("General", Number), column("arm64", Number), column("amd64", Number)], rows: rows));
+}
+
+// opsAuxTable is the kinds of what an operation keeps beside its
+// arguments.
+fn opsAuxTable(s: *Site) Result<Rows, string> {
+	val _, rest = (sourceOf(s.root, opsAbout)?).cut("\tauxNone: AuxType = 0;\n").okOr(`${opsAbout} has no auxNone`)?;
+	val all = opsEntries(s.root)?;
+	var rows: List<Row> = [];
+	for l in rest.cut("\n)").unwrap(("", "")).0.lines() {
+		val name, _ = l.trim().trimPrefix("aux").cut(": AuxType = ").unwrap(("", ""));
+		if name == "" || name.startsWith("S390X") {
+			continue;
+		}
+		if all.any(e => e.aux.startsWith("S390X")) {
+			return Err("an operation has an auxiliary value of S390X");
+		}
+		rows.push(Row(key: name, cells: [name, fmt.sprint(all.count(e => e.aux == name))]));
+	}
+	return Ok(Rows(what: "kinds of auxiliary values", columns: [column("Aux", Code), column("Operations", Number), column("auxInt holds", Written), column("aux holds", Written), column("In a dump", Written)], rows: rows));
+}
+
+// opsAgain makes the compiler's table again from the cells that the pages
+// show, and compares the two: nothing of an entry is left out of them, or
+// written so that it could be read in two ways.
+fn opsAgain(s: *Site) Result<List<string>, string> {
+	val all = opsEntries(s.root)?;
+	var wrong: List<string> = [];
+	var seen = 0;
+	for m in [("", "ops-generic"), ("ARM64", "ops-arm64"), ("AMD64", "ops-amd64")] {
+		val namer: ?OpsNamer = if m.0 == "" { None } else { Some(opsNamer(s.root, m.0)?) };
+		for table in [m.1, m.1 + "-vectors"] {
+			val t = (s.tableOf(table).okOr(`there is no table ${table}`)?).rows;
+			val at = (r: Row, title: string) => t.columns.findIndex(c => c.title == title).map(i => r.cells[i]).unwrap("");
+			for r in t.rows {
+				seen++;
+				val e = all[int.parse(at(r, "No.")).unwrap(1) - 1];
+				val inputs, outputs, clobbers = match namer {
+					Some(n) => n.registersOf(at(r, "Registers"))?,
+					None => ([], [], 0),
+				};
+				val again = OpsEntry(
+					number: int.parse(at(r, "No.")).unwrap(0),
+					machine: m.0,
+					name: at(r, "Operation"),
+					args: int.parse(at(r, "Args").replace("any", "-1")).unwrap(-2),
+					aux: at(r, "Aux"),
+					asm: at(r, "Instruction").toLower(),
+					flags: at(r, "Flags").words().collect(),
+					inputs: inputs,
+					outputs: outputs,
+					clobbers: clobbers,
+					typ: at(r, "Type"),
+					vector: table.endsWith("-vectors"),
+				);
+				if !matches(e, again) {
+					wrong.push(`the table ${table}: the row ${r.key} does not give the compiler's entry: ${again}, not ${e}`);
+				}
+			}
+		}
+	}
+	if seen != len(all) {
+		wrong.push(`the tables of operations have ${seen} rows for ${len(all)} operations`);
+	}
+	return Ok(wrong);
+}
