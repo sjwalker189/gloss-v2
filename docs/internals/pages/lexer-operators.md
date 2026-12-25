@@ -79,7 +79,7 @@ for n in 3, 2, 1:
 
 The braces are missing because they do more than push a token, and are described with [templates](lexer-templates.md#the-two-braces). Three of the rows apply only when an earlier rule has not taken the byte:
 
-- `.` before a digit may start [a number](lexer-numbers.md#a-number-that-starts-with-a-dot).
+- `.` before a digit may start [a number](lexer-numbers.md#dots-and-numbers).
 - `/` before `/` or `*` starts [a comment](lexer-comments.md).
 - `<` before a letter or `>` may open [an element](lexer-elements.md).
 

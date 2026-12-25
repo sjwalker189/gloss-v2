@@ -1,7 +1,7 @@
 title: What the parser is left with
 tab: Lexer and parser
 need: Required.
-search: The decisions the Gloss lexer leaves to later stages. These are splitting closing angle brackets, telling type arguments from comparisons, using keywords as names, contextual words, and checking escapes and number values.
+search: The decisions the Gloss lexer leaves to later stages. These are splitting closing angle brackets, telling type arguments from comparisons, using keywords as names, contextual words, and the values of literals.
 
 ```lex tape point=>> | Two lists of type arguments end here. The lexer sees one shift operator.
 Map<K, List<V>> 
@@ -56,7 +56,7 @@ The function is `isNameLike` in `compiler/lib/syntax/token.gl`. The tokens keep 
 
 Not in the list are `pub`, `fn`, `mut`, `struct` and `interface`, which start a modifier or a type, and `true`, `false` and `nil`. In a few places the parser takes `mut`, `pub` and some of the others as names too, and then changes the token's kind to `Ident`.
 
-This is more than the language allows. A reserved word cannot name a variable, a parameter, a constant or a type. The parser reads `val type = 1` and `fn f(mut: int)` all the same, and the checker refuses them, since it can say which word is reserved and what for. A rebuild may refuse them in either stage.
+This is more than the language allows. A reserved word cannot name a variable, a parameter, a constant or a type. Words that are not in the list may name a function, if a `(` or a type parameter follows: `pub fn struct()`. The parser reads `val type = 1` and `fn f(mut: int)` all the same, and the checker refuses them, since it can say which word is reserved and what for. A rebuild may refuse them in either stage.
 
 ## Contextual words
 
@@ -81,29 +81,30 @@ This is more than the language allows. A reserved word cannot name a variable, a
 
 `nthIndex(n)` is the place in the list of the *n*th token from here that is not trivia, and `nth(n)` its kind. `nthIsWord(n, w)` asks whether it is an `Ident` with the text `w`, and `text(i)` is the text of the token at the place `i`. `hasNewline` looks for a line break in a text. `newlineBeforeNth(n)` asks whether a line break stands before the *n*th token, and in a file of `;`s the answer is always no, since line breaks mean nothing there. The row about literals is a function of its own, `valueAfterVal`, which is asked only in the head of a statement.
 
-## What the checker should do with literals
+## The values of literals
 
-The lexer finds where a literal ends. Whether it means anything is found much later, when its value is computed. A complete checker makes sure
+The lexer finds where a literal ends, and whether it is one: the digits fit the base, each escape exists, a character is one code point. The parser has nothing to add. What is left is the value, and the checker computes it where it needs one.
 
-- of a number, that the digits fit the base, that a hexadecimal fraction has its exponent, and that the value fits its type;
-- of a string, that each escape exists;
-- of a character, that it is one code point or one escape.
+- Of a string or a character, by [the functions beside the lexer](lexer-strings.md#the-value-of-a-string). They return nothing for a token that has an error.
+- Of a number, from its digits, with the underscores taken out. That the value fits its type is a question only the checker can answer: `300` is a good number and no `u8`.
 
-Today's checker misses a part of this: [some malformed numbers](lexer-numbers.md#numbers-with-a-prefix) and [characters with several letters](lexer-strings.md#what-is-left-to-the-checker).
+A token with an error has its message already. The checker gives it no value, and does not report it a second time.
 
-The underscores are taken out of a number, and the `\${` of a template becomes `${`, at the same time. That each insertion of a template has one expression is a matter of grammar, and the parser reports it.
+That each insertion of a template has one expression is a matter of grammar, and the parser reports it.
 
 ## What comes between
 
 One step stands between the file and the lexer whose list the parser reads. A file that declares functions of a C library, with `foreign` or `export`, is first rewritten to plain Gloss. The rewrite uses the lexer itself to find the declarations, replaces them by blanks and by calls of a helper package, and hands on the changed text, which is then lexed again. It is skipped if neither word is in the file. A page on it is planned.
 
-The build command does not use this lexer. Before anything is compiled it reads each file with a small scanner of its own, and learns
+Before anything is compiled, the build command reads each file too. It needs to know
 
 - the `#build` line and the package's name, if there are any, and the imports, all from the beginning of the file;
-- the files that `#embed("...")` names, from a search of the whole text that passes over comments and strings;
-- whether the file has a `main` function, which makes a program of a package: it searches for `fn main(` at the start of a line.
+- the files that `#embed("...")` names, from anywhere in it;
+- whether the file has a `main` function, which makes a program of a package without a package clause.
 
-A second reader can disagree with the first, and this one does in a few cases. An indented `#build` is one, white space other than spaces, tabs and line ends is another, and an `#embed` inside an insertion of a template is a third: the scanner takes the whole template for a string, so a change of the embedded file does not cause a new build. A rebuild that uses one lexer for both has none of these.
+For the last two it runs the lexer over the file. The [embedded files](lexer-comments.md#embedded-files) are strings among the tokens, and `main` is a name between an `fn` and a `(` outside all braces. Both are skipped if a search of the text does not find `#embed(` or `main`.
+
+The beginning of the file is read by a small scanner of its own, which stops at the first declaration. It would be a waste to cut a whole file into tokens for a few lines at its top. A second reader can disagree with the first, so it shares what it can with the lexer: the byte order mark, `isWhitespace`, and [`form`](lexer-comments.md#lines-that-start-with-a-hash) for the lines that start with a `#`. Tests give both the same files. A rebuild can use the lexer here as well.
 
 ## Why the lexer does not do more
 

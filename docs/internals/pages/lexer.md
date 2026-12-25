@@ -11,9 +11,9 @@ A piece is a **token**: a run of bytes that the grammar treats as one thing, wit
 
 ## The input
 
-The input is the whole file in memory, as one string of bytes. The lexer does not decode UTF-8. All the punctuation, digits and keywords of Gloss are ASCII, and in UTF-8 every byte of a character outside ASCII is `0x80` or more, so such a character can never be mistaken for one of them. A byte from `0x80` up is treated as part of a name, and passed through inside strings and comments.
+The input is the whole file in memory, as one string of bytes, which should be UTF-8. All the punctuation and keywords of Gloss are ASCII, and in UTF-8 every byte of a character outside ASCII is `0x80` or more, so such a character can never be mistaken for one of them. The lexer therefore works on bytes, and decodes a character only where it meets a byte from `0x80` up in code or in a tag, to see [whether it is a letter](lexer-names.md#characters-outside-ascii). Inside strings, comments and the text of elements such bytes are passed over as they are, valid or not.
 
-Nothing is skipped before the first token. In particular a byte order mark, the bytes `ef bb bf` that some editors put at the start of a file, is not removed: it becomes the beginning of a name, and the parser then complains about the first line.
+Some editors put a byte order mark, the bytes `ef bb bf`, at the start of a file. It says only that the file is UTF-8. If the file starts with these three bytes they become a `Whitespace` token of their own, before anything else is read. Nothing else is skipped, and the mark is an error in any other place in code.
 
 ## The token
 
@@ -49,7 +49,9 @@ For every input, valid or not:
 1. The first token starts at 0, and each token starts where the one before it ended. Nothing is left out and nothing overlaps, so the texts of the tokens, put end to end, are the file.
 2. The last token has the kind `EOF`, the end of the file. It starts at the length of the source and has no bytes. There is exactly one.
 3. Every other token has at least one byte, with one exception: an `Error` token that marks where something is missing has none.
-4. The lexer always finishes, and gives a list. It has no way to fail. What it cannot read becomes a token of the kind `Error`.
+4. The lexer always finishes, and gives a list. What it cannot read becomes a token of the kind `Error`.
+
+Beside the tokens the lexer gives a second list, usually empty: what is wrong with the text of a token, each with the place and a message. A malformed number has its place in both lists. It is an `Int` or a `Float` among the tokens, so that the parser goes on as if it were a good one, and a message among the errors. The page on [errors](lexer-errors.md) describes the list; the messages are on the pages of the tokens they belong to.
 
 The first rule makes a strong and cheap test, and it is the first test to write. The site's check applies all four to every source file of the tree and to a large number of generated inputs.
 
@@ -65,7 +67,7 @@ fn sq(r: f64) f64 { r * r }
 
 ## What the section covers
 
-The pages that follow take the lexer apart, one idea on each. Read in order they are complete: a lexer written from them gives the same tokens as the real one for every input.
+The pages that follow take the lexer apart, one idea on each. Read in order they are complete: a lexer written from them gives the same tokens and the same errors as the real one for every input.
 
 - [Every token kind](lexer-kinds.md) is the full list, for reference.
 - [The main loop](lexer-loop.md) is the state and the choice made at each token.

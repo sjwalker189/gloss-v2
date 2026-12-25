@@ -5,8 +5,8 @@
 package main;
 
 // A second lexer, made from what the pages say: its first-byte table,
-// classes of bytes, operators, keywords, operand kinds and number states
-// are the tables and figures of the pages, read by the generator. What it
+// classes of bytes, operators, keywords, operand kinds, number states and
+// messages are the tables and figures of the pages, read by the generator. What it
 // gives is compared with the compiler's lexer over the tree's sources and
 // over generated input (verify.gl), so a page that is wrong, or that the
 // compiler has left behind, fails the check. It also says what the
@@ -15,12 +15,21 @@ package main;
 
 import std.cmd.glossc.syntax;
 import std.fmt;
+import std.unicode;
+import std.unicode.utf8;
 
 // A Tok is a token: its kind's name, and its bytes src[start:end].
 struct Tok {
 	kind: string,
 	start: int,
 	end: int,
+}
+
+// A Fault is an error of the lexer: where, and what it says.
+struct Fault {
+	start: int,
+	message: string,
+	what: string = "", // the row of the pages' messages it is from
 }
 
 // An Open is an element whose closing tag has not been reached.
@@ -48,9 +57,12 @@ struct Tables {
 	classes: Map<string, List<bool>>, // the classes of bytes: "letter", "digit"
 	operators: Map<string, string>,
 	keywords: Map<string, string>,
+	wordKinds: Map<string, bool>, // the kinds of the reserved words
 	operand: Map<string, bool>, // the kinds that can end an operand
 	numbers: Machine,
-	prefixed: Machine, // numbers that start with 0x, 0o or 0b, from their second byte
+	hex: Machine, // numbers that start with 0x, from their second byte
+	radix: Machine, // and those that start with 0o or 0b
+	messages: Map<string, string>, // by what is wrong; words in capitals are filled in
 }
 
 impl Tables {
@@ -66,21 +78,23 @@ struct Model {
 	src: string,
 	pos: int,
 	prev: string,
+	before: string, // the kind before prev
 	depth: int,
 	elements: List<Open>,
 	templates: List<int>,
 	toks: List<Tok>,
+	faults: List<Fault>,
 	steps: List<Step>,
 	event: string,
 	keepSteps: bool,
 }
 
 // modelTokens returns the tokens of src by the pages' rules, with the
-// pass for opaque made.
-fn modelTokens(t: *Tables, src: string) List<Tok> {
+// pass for opaque made, and the errors.
+fn modelTokens(t: *Tables, src: string) (List<Tok>, List<Fault>) {
 	var m = newModel(t, src, false);
 	m.run();
-	return m.toks;
+	return m.toks, m.faults;
 }
 
 // modelSteps returns the turns of the main loop over src.
@@ -91,11 +105,14 @@ fn modelSteps(t: *Tables, src: string) List<Step> {
 }
 
 fn newModel(t: *Tables, src: string, keepSteps: bool) Model {
-	return Model(t: t, src: src, pos: 0, prev: "", depth: 0, elements: [], templates: [], toks: [], steps: [], event: "", keepSteps: keepSteps);
+	return Model(t: t, src: src, pos: 0, prev: "", before: "", depth: 0, elements: [], templates: [], toks: [], faults: [], steps: [], event: "", keepSteps: keepSteps);
 }
 
 impl Model {
 	fn run(&self) {
+		if self.src.startsWith("\uFEFF") {
+			self.take("Whitespace", 3);
+		}
 		for self.pos < len(self.src) {
 			val from = self.mode();
 			val began = self.pos;
@@ -139,9 +156,97 @@ impl Model {
 
 	fn push(&self, kind: string, start: int, end: int) {
 		if kind != "Whitespace" && kind != "Comment" {
+			self.before = self.prev;
 			self.prev = kind;
 		}
 		self.toks.push(Tok(kind: kind, start: start, end: end));
+	}
+
+	// fault records an error, one of the messages of the pages by what it
+	// is about, its words in capitals filled in.
+	fn fault(&self, what: string, start: int, fill: List<(string, string)>) {
+		var m = self.t.messages.get(what).unwrap("(no page has the message for " + what + ")");
+		for f in fill {
+			m = m.replace(f.0, f.1);
+		}
+		self.faults.push(Fault(start: start, message: m, what: what));
+	}
+
+	// afterOperand reports whether prev ends an operand, or is a word used
+	// as a name.
+	fn afterOperand(self) bool {
+		if self.t.operand[self.prev] {
+			return true;
+		}
+		return ["Period", "QDot", "Fn"].contains(self.before) && (self.prev == "Ident" || self.prev == "TypeIdent" || self.t.wordKinds[self.prev]);
+	}
+
+	fn afterDot(self) bool {
+		return self.prev == "Period" || self.prev == "QDot";
+	}
+
+	// noText takes a byte that is not UTF-8, or a blank character that is
+	// no white space of the language, and reports it.
+	fn noText(&self) bool {
+		match utf8.decodeRune(self.src[self.pos:]) {
+			Rune(r, n) => {
+				if blankOf(r) == "" {
+					return false;
+				}
+				self.fault(blankOf(r), self.pos, [("CODE", code(r))]);
+				self.take("Whitespace", n);
+			},
+			_ => {
+				self.fault("a byte that is not UTF-8", self.pos, [("HH", fmt.sprintf("%02X", self.src[self.pos]))]);
+				self.take("Error", 1);
+			},
+		}
+		return true;
+	}
+
+	// wrongInName reports r, which is at i and belongs in no name.
+	fn wrongInName(&self, r: rune, i: int) {
+		val what = if blankOf(r) != "" {
+			blankOf(r)
+		} else if [0x201c, 0x201d, 0x201e, 0x201f, 0xab, 0xbb].contains(int(r)) {
+			"a double quotation mark of a text"
+		} else if [0x2018, 0x2019, 0x201a, 0x201b].contains(int(r)) {
+			"a single quotation mark of a text"
+		} else if unicode.isDigit(r) {
+			"a digit that starts a name"
+		} else {
+			"any other character"
+		};
+		self.fault(what, i, [("CODE", code(r)), ("SHOWN", if unicode.isPrint(r) { `${string(r)} (${code(r)})` } else { code(r) })]);
+	}
+
+	// name returns where the name that starts at pos ends, and reports the
+	// first character that belongs in none.
+	fn name(&self) int {
+		var i = self.pos;
+		var said = false;
+		for i < len(self.src) {
+			if self.src[i] < 0x80 {
+				if !self.is("name byte", self.src[i]) {
+					break;
+				}
+				i++;
+				continue;
+			}
+			if val Rune(r, n) = utf8.decodeRune(self.src[i:]) {
+				if unicode.isSpace(r) {
+					break;
+				}
+				if !said && !unicode.isLetter(r) && (!unicode.isDigit(r) || i == self.pos) {
+					said = true;
+					self.wrongInName(r, i);
+				}
+				i += n;
+			} else {
+				break;
+			}
+		}
+		return i;
 	}
 
 	fn take(&self, kind: string, n: int) {
@@ -163,18 +268,17 @@ impl Model {
 		val rule = self.t.first[int(c)];
 		match rule {
 			"white space" => self.span("Whitespace", self.t.class("white space")),
-			"type name" => self.span("TypeIdent", self.t.class("name byte")),
-			"name" => {
-				val in = self.t.class("name byte");
-				var end = self.pos;
-				for end < len(self.src) && in(self.src[end]) {
-					end++;
+			"type name" => self.take("TypeIdent", self.name() - self.pos),
+			"name" | "not ASCII" => {
+				if rule == "not ASCII" && self.noText() {
+					return rule;
 				}
+				val end = self.name();
 				self.take(self.t.keywords.get(self.src[self.pos:end]).unwrap("Ident"), end - self.pos);
 			},
 			"number" => self.number(),
 			"dot" => {
-				if self.is("digit", self.at(self.pos + 1)) && !self.t.operand[self.prev] {
+				if self.is("digit", self.at(self.pos + 1)) && !self.afterOperand() && !self.afterDot() {
 					self.number();
 					return "number";
 				}
@@ -213,7 +317,10 @@ impl Model {
 				if self.at(self.pos + 1) == '*' {
 					match self.src[self.pos + 2:].indexOf("*/") {
 						Some(n) => self.take("Comment", n + 4),
-						None => self.take("Error", len(self.src) - self.pos),
+						None => {
+							self.fault("a comment without its end", self.pos, []);
+							self.take("Error", len(self.src) - self.pos);
+						},
 					}
 					return "block comment";
 				}
@@ -230,11 +337,11 @@ impl Model {
 			},
 			"less-than" => {
 				val next = self.at(self.pos + 1);
-				if !self.t.operand[self.prev] && self.is("letter", next) {
+				if !self.afterOperand() && self.is("letter", next) {
 					self.openTag();
 					return "opening tag";
 				}
-				if !self.t.operand[self.prev] && next == '>' {
+				if !self.afterOperand() && next == '>' {
 					self.openFragment();
 					return "fragment";
 				}
@@ -261,23 +368,162 @@ impl Model {
 
 	fn number(&self) {
 		val rest = self.src[self.pos:];
-		if rest.startsWith("0x") || rest.startsWith("0o") || rest.startsWith("0b") {
-			val n, kind = self.t.prefixed.longest(rest[1:]);
-			self.take(kind, n + 1);
-			return;
+		var n, kind = 0, "Int";
+		if self.afterDot() {
+			for n < len(rest) && self.is("name byte", rest[n]) {
+				n++;
+			}
+		} else if rest.startsWith("0x") {
+			n, kind = self.t.hex.longest(rest[1:]);
+			n++;
+		} else if rest.startsWith("0o") || rest.startsWith("0b") {
+			n, kind = self.t.radix.longest(rest[1:]);
+			n++;
+		} else {
+			n, kind = self.t.numbers.longest(rest);
 		}
-		val n, kind = self.t.numbers.longest(rest);
+		val what, fill = self.wrongNumber(rest[:n]);
+		if what != "" {
+			self.fault(what, self.pos, fill.concat([("TEXT", rest[:n])]));
+		}
 		self.take(kind, n);
+	}
+
+	// wrongNumber returns what is wrong with the number s, by the steps on
+	// the page, and the words of the message; or "".
+	fn wrongNumber(self, s: string) (string, List<(string, string)>) {
+		val second = if len(s) > 1 { s[1] } else { 0 };
+		val prefixed = s[0] == '0' && self.is("letter", second) && !"eEi".contains(string(rune(second)));
+		var i = 0;
+		val run = (from: int, in: string) => {
+			var j = from;
+			for j < len(s) && in.contains(s[j:j + 1]) {
+				j++;
+			}
+			return j;
+		};
+		// The exponent at i: where it ends, or -1 if it has no digit.
+		val exponent = (from: int) => {
+			val j = if from + 1 < len(s) && "+-".contains(s[from + 1:from + 2]) { from + 2 } else { from + 1 };
+			return if j < len(s) && self.is("digit", s[j]) { run(j, "0123456789_") } else { -1 };
+		};
+		val next = (set: string) => i < len(s) && set.contains(s[i:i + 1]);
+		var whole = false;
+		if prefixed {
+			if "XOB".contains(s[1:2]) {
+				return ("a prefix in upper case", [("LOWER", "0" + s[1:2].toLower() + s[2:])]);
+			}
+			val base, digits, taken = match second {
+				'x' => ("a hexadecimal", "0 to 9 and a to f", "0123456789abcdefABCDEF_"),
+				'o' => ("an octal", "0 to 7", "01234567_"),
+				'b' => ("a binary", "0 and 1", "01_"),
+				_ => return ("a word that starts with a digit", []),
+			};
+			i = run(2, taken);
+			val some = s[2:i].replace("_", "") != "";
+			if !some && i == len(s) {
+				return ("a prefix without digits", [("PREFIX", s[:2])]);
+			}
+			if second == 'x' && some {
+				val fraction = next(".");
+				if fraction {
+					i = run(i + 1, taken);
+				}
+				if next("pP") {
+					i = exponent(i);
+					if i < 0 {
+						return ("an exponent without digits", [("EXAMPLE", "0x1p-3")]);
+					}
+				} else if fraction && i == len(s) {
+					return ("a hexadecimal fraction without its exponent", []);
+				}
+			} else if next(".") {
+				return ("a fraction in a base that has none", [("BASE", base)]);
+			}
+			if i < len(s) {
+				return ("a digit that the base does not have", [("BASE", base), ("DIGITS", digits)]);
+			}
+		} else {
+			i = run(0, "0123456789_");
+			whole = true;
+			if next(".") {
+				whole = false;
+				i = run(i + 1, "0123456789_");
+			}
+			if next("eE") {
+				whole = false;
+				i = exponent(i);
+				if i < 0 {
+					return ("an exponent without digits", [("EXAMPLE", "1e9")]);
+				}
+			}
+			if s[i:] == "i" {
+				return ("an imaginary number", []);
+			}
+			if i < len(s) {
+				return ("a word that starts with a digit", []);
+			}
+		}
+		val beside = if second == 'x' { "0123456789abcdefABCDEF" } else { "0123456789" };
+		for k in len(s) {
+			if s[k] == '_' && (k + 1 == len(s) || !beside.contains(s[k - 1:k]) || !beside.contains(s[k + 1:k + 2])) {
+				return ("a `_` that is not between two digits", []);
+			}
+		}
+		if whole && len(s) > 1 && s[0] == '0' {
+			val rest = s.replace("_", "").trimStartChars("0");
+			val decimal = if rest == "" { "0" } else { rest };
+			if decimal == "0" || decimal.contains("8") || decimal.contains("9") {
+				return ("a whole number that starts with 0 and can be no octal one", [("DECIMAL", decimal)]);
+			}
+			return ("a whole number that starts with 0", [("DECIMAL", decimal)]);
+		}
+		return ("", []);
+	}
+
+	// escapeAt returns how long the escape at i is, or 0 if it is none.
+	fn escapeAt(self, i: int) int {
+		val c = self.at(i + 1);
+		if c != 0 && "nrtabfv\\\"'".contains(string(Bytes([c]))) {
+			return 2;
+		}
+		val n = match c { 'x' => 2, 'u' => 4, 'U' => 8, _ => 0 };
+		if n > 0 {
+			var v: u64 = 0;
+			for k in n {
+				val d = self.at(i + 2 + k);
+				if !self.is("hexadecimal digit", d) {
+					return 0;
+				}
+				v = v * 16 + u64(if d <= '9' { d - '0' } else if d <= 'F' { d - 'A' + 10 } else { d - 'a' + 10 });
+			}
+			return if n > 2 && (v > 0x10ffff || v >= 0xd800 && v < 0xe000) { 0 } else { n + 2 };
+		}
+		var v = 0;
+		for k in 3 {
+			val d = self.at(i + 1 + k);
+			if d < '0' || d > '7' {
+				return 0;
+			}
+			v = v * 8 + int(d - '0');
+		}
+		return if v > 255 { 0 } else { 4 };
 	}
 
 	fn string(&self) {
 		var i = self.pos + 1;
+		var bad = false;
 		for i < len(self.src) && self.src[i] != '"' {
+			bad = bad || self.src[i] == '\\' && self.escapeAt(i) == 0;
 			i += if self.src[i] == '\\' { 2 } else { 1 };
 		}
 		if i < len(self.src) {
+			if bad {
+				self.fault("an escape that is not one", self.pos, [("TEXT", self.src[self.pos:i + 1])]);
+			}
 			self.take("String", i + 1 - self.pos);
 		} else {
+			self.fault("a string without its end", self.pos, []);
 			self.take("Error", len(self.src) - self.pos);
 		}
 	}
@@ -285,11 +531,18 @@ impl Model {
 	fn character(&self) {
 		var i = self.pos + 1;
 		for i < len(self.src) && self.src[i] != '\'' && self.src[i] != '\n' {
-			i += if self.src[i] == '\\' { 2 } else { 1 };
+			i += if self.src[i] == '\\' && self.at(i + 1) != '\n' { 2 } else { 1 };
 		}
 		if i < len(self.src) && self.src[i] == '\'' {
+			// One escape, or one code point.
+			val inside = self.src[self.pos + 1:i];
+			val n = if inside.startsWith("\\") { self.escapeAt(self.pos + 1) } else { match utf8.decodeRune(inside) { Rune(_, n) => n, _ => 0 } };
+			if n == 0 || n != len(inside) {
+				self.fault("not one character", self.pos, [("TEXT", self.src[self.pos:i + 1])]);
+			}
 			self.take("Char", i + 1 - self.pos);
 		} else {
+			self.fault("a character without its end", self.pos, []);
 			self.take("Error", min(i, len(self.src)) - self.pos);
 		}
 	}
@@ -316,6 +569,7 @@ impl Model {
 				self.pos++;
 			}
 		}
+		self.fault(if goesOn { "a template without its end, after an insertion" } else { "a template without its end" }, start, []);
 		self.push("Error", start, self.pos);
 	}
 
@@ -412,9 +666,19 @@ impl Model {
 			self.span("ElementAttr", self.t.class("attribute byte"));
 			return "attribute";
 		}
-		// The length the byte says its character has.
-		val n = if c < 0x80 { 1 } else if c >= 0xc0 && c < 0xe0 { 2 } else if c >= 0xe0 && c < 0xf0 { 3 } else { 4 };
-		self.take("Error", min(n, len(self.src) - self.pos));
+		if c >= 0x80 {
+			if self.noText() {
+				return "not ASCII";
+			}
+			if val Rune(r, n) = utf8.decodeRune(self.src[self.pos:]) {
+				if !unicode.isLetter(r) {
+					self.wrongInName(r, self.pos);
+				}
+				self.take("Error", n);
+			}
+			return "no rule";
+		}
+		self.take("Error", 1);
 		return "no rule";
 	}
 
@@ -446,6 +710,29 @@ fn isDigitByte(c: byte) bool {
 
 fn isLetterOf(c: byte) bool {
 	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z';
+}
+
+// blankOf returns what is wrong with r in code if it is a blank: white
+// space elsewhere, or not to be seen.
+fn blankOf(r: rune) string {
+	if r == 0xa0 {
+		return "a no-break space";
+	}
+	if r == 0xfeff {
+		return "a byte order mark inside the file";
+	}
+	if [0x200b, 0x200c, 0x200d, 0x200e, 0x200f, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2060, 0x2061, 0x2062, 0x2063, 0x2064].contains(int(r)) {
+		return "a character that cannot be seen";
+	}
+	if [0x85, 0x1680, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000].contains(int(r)) || r >= 0x2000 && r <= 0x200a {
+		return "any other white space of Unicode";
+	}
+	return "";
+}
+
+// code returns r as U+00A0.
+fn code(r: rune) string {
+	return fmt.sprintf("U+%04X", int(r));
 }
 
 fn isNameByte(c: byte) bool {
@@ -606,7 +893,28 @@ fn kindName(k: syntax.TokenKind) string {
 	return s;
 }
 
-// realTokens returns the tokens the compiler's lexer gives.
+// realScan returns the tokens and the errors the compiler's lexer gives.
+fn realScan(src: string) (List<Tok>, List<Fault>) {
+	val toks, errs = syntax.scan(src);
+	return toks.map(t => Tok(kind: kindName(t.kind), start: int(t.start), end: int(t.start + t.len))).collect(), errs.map(e => Fault(start: int(e.start), message: e.message)).collect();
+}
+
 fn realTokens(src: string) List<Tok> {
-	return syntax.tokenize(src).map(t => Tok(kind: kindName(t.kind), start: int(t.start), end: int(t.start + t.len))).collect();
+	return realScan(src).0;
+}
+
+// covered returns the text that an error at start is about: the
+// character there if it is in a name, or else the whole token.
+fn covered(src: string, toks: List<Tok>, start: int) string {
+	for t in toks {
+		if t.start <= start && start < t.end {
+			if t.kind == "Ident" || t.kind == "TypeIdent" {
+				if val Rune(_, n) = utf8.decodeRune(src[start:]) {
+					return src[start:start + n];
+				}
+			}
+			return src[t.start:t.end];
+		}
+	}
+	return "";
 }

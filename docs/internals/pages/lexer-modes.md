@@ -57,13 +57,19 @@ Until the `>`, each turn reads one part.
 | `"` | `String` | read by the rule for [strings](lexer-strings.md); an `Error` if it is not closed |
 | an ASCII letter | `ElementAttr` | an attribute's name: letters, digits and `-`, as in `data-id` |
 | `{` | `LBrace` | by code's rule, and code follows: an attribute's value, or `{...props}` |
-| anything else | `Error` | one character. For a byte that is not ASCII the token has [two to four bytes](lexer-errors.md#how-long-a-character-is) |
+| anything else | `Error` | one character. For one outside ASCII the token has [two to four bytes](lexer-errors.md#how-long-a-character-is), and one for a byte that is not UTF-8 |
 
 {{code compiler/lib/syntax/syntax.gl Lexer.readTagPart}}
 
 {{code compiler/lib/syntax/syntax.gl Lexer.readAttributeName}}
 
 {{code compiler/lib/syntax/syntax.gl Lexer.popElement}}
+
+A character outside ASCII is looked at as [in code](lexer-names.md#blank-characters), by the same function. A byte that is not UTF-8 is an `Error` of one byte, and a blank character of Unicode a `Whitespace`, each with its error. Any other is an `Error` token of the one character. If it is no letter, the lexer reports it with [the message it would have in a name](lexer-names.md#what-the-errors-say), so the curved quotes of `<a b=“c”>` are named as what they are. If it is a letter, such as `é`, or if it is ASCII, the parser is left to say what it expected.
+
+{{code compiler/lib/syntax/syntax.gl nameError}}
+
+`codePoint` writes the number of a character as `U+00A0`.
 
 Comments are not among the parts: in a tag `/* note */` gives errors. So does an attribute's value that has no quotes and is not a word. Neither a tag's name nor an attribute's may have a `_`.
 

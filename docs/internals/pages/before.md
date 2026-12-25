@@ -62,7 +62,7 @@ Part 1 names a few parts of Gloss before the pages that explain them. This is en
 | attribute | a word for the compiler before a declaration: `@nosplit` |
 | generator | a function that gives a series of values, one at each `yield` |
 | channel | a queue between two tasks. Programs use a type of the library; the operator `<-` is only for the packages that implement it |
-| imaginary number | a multiple of the square root of -1, written with an `i`: `2i`. Only the kind of token is left of it |
+| imaginary number | a multiple of the square root of -1, written with an `i` in some languages: `2i`. Gloss has none, and says so where one is written |
 | element | a piece of a user interface, written like HTML: `<P>text</P>` |
 
 ## Notation

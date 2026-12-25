@@ -14,7 +14,7 @@ The samples are run through the real lexer when the site is made, and each must 
 {{check kinds}}
 | Kind | Sample | What it covers |
 |---|---|---|
-| `Whitespace` | ` ` | a run of spaces, tabs, line breaks, carriage returns, vertical tabs and form feeds, as long as it goes |
+| `Whitespace` | ` ` | a run of spaces, tabs, line breaks, carriage returns, vertical tabs and form feeds, as long as it goes; also a byte order mark at the start of the file, and each blank character of Unicode that Gloss does not take, with an error |
 | `Comment` | `// note` | a line comment without its line break, a block comment with both its marks, or a line that starts with `#` and a letter |
 
 ## Names and literals
@@ -22,15 +22,15 @@ The samples are run through the real lexer when the site is made, and each must 
 {{check kinds}}
 | Kind | Sample | What it covers |
 |---|---|---|
-| `Ident` | `total` | a name that starts with a lower-case letter, `_` or a byte from `0x80` up; also `#embed` |
+| `Ident` | `total` | a name that starts with an ASCII lower-case letter, `_` or a character outside ASCII; also `#embed` |
 | `TypeIdent` | `Shape` | a name that starts with an ASCII capital |
 | `True` | `true` | the word |
 | `False` | `false` | the word |
 | `Nil` | `nil` | the word |
-| `Int` | `0x1f` | an integer literal in any base |
-| `Float` | `3.14` | a number with a fraction or an exponent, or one that ends in `i` |
+| `Int` | `0x1f` | a whole number in any base, well formed or not |
+| `Float` | `3.14` | a number with a fraction or an exponent, well formed or not |
 | `String` | `"a"` | a string between double quotes, or one between backquotes with nothing inserted |
-| `Char` | `'a'` | what stands between two single quotes, and the quotes |
+| `Char` | `'a'` | what stands between two single quotes, and the quotes, whether it is one character or not |
 | `TemplateHead` | `` `a ${b}` `` | a template from its backquote to its first `${`, both included |
 | `TemplateMiddle` | `` `${a} and ${b}` `` | from a `}` to the next `${` |
 | `TemplateTail` | `` `${a}.` `` | from the last `}` to the closing backquote |

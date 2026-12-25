@@ -85,7 +85,15 @@ There is no way to write a backslash just before an insertion. In `` `\\${x}` ``
 `cost: \${n}` `\\${n}`
 ```
 
-If the file ends inside the text, the piece that was being read is an `Error` token to the end of the file. The pieces before it keep their kinds.
+If the file ends inside the text, the piece that was being read is an `Error` token to the end of the file. The pieces before it keep their kinds. The error is at the start of the piece and covers it, and its message says which of the two places it is:
+
+{{check messages}}
+| What is wrong | Sample | The error covers | Message |
+|---|---|---|---|
+| a template without its end | `` f(`a); `` | `` `a); `` | `` the string that starts here has no closing ` `` |
+| a template without its end, after an insertion | `` `${a}b; `` | `}b;` | `` the string that goes on after this } has no closing ` `` |
+
+An insertion that never ends is no error of the lexer. It reads code to the end of the file, and the parser finds that the expression is not followed by a middle or a tail.
 
 ## A trace
 
