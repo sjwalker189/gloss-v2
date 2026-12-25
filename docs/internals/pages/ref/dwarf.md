@@ -53,6 +53,8 @@ The numbers from 36 on are for variables and arguments. The compiler takes the o
 
 The entries follow. The first describes the package, and all others stand below it. A zero byte ends the entries below an entry.
 
+{{dump dwarf unit | DW_AT_name | The unit of the package `main`: its header and its first entry, whose attributes are those of the abbreviation 1.}}
+
 ### A table of lines
 
 {{check execs-header table of lines}}
@@ -82,7 +84,11 @@ The entries follow. The first describes the package, and all others stand below 
 
 `header_length` counts from the next field to the first operation. The directories and the files stand between. In version 5 each of the two lists says first how many parts an entry has and, for each part, a `DW_LNCT_` and a form; then the number of entries, and the entries. The first file is `?` and stands for none, since the files count from 1. In version 4 a directory is its name, a file is a name, the number of its directory and two zeros, and an empty name ends each list.
 
-An operation of 11 or more is a step in both the address and the line, and marks a row: with n for the operation less 11, the address goes up by n / 10, and the line by n % 10 - 4. A zero byte begins a longer one: its length as LEB128, a `DW_LNE_`, and the rest.
+An operation of 11 or more is a step in both the address and the line, and marks a row: with n for the operation less 11, the address goes up by n / 10, and the line by n % 10 - 4. A zero byte begins a longer one: its length as LEB128, a `DW_LNE_`, and the rest. The address and the line start at 0 and 1 for each function.
+
+{{dump dwarf lines :: unit_length :: main.gl | line_base | The start of the table of lines of `main`: the header, the directories and the first three files.}}
+
+{{dump dwarf lines main :: DW_LNE_set_address :: DW_LNS_advance_pc +2 | : a row | The first operations of the function `main`. On the right is where the machine is after each: how far from the start of the function, and at which line.}}
 
 ### The common record of frames
 
@@ -107,6 +113,8 @@ The last is the link register on arm64. On amd64 it is a number that stands for 
 | arm64 | 32 | 30 | `0c 1f 00 08 1e 14 1f 00` |
 | amd64 | 16 | 16 | `0c 07 08 05 10 02` |
 
+{{dump dwarf frame | | The whole common record, on arm64.}}
+
 On arm64 they say: the frame's base is register 31, the stack pointer, and 0; register 30 has its value; register 31 was the base and 0. On amd64: the base is register 7, the stack pointer, and 8; and register 16 is at the base less 8, which is 2 times -4.
 
 ### The record of a function's frame
@@ -120,6 +128,8 @@ On arm64 they say: the frame's base is register 31, the stack pointer, and 0; re
 | `address_range` | 8 | any | any |
 
 The operations follow, and zeros fill them up to a multiple of 8.
+
+{{dump dwarf frame main | address_range | The record of the function `main`. After 16 bytes of code the frame is 128 bytes, 32 times 4.}}
 
 ### The lists
 

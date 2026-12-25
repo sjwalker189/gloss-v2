@@ -1,0 +1,307 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// {{dump dwarf ...}}: debug information of the running program, byte by
+// byte.
+//
+//	dwarf unit          the header of the package's unit, and its first entry
+//	dwarf lines         the header of its table of lines
+//	dwarf lines area    the operations on the lines of a function
+//	dwarf frame         the common record of frames
+//	dwarf frame area    the record of a function
+
+import std.fmt;
+import std.text;
+
+fn init() {
+	areas.push(Area(name: "execsbytes", dumps: {"dwarf": execsbytesDump}));
+}
+
+// ExecsbytesRows is the lines of a dump: offset, bytes, name and value.
+struct ExecsbytesRows {
+	raw: Blob,
+	at: int,
+	five: bool,
+	rows: List<List<string>>,
+}
+
+impl ExecsbytesRows {
+	// take adds a line for the next size bytes, eight on a line. The bytes
+	// and the value are marked if they move.
+	fn take(&self, size: int, name: string, value: string, moved: bool = false) {
+		for var i = 0; i < size; i += 8 {
+			val b = hexOf(self.raw.b[self.at + i:self.at + min(i + 8, size)]);
+			self.rows.push([moves(fmt.sprintf("%05x", self.at + i)), movesIf(moved, b), if i == 0 { name } else { "" }, if i == 0 { movesIf(moved, value) } else { "" }]);
+		}
+		self.at += size;
+	}
+
+	// number takes a number of so many bytes, and returns it.
+	fn number(&self, size: int, name: string, moved: bool = false) int {
+		val n = self.raw.int(self.at, size);
+		self.take(size, name, if moved { fmt.sprintf("%#x", n) } else { fmt.sprint(n) }, moved);
+		return n;
+	}
+
+	// uleb takes a LEB128, and returns it.
+	fn uleb(&self, name: string, moved: bool = false) int {
+		val n, next = self.raw.varint(self.at);
+		self.take(next - self.at, name, fmt.sprint(n), moved);
+		return int(n);
+	}
+
+	// sleb takes one with a sign.
+	fn sleb(&self, name: string) int {
+		val n = execsbytesSigned(self.raw, self.at);
+		val _, next = self.raw.varint(self.at);
+		self.take(next - self.at, name, fmt.sprint(n));
+		return n;
+	}
+
+	fn text(&self, name: string, moved: bool = false) string {
+		val s = self.raw.name(self.at);
+		self.take(len(s) + 1, name, text.quote(s), moved);
+		return s;
+	}
+}
+
+// execsbytesSigned reads a LEB128 with a sign: the highest of the last 7
+// bits is it.
+fn execsbytesSigned(raw: Blob, at: int) int {
+	val n, next = raw.varint(at);
+	return if raw.b[next - 1] & 0x40 != 0 { int(n) - 1 << (7 * (next - at)) } else { int(n) };
+}
+
+fn execsbytesDump(lab: *Lab, a: Asked) Result<string, string> {
+	val raw = readRaw(lab.executable(a.program, a.machine, a.flags())?)?;
+	val sections = execsdebugSections(raw, a.machine)?;
+	val symbols = if a.machine.startsWith("darwin") { MachFile(raw: raw).symbols() } else { ElfFile(raw: raw).symbols() };
+	val open = (name: string) => ExecsbytesRows(raw: sections[name], at: 0, five: !a.machine.startsWith("darwin"), rows: []);
+	var function: Option<int> = None;
+	if len(a.words) == 2 {
+		val names = a.linkNames("main", a.word(1));
+		val at = symbols.find(s => names.contains(s.name)).okOr(`the executable has no function ${a.word(1)}`)?;
+		function = Some(int(at.at));
+	}
+	match a.word(0) {
+		"unit" => return execsbytesUnit(open("info"), lab.root),
+		"lines" => return execsbytesLines(open("line"), function),
+		"frame" => return execsbytesFrame(open("frame"), function),
+		_ => return Err("a part of the debug information is unit, lines, lines FUNC, frame or frame FUNC"),
+	}
+}
+
+// execsbytesUnit shows the unit of the package main.
+fn execsbytesUnit(from: ExecsbytesRows, root: string) Result<string, string> {
+	var r = from;
+	val first = execsAbbrevList(root)?[0];
+	val raw = r.raw;
+	val head = if r.five { 12 } else { 11 };
+	for r.at < len(raw.b) && raw.name(r.at + head + 1) != "main" {
+		r.at += 4 + raw.int(r.at, 4);
+	}
+	if r.at >= len(raw.b) {
+		return Err("no unit has the name main");
+	}
+	_ = r.number(4, "unit_length", true);
+	_ = r.number(2, "version");
+	if r.five {
+		r.take(1, "unit_type", "DW_UT_compile");
+		_ = r.number(1, "address_size");
+	}
+	_ = r.number(4, "debug_abbrev_offset");
+	if !r.five {
+		_ = r.number(1, "address_size");
+	}
+	if raw.int(r.at, 1) != first.number {
+		return Err("the unit does not begin with its own entry");
+	}
+	r.take(1, "abbreviation", `1, DW_TAG_${first.tag}`);
+	for t in if r.five { first.attrs.concat([("addr_base", "sec_offset")]) } else { first.attrs } {
+		val name = "DW_AT_" + t.0;
+		match execsForm(t.1, r.five) {
+			"string" => _ = r.text(name, t.0 == "producer"),
+			"addrx" => _ = r.uleb(name),
+			"addr" => _ = r.number(8, name, true),
+			"sec_offset" => _ = r.number(4, name, true),
+			_ => return Err(`${name} has the form ${t.1}`),
+		}
+	}
+	return Ok(aligned(r.rows));
+}
+
+// execsbytesLines shows the header of the first table of lines that names
+// main.gl, or the operations of a function.
+fn execsbytesLines(from: ExecsbytesRows, function: Option<int>) Result<string, string> {
+	var r = from;
+	val raw = r.raw;
+	if val Some(at) = function {
+		// An operation of 11 bytes sets the address.
+		var set = [u8(0), u8(9), u8(2)];
+		for i in 8 {
+			set.push(u8(at >> (8 * i)));
+		}
+		r.at = raw.b.indexOf(Bytes(set)).okOr("no table has the lines of the function")?;
+		return Ok(aligned(execsbytesOperations(&r)));
+	}
+	for r.at < len(raw.b) {
+		val end = r.at + 4 + raw.int(r.at, 4);
+		if raw.b[r.at:end].indexOf(Bytes("main.gl\x00")).isSome() {
+			break;
+		}
+		r.at = end;
+	}
+	_ = r.number(4, "unit_length", true);
+	_ = r.number(2, "version");
+	if r.five {
+		_ = r.number(1, "address_size");
+		_ = r.number(1, "segment_selector_size");
+	}
+	_ = r.number(4, "header_length", true);
+	_ = r.number(1, "minimum_instruction_length");
+	if r.five {
+		_ = r.number(1, "maximum_operations_per_instruction");
+	}
+	_ = r.number(1, "default_is_stmt");
+	r.take(1, "line_base", fmt.sprint(int(i8(raw.b[r.at]))));
+	_ = r.number(1, "line_range");
+	val base = r.number(1, "opcode_base");
+	r.take(base - 1, "operands of each operation", "");
+	if r.five {
+		for what in ["directory", "file"] {
+			val n = r.number(1, `parts of a ${what}`);
+			for _ in n {
+				r.take(2, "a part and its form", {1: "DW_LNCT_path", 2: "DW_LNCT_directory_index"}[raw.int(r.at, 1)] + ", " + {8: "DW_FORM_string", 0xf: "DW_FORM_udata"}[raw.int(r.at + 1, 1)]);
+			}
+			for _ in r.uleb(if what == "file" { "files" } else { "directories" }) {
+				_ = r.text(what);
+				if n == 2 {
+					_ = r.uleb("its directory");
+				}
+			}
+		}
+		return Ok(aligned(r.rows));
+	}
+	for r.text("directory") != "" {
+	}
+	for r.text("file") != "" {
+		_ = r.uleb("its directory");
+		r.take(2, "time and size", "0, 0");
+	}
+	return Ok(aligned(r.rows));
+}
+
+// execsbytesOperations runs the lines of a function, up to their end, and
+// says after each operation where the machine is.
+fn execsbytesOperations(r: *ExecsbytesRows) List<List<string>> {
+	val raw = r.raw;
+	var at, line = 0, 1;
+	for {
+		val code = raw.int(r.at, 1);
+		var size = 1;
+		var name = "";
+		if code >= 11 {
+			at += (code - 11) / 10;
+			line += (code - 11) % 10 - 4;
+			name = `step ${(code - 11) / 10}, ${fmt.sprintf("%+d", (code - 11) % 10 - 4)}: a row`;
+		} else if code == 0 {
+			size = 2 + raw.int(r.at + 1, 1);
+			if raw.int(r.at + 2, 1) == 1 {
+				r.take(size, "DW_LNE_end_sequence", `+${at}`);
+				return r.rows;
+			}
+			r.rows.push([moves(fmt.sprintf("%05x", r.at)), hexOf(raw.b[r.at:r.at + 3]) + " " + moves(hexOf(raw.b[r.at + 3:r.at + size])), "DW_LNE_set_address", "+0, line 1"]);
+			r.at += size;
+			continue;
+		} else {
+			val n, next = raw.varint(r.at + 1);
+			match code {
+				1 => name = "DW_LNS_copy: a row",
+				2 => {
+					name = `DW_LNS_advance_pc ${n}`;
+					at += int(n);
+					size = next - r.at;
+				},
+				3 => {
+					val k = execsbytesSigned(raw, r.at + 1);
+					name = `DW_LNS_advance_line ${k}`;
+					line += k;
+					size = next - r.at;
+				},
+				4 => {
+					name = `DW_LNS_set_file ${n}`;
+					size = next - r.at;
+				},
+				6 => name = "DW_LNS_negate_stmt",
+				8 => {
+					name = "DW_LNS_const_add_pc";
+					at += 24;
+				},
+				10 => name = "DW_LNS_set_prologue_end",
+				_ => name = `operation ${code}`,
+			}
+		}
+		r.take(size, name, `+${at}, line ${line}`);
+	}
+}
+
+// execsbytesFrame shows the common record of frames, or that of the
+// function at an address.
+fn execsbytesFrame(from: ExecsbytesRows, function: Option<int>) Result<string, string> {
+	var r = from;
+	val raw = r.raw;
+	if val Some(at) = function {
+		for r.at < len(raw.b) && raw.int(r.at + 8, 8) != at {
+			r.at += 4 + raw.int(r.at, 4);
+		}
+		if r.at >= len(raw.b) {
+			return Err("no record of frames is for the function");
+		}
+	}
+	val end = r.at + 4 + raw.int(r.at, 4);
+	_ = r.number(4, "length");
+	if function.isNone() {
+		r.take(4, "CIE_id", "-1");
+		_ = r.number(1, "version");
+		_ = r.number(1, "augmentation");
+		_ = r.uleb("code_alignment_factor");
+		_ = r.sleb("data_alignment_factor");
+		_ = r.uleb("return_address_register");
+	} else {
+		_ = r.number(4, "CIE_pointer");
+		_ = r.number(8, "initial_location", true);
+		_ = r.number(8, "address_range");
+	}
+	for r.at < end {
+		val code = raw.int(r.at, 1);
+		if raw.b[r.at:end].all(b => b == 0) {
+			r.take(end - r.at, "DW_CFA_nop, up to the end", "");
+			break;
+		}
+		if code >> 6 == 1 {
+			r.take(1, "DW_CFA_advance_loc", fmt.sprint(code & 0x3f));
+			continue;
+		}
+		val op = {2: "advance_loc1", 3: "advance_loc2", 5: "offset_extended", 7: "undefined", 8: "same_value", 0xc: "def_cfa", 0x11: "offset_extended_sf", 0x13: "def_cfa_offset_sf", 0x14: "val_offset"}.get(code).unwrap("");
+		r.take(1, "DW_CFA_" + op, "");
+		match op {
+			"advance_loc1" => _ = r.number(1, "  bytes"),
+			"advance_loc2" => _ = r.number(2, "  bytes"),
+			"undefined" | "same_value" => _ = r.uleb("  register"),
+			"def_cfa_offset_sf" => _ = r.sleb("  offset, divided by -4"),
+			"offset_extended" | "def_cfa" | "val_offset" => {
+				_ = r.uleb("  register");
+				_ = r.uleb("  offset" + (if op == "def_cfa" { "" } else { ", divided by -4" }));
+			},
+			"offset_extended_sf" => {
+				_ = r.uleb("  register");
+				_ = r.sleb("  offset, divided by -4");
+			},
+			_ => return Err(`the operation ${code} on frames has no name here`),
+		}
+	}
+	return Ok(aligned(r.rows));
+}
