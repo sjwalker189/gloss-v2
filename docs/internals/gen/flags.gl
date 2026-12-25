@@ -1,0 +1,297 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Reference page R.11: the flags of the compiler, the assembler, the
+// linker and the build command, and the settings of -d. The flags and
+// their words are what the tools themselves print; the source is read
+// besides, and has to have the same names. What more there is to say of a
+// flag is in data/flags-*.txt.
+
+import std.fs;
+import std.regex;
+import std.text;
+
+fn init() {
+	areas.push(Area(name: "flags", tables: {
+		"flags-compiler": flagsCompiler,
+		"flags-debug": flagsDebug,
+		"flags-ssa": flagsSSA,
+		"flags-assembler": s => flagsTool(s, "glossasm", ["compiler/lib/backend/asm/flags/flags.gl"], ["asmFlags"]),
+		"flags-linker": s => flagsTool(s, "glosslink", ["compiler/lib/backend/link/ld/main.gl"], ["prepareLink", "runLink"]),
+		"flags-build": flagsBuild,
+		"flags-variables": flagsVariables,
+	}));
+}
+
+const flagsFile = "compiler/lib/backend/base/flag.gl";
+const flagsDebugFile = "compiler/lib/backend/base/debug.gl";
+const flagsActions = "compiler/lib/build/action.gl";
+
+// A FlagsOne is a flag as a tool's own list of its flags has it.
+struct FlagsOne {
+	name: string,
+	value: string, // what stands for its value; "" for a flag without one
+	help: string,
+	start: string, // its value when it isn't given, if the list says so
+}
+
+// flagsPrinted is the list that a tool prints for -h.
+fn flagsPrinted(s: *Site, tool: string) Result<List<FlagsOne>, string> {
+	val said = s.lab.once(`${tool} -h`, () => {
+		// (It fails, with a usage message.)
+		val r = s.lab.command(s.lab.dir, "linux/arm64", fs.join(s.lab.tools, tool), "-h").mergeOutput().allowFailure().run().mapErr(e => failure(e))?;
+		return Ok(r.stdout);
+	})?;
+	var out: List<FlagsOne> = [];
+	for l in said.lines() {
+		if val Some(m) = regex.must("^  -(\\S+)(?: (\\S+))?(?:\t(.*))?$").find(l) {
+			out.push(FlagsOne(name: m.groupAt(1).unwrap(""), value: m.groupAt(2).unwrap(""), help: m.groupAt(3).unwrap(""), start: ""));
+		} else if val Some(more) = l.cutPrefix("    \t") {
+			val i = len(out) - 1;
+			out[i].help = if out[i].help == "" { more } else { out[i].help + " " + more };
+		}
+	}
+	for i, f in out {
+		if val Some(m) = regex.must("^(.*) \\(default (.*)\\)$").find(f.help) {
+			out[i].help = m.groupAt(1).unwrap("");
+			out[i].start = m.groupAt(2).unwrap("");
+		}
+	}
+	if len(out) == 0 {
+		return Err(`${tool} -h prints no flags but ${said}`);
+	}
+	return Ok(out);
+}
+
+// flagsSame fails unless a tool prints the flags that the source declares.
+fn flagsSame(tool: string, printed: List<string>, declared: List<string>) Result<void, string> {
+	val wrong = differ(tool, printed, declared).map(w => w.replace("the pages have", "it prints").replace("the pages do not", "it does not print it")).collect();
+	return if len(wrong) == 0 { Ok() } else { Err(text.join(wrong, "\n")) };
+}
+
+// flagsGiven is the flags that functions of the build command write.
+fn flagsGiven(s: *Site, fns: List<string>) Result<List<string>, string> {
+	val src = sourceOf(s.root, flagsActions)?;
+	var out: List<string> = [];
+	for f in fns {
+		val _, rest = src.cut(`fn ${f}(`).okOr(`${flagsActions} has no ${f}`)?;
+		for m in regex.must(`"-(-?\w+)[="]`).findAll(rest.cut("\n\t}\n").unwrap((rest, "")).0) {
+			out.push(m.groupAt(1).unwrap(""));
+		}
+	}
+	return Ok(out);
+}
+
+// flagsReaders is where the compiler reads a field of base.flag or
+// base.debug: the packages below backend/, and base itself, which hands
+// some on, if no other does.
+fn flagsReaders(s: *Site, holder: string, field: string) Result<string, string> {
+	if len(flagsRead) == 0 {
+		val used = regex.must(`(?i)\b(base\.)?(flag|debug)\.(\w+)`);
+		for dir in ["compiler/lib/backend", "compiler/bin/glossc"] {
+			for file in glossFiles(fs.join(s.root, dir)) {
+				if file.endsWith("_test.gl") {
+					continue;
+				}
+				val pkg = fs.dir(file).trimPrefix(s.root + "/").trimPrefix("compiler/lib/backend/");
+				var src = sourceOf(s.root, file.trimPrefix(s.root + "/"))?;
+				if pkg != "base" && !["base.flag.", "base.Flag.", "base.debug.", "base.Debug."].any(w => src.contains(w)) {
+					continue;
+				}
+				if pkg == "base" {
+					// (The two functions that ask of many flags whether the
+					// back end may work on several functions at once.)
+					src = regex.must(`(?s)fn concurrentFlagOk.*?\n\}\n`).replace(src, "");
+				}
+				for m in used.findAll(src) {
+					if (m.groupAt(1).unwrap("") != "") == (pkg != "base") {
+						val key = (m.groupAt(2).unwrap("") + "." + m.groupAt(3).unwrap("")).toLower();
+						val had = flagsRead.get(key).unwrap([]);
+						if !had.contains(pkg) {
+							flagsRead[key] = had.concat([pkg]);
+						}
+					}
+				}
+			}
+		}
+	}
+	val all = flagsRead.get(`${holder}.${field}`.toLower()).unwrap([]);
+	val others = all.filter(p => p != "base").collect();
+	return Ok(text.join(if len(others) > 0 { others.sortedBy(text.compare) } else { all }, ", "));
+}
+
+var flagsRead: Map<string, List<string>> = {};
+
+fn flagsCompiler(s: *Site) Result<Rows, string> {
+	val src = sourceOf(s.root, flagsFile)?;
+	val fields = src.cut("pub struct CmdFlags {").unwrap(("", "")).1.cut("// Configuration derived").unwrap(("", "")).0;
+	// Each field with its flag's name, as registerFlags makes it.
+	var field: Map<string, (string, string)> = {"V": ("", "")};
+	for m in regex.must(`(?m)^\tpub (\w+): (\S+|fn\(string\))\s+"(?:flag:\\"(.*?)\\" )?help:`).findAll(fields) {
+		val f = m.groupAt(1).unwrap("");
+		val given = m.groupAt(3).unwrap("");
+		val name = if given != "" { given } else if len(f) == 1 { f.toUpper() } else if len(f) == 6 && f.startsWith("lower") { f[5:].toLower() } else { f.toLower() };
+		field[name] = (f, m.groupAt(2).unwrap(""));
+	}
+	val printed = flagsPrinted(s, "glossc")?;
+	flagsSame("glossc", printed.map(p => p.name).collect(), field.keys().collect())?;
+	val given = flagsGiven(s, ["compile", "compileFlags"])?;
+	val front = sourceOf(s.root, "compiler/bin/glossc/front.gl")?;
+	var rows: List<Row> = [];
+	for p in printed {
+		val f, typ = field[p.name];
+		var by = if f == "" { "" } else { flagsReaders(s, "flag", f)? };
+		if front.contains(`a == "-${p.name}"`) {
+			by = "the front end" + (if by == "" || by == "base" { "" } else { ", " + by });
+		}
+		rows.push(Row(key: p.name, cells: [
+			"-" + p.name,
+			if typ == "CountFlag" { "a count" } else { p.value },
+			// (The number of cores is the machine's.)
+			if p.name == "c" { "the cores" } else { p.start },
+			p.help,
+			if given.contains(p.name) { "yes" } else { "" },
+			if by == "" && f != "" { "nothing" } else { by },
+		]));
+	}
+	return Ok(Rows(what: "flags of the compiler", columns: [column("Flag", Code), column("Value"), column("Without it"), column("In its own words"), column("More", Written), column("Given by the build"), column("Read by")], rows: rows));
+}
+
+// flagsDebug is the settings of -d.
+fn flagsDebug(s: *Site) Result<Rows, string> {
+	val said = s.lab.once("glossc -d help", () => s.lab.command(s.lab.dir, "linux/arm64", fs.join(s.lab.tools, "glossc"), "-d", "help").run().map(r => r.stdout).mapErr(e => failure(e)))?;
+	var help: Map<string, string> = {};
+	var names: List<string> = [];
+	for l in said.lines() {
+		if val Some(m) = regex.must("^\t([\\w/]*) *\t(.*)$").find(l) {
+			val name = m.groupAt(1).unwrap("");
+			if name != "" {
+				names.push(name);
+			}
+			val last = names[len(names) - 1];
+			help[last] = (help.get(last).map(h => h + "; ").unwrap("")) + m.groupAt(2).unwrap("");
+		}
+	}
+	val src = sourceOf(s.root, flagsDebugFile)?;
+	val parse = sourceOf(s.root, flagsFile)?;
+	val setup = parse.cut("debug.concurrentOk = true;").unwrap(("", "")).1.cut("registerFlags();").unwrap(("", "")).0;
+	var rows: List<Row> = [];
+	var declared: List<string> = ["ssa/help"];
+	for m in regex.must("(?m)^\tpub (\\w+)(?:\\s*:|\\s+) *(int|string)\\s+`help:\".*?\"( concurrent:\"ok\")?`,").findAll(src) {
+		val f = m.groupAt(1).unwrap("");
+		val name = f.toLower();
+		declared.push(name);
+		val start = regex.must(`(?m)^\tdebug\.${f} = (-?\d+);`).find(setup).andThen(m => m.groupAt(1)).unwrap("");
+		val by = flagsReaders(s, "debug", f)?;
+		rows.push(Row(key: name, cells: [
+			name,
+			if m.groupAt(2) == Some("int") { "a number" } else { "a text" },
+			start,
+			help.get(name).unwrap(""),
+			if m.groupAt(3).isSome() { "" } else { "yes" },
+			if by == "" { "nothing" } else { by },
+		]));
+	}
+	flagsSame("glossc -d help", names, declared)?;
+	rows.sortBy((a, b) => text.compare(a.key, b.key));
+	return Ok(Rows(what: "settings of -d", columns: [column("Setting", Code), column("Value"), column("Without it"), column("In its own words"), column("More", Written), column("One function at a time"), column("Read by")], rows: rows));
+}
+
+// flagsSSA is what may stand after ssa/ in a setting of -d. Each is given
+// to the compiler, which has to know it.
+fn flagsSSA(s: *Site) Result<Rows, string> {
+	val src = quoted(s.root, "compiler/lib/backend/ssa/compile.gl", "phaseOption")?;
+	var rows: List<Row> = [];
+	for phase in ["check", "all", "build", "intrinsics", "genssa", "PASS"] {
+		val from = if phase == "PASS" { "p.name == underphase" } else { `if phase == "${phase}" {` };
+		val _, rest = src.cut(from).okOr(`phaseOption no longer asks ${from}`)?;
+		val block = rest.cut("_ =>").unwrap(("", "")).0;
+		for m in regex.must(`(?m)^\t+"(\w+)" =>`).findAll(block) {
+			val flag = m.groupAt(1).unwrap("");
+			val value = if flag == "dump" { "a function" } else if ["on", "off", "time", "mem"].contains(flag) { "" } else { "a number" };
+			rows.push(Row(key: `${phase}/${flag}`, group: if phase == "PASS" { "A pass, by its name" } else { phase }, cells: [`ssa/${phase}/${flag}`, value]));
+			if flag != "dump" {
+				val name = if phase == "PASS" { "generic_cse" } else { phase }; // (one that may be off)
+				s.lab.compile("running/main.gl", "linux/arm64", [`-d=ssa/${name}/${flag}` + (if value == "" { "" } else { "=0" })], [])?;
+			}
+		}
+	}
+	return Ok(Rows(what: "settings of the passes", columns: [column("Setting", Code), column("Value"), column("What it does", Written)], rows: rows));
+}
+
+// flagsTool is the flags of the assembler or of the linker.
+fn flagsTool(s: *Site, tool: string, files: List<string>, fns: List<string>) Result<Rows, string> {
+	var declared: List<string> = ["V"];
+	for file in files {
+		for m in regex.must(`\b(?:flag\.\w+\((?:&[\w.]+, |objabi\.newDebugFlag\(.*?\), )?|objabi\.flag\w+\()"(\w+)", `).findAll(sourceOf(s.root, file)?) {
+			// (Only on machines that Gloss does not support.)
+			if m.groupAt(1) != Some("8") {
+				declared.push(m.groupAt(1).unwrap(""));
+			}
+		}
+	}
+	val printed = flagsPrinted(s, tool)?;
+	flagsSame(tool, printed.map(p => p.name).collect(), declared)?;
+	val given = flagsGiven(s, fns)?;
+	val rows = printed.map(p => Row(key: p.name, cells: ["-" + p.name, p.value, p.start, p.help, if given.contains(p.name) { "yes" } else { "" }])).collect();
+	return Ok(Rows(what: "flags of " + tool, columns: [column("Flag", Code), column("Value"), column("Without it"), column("In its own words"), column("More", Written), column("Given by the build")], rows: rows));
+}
+
+// flagsBuild is the flags that gloss build, run, install, watch, test
+// and list share.
+fn flagsBuild(s: *Site) Result<Rows, string> {
+	val file = "compiler/lib/build/main.gl";
+	val src = sourceOf(s.root, file)?;
+	val known = regex.must(`(?m)^var buildFlags: List<string> = \[(.*)\];`).find(src).andThen(m => m.groupAt(1)).okOr(`${file} has no buildFlags`)?;
+	val valued = regex.must(`(?s)\nvar valueFlags: List<string> = \[(.*?)\];`).find(src).andThen(m => m.groupAt(1)).okOr(`${file} has no valueFlags`)?;
+	val parse = quoted(s.root, file, "parseFlags")?;
+	val arms = parse.cut("match name {").unwrap(("", "")).1.cut("_ =>").unwrap(("", "")).0;
+	var rows: List<Row> = [];
+	for l in arms.lines() {
+		val m = match regex.must(`^\t\t\t(("\w+"(?: \| )?)+) =>(.*)$`).find(l) {
+			Some(m) => m,
+			None => continue,
+		};
+		val then = m.groupAt(3).unwrap("").trim();
+		val group = if then.startsWith("fail(") { "Refused" } else if then == "{}" { "Taken, and without a meaning" } else { "Taken" };
+		for n in regex.must(`"(\w+)"`).findAll(m.groupAt(1).unwrap("")) {
+			val name = n.groupAt(1).unwrap("");
+			rows.push(Row(key: name, group: group, cells: [(if len(name) > 1 && name == "workspace" { "--" } else { "-" }) + name, if valued.contains(`"${name}"`) { "yes" } else { "" }]));
+		}
+	}
+	for m in regex.must(`"(\w+)"`).findAll(known) {
+		if !rows.any(r => r.key == m.groupAt(1).unwrap("") && r.group == "Taken") {
+			return Err(`${file}: buildFlags has ${m.groupAt(1).unwrap("")}, which parseFlags does not read`);
+		}
+	}
+	return Ok(Rows(what: "flags of the build command", columns: [column("Flag", Code), column("Has a value"), column("What it does", Written)], rows: rows));
+}
+
+// flagsVariables is the variables of the environment that the tools read.
+fn flagsVariables(s: *Site) Result<Rows, string> {
+	var by: Map<string, List<string>> = {};
+	val asked = regex.must(`\b(?:getenv|lookupEnv|env|envOr|target)\("([A-Z][A-Z_]+)"`);
+	for dir in ["compiler/bin/gloss", "compiler/bin/glossc", "compiler/bin/glosslink", "compiler/bin/glossasm", "compiler/lib/backend", "compiler/lib/build", "compiler/lib/internal", "compiler/lib/unified"] {
+		for file in glossFiles(fs.join(s.root, dir)) {
+			if file.endsWith("_test.gl") || file.contains("/testenv/") {
+				continue;
+			}
+			val short = file.trimPrefix(s.root + "/compiler/").trimPrefix("lib/").trimPrefix("backend/");
+			val src = sourceOf(s.root, file.trimPrefix(s.root + "/"))?;
+			if !["env(\"", "Env(\"", "envOr(\"", "target(\""].any(w => src.contains(w)) {
+				continue;
+			}
+			for m in asked.findAll(src) {
+				val name = m.groupAt(1).unwrap("");
+				if !by.get(name).unwrap([]).contains(short) {
+					by[name] = by.get(name).unwrap([]).concat([short]);
+				}
+			}
+		}
+	}
+	val rows = by.keys().collect().sortedBy(text.compare).map(n => Row(key: n, cells: [n, text.join(by[n], ", ")])).collect();
+	return Ok(Rows(what: "variables", columns: [column("Variable", Code), column("What it does", Written), column("Read in")], rows: rows));
+}
