@@ -1,0 +1,206 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Gen builds the site that explains how Gloss is made, from the pages in
+// pages/, the compiler's source and the running program.
+//
+// Usage, from docs/internals:
+//
+//	gloss run ./gen               # write site/
+//	gloss run ./gen -check        # fail if site/ is stale or a page is wrong
+//	gloss run ./gen -text FILE    # everything a reader sees, as text
+//	gloss run ./gen -measure      # write measured.txt: sizes, and the lexer's speed
+//
+// README.md has the pages' format and what is checked.
+package main;
+
+import std.cli;
+import std.fmt;
+import std.fs;
+import std.os;
+import std.text;
+
+pub struct Args {
+	pub check: bool `cli:"short=check" help:"write nothing: fail if site/ is stale or a page is wrong"`,
+	pub text: string `cli:"short=text" default:"" help:"write everything a reader sees to this file"`,
+	pub measure: bool `cli:"short=measure" help:"measure the tree and the lexer, and write measured.txt"`,
+}
+
+fn main() {
+	val args = match cli.parse<Args>() {
+		Ok(a) => a,
+		Err(e) => e.exit(),
+	};
+	val root = orFail(fs.absolute("../.."));
+	if !fs.isDir(fs.join(root, "compiler", "lib", "syntax")) {
+		os.fail("gen: run it from docs/internals of the Gloss tree");
+	}
+	if args.measure {
+		orFail(measure(root));
+		fmt.println("wrote measured.txt");
+		return;
+	}
+
+	val groups = orFail(readIndex(orFail(fs.readText("pages/index.txt"))));
+	var pages: List<Page> = [];
+	for i, g in groups {
+		for slug in g.pages {
+			pages.push(orFail(readPage(slug, i)));
+		}
+	}
+	var wrong: List<string> = [];
+	for e in fs.list("pages").collect().unwrap([]) {
+		if e.name.endsWith(".md") && !pages.any(p => p.slug + ".md" == e.name) {
+			wrong.push(`pages/${e.name} is not in pages/index.txt`);
+		}
+	}
+	val machines = orFail(readMachines(pages));
+	val tables = orFail(readTables(pages, machines));
+	wrong.push(...orFail(compareTables(root, pages)));
+	wrong.push(...orFail(compareCases(root, pages)));
+	val coverage = orFail(readCoverage());
+	wrong.push(...compareCoverage(root, coverage, pages));
+	val measured = orFail(readMeasured());
+	wrong.push(...staleSizes(root, measured));
+	var modes: Option<Machine> = None;
+	for _, m in machines {
+		if m.states[0].id == "code" {
+			modes = Some(m);
+		}
+	}
+	val compared = compareLexers(root, &tables, modes);
+	wrong.push(...compared.wrong);
+
+	val stages = orFail(stagesOf(orFail(fs.readText(programFile))));
+	var site = Site(root: root, groups: groups, pages: pages, tables: tables, machines: machines, stages: stages, measured: measured, coverage: coverage, errors: [], page: "");
+	var files: Map<string, string> = {"site.css": css, "site.js": script};
+	var export = text.Builder();
+	for p in pages {
+		site.page = p.slug;
+		val shown = p.blocks.map(b => site.show(b)).collect();
+		files[p.slug + ".html"] = layout(&site, p, shown);
+		export.add("# " + p.title() + "\n\n");
+		if p.field("need") != "" {
+			export.add(site.plain(p.field("need")) + "\n\n");
+		}
+		for s in shown {
+			export.add(s.text.trimEnd() + "\n\n");
+		}
+		export.add("\n");
+	}
+	wrong.push(...site.errors);
+	if len(wrong) > 0 {
+		for w in wrong {
+			fmt.eprintln("gen:", w);
+		}
+		os.exit(1);
+	}
+	fmt.printf("the pages' lexer and the compiler's agree on %d inputs, %d files of the tree (%d bytes) among them\n", compared.inputs, compared.files, compared.bytes);
+
+	if args.text != "" {
+		orFail(fs.write(args.text, export.string()));
+		fmt.println("wrote", args.text);
+		return;
+	}
+	val stale = staleFiles(files);
+	if args.check {
+		if len(stale) > 0 {
+			fmt.eprintln("gen: site/ is not what the pages and the source give (gloss run ./gen):", text.join(stale, ", "));
+			os.exit(1);
+		}
+		fmt.printf("site/ is up to date: %d pages\n", len(pages));
+		return;
+	}
+	orFail(fs.mkdir("site"));
+	for f in stale {
+		if files.get(f).isSome() {
+			orFail(fs.write(fs.join("site", f), files[f]));
+		} else {
+			orFail(fs.remove(fs.join("site", f)));
+		}
+	}
+	fmt.printf("wrote site/: %d pages, %d files changed\n", len(pages), len(stale));
+}
+
+// staleFiles returns the files of site/ that differ from files, are not
+// there, or should not be.
+fn staleFiles(files: Map<string, string>) List<string> {
+	var out: List<string> = [];
+	for name in files.keys().collect().sortedBy(text.compare) {
+		if fs.readText(fs.join("site", name)).unwrap("") != files[name] {
+			out.push(name);
+		}
+	}
+	for e in fs.list("site").collect().unwrap([]) {
+		if !files.get(e.name).isSome() {
+			out.push(e.name);
+		}
+	}
+	return out;
+}
+
+// readMachines reads the state machines the pages draw, by caption.
+fn readMachines(pages: List<Page>) Result<Map<string, Machine>, string> {
+	var out: Map<string, Machine> = {};
+	for p in pages {
+		for b in p.blocks {
+			if val Fence(info, body) = b {
+				if !info.startsWith("machine") {
+					continue;
+				}
+				val _, words = info.cut("|").okOr(`pages/${p.slug}.md: a machine without a caption`)?;
+				val caption = words.trim();
+				out[caption] = readMachine(body).mapErr(e => `pages/${p.slug}.md: a machine: ${e}`)?;
+			}
+		}
+	}
+	return Ok(out);
+}
+
+// readMachine reads
+//
+//	state id x y "label" [gives Kind [unless bytes]]
+//	edge from to "label" [bend n] : bytes
+//
+// The first state is where the machine starts.
+fn readMachine(body: string) Result<Machine, string> {
+	var m = Machine(states: [], edges: [], table: []);
+	for l in body.lines() {
+		if l.trim() == "" {
+			continue;
+		}
+		val before, rest = l.cut("\"").okOr(`${l}: no label`)?;
+		val label, after = rest.cut("\"").okOr(`${l}: no label`)?;
+		val ws = before.words().collect();
+		if ws[0] == "state" {
+			var s = State(id: ws[1], x: int.parse(ws[2]).unwrap(0), y: int.parse(ws[3]).unwrap(0), label: label, accept: "", unless: []);
+			if val Some((_, given)) = after.cut("gives ") {
+				val kind, unless = given.cut(" unless ").unwrap((given, ""));
+				s.accept = kind.trim();
+				if unless != "" {
+					s.unless = bytesOf(unless)?;
+				}
+			}
+			m.states.push(s);
+		} else if ws[0] == "edge" {
+			val opts, on = after.cut(" : ").okOr(`${l}: no bytes after :`)?;
+			val bend = opts.cut("bend ").map(c => int.parse(c.1.trim()).unwrap(0)).unwrap(0);
+			val events = on.startsWith("on ");
+			m.edges.push(Edge(from: ws[1], to: ws[2], label: label, on: if events { [] } else { bytesOf(on)? }, events: on.trimPrefix("on "), bend: bend));
+			_ = m.index(ws[1])?;
+			_ = m.index(ws[2])?;
+		} else {
+			return Err(`${l}: a line starts with state or edge`);
+		}
+	}
+	return Ok(m);
+}
+
+// orFail returns the value of r, or ends the program with its error.
+fn orFail<T any, E any>(r: Result<T, E>) T {
+	if val Err(e) = r {
+		os.fail(fmt.sprint("gen: ", e));
+	}
+	return r.expect("ok");
+}

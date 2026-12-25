@@ -1,0 +1,444 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Holding what the pages say to the source: their tables are compared
+// with the compiler's code, and the lexer they describe (model.gl) with
+// the compiler's lexer.
+
+import std.cmd.glossc.syntax;
+import std.fmt;
+import std.fs;
+import std.regex;
+import std.text;
+
+const lexerFile = "compiler/lib/syntax/syntax.gl";
+const tokenFile = "compiler/lib/syntax/token.gl";
+const parserFile = "compiler/lib/cst/parser.gl";
+
+// rowsOf returns the rows of the tables marked {{check name}}.
+fn rowsOf(pages: List<Page>, name: string) Result<List<List<string>>, string> {
+	var out: List<List<string>> = [];
+	for p in pages {
+		for b in p.blocks {
+			if val Table(t) = b {
+				if t.check == name {
+					out.push(...t.rows);
+				}
+			}
+		}
+	}
+	if len(out) == 0 {
+		return Err(`no page has a table marked {{check ${name}}}`);
+	}
+	return Ok(out);
+}
+
+// one returns the one code span of a cell.
+fn one(cell: string) Result<string, string> {
+	val c = codeOf(cell);
+	if len(c) != 1 {
+		return Err(`the cell ${cell} has ${len(c)} code spans, not one`);
+	}
+	return Ok(c[0]);
+}
+
+// readTables makes the tables of the model from the pages.
+fn readTables(pages: List<Page>, machines: Map<string, Machine>) Result<Tables, string> {
+	// The first-byte table takes each of the 256 bytes once.
+	var first: List<string> = [];
+	for _ in 256 {
+		first.push("");
+	}
+	for r in rowsOf(pages, "first-byte")? {
+		// `a`-`z` is the bytes from a to z.
+		var spec = "";
+		for p in inlineParts(r[0]) {
+			if val Code(c) = p {
+				spec += c;
+			} else if val Words(w) = p {
+				spec += w;
+			}
+		}
+		val set = bytesOf(spec).mapErr(e => "the first-byte table: " + e)?;
+		for i in 256 {
+			if set[i] {
+				if first[i] != "" {
+					return Err(fmt.sprintf("the first-byte table has the byte %#02x twice", i));
+				}
+				first[i] = r[1];
+			}
+		}
+	}
+	if val Some(i) = first.findIndex(s => s == "") {
+		return Err(fmt.sprintf("the first-byte table lacks the byte %#02x", i));
+	}
+	var operators: Map<string, string> = {};
+	for r in rowsOf(pages, "operators")? {
+		operators[one(r[0])?] = one(r[1])?;
+	}
+	var keywords: Map<string, string> = {};
+	for r in rowsOf(pages, "keywords")? {
+		keywords[one(r[0])?] = one(r[1])?;
+	}
+	var operand: Map<string, bool> = {};
+	for r in rowsOf(pages, "operand")? {
+		for k in codeOf(r[0]) {
+			operand[k] = true;
+		}
+	}
+	// The machines that read numbers are two of the figures.
+	val numbers = startingAt(machines, "start")?;
+	val prefixed = startingAt(machines, "prefix")?;
+	return Ok(Tables(first: first, operators: operators, keywords: keywords, operand: operand, numbers: numbers, prefixed: prefixed));
+}
+
+// startingAt returns the machine whose first state is id, ready to run.
+fn startingAt(machines: Map<string, Machine>, id: string) Result<Machine, string> {
+	for _, m in machines {
+		if m.states[0].id == id {
+			var found = m;
+			found.build().mapErr(e => "a figure of numbers: " + e)?;
+			return Ok(found);
+		}
+	}
+	return Err(`no figure is a machine that starts at ${id}`);
+}
+
+// variants returns the variants of the enum in Gloss source.
+fn variants(code: string) List<string> {
+	var out: List<string> = [];
+	for l in code.split("\n") {
+		val name = l.trim().cut(",").unwrap(("", "")).0;
+		if name != "" && l.startsWith("\t") && !name.startsWith("//") {
+			out.push(name);
+		}
+	}
+	return out;
+}
+
+// differ says what two sets of names do not share.
+fn differ(what: string, page: List<string>, source: List<string>) List<string> {
+	var out: List<string> = [];
+	for s in source {
+		if !page.contains(s) {
+			out.push(`${what}: the source has ${s} and the pages do not`);
+		}
+	}
+	for p in page {
+		if !source.contains(p) {
+			out.push(`${what}: the pages have ${p} and the source does not`);
+		}
+		if page.count(q => q == p) > 1 {
+			out.push(`${what}: the pages have ${p} twice`);
+		}
+	}
+	return out;
+}
+
+// compareTables holds the pages' complete tables to the source.
+fn compareTables(root: string, pages: List<Page>) Result<List<string>, string> {
+	var wrong: List<string> = [];
+	val lexer = fs.readText(fs.join(root, lexerFile)).mapErr(e => e.error())?;
+
+	// Every kind, each shown by a sample that gives it.
+	val source = variants(quoted(root, tokenFile, "TokenKind")?);
+	var listed: List<string> = [];
+	for r in rowsOf(pages, "kinds")? {
+		val kind = one(r[0])?;
+		listed.push(kind);
+		val sample = codeOf(r[1]).first().unwrap("").replace("\\n", "\n");
+		if kind != "EOF" && !realTokens(sample).any(t => t.kind == kind) {
+			wrong.push(`the kinds: the sample ${text.quote(sample)} gives no ${kind}`);
+		}
+	}
+	// Those the lexer does not give: the parser gives some, by remap and
+	// splitCurrent, and nothing the others.
+	val parser = fs.readText(fs.join(root, parserFile)).mapErr(e => e.error())?;
+	var byParser: List<string> = [];
+	for m in regex.must(`(?:remap|splitCurrent)\((\w+)(?:, 1, (\w+))?`).findAll(parser) {
+		byParser.push(m.groupAt(1).unwrap(""), m.groupAt(2).unwrap(""));
+	}
+	var given: List<string> = [];
+	for r in rowsOf(pages, "kinds-parser")? {
+		val kind = one(r[0])?;
+		listed.push(kind);
+		given.push(kind);
+		if !byParser.contains(kind) {
+			wrong.push(`the kinds: ${parserFile} gives no token the kind ${kind}`);
+		}
+	}
+	for r in rowsOf(pages, "kinds-unused")? {
+		for kind in codeOf(r[0]) {
+			listed.push(kind);
+			given.push(kind);
+			if byParser.contains(kind) || regex.must(`(push|consume|consumeN|consumeOr)\([^)\n]*\b${kind}\b`).matches(lexer) {
+				wrong.push(`the kinds: ${kind} is given to a token, and a page says it never is`);
+			}
+		}
+	}
+	wrong.push(...differ("the kinds", listed, source));
+
+	// The keywords: those of keyword(), and the literals of readIdent.
+	val kw = regex.must(`"(\w+)"\s*=> Some\((\w+)\)`).findAll(quoted(root, tokenFile, "keyword")?).map(m => m.groupAt(1).unwrap("") + " " + m.groupAt(2).unwrap("")).collect();
+	val lits = regex.must(`"(\w+)"\s*=> TokenKind\.(\w+)`).findAll(quoted(root, lexerFile, "Lexer.readIdent")?).map(m => m.groupAt(1).unwrap("") + " " + m.groupAt(2).unwrap("")).collect();
+	var words: List<string> = [];
+	for r in rowsOf(pages, "keywords")? {
+		words.push(one(r[0])? + " " + one(r[1])?);
+	}
+	wrong.push(...differ("the keywords", words, kw.concat(lits)));
+
+	// The kinds that end an operand.
+	val ends = regex.must(`prev == (\w+)`).findAll(quoted(root, lexerFile, "endsOperand")?).map(m => m.groupAt(1).unwrap("")).collect();
+	var operand: List<string> = [];
+	for r in rowsOf(pages, "operand")? {
+		operand.push(...codeOf(r[0]));
+	}
+	wrong.push(...differ("the operand kinds", operand, ends));
+
+	// The kinds that may be names.
+	val like = quoted(root, tokenFile, "isNameLike")?;
+	val arm = like.cut("match kind {").unwrap(("", "")).1.cut("=>").unwrap(("", "")).0;
+	val likes = arm.split("|").map(s => s.trim()).collect();
+	var names: List<string> = [];
+	for r in rowsOf(pages, "name-like")? {
+		names.push(...codeOf(r[0]));
+	}
+	wrong.push(...differ("the kinds that may be names", names, likes));
+	// The kinds that end a bare line, the same in both checks.
+	val bare = regex.must(`SemiColon => semis \+= 1,\s*([^=]*)=> bare`).find(quoted(root, "compiler/lib/syntax/semis.gl", "usesSemicolons")?).map(m => m.groupAt(1).unwrap("")).unwrap("");
+	val bare2 = regex.must(`match last \{\s*([^=]*)=> return Some`).find(quoted(root, "compiler/lib/syntax/semis.gl", "firstBareLine")?).map(m => m.groupAt(1).unwrap("")).unwrap("");
+	val kindsIn = (s: string) => s.split("|").map(k => k.trim().trimPrefix("TokenKind.")).collect();
+	var ending: List<string> = [];
+	for r in rowsOf(pages, "bare")? {
+		ending.push(...codeOf(r[0]));
+	}
+	wrong.push(...differ("the kinds that end a bare line", ending, kindsIn(bare)));
+	wrong.push(...differ("the kinds that end a bare line (firstBareLine)", ending, kindsIn(bare2)));
+	return Ok(wrong);
+}
+
+// compareCases holds the tables of edge cases to the compiler's lexer:
+// {{check cases}}, an input and the tokens it gives, as kinds or as
+// their text, and {{check angle}}, an input and what its first < is.
+fn compareCases(root: string, pages: List<Page>) Result<List<string>, string> {
+	var wrong: List<string> = [];
+	for r in rowsOf(pages, "cases")? {
+		val src = inputOf(r[0]);
+		val want = codeOf(r[1]);
+		val real = realTokens(src).filter(t => !(["Whitespace", "Comment", "EOF"].contains(t.kind) && !want.contains(t.kind))).collect();
+		var ok = len(real) == len(want);
+		for i, t in real {
+			ok = ok && (t.kind == want[i] || src[t.start:t.end] == want[i]);
+		}
+		if !ok {
+			wrong.push(`an edge case: ${text.quote(src)} gives ${says(src, real)}, not ${text.join(want, " ")}`);
+		}
+	}
+	for r in rowsOf(pages, "angle")? {
+		val src = inputOf(r[0]);
+		val at = src.indexOf("<").unwrap(0);
+		val element = realTokens(src).any(t => t.start == at && ["ElementOpenStart", "FragmentOpen"].contains(t.kind));
+		if element != r[1].contains("an element") {
+			wrong.push(`an edge case: the < of ${text.quote(src)} is not ${r[1]}`);
+		}
+	}
+	// {{check semis}}: a file, and whether it is of today's Gloss.
+	for r in rowsOf(pages, "semis")? {
+		var src = inputOf(r[0]);
+		if val Some((n, _)) = r[0].cut(" chained lines") {
+			src = "\t.a()\n".repeat(int.parse(n).unwrap(0)) + "\t.b();\n";
+		}
+		if syntax.usesSemicolons(src, syntax.tokenize(src)) != (r[1] == "today's") {
+			wrong.push(`an edge case: the file ${text.quote(src)} does not count as ${r[1]}`);
+		}
+	}
+	// {{check tests}}: a test, and the directory it is in.
+	for r in rowsOf(pages, "tests")? {
+		val c = codeOf(r[0]);
+		val dir = fs.join(root, c[1]);
+		if !glossFiles(dir).any(f => fs.readText(f).unwrap("").contains("fn " + c[0] + "(")) {
+			wrong.push(`a page names the test ${c[0]}, which ${c[1]} does not have`);
+		}
+	}
+	if glossFiles(fs.join(root, "compiler/lib/syntax")).any(f => f.endsWith("_test.gl")) {
+		wrong.push("compiler/lib/syntax has tests of its own: pages/lexer-cost.md says it has none");
+	}
+	return Ok(wrong);
+}
+
+// inputOf is the input a cell writes: its code, with a line break if it
+// says so, or nothing for a file it calls empty. Bytes are written \xNN
+// and \r\n in a cell that calls them bytes.
+fn inputOf(cell: string) string {
+	var src = codeOf(cell).first().unwrap("");
+	if cell.contains("bytes ") {
+		src = unescape(src);
+	}
+	return if cell.contains("and a line break") { src + "\n" } else { src };
+}
+
+// A Compared is how much the pages' lexer was compared with the
+// compiler's.
+struct Compared {
+	files: int,
+	bytes: int,
+	inputs: int,
+	wrong: List<string>,
+}
+
+// compareLexers runs both over every operator-like string of up to three
+// bytes, every number-like one of up to five, the .gl files of the tree,
+// and generated input. It also holds the lexer to what the pages promise
+// of it: its tokens cover the source, in order, and end with one EOF.
+fn compareLexers(root: string, t: *Tables, modes: Option<Machine>) Compared {
+	var c = Compared(files: 0, bytes: 0, inputs: 0, wrong: []);
+	val try = (src: string, from: string) => {
+		c.inputs++;
+		if len(c.wrong) > 9 {
+			return;
+		}
+		val real = realTokens(src);
+		val mine = modelTokens(t, src);
+		if !same(real, mine) {
+			var i = 0;
+			for i < min(len(real), len(mine)) && real[i].start == mine[i].start && real[i].end == mine[i].end && real[i].kind == mine[i].kind {
+				i++;
+			}
+			val show = (ts: List<Tok>) => if i < len(ts) { `${ts[i].kind} ${text.quote(src[ts[i].start:min(ts[i].end, ts[i].start + 40)])} at ${ts[i].start}` } else { "nothing" };
+			c.wrong.push(`${from}: the compiler's lexer gives ${show(real)}, and the pages' rules ${show(mine)}`);
+		}
+		var at = 0;
+		for tok in real {
+			if tok.start != at || tok.end < tok.start || (tok.end == tok.start && tok.kind != "EOF" && tok.kind != "Error") {
+				c.wrong.push(`${from}: the tokens do not cover the source at ${at}`);
+				return;
+			}
+			at = tok.end;
+		}
+		if at != len(src) || real[len(real) - 1].kind != "EOF" {
+			c.wrong.push(`${from}: the tokens end at ${at} of ${len(src)} bytes`);
+		}
+	};
+	// Every byte alone, and beside each other byte.
+	for i in 256 {
+		for j in 256 {
+			try(string(Bytes([u8(i), u8(j)])), fmt.sprintf("bytes %02x %02x", i, j));
+		}
+	}
+	val each = (alphabet: string, n: int, before: string) => {
+		var total = 1;
+		for _ in n {
+			total *= len(alphabet);
+		}
+		for k in total {
+			var s = before;
+			var m = k;
+			for _ in n {
+				s += alphabet[m % len(alphabet):m % len(alphabet) + 1];
+				m /= len(alphabet);
+			}
+			try(s, text.quote(s));
+		}
+	};
+	each("!#$%&*+,-./:;<=>?@^|~a1 ", 3, "");
+	each("!%&*+-./:<=>?^|", 3, "a");
+	each("01af_xobe.p+i", 5, "");
+	each("<>/{}a =\"'`$\\\n", 4, "<a>");
+	for dir in ["compiler", "std", "prelude", "sys", "ui", "runtime", "docs/byexample/examples"] {
+		for path in glossFiles(fs.join(root, dir)) {
+			if val Ok(src) = fs.readText(path) {
+				c.files++;
+				c.bytes += len(src);
+				try(src, path);
+			}
+		}
+	}
+	var seed: u64 = 20261225;
+	val rand = (n: int) => {
+		seed ^= seed << 13;
+		seed ^= seed >> 7;
+		seed ^= seed << 17;
+		return int(seed % u64(n));
+	};
+	val pieces = ["<a>", "</a>", "<", ">", "/>", "</", "<>", "</>", "<b c=\"d\"", "{", "}", "${", "`", "\\", "$", "\"", "'", "/*", "*/", "//", "\n", " ", "\t", "a", "Ab", "return", "opaque", "struct", "type", "1", "0x", "0x1.8", "1e", ".", ".5", "...", "i", "_", "-", "=", "=>", "&^=", ">>=", "<<", "?.", "#embed(", "#build", "#", "é", "\xff", "\x80", "\xe2", "\x00", "(", ")", "]", ",", ";", "as", "range", "true", "|>", "@"];
+	var taken: Map<string, bool> = {};
+	for k in 60000 {
+		var s = "";
+		for _ in 1 + rand(14) {
+			s += pieces[rand(len(pieces))];
+		}
+		try(s, text.quote(s));
+		if val Some(m) = modes {
+			for st in modelSteps(t, s) {
+				if st.event != "" && (st.from != st.to || st.from != "code") {
+					taken[`${st.from} ${st.event} ${st.to}`] = true;
+				}
+			}
+		}
+	}
+	// The figure of the modes has every change of mode seen, and no
+	// other.
+	if val Some(m) = modes {
+		var drawn: List<string> = [];
+		for e in m.edges {
+			for ev in e.events.words() {
+				drawn.push(`${e.from} ${ev} ${e.to}`);
+			}
+		}
+		for x in differ("the figure of the modes", drawn, taken.keys().collect()) {
+			c.wrong.push(x.replace("the source", "the lexer"));
+		}
+	}
+	return c;
+}
+
+// A Covered is a line of coverage.txt: a package's directory and what
+// teaches it: a page, "planned: part N" or "not taught: why".
+struct Covered {
+	dir: string,
+	by: string,
+}
+
+// The directories whose packages coverage.txt lists.
+const roots = ["compiler/lib", "compiler/bin", "runtime/lib", "sys/lib", "prelude/lib"];
+
+fn readCoverage() Result<List<Covered>, string> {
+	val src = fs.readText("coverage.txt").mapErr(e => e.error())?;
+	var out: List<Covered> = [];
+	for l in src.lines() {
+		if l.trim() == "" || l.startsWith("#") {
+			continue;
+		}
+		val dir, by = l.trim().cut(" ").okOr(`coverage.txt: ${l}: a directory and what teaches it`)?;
+		out.push(Covered(dir: dir, by: by.trim()));
+	}
+	return Ok(out);
+}
+
+// packageDirs returns the directories under roots that hold .gl or .s
+// files, less what is only tests' data.
+fn packageDirs(root: string) List<string> {
+	var seen: Map<string, bool> = {};
+	for r in roots {
+		for e in fs.walk(fs.join(root, r), "**").collect().unwrap([]) {
+			if !e.isDir() && (e.path.endsWith(".gl") || e.path.endsWith(".s")) && !e.path.contains("/testdata/") {
+				seen[fs.relative(root, fs.dir(e.path)).unwrap("")] = true;
+			}
+		}
+	}
+	return seen.keys().collect().sortedBy(text.compare);
+}
+
+fn compareCoverage(root: string, cov: List<Covered>, pages: List<Page>) List<string> {
+	var wrong = differ("coverage.txt", cov.map(c => c.dir).collect(), packageDirs(root)).map(s => s.replace("the pages have", "it has").replace("the pages do not", "it does not")).collect();
+	val planned = regex.must(`^planned: (part [1-8]|also needed)$`);
+	for c in cov {
+		if !pages.any(p => p.slug == c.by) && !planned.matches(c.by) && !(c.by.startsWith("not taught: ") && len(c.by) > 14) {
+			wrong.push(`coverage.txt: ${c.dir}: ${c.by} is no page, no "planned: part N" and no "not taught: reason"`);
+		}
+	}
+	return wrong;
+}
