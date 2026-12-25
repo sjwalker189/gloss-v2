@@ -480,6 +480,10 @@ is an error. After the words that an expression may follow, such as
 named is called without type arguments, `yield(1)`, and with them after a
 dot, `gen.yield<int>(1)`.
 
+A statement that starts with `break`, `const`, `continue`, `defer`, `enum`,
+`for`, `return`, `type` or `var` is always the statement of that word. A
+function so named is called where an expression stands, `_ = defer(1);`.
+
 ```gloss-error
 fn range(n: int) int { n }
 
