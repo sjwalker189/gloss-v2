@@ -31,10 +31,17 @@ This page and the others of the specimen are not a part of the site. They show e
 7 -
 ```
 
-```layout 12 of=compiler/lib/syntax/token.gl:Token | A record whose names are held to a struct of the source.
+```layout 12 of=compiler/lib/syntax/token.gl:Token | A record held to a struct of the source: its names, their offsets and its size.
 4 kind : one byte, and three of padding
 4 start
 4 len
+```
+
+```layout 24 of=docs/internals/running/main.gl:Shape | The same for an enum, by the names of the compiler's slots.
+8 _0
+8 _1
+1 _tag
+7 -
 ```
 
 ```layout 128 down from=-128 | A stack frame, with the highest address first.

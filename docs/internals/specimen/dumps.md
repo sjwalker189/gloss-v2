@@ -52,6 +52,12 @@ Each of these is made by the tree's own toolchain when the page is.
 
 {{dump asm runtime.divRoundUp of runtime | | A function of a package.}}
 
+{{dump ssa divRoundUp lower of runtime on linux/amd64 | | A function of a package after a pass.}}
+
+{{dump asm Point.move in specimen/point.gl | | A method, by its type and its name.}}
+
+{{dump tree Point.move in specimen/point.gl :: FnDecl :: SelfParam | | The start of its syntax tree.}}
+
 ## Files
 
 {{dump archive | | The archive.}}

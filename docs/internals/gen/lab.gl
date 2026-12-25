@@ -9,7 +9,9 @@ package main;
 //
 // The tools are run by hand, not by gloss build: each compilation is a
 // fresh process whose output nothing keeps, so a setting that is not a
-// part of the build cache's key (GLOSS_SSAFUNC) can leave nothing there.
+// part of the build cache's key (GLOSS_SSAFUNC) can leave nothing there,
+// nor can the listing of a large package fill it. They get the flags that
+// gloss build gives them.
 // The packages that a program imports do come from the cache, built as
 // any build builds them, but with -trimpath, so that what they hold does
 // not depend on where this tree is. What a run gives is kept while the
@@ -98,6 +100,92 @@ impl Lab {
 		});
 	}
 
+	// compiler is glossc for a machine, with the flags of every compile.
+	fn compiler(self, dir: string, machine: string, path: string, trim: string, cfg: string, to: string, flags: List<string>) process.Command {
+		// (Code for macOS is made for an executable that may be loaded
+		// anywhere.)
+		val shared = if machine.startsWith("darwin") { ["-shared"] } else { [] };
+		return self.command(dir, machine, fs.join(self.tools, "glossc"), "-p", path, "-c=1", "-trimpath", trim, ...shared, "-importcfg", cfg, "-pack", "-o", to, ...flags);
+	}
+
+	// packageOf is a package of the tree: its import path as the compiler
+	// has it, its directory, and the names of its files for a machine,
+	// those in assembly last, a line for each.
+	fn packageOf(self, pkg: string, machine: string) Result<(string, string, List<string>, List<string>), string> {
+		val all = self.once(`package ${pkg} ${machine}`, () => {
+			val out = self.command(self.root, machine, "gloss", "list", "-f", "{{.ImportPath}}\n{{.Dir}}\n{{.GoFiles}}\n{{.SFiles}}\n{{.EmbedFiles}}", pkg).run().mapErr(e => `the package ${pkg}: ${failure(e)}`)?;
+			return Ok(out.stdout);
+		})?;
+		val ls = all.split("\n").collect();
+		val list = (i: int) => ls.get(i).unwrap("").trimPrefix("[").trimSuffix("]").words().collect();
+		if len(list(2)) == 0 {
+			return Err(`the package ${pkg} has no files for ${machine}`);
+		}
+		if len(list(4)) > 0 {
+			return Err(`the package ${pkg} embeds files, which the generator does not compile by hand`);
+		}
+		return Ok((ls[0], ls[1], list(2), list(3)));
+	}
+
+	// compilePackage compiles a package of the tree as gloss build does,
+	// with more flags and variables, and returns all that the compiler
+	// prints. Nothing of it goes to the build cache; the packages that it
+	// imports come from there.
+	fn compilePackage(self, pkg: string, machine: string, flags: List<string>, env: List<(string, string)>) Result<string, string> {
+		val path, from, files, asm = self.packageOf(pkg, machine)?;
+		val osName, arch = machine.cut("/").unwrap((machine, ""));
+		val dir = fs.join(self.dir, "package-" + path.replace("/", "-") + "." + machine.replace("/", "."));
+		val more = self.once(`prepare ${path} ${machine}`, () => {
+			fs.mkdir(dir).mapErr(e => e.error())?;
+			val out = self.command(self.root, machine, "gloss", "list", "-trimpath", "-deps", "-export", "-f", "{{if .Export}}packagefile {{.ImportPath}}={{.Export}}{{end}}", pkg).run().mapErr(e => `the packages that ${pkg} imports, for ${machine}: ${failure(e)}`)?;
+			fs.write(fs.join(dir, "importcfg"), text.join(out.stdout.lines().filter(l => l != "" && !l.startsWith(`packagefile ${path}=`)), "\n") + "\n").mapErr(e => e.error())?;
+			if len(asm) == 0 {
+				return Ok("");
+			}
+			// The functions that are written in assembly.
+			fs.write(fs.join(dir, "go_asm.h"), "").mapErr(e => e.error())?;
+			val level = if arch == "amd64" { ["-D", "GOAMD64_v1"] } else { [] };
+			val shared = if osName == "darwin" { ["-shared"] } else { [] };
+			self.command(from, machine, fs.join(self.tools, "glossasm"), "-p", path, "-I", dir, "-I", fs.join(self.root, "pkg", "include"), "-D", "GOOS_" + osName, "-D", "GOARCH_" + arch, ...shared, "-std", ...level, "-gensymabis", "-o", fs.join(dir, "symabis"), ...asm.map(f => "./" + f).collect()).mergeOutput().run().mapErr(e => `the assembly of ${pkg} for ${machine}: ${failure(e)}`)?;
+			return Ok(fs.join(dir, "symabis"));
+		})?;
+		return self.once(`compile ${path} ${machine} ${text.join(flags, " ")} ${env}`, () => {
+			val name = fs.join(dir, fmt.sprintf("scratch%d.a", scratch.add(1)));
+			val abi: List<string> = if more == "" { [] } else { ["-symabis", more] };
+			var c = self.compiler(dir, machine, path, `${from}=>${path};${dir}=>`, "importcfg", name, ["-std", "-nolocalimports", ...abi, ...flags, ...files.map(f => fs.join(from, f)).collect()]);
+			for kv in env {
+				c = c.env(kv.0, kv.1);
+			}
+			val out = c.mergeOutput().run().mapErr(e => `compiling ${pkg} for ${machine}: ${failure(e)}`)?;
+			_ = fs.remove(name);
+			return Ok(out.stdout);
+		});
+	}
+
+	// sizesOf gives what the compiler knows of the structs of the package
+	// that a file is in, or of one of this directory's programs, from the header that it writes for assembly: NAME__size, and the
+	// offset of each field as NAME_FIELD. Generic structs are not in it.
+	fn sizesOf(self, file: string, machine: string) Result<Map<string, int>, string> {
+		val pkg = "./" + fs.dir(file);
+		val own = file.cutPrefix("docs/internals/");
+		val all = self.once(`sizes ${own.unwrap(pkg)} ${machine}`, () => {
+			val to = fs.join(self.dir, fmt.sprintf("sizes%d.h", scratch.add(1)));
+			_ = match own {
+				Some(program) => self.compile(program, machine, ["-asmhdr", to], []),
+				None => self.compilePackage(pkg, machine, ["-c=4", "-asmhdr", to], []),
+			}?;
+			return fs.readText(to).mapErr(e => e.error());
+		})?;
+		var out: Map<string, int> = {};
+		for l in all.lines() {
+			val w = l.words().collect();
+			if len(w) == 3 && w[0] == "#define" && !w[1].startsWith("const_") {
+				out[w[1]] = int.parse(w[2]).unwrap(-1);
+			}
+		}
+		return Ok(out);
+	}
+
 	// compile runs glossc on a program, with more flags and variables, and
 	// returns all it prints.
 	fn compile(self, program: string, machine: string, flags: List<string>, env: List<(string, string)>) Result<string, string> {
@@ -106,7 +194,7 @@ impl Lab {
 		return self.once(`compile ${program} ${machine} ${text.join(flags, " ")} ${env}`, () => {
 			// Every run has an archive of its own: several run at once.
 			val name = fmt.sprintf("scratch%d.a", scratch.add(1));
-			var c = self.command(dir, machine, fs.join(self.tools, "glossc"), "-p", "main", "-c=1", "-trimpath", dir + "=>", "-importcfg", cfg, "-pack", "-o", name, ...flags, fs.base(program));
+			var c = self.compiler(dir, machine, "main", dir + "=>", cfg, name, [...flags, fs.base(program)]);
 			for kv in env {
 				c = c.env(kv.0, kv.1);
 			}
@@ -123,18 +211,21 @@ impl Lab {
 		val cfg = self.imports(program, machine)?;
 		return self.once(`archive ${program} ${machine} ${flags}`, () => {
 			val name = "program" + text.join(flags, "") + "." + machine.replace("/", ".") + ".a";
-			self.command(dir, machine, fs.join(self.tools, "glossc"), "-p", "main", "-c=1", "-trimpath", dir + "=>", "-importcfg", cfg, "-pack", "-o", name, ...flags, fs.base(program)).mergeOutput().run().mapErr(e => `compiling ${program} for ${machine}: ${failure(e)}`)?;
+			self.compiler(dir, machine, "main", dir + "=>", cfg, name, [...flags, fs.base(program)]).mergeOutput().run().mapErr(e => `compiling ${program} for ${machine}: ${failure(e)}`)?;
 			return Ok(fs.join(dir, name));
 		});
 	}
 
-	// executable is the file of a program that is linked.
+	// executable is the file of a program that is linked. Its build ID has
+	// the length of a real one, which is made from the bytes of the tools.
 	fn executable(self, program: string, machine: string, flags: List<string>) Result<string, string> {
 		val from = self.archive(program, machine, flags)?;
 		val dir = self.place(program)?;
 		return self.once(`link ${program} ${machine} ${flags}`, () => {
 			val name = fs.base(from).trimSuffix(".a");
-			self.command(dir, machine, fs.join(self.tools, "glosslink"), "-importcfg", self.imports(program, machine)?, "-o", name, from).mergeOutput().run().mapErr(e => `linking ${program} for ${machine}: ${failure(e)}`)?;
+			val pie = if machine.startsWith("darwin") { ["-buildmode=pie"] } else { [] };
+			val id = text.join(["", "", "", ""].map(_ => "made-by-the-internals"[:20]), "/");
+			self.command(dir, machine, fs.join(self.tools, "glosslink"), ...pie, "-buildid=" + id, "-importcfg", self.imports(program, machine)?, "-o", name, from).mergeOutput().run().mapErr(e => `linking ${program} for ${machine}: ${failure(e)}`)?;
 			return Ok(fs.join(dir, name));
 		});
 	}

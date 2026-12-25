@@ -53,10 +53,35 @@ impl Asked {
 		return if self.plain { ["-N", "-l"] } else { [] };
 	}
 
-	// linkName is the compiler's name of a function: a name without a
-	// package is the program's.
-	fn linkName(self, name: string) string {
-		return if name.contains(".") || self.of != "" { name } else { "main." + name };
+	// path is the import path of the package that is shown.
+	fn path(self, lab: *Lab) Result<string, string> {
+		return if self.of == "" { Ok("main") } else { lab.packageOf(self.of, self.machine).map(p => p.0) };
+	}
+
+	// names are the names that the compiler may have for a function, or a
+	// method Type.name, inside its package: a method whose self is a
+	// reference is (*Type).name, and one that is pub begins with a capital
+	// there. The package may stand before it.
+	fn names(self, path: string, name: string) List<string> {
+		val short = name.trimPrefix(path + ".");
+		if short.startsWith("(") {
+			return [short];
+		}
+		var out: List<string> = [];
+		val typ, last = short.cut(".").unwrap(("", short));
+		for n in [last, last[:1].toUpper() + last[1:]] {
+			for full in if typ == "" { [n] } else { [`${typ}.${n}`, `(*${typ}).${n}`] } {
+				if !out.contains(full) {
+					out.push(full);
+				}
+			}
+		}
+		return out;
+	}
+
+	// linkNames are its names among the symbols.
+	fn linkNames(self, path: string, name: string) List<string> {
+		return self.names(path, name).map(n => path + "." + n).collect().concat([name]);
 	}
 }
 
@@ -113,22 +138,11 @@ fn init() {
 	}));
 }
 
-// The stages whose numbers move with any change of the packages that a
-// program is linked with: offsets, sizes and addresses. The site's check
-// compares the rest of their text.
-const moving = ["export", "archive", "object", "symbols", "elf", "macho"];
-
-// output is what the compiler prints of a program with a flag, or of a
-// package of the tree. (A package is built by gloss build, whose cache
-// has the flags in its keys.)
-fn output(lab: *Lab, a: Asked, flag: string) Result<string, string> {
-	if a.of == "" {
-		return lab.compile(a.program, a.machine, [flag, ...a.flags()], []);
-	}
-	return lab.once(`package ${a.of} ${a.machine} ${flag} ${a.plain}`, () => {
-		val o = lab.command(lab.dir, a.machine, "gloss", "build", "-trimpath", "-o", "/dev/null", "-gcflags=" + a.of + "=-c=1 " + text.join([flag, ...a.flags()], " "), a.of).mergeOutput().run().mapErr(e => `building ${a.of} for ${a.machine}: ${failure(e)}`)?;
-		return Ok(o.stdout);
-	});
+// output is what the compiler prints of a program, or of a package of the
+// tree, with more flags and variables.
+fn output(lab: *Lab, a: Asked, flags: List<string>, env: List<(string, string)> = []) Result<string, string> {
+	val all = flags.concat(a.flags());
+	return if a.of == "" { lab.compile(a.program, a.machine, all, env) } else { lab.compilePackage(a.of, a.machine, all, env) };
 }
 
 // (The checker and the unit's writer keep state in variables of their
@@ -168,20 +182,42 @@ fn front(lab: *Lab, a: Asked) Result<Front, string> {
 }
 
 // dumpTree: the syntax tree, a line for each node with its offsets and
-// for each token. {{dump tree}}, or {{dump tree area}} for a function.
+// for each token. {{dump tree}}, or {{dump tree area}} for a function, and
+// {{dump tree Point.move}} for a method.
 fn dumpTree(lab: *Lab, a: Asked) Result<string, string> {
 	val all = cst.dump(cst.parse(programSource(a.program)?));
 	if a.word(0) == "" {
 		return Ok(all);
 	}
+	val typ, name = a.word(0).cut(".").unwrap(("", a.word(0)));
 	val ls = all.split("\n").collect();
+	val deep = (l: string) => len(l) - len(l.trimStart());
+	var inside = ""; // the type whose impl block this is
 	for i, l in ls {
-		if l.startsWith("  FnDecl ") {
+		val node = l.trimStart();
+		if deep(l) == 2 {
+			inside = "";
+		}
+		if node.startsWith("ExtendDecl ") {
+			// (impl T, or impl I for T: the type is the first name, or the
+			// first after for.)
+			for t in ls[i + 1:].map(t => t.trimStart()) {
+				if t.startsWith("LBrace ") {
+					break;
+				}
+				if t.startsWith("For ") {
+					inside = "";
+				} else if val Some(n) = t.cutPrefix("TypeIdent ") {
+					inside = if inside == "" { n.trimChars("\"") } else { inside };
+				}
+			}
+		}
+		if node.startsWith("FnDecl ") && inside == typ && (typ != "" || deep(l) == 2) {
 			var end = i + 1;
-			for end < len(ls) && ls[end].startsWith("   ") {
+			for end < len(ls) && deep(ls[end]) > deep(l) {
 				end++;
 			}
-			if ls[i:end].any(l => l == `    Ident "${a.word(0)}"`) {
+			if ls[i:end].any(t => t == " ".repeat(deep(l) + 2) + `Ident "${name}"`) {
 				return Ok(text.dedent(text.join(ls[i:end], "\n")));
 			}
 		}
@@ -233,9 +269,10 @@ fn dumpExport(lab: *Lab, a: Asked) Result<string, string> {
 // dumpIr: the back end's tree of a function before or after a step:
 // {{dump ir area before walk}}.
 fn dumpIr(lab: *Lab, a: Asked) Result<string, string> {
-	val out = output(lab, a, "-W=2")?;
-	val name = a.word(0);
+	val out = output(lab, a, ["-W=2"])?;
 	val step = a.rest(1);
+	val names = a.names(a.path(lab)?, a.word(0));
+	val name = names.find(n => out.contains(` ${n}` + "\n")).unwrap(names[0]);
 	val head = regex.must(`^(before|after) .* \S+$`);
 	var taken: List<string> = [];
 	var steps: List<string> = [];
@@ -253,34 +290,39 @@ fn dumpIr(lab: *Lab, a: Asked) Result<string, string> {
 	if len(taken) == 0 {
 		return Err(`the compiler prints no tree of ${name} ${step}, only ${text.join(steps, ", ")}`);
 	}
-	return Ok(text.join(taken, "\n") + "\n");
+	return Ok(movesLines(a, text.join(taken, "\n") + "\n"));
 }
 
 // dumpNotes: lines that the compiler prints of its decisions, those that
 // have the words asked for.
 fn dumpNotes(lab: *Lab, a: Asked, flag: string) Result<string, string> {
-	val out = output(lab, a, flag)?;
+	val out = output(lab, a, [flag])?;
 	val ls = out.lines().filter(l => l.contains(a.rest(0))).collect();
-	return if len(ls) == 0 { Err(`no line of ${flag} has ${a.rest(0)}`) } else { Ok(text.join(ls, "\n") + "\n") };
+	return if len(ls) == 0 { Err(`no line of ${flag} has ${a.rest(0)}`) } else { Ok(movesLines(a, text.join(ls, "\n") + "\n")) };
 }
 
 // dumpSsa: a function in SSA after a pass: {{dump ssa area late opt}};
 // "start" is before the first, and "genssa" the instructions made from
 // it.
 fn dumpSsa(lab: *Lab, a: Asked) Result<string, string> {
-	if a.of != "" {
-		return Err("ssa is for the programs of running/, not of a package");
-	}
-	val name = a.word(0);
 	val pass = a.rest(1);
-	val out = lab.compile(a.program, a.machine, a.flags(), [("GLOSS_SSAFUNC", name + "+"), ("GLOSS_SSADIR", lab.dir)])?;
+	var name = a.word(0);
+	var out = "";
+	for n in a.names(a.path(lab)?, name) {
+		if !out.contains("compiling " + name + "\n") {
+			name = n;
+			out = output(lab, a, [], [("GLOSS_SSAFUNC", name + "+"), ("GLOSS_SSADIR", lab.dir)])?;
+		}
+	}
 	val began = regex.must(`^  pass (.*) begin$`);
 	val ended = regex.must(`^  pass (.*) end`);
 	var at = "";
 	var taken: List<string> = [];
 	var passes = ["start"];
 	for l in out.split("\n") {
-		if l == "compiling " + name {
+		if l.endsWith("compiling " + name) {
+			// (For a package, whose sources it does not find under their
+			// short paths, it says so first, and ends no line.)
 			at = "start";
 		} else if l == "genssa " + name {
 			at = "genssa";
@@ -299,14 +341,26 @@ fn dumpSsa(lab: *Lab, a: Asked) Result<string, string> {
 	if len(taken) == 0 {
 		return Err(`the compiler prints no SSA of ${name} after ${text.quote(pass)}, only after ${text.join(passes, ", ")}`);
 	}
-	return Ok(text.join(taken, "\n").trimEnd() + "\n");
+	return Ok(movesLines(a, text.join(taken, "\n").trimEnd() + "\n"));
+}
+
+// lineOf is the first line that is the one looked for, for the first name
+// that has one.
+fn lineOf(ls: List<string>, names: List<string>, fits: fn(string, string) bool) Option<int> {
+	for n in names {
+		if val Some(i) = ls.findIndex(l => fits(l, n)) {
+			return Some(i);
+		}
+	}
+	return None;
 }
 
 // listingOf is the compiler's own listing of a function, -S.
 fn listingOf(lab: *Lab, a: Asked, name: string) Result<List<string>, string> {
-	val all = output(lab, a, "-S")?;
+	val all = output(lab, a, ["-S"])?;
 	val ls = all.split("\n").collect();
-	val from = ls.findIndex(l => l.startsWith(a.linkName(name) + " S")).okOr(`the compiler's listing has no ${a.linkName(name)}`)?;
+	val names = a.linkNames(a.path(lab)?, name);
+	val from = lineOf(ls, names, (l, n) => l.startsWith(n + " S")).okOr(`the compiler's listing has no ${names[0]}`)?;
 	var to = from + 1;
 	for to < len(ls) && ls[to].startsWith("\t") {
 		to++;
@@ -316,7 +370,7 @@ fn listingOf(lab: *Lab, a: Asked, name: string) Result<List<string>, string> {
 
 // dumpListing: it as it is: {{dump listing area}}.
 fn dumpListing(lab: *Lab, a: Asked) Result<string, string> {
-	return Ok(text.join(listingOf(lab, a, a.word(0))?, "\n") + "\n");
+	return Ok(movesLines(a, text.join(listingOf(lab, a, a.word(0))?, "\n") + "\n"));
 }
 
 // An Instruction is one of a function's: its offset, its bytes, the line
@@ -365,7 +419,7 @@ fn dumpAsm(lab: *Lab, a: Asked) Result<string, string> {
 			continue;
 		}
 		for var i = 0; i == 0 || i < len(x.bytes); i += 8 {
-			rows.push([fmt.sprintf("%04x", x.at + i), text.join(x.bytes[i:min(i + 8, len(x.bytes))], " "), if i == 0 { lineOf.replace(x.line, "") } else { "" }, if i == 0 { x.text } else { "" }]);
+			rows.push([fmt.sprintf("%04x", x.at + i), text.join(x.bytes[i:min(i + 8, len(x.bytes))], " "), if i == 0 { movesIf(a.of != "", lineOf.replace(x.line, "")) } else { "" }, if i == 0 { x.text } else { "" }]);
 		}
 	}
 	return Ok(aligned(rows) + text.join(relocs.map(r => r + "\n"), ""));
@@ -374,10 +428,9 @@ fn dumpAsm(lab: *Lab, a: Asked) Result<string, string> {
 // dumpPctab: one of the tables by program counter: {{dump pctab main
 // pctospadj}}: only the instructions where the value changes.
 fn dumpPctab(lab: *Lab, a: Asked) Result<string, string> {
-	val out = output(lab, a, "-d=pctab=" + a.word(1))?;
-	val head = `funcpctab ${a.linkName(a.word(0))} [valfunc=${a.word(1)}]`;
+	val out = output(lab, a, ["-d=pctab=" + a.word(1)])?;
 	val ls = out.split("\n").collect();
-	val from = ls.findIndex(l => l == head).okOr(`the compiler prints no table ${a.word(1)} of ${a.word(0)} (pctofile, pctoline, pctoinline, pctopcdata, pctospadj)`)?;
+	val from = lineOf(ls, a.linkNames(a.path(lab)?, a.word(0)), (l, n) => l == `funcpctab ${n} [valfunc=${a.word(1)}]`).okOr(`the compiler prints no table ${a.word(1)} of ${a.word(0)} (pctofile, pctoline, pctoinline, pctopcdata, pctospadj)`)?;
 	val change = regex.must(`^ *([0-9a-f]+) +(-?\d+) \d+ \((.*?)\)\t(.*)$`);
 	var rows = [["offset", "value", "at"]];
 	var bytes = "";
@@ -386,7 +439,7 @@ fn dumpPctab(lab: *Lab, a: Asked) Result<string, string> {
 			break;
 		}
 		if val Some(m) = change.find(l) {
-			rows.push([m.groupAt(1).unwrap("").padStart(4, '0'), m.groupAt(2).unwrap(""), m.groupAt(4).unwrap("").replace("\t", " ")]);
+			rows.push([m.groupAt(1).unwrap("").padStart(4, '0'), movesIf(a.of != "" && a.word(1) == "pctoline", m.groupAt(2).unwrap("")), m.groupAt(4).unwrap("").replace("\t", " ")]);
 		} else if l.startsWith("wrote ") {
 			// (Where it wrote them is an address of the compiler's.)
 			bytes = l.cut(" to ").unwrap((l, "")).0 + "\n";
@@ -401,11 +454,11 @@ fn dumpArchive(lab: *Lab, a: Asked) Result<string, string> {
 	val raw = readRaw(lab.archive(a.program, a.machine, a.flags())?)?;
 	if a.word(0) == "member" {
 		val m = membersOf(raw).find(m => m.name == a.word(1)).okOr(`the archive has no member ${a.word(1)}`)?;
-		return Ok(record(raw, m.at, [field(16, "name"), field(12, "date"), field(6, "owner", _ => "0"), field(6, "group", _ => "0"), field(8, "mode", _ => "644"), field(10, "size"), field(2, "end", _ => "a backquote and a line break")], m.at));
+		return Ok(record(raw, m.at, [field(16, "name"), field(12, "date"), field(6, "owner", _ => "0"), field(6, "group", _ => "0"), field(8, "mode", _ => "644"), moving(true, 10, "size"), field(2, "end", _ => "a backquote and a line break")], m.at));
 	}
 	var rows = [["offset", "size", "member"], ["0", "8", "!<arch> and a line break"]];
 	for m in membersOf(raw) {
-		rows.push([fmt.sprint(m.at), "60 + " + fmt.sprint(m.size), m.name]);
+		rows.push([movesIf(m.at != 8, fmt.sprint(m.at)), "60 + " + moves(fmt.sprint(m.size)), m.name]);
 	}
 	return Ok(aligned(rows));
 }
@@ -415,6 +468,10 @@ fn dumpObject(lab: *Lab, a: Asked) Result<string, string> {
 	val src = fs.readText(fs.join(lab.root, "compiler/lib/internal/objabi/reloctype.gl")).mapErr(e => e.error())?;
 	val names = regex.must(`(?m)^\t(r_\w+): RelocType = (\d+);`).findAll(src).map(m => (int.parse(m.groupAt(2).unwrap("")).unwrap(0), m.groupAt(1).unwrap("").toUpper())).collect();
 	val object = readObject(readRaw(lab.archive(a.program, a.machine, a.flags())?)?, names)?;
+	if a.word(0) == "symbol" && len(a.words) == 2 {
+		val name = a.linkNames("main", a.word(1)).find(n => object.show(["symbol", n]).isOk()).unwrap(a.word(1));
+		return object.show(["symbol", name]);
+	}
 	return object.show(a.words);
 }
 
@@ -443,10 +500,11 @@ fn dumpMacho(lab: *Lab, a: Asked) Result<string, string> {
 
 // linesOf takes the lines of a dump from the first that has a text to
 // the next that has another: "" is the first line, and "$" the last;
-// "+2" after a text is two lines more.
+// "+2" after a text is two lines more. What moves is not looked at.
 fn linesOf(all: string, first: string, last: string) Result<List<string>, string> {
 	val ls = all.trimEnd().split("\n").collect();
-	val i = if first == "" { 0 } else { ls.findIndex(l => l.contains(first)).okOr(`no line has ${text.quote(first)}`)? };
+	val fixed = ls.map(l => movesFixed(l)).collect();
+	val i = if first == "" { 0 } else { fixed.findIndex(l => l.contains(first)).okOr(`no line has ${text.quote(first)}`)? };
 	if last == "" {
 		return Ok([ls[i]]);
 	}
@@ -455,7 +513,7 @@ fn linesOf(all: string, first: string, last: string) Result<List<string>, string
 	}
 	val word, more = if last.startsWith("+") { ("", last[1:]) } else { last.cutLast(" +").unwrap((last, "0")) };
 	val extra = int.parse(more).mapErr(e => `${last}: not a number of lines`)?;
-	val n = if word == "" { 0 } else { ls[i:].findIndex(l => l.contains(word)).okOr(`no line has ${text.quote(word)} after the one with ${text.quote(first)}`)? };
+	val n = if word == "" { 0 } else { fixed[i:].findIndex(l => l.contains(word)).okOr(`no line has ${text.quote(word)} after the one with ${text.quote(first)}`)? };
 	return Ok(ls[i:min(i + n + 1 + extra, len(ls))].concat());
 }
 
@@ -490,21 +548,21 @@ impl Site {
 		if len(ls) > mostLines {
 			return self.bad(`{{dump ${spec[0]}}}: ${len(ls)} lines, and a page shows ${mostLines} at most: say which, by the first and the last`);
 		}
-		val body = text.dedent(text.join(ls, "\n")).trimEnd();
-		var markup = attr(body);
-		for p in fields[1].split(", ").filter(p => p != "") {
-			if !body.contains(p) {
-				self.wrong(`{{dump ${spec[0]}}}: the lines shown have no ${p} to point at`);
+		val marked = text.dedent(text.join(ls, "\n")).trimEnd();
+		val body = movesShown(marked);
+		val points = fields[1].split(", ").filter(p => p != "").collect();
+		for p in points {
+			if !movesFixed(marked).contains(p) {
+				self.wrong(`{{dump ${spec[0]}}}: the lines shown have no ${p} to point at` + (if body.contains(p) { ", but for a number that moves with the packages below the program" } else { "" }));
 			}
-			markup = markup.replace(attr(p), "\x01" + attr(p) + "\x02");
 		}
-		markup = markup.replace("\x01", `<b class="at">`).replace("\x02", "</b>");
+		val markup = movesHtml(marked, points);
 		val on = if ["tree", "types"].contains(a.stage) { "" } else { ` (${match a.stage {
 			"macho" => "darwin/arm64",
 			"trace" => self.known.traces.get(a.word(0)).map(t => t.on).unwrap(""),
 			_ => a.machine,
 		}}${if a.plain { ", not optimized" } else { "" }})` };
-		val open = if moving.contains(a.stage) { `<code class="moves">` } else { "<code>" };
+		val open = if marked != body { `<code class="moves">` } else { "<code>" };
 		return self.captioned("listing dump", [Shown(node: raw(`<pre tabindex="0">` + open + markup + "</code></pre>"), text: text.join(body.split("\n").map(l => "    " + l), "\n"))], fields[2] + on);
 	}
 

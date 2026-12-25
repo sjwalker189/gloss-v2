@@ -27,7 +27,6 @@ import std.cli;
 import std.fmt;
 import std.fs;
 import std.os;
-import std.regex;
 import std.sync;
 import std.text;
 import std.time;
@@ -115,7 +114,7 @@ fn work(args: Args, root: string, lab: *Lab) int {
 	val only = args.page.split(",").map(s => s.trim()).filter(s => s != "").collect();
 	for o in only {
 		if !site.pages.any(p => p.file == o) {
-			return fail(`-page ${o}: there is no pages/${o}.md`);
+			return fail(`-page ${o}: there is no pages/${o}.md that says which chapter: it is`);
 		}
 	}
 	if len(only) > 0 && (args.check || args.out == "") {
@@ -265,10 +264,12 @@ struct Rendered {
 }
 
 impl Site {
-	// warm makes the dumps that the pages show, many at once. Those that
+	// warm makes the dumps that the pages show, and the sizes that their
+	// layouts are held to, many at once. Those that
 	// fail are reported where they stand.
 	fn warm(&self, only: string) {
 		var asked: List<Asked> = [];
+		var held: List<Held> = [];
 		for p in self.pages {
 			if only != "" && !only.split(",").any(o => o.trim() == p.file) {
 				continue;
@@ -282,6 +283,13 @@ impl Site {
 						}
 					}
 				}
+				if val Fence(info, _) = b {
+					if val Some(h) = readHeld(info.cut("|").unwrap((info, "")).0) {
+						if info.startsWith("layout ") && h.sizes {
+							held.push(h);
+						}
+					}
+				}
 			}
 		}
 		val known, lab = self.known, self.lab;
@@ -291,6 +299,10 @@ impl Site {
 			}
 			return Ok<int, string>(0);
 		}, 8);
+		_ = sync.mapAll(held, h => {
+			_ = lab.sizesOf(h.file, h.on);
+			return Ok<int, string>(0);
+		}, 4);
 	}
 
 	// render makes the pages, or those of the files that are named.
@@ -315,15 +327,17 @@ impl Site {
 				}
 				continue;
 			}
-			var ids: List<string> = [];
-			for id in p.anchors() {
-				if ids.contains(id) {
-					self.wrong(`two headings are #${id}`);
-				}
-				ids.push(id);
-			}
 			val shown = p.blocks.map(b => self.show(b)).collect();
-			files[p.slug + ".html"] = layout(self, p, shown);
+			val html = layout(self, p, shown);
+			files[p.slug + ".html"] = html;
+			var there: Map<string, bool> = {};
+			for part in html.split(` id="`).skip(1) {
+				val id = part.cut("\"").unwrap((part, "")).0;
+				if there[id] {
+					self.wrong(`two things on the page have the address #${id}`);
+				}
+				there[id] = true;
+			}
 			if self.rowsOnPage > mostRows {
 				self.wrong(`${self.rowsOnPage} rows of tables, and a page has ${mostRows} at most: split it by groups`);
 			}
@@ -340,7 +354,13 @@ impl Site {
 		files["site.js"] = script;
 		files["search.js"] = searchIndex(self);
 		for path, pieces in self.files {
-			files["code/" + path] = noticed(path, textOf(pieces));
+			files["code/" + path] = noticed(path, textOf(pieces)).unwrap("");
+		}
+		for link in self.codeLinks {
+			val page, path = link;
+			if self.files.get(path).isNone() {
+				self.errors.push(`pages/${self.pageOf(page).map(p => p.file).unwrap(page)}.md: a link to code:${path}: no page builds this file`);
+			}
 		}
 		return Rendered(files: files, text: all.string());
 	}
@@ -376,14 +396,30 @@ impl Site {
 // The notice that every source file of the tree has.
 const notice = ["Copyright 2026 The Gloss Authors. All rights reserved.", "Use of this source code is governed by a BSD-style", "license that can be found in the LICENSE file."];
 
-// noticed puts the notice above a file that has none of its own. (One
-// made from code of others has theirs, in its first piece.)
-fn noticed(path: string, body: string) string {
-	if body.contains("Copyright") {
-		return body;
+// noticed puts the notice above a file that has none of its own, below
+// a first line that names the program to run it with. (One made from code
+// of others has theirs, in its first piece.) A file whose comments are
+// not known has to bring its own.
+fn noticed(path: string, body: string) Result<string, string> {
+	if body.lines().take(10).any(l => l.contains("Copyright")) {
+		return Ok(body);
 	}
-	val mark = if [".sh", ".py", ".toml", ".txt"].any(e => path.endsWith(e)) { "# " } else { "// " };
-	return text.join(notice.map(l => mark + l + "\n"), "") + "\n" + body;
+	val base = fs.base(path);
+	val ends = (list: List<string>) => list.any(e => base.endsWith(e));
+	val first, rest = if body.startsWith("#!") { body.cut("\n").map(c => (c.0 + "\n", c.1)).unwrap((body, "")) } else { ("", body) };
+	val open, mark, close = if ends([".gl", ".c", ".h", ".js", ".mjs"]) {
+		("", "// ", "")
+	} else if first != "" || base == "Makefile" || ends([".mk", ".sh", ".py", ".toml", ".yml", ".yaml", ".gdb"]) {
+		("", "# ", "")
+	} else if ends([".s", ".S", ".ld", ".lds", ".css"]) {
+		// (Assemblers differ in the comment of a line, and not in this one.)
+		("/*\n", " * ", " */\n")
+	} else if ends([".json", ".txt"]) {
+		return Ok(body); // it has no comments
+	} else {
+		return Err(`file ${path}: a file of this kind has to say whose it is in its first lines (a line with "Copyright"): the generator does not know how its comments are written`);
+	};
+	return Ok(first + open + text.join(notice.map(l => mark + l + "\n"), "") + close + "\n" + rest);
 }
 
 // filesIn returns the files below a directory, by their paths in it.
@@ -391,22 +427,14 @@ fn filesIn(dir: string) List<string> {
 	return fs.walk(dir, "**").collect().unwrap([]).filter(e => !e.isDir()).map(e => fs.relative(dir, e.path).unwrap("")).collect();
 }
 
-const movingPart = regex.must(`(?s)<code class="moves">.*?</code>`);
-const movingNumber = regex.must(`[0-9a-f]*[0-9][0-9a-f]*|\s+`);
-
-// still is a page without the numbers that any change of the packages a
-// program is linked with moves: those in dumps of whole files.
-fn still(page: string) string {
-	return if page.contains(`<code class="moves">`) { movingPart.replaceWith(page, m => movingNumber.replace(m.groupAt(0).unwrap(""), "#")) } else { page };
-}
-
 // staleFiles returns the files of dir that differ from files, are not
-// there, or should not be.
+// there, or should not be. The parts of a dump that move may differ
+// (moves.gl).
 fn staleFiles(files: Map<string, string>, dir: string) List<string> {
 	var out: List<string> = [];
 	for name in files.keys().collect().sortedBy(text.compare) {
 		val was = fs.readText(fs.join(dir, name)).unwrap("");
-		if was != files[name] && still(was) != still(files[name]) {
+		if was != files[name] && movesStill(was) != movesStill(files[name]) {
 			out.push(name);
 		}
 	}
