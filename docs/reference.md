@@ -2453,7 +2453,9 @@ fn main() {
 
 `x |> f` is `f(x)`. With arguments the value goes first, `x |> f(a)`
 being `f(x, a)`, unless `_` places it: `x |> f(a, _)` is `f(a, x)`,
-and `x |> _.m(a)` is `x.m(a)`.
+and `x |> _.m(a)` is `x.m(a)`. What is piped into may be
+a method of a value, `x |> v.m(a)` being `v.m(x, a)`, and may have type
+arguments: `x |> f<int>(a)`, `x |> v.m<int>(a)`.
 
 ```gloss
 import std.fmt;
@@ -3370,6 +3372,10 @@ impl<T Constraint> Name<T> { ... }
 | types, `int \| f64` | those types | also the operators all of them have |
 | `~int \| ~f64` | those types and every type declared from them | the same |
 
+A parameter whose constraint is one declared type, `I Iterator<int>`,
+stands for that type alone, and its values have that type's fields and
+methods.
+
 The type arguments of a function, a type and an alias must satisfy the
 constraints, wherever they are written or worked out. A type parameter
 passed on as one (the `T` of a field `Set<T>`) must have a constraint
@@ -3489,7 +3495,13 @@ the compiler then works each out from the arguments, from the type
 the result is wanted as, and from the results of arrow functions
 passed to it. A struct's are worked out from the fields given, and a
 variant's from the type expected. What cannot be worked out must be
-written.
+written. Some may be written and the rest worked out, `pair<int>(1, "a")`;
+more than there are type parameters is an error.
+
+Without a call, `first<string>` is the function for that type as a
+value, and so is a method's, `v.convert<int>`. Where a function type is
+expected its type arguments may be left out: they are those that make it
+one of that type.
 
 `<` after a name starts type arguments only when what follows reads
 as types up to a `>` that is followed by `(` or `.`; otherwise it is
@@ -3534,12 +3546,16 @@ fn main() {
 	val p = Pair(first: 1, second: "one");
 	val t: Tree<int> = Node(Leaf, 1, Node(Leaf, 2, Leaf));
 	val n: f64 = zero();
+	val negate = p.mapFirst<int>;
+	val leaves: fn(Tree<int>) int = size;
 	fmt.println(p.swap(), p.mapFirst(n => n > 0), size(t), n, zero<string>() == "", 1 < 2);
+	fmt.println(negate(n => -n), leaves(t));
 }
 ```
 
 ```output
 {one 1} {true one} 2 0 true true
+{-1 one} 2
 ```
 
 ```gloss-error

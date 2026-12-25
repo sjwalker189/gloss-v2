@@ -362,12 +362,14 @@ fn defaultConsts(pkg: *types.Package, u: *Unit) {
 	for f, d in u.decls {
 		val fd, file = d;
 		val ps = fd.params();
+		// (An extension method's function has its receiver first.)
+		val first = if check.parseExtFunc(f.name).isSome() { 1 } else { 0 };
 		for i, p in ps {
-			if i >= len(f.sig.params) {
+			if first + i >= len(f.sig.params) {
 				break;
 			}
 			if val Some(dv) = p.defaultValue() {
-				val pv = f.sig.params[i];
+				val pv = f.sig.params[first + i];
 				var name = "GlossDefault_" + exportName(f) + "_" + pv.name;
 				if val Some(r) = f.sig.recv {
 					name = "GlossDefault_" + recvTypeName(r.typ) + "_" + goName(f.name, f.pub_) + "_" + pv.name;
@@ -1741,6 +1743,24 @@ impl B {
 				}
 			}
 		}
+		// x |> f(a), a call of f. (x |> _.m(a) is the call _.m(a).)
+		if val Binary(b) = e {
+			if must(b.op()).text() == "|>" && !strings.hasPrefix(strings.trimSpace(must(b.rhs()).syntax().text()), "_.") {
+				var callee = must(b.rhs());
+				if val Call(c) = callee {
+					callee = must(c.callee());
+				}
+				val ctv = self.tv(callee);
+				if ctv.mode == check.Mode.TypeExpr {
+					return None;
+				}
+				if val sig, ok = ctv.typ.underlying().(*types.Signature); ok && len(sig.results) > 1 {
+					if val tt, ok = self.typeOf(e).underlying().(*types.Tuple); ok {
+						return Some(tt.elems);
+					}
+				}
+			}
+		}
 		return None;
 	}
 
@@ -1786,7 +1806,10 @@ impl B {
 		if val Some(f) = self.genericFuncValue(e) {
 			if val Some(dt) = dst {
 				if val ds, ok = dt.underlying().(*types.Signature); ok {
-					val targs = self.u.info.instances.get(self.key(e.syntax())) ?? inferSig(f.sig, ds);
+					var targs = self.u.info.instances.get(self.key(e.syntax())).unwrap([]);
+					if len(targs) != len(f.sig.tparams) {
+						targs = inferSig(f.sig, ds);
+					}
 					if len(targs) != len(f.sig.tparams) {
 						self.fail(e.syntax(), "a generic function's type arguments");
 					}
@@ -2056,24 +2079,24 @@ impl B {
 			Binary(b) => self.binary(b),
 			Element(el) => self.elementExpr(el, self.typeOf(e)),
 			Instantiate(inst) => {
-				// f<T> as a value: the function's instance.
-				var gobj = Option<types.Object>.None;
+				// f<T> as a value: the function's instance, or the
+				// method's.
 				if val Some(Name(bn)) = inst.base() {
-					gobj = self.use(must(bn.name()));
+					if val Some(o) = self.use(must(bn.name())) {
+						if val g, ok = o.(*types.Func); ok && len(g.sig.tparams) > 0 {
+							val targs = self.u.info.instances.get(self.key(inst.syntax())).unwrap(nil);
+							if len(targs) == len(g.sig.tparams) {
+								self.w.e.code(exprFuncInst);
+								self.posOf(e.syntax());
+								self.funcInst(g, targs);
+								return;
+							}
+						}
+					}
 				} else if val Some(Field(bf)) = inst.base() {
 					if bf.base().isSome() {
-						gobj = self.fieldObj(bf);
-					}
-				}
-				if val Some(o) = gobj {
-					if val g, ok = o.(*types.Func); ok && len(g.sig.tparams) > 0 {
-						val targs = self.u.info.instances.get(self.key(inst.syntax())).unwrap(nil);
-						if len(targs) == len(g.sig.tparams) {
-							self.w.e.code(exprFuncInst);
-							self.posOf(e.syntax());
-							self.funcInst(g, targs);
-							return;
-						}
+						self.fieldValue(bf, inst.syntax(), inst.syntax());
+						return;
 					}
 				}
 				self.fail(e.syntax(), "an instance");
@@ -2224,13 +2247,20 @@ impl B {
 	}
 
 	fn fieldExpr(&self, f: ast.FieldExpr) {
+		self.fieldValue(f, f.syntax(), f.syntax());
+	}
+
+	// fieldValue writes f, or f<T> written at at, the callee of call if it
+	// is one: checking recorded the type arguments of a generic function
+	// or method for the two.
+	fn fieldValue(&self, f: ast.FieldExpr, at: cst.Node, call: cst.Node) {
 		val base = must(f.base());
 		val name = must(f.field());
 		// T.f: a static function.
 		if val Some(sf) = self.staticFunc(f) {
 			if len(sf.sig.tparams) > 0 {
 				// Stack<int>.new as a value: its instance.
-				val targs = self.u.info.instances.get(self.key(f.syntax())).unwrap(nil);
+				val targs = self.u.info.instances.get(self.key(at)).unwrap(nil);
 				if len(targs) != len(sf.sig.tparams) {
 					self.fail(f.syntax(), "a generic static function's value without its type arguments");
 				}
@@ -2247,7 +2277,7 @@ impl B {
 			if val Some(o) = self.use(must(n.name())) {
 				if val pn, ok = o.(*types.PkgName); ok {
 					match self.use(name) ?? pn.imported.scope.lookup(name.text()) {
-						Some(m) => self.objExpr(m, ast.Expr.Field(f)),
+						Some(m) => self.objExpr(m, must(ast.expr(at))),
 						None => self.fail(f.syntax(), "a package member"),
 					}
 					return;
@@ -2304,7 +2334,7 @@ impl B {
 					typ = recv; // address
 				}
 				self.posOf(f.syntax());
-				self.methodSel(f, m, typ, f.syntax());
+				self.methodSel(f, m, typ, self.ownArgs(m, at, call));
 				return;
 			}
 		}
@@ -2324,7 +2354,7 @@ impl B {
 			MethodSel(m, _) => {
 				// x.m as a value: m bound to x.
 				self.w.e.code(exprMethodVal);
-				self.methodOf(f, base, m, f.syntax(), true);
+				self.methodOf(f, base, m, self.ownArgs(m, at, call), true);
 			},
 			NoSel => self.fail(f.syntax(), "a selector checking didn't resolve"),
 		}
