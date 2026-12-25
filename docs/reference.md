@@ -1270,6 +1270,9 @@ A tuple type `(A, B)` holds one value of each of its types, in order.
 tuple of one. A tuple is a value: assigning copies it. Tuples of
 comparable types are compared with `==`.
 
+Where a tuple type is expected each element of a literal converts to
+its element's type as it would alone: `(2.0, 'a')` is an `(int, u8)`.
+
 A tuple is taken apart by naming its elements without parentheses:
 `val a, b = t`. A function with several results returns a tuple
 ([Functions](#functions)).
