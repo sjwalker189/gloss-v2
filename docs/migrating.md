@@ -571,6 +571,34 @@ it says; each is an error now, or does what docs/reference.md says.
   function was used for a type without `==`, and a `Map<T, V>` was not
   checked: write `<T comparable>`, or `a.isNone()` for `a == None`.
   `None == a` is refused where `a == None` is.
+- **Numbers** (docs/reference.md, Integer literals). A whole number
+  starts with no `0`: `0644` was octal, 420, and is an error, written
+  `0o644`, and `07` is written `7`. A `_` is between two digits, once:
+  `1__000`, `1_` and `0x_ff` were accepted. `0b12`, `08`, `0x1.8` and
+  `2i`, which failed inside the compiler, are errors that say what is
+  wrong.
+- **A character literal holds one character.** `'ab'` was `'a'`. A `\`
+  before a line break in a string was kept as a `\`, and is an error as
+  any other escape that is not one: write `\\`. In an element's
+  attribute, a string with such an escape, or a line break, was the empty
+  string. New: `\'` in a string and `\"` in a character.
+- **A name has letters, digits and `_`** (docs/reference.md, Names). Curved
+  quotes, symbols and no-break spaces were taken for letters; a no-break
+  space between two tokens is a space to write. New: a byte order mark
+  at the start of a file is ignored.
+- **A function that nothing can call by its name.** `fn range(n: int)`
+  could be declared, and `range(1)` not written. Where such a function
+  (docs/reference.md, Keywords) isn't `pub`, or is a program's, it is an
+  error: give it another name.
+- **`mut` is an error** wherever it was read and ignored, and `mut fn
+  f(self)`, the older form of `fn f(&self)`, is too: write `&self`.
+  `cast(T) x`, which converted, is written `T(x)`; `auto_cast x` failed
+  inside the compiler, and is an error.
+- **`#build` starts its line.** Blanks may come before it: such a line was
+  skipped by `gloss build`, with the imports after it, so the file was
+  in every build. After a comment on its line it is an error, and so are
+  a `#build` with nothing after it and a second one, which replaced the
+  first, and a no-break space in one.
 
 ## 14. A field's name in JSON is the name it is declared with (by hand)
 

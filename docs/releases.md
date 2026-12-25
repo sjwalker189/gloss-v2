@@ -313,10 +313,10 @@ a machine that should have the tools.) The ones there now:
   every tracked `.gl` file is as `gloss fmt` writes it. Those it refuses,
   the tests of syntax errors, have no such form; the one other left out
   is the file that Gloss by Example shows being formatted;
-- `check-fuzz.sh` fuzzes every fuzz target of the standard library for
-  four seconds each, from a seed made of the commit; about a minute and
-  a half, the longest of these. `FUZZTIME=10m` is a night's work, by
-  hand. An input that fails is written to the package's `testdata/fuzz`
+- `check-fuzz.sh` fuzzes every fuzz target of the standard library, and
+  the compiler's lexer, for four seconds each, from a seed made of the
+  commit; about a minute and a half, the longest of these.
+  `FUZZTIME=10m` is a night's work, by hand. An input that fails is written to the package's `testdata/fuzz`
   and copied to `$FUZZ_CRASHERS`, which the workflow uploads;
 - `check-generated.sh`, `check-licence.sh` and `check-pack.sh`: above
   ("Checks of what is fetched and shipped"). Without `tree-sitter` of

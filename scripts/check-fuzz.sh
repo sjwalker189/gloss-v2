@@ -3,14 +3,15 @@
 # Use of this source code is governed by a BSD-style
 # license that can be found in the LICENSE file.
 
-# check-fuzz.sh fuzzes every fuzz target of the standard library for a
-# few seconds each: the targets are found, not listed, so one that is
+# check-fuzz.sh fuzzes every fuzz target of the standard library, and the
+# compiler's lexer, for a few seconds each: the targets are found, not listed, so one that is
 # added is run. A plain gloss test runs only a target's seeds and the
 # inputs kept under testdata/fuzz; this is what generates new ones.
 #
 #	scripts/check-fuzz.sh [dir ...]
 #
-# The directories to look for targets in are std/lib unless given. A
+# The directories to look for targets in are std/lib and
+# compiler/lib/syntax unless given. A
 # target is a function "pub fn fuzzName(f: *testing.F)" of a
 # *_gloss_test.gl file.
 #
@@ -55,7 +56,7 @@ if [ -z "$seed" ]; then
 	seed=$((16#${commit:-1}))
 fi
 if [ $# -eq 0 ]; then
-	set -- std/lib
+	set -- std/lib compiler/lib/syntax
 fi
 
 # Each target as "dir:FuzzName".

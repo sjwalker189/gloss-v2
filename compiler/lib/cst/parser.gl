@@ -9,7 +9,8 @@ import compiler.syntax;
 // Parses `src` into a lossless tree. Never fails: syntax errors are recorded
 // in Tree.errors(), and tokens that fit nowhere are wrapped in Error nodes.
 pub fn parse(src: string) *Tree {
-	val tokens = syntax.tokenize(src);
+	val tokens, lexErrors = syntax.scan(src);
+	val semis = syntax.usesSemicolons(src, tokens);
 	val p = Parser(
 		tokens: tokens,
 		pos: 0,
@@ -21,12 +22,13 @@ pub fn parse(src: string) *Tree {
 				children: make(List<Child>, 0, len(tokens) * 2),
 				errors: make(List<SyntaxError>, 0, 4),
 				rootIndex: 0,
-				semis: syntax.usesSemicolons(src, tokens),
+				semis: semis,
 			),
 			pending: make(List<Child>, 0, 64),
 			open: make(List<OpenNode>, 0, 32),
 		),
-		semis: syntax.usesSemicolons(src, tokens),
+		semis: semis,
+		lexErrors: lexErrors,
 	);
 	p.sourceFile();
 	// Nodes refer to their tree: one shared, by a pointer.
@@ -35,6 +37,12 @@ pub fn parse(src: string) *Tree {
 	// argument lists), so the tree takes its token list.
 	tree.tokens = p.tokens;
 	tree.rootIndex = len(tree.nodes) - 1;
+	if len(lexErrors) > 0 {
+		for e in lexErrors {
+			tree.errors.push(SyntaxError(message: e.message, start: e.start));
+		}
+		tree.errors.sortBy((a, b) => int(a.start) - int(b.start));
+	}
 	return tree;
 }
 
@@ -50,6 +58,8 @@ struct Parser {
 	tokens: List<syntax.Token>,
 	pos: int, // raw index of the first token not yet in the tree
 	b: Builder,
+	// What the lexer found wrong, by the place.
+	lexErrors: List<syntax.LexError>,
 	// The file ends statements with `;`: line breaks are white space.
 	semis: bool,
 	// The position after the last `const ( ... )` group's `)`.
@@ -283,6 +293,9 @@ impl Parser {
 	// errorAfter records an error at the end of the last token parsed
 	// (a missing `;` belongs to the line it ends).
 	fn errorAfter(&self, message: string) {
+		if self.atLexError() {
+			return;
+		}
 		for var i = self.pos - 1; i >= 0; i -= 1 {
 			val t = self.tokens[i];
 			if !syntax.isTrivia(t.kind) {
@@ -294,12 +307,36 @@ impl Parser {
 	}
 
 	fn error(&self, message: string) {
+		if self.atLexError() {
+			return;
+		}
 		val start = self.currentStart();
 		val n = len(self.b.tree.errors);
 		if n > 0 && self.b.tree.errors[n - 1].start == start {
 			return;
 		}
 		self.b.tree.errors.push(SyntaxError(message: message, start: start));
+	}
+
+	// atLexError reports whether the current token is no token at all, and
+	// the lexer said why: that is the error there.
+	fn atLexError(&self) bool {
+		if len(self.lexErrors) == 0 || !self.at(Error) {
+			return false;
+		}
+		val t = self.tokens[self.nthIndex(0)];
+		// They are in the order of the text, and may be many.
+		var lo = 0;
+		var hi = len(self.lexErrors);
+		for lo < hi {
+			val mid = (lo + hi) / 2;
+			if self.lexErrors[mid].start < t.start {
+				lo = mid + 1;
+			} else {
+				hi = mid;
+			}
+		}
+		return lo < len(self.lexErrors) && self.lexErrors[lo].start < t.start + t.len;
 	}
 
 	fn errorBump(&self, message: string) {
@@ -595,8 +632,12 @@ impl Parser {
 			self.error("expected `fn`");
 		}
 		var fname = "";
-		if isNameLike(self.current()) {
+		if isNameLike(self.current()) || isWordName(self.current()) && (self.nth(1) == LParen || self.nth(1) == Lt) {
 			fname = self.currentText();
+			// (A word that is a modifier or starts a type elsewhere.)
+			if self.at(Extern) || self.at(Foreign) || !isNameLike(self.current()) {
+				self.remap(Ident);
+			}
 			self.bump();
 		} else {
 			self.error("expected function name");
@@ -833,6 +874,7 @@ impl Parser {
 		if !arrow && self.atSelfParam() {
 			self.start(SelfParam);
 			self.eat(BitwiseAnd);
+			self.eat(Mut);
 			self.bump();
 			self.finish();
 			open = self.nthIndex(0);
@@ -857,11 +899,15 @@ impl Parser {
 		self.finish();
 	}
 
-	// Whether a parameter list's first entry is self or &self, alone.
+	// Whether a parameter list's first entry is self or &self, alone; or
+	// mut self or &mut self, which the checker reports.
 	fn atSelfParam(&self) bool {
 		var i = 0;
 		if self.at(BitwiseAnd) {
 			i = 1;
+		}
+		if self.nth(i) == Mut {
+			i += 1;
 		}
 		return self.nth(i) == Ident && self.text(self.nthIndex(i)) == "self" && (self.nth(i + 1) == Comma || self.nth(i + 1) == RParen);
 	}
@@ -2563,7 +2609,7 @@ impl Parser {
 							self.prefixExpr();
 							self.finish();
 						}
-					} else if self.atWord("auto_cast") && !self.newlineBeforeNth(1) && startsOperand(self.nth(1)) {
+					} else if self.atWord("auto_cast") && !self.newlineBeforeNth(1) && operandOnly(self.nth(1)) {
 						{
 							self.start(CastExpr);
 							self.bump();
@@ -2588,9 +2634,11 @@ impl Parser {
 		}
 	}
 
-	// Whether the `transmute(` at the current token is followed, after its
-	// `)`, by an operand on the same line.
+	// Whether the `transmute(` or `cast(` at the current token is followed,
+	// after its `)`, by an operand on the same line. (cast is a name like
+	// any other, and `cast(x) - 1` a call of it.)
 	fn castOperandAhead(&self) bool {
+		val named = self.atWord("cast");
 		var depth = 0;
 		var i = self.nthIndex(0);
 		for {
@@ -2603,7 +2651,8 @@ impl Parser {
 						depth -= 1;
 						if depth == 0 {
 							val j = self.nextSig(i);
-							return !self.newlineBeforeIndex(j) && startsOperand(self.kindAt(j));
+							val k = self.kindAt(j);
+							return !self.newlineBeforeIndex(j) && (if named { operandOnly(k) } else { startsOperand(k) });
 						}
 					}
 				}
@@ -2814,9 +2863,7 @@ impl Parser {
 				{
 					if !self.operandAfter(5) {
 						// `match(a, b)` is a call, and match a name.
-						self.start(NameExpr);
-						self.bump();
-						self.finish();
+						self.wordExpr();
 						return true;
 					}
 					self.matchExpr(false);
@@ -2920,9 +2967,7 @@ impl Parser {
 							self.arrowFn();
 							return false;
 						}
-						self.start(NameExpr);
-						self.bump();
-						self.finish();
+						self.wordExpr();
 						return true;
 					}
 					if self.atCloser() {
@@ -2934,6 +2979,22 @@ impl Parser {
 			}
 		}
 		return false;
+	}
+
+	// wordExpr parses a reserved word used as a name. The lexer reads a <
+	// and a letter after most of them as an element's, return <div>, which
+	// cannot follow a name.
+	fn wordExpr(&self) {
+		val word = self.currentText();
+		self.start(NameExpr);
+		self.bump();
+		self.finish();
+		if self.at(ElementOpenStart) {
+			self.error(syntax.wordArgsError(word));
+			self.start(NodeKind.Error);
+			self.element();
+			self.finish();
+		}
 	}
 
 	// Whether the name at the current token starts a type with type
@@ -3522,8 +3583,12 @@ impl Parser {
 		self.bump();
 		val tag = if self.at(ElementIdent) { self.currentText() } else { "" };
 		self.expect(ElementIdent, "tag name");
-		for self.at(ElementAttr) || self.at(LBrace) {
-			if self.at(LBrace) {
+		for self.at(ElementAttr) || self.at(LBrace) || self.atLexError() {
+			if self.at(Error) {
+				self.start(NodeKind.Error);
+				self.bump();
+				self.finish();
+			} else if self.at(LBrace) {
 				// `{...props}`
 				self.embeddedExpr();
 			} else {
@@ -3656,9 +3721,28 @@ fn isMemberName(kind: syntax.TokenKind) bool {
 	}
 }
 
+// Whether a token of `kind` is one of the reserved words that name only a
+// function or a method (`pub fn struct()`), and what is after a dot.
+fn isWordName(kind: syntax.TokenKind) bool {
+	return kind == Fn || kind == Struct || kind == Interface || kind == Pub || kind == Mut;
+}
+
 fn isTypeStart(kind: syntax.TokenKind) bool {
 	match kind {
 		Ident | TypeIdent | LBracket | Mul | Fn | LParen | Question | Coalesce | BitwiseNot | Interface | Struct | Arrow | Nil | Unsafe => {
+			return true;
+		}
+		_ => {
+			return false;
+		}
+	}
+}
+
+// Whether a token of `kind` starts an operand and cannot go on with an
+// expression, as `-` and `(` can: after a name, it is a mistake.
+fn operandOnly(kind: syntax.TokenKind) bool {
+	match kind {
+		Ident | TypeIdent | Int | Float | String | Char | True | False | Nil | TemplateHead => {
 			return true;
 		}
 		_ => {
