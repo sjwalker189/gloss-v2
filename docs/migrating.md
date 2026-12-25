@@ -595,6 +595,15 @@ or declare it with a small letter. To find the fields:
 rg '^\s*pub ([A-Z]\w*|[a-z][A-Z]+): '
 ```
 
+Two kinds of field were not what the documentation said, and are now. A
+field that is not `pub` but starts with a capital, `Secret: string`, was
+written, as `"secret"`, and read: it is left out, as every private field
+is. A `pub` field whose name does not start with a letter of ASCII,
+`pub _id` or `pub été`, was left out: it is written, and must be there
+to be read unless it is a `?T` or has a default. For a field of either
+kind that is meant to stay as it was, add `pub` to the first, and
+`` `codec:"-"` `` to the second.
+
 A column of a query (`sql`) finds the field of its name, or of its name
 in camelCase (`user_id` is `userId`), so a column `title` needs `pub
 title`, or `` pub Title: string `sql:"title"` ``. The flags of `cli` and

@@ -4104,7 +4104,7 @@ library's codecs (`json`, `toml`, `csv`, `sql`, `config` and the
 queries and forms of `url` and `http`) name a field exactly as it is
 declared unless a tag names it: `pub Title` is `"Title"` in JSON,
 `pub url` is `"url"`, and `` pub Title: string `json:"title"` `` is
-`"title"`.
+`"title"`. The private fields of a struct are left out.
 
 ## Unsafe and foreign code
 
