@@ -559,3 +559,45 @@ it says; each is an error now, or does what docs/reference.md says.
   function was used for a type without `==`, and a `Map<T, V>` was not
   checked: write `<T comparable>`, or `a.isNone()` for `a == None`.
   `None == a` is refused where `a == None` is.
+
+## 14. A field's name in JSON is the name it is declared with (by hand)
+
+**This changes what programs write and read.** The codecs of the
+standard library (`json`, `toml`, `csv`, `sql`, `config`, `codec`, and
+the queries, forms and path parameters of `url` and `http`) wrote a
+field that is declared with a capital letter with a small one. They use
+the declared name now, for encoding, for decoding (which has always
+found a field by exactly its name) and in errors:
+
+| Field | Before | After |
+|---|---|---|
+| `pub Title: string` | `"title"` | `"Title"` |
+| `pub URLPath: string` | `"urlPath"` | `"URLPath"` |
+| `pub iD: int`, `pub xY: int` (a small letter, and then capitals to the end) | `"id"`, `"xy"` | `"iD"`, `"xY"` |
+| `pub url: string`, `pub displayName: string` | `"url"`, `"displayName"` | the same |
+| `` pub Title: string `json:"title"` `` | `"title"` | the same |
+
+The fields of an enum variant's payload follow the same rule:
+`Circle(Radius: f64)` is `{"type": "circle", "Radius": 1}`. A variant's
+own name does not change: `Circle` is `"circle"`.
+
+Nothing in the compiler tells of it. To keep a format as it is, for the
+files and the programs that have it already, name the field:
+
+```gloss-part
+pub Title: string `json:"title"`,   // in JSON
+pub Pages: int `codec:"pages"`,     // in every format
+```
+
+or declare it with a small letter. To find the fields:
+
+```sh
+rg '^\s*pub ([A-Z]\w*|[a-z][A-Z]+): '
+```
+
+A column of a query (`sql`) finds the field of its name, or of its name
+in camelCase (`user_id` is `userId`), so a column `title` needs `pub
+title`, or `` pub Title: string `sql:"title"` ``. The flags of `cli` and
+the flags and environment variables of `config` have no capitals to
+keep: `pub URL` is still `--url` and `URL`, and only the key of
+`config`'s file is `URL` where it was `url`.

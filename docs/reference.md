@@ -4099,7 +4099,12 @@ pub fn length(s: string) int { len(s) }
 
 The runtime has further attributes for its own functions. A struct
 field may be followed by a backquoted string of `key:"value"` tags,
-which libraries read by reflection: `cli:"short=v"`.
+which libraries read by reflection: `cli:"short=v"`. The standard
+library's codecs (`json`, `toml`, `csv`, `sql`, `config` and the
+queries and forms of `url` and `http`) name a field exactly as it is
+declared unless a tag names it: `pub Title` is `"Title"` in JSON,
+`pub url` is `"url"`, and `` pub Title: string `json:"title"` `` is
+`"title"`.
 
 ## Unsafe and foreign code
 
