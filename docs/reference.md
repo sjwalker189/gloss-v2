@@ -3193,7 +3193,9 @@ Patterns nest to any depth. An enum's variants are written without
 the enum's name.
 
 Where a part of the value is a union, a literal or a constant there is
-compared with it, as `==` does, and a name is given the union. A type
+compared with it, as `==` does, and a name is given the union. A variant
+that holds nothing, of an enum among the union's types, is written with
+its enum's name: `Some(Color.Red)` of a `?(Color | int)`. A type
 is only tested by a whole arm, so `Some(int)` is an error: name the
 part, and match on it. (The whole value of an `if val` or a `for val`
 is not tested for a type or, if it is a union, a constant: write

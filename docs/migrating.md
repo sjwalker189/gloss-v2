@@ -513,10 +513,12 @@ it says; each is an error now, or does what docs/reference.md says.
   `match`, and this is an error. `if val Limit = n` and `for val Limit =
   n` declared a new `Limit`; they test for the constant. `for val [x,
   ...rest] = xs` took the list apart once and ran for ever; it tests the
-  list before each turn. New: `Some(1)` in a `match` tests a union's
-  value, as it did in `if val`, and `Some(v)` names it.
-- **A `val` of a constant whose address is taken**, by `&x` or a call of
-  a `&self` method, is a variable (docs/reference.md, Variables). It was
+  list before each turn. `if val Some(nil) = v` was accepted where no
+  value there is `nil`, and is an error. New: `Some(1)` and
+  `Some(Color.Red)` in a `match` test a union's value, as they did in `if
+  val`, and `Some(v)` names it.
+- **A `val` of a constant whose address is taken**, by `&x` or a
+  `&self` method, is a variable (docs/reference.md, Variables). It was
   a constant, `&x` pointed to a copy, and what was stored there was
   lost. It has the constant's default type, so a `val x = 1` with an
   `&x` is an `int`, no longer a `u8` where one is wanted, nor an array's
