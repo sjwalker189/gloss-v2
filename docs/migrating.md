@@ -522,3 +522,12 @@ it says; each is an error now, or does what docs/reference.md says.
   `&x` is an `int`, no longer a `u8` where one is wanted, nor an array's
   length: write `val x: u8 = 1`, or give the pointer a variable of its
   own.
+- **Type arguments satisfy the constraints** (docs/reference.md,
+  Constraints). They were checked for a generic function and not for a
+  generic type: with `struct Set<T comparable>`, `Set<List<int>>` was
+  accepted wherever it was written. So was a type parameter whose own
+  constraint doesn't imply the one it is given to, for functions too:
+  `fn add<T>(s: Set<T>, x: T)` needs `<T comparable>`. Write the
+  constraint on the parameter that is passed on, or leave out one the
+  type doesn't need. An argument for a parameter that may be one type
+  only, `<T int>`, was not checked at all.

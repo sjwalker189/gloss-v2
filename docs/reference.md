@@ -3368,6 +3368,11 @@ impl<T Constraint> Name<T> { ... }
 | types, `int \| f64` | those types | also the operators all of them have |
 | `~int \| ~f64` | those types and every type declared from them | the same |
 
+The type arguments of a function, a type and an alias must satisfy the
+constraints, wherever they are written or worked out. A type parameter
+passed on as one (the `T` of a field `Set<T>`) must have a constraint
+that implies the other: every type it may stand for must satisfy it.
+
 An interface may list types in its body, `interface Number { ~int |
 ~f64; }`, to name such a constraint, and may combine them with
 methods and with other interfaces. Package `cmp` declares `Ordered`,
@@ -3451,6 +3456,24 @@ fn main() {
 
 ```output
 string does not satisfy Number
+```
+
+```gloss-error
+struct Set<T comparable> {
+	items: Map<T, bool>,
+}
+
+struct Tagged<T any> {
+	tags: Set<List<string>>,
+	seen: Set<T>,
+}
+
+fn main() {}
+```
+
+```output
+List<string> is not comparable
+T does not satisfy comparable: it may be a type without ==
 ```
 
 ### Type arguments
