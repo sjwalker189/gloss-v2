@@ -9,7 +9,7 @@ need: Required. The names and their types are read from the compiler's own scope
 
 A name is looked up in the scopes of the function, then the file, the package, `context`, the prelude, and last the universe. So a package can have a `chunks` of its own.
 
-The packages of the runtime layer, which the prelude stands on, have a smaller prelude in its place: `internal/core`, with `Option`, `Result` and what belongs to them.
+The packages of the [[base layer]], which the prelude stands on, have a smaller prelude in its place: `internal/core`, with `Option`, `Result` and what belongs to them.
 
 ## The names
 
@@ -87,6 +87,19 @@ Each row was given to the checker, with the same variables.
 | `transmute(*int) n` | *int |
 
 The number of arguments of the functions of `unsafe` is not checked either. For some the back end reports it, in its own words, and `unsafe.sizeof()` stops the compiler with an internal error.
+
+### Elements without a value
+
+A type like `*int` has no zero value, and `make(List<*int>, 3)` is refused for that reason. Two other ways to get such elements are not:
+
+{{check predeclared-gives}}
+
+| Expression | Its type, or the error |
+| --- | --- |
+| `clear([p])` | nothing |
+| `make(List<*int>, 0, 3)[:3]` | List<*int> |
+
+The elements are then pointers with the address 0, and `*xs[0]` ends the program with `invalid memory address or nil pointer dereference`. A rebuild should refuse `clear` for a list of such a type, and let `xs[:n]` go up to the length only.
 
 ## How to test your own
 

@@ -9,9 +9,9 @@ need: Required. Each cell is what the compiler's checker says, and what the valu
 
 ## From one type to another
 
-A row is the type of the value, and a column the type that it becomes. *Always* means that a variable of the column's type takes the value as it is. *T(x)* means that the conversion has to be written, and *unsafe* that it has to be in an `unsafe` block too. In an empty cell it is refused.
+A row is the type of the value, and a column the type that it becomes. *Always* means that a variable of the column's type takes the value as it is. *T(x)* means that the conversion has to be written, and *unsafe* that it has to be in an `unsafe` block too. In an empty cell it is refused. Out of an `any`, an `error` or a union a value comes by a `match` or by `x.(T)`, which is no conversion.
 
-The checker was asked about each cell. `int` stands for all whole numbers and `f64` for both kinds of floating-point numbers. They behave alike, and between two different number types a conversion must always be written. `Meters` is declared as `type Meters f64`, and `Oops` is a struct with the method `error() string`.
+The checker was asked about each cell. `int` stands for all whole numbers and `f64` for both kinds of floating-point numbers. They behave alike, but that `int | string` takes an `int` and no other number. Between two different number types a conversion must always be written. `Meters` is declared as `type Meters f64`, and `Oops` is a struct with the method `error() string`.
 
 {{table conversions}}
 
@@ -25,13 +25,13 @@ What this function calls is short to say. `setMembers` is the list of types that
 
 Three things are checked around it:
 
-- **Opaque types.** Outside its package, nothing converts to an [[opaque type => 2.10]] and it converts to nothing, but to itself.
+- **Opaque types.** Outside its package, every conversion to or from an [[opaque type => 2.10]] is refused, even one to itself or to `any`. A variable of the type `any` takes its values all the same.
 - **`unsafe`.** From a `rawptr` to a pointer or to a `?*T`, and from a `uintptr` to a `rawptr`, the conversion has to be in an `unsafe` block. The other direction is safe.
 - **Constants**, which have to fit.
 
 ## Constants
 
-A constant is converted when the program is compiled, and has to fit its type exactly. With a variable, the same conversion would cut the value off.
+A constant is converted when the program is compiled, and has to fit. For a whole number type the value has to be whole and within the type's limits. For a floating-point type it is not rounded here. With a variable, the same conversions would cut the value off.
 
 {{check predeclared-gives}}
 
@@ -47,7 +47,15 @@ A constant is converted when the program is compiled, and has to fit its type ex
 | `List<u8>("a")` | List<u8> |
 | `int(f)` | int |
 
-A constant keeps its exact value until it is used, so `f32(0.1)` is still 0.1 to the checker. [[2.9]] has the arithmetic.
+A constant keeps its exact value until it is used, so `f32(0.1)` is still 0.1 to the checker, and `f64(f32(0.1))` prints as 0.1. With a variable `x` of the type `f32` in place of the constant it is 0.10000000149011612. [[2.9]] has the arithmetic.
+
+The checker does not refuse a constant that is too large for an `f32`. The back end then stops with an internal error, `infinity is not a valid constant`. A rebuild should say `overflows f32`, as for whole numbers.
+
+{{check predeclared-gives}}
+
+| Expression | Its type, or the error |
+| --- | --- |
+| `f32(1e100)` | f32, the constant 1e+100 |
 
 ## What the value becomes
 
@@ -68,6 +76,8 @@ fn main() {
 	var n, m = 300, -1;
 	fmt.println("300 to u8:", u8(n), "and to i8:", i8(n));
 	fmt.println("-1 to u8:", u8(m), "and to u64:", u64(m));
+	var tenth: f32 = 0.1;
+	fmt.println("0.1 as f32 to f64:", f64(tenth), "and the constant:", f64(f32(0.1)));
 	var large = 9007199254740993;
 	fmt.println("9007199254740993 to f64 and back:", int(f64(large)));
 
@@ -101,6 +111,7 @@ not a number to int: 0
 infinity to i64: 9223372036854775807
 300 to u8: 44 and to i8: 44
 -1 to u8: 255 and to u64: 18446744073709551615
+0.1 as f32 to f64: 0.10000000149011612 and the constant: 0.1
 9007199254740993 to f64 and back: 9007199254740992
 0x20ac to string: €
 -1 to string: true

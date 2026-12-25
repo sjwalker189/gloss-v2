@@ -18,9 +18,84 @@ After the prefix come one, two or three names with a `_` between them. The sampl
 
 ### Where the parts end
 
-A name may have a `_` in it, so the parts cannot always be told apart. The importer has a rule for `GlossDefault_` only, where it matters: the parameter is what follows the last `_`. If what is before it ends in a `_`, or begins with `GlossStatic_` or `GlossExt_`, all of it is the name of a function. Otherwise the first `_` divides a type from its method, if there is one. A name that this rule reads wrongly is not found, and its default is then missing. For the other prefixes the importer does not cut: it asks whether `T_name` is there.
+A name may have a `_` in it, so the parts cannot always be told apart. The importer has a rule for `GlossDefault_` only, where it matters: the parameter is what follows the last `_`. If what is before it ends in a `_`, or begins with `GlossStatic_` or `GlossExt_`, all of it is the name of a function. Otherwise the first `_` divides a type from its method, if there is one. For the other prefixes the importer does not cut: it asks whether `T_name` is there.
 
 In `GlossExt_` the method's name is all that is before the last two `_`.
+
+### Which packages write them
+
+`GlossDefault_`, `GlossDefaultZero_`, `GlossFieldDefault_`, `GlossTypeDefault_`, `GlossStatic_`, `GlossExt_` and `GlossIfaceDefault_` are written for every package. They are also written for what is not `pub`, with the name that it has in the unit: `fn f(n: int = 1) {}` gives `GlossDefault_f_n`. No importer needs those.
+
+The other nine depend on the [path of the package](path-rules.md). The samples of the first table were given to the front end as packages with these paths:
+
+{{check carriers-writes}}
+
+| Package | Which of the nine it writes |
+| --- | --- |
+| of the base layer, such as `internal/*` | none. A capital letter is what exports there |
+| `cmd/glossc/backend/*` | `GlossPrivate_`, `GlossOpen_`, `GlossOpaque_`, `GlossDeprecated_` |
+| `gloss/prelude` | `GlossPrivate_`, `GlossPrivateMember_`, `GlossFixed_`, `GlossOpen_`, `GlossOpaque_`, `GlossDeprecated_`, and `GlossDeclared_` for its functions |
+| any other, such as `gloss/std/*` | all |
+| of a project, such as `acme/kit` | all |
+
+A function gets no `GlossPrivate_` if its name begins with `Test`, `Benchmark`, `Fuzz` or `Example`, because `gloss test` calls it by that name.
+
+### What goes wrong with defaults
+
+Two defaults are lost between packages. This project has both:
+
+```file defaults/gloss.toml | A project of a library and a program.
+[package]
+name = "acme/kit"
+version = "0.1.0"
+```
+
+```file defaults/lib/kit.gl | The library.
+package kit;
+
+pub fn wide(max_width: int = 80) int { max_width }
+
+pub struct Pair<T> { pub count: int = 2, pub value: T }
+
+pub struct Plain { pub count: int = 2 }
+```
+
+```file defaults/bin/main.gl | The first program leaves out the default of a field.
+package main;
+
+import kit;
+import std.fmt;
+
+fn main() {
+	fmt.println(kit.Plain().count, kit.Pair(value: "a").count);
+}
+```
+
+```file defaults/bin/wide/main.gl | The second leaves out an argument.
+package main;
+
+import kit;
+import std.fmt;
+
+fn main() {
+	fmt.println(kit.wide());
+}
+```
+
+```run
+cd defaults
+gloss run ./bin
+gloss run ./bin/wide 2>&1 | grep -o 'not enough arguments in call to kit.wide: have 0, want 1'
+```
+
+```output
+2 0
+not enough arguments in call to kit.wide: have 0, want 1
+```
+
+The 0 should be a 2. A generic struct has no `GlossFieldDefault_`, and the front end sees that no default is there and says nothing. Inside the package the default works.
+
+The second program is right and is refused. The name is `GlossDefault_Wide_max_width`, and the rule above finds the parameter `width` of a method `max` of a type `Wide`. The same happens to every parameter of a function or a type that has a `_` in its name, and to every parameter with one in its own name. A `_` in the name of a method does no harm. A rebuild should not cut the name. For each function of the package it can ask whether there is a name made of the function's and each parameter's.
 
 ### Other values
 
@@ -30,6 +105,8 @@ In `GlossExt_` the method's name is all that is before the last two `_`.
 | --- | --- | --- |
 | `pub fn f(xs: List<int> = []) {}` | `GlossDefault_F_xs` | a function, fn() List<int> |
 | `pub struct Box {} impl Box { pub fn put(self, n: int = 2) {} }` | `GlossDefault_Box_Put_n` | a constant, int, 2 |
+| `fn f(n: int = 1) {}` | `GlossDefault_f_n` | a constant, int, 1 |
+| `impl int { pub fn up(self, n: int = 1) {} }` | `GlossDefault_GlossExt_up_0_0_n` | a constant, int, 1 |
 | `pub struct Lexer {} pub fn lexer(n: int = 1) {}` | `GlossDefault_Lexer__n` | a constant, int, 1 |
 | `pub struct Box {} impl Box { pub fn new(n: int = 2) Self { Self() } }` | `GlossDefault_GlossStatic_Box_new_n` | a constant, int, 2 |
 | `pub fn f(x: f64 = 2) {}` | `GlossDefault_F_x` | a constant, f64, 2 |
@@ -61,7 +138,7 @@ Export data marks what is `pub` by a capital letter, as Go does. So the name in 
 - If a type of the package has that name already, a `_` follows.
 - A method declared with a capital letter gets a `~`, so that `Get` and `get` are two methods.
 - A constant parameter has its type after a `$`.
-- A type declared in a function has a `·` and a number after its name, counted from 1 in the package.
+- A type declared in a function has a `·` and a number after its name. The first such type that is written into the unit has 1, whichever function it is in.
 
 {{code compiler/lib/unified/export.gl goName}}
 
@@ -85,7 +162,7 @@ The descriptors that a running program has of its types hold the exported names 
 | `pub struct Link { Raw: string }` | `gloss:"private"` |
 | `pub struct Link { pub été: string }` | `gloss:"pub"` |
 
-`cap` is for a `pub` field declared with a capital letter, `private` for one with a capital letter that is not `pub`, and `pub` for a `pub` one that begins with neither. [[8.31]] reads them. The tags `gloss:"tuple"`, `gloss:"union"`, `gloss:"variants"` and `gloss:"enum"` mark a struct that stands for another type: [[3.2]].
+`cap` is for a `pub` field declared with a capital letter, `private` for one with a capital letter that is not `pub`, and `pub` for a `pub` one that begins with neither. [[8.31]] reads them. The tags `gloss:"tuple"`, `gloss:"union"`, `gloss:"variant"`, `gloss:"variants"` and `gloss:"enum"` mark a struct that stands for another type: [[3.2]].
 
 ## Names that an exported function gets
 
