@@ -30,7 +30,7 @@ The site's check holds this file to the tree and to the site. Every source a cha
 
 ## What most threatens the aim
 
-1. **The 8,395 rewrite rules may not say what the code does.** The rules are comments beside code that is edited by hand. Only a rule compiler that regenerates the code, and a compiler built from it that gives the same bytes, would settle it. This should be done before part 4 is written.
+1. **Settled: the 8,395 rewrite rules say what the code does.** The rules are comments beside code that is edited by hand. `rules/` has them in short form, with a rule compiler in Gloss that makes the same code from them, token for token, and a compiler built from that code is the same, byte for byte (26 December 2026). `gloss run ./rules/check` keeps it so.
 2. **What an operation computes, and its result type, are not in the source any more.** They are in the repository's history (the parent of 5ca6703f12). The reference pages must take them from there.
 3. **Two grammars are missing:** function bodies in the unit, and Gloss's syntax as the compiler parses it (the editor's tree-sitter grammar is a separate, second description). Both must be written, and checked by a decoder and a sentence generator made from the pages.
 4. **No one has built Gloss from nothing.** The first binary came from a Go fork. The smallest runtime (7.10) and the first compiler (Z.1) are new work, code included.
@@ -656,9 +656,9 @@ Every field of an operation's entry and what later passes rely on it for; regist
 *Sources:* `compiler/lib/backend/ssa/{op,opGen,config}.gl`, `git 5ca6703f12^ _gen/*Ops.go`
 
 **4.6 The rewrite language and its compiler** (required, L, 1 page)  
-The rule notation in full; matching, commutative operands, conditions, results, how alternatives expand; the driver that runs to a fixed point and notices a cycle. A rule compiler, given in full, since the tree has none.  
-*Watch:* The first rule in the file wins. Until the generated code has replaced rewrite*.gl once, it is not known that the code still does what the comments say.  
-*Test:* Generate code from R.15 to R.18, build the compiler with it, and require the same bytes for every package.  
+The rule notation in full; matching, commutative operands, conditions, results, how alternatives expand; the driver that runs to a fixed point and notices a cycle. The rule compiler of `rules/compile`, given in full; the compiler itself does not use it.  
+*Watch:* The first rule in the file wins.  
+*Test:* Generate code from R.15 to R.18 and compare it with rewrite*.gl, as `rules/check` does.  
 *After:* 4.5  
 *Sources:* `compiler/lib/backend/ssa/{rewrite,opt,lower}.gl`, `git 5ca6703f12^ _gen/rulegen.go`
 
@@ -1521,7 +1521,7 @@ Doc comments as JSON; the public surface as text and the check that holds it.
 
 A chapter teaches the shape of a table and how to read it. The whole table is on a reference page that a script makes from the source each time the site is built, and the site's check fails if the two differ. "Script" means the rows come from the source without retyping; "by hand" means a person writes that column and the named test holds it.
 
-**Rewrite rules.** The notation is one rule on a line: `(Add64 (Const64 [c]) (Const64 [d])) => (Const64 [c+d])`, with a condition after `&&` where there is one. 4.6 defines it in full and gives the rule compiler. In the source every rule stands as three comments (`// match:`, `// cond:`, `// result:`); plain renames are one-line match arms. The shorter text, before alternatives such as (8|16|32) are written out, is in the history. An expansion of it equalled the comments except for 47 amd64 rules (41 and 6 late), and those examined differ only in how one configuration constant is spelled. So the page shows the short text, and the script expands it and compares with the tree.
+**Rewrite rules.** The notation is one rule on a line: `(Add64 (Const64 [c]) (Const64 [d])) => (Const64 [c+d])`, with a condition after `&&` where there is one. 4.6 defines it in full and gives the rule compiler. In the source every rule stands as three comments (`// match:`, `// cond:`, `// result:`); plain renames are one-line match arms. The shorter text, before alternatives such as (8|16|32) are written out, is in `rules/text`, and `rules/README.md` has the notation. The code in the short text is in Gloss's spelling, and in the comments it is in Go's (`i64(c)`, `int64(c)`). The page shows the short text; `rules/check` holds it to the comments and to the code.
 
 **Operations.** One line each: name, number of arguments, result type, register shape, instruction, auxiliary value, flags, what it computes. The 4,445 machine operations have only 143 register shapes, so shapes get names in a table of their own.
 
@@ -1583,7 +1583,7 @@ Found out for this plan, by reading the source or by running it:
 - The coverage phase has nothing to do because the build command never passes a coverage configuration. The `b.Loop` phase looks for a package path, "testing", that no Gloss package has.
 - One row of `mayMustAdj` in `compiler/lib/backend/inline/inlheur/scoring.gl` pairs a flag with itself. Whether that is a mistake is for the owner to say.
 
-Not settled: whether the comments of the rules agree with their code; how the Linux builds behave when run; the number of grammar rules and of diagnostics, which are estimates.
+Not settled: how the Linux builds behave when run; the number of grammar rules and of diagnostics, which are estimates.
 
 ## Writing it, in batches
 

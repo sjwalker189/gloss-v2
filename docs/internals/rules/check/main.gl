@@ -1,0 +1,291 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Check compares what the rules say with what the compiler does. It runs
+// the rule compiler and holds each file it writes to the file of the same
+// name in compiler/lib/backend/ssa:
+//
+//   - the code: the same functions, each with the same tokens. White space
+//     does not count, nor does a second pair of parentheses around a pair.
+//   - the comments: in front of each rule the tree has the comments
+//     "match:", "cond:" and "result:", from when Go's rule compiler wrote
+//     them. They must say what the rule says, in Go's spelling (see same).
+//   - the tables of operations (ops/*.ops) to opGen.gl, except the column
+//     for the type of the result, which the tree does not have.
+//
+// Usage, from docs/internals:
+//
+//	gloss run ./rules/check
+package main;
+
+import std.cmd.glossc.syntax;
+import std.fmt;
+import std.fs;
+import std.os;
+import std.process;
+import std.regex;
+import std.text;
+
+const ssa = "../../compiler/lib/backend/ssa/";
+
+fn main() {
+	if !fs.isDir(ssa) {
+		os.fail("check: run it from docs/internals of the Gloss tree");
+	}
+	val wrong = orFail(fs.withTempDir(dir => compareAll(dir)));
+	for w in wrong {
+		fmt.eprintln("check:", w);
+	}
+	if len(wrong) > 0 {
+		os.exit(1);
+	}
+}
+
+fn orFail<T, E any>(r: Result<T, E>) T {
+	return match r {
+		Ok(v) => v,
+		Err(e) => os.fail(`check: ${e}`),
+	};
+}
+
+// compareAll returns what is wrong, and prints the counts if nothing is.
+fn compareAll(dir: string) List<string> {
+	orFail(process.command("gloss", "run", "./compile", dir).dir("rules").run().mapErr(e => e.error()));
+	var wrong: List<string> = [];
+	var rules, renames, functions = 0, 0, 0;
+	for e in orFail(fs.list(dir).collect()) {
+		val generated = orFail(readCode(fs.join(dir, e.name)));
+		val tree = orFail(readCode(ssa + e.name));
+		wrong.push(...compareCode(e.name, tree, generated), ...compareComments(e.name, tree, generated));
+		rules += text.count(generated.source, "// match: ");
+		renames += text.count(generated.source, "v.op = ");
+		functions += len(generated.functions) - 1;
+	}
+	val ops = orFail(compareOps(&wrong));
+	if len(wrong) == 0 {
+		fmt.printf("the rules agree with the compiler: %d rules and %d renames, as code and as comments, in %d functions; %d operations\n", rules, renames, functions, ops);
+	}
+	return wrong;
+}
+
+// Code is a file of rewrite functions, taken apart.
+struct Code {
+	source: string,
+	functions: Map<string, List<Word>>, // the tokens of each function; "" has those before the first
+	comments: Map<string, List<RuleComment>>, // of the rules in each function
+}
+
+struct Word {
+	text: string,
+	line: int,
+}
+
+// A RuleComment is the comments in front of a rule.
+struct RuleComment {
+	text: string, // match, cond and result, in one line
+	line: int,
+}
+
+fn readCode(file: string) Result<Code, string> {
+	val src = fs.readText(file).mapErr(e => e.error())?;
+	var code = Code(source: src, functions: {}, comments: {});
+	var name = "";
+	var words: List<Word> = [];
+	var line = 1;
+	var depth = 0;
+	for t in syntax.tokenize(src) {
+		val s = src[int(t.start):int(t.start + t.len)];
+		if t.kind == Comment {
+			val c = s.trimPrefix("//").trim();
+			if c.startsWith("match: ") {
+				code.comments[name] = code.comments[name].concat([RuleComment(text: c, line: line)]);
+			} else if c.startsWith("cond: ") || c.startsWith("result: ") {
+				val of = code.comments[name];
+				of[len(of) - 1].text += " " + c;
+			}
+		} else if t.kind != Whitespace {
+			if s == "fn" && depth == 0 {
+				code.functions[name] = oneParen(words);
+				words = [];
+				name = src[int(t.start):].cut("(").unwrap(("", "")).0.trimPrefix("fn ");
+			}
+			depth += if s == "{" { 1 } else if s == "}" { -1 } else { 0 };
+			words.push(Word(text: s, line: line));
+		}
+		line += text.count(s, "\n");
+	}
+	code.functions[name] = oneParen(words);
+	return Ok(code);
+}
+
+// oneParen leaves out a pair of parentheses directly around another: a
+// condition that is written in parentheses gets a pair from the rule
+// compiler too, which Go's printer removed.
+fn oneParen(words: List<Word>) List<Word> {
+	var open: List<int> = []; // the ( that are not closed yet, by index
+	var partner: Map<int, int> = {}; // of each (, its )
+	for i, w in words {
+		if w.text == "(" {
+			open.push(i);
+		} else if w.text == ")" {
+			if val Some(o) = open.pop() {
+				partner[o] = i;
+			}
+		}
+	}
+	var skip: Map<int, bool> = {};
+	for o, c in partner {
+		if partner.get(o + 1) == Some(c - 1) {
+			skip[o] = true;
+			skip[c] = true;
+		}
+	}
+	var out: List<Word> = [];
+	for i, w in words {
+		if !skip[i] {
+			out.push(w);
+		}
+	}
+	return out;
+}
+
+fn compareCode(file: string, tree: Code, generated: Code) List<string> {
+	var wrong: List<string> = [];
+	for name in generated.functions.keys() {
+		if tree.functions.get(name).isNone() {
+			wrong.push(`${file}: the tree has no ${name}, and the rules make one`);
+		}
+	}
+	for name, a in tree.functions {
+		val b = generated.functions.get(name).unwrap([]);
+		if len(b) == 0 {
+			wrong.push(`${file}: no rule makes ${name}`);
+			continue;
+		}
+		for i, w in a {
+			if i >= len(b) || b[i].text != w.text {
+				val around = (l: List<Word>) => text.join(l[max(0, i - 6):min(len(l), i + 7)].map(w => w.text), " ");
+				wrong.push(`${file}:${w.line}: ${name}: the tree has "${around(a)}" and the rules make "${around(b)}"`);
+				break;
+			}
+		}
+		if len(b) > len(a) {
+			wrong.push(`${file}: ${name}: the rules make more code than the tree has`);
+		}
+	}
+	return wrong;
+}
+
+fn compareComments(file: string, tree: Code, generated: Code) List<string> {
+	var wrong: List<string> = [];
+	for name, a in tree.comments {
+		val b = generated.comments[name];
+		if len(a) != len(b) {
+			wrong.push(`${file}: ${name}: ${len(a)} rules have comments in the tree, and there are ${len(b)} rules`);
+			continue;
+		}
+		for i, c in a {
+			if same(c.text) != same(b[i].text) {
+				wrong.push(`${file}:${c.line}: the comment says "${c.text}" and the rule "${b[i].text}"`);
+			}
+		}
+	}
+	return wrong;
+}
+
+// The comments are in the spelling of Go, from which the compiler was
+// translated: x.Type.IsPtrShaped(), int64(c). The rules are in Gloss's:
+// x.Type.isPtrShaped(), i64(c). same brings both to one form, without
+// spaces: capitals do not count, nor does a _ at the end of a name (Gloss
+// has names there that would clash with a word of the language), and these
+// words are the same.
+const words = Map<string, string>({
+	"int8": "i8", "int16": "i16", "int32": "i32", "int64": "i64",
+	"uint8": "u8", "uint16": "u16", "uint32": "u32", "uint64": "u64",
+	"float32": "f32", "float64": "f64",
+	"float32bits": "f32bits", "float64bits": "f64bits",
+	"onescount8": "onescount", "onescount16": "onescount", "onescount32": "onescount", "onescount64": "onescount",
+	"len8": "bitlength", "len16": "bitlength", "len32": "bitlength", "len64": "bitlength",
+	"goamd64": "amd64",
+});
+
+const word = regex.must(`\w+`);
+
+fn same(comment: string) string {
+	val s = word.replaceWith(comment.toLower(), m => {
+		val w = m.text.trimSuffix("_");
+		return words.get(w).unwrap(if w == "" { m.text } else { w });
+	});
+	// PanicBoundsC{C:c} is PanicBoundsC(c:c).
+	return text.join(s.replace("panicboundsc{", "panicboundsc(").replace("panicboundscc{", "panicboundscc(").replace("}}", ")}").words(), "");
+}
+
+// compareOps holds the tables of operations and kinds of blocks to the
+// compiler's, and returns how many operations there are.
+fn compareOps(wrong: *List<string>) Result<int, string> {
+	// The lines the tables should have, without the type, by constant.
+	var want: Map<string, string> = {};
+	val src = fs.readText(ssa + "opGen.gl").mapErr(e => e.error())?;
+	val table = src[src.indexOf("var opcodeTable").unwrap(0):];
+	val entries = table[:table.indexOf("\n])").unwrap(0)].split("\n\t{").skip(2).collect(); // the first is OpInvalid
+	val constant = regex.must(`(?m)^\t(op\w+): Op = `);
+	val constants = constant.findAll(src).map(m => m.groupAt(1).unwrap("")).collect();
+	if len(entries) != len(constants) - 1 {
+		return Err(`opGen.gl has ${len(constants)} constants and ${len(entries) + 1} operations`);
+	}
+	val field = regex.must(`(?m)^\t\t(\w+): +([^\n]*),$`);
+	for i, e in entries {
+		var f: Map<string, string> = {};
+		for m in field.findAll(e) {
+			f[m.groupAt(1).unwrap("")] = m.groupAt(2).unwrap("");
+		}
+		var line = [f["name"].trimChars("\""), f["argLen"].replace("-1", "*"), f["auxType"].trimPrefix("aux")];
+		line[1] = if line[1] == "" { "0" } else { line[1] };
+		line[2] = if line[2] == "" { "-" } else { line[2] };
+		if f["commutative"] == "true" {
+			line.push("commutative");
+		}
+		if f["faultOnNilArg0"] == "true" || f["faultOnNilArg1"] == "true" {
+			line.push("faults");
+		}
+		want[constants[i + 1]] = text.join(line, " ");
+	}
+	val block = regex.must(`(?m)^\tblock(\w+): BlockKind = `);
+	for m in block.findAll(src) {
+		want["block" + m.groupAt(1).unwrap("")] = "block";
+	}
+	delete(want, "blockInvalid");
+
+	var ops = 0;
+	for machine in ["", "AMD64", "ARM64"] {
+		val name = if machine == "" { "generic" } else { machine };
+		for file in [`rules/ops/${name}.ops`, `rules/ops/simd${name}.ops`] {
+			val lines = fs.readText(file).mapErr(e => e.error())?;
+			for l in lines.lines() {
+				if l == "" || l.startsWith("//") {
+					continue;
+				}
+				var w = l.words().collect();
+				var key = "op" + machine + w[0];
+				if w[0] == "block" {
+					key = "block" + machine + w[1];
+					w = ["block"];
+				} else {
+					_ = w.removeAt(2); // the type
+					ops++;
+				}
+				val got = text.join(w, " ");
+				val tree = want.get(key).unwrap("no such operation");
+				if got != tree {
+					wrong.push(`${file}: ${key}: the table has "${got}" and the tree "${tree}"`);
+				}
+				delete(want, key);
+			}
+		}
+	}
+	for key in want.keys() {
+		wrong.push(`rules/ops has no ${key}`);
+	}
+	return Ok(ops);
+}

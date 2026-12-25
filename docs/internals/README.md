@@ -18,6 +18,8 @@ it needs no server). Chapters that are only planned are marked as such.
   and speeds, with their date. Pages name them.
 - `gen/` is the generator, written in Gloss. It imports the compiler's own
   lexer, parser and checker.
+- `rules/` has the compiler's rewrite rules in short form, with a rule
+  compiler that makes the compiler's code of them: `rules/README.md`.
 
 With the Gloss toolchain on your `PATH`:
 
@@ -27,9 +29,10 @@ gloss run ./gen                  # write site/
 gloss run ./gen -check           # fail if site/ is stale or a page is wrong
 gloss run ./gen -text all.txt    # everything a reader sees, as plain text
 gloss run ./gen -measure         # measure again: writes measured.txt
+gloss run ./rules/check          # fail if the rules are not what the compiler does
 ```
 
-`scripts/check-internals.sh` runs the check, and so does `scripts/ci.sh`.
+`scripts/check-internals.sh` runs both checks, and so does `scripts/ci.sh`.
 After a change of the compiler that a page quotes or describes, run the
 generator, read what it says, and correct the page.
 
