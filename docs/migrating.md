@@ -527,6 +527,8 @@ it says; each is an error now, or does what docs/reference.md says.
   be the enum: `Other.Leaf` was taken for the `Leaf` of whatever enum was
   matched. An `if val` whose pattern is any other expression (`Some(a +
   1)`) is an error: name the part and compare it.
+- **A type parameter in an interface's body**, `interface L<T> { T }`, is an
+  error, as `<T U>` is: it is no constraint. `L<int>` allowed any type.
 - **`...v` in a struct value** needs a struct `v`, or a pointer to one:
   `User(...3)` and `User(...o)` of an `Option` were a `User` of zeros. A
   field whose type is not the one wanted is an error in `{...v}` as it was

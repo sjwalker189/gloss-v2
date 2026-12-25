@@ -3413,7 +3413,9 @@ around it: the method `put<L List<T>>` of a `Box<int>` takes a
 
 An interface may list types in its body, `interface Number { ~int |
 ~f64; }`, to name such a constraint, and may combine them with
-methods and with other interfaces. Package `cmp` declares `Ordered`,
+methods and with other interfaces. A type parameter is not a constraint,
+nor one of what an interface is made of: `<T U>` and `interface L<T> { T }`
+are errors. Package `cmp` declares `Ordered`,
 the types with `<`.
 
 ```gloss
