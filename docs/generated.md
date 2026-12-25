@@ -28,7 +28,9 @@ generator reads the library as it is for linux/amd64, since a page lists
 its package's files and some packages have files of one platform.
 
 The site of Gloss by Example (`docs/byexample/site`) is also generated,
-by `docs/byexample/gen`; this check does not cover it.
+by `docs/byexample/gen`, and so is the one on how Gloss is made
+(`docs/internals/site`, by `docs/internals/gen`). This check does not cover
+them: `scripts/check-byexample.sh` and `scripts/check-internals.sh` do.
 
 No other `.gl`, `.s` or `.h` file may carry the `DO NOT EDIT` header:
 the check fails on one. A new generator is added to
