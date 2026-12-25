@@ -533,3 +533,9 @@ it says; each is an error now, or does what docs/reference.md says.
   constraint on the parameter that is passed on, or leave out one the
   type doesn't need. An argument for a parameter that may be one type
   only, `<T int>`, was not checked at all.
+- **`==`, `!=` and a map's keys** need a type with `==` where they are
+  written (docs/reference.md, Constraints). `a == b` of two `?T`, or of
+  any other type made of a `T` that may be any type, compiled until the
+  function was used for a type without `==`, and a `Map<T, V>` was not
+  checked: write `<T comparable>`, or `a.isNone()` for `a == None`.
+  `None == a` is refused where `a == None` is.

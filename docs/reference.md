@@ -3455,6 +3455,28 @@ fn main() {}
 operator == not defined on T, which may be any type
 ```
 
+So is `==` on a type made of `T`, such as `?T`, `(T, int)` or a struct
+with a field of it, and a map with it for a key. (A `*T` is a pointer,
+and every pointer has `==`. `o.isNone()` asks of any `?T` whether it
+is `None`.)
+
+```gloss-error
+fn present<T any>(o: ?T) bool {
+	o != None
+}
+
+struct Seen<T any> {
+	at: Map<(T, int), bool>,
+}
+
+fn main() {}
+```
+
+```output
+operator != not defined on Option<T>, as T may be any type: constrain it, T comparable
+a map's key is compared with ==, which is not defined on (T, int), as T may be any type
+```
+
 ```gloss-error
 interface Number { ~int | ~f64; }
 
