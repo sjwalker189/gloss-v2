@@ -17,9 +17,10 @@ struct Header {
 	name: string,          // the package clause's name; "" if it has none
 	imports: List<RawImport>, // in the order written
 	constraint: string,          // the #build (//go:build in assembly) expression
-	constraintLine: int,         // its line
+	constraintLine: int,         // its line; 0 if there is none
+	constraintErr: string = "",  // what is wrong with the line, but for the expression
 	embeds: List<string>,    // the files #embed("file") reads
-	hasMain: bool,            // it declares fn main
+	hasMain: bool,            // it has no package clause, and declares fn main
 	err: string,          // what is wrong with the header
 }
 
@@ -31,6 +32,20 @@ struct RawImport {
 	// 1.0 did and the compiler reports as an error. It is read all the
 	// same, so that the compiler has the package and says only that.
 	quoted: bool = false,
+}
+
+impl Header {
+	// matches reports whether the file's constraint, if it has one, is
+	// true, with tag saying which tags are set.
+	fn matches(self, tag: fn(string) bool) Result<bool, string> {
+		if self.constraintErr != "" {
+			return Err(self.constraintErr);
+		}
+		if self.constraintLine == 0 {
+			return Ok(true);
+		}
+		return matchConstraint(self.constraint, tag);
+	}
 }
 
 // readHeader reads the header of a Gloss file, or of an assembly file
@@ -102,7 +117,8 @@ fn readHeader(src: string, asm: bool) Header {
 		r.skipSpace(h: &h, asm: false, top: false);
 	}
 	h.embeds = syntax.embeds(src);
-	h.hasMain = declaresMain(src);
+	// (What it is for: a package without a clause is main if it has one.)
+	h.hasMain = h.name == "" && declaresMain(src);
 	return h;
 }
 
@@ -152,6 +168,7 @@ impl Scanner {
 				val end = self.lineEnd();
 				if asm && top && lineStart && strings.hasPrefix(s[self.i:end], "//go:build ") {
 					h.constraint = strings.trimSpace(s[self.i + len("//go:build "):end]);
+					h.constraintLine = self.line;
 				}
 				self.i = end;
 			} else if strings.hasPrefix(s[self.i:], "/*") {
@@ -159,15 +176,30 @@ impl Scanner {
 				self.line += strings.count(s[self.i:end], "\n");
 				self.i = end;
 				lineStart = false;
-			} else if top && lineStart && !asm && strings.hasPrefix(s[self.i:], "#build") && (self.i + 6 == len(s) || !isIdent(s[self.i + 6])) {
-				val end = self.lineEnd();
-				h.constraint = strings.trimSpace(s[self.i + 6:end]);
-				h.constraintLine = self.line;
-				self.i = end;
+			} else if val Some((name, expr)) = self.formAt(asm) {
+				// Any other is a comment to the parser, and the checker's to
+				// report.
+				if name == "build" && top && lineStart {
+					if h.constraintLine > 0 {
+						h.constraintErr = `a file has one #build line, and line ${h.constraintLine} is one: join them with && or ||`;
+					}
+					h.constraint = trimBlanks(expr);
+					h.constraintLine = self.line;
+				}
+				self.i = self.lineEnd();
 			} else {
 				return;
 			}
 		}
+	}
+
+	// formAt returns the #form at the scanner, if one is there. (An
+	// assembly file has none.)
+	fn formAt(self, asm: bool) ?(string, string) {
+		if asm || self.peek() != '#' {
+			return None;
+		}
+		return syntax.form(self.src[self.i:self.lineEnd()]);
 	}
 
 	// junkLine reports whether the line at the scanner is one to skip
@@ -234,24 +266,37 @@ impl Scanner {
 		return false;
 	}
 
-	// blanks skips the white space at the scanner: a new line is white
-	// space as a blank is, anywhere in an import.
+	// blanks skips the white space and the comments at the scanner: a new
+	// line is white space as a blank is, anywhere in an import.
 	fn blanks(&self) {
-		for self.i < len(self.src) {
-			if !syntax.isWhitespace(self.src[self.i]) {
+		val s = self.src;
+		for self.i < len(s) {
+			val rest = s[self.i:];
+			var end = self.i + 1;
+			if strings.hasPrefix(rest, "/*") {
+				end = strings.index(rest[2:], "*/").map(k => self.i + 2 + k + 2).unwrap(len(s));
+			} else if strings.hasPrefix(rest, "//") || self.formAt(false).isSome() {
+				end = self.lineEnd();
+			} else if !syntax.isWhitespace(rest[0]) {
 				return;
 			}
-			if self.src[self.i] == '\n' {
-				self.line++;
-			}
-			self.i++;
+			self.line += strings.count(s[self.i:end], "\n");
+			self.i = end;
 		}
+	}
+
+	// names skips the { a, b } at the scanner, whose comments may have a }.
+	fn names(&self) {
+		for self.i < len(self.src) && self.peek() != '}' {
+			self.i++;
+			self.blanks();
+		}
+		self.i = min(self.i + 1, len(self.src));
 	}
 
 	// dottedSpec reads a.b [as name | .* | .{ names }], with white space
 	// where the parser takes it: around the dots and before as.
 	fn dottedSpec(&self, h: *Header) bool {
-		val s = self.src;
 		val line = self.line;
 		var segs: List<string>;
 		var names = false;
@@ -281,11 +326,7 @@ impl Scanner {
 		if names {
 			match self.peek() {
 				'*' => self.i++,
-				'{' => {
-					val end = strings.indexByte(s[self.i:], '}').map(e => self.i + e + 1).unwrap(len(s));
-					self.line += strings.count(s[self.i:end], "\n");
-					self.i = end;
-				}
+				'{' => self.names(),
 				_ => {}
 			}
 			return true;
@@ -293,7 +334,7 @@ impl Scanner {
 		val at = self.i;
 		val atLine = self.line;
 		self.blanks();
-		if strings.hasPrefix(s[self.i:], "as") && self.i + 2 < len(s) && !isIdent(s[self.i + 2]) {
+		if self.word() == "as" {
 			self.i += 2;
 			self.blanks();
 			self.i += len(self.word());
@@ -345,11 +386,7 @@ impl Scanner {
 			}
 			match self.peek() {
 				'*' => self.i++,
-				'{' => {
-					val end = strings.indexByte(s[self.i:], '}').map(e => self.i + e + 1).unwrap(len(s));
-					self.line += strings.count(s[self.i:end], "\n");
-					self.i = end;
-				}
+				'{' => self.names(),
 				_ => self.i += len(self.word()),
 			}
 		}
@@ -357,13 +394,58 @@ impl Scanner {
 	}
 }
 
+// trimBlanks returns s without the white space around it: the
+// language's, of which a no-break space is none.
+fn trimBlanks(s: string) string {
+	var i = 0;
+	for i < len(s) && syntax.isWhitespace(s[i]) {
+		i++;
+	}
+	var j = len(s);
+	for j > i && syntax.isWhitespace(s[j - 1]) {
+		j--;
+	}
+	return s[i:j];
+}
+
 fn isIdent(c: u8) bool {
 	return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || c == '_' || c >= 0x80;
 }
 
-// declaresMain reports whether src declares a top-level fn main.
+// declaresMain reports whether src declares a top-level fn main, by the
+// compiler's own tokens.
 fn declaresMain(src: string) bool {
-	return strings.hasPrefix(strings.trimPrefix(src, syntax.ByteOrderMark), "fn main(") || strings.contains(src, "\nfn main(") || strings.contains(src, "\nfn main (");
+	if !strings.contains(src, "main") {
+		return false;
+	}
+	var depth = 0; // of braces
+	var inside = false; // one is declared in braces, at the start of a line
+	var last = syntax.TokenKind.EOF;
+	var lastStart: u32 = 0;
+	var isMain = false; // the last token is main, after fn
+	var fnStart: u32 = 0;
+	for t in syntax.tokenize(src) {
+		if syntax.isTrivia(t.kind) {
+			continue;
+		}
+		if isMain && t.kind == LParen {
+			if depth == 0 {
+				return true;
+			}
+			inside = inside || fnStart == 0 || src[fnStart - 1] == '\n';
+		}
+		isMain = last == Fn && src[t.start:t.start + t.len] == "main";
+		fnStart = lastStart;
+		match t.kind {
+			LBrace => depth++,
+			RBrace => depth--,
+			_ => {},
+		}
+		last = t.kind;
+		lastStart = t.start;
+	}
+	// A } is missing above it, which the parser says.
+	return inside && depth > 0;
 }
 
 // Build constraints
@@ -371,6 +453,12 @@ fn declaresMain(src: string) bool {
 // matchConstraint evaluates the constraint expression expr (tags, !,
 // &&, || and parentheses), with tag saying which tags are set.
 fn matchConstraint(expr: string, tag: fn(string) bool) Result<bool, string> {
+	if expr == "" {
+		return Err("#build has no expression: write the systems or tags the file is for, as in #build linux");
+	}
+	if val Some(why) = syntax.nameProblem(expr) {
+		return Err(`#build ${expr}: ${why}`);
+	}
 	var p = ExprParser(s: expr, i: 0, tag: tag);
 	val v = p.or()?;
 	p.space();
@@ -475,11 +563,8 @@ pub fn mainPackage(files: List<(string, string)>) bool {
 // line that doesn't parse, or None.
 pub fn constraintError(src: string) ?(int, string) {
 	val h = readHeader(src, false);
-	if h.constraint == "" {
-		return None;
-	}
-	if val Err(e) = matchConstraint(h.constraint, _ => false) {
-		return Some((h.constraintLine, e));
-	}
-	return None;
+	return match h.matches(_ => false) {
+		Ok(_) => None,
+		Err(e) => Some((h.constraintLine, e)),
+	};
 }
