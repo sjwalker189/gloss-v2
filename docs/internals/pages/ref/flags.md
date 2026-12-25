@@ -9,9 +9,9 @@ Most of these flags are for whoever works on the compiler. The build command giv
 To give a flag to a tool through the build command, use `-gcflags` and `-ldflags`:
 
 ```text
-gloss build -gcflags=-m main.gl            for the packages that are named
-gloss build -gcflags=all=-d=nil main.gl    for all packages
-gloss build -ldflags=-dumpdep main.gl      for the linker
+gloss build -o prog -gcflags=-m main.gl            for the packages that are named
+gloss build -o prog -gcflags=all=-d=nil main.gl    for all packages
+gloss build -o prog -ldflags=-dumpdep main.gl      for the linker
 ```
 
 The flags are a part of the key under which the [[build cache => B.2]] keeps a package, so the package is compiled again when they change. What the compiler printed is kept with the package, and is printed again when it comes from the cache.
