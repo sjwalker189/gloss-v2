@@ -1318,7 +1318,8 @@ out: `{f: a}` or `{a, b}`.
 
 `T(...v, f: a)` copies into the new value each field of the struct `v`
 that `T` has by the same name; later fields and spreads win over
-earlier ones.
+earlier ones. `v` may be a pointer to a struct; anything else is an
+error, and so is a field of another type that no later one sets.
 
 `v.f` reads a field and, for a variable, can be assigned to. A struct
 is a value: assigning or passing one copies its fields. Structs whose
@@ -2453,7 +2454,9 @@ fn main() {
 
 `x |> f` is `f(x)`. With arguments the value goes first, `x |> f(a)`
 being `f(x, a)`, unless `_` places it: `x |> f(a, _)` is `f(a, x)`,
-and `x |> _.m(a)` is `x.m(a)`.
+and `x |> _.m(a)` is `x.m(a)`. What is piped into may be
+a method of a value, `x |> v.m(a)` being `v.m(x, a)`, and may have type
+arguments: `x |> f<int>(a)`, `x |> v.m<int>(a)`.
 
 ```gloss
 import std.fmt;
@@ -3186,11 +3189,15 @@ A name in a pattern is a new `val`, unless it is the name of a
 variant of the enum being matched or of a constant, which is tested
 instead. The constant may be a computed one
 ([Constants](#constants)), such as a package's error, if `==`
-compares its type. A name that starts with a capital letter is never
+compares its type. A constant that has a type is compared only with
+a value of that type, as with `==`: `Y` of a `const Y: i32` is an error
+where the value is an `int`. A name that starts with a capital letter is never
 a new `val`: it is a variant or a constant, or an error. A variable
 is not tested by a pattern; a condition does that, `x if x == limit`.
 Patterns nest to any depth. An enum's variants are written without
-the enum's name.
+the enum's name, or after it: `Tree.Leaf`, `Tree<int>.Leaf`. The name,
+and the type arguments if there are any, must be those of the value's
+type.
 
 Where a part of the value is a union, a literal or a constant there is
 compared with it, as `==` does, and a name is given the union. A variant
@@ -3227,6 +3234,26 @@ fn main() {
 ```output
 zero the number 5 the text go nothing
 zero too
+```
+
+```gloss-error
+enum Tree<T any> { Leaf, Node(T) }
+
+fn empty(o: ?Tree<int>) bool {
+	if val Some(Tree<int>.Leaf) = o {
+		return true;
+	}
+	match o {
+		Some(Tree<string>.Leaf) => true,
+		_ => false,
+	}
+}
+
+fn main() {}
+```
+
+```output
+Tree<string>.Leaf can't match a value of type Tree<int>: it names a variant of Tree<string>
 ```
 
 ```gloss-error
@@ -3370,17 +3397,25 @@ impl<T Constraint> Name<T> { ... }
 | types, `int \| f64` | those types | also the operators all of them have |
 | `~int \| ~f64` | those types and every type declared from them | the same |
 
+A parameter whose constraint is one declared type, `I Iterator<int>`,
+stands for that type alone, and its values have that type's fields and
+methods.
+
 The type arguments of a function, a type and an alias must satisfy the
 constraints, wherever they are written or worked out. A type parameter
 passed on as one (the `T` of a field `Set<T>`) must have a constraint
 that implies the other: every type it may stand for must satisfy it.
 A constraint may name the parameters before it and those of the type
 around it: the method `put<L List<T>>` of a `Box<int>` takes a
-`List<int>`.
+`List<int>`. It may name the type it is a constraint of, too:
+`struct Rec<T Less<Rec<T>>>` holds a `T` that is compared with such a
+`Rec`. An alias, `type A<T C> = ...`, can't be named so.
 
 An interface may list types in its body, `interface Number { ~int |
 ~f64; }`, to name such a constraint, and may combine them with
-methods and with other interfaces. Package `cmp` declares `Ordered`,
+methods and with other interfaces. A type parameter is not a constraint,
+nor one of what an interface is made of: `<T U>` and `interface L<T> { T }`
+are errors. Package `cmp` declares `Ordered`,
 the types with `<`.
 
 ```gloss
@@ -3449,6 +3484,28 @@ fn main() {}
 operator == not defined on T, which may be any type
 ```
 
+So is `==` on a type made of `T`, such as `?T`, `(T, int)` or a struct
+with a field of it, and a map with it for a key. (A `*T` is a pointer,
+and every pointer has `==`. `o.isNone()` asks of any `?T` whether it
+is `None`.)
+
+```gloss-error
+fn present<T any>(o: ?T) bool {
+	o != None
+}
+
+struct Seen<T any> {
+	at: Map<(T, int), bool>,
+}
+
+fn main() {}
+```
+
+```output
+operator != not defined on Option<T>, as T may be any type: constrain it, T comparable
+a map's key is compared with ==, which is not defined on (T, int), as T may be any type
+```
+
 ```gloss-error
 interface Number { ~int | ~f64; }
 
@@ -3489,7 +3546,13 @@ the compiler then works each out from the arguments, from the type
 the result is wanted as, and from the results of arrow functions
 passed to it. A struct's are worked out from the fields given, and a
 variant's from the type expected. What cannot be worked out must be
-written.
+written. Some may be written and the rest worked out, `pair<int>(1, "a")`;
+more than there are type parameters is an error.
+
+Without a call, `first<string>` is the function for that type as a
+value, and so is a method's, `v.convert<int>`. Where a function type is
+expected its type arguments may be left out: they are those that make it
+one of that type.
 
 `<` after a name starts type arguments only when what follows reads
 as types up to a `>` that is followed by `(` or `.`; otherwise it is
@@ -3534,12 +3597,16 @@ fn main() {
 	val p = Pair(first: 1, second: "one");
 	val t: Tree<int> = Node(Leaf, 1, Node(Leaf, 2, Leaf));
 	val n: f64 = zero();
+	val negate = p.mapFirst<int>;
+	val leaves: fn(Tree<int>) int = size;
 	fmt.println(p.swap(), p.mapFirst(n => n > 0), size(t), n, zero<string>() == "", 1 < 2);
+	fmt.println(negate(n => -n), leaves(t));
 }
 ```
 
 ```output
 {one 1} {true one} 2 0 true true
+{-1 one} 2
 ```
 
 ```gloss-error

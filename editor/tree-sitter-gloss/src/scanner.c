@@ -7,8 +7,9 @@
 // continue an expression. unsafe and loop are keywords only before {.
 //
 // val is contextual in Gloss, as in the compiler's parser: it declares
-// only when a name follows it (val x = v, val Some(x) = v), or a space and
-// then . ( or [ (val .Circle(r) = s, val (a, b) = t). Otherwise, as in
+// only when a name follows it (val x = v, val Some(x) = v), a space and
+// then . ( or [ (val .Circle(r) = s, val (a, b) = t), or a literal (if val
+// 0 = n). Otherwise, as in
 // val = 1, val.f(), val, ok = m[k] and for val in xs, it is a name.
 
 #include "tree_sitter/parser.h"
@@ -215,6 +216,36 @@ bool tree_sitter_gloss_external_scanner_scan(void *payload, TSLexer *lexer, cons
     return true;
   }
   if (space && (c == '.' || c == '(' || c == '[')) {
+    lexer->result_symbol = VAL;
+    return true;
+  }
+  // A pattern that is a literal: if val 0 | 1 = n, if val "a" = s.
+  if ((c >= '0' && c <= '9') || c == '"' || c == '\'' || c == '`') {
+    lexer->result_symbol = VAL;
+    return true;
+  }
+  if (c == '-') {
+    // if val -1 = n; val - 1 is a subtraction.
+    lexer->advance(lexer, false);
+    while (lexer->lookahead == ' ' || lexer->lookahead == '\t') {
+      lexer->advance(lexer, false);
+    }
+    if (lexer->lookahead < '0' || lexer->lookahead > '9') {
+      return false;
+    }
+    while (is_ident(lexer->lookahead, false) || lexer->lookahead == '.') {
+      lexer->advance(lexer, false);
+    }
+    while (lexer->lookahead == ' ' || lexer->lookahead == '\t') {
+      lexer->advance(lexer, false);
+    }
+    if (lexer->lookahead != '=') {
+      return false;
+    }
+    lexer->advance(lexer, false);
+    if (lexer->lookahead == '=') {
+      return false; // val - 1 == x
+    }
     lexer->result_symbol = VAL;
     return true;
   }

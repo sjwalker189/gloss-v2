@@ -477,38 +477,41 @@ impl Checker {
 			var x = self.valueExpr(v, Some(t));
 			// A generic function as a value (slices.sortUnstableBy(xs,
 			// slices.compare)): the instance of the parameter's type.
-			if val Some(o) = x.obj {
-				if val f, ok = o.(*types.Func); ok && len(f.sig.tparams) > 0 {
+			// (With the type arguments it was given, f<int>, if any: gs has
+			// the parameters left.)
+			if val gs, ok = x.typ.(*types.Signature); ok && len(gs.tparams) > 0 {
+				if x.obj.isSome() {
 					if val want, isSig = t.underlying().(*types.Signature); isSig {
 						var m: Map<*types.TypeParam, types.Type> = {};
-						for i, p in f.sig.params {
+						for i, p in gs.params {
 							if i < len(want.params) {
 								unify(p.typ, want.params[i].typ, m);
 							}
 						}
-						for i, r in f.sig.results {
+						for i, r in gs.results {
 							if i < len(want.results) {
 								unify(r.typ, want.results[i].typ, m);
 							}
 						}
 						// A parameter's constraint relates it to others
 						// (S ~[]E gives E).
-						for tp in f.sig.tparams {
+						for tp in gs.tparams {
 							if val Some(ta) = m.get(tp) {
 								val ms = setMembers(tp.constraint);
 								if len(ms) == 1 {
-									unify(ms[0], coreType(ta), m);
+									unifyMember(ms[0], ta, m);
 								}
 							}
 						}
-						val targs = knownArgs(f.sig.tparams, m);
-						self.recordInstance(v.syntax(), targs);
-						self.gives(v.syntax(), f.sig.tparams, targs);
-						self.verifySig(v.syntax(), f.sig, targs);
-						val inst = types.Subst(params: f.sig.tparams, args: targs).signature(f.sig);
+						val targs = knownArgs(gs.tparams, m);
+						self.recordInstance(bareExpr(v.syntax()), self.givenBefore(v.syntax(), x, gs).concat(targs));
+						self.gives(v.syntax(), gs.tparams, targs);
+						self.verifySig(v.syntax(), gs, targs);
+						val inst = types.Subst(params: gs.tparams, args: targs).signature(gs);
 						inst.tparams = nil;
-						x = Operand(mode: Mode.Value, typ: inst, val: None, obj: Some<types.Object>(f), readonly: true, inParam: false);
+						x = Operand(mode: Mode.Value, typ: inst, val: None, obj: x.obj, readonly: true, inParam: false);
 						self.recordType(v.syntax(), x);
+						self.recordType(bareExpr(v.syntax()), x);
 					}
 				}
 			}
@@ -815,6 +818,38 @@ impl Checker {
 		return invalid();
 	}
 
+	// spreadFields checks ...v, element i of a value of the struct type t:
+	// v's fields of the names t's have. One whose type differs is set
+	// after it, by name (names are the elements', "" for a spread).
+	fn spreadFields(&self, at: cst.Node, v: ast.Expr, t: types.Type, s: *types.Struct, names: List<string>, i: int) {
+		val x = self.valueExpr(v, Some(t));
+		if !x.isValid() || x.typ == types.Invalid {
+			return;
+		}
+		var vt = x.typ;
+		if val p, ok = vt.underlying().(*types.Pointer); ok {
+			vt = p.elem;
+		}
+		val vs, isStruct = vt.underlying().(*types.Struct);
+		if !isStruct {
+			self.error(v.syntax(), `cannot spread ${strings.trimPrefix(strings.trimSpace(v.syntax().text()), "...")} (${self.operandDesc(x)}) in ${self.localString(t)}: it isn't a struct`);
+			return;
+		}
+		for f in s.fields {
+			if val Some(vf) = vs.field(f.name) {
+				if types.identical(vf.typ, f.typ) || types.assignable(vf.typ, f.typ).isOk() || isZeroSize(vf.typ) || names.skip(i + 1).any(n => n == f.name) {
+					continue;
+				}
+				val where = if names.take(i).any(n => n == f.name) {
+					`: the spread sets it after ${f.name}: (set it after the spread)`
+				} else {
+					` (set it after the spread: ${f.name}: ...)`
+				};
+				self.error(at, `field ${f.name} has type ${self.localString(vf.typ)}, want ${self.localString(f.typ)}` + where);
+			}
+		}
+	}
+
 	// construct checks T(...): a construction of a struct, or a
 	// conversion to T.
 	fn construct(&self, c: ast.CallExpr, t: types.Type, args: List<ast.Arg>) Operand {
@@ -837,42 +872,8 @@ impl Checker {
 			if labeled {
 				for ai, a in args {
 					if strings.hasPrefix(strings.trimSpace(a.syntax().text()), "...") {
-						// ...v: v's fields. A field whose type differs (a
-						// typestate's) is set after the spread.
 						if val Some(v) = a.value() {
-							val x = self.valueExpr(v, Some(t));
-							if val vs, ok = x.typ.underlying().(*types.Struct); ok && x.isValid() {
-								for f in s.fields {
-									if val Some(vf) = vs.field(f.name) {
-										if types.identical(vf.typ, f.typ) || types.assignable(vf.typ, f.typ).isOk() || isZeroSize(vf.typ) {
-											continue;
-										}
-										var after = false;
-										var before = false;
-										for bi, b in args {
-											if val Some(l) = b.label() {
-												if l.text() == f.name {
-													if bi > ai {
-														after = true;
-													} else {
-														before = true;
-													}
-												}
-											}
-										}
-										if after {
-											continue;
-										}
-										var msg = `field ${f.name} has type ${self.localString(vf.typ)}, want ${self.localString(f.typ)}`;
-										if !before {
-											msg += ` (set it after the spread: ${f.name}: ...)`;
-										} else {
-											msg += `: the spread sets it after ${f.name}: (set it after the spread)`;
-										}
-										self.error(a.syntax(), msg);
-									}
-								}
-							}
+							self.spreadFields(a.syntax(), v, t, s, args.map(b => b.label().map(l => l.text()).unwrap("")).collect(), ai);
 						}
 						continue;
 					}
@@ -1680,7 +1681,7 @@ fn unifyConstraints(sig: *types.Signature, m: Map<*types.TypeParam, types.Type>)
 			if sig.tparams.any(q => constraintMentions(p.constraint, q)) {
 				val ms = setMembers(p.constraint);
 				if len(ms) == 1 {
-					unify(ms[0], coreType(g.args[i]), m);
+					unifyMember(ms[0], g.args[i], m);
 				}
 			}
 		}
@@ -1689,10 +1690,35 @@ fn unifyConstraints(sig: *types.Signature, m: Map<*types.TypeParam, types.Type>)
 		if val Some(t) = m.get(tp) {
 			val ms = setMembers(tp.constraint);
 			if len(ms) == 1 {
-				unify(ms[0], coreType(t), m);
+				unifyMember(ms[0], t, m);
 			}
 		}
 	}
+}
+
+// unifyMember infers from t, the argument of a type parameter whose
+// constraint allows only member: List<E>, or a declared type, Box<E>.
+fn unifyMember(member: types.Type, t: types.Type, m: Map<*types.TypeParam, types.Type>) {
+	if val _, ok = types.unalias(member).(*types.Named); ok {
+		unify(member, onlyType(t) ?? t, m);
+	}
+	unify(member, coreType(t), m);
+}
+
+// onlyType returns the one type the type parameter t may stand for: that
+// of B Box, or I Iterator<int>.
+fn onlyType(t: types.Type) ?types.Type {
+	if val tp, ok = types.unalias(t).(*types.TypeParam); ok {
+		val c = tp.constraint;
+		if c == types.Invalid || types.isTypeParam(c) || types.isInterface(c) {
+			return None;
+		}
+		if val _, isUnion = c.underlying().(*types.Union); isUnion {
+			return None;
+		}
+		return Some(c);
+	}
+	return None;
 }
 
 // expectedOf returns what the expected result says a parameter of type

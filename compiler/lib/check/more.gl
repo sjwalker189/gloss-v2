@@ -175,7 +175,7 @@ impl Checker {
 					}
 				}
 				for e in it.embeds() {
-					iface.embeddeds.push(self.typeOf(e, scope));
+					self.embedType(iface, e, scope);
 				}
 				return iface;
 			},
@@ -301,7 +301,27 @@ impl Checker {
 				if val None = base {
 					return invalid();
 				}
-				val x = self.expr(must(base), None);
+				// x.m<T>() calls x.m as x.m() does.
+				val called = self.inCallee;
+				if val Some(ast.Expr.Field(_)) = base {
+				} else {
+					self.inCallee = false;
+				}
+				var x = self.expr(must(base), None);
+				self.inCallee = false;
+				defer {
+					self.inCallee = called;
+				}
+				// x?.m<T>(): m's signature, in an Option as x?.m's is.
+				var chained = false;
+				if val Some(ast.Expr.Field(bf)) = base {
+					if bf.isOptional() && x.isValid() {
+						if val Some(m) = self.optionElem(x.typ) {
+							x = value(m);
+							chained = true;
+						}
+					}
+				}
 				if x.mode == Mode.BuiltinMode {
 					// matches<any>(a, b): a builtin's type arguments.
 					return x;
@@ -337,6 +357,10 @@ impl Checker {
 				} else {
 					targs = inst.typeArgs().map(a => self.typeOf(a, self.scope)).collect();
 				}
+				if val sig, ok = x.typ.(*types.Signature); ok && len(sig.tparams) > 0 && len(targs) > len(sig.tparams) {
+					self.error(inst.syntax(), `${len(targs)} type arguments for ${len(sig.tparams)} type parameters`);
+					return invalid();
+				}
 				// f<>(): type arguments, and none of them. (It was the
 				// function with its parameters left to be inferred, even
 				// where nothing could say what they are.)
@@ -344,8 +368,8 @@ impl Checker {
 					self.error(inst.syntax(), `${strings.trimSpace(inst.syntax().text())} gives no type arguments: write them, or leave out the <>`);
 					return invalid();
 				}
-				self.recordInstance(inst.syntax(), targs);
 				if val sig, ok = x.typ.(*types.Signature); ok && len(sig.tparams) > 0 {
+					self.recordInstance(inst.syntax(), self.givenBefore(must(base).syntax(), x, sig).concat(targs));
 					self.verifySig(inst.syntax(), sig, targs);
 					self.gives(inst.syntax(), sig.tparams, targs);
 					// Err<int>(e): the rest of the type arguments are inferred.
@@ -359,8 +383,9 @@ impl Checker {
 						self.error(inst.syntax(), `cannot infer ${tp.obj.name}: write it with the other type arguments`);
 						return invalid();
 					}
-					return Operand(mode: Mode.Value, typ: s, val: None, obj: x.obj, readonly: true, inParam: false);
+					return Operand(mode: Mode.Value, typ: if chained { self.optionOf(s) } else { s }, val: None, obj: x.obj, readonly: true, inParam: false);
 				}
+				self.recordInstance(inst.syntax(), targs);
 				if x.mode == Mode.TypeExpr {
 					// int<string>(3), S<int> of a struct S: no generic type.
 					val generic = match typeof(x.typ) {
@@ -399,6 +424,41 @@ impl Checker {
 			},
 			_ => return self.unsupported(e.syntax(), "this expression"),
 		}
+	}
+
+	// embedType adds e, a type an interface's body names, to iface. (interface
+	// L<T> { T }, of <T L<T>>, had no end to finding its types.)
+	fn embedType(&self, iface: *types.Interface, e: ast.TypeRef, sc: *types.Scope) {
+		val t = self.typeOf(e, sc);
+		if !self.paramAsConstraint(t, e) {
+			iface.embeddeds.push(t);
+		}
+	}
+
+	// paramAsConstraint reports whether t, written at at as a constraint,
+	// is a type parameter, and says that it can't be one.
+	fn paramAsConstraint(&self, t: types.Type, at: ast.TypeRef) bool {
+		if val tp, ok = types.unalias(t).(*types.TypeParam); ok {
+			self.error(at.syntax(), `${tp.obj.name} is a type parameter, and can't be a constraint: write the constraint it has`);
+			return true;
+		}
+		return false;
+	}
+
+	// givenBefore returns the type arguments already given, at at, to the
+	// function x is, whose signature's type parameters left are sig's:
+	// the int of f<int> for an f<A, B>, of T.m<int> and of Stack<int>.of.
+	fn givenBefore(&self, at: cst.Node, x: Operand, sig: *types.Signature) List<types.Type> {
+		val bare = bareExpr(at);
+		if bare.kind() == cst.NodeKind.InstantiateExpr {
+			return self.info.instances.get(self.keyOf(bare)) ?? [];
+		}
+		if val Some(o) = x.obj {
+			if val f, ok = o.(*types.Func); ok && len(f.sig.tparams) > len(sig.tparams) {
+				return (self.info.instances.get(self.keyOf(bare)) ?? []).take(len(f.sig.tparams) - len(sig.tparams)).collect();
+			}
+		}
+		return [];
 	}
 
 	// typeofCases checks the cases of switch typeof(x) against x's type:
@@ -847,6 +907,9 @@ impl Checker {
 				for vx in vals {
 					self.assign(vx.0, elem, vx.1.syntax(), "map value");
 				}
+				if len(keys) > 0 {
+					self.mapKey(keys[0].1.syntax(), key);
+				}
 				return value(&types.MapType(key: key, elem: elem));
 			}
 		}
@@ -871,6 +934,17 @@ impl Checker {
 			if val _, isStruct = p.elem.underlying().(*types.Struct); isStruct {
 				self.object(o, Some(p.elem));
 				return value(t);
+			}
+		}
+		if !isStructType(t) {
+			if val Some(en) = o.entries().find(en => en.isSpread()) {
+				self.error(en.syntax(), `${strings.trimSpace(en.syntax().text())} in a value of type ${self.localString(t)}: only a struct value takes a spread here`);
+				for e in o.entries() {
+					if val Some(v) = e.value() {
+						self.valueExpr(v, None);
+					}
+				}
+				return invalid();
 			}
 		}
 		// A string key makes it a map literal, not an indexed list.
@@ -918,7 +992,7 @@ impl Checker {
 					for i, en in o.entries() {
 						if en.isSpread() {
 							if val Some(v) = en.value() {
-								self.valueExpr(v, None);
+								self.spreadFields(en.syntax(), v, t, u, o.entries().map(e => e.label().map(l => l.text()).unwrap("")).collect(), i);
 							}
 							continue;
 						}
@@ -995,27 +1069,14 @@ impl Checker {
 		}
 		val text = strings.trimSpace(rhs.syntax().text());
 		if strings.hasPrefix(text, "_.") {
-			// x |> _.m(a): a method of x.
+			// x |> _.m(a), x |> _.m<T>(a): a call of a method of x.
 			if val ast.Expr.Call(c) = rhs {
-				if val Some(ast.Expr.Field(fe)) = c.callee() {
-					if val Some(n) = fe.field() {
-						if val MethodSel(m, _) = self.selectOn(x.typ, n.text()) {
-							if m.name != n.text() {
-								self.methodSpelled(n, m);
-							}
-							// _ of a list or map: the prelude's List or Map,
-							// for its methods.
-							if val NoSel = types.lookup(x.typ, n.text()) {
-								if val Some(lt) = self.preludeCollection(x.typ) {
-									self.recordConversion(must(fe.base()).syntax(), ConversionKind.ToCollection, x.typ, lt);
-								}
-							}
-							self.givesReceiver(fe.syntax(), x.typ, m);
-							return self.callSig(c, m.sig, c.args(), hint);
-						}
-						self.errorTok(n, `${x.typ.string()} has no method ${n.text()}`);
-						return invalid();
-					}
+				if val Some(p) = pipedName(c) {
+					val saved = self.piped;
+					self.piped = Some((p.syntax().start(), x));
+					val r = self.expr(rhs, hint);
+					self.piped = saved;
+					return r;
 				}
 			}
 		}
@@ -1028,7 +1089,22 @@ impl Checker {
 				extra = c.args();
 			}
 		}
+		// (x |> v.m(a) calls v.m as v.m(x, a) does.)
+		val called = self.inCallee;
+		match callee {
+			Field(fe) => self.inCallee = fe.base().isSome(),
+			Instantiate(_) => self.inCallee = true,
+			_ => {},
+		}
 		val f = self.expr(callee, None);
+		self.inCallee = called;
+		if val Some(vu) = self.info.variants.get(self.keyOf(callee.syntax())) {
+			// (Some, Ok and Err are functions.)
+			if val _, isCtor = f.typ.(*types.Signature); isCtor && self.shrunk && !types.isOption(vu.typ) && !types.isResult(vu.typ) {
+				self.error(callee.syntax(), variantNoFunc(callee.syntax()));
+				return invalid();
+			}
+		}
 		if f.mode == Mode.TypeExpr {
 			// x |> T is T(x), the conversion, and takes nothing else.
 			if len(extra) > 0 && self.shrunk {
@@ -1156,6 +1232,8 @@ impl Checker {
 						unify(paramType(i), t, m);
 					}
 				}
+				// (S ~List<E> gives E, as in a call.)
+				unifyConstraints(sig, m);
 				if val Some(h) = hint {
 					if len(sig.results) == 1 && !types.isInterface(h) {
 						unify(sig.results[0].typ, h, m);
@@ -1502,4 +1580,38 @@ fn missingExprs(t: types.Type, vals: List<ast.Expr>) ?string {
 // denotes: in a map of strings, outside the base layer.
 pub fn labelIsString(key: types.Type, pkgPath: string) bool {
 	return isString(key) && !types.isBasePkg(pkgPath);
+}
+
+// variantNoFunc is the error for the variant with values named at n where
+// a function is wanted.
+fn variantNoFunc(n: cst.Node) string {
+	val text = strings.trimSpace(n.text());
+	return `${text} is a variant with values, not a function: write ${text}(...), or x => ${text}(x) for a function that makes one`;
+}
+
+// pipedName returns the _ of a call _.m(a) or _.m<T>(a).
+fn pipedName(c: ast.CallExpr) ?ast.NameExpr {
+	var callee = c.callee();
+	if val Some(ast.Expr.Instantiate(inst)) = callee {
+		callee = inst.base();
+	}
+	if val Some(ast.Expr.Field(f)) = callee {
+		if val Some(ast.Expr.Name(n)) = f.base() {
+			return if n.syntax().text() == "_" { Some(n) } else { None };
+		}
+	}
+	return None;
+}
+
+// bareExpr returns the expression n is, without the parentheses around
+// it.
+fn bareExpr(n: cst.Node) cst.Node {
+	var x = n;
+	for x.kind() == cst.NodeKind.ParenExpr {
+		match x.children().first() {
+			Some(c) => x = c,
+			None => break,
+		}
+	}
+	return x;
 }

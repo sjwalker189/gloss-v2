@@ -404,6 +404,16 @@ impl B {
 		}
 	}
 
+	// fixedName returns the computed constant vp names, if it does.
+	fn fixedName(&self, vp: ast.VariantPat) ?*types.Var {
+		if val Some(o) = self.use(vp.name()?) {
+			if val v, ok = o.(*types.Var); ok && v.fixed {
+				return Some(v);
+			}
+		}
+		return None;
+	}
+
 	// pattern adds what a match arm's pattern tests and declares.
 	fn pattern(&self, p: ast.Pattern, a: Access, m: *PatMatch) {
 		match p {
@@ -436,18 +446,20 @@ impl B {
 						return;
 					}
 				}
+				// Some(r) of an interface that isn't nil.
+				if types.isInterface(a.typ) && !isTypeParam(a.typ) && len(vp.args()) == 1 && must(vp.name()).text() == "Some" {
+					m.conds.push(self.nonNilCond(a, p.syntax()));
+					self.pattern(vp.args()[0], a, m);
+					return;
+				}
+				// An enum's constant: C or pkg.C.
+				if val Some(v) = self.fixedName(vp) {
+					m.conds.push(self.fixedEq(a, p.syntax(), v));
+					return;
+				}
 				// C or pkg.C of a value that isn't an enum: the constant
 				// (match tag { pkgbits.objAlias => ... }, A | B => ...).
 				if enumOf(a.typ).isNone() && len(vp.args()) == 0 && len(vp.fields()) == 0 {
-					// A computed constant: compared with the variable.
-					if val Some(tok) = vp.name() {
-						if val Some(o) = self.use(tok) {
-							if val v, ok = o.(*types.Var); ok && v.fixed {
-								m.conds.push(self.fixedEq(a, p.syntax(), v));
-								return;
-							}
-						}
-					}
 					// (i8.Max and pkg.C: checking recorded the value.)
 					if val Some(cv) = self.recordedConst(p.syntax()) {
 						val at = p.syntax();
@@ -1032,6 +1044,9 @@ impl B {
 					}
 					return Keyed.No;
 				}
+				if self.fixedName(vp).isSome() {
+					return Keyed.No;
+				}
 				val vi = self.variantIndex(ea.typ, must(vp.name()).text(), p.syntax());
 				val fields = must(enumOf(ea.typ)).variants[vi].fields;
 				var pm = PatMatch();
@@ -1306,7 +1321,7 @@ impl B {
 		val t = defaultType(self.typeOf(value));
 		val tmp = self.newTemp(t, value.syntax());
 		var m = PatMatch();
-		match d.listPattern() {
+		match d.pattern() {
 			Some(lp) => self.pattern(lp, self.localAccess(tmp), &m),
 			None => self.exprPattern(d.targets()[0], self.localAccess(tmp), &m),
 		}
@@ -1923,7 +1938,7 @@ impl B {
 		val t = defaultType(self.typeOf(value));
 		val tmp = self.newTemp(t, value.syntax());
 		var m = PatMatch();
-		match d.listPattern() {
+		match d.pattern() {
 			Some(lp) => self.pattern(lp, self.localAccess(tmp), &m),
 			None => self.exprPattern(d.targets()[0], self.localAccess(tmp), &m),
 		}
@@ -2019,6 +2034,9 @@ fn postfixBase(x: ast.Expr) ?ast.Expr {
 	if val Field(f) = x {
 		return f.base();
 	}
+	if val Instantiate(inst) = x {
+		return inst.base(); // x?.m<T>(...)
+	}
 	return None;
 }
 
@@ -2070,7 +2088,7 @@ impl B {
 				val x = path[i];
 				val k = self.key(x.syntax());
 				saved.push((k, self.u.info.types.get(k)));
-				val isCallee = i > 0 && isCallExpr(path[i - 1]);
+				val isCallee = i > 0 && (isCallExpr(path[i - 1]) || isInstantiate(path[i - 1]));
 				val t = self.chainType(x, isCallee);
 				self.u.info.types.set(k, check.TypeAndMode(typ: t, mode: if isVoid(t) { check.Mode.NoValue } else { check.Mode.Value }, val: None));
 				self.tvOK = false;
@@ -2119,7 +2137,7 @@ impl B {
 		match x {
 			Field(f) => {
 				if isCallee {
-					return self.methodSig(f);
+					return self.chainCallee(f);
 				}
 				val bt = self.typeOf(must(f.base()));
 				if val FieldSel(fld, _) = types.lookup(bt, must(f.field()).text()) {
@@ -2127,12 +2145,23 @@ impl B {
 				}
 			},
 			Call(c) => {
-				val sig = self.typeOf(must(c.callee())).underlying().(*types.Signature);
+				var sig = self.typeOf(must(c.callee())).underlying().(*types.Signature);
+				if len(sig.tparams) > 0 {
+					sig = types.Subst(params: sig.tparams, args: self.instanceOf(c.syntax())).signature(sig);
+				}
 				return match len(sig.results) {
 					0 => types.VoidType,
 					1 => sig.results[0].typ,
 					_ => &types.Tuple(elems: sig.results.map(r => r.typ).collect()),
 				};
+			},
+			Instantiate(inst) => {
+				// The type arguments written: the call has the rest.
+				val sig = self.typeOf(must(inst.base())).underlying().(*types.Signature);
+				val targs = self.instanceOf(inst.syntax());
+				val s = types.Subst(params: sig.tparams.take(len(targs)).collect(), args: targs).signature(sig);
+				s.tparams = sig.tparams.skip(len(targs)).collect();
+				return s;
 			},
 			Slice(sl) => {
 				val bt = self.typeOf(must(sl.base()));
@@ -2165,10 +2194,13 @@ impl B {
 		panic("unreachable");
 	}
 
-	// methodSig returns the signature of the method x.m of x?.m(...), of
+	// chainCallee returns the type of the callee x.m of x?.m(...), of
 	// x's value (whose type tv reports in the chain's branch).
-	fn methodSig(&self, f: ast.FieldExpr) *types.Signature {
+	fn chainCallee(&self, f: ast.FieldExpr) types.Type {
 		val bt = self.typeOf(must(f.base()));
+		if val FieldSel(fld, _) = types.lookup(bt, must(f.field()).text()) {
+			return fld.typ; // a function the field holds
+		}
 		if val MethodSel(m, _) = types.lookup(bt, must(f.field()).text()) {
 			var t = bt;
 			if val p, ok = t.(*types.Pointer); ok {
@@ -2182,6 +2214,13 @@ impl B {
 		self.fail(f.syntax(), "an optional chain's method");
 		panic("unreachable");
 	}
+}
+
+fn isInstantiate(e: ast.Expr) bool {
+	if val Instantiate(_) = e {
+		return true;
+	}
+	return false;
 }
 
 fn isCallExpr(e: ast.Expr) bool {
@@ -2285,7 +2324,7 @@ impl B {
 			return None;
 		}
 		if val Some(Call(c)) = ast.expr(n) {
-			if val Some(Name(nm)) = c.callee() {
+			if val Some(Name(nm)) = c.callee().map(e => ast.unparen(e)) {
 				if must(nm.name()).text() == "echo" && len(c.args()) == 1 {
 					if val Some(o) = self.use(must(nm.name())) {
 						if val _, ok = o.(*types.Builtin); ok {
@@ -2337,7 +2376,7 @@ fn collectHoistSites(n: cst.Node, out: *List<u32>) {
 		cst.NodeKind.FieldExpr => site = n.hasToken(syntax.TokenKind.QDot),
 		cst.NodeKind.BinaryExpr => site = n.hasToken(syntax.TokenKind.Coalesce),
 		cst.NodeKind.PrefixExpr => site = n.hasToken(syntax.TokenKind.Echo),
-		cst.NodeKind.CallExpr => site = strings.hasPrefix(n.text(), "echo"),
+		cst.NodeKind.CallExpr => site = strings.hasPrefix(strings.trimLeft(n.text(), "( "), "echo"),
 		_ => {}
 	}
 	if site {

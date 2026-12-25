@@ -12,7 +12,9 @@
 // leaves brackets or elements open; case and default clauses at the level
 // of their switch), and a line that starts by closing some is as deep as
 // the line that opened them; a line that continues the expression of the
-// line before is indented one level more; trailing white space is removed,
+// line before is indented one level more, and the block of an if, a for, a
+// match or an arm whose header is broken so is as deep as if it weren't;
+// trailing white space is removed,
 // runs of blank lines are collapsed to one, and the file ends with a
 // single newline. A binary operator has one space on each side (x * 2,
 // xs[i + 1]), wherever it is. Lines inside multi-line raw strings,
@@ -38,6 +40,7 @@ pub fn source(src: string) Result<string, string> {
 		return Err(`${line}:${col}: ${e.message}`);
 	}
 
+	val headers = headerLines(tree, Places(lines: linesOf(src), rewrite: info));
 	var lines = strings.split(src, "\n");
 	val n = len(lines);
 	spaceOperators(tree, Places(lines: linesOf(src), rewrite: info), &lines);
@@ -77,17 +80,29 @@ pub fn source(src: string) Result<string, string> {
 
 	// The open brackets and elements, by the line that opened them.
 	var stack: List<int>;
+	// For each, the line its header starts on if it is a block's { on a
+	// later one (headerLines), or 0. The block's lines are indented from
+	// that line, those of what the { is followed by on its own line, x(y
+	// => {, from the {'s.
+	var heads: List<int>;
+	// For each, the line it is on, whichever it is indented from.
+	var on: List<int>;
+	// levels returns how much deeper than line o what it opens is, there
+	// being i others open before: two levels if o continues a pipeline, as
+	// it is a level deeper itself. (In && b { x(, the block of && b { has
+	// counted that level.)
+	val levels = (o: int, i: int) => if pipeLine[o] && !(i > 0 && on[i - 1] == o && stack[i - 1] != o) { 2 } else { 1 };
 	// depth returns how deep a line in the open brackets is indented, not
 	// counting those the line but opened: one level for each line that
 	// opened some, and one more for each of these that continues a
-	// pipeline, as those lines are themselves.
+	// pipeline.
 	val depth = (but: int) => {
 		var k = 0;
 		for i, o in stack {
 			if o == but || i > 0 && o == stack[i - 1] {
 				continue;
 			}
-			k += if pipeLine[o] { 2 } else { 1 };
+			k += levels(o, i);
 		}
 		return k;
 	};
@@ -166,6 +181,11 @@ pub fn source(src: string) Result<string, string> {
 			firstTok[line] = t.kind;
 			pipeLine[line] = t.kind == syntax.TokenKind.Pipe || semis && continuesBefore(t.kind, lastKind);
 			leading = closer;
+			if val Some(h) = heads.last() {
+				if h > 0 {
+					stack[len(stack) - 1] = like[h];
+				}
+			}
 			indent[line] = depth(0);
 			inside[line] = indent[line];
 		}
@@ -174,11 +194,10 @@ pub fn source(src: string) Result<string, string> {
 			// The closing brackets starting a line are indented like the
 			// line that opened them.
 			val opener = stack.pop().unwrap(0);
-			indent[line] = depth(opener);
-			if pipeLine[opener] {
-				// }) closing what a |> line opened: indented as that line
-				indent[line]++;
-			}
+			heads.pop();
+			on.pop();
+			// (}) closing what a |> line opened: indented as that line.)
+			indent[line] = depth(opener) + levels(opener, len(stack)) - 1;
 			like[line] = opener;
 			continue;
 		}
@@ -188,8 +207,12 @@ pub fn source(src: string) Result<string, string> {
 		}
 		if opens(t.kind) {
 			stack.push(like[line]);
+			heads.push(headers.get(t.start) ?? 0);
+			on.push(line);
 		} else if closer {
 			stack.pop();
+			heads.pop();
+			on.pop();
 		}
 	}
 
@@ -254,6 +277,61 @@ pub fn source(src: string) Result<string, string> {
 		out.writeByte('\n');
 	}
 	return Ok(out.string());
+}
+
+// headerLines returns, for the { of each if, for, match and match arm of
+// tree that is on a later line than the first of its header, that first
+// line. The block is as deep as if the header were on one line, whatever
+// the line that ends it starts with:
+//
+//	if ready
+//		&& wanted {
+//		start();
+//	}
+fn headerLines(tree: *cst.Tree, pos: Places) Map<u32, int> {
+	var out: Map<u32, int> = {};
+	walk(tree.root(), nd => {
+		var blocks: List<cst.Node> = [];
+		match nd.kind() {
+			// (With } else {, on whatever line that is.)
+			cst.NodeKind.IfStmt | cst.NodeKind.ForStmt => blocks = nd.childrenOf(cst.NodeKind.Block),
+			cst.NodeKind.MatchExpr | cst.NodeKind.SwitchStmt | cst.NodeKind.SwitchExpr | cst.NodeKind.SelectStmt => blocks = [nd],
+			cst.NodeKind.MatchArm => if val Some(b) = armBlock(nd) {
+				blocks = [b];
+			},
+			_ => {},
+		}
+		for b in blocks {
+			if val Some(brace) = b.tokens().find(t => t.kind() == syntax.TokenKind.LBrace) {
+				val from, _ = pos.at(nd.start());
+				val to, _ = pos.at(brace.start());
+				if to > from {
+					out[pos.rewrite.origin(brace.start())] = from;
+				}
+			}
+		}
+	});
+	return out;
+}
+
+// armBlock returns the node whose { is the first thing in the body of a
+// match arm: its block, which may be the value of an expression.
+fn armBlock(arm: cst.Node) ?cst.Node {
+	var n = arm.children().last()?;
+	for {
+		val t = n.tokens().first();
+		val c = n.children().first();
+		if val (Some(tok), Some(inner)) = (t, c) {
+			if inner.start() < tok.start() {
+				n = inner;
+				continue;
+			}
+		}
+		if val Some(tok) = t {
+			return if tok.kind() == syntax.TokenKind.LBrace { Some(n) } else { None };
+		}
+		n = c?;
+	}
 }
 
 // Lines maps the offsets of a source to lines and columns.

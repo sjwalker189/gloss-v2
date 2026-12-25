@@ -792,13 +792,7 @@ impl Checker {
 	// refutableIfInit reports a pattern that could fail to match in
 	// if val P = v; cond, where the binding declares without testing.
 	fn refutableIfInit(&self, d: ast.DeclareStmt) {
-		var refutable = false;
-		if d.listPattern() == None && len(d.targets()) == 1 {
-			if val ast.Expr.Call(_) = d.targets()[0] {
-				refutable = true;
-			}
-		}
-		if refutable {
+		if d.pattern().map(p => !irrefutable(p) && !isListPattern(p)).unwrap(false) {
 			self.error(d.syntax(), `if val P = v; cond declares P without testing it; to test the pattern and the condition, nest them: if val P = v { if cond { ... } }`);
 		}
 	}
@@ -811,7 +805,18 @@ impl Checker {
 		val isVal = !d.isVar();
 		val tests = self.testing && isVal;
 		self.testing = false;
-		if val Some(lp) = d.listPattern() {
+		if val Some(lp) = d.pattern() {
+			if !isListPattern(lp) {
+				// if val Some(x) = e, for val (0, y) = e
+				if len(values) == 1 {
+					val x = self.valueExpr(values[0], None);
+					if x.mode == Mode.NoValue {
+						self.error(values[0].syntax(), `${values[0].syntax().text()} has no value`);
+					}
+					self.tested(lp, if x.isValid() { self.defaultOf(x, values[0].syntax()) } else { types.Invalid });
+				}
+				return;
+			}
 			var els: List<ast.Pattern>;
 			if val ast.Pattern.List(l) = lp {
 				els = l.elements();
@@ -857,9 +862,7 @@ impl Checker {
 						return;
 					}
 				}
-				self.inTest = tests;
 				self.bindPattern(targets[0], x.typ);
-				self.inTest = false;
 				return;
 			}
 			if tests && self.testsName(targets[0]) {
@@ -2028,9 +2031,13 @@ impl Checker {
 					}
 				}
 				val targs = knownArgs(gs.tparams, m);
+				self.recordInstance(bareExpr(at), self.givenBefore(at, x, gs).concat(targs));
+				self.gives(at, gs.tparams, targs);
 				self.verifySig(at, gs, targs);
 				val inst = types.Subst(params: gs.tparams, args: targs).signature(gs);
 				inst.tparams = nil;
+				self.recordType(at, value(inst));
+				self.recordType(bareExpr(at), value(inst));
 				if val Err(msg) = types.assignable(inst, t) {
 					self.error(at, `${msg} in ${context}`);
 				}
@@ -2668,10 +2675,6 @@ impl Checker {
 					if self.isVariant(tok.text(), t) {
 						return;
 					}
-					if self.inTest && isUnionType(t) && self.namesType(p) {
-						self.typeWithin(p.syntax());
-						return;
-					}
 					if self.constNamed(tok.text()).isSome() || self.fixedNamed(tok.text()).isSome() {
 						val x = self.valueExpr(p, optType(t));
 						if t != types.Invalid {
@@ -2784,8 +2787,6 @@ impl Checker {
 			_ => {
 				if t == types.Invalid {
 					self.valueExpr(p, None);
-				} else if self.inTest && isUnionType(t) && self.namesType(p) {
-					self.typeWithin(p.syntax());
 				} else {
 					val x = self.valueExpr(p, Some(t));
 					if x.isValid() {
@@ -3299,6 +3300,27 @@ impl Checker {
 		}
 	}
 
+	// tested checks p, the whole pattern of an if val or a for val,
+	// against a value of type t: as a match's arm, but that a union's
+	// types are not asked for.
+	fn tested(&self, p: ast.Pattern, t: types.Type) {
+		if isUnionType(t) && !types.isTypeParam(t) {
+			for alt in flattenOr([p]) {
+				val text = strings.trimSpace(alt.syntax().text());
+				val names = match alt {
+					Variant(vp) => len(vp.args()) == 0 && len(vp.fields()) == 0 && len(vp.path()) > 0 && self.namesConst(vp.path()),
+					Literal(_) => text != "nil",
+					_ => false,
+				};
+				if names {
+					self.error(alt.syntax(), `${text} is a value, and a union is asked its type first: write if v == ${text}`);
+					return;
+				}
+			}
+		}
+		self.pattern(p, t);
+	}
+
 	// testsName reports whether p, the whole pattern of an if val or a
 	// for val, is a constant's name, which it tests for (any other name
 	// but a variant's is given the value).
@@ -3397,10 +3419,9 @@ impl Checker {
 		return false;
 	}
 
-	// memberVariant returns the variant without a payload that vp names
-	// with its enum (Color.Red, pkg.Color.Red), and the enum, if that is
-	// a member of the union t.
-	fn memberVariant(&self, vp: ast.VariantPat, t: types.Type) ?(types.Type, *types.Variant) {
+	// memberEnum returns the enum that vp names a variant with (Color.Red,
+	// pkg.Color.Red, Tree<int>.Leaf), if it is a member of the union t.
+	fn memberEnum(&self, vp: ast.VariantPat, t: types.Type) ?types.Type {
 		val path = vp.path();
 		var o: ?types.Object = None;
 		if len(path) == 2 {
@@ -3421,18 +3442,144 @@ impl Checker {
 		if !ok {
 			return None;
 		}
-		val et = tn.objType();
+		var et = tn.objType();
 		val u, isUnion = t.underlying().(*types.Union);
-		if !isUnion || !u.members.any(m => types.identical(m, et)) {
+		if !isUnion {
 			return None;
 		}
-		if val e, isEnum = et.underlying().(*types.Enum); isEnum {
-			val v = e.variant(path[len(path) - 1].text())?;
-			if v.kind == types.VariantKind.Unit {
-				return Some((et, v));
+		if val Some(list) = vp.syntax().firstChild(cst.NodeKind.GenericArgList) {
+			if !vp.argsOfEnum() || len(declParams(et)) == 0 {
+				return None;
+			}
+			et = self.withArgs(vp, et, list)?;
+		} else if len(declParams(et)) > 0 {
+			// Tree.Leaf of the one Tree<...> among them.
+			val all = u.members.filter(m => enumOrigin(m).isSome() && enumOrigin(m) == enumOrigin(et)).collect();
+			if len(all) != 1 {
+				return None;
+			}
+			et = all[0];
+		}
+		if !u.members.any(m => types.identical(m, et)) {
+			return None;
+		}
+		val _, isEnum = et.underlying().(*types.Enum);
+		return if isEnum { Some(et) } else { None };
+	}
+
+	// partsOfNone declares the names in vp, a pattern in error, for the
+	// code that uses them.
+	fn partsOfNone(&self, vp: ast.VariantPat) {
+		for sub in vp.args() {
+			self.pattern(sub, types.Invalid);
+		}
+		for fp in vp.fields() {
+			if val Some(sub) = fp.pattern() {
+				self.pattern(sub, types.Invalid);
 			}
 		}
-		return None;
+	}
+
+	// withArgs returns the instance of the generic type t that the pattern
+	// vp names with the type arguments list, Tree<int>, or reports why it
+	// is none.
+	fn withArgs(&self, vp: ast.VariantPat, t: types.Type, list: cst.Node) ?types.Type {
+		val params = declParams(t);
+		var args: List<types.Type> = [];
+		for i, c in list.children() {
+			if i < len(params) && params[i].constOf.isSome() {
+				args.push(self.constArg(c, self.scope, params[i]));
+			} else {
+				args.push(self.typeOf(ast.typeRef(c)?, self.scope));
+			}
+		}
+		if len(args) != len(params) {
+			val path = vp.path();
+			self.error(vp.syntax(), if len(params) == 0 {
+				`${path[len(path) - 2].text()} is not a generic type: it takes no type arguments`
+			} else {
+				`${len(args)} type arguments for ${len(params)} type parameters`
+			});
+			return None;
+		}
+		return Some(types.instantiate(t, args));
+	}
+
+	// ofEnum reports whether what vp writes before the variant's name, if
+	// anything, is the enum type et, and says so if it isn't.
+	fn ofEnum(&self, vp: ast.VariantPat, et: types.Type) bool {
+		val path = vp.path();
+		val name = path[len(path) - 1].text();
+		val targs = vp.syntax().firstChild(cst.NodeKind.GenericArgList);
+		if targs.isSome() && !vp.argsOfEnum() {
+			self.error(vp.syntax(), `${self.localString(et)} has no variant ${name}${strings.trimSpace(must(targs).text())}: type arguments go after the enum's name`);
+			return false;
+		}
+		if len(path) == 1 {
+			return true;
+		}
+		val text = strings.trimSpace(vp.syntax().text());
+		var o: ?types.Object = None;
+		match self.scope.lookupParent(path[0].text()) {
+			Some((_, q)) => match typeof(q) {
+				*types.PkgName => {
+					q.used = true;
+					self.recordUse(path[0], q);
+					if len(path) == 2 {
+						// (pkg.Limit: a constant, of the enum's type.)
+						if self.namesConst(path) {
+							return true;
+						}
+						self.error(vp.syntax(), `${text} can't match a value of type ${self.localString(et)}: ${path[0].text()} is a package, not its type`);
+						return false;
+					}
+					o = q.imported.scope.lookup(path[1].text());
+					if val Some(x) = o {
+						if !x.isPub() && q.imported.gloss {
+							self.errorTok(path[1], `${path[1].text()} is not pub in package ${q.imported.name}`);
+							return false;
+						}
+						self.recordUse(path[1], x);
+					} else {
+						self.errorTok(path[1], `undefined: ${path[0].text()}.${path[1].text()}`);
+						return false;
+					}
+				},
+				_ => {
+					o = Some(q);
+					self.recordUse(path[0], q);
+				},
+			},
+			None => {
+				self.undefined(path[0], path[0].text());
+				return false;
+			},
+		}
+		val tn, isType = must(o).(*types.TypeName);
+		if !isType || len(path) > 3 {
+			self.error(vp.syntax(), `${text} can't match a value of type ${self.localString(et)}: a pattern tests for a literal, a constant or an enum's variant`);
+			return false;
+		}
+		var named = tn.objType();
+		if val Some(list) = targs {
+			match self.withArgs(vp, named, list) {
+				Some(t) => named = t,
+				None => return false,
+			}
+		}
+		if named == types.Invalid || et == types.Invalid || types.identical(named, et) {
+			return true;
+		}
+		// Tree.Leaf of a Tree<int>.
+		if targs.isNone() && len(declParams(named)) > 0 {
+			if val (Some(a), Some(b)) = (enumOrigin(named), enumOrigin(et)) {
+				if a == b {
+					return true;
+				}
+			}
+		}
+		self.error(vp.syntax(), `${text} can't match a value of type ${self.localString(et)}: it names a variant of ${self.localString(named)}`);
+		return false;
 	}
 
 	// valueOfUnion reports the pattern at at, which tests for a value
@@ -3455,20 +3602,30 @@ impl Checker {
 			}
 			if withinPattern(vp.syntax()) && len(vp.args()) == 0 && len(vp.fields()) == 0 {
 				// Some(Color.Red) of a ?(Color | int).
-				if val Some((m, v)) = self.memberVariant(vp, t) {
+				if val Some(m) = self.memberEnum(vp, t) {
+					val n = path[len(path) - 1];
 					if val Some(p) = self.opaqueOf(m) {
-						self.error(vp.syntax(), self.opaqueMsg(m, p, `its variant ${v.name} can't be matched here`));
+						self.error(vp.syntax(), self.opaqueMsg(m, p, `its variant ${n.text()} can't be matched here`));
 					}
-					self.recordVariant(vp.syntax(), m, v);
+					match m.underlying().(*types.Enum).variant(n.text()) {
+						Some(v) => {
+							if v.kind != types.VariantKind.Unit {
+								self.error(vp.syntax(), `${strings.trimSpace(vp.syntax().text())} is a variant with values, which a part that is a union is not tested for: name the value here, and match on it`);
+							}
+							self.recordVariant(vp.syntax(), m, v);
+						},
+						None => self.errorTok(n, `${self.localString(m)} has no variant ${n.text()}`),
+					}
 					return;
 				}
 			}
 			if len(vp.args()) > 0 || len(vp.fields()) > 0 || !self.namesConst(path) {
 				if withinPattern(vp.syntax()) && !self.typePath(path) {
 					self.error(vp.syntax(), `${strings.trimSpace(vp.syntax().text())} can't match a value of type ${self.localString(t)}: a pattern tests for a literal, a constant or an enum's variant`);
-					return;
+				} else {
+					self.typeInPattern(vp.syntax());
 				}
-				self.typeInPattern(vp.syntax());
+				self.partsOfNone(vp);
 				return;
 			}
 			if !withinPattern(vp.syntax()) {
@@ -3481,9 +3638,28 @@ impl Checker {
 		var fields: List<*types.Var>;
 		// (Whether name is a variant of t's enum.)
 		var found = false;
-		// pkg.C, i8.Max of a value that isn't an enum: the constant,
-		// compared.
-		if val _, isEnum = derefEnum(t).underlying().(*types.Enum); !isEnum && len(path) == 2 && len(vp.args()) == 0 && len(vp.fields()) == 0 {
+		val et = derefEnum(t);
+		val _, isEnum = et.underlying().(*types.Enum);
+		// A variant is named alone, or with its enum: Tree.Leaf,
+		// Tree<int>.Leaf, pkg.Tree.Leaf.
+		if isEnum && !self.ofEnum(vp, et) {
+			self.partsOfNone(vp);
+			return;
+		}
+		// Some(r) of an interface value that may be nil (recover()'s):
+		// one that isn't, r the value.
+		if isNilableAny(t) && len(path) == 1 && name == "Some" && !vp.isImplicit() {
+			if len(vp.args()) != 1 || len(vp.fields()) > 0 {
+				self.error(vp.syntax(), `${strings.trimSpace(vp.syntax().text())}: Some matches ${t.string()} with one pattern`);
+			}
+			for sub in vp.args() {
+				self.pattern(sub, t);
+			}
+			return;
+		}
+		val alone = len(vp.args()) == 0 && len(vp.fields()) == 0 && !(isEnum && self.isVariant(name, t));
+		// pkg.C, i8.Max: the constant, compared.
+		if alone && len(path) == 2 {
 			if val Some((v, kt)) = self.pathConst(path[0], name) {
 				self.constPattern(vp.syntax(), constantOf(kt, v), t);
 				self.recordType(vp.syntax(), constantOf(patternConstType(t, kt), v));
@@ -3506,8 +3682,8 @@ impl Checker {
 				}
 			}
 		}
-		// Max of a value that isn't an enum: the constant, compared.
-		if val _, isEnum = derefEnum(t).underlying().(*types.Enum); !isEnum && len(path) == 1 && len(vp.args()) == 0 && len(vp.fields()) == 0 {
+		// Max: the constant, compared.
+		if alone && len(path) == 1 && !vp.isImplicit() {
 			if val Some(k) = self.constNamed(name) {
 				self.uses[k] = true;
 				self.recordUse(path[0], k);
@@ -3592,6 +3768,19 @@ impl Checker {
 			}
 		}
 	}
+}
+
+// enumOrigin returns the declared type t is, or is an instance of: that
+// of an alias too.
+fn enumOrigin(t: types.Type) ?*types.Named {
+	var x = t;
+	if val a, ok = x.(*types.Alias); ok {
+		x = types.unalias(a.rhs);
+	}
+	if val n, ok = types.unalias(x).(*types.Named); ok {
+		return Some(n.origin ?? n);
+	}
+	return None;
 }
 
 // coreType returns t's underlying type, or for a type parameter with
@@ -4055,9 +4244,18 @@ fn withinPattern(at: cst.Node) bool {
 		match n.kind() {
 			cst.NodeKind.OrPat => up = n.parent(),
 			cst.NodeKind.TuplePat | cst.NodeKind.VariantPat | cst.NodeKind.FieldPat | cst.NodeKind.ListPat => return true,
+			// (if val P = v, which has no arms that name types.)
+			cst.NodeKind.DeclareStmt => return true,
 			_ => return false,
 		}
 	}
+}
+
+fn isListPattern(p: ast.Pattern) bool {
+	if val ast.Pattern.List(_) = p {
+		return true;
+	}
+	return false;
 }
 
 // isRestPat reports whether p is a list pattern's ... or ...rest.
@@ -4129,7 +4327,7 @@ impl Checker {
 			self.error(at, `${tok.text()} has type ${self.localString(v.typ)}, and the value matched has type ${self.localString(t)}`);
 			return;
 		}
-		if !types.isComparable(v.typ) {
+		if !types.surelyComparable(v.typ) {
 			self.error(at, `${tok.text()} has type ${self.localString(v.typ)}, which == does not compare: a pattern cannot test for it`);
 		}
 	}
@@ -4214,15 +4412,6 @@ impl Checker {
 				cannot(msg);
 			} else {
 				self.fitsWanted(x, t, at, "pattern");
-			}
-			return;
-		}
-		// (A constant of another number type is compared by its value.)
-		if !types.isUntyped(x.typ) && isNumeric(x.typ) && isNumeric(t) {
-			if val (Some(v), Some(b)) = (x.val, basicOf(t)) {
-				if val Err(msg) = fits(v, b) {
-					cannot(msg);
-				}
 			}
 			return;
 		}

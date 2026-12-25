@@ -121,6 +121,7 @@ module.exports = grammar(Go, {
       [$.expression_list],
       [$._expression, $.union_type],
       [$.type_instantiation_expression, $.union_type],
+      [$._expression, $.type_instantiation_expression],
       [$.type_conversion_expression, $.union_type],
       [$.expression_statement, $.send_statement],
       [$.expression_list, $.expression_statement],
@@ -662,7 +663,8 @@ module.exports = grammar(Go, {
       prec.dynamic(
         3,
         seq(
-          field("type", $._type),
+          // (A method's too, box().convert<int>, xs.map<string>.)
+          field("type", choice($._type, $.selector_expression)),
           "<",
           commaSep1(choice($._type, $.int_literal, $.true, $.false)),
           optional(","),

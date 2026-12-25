@@ -517,6 +517,28 @@ it says; each is an error now, or does what docs/reference.md says.
   value there is `nil`, and is an error. New: `Some(1)` and
   `Some(Color.Red)` in a `match` test a union's value, as they did in `if
   val`, and `Some(v)` names it.
+- **More of the same patterns.** `|`, a literal alone (`if val 0 | 1 =
+  n`) and a variant without its payload after its enum's name (`if val
+  Tree.Node = t`) are patterns of an `if val` and a `for val` as they are
+  a `match`'s: `if val Some(1 | 2) = o` tested for the number `1 | 2`,
+  which is 3. `Tree<int>.Leaf`, a constant of an enum's type, and
+  `Some(x)` of an interface value that may be `nil` are a `match`'s as
+  they were an `if val`'s. What is written before a variant's name must
+  be the enum: `Other.Leaf` was taken for the `Leaf` of whatever enum was
+  matched. An `if val` whose pattern is any other expression (`Some(a +
+  1)`) is an error: name the part and compare it.
+- **A type parameter in an interface's body**, `interface L<T> { T }`, is an
+  error, as `<T U>` is: it is no constraint. `L<int>` allowed any type.
+- **`...v` in a struct value** needs a struct `v`, or a pointer to one:
+  `User(...3)` and `User(...o)` of an `Option` were a `User` of zeros. A
+  field whose type is not the one wanted is an error in `{...v}` as it was
+  in `User(...v)`, and also where `v` is a pointer.
+- **A constant in a pattern has the value's type**, or none of its own
+  (docs/reference.md, Patterns), as `==` asks. A `match` compared one of
+  another number type by its value: `Y` of a `const Y: i32`, or `u8.Max`,
+  was an arm of a `match` on an `int`. Leave the type out (`const Y = 3`),
+  or match with a condition, `x if x == int(Y)`. `if val Y = n` was an
+  error already.
 - **A `val` of a constant whose address is taken**, by `&x` or a
   `&self` method, is a variable (docs/reference.md, Variables). It was
   a constant, `&x` pointed to a copy, and what was stored there was
@@ -533,3 +555,9 @@ it says; each is an error now, or does what docs/reference.md says.
   constraint on the parameter that is passed on, or leave out one the
   type doesn't need. An argument for a parameter that may be one type
   only, `<T int>`, was not checked at all.
+- **`==`, `!=` and a map's keys** need a type with `==` where they are
+  written (docs/reference.md, Constraints). `a == b` of two `?T`, or of
+  any other type made of a `T` that may be any type, compiled until the
+  function was used for a type without `==`, and a `Map<T, V>` was not
+  checked: write `<T comparable>`, or `a.isNone()` for `a == None`.
+  `None == a` is refused where `a == None` is.
