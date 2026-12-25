@@ -1,0 +1,744 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Reference pages R.30 and R.31: the records of the runtime, field by
+// field. The names, their order and their types are read from the source.
+// The offsets and the sizes are the compiler's: a file of constants,
+// unsafe.Offsetof and unsafe.Sizeof of each field, is compiled as one
+// more file of the package runtime, for each machine. Who writes and
+// reads a field is found by the compiler's own checker, which knows of
+// every x.f whose field it is, and in the assembly by the names that the
+// compiler gives to offsets, g_sched. What a field holds is written by
+// hand, in data/.
+
+import std.cmd.glossc.ast;
+import std.cmd.glossc.check;
+import std.cmd.glossc.cst;
+import std.cmd.glossc.importer;
+import std.cmd.glossc.types;
+import std.fmt;
+import std.fs;
+import std.io;
+import std.regex;
+import std.sync;
+import std.text;
+
+fn init() {
+	areas.push(Area(
+		name: "records",
+		tables: {
+			"records": recordsTable,
+			"record-values": recordsValues,
+			"descriptor-fields": (s: *Site) => recordsFields(s, "Descriptors"),
+			"module-fields": (s: *Site) => recordsFields(s, "The program's tables"),
+			"task-fields": (s: *Site) => recordsFields(s, "Tasks and threads"),
+			"scheduler-fields": (s: *Site) => recordsFields(s, "Processors and the scheduler"),
+			"heap-fields": (s: *Site) => recordsFields(s, "Memory"),
+		},
+		whole: [Whole(name: "who writes the fields of descriptors", slow: false, run: recordsWriters)],
+	));
+}
+
+// A RecordsGroup is the records of one table.
+struct RecordsGroup {
+	name: string,
+	// Whether the fields are written by the compiler and the linker, which
+	// no program can read from the source: data/ says who does.
+	fromTools: bool,
+	names: List<string>, // abi.Type, of the package internal/abi; g, of runtime
+}
+
+const recordsGroups = [
+	RecordsGroup(name: "Descriptors", fromTools: true, names: ["abi.Type", "abi.ArrayType", "abi.ChanType", "abi.FuncType", "abi.InterfaceType", "abi.Imethod", "abi.MapType", "abi.PtrType", "abi.SliceType", "abi.StructType", "abi.StructField", "abi.UncommonType", "abi.Method", "abi.ITab", "abi.EmptyInterface", "abi.NonEmptyInterface", "abi.InterfaceSwitch", "abi.InterfaceSwitchCache", "abi.InterfaceSwitchCacheEntry", "abi.TypeAssert", "abi.TypeAssertCache", "abi.TypeAssertCacheEntry"]),
+	RecordsGroup(name: "The program's tables", fromTools: true, names: ["moduledata", "pcHeader", "functab", "findfuncbucket", "_func", "inlinedCall", "stackmap", "stackObjectRecord", "initTask", "textsect", "modulehash", "ptabEntry", "bitvector"]),
+	RecordsGroup(name: "Tasks and threads", fromTools: false, names: ["g", "stack", "gobuf", "sudog", "_defer", "_panic", "savedOpenDeferState", "ancestorInfo", "m", "mOS", "gsignalStack", "libcall", "mWaitList", "mLockProfile", "mutex", "note"]),
+	RecordsGroup(name: "Processors and the scheduler", fromTools: false, names: ["p", "sysmontick", "wbBuf", "xRegPerP", "schedt", "gQueue", "gList", "timers", "timer"]),
+	RecordsGroup(name: "Memory", fromTools: false, names: ["mheap", "heapArena", "arenaHint", "mspan", "mSpanList", "mcentral", "spanSet", "mcache", "stackfreelist", "pageAlloc", "pageCache", "special", "specialfinalizer", "specialCleanup", "specialWeakHandle", "specialprofile", "specialPinCounter", "gcWork", "workbufhdr", "workbuf", "fixalloc", "addrRange", "linearAlloc"]),
+];
+
+// The packages whose functions are looked at for writers and readers.
+const recordsPackages = ["runtime", "internal/abi", "internal/runtime/maps", "reflect"];
+
+// A RecordsField is a field of a record, or of a struct without a name
+// inside it: path is mspancache.len.
+struct RecordsField {
+	path: string,
+	typ: string,
+	// For each of machinesKnown the offset and the size, or -1 and -1
+	// where the record has no such field.
+	at: List<(int, int)>,
+	writes: Map<string, int>, // how many times each function writes it
+	passes: Map<string, int>, // how many times each takes its address
+	reads: Map<string, int>,
+}
+
+struct Records {
+	fields: Map<string, List<RecordsField>>, // by the record's name
+	sizes: Map<string, List<(int, int)>>, // for each machine, a record's size and alignment
+	files: Map<string, string>, // where a record is declared
+}
+
+// recordsOf reads them all, once, whichever task asks first.
+fn recordsOf(lab: *Lab) Result<Records, string> {
+	return recordsRead.with(r => {
+		if val Some(got) = *r {
+			return got;
+		}
+		val made = recordsMake(lab);
+		*r = Some(made);
+		return made;
+	});
+}
+
+const recordsRead = sync.guard<?Result<Records, string>>(None);
+
+// A RecordsSource is a package as the checker reads it, for a machine.
+struct RecordsSource {
+	path: string,
+	machine: string,
+	files: List<*check.File>,
+	pkg: *types.Package,
+	abi: *types.Package,
+	info: check.Info,
+	asm: List<(string, string)>, // the names and texts of its files in assembly
+}
+
+fn recordsMake(lab: *Lab) Result<Records, string> {
+	var out = Records(fields: {}, sizes: {}, files: {});
+	var asked: List<string> = [];
+	for g in recordsGroups {
+		asked.push(...g.names);
+	}
+	// The compiler's sizes, for the three machines at once.
+	val read = machinesKnown.map(m => recordsPackages.map(p => recordsSource(lab, p, m)).collect()).collect();
+	val shapes = sync.mapAll([0, 1, 2], i => Ok<Result<Map<string, int>, string>, string>(recordsMachine(lab, machinesKnown[i], recordsPaths(read[i], asked)?)), 3)?;
+	for i, _ in machinesKnown {
+		val sizes = shapes[i]?;
+		for name in asked {
+			val at = sizes.get("size " + name).map(n => (n, sizes[`align ${name}`])).unwrap((-1, -1));
+			var all = out.sizes.get(name).unwrap([]);
+			all.push(at);
+			out.sizes[name] = all;
+		}
+		for r in read[i] {
+			val src = r?;
+			for d in recordsDeclared(src, asked) {
+				out.files[d.0] = d.2;
+				var fields = out.fields.get(d.0).unwrap([]);
+				var from = 0;
+				for f in recordsPathsOf(d.1) {
+					// A field that only this machine has goes where it stands.
+					match fields.findIndex(g => g.path == f.0) {
+						Some(k) => from = k + 1,
+						None => {
+							fields = fields[:from].concat([RecordsField(path: f.0, typ: f.1, at: machinesKnown.map(_ => (-1, -1)).collect(), writes: {}, passes: {}, reads: {})]).concat(fields[from:]);
+							from++;
+						},
+					}
+					fields[from - 1].at[i] = (sizes[`offset ${d.0} ${f.0}`], sizes[`size ${d.0} ${f.0}`]);
+				}
+				out.fields[d.0] = fields;
+			}
+		}
+	}
+	for name in asked {
+		if out.fields.get(name).isNone() {
+			return Err(`no struct ${name} in the runtime`);
+		}
+	}
+	// A place that two machines have in common counts once.
+	var seen: Map<string, bool> = {};
+	for r in read {
+		for one in r {
+			var src = one?;
+			recordsUses(&src, asked, &out, &seen);
+		}
+	}
+	return Ok(out);
+}
+
+// recordsSource reads a package for a machine and checks it.
+fn recordsSource(lab: *Lab, path: string, machine: string) Result<RecordsSource, string> {
+	val _, dir, names, asm = lab.packageOf(path, machine)?;
+	val list = lab.command(lab.root, machine, "gloss", "list", "-trimpath", "-deps", "-export", "-f", "{{if .Export}}{{.ImportPath}}={{.Export}}{{end}}", path).run().mapErr(e => `the packages that ${path} imports, for ${machine}: ${failure(e)}`)?;
+	var exports: Map<string, string> = {};
+	for l in list.stdout.lines() {
+		if val Some((p, file)) = l.cut("=") {
+			exports[p] = file;
+		}
+	}
+	val imp = importer.newImporterWith((p: string) => match exports.get(p) {
+		Some(file) => match fs.open(file) {
+			Ok(f) => Ok<io.Reader, error>(f),
+			Err(e) => Err<io.Reader, error>(e),
+		},
+		None => Err<io.Reader, error>(fmt.errorf("no export data for %q", p)),
+	});
+	var files: List<*check.File> = [];
+	for n in names {
+		files.push(check.parseFile(fs.join(dir, n), fs.readText(fs.join(dir, n)).mapErr(e => e.error())?));
+	}
+	val pkg, info, diags = frontEnd.with(_ => {
+		val p, i, d = check.checkPackage(path, files, imp);
+		return (p, i, d);
+	});
+	if val Some(d) = diags.first() {
+		return Err(`${path} for ${machine}: ${d.string()}`);
+	}
+	val records = if path == "internal/abi" { pkg } else { imp.importPkg("internal/abi").mapErr(e => e.error())? };
+	return Ok(RecordsSource(path: path, machine: machine, files: files, pkg: pkg, abi: records, info: info, asm: asm.map(n => (n, fs.readText(fs.join(dir, n)).unwrap(""))).collect()));
+}
+
+// recordsDeclared is the records that a package declares: the name, the
+// declaration and the file.
+fn recordsDeclared(src: RecordsSource, asked: List<string>) List<(string, ast.StructDecl, string)> {
+	var out: List<(string, ast.StructDecl, string)> = [];
+	if src.path != "runtime" && src.path != "internal/abi" {
+		return out;
+	}
+	for f in src.files {
+		for d in f.root.decls() {
+			if val Struct(s) = d {
+				val name = (if src.path == "internal/abi" { "abi." } else { "" }) + s.name().map(t => t.text()).unwrap("");
+				if asked.contains(name) {
+					out.push((name, s, (if src.path == "internal/abi" { "internal/abi/" } else { "" }) + fs.base(f.name)));
+				}
+			}
+		}
+	}
+	return out;
+}
+
+// recordsPathsOf is the fields of a struct with their types, and after a
+// struct without a name its own, as mspancache.len; central[0].pad for
+// an array of such. A blank field is left out: it holds nothing.
+fn recordsPathsOf(d: ast.StructDecl) List<(string, string)> {
+	return recordsInside("", d.fields());
+}
+
+fn recordsInside(before: string, fields: List<ast.FieldDecl>) List<(string, string)> {
+	var out: List<(string, string)> = [];
+	for f in fields {
+		val node = match f.typ() {
+			Some(t) => t.syntax(),
+			None => continue,
+		};
+		for n in f.names() {
+			if n.text() == "_" {
+				continue;
+			}
+			val path = before + n.text();
+			var inner: Option<cst.Node> = None;
+			var step = ".";
+			if node.kind() == cst.NodeKind.StructType {
+				inner = Some(node);
+			} else if node.text().startsWith("Array<struct {") {
+				inner = recordsFirst(node, cst.NodeKind.StructType);
+				step = "[0].";
+			}
+			if val Some(t) = inner {
+				out.push((path, if step == "." { "struct" } else { "Array<struct, " + node.text().cutLast(", ").unwrap(("", ">")).1 }));
+				if val Some(Struct(st)) = ast.typeRef(t) {
+					out.push(...recordsInside(path + step, st.fields()));
+				}
+			} else {
+				out.push((path, text.join(node.text().words(), " ")));
+			}
+		}
+	}
+	return out;
+}
+
+// recordsFirst is the first node of a kind below another.
+fn recordsFirst(n: cst.Node, kind: cst.NodeKind) Option<cst.Node> {
+	for c in n.children() {
+		if c.kind() == kind {
+			return Some(c);
+		}
+		if val Some(x) = recordsFirst(c, kind) {
+			return Some(x);
+		}
+	}
+	return None;
+}
+
+fn recordsPaths(sources: List<Result<RecordsSource, string>>, asked: List<string>) Result<List<(string, string)>, string> {
+	var out: List<(string, string)> = [];
+	for r in sources {
+		for d in recordsDeclared(r?, asked) {
+			out.push((d.0, ""));
+			for f in recordsPathsOf(d.1) {
+				out.push((d.0, f.0));
+			}
+		}
+	}
+	return Ok(out);
+}
+
+// recordsMachine is the sizes of all records for a machine.
+fn recordsMachine(lab: *Lab, machine: string, paths: List<(string, string)>) Result<Map<string, int>, string> {
+	var out = recordsSizes(lab, "runtime", machine, paths.filter(p => !p.0.startsWith("abi.")).collect())?;
+	for k, v in recordsSizes(lab, "internal/abi", machine, paths.filter(p => p.0.startsWith("abi.")).collect())? {
+		out[k] = v;
+	}
+	return Ok(out);
+}
+
+// recordsSizes asks the compiler for the size and the offset of each
+// field: "size g", "align g", "size g sched", "offset g sched". The
+// package is compiled with one more file, of constants, and the
+// compiler writes the constants to the header that it makes for assembly.
+fn recordsSizes(lab: *Lab, pkg: string, machine: string, paths: List<(string, string)>) Result<Map<string, int>, string> {
+	val short = fs.base(pkg);
+	var src = `package ${short};` + "\n\nimport std.unsafe;\n\n";
+	var names: List<string> = [];
+	val ask = (what: string, value: string) => {
+		src += `const records${len(names)} = ${value};` + "\n";
+		names.push(what);
+	};
+	for p in paths {
+		val record, path = p;
+		if path == "" {
+			src += `var recordsVar_${record.replace(".", "_")}: ${record.trimPrefix("abi.")};` + "\n";
+		}
+		val v = `recordsVar_${record.replace(".", "_")}`;
+		if path == "" {
+			ask("size " + record, `unsafe.Sizeof(${v})`);
+			ask("align " + record, `unsafe.Alignof(${v})`);
+			continue;
+		}
+		ask(`size ${record} ${path}`, `unsafe.Sizeof(${v}.${path})`);
+		// Offsetof counts from the innermost struct.
+		var sum: List<string> = [];
+		var rest = path;
+		for {
+			sum.push(`unsafe.Offsetof(${v}.${rest.trimSuffix("[0]")})`);
+			rest = match rest.cutLast(".") {
+				Some((a, _)) => a,
+				None => break,
+			};
+		}
+		ask(`offset ${record} ${path}`, text.join(sum, " + "));
+	}
+	val file = fs.join(lab.dir, `records-${short}-${machine.replace("/", "-")}` + ".gl");
+	fs.write(file, src).mapErr(e => e.error())?;
+	val to = fs.join(lab.dir, `records-${short}-${machine.replace("/", "-")}` + ".h");
+	lab.compilePackage(pkg, machine, ["-c=4", "-asmhdr", to, file], [])?;
+	var out: Map<string, int> = {};
+	val header = fs.readText(to).mapErr(e => e.error())?;
+	for l in header.lines() {
+		if val Some(rest) = l.cutPrefix("#define const_records") {
+			val n, value = rest.cut(" ").unwrap(("", ""));
+			out[names[int.parse(n).mapErr(e => l)?]] = int.parse(value).mapErr(e => l)?;
+		}
+	}
+	if len(out) != len(names) {
+		return Err(`the compiler gave ${len(out)} of ${len(names)} sizes for ${machine}`);
+	}
+	return Ok(out);
+}
+
+enum RecordsUse {
+	Write,
+	Pass, // its address is taken, or a method that may change it is called
+	Read,
+}
+
+// recordsUses finds each place that uses a field, and adds the function
+// that it is in to the field's lists.
+fn recordsUses(src: *RecordsSource, asked: List<string>, out: *Records, seen: *Map<string, bool>) {
+	var owner: Map<*types.Var, (string, string)> = {};
+	for name in asked {
+		val scope, short = match name.cutPrefix("abi.") {
+			Some(n) => (src.abi.scope, n),
+			None => (src.pkg.scope, name),
+		};
+		if src.path != "runtime" && scope != src.abi.scope {
+			continue;
+		}
+		if val Some(o) = scope.lookup(short) {
+			recordsOwn(o.objType().underlying(), name, "", &owner);
+		}
+	}
+	val add = (rec: string, path: string, use: RecordsUse, by: string, place: string) => {
+		if seen.get(place).isSome() {
+			return;
+		}
+		(*seen)[place] = true;
+		for i, f in out.fields[rec] {
+			if f.path == path {
+				val m = match use {
+					Write => &out.fields[rec][i].writes,
+					Pass => &out.fields[rec][i].passes,
+					Read => &out.fields[rec][i].reads,
+				};
+				(*m)[by] = m.get(by).unwrap(0) + 1;
+			}
+		}
+	};
+	for fi, f in src.files {
+		for var i = 0; i < f.tree.nodeCount(); i++ {
+			val x = f.tree.node(i);
+			if x.kind() == cst.NodeKind.CallExpr {
+				// A value made with its fields: gobuf(sp: 1).
+				val made = x.children()[0].text();
+				val rec = if src.path == "internal/abi" { "abi." + made } else { made };
+				if !asked.contains(rec) || src.path != "runtime" && src.path != "internal/abi" && !made.startsWith("abi.") {
+					continue;
+				}
+				val args = recordsFirst(x, cst.NodeKind.ArgList).map(a => a.childrenOf(cst.NodeKind.Arg)).unwrap([]);
+				for k, a in args {
+					val named = regex.must(`^(\w+):`).find(a.text()).andThen(m => m.groupAt(1));
+					val path = named.unwrap(out.fields[rec].get(k).map(f => f.path).unwrap(""));
+					add(rec, path, RecordsUse.Write, recordsFunction(x), `${f.name}:${a.start()}:${a.end()}:made`);
+				}
+				continue;
+			}
+			if x.kind() != cst.NodeKind.FieldExpr || len(x.children()) == 0 {
+				continue;
+			}
+			val base = x.children()[0];
+			val name = x.tokens().last().map(t => t.text()).unwrap("");
+			val tm = match src.info.types.get(check.nodeKey(fi, base)) {
+				Some(t) => t,
+				None => continue,
+			};
+			if val FieldSel(v, _) = types.lookup(tm.typ, name) {
+				if val Some((rec, path)) = owner.get(v) {
+					add(rec, path, recordsUseOf(&src.info, fi, x), recordsFunction(x), `${f.name}:${x.start()}:${x.end()}`);
+				}
+			}
+		}
+	}
+	// (Named fields of assembly exist only for the package runtime.)
+	if src.path != "runtime" {
+		return;
+	}
+	val name = regex.must(`\b(` + text.join(asked.filter(a => !a.startsWith("abi.")).map(a => a), "|") + `)_([A-Za-z]\w*)`);
+	for one in src.asm {
+		val file, code1 = one;
+		var by = "";
+		for n, l in code1.split("\n").collect() {
+			val code = l.cut("//").unwrap((l, "")).0.trim();
+			if val Some(m) = regex.must(`^TEXT\s+(?:[\w∕]*·)?(\w+)(?:<>)?\(SB\)`).find(code) {
+				by = m.groupAt(1).unwrap("");
+			}
+			for m in name.findAll(code) {
+				val rec, path = m.groupAt(1).unwrap(""), m.groupAt(2).unwrap("");
+				val last = code.cutLast(",").unwrap(("", "")).1;
+				val use = if code.contains("$(" + rec + "_" + path) || code.contains("LEAQ") {
+					RecordsUse.Pass
+				} else if (code.startsWith("MOV") || code.startsWith("STP")) && last.contains(rec + "_" + path) {
+					RecordsUse.Write
+				} else {
+					RecordsUse.Read
+				};
+				add(rec, path, use, by, `${file}:${n}:${rec}_${path}`);
+			}
+		}
+	}
+}
+
+// recordsOwn notes whose each field is.
+fn recordsOwn(t: types.Type, name: string, before: string, owner: *Map<*types.Var, (string, string)>) {
+	if val st, ok = t.(*types.Struct); ok {
+		for f in st.fields {
+			(*owner)[f] = (name, before + f.name);
+			if val inner, isStruct = f.typ.(*types.Struct); isStruct {
+				recordsOwn(inner, name, before + f.name + ".", owner);
+			} else if val a, isArray = f.typ.(*types.Array); isArray {
+				if val inner, isStruct = a.elem.(*types.Struct); isStruct {
+					recordsOwn(inner, name, before + f.name + "[0].", owner);
+				}
+			}
+		}
+	}
+}
+
+// recordsAtomic are the methods and functions that change what they are
+// given and do nothing else with it.
+const recordsAtomic = ["Store", "Add", "Swap", "CompareAndSwap", "And", "Or", "Xadd", "Xchg", "Cas", "StoreNoWB", "StoreRel", "CasRel", "store", "set", "clear", "cas", "atomicstorep", "atomicwb"];
+
+// recordsGetters are the methods that take a field's address and only
+// read it.
+const recordsGetters = ["get", "uintptr", "ptr", "empty", "valid", "Load"];
+
+// recordsUseOf says what is done with the field that x names: with it as
+// a whole, or with a part of it that is stored in it.
+fn recordsUseOf(info: *check.Info, fi: int, x: cst.Node) RecordsUse {
+	var n = x;
+	for {
+		val up = match n.parent() {
+			Some(p) => p,
+			None => return RecordsUse.Read,
+		};
+		val typ = info.types.get(check.nodeKey(fi, n)).map(t => t.typ);
+		val inPlace = typ.map(t => {
+			val u = t.underlying();
+			val _, isStruct = u.(*types.Struct);
+			val _, isArray = u.(*types.Array);
+			return isStruct || isArray;
+		}).unwrap(false);
+		match up.kind() {
+			ParenExpr => {},
+			FieldExpr => {
+				// A call of a method: x.f.Store(1).
+				val name = up.tokens().last().map(t => t.text()).unwrap("");
+				if val Some(call) = up.parent() {
+					if call.kind() == cst.NodeKind.CallExpr && call.children()[0].id() == up.id() {
+						if val Some(t) = typ {
+							if val MethodSel(m, _) = types.lookup(t, name) {
+								if recordsGetters.contains(name) || !m.mut_ || types.isPointer(t) || !inPlace && !recordsAtomic.contains(name) || name.startsWith("Load") {
+									return RecordsUse.Read;
+								}
+								return if recordsAtomic.contains(name) { RecordsUse.Write } else { RecordsUse.Pass };
+							}
+						}
+					}
+				}
+				if !inPlace {
+					return RecordsUse.Read;
+				}
+			},
+			IndexExpr => {
+				if !inPlace || up.children()[0].id() != n.id() {
+					return RecordsUse.Read;
+				}
+			},
+			SliceExpr => return if inPlace && up.children()[0].id() == n.id() { RecordsUse.Pass } else { RecordsUse.Read },
+			IncDecStmt => return RecordsUse.Write,
+			AssignStmt => {
+				val op = up.tokens().find(t => t.kind() != Comma).map(t => t.start()).unwrap(0);
+				return if n.end() <= op { RecordsUse.Write } else { RecordsUse.Read };
+			},
+			PrefixExpr => {
+				if up.tokens().first().map(t => t.text()).unwrap("") != "&" {
+					return RecordsUse.Read;
+				}
+				return recordsAddress(up);
+			},
+			_ => return RecordsUse.Read,
+		}
+		n = up;
+	}
+}
+
+// recordsAddress says what is done with an address, &x.f: given to a
+// function of atomic, through conversions, or to anything else.
+fn recordsAddress(x: cst.Node) RecordsUse {
+	var n = x;
+	for {
+		val up = match n.parent() {
+			Some(p) => p,
+			None => return RecordsUse.Pass,
+		};
+		if up.kind() == cst.NodeKind.CallExpr {
+			val callee = up.children()[0].text();
+			val short = callee.cutLast(".").unwrap(("", callee)).1;
+			if callee.startsWith("(") || ["unsafe.Pointer", "rawptr", "uintptr"].contains(callee) {
+				n = up;
+				continue;
+			}
+			if callee.startsWith("atomic.Load") {
+				return RecordsUse.Read;
+			}
+			if callee.startsWith("atomic.") || callee.startsWith("atomic_") || recordsAtomic.contains(short) {
+				return RecordsUse.Write;
+			}
+			return RecordsUse.Pass;
+		}
+		if ![cst.NodeKind.Arg, cst.NodeKind.ArgList, cst.NodeKind.ParenExpr].contains(up.kind()) {
+			return RecordsUse.Pass;
+		}
+		n = up;
+	}
+}
+
+// recordsFunction is the name of the function that a node is in, with
+// its type if it is a method.
+fn recordsFunction(x: cst.Node) string {
+	var n = Some(x);
+	var name = "";
+	for val Some(c) = n {
+		if c.kind() == cst.NodeKind.FnDecl {
+			name = c.tokens().find(t => t.kind() == Ident || t.kind() == TypeIdent).map(t => t.text()).unwrap("");
+		} else if c.kind() == cst.NodeKind.ExtendDecl {
+			return c.children().find(k => k.kind() == cst.NodeKind.NameType).map(k => k.text().cut("<").unwrap((k.text(), "")).0 + ".").unwrap("") + name;
+		}
+		n = c.parent();
+	}
+	// (One function for each size of object, all alike.)
+	return if name == "" { "a variable of the package" } else { regex.must(`SC\d+$`).replace(name, "SC*") };
+}
+
+// recordsNames shows functions, those with the most places first.
+fn recordsNames(m: Map<string, int>, mark: string) List<string> {
+	val all = m.entries().collect().sortedBy((a, b) => if a.1 != b.1 { b.1 - a.1 } else { text.compare(a.0, b.0) });
+	return all.map(e => mark + e.0).collect();
+}
+
+// The most functions that a cell names.
+const recordsMost = 4;
+
+fn recordsShort(names: List<string>) string {
+	if len(names) == 0 {
+		return "-";
+	}
+	val more = if len(names) > recordsMost { `, and ${len(names) - recordsMost} more` } else { "" };
+	return text.join(names[:min(recordsMost, len(names))].map(n => "`" + n + "`"), ", ") + more;
+}
+
+// recordsEach is a value for each machine: once if they agree.
+fn recordsEach(ns: List<int>) string {
+	val known = ns.map(n => if n < 0 { "none" } else { fmt.sprint(n) }).collect();
+	return if known.all(k => k == known[0]) { known[0] } else { text.join(known, "\u00a0/\u00a0") };
+}
+
+fn recordsFields(s: *Site, name: string) Result<Rows, string> {
+	val all = recordsOf(s.lab)?;
+	val g = recordsGroups.find(g => g.name == name).okOr(`no group ${name}`)?;
+	var rows: List<Row> = [];
+	for rec in g.names {
+		for f in all.fields[rec] {
+			val offset, size = recordsEach(f.at.map(a => a.0).collect()), recordsEach(f.at.map(a => a.1).collect());
+			val reads = recordsShort(recordsNames(f.reads, "").concat(if g.fromTools { recordsNames(f.passes, "&") } else { [] }));
+			val writes = recordsShort(recordsNames(f.writes, "").concat(recordsNames(f.passes, "&")));
+			rows.push(Row(key: rec.trimPrefix("abi.") + "." + f.path, group: rec.trimPrefix("abi."), cells: [f.path, offset, size, f.typ, ...(if g.fromTools { [reads] } else { [writes, reads] })]));
+		}
+	}
+	val who = if g.fromTools { [column("Written by", Written), column("Read by", Marked)] } else { [column("Written by", Marked), column("Read by", Marked)] };
+	return Ok(Rows(what: "fields", columns: [column("Field", Code), column("Offset", Number), column("Size", Number), column("What it holds", Written), column("Type", Code), ...who], rows: rows));
+}
+
+fn recordsTable(s: *Site) Result<Rows, string> {
+	val all = recordsOf(s.lab)?;
+	var rows: List<Row> = [];
+	for g in recordsGroups {
+		for rec in g.names {
+			val short = rec.trimPrefix("abi.");
+			rows.push(Row(key: short, group: g.name, cells: [short, recordsEach(all.sizes[rec].map(a => a.0).collect()), recordsEach(all.sizes[rec].map(a => a.1).collect()), fmt.sprint(len(all.fields[rec])), all.files[rec]]));
+		}
+	}
+	return Ok(Rows(what: "records", columns: [column("Record", Code), column("Size", Number), column("Alignment", Number), column("Fields", Number), column("What it is, and where it stands", Written), column("File in runtime/lib", Code)], rows: rows));
+}
+
+// A RecordsBlock is a list of constants that a page shows with what each
+// means.
+struct RecordsBlock {
+	group: string,
+	file: string,
+	from: string, // the first name
+	to: string, // the last, after which the group of constants ends
+	more: bool = false, // or goes on with something else
+}
+
+const recordsBlocks = [
+	RecordsBlock(group: "Kinds of types", file: "internal/abi/type.gl", from: "Invalid", to: "UnsafePointer"),
+	RecordsBlock(group: "Flags of types", file: "internal/abi/type.gl", from: "TFlagUncommon", to: "TFlagDirectIface", more: true),
+	RecordsBlock(group: "Task states", file: "runtime2.gl", from: "_Gidle", to: "_Gscandeadextra"),
+	RecordsBlock(group: "Processor states", file: "runtime2.gl", from: "_Pidle", to: "_Pdead"),
+	RecordsBlock(group: "Timer states", file: "time.gl", from: "timerHeaped", to: "timerZombie"),
+	RecordsBlock(group: "Span states", file: "mheap.gl", from: "mSpanDead", to: "mSpanManual"),
+	RecordsBlock(group: "Kinds of special records", file: "mheap.gl", from: "_KindSpecialTinyBlock", to: "_KindSpecialSecret"),
+];
+
+// recordsValues reads the constants. One without a value of its own
+// would be missed, so the names are counted in a second way too.
+fn recordsValues(s: *Site) Result<Rows, string> {
+	var rows: List<Row> = [];
+	for b in recordsBlocks {
+		val src = sourceOf(s.root, "runtime/lib/" + b.file)?;
+		val ls = src.split("\n").collect();
+		val starts = (l: string, name: string) => l.startsWith("\t" + name) && !isNameByte((l + " ")[len(name) + 1]);
+		val from = ls.findIndex(l => starts(l, b.from)).okOr(`${b.file} has no ${b.from}`)?;
+		val to = from + ls[from:].findIndex(l => starts(l, b.to)).okOr(`${b.file} has no ${b.to} after ${b.from}`)?;
+		if !b.more && ls[to + 1] != ")" {
+			return Err(`${b.file} has more constants after ${b.to}`);
+		}
+		for l in ls[from:to + 1] {
+			if l.trim() == "" || l.trim().startsWith("//") {
+				continue;
+			}
+			val m = regex.must(`^\t(\w+)(?:: \w+)?\s*= ([^;]+);`).find(l).okOr(`${b.file}: not a constant: ${l.trim()}`)?;
+			val name, value = m.groupAt(1).unwrap(""), m.groupAt(2).unwrap("");
+			val n = recordsNumber(value, rows).okOr(`${b.file}: the value of ${name}, ${value}, is not understood`)?;
+			rows.push(Row(key: name, group: b.group, cells: [name, if n < 10 { fmt.sprint(n) } else { fmt.sprintf("%d (%#x)", n, n) }]));
+		}
+	}
+	return Ok(Rows(what: "constants", columns: [column("Name", Code), column("Value", Number), column("Meaning", Written)], rows: rows));
+}
+
+// recordsNumber is the value of 3, 0x1000, 1 << 3 or _Gscan + _Grunnable,
+// where a name is of a row before.
+fn recordsNumber(value: string, before: List<Row>) Option<int> {
+	val known = (w: string) => match int.parse(w.trim(), 0) {
+		Ok(n) => Some(n),
+		Err(_) => before.find(r => r.key == w.trim()).map(r => int.parse(r.cells[1].cut(" ").unwrap((r.cells[1], "")).0).unwrap(0)),
+	};
+	if val Some((a, b)) = value.cut(" << ") {
+		return Some(known(a)? << known(b)?);
+	}
+	if val Some((a, b)) = value.cut(" + ") {
+		return Some(known(a)? + known(b)?);
+	}
+	return known(value);
+}
+
+// recordsWriters holds the column "Written by" that is written by hand:
+// a name in it is a function of the runtime that the checker found to
+// write the field, or one of the compiler or the linker. Those that make
+// descriptors must have the field's name in them.
+fn recordsWriters(s: *Site) Result<List<string>, string> {
+	val all = recordsOf(s.lab)?;
+	var tools = "";
+	for dir in ["reflectdata", "walk", "link/ld", "liveness"] {
+		for e in fs.list(fs.join(s.root, "compiler/lib/backend", dir)).collect().mapErr(e => e.error())? {
+			if e.name.endsWith(".gl") && !e.name.endsWith("_test.gl") {
+				tools += fs.readText(e.path).mapErr(e => e.error())?;
+			}
+		}
+	}
+	// The text of each function, by its name; of all, if several share it.
+	val head = regex.must(`^(\t?)(?:pub )?fn (\w+)\(`);
+	var bodies: Map<string, string> = {};
+	var inside, end = "", "";
+	for l in tools.lines() {
+		if inside == "" && l.trimStart().startsWith("fn ") || l.trimStart().startsWith("pub fn ") {
+			if val Some(m) = head.find(l) {
+				inside = m.groupAt(2).unwrap("");
+				end = m.groupAt(1).unwrap("") + "}";
+				bodies[inside] = bodies.get(inside).unwrap("") + l;
+			}
+		} else if inside != "" {
+			bodies[inside] += l;
+			if l == end {
+				inside = "";
+			}
+		}
+	}
+	val body = (name: string) => bodies.get(name.cutLast(".").unwrap(("", name)).1).unwrap("");
+	var wrong: List<string> = [];
+	for table in ["descriptor-fields", "module-fields"] {
+		val _, lines = readWritten(`data/${table}.txt`)?;
+		for key in lines.keys().collect().sortedBy(text.compare) {
+			val record, path = key.cut(".").unwrap((key, ""));
+			val f = (all.fields.get(record) ?? all.fields["abi." + record]).find(f => f.path == path).okOr(`no field ${key}`)?;
+			for m in regex.must("`([^`]+)`").findAll(lines[key][2]) {
+				val name = m.groupAt(1).unwrap("");
+				if f.writes.get(name).isSome() || f.passes.get(name).isSome() {
+					continue;
+				}
+				val src = body(name);
+				if src == "" {
+					wrong.push(`data/${table}.txt: ${key}: ${name} is no function of the compiler or the linker, nor one of the runtime that writes the field`);
+				} else if table == "descriptor-fields" && !src.contains(`"${path}"`) && !src.contains("dnameField(") {
+					wrong.push(`data/${table}.txt: ${key}: ${name} does not name the field`);
+				}
+			}
+		}
+	}
+	return Ok(wrong);
+}
