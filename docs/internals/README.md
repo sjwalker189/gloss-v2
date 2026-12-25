@@ -101,7 +101,7 @@ item is one line, however long. `{{m name}}` in the text is a value of
 | `[[phi]]`, `[[phis]]` | a term of the glossary, in the singular or the plural, by any of its names |
 | `[[4.20]]` | a chapter, with its title as the words |
 | `[[passes:lower]]` | a row of a table made from the source, by the table's name and the row's key |
-| `[[code:first/main.c]]` | a file that the pages build |
+| `[[code:first/main.c]]` | a file that the pages build, on whichever page |
 | `[[any words => 4.20]]` | any of the four, with words of your own |
 
 The check fails for a link to what is not there.
@@ -164,8 +164,8 @@ thing, or two. Notes after ` : ` take the marks of a paragraph. The page
 23-22 ftype = 01 : the operands are `f64`
 ...                        every bit once, from the highest down
 
-```layout 24 of=FILE:STRUCT | SIZE NAME : NOTE. The offsets are added up and the total is checked
-8 _0 : `r` of `Circle`     of=: the names must be the struct's fields, in order
+```layout 24 of=FILE:TYPE | SIZE NAME : NOTE. The offsets are added up and the total is checked
+8 _0 : `r` of `Circle`     of=: the names, their offsets and the total are the type's, see below
 7 -                        - is padding, and ? a size that differs
                            from=N: the first offset. down: the highest first, as in a stack
 
@@ -181,6 +181,18 @@ lanes M0 | M1
 1 | lock() |               an empty cell: idle
 2 | "      | spins         ": goes on with what is above
 ```
+
+A layout that readers copy, and that is a type of the source, has
+`of=runtime/lib/runtime2.gl:g`. The names are then compared with the
+source, and the offset of each and the size of the whole with those that
+the back end gives them, on `linux/arm64` or the machine of `on=`. For an
+enum the names are the compiler's slots, `_tag`, `_0` and so on. A type of
+the running program is `of=docs/internals/running/main.gl:Shape`. What is
+not compared is the size of a field with padding after it: the figure may
+say `4 kind` for a byte and three of padding, if a note says so. For a
+generic struct the compiler gives no offsets: `names=FILE:STRUCT` compares
+only the names, and the page has to say how the sizes are known. A layout
+with neither is held to nothing but its own sum.
 
 A program of your own that draws a figure is an area's directive or
 fence. Build it from HTML and these parts first; a drawing in SVG needs
@@ -200,8 +212,12 @@ that a tool printed is ever pasted into a page.
 
 - `on`: `linux/arm64` (if it is left out), `linux/amd64`, `darwin/arm64`.
 - `in running/maps.gl`: another program than `running/main.gl`. Keep it
-  as small as that one. `of runtime`: a package of the tree, for `ir`,
-  `inline`, `live`, `asm`, `listing` and `pctab`.
+  as small as that one. `of runtime`: a package of the tree, by the path
+  that `gloss list` prints (`gloss/std/text`, `cmd/glossc/syntax`), for
+  `ir`, `inline`, `live`, `ssa`, `asm`, `listing` and `pctab`.
+- A function is named as in the source, and a method `Type.name`, in every
+  stage: the compiler's own names, `main.(*Type).name` and with a capital
+  for what is `pub`, are found from it, and may be written too.
 - `plain`: compiled with `-N -l`: only the required passes, nothing
   inlined.
 - `FIRST` and `LAST` are texts in the first and the last line to show;
@@ -231,11 +247,15 @@ that a tool printed is ever pasted into a page.
 | `macho header`, `macho commands`, `macho command NAME`, `macho segment NAME`, `macho section NAME` | the executable on macOS |
 | `trace NAME` | a recorded run, see below |
 
-The offsets, sizes and addresses in an archive or an executable move with
-every change of the packages below the program. So the check of `site/`
-lets the numbers in `export`, `archive`, `object`, `symbols`, `elf` and
-`macho` differ, and holds the rest. Do not repeat such a number in the
-text.
+Addresses, and many offsets and sizes in an archive or an executable, move
+with every change of the packages below the program, and the lines of the
+runtime's functions with every edit above them. Those numbers and their
+bytes are marked where the dump is made (`gen/moves.gl`), as
+`<i class="mv">` in the page, and the check of `site/` lets them differ.
+All else is compared: the offset and the size of each field of a header,
+a version, a machine's number, an alignment, the names. A dump cannot be
+chosen by a number that moves, nor point at one, and do not repeat one in
+the text.
 
 What the runtime says of its start, its collector and its scheduler is
 never the same twice. An area names such a run as a `Trace`: the
@@ -244,13 +264,19 @@ variables that make the runtime speak, a program, and the machine.
 `recorded/NAME.txt`, which the pages show. On a machine of the same kind
 the check runs it again, and compares the lines without their numbers.
 
-`gen/lab.gl` runs the tools. It calls `glossc` and `glosslink` by hand, in
-a directory that is removed: `GLOSS_SSAFUNC` is not a part of the build
-cache's key, so output made with it in a build would come back in other
-builds. A dump of your own belongs in an area, and goes through
-`lab.compile`, `lab.archive`, `lab.executable` and `lab.once`, which run
-each command once however many pages want it. `record` in
-`gen/formats.gl` writes bytes with their fields' names and values.
+`gen/lab.gl` runs the tools. It calls `glossc` and `glosslink` by hand,
+with the flags of `gloss build`, in a directory that is removed:
+`GLOSS_SSAFUNC` is not a part of the build cache's key, so output made
+with it in a build would come back in other builds, and the listing of a
+package like the runtime has 30 MB. Only the packages that a program
+imports come from the cache. A dump of your own belongs in an area, and
+goes through `lab.compile`, `lab.compilePackage`, `lab.archive`,
+`lab.executable` and `lab.once`, which run each command once however many
+pages want it. `record` in `gen/formats.gl` writes bytes with their
+fields' names and values. A field whose value moves is
+`moving(true, SIZE, NAME)` in place of `field(SIZE, NAME)`, and any other
+text that does is `moves(text)`; mark nothing that a rebuilder has to
+write as it is.
 
 ## Reference pages
 
@@ -320,20 +346,26 @@ what they print, if a page says it
 ````
 
 - A `run` block works in a directory that has the files as they are at
-  that place, and the running program as `main.gl`. The blocks of one
+  that place, byte for byte as in `site/code/`, and the running program as `main.gl`. The blocks of one
   page share the directory, in order. `$T` is the directory of `glossc`,
   `glossasm` and `glosslink`, and `$ROOT` the tree.
 - It fails the check if a command fails, or, with `fails`, if none does;
-  and if an `output` block follows it, if they print anything else.
+  and if an `output` block follows it, if they print anything else. An
+  `output` block stands directly after its `run` block; elsewhere the
+  check refuses it, for nothing would compare it.
 - `on=` is for a block that can run on one kind of machine only, and
   `needs=` names the programs it needs besides the toolchain and those of
   every Unix. Where it cannot run, the check prints a line SKIPPED. CI's
   Linux is a bare Debian, without a C compiler. Say on the page what a
   reader sees; never give an output that was not made.
 - `slow` is for a block of more than a few seconds: `-quick` leaves it out.
-- The files are in `site/code/`, and each piece links to its file. There
-  the notice of Gloss's licence is put above a file that has no notice.
-  Code that comes from Go has Go's in its first piece.
+- The files are in `site/code/`, and each piece links to its file. The
+  notice of Gloss's licence is put above a file that has no notice, below
+  a `#!` line, before the commands run: the number of a line in what they
+  print counts it. Code that comes from Go has Go's in its first piece.
+  The comments of `.gl .c .h .js .mjs .sh .py .toml .yml .yaml .mk .gdb .s
+  .S .ld .lds .css` and of a Makefile are known, `.json` and `.txt` get no
+  notice, and any other kind has to bring its own.
 - "Every command is run by the site's check", in the plan, means these
   blocks.
 
@@ -409,7 +441,9 @@ program on one system is a trace, or a block with `on=`.
   has fails.
 - Tables made from the source, their hand-written columns, and that each
   row is on one page.
-- Links, headings that are there twice, terms that are defined twice.
+- Links, those to files of code among them; two things on a page with one
+  address; terms that are defined twice.
+- Layouts with `of=`, and that the numbers that may move are no others.
 - The commands of `run` blocks, and the files that the pages build.
 - The running program is compiled for all three machines, linked, and run.
 - `outline.md`: its chapters are those of `pages/index.txt`, or name the
@@ -495,7 +529,7 @@ before your first page, and one of them again after it.
 3. It says what comes in, what goes out, and where in the whole it stands.
 4. Every number, name, table and dump is from the source, by a directive.
    Every table that a rebuilder copies has a `{{check}}` or is a
-   `{{table}}`.
+   `{{table}}`, and every layout of a type of the source has `of=`.
 5. A function that quoted code calls is quoted or explained.
 6. Someone who has only this page and those before it could write the
    stage: format to the byte, order, ties, limits, errors.
