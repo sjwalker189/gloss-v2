@@ -3192,7 +3192,9 @@ compares its type. A name that starts with a capital letter is never
 a new `val`: it is a variant or a constant, or an error. A variable
 is not tested by a pattern; a condition does that, `x if x == limit`.
 Patterns nest to any depth. An enum's variants are written without
-the enum's name.
+the enum's name, or after it: `Tree.Leaf`, `Tree<int>.Leaf`. The name,
+and the type arguments if there are any, must be those of the value's
+type.
 
 Where a part of the value is a union, a literal or a constant there is
 compared with it, as `==` does, and a name is given the union. A variant
@@ -3229,6 +3231,26 @@ fn main() {
 ```output
 zero the number 5 the text go nothing
 zero too
+```
+
+```gloss-error
+enum Tree<T any> { Leaf, Node(T) }
+
+fn empty(o: ?Tree<int>) bool {
+	if val Some(Tree<int>.Leaf) = o {
+		return true;
+	}
+	match o {
+		Some(Tree<string>.Leaf) => true,
+		_ => false,
+	}
+}
+
+fn main() {}
+```
+
+```output
+Tree<string>.Leaf can't match a value of type Tree<int>: it names a variant of Tree<string>
 ```
 
 ```gloss-error

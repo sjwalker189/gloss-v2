@@ -517,6 +517,16 @@ it says; each is an error now, or does what docs/reference.md says.
   value there is `nil`, and is an error. New: `Some(1)` and
   `Some(Color.Red)` in a `match` test a union's value, as they did in `if
   val`, and `Some(v)` names it.
+- **More of the same patterns.** `|`, a literal alone (`if val 0 | 1 =
+  n`) and a variant without its payload after its enum's name (`if val
+  Tree.Node = t`) are patterns of an `if val` and a `for val` as they are
+  a `match`'s: `if val Some(1 | 2) = o` tested for the number `1 | 2`,
+  which is 3. `Tree<int>.Leaf`, a constant of an enum's type, and
+  `Some(x)` of an interface value that may be `nil` are a `match`'s as
+  they were an `if val`'s. What is written before a variant's name must
+  be the enum: `Other.Leaf` was taken for the `Leaf` of whatever enum was
+  matched. An `if val` whose pattern is any other expression (`Some(a +
+  1)`) is an error: name the part and compare it.
 - **A `val` of a constant whose address is taken**, by `&x` or a
   `&self` method, is a variable (docs/reference.md, Variables). It was
   a constant, `&x` pointed to a copy, and what was stored there was
