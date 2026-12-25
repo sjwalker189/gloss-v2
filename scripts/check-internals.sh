@@ -17,8 +17,9 @@
 set -e
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 . "$here/layout.sh"
-PATH=$root/bin:$PATH
-export PATH
+# (GLOSS_ROOT too: with another tree in it, the lexer compared would be
+# that tree's, and the source quoted this one's.)
+export GLOSS_ROOT=$root PATH=$root/bin:$PATH
 unset GLOSS_OS GLOSS_ARCH
 cd "$root/docs/internals"
 log=$(mktemp)
