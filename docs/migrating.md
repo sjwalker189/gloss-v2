@@ -527,6 +527,10 @@ it says; each is an error now, or does what docs/reference.md says.
   be the enum: `Other.Leaf` was taken for the `Leaf` of whatever enum was
   matched. An `if val` whose pattern is any other expression (`Some(a +
   1)`) is an error: name the part and compare it.
+- **`...v` in a struct value** needs a struct `v`, or a pointer to one:
+  `User(...3)` and `User(...o)` of an `Option` were a `User` of zeros. A
+  field whose type is not the one wanted is an error in `{...v}` as it was
+  in `User(...v)`, and also where `v` is a pointer.
 - **A constant in a pattern has the value's type**, or none of its own
   (docs/reference.md, Patterns), as `==` asks. A `match` compared one of
   another number type by its value: `Y` of a `const Y: i32`, or `u8.Max`,

@@ -1318,7 +1318,8 @@ out: `{f: a}` or `{a, b}`.
 
 `T(...v, f: a)` copies into the new value each field of the struct `v`
 that `T` has by the same name; later fields and spreads win over
-earlier ones.
+earlier ones. `v` may be a pointer to a struct; anything else is an
+error, and so is a field of another type that no later one sets.
 
 `v.f` reads a field and, for a variable, can be assigned to. A struct
 is a value: assigning or passing one copies its fields. Structs whose
