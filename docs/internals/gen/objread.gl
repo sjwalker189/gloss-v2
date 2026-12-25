@@ -10,14 +10,16 @@ package main;
 // pages on objects (relocations, kinds of symbols, shared numbers) hold
 // their tables to what it finds.
 
+import std.crypto.sha256;
 import std.fmt;
 import std.fs;
+import std.regex;
 import std.slices;
 import std.sync;
 import std.text;
 
 fn init() {
-	areas.push(Area(name: "objread", whole: [Whole(name: "every record of the archives, by R.26", holds: ["reloc-weak"], slow: true, run: objreadAll)]));
+	areas.push(Area(name: "objread", whole: [Whole(name: "every record of the archives, by R.26", holds: ["reloc-weak", "objread-text"], slow: true, run: objreadAll)]));
 }
 
 // ObjreadLayout is the page's tables as the reader uses them.
@@ -31,6 +33,7 @@ struct ObjreadLayout {
 	aux: List<string>,
 	kinds: List<string>,
 	relocs: Map<int, string>,
+	texts: List<List<string>>, // the lines of text of a member: its name, and the pieces
 	builtins: List<string>,
 	builtinAbis: List<int>,
 }
@@ -38,7 +41,7 @@ struct ObjreadLayout {
 fn objreadLayout(s: *Site) Result<ObjreadLayout, string> {
 	val rows = (name: string) => s.tableOf(name).okOr(`the table ${name} cannot be made`).map(t => t.rows.rows);
 	val number = (w: string) => int.parse(w).mapErr(e => `${w} is not a number`);
-	var l = ObjreadLayout(at: {}, size: {}, blocks: {}, entry: [], packages: {}, flags: {}, aux: [], kinds: [], relocs: {}, builtins: [], builtinAbis: []);
+	var l = ObjreadLayout(at: {}, size: {}, blocks: {}, entry: [], packages: {}, flags: {}, aux: [], kinds: [], relocs: {}, texts: [], builtins: [], builtinAbis: []);
 	for r in rows("objfile-records")? {
 		val at, size = number(r.cells[0])?, number(r.cells[1])?;
 		// The fields fill the record, and a reference has the size of its own.
@@ -73,6 +76,9 @@ fn objreadLayout(s: *Site) Result<ObjreadLayout, string> {
 			l.relocs[number(r.cells[0])?] = r.key;
 		}
 	}
+	for r in rowsOf(s.pages, "objread-text")? {
+		l.texts.push([codeOf(r[0]).first().unwrap(""), ...codeOf(r[1]).map(unescape).collect()]);
+	}
 	val src = sourceOf(s.root, "compiler/lib/internal/goobj/builtinlist.gl")?;
 	for line in src.lines() {
 		if val Some(rest) = line.cutPrefix("\t(\"") {
@@ -84,6 +90,13 @@ fn objreadLayout(s: *Site) Result<ObjreadLayout, string> {
 	return Ok(l);
 }
 
+// objreadInverted is the hash that the toolchain makes of a text that is
+// there whole: SHA-256 with its first byte inverted.
+fn objreadInverted(b: Bytes) Bytes {
+	val h = sha256.sum(b);
+	return Bytes([u8(h[0] ^ 0xff), ...h[1:]]);
+}
+
 // objreadHex is the number that text such as 0x1f writes.
 fn objreadHex(s: string) int {
 	var n = 0;
@@ -93,13 +106,44 @@ fn objreadHex(s: string) int {
 	return n;
 }
 
+// objreadText holds the lines of text of a member, without the first, to
+// the page's table: one of its rows has to be the whole of them.
+fn objreadText(l: *ObjreadLayout, member: string, program: bool, s: string) bool {
+	val name = if member.contains("_go_") || member.contains("PKGDEF") { member } else { "" };
+	val id = s.cut("build id \"").map(c => c.1).unwrap("").cut("\"").map(c => c.0).unwrap("");
+	return l.texts.any(row => {
+		if row[0] != name {
+			return false;
+		}
+		var rest = s;
+		for p in row[1:] {
+			if p == "main\n" && !program || p.startsWith("build id ") && id == "" {
+				continue;
+			}
+			if p == "LIST" {
+				val line = rest.cut("\n").map(c => c.0).unwrap("");
+				if !line.startsWith("[[\"") || !line.endsWith("\"]]") {
+					return false;
+				}
+				rest = rest[len(line):];
+			} else if val Some(more) = rest.cutPrefix(p.replace("ID", id)) {
+				rest = more;
+			} else {
+				return false;
+			}
+		}
+		return rest == "";
+	});
+}
+
 // ObjreadObject is one object in an archive.
 struct ObjreadObject {
 	l: *ObjreadLayout,
 	path: string, // of its package
 	member: string,
 	raw: Blob,
-	base: int, // where it starts in the archive
+	start: int, // where its member starts in the archive, with lines of text
+	base: int, // where it starts itself
 	blocks: List<int>, // the offset of each block in the archive
 	wrong: List<string>,
 	seen: Map<string, bool>, // the flags, kinds, types and numbers it has
@@ -108,8 +152,8 @@ struct ObjreadObject {
 }
 
 // objreadOpen reads the header of an object that ends at an offset.
-fn objreadOpen(l: *ObjreadLayout, path: string, member: string, raw: Blob, base: int, end: int) ObjreadObject {
-	var o = ObjreadObject(l: l, path: path, member: member, raw: raw, base: base, blocks: [], wrong: [], seen: {}, strings: {}, abroad: {});
+fn objreadOpen(l: *ObjreadLayout, path: string, member: string, raw: Blob, start: int, base: int, end: int) ObjreadObject {
+	var o = ObjreadObject(l: l, path: path, member: member, raw: raw, start: start, base: base, blocks: [], wrong: [], seen: {}, strings: {}, abroad: {});
 	val at, size = l.at["Header.Offsets"];
 	for i in size / 4 {
 		o.blocks.push(base + raw.int(base + at + 4 * i, 4));
@@ -346,6 +390,11 @@ impl ObjreadObject {
 		if align & (align - 1) != 0 {
 			self.bad(`${name} is aligned to ${align}`);
 		}
+		if val Some(sum) = name.cutPrefix("gclocals·") {
+			if here && hexOf(text.decodeBase64(sum).unwrap(Bytes(""))) != hexOf(objreadInverted(self.dataOf(i))[:16]) {
+				self.bad(`${name} is not named by the hash of its contents`);
+			}
+		}
 		// (Two symbols that name the package and the compiler to the linker
 		// have data and the size 0.)
 		if here && len(self.dataOf(i)) > self.field(at, "SymbolDefs.Size") && !name.startsWith("go:cuinfo.") {
@@ -528,6 +577,7 @@ fn objreadArchive(l: *ObjreadLayout, path: string, raw: Blob) (List<ObjreadObjec
 	if raw.text(0, 8) != "!<arch>\n" {
 		return objects, [`${path}: not an archive`];
 	}
+	var first = "";
 	val word = (at: int, name: string) => {
 		val off, size = l.at["member." + name];
 		return raw.text(at + off, size).trimEnd();
@@ -550,18 +600,26 @@ fn objreadArchive(l: *ObjreadLayout, path: string, raw: Blob) (List<ObjreadObjec
 			wrong.push(`${path}, ${name}: not a member that Gloss writes`);
 		} else if name == "__.PKGDEF" {
 			val head = raw.text(from, min(size, 400));
-			val lines = head.cut("\n\n").unwrap(("", "")).0;
-			if !head[len(lines):].startsWith("\n\n\n$$B\nu") || raw.text(end - 4, 4) != "\n$$\n" {
+			first = head.cut("\n").unwrap(("", "")).0;
+			val lines = head.cut("$$B\n").map(c => c.0 + "$$B\n").unwrap("");
+			if !objreadText(l, name, path == "main", lines.cut("\n").unwrap(("", "")).1) || raw.text(from + len(lines), 1) != "u" || raw.text(end - 4, 4) != "\n$$\n" {
 				wrong.push(`${path}, ${name}: not lines of text and export data`);
 			}
 			print = hexOf(raw.b[end - 12:end - 4]);
+			if print != hexOf(sha256.sum(raw.b[from + len(lines) + 1:end - 12])[:8]) {
+				wrong.push(`${path}, ${name}: the fingerprint is not the hash of the export data before it`);
+			}
 		} else {
 			// The object begins after a line that is only "!".
 			var i = from;
 			for i < end && raw.text(i, 3) != "\n!\n" {
 				i++;
 			}
-			val o = objreadOpen(l, path, name, raw, i + 3, end);
+			val line, more = raw.text(from, i + 3 - from).cut("\n").unwrap(("", ""));
+			if line != first || !objreadText(l, name, path == "main", more) {
+				wrong.push(`${path}, ${name}: its lines of text are not those of the page, ${text.quote(more[:min(200, len(more))])}`);
+			}
+			val o = objreadOpen(l, path, name, raw, from, i + 3, end);
 			// The fingerprint is the end of the export data, or none.
 			val f = o.base + l.at["Header.Fingerprint"].0;
 			val has = hexOf(raw.b[f:f + 8]);
@@ -608,21 +666,31 @@ struct ObjreadSet {
 	wrong: List<string>,
 	seen: Map<string, bool>,
 	bytes: int,
+	imports: Map<string, List<string>>, // the functions of shared libraries: the name here, and those there. (Two packages may give one name to different ones: the linker takes one of them for both.)
 }
 
 // objreadSet reads archives, several at once, and then compares what they
 // say of each other.
 fn objreadSet(l: *ObjreadLayout, files: List<(string, string)>) ObjreadSet {
-	var set = ObjreadSet(objects: [], wrong: [], seen: {}, bytes: 0);
+	var set = ObjreadSet(objects: [], wrong: [], seen: {}, bytes: 0, imports: {});
 	val read = match sync.mapAll<(string, string), (List<ObjreadObject>, List<string>, int), string>(files, f => {
 		val raw = readRaw(f.1)?;
 		val objects, wrong = objreadArchive(l, f.0, raw);
 		return Ok((objects, wrong, len(raw.b)));
 	}) {
 		Ok(r) => r,
-		Err(e) => return ObjreadSet(objects: [], wrong: [e], seen: {}, bytes: 0),
+		Err(e) => return ObjreadSet(objects: [], wrong: [e], seen: {}, bytes: 0, imports: {}),
 	};
+	val imported = regex.must(`\["cgo_import_dynamic","(\w+)","(\w+)",`);
 	for r in read {
+		for o in r.0 {
+			// (They are named in lines of text before the object.)
+			val head = o.raw.b[o.start:o.base];
+			for m in imported.findAll(string(head)) {
+				val name = m.groupAt(1).unwrap("");
+				set.imports[name] = set.imports.get(name).unwrap([]).concat(["_" + m.groupAt(2).unwrap("")]);
+			}
+		}
 		set.objects.push(...r.0);
 		set.wrong.push(...r.1);
 		set.bytes += r.2;

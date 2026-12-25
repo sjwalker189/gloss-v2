@@ -45,12 +45,15 @@ A record in the symbol table has 24 bytes:
 
 ## The build IDs
 
-One segment of the type `PT_NOTE` has both notes, which stand side by side. A note has three numbers of 4 bytes, the length of the name, the length of the contents and a type. The name and the contents follow, each filled up with zeros to a multiple of 4.
+There are two **notes**, side by side, each a section of the type `SHT_NOTE`. A note has three numbers of 4 bytes, the length of the name, the length of the contents and a type. The name and the contents follow, each filled up with zeros to a multiple of 4.
 
-| Section | Name | Type | Contents |
-| --- | --- | --- | --- |
-| `.note.go.buildid` | `Go` and two zero bytes | 4 | the ID that the build command made, as text |
-| `.note.gnu.build-id` | `GNU` and a zero byte | 3 | the first bytes of a hash of it |
+{{check execs-notes}}
+| Section | Name | Type | In a segment `PT_NOTE` | Contents |
+| --- | --- | --- | --- | --- |
+| `.note.go.buildid` | `Go\x00\x00` | 4 | yes | the ID that the build command made, as text |
+| `.note.gnu.build-id` | `GNU\x00` | 3 | no | the first 20 bytes of [a hash](object-file.md#hashes) of that text |
+
+The linker has one segment for both and sets its place twice, so only the note that it does last is covered. This is a mistake: a tool that reads the segments, and not the sections, does not find the second. Both are in memory with the code all the same.
 
 ## The names and values
 

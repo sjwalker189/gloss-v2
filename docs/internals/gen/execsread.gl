@@ -9,11 +9,11 @@ package main;
 // one without a name is an error. The debug information is read whole,
 // each section to its last byte.
 
-import std.compress;
 import std.fmt;
+import std.text;
 
 fn init() {
-	areas.push(Area(name: "execsread", whole: [Whole(name: "the headers and the debug information of the executables, by R.29", holds: ["execs-header", "execs-symbols", "execs-elfsym"], slow: true, run: execsreadAll)]));
+	areas.push(Area(name: "execsread", whole: [Whole(name: "the headers and the debug information of the executables, by R.29", holds: ["execs-header", "execs-symbols", "execs-elfsym", "execs-notes", "execs-dwarfsections", "execs-operands", "execs-cie"], slow: true, run: execsreadAll)]));
 }
 
 // ExecsreadBook looks up numbers, and notes the names that it finds.
@@ -72,7 +72,7 @@ impl ExecsreadBook {
 
 // execsreadElf reads the header, the segments, the sections and the
 // symbols.
-fn execsreadElf(b: *ExecsreadBook, f: ElfFile, record: List<List<string>>) {
+fn execsreadElf(b: *ExecsreadBook, f: ElfFile, record: List<List<string>>, notes: List<List<string>>) {
 	// The offsets in a symbol's record: the name, the type, who sees it,
 	// the section, the address, the size.
 	val off = record.map(r => int.parse(r[0]).unwrap(0)).collect();
@@ -115,9 +115,9 @@ fn execsreadElf(b: *ExecsreadBook, f: ElfFile, record: List<List<string>>) {
 				val sect = raw.int(s + off[3], 2);
 				val names = raw.int(f.sectionAt(raw.int(at + 40, 4)) + 24, 8);
 				if raw.name(names + raw.int(s + off[0], 4)) == "main.main" {
-					val text = f.sectionAt(sect);
+					val code = f.sectionAt(sect);
 					val place, size = raw.int(s + off[4], 8), raw.int(s + off[5], 8);
-					main = size > 0 && f.sectionName(sect) == ".text" && place >= raw.int(text + 16, 8) && place + size <= raw.int(text + 16, 8) + raw.int(text + 32, 8);
+					main = size > 0 && f.sectionName(sect) == ".text" && place >= raw.int(code + 16, 8) && place + size <= raw.int(code + 16, 8) + raw.int(code + 32, 8);
 				}
 				_ = b.one("STB_", info >> 4, "a symbol");
 				_ = b.one("STT_", info & 15, "a symbol");
@@ -128,9 +128,49 @@ fn execsreadElf(b: *ExecsreadBook, f: ElfFile, record: List<List<string>>) {
 			}
 		}
 	}
+	execsreadNotes(b, f, notes);
 	if !main {
 		b.bad("main.main is not a symbol in .text");
 	}
+}
+
+// execsreadNotes holds the page's table of notes to the sections: the
+// name, the type, whether a segment covers it, and the contents. The
+// second is made from the first.
+fn execsreadNotes(b: *ExecsreadBook, f: ElfFile, notes: List<List<string>>) {
+	val raw = f.raw;
+	var id = Bytes("");
+	var found = 0;
+	for i in raw.int(0x3c, 2) {
+		if raw.int(f.sectionAt(i) + 4, 4) != 7 {
+			continue;
+		}
+		val name = f.sectionName(i);
+		val r = notes.find(r => codeOf(r[0]).first() == Some(name)).unwrap(["", "", "", "", ""]);
+		found++;
+		val at, size = raw.int(f.sectionAt(i) + 24, 8), raw.int(f.sectionAt(i) + 32, 8);
+		val names, len_ = raw.int(at, 4), raw.int(at + 4, 4);
+		b.is(name + ", the type", raw.int(at + 8, 4), int.parse(r[2]).unwrap(-1));
+		if raw.text(at + 12, names) != unescape(codeOf(r[1]).first().unwrap("")) {
+			b.bad(`the name of the note ${name} is ${text.quote(raw.text(at + 12, names))}, and the page says ${r[1]}`);
+		}
+		val from = at + 12 + names;
+		b.is(name + ", its size", size, 12 + names + (len_ + 3) &^ 3);
+		var covered = false;
+		for k in raw.int(0x38, 2) {
+			val p = raw.int(0x20, 8) + 56 * k;
+			covered = covered || raw.int(p, 4) == 4 && raw.int(p + 8, 8) == at && raw.int(p + 32, 8) == size;
+		}
+		if covered != (r[3] == "yes") {
+			b.bad(`a segment PT_NOTE covers ${name}: ${covered}, and the page says ${r[3]}`);
+		}
+		if name == ".note.go.buildid" {
+			id = raw.b[from:from + len_];
+		} else if hexOf(raw.b[from:from + len_]) != hexOf(objreadInverted(id)[:20]) {
+			b.bad(`the contents of ${name} are not the first 20 bytes of the hash of the build ID`);
+		}
+	}
+	b.is("the number of notes", found, len(notes));
 }
 
 // execsreadMacho reads the header, the load commands, the sections, and
@@ -172,9 +212,25 @@ fn execsreadMacho(b: *ExecsreadBook, f: MachFile, words: Map<string, (int, strin
 		if name == "LC_BUILD_VERSION" {
 			_ = b.one("PLATFORM_", raw.int(c.0 + 8, 4), name);
 		}
+		if name == "LC_UUID" {
+			val id = raw.b[c.0 + 8:c.0 + 24];
+			// (The build ID stands in quotes at the start of the code.)
+			val from = f.symbols().find(s => s.name == "go:buildid").map(s => int(s.at)).unwrap(0);
+			val code = f.sections()[0];
+			val line = raw.text(raw.int(code + 48, 4) + from - raw.int(code + 32, 8), 200);
+			val made = objreadInverted(Bytes(line.cut("\"").map(c => c.1).unwrap("").cut("\"").map(c => c.0).unwrap("")));
+			for i in 16 {
+				val want = match i {
+					6 => made[i] & 0x0f | 0x30,
+					8 => made[i] & 0x3f | 0x80,
+					_ => made[i],
+				};
+				b.is(`the byte ${i} of the UUID`, int(id[i]), int(want));
+			}
+		}
 		if name == "LC_DYLD_INFO_ONLY" {
 			execsreadRebase(b, Blob(raw.b[raw.int(c.0 + 8, 4):raw.int(c.0 + 8, 4) + raw.int(c.0 + 12, 4)]), f);
-			execsreadBind(b, Blob(raw.b[raw.int(c.0 + 16, 4):raw.int(c.0 + 16, 4) + raw.int(c.0 + 20, 4)]));
+			execsreadBind(b, Blob(raw.b[raw.int(c.0 + 16, 4):raw.int(c.0 + 16, 4) + raw.int(c.0 + 20, 4)]), f);
 		}
 	}
 	for name, _ in words {
@@ -228,8 +284,16 @@ fn execsreadRebase(b: *ExecsreadBook, list: Blob, f: MachFile) {
 	}
 }
 
-// execsreadBind runs the list of pointers into shared libraries.
-fn execsreadBind(b: *ExecsreadBook, list: Blob) {
+// execsreadBind runs the list of pointers into shared libraries. Each
+// entry of __got has to be filled in once, and with the symbol that the
+// list of indirect symbols has for it.
+fn execsreadBind(b: *ExecsreadBook, list: Blob, f: MachFile) {
+	val segments = f.commands().filter(c => c.1 == 0x19).map(c => c.0).collect();
+	val got = f.sections().find(at => f.raw.name(at, 16) == "__got").expect("a section __got");
+	val names = relocreadIndirect(f, got);
+	var left = len(names);
+	var name = "";
+	var place = 0;
 	var i = 0;
 	for {
 		val code = list.int(i, 1);
@@ -242,19 +306,29 @@ fn execsreadBind(b: *ExecsreadBook, list: Blob) {
 				_ = b.one("BIND_TYPE_", low, "the list of pointers to fill in");
 			},
 			"BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB" => {
-				val _, next = list.varint(i);
+				val off, next = list.varint(i);
 				i = next;
+				place = f.raw.int(segments[low] + 24, 8) + int(off);
 			},
 			"BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM" => {
-				i += len(list.name(i)) + 1;
+				name = list.name(i);
+				i += len(name) + 1;
 			},
-			"BIND_OPCODE_SET_DYLIB_ORDINAL_IMM" | "BIND_OPCODE_DO_BIND" => {},
+			"BIND_OPCODE_SET_DYLIB_ORDINAL_IMM" => b.is("the number of a library", low, 1),
+			"BIND_OPCODE_DO_BIND" => {
+				val k = (place - f.raw.int(got + 32, 8)) / 8;
+				if names.get(k) != Some(name) {
+					b.bad(`the entry ${k} of __got is filled in with ${name}, and is for ${names.get(k).unwrap("nothing")}`);
+				}
+				left--;
+			},
 			_ => {
 				b.bad(`the list of pointers to fill in has ${op}`);
 				return;
 			},
 		}
 	}
+	b.is("the entries of __got that nothing fills in", left, 0);
 	if len(list.b) - i >= 16 || list.b[i:].any(c => c != 0) {
 		b.bad("the list of pointers to fill in does not end with its bytes");
 	}
@@ -273,6 +347,7 @@ fn execsreadAll(s: *Site) Result<List<string>, string> {
 			}
 		}
 	}
+	val tables = ExecsdebugTables(headers: headers, operands: execsdebugOperands(rowsOf(s.pages, "execs-operands")?, rows("dwarf-constants")?)?, sections: rowsOf(s.pages, "execs-dwarfsections")?, cie: rowsOf(s.pages, "execs-cie")?);
 	val types = rowsOf(s.pages, "execs-symbols")?;
 	var wrong: List<string> = [];
 	var seen: Map<string, bool> = {};
@@ -284,7 +359,6 @@ fn execsreadAll(s: *Site) Result<List<string>, string> {
 			b.names[r.key] = execsValue(r.cells[1], {}).unwrap(-1000);
 		}
 		val raw = readRaw(s.lab.executable(programFile, m, [])?)?;
-		var debug: Map<string, Blob> = {};
 		if m.startsWith("darwin") {
 			val f = MachFile(raw: raw);
 			var words: Map<string, (int, string)> = {};
@@ -293,26 +367,12 @@ fn execsreadAll(s: *Site) Result<List<string>, string> {
 			}
 			execsreadMacho(&b, f, words);
 			execsreadSymbols(&b, f, types);
-			for at in f.sections() {
-				if val Some(name) = raw.name(at, 16).cutPrefix("__debug_") {
-					debug[name] = Blob(raw.b[raw.int(at + 48, 4):raw.int(at + 48, 4) + raw.int(at + 40, 8)]);
-				}
-			}
 		} else {
 			val f = ElfFile(raw: raw);
-			execsreadElf(&b, f, rowsOf(s.pages, "execs-elfsym")?);
-			for i in raw.int(0x3c, 2) {
-				if val Some(name) = f.sectionName(i).cutPrefix(".debug_") {
-					val at = f.sectionAt(i);
-					var bytes = raw.b[raw.int(at + 24, 8):raw.int(at + 24, 8) + raw.int(at + 32, 8)];
-					if raw.int(at + 8, 8) & 0x800 != 0 {
-						bytes = compress.decode(bytes[24:], Zlib).mapErr(e => `${name}: ${e.error()}`)?;
-					}
-					debug[name] = Blob(bytes);
-				}
-			}
+			execsreadElf(&b, f, rowsOf(s.pages, "execs-elfsym")?, rowsOf(s.pages, "execs-notes")?);
 		}
-		for n in execsdebugAll(&b, execsAbbrevList(s)?, headers, debug) {
+		val debug = execsdebugSections(raw, m)?;
+		for n in execsdebugAll(&b, execsAbbrevList(s.root)?, tables, debug) {
 			abbrevs[n] = abbrevs.get(n).unwrap([]).concat([if m.startsWith("darwin") { "macOS" } else { "Linux" }]);
 		}
 		wrong.push(...b.wrong);

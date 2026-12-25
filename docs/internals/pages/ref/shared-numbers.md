@@ -32,8 +32,13 @@ When the runtime looks at a frame, it has the address that a call returns to. It
 
 ### Which check failed
 
-The value in `PanicBounds` is `9 * c + check`. `check` is a number from 0 to 8, by `runtime/lib/internal/abi/bounds.gl`. `c` has these bits:
+The value in `PanicBounds` is `9 * c + check`. The check compared two numbers, x and y:
 
+{{table funcnum-checks}}
+
+If x is negative, the message has nothing of y. `c` says where the two numbers are, in these bits. x is the first, y the second:
+
+{{check funcnum-bounds}}
 | Bits | Meaning |
 | --- | --- |
 | 0 | the first number is in a register |

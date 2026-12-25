@@ -16,9 +16,17 @@ An [[archive]] begins with the 8 bytes `!<arch>` and a line feed. Members follow
 
 The first member, `__.PKGDEF`, is for the compilation of other packages. The second, `_go_.o`, has the compiler's object. Those of the assembler come next, under the names of their files with `.o` in place of `.s`.
 
-Each member begins with lines of text: `go object`, the system, the machine, the version of the toolchain, the version of the processor and the experiments that are on; then `build id` and the [[build ID]] in quotes, and `main` if the package is a program. An empty line ends them. The assembler writes only the first.
+Each member begins with lines of text. The first has `go object`, the system, the machine, the version of the toolchain, the version of the processor and the experiments that are on. All objects of a program have to have the same. What follows depends on who writes it:
 
-In `__.PKGDEF` a line `$$B`, a `u` and the [[export data]] follow, and a line `$$` ends it. In the others more empty lines may follow, then a line that is only `!`, and the object is right behind it, to the end of the member. If the package uses functions of C, or C uses its own, they are named before the `!`, between lines that begin with `$$`.
+{{check objread-text}}
+| Member | From the second line up to the contents | Contents, up to the end |
+| --- | --- | --- |
+| `__.PKGDEF` | `build id "ID"\n` if the compiler was given one, `main\n` if the package is a program, `\n\n$$B\n` | `u`, the [[export data]] and `\n$$\n` |
+| `_go_.o` | `build id "ID"\n` if the compiler was given one, `main\n` if the package is a program, `\n\n!\n` | the object |
+| `_go_.o` of a package that uses functions of C, or is used by C | `build id "ID"\n` if the compiler was given one, `main\n` if the package is a program, `\n\n$$\n\n$$\n\n\n$$  // cgo\n`, `LIST`, `\n\n$$\n\n\n!\n` | the object |
+| of the assembler | `!\n` | the object |
+
+`ID` stands for the [[build ID]], and `LIST` for a line of JSON: a list of lists of strings, one for each such function. To find the object, the linker looks for a line that is only `!`, with an even number of lines before it that begin with `$$`.
 
 ## The blocks
 
@@ -81,6 +89,14 @@ The data of the auxiliary symbol `FuncInfo` is a record of its own. The symbol h
 
 `file` and `line` of an inlined call say where the call is written, and `Func` what was called. The nodes of calls that were inlined into an inlined call have a `parent`.
 
+## Hashes
+
+All hashes that the toolchain writes into files are SHA-256, cut to their first bytes, in one of three forms. The second and the third are only there to be different from the first.
+
+- Plain: the fingerprint of the export data.
+- With the first of the 32 bytes inverted, that is, combined with 0xff by exclusive or: for a text that is there whole. Such are the names `gclocals·*`, the second note of [an executable for Linux](elf.md#the-build-ids) and the UUID of one for macOS.
+- With a byte 1 before the text: for what is hashed piece by piece, such as the block `Hash`.
+
 ## How the page is checked
 
 The offsets are added up from the fields that a comment of `compiler/lib/internal/goobj/objfile.gl` lists, and from the two functions that write a `FuncInfo`. A comment can be wrong. So the site's check has a reader, `docs/internals/gen/objread.gl`, which takes every offset, size, number and name of a flag from the tables above, and knows no other. It reads the archives of the running program and all that it imports, the runtime among them, for each of the three machines, and those of the whole library for the machine that it runs on. It fails unless
@@ -91,7 +107,7 @@ The offsets are added up from the fields that a comment of `compiler/lib/interna
 - every flag, kind, type and number of a package has a name in a table, and every reference leads to a symbol;
 - a relocation lies inside its symbol, and no lower than the one before it;
 - a `FuncInfo` ends with its last node;
-- a short hash is the symbol's data;
+- a short hash is the symbol's data, the name of a `gclocals·` is the hash of its data, and the fingerprint that of the export data;
 - a name in `RefNames` is that of the symbol with this number in the other package's object, and a fingerprint in `Autolib` that of its header and the end of its export data.
 
 What it does not prove: the record of `RefFlags`, which no object has, and the names of the flags that are never seen; how the 16 bytes in `Hash` are made, which is in [[chapter 6.1 => 6.1]], what the bytes of a symbol mean, and the prose in the tables. *Seen* is held to the objects of the running program.

@@ -11,6 +11,7 @@ LEB128 is the standard's name for a [[varint]]: a number with 7 bits in each byt
 
 A **unit** is a compile unit here, the part of the debug information that describes one object. It has nothing to do with the file of the front end that has the same name.
 
+{{check execs-dwarfsections}}
 | Section | What it holds | Version 4 has |
 | --- | --- | --- |
 | `.debug_abbrev` | the shapes of the entries | the same |
@@ -98,7 +99,15 @@ It is there once, at the start of `.debug_frame`.
 | `data_alignment_factor` | LEB128 | -4 | -4 |
 | `return_address_register` | LEB128 | any | any |
 
-The last is 30 on arm64, the link register, and 16 on amd64, which stands for the place on the stack. The operations that hold at the start of every function follow. Zeros, which are `DW_CFA_nop`, fill the record up to a multiple of 8, without the length.
+The last is the link register on arm64. On amd64 it is a number that stands for the place on the stack. The operations that hold at the start of every function follow, and then zeros, which are `DW_CFA_nop`, up to a length that is fixed:
+
+{{check execs-cie}}
+| Machine | `length` | `return_address_register` | The operations |
+| --- | --- | --- | --- |
+| arm64 | 32 | 30 | `0c 1f 00 08 1e 14 1f 00` |
+| amd64 | 16 | 16 | `0c 07 08 05 10 02` |
+
+On arm64 they say: the frame's base is register 31, the stack pointer, and 0; register 30 has its value; register 31 was the base and 0. On amd64: the base is register 7, the stack pointer, and 8; and register 16 is at the base less 8, which is 2 times -4.
 
 ### The record of a function's frame
 
@@ -109,6 +118,8 @@ The last is 30 on arm64, the link register, and 16 on amd64, which stands for th
 | `CIE_pointer` | 4 | 0 | 0 |
 | `initial_location` | 8 | any | any |
 | `address_range` | 8 | any | any |
+
+The operations follow, and zeros fill them up to a multiple of 8.
 
 ### The lists
 
@@ -137,6 +148,26 @@ In version 4 there is no header. A list is pairs of offsets of 8 bytes, a pair o
 
 Addresses of 8 bytes follow. Those of one unit stand together, and `DW_AT_addr_base` of the unit says where.
 
+## What follows a number
+
+A form says how many bytes the value of an attribute has, and an operation how many bytes its operands have. The table has every form and operation of the next section.
+
+{{check execs-operands}}
+| Form or operation | What follows |
+| --- | --- |
+| `DW_LLE_end_of_list`, `DW_RLE_end_of_list`, `DW_OP_reg0`, `DW_OP_deref`, `DW_OP_call_frame_cfa`, `DW_LNS_negate_stmt`, `DW_LNS_const_add_pc`, `DW_LNS_set_prologue_end`, `DW_LNE_end_sequence`, `DW_CFA_advance_loc` | nothing |
+| `DW_FORM_data1`, `DW_FORM_flag`, `DW_CFA_advance_loc1` | 1 byte |
+| `DW_LNS_fixed_advance_pc`, `DW_CFA_advance_loc2` | 2 bytes |
+| `DW_FORM_data4`, `DW_FORM_ref_addr`, `DW_FORM_sec_offset`, `DW_CFA_advance_loc4` | 4 bytes |
+| `DW_FORM_addr`, `DW_OP_addr`, `DW_LNE_set_address` | 8 bytes |
+| `DW_FORM_sdata`, `DW_FORM_udata`, `DW_FORM_addrx`, `DW_OP_regx`, `DW_OP_fbreg`, `DW_OP_piece`, `DW_LLE_base_addressx`, `DW_RLE_base_addressx`, `DW_LNS_advance_pc`, `DW_LNS_advance_line`, `DW_LNS_set_file`, `DW_CFA_undefined`, `DW_CFA_same_value`, `DW_CFA_def_cfa_offset_sf` | a LEB128 |
+| `DW_CFA_offset_extended`, `DW_CFA_offset_extended_sf`, `DW_CFA_def_cfa`, `DW_CFA_val_offset` | two LEB128 |
+| `DW_LLE_offset_pair`, `DW_RLE_offset_pair` | two LEB128; in `.debug_loclists` a third that is a length, and a place of so many bytes |
+| `DW_FORM_string` | the characters, and a zero byte |
+| `DW_FORM_block1` | 1 byte that is a length, and a place of so many bytes |
+
+The numbers of `DW_FORM_sdata`, `DW_OP_fbreg`, `DW_LNS_advance_line` and `DW_CFA_def_cfa_offset_sf` have a sign, and so has the second of `DW_CFA_offset_extended_sf`.
+
 ## The names and values
 
 {{table dwarf-constants}}
@@ -147,4 +178,4 @@ The attributes from 0x2900 on are not in the standard. Go has given them these n
 
 ## How the page is checked
 
-The table has every name of these groups that the code uses, with the value of the source. The abbreviations are read from the source, and the check compares them with the bytes of `.debug_abbrev`, all 49 in both versions. `docs/internals/gen/execsdebug.gl` then reads the debug information of the running program for the three machines with nothing but the tables on this page. Every unit, table, record, list and section has to end where its length says, and every number has to have a name. So a form of the wrong size, a missing attribute or a wrong number of operands is found at once. What an attribute means is prose, and so is whether its value is right for the program.
+The table has every name of these groups that the code uses, with the value of the source. The abbreviations are read from the source, and the check compares them with the bytes of `.debug_abbrev`, all 49 in both versions. `docs/internals/gen/execsdebug.gl` then reads the debug information of the running program for the three machines with the sizes, numbers and operands of the tables on this page. Every unit, table, record, list and section has to end where its length says, and every number has to have a name. So a form of the wrong size, a missing attribute or a wrong number of operands is found at once. It also works out the addresses of the lines: those of each function have to go from its first byte to its end, as `.debug_frame` has them, and no line may be below 1. What an attribute means is prose, and so is whether its value is right for the program.

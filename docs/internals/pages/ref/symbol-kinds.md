@@ -24,12 +24,25 @@ A section on macOS is named `__data` for `.data`: the name has two underscores i
 
 A program that can be loaded anywhere has pointers that the dynamic loader changes before it starts, and they cannot stand among data that is never written. This is why `__DATA_CONST` exists on macOS: it is written once and then protected. In a program for a fixed address, as on Linux, `.go.type` and `.go.func` stand with `.rodata`, and `SRODATARELRO` is not used.
 
+A [[segment]] is what the system maps into memory, with one set of rights for all of it. The sections of the running program are in these, in this order. Those of a debugger are left out:
+
+{{check symkind-segments}}
+| Section on Linux | Its segment's flags | Section on macOS | Its segment |
+| --- | --- | --- | --- |
+| `.note.go.buildid`, `.note.gnu.build-id`, `.text` | `PF_R`, `PF_X` | `__text`, `__symbol_stub1` | `__TEXT` |
+| `.rodata`, `.gopclntab`, `.go.type`, `.go.func` | `PF_R` | `__rodata`, `__gopclntab` | `__TEXT` |
+| none | none | `__rodata`, `__go_type`, `__go_func`, `__got` | `__DATA_CONST` |
+| `.go.buildinfo`, `.go.fipsinfo`, `.go.module`, `.noptrdata`, `.data`, `.bss`, `.noptrbss` | `PF_R`, `PF_W` | `__go_buildinfo`, `__go_fipsinfo`, `__go_module`, `__noptrdata`, `__data`, `__bss`, `__noptrbss` | `__DATA` |
+
+The collector looks for pointers in `.data` and `.bss` of these, and in none of the others.
+
 The marks of the certified cryptography come from Go, and Gloss's own library does not use it. The only symbols of these kinds are three functions that the runtime keeps for it.
 
 ### Which kind it becomes
 
 The table above says which kind of the linker's an object's kind is translated to. Then these are changed, by the first line that fits:
 
+{{check symkind-become}}
 | Kind | Name | Becomes |
 | --- | --- | --- |
 | `SNOPTRBSS` | `type:.gcmask.*` | `SGCMASK` |
@@ -37,14 +50,14 @@ The table above says which kind of the linker's an object's kind is translated t
 | `SRODATA` | `runtime.gcbits.*` | `SGCBITS` |
 | `SRODATA` | `*·f` | `SGOFUNC` |
 | `SRODATA` | `type:*` | `STYPE` |
-| `SRODATA` | a symbol with the flag `Itab` | `STYPE` |
-| `SRODATA`, with a relocation | any other, if the program can be loaded anywhere | `SRODATARELRO` |
+| `SRODATA` | any, if the symbol has the flag `Itab` | `STYPE` |
+| `SRODATA` | any, if it has a relocation and the program can be loaded anywhere | `SRODATARELRO` |
 
 The linker makes the contents of four variables of the runtime itself, and gives them a kind that fits: `runtime.firstmoduledata` becomes `SMODULEDATA`, `runtime.runtime_inittasks` and `runtime.lastmoduledatap` become `SNOPTRDATA`, and `runtime.buildVersion` becomes `SDATA`. So does `runtime.disableMemoryProfiling`, a `SNOPTRDATA`, if nothing in the program asks for a profile.
 
 ### If two objects define one name
 
-This is for symbols that are known by their names. A symbol that is known by its contents is there once for each hash. Of two with the same short hash the larger is taken, since zeros at the end do not change it.
+This is for symbols that are known by their names, and of one calling convention: a function for assembly and one for Gloss may have the same name. A symbol of `SymbolDefs` has its name looked up here too, and all of these are read before the first of `NonPkgDefs`. A symbol that is known by its contents is there once for each hash. Of two with the same short hash the larger is taken, since zeros at the end do not change it.
 
 1. If one has the flag `Dupok` and the other has not, the other is taken. If both have it, the larger is taken, or the first of two that are as large.
 2. If one has contents and the other is zero, the one with contents is taken. A variable that is declared in one package and defined in another, with `@linkname` or in assembly, is joined so. A function is taken before a variable of its name.

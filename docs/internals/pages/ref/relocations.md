@@ -61,6 +61,25 @@ The highest bit of the type, 0x8000, makes a [[weak relocation]]: it does not ke
 | `R_CALL` | on amd64, the call that fills in a global map | the address of `runtime.mapinitnoop`, which returns |
 | `R_CALLARM64` | on arm64, the same | the address of `runtime.mapinitnoop` |
 
+## Symbols of shared libraries
+
+The address of a function in a shared library is known only when the program starts. Of the three machines only macOS has such functions in every program. The linker makes an entry of 8 bytes for each in the section `__got`, which the dynamic loader fills in, and for each that is called a **stub** of 12 bytes in `__symbol_stub1`, which jumps to where the entry says:
+
+{{check reloc-stub}}
+| Word | Instruction | Its relocation |
+| --- | --- | --- |
+| `90000010` | `adrp x16, entry` | `R_ARM64_GOT` |
+| `f9400211` | `ldr x17, [x16, entry]` | `R_ARM64_GOT` |
+| `d61f0220` | `br x17` | none |
+
+Then it changes the relocation that led there. `A` has to be 0 in the first two:
+
+- `R_CALLARM64` gets the address of the stub in place of `S`.
+- `R_ADDRARM64` in code becomes `R_ARM64_PCREL_LDST64` with the address of the entry in place of `S`, since the address has to be read. So the second instruction, an `add`, becomes `ldr`: its highest byte 0x91 becomes 0xf9, bit 22 is set, and the bits below stay.
+- `R_ADDR` in data stays. The place goes into [the list of pointers to fill in](mach-o.md#pointers-for-the-dynamic-loader).
+
+If two packages give one name to functions with different names in the library, the first package that the linker reads decides for both, and no error is said.
+
 ## Types that change nothing
 
 These have the size 0 and are read before the addresses are known, by the search for [[what is reachable => 6.5]] and some others.
@@ -69,7 +88,7 @@ These have the size 0 and are read before the addresses are known, by the search
 
 ## Types that no object of the tree has
 
-The linker knows these on the three machines. It makes some itself, and others come from an object in C or from an assembler with other flags. Their formulas are read from the linker's code. No executable of the running program was compared with them.
+The linker knows these on the three machines. It makes some itself, and others come from an object in C or from an assembler with other flags. Their formulas are read from the linker's code. Of these, the executables of the running program have only `R_ARM64_GOT`.
 
 {{table reloc-rare}}
 
@@ -83,6 +102,6 @@ Each has a number, so that the numbers of the types above are what they are. Not
 
 ## How the page is checked
 
-The notation is read by a program, `docs/internals/gen/relocread.gl`. It does the linker's work backwards, on the executables of the running program for the three machines. It begins with each function and variable whose address the symbol table gives. For each relocation it takes V out of the place, by *Bits*, and works out S by *V*. At S have to be the bytes that the symbol has in its object, except those of its own relocations, and so on from there. Every symbol has to be at one address, however many lead to it. A program for one machine has some 50,000 relocations that are followed so.
+The notation is read by a program, `docs/internals/gen/relocread.gl`. It does the linker's work backwards, on the executables of the running program for the three machines. It begins with each function and variable whose address the symbol table gives. For each relocation it takes V out of the place, by *Bits*, and works out S by *V*. At S have to be the bytes that the symbol has in its object, except those of its own relocations, and so on from there. Every symbol has to be at one address, however many lead to it. For each machine 49,000 to 62,000 relocations are followed so. A call into a shared library is followed through its stub and the entry to the name that the file gives them. The descriptions of types, which the linker makes, have to begin with the name of the type.
 
-A wrong term, a wrong bit or a wrong size in the first table makes this fail, and so does a row that no relocation was found for. What it does not prove is *Limits*, which are read from the linker's code, and the tables after the first.
+A wrong term, a wrong bit or a wrong size in the first table makes this fail, and so does a row that no relocation was found for. The same goes for `R_ARM64_GOT`, by the stubs. *Limits* is compared with the tests in the linker's code, and so are the bits of `R_ARM64_LDST8` and its four relatives. The other rows of the later tables, and the changes to `R_ADDRARM64` and `R_ADDR` above, are read from the code only.
