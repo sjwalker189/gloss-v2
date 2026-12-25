@@ -1,0 +1,409 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Reference page R.10: what compiled code asks of the runtime. The
+// numbers, names and signatures are the compiler's; what each is called
+// for is written by hand, in data/runtime-calls.txt and
+// data/runtime-names.txt. Each signature is compared with the runtime's
+// declaration, and each number with the objects that the compiler makes.
+
+import std.fmt;
+import std.fs;
+import std.regex;
+import std.text;
+
+fn init() {
+	areas.push(Area(
+		name: "runtimecalls",
+		tables: {"runtime-calls": s => runtimecallsTable(s.root), "runtime-names": s => runtimecallsNames(s.root)},
+		whole: [
+			Whole(name: "the runtime has what the compiler declares", run: s => runtimecallsDeclared(s.root)),
+			Whole(name: "what calls which function of the runtime", run: runtimecallsMade),
+			Whole(name: "the numbers of runtime functions in the programs' objects", slow: true, run: runtimecallsObjects),
+		],
+	));
+}
+
+const runtimecallsList = "compiler/lib/internal/goobj/builtinlist.gl";
+const runtimecallsTypes = "compiler/lib/backend/typecheck/builtin.gl";
+
+// The headings of the table: each begins at a name of the list.
+const runtimecallsGroups = [
+	("newobject", "Allocating, and checks that fail"), ("printbool", "Printing"), ("concatstring2", "Strings"), ("slicecopy", "Copies and characters"), ("convT", "Interfaces"), ("panicrangestate", "Loops over functions, random numbers"), ("makemap64", "Maps"),
+	("makechan64", "Channels"), ("writeBarrier", "Pointers and the garbage collector"), ("selectnbsend", "Select"), ("makeslice", "Lists"), ("memmove", "Memory and equality"), ("memhash", "Hashes"), ("int64div", "Arithmetic"), ("racefuncenter", "Detectors of mistakes"),
+	("x86HasAVX", "What the processor can do"), ("asanregisterglobals", "Two more"), ("deferproc", "Without a declaration"), ("type:int8", "Type descriptors"),
+];
+
+// runtimecallsNumbered is the list by which the object format numbers
+// them, with the calling convention: 1 for registers, 0 for the stack
+// and for data.
+fn runtimecallsNumbered(root: string) Result<List<(string, string)>, string> {
+	val src = sourceOf(root, runtimecallsList)?;
+	val out = regex.must(`(?m)^\t\("(?:runtime\.)?([^"]+)", (\d)\),$`).findAll(src).map(m => (m.groupAt(1).unwrap(""), m.groupAt(2).unwrap(""))).collect();
+	val said = regex.must(`\}, (\d+)>\(\[`).find(src).andThen(m => m.groupAt(1)).unwrap("");
+	return if fmt.sprint(len(out)) == said { Ok(out) } else { Err(`${runtimecallsList} has ${said} names, and ${len(out)} were read`) };
+}
+
+// A RuntimecallsType is one of the compiler's declarations: a function's
+// parameters and results, or a variable's type.
+struct RuntimecallsType {
+	function: bool,
+	params: List<string>,
+	results: List<string>,
+	text: string,
+}
+
+const runtimecallsBasic = {
+	"tbool": "bool", "tint": "int", "tuint": "uint", "tuintptr": "uintptr", "tint32": "i32", "tint64": "i64", "tuint8": "u8", "tuint16": "u16", "tuint32": "u32", "tuint64": "u64", "tfloat32": "f32", "tfloat64": "f64", "tcomplex64": "complex64", "tcomplex128": "complex128",
+	"tstring": "string", "tunsafeptr": "rawptr", "tany": "T", "tinter": "any",
+};
+
+// runtimecallsSignatures works out the compiler's declarations: a list of
+// types, each made of those before it, and a type for each name.
+fn runtimecallsSignatures(root: string) Result<Map<string, RuntimecallsType>, string> {
+	val src = (sourceOf(root, runtimecallsTypes)?).cut("var coverageDecls").map(c => c.0).unwrap("");
+	val of = regex.must(`typs\[(\d+)\]`);
+	var types: Map<string, RuntimecallsType> = {};
+	val plain = (s: string) => RuntimecallsType(function: false, params: [], results: [], text: s);
+	for m in regex.must(`(?m)^\ttyps\[(\d+)\] = (.*);$`).findAll(src) {
+		val number, e = m.groupAt(1).unwrap(""), m.groupAt(2).unwrap("");
+		val parts = (s: string) => of.findAll(s).map(m => types.get(m.groupAt(1).unwrap("")).map(t => t.text).unwrap("?")).collect();
+		val made = parts(e);
+		if val Some(s) = e.cutPrefix("newSig(") {
+			// (params(a, b), params(c)), either of which may be nil.
+			val first, second = if val Some(r) = s.cutPrefix("nil, ") { ("", r) } else { s.cut("), ").unwrap((s, "")) };
+			val ps, rs = parts(first), parts(second);
+			val result = match len(rs) {
+				0 => "",
+				1 => " " + rs[0],
+				_ => " (" + text.join(rs, ", ") + ")",
+			};
+			types[number] = RuntimecallsType(function: true, params: ps, results: rs, text: "fn(" + text.join(ps, ", ") + ")" + result);
+			continue;
+		}
+		types[number] = plain(if val Some(b) = regex.must(`^types\.types\[types\.(\w+)\]$`).find(e) {
+			runtimecallsBasic.get(b.groupAt(1).unwrap("")).okOr(`${runtimecallsTypes}: the type ${e}`)?
+		} else if e == "types.byteType" {
+			"byte"
+		} else if e == "types.runeType" {
+			"rune"
+		} else if e.startsWith("types.newPtr(") {
+			"*" + made[0]
+		} else if e.startsWith("types.newSlice(") {
+			`List<${made[0]}>`
+		} else if e.startsWith("types.newArray(") {
+			`Array<${made[0]}, ${e.cutLast(", ").unwrap(("", "?)")).1.trimSuffix(")")}>`
+		} else if e.startsWith("types.newMap(") {
+			`Map<${made[0]}, ${made[1]}>`
+		} else if e.startsWith("types.newChan(") {
+			`channel of ${made[0]}`
+		} else if e.startsWith("types.newStruct(") {
+			// The write barrier's: only its first field is read.
+			"a struct that begins with a bool"
+		} else {
+			return Err(`${runtimecallsTypes}: the type ${e}`);
+		});
+	}
+	var out: Map<string, RuntimecallsType> = {};
+	for m in regex.must(`(?m)^\t\("(\w+)", (func|var)Tag, (\d+)\),$`).findAll(src) {
+		val t = types.get(m.groupAt(3).unwrap("")).okOr(`${m.groupAt(1).unwrap("")} has no type`)?;
+		if t.function != (m.groupAt(2) == Some("func")) || t.text.contains("?") {
+			return Err(`${m.groupAt(1).unwrap("")} is ${t.text}`);
+		}
+		out[m.groupAt(1).unwrap("")] = t;
+	}
+	val said = regex.must(`(?s)var runtimeDecls = .*?\}, (\d+)>\(\[`).find(src).andThen(m => m.groupAt(1)).unwrap("");
+	return if fmt.sprint(len(out)) == said { Ok(out) } else { Err(`${runtimecallsTypes} declares ${said}, and ${len(out)} were read`) };
+}
+
+// A RuntimecallsPlace is where the runtime has a name.
+struct RuntimecallsPlace {
+	file: string,
+	declared: string, // the parameters and results, for a function in Gloss
+}
+
+// runtimecallsRuntime finds what the runtime declares: functions,
+// variables, those that take another name for the linker, and those that
+// are in assembly alone. The first file counts, those of the runtime
+// itself before those of the packages below it.
+fn runtimecallsRuntime(root: string) Map<string, RuntimecallsPlace> {
+	val base = fs.join(root, "runtime", "lib");
+	var files: List<string> = [];
+	for e in fs.walk(base).collect().unwrap([]) {
+		if (e.name.endsWith(".gl") || e.name.endsWith(".s")) && !e.name.endsWith("_test.gl") {
+			files.push(e.path[len(base) + 1:]);
+		}
+	}
+	val function = regex.must(`^(?:pub )?fn (\w+)(\(.*)$`);
+	val variable = regex.must(`^(?:\t(\w+): |(?:pub )?var (\w+)(?:: | = ))`);
+	val linked = regex.must(`^@linkname\("runtime\.(\w+)"\)`);
+	val assembly = regex.must(`^TEXT (?:runtime)?·(\w+)[<(]`);
+	var out: Map<string, RuntimecallsPlace> = {};
+	val order = (f: string) => (if f.endsWith(".s") { "2" } else if f.contains("/") { "1" } else { "0" }) + f;
+	for f in files.sortedBy((a, b) => text.compare(order(a), order(b))) {
+		val own = !f.contains("/");
+		var named = "";
+		val put = (name: string, declared: string) => {
+			if out.get(name).isNone() {
+				out[name] = RuntimecallsPlace(file: f, declared: declared);
+			}
+		};
+		for l in fs.readText(fs.join(base, f)).unwrap("").lines() {
+			if f.endsWith(".s") {
+				if val Some(m) = assembly.find(l) {
+					put(m.groupAt(1).unwrap(""), "");
+				}
+			} else if val Some(m) = linked.find(l) {
+				named = m.groupAt(1).unwrap("");
+			} else if val Some(m) = function.find(l) {
+				if own {
+					put(m.groupAt(1).unwrap(""), m.groupAt(2).unwrap(""));
+				}
+				if named != "" {
+					put(named, m.groupAt(2).unwrap(""));
+				}
+				named = "";
+			} else if own {
+				if val Some(m) = variable.find(l) {
+					put(m.groupAt(1) ?? m.groupAt(2).unwrap(""), "");
+				}
+			}
+		}
+	}
+	return out;
+}
+
+fn runtimecallsTable(root: string) Result<Rows, string> {
+	val declared = runtimecallsSignatures(root)?;
+	val places = runtimecallsRuntime(root);
+	val list = runtimecallsNumbered(root)?;
+	var rows: List<Row> = [];
+	var group = 0;
+	for i, n in list {
+		if group < len(runtimecallsGroups) && runtimecallsGroups[group].0 == n.0 {
+			group++;
+		}
+		val sig = declared.get(n.0);
+		if i < len(declared) && sig.isNone() {
+			return Err(`${n.0} has the number ${i}, and no declaration`);
+		}
+		rows.push(Row(key: n.0, group: runtimecallsGroups[max(group - 1, 0)].1, cells: [fmt.sprint(i), n.0, sig.map(t => t.text).unwrap(""), if n.1 == "1" { "registers" } else { "" }, places.get(n.0).map(p => p.file).unwrap(if n.0.startsWith("type:") { "made by the compiler" } else { "" })]));
+	}
+	if group != len(runtimecallsGroups) {
+		return Err(`the heading ${runtimecallsGroups[group].1} has no place in the list`);
+	}
+	return Ok(Rows(what: "runtime symbols", columns: [column("No.", Number), column("Name", Code), column("Called for", Written), column("Declared as", Code), column("Convention"), column("In the runtime"), column("Chapter", Written)], rows: rows));
+}
+
+// runtimecallsNames is what the back end asks for by a name that has no
+// number.
+fn runtimecallsNames(root: string) Result<Rows, string> {
+	val list = (runtimecallsNumbered(root)?).map(n => n.0).collect();
+	val places = runtimecallsRuntime(root);
+	val ask = regex.must(`lookupRuntime(Func|Var)?\("(\w+)"`);
+	var found: Map<string, string> = {};
+	for e in fs.walk(fs.join(root, "compiler", "lib", "backend")).collect().unwrap([]) {
+		if !e.name.endsWith(".gl") || e.name.endsWith("_test.gl") {
+			continue;
+		}
+		for m in ask.findAll(fs.readText(e.path).unwrap("")) {
+			val name = m.groupAt(2).unwrap("");
+			if !list.contains(name) {
+				found[name] = if m.groupAt(1) == Some("Var") { "" } else { "registers" };
+			}
+		}
+	}
+	val rows = found.keys().collect().sortedBy(text.compare).map(n => Row(key: n, cells: [n, found[n], places.get(n).map(p => p.file).unwrap("")])).collect();
+	return Ok(Rows(what: "runtime symbols without a number", columns: [column("Name", Code), column("Called for", Written), column("Convention"), column("In the runtime"), column("Chapter", Written)], rows: rows));
+}
+
+// The comparison of a signature with the runtime's. The two do not have
+// the same types: the compiler says *byte for the runtime's *_type. What
+// has to be the same is where each value is: so many registers, for a
+// whole number or a pointer, or for a float, and how many bytes of each.
+
+const runtimecallsWords = {
+	"bool": ["1"], "byte": ["1"], "u8": ["1"], "u16": ["2"], "u32": ["4"], "i32": ["4"], "rune": ["4"], "int": ["8"], "uint": ["8"], "uintptr": ["8"], "i64": ["8"], "u64": ["8"], "rawptr": ["8"], "unsafe.Pointer": ["8"], "f32": ["f4"], "f64": ["f8"], "complex64": ["f4", "f4"],
+	"complex128": ["f8", "f8"], "string": ["8", "8"], "any": ["8", "8"], "eface": ["8", "8"], "iface": ["8", "8"], "slice": ["8", "8", "8"],
+};
+
+// runtimecallsRegisters is the registers of a list of types; None for one
+// that it does not know.
+fn runtimecallsRegisters(types: List<string>) ?List<string> {
+	var out: List<string> = [];
+	for t0 in types {
+		val t = t0.trimPrefix("?");
+		if val Some(w) = runtimecallsWords.get(t) {
+			out.push(...w);
+		} else if t.startsWith("*") || t.startsWith("Map<") || t.startsWith("channel of ") || t.startsWith("fn(") {
+			out.push("8");
+		} else if t.startsWith("List<") {
+			out.push("8", "8", "8");
+		} else if t.startsWith("Array<") {
+			out.push("on the stack: " + t);
+		} else {
+			return None;
+		}
+	}
+	return Some(out);
+}
+
+// runtimecallsSplit cuts "(a: T, b: U) (V, w: W) {" into the types of the
+// parameters and of the results.
+fn runtimecallsSplit(declared: string) (List<string>, List<string>) {
+	// One list in parentheses, and what follows it.
+	val list = (s: string) => {
+		var out: List<string> = [];
+		var depth = 0;
+		var from = 1;
+		for i in len(s) {
+			val c = s[i:i + 1];
+			if c == "(" || c == "<" {
+				depth++;
+				continue;
+			}
+			if (c == ")" || c == ",") && depth == 1 {
+				if s[from:i].trim() != "" {
+					out.push(s[from:i].trim());
+				}
+				from = i + 1;
+			}
+			if c == ")" || c == ">" {
+				depth--;
+			}
+			if depth == 0 {
+				return (out, s[i + 1:].trim());
+			}
+		}
+		return (out, "");
+	};
+	val typeOf = (p: string) => p.cut(": ").map(c => c.1).unwrap(p);
+	val params, rest = list(declared);
+	val result = rest.cut("{").map(c => c.0).unwrap(rest).trim().trimSuffix(";");
+	val results = if result.startsWith("(") { list(result).0 } else if result == "" { [] } else { [result] };
+	return params.map(typeOf).collect(), results.map(typeOf).collect();
+}
+
+// The declarations of what the runtime does not have: it is for machines
+// or for tools that Gloss does not have, but for throwinit.
+const runtimecallsAbsent = [
+	"throwinit", "int64div", "uint64div", "int64mod", "uint64mod", "float64toint64", "float64touint64", "float64touint32", "int64tofloat64", "int64tofloat32", "uint64tofloat64", "uint64tofloat32", "uint32tofloat64", "racefuncenter", "racefuncexit", "raceread", "racewrite",
+	"racereadrange", "racewriterange", "libfuzzerTraceCmp1", "libfuzzerTraceCmp2", "libfuzzerTraceCmp4", "libfuzzerTraceCmp8", "libfuzzerTraceConstCmp1", "libfuzzerTraceConstCmp2", "libfuzzerTraceConstCmp4", "libfuzzerTraceConstCmp8", "libfuzzerHookStrCmp",
+	"libfuzzerHookEqualFold",
+];
+
+fn runtimecallsDeclared(root: string) Result<List<string>, string> {
+	val declared = runtimecallsSignatures(root)?;
+	val places = runtimecallsRuntime(root);
+	var wrong: List<string> = [];
+	var absent: List<string> = [];
+	for name in declared.keys().collect().sortedBy(text.compare) {
+		val t = declared[name];
+		if places.get(name).isNone() {
+			absent.push(name);
+			continue;
+		}
+		val p = places[name];
+		if !t.function {
+			continue;
+		}
+		val params, results = runtimecallsSplit(p.declared);
+		// (T alone is any type: which one, the call says.)
+		val same = (a: List<string>, b: List<string>) => a.any(x => x == "T") || match (runtimecallsRegisters(a), runtimecallsRegisters(b)) {
+			(Some(x), Some(y)) => text.join(x, " ") == text.join(y, " "),
+			_ => false,
+		};
+		if !same(t.params, params) || !same(t.results, results) {
+			wrong.push(`the compiler declares ${name} as ${t.text}, and ${p.file} as ${p.declared}`);
+		}
+	}
+	wrong.push(...differ("the functions that the runtime does not have", runtimecallsAbsent.concat([]), absent));
+	return Ok(wrong);
+}
+
+// runtimecallsObjects compares the numbers in the objects of two programs
+// with the names that the compiler prints for the same relocations, and
+// sees that nothing in the tree's objects refers to what is called for
+// nothing.
+fn runtimecallsObjects(s: *Site) Result<List<string>, string> {
+	val list = (runtimecallsNumbered(s.root)?).map(n => n.0).collect();
+	var wrong: List<string> = [];
+	val name = regex.must(`rel .* t=\S+ runtime\.(\w+)(?:<\d>)?\+`);
+	for program in ["running/main.gl", "running/unitform.gl"] {
+		for machine in machinesKnown {
+			val printed = name.findAll(s.lab.compile(program, machine, ["-S"], [])?).map(m => m.groupAt(1).unwrap("")).filter(n => list.contains(n)).collect().sortedBy(text.compare);
+			val numbers = (runtimecallsUsed(s.lab.archive(program, machine, [])?)?).map(i => list[i]).filter(n => !n.startsWith("type:")).collect().sortedBy(text.compare);
+			if len(printed) == 0 || !matches(printed, numbers) {
+				wrong.push(`the object of ${program} for ${machine} refers to ${text.join(numbers, " ")}, and the listing to ${text.join(printed, " ")}`);
+			}
+		}
+	}
+	val rows = fullTable("runtime-calls", runtimecallsTable(s.root)?).mapErr(es => text.join(es, "\n"))?;
+	val none = rows.rows.rows.filter(r => r.cells[2].startsWith("nothing")).map(r => r.key).collect();
+	val out = s.lab.command(s.root, s.lab.host, "gloss", "list", "-deps", "-export", "-f", "{{if .Export}}{{.Export}}{{end}}", "gloss/...", "cmd/...").run().mapErr(e => "the packages of the tree: " + failure(e))?;
+	var used: Map<string, bool> = {};
+	for file in out.stdout.lines().filter(l => l != "") {
+		for i in runtimecallsUsed(file)? {
+			used[list[i]] = true;
+		}
+	}
+	for n in none {
+		if used[n] {
+			wrong.push(`an object of the tree refers to ${n}, which is called for nothing`);
+		}
+	}
+	return Ok(wrong);
+}
+
+const runtimecallsProgram = "running/runtimecalls.gl";
+
+// runtimecallsMade holds the column "Called for" to the compiler as far
+// as a program can: each function of the program has the name of one of
+// the runtime's, and its code has to call that one, on both kinds of
+// processor.
+fn runtimecallsMade(s: *Site) Result<List<string>, string> {
+	val src = fs.readText(runtimecallsProgram).mapErr(e => e.error())?;
+	val names = regex.must(`(?m)^fn (\w+)\(`).findAll(src).map(m => m.groupAt(1).unwrap("")).filter(n => n != "main").collect();
+	// (A deferred block is a function of its own, gorecover.func1.)
+	val head = regex.must(`^main\.(\w+)(?:\.func\d+)? S`);
+	val call = regex.must(`^\trel .* t=\S+ runtime\.(\w+)`);
+	var wrong: List<string> = [];
+	for machine in ["linux/arm64", "linux/amd64"] {
+		var calls: Map<string, bool> = {};
+		var at = "";
+		val listing = s.lab.compile(runtimecallsProgram, machine, ["-S"], [])?;
+		for l in listing.lines() {
+			if val Some(m) = head.find(l) {
+				at = m.groupAt(1).unwrap("");
+			} else if val Some(m) = call.find(l) {
+				calls[at + " " + m.groupAt(1).unwrap("")] = true;
+			}
+		}
+		for n in names {
+			if !calls[n + " " + n] {
+				wrong.push(`${runtimecallsProgram}: for ${machine}, the function ${n} does not call the runtime's`);
+			}
+		}
+	}
+	if len(names) < 80 {
+		wrong.push(`${runtimecallsProgram} has only ${len(names)} functions`);
+	}
+	return Ok(wrong);
+}
+
+// runtimecallsUsed is the numbers that the relocations of an archive's
+// object have, one for each relocation.
+fn runtimecallsUsed(file: string) Result<List<int>, string> {
+	val o = readObject(readRaw(file)?, [])?;
+	var out: List<int> = [];
+	for i in o.entries(14) {
+		val at = o.block(14) + 23 * i + 15;
+		if o.raw.int(at, 4) == 2147483644 {
+			out.push(o.raw.int(at + 4, 4));
+		}
+	}
+	return Ok(out);
+}
