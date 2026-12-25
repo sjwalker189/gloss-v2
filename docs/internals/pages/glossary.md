@@ -350,3 +350,4 @@ A term is explained in full where it first appears. This page has a short defini
 | fuzzing | | T.2 | Testing with random or mutated input, looking for crashes and for broken rules. |
 | golden file | | T.1 | An expected output that is kept in the tree and compared with. |
 | miscompilation | miscompiled | T.6 | A program that is right and is compiled into one that is not. |
+| wait reason | | 8.11 | A number in the record of a [[task]] that says why it stopped. A traceback shows it as a text. |
