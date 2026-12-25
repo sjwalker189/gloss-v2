@@ -17,19 +17,58 @@ An instruction has five places for operands: `from`, `reg`, `from3`, `to` and `t
 | 1 | `from` | all others |
 | 2 | `from`, `reg` | `CMP`, `CMPW`, `CMN`, `CMNW`, `TST`, `TSTW`, `FCMPS`, `FCMPD`, `FCMPES`, `FCMPED` |
 | 2 | `from`, `to` | all others |
-| 3 | `from`, `to`, `to2` | atomic instructions with a second result: `STXR`, `SWPD`, `LDADDD`, `CASPD` and the like |
-| 3 | `from`, `from3`, `to` | `VTBL`, `VTBX` |
+| 3 | `from`, `to`, `to2` | atomic instructions: names that begin with `LDADD`, `LDCLR`, `LDEOR`, `LDOR`, `SWP`, `CAS`, `STXR`, `STXP`, `STLXR` or `STLXP` |
+| 3 | `from`, `from3`, `to` | `VTBL`, `VTBX`, `VMOVQ` |
 | 3 | `from`, `reg`, `to` | all others |
 | 4 | `from`, `reg`, `from3`, `to` | all |
 
 So in `ADD R1, R2, R3` the first register is `from`, the second `reg`, and the result goes to `to`, which is `R3`. In ARM's syntax the result stands first, and the order of the others is turned around too: `add x3, x2, x1`.
 
+Some names stand for others. The instruction in the second column gives the same bytes:
+
+{{check arm64-same}}
+
+| Written | The same |
+| --- | --- |
+| `CALL ·a(SB)` | `BL ·a(SB)` |
+| `CALL (R1)` | `BL (R1)` |
+| `JMP ·a(SB)` | `B ·a(SB)` |
+| `CSEL CS, R1, R2, R3` | `CSEL HS, R1, R2, R3` |
+| `CSEL CC, R1, R2, R3` | `CSEL LO, R1, R2, R3` |
+| `BCS 2(PC)` | `BHS 2(PC)` |
+| `BCC 2(PC)` | `BLO 2(PC)` |
+| `MOVD LR, R1` | `MOVD R30, R1` |
+
+Register 28 is written `g` and register 18 `R18_PLATFORM`; the names `R28` and `R18` are refused, so that nobody uses the two by accident. There is no `R31`: the number stands for `ZR` or `RSP`, whichever the instruction takes.
+
 Before the search, a few instructions are rewritten:
 
 - `$0` becomes `ZR` in `MOVD`, `MOVW`, `MOVWU`, `MOVH`, `MOVHU`, `MOVB`, `MOVBU`, `ADC` and `SBC` in all their forms, and `MSR`; and `$(0.0)` in `FMOVS` and `FMOVD`.
-- Another floating-point constant that does not [fit 8 bits](arm64-cases.md#helpers), and also `$(2.0)`, whose 8 bits are all 0, and any constant of `VMOVS`, `VMOVD` and `VMOVQ`, is put into a [[symbol]] of its own, and the operand becomes that symbol.
+- Another floating-point constant that does not [fit 8 bits](arm64-cases.md#helpers), and also `$(2.0)`, whose 8 bits are all 0, and any constant of `VMOVS`, `VMOVD` and `VMOVQ`, is put into a [[symbol]], and the operand becomes that symbol. For `FMOVS` the number is rounded to 32 bits, and one that becomes 0 by this is `ZR` too.
 - A register shifted by `<<`, beside an `RSP` in `reg` or `to`, becomes an extended register: its class is `EXTREG` and not `SHIFT`.
 - `RET` always gets the form `(R30)`, or that of the register it names. `B`, `BL` and `RET` with a symbol get the class of a place in the code. A `RET` in a function with a [[frame]] becomes several instructions ([[5.8 => 5.8]]), of which the return is the last.
+- With `-dynlink`, what other files may define is reached through a table of addresses. `MOVD $·a(SB)` with an offset becomes two instructions, and so does a load or store of a symbol. Symbols with `<>` and variables of the thread are left as they are.
+
+{{check arm64-same}}
+
+| With the flag | Becomes |
+| --- | --- |
+| `-dynlink MOVD $·a+8(SB), R4` | `-dynlink MOVD $·a(SB), R4; ADD $8, R4` |
+| `-dynlink MOVD ·a+8(SB), R4` | `-dynlink MOVD $·a(SB), R27; MOVD 8(R27), R4` |
+| `-dynlink FMOVD F1, ·a(SB)` | `-dynlink MOVD $·a(SB), R27; FMOVD F1, (R27)` |
+
+The symbol of a constant is named by its kind and its bits in hexadecimal, so equal constants of a program share one. `VMOVQ` has two constants of 64 bits, the lower one first.
+
+{{check arm64-symbols}}
+
+| Instruction | Symbol |
+| --- | --- |
+| `FMOVD $(0.1), F1` | `$f64.3fb999999999999a` |
+| `FMOVD $(-0.0), F1` | `$f64.8000000000000000` |
+| `FMOVS $(0.1), F1` | `$f32.3dcccccd` |
+| `VMOVS $1, V3` | `$i32.00000001` |
+| `VMOVD $1, V3` | `$i64.0000000000000001` |
+| `VMOVQ $1, $2, V3` | `$i128.00000000000000020000000000000001` |
 
 ## The class of a constant
 
@@ -85,7 +124,7 @@ The operands have a column for each place. An empty cell is `NONE`. *Size* is th
 | `REGFROM` | the base register is the one of the operand, or `RSP` |
 | `LFROM`, `LTO` | the offset of `from`, or of `to`, is put after the code as a constant |
 | `NOTUSETMP` | the sequence has several instructions and does not use `R27`, so the program may be stopped between them |
-| `BRANCH14BITS`, `BRANCH19BITS` | the distance has 14 or 19 bits, and a branch that is too long is made into two |
+| `BRANCH14BITS`, `BRANCH19BITS` | the distance has 14 or 19 bits, and a branch that is too long [is replaced by three](arm64-cases.md#branches) |
 
 The example has the opcode for which the row is written, and the other [opcodes with the same rows](arm64-opcodes.md) are used in the same way. An example has the smallest function around it: no frame, and nothing before it. `·a` is a symbol, `·tls` a variable of the thread, and `L20` a label 20 bytes after the instruction. An example that starts with `-shared` or `-dynlink` is assembled with that flag. Where a constant stands after the code, it comes behind the word 0, which the assembler puts at the end of a function that runs into it. The last column is what LLVM's disassembler reads in the words; `.+12` is a place 12 bytes further on.
 
@@ -130,6 +169,13 @@ These are examples of the limits that the formulas state with `must`. Both the a
 | `VSHL $32, V1.S4, V2.S4` | one to the left ends before it |
 | `VEXT $8, V1.B8, V2.B8, V3.B8` | there are 8 bytes |
 | `VLD1.P 8(R1), [V1.B16]` | the base moves by what is loaded, 16 |
+| `VLD1.P (R1), V1.B[1]` | for one element the offset is written, `1(R1)` |
+| `VLD2 (R1), [V1.B16, V2.H8]` | a list has one arrangement |
+| `VLD2 (R1), [V1.B16, V3.B16]` | and its registers follow one another |
+| `MOVD ·tls+8(SB), R4` | a variable of the thread is named without an offset |
+| `MOVD $·tls(SB), R4` | its address is another one in every thread |
+| `MOVD R28, R1` | the register is written `g` |
+| `MOVD R18, R1` | and this one `R18_PLATFORM` |
 | `MRS ELR_EL1, F1` | no row takes the register |
 | `MSR $16, DAIFSet` | four bits |
 | `TLBI VMALLE1IS, R1` | the operation has no register |
@@ -147,6 +193,7 @@ These instructions are wrong, and the assembler of the tree accepts them. A rebu
 | `SWPD R1, x-0(SP), R2` | `f8218002` | `SWPD` | With a named place at the bottom of the frame the base register is lost, and the word has `R0`. So it is for all opcodes with the rows of `SWPD` |
 | `CASPD (R2, R3), x-0(SP), (R4, R5)` | `48227c04` | `CASPD CASPW` | The same |
 | `ADR 5(PC), R4` | `10000004` | `ADR` | A distance in instructions counts as 0, also in `ADRP`. A label is right |
+| `MOVD.P 0x100000008(R1), R2` | `f8408422` | `MOVD MOVW MOVWU MOVH MOVHU MOVB MOVBU` | With `.P` or `.W` an offset loses all bits above 32, and what is left is taken. So it is for stores, and for `FMOVS`, `FMOVD` and `FMOVQ` |
 | `CCMN EQ, R1, $33, $1` | `ba410821` | `CCMN CCMNW CCMP CCMPW` | A constant above 31 loses its upper bits |
 | `CCMN EQ, R1, R2, $77` | `ba42006d` | `CCMN CCMNW CCMP CCMPW` | A value above 15 for the flags spoils other fields |
 | `BFI $60, R1, $30, R2` | `b3447422` | `BFI BFIW SBFIZ SBFIZW UBFIZ UBFIZW` | The field goes beyond the register, and becomes another operation |
@@ -169,3 +216,5 @@ These instructions are wrong, and the assembler of the tree accepts them. A rebu
 | `CLREX $33` | `d503315f` | `CLREX` | The same |
 | `STXP (R2, RSP), (R1), R6` | `c8267c22` | `STXP STXPW STLXP STLXPW` | `RSP` in a pair is taken for `ZR`. `STP` and `LDP` refuse it |
 | `LDXP (R1), (RSP, R5)` | `c87f143f` | `LDXP LDXPW LDAXP LDAXPW` | The same |
+
+In one place it is the other way round: the assembler refuses a load or store that is right. An offset of more than 32 bits stands after the code, but is examined by its lower 32 bits. `MOVD 0x100000008(R1), R2` is refused for its 8, and `MOVD 0x112345678(R1), R2` is taken.

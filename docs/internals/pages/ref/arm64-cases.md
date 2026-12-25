@@ -21,17 +21,69 @@ A row of the table of [arm64 instructions](arm64.md) ends in a number, its **cas
 | an extended register | `R1.UXTW<<2` | `.amount`; `.option` is 0 to 7 for `UXTB`, `UXTH`, `UXTW`, `UXTX`, `SXTB`, `SXTH`, `SXTW`, `SXTX` |
 | a vector with an arrangement | `V1.H8` | `.T`, the arrangement; `.Q`, 1 if all 128 bits are used; `.size`, the size of an element: 0 for B, 1 for H, 2 for S, 3 for D, 4 for Q |
 | an element | `V1.S[3]` | `.size`; `.i`, the index |
-| a list, of registers in a row; `V0` follows `V31` | `[V1.B16, V2.B16]` | `.first`, `.count`, `.Q`, `.size` |
+| a list, of one to four registers in a row, `V0` after `V31`, all with one arrangement | `[V1.B16, V2.B16]` | `.first`, `.count`, `.Q`, `.size` |
 | a pair, without `RSP` | `(R1, R2)` | `.first`, `.second`; `.float`: are they registers for floating point? |
 | a floating-point constant | `$(1.5)` | `.bits`, the 64 bits of the number |
-| a place in the code | `3(PC)`, a label | `.dist`, the bytes from this instruction to it |
+| a place in the code | `3(PC)`, a label | `.dist`, the bytes from this instruction to it; `.page`, the distance in pages of 4096 bytes: the number of the page of the place less that of the page of the instruction, both counted from the start of the function; `.sym` for a function |
+| a condition | `EQ` | its [number](#the-conditions) |
+| any other name | `PLDL1KEEP` | `.name`, the name; alone it is the name too |
 | a system register | `TPIDR_EL0` | its bits as the number, `.name`, `.readable`, `.writable` |
 
-A place that has a name is a distance from the register that the frame hangs on. For `x-8(SP)` the assembler adds the size of the frame, and for `x+8(FP)` also 8 more, for the return address. `.off` is the sum, and the base is `RSP`. In the examples, whose functions have no frame, `x-8(SP)` is `-8(RSP)` and `x+8(FP)` is `16(RSP)`.
+`.class` is the [class](arm64.md#all-classes) of any operand. Below, `has(x)` asks if the operand or the part `x` is there.
+
+### Places in the frame
+
+A place that has a name is counted from an edge of the frame, and `.off` is its offset from `RSP`, which is the base. The size that a program writes in `TEXT` is not that of the whole frame. The assembler adds 8 bytes for the return address, and then 8 or 16 more, so that the sum is a multiple of 16; the saved frame pointer is there. A function without a call and with the size 0 has no frame, nor has one with `NOFRAME`.
+
+- To the number in `x-8(SP)` it adds the size in `TEXT` and 8, or 0 if there is no frame.
+- To the number in `x+8(FP)` it adds the size of the whole frame and 8.
+
+{{check arm64-frames}}
+
+| Size in `TEXT` | Whole frame | `x-8(SP)` | `x+8(FP)` |
+| --- | --- | --- | --- |
+| no frame | 0 | -8 | 16 |
+| 0 | 16 | 0 | 32 |
+| 8 | 32 | 8 | 48 |
+| 16 | 32 | 16 | 48 |
+| 24 | 48 | 24 | 64 |
+| 32 | 48 | 32 | 64 |
+| 40 | 64 | 40 | 80 |
+
+The functions of the examples have no frame.
+
+### The conditions
+
+The lowest bit turns a condition over, so `EQ` and `NE` are neighbours. N, Z, C and V are the flags: the result is negative, is zero, there was a carry, there was an overflow. A subtraction sets C if it did not borrow.
+
+{{check arm64-conditions}}
+
+| Number | Name | True if | After `CMP R2, R1` |
+| --- | --- | --- | --- |
+| 0 | `EQ` | Z | R1 is equal to R2 |
+| 1 | `NE` | not Z | not equal |
+| 2 | `HS`, `CS` | C | higher or the same, without signs |
+| 3 | `LO`, `CC` | not C | lower, without signs |
+| 4 | `MI` | N | the difference is negative |
+| 5 | `PL` | not N | it is not |
+| 6 | `VS` | V | the difference has overflowed |
+| 7 | `VC` | not V | it has not |
+| 8 | `HI` | C and not Z | higher, without signs |
+| 9 | `LS` | not C, or Z | lower or the same, without signs |
+| 10 | `GE` | N is equal to V | greater or equal, with signs |
+| 11 | `LT` | N is not equal to V | less, with signs |
+| 12 | `GT` | not Z, and N is equal to V | greater, with signs |
+| 13 | `LE` | Z, or N is not equal to V | less or equal, with signs |
+| 14 | `AL` | always | |
+| 15 | `NV` | always, too | |
+
+### The language of the formulas
 
 `op` is the opcode, and `size` the size that the row gives. `post` and `pre` are true for an opcode with `.P` and `.W`. `REG`, `IMM` and `MEM` are the [base words of the opcode](arm64-opcodes.md), and `REG[ADD]` is the one of `ADD`.
 
-The operators and what binds tighter are those of Gloss: `<<`, `>>`, `&` and `&^` bind like a multiplication, `|` and `^` like an addition. So `a<<5 | b` needs no parentheses. `a or b` is `b` if the operand `a` is not there. A `match` without a line for its value refuses the instruction.
+The operators and what binds tighter are those of Gloss: `<<`, `>>`, `&` and `&^` bind like a multiplication, `|` and `^` like an addition. So `a<<5 | b` needs no parentheses. `a or b` is `b` if the operand `a` is not there. `a in [b, c]` is true if `a` is one of the list. A name in capitals that is none of these stands for itself: an opcode, a class, an arrangement, a type of relocation. A `match` without a line for its value refuses the instruction. The last line of a helper is its value.
+
+Four more tables are used like `REG`: `SYSOP` has the bits of the [operations by name](arm64-system.md#operations-by-name) and `NEEDS` whether a register follows; `PRFOP` and `RPRFOP` have the numbers of the [hints](arm64-system.md#hints) for `PRFM` and `RPRFM`.
 
 | Line | Meaning |
 | --- | --- |
@@ -421,11 +473,13 @@ word IMM | (d & 3)<<29 | d>>2<<5 | to
 ```
 
 ```arm64-case 69 | A variable of the thread, in an executable: its offset, which the linker puts into a `MOVZ`.
+must from.off == 0
 word IMM[MOVZ] | to
 reloc ARM64_TLS_LE 4 from
 ```
 
 ```arm64-case 70 | The same with `-shared`: the offset is loaded from a table.
+must from.off == 0
 word IMM[ADRP] | 27
 word MEM[MOVD] | 1<<24 | 27<<5 | to
 reloc ARM64_TLS_IE 8 from
@@ -741,7 +795,16 @@ must 0 <= from && from < 64
 word IMM | (from>>5)<<31 | (from & 31)<<19 | signed(to.dist>>2, 14)<<5 | reg
 ```
 
-A branch of case 7, 39 or 40 that would not reach is made into a branch over a jump before the words are written, so `signed` never refuses one.
+A branch of case 7, 39 or 40 to a label that is too far away is replaced before the words are written, so `signed` never refuses one. Three instructions take its place. The branch goes to the third, the second jumps over it, and the third is a `B` to the label:
+
+```text | What becomes of `TBZ $1, R1, L`, if `L` is too far.
+0   TBZ $1, R1, 8
+4   B   12
+8   B   L
+12  what followed the TBZ
+```
+
+Too far is a distance of 32758 bytes or more in either direction for case 40, and of 1048566 or more for the others. That is 10 bytes less than the field could hold. The code grows by this, so other branches may become too long: the assembler lays out the function again until none is replaced.
 
 ## Floating point
 
@@ -985,10 +1048,10 @@ def lanes(n, Q, z) {
 }
 ```
 
-```arm64-def | After a load with `.P` the base moves by a register, or by exactly the bytes that were loaded: then the field is 31.
+```arm64-def | After a load with `.P` the base moves by a register, or by exactly the bytes that were loaded: then the field is 31. The offset may be left out, and is the same: `VLD1.P (R0), [V1.B16]`.
 def moved(index, off, n, Q, z) {
 	many = if op in [VLD1R, VLD2R, VLD3R, VLD4R] { n<<z } else { n * (8<<Q) }
-	must has(index) || off == many
+	must has(index) || off == many || off == 0
 	1<<23 | (index or 31)<<16
 }
 ```
