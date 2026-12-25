@@ -31,6 +31,12 @@ document.querySelectorAll("table.trace").forEach(function (table) {
 	go(-1);
 });
 
+// The page's own line in the contents is in view.
+document.querySelectorAll(".side a[aria-current]").forEach(function (a) {
+	var nav = a.closest("nav");
+	if (a.offsetTop + a.offsetHeight > nav.clientHeight) nav.scrollTop = a.offsetTop - nav.clientHeight / 2;
+});
+
 // The tables made from the source: one box for all of a page's.
 (function () {
 	var tables = Array.prototype.slice.call(document.querySelectorAll("table.rows"));

@@ -73,4 +73,4 @@ main.area,1.html
 
 ## Links
 
-A term is [[SSA]], or [in the plural](=span); a chapter [has a number](4.20), or stands with its title: [[4.6]]. A row of a table is [[passes:lower]], or [with words](size-classes:112), and a file is [the program](code:small/main.gl).
+A term is [[SSA]], or [[in the plural => span]]; a chapter [[has a number => 4.20]], or stands with its title: [[4.6]]. A row of a table is [[passes:lower]], or [[with words => size-classes:112]], and a file is [[the program => code:small/main.gl]].
