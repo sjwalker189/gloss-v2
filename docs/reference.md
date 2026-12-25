@@ -3372,6 +3372,9 @@ The type arguments of a function, a type and an alias must satisfy the
 constraints, wherever they are written or worked out. A type parameter
 passed on as one (the `T` of a field `Set<T>`) must have a constraint
 that implies the other: every type it may stand for must satisfy it.
+A constraint may name the parameters before it and those of the type
+around it: the method `put<L List<T>>` of a `Box<int>` takes a
+`List<int>`.
 
 An interface may list types in its body, `interface Number { ~int |
 ~f64; }`, to name such a constraint, and may combine them with

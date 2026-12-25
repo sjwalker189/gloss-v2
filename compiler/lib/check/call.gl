@@ -241,7 +241,7 @@ impl Checker {
 			}
 			self.recordInstance(c.syntax(), targs);
 			self.gives(c.syntax(), sig.tparams, targs);
-			self.verifyTargs(c.syntax(), sig.tparams, targs);
+			self.verifySig(c.syntax(), sig, targs);
 			if targs.any(t => t == types.UntypedNil) {
 				return invalid(); // (reported)
 			}
@@ -504,7 +504,7 @@ impl Checker {
 						val targs = knownArgs(f.sig.tparams, m);
 						self.recordInstance(v.syntax(), targs);
 						self.gives(v.syntax(), f.sig.tparams, targs);
-						self.verifyTargs(v.syntax(), f.sig.tparams, targs);
+						self.verifySig(v.syntax(), f.sig, targs);
 						val inst = types.Subst(params: f.sig.tparams, args: targs).signature(f.sig);
 						inst.tparams = nil;
 						x = Operand(mode: Mode.Value, typ: inst, val: None, obj: Some<types.Object>(f), readonly: true, inParam: false);
@@ -633,7 +633,7 @@ impl Checker {
 		}
 		// A parameter's constraint relates it to others: S ~[]E gives E
 		// once S is known.
-		unifyConstraints(sig.tparams, m);
+		unifyConstraints(sig, m);
 		// The expected result fills what the arguments leave open (an
 		// expected interface, such as println's any, says nothing).
 		if val Some(h) = hint {
@@ -648,7 +648,7 @@ impl Checker {
 		// (Again, for what the untyped arguments gave: slices.retain([1,
 		// 2], x => ...) gives S, then E.)
 		if len(untyped) > 0 {
-			unifyConstraints(sig.tparams, m);
+			unifyConstraints(sig, m);
 		}
 		return m;
 	}
@@ -1641,7 +1641,7 @@ fn mentions(t: types.Type, tp: *types.TypeParam) bool {
 			return mentions(t.elem, tp);
 		}
 		*types.Array => {
-			return mentions(t.elem, tp);
+			return mentions(t.elem, tp) || t.lenOf.map(n => n == tp).unwrap(false);
 		}
 		*types.MapType => {
 			return mentions(t.key, tp) || mentions(t.elem, tp);
@@ -1651,6 +1651,9 @@ fn mentions(t: types.Type, tp: *types.TypeParam) bool {
 		}
 		*types.Tuple => {
 			return t.elems.any(e => mentions(e, tp));
+		}
+		*types.Union => {
+			return t.members.any(m => mentions(m, tp));
 		}
 		*types.Signature => {
 			return t.params.any(p => mentions(p.typ, tp)) || t.results.any(p => mentions(p.typ, tp));
@@ -1663,12 +1666,26 @@ fn mentions(t: types.Type, tp: *types.TypeParam) bool {
 	return false;
 }
 
-// knownArgs returns the types inferred for the type parameters, or the
-// parameters themselves where none is.
+// constraintMentions reports whether the constraint c mentions tp.
+fn constraintMentions(c: types.Type, tp: *types.TypeParam) bool {
+	return c != types.AnyType && (mentions(c, tp) || setMembers(c).any(m => mentions(m, tp)));
+}
+
 // unifyConstraints infers from each known type parameter's constraint:
-// S ~List<E> gives E once S is known.
-fn unifyConstraints(tparams: List<*types.TypeParam>, m: Map<*types.TypeParam, types.Type>) {
-	for tp in tparams {
+// S ~List<E> gives E once S is known. (S may have been given before the
+// call: grow<List<int>>(xs, n).)
+fn unifyConstraints(sig: *types.Signature, m: Map<*types.TypeParam, types.Type>) {
+	if val Some(g) = sig.given {
+		for i, p in g.params {
+			if sig.tparams.any(q => constraintMentions(p.constraint, q)) {
+				val ms = setMembers(p.constraint);
+				if len(ms) == 1 {
+					unify(ms[0], coreType(g.args[i]), m);
+				}
+			}
+		}
+	}
+	for tp in sig.tparams {
 		if val Some(t) = m.get(tp) {
 			val ms = setMembers(tp.constraint);
 			if len(ms) == 1 {
@@ -1691,6 +1708,8 @@ fn expectedOf(pt: types.Type, fromHint: Map<*types.TypeParam, types.Type>) ?type
 	return None;
 }
 
+// knownArgs returns the types inferred for the type parameters, or the
+// parameters themselves where none is.
 fn knownArgs(tps: List<*types.TypeParam>, m: Map<*types.TypeParam, types.Type>) List<types.Type> {
 	var out: List<types.Type>;
 	for tp in tps {
@@ -2340,30 +2359,58 @@ impl Checker {
 }
 
 impl Checker {
-	// verifyTargs reports the type arguments, given or inferred at n, that
-	// don't satisfy their type parameters' constraints. (A type
+	// verifySig reports the type arguments, given or inferred at n, that
+	// don't satisfy the constraints of sig's type parameters. (A type
 	// parameter of the code around satisfies one that every type it may
-	// be does.)
-	fn verifyTargs(&self, n: cst.Node, tparams: List<*types.TypeParam>, targs: List<types.Type>) {
+	// be does.) A constraint that mentions a parameter with no argument
+	// yet, L List<T> in f<List<int>>(xs, x) of a T that comes after L, is
+	// verified with the call, which knows it.
+	fn verifySig(&self, n: cst.Node, sig: *types.Signature, targs: List<types.Type>) {
+		self.verifyTargs(n, sig.tparams, targs, sig.given);
+	}
+
+	fn verifyTargs(&self, n: cst.Node, tparams: List<*types.TypeParam>, targs: List<types.Type>, given: ?*types.Subst) {
 		if !self.recording {
 			return;
 		}
-		val sub = types.Subst(params: tparams.take(len(targs)).collect(), args: targs);
 		for i, a in targs {
-			// (id(nil): the nil has no type to give.)
+			// A type inferred from an untyped nil alone is none.
 			if a == types.UntypedNil && i < len(tparams) {
 				self.error(n, `nil doesn't say what ${tparams[i].obj.name} is: write the type arguments`);
 				return;
 			}
-			if i >= len(tparams) || a == types.Invalid || tparams[i].constOf.isSome() {
-				continue;
+		}
+		if given.isNone() && !tparams.any(p => p.constraint != types.AnyType) {
+			return;
+		}
+		val k = min(len(tparams), len(targs));
+		var sub = types.Subst(params: tparams[:k], args: targs[:k]);
+		if val Some(g) = given {
+			sub = types.Subst(params: g.params.concat(sub.params), args: g.args.concat(sub.args));
+		}
+		// The parameters that have no argument yet (one nothing said what
+		// it is stands for itself), or one in error.
+		val open = tparams.filter(p => sub.lookup(p).map(a => a == p || a == types.Invalid).unwrap(true)).collect();
+		val verify = (p: *types.TypeParam, a: types.Type) => {
+			if p.constraint == types.AnyType || a == types.Invalid || p.constOf.isSome() || open.any(q => q != p && constraintMentions(p.constraint, q)) {
+				return true;
 			}
-			val c = sub.apply(tparams[i].constraint);
-			if c == types.AnyType || isInvalidInstance(c) {
-				continue;
-			}
+			val c = sub.apply(p.constraint);
 			if val Err(why) = types.satisfies(types.defaultType(a), c) {
-				self.errorOnce(n, `${why} (${tparams[i].obj.name}'s constraint)`);
+				self.errorOnce(n, `${why} (${p.obj.name}'s constraint)`);
+				return false;
+			}
+			return true;
+		};
+		if val Some(g) = given {
+			for i, p in g.params {
+				if tparams.any(q => constraintMentions(p.constraint, q)) && !verify(p, g.args[i]) {
+					return;
+				}
+			}
+		}
+		for i in k {
+			if !verify(tparams[i], targs[i]) {
 				return;
 			}
 		}
@@ -2382,7 +2429,7 @@ impl Checker {
 		val file = self.file;
 		self.afterTypes.push(() => {
 			self.file = file;
-			self.verifyTargs(n, tparams, targs);
+			self.verifyTargs(n, tparams, targs, None);
 		});
 	}
 }
@@ -2436,11 +2483,4 @@ fn builtinArity(name: string) (int, int) {
 		_ => {},
 	}
 	return 0, -1;
-}
-
-// isInvalidInstance reports whether t was given a type argument that is
-// in error.
-fn isInvalidInstance(t: types.Type) bool {
-	val n, ok = types.unalias(t).(*types.Named);
-	return ok && n.targs.any(a => a == types.Invalid);
 }
