@@ -168,12 +168,12 @@ A value that is made again is made again here even if a register has it. A const
 
 "Set as final" is meant literally. A register that had the right value from the beginning is marked final in `held`, but is not left out in 2. If it is lent, it comes back through `more`.
 
-The registers of 2 and 3 are not worked out from `of` each time, but from a set **alone**, and they are those outside of it. For the same choices the set has to be kept in the same way:
+The registers of 2 and 3 are not worked out from `of` each time, but from a set `alone`, and they are those outside of it. For the same choices the set has to be kept in the same way:
 
-- When a c is put into a register and is then the only entry of its `of[v]`, the register gets into alone.
-- When it is the second entry, the register of the first one, if it is in one, leaves alone.
-- When a c is taken out, and one entry is left that is in a register, that register gets into alone.
-- A register that is erased stays in alone. If a second copy of some value comes in there, it is still in the set, and is not lent as easily as it could be.
+- When a c is put into a register and is then the only entry of its `of[v]`, the register gets into `alone`.
+- When it is the second entry, the register of the first one, if it is in one, leaves `alone`.
+- When a c is taken out, and one entry is left that is in a register, that register gets into `alone`.
+- A register that is erased stays in `alone`. If a second copy of some value comes in there, it is still in the set, and is not lent as easily as it could be.
 
 If all four are empty, every register has the only copy of its value. Then the values are gone through in the order in which they first came into `of`, and for each its c in their order. The first c in a register of `kind(c)` gives it up: it is stored in a new slot of its own first, and its register is the answer. In the functions of the library and the runtime, some 14,600 for each machine, this happened on seven edges on amd64 and never on arm64.
 
