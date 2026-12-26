@@ -1,0 +1,377 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Turning the pages' blocks into what a reader sees, as HTML and as text.
+
+import std.cmd.glossc.syntax;
+import std.text;
+import std.ui;
+import std.ui.html.*;
+
+struct Site {
+	root: string, // the tree
+	groups: List<Group>,
+	pages: List<Page>, // in reading order
+	known: Known, // what the areas add
+	lab: *Lab,
+	lexer: Tables, // the lexer that the pages describe
+	machines: Map<string, Machine>, // by the figure's caption
+	stages: Stages,
+	measured: Map<string, string>,
+	coverage: List<Covered>,
+	terms: Map<string, Term>, // the glossary, by every name
+	others: List<Page>, // in the specimen, the site's own pages: one directory up
+	ran: List<Ran>, // what came of the pages' ```run blocks
+	// What follows changes while the pages are made.
+	errors: List<string> = [],
+	notes: List<string> = [], // what the checks say when all is right
+	page: string = "", // the page being made
+	heading: string = "", // the heading above, which names a table
+	quotes: List<Quote> = [], // the code quoted so far
+	figures: int = 0, // how many figures the page has had that need an id
+	files: Map<string, List<Piece>> = {}, // the code that readers copy
+	nextRun: int = 0,
+	made: Map<string, Full> = {}, // the tables made from the source
+	failed: List<string> = [], // and those that could not be
+	shownRows: Map<string, int> = {}, // "table:key", and how often a page has it
+	rowsOnPage: int = 0,
+	linked: Map<string, bool> = {}, // the terms that some page links to
+	codeLinks: List<(string, string)> = [], // the pages that link to files of code, and the files
+}
+
+impl Site {
+	fn wrong(&self, what: string) {
+		self.errors.push(`pages/${self.pageOf(self.page).map(p => p.file).unwrap(self.page)}.md: ${what}`);
+	}
+
+	fn pageOf(self, slug: string) Option<Page> {
+		return self.pages.find(p => p.slug == slug);
+	}
+
+	// fill puts the measured figures in place of {{m name}}.
+	fn fill(&self, s: string) string {
+		var out = "";
+		var rest = s;
+		for {
+			val before, after = match rest.cut("{{m ") {
+				Some(c) => c,
+				None => return out + rest,
+			};
+			val name, tail = after.cut("}}").unwrap((after, ""));
+			out += before + self.measured.get(name).unwrap("?");
+			if !self.measured.get(name).isSome() {
+				self.wrong(`measured/ has no ${name}`);
+			}
+			rest = tail;
+		}
+	}
+
+	// inline is a paragraph's marks as HTML.
+	fn inline(&self, s: string) string {
+		var out = "";
+		for p in inlineParts(self.fill(s)) {
+			out += match p {
+				Words(s) => attr(s),
+				Code(s) => "<code>" + attr(if s == " " { "·" } else { s }) + "</code>",
+				Strong(s) => "<strong>" + self.inline(s) + "</strong>",
+				Em(s) => "<em>" + self.inline(s) + "</em>",
+				Link(s, to) => self.anchorOf(to, self.inline(s)),
+			};
+		}
+		return out;
+	}
+
+	// plain is a paragraph as text.
+	fn plain(&self, s: string) string {
+		var out = "";
+		for p in inlineParts(self.fill(s)) {
+			out += match p {
+				Words(s) => s,
+				Code(s) => s,
+				Strong(s) => self.plain(s),
+				Em(s) => self.plain(s),
+				Link(s, to) => self.linkText(to, self.plain(s)),
+			};
+		}
+		return out;
+	}
+
+	fn show(&self, b: Block) Shown {
+		return match b {
+			Heading(level, inline, id) => {
+				self.heading = self.plain(inline);
+				val inner = raw(self.inline(inline) + ` <a class="anchor" href="#${id}" aria-label="Link to this heading">#</a>`);
+				Shown(node: if level == 2 { <H2 id={id}>{inner}</H2> } else { <H3 id={id}>{inner}</H3> }, text: "#".repeat(level) + " " + self.plain(inline))
+			},
+			Para(inline) => Shown(node: <P>{raw(self.inline(inline))}</P>, text: self.plain(inline)),
+			Items(ordered, items) => {
+				val lis = items.map(it => <Li>{raw(self.inline(it))}</Li>).collect();
+				val node: Node = if ordered { fragment(<Ol>{lis}</Ol>) } else { fragment(<Ul>{lis}</Ul>) };
+				var n = 0;
+				val says = items.map(it => {
+					n++;
+					return (if ordered { `${n}. ` } else { "- " }) + self.plain(it);
+				}).collect();
+				Shown(node: node, text: text.join(says, "\n"))
+			},
+			Table(t) => self.table(t),
+			Fence(info, body) => self.fence(info, body),
+			Directive(name, args) => self.directive(name, args),
+		};
+	}
+
+	fn table(&self, t: TableOf) Shown {
+		if t.check == "glossary" {
+			return self.glossary();
+		}
+		val node = <Div class="wide" tabindex="0" role="region" aria-label={"Table: " + self.heading}><Table>
+			<Thead><Tr>{t.head.map(h => <Th scope="col">{raw(self.inline(h))}</Th>)}</Tr></Thead>
+			<Tbody>{t.rows.map(r => <Tr>{r.map(c => <Td>{raw(self.inline(c))}</Td>)}</Tr>)}</Tbody>
+		</Table></Div>;
+		var says = [t.head.map(h => self.plain(h)).collect()];
+		for r in t.rows {
+			says.push(r.map(c => self.plain(c)).collect());
+		}
+		return Shown(node: node, text: text.table(says));
+	}
+
+	// captioned is a figure of parts with a caption.
+	fn captioned(&self, class: string, parts: List<Shown>, caption: string) Shown {
+		return Shown(
+			node: Tagged(tag: "figure", class: class, children: parts.map(p => p.node).collect().concat(if caption == "" { [] } else { [Tagged(tag: "figcaption", class: "", children: [raw(self.inline(caption))])] })),
+			text: text.join(parts.map(p => p.text.trimEnd()), "\n") + (if caption == "" { "" } else { "\n[" + self.plain(caption) + "]" }),
+		);
+	}
+
+	fn listing(&self, code: string, html: string, caption: string) Shown {
+		val pre = Shown(node: <Pre tabindex="0"><Code>{raw(html)}</Code></Pre>, text: text.join(code.split("\n").map(l => "    " + l), "\n"));
+		return self.captioned("listing", [pre], caption);
+	}
+
+	fn fence(&self, info: string, body: string) Shown {
+		val spec, caption = info.cut("|").map(c => (c.0.trim(), c.1.trim())).unwrap((info, ""));
+		val ws = spec.words().collect();
+		return match ws.first().unwrap("") {
+			"gloss" | "gloss-part" => self.listing(body, highlight(body), caption),
+			"pseudo" => {
+				// A phone shows this much of a line without scrolling.
+				if body.lines().any(l => len(List<rune>(l)) > widest) {
+					self.wrong(`pseudocode with a line of more than ${widest} characters: ${caption}`);
+				}
+				self.listing(body, pseudo(body), caption)
+			},
+			"machine" => match self.machines.get(caption) {
+				Some(m) => {
+					self.figures++;
+					self.captioned("figure", [machineOf(m, `machine-${self.figures}`, self.plain(caption))], caption)
+				},
+				None => self.bad(`no machine ${caption}`),
+			},
+			"lex" => self.lexed(ws[1:].concat(), body, caption),
+			"text" | "output" | "" => self.listing(body, attr(body), caption),
+			"file" => self.filePiece(spec.trimPrefix("file").trim(), body, caption),
+			"run" => self.ranBlock(spec.trimPrefix("run").trim(), body, caption),
+			_ => match self.known.fences.get(ws[0]) {
+				Some(show) => show(self, Fenced(args: spec.trimPrefix(ws[0]).trim(), body: body, caption: caption)),
+				None => self.bad(`a fence of ${spec}, which is no kind of block`),
+			},
+		};
+	}
+
+	fn bad(&self, what: string) Shown {
+		self.wrong(what);
+		return Shown(node: empty(), text: "");
+	}
+
+	fn directive(&self, name: string, args: string) Shown {
+		return match name {
+			"code" => self.code(args),
+			"program" => self.listing(self.stages.program.trimEnd(), highlight(self.stages.program.trimEnd()), args),
+			"tape" => {
+				val fs = args.split("|").map(f => f.trim()).collect();
+				if len(fs) != 3 {
+					return self.bad(`{{tape ${args}}}: a tape is a text, the tokens to point at, and a caption`);
+				}
+				self.programTape(fs[0], fs[1], fs[2])
+			},
+			"bytes" => self.captioned("figure", [byteGrid(self.lexer.first)], args),
+			"map" => self.map(),
+			"tree" => self.captioned("figure", [treeOf(self.stages.tree)], args),
+			"coverage" => self.coverageTable(),
+			"table" => self.sourceTable(args),
+			"dump" => self.dump(args),
+			"flow" => self.flow(args),
+			"file" => self.wholeFile(args),
+			_ => match self.known.directives.get(name) {
+				Some(show) => show(self, args),
+				None => self.bad(`{{${name}}}, which is no directive`),
+			},
+		};
+	}
+
+	// code quotes a declaration: {{code file name}}, or some lines of it,
+	// {{code file name :: first line's start :: last line's start}}.
+	fn code(&self, args: string) Shown {
+		val fields = args.split(" :: ").map(f => f.trim()).collect();
+		val file, name = fields[0].cut(" ").unwrap((fields[0], ""));
+		var src = match quoted(self.root, file, name) {
+			Ok(s) => s,
+			Err(e) => return self.bad(e),
+		};
+		var note = "`" + name + "` in `" + file + "`";
+		if len(fields) > 1 {
+			src = match part(src, fields[1], if len(fields) > 2 { fields[2] } else { "" }) {
+				Ok(s) => s,
+				Err(e) => return self.bad(`${file}: ${name}: ${e}`),
+			};
+			note = "Part of " + note;
+		}
+		self.quotes.push(Quote(page: self.page, file: file, name: name, code: src));
+		return self.listing(src, highlight(src), note);
+	}
+
+	// map is the front page's: each part, the running line as it is there,
+	// and its pages.
+	fn map(&self) Shown {
+		var nodes: List<Node> = [];
+		var says: List<string> = [];
+		for g in self.groups {
+			val forms = self.formsOf(g.number);
+			val title = g.name();
+			val list = <Ul class="pages">
+				{g.pages.map(s => match self.pageOf(s) {
+					Some(p) => fragment(<Li><A href={s + ".html"}>{p.title()}</A></Li>),
+					None => empty(),
+				})}
+			</Ul>;
+			val plan = if len(g.planned()) == 0 { empty() } else { fragment(
+				<P class="planned">Planned, not written yet:</P>,
+				<Ul class="plan">{g.planned().map(p => <Li><Span class="num">{p.id}</Span><Span>{p.title}{if p.optional { fragment(<Span class="tag">optional</Span>) } else { empty() }}</Span></Li>)}</Ul>,
+			) };
+			nodes.push(<Section class="part" id={slugOf(title)}>
+				<H2>{title}</H2>
+				<P>{raw(self.inline(g.about))}</P>
+				{forms.map(f => f.node)}
+				{if len(g.pages) > 0 { fragment(list) } else { empty() }}
+				{plan}
+			</Section>);
+			says.push("## " + title + "\n\n" + self.plain(g.about) + "\n");
+			for f in forms {
+				says.push(f.text + "\n");
+			}
+			for s in g.pages {
+				says.push("- " + self.pageOf(s).map(p => p.title()).unwrap("") + " (written)");
+			}
+			for p in g.planned() {
+				says.push(`- ${p.id} ${p.title} (planned${if p.optional { ", optional" } else { "" }})`);
+			}
+			says.push("");
+		}
+		return Shown(node: fragment(...nodes), text: text.join(says, "\n"));
+	}
+
+	// formsOf is the running line in the forms it has in a part.
+	fn formsOf(&self, part: int) List<Shown> {
+		val st = self.stages;
+		return match part {
+			1 => [
+				self.programTape(programLine, "", "The line as tokens. Under each block, the offset of its first byte in the file."),
+				self.captioned("figure", [treeOf(st.tree)], "The same bytes as a tree: what belongs to what."),
+			],
+			2 => [self.captioned("figure", [cellTape(st.types, "The expressions of the line and their types")], "Every expression of the line, with its type.")],
+			3 => [self.captioned("figure", [cellTape(st.ir, "The line in the intermediate representation")], "The addition in the intermediate form. The call of `area` is gone: its body was copied here, and its result is the second operand. The back end writes `f64` as `float64`.")],
+			4 => [
+				self.captioned("figure", [cellTape(st.ssaFirst, "The line's value when SSA is first built")], "One value, defined once, when it is first built."),
+				self.captioned("figure", [cellTape(st.ssaLast, "The same value after the last SSA pass")], "The same value after the last pass: a machine operation, with a register."),
+			],
+			5 => [self.captioned("figure", [cellTape([Cell(text: st.asm, label: "arm64", offset: "")], "The line's instruction")], "What is left of the line itself is one instruction. The multiplications that were copied from `area` come before it, and belong to the lines of `area`.")],
+			6 => [self.captioned("figure", [cellTape(st.bytes, "The instruction's four bytes")], `Its four bytes. The offsets are from the start of main.main, which is ${st.size} bytes long.`)],
+			8 => [self.captioned("figure", [cellTape([Cell(text: st.output.trim(), label: "standard output", offset: "")], "What the program prints")], "What the program prints.")],
+			_ => [],
+		};
+	}
+
+	fn coverageTable(&self) Shown {
+		var rows: List<List<string>> = [];
+		for c in self.coverage {
+			val by = c.by.split(";").first().unwrap("").trim();
+			var taught: List<string> = [by];
+			if val Some(list) = by.cutPrefix("chapters: ") {
+				// Once all of its chapters are written.
+				val chapters = chaptersIn(list).map(id => self.groups.flatMap(g => g.chapters).find(c => c.id == id)).collect();
+				taught = if chapters.all(c => c.map(c => len(c.pages) > 0).unwrap(false)) { chapters.flatMap(c => c.map(c => c.pages).unwrap([])).collect() } else { [] };
+			}
+			val titles = taught.flatMap(s => self.pageOf(s).map(p => [p.title()]).unwrap([])).collect();
+			if len(titles) > 0 {
+				rows.push([c.dir, text.join(titles, ", ")]);
+			}
+		}
+		return plainTable(["package", "page"], rows, [0], "tokens", "Packages taught so far");
+	}
+}
+
+// attr escapes text for HTML.
+fn attr(s: string) string {
+	return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;");
+}
+
+// highlight marks up Gloss source by the compiler's own lexer.
+fn highlight(src: string) string {
+	var b = text.Builder();
+	var before = syntax.TokenKind.Whitespace; // the token before, spaces aside
+	for t in syntax.tokenize(src) {
+		val s = attr(src[t.start:t.start + t.len]);
+		// (val, in, impl, self and loop are names to the lexer.)
+		val word = src[t.start:t.start + t.len];
+		val class = match t.kind {
+			Comment => "c",
+			String => "s",
+			Char => "s",
+			TemplateHead => "s",
+			TemplateMiddle => "s",
+			TemplateTail => "s",
+			// A word after a dot is a name (x.type), as are the names of
+			// tags and attributes; the text of an element is no code.
+			ElementText | ElementAttr | ElementIdent => "",
+			_ => if before != Period && before != QDot && (syntax.keyword(word).isSome() || ["val", "in", "impl", "self", "loop", "opaque"].contains(word)) { "k" } else { "" },
+		};
+		if !syntax.isTrivia(t.kind) {
+			before = t.kind;
+		}
+		b.add(if class == "" { s } else { `<span class="${class}">` + s + "</span>" });
+	}
+	return b.string();
+}
+
+// widest is the longest line pseudocode may have.
+const widest = 42;
+
+// pseudo marks up pseudocode: its comments, after --.
+fn pseudo(src: string) string {
+	return text.join(src.split("\n").map(l => match l.cut("-- ") {
+		Some((a, b)) => attr(a) + `<span class="c">-- ` + attr(b) + "</span>",
+		None => attr(l),
+	}), "\n");
+}
+
+// Tagged is an element that std.ui.html has no name for.
+struct Tagged {
+	tag: string,
+	class: string,
+	children: List<Node>,
+}
+
+impl Tagged {
+	pub fn mount(self, parent: *Elem, before: ?*Elem) fn() List<*Elem> {
+		val e = parent.doc.element(self.tag);
+		if self.class != "" {
+			e.setAttr("class", self.class);
+		}
+		ui.mountAll(e, self.children);
+		parent.insert(e, before);
+		return () => [e];
+	}
+}

@@ -1,0 +1,169 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The lexer's area: the samples of its pages, and its checks, which are
+// in lexer_checks.gl. The pages' own lexer is lexer_model.gl.
+
+import std.cmd.glossc.syntax;
+import std.fmt;
+import std.fs;
+import std.text;
+import std.time;
+import std.unsafe;
+
+fn init() {
+	areas.push(Area(name: "lexer", measure: Some(measureLexer), whole: [
+		Whole(name: "the lexer's tables", holds: ["kinds", "kinds-parser", "kinds-unused", "keywords", "operators", "first-byte", "classes", "operand", "name-like", "bare", "bare-operand", "bare-statement"], run: s => compareTables(s.root, s.pages)),
+		Whole(name: "the lexer's cases", holds: ["cases", "angle", "semis", "messages"], run: s => compareCases(s.root, &s.lexer, s.pages)),
+		Whole(name: "the lexer's samples", holds: ["tag", "content", "errors", "pieces", "splits", "val", "escapes", "embeds"], run: s => runTables(s.root, s.pages)),
+		Whole(name: "the pages' lexer against the compiler's", slow: true, run: s => {
+			val modes = s.machines.values().collect().find(m => m.states[0].id == "code");
+			val c = compareLexers(s.root, &s.lexer, modes);
+			s.notes.push(fmt.sprintf("the pages' lexer and the compiler's agree on %d inputs, %d files of the tree (%d bytes) among them", c.inputs, c.files, c.bytes));
+			return Ok(c.wrong);
+		}),
+	]));
+}
+
+impl Site {
+	// lexed shows a sample as the compiler's lexer reads it.
+	fn lexed(&self, opts: List<string>, body: string, caption: string) Shown {
+		if caption == "" {
+			return self.bad("a lex block without a caption");
+		}
+		val src = if opts.contains("bytes") { unescape(body) } else { body };
+		val real, faults = realScan(src);
+		val steps = modelSteps(&self.lexer, src);
+		val mine, _ = modelTokens(&self.lexer, src);
+		if !same(real, mine) {
+			return self.bad(`the pages' rules read ${text.quote(src)} as ${says(src, mine)}, and the compiler's lexer as ${says(src, real)}`);
+		}
+		val points = opts.filter(o => o.startsWith("point=")).map(o => o.trimPrefix("point=")).collect();
+		var parts: List<Shown> = [];
+		for o in opts {
+			match o {
+				"tape" => parts.push(tape(src, real, 0, points)),
+				"table" => parts.push(tokenTable(src, real)),
+				"errors" => parts.push(plainTable(["at", "covers", "message"], faults.map(f => [fmt.sprint(f.start), visible(covered(src, real, f.start)), f.message]).collect(), [1], "tokens", "What the lexer says of the sample")),
+				"match" => parts.push(matchTable(src, real, self.lexer.operators)),
+				"trace" => {
+					// (The pass for opaque is after the loop: its change is not
+					// in the steps.)
+					val cols = opts.filter(o => ["depth", "templates", "elements", "mode"].contains(o)).collect();
+					parts.push(traceTable(src, steps, cols, "Trace: " + self.heading));
+				},
+				"stack=templates" => parts.push(stackTape(src, steps, "templates", points)),
+				"stack=elements" => parts.push(stackTape(src, steps, "elements", points)),
+				"bytes" | "depth" | "templates" | "elements" | "mode" => {},
+				_ => if !o.startsWith("point=") {
+					self.wrong(`a lex block's option ${o}`);
+				},
+			}
+		}
+		return self.captioned("figure", parts, caption);
+	}
+
+	// programTape is the tape of a piece of the running program, its
+	// offsets those of the file: {{tape text | points | caption}}.
+	fn programTape(&self, piece: string, points: string, caption: string) Shown {
+		val src = self.stages.program;
+		if src.count(piece) != 1 {
+			return self.bad(`the running program has ${piece} ${src.count(piece)} times, not once`);
+		}
+		val at = src.indexOf(piece).unwrap(0);
+		// Lexed with the whole program, not alone: the tokens are the
+		// file's.
+		val toks = realTokens(src).filter(t => t.start >= at && t.end <= at + len(piece) && t.kind != "EOF").map(t => Tok(kind: t.kind, start: t.start - at, end: t.end - at)).collect();
+		return self.captioned("figure", [tape(piece, toks, at, points.split(", ").collect())], caption);
+	}
+}
+
+fn says(src: string, toks: List<Tok>) string {
+	return text.join(toks.map(t => `${t.kind}(${text.quote(src[t.start:t.end])})`), " ");
+}
+
+fn same(a: List<Tok>, b: List<Tok>) bool {
+	if len(a) != len(b) {
+		return false;
+	}
+	for i, t in a {
+		if t.start != b[i].start || t.end != b[i].end || t.kind != b[i].kind {
+			return false;
+		}
+	}
+	return true;
+}
+
+// unescape reads \xNN, \n and \r in a sample.
+fn unescape(s: string) string {
+	var out: List<u8> = [];
+	for var i = 0; i < len(s); i++ {
+		if s[i:].startsWith("\\x") && i + 3 < len(s) {
+			out.push(u8(hexDigit(s[i + 2]) * 16 + hexDigit(s[i + 3])));
+			i += 3;
+		} else if s[i:].startsWith("\\n") {
+			out.push('\n');
+			i++;
+		} else if s[i:].startsWith("\\r") {
+			out.push('\r');
+			i++;
+		} else {
+			out.push(s[i]);
+		}
+	}
+	return string(out);
+}
+
+// measureLexer times the compiler's lexer.
+fn measureLexer(root: string) Result<List<(string, string)>, string> {
+	var out: List<(string, string)> = [];
+	val line = (name: string, value: string) => {
+		out.push((name, value));
+	};
+	// The lexer over the toolchain's own files, all in memory first.
+	var files: List<string> = [];
+	var bytes, tokens, trivia, grown, room = 0, 0, 0, 0, 0;
+	for path in glossFiles(fs.join(root, "compiler/lib")) {
+		files.push(fs.readText(path).unwrap(""));
+	}
+	for f in files {
+		val ts = syntax.tokenize(f);
+		bytes += len(f);
+		tokens += len(ts);
+		trivia += ts.count(t => syntax.isTrivia(t.kind));
+		room += len(f) / 3 + 16;
+		if len(ts) > len(f) / 3 + 16 {
+			grown++;
+		}
+	}
+	var best = 1e18;
+	for _ in 15 {
+		val start = time.now();
+		var n = 0;
+		for f in files {
+			n += len(syntax.tokenize(f));
+		}
+		val took = time.since(start).seconds();
+		if n != tokens {
+			return Err("the lexer gave another number of tokens");
+		}
+		best = min(best, took);
+	}
+	line("lexer.files", grouped(len(files)));
+	line("lexer.megabytes", fmt.sprintf("%.1f", f64(bytes) / 1e6));
+	line("lexer.tokens", grouped(tokens));
+	line("lexer.trivia", fmt.sprintf("%.0f", 100 * f64(trivia) / f64(tokens)));
+	line("lexer.bytesPerToken", fmt.sprintf("%.1f", f64(bytes) / f64(tokens)));
+	line("lexer.grown", grouped(grown));
+	line("lexer.grownShare", fmt.sprintf("%.0f", 100 * f64(grown) / f64(len(files))));
+	line("lexer.roomUsed", fmt.sprintf("%.0f", 100 * f64(tokens) / f64(room)));
+	line("lexer.speed", fmt.sprintf("%.0f", f64(bytes) / best / 1e6));
+	line("lexer.nanosPerToken", fmt.sprintf("%.0f", best * 1e9 / f64(tokens)));
+	line("lexer.milliseconds", fmt.sprintf("%.0f", best * 1e3));
+	line("token.kindSize", fmt.sprint(unsafe.sizeof(syntax.TokenKind.EOF)));
+	line("token.size", fmt.sprint(unsafe.sizeof(syntax.Token(kind: EOF, start: 0, len: 0))));
+	return Ok(out);
+}

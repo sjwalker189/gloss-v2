@@ -1,0 +1,432 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Sentences made from the grammar. The Maker walks the rules as the Reader
+// does, but chooses, writes a text for each token, and builds the tree that
+// the rules give. It does not know the look-ahead rules. So a sentence may
+// mean something else than was intended, f(a < b, c > (d)) among them: the
+// Reader reads each one, and those with another tree than the Maker's are
+// not counted as made. They are compared with the compiler all the same.
+
+import std.text;
+
+// Random gives the same numbers from the same seed (splitmix64).
+struct Random {
+	state: u64,
+}
+
+impl Random {
+	fn next(&self) u64 {
+		self.state += 0x9e3779b97f4a7c15;
+		var z = self.state;
+		z = (z ^ z >> 30) * 0xbf58476d1ce4e5b9;
+		z = (z ^ z >> 27) * 0x94d049bb133111eb;
+		return z ^ z >> 31;
+	}
+
+	// below returns a number from 0 up to n-1.
+	fn below(&self, n: int) int {
+		return int(self.next() % u64(n));
+	}
+
+	fn pick(&self, xs: List<string>) string {
+		return xs[self.below(len(xs))];
+	}
+}
+
+// samples are texts for the kinds that have no one spelling.
+const nameSamples = ["a", "b", "c", "x", "rows", "f"];
+// oddNames have a meaning in some places, and are names in all others.
+const oddNames = ["val", "in", "loop", "self", "impl", "extend", "todo", "transmute", "cast", "auto_cast", "map", "chan", "send", "recv", "go", "goto", "select", "fallthrough", "export", "opaque", "spawn", "_", "move", "#embed"];
+
+// spellings are the tokens that have only one: every keyword and operator.
+const spellings = "package import as is pub fn mut var const interface struct enum type extern foreign if else for range break continue yield default return match switch case defer unsafe echo clone matches true false nil opaque . ^ ! : ; , ( ) { } [ ] < > = => += -= *= /= %= + - * / % == != <= >= && || | ~ & << >> &^ &= |= ^= <<= >>= &^= ++ -- <- ? ?. ?? |> ... @";
+
+fn sampleOf(r: *Random, name: string) string {
+	return match name {
+		"IDENT" => if r.below(20) == 0 { r.pick(oddNames) } else { r.pick(nameSamples) },
+		"TYPEIDENT" => r.pick(["A", "T", "Some", "List"]),
+		"INT" => r.pick(["0", "1", "42", "0xff"]),
+		"FLOAT" => "1.5",
+		"STRING" => r.pick(["\"s\"", "`raw`", "\";}\""]),
+		"CHAR" => r.pick(["'a'", "'}'"]),
+		"TEMPLATEHEAD" => "`t ${",
+		"TEMPLATEMIDDLE" => "} t ${",
+		"TEMPLATETAIL" => "} t`",
+		"ELEMENTOPENSTART" => "<",
+		"ELEMENTOPENEND" => ">",
+		"ELEMENTVOIDEND" => "/>",
+		"ELEMENTCLOSESTART" => "</",
+		"ELEMENTCLOSEEND" => ">",
+		"ELEMENTIDENT" => r.pick(["P", "Div", "ui.Card"]),
+		"ELEMENTATTR" => r.pick(["id", "class", "data-n", "for"]),
+		"ELEMENTTEXT" => r.pick(["text", "a, b;", " ( "]),
+		"FRAGMENTOPEN" => "<>",
+		"FRAGMENTCLOSE" => "</>",
+		_ => "",
+	};
+}
+
+struct Maker {
+	g: *Grammar,
+	random: *Random,
+	near: List<int>, // for each item, how far it is to the one to be reached
+	switches: List<bool>,
+	src: text.Builder = text.Builder(),
+	length: int = 0, // of src
+	last: int = -1, // the kind written last
+	tree: Tree = Tree(),
+	rules: int = 0, // the rules that are open
+	small: bool = false, // enough has been written: take the shortest way
+}
+
+const far = 1 << 30;
+
+// makeSentence returns a file made from the grammar that has the item target in it,
+// and the tree of it. near is from Grammar.waysTo(target).
+fn makeSentence(g: *Grammar, random: *Random, near: List<int>) (string, Tree) {
+	var m = Maker(g: g, random: random, near: near, switches: make(List<bool>, len(g.switches)));
+	val root = g.rules[g.ruleIds["SourceFile"]];
+	m.item(root.body, 0, true);
+	m.tree.finish(root.kind, 0, 0);
+	val n = len(m.tree.branches) - 1;
+	m.tree.branches[n].start = 0;
+	m.tree.branches[n].end = m.length;
+	return m.src.string(), m.tree;
+}
+
+impl Maker {
+	// item writes the item. toward says that the target is to be in it.
+	fn item(&self, i: int, base: int, toward: bool) {
+		val it = &self.g.items[i];
+		val aims = toward && self.near[i] < far;
+		// (At the target itself: what follows in it is free.)
+		val on = aims && self.near[i] > 0;
+		if !aims && self.length > 400 {
+			self.small = true;
+		}
+		match it.op {
+			Token => self.token(it),
+			Rule => {
+				val r = &self.g.rules[it.n];
+				val from = if r.part { base } else { len(self.tree.pending) };
+				self.rules++;
+				self.item(r.body, from, on);
+				self.rules--;
+				if r.kind >= 0 {
+					self.tree.finish(r.kind, from, self.length);
+				}
+			},
+			Seq => {
+				// One of the kids leads to the target.
+				var lead = -1;
+				if on {
+					for k in it.kids {
+						if self.near[k] < far && (lead < 0 || self.near[k] < self.near[lead]) {
+							lead = k;
+						}
+					}
+				}
+				for k in it.kids {
+					self.item(k, base, k == lead);
+				}
+			},
+			Alt => self.item(self.choose(it, on), base, on),
+			Maybe => if aims || self.more() {
+				self.item(it.kids[0], base, on);
+			},
+			Repeat | Op.List | Op.List1 => {
+				var n = 0;
+				for self.more() && n < 3 {
+					n++;
+				}
+				if aims || it.op == Op.List1 {
+					n = max(n, 1);
+				}
+				val lead = if on { self.random.below(n) } else { -1 };
+				for k in n {
+					if k > 0 && it.op != Op.Repeat {
+						self.write(self.g.comma, ",", self.g.comma);
+					}
+					self.item(it.kids[0], base, k == lead);
+				}
+				if n > 0 && it.op != Op.Repeat && self.random.below(6) == 0 {
+					self.write(self.g.comma, ",", self.g.comma);
+				}
+			},
+			Wrap => self.tree.finish(it.n, base, self.length),
+			With => {
+				val was = self.switches[it.n];
+				self.switches[it.n] = it.on;
+				self.item(it.kids[0], base, on);
+				self.switches[it.n] = was;
+			},
+			Look | Peek | On => {},
+		}
+	}
+
+	fn short(self) bool { self.small || self.rules > 60 }
+
+	// more decides whether to write what may be left out: seldom deep inside,
+	// or no expression would have an end.
+	fn more(&self) bool {
+		return !self.short() && self.random.below(4 + 2 * self.rules) < 2;
+	}
+
+	// choose returns one of the alternatives: one that leads to the target,
+	// or else one that the switches allow: the cheapest, or any.
+	fn choose(&self, it: *Item, on: bool) int {
+		var can: List<int> = [];
+		var best = far;
+		val cheap = self.short() || self.random.below(5) < 3;
+		for k in it.kids {
+			if !on && !self.open(k) {
+				continue;
+			}
+			// (Not always the nearest way: what is there may not fit.)
+			val cost = if on && self.near[k] < far && self.rules < 25 && self.random.below(4) == 0 { 0 } else if on { self.near[k] } else if cheap { self.g.items[k].cost } else { 0 };
+			if cost < best {
+				can = [];
+				best = cost;
+			}
+			if cost == best {
+				can.push(k);
+			}
+		}
+		return if len(can) == 0 { it.kids[0] } else { can[self.random.below(len(can))] };
+	}
+
+	// open reports whether the switches that the alternative asks first are
+	// as it wants them.
+	fn open(self, i: int) bool {
+		for k in self.g.items[i].kids {
+			val it = self.g.items[k];
+			if it.op == Op.On && self.switches[it.n] == it.negate {
+				return false;
+			}
+			if it.op != Op.On && it.op != Op.Look && it.op != Op.Peek {
+				break;
+			}
+		}
+		return true;
+	}
+
+	fn token(&self, it: *Item) {
+		if it.word != "" {
+			self.write(self.g.ident, it.word, it.kind);
+			return;
+		}
+		if it.split {
+			self.write(it.n, self.g.names.spelling[it.n], it.kind);
+			return;
+		}
+		// Any of the set that has a text.
+		var kinds: List<int> = [];
+		for k in len(self.g.names.tokens) {
+			if it.set.has(k) && (self.g.names.spelling.get(k).isSome() || sampleOf(self.random, self.g.names.tokens[k]) != "") {
+				kinds.push(k);
+			}
+		}
+		// (Names are what stands in most places that allow them.)
+		var kind = kinds[self.random.below(len(kinds))];
+		if len(kinds) > 3 && it.set.has(self.g.ident) && self.random.below(3) > 0 {
+			kind = self.g.ident;
+		}
+		val s = match self.g.names.spelling.get(kind) {
+			Some(s) => s,
+			None => sampleOf(self.random, self.g.names.tokens[kind]),
+		};
+		self.write(kind, s, it.kind);
+	}
+
+	// write adds a token after what may stand between it and the one before.
+	fn write(&self, kind: int, s: string, retag: int) {
+		val gap = self.gap(kind, s);
+		self.src.add(gap);
+		self.src.add(s);
+		val start = self.length + len(gap);
+		self.length = start + len(s);
+		self.last = kind;
+		self.tree.push(Tok(kind: if retag >= 0 { retag } else { kind }, start: start, end: self.length));
+	}
+
+	fn gap(&self, kind: int, s: string) string {
+		if self.last < 0 {
+			return "";
+		}
+		// Between tags, white space is text.
+		val before = self.g.names.tokens[self.last];
+		match self.g.names.tokens[kind] {
+			"ELEMENTTEXT" | "ELEMENTOPENSTART" | "FRAGMENTOPEN" | "FRAGMENTCLOSE" | "ELEMENTCLOSESTART" | "ELEMENTCLOSEEND" | "ELEMENTIDENT" => return "",
+			_ => {},
+		}
+		match before {
+			"ELEMENTTEXT" | "ELEMENTOPENEND" | "FRAGMENTOPEN" | "ELEMENTVOIDEND" | "ELEMENTCLOSEEND" | "FRAGMENTCLOSE" => return "",
+			_ => {},
+		}
+		if s.startsWith("}") && before.startsWith("TEMPLATE") {
+			return "";
+		}
+		val n = self.random.below(25);
+		if n < 3 {
+			return ["\n", "\n\t", " // c\n"][n];
+		}
+		if n == 3 {
+			return " /* c */ ";
+		}
+		// (Two words need something between.)
+		if n < 8 && !(isWordByte(s[0]) && len(self.g.names.spelling.get(self.last).unwrap("a")) > 1) {
+			return "";
+		}
+		return " ";
+	}
+}
+
+impl Grammar {
+	// sites returns the places where the grammar has a choice, in the rules
+	// that the file's rule can reach: each alternative, and each part that
+	// may be left out or repeated.
+	fn sites(self) List<int> {
+		var out: List<int> = [];
+		val seen = make(List<bool>, len(self.items));
+		var todo = [self.rules[self.ruleIds["SourceFile"]].body];
+		for val Some(i) = todo.pop() {
+			if seen[i] {
+				continue;
+			}
+			seen[i] = true;
+			val it = self.items[i];
+			match it.op {
+				Rule => todo.push(self.rules[it.n].body),
+				Look | Peek => continue,
+				Alt => for k in it.kids {
+					// (What is taken out before the parser is not reached.)
+					if self.items[k].mark != "foreign" {
+						out.push(k);
+						todo.push(k);
+					}
+				},
+				Maybe | Repeat | Op.List | Op.List1 => {
+					out.push(i);
+					todo.push(it.kids[0]);
+				},
+				_ => for k in it.kids {
+					todo.push(k);
+				},
+			}
+		}
+		out.sortBy((a, b) => a - b);
+		return out;
+	}
+
+	// unmarked reports for each item whether a program can have it: whether
+	// it can be reached, and read, without a form that is marked.
+	fn unmarked(self) List<bool> {
+		// can says that an item can be read without one. All can, until the
+		// parts say otherwise.
+		val can = make(List<bool>, len(self.items));
+		for i, _ in can {
+			can[i] = true;
+		}
+		var changed = true;
+		for changed {
+			changed = false;
+			for i, it in self.items {
+				val still = match it.op {
+					Rule => can[self.rules[it.n].body],
+					Seq => ["", "elements"].contains(it.mark) && it.kids.all(k => can[k]),
+					Alt => it.kids.any(k => can[k]),
+					// (Of a part that may be left out: whether it need not be.)
+					Maybe | Repeat | Op.List | List1 | With => can[it.kids[0]],
+					_ => true,
+				};
+				if can[i] && !still && !(it.op == Op.Seq && it.mark == "" && self.onlyOptional(it, can)) {
+					can[i] = false;
+					changed = true;
+				}
+			}
+		}
+		val seen = make(List<bool>, len(self.items));
+		var todo = [self.rules[self.ruleIds["SourceFile"]].body];
+		for val Some(i) = todo.pop() {
+			val it = self.items[i];
+			if seen[i] || !can[i] {
+				continue;
+			}
+			seen[i] = true;
+			match it.op {
+				Rule => todo.push(self.rules[it.n].body),
+				Look | Peek => {},
+				_ => for k in it.kids {
+					todo.push(k);
+				},
+			}
+		}
+		return seen;
+	}
+
+	// onlyOptional reports whether all that cannot be read in the sequence
+	// may be left out.
+	fn onlyOptional(self, it: Item, can: List<bool>) bool {
+		return it.kids.all(k => can[k] || [Op.Maybe, Op.Repeat, Op.List].contains(self.items[k].op));
+	}
+
+	// ruleAt returns the name of the rule that the line is in.
+	fn ruleAt(self, line: int) string {
+		var name = "";
+		for r in self.rules {
+			if r.line <= line {
+				name = r.name;
+			}
+		}
+		return name;
+	}
+
+	// waysTo returns for each item how many steps lead from it to target.
+	fn waysTo(self, users: List<List<int>>, target: int) List<int> {
+		val near = make(List<int>, len(self.items));
+		for i, _ in near {
+			near[i] = far;
+		}
+		near[target] = 0;
+		var row = [target];
+		var steps = 0;
+		for len(row) > 0 {
+			steps++;
+			var next: List<int> = [];
+			for i in row {
+				for u in users[i] {
+					if near[u] == far {
+						near[u] = steps;
+						next.push(u);
+					}
+				}
+			}
+			row = next;
+		}
+		return near;
+	}
+
+	// users returns for each item those that it is a part of.
+	fn users(self) List<List<int>> {
+		var out: List<List<int>> = [];
+		for _ in self.items {
+			out.push([]);
+		}
+		for i, it in self.items {
+			match it.op {
+				Rule => out[self.rules[it.n].body].push(i),
+				Look | Peek => {},
+				_ => for k in it.kids {
+					if self.items[k].mark != "foreign" {
+						out[k].push(i);
+					}
+				},
+			}
+		}
+		return out;
+	}
+}

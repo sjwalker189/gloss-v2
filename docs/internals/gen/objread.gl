@@ -1,0 +1,812 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The reader that proves reference page R.26: it reads whole archives with
+// the offsets, sizes and numbers of the page's tables, and nothing else.
+// What it cannot account for, to the last byte, is an error. The other
+// pages on objects (relocations, kinds of symbols, shared numbers) hold
+// their tables to what it finds.
+
+import std.crypto.sha256;
+import std.fmt;
+import std.fs;
+import std.regex;
+import std.slices;
+import std.sync;
+import std.text;
+
+fn init() {
+	areas.push(Area(name: "objread", whole: [Whole(name: "every record of the archives, by R.26", holds: ["reloc-weak", "objread-text"], slow: true, run: objreadAll)]));
+}
+
+// ObjreadLayout is the page's tables as the reader uses them.
+struct ObjreadLayout {
+	at: Map<string, (int, int)>, // the offset and size of a field: "Relocs.Add"
+	size: Map<string, int>, // of a whole record
+	blocks: Map<string, int>, // the number of a block
+	entry: List<int>, // the size of an entry, by the block's number
+	packages: Map<string, int>, // the numbers that stand for no package
+	flags: Map<string, List<(int, string)>>, // the bits, by the table's groups
+	aux: List<string>,
+	kinds: List<string>,
+	relocs: Map<int, string>,
+	written: Map<string, string>, // what stands in a field of a member's header, and the magic of an object
+	texts: List<List<string>>, // the lines of text of a member: its name, and the pieces
+	builtins: List<string>,
+	builtinAbis: List<int>,
+}
+
+fn objreadLayout(s: *Site) Result<ObjreadLayout, string> {
+	val rows = (name: string) => s.tableOf(name).okOr(`the table ${name} cannot be made`).map(t => t.rows.rows);
+	val number = (w: string) => int.parse(w).mapErr(e => `${w} is not a number`);
+	var l = ObjreadLayout(at: {}, size: {}, blocks: {}, entry: [], packages: {}, flags: {}, aux: [], kinds: [], relocs: {}, written: {}, texts: [], builtins: [], builtinAbis: []);
+	for r in rows("objfile-records")? {
+		val at, size = number(r.cells[0])?, number(r.cells[1])?;
+		// The fields fill the record, and a reference has the size of its own.
+		if at != l.size.get(r.group).unwrap(0) || size != l.size.get(r.cells[3]).unwrap(size) {
+			return Err(`${r.key} is ${size} bytes at ${at}, after ${l.size.get(r.group).unwrap(0)}`);
+		}
+		l.at[r.key] = (at, size);
+		if r.key == "Header.Magic" {
+			l.written["Magic"] = unescape(codeOf(r.cells[4]).first().unwrap(""));
+		}
+		l.size[r.group] = max(l.size.get(r.group).unwrap(0), at + size);
+	}
+	for r in rows("objfile-member")? {
+		l.at["member." + r.key] = (number(r.cells[0])?, number(r.cells[1])?);
+		if val Some(word) = codeOf(r.cells[4]).first() {
+			l.written[r.key] = word;
+		}
+	}
+	for r in rows("objfile-blocks")? {
+		l.blocks[r.cells[1]] = number(r.cells[0])?;
+		l.entry.push(number(r.cells[2])?);
+		if l.size.get(r.key).unwrap(l.entry[len(l.entry) - 1]) != l.entry[len(l.entry) - 1] {
+			return Err(`an entry of ${r.key} is ${l.entry[len(l.entry) - 1]} bytes, and its fields ${l.size[r.key]}`);
+		}
+	}
+	for r in rows("objfile-packages")? {
+		l.packages[r.key] = number(r.cells[0])?;
+	}
+	for r in rows("objfile-flags")? {
+		var some = l.flags.get(r.group).unwrap([]);
+		some.push((objreadHex(r.cells[0]), r.key));
+		l.flags[r.group] = some;
+	}
+	l.aux = (rows("objfile-aux")?).map(r => r.key).collect();
+	l.kinds = (rows("symkind-object")?).map(r => r.key).collect();
+	for name in ["reloc-types", "reloc-markers", "reloc-rare", "reloc-others"] {
+		for r in rows(name)? {
+			l.relocs[number(r.cells[0])?] = r.key;
+		}
+	}
+	for r in rowsOf(s.pages, "objread-text")? {
+		l.texts.push([codeOf(r[0]).first().unwrap(""), ...codeOf(r[1]).map(unescape).collect()]);
+	}
+	val src = sourceOf(s.root, "compiler/lib/internal/goobj/builtinlist.gl")?;
+	for line in src.lines() {
+		if val Some(rest) = line.cutPrefix("\t(\"") {
+			val name, abi = rest.cutLast("\", ").unwrap(("", ""));
+			l.builtins.push(name);
+			l.builtinAbis.push(int.parse(abi.cut(")").unwrap(("", "")).0).unwrap(-1));
+		}
+	}
+	return Ok(l);
+}
+
+// objreadInverted is the hash that the toolchain makes of a text that is
+// there whole: SHA-256 with its first byte inverted.
+fn objreadInverted(b: Bytes) Bytes {
+	val h = sha256.sum(b);
+	return Bytes([u8(h[0] ^ 0xff), ...h[1:]]);
+}
+
+// objreadHex is the number that text such as 0x1f writes.
+fn objreadHex(s: string) int {
+	var n = 0;
+	for var i = 2; i < len(s); i++ {
+		n = n * 16 + "0123456789abcdef".indexOf(s[i:i + 1]).unwrap(0);
+	}
+	return n;
+}
+
+// objreadText holds the lines of text of a member, without the first, to
+// the page's table: one of its rows has to be the whole of them.
+fn objreadText(l: *ObjreadLayout, member: string, program: bool, s: string) bool {
+	val name = if member.contains("_go_") || member.contains("PKGDEF") { member } else { "" };
+	val id = s.cut("build id \"").map(c => c.1).unwrap("").cut("\"").map(c => c.0).unwrap("");
+	return l.texts.any(row => {
+		if row[0] != name {
+			return false;
+		}
+		var rest = s;
+		for p in row[1:] {
+			if p == "main\n" && !program || p.startsWith("build id ") && id == "" {
+				continue;
+			}
+			if p == "LIST" {
+				val line = rest.cut("\n").map(c => c.0).unwrap("");
+				if !line.startsWith("[[\"") || !line.endsWith("\"]]") {
+					return false;
+				}
+				rest = rest[len(line):];
+			} else if val Some(more) = rest.cutPrefix(p.replace("ID", id)) {
+				rest = more;
+			} else {
+				return false;
+			}
+		}
+		return rest == "";
+	});
+}
+
+// ObjreadObject is one object in an archive.
+struct ObjreadObject {
+	l: *ObjreadLayout,
+	path: string, // of its package
+	member: string,
+	raw: Blob,
+	start: int, // where its member starts in the archive, with lines of text
+	base: int, // where it starts itself
+	blocks: List<int>, // the offset of each block in the archive
+	wrong: List<string>,
+	seen: Map<string, bool>, // the flags, kinds, types and numbers it has
+	strings: Map<int, int>, // the strings that are referred to: offset, length
+	abroad: Map<(int, int), bool>, // the symbols of other packages that are
+}
+
+// objreadOpen reads the header of an object that ends at an offset.
+fn objreadOpen(l: *ObjreadLayout, path: string, member: string, raw: Blob, start: int, base: int, end: int) ObjreadObject {
+	var o = ObjreadObject(l: l, path: path, member: member, raw: raw, start: start, base: base, blocks: [], wrong: [], seen: {}, strings: {}, abroad: {});
+	val at, size = l.at["Header.Offsets"];
+	for i in size / 4 {
+		o.blocks.push(base + raw.int(base + at + 4 * i, 4));
+	}
+	if o.blocks[len(o.blocks) - 1] != end {
+		o.bad(`its blocks end at ${o.blocks[len(o.blocks) - 1]}, and it at ${end}`);
+	}
+	for i in len(o.blocks) - 1 {
+		val n = o.blocks[i + 1] - o.blocks[i];
+		if n < 0 || n % l.entry[i] != 0 {
+			o.bad(`block ${i} has ${n} bytes, and an entry ${l.entry[i]}`);
+		}
+	}
+	return o;
+}
+
+impl ObjreadObject {
+	fn bad(&self, what: string) {
+		if len(self.wrong) < 5 {
+			self.wrong.push(`${self.path}, ${self.member}: ${what}`);
+		}
+	}
+
+	// field is a number in a record: self.field(at, "Relocs.Off").
+	fn field(&self, record: int, name: string) int {
+		val at, size = self.l.at[name];
+		if size < 1 || size > 8 || record < 0 || record + at + size > len(self.raw.b) {
+			self.bad(`${name}, ${size} bytes at ${record + at}, is outside the archive`);
+			return 0;
+		}
+		return self.raw.int(record + at, size);
+	}
+
+	// count is the number of entries of a block, and entry the offset of
+	// one.
+	fn count(&self, block: string) int {
+		val i = self.l.blocks[block];
+		return (self.blocks[i + 1] - self.blocks[i]) / self.l.entry[i];
+	}
+
+	fn entry(&self, block: string, i: int) int {
+		val b = self.l.blocks[block];
+		return self.blocks[b] + i * self.l.entry[b];
+	}
+
+	// textAt is the text that a string of 8 bytes leads to.
+	fn textAt(&self, at: int) string {
+		val n = self.field(at, "string.Length");
+		val from = self.field(at, "string.Offset");
+		val first = self.l.size["Header"];
+		if n == 0 {
+			return "";
+		}
+		if from < first || self.base + from + n > self.blocks[0] {
+			self.bad(`a string of ${n} bytes at ${from}, outside the strings`);
+			return "";
+		}
+		if self.strings.get(from).unwrap(n) != n {
+			self.bad(`two strings begin at ${from}`);
+		}
+		self.strings[from] = n;
+		return self.raw.text(self.base + from, n);
+	}
+
+	// index is what an index block says of the i-th symbol: where its
+	// relocations, auxiliary symbols or data begin, and where they end.
+	fn index(&self, block: string, i: int) (int, int) {
+		val at = self.entry(block, i);
+		return self.raw.int(at, 4), self.raw.int(at + 4, 4);
+	}
+
+	// defined is the number of symbols that the object defines: four
+	// blocks, one after the other, with one numbering.
+	fn defined(&self) int {
+		return self.count("SymbolDefs") + self.count("Hashed64Defs") + self.count("HashedDefs") + self.count("NonPkgDefs");
+	}
+
+	fn nameOf(&self, i: int) string {
+		return self.textAt(self.entry("SymbolDefs", i) + self.l.at["SymbolDefs.Name"].0);
+	}
+
+	fn kindOf(&self, i: int) string {
+		return self.l.kinds.get(self.field(self.entry("SymbolDefs", i), "SymbolDefs.Type")).unwrap("?");
+	}
+
+	fn dataOf(&self, i: int) Bytes {
+		val from, to = self.index("DataIndex", i);
+		val at = self.entry("Data", 0);
+		return self.raw.b[at + from:at + to];
+	}
+
+	// symbol follows a reference of 8 bytes to a symbol. It returns the
+	// number of the record in this object, or -1 for a symbol that has
+	// none here: one of another package, a built-in one, or no symbol.
+	fn symbol(&self, at: int) int {
+		val p = self.field(at, "symbol.PkgIdx");
+		val i = self.field(at, "symbol.SymIdx");
+		val special = self.l.packages;
+		var first = 0;
+		var n = 0;
+		if p == special["Invalid"] {
+			if i != 0 {
+				self.bad(`a reference to no symbol has the index ${i}`);
+			}
+			return -1;
+		} else if p == special["Builtin"] {
+			if i >= len(self.l.builtins) {
+				self.bad(`a reference to the built-in symbol ${i}`);
+			}
+			return -1;
+		} else if p == special["Self"] {
+			n = self.count("SymbolDefs");
+		} else if p == special["Hashed64"] {
+			first = self.count("SymbolDefs");
+			n = self.count("Hashed64Defs");
+		} else if p == special["Hashed"] {
+			first = self.count("SymbolDefs") + self.count("Hashed64Defs");
+			n = self.count("HashedDefs");
+		} else if p == special["None"] {
+			first = self.defined() - self.count("NonPkgDefs");
+			n = self.count("NonPkgDefs") + self.count("NonPkgRefs");
+		} else if p < self.count("PkgIndex") {
+			self.abroad[(p, i)] = true;
+			return -1;
+		} else {
+			self.bad(`a reference to a symbol of the package ${p}`);
+			return -1;
+		}
+		if i >= n {
+			self.bad(`a reference to the symbol ${i} of ${n}`);
+			return -1;
+		}
+		return first + i;
+	}
+
+	// bits notes the flags that are set, and refuses one without a name.
+	fn bits(&self, n: int, group: string) {
+		var left = n;
+		for f in self.l.flags[group] {
+			if n & f.0 != 0 {
+				self.seen["flag " + f.1] = true;
+				left &^= f.0;
+			}
+		}
+		if left != 0 {
+			self.bad(`the bits ${left} of the ${group} have no name`);
+		}
+	}
+
+	// readAll reads every record.
+	fn readAll(&self) {
+		self.header();
+		for i in self.defined() + self.count("NonPkgRefs") {
+			self.record(i);
+		}
+		for block, to in {"RelocIndex": "Relocs", "AuxIndex": "Aux", "DataIndex": "Data"} {
+			// One entry for each symbol and one more: from 0, never down,
+			// to the number of entries of the block that it is for.
+			val n = self.count(block);
+			if n != self.defined() + 1 {
+				self.bad(`${block} has ${n} entries for ${self.defined()} symbols`);
+				return;
+			}
+			var last = 0;
+			for i in n {
+				val x = self.raw.int(self.entry(block, i), 4);
+				if x < last || i == 0 && x != 0 || i == n - 1 && x != self.count(to) {
+					self.bad(`${block}: entry ${i} is ${x} after ${last}, and ${to} has ${self.count(to)}`);
+					return;
+				}
+				last = x;
+			}
+		}
+		for i in self.defined() {
+			self.relocations(i);
+			self.auxiliary(i);
+		}
+		self.hashes();
+		self.others();
+	}
+
+	// header reads the header and the blocks before the symbols.
+	fn header(&self) {
+		if self.raw.text(self.base, self.l.at["Header.Magic"].1) != self.l.written["Magic"] {
+			self.bad("it does not begin with the magic");
+		}
+		self.bits(self.field(self.base, "Header.Flags"), "Flags of the object");
+		for i in self.count("PkgIndex") {
+			if (self.textAt(self.entry("PkgIndex", i)) == "") != (i == 0) {
+				self.bad(`the package ${i} has the wrong name`);
+			}
+		}
+		for i in self.count("Files") {
+			_ = self.textAt(self.entry("Files", i));
+		}
+		for i in self.count("Autolib") {
+			_ = self.textAt(self.entry("Autolib", i));
+		}
+	}
+
+	// record reads the i-th symbol, a definition or, at the end, a
+	// reference by name.
+	fn record(&self, i: int) {
+		val at = self.entry("SymbolDefs", i);
+		val here = i < self.defined();
+		val name = self.nameOf(i);
+		val kind = self.field(at, "SymbolDefs.Type");
+		if kind >= len(self.l.kinds) || here && kind == 0 {
+			self.bad(`${name} has the kind ${kind}`);
+			return;
+		}
+		if here {
+			self.seen["kind " + self.l.kinds[kind]] = true;
+			val block = if i < self.count("SymbolDefs") {
+				"own"
+			} else if i < self.count("SymbolDefs") + self.count("Hashed64Defs") {
+				"short hash"
+			} else if i < self.defined() - self.count("NonPkgDefs") {
+				"hash"
+			} else {
+				"by name"
+			};
+			val pattern = symkindPattern(name);
+			self.seen[`name ${pattern}: ${self.l.kinds[kind]}`] = true;
+			self.seen[`block ${pattern}: ${block}`] = true;
+		}
+		val abi = self.field(at, "SymbolDefs.ABI");
+		if abi > 1 && abi != 0xffff {
+			self.bad(`${name} has the calling convention ${abi}`);
+		}
+		self.bits(self.field(at, "SymbolDefs.Flag"), "Flag of a symbol");
+		self.bits(self.field(at, "SymbolDefs.Flag2"), "Flag2 of a symbol");
+		val align = self.field(at, "SymbolDefs.Align");
+		if align & (align - 1) != 0 {
+			self.bad(`${name} is aligned to ${align}`);
+		}
+		if val Some(sum) = name.cutPrefix("gclocals·") {
+			if here && hexOf(text.decodeBase64(sum).unwrap(Bytes(""))) != hexOf(objreadInverted(self.dataOf(i))[:16]) {
+				self.bad(`${name} is not named by the hash of its contents`);
+			}
+		}
+		// (Two symbols that name the package and the compiler to the linker
+		// have data and the size 0.)
+		if here && len(self.dataOf(i)) > self.field(at, "SymbolDefs.Size") && !name.startsWith("go:cuinfo.") {
+			self.bad(`${name} has more data than its size`);
+		}
+	}
+
+	// relocations reads those of the i-th symbol: inside it, in the order
+	// of their offsets.
+	fn relocations(&self, i: int) {
+		val from, to = self.index("RelocIndex", i);
+		val size = self.field(self.entry("SymbolDefs", i), "SymbolDefs.Size");
+		var last = 0;
+		for var k = from; k < to; k++ {
+			val r = self.entry("Relocs", k);
+			val typ = self.field(r, "Relocs.Type");
+			val off = self.field(r, "Relocs.Off");
+			val name = self.l.relocs.get(typ & 0x7fff).unwrap("");
+			if name == "" {
+				self.bad(`${self.nameOf(i)} has a relocation of the type ${typ}`);
+			}
+			self.seen[`reloc ${name} ${self.field(r, "Relocs.Size")}${if typ >= 0x8000 { " weak" } else { "" }}`] = true;
+			if off < last || off + self.field(r, "Relocs.Size") > size {
+				self.bad(`${self.nameOf(i)} of ${size} bytes has a relocation at ${off} after ${last}`);
+			}
+			last = off;
+			_ = self.symbol(r + self.l.at["Relocs.Sym"].0);
+		}
+	}
+
+	// auxiliary reads the auxiliary symbols of the i-th: their types never
+	// go down but for Pcdata, which is last.
+	fn auxiliary(&self, i: int) {
+		val from, to = self.index("AuxIndex", i);
+		var last = 0;
+		var infos = 0;
+		var datas = 0;
+		for var k = from; k < to; k++ {
+			val a = self.entry("Aux", k);
+			val typ = self.field(a, "Aux.Type");
+			if typ >= len(self.l.aux) || typ < last {
+				self.bad(`${self.nameOf(i)} has an auxiliary symbol of the type ${typ} after ${last}`);
+				return;
+			}
+			last = typ;
+			self.seen["aux " + self.l.aux[typ]] = true;
+			val x = self.symbol(a + self.l.at["Aux.Sym"].0);
+			if self.l.aux[typ] == "Funcdata" {
+				// (Those before the last may be missing.)
+				if x >= 0 {
+					self.seen[`funcdata ${datas} ${symkindPattern(self.nameOf(x))}`] = true;
+				}
+				datas++;
+			}
+			if self.l.aux[typ] == "FuncInfo" {
+				infos++;
+				val d, end = self.index("DataIndex", x);
+				self.function(self.nameOf(i), self.entry("Data", d), end - d);
+			}
+		}
+		if infos != (if self.kindOf(i).startsWith("STEXT") { 1 } else { 0 }) {
+			self.bad(`${self.nameOf(i)}, ${self.kindOf(i)}, has ${infos} FuncInfo`);
+		}
+	}
+
+	// function reads the FuncInfo of a function, the data of a symbol of
+	// its own: size bytes at an offset.
+	fn function(&self, name: string, at: int, size: int) {
+		val files = self.field(at, "FuncInfo.number of file");
+		val calls = self.field(at + 4 * files, "FuncInfo.number of inlTree");
+		val head = self.l.size["FuncInfo"];
+		val node = self.l.size["InlTreeNode"];
+		if head + 4 * files + node * calls != size {
+			self.bad(`the FuncInfo of ${name} has ${size} bytes for ${files} files and ${calls} calls`);
+			return;
+		}
+		if self.field(at, "FuncInfo.padding 1") != 0 || self.field(at, "FuncInfo.padding 2") != 0 {
+			self.bad(`the FuncInfo of ${name} has padding that is not 0`);
+		}
+		self.seen[`funcID ${self.field(at, "FuncInfo.funcID")} ${name}`] = true;
+		self.seen[`funcFlag ${self.field(at, "FuncInfo.funcFlag")} ${name}`] = true;
+		var last = -1;
+		for i in files {
+			val f = self.raw.int(at + self.l.at["FuncInfo.number of inlTree"].0 + 4 * i, 4);
+			if f <= last || f >= self.count("Files") {
+				self.bad(`the FuncInfo of ${name} names the file ${f} after ${last}`);
+			}
+			last = f;
+		}
+		for i in calls {
+			val c = at + head + 4 * files + node * i;
+			val parent = int(i32(self.field(c, "InlTreeNode.parent")));
+			if parent < -1 || parent >= i || self.field(c, "InlTreeNode.file") >= self.count("Files") {
+				self.bad(`${name}: the inlined call ${i} is in the call ${parent}`);
+			}
+			_ = self.symbol(c + self.l.at["InlTreeNode.Func.pkgIdx"].0);
+		}
+	}
+
+	// hashes compares a short hash with the data that it is.
+	fn hashes(&self) {
+		if self.count("Hash64") != self.count("Hashed64Defs") || self.count("Hash") != self.count("HashedDefs") {
+			self.bad("the hashes are not as many as the symbols");
+			return;
+		}
+		for i in self.count("Hash64") {
+			val h = self.entry("Hash64", i);
+			val d = self.dataOf(self.count("SymbolDefs") + i);
+			for k in 8 {
+				if self.raw.b[h + k] != d.get(k).unwrap(0) {
+					self.bad(`the short hash ${i} is not the data`);
+					return;
+				}
+			}
+		}
+	}
+
+	// others reads the blocks on symbols of other packages.
+	fn others(&self) {
+		if self.count("RefFlags") > 0 {
+			self.bad("it has flags of other packages' symbols, and the page says that none has");
+		}
+		for i in self.count("RefFlags") {
+			val at = self.entry("RefFlags", i);
+			_ = self.symbol(at + self.l.at["RefFlags.Sym"].0);
+			self.bits(self.field(at, "RefFlags.Flag"), "Flag of a symbol");
+			self.bits(self.field(at, "RefFlags.Flag2"), "Flag2 of a symbol");
+		}
+		for i in self.count("RefNames") {
+			val at = self.entry("RefNames", i);
+			_ = self.symbol(at + self.l.at["RefNames.Sym"].0);
+			_ = self.textAt(at + self.l.at["RefNames.Name"].0);
+		}
+	}
+
+	// stringsFit holds the strings to each other: from the header to the
+	// first block, each begins where the one before it ends. The names of
+	// inlined functions of other packages stand among them, though no
+	// record of this object leads to them: more has these.
+	fn stringsFit(&self, more: List<string>) {
+		var left: Map<string, bool> = {};
+		for m in more {
+			left[m] = true;
+		}
+		val from = slices.sorted(self.strings.keys());
+		val end = self.blocks[0] - self.base;
+		var at = self.l.size["Header"];
+		for i in len(from) + 1 {
+			val next = if i < len(from) { from[i] } else { end };
+			for at < next {
+				val here = self.raw.text(self.base + at, next - at);
+				var name = "";
+				for m, _ in left {
+					if here.startsWith(m) && len(m) > len(name) {
+						name = m;
+					}
+				}
+				if name == "" {
+					self.bad(`nothing leads to the bytes from ${at} to ${next} of the strings, ${text.quote(here[:min(60, len(here))])}`);
+					return;
+				}
+				delete(left, name);
+				at += len(name);
+			}
+			if at != next {
+				self.bad(`the strings before ${next} end at ${at}`);
+				return;
+			}
+			at += if i < len(from) { self.strings[from[i]] } else { 0 };
+		}
+	}
+}
+
+// objreadArchive reads a whole archive: its members, and in each the lines
+// of text and the object. The export data in the first is left alone:
+// page R.7 is on that.
+fn objreadArchive(l: *ObjreadLayout, path: string, raw: Blob) (List<ObjreadObject>, List<string>) {
+	var objects: List<ObjreadObject> = [];
+	var wrong: List<string> = [];
+	if raw.text(0, 8) != "!<arch>\n" {
+		return objects, [`${path}: not an archive`];
+	}
+	var first = "";
+	val word = (at: int, name: string) => {
+		val off, size = l.at["member." + name];
+		return raw.text(at + off, size).trimEnd();
+	};
+	var at = 8;
+	var print = "";
+	for at < len(raw.b) {
+		val name = word(at, "name");
+		val size = int.parse(word(at, "size")).unwrap(-1);
+		if word(at, "magic") != "`" || size < 0 || at + 60 + size > len(raw.b) {
+			return objects, wrong.concat([`${path}: no member at ${at}`]);
+		}
+		for f in ["date", "uid", "gid", "mode"] {
+			val want = l.written.get(f).unwrap("");
+			if word(at, f) != want {
+				wrong.push(`${path}, ${name}: ${f} is ${word(at, f)}, not ${want}`);
+			}
+		}
+		val from, end = at + 60, at + 60 + size;
+		if !raw.text(from, min(size, 10)).startsWith("go object ") {
+			wrong.push(`${path}, ${name}: not a member that Gloss writes`);
+		} else if name == "__.PKGDEF" {
+			val head = raw.text(from, min(size, 400));
+			first = head.cut("\n").unwrap(("", "")).0;
+			val lines = head.cut("$$B\n").map(c => c.0 + "$$B\n").unwrap("");
+			if !objreadText(l, name, path == "main", lines.cut("\n").unwrap(("", "")).1) || raw.text(from + len(lines), 1) != "u" || raw.text(end - 4, 4) != "\n$$\n" {
+				wrong.push(`${path}, ${name}: not lines of text and export data`);
+			}
+			print = hexOf(raw.b[end - 12:end - 4]);
+			if print != hexOf(sha256.sum(raw.b[from + len(lines) + 1:end - 12])[:8]) {
+				wrong.push(`${path}, ${name}: the fingerprint is not the hash of the export data before it`);
+			}
+		} else {
+			// The object begins after a line that is only "!".
+			var i = from;
+			for i < end && raw.text(i, 3) != "\n!\n" {
+				i++;
+			}
+			val line, more = raw.text(from, i + 3 - from).cut("\n").unwrap(("", ""));
+			if line != first || !objreadText(l, name, path == "main", more) {
+				wrong.push(`${path}, ${name}: its lines of text are not those of the page, ${text.quote(more[:min(200, len(more))])}`);
+			}
+			val o = objreadOpen(l, path, name, raw, from, i + 3, end);
+			// The fingerprint is the end of the export data, or none.
+			val f = o.base + l.at["Header.Fingerprint"].0;
+			val has = hexOf(raw.b[f:f + 8]);
+			if has != (if name == "_go_.o" { print } else { hexOf(Bytes("\x00\x00\x00\x00\x00\x00\x00\x00")) }) {
+				wrong.push(`${path}, ${name}: the fingerprint ${has} is not that of the export data`);
+			}
+			if len(o.wrong) == 0 {
+				o.readAll();
+			}
+			wrong.push(...o.wrong);
+			objects.push(o);
+		}
+		if size % 2 == 1 && raw.b[end] != 0 {
+			wrong.push(`${path}, ${name}: the byte that fills up is not 0`);
+		}
+		at = end + size % 2;
+	}
+	return objects, wrong;
+}
+
+// objreadList is the archives of a program and what it imports, or of
+// packages of the tree, for a machine: their paths and files.
+fn objreadList(s: *Site, machine: string, all: bool) Result<List<(string, string)>, string> {
+	var out: List<(string, string)> = [];
+	var cfg = "";
+	if all {
+		val r = s.lab.command(s.root, machine, "gloss", "list", "-trimpath", "-deps", "-export", "-f", "{{if .Export}}packagefile {{.ImportPath}}={{.Export}}{{end}}", "gloss/std/...", "runtime").run().mapErr(e => `the packages of std for ${machine}: ${failure(e)}`)?;
+		cfg = r.stdout;
+	} else {
+		cfg = fs.readText(fs.join(s.lab.place(programFile)?, s.lab.imports(programFile, machine)?)).mapErr(e => e.error())?;
+		out.push(("main", s.lab.archive(programFile, machine, [])?));
+	}
+	for l in cfg.lines() {
+		if val Some(p) = l.trimPrefix("packagefile ").cut("=") {
+			out.push(p);
+		}
+	}
+	return Ok(out);
+}
+
+// ObjreadSet is what a set of archives holds.
+struct ObjreadSet {
+	objects: List<ObjreadObject>,
+	wrong: List<string>,
+	seen: Map<string, bool>,
+	bytes: int,
+	imports: Map<string, List<string>>, // the functions of shared libraries: the name here, and those there. (Two packages may give one name to different ones: the linker takes one of them for both.)
+}
+
+// objreadSet reads archives, several at once, and then compares what they
+// say of each other.
+fn objreadSet(l: *ObjreadLayout, files: List<(string, string)>) ObjreadSet {
+	var set = ObjreadSet(objects: [], wrong: [], seen: {}, bytes: 0, imports: {});
+	val read = match sync.mapAll<(string, string), (List<ObjreadObject>, List<string>, int), string>(files, f => {
+		val raw = readRaw(f.1)?;
+		val objects, wrong = objreadArchive(l, f.0, raw);
+		return Ok((objects, wrong, len(raw.b)));
+	}) {
+		Ok(r) => r,
+		Err(e) => return ObjreadSet(objects: [], wrong: [e], seen: {}, bytes: 0, imports: {}),
+	};
+	val imported = regex.must(`\["cgo_import_dynamic","(\w+)","(\w+)",`);
+	for r in read {
+		for o in r.0 {
+			// (They are named in lines of text before the object.)
+			val head = o.raw.b[o.start:o.base];
+			for m in imported.findAll(string(head)) {
+				val name = m.groupAt(1).unwrap("");
+				set.imports[name] = set.imports.get(name).unwrap([]).concat(["_" + m.groupAt(2).unwrap("")]);
+			}
+		}
+		set.objects.push(...r.0);
+		set.wrong.push(...r.1);
+		set.bytes += r.2;
+		for o in r.0 {
+			for k, _ in o.seen {
+				set.seen[k] = true;
+			}
+		}
+	}
+	// The first object of a package is the compiler's, which others refer
+	// to: by the number of a symbol, and with the fingerprint.
+	var first: Map<string, ObjreadObject> = {};
+	for o in set.objects {
+		if first.get(o.path).isNone() {
+			first[o.path] = o;
+		}
+	}
+	for k in len(set.objects) {
+		val o = &set.objects[k];
+		for i in o.count("Autolib") {
+			val at = o.entry("Autolib", i);
+			val path = o.textAt(at);
+			if val Some(other) = first.get(path) {
+				val a = at + l.at["Autolib.Fingerprint"].0;
+				val b = other.base + l.at["Header.Fingerprint"].0;
+				if hexOf(o.raw.b[a:a + 8]) != hexOf(other.raw.b[b:b + 8]) {
+					set.wrong.push(`${o.path} was compiled with another ${path}`);
+				}
+			}
+		}
+		var more: List<string> = [];
+		for r, _ in o.abroad {
+			val path = o.textAt(o.entry("PkgIndex", r.0));
+			if val Some(other) = first.get(path) {
+				if r.1 >= other.count("SymbolDefs") {
+					set.wrong.push(`${o.path} refers to the symbol ${r.1} of ${path}`);
+				} else {
+					more.push(other.nameOf(r.1));
+				}
+			}
+		}
+		o.wrong = [];
+		o.stringsFit(more);
+		set.wrong.push(...o.wrong);
+		for i in o.count("RefNames") {
+			val at = o.entry("RefNames", i);
+			val path = o.textAt(o.entry("PkgIndex", o.field(at, "symbol.PkgIdx")));
+			val name = o.textAt(at + l.at["RefNames.Name"].0);
+			val k = o.field(at, "symbol.SymIdx");
+			if val Some(other) = first.get(path) {
+				if k >= other.count("SymbolDefs") || other.nameOf(k) != name {
+					set.wrong.push(`${o.path} calls the symbol ${k} of ${path} ${name}`);
+				}
+			}
+		}
+	}
+	return set;
+}
+
+// objreadWords is a cell that lists words: `a`, `b`, or a, b.
+fn objreadWords(cell: string) List<string> {
+	return cell.split(", ").map(w => w.trimChars("`")).filter(w => w != "none").collect();
+}
+
+// objreadAll reads the archives of the running program for each machine,
+// and those of all of std for this one. What the tables call seen is what
+// the program's archives have; those of std may have nothing else.
+fn objreadAll(s: *Site) Result<List<string>, string> {
+	val l = objreadLayout(s)?;
+	var wrong: List<string> = [];
+	var on: Map<string, List<string>> = {}; // the machines that have each
+	for m in machinesKnown {
+		val set = objreadSet(&l, objreadList(s, m, false)?);
+		wrong.push(...set.wrong);
+		for k, _ in set.seen {
+			on[k] = on.get(k).unwrap([]).concat([m]);
+		}
+	}
+	if len(wrong) > 0 {
+		return Ok(wrong); // what was not read cannot have been seen
+	}
+	val seen = (k: string) => if on.get(k).isSome() { "yes" } else { "no" };
+	val hold = (table: string, prefix: string, column: int, also: string) => {
+		for r in s.tableOf(table).map(t => t.rows.rows).unwrap([]) {
+			if r.cells[column] != seen(prefix + r.key) && !(r.cells[column] == also && seen(prefix + r.key) == "no") {
+				wrong.push(`the table ${table}: ${r.key} is seen: ${seen(prefix + r.key)}, and the page says ${r.cells[column]}`);
+			}
+		}
+	};
+	hold("objfile-flags", "flag ", 3, "no");
+	hold("objfile-aux", "aux ", 4, "no");
+	hold("symkind-object", "kind ", 4, "in references");
+	// The names: each pattern with just the kinds and the blocks it has.
+	for r in s.tableOf("symkind-names").map(t => t.rows.rows).unwrap([]) {
+		for c in [("name ", 1), ("block ", 2)] {
+			val start = c.0 + r.key + ": ";
+			val has = on.keys().filter(k => k.startsWith(start)).map(k => k[len(start):]).collect();
+			wrong.push(...differ(`the table symkind-names, ${r.key}`, objreadWords(r.cells[c.1]), has));
+		}
+	}
+	wrong.push(...relocSeen(s, on));
+	wrong.push(...funcnumSeen(s, on));
+	val std = objreadSet(&l, objreadList(s, s.lab.host, true)?);
+	wrong.push(...std.wrong);
+	for k, _ in std.seen {
+		if on.get(k).isNone() && !k.startsWith("funcID ") && !k.startsWith("funcFlag ") {
+			wrong.push(`std has a ${k}, which the program's archives do not have`);
+		}
+	}
+	return Ok(wrong);
+}

@@ -58,7 +58,7 @@ programs() {
 }
 
 n=0
-for dir in $(programs ui/bin tools/bin docs/byexample/gen docs/reference/gen ui/lib/html/gen); do
+for dir in $(programs ui/bin tools/bin docs/byexample/gen docs/reference/gen docs/internals/gen ui/lib/html/gen); do
 	build "$dir"
 	n=$((n + 1))
 done

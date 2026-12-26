@@ -28,7 +28,9 @@ generator reads the library as it is for linux/amd64, since a page lists
 its package's files and some packages have files of one platform.
 
 The site of Gloss by Example (`docs/byexample/site`) is also generated,
-by `docs/byexample/gen`; this check does not cover it.
+by `docs/byexample/gen`, and so is the one on how Gloss is made
+(`docs/internals/site`, by `docs/internals/gen`). This check does not cover
+them: `scripts/check-byexample.sh` and `scripts/check-internals.sh` do.
 
 No other `.gl`, `.s` or `.h` file may carry the `DO NOT EDIT` header:
 the check fails on one. A new generator is added to
@@ -53,7 +55,7 @@ shape comes from and what to read in Go's tree to understand it.
 
 | Files | Originally written by | What they are |
 | --- | --- | --- |
-| `compiler/lib/backend/ssa/rewrite*.gl` (10 files) | Go's `_gen/*.rules` and its rule compiler | The optimiser's rewrite rules, as code. About 195,000 lines; a rule is changed by editing the function for its op. |
+| `compiler/lib/backend/ssa/rewrite*.gl` (10 files) | Go's `_gen/*.rules` and its rule compiler | The optimiser's rewrite rules, as code. About 191,000 lines; a rule is changed by editing the function for its op, and its short form in `docs/internals/rules`, which a check holds to the code. |
 | `compiler/lib/backend/ssa/opGen.gl`, `allocators.gl`, `tern_helpers.gl` | Go's `_gen/*Ops.go`, `_gen/allocators.go`, `tmplgen` | The SSA op table and helpers. |
 | `compiler/lib/backend/{amd64,arm64}/simdssa.gl`, `ssagen/simd*intrinsics.gl` | `simdgen`, `wasmgen` | SIMD lowering tables. |
 | `compiler/lib/backend/ir/node_gen.gl`, `typecheck/builtin.gl`, `compiler/lib/internal/goobj/builtinlist.gl` | `mknode.go`, `mkbuiltin.go` | Node methods; the runtime functions the compiler calls. `builtin.gl` must agree with the runtime's declarations. |
@@ -61,17 +63,26 @@ shape comes from and what to read in Go's tree to understand it.
 | `compiler/lib/internal/obj/arm64/{inst_gen,goops_gen,anames_gen,encoding_gen,sysRegEnc}.gl`, `obj/x86/{aenum,avx_optabs}.gl` | `instgen`, `arm64gen`, `x86avxgen` | Instruction encoding tables. |
 | `compiler/lib/internal/big/arith_{amd64,arm64}.s` | Go's `math/big/internal/asmgen` | Multi-precision arithmetic in assembly. |
 | `compiler/lib/internal/dwarf/putvarabbrevgen.gl`, `platform/zosarch.gl`, `objabi/zbootstrap.gl`, `pprof/defs_darwin_arm64.gl` | A Go test, Go's `dist` tool, `cgo -godefs` | Small tables. |
-| `runtime/lib/syscall/z*.gl` (13 files) | `mksyscall`, `mksysnum`, `mkerrors.sh`, `cgo -godefs`, from the systems' C headers | System call numbers, error numbers and structure layouts for darwin/arm64, linux/amd64 and linux/arm64. Nothing checks them against a system's headers. |
+| `runtime/lib/syscall/z*.gl` (13 files) | `mksyscall`, `mksysnum`, `mkerrors.sh`, `cgo -godefs`, from the systems' C headers | System call numbers, error numbers and structure layouts for darwin/arm64, linux/amd64 and linux/arm64. `scripts/check-internals.sh` compares the errors, the signals and the structures with the headers of the machine it runs on, if that has a C compiler. |
 | `runtime/lib/internal/goexperiment/exp_*.gl` (21), `goarch/zgoarch_*.gl`, `goos/zgoos_*.gl` | `mkconsts.go`, `gengoarch.go`, `gengoos.go` | Constants per experiment, architecture and system. |
 | `runtime/lib/preempt_*.{gl,s}`, `malloc_generated.gl`, `malloc_tables_generated.gl`, `fastlog2table.gl`, `lockrank.gl`, `internal/runtime/gc/sizeclasses.gl`, `internal/runtime/gc/scan/expand_amd64.s` | `mkpreempt.go`, `mkmalloc.go`, `mkfastlog2table.go`, `mklockrank.go`, `mksizeclasses.go`, `mkasm.go` | Runtime tables and the preemption save/restore code. |
-| `std/lib/unicode/tables.gl` and its copy in `runtime/lib/unicode` | `go generate` in golang.org/x/text, from the Unicode Character Database | The Unicode tables, at the version `unicode.Version` gives (17.0.0). A new Unicode version needs a generator written. |
+| `std/lib/unicode/tables.gl` and its copy in `runtime/lib/unicode` | `go generate` in golang.org/x/text, from the Unicode Character Database | The Unicode tables, at the version `unicode.Version` gives (17.0.0). `docs/internals/pages/ref/made-unicode.md` has a program that makes them from Unicode's files. |
 | `std/lib/slices/zsort*.gl`, `std/lib/math/bits/bits_tables.gl`, `std/lib/internal/strconv/{isprint,pow10tab}.gl`, and their copies under `runtime/lib` | `gen_sort_variants.go`, `make_tables.go`, `makeisprint.go`, `pow10gen.go` | Sorting variants and number tables. |
 
 What holds them: the tests of the packages they are in, where those
 have tests, and everything that is built and run with them (the
-toolchain builds itself with the SSA rules on every push). Nothing
-compares any of them with a regenerated copy, since nothing can
-regenerate them.
+toolchain builds itself with the SSA rules on every push). A few are
+also compared with what a program gives. The pages of
+`docs/internals/pages/ref` that begin with `made-` have programs in
+Gloss that print the runtime's
+`preempt_*.{gl,s}`, `malloc_generated.gl`, `malloc_tables_generated.gl`,
+`fastlog2table.gl`, `unicode/tables.gl`,
+`math/bits/bits_tables.gl`, `strconv/isprint.gl` and
+`internal/strconv/pow10tab.gl`, and `scripts/check-internals.sh` fails if
+one differs; a program for the arrays of `sizeclasses.gl` is on the page
+about size classes. (The Unicode files are not in the tree, so for
+`unicode/tables.gl` the check proves the form and not the facts.) So an
+edit there needs the same edit in the program. Nothing compares the others with a regenerated copy.
 
 `runtime/lib/syscall/zsyscall_*.gl` also repeat "THIS FILE IS GENERATED
 BY THE COMMAND AT THE TOP; DO NOT EDIT" before each function. Those

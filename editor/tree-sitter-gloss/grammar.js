@@ -28,8 +28,9 @@ module.exports = grammar(Go, {
   name: "gloss",
 
   // val is a keyword only where a name follows it, and unsafe and loop
-  // only before { (src/scanner.c).
-  externals: ($) => [$._val, $._pipe_newline, $._unsafe, $._line_continue, $._loop],
+  // only before {; the text of a template is one token, so that no comment
+  // or attribute starts in it (src/scanner.c).
+  externals: ($) => [$._val, $._pipe_newline, $._unsafe, $._line_continue, $._loop, $._template_text],
 
   // A line break before a line that continues an expression (it starts
   // with . && || or ??) doesn't end the statement: a method chain can
@@ -81,7 +82,6 @@ module.exports = grammar(Go, {
       [$.call_expression, $.binary_expression],
       [$.call_expression, $.binary_expression, $.echo_expression],
       [$.call_expression, $.binary_expression, $.clone_expression],
-      [$.call_expression, $.binary_expression, $.spawn_expression],
       [$.call_expression, $.unary_expression, $.binary_expression],
       [$.parameter_declaration, $._expression],
       [$.parameter_declaration, $._simple_type, $._expression],
@@ -151,6 +151,22 @@ module.exports = grammar(Go, {
       [$.for_statement, $._expression],
       [$.defer_statement, $._expression],
       [$._expression, $.rest_pattern],
+      // case ( and default ( start a clause of a switch or a call.
+      [$.argument_list, $.tuple_expression],
+      [$.argument_list, $.tuple_type, $.tuple_expression],
+      [$.parenthesized_expression, $._argument],
+      [$._argument, $.tuple_expression],
+      [$._simple_type, $._element_name],
+      [$._element_name, $.array_length],
+      [$.default_case, $.default_arm],
+      [$.default_case],
+      [$.expression_case, $.expression_arm],
+      [$.communication_case],
+      [$.qualified_type, $.qualified_element_name],
+      [$.labeled_statement, $.empty_labeled_statement],
+      [$.statement_list],
+      [$.expression_case],
+      [$.type_case],
     ]),
 
   rules: {
@@ -577,7 +593,6 @@ module.exports = grammar(Go, {
         $.list_literal,
         $.clone_expression,
         $.match_expression,
-        $.spawn_expression,
         $.element,
         $.fragment,
         // In a file of `;`s, as in Rust: if/else and a loop are values.
@@ -701,13 +716,6 @@ module.exports = grammar(Go, {
         optional(choice(",", /\n/, ";")),
       ),
 
-    // spawn f(x), spawn { ... }: a Task
-    spawn_expression: ($) =>
-      prec.right(
-        PREC.unary,
-        seq("spawn", field("body", choice(prec.dynamic(10, $.block), $._expression))),
-      ),
-
     // fn(int) string
     function_type: ($) =>
       prec.right(
@@ -742,8 +750,19 @@ module.exports = grammar(Go, {
         ),
       ),
 
+    // make and new take a type first, or are functions of the program's as
+    // any other name: make(List<int>, 3), make(1, b: 2).
+    special_argument_list: ($) =>
+      choice(
+        prec.dynamic(10, seq("(", $._type, repeat(seq(",", $._argument)), optional(","), ")")),
+        seq("(", optional(seq($._argument, repeat(seq(",", $._argument)), optional(","))), ")"),
+      ),
+
+    _argument: ($) => choice($._expression, $.variadic_argument, $.spread_element, $.keyed_argument),
+
     // chan T(n), chan T(), struct{ ... }(a, b): a type is its own
-    // constructor
+    // constructor. default(2), case(1): the words are names before a ( or
+    // type arguments, but where a switch's clause may start.
     call_expression: ($, original) =>
       choice(
         original,
@@ -752,6 +771,17 @@ module.exports = grammar(Go, {
           seq(
             field("function", choice($.channel_type, $.struct_type, $.map_type)),
             field("arguments", $.argument_list),
+          ),
+        ),
+        prec.dynamic(
+          -1,
+          prec(
+            PREC.primary,
+            seq(
+              field("function", alias(choice("default", "case"), $.identifier)),
+              field("type_arguments", optional($.type_arguments)),
+              field("arguments", $.argument_list),
+            ),
           ),
         ),
       ),
@@ -872,6 +902,8 @@ module.exports = grammar(Go, {
                 "nil",
                 "send",
                 "recv",
+                "default",
+                "case",
               ),
               $.field_identifier,
             ),
@@ -917,11 +949,7 @@ module.exports = grammar(Go, {
         "`",
         repeat(
           choice(
-            alias(
-              token.immediate(prec(1, /([^`$\\]|\\\$|\\|\$[^{`])+/)),
-              $.raw_string_literal_content,
-            ),
-            alias(token.immediate("$"), $.raw_string_literal_content),
+            alias($._template_text, $.raw_string_literal_content),
             $.template_substitution,
           ),
         ),
@@ -1153,16 +1181,7 @@ module.exports = grammar(Go, {
       seq(
         "(",
         optional(
-          seq(
-            choice($._expression, $.variadic_argument, $.spread_element, $.keyed_argument),
-            repeat(
-              seq(
-                ",",
-                choice($._expression, $.variadic_argument, $.spread_element, $.keyed_argument),
-              ),
-            ),
-            optional(","),
-          ),
+          seq($._argument, repeat(seq(",", $._argument)), optional(",")),
         ),
         ")",
       ),

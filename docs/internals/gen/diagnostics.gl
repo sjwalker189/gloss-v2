@@ -1,0 +1,936 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Reference page R.5: the messages of the parser and the checker, read
+// from the calls that report them. The compiler's own parser reads the
+// compiler's source; a message is the last argument of a call of one of
+// the reporting functions, and is worked out from it: its text, and holes
+// where the text comes from the program.
+
+import std.cmd.glossc.check;
+import std.cmd.glossc.cst;
+import std.cmd.glossc.importer;
+import std.cmd.glossc.syntax;
+import std.fmt;
+import std.fs;
+import std.io;
+import std.process;
+import std.regex;
+import std.text;
+
+fn init() {
+	areas.push(Area(name: "diagnostics", tables: {"diagnostics": diagnosticsTable, "diagnostic-parts": diagnosticsPartsTable, "diagnostic-words": diagnosticsWords}));
+}
+
+// The files whose calls report a message, and those whose functions make
+// a part of one.
+const diagnosticsReporters = ["compiler/lib/cst/parser.gl", "compiler/lib/syntax/foreign.gl", "compiler/lib/check"];
+const diagnosticsMakers = ["compiler/lib/types", "compiler/lib/internal/importpath", "compiler/lib/syntax/syntax.gl"];
+
+// The fields that hold a part of a message.
+const diagnosticsFields = ["what", "argContext"];
+
+// The reporting functions. The message is the last argument.
+const diagnosticsSinks = ["error", "errorAt", "errorTok", "errorOnce", "errorBump", "errorAfter", "expect", "warn", "warnTok", "report", "Diagnostic", "SyntaxError", "push"];
+
+// A DiagnosticsForm is a message, or a part of one: its text as readers
+// see it, with ‹ › around what is filled in, and a pattern that fits what
+// the compiler prints.
+struct DiagnosticsForm {
+	shown: string,
+	pattern: string,
+	known: int, // the bytes that are text, and not filled in
+	maker: string = "", // the function that returned it, if one did
+}
+
+struct DiagnosticsSite {
+	file: string,
+	line: int,
+	within: string, // the function that has the call
+	sink: string,
+	form: DiagnosticsForm,
+}
+
+// A DiagnosticsSource is what is read: each function by name, with the
+// constants that are strings.
+struct DiagnosticsSource {
+	fns: Map<string, List<cst.Node>>,
+	consts: Map<string, cst.Node>,
+	parts: Map<string, List<DiagnosticsForm>>, // the texts of the functions that holes name
+	given: Map<string, List<DiagnosticsForm>>, // by hole and function, what callers fill it with
+	trees: List<(string, *cst.Tree)>,
+}
+
+fn diagnosticsHole(shown: string) DiagnosticsForm {
+	return DiagnosticsForm(shown: `‹${shown}›`, pattern: "((?s:.*))", known: 0);
+}
+
+fn diagnosticsText(s: string) DiagnosticsForm {
+	return DiagnosticsForm(shown: s, pattern: regex.quote(s), known: len(s));
+}
+
+// diagnosticsJoin puts every one of a before every one of b.
+fn diagnosticsJoin(a: List<DiagnosticsForm>, b: List<DiagnosticsForm>) List<DiagnosticsForm> {
+	var out: List<DiagnosticsForm> = [];
+	for x in a {
+		for y in b {
+			out.push(DiagnosticsForm(shown: x.shown + y.shown, pattern: x.pattern + y.pattern, known: x.known + y.known));
+		}
+	}
+	return out;
+}
+
+// diagnosticsName is an expression as a hole shows it, without the calls
+// that only turn a value into text.
+fn diagnosticsName(src: string) string {
+	var s = text.join(src.words(), " ");
+	for var again = true; again; {
+		val was = s;
+		s = regex.must(`strings\.trimSpace\(([^()]*(?:\(\))?[^()]*)\)`).replace(s, "$1");
+		s = s.replace(".string()", "").replace(".text()", "").replace(".syntax()", "").replace("self.", "");
+		again = s != was;
+	}
+	return s;
+}
+
+impl DiagnosticsSource {
+	// forms is every text that an expression of the function f may be.
+	fn forms(self, x: cst.Node, f: cst.Node, seen: List<string>) List<DiagnosticsForm> {
+		val hole = [diagnosticsHole(diagnosticsName(x.text()))];
+		match x.kind() {
+			Literal => if x.text().startsWith("\"") || x.text().startsWith("`") {
+				return [diagnosticsText(syntax.stringValue(x.text()).unwrap(x.text()))];
+			},
+			ParenExpr | StmtExpr | ExprStmt | Arg | ReturnStmt => if val Some(c) = x.children().last() {
+				return self.forms(c, f, seen);
+			},
+			Block => if val Some(c) = x.children().last() {
+				if c.kind() == cst.NodeKind.ExprStmt && !x.text().trimSuffix("}").trimEnd().endsWith(";") {
+					return self.forms(c, f, seen);
+				}
+				return [];
+			},
+			IfStmt => return x.children().filter(c => c.kind() == cst.NodeKind.Block || c.kind() == cst.NodeKind.IfStmt).flatMap(c => self.forms(c, f, seen)).collect(),
+			MatchExpr => return x.childrenOf(MatchArm).flatMap(a => a.children().last().map(c => self.forms(c, f, seen)).unwrap([])).collect(),
+			BinaryExpr => {
+				val c = x.children();
+				if x.hasToken(syntax.TokenKind.Plus) && len(c) == 2 {
+					val sum = diagnosticsJoin(self.part(c[0], f, seen), self.part(c[1], f, seen));
+					return if sum.any(a => a.known > 0) { sum } else { hole };
+				}
+			},
+			TemplateExpr => {
+				var out = [diagnosticsText("")];
+				for e in x.elements() {
+					match e {
+						ChildToken(t) => if !syntax.isTrivia(t.kind()) {
+							var s = t.text();
+							s = if s.startsWith("`") { s[1:] } else { s.trimPrefix("}") };
+							s = s.trimSuffix("`").trimSuffix("$" + "{");
+							out = diagnosticsJoin(out, [diagnosticsText(s.replace("\\$" + "{", "$" + "{"))]);
+						},
+						ChildNode(n) => out = diagnosticsJoin(out, self.part(n, f, seen)),
+					}
+				}
+				return out;
+			},
+			NameExpr => {
+				val name = x.text();
+				if name == "None" {
+					return [];
+				}
+				val from = self.valuesOf(name, f, seen);
+				if len(from) > 0 {
+					return if from.any(a => a.known > 0) { from } else { hole };
+				}
+				if val Some(c) = self.consts.get(name) {
+					return self.forms(c, c, seen);
+				}
+				self.ask(name, x, f);
+			},
+			FieldExpr => {
+				if val Some(c) = self.consts.get(x.text().cutLast(".").unwrap(("", "")).1) {
+					return self.forms(c, c, seen);
+				}
+				self.askField(x);
+			},
+			CallExpr => {
+				val callee = x.children()[0];
+				if callee.text() == "Some" || callee.text() == "Err" {
+					return self.forms(x.children()[1].children()[0], f, seen);
+				}
+				if callee.kind() == cst.NodeKind.FieldExpr && callee.text().endsWith(".unwrap") {
+					val both = self.forms(callee.children()[0], f, seen).concat(x.firstChild(ArgList).andThen(a => a.children().last()).map(c => self.forms(c, f, seen)).unwrap([]));
+					return if both.any(a => a.known > 0) { both } else { hole };
+				}
+				if callee.kind() == cst.NodeKind.FieldExpr && callee.text().endsWith(".mapErr") {
+					// (The error is what the function given makes of it.)
+					if val Some(fnode) = x.children()[1].children()[0].firstChild(ArrowFn) {
+						return self.forms(fnode.children()[len(fnode.children()) - 1], f, seen);
+					}
+				}
+				val made = self.returned(x, seen);
+				if made.any(a => a.known > 0) {
+					return made;
+				}
+			},
+			_ => {},
+		}
+		return hole;
+	}
+
+	// part is an expression inside a message: one form, whose alternatives
+	// are written in its hole.
+	fn part(self, x: cst.Node, f: cst.Node, seen: List<string>) List<DiagnosticsForm> {
+		var all: List<DiagnosticsForm> = [];
+		for a in self.forms(x, f, seen) {
+			if !all.any(b => b.shown == a.shown) {
+				all.push(a);
+			}
+		}
+		if len(all) == 1 {
+			return all;
+		}
+		// (Alternatives that are no prose, such as the ways to write a path,
+		// say less than the name of what is filled in.)
+		if len(all) == 0 || all.all(a => a.known == 0) || all.any(a => a.known == 0 && a.shown != "") && !all.any(a => a.pattern.contains(" ")) {
+			return [diagnosticsHole(diagnosticsName(x.text()))];
+		}
+		var least = all[0].known;
+		for a in all {
+			least = min(least, a.known);
+		}
+		if all[0].maker != "" && all.all(a => a.maker == all[0].maker) {
+			self.parts[all[0].maker] = all;
+			return [DiagnosticsForm(shown: `‹${all[0].maker}()›`, pattern: diagnosticsAny(all), known: least)];
+		}
+		return [DiagnosticsForm(
+			shown: "‹" + text.join(all.map(a => if a.known > 0 { `"${a.shown}"` } else if a.shown == "" { "nothing" } else { a.shown.trimPrefix("‹").trimSuffix("›") }), " | ") + "›",
+			pattern: diagnosticsAny(all),
+			known: least,
+		)];
+	}
+
+	// ask notes what fills a hole that is a parameter of the function f,
+	// or of an arrow function in it that has a name: the text that each
+	// call gives there.
+	fn ask(self, name: string, x: cst.Node, f: cst.Node) {
+		var fname = "";
+		var params: List<cst.Node> = [];
+		diagnosticsWalk(f, n => {
+			if n.kind() == cst.NodeKind.FnDecl || n.kind() == cst.NodeKind.ArrowFn && n.start() <= x.start() && x.end() <= n.end() {
+				val ps = n.firstChild(ParamList).map(l => l.childrenOf(Param)).unwrap([]);
+				if ps.any(p => regex.must("^" + name + ": string\\b").matches(p.text())) {
+					params = ps;
+					fname = if n.kind() == cst.NodeKind.FnDecl { n.token(Ident).map(t => t.text()).unwrap("") } else { n.parent().andThen(p => p.children().first()).map(c => c.text()).unwrap("") };
+				}
+			}
+		});
+		val key = `${name} ${fname}`;
+		if fname == "" || self.given.get(key).isSome() || diagnosticsSinks.contains(fname) || fname == "expect" {
+			return;
+		}
+		self.given[key] = [];
+		val at = params.map(p => p.text().cut(":").unwrap((p.text(), "")).0).collect().indexOf(name).unwrap(0);
+		var out: List<DiagnosticsForm> = [];
+		self.calls(fname, (c, within) => {
+			val args = c.firstChild(ArgList).map(a => a.childrenOf(Arg)).unwrap([]);
+			if len(args) == len(params) {
+				out.push(...self.forms(args[at], within, [key]));
+			}
+		});
+		self.given[key] = out;
+	}
+
+	// askField is ask for the fields that hold a part of a message.
+	fn askField(self, x: cst.Node) {
+		val name = x.text().cutLast(".").unwrap(("", "")).1;
+		val key = `${name} ${x.text().replace("self.", "Checker.").replace("ctx.", "TailCtx.")}`;
+		if !diagnosticsFields.contains(name) || self.given.get(key).isSome() {
+			return;
+		}
+		self.given[key] = [];
+		var out: List<DiagnosticsForm> = [];
+		for ft in self.trees {
+			diagnosticsWalk(ft.1.root(), f => {
+				if f.kind() == cst.NodeKind.FnDecl {
+					diagnosticsWalk(f, n => {
+						if n.kind() == cst.NodeKind.Arg && n.text().startsWith(name + ": \"") || n.kind() == cst.NodeKind.AssignStmt && n.children()[0].text() == x.text() {
+							out.push(...self.forms(n.children()[len(n.children()) - 1], f, [key]));
+						}
+					});
+				}
+			});
+		}
+		self.given[key] = out;
+	}
+
+	// calls visits the calls of a function, with the function each is in.
+	fn calls(self, name: string, visit: fn(cst.Node, cst.Node)) {
+		for ft in self.trees {
+			diagnosticsWalk(ft.1.root(), f => {
+				if f.kind() == cst.NodeKind.FnDecl && f.text().contains(name + "(") {
+					diagnosticsWalk(f, n => {
+						if n.kind() == cst.NodeKind.CallExpr {
+							val callee = n.children()[0].text();
+							if callee == name || callee.endsWith("." + name) {
+								visit(n, f);
+							}
+						}
+					});
+				}
+			});
+		}
+	}
+
+	// valuesOf is what a name of the function f holds: what it is declared
+	// with, and all that is assigned to it.
+	fn valuesOf(self, name: string, f: cst.Node, before: List<string>) List<DiagnosticsForm> {
+		val id = `${name} ${f.id()}`;
+		if before.contains(id) {
+			return [];
+		}
+		val seen = before.concat([id]);
+		var out: List<DiagnosticsForm> = [];
+		var more: List<DiagnosticsForm> = [];
+		diagnosticsWalk(f, n => {
+			val c = n.children();
+			if n.kind() == cst.NodeKind.DeclareStmt && len(c) >= 2 {
+				if c[0].kind() == cst.NodeKind.NameExpr && c[0].text() == name && !n.hasToken(syntax.TokenKind.Comma) {
+					val x = c[len(c) - 1];
+					if !["string"].contains(x.text()) {
+						out.push(...self.forms(x, f, seen));
+					}
+				} else if c[0].text() == `Err(${name})` || c[0].text() == `Some(${name})` {
+					out.push(...self.forms(c[1], f, seen));
+				}
+			}
+			if n.kind() == cst.NodeKind.AssignStmt && len(c) == 2 && c[0].text() == name && n.hasToken(syntax.TokenKind.Assign) {
+				out.push(...self.forms(c[1], f, seen));
+			}
+			if n.kind() == cst.NodeKind.AssignStmt && len(c) == 2 && c[0].text() == name && n.hasToken(syntax.TokenKind.PlusAssign) {
+				more.push(...self.forms(c[1], f, seen));
+			}
+			if n.kind() == cst.NodeKind.MatchExpr {
+				for a in n.childrenOf(MatchArm) {
+					if a.children().first().map(p => p.text()) == Some(`Err(${name})`) {
+						out.push(...self.forms(c[0], f, seen));
+					}
+				}
+			}
+		});
+		for m in more {
+			// (What is added on a condition.)
+			val maybe = DiagnosticsForm(shown: `‹nothing | "${m.shown}"›`, pattern: "(?:|" + m.pattern + ")", known: 0);
+			out = out.map(a => if a.known > 0 { diagnosticsJoin([a], [maybe])[0] } else { a }).collect();
+		}
+		return out;
+	}
+
+	// returned is what a call gives, if the function is one of those read
+	// and makes text: the texts that it returns, or its errors.
+	fn returned(self, call: cst.Node, seen: List<string>) List<DiagnosticsForm> {
+		val name = regex.must(`(\w+)$`).find(call.children()[0].text()).andThen(m => m.groupAt(1)).unwrap("");
+		var out: List<DiagnosticsForm> = [];
+		if ["string", "text", "Ok"].contains(name) || seen.contains(name) {
+			return [];
+		}
+		for f in self.fns.get(name).unwrap([]) {
+			val gives = f.children().filter(c => c.kind() == cst.NodeKind.NameType || c.kind() == cst.NodeKind.OptionType).last().map(c => c.text()).unwrap("");
+			val fails = gives.startsWith("Result<") && gives.endsWith("string>");
+			if !fails && gives != "string" && gives != "?string" {
+				continue;
+			}
+			diagnosticsWalk(f, n => {
+				if fails && n.kind() == cst.NodeKind.TryExpr && !diagnosticsInner(n, f) {
+					// (What is asked with ? hands its error on.)
+					if n.children()[0].kind() == cst.NodeKind.CallExpr {
+						out.push(...self.returned(n.children()[0], seen.concat([name])));
+					}
+				}
+				if n.kind() == cst.NodeKind.ReturnStmt && !diagnosticsInner(n, f) {
+					if val Some(x) = n.children().last() {
+						if fails && (x.kind() != cst.NodeKind.CallExpr || x.text().startsWith("Ok(")) {
+							return;
+						}
+						out.push(...self.forms(x, f, seen.concat([name])));
+					}
+				}
+			});
+		}
+		return out.map(a => DiagnosticsForm(shown: a.shown, pattern: a.pattern, known: a.known, maker: name)).collect();
+	}
+}
+
+// diagnosticsInner reports whether n is in a function inside of f.
+fn diagnosticsInner(n: cst.Node, f: cst.Node) bool {
+	var p = n.parent();
+	for {
+		match p {
+			None => return false,
+			Some(q) => {
+				if q.id() == f.id() {
+					return false;
+				}
+				if q.kind() == cst.NodeKind.ArrowFn || q.kind() == cst.NodeKind.FnLit {
+					return true;
+				}
+				p = q.parent();
+			},
+		}
+	}
+}
+
+fn diagnosticsWalk(n: cst.Node, visit: fn(cst.Node)) {
+	visit(n);
+	for c in n.children() {
+		diagnosticsWalk(c, visit);
+	}
+}
+
+// diagnosticsFiles is the files of a list of files and directories.
+fn diagnosticsFiles(root: string, list: List<string>) List<string> {
+	return list.flatMap(p => if p.endsWith(".gl") { [p] } else { glossFiles(root + "/" + p).filter(f => !f.endsWith("_test.gl")).map(f => f.trimPrefix(root + "/")).collect() }).collect();
+}
+
+// diagnosticsSource reads the files, and gives the tree of each.
+fn diagnosticsSource(root: string) Result<(DiagnosticsSource, List<(string, *cst.Tree)>), string> {
+	var src = DiagnosticsSource(fns: {}, consts: {}, parts: {}, given: {}, trees: []);
+	var trees: List<(string, *cst.Tree)> = [];
+	for file in diagnosticsFiles(root, diagnosticsReporters.concat(diagnosticsMakers)) {
+		val tree = cst.parse(sourceOf(root, file)?);
+		trees.push((file, tree));
+		src.trees.push((file, tree));
+		diagnosticsWalk(tree.root(), n => {
+			if n.kind() == cst.NodeKind.FnDecl {
+				val name = n.token(Ident).map(t => t.text()).unwrap("");
+				src.fns[name] = src.fns.get(name).unwrap([]).concat([n]);
+			} else if n.kind() == cst.NodeKind.ConstDecl {
+				if val Some(x) = n.children().last() {
+					if x.text().startsWith("\"") {
+						src.consts[n.tokens().find(t => t.kind() == syntax.TokenKind.Ident || t.kind() == syntax.TokenKind.TypeIdent).map(t => t.text()).unwrap("")] = x;
+					}
+				}
+			}
+		});
+	}
+	return Ok((src, trees));
+}
+// diagnosticsAll reads all once, for the three tables.
+fn diagnosticsAll(root: string) Result<(DiagnosticsSource, List<DiagnosticsSite>), string> {
+	if val Some(r) = diagnosticsFound {
+		return Ok(r);
+	}
+	val src, trees = diagnosticsSource(root)?;
+	val r = (src, diagnosticsRead(root, src, trees));
+	diagnosticsFound = Some(r);
+	return Ok(r);
+}
+
+var diagnosticsFound: ?(DiagnosticsSource, List<DiagnosticsSite>) = None;
+
+// diagnosticsRead finds the calls that report a message.
+fn diagnosticsRead(root: string, src: DiagnosticsSource, trees: List<(string, *cst.Tree)>) List<DiagnosticsSite> {
+	val reporters = diagnosticsFiles(root, diagnosticsReporters);
+	var out: List<DiagnosticsSite> = [];
+	for ft in trees {
+		val file, tree = ft;
+		if !reporters.contains(file) {
+			continue;
+		}
+		val body = tree.source();
+		diagnosticsWalk(tree.root(), f => {
+			if f.kind() != cst.NodeKind.FnDecl {
+				return;
+			}
+			diagnosticsWalk(f, n => {
+				if n.kind() != cst.NodeKind.CallExpr {
+					return;
+				}
+				val callee = n.children()[0].text();
+				val sink = callee.cutLast(".").map(c => c.1).unwrap(callee);
+				if !diagnosticsSinks.contains(sink) {
+					return;
+				}
+				if sink == "expect" && !file.endsWith("parser.gl") || sink == "report" && !file.endsWith("oldforms.gl") {
+					return;
+				}
+				val args = n.firstChild(ArgList).map(a => a.childrenOf(Arg)).unwrap([]);
+				if len(args) == 0 {
+					return;
+				}
+				var msg = args[len(args) - 1];
+				if sink == "push" {
+					if !callee.endsWith("errors.push") {
+						return;
+					}
+					msg = msg.children()[0];
+					if msg.kind() != cst.NodeKind.TupleExpr {
+						return;
+					}
+					msg = msg.children()[1];
+				}
+				if sink == "Diagnostic" || sink == "SyntaxError" {
+					msg = match args.find(a => a.text().startsWith("msg:") || a.text().startsWith("message:")) {
+						Some(a) => a,
+						None => return,
+					};
+				}
+				val within = f.token(Ident).map(t => t.text()).unwrap("");
+				val line = 1 + body[:int(n.start())].count("\n");
+				for m in src.forms(msg, f, []) {
+					val form = if sink == "expect" { diagnosticsJoin([diagnosticsText("expected ")], [m])[0] } else { m };
+					out.push(DiagnosticsSite(file: file, line: line, within: within, sink: sink, form: form));
+				}
+			});
+		});
+	}
+	return out;
+}
+
+// diagnosticsPassed are the calls that hand on a message made elsewhere:
+// the reporting functions themselves, and the lists that they fill.
+const diagnosticsPassed = ["parse", "expect", "errorAfter", "errorBump", "errorAt", "error", "errorOnce", "warn", "warnTok", "errorTok", "checkPackage", "oldForms", "syntaxErrors"];
+
+// A DiagnosticsMessage is a message with all that report it.
+struct DiagnosticsMessage {
+	key: string,
+	group: string,
+	form: DiagnosticsForm,
+	by: List<string>,
+}
+
+// diagnosticsGroups are the headings of the table: the file that reports
+// a message first, and of the largest file the functions for patterns.
+const diagnosticsGroups = [
+	("cst/parser.gl", "Syntax"),
+	("syntax/foreign.gl", "Foreign blocks"),
+	("check/oldforms.gl", "Older forms"),
+	("check/check.gl", "Directives, attributes and the package"),
+	("check/resolve.gl", "Imports, names and declared types"),
+	("check/cycles.gl", "Types and values without an end"),
+	("check/instances.gl", "Types and values without an end"),
+	("check/initcycle.gl", "Types and values without an end"),
+	("check/conform.gl", "Impl blocks"),
+	("check/extension.gl", "Impl blocks"),
+	("check/static.gl", "Impl blocks"),
+	("check/predeclared.gl", "Reserved, predeclared and closed names"),
+	("check/info.gl", "Reserved, predeclared and closed names"),
+	("check/expr.gl", "Expressions"),
+	("check/element.gl", "Elements"),
+	("check/call.gl", "Calls and constructions"),
+	("check/more.gl", "Literals, casts, pipelines and ?"),
+	("check/stmt.gl", "Statements and declarations in functions"),
+	("check/assigned.gl", "Statements and declarations in functions"),
+	("check/rangefunc.gl", "Statements and declarations in functions"),
+	("check/keywords.gl", "Statements and declarations in functions"),
+	("check/tail.gl", "Blocks as values"),
+	("check/foreign.gl", "Foreign and exported functions"),
+];
+const diagnosticsPatterns = ["matchExpr", "typeofMembers", "canHold", "typeofArmTypes", "bindPattern", "unreachedArms", "armType", "tested", "testName", "typeWithin", "withArgs", "ofEnum", "valueOfUnion", "variantPattern", "fixedPattern", "noPayloadField", "constPattern", "ifaceArmTypes"];
+
+fn diagnosticsGroup(site: DiagnosticsSite) Result<string, string> {
+	if site.file.endsWith("check/stmt.gl") && diagnosticsPatterns.contains(site.within) {
+		return Ok("Patterns and match");
+	}
+	return diagnosticsGroups.find(g => site.file == "compiler/lib/" + g.0).map(g => g.1).okOr(`${site.file} reports ${site.form.shown}, and its messages have no heading`);
+}
+
+// diagnosticsMessages is every message once, by its text.
+fn diagnosticsMessages(root: string) Result<List<DiagnosticsMessage>, string> {
+	var out: List<DiagnosticsMessage> = [];
+	var at: Map<string, int> = {};
+	val _, sites = diagnosticsAll(root)?;
+	for s in sites {
+		if s.form.shown == "" {
+			continue; // (no message was found to report)
+		}
+		if s.form.known == 0 || s.within == "expect" {
+			if !diagnosticsPassed.contains(s.within) {
+				return Err(`${s.file}:${s.line}: the message ${s.form.shown} is not in the source as text`);
+			}
+			continue;
+		}
+		val by = `${fs.base(s.file)} ${s.within}`;
+		if val Some(i) = at.get(s.form.pattern) {
+			if !out[i].by.contains(by) {
+				out[i].by.push(by);
+			}
+			continue;
+		}
+		at[s.form.pattern] = len(out);
+		out.push(DiagnosticsMessage(key: "", group: diagnosticsGroup(s)?, form: s.form, by: [by]));
+	}
+	val keys = diagnosticsKeys(out.map(m => m.form.shown).collect());
+	for i, k in keys {
+		out[i].key = k;
+	}
+	return Ok(out);
+}
+
+// diagnosticsMarks are the names of what a short message has besides
+// words.
+const diagnosticsMarks = [("{", "brace"), ("}", "end-brace"), ("(", "paren"), (")", "end-paren"), ("[", "bracket"), ("]", "end-bracket"), ("=>", "arrow"), ("=", "equals"), (":", "colon"), (";", "semicolon"), ("</>", "end-of-fragment"), ("/>", "end-of-tag"), (">", "greater"), (",", "comma"), ("*", "star"), (".", "dot")];
+
+// diagnosticsPlain is a message with a blank for each hole.
+fn diagnosticsPlain(shown: string) string {
+	var t = shown;
+	for t.contains("‹") {
+		// (The innermost hole, whose text has none.)
+		t = regex.must("‹[^‹›]*›").replace(t, " ");
+	}
+	return t;
+}
+
+// diagnosticsKeys gives each message its first words, eight or as many
+// more as it takes to tell it from the others.
+fn diagnosticsKeys(shown: List<string>) List<string> {
+	val words = shown.map(s => {
+		var t = diagnosticsPlain(s);
+		val quotedMark = regex.must("`([^\\w`]+)`");
+		if quotedMark.matches(t) {
+			for m in diagnosticsMarks {
+				t = t.replace("`" + m.0 + "`", " " + m.1 + " ");
+			}
+		}
+		return regex.must(`[A-Za-z0-9_]+`).findAll(t).map(m => m.groupAt(0).unwrap("").toLower()).collect();
+	}).collect();
+	var out: List<string> = [];
+	for i, w in words {
+		var n = min(8, len(w));
+		for n < len(w) && words[:i].concat(words[i + 1:]).any(v => len(v) >= n && text.join(v[:n], "-") == text.join(w[:n], "-")) {
+			n++;
+		}
+		var key = text.join(w[:n], "-");
+		if out.contains(key) {
+			var k = 2;
+			for out.contains(`${key}-${k}`) {
+				k++;
+			}
+			key = `${key}-${k}`;
+		}
+		out.push(key);
+	}
+	return out;
+}
+
+// diagnosticsProject is the project that the samples are in, with the
+// packages they import, below this directory.
+const diagnosticsProject = "running/diagnostics";
+
+// The packages of the library that samples import.
+const diagnosticsLibrary = ["gloss/prelude", "gloss/std/fmt", "gloss/std/sync", "gloss/std/c", "gloss/ui/html", "gloss/std/errors", "gloss/std/text"];
+
+// diagnosticsImporter finds the packages that samples import in one go:
+// each compiled, and where.
+fn diagnosticsImporter(root: string, dir: string) Result<*importer.Importer, string> {
+	val out = process.command("gloss", "list", "-deps", "-export", "-f", "{{if .Export}}{{.ImportPath}} {{.Export}}{{end}}", "./lib/...", ...diagnosticsLibrary).dir(dir).unsetEnv(...settings).env("GLOSS_ROOT", root).run().mapErr(e => `the packages that the samples import: ${e.error()}`)?;
+	var files: Map<string, string> = {};
+	for l in out.stdout.lines() {
+		if val Some((path, file)) = l.cut(" ") {
+			files[path] = file;
+		}
+	}
+	return Ok(importer.newImporterWith((path: string) => {
+		val file = files.get(path).okOr(fmt.errorf("can't find export data for %q", path))?;
+		return Ok<io.Reader, error>(fs.open(file)?);
+	}));
+}
+
+// A DiagnosticsSaid is what the compiler says of a sample, at a place in
+// the sample as it is shown.
+struct DiagnosticsSaid {
+	line: int,
+	column: int,
+	msg: string,
+	warning: bool,
+	token: string, // what is there
+}
+
+// diagnosticsRun parses and checks the sample of a cell, the last code in
+// it. A sample that starts as a declaration does is a file, and any other
+// is the body of a function; the cell may say more before it: "file" for
+// one that could be either, "as `PATH`" for the package it is of.
+fn diagnosticsRun(imports: *importer.Importer, dir: string, cell: string) List<DiagnosticsSaid> {
+	val codes = codeOf(cell);
+	val sample = codes[len(codes) - 1].replace("⏎", "\n").replace("⇥", "\t");
+	val path = if cell.startsWith("as ") { codes[0] } else { "sample" };
+	val file = cell.contains("file ") || ["fn ", "struct ", "enum ", "interface ", "type ", "impl ", "pub ", "#", "//", "import ", "opaque ", "extend ", "foreign ", "export ", "extern ", "@", "const "].any(w => sample.startsWith(w));
+	val before = if file { "" } else { "fn main() { " };
+	val src = if file { sample } else { before + sample + " }" };
+	val _, _, diags = check.checkPackage(path, [check.parseFile(fs.join(dir, "sample.gl"), src)], imports);
+	val lines = src.split("\n").collect();
+	return diags.map(d => {
+		val rest = if d.pos.line >= 1 && d.pos.line <= len(lines) && d.pos.col >= 1 && d.pos.col - 1 <= len(lines[d.pos.line - 1]) { lines[d.pos.line - 1][d.pos.col - 1:] } else { "" };
+		val token = regex.must("^(?:[\\w]+|[^\\w\\s]+)").find(rest).andThen(m => m.groupAt(0)).unwrap("");
+		return DiagnosticsSaid(line: d.pos.line, column: if d.pos.line == 1 { d.pos.col - len(before) } else { d.pos.col }, msg: d.msg, warning: d.warning, token: token);
+	}).collect();
+}
+
+// diagnosticsOwners returns the messages that a text may be: those whose
+// pattern fits and that have the most of the text as their own, outside
+// the holes.
+fn diagnosticsOwners(list: List<(regex.Regex, string, string)>, msg: string) List<string> {
+	var most = -1;
+	var out: List<string> = [];
+	for p in list {
+		if !msg.contains(p.2) {
+			continue;
+		}
+		if val Some(m) = p.0.find(msg) {
+			var n = len(msg);
+			for g in m.groups() {
+				n -= len(g);
+			}
+			if n > most {
+				most = n;
+				out = [];
+			}
+			if n == most {
+				out.push(p.1);
+			}
+		}
+	}
+	return out;
+}
+
+// diagnosticsPatternsOf is the pattern of each message, with its key and
+// with a piece of its text, by which most of those that do not fit are
+// passed over quickly.
+fn diagnosticsPatternsOf(list: List<DiagnosticsMessage>) List<(regex.Regex, string, string)> {
+	return list.map(m => {
+		var piece = "";
+		// (Holes stand three deep at most.)
+		for w in regex.must("‹(?:[^‹›]|‹(?:[^‹›]|‹[^‹›]*›)*›)*›").split(m.form.shown) {
+			piece = if len(w) > len(piece) { w } else { piece };
+		}
+		return (regex.must("^" + m.form.pattern + "$"), m.key, piece);
+	}).collect();
+}
+
+// A DiagnosticsPart is a text of the functions that make a part of
+// several messages: those that a hole names.
+struct DiagnosticsPart {
+	key: string,
+	form: DiagnosticsForm,
+	by: List<string>, // the functions
+	fits: List<regex.Regex>, // each message with this text in its hole
+}
+
+fn diagnosticsParts(root: string) Result<List<DiagnosticsPart>, string> {
+	val src, sites = diagnosticsAll(root)?;
+	var out: List<DiagnosticsPart> = [];
+	var at: Map<string, int> = {};
+	for name in src.parts.keys().collect().sortedBy(text.compare) {
+		val any = diagnosticsAny(src.parts[name]);
+		val whole = sites.map(s => s.form.pattern).filter(p => p.contains(any)).collect();
+		if len(whole) == 0 {
+			continue; // (Its texts are messages by themselves.)
+		}
+		for f in src.parts[name].filter(f => f.known > 0) {
+			if at.get(f.pattern).isNone() {
+				at[f.pattern] = len(out);
+				out.push(DiagnosticsPart(key: "", form: f, by: [], fits: []));
+			}
+			val i = at[f.pattern];
+			if !out[i].by.contains(name + "()") {
+				out[i].by.push(name + "()");
+			}
+			for p in whole {
+				val one = "^" + p.replace(any, "(?:" + f.pattern + ")") + "$";
+				if !out[i].fits.any(r => r.string() == one) {
+					out[i].fits.push(regex.must(one));
+				}
+			}
+		}
+	}
+	for i, k in diagnosticsKeys(out.map(p => p.form.shown).collect()) {
+		out[i].key = k;
+	}
+	return Ok(out);
+}
+
+// diagnosticsAny is the pattern of a hole that any of several texts fill.
+fn diagnosticsAny(list: List<DiagnosticsForm>) string {
+	return "(?:" + text.join(list.map(a => a.pattern), "|") + ")";
+}
+
+// diagnosticsPlace is a directory with the project of the samples. (Not
+// the tree's own: a worktree of the tree stands in another tree, whose
+// gloss.toml the build command would read.)
+fn diagnosticsPlace(s: *Site) Result<string, string> {
+	return s.lab.once("the project of the samples", () => {
+		val to = fs.join(s.lab.dir, "diagnostics");
+		for e in fs.walk(diagnosticsProject, "**/*").collect().mapErr(e => e.error())? {
+			if e.isDir() {
+				continue;
+			}
+			val file = fs.join(to, e.path.trimPrefix(diagnosticsProject + "/"));
+			fs.mkdir(fs.dir(file)).mapErr(e => e.error())?;
+			fs.write(file, fs.readText(e.path).mapErr(e => e.error())?).mapErr(e => e.error())?;
+		}
+		return Ok(to);
+	});
+}
+
+var diagnosticsImports: ?*importer.Importer = None;
+
+// diagnosticsRan keeps what diagnosticsWritten gave for each table.
+var diagnosticsRan: Map<string, Map<string, (string, List<DiagnosticsSaid>)>> = {};
+
+// diagnosticsWritten is the lines of a table's hand-written file, and
+// what the compiler says of the sample in each.
+fn diagnosticsWritten(s: *Site, name: string) Result<Map<string, (string, List<DiagnosticsSaid>)>, string> {
+	if val Some(had) = diagnosticsRan.get(name) {
+		return Ok(had);
+	}
+	val dir = diagnosticsPlace(s)?;
+	if diagnosticsImports.isNone() {
+		diagnosticsImports = Some(diagnosticsImporter(s.root, dir)?);
+	}
+	val imports = diagnosticsImports.expect("the importer");
+	var out: Map<string, (string, List<DiagnosticsSaid>)> = {};
+	val _, lines = readWritten(`data/${name}.txt`)?;
+	for key, c in lines {
+		val none = c[2].startsWith("none: ");
+		if !none && len(codeOf(c[2])) == 0 {
+			return Err(`data/${name}.txt: ${key} has neither a sample nor "none: " and why`);
+		}
+		out[key] = (c[2], if none { [] } else { diagnosticsRun(imports, dir, c[2]) });
+	}
+	diagnosticsRan[name] = out;
+	return Ok(out);
+}
+
+// diagnosticsSeen says where a sample has its message, and what the
+// message is if it has holes.
+fn diagnosticsSeen(d: DiagnosticsSaid, m: DiagnosticsMessage) string {
+	val code = (s: string) => if s.contains("`") { "`` " + s + " ``" } else { "`" + s + "`" };
+	return `${d.line}:${d.column}` + (if d.token == "" { "" } else { " at " + code(d.token) }) + (if m.form.shown.contains("‹") { ": " + code(d.msg) } else { "" }) + (if d.warning { ", a warning" } else { "" });
+}
+
+fn diagnosticsTable(s: *Site) Result<Rows, string> {
+	val list = diagnosticsMessages(s.root)?;
+	val patterns = diagnosticsPatternsOf(list);
+	val written = diagnosticsWritten(s, "diagnostics")?;
+	var wrong: List<string> = [];
+	// Every message of every sample, and whose it is.
+	var place: Map<string, string> = {};
+	var shown: Map<string, string> = {};
+	for m in list {
+		val cell, said = written.get(m.key).unwrap(("none: ", []));
+		for d in said {
+			val owners = diagnosticsOwners(patterns, d.msg);
+			if d.msg.contains(s.lab.dir) {
+				wrong.push(`data/diagnostics.txt: ${m.key}: the message has a path of this machine: ${d.msg}`);
+			}
+			if len(owners) == 0 {
+				wrong.push(`data/diagnostics.txt: ${m.key}: the compiler says ${d.msg}, which is no message of the table`);
+			}
+			if owners.contains(m.key) && place.get(m.key).isNone() {
+				place[m.key] = diagnosticsSeen(d, m);
+			}
+			if len(owners) == 1 {
+				shown[owners[0]] = m.key;
+			}
+		}
+		if !cell.startsWith("none: ") && place.get(m.key).isNone() {
+			wrong.push(`data/diagnostics.txt: the sample of ${m.key} does not give "${m.form.shown}" but ${said.map(d => d.msg).collect()}`);
+		}
+	}
+	for m in list {
+		if written.get(m.key).map(w => w.0.startsWith("none: ")).unwrap(false) && shown.get(m.key).isSome() {
+			wrong.push(`data/diagnostics.txt: ${m.key} is said to be seen nowhere, and the sample of ${shown[m.key]} gives it`);
+		}
+	}
+	if len(wrong) > 0 {
+		return Err(text.join(wrong, "\n"));
+	}
+	var rows: List<Row> = [];
+	for m in list {
+		rows.push(Row(key: m.key, group: m.group, cells: [m.form.shown, place.get(m.key).unwrap(""), diagnosticsBy(m.by)]));
+	}
+	val heads = diagnosticsHeads();
+	rows.sortBy((a, b) => heads.indexOf(a.group).unwrap(0) - heads.indexOf(b.group).unwrap(0));
+	return Ok(Rows(what: "messages", columns: [column("Message", Code), column("What it holds the program to", Written), column("A sample", Written), column("Where, and in full", Marked), column("Reported by")], rows: rows));
+}
+
+// diagnosticsBy is the functions of each file: "call.gl call, construct".
+fn diagnosticsBy(by: List<string>) string {
+	var files: Map<string, List<string>> = {};
+	for b in by {
+		val file, f = b.cut(" ").unwrap((b, ""));
+		files[file] = files.get(file).unwrap([]).concat([f]);
+	}
+	return text.join(files.keys().collect().sortedBy(text.compare).map(f => f + ": " + text.join(files[f], ", ")), "; ");
+}
+
+fn diagnosticsHeads() List<string> {
+	var out: List<string> = [];
+	for g in diagnosticsGroups {
+		if !out.contains(g.1) {
+			out.push(g.1);
+		}
+		if g.0 == "check/stmt.gl" {
+			out.push("Patterns and match");
+		}
+	}
+	return out;
+}
+
+fn diagnosticsPartsTable(s: *Site) Result<Rows, string> {
+	val written = diagnosticsWritten(s, "diagnostic-parts")?;
+	var wrong: List<string> = [];
+	var rows: List<Row> = [];
+	val parts = diagnosticsParts(s.root)?;
+	val messages = diagnosticsWritten(s, "diagnostics")?;
+	for p in parts {
+		val cell, said = written.get(p.key).unwrap(("none: ", []));
+		val at = said.find(d => p.fits.any(r => r.matches(d.msg)));
+		if !cell.startsWith("none: ") && at.isNone() {
+			wrong.push(`data/diagnostic-parts.txt: the sample of ${p.key} gives no message with "${p.form.shown}" but ${said.map(d => d.msg).collect()}`);
+		}
+		if cell.startsWith("none: ") {
+			// (No sample of either table gives it.)
+			for from in [written, messages] {
+				if val Some(k) = from.keys().find(k => from[k].1.any(d => p.fits.any(r => r.matches(d.msg)))) {
+					wrong.push(`data/diagnostic-parts.txt: ${p.key} is said to be seen nowhere, and the sample of ${k} gives it`);
+				}
+			}
+		}
+		rows.push(Row(key: p.key, group: p.by[0], cells: [p.form.shown, at.map(d => d.msg).unwrap(""), text.join(p.by, ", ")]));
+	}
+	if len(wrong) > 0 {
+		return Err(text.join(wrong, "\n"));
+	}
+	return Ok(Rows(what: "parts of messages", columns: [column("Text", Code), column("What it says", Written), column("A sample", Written), column("The message there", Code), column("Given by", Code)], rows: rows));
+}
+
+// Holes that are a path of an import, or an expression, however they are
+// made.
+const diagnosticsPaths = ["path", "x"];
+
+// diagnosticsWords is what fills the holes that are parameters: the texts
+// that the callers give.
+fn diagnosticsWords(s: *Site) Result<Rows, string> {
+	val src, _ = diagnosticsAll(s.root)?;
+	var rows: List<Row> = [];
+	for key in src.given.keys().collect().sortedBy(text.compare) {
+		val hole, of = key.cut(" ").unwrap((key, ""));
+		var texts: List<string> = [];
+		for f in src.given[key] {
+			// (A text of the table of parts is named by its function.)
+			val shown = if src.parts.get(f.maker).isSome() { f.maker + "()" } else { f.shown };
+			if f.known > 0 && !texts.contains(shown) {
+				texts.push(shown);
+			}
+		}
+		if len(texts) > 0 && !diagnosticsPaths.contains(hole) {
+			rows.push(Row(key: `${hole}-${of}`, cells: [hole, of + (if of.contains(".") { "" } else { "()" }), text.join(texts.sortedBy(text.compare).map(t => "`" + t + "`"), ", ")]));
+		}
+	}
+	return Ok(Rows(what: "words given by callers", columns: [column("Hole", Code), column("Of", Code), column("What fills it", Marked)], rows: rows));
+}

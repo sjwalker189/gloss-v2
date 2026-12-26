@@ -599,6 +599,24 @@ it says; each is an error now, or does what docs/reference.md says.
   in every build. After a comment on its line it is an error, and so are
   a `#build` with nothing after it and a second one, which replaced the
   first, and a no-break space in one.
+- **Words that meant nothing** are errors: `extern` before anything but a
+  `struct`, `foreign` before a declaration, and `pub` or another such word
+  before an `import`. Take them out. So is a field named by a literal,
+  `nil int`, the last of the older fields without a colon.
+- **A set of functions is no member of a type** (docs/reference.md, Overload
+  sets). `fn show = { a, b }` in the braces of a struct, an enum, an
+  interface or an `impl` was ignored: move it to package level. `impl T: I
+  { ... }`, which was read as `impl T`, is `impl I for T { ... }`.
+- **`a, b++`** took 1 from `a` and left `b` as it was, and is an error:
+  write a statement for each. A label needs a statement after it.
+- **`...xs`** stands in a call, a list, a struct value or a `yield`. Elsewhere
+  it failed inside the compiler, or was taken as `xs`; a conversion,
+  `List<int>(...xs)`, is no such call, and takes one value. In an element, `<Div {x}>` and `<Div
+  {...props}>` were ignored, whatever `x` was: write each attribute with
+  its name; for a list of children write `{xs}`, not `{...xs}`.
+- New: a label may open the block of an `if Debug { rows: for ... }`, a
+  variable may be named `spawn` before `in` and `is`, and the message of a
+  `todo` and the operand of a `transmute` may be a template with insertions.
 
 ## 14. A field's name in JSON is the name it is declared with (by hand)
 

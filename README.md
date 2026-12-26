@@ -12,6 +12,8 @@ runtime and libraries.
   reference. Every program in it is run against the compiler.
 - [GLOSS.md](GLOSS.md): building, testing, and where things live.
 - [Gloss by Example](docs/byexample): annotated example programs.
+- [How Gloss is made](docs/internals): a site that explains the compiler and
+  the runtime, stage by stage. The section on the lexer is written.
 - [docs](docs): the guides. [docs/history](docs/history) has the design
   (`plan.md`), the standard library's port (`stdlib.md`), and how Gloss
   came to build itself (`selfhost.md`).

@@ -1,0 +1,399 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The records that the compiler and the linker leave in an executable,
+// read back with nothing but the offsets of the reference pages: a dump
+// of one, and a check that all of the running program's, for Linux on
+// both machines, are what the pages say. A program for macOS has the
+// same records, but its addresses are chains for the loader, so it is
+// not read.
+
+import std.crypto.sha256;
+import std.fmt;
+import std.text;
+
+fn init() {
+	areas.push(Area(
+		name: "image",
+		dumps: {"descriptor": imageDescriptor, "function": imageFunction},
+		whole: [Whole(name: "the records in the executables", slow: true, run: imageCheck)],
+	));
+}
+
+// An ImageOf is an executable for Linux with the records' layouts.
+struct ImageOf {
+	raw: Blob,
+	arch: int, // the machine's place in machinesKnown
+	records: Records,
+	symbols: Map<string, u64>,
+	module: int, // where runtime.firstmoduledata is in the file
+}
+
+fn imageOf(lab: *Lab, machine: string, program: string, flags: List<string>) Result<ImageOf, string> {
+	if !machine.startsWith("linux/") {
+		return Err("only an executable for Linux is read");
+	}
+	val elf = ElfFile(readRaw(lab.executable(program, machine, flags)?)?);
+	var symbols: Map<string, u64> = {};
+	for p in elf.symbols() {
+		symbols[p.name] = p.at;
+	}
+	var im = ImageOf(raw: elf.raw, arch: machinesKnown.findIndex(m => m == machine).unwrap(0), records: recordsOf(lab)?, symbols: symbols, module: 0);
+	im.module = im.fileAt(symbols.get("runtime.firstmoduledata").okOr("no runtime.firstmoduledata")?)?;
+	return Ok(im);
+}
+
+impl ImageOf {
+	// fileAt is the place in the file of an address, by the segments.
+	fn fileAt(self, at: u64) Result<int, string> {
+		for i in self.raw.int(0x38, 2) {
+			val h = self.raw.int(0x20, 8) + 56 * i;
+			val from, size = self.raw.number(h + 16, 8), self.raw.number(h + 32, 8);
+			if self.raw.int(h, 4) == 1 && at >= from && at < from + size {
+				return Ok(self.raw.int(h + 8, 8) + int(at - from));
+			}
+		}
+		return Err(fmt.sprintf("the file has nothing for the address %#x", at));
+	}
+
+	// place is the offset and the size of a field, as the pages have it.
+	fn place(self, record: string, path: string) (int, int) {
+		val f = self.records.fields[record].find(f => f.path == path).expect(record + " has no " + path);
+		return f.at[self.arch];
+	}
+
+	// get reads a field of a record that starts at a place of the file;
+	// of a list the address, as it comes first.
+	fn get(self, at: int, record: string, path: string) int {
+		val offset, size = self.place(record, path);
+		return self.raw.int(at + offset, min(size, 8));
+	}
+
+	fn size(self, record: string) int {
+		return self.records.sizes[record][self.arch].0;
+	}
+
+	fn module_(self, path: string) int {
+		return self.get(self.module, "moduledata", path);
+	}
+
+	// nameAt reads a name: flags, length, text, tag.
+	fn nameAt(self, at: int) (string, string) {
+		val n, from = self.raw.varint(at + 1);
+		val name = self.raw.text(from, int(n));
+		if self.raw.b[at] & 2 == 0 {
+			return name, "";
+		}
+		val m, tag = self.raw.varint(from + int(n));
+		return name, self.raw.text(tag, int(m));
+	}
+
+	// typeName is the text of a descriptor.
+	fn typeName(self, at: int) Result<string, string> {
+		val name = self.nameAt(self.fileAt(u64(self.module_("types") + self.get(at, "abi.Type", "Str")))?).0;
+		return Ok(if self.get(at, "abi.Type", "TFlag") & 2 != 0 { name.trimPrefix("*") } else { name });
+	}
+
+	// parts is what a descriptor is made of, by the rule of the page: the
+	// record of its kind, whether an UncommonType follows, then the parts
+	// that the record leads to, by record and number, and the methods.
+	fn parts(self, at: int) (string, bool, string, int, int) {
+		val kind = self.get(at, "abi.Type", "Kind_");
+		val record = match kind {
+			17 => "abi.ArrayType",
+			18 => "abi.ChanType",
+			19 => "abi.FuncType",
+			20 => "abi.InterfaceType",
+			21 => "abi.MapType",
+			22 => "abi.PtrType",
+			23 => "abi.SliceType",
+			25 => "abi.StructType",
+			_ => "abi.Type",
+		};
+		val uncommon = self.get(at, "abi.Type", "TFlag") & 1 != 0;
+		var methods = 0;
+		if uncommon {
+			methods = self.get(at + self.size(record), "abi.UncommonType", "Mcount");
+		}
+		var part, count = "", 0;
+		if kind == 19 {
+			part = "address";
+			count = self.get(at, record, "InCount") + self.get(at, record, "OutCount") & 0x7fff;
+		} else if kind == 20 {
+			part = "abi.Imethod";
+			count = self.raw.int(at + self.place(record, "Methods").0 + 8, 8);
+		} else if kind == 25 {
+			part = "abi.StructField";
+			count = self.raw.int(at + self.place(record, "Fields").0 + 8, 8);
+		}
+		return record, uncommon, part, count, methods;
+	}
+
+	fn partSize(self, part: string) int {
+		return match part {
+			"" => 0,
+			"address" => 8,
+			_ => self.size(part),
+		};
+	}
+
+	fn descriptorSize(self, at: int) int {
+		val record, uncommon, part, count, methods = self.parts(at);
+		return self.size(record) + (if uncommon { self.size("abi.UncommonType") } else { 0 }) + self.partSize(part) * count + self.size("abi.Method") * methods;
+	}
+
+	// fieldsOf is a record as record shows it, with what lies between its
+	// fields; addresses, offsets and what else moves are marked.
+	fn fieldsOf(self, record: string, before: string, means: Map<string, string>, still: List<string>) List<Field> {
+		var out: List<Field> = [];
+		var at = 0;
+		for f in self.records.fields[record] {
+			val offset, size = f.at[self.arch];
+			if offset > at {
+				out.push(field(offset - at, ""));
+			}
+			val path = before + f.path;
+			val says = means.get(f.path).unwrap("");
+			if f.typ == "Type" {
+				out.push(...self.fieldsOf("abi.Type", "", means, still));
+			} else if size == 24 {
+				out.push(moving(!still.contains(f.path), 8, path, _ => says));
+				out.push(field(8, "  its length"));
+				out.push(field(8, "  its capacity"));
+			} else {
+				out.push(moving(!still.contains(f.path), size, path, _ => says));
+			}
+			at = offset + size;
+		}
+		if self.size(record) > at {
+			out.push(field(self.size(record) - at, ""));
+		}
+		return out;
+	}
+}
+
+// What stays the same in a descriptor however large the program is.
+const imageStill = ["Size_", "PtrBytes", "Hash", "TFlag", "Align_", "FieldAlign_", "Kind_", "Len", "Dir", "InCount", "OutCount", "Offset", "Mcount", "Xcount", "Moff", "GroupSize", "KeysOff", "KeyStride", "ElemsOff", "ElemStride", "ElemOff", "Flags"];
+
+// imageDescriptor is {{dump descriptor Circle}}: the whole descriptor of
+// a type of the program, by its name without "main.".
+fn imageDescriptor(lab: *Lab, a: Asked) Result<string, string> {
+	val im = imageOf(lab, a.machine, a.program, a.flags())?;
+	val from, to = im.fileAt(u64(im.module_("types")))?, im.fileAt(u64(im.module_("etypes") - 1))?;
+	val want = if a.word(0).contains(".") { a.word(0) } else { "main." + a.word(0) };
+	for var at = from + 8; at + im.size("abi.Type") <= to; at += 8 {
+		// A descriptor is known by its kind and its name.
+		val kind, off = im.get(at, "abi.Type", "Kind_"), im.get(at, "abi.Type", "Str");
+		if kind == 0 || kind > 26 || off <= 0 || off > to - from || im.typeName(at).unwrap("") != want {
+			continue;
+		}
+		return imageShown(im, at);
+	}
+	return Err(`the program has no descriptor of ${want}`);
+}
+
+fn imageShown(im: ImageOf, at: int) Result<string, string> {
+	val kind, uncommon, part, count, methods = im.parts(at);
+	val nameOf = (offset: int) => match im.fileAt(u64(offset)) {
+		Ok(p) => im.nameAt(p).0,
+		Err(_) => "",
+	};
+	val typeAt = (address: int) => match im.fileAt(u64(address)) {
+		Ok(p) => im.typeName(p).unwrap(""),
+		Err(_) => "",
+	};
+	var means: Map<string, string> = {"Str": text.quote(nameOf(im.module_("types") + im.get(at, "abi.Type", "Str")))};
+	val rec = im.records.fields[kind];
+	for f in rec {
+		if ["Elem", "Slice", "Key"].contains(f.path) {
+			means[f.path] = "to " + typeAt(im.get(at, kind, f.path));
+		} else if f.path == "PkgPath" && im.get(at, kind, f.path) != 0 {
+			means[f.path] = "to " + text.quote(nameOf(im.get(at, kind, f.path)));
+		}
+	}
+	var out = im.fieldsOf(kind, "", means, imageStill);
+	var pos = at + im.size(kind);
+	if uncommon {
+		out.push(...im.fieldsOf("abi.UncommonType", "", {"PkgPath": text.quote(nameOf(im.module_("types") + im.get(pos, "abi.UncommonType", "PkgPath")))}, imageStill));
+		pos += im.size("abi.UncommonType");
+	}
+	for i in count {
+		if part == "address" {
+			val to = im.raw.int(pos, 8);
+			out.push(moving(true, 8, if i < im.get(at, kind, "InCount") { `parameter ${i}` } else { `result ${i - im.get(at, kind, "InCount")}` }, _ => "to " + typeAt(to)));
+		} else if part == "abi.Imethod" {
+			out.push(...im.fieldsOf(part, `method ${i}: `, {"Name": text.quote(nameOf(im.module_("types") + im.get(pos, part, "Name"))), "Typ": typeAt(im.module_("types") + im.get(pos, part, "Typ"))}, imageStill));
+		} else {
+			out.push(...im.fieldsOf(part, `field ${i}: `, {"Name": "to " + text.quote(nameOf(im.get(pos, part, "Name"))), "Typ": "to " + typeAt(im.get(pos, part, "Typ"))}, imageStill));
+		}
+		pos += im.partSize(part);
+	}
+	for i in methods {
+		out.push(...im.fieldsOf("abi.Method", `method ${i}: `, {"Name": text.quote(nameOf(im.module_("types") + im.get(pos, "abi.Method", "Name")))}, imageStill));
+		pos += im.size("abi.Method");
+	}
+	return Ok(record(im.raw, at, out, at));
+}
+
+// imageFunction is {{dump function area}}: the _func of a function, with
+// the offsets behind it.
+fn imageFunction(lab: *Lab, a: Asked) Result<string, string> {
+	val im = imageOf(lab, a.machine, a.program, a.flags())?;
+	val tab = im.fileAt(u64(im.module_("pclntable")))?;
+	val names = im.fileAt(u64(im.module_("funcnametab")))?;
+	val n = im.raw.int(im.module + im.place("moduledata", "ftab").0 + 8, 8) - 1;
+	for i in n {
+		val f = tab + im.get(tab + i * im.size("functab"), "functab", "funcoff");
+		val name = im.raw.name(names + im.get(f, "_func", "nameOff"));
+		if name != "main." + a.word(0) {
+			continue;
+		}
+		var out = im.fieldsOf("_func", "", {"nameOff": text.quote(name)}, ["args", "deferreturn", "npcdata", "startLine", "funcID", "flag", "nfuncdata"]);
+		for k in im.get(f, "_func", "npcdata") {
+			out.push(moving(true, 4, ["PCDATA_UnsafePoint", "PCDATA_StackMapIndex", "PCDATA_InlTreeIndex", "PCDATA_ArgLiveIndex", "PCDATA_PanicBounds"][k]));
+		}
+		for k in im.get(f, "_func", "nfuncdata") {
+			out.push(moving(true, 4, ["FUNCDATA_ArgsPointerMaps", "FUNCDATA_LocalsPointerMaps", "FUNCDATA_StackObjects", "FUNCDATA_InlTree", "FUNCDATA_OpenCodedDeferInfo", "FUNCDATA_ArgInfo", "FUNCDATA_ArgLiveInfo", "FUNCDATA_WrapInfo"][k], x => if x == 0xffffffff { "none" } else { "" }));
+		}
+		return Ok(record(im.raw, f, out, f));
+	}
+	return Err(`the program has no function main.${a.word(0)}`);
+}
+
+// imageCheck reads the running program's executables.
+fn imageCheck(s: *Site) Result<List<string>, string> {
+	var wrong: List<string> = [];
+	val _, lines = readWritten("data/module-fields.txt")?;
+	for machine in ["linux/arm64", "linux/amd64"] {
+		val im = imageOf(s.lab, machine, programFile, [])?;
+		val module, functions, types = imageModule(im, lines)?, imageFunctions(im)?, imageTypes(im)?;
+		for w in [...module, ...functions, ...types] {
+			wrong.push(`the executable for ${machine}: ${w}`);
+		}
+	}
+	return Ok(wrong);
+}
+
+// imageModule: each "address of `sym`" of the page is there, and the
+// lists are full.
+fn imageModule(im: ImageOf, lines: Map<string, List<string>>) Result<List<string>, string> {
+	var wrong: List<string> = [];
+	var held = 0;
+	for f in im.records.fields["moduledata"] {
+		val cell = lines["moduledata." + f.path][1];
+		val at = im.module_(f.path);
+		if f.at[im.arch].1 == 24 {
+			val n = im.raw.int(im.module + f.at[im.arch].0 + 8, 8);
+			if n != im.raw.int(im.module + f.at[im.arch].0 + 16, 8) {
+				wrong.push(`moduledata.${f.path} has a length and a capacity that differ`);
+			}
+		}
+		if val Some((_, rest)) = cell.cut("address of `") {
+			val name = rest.cut("`").unwrap(("", "")).0;
+			match im.symbols.get(name) {
+				Some(a) => {
+					held++;
+					if u64(at) != a {
+						wrong.push(fmt.sprintf("moduledata.%s is %#x, and %s is at %#x", f.path, at, name, a));
+					}
+				},
+				None => wrong.push(`there is no symbol ${name}, which moduledata.${f.path} should be the address of`),
+			}
+		} else if cell.endsWith("; empty") && im.raw.b[im.module + f.at[im.arch].0:im.module + f.at[im.arch].0 + f.at[im.arch].1].any(b => b != 0) {
+			wrong.push(`moduledata.${f.path} is not empty`);
+		}
+	}
+	if held < 23 {
+		wrong.push(`only ${held} addresses of moduledata could be compared`);
+	}
+	return Ok(wrong);
+}
+
+// imageFunctions: the table of functions by the rules of the page. Each
+// function is at the address of the symbol with its name, its record
+// ends where the next begins, and the buckets lead to it.
+fn imageFunctions(im: ImageOf) Result<List<string>, string> {
+	val header = im.fileAt(u64(im.module_("pcHeader")))?;
+	val tab = im.fileAt(u64(im.module_("pclntable")))?;
+	val names = im.fileAt(u64(im.module_("funcnametab")))?;
+	val buckets = im.fileAt(u64(im.module_("findfunctab")))?;
+	val n = im.raw.int(im.module + im.place("moduledata", "ftab").0 + 8, 8) - 1;
+	if im.get(header, "pcHeader", "magic") != 0xfffffff1 || im.get(header, "pcHeader", "nfunc") != n || im.get(header, "pcHeader", "ptrSize") != 8 || im.get(header, "pcHeader", "minLC") != [4, 1][im.arch] {
+		return Ok(["the header of the tables of functions is another"]);
+	}
+	for f in [("funcnameOffset", "funcnametab"), ("cuOffset", "cutab"), ("filetabOffset", "filetab"), ("pctabOffset", "pctab"), ("pclnOffset", "pclntable")] {
+		if im.module_("pcHeader") + im.get(header, "pcHeader", f.0) != im.module_(f.1) {
+			return Ok([`pcHeader.${f.0} does not lead to ${f.1}`]);
+		}
+	}
+	val start = im.module_("text");
+	val entry = (i: int) => im.get(tab + i * im.size("functab"), "functab", "entryoff");
+	// The function at an offset of the code.
+	val find = (off: int) => {
+		val b = buckets + off / 4096 * im.size("findfuncbucket");
+		var i = im.get(b, "findfuncbucket", "idx") + im.raw.int(b + im.place("findfuncbucket", "subbuckets").0 + off % 4096 / 256, 1);
+		for entry(i + 1) <= off {
+			i++;
+		}
+		return i;
+	};
+	var next = -1;
+	var named = 0;
+	for i in n {
+		val off = im.get(tab + i * im.size("functab"), "functab", "funcoff");
+		val f = tab + off;
+		val name = im.raw.name(names + im.get(f, "_func", "nameOff"));
+		if next >= 0 && off != (next + 7) / 8 * 8 {
+			return Ok([`the record of ${name} is at ${off}, and the one before ends at ${next}`]);
+		}
+		next = off + im.size("_func") + 4 * (im.get(f, "_func", "npcdata") + im.get(f, "_func", "nfuncdata"));
+		if im.get(f, "_func", "entryOff") != entry(i) {
+			return Ok([`${name} has two addresses`]);
+		}
+		if find(entry(i)) != i || find(entry(i + 1) - 1) != i {
+			return Ok([`the buckets do not lead to ${name}`]);
+		}
+		if val Some(a) = im.symbols.get(name) {
+			if int(a) == start + entry(i) {
+				named++;
+			}
+		}
+	}
+	if named < n * 9 / 10 {
+		return Ok([`only ${named} of ${n} functions are at the address of the symbol with their name`]);
+	}
+	val sizes = im.raw.int(im.module + im.place("moduledata", "pclntable").0 + 8, 8);
+	return Ok(if (next + 7) / 8 * 8 == sizes { [] } else { [`the last record ends at ${next}, and the table at ${sizes}`] });
+}
+
+// imageTypes: the descriptors of types without a name, one after another
+// by the rule for their size, end where moduledata says.
+fn imageTypes(im: ImageOf) Result<List<string>, string> {
+	val from = im.fileAt(u64(im.module_("types")))?;
+	val end = im.module_("typedesclen");
+	var at = 8;
+	var n = 0;
+	for at < end {
+		val kind = im.get(from + at, "abi.Type", "Kind_");
+		if kind == 0 || kind > 26 {
+			return Ok([`at ${at} from the start of the types there is no descriptor`]);
+		}
+		val name = im.typeName(from + at)?;
+		val sum = sha256.sum(Bytes(name));
+		val hash = int(sum[0] ^ 0xff) | int(sum[1]) << 8 | int(sum[2]) << 16 | int(sum[3]) << 24;
+		if ["*int", "*string", "*bool", "*uint8"].contains(name) {
+			n++;
+			if hash != im.get(from + at, "abi.Type", "Hash") {
+				return Ok([`the hash of ${name} is not that of its name`]);
+			}
+		}
+		at = (at + im.descriptorSize(from + at) + 7) / 8 * 8;
+	}
+	if at != end {
+		return Ok([`the descriptors end at ${at}, and moduledata says ${end}`]);
+	}
+	return Ok(if n > 0 { [] } else { ["no hash of a type could be compared"] });
+}

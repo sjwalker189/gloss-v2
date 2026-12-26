@@ -1,0 +1,246 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Reference page R.9: the operations of the back end's tree, the structs
+// that hold them, and the order in which a walk visits their fields. All
+// is the source's but what an operation, a field and a class are, which
+// is in data/tree-*.txt.
+
+import std.fmt;
+import std.regex;
+import std.text;
+
+fn init() {
+	areas.push(Area(name: "treeops", tables: {
+		"tree-operations": s => treeopsTable(s.root),
+		"tree-fields": s => treeopsFields(s.root),
+		"tree-classes": s => treeopsClasses(s.root),
+		"tree-flags": s => treeopsFlags(s.root),
+	}));
+}
+
+const treeopsDir = "compiler/lib/backend/ir/";
+
+// treeopsList is the operations in the order of their numbers, held to
+// the second list of the source, by which they are printed.
+fn treeopsList(root: string) Result<List<string>, string> {
+	var out: List<string> = [];
+	for m in regex.must(`(?m)^\t(O[A-Z0-9_]+): Op = (\d+);`).findAll(sourceOf(root, treeopsDir + "node.gl")?) {
+		if m.groupAt(2).unwrap("") != fmt.sprint(len(out)) {
+			return Err(`${m.groupAt(1).unwrap("")} is ${m.groupAt(2).unwrap("")}, and ${len(out)} was expected`);
+		}
+		out.push(m.groupAt(1).unwrap(""));
+	}
+	val said = regex.must(`(?m)^\t_ = x\[(O\w+) - (\d+)\];`).findAll(sourceOf(root, treeopsDir + "op_string.gl")?).map(m => m.groupAt(1).unwrap("") + " " + m.groupAt(2).unwrap("")).collect();
+	var both: List<string> = [];
+	for i, o in out {
+		both.push(o + " " + fmt.sprint(i));
+	}
+	return if matches(said, both) && len(out) > 100 { Ok(out) } else { Err("node.gl and op_string.gl do not list the same operations") };
+}
+
+// A TreeopsStruct is a struct of nodes: its fields with their types, and
+// the text of its methods.
+struct TreeopsStruct {
+	name: string,
+	fields: List<(string, string)>,
+	methods: Map<string, string>,
+	ops: List<string>,
+}
+
+// treeopsStructs reads the structs that are nodes, those with a walk, and
+// the three that others begin with.
+fn treeopsStructs(root: string) Result<List<TreeopsStruct>, string> {
+	var out: List<TreeopsStruct> = [];
+	val head = regex.must(`^(?:pub )?struct (\w+) \{$`);
+	val field = regex.must(`^\t(?:pub )?(\w+): ([^` + "`" + `]*?)\s*(?:` + "`[^`]*`" + `)?,(?:\s*//.*)?$`);
+	val method = regex.must(`^\t(?:pub )?fn (\w+)\(`);
+	val op = regex.must(`\b(O[A-Z0-9_]+)\b`);
+	// (A function that makes a node may be in another file than its
+	// struct.)
+	var every: Map<string, List<string>> = {};
+	for file in treeopsFiles {
+		every[file] = (sourceOf(root, treeopsDir + file + ".gl")?).split("\n").collect();
+	}
+	for file in treeopsFiles {
+		val ls = every[file];
+		val end = (i: int, last: string) => i + ls[i:].findIndex(l => l == last).unwrap(0);
+		for i, l in ls {
+			val name = match head.find(l) {
+				Some(m) => m.groupAt(1).unwrap(""),
+				None => continue,
+			};
+			var s = TreeopsStruct(name: name, fields: [], methods: {}, ops: []);
+			for f in ls[i + 1:end(i, "}")] {
+				if f.trim() == "" || f.trimStart().startsWith("//") {
+					continue;
+				}
+				val m = field.find(f).okOr(`${file}.gl: the field ${f.trim()} of ${name} was not read`)?;
+				s.fields.push((m.groupAt(1).unwrap(""), m.groupAt(2).unwrap("")));
+			}
+			for j, b in ls {
+				if b == `impl ${name} {` {
+					for var k = j; k < end(j, "}"); k++ {
+						if val Some(m) = method.find(ls[k]) {
+							val last = if ls[k].endsWith("{") { end(k, "\t}") } else { k };
+							s.methods[m.groupAt(1).unwrap("")] = text.join(ls[k:last + 1], "\n");
+						}
+					}
+				}
+			}
+			if s.methods.get("doChildren").isNone() && !name.startsWith("Mini") {
+				continue;
+			}
+			// Its operations: what setOp allows, and what the functions that
+			// make one set.
+			for l in s.methods.get("setOp").unwrap("").lines() {
+				if l.contains("op_ = op") {
+					s.ops.push(...op.findAll(l.cut("=>").unwrap(("", "")).0).map(m => m.groupAt(0).unwrap("")).collect());
+				}
+			}
+			for other in treeopsFiles {
+				s.ops.push(...treeopsMade(every[other], name, op));
+			}
+			out.push(s);
+		}
+	}
+	// (A name's operation is that of the call that makes it: newDeclNameAt
+	// says which three it may be. A function sets its own in newFunc.)
+	val name = quoted(root, treeopsDir + "name.gl", "newDeclNameAt")?;
+	for i in len(out) {
+		if out[i].name == "Name" {
+			out[i].ops.push(...op.findAll(regex.must(`(?m)^.*=> \{\}$`).find(name).andThen(m => m.groupAt(0)).unwrap("")).map(m => m.groupAt(0).unwrap("")).collect());
+		}
+	}
+	return if len(out) > 50 { Ok(out) } else { Err(`only ${len(out)} structs of nodes were found`) };
+}
+
+const treeopsFiles = ["mini", "name", "func", "type", "val", "expr", "stmt"];
+
+// treeopsMade is the operations that the functions of a file which make a
+// struct set in it.
+fn treeopsMade(ls: List<string>, name: string, op: regex.Regex) List<string> {
+	var out: List<string> = [];
+	for j, b in ls {
+		if !(b.startsWith("fn ") || b.startsWith("pub fn ")) || !b.endsWith("{") {
+			continue;
+		}
+		val body = ls[j:j + ls[j:].findIndex(l => l == "}").unwrap(0)];
+		if !body.any(l => l.contains(`&${name}(`)) {
+			continue;
+		}
+		for l in body {
+			if val Some((arm, set)) = l.cut("op_ = ") {
+				out.push(...op.findAll(if set.startsWith("op") { arm.cut("=>").unwrap(("", "")).0 } else { set }).map(m => m.groupAt(0).unwrap("")).collect());
+			}
+		}
+	}
+	return out;
+}
+
+// treeopsNamed is the operations that some functions of a package name.
+fn treeopsNamed(root: string, file: string, functions: List<string>) Result<List<string>, string> {
+	val comment = regex.must(`(?m)//.*$`);
+	var out: List<string> = [];
+	for f in functions {
+		for m in regex.must(`\bir\.(o\w+)`).findAll(comment.replace(quoted(root, file, f)?, "")) {
+			out.push(m.groupAt(1).unwrap("").toUpper());
+		}
+	}
+	return Ok(out);
+}
+
+fn treeopsTable(root: string) Result<Rows, string> {
+	val structs = treeopsStructs(root)?;
+	val walk = (treeopsNamed(root, "compiler/lib/backend/walk/expr.gl", ["walkExpr1"])?).concat(treeopsNamed(root, "compiler/lib/backend/walk/stmt.gl", ["walkStmt"])?);
+	val ssa = treeopsNamed(root, "compiler/lib/backend/ssagen/ssa.gl", ["StateImpl.stmt", "StateImpl.exprCheckPtr", "StateImpl.addr"])?;
+	var rows: List<Row> = [];
+	val list = treeopsList(root)?;
+	for s in structs {
+		for o in s.ops {
+			if !list.contains(o) {
+				return Err(`${s.name} has the operation ${o}, which there is not`);
+			}
+		}
+	}
+	for i, o in list {
+		val held = structs.filter(s => s.ops.contains(o)).map(s => {
+			val own = s.fields.filter(f => !f.0.startsWith("Mini")).collect();
+			return if len(own) == 0 { "`" + s.name + "`" } else { `[[${s.name} => tree-fields:${s.name}.${own[0].0}]]` };
+		}).collect();
+		if (len(held) == 0) != ["OXXX", "OEND"].contains(o) {
+			return Err(`${o} is in the structs ${held}`);
+		}
+		val group = if i < list.indexOf("OADD").unwrap(0) { "Names and constants" } else if i < list.indexOf("OBLOCK").unwrap(0) { "Expressions" } else if i < list.indexOf("OINLCALL").unwrap(0) { "Statements" } else { "Made by the compiler" };
+		rows.push(Row(key: o, group: group, cells: [fmt.sprint(i), o, if len(held) == 0 { "none" } else { text.join(held, ", ") }, if walk.contains(o) { "yes" } else { "" }, if ssa.contains(o) { "yes" } else { "" }]));
+	}
+	return Ok(Rows(what: "operations", columns: [column("No.", Number), column("Operation", Code), column("What it is", Written), column("Struct", Marked), column("Named by walk"), column("Named by the maker of SSA")], rows: rows));
+}
+
+fn treeopsFields(root: string) Result<Rows, string> {
+	val visit = regex.must(`\bdo(?:Nodes|Names|CaseClauses|CommClauses)?\((?:self\.)([\w.]+)`);
+	var rows: List<Row> = [];
+	for s in treeopsStructs(root)? {
+		// The fields in the order in which a walk visits them: those that
+		// every walk does, and those that only a walk with the hidden ones
+		// does.
+		val all = s.methods.get("doChildrenWithHidden").unwrap("");
+		val order = visit.findAll(if all.contains("return self.doChildren(do)") { s.methods["doChildren"] } else { all }).map(m => m.groupAt(1).unwrap("")).collect();
+		val plain = visit.findAll(s.methods.get("doChildren").unwrap("")).map(m => m.groupAt(1).unwrap("")).collect();
+		val part = s.fields[0].0;
+		val begins = part.startsWith("Mini");
+		// What runs before a node comes first.
+		if (part == "MiniExpr" || part == "MiniStmt") && !["Name", "Ident"].contains(s.name) && (order.first() != Some(part + ".init") || plain.first() != order.first()) {
+			return Err(`a walk of ${s.name} does not begin with init`);
+		}
+		val rest = order.filter(o => o != part + ".init").collect();
+		var seen = 0;
+		for f in s.fields {
+			if begins && f.0 == part {
+				continue;
+			}
+			val when = match rest.indexOf(f.0) {
+				Some(i) => {
+					seen++;
+					fmt.sprint(i + 1) + (if plain.contains(f.0) { "" } else { ", hidden" })
+				},
+				None => "",
+			};
+			rows.push(Row(key: s.name + "." + f.0, group: s.name + (if begins { " with " + part } else { "" }), cells: [f.0, f.1, when]));
+		}
+		if seen != len(rest) {
+			return Err(`the walk of ${s.name} visits ${order}, and ${seen} of them are fields`);
+		}
+	}
+	return Ok(Rows(what: "fields of nodes", columns: [column("Field", Code), column("Type", Code), column("Visited"), column("What it holds", Written)], rows: rows));
+}
+
+fn treeopsClasses(root: string) Result<Rows, string> {
+	val rows = regex.must(`(?m)^\t(\w+): Class = (\d+);`).findAll(sourceOf(root, treeopsDir + "name.gl")?).map(m => Row(key: m.groupAt(1).unwrap("").capitalize(), cells: [m.groupAt(2).unwrap(""), m.groupAt(1).unwrap("").capitalize()])).collect();
+	return if len(rows) == 8 { Ok(Rows(what: "classes of names", columns: [column("No.", Number), column("Class", Code), column("What it is", Written)], rows: rows)) } else { Err(`${len(rows)} classes of names`) };
+}
+
+// treeopsFlags is the bits of the fields named flags, in the words of the
+// source.
+fn treeopsFlags(root: string) Result<Rows, string> {
+	var rows: List<Row> = [];
+	for f in [("name", "Name", 16), ("func", "Func", 11), ("expr", "MiniExpr", 5)] {
+		val prefix = if f.1 == "MiniExpr" { "miniExpr" } else { f.0 };
+		var bit = 1;
+		for m in regex.must(`(?m)^\t` + prefix + `([A-Z]\w+) = (\d+);(?:\s*// (.*))?$`).findAll(sourceOf(root, treeopsDir + f.0 + ".gl")?) {
+			val name = m.groupAt(1).unwrap("");
+			if m.groupAt(2).unwrap("") != fmt.sprint(bit) {
+				return Err(`the flag ${name} of ${f.1} is ${m.groupAt(2).unwrap("")}, and not ${bit}`);
+			}
+			rows.push(Row(key: f.1 + "." + name, group: "Flags of " + f.1, cells: [fmt.sprint(bit), name, m.groupAt(3).unwrap("")]));
+			bit *= 2;
+		}
+		if bit != 1 << f.2 {
+			return Err(`${f.1} has other flags than ${f.2}`);
+		}
+	}
+	return Ok(Rows(what: "flags", columns: [column("Bit", Number), column("Flag", Code), column("In the words of the source")], rows: rows));
+}

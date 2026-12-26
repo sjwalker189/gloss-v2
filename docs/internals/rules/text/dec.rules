@@ -1,0 +1,168 @@
+// Copyright 2016 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+import compiler.backend.types;
+
+// This file contains rules to decompose builtin compound types
+// (complex,string,slice,interface) into their constituent
+// types.  These rules work together with the decomposeBuiltin
+// pass which handles phis of these types.
+
+(Store {t} _ _ mem) && t.size() == 0 => mem
+
+// complex ops
+(ComplexReal (ComplexMake real _  )) => real
+(ComplexImag (ComplexMake _ imag )) => imag
+
+(Load <t> ptr mem) && t.isComplex() && t.size() == 8 =>
+  (ComplexMake
+    (Load <typ.float32> ptr mem)
+    (Load <typ.float32>
+      (OffPtr <typ.float32Ptr> [4] ptr)
+      mem)
+    )
+(Store {t} dst (ComplexMake real imag) mem) && t.size() == 8 =>
+  (Store {typ.float32}
+    (OffPtr <typ.float32Ptr> [4] dst)
+    imag
+    (Store {typ.float32} dst real mem))
+(Load <t> ptr mem) && t.isComplex() && t.size() == 16 =>
+  (ComplexMake
+    (Load <typ.float64> ptr mem)
+    (Load <typ.float64>
+      (OffPtr <typ.float64Ptr> [8] ptr)
+      mem)
+    )
+(Store {t} dst (ComplexMake real imag) mem) && t.size() == 16 =>
+  (Store {typ.float64}
+    (OffPtr <typ.float64Ptr> [8] dst)
+    imag
+    (Store {typ.float64} dst real mem))
+
+// string ops
+(StringPtr (StringMake ptr _)) => ptr
+(StringLen (StringMake _ len)) => len
+
+(Load <t> ptr mem) && t.isString() =>
+  (StringMake
+    (Load <typ.bytePtr> ptr mem)
+    (Load <typ.int>
+      (OffPtr <typ.intPtr> [config.ptrSize] ptr)
+      mem))
+(Store dst (StringMake ptr len) mem) =>
+  (Store {typ.int}
+    (OffPtr <typ.intPtr> [config.ptrSize] dst)
+    len
+    (Store {typ.bytePtr} dst ptr mem))
+
+// slice ops
+(SlicePtr (SliceMake ptr _ _ )) => ptr
+(SliceLen (SliceMake _ len _)) => len
+(SliceCap (SliceMake _ _ cap)) => cap
+(SlicePtrUnchecked (SliceMake ptr _ _ )) => ptr
+
+(Load <t> ptr mem) && t.isSlice() =>
+  (SliceMake
+    (Load <t.elem().ptrTo()> ptr mem)
+    (Load <typ.int>
+      (OffPtr <typ.intPtr> [config.ptrSize] ptr)
+      mem)
+    (Load <typ.int>
+      (OffPtr <typ.intPtr> [2*config.ptrSize] ptr)
+      mem))
+(Store {t} dst (SliceMake ptr len cap) mem) =>
+  (Store {typ.int}
+    (OffPtr <typ.intPtr> [2*config.ptrSize] dst)
+    cap
+    (Store {typ.int}
+      (OffPtr <typ.intPtr> [config.ptrSize] dst)
+      len
+      (Store {t.elem().ptrTo()} dst ptr mem)))
+
+// interface ops
+(ITab (IMake itab _)) => itab
+(IData (IMake _ data)) && data.op != opStructMake && data.op != opArrayMake1 => data
+// Note: the conditional on data.op ensures that StructMake/ArrayMake1 ops are
+// unwrapped before the IMake is thrown away. See Go's issue 77534.
+
+(Load <t> ptr mem) && t.isInterface() =>
+  (IMake
+    (Load <typ.uintptr> ptr mem)
+    (Load <typ.bytePtr>
+      (OffPtr <typ.bytePtrPtr> [config.ptrSize] ptr)
+      mem))
+(Store dst (IMake itab data) mem) =>
+  (Store {typ.bytePtr}
+    (OffPtr <typ.bytePtrPtr> [config.ptrSize] dst)
+    data
+    (Store {typ.uintptr} dst itab mem))
+
+// Helpers for expand calls
+// Some of these are copied from generic.rules
+
+(IMake _typ (StructMake ___)) => imakeOfStructMake(v)
+(StructSelect (IData x)) && v.Type.size() > 0 => (IData x)
+(StructSelect (IData x)) && v.Type.size() == 0 => (Empty)
+
+(StructSelect [i] x:(StructMake ___)) => x.args[i]
+
+// Special case coming from immediate interface rewriting
+// Typical case: (StructSelect [0] (IData (IMake typ dat)) rewrites to (StructSelect [0] dat)
+// but because the interface is immediate, the type of "IData" is a one-element struct containing
+// a pointer that is not the pointer type of dat (can be a *uint8).
+// More annoying case: (ArraySelect[0] (StructSelect[0] isAPtr))
+// There, result of the StructSelect is an Array (not a pointer) and
+// the pre-rewrite input to the ArraySelect is a struct, not a pointer.
+(StructSelect x) && x.Type.isPtrShaped()  => x
+(ArraySelect [0] x) && x.Type.isPtrShaped()  => x
+
+// These, too.  Bits is bits.
+(ArrayMake1 x) && x.Type.isPtrShaped() => x
+(StructMake x) && x.Type.isPtrShaped() => x
+
+
+(Store _ (StructMake ___) _) => rewriteStructStore(v)
+
+(IMake _typ (ArrayMake1 val)) => (IMake _typ val)
+(ArraySelect (ArrayMake1 x)) => x
+(ArraySelect [0] (IData x)) => (IData x)
+
+(Store dst (ArrayMake1 e) mem) => (Store {e.Type} dst e mem)
+
+// NOTE removed must-not-be-SSA condition.
+(ArraySelect [i] x:(Load <t> ptr mem)) =>
+  @x.block (Load <v.Type> (OffPtr <v.Type.ptrTo()> [t.elem().size()*i] ptr) mem)
+
+(StringPtr x:(Load <t> ptr mem)) && t.isString() => @x.block (Load <typ.bytePtr> ptr mem)
+(StringLen x:(Load <t> ptr mem)) && t.isString() => @x.block (Load <typ.int>
+      (OffPtr <typ.intPtr> [config.ptrSize] ptr)
+      mem)
+
+// NOTE removed must-not-be-SSA condition.
+(StructSelect [i] x:(Load <t> ptr mem)) =>
+  @x.block (Load <v.Type> (OffPtr <v.Type.ptrTo()> [t.fieldOff(int(i))] ptr) mem)
+
+(ITab x:(Load <t> ptr mem)) && t.isInterface() => @x.block (Load <typ.uintptr> ptr mem)
+
+(IData x:(Load <t> ptr mem)) && t.isInterface() => @x.block (Load <typ.bytePtr>
+      (OffPtr <typ.bytePtrPtr> [config.ptrSize] ptr)
+      mem)
+
+(SlicePtr x:(Load <t> ptr mem)) && t.isSlice() => @x.block (Load <t.elem().ptrTo()> ptr mem)
+(SliceLen x:(Load <t> ptr mem)) && t.isSlice() => @x.block (Load <typ.int>
+      (OffPtr <typ.intPtr> [config.ptrSize] ptr)
+      mem)
+(SliceCap x:(Load <t> ptr mem)) && t.isSlice() => @x.block (Load <typ.int>
+      (OffPtr <typ.intPtr> [2*config.ptrSize] ptr)
+      mem)
+
+(ComplexReal x:(Load <t> ptr mem)) && t.isComplex() && t.size() == 8 => @x.block (Load <typ.float32> ptr mem)
+(ComplexImag x:(Load <t> ptr mem)) && t.isComplex() && t.size() == 8 => @x.block (Load <typ.float32>
+      (OffPtr <typ.float32Ptr> [4] ptr)
+      mem)
+
+(ComplexReal x:(Load <t> ptr mem)) && t.isComplex() && t.size() == 16 => @x.block (Load <typ.float64> ptr mem)
+(ComplexImag x:(Load <t> ptr mem)) && t.isComplex() && t.size() == 16 => @x.block (Load <typ.float64>
+      (OffPtr <typ.float64Ptr> [8] ptr)
+      mem)

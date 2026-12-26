@@ -1,0 +1,134 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Reference page R.22, the system: the registers of the processor that
+// have a name in the assembler, the operations on caches and address
+// tables, and the hints. All of it is read from the assembler's source,
+// assembled, and read back by a disassembler that knows ARM's names.
+
+import std.fmt;
+import std.regex;
+import std.text;
+
+fn init() {
+	areas.push(Area(name: "arm64system", tables: {
+		"arm64-registers": arm64systemRegisters,
+		"arm64-operations": arm64systemOperations,
+		"arm64-hints": arm64systemHints,
+	}, whole: [
+		Whole(name: "every system register and operation of arm64, by the page and by glossasm", run: arm64systemProof),
+	]));
+}
+
+fn arm64systemSorted(m: Map<string, int>) List<string> {
+	return m.keys().collect().sortedBy((a, b) => if m[a] != m[b] { m[a] - m[b] } else { text.compare(a, b) });
+}
+
+fn arm64systemRegisters(s: *Site) Result<Rows, string> {
+	val all = arm64rowsRead(s)?;
+	var rows: List<Row> = [];
+	for name in all.names.system.keys().collect().sortedBy(text.compare) {
+		val bits, reads, writes = all.names.system[name];
+		val field = (at: int, mask: int) => fmt.sprint(bits >> at & mask);
+		rows.push(Row(key: name, cells: [name, field(19, 3), field(16, 7), field(12, 15), field(8, 15), field(5, 7), fmt.sprintf("%#x", bits), if reads && writes { "read, written" } else if reads { "read" } else { "written" }]));
+	}
+	return Ok(Rows(what: "system registers", columns: [column("Register", Code), column("op0", Number), column("op1", Number), column("CRn", Number), column("CRm", Number), column("op2", Number), column("Bits", Code), column("It can be")], rows: rows));
+}
+
+fn arm64systemOperations(s: *Site) Result<Rows, string> {
+	val all = arm64rowsRead(s)?;
+	val ops = all.special["SYSOP"];
+	var rows: List<Row> = [];
+	for of in [("TLBI", 8), ("DC", 7)] {
+		for name in arm64systemSorted(ops) {
+			val n = ops[name];
+			if n >> 12 & 15 == of.1 {
+				rows.push(Row(key: name, group: of.0, cells: [name, fmt.sprint(n >> 16 & 7), fmt.sprint(n >> 12 & 15), fmt.sprint(n >> 8 & 15), fmt.sprint(n >> 5 & 7), fmt.sprintf("%#x", n), if all.needsReg[name] { "yes" } else { "no" }]));
+			}
+		}
+	}
+	return if len(rows) == len(ops) { Ok(Rows(what: "operations", columns: [column("Operation", Code), column("op1", Number), column("CRn", Number), column("CRm", Number), column("op2", Number), column("Bits", Code), column("A register follows")], rows: rows)) } else { Err("an operation is neither for TLBI nor for DC") };
+}
+
+fn arm64systemHints(s: *Site) Result<Rows, string> {
+	val all = arm64rowsRead(s)?;
+	var rows: List<Row> = [];
+	for of in [("PRFOP", "PRFM"), ("RPRFOP", "RPRFM")] {
+		for name in arm64systemSorted(all.special[of.0]) {
+			rows.push(Row(key: name, cells: [name, of.1, fmt.sprint(all.special[of.0][name])]));
+		}
+	}
+	return Ok(Rows(what: "hints", columns: [column("Name", Code), column("In", Code), column("Number", Number)], rows: rows));
+}
+
+// arm64systemUnnamed says whether a register is one for whose bits LLVM
+// has no name. It has those of the first four counters of the activity
+// monitor only. The bits of the others go on in the same way: op0 3, op1
+// 3, CRn 13, and the number of the counter in op2 and the lowest bit of
+// CRm. The bits for GMID_EL1 are wrong in the source, and the page says so.
+fn arm64systemUnnamed(name: string, bits: int) bool {
+	if name == "GMID_EL1" {
+		return bits == 0x131400;
+	}
+	for k in [("AMEVCNTR0", 4), ("AMEVTYPER0", 6)] {
+		for n in 16 {
+			if n >= 4 && name == `${k.0}${n}_EL0` {
+				return bits == 3 << 19 | 3 << 16 | 13 << 12 | (k.1 | n >> 3) << 8 | (n & 7) << 5;
+			}
+		}
+	}
+	return false;
+}
+
+fn arm64systemProof(s: *Site) Result<List<string>, string> {
+	val all = arm64rowsRead(s)?;
+	val bench = arm64proofBench(s, all)?;
+	var list: List<(string, string)> = [];
+	for name in all.names.system.keys().collect().sortedBy(text.compare) {
+		val _, reads, writes = all.names.system[name];
+		if reads {
+			list.push((`MRS ${name}, R4`, "arm64-registers"));
+		}
+		if writes {
+			list.push((`MSR R4, ${name}`, "arm64-registers"));
+		}
+	}
+	for name in arm64systemSorted(all.special["SYSOP"]) {
+		val op = if all.special["SYSOP"][name] >> 12 & 15 == 8 { "TLBI" } else { "DC" };
+		list.push((`${op} ${name}${if all.needsReg[name] { ", R4" } else { "" }}`, "arm64-operations"));
+	}
+	for name in arm64systemSorted(all.special["PRFOP"]) {
+		list.push((`PRFM 8(R1), ${name}`, "arm64-hints"));
+	}
+	for name in arm64systemSorted(all.special["RPRFOP"]) {
+		list.push((`RPRFM (R1), R2, ${name}`, "arm64-hints"));
+	}
+	var wrong = arm64proofCompare(s, bench, "arm64system", list)?;
+	if val Ok((tool, _)) = arm64objdumpFind() {
+		var words: List<List<int>> = [];
+		for e in list {
+			words.push((bench.made(e.0)?).0.words);
+		}
+		val said = arm64objdumpRead(s, tool, "arm64names", words)?;
+		for i, e in list {
+			// The name that ARM gives these bits, or, if this LLVM knows
+			// none, the bits: S3_3_c14_c0_2.
+			val name = regex.must(`[A-Za-z0-9_]+`).findAll(e.0).map(m => m.groupAt(0).unwrap("")).filter(w => !["MRS", "MSR", "R4", "TLBI", "DC", "PRFM", "RPRFM", "8", "R1", "R2"].contains(w)).collect()[0];
+			val has = said[i].toLower();
+			val n = words[i][0];
+			val raw = `s${n >> 19 & 3}_${n >> 16 & 7}_c${n >> 12 & 15}_c${n >> 8 & 15}_${n >> 5 & 7}`;
+			// (ICV_ is what a virtual machine sees under the bits of ICC_.)
+			val same = regex.must(`\b` + name.toLower().replace("icv_", "icc_") + `\b`).matches(has);
+			val unnamed = regex.must(`\b` + raw + `\b`).matches(has) && arm64systemUnnamed(name, n & 0x1fffe0);
+			if !same && !unnamed {
+				wrong.push(`${e.1}: LLVM reads the word of ${e.0} as ${said[i]}`);
+			}
+		}
+	} else {
+		s.notes.push("SKIPPED: reading the system registers of arm64 back with a disassembler (no LLVM objdump of a known version)");
+	}
+	return Ok(wrong);
+}

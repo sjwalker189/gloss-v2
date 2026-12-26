@@ -1,0 +1,708 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The general drawings: the bits of a word, the layout of a record, a
+// graph, a tree and a timeline, each from a few lines of a fenced block.
+// Their text stays text, in the size of the page's own, and all but the
+// graph is ordinary HTML that fits a phone. README.md has their forms.
+
+import std.fmt;
+import std.regex;
+import std.text;
+import std.ui.html.*;
+
+fn init() {
+	areas.push(Area(name: "drawings", fences: {
+		"bits": (s, f) => s.drawn(f, bitsOf(s, f)),
+		"layout": (s, f) => s.layoutFigure(f),
+		"tree": (s, f) => s.drawn(f, treeFigure(s, f)),
+		"timeline": (s, f) => s.drawn(f, timelineOf(s, f)),
+		"graph": (s, f) => match readGraph(f) {
+			Ok(g) => s.figure(id => graphOf(g, id, s.plain(f.caption)), f.caption),
+			Err(e) => s.bad(`a graph: ${e}`),
+		},
+	}));
+}
+
+impl Site {
+	// drawn puts a drawing in a figure with its caption.
+	fn drawn(&self, f: Fenced, made: Result<Shown, string>) Shown {
+		if f.caption == "" {
+			return self.bad(`a drawing without a caption: ${f.body.lines().first().unwrap("")}`);
+		}
+		return match made {
+			Ok(s) => self.captioned("figure", [s], f.caption),
+			Err(e) => self.bad(`${f.caption}: ${e}`),
+		};
+	}
+
+	// figure is a drawing that needs an id of its own on the page.
+	fn figure(&self, draw: fn(string) Shown, caption: string) Shown {
+		if caption == "" {
+			return self.bad("a drawing without a caption");
+		}
+		self.figures++;
+		return self.captioned("figure", [draw(`figure-${self.figures}`)], caption);
+	}
+
+	// layoutFigure is a layout; with of=FILE:TYPE it is held to a struct
+	// or an enum of the source, and with names=FILE:STRUCT its names are.
+	fn layoutFigure(&self, f: Fenced) Shown {
+		match readHeld(f.args) {
+			Some(h) => match self.heldLayout(f, h) {
+				Ok(wrong) => {
+					for w in wrong {
+						self.wrong(`${f.caption}: ${w}`);
+					}
+				},
+				Err(e) => self.wrong(`${f.caption}: ${e}`),
+			},
+			None => {},
+		}
+		return self.drawn(f, layoutOf(self, f));
+	}
+
+	// heldLayout compares a layout with the type that it names: the names
+	// of the fields in the source, and their offsets and the size of the
+	// whole as the back end lays them out.
+	fn heldLayout(&self, f: Fenced, h: Held) Result<List<string>, string> {
+		val src = quoted(self.root, h.file, h.name)?;
+		val isEnum = src.lines().any(l => l.trimPrefix("pub ").startsWith("enum "));
+		val parts = f.body.lines().filter(l => l.trim() != "").map(l => partOf(l)).collect();
+		val mine = parts.map(p => p.name).filter(n => !["", "-", "_"].contains(n)).collect();
+		var wrong: List<string> = [];
+		if !isEnum {
+			var fields = regex.must(`(?m)^\t(?:pub )?(\w+): `).findAll(src).map(m => m.groupAt(1).unwrap("")).filter(n => n != "_").collect();
+			if f.args.words().any(w => w == "down") {
+				fields = fields.reverse().collect();
+			}
+			if text.join(mine, " ") != text.join(fields, " ") {
+				wrong.push(`the layout has ${text.join(mine, ", ")}, and ${h.name} of ${h.file} the fields ${text.join(fields, ", ")}`);
+			}
+		}
+		if !h.sizes || len(wrong) > 0 {
+			return Ok(wrong);
+		}
+		if parts.any(p => p.size < 0) {
+			return Err("a layout with of= gives the size of each part (names= compares only the names)");
+		}
+		val known = self.lab.sizesOf(h.file, h.on)?;
+		// (A name that is pub begins with a capital in the back end.)
+		val find = (name: string) => known.get(h.name + "_" + name).orElse(() => known.get(h.name + "_" + name[:1].toUpper() + name[1:]));
+		val whole = known.get(h.name + "__size").okOr(`the compiler gives no layout of ${h.name} for ${h.on}: it is generic, or not of this machine (names= compares only the names)`)?;
+		val sum = parts.reduce((a, p) => a + p.size, 0);
+		if sum != whole {
+			wrong.push(`the parts have ${sum} bytes, and ${h.name} has ${whole}`);
+		}
+		var at = if f.args.words().any(w => w == "down") { sum } else { 0 };
+		val down = at > 0;
+		for p in parts {
+			if down {
+				at -= p.size;
+			}
+			if mine.contains(p.name) {
+				match find(p.name) {
+					Some(real) => if real != at {
+						wrong.push(`${p.name} is at ${at}, and in ${h.name} at ${real}`);
+					},
+					None => wrong.push(`${h.name} has no field ${p.name}`),
+				}
+			}
+			if !down {
+				at += p.size;
+			}
+		}
+		if isEnum {
+			val slot = regex.must(`^` + h.name + `_(_tag|_\d+)$`);
+			for k in known.keys().collect().sortedBy(text.compare) {
+				if val Some(m) = slot.find(k) {
+					if !mine.contains(m.groupAt(1).unwrap("")) {
+						wrong.push(`${h.name} has a slot ${m.groupAt(1).unwrap("")}, which the layout has not`);
+					}
+				}
+			}
+		}
+		return Ok(wrong);
+	}
+}
+
+// Held is the type of the source that a layout says it shows.
+struct Held {
+	file: string,
+	name: string,
+	on: string, // the machine
+	sizes: bool, // whether more than the names is compared
+}
+
+fn readHeld(args: string) Option<Held> {
+	val on = args.words().find(w => w.startsWith("on=")).map(w => w.trimPrefix("on=")).unwrap(machinesKnown[0]);
+	for w in args.words() {
+		for key in ["of=", "names="] {
+			if val Some(what) = w.cutPrefix(key) {
+				val file, name = what.cutLast(":").unwrap((what, ""));
+				return Some(Held(file: file, name: name, on: on, sizes: key == "of="));
+			}
+		}
+	}
+	return None;
+}
+
+// pointed takes the * from the front of a word that is to be pointed at.
+fn pointed(s: string) (string, bool) {
+	val t = s.trim();
+	return t.trimPrefix("*"), t.startsWith("*");
+}
+
+// The bits of a word:
+//
+//	bits 32 [1e610800]
+//	31-24 [NAME] [= VALUE] [: NOTE]
+//
+// from the highest to the lowest. With the word in hexadecimal the
+// values are read from it, and one that is written must agree.
+fn bitsOf(s: *Site, f: Fenced) Result<Shown, string> {
+	val ws = f.args.words().collect();
+	val wide = int.parse(ws.first().unwrap("")).mapErr(e => "bits N: how many there are")?;
+	var word: Option<u64> = None;
+	if val Some(h) = ws.get(1) {
+		word = Some(text.toU64(h.trimPrefix("0x"), 16).mapErr(e => `${h} is no number in base 16`)?);
+	}
+	var next = wide - 1;
+	var markup = "";
+	var says: List<string> = [];
+	var notes: List<(string, string)> = [];
+	for l in f.body.lines().filter(l => l.trim() != "") {
+		val head, note = l.cut(" : ").unwrap((l, ""));
+		val left, value = head.cut("=").map(c => (c.0.trim(), c.1.trim())).unwrap((head.trim(), ""));
+		val at, name1 = left.cut(" ").unwrap((left, ""));
+		val name, point = pointed(name1);
+		val hi, lo = at.cut("-").unwrap((at, at));
+		val h = int.parse(hi).mapErr(e => `${l}: no bits`)?;
+		val low = int.parse(lo).mapErr(e => `${l}: no bits`)?;
+		if h != next || low > h {
+			return Err(`${l}: the next bit is ${next}`);
+		}
+		next = low - 1;
+		val n = h - low + 1;
+		var shown = value.replace(" ", "");
+		if val Some(w) = word {
+			val real = fmt.sprintf("%064b", w)[63 - h:64 - low];
+			if shown != "" && shown != real {
+				return Err(`${l}: the word has ${real} there`);
+			}
+			shown = real;
+		}
+		if shown != "" && len(shown) != n {
+			return Err(`${l}: ${len(shown)} digits for ${n} bits`);
+		}
+		markup += `<span class="bit${if point { " point" } else { "" }}" style="flex-grow:${n}"><span class="off">${if h == low { fmt.sprint(h) } else { `${h}–${low}` }}</span><strong class="ch">${if shown == "" { "&nbsp;" } else { attr(shown) }}</strong><span class="kind">${if name == "" { "&nbsp;" } else { attr(name) }}</span></span>`;
+		says.push(`bits ${h}${if h == low { "" } else { ` to ${low}` }}: ${text.join([name, shown, s.plain(note.trim())].filter(s => s != ""), ", ")}`);
+		if note != "" {
+			notes.push((if name == "" { `${h}–${low}` } else { name }, note.trim()));
+		}
+	}
+	if next != -1 {
+		return Err(`the bits from ${next} down are missing`);
+	}
+	val list = if len(notes) == 0 { "" } else { `<dl class="notes">` + text.join(notes.map(n => `<div><dt>${attr(n.0)}</dt><dd>${s.inline(n.1)}</dd></div>`), "") + "</dl>" };
+	return Ok(Shown(node: raw(`<div class="bits" role="img" aria-label="${attr(text.join(says, "; "))}">${markup}</div>` + list), text: "[bits] " + text.join(says, "\n       ")));
+}
+
+// A Part is a line of a layout: SIZE NAME [: NOTE], where the size may be
+// ? if it differs from one to the next, and the name - for padding.
+struct Part {
+	size: int, // -1: not known
+	name: string,
+	note: string,
+	point: bool,
+}
+
+fn partOf(l: string) Part {
+	val head, note = l.cut(" : ").unwrap((l, ""));
+	val size, name = head.trim().cut(" ").unwrap((head.trim(), ""));
+	val word, point = pointed(name);
+	return Part(size: int.parse(size).unwrap(-1), name: word, note: note.trim(), point: point);
+}
+
+// A layout: the parts of a record or of a stretch of memory, with their
+// offsets:
+//
+//	layout [TOTAL] [from=N] [down] [of=FILE:TYPE [on=MACHINE]] [names=FILE:STRUCT]
+//	8 NAME : NOTE
+//
+// Offsets begin at from; with down the first part has the highest, as in
+// a stack.
+fn layoutOf(s: *Site, f: Fenced) Result<Shown, string> {
+	var total = -1;
+	var from = 0;
+	var down = false;
+	for w in f.args.words() {
+		if val Some(n) = w.cutPrefix("from=") {
+			from = int.parse(s: n, base: if n.startsWith("0x") { 0 } else { 10 }).mapErr(e => `from=${n}: no number`)?;
+		} else if w == "down" {
+			down = true;
+		} else if ["of=", "names=", "on="].any(k => w.startsWith(k)) {
+			continue;
+		} else {
+			total = int.parse(w).mapErr(e => `layout ${w}: no size`)?;
+		}
+	}
+	val parts = f.body.lines().filter(l => l.trim() != "").map(l => partOf(l)).collect();
+	val sum = parts.reduce((a, p) => a + max(p.size, 0), 0);
+	val open = parts.any(p => p.size < 0);
+	if total >= 0 && sum != total && !(open && sum < total) {
+		return Err(`the parts have ${sum} bytes, not ${total}`);
+	}
+	if down && open {
+		return Err("offsets that go down need every size");
+	}
+	var at = if down { from + sum } else { from };
+	var known = true;
+	var markup = "";
+	var says = [["offset", "size", "part", ""]];
+	for p in parts {
+		if down {
+			at -= p.size;
+		}
+		val off = if known { if at < 0 { fmt.sprintf("-%#x", -at) } else { fmt.sprintf("%#x", at) } } else { "" };
+		val size = if p.size < 0 { "varies" } else { fmt.sprint(p.size) };
+		val rows = max(1, min(4, (p.size + 7) / 8));
+		val name = if p.name == "-" { "padding" } else { p.name };
+		markup += `<div class="slot${if p.name == "-" { " faint" } else { "" }}${if p.point { " point" } else { "" }}" style="--rows:${rows}" role="listitem"><span class="off">${off}</span><span class="cell"><strong>${attr(name)}</strong><span class="off">${size}</span></span><span class="note">${s.inline(p.note)}</span></div>`;
+		says.push([off, size, name, s.plain(p.note)]);
+		if !down {
+			known = known && p.size >= 0;
+			at += max(p.size, 0);
+		}
+	}
+	return Ok(Shown(node: raw(`<div class="layout" role="list">${markup}</div>`), text: "[layout]\n" + aligned(says)));
+}
+
+// A tree: a line for each node, two spaces deeper than its parent, as
+// NAME [: NOTE].
+fn treeFigure(s: *Site, f: Fenced) Result<Shown, string> {
+	var markup = "";
+	var depth = -1;
+	for l in f.body.lines().filter(l => l.trim() != "") {
+		val spaces = len(l) - len(l.trimStart());
+		val d = spaces / 2;
+		if spaces % 2 != 0 || d > depth + 1 || (d == 0 && depth >= 0) {
+			return Err(`${l}: a node is two spaces deeper than its parent, and one alone has none`);
+		}
+		if d > depth {
+			markup += "<ul>";
+		} else {
+			markup += "</li>" + "</ul></li>".repeat(depth - d);
+		}
+		val head, note = l.cut(" : ").unwrap((l, ""));
+		val name, point = pointed(head);
+		markup += `<li><code${if point { ` class="at"` } else { "" }}>${attr(name)}</code>${if note == "" { "" } else { ` <span class="note">${s.inline(note.trim())}</span>` }}`;
+		depth = d;
+	}
+	markup += "</li>" + "</ul></li>".repeat(depth) + "</ul>";
+	return Ok(Shown(node: raw(`<div class="outline">${markup}</div>`), text: "[tree]\n" + f.body.replace("*", "")));
+}
+
+// A timeline: a column for each of those that act, and time going down:
+//
+//	lanes the program | the collector
+//	WHEN | what the first does | what the second does
+//
+// A cell with a " goes on with what is above it, and an empty one is
+// idle.
+fn timelineOf(s: *Site, f: Fenced) Result<Shown, string> {
+	val ls = f.body.lines().filter(l => l.trim() != "").collect();
+	val lanes = ls.first().andThen(l => l.cutPrefix("lanes ")).unwrap("").split("|").map(s => s.trim()).collect();
+	if lanes[0] == "" {
+		return Err("the first line is lanes A | B");
+	}
+	var rows: List<List<string>> = [];
+	for l in ls[1:] {
+		val c = cells(l);
+		if len(c) != len(lanes) + 1 {
+			return Err(`${l}: ${len(c)} cells for a time and ${len(lanes)} lanes`);
+		}
+		rows.push(c);
+	}
+	var markup = `<div class="wide" tabindex="0" role="region" aria-label="${attr("Timeline: " + text.join(lanes, ", "))}"><table class="lanes"><thead><tr><th scope="col">when</th>` + text.join(lanes.map(l => `<th scope="col">${attr(l)}</th>`), "") + "</tr></thead><tbody>";
+	for i, r in rows {
+		markup += `<tr><th scope="row">${attr(r[0])}</th>`;
+		for var j = 1; j < len(r); j++ {
+			val shown, point = pointed(r[j]);
+			if shown == "\"" {
+				if i == 0 {
+					return Err(`${text.join(r, " | ")}: there is nothing above to go on with`);
+				}
+				continue;
+			}
+			var n = 1;
+			for i + n < len(rows) && rows[i + n][j].trim() == "\"" {
+				n++;
+			}
+			markup += `<td${if n > 1 { ` rowspan="${n}"` } else { "" }} class="${if shown == "" { "idle" } else if point { "busy point" } else { "busy" }}">${s.inline(shown)}</td>`;
+		}
+		markup += "</tr>";
+	}
+	val says = [["when", ...lanes], ...rows.map(r => r.map(c => if c == "\"" { "(goes on)" } else { s.plain(pointed(c).0) }).collect()).collect()];
+	return Ok(Shown(node: raw(markup + "</tbody></table></div>"), text: "[timeline]\n" + aligned(says)));
+}
+
+// A Graph is boxes and arrows, placed by the program.
+struct Graph {
+	right: bool, // from left to right, and not from the top down
+	nodes: List<GraphNode>,
+	edges: List<GraphEdge>,
+}
+
+struct GraphNode {
+	id: string,
+	rows: List<string>, // the lines in the box
+	point: bool,
+}
+
+struct GraphEdge {
+	from: string,
+	to: string,
+	label: string,
+	row: int = 0, // the line of the box it leaves from, in a graph to the right
+}
+
+// readGraph reads
+//
+//	graph [right]
+//	ID : LINE / LINE       a box; ID alone is a box with its name in it
+//	ID -> ID, ID : LABEL   an arrow to each
+//	ID.2 -> ID             from the box's second line
+fn readGraph(f: Fenced) Result<Graph, string> {
+	var g = Graph(right: f.args.trim() == "right", nodes: [], edges: []);
+	val node = (id: string) => {
+		if !g.nodes.any(n => n.id == id) {
+			g.nodes.push(GraphNode(id: id, rows: [id], point: false));
+		}
+	};
+	if f.args.trim() != "" && !g.right {
+		return Err(`graph ${f.args}: it is graph, or graph right`);
+	}
+	for l in f.body.lines().filter(l => l.trim() != "") {
+		val head, label = l.cut(" : ").map(c => (c.0.trim(), c.1.trim())).unwrap((l.trim(), ""));
+		if val Some((from, to)) = head.cut("->") {
+			var id = from.trim();
+			var row = 0;
+			if val Some((a, n)) = id.cutLast(".") {
+				if val Ok(k) = int.parse(n) {
+					id = a;
+					row = k;
+				}
+			}
+			node(id);
+			for t in to.split(",").map(t => t.trim()) {
+				node(t);
+				g.edges.push(GraphEdge(from: id, to: t, label: label, row: row));
+			}
+			continue;
+		}
+		val id, point = pointed(head);
+		node(id);
+		val i = g.nodes.findIndex(n => n.id == id).unwrap(0);
+		g.nodes[i].point = point;
+		if label != "" {
+			g.nodes[i].rows = label.split(" / ").map(r => r.trim()).collect();
+		}
+	}
+	if len(g.edges) == 0 {
+		return Err("no arrows");
+	}
+	return Ok(g);
+}
+
+// longest is the number of characters of the longest line.
+fn longest(ls: List<string>) int {
+	var n = 0;
+	for l in ls {
+		n = max(n, len(l.runes().collect()));
+	}
+	return n;
+}
+
+const letterWide = 7.9; // of the monospaced 13 pixels in a box
+const rowHigh = 19.0;
+
+// A Spot is a box, or a place where a long arrow passes a rank, in the
+// layout of a graph. Across is along its rank, and deep from rank to
+// rank.
+struct Spot {
+	node: int, // -1: an arrow passes
+	rank: int,
+	wide: f64, // across
+	deep: f64,
+	across: f64, // of its middle
+	next: List<int>, // the spots its arrows lead to, one rank on
+	back: List<int>,
+}
+
+// graphOf places the boxes of a graph in ranks, each arrow leading to a
+// later one but for those that close a loop, and draws it. The method is
+// the usual one: ranks by the longest way from a start; the order in a
+// rank by the average place of what is joined to it, tried from both
+// sides; places by the same average, pushed apart where they touch.
+fn graphOf(g: Graph, id: string, label: string) Shown {
+	val index = (n: string) => g.nodes.findIndex(m => m.id == n).unwrap(0);
+	val ends = g.edges.map(e => (index(e.from), index(e.to))).collect();
+
+	// The arrows that close a loop, found by a walk in the order written.
+	var state = g.nodes.map(_ => 0).collect();
+	var turned = g.edges.map(_ => false).collect();
+	var walk: fn(int) = _ => {};
+	walk = n => {
+		state[n] = 1;
+		for i, e in ends {
+			if e.0 == n {
+				if state[e.1] == 1 {
+					turned[i] = true;
+				} else if state[e.1] == 0 {
+					walk(e.1);
+				}
+			}
+		}
+		state[n] = 2;
+	};
+	for i in len(g.nodes) {
+		if state[i] == 0 {
+			walk(i);
+		}
+	}
+	var rank = g.nodes.map(_ => 0).collect();
+	for _ in len(g.nodes) {
+		for i, e in ends {
+			val a, z = if turned[i] { (e.1, e.0) } else { (e.0, e.1) };
+			if a != z {
+				rank[z] = max(rank[z], rank[a] + 1);
+			}
+		}
+	}
+
+	val boxWide = (n: GraphNode) => f64(longest(n.rows)) * letterWide + 22;
+	val boxHigh = (n: GraphNode) => f64(len(n.rows)) * rowHigh + 10;
+	var spots: List<Spot> = [];
+	for i, n in g.nodes {
+		spots.push(Spot(node: i, rank: rank[i], wide: if g.right { boxHigh(n) } else { boxWide(n) }, deep: if g.right { boxWide(n) } else { boxHigh(n) }, across: 0, next: [], back: []));
+	}
+	// The way of each arrow, from the lower rank to the higher.
+	var ways: List<List<int>> = [];
+	for i, e in ends {
+		val a, z = if turned[i] { (e.1, e.0) } else { (e.0, e.1) };
+		var way = [a];
+		if a != z {
+			for var r = rank[a] + 1; r < rank[z]; r++ {
+				spots.push(Spot(node: -1, rank: r, wide: 14, deep: 0, across: 0, next: [], back: []));
+				way.push(len(spots) - 1);
+			}
+			way.push(z);
+			for k in len(way) - 1 {
+				spots[way[k]].next.push(way[k + 1]);
+				spots[way[k + 1]].back.push(way[k]);
+			}
+		}
+		ways.push(way);
+	}
+	val ranks = rank.reduce((a, b) => max(a, b), 0) + 1;
+	var layers: List<List<int>> = [];
+	for r in ranks {
+		var layer: List<int> = [];
+		for i, s in spots {
+			if s.rank == r {
+				layer.push(i);
+			}
+		}
+		layers.push(layer);
+	}
+
+	// The order in each rank.
+	var place = spots.map(_ => 0.0).collect();
+	val number = () => {
+		for l in layers {
+			for i, s in l {
+				place[s] = f64(i);
+			}
+		}
+	};
+	val average = (of: List<int>, or: f64) => if len(of) == 0 { or } else { of.reduce((a, s) => a + place[s], 0.0) / f64(len(of)) };
+	val crossings = () => {
+		var n = 0;
+		for l in layers {
+			for i, a in l {
+				for b in l[i + 1:] {
+					for x in spots[a].next {
+						for y in spots[b].next {
+							if place[x] > place[y] {
+								n++;
+							}
+						}
+					}
+				}
+			}
+		}
+		return n;
+	};
+	number();
+	var best = layers.map(l => l.concat()).collect();
+	var least = crossings();
+	for turn in 12 {
+		for k in ranks {
+			val r = if turn % 2 == 0 { k } else { ranks - 1 - k };
+			val keys = layers[r].map(s => (s, average(if turn % 2 == 0 { spots[s].back } else { spots[s].next }, place[s]))).collect();
+			layers[r] = keys.sortedBy((a, b) => if a.1 < b.1 { -1 } else if a.1 > b.1 { 1 } else { 0 }).map(k => k.0).collect();
+			for i, s in layers[r] {
+				place[s] = f64(i);
+			}
+		}
+		val n = crossings();
+		if n < least {
+			least = n;
+			best = layers.map(l => l.concat()).collect();
+		}
+	}
+	layers = best;
+
+	// The places across: each spot where what is joined to it is, pushed
+	// from its neighbours.
+	val gap = if g.right { 22.0 } else { 28.0 };
+	for l in layers {
+		var x = 0.0;
+		for s in l {
+			spots[s].across = x + spots[s].wide / 2;
+			x += spots[s].wide + gap;
+		}
+	}
+	for turn in 24 {
+		for k in ranks {
+			val l = layers[if turn % 2 == 0 { k } else { ranks - 1 - k }];
+			val want = l.map(s => {
+				val near = if turn % 2 == 0 { spots[s].back } else { spots[s].next };
+				return if len(near) == 0 { spots[s].across } else { near.reduce((a, n) => a + spots[n].across, 0.0) / f64(len(near)) };
+			}).collect();
+			// Pushed to the right, and to the left, and the middle taken.
+			var a = want.concat();
+			var b = want.concat();
+			for var i = 1; i < len(l); i++ {
+				a[i] = max(a[i], a[i - 1] + (spots[l[i - 1]].wide + spots[l[i]].wide) / 2 + gap);
+			}
+			for var i = len(l) - 2; i >= 0; i-- {
+				b[i] = min(b[i], b[i + 1] - (spots[l[i + 1]].wide + spots[l[i]].wide) / 2 - gap);
+			}
+			for i, s in l {
+				spots[s].across = (a[i] + b[i]) / 2;
+			}
+		}
+	}
+	val least1 = spots.map(s => s.across - s.wide / 2).collect().reduce((a, b) => min(a, b), 1e9);
+	for i in len(spots) {
+		spots[i].across += 16 - least1;
+	}
+	val labels = g.edges.any(e => e.label != "");
+	val between = if g.right { if labels { f64(longest(g.edges.map(e => e.label).collect())) * 7 + 34 } else { 46.0 } } else { if labels { 48.0 } else { 36.0 } };
+	var tops: List<f64> = [];
+	var y = 14.0;
+	for l in layers {
+		tops.push(y);
+		y += l.map(s => spots[s].deep).collect().reduce((a, b) => max(a, b), 0.0) + between;
+	}
+	val depth = y - between + 14;
+	val breadth = spots.map(s => s.across + s.wide / 2).collect().reduce((a, b) => max(a, b), 0.0) + (if ends.any(e => e.0 == e.1) { 34 + 7 * f64(longest(g.edges.filter(e => e.from == e.to).map(e => e.label).collect())) } else { 16 });
+	val w, h = if g.right { (depth, breadth) } else { (breadth, depth) };
+
+	var b = text.Builder();
+	b.add(fmt.sprintf(`<svg class="machine graph" width="%.0f" height="%.0f" viewBox="0 0 %.0f %.0f" role="img" aria-label="`, w, h, w, h) + attr(label + ". " + text.join(g.edges.map(e => arrowText(g, e)), "; ")) + `"><defs><marker id="${id}-tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z"/></marker></defs>`);
+	// Where each arrow leaves and enters: spread over the side of the box,
+	// in the order of what it leads to.
+	val port = (spot: int, i: int, first: bool) => {
+		val s = spots[spot];
+		if s.node < 0 {
+			return s.across;
+		}
+		if g.right && first && !turned[i] && g.edges[i].row > 0 {
+			return s.across - s.wide / 2 + 5 + (f64(g.edges[i].row) - 0.5) * rowHigh;
+		}
+		var same: List<(int, f64)> = [];
+		for k, way in ways {
+			if len(way) > 1 && (if first { way[0] } else { way[len(way) - 1] }) == spot {
+				same.push((k, spots[if first { way[1] } else { way[len(way) - 2] }].across));
+			}
+		}
+		same.sortBy((a, b) => if a.1 < b.1 { -1 } else if a.1 > b.1 { 1 } else { a.0 - b.0 });
+		val at = same.findIndex(p => p.0 == i).unwrap(0);
+		return s.across + s.wide * (f64(at + 1) / f64(len(same) + 1) - 0.5) * 0.8;
+	};
+	val at = (across: f64, deep: f64) => if g.right { fmt.sprintf("%.1f %.1f", deep, across) } else { fmt.sprintf("%.1f %.1f", across, deep) };
+	var words = "";
+	for i, way in ways {
+		val e = g.edges[i];
+		if len(way) == 1 {
+			val s = spots[way[0]];
+			val x = s.across + s.wide / 2;
+			val m = tops[s.rank] + s.deep / 2;
+			b.add(`<path class="edge" d="M${at(x, m - 7)}C${at(x + 30, m - 16)} ${at(x + 30, m + 16)} ${at(x + 1, m + 7)}" marker-end="url(#${id}-tip)"/>`);
+			if e.label != "" {
+				val lx, ly = if g.right { (m, x + 34) } else { (x + 27 + f64(len(e.label)) * 3.4, m + 4) };
+				words += fmt.sprintf(`<text class="on" x="%.1f" y="%.1f">`, lx, ly) + attr(e.label) + "</text>";
+			}
+			continue;
+		}
+		// The points of the way: down through the ranks.
+		var points: List<(f64, f64)> = [];
+		for k, sp in way {
+			val s = spots[sp];
+			if k == 0 {
+				points.push((port(sp, i, true), tops[s.rank] + s.deep));
+			} else if k == len(way) - 1 {
+				points.push((port(sp, i, false), tops[s.rank]));
+			} else {
+				points.push((s.across, tops[s.rank]));
+				points.push((s.across, tops[s.rank] + layers[s.rank].map(x => spots[x].deep).collect().reduce((a, b) => max(a, b), 0.0)));
+			}
+		}
+		if turned[i] {
+			points.reverseInPlace();
+		}
+		var d = "M" + at(points[0].0, points[0].1);
+		for var k = 1; k < len(points); k++ {
+			val p, q = points[k - 1], points[k];
+			val mid = (p.1 + q.1) / 2;
+			d += if p.0 == q.0 { "L" + at(q.0, q.1) } else { `C${at(p.0, mid)} ${at(q.0, mid)} ${at(q.0, q.1)}` };
+		}
+		b.add(`<path class="edge" d="${d}" marker-end="url(#${id}-tip)"/>`);
+		if e.label != "" {
+			// On the arrow, halfway to its next point.
+			val p, q = points[0], points[1];
+			val x = p.0 + (q.0 - p.0) * 0.5;
+			val m = p.1 + (q.1 - p.1) * 0.5;
+			val lx, ly = if g.right { (m + 6, x - 5) } else { (x, m + 4) };
+			words += fmt.sprintf(`<text class="on" x="%.1f" y="%.1f">`, lx, ly) + attr(e.label) + "</text>";
+		}
+	}
+	for i, n in g.nodes {
+		val s = spots[i];
+		val deep = tops[s.rank];
+		val bw, bh = if g.right { (s.deep, s.wide) } else { (s.wide, s.deep) };
+		val x, top = if g.right { (deep, s.across - s.wide / 2) } else { (s.across - s.wide / 2, deep) };
+		b.add(`<g class="state${if n.point { " point" } else { "" }}">` + fmt.sprintf(`<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" rx="4"/>`, x, top, bw, bh));
+		for k, r in n.rows {
+			val ly = top + 5 + f64(k) * rowHigh;
+			if k > 0 && g.right {
+				b.add(fmt.sprintf(`<path class="rule" d="M%.1f %.1fh%.1f"/>`, x, ly, bw));
+			}
+			b.add(fmt.sprintf(`<text x="%.1f" y="%.1f">`, x + bw / 2, ly + 14) + attr(r) + "</text>");
+		}
+		b.add("</g>");
+	}
+	b.add(words + "</svg>");
+	val boxes = g.nodes.filter(n => len(n.rows) > 1 || n.rows[0] != n.id).map(n => `${n.id}: ${text.join(n.rows, " / ")}`).collect();
+	return Shown(node: raw(`<div class="wide" tabindex="0" role="region" aria-label="Drawing: ${attr(label)}">` + b.string() + "</div>"), text: "[graph]\n" + text.join([...boxes, ...g.edges.map(e => arrowText(g, e)).collect()], "\n"));
+}
+
+fn arrowText(g: Graph, e: GraphEdge) string {
+	return `${e.from} → ${e.to}${if e.label == "" { "" } else { ` (${e.label})` }}`;
+}

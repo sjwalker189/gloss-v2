@@ -1,0 +1,267 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Reference page R.26: the records of an object file. The rows come from
+// the comment and the constants of goobj; what each means is written in
+// data/objfile-*.txt. The reader that proves them is objread.gl: it
+// knows no offset, no size and no number but those of these tables.
+
+import std.fmt;
+import std.regex;
+import std.text;
+
+fn init() {
+	areas.push(Area(
+		name: "objfile",
+		tables: {
+			"objfile-member": objfileMember,
+			"objfile-blocks": objfileBlocks,
+			"objfile-records": objfileRecords,
+			"objfile-packages": objfilePackages,
+			"objfile-flags": objfileFlags,
+			"objfile-aux": objfileAux,
+		},
+		style: `
+tr[id^="objfile-flags."] .w:last-child { min-width: 0; }
+tr[id^="objfile-aux."] .w:last-child { min-width: 0; }
+tr[id^="objfile-aux."] .w:nth-child(4) { min-width: 110px; }
+`,
+	));
+}
+
+const objfileSource = "compiler/lib/internal/goobj/objfile.gl";
+const objfileInfoSource = "compiler/lib/internal/goobj/funcinfo.gl";
+
+// objfileConsts reads the numbers of a block of constants, from the one
+// named first: each line NAME = NUMBER; until the block ends.
+fn objfileConsts(src: string, first: string) Result<List<(string, int)>, string> {
+	val ls = src.split("\n").collect();
+	val at = ls.findIndex(l => l.startsWith("\t" + first + " ") || l.startsWith("\t" + first + ":")).okOr(`no constant ${first}`)?;
+	var out: List<(string, int)> = [];
+	val one = regex.must(`^\t(\w+)(?:: \w+)?\s*= (-?\d+);`);
+	for l in ls[at:] {
+		if l == ")" {
+			return Ok(out);
+		}
+		if val Some(m) = one.find(l) {
+			out.push((m.groupAt(1).unwrap(""), int.parse(m.groupAt(2).unwrap("")).unwrap(-1)));
+		} else if l.trim() != "" && !l.trim().startsWith("//") && !l.contains(" = pkgIdxSelf;") {
+			return Err(`the constants after ${first}: ${l.trim()} is not NAME = NUMBER`);
+		}
+	}
+	return Err(`the constants after ${first} do not end`);
+}
+
+// objfileMember is the header of an archive's member: the reader of the
+// tree lists its fields in a comment, as FROM:TO name.
+fn objfileMember(s: *Site) Result<Rows, string> {
+	val src = sourceOf(s.root, "compiler/lib/internal/archive/archive.gl")?;
+	var rows: List<Row> = [];
+	var next = 0;
+	for m in regex.must(`(?m)^\t+//\t ?(\d+):(\d+)[\t ](\w+)`).findAll(src) {
+		val from = int.parse(m.groupAt(1).unwrap("")).unwrap(-1);
+		val to = int.parse(m.groupAt(2).unwrap("")).unwrap(-1);
+		if from != next {
+			return Err(`the member's fields: ${from} does not follow ${next}`);
+		}
+		next = to;
+		rows.push(Row(key: m.groupAt(3).unwrap(""), cells: [fmt.sprint(from), fmt.sprint(to - from), m.groupAt(3).unwrap("")]));
+	}
+	return if next == 60 { Ok(Rows(what: "fields of a member's header", columns: [column("Offset", Number), column("Size", Number), column("Field", Code), column("Holds", Written), column("The compiler writes", Written)], rows: rows)) } else { Err(`the member's header ends at ${next}`) };
+}
+
+// ObjfileField is a field as the comment of the source has it.
+struct ObjfileField {
+	record: string,
+	name: string,
+	typ: string, // "uint32", "string", "symRef", "[8]byte"
+}
+
+// objfileComment reads the comment "New object file format": the blocks
+// in their order, each with the type of its entry, and the fields of
+// those that are structs.
+fn objfileComment(s: *Site) Result<(List<(string, string)>, List<ObjfileField>), string> {
+	val src = sourceOf(s.root, objfileSource)?;
+	val _, rest = src.cut("// New object file format.\n").okOr("objfile.gl has no comment on the format")?;
+	val comment = rest.cut("// string is encoded as").unwrap(("", "")).0;
+	val open = regex.must(`^//    (\w+) +(?:\[\.\.\.\])?struct \{`);
+	val plain = regex.must(`^//    (\w+) +\[\.\.\.\](\S+)`);
+	val inside = regex.must(`^//       (\w+) +(\S+)`);
+	var blocks: List<(string, string)> = [];
+	var fields: List<ObjfileField> = [];
+	var record = "";
+	for l in comment.lines() {
+		if val Some(m) = open.find(l) {
+			record = m.groupAt(1).unwrap("");
+			blocks.push((record, "struct"));
+		} else if l == "//    }" {
+			record = "";
+		} else if val Some(m) = inside.find(l) {
+			fields.push(ObjfileField(record: record, name: m.groupAt(1).unwrap(""), typ: m.groupAt(2).unwrap("")));
+		} else if val Some(m) = plain.find(l) {
+			blocks.push((m.groupAt(1).unwrap(""), m.groupAt(2).unwrap("")));
+		}
+	}
+	// What the comment says in words of a string and of a symRef.
+	for t in ["// string is encoded as is a uint32 length followed by a uint32 offset\n", "// symRef is struct { PkgIdx, SymIdx uint32 }.\n"] {
+		if !src.contains(t) {
+			return Err(`objfile.gl does not say: ${t.trim()}`);
+		}
+	}
+	return Ok((blocks, fields));
+}
+
+// objfileSize is the size of a type of the comment, and its name on the
+// page. The number of blocks and the length of the magic are constants.
+fn objfileSize(typ: string, name: string, blocks: int) Result<(int, string), string> {
+	return Ok(match typ {
+		"uint8" => (1, "u8"),
+		"uint16" => (2, "u16"),
+		"uint32" => (4, "u32"),
+		"int32" => (4, "i32"),
+		"int64" => (8, "i64"),
+		"string" => (8, "string"),
+		"symRef" => (8, "symbol"),
+		"[8]byte" => (8, "bytes"),
+		"[N]byte" => (16, "bytes"),
+		"byte" => (1, "bytes"),
+		"[...]byte" => if name == "Magic" { (8, "bytes") } else { (1, "bytes") },
+		"[...]uint32" => (4 * blocks, `u32, ${blocks} of them`),
+		_ => return Err(`the comment of objfile.gl has a field of the type ${typ}`),
+	});
+}
+
+// objfileBlocks is the list of blocks, in the order of their numbers. The
+// constants' order has to be that of the comment.
+fn objfileBlocks(s: *Site) Result<Rows, string> {
+	val src = sourceOf(s.root, objfileSource)?;
+	val numbers = objfileConsts(src, "blkAutolib")?;
+	val order, fields = objfileComment(s)?;
+	val names = order[2:]; // after the header and the strings
+	if len(numbers) != len(names) + 2 || numbers[len(names)] != ("blkEnd", len(names)) || numbers[len(names) + 1] != ("nBlk", len(names) + 1) {
+		return Err(`${objfileSource}: ${len(numbers)} constants of blocks for ${len(names)} blocks of the comment`);
+	}
+	var rows: List<Row> = [];
+	for i, b in names {
+		val short = numbers[i].0.trimPrefix("blk").toLower().replace("idx", "index").replace("def", "").replace("ref", "");
+		val long = b.0.toLower().replace("def", "").replace("ref", "").trimSuffix("s");
+		if numbers[i].1 != i || !(long.startsWith(short.trimSuffix("s")) || short.startsWith(long)) {
+			return Err(`${objfileSource}: ${numbers[i].0} is ${numbers[i].1}, and the comment has ${b.0} at ${i}`);
+		}
+		var size = 0;
+		if b.1 == "struct" {
+			// (Three of the blocks are "same as SymbolDefs".)
+			val own = fields.filter(f => f.record == b.0).collect();
+			for f in if len(own) == 0 { fields.filter(f => f.record == "SymbolDefs").collect() } else { own } {
+				size += (objfileSize(f.typ, f.name, len(numbers) - 1)?).0;
+			}
+		} else {
+			size = (objfileSize(b.1, b.0, 0)?).0;
+		}
+		rows.push(Row(key: b.0, cells: [fmt.sprint(i), b.0, fmt.sprint(size)]));
+	}
+	rows.push(Row(key: "End", cells: [fmt.sprint(len(names)), "End", "0"]));
+	return Ok(Rows(what: "blocks", columns: [column("No.", Number), column("Block", Code), column("An entry, bytes", Number), column("What an entry is", Written), column("How many", Written)], rows: rows));
+}
+
+// objfileRecords is each record's fields, with the offsets added up. The
+// sums are held to the sizes that the source has as constants.
+fn objfileRecords(s: *Site) Result<Rows, string> {
+	val src = sourceOf(s.root, objfileSource)?;
+	val blocks = len(objfileConsts(src, "blkAutolib")?) - 1;
+	val _, fields = objfileComment(s)?;
+	val info = objfileInfo(s)?;
+	val all = [
+		ObjfileField(record: "string", name: "Length", typ: "uint32"),
+		ObjfileField(record: "string", name: "Offset", typ: "uint32"),
+		ObjfileField(record: "symbol", name: "PkgIdx", typ: "uint32"),
+		ObjfileField(record: "symbol", name: "SymIdx", typ: "uint32"),
+	].concat(fields.filter(f => f.record != "Strings").collect(), info);
+	var rows: List<Row> = [];
+	var sizes: Map<string, int> = {};
+	for f in all {
+		val size, typ = objfileSize(f.typ, f.name, blocks)?;
+		val at = sizes.get(f.record).unwrap(0);
+		rows.push(Row(key: f.record + "." + f.name, group: f.record, cells: [fmt.sprint(at), fmt.sprint(size), f.name, typ]));
+		sizes[f.record] = at + size;
+	}
+	for r, sum in {
+		"Autolib": "stringRefSize + 8",
+		"SymbolDefs": "stringRefSize + 2 + 1 + 1 + 1 + 4 + 4",
+		"Relocs": "4 + 1 + 2 + 8 + 8",
+		"Aux": "1 + 8",
+		"RefFlags": "8 + 1 + 1",
+		"RefNames": "8 + stringRefSize",
+	} {
+		val name = {"Autolib": "importedPkgSize", "SymbolDefs": "symSize", "Relocs": "relocSize", "Aux": "auxSize", "RefFlags": "refFlagsSize", "RefNames": "refNameSize"}[r];
+		var total = 0;
+		for w in sum.split(" + ") {
+			total += if w == "stringRefSize" { 8 } else { int.parse(w).unwrap(0) };
+		}
+		if !src.contains(` ${name} = ${sum};`) || sizes.get(r) != Some(total) {
+			return Err(`${objfileSource}: ${name} is not ${sum}, the ${sizes.get(r).unwrap(0)} bytes of ${r}`);
+		}
+	}
+	return Ok(Rows(what: "fields", columns: [column("Offset", Number), column("Size", Number), column("Field", Code), column("Type"), column("Holds", Written)], rows: rows));
+}
+
+// objfileInfo is the fixed parts of a FuncInfo and the node of its tree,
+// from the two functions that write them.
+fn objfileInfo(s: *Site) Result<List<ObjfileField>, string> {
+	val src = sourceOf(s.root, objfileInfoSource)?;
+	var out: List<ObjfileField> = [];
+	val call = regex.must(`(?m)^\t\twriteUint(8|32)\((.*?)\);`);
+	val field = regex.must(`self\.(\w+(?:\.\w+)?)`);
+	for record in ["FuncInfo", "InlTreeNode"] {
+		val body = src.cut(`impl ${record} {`).unwrap(("", "")).1.cut("\n\t}\n").unwrap(("", "")).0;
+		var pad = 0;
+		for m in call.findAll(body) {
+			val arg = m.groupAt(2).unwrap("");
+			val name = match field.find(arg) {
+				Some(f) => (if arg.contains("len(") { "number of " } else { "" }) + f.groupAt(1).unwrap(""),
+				None => {
+					pad++;
+					fmt.sprint("padding ", pad)
+				},
+			};
+			val signed = ["startLine", "parent", "line", "parentPC"].contains(name);
+			out.push(ObjfileField(record: record, name: name, typ: if m.groupAt(1) == Some("8") { "uint8" } else if signed { "int32" } else { "uint32" }));
+		}
+	}
+	return if len(out) == 9 + 6 { Ok(out) } else { Err(`${objfileInfoSource}: ${len(out)} fields of FuncInfo and InlTreeNode were read, not 15`) };
+}
+
+// objfilePackages is the numbers that stand for no package.
+fn objfilePackages(s: *Site) Result<Rows, string> {
+	val list = objfileConsts(sourceOf(s.root, objfileSource)?, "pkgIdxNone")?;
+	var rows: List<Row> = [];
+	for c in list {
+		val name = c.0.trimPrefix("pkgIdx");
+		rows.push(Row(key: name, cells: [fmt.sprint(c.1), fmt.sprintf("%#x", c.1), name]));
+	}
+	return if len(rows) == 6 { Ok(Rows(what: "packages", columns: [column("PkgIdx", Number), column("", Code), column("Name", Code), column("SymIdx counts in", Written)], rows: rows)) } else { Err(`${len(rows)} special packages, not 6`) };
+}
+
+// objfileFlags is the bits of the header's flags and of a symbol's two
+// bytes of them.
+fn objfileFlags(s: *Site) Result<Rows, string> {
+	val src = sourceOf(s.root, objfileSource)?;
+	var rows: List<Row> = [];
+	for p in [("objFlagShared", "Flags of the object"), ("symFlagDupok", "Flag of a symbol"), ("symFlagUsedInIface", "Flag2 of a symbol")] {
+		val first, group = p;
+		for c in objfileConsts(src, first)? {
+			val name = c.0.trimPrefix("objFlag").trimPrefix("symFlag");
+			rows.push(Row(key: name, group: group, cells: [fmt.sprintf("%#02x", c.1), name]));
+		}
+	}
+	return if len(rows) == 4 + 7 + 8 { Ok(Rows(what: "flags", columns: [column("Bit", Number), column("Name", Code), column("Set for", Written), column("Seen", Written)], rows: rows)) } else { Err(`${len(rows)} flags, not 19`) };
+}
+
+fn objfileAux(s: *Site) Result<Rows, string> {
+	val list = objfileConsts(sourceOf(s.root, objfileSource)?, "auxGotype")?;
+	val rows = list.map(c => Row(key: c.0.trimPrefix("aux"), cells: [fmt.sprint(c.1), c.0.trimPrefix("aux")])).collect();
+	return Ok(Rows(what: "types of auxiliary symbols", columns: [column("Type", Number), column("Name", Code), column("The symbol holds", Written), column("How many", Written), column("Seen", Written)], rows: rows));
+}

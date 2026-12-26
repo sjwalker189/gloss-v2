@@ -1,0 +1,713 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The formulas of reference page R.21: what an encoding case does with
+// the operands of an instruction. A page has them as text, in blocks
+// "arm64-case", and this file runs that text, so the words that the page
+// promises are those that its own formula gives. The same evaluator
+// works out the constant expressions of the assembler's source.
+//
+// An expression has the operators and the precedence of Gloss, `if` and
+// `match` as values, `a or b` for "b if there is no a", and `a in [b, c]`.
+// A line of a formula is one of
+//
+//	name = expression
+//	must expression              -- otherwise the instruction is refused
+//	word expression              -- one instruction word
+//	words expression             -- a list of them
+//	reloc TYPE size operand      -- a relocation at the first word
+//	literal value, bytes         -- a constant after the function's code
+//	if expression {  ...  } else if expression {  ...  } else {  ...  }
+//
+// and a helper is `def name(a, b) { lines, the last an expression }`.
+
+import std.fmt;
+import std.text;
+
+enum Arm64formulaValue {
+	Int(n: int),
+	Bool(b: bool),
+	Name(s: string), // an opcode, an arrangement, a special operand
+	Items(list: List<Arm64formulaValue>),
+	Absent, // an operand that is not there
+}
+
+enum Arm64formulaExpr {
+	Lit(v: Arm64formulaValue),
+	Var(name: string),
+	Attr(of: string, name: string), // from.base
+	Index(table: string, key: Arm64formulaExpr), // REG[ADD]
+	Call(name: string, args: List<Arm64formulaExpr>),
+	Not(x: Arm64formulaExpr),
+	Neg(x: Arm64formulaExpr),
+	Flip(x: Arm64formulaExpr), // ^x
+	Two(op: string, a: Arm64formulaExpr, b: Arm64formulaExpr),
+	Many(items: List<Arm64formulaExpr>),
+	If(cond: Arm64formulaExpr, yes: Arm64formulaExpr, no: Arm64formulaExpr),
+	Match(on: Arm64formulaExpr, arms: List<(List<Arm64formulaExpr>, Arm64formulaExpr)>),
+}
+
+enum Arm64formulaLine {
+	Put(name: string, e: Arm64formulaExpr),
+	Must(e: Arm64formulaExpr, says: string),
+	Word(e: Arm64formulaExpr),
+	Words(e: Arm64formulaExpr),
+	Reloc(kind: Arm64formulaExpr, size: Arm64formulaExpr, of: string),
+	Literal(value: Arm64formulaExpr, size: Arm64formulaExpr),
+	When(cond: Arm64formulaExpr, yes: List<Arm64formulaLine>, no: List<Arm64formulaLine>),
+	Value(e: Arm64formulaExpr),
+}
+
+struct Arm64formulaDef {
+	params: List<string>,
+	body: List<Arm64formulaLine>,
+}
+
+// An Arm64formulaReloc is a relocation: its type without the "R_", its
+// size in bytes, and the operand whose symbol it names.
+struct Arm64formulaReloc {
+	kind: string,
+	size: int,
+	of: string,
+}
+
+// An Arm64formulaMade is what a formula gives.
+struct Arm64formulaMade {
+	words: List<int> = [],
+	relocs: List<Arm64formulaReloc> = [],
+	literals: List<(int, int)> = [], // value, bytes
+	refused: string = "", // the "must" that failed
+}
+
+// An Arm64formulaScope says what the names of a formula stand for.
+struct Arm64formulaScope {
+	name: fn(string) Option<Arm64formulaValue>,
+	attr: fn(string, string) Result<Arm64formulaValue, string>,
+	index: fn(string, string) Result<Arm64formulaValue, string>,
+	call: fn(string, List<Arm64formulaValue>) Option<Result<Arm64formulaValue, string>>,
+	defs: Map<string, Arm64formulaDef>,
+}
+
+// arm64formulaTokens cuts a formula. A line's end is a token, ";".
+fn arm64formulaTokens(src: string) Result<List<string>, string> {
+	var out: List<string> = [];
+	for line in src.lines() {
+		var i = 0;
+		for i < len(line) {
+			val c = line[i];
+			if c == ' ' || c == '\t' {
+				i++;
+			} else if line[i:].startsWith("-- ") || line[i:].startsWith("//") {
+				break;
+			} else if isNameByte(c) {
+				val from = i;
+				for i < len(line) && isNameByte(line[i]) {
+					i++;
+				}
+				out.push(line[from:i]);
+			} else {
+				val two = ["<<", ">>", "&&", "||", "==", "!=", "<=", ">=", "&^", "=>"].find(o => line[i:].startsWith(o));
+				val one = "+-*/%&|^<>=!()[]{},.;".contains(line[i:i + 1]);
+				if two.isNone() && !one {
+					return Err(`${line}: what is ${line[i:i + 1]}?`);
+				}
+				val t = two.unwrap(line[i:i + 1]);
+				out.push(t);
+				i += len(t);
+			}
+		}
+		out.push(";");
+	}
+	return Ok(out);
+}
+
+struct Arm64formulaParser {
+	toks: List<string>,
+	at: int = 0,
+}
+
+impl Arm64formulaParser {
+	fn peek(self) string {
+		return self.toks.get(self.at).unwrap("");
+	}
+
+	fn next(&self) string {
+		self.at++;
+		return self.toks.get(self.at - 1).unwrap("");
+	}
+
+	// skip passes over the ends of lines.
+	fn skip(&self) {
+		for self.peek() == ";" {
+			self.at++;
+		}
+	}
+
+	fn want(&self, t: string) Result<void, string> {
+		if self.peek() != t {
+			return Err(`${text.quote(t)} was expected and not ${text.quote(self.peek())}, after ${text.join(self.toks[max(0, self.at - 6):self.at], " ")}`);
+		}
+		self.at++;
+		return Ok();
+	}
+
+	fn level(self, op: string) int {
+		return match op {
+			"or" => 1,
+			"||" => 2,
+			"&&" => 3,
+			"==" | "!=" | "<" | "<=" | ">" | ">=" | "in" => 4,
+			"+" | "-" | "|" | "^" => 5,
+			"*" | "/" | "%" | "<<" | ">>" | "&" | "&^" => 6,
+			_ => 0,
+		};
+	}
+
+	fn expr(&self, least: int = 1) Result<Arm64formulaExpr, string> {
+		var a = self.unary()?;
+		for {
+			val op = self.peek();
+			val n = self.level(op);
+			if n < least {
+				return Ok(a);
+			}
+			self.at++;
+			a = Two(op, a, self.expr(n + 1)?);
+		}
+	}
+
+	fn unary(&self) Result<Arm64formulaExpr, string> {
+		return match self.peek() {
+			"!" => {
+				self.at++;
+				Ok(Arm64formulaExpr.Not(self.unary()?))
+			},
+			"-" => {
+				self.at++;
+				Ok(Arm64formulaExpr.Neg(self.unary()?))
+			},
+			"^" => {
+				self.at++;
+				Ok(Arm64formulaExpr.Flip(self.unary()?))
+			},
+			_ => self.primary(),
+		};
+	}
+
+	fn list(&self, end: string) Result<List<Arm64formulaExpr>, string> {
+		var out: List<Arm64formulaExpr> = [];
+		self.skip();
+		for self.peek() != end {
+			out.push(self.expr()?);
+			self.skip();
+			if self.peek() != end {
+				self.want(",")?;
+				self.skip();
+			}
+		}
+		self.at++;
+		return Ok(out);
+	}
+
+	// braced is an expression between braces.
+	fn braced(&self) Result<Arm64formulaExpr, string> {
+		self.want("{")?;
+		self.skip();
+		val e = self.expr()?;
+		self.skip();
+		self.want("}")?;
+		return Ok(e);
+	}
+
+	fn choice(&self) Result<Arm64formulaExpr, string> {
+		val cond = self.expr()?;
+		val yes = self.braced()?;
+		self.skip();
+		self.want("else")?;
+		if self.peek() == "if" {
+			self.at++;
+			return Ok(If(cond, yes, self.choice()?));
+		}
+		return Ok(If(cond, yes, self.braced()?));
+	}
+
+	fn primary(&self) Result<Arm64formulaExpr, string> {
+		val t = self.next();
+		if t == "(" {
+			self.skip();
+			val e = self.expr()?;
+			self.skip();
+			self.want(")")?;
+			return Ok(e);
+		}
+		if t == "[" {
+			return Ok(Many(self.list("]")?));
+		}
+		if t == "if" {
+			return self.choice();
+		}
+		if t == "match" {
+			val on = self.expr()?;
+			self.want("{")?;
+			var arms: List<(List<Arm64formulaExpr>, Arm64formulaExpr)> = [];
+			self.skip();
+			for self.peek() != "}" {
+				var keys = [self.expr(5)?];
+				for self.peek() == "," {
+					self.at++;
+					self.skip();
+					keys.push(self.expr(5)?);
+				}
+				self.want("=>")?;
+				self.skip();
+				arms.push((keys, self.expr()?));
+				self.skip();
+				if self.peek() == "," {
+					self.at++;
+				}
+				self.skip();
+			}
+			self.at++;
+			return Ok(Match(on, arms));
+		}
+		if t == "" || !isNameByte(t[0]) {
+			return Err(`${text.quote(t)} does not begin a value, after ${text.join(self.toks[max(0, self.at - 7):self.at - 1], " ")}`);
+		}
+		if t[0] >= '0' && t[0] <= '9' {
+			return Ok(Lit(Int(arm64formulaNumber(t)?)));
+		}
+		if self.peek() == "." {
+			self.at++;
+			return Ok(Attr(t, self.next()));
+		}
+		if self.peek() == "[" {
+			self.at++;
+			val key = self.expr()?;
+			self.want("]")?;
+			return Ok(Index(t, key));
+		}
+		if self.peek() == "(" {
+			self.at++;
+			return Ok(Call(t, self.list(")")?));
+		}
+		return Ok(match t {
+			"true" => Lit(Bool(true)),
+			"false" => Lit(Bool(false)),
+			_ => Var(t),
+		});
+	}
+
+	// block reads the lines up to a "}", or to the end.
+	fn block(&self, end: string) Result<List<Arm64formulaLine>, string> {
+		var out: List<Arm64formulaLine> = [];
+		for {
+			self.skip();
+			if self.peek() == end {
+				self.at++;
+				return Ok(out);
+			}
+			if self.peek() == "" {
+				return Err("a brace is not closed");
+			}
+			out.push(self.line()?);
+			if self.peek() != end && self.peek() != "" {
+				self.want(";")?;
+			}
+		}
+	}
+
+	fn when(&self) Result<Arm64formulaLine, string> {
+		val cond = self.expr()?;
+		self.want("{")?;
+		val yes = self.block("}")?;
+		val here = self.at;
+		self.skip();
+		if self.peek() != "else" {
+			self.at = here;
+			return Ok(When(cond, yes, []));
+		}
+		self.at++;
+		if self.peek() == "if" {
+			self.at++;
+			return Ok(When(cond, yes, [self.when()?]));
+		}
+		self.want("{")?;
+		return Ok(When(cond, yes, self.block("}")?));
+	}
+
+	fn line(&self) Result<Arm64formulaLine, string> {
+		val t = self.peek();
+		if self.toks.get(self.at + 1) == Some("=") {
+			self.at += 2;
+			return Ok(Put(t, self.expr()?));
+		}
+		match t {
+			"must" => {
+				self.at++;
+				val from = self.at;
+				val e = self.expr()?;
+				return Ok(Must(e, text.join(self.toks[from:self.at], " ")));
+			},
+			"word" => {
+				self.at++;
+				return Ok(Word(self.expr()?));
+			},
+			"words" => {
+				self.at++;
+				return Ok(Words(self.expr()?));
+			},
+			"reloc" => {
+				self.at++;
+				val kind = self.primary()?;
+				val size = self.primary()?;
+				return Ok(Reloc(kind, size, if self.peek() == ";" || self.peek() == "}" { "" } else { self.next() }));
+			},
+			"literal" => {
+				self.at++;
+				val v = self.expr()?;
+				self.want(",")?;
+				return Ok(Literal(v, self.expr()?));
+			},
+			"if" => {
+				// A choice of lines, or one of values: only the first has
+				// lines that begin with these words.
+				val here = self.at;
+				self.at++;
+				if val Ok(l) = self.when() {
+					return Ok(l);
+				}
+				self.at = here;
+				return Ok(Value(self.expr()?));
+			},
+			_ => return Ok(Value(self.expr()?)),
+		}
+	}
+}
+
+fn arm64formulaNumber(t: string) Result<int, string> {
+	if val Some(h) = t.cutPrefix("0x") {
+		var n = 0;
+		for i in len(h) {
+			val d = "0123456789abcdef".indexOf(h[i:i + 1].toLower()).okOr(`${t} is no number`)?;
+			n = n << 4 | d;
+		}
+		return Ok(n);
+	}
+	if val Some(b) = t.cutPrefix("0b") {
+		var n = 0;
+		for i in len(b) {
+			n = n << 1 | (if b[i] == '1' { 1 } else { 0 });
+		}
+		return Ok(n);
+	}
+	return int.parse(t).mapErr(_ => `${t} is no number`);
+}
+
+// arm64formulaRead reads the lines of a formula.
+fn arm64formulaRead(src: string) Result<List<Arm64formulaLine>, string> {
+	val p = Arm64formulaParser(toks: arm64formulaTokens(src)?);
+	val out = p.block("")?;
+	return if p.at > len(p.toks) { Ok(out) } else { Err("the formula ends too early") };
+}
+
+// arm64formulaExprOf reads one expression, which may go over many lines.
+fn arm64formulaExprOf(src: string) Result<Arm64formulaExpr, string> {
+	val p = Arm64formulaParser(toks: arm64formulaTokens(src)?);
+	p.skip();
+	val e = p.expr()?;
+	p.skip();
+	return if p.peek() == "" { Ok(e) } else { Err(`${src}: ${p.peek()} is left over`) };
+}
+
+// arm64formulaText writes an expression, with as few parentheses as it
+// can have. Only what a rule of a vector's element has is known here.
+fn arm64formulaText(e: Arm64formulaExpr, around: int = 0) string {
+	return match e {
+		Lit(v) => match v {
+			Int(n) => if n >= 1 << 16 { fmt.sprintf("%#x", n) } else { fmt.sprint(n) },
+			_ => arm64formulaShow(v),
+		},
+		Var(name) => name,
+		Neg(x) => "-" + arm64formulaText(x, 9),
+		Not(x) => "!" + arm64formulaText(x, 9),
+		Two(op, a, b) => {
+			val n = Arm64formulaParser(toks: []).level(op);
+			val gap = if n == 6 && op != "%" { "" } else { " " };
+			// Two operators that bind alike get parentheses, unless they
+			// are the same.
+			val same = match a {
+				Two(o, _, _) => o == op || n != 6,
+				_ => true,
+			};
+			val t = arm64formulaText(a, if same { n } else { n + 1 }) + gap + op + gap + arm64formulaText(b, n + 1);
+			if n < around { "(" + t + ")" } else { t }
+		},
+		_ => "?",
+	};
+}
+
+// arm64formulaDefs reads helpers: "def name(a, b) {", lines, "}".
+fn arm64formulaDefs(src: string) Result<Map<string, Arm64formulaDef>, string> {
+	val p = Arm64formulaParser(toks: arm64formulaTokens(src)?);
+	var out: Map<string, Arm64formulaDef> = {};
+	p.skip();
+	for p.peek() != "" {
+		p.want("def")?;
+		val name = p.next();
+		p.want("(")?;
+		var params: List<string> = [];
+		for p.peek() != ")" {
+			params.push(p.next());
+			if p.peek() == "," {
+				p.at++;
+			}
+		}
+		p.at++;
+		p.want("{")?;
+		out[name] = Arm64formulaDef(params: params, body: p.block("}").mapErr(e => `${name}: ${e}`)?);
+		p.skip();
+	}
+	return Ok(out);
+}
+
+// An Arm64formulaRun is a formula at work: the names it has set, and what
+// it has given so far.
+struct Arm64formulaRun {
+	scope: Arm64formulaScope,
+	names: Map<string, Arm64formulaValue>,
+	made: *Arm64formulaMade,
+}
+
+fn arm64formulaDo(lines: List<Arm64formulaLine>, scope: Arm64formulaScope) Result<Arm64formulaMade, string> {
+	val made = &Arm64formulaMade();
+	val r = Arm64formulaRun(scope: scope, names: {}, made: made);
+	_ = r.lines(lines)?;
+	return Ok(*made);
+}
+
+// arm64formulaValueOf works out an expression by itself.
+fn arm64formulaValueOf(e: Arm64formulaExpr, scope: Arm64formulaScope) Result<Arm64formulaValue, string> {
+	val r = Arm64formulaRun(scope: scope, names: {}, made: &Arm64formulaMade());
+	return r.value(e);
+}
+
+fn arm64formulaShow(v: Arm64formulaValue) string {
+	return match v {
+		Int(n) => fmt.sprint(n),
+		Bool(b) => fmt.sprint(b),
+		Name(s) => s,
+		Items(l) => "[" + text.join(l.map(arm64formulaShow), ", ") + "]",
+		Absent => "nothing",
+	};
+}
+
+fn arm64formulaSame(a: Arm64formulaValue, b: Arm64formulaValue) Result<bool, string> {
+	return match (a, b) {
+		(Int(x), Int(y)) => Ok(x == y),
+		(Bool(x), Bool(y)) => Ok(x == y),
+		(Name(x), Name(y)) => Ok(x == y),
+		(Absent, _) => Ok(false),
+		(_, Absent) => Ok(false),
+		_ => Err(`${arm64formulaShow(a)} is compared with ${arm64formulaShow(b)}`),
+	};
+}
+
+impl Arm64formulaRun {
+	// lines does the lines of a block, and returns the value of the last,
+	// if it has one. After a "must" that fails nothing more is done.
+	fn lines(self, lines: List<Arm64formulaLine>) Result<Arm64formulaValue, string> {
+		var last: Arm64formulaValue = Absent;
+		for l in lines {
+			if self.made.refused != "" {
+				return Ok(Absent);
+			}
+			last = Absent;
+			match l {
+				Put(name, e) => {
+					val v = self.value(e)?;
+					self.names[name] = v;
+				},
+				Must(e, says) => {
+					if !self.truth(e)? && self.made.refused == "" {
+						self.made.refused = says;
+					}
+				},
+				Word(e) => {
+					val n = self.number(e)?;
+					self.made.words.push(n);
+				},
+				Words(e) => match self.value(e)? {
+					Items(list) => {
+						for v in list {
+							if val Int(n) = v {
+								self.made.words.push(n);
+							}
+						}
+					},
+					v => return Err(`${arm64formulaShow(v)} is no list of words`),
+				},
+				Reloc(kind, size, of) => {
+					val k = match self.value(kind)? {
+						Name(s) => s,
+						v => return Err(`${arm64formulaShow(v)} is no type of relocation`),
+					};
+					val n = self.number(size)?;
+					self.made.relocs.push(Arm64formulaReloc(kind: k, size: n, of: of));
+				},
+				Literal(value, size) => {
+					val v = self.number(value)?;
+					val n = self.number(size)?;
+					self.made.literals.push((v, n));
+				},
+				When(cond, yes, no) => {
+					val c = self.truth(cond)?;
+					last = self.lines(if c { yes } else { no })?;
+				},
+				Value(e) => {
+					last = self.value(e)?;
+				},
+			}
+		}
+		return Ok(last);
+	}
+
+	fn number(self, e: Arm64formulaExpr) Result<int, string> {
+		return match self.value(e)? {
+			Int(n) => Ok(n),
+			// (Nothing counts after a "must" that failed.)
+			v => if self.made.refused != "" { Ok(0) } else { Err(`${arm64formulaShow(v)} is no number`) },
+		};
+	}
+
+	fn truth(self, e: Arm64formulaExpr) Result<bool, string> {
+		return match self.value(e)? {
+			Bool(b) => Ok(b),
+			v => if self.made.refused != "" { Ok(false) } else { Err(`${arm64formulaShow(v)} is neither true nor false`) },
+		};
+	}
+
+	fn value(self, e: Arm64formulaExpr) Result<Arm64formulaValue, string> {
+		return match e {
+			Lit(v) => Ok(v),
+			Var(name) => match self.names.get(name) {
+				Some(v) => Ok(v),
+				None => self.scope.name(name).okOr(`${name} stands for nothing`),
+			},
+			Attr(of, name) => self.scope.attr(of, name),
+			Index(table, key) => match self.value(key)? {
+				Name(k) => self.scope.index(table, k),
+				v => Err(`${table}[${arm64formulaShow(v)}]`),
+			},
+			Call(name, args) => {
+				var vs: List<Arm64formulaValue> = [];
+				for a in args {
+					vs.push(self.value(a)?);
+				}
+				self.call(name, vs)
+			},
+			Not(x) => Ok(Bool(!self.truth(x)?)),
+			Neg(x) => Ok(Int(-self.number(x)?)),
+			Flip(x) => Ok(Int(^self.number(x)?)),
+			Many(items) => {
+				var vs: List<Arm64formulaValue> = [];
+				for a in items {
+					vs.push(self.value(a)?);
+				}
+				Ok(Arm64formulaValue.Items(vs))
+			},
+			If(cond, yes, no) => if self.truth(cond)? { self.value(yes) } else { self.value(no) },
+			Match(on, arms) => {
+				val v = self.value(on)?;
+				for arm in arms {
+					for k in arm.0 {
+						if val Var("_") = k {
+							return self.value(arm.1);
+						}
+						if arm64formulaSame(v, self.value(k)?)? {
+							return self.value(arm.1);
+						}
+					}
+				}
+				// No arm: the instruction does not exist.
+				if self.made.refused == "" {
+					self.made.refused = `${arm64formulaShow(v)} has no line in the match`;
+				}
+				Ok(Int(0))
+			},
+			Two(op, a, b) => self.two(op, a, b),
+		};
+	}
+
+	fn call(self, name: string, args: List<Arm64formulaValue>) Result<Arm64formulaValue, string> {
+		if val Some(d) = self.scope.defs.get(name) {
+			if len(args) != len(d.params) {
+				return Err(`${name} has ${len(d.params)} arguments, and is given ${len(args)}`);
+			}
+			var names: Map<string, Arm64formulaValue> = {};
+			for i, p in d.params {
+				names[p] = args[i];
+			}
+			return Arm64formulaRun(scope: self.scope, names: names, made: self.made).lines(d.body);
+		}
+		return match (name, args) {
+			("has", [v]) => Ok(Bool(match v {
+				Absent => false,
+				_ => true,
+			})),
+			("max", [Int(a), Int(b)]) => Ok(Int(max(a, b))),
+			("min", [Int(a), Int(b)]) => Ok(Int(min(a, b))),
+			_ => self.scope.call(name, args).unwrap(Err(`there is no ${name} of ${text.join(args.map(arm64formulaShow), ", ")}`)),
+		};
+	}
+
+	fn two(self, op: string, a: Arm64formulaExpr, b: Arm64formulaExpr) Result<Arm64formulaValue, string> {
+		match op {
+			"or" => return match self.value(a)? {
+				Absent => self.value(b),
+				v => Ok(v),
+			},
+			"&&" => return Ok(Bool(self.truth(a)? && self.truth(b)?)),
+			"||" => return Ok(Bool(self.truth(a)? || self.truth(b)?)),
+			"==" => return Ok(Bool(arm64formulaSame(self.value(a)?, self.value(b)?)?)),
+			"!=" => return Ok(Bool(!arm64formulaSame(self.value(a)?, self.value(b)?)?)),
+			"in" => {
+				val v = self.value(a)?;
+				if val Items(list) = self.value(b)? {
+					for i in list {
+						if arm64formulaSame(v, i)? {
+							return Ok(Bool(true));
+						}
+					}
+					return Ok(Bool(false));
+				}
+				return Err("in: a list stands after it");
+			},
+			_ => {},
+		}
+		val x, y = self.number(a)?, self.number(b)?;
+		if (op == "/" || op == "%") && y == 0 || (op == "<<" || op == ">>") && y < 0 {
+			return if self.made.refused != "" { Ok(Int(0)) } else { Err(`${x} ${op} ${y}`) };
+		}
+		return match op {
+			"<" => Ok(Bool(x < y)),
+			"<=" => Ok(Bool(x <= y)),
+			">" => Ok(Bool(x > y)),
+			">=" => Ok(Bool(x >= y)),
+			"+" => Ok(Int(x + y)),
+			"-" => Ok(Int(x - y)),
+			"|" => Ok(Int(x | y)),
+			"^" => Ok(Int(x ^ y)),
+			"*" => Ok(Int(x * y)),
+			"/" => Ok(Int(x / y)),
+			"%" => Ok(Int(x % y)),
+			"<<" => Ok(Int(x << y)),
+			">>" => Ok(Int(x >> y)),
+			"&" => Ok(Int(x & y)),
+			"&^" => Ok(Int(x &^ y)),
+			_ => Err(`${op}: no such operator`),
+		};
+	}
+}

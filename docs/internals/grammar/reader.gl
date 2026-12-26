@@ -1,0 +1,438 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// A parser that has no grammar of its own: it follows the items read from
+// gloss.ebnf over the tokens of a file, and asks the look-ahead rules
+// (lookahead.gl) where the grammar says so. It never goes back.
+
+import std.cmd.glossc.syntax;
+import std.fmt;
+import std.text;
+
+// A Tok is a token that is neither white space nor a comment.
+struct Tok {
+	kind: int,
+	start: int,
+	end: int,
+}
+
+// A Branch is a node of a Tree. Its children are count entries of
+// Tree.children from first on: 2*i for the leaf i, and 2*i+1 for the branch i.
+struct Branch {
+	kind: int,
+	first: int,
+	count: int,
+	start: int,
+	end: int,
+}
+
+// A Tree is built from below: what is finished and has no parent yet waits
+// in pending. The branches stand in the order in which they were finished,
+// so the file's is the last.
+struct Tree {
+	leaves: List<Tok> = [],
+	branches: List<Branch> = [],
+	children: List<int> = [],
+	pending: List<int> = [],
+}
+
+impl Tree {
+	fn push(&self, t: Tok) {
+		self.leaves.push(t);
+		self.pending.push(2 * (len(self.leaves) - 1));
+	}
+
+	// finish makes a node of what waits from the place from on. One without
+	// tokens stands at the offset here.
+	fn finish(&self, kind: int, from: int, here: int) {
+		val count = len(self.pending) - from;
+		var start = here;
+		var end = here;
+		if count > 0 {
+			start = self.startOf(self.pending[from]);
+			end = self.endOf(self.pending[len(self.pending) - 1]);
+		}
+		self.branches.push(Branch(kind: kind, first: len(self.children), count: count, start: start, end: end));
+		for c in self.pending[from:] {
+			self.children.push(c);
+		}
+		self.pending = self.pending[:from];
+		self.pending.push(2 * (len(self.branches) - 1) + 1);
+	}
+
+	fn startOf(self, c: int) int {
+		return if c % 2 == 0 { self.leaves[c / 2].start } else { self.branches[c / 2].start };
+	}
+
+	fn endOf(self, c: int) int {
+		return if c % 2 == 0 { self.leaves[c / 2].end } else { self.branches[c / 2].end };
+	}
+
+	fn same(self, o: Tree) bool {
+		if len(self.leaves) != len(o.leaves) || len(self.branches) != len(o.branches) || len(self.children) != len(o.children) {
+			return false;
+		}
+		for i, t in self.leaves {
+			if t != o.leaves[i] {
+				return false;
+			}
+		}
+		for i, b in self.branches {
+			if b != o.branches[i] {
+				return false;
+			}
+		}
+		for i, c in self.children {
+			if c != o.children[i] {
+				return false;
+			}
+		}
+		return true;
+	}
+}
+
+struct Reader {
+	g: *Grammar,
+	src: string,
+	toks: List<Tok>,
+	pos: int = 0,
+	switches: List<bool>,
+	labels: List<string> = [], // of the statements around, for label+
+	tags: List<string> = [], // of the elements around, for tag+
+
+	tree: Tree = Tree(),
+
+	// taken says which items were chosen: an alternative, or what is in
+	// brackets or braces.
+	taken: List<bool>,
+	used: List<bool>, // and which rules were read
+	failed: string = "", // what was expected, at the token pos
+
+	// For the samples of a look-ahead rule: its number, where it is asked,
+	// and the answers given there.
+	asking: int = 0,
+	askedAt: int = -1,
+	askedFor: string = "",
+	answers: List<bool> = [],
+}
+
+// tokensOf returns the tokens of src that count.
+fn tokensOf(names: *Names, src: string, all: List<syntax.Token>) List<Tok> {
+	var out = make(List<Tok>, 0, len(all) / 2 + 1);
+	for t in all {
+		if !syntax.isTrivia(t.kind) {
+			out.push(Tok(kind: names.tokenKind(t.kind), start: int(t.start), end: int(t.start + t.len)));
+		}
+	}
+	return out;
+}
+
+fn newReader(g: *Grammar, src: string, toks: List<Tok>) Reader {
+	val n = len(g.switches);
+	return Reader(g: g, src: src, toks: toks.concat(), switches: make(List<bool>, n), taken: make(List<bool>, len(g.items)), used: make(List<bool>, len(g.rules)));
+}
+
+impl Reader {
+	// readFile reads the whole file, and reports whether it is of the
+	// grammar.
+	fn readFile(&self) bool {
+		val root = self.g.ruleIds["SourceFile"];
+		self.used[root] = true;
+		if !self.read(self.g.rules[root].body, 0) {
+			return false;
+		}
+		if self.kindAt(0) != self.g.eof {
+			self.failed = "the end of the file";
+			return false;
+		}
+		self.finish(self.g.rules[root].kind, 0);
+		// (The file's node holds the white space around, too.)
+		self.tree.branches[len(self.tree.branches) - 1].start = 0;
+		self.tree.branches[len(self.tree.branches) - 1].end = len(self.src);
+		return true;
+	}
+
+	fn kindAt(self, n: int) int {
+		return self.toks[min(self.pos + n, len(self.toks) - 1)].kind;
+	}
+
+	fn textAt(self, n: int) string {
+		val t = self.toks[min(self.pos + n, len(self.toks) - 1)];
+		return self.src[t.start:t.end];
+	}
+
+	fn isOn(self, name: string) bool {
+		return match self.g.switches.indexOf(name) {
+			Some(i) => self.switches[i],
+			None => false,
+		};
+	}
+
+	// fail notes what should have stood at the token here.
+	fn fail(&self, what: string) bool {
+		if self.failed == "" {
+			self.failed = what;
+		}
+		return false;
+	}
+
+	// can says whether the item can be read here: 2 if it starts with the
+	// token here, 1 if it can only be read as nothing, 0 if not at all.
+	fn can(&self, i: int) int {
+		val it = &self.g.items[i];
+		val here = it.first.has(self.kindAt(0));
+		if it.plain {
+			return if here { 2 } else if it.empty { 1 } else { 0 };
+		}
+		if !here && !it.empty {
+			return 0;
+		}
+		match it.op {
+			Token => return if it.word == self.textAt(0) { 2 } else { 0 },
+			Rule => return self.can(self.g.rules[it.n].body),
+			Seq => {
+				for k in it.kids {
+					val c = self.can(k);
+					if c != 1 {
+						return c;
+					}
+				}
+				return 1;
+			},
+			Alt => {
+				for k in it.kids {
+					val c = self.can(k);
+					if c != 0 {
+						return c;
+					}
+				}
+				return 0;
+			},
+			Maybe | Repeat | Op.List => return max(self.can(it.kids[0]), 1),
+			List1 => return self.can(it.kids[0]),
+			Wrap => return 1,
+			Look | Peek | On => return if self.holds(it) { 1 } else { 0 },
+			With => {
+				val was = self.switches[it.n];
+				self.switches[it.n] = it.on;
+				val c = self.can(it.kids[0]);
+				self.switches[it.n] = was;
+				return c;
+			},
+		}
+	}
+
+	// holds answers a question that reads nothing.
+	fn holds(&self, it: *Item) bool {
+		val yes = match it.op {
+			On => self.switches[it.n],
+			Peek => self.peek(it.kids[0], 0) >= 0,
+			_ => {
+				val answer = self.look(it.n, it.kids.first());
+				if self.asking == it.n && it.n != 7 && self.toks[self.pos].start == self.askedAt && (self.askedFor == "" || self.askedFor == self.g.shown(it.kids[0])) {
+					self.answers.push(answer);
+				}
+				answer
+			},
+		};
+		return yes != it.negate;
+	}
+
+	// peek matches the tokens from the nth on, and returns the place after
+	// them, or -1.
+	fn peek(&self, i: int, n: int) int {
+		val it = &self.g.items[i];
+		match it.op {
+			Token => return if it.set.has(self.kindAt(n)) && (it.word == "" || it.word == self.textAt(n)) { n + 1 } else { -1 },
+			Rule => return self.peek(self.g.rules[it.n].body, n),
+			Seq => {
+				var at = n;
+				for k in it.kids {
+					at = self.peek(k, at);
+					if at < 0 {
+						return -1;
+					}
+				}
+				return at;
+			},
+			Alt => {
+				for k in it.kids {
+					val at = self.peek(k, n);
+					if at >= 0 {
+						return at;
+					}
+				}
+				return -1;
+			},
+			Maybe => {
+				val at = self.peek(it.kids[0], n);
+				return if at >= 0 { at } else { n };
+			},
+			Repeat => {
+				var at = n;
+				for {
+					val next = self.peek(it.kids[0], at);
+					if next < 0 {
+						return at;
+					}
+					at = next;
+				}
+			},
+			Peek => return if (self.peek(it.kids[0], n) >= 0) != it.negate { n } else { -1 },
+			On => return if self.switches[it.n] != it.negate { n } else { -1 },
+			_ => panic(fmt.sprintf("gloss.ebnf:%d: this cannot stand in &( )", it.line)),
+		}
+	}
+
+	// read reads the item. base is the place in pending where the rule
+	// began, for ^Kind.
+	fn read(&self, i: int, base: int) bool {
+		val it = &self.g.items[i];
+		match it.op {
+			Token => return self.token(it),
+			Rule => {
+				val r = &self.g.rules[it.n];
+				self.used[it.n] = true;
+				if r.part {
+					return self.read(r.body, base);
+				}
+				val from = len(self.tree.pending);
+				if !self.read(r.body, from) {
+					return false;
+				}
+				if r.kind >= 0 {
+					self.finish(r.kind, from);
+				}
+				return true;
+			},
+			Seq => {
+				for k in it.kids {
+					if !self.read(k, base) {
+						return false;
+					}
+				}
+				return true;
+			},
+			Alt => {
+				for k in it.kids {
+					if self.can(k) != 0 {
+						self.taken[k] = true;
+						return self.read(k, base);
+					}
+				}
+				return self.fail(self.g.shown(i));
+			},
+			Maybe => {
+				if self.can(it.kids[0]) != 2 {
+					return true;
+				}
+				self.taken[i] = true;
+				self.taken[it.kids[0]] = true; // (which has the mark)
+				return self.read(it.kids[0], base);
+			},
+			Repeat => {
+				for self.can(it.kids[0]) == 2 {
+					self.taken[i] = true;
+					self.taken[it.kids[0]] = true;
+					if !self.read(it.kids[0], base) {
+						return false;
+					}
+				}
+				return true;
+			},
+			List | List1 => {
+				var needed = it.op == Op.List1;
+				for needed || self.can(it.kids[0]) == 2 {
+					needed = false;
+					self.taken[i] = true;
+					self.taken[it.kids[0]] = true;
+					if !self.read(it.kids[0], base) {
+						return false;
+					}
+					if self.kindAt(0) != self.g.comma {
+						break;
+					}
+					self.leaf(self.g.comma);
+				}
+				return true;
+			},
+			Wrap => {
+				self.finish(it.n, base);
+				return true;
+			},
+			Look | Peek | On => return self.holds(it) || self.fail(self.g.shown(i)),
+			With => {
+				val name = self.g.switches[it.n];
+				if name == "label" {
+					self.labels.push(self.textAt(0));
+				} else if name == "tag" {
+					self.tags.push(self.textAt(0));
+				}
+				val was = self.switches[it.n];
+				self.switches[it.n] = it.on;
+				val ok = self.read(it.kids[0], base);
+				self.switches[it.n] = was;
+				if name == "label" {
+					self.labels.pop();
+				} else if name == "tag" {
+					self.tags.pop();
+				}
+				return ok;
+			},
+		}
+	}
+
+	fn token(&self, it: *Item) bool {
+		val t = self.toks[self.pos];
+		if !it.set.has(t.kind) || t.kind == self.g.eof || it.word != "" && it.word != self.textAt(0) {
+			return self.fail(it.spelling);
+		}
+		if it.split && t.end - t.start > 1 {
+			// The first character is the token. The rest stays, as the token
+			// that it would have been alone.
+			val rest = self.g.kindOf(self.src[t.start + 1:t.end]);
+			self.toks[self.pos] = Tok(kind: rest, start: t.start + 1, end: t.end);
+			self.tree.push(Tok(kind: if it.kind >= 0 { it.kind } else { it.n }, start: t.start, end: t.start + 1));
+			return true;
+		}
+		self.leaf(if it.kind >= 0 { it.kind } else { t.kind });
+		return true;
+	}
+
+	fn leaf(&self, kind: int) {
+		val t = self.toks[self.pos];
+		self.tree.push(Tok(kind: kind, start: t.start, end: t.end));
+		self.pos++;
+	}
+
+	fn finish(&self, kind: int, from: int) {
+		self.tree.finish(kind, from, self.toks[self.pos].start);
+	}
+}
+
+impl Grammar {
+	// shown writes an item as the file has it, for a message.
+	fn shown(self, i: int) string {
+		val it = self.items[i];
+		val kid = if len(it.kids) > 0 && it.op != Op.Seq && it.op != Op.Alt { self.shown(it.kids[0]) } else { "" };
+		val not = if it.negate { "!" } else { "" };
+		return match it.op {
+			Token => it.spelling,
+			Rule => self.rules[it.n].name,
+			Seq => text.join(it.kids.map(k => self.shown(k)).collect(), " "),
+			Alt => "( " + text.join(it.kids.map(k => self.shown(k)).collect(), " | ") + " )",
+			Maybe => `[ ${kid} ]`,
+			Repeat => `{ ${kid} }`,
+			List => kid + ` ** ","`,
+			List1 => kid + ` ++ ","`,
+			Wrap => "^" + self.names.nodes[it.n],
+			Look => `<${not}L${it.n}${if kid != "" { " " + kid } else { "" }}>`,
+			Peek => (if it.negate { "!" } else { "&" }) + `(${kid})`,
+			On => `<${not}${self.switches[it.n]}>`,
+			With => self.switches[it.n] + (if it.on { "+" } else { "-" }) + `( ${kid} )`,
+		};
+	}
+}

@@ -1,0 +1,267 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Code that readers copy. A page shows a file in pieces, each a block
+//
+//	```file PATH | CAPTION
+//
+// and the pieces of all pages together, in reading order, are the file.
+// A ```run block has commands that work on the files as they are at that
+// place, so what a reader is told to do is done each time the site is
+// checked. The whole files are in site/code/, and the commands work on
+// the same bytes, the notice above them included.
+
+import std.fs;
+import std.os;
+import std.process;
+import std.sync;
+import std.text;
+import std.time;
+
+// A Piece is a part of a file, on one page.
+struct Piece {
+	page: string,
+	body: string,
+}
+
+// How long a command of a page, or a program, may take.
+const runLimit = 2 * time.Minute;
+
+// A Run is a ```run block, with what it needs.
+struct Run {
+	page: string,
+	body: string,
+	on: string, // the machine it is for, or "" for any
+	needs: List<string>, // programs that must be there
+	slow: bool,
+	fails: bool, // it must exit with a status other than 0
+	files: Map<string, string>, // the files as they are at this place
+	expect: Option<string>, // the ```output block after it
+}
+
+// notAsked is among the needs of a block on a page that -page leaves out.
+const notAsked = "-page";
+
+// A Ran is what came of a Run.
+struct Ran {
+	skipped: string, // why it was not run, or ""
+	output: string,
+	wrong: string,
+}
+
+// pieceOf reads the words after "file": a path, and with replace and the
+// start of an earlier piece's first line, the piece whose place this one
+// takes.
+fn pieceOf(args: string) (string, string) {
+	val path, rest = args.cut(" replace ").unwrap((args, ""));
+	return path.trim(), rest.trim();
+}
+
+// putPiece adds a piece to the files.
+fn putPiece(files: *Map<string, List<Piece>>, page: string, args: string, body: string) Result<void, string> {
+	val path, old = pieceOf(args);
+	if path == "" || path.startsWith("/") || path.contains("..") || path.contains(" ") {
+		return Err(`file ${args}: a path below the directory of the code`);
+	}
+	var pieces = files.get(path).unwrap([]);
+	if old == "" {
+		pieces.push(Piece(page: page, body: body));
+	} else {
+		val at = pieces.findIndex(p => p.body.trimStart().startsWith(old)).okOr(`file ${path} replace ${old}: no piece before it starts so`)?;
+		pieces[at] = Piece(page: page, body: body);
+	}
+	_ = noticed(path, textOf(pieces))?;
+	(*files)[path] = pieces;
+	return Ok();
+}
+
+// textOf is a file of its pieces, an empty line between them.
+fn textOf(pieces: List<Piece>) string {
+	return text.join(pieces.map(p => p.body.trimEnd() + "\n"), "\n");
+}
+
+// runsOf finds the ```run blocks of the pages in reading order, each
+// with the files as the pages have made them so far.
+fn runsOf(pages: List<Page>) (List<Run>, List<string>) {
+	var files: Map<string, List<Piece>> = {};
+	var out: List<Run> = [];
+	var wrong: List<string> = [];
+	for p in pages {
+		for i, b in p.blocks {
+			if val Fence(info, body) = b {
+				val spec = info.cut("|").unwrap((info, "")).0.trim();
+				val kind, args = spec.cut(" ").unwrap((spec, ""));
+				if kind == "file" {
+					if val Err(e) = putPiece(&files, p.slug, args, body) {
+						wrong.push(`pages/${p.file}.md: ${e}`);
+					}
+				} else if kind == "run" {
+					var now: Map<string, string> = {};
+					for path, pieces in files {
+						now[path] = noticed(path, textOf(pieces)).unwrap("");
+					}
+					var r = Run(page: p.slug, body: body, on: "", needs: [], slow: false, fails: false, files: now, expect: None);
+					for w in args.words() {
+						if val Some(m) = w.cutPrefix("on=") {
+							r.on = m;
+							if !machinesKnown.contains(m) {
+								wrong.push(`pages/${p.file}.md: run on=${m}: not one of ${text.join(machinesKnown, ", ")}`);
+							}
+						} else if val Some(ps) = w.cutPrefix("needs=") {
+							r.needs = ps.split(",").collect();
+						} else if w == "slow" {
+							r.slow = true;
+						} else if w == "fails" {
+							r.fails = true;
+						} else {
+							wrong.push(`pages/${p.file}.md: run ${w}: it is on=MACHINE, needs=PROGRAM, slow or fails`);
+						}
+					}
+					if val Some(Fence(after, expect)) = p.blocks.get(i + 1) {
+						if after == "output" || after.startsWith("output ") {
+							r.expect = Some(expect);
+						}
+					}
+					out.push(r);
+				} else if kind == "output" {
+					// What it says is compared with the commands above it.
+					val above = if i > 0 { p.blocks.get(i - 1) } else { None };
+					val ran = match above {
+						Some(Fence(before, _)) => before == "run" || before.startsWith("run ") || before.startsWith("run|"),
+						_ => false,
+					};
+					if !ran {
+						wrong.push(`pages/${p.file}.md: an output block that does not follow a run block at once: nothing would compare ${text.quote(body.lines().first().unwrap(""))}`);
+					}
+				}
+			}
+		}
+	}
+	return out, wrong;
+}
+
+// runAll runs the blocks: those of one page one after another, in one
+// directory, and the pages side by side.
+fn runAll(lab: *Lab, runs: List<Run>, quick: bool) List<Ran> {
+	var order: List<string> = [];
+	for r in runs {
+		if !order.contains(r.page) {
+			order.push(r.page);
+		}
+	}
+	val done = sync.guard<Map<int, Ran>>({});
+	_ = sync.mapAll(order, page => {
+		val dir = fs.join(lab.dir, "run-" + page);
+		for i, r in runs {
+			if r.page == page {
+				val ran = runOne(lab, r, dir, quick);
+				done.change(d => {
+					(*d)[i] = ran;
+				});
+			}
+		}
+		return Ok<int, string>(0);
+	}, 6);
+	val all = done.get();
+	var out: List<Ran> = [];
+	for i in len(runs) {
+		out.push(all[i]);
+	}
+	return out;
+}
+
+fn runOne(lab: *Lab, r: Run, dir: string, quick: bool) Ran {
+	if quick && r.slow {
+		return Ran(skipped: "slow", output: "", wrong: "");
+	}
+	if r.on != "" && r.on != lab.host {
+		return Ran(skipped: "only on " + r.on, output: "", wrong: "");
+	}
+	for p in r.needs {
+		if process.which(p).isNone() {
+			return Ran(skipped: "no " + p + " here", output: "", wrong: "");
+		}
+	}
+	val made = (() => {
+		fs.mkdir(dir).mapErr(e => e.error())?;
+		fs.write(fs.join(dir, "main.gl"), programSource(programFile)?).mapErr(e => e.error())?;
+		for path, body in r.files {
+			val to = fs.join(dir, path);
+			fs.mkdir(fs.dir(to)).mapErr(e => e.error())?;
+			fs.write(to, body).mapErr(e => e.error())?;
+		}
+		var c = process.command("sh", "-eu", "-c", r.body).dir(dir).unsetEnv(...settings).env("GLOSS_ROOT", lab.root).env("ROOT", lab.root).env("T", lab.tools).env("PATH", fs.join(lab.root, "bin") + ":" + os.env("PATH").unwrap(""));
+		if r.body.contains("GLOSS_SSA") || r.files.values().any(b => b.contains("GLOSS_SSA")) {
+			// Its output would be kept in the build cache and given to later
+			// builds, which do not ask for it: a cache of its own.
+			c = c.env("GLOSS_CACHE", fs.join(dir, ".cache"));
+		}
+		return sync.withTimeout(runLimit, () => c.mergeOutput().allowFailure().run().mapErr(e => e.error()));
+	})();
+	return match made {
+		Err(e) => Ran(skipped: "", output: "", wrong: e),
+		Ok(o) => {
+			val out = o.stdout.replace("/private" + dir + "/", "").replace(dir + "/", "").replace("/private" + dir, ".").replace(dir, ".").replace(lab.root + "/", "");
+			var wrong = if (o.code != 0) != r.fails { `the commands exit with status ${o.code}, and print` + "\n" + out } else { "" };
+			if val Some(want) = r.expect {
+				if wrong == "" && out.trimEnd() != want.trimEnd() {
+					wrong = "the commands print\n" + out.trimEnd() + "\nand not\n" + want.trimEnd();
+				}
+			}
+			Ran(skipped: "", output: out, wrong: wrong)
+		},
+	};
+}
+
+impl Site {
+	// filePiece shows a piece, and adds it to the file.
+	fn filePiece(&self, args: string, body: string, caption: string) Shown {
+		if val Err(e) = putPiece(&self.files, self.page, args, body) {
+			return self.bad(e);
+		}
+		val path, old = pieceOf(args);
+		val n = len(self.files[path]);
+		val which = if old != "" { "A new version of a part of " } else if n == 1 { "The start of " } else { "More of " };
+		val note = which + "[[code:" + path + "]]." + (if caption == "" { "" } else { " " + caption });
+		return self.listing(body.trimEnd(), if path.endsWith(".gl") { highlight(body.trimEnd()) } else { attr(body.trimEnd()) }, note);
+	}
+
+	// wholeFile is {{file PATH | CAPTION}}: all that the pages have given of
+	// it so far.
+	fn wholeFile(&self, args: string) Shown {
+		val path, caption = args.cut("|").map(c => (c.0.trim(), c.1.trim())).unwrap((args, ""));
+		return match self.files.get(path) {
+			None => self.bad(`{{file ${path}}}: no page before this has a part of it`),
+			Some(pieces) => {
+				val body = textOf(pieces).trimEnd();
+				self.listing(body, if path.endsWith(".gl") { highlight(body) } else { attr(body) }, "All of [[code:" + path + "]] so far." + (if caption == "" { "" } else { " " + caption }))
+			},
+		};
+	}
+
+	// ranBlock shows commands. They have been run by now.
+	fn ranBlock(&self, args: string, body: string, caption: string) Shown {
+		if val Some(r) = self.ran.get(self.nextRun) {
+			if r.wrong != "" {
+				self.wrong(`the block of commands that starts with ${body.lines().first().unwrap("")}: ${r.wrong}`);
+			}
+		}
+		self.nextRun++;
+		val on = args.words().find(w => w.startsWith("on=")).map(w => ` (${w.trimPrefix("on=")})`).unwrap("");
+		return self.listing(body, attr(body), if caption + on == "" { "" } else { (caption + on).trim() });
+	}
+
+	// skippedRuns says which blocks were not run, and why.
+	fn skippedRuns(self) List<string> {
+		var out: List<string> = [];
+		for r in self.ran {
+			if r.skipped != "" && !r.skipped.contains(notAsked) && !out.contains(r.skipped) {
+				out.push(r.skipped);
+			}
+		}
+		return out.map(why => `${self.ran.count(r => r.skipped == why)} blocks of commands (${why})`).collect();
+	}
+}

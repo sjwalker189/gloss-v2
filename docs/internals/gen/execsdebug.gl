@@ -1,0 +1,470 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The part of R.29's check that reads debug information: DWARF 5 on Linux
+// and 4 on macOS, as Gloss writes them. Every section is read to its last
+// byte.
+
+import std.compress;
+import std.fmt;
+import std.text;
+
+fn init() {
+	areas.push(Area(name: "execsdebug"));
+}
+
+// ExecsdebugTables is what the page says, apart from the numbers.
+struct ExecsdebugTables {
+	headers: Map<string, List<List<string>>>,
+	operands: Map<string, string>, // what follows the number of a form or an operation
+	sections: List<List<string>>,
+	cie: List<List<string>>, // the common record of frames, for each machine
+}
+
+// execsdebugOperands reads the table of what follows each number. Each
+// form and each operation has to be in one row.
+fn execsdebugOperands(table: List<List<string>>, names: List<Row>) Result<Map<string, string>, string> {
+	var out: Map<string, string> = {};
+	for r in table {
+		for n in codeOf(r[0]) {
+			if out.get(n).isSome() {
+				return Err(`the page says twice what follows ${n}`);
+			}
+			out[n] = r[1];
+		}
+	}
+	var some: List<string> = [];
+	for r in names {
+		if ["DW_FORM_", "DW_OP_", "DW_LLE_", "DW_RLE_", "DW_LNS_", "DW_LNE_", "DW_CFA_"].any(p => r.key.startsWith(p)) {
+			some.push(r.key);
+		}
+	}
+	val wrong = differ("what follows a number", out.keys().collect(), some);
+	return if len(wrong) == 0 { Ok(out) } else { Err(text.join(wrong, "; ")) };
+}
+
+// execsdebugSections is the sections of debug information of an
+// executable, by their names after .debug_, and not compressed.
+fn execsdebugSections(raw: Blob, machine: string) Result<Map<string, Blob>, string> {
+	var out: Map<string, Blob> = {};
+	if machine.startsWith("darwin") {
+		for at in MachFile(raw: raw).sections() {
+			if val Some(name) = raw.name(at, 16).cutPrefix("__debug_") {
+				out[name] = Blob(raw.b[raw.int(at + 48, 4):raw.int(at + 48, 4) + raw.int(at + 40, 8)]);
+			}
+		}
+		return Ok(out);
+	}
+	val f = ElfFile(raw: raw);
+	for i in raw.int(0x3c, 2) {
+		if val Some(name) = f.sectionName(i).cutPrefix(".debug_") {
+			val at = f.sectionAt(i);
+			val from, size = raw.int(at + 24, 8), raw.int(at + 32, 8);
+			var bytes = raw.b[from:from + size];
+			if raw.int(at + 8, 8) & 0x800 != 0 {
+				bytes = compress.decode(bytes[24:], Zlib).mapErr(e => `${name}: ${e.error()}`)?;
+				if raw.int(from + 8, 8) != len(bytes) || raw.int(from + 4, 4) != 0 {
+					return Err(`.debug_${name}: the header before the compressed bytes has another size than they`);
+				}
+			}
+			out[name] = Blob(bytes);
+		}
+	}
+	return Ok(out);
+}
+
+// ExecsdebugReader goes through a section.
+struct ExecsdebugReader {
+	b: *ExecsreadBook,
+	name: string,
+	raw: Blob,
+	at: int,
+	five: bool, // DWARF 5
+	tables: ExecsdebugTables, // the page's
+}
+
+impl ExecsdebugReader {
+	fn number(&self, size: int) int {
+		if self.at + size > len(self.raw.b) {
+			self.b.bad(`.debug_${self.name} ends within a number at ${self.at}`);
+			self.at = len(self.raw.b);
+			return 0;
+		}
+		self.at += size;
+		return self.raw.int(self.at - size, size);
+	}
+
+	fn uleb(&self) int {
+		val n, next = self.raw.varint(self.at);
+		self.at = next;
+		return int(n);
+	}
+
+	fn text(&self) string {
+		val s = self.raw.name(self.at);
+		self.at += len(s) + 1;
+		return s;
+	}
+
+	// more says whether bytes are left, and nothing was wrong so far.
+	fn more(&self) bool {
+		return self.at < len(self.raw.b) && len(self.b.wrong) == 0;
+	}
+
+	// header reads one of the headers that the page has a table of: each
+	// field with its size, and its value in DWARF 5 and 4. It returns the
+	// values by their names.
+	fn header(&self, name: string) Map<string, int> {
+		var out: Map<string, int> = {};
+		for r in self.tables.headers.get(name).unwrap([]) {
+			val want = if self.five { r[2] } else { r[3] };
+			if want == "not there" {
+				continue;
+			}
+			val field = codeOf(r[0]).first().unwrap("");
+			val n = if r[1] == "LEB128" { self.uleb() } else { self.number(int.parse(r[1]).unwrap(0)) };
+			if val Ok(v) = int.parse(want) {
+				val size = int.parse(r[1]).unwrap(1);
+				self.b.is(`${field} of the ${name}`, n, if v < 0 { if r[1] == "LEB128" { v + 128 } else { v + 1 << (8 * size) } } else { v });
+			} else if want.startsWith("`") {
+				val value = codeOf(want).first().unwrap("");
+				self.b.seen[value] = true;
+				self.b.is(`${field} of the ${name}`, n, self.b.names.get(value).unwrap(-1));
+			}
+			out[field] = n;
+		}
+		if len(out) == 0 {
+			self.b.bad(`the page has no table of the ${name}`);
+		}
+		return out;
+	}
+
+	// form reads the value of an attribute.
+	fn form(&self, form: string) int {
+		return self.follow("DW_FORM_" + form);
+	}
+
+	// follow reads what the page says follows a number, and returns its
+	// value if it is one number.
+	fn follow(&self, name: string) int {
+		match self.tables.operands.get(name).unwrap("") {
+			"nothing" => return 0,
+			"1 byte" => return self.number(1),
+			"2 bytes" => return self.number(2),
+			"4 bytes" => return self.number(4),
+			"8 bytes" => return self.number(8),
+			"a LEB128" => return self.uleb(),
+			"two LEB128" => {
+				_ = self.uleb();
+				_ = self.uleb();
+			},
+			"the characters, and a zero byte" => {
+				_ = self.text();
+			},
+			"1 byte that is a length, and a place of so many bytes" => {
+				val end = self.number(1) + self.at;
+				self.places(end);
+			},
+			"two LEB128; in `.debug_loclists` a third that is a length, and a place of so many bytes" => {
+				_ = self.uleb();
+				_ = self.uleb();
+				if name.startsWith("DW_LLE_") {
+					val end = self.uleb() + self.at;
+					self.places(end);
+				}
+			},
+			_ => self.b.bad(`the page does not say what follows ${name}, or not in words that the check knows`),
+		}
+		return 0;
+	}
+
+	// places reads the operations that say where something is, up to an
+	// offset.
+	fn places(&self, end: int) {
+		for self.at < end && len(self.b.wrong) == 0 {
+			val code = self.number(1);
+			if code >= self.b.names["DW_OP_reg0"] && code < self.b.names["DW_OP_reg0"] + 32 {
+				self.b.seen["DW_OP_reg0"] = true;
+				continue;
+			}
+			_ = self.follow(self.b.one("DW_OP_", code, ".debug_" + self.name));
+		}
+		if self.at != end {
+			self.b.bad(`.debug_${self.name}: the operations before ${end} end at ${self.at}`);
+		}
+	}
+}
+
+// execsdebugAll reads the sections, and returns the names of the
+// abbreviations that are used.
+fn execsdebugAll(b: *ExecsreadBook, list: List<ExecsAbbrev>, tables: ExecsdebugTables, debug: Map<string, Blob>) List<string> {
+	val five = !b.machine.startsWith("darwin");
+	val open = (name: string) => match debug.get(name) {
+		Some(raw) => ExecsdebugReader(b: b, name: name, raw: raw, at: 0, five: five, tables: tables),
+		None => {
+			b.bad(`there is no section .debug_${name}`);
+			ExecsdebugReader(b: b, name: name, raw: Blob(Bytes("")), at: 0, five: five, tables: tables)
+		},
+	};
+	// The page has a table of the sections: the names in DWARF 5 and 4.
+	val has = tables.sections.filter(r => !r[if five { 0 } else { 2 }].contains("nothing")).map(r => {
+		val name = codeOf(if five || r[2].startsWith("the same") { r[0] } else { r[2] }).first().unwrap("");
+		return if five { name.trimPrefix(".debug_") } else { ("__" + name[1:])[:min(16, len(name) + 1)].trimPrefix("__debug_") };
+	}).collect();
+	for w in differ("the sections of debug information", has, debug.keys().collect()) {
+		b.bad(w);
+	}
+	execsdebugAbbrevs(b, list, open("abbrev"));
+	val used = execsdebugInfo(b, list, open("info"));
+	val functions = execsdebugFrames(b, open("frame"));
+	execsdebugLines(b, open("line"), functions);
+	if five {
+		execsdebugLists(b, open("loclists"), "DW_LLE_");
+		execsdebugLists(b, open("rnglists"), "DW_RLE_");
+		// .debug_addr: a header, and addresses.
+		var r = open("addr");
+		b.is("the length of .debug_addr", r.header("table of addresses")["unit_length"], len(r.raw.b) - 4);
+		b.is("the bytes of the last address", (len(r.raw.b) - 8) % 8, 0);
+	} else {
+		execsdebugOldLists(b, open("loc"), true);
+		execsdebugOldLists(b, open("ranges"), false);
+	}
+	var g = open(if five { "gdb_scripts" } else { "gdb_scri" }); // (Mach-O cuts a name to 16 bytes.)
+	b.is("the kind of the debugger's script", g.number(1), 1);
+	_ = g.text();
+	b.is("the end of .debug_gdb_scripts", g.at, len(g.raw.b));
+	return used;
+}
+
+// execsdebugAbbrevs holds the section to the table: all of the entries, in
+// their order, whether the program needs them or not.
+fn execsdebugAbbrevs(b: *ExecsreadBook, list: List<ExecsAbbrev>, r0: ExecsdebugReader) {
+	var r = r0;
+	for a in list {
+		b.is("the number of " + a.name, r.uleb(), a.number);
+		val tag = b.find("DW_TAG_", r.uleb());
+		if tag != "DW_TAG_" + a.tag {
+			b.bad(`${a.name} is a ${tag}`);
+		}
+		val kids = b.find("DW_CHILDREN_", r.number(1));
+		if (kids == "DW_CHILDREN_yes") != a.children {
+			b.bad(`${a.name} has ${kids}`);
+		}
+		var attrs = a.attrs;
+		if a.name == "COMPUNIT" && r.five {
+			attrs = attrs.concat([("addr_base", "sec_offset")]);
+		}
+		for t in attrs {
+			val attr = b.find("DW_AT_", r.uleb());
+			val form = b.find("DW_FORM_", r.uleb());
+			if attr != "DW_AT_" + t.0 || form != "DW_FORM_" + execsForm(t.1, r.five) {
+				b.bad(`${a.name} has ${attr} as ${form}, and the page ${t.0} as ${t.1}`);
+			}
+		}
+		b.is("the end of " + a.name, r.number(2), 0);
+	}
+	b.is("the end of the abbreviations", r.number(1), 0);
+	b.is("the bytes after the abbreviations", len(r.raw.b) - r.at, 0);
+}
+
+// execsdebugInfo reads the entries of every unit.
+fn execsdebugInfo(b: *ExecsreadBook, list: List<ExecsAbbrev>, r0: ExecsdebugReader) List<string> {
+	var r = r0;
+	var used: List<string> = [];
+	for r.more() {
+		val from = r.at;
+		val end = from + 4 + r.header("unit")["unit_length"];
+		var deep = 0;
+		for r.at < end && len(b.wrong) == 0 {
+			val n = r.uleb();
+			if n == 0 {
+				deep--;
+				continue;
+			}
+			if n > len(list) {
+				b.bad(`an entry has the abbreviation ${n}`);
+				break;
+			}
+			val a = list[n - 1];
+			if !used.contains(a.name) {
+				used.push(a.name);
+				b.seen["DW_TAG_" + a.tag] = true;
+				b.seen[if a.children { "DW_CHILDREN_yes" } else { "DW_CHILDREN_no" }] = true;
+				for t in if a.name == "COMPUNIT" && r.five { a.attrs.concat([("addr_base", "sec_offset")]) } else { a.attrs } {
+					b.seen["DW_AT_" + t.0] = true;
+					b.seen["DW_FORM_" + execsForm(t.1, r.five)] = true;
+				}
+			}
+			for t in a.attrs {
+				val v = r.form(execsForm(t.1, r.five));
+				if t.0 == "encoding" {
+					_ = b.one("DW_ATE_", v, "a type");
+				} else if t.0 == "inline" {
+					_ = b.one("DW_INL_", v, "a function");
+				}
+			}
+			if a.name == "COMPUNIT" && r.five {
+				_ = r.number(4);
+			}
+			if a.children {
+				deep++;
+			}
+		}
+		b.is("the depth at the end of a unit", deep, 0);
+		b.is("the end of a unit", r.at, end);
+	}
+	return used;
+}
+
+// execsdebugLines reads the tables of lines: a header for each unit, its
+// files, and the operations.
+fn execsdebugLines(b: *ExecsreadBook, r0: ExecsdebugReader, functions: Map<int, int>) {
+	var r = r0;
+	for r.more() {
+		val from = r.at;
+		val h = r.header("table of lines");
+		val end = from + 4 + h["unit_length"];
+		val start = from + (if r.five { 12 } else { 10 }) + h["header_length"];
+		if r.five {
+			for _ in 2 {
+				var forms: List<string> = [];
+				for _ in r.number(1) {
+					_ = b.one("DW_LNCT_", r.uleb(), "a table of files");
+					forms.push(b.one("DW_FORM_", r.uleb(), "a table of files").trimPrefix("DW_FORM_"));
+				}
+				for _ in r.uleb() {
+					for f in forms {
+						_ = r.form(f);
+					}
+				}
+			}
+		} else {
+			for r.text() != "" {
+			}
+			for r.text() != "" {
+				for _ in 3 {
+					_ = r.uleb();
+				}
+			}
+		}
+		b.is("the start of the operations on lines", r.at, start);
+		// The machine of the lines: an address and a line, which start anew
+		// for each function. The operations of one function have to lead from
+		// its first byte to the end of its last.
+		var at, line = 0, 1;
+		var first, lowest = 0, 1;
+		for r.at < end && len(b.wrong) == 0 {
+			val code = r.number(1);
+			if code >= h["opcode_base"] {
+				// A step of lines and addresses at once.
+				val n = code - h["opcode_base"];
+				at += n / h["line_range"];
+				line += n % h["line_range"] + int(i8(u8(h["line_base"])));
+				lowest = min(lowest, line);
+				continue;
+			}
+			if code == 0 {
+				val stop = r.uleb() + r.at;
+				val op = b.one("DW_LNE_", r.number(1), "an operation on lines");
+				val n = r.follow(op);
+				if op == "DW_LNE_set_address" {
+					at = n;
+					first = n;
+				} else if op == "DW_LNE_end_sequence" {
+					if functions.get(first) != Some(at - first) || lowest < 1 {
+						b.bad(`the lines of the function at ${fmt.sprintf("%#x", first)} end after ${at - first} bytes, and it has ${functions.get(first).unwrap(-1)}; the lowest line is ${lowest}`);
+					}
+					line, lowest = 1, 1;
+				}
+				b.is("the end of " + op, r.at, stop);
+				continue;
+			}
+			val from = r.at;
+			val op = b.one("DW_LNS_", code, "an operation on lines");
+			val n = r.follow(op);
+			match op {
+				"DW_LNS_advance_pc" | "DW_LNS_fixed_advance_pc" => at += n,
+				"DW_LNS_const_add_pc" => at += (255 - h["opcode_base"]) / h["line_range"],
+				"DW_LNS_advance_line" => {
+					line += if r.raw.b[r.at - 1] & 0x40 != 0 { n - 1 << (7 * (r.at - from)) } else { n };
+					lowest = min(lowest, line);
+				},
+				_ => {},
+			}
+		}
+		b.is("the end of a table of lines", r.at, end);
+	}
+}
+
+// execsdebugFrames reads the records of frames: one that all share, and
+// one for each function. It returns the size of each function by its
+// address.
+fn execsdebugFrames(b: *ExecsreadBook, r0: ExecsdebugReader) Map<int, int> {
+	var r = r0;
+	var functions: Map<int, int> = {};
+	for r.more() {
+		val first = r.at == 0;
+		val from = r.at;
+		val h = r.header(if first { "common record of frames" } else { "record of a function's frame" });
+		val end = from + 4 + h["length"];
+		if first {
+			// The page has the rest of it for each processor.
+			val row = r.tables.cie.find(c => b.machine.endsWith("/" + c[0])).unwrap(["", "0", "0", "``"]);
+			b.is("the length of the common record", h["length"], int.parse(row[1]).unwrap(-1));
+			b.is("return_address_register", h["return_address_register"], int.parse(row[2]).unwrap(-1));
+			val ops = hexOf(r.raw.b[r.at:end]);
+			val want = codeOf(row[3]).first().unwrap("");
+			if !ops.startsWith(want) || ops[len(want):].replace(" 00", "") != "" {
+				b.bad(`the common record of frames goes on with ${ops}, and the page says ${want}`);
+			}
+		} else {
+			functions[h["initial_location"]] = h["address_range"];
+			b.is("the bytes of a frame's operations that are left over 8", (end - r.at) % 8, 0);
+		}
+		for r.at < end && len(b.wrong) == 0 {
+			val code = r.number(1);
+			if code == 0 {
+				b.seen["DW_CFA_nop"] = true;
+				continue;
+			}
+			if code >> 6 == 1 {
+				_ = b.one("DW_CFA_advance_loc", 0x40, "a frame");
+				continue;
+			}
+			_ = r.follow(b.one("DW_CFA_", code, "a frame"));
+		}
+		b.is("the end of a frame", r.at, end);
+	}
+	return functions;
+}
+
+// execsdebugLists reads the lists of DWARF 5: the places of variables, or
+// the code of scopes.
+fn execsdebugLists(b: *ExecsreadBook, r0: ExecsdebugReader, prefix: string) {
+	var r = r0;
+	b.is("the length of the lists", r.header("lists")["unit_length"], len(r.raw.b) - 4);
+	for r.more() {
+		_ = r.follow(b.one(prefix, r.number(1), "a list"));
+	}
+	b.is("the end of the lists", r.at, len(r.raw.b));
+}
+
+// execsdebugOldLists reads those of DWARF 4: pairs of offsets, a pair with
+// all bits set before an address, and a pair of zeros at the end.
+fn execsdebugOldLists(b: *ExecsreadBook, r0: ExecsdebugReader, places: bool) {
+	var r = r0;
+	for r.more() {
+		val from, to = r.number(8), r.number(8);
+		if from == -1 || from == 0 && to == 0 {
+			continue;
+		}
+		if places {
+			val end = r.number(2) + r.at;
+			r.places(end);
+		}
+	}
+	b.is("the end of the lists", r.at, len(r.raw.b));
+}

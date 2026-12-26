@@ -2439,7 +2439,8 @@ hello! 6 0.75
 
 `fn name = { f, g, h }` names a set of functions. A call of the name
 calls the one member whose parameters the arguments fit, chosen when
-the program is compiled; the members stay ordinary functions.
+the program is compiled; the members stay ordinary functions. A set is
+declared at package level, and is no member of a type.
 
 ```gloss
 import std.fmt;
@@ -2474,8 +2475,11 @@ equally and group from the left.
 | `\|>` | pipeline |
 | `+` `-` `\|` `^` | sum, difference, bitwise or, bitwise exclusive or |
 | `*` `/` `%` `<<` `>>` `&` `&^` | product, quotient, remainder, shifts, bitwise and, bit clear |
-| `-x` `+x` `!x` `^x` `&x` `*x` `clone x` `echo x` | prefix: negation, not, bitwise complement, address, pointer's variable, deep copy, trace |
+| `-x` `+x` `!x` `^x` `&x` `*x` `clone x` | prefix: negation, not, bitwise complement, address, pointer's variable, deep copy |
 | `x.f` `x?.f` `x[i]` `x[i:j]` `x(args)` `x?` `x.(T)` | postfix |
+
+`echo` takes everything after it as its operand: `echo n * 2` prints
+and is `n * 2`.
 
 The two operands of an arithmetic operator, a comparison or a bitwise
 operator have the same type, which is the type of the result (`bool`
@@ -2709,7 +2713,7 @@ With several places, every value is evaluated before any is stored,
 so `a, b = b, a` swaps; one tuple on the right is taken apart.
 
 `x op= v` is `x = x op v` for an arithmetic or bitwise operator, with
-`x` evaluated once. `x++` and `x--` add and subtract 1. Assignments
+`x` evaluated once. `x++` and `x--` change one place, by 1. Assignments
 are statements, and have no value.
 
 ```gloss
@@ -3674,8 +3678,10 @@ expected its type arguments may be left out: they are those that make it
 one of that type.
 
 `<` after a name starts type arguments only when what follows reads
-as types up to a `>` that is followed by `(` or `.`; otherwise it is
-less-than.
+as types up to a `>` and the token after that can follow a value: `(`,
+`)`, `]`, `{`, `}`, `.`, `?.`, `,`, `;`, `:`, `=>` or `|>`. Otherwise it
+is less-than. So `f(a < b, c > (d))` calls `f` with one argument, and
+`f(a < b, c > d)` with two.
 
 ```gloss
 import std.fmt;
@@ -4070,8 +4076,10 @@ is a value of that type with the attributes as its fields; if it
 names a function, the element is a call with the attributes as its
 labeled arguments. What is between the tags is given as the field or
 parameter named `children`: text, nested elements, and `{expression}`
-for any value. An attribute without a value is `true`. `<>...</>`
-groups children without a tag of its own.
+for any value, or for a list whose elements are all children. An
+attribute without a value is `true`. Each attribute is written with its
+name: an element takes no spread, `{...props}`. `<>...</>` groups
+children without a tag of its own.
 
 ```gloss
 import std.fmt;
@@ -4241,7 +4249,8 @@ the C types of package `c`. They are called in `unsafe` blocks,
 directly, with C's calling convention; no C compiler is involved.
 
 `extern struct` declares a struct with C's layout, whose fields are C
-types. `export fn` declares a function C can call by that name, from
+types; `extern` goes before nothing else, and `foreign` only before an
+import or a block. `export fn` declares a function C can call by that name, from
 any thread; `c.funcptr(f)` is its address.
 
 ```gloss
@@ -4274,5 +4283,4 @@ fn main() {
 ## Not in 1.0
 
 These are designed or reserved, and the compiler does not accept
-them: type parameters that are constants (`Vec<N const int>`),
-`goto`, complex numbers, and patterns that take a struct apart.
+them: `goto`, complex numbers, and patterns that take a struct apart.

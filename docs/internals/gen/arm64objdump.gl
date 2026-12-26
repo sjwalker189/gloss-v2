@@ -1,0 +1,116 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Reading arm64 instruction words back with LLVM's disassembler, which
+// shares nothing with the assembler. It is on every Mac that has a C
+// compiler, as objdump. Where it is not, or is a version whose spelling
+// is not known here, the checks that use it are left out, and say so.
+
+import std.fmt;
+import std.fs;
+import std.process;
+import std.regex;
+import std.text;
+
+// The versions of LLVM whose output has been compared with the pages.
+const arm64objdumpKnown = [21, 22];
+
+// arm64objdumpFind returns the disassembler and its version, the newest
+// first, or why there is none.
+fn arm64objdumpFind() Result<(string, int), string> {
+	var why = "no LLVM objdump here";
+	for name in ["/opt/homebrew/opt/llvm@22/bin/llvm-objdump", "/usr/local/opt/llvm@22/bin/llvm-objdump", "llvm-objdump", "objdump"] {
+		val path = if name.startsWith("/") { if fs.exists(name) { name } else { "" } } else { process.which(name).unwrap("") };
+		if path == "" {
+			continue;
+		}
+		val said = process.command(path, "--version").allowFailure().run().map(o => o.stdout).unwrap("");
+		if val Some(m) = regex.must(`LLVM version (\d+)`).find(said) {
+			val n = int.parse(m.groupAt(1).unwrap("")).unwrap(0);
+			if arm64objdumpKnown.contains(n) {
+				return Ok((path, n));
+			}
+			why = `the objdump here is of LLVM ${n}, whose spelling is not known`;
+		}
+	}
+	return Err(why);
+}
+
+// arm64objdumpRead disassembles lists of words, and gives a text for
+// each, the instructions of one list separated by "; ". A place in the
+// code is written as its distance in bytes, .+12.
+fn arm64objdumpRead(s: *Site, tool: string, name: string, lists: List<List<int>>) Result<List<string>, string> {
+	var code: Bytes = [];
+	val put = (v: int, size: int, to: *Bytes) => {
+		for i in size {
+			to.push(byte(v >> (8 * i) & 0xff));
+		}
+	};
+	for l in lists {
+		for w in l {
+			put(w, 4, &code);
+		}
+	}
+	// The smallest object file for ELF: a header, the code, the names of
+	// the sections, and three section headers.
+	val names = "\x00.text\x00.shstrtab\x00";
+	val at = 64 + len(code);
+	val table = at + len(names) + (8 - (at + len(names)) % 8) % 8;
+	var out: Bytes = Bytes("\x7fELF\x02\x01\x01");
+	for len(out) < 16 {
+		out.push(0);
+	}
+	for f in [(1, 2), (183, 2), (1, 4), (0, 8), (0, 8), (table, 8), (0, 4), (64, 2), (0, 2), (0, 2), (64, 2), (3, 2), (2, 2)] {
+		put(f.0, f.1, &out);
+	}
+	out.push(...code, ...Bytes(names));
+	for len(out) < table {
+		out.push(0);
+	}
+	for h in [(0, 0, 0, 0, 0, 0), (1, 1, 6, 64, len(code), 4), (7, 3, 0, at, len(names), 1)] {
+		put(h.0, 4, &out);
+		put(h.1, 4, &out);
+		put(h.2, 8, &out);
+		put(0, 8, &out);
+		put(h.3, 8, &out);
+		put(h.4, 8, &out);
+		put(0, 8, &out);
+		put(h.5, 8, &out);
+		put(0, 8, &out);
+	}
+	val file = fs.join(s.lab.dir, name + ".elf");
+	fs.write(file, out).mapErr(e => e.error())?;
+	val got = process.command(tool, "-d", "-z", "--mattr=+all", "--no-show-raw-insn", file).run().mapErr(e => failure(e))?;
+	var lines: List<string> = [];
+	for l in got.stdout.lines() {
+		if val Some(m) = regex.must(`^\s*([0-9a-f]+): ?\s*(.*)$`).find(l) {
+			val pc = arm64formulaNumber("0x" + m.groupAt(1).unwrap(""))?;
+			var t = text.join(m.groupAt(2).unwrap("").words(), " ");
+			// (After the address of a place it names the place.)
+			for after in [" <.text", " //"] {
+				t = t.cut(after).unwrap((t, "")).0;
+			}
+			if val Some(b) = regex.must(`^((?:b|bl|b\.\w+|cbn?z|tbn?z|adrp?|ldr) .*?)#?0x([0-9a-f]+)$`).find(t) {
+				val to = b.groupAt(1).unwrap("");
+				if !to.contains("[") {
+					val far = arm64formulaNumber("0x" + b.groupAt(2).unwrap(""))? - (if to.startsWith("adrp") { pc >> 12 << 12 } else { pc });
+					t = to + (if far < 0 { `.${far}` } else { `.+${far}` });
+				}
+			}
+			lines.push(t);
+		}
+	}
+	if len(lines) * 4 != len(code) {
+		return Err(`${tool} gives ${len(lines)} lines for ${len(code) / 4} words`);
+	}
+	var texts: List<string> = [];
+	var i = 0;
+	for l in lists {
+		texts.push(text.join(lines[i:i + len(l)], "; "));
+		i += len(l);
+	}
+	return Ok(texts);
+}

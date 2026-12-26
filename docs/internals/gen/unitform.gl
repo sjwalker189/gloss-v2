@@ -1,0 +1,651 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Reference page R.7: units and export data. The numbers, the names and
+// the sync markers are the source's. The fields of each code and rule are
+// written by hand, in data/unit-codes.txt and data/unit-parts.txt, and
+// gen/unitread.gl, which knows no field, reads with them the unit and the
+// export data of every package of the tree.
+
+import std.cmd.glossc.check;
+import std.cmd.glossc.importer;
+import std.cmd.glossc.unified;
+import std.crypto.sha256;
+import std.fmt;
+import std.fs;
+import std.io;
+import std.regex;
+import std.text;
+
+fn init() {
+	areas.push(Area(
+		name: "unitform",
+		tables: {
+			"unit-codes": s => unitformCodes(s.root),
+			"unit-parts": s => unitformParts(s.root),
+			"unit-never": s => unitformNever(),
+			"unit-markers": s => unitformMarkers(s.root),
+			"unit-basics": s => unitformBasics(s.root),
+			"unit-attributes": s => unitformAttributes(s.root),
+		},
+		checks: {
+			"unitform-conditions": (s, t) => unitformListed("the conditions", t, unitreadConditions.concat(["markers"])),
+			"unitform-lists": (s, t) => unitformListed("the lists that are not counted in the file", t, unitreadLists.concat([])),
+			"unitform-sections": (s, t) => unitformListed("the sections", t, unitformSections(s.root)?),
+		},
+		whole: [
+			Whole(name: "the fields of a unit in the back end's reader", run: s => unitformReader(s.root)),
+			Whole(name: "the units and the export data of the tree, read with the tables", slow: true, run: unitformTree),
+		],
+		dumps: {"unitform": unitformDump},
+	));
+}
+
+const unitformBack = "compiler/lib/backend/noder/codes.gl";
+const unitformFront = "compiler/lib/unified/codes.gl";
+const unitformPublic = "compiler/lib/internal/pkgbits/codes.gl";
+const unitformReading = "compiler/lib/backend/noder/reader.gl";
+
+// unitformGroups are the lists of codes: the type of the source, the
+// group's name, the sync marker, and the file.
+const unitformGroups = [
+	("CodeType", "Types", "Type", unitformPublic),
+	("CodeObj", "Objects", "CodeObj", unitformPublic),
+	("CodeVal", "Constants", "Val", unitformPublic),
+	("CodeDecl", "Declarations", "Decl", unitformBack),
+	("CodeStmt", "Statements", "Stmt1", unitformBack),
+	("CodeAssign", "Assignees", "Assign", unitformBack),
+	("CodeExpr", "Expressions", "Expr", unitformBack),
+];
+
+// unitformNumbers reads the constants of a type, in order.
+fn unitformNumbers(root: string, file: string, typ: string) Result<List<string>, string> {
+	var out: List<string> = [];
+	for m in regex.must(`(?m)^\t(\w+): ` + typ + ` = (\d+);`).findAll(sourceOf(root, file)?) {
+		if m.groupAt(2).unwrap("") != fmt.sprint(len(out)) {
+			return Err(`${file}: ${m.groupAt(1).unwrap("")} is ${m.groupAt(2).unwrap("")}, and ${len(out)} was expected`);
+		}
+		out.push(m.groupAt(1).unwrap(""));
+	}
+	return if len(out) > 1 { Ok(out) } else { Err(`${file} has no constants of the type ${typ}`) };
+}
+
+fn unitformCodes(root: string) Result<Rows, string> {
+	var rows: List<Row> = [];
+	for g in unitformGroups {
+		val names = unitformNumbers(root, g.3, g.0)?;
+		if g.3 == unitformBack && !matches(names, unitformNumbers(root, unitformFront, g.0)?) {
+			return Err(`${unitformBack} and ${unitformFront} differ in ${g.0}`);
+		}
+		if !(sourceOf(root, g.3)?).contains(if g.3 == unitformBack { `return pkgbits.sync${g.2};` } else { `return Sync${g.2};` }) {
+			return Err(`${g.3} does not give ${g.0} the marker ${g.2}`);
+		}
+		for i, n in names {
+			rows.push(Row(key: n, group: g.1, cells: [fmt.sprint(i), n]));
+		}
+	}
+	return Ok(Rows(what: "codes", columns: [column("Code", Number), column("Name", Code), column("Fields", Written), column("What it is", Written)], rows: rows));
+}
+
+fn unitformSections(root: string) Result<List<string>, string> {
+	return Ok(regex.must(`(?m)^\tSection(\w+): SectionKind = \d+;`).findAll(sourceOf(root, "compiler/lib/internal/pkgbits/reloc.gl")?).map(m => m.groupAt(1).unwrap("")).collect());
+}
+
+// unitformSync gives the sync markers by their numbers; 0 is none.
+fn unitformSync(root: string) Result<List<string>, string> {
+	var out = [""];
+	for m in regex.must(`(?m)^\tSync(\w+): SyncMarker = (\d+);`).findAll(sourceOf(root, "compiler/lib/internal/pkgbits/sync.gl")?) {
+		if m.groupAt(2).unwrap("") != fmt.sprint(len(out)) {
+			return Err(`the sync marker ${m.groupAt(1).unwrap("")} is not ${len(out)}`);
+		}
+		out.push(m.groupAt(1).unwrap(""));
+	}
+	return Ok(out);
+}
+
+// unitformRules are the rules that have a name and no code: the name, the
+// group, and the function of the back end that reads it. Its first sync
+// marker is the rule's.
+const unitformRules = [
+	("PublicRoot", "Elements", "readPackage"),
+	("UnitRoot", "Elements", "pkgInit"),
+	("ExportRoot", "Elements", "readPackage"),
+	("PosBase", "Elements", "posBaseIdx"),
+	("Pkg", "Elements", "doPkg"),
+	("Name", "Elements", "objIdxMayFail"),
+	("Type", "Elements", "doTyp"),
+	("Obj", "Elements", "objIdxMayFail"),
+	("ObjExt", "Elements", "objIdxMayFail"),
+	("ObjDict", "Elements", "objDictIdx"),
+	("Body", "Elements", "funcBody"),
+	("string", "Names, places and types", "string"),
+	("pos", "Names, places and types", "pos0"),
+	("pkg", "Names, places and types", "pkg"),
+	("typ", "Names, places and types", "typInfo"),
+	("obj", "Names, places and types", "objInfo"),
+	("qualifiedIdent", "Names, places and types", "qualifiedIdent"),
+	("localIdent", "Names, places and types", "localIdent"),
+	("selector", "Names, places and types", "selector"),
+	("typeParamNames", "Names, places and types", "typeParamNames"),
+	("recvTypeParamNames", "Names, places and types", "recvTypeParamNames"),
+	("signature", "Names, places and types", "signature"),
+	("params", "Names, places and types", "params"),
+	("param", "Names, places and types", "param"),
+	("method", "Names, places and types", "method"),
+	("value", "Names, places and types", "value"),
+	("funcExt", "What only the back end reads", "funcExt"),
+	("typeExt", "What only the back end reads", "typeExt"),
+	("varExt", "What only the back end reads", "varExt"),
+	("linkname", "What only the back end reads", "linkname"),
+	("pragmas", "What only the back end reads", "pragmaFlag"),
+	("declNames", "What only the back end reads", "pkgObjs"),
+	("stmts", "Parts of statements", "stmts"),
+	("blockStmt", "Parts of statements", "blockStmt"),
+	("openScope", "Parts of statements", "openScope"),
+	("closeScope", "Parts of statements", "closeScope"),
+	("closeAnotherScope", "Parts of statements", "closeAnotherScope"),
+	("ifStmt", "Parts of statements", "ifStmt"),
+	("forStmt", "Parts of statements", "forStmt"),
+	("switchStmt", "Parts of statements", "switchStmt"),
+	("typeCases", "Parts of statements", "switchStmt"),
+	("valueCases", "Parts of statements", "switchStmt"),
+	("selectStmt", "Parts of statements", "selectStmt"),
+	("label", "Parts of statements", "label"),
+	("optLabel", "Parts of statements", "optLabel"),
+	("assignList", "Parts of statements", "assignList"),
+	("assign", "Parts of statements", "assign"),
+	("addLocal", "Parts of statements", "addLocal"),
+	("useLocal", "Parts of expressions", "useLocal"),
+	("expr", "Parts of expressions", "expr"),
+	("optExpr", "Parts of expressions", "optExpr"),
+	("exprs", "Parts of expressions", "exprs"),
+	("exprList", "Parts of expressions", "exprList"),
+	("multiExpr", "Parts of expressions", "multiExpr"),
+	("compLit", "Parts of expressions", "compLit"),
+	("compLitSpread", "Parts of expressions", "spreadLit"),
+	("funcLit", "Parts of expressions", "funcLit"),
+	("funcInst", "Parts of expressions", "funcInst"),
+	("methodExpr", "Parts of expressions", "methodExpr"),
+	("op", "Parts of expressions", "op"),
+	("exprType", "Parts of expressions", "exprType"),
+	("rtype", "Parts of expressions", "rtype0"),
+	("itab", "Parts of expressions", "itab"),
+	("convRTTI", "Parts of expressions", "convRTTI"),
+];
+
+// unitformBegun are the markers of the elements, which the call that
+// opens an element names: the section and the marker.
+fn unitformBegun(root: string) Result<Map<string, string>, string> {
+	var out: Map<string, string> = {};
+	for f in [unitformReading, "compiler/lib/backend/noder/unified.gl"] {
+		for m in regex.must(`(?:newReader|asReader)\(pkgbits\.section(\w+), (?:pkgbits\.(\w+)RootIdx, |idx, )?pkgbits\.sync(\w+)\)`).findAll(sourceOf(root, f)?) {
+			val section, marker = m.groupAt(1).unwrap(""), m.groupAt(3).unwrap("");
+			val key = if section == "Meta" { m.groupAt(2).unwrap("").capitalize() } else { section };
+			if out.get(key).filter(o => o != marker).isSome() {
+				return Err(`the elements of ${key} are opened with two markers`);
+			}
+			out[key] = marker;
+		}
+	}
+	out["PublicRoot"] = out.get("Public").okOr("no marker of the public root")?;
+	out["UnitRoot"] = out.get("Private").okOr("no marker of the private root")?;
+	out["ExportRoot"] = out["UnitRoot"];
+	return Ok(out);
+}
+
+const unitformMark = regex.must(`self\.(?:s|S)ync\((?:pkgbits\.s|S)ync(\w+)\)`);
+
+// unitformFunction is a function that reads a rule: a method of the
+// reader, or of the decoder below it.
+fn unitformFunction(root: string, name: string) Result<string, string> {
+	for t in ["Reader", "PkgReader"] {
+		if val Ok(q) = quoted(root, unitformReading, t + "." + name) {
+			return Ok(q);
+		}
+	}
+	if val Ok(q) = quoted(root, "compiler/lib/backend/noder/unified.gl", name) {
+		return Ok(q);
+	}
+	return quoted(root, "compiler/lib/internal/pkgbits/decoder.gl", "Decoder." + name.capitalize());
+}
+
+fn unitformParts(root: string) Result<Rows, string> {
+	val begun = unitformBegun(root)?;
+	var rows: List<Row> = [];
+	for r in unitformRules {
+		val f = unitformFunction(root, r.2)?;
+		// (The two halves of a switch have none of their own.)
+		val marker = if r.1 == "Elements" {
+			begun.get(r.0).okOr(`no marker of the elements of ${r.0}`)?
+		} else if r.0 == "typeCases" || r.0 == "valueCases" {
+			""
+		} else {
+			unitformMark.find(f).andThen(m => m.groupAt(1)).unwrap("")
+		};
+		rows.push(Row(key: r.0, group: r.1, cells: [r.0, marker, r.2]));
+	}
+	return Ok(Rows(what: "rules", columns: [column("Rule", Code), column("Fields", Written), column("What it is", Written), column("Sync marker", Code), column("Read by", Code)], rows: rows));
+}
+
+// unitformMarkers is the sync markers, with what each stands before.
+fn unitformMarkers(root: string) Result<Rows, string> {
+	val parts = unitformRead(root, "unit-parts", unitformParts(root)?)?;
+	val fields = parts.map(r => (r.key, codeOf(r.cells[1]).first().unwrap(""))).collect();
+	val primitives = {"Bool": "`bool`", "Int64": "`int`", "Uint64": "`uint`", "Relocs": "the references of an element", "Reloc": "one of them", "UseReloc": "`ref.`*Section*"};
+	var rows: List<Row> = [];
+	for i, m in unitformSync(root)? {
+		if i == 0 {
+			continue;
+		}
+		var before: List<string> = [];
+		if val Some(p) = primitives.get(m) {
+			before.push(p);
+		}
+		for r in parts {
+			if r.cells[3] == m {
+				before.push("`" + r.key + "`");
+			}
+		}
+		for g in unitformGroups {
+			if g.2 == m {
+				before.push("a code of " + g.1);
+			}
+		}
+		for f in fields {
+			if f.1.contains("@" + m) {
+				before.push("inside `" + f.0 + "`");
+			}
+		}
+		rows.push(Row(key: m, cells: [fmt.sprint(i), "Sync" + m, if len(before) == 0 { "nothing: it is not used" } else { text.join(before, ", ") }]));
+	}
+	return Ok(Rows(what: "sync markers", columns: [column("No.", Number), column("Marker", Code), column("Stands before", Marked)], rows: rows));
+}
+
+// unitformBasics is the numbers of the predeclared types: the back end's
+// list, with the front end's name for each.
+fn unitformBasics(root: string) Result<Rows, string> {
+	val list = (sourceOf(root, "compiler/lib/backend/noder/types.gl")?).cut("var basics = ").andThen(c => c.1.cut("\n]);")).map(c => c.0).okOr("no list of the basic types")?;
+	val back = regex.must(`(?m)^\t&(.*),$`).findAll(list).map(m => m.groupAt(1).unwrap("")).collect();
+	var front: Map<int, string> = {};
+	for m in regex.must(`(?m)^\t\t(\w+) => (\d+),`).findAll(quoted(root, "compiler/lib/unified/export.gl", "basicKind")?) {
+		front[int.parse(m.groupAt(2).unwrap("")).unwrap(-1)] = m.groupAt(1).unwrap("");
+	}
+	if fmt.sprint(len(back)) != regex.must(`Array<\*\*types.Type, (\d+)>`).find(list).andThen(m => m.groupAt(1)).unwrap("") || front.keys().any(k => k < 0 || k >= len(back)) {
+		return Err("the list of the basic types was not read whole");
+	}
+	var rows: List<Row> = [];
+	for i, b in back {
+		val name = regex.must(`types\.t(\w+)\]`).find(b).andThen(m => m.groupAt(1)).unwrap(b.trimPrefix("types."));
+		rows.push(Row(key: if name.startsWith("(") { "none" } else { name }, cells: [fmt.sprint(i), front.get(i).unwrap("not written"), if name.startsWith("(") { "none: the package has mistakes" } else { name }]));
+	}
+	return Ok(Rows(what: "basic types", columns: [column("No.", Number), column("In the front end"), column("In the back end")], rows: rows));
+}
+
+// unitformAttributes is the bits of a function's attributes: what the
+// front end writes for each, with the back end's names of the bits.
+fn unitformAttributes(root: string) Result<Rows, string> {
+	val bits = regex.must(`(?m)^\t(\w+): PragmaFlag = (\d+);`).findAll(sourceOf(root, "compiler/lib/backend/ir/node.gl")?).map(m => (m.groupAt(1).unwrap(""), int.parse(m.groupAt(2).unwrap("")).unwrap(0))).collect();
+	var rows: List<Row> = [];
+	for m in regex.must(`(?m)^\t\t"go:(\w+)" => (.*),$`).findAll(quoted(root, "compiler/lib/unified/directives.gl", "pragmaFlagOf")?) {
+		var sum = 0;
+		var names: List<string> = [];
+		for w in m.groupAt(2).unwrap("").split(" | ") {
+			val n = int.parse(w).mapErr(e => `the bits of ${m.groupAt(1).unwrap("")}`)?;
+			names.push((bits.find(b => b.1 == n).okOr(`the back end has no attribute with the bit ${n}`)?).0);
+			sum |= n;
+		}
+		rows.push(Row(key: m.groupAt(1).unwrap(""), cells: ["@" + m.groupAt(1).unwrap(""), fmt.sprint(sum), text.join(names, ", ")]));
+	}
+	return Ok(Rows(what: "attributes", columns: [column("Attribute", Code), column("Bits", Number), column("In the back end")], rows: rows));
+}
+
+// unitformNever is what no unit and no export data has. The rows are
+// those of the file: unitformTree holds them to what was read.
+fn unitformNever() Result<Rows, string> {
+	val _, lines = readWritten("data/unit-never.txt")?;
+	// A map has no order, and "the same" stands for the row above.
+	val src = fs.readText("data/unit-never.txt").mapErr(e => e.error())?;
+	val order = src.lines().map(l => cells(l)[0]).filter(k => lines.get(k).isSome()).collect();
+	return Ok(Rows(what: "forms that do not occur", columns: [column("Form", Code), column("Why", Written)], rows: order.map(k => Row(key: k, cells: [k])).collect()));
+}
+
+fn unitformListed(what: string, t: Checked, source: List<string>) Result<List<string>, string> {
+	return Ok(differ(what, t.table.rows.map(r => codeOf(r[0]).first().unwrap(r[0])).collect(), source));
+}
+
+// unitformRead is a table with its written columns.
+fn unitformRead(root: string, name: string, rows: Rows) Result<List<Row>, string> {
+	return fullTable(name, rows).map(f => f.rows.rows).mapErr(es => text.join(es, "\n"));
+}
+
+// unitformGrammar is what the page has, for the reader.
+fn unitformGrammar(root: string) Result<*UnitreadGrammar, string> {
+	val fields = (cell: string) => codeOf(cell).first().unwrap("");
+	val rules = (unitformRead(root, "unit-parts", unitformParts(root)?)?).map(r => (r.key, r.cells[3], fields(r.cells[1]))).collect();
+	val codes = (unitformRead(root, "unit-codes", unitformCodes(root)?)?).map(r => (r.group, unitformGroups.find(g => g.1 == r.group).map(g => g.2).unwrap(""), r.key, fields(r.cells[2]))).collect();
+	val g = unitreadGrammar(unitformSections(root)?, unitformSync(root)?, rules, codes)?;
+	g.ops = regex.must(`(?m)^\t(O[A-Z0-9_]+): Op = \d+;`).findAll(sourceOf(root, "compiler/lib/backend/ir/node.gl")?).map(m => m.groupAt(1).unwrap("")).collect();
+	g.basics = (unitformBasics(root)?).rows.map(r => r.cells[1].toLower()).collect();
+	if g.ops.get(unitreadDefer) != Some("ODEFER") || g.ops.get(unitreadDeref) != Some("ODEREF") {
+		return Err("ODEFER or ODEREF has another number than gen/unitread.gl says");
+	}
+	return Ok(g);
+}
+
+// The rows that are held to the text of the reader too: the calls of its
+// function, or of its arm for a code, have to be the fields of the row,
+// in their order. So a mistake shows in a code that no package has. Not
+// among them: functions that read more than their row, or that call each
+// other in another way than the rows do.
+const unitformApart = [
+	"PublicRoot", "UnitRoot", "ExportRoot", "Pkg", "Name", "Type", "Obj", "ObjExt", "Body", "string", "value", // read by code that does more
+	"funcExt", // with fields for a machine that Gloss does not have
+	"forStmt", "switchStmt", "typeCases", "valueCases", "selectStmt", // scopes are closed in another place of the text
+	"assign", "expr", // all of their codes stand in the function
+	"compLit", // three functions read the elements
+	"addLocal", // varDictIndex has the rest
+];
+
+// unitformNames are the reader's names for the rules, where they differ.
+const unitformNames = {
+	"len": "uint", "uint64": "uint", "int64": "int", "origPos": "pos", "pos0": "pos", "typInfo": "typ", "typWrapped": "typ", "objInfo": "obj", "stmt": "stmts", "posBase": "ref.PosBase", "addBody": "ref.Body", "rtype0": "rtype", "pragmaFlag": "pragmas",
+	"spreadLit": "compLitSpread",
+};
+
+fn unitformReader(root: string) Result<List<string>, string> {
+	val parts = unitformRead(root, "unit-parts", unitformParts(root)?)?;
+	val codes = unitformRead(root, "unit-codes", unitformCodes(root)?)?;
+	val known = parts.map(r => r.key).collect().concat(unitreadPrimitives);
+	val src = sourceOf(root, unitformReading)?;
+	var wrong: List<string> = [];
+	val compare = (name: string, cell: string, body: string) => {
+		val want = unitformInOrder(codeOf(cell).first().unwrap(""));
+		var have = unitformCalls(body, known);
+		if name == "typeExt" {
+			// The methods' parts are read elsewhere.
+			have.push("funcExt");
+		}
+		// What a loop or one of several arms reads stands once in one of
+		// the two texts.
+		if name == "exprSlice" || name == "exprCall" || name == "exprOffsetof" {
+			have = unitformOnce(have);
+			if matches(unitformOnce(want), have) {
+				return;
+			}
+		}
+		if !matches(want, have) {
+			wrong.push(`the fields of ${name} are ${text.join(want, " ")}, and the back end reads ${text.join(have, " ")}`);
+		}
+	};
+	var held = 0;
+	for r in codes {
+		if ["Statements", "Assignees", "Expressions", "Types"].contains(r.group) && r.key != "stmtEnd" {
+			// (Three types have a function of their own.)
+			val own = {"TypeStruct": "structType", "TypeInterface": "interfaceType", "TypeUnion": "unionType"};
+			val body = match own.get(r.key) {
+				Some(f) => unitformFunction(root, f)?,
+				None => unitformArm(src, (if r.group == "Types" { "pkgbits." } else { "" }) + r.key[:1].toLower() + r.key[1:]).okOr(`${unitformReading} has no arm for ${r.key}`)?,
+			};
+			compare(r.key, r.cells[2], body);
+			held++;
+		}
+	}
+	for r in parts {
+		if !unitformApart.contains(r.key) {
+			compare(r.key, r.cells[1], unitformFunction(root, r.cells[4])?);
+			held++;
+		}
+	}
+	// Every condition and list that the page explains is in a row.
+	val fields = text.join(parts.map(r => r.cells[1]).collect().concat(codes.map(r => r.cells[2]).collect()), "\n");
+	for c in unitreadConditions {
+		if !fields.contains(`(if ${c}: `) {
+			wrong.push(`no field asks for the condition ${text.quote(c)}`);
+		}
+	}
+	for l in unitreadLists {
+		if !fields.contains(`(each ${l}: `) {
+			wrong.push(`no field asks for the list ${text.quote(l)}`);
+		}
+	}
+	if held < 90 {
+		wrong.push(`only ${held} rows were compared with ${unitformReading}`);
+	}
+	return Ok(wrong);
+}
+
+// unitformArm is the arm of a match for a name.
+fn unitformArm(src: string, name: string) ?string {
+	val ls = src.split("\n").collect();
+	val i = ls.findIndex(l => l.trimStart().startsWith(name + " => "))?;
+	if !ls[i].endsWith("{") {
+		return Some(ls[i]);
+	}
+	val margin = ls[i][:len(ls[i]) - len(ls[i].trimStart())];
+	val n = ls[i:].findIndex(l => l == margin + "}" || l == margin + "},")?;
+	return Some(text.join(ls[i:i + n], "\n"));
+}
+
+// unitformInOrder is the fields of a row as the kinds of what is read, in
+// the order of the text.
+fn unitformInOrder(fields: string) List<string> {
+	var out: List<string> = [];
+	for m in regex.must(`\((?:if|each|with) [^:]*:|[\[\]{}()/]|[^\s\[\]{}()/]+`).findAll(fields) {
+		var w = m.groupAt(0).unwrap("");
+		if w.startsWith("(") || w.startsWith("@") || w == "-" {
+			continue;
+		}
+		w = w.cut(":").map(c => c.1).unwrap(w);
+		match w {
+			"" | "]" | "}" | ")" | "/" => {},
+			"[" => out.push("bool"),
+			"{" => out.push("uint"),
+			_ => out.push(if w.startsWith("code.") { "code" } else { w }),
+		}
+	}
+	return out;
+}
+
+const unitformCall = regex.must(`\b(?:self|r)\.(\w+)\((?:pkgbits\.section(\w+))?`);
+
+// unitformCalls is the calls of a function that read something.
+fn unitformCalls(body: string, known: List<string>) List<string> {
+	var out: List<string> = [];
+	val from = body.indexOf("\n").unwrap(0);
+	val code = regex.must(`(?m)//.*$`).replace(if body.contains("fn ") { body[from:] } else { body }, "");
+	// (Less two bools that a file had before version 2.)
+	for m in unitformCall.findAll(regex.must(`(?s)if \w+\.version\(\)\.has\(pkgbits\.derived(?:FuncInstance|InfoNeeded)\) \{.*?\}`).replace(code, "")) {
+		val name = m.groupAt(1).unwrap("");
+		val rule = unitformNames.get(name).unwrap(name);
+		if name == "reloc" {
+			out.push("ref." + m.groupAt(2).unwrap(""));
+		} else if name == "strings" {
+			out.push("uint", "string");
+		} else if name == "code" {
+			out.push("code");
+		} else if known.contains(rule) || rule.startsWith("ref.") {
+			out.push(rule);
+		}
+	}
+	return out;
+}
+
+fn unitformOnce(list: List<string>) List<string> {
+	var out: List<string> = [];
+	for w in list {
+		if out.last() != Some(w) {
+			out.push(w);
+		}
+	}
+	return out;
+}
+
+// The files.
+
+// unitformUnit writes the unit of a package. (The front end keeps state
+// in variables of its packages: one runs at a time.)
+fn unitformUnit(path: string, files: List<string>, dir: string, look: fn(string) Result<io.Reader, error>) Result<Bytes, string> {
+	return frontEnd.with(_ => {
+		val parsed = files.map(f => check.parseFile(f, fs.readText(f).unwrap(""))).collect();
+		val pkg, info, diags = check.checkPackage(path, parsed, importer.newImporterWith(look));
+		if val Some(d) = diags.find(d => !d.warning) {
+			return Err(`${path}: ${d.msg}`);
+		}
+		var b = io.Buffer();
+		unified.TrimPath = None;
+		unified.writeUnitTo(pkg, info, dir, &b);
+		return Ok(b.bytes());
+	});
+}
+
+// unitformExport is the export data in an archive.
+fn unitformExport(file: string) Result<Bytes, string> {
+	val raw = readRaw(file)?;
+	val m = membersOf(raw).find(m => m.name == "__.PKGDEF").okOr(`${file} has no __.PKGDEF`)?;
+	val body = raw.b[m.at + 60:m.at + 60 + m.size];
+	val i = string(body[:min(len(body), 2000)]).indexOf("$$B\nu").okOr(`${file} has no export data`)?;
+	if string(body[len(body) - 4:]) != "\n$$\n" {
+		return Err(`${file}: the export data has no end`);
+	}
+	return Ok(body[i + 5:len(body) - 4].concat());
+}
+
+// unitformHash holds the last 8 bytes to the rest.
+fn unitformHash(path: string, b: Bytes) List<string> {
+	val sum = sha256.sum(b[:len(b) - 8]);
+	return if string(sum[:8]) == string(b[len(b) - 8:]) { [] } else { [`${path}: the last 8 bytes are not the first of the SHA-256 of the rest`] };
+}
+
+fn unitformTree(s: *Site) Result<List<string>, string> {
+	val g = unitformGrammar(s.root)?;
+	val format = "{{if .Export}}{{.ImportPath}}!{{.Export}}!{{.Dir}}!{{.GoFiles}}!{{.ImportMap}}{{end}}";
+	val out = s.lab.command(s.root, s.lab.host, "gloss", "list", "-deps", "-export", "-f", format, "gloss/...", "cmd/...").run().mapErr(e => "the packages of the tree: " + failure(e))?;
+	val list = (s: string) => s.trimPrefix("[").trimSuffix("]").words().collect();
+	val packages = out.stdout.lines().filter(l => l != "").map(l => l.split("!").collect()).collect();
+	var archives: Map<string, string> = {};
+	for p in packages {
+		archives[p[0]] = p[1];
+	}
+	if len(packages) < 200 || archives.get("runtime").isNone() || archives.get("cmd/glossc").isNone() {
+		return Err(`gloss list gives ${len(packages)} packages`);
+	}
+	var wrong: List<string> = [];
+	var files: Map<string, *UnitreadFile> = {};
+	var find: fn(string) ?*UnitreadFile = _ => None;
+	find = (path: string) => {
+		if val Some(f) = files.get(path) {
+			return Some(f);
+		}
+		val b = unitformExport(archives.get(path)?).value()?;
+		val f = unitreadOpen(g, path, false, b, p => find(p)).value()?;
+		files[path] = f;
+		return Some(f);
+	};
+	var bytes = 0;
+	val read = (f: *UnitreadFile) => {
+		f.read();
+		bytes += len(f.b);
+		if f.wrong != "" {
+			wrong.push((if f.unit { "the unit of " } else { "the export data of " }) + f.wrong);
+		}
+		wrong.push(...unitformHash(f.path, f.b));
+	};
+	// The programs that the pages show, and then the packages.
+	val sources = [["main", "", "docs/internals", "[running/main.gl]", ""], ["main", "", "docs/internals", "[running/unitform.gl]", ""]].concat(packages);
+	for p in sources {
+		if p[1] != "" {
+			match find(p[0]) {
+				Some(f) => read(f),
+				None => wrong.push(`${p[0]}: its export data is not to be read`),
+			}
+		}
+		val dir = if p[1] == "" { fs.join(s.root, p[2]) } else { p[2] };
+		val maps = list(p[4]);
+		val look = (path: string) => {
+			val real = if archives.get(path).isSome() { path } else { maps.find(m => m.startsWith(path + "=")).map(m => m[len(path) + 1:]).unwrap("gloss/std/" + path) };
+			val file = archives.get(real).okOr(fmt.errorf("no export data for %s", path))?;
+			return fs.open(file).map(f => {
+				val r: io.Reader = f;
+				return r;
+			}).mapErr(e => {
+				val err: error = e;
+				return err;
+			});
+		};
+		match unitformUnit(p[0], list(p[3]).map(f => fs.join(dir, f)).collect(), dir, look).andThen(b => unitreadOpen(g, p[0], true, b, q => find(q))) {
+			Ok(u) => read(u),
+			Err(e) => wrong.push(e),
+		}
+	}
+	if len(wrong) > 0 {
+		return Ok(wrong[:min(len(wrong), 20)].concat());
+	}
+	// What was never read is what the page says it is.
+	var never: List<string> = [];
+	for i, f in g.forms {
+		if g.used[i] == 0 && !unitreadPrimitives.contains(f.name) {
+			never.push(f.name);
+		}
+	}
+	for i, side in g.sides {
+		if g.taken[i] == 0 && !never.any(n => side.startsWith(n + ": ")) {
+			never.push(side);
+		}
+	}
+	s.notes.push(fmt.sprintf("the reader made from R.7 reads %d units and %d files of export data to the last byte (%d bytes)", len(sources), len(packages), bytes));
+	return Ok(differ("what never occurs in a unit", (unitformNever()?).rows.map(r => r.key).collect(), never));
+}
+
+// unitformDump: an element of the running program's unit with the fields
+// that the page gives it: {{dump unitform Body area}}, or Obj, ObjExt,
+// ObjDict and Name.
+fn unitformDump(lab: *Lab, a: Asked) Result<string, string> {
+	val g = unitformGrammar(lab.root)?;
+	val cfg = fs.readText(fs.join(lab.place(a.program)?, lab.imports(a.program, a.machine)?)).mapErr(e => e.error())?;
+	val dir = lab.place(a.program)?;
+	val look = (path: string) => {
+		val line = cfg.lines().find(l => l.startsWith("packagefile " + path + "=")).okOr(fmt.errorf("no export data for %s", path))?;
+		return fs.open(line.cut("=").unwrap(("", "")).1).map(f => {
+			val r: io.Reader = f;
+			return r;
+		}).mapErr(e => {
+			val err: error = e;
+			return err;
+		});
+	};
+	val b = unitformUnit("main", [fs.join(dir, fs.base(a.program))], dir, look)?;
+	val open = () => unitreadOpen(g, "main", true, b, p => {
+		val line = cfg.lines().find(l => l.startsWith("packagefile " + p + "="))?;
+		return unitreadOpen(g, p, false, unitformExport(line.cut("=").unwrap(("", "")).1).value()?, _ => None).value();
+	});
+	val u = open()?;
+	u.read();
+	if u.wrong != "" {
+		return Err(u.wrong);
+	}
+	val object = u.names().get(a.word(1)).okOr(`${a.program} has no ${a.word(1)}`)?;
+	val index = if a.word(0) == "Body" { u.value(u.part("ObjExt", object), "body").n } else { object };
+	// (Once more, with a trace of the one element.)
+	val t = open()?;
+	t.trace = Some(&List<UnitreadLine>([]));
+	t.traced = (a.word(0), index);
+	t.read();
+	val lines = *t.trace.okOr("no trace")?;
+	val fields = lines.filter(l => !l.label.startsWith("reference ")).collect();
+	if len(fields) == 0 {
+		return Err(`a dump of the unit's fields is Body, Obj, ObjExt, ObjDict or Name and a declaration`);
+	}
+	val from = fields[0].at;
+	val section = g.sections.indexOf(a.word(0)).unwrap(0);
+	val at, _ = readUnit(Blob(b)).bounds(section, index);
+	val rows = fields.map(l => [
+		fmt.sprintf("%04x", l.at - from),
+		if l.whole { hexOf(b[at + l.at:at + l.end]) } else { "" },
+		"  ".repeat(l.depth) + (if l.label == "" || l.label == l.rule || l.rule == "" { l.label + (if l.label == "" { l.rule } else { "" }) } else { l.label + ":" + l.rule }),
+		l.value,
+	]).collect();
+	return Ok(aligned(rows));
+}

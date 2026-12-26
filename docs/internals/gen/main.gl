@@ -1,0 +1,537 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Gen builds the site that explains how Gloss is made, from the pages in
+// pages/, the compiler's source and the running program.
+//
+// Usage, from docs/internals:
+//
+//	gloss run ./gen                     # write site/
+//	gloss run ./gen -check              # fail if it is stale or a page is wrong
+//	gloss run ./gen -check-pages        # the same without comparing them: for a branch
+//	gloss run ./gen -out DIR            # write the site to DIR, for looking at it
+//	gloss run ./gen -out DIR -page P    # only the page pages/P.md (or P,Q), and its checks
+//	gloss run ./gen -text FILE          # everything a reader sees, as text
+//	gloss run ./gen -measure [-area A]  # write measured/: sizes and speeds
+//	gloss run ./gen -record NAME        # write recorded/NAME.txt: a run of a program
+//	gloss run ./gen -terms P            # the glossary's terms that the page uses and never links
+//
+// With -quick the checks and blocks marked slow are left out, and
+// counted; with -times each check says how long it took.
+//
+// README.md has the pages' format and what is checked.
+package main;
+
+import std.cli;
+import std.fmt;
+import std.fs;
+import std.os;
+import std.sync;
+import std.text;
+import std.time;
+import std.unicode;
+
+pub struct Args {
+	pub check: bool `cli:"short=check" help:"write nothing: fail if site/ is stale or a page is wrong"`,
+	pub checkPages: bool `cli:"short=check-pages" help:"write nothing: fail if a page is wrong, whatever site/ holds"`,
+	pub quick: bool `cli:"short=quick" help:"leave out what is marked slow"`,
+	pub out: string `cli:"short=out" default:"" help:"write the site to this directory, and leave site/ alone"`,
+	pub page: string `cli:"short=page" default:"" help:"only these pages, by their files' names, split by commas"`,
+	pub text: string `cli:"short=text" default:"" help:"write everything a reader sees to this file"`,
+	pub measure: bool `cli:"short=measure" help:"measure the tree and the lexer, and write measured/"`,
+	pub area: string `cli:"short=area" default:"" help:"with -measure, only this area"`,
+	pub record: string `cli:"short=record" default:"" help:"run this trace and write recorded/<name>.txt"`,
+	pub terms: string `cli:"short=terms" default:"" help:"list the terms of the glossary that this page uses and does not link"`,
+	pub times: bool `cli:"short=times" help:"say how long each check took"`,
+}
+
+fn main() {
+	val args = match cli.parse<Args>() {
+		Ok(a) => a,
+		Err(e) => e.exit(),
+	};
+	val root = orFail(fs.absolute("../.."));
+	if !fs.isDir(fs.join(root, "compiler", "lib", "syntax")) {
+		os.fail("gen: run it from docs/internals of the Gloss tree");
+	}
+	if args.measure {
+		fmt.println("wrote " + text.join(orFail(measure(root, args.area)), ", "));
+		return;
+	}
+	val lab = orFail(newLab(root));
+	val status = work(args, root, &lab);
+	_ = fs.remove(path: lab.dir, recursive: true);
+	os.exit(status);
+}
+
+// A Watch prints how long each step took, if it is asked to.
+struct Watch {
+	on: bool,
+	last: time.Instant,
+}
+
+impl Watch {
+	fn say(&self, what: string) {
+		if self.on {
+			fmt.eprintf("%6d ms  %s\n", time.since(self.last).millis(), what);
+		}
+		self.last = time.now();
+	}
+}
+
+// work does what the arguments ask, and returns the exit status.
+fn work(args: Args, root: string, lab: *Lab) int {
+	val fail = (e: string) => {
+		fmt.eprintln("gen: " + e);
+		return 1;
+	};
+	val watch = &Watch(on: args.times, last: time.now());
+	val known, clash = knownOf(areas);
+	if args.record != "" {
+		match recordTrace(lab, known, args.record) {
+			Ok(f) => fmt.println("wrote", f),
+			Err(e) => return fail(e),
+		}
+		return 0;
+	}
+	val made = build(args, root, lab, known, "pages", watch);
+	val site = match made {
+		Ok(s) => s,
+		Err(e) => return fail(e),
+	};
+	if args.terms != "" {
+		return match site.pages.find(p => p.file == args.terms) {
+			Some(p) => {
+				for t in site.unlinked(p) {
+					fmt.println(t);
+				}
+				0
+			},
+			None => fail(`there is no page ${args.terms}`),
+		};
+	}
+	val only = args.page.split(",").map(s => s.trim()).filter(s => s != "").collect();
+	for o in only {
+		if !site.pages.any(p => p.file == o) {
+			return fail(`-page ${o}: there is no pages/${o}.md that says which chapter: it is`);
+		}
+	}
+	if len(only) > 0 && (args.check || args.out == "") {
+		return fail("-page is for looking at a page: it needs -out DIR, and -check wants them all");
+	}
+	val shown = site.render(only);
+	watch.say("the pages");
+	var wrong = clash.concat(areaNames("gen"), site.errors);
+	wrong.push(...site.checkTables(only));
+	watch.say("the tables' own checks");
+	if len(only) == 0 {
+		wrong.push(...site.missedRows(), ...strayData(known));
+		wrong.push(...missingHelpers(root, site.quotes, site.pages));
+	}
+	var left: List<string> = [];
+	for a in areas.sortedBy((a, b) => text.compare(a.name, b.name)) {
+		for w in a.whole {
+			// With -page, only the checks of tables that the pages have.
+			if len(only) > 0 && !site.pages.any(p => only.contains(p.file) && p.blocks.any(b => match b {
+				Table(t) => w.holds.contains(t.check.words().first().unwrap("")),
+				_ => false,
+			})) {
+				continue;
+			}
+			if args.quick && w.slow {
+				left.push(w.name);
+				continue;
+			}
+			match (w.run)(&site) {
+				Ok(es) => wrong.push(...es),
+				Err(e) => wrong.push(`${w.name}: ${e}`),
+			}
+			watch.say(w.name);
+		}
+	}
+	// The specimen, which has one of everything a page may hold, is made
+	// as the site is, into site/specimen/. No page of the site leads there.
+	val skipped = site.skippedRuns();
+	if len(only) == 0 {
+		match build(args, root, lab, known, "specimen", watch) {
+			Ok(s) => {
+				skipped.push(...s.skippedRuns().map(w => w + ", in the specimen").collect());
+				for f, body in s.render([]).files {
+					shown.files["specimen/" + f] = body;
+				}
+				wrong.push(...s.errors.map(e => e.replace("pages/", "specimen/")).collect(), ...s.checkTables([]));
+			},
+			Err(e) => wrong.push(e.replace("pages/", "specimen/")),
+		}
+		watch.say("the specimen");
+	}
+	if len(wrong) > 0 {
+		var said: Map<string, bool> = {};
+		for w in wrong {
+			if !said[w] {
+				fmt.eprintln("gen: " + w);
+			}
+			said[w] = true;
+		}
+		return 1;
+	}
+	for n in site.notes {
+		fmt.println(n);
+	}
+	for n in left {
+		fmt.println(`left out (-quick): ${n}`);
+	}
+	for why in skipped {
+		fmt.println("SKIPPED: " + why);
+	}
+	if args.text != "" {
+		orFail(fs.write(args.text, shown.text));
+		fmt.println("wrote", args.text);
+		return 0;
+	}
+	if args.out != "" {
+		val n = orFail(writeFiles(shown.files, args.out, false));
+		fmt.println(`wrote ${args.out}: ${len(shown.files)} files, ${n} changed`);
+		return 0;
+	}
+	if args.checkPages {
+		fmt.printf("the pages are right: %d of them (site/ was not compared)\n", len(site.pages));
+		return 0;
+	}
+	if args.check {
+		val stale = staleFiles(shown.files, "site");
+		if len(stale) > 0 {
+			return fail("site/ is not what the pages and the source give (gloss run ./gen): " + text.join(stale.take(8), ", ") + (if len(stale) > 8 { ` and ${len(stale) - 8} more` } else { "" }));
+		}
+		fmt.printf("site/ is up to date: %d pages\n", len(site.pages));
+		return 0;
+	}
+	val n = orFail(writeFiles(shown.files, "site", true));
+	fmt.printf("wrote site/: %d pages, %d files changed\n", len(site.pages), n);
+	return 0;
+}
+
+// build reads the pages of a directory and all that they are made from.
+// The specimen has no index of its own: its pages stand in the order of
+// their names.
+fn build(args: Args, root: string, lab: *Lab, known: Known, dir: string, watch: *Watch) Result<Site, string> {
+	val real = readPages("pages")?;
+	val index = fs.readText("pages/index.txt").mapErr(e => e.error())?;
+	val groups, misplaced = readIndex(index, real)?;
+	val inOrder = groups.flatMap(g => g.pages).map(s => real.find(p => p.slug == s).expect("a page of the index")).collect();
+	var wrong = if dir == "pages" { misplaced } else { [] };
+	var pages = inOrder;
+	var shownGroups = groups;
+	if dir != "pages" {
+		pages = readPages(dir)?;
+		shownGroups = groups.concat([Group(number: 0, title: "Specimen", about: "", pages: pages.map(p => p.slug).collect(), chapters: [])]);
+	}
+	val machines = readMachines(pages)?;
+	val terms, badTerms = readGlossary(inOrder, groups);
+	val measured = readMeasured()?;
+	measured["check.random"] = grouped(randomInputs);
+	measured["unicode.version"] = unicode.Version;
+	if dir == "pages" {
+		wrong.push(...badTerms);
+		wrong.push(...compareOutline(root, fs.readText("outline.md").mapErr(e => e.error())?, groups));
+		wrong.push(...compareCoverage(root, readCoverage()?, real, groups));
+	}
+	// (The machines of the lexer's pages, whichever pages are shown.)
+	val lexer = readTables(inOrder, readMachines(inOrder)?)?;
+	val stages = stagesOf(lab)?;
+	watch.say(`reading ${dir}/, and the stages of the running program`);
+	val runs, badRuns = runsOf(pages);
+	wrong.push(...badRuns);
+	val ran = if args.page == "" { runAll(lab, runs, args.quick) } else {
+		// (Only those of the pages asked for: the others count as not run.)
+		val some = args.page.split(",").map(s => slugOfFile(s.trim())).collect();
+		runAll(lab, runs.map(r => if some.contains(r.page) { r } else { Run(...r, needs: [notAsked]) }).collect(), args.quick)
+	};
+	if len(runs) > 0 {
+		watch.say(`${len(runs)} blocks of commands`);
+	}
+	val site = Site(root: root, groups: shownGroups, pages: pages, known: known, lab: lab, lexer: lexer, machines: machines, stages: stages, measured: measured, coverage: readCoverage()?, terms: terms, ran: ran, others: if dir == "pages" { [] } else { inOrder }, errors: wrong);
+	site.warm(args.page);
+	watch.say("the dumps");
+	return Ok(site);
+}
+
+// A Rendered is the files of the site, and its text.
+struct Rendered {
+	files: Map<string, string>,
+	text: string,
+}
+
+impl Site {
+	// warm makes the dumps that the pages show, and the sizes that their
+	// layouts are held to, many at once. Those that
+	// fail are reported where they stand.
+	fn warm(&self, only: string) {
+		var asked: List<Asked> = [];
+		var held: List<Held> = [];
+		for p in self.pages {
+			if only != "" && !only.split(",").any(o => o.trim() == p.file) {
+				continue;
+			}
+			for b in p.blocks {
+				if val Directive(name, args) = b {
+					if name == "dump" || name == "flow" {
+						val spec = cells(args)[0].split(" :: ").first().unwrap("").trim();
+						if val Ok(a) = readAsked(if name == "flow" { "ssa " + spec } else { spec }) {
+							asked.push(a);
+						}
+					}
+				}
+				if val Fence(info, _) = b {
+					if val Some(h) = readHeld(info.cut("|").unwrap((info, "")).0) {
+						if info.startsWith("layout ") && h.sizes {
+							held.push(h);
+						}
+					}
+				}
+			}
+		}
+		val known, lab = self.known, self.lab;
+		_ = sync.mapAll(asked, a => {
+			if val Some(make) = known.dumps.get(a.stage) {
+				_ = lab.once("dump " + a.key(), () => make(lab, a));
+			}
+			return Ok<int, string>(0);
+		}, 8);
+		_ = sync.mapAll(held, h => {
+			_ = lab.sizesOf(h.file, h.on);
+			return Ok<int, string>(0);
+		}, 4);
+	}
+
+	// render makes the pages, or those of the files that are named.
+	fn render(&self, only: List<string>) Rendered {
+		var files: Map<string, string> = {};
+		var all = text.Builder();
+		for p in self.pages {
+			self.page = p.slug;
+			self.heading = p.title();
+			self.figures = 0;
+			self.rowsOnPage = 0;
+			if len(only) > 0 && !only.contains(p.file) {
+				// The code of the pages before is a part of a later page's.
+				for b in p.blocks {
+					if val Fence(info, body) = b {
+						if info.startsWith("file ") {
+							_ = putPiece(&self.files, p.slug, info.cut("|").unwrap((info, "")).0.trim().trimPrefix("file "), body);
+						} else if info.startsWith("run") {
+							self.nextRun++;
+						}
+					}
+				}
+				continue;
+			}
+			val shown = p.blocks.map(b => self.show(b)).collect();
+			val html = layout(self, p, shown);
+			files[p.slug + ".html"] = html;
+			var there: Map<string, bool> = {};
+			for part in html.split(` id="`).skip(1) {
+				val id = part.cut("\"").unwrap((part, "")).0;
+				if there[id] {
+					self.wrong(`two things on the page have the address #${id}`);
+				}
+				there[id] = true;
+			}
+			if self.rowsOnPage > mostRows {
+				self.wrong(`${self.rowsOnPage} rows of tables, and a page has ${mostRows} at most: split it by groups`);
+			}
+			all.add("# " + p.title() + "\n\n");
+			if p.field("need") != "" {
+				all.add(self.plain(p.field("need")) + "\n\n");
+			}
+			for s in shown {
+				all.add(s.text.trimEnd() + "\n\n");
+			}
+			all.add("\n");
+		}
+		files["site.css"] = css + self.known.style;
+		files["site.js"] = script;
+		files["search.js"] = searchIndex(self);
+		for path, pieces in self.files {
+			files["code/" + path] = noticed(path, textOf(pieces)).unwrap("");
+		}
+		for link in self.codeLinks {
+			val page, path = link;
+			if self.files.get(path).isNone() {
+				self.errors.push(`pages/${self.pageOf(page).map(p => p.file).unwrap(page)}.md: a link to code:${path}: no page builds this file`);
+			}
+		}
+		return Rendered(files: files, text: all.string());
+	}
+
+	// checkTables runs the check that each table asks for.
+	fn checkTables(&self, only: List<string>) List<string> {
+		var wrong: List<string> = [];
+		for p in self.pages {
+			if len(only) > 0 && !only.contains(p.file) {
+				continue;
+			}
+			for b in p.blocks {
+				if val Table(t) = b {
+					if t.check == "" {
+						continue;
+					}
+					val name, args = t.check.cut(" ").unwrap((t.check, ""));
+					if val Some(run) = self.known.checks.get(name) {
+						match run(self, Checked(page: p.slug, args: args.trim(), table: t)) {
+							Ok(es) => wrong.push(...es.map(e => `pages/${p.file}.md: ${e}`).collect()),
+							Err(e) => wrong.push(`pages/${p.file}.md: {{check ${t.check}}}: ${e}`),
+						}
+					} else if !self.known.held.get(name).unwrap(false) {
+						wrong.push(`pages/${p.file}.md: {{check ${t.check}}}: no area of gen/ has this check`);
+					}
+				}
+			}
+		}
+		return wrong;
+	}
+}
+
+// The notice that every source file of the tree has.
+const notice = ["Copyright 2026 The Gloss Authors. All rights reserved.", "Use of this source code is governed by a BSD-style", "license that can be found in the LICENSE file."];
+
+// noticed puts the notice above a file that has none of its own, below
+// a first line that names the program to run it with. (One made from code
+// of others has theirs, in its first piece.) A file whose comments are
+// not known has to bring its own.
+fn noticed(path: string, body: string) Result<string, string> {
+	if body.lines().take(10).any(l => l.contains("Copyright")) {
+		return Ok(body);
+	}
+	val base = fs.base(path);
+	val ends = (list: List<string>) => list.any(e => base.endsWith(e));
+	val first, rest = if body.startsWith("#!") { body.cut("\n").map(c => (c.0 + "\n", c.1)).unwrap((body, "")) } else { ("", body) };
+	val open, mark, close = if ends([".gl", ".c", ".h", ".js", ".mjs"]) {
+		("", "// ", "")
+	} else if first != "" || base == "Makefile" || ends([".mk", ".sh", ".py", ".toml", ".yml", ".yaml", ".gdb"]) {
+		("", "# ", "")
+	} else if ends([".s", ".S", ".ld", ".lds", ".css"]) {
+		// (Assemblers differ in the comment of a line, and not in this one.)
+		("/*\n", " * ", " */\n")
+	} else if ends([".json", ".txt"]) {
+		return Ok(body); // it has no comments
+	} else {
+		return Err(`file ${path}: a file of this kind has to say whose it is in its first lines (a line with "Copyright"): the generator does not know how its comments are written`);
+	};
+	return Ok(first + open + text.join(notice.map(l => mark + l + "\n"), "") + close + "\n" + rest);
+}
+
+// filesIn returns the files below a directory, by their paths in it.
+fn filesIn(dir: string) List<string> {
+	return fs.walk(dir, "**").collect().unwrap([]).filter(e => !e.isDir()).map(e => fs.relative(dir, e.path).unwrap("")).collect();
+}
+
+// staleFiles returns the files of dir that differ from files, are not
+// there, or should not be. The parts of a dump that move may differ
+// (moves.gl).
+fn staleFiles(files: Map<string, string>, dir: string) List<string> {
+	var out: List<string> = [];
+	for name in files.keys().collect().sortedBy(text.compare) {
+		val was = fs.readText(fs.join(dir, name)).unwrap("");
+		if was != files[name] && movesStill(was) != movesStill(files[name]) {
+			out.push(name);
+		}
+	}
+	for f in filesIn(dir) {
+		if files.get(f).isNone() {
+			out.push(f);
+		}
+	}
+	return out;
+}
+
+// writeFiles writes the files below dir, and with prune removes all
+// others. It returns how many it changed.
+fn writeFiles(files: Map<string, string>, dir: string, prune: bool) Result<int, fs.Error> {
+	var n = 0;
+	for name, body in files {
+		val to = fs.join(dir, name);
+		if fs.readText(to).unwrap("") != body {
+			fs.mkdir(fs.dir(to))?;
+			fs.write(to, body)?;
+			n++;
+		}
+	}
+	if prune {
+		for f in filesIn(dir) {
+			if files.get(f).isNone() {
+				fs.remove(fs.join(dir, f))?;
+				n++;
+			}
+		}
+	}
+	return Ok(n);
+}
+
+// readMachines reads the state machines the pages draw, by caption.
+fn readMachines(pages: List<Page>) Result<Map<string, Machine>, string> {
+	var out: Map<string, Machine> = {};
+	for p in pages {
+		for b in p.blocks {
+			if val Fence(info, body) = b {
+				if !info.startsWith("machine") {
+					continue;
+				}
+				val _, words = info.cut("|").okOr(`pages/${p.file}.md: a machine without a caption`)?;
+				val caption = words.trim();
+				out[caption] = readMachine(body).mapErr(e => `pages/${p.file}.md: a machine: ${e}`)?;
+			}
+		}
+	}
+	return Ok(out);
+}
+
+// readMachine reads
+//
+//	state id x y "label" [gives Kind [unless bytes]]
+//	edge from to "label" [bend n] [at n] [side -1] : bytes
+//
+// The label stands beside the line, at n hundredths of the way.
+// The first state is where the machine starts.
+fn readMachine(body: string) Result<Machine, string> {
+	var m = Machine(states: [], edges: [], table: []);
+	for l in body.lines() {
+		if l.trim() == "" {
+			continue;
+		}
+		val before, rest = l.cut("\"").okOr(`${l}: no label`)?;
+		val label, after = rest.cut("\"").okOr(`${l}: no label`)?;
+		val ws = before.words().collect();
+		if ws[0] == "state" {
+			var s = State(id: ws[1], x: int.parse(ws[2]).unwrap(0), y: int.parse(ws[3]).unwrap(0), label: label, accept: "", unless: [], except: "");
+			if val Some((_, given)) = after.cut("gives ") {
+				val kind, unless = given.cut(" unless ").unwrap((given, ""));
+				s.accept = kind.trim();
+				if unless != "" {
+					s.unless = bytesOf(unless)?;
+					s.except = unless.trim();
+				}
+			}
+			m.states.push(s);
+		} else if ws[0] == "edge" {
+			val opts, on = after.cut(" : ").okOr(`${l}: no bytes after :`)?;
+			val opt = (name: string, or: int) => opts.cut(name + " ").andThen(c => c.1.words().first()).map(w => int.parse(w).unwrap(or)).unwrap(or);
+			val events = on.startsWith("on ");
+			m.edges.push(Edge(from: ws[1], to: ws[2], label: label, on: if events { [] } else { bytesOf(on)? }, events: on.trimPrefix("on "), bend: opt("bend", 0), at: opt("at", 50), side: opt("side", 1)));
+			_ = m.index(ws[1])?;
+			_ = m.index(ws[2])?;
+		} else {
+			return Err(`${l}: a line starts with state or edge`);
+		}
+	}
+	return Ok(m);
+}
+
+// orFail returns the value of r, or ends the program with its error.
+fn orFail<T any, E any>(r: Result<T, E>) T {
+	if val Err(e) = r {
+		os.fail(fmt.sprint("gen: ", e));
+	}
+	return r.expect("ok");
+}
