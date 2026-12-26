@@ -3,7 +3,7 @@ tab: Look-ahead in expressions
 chapter: 1.7
 place: 3
 need: Required.
-search: Where one token does not tell the Gloss parser what an expression is: a parenthesis that may open the parameters of a function, a brace that may be an object or a block, words that are also names. Each question as pseudocode, the five switches with who sets them, and how to test a parser of expressions.
+search: Where one token does not tell the Gloss parser what an expression is: a parenthesis that may open the parameters of a function, a brace that may be an object or a block, words that are also names. Each question as pseudocode, the six switches with who sets them, and how to test a parser of expressions.
 
 ```exprs-tree | The same four tokens at the start. What decides is the token behind the closing parenthesis.
 (w, h)
@@ -86,6 +86,18 @@ genericType():
 
 The last name of a path decides. If it has a capital letter, the whole path with its arguments is read by `type()`, and becomes a `TypeExpr`. If not, `f<int>(x)` for example, it is the name of a function, and the arguments become a node around it, an `InstantiateExpr`. Later stages need the difference, since one is a type and the other a value.
 
+## A channel's type
+
+```pseudo | Does a channel's type start here? Only the base layer has them. Without it, let the answer be no.
+channel():
+    if here is 'send' or 'recv':
+        return next is 'chan'
+    return here is 'chan'
+        and next in TypeStart
+```
+
+`chan`, `send` and `recv` are names to the lexer, so `chan` alone is a variable. A channel's type may also begin with a `<-`. Only `type` looks for that. In an expression `prefix` has taken the `<-` before anybody asks, and a pattern cannot start with one.
+
 ## Words that are also names
 
 `match(a, b)` calls a function with the name `match`. `match (a, b) { ... }` takes a pair apart. Reserving the words would be simpler, and would break programs that use them. So the parser looks at what follows.
@@ -131,7 +143,7 @@ casts():
         i <- i + 1
 ```
 
-`transmute(u64) x` takes the bits of `x` as another type. `transmute(x)` alone calls a function of that name. The parser finds the `)` and looks at what is behind. `OperandStart` has `-` and `(` in it, so `transmute(a) - b` is read as a cast of `-b`, whatever was meant.
+`transmute(u64) x` takes the bits of `x` as another type. `transmute(x)` alone calls a function of that name. The parser finds the `)` and looks at what is behind. `OperandStart` has `-` and `(` in it, so `transmute(a) - b` is read as a cast of `-b`, whatever was meant. A `;` ends the search even inside the type: `transmute(struct { a: int; b: int }) x` is refused, and with a comma between the fields it is read.
 
 {{check exprs-shapes}}
 | Input | Read as |
@@ -148,18 +160,20 @@ casts():
 | `transmute(a) - b` | `transmute(a) (-b)` |
 | `transmute(a) * b` | `transmute(a) (*b)` |
 | `transmute(a) / b` | `transmute(a) / b` |
+| `transmute(struct { a: int; b: int }) c` | refused |
 | `todo + a` | `todo + a` |
 
-## Five switches
+## Six switches
 
-Some tokens mean something else inside others. In the [[guard]] of a match's arm, `x if x > limit => ...`, the `=>` ends the guard, and is no arrow function with the parameter `limit`. How deep in the expression the parser is when it comes to `limit` depends on the program. So the fact is kept in a variable of the parser, a **switch**, and not handed from call to call.
+Some tokens mean something else inside others. In the [[guard]] of a match's arm, `x if x > limit => ...`, the `=>` ends the guard, and is no arrow function with the parameter `limit`. How deep in the expression the parser is when it comes to `limit` depends on the program. So the fact is kept in a [[switch => parser switch]], and not handed from call to call.
 
 {{check exprs-switches}}
 | Switch | Turned on by | Turned off by | Who asks |
 |---|---|---|---|
-| `args` | `typeArgs` | `parens` | `level` |
+| `args` | `typeArgs`, for a constant | `parens` | `level` |
 | `guard` | `matchArm` | `parens` `arguments` `list` `object` | `arrows` |
 | `header` | `ifStmt` `forStmt` | `block` | `atom` |
+| `body` | `function`, the body of a function with a name: [[1.5]] | nothing | `strayFn` |
 | `arm` | `matchArm` | `block` `matchExpr` | `exprs` `simple` `statement` `armEnds` |
 | `clause` | `selectStmt` | `block` `matchExpr` | `nextClause` |
 
@@ -167,7 +181,9 @@ Some tokens mean something else inside others. In the [[guard]] of a match's arm
 
 A switch must have its old state back when the procedure that changed it is done, on every way out of it. `with` in the pseudocode does that. A parser that sets the switch to off at the end, instead of to what it was, is wrong as soon as one arm stands inside another.
 
-The table says all that there is, and it is not quite even. An index, a template's `${ }` and a block leave the guard on, so `x if a[(y => y)(0)] => ...` is right and without the inner parentheses it is not. `header` stays on in brackets: `if f(loop { break 1; }) { }` is refused, since `loop` before a brace is a name there. Nobody writes such things. But two parsers agree on every file only if they agree on these.
+The table is complete. Whatever is not in it leaves the switches as they are, the procedures for types and declarations too. In `x if fn(n: int = a => b) {} => ...` the guard is still on when the parameter's value is read, so its first `=>` is refused, and in parentheses the same function is taken.
+
+The table is not quite even. An index, a template's `${ }` and a block leave the guard on, so `x if a[(y => y)(0)] => ...` is right and without the inner parentheses it is not. `header` stays on in brackets: `if f(loop { break 1; }) { }` is refused, since `loop` before a brace is a name there. Two parsers agree on every file only if they agree on these.
 
 {{check grammar-parses}}
 | Input | |
@@ -175,16 +191,18 @@ The table says all that there is, and it is not quite even. An index, a template
 | `match a { b if b => c, _ => d }` | taken: the first `=>` ends the guard |
 | `match a { b if f(b => c) => d, _ => e }` | taken |
 | `match a { b if x[b => c] => d, _ => e }` | refused |
+| `match a { b if fn(n: int = c => d) {} => 1, _ => 2 }` | refused |
+| `match a { b if (fn(n: int = c => d) {}) => 1, _ => 2 }` | taken |
 | `x = f(loop { break 1; });` | taken |
 | `if f(loop { break 1; }) {}` | refused |
 
-`header` and `arm` belong to [statements](statements.md) and to [the match](match.md), and `clause` to the [[base layer]]. The grammar has two more switches. `body` is for [one mistake](statements.md#blocks). `head` is needed for a message only: to a programmer who writes `Circle{r: 1.0}`, as in Go, the compiler says that Gloss writes `Circle(r: 1.0)`. In Go such a brace makes the head of an `if` hard to read, since `if x == T { ... }` could start a value of the type `T`. In Gloss a `{` never goes on with an expression, and the difficulty does not exist.
+`header` and `arm` belong to [statements](statements.md) and to [the match](match.md), and `clause` to the [[base layer]]. `body` is for [one mistake](statements.md#blocks). If you read a function's body by itself, for a test, turn it on first. The grammar has one more, `head`, which is needed for a message only: to a programmer who writes `Circle{r: 1.0}`, as in Go, the compiler says that Gloss writes `Circle(r: 1.0)`. In Go such a brace makes the head of an `if` hard to read, since `if x == T { ... }` could start a value of the type `T`. In Gloss a `{` never goes on with an expression, and the difficulty does not exist.
 
 ## What a look costs
 
-Most questions look at two or three tokens. Four go on to a closing bracket: `closer`, `opensBlock`, `casts` and `opensTypes`. Each token may then be looked at once for every bracket that it is in. In real files that is little. Nested deeply it is not: for a hundred thousand parentheses inside each other the work grows with the square of their number. The compiler's parser is made this way too, and has no limit on the depth.
+Most questions look at two or three tokens, and a few go along a row of names. Four go on to a closing bracket: `closer`, `opensBlock`, `casts` and `opensTypes`. Each token may then be looked at once for every bracket that it is in. In real files that is little. Nested deeply it is not: for a hundred thousand parentheses inside each other the work grows with the square of their number. The compiler's parser is made this way too, and has no limit on the depth.
 
-A parser that has to read hostile input can answer all of these in one pass, before it starts: go over the list once with a stack of open brackets, and note at each opening one where its partner is. It has to do so twice, since `closer` counts round brackets and the others count all three kinds.
+A parser that has to read hostile input can prepare three of the answers in one pass over the list, with a stack of open brackets. At each opening bracket it notes where its partner is, whether a `;` stands anywhere inside, and whether one stands directly inside. That is enough for `opensBlock` and `casts`. `closer` counts round brackets alone and ends at a brace or a `;`, so it needs a second stack, which is emptied there. `opensTypes` cannot be prepared like this. It is asked again at every `<` after a name, and its search ends at the first token that no type has.
 
 ## What can be left out at first
 
@@ -200,4 +218,4 @@ What cannot wait is that each question is answered exactly. One that is nearly r
 
 **With one token changed.** Take a short function, leave out a token, double one, or put another in its place, and ask both parsers. Most of the results are errors, and both have to find one, at whatever place. That is where the questions of this page show their exact form.
 
-The site's check does all of this with the pseudocode of these pages: the pairs, the functions of a part of the tree's files, sentences made at random, and functions with one or two tokens changed. When the pages were written it was run once on more: all {{m exprs.bodies}} functions of the tree, {{m exprs.tokens}} tokens, and four million changed ones. There was no difference left but those that [the page on statements](statements.md#what-the-compiler-reads-and-refuses) lists.
+The site's check does all of this with the pseudocode of these pages: the pairs, the functions of a part of the tree's files, sentences made at random, and functions with one or two tokens changed. When the pages were written it was run once on more: on all {{m exprs.bodies}} functions of the tree, {{m exprs.tokens}} tokens, and on three million changed ones. There was no difference left but those that [the page on statements](statements.md#what-the-compiler-reads-and-refuses) lists. Expect the same of yours: where the compiler takes a text and you refuse it, or the other way round, look there first.

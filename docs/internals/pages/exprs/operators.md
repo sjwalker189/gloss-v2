@@ -48,40 +48,44 @@ So nodes are not opened. They are put around what is already there. The parser k
 
 A node begins where its first piece begins, and ends where its last one ends. All of the tree is made with these three, children always before their parent. [[The lossless tree => 1.4]] is the chapter on how the nodes are stored.
 
-White space and comments are in the tree too. `take` and `mark` first put those that stand before the present token on the list. So a mark is always behind them, no node begins or ends with a space, and a comment belongs to the smallest node that has tokens on both sides of it. From here on these pages act as if there were none.
+White space and comments are in the tree too. `take` and `mark` first put those that stand before the present token on the list. So a mark is always behind them, and no node in a function begins or ends with a space or a comment. Each belongs to the smallest node that has tokens on both sides of it. From here on these pages act as if there were none.
+
+Some tokens mean something else inside others: the `>` in `Array<int, N * 2>` ends the arguments and compares nothing. The parser keeps such facts in a few flags, called **switches**: `args`, `guard`, `header`, `body`, `arm` and `clause`. All are off where a file begins. The lines that need one say so, and [the third page](ahead.md#six-switches) has all of them together.
 
 ## How to read the pseudocode
 
-The pseudocode of these pages is a program. The site's check cuts it out of the pages, runs it, and compares the trees that it makes with those of the compiler. So it says a few things in a fixed way:
+The pseudocode of these pages is a program. The site's check cuts it out of the pages, runs it, and compares the trees that it makes with those of the compiler. So it says a few things in a fixed way. The table is for looking up; this page needs only its first half.
 
 | Written | Meaning |
 |---|---|
 | `here` `next` `third` `fourth` | the places of the present token and of the three after it, white space and comments not counted |
-| `last` | the place of the token before `here` |
-| `i + 1` | the place after the place `i`. `end` is the place of the token `EOF`, and there is nothing behind it: a place further on is the same |
 | `i is "("` | the token at `i` is written so. `'val'` stands for a name with this text, and `INT` for any token of the kind `Int` |
-| `i is "(" or "["` | it is one of them. The `or` binds these tightest, then comes `and`, and then any other `or` |
+| `i is "(" or "["` | it is one of them. Elsewhere parentheses show what an `and` and an `or` beside each other belong to |
 | `i in Word` | it is in this set of [the grammar](../ref/grammar-rules.md#sets-of-tokens): `Word`, `Name`, `Value` and all others with a capital letter |
-| `take as In` | takes the token, and gives it this kind in the tree |
 | `need ")"` | takes this token, or refuses if another is here. `need Word` takes one of a set |
 | `refuse` | the file has an error here |
+| `i + 1` | the place after the place `i`. `end` is the place of the token `EOF`, and there is nothing behind it: a place further on is the same |
+| `last` | the place of the token before `here` |
+| `take as In` | takes the token, and gives it this kind in the tree. All other tokens keep the kind that the lexer gave them, a keyword that is used as a name too |
 | `with guard on:` | a [[switch => parser switch]] has this state for the lines below it, and afterwards the one that it had before |
 | `break` | leaves the innermost `while` |
 
 `need` and `refuse` end the work, as far as these pages go. The compiler's parser notes the error and goes on, to find more of them. [[Errors and recovery => 1.9]] is a chapter of its own, and adds nothing to what is said here about files without errors.
 
-Six procedures are not on these pages, because they are the subject of the two chapters before. The rules of the grammar say what they read, and which nodes they make:
+Four procedures are not on these pages. They read types, parameters and declarations, which are the subject of [[1.5]] and [[1.6]]. As long as these are not written, take the procedures from the rules of the grammar, which say what is read and which nodes are made:
 
 | Procedure | What it reads |
 |---|---|
 | `type()` | a type: [[rule:Type]] |
-| `typeArgs()` | `<int, 4>`, with its angle brackets: [[rule:GenericArgs]] |
+| `typeArgs()` | `<int, 4>`, with its angle brackets, which get the kinds `LAngle` and `RAngle`: [[rule:GenericArgs]] |
 | `arrowParameters()` | the parameters of an arrow function, `(a: int, b)`: [[rule:ArrowParams]] |
-| `valueSpec()` | what follows the word in `var n: int = 1`, where the type has its colon: [[rule:valueSpec]] |
 | `declaration()` | a declaration that may stand in a function: of a struct, an enum, an interface or a type, and `var` and `const` with a type or with parentheses: [[rule:LocalDecl]] |
-| `channel()` | nothing. It says whether a channel's type starts here, [[rule:ChanType]]. For the base layer only; until you want that, let it say no |
+
+`declaration` is as large as all the others together. It takes some thirty rules of the grammar with their questions 2, 3 and 4. The running program has no declaration inside a function, so let it refuse everything until the rest is right.
 
 A type may have an expression in it: the length in `Array<int, N * 2>`, or the value of a field. So these procedures call `expr` in their turn.
+
+The grammar describes everything that the compiler's parser reads, and the pseudocode what a parser needs for correct programs. The grammar marks what goes beyond that, and [a table](statements.md#what-the-compiler-reads-and-refuses) lists each form that the two read differently. For every other text they give the same tree, or both refuse.
 
 ## One loop
 
@@ -203,7 +207,7 @@ prefix():
 
 ## Inside type arguments
 
-In `Array<int, N * 2>` the length is an expression, and it ends at a `>`. The same character is an operator of the level 3. So there is a switch, `args`, that is on while a constant among type arguments is read. Then only some operators count:
+In `Array<int, N * 2>` the length is an expression, and it ends at a `>`. The same character is an operator of the level 3. So the switch `args` is on while a constant among type arguments is read. `typeArgs` asks for each argument whether it is a constant, by [[rule 6 => look:6]], and turns the switch on for the call of `expr` that reads it. An argument that is a type is read with the switch as it was. While it is on, only some operators count:
 
 ```pseudo | The level of the token at the place t. table(t) is the number of the first table on this page, and 0 for a token that is not in it.
 level(t):

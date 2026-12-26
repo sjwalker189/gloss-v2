@@ -108,8 +108,8 @@ pattern():
     else if here is '_':
         take
         wrap(m, WildcardPat)
-    else if here is IDENT and next is "<"
-            or channel():
+    else if channel() or (here is IDENT
+            and next is "<"):
         type()
         wrap(m, TypePat)
     else if here is IDENT:
@@ -141,9 +141,11 @@ The first letter carries the main decision, and [the lexer](../lexer-names.md) h
 
 That is a decision about the tree only. A `VariantPat` with one name may stand for a type, `Circle` in a match over `typeof(x)`, or for a constant. The [[checker]] knows which.
 
-A literal may have a minus before it, and nothing else: a pattern has no operators, and `1 + 2` is none. `|` therefore needs no level. It lies between patterns and cannot mean anything else.
+`_` is an `Ident` too, with a line of its own. The lexer has no kind for it.
 
-`TypePat` is for `match typeof(x)`. A type that begins with a small name and has arguments, `list<int>`, is seen by the `<`. One without, `int`, is a `BindPat` for the parser, and the checker finds out that it names a type.
+A literal may have a minus before it, and nothing else: a pattern has no operators, and `1 + 2` is none. So `|` needs no level.
+
+`TypePat` is for `match typeof(x)`. A type that begins with a small name and has arguments, `list<int>`, is seen by the `<`. One without, `int`, is a `BindPat` for the parser, and the checker finds out that it names a type. `type` reads a `|` as well. So `*int | string` is one `TypePat` with a union in it, while `string | *int` is an `OrPat` of two patterns. The arm takes the same values either way.
 
 ```pseudo | A variant with its fields, and the patterns between round brackets.
 variant():
@@ -181,7 +183,7 @@ patternList():
         take
 ```
 
-A variant may be written in several ways: `Circle(r)`, `.Circle(r)`, `Shape.Circle(r)`, `shapes.Shape.Circle(r)` and `Tree<int>.Leaf`. A `<` after a name is always type arguments here, with no question asked, because a pattern compares nothing. All of the path and the type arguments are in one node, as tokens and a `GenericArgList`. It has no node for its left part, as a `FieldExpr` has.
+A variant may be written in several ways: `Circle(r)`, `.Circle(r)`, `Shape.Circle(r)`, `shapes.Shape.Circle(r)` and `Tree<int>.Leaf`. A `<` after a name is always type arguments here, with no question asked, because a pattern compares nothing. One more name may follow them, and no second. All of the path and the type arguments are in one node, as tokens and a `GenericArgList`. It has no node for its left part, as a `FieldExpr` has.
 
 What stands between the parentheses is patterns again, so they nest: `Some(Rect(w, 0))`. `r: p` names the field that the pattern is for. In a tuple, `(a: 1, _)`, the parser takes this too, and the checker refuses it, for the parts of a tuple have no names.
 
@@ -221,7 +223,12 @@ listPattern():
 | `[...]` | `ListPat` `RestPat` |
 | `list<int>` | `TypePat` `NameType` `GenericArgList` `NameType` |
 | `Tree<int>.Leaf` | `VariantPat` `GenericArgList` `NameType` |
+| `Tree<int>.a.Leaf` | refused |
+| `chan int` | `TypePat` `ChanType` `NameType` |
+| `<-chan int` | refused |
 | `?int` | `TypePat` `OptionType` `NameType` |
+| `*int \| string` | `TypePat` `UnionType` `PointerType` `NameType` `NameType` |
+| `string \| *int` | `OrPat` `BindPat` `TypePat` `PointerType` `NameType` |
 | `1 + 2` | refused |
 | `-a` | refused |
 | `...a` | refused |
@@ -236,7 +243,7 @@ After `Circle(r)` the parser is at `if`. It turns `guard` on and calls `expr`. T
 
 ## What can be left out at first
 
-The running program needs a `match` as the value of a function, whose arms are expressions, and `VariantPat` with `BindPat` in it. Guards, `|`, lists, tuples and `TypePat` can come later, each by itself. The two kinds of arms cannot wait long: nearly every function that matches has one or the other.
+The running program needs a `match` as the value of a function, whose arms are expressions, and `VariantPat` with `BindPat` in it. Guards, `|`, lists, tuples and `TypePat` can come later, each by itself. The arms of a `match` that is a statement should come soon after.
 
 Of [the statements](statements.md) you need blocks, `return`, `if`, `for x in`, `val`, `var`, assignments and expressions. `yield`, `echo`, `defer`, `unsafe` and labels can wait, and so can everything of the base layer.
 
@@ -252,7 +259,7 @@ Of [the statements](statements.md) you need blocks, `return`, `if`, `for x in`, 
 
 Each token is taken once, and `take`, `mark` and `wrap` do a fixed amount of work for a piece. A node's children are moved once from the list of pieces into the node. So the time is in proportion to the tokens, but for [the questions that go to a closing bracket](ahead.md#what-a-look-costs). In the {{m exprs.bodies}} functions of the tree they look at {{m exprs.looked}} tokens for each 100 that are read.
 
-The depth of the calls is that of the program's nesting: six or more procedures for a pair of parentheses. A parser that runs on a stack of fixed size needs a limit, and a message for it. The compiler's own runs on a stack that grows.
+The depth of the calls is that of the program's nesting: seven procedures for a pair of parentheses, `expr`, `climb`, `prefix`, `postfix`, `atom`, `parens` and `spreadable`. A parser that runs on a stack of fixed size needs a limit, and a message for it. The compiler's own runs on a stack that grows.
 
 ## How to test your own
 
@@ -268,4 +275,4 @@ These are easily wrong, and files hardly show them:
 
 `-sentences` makes such texts from the grammar. With `-marks base` they have `select`, `go` and `goto` as well.
 
-Then test what is refused. `$T/glossc parse FILE` prints an error with its place, or nothing. Some files with a missing `;` are taken for older Gloss, whose lines end statements. That is decided [before the parser](../lexer-after.md#files-of-older-gloss). Keep a file on one line, and it does not happen.
+Then test what is refused. `$T/glossc parse FILE` prints an error with its place, or nothing. (`$T` is the directory of the tools, `pkg/tool/` and the name of the machine.) Some files with a missing `;` are taken for older Gloss, whose lines end statements. That is decided [before the parser](../lexer-after.md#files-of-older-gloss). Keep a file on one line, and it does not happen.

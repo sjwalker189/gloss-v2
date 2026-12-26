@@ -140,7 +140,8 @@ atom():
     else if here in Value:
         take
         wrap(m, Literal)
-    else if here is 'loop' and next is "{"
+    else if here is 'loop'
+            and next is "{"
             and header is off:
         loopStmt()
         wrap(m, StmtExpr)
@@ -200,7 +201,7 @@ What each line is:
 - **A variant without its type**: `.Circle(1.0)`, where the place says which enum is meant. It is a `FieldExpr` without a left side.
 - **A name**, and last a keyword as a name. [[rule:WordValue]] lists the keywords that may start an operand. `return` is one of them, and is read as a name in `x = return;`. The checker refuses it. The parser would find it hard to do so with one rule, since a function may be called `default`.
 
-Everything else is refused by the `need` in the last branch. This is where most errors in expressions are found.
+Everything else is refused by the `need` in the last branch: a missing operand is noticed there.
 
 ## Brackets
 
@@ -310,7 +311,7 @@ arrow():
 
 A single name gets the same two nodes as a list of parameters would: a `ParamList` with one `Param`. Both wraps start at the same mark, so the second goes around the first.
 
-After the `=>` a `{` is always a block. To return an object, put it in parentheses: `x => ({a: x})`. If no brace follows, the function takes all of the expression: `a + x => b * c` is `a + (x => (b * c))`.
+After the `=>` a `{` is always a block. To return an object, put it in parentheses: `x => ({a: x})`. Without them, `x => {a: x}` is a block with a [label](statements.md#leaving-a-loop-a-function-or-a-statement) `a`, and the parser has nothing against it. If no brace follows, the function takes all of the expression: `a + x => b * c` is `a + (x => (b * c))`.
 
 ## Elements
 
@@ -376,7 +377,7 @@ closing(tag):
     wrap(m, CloseTag)
 ```
 
-`tag` keeps the place of the element's name until its end tag comes. In between, other elements may be read, and each has a `tag` of its own, since `element` calls itself. `sameText` compares what the two tokens spell. This comparison is the only thing in the parser of expressions that depends on the text of a name which is no word of the language.
+`tag` keeps the place of the element's name until its end tag comes. In between, other elements may be read, and each has a `tag` of its own, since `element` calls itself. `sameText` compares what the two tokens spell. Only here and for [the labels of loops](statements.md#leaving-a-loop-a-function-or-a-statement) does the parser compare names that are no words of the language.
 
 The text between tags is a token directly in the node of the element, and an attribute without a value has only its name. `{}` holds nothing and is allowed; a comment may stand in it.
 

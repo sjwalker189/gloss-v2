@@ -39,7 +39,8 @@ ends():
         or nextClause()
 
 strayFn():
-    return here is "fn" or "pub"
+    return body is on
+        and here is "fn" or "pub"
         and atMargin(here)
 ```
 
@@ -54,6 +55,8 @@ The third looks at the token and not at the kind of the statement. So `if a { b(
 **The value of a block.** If the last statement is an expression without a `;`, it is what the block is worth. `{ val a = f(); a + 1 }` has the value `a + 1`. With `{ f(); }` there is none. The parser makes no difference in the tree. Both have an `ExprStmt`, and in the second a `;` follows it. Whoever needs to know looks whether the last thing in the block before the `}` is a statement or a `;`.
 
 `atMargin(i)` says that the token at i is the first in the file or stands directly after a line feed. No statement in a function starts in the first column, by the habits of all formatters. So a `fn` or `pub` there means that a `}` is missing above. Without this test the parser would read all functions that follow as parts of this one, and report the missing brace at the end of the file. The rule refuses a function literal that somebody writes in the first column. A formatter would have moved it.
+
+The [[switch => parser switch]] `body` is on in the body of a function that has a name. A block in the value of a constant has no such function around it, and is not tested. This is [[rule 8 => look:8]].
 
 `nextClause` belongs to [the base layer](#the-base-layer). Without that, let it say no.
 
@@ -154,7 +157,7 @@ declares():
     return next in Word
 ```
 
-`plainNames` asks whether a `val` or a `var` is followed by names, separated by commas, and a `=`. `broken(i)` says whether a line feed stands before the token at i, in white space or in a comment. `declares` says whether `val` is the word that declares, and not a name; [a page on the lexer](../lexer-parser.md#contextual-words) has a table of its cases.
+`plainNames` asks whether a `val` or a `var` is followed by names, separated by commas, and a `=`. `broken(i)` says whether a line feed stands before the token at i, in white space or in a comment. `declares` says whether `val` is the word that declares, and not a name; [a page on the lexer](../lexer-parser.md#contextual-words) has a table of its cases. The rules 12 and 14 of the grammar count `pub` and `mut` among the names here. No variable may be called so, and the pseudocode refuses them a token later.
 
 `val` and `var` each have two forms, and they make two kinds of nodes:
 
@@ -164,7 +167,23 @@ declares():
 | `val [a, b] = xs;` | `simple` | `DeclareStmt`, with a `ListPat` |
 | `val a: int = 1;` `var a: int;` | `valueSpec`, `declaration` | `VarDecl` |
 
-The first is by far the most common, and stands in the heads of `if` and `for` as well. The second node is the same that a variable outside of a function has.
+The first stands in the heads of `if` and `for` as well. The second node is the same that a variable outside of a function has.
+
+```pseudo | What stands behind val, var or const where the first form does not fit.
+valueSpec():
+    need Word
+    while here is "," and next in Word:
+        take
+        take
+    if here is ":":
+        take
+        type()
+    if here is "=":
+        take
+        exprs()
+```
+
+After the names only a `:` or a `=` goes on. That is what refuses `val Some(x) = v;` in a statement: the `(` is neither. The rule [[rule:valueSpec]] of the grammar reads a type without a colon too, as older Gloss had it, and [[rule:ValDecl]] then has to ask for the `(` first.
 
 ## Simple statements
 
@@ -180,7 +199,8 @@ exprs():
 simple(alone, tests):
     m <- mark()
     if here is "var" or declares()
-            or tests and literalPattern():
+            or (tests
+            and literalPattern()):
         pattern <- tests
             and not namesFollow()
         if here is "var": take
@@ -270,7 +290,7 @@ ifStmt():
     wrap(m, IfStmt)
 ```
 
-The head needs no parentheses. An expression never goes on with a `{`, as [an earlier page](ahead.md#five-switches) says, so the brace after a complete expression is the block. One word is an exception. `loop {` in a head could be a loop as a value, and is taken for a variable `loop` and the block. The switch `header` does that.
+The head needs no parentheses. An expression never goes on with a `{`, as [an earlier page](ahead.md#six-switches) says, so the brace after a complete expression is the block. One word is an exception. `loop {` in a head could be a loop as a value, and is taken for a variable `loop` and the block. The switch `header` does that.
 
 `else` belongs to the nearest `if` that is still open. Since every branch is a block with braces, there is never a doubt. A chain of `else if` is an `IfStmt` as the last child of another, and so on: a chain of a thousand is a thousand deep.
 
@@ -280,7 +300,7 @@ A head can do three things:
 - `if val n = find(); n > 0` declares first. A `;` and the condition follow.
 - `if val Some(x) = find()` tests: the block runs if the value fits the pattern, and `x` is known in it. This is a [pattern](match.md#patterns), as in the arm of a match.
 
-The last two start alike. `namesFollow` tells them apart by two tokens: a name and then `=`, `,` or `:` is a declaration, and all else a pattern. That holds for the first statement of a head only, which is what `tests` is for. In a statement by itself, `val Some(x) = find();` is refused, since nothing says what happens if it does not fit. `literalPattern` is for a pattern that is a value, `if val 0 = n`, which `declares` alone would not see.
+The last two start alike. `namesFollow` tells them apart by two tokens: a name and then `=`, `,` or `:` is a declaration, and all else a pattern. That holds for the first statement of a head only, which is what `tests` is for. In a statement by itself, `val Some(x) = find();` is refused, since nothing says what happens if it does not fit. A type has no place in a head: `if val n: int = find(); n > 0` is refused, whichever way it is read. `literalPattern` is for a pattern that is a value, `if val 0 = n`, which `declares` alone would not see.
 
 ```pseudo | The two loops.
 forStmt():
@@ -345,7 +365,7 @@ breakStmt():
         wrap(m, BreakStmt)
         return
     if label(here)
-            and next is ";" or "}" or ",":
+        and next is ";" or "}" or ",":
         take
     else:
         expr()
@@ -402,32 +422,54 @@ A label needs a statement: `rows: ;` is refused, since `statement` finds none at
 | `val Some(x) = f();` | refused |
 | `if val Some(x) = f() {}` | taken |
 | `if val x = f() {}` | taken: a name fits every value, so the block always runs |
+| `if val x: int = f(); a {}` | refused |
 | `rows: ;` | refused |
 | `match a { 1 => b; 2 => c }` | refused |
 | `match a { 1 => {}; 2 => {} }` | taken |
 
 ## What the compiler reads and refuses
 
-The compiler's parser takes some forms that no program may have. Most are from Go or from older Gloss. It reads them, so that the checker can say what to write today, and tools can rewrite old files. The pseudocode refuses them where they stand, or reads the word as a name: `fallthrough` alone, and `map<string, int>()` as the call of a function `map`, which no program has. A parser of your own may do so too: a program that is right has none of them.
+The compiler's parser takes some forms that no program may have. Most are from Go or from older Gloss. It reads them so that the checker can say what to write today, and so that tools can rewrite old files. A parser of your own needs none of them.
+
+The table has the forms that the pseudocode reads otherwise. It refuses most. In two it finds something else, since `fallthrough` and `map` are names like others to it. `a, b` and `c` stand for anything of their kind. This list is complete: a text that has none of these forms, and none of those in the next two tables, is read in the same way by both, or refused by both. (The four procedures of the grammar count as they stand there, older forms included. You can leave out what is marked `%refused` in them.)
 
 {{check exprs-older}}
-| Form | The compiler's node | The checker says |
-|---|---|---|
-| `switch a { case 1: b(); }` | `SwitchStmt` | `Gloss has no switch` |
-| `fallthrough;` | `FallthroughStmt` | `Gloss has no fallthrough` |
-| `_ = 1 matches 1;` | `MatchesExpr` | `matches compares` |
-| `_ = cast(int) 1.5;` | `CastExpr` | `Gloss has no cast` |
-| `_ = auto_cast 1;` | `CastExpr` | `Gloss has no auto_cast` |
-| `_ = []int([1]);` | `SliceType` | `write List<int>, not []int` |
-| `_ = map<string, int>();` | `NameType` | `write Map<string, int>` |
-| `var a int = 1;` | `VarDecl` | `write a name's type after a colon` |
-| `fn g() {}` | `FnDecl` | `a function is declared at package level` |
-| `_ = mut + 1;` | `NameExpr` | `undefined: mut` |
-| `val (a = 1; b = 2); _ = a + b;` | `DeclGroup` | nothing: it compiles, by a mistake |
+| Form | The compiler's node | The pseudocode | The checker says |
+|---|---|---|---|
+| `switch a { case 1: b(); }` | `SwitchStmt` | refused | `Gloss has no switch` |
+| `fallthrough;` | `FallthroughStmt` | a name | `Gloss has no fallthrough` |
+| `_ = 1 matches 1;` | `MatchesExpr` | refused | `matches compares` |
+| `_ = cast(int) 1.5;` | `CastExpr` | refused | `Gloss has no cast` |
+| `_ = auto_cast 1;` | `CastExpr` | refused | `Gloss has no auto_cast` |
+| `_ = []int([1]);` | `SliceType` | refused | `write List<int>, not []int` |
+| `match a { []int => b() }` | `SliceType` | refused | `write List<int>, not []int` |
+| `_ = map<string, int>();` | `NameType` | a call | `write Map<string, int>` |
+| `var a int = 1;` | `VarDecl` | refused | `write a name's type after a colon` |
+| `fn g() {}` | `FnDecl` | refused | `a function is declared at package level` |
+| `mut fn g() {}` | `FnDecl` | refused | `Gloss has no mut` |
+| `fn g = { a }` | `OverloadDecl` | refused | `cannot be declared inside a function` |
+| `val mut = 1;` | `VarDecl` | refused | `mut is a reserved word` |
+| `val f: fn(int) int = mut => 1; _ = f;` | `ArrowFn` | refused | `mut is a reserved word` |
+| `_ = mut + 1;` | `NameExpr` | refused | `undefined: mut` |
+| `_ = pub.List<int>();` | `TypeExpr` | refused | `undefined: pub.List` |
+| `_ = a.(type);` | `AssertExpr` | refused | `was for a switch on a type` |
+| `a, b <- c;` | `SendStmt` | refused | `Gloss sends with a method` |
+| `_ = <P {a}/>;` | `EmbeddedExpr` | refused | `gives an attribute no name` |
+| `val (a = 1; b = 2); _ = a + b;` | `DeclGroup` | refused | nothing: it compiles, by a mistake |
 
-One of these has a cost for programs that are right. The compiler tests for the type `[]T` before it reads a list. So in `[a] * b`, `[a]?` or `[][b]` it takes the list for the length of a type, and reports a type that is missing. None of the three has a meaning in Gloss anyway.
+Other forms are read by both and refused by the checker, `const a = 1;` in a function or `a[0::1]`.
 
-Two more are faults. `map` and `chan` are words of older Gloss, and good names for a variable today. But after a `(` the compiler takes either for a type, and so it does `map` before a `<`. The pseudocode has no such lines.
+**A list that is taken for a type.** One of the forms has a cost for programs that are right. The compiler tests for the types `[]T` and `[4]T` before it reads a list, by [[rule 19 => look:19]]. If a token of the set [[rule:ElementType]] stands behind the list, or behind an index of it, the list is taken for the length of an array. A `*` is in the set, for a pointer's type begins with it. So `[10, 20][i] * 2` is refused, though it could mean only a product. With parentheses, `([10, 20])[i] * 2`, it is read. The pseudocode has no such test and reads both.
+
+{{check diagnostics}}
+| Statement | The compiler says |
+|---|---|
+| `val a = [10, 20][1] + 2; _ = a;` | accepted |
+| `val a = ([10, 20])[1] * 2; _ = a;` | accepted |
+| `val a = [10, 20][1] * 2; _ = a;` | ``expected `]` `` |
+| `val a = 1; _ = [a] * a;` | `is a type, not a value` |
+
+**`map` and `chan`.** Both are words of older Gloss, and good names for a variable today. But after a `(` the compiler takes either for a type, and so it does `map` before a `<`. These are faults, and the pseudocode reads all of these lines.
 
 {{check diagnostics}}
 | Statement | The compiler says |
@@ -476,8 +518,9 @@ nextClause():
     if here is not "case"
             and here is not "default":
         return false
-    return clause is on or next is not "("
-        and next is not "<"
+    return clause is on
+        or (next is not "("
+        and next is not "<")
 ```
 
 `go`, `goto` and `select` are names to the lexer, and the token after them decides. A send is read by `simple`: `c <- v` starts with an expression, like an assignment.
