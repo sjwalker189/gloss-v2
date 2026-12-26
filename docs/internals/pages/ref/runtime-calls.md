@@ -1,7 +1,7 @@
 title: Runtime functions the compiler calls
 tab: Runtime functions
 chapter: R.10
-need: Reference. The numbers and signatures are made from the source each time the site is; what each function is called for is written by hand, and a program shows it for 124 of them.
+need: Reference. The numbers and signatures are made from the source each time the site is; what each function is called for is written by hand, and a program shows it for 125 of them.
 search: The functions and variables of the Gloss runtime that compiled code refers to, by the number that they have in object files, with the piece of a program that calls each, its signature, its calling convention, and the file of the runtime that has it.
 
 `m[k] = v` is one line of Gloss and a hundred instructions. The compiler does not write them. It writes a call of `runtime.mapassign_fast64`, or of one of five others, and which one follows from the type of the key. Someone who replaces the compiler has to know these names, what they take and give, and when each is meant. Someone who replaces the runtime has to have them all.
@@ -62,7 +62,7 @@ They are called where nothing may be saved first, or where the arguments may be 
 - The names and numbers come from `goobj/builtinlist.gl`, and the signatures are worked out from `typecheck/builtin.gl`, whose types are made one of another by their places in a list. Each file says how many it has, and the check compares.
 - Each signature is compared with the runtime's declaration. The types differ, `*byte` here and `*_type` there, so what is compared is where each argument and each result is: the number of registers, whole or floating, and the bytes used of each. A pointer in place of a number of 8 bytes is not seen. What the runtime does not have at all is a list in the check.
 - The programs `running/main.gl` and `running/unitform.gl` are compiled for the three machines, and the names that the numbers in their objects give are compared with those that the compiler prints for the same relocations.
-- `running/runtimecalls.gl` has a function `mapassign_fast64` that has `m[k] = v` in it, and so on for 124 names. The check compiles it for both processors and looks for the call in each. What depends on the processor is looked for on that one, and four names that need `-d=checkptr` are compiled with it.
+- `running/runtimecalls.gl` has a function `mapassign_fast64` that has `m[k] = v` in it, and so on for 125 names. The check compiles it for both processors and looks for the call in each. What depends on the processor is looked for on that one, and four names that need `-d=checkptr` are compiled with it.
 - The other rows of *Called for* were written by reading the compiler. Of these the check knows less: something in the objects of the tree, or of the pages' programs, refers to the symbol, but not from which construct. No object that it can make has `printhex`, `printquoted`, `printuintptr`, `printcomplex64`, `printcomplex128`, `chanlen`, `chancap`, `block`, `c64equal`, `c64hash`, `c128hash`, `complex128div`, `memhash0`, `f32hash`, `morestackc`, five of the descriptors of types, or a `retpoline` but that of `CX`.
 - Each row of the last table is held to an instruction of the runtime's assembly that uses the register. What a function leaves unchanged is from the comments there.
 
