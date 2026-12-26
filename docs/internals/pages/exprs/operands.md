@@ -58,7 +58,7 @@ After a dot nearly any word is a name: `Member` is [[rule:Word]] with `fn`, `nil
 
 `named` is needed for the `<` alone. Type arguments follow a name, `f<int>` or `list.map<string>`. After a call or an index, `f(a)<b` compares, and nobody has to look for a `>`. After type arguments the question cannot come again: `opensTypes` wants one of [a few tokens](../ref/grammar-rules.md#sets-of-tokens) behind the `>`, and `<` is none of them.
 
-Two pairs of these look alike. `x?.name` is one token, `?.`, and asks an option for a field. `x?` alone returns early if `x` is an error, and `x? .name` with a space is that, followed by a field. The lexer has decided it by the longest match. And `.(` is an assertion of a type, `v.(int)`, though a tuple in parentheses could be meant by nobody there.
+Two pairs of these look alike. `x?.name` is one token, `?.`, and asks an option for a field. `x?` alone leaves the function if `x` is an error or nothing, and `x? .name` with a space is that, followed by a field. The lexer has decided it by the longest match. And `.(` is an assertion of a type, `v.(int)`, though a tuple in parentheses could be meant by nobody there.
 
 A line break before a postfix makes no difference. White space is not looked at, so `f` on one line and `(x)` on the next is a call. That is why every statement needs its `;`.
 

@@ -221,7 +221,7 @@ simple(alone, tests):
         wrap(m, ExprStmt)
 ```
 
-The left side of an assignment is read as expressions, and so are the names after `val` and `var`. The parser takes `f() = 1` and `val a + b = 2`. That only a place can be assigned to, and only a name declared, is a rule about meaning, and [[the checker => 2.12]] has it. The tree shows the checker what was written, so its message can say more than "unexpected `=`".
+The left side of an assignment is read as expressions, so the parser takes `f() = 1`. That only a place can be assigned to is a rule about meaning, and [[the checker => 2.12]] has it. The tree shows the checker what was written, so its message can say more than "unexpected `=`". The names after `val` and `var` are read by `exprs` as well, and each gets a `NameExpr`.
 
 `Assigned` is `=` and all operators that end with it, such as `+=`. The operator stays as a token between the two sides.
 
@@ -270,14 +270,14 @@ ifStmt():
     wrap(m, IfStmt)
 ```
 
-The head needs no parentheses. An expression never goes on with a `{`, as [the page before](ahead.md#five-switches) says, so the brace after a complete expression is the block. One word is an exception. `loop {` in a head could be a loop as a value, and is taken for a variable `loop` and the block. The switch `header` does that.
+The head needs no parentheses. An expression never goes on with a `{`, as [an earlier page](ahead.md#five-switches) says, so the brace after a complete expression is the block. One word is an exception. `loop {` in a head could be a loop as a value, and is taken for a variable `loop` and the block. The switch `header` does that.
 
 `else` belongs to the nearest `if` that is still open. Since every branch is a block with braces, there is never a doubt. A chain of `else if` is an `IfStmt` as the last child of another, and so on: a chain of a thousand is a thousand deep.
 
 A head can do three things:
 
 - `if a < b` has an expression. It is a direct child of the `IfStmt`, without an `ExprStmt`, as `simple` is told by `alone`.
-- `if val n = find(); n > 0` declares first. Then a `;` has to follow, and the condition.
+- `if val n = find(); n > 0` declares first. A `;` and the condition follow.
 - `if val Some(x) = find()` tests: the block runs if the value fits the pattern, and `x` is known in it. This is a [pattern](match.md#patterns), as in the arm of a match.
 
 The last two start alike. `namesFollow` tells them apart by two tokens: a name and then `=`, `,` or `:` is a declaration, and all else a pattern. That holds for the first statement of a head only, which is what `tests` is for. In a statement by itself, `val Some(x) = find();` is refused, since nothing says what happens if it does not fit. `literalPattern` is for a pattern that is a value, `if val 0 = n`, which `declares` alone would not see.
@@ -379,7 +379,32 @@ If it is, and nothing else follows, the name is a plain token in the node. If no
 
 `continue` has no value, and any name after it is a label. Whether there is such a loop is for the checker.
 
-A label needs a statement: `rows: ;` is refused, since `statement` finds none at the `;`. In the arm of a match there are no labels, since `a: ` could not be told from other things there. `arm is off` in `statement` says so.
+A label needs a statement: `rows: ;` is refused, since `statement` finds none at the `;`. Directly in the arm of a match there are no labels: `arm is off`, in `statement`, says so. In a block inside the arm there are.
+
+## Edge cases
+
+{{check grammar-parses}}
+| Input | |
+|---|---|
+| `if a { b(); } c();` | taken |
+| `x = {a: 1} c();` | taken |
+| `if a { 1 } else { 2 } + 3;` | taken: two statements |
+| `a() b();` | refused |
+| `;; a();` | taken |
+| `f() = 1;` | taken: the checker refuses it |
+| `val a + b = 2;` | refused |
+| `x in xs;` | taken: the checker refuses it |
+| `a, b;` | refused |
+| `a, b++;` | refused |
+| `for (k, v) in m {}` | refused |
+| `for ;; {}` | taken |
+| `for a; {}` | refused |
+| `val Some(x) = f();` | refused |
+| `if val Some(x) = f() {}` | taken |
+| `if val x = f() {}` | taken: a name fits every value, so the block always runs |
+| `rows: ;` | refused |
+| `match a { 1 => b; 2 => c }` | refused |
+| `match a { 1 => {}; 2 => {} }` | taken |
 
 ## What the compiler reads and refuses
 

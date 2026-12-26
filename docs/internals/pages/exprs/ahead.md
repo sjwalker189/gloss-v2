@@ -14,7 +14,7 @@ The parser is at a `(`. If a tuple begins here, it has to read expressions. If t
 
 Some parsers read on in one of the two ways, and turn back if it goes wrong. This one never turns back. It looks at the tokens that come, without taking them, answers one question, and then reads in the way that is right. All tokens are in a list, so looking costs a loop and changes nothing.
 
-A question must have the same answer in every parser, for wrong programs as well: a wrong answer gives an error at another place, or a program that means something else. So the rules here are exact. Each is one of the [look-ahead rules](../ref/grammar-lookahead.md) of the grammar, where samples with their answers stand below it. Here they are as programs.
+A question must have the same answer in every parser, for wrong programs as well: a wrong answer gives an error at another place, or a program that means something else. So the rules here are exact. Most are among the [look-ahead rules](../ref/grammar-lookahead.md) of the grammar, where samples with their answers stand below each. Here they are as programs.
 
 ## An arrow function or a parenthesis
 
@@ -183,7 +183,7 @@ The table says all that there is, and it is not quite even. An index, a template
 
 Most questions look at two or three tokens. Four go on to a closing bracket: `closer`, `opensBlock`, `casts` and `opensTypes`. Each token may then be looked at once for every bracket that it is in. In real files that is little. Nested deeply it is not: for a hundred thousand parentheses inside each other the work grows with the square of their number. The compiler's parser is made this way too, and has no limit on the depth.
 
-A parser that has to read hostile input can answer all of these in one pass, before it starts: go over the list once with a stack of open brackets, and note at each opening one where its partner is.
+A parser that has to read hostile input can answer all of these in one pass, before it starts: go over the list once with a stack of open brackets, and note at each opening one where its partner is. It has to do so twice, since `closer` counts round brackets and the others count all three kinds.
 
 ## What can be left out at first
 

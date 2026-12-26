@@ -242,7 +242,7 @@ Of [the statements](statements.md) you need blocks, `return`, `if`, `for x in`, 
 
 ## Why it is made this way
 
-**One procedure for both kinds of match.** The two could be two forms with two nodes. But the checker, which has to see whether every value is covered, treats them alike.
+**One procedure for both kinds of match.** The two share everything but the body of an arm, and have one node, `MatchExpr`. What follows the `=>` tells later stages which it was.
 
 **The parser decides which kind it is, by the place.** So `{ a }` in an arm has one meaning, wherever the value goes later. The other way is to read arms in one manner and let the checker sort it out. Then `{}` would be an object or a block depending on types, and tools that only read the tree, such as the formatter, could not know.
 

@@ -70,16 +70,16 @@ The pseudocode of these pages is a program. The site's check cuts it out of the 
 
 `need` and `refuse` end the work, as far as these pages go. The compiler's parser notes the error and goes on, to find more of them. [[Errors and recovery => 1.9]] is a chapter of its own, and adds nothing to what is said here about files without errors.
 
-Six procedures are not on these pages, because they are the subject of the two chapters before:
+Six procedures are not on these pages, because they are the subject of the two chapters before. The rules of the grammar say what they read, and which nodes they make:
 
-| Procedure | What it reads | In the grammar |
-|---|---|---|
-| `type()` | a type | [[rule:Type]] |
-| `typeArgs()` | `<int, 4>`, with its angle brackets | [[rule:GenericArgs]] |
-| `arrowParameters()` | the parameters of an arrow function, `(a: int, b)` | [[rule:ArrowParams]] |
-| `valueSpec()` | what follows the word in `var n: int = 1`. The type has its colon | [[rule:valueSpec]] |
-| `declaration()` | a declaration that may stand in a function: of a struct, an enum, an interface or a type, and `var` and `const` with a type or with parentheses | [[rule:LocalDecl]] |
-| `channel()` | nothing: it says whether a channel's type starts here. For the base layer only; until you want that, let it say no | [[rule:ChanType]] |
+| Procedure | What it reads |
+|---|---|
+| `type()` | a type: [[rule:Type]] |
+| `typeArgs()` | `<int, 4>`, with its angle brackets: [[rule:GenericArgs]] |
+| `arrowParameters()` | the parameters of an arrow function, `(a: int, b)`: [[rule:ArrowParams]] |
+| `valueSpec()` | what follows the word in `var n: int = 1`, where the type has its colon: [[rule:valueSpec]] |
+| `declaration()` | a declaration that may stand in a function: of a struct, an enum, an interface or a type, and `var` and `const` with a type or with parentheses: [[rule:LocalDecl]] |
+| `channel()` | nothing. It says whether a channel's type starts here, [[rule:ChanType]]. For the base layer only; until you want that, let it say no |
 
 A type may have an expression in it: the length in `Array<int, N * 2>`, or the value of a field. So these procedures call `expr` in their turn.
 
@@ -110,7 +110,7 @@ climb(least):
 
 The `+ 1` makes the operators group from the left. The right side of a `-` may have a `*` in it, but no second `-`. That one ends the inner call, and the outer loop finds it with the first difference already wrapped. If the call were `climb(p)`, then `a - b - c` would be `a - (b - c)`.
 
-```exprs-climb | `climb` at work on the tree on the left at the top. The last column is the list of pieces after each step. A node is in brackets.
+```exprs-climb | `climb` at work on the first tree at the top. The last column is the list of pieces after each step. A node is in brackets.
 3.14 * r * r
 ```
 
