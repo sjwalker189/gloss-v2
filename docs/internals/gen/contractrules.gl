@@ -203,7 +203,8 @@ struct ContractrulesFunc {
 	never: bool = false, // @nowritebarrier
 	root: bool = false, // @nowritebarrierrec
 	wall: bool = false, // @yeswritebarrierrec
-	barrier: string = "", // the place of its first write barrier
+	barrier: string = "", // the place of the write barrier that is put in first
+	order: string = "", // its place among the roots, compared as bytes
 	// What it calls, with the place of the call: first those that it hands
 	// to systemstack, then the others.
 	calls: List<(int, string)> = [],
@@ -215,7 +216,8 @@ fn contractrulesSearch(funcs: List<ContractrulesFunc>) List<string> {
 	var said: List<string> = [];
 	var from: Map<int, (int, string)> = {};
 	var queue: List<int> = [];
-	for i, f in funcs {
+	for i in (funcs.iter() |> enumerate).map(p => p.0).collect().sortedBy((a, b) => text.compare(funcs[a].order, funcs[b].order)) {
+		val f = funcs[i];
 		if f.root {
 			from[i] = (-1, "");
 			queue.push(i);
@@ -255,14 +257,24 @@ fn contractrulesMade(file: string, n: int, start: u64) (string, List<Contractrul
 		seed = seed * 6364136223846793005 + 1442695040888963407;
 		return int(seed >> 33) % k;
 	};
-	var src: List<string> = ["package runtime;", "", "struct T { p: ?*T, n: int, }", "", "var kept: ?*T = None;", "", "@noescape", "fn systemstack(f: fn());", ""];
+	var src: List<string> = ["package runtime;", "", "struct T { p: ?*T, n: int, }", "", "var kept0: ?*T = None;", "var kept1: ?*T = None;", "var kept2: ?*T = None;", "", "@noescape", "fn systemstack(f: fn());", ""];
 	var funcs = List<ContractrulesFunc>([]);
+	// The names are in another order than the functions, and some are
+	// methods. "T" lies between "A9" and "f1".
+	val calls_: List<string> = [];
 	for i in n {
-		funcs.push(ContractrulesFunc(name: `f${i}`));
+		val name = (if draw(3) == 0 { "A" } else { "f" }) + fmt.sprint(draw(100) * n + i);
+		val method = draw(3) == 0;
+		calls_.push(if method { "t." + name } else { name });
+		funcs.push(ContractrulesFunc(name: if method { `(*T).${name}` } else { name }, order: if method { "T " + fmt.sprintf("%04d", i) } else { name }));
 	}
 	for i in n {
-		val kind = draw(12);
-		funcs[i].root = kind == 0 || i == 0;
+		val method = calls_[i].startsWith("t.");
+		if method {
+			src.push("impl T {");
+		}
+		val kind = draw(8);
+		funcs[i].root = kind == 0 || kind == 3 || i == 0;
 		funcs[i].never = kind == 1;
 		funcs[i].wall = kind == 2 && i > 0;
 		src.push("@noinline");
@@ -273,28 +285,33 @@ fn contractrulesMade(file: string, n: int, start: u64) (string, List<Contractrul
 		} else if funcs[i].wall {
 			src.push("@yeswritebarrierrec");
 		}
-		src.push(`fn f${i}(t: *T, n: int) {`);
+		src.push(if method { `fn ${calls_[i][2:]}(&self, t: *T, n: int) {` } else { `fn ${calls_[i]}(t: *T, n: int) {` });
 		var plain: List<(int, string)> = [];
 		var inner = 0;
-		val writes = draw(4) == 0;
+		val writes = if draw(4) == 0 { 1 + draw(7) } else { 0 };
 		val calls = draw(5);
 		for k in calls {
 			val to = draw(n);
-			src.push(if draw(3) == 0 { `	systemstack(fn() { f${to}(t, n - 1); });` } else { `	f${to}(t, n - 1);` });
+			src.push(if draw(3) == 0 { `	systemstack(fn() { ${calls_[to]}(t, n - 1); });` } else { `	${calls_[to]}(t, n - 1);` });
 			if src[len(src) - 1].contains("systemstack") {
 				inner++;
-				funcs.push(ContractrulesFunc(name: `f${i}.func${inner}`, calls: [(to, `${file}:${len(src)}:21`)]));
+				funcs.push(ContractrulesFunc(name: `${funcs[i].name}.func${inner}`, order: "~", calls: [(to, `${file}:${len(src)}:21`)]));
 				funcs[i].calls.push((len(funcs) - 1, `${file}:${len(src)}:2`));
 			} else {
 				plain.push((to, `${file}:${len(src)}:2`));
 			}
-			if writes && k == 0 {
-				src.push("\tt.n = n;", "\tkept = t;");
-				funcs[i].barrier = `${file}:${len(src)}:2`;
+			// (Bit k of writes: stores after the call k. Each group is a row
+			// of its own, and the last row is worked on first.)
+			if writes >> uint(k) & 1 == 1 {
+				src.push("\tt.n = n;");
+				funcs[i].barrier = `${file}:${len(src) + 1}:2`;
+				for w in 1 + draw(3) {
+					src.push(`	kept${w} = t;`);
+				}
 			}
 		}
 		funcs[i].calls.push(...plain);
-		src.push("}", "");
+		src.push(if method { "}}" } else { "}" }, "");
 	}
 	return (text.join(src, "\n") + "\n", funcs);
 }
@@ -324,6 +341,19 @@ fn contractrulesBarriers(s: *Site) Result<List<string>, string> {
 		val real = contractrulesErrors(out);
 		chains += len(real.filter(e => e.contains("\n")).collect());
 		wrong.push(...differ(`the write barriers of ${name}`, contractrulesSearch(funcs), real));
+	}
+	// Which root comes first, where the names and the source say otherwise:
+	// the methods of T before b1, and of these zz before aa; init before both.
+	val head = "package runtime; struct T { p: ?*T } var kept: ?*T = None;\n@noinline fn target(t: *T) { kept = t; }\n";
+	val root = (sig: string) => `@noinline @nowritebarrierrec ${sig} { target(&T()); }` + "\n";
+	val methods = root("fn b1()") + "impl T {\n" + root("fn zz(&self)") + root("fn aa(&self)") + "}\n";
+	val copying = head + "@noinline @nowritebarrier fn g(t: *T, a: List<*T>, b: List<*T>) {\n\tkept = t;\n\t_ = copy(a, b);\n\tkept = t;\n}\n";
+	for i, c in [(head + methods, "called by (*T).zz\n"), (head + methods + root("fn init()"), "called by init.0\n"), (head + root("fn b1()") + root("fn a1()") + root("fn B1()"), "called by B1\n"), (copying, ".gl:5:6: write barrier prohibited\n")] {
+		val dir = contractPlace(s.lab, `contract-order${i}`, c.0)?;
+		val out, _ = contractCompile(s.lab, dir, `contract-order${i}.gl`, "linux/arm64", "runtime", ["-std", "-e"])?;
+		if !out.contains(c.1) {
+			wrong.push(`by the page: ${text.quote(c.1)}, and the compiler says ${text.quote(out)}`);
+		}
 	}
 	if chains < 80 {
 		wrong.push(`only ${chains} of the compiler's errors have a caller`);

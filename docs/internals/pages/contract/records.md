@@ -26,11 +26,12 @@ Every type has a size and an [[alignment => 3.14]]: a value of it begins only at
 | `string`, `any`, `error` | 16 | 8 |
 | `List<T>` | 24 | 8 |
 
-- `?*T` is short for `Option<*T>`, and the figures write it out. The pointer is 0 if there is none.
+- `?*T` is a pointer or `None`, and one word: 0 if there is none.
 - A type with a name of its own, `type guintptr uintptr`, is as large as the one it is made of.
 - An array has the alignment of its elements, and n times their size. The elements stand without gaps, since a size is always a multiple of the alignment.
 - A struct is laid out by the steps below, and its size and alignment count for a field of that type.
-- An enum is a struct of its tag and its slots, which [[the compiler has made of it => 3.2]]. None of the four records holds one by value, but for `?*T`.
+- Any other enum is a struct of slots for the values, and the tag, a `u8`, after them: [the page on calls](calls.md#the-facts-of-a-type) has the rule in short. None of the four records holds one.
+- A struct without fields has the size 0 and the alignment 1.
 
 ## The steps
 
@@ -69,9 +70,18 @@ There is one exception, for 32-bit machines: a type of the name `align64` in `in
 
 {{contract-steps schedt linux/arm64 goidgen npidle | The start of `schedt`, of which there is one, the variable `sched`. The `i32` before `mnext` ends at 72, so nothing is left out; the one before `nmfreed` does as well.}}
 
-The reference pages have all fields with their types, in their order: [`g` and `m`](../ref/task-records.md), [`p` and `schedt`](../ref/scheduler-records.md), and most of the types that these hold. These are the others:
+The reference pages have all fields with their types, in their order: [`g` and `m`](../ref/task-records.md), [`p` and `schedt`](../ref/scheduler-records.md), and most of the types that these hold by value. `pthreadmutex` and `pthreadcond`, in the `mOS` of macOS, are with [the structures of the system](../ref/system-structures.md). A name with a dot in it, such as `mspancache.len` or `chain.tail`, is a field of a struct without a name: lay out the fields with the same first part as a struct of their own, and count it as one field of the record. These are the types that have no table there, at whatever depth:
 
 {{table contract-sizes}}
+
+Three arrays have a name for their length:
+
+{{check contract-lengths}}
+| Name | Length | In |
+| --- | --- | --- |
+| `tlsSlots` | 6 | `m.tls` |
+| `wbBufEntries` | 512 | `wbBuf.buf` |
+| `gc.NumSizeClasses` | 68 | `gcWork.stats` |
 
 With these the steps give every offset on every machine. Where do the machines differ?
 

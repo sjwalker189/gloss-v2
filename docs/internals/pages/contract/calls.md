@@ -129,7 +129,7 @@ After most calls the code goes on. After these it does not, and the compiler end
 | `panicunsafeslicelen`, `panicunsafeslicenilptr`, `panicunsafestringlen`, `panicunsafestringnilptr` | by `unsafe.slice` and `unsafe.string` |
 | `block`, `panicrangestate`, `panicSimdImm` | by nothing in a program of today |
 
-While the package `runtime` is compiled, a call of `throw` ends a block too.
+In the packages of [the back end's list](rules.md#which-packages) a call of a function with the name `throw` ends a block too.
 
 ## Which function a construct needs
 
@@ -159,6 +159,8 @@ The choice asks for five things. The first three are the [[size, the alignment a
 | `Named` | 16 | 8 | yes | interface | `8` `8` |
 | `List<int>` | 24 | 8 | yes | none | `8` `8` `8` |
 | `Map<int, int>`, `fn()` | 8 | 8 | yes | none | `8` |
+| `Shape` | 24 | 8 | no | special | `f8` `f8` `1` |
+| `Side` | 1 | 1 | no | special | `1` |
 
 `Named` stands for any interface with methods, and `*int`, `List<int>` and the rest for all of their kind. The facts of a type that is made of others:
 
