@@ -511,7 +511,7 @@ TEXT runtime·syscallN_trampoline(SB),NOSPLIT,$16
 	// R5: &args[8]
 	// R6: loop counter, from 0 to (n-8)*8
 	// R7: scratch
-	// R8: copy of RSP - (R2)(RSP) assembles as (R2)(ZR)
+	// R8: copy of RSP - RSP cannot be the index of (R2)(RSP)
 	SUB	$8, R0, R4
 	LSL	$3, R4
 	ADD	$(8*8), R12, R5
