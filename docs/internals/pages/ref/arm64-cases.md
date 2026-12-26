@@ -127,7 +127,7 @@ def store(w) {
 def plain(w) { if width(w) == 64 { 3 } else { 2 } }
 ```
 
-```arm64-def | The 8 bits for a floating-point constant, from the 64 bits of the number: its sign, one bit of the exponent, and the six bits after that part of the exponent which all such numbers share. These are the 256 numbers `n/16 * 2^e`, with `n` from 16 to 31 and `e` from -3 to 4, and their negatives. 2.0 is one of them, but never comes here: [it is put into a symbol](arm64.md#the-five-places).
+```arm64-def | The 8 bits for a floating-point constant, from the 64 bits of the number: its sign, one bit of the exponent, and the six bits after that part of the exponent which all such numbers share. These are the 256 numbers `n/16 * 2^e`, with `n` from 16 to 31 and `e` from -3 to 4, and their negatives. For 2.0 all 8 bits are 0.
 def float8(b) {
 	must b & (1<<48 - 1) == 0
 	must b>>54 & 0x1ff in [0x100, 0x0ff]

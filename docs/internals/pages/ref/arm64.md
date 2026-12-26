@@ -44,7 +44,7 @@ Register 28 is written `g` and register 18 `R18_PLATFORM`; the names `R28` and `
 Before the search, a few instructions are rewritten:
 
 - `$0` becomes `ZR` in `MOVD`, `MOVW`, `MOVWU`, `MOVH`, `MOVHU`, `MOVB`, `MOVBU`, `ADC` and `SBC` in all their forms, and `MSR`; and `$(0.0)` in `FMOVS` and `FMOVD`.
-- Another floating-point constant that does not [fit 8 bits](arm64-cases.md#helpers), and also `$(2.0)`, whose 8 bits are all 0, and any constant of `VMOVS`, `VMOVD` and `VMOVQ`, is put into a [[symbol]], and the operand becomes that symbol. For `FMOVS` the number is rounded to 32 bits, and one that becomes 0 by this is `ZR` too.
+- Another floating-point constant that does not [fit 8 bits](arm64-cases.md#helpers), and any constant of `VMOVS`, `VMOVD` and `VMOVQ`, is put into a [[symbol]], and the operand becomes that symbol. For `FMOVS` the number is rounded to 32 bits, and one that becomes 0 by this is `ZR` too.
 - A register shifted by `<<`, beside an `RSP` in `reg` or `to`, becomes an extended register: its class is `EXTREG` and not `SHIFT`.
 - `RET` always gets the form `(R30)`, or that of the register it names. `B`, `BL` and `RET` with a symbol get the class of a place in the code. A `RET` in a function with a [[frame]] becomes several instructions ([[5.8 => 5.8]]), of which the return is the last.
 - With `-dynlink`, what other files may define is reached through a table of addresses. `MOVD $·a(SB)` with an offset becomes two instructions, and so does a load or store of a symbol. Symbols with `<>` and variables of the thread are left as they are.
