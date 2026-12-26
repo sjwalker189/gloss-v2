@@ -91,7 +91,8 @@ is held to is in the last column.
 | `nodes-classes` | check | the classes that a name can have | the source |
 | `nodes-closures` | check | names of functions that have none | the page's rule |
 | `nodes-declared` | check | parameters, results, variables that are added, and the names in `dcl` | the same |
-| `nodes-forms` | check | operations, the source text of a node whose fields are names, and the flags or missing fields it needs | the second printer, which is held to the compiler's |
+| `nodes-forms` | check | operations, the source text of a node whose fields are names, and the flags or missing fields it needs. Every operation with a form has a row, and every flag that changes it | the second printer, which is held to the compiler's |
+| `nodes-functions` | check | functions of `running/nodesnames.gl`, and the names that the back end gives them | the compiler |
 | `nodes-levels` | check | how tightly each operation binds | the source |
 | `nodes-same` | check | the operations of two equal expressions | the operations that the function of the source names |
 | `nodes-titles` | check | the titles of `-W=2` | the compiler |

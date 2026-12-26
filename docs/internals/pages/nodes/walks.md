@@ -79,12 +79,13 @@ This goes into the inner function at the moment its `OCLOSURE` is met. What come
 
 ## Changing a tree
 
-A step that replaces nodes needs to write into the fields. `editChildren(n, edit)` puts `edit(c)` in the place of each part `c`, in the same order as `children`, with `init` first, and without the hidden fields. Again there is a second function for those.
+A step that replaces nodes needs to write into the fields. `editChildren(n, edit)` puts `edit(c)` in the place of each part `c`, in the same order as `children`, with `init` first, and without the hidden fields. Again there is a second function, `editChildrenWithHidden`, which edits those too, in the order of `childrenWithHidden`.
 
 ```pseudo | A step that turns x + 0 into x, wherever it stands.
 simplify(n):
     editChildren(n, simplify)
-    if n.op is ADD, and n.y a constant 0:
+    if n.op is ADD, and n.y a LITERAL
+            that is a number equal to 0:
         return n.x
     return n
 ```
@@ -132,11 +133,14 @@ outerValue(n):
         else if n.op is INDEX, and
                 the type of n.x an array:
             n = n.x
+        else if n.op is XDOT, or INDEX and
+                n.x has no type:
+            stop the compiler
         else:
             return n
 ```
 
-It goes on through a field of a struct, an element of an array, parentheses, and a conversion that changes nothing. It stops at everything else, so at `ODOTPTR`, `ODEREF` and the element of a list, whose memory is behind a pointer. If the result is an `ONAME`, the write changes that variable. An `OXDOT` is a mistake here: before typing nobody knows whether it goes through a pointer.
+It goes on through a field of a struct, an element of an array, parentheses, and a conversion that changes nothing. It stops at everything else, so at `ODOTPTR`, `ODEREF` and the element of a list, whose memory is behind a pointer. If the result is an `ONAME`, the write changes that variable. The last case is a mistake of whoever asks: before typing nobody knows whether the way goes through a pointer.
 
 ## What has an address
 
@@ -148,7 +152,7 @@ It goes on through a field of a struct, an element of an array, parentheses, and
 | `ONAME` | yes, but not a function, of the class `PFUNC` |
 | `ODEREF`, `ODOTPTR`, `OLINKSYMOFFSET` | yes |
 | `ODOT` | if `x` has one |
-| `OINDEX` | of an array: if `x` has one. Of a string: no. Of a list: yes |
+| `OINDEX` | of an array: if `x` has one. Of a string: no. Of anything else, a list or a pointer, or if `x` has no type yet: yes |
 | any other | no |
 
 So `f().x` has none, and `f()[i]` has one if `f` gives a list. The conversion `OCONVNOP` has none, though it is looked through by the question above: `outerValue` asks what changes, and this one asks what may be written after `&`.
@@ -159,7 +163,7 @@ So `f().x` has none, and `f()[i]` has one if `f` gives a list. The conversion `O
 
 - `ONIL` is.
 - An `OLITERAL` is if its value is the empty string, false, or a number equal to 0. A complex number is if both parts are 0.
-- An `OARRAYLIT` is if all its elements are, and for an `OKEY` among them its `value` is asked. An `OSTRUCTLIT` is if the `value` of each of its fields is. Without elements both are.
+- An `OARRAYLIT` is if all its elements are, and for an `OKEY` among them its `value` is asked. An `OSTRUCTLIT` is if the `value` of each of its fields is. Without elements both are. The value of a key is never missing in a finished tree. If your trees can lack one, say no.
 - Nothing else is. An `OSLICELIT` without elements is a list, and not the nil list. A variable that holds 0 is no zero value here, since its value is not known from the node.
 
 ## Whether two expressions are one
@@ -167,14 +171,14 @@ So `f().x` has none, and `f()[i]` has one if `f` gives a list. The conversion `O
 In `x.list = append(x.list, v)` it would be good to know that both sides are the same place: then the list grows where it is, and only what has changed is written back. `sameSafeExpr(l, r)` says that `r` may be replaced by the value of `l`. For this they have to be written alike, and computing them once in place of twice must make no difference. The two are assumed to stand in one statement, so nothing changes a variable between them.
 
 1. As long as `l` is an `OCONVNOP`, take its `x`. The same for `r`.
-2. If the operations differ, or the types are not [[identical => 3.13]], the answer is no.
+2. If the operations differ, or the types are not [[identical => 3.13]], the answer is no. Two nodes that both have no type yet go on, and one with a type and one without do not.
 3. Otherwise the operation decides:
 
 {{check nodes-same}}
 | Operation | They are one if |
 | --- | --- |
 | `ONAME` | it is the same node |
-| `ODOT`, `ODOTPTR` | the field is the same symbol, and so are both `x` |
+| `ODOT`, `ODOTPTR` | both have a symbol in `sel`, it is the same one, and both `x` are one |
 | `ODEREF`, `ONOT`, `OBITNOT`, `OPLUS`, `ONEG` | both `x` are one |
 | `OCONV` | the type is a number or `bool`, and both `x` are one |
 | `OINDEX`, `OINDEXMAP` | both `x` are one, and both `index` |
@@ -183,7 +187,9 @@ In `x.list = append(x.list, v)` it would be good to know that both sides are the
 | `ONIL` | always |
 | any other | never |
 
-`never` stands for much that is equal in truth. `a < b` is not in the list, nor is `len(x)`, and `a + b` and `b + a` are two. The answer no is always safe. A call is no because it may change something, and `[]byte(s)` because each must give a list of its own.
+If your trees can lack a part, the answer is no.
+
+*Never* stands for much that is equal in truth. `a < b` is not in the list, nor is `len(x)`, and `a + b` and `b + a` are two. The answer no is always safe. A call is no because it may change something, and `[]byte(s)` because each must give a list of its own.
 
 An index that is out of range panics, and it is in the list all the same: the program panics either way.
 

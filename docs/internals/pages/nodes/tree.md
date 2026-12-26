@@ -11,7 +11,7 @@ The front end leaves the back end a file, [[the unit => 3.5]]. It has the functi
 
 So the back end reads the unit into a **tree** in memory. Each thing that computes or does something is a **node**, and points to the nodes that it is made of. The steps of this part then change the tree: calls are replaced by the bodies of what they call, a loop over a list becomes a loop over a number, a `match` becomes comparisons. [[The last of them => 4.8]] reads the tree of a function once and makes [[SSA]] of it.
 
-This is another tree than [[the one the parser makes => 1.4]]. That one has every comma of the source, and a node for `(r)` that says nothing about its type. This one is small and typed. It has no enums, matches or templates, for the front end has put simpler things in their place. In `area` the enum has become a struct with the fields `_tag`, `_0` and `_1`, and the `match` a switch over `_tag`.
+This is another tree than [[the one the parser makes => 1.4]], whose [kinds](../ref/node-kinds.md) and [views](../ref/node-views.md) have reference pages of similar names. That one has every comma of the source, and a node for `(r)` that says nothing about its type. This one is small and typed. It has no enums, matches or templates, for the front end has put simpler things in their place. In `area` the enum has become a struct with the fields `_tag`, `_0` and `_1`, and the `match` a switch over `_tag`.
 
 ## What comes in and what goes out
 
@@ -154,17 +154,34 @@ Some nodes are finished when they are made, because all is known. Whoever makes 
 | `newNilExpr` | `ONIL` | what is given, never none |
 | `newTypeNode` | a type as a node | the type itself |
 | `newAddrExpr` | the address of something | a pointer to the type of the operand |
-| `newLinksymOffsetExpr` | a place in a global variable | what is given |
+| `newLinksymOffsetExpr` | a place in a global variable. It is the one node that does not keep the place in the source that it is given: it has none | what is given, never none |
 | `newFunc` | a function | that of its name |
 | `newClosureFunc` | the `OCLOSURE` for a function without a name | that of the function |
 | `initExpr` | a conversion that only carries `init`, [see below](#statements-that-run-first) | that of the operand |
 
-**An address** does more than the others, and forgetting it makes wrong code. `newAddrExpr(x)`:
+**An address** does more than the others, and forgetting it makes wrong code: a variable whose address is taken may change without an assignment that names it, so it cannot live in a register. The maker of the address leaves that in the flag `Addrtaken` of the variable.
 
-1. `x` must be typed already.
-2. If `x` is an `OARRAYLIT`, `OMAPLIT`, `OSLICELIT` or `OSTRUCTLIT`, the node is an `OPTRLIT`: a new value and its address. Go on with 4.
-3. Otherwise it is an `OADDR`. Find [the variable that `x` is a part of](walks.md#the-variable-behind-a-place). If there is one, an `ONAME`, set its flag `Addrtaken`. From now on it may change without an assignment that names it, so it cannot live in a register. If it is a closure's copy of a variable around it, and is not known to be captured by value, set the flag of the original too.
-4. The type is a pointer to the type of `x`, and the state is 1.
+```pseudo | newAddrExpr: the address of x. outerValue finds the variable that x is a part of, and canonical the one that a closure's copy stands for.
+newAddrExpr(place, x):
+    x must be typed (1)
+    if x.op is ARRAYLIT, MAPLIT,
+            SLICELIT or STRUCTLIT:
+        n = a PTRLIT of x, at place
+    else:
+        n = an ADDR of x, at place
+        v = outerValue(x)
+        if v.op is NAME:
+            v.Addrtaken = yes
+            o = canonical(v)
+            if v.IsClosureVar, and
+                    not o.Byval:
+                o.Addrtaken = yes
+    n.type = pointer to x.type
+    n.typecheck = 1
+    return n
+```
+
+`OPTRLIT` is a new value and its address in one, so no variable is marked. [`outerValue`](walks.md#the-variable-behind-a-place) goes from `v.f[2]` to `v`. [`canonical`](names.md#variables-of-a-closure) gives a variable itself, unless it is the copy that a closure has of a variable around it: then it gives the original. That one is marked as well, for the closure then has to hold its address. If the closure is already known to hold the value, `Byval`, only the copy is marked.
 
 {{check nodes-address}}
 | `x` | The node | `Addrtaken` is set |
@@ -311,7 +328,7 @@ A node takes {{m nodes.smallest}} bytes at least, for a declaration, and {{m nod
 
 The tree is made by [[the reader => 3.20]], and there is no use in testing it before there is one. What can be tested before is what this page is about, with trees that you make by hand:
 
-- for each struct, set each number from 0 to 150. Those that the [reference table](../ref/tree-operations.md#the-operations) names have to be taken, and all others refused;
+- for each struct that can change its operation, set each number from 0 to 150. Those that the [reference table](../ref/tree-operations.md#the-operations) names have to be taken, and all others refused;
 - `initExpr` on each of the four shared operations, on a name twice, and on a node that has an `init` already;
 - the address of a variable, of a field of a variable, of an element of an array, of an element of a list, and of a struct written out. The first three set `Addrtaken`, the last two do not.
 
