@@ -244,8 +244,10 @@ fn contractstatesBroken(s: ContractstatesSnapshot) List<(int, string)> {
 	var out: List<(int, string)> = [];
 	val value = (all: Map<string, Map<string, string>>, id: string, name: string) => all.get(id).andThen(v => v.get(name)).unwrap("");
 	for id, p in s.processors {
-		// 1: a processor has a thread just if it is running, and they have each other.
-		if (p["status"] == "1") != (p["m"] != "nil") || p["m"] != "nil" && value(s.threads, p["m"], "p") != id {
+		// 1: a processor has a thread just if it is running, and they have
+		// each other. One keeps its thread while all are stopped.
+		val keeps = p["status"] == "3" && s.head.get("gcwaiting") == Some("true");
+		if (p["status"] == "1") != (p["m"] != "nil") && !keeps || p["m"] != "nil" && value(s.threads, p["m"], "p") != id {
 			out.push((1, "P" + id));
 		}
 	}
@@ -270,8 +272,12 @@ fn contractstatesBroken(s: ContractstatesSnapshot) List<(int, string)> {
 		if g["m"] != "nil" && value(s.threads, g["m"], "curg") != id {
 			out.push((2, "G" + id));
 		}
-		// 3: just a task that runs or is in a system call has a thread.
-		if (g["status"] == "2" || g["status"] == "3") != (g["m"] != "nil") {
+		// 3: just a task that runs or is in a system call has a thread. One
+		// that waits or whose stack is copied may keep it, if they have each
+		// other, and a record for C has one. (Without the bit _Gscan.)
+		val state = int.parse(g["status"]).unwrap(0) & 4095;
+		val keeps = (state == 4 || state == 8) && g["m"] != "nil" && value(s.threads, g["m"], "curg") == id;
+		if (state == 2 || state == 3 || state == 11) != (g["m"] != "nil") && !keeps {
 			out.push((3, "G" + id));
 		}
 		if g["lockedm"] != "nil" && value(s.threads, g["lockedm"], "lockedg") != id {
@@ -317,6 +323,51 @@ fn contractstatesRecorded() Result<ContractstatesSnapshot, string> {
 	return Ok(contractstatesRead((fs.readText("running/contract-snapshot.txt").mapErr(e => e.error())?).lines().filter(l => !l.startsWith("#")).collect()));
 }
 
+// contractstatesMistakes changes the recorded snapshot: each change with
+// the rules that are broken after it, none for the exceptions.
+fn contractstatesMistakes(was: string) List<string> {
+	val p0, p1 = "P0: status=0 schedtick=4 syscalltick=0 m=nil", "P1: status=1 schedtick=6 syscalltick=2 m=0";
+	var wrong: List<string> = [];
+	for c in [
+		([(p1, "P1: status=0 schedtick=6 syscalltick=2 m=0")], "1 6"),
+		([(p1, "P1: status=1 schedtick=6 syscalltick=2 m=2")], "1"),
+		([(p0, "P0: status=1 schedtick=4 syscalltick=0 m=nil")], "1 6"),
+		([("G21: status=2() m=0", "G21: status=2() m=nil")], "2 3"),
+		([("M0: p=1 curg=21", "M0: p=1 curg=23")], "2"),
+		([("G21: status=2()", "G21: status=1()")], "3"),
+		([("G1: status=4(sleep) m=nil", "G1: status=4(sleep) m=3")], "2 3"),
+		([("G1: status=4(sleep) m=nil lockedm=nil", "G1: status=4(sleep) m=nil lockedm=3")], "4"),
+		([("spinning=false blocked=false lockedg=nil\n  G1:", "spinning=true blocked=false lockedg=nil\n  G1:")], "5"),
+		([("threads=4", "threads=5")], "6"),
+		([("  P0:", "  P1:")], "6"),
+		([("  G17:", "  G1:")], "6"),
+		// The exceptions.
+		([("G21: status=2()", "G21: status=4(GC assist marking)")], ""),
+		([("G21: status=2()", "G21: status=4098()")], ""),
+		([("G21: status=2()", "G21: status=8()")], ""),
+		([("gcwaiting=false", "gcwaiting=true"), ("idleprocs=1", "idleprocs=0"), ("P0: status=0", "P0: status=3"), ("P1: status=1", "P1: status=3")], ""),
+		([("idleprocs=1", "idleprocs=0"), ("P0: status=0", "P0: status=3"), ("P1: status=1", "P1: status=3")], "1"),
+	] {
+		var made = was;
+		for r in c.0 {
+			if !made.contains(r.0) {
+				wrong.push(`running/contract-snapshot.txt has no ${text.quote(r.0)} to change`);
+			}
+			made = made.replace(r.0, r.1);
+		}
+		var broken: List<string> = [];
+		for b in contractstatesBroken(contractstatesRead(made.trimEnd().lines().collect())) {
+			if !broken.contains(fmt.sprint(b.0)) {
+				broken.push(fmt.sprint(b.0));
+			}
+		}
+		if text.join(broken, " ") != c.1 {
+			wrong.push(`with ${c.0} the rules ${text.join(broken, " ")} are broken, and it should be ${c.1}`);
+		}
+	}
+	return wrong;
+}
+
 // contractstatesSnapshots holds the recorded snapshot to the page's rules,
 // and those of new runs on this machine. A snapshot is taken while other
 // threads run, so one in which something is changing just then is asked for again.
@@ -324,6 +375,7 @@ fn contractstatesSnapshots(s: *Site) Result<List<string>, string> {
 	val was = contractstatesRecorded()?;
 	val say = (what: string, b: List<(int, string)>) => b.map(x => `${what} breaks rule ${x.0} for ${x.1}`).collect();
 	var wrong = say("running/contract-snapshot.txt", contractstatesBroken(was));
+	wrong.push(...contractstatesMistakes(was.text));
 	val kinds = (x: ContractstatesSnapshot) => x.tasks.values().map(g => g["status"] + " " + g["reason"]).collect().sortedBy(text.compare);
 	val file = s.lab.executable(contractstatesProgram, s.lab.host, [])?;
 	var good = 0;

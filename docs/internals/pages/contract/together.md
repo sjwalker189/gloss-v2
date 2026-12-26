@@ -31,16 +31,14 @@ sched.4 -> m : idle
 
 Six rules hold whenever nobody is just changing something. They are what the figure at the top shows, and the site's check holds that figure and new runs of the program to them.
 
-1. A processor has the state 1, running, just if a thread has it, and then the two have each other: `p.m` is the thread, and `m.p` the processor.
+1. A processor and its thread have each other: `p.m` is m just if `m.p` is p. A processor has a thread just if its state is 1, running. One exception: when all are stopped, `gcwaiting` is true and all have the state 3, also the one whose thread stopped them, and that one keeps its thread.
 2. The thread of a task and the task of a thread have each other: `g.m` is m just if `m.curg` is g.
-3. A task has a thread just if its state is running or "in a system call".
+3. A task has a thread if its state is running (2) or in a system call (3), and else none. Two exceptions: a task whose stack is being copied (8), or that [only says that it waits](#the-states-of-a-task) (4), still has its thread, and then rule 2 holds for the two; and a record for a thread of C (11) has that thread. `_Gscan`, 0x1000, is not counted.
 4. A task and a thread that are tied to each other name each other: `g.lockedm` and `m.lockedg`.
 5. A thread that looks for work, `m.spinning`, runs no task.
-6. The counts in `sched` agree with the records: there are as many processors with the state idle as `npidle` says, as many processors in all as `gomaxprocs`, and as many threads as were made and have not ended. Each record is there once.
+6. The counts in `sched` agree with the records: there are as many processors with the state idle as `npidle` says, as many processors in all as `gomaxprocs`, and as many threads as were made and have not ended. No processor, thread or task is there twice.
 
 In the figure the thread 0 has the processor 1 and runs the task 21. The processor 0 is idle: nothing is ready to run. The thread 1 never has a processor. It is the [[monitor]], which looks after the others, and holds two locks just now, to print this. The thread 2 sleeps until somebody needs it. The thread 3 waits in the system for the next event or the time when a sleeping task is due.
-
-There are two exceptions. When all processors are stopped for the collector, they have the state 3, also the one whose thread stopped them. And a task whose stack is being copied, or that [only says that it waits](#the-states-of-a-task), still has its thread.
 
 A thread also has **a task of its own**, `m.g0`. It is a record of the type `g`, but not a task that could wait or be passed on: it stands for the thread's own stack, and the code of the scheduler runs there. When the runtime says "the current task" while it chooses the next one, this is it. A second one, `m.gsignal`, has the [[signal stack]].
 
@@ -68,7 +66,7 @@ A thread also has **a task of its own**, `m.g0`. It is a record of the type `g`,
 | `_Gpreempted` | `_Gwaiting` | `suspendG` | the one who asked takes over the duty to wake it |
 | `_Grunning` | `_Gscanrunning` | `suspendG` | for a moment, to write the request to stop |
 | `_Gscanrunning` | `_Grunning` | `suspendG` | the request is written |
-| `_Grunning` | `_Gwaiting` | `stopTheWorldWithSema`, `forEachP`, `gcMarkTermination`, `gcBgMarkWorker`, `markroot`, `gcAssistAlloc1`, `traceAdvance`, `writeheapdump_m`, `debugCallWrap` | see below |
+| `_Grunning` | `_Gwaiting` | `stopTheWorldWithSema`, `forEachP`, `gcMarkTermination`, `gcBgMarkWorker`, `markroot`, `gcAssistAlloc1`, `traceAdvance`, `writeheapdump_m`, `debugCallWrap` | it does not wait at all: it goes on working on the stack of its thread, and only says so. See below |
 | `_Gwaiting` | `_Grunning` | `stopTheWorldWithSema`, `forEachP`, `gcMarkTermination`, `gcBgMarkWorker`, `markroot`, `gcAssistAlloc1`, `traceAdvance`, `writeheapdump_m`, `coroswitch_m` | and back. In `coroswitch_m` it is the first of two tries to take the other task |
 | `_Gwaiting` | `_Gleaked` | `findTaskLeaks` | nothing can wake it any more |
 | `_Gleaked` | `_Gwaiting` | `findTaskLeaks`, `allGsSnapshotSortedForGC` | the question is asked anew |
@@ -84,7 +82,8 @@ No state is written with a plain store, but always by [[compare-and-swap]]. Two 
 
 ```pseudo | cas(x, old, new) is one atomic step: if x is old, it becomes new and the answer is yes. The lowest 12 bits are the state, and _Gscan is 0x1000.
 change(g, old, new):
-    -- neither has _Gscan, and they differ
+    if old or new has _Gscan, or they are
+            the same: stop the program
     until cas(g.atomicstatus, old, new):
         if old is _Gwaiting and the state
                 is _Grunnable now:
@@ -93,6 +92,9 @@ change(g, old, new):
         wait a little, longer each time
 
 claim(g, s):
+    if s is not ready, running, waiting,
+            in a system call, 10 or 11:
+        stop the program
     return cas(g.atomicstatus,
                s, s + _Gscan)
 
@@ -104,7 +106,7 @@ release(g, s):
 
 `_Gscan` is a **lock on the stack**. Whoever has set it may read the stack, move it, or take the processor away from a task in a system call. The state below it stays, and any `change` waits until the bit is gone. So a task that is made ready while the collector reads its stack is made ready a little later. `claim` may be used on tasks that do not run: ready, waiting, in a system call. For a running one the bit means only "hold still while I write a request".
 
-`change` spins for 5 microseconds and then calls the system to let another thread run, since the bit is never held long.
+`change` spins for 5 microseconds, since the bit is never held long. After that it asks the system to let another thread run, and again after every 2.5 microseconds.
 
 | State | Whose the stack is |
 | --- | --- |
@@ -119,15 +121,17 @@ release(g, s):
 A task passes from one thread to another without either knowing the other. The order of the steps is what makes this safe.
 
 ```pseudo | What a thread m does on its own stack. The rest of choosing a task is in chapter 8.11.
-run(g):                -- g is ready, and
-                       -- in no queue now
+-- g is ready, and in no queue now.
+-- new: it gets a new time to run
+run(g, new):
     m.curg <- g
     g.m <- m
     change(g, _Grunnable, _Grunning)
     g.waitsince <- 0
     g.preempt <- false
     g.stackguard0 <- g.stack.lo + 928
-    p.schedtick <- p.schedtick + 1
+    if new:
+        p.schedtick <- p.schedtick + 1
     load the registers in g.sched
 
 park(g, unlock):       -- g ran until now
@@ -136,7 +140,7 @@ park(g, unlock):       -- g ran until now
     m.curg <- none
     if unlock says that the wait is over:
         change(g, _Gwaiting, _Grunnable)
-        run(g), in the time it has
+        run(g, no)     -- does not return
     choose another task
 
 yield(g):
@@ -147,9 +151,9 @@ yield(g):
     choose another task
 ```
 
-**The links are set before the state says "running", and cut before anyone can find the task again.** In `yield` it is put into the queue last. In `park` the task is already in some list, a channel's for example, where another thread could find it and run it, while this one is still clearing `g.m`. That is why the lock of that list is held until now. `unlock` is a function that the waiting code hands over, and it is called here, on another stack, when the task has let go of everything. `m.waitunlockf` and `m.waitlock` carry it there.
+**The links are set before the state says "running", and cut before anyone can find the task again.** So while `change` in `run` still waits for somebody's `_Gscan`, `m.curg` and `g.m` are set and the state is "ready". In `yield` it is put into the queue last. In `park` the task is already in some list, a channel's for example, where another thread could find it and run it, while this one is still clearing `g.m`. That is why the lock of that list is held until now. `unlock` is a function that the waiting code hands over, and it is called here, on another stack, when the task has let go of everything. `m.waitunlockf` and `m.waitlock` carry it there.
 
-`p.schedtick` counts the times that are given out. It stays as it is if a task goes on in the time that it had, or in that of the task before it. The monitor reads this number to find a task that has run for 10 milliseconds.
+`p.schedtick` counts the times that are given out. `new` is no if a task goes on in the time that it had, as in `park`, or in that of the task before it. The monitor reads this number to find a task that has run for 10 milliseconds.
 
 ## The states of a processor
 
@@ -161,7 +165,7 @@ yield(g):
 | `_Pgcstop` | `gcstopm`, `handoffp`, `stopTheWorldWithSema`, `entersyscallHandleGCWait`, `p.init`, `syscallingThread.releaseP` | all have to stand still |
 | `_Pdead` | `p.destroy` | there are fewer now. The record stays |
 
-```pseudo | A thread takes a processor and gives it back. Both are done with the thread's own m, and with a p that nobody else can reach.
+```pseudo | A thread takes a processor and gives it back. Both are done with the thread's own m, and with a p that nobody else can reach. A processor that is stopped or dead cannot be taken: it has to be made idle first.
 take(m, p):
     if m.p is not 0 or p.m is not 0 or
             p.status is not _Pidle:
@@ -340,6 +344,6 @@ Keep the distinction between a thread and its `g0` from the start. Code that cho
 
 ## How to test your own
 
-- **A snapshot.** Write the function that prints all records, first of all. It is needed more often than any other. Then hold what it prints to the six rules, by a program: the site's check has one of about sixty lines. In a snapshot that is taken while others run a line may be older than the next, so do it at a time when the program is quiet, as with the figure.
+- **A snapshot.** Write the function that prints all records, first of all. It is needed more often than any other. Then hold what it prints to the six rules, by a program: the site's check has one of about sixty lines, and tries it on snapshots with a mistake for each rule and with each exception. In a snapshot that is taken while others run a line may be older than the next, so do it at a time when the program is quiet, as with the figure.
 - **Forbidden changes.** Let `change` refuse a pair of states that is not in the table.
 - **Races.** Tasks that wake each other through channels, more threads than cores, a stop of all at every tenth allocation. Leave the checks of `take` and `give` in the finished runtime: they cost two comparisons, and a processor with two threads is found at once.
