@@ -141,3 +141,13 @@ is held to is in the last column.
 | `tree-moves` | fence | moves of the builder, each on a line, and the dump of what they make of the text behind the name | the second builder |
 | `tree-steps` | fence | the moves that make the first node of a kind, with what is pending after each: `tree-steps KIND [bytes]` | the same, with moves worked out from the compiler's tree |
 | `tree-view` | fence | what the functions of a view give for a piece of code: `tree-view FnDecl` | the compiler's views |
+| `decls-answers` | check | a sample with a § before a token, and what a procedure of the pages answers there; its name follows | the pseudocode of 1.5 and 1.6, run |
+| `decls-base` | check | directories, and whether files in them have channels, `unsafe` in a type, and fields without a name | every file of the tree |
+| `decls-files` | check | a whole file, and "taken" or "refused" | the parser, and the pseudocode, run |
+| `decls-without` | check | a file, and what comes of it with the compiler's parser and with the pages' without the lines that can be left out | the parser, and the pseudocode, run |
+| `decls-today` | directive | `{{decls-today PROC \| CAPTION}}`: a procedure without its lines for older Gloss | the pseudocode |
+| `decls-shapes` | check | a type, and the kinds of the nodes in its tree | the parser, and the pseudocode of 1.6 |
+| `decls-state` | check | the variables that the parser of 1.5 keeps | the pseudocode |
+| `decls-scan` | fence | `decls-scan PROC VARIABLE...`: what a look ahead does at each token of a sample, from the § on | the pseudocode, run |
+| `decls-steps` | fence | which procedure reads which token of a sample | the same |
+| `decls-tree` | fence | a sample, and its tree from the first node of a kind on | the parser; the pseudocode has to give the same |
