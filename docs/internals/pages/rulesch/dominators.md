@@ -9,7 +9,7 @@ search: How the Gloss compiler orders the blocks of a function and finds which b
 
 A compiler asks one question again and again: if this value is worked out in block a, is it there in block b? It is, if there is no way to b that leaves a out. Then a **dominates** b. Every block dominates itself, and the entry dominates all that can be reached.
 
-In the figure `b4` dominates `b6`, but `b11` does not: a way leads from `b5` through `b12`. In a function of ten blocks one sees this. A program needs a rule, and one that is quick, because nearly every pass over [[SSA]] asks.
+In the figure `b4` dominates `b6`, but `b11` does not: a way leads from `b5` through `b12`. In a function of eleven blocks one sees this. A program needs a rule, and one that is quick, because nearly every pass over [[SSA]] asks.
 
 What comes in is the graph: the [[blocks]] of a function, and for each the blocks it goes to and those that lead to it, in their order. What goes out is a tree, some numbers for each block, and on [the next page](loops.md) the loops.
 

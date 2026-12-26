@@ -142,7 +142,9 @@ Three cases need care:
 | `i64(-7) / 2` | `-3` | the fraction is dropped, toward 0 |
 | `i64(-7) % 4` | `-3` | the sign of the left number |
 | `i32(1) << u64(i64(-1))` | `0` | the count is very large |
-| `i64(f32(i64(1152921573326323713)))` | `1152921642045800448` | 2^60 + 2^36 + 1 is above the middle of two `f32`. Rounded to an `f64` first it would be the middle, and become 2^60 |
+| `i64(f32(i64(1152921573326323713)))` | `1152921642045800448` | see below |
+
+The last number is 2^60 + 2^36 + 1, just above the middle between two `f32`. Rounded to an `f64` first it would be the middle, and then become 2^60.
 
 ## Matching
 

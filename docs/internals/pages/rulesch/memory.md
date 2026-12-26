@@ -5,11 +5,13 @@ place: 2
 need: The functions on addresses are speed. canMergeLoad is needed for amd64 as soon as a rule puts a load into another instruction. A wrong yes from any of them makes wrong code.
 search: How the rewrite rules of the Gloss compiler know that two addresses are the same, that two pieces of memory do not overlap, that a load can become a part of another instruction, and what is in a symbol with read-only data.
 
-{{rulesch-trace swap late opt in running/rulesch.gl | The last lines of `swap` are `p.y = p.x; p.x = y; p.y`. The load at the end is known without loading.}}
+{{rulesch-trace swap middle opt in running/rulesch.gl | The last lines of `swap` are `p.y = p.x; p.x = y; p.y`. The load at the end is known without loading.}}
 
 This is `swap`:
 
 {{code docs/internals/running/rulesch.gl swap}}
+
+{{dump ssa swap divmod in running/rulesch.gl :: v9 = OffPtr :: v22 = | v22 = Load | `swap` before that pass. `v6` is the pointer `p`, `v8` its nil check, `v9` the address of `p.y` and `v12` that of `p.x`. The pass `opt` could do nothing here: there each use of `p` still had a nil check of its own.}}
 
 Between a store and a load of the same place there may be other stores. To give the load the value that was stored, a rule has to know that the two addresses are the same, and that the stores between them went somewhere else. Memory is one value in SSA, so the stores stand in a chain, and a rule can look a few links back. It never knows everything about two addresses. So each question here has a safe answer, and "no" means "not known".
 
@@ -83,7 +85,7 @@ Two `Addr` or `LocalAddr` that are not the same are of two variables. A paramete
 
 `apart` goes by the types. Both have to be pointers `*T`, not `unsafe.Pointer` and not a number, and neither T may be one that is kept off the heap. If one T is 8 bytes large and holds a pointer, and the other holds none, the two never share memory: a word is used as a pointer or it is not. Nothing else is concluded from types. A `*i64` and a `*f64` may point to one place.
 
-In `swap` the base of both addresses is `v7`, the pointer p. The store to `p.x` has the offsets 0 to 7 and the load 8 to 15, so the rule looks one store further back, finds the same address, and takes what was stored there.
+In `swap` the base of both addresses is `v6`, the pointer p. The store to `p.x` has the offsets 0 to 7 and the load 8 to 15, so the rule looks one store further back, finds the same address, and takes what was stored there.
 
 ## A load inside another operation
 
