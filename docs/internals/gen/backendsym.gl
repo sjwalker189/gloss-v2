@@ -1,0 +1,157 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Chapter 5.1: how symbols come to be, by the steps of the page.
+
+import std.fmt;
+import std.text;
+
+const backendsymAttrDupok = 1;
+const backendsymAttrOnList = 1 << 7;
+const backendsymAttrLocal = 1 << 11;
+const backendsymAttrContent = 1 << 15;
+const backendsymAttrABI = 1 << 21;
+
+// A BackendsymContext is what the page calls the context, as far as
+// symbols are concerned.
+struct BackendsymContext {
+	tables: List<Map<string, *BackendprintSymbol>> = [{}, {}], // by calling convention
+	text: List<*BackendprintSymbol> = [],
+	data: List<*BackendprintSymbol> = [],
+	constants: List<*BackendprintSymbol> = [],
+	asm: bool = false,
+	errors: List<string> = [],
+}
+
+impl BackendsymContext {
+	// lookup finds a symbol, or makes one with a name and nothing else.
+	fn lookup(&self, name: string, abi: int) *BackendprintSymbol {
+		if val Some(s) = self.tables[abi].get(name) {
+			return s;
+		}
+		val s = &BackendprintSymbol(name: name, attribute: abi * backendsymAttrABI);
+		self.tables[abi][name] = s;
+		return s;
+	}
+
+	fn error(&self, s: string) {
+		self.errors.push(s);
+	}
+
+	// function makes a symbol that of a function, before its first
+	// instruction.
+	fn function(&self, s: *BackendprintSymbol, flags: int, at: string) {
+		if self.text.any(t => t == s) {
+			self.error(`${at}: symbol ${s.name} redeclared` + "\n\t" + `<unknown line number>: other declaration of symbol ${s.name}`);
+			return;
+		}
+		if s.attribute & backendsymAttrOnList != 0 {
+			self.error(`${at}: symbol ${s.name} redeclared`);
+			return;
+		}
+		val wrapper = flags & (32 | 4096) != 0;
+		s.funcID = if wrapper { 23 } else { 0 };
+		s.topFrame = flags & 2048 != 0;
+		s.asm = self.asm;
+		s.attribute |= backendsymAttrOnList;
+		for f in [(2, 0), (4, 2), (32, 4), (64, 5), (512, 6), (1024, 10), (4096, 16), (8192, 18)] {
+			// (Set or cleared: what was there before does not count.)
+			s.attribute = s.attribute &^ (1 << f.1) | (if flags & f.0 != 0 { 1 << f.1 } else { 0 });
+		}
+		s.kind = "STEXT";
+		self.text.push(s);
+	}
+
+	// declare puts a symbol of data on the list.
+	fn declare(&self, s: *BackendprintSymbol, size: i64, flags: int) {
+		if s.attribute & backendsymAttrOnList != 0 {
+			self.error(`<unknown line number>: symbol ${s.name} redeclared`);
+		}
+		s.attribute |= backendsymAttrOnList;
+		self.data.push(s);
+		s.size = size;
+		if s.kind == "" {
+			s.kind = "SBSS";
+		}
+		if flags & 2 != 0 {
+			s.attribute |= backendsymAttrDupok;
+		}
+		if flags & 8 != 0 {
+			s.kind = "SRODATA";
+		} else if flags & 16 != 0 {
+			s.kind = if s.kind == "SDATA" { "SNOPTRDATA" } else { "SNOPTRBSS" };
+		} else if flags & 256 != 0 {
+			s.kind = "STLSBSS";
+		}
+	}
+
+	// room makes place for size bytes at an offset.
+	fn room(&self, s: *BackendprintSymbol, off: i64, size: int) {
+		if off < 0 || size < 0 || off >= 1 << 30 {
+			self.error(`prepwrite: bad off=${off} siz=${size} s=${s.name}`);
+		}
+		match s.kind {
+			"" | "SBSS" => s.kind = "SDATA",
+			"SNOPTRBSS" => s.kind = "SNOPTRDATA",
+			"STLSBSS" => self.error(`cannot supply data for STLSBSS var ${s.name}`),
+			_ => {}
+		}
+		for i64(len(s.data)) < off + i64(size) {
+			s.data.push(0);
+		}
+		s.size = max(s.size, off + i64(size));
+	}
+
+	fn number(&self, s: *BackendprintSymbol, off: i64, size: int, value: i64) {
+		self.room(s, off, size);
+		if ![1, 2, 4, 8].contains(size) {
+			self.error(`WriteInt: bad integer size: ${size}`);
+			return;
+		}
+		for i in size {
+			s.data[int(off) + i] = u8(value >> (8 * i));
+		}
+	}
+
+	fn address(&self, s: *BackendprintSymbol, off: i64, size: int, to: *BackendprintSymbol, add: i64, kind: string) {
+		if size != 8 && size != 4 {
+			self.error(`WriteAddr: bad address size ${size} in ${s.name}`);
+		}
+		self.room(s, off, size);
+		s.relocations.push(BackendprintRelocation(off: int(off), size: size, kind: kind, add: add, sym: Some(to.name), abi: to.attribute >> 21));
+	}
+
+	// constant is the symbol of a constant that does not fit into an
+	// instruction: its words, the lowest first.
+	fn constant(&self, sort: string, digits: string, words: List<(int, i64)>) *BackendprintSymbol {
+		val name = `$${sort}.${digits}`;
+		if val Some(s) = self.tables[0].get(name) {
+			return s;
+		}
+		val s = self.lookup(name, 0);
+		var at: i64 = 0;
+		for w in words {
+			self.number(s, at, w.0, w.1);
+			at += i64(w.0);
+		}
+		s.align = min(int(at), 8);
+		s.kind = "SRODATA";
+		s.attribute |= backendsymAttrLocal | backendsymAttrContent;
+		self.constants.push(s);
+		return s;
+	}
+
+	// listing is all symbols in their order.
+	fn listing(&self, m: BackendprintMachine, level: int) string {
+		self.data.push(...self.constants.sortedBy((a, b) => text.compare(a.name, b.name)));
+		self.constants = [];
+		var out = text.Builder();
+		for s in self.text.concat(self.data) {
+			out.add(m.symbol(*s, level));
+		}
+		return out.string();
+	}
+}

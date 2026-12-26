@@ -1,0 +1,368 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Chapter 5.1: how an instruction and a symbol are printed. These are the
+// steps of the page, one for one. gen/backendlist.gl reads what the tools
+// print, makes these records of it, and compares what the steps give.
+
+import std.fmt;
+import std.math.bits;
+import std.text;
+
+// A BackendprintOperand is the record Addr, with the names of its kinds
+// in place of their numbers.
+struct BackendprintOperand {
+	kind: string = "NONE",
+	name: string = "NONE",
+	reg: int = 0,
+	index: int = 0,
+	scale: int = 0,
+	offset: i64 = 0,
+	sym: ?string = None,
+	// Val, by kind.
+	target: ?i64 = None, // BRANCH: the program counter of the instruction it leads to
+	args: ?i64 = None, // TEXTSIZE
+	number: f64 = 0.0, // FCONST
+	text: string = "", // SCONST
+}
+
+struct BackendprintInstruction {
+	pc: i64 = 0,
+	inner: string = "", // the position, "main.gl:11"; "" if it isn't known
+	outer: string = "", // that of the outermost call it was inlined to
+	op: string,
+	suffix: int = 0,
+	from: BackendprintOperand = BackendprintOperand(),
+	reg: int = 0,
+	rest: List<(bool, BackendprintOperand)> = [], // whether it is a destination
+	to: BackendprintOperand = BackendprintOperand(),
+	regTo2: int = 0,
+	attribute: int = 0, // of TEXT: the attributes of its symbol
+	topFrame: bool = false,
+}
+
+struct BackendprintRelocation {
+	off: int,
+	size: int,
+	kind: string,
+	add: i64 = 0,
+	sym: ?string = None,
+	abi: int = 0,
+}
+
+struct BackendprintSymbol {
+	name: string,
+	kind: string = "",
+	attribute: int = 0,
+	pkgIdx: int = 0,
+	symIdx: int = 0,
+	size: i64 = 0,
+	align: int = 0,
+	args: int = 0,
+	locals: int = 0,
+	funcID: int = 0,
+	topFrame: bool = false,
+	asm: bool = false,
+	data: List<u8> = [],
+	relocations: List<BackendprintRelocation> = [],
+	instructions: List<BackendprintInstruction> = [],
+}
+
+// What the tables of the pages have for a machine.
+struct BackendprintMachine {
+	arm64: bool,
+	system: Map<int, string> = {}, // arm64: system registers
+	registers: List<string> = [], // amd64: from 2048 on
+	suffixes: List<string> = [], // amd64
+	specials: List<string> = [], // arm64
+}
+
+const backendprintArrangements = ["B8", "B16", "D1", "H4", "H8", "S2", "S4", "D2", "Q1", "B", "H", "S", "D", "Q", "M", "Z"];
+
+const backendprintExtensions = ["UXTB", "UXTH", "UXTW", "UXTX", "SXTB", "SXTH", "SXTW", "SXTX"];
+
+const backendprintConditions = ["EQ", "NE", "CS", "CC", "MI", "PL", "VS", "VC", "HI", "LS", "GE", "LT", "GT", "LE", "", "NV"];
+
+impl BackendprintMachine {
+	fn register(self, r: int) string {
+		if r == 0 {
+			return "NONE";
+		}
+		if !self.arm64 {
+			return if r >= 2048 && r - 2048 < len(self.registers) { self.registers[r - 2048] } else { `R???${r}` };
+		}
+		val n = r - 8192;
+		if n < 0 || n >= 9216 {
+			return `R???${r}`;
+		}
+		val low, five = n % 32, n / 32 % 8;
+		val plain = if low == 31 { "ZR" } else { `R${low}` };
+		if n < 160 {
+			return if n == 28 { "g" } else if n == 31 { "ZR" } else if n >= 144 { `PN${n - 144}` } else { ["R", "F", "V", "Z", "P"][n / 32] + `${low}` };
+		}
+		if n == 191 {
+			return "RSP";
+		}
+		if n >= 512 && n < 768 {
+			return `R${low}<<${five}`;
+		}
+		val t = n / 32 % 16;
+		if n >= 1024 && n < 3072 {
+			// V.T, V.T[i], Z.T, Z.T[i]
+			val arranged = if t < len(backendprintArrangements) { backendprintArrangements[t] } else { "" };
+			return (if n < 2048 { "V" } else { "Z" }) + `${low}.` + arranged;
+		}
+		if n >= 3072 && n < 3584 {
+			return if n / 32 % 2 == 0 { `Z${low}` } else if low < 16 { `P${low}` } else { `PN${low - 16}` };
+		}
+		if n >= 3584 && n < 4096 {
+			return (if low < 16 { `P${low}.` } else { `PN${low - 16}.` }) + backendprintArrangements[t];
+		}
+		if n >= 4096 && n < 8192 {
+			// (The last kind goes on up to the system registers.)
+			val e = min((n - 4096) / 256, 7);
+			return `${plain}.${backendprintExtensions[e]}` + (if five != 0 { `<<${five}` } else { "" });
+		}
+		return self.system.get(r).unwrap(`badreg(${r})`);
+	}
+
+	// place is a.Name, its symbol, its offset and its base.
+	fn place(self, a: BackendprintOperand) string {
+		val sign = if a.offset == 0 { "" } else if a.offset > 0 { `+${a.offset}` } else { `${a.offset}` };
+		if a.name == "NONE" {
+			if a.reg == 0 {
+				return `${a.offset}`;
+			}
+			return (if a.offset == 0 { "" } else { `${a.offset}` }) + `(${self.register(a.reg)})`;
+		}
+		val usual = match a.name { "AUTO" => "SP", "PARAM" => "FP", _ => "SB" };
+		val base = if a.reg == 0 { usual } else { self.register(a.reg) };
+		val file = if a.name == "STATIC" { "<>" } else { "" };
+		val got = if a.name == "GOTREF" { "@GOT" } else { "" };
+		return a.sym.unwrap("") + file + sign + got + `(${base})`;
+	}
+
+	fn operand(self, a: BackendprintOperand) string {
+		return match a.kind {
+			"NONE" => "",
+			"MEM" => self.memory(a),
+			"ADDR" => "$" + self.place(a),
+			"CONST" => "$" + self.place(a) + (if a.reg != 0 { `(${self.register(a.reg)})` } else { "" }),
+			"FCONST" => {
+				val s = fmt.sprintf("%.17g", a.number);
+				if s.contains(".") || s.contains("e") { `$(${s})` } else { `$(${s}.0)` }
+			}
+			"SCONST" => fmt.sprintf("$%q", a.text),
+			"REG" => self.inRegister(a),
+			"BRANCH" => match (a.sym, a.target) {
+				(Some(s), _) => `${s}(SB)`,
+				(None, Some(pc)) => `${pc}`,
+				(None, None) => `${a.offset}(PC)`,
+			},
+			"INDIR" => "*" + self.place(a),
+			"TEXTSIZE" => if a.args.unwrap(0) == -2147483648 { `$${a.offset}` } else { `$${a.offset}-${a.args.unwrap(0)}` },
+			"SHIFT" => {
+				val sort = a.offset >> 22 & 3;
+				`R${a.offset >> 16 & 31}`.replace("R31", "ZR").replace("R28", "g") + ["<<", ">>", "->", "@>"][sort] + `${a.offset >> 10 & 63}`
+			}
+			"REGREG" => `(${self.register(a.reg)}, ${self.register(int(a.offset))})`,
+			"REGLIST" => if self.arm64 { backendprintList(a.offset) } else { `[${self.register(int(a.offset & 0xffff))}-${self.register(int(a.offset >> 16 & 0xffff))}]` },
+			"SPECIAL" => self.specials.get(int(a.offset)).unwrap(`SPC???${a.offset}`),
+			_ => `type=${a.kind}`,
+		};
+	}
+
+	fn inRegister(self, a: BackendprintOperand) string {
+		if self.arm64 && a.offset >> 62 & 1 == 1 {
+			val t = ["", ".B", ".H", ".S", ".D", ".Q"][match a.offset >> 5 & 15 { 9 => 1, 10 => 2, 11 => 3, 12 => 4, 13 => 5, _ => 0 }];
+			return `[${self.register(8192 + int(a.offset >> 9 & 31))},$${a.offset >> 14 & 63}](${self.register(8320 + int(a.offset & 31))}${t})`;
+		}
+		if !self.arm64 && a.offset != 0 {
+			return `$${a.offset},${self.register(a.reg)}`;
+		}
+		val n = a.reg - 8192;
+		val part = self.arm64 && (n >= 1536 && n < 2048 || n >= 2560 && n < 3584);
+		return self.register(a.reg) + (if part { `[${a.index}]` } else { "" });
+	}
+
+	fn memory(self, a: BackendprintOperand) string {
+		val wide = (r: int) => r >= 8288 && r < 8320 || r >= 10240 && r < 11264;
+		if self.arm64 && (a.scale < 0 || a.index != 0 && (wide(a.reg) || wide(a.index))) {
+			// The scalable vectors' own forms.
+			if a.index == 0 {
+				return (if a.offset < 0 { `(-VL*${-a.offset})` } else { `(VL*${a.offset})` }) + `(${self.register(a.reg)})`;
+			}
+			val amount, how = if a.scale < 0 { (a.scale >> 12 & 7, a.scale >> 9 & 7) } else { (0, 0) };
+			val widened = match how { 1 => ".UXTW", 2 => ".SXTW", _ => "" };
+			return `(${self.register(a.reg)}${widened}` + (if amount != 0 { `<<${amount}` } else { "" }) + `)(${self.register(a.index)})`;
+		}
+		val at = self.place(a);
+		if a.index == 0 {
+			return at;
+		}
+		return at + (if a.scale == 0 { `(${self.register(a.index)})` } else { `(${self.register(a.index)}*${a.scale})` });
+	}
+
+	fn suffix(self, s: int) string {
+		if s == 0 {
+			return "";
+		}
+		if !self.arm64 {
+			return "." + self.suffixes.get(s).unwrap("<bad suffix>");
+		}
+		val name = backendprintConditions[s % 16 ^ 14];
+		var out = if name == "" { "" } else { "." + name };
+		for i, mark in [".S", ".P", ".W", ".U"] {
+			if s >> (4 + i) & 1 == 1 {
+				out += mark;
+			}
+		}
+		return out;
+	}
+
+	fn instruction(self, p: BackendprintInstruction) string {
+		var parts: List<string> = [];
+		if p.from.kind != "NONE" {
+			parts.push(self.operand(p.from));
+		}
+		if p.reg != 0 {
+			parts.push(self.register(p.reg));
+		}
+		for r in p.rest {
+			if !r.0 {
+				parts.push(self.operand(r.1));
+			}
+		}
+		if p.op == "TEXT" {
+			val a = backendprintAttributes(p.attribute, p.topFrame);
+			if a != "" {
+				parts.push(a);
+			}
+		}
+		if p.to.kind != "NONE" {
+			parts.push(self.operand(p.to));
+		}
+		if p.regTo2 != 0 {
+			parts.push(self.register(p.regTo2));
+		}
+		for r in p.rest {
+			if r.0 {
+				parts.push(self.operand(r.1));
+			}
+		}
+		val name = p.op + self.suffix(p.suffix);
+		return if len(parts) == 0 { name } else { name + "\t" + text.join(parts, ", ") };
+	}
+
+	// symbol is the piece of a listing for a symbol, at a level of -S.
+	fn symbol(self, s: BackendprintSymbol, level: int) string {
+		val has = (name: string) => backendprintHas(s.attribute, name);
+		var out = text.Builder();
+		out.add(s.name);
+		if level > 1 {
+			out.add(`<${s.attribute >> 21}>`);
+		}
+		if level > 2 {
+			out.add(`<idx ${s.pkgIdx} ${s.symIdx}>`);
+		}
+		out.add(" ");
+		if s.kind != "" {
+			out.add(s.kind + " ");
+		}
+		for f in [("Static", "static"), ("DuplicateOK", "dupok"), ("CFunc", "cfunc"), ("NoSplit", "nosplit")] {
+			if has(f.0) {
+				out.add(f.1 + " ");
+			}
+		}
+		if s.topFrame {
+			out.add("topframe ");
+		}
+		if s.asm {
+			out.add("asm ");
+		}
+		out.add(fmt.sprintf("size=%d align=%#x", s.size, s.align));
+		if s.kind.startsWith("STEXT") {
+			out.add(fmt.sprintf(" args=%#x locals=%#x funcid=%#x", u64(s.args), u64(s.locals), s.funcID));
+			if has("Leaf") {
+				out.add(" leaf");
+			}
+		}
+		out.add("\n");
+		for p in s.instructions {
+			val at = if level > 1 { p.outer } else { p.inner };
+			out.add(fmt.sprintf("\t%#04x %05d (%s)\t%s\n", u64(p.pc), p.pc, if at == "" { "<unknown line number>" } else { at }, self.instruction(p)));
+		}
+		for var i = 0; i < len(s.data); i += 16 {
+			val row = s.data[i:min(i + 16, len(s.data))];
+			out.add(fmt.sprintf("\t%#04x", i));
+			for b in row {
+				out.add(fmt.sprintf(" %02x", b));
+			}
+			out.add("   ".repeat(16 - len(row)) + "  ");
+			for b in row {
+				out.add(if b >= 0x20 && b <= 0x7e { string(rune(b)) } else { "." });
+			}
+			out.add("\n");
+		}
+		for r in s.relocations.sortedBy((a, b) => a.off - b.off) {
+			val abi = if level > 1 && r.sym.isSome() { `<${r.abi}>` } else { "" };
+			val name = r.sym.unwrap(if r.kind == "R_TLS_LE" { "TLS" } else { "" });
+			out.add(fmt.sprintf("\trel %d+%d t=%s %s%s+%d\n", r.off, r.size, r.kind, name, abi, r.add));
+		}
+		return out.string();
+	}
+}
+
+// backendprintList is a list of vector registers of arm64.
+fn backendprintList(list: i64) string {
+	val first = int(list & 31);
+	val prefix = ["V", "Z", "P", ""][list >> 32 & 3];
+	val shape = (list >> 30 & 3) << 2 | list >> 10 & 3;
+	val t = ["B8", "H4", "S2", "D1", "B16", "H8", "S4", "D2", "", "B", "H", "S", "", "D", "Q", ""][shape];
+	val one = (i: int) => `${prefix}${(first + i) % 32}.${t}`;
+	val count = match list >> 12 & 15 { 7 => 1, 10 => 2, 6 => 3, 2 => 4, 1 => -2, 3 => -4, _ => 0 };
+	if count < 0 {
+		return `[${one(0)}-${one(-count - 1)}]`;
+	}
+	var all: List<string> = [];
+	for i in count {
+		all.push(one(i));
+	}
+	return (if count == 0 { "" } else { "[" }) + text.join(all, ",") + "]";
+}
+
+// The attributes of a symbol in the order of their bits, and the word for
+// each in the line of TEXT.
+const backendprintBits = [
+	("DuplicateOK", "DUPOK"), ("CFunc", "CFUNC"), ("NoSplit", "NOSPLIT"), ("Leaf", "LEAF"), ("Wrapper", "WRAPPER"), ("NeedCtxt", "NEEDCTXT"), ("NoFrame", "NOFRAME"),
+	("OnList", ""), ("Static", "STATIC"), ("MakeTypelink", ""), ("ReflectMethod", "REFLECTMETHOD"), ("Local", "LOCAL"), ("WasInlined", ""), ("Indexed", ""),
+	("UsedInIface", "?"), ("ContentAddressable", ""), ("ABIWrapper", "ABIWRAPPER"), ("Pcdata", "?"), ("PkgInit", "PKGINIT"), ("Linkname", "LINKNAME"), ("LinknameStd", "LINKNAMESTD"),
+];
+
+fn backendprintHas(attribute: int, name: string) bool {
+	return attribute >> backendprintBits.findIndex(b => b.0 == name).unwrap(63) & 1 == 1;
+}
+
+// backendprintAttributes is what a TEXT line says of its function.
+fn backendprintAttributes(attribute: int, topFrame: bool) string {
+	var words: List<string> = [];
+	for i in [0, 1, 2, 3, 10, 11, 4, 5, 6, 8, 16, 18, 19, 20] {
+		if attribute >> i & 1 == 1 {
+			words.push(backendprintBits[i].1);
+		}
+	}
+	if attribute >> 21 == 1 {
+		words.push("ABIInternal");
+	}
+	val unknown = attribute & (1 << 14 | 1 << 17);
+	if unknown != 0 {
+		words.push(`UnknownAttribute(${unknown})`);
+	}
+	if topFrame {
+		words.push("TOPFRAME");
+	}
+	return text.join(words, "|");
+}

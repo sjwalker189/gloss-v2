@@ -1,0 +1,431 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Chapter 3.11: reading the command line, by the steps of the page. The
+// tables of flags and settings are read from the source.
+
+import std.fmt;
+import std.text;
+
+enum BackendargsKind { Switch, Count, Number, Words, Action, Settings, Version }
+
+struct BackendargsFlag {
+	name: string,
+	kind: BackendargsKind,
+	start: string, // its value when it isn't given
+}
+
+struct BackendargsSetting {
+	name: string,
+	whole: bool, // a number, or a text
+	start: string,
+	together: bool, // functions may still be compiled side by side
+}
+
+// A BackendargsStop is the end of the compiler: what it said and its
+// status.
+struct BackendargsStop {
+	text: string,
+	status: int,
+}
+
+struct BackendargsOptions {
+	flags: List<BackendargsFlag>,
+	settings: List<BackendargsSetting>,
+	values: Map<string, string> = {}, // by the flag's name
+	debug: Map<string, string> = {}, // by the setting's
+	together: bool = true,
+	files: List<string> = [],
+	runtime: bool = false,
+	imports: List<string> = [], // what -importcfg and -I say
+	arch: string = "arm64",
+	read: fn(string) Result<string, string>, // a file
+	runtimePackages: List<string> = [],
+}
+
+// backendargsWords splits the text of a response file.
+fn backendargsWords(b: Bytes) List<string> {
+	var out: List<string> = [];
+	var word: Bytes = [];
+	var some = false; // whether a word has begun
+	var quote: u8 = 0;
+	var i = 0;
+	for i < len(b) {
+		val c = b[i];
+		val next: u8 = if i + 1 < len(b) { b[i + 1] } else { 0 };
+		val line = if next == '\n' { 2 } else if next == '\r' && i + 2 < len(b) && b[i + 2] == '\n' { 3 } else { 0 };
+		if quote == '\'' {
+			if c == quote {
+				quote = 0;
+			} else {
+				word.push(c);
+			}
+			i++;
+		} else if quote == '"' {
+			if c == '\\' && line > 0 {
+				i += line;
+			} else if c == '\\' && i + 1 < len(b) && (next == '\\' || next == '"' || next == '$' || next == '`') {
+				word.push(next);
+				i += 2;
+			} else {
+				if c == quote {
+					quote = 0;
+				} else {
+					word.push(c);
+				}
+				i++;
+			}
+		} else if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+			if some {
+				out.push(string(word));
+			}
+			word = [];
+			some = false;
+			i++;
+		} else if c == '\'' || c == '"' {
+			quote = c;
+			some = true;
+			i++;
+		} else if c == '\\' {
+			if line > 0 {
+				i += line;
+			} else {
+				if i + 1 < len(b) {
+					word.push(next);
+					some = true;
+				}
+				i += 2;
+			}
+		} else {
+			word.push(c);
+			some = true;
+			i++;
+		}
+	}
+	return if some { out.concat([string(word)]) } else { out };
+}
+
+fn backendargsExpand(args: List<string>, read: fn(string) Result<string, string>) Result<List<string>, string> {
+	var out: List<string> = [];
+	for a in args {
+		if a.startsWith("@") {
+			out.push(...backendargsExpand(backendargsWords(Bytes(read(a[1:])?)), read)?);
+		} else {
+			out.push(a);
+		}
+	}
+	return Ok(out);
+}
+
+// backendargsWhole is a number as Go writes it: 12, -0x1f, 0b1, 017.
+fn backendargsWhole(s: string) Result<int, string> {
+	var digits = s.trimPrefix("-");
+	if digits == s {
+		digits = s.trimPrefix("+");
+	}
+	var base = 10;
+	val low = digits.toLower();
+	for p in [("0x", 16), ("0b", 2), ("0o", 8)] {
+		if low.startsWith(p.0) {
+			base = p.1;
+			digits = digits[2:];
+		}
+	}
+	if base == 10 && len(digits) > 1 && digits[0] == '0' {
+		base = 8;
+		digits = digits[1:];
+	}
+	// A _ may stand between two digits, and after the prefix or the 0.
+	val before = if digits != s.trimPrefix("-").trimPrefix("+") { "0" } else { "" };
+	if digits == "" || regexOf(`^_|__|_$`).matches(before + digits) {
+		return Err("parse error");
+	}
+	val top: u64 = if s.startsWith("-") { u64(1) << 63 } else { u64(1) << 63 - 1 };
+	var n: u64 = 0;
+	var large = false;
+	for c in digits.toLower().replace("_", "") {
+		val d = "0123456789abcdef".indexOf(string(c)).unwrap(99);
+		if d >= base {
+			return Err("parse error");
+		}
+		if n > (top - u64(d)) / u64(base) {
+			large = true;
+		}
+		n = n * u64(base) + u64(d);
+	}
+	return if large { Err("value out of range") } else if s.startsWith("-") { Ok(-int(n)) } else { Ok(int(n)) };
+}
+
+// backendargsDecimal is a number of decimal digits, with a sign or none.
+fn backendargsDecimal(s: string) ?int {
+	val digits = if s.startsWith("-") || s.startsWith("+") { s[1:] } else { s };
+	if digits == "" || !regexOf(`^[0-9]+$`).matches(digits) {
+		return None;
+	}
+	return match int.parse(s.trimPrefix("+")) { Ok(n) => Some(n), Err(_) => None };
+}
+
+impl BackendargsOptions {
+	fn number(self, name: string) int { int.parse(self.values.get(name).unwrap("0")).unwrap(0) }
+
+	fn on(self, name: string) bool { self.values.get(name) == Some("true") }
+
+	fn setting(self, name: string) int { int.parse(self.debug.get(name).unwrap("0")).unwrap(0) }
+
+	// parse reads the arguments, from the left.
+	fn parse(&self, args: List<string>) Result<void, BackendargsStop> {
+		val wrong = (s: string) => Err<void, BackendargsStop>(BackendargsStop(text: s, status: 2));
+		for f in self.flags {
+			self.values[f.name] = f.start;
+		}
+		for d in self.settings {
+			self.debug[d.name] = d.start;
+		}
+		var i = 0;
+		for i < len(args) {
+			val a = args[i];
+			if len(a) < 2 || a[0] != '-' {
+				break;
+			}
+			i++;
+			if a == "--" {
+				break;
+			}
+			val body = if a[1] == '-' { a[2:] } else { a[1:] };
+			if body[0] == '-' || body[0] == '=' {
+				return wrong(`bad flag syntax: ${a}`);
+			}
+			val name, value = match body.cut("=") { Some(c) => (c.0, Some(c.1)), None => (body, None) };
+			val flag = match self.flags.find(f => f.name == name) {
+				Some(f) => f,
+				None => return wrong(if name == "help" { "" } else { `flag provided but not defined: -${name}` }),
+			};
+			match flag.kind {
+				Switch => {
+					val v = value.unwrap("true");
+					if ["1", "t", "T", "true", "TRUE", "True"].contains(v) {
+						self.values[name] = "true";
+					} else if ["0", "f", "F", "false", "FALSE", "False"].contains(v) {
+						self.values[name] = "false";
+					} else {
+						return wrong(`invalid boolean value ${text.quote(v)} for -${name}: parse error`);
+					}
+				}
+				Count => {
+					val v = value.unwrap("true");
+					if v == "true" {
+						self.values[name] = `${self.number(name) + 1}`;
+					} else if v == "false" {
+						self.values[name] = "0";
+					} else if val Some(n) = backendargsDecimal(v) {
+						self.values[name] = `${n}`;
+					} else {
+						return wrong(`invalid boolean value ${text.quote(v)} for -${name}: invalid count ${text.quote(v)}`);
+					}
+				}
+				Version => return Err(BackendargsStop(text: "the version", status: 0)),
+				_ => {
+					var v = "";
+					if val Some(given) = value {
+						v = given;
+					} else if i < len(args) {
+						v = args[i];
+						i++;
+					} else {
+						return wrong(`flag needs an argument: -${name}`);
+					}
+					val bad = (e: string) => wrong(`invalid value ${text.quote(v)} for flag -${name}: ${e}`);
+					match flag.kind {
+						Number => match backendargsWhole(v) {
+							Ok(n) => self.values[name] = `${n}`,
+							Err(e) => return bad(e),
+						},
+						Words => self.values[name] = v,
+						Settings => if val Some(key) = self.set(v)? {
+							return bad(`unknown debug key ${key}` + "\n");
+						},
+						_ => self.act(name, v)?,
+					}
+				}
+			}
+		}
+		self.files = args[i:].concat();
+		return Ok();
+	}
+
+	// set reads the value of -d. It returns a setting that there is not.
+	fn set(&self, list: string) Result<?string, BackendargsStop> {
+		for one in list.split(",") {
+			if one == "" {
+				continue;
+			}
+			if one == "help" {
+				return Err(BackendargsStop(text: "the settings", status: 0));
+			}
+			val at = one.indexOf("=").unwrap(len(one));
+			val colon = one.indexOf(":").unwrap(len(one));
+			val name = one[:min(at, colon)];
+			val value = one[min(len(name) + 1, len(one)):];
+			if val Some(d) = self.settings.find(d => d.name == name) {
+				if !d.whole {
+					self.debug[name] = value;
+				} else if name == one {
+					self.debug[name] = "1";
+				} else if val Some(n) = backendargsDecimal(value) {
+					self.debug[name] = `${n}`;
+				} else {
+					return Err(BackendargsStop(text: `compile: invalid debug value ${name}`, status: 1));
+				}
+				self.together = self.together && d.together;
+			} else if name.startsWith("ssa/") {
+				self.together = false;
+			} else {
+				return Ok(Some(name));
+			}
+		}
+		return Ok(None);
+	}
+
+	// act does what a flag does at once.
+	fn act(&self, name: string, value: string) Result<void, BackendargsStop> {
+		val fatal = (s: string) => Err<void, BackendargsStop>(BackendargsStop(text: "compile: " + s, status: 1));
+		if name == "I" && value != "" {
+			self.imports.push("directory " + value);
+		} else if name == "env" && !value.contains("=") {
+			return fatal("-env argument must be of the form key=value");
+		} else if name == "importcfg" {
+			val file = match self.read(value) {
+				Ok(s) => s,
+				Err(e) => return fatal("-importcfg: " + e),
+			};
+			// (A second file takes the place of the first, but for importmap.)
+			self.imports = self.imports.filter(l => !l.startsWith("package ")).collect();
+			for i, l in file.split("\n").collect() {
+				val line = l.trim();
+				if line == "" || line.startsWith("#") {
+					continue;
+				}
+				val verb, rest = line.cut(" ").unwrap((line, ""));
+				val from, to = rest.trim().cut("=").unwrap(("", ""));
+				if verb != "importmap" && verb != "packagefile" {
+					return fatal(`${value}:${i + 1}: unknown directive ${text.quote(verb)}`);
+				}
+				if from == "" || to == "" {
+					return fatal(`${value}:${i + 1}: invalid ${verb}: syntax is "${if verb == "importmap" { "importmap old=new" } else { "packagefile path=filename" }}"`);
+				}
+				val entry = if verb == "importmap" { `import ${from} is ` } else { `package ${from} in ` };
+				self.imports = self.imports.filter(l => !l.startsWith(entry)).collect().concat([entry + to]);
+			}
+		}
+		return Ok();
+	}
+
+	// settle is what follows from the flags together.
+	fn settle(&self, more: string, goVersion: string) Result<void, BackendargsStop> {
+		val fatal = (s: string) => Err<void, BackendargsStop>(BackendargsStop(text: "compile: " + s, status: 1));
+		// The variable GLOSS_COMPILEDEBUG. (A setting it has and nobody knows
+		// is passed over with all that come after it.)
+		_ = self.set(more)?;
+		self.runtime = self.on("+") || self.on("std") && self.runtimePackages.contains(self.values["p"]);
+		if self.debug["loopvarhash"] != "" {
+			self.debug["loopvarhash"] = self.debug["loopvarhash"].trimPrefix("IL");
+			if self.setting("loopvar") < 11 {
+				self.debug["loopvar"] = "1";
+			}
+		}
+		for w in self.values["spectre"].split(",").map(w => w.trim()) {
+			if !["", "all", "index", "ret"].contains(w) {
+				return fatal("unknown setting -spectre=" + w);
+			}
+		}
+		if self.arch != "amd64" && self.values["spectre"].split(",").any(w => ["all", "index"].contains(w.trim())) {
+			return fatal(`GOARCH=${self.arch} does not support -spectre=index`);
+		}
+		self.values["shared"] = `${self.on("shared") || self.on("dynlink")}`;
+		if len(self.files) == 0 {
+			return Err(BackendargsStop(text: "usage: compile [options] file.go...", status: 2));
+		}
+		if self.values["goversion"] != "" && self.values["goversion"] != goVersion {
+			return Err(BackendargsStop(text: `compile: version ${text.quote(goVersion)} does not match go tool version ${text.quote(self.values["goversion"])}`, status: 2));
+		}
+		if self.values["p"] == "" {
+			self.values["p"] = "<unlinkable>";
+		}
+		if self.values["o"] == "" {
+			val file = self.files[0][self.files[0].lastIndexOf("/").map(i => i + 1).unwrap(0):];
+			self.values["o"] = file[:file.lastIndexOf(".").unwrap(len(file))] + (if self.on("pack") { ".a" } else { ".o" });
+		}
+		val tools = ["race", "msan", "asan"].filter(t => self.on(t)).collect();
+		if len(tools) > 1 {
+			return fatal(`cannot use both -${tools[0]} and -${tools[1]}`);
+		}
+		if self.setting("checkptr") == -1 && len(tools) > 0 {
+			self.debug["checkptr"] = "1";
+		}
+		if self.number("c") < 1 {
+			return fatal(`-c must be at least 1, got ${self.number("c")}`);
+		}
+		if ["%", "K", "L", "m", "r"].any(f => self.number(f) != 0) || self.on("v") || !self.together || self.number("live") > 0 || self.on("dynlink") || self.on("race") {
+			self.values["c"] = "1";
+		}
+		if self.runtime {
+			self.values["N"] = "0";
+			self.debug["checkptr"] = "0";
+			self.debug["libfuzzer"] = "0";
+		}
+		if self.setting("checkptr") == -1 {
+			self.debug["checkptr"] = "0";
+		}
+		return Ok();
+	}
+
+	// producer is what is noted of the flags for a debugger.
+	fn producer(self) string {
+		var out = "";
+		for name in ["B", "N", "l", "msan", "race", "asan", "shared", "dynlink", "dwarf", "dwarflocationlists", "dwarfbasentries", "smallframes", "spectre"] {
+			val f = self.flags.find(f => f.name == name).expect("a flag");
+			val v = self.values[name];
+			if v != f.start {
+				val short = f.kind == Switch && v == "true" || f.kind == Count && v == "1";
+				out += if short { ` -${name}` } else { ` -${name}=${v}` };
+			}
+		}
+		return (out + " regabi")[1:];
+	}
+}
+
+const backendargsBase = "compiler/lib/backend/base/";
+
+// backendargsOf reads the flags and the settings from the source, with
+// the values that they start with.
+fn backendargsOf(root: string, cores: int) Result<BackendargsOptions, string> {
+	val src = sourceOf(root, backendargsBase + "flag.gl")?;
+	val fields = src.cut("pub struct CmdFlags {").unwrap(("", "")).1.cut("// Configuration derived").unwrap(("", "")).0;
+	val starts = quoted(root, backendargsBase + "flag.gl", "parseFlags")?;
+	var flags: List<BackendargsFlag> = [BackendargsFlag(name: "V", kind: Version, start: "")];
+	for m in regexOf(`(?m)^\tpub (\w+): (\S+|fn\(string\))\s+"(?:flag:\\"(.*?)\\" )?help:`).findAll(fields) {
+		val f, typ, given = m.groupAt(1).unwrap(""), m.groupAt(2).unwrap(""), m.groupAt(3).unwrap("");
+		val name = if given != "" { given } else if len(f) == 1 { f.toUpper() } else if len(f) == 6 && f.startsWith("lower") { f[5:].toLower() } else { f.toLower() };
+		val kind: BackendargsKind = match typ { "bool" | "*bool" => Switch, "CountFlag" => Count, "int" => Number, "string" | "*string" => Words, "fn(string)" => Action, "flag.Value" => Settings, _ => return Err(`${f}: ${typ}`) };
+		val set = regexOf(`(?mi)^\tFlag\.${f} = (\w+);`).find(starts).andThen(m => m.groupAt(1)).unwrap("");
+		val start = match kind {
+			Switch => if set == "true" || name == "dwarf" || name == "dwarflocationlists" { "true" } else { "false" },
+			Count => "0",
+			Number => if name == "c" { `${cores}` } else if set != "" { set } else { "0" },
+			_ => "",
+		};
+		flags.push(BackendargsFlag(name: name, kind: kind, start: start));
+	}
+	var settings: List<BackendargsSetting> = [];
+	for m in regexOf(`(?m)^\tpub (\w+): (int|string)\s+.help:(.*)$`).findAll(sourceOf(root, backendargsBase + "debug.gl")?) {
+		val f = m.groupAt(1).unwrap("");
+		val whole = m.groupAt(2) == Some("int");
+		val set = regexOf(`(?mi)^\tdebug\.${f} = (-?\w+);`).find(starts).andThen(m => m.groupAt(1));
+		settings.push(BackendargsSetting(name: f.toLower(), whole: whole, start: if whole { set.unwrap("0") } else { "" }, together: m.groupAt(3).unwrap("").contains(`concurrent:"ok"`)));
+	}
+	val special = quoted(root, "compiler/lib/internal/objabi/pkgspecial.gl", "runtimePkgs")?;
+	return Ok(BackendargsOptions(flags: flags, settings: settings, read: _ => Err("no file"), runtimePackages: regexOf(`"([^"]+)"`).findAll(special).map(m => m.groupAt(1).unwrap("")).collect()));
+}

@@ -186,6 +186,14 @@ A term is explained in full where it first appears. This page has a short defini
 | abstract instruction | Prog | 5.1 | An instruction as the compiler and the assembler hold it, before it has bytes. |
 | LSym | link symbol | 5.1 | The record of a symbol in the compiler and the assembler. |
 | symbol | | 5.1 | A named piece of code or data that the linker gives an address. |
+| link context | | 5.1 | The record that holds all symbols of an object while it is made: the tables by name, the list of functions, the list of data. |
+| attribute of a symbol | symbol attribute | 5.1 | One of the bits that say how a symbol is to be treated, such as `DUPOK` or `NOSPLIT`. |
+| symbol prefix | | 3.10 | What stands before the dot in a symbol's name: the path of the package, with some characters escaped. |
+| compile queue | | 3.10 | The list of functions that are prepared and wait for a worker, the longest first. |
+| closure | | 3.10 | A function inside another that uses variables of it. |
+| setting | | 3.11 | A name with a value in the list of `-d`: `-d=nil,wb=1`. |
+| response file | | 3.11 | A file with arguments, which an argument `@FILE` stands for. |
+| hash pattern | | 3.11 | The value of a setting such as `fmahash`: digits that say at which places, by the end of their hash, an optimization is applied. |
 | pseudo-register | | 5.1 | A name for a place that is no register of the machine: `SB` for globals, `FP` for arguments, `SP` for locals, `PC` for code. |
 | pseudo-instruction | | 5.1 | A line of assembly that makes no instruction, such as `TEXT`, or stands for several. |
 | relocation | | 5.2 | A note that the linker has to put an address into certain bytes, with the formula for it. |
