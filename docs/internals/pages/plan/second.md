@@ -84,7 +84,7 @@ More of the difference does not show in a tree at all, because it is not a form 
 
 A compiler that is to compile the runtime, or the back end as it is written, needs all of it. If you write both yourself, in the language that programs have, the rows with an L are left: the prelude and the library's packages for tasks are written with them. Compile these as they are, or write them again too.
 
-The attributes too are nearly all in R. They are agreements between the runtime and the compiler: `@nosplit` says that a function runs where the stack must not move. A compiler may not pass over one that it does not know, for the program would compile, and fail later. [[Another chapter => 3.17]] has what each means.
+The attributes too are nearly all in R. They are agreements between the runtime and the compiler: `@nosplit` says that a function runs where the stack must not move. A compiler must refuse one that it does not know. Otherwise the program would compile, and fail later. [[Another chapter => 3.17]] has what each means.
 
 ## The order of widening
 
