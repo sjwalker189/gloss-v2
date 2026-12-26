@@ -1,0 +1,628 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// A second map, written from the pages on maps and from nothing else:
+// each function is one of their pieces of pseudocode, in the same steps.
+// Its groups are words of 8 bytes, laid out as the pages say, so that
+// they can be compared with the runtime's memory (mapsreal.gl) word by
+// word. Keys and values are whole words.
+
+import std.fmt;
+
+const mapsmodelEmpty: u64 = 0x80;
+const mapsmodelDeleted: u64 = 0xfe;
+const mapsmodelLow: u64 = 0x0101010101010101;
+const mapsmodelHigh: u64 = 0x8080808080808080;
+const mapsmodelLargest = 1024;
+
+// A MapsmodelTable is a table, and the groups it owns.
+struct MapsmodelTable {
+	used: int,
+	capacity: int,
+	growthLeft: int,
+	localDepth: int,
+	index: int,
+	groups: List<u64>,
+}
+
+// A MapsmodelMap is a map. In a small one group has the words of its one
+// group, and dir is empty.
+struct MapsmodelMap {
+	keyWords: int,
+	elemWords: int,
+	prunes: bool, // whether the versions for common keys are meant
+	hash: fn(List<u64>, u64) u64,
+	random: fn() u64,
+	used: int = 0,
+	seed: u64 = 0,
+	group: List<u64> = [],
+	dir: List<*MapsmodelTable> = [],
+	globalDepth: int = 0,
+	tombstonePossible: bool = false,
+	clearSeq: int = 0,
+	seen: Map<string, int> = {}, // how often each thing happened
+}
+
+// The four questions to a control word. The answer has the high bit of
+// each byte whose slot is meant.
+fn mapsmodelMatch(ctrl: u64, h2: u64) u64 {
+	val v = ^(ctrl ^ mapsmodelLow * h2);
+	return ((v & ^mapsmodelHigh) + mapsmodelLow) & v & mapsmodelHigh;
+}
+
+fn mapsmodelMatchEmpty(ctrl: u64) u64 { return ctrl & ^(ctrl << 6) & mapsmodelHigh; }
+fn mapsmodelMatchFree(ctrl: u64) u64 { return ctrl & mapsmodelHigh; }
+fn mapsmodelMatchFull(ctrl: u64) u64 { return ^ctrl & mapsmodelHigh; }
+
+// mapsmodelFirst is the lowest slot of an answer that is not 0.
+fn mapsmodelFirst(set: u64) int {
+	var i = 0;
+	for set >> u64(8 * i) & 0x80 == 0 {
+		i++;
+	}
+	return i;
+}
+
+fn mapsmodelIsFull(ctrl: u64, slot: int) bool { return ctrl >> u64(8 * slot) & 0x80 == 0; }
+
+fn mapsmodelWithByte(ctrl: u64, slot: int, b: u64) u64 {
+	return ctrl & ^(u64(0xff) << u64(8 * slot)) | b << u64(8 * slot);
+}
+
+// mapsmodelTables is how many tables a map for so many entries begins
+// with, and the capacity of each: 0 tables is a small map.
+fn mapsmodelTables(hint: int) (int, int) {
+	if hint <= 8 {
+		return 0, 0;
+	}
+	val target = hint * 8 / 7;
+	val tables = mapsmodelPower((target + mapsmodelLargest - 1) / mapsmodelLargest);
+	return tables, mapsmodelPower(max(target / tables, 8));
+}
+
+// mapsmodelPower is the first power of two that is not smaller.
+fn mapsmodelPower(n: int) int {
+	var p = 1;
+	for p < n {
+		p *= 2;
+	}
+	return p;
+}
+
+fn mapsmodelNew(keyWords: int, elemWords: int, prunes: bool, hint: int, hash: fn(List<u64>, u64) u64, random: fn() u64) *MapsmodelMap {
+	val m = &MapsmodelMap(keyWords: keyWords, elemWords: elemWords, prunes: prunes, hash: hash, random: random, seed: random());
+	val tables, capacity = mapsmodelTables(hint);
+	for i in tables {
+		m.dir.push(m.newTable(capacity, i, 0));
+	}
+	for 1 << m.globalDepth < tables {
+		m.globalDepth++;
+	}
+	for t in m.dir {
+		t.localDepth = m.globalDepth;
+	}
+	return m;
+}
+
+impl MapsmodelMap {
+	fn slotWords(&self) int { return self.keyWords + self.elemWords; }
+	fn groupWords(&self) int { return 1 + 8 * self.slotWords(); }
+
+	fn newGroups(&self, n: int) List<u64> {
+		val g = make(List<u64>, n * self.groupWords());
+		for i in n {
+			g[i * self.groupWords()] = mapsmodelLow * mapsmodelEmpty;
+		}
+		return g;
+	}
+
+	fn newTable(&self, capacity: int, index: int, depth: int) *MapsmodelTable {
+		return &MapsmodelTable(used: 0, capacity: capacity, growthLeft: if capacity <= 8 { capacity - 1 } else { capacity * 7 / 8 }, localDepth: depth, index: index, groups: self.newGroups(capacity / 8));
+	}
+
+	// ctrlAt is where the control word of a group is among the words, and
+	// keyAt where the key of a slot is.
+	fn ctrlAt(&self, g: int) int { return g * self.groupWords(); }
+	fn keyAt(&self, g: int, i: int) int { return g * self.groupWords() + 1 + i * self.slotWords(); }
+
+	fn keyIs(&self, groups: List<u64>, at: int, key: List<u64>) bool {
+		for i in self.keyWords {
+			if groups[at + i] != key[i] {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	fn keyOf(&self, groups: List<u64>, at: int) List<u64> {
+		return groups[at:at + self.keyWords].concat();
+	}
+
+	fn table(&self, hash: u64) *MapsmodelTable {
+		return self.dir[if self.globalDepth == 0 { 0 } else { int(hash >> u64(64 - self.globalDepth)) }];
+	}
+
+	// find is where a key's slot is among the words of its groups, or -1.
+	fn find(&self, key: List<u64>) (List<u64>, int) {
+		if self.used == 0 {
+			return [], -1;
+		}
+		val hash = self.hash(key, self.seed);
+		val small = len(self.dir) == 0;
+		val groups = if small { self.group } else { self.table(hash).groups };
+		val mask = if small { 0 } else { self.table(hash).capacity / 8 - 1 };
+		var g = int(hash >> 7) & mask;
+		for var step = 1; ; step++ {
+			val ctrl = groups[self.ctrlAt(g)];
+			for var hits = mapsmodelMatch(ctrl, hash & 0x7f); hits != 0; hits &= hits - 1 {
+				val at = self.keyAt(g, mapsmodelFirst(hits));
+				if self.keyIs(groups, at, key) {
+					return groups, at;
+				}
+			}
+			if small || mapsmodelMatchEmpty(ctrl) != 0 {
+				return groups, -1;
+			}
+			g = (g + step) & mask;
+		}
+	}
+
+	fn get(&self, key: List<u64>) ?u64 {
+		val groups, at = self.find(key);
+		return if at < 0 { None } else { Some(groups[at + self.keyWords]) };
+	}
+
+	// fill writes a new entry into a free slot.
+	fn fill(&self, groups: List<u64>, g: int, i: int, hash: u64, key: List<u64>, elem: List<u64>) {
+		val at = self.keyAt(g, i);
+		for j, w in key[:self.keyWords] {
+			groups[at + j] = w;
+		}
+		for j, w in elem[:self.elemWords] {
+			groups[at + self.keyWords + j] = w;
+		}
+		groups[self.ctrlAt(g)] = mapsmodelWithByte(groups[self.ctrlAt(g)], i, hash & 0x7f);
+	}
+
+	// insert puts an entry into a new table, where its key is not.
+	fn insert(&self, t: *MapsmodelTable, key: List<u64>, elem: List<u64>) {
+		val hash = self.hash(key, self.seed);
+		val mask = t.capacity / 8 - 1;
+		var g = int(hash >> 7) & mask;
+		for var step = 1; mapsmodelMatchEmpty(t.groups[self.ctrlAt(g)]) == 0; step++ {
+			g = (g + step) & mask;
+		}
+		self.fill(t.groups, g, mapsmodelFirst(mapsmodelMatchEmpty(t.groups[self.ctrlAt(g)])), hash, key, elem);
+		t.used++;
+		t.growthLeft--;
+	}
+
+	// eachFull calls do with the place of each full slot of some groups,
+	// in their order.
+	fn eachFull(&self, groups: List<u64>, do: fn(int, int)) {
+		for g in len(groups) / self.groupWords() {
+			val ctrl = groups[self.ctrlAt(g)];
+			for i in 8 {
+				if mapsmodelIsFull(ctrl, i) {
+					do(g, self.keyAt(g, i));
+				}
+			}
+		}
+	}
+
+	fn put(&self, key: List<u64>, elem: List<u64>) {
+		val had, at = self.find(key);
+		if at >= 0 {
+			for j, w in elem[:self.elemWords] {
+				had[at + self.keyWords + j] = w;
+			}
+			return;
+		}
+		val hash = self.hash(key, self.seed);
+		if len(self.dir) == 0 {
+			if len(self.group) == 0 {
+				self.group = self.newGroups(1);
+			}
+			val free = mapsmodelMatchFree(self.group[0]);
+			if free != 0 {
+				self.fill(self.group, 0, mapsmodelFirst(free), hash, key, elem);
+			} else {
+				self.seen["small map full"]++;
+				val t = self.newTable(16, 0, 0);
+				self.eachFull(self.group, (g, at) => self.insert(t, self.keyOf(self.group, at), self.group[at + self.keyWords:at + self.slotWords()].concat()));
+				self.insert(t, key, elem);
+				self.dir = [t];
+			}
+			self.used++;
+			return;
+		}
+		loop {
+			val t = self.table(hash);
+			val mask = t.capacity / 8 - 1;
+			var g = int(hash >> 7) & mask;
+			var deleted: ?(int, int) = None;
+			for var step = 1; mapsmodelMatchEmpty(t.groups[self.ctrlAt(g)]) == 0; step++ {
+				val free = mapsmodelMatchFree(t.groups[self.ctrlAt(g)]);
+				if free != 0 && deleted == None {
+					deleted = Some((g, mapsmodelFirst(free)));
+				}
+				g = (g + step) & mask;
+			}
+			if val Some(d) = deleted {
+				self.seen["tombstone used again"]++;
+				self.fill(t.groups, d.0, d.1, hash, key, elem);
+			} else {
+				val i = mapsmodelFirst(mapsmodelMatchEmpty(t.groups[self.ctrlAt(g)]));
+				if t.growthLeft == 0 && self.prunes {
+					self.prune(t);
+				}
+				if t.growthLeft == 0 {
+					self.rehash(t);
+					continue;
+				}
+				self.fill(t.groups, g, i, hash, key, elem);
+				t.growthLeft--;
+			}
+			t.used++;
+			self.used++;
+			return;
+		}
+	}
+
+	fn delete(&self, key: List<u64>) {
+		val groups, at = self.find(key);
+		if at < 0 {
+			return;
+		}
+		val g = at / self.groupWords();
+		val i = (at - self.keyAt(g, 0)) / self.slotWords();
+		// (The key stays: it holds no pointer.)
+		for j in self.elemWords {
+			groups[at + self.keyWords + j] = 0;
+		}
+		val ctrl = groups[self.ctrlAt(g)];
+		var mark = mapsmodelEmpty;
+		if len(self.dir) > 0 {
+			val t = self.table(self.hash(key, self.seed));
+			t.used--;
+			if mapsmodelMatchEmpty(ctrl) != 0 {
+				t.growthLeft++;
+			} else {
+				mark = mapsmodelDeleted;
+				self.tombstonePossible = true;
+				self.seen["tombstone"]++;
+			}
+		}
+		groups[self.ctrlAt(g)] = mapsmodelWithByte(ctrl, i, mark);
+		self.used--;
+		if self.used == 0 {
+			self.seen["emptied"]++;
+			self.seed = self.random();
+		}
+	}
+
+	fn clear(&self) {
+		if self.used == 0 && !self.tombstonePossible {
+			return;
+		}
+		if len(self.dir) == 0 {
+			self.wipe(self.group);
+		}
+		for i, t in self.dir {
+			val room = if t.capacity <= 8 { t.capacity - 1 } else { t.capacity * 7 / 8 };
+			if i != t.index || t.used == 0 && t.growthLeft == room {
+				continue;
+			}
+			self.wipeTable(t);
+			t.used = 0;
+			t.growthLeft = room;
+		}
+		self.used = 0;
+		self.tombstonePossible = false;
+		self.seen["cleared"]++;
+		self.clearSeq++;
+		self.seed = self.random();
+	}
+
+	fn wipe(&self, groups: List<u64>) {
+		for i in len(groups) {
+			groups[i] = if i % self.groupWords() == 0 { mapsmodelLow * mapsmodelEmpty } else { 0 };
+		}
+	}
+
+	// wipeTable clears a table's groups, and leaves out those without an
+	// entry if they are many or large.
+	fn wipeTable(&self, t: *MapsmodelTable) {
+		val look = t.used * 4 <= t.capacity / 8 - 1 || self.slotWords() * 8 > 32;
+		for g in t.capacity / 8 {
+			val at = self.ctrlAt(g);
+			if !look || mapsmodelMatchFull(t.groups[at]) != 0 {
+				for i in self.groupWords() {
+					t.groups[at + i] = 0;
+				}
+			}
+			t.groups[at] = mapsmodelLow * mapsmodelEmpty;
+		}
+	}
+
+	// prune makes tombstones empty that no search needs.
+	fn prune(&self, t: *MapsmodelTable) {
+		if (t.capacity * 7 / 8 - t.used - t.growthLeft) * 10 < t.capacity {
+			return;
+		}
+		val n = t.capacity / 8;
+		val needed = make(List<bool>, n);
+		self.eachFull(t.groups, (home, at) => {
+			val hash = self.hash(self.keyOf(t.groups, at), self.seed);
+			var g = int(hash >> 7) & (n - 1);
+			for var step = 1; g != home; step++ {
+				needed[g] = true;
+				g = (g + step) & (n - 1);
+			}
+		});
+		var found = 0;
+		for g in n {
+			val ctrl = t.groups[self.ctrlAt(g)];
+			if mapsmodelMatchEmpty(ctrl) != 0 {
+				needed[g] = true;
+			}
+			for i in 8 {
+				if !needed[g] && !mapsmodelIsFull(ctrl, i) {
+					found++;
+				}
+			}
+		}
+		if found * 10 < t.capacity {
+			self.seen["pruning given up"]++;
+			return;
+		}
+		for g in n {
+			for i in 8 {
+				val at = self.ctrlAt(g);
+				if !needed[g] && !mapsmodelIsFull(t.groups[at], i) {
+					t.groups[at] = mapsmodelWithByte(t.groups[at], i, mapsmodelEmpty);
+				}
+			}
+		}
+		t.growthLeft += found;
+		self.seen["pruned"]++;
+	}
+
+	fn rehash(&self, t: *MapsmodelTable) {
+		if 2 * t.capacity <= mapsmodelLargest {
+			self.seen["grown"]++;
+			val n = self.newTable(2 * t.capacity, t.index, t.localDepth);
+			self.eachFull(t.groups, (g, at) => self.insert(n, self.keyOf(t.groups, at), t.groups[at + self.keyWords:at + self.slotWords()].concat()));
+			self.install(n);
+		} else {
+			self.seen["split"]++;
+			val depth = t.localDepth + 1;
+			val left = self.newTable(mapsmodelLargest, t.index, depth);
+			val right = self.newTable(mapsmodelLargest, 0, depth);
+			self.eachFull(t.groups, (g, at) => {
+				val key = self.keyOf(t.groups, at);
+				val bit = self.hash(key, self.seed) >> u64(64 - depth) & 1;
+				self.insert(if bit == 0 { left } else { right }, key, t.groups[at + self.keyWords:at + self.slotWords()].concat());
+			});
+			if t.localDepth == self.globalDepth {
+				self.seen["directory doubled"]++;
+				self.dir = self.dir.flatMap(x => [x, x]).collect();
+				self.globalDepth++;
+				for i, x in self.dir {
+					if i % 2 == 0 && x.index == i / 2 && (i == 0 || self.dir[i - 1] != x) {
+						x.index = i;
+					}
+				}
+				left.index = t.index;
+			}
+			right.index = left.index + (1 << (self.globalDepth - depth));
+			self.install(left);
+			self.install(right);
+		}
+		t.index = -1;
+	}
+
+	// install puts a table at all its places in the directory.
+	fn install(&self, t: *MapsmodelTable) {
+		for i in 1 << (self.globalDepth - t.localDepth) {
+			self.dir[t.index + i] = t;
+		}
+	}
+}
+
+// A MapsmodelLoop is the state of one loop over a map.
+struct MapsmodelLoop {
+	m: *MapsmodelMap,
+	entryOffset: u64,
+	dirOffset: u64,
+	clearSeq: int,
+	globalDepth: int,
+	small: bool,
+	dirIndex: int = 0,
+	entryIndex: int = 0,
+	tab: ?*MapsmodelTable = None,
+	groups: List<u64> = [], // of the small map, or of the table
+}
+
+fn mapsmodelLoop(m: *MapsmodelMap) ?*MapsmodelLoop {
+	if m.used == 0 {
+		return None;
+	}
+	val entries = m.random();
+	val tables = m.random();
+	return Some(&MapsmodelLoop(m: m, entryOffset: entries, dirOffset: tables, clearSeq: m.clearSeq, globalDepth: m.globalDepth, small: len(m.dir) == 0, groups: m.group));
+}
+
+impl MapsmodelLoop {
+	// alive is the entry of a slot, whose value may be in another table by
+	// now, or None if it is gone.
+	fn alive(&self, moved: bool, at: int) ?(List<u64>, u64) {
+		if moved {
+			self.m.seen["looked up for a loop"]++;
+		}
+		val key = self.m.keyOf(self.groups, at);
+		val groups, now = if moved { self.m.find(key) } else { (self.groups, at) };
+		if now < 0 {
+			self.m.seen["gone from a loop"]++;
+		}
+		return if now < 0 { None } else { Some((key, groups[now + self.m.keyWords])) };
+	}
+
+	fn next(&self) ?(List<u64>, u64) {
+		val m = self.m;
+		if self.small {
+			for self.entryIndex < 8 {
+				val i = int((u64(self.entryIndex) + self.entryOffset) % 8);
+				self.entryIndex++;
+				if mapsmodelIsFull(self.groups[0], i) {
+					if val Some(e) = self.alive(len(m.dir) > 0, m.keyAt(0, i)) {
+						return Some(e);
+					}
+				}
+			}
+			return None;
+		}
+		val more = u64(m.globalDepth - self.globalDepth);
+		self.dirIndex <<= more;
+		self.dirOffset <<= more;
+		if more > 0 {
+			m.seen["directory doubled in a loop"]++;
+		}
+		self.globalDepth = m.globalDepth;
+		for self.dirIndex < len(m.dir) {
+			val t = self.tab ?? {
+				val d = int((u64(self.dirIndex) + self.dirOffset) & u64(len(m.dir) - 1));
+				self.dirOffset -= u64(d - m.dir[d].index);
+				m.dir[d]
+			};
+			self.tab = Some(t);
+			self.groups = t.groups;
+			if val Some(e) = self.nextIn(t) {
+				return Some(e);
+			}
+			if t.index == -1 && self.m.globalDepth > t.localDepth {
+				self.m.seen["loop over a split table"]++;
+			}
+			self.dirIndex += 1 << (m.globalDepth - t.localDepth);
+			self.tab = None;
+			self.entryIndex = 0;
+		}
+		return None;
+	}
+
+	fn slot(&self, t: *MapsmodelTable) int {
+		return int((u64(self.entryIndex) + self.entryOffset) & u64(t.capacity - 1));
+	}
+
+	// ahead is how far it is from a slot to the next full one of its group,
+	// from the i-th on, or to the end of the group.
+	fn ahead(&self, slot: int, i: int) (int, bool) {
+		val ctrl = self.groups[self.m.ctrlAt(slot / 8)];
+		for var j = i; j < 8; j++ {
+			if mapsmodelIsFull(ctrl, j) {
+				return j - slot % 8, true;
+			}
+		}
+		return 8 - slot % 8, false;
+	}
+
+	fn nextIn(&self, t: *MapsmodelTable) ?(List<u64>, u64) {
+		val m = self.m;
+		if self.entryIndex >= t.capacity {
+			return None;
+		}
+		// The next slot alone.
+		val s = self.slot(t);
+		self.entryIndex++;
+		if mapsmodelIsFull(self.groups[m.ctrlAt(s / 8)], s % 8) {
+			if val Some(e) = self.alive(t.index == -1, m.keyAt(s / 8, s % 8)) {
+				return Some(e);
+			}
+		}
+		// From here on by groups.
+		for self.entryIndex < t.capacity {
+			val s = self.slot(t);
+			val far, full = self.ahead(s, s % 8);
+			self.entryIndex += far;
+			if !full || self.entryIndex >= t.capacity {
+				continue;
+			}
+			val now = s + far;
+			val e = self.alive(t.index == -1, m.keyAt(now / 8, now % 8));
+			self.entryIndex += self.ahead(now, now % 8 + 1).0;
+			if e.isSome() {
+				return e;
+			}
+		}
+		return None;
+	}
+}
+
+// MapsmodelState is what can be compared of a map: the numbers of its
+// record and of its tables, by their names, and the words of the groups.
+struct MapsmodelState {
+	map: List<(string, u64)>,
+	tables: List<List<(string, u64)>>,
+	groups: List<List<u64>>,
+	dir: List<int>, // for each entry of the directory the number of its table
+}
+
+impl MapsmodelMap {
+	fn state(&self) MapsmodelState {
+		var out = MapsmodelState(map: [], tables: [], groups: [], dir: []);
+		val shift = if len(self.dir) == 0 { 0 } else { 64 - self.globalDepth };
+		out.map = [("used", u64(self.used)), ("seed", self.seed), ("dirLen", u64(len(self.dir))), ("globalDepth", u64(self.globalDepth)), ("globalShift", u64(shift)), ("writing", 0), ("tombstonePossible", if self.tombstonePossible { 1 } else { 0 }), ("clearSeq", u64(self.clearSeq))];
+		if len(self.dir) == 0 && len(self.group) > 0 {
+			out.groups.push(self.group.concat());
+		}
+		var last: ?*MapsmodelTable = None;
+		for t in self.dir {
+			if last != Some(t) {
+				out.tables.push([("used", u64(t.used)), ("capacity", u64(t.capacity)), ("growthLeft", u64(t.growthLeft)), ("localDepth", u64(t.localDepth)), ("index", u64(t.index)), ("lengthMask", u64(t.capacity / 8 - 1))]);
+				out.groups.push(t.groups.concat());
+				last = Some(t);
+			}
+			out.dir.push(len(out.tables) - 1);
+		}
+		return out;
+	}
+}
+
+// mapsmodelDiffer says where two states differ first, or nothing.
+fn mapsmodelDiffer(page: MapsmodelState, real: MapsmodelState) string {
+	val numbers = (what: string, a: List<(string, u64)>, b: List<(string, u64)>) => {
+		for i, x in a {
+			if x != b[i] {
+				return fmt.sprintf("%s: %s is %d by the pages, and %d in the runtime", what, x.0, x.1, b[i].1);
+			}
+		}
+		return "";
+	};
+	val m = numbers("the map", page.map, real.map);
+	if m != "" {
+		return m;
+	}
+	if !matches(page.dir, real.dir) {
+		return fmt.sprint("the directory has the tables ", page.dir, " by the pages, and ", real.dir, " in the runtime");
+	}
+	for i, t in page.tables {
+		val d = numbers(fmt.sprint("table ", i), t, real.tables[i]);
+		if d != "" {
+			return d;
+		}
+	}
+	if len(page.groups) != len(real.groups) {
+		return "only one of the two has a group";
+	}
+	for i, g in page.groups {
+		for j, w in g {
+			if w != real.groups[i][j] {
+				return fmt.sprintf("table %d: the word %d of its groups is %016x by the pages, and %016x in the runtime", i, j, w, real.groups[i][j]);
+			}
+		}
+	}
+	return "";
+}

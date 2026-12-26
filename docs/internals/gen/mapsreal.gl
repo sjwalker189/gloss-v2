@@ -1,0 +1,191 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The runtime's own maps, looked into from outside: the generator is a
+// Gloss program, so the maps that it makes are the ones that the pages
+// describe. The records are read by their offsets, which the layouts on
+// the pages hold to the source.
+//
+// Two things make a map's memory the same on every run. Its hash seed is
+// written into it while it is empty. And its type may be a copy of the
+// real descriptor, with another function for the hash: the runtime calls
+// the function that the descriptor names. (The versions for common keys
+// call their hash themselves; there the hash is asked from the map's own
+// descriptor.)
+
+import std.reflect;
+import std.unsafe;
+
+@linkname("runtime.mapassign")
+fn mapsrealAssign(t: rawptr, m: rawptr, key: rawptr) rawptr;
+
+@linkname("runtime.mapaccess2")
+fn mapsrealAccess(t: rawptr, m: rawptr, key: rawptr) (rawptr, bool);
+
+@linkname("runtime.mapdelete")
+fn mapsrealDelete(t: rawptr, m: rawptr, key: rawptr);
+
+// The words of a descriptor of a map that are used here.
+const mapsrealKey = 6;
+const mapsrealHasher = 9;
+const mapsrealGroupSize = 10;
+const mapsrealFlags = 16;
+const mapsrealWords = 17;
+
+// A MapsrealMap is one of the runtime's maps: an any that holds it.
+struct MapsrealMap {
+	any_: any,
+	typ: rawptr,
+	m: rawptr,
+}
+
+// mapsrealOf looks at a map that is in an any.
+fn mapsrealOf(a: any) MapsrealMap { unsafe {
+	var a = a;
+	val w = (*Array<rawptr, 2>)(unsafe.Pointer(&a));
+	return MapsrealMap(any_: a, typ: w[0], m: w[1]);
+}}
+
+fn mapsrealWord(p: rawptr, i: int) u64 { unsafe {
+	return *(*u64)(unsafe.add(p, 8 * i));
+}}
+
+fn mapsrealPointer(p: rawptr, i: int) rawptr { unsafe {
+	return *(*rawptr)(unsafe.add(p, 8 * i));
+}}
+
+fn mapsrealByte(p: rawptr, at: int) u64 { unsafe {
+	return u64(*(*u8)(unsafe.add(p, at)));
+}}
+
+impl MapsrealMap {
+	// descriptor is the i-th word of its type's descriptor.
+	fn descriptor(self, i: int) u64 { return mapsrealWord(self.typ, i); }
+
+	// withHash is the same map with a hash function that is given.
+	fn withHash(self, hash: fn(rawptr, uint) uint) MapsrealMap { unsafe {
+		val words = &Array<rawptr, mapsrealWords>();
+		for i in mapsrealWords {
+			words[i] = mapsrealPointer(self.typ, i);
+		}
+		*(*fn(rawptr, uint) uint)(unsafe.Pointer(&words[mapsrealHasher])) = hash;
+		var a = self.any_;
+		(*Array<rawptr, 2>)(unsafe.Pointer(&a))[0] = unsafe.Pointer(words);
+		return mapsrealOf(a);
+	}}
+
+	// hash is the hash that its type's function gives for a key.
+	fn hash(self, key: List<u64>, seed: u64) u64 { unsafe {
+		val f = *(*fn(rawptr, uint) uint)(unsafe.add(self.typ, 8 * mapsrealHasher));
+		return u64(f(unsafe.Pointer(&key[0]), uint(seed)));
+	}}
+
+	fn setSeed(self, seed: u64) { unsafe {
+		*(*u64)(unsafe.add(self.m, 8)) = seed;
+	}}
+
+	fn seed(self) u64 { return mapsrealWord(self.m, 1); }
+
+	// The general versions of the runtime's functions.
+	fn put(self, key: List<u64>, elem: List<u64>) { unsafe {
+		val p = mapsrealAssign(self.typ, self.m, unsafe.Pointer(&key[0]));
+		for i, w in elem {
+			*(*u64)(unsafe.add(p, 8 * i)) = w;
+		}
+	}}
+
+	fn get(self, key: List<u64>) ?u64 {
+		val p, ok = mapsrealAccess(self.typ, self.m, unsafe.Pointer(&key[0]));
+		return if ok { Some(mapsrealWord(p, 0)) } else { None };
+	}
+
+	fn delete(self, key: List<u64>) {
+		mapsrealDelete(self.typ, self.m, unsafe.Pointer(&key[0]));
+	}
+
+	fn clear(self) {
+		reflect.valueOf(self.any_).clear();
+	}
+
+	// state is the map's memory, with groups of so many words.
+	fn state(self) MapsmodelState {
+		val groupWords = int(self.descriptor(mapsrealGroupSize)) / 8;
+		val words = (p: rawptr, groups: int) => {
+			val out = make(List<u64>, groups * groupWords);
+			for i in len(out) {
+				out[i] = mapsrealWord(p, i);
+			}
+			return out;
+		};
+		val dir = mapsrealPointer(self.m, 2);
+		val n = int(mapsrealWord(self.m, 3));
+		var out = MapsmodelState(map: [("used", mapsrealWord(self.m, 0)), ("seed", self.seed()), ("dirLen", u64(n))], tables: [], groups: [], dir: []);
+		for i, name in ["globalDepth", "globalShift", "writing", "tombstonePossible"] {
+			out.map.push((name, mapsrealByte(self.m, 32 + i)));
+		}
+		out.map.push(("clearSeq", mapsrealWord(self.m, 5)));
+		if n == 0 && dir != nil {
+			out.groups.push(words(dir, 1));
+		}
+		var last: rawptr = nil;
+		for i in n {
+			val t = mapsrealPointer(dir, i);
+			if t != last {
+				val first = mapsrealWord(t, 0);
+				val mask = mapsrealWord(t, 3);
+				out.tables.push([("used", first & 0xffff), ("capacity", first >> 16 & 0xffff), ("growthLeft", first >> 32 & 0xffff), ("localDepth", first >> 48 & 0xff), ("index", mapsrealWord(t, 1)), ("lengthMask", mask)]);
+				out.groups.push(words(mapsrealPointer(t, 2), int(mask) + 1));
+				last = t;
+			}
+			out.dir.push(len(out.tables) - 1);
+		}
+		return out;
+	}
+}
+
+// A MapsrealLoop is one of the runtime's loops over a map, one turn at a
+// time, as reflection runs it.
+struct MapsrealLoop {
+	it: *reflect.MapIter,
+}
+
+impl MapsrealLoop {
+	// next is the next key, of so many words, and the first word of its
+	// value.
+	fn next(&self, keyWords: int) ?(List<u64>, u64) {
+		if !self.it.next() {
+			return None;
+		}
+		var key: List<u64> = [];
+		for i in keyWords {
+			key.push(mapsrealWord(self.word(0), i));
+		}
+		return Some((key, mapsrealWord(self.word(1), 0)));
+	}
+
+	// The runtime's record of the loop stands behind the three words of the
+	// map's reflect.Value.
+	fn word(&self, i: int) rawptr { return mapsrealPointer(unsafe.Pointer(self.it), 3 + i); }
+
+	// offsets are the two random numbers that the loop began with.
+	fn offsets(&self) (u64, u64) {
+		val p = unsafe.Pointer(self.it);
+		return mapsrealWord(p, 3 + 4), mapsrealWord(p, 3 + 5);
+	}
+
+	// covers is how many entries of the directory point to the table that
+	// the loop is in.
+	fn covers(&self) int {
+		val tab = self.word(9);
+		return if tab == nil { 1 } else { 1 << int(mapsrealByte(self.word(3), 32) - (mapsrealWord(tab, 0) >> 48 & 0xff)) };
+	}
+}
+
+impl MapsrealMap {
+	fn loop_(self) MapsrealLoop {
+		return MapsrealLoop(it: reflect.valueOf(self.any_).mapRange());
+	}
+}
