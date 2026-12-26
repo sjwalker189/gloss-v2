@@ -5,7 +5,7 @@ place: 1
 need: Required. All of part 3 after this page works on this tree, and the way to SSA begins with it.
 search: The tree that the back end of the Gloss compiler makes of a function. It says what a node is, which record holds each of the 149 operations, what every node has and what it answers, how a node is made, which nodes may stand in several places, and what the statements are that run before an expression.
 
-{{dump ir area before devirtualize-and-inline :: AS tc(1) # main.gl:11 :: NAME-main.r Class:PAUTO Offset:0 OnStack Used float64 tc(1) # main.gl:11:10 +3 | AS, MUL, LITERAL, NAME | The statement that the first arm of `area` has become: `.t1 = 3.14 * r * r`. Each line is a node, and what is indented below it belongs to it.}}
+{{dump ir area before devirtualize-and-inline :: AS tc(1) # main.gl:11 :: NAME-main.r Class:PAUTO Offset:0 OnStack Used float64 tc(1) # main.gl:11:10 +1 | AS, MUL, LITERAL, NAME | The statement that the first arm of `area` has become: `.t1 = 3.14 * r * r`. Each line is a node, and what is indented below it belongs to it.}}
 
 The front end leaves the back end a file, [[the unit => 3.5]]. It has the functions of the package as rows of codes: here an assignment, then a variable, then a product. A row of codes is good for a file and bad for work. A step that wants to replace `x * 2` by a shift has to find where the operands end. A step that wants to know whether `r` is ever changed has to find every place where `r` stands.
 

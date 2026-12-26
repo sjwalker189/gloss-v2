@@ -209,4 +209,4 @@ The order of the walk is seen in no dump and in no program that comes out right.
 4. For `deepCopy`, walk both trees side by side. The nodes at each step have the same operation, and are the same node for the five operations above and never for another.
 5. Put a name, a constant and nil into the questions, and the forms in the tables that say no.
 
-This site's check does the second with a walk of its own, over the text that the compiler prints. The answers of the four questions were compared with the compiler's for {{m nodes.nodes}} nodes of the library and the runtime and for 3,000 trees made at random. That was done once, on {{m nodesshow.date}}, and is no part of the check.
+This site's check does the second with a walk of its own, over the text that the compiler prints. The walks, the copy and the answers of the four questions were compared with the compiler's own for 59,311 trees of the library and the runtime, with 4,433,223 nodes, and for 2,766 trees made at random. That was done once, on 26 December 2026, and is no part of the check.

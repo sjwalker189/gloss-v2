@@ -191,24 +191,24 @@ Most closures see the values of variables that never change, and most variables 
 
 **The dictionary** of a generic function is such a variable too, the last in the list, and always by value. [[3.21]] explains it.
 
-**A hidden parameter** is something that a function gets like a closure, without one around it. The function for a method value such as `p.scale`, taken without calling it, has the receiver there. A parameter that belongs to no function is made, marked `Byval`, and given to `newClosureVar`, and the function gets the flag `Needctxt`: it is called with the address of its closure in a register.
+**A hidden parameter** is something that a function gets like a closure, without one around it. The function for a method value such as `p.scale`, taken without calling it, has the receiver there, under the name `.this`. A parameter that belongs to no function is made, marked `Byval`, and given to `newClosureVar`, and the function gets the flag `Needctxt`: it is called with the address of its closure in a register.
 
 ## The names of functions
 
 Every function needs a name that no other in the program has. It is seen by the linker and stands in the trace of a panic. A function with a name in the source has it already. For the others there are rules.
 
-**A method** `scale` of the type `Point` is called `Point.scale`, and `(*Point).scale` if its receiver is a pointer. If the method is not public and comes from another package than the type, that package's path stands between: `Point.a/b.scale`. This happens to a struct that has gained the method from a field. Two such methods of one name would clash otherwise. The function belongs to the package of the type, and for a type without a name to a package called `go`. A path in a symbol has every byte up to the space, `%`, `"`, bytes from `0x7f` up, and the dots after its last `/`, written as `%` and two small hexadecimal digits.
+**A method** `scale` of the type `Point` is called `Point.scale`, and `(*Point).scale` if its receiver is a pointer. If the method is not public and comes from another package than the type, that package's path stands between: `Point.a/b.scale`. This happens to a struct that has gained the method from a field. Two such methods of one name would clash otherwise. The function for a method value, `p.scale` without a call, has `-fm` at its end: `Point.scale-fm`. The function belongs to the package of the type, and for a type without a name to a package called `go`. A path in a symbol has every byte up to the space, `%`, `"`, bytes from `0x7f` up, and the dots after its last `/`, written as `%` and two small hexadecimal digits.
 
-**A function without a name** is called after the one around it, with a word that says why it is there, and a number:
+**A function without a name** is called after the one around it, with a word that says why it is there, and a number. The table has the names if a function makes three of them, one for each reason, in this order:
 
 {{check nodes-closures}}
-| Why it exists | In a function with a name | In one without |
+| Why it exists | In `area` | In `area.func1` |
 | --- | --- | --- |
 | it is written so | `area.func1` | `area.func1.1` |
 | the call of a `go` statement needs arguments | `area.gowrap1` | `area.func1.gowrap1` |
-| the same for `defer` | `area.deferwrap1` | `area.func1.deferwrap1` |
+| the same for `defer` | `area.deferwrap2` | `area.func1.deferwrap2` |
 
-Each function has two counters, which begin at 1. One is for the functions that are written in it, and [[the reader of its body => 3.20]] counts, so that a number is the same however often the body is read. The other is for `go` and `defer` together: a function with first a `defer` and then a `go` has `deferwrap1` and `gowrap2`. (Only the library and the runtime have a `go` statement. A program calls `sync.spawn`.)
+Each function has two counters, which begin at 1. One is for the functions that are written in it, and [[the reader of its body => 3.20]] counts, so that a number is the same however often the body is read. The other is for `go` and `defer` together: that is why the third name above has a 2. (Only the library and the runtime have a `go` statement. A program calls `sync.spawn`.)
 
 In a function called `_`, of which there may be several, the name begins with `glob.` in place of the function's name, as in `glob..func1`, and one counter serves all such functions and all reasons.
 
