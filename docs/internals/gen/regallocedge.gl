@@ -1,0 +1,563 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The end of the allocator of regalloc.gl: where each spill goes, which
+// values share a place on the stack, and the moves on the edges into
+// blocks that several lead to.
+
+// A place is a register, or the number of a stack slot from here on.
+const regallocedgeSlots = 64;
+
+// How many blocks the search for the place of a spill looks at.
+const regallocedgeMost = 100;
+
+impl RegallocwalkState {
+	// after does what is left when all blocks are walked.
+	fn after(&self) {
+		self.placeSpills();
+		val live = regallocedgeSlotsOf(self);
+		val e = &RegallocedgeState(s: self);
+		for b in self.f.order {
+			val to = self.f.block(b);
+			if len(to.from) < 2 {
+				continue;
+			}
+			for i, p in to.from {
+				e.block = p.0;
+				e.did = [];
+				e.setup(to, i, live[p.0]);
+				e.process();
+				self.moves[(p.0, b)] = e.did;
+			}
+		}
+		self.dropCopies();
+	}
+
+	// placeSpills puts each store where it is done least often, and where
+	// the value is in a register.
+	fn placeSpills(&self) {
+		val first = (v: int) => {
+			val op = self.f.value(v).op;
+			return ["Phi", "ArgIntReg", "ArgFloatReg", "LoweredGetClosurePtr"].contains(op);
+		};
+		var atStart: Map<int, List<int>> = {};
+		var behind: Map<int, List<int>> = {};
+		for v, s in self.spill {
+			if s < 0 || s == v {
+				continue;
+			}
+			val home = self.f.value(v).block;
+			var best = home;
+			var arg = v;
+			var depth = self.depth(home);
+			var b = home;
+			var looked = 0;
+			for looked < regallocedgeMost && self.u.without != "places" {
+				var next = -1;
+				for c in self.u.children[b] {
+					if looked >= regallocedgeMost {
+						break;
+					}
+					if self.u.enter[c] <= self.least[v] && self.u.leave[c] >= self.most[v] {
+						next = c;
+						break;
+					}
+					looked++;
+				}
+				if next < 0 {
+					break;
+				}
+				b = next;
+				looked++;
+				if self.depth(b) > depth {
+					continue;
+				}
+				val from = self.f.block(b).from;
+				val there = if len(from) == 1 { self.ends[from[0].0] } else { self.starts[b] };
+				if val Some(h) = there.find(h => h.v == v) {
+					best = b;
+					arg = h.c;
+					depth = self.depth(b);
+				}
+			}
+			val x = self.f.value(s);
+			x.block = best;
+			x.args = [arg];
+			if best == home && !first(v) {
+				behind[v] = [s];
+			} else {
+				atStart[best] = atStart.get(best).unwrap([]).concat([s]);
+			}
+		}
+		for id in self.f.order {
+			val b = self.f.block(id);
+			val n = b.values.findIndex(v => !first(v)).unwrap(len(b.values));
+			var out = b.values[:n].concat(atStart.get(id).unwrap([]));
+			for v in b.values[n:] {
+				out.push(v);
+				out.push(...behind.get(v).unwrap([]));
+			}
+			b.values = out;
+		}
+	}
+
+	fn depth(self, b: int) int { self.u.loopOf.get(b).map(l => l.depth).unwrap(0) }
+
+	// dropCopies takes away the copies that were made in case, and that
+	// nothing uses.
+	fn dropCopies(&self) {
+		var uses: Map<int, int> = {};
+		for id in self.f.order {
+			val b = self.f.block(id);
+			for a in b.controls {
+				uses[a] = uses.get(a).unwrap(0) + 1;
+			}
+			for v in b.values {
+				for a in self.f.value(v).args {
+					uses[a] = uses.get(a).unwrap(0) + 1;
+				}
+			}
+		}
+		var gone: Map<int, bool> = {};
+		for {
+			val n = len(gone);
+			for c, used in self.copies {
+				if !used && uses.get(c).unwrap(0) == 0 && !gone.get(c).unwrap(false) {
+					for a in self.f.value(c).args {
+						uses[a] = uses[a] - 1;
+					}
+					gone[c] = true;
+				}
+			}
+			if len(gone) == n {
+				break;
+			}
+		}
+		for id in self.f.order {
+			val b = self.f.block(id);
+			b.values = b.values.filter(v => !gone.get(v).unwrap(false)).collect();
+		}
+	}
+}
+
+// regallocedgeSlotsOf gives a slot to each value that is in no register, and
+// returns which of them are live at the end of each block. Chapter 4.21
+// has this in full.
+fn regallocedgeSlotsOf(s: *RegallocwalkState) Map<int, List<int>> {
+	val f = s.f;
+	val n = len(f.values);
+	val arg = (v: int) => ["Arg", "ArgIntReg", "ArgFloatReg"].contains(f.value(v).op);
+	val slotted = rangeOf(0, n).map(v => {
+		val x = f.value(v);
+		return x.block >= 0 && s.u.needs(v) && x.reg < 0 && !s.u.again(v);
+	}).collect();
+	var ends = rangeOf(0, n).map(_ => List<(int, bool)>([])).collect(); // the blocks that use a value, and whether at their end
+	var home: Map<int, int> = {};
+	var spillOf: Map<int, int> = {};
+	for id in f.order {
+		for v in f.block(id).values {
+			home[v] = id;
+			if f.value(v).op == "StoreReg" {
+				spillOf[f.value(v).args[0]] = v;
+			}
+		}
+	}
+	for id in f.order {
+		for v in s.stored.get(id).unwrap([]) {
+			ends[v].push((id, true));
+		}
+		for v in f.block(id).values {
+			for i, a in f.value(v).args {
+				var at = id;
+				var last = false;
+				if f.value(v).op == "Phi" {
+					at = f.block(id).from[i].0;
+					last = true;
+					if val Some(x) = spillOf.get(a) {
+						ends[x].push((at, true));
+					}
+				}
+				if slotted[a] {
+					ends[a].push((at, last));
+				}
+			}
+		}
+	}
+	var live: Map<int, List<int>> = {};
+	for id in f.order {
+		live[id] = [];
+	}
+	val add = (b: int, v: int) => {
+		if live[b].last().unwrap(-1) != v {
+			live[b] = live[b].concat([v]);
+		}
+	};
+	for v in n {
+		if !slotted[v] {
+			continue;
+		}
+		var seen: Map<int, bool> = {};
+		var open: List<int> = [];
+		for e in ends[v] {
+			if e.1 {
+				add(e.0, v);
+			}
+			open.push(e.0);
+		}
+		for len(open) > 0 {
+			val b = open.pop().unwrap(0);
+			if seen.get(b).isSome() || b == home[v] {
+				continue;
+			}
+			seen[b] = true;
+			for p in f.block(b).from {
+				add(p.0, v);
+				open.push(p.0);
+			}
+		}
+	}
+
+	// Two values meet if one is made while the other is live.
+	var meet: List<List<int>> = rangeOf(0, n).map(_ => List<int>([])).collect();
+	for id in f.order {
+		var now = regallocuseMap(live[id].map(v => (v, 0)).collect());
+		for v in f.block(id).values.reverse() {
+			if slotted[v] {
+				now.remove(v);
+				for o in now.keys {
+					if f.value(v).slot == f.value(o).slot || arg(v) || arg(o) {
+						meet[v].push(o);
+						meet[o].push(v);
+					}
+				}
+			}
+			for a in f.value(v).args {
+				if slotted[a] {
+					now.set(a, 0);
+				}
+			}
+			if arg(v) && slotted[v] {
+				now.set(v, 0);
+			}
+		}
+	}
+
+	// A value's slot is that of its variable, or the first of its type that
+	// is free.
+	var name: Map<int, int> = {};
+	for i, x in f.names {
+		for v in x.values {
+			val y = f.value(v);
+			if y.op == "ArgIntReg" || y.op == "ArgFloatReg" {
+				if y.aux.cut("}").unwrap((y.aux, "")).0.trimPrefix("{") != x.name {
+					continue;
+				}
+			} else if x.param && y.op != "Arg" {
+				continue;
+			}
+			if name.get(v).isNone() {
+				name[v] = i;
+			}
+		}
+	}
+	var places: Map<string, int> = {};
+	val placeOf = (what: string) => {
+		if val Some(p) = places.get(what) {
+			return p;
+		}
+		places[what] = regallocedgeSlots + len(places);
+		return places[what];
+	};
+	for id in f.order {
+		for v in f.block(id).values {
+			val x = f.value(v);
+			if !slotted[v] {
+				continue;
+			}
+			if x.op == "Arg" {
+				x.place = placeOf(`arg ${x.aux}`);
+				continue;
+			}
+			if s.u.without == "slots" {
+				x.place = placeOf(`v${v}`);
+				continue;
+			}
+			if val Some(i) = name.get(if x.op == "StoreReg" { x.args[0] } else { v }) {
+				val p = placeOf(f.names[i].place);
+				if f.names[i].slot == x.slot && !meet[v].any(o => f.value(o).place == p) {
+					x.place = p;
+					continue;
+				}
+			}
+			var k = 0;
+			for meet[v].any(o => f.value(o).place == placeOf(`${x.slot} ${k}`)) {
+				k++;
+			}
+			x.place = placeOf(`${x.slot} ${k}`);
+		}
+	}
+	s.slots = len(places);
+	return live;
+}
+
+// A RegallocedgeHeld is what a place holds.
+struct RegallocedgeHeld {
+	v: int,
+	c: int,
+	final: bool, // it belongs there at the end of the edge
+}
+
+// A RegallocedgeWant is a place that has to hold a value.
+struct RegallocedgeWant {
+	place: int,
+	v: int,
+	phi: ?*RegallocValue, // whose argument is set to what is there
+	arg: int,
+}
+
+struct RegallocedgeState {
+	s: *RegallocwalkState,
+	block: int = 0, // where the moves go
+	held: Map<int, RegallocedgeHeld> = {},
+	of: Map<int, List<int>> = {}, // for each value, all that stand for it now
+	seen: List<int> = [], // its keys, in the order in which they came
+	want: List<RegallocedgeWant> = [],
+	more: List<RegallocedgeWant> = [],
+	used: u64 = 0,
+	only: u64 = 0, // registers with the one copy of a value
+	final: u64 = 0,
+	again: u64 = 0, // registers with what can be worked out again
+	did: List<string> = [],
+}
+
+impl RegallocedgeState {
+	fn placeOf(self, c: int) int {
+		val x = self.s.f.value(c);
+		return if x.reg >= 0 { x.reg } else { x.place };
+	}
+
+	fn name(self, p: int) string {
+		return if p < regallocedgeSlots { self.s.name(p) } else { "its slot" };
+	}
+
+	fn setup(&self, b: *RegallocBlock, i: int, slots: List<int>) {
+		val s = self.s;
+		self.held = {};
+		self.of = {};
+		self.seen = [];
+		self.more = [];
+		self.used = 0;
+		self.only = 0;
+		self.final = 0;
+		self.again = 0;
+		for h in s.ends[self.block] {
+			self.set(h.r, h.v, h.c, false);
+		}
+		for x in slots {
+			val v = s.f.value(x).of;
+			val c = s.spill[v];
+			if s.u.over(s.f.value(c).block, self.block) {
+				self.set(self.placeOf(x), v, c, false);
+			}
+		}
+		self.want = s.starts[b.id].map(h => RegallocedgeWant(place: h.r, v: h.v, phi: None, arg: 0)).collect();
+		for v in b.values {
+			val x = s.f.value(v);
+			if x.op != "Phi" {
+				break;
+			}
+			if self.placeOf(v) >= 0 {
+				self.want.push(RegallocedgeWant(place: self.placeOf(v), v: x.args[i], phi: Some(x), arg: i));
+			}
+		}
+	}
+
+	fn process(&self) {
+		var want = self.want;
+		for len(want) > 0 {
+			val left = want.filter(w => !self.reach(w)).collect();
+			if len(left) < len(want) {
+				want = left.concat(self.more);
+				self.more = [];
+				continue;
+			}
+			// What is left are cycles. A copy of what is in the first place
+			// opens one.
+			val h = self.held[want[0].place];
+			val r = self.room(h.c);
+			self.did.push(`${self.name(r)} ← ${self.name(want[0].place)}`);
+			self.erase(r);
+			self.set(r, h.v, self.make(if want[0].place < regallocedgeSlots { "Copy" } else { "LoadReg" }, h.v, h.c), false);
+		}
+	}
+
+	fn make(&self, op: string, v: int, arg: int) int {
+		val c = self.s.add(op, v, [arg], self.block);
+		val b = self.s.f.block(self.block);
+		b.values.push(c);
+		return c;
+	}
+
+	// reach puts a value in its place, if what is there can go.
+	fn reach(&self, w: RegallocedgeWant) bool {
+		val s = self.s;
+		if val Some(h) = self.held.get(w.place) {
+			if h.v == w.v {
+				self.held[w.place] = RegallocedgeHeld(...h, final: true);
+				if val Some(p) = w.phi {
+					p.args[w.arg] = h.c;
+				}
+				if s.copies.get(h.c).isSome() {
+					s.copies[h.c] = true;
+				}
+				return true;
+			}
+			if len(self.of.get(h.v).unwrap([])) == 1 && !s.u.again(h.v) && !s.f.value(h.v).info.fixed {
+				return false;
+			}
+		}
+		var c = -1;
+		if s.f.value(w.v).info.fixed {
+			c = w.v;
+		} else {
+			for x in self.of.get(w.v).unwrap([]) {
+				if c < 0 || s.f.value(x).reg >= 0 {
+					c = x;
+				}
+			}
+		}
+		self.erase(w.place);
+		val reg = w.place < regallocedgeSlots;
+		var x = -1;
+		if s.u.again(w.v) {
+			val own = s.f.value(w.v).info.outputs[0].1;
+			if reg && own >> w.place & 1 == 0 && c >= 0 && s.f.value(c).reg >= 0 {
+				x = self.make("Copy", w.v, c);
+			} else if reg && own >> w.place & 1 == 1 {
+				x = self.repeat(w.v);
+				self.did.push(`${self.name(w.place)} ← v${w.v} made again`);
+			} else {
+				val r = self.room(w.v);
+				self.erase(r);
+				val t = self.repeat(w.v);
+				self.set(r, w.v, t, false);
+				x = self.make(if reg { "Copy" } else { "StoreReg" }, w.v, t);
+			}
+		} else {
+			if c < 0 {
+				panic(`${s.f.name}: b${self.block}: nothing holds v${w.v}`);
+			}
+			self.did.push(`${self.name(w.place)} ← ${self.name(self.placeOf(c))}`);
+			val from = s.f.value(c).reg >= 0;
+			if !from && !reg {
+				val r = self.room(c);
+				self.erase(r);
+				c = self.make("LoadReg", w.v, c);
+				self.set(r, w.v, c, false);
+			}
+			x = self.make(if !reg { "StoreReg" } else if from { "Copy" } else { "LoadReg" }, w.v, c);
+		}
+		self.set(w.place, w.v, x, true);
+		if val Some(p) = w.phi {
+			p.args[w.arg] = x;
+		}
+		return true;
+	}
+
+	fn repeat(&self, v: int) int {
+		val c = self.s.repeat(v, self.block);
+		val b = self.s.f.block(self.block);
+		b.values.push(c);
+		return c;
+	}
+
+	fn set(&self, place: int, v: int, c: int, final: bool) {
+		val x = self.s.f.value(c);
+		if place < regallocedgeSlots { x.reg = place; } else { x.place = place; }
+		self.held[place] = RegallocedgeHeld(v: v, c: c, final: final);
+		if len(self.of.get(v).unwrap([])) == 0 {
+			self.seen.push(v);
+		}
+		val l = self.of.get(v).unwrap([]).concat([c]);
+		self.of[v] = l;
+		if place < regallocedgeSlots {
+			val one: u64 = 1 << place;
+			self.used |= one;
+			if final {
+				self.final |= one;
+			}
+			if len(l) == 1 {
+				self.only |= one;
+			}
+			if len(l) == 2 && self.s.f.value(l[0]).reg >= 0 {
+				self.only = self.only &^ (1 << self.s.f.value(l[0]).reg);
+			}
+			if self.s.u.again(v) {
+				self.again |= one;
+			}
+		}
+	}
+
+	fn erase(&self, place: int) {
+		val h = match self.held.get(place) {
+			Some(h) => h,
+			None => return,
+		};
+		if h.final {
+			self.more.push(RegallocedgeWant(place: place, v: h.v, phi: None, arg: 0));
+		}
+		var l = self.of.get(h.v).unwrap([]);
+		if val Some(i) = l.findIndex(c => self.placeOf(c) == place) {
+			l[i] = l[len(l) - 1];
+			_ = l.pop();
+		}
+		self.of[h.v] = l;
+		if place < regallocedgeSlots {
+			val one: u64 = 1 << place;
+			self.used = self.used &^ one;
+			if h.final {
+				self.final = self.final &^ one;
+			}
+			self.again = self.again &^ one;
+		}
+		if len(l) == 1 && self.s.f.value(l[0]).reg >= 0 {
+			self.only |= 1 << self.s.f.value(l[0]).reg;
+		}
+	}
+
+	// room finds a register for a moment.
+	fn room(&self, c: int) int {
+		val s = self.s;
+		val all = s.m.kindOf(s.f.value(c).class) & s.u.open;
+		for set in [all &^ self.used, all &^ self.only &^ self.final, all &^ self.only, all & self.again] {
+			if set != 0 {
+				return regallocuseLowest(set);
+			}
+		}
+		for v in self.seen {
+			for c in self.of.get(v).unwrap([]) {
+				val r = s.f.value(c).reg;
+				if r >= 0 && all >> r & 1 == 1 {
+					if !s.u.again(c) {
+						s.slots++;
+						self.did.push(`a new slot ← ${self.name(r)}`);
+						self.set(regallocedgeSlots + s.slots, v, self.make("StoreReg", v, c), false);
+					}
+					return r;
+				}
+			}
+		}
+		panic(`${s.f.name}: b${self.block}: no register for a move`);
+	}
+}
+
+// regallocedgeRun allocates a function, and returns the state at the end.
+fn regallocedgeRun(m: *RegallocMachine, f: *RegallocFunc, without: string = "") *RegallocwalkState {
+	val s = regallocwalkState(regallocuseFacts(m, f, without));
+	s.run();
+	s.after();
+	return s;
+}

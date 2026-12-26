@@ -1,0 +1,423 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Register allocation, chapter 4.20: a second allocator, written from the
+// pages, whose choices are compared with the compiler's, and the figures
+// that it draws. This file has the functions that it works on, and
+// reads them from what the compiler writes of a pass; regallocuse.gl has
+// what is known before the walk, regallocwalk.gl the walk over the
+// blocks, regallocedge.gl spills, slots and the edges, regallocreplay.gl
+// the judge of any allocator's work, and regallocshow.gl the checks and
+// the figures.
+
+import std.fmt;
+import std.regex;
+import std.text;
+
+// No register.
+const regallocNone = -1;
+
+// How a branch falls: Block.likely.
+enum RegallocLikely { Unknown, First, Second }
+
+// What the allocator asks about a type.
+enum RegallocClass { Word, Float, Memory, Void, Flags, Tuple, Results }
+
+// A RegallocOp is what the table of operations says about one.
+struct RegallocOp {
+	inputs: List<(int, u64)> = [],
+	outputs: List<(int, u64)> = [],
+	clobbers: u64 = 0,
+	again: bool = false, // rematerializeable
+	commutative: bool = false,
+	inPlace: bool = false, // resultInArg0
+	apart: bool = false, // resultNotInArgs
+	temp: bool = false, // needIntTemp
+	call: bool = false,
+	tail: bool = false,
+	fixed: bool = false,
+	loses: List<int> = [], // clobbersArg0 and clobbersArg1
+}
+
+struct RegallocValue {
+	id: int,
+	op: string,
+	class: RegallocClass = Word,
+	typ: string = "",
+	aux: string = "",
+	args: List<int> = [],
+	info: *RegallocOp, // with the registers of this very call
+	slot: string = "", // the type of its stack slot
+	local: bool = false, // aux is a variable of the function
+	block: int = -1,
+	of: int = -1, // the value of the input that it holds
+	reg: int = regallocNone,
+	regs: List<int> = [], // of a pair, or of the results of a call
+	place: int = -1, // its stack slot
+	temp: int = regallocNone,
+}
+
+struct RegallocBlock {
+	id: int,
+	kind: string,
+	likely: RegallocLikely = Unknown,
+	from: List<(int, int)> = [], // the blocks that lead here, and which of their ways
+	to: List<(int, int)> = [], // where it goes, and which of the edges into that block this is
+	controls: List<int> = [],
+	values: List<int> = [],
+}
+
+// A RegallocName is a variable of the source, and the values that were it.
+struct RegallocName {
+	name: string, // "s+8"
+	place: string, // the same, but for two variables of one name
+	slot: string,
+	param: bool,
+	values: List<int>,
+}
+
+struct RegallocFunc {
+	name: string,
+	order: List<int>, // the blocks as they are laid out; the first is the entry
+	blocks: Map<int, *RegallocBlock>,
+	values: List<*RegallocValue>, // by number
+	names: List<RegallocName> = [],
+}
+
+impl RegallocFunc {
+	fn value(self, id: int) *RegallocValue { self.values[id] }
+
+	fn block(self, id: int) *RegallocBlock { self.blocks.get(id).expect("a block") }
+
+	// copy is another that can be changed.
+	fn copy(self) RegallocFunc {
+		var f = RegallocFunc(...self, blocks: {}, values: []);
+		for id in self.order {
+			val b = *self.block(id);
+			f.blocks[id] = &RegallocBlock(...b, controls: b.controls.concat([]), values: b.values.concat([]));
+		}
+		for v in self.values {
+			f.values.push(&RegallocValue(...*v, args: v.args.concat([]), regs: v.regs.concat([])));
+		}
+		return f;
+	}
+}
+
+struct RegallocMachine {
+	name: string, // "ARM64"
+	registers: List<string>,
+	ints: u64,
+	floats: u64,
+	given: u64, // what may be given out, in a function with calls
+	sp: int,
+	sb: int,
+	g: int,
+	zero: int,
+	link: int,
+	ops: Map<string, *RegallocOp>,
+	intParams: List<int>,
+	floatParams: List<int>,
+}
+
+// regallocMachine reads what the compiler says of a machine.
+fn regallocMachine(root: string, name: string) Result<RegallocMachine, string> {
+	val src = sourceOf(root, opsFile)?;
+	val registers = (opsNames(root, name)?).map(r => r.0).collect();
+	val line = (what: string) => src.cut(`var ${what}${name} = `).okOr(`${opsFile} has no ${what}${name}`).map(p => p.1.cut(";\n").unwrap((p.1, "")).0);
+	val list = (what: string) => line(what).map(l => l.trimPrefix("List<i8>([").trimSuffix("])").split(", ").map(w => int.parse(w).unwrap(-1)).collect());
+	val link = int.parse((line("linkReg")?).trimPrefix("i8(").trimSuffix(")")).unwrap(-1);
+	val frame = int.parse((line("framepointerReg")?).trimPrefix("i8(").trimSuffix(")")).unwrap(-1);
+	val at = (r: string) => registers.indexOf(r).unwrap(regallocNone);
+	val ints = opsMask(line("gpRegMask")?)?;
+	val floats = opsMask(line("fpRegMask")?)?;
+	var given = ints | floats | opsMask(line("specialRegMask")?)?;
+	for r in [at("SP"), at("SB"), at("g"), at("ZERO"), frame] {
+		if r >= 0 {
+			given = given &^ (1 << r);
+		}
+	}
+	var ops: Map<string, *RegallocOp> = {};
+	for e in opsEntries(root)? {
+		if e.machine != "" && e.machine != name {
+			continue;
+		}
+		ops[e.name] = &RegallocOp(
+			inputs: e.inputs,
+			outputs: e.outputs,
+			clobbers: e.clobbers,
+			again: e.flags.contains("rematerializeable"),
+			commutative: e.flags.contains("commutative"),
+			inPlace: e.flags.contains("resultInArg0"),
+			apart: e.flags.contains("resultNotInArgs"),
+			temp: e.flags.contains("needIntTemp"),
+			call: e.flags.contains("call"),
+			tail: e.flags.contains("tailCall"),
+			fixed: e.flags.contains("fixedReg"),
+			loses: [0, 1].filter(i => e.flags.contains(`clobbersArg${i}`)).collect(),
+		);
+	}
+	return Ok(RegallocMachine(
+		name: name,
+		registers: registers,
+		ints: ints,
+		floats: floats,
+		given: given,
+		sp: at("SP"),
+		sb: at("SB"),
+		g: at("g"),
+		zero: at("ZERO"),
+		link: link,
+		ops: ops,
+		intParams: list("paramIntReg")?,
+		floatParams: list("paramFloatReg")?,
+	));
+}
+
+impl RegallocMachine {
+	// open are the registers that a function may use: all that are given
+	// out, and if it calls nothing, not the one its return address is in.
+	fn open(self, f: *RegallocFunc) u64 {
+		val calls = f.order.any(b => f.block(b).values.any(v => f.value(v).info.call && !f.value(v).info.tail));
+		return if self.link >= 0 && !calls { self.given &^ (1 << self.link) } else { self.given };
+	}
+
+	// kindOf are the registers for a value of a class.
+	fn kindOf(self, class: RegallocClass) u64 {
+		return match class {
+			Float => self.floats,
+			Word => self.ints,
+			_ => 0,
+		};
+	}
+
+	fn setName(self, set: u64) string {
+		return text.join(rangeOf(0, len(self.registers)).filter(i => set >> i & 1 == 1).map(i => self.registers[i]), " ");
+	}
+}
+
+// regallocClass is the class of a type, by its name in a dump. Programs
+// for the check use no named types of floating-point numbers.
+fn regallocClass(typ: string) RegallocClass {
+	return match typ {
+		"mem" => Memory,
+		"void" => Void,
+		"flags" => Flags,
+		"float64" | "float32" | "int128" | "vec128" => Float,
+		_ => Word,
+	};
+}
+
+// regallocTypes splits a type at the commas that are in no brackets: a
+// value with several results has several.
+fn regallocTypes(list: string) List<string> {
+	var out: List<string> = [""];
+	var deep = 0;
+	for c in list {
+		if c == ',' && deep == 0 {
+			out.push("");
+			continue;
+		}
+		deep += if "([{".contains(string(c)) { 1 } else if ")]}".contains(string(c)) { -1 } else { 0 };
+		out[len(out) - 1] += string(c);
+	}
+	return out;
+}
+
+// regallocRead reads a function as the compiler writes it after a pass.
+// What a dump does not say is found by the rules of 4.1: the registers of
+// a call's arguments and results are those of their classes, in order.
+fn regallocRead(m: *RegallocMachine, dump: string, name: string) Result<RegallocFunc, string> {
+	var f = RegallocFunc(name: name, order: [], blocks: {}, values: []);
+	val number = (w: string) => int.parse(w.trimStartChars("bv")).mapErr(_ => `${name}: ${w}: not a number`);
+	var lines: List<RegallocLine> = [];
+	var most = 0;
+	var b = &RegallocBlock(id: -1, kind: "");
+	var from: Map<int, List<int>> = {};
+	var to: Map<int, List<int>> = {};
+	for l in dump.lines().skip(1) {
+		if val Some(rest) = l.cutPrefix("name ") {
+			val head, list = rest.cut(": [").okOr(l)?;
+			val place, typ = head.cut("[").okOr(l)?;
+			f.names.push(RegallocName(name: if place.contains("+") { place } else { place + "+0" }, place: place, slot: typ.trimSuffix("]"), param: false, values: list.trimSuffix("]").words().map(w => int.parse(w[1:]).unwrap(0)).collect()));
+		} else if val Some(rest) = l.cutPrefix("  b") {
+			val head, list = rest.cut(":").okOr(l)?;
+			b = &RegallocBlock(id: number(head)?, kind: "");
+			f.order.push(b.id);
+			f.blocks[b.id] = b;
+			from[b.id] = list.words().filter(w => w != "<-").map(w => number(w).unwrap(-1)).collect();
+			to[b.id] = [];
+		} else if l.trimStart().startsWith("(") {
+			val x = regallocLine(l).okOr(`${name}: ${l}: not a value`)?;
+			lines.push(x);
+			b.values.push(x.id);
+			most = max(most, x.id);
+			for a in x.args {
+				most = max(most, a);
+			}
+		} else if l.trim() != "" {
+			val left, right = l.trim().cut(" ->").unwrap((l.trim(), ""));
+			b.kind = left.words().first().unwrap("");
+			b.controls = left.words().filter(w => len(w) > 1 && w[0] == 'v' && int.parse(w[1:]).isOk()).map(w => int.parse(w[1:]).unwrap(0)).collect();
+			to[b.id] = right.words().filter(w => w.startsWith("b")).map(w => number(w).unwrap(-1)).collect();
+			b.likely = if right.endsWith("(likely)") { First } else if right.endsWith("(unlikely)") { Second } else { Unknown };
+		}
+	}
+	for id in f.order {
+		f.block(id).to = to[id].map(t => (t, from.get(t).andThen(l => l.indexOf(id)).unwrap(-1))).collect();
+		f.block(id).from = from[id].map(p => (p, to.get(p).andThen(l => l.indexOf(id)).unwrap(-1))).collect();
+	}
+	val nothing = &RegallocOp();
+	for i in most + 1 {
+		f.values.push(&RegallocValue(id: i, op: "", info: nothing));
+	}
+	var at = 0;
+	for id in f.order {
+		for v in f.block(id).values {
+			val l = lines[at];
+			at++;
+			val op = m.ops.get(l.op).okOr(`${name}: v${v}: there is no operation ${l.op}`)?;
+			if op.inputs.any(i => i.0 >= len(l.args)) {
+				return Err(`${name}: v${v} ${l.op}: not all of its arguments could be read`);
+			}
+			val x = f.value(v);
+			x.op = l.op;
+			x.typ = l.typ;
+			x.slot = l.typ;
+			x.class = if l.op.startsWith("CALL") || l.op == "MakeResult" { Results } else if len(regallocTypes(l.typ)) > 1 { Tuple } else { regallocClass(l.typ) };
+			x.aux = l.aux;
+			val symbol = l.aux.trimPrefix("{").cut("}").unwrap(("", "")).0;
+			x.local = symbol != "" && (symbol.startsWith(".") || !symbol.contains(".") && !symbol.contains(":"));
+			x.args = l.args;
+			x.info = op;
+			x.block = id;
+			x.of = v;
+		}
+	}
+	// (Two variables may have one name in a dump, so a store has a place of
+	// its own, unless it is for a phi on the stack.)
+	val onStack = lines.filter(l => l.op == "Phi").map(l => l.home).collect();
+	var places: Map<string, int> = {};
+	for l in lines {
+		regallocCall(m, &f, f.value(l.id));
+		regallocHome(m, f.value(l.id), if l.op == "StoreReg" && !onStack.contains(l.home) { `${l.home}#${l.id}` } else { l.home }, &places);
+	}
+	return Ok(f);
+}
+
+// A RegallocLine is the line of a value in a dump.
+struct RegallocLine {
+	id: int,
+	op: string,
+	typ: string,
+	aux: string,
+	args: List<int>,
+	home: string, // F0, <R0,R1> or a variable of the stack, and tmp=R1
+}
+
+const regallocShape = regex.must(`^ +\([^)]*\) v(\d+) = (\S+) `);
+const regallocList = regex.must(`((?: v\d+)*)( DEAD)?(?: : (.*?))?( tmp=\w+)?(?: \([^ ]+\[.*\))?$`);
+
+// regallocLine takes a line apart: the number, the operation, the type in
+// <>, what aux holds, the arguments, the place and the names. What aux
+// holds may be the text of a string, with any bracket in it, so the
+// arguments are looked for from the end.
+fn regallocLine(l: string) Option<RegallocLine> {
+	val head = match regallocShape.find(l) {
+		Some(m) => m,
+		None => return None,
+	};
+	val op = head.groupAt(2).unwrap("");
+	val _, rest = l.cut(` = ${op} <`).unwrap(("", ""));
+	var deep, end = 1, 0;
+	for end < len(rest) && deep > 0 {
+		deep += if rest[end] == '<' { 1 } else if rest[end] == '>' { -1 } else { 0 };
+		end++;
+	}
+	val typ = rest[:max(end - 1, 0)];
+	val tail = rest[end:];
+	// The first place from which the pattern fits to the end of the line.
+	val m = regallocList.find(tail);
+	val whole = m.andThen(m => m.groupAt(0)).unwrap("");
+	return Some(RegallocLine(
+		id: int.parse(head.groupAt(1).unwrap("")).unwrap(0),
+		op: op,
+		typ: typ,
+		aux: tail[:len(tail) - len(whole)].trim(),
+		args: m.andThen(m => m.groupAt(1)).unwrap("").words().map(w => int.parse(w[1:]).unwrap(0)).collect(),
+		home: m.andThen(m => m.groupAt(3)).unwrap("") + m.andThen(m => m.groupAt(4)).unwrap(""),
+	));
+}
+
+// regallocCall gives a value the registers that its own call, or its
+// place among the parameters, adds to those of the operation.
+fn regallocCall(m: *RegallocMachine, f: *RegallocFunc, v: *RegallocValue) {
+	if v.op == "ArgIntReg" || v.op == "ArgFloatReg" {
+		val i = int.parse(v.aux.cut("[").unwrap(("", "0")).1.trimSuffix("]")).unwrap(0);
+		val r = if v.op == "ArgIntReg" { m.intParams[i] } else { m.floatParams[i] };
+		v.info = &RegallocOp(outputs: [(0, 1 << r)]);
+	} else if v.op == "Convert" {
+		v.info = &RegallocOp(...*v.info, inputs: [(0, m.ints)], outputs: [(0, m.ints)]);
+	} else if v.op.startsWith("CALL") || v.op == "MakeResult" {
+		val own = len(v.info.inputs); // the closure, or the address of the code
+		var inputs: List<(int, u64)> = [];
+		var whole, float = 0, 0;
+		for i, a in v.args {
+			if i < own || f.value(a).class == Memory {
+				continue;
+			}
+			if f.value(a).class == Float {
+				inputs.push((i, 1 << m.floatParams[float]));
+				float++;
+			} else {
+				inputs.push((i, 1 << m.intParams[whole]));
+				whole++;
+			}
+		}
+		inputs.push(...v.info.inputs);
+		var outputs: List<(int, u64)> = [];
+		if v.op != "MakeResult" {
+			whole, float = 0, 0;
+			for i, t in regallocTypes(v.typ) {
+				match regallocClass(t) {
+					Float => {
+						outputs.push((i, 1 << m.floatParams[float]));
+						float++;
+					},
+					Word => {
+						outputs.push((i, 1 << m.intParams[whole]));
+						whole++;
+					},
+					_ => {},
+				}
+			}
+		}
+		v.info = &RegallocOp(...*v.info, inputs: inputs, outputs: outputs);
+	}
+}
+
+// regallocHome reads one: F0, <R0,R1>, a variable of the stack, and
+// tmp=R1 after it. The places on the stack are numbered as they come.
+fn regallocHome(m: *RegallocMachine, v: *RegallocValue, home: string, places: *Map<string, int>) {
+	val at = (r: string) => m.registers.indexOf(r).unwrap(regallocNone);
+	val w = home.words().filter(w => !w.startsWith("(")).collect();
+	for t in w {
+		if val Some(r) = t.cutPrefix("tmp=") {
+			v.temp = at(r);
+		}
+	}
+	val first = w.first().unwrap("");
+	if val Some(list) = first.cutPrefix("<") {
+		v.regs = list.trimSuffix(">").split(",").filter(r => r != "").map(at).collect();
+	} else if first != "" && !first.startsWith("tmp=") {
+		v.reg = at(first);
+		if v.reg < 0 {
+			if places.get(home).isNone() {
+				(*places)[home] = regallocedgeSlots + len(*places);
+			}
+			v.place = (*places)[home];
+		}
+	}
+}

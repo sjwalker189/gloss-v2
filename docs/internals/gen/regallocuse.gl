@@ -1,0 +1,603 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// What the allocator of regalloc.gl knows before it walks over the
+// blocks: the tree of dominators, the loops, which values are live at the
+// end of each block and how far away their next use is, and which
+// registers would suit them.
+
+const regallocuseLikely = 1;
+const regallocusePlain = 10;
+const regallocuseUnlikely = 100;
+
+// A RegallocuseMap has a number for each of some values, in an order that
+// matters: a new one goes to the end, and the last one takes the place of
+// one that is removed.
+struct RegallocuseMap {
+	keys: List<int> = [],
+	far: List<int> = [],
+	at: Map<int, int> = {},
+}
+
+impl RegallocuseMap {
+	fn has(self, k: int) bool { self.at.get(k).isSome() }
+
+	fn get(self, k: int) int { self.at.get(k).map(i => self.far[i]).unwrap(-1) }
+
+	fn set(&self, k: int, far: int) {
+		if val Some(i) = self.at.get(k) {
+			self.far[i] = far;
+			return;
+		}
+		self.at[k] = len(self.keys);
+		self.keys.push(k);
+		self.far.push(far);
+	}
+
+	fn remove(&self, k: int) {
+		if val Some(i) = self.at.get(k) {
+			val last = len(self.keys) - 1;
+			self.keys[i] = self.keys[last];
+			self.far[i] = self.far[last];
+			self.at[self.keys[i]] = i;
+			_ = self.keys.pop();
+			_ = self.far.pop();
+			delete(self.at, k);
+		}
+	}
+
+	fn list(self) List<(int, int)> {
+		return rangeOf(0, len(self.keys)).map(i => (self.keys[i], self.far[i])).collect();
+	}
+}
+
+fn regallocuseMap(of: List<(int, int)>) RegallocuseMap {
+	var m = RegallocuseMap();
+	for p in of {
+		m.set(p.0, p.1);
+	}
+	return m;
+}
+
+struct RegallocuseLoop {
+	head: int,
+	outer: ?*RegallocuseLoop = None,
+	depth: int = 0,
+	calls: bool = false, // every way round it has a call
+}
+
+// A RegallocuseWish is the registers that would suit some values, up to
+// four for each and the best one first, and all registers that any value
+// waits for.
+struct RegallocuseWish {
+	of: Map<int, List<int>> = {},
+	avoid: u64 = 0,
+}
+
+impl RegallocuseWish {
+	fn copy(self) RegallocuseWish {
+		var out = RegallocuseWish(avoid: self.avoid);
+		for v, l in self.of {
+			out.of[v] = l.concat([]);
+		}
+		return out;
+	}
+
+	fn get(self, v: int) List<int> { self.of.get(v).unwrap([]) }
+
+	fn add(&self, v: int, r: int) {
+		self.avoid |= 1 << r;
+		self.of[v] = [r].concat(self.get(v).filter(x => x != r).collect()).take(4).collect();
+	}
+
+	fn addList(&self, v: int, l: List<int>) {
+		for i in len(l) {
+			self.add(v, l[len(l) - 1 - i]);
+		}
+	}
+
+	fn remove(&self, v: int) List<int> {
+		val l = self.get(v);
+		delete(self.of, v);
+		return l;
+	}
+
+	// clobber forgets the registers of a set.
+	fn clobber(&self, set: u64) {
+		if set == 0 {
+			return;
+		}
+		for v in self.of.keys().collect() {
+			val left = self.get(v).filter(r => set >> r & 1 == 0).collect();
+			if len(left) == 0 {
+				delete(self.of, v);
+			} else {
+				self.of[v] = left;
+			}
+		}
+		self.avoid = self.avoid &^ set;
+	}
+
+	// merge adds another's, and says whether the set to avoid has grown.
+	fn merge(&self, o: RegallocuseWish) bool {
+		val old = self.avoid;
+		self.avoid |= o.avoid;
+		for v, l in o.of {
+			self.addList(v, l);
+		}
+		return self.avoid != old;
+	}
+}
+
+struct RegallocuseFacts {
+	f: *RegallocFunc,
+	m: *RegallocMachine,
+	open: u64,
+	without: string, // what is left out, to see what it is worth
+	post: List<int> = [], // the blocks in postorder
+	parent: Map<int, int> = {}, // the dominator above each block
+	children: Map<int, List<int>> = {},
+	enter: Map<int, int> = {}, // numbers by which one block is seen to dominate another
+	leave: Map<int, int> = {},
+	loops: List<*RegallocuseLoop> = [],
+	loopOf: Map<int, *RegallocuseLoop> = {},
+	tangled: bool = false, // a loop that is entered at two places
+	live: Map<int, List<(int, int)>> = {}, // at the end of each block, with the distance to the next use
+	wish: Map<int, RegallocuseWish> = {},
+}
+
+fn regallocuseFacts(m: *RegallocMachine, f: *RegallocFunc, without: string = "") *RegallocuseFacts {
+	val u = &RegallocuseFacts(f: f, m: m, open: m.open(f), without: without);
+	u.postorder();
+	u.dominators();
+	if len(f.order) > 1 {
+		u.nest();
+		u.liveness();
+	}
+	return u;
+}
+
+impl RegallocuseFacts {
+	fn needs(self, v: int) bool {
+		return match self.f.value(v).class {
+			Word | Float => true,
+			_ => false,
+		};
+	}
+
+	// again tells whether a value is worked out again, never kept.
+	fn again(self, v: int) bool {
+		val x = self.f.value(v);
+		return self.without != "again" && x.info.again && x.args.all(a => self.f.value(a).info.fixed);
+	}
+
+	fn postorder(&self) {
+		val entry = self.f.order[0];
+		var seen: Map<int, bool> = {entry: true};
+		var stack: List<(int, int)> = [(entry, 0)];
+		for len(stack) > 0 {
+			val b, i = stack[len(stack) - 1];
+			val to = self.f.block(b).to;
+			if i < len(to) {
+				stack[len(stack) - 1] = (b, i + 1);
+				if !seen.get(to[i].0).unwrap(false) {
+					seen[to[i].0] = true;
+					stack.push((to[i].0, 0));
+				}
+			} else {
+				_ = stack.pop();
+				self.post.push(b);
+			}
+		}
+	}
+
+	fn dominators(&self) {
+		val entry = self.f.order[0];
+		var number: Map<int, int> = {};
+		for i, b in self.post {
+			number[b] = i;
+		}
+		self.parent[entry] = entry;
+		var changed = true;
+		for changed {
+			changed = false;
+			for b in self.post.reverse() {
+				if b == entry {
+					continue;
+				}
+				var d = -1;
+				for p in self.f.block(b).from {
+					if self.parent.get(p.0).isNone() {
+						continue;
+					}
+					if d < 0 {
+						d = p.0;
+						continue;
+					}
+					var x, y = p.0, d;
+					for x != y {
+						for number[x] < number[y] { x = self.parent[x]; }
+						for number[y] < number[x] { y = self.parent[y]; }
+					}
+					d = x;
+				}
+				if self.parent.get(b).unwrap(-1) != d {
+					self.parent[b] = d;
+					changed = true;
+				}
+			}
+		}
+		// The children of a block are in reverse postorder.
+		for b in self.post.reverse() {
+			self.children[b] = [];
+			if b != entry {
+				val p = self.parent[b];
+				self.children[p] = self.children[p].concat([b]);
+			}
+		}
+		_ = self.numberFrom(entry, 0);
+	}
+
+	fn numberFrom(&self, b: int, n: int) int {
+		self.enter[b] = n;
+		var next = n + 1;
+		for c in self.children[b] {
+			next = self.numberFrom(c, next);
+		}
+		self.leave[b] = next;
+		return next + 1;
+	}
+
+	// over tells whether a block dominates another, or is it.
+	fn over(self, a: int, b: int) bool {
+		return self.enter[a] <= self.enter[b] && self.leave[b] <= self.leave[a];
+	}
+
+	// nest finds the loops: a loop has one block, its head, that dominates
+	// all the others.
+	fn nest(&self) {
+		var seen: Map<int, bool> = {};
+		for b in self.post {
+			var inner: ?*RegallocuseLoop = None;
+			for t in self.f.block(b).to {
+				var l = self.loopOf.get(t.0);
+				if self.over(t.0, b) {
+					if l.isNone() {
+						val new = &RegallocuseLoop(head: t.0);
+						self.loops.push(new);
+						self.loopOf[t.0] = new;
+						l = Some(new);
+					}
+				} else if !seen.get(t.0).unwrap(false) {
+					self.tangled = true;
+				} else {
+					for l.map(x => !self.over(x.head, b)).unwrap(false) {
+						l = l.andThen(x => x.outer);
+					}
+				}
+				val found = match l {
+					Some(x) => x,
+					None => continue,
+				};
+				match inner {
+					None => {
+						inner = Some(found);
+					},
+					Some(i) => {
+						if i == found {
+							continue;
+						}
+						if self.over(i.head, found.head) {
+							self.within(i, found);
+							inner = Some(found);
+						} else if self.over(found.head, i.head) {
+							self.within(found, i);
+						}
+					},
+				}
+			}
+			if val Some(i) = inner {
+				self.loopOf[b] = i;
+			}
+			seen[b] = true;
+		}
+		for l in self.loops {
+			var x = Some(l);
+			for x.isSome() {
+				l.depth++;
+				x = x.andThen(y => y.outer);
+			}
+		}
+		for l in self.loops {
+			l.calls = !self.round(l);
+		}
+	}
+
+	// within notes that one loop is inside another, which may itself be
+	// inside, or around, those that are known to be around the first.
+	fn within(&self, outer: *RegallocuseLoop, inner: *RegallocuseLoop) {
+		var i = inner;
+		for {
+			val o = match i.outer {
+				Some(o) => o,
+				None => break,
+			};
+			if o == outer {
+				return;
+			}
+			if !self.over(outer.head, o.head) {
+				self.within(o, outer);
+				break;
+			}
+			i = o;
+		}
+		i.outer = Some(outer);
+	}
+
+	// round tells whether a way leads round a loop without a call.
+	fn round(self, l: *RegallocuseLoop) bool {
+		var found: Map<int, bool> = {};
+		var visit = [l.head];
+		for len(visit) > 0 {
+			val b = visit.pop().unwrap(0);
+			if self.f.block(b).values.any(v => self.f.value(v).info.call) {
+				continue;
+			}
+			for t in self.f.block(b).to {
+				if t.0 == l.head {
+					return true;
+				}
+				if found.get(t.0).isSome() {
+					continue;
+				}
+				val n = match self.loopOf.get(t.0) {
+					Some(n) => n,
+					None => continue,
+				};
+				if n.depth <= l.depth && n != l {
+					continue;
+				}
+				found[t.0] = true;
+				visit.push(t.0);
+			}
+		}
+		return false;
+	}
+
+	// way is the distance that an edge adds.
+	fn way(self, from: int, to: int) int {
+		val b = self.f.block(from);
+		if len(b.to) == 2 {
+			val first = b.to[0].0 == to;
+			match b.likely {
+				Unknown => {},
+				First => return if first { regallocuseLikely } else { regallocuseUnlikely },
+				Second => return if first { regallocuseUnlikely } else { regallocuseLikely },
+			}
+		}
+		return regallocusePlain;
+	}
+
+	fn liveness(&self) {
+		val f = self.f;
+		for b in f.order {
+			self.live[b] = [];
+			self.wish[b] = RegallocuseWish();
+		}
+		val once = !self.tangled;
+		var heads: Map<int, List<(int, int)>> = {}; // what is live where a loop begins
+		var calls: Map<int, int> = {};
+		for {
+			var changed = false;
+			for id in self.post {
+				val b = f.block(id);
+				var live = regallocuseMap(self.live[id]);
+				var more = false;
+				for t in b.to {
+					val far = self.way(id, t.0);
+					for v in f.block(t.0).values {
+						if f.value(v).op != "Phi" {
+							break;
+						}
+						val a = f.value(v).args[t.1];
+						if self.needs(a) && (!live.has(a) || far < live.get(a)) {
+							live.set(a, far);
+							more = true;
+						}
+					}
+				}
+				if more {
+					self.live[id] = live.list();
+				}
+				for i in len(live.far) {
+					live.far[i] += len(b.values);
+				}
+				for c in b.controls {
+					if self.needs(c) {
+						live.set(c, len(b.values));
+					}
+				}
+				calls[id] = 0;
+				for i in len(b.values) {
+					val at = len(b.values) - 1 - i;
+					val v = f.value(b.values[at]);
+					live.remove(v.id);
+					if v.op == "Phi" {
+						continue;
+					}
+					if v.info.call {
+						calls[id]++;
+						for j in len(live.far) {
+							live.far[j] += regallocuseUnlikely;
+						}
+						for k in live.keys.filter(k => self.again(k)).collect() {
+							live.remove(k);
+						}
+					}
+					for a in v.args {
+						if self.needs(a) {
+							live.set(a, at);
+						}
+					}
+				}
+				if self.loopOf.get(id).map(l => l.head == id).unwrap(false) {
+					heads[id] = live.list();
+				}
+				for p in b.from {
+					val far = self.way(p.0, id);
+					var end = regallocuseMap(self.live[p.0]);
+					var new = false;
+					for e in live.list() {
+						if !end.has(e.0) || e.1 + far < end.get(e.0) {
+							end.set(e.0, e.1 + far);
+							new = true;
+						}
+					}
+					if new {
+						self.live[p.0] = end.list();
+						changed = true;
+					}
+				}
+			}
+			if !changed || once {
+				break;
+			}
+		}
+		if once && len(self.loops) > 0 {
+			self.fill(heads, calls);
+		}
+		self.wishes();
+	}
+
+	// fill adds to each block of a loop what is live where the loop begins,
+	// and then the distances.
+	fn fill(&self, heads: Map<int, List<(int, int)>>, calls: Map<int, int>) {
+		var heads_ = heads;
+		for l in self.loops.sortedBy((a, b) => a.depth - b.depth) {
+			if val Some(o) = l.outer {
+				var all = regallocuseMap(heads_[l.head]);
+				for e in heads_[o.head] {
+					if !all.has(e.0) {
+						all.set(e.0, e.1);
+					}
+				}
+				heads_[l.head] = all.list();
+			}
+		}
+		for id in self.post {
+			if val Some(l) = self.loopOf.get(id) {
+				var all = regallocuseMap(self.live[id]);
+				for e in heads_[l.head] {
+					if !all.has(e.0) {
+						all.set(e.0, -1);
+					}
+				}
+				self.live[id] = all.list();
+			}
+		}
+		var open = self.post.concat([]);
+		for len(open) > 0 {
+			var left: List<int> = [];
+			for id in open {
+				var live = regallocuseMap(self.live[id]);
+				for t in self.f.block(id).to {
+					for e in self.live[t.0] {
+						if !live.has(e.0) || e.1 == -1 {
+							continue;
+						}
+						val far = len(self.f.block(t.0).values) + e.1 + self.way(id, t.0) + calls[t.0] * regallocuseUnlikely;
+						if live.get(e.0) == -1 || far < live.get(e.0) {
+							live.set(e.0, far);
+						}
+					}
+				}
+				self.live[id] = live.list();
+				if live.far.contains(-1) {
+					left.push(id);
+				}
+			}
+			open = left;
+		}
+		for id in self.f.order {
+			self.live[id] = self.live[id].sortedBy((a, b) => if a.1 != b.1 { a.1 - b.1 } else { a.0 - b.0 });
+		}
+	}
+
+	// back takes a wish list from after a value to before it, and returns
+	// what the value itself wants. It is the same for whole blocks here,
+	// and for the block that the walk is in.
+	fn back(self, w: *RegallocuseWish, v: *RegallocValue) List<int> {
+		val own = w.remove(v.id);
+		w.clobber(v.info.clobbers);
+		for i in v.info.inputs {
+			if regallocuseOne(i.1) {
+				w.clobber(i.1);
+				w.add(v.args[i.0], regallocuseLowest(i.1));
+			}
+		}
+		if v.info.inPlace || ["ADDQconst", "ADDLconst", "Select0"].contains(v.op) {
+			if v.info.commutative {
+				w.addList(v.args[1], own);
+			}
+			w.addList(v.args[0], own);
+		}
+		return own;
+	}
+
+	fn wishes(&self) {
+		if self.without == "wishes" {
+			return;
+		}
+		val f = self.f;
+		for {
+			var changed = false;
+			for id in self.post {
+				val b = f.block(id);
+				val w = &self.wish[id].copy();
+				var each = b.from.map(_ => RegallocuseWish()).collect();
+				val head = self.loopOf.get(id).filter(l => l.head == id);
+				for v in b.values.reverse() {
+					val x = f.value(v);
+					if x.op != "Phi" {
+						_ = self.back(w, x);
+						continue;
+					}
+					val own = w.remove(v);
+					for r in own {
+						w.avoid = w.avoid &^ (1 << r);
+					}
+					for i, a in x.args {
+						if head.isSome() && self.loopOf.get(b.from[i].0) == head {
+							continue;
+						}
+						each[i].addList(a, own);
+					}
+				}
+				for i, p in b.from {
+					var to = self.wish[p.0];
+					changed = to.merge(*w) || changed;
+					changed = to.merge(each[i]) || changed;
+					self.wish[p.0] = to;
+				}
+			}
+			if !changed || !self.tangled && len(self.loops) == 0 {
+				break;
+			}
+		}
+	}
+}
+
+fn regallocuseLowest(set: u64) int {
+	var i = 0;
+	for set >> i & 1 == 0 {
+		i++;
+	}
+	return i;
+}
+
+fn regallocuseOne(set: u64) bool {
+	return set != 0 && set & (set - 1) == 0;
+}

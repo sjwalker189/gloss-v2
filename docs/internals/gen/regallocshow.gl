@@ -1,0 +1,536 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// What the pages on register allocation show and hold, by the allocator
+// of regalloc.gl: the figures are drawn from its work, which has to be
+// the same as the compiler's.
+
+import std.fmt;
+import std.fs;
+import std.regex;
+import std.sync;
+import std.text;
+
+fn init() {
+	areas.push(Area(
+		name: "regalloc",
+		directives: {"regalloc": regallocshowSteps, "regalloc-uses": regallocshowUses, "regalloc-live": regallocshowLive, "regalloc-edges": regallocshowEdges},
+		tables: {"regalloc-registers": regallocshowRegisters, "regalloc-special": regallocshowSpecial},
+		checks: {"regalloc-distances": regallocshowDistances},
+		whole: [
+			Whole(name: "the pages' register allocator against the compiler's", slow: true, run: regallocshowSame),
+			Whole(name: "the distances to the next use against the compiler's", slow: true, run: regallocshowFar),
+		],
+		measure: Some(regallocshowMeasure),
+		style: `
+table.steps td { vertical-align: top; }
+table.steps td code { white-space: nowrap; }
+`,
+	));
+}
+
+// The programs whose functions are allocated twice.
+const regallocshowPrograms = ["running/main.gl", "running/regalloc.gl", "running/regallocmore.gl"];
+
+const regallocshowMachines = [("linux/arm64", "ARM64"), ("linux/amd64", "AMD64")];
+
+const regallocshowKept = sync.guard<Map<string, *RegallocMachine>>({});
+
+fn regallocshowMachine(root: string, machine: string) Result<*RegallocMachine, string> {
+	val name = if machine.endsWith("amd64") { "AMD64" } else { "ARM64" };
+	return regallocshowKept.with(m => {
+		if val Some(x) = m.get(name) {
+			return Ok(x);
+		}
+		val x = &regallocMachine(root, name)?;
+		(*m)[name] = x;
+		return Ok(x);
+	});
+}
+
+// A RegallocshowRun is a function that both allocated.
+struct RegallocshowRun {
+	before: RegallocFunc,
+	after: RegallocFunc, // the compiler's
+	s: *RegallocwalkState, // with the pages' in s.f
+}
+
+// regallocshowRun allocates a function of a program, and fails if the
+// compiler did anything else.
+fn regallocshowRun(lab: *Lab, a: Asked) Result<RegallocshowRun, string> {
+	val m = regallocshowMachine(lab.root, a.machine)?;
+	val name = a.word(0);
+	val text_ = (pass: string) => dumpSsa(lab, Asked(...a, stage: "ssa", words: [name, pass])).map(movesShown);
+	val before = regallocRead(m, text_("flagalloc")?, name)?;
+	val after = regallocRead(m, text_("regalloc")?, name)?;
+	val f = &before.copy();
+	val s = regallocedgeRun(m, f);
+	val r = RegallocshowRun(before: before, after: after, s: s);
+	val wrong = regallocshowDiffer(m, f, &r.after);
+	return if wrong == "" { Ok(r) } else { Err(`${name} of ${a.program} on ${a.machine}: ${wrong}`) };
+}
+
+// regallocshowDiffer compares two allocations of a function, and returns
+// the first thing that is not the same but for the numbers of new values
+// and which places on the stack they are given, which is another chapter's.
+fn regallocshowDiffer(m: *RegallocMachine, ours: *RegallocFunc, theirs: *RegallocFunc) string {
+	val home = (x: *RegallocValue) => if x.reg >= 0 { m.registers[x.reg] } else if x.place >= 0 { "the stack" } else { text.join(x.regs.filter(r => r >= 0).map(r => m.registers[r]), ",") };
+	var ids: Map<int, int> = {};
+	for b in ours.order {
+		val a, z = ours.block(b).values, theirs.block(b).values;
+		for i, v in a {
+			val x = ours.value(v);
+			if i >= len(z) {
+				return `b${b}: the pages have a ${x.op} more, for v${x.of}`;
+			}
+			val y = theirs.value(z[i]);
+			ids[v] = y.id;
+			if x.op != y.op || home(x) != home(y) || x.temp != y.temp {
+				return `b${b}: the pages have ${x.op} in ${home(x)} for v${x.of}, the compiler v${y.id}, ${y.op} in ${home(y)}`;
+			}
+		}
+		if len(z) > len(a) {
+			return `b${b}: the compiler has v${z[len(a)]} more`;
+		}
+	}
+	val named = (l: List<int>) => fmt.sprint(l.map(v => ids.get(v).unwrap(v)).collect());
+	for b in ours.order {
+		if named(ours.block(b).controls) != fmt.sprint(theirs.block(b).controls) {
+			return `b${b}: the controls`;
+		}
+		for i, v in ours.block(b).values {
+			val x, y = ours.value(v), theirs.value(theirs.block(b).values[i]);
+			if named(x.args) != fmt.sprint(y.args) {
+				return `b${b}: the arguments of v${y.id}`;
+			}
+		}
+	}
+	return "";
+}
+
+fn regallocshowNames(program: string) Result<List<string>, string> {
+	return Ok(regex.must(`(?m)^fn (\w+)\(`).findAll(programSource(program)?).map(m => m.groupAt(1).unwrap("")).collect());
+}
+
+// regallocshowSame allocates every function of the programs for both
+// machines, compares, and has the judge look at the compiler's work and
+// at faults that are put into it.
+fn regallocshowSame(s: *Site) Result<List<string>, string> {
+	var jobs: List<Asked> = [];
+	for p in regallocshowPrograms {
+		for name in regallocshowNames(p)? {
+			for m in regallocshowMachines {
+				jobs.push(Asked(stage: "ssa", words: [name], machine: m.0, program: p, of: "", plain: false));
+			}
+		}
+	}
+	val lab = s.lab;
+	val out = sync.mapAll(jobs, a => Ok<Result<(int, int), string>, string>(regallocshowJudge(lab, a)), 6)?;
+	var wrong: List<string> = [];
+	var faults, values = 0, 0;
+	for r in out {
+		match r {
+			Ok(n) => {
+				values += n.0;
+				faults += n.1;
+			},
+			Err(e) => wrong.push(e),
+		}
+	}
+	s.notes.push(`the pages' register allocator and the compiler's make the same of ${len(jobs) / 2} functions for two machines, ${values} values; the judge refuses each of ${faults} faults put into them`);
+	return Ok(wrong);
+}
+
+// regallocshowJudge returns how many values a function has, and how many
+// faults in it the judge found.
+fn regallocshowJudge(lab: *Lab, a: Asked) Result<(int, int), string> {
+	val r = regallocshowRun(lab, a)?;
+	val m = regallocshowMachine(lab.root, a.machine)?;
+	val judge = regallocreplayRun(m, &r.before, &r.after);
+	val said = judge.wrong;
+	if len(said) > 0 {
+		return Err(`${a.word(0)} of ${a.program} on ${a.machine}: the judge refuses what the compiler made: ${said[0]}`);
+	}
+	var values, faults = 0, 0;
+	for b in r.after.order {
+		for i, v in r.after.block(b).values {
+			values++;
+			// A value that the allocator added, and that something uses, is
+			// left out; or a result is in the next register. (Some that are
+			// added put into a register what is there already.)
+			var bad = r.after.copy();
+			val x = bad.value(v);
+			val added = r.before.values.get(v).map(y => y.block < 0 || y.op != x.op).unwrap(true);
+			val later = r.after.block(b).values[i + 1:].any(u => r.after.value(u).reg == x.reg);
+			if judge.idle.contains(v) || added && x.reg >= 0 && later && r.after.block(b).values.all(u => !r.after.value(u).args.contains(v)) {
+				// (On an edge a register may be lent, and filled again later,
+				// while the phi still names what was there first.)
+				continue;
+			} else if added && r.after.order.any(o => r.after.block(o).values.any(u => r.after.value(u).args.contains(v)) || r.after.block(o).controls.contains(v)) {
+				val to = bad.block(b);
+				to.values = to.values.filter(u => u != v).collect();
+			} else if x.reg >= 0 && x.op != "Phi" && len(x.info.outputs) == 1 && regallocuseOne(x.info.outputs[0].1) {
+				x.reg = x.reg ^ 1;
+			} else {
+				continue;
+			}
+			faults++;
+			if len(regallocreplay(m, &r.before, &bad)) == 0 {
+				return Err(`${a.word(0)} of ${a.program} on ${a.machine}: the judge accepts a fault put into v${v} of b${b}, at ${i}`);
+			}
+		}
+	}
+	return Ok((values, faults));
+}
+
+// regallocshowFar compares what is live at the end of each block, how far
+// the next use is, and the registers that are wished for, with what the
+// compiler prints of them.
+fn regallocshowFar(s: *Site) Result<List<string>, string> {
+	var wrong: List<string> = [];
+	var blocks = 0;
+	for p in regallocshowPrograms {
+		for mach in regallocshowMachines {
+			val a = Asked(stage: "ssa", words: [], machine: mach.0, program: p, of: "", plain: false);
+			val m = regallocshowMachine(s.root, mach.0)?;
+			val out = output(s.lab, a, ["-d=ssa/regalloc/debug=3"])?;
+			for name in regallocshowNames(p)? {
+				val f = &regallocRead(m, movesShown(dumpSsa(s.lab, Asked(...a, words: [name, "flagalloc"]))?), name)?;
+				val u = regallocuseFacts(m, f);
+				if len(f.order) < 2 {
+					continue;
+				}
+				// (Without a loop the wishes are not printed.)
+				val title = `${if len(u.loops) > 0 { "final" } else { "after dfs walk" }}: live values at end of each block: ${name}` + "\n";
+				val _, rest = ("\n" + out).cut("\n" + title).okOr(`${name}: the compiler does not say what is live`)?;
+				for l in rest.lines().take(len(f.order)) {
+					val id = int.parse(l.trim().cut(":").unwrap(("b0", "")).0[1:]).mapErr(_ => l)?;
+					val w = u.wish.get(id).unwrap(RegallocuseWish());
+					var line = `  b${id}:`;
+					for e in u.live[id].sortedBy((a, b) => a.0 - b.0) {
+						line += ` v${e.0}(${e.1})`;
+						if len(u.loops) > 0 && len(w.get(e.0)) > 0 {
+							line += "[" + text.join(w.get(e.0).map(r => m.registers[r]), ",") + "]";
+						}
+					}
+					if len(u.loops) > 0 && w.avoid != 0 {
+						line += " avoid=" + m.setName(w.avoid);
+					}
+					blocks++;
+					if line != l.trimEnd() {
+						wrong.push(`${name} on ${mach.0}: live at the end, by the pages ${line.trim()}, by the compiler ${l.trim()}`);
+					}
+				}
+			}
+		}
+	}
+	s.notes.push(`what is live at the end of ${blocks} blocks, and how far its next use is, is what the compiler says`);
+	return Ok(wrong);
+}
+
+// regallocshowAsk reads what a directive asks for: FUNC [on MACHINE] [in
+// FILE] [:: BLOCKS] | CAPTION.
+fn regallocshowAsk(s: *Site, args: string) Result<(RegallocshowRun, List<string>, string, string), string> {
+	val fields = cells(args);
+	if len(fields) != 2 {
+		return Err("a function, and a caption after a |");
+	}
+	val what, blocks = fields[0].cut(" :: ").unwrap((fields[0], ""));
+	val a = readAsked("ssa " + what)?;
+	return Ok((regallocshowRun(s.lab, a)?, blocks.words().collect(), fields[1], a.machine));
+}
+
+fn regallocshowTable(s: *Site, args: string, make: fn(RegallocshowRun, List<string>) Shown) Shown {
+	return match regallocshowAsk(s, args) {
+		Ok((r, blocks, caption, machine)) => s.captioned("listing", [make(r, blocks)], caption + ` (${machine})`),
+		Err(e) => s.bad(`{{regalloc ${args}}}: ${e}`),
+	};
+}
+
+fn regallocshowHeld(s: *RegallocwalkState, l: List<RegallocwalkHeld>) string {
+	return text.join(l.map(h => `${s.name(h.r)} v${h.v}`), ", ");
+}
+
+// {{regalloc FUNC :: b4 b5 | CAPTION}}: a row for each value, with what is
+// done for it and the registers after it.
+fn regallocshowSteps(s: *Site, args: string) Shown {
+	return regallocshowTable(s, args, (r, blocks) => {
+		var rows: List<List<string>> = [];
+		for x in r.s.steps {
+			if len(blocks) > 0 && !blocks.contains(`b${x.block}`) {
+				continue;
+			}
+			val what = match x.what {
+				"" => `b${x.block} begins`,
+				"end" => `${r.before.block(x.block).kind}${text.join(r.before.block(x.block).controls.map(c => ` v${c}`), "")}`,
+				_ => {
+					val v = r.before.value(int.parse(x.what[1:]).unwrap(0));
+					`${x.what} = ${v.op}${text.join(v.args.map(a => ` v${a}`), "")}`
+				},
+			};
+			rows.push([what, text.join(x.did, "; "), regallocshowHeld(r.s, x.after)]);
+		}
+		return plainTable(["value", "what is done", "registers after it"], rows, [0, 2], "tokens steps", "The registers after each value");
+	});
+}
+
+// {{regalloc-uses FUNC :: b4 | CAPTION}}: the uses of each value, as they
+// are when a block begins.
+fn regallocshowUses(s: *Site, args: string) Shown {
+	return regallocshowTable(s, args, (r, blocks) => {
+		var rows: List<List<string>> = [];
+		for id in r.before.order {
+			if !blocks.contains(`b${id}`) {
+				continue;
+			}
+			val f = &r.before;
+			val t = regallocwalkState(regallocuseFacts(r.s.m, &f.copy()));
+			_ = t.countUses(f.block(id));
+			for v, l in t.uses {
+				if len(l) > 0 {
+					rows.push([`v${v}`, text.join(l.reverse().map(d => fmt.sprint(d)), " ")]);
+				}
+			}
+		}
+		return plainTable(["value", "its uses"], rows, [0, 1], "tokens", "How far away the uses of each value are");
+	});
+}
+
+// {{regalloc-live FUNC | CAPTION}}: what is live at the end of each block.
+fn regallocshowLive(s: *Site, args: string) Shown {
+	return regallocshowTable(s, args, (r, _) => {
+		var rows: List<List<string>> = [];
+		for id in r.before.order {
+			val w = r.s.u.wish.get(id).unwrap(RegallocuseWish());
+			rows.push([
+				`b${id}`,
+				text.join((r.s.u.live.get(id).unwrap([])).map(e => `v${e.0} ${e.1}`), ", "),
+				text.join(w.of.entries().collect().sortedBy((a, b) => a.0 - b.0).map(e => `v${e.0} ${text.join(e.1.map(x => r.s.name(x)), " ")}`), ", "),
+			]);
+		}
+		return plainTable(["block", "live at its end, with the distance to the next use", "wishes"], rows, [0, 1, 2], "tokens steps", "The values that are live at the end of each block");
+	});
+}
+
+// {{regalloc-edges FUNC | CAPTION}}: the moves on each edge.
+fn regallocshowEdges(s: *Site, args: string) Shown {
+	return regallocshowTable(s, args, (r, _) => {
+		var rows: List<List<string>> = [];
+		for id in r.before.order {
+			for p in r.before.block(id).from {
+				if val Some(l) = r.s.moves.get((p.0, id)) {
+					rows.push([`b${p.0} to b${id}`, if len(l) == 0 { "nothing" } else { text.join(l, "; ") }]);
+				}
+			}
+		}
+		return plainTable(["edge", "moves, in their order"], rows, [0], "tokens", "The moves on each edge");
+	});
+}
+
+// regallocshowRegisters is the table of the registers that are given out.
+fn regallocshowRegisters(s: *Site) Result<Rows, string> {
+	var rows: List<Row> = [];
+	for mach in regallocshowMachines {
+		val m = regallocshowMachine(s.root, mach.0)?;
+		val short = mach.0.cut("/").unwrap(("", "")).1;
+		val kinds = [
+			("integers", "integers and pointers", m.ints & m.given, "the lowest that is free is taken first"),
+			("floats", "floating-point numbers", m.floats & m.given, "the same"),
+			("link", "only in a function that calls", if m.link >= 0 { 1 << m.link } else { 0 }, "it has the address to return to, which a function that calls keeps on the stack, and any other in the register"),
+			("fixed", "never given out", (rangeOf(0, len(m.registers)).reduce((n, i) => n | 1 << i, 0) &^ m.given), "each has one use of its own"),
+		];
+		for k in kinds {
+			if k.2 != 0 {
+				rows.push(Row(key: `${short}.${k.0}`, group: short, cells: [k.1, m.setName(k.2), k.3]));
+			}
+		}
+	}
+	return Ok(Rows(what: "sets of registers", columns: [column("For"), column("Registers, in their order", Code), column("Note")], rows: rows));
+}
+
+// regallocshowSpecial is the table of the operations that the allocator
+// treats apart, by the field of their entry that says so. Those on
+// vectors are left out.
+fn regallocshowSpecial(s: *Site) Result<Rows, string> {
+	var rows: List<Row> = [];
+	val fields = [
+		("fixedReg", "in one register for ever"),
+		("rematerializeable", "made again, never kept"),
+		("resultInArg0", "the result takes the place of the first argument"),
+		("resultNotInArgs", "the result in no argument's register"),
+		("needIntTemp", "one more register to work in"),
+		("clobbersArg0", "the first argument's register is changed"),
+		("clobbersArg1", "the second argument's register is changed"),
+	];
+	for mach in ["ARM64", "AMD64"] {
+		for f in fields {
+			val names = (opsEntries(s.root)?).filter(e => e.machine == mach && !e.vector && e.flags.contains(f.0)).map(e => e.name).collect();
+			rows.push(Row(key: `${mach.toLower()}.${f.0}`, group: mach.toLower(), cells: [f.0, f.1, if len(names) == 0 { "none" } else if len(names) > 60 { `${len(names)} operations, nearly all with a result and two operands` } else { text.join(names, " ") }]));
+		}
+	}
+	return Ok(Rows(what: "fields", columns: [column("Field", Code), column("Meaning"), column("Operations")], rows: rows));
+}
+
+// regallocshowDistances holds the table of the distances that an edge
+// adds, and the limit of the search for the place of a spill.
+fn regallocshowDistances(s: *Site, t: Checked) Result<List<string>, string> {
+	val src = sourceOf(s.root, "compiler/lib/backend/ssa/regalloc.gl")?;
+	var wrong: List<string> = [];
+	for r in t.table.rows {
+		val name = one(r[0])?;
+		if regex.must(`(?m)^\s+(?:val )?${name}\s+= ${r[1]};`).find(src).isNone() {
+			wrong.push(`${name} is not ${r[1]} in regalloc.gl`);
+		}
+	}
+	return Ok(wrong);
+}
+
+// The packages whose functions are measured.
+const regallocshowPackages = ["gloss/std/internal/strconv", "gloss/std/text", "gloss/std/regex", "gloss/std/json", "gloss/std/time"];
+
+// What may be left out, as regallocuseFacts names it.
+const regallocshowParts = ["all", "wishes", "prepare", "copies", "places", "farthest", "again"];
+
+// A RegallocshowCount is what an allocator adds to some functions.
+struct RegallocshowCount {
+	copies: int = 0,
+	loads: int = 0,
+	stores: int = 0,
+	again: int = 0,
+	weight: int = 0, // each times 10 for every loop around it
+	values: int = 0,
+	spilling: bool = false,
+	phis: int = 0,
+	stacked: int = 0, // the phis on the stack
+}
+
+impl RegallocshowCount {
+	fn plus(&self, o: RegallocshowCount) {
+		self.copies += o.copies;
+		self.loads += o.loads;
+		self.stores += o.stores;
+		self.again += o.again;
+		self.weight += o.weight;
+		self.values += o.values;
+		self.phis += o.phis;
+		self.stacked += o.stacked;
+	}
+}
+
+fn regallocshowCount(s: *RegallocwalkState) RegallocshowCount {
+	var c = RegallocshowCount();
+	for b in s.f.order {
+		var w = 1;
+		for _ in s.depth(b) {
+			w *= 10;
+		}
+		for v in s.f.block(b).values {
+			val x = s.f.value(v);
+			c.values++;
+			val added = x.of != v;
+			match x.op {
+				"Phi" => {
+					if s.u.needs(v) {
+						c.phis++;
+						if x.reg < 0 {
+							c.stacked++;
+						}
+					}
+				},
+				"LoadReg" => {
+					c.loads++;
+				},
+				"StoreReg" => {
+					c.stores++;
+				},
+				"Copy" if added => {
+					c.copies++;
+				},
+				_ => {
+					if added {
+						c.again++;
+					}
+				},
+			}
+			if added {
+				c.weight += w;
+			}
+		}
+	}
+	c.spilling = c.stores > 0 || c.loads > 0;
+	return c;
+}
+
+// regallocshowMeasure allocates the functions of some packages with all
+// parts and without each, and counts the values that are added.
+fn regallocshowMeasure(root: string) Result<List<(string, string)>, string> {
+	val lab = newLab(root)?;
+	var out: List<(string, string)> = [];
+	for mach in regallocshowMachines {
+		val m = regallocshowMachine(root, mach.0)?;
+		var jobs: List<Asked> = [];
+		for p in regallocshowPackages {
+			val a = Asked(stage: "ssa", words: [], machine: mach.0, program: "", of: p, plain: false);
+			val path = a.path(&lab)?;
+			for l in (output(&lab, a, ["-S"])?).lines() {
+				if val Some((name, _)) = l.cut(" STEXT") {
+					if val Some(short) = name.cutPrefix(path + ".") {
+						// (A generic function has a type for each use in its name.)
+						if !short.contains("[") {
+							jobs.push(Asked(...a, words: [short]));
+						}
+					}
+				}
+			}
+		}
+		// The time of the pass, of the time of all.
+		var own, all = 0, 0;
+		for p in regallocshowPackages {
+			for l in (output(&lab, Asked(stage: "ssa", words: [], machine: mach.0, program: "", of: p, plain: false), ["-d=ssa/~./time"])?).lines() {
+				val w = l.split("\t").collect();
+				if len(w) > 3 && w[2] == "TIME(ns)" {
+					val ns = int.parse(w[3]).unwrap(0);
+					all += ns;
+					own += if w[1] == "regalloc" { ns } else { 0 };
+				}
+			}
+		}
+		out.push((`regalloc.${mach.1.toLower()}.share`, fmt.sprint(own * 100 / max(all, 1))));
+		val done = sync.mapAll(jobs, a => {
+			val r = regallocshowRun(&lab, a);
+			val counts = match r {
+				Ok(r) => regallocshowParts.map(part => regallocshowCount(regallocedgeRun(m, &r.before.copy(), if part == "all" { "" } else { part }))).collect(),
+				Err(e) => {
+					fmt.eprintln(e);
+					[]
+				},
+			};
+			return Ok<List<RegallocshowCount>, string>(counts);
+		}, 6)?;
+		_ = fs.remove(path: lab.dir, recursive: true);
+		val short = mach.1.toLower();
+		var sums = regallocshowParts.map(_ => RegallocshowCount()).collect();
+		var read, spilling = 0, 0;
+		for d in done {
+			for i, c in d {
+				sums[i].plus(c);
+				if i == 0 {
+					read++;
+					spilling += if c.spilling { 1 } else { 0 };
+				}
+			}
+		}
+		out.push((`regalloc.${short}.functions`, grouped(read)), (`regalloc.${short}.missed`, grouped(len(jobs) - read)), (`regalloc.${short}.spilling`, grouped(spilling)));
+		out.push((`regalloc.${short}.values`, grouped(sums[0].values)), (`regalloc.${short}.phis`, grouped(sums[0].phis)), (`regalloc.${short}.stacked`, grouped(sums[0].stacked)));
+		for i, part in regallocshowParts {
+			val c = sums[i];
+			out.push((`regalloc.${short}.${part}.copies`, grouped(c.copies)), (`regalloc.${short}.${part}.loads`, grouped(c.loads)), (`regalloc.${short}.${part}.stores`, grouped(c.stores)), (`regalloc.${short}.${part}.again`, grouped(c.again)));
+			val more = (f64(c.weight) / f64(sums[0].weight) - 1.0) * 100.0;
+			out.push((`regalloc.${short}.${part}.more`, fmt.sprintf("%+.1f", more)));
+		}
+	}
+	return Ok(out);
+}
