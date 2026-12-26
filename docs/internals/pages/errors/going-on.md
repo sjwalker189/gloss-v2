@@ -70,7 +70,7 @@ This works when what follows cannot be a part of the list. If a comma follows, t
 | 3 | 2 |
 | 4 | 1 |
 
-The two are `Circle(r: f64,` and `Rect(w: f64, h: f64,`, whose comma ends a variant. The one is `fn main( {`.
+Three errors come from the two variants, `Circle(r: f64` and `Rect(w: f64, h: f64`, behind which a comma stands. Four come from `fn main( {`.
 
 The members of a struct, an enum, an interface and an `impl` block are lists of another sort. Each member starts with something that can be recognized, and stands on a line of its own. So the loop does not end at a missing separator:
 
@@ -89,12 +89,12 @@ until the token here is a '}' or EOF:
 want('}')
 ```
 
-Two more lists go the same way, with these differences:
+Two more lists go the same way. In both, if a turn has read nothing, the next one begins at once after the skip, and asks for no separator.
 
-| List | Separator | Message | If a turn has read nothing |
-|---|---|---|---|
-| statements | `;` | `` expected `;` after the statement ``, said after | skip, and the next turn begins at once |
-| arms of a match | `,` | `` expected `,` after the match arm ``, said at the token here | the same |
+| List | Separator | If it is missing |
+|---|---|---|
+| statements | `;` | say after `` expected `;` after the statement `` |
+| arms of a match | `,` | say `` expected `,` after the match arm `` |
 
 A `;` between two arms gives that error, and the next turn reads the `;`.
 
@@ -128,7 +128,7 @@ into one new node Error:
         read the token here
 ```
 
-```errors edit | `struct` is misspelt, so nothing is known of the braces, and all is passed over up to the next `fn`. The names that it would have declared are missing, and the checker says so where they are used.
+```errors edit | `enum` is misspelt, so nothing is known of the braces, and all is passed over up to the next `fn`. The names that it would have declared are missing, and the checker says so where they are used.
 - enum Shape {
 + enm Shape {
 ```
