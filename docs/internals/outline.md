@@ -92,7 +92,7 @@ Each chapter's entry has a line *Test* that says what to compare. These commands
 | Foreign rewrite | `DESUGAR=/abs/f.gl gloss test -v -run Desugar ./lib/check`, in `compiler` | the rewritten text |
 | Checked types | `check.checkPackage`, as `gen/stages.gl` calls it | the tables of `Info` |
 | Import configuration | `gloss list -deps -export -f '{{if .Export}}packagefile {{.ImportPath}}={{.Export}}{{end}}' main.gl` | a line for each package |
-| A unit through the back end | `$T/glossc -p main -glossunit copy.unit -importcfg importcfg -pack -o main.a main.gl` | an archive. The compiler deletes the unit it is given: pass a copy |
+| A unit through the back end | `$T/glossc -p main -glossunit copy.unit -importcfg importcfg -pack -o main.a main.gl` | an archive. The front end does not run |
 | The tree of the back end | `gloss build -a -o /dev/null -gcflags=-W=2 main.gl` | before inlining, escape analysis, order and walk, and after walk |
 | Inlining and escape | `gloss build -a -o /dev/null -gcflags=-m=2 main.gl` | the cost of each function, and what goes to the heap |
 | Every SSA pass | `GLOSS_SSAFUNC=area+ GLOSS_SSADIR=/abs/dir gloss build -a -o /dev/null main.gl` | 56 passes as text, and a page of HTML |
@@ -1580,7 +1580,7 @@ Left out, with the reasons in `coverage.txt`: coverage and `b.Loop` support, whi
 
 Found out for this plan, by reading the source or by running it:
 
-- A unit named with `-glossunit` is the one the back end uses, not the front end's own, and the compiler then deletes the file.
+- With a unit named by `-glossunit` the front end does nothing, and the file is not deleted. Only the front end's own unit is.
 - `-N` runs 26 passes and the full list runs 56 for `area`; with every package built `-N -l` the program still prints "total 15.14".
 - The coverage phase has nothing to do because the build command never passes a coverage configuration. The `b.Loop` phase looks for a package path, "testing", that no Gloss package has.
 - Two amd64 vector rules are not Go's: `(KORB ...` and `(KORW ...` of `rules/text/simdAMD64.rules`, which turn "x is a NaN or y is a NaN" into one comparison. Go has them for `KANDB` and `KANDW`, where they are wrong. Nothing in the tree makes these operations.

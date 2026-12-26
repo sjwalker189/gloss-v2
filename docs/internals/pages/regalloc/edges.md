@@ -317,6 +317,6 @@ sed -n '/^  pass regalloc end/,/^  pass /p' \
 test -s regalloc.txt
 ```
 
-With `-gcflags=-d=ssa/regalloc/debug=3` the compiler prints its state too: the lists of live values with their distances and wishes, the lists of uses at the start of each block, each register that is taken and freed, and each move on an edge. Do not compare the registers of such a run. To print the lists the compiler sorts them by the numbers of the values, and leaves them so. It then [prepares loops](walk.md#before-a-loop) in that order, which can give other registers. That is a fault of the compiler.
+With `-gcflags=-d=ssa/regalloc/debug=3` the compiler prints its state too: the lists of live values with their distances and wishes, the lists of uses at the start of each block, each register that is taken and freed, and each move on an edge. The live values of a block are printed by their numbers. That is not the order of the list itself, which decides how [loops are prepared](walk.md#before-a-loop): there the nearest use comes first.
 
 **Cases to start with**, in this order: a function of one block; a branch with a phi; a call with a value that lives across it; a loop; a loop with a call in it; two values that are exchanged in a loop; more values than there are registers; on amd64, a shift by a variable, whose count must be in CX, and a division, which takes AX and DX.
