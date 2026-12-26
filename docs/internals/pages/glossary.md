@@ -96,6 +96,9 @@ A term is explained in full where it first appears. This page has a short defini
 | importcfg | import configuration | 3.4 | A file that says for each import path which file holds the compiled package. |
 | hoisting | | 3.6 | Moving an expression into statements before the one it stands in, with a temporary for its value. |
 | temporary | | 3.6 | A variable that the compiler adds. |
+| init list | | 3.15 | The statements that a node of the back end's tree has in front of it. They run each time before the node itself. |
+| storage class | | 3.15 | What kind of variable a name of the back end stands for, and with this where it is: global, on the stack, a parameter, a result. |
+| captured variable | closure variable | 3.15 | A variable that a function without a name uses and the function around it declares. The inner one has a name of its own for it. |
 | intermediate representation | IR | 3.15 | A form of the program between source and machine code. In part 3 it is the back end's tree. |
 | tree operation | | R.9 | What a node of the back end's tree does: `OADD`, `OCALLFUNC`. |
 | position base | | 3.12 | The record that the positions of a file refer to, with its name and, for an inlined body, the call it was copied to. |

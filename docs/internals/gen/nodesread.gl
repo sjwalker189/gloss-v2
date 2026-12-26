@@ -1,0 +1,400 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// What the pages on the back end's tree take from elsewhere: from the
+// source what a walk visits and what the dump shows of each struct, and
+// from the text of -W=2 the trees themselves.
+
+import std.fmt;
+import std.regex;
+import std.text;
+
+// A NodesreadShape is what the source says of the structs of nodes.
+struct NodesreadShape {
+	printed: Map<string, NodesdumpPrinted>,
+	visited: Map<string, List<(string, bool)>>,
+	begins: Map<string, string>, // the part that a struct begins with
+	holds: Map<string, List<string>>, // the structs of an operation, without its O
+	many: Map<string, bool>, // Struct.field: it is a list
+}
+
+const nodesreadKept = keep<Result<NodesreadShape, string>>();
+
+fn nodesreadShape(root: string) Result<NodesreadShape, string> {
+	return nodesreadKept.get("", () => nodesreadSource(root));
+}
+
+// The types of fields that hold nodes, and of those that a line can show.
+const nodesreadOne = ["Node", "Expr", "*Name", "*Ident", "*CallExpr", "*Func", "*ClosureExpr"];
+const nodesreadMany = ["Nodes", "List<*Name>", "List<*CaseClause>", "List<*CommClause>"];
+const nodesreadBasic = ["bool", "i32", "i64", "u16", "Op", "Class", "PragmaFlag", "obj.ABI", "obj.ABISet"];
+
+// And those that the dump leaves out: they are neither.
+const nodesreadLeftOut = ["*types.Sym", "*types.Field", "*obj.LSym", "List<constant.Value>", "List<*types.Sym>", "any", "*List<Embed>", "List<*Func>", "List<ScopeID>", "List<Mark>", "Map<*obj.LSym, struct{}>", "*Inline", "src.XPos", "*List<SymAndPos>", "*WasmImport", "*WasmExport"];
+
+fn nodesreadSource(root: string) Result<NodesreadShape, string> {
+	var s = NodesreadShape(printed: {}, visited: {}, begins: {}, holds: {}, many: {});
+	val open = regexOf(`^\tpub (\w+):`);
+	val asks = regexOf(`^\tpub fn (\w+)\(&self\) bool\b`);
+	var public: Map<string, bool> = {};
+	var words: Map<string, List<string>> = {};
+	for file in treeopsFiles {
+		var on = "";
+		for l in (sourceOf(root, treeopsDir + file + ".gl")?).lines() {
+			if val Some(m) = regexOf(`^(?:pub )?(?:struct|impl) (\w+) \{$`).find(l) {
+				on = m.groupAt(1).unwrap("");
+			} else if l == "}" {
+				on = "";
+			} else if val Some(m) = open.find(l) {
+				public[on + "." + m.groupAt(1).unwrap("")] = true;
+			} else if val Some(m) = asks.find(l) {
+				val w = nodesdumpShown(m.groupAt(1).unwrap(""));
+				words[on] = [...words.get(on).unwrap([]), w];
+			}
+		}
+	}
+	for t in treeopsStructs(root)? {
+		if t.name.startsWith("Mini") {
+			continue;
+		}
+		var p = NodesdumpPrinted();
+		s.begins[t.name] = t.fields[0].0;
+		for f in t.fields {
+			if !public.get(t.name + "." + f.0).isSome() {
+				continue;
+			}
+			if nodesreadBasic.contains(f.1) {
+				p.values.push(f.0);
+			} else if nodesreadOne.contains(f.1) || nodesreadMany.contains(f.1) {
+				p.children.push(f.0);
+				if nodesreadMany.contains(f.1) {
+					s.many[t.name + "." + f.0] = true;
+				}
+			} else if !nodesreadLeftOut.contains(f.1) {
+				return Err(`the dump of ${t.name}.${f.0} is not known: its type is ${f.1}`);
+			}
+		}
+		if t.name == "Func" {
+			// (A function is dumped by code of its own.)
+			val own = quoted(root, treeopsDir + "fmt.gl", "dumpNode")?;
+			p.children = ["dcl", "closureVars", "body"];
+			if !["Dcl", "ClosureVars", "body"].all(w => own.contains(`"%+v-${w}"`)) {
+				return Err("dumpNode shows other parts of a function than Dcl, ClosureVars and body");
+			}
+		}
+		if t.name == "Name" {
+			p.children = []; // the line is all
+		}
+		p.words = words.get(t.name).unwrap([]).sortedBy((a, b) => text.compare(a, b));
+		s.printed[t.name] = p;
+		for o in t.ops {
+			val op = o[1:];
+			if !s.holds.get(op).unwrap([]).contains(t.name) {
+				s.holds[op] = [...s.holds.get(op).unwrap([]), t.name];
+			}
+		}
+		val visit = regexOf(`\bdo(?:Nodes|Names|CaseClauses|CommClauses)?\((?:self\.)([\w.]+)`);
+		val all = t.methods.get("doChildrenWithHidden").unwrap("");
+		val order = visit.findAll(if all.contains("return self.doChildren(do)") { t.methods["doChildren"] } else { all }).map(m => m.groupAt(1).unwrap("")).collect();
+		val plain = visit.findAll(t.methods["doChildren"]).map(m => m.groupAt(1).unwrap("")).collect();
+		s.visited[t.name] = order.filter(f => !f.contains(".")).map(f => (f, !plain.contains(f))).collect();
+	}
+	return if len(s.printed) > 45 { Ok(s) } else { Err(`only ${len(s.printed)} structs of nodes`) };
+}
+
+// A NodesreadLine is a line of a dump: its depth, and its text.
+struct NodesreadLine {
+	depth: int,
+	text: string,
+}
+
+struct NodesreadReader {
+	shape: NodesreadShape,
+	own: string, // the name of the package that is compiled
+	lines: List<NodesreadLine>,
+	at: int = 0,
+	nodes: List<NodesirNode> = [],
+	names: Map<string, int> = {}, // lines of names: the same line is taken for the same variable
+}
+
+// nodesreadTree makes the tree of the text after a dump's title. The line
+// of a dump does not say which of a struct's fields are missing, so what
+// cannot be told apart is an error.
+fn nodesreadTree(shape: NodesreadShape, own: string, dump: string) Result<NodesirTree, string> {
+	var r = NodesreadReader(shape: shape, own: own, lines: []);
+	for l in dump.lines() {
+		if l == "" || l == " <nil>" {
+			continue;
+		}
+		var d = 0;
+		for l[4 * d:].startsWith(".   ") {
+			d++;
+		}
+		r.lines.push(NodesreadLine(depth: d, text: l[4 * d:]));
+	}
+	val roots = r.list(1)?;
+	if r.at < len(r.lines) {
+		return Err(`a line that is no child: ${r.lines[r.at].text}`);
+	}
+	return Ok(NodesirTree(nodes: r.nodes, roots: roots, visited: shape.visited));
+}
+
+impl NodesreadReader {
+	fn next(&self, depth: int) ?string {
+		return if self.at < len(self.lines) && self.lines[self.at].depth == depth { Some(self.lines[self.at].text) } else { None };
+	}
+
+	fn list(&self, depth: int, kind: string = "") Result<List<int>, string> {
+		var out: List<int> = [];
+		for self.next(depth).isSome() {
+			out.push(self.node(depth, kind)?);
+		}
+		return Ok(out);
+	}
+
+	// node reads the lines of a node: OP-init and what is below it, its
+	// own, and the parts.
+	fn node(&self, depth: int, kind: string) Result<int, string> {
+		var l = self.next(depth).unwrap("");
+		self.at++;
+		if l == "NilIrNode" {
+			return Ok(nodesirNil);
+		}
+		if l == "..." {
+			// (What is deeper is not shown: any node will do.)
+			self.nodes.push(NodesirNode(op: "NAME", kind: "Name", typ: nodesirNoType));
+			return Ok(len(self.nodes) - 1);
+		}
+		var init: List<int> = [];
+		if l.endsWith("-init") && !l.contains(" ") {
+			val op = l.trimSuffix("-init");
+			init = self.list(depth + 1)?;
+			l = self.next(depth).unwrap("");
+			self.at++;
+			if l != op && !l.startsWith(op + " ") && !l.startsWith(op + "-") {
+				return Err(`after ${op}-init comes ${l}`);
+			}
+		}
+		if val Some(i) = self.names.get(l) {
+			return Ok(i);
+		}
+		val op = regexOf(`^[A-Z0-9]+`).find(l).andThen(m => m.groupAt(0)).unwrap("");
+		val held = self.shape.holds.get(op).okOr(`${l}: no operation`)?;
+		val struct_ = match op {
+			"CASE" => if kind == "" { "CaseClause" } else { kind },
+			"TYPE" => if l.contains("tc(1) # ") { "Name" } else { "TypeNodeImpl" },
+			"LITERAL" => "BasicLit",
+			_ => held[0],
+		};
+		var n = NodesirNode(op: op, kind: struct_, init: init, typ: nodesirNoType);
+		self.line(&n, l[len(op):])?;
+		if op == "NAME" {
+			self.names[l] = len(self.nodes);
+		}
+		val i = len(self.nodes);
+		self.nodes.push(n);
+		if ["NAME", "NONAME", "LITERAL", "TYPE"].contains(op) {
+			return Ok(i);
+		}
+		// What stands right below the line are the fields without a heading,
+		// in their order; behind a heading come its nodes, and then again
+		// such fields.
+		var left = self.shape.printed[struct_].children;
+		var fields = n.fields;
+		val bare = (c: int) => {
+			for len(left) > 0 {
+				val f = left[0];
+				left = left[1:];
+				if nodesdumpBare.contains(nodesdumpShown(f)) {
+					fields[f] = One(c);
+					return true;
+				}
+			}
+			return false;
+		};
+		for {
+			if self.next(depth + 1).isSome() {
+				val c = self.node(depth + 1, "")?;
+				if !bare(c) {
+					return Err(`${l}: a node too many`);
+				}
+				continue;
+			}
+			val head = self.next(depth).andThen(h => h.cutPrefix(op + "-")).unwrap("");
+			val k = left.findIndex(f => (if op == "DCLFUNC" && f == "body" { f } else { nodesdumpShown(f) }) == head);
+			if k.isNone() {
+				break;
+			}
+			val f = left[k.unwrap(0)];
+			left = left[k.unwrap(0) + 1:];
+			self.at++;
+			if self.shape.many.get(struct_ + "." + f).isSome() {
+				fields[f] = Many(self.list(depth + 1, if struct_ == "SelectStmt" && f == "cases" { "CommClause" } else { "" })?);
+			} else {
+				fields[f] = One(self.node(depth + 1, "")?);
+			}
+		}
+		self.nodes[i].fields = fields;
+		return Ok(i);
+	}
+
+	// line reads the rest of a node's line into it.
+	fn line(&self, n: *NodesirNode, rest: string) Result<void, string> {
+		var s = rest;
+		if val Some((before, at)) = s.cutLast(" # ") {
+			s = before;
+			var at = at;
+			if at.startsWith("+") || at.startsWith("_") {
+				n.statement = if at[0] == '+' { "yes" } else { "no" };
+				at = at[1:];
+			}
+			for p in nodesreadPlaces(at) {
+				n.at.insert(0, p);
+			}
+		}
+		if val Some((before, tc)) = s.cutLast(" tc(") {
+			s = before;
+			n.typecheck = int.parse(tc.trimSuffix(")")).unwrap(-1);
+		}
+		val p = self.shape.printed[n.kind];
+		match n.op {
+			"LITERAL" => {
+				val size = nodesreadValue(s[1:]);
+				n.fields["constant"] = Constant(Said(s[1:1 + size]));
+				s = s[1 + size:];
+			}
+			"NAME" | "NONAME" => {
+				var end = len(s);
+				for w in [" esc(", " ld(", " Class:", " Offset:"] {
+					end = min(end, s.indexOf(w).unwrap(len(s)));
+				}
+				n.sym = Some(self.sym(s[:end].trimPrefix("-")));
+				s = s[end:];
+			}
+			"LINKSYMOFFSET" => {
+				val name, more = s[1:].cut(" Offset:").okOr(`${s}: no offset`)?;
+				val offset = more[:regexOf(`^-?\d+`).find(more).map(m => m.end).unwrap(0)];
+				n.fields["linksym"] = Link(if offset == "0" { name } else { name.trimSuffix(offset) });
+				s = " Offset:" + more;
+			}
+			"ASOP" => s = s[s.indexOf(" ").unwrap(len(s)):],
+			"TYPE" => {
+				val sym, more = s.trimPrefix(" ").cut(" type ").unwrap((s, ""));
+				val name = sym.cut(" Class:").unwrap((sym, "")).0;
+				n.sym = if name == "<S>" { None } else { Some(self.sym(name)) };
+				s = sym[len(name):] + " " + more;
+			}
+			_ => {}
+		}
+		if val Some(m) = regexOf(`^ esc\((\w+)\)`).find(s) {
+			n.esc = match m.groupAt(1).unwrap("") {
+				"no" => 1,
+				"h" => 2,
+				"N" => 3,
+				e => int.parse(e).unwrap(-1),
+			};
+			s = s[m.end:];
+		}
+		if val Some(m) = regexOf(`^ ld\((\d+)\)`).find(s) {
+			n.loopDepth = int.parse(m.groupAt(1).unwrap("")).unwrap(-1);
+			s = s[m.end:];
+		}
+		if ["SelectorExpr", "StructKeyExpr", "LabelStmt", "Func"].contains(n.kind) || n.kind == "BranchStmt" && s != "" {
+			val end = if n.kind == "Func" { regexOf(` (?:Label|Pragma|ABI|ABIRefs):`).find(s).map(m => m.start).unwrap(len(s)) } else { s[1:].indexOf(" ").map(i => i + 1).unwrap(len(s)) };
+			n.sym = Some(self.sym(s[1:end]));
+			if n.kind == "LabelStmt" || n.kind == "BranchStmt" {
+				n.fields["label"] = Symbol(self.sym(s[1:end]));
+			}
+			s = s[end:];
+		}
+		// The values and words, in whatever order they come.
+		for len(s) > 1 {
+			val w = s[1:s[1:].indexOf(" ").map(i => i + 1).unwrap(len(s))];
+			val name, value = w.cut(":").unwrap((w, ""));
+			if val Some(f) = p.values.iter().find(f => nodesdumpShown(f) == name) {
+				if n.fields.get(f).isSome() {
+					return Err(`${rest}: ${name} twice`);
+				}
+				n.fields[f] = if value == "" { Yes } else if val Ok(i) = i64.parse(value) { Number(i) } else { Word(value) };
+			} else if p.words.contains(w) {
+				n.flags.push(match w {
+					"IsPackageInit" => "PackageInit",
+					"IsClosure" => {
+						n.fields["oClosure"] = Yes;
+						"IsClosure"
+					}
+					_ => w,
+				});
+			} else {
+				break;
+			}
+			s = s[1 + len(w):];
+		}
+		if n.op == "CLOSURE" {
+			val m = regexOf(`^ fnName\((.*?)\) FUNC-`).find(s).okOr(`${rest}: a closure without a name`)?;
+			s = s[m.end - len(" FUNC-"):];
+		}
+		if len(s) > 1 {
+			n.typ = self.typOf(s[1:]);
+		}
+		return Ok(());
+	}
+
+	fn sym(self, s: string) NodesirSym {
+		val pkg, name = s.cut(".").unwrap(("", s));
+		return if pkg == self.own { NodesirSym(name: name, pkg: pkg, own: true) } else { NodesirSym(name: name, pkg: pkg) };
+	}
+
+	// typOf is the type that a dump writes so.
+	fn typOf(self, debug: string) *NodesirType {
+		if val Some(m) = regexOf(`^([A-Z]+)-`).find(debug) {
+			return &NodesirType(debug: debug, text: debug[m.end:], kind: m.groupAt(1).unwrap(""), named: debug == "UNSAFEPTR-unsafe.Pointer");
+		}
+		val basic = nodesreadBasics.contains(debug);
+		return &NodesirType(debug: debug, text: debug.trimPrefix(self.own + "."), named: true, basic: basic, kind: if basic { debug.toUpper() } else { "" });
+	}
+}
+
+const nodesreadBasics = ["bool", "string", "int", "int8", "int16", "int32", "int64", "uint", "uint8", "uint16", "uint32", "uint64", "uintptr", "float32", "float64", "complex64", "complex128"];
+
+// nodesreadValue is how long the constant is that s begins with.
+fn nodesreadValue(s: string) int {
+	if s.startsWith("\"") {
+		// (A long one is cut after 69 characters, and has three dots there in
+		// place of its quote.)
+		var i, runes = 0, 0;
+		for runes < 69 && i < len(s) {
+			if i > 0 && s[i] == '"' {
+				return i + 1;
+			}
+			for _ in if s[i] == '\\' { 2 } else { 1 } {
+				i++;
+				runes++;
+				for i < len(s) && s[i] & 0xc0 == 0x80 {
+					i++;
+				}
+			}
+		}
+		if s[i:].startsWith("...") && runes == 69 {
+			return i + 3;
+		}
+		// (Or after the first half of what a \\ begins.)
+		if runes == 70 && s[i - 1:].startsWith("...") {
+			return i + 2;
+		}
+		return i + s[i:].indexOf("\"").unwrap(len(s) - i - 1) + 1;
+	}
+	if s.startsWith("(") {
+		return s.indexOf(")").unwrap(0) + 1;
+	}
+	return s.indexOf(" ").unwrap(len(s));
+}
+
+// nodesreadPlaces reads file:line:column, one or several; a file's name
+// may have spaces.
+fn nodesreadPlaces(s: string) List<NodesirPlace> {
+	return regexOf(`(.*?):(\d+):(\d+)(?: |$)`).findAll(s).map(m => NodesirPlace(file: m.groupAt(1).unwrap(""), line: int.parse(m.groupAt(2).unwrap("")).unwrap(0), col: int.parse(m.groupAt(3).unwrap("")).unwrap(0))).collect();
+}
