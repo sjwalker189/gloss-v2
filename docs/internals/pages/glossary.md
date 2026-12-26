@@ -29,6 +29,8 @@ A term is explained in full where it first appears. This page has a short defini
 | precedence | | 1.7 | Which of two operators takes the operand between them: `*` before `+`. |
 | precedence climbing | | 1.7 | A way to parse expressions with one function that is told the lowest precedence it may take. |
 | look-ahead | | 1.7 | Reading tokens that come later to decide what the present one starts, without using them up. |
+| look-ahead rule | | R.3 | One of the 21 questions, by number, that the grammar asks about the next tokens where one token does not decide. |
+| node kind | | R.2 | Which sort of thing a node of the tree is, such as `FnDecl`. There are 105. |
 | recovery | resynchronising | 1.9 | What the parser does after an error so that the rest of the file is still understood. |
 | diagnostic | error message | 2.6 | What the compiler says of a program: a place and a message, as an error or a warning. |
 | front end | | 1.1 | The part of the compiler that reads source: lexer, parser, checker and the writing of the unit. |
@@ -119,6 +121,7 @@ A term is explained in full where it first appears. This page has a short defini
 | initialization record | inittask | 3.41 | The list of functions that set up a package, run once before `main`. |
 | linkname | | 3.17 | An attribute that gives a function another name for the linker, by which another package can reach it. |
 | pragma | | 3.5 | A bit of a function that an attribute such as `@nosplit` sets for the back end. |
+| attribute | | R.6 | A word with an `@` before a declaration that tells the compiler something about it: `@noinline`. |
 | calling convention | ABI | 4.1 | The agreement on where arguments and results are when a function is called, and which registers it keeps. |
 | ABIInternal | register convention | 4.1 | The convention of compiled code: arguments and results in registers as far as they fit. |
 | ABI0 | stack convention | 4.1 | The older convention, which assembly uses: arguments and results on the stack. |

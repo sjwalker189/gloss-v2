@@ -1535,12 +1535,12 @@ A chapter teaches the shape of a table and how to read it. R.1, R.19 and R.32 ar
 | --- | --- | --- | --- | --- | --- |
 | R.1 | Tokens and keywords | 125 kinds | `syntax/token.gl` | kind, spelling, may be a name, who assigns it | script |
 | R.2 | Node kinds and views | 105 kinds | `cst/kind.gl, ast/*.gl` | kind, example, grammar rule, view and its accessors | script; rule names by hand |
-| R.3 | The grammar | about 150 rules (estimate) | `cst/parser.gl; editor/tree-sitter-gloss/grammar.js to compare` | EBNF, plus numbered look-ahead rules | by hand; checked by generated sentences |
+| R.3 | The grammar | 182 rules and parts, and 26 sets | `cst/parser.gl; editor/tree-sitter-gloss/grammar.js to compare` | EBNF, plus numbered look-ahead rules | by hand; checked by generated sentences |
 | R.4 | Predeclared names, builtins, conversions | types/universe.gl | `types/universe.gl, check/call.gl` | name, arguments, result; from-to matrix | names by script, rules by hand |
 | R.5 | Every diagnostic | about 540 call sites in check, 90 in the parser (rg count, approximate) | `check/*.gl, cst/parser.gl` | message text with holes, position, the rule it holds, a test that shows it | script; rule by hand |
 | R.6 | Attributes, #forms and path rules | two tables | `check/check.gl, unified/directives.gl, types/predicates.gl` | name, where, arguments, bits; path pattern by rule | script |
 | R.7 | Export data and unit codes | all codes | `internal/pkgbits/*.gl, unified/codes.gl, noder/codes.gl` | the byte grammar: code, then its fields in order | numbers by script, fields by hand; checked by a decoder made from the page |
-| R.8 | Names that carry declarations | 13 prefixes | `unified/unit.gl, importer/importer.gl` | prefix, what follows, value, reader | script |
+| R.8 | Names that carry declarations | 16 prefixes | `unified/unit.gl, importer/importer.gl` | prefix, what follows, value, reader | script |
 | R.9 | Tree operations | 150 | `backend/ir/node.gl, node_gen.gl` | operation, struct, fields, meaning | script |
 | R.10 | Runtime functions the compiler calls | 228, and 299 by number | `typecheck/builtin.gl, goobj/builtinlist.gl` | Gloss signature, construct, chapter; the number is part of the object format | script; construct by hand |
 | R.11 | Compiler flags and -d settings | all | `backend/base/{flag,debug}.gl` | name, meaning | script |

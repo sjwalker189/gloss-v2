@@ -1,14 +1,15 @@
 # The grammar, as data
 
-What the reference page R.3 of [the plan](../outline.md) shows, and the
+What the reference pages R.3 of [the plan](../outline.md) show, and the
 program that holds it to the compiler's parser.
 
 - `gloss.ebnf` is the grammar: the sets of tokens and the rules, each with
   the kind of the node that it makes and examples of what it reads. Its
   head explains the notation.
 - `lookahead.txt` has the 21 look-ahead rules in words, with samples.
-- `draft.md` is the text for the page, in the format of `pages/`. The
-  generator does not read it yet.
+- The pages are `pages/ref/grammar.md`, `grammar-rules.md` and
+  `grammar-lookahead.md`. `gen/grammar.gl` shows the two files on them, each
+  rule as it stands here.
 - The `.gl` files are the check. `grammar.gl` reads `gloss.ebnf`,
   `lookahead.gl` is the look-ahead rules as a program, `reader.gl` is a
   parser that follows the two, `maker.gl` makes sentences, `compare.gl` and
