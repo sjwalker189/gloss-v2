@@ -13,6 +13,14 @@ That is the form that the back end puts every function into, [[SSA]], short for 
 
 **In** comes the tree of a function, which [[the builder => 4.8]] turns into this form. **Out** goes, after the last pass, a function whose values are instructions. This page has the data and the operations that change it. [The next one](dump.md) has the form as text, which is how you look at your own.
 
+Three tables below list every field of a value, a block and a function, for you will meet them all. A first version needs few of them:
+
+- of a value `ID`, `op`, `Type`, `auxInt`, `aux`, `args`, `block` and `uses`;
+- of a block `ID`, `kind`, `succs`, `preds`, `controls`, `values`, `aux` and `auxInt`;
+- of a function `config`, `name`, `Type`, `blocks`, `entry`, `bid`, `vid`, `scheduled`, `constants` and, when it comes to registers, `regAlloc`.
+
+Positions can wait until you want line numbers in a trace, names until you want a debugger, `likely` until the [[layout => 4.19]], and the caches and the storage until the compiler is too slow.
+
 ## Values
 
 {{dump ssa area start :: v15 = :: v18 = | v18, Mul64F, v17 v15 | The first arm, `3.14 * r * r`. Each line defines a value: its number, its operation, its type, and its arguments, which are other values.}}
@@ -60,8 +68,8 @@ A [[block]] is a run of values that is entered at its start and left at its end.
 | `loopSize` | a number | set late: for the first block of a small loop, a guess at its instructions |
 | `succs` | a list of edges | the ways out, in an order that the kind gives a meaning |
 | `preds` | a list of edges | the ways in, in the order that phis have their arguments |
-| `controls` | two places | the control. Some kinds of other machines have two; the second is nil if the first is |
-| `aux` | as in a value | the table of a jump, in the kinds of the machines that use one |
+| `controls` | two places | the controls. Most kinds have one or none. `JUMPTABLE`, by which both machines jump through a table, has two, the number and the address of the table. The second is nil if the first is |
+| `aux` | as in a value | the symbol of the table, in `JUMPTABLE` |
 | `auxInt` | 64 bits | a constant that belongs to the kind: the bit that arm64's `TBZ` tests |
 | `values` | a list of values | those of the block. **Their order means nothing** until they are [[scheduled => 4.19]] |
 | `Func` | a function | the one it belongs to |
@@ -228,6 +236,8 @@ swapSuccessors(b):     -- b has two
 
 **The last entry takes the place of the one that goes.** Nothing is moved up, so a removal takes the same time however many ways there are. The phis do the same with their arguments, by the same index, and so stay in step. If all ways of a phi but one are gone, or all that are left bring the same value, it is no phi any more and becomes a `Copy` of that value.
 
+The steps are right as they stand for an edge from a block to itself, and for a branch whose two ways lead to one block. Before `removeEdge` each phi of `c` must have as many arguments as `c` has ways in, or the compiler stops.
+
 `removeEdge` leaves the kind of `b` and `likely` as they are. An `If` that has lost a way must become a `Plain` block, without a control and with `likely` 0, and that is the caller's work.
 
 A `Copy` is not the same as a phi of one argument: it uses its argument in its own block, at its own time. In a loop that nothing reaches, replacing one by the other can make a value depend on itself. In code that can be reached this cannot happen, because each argument would have to dominate the next, all the way round.
@@ -295,7 +305,8 @@ freeValue(v):      -- v is in no list,
 
 constant(op, type, n):
     for each v of f.constants[n]:
-        if v.op = op and v.type is type:
+        if v.op = op
+        and v.type is the same type:
             return v
     v <- newValue(f.entry, op, type, [])
     v.auxInt <- n
@@ -308,7 +319,19 @@ Blocks have the same two operations, with a stack of their own, and a new block 
 
 So a number says nothing about when a value was made, and **in a dump `v6` may be one thing before a pass and another after it**.
 
-A constant is made once and stands in the entry, which everything can use. The table goes by the number n, the sign-extended value or the bits of the `f64`, and needs the comparison of the operation and the type for the rest. `nil`, the empty string, the empty list and the empty interface have no number; they are looked up under four large ones that a program will hardly have, 3344556677, 4455667788, 1122334455 and 2233445566, and their `auxInt` is 0. A constant that is changed or removed must be taken out of the table first, or the next who asks for the number gets something else.
+A constant is made once and stands in the entry, which everything can use. The table goes by the number n, the sign-extended value or the bits of the `f64`, and needs the comparison of the operation and the type for the rest. *The same type* is what the language calls so: two types `*int` are one, whether they were made once or twice, and a `type Weight int` is another than `int`. Four constants have no number. Each is looked up under a large one that a program will hardly have, and its `auxInt` stays 0:
+
+{{check ssatext-magic}}
+| Constant | Operation | n |
+| --- | --- | --- |
+| `nil` | `ConstNil` | `3344556677` |
+| the empty string, whose `aux` is that string | `ConstString` | `4455667788` |
+| the empty list | `ConstSlice` | `1122334455` |
+| the empty interface | `ConstInterface` | `2233445566` |
+
+If a program does have such a number nothing goes wrong, for the operation differs. A string that is not empty is not in the table: each use makes a `ConstString` of its own, and the pass "zero arg cse" ([[4.12]]) makes one of the equal ones. The table has one thing more that is no constant: `OffPtr` of the stack pointer, by its offset, for the places of arguments on the stack.
+
+ A constant that is changed or removed must be taken out of the table first, or the next who asks for the number gets something else.
 
 ## Names of variables
 
@@ -322,7 +345,7 @@ In the 14,581 functions of the library and the runtime for arm64, counted when t
 
 The first 2,000 values and 200 blocks of a function are taken from two arrays in the cache that every function uses again. This is only for speed.
 
-A first version needs `ID`, `op`, `Type`, `auxInt`, `aux`, `args`, `block` and `uses` in a value, `ID`, `kind`, `succs`, `preds`, `controls` and `values` in a block, and the table of constants, for later passes ask whether two constants are the same value. Positions can wait until you want line numbers in a trace, names until you want a debugger, `likely` until the [[layout => 4.19]], and the caches until the compiler is too slow.
+What to leave out of a first version is [at the top](#values). The table of constants is not among it, for later passes ask whether two constants are the same value.
 
 ## Testing your own
 

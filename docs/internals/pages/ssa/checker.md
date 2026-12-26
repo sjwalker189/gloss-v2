@@ -27,7 +27,13 @@ The rules are asked in this order, and the first one that is broken is the messa
 4. [The numbers of uses](#uses).
 5. [Memory](#memory).
 
-Each table below has its rules in the order in which they are asked. In the first step all of them are asked of one block and of one value before the next is looked at. In the messages of the compiler `%s`, `%v` and `%d` stand for a name, a line of a dump or a number.
+Each table below has its rules in the order in which they are asked. In the first step all of them are asked of one block and of one value before the next is looked at. In the messages of the compiler `%s`, `%v`, `%T` and `%d` stand for a name, a line of a dump, a type or a number.
+
+Three words are used on the whole page:
+
+- A value or a type is a **memory** if the type is `mem`, or a pair whose second part is `mem`, or a list of results whose last is `mem`. So a call is a memory, and so are `MakeResult` and an atomic load, whose type is `uint32,mem`.
+- A **pointer** is what is one address: a pointer, a map, a channel, a function or a `rawptr`. A struct with a pointer in it is none.
+- A type with a name counts as what it is made from: a `type Weight f64` is a floating-point number. Only where a row says *itself* it must be that very type.
 
 ## Blocks and edges
 
@@ -41,8 +47,6 @@ Each table below has its rules in the order in which they are asked. In the firs
 The source takes the j-th entry without asking whether there are so many. If the number is far off, the compiler stops with another message.
 
 ## Kinds of blocks
-
-Here *memory* is the type `mem`, a pair whose second part is `mem`, or a list of results whose last is `mem`.
 
 {{check ssabreak-rules}}
 | Rule | Message |
@@ -60,7 +64,7 @@ Here *memory* is the type `mem`, a pair whose second part is `mem`, or a list of
 | and no control | `plain block %s has non-nil control %s` |
 | `If` has two ways out | `if block %s len(Succs)==%d, want 2` |
 | and one control | `if block %s has no control value` |
-| whose type is `bool`, or made from it | `if block %s has non-bool control value %s` |
+| whose type is `bool` | `if block %s has non-bool control value %s` |
 | `Defer` has two ways out | `defer block %s len(Succs)==%d, want 2` |
 | and one control | `defer block %s has no control value` |
 | which is a memory | `defer block %s has non-memory control value %s` |
@@ -87,17 +91,27 @@ These rules need only the operation's entry in the table: how many arguments it 
 | `Float32`, `Float64`: the bits are no NaN | `value %v has an AuxInt that encodes a NaN` |
 | `Float32`: an `f32` can hold the number exactly | `value %v has an AuxInt value that is not an exact float32` |
 | `String`: `aux` is a string | `value %v has Aux type %T, want string` |
-| `Call`, `CallOff`: the operation `StaticCall` knows its function | `value %v has *AuxCall with nil Fn` |
-| `Call`, `CallOff`: `aux` is a call | `value %v has Aux type %T, want *AuxCall` |
+| `CallOff`: `aux` is a call | `value %v has Aux type %T, want *AuxCall` |
+| `CallOff`: if the operation is `StaticCall`, that call has a function | `value %v has *AuxCall with nil Fn` |
 | `NameOffsetInt8`: `aux` is a part of a variable | `value %v has Aux type %T, want *AuxNameOffset` |
 | `CCop`: `auxInt` is not 0, the operation that is none | `value %v has an AuxInt value that is not a valid opcode` |
 | `FlagConstant`: from 0 to 15 | `bad FlagConstant AuxInt value for %v` |
-| `aux` is nil unless the operation keeps something there: `String`, `Call`, `CallOff`, `NameOffsetInt8`, `Sym`, `Typ`, `SymOff`, `SymValAndOff`, `TypSize`, `PanicBoundsC`, `PanicBoundsCC` | `value %s has an Aux value %v but shouldn't` |
-| `auxInt` is 0 if the operation keeps nothing there: with nothing at all, and with `Int128`, `String`, `Sym`, `Typ` and `Call` | `value %s has an AuxInt value %d but shouldn't` |
+| `aux` is nil, if the [table below](#what-may-be-there) does not allow one | `value %s has an Aux value %v but shouldn't` |
+| `auxInt` is 0, if it does not allow another number | `value %s has an AuxInt value %d but shouldn't` |
+
+### What may be there
+
+{{check ssabreak-keeps}}
+| The operation keeps | `aux` may be there | `auxInt` may not be 0 |
+| --- | --- | --- |
+| nothing | no | no |
+| `Bool`, `Int8`, `Int16`, `Int32`, `Int64`, `UInt8`, `Float32`, `Float64`, `CCop`, `FlagConstant`, `ARM64BitField`, `ARM64ConditionalParams` | no | yes |
+| `String`, `Sym`, `Typ` | yes | no |
+| `CallOff`, `NameOffsetInt8`, `SymOff`, `SymValAndOff`, `TypSize`, `PanicBoundsC`, `PanicBoundsCC` | yes | yes |
 
 A NaN is refused because it is not equal to itself, and because there are many of them: a table of constants, or a rule that compares two, would go wrong. The builder makes a NaN by a division.
 
-An `aux` that may be nil, a `Sym`, is not looked at further. Nobody asks whether it is of the right sort.
+Of the other sorts with an `aux`, such as `Sym`, nothing is asked about it: not whether it is there, nor whether it is of the right sort.
 
 ## A value in its place
 
@@ -123,24 +137,36 @@ Only some operations are asked. These are the commonest, and those whose misuse 
 | `StructMake`, `ArrayMake1`: the type has a size. One without is `Empty` | `zero-sized Make; use Empty instead %v` |
 | `SP`, `SB`: the type is `uintptr` itself | `bad %s type: want uintptr, have %s` |
 | `StringLen`: the type is `int` itself | `bad %s type: want int, have %s` |
-| `Load`, `NilCheck`: the second argument is a memory. Of a `NilCheck` this is asked after the rest below | `bad arg 1 type to %s: want mem, have %s` |
-| `Store`: it is a memory | `bad %s type: want mem, have %s` |
+| `Load`: the second argument is a memory | `bad arg 1 type to %s: want mem, have %s` |
+| `Store`: the value is a memory | `bad %s type: want mem, have %s` |
 | `Store`: so is the third argument | `bad arg 2 type to %s: want mem, have %s` |
 | `CondSelect`: the third argument is a `bool` | `bad arg 2 type to %s: want boolean, have %s` |
-| `AddPtr`: the first argument is a pointer or `uintptr` | `bad arg 0 type to %s: want ptr, have %s` |
+| `AddPtr`: the first argument is a pointer or `uintptr` itself | `bad arg 0 type to %s: want ptr, have %s` |
 | `AddPtr`: the second is a whole number | `bad arg 1 type to %s: want integer, have %s` |
 | `VarDef`: the variable has a pointer in it, or its place [[may be shared => 4.21]] | `vardef must be merge candidate or have pointer type %s` |
 | `NilCheck` in a function that is scheduled: nothing uses it | `nilcheck must have 0 uses %s` |
 | and its type is `void` | `nilcheck must have void type %s` |
 | `NilCheck` before that: its type is a pointer or `uintptr` | `nilcheck must have pointer type %s` |
 | `NilCheck` at any time: the first argument is a pointer or `uintptr` | `nilcheck must have argument of pointer type %s` |
-| Every argument has the size that the operation is named for | `arg %d to %s (%v) should be %d bytes in size, it is %s` |
+| and the second is a memory | `bad arg 1 type to %s: want mem, have %s` |
+| Every argument has the [size that the operation is named for](#operations-with-a-size) | `arg %d to %s (%v) should be %d bytes in size, it is %s` |
 
-A *pointer* is a pointer, a map, a channel, a function or a `rawptr`: what is one address. A struct with a pointer in it is none. A type with a name counts as what it is made from, except in the two rows that say "itself".
-
-The last row is for these operations, with N the size in bits: `Add`N, `Sub`N, `Mul`N, `Div`N, `Mod`N, `And`N, `Or`N, `Xor`N, `Eq`N, `Neq`N, `Less`N, `Leq`N, `Neg`N and `Com`N for 8, 16, 32 and 64; `Div`N`u` and `Mod`N`u`; and `SignExt`N`to`…, `ZeroExt`N`to`… and `Trunc`N`to`…. A shift is not among them, for its two arguments may have different sizes. Memory, flags and `void` have no size, which is not the same as 0, so they fit none.
+The compiler takes it for granted that the `aux` of a `VarDef` is a variable, and stops with a failure of another kind if it is not. So make this a rule of its own in yours.
 
 `NilCheck` changes when values are scheduled. Before, it gives the pointer back, and who uses that pointer comes after the check. After, the order says so.
+
+### Operations with a size
+
+The last row is asked of these. N is the size in bits, and M that of the result:
+
+{{check ssabreak-sizes}}
+| Operations | N | M |
+| --- | --- | --- |
+| `AddN`, `SubN`, `MulN`, `DivN`, `DivNu`, `ModN`, `ModNu`, `AndN`, `OrN`, `XorN`, `NegN`, `ComN`, `EqN`, `NeqN`, `LessN`, `LeqN` | `8`, `16`, `32`, `64` | |
+| `SignExtNtoM`, `ZeroExtNtoM` | `8`, `16`, `32` | `16`, `32`, `64`, if larger than N |
+| `TruncNtoM` | `16`, `32`, `64` | `8`, `16`, `32`, if smaller |
+
+Others with such a name are not asked: a shift, since its two arguments may have different sizes, and `LessNU` and `LeqNU`, though they could be. `mem`, flags and `void` have no size and so fit none. Keep that apart from the size 0, which an empty struct has and which the rule for `StructMake` asks about: the compiler writes the size -1000000000 for them. A pair and a list of results have none either, and there the compiler stops with a failure of another kind when it is asked. Refuse them as well.
 
 ## What is referred to
 
@@ -169,6 +195,8 @@ A value must have been computed on **every** way to its use, whichever way the p
 | --- | --- |
 | The block of the i-th argument dominates the block of the value; for a phi, the block of the i-th way in | `arg %d of value %s does not dominate, arg=%s` |
 | The block of a control dominates the block that it controls | `control value %s for %s doesn't dominate` |
+
+Which blocks can be reached is asked of the edges alone. So the second way out of a block `First`, which is never taken, counts here, though the [marks of a dump](dump.md#dead) leave it out.
 
 Three limits belong to this rule. A use in a block that cannot be reached is always right: no way leads there, so nothing can be missing on it. Two values of one block are not compared, for their order is not known, and **a circle of values within a block is not found**. And once registers are given out the rule is off, because the allocator puts [copies and loads](../regalloc/edges.md) where they are right for the registers and not for this rule.
 
@@ -221,16 +249,16 @@ A block dominates only blocks with lower numbers than its own, which is why the 
 {{check ssabreak-rules}}
 | Rule | Message |
 | --- | --- |
-| In a pair, the first part is no memory | `memory is first in a tuple: %s\n` |
+| In a pair, the first part is not `mem` | `memory is first in a tuple: %s\n`, with a line break in the message itself |
 | A block leaves one memory at most | `two live memory values in %s: %s and %s` |
 | Each argument of a phi of memory is the one that the block of that way leaves | `inconsistent memory phi %s %d %s %s` |
 | In a function that is scheduled: whatever takes a memory takes the last one that was made | `two live mems @ %s: %s and %s` |
-| and no phi stands behind another value | `phi after non-phi @ %s: %s` |
+| Then, for all blocks: no phi stands behind another value | `phi after non-phi @ %s: %s` |
 
-```pseudo | The check of memory. `takes(v)` is the last argument of v if that is a memory, else none. A value is a memory if its type is.
+```pseudo | The check of memory. `takes(v)` is the last argument of v if that is a memory, else none.
 memories(f):
-    if some value is a pair whose first
-            part is a memory: refuse
+    if the type of some value is a pair
+        whose first part is mem: refuse
     if some memory is a Copy
     or some memory has 0 uses
     or some block but the entry has no
@@ -285,13 +313,15 @@ memories(f):
                 if a != now:
                     refuse (two live)
             if v is a memory: now <- v
-    if a phi stands behind a value that
-            is none: refuse
+    -- after all blocks, once more
+    for each block b:
+        if a phi of b stands behind
+           a value that is none: refuse
 ```
 
 **Often this check asks nothing.** While copies of memory are about, or a memory that nobody uses, it cannot know which one counts, and gives up. That is so for seven of ten functions as they are first built. Once the values are scheduled it is so for hardly any. So a fault with memory in one of the first passes is reported some passes later.
 
-In the last part the results of a call count as a memory too, for the memory is one of them. `SelectN` of a result takes that call, so in a scheduled function it stands before the `SelectN` that takes the memory out. The pass that schedules sees to it.
+A call is a memory in every part of this, since the memory is one of its results. `SelectN` of a result takes that call, so in a scheduled function it stands before the `SelectN` that takes the memory out. The pass that schedules sees to it.
 
 ## Messages that no function can cause
 

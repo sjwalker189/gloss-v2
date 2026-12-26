@@ -13,6 +13,7 @@ A pass does one thing, and takes a function in SSA form and leaves one. So the b
 
 ```pseudo | Running all passes over one function. `optimize` is false with the flag -N.
 compile(f):
+    if a dump is wanted: write f
     if the checker is on:
         rnd <- random(seed xor
                       crc32(f.name))
@@ -33,7 +34,7 @@ mixValues(f, rnd):
     for each block b of f.blocks:
         n <- the length of b.values
         for i <- 0 to n - 2:
-            j <- i + rnd below (n - i)
+            j <- i + below(rnd, n - i)
             exchange values i and j of b
 ```
 
@@ -43,7 +44,32 @@ If a pass panics, the loop says which pass it was and in which function, and giv
 
 The code is not the same then: where two choices are as good, a pass takes the first it meets, and the first is another one. It must be as right. This is a test that costs nothing to write: compile the library with a few seeds and run its tests.
 
-`crc32` is the usual one of 32 bits (polynomial `edb88320`), and the seed is 0 if none is given. The numbers come from SplitMix64, which is five lines; any generator that gives the same numbers for the same seed will do, since nothing depends on which these are.
+`crc32` is the usual one of 32 bits (polynomial `edb88320`), and the seed is 0 if none is given. Any generator will do that gives the same numbers for the same seed, since nothing depends on which these are. To mix as the real compiler does you need its own, which is called SplitMix64:
+
+```pseudo | The random numbers. All numbers have 64 bits and no sign, and what does not fit is dropped. The constants are hexadecimal.
+random(seed):
+    return a generator whose state is seed
+
+next(rnd):
+    rnd.state <- rnd.state
+                 + 9e3779b97f4a7c15
+    z <- rnd.state
+    z <- (z xor (z >> 30))
+         * bf58476d1ce4e5b9
+    z <- (z xor (z >> 27))
+         * 94d049bb133111eb
+    return z xor (z >> 31)
+
+-- a number from 0 to n - 1
+below(rnd, n):
+    limit <- 2^63 - (2^63 mod n)
+    repeat:
+        v <- next(rnd) >> 1
+    until v < limit
+    return v mod n
+```
+
+These two blocks were tried when this page was written: for `area` and `main` of the running program, with the seeds 0 and 7, they give the order of values that the dump after `number lines` has.
 
 ## What must run
 

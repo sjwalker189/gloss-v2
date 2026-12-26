@@ -9,13 +9,14 @@ package main;
 // checker of gen/ssacheck.gl has to accept the function, and to refuse
 // each change by the rule that it was made for.
 
+import std.fmt;
 import std.math;
 import std.text;
 
 fn init() {
 	areas.push(Area(
 		name: "ssabreak",
-		checks: {"ssabreak-rules": ssabreakRow, "ssabreak-never": ssabreakRow},
+		checks: {"ssabreak-rules": ssabreakRow, "ssabreak-never": ssabreakRow, "ssabreak-keeps": ssabreakKeeps, "ssabreak-sizes": ssabreakSizes},
 		whole: [Whole(name: "the rules of the checker of SSA", holds: ["ssabreak-rules", "ssabreak-never"], run: ssabreakRules)],
 	));
 }
@@ -140,10 +141,12 @@ fn ssabreakAll() List<SsabreakOne> {
 		one("bad %s type: want uintptr, have %s", f => int64(f.value(3))),
 		one("bad %s type: want int, have %s", f => int64(f.value(17))),
 		one("bad arg 1 type to %s: want mem, have %s", f => f.setArg(23, 1, 8)),
+		one("bad arg 1 type to %s: want mem, have %s", f => f.setArg(22, 1, 8)),
 		one("bad %s type: want mem, have %s", f => int64(f.value(27))),
 		one("bad arg 2 type to %s: want mem, have %s", f => f.setArg(27, 2, 8)),
 		one("bad arg 2 type to %s: want boolean, have %s", f => f.setArg(19, 2, 8)),
 		one("bad arg 0 type to %s: want ptr, have %s", f => f.setArg(18, 0, 8)),
+		one("bad arg 0 type to %s: want ptr, have %s", f => { f.setArg(18, 0, 8); f.value(8).typ = SsatextType(text: "guintptr", kind: "uintptr", size: 8); }),
 		one("bad arg 1 type to %s: want integer, have %s", f => f.setArg(18, 1, 6)),
 		one("vardef must be merge candidate or have pointer type %s", f => { f.value(26).fine = false; }),
 		one("nilcheck must have 0 uses %s", f => { f.scheduled = true; }),
@@ -171,44 +174,116 @@ fn ssabreakAll() List<SsabreakOne> {
 }
 
 // ssabreakSource is every message of the compiler's checker, in the order
-// of the source, each once.
+// of the source.
 fn ssabreakSource(s: *Site) Result<List<string>, string> {
 	var out: List<string> = [];
 	for m in regexOf(`f\.fatalf\(\s*"((?:[^"\\]|\\.)*)"`).findAll(sourceOf(s.root, "compiler/lib/backend/ssa/check.gl")?) {
-		val w = m.groupAt(1).unwrap("");
-		if !out.contains(w) {
-			out.push(w);
-		}
+		out.push(m.groupAt(1).unwrap(""));
 	}
 	return Ok(out);
 }
 
+// ssabreakOnce leaves out what is there already.
+fn ssabreakOnce(l: List<string>) List<string> {
+	var out: List<string> = [];
+	for w in l {
+		if !out.contains(w) {
+			out.push(w);
+		}
+	}
+	return out;
+}
+
 // ssabreakRow holds a table by itself: its messages are in the order of
-// the source.
+// the source. One that the source has at several places counts as the next
+// of them.
 fn ssabreakRow(s: *Site, t: Checked) Result<List<string>, string> {
 	val all = ssabreakSource(s)?;
 	var wrong: List<string> = [];
 	var last = -1;
 	for r in t.table.rows {
 		val m = one(r[1])?;
-		match all.indexOf(m) {
-			None => wrong.push(`${m}: the compiler has no such message`),
-			Some(i) => {
-				if i < last {
-					wrong.push(`${m}: comes earlier in the source`);
-				}
-				last = i;
-			}
+		if !all.contains(m) {
+			wrong.push(`${m}: the compiler has no such message`);
+			continue;
+		}
+		match rangeOf(last + 1, len(all)).find(i => all[i] == m) {
+			None => wrong.push(`${m}: comes earlier in the source`),
+			Some(i) => last = i,
 		}
 	}
 	return Ok(wrong);
+}
+
+// ssabreakKeeps holds the table of the sorts whose aux and auxInt may be
+// used: the arms of the checker, and what is in them.
+fn ssabreakKeeps(s: *Site, t: Checked) Result<List<string>, string> {
+	val source = sourceOf(s.root, "compiler/lib/backend/ssa/check.gl")?;
+	val from = source.indexOf("match opcodeTable[v.op].auxType {").okOr("check.gl: no match over the sorts")?;
+	val end = source.indexOf("unknown aux type for %s").okOr("check.gl: no last arm")?;
+	val used = ssabreakOnce((opsEntries(s.root)?).map(e => e.aux).collect());
+	var want: List<string> = [];
+	val arms = regexOf("(?m)^\t{4}(aux\\w+(?: \\| aux\\w+)*) =>").findAll(source[from:end]).collect();
+	for i, m in arms {
+		val body = source[from + m.start:from + if i + 1 < len(arms) { arms[i + 1].start } else { end - from }];
+		for a in m.groupAt(1).unwrap("").split(" | ") {
+			val kind = a.trimPrefix("aux").replace("None", "");
+			if used.contains(kind) {
+				want.push(`${kind} aux ${body.contains("canHaveAux = true")} auxInt ${body.contains("canHaveAuxInt = true")}`);
+			}
+		}
+	}
+	var got: List<string> = [];
+	for r in t.table.rows {
+		val may = (c: string) => c.trim() == "yes";
+		val kinds = codeOf(r[0]);
+		for k in if r[0].contains("nothing") { [...kinds, ""] } else { kinds } {
+			got.push(`${k} aux ${may(r[1])} auxInt ${may(r[2])}`);
+		}
+	}
+	return Ok(differ("what the checker lets a value keep", got, want));
+}
+
+// ssabreakSizes holds the table of the operations whose arguments have the
+// size of their name: a name with N, and the values of N.
+fn ssabreakSizes(s: *Site, t: Checked) Result<List<string>, string> {
+	val source = sourceOf(s.root, "compiler/lib/backend/ssa/check.gl")?;
+	var want: List<string> = [];
+	for m in regexOf("(?m)^\t+(op\\w+(?: \\| op\\w+)*) => argSize = (\\d),").findAll(source) {
+		for o in m.groupAt(1).unwrap("").split(" | ") {
+			want.push(`${o.trimPrefix("op")} ${m.groupAt(2).unwrap("")}`);
+		}
+	}
+	var got: List<string> = [];
+	for r in t.table.rows {
+		for name in codeOf(r[0]) {
+			for n in codeOf(r[1]) {
+				val to = if name.contains("M") && name.contains("to") { codeOf(r[2]) } else { ["M"] };
+				for m in to {
+					val a, b = int.parse(n).unwrap(0), int.parse(m).unwrap(0);
+					if m == "M" || (if name.startsWith("Trunc") { b < a } else { b > a }) {
+						// (The N of Neq is a letter of the name.)
+						got.push(`${name[:1]}${name[1:].replace("N", n).replace("toM", "to" + m)} ${a / 8}`);
+					}
+				}
+			}
+		}
+	}
+	// The program goes by the names too.
+	for w in want {
+		val op, size = w.cut(" ").unwrap((w, ""));
+		if fmt.sprint(ssacheckSize(op)) != size {
+			return Err(`${op}: the pages' checker takes another size than the compiler's`);
+		}
+	}
+	return Ok(differ("operations with a size", got, want));
 }
 
 fn ssabreakRules(s: *Site) Result<List<string>, string> {
 	var wrong: List<string> = [];
 	val messages = (check: string) => rowsOf(s.pages, check).unwrap([]).map(r => one(r[1]).unwrap("")).collect();
 	val may, never = messages("ssabreak-rules"), messages("ssabreak-never");
-	wrong.push(...differ("the messages of the checker", may.concat(never).sortedBy(text.compare), (ssabreakSource(s)?).sortedBy(text.compare)));
+	wrong.push(...differ("the messages of the checker", ssabreakOnce(may.concat(never)).sortedBy(text.compare), ssabreakOnce(ssabreakSource(s)?).sortedBy(text.compare)));
 	val ops = ssatextOps(s.root, "ARM64")?;
 	val good = ssatextRead(ops, ssabreakFunc)?;
 	if val said = ssacheckRun(&good); said != "" {

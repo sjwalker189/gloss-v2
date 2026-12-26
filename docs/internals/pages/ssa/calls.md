@@ -80,7 +80,8 @@ for each function f of the package,
            definitions; not there:
            ABIInternal
     if n is in that list and f has a body:
-        error: defined twice
+        error: defined twice; go on with
+        the next f, without a wrapper
     if f has @cgo_unsafe_args: own <- ABI0
     used <- the conventions by which the
             package's assembly calls n

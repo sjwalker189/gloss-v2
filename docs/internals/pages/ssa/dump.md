@@ -20,11 +20,11 @@ prints `area` before the first pass and after each, and also writes a page of HT
 | Line | Begins with | What it says |
 | --- | --- | --- |
 | the first | the name | the function's name, a blank, its type |
-| a block begins | two blanks, `b` | its number, `:`, and if there are ways in ` <-` and the blocks that they come from |
+| a block begins | two blanks, `b` | its number, `:`, if there are ways in ` <-` and the blocks that they come from, ` b3 b6`, and ` DEAD` if [nothing leads there](#dead) |
 | a value | four blanks, `(` | see below |
 | the block ends | four blanks | [see below](#the-end-of-a-block) |
 | `dependency cycle!` | the start | the values after it, up to the end of the block, need one another. This is a mistake |
-| a variable | `name ` | the variable with its type, `: [`, the values that it was, `]` |
+| a variable | `name ` | the variable with its type, `: [`, the values that it was with a blank between two, `]` |
 
 Each line ends with a line break, the last one too. The lines about variables come after all blocks.
 
@@ -39,18 +39,68 @@ This is a value with everything that it can have:
 | `(+14)` | the line in the source. `+`: a debugger may stop here. `-`: it may not. Neither: nobody has decided. `(?)`: the value comes from no line |
 | `v28 = StaticCall` | the number and the operation |
 | `<int,mem>` | the type. A pair and the list of a call's results have commas and no blanks |
-| `{…}`, `[…]` | what the operation keeps, `aux` and `auxInt`, in a form for [each sort](../ref/ops.md#what-an-operation-keeps) |
+| `{…}`, `[…]` | what the operation keeps, `aux` and `auxInt`, in the form of [its sort](#what-an-operation-keeps) |
 | `v7 v1` | the arguments, each with a blank before it |
-| `: <R0>` | after the registers are given out: the register, the slot on the stack, or in `<>` and with commas the registers of a pair or of all results of a call |
+| `: <R0>` | the [place](#places), after the registers are given out |
 | `tmp=R5` | the register to work in, for the few operations that need one |
 | `(x[int])` | [the variables that it was](#the-names-in-parentheses), with a comma and a blank between two |
 | `DEAD` | nothing needs it: [see below](#dead) |
 
-There is one blank between the parts, with a single exception: the brackets of the operation `FlagConstant` stand directly behind the type.
+There is one blank between two parts. An argument that is missing, which only a broken function has, is written `nil`.
 
-Whether `aux` or `auxInt` is written, and how, depends on the operation, not on what is in them. An operation that keeps an offset, `SymOff`, writes `[8]` and leaves `[0]` out. One that keeps a number, `Int64`, writes `[0]`. If a value has something in a field that its operation does not use, a dump does not show it, and [the checker](checker.md) does.
+### What an operation keeps
 
-A floating-point number has the fewest digits that give the same `f64` back, `3.14` or `1`, and an exponent of two digits at least if it would be less than -4 or more than 5: `1e-05`, `1.5e+06`. A constant of 32 bits is kept as an `f64` too, so an `f32` of 0.1 is written `0.10000000149011612`. Infinity is `+Inf` or `-Inf`. A string is in quotes, with `\n`, `\t`, `\"`, `\\` and the like, `\x00` for a byte that is no character, and characters that can be printed as they are.
+The table of operations says for each one [what it keeps](../ref/ops.md#what-an-operation-keeps): the *sort* of its `aux` and `auxInt`. The sort alone decides what is written. Here is the form of each, with an example of what is in the two fields and of the text that this gives:
+
+{{check ssatext-forms}}
+| Sort | What is written | `auxInt` | `aux` | Text |
+| --- | --- | --- | --- | --- |
+| `Bool` | `[false]` if `auxInt` is 0, else `[true]` | `1` | nil | `[true]` |
+| `Int8`, `Int16`, `Int32` | the lowest 8, 16 or 32 bits, as a number with a sign | `-3` | nil | `[-3]` |
+| `Int64` | the whole number, 0 too | `0` | nil | `[0]` |
+| `UInt8` | the lowest 8 bits, as a number without a sign | `-56` | nil | `[200]` |
+| `Float32`, `Float64` | the `f64` of these bits, [as below](#numbers-and-strings) | `4591870180066957722` | nil | `[0.1]` |
+| `String` | the string in quotes, [as below](#numbers-and-strings) | `0` | `"a"` | `{"a"}` |
+| `Sym`, `Typ` | `aux`, or nothing if it is nil | `0` | `main.x` | `{main.x}` |
+| `SymOff`, `CallOff`, `TypSize` | the same, and then `auxInt`, **but not if it is 0** | `0` | `main.x` | `{main.x}` |
+| `NameOffsetInt8` | the same, and then `auxInt`, 0 too | `0` | `s+8` | `{s+8} [0]` |
+| `SymValAndOff` | the same, and then always the upper and the lower 32 bits, each with a sign | `0` | `main.x` | `{main.x} [val=0,off=0]` |
+| `PanicBoundsC`, `PanicBoundsCC` | **first** `auxInt`, 0 too, and then `aux` | `0` | `7` | `[0] {7}` |
+| `CCop` | the name of the operation that has this number | `LessThan` | nil | `[LessThan]` |
+| `FlagConstant` | bits 0 to 3, **directly behind the type** without a blank | `5` | nil | `[N=true,Z=false,C=true,V=false]` |
+| `ARM64BitField` | the bits from 8 up, and the lowest 8 | `1032` | nil | `[lsb=4,width=8]` |
+| `ARM64ConditionalParams` | the operation of bits 0 to 15, the number of bits 16 to 19, and only if bit 25 is 1 that of bits 20 to 24, as `,imm=3` | `NotEqual` + `36962304` | nil | `[cond=NotEqual,nzcv=4,imm=3]` |
+
+The source has two sorts more, `Int128` and `Call`, and no operation has them.
+
+What stands for `aux` in the braces:
+
+- of a symbol its name, `main.x`. The [convention](calls.md#the-older-convention) of a function is not said;
+- of a variable its name, and of a part of a parameter the name, `+` and the offset, `s+0` too;
+- of a type its text, and of a call `AuxCall{main.f}`, or `AuxCall{nil` and `}` if the function is known only when the program runs;
+- of the bounds that were broken the one number `{7}` or the two `{7 3}`.
+
+The form hides mistakes. If a value has something in a field that its operation does not use, nothing is written. If an `Int32` has a number that needs more bits, the text has the lowest 32 only. [The checker](checker.md#a-value-by-itself) refuses both, so believe it and not the dump. An `aux` that is nil where there must be one is written as the format of the compiler's language writes a nil: `{%!q(<nil>)}` for a string, and `<nil>` without braces for the bounds.
+
+### Numbers and strings
+
+A floating-point number has the fewest digits that give the same `f64` back, `3.14` or `1`, and an exponent of two digits at least if it would be less than -4 or more than 5: `1e-05`, `1.5e+06`. A constant of 32 bits is kept as an `f64` too, so an `f32` of 0.1 is written `0.10000000149011612`. Zero is `0` or `-0`, and infinity `+Inf` or `-Inf`.
+
+A string is in quotes, with `\n`, `\t`, `\"`, `\\` and the like, `\x00` for a byte that is no character, and characters that can be printed as they are.
+
+### Places
+
+What is behind ` : ` is one of these:
+
+| Text | The value is |
+| --- | --- |
+| `R0`, `AX`, `F3`, `SP` | in this register |
+| `x[int]`, `s+8[int]` | in the slot of a variable on the stack: its name, `+` and the offset if it is not 0, and the type of the slot |
+| `<R0,R1>` | a pair, in these two. `nil` stands for a part that is in none, such as memory or a result that nobody uses |
+| `<R0,R1,R2>` | the results of a call, without the memory |
+| `<>` | a call or a `MakeResult` that takes something from registers and leaves nothing in one |
+
+A value that has no place has no ` : `: memory, flags, what has the type `void`, and a call or a `MakeResult` that touches no register.
 
 ### The end of a block
 
@@ -71,9 +121,20 @@ The parts, in this order, each with one blank before it:
 
 A type stands in the form of Go, from which this part of the compiler comes:
 
-{{dump ssa lists start in running/ssaabi.gl :: lists func | func(int) int | The first line for a function with the parameters `List<int>`, `any`, `Map<string, int>` and `fn(int) int`. `f64` is `float64`, `Array<int, 3>` is `[3]int`, and an `Option` of a pointer is the pointer.}}
+{{dump ssa lists start in running/ssaabi.gl :: lists func | func(int) int | The first line for a function with the parameters `List<int>`, `any`, `Map<string, int>` and `fn(int) int`.}}
 
-A type with a name is written as the name, with the last word of its package before it if it is from another one. Its size is not to be seen, nor whether it is a struct or a number. So **from a dump alone you know the kind and size of a type only if it is built in**. What a pass or the checker asks about others must come from somewhere else.
+{{check ssatext-types}}
+| Type | In a dump of the package `main` |
+| --- | --- |
+| `f32`, `u8`, `rawptr`, `any` | `float32`, `uint8`, `unsafe.Pointer`, `any` |
+| `List<string>`, `Array<u8, 3>` | `[]string`, `[3]uint8` |
+| `Map<string, int>`, `fn(int, f64) int` | `map[string]int`, `func(int, float64) int` |
+| `*Point`, `Point` | `*Point`, `Point` |
+| `Box<int>` | `Box[int]` |
+| `?int`, `?*Point` | `core.Option[int]`, `core.Option[*main.Point]` |
+| `(int, string)` | `struct { F0 int "gloss:\"tuple\""; F1 string "gloss:\"tuple\"" }` |
+
+A type with a name is written as the name, with the last word of its package before it if it is from another one. In the brackets behind a name the packages are written in full, that of the function too. A type's size is not to be seen, nor whether it is a struct or a number: an `Option` of a pointer is a single pointer, and the text does not say so. So **from a dump alone you know the kind and size of a type only if it is built in**. What a pass or the checker asks about others must come from somewhere else.
 
 ## Order
 
@@ -84,24 +145,29 @@ The values are in the order of `b.values` once they are scheduled. Before that, 
 ```pseudo | The values of a block that is not scheduled.
 order(b):
     write the phis, as b.values has them
-    repeat until all are written:
+    repeat until all of b.values
+           are written:
         for each v of b.values, in order:
             if v is written: go on
-            if every argument of v
-               that is in b is written:
+            if every argument a of v with
+               a.block = b is written:
                 write v
         if this round wrote none:
             write "dependency cycle!"
             write the rest as it stands
 ```
 
-A value that becomes possible in the middle of a round is written in the same round, if it stands further back in the list. The phis need no such care: each cycle of values goes through a phi.
+For example, let the list of a block be `v4`, `v3`, `v2`, `v5`, `v6`, where `v4` needs `v3` and `v2`, `v5` needs `v4`, and `v3` and `v6` need `v2`. The first round writes `v2` and then `v6`. The second writes `v3` alone, for it came to `v4` before that. The third writes `v4` and `v5`. The dump has `v2 v6 v3 v4 v5`.
+
+*Written* means written so far, in this block or one before it. In a function that is right, `a.block` is the block that has `a` in its list. In a broken one the two may differ, and then the field counts and not the list. A missing argument is not waited for.
+
+The phis need no such care: each cycle of values goes through a phi.
 
 This means that you cannot see from a dump how the list was. If you read one and write it again you get the same text, because the order that you have read is one that fits.
 
 ## DEAD
 
-A block that cannot be reached is marked at its first line, behind the ways in, and a value at the end. A dump marks these before the pass that removes them has run:
+A block that cannot be reached has ` DEAD` at the end of its first line, `b7: <- b5 DEAD`, and a value that nothing needs has it at the end of its own. A dump marks these before the pass that removes them has run:
 
 ```pseudo | What is reached, and which values count.
 reach:
@@ -113,14 +179,14 @@ live, once registers are given out:
     every value
 
 live, before that:
-    in each block that is reached mark
+    in each block that is reached, mark
         its controls
         every value whose operation has
           the flag call, hasSideEffects
           or nilCheck
         InlMark, if something is left of
           the function that it stands for
-    from each marked value v mark
+    from each marked value v, mark
         its arguments, but of a phi only
         those of ways in from blocks that
         are reached
@@ -128,11 +194,35 @@ live, before that:
 
 `InlMark` stands where the body of a called function was copied in. Whether anything is left of that body is known from the positions of all values, and the text has only their lines. So whoever reads a dump takes the mark of an `InlMark` as it is written.
 
-A store does not count by itself. It counts because the control of the last block is a memory, and that memory was made from it.
+An argument is followed even if no block has it in its list. A store does not count by itself. It counts because the control of the last block is a memory, and that memory was made from it.
 
 ## The names in parentheses
 
-The variables behind a value are collected from a table that has every variable, and sorted as text; the lines at the end are from a [list](values.md#names-of-variables). The two can differ. When a variable is cut into its parts it leaves the list, and stays in the table with the values that it had. Later such a value is removed, its number is used for another, and the dump says that this one is the variable:
+Two things of the function say [which values were which variable](values.md#names-of-variables): a table that has the values of every variable, and a list of the variables that count. The names in parentheses come from the table, and the lines at the end are the list:
+
+```pseudo | The names behind the value v, and the lines at the end.
+namesOf(v):
+    out <- empty
+    for each variable x of the table:
+        if v is among its values,
+           once or more often:
+            add x's text to out, once
+    sort out by its bytes
+    if out is not empty:
+        write " (", the texts with ", "
+              between two, ")"
+
+atEnd:
+    for each variable x of the list,
+            in the list's order:
+        write "name ", x's text, ": [",
+              all its values in order,
+              " " between two, "]"
+```
+
+The text of a variable is that of a slot: `x[int]`, or `s+8[int]` for a part. A variable can have the same value twice, `name x[int]: [v9 v9]`, and still stands behind `v9` once. But two variables may have the same text, for functions that were copied in have parameters of the same names. Then both are written: `(base[int], base[int])`. So do not remove equal texts.
+
+The table and the list can differ. When a variable is cut into its parts it leaves the list, and stays in the table with the values that it had. Later such a value is removed, its number is used for another, and the dump says that this one is the variable:
 
 {{dump ssa area regalloc :: v6 = FMOVDconst | s[Shape] | A constant 0 that is said to be the parameter `s`. The number 6 belonged to `s` once.}}
 
@@ -193,9 +283,28 @@ read(text):
     -- the numbers of uses
     for each argument and each control w:
         w.uses <- w.uses + 1
+    -- what the text does not say
+    f.allocated <- some value has a place
+    f.scheduled <- false
+    f.entry <- the block without ways in;
+        of several, the one with InitMem
+    the list of variables <- the lines at
+        the end
+    the table <- the same, and for each
+        name behind a value v that the
+        list does not explain, one more
+        variable with this text and the
+        one value v
 ```
 
-Two things that the text does not say are settled here. If a block leads to another one twice, the first of the two ways out is taken to be the first way in. In the library this is always so, but it could be otherwise. And the type of an operation with several results is written alike for a pair and for a list. It is a list if the operation is a call or `MakeResult`, and a pair with all others.
+A name behind `v` is explained if a variable of the list has this text and the value `v`. Of two equal texts behind `v` each needs a variable of its own.
+
+What the text does not say is settled so that writing gives the same text again.
+
+- **Whether registers are given out** decides which values are DEAD. After the pass that does it, one function of fifty still has no value with a place. It has only memory and calls, nothing in it is dead, and so the mistake does no harm.
+- **Whether the values are scheduled** cannot be seen. It need not be known for writing, for an order that fits comes out of `order(b)` as it went in. [The checker](checker.md) asks more of a scheduled function, so tell it which pass the dump is from.
+- **Two ways from one block to another.** The first of the two ways out is taken to be the first way in. In the library this is always so, but it could be otherwise.
+- **A pair or a list.** The type of an operation with several results is written alike for both. It is a list if the operation is a call or `MakeResult`, and a pair with all others.
 
 ## Testing your own
 
@@ -203,4 +312,4 @@ Two things that the text does not say are settled here. If a block leads to anot
 2. Compare the numbers of uses with a count, and both ends of each edge with each other: that is [the checker's](checker.md) first work.
 3. Mix the values of each block before you write. The text changes, and each argument must still stand before its use.
 
-The check of this site does the first for the functions of its programs after each pass on both machines. When this page was written it was also done with every function of the library and the runtime, 14,581 for arm64 and 14,597 for amd64, after five of the passes. There a writer that had the compiler's own lists gave the compiler's text too.
+The check of this site does the first and the third for the functions of its programs after each pass on both machines. When this page was written it was also done with every function of the library and the runtime, 14,581 for arm64 and 14,597 for amd64, after five of the passes. There a writer that had the compiler's own lists gave the compiler's text too.
