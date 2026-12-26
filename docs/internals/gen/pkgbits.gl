@@ -1,0 +1,641 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Chapter 3.1: the container of units and export data. This is a reader
+// and a writer of it, made from the chapter's pages. The check takes every
+// export file of the tree apart with them, puts it together again and
+// compares the bytes. The tables of numbers and of constants are run.
+
+import std.cmd.glossc.check;
+import std.cmd.glossc.importer;
+import std.cmd.glossc.unified;
+import std.crypto.sha256;
+import std.fmt;
+import std.fs;
+import std.io;
+import std.regex;
+import std.text;
+
+fn init() {
+	areas.push(Area(
+		name: "pkgbits",
+		checks: {
+			"pkgbits-uint": (s, t) => pkgbitsNumbers(t, n => pkgbitsUint(u64(n)), b => pkgbitsTaken(b).map(v => int(v))),
+			"pkgbits-int": (s, t) => pkgbitsNumbers(t, pkgbitsInt, b => pkgbitsTaken(b).map(pkgbitsSigned)),
+			"pkgbits-constants": pkgbitsConstants,
+			"pkgbits-versions": pkgbitsVersions,
+			"pkgbits-marks": pkgbitsMarks,
+		},
+		whole: [Whole(name: "the export data of the tree, taken apart and put together again", slow: true, run: s => {
+			val f = pkgbitsTree(s.lab)?;
+			s.notes.push(fmt.sprintf("the reader and the writer of 3.1 give the same bytes for %d files of export data (%d elements)", f.files, f.elements));
+			return Ok([]);
+		})],
+		dumps: {"pkgbits": pkgbitsDump},
+		measure: Some(pkgbitsMeasure),
+	));
+}
+
+// A PkgbitsElement is one element: a string has no references.
+struct PkgbitsElement {
+	refs: List<(int, int)>, // the section and the number of each
+	rest: Bytes, // its fields, or the bytes of the string
+}
+
+struct PkgbitsFile {
+	version: int,
+	flags: int,
+	sections: List<List<PkgbitsElement>>,
+}
+
+const pkgbitsMarkers = 1; // the flag
+
+// Numbers.
+
+fn pkgbitsUint(n: u64) Bytes {
+	var out: Bytes = [];
+	var x = n;
+	for x >= 0x80 {
+		out.push(u8(x & 0x7f) | 0x80);
+		x >>= 7;
+	}
+	out.push(u8(x));
+	return out;
+}
+
+fn pkgbitsInt(n: int) Bytes {
+	return pkgbitsUint(if n < 0 { ^(u64(n) << 1) } else { u64(n) << 1 });
+}
+
+fn pkgbitsSigned(u: u64) int {
+	return if u & 1 != 0 { ^int(u >> 1) } else { int(u >> 1) };
+}
+
+// pkgbitsVarint reads a number at a place, which it moves.
+fn pkgbitsVarint(b: Bytes, at: *int) Result<u64, string> {
+	var x: u64 = 0;
+	for i in 10 {
+		if *at >= len(b) {
+			return Err("the bytes end in a number");
+		}
+		val c = b[*at];
+		*at += 1;
+		if i == 9 && c > 1 {
+			return Err("a number of more than 64 bits");
+		}
+		x |= u64(c & 0x7f) << (7 * i);
+		if c < 0x80 {
+			return if c == 0 && i > 0 { Err("a number is longer than it has to be") } else { Ok(x) };
+		}
+	}
+	return Err("a number of more than ten bytes");
+}
+
+fn pkgbitsTaken(b: Bytes) Result<u64, string> {
+	var at = 0;
+	val x = pkgbitsVarint(b, &at)?;
+	return if at == len(b) { Ok(x) } else { Err("bytes are left over") };
+}
+
+fn pkgbitsFour(b: Bytes, at: int) int {
+	return int(b[at]) | int(b[at + 1]) << 8 | int(b[at + 2]) << 16 | int(b[at + 3]) << 24;
+}
+
+// The file.
+
+fn pkgbitsRead(b: Bytes) Result<PkgbitsFile, string> {
+	if len(b) < 56 {
+		return Err("the file is shorter than its header and the hash");
+	}
+	var f = PkgbitsFile(version: pkgbitsFour(b, 0), flags: pkgbitsFour(b, 4), sections: []);
+	if f.version != 4 || f.flags > 1 {
+		return Err(`version ${f.version}, flags ${f.flags}`);
+	}
+	val total = pkgbitsFour(b, 44);
+	val data = 48 + 4 * total;
+	if data + 8 > len(b) {
+		return Err("the ends of the elements go on after the file");
+	}
+	var i, start = 0, 0;
+	for s in 10 {
+		val end = pkgbitsFour(b, 8 + 4 * s);
+		if end < i {
+			return Err(`the section ${s} ends before it begins`);
+		}
+		var es: List<PkgbitsElement> = [];
+		for i < end {
+			val stop = pkgbitsFour(b, 48 + 4 * i);
+			if stop < start || data + stop + 8 > len(b) {
+				return Err(`the element ${i} ends at ${stop}`);
+			}
+			val e = b[data + start:data + stop].concat();
+			es.push(if s == 0 { PkgbitsElement(refs: [], rest: e) } else { pkgbitsElement(e, f.flags == pkgbitsMarkers)? });
+			start = stop;
+			i++;
+		}
+		f.sections.push(es);
+	}
+	if data + start + 8 != len(b) {
+		return Err("bytes between the last element and the hash");
+	}
+	if string(sha256.sum(b[:len(b) - 8])[:8]) != string(b[len(b) - 8:]) {
+		return Err("the last 8 bytes are not the hash");
+	}
+	for es in f.sections {
+		for e in es {
+			for r in e.refs {
+				if r.0 >= 10 || r.1 >= len(f.sections[r.0]) {
+					return Err(`a reference to ${r.0} ${r.1}`);
+				}
+			}
+		}
+	}
+	return Ok(f);
+}
+
+// pkgbitsElement splits the references from the rest.
+fn pkgbitsElement(b: Bytes, markers: bool) Result<PkgbitsElement, string> {
+	var at = 0;
+	val number: fn(?int) Result<int, string> = before => {
+		if markers {
+			for m in if val Some(m) = before { [m, 4] } else { [4] } {
+				if pkgbitsVarint(b, &at)? != u64(m) {
+					return Err(`the marker ${m} is missing in the references`);
+				}
+				for _ in int(pkgbitsVarint(b, &at)?) {
+					_ = pkgbitsVarint(b, &at)?;
+				}
+			}
+		}
+		return pkgbitsVarint(b, &at).map(n => int(n));
+	};
+	var refs: List<(int, int)> = [];
+	for _ in number(Some(8))? {
+		val k = number(Some(9))?;
+		refs.push((k, number(None)?));
+	}
+	return Ok(PkgbitsElement(refs: refs, rest: b[at:].concat()));
+}
+
+fn pkgbitsWrite(f: PkgbitsFile) Bytes {
+	var out: Bytes = [];
+	val four = (n: int) => {
+		out.push(u8(n), u8(n >> 8), u8(n >> 16), u8(n >> 24));
+	};
+	var ends: List<int> = [];
+	var data: Bytes = [];
+	four(f.version);
+	four(f.flags);
+	for s, es in f.sections {
+		for e in es {
+			if s > 0 {
+				data.push(...pkgbitsUint(u64(len(e.refs))));
+				for r in e.refs {
+					data.push(...pkgbitsUint(u64(r.0)));
+					data.push(...pkgbitsUint(u64(r.1)));
+				}
+			}
+			data.push(...e.rest);
+			ends.push(len(data));
+		}
+		four(len(ends));
+	}
+	for e in ends {
+		four(e);
+	}
+	out.push(...data);
+	out.push(...sha256.sum(out)[:8]);
+	return out;
+}
+
+// The writer.
+
+struct PkgbitsWriter {
+	sections: List<List<PkgbitsElement>>,
+	texts: Map<string, int>, // the number of each string
+	steps: List<List<string>>, // what was called, for the page
+}
+
+// A PkgbitsOpen is an element that is being written.
+struct PkgbitsOpen {
+	w: *PkgbitsWriter,
+	section: int,
+	index: int,
+	refs: List<(int, int)>,
+	places: Map<(int, int), int>, // the place of each in refs
+	rest: Bytes,
+}
+
+impl PkgbitsWriter {
+	fn new() *PkgbitsWriter {
+		var ss: List<List<PkgbitsElement>> = [];
+		for _ in 10 {
+			ss.push([]);
+		}
+		return &PkgbitsWriter(sections: ss, texts: {}, steps: []);
+	}
+
+	fn begin(&self, section: int) *PkgbitsOpen {
+		val i = len(self.sections[section]);
+		self.sections[section].push(PkgbitsElement(refs: [], rest: []));
+		self.steps.push(["", "begin", `${unitSections[section]} ${i}`, ""]);
+		return &PkgbitsOpen(w: self, section: section, index: i, refs: [], places: {}, rest: []);
+	}
+}
+
+impl PkgbitsOpen {
+	fn put(&self, what: string, given: string, b: Bytes) {
+		self.rest.push(...b);
+		self.w.steps.push([`${unitSections[self.section]} ${self.index}`, what, given, hexOf(b)]);
+	}
+
+	fn uint(&self, n: int) {
+		self.put(`uint ${n}`, "", pkgbitsUint(u64(n)));
+	}
+
+	fn bool(&self, b: bool) {
+		self.put(if b { "bool 1" } else { "bool 0" }, "", [if b { 1 } else { 0 }]);
+	}
+
+	fn place(&self, section: int, index: int) Bytes {
+		val r = (section, index);
+		if self.places.get(r).isNone() {
+			self.places[r] = len(self.refs);
+			self.refs.push(r);
+		}
+		return pkgbitsUint(u64(self.places[r]));
+	}
+
+	fn ref(&self, section: int, index: int) {
+		self.put(`ref ${unitSections[section]} ${index}`, "", self.place(section, index));
+	}
+
+	fn text(&self, s: string) {
+		var given = "";
+		if self.w.texts.get(s).isNone() {
+			val i = len(self.w.sections[0]);
+			self.w.sections[0].push(PkgbitsElement(refs: [], rest: Bytes(s)));
+			self.w.texts[s] = i;
+			given = `String ${i}`;
+		}
+		self.put("string " + text.quote(s), given, self.place(0, self.w.texts[s]));
+	}
+
+	fn finish(&self) {
+		self.w.sections[self.section][self.index] = PkgbitsElement(refs: self.refs, rest: self.rest);
+		self.w.steps.push([`${unitSections[self.section]} ${self.index}`, "finish", "", ""]);
+	}
+}
+
+// pkgbitsCalls writes the unit of running/pkgbits.gl by the calls that
+// chapter 3.1 shows, holds the file to the front end's, and gives them.
+fn pkgbitsCalls(want: Bytes) Result<string, string> {
+	val w = PkgbitsWriter.new();
+	val root, other = w.begin(1), w.begin(1);
+	val pkg = w.begin(3);
+	pkg.text("");
+	pkg.text("tau");
+	pkg.uint(0); // it imports nothing
+	pkg.finish();
+	root.ref(3, 0);
+	root.uint(1); // one object
+	val obj, ext, name, dict = w.begin(6), w.begin(7), w.begin(4), w.begin(8);
+	val file = w.begin(2);
+	file.text("tau.gl");
+	file.bool(true);
+	file.finish();
+	obj.bool(true); // it has a place: line 3, column 11
+	obj.ref(2, 0);
+	obj.uint(3);
+	obj.uint(11);
+	val typ = w.begin(5);
+	typ.uint(0); // TypeBasic
+	typ.uint(22); // an untyped float
+	typ.finish();
+	obj.bool(false); // the type is none of a type parameter
+	obj.ref(5, 0);
+	obj.bool(false); // the value is not complex
+	obj.uint(4); // ValBigRat
+	obj.text("\x9d");
+	obj.bool(false);
+	obj.text("\x19");
+	obj.bool(false);
+	obj.finish();
+	ext.finish();
+	name.ref(3, 0);
+	name.text("Tau");
+	name.uint(1); // ObjConst
+	name.finish();
+	for _ in 8 {
+		dict.uint(0);
+	}
+	dict.finish();
+	root.ref(6, 0);
+	root.uint(0);
+	root.finish();
+	for n in [0, 0, 4, 1] {
+		other.uint(n);
+	}
+	other.ref(6, 0);
+	other.uint(0);
+	other.uint(0);
+	other.finish();
+	val b = pkgbitsWrite(PkgbitsFile(version: 4, flags: 0, sections: w.sections));
+	if string(b) != string(want) {
+		return Err("the calls of 3.1 do not give the unit of running/pkgbits.gl");
+	}
+	return Ok(aligned([["element", "call", "number given", "bytes"], ...w.steps]));
+}
+
+// The tree's files.
+
+struct PkgbitsSum {
+	files: int,
+	elements: int,
+	bytes: int,
+	strings: int, // the strings, and their bytes
+	stringBytes: int,
+	refs: int, // the references, and their bytes with their number
+	refBytes: int,
+	short: int, // the references of two bytes
+	most: int, // the elements of the file that has the most
+}
+
+fn pkgbitsTree(lab: *Lab) Result<PkgbitsSum, string> {
+	val out = lab.command(lab.root, lab.host, "gloss", "list", "-deps", "-export", "-f", "{{if .Export}}{{.Export}}{{end}}", "gloss/...", "cmd/...").run().mapErr(e => "the packages of the tree: " + failure(e))?;
+	var sum = PkgbitsSum(files: 0, elements: 0, bytes: 0, strings: 0, stringBytes: 0, refs: 0, refBytes: 0, short: 0, most: 0);
+	for file in out.stdout.lines().filter(l => l != "") {
+		val b = unitformExport(file)?;
+		val f = pkgbitsRead(b).mapErr(e => `${file}: ${e}`)?;
+		if string(pkgbitsWrite(f)) != string(b) {
+			return Err(`${file}: the writer of 3.1 gives other bytes`);
+		}
+		var n = 0;
+		for s, es in f.sections {
+			n += len(es);
+			// Each string is there once.
+			var seen: Map<string, bool> = {};
+			for e in es {
+				if s == 0 {
+					if seen.get(string(e.rest)).isSome() {
+						return Err(`${file}: a string is there twice`);
+					}
+					seen[string(e.rest)] = true;
+					sum.strings++;
+					sum.stringBytes += len(e.rest);
+					continue;
+				}
+				sum.refs += len(e.refs);
+				sum.refBytes += len(pkgbitsUint(u64(len(e.refs))));
+				var once: Map<(int, int), bool> = {};
+				for r in e.refs {
+					val size = 1 + len(pkgbitsUint(u64(r.1)));
+					sum.refBytes += size;
+					if size == 2 {
+						sum.short++;
+					}
+					// Only a package that was copied has one twice.
+					if once.get(r).isSome() && s != 3 {
+						return Err(`${file}: an element of the section ${s} has a reference twice`);
+					}
+					once[r] = true;
+				}
+			}
+		}
+		sum.files++;
+		sum.elements += n;
+		sum.bytes += len(b);
+		sum.most = max(sum.most, n);
+	}
+	return if sum.files < 200 { Err(`the tree has ${sum.files} files of export data`) } else { Ok(sum) };
+}
+
+fn pkgbitsMeasure(root: string) Result<List<(string, string)>, string> {
+	val lab = newLab(root)?;
+	defer {
+		_ = fs.remove(path: lab.dir, recursive: true);
+	}
+	val s = pkgbitsTree(&lab)?;
+	val share = (n: int, of: int) => fmt.sprint((100 * n + of / 2) / of);
+	return Ok([
+		("pkgbits.files", grouped(s.files)),
+		("pkgbits.megabytes", fmt.sprintf("%.1f", f64(s.bytes) / 1e6)),
+		("pkgbits.elements", grouped(s.elements)),
+		("pkgbits.most", grouped(s.most)),
+		("pkgbits.endsShare", share(4 * s.elements, s.bytes)),
+		("pkgbits.refsShare", share(s.refBytes, s.bytes)),
+		("pkgbits.stringsShare", share(s.stringBytes, s.bytes)),
+		("pkgbits.refs", grouped(s.refs)),
+		("pkgbits.bytesPerRef", fmt.sprintf("%.1f", f64(s.refBytes) / f64(s.refs))),
+	]);
+}
+
+// The tables.
+
+// pkgbitsNumbers holds a table of numbers and their bytes, both ways.
+fn pkgbitsNumbers(t: Checked, write: fn(int) Bytes, read: fn(Bytes) Result<int, string>) Result<List<string>, string> {
+	var wrong: List<string> = [];
+	for r in t.table.rows {
+		val n = int.parse((one(r[0])?).replace("_", "")).mapErr(e => `${r[0]} is no number`)?;
+		val b = write(n);
+		if hexOf(b) != one(r[1])? {
+			wrong.push(`${n} is ${hexOf(b)}, and the page has ${r[1]}`);
+		}
+		if read(b)? != n {
+			wrong.push(`${hexOf(b)} is read as ${read(b)?}, and not as ${n}`);
+		}
+	}
+	return Ok(wrong);
+}
+
+// pkgbitsVersions holds the table of what a version adds and takes away.
+fn pkgbitsVersions(s: *Site, t: Checked) Result<List<string>, string> {
+	val src = sourceOf(s.root, "compiler/lib/internal/pkgbits/version.gl")?;
+	val list = (name: string) => {
+		var out: Map<string, string> = {};
+		val body = src.cut("var " + name + " = ").andThen(c => c.1.cut("});")).map(c => c.0).unwrap("");
+		for m in regex.must(`(\w+): +V(\d+),`).findAll(body) {
+			out[m.groupAt(1).unwrap("")] = m.groupAt(2).unwrap("");
+		}
+		return out;
+	};
+	val from, to = list("introduced"), list("removed");
+	val names = regex.must(`(?m)^\t(\w+): Field = \d+;`).findAll(src).map(m => m.groupAt(1).unwrap("")).collect();
+	if len(names) < 7 || !src.contains(`numVersions = 5;`) {
+		return Err("version.gl has other fields or versions than the page says");
+	}
+	return Ok(differ("the parts that depend on the version", t.table.rows.map(r => codeOf(r[0]).first().unwrap("?") + " " + r[1] + " " + r[2]).collect(), names.map(n => n + " " + from.get(n).unwrap("0") + " " + to.get(n).map(v => fmt.sprint(int.parse(v).unwrap(0) - 1)).unwrap("4")).collect()));
+}
+
+// pkgbitsMarks holds the numbers of the markers that the table names.
+fn pkgbitsMarks(s: *Site, t: Checked) Result<List<string>, string> {
+	val names = unitformSync(s.root)?;
+	var wrong: List<string> = [];
+	var n = 0;
+	for r in t.table.rows {
+		for m in regex.must("`(\\w+)` (\\d+)").findAll(r[1]) {
+			n++;
+			if names.get(int.parse(m.groupAt(2).unwrap("")).unwrap(0)) != m.groupAt(1) {
+				wrong.push(`the marker ${m.groupAt(0).unwrap("")} has another number`);
+			}
+		}
+	}
+	return Ok(if n < len(t.table.rows) { ["a row names no marker"] } else { wrong });
+}
+
+// pkgbitsUnit is the unit of a package that imports nothing but the
+// prelude.
+fn pkgbitsUnit(lab: *Lab, src: string) Result<Bytes, string> {
+	val dir = lab.place(programFile)?;
+	val cfg = fs.readText(fs.join(dir, lab.imports(programFile, machinesKnown[0])?)).mapErr(e => e.error())?;
+	return frontEnd.with(_ => {
+		val file = check.parseFile("tau.gl", src);
+		val look = (path: string) => {
+			val line = cfg.lines().find(l => l.startsWith("packagefile " + path + "=")).okOr(fmt.errorf("no export data for %s", path))?;
+			return fs.open(line.cut("=").unwrap(("", "")).1).map(f => {
+				val r: io.Reader = f;
+				return r;
+			}).mapErr(e => {
+				val err: error = e;
+				return err;
+			});
+		};
+		val pkg, info, diags = check.checkPackage("tau", [file], importer.newImporterWith(look));
+		if val Some(d) = diags.find(d => !d.warning) {
+			return Err(d.msg);
+		}
+		var b = io.Buffer();
+		unified.TrimPath = None;
+		unified.writeUnitTo(pkg, info, "", &b);
+		return Ok(b.bytes());
+	});
+}
+
+// pkgbitsConstants gives each constant of the table to the front end, and
+// compares the value in the unit with the row.
+fn pkgbitsConstants(s: *Site, t: Checked) Result<List<string>, string> {
+	var src = "package tau;\n\n";
+	for i, r in t.table.rows {
+		src += `pub const C${i}: ${one(r[1])?} = ${one(r[0])?};` + "\n";
+	}
+	val f = pkgbitsRead(pkgbitsUnit(s.lab, src)?)?;
+	val codes = unitformNumbers(s.root, unitformPublic, "CodeVal")?;
+	var have: List<string> = [];
+	for i, r in t.table.rows {
+		val object = f.sections[4].findIndex(e => e.refs.any(q => q.0 == 0 && string(f.sections[0][q.1].rest) == `C${i}`)).okOr(`the unit has no ${r[0]}`)?;
+		val e = f.sections[6][object];
+		// A place (a bool, a reference, a line, a column), a type (a bool
+		// and a reference), and the value: whether it is complex, a code.
+		var at = 0;
+		for _ in 6 {
+			_ = pkgbitsVarint(e.rest, &at)?;
+		}
+		val number: fn() Result<int, string> = () => pkgbitsVarint(e.rest, &at).map(n => int(n));
+		if number()? != 0 {
+			return Err(`${r[0]} is complex`);
+		}
+		val code = codes[number()?];
+		val row = (unitformRead(s.root, "unit-codes", unitformCodes(s.root)?)?).find(q => q.key == code).okOr(code)?;
+		var parts: List<string> = [];
+		for w in (codeOf(row.cells[2]).first().unwrap("")).words() {
+			val n = pkgbitsVarint(e.rest, &at)?;
+			parts.push(match w.cut(":").map(c => c.1).unwrap(w) {
+				"string" => text.quote(string(f.sections[0][e.refs[int(n)].1].rest)),
+				"int" => fmt.sprint(pkgbitsSigned(n)),
+				_ => fmt.sprint(n),
+			});
+		}
+		have.push(`${one(r[0])?} ${code} ${text.join(parts, " ")}`);
+		if at != len(e.rest) {
+			return Err(`${r[0]}: bytes are left over`);
+		}
+	}
+	return Ok(differ("the constants", t.table.rows.map(r => `${codeOf(r[0]).first().unwrap("")} ${codeOf(r[2]).first().unwrap("")} ${codeOf(r[3]).first().unwrap("")}`).collect(), have));
+}
+
+// The dumps.
+
+// pkgbitsDump: {{dump pkgbits file}}, the whole unit of running/pkgbits.gl;
+// {{dump pkgbits calls}}, how it is written;
+// and {{dump pkgbits marked Meta 0}}, an element of the running program's
+// export data written with sync markers, by the markers alone.
+fn pkgbitsDump(lab: *Lab, a: Asked) Result<string, string> {
+	if a.word(0) == "file" {
+		return pkgbitsWhole(pkgbitsUnit(lab, programSource("running/pkgbits.gl")?)?);
+	}
+	if a.word(0) == "calls" {
+		return pkgbitsCalls(pkgbitsUnit(lab, programSource("running/pkgbits.gl")?)?);
+	}
+	if a.word(0) != "marked" {
+		return Err("a dump of the container is file, calls, or marked, a section and a number");
+	}
+	val f = pkgbitsRead(unitformExport(lab.archive(a.program, a.machine, ["-d=syncframes=0"])?)?)?;
+	if f.flags != pkgbitsMarkers {
+		return Err("the export data has no markers");
+	}
+	val section = unitSections.indexOf(a.word(1)).okOr("a section")?;
+	val e = f.sections[section].get(int.parse(a.word(2)).unwrap(-1)).okOr("the number of an element")?;
+	val names = unitformSync(lab.root)?;
+	var rows: List<List<string>> = [];
+	var at = 0;
+	for at < len(e.rest) {
+		val from = at;
+		val m = int(pkgbitsVarint(e.rest, &at)?);
+		if m == 0 || m >= len(names) || pkgbitsVarint(e.rest, &at)? != 0 {
+			return Err(`${m} is no marker`);
+		}
+		val mark = hexOf(e.rest[from:at]);
+		val start = at;
+		val what = match names[m] {
+			"Bool" | "Uint64" => fmt.sprint(pkgbitsVarint(e.rest, &at)?),
+			"Int64" => fmt.sprint(pkgbitsSigned(pkgbitsVarint(e.rest, &at)?)),
+			_ => "",
+		};
+		rows.push([fmt.sprintf("%04x", from), mark, hexOf(e.rest[start:at]), names[m], what]);
+	}
+	return Ok(aligned(rows));
+}
+
+// pkgbitsWhole shows every byte of a small file.
+fn pkgbitsWhole(b: Bytes) Result<string, string> {
+	val f = pkgbitsRead(b)?;
+	var rows: List<List<string>> = [];
+	var at = 0;
+	val row = (n: int, what: string, value: string) => {
+		for var i = 0; i < n || i == 0; i += 8 {
+			rows.push([fmt.sprintf("%04x", at + i), hexOf(b[at + i:at + min(i + 8, n)]), if i == 0 { what } else { "" }, if i == 0 { value } else { "" }]);
+		}
+		at += n;
+	};
+	row(4, "version", fmt.sprint(f.version));
+	row(4, "flags", fmt.sprint(f.flags));
+	for s in unitSections {
+		row(4, "end of " + s, fmt.sprint(pkgbitsFour(b, at)));
+	}
+	for s, es in f.sections {
+		for i in len(es) {
+			row(4, `end of ${unitSections[s]} ${i}`, fmt.sprint(pkgbitsFour(b, at)));
+		}
+	}
+	for s, es in f.sections {
+		for i, e in es {
+			val name = `${unitSections[s]} ${i}`;
+			if s == 0 {
+				row(len(e.rest), name, text.quote(string(e.rest)));
+				continue;
+			}
+			row(1, name, `references: ${len(e.refs)}`);
+			for j, r in e.refs {
+				row(2, "", `${j}: ${unitSections[r.0]} ${r.1}`);
+			}
+			if len(e.rest) > 0 {
+				row(len(e.rest), "", "its fields");
+			}
+		}
+	}
+	row(8, "fingerprint", "");
+	return if at == len(b) { Ok(aligned(rows)) } else { Err("not every byte was shown") };
+}
