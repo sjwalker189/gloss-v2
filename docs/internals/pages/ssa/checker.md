@@ -32,7 +32,7 @@ Each table below has its rules in the order in which they are asked. In the firs
 Three words are used on the whole page:
 
 - A value or a type is a **memory** if the type is `mem`, or a pair whose second part is `mem`, or a list of results whose last is `mem`. So a call is a memory, and so are `MakeResult` and an atomic load, whose type is `uint32,mem`.
-- A **pointer** is what is one address: a pointer, a map, a channel, a function or a `rawptr`. A struct with a pointer in it is none.
+- A **pointer** is what is one address: a `*T`, a map, a channel, a function or a `rawptr`. A struct with a pointer in it is none.
 - A type with a name counts as what it is made from: a `type Weight f64` is a floating-point number. Only where a row says *itself* it must be that very type.
 
 ## Blocks and edges
