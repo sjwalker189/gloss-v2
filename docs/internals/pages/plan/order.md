@@ -36,7 +36,7 @@ A compiler, a linker and a runtime are of use only together. Written in one go t
 
 ## The milestones
 
-The chapters stand in the order in which you build: none of them builds on a later one. A milestone is a place in that order. *Its own chapters* are those after the milestone before it, and *they build on* the earlier ones that they name as known. The table is for `darwin/arm64`; [your machine](#your-machine) may change a few. A number without a link is a chapter that is planned.
+The chapters stand in the order in which you build: none of them builds on a later one. A milestone is a place in that order: *after* the chapters that its row names. *Its own chapters* are those after the milestone before it, and *they build on* the earlier ones that they name as known. The table is for `darwin/arm64`; [your machine](#your-machine) may change a few. A number without a link is a chapter that is planned.
 
 {{table plan-milestones}}
 
@@ -90,7 +90,7 @@ needed(c):  -- is the chapter c for you?
 
 end(m):     -- the last place of m
     e <- the last place of the chapters
-         that m names in its row
+         under "After" in m's row
     for each place i after e, in order:
         if a T stands there: e <- i
         else if it is marked required:
@@ -119,7 +119,7 @@ near(m):
 
 What the steps rest on:
 
-- The chapters T are about testing, and stand after the stage that they test. `end` takes them into the milestone although its row does not name them: [[T.3 => T.3]], on testing SSA, belongs to M5. The chapters that `end` steps over on its way to one are optional, and `needed` leaves them out again.
+- The chapters T are about testing, and stand after the stage that they test. `end` takes them into the milestone although "After" does not name them: [[T.3 => T.3]], on testing SSA, belongs to M5. The chapters that `end` steps over on its way to one are optional, and `needed` leaves them out again.
 - `needed` is not asked for the chapters that `near` adds. It would change nothing: no required chapter builds on an optional one, and the site's check holds the plan to that.
 - No chapter builds on a later one, for any target. So the order of the list is one in which the result can be read.
 - The replacement is looked up once. The one in the place of a chapter is never passed over itself.
