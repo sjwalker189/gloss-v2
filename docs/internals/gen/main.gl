@@ -73,11 +73,79 @@ struct Watch {
 
 impl Watch {
 	fn say(&self, what: string) {
-		if self.on {
-			fmt.eprintf("%6d ms  %s\n", time.since(self.last).millis(), what);
-		}
+		self.took(self.last, what);
 		self.last = time.now();
 	}
+
+	// took is for what runs beside other things.
+	fn took(self, from: time.Instant, what: string) {
+		if self.on {
+			fmt.eprintf("%6d ms  %s\n", time.since(from).millis(), what);
+		}
+	}
+}
+
+// sideBySide is how many checks run at once: one for each processor, and
+// some more on a small machine, for many wait for a tool that they run.
+fn sideBySide() int {
+	return min(max(os.cpus(), 4), 8);
+}
+
+// A Specimen is what came of the pages of specimen/.
+struct Specimen {
+	files: Map<string, string>,
+	wrong: List<string>,
+	skipped: List<string>,
+}
+
+// A Job is a check that runs beside the others.
+struct Job {
+	name: string,
+	slow: bool,
+	run: fn(*Site) Result<List<string>, string>,
+}
+
+// jobsOf is the checks of the site, or those that the pages asked for
+// need: the ones of their tables, and each Whole that covers something on
+// them. It adds to left what -quick leaves out. The slow ones come first,
+// so that none is left to run alone at the end.
+fn jobsOf(site: *Site, only: List<string>, quick: bool, left: *List<string>) List<Job> {
+	var jobs: List<Job> = [];
+	for p in site.pages {
+		if (len(only) == 0 || only.contains(p.file)) && p.blocks.any(b => match b {
+			Table(t) => t.check != "",
+			_ => false,
+		}) {
+			jobs.push(Job(name: `the tables of ${p.file}`, slow: false, run: s => Ok(s.checkTables(p.file))));
+		}
+	}
+	val there = if len(only) > 0 { site.pages.filter(p => only.contains(p.file)).flatMap(p => shownBy(p)).collect() } else { [] };
+	for a in areas.sortedBy((a, b) => text.compare(a.name, b.name)) {
+		for w in a.whole {
+			if len(only) > 0 && !w.covers.concat(w.holds, a.adds()).any(n => there.contains(n)) {
+				continue;
+			}
+			if quick && w.slow {
+				(*left).push(w.name);
+				continue;
+			}
+			jobs.push(Job(name: w.name, slow: w.slow, run: w.run));
+		}
+	}
+	return jobs.filter(j => j.slow).collect().concat(jobs.filter(j => !j.slow).collect());
+}
+
+// shownBy is what a page has of the areas: the names of its tables,
+// checks, directives, fences and stages.
+fn shownBy(p: Page) List<string> {
+	return p.blocks.flatMap(b => match b {
+		Table(t) => [t.check.words().first().unwrap("")],
+		Fence(info, _) => [info.words().first().unwrap("")],
+		Directive("table", args) => [args.cut("|").unwrap((args, "")).0.trim()],
+		Directive("dump", args) => [args.words().first().unwrap("")],
+		Directive(name, _) => [name],
+		_ => [],
+	}).filter(n => n != "").collect();
 }
 
 // work does what the arguments ask, and returns the exit status.
@@ -120,52 +188,59 @@ fn work(args: Args, root: string, lab: *Lab) int {
 	if len(only) > 0 && (args.check || args.out == "") {
 		return fail("-page is for looking at a page: it needs -out DIR, and -check wants them all");
 	}
+	site.makeTables(only);
+	watch.say("the tables made from the source");
 	val shown = site.render(only);
 	watch.say("the pages");
 	var wrong = clash.concat(areaNames("gen"), site.errors);
-	wrong.push(...site.checkTables(only));
-	watch.say("the tables' own checks");
 	if len(only) == 0 {
 		wrong.push(...site.missedRows(), ...strayData(known));
 		wrong.push(...missingHelpers(root, site.quotes, site.pages));
 	}
+	// The checks run side by side, each with a Site of its own, and beside
+	// them the specimen is made, which has one of everything a page may
+	// hold. It is made as the site is, into site/specimen/, and no page of
+	// the site leads there. What they say comes in the order of the areas.
+	val specimen = sync.spawn(() => {
+		if len(only) > 0 {
+			return Ok<?Specimen, string>(None);
+		}
+		val quiet = &Watch(on: false, last: time.now());
+		val s = build(args, root, lab, known, "specimen", quiet)?;
+		val files = s.render([]).files;
+		val wrong = s.errors.map(e => e.replace("pages/", "specimen/")).collect().concat(s.checkTables(""));
+		watch.took(quiet.last, "the specimen");
+		return Ok(Some(Specimen(files: files, wrong: wrong, skipped: s.skippedRuns())));
+	});
 	var left: List<string> = [];
-	for a in areas.sortedBy((a, b) => text.compare(a.name, b.name)) {
-		for w in a.whole {
-			// With -page, only the checks of tables that the pages have.
-			if len(only) > 0 && !site.pages.any(p => only.contains(p.file) && p.blocks.any(b => match b {
-				Table(t) => w.holds.contains(t.check.words().first().unwrap("")),
-				_ => false,
-			})) {
-				continue;
-			}
-			if args.quick && w.slow {
-				left.push(w.name);
-				continue;
-			}
-			match (w.run)(&site) {
-				Ok(es) => wrong.push(...es),
-				Err(e) => wrong.push(`${w.name}: ${e}`),
-			}
-			watch.say(w.name);
-		}
-	}
-	// The specimen, which has one of everything a page may hold, is made
-	// as the site is, into site/specimen/. No page of the site leads there.
+	val jobs = jobsOf(&site, only, args.quick, &left);
+	val done = sync.mapAll(jobs, j => {
+		val from = time.now();
+		val mine = site.apart();
+		val said = match (j.run)(mine) {
+			Ok(es) => es,
+			Err(e) => [`${j.name}: ${e}`],
+		};
+		watch.took(from, j.name);
+		return Ok<(List<string>, List<string>), string>((said.concat(mine.errors), mine.notes));
+	}, sideBySide()).unwrap([]);
 	val skipped = site.skippedRuns();
-	if len(only) == 0 {
-		match build(args, root, lab, known, "specimen", watch) {
-			Ok(s) => {
-				skipped.push(...s.skippedRuns().map(w => w + ", in the specimen").collect());
-				for f, body in s.render([]).files {
-					shown.files["specimen/" + f] = body;
-				}
-				wrong.push(...s.errors.map(e => e.replace("pages/", "specimen/")).collect(), ...s.checkTables([]));
-			},
-			Err(e) => wrong.push(e.replace("pages/", "specimen/")),
-		}
-		watch.say("the specimen");
+	for d in done {
+		wrong.push(...d.0);
+		site.notes.push(...d.1);
 	}
+	match specimen.wait() {
+		Ok(Some(s)) => {
+			skipped.push(...s.skipped.map(w => w + ", in the specimen").collect());
+			for f, body in s.files {
+				shown.files["specimen/" + f] = body;
+			}
+			wrong.push(...s.wrong);
+		},
+		Ok(None) => {},
+		Err(e) => wrong.push(e.replace("pages/", "specimen/")),
+	}
+	watch.say("all checks, and the specimen");
 	if len(wrong) > 0 {
 		var said: Map<string, bool> = {};
 		for w in wrong {
@@ -243,18 +318,58 @@ fn build(args: Args, root: string, lab: *Lab, known: Known, dir: string, watch: 
 	watch.say(`reading ${dir}/, and the stages of the running program`);
 	val runs, badRuns = runsOf(pages);
 	wrong.push(...badRuns);
-	val ran = if args.page == "" { runAll(lab, runs, args.quick) } else {
-		// (Only those of the pages asked for: the others count as not run.)
-		val some = args.page.split(",").map(s => slugOfFile(s.trim())).collect();
-		runAll(lab, runs.map(r => if some.contains(r.page) { r } else { Run(...r, needs: [notAsked]) }).collect(), args.quick)
-	};
-	if len(runs) > 0 {
-		watch.say(`${len(runs)} blocks of commands`);
-	}
-	val site = Site(root: root, groups: shownGroups, pages: pages, known: known, lab: lab, lexer: lexer, machines: machines, stages: stages, measured: measured, coverage: readCoverage()?, terms: terms, ran: ran, others: if dir == "pages" { [] } else { inOrder }, errors: wrong);
-	site.warm(args.page);
+	// (With -page only those of the pages asked for: the others count as
+	// not run.)
+	val some = args.page.split(",").map(s => slugOfFile(s.trim())).collect();
+	val asked = if args.page == "" { runs } else { runs.map(r => if some.contains(r.page) { r } else { Run(...r, needs: [notAsked]) }).collect() };
+	val running = sync.spawn(() => runAll(lab, asked, args.quick));
+	warm(lab, known, pages, args.page);
 	watch.say("the dumps");
-	return Ok(site);
+	val ran = running.wait();
+	if len(runs) > 0 {
+		watch.say(`${len(runs)} blocks of commands, begun with the dumps`);
+	}
+	return Ok(Site(root: root, groups: shownGroups, pages: pages, known: known, lab: lab, lexer: lexer, machines: machines, stages: stages, measured: measured, coverage: readCoverage()?, terms: terms, ran: ran, others: if dir == "pages" { [] } else { inOrder }, errors: wrong));
+}
+
+// warm makes the dumps that the pages show, and the sizes that their
+// layouts are held to, many at once. Those that fail are reported where
+// they stand.
+fn warm(lab: *Lab, known: Known, pages: List<Page>, only: string) {
+	var asked: List<Asked> = [];
+	var held: List<Held> = [];
+	for p in pages {
+		if only != "" && !only.split(",").any(o => o.trim() == p.file) {
+			continue;
+		}
+		for b in p.blocks {
+			if val Directive(name, args) = b {
+				if name == "dump" || name == "flow" {
+					val spec = cells(args)[0].split(" :: ").first().unwrap("").trim();
+					if val Ok(a) = readAsked(if name == "flow" { "ssa " + spec } else { spec }) {
+						asked.push(a);
+					}
+				}
+			}
+			if val Fence(info, _) = b {
+				if val Some(h) = readHeld(info.cut("|").unwrap((info, "")).0) {
+					if info.startsWith("layout ") && h.sizes {
+						held.push(h);
+					}
+				}
+			}
+		}
+	}
+	_ = sync.mapAll(asked, a => {
+		if val Some(make) = known.dumps.get(a.stage) {
+			_ = lab.once("dump " + a.key(), () => make(lab, a));
+		}
+		return Ok<int, string>(0);
+	}, 8);
+	_ = sync.mapAll(held, h => {
+		_ = lab.sizesOf(h.file, h.on);
+		return Ok<int, string>(0);
+	}, 4);
 }
 
 // A Rendered is the files of the site, and its text.
@@ -264,47 +379,6 @@ struct Rendered {
 }
 
 impl Site {
-	// warm makes the dumps that the pages show, and the sizes that their
-	// layouts are held to, many at once. Those that
-	// fail are reported where they stand.
-	fn warm(&self, only: string) {
-		var asked: List<Asked> = [];
-		var held: List<Held> = [];
-		for p in self.pages {
-			if only != "" && !only.split(",").any(o => o.trim() == p.file) {
-				continue;
-			}
-			for b in p.blocks {
-				if val Directive(name, args) = b {
-					if name == "dump" || name == "flow" {
-						val spec = cells(args)[0].split(" :: ").first().unwrap("").trim();
-						if val Ok(a) = readAsked(if name == "flow" { "ssa " + spec } else { spec }) {
-							asked.push(a);
-						}
-					}
-				}
-				if val Fence(info, _) = b {
-					if val Some(h) = readHeld(info.cut("|").unwrap((info, "")).0) {
-						if info.startsWith("layout ") && h.sizes {
-							held.push(h);
-						}
-					}
-				}
-			}
-		}
-		val known, lab = self.known, self.lab;
-		_ = sync.mapAll(asked, a => {
-			if val Some(make) = known.dumps.get(a.stage) {
-				_ = lab.once("dump " + a.key(), () => make(lab, a));
-			}
-			return Ok<int, string>(0);
-		}, 8);
-		_ = sync.mapAll(held, h => {
-			_ = lab.sizesOf(h.file, h.on);
-			return Ok<int, string>(0);
-		}, 4);
-	}
-
 	// render makes the pages, or those of the files that are named.
 	fn render(&self, only: List<string>) Rendered {
 		var files: Map<string, string> = {};
@@ -365,11 +439,23 @@ impl Site {
 		return Rendered(files: files, text: all.string());
 	}
 
-	// checkTables runs the check that each table asks for.
-	fn checkTables(&self, only: List<string>) List<string> {
+	// apart is the site for a check that runs beside others. What such a
+	// check adds to is its own: the errors, the notes, and the tables that
+	// no page shows. All else is only read.
+	fn apart(self) *Site {
+		var made: Map<string, Full> = {};
+		for k, t in self.made {
+			made[k] = t;
+		}
+		return &Site(...self, errors: [], notes: [], quotes: [], linked: {}, codeLinks: [], made: made, failed: [...self.failed], shownRows: {});
+	}
+
+	// checkTables runs the check that each table asks for, of one page or
+	// of all.
+	fn checkTables(&self, only: string) List<string> {
 		var wrong: List<string> = [];
 		for p in self.pages {
-			if len(only) > 0 && !only.contains(p.file) {
+			if only != "" && only != p.file {
 				continue;
 			}
 			for b in p.blocks {
