@@ -1,0 +1,538 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// What the pages of 3.10, 3.11 and 5.1 show, and what they are held to:
+// the steps of these pages are in gen/backendqueue.gl, backendargs.gl,
+// backendsay.gl, backendhash.gl, backendtimes.gl, backendprint.gl and
+// backendsym.gl.
+
+import std.fmt;
+import std.fs;
+import std.sync;
+import std.text;
+
+fn init() {
+	areas.push(Area(
+		name: "backend",
+		dumps: {"backend": backendshowDump},
+		// (Long names would leave a phone no room for what is said of them.)
+		style: `
+@media (max-width: 640px) {
+	:is(#the-package-as-a-whole, #attributes) + p + .wide td code { overflow-wrap: anywhere; }
+	:is(#the-package-as-a-whole, #attributes) + p + .wide :is(th, td) { padding: 7px 8px; }
+	#the-package-as-a-whole + p + .wide td:first-child { min-width: 124px; }
+	#the-package-as-a-whole + p + .wide td:nth-child(2) { min-width: 110px; }
+	#attributes + p + .wide td:nth-child(2) { min-width: 78px; }
+	#attributes + p + .wide td:last-child { min-width: 112px; }
+	:is(#times, #the-log-of-optimizations) ~ .wide td code { overflow-wrap: anywhere; }
+	#the-log-of-optimizations ~ .wide td:nth-child(2) { min-width: 104px; }
+}
+`,
+		directives: {"backend-workers": backendshowWorkers},
+		checks: {
+			"backend-phases": (s, t) => Ok([]), // held together, by the check below
+			"backend-timed": backendshowTimed,
+			"backend-packages": backendshowPackages,
+			"backend-refused": backendshowRefused,
+			"backend-starts": backendshowStarts,
+			"backend-patterns": backendshowPatterns,
+			"backend-hashes": backendshowSettings,
+		},
+		whole: [
+			Whole(name: "every call of the back end's Main, by the tables of 3.10", covers: ["backend-phases"], run: backendshowPhases),
+			Whole(name: "the order in which functions are compiled, by the pages' queue", covers: ["backend"], slow: true, run: backendshowOrder),
+			Whole(name: "command lines, by the pages and by the compiler", covers: ["backend-refused"], slow: true, run: backendshowLines),
+			Whole(name: "the places that a hash chooses, by the pages and by the compiler", covers: ["backend-patterns"], slow: true, run: backendshowHashes),
+			Whole(name: "the order of the compiler's messages, and its times", covers: ["backend-timed"], run: backendshowMessages),
+		],
+	));
+}
+
+const backendshowOwn = "running/backend.gl";
+
+fn backendshowDump(lab: *Lab, a: Asked) Result<string, string> {
+	match a.word(0) {
+		"order" => return Ok(backendqueueText(backendqueueSeen(output(lab, a, ["-W=2", "-S", "-v"])?))),
+		"abstract" => {
+			// The instructions as the back end hands them to its assembler.
+			val names = a.linkNames(a.path(lab)?, a.word(1));
+			var out: List<string> = [];
+			var in_ = false;
+			for l in (output(lab, a, ["-S", "-v"])?).lines() {
+				if val Some(rest) = l.cutPrefix("obj: ") {
+					if rest.contains("\tTEXT\t") {
+						in_ = names.any(n => rest.contains(`TEXT` + "\t" + n + "(SB)"));
+					}
+					if in_ {
+						out.push(rest);
+					}
+				}
+			}
+			return if len(out) == 0 { Err(`no instructions of ${a.word(1)}`) } else { Ok(movesLines(a, text.join(out, "\n") + "\n")) };
+		}
+		"times" => {
+			// The times are never the same twice.
+			val number = regexOf(`(  *)([0-9.]+)( ns/op| %| funcs/s)`);
+			return Ok(text.join((backendshowBench(lab, a)?).lines().filter(l => l.startsWith("Benchmark")).map(l => number.replaceWith(l, m => m.groupAt(1).unwrap("") + moves(m.groupAt(2).unwrap("")) + m.groupAt(3).unwrap("")) + "\n"), ""));
+		}
+		"hash" => return output(lab, a, ["-d=fmahash=" + a.word(1)]),
+		"producer" => {
+			val ls = (output(lab, a, ["-S"])?).lines().collect();
+			val i = ls.findIndex(l => l.startsWith("go:cuinfo.producer.")).okOr("no note of the flags")?;
+			var to = i + 1;
+			for to < len(ls) && ls[to].startsWith("\t") {
+				to++;
+			}
+			return Ok(text.join(ls[i:to], "\n") + "\n");
+		}
+		_ => return Err("backend order, backend abstract FUNC, backend times, backend hash PATTERN or backend producer"),
+	}
+}
+
+fn backendshowBench(lab: *Lab, a: Asked) Result<string, string> {
+	val file = fs.join(lab.dir, "backend-bench." + a.machine.replace("/", "."));
+	return lab.once("backend bench " + a.machine + a.program, () => {
+		_ = lab.compile(a.program, a.machine, ["-bench=" + file], [])?;
+		return fs.readText(file).mapErr(e => e.error());
+	});
+}
+
+// backendshowWorkers draws several workers at the functions of a program's
+// first round: {{backend-workers 2 in FILE | CAPTION}}.
+fn backendshowWorkers(s: *Site, args: string) Shown {
+	val made: Result<Shown, string> = (() => {
+		val what, caption = args.cut(" | ").okOr("a number, in and a program, | and a caption")?;
+		val a = readAsked("backend " + what)?;
+		val n = int.parse(a.word(0)).mapErr(_ => "how many workers?")?;
+		val turns = backendqueueWorkers(backendqueueRound(backendqueueSeen(output(s.lab, a, ["-W=2", "-S", "-v"])?), 0).0, n);
+		var times: List<int> = [];
+		for t in turns {
+			for at in [t.from, t.to] {
+				if !times.contains(at) {
+					times.push(at);
+				}
+			}
+		}
+		times = times.sortedBy((a, b) => a - b);
+		var lanes: List<string> = [];
+		for w in n {
+			lanes.push(`worker ${w + 1}`);
+		}
+		var body = "lanes " + text.join(lanes, " | ") + "\n";
+		for at in times[:len(times) - 1] {
+			body += `${at}`;
+			for w in n {
+				body += " | " + (match turns.find(t => t.worker == w && t.from <= at && at < t.to) { Some(t) => if t.from == at { "`" + t.name + "`" } else { "\"" }, None => "" });
+			}
+			body += "\n";
+		}
+		val drawn = timelineOf(s, Fenced(args: "", body: body, caption: ""))?;
+		return Ok<Shown, string>(s.captioned("listing", [drawn], caption));
+	})();
+	return match made { Ok(x) => x, Err(e) => s.bad(`{{backend-workers ${args}}}: ${e}`) };
+}
+
+const backendshowMain = "compiler/lib/backend/gc/main.gl";
+
+// What Main calls that is no step: conversions, builtins, questions, and
+// the errors that end it.
+const backendshowNoSteps = ["i64", "u64", "len", "append", "log.fatalf", "base.fatalf", "osfile.getenv", "n.op", "n.Type", "flag.args", "makePos", "src.newFileBase", "ir.matchAstDump", "ir.astDump", "ir.funcName", "ir.Package", "objabi.lookupPkgSpecial", "bufstream.newWriter", "handlePanic", "base.timer.start", "base.timer.stop", "base.timer.addEvent"];
+
+fn backendshowPhases(s: *Site) Result<List<string>, string> {
+	val code = quoted(s.root, backendshowMain, "Main")?;
+	val bare = regexOf(`"[^"\n]*"`).replace(regexOf(`(?m)//.*$`).replace(code.cut("{\n").unwrap(("", "")).1, ""), `""`);
+	var source: List<string> = [];
+	for m in regexOf(`(^|[^\w.])([A-Za-z_]\w*(?:\.\w+)*)\(`).findAll(bare) {
+		val name = m.groupAt(2).unwrap("");
+		if !backendshowNoSteps.contains(name) && (len(source) == 0 || source[len(source) - 1] != name) {
+			source.push(name);
+		}
+	}
+	var page: List<string> = [];
+	for r in rowsOf(s.pages, "backend-phases")? {
+		page.push(...codeOf(r[0]));
+	}
+	for i in max(len(source), len(page)) {
+		val a, b = source.get(i).unwrap("nothing more"), page.get(i).unwrap("nothing more");
+		if a != b {
+			return Ok([`the step ${i + 1} of Main is ${a}, and the pages have ${b}`]);
+		}
+	}
+	s.notes.push(`the tables of 3.10 have the ${len(page)} steps of Main in its order`);
+	return Ok([]);
+}
+
+// backendshowPackages holds a table of path, name and prefix to the
+// packages that Main makes.
+fn backendshowPackages(s: *Site, t: Checked) Result<List<string>, string> {
+	val code = quoted(s.root, backendshowMain, "Main")?;
+	var source: List<string> = [];
+	for m in regexOf(`(?m)^\t(\S+) = types\.newPkg\((\S+), "(.*?)"\)`).findAll(code) {
+		val path = m.groupAt(2).unwrap("").replace(`"`, "").replace("base.ctxt.pkgpath", "-p");
+		val prefix = code.cut("\t" + m.groupAt(1).unwrap("") + `.prefix = "`).map(c => c.1.cut(`"`).unwrap(("", "")).0).unwrap(if path == "-p" { "" } else { path });
+		if path == "-p" {
+			source.push("-p, , ");
+			continue;
+		}
+		source.push(`${path}, ${m.groupAt(3).unwrap("")}, ${prefix}`);
+	}
+	val listed = t.table.rows.map(r => text.join(r[:3].map(c => codeOf(c).first().unwrap("")), ", ")).collect();
+	return Ok(differ("the packages", listed, source));
+}
+
+// backendshowTimed holds a table of the names in -bench to a run.
+fn backendshowTimed(s: *Site, t: Checked) Result<List<string>, string> {
+	val said = backendshowBench(s.lab, readAsked("backend times")?)?;
+	val names = regexOf(`(?m)^BenchmarkCompile:main:(\S+)`).findAll(said).map(m => m.groupAt(1).unwrap("")).collect();
+	val listed = t.table.rows.map(r => codeOf(r[0]).first().unwrap("")).collect();
+	return Ok(if fmt.sprint(names) == fmt.sprint(listed) { [] } else { [`-bench writes ${names}, and the page has ${listed}`] });
+}
+
+fn backendshowOrder(s: *Site) Result<List<string>, string> {
+	val lab = s.lab;
+	var jobs: List<(string, string)> = [];
+	for of in [programFile, backendshowOwn, "running/regalloc.gl", "gloss/std/text", "gloss/std/json"] {
+		for m in ["linux/arm64", "linux/amd64"] {
+			jobs.push((of, m));
+		}
+	}
+	val flags: List<string> = ["-W=2", "-S", "-v"];
+	val one = (j: (string, string)) => {
+		val a = readAsked(`backend order on ${j.1} ${if j.0.endsWith(".gl") { "in" } else { "of" }} ${j.0}`)?;
+		return output(lab, a, flags).map(o => (j.0, backendqueueSeen(o)));
+	};
+	var wrong: List<string> = [];
+	var rounds, functions = 0, 0;
+	for got in sync.mapAll(jobs, j => Ok<Result<(string, List<BackendqueueSeen>), string>, string>(one(j)), 3)? {
+		val r = match got {
+			Ok(r) => r,
+			Err(e) => {
+				wrong.push(e);
+				continue;
+			}
+		};
+		val bad, n, f = backendqueueHolds(r.1);
+		if n < 1 {
+			wrong.push(`${r.0}: no functions were seen`);
+		}
+		wrong.push(...bad.map(b => `${r.0}: ${b}`).collect());
+		rounds += n;
+		functions += f;
+	}
+	// A rule that is broken has to be seen.
+	val seen = backendqueueSeen(output(lab, readAsked("backend order in " + backendshowOwn)?, flags.concat([]))?);
+	val at = seen.findIndex(x => x.compiled).unwrap(0);
+	for i in [at, at + 1] {
+		var other = seen.concat([]);
+		other[i], other[i + 1] = other[i + 1], other[i];
+		if len(backendqueueHolds(other).0) == 0 {
+			wrong.push(`the order of ${seen[i].name} and ${seen[i + 1].name} is changed, and nothing is noticed`);
+		}
+	}
+	// The descriptors of types, each behind those that it refers to.
+	var references = 0;
+	for of in ["in " + programFile, "in running/maps.gl", "of gloss/std/json", "of gloss/std/text"] {
+		val r = backendlistReader(s.root, "arm64")?;
+		var types: List<BackendprintSymbol> = [];
+		var piece: List<string> = [];
+		for l in (output(lab, readAsked("backend order " + of)?, ["-S"])? + "\nend").split("\n") {
+			if l.startsWith("\t") {
+				piece.push(l);
+				continue;
+			}
+			if len(piece) > 0 && regexOf(`^type:[^.]`).matches(piece[0]) {
+				types.push(backendlistRead(r, piece, 1)?);
+			}
+			piece = [l];
+		}
+		val bad, n = backendqueueDescriptors(types);
+		wrong.push(...bad[:min(len(bad), 3)]);
+		references += n;
+		// (Turned round, nearly all of them are wrong.)
+		if n > 0 && len(backendqueueDescriptors(types.reverse().collect()).0) == 0 {
+			wrong.push(`${of}: descriptors in another order are not noticed`);
+		}
+	}
+	if references < 100 {
+		wrong.push(`only ${references} references between descriptors were seen`);
+	}
+	// One worker and several make the same package.
+	val dir = lab.place(backendshowOwn)?;
+	var made: List<string> = [];
+	for n in [1, 2, 7] {
+		val file = fs.join(dir, `backend-workers${n}.a`);
+		lab.compiler(dir, "linux/arm64", "main", dir + "=>", lab.imports(backendshowOwn, "linux/arm64")?, file, [`-c=${n}`, fs.base(backendshowOwn)]).mergeOutput().run().mapErr(e => failure(e))?;
+		made.push(string(fs.readBytes(file).mapErr(e => e.error())?));
+	}
+	if made[0] != made[1] || made[0] != made[2] || len(made[0]) < 1000 {
+		wrong.push("1, 2 and 7 workers do not make the same package");
+	}
+	s.notes.push(`the compiler prepares and compiles ${functions} functions in ${rounds} rounds in the order that 3.10 gives, ${references} references between descriptors lead back, and 1, 2 and 7 workers make the same package`);
+	return Ok(wrong);
+}
+
+// backendshowSaid is the first line that the compiler prints for a
+// command line, and its status. The file x is none of Gloss, so the front
+// end does nothing, and the back end stops where the unit is missing.
+fn backendshowSaid(lab: *Lab, args: List<string>, env: string, machine: string = "linux/arm64") Result<(string, int), string> {
+	val r = lab.command(lab.dir, machine, fs.join(lab.tools, "glossc"), ...args).env("GLOSS_COMPILEDEBUG", env).mergeOutput().allowFailure().run().mapErr(e => failure(e))?;
+	val first = r.stdout.lines().first().unwrap("");
+	return Ok(if first.contains("no -glossunit") { ("", 0) } else if r.code == 0 { ("", 0) } else { (first, r.code) });
+}
+
+fn backendshowRead(root: string, args: List<string>, env: string, machine: string = "linux/arm64", files: Map<string, string> = {}) Result<(string, int), string> {
+	var x = &backendargsOf(root, 8)?;
+	x.system = machine.cut("/").unwrap(("", "")).0;
+	x.read = p => files.get(p).okOr(`open ${p}: no such file or directory`);
+	val r = (() => {
+		x.parse(backendargsExpand(args, x.read).mapErr(e => BackendargsStop(text: e, status: 1))?)?;
+		return x.settle(env, "");
+	})();
+	return Ok(match r {
+		Ok(_) => ("", 0),
+		Err(e) => if e.status == 0 { ("", 0) } else { (e.text.lines().first().unwrap(""), e.status) },
+	});
+}
+
+// backendshowRefused holds a table of command lines, and what the
+// compiler says, to the compiler and to the steps of the page.
+fn backendshowRefused(s: *Site, t: Checked) Result<List<string>, string> {
+	var wrong: List<string> = [];
+	for r in t.table.rows {
+		val args = codeOf(r[0]).first().unwrap("").words().collect();
+		val want = (codeOf(r[1]).first().unwrap(""), int.parse(r[2].trim()).unwrap(-1));
+		for got in [backendshowSaid(s.lab, args, "")?, backendshowRead(s.root, args, "")?] {
+			if got != want {
+				wrong.push(`${args}: the page has ${want}, and there is ${got}`);
+			}
+		}
+	}
+	return Ok(wrong);
+}
+
+fn backendshowLines(s: *Site) Result<List<string>, string> {
+	val values = ["", "=true", "=false", "=1", "=0", "=2", "=x", "=0x10", "=017", "=1_0", "=-1", "=", "=08"];
+	val names = ["m", "live", "N", "race", "msan", "pack", "std", "c", "memprofilerate", "o", "d", "l", "%", "+", "nosuch", "-S", "--S", "goversion", "h2", "spectre"];
+	val settings = ["nil", "nil=2", "wb:1", "pctab=pctoline", "pctab", "loopvar=x", "Nil", "ssa/prove/debug=1", "", "append=+1", "nil="];
+	// (The same lines each time.)
+	var state: u64 = 310;
+	val pick = (n: int) => {
+		state = state * 6364136223846793005 + 1442695040888963407;
+		return int(state >> 33) % n;
+	};
+	var lines: List<List<string>> = [];
+	for _ in 150 {
+		var l: List<string> = [];
+		for _ in 1 + pick(3) {
+			val n = names[pick(len(names))];
+			if n == "d" {
+				l.push("-d=" + settings[pick(len(settings))] + "," + settings[pick(len(settings))]);
+			} else {
+				l.push("-" + n + values[pick(len(values))]);
+			}
+		}
+		lines.push(l.concat(["x"]));
+	}
+	val lab, root = s.lab, s.root;
+	var wrong: List<string> = [];
+	// What is noted of them for a debugger.
+	for flags in ["", "-N -l", "-l=4 -B=2", "-B -smallframes -m", "-dwarflocationlists=false -dwarfbasentries=false", "-N=0 -shared -N=1 -spectre=ret"] {
+		val l: List<string> = flags.words().collect();
+		var x = &backendargsOf(root, 8)?;
+		_ = x.parse(l).mapErr(e => e.text)?;
+		val said = lab.compile(programFile, if flags.contains("spectre") { "linux/amd64" } else { "linux/arm64" }, l.concat(["-S"]), [])?;
+		val want = backendprintBytes(Bytes(x.producer()));
+		if !said.contains("go:cuinfo.producer.main SDWARFCUINFO dupok size=0 align=0x0\n" + want) {
+			wrong.push(`with ${flags} the note for a debugger is not ${x.producer()}`);
+		}
+	}
+	var stopped = 0;
+	for x in sync.mapAll(lines, l => {
+		val said = backendshowSaid(lab, l, "")?;
+		val read = backendshowRead(root, l, "")?;
+		return Ok<(List<string>, (string, int), (string, int)), string>((l, said, read));
+	}, 4)? {
+		// (Which version it was built as is not the page's.)
+		val same = x.1 == x.2 || x.1.0.startsWith("compile: version") && x.2.0.startsWith("compile: version");
+		if !same {
+			wrong.push(`${x.0}: the compiler says ${x.1}, the pages ${x.2}`);
+		}
+		if x.1.1 != 0 {
+			stopped++;
+		}
+	}
+	// What is refused on a system that has no such thing, and the lines of
+	// the file of -importcfg.
+	for l in [["-msan", "x"], ["-asan", "-msan", "x"], ["-race", "x"], ["-race", "-msan", "-spectre=foo", "x"], ["-d=fmahash=", "x"]] {
+		val said, read = (backendshowSaid(lab, l, "", "darwin/arm64")?, backendshowRead(root, l, "", "darwin/arm64")?);
+		if said != read {
+			wrong.push(`${l} on macOS: the compiler says ${said}, the pages ${read}`);
+		}
+	}
+	var refused = 0;
+	for i, text in ["# a\n\n  packagefile a=b=c \nimportmap x=y\n", "foo a=b\n", "\nimportmap a\n", "packagefile =b\n", "packagefile a=\n", "packagefile\n", "#\n importmap  = \n", "packagefiles a=b"] {
+		val name = `backend-cfg${i}`;
+		var files: Map<string, string> = {};
+		files[name] = text;
+		fs.write(fs.join(lab.dir, name), text).mapErr(e => e.error())?;
+		val said, read = (backendshowSaid(lab, ["-importcfg", name, "x"], "")?, backendshowRead(root, ["-importcfg", name, "x"], "", "linux/arm64", files)?);
+		if said != read {
+			wrong.push(`-importcfg with ${text}: the compiler says ${said}, the pages ${read}`);
+		}
+		refused += if said.1 != 0 { 1 } else { 0 };
+	}
+	if refused != 7 {
+		wrong.push(`${refused} files of -importcfg are refused, and 7 are wrong`);
+	}
+	s.notes.push(`${len(lines)} command lines are taken or refused by the steps of 3.11 as by the compiler, with the same words; ${stopped} are refused`);
+	return Ok(wrong[:min(len(wrong), 5)].concat());
+}
+
+// backendshowStarts holds a table of the settings that do not begin as 0.
+fn backendshowStarts(s: *Site, t: Checked) Result<List<string>, string> {
+	val o = backendargsOf(s.root, 8)?;
+	val source = o.settings.filter(d => d.start != "0" && d.start != "").map(d => d.name + " " + d.start).collect();
+	return Ok(differ("the settings", t.table.rows.map(r => codeOf(r[0]).first().unwrap("") + " " + r[1].trim()).collect(), source));
+}
+
+// backendshowSettings holds a table of the settings that end in hash to
+// those that the back end asks for a place or a function.
+fn backendshowSettings(s: *Site, t: Checked) Result<List<string>, string> {
+	val src = sourceOf(s.root, backendargsBase + "flag.gl")?;
+	var source: List<string> = [];
+	for d in (backendargsOf(s.root, 8)?).settings {
+		// (That of the certified cryptography is the assembler's.)
+		if d.name.endsWith("hash") && d.name != "fipshash" {
+			val name = regexOf(`(?i)newHashDebug\("(\w+)", debug\.${d.name}, nil\)`).find(src).andThen(m => m.groupAt(1)).okOr(`${d.name} is read in another way`)?;
+			if name != backendhashName(d.name) {
+				return Err(`the steps of 3.11 call ${d.name} ${backendhashName(d.name)}, and the source ${name}`);
+			}
+			source.push(d.name + " " + name);
+		}
+	}
+	return Ok(differ("the settings with a hash", t.table.rows.map(r => codeOf(r[0]).first().unwrap("") + " " + codeOf(r[0]).last().unwrap("")).collect(), source));
+}
+
+// backendshowPatterns holds a table: a pattern, the end of a hash in
+// binary, whether the thing is done, and whether it is printed.
+fn backendshowPatterns(s: *Site, t: Checked) Result<List<string>, string> {
+	var wrong: List<string> = [];
+	for r in t.table.rows {
+		val pattern = codeOf(r[0]).first().unwrap("");
+		match backendhashRead(pattern) {
+			Err(e) => if !r[1].contains("refused") {
+				wrong.push(`${pattern}: ${e}`);
+			},
+			Ok(p) => {
+				for c in codeOf(r[1]) {
+					var h: u64 = 0;
+					for d in c {
+						h = h << 1 | u64(d - '0');
+					}
+					val done, say = p.ask(h, "x", "text");
+					val what = (if done { "done" } else { "not done" }) + (if say == "" { ", silent" } else { ", printed" });
+					if r[2].trim() != what {
+						wrong.push(`${pattern} for ${c}: ${what}, and the page has ${r[2]}`);
+					}
+				}
+			}
+		}
+	}
+	return Ok(wrong);
+}
+
+fn backendshowHashes(s: *Site) Result<List<string>, string> {
+	val program = "running/backendhash.gl";
+	val lab = s.lab;
+	// Where the compiler joins a product and a sum.
+	val all = lab.compile(program, "linux/arm64", ["-d=fmahash=vy"], [])?;
+	val line = regexOf(`(?m)^(.*) \[bisect-match 0x([0-9a-f]{16})\]$`);
+	var places: List<(string, List<(string, int, int)>)> = [];
+	for m in line.findAll(all) {
+		var list: List<(string, int, int)> = [];
+		for p in m.groupAt(1).unwrap("").split("; ") {
+			val w = p.split(":").collect();
+			list.push((w[0], int.parse(w[1]).unwrap(0), int.parse(w[2]).unwrap(0)));
+		}
+		places.push((m.groupAt(1).unwrap(""), list));
+	}
+	if len(places) < 3 || !places.any(p => len(p.1) > 1) {
+		return Err(`${program}: ${len(places)} places`);
+	}
+	var wrong: List<string> = [];
+	val patterns = ["y", "vy", "n", "vn", "v0", "v1", "0", "v!10", "v01+10", "v-0", "vy-1-00", "vx4", "qy", "v+0-10"];
+	for p in patterns {
+		val read = backendhashRead(p)?;
+		var want = "";
+		for q in places {
+			want += read.ask(backendhashPlaces(q.1), "fmahash", q.0).1;
+		}
+		val said = lab.compile(program, "linux/arm64", ["-d=fmahash=" + p], [])?;
+		if said != want {
+			wrong.push(`-d=fmahash=${p}: the compiler prints ${said}, and the pages ${want}`);
+		}
+	}
+	for p in ["-1+0", "01-1+y", "2", "x" + "0".repeat(17)] {
+		for setting in ["fmahash", "literalallochash"] {
+			val args = [`-d=${setting}=${p}`, "x"];
+			val said, read = (backendshowSaid(lab, args, "")?, backendshowRead(s.root, args, "")?);
+			if said != read || said.1 != 3 {
+				wrong.push(`${args}: the compiler says ${said}, and the pages ${read}`);
+			}
+		}
+	}
+	s.notes.push(`the hashes of ${len(places)} places and the answers of ${len(patterns)} patterns are the compiler's`);
+	return Ok(wrong);
+}
+
+fn backendshowMessages(s: *Site) Result<List<string>, string> {
+	var wrong: List<string> = [];
+	val lab = s.lab;
+	var moved = 0;
+	for program in [programFile, backendshowOwn, "running/regalloc.gl"] {
+		for flag in ["-live", "-d=nil"] {
+			val loose = lab.compile(program, "linux/arm64", ["-l", flag, "-u"], [])?;
+			val sorted = lab.compile(program, "linux/arm64", ["-l", flag], [])?;
+			// (Without inlining: a copy of a function counts as a file, and the
+			// messages do not say so.)
+			// The messages as they came, sorted by the steps of the page.
+			var list = &BackendsayList();
+			for l in loose.lines() {
+				val w = l.split(":").collect();
+				val n = (i: int) => int.parse(w.get(i).unwrap("")).unwrap(0);
+				list.add(BackendsayPlace(file: if w[0] == "<autogenerated>" { 0 } else { 1 }, name: w[0], line: n(1), col: if w.get(3).isSome() { n(2) } else { 0 }), l.trimPrefix(text.join(w[:if n(2) > 0 { 3 } else { 2 }], ":") + ": "));
+			}
+			list.flush();
+			if list.printed != sorted {
+				wrong.push(`${program} with ${flag}: the pages sort the messages to ${list.printed}, the compiler to ${sorted}`);
+			}
+			if loose != sorted {
+				moved++;
+			}
+		}
+	}
+	if moved == 0 {
+		wrong.push("no message was out of order");
+	}
+	// The text of -bench, from its own times.
+	val text_ = backendshowBench(lab, readAsked("backend times")?)?;
+	var stamps: List<BackendtimesStamp> = [];
+	var now: i64 = 0;
+	for m in regexOf(`(?m)^BenchmarkCompile:main:(\S+) +1 +([0-9]+) ns/op +\S+ %(?: +([0-9]+) funcs)?`).findAll(text_) {
+		val label = m.groupAt(1).unwrap("");
+		if !label.endsWith("subtotal") && label != "total" {
+			stamps.push(BackendtimesStamp(start: true, label: label, at: now, counts: match m.groupAt(3) { Some(n) => [(i64(int.parse(n).unwrap(0)), "funcs")], None => [] }));
+			now += i64(int.parse(m.groupAt(2).unwrap("")).unwrap(0));
+		}
+	}
+	stamps.push(BackendtimesStamp(start: false, label: "", at: now));
+	val want = text_[text_.indexOf("Benchmark").unwrap(0):];
+	val got = backendtimesText("BenchmarkCompile:main:", stamps);
+	if got != want {
+		wrong.push(`the pages write the times as ${got}, the compiler as ${want}`);
+	}
+	return Ok(wrong);
+}
