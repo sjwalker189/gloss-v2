@@ -66,7 +66,35 @@ Now each value that needs a register, has none and is not made again gets a [[st
 
 A first version gives each value a slot of its own. It then chooses the same registers in all functions of the library and the runtime but five, which are on amd64: there an argument of a phi on the stack is in the slot of the phi already, and needs no move.
 
-The edges need one more thing, which the same chapter finds on its way: for each block the values in slots that are live at its end. A slot is live there if a `LoadReg` or another use of it can still come, if the value is in `stored` of the block, or if it belongs to an argument of a phi on the way out.
+The edges need one more thing: for each block the stack values that are live at its end. They are found before the first move is made, and the loads that the edges will make are not there to be seen. `stored` stands for them: a spill in `stored` of a block counts as used at the end of that block, and is live on every way that leads there from where it stands.
+
+```pseudo | Which stack values are live at the end of each block.
+for each value x with a slot, in the order
+        of the numbers:
+    visit <- empty
+    for each block b with x in its stored:
+        x is live at the end of b
+        visit gets b
+    for each phi with the argument x, or
+            with an argument that x
+            stores, for the way from a
+            block b:
+        x is live at the end of b
+        visit gets b
+    for each other value with the argument
+            x, in a block b:
+        visit gets b
+    until visit is empty:
+        take a block b out of visit
+        if x is in b, or b was here before
+                for x: go on with the next
+        for each way into b, from a block
+                p:
+            x is live at the end of p
+            visit gets p
+```
+
+"x is in b" means that `x` itself, the `StoreReg`, the phi or the `Arg`, stands in b: before that nothing is in the slot. "An argument that x stores" is asked of every phi, also of one that is in a register. It means that `x` is a `StoreReg` whose argument is that very value. A `StoreReg` of a copy of it is not found here, and need not be: if the value is in no register at the end of b, its spill is in `stored`.
 
 ## The moves on an edge
 
@@ -80,21 +108,25 @@ The edges are taken block by block in the order of the function, and for each bl
 
 ### What is given
 
-- `held[p]`, for each place p, a register or a slot: a value v, the c that stands for it there, and a mark **final**, which says that this is what belongs there. At first it is `ends` of the predecessor, and then, in the order of the numbers of their values, each slot that is live at its end and whose spill is in a block that dominates the predecessor or is it. Nothing is final yet.
+- `held[p]`, for each place p, a register or a slot: a value v, the c that stands for it there, and a mark **final**, which says that this is what belongs there. At first it is `ends` of the predecessor, in the order in which `ends` has them, and then each stack value that is live at its end, in the order of the numbers, if its block dominates the predecessor or is it. Nothing is final yet.
 - `of[v]`, all the c that stand for v now, in the order in which they came. When one is taken out, the last one takes its place.
+- `more`, what has to be reached again because a register was lent. It is empty at first.
 - `want`, a list of what is to be reached. Each entry has a place, a value v, and for a phi the argument that is to be set. First come the entries of `starts`, in the order of the registers, then the phis of the block that have a place, in their order: the place is that of the phi, and v is its argument for this way.
 
-A slot whose spill does not dominate the edge has nothing in it yet. In that case the value is in a register, or it would have been in `stored`.
+A slot whose spill does not dominate the edge has nothing in it yet. In that case the value is in a register: otherwise its spill would be in `stored` there, and would have been put above this block.
+
+The order of the stack values decides something only when [no register can be lent](#a-register-to-lend), and any order is right. In the compiler it cannot be foretold from these pages: a new value is given the number of one that an earlier pass deleted, if there is any.
 
 ### The loop
 
 ```pseudo | All moves of an edge.
+more <- empty
 repeat while want is not empty:
-    more <- empty
     for each entry w of want, in order:
         if reach(w): w is done
     if any was done:
         want <- those not done, then more
+        more <- empty
         go on with the next round
     -- what is left are cycles
     p <- the place of the first entry
@@ -105,6 +137,8 @@ repeat while want is not empty:
             p is a slot
     set r to (v, c2)
 ```
+
+`more` is emptied when it is put into `want`, and at no other time. In a round that did nothing `erase r` may add to it, and that has to last until a later round. An allocator that forgets it there makes wrong code only where registers are scarce: in 3 of the 14,597 functions on amd64 that are [compared below](#how-to-test-your-own), and in none on arm64.
 
 `reach` does one entry, or says that it cannot yet, since the place has the only copy of something.
 
@@ -153,29 +187,34 @@ if w is of a phi: its argument is x
 return done
 ```
 
-New values go to the end of the predecessor, one behind the other. **Setting** a place makes `held` say so, adds the c to the end of `of[v]`, and gives the c its place. **Erasing** a place takes its c out of `of`. If the place was final, an entry with the place and its v, and no phi, is added to `more`: what belonged there has to come back.
+New values go to the end of the predecessor, one behind the other. **Setting** a place makes `held` say so, adds the c to the end of `of[v]`, and gives the c its place. **Erasing** a place takes its c out of `of`, and the place is no longer final. If it was, an entry with the place and its v, and no phi, is added to `more`: what belonged there has to come back.
 
 The place is erased before the value is moved into it, not after. A move from slot to slot needs a register on the way. If that register's value had its only other copy in the slot that is about to be overwritten, both copies would be lost. With the slot erased first, `room` sees that the register has the only one.
 
 A value that is made again is made again here even if a register has it. A constant costs no more than a move.
 
+### A register to lend
+
 `room(c)` lends a register. Of `kind(c)`, the first of these sets that is not empty, and of it the lowest:
 
 1. registers that hold nothing,
-2. those whose value is somewhere else too, and that were not set as final,
-3. those whose value is somewhere else too,
+2. those that are not in the set `alone`, and were not set as final,
+3. those that are not in `alone`,
 4. those with a value that is made again.
 
 "Set as final" is meant literally. A register that had the right value from the beginning is marked final in `held`, but is not left out in 2. If it is lent, it comes back through `more`.
 
-The registers of 2 and 3 are not worked out from `of` each time, but from a set `alone`, and they are those outside of it. For the same choices the set has to be kept in the same way:
+`alone` is meant to have the registers whose value is nowhere else. It is not worked out from `of` each time, but kept along with it, and is not quite what it is meant to be. For the same choices it has to be kept in the same way. It starts empty for each edge, and these rules hold from the first c that is put into `held`:
 
-- When a c is put into a register and is then the only entry of its `of[v]`, the register gets into `alone`.
-- When it is the second entry, the register of the first one, if it is in one, leaves `alone`.
-- When a c is taken out, and one entry is left that is in a register, that register gets into `alone`.
+- When a c is put into a *register* and is then the only entry of its `of[v]`, that register gets into `alone`.
+- When a c is put into a *register* and is the second entry, the register of the first one, if it is in one, leaves `alone`.
+- When a c is put into a slot, `alone` stays as it is. So a register whose value was in it first, and is in a slot besides, is still in `alone`, and is not lent by 2 or 3.
+- When a c is taken out of a register or a slot, and one entry is left that is in a register, that register gets into `alone`.
 - A register that is erased stays in `alone`. If a second copy of some value comes in there, it is still in the set, and is not lent as easily as it could be.
 
-If all four are empty, every register has the only copy of its value. Then the values are gone through in the order in which they first came into `of`, and for each its c in their order. The first c in a register of `kind(c)` gives it up: it is stored in a new slot of its own first, and its register is the answer. In the functions of the library and the runtime, some 14,600 for each machine, this happened on seven edges on amd64 and never on arm64.
+A register in `alone` that need not be there costs a store. One that is missing would be a fault: the only copy of a value could be lost. None can be missing, for a register gets into the set whenever it has the one entry that is left.
+
+If all four are empty, a register has to be emptied. The values are gone through in the order in which they first came into `of`, and for each its c in their order. The first of them that is in a register of the kind that is looked for gives it up. It is stored first: a new `StoreReg` of it goes to the end of the predecessor, and is set, not as final, to a new slot of its own. Then its register is the answer. In the functions of the library and the runtime, some 14,600 for each machine, this happened on seven edges on amd64 and never on arm64.
 
 ### A cycle
 
@@ -262,7 +301,11 @@ Of {{m regalloc.arm64.functions}} functions {{m regalloc.arm64.spilling}} have a
 
 The site's check has such a judge, `gen/regallocreplay.gl`, some 400 lines long. It accepts what the compiler makes of the functions of three programs, for both machines. It also puts faults into them, one at a time: a copy, a load, a store or a constant that something uses is left out, or a result that has to be in one register gets the next one. The judge has to refuse every one.
 
-**Compare.** The site's check also has a second allocator, written by the rules of these pages. It makes the same of those functions, register by register and move by move. On 26 December 2026 it was compared with the compiler on all functions of the library and of the runtime under it, 14,581 for arm64 and 14,597 for amd64, both on Linux. There was no difference. For this a changed compiler wrote each function down before and after the pass.
+**Compare.** The site's check also has a second allocator, written by the rules of these pages. It makes the same of those functions, register by register and move by move. On 26 December 2026 it was compared with the compiler on all functions of the library and of the runtime under it, 14,581 for arm64 and 14,597 for amd64, both on Linux. There was no difference. For this a changed compiler wrote each function down before and after the pass. A third allocator, some 900 lines of Python by somebody who had only these pages, was run on the same functions with a slot for each stack value. Once this text was corrected by what it showed, it made the same choices in all but the [five functions](#places-on-the-stack) where the compiler shares a slot.
+
+**Take registers away.** With all its registers the compiler hardly ever comes to the last resort on an edge, and an allocator with a fault there passes nearly every test above. So let yours give out as few as it can: in each function those that some operation insists on, and the lowest others until there are four for integers and three for floating-point numbers, or two more than any operation of the function has arguments of that kind. The replay has to accept the result all the same. In the site's check the second allocator does this with its three programs.
+
+The compiler was changed in this way too, and compared again on all those functions, each stack value in a slot of its own. Some 450 edges had no register to lend. The choices were the same in all functions but one on amd64, where [the numbers of the stack values](#what-is-given) decide. The two rules that no function needs, for a loop that is entered at two places and for one block that leads to itself, were compared on three functions written for them.
 
 To compare your own, walk over both functions side by side, and keep a table from your new numbers to the compiler's. The first difference in a function is the one to look at. All later ones may follow from it.
 
@@ -274,6 +317,6 @@ sed -n '/^  pass regalloc end/,/^  pass /p' \
 test -s regalloc.txt
 ```
 
-With `-gcflags=-d=ssa/regalloc/debug=3` the compiler prints its state too: the lists of live values with their distances and wishes, the lists of uses at the start of each block, each register that is taken and freed, and each move on an edge.
+With `-gcflags=-d=ssa/regalloc/debug=3` the compiler prints its state too: the lists of live values with their distances and wishes, the lists of uses at the start of each block, each register that is taken and freed, and each move on an edge. Do not compare the registers of such a run. To print the lists the compiler sorts them by the numbers of the values, and leaves them so. It then [prepares loops](walk.md#before-a-loop) in that order, which can give other registers. That is a fault of the compiler.
 
 **Cases to start with**, in this order: a function of one block; a branch with a phi; a call with a value that lives across it; a loop; a loop with a call in it; two values that are exchanged in a loop; more values than there are registers; on amd64, a shift by a variable, whose count must be in CX, and a division, which takes AX and DX.

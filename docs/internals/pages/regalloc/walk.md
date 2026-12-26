@@ -52,7 +52,7 @@ for each way in, from a block p, in order:
         go on with the next
     if best is none:
         best <- p
-    else if p has fewer values in stored:
+    else if p has fewer in stored:
         best <- p
     else if it has as many, and (p is
             likely and best is not, or p
@@ -60,20 +60,20 @@ for each way in, from a block p, in order:
         best <- p
 ```
 
-A block is likely here if it has a way in, and each way into it is the only one or the likely one out of where it comes from. `stored` has the values that are live at the end of a block and in no register. So the way with the fewest of them is taken, which is seldom one with a call: it still has most values in registers.
+A block is likely here if it has a way in, and each way into it is the only one or the likely one out of where it comes from. `stored` has the spill of each value that is live at the end of a block and in no register, as [the end of the block](#how-a-block-ends) notes them. So the way with the fewest of them is taken, which is seldom one with a call: it still has most values in registers.
 
 ### Registers for phis
 
 A phi takes its place in the register where one of its arguments is already. Then there is no move on that way. In the steps below, "the argument" of a phi is the one for the way from `best`, and phis that need no register, such as those of memory, are passed over. The set `taken` starts empty.
 
 1. **Choose.** For each phi in order: of the registers that hold its argument, those that are open and not taken. If there are any, the lowest is the phi's, and taken.
-2. **Save the arguments.** For each phi that has a register r now, in order. If its argument a is in `here`, something besides the phi needs it. Then, if a is not made again, is in r alone, and `kind(a)` has a register that is free and not taken, a copy of it goes into the lowest of these. The `Copy` stands at the end of the block `best`, is noted among [the copies made in case](#when-no-register-is-free), and is added to `ends` of `best`. After that r is freed.
-3. **The others.** For each phi without a register: the set is `kind` of the phi, if free and not taken. The other ways in are looked at in order. The lowest register that holds the phi's argument for that way, in `ends` of its block, is the phi's if it is in the set, and the search is over. If no way gives one, it is the lowest of the set. If the set is empty, the phi has its place on the stack: it is its own spill.
+2. **Save the arguments.** For each phi that has a register r now, in order. If its argument a is in `here`, something besides the phi needs it, and it may be copied first. That is done if a is not made again, if it is in no other register than r, and if `kind(a)` has a register that is free and not taken. The copy goes into the lowest of these. It is a `Copy` at the end of the block `best`, and is [made in case](#when-no-register-is-free): if nothing comes to use it, it is taken out again. It is also put into `ends` of `best`, behind all that is there. Copied or not, r is then freed.
+3. **The others.** For each phi without a register: the set is `kind` of the phi, if free and not taken. If the set is empty, the phi has its place on the stack: it is its own spill. Else the other ways in are looked at, in order. For each, r is the lowest register that holds the phi's argument for that way at the end of the block that it comes from. A block that has not been walked over yet has none. If r is in the set, it is the phi's, and the search is over. If not, the next way is looked at. If no way gives one, the phi has the lowest register of the set.
 4. **Put.** Each phi with a register is put there.
 5. **Free** every register without a phi whose value is not in `here`.
 6. **Note** the rest, all registers in use but those of phis, in `starts` of the block, with their values.
 
-At last, for blocks with phis, each phi [whose value is not needed before a call](#when-a-register-becomes-free) gives up its register again.
+At last, for blocks with phis, each phi whose value is not needed before a call gives up its register again. The rule is that of `drop`, [further down](#when-a-register-becomes-free), with the phi at its own place in the block.
 
 A phi on the stack is rare. Of {{m regalloc.arm64.phis}} phis in {{m regalloc.arm64.functions}} functions there were {{m regalloc.arm64.stacked}} on arm64, and {{m regalloc.amd64.stacked}} of {{m regalloc.amd64.phis}} on amd64.
 
@@ -99,17 +99,17 @@ for each way out, to a block s, in order:
                     this way
 for v in b, from the last to the first
         that is no phi:
-    own[v] <- the wishes of v, by the rule
-            of the page before
-    want[v] <- the wishes of its first
-            three arguments, as they are
-            then
+    own[v] <- back(w, v), of the page
+            before
+    want[v] <- the lists that w has now
+            for the first three arguments
+            of v
     if v is a Select1 and own[v] is not
             empty:
         second[its argument] <- own[v]
 ```
 
-`starts` and the registers of phis are known for a block that was walked over before, at the way back of a loop, and for b itself. "The register of an argument" is the one that the value itself was made in, not one that a copy of it is in.
+The two lists are taken once the rule for v is done, so what v has just asked for is in `want[v]`, and is the first there. `starts` and the registers of phis are known for a block that was walked over before, at the way back of a loop, and for b itself. "The register of an argument" is the one that the value itself was made in, not one that a copy of it is in.
 
 `w` ends as it is at the top of the block, and its set `avoid` is used for the whole of it. So a register that the last value of the block wants is avoided from the start, unless something in between overwrites it.
 
@@ -150,7 +150,7 @@ touched gets r
 return r
 ```
 
-The set may have no free register while others are free, because an operation wants one register and no other. Then the value moves over to one of these. The allocator does not know whether that is of any use: the value may lose its new register before it is needed. So the copy is **made in case**, and [taken out at the end](edges.md#copies-that-nothing-needs) if nothing came to use it.
+The set may have no free register while others are free, because an operation wants one register and no other. Then the value moves over to one of these. The allocator does not know whether that is of any use: the value may lose its new register before it is needed. So the copy is **made in case**: it is noted in a list of such copies, and [taken out at the end](edges.md#copies-that-nothing-needs) if nothing came to use it.
 
 If all are in use the value just loses its register. No store is made here. If the value is needed again it will be loaded, and only then is it clear that it has to be stored, and [where](edges.md#where-a-spill-goes).
 
@@ -190,9 +190,11 @@ return c
 
 New values go to the end of the block as it is so far, so they stand before the value that they are for. A `LoadReg` needs the spill of v. If there is none yet, a `StoreReg` is made that is in no block and has no argument, and in either case the block that loads is [noted](edges.md#where-a-spill-goes).
 
+With [vectors on amd64](before.md#which-registers-are-given-out) the register r may be of another sort than the one that a load or a value made again can go to: a K register, where a load needs one for integers. Then a second register is chosen from the sort that is needed, the value is put there, and what goes into r is a `Copy` of it.
+
 ### When a register becomes free
 
-After a value v at the place i has its arguments, its uses are past.
+After a value v at the place i has its arguments, its uses are past. Both boxes are gone through then: the second, `drop`, is about v itself.
 
 ```pseudo | The uses of v at place i are past.
 for each argument a that needs a register:
@@ -201,10 +203,10 @@ for each argument a that needs a register:
             and its next use is after
             nextCall[i]:
         free all registers of a
-drop v if it is not needed
+drop v
 ```
 
-```pseudo | Drop v if it is not needed.
+```pseudo | drop v: free its registers, if it is not needed before the next call.
 call <- nextCall[i]
 if v is a call: call <- nextCall[i + 1],
         or none if v is the last of the
@@ -216,11 +218,11 @@ if uses[v] is empty, or v is not fixed and
 
 "After" is strict. A use by the call itself is at the place of the call, and the register has to last until then. A value that is needed only later is given up here, and not at the call: from now on its register is of no use to it.
 
-"Fixed" is an operation with `fixedReg`. The line between the two boxes, `drop v`, is for a value that nothing uses, or nothing before a call, such as the result of a function that is kept over the next call.
+A [fixed value](before.md#what-the-allocator-keeps) keeps its copies over a call by this rule, and the call then takes them. "All registers" of it are those that hold copies of it: its own register is never freed. `drop v` is for a value that nothing uses, or nothing before a call, such as the result of a function that is kept over the next call.
 
 ## Values that are not like others
 
-These are asked for in this order, and end the work on the value. In each case the value goes to the end of the block, unless it is said otherwise, and its uses are past.
+These are asked for in this order, and end the work on the value. In each case the value goes to the end of the block, unless it is said otherwise, and then its uses are past.
 
 | Value | What is done |
 | --- | --- |
@@ -232,7 +234,24 @@ These are asked for in this order, and end the work on the value. In each case t
 | no inputs and no outputs in its entry | the registers that it overwrites are freed |
 | a value that is [made again](before.md#values-that-are-made-again) | it is not put into the block |
 
-`KeepAlive` says that a pointer has to be seen by the [[garbage collector]] up to this point, though nothing reads it any more. It makes no instruction. Its uses are past first. If then `a` is in no register, and is not made again, its first argument becomes the spill of `a`, which keeps the slot on the stack alive up to here. If `a` is made again and its `aux` is a variable of this function, the value becomes a `VarLive` of that variable with the argument `m`: the pointer is to a place in the frame, and it is this that has to live. Else it becomes a `Copy` of `m`, which does nothing.
+`KeepAlive` says that a pointer has to be seen by the [[garbage collector]] up to this point, though nothing reads it any more. It makes no instruction.
+
+```pseudo | x = KeepAlive a, m.
+the uses of x are past
+if a is in no register, and is not made
+        again:
+    the first argument of x <- the spill
+            of a, noted for this block
+else if a is made again, and its aux is a
+        variable of this function:
+    x <- a VarLive with that aux and the
+            argument m
+else:
+    x <- a Copy of m
+x goes to the end of the block
+```
+
+The first case keeps the slot on the stack alive up to here. In the second the pointer is to a place in the frame, and it is this that has to live. In the third the pointer is in a register, or is a constant, and `Copy` of memory does nothing.
 
 ## An ordinary value
 
@@ -243,7 +262,7 @@ For all others there are nine steps. Between them `pinned` has the registers tha
 3. If the result takes the place of the first argument, [the argument is saved](#when-the-first-argument-is-overwritten).
 4. With `clobbersArg0` or `clobbersArg1`: these arguments are saved too.
 5. With `needIntTemp`: a register to work in.
-6. The registers of step 4 are freed, for they have changed. Unless the operation has `resultNotInArgs`: busy becomes what is pinned, nothing is pinned any more, and the uses are past.
+6. The registers of the arguments of step 4 are freed, for the operation changes them. Then, if it has no `resultNotInArgs`: busy becomes what is pinned, nothing is pinned any more, and the uses are past.
 7. The registers that the value overwrites are freed, and become busy.
 8. [A register for each result](#the-results).
 9. With `resultNotInArgs`: nothing is pinned any more, and the uses are past. Busy becomes empty. The arguments are replaced, the value goes to the end of the block, and is dropped if it is not needed.
@@ -264,36 +283,38 @@ for each input i in the order of the
         bring it, pinned
 
 repeat:
+    again <- no
     for each input i not brought yet:
         if i may be in one register r
                 only, and r is free:
-            bring it, pinned
             a <- its value
-            if all registers of a are
-                    among those x
+            bring a, pinned
+            if all registers of a, with r,
+                    are among those x
                     overwrites, or x is
                     the last to use a:
                 free those of a but r and
                         the pinned ones
-                go round again after this
-                        one
-until there was no reason to go round
+                again <- yes
+until again is no
 
 for each input i not brought yet:
     a <- its value; set <- where i may be
     if no register of set holds a:
         take away what is not open or
                 pinned
-        if i is one of the first three and
-                a register of want[x] for
-                i is free and in set:
+        if i is argument 0, 1 or 2, and a
+                register of want[x] for it
+                is free and in set:
             set <- the first such register
         if set has any not in avoid:
             take away those in avoid
     if SP is in set and holds a:
         set <- SP
-    bring it from set, pinned
+    bring a from set, pinned
 ```
+
+`again` is looked at only when a round is over: the inputs behind the one that set it still have their turn in that round. The three arguments that have wishes are the first three of x, not the first three of the entry.
 
 The first two rounds are for calls. If the arguments of a call were brought in their order, one could be put where the next one is, throw it out, and that one the one after it. Those that are right are pinned first. Then those whose register is free: moving them may free the register that another waits for, so the round is repeated.
 
@@ -312,14 +333,16 @@ Most instructions of amd64 write their result over their first operand, and some
 5. Is `a` in two registers or more? Nothing to do.
 6. Exchange possible, and `b` in two or more? Exchange.
 7. `room` is `kind(a)`, if free. Is it empty? Nothing to do: whoever needs `a` later will have to load it.
-8. Is a register of `own[x]`, the first that will do, in `room` and allowed for the result? Bring `a` into it, and use this c as the argument.
+8. Is a register of `own[x]` in `room` and in `result`? Bring `a` into the first such one, and use this c as the argument.
 9. Is a register of `want[x]` for `a` in `room`? Bring `a` into the first such one, as a copy made in case. The argument stays the old one.
 10. Exchange possible, and a register of `want[x]` for `b` in `room`? Bring `b` there, as a copy made in case, and exchange.
-11. Else `room` loses what is in `avoid`, if something is left then. Bring `a` into the lowest, as a copy made in case. If the result may be in this register, and the old one is a register that `a` is wanted in, the new copy is the argument, and else the old one.
+11. Else `room` loses what is in `avoid`, if something is left then. Bring `a` into the lowest, as a copy made in case. The argument becomes the new copy if two things hold: the new register is in `result`, and the old one is in `want[x]` for `a`. Then `a` stays where it is wanted, and the copy is overwritten. In all other cases the argument stays the old one.
+
+`result` is the set of the first result *in the order of the entry*. An operation such as `ADDQconstflags`, which also gives flags, lists the flags first, and they have no register. So for these the set is empty: question 8 is never answered with yes, and in 11 the argument stays the old one. Nothing would be wrong with the set of the other result. It would save a move now and then.
 
 All of these are brought pinned. In 8 the copy is what the instruction overwrites. In 9 to 11 it is what is left when the old one is overwritten.
 
-**Arguments that are changed.** A few operations count in the registers of their arguments: the loops that clear or copy memory. For each such argument, the first before the second: if x is not the last to use it, it is not made again, it is in one register only, and `kind` of it has a free one, it is brought into the lowest free one, pinned, as a copy made in case.
+**Arguments that are changed.** A few operations count in the registers of their arguments: the loops that clear or copy memory. Each such argument is saved, the first before the second, if x is not the last to use it, it is not made again, it is in one register only, and `kind` of it has a free one. It is brought into the lowest free one, pinned, as a copy made in case. The argument stays the old one.
 
 **A register to work in.** The set is all open registers for integers, without those that a result has to be in, if that is one register only. If some of it is neither in `avoid` nor pinned, it loses `avoid`. Then `choose(set)`. The register is pinned and busy, and it is noted with the value as its temporary. No result may have it.
 
@@ -327,12 +350,11 @@ All of these are brought pinned. In 8 the copy is what the instruction overwrite
 
 The results are listed like the inputs, the one with the fewest registers first. A result that is in no register, such as flags or memory, is passed over.
 
-```pseudo | A register for the result o of x.
+```pseudo | A register for the result number o of x.
 set <- where o may be, if open and not
         given to another result nor the
         temporary
-if x has resultInArg0 and o is the first
-        result:
+if x has resultInArg0 and o is 0:
     r0 <- the register of the first
             argument
     r1 <- that of the second, if
@@ -344,8 +366,8 @@ if x has resultInArg0 and o is the first
                 arguments
     else:
         set <- r0
-wish <- own[x] for the first result,
-        second[x] for the second
+wish <- own[x] if o is 0, second[x] if o
+        is 1, else empty
 if a register of wish is in set and free:
     set <- the first such one
 if some of set is free, not pinned and not
@@ -372,16 +394,31 @@ At `v35` it is needed. It has to be loaded, and some value must go: `v28`, whose
 ## How a block ends
 
 1. **The controls** are brought in, in order, each from `kind` of it, and not pinned. Then for each the first of its `uses` is taken off, and if none is left its registers are freed. The question about the next call is not asked here.
-2. If the block has one way out, whatever is in the register `g` is freed: no block with several ways in may begin with something there. Then [the loop is prepared](#before-a-loop), if one follows.
+2. If the block has one way out, whatever is in the register `g` is freed: no block with several ways in may begin with something there, for no value can be loaded into it on the other ways. Then [the loop is prepared](#before-a-loop), if one follows.
 3. `ends` of the block is noted: all registers in use, in their order, with their (v, c).
-4. For each value in the list of live values, in its order: if it is in no register and not made again, it is in memory, or has to be. Its spill is made if there is none, with this block as one that loads it, and is added to `stored`.
+4. For each value in the list of live values, in its order: if it is in no register and not made again, it is in memory, or has to be. Its spill is made if there is none, this block is noted as one that loads it, and the spill is added to `stored`.
 5. The lists of uses are emptied. Of `starts` of this block, the registers that were struck are taken out.
 
 ### Before a loop
 
-What a loop needs is loaded best once, before it, and not in it on each turn. A block that leads only to the head of a loop, and stands before it, is where that can be done. If every way round the loop has a call, nothing is prepared, since the registers will not last for one turn.
+What a loop needs is loaded best once, before it, and not in it on each turn. A block that leads only to the head of a loop, and stands before it, is where that can be done. (A loop of one block that never ends leads only to itself. It is treated as if it stood before itself.) If every way round the loop has a call, nothing is prepared, since the registers will not last for one turn.
 
-Whether there is a way without a call is found by going from the head to every block that can be reached inside the loop without passing through a block with a call. A block is inside if its innermost loop is this one, or a deeper one. If the head is reached again, there is a way.
+```pseudo | Is there a way round the loop with the head h that has no call?
+visit <- h
+seen <- empty
+until visit is empty:
+    take a block b out of visit
+    if a value of b is a call: go on with
+            the next
+    for each way out of b, to a block s:
+        if s is h: the answer is yes
+        if s is in the loop and not in
+                seen:
+            put s into seen and visit
+the answer is no
+```
+
+A call in the head itself is on every way, so then the answer is no.
 
 ```pseudo | Before the head of a loop. The list of live values has the nearest use first.
 soon <- the registers of all live values
