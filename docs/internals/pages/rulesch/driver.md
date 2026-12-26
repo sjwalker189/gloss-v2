@@ -27,7 +27,7 @@ v's number and reference <- 0 and none
 v's type <- x's type
 ```
 
-Everyone who uses v goes on using it, and [the rounds](#the-rounds) lead them past the copy.
+Everyone who uses v goes on using it, and [the rounds](#the-rounds) lead them past the copy. Only here does a copy get the type of x. A [phi that becomes a copy](#the-rounds), and a value that the function `resetCopy` makes one, keep the type they had.
 
 If the result is an operation, v itself becomes that. Its number, its block, its place among the values and whoever uses it stay as they are.
 
@@ -35,6 +35,7 @@ If the result is an operation, v itself becomes that. Its number, its block, its
 made <- empty
 if the result says @code:
     home <- the block that the code gives
+    b <- home, for the code in t
     x <- declare(t)
     v becomes a copy of x
     fill(x, t)
@@ -78,16 +79,19 @@ argument(a):
 
 Some of this is easy to get wrong, and seen late:
 
-- **The type of v stays** unless the result says another. A new value has to have one: from `< >`, or [from its operation](table.md#what-the-table-does-not-say).
+- **The type of v stays** unless the result says another. A new value has to have one: from `< >`, or [from its operation](table.md#what-the-table-does-not-say). If the result gives v a type, `v.Type` in the rest of the result is the new one.
+- **Number and reference come first**, before any argument is made. So a function that is called in `[ ]` or `{ }`, and changes something, acts before.
 - **Two terms with one text are one value.** `(MULQ (ADDQ x y) (ADDQ x y))` makes one sum and uses it twice.
 - **The operations among the arguments are made before the names are read.** In `(XORL <t> y (SARLconst <t> [31] (ANDL <t> y:(CVTTSS2SL <t> x) ...)))` the first argument is named inside the second.
 - **A new value is made before its arguments are**, and all that belong to the first argument before the second. This gives the numbers of the values. They [can decide a later rule](helpers.md#what-is-known-of-a-value).
 - **Uses are counted at once.** Each argument of v counts one use less when v loses it, and each argument that is added one more. Conditions such as `x.uses == 1` need the right number at every moment.
-- Code in the result is worked out after v was emptied. `v.args` is no longer what it was. That is why results speak of names.
+- **Code in the result is worked out after v was emptied.** `v.args` is no longer what it was. That is why results speak of names.
 
 **The number of a new value.** The function keeps the numbers of values that were removed, and gives those out first, the last one removed first. When it has none, it takes the next number that was never used.
 
-**The position.** A new value gets a line of the source, for a debugger and for tracebacks. It is that of v. But if the left side has an operation that [faults](../ref/ops.md#the-flags-of-an-operation) when an address is nil, it is that of the value it matched, for the instruction that is made will fault in its place. If there are several, the last one in reading order counts.
+**The position.** Each value and each block has a position, for a debugger and for tracebacks. It is a file, a line, and a mark: *a stop*, if the debugger stops there, *none*, if it never does, or *not said*. (A function whose body is copied into two others gives [[positions in two files => 3.12]] here, one for each copy, although it was written in one.)
+
+A new value has the position of v, the mark as well, so there can be two stops for a while. But if the left side has an operation that [faults](../ref/ops.md#the-flags-of-an-operation) when an address is nil, it has the position of the value that this one matched, for the instruction that is made will fault in its place. If there are several, the last one in reading order counts. Nine operations, [in a table below](#the-marks-for-a-debugger), are never a stop: a new value of one of them always has the mark *none*.
 
 ## Rules for blocks
 
@@ -103,7 +107,7 @@ The first word is a kind of block. The [table of kinds](../ref/ops-general.md#ki
 
 To apply such a rule:
 
-1. Make the controls of the result, with `argument` from above. Their block is b. The position for the i-th one is that of the last operation with faults in the i-th control of the left side, or that of the control itself.
+1. Make the controls of the result, with `argument` from above. Their block is b, and all controls of one block share `made`. What is made for the i-th one, its arguments too, has the position of the last operation with faults in the i-th control of the left side, or else that of this control itself. If the left side has no i-th control, it has the position of b. `(JumpTable idx) => (JUMPTABLE {...} idx (LEAQ ...))` is such a rule: the `LEAQ` is the second control.
 2. b's kind becomes that of the result, its controls the new ones, its number and reference what the result says, or 0 and none.
 3. If the result names the two successors the other way round, exchange them: the ways out, and in each successor the note which way out of b leads there. If b was marked as likely to go one way, it is now likely to go the other.
 
@@ -141,8 +145,10 @@ visit(v):
         changed <- true
     for each argument a of v that is a
             Copy, from the first:
-        that argument <- source(a)
+        x <- source(a)
+        that argument <- x
         changed <- true
+        -- a stop of a moves here
         while a has no uses:
             next <- a's argument
             make a Invalid
@@ -150,13 +156,33 @@ visit(v):
     if a rule fits v:
         apply it
         changed <- true
+        -- a stop of v moves here
 ```
+
+The two comments are for [the debugger](#the-marks-for-a-debugger).
+
+In the test of a phi there has to be such an x: a phi that has only itself as an argument stays.
 
 To **make a value Invalid** is to give it the operation `Invalid` and to take its arguments, number and reference away, with one use less for each argument. It stays in its block until the end. Rules never fit it, as no rule has this operation.
 
-**May be removed** are all values but these: those whose type is `void`, those whose type is memory or that have memory as their last result, and those whose operation has `nilCheck` or `hasSideEffects`. Removing the others early is not for tidiness. A value that nothing uses still counts as a use of its arguments, and would keep `x.uses == 1` from being true. Values that use each other in a circle are not found here, and need the [[pass for dead code => 4.12]].
+**Is memory.** A value is memory if its type is the type of [[memory => memory value]], `mem`, or if it has several results and the last of them is `mem`: a call, for example, or a load that changes memory. [The helpers](memory.md#a-load-inside-another-operation) mean the same by the word.
 
-**source(a)** goes from copy to copy to the first value that is none, x. All copies on the way get x as their argument, so the next one who asks has one step. In code that is never reached copies can stand in a circle; then the one where the walk meets itself becomes a value `Unknown`. One uses two pointers for that, one at half the speed.
+**May be removed** are all values but these: those whose type is `void`, those that are memory, and those whose operation has `nilCheck` or `hasSideEffects`. Removing the others early is not for tidiness. A value that nothing uses still counts as a use of its arguments, and would keep `x.uses == 1` from being true. Values that use each other in a circle are not found here, and need the [[pass for dead code => 4.12]].
+
+**source(a)** goes from copy to copy to the first value that is none. All copies on the way get it as their argument, so the next one who asks has one step.
+
+```pseudo | What the copy a is a copy of, in the end. Uses are counted at each change.
+x <- a's argument
+while x is a Copy:
+    x <- x's argument
+while a is not x:
+    next <- a's argument
+    a's argument <- x
+    a <- next
+return x
+```
+
+**No copies stand in a circle.** The first loop would run for ever in one. A value stands for something that was there before it, and only a phi goes back round a loop. So a circle of copies was once a circle of phis into which no value came from outside. Only a loop that nothing reaches has that. The pass for [[dead code => 4.12]] removes such loops, and rules make no new ones: they take no edge away, so a phi keeps the argument from outside. No function of std, the runtime and the compiler has a circle, for either machine, and not with `-N` either, where that pass does not run before `opt`. Your engine may count its steps here and stop with an error. The compiler does look for a circle, and makes one value of it an `Unknown`, without an argument. But `visit` then reads or writes the argument that is gone, so it would stop as well.
 
 **The values that b has now**: values that are added at the end of b while this loop runs are left for the next round. Those that a rule for the block has just made are among them already, and those that are added to a later block by `@` are met when that block's turn comes.
 
@@ -166,21 +192,80 @@ So one round tries one rule for each value. A value may fit another one directly
 
 ## When it ends
 
-Every rule must bring the function nearer to some form, or the rounds go on for ever. Constants move outwards and never back. `x - 3` becomes `-3 + x`, and no rule turns that back. Nobody proves this for all rules together. The compiler counts the rounds instead. After 20, or after as many as there are numbers of blocks if that is more, it writes the function down after each round in which something changed, and keeps a hash of the text. When one comes a second time, the rules go round in a circle. The compiler then prints every step of one more turn, and stops.
+Every rule must bring the function nearer to some form, or the rounds go on for ever. Constants move outwards and never back. `x - 3` becomes `-3 + x`, and no rule turns that back. Nobody proves this for all rules together. The compiler counts the rounds instead. The limit is 20, or the first number that no block of the function has had, if that is more. After each later round in which something changed, it writes the function down as a dump shows it, without values that nothing uses, and keeps a hash of the text. When one comes a second time, the rules go round in a circle. The compiler then prints every step of one more turn, and stops. The numbers of the values are in the text, and the numbers of new values are never those of old ones during a pass. So a circle is found only if one of its states has no value that was made on the way.
 
 Values that died alone do not count for this, since a round that only removes ends by itself.
 
 ## The marks for a debugger
 
-One value of each statement carries a mark: the debugger stops there. Rules replace and remove values, so the mark has to move. A first version can leave this section out. It changes no instruction.
+One value of each statement carries [a stop](#the-result). Rules replace and remove values, so the stop has to move. A first version can leave this section out. It changes no instruction.
 
-A position has a file, a line, and one of three marks: *is* a stop, *is none*, or *not said*. The operations `Copy`, `Phi`, `VarDef`, `VarLive`, `Unknown`, `FwdRef`, `Arg`, `ArgIntReg` and `ArgFloatReg` never get a stop: a new value of one of them has *none*. "The same line" means the same number of the line here, and "a place for the mark" a value or a block whose mark is not *none*.
+A stop that finds no other place at once is put into the **notes**: for a file and a line, the block that lost it. There is one block for each line, and a later note replaces an earlier one. The notes are empty when the pass begins.
 
-1. **When a copy a is passed by** and has a stop, with x the source and v the value that used it: if x is in a's block, has a's line, and is a place for the mark, x gets the stop. Else, if the same is true of v, v gets it. Else a's block is noted under a's file and line. In each case a has *none* afterwards.
-2. **After a rule was applied to v**, if v has a stop and is now one of the operations that are likely to vanish or are no instruction (`Addr`, `LocalAddr`, `OffPtr`, `StructSelect`, `Phi`, `ITab`, `IData`, `IMake`, `StringMake`, `SliceMake`, `StructMake`, `SB`, `SP`, `ArgIntReg`, `ArgFloatReg` and the constants of `bool`, whole and floating-point numbers): look at the values behind v in the block. Pass over those with *none*. The first other one ends the search if it is of another file or line. If it is of v's line and not one of these operations, the stop goes there, and v gets *none*. If it is one of them, look on.
-3. **At the end**, go through the blocks and their values in order. For an Invalid value with a stop, note its block under its file and line. A value that stays, is a place for the mark, has none of the nine operations above, and whose file and line has a note with its own block, gets a stop, and the note goes. After the values, a note of the block's own line with this block gives the block's position a stop, whatever mark it had.
+**1. When `visit` leads v past a copy a**, with x the source, before it looks whether a is still used:
 
-A note holds one block, and a second one under the same line replaces it.
+```pseudo | The stop of a copy.
+if a's mark is not a stop: return
+if fits(x): x's mark <- a stop
+else if fits(v): v's mark <- a stop
+else: the note for a's file and line
+        <- a's block
+a's mark <- none
+
+fits(w):
+    return w is in a's block, and
+            w's line number is a's, and
+            w's mark is not none
+```
+
+`fits` compares the numbers of the lines and not the files, as the compiler does. When a control of a block is led past a copy, nothing is moved or noted.
+
+**2. After a rule was applied to v** in `visit`, if v has a stop and its operation is now a poor place for one:
+
+```pseudo | A better place for the stop of v. `poor` is the second column of the table below.
+for each w behind v in the block, the
+        values made just now among them:
+    if w's mark is none:
+        go on with the next
+    if w's file or line is not v's: return
+    if w's operation is not poor:
+        w's mark <- a stop
+        v's mark <- none
+        return
+```
+
+{{check rulesch-ops notStmtBoundary isPoorStatementOp}}
+| Operations | Never a stop | A poor place |
+| --- | --- | --- |
+| `Phi` `ArgIntReg` `ArgFloatReg` | yes | yes |
+| `Copy` `VarDef` `VarLive` `Unknown` `FwdRef` `Arg` | yes | |
+| `Addr` `LocalAddr` `OffPtr` `SB` `SP` | | yes |
+| `StructSelect` `ITab` `IData` `IMake` `StringMake` `SliceMake` `StructMake` | | yes |
+| `ConstBool` `Const8` `Const16` `Const32` `Const64` `Const32F` `Const64F` | | yes |
+
+These are operations that are likely to vanish, or that are no instruction.
+
+**3. At the end**, while the Invalid values are taken out:
+
+```pseudo | The stops that were lost find a value of their line and block.
+for each block b, in their order:
+    for each value v of b, in their order:
+        if v is Invalid:
+            if v's mark is a stop:
+                the note for v's file and
+                        line <- b
+        else if v's mark is not none, and
+                v's operation may be a
+                stop, and the note for
+                v's file and line is b:
+            v's mark <- a stop
+            remove the note
+    if the note for the file and line of
+            b's position is b:
+        b's mark <- a stop, also in
+                place of none
+        remove the note
+```
 
 ## Which passes
 

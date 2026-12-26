@@ -90,6 +90,7 @@ is held to is in the last column.
 | `rulesch-expands` | check | a rule with alternatives, and the rules it stands for | the second engine's reader |
 | `rulesch-gives` | check | code as it stands in rules, and its value; the machine follows, amd64 if none does | the second engine, which is held to the compiler |
 | `rulesch-kinds` | check | what an operation keeps beside its arguments, and the types a rule sees | the rule compiler's list |
+| `rulesch-ops` | check | operations, and what each of the functions named after the check does with them; an empty cell if it does not name them | the functions in the source |
 | `rulesch-names` | check | what the code of a rule reads by a dot | the rules: each is there, and no other |
 | `rulesch-fit` | directive | `{{rulesch-fit FUNC PASS vN RULE \| CAPTION}}`: the search for a match, step by step | the second engine |
 | `rulesch-tour` | directive | `{{rulesch-tour FUNC PASS \| CAPTION}}`: the walk round the tree of dominators, and the table over it | `gen/ruleschgraph.gl`, on the compiler's blocks |

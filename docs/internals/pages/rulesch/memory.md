@@ -95,6 +95,8 @@ amd64 can add a number from memory without loading it into a register first. A r
 
 The load then happens where the sum is, later than before. That is wrong if memory has changed in between. The order of values in a block is not fixed yet, but the chain of memory is: if the sum needs, by whatever way, a state of memory that comes after the one that the load reads, it cannot be moved there. `canMergeLoad(target, load)` searches backwards from target for such a state.
 
+The word *memory* is used as [for the rounds](driver.md#the-rounds): a value is memory if its type is `mem`, or if it has several results and the last is `mem`. The call that gives a new state is memory, and so is the part that takes this state out of its results. A load of the ordinary kind is not.
+
 ```pseudo | Whether the load can be done where target is.
 if the two are in different blocks:
     return false
@@ -153,7 +155,7 @@ The loops are those of the function when the first such question is asked. The b
 
 ## What is in a symbol
 
-Constant texts, tables and descriptions of types are [[symbols]] in the read-only data. The compiler makes them itself, so it can look at their bytes. `symIsRO` says when that is allowed: the symbol is of the kind [[symkind-object:SRODATA]], and has no [[relocations]], for where one is the bytes are filled in by the linker. `read8` to `read64` read them. An offset outside of the symbol gives 0, for it can only stand in code that is never reached.
+Constant texts, tables and descriptions of types are [[symbols]] in the read-only data. The compiler makes them itself, so it can look at their bytes. `symIsRO` says when that is allowed: the symbol is of the kind [[symkind-object:SRODATA]], and has no [[relocations]], for where one is the bytes are filled in by the linker. `read8` to `read64` read them. An offset below 0, or at the end of the symbol or beyond, gives 0. If the offset is inside and the end is met on the way, the bytes that are missing count as 0. Both are met only in code that is never reached.
 
 So a comparison with a short constant text becomes one with a number: `s == "Rect"` loads four bytes of `s` and compares them with 0x74636552.
 
@@ -161,10 +163,50 @@ The text itself is a symbol by the function `fe.stringData`, which gives the sam
 
 **Fixed loads.** `isFixedLoad(v, sym, off)` is true for two more kinds of loads, and `rewriteFixedLoad` replaces them:
 
-1. v is a word that is a pointer, or a `uintptr`, the symbol is read-only, and has a relocation for an address at exactly this offset with nothing added. Then v becomes `Addr` of the symbol it names. This turns the call of a method through a [table of methods](../ref/descriptors.md) into a call of a function that is known.
-2. The symbol is [the descriptor of a type](../ref/descriptors.md). Its bytes may not be written yet, so the compiler asks the type. If there is a field of a type that is `copyCompatibleType` with v at this offset, and it is `Size_`, `PtrBytes`, `Hash`, `Kind_` or `GCData`, v becomes that number or address: a `Const64` for `Size_` and `PtrBytes`, a `Const32` for `Hash`, a `Const8` for `Kind_`, and an `Addr` for `GCData`. For a type `*T` the load of the pointer to T's descriptor, the field `Elem`, is known too.
+1. v is a word that is a pointer, or a `uintptr`, and the symbol is read-only. Then the answer is yes if it has a relocation for an address at exactly this offset with nothing added, and otherwise no: the second case is not tried. v becomes `Addr` of the symbol that the relocation names. This turns the call of a method through a [table of methods](../ref/descriptors.md) into a call of a function that is known.
+2. Else, the symbol is [the descriptor of a type](../ref/descriptors.md). Its bytes may not be written yet, so the compiler asks the type. If there is a field of a type that is `copyCompatibleType` with v at this offset, and it is `Size_`, `PtrBytes`, `Hash`, `Kind_` or `GCData`, v becomes that number or address: a `Const64` for `Size_` and `PtrBytes`, a `Const32` for `Hash`, a `Const8` for `Kind_`, and an `Addr` for `GCData`. Any other field at this offset is a no. For a type `*T` a load at the offset of the field `Elem` is known too, whatever the type of v is, and becomes the `Addr` of T's descriptor.
+
+The type of v stays. Every `Addr` made here has the argument `sb` of the rule, the base of the globals.
 
 Whoever finds a descriptor like this has to say that its type may now be put into an interface, or the linker may leave its methods out. The compiler notes that [with the function](../ref/object-file.md).
+
+## Whether an interface holds a pointer
+
+An [interface](../ref/descriptors.md) is two words: what the value is, and the value or a pointer to it. If the type is one word and a pointer itself, such as `*T`, the second word is the value. If such values can be compared too, two interfaces of that type are compared as two words, without a call. Two functions say when that is certain.
+
+`isDirectAndComparableType(v)` asks this of the first word of an `any`:
+
+- v is an `Addr` of a type's descriptor: the type decides.
+- v is `ITab` of an `IMake`: the first argument of the `IMake` decides, by these same rules.
+- Anything else is not known, a nil and a phi among them.
+
+`isDirectAndComparableIface(v)` asks it of the first word of an interface with methods, which is the address of a table of methods:
+
+```pseudo | It starts with table(v, 9). Only interfaces are followed through phis, and not the words themselves.
+table(v, deep):
+    if deep = 0: return false
+    if v is an Addr: return whether its
+            symbol is a table of methods
+            of such a type
+    if v is a ConstNil: return true
+    if v is an ITab:
+        return interface(v's argument,
+                deep - 1)
+    return false
+
+interface(v, deep):
+    if deep = 0: return false
+    if v is an IMake:
+        return table(v's first argument,
+                deep - 1)
+    if v is a Phi:
+        return whether interface(a,
+                deep - 1) is true for each
+                argument a
+    return false
+```
+
+A nil is good here, for the second word is nil then as well.
 
 ## Testing your own
 

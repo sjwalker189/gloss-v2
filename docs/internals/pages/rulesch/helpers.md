@@ -75,7 +75,59 @@ An operation has one number. amd64 has instructions that store a constant at an 
 
 If the offset were added with its sign, a negative one would take 1 from the value.
 
-arm64 has instructions that move a field of bits, given by its lowest bit and its width. `armBFAuxInt(lsb, width)` packs them as `lsb << 8 | width`, and `x.lsb()` and `x.width()` take them out. The parameters of a conditional comparison are [packed too](../ref/ops.md#what-an-operation-keeps), but the pass that makes such operations is off.
+arm64 has instructions that move a field of bits, given by its lowest bit and its width. `armBFAuxInt(lsb, width)` packs them as `lsb << 8 | width`, and `x.lsb()` and `x.width()` take them out. The mask of a field is a run of ones from bit 0 on:
+
+{{check rulesch-gives ARM64}}
+| Code | Value | Why |
+| --- | --- | --- |
+| `isARM64BFMask(0, 255, 0)` | `true` | 8 bits |
+| `isARM64BFMask(56, 255, 0)` | `false` | 56 + 8 is not below 64 |
+| `isARM64BFMask(0, -1, 1)` | `false` | 63 ones |
+| `arm64BFWidth(-1, 60)` | `4` | shifted without a sign |
+
+ The parameters of a conditional comparison are [packed too](../ref/ops.md#what-an-operation-keeps), but the pass that makes such operations is off.
+
+## What else the code reads
+
+Besides functions the code in a rule has names with a dot. An engine needs them before it can read a whole file of rules. These are all that stand in the files that an ordinary program meets: the general rules with `dec`, `divisible` and `divmod`, the two files of arm64 and the three of amd64. (Those for vectors and `dec64`, for machines with registers of 32 bits, read a few more.) The first column says what is read.
+
+{{check rulesch-names}}
+| Of | Written | What it is |
+| --- | --- | --- |
+| a value, a block | `.op` `.Type` `.args` `.uses` `.auxInt` `.aux` `.block` `.pos` `.Func` `.entry` | of a value: its operation, type, arguments (`x.args[1]` is the second), count of uses, number in 64 bits, reference, block and position; of a block its function, and of that the entry |
+| a value, a block | `.rematerializeable(` | whether a value can be made again: its operation says so, and those of all its arguments have the flag `fixedReg` |
+| a value, a block | `v.block.Func.pass.name` | the name of the pass: `opt`, `middle opt`, `late opt` and so on. The rules compare it with `opt` alone |
+| a value, a block | `v.block.Func.ownAux.Fn.abi(` `obj.abiInternal` | whether the function has the ordinary convention for calls. An assembly function's wrapper may have another |
+| a value, a block | `.useFMA(` | whether a product and a sum may be one instruction: true |
+| a value, a block | `obj.LSym` | `fn_.(*obj.LSym)` is `fn_`, seen as a symbol |
+| a type | `.size(` `.alignment(` `.numElem(` | of a type: its size and alignment in bytes, and the length of an array |
+| a type | `.elem(` `.ptrTo(` | what a pointer points to, or a list or an array has; and `*T` for T |
+| a type | `.fieldType(` `.fieldOff(` | the type and the offset of the field with this number. A pair and the results of a call have fields too |
+| a type | `.hasPointers(` | whether a pointer is somewhere in it. A text, a list, a map, a channel, a function and an interface have one |
+| a type | `.isInteger(` `.isSigned(` | a whole number, `uintptr` among them; one with a sign |
+| a type | `.isPtr(` `.isPtrShaped(` | `*T` alone; and `*T`, `unsafe.Pointer`, a map, a channel or a function |
+| a type | `.isBoolean(` `.isFloat(` `.isComplex(` `.isString(` `.isSlice(` `.isArray(` `.isStruct(` `.isInterface(` `.isFlags(` `.isSIMD(` | what the names say. No type of Gloss is complex |
+| a type | `.compare(` `types.cmPeq` | `t.compare(u) == types.cmPeq`: whether the back end takes the two for one type |
+| common types | `.uInt8` `.uInt16` `.uInt32` `.uInt64` `.int8` `.int16` `.int32` `.int64` `.int` `.uintptr` `.bool` `.float32` `.float64` `.string` `.bytePtr` `.bytePtrPtr` `.intPtr` `.float32Ptr` `.float64Ptr` `.vec128` | after `typ`: the types `u8` to `string`, then `*u8`, `**u8`, `*int`, `*f32`, `*f64`, and 16 bytes in a register for vectors |
+| common types | `types.types` `types.tuint8` `types.tuint32` `types.tuint64` | `types.types[types.tuint8]` is another way to write `typ.uInt8`, the same record |
+| common types | `types.typeFlags` `types.typeMem` | the types of flags and of memory |
+| common types | `types.newTuple(` | the type of a pair |
+| a record | `.m` `.s` `.k` `.a` `.max` `.hi` `.lo` `.sum` `.carry` `.c` | parts of the records that [functions](#all-functions) give, with the types that stand there; and `.c` the number in the reference of kind `PanicBoundsC`, an `i64` |
+| a record | `.val(` `.val8(` `.val16(` `.val64(` `.off(` `.canAdd32(` `.addOffset32(` `.lsb(` `.width(` | [packed numbers](#two-numbers-in-one) |
+| a record | `.eq(` `.ne(` `.lt(` `.le(` `.gt(` `.ge(` `.ult(` `.ule(` `.ugt(` `.uge(` `.ltNoov(` `.leNoov(` `.gtNoov(` `.geNoov(` | [of known flags](#flags-and-conditions), what the conditions ask: `Equal`, `NotEqual`, `LessThan` and so on. `leNoov` is Z or N, `gtNoov` neither |
+| numbers | `math.MinInt8` `math.MaxInt8` `math.MinInt16` `math.MaxInt16` `math.MinInt32` `math.MaxInt32` `math.MinInt64` `math.MaxInt64` | the smallest and the largest number of a type with a sign |
+| numbers | `math.isNaN(` `math.sqrt(` `math.floor(` `math.ceil(` `math.trunc(` `math.roundToEven(` `math.copysign(` | as in `std.math` |
+| numbers | `math.f32Bits(` `math.f64Bits(` `math.float32bits(` `math.float64bits(` `math.float32frombits(` `math.float64frombits(` | the bits of a floating-point number, and the number of bits |
+| numbers | `bits.bitLength(` `bits.onesCount(` | the number of bits up to the highest one, and of ones, in the width of the argument |
+| the machine | `config.ptrSize` `config.regSize` | 8 on both machines |
+| the machine | `config.ctxt_.arch.byteOrder` | the lowest byte first. Only `readN` gets it |
+| the machine | `config.ctxt_.flag_dynlink` | false, as Gloss makes no shared libraries |
+| the machine | `buildcfg.AMD64` | the [level](../ref/settings.md) of the processor that the program is for, 1 if nothing is said |
+| the machine | `repMoveThreshold` `repZeroThreshold` | 1408 bytes: larger pieces are copied or cleared by one instruction that repeats itself, on amd64 |
+| the compiler | `base.convertHash.matchPos(` | false. It belongs to a way of finding mistakes in conversions |
+| the compiler | `fe.debug_checknil(` | false: whether to print the nil checks that are removed |
+| the compiler | `fe.stringData(` | [the symbol of a constant text](memory.md#what-is-in-a-symbol) |
+| the compiler | `ir.syms.zerobase` | the symbol `runtime.zerobase`, the address of everything without a size |
 
 ## What an instruction can hold
 
@@ -169,80 +221,68 @@ Exchanged operands are the operation `InvertFlags`. A comparison with a constant
 
 **Not negative.** `isNonNegative(v)` looks at the operation of v:
 
+{{check rulesch-ops isNonNegative}}
 | Operation | Not negative if |
 | --- | --- |
-| `Const8` to `Const64` | the number is at least 0, in its width |
-| `StringLen` `SliceLen` `SliceCap`, every `ZeroExt`, `Ctz` and `BitLen` | always |
+| `Const8` `Const16` `Const32` `Const64` | the number is at least 0, in its width |
+| `StringLen` `SliceLen` `SliceCap` | always |
+| `ZeroExt8to16` `ZeroExt8to32` `ZeroExt8to64` `ZeroExt16to32` `ZeroExt16to64` `ZeroExt32to64` | always |
+| `Ctz8` `Ctz16` `Ctz32` `Ctz64` `Ctz8NonZero` `Ctz16NonZero` `Ctz32NonZero` `Ctz64NonZero` `BitLen8` `BitLen16` `BitLen32` `BitLen64` | always |
 | `Rsh64Ux64` `Rsh32Ux64` | the count is a `Const64` above 0 |
-| `Rsh64x64` `Rsh32x64` `Rsh16x64` `Rsh8x64` `Rsh64x32` `Rsh32x32`, and every `SignExt` but `SignExt8to16` | the first argument is not negative |
-| `And8` to `And64` | one of the two is not |
-| `Or`, `Xor`, `Div` and `Mod` of 8 to 64 bits with a sign | both are not |
+| `Rsh64x64` `Rsh32x64` `Rsh16x64` `Rsh8x64` `Rsh64x32` `Rsh32x32` | the first argument is not negative |
+| `SignExt8to32` `SignExt8to64` `SignExt16to32` `SignExt16to64` `SignExt32to64` | the argument is not negative. (`SignExt8to16` is missing) |
+| `And8` `And16` `And32` `And64` | one of the two is not |
+| `Or8` `Or16` `Or32` `Or64` `Xor8` `Xor16` `Xor32` `Xor64` `Div8` `Div16` `Div32` `Div64` `Mod8` `Mod16` `Mod32` `Mod64` | both are not |
 
 Anything else gives false, which says "not known". Asking whether the type has a sign would be wrong: a value of SSA may have a type with a sign where the program had one without. The list could be longer. It stops where the pass that [[follows branches => 4.24]] finds more.
 
-**The upper bits are 0.** On both machines an operation of 32 bits makes the upper half of its register 0. Then an instruction that does so again can go. `zeroUpper32Bits(x, 3)` is true in these cases, and false for any other:
+**Zero.** `isConstZero(v)` is true if v is nil, 0 or false, or is made of such parts, or is a part of such a value:
 
-- never, if the type of x has a sign and less than 8 bytes. The register allocator may store such a value on the stack and load it again, with its sign;
-- for these operations of amd64: `MOVLconst`, `MOVLQZX`, `CVTTSD2SL`, the loads `MOVLload`, `MOVWload` and `MOVBload` and these with `idx1`, `MOVLloadidx4`, the five operations `ADDL`, `SUBL`, `ANDL`, `ORL` and `XORL`, each also with `const` and with `load`, `NEGL`, `NOTL`, and `SHLL`, `SHRL` and `SARL`, each also with `const`; and for a `MOVQconst` whose number has no higher bits;
-- for these of arm64: `REV16W`, `REVW`, `RBITW`, `CLZW`, `EXTRWconst`, `MULW`, `MNEGW`, `MADDW`, `MSUBW`, `UDIVW`, `DIVW`, `UMODW`, `RORW` and `RORWconst`;
-- for an `Arg` of 4 bytes on amd64, which is loaded from the stack;
-- for a `Phi`, a `Select0` or a `Select1`, if the 3 has not been counted down to 0 and it is true of all arguments with a number one less. Phis can use each other, so there has to be an end.
+{{check rulesch-ops isConstZero}}
+| Operation | Zero if |
+| --- | --- |
+| `ConstNil` | always |
+| `Const8` `Const16` `Const32` `Const64` `ConstBool` `Const32F` `Const64F` | `auxInt` is 0. So -0.0 is not zero here, though `[0]` in a rule fits it |
+| `StringMake` `IMake` `SliceMake` `ComplexMake` | all arguments are |
+| `StringPtr` `StringLen` `SlicePtr` `SliceLen` `SliceCap` `ITab` `IData` `ComplexReal` `ComplexImag` | the argument is |
 
-`zeroUpper48Bits` and `zeroUpper56Bits` are only asked on amd64. The first is true for `MOVWQZX`, `MOVWload` and that with `idx1` and `idx2`, the second for `MOVBQZX`, `MOVBload` and that with `idx1`. Both are true for a `MOVLconst` or `MOVQconst` whose number is small enough, for an `Arg` of 2 or 1 bytes, and through phis as above.
+Constants of whole strings, lists and interfaces are not in it. The rules make them of parts before, `ConstInterface` an `IMake` of two `ConstNil`. Nor is `StructMake`.
+
+**The upper bits are 0.** On both machines an operation of 32 bits makes the upper half of its register 0. Then an instruction that does so again can go. `zeroUpper32Bits(x, 3)` says whether the upper 32 bits of the register are known to be 0. `zeroUpper48Bits` and `zeroUpper56Bits` say the same of more bits, and are only asked on amd64.
+
+All three are false at once if the type of x has a sign and less than 8 bytes. The register allocator may store such a value on the stack and load it again, with its sign. Otherwise the operation of x decides. An empty cell is false, and so is what is not in the table:
+
+{{check rulesch-ops zeroUpper32Bits zeroUpper48Bits zeroUpper56Bits}}
+| Operation | 32 | 48 | 56 |
+| --- | --- | --- | --- |
+| `MOVLconst` | yes | number 0 to 65535 | number 0 to 255 |
+| `MOVQconst` | number 0 to 2^32 - 1 | number 0 to 65535 | number 0 to 255 |
+| `MOVLQZX` `MOVLload` `MOVLloadidx1` `MOVLloadidx4` `CVTTSD2SL` | yes | | |
+| `MOVWload` `MOVWloadidx1` | yes | yes | |
+| `MOVWQZX` `MOVWloadidx2` | | yes | |
+| `MOVBload` `MOVBloadidx1` | yes | | yes |
+| `MOVBQZX` | | | yes |
+| `ADDL` `SUBL` `ANDL` `ORL` `XORL` | yes | | |
+| `ADDLconst` `SUBLconst` `ANDLconst` `ORLconst` `XORLconst` | yes | | |
+| `ADDLload` `SUBLload` `ANDLload` `ORLload` `XORLload` | yes | | |
+| `NEGL` `NOTL` `SHLL` `SHRL` `SARL` `SHLLconst` `SHRLconst` `SARLconst` | yes | | |
+| `REV16W` `REVW` `RBITW` `CLZW` `EXTRWconst` `MULW` `MNEGW` `MADDW` `MSUBW` `UDIVW` `DIVW` `UMODW` `RORW` `RORWconst` | yes | | |
+| `Arg`, on amd64 alone, which loads it from the stack | 4 bytes | 2 bytes | 1 byte |
+| `Phi` `Select0` `Select1` | see below | see below | see below |
+
+The three last ones are true if the second argument of the function is above 0, and the function is true of every argument of x with a number one less. Phis can use each other, so there has to be an end.
 
 **An order for two operands.** `x < y` and `y > x` are the same comparison. If a function has both, one instruction should serve. So the rules bring each comparison into one order, with `canonLessThan(x, y)`:
 
 1. If the operations are different, the one with the [smaller number](../ref/ops.md#the-order-of-the-numbers) is less.
-2. Else, if their lines in the source are different, the file with the smaller number, and in one file the earlier line.
+2. Else, if their [positions](driver.md#the-result) are not of one file and line, the file with the smaller number, and in one file the earlier line. The files have their numbers in the order in which the compiler met them.
 3. Else the value with the smaller number.
 
 The last step is why the [numbers of new values](driver.md#the-result) matter to someone who compares with the compiler. Nothing depends on them otherwise.
 
-## What else the code reads
-
-Besides functions the code in a rule has names with a dot. This is all of them, in the files that an ordinary program meets.
-
-{{check rulesch-names}}
-| Written | What it is |
-| --- | --- |
-| `.op` `.Type` `.args` `.uses` `.auxInt` `.aux` `.block` `.pos` `.Func` `.entry` | of a value: its operation, type, arguments (`x.args[1]` is the second), count of uses, number in 64 bits, reference, block and position; of a block its function, and of that the entry |
-| `.rematerializeable(` | whether a value can be made again: its operation says so, and those of all its arguments have the flag `fixedReg` |
-| `.uInt8` `.uInt16` `.uInt32` `.uInt64` `.int8` `.int16` `.int32` `.int64` `.int` `.uintptr` `.bool` `.float32` `.float64` `.string` `.bytePtr` `.bytePtrPtr` `.intPtr` `.float32Ptr` `.float64Ptr` `.vec128` | after `typ`: the types `u8` to `string`, then `*u8`, `**u8`, `*int`, `*f32`, `*f64`, and 16 bytes in a register for vectors |
-| `types.types` `types.tuint8` `types.tuint32` `types.tuint64` | `types.types[types.tuint8]` is another way to write `typ.uInt8`, the same record |
-| `types.typeFlags` `types.typeMem` | the types of flags and of memory |
-| `types.newTuple(` | the type of a pair |
-| `.size(` `.alignment(` `.numElem(` | of a type: its size and alignment in bytes, and the length of an array |
-| `.elem(` `.ptrTo(` | what a pointer points to, or a list or an array has; and `*T` for T |
-| `.fieldType(` `.fieldOff(` | the type and the offset of the field with this number. A pair and the results of a call have fields too |
-| `.hasPointers(` | whether a pointer is somewhere in it. A text, a list, a map, a channel, a function and an interface have one |
-| `.isInteger(` `.isSigned(` | a whole number, `uintptr` among them; one with a sign |
-| `.isPtr(` `.isPtrShaped(` | `*T` alone; and `*T`, `unsafe.Pointer`, a map, a channel or a function |
-| `.isBoolean(` `.isFloat(` `.isComplex(` `.isString(` `.isSlice(` `.isArray(` `.isStruct(` `.isInterface(` `.isFlags(` `.isSIMD(` | what the names say. No type of Gloss is complex |
-| `.compare(` `types.cmPeq` | `t.compare(u) == types.cmPeq`: whether the back end takes the two for one type |
-| `.m` `.s` `.k` `.a` `.max` `.hi` `.lo` `.sum` `.carry` `.c` | parts of the records that functions give, see below; and `.c` the number in the reference of kind `PanicBoundsC` |
-| `.val(` `.val8(` `.val16(` `.val64(` `.off(` `.canAdd32(` `.addOffset32(` `.lsb(` `.width(` | [packed numbers](#two-numbers-in-one) |
-| `.eq(` `.ne(` `.lt(` `.le(` `.gt(` `.ge(` `.ult(` `.ule(` `.ugt(` `.uge(` `.ltNoov(` `.leNoov(` `.gtNoov(` `.geNoov(` | [of known flags](#flags-and-conditions), what the conditions ask: `Equal`, `NotEqual`, `LessThan` and so on. `leNoov` is Z or N, `gtNoov` neither |
-| `math.MinInt8` `math.MaxInt8` `math.MinInt16` `math.MaxInt16` `math.MinInt32` `math.MaxInt32` `math.MinInt64` `math.MaxInt64` | the smallest and the largest number of a type with a sign |
-| `math.isNaN(` `math.sqrt(` `math.floor(` `math.ceil(` `math.trunc(` `math.roundToEven(` `math.copysign(` | as in `std.math` |
-| `math.f32Bits(` `math.f64Bits(` `math.float32bits(` `math.float64bits(` `math.float32frombits(` `math.float64frombits(` | the bits of a floating-point number, and the number of bits |
-| `bits.bitLength(` `bits.onesCount(` | the number of bits up to the highest one, and of ones, in the width of the argument |
-| `config.ptrSize` `config.regSize` | 8 on both machines |
-| `config.ctxt_.arch.byteOrder` | the lowest byte first. Only `readN` gets it |
-| `config.ctxt_.flag_dynlink` | false, as Gloss makes no shared libraries |
-| `buildcfg.AMD64` | the [level](../ref/settings.md) of the processor that the program is for, 1 if nothing is said |
-| `repMoveThreshold` `repZeroThreshold` | 1408 bytes: larger pieces are copied or cleared by one instruction that repeats itself, on amd64 |
-| `v.block.Func.pass.name` | the name of the pass, `opt` or `late opt` |
-| `.useFMA(` | whether a product and a sum may be one instruction: true |
-| `v.block.Func.ownAux.Fn.abi(` `obj.abiInternal` | whether the function has the ordinary convention for calls. An assembly function's wrapper may have another |
-| `base.convertHash.matchPos(` | false. It belongs to a way of finding mistakes in conversions |
-| `fe.debug_checknil(` | false: whether to print the nil checks that are removed |
-| `fe.stringData(` | [the symbol of a constant text](memory.md#what-is-in-a-symbol) |
-| `ir.syms.zerobase` | the symbol `runtime.zerobase`, the address of everything without a size |
-| `obj.LSym` | `fn_.(*obj.LSym)` is `fn_`, seen as a symbol |
-
 ## All functions
 
-*Rules* counts the rules, as written, that call a function, in the files that an ordinary program meets. A name with N stands for one function for each width.
+*Rules* counts the rules, as written, that call a function, in the files that an ordinary program meets. A name with N stands for one function for each width, and `iN` for the type of that width. The arguments and the result have the types of the compiler's source: the rules divide and compare with them. `T` is the type of the argument, whatever whole number that is.
 
 {{table rulesch-helpers}}
 
