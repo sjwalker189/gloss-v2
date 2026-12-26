@@ -48,7 +48,7 @@ struct:
             stop
 ```
 
-A pointer has `P` in its record in any case, and `reach` corrects it. The pointer to a named type can be made before the back end knows what the name stands for, and so before it knows whether that is in the heap. All others ask `reach`, and never look at the record.
+A pointer has `P` in its record in any case, and `reach` corrects it. The pointer to a named type can be made before the back end knows what the name stands for, and so before it knows whether that is in the heap. All others ask `reach`, and never look at the record. The answer is certain only when the size of the element is known, for a struct may get the flag [not before that](types.md#making-a-type). If such a type contains itself, the answer can be `P` at first and 0 later, and a struct keeps the one that it got. No type of the runtime is like that.
 
 "Has this type pointers?" means `reach(t) > 0`, and is asked all over the back end: a value without pointers needs no [[write barrier]], and memory for such values is never searched.
 
@@ -107,11 +107,11 @@ The collector gets the bits as bytes, the [[pointer mask]]. The word `i` is the 
 | `main.Scene` | 0, 10 | `0104000000000000` |
 | `main.Node` | 1, 2 | `0600000000000000` |
 
-Each mask becomes a symbol of its own, and is named by its contents, `runtime.gcbits.` and the bytes in hexadecimal. Types with the same mask share it in one package and between packages. The type descriptor has the address of the mask, and `ptrBytes` tells how many bits count.
+Each mask becomes a symbol of its own, and is named by its contents, `runtime.gcbits.` and the bytes in hexadecimal. Types with the same mask share it in one package and between packages. A type without pointers has the mask of no bytes, `runtime.gcbits.` with nothing after it. The type descriptor has the address of the mask, and `ptrBytes` tells how many bits count.
 
 {{dump object symbol type:main.Scene in running/btypes.gl :: R_ADDR, runtime.gcbits | gcbits | In the object file the descriptor of `Scene` refers to its mask.}}
 
-The mask for an array of a million strings would be larger than the program. So a type with more than 128 words up to the end of its last pointer, `reach / P > 128`, gets no mask. Its descriptor has the address of a variable without a value, and the runtime makes the mask when it is needed for the first time, by the same rule. The limit is `MaxPtrmaskBytes`, 16 bytes, and the runtime's source says that it is an estimate that nobody has measured.
+The mask for an array of a million strings would be larger than the program. So a type with more than 128 words up to the end of its last pointer, `reach / P > 128`, gets no mask. Its descriptor has the address of a variable of `P` bytes without a value, whose name is `type:.gcmask.` and the [text for symbols](identity.md#three-texts-of-a-type). The runtime makes the mask when it is needed for the first time, by the same rule, and puts its address there. A variable on the stack whose address is taken is the exception: the table of these variables, [[5.3]], refers to the whole mask of the type, however long it is. The limit is `MaxPtrmaskBytes`, 16 bytes, and the runtime's source says that it is an estimate that nobody has measured.
 
 The same function `mark` describes a stack frame, with each variable at its place in the frame. There an address in a register is found otherwise; [[5.3]] has all of it.
 

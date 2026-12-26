@@ -90,6 +90,7 @@ is held to is in the last column.
 | `btypes-layouts` | check | a type, and columns of what is worked out of it: `Size`, `Alignment`, `Offsets`, `Class`, `Pointers`, `Words`, `Whole registers`, `Float registers`, `In an interface`. `gen/btypestables.gl` says how types are written | the back end's own functions |
 | `btypes-marks` | check | the marks of a position | the source |
 | `btypes-masks` | check | a type of `running/btypes.gl`, its words that are pointers, and the mask | the descriptor in the object file |
+| `btypes-packages` | check | the packages that only the back end has: path, prefix, name | the source |
 | `btypes-pairs` | check | two types, whether they are identical, and by the strict rule | the back end's own functions |
 | `btypes-texts` | check | a type, and its three texts | the same |
 | `btypes-words` | check | a line, a column and marks, the place, and how it is printed | the same |

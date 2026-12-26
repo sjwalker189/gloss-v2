@@ -26,6 +26,8 @@ So it has types of its own, and they know less. There is no enum, no union and n
 | the 3 of `Vec<3>` | an array of three structs whose one field is called `Const$int`, or `Const$bool` for a bool |
 | a name with `type`, `struct` or `enum` | a named type, with the type that it stands for |
 
+A program can write neither a channel nor an embedded field, for the front end refuses both. The library has a few, so the back end has rules for them, and so have these pages.
+
 A **note** is a text at a field. The back end looks at the notes that the front end has made, which all begin with `gloss:`, and passes on the others. All of them go into the descriptor, where the printing functions find them.
 
 ## The record
@@ -75,7 +77,7 @@ The flags are these. A **not-in-heap** type is one of memory that the collector 
 | Bit | Name | Set if |
 | --: | --- | --- |
 | 1 | `typeNotInHeap` | the type is not in the heap, or a part of it is not |
-| 2 | `typeNoalg` | there shall be no function that compares it: the compiler's own structs, such as that of a closure. A pointer to one has it too |
+| 2 | `typeNoalg` | there shall be no function that compares it: the compiler's own structs and arrays, such as the record of a closure. A pointer to one has it too |
 | 4 | `typeDeferwidth` | it is on the [list of types that wait for their size](sizes.md#types-that-contain-themselves) |
 | 8 | `typeRecur` | a search through embedded types is inside this one: it would go round in a circle otherwise |
 | 16 | `typeIsShape` | it is a [shape](#shapes) |
@@ -160,7 +162,7 @@ A name in the back end is a **symbol**: a record with a package and a text. The 
 7 -
 ```
 
-A package is found by its path in one map, and has a map of its own from texts to symbols. **An exported name of a field or a method belongs to the package that is being compiled**, whichever package declares it. A name is exported if its first character is a capital letter. That is still so for the names in the back end: the front end gives a `pub` name a capital on the way, except where [two would become one](../ref/unit-codes.md#the-rules). So `X` of one package and `X` of another are one symbol, and `x` of one and `x` of another are two, as the language wants it for the methods of an interface.
+A package is found by its path in one map, and has a map of its own from texts to symbols. **An exported name of a field or a method belongs to the package that is being compiled**, whichever package declares it. A name is exported if its first character is a capital letter, which means the Unicode category Lu: `É` is one, while `ǅ` and `Ⅷ` are not. That is still so for the names in the back end: the front end gives a `pub` name a capital on the way, except where [two would become one](../ref/unit-codes.md#the-rules). So `X` of one package and `X` of another are one symbol, and `x` of one and `x` of another are two, as the language wants it for the methods of an interface.
 
 ```pseudo | The symbol of a field or a method.
 selector(path, name):
@@ -187,33 +189,49 @@ prefix(path):
 
 `acme/kit.v2` becomes `acme/kit%2ev2`, and `acme.org/kit` stays as it is, since only a dot in the last part is escaped.
 
-Some packages exist in the back end only. Their prefix is set by hand and has a `:` in place of the dot, so that no program can have such a package.
+Some packages exist in the back end only. Their prefixes are set by hand, whatever the pseudocode above would give. Every package also has a **name**, by which messages call it. The unit brings it for those of the program, and here it is set too. This list is complete:
 
-| Path | Prefix | What is in it |
-| --- | --- | --- |
-| `go.builtin` | `go:builtin` | the types of the language: `int32`, `error` |
-| `unsafe` | `unsafe` | `Pointer` |
-| `go.runtime` | `runtime` | the declarations of the runtime's functions that the compiler calls |
-| `go.internal/runtime/maps` | `internal/runtime/maps` | the types of the maps' tables |
-| `go.itab` | `go:itab` | the [[interface tables]] |
-| `go.shape` | `go.shape` | [shapes](#shapes) |
-| `type` | `type` | the names of type descriptors |
+{{check btypes-packages}}
+| Path | Prefix | Name | What is in it |
+| --- | --- | --- | --- |
+| `go.builtin` | `go:builtin` | | the types of the language: `int32`, `error` |
+| `unsafe` | `unsafe` | `unsafe` | `Pointer` |
+| `go.runtime` | `runtime` | `runtime` | the declarations of the runtime's functions that the compiler calls |
+| `go.internal/runtime/maps` | `internal/runtime/maps` | `internal/runtime/maps` | the types of the maps' tables |
+| `go.itab` | `go:itab` | `go.itab` | the [[interface tables]] |
+| `go` | `go` | | wrappers for methods of types without a name |
+| `go.coverage` | `runtime/coverage` | `runtime/coverage` | the functions that count which lines have run |
+| `go.shape` | `go.shape` | `go.shape` | [shapes](#shapes) |
+| `type` | `type` | `type` | the names of type descriptors |
+
+A `:` cannot come out of the pseudocode by itself, so no package of a program has the prefix `go:builtin` or `go:itab`. Two of the prefixes are those of real packages, on purpose: what the compiler declares there has to be the same symbol for the linker as the function or the type in the runtime.
 
 ## Making a type
 
 There is a function for each kind that takes the parts and fills in a record. Three things in them matter.
 
-1. **Pointers and slices are made once.** The pointer to `T` is kept in the `cache` of `T`, and whoever asks again gets it. So for these two the same element means the same address. All others are made anew each time: two mentions of `Array<Point, 3>` can be two records, and [identity](identity.md) has to look inside. When the functions of a package are compiled in parallel, new pointers are no longer put into the cache, because two threads would write there. A pointer that is there already is still used.
+1. **Pointers and slices are made once.** The pointer to `T` is kept in the `cache` of `T`, and whoever asks again gets it. So for these two the same element means the same address. The interface without methods and without a name is one record too. All others are made anew each time: two mentions of `Array<Point, 3>` can be two records, and [identity](identity.md) has to look inside. When the functions of a package are compiled in parallel, new pointers are no longer put into the cache, because two threads would write there. A pointer that is there already is still used.
 2. **A pointer knows its size at once**: that of an address, whatever it points to. This is what lets a type contain a pointer to itself.
-3. **Three flags go from the parts to the whole**, at the moment when it is made.
+3. **Three flags go from the parts to the whole**, at the moment when it is made. No other flag does, and none goes anywhere else.
 
 | Flag | Goes from | To |
 | --- | --- | --- |
-| `typeHasShape` | the element, the key, a field, a parameter, a result | every composite type |
+| `typeHasShape` | the element, the key, a field, a receiver, a parameter, a result, the type of a method, an embedded interface | every composite type |
 | `typeNotInHeap` | the element of an array, a field | the array, the struct. Not to a pointer or a slice: *they* are in the heap |
-| `typeNoalg` | what is pointed to | the pointer |
+| `typeNoalg` | what is pointed to | the pointer, whose class is then `NOALG` from the beginning |
 
-The types of the language are made when the back end starts, in the package `go.builtin`. Some come twice. `byte` is a record of its own beside `uint8`, and `rune` beside `int32`, so that messages can use the word of the program. `any` is a named type beside the unnamed interface without methods. `error` is a named interface with the method `Error`, and the only name in the back end that is not from the source.
+A part can be a named type whose meaning is not known yet, as the next section shows, and its flags may come later. For `typeNotInHeap` this is made good: working out the size of an array or a struct sets the flag once more, from its parts as they are then.
+
+The types of the language are made when the back end starts, and are never made again:
+
+| Types | Package |
+| --- | --- |
+| the kinds 1 to 16 and `string`, by the names that Go has for them: `int8` to `uint64`, `int`, `uint`, `uintptr`, `complex64`, `complex128`, `float32`, `float64`, `bool`, `string` | `go.builtin` |
+| `byte`, of the kind `TUINT8`, and `rune`, of the kind `TINT32`: records of their own beside `uint8` and `int32`, so that messages can use the word of the program | `go.builtin` |
+| `any`, a name for an interface without methods | `go.builtin` |
+| `error`, an interface with the method `Error() string`. The symbol of the method belongs to the package that is compiled, like that of every exported method | `go.builtin` |
+| `comparable`, an interface without methods. It serves only to limit type parameters, so no value has this type | `go.builtin` |
+| `Pointer`, of the kind `TUNSAFEPTR` | `unsafe` |
 
 ## Named types
 
@@ -257,8 +275,8 @@ setUnderlying(t, u):
     copy from u to t: kind, extra, width,
         align, class, pointers, registers,
         underlying
-    if u is not in the heap: t neither
-    if u has a shape: t too
+    if u has typeNotInHeap: set it in t
+    if u has typeHasShape: set it in t
     if t is an interface:
         copy both lists of methods
     for each w in waiting:
@@ -266,6 +284,8 @@ setUnderlying(t, u):
 ```
 
 The declaration is entered **before** the type that it stands for is read. When the reader meets `Node` again inside the fields, it finds the record, uses its address, and does not go in a second time. The record is filled later, in place, so all who hold the address see the kind change from `TFORW` to `TSTRUCT`.
+
+The numbers are copied as they are. If `u` has no size yet, `t` has none after this either, and is worked out by itself when somebody asks. No type is read while a size is being worked out, so `u` is never in the middle of it. The other flags are not copied. For `typeNoalg` that makes no difference, since the compiler gives none of its own structs a name.
 
 `t.extra` and `u.extra` are one address after this: the list of fields is shared by the name and the struct that it stands for. A named type does not get the methods of `u`, unless it is an interface. The waiting list is for a name that stands for another name which is itself being read.
 

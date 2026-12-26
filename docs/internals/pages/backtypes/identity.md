@@ -114,10 +114,11 @@ A type is written in three ways:
 | `fn(Point, i32) (f64, bool)` | `func(main.Point, int32) (float64, bool)` | `func(main.Point, int32) (float64, bool)` | `func(Point, int32) (float64, bool)` |
 | `interface {Area() f64; at(Point)}` | `interface { Area() float64; main.at(main.Point) }` | `interface { Area() float64; main.at(main.Point) }` | `interface { Area() float64; main.at(Point) }` |
 | `chan error` | `chan error` | `chan error` | `chan error` |
+| `comparable` | `go:builtin.comparable` | `comparable` | `comparable` |
 
 The first is the **text for symbols**. The descriptor of a type is the symbol `type:` with this text after it. Two packages that use `List<Point>` each write the descriptor `type:[]main.Point`, and the linker keeps one of them. If they wrote it differently, the program would have two types where the language has one, and a `match` would miss. If two types had one text, one would take the place of the other.
 
-So this text has to follow the rule of identity: **two types are strictly identical if and only if their texts for symbols are equal**. There are two exceptions, and the back end avoids both. The receiver of a method is written, though it is not compared: such a type is never asked for its descriptor. And an interface without methods in which a shape is embedded is written like `any`, though it is not strictly identical to it.
+So this text has to follow the rule of identity: **two types are strictly identical if and only if their texts for symbols are equal**. There are two exceptions among the types that a program can have, and the back end avoids both. The receiver of a method is written, though it is not compared: such a type is never asked for its descriptor. And an interface without methods in which a shape is embedded is written like `any`, though it is not strictly identical to it.
 
 The second text is what the program itself shows, when `println` prints a type. It has the short name of each package, and so two types can have the same. The third is for the messages of the compiler.
 
@@ -126,11 +127,16 @@ text(t, mode):
     if mode is not messages:
         byte, rune, any: write as uint8,
             int32, interface {}
+    if t is a type of the language, not
+            comparable:
+        write its name, nothing before it
+        return
     if t has a name:
         name <- its name
-        if mode is not symbols:
-            cut "·" and the digits after
-                it from the end
+        if mode is not symbols, and name
+                ends in "·" and any number
+                of digits, or none:
+            cut "·" and those digits off
         write qualify(its package), name
         return
     by the kind of t:
@@ -159,12 +165,20 @@ list(l):
     function: "...", text(its element)
 ```
 
-- `error` and the types of the language are written without a package. `rawptr` is `unsafe.Pointer`.
-- **The array that stands for a constant argument** is written as the constant: `3`, or `true` and `false` for 1 and 0. It is an array whose element is an unnamed struct with the one field `Const$int` or `Const$bool`.
+- `rawptr` is written `unsafe.Pointer` in all three. `comparable` is treated like any type with a name, but has no descriptor.
+- **The array that stands for a constant argument** is written as the constant. It is an array whose element is an unnamed struct with one field. If the field is called `Const$int`, the text is the length in decimal digits, `3`. If it is called `Const$bool`, the text is `false` for the length 0 and `true` for any other.
 - A channel that sends and receives, whose element is an unnamed channel that only receives, has the element in parentheses: `chan (<-chan int32)`.
 - `receiver(t)` is nothing if the function has none, and otherwise `method`, the list with the receiver, and a space.
 
-`qualify(p)` is the package with a dot after it. In the text for symbols it is the [prefix](types.md#names-and-packages) of `p`. In the second it is the name of `p`. In messages it is the name of `p`, but nothing at all for the package that is being compiled.
+`qualify(p)` is the package with a dot after it:
+
+| Text | `qualify(p)` |
+| --- | --- |
+| for symbols | the [prefix](types.md#names-and-packages) of `p`, and a dot |
+| for reflection | the name of `p`, and a dot |
+| for messages | nothing if `p` is the package that is being compiled; else the name of `p`, and a dot |
+
+If `p` has an empty name, the last two write nothing, not even the dot.
 
 ```pseudo | The fields of a struct, and the methods of an interface in their order. No field: "struct {}". No method: "interface {}".
 struct:
@@ -194,17 +208,32 @@ interface:
     "interface {"
     for each method m:
         ";" if it is not the first
-        " ", m's name, signature(m)
+        " "
+        if m's name is not exported:
+            p <- the package of m's name
+            if mode is reflection:
+                write qualify(p)
+            else:
+                write prefix(p), "."
+        m's name, signature(m)
     " }"
-    a name that is not exported has
-    qualify(its package) in front.
-    In messages it has the prefix, as
-    in the text for symbols
 ```
 
-An embedded field is written as its type alone. If the field has another name than the type, because the type was reached through another name, the text for symbols has both with ` = ` between them, `Int = int`. This form does not exist in the language, and that is why it is used: it can be taken for nothing else.
+The two differ in messages: `x` of the package that is compiled is `x` in a struct and `main.x` in an interface. For reflection it is the other way round: a field has no package before it, and a method has.
 
-The quotes are those of a Gloss string literal. `"` and `\` get a `\`, the control characters that have a letter are written `\n` and the like, other characters that cannot be printed as `\x01`, `\u200b` or `\U000e0001`, and all else stands for itself.
+An embedded field is written as its type alone. If the field has another name than the type, because the type was reached through another name, the text for symbols has both with ` = ` between them, `Int = int`. This form does not exist in the language, and that is why it is used: it can be taken for nothing else. A pointer that is embedded has no name of its own. The front end sees to it, and the back end stops if one has.
+
+The quotes are those of a Gloss string literal. The first line that fits decides:
+
+| Character | Written |
+| --- | --- |
+| `"` and `\` | with a `\` before it |
+| a letter, mark, number, punctuation or symbol of Unicode (categories L, M, N, P, S), or the space 20 hex | as it is |
+| 07 to 0d hex | `\a`, `\b`, `\t`, `\n`, `\v`, `\f`, `\r` |
+| below 20 hex, and 7f hex | `\x` and two hexadecimal digits: `\x01` |
+| a byte that is not a part of UTF-8 | the same: `\xff` |
+| below 10000 hex | `\u` and four: `\u200b` |
+| any other | `\U` and eight: `\U000e0001` |
 
 A type that contains itself does not lead to endless text, because a name is written and not opened. One message writes a named type by what it stands for, "type ... larger than address space", and inside that text the type itself is written as `@` and the offset where its text begins.
 
@@ -226,7 +255,7 @@ return h[0] | h[1] << 8 | h[2] << 16
 | `f64` | `float64` | `6ca6d294` |
 | `*kit.Point` | `*acme/kit%2ev2.Point` | `573622ee` |
 
-The first byte is changed so that the result is not a SHA-256 that another program might take for one of its own. The same changed hash, with all its 32 bytes, is used wherever the compiler needs a short name for a long text, that of a shape among them.
+The first byte is changed so that the result is not a SHA-256 that another program might take for one of its own. The same changed hash, with all its 32 bytes, is the name of a shape whose text is too long.
 
 Two types can have the same hash. After a hit the code compares the addresses of the descriptors, so this costs time and is not wrong.
 
@@ -269,12 +298,13 @@ Some passes sort values by their type, to have equal ones side by side. For them
 ```pseudo | Comparing the types a and b. The first difference decides.
 the same record: equal
 the number of the kind
-byte and uint8, rune and int32, any and
-    an interface without methods: equal
+byte and uint8, rune and int32: equal
+any and an interface without methods,
+    with a name or without: equal
 if one has a name, or both:
     a type without a name is less
     then by the names, and it is decided
-by the parts:
+by the parts, a smaller number is less:
     pointer, slice: the elements
     array:   the number, the elements
     channel: the direction, the elements
@@ -284,12 +314,17 @@ by the parts:
              that is not variadic is less;
              each receiver, parameter and
              result
-    struct:  for each field embedded or
-             not, the note, the name, the
-             type; then fewer fields
+    struct:  for each field: one that is
+             not embedded is less; the
+             note, byte by byte; the
+             name; the type; and at last
+             fewer fields are less
     interface: for each method the name,
-             the type; then fewer methods
+             the type; and at last fewer
+             methods are less
 ```
+
+The rule for `any` is wider than that of `special`, where the other interface must not have a name. So this is no order in the strict sense: `any` is equal to each of two named interfaces without methods, and those two are not equal to each other. A sort may leave such types in any sequence. By the comment of the source, which asks for consistency, that is a mistake. No harm of it is known: all these types have one layout and one comparison class.
 
 Two names are compared by the length of the text, then by the length of the packages' prefixes, then by the prefixes, and then by the text. Lengths come first because comparing them is one instruction.
 
@@ -303,4 +338,4 @@ A first version needs `identical` without shapes, the text for symbols and the h
 
 ## Testing your own
 
-Make a few hundred types at random with few names, few packages and small numbers, so that equal ones are frequent, and ask for each pair whether the two are identical, and whether their texts are equal. The answers must agree. The site's check does this with a program written from these pages and with the back end's own functions, for 42 sets of more than 130 types, and compares all three texts and the hash. For the types of a program, the symbols that `gloss build -a -o prog -gcflags=-S main.gl` prints begin with `type:` and end in the text. The four bytes of the hash are at the offset 16 of each: they are the field `Hash` of [the descriptor](../ref/descriptors.md).
+Make a few hundred types at random with few names, few packages and small numbers, so that equal ones are frequent, and ask for each pair whether the two are identical, and whether their texts are equal. The answers must agree. The site's check does this with a program written from these pages and with the back end's own functions, for 42 sets of more than 200 types, and compares all three texts and the hash. For the types of a program, the symbols that `gloss build -a -o prog -gcflags=-S main.gl` prints begin with `type:` and end in the text. The four bytes of the hash are at the offset 16 of each: they are the field `Hash` of [the descriptor](../ref/descriptors.md).
