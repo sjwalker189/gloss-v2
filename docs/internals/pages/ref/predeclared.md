@@ -75,18 +75,18 @@ Each row was given to the checker, with the same variables.
 
 `max(1.5, 2)` prints as 2, but it is a floating-point constant: the kind is the widest of all arguments, whichever wins. The order is `untyped int`, `untyped rune`, `untyped float`.
 
-## What the checker lets through
+## Values that are none
 
-`transmute(T) x` is described as the bits of `x` as a `T` *of the same size*, where neither type holds a pointer. The compiler checks neither. It copies `x` to memory and reads a `T` from there, so a larger `T` takes in whatever lies beside it, and no `unsafe` block is asked for. A rebuild should refuse both.
+`transmute(T) x` is the bits of `x` as a `T`. It copies `x` to memory and reads a `T` from there, so a larger `T` would take in whatever lies beside it, and a `T` with a pointer would point anywhere. The checker refuses both, and then no `unsafe` block is needed. A type whose size it does not know, an enum or a union, it refuses too.
 
 {{check predeclared-gives}}
 
 | Expression | Its type, or the error |
 | --- | --- |
-| `transmute(string) n` | string |
-| `transmute(*int) n` | *int |
-
-The number of arguments of the functions of `unsafe` is not checked either. For some the back end reports it, in its own words, and `unsafe.sizeof()` stops the compiler with an internal error.
+| `transmute(f64) n` | f64 |
+| `transmute(f32) n` | refused: `transmute needs two types of one size` |
+| `transmute(string) n` | refused: `transmute reads the bits of a value that holds no pointer` |
+| `transmute(*int) n` | refused: `transmute reads the bits of a value that holds no pointer` |
 
 ### Elements without a value
 

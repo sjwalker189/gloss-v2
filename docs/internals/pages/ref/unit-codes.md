@@ -179,7 +179,7 @@ The number in `pragmas`. A function with several attributes has the bits of all 
 
 A **sync marker** is a number that says what comes next. With the flag 1 in the header, each rule with a marker in the table above has it before its first field, each code before the code, and each `bool`, `int`, `uint` and reference before itself. After the marker's number, a `uint`, comes a `uint` that says how many strings follow, and that many references to strings: the lines of the writer that wrote it. A reader that finds another marker than the one it expects can say at once where, instead of failing somewhere after it.
 
-No file has them. The front end always leaves them out. The back end puts them into what it writes itself when it is given `-d=syncframes=0`, but the elements that it copies have none, so that the file it makes cannot be read. Someone who writes a front end of their own should put them in from the start, for both sides, and compare. The marker 0 is none.
+Usually no file has them. With `-d=syncframes=0` both ends put them into what they write, and with a greater number that many lines of the writer. The back end copies elements out of the files of other packages, so all packages have to be compiled with it: `gloss build -gcflags=all=-d=syncframes=0`. Someone who writes a front end of their own should put them in from the start, for both sides, and compare. The marker 0 is none.
 
 {{table unit-markers}}
 

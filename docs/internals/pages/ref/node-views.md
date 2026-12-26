@@ -42,19 +42,20 @@ These answer questions about a statement in its surroundings. The first two are 
 
 `isLoop()` says whether the loop is written `loop`. `blockTail` is `tailOf` of a `Block`. `hasElse` says whether an `if` has an `elseIf` or an `elseBlock`.
 
-## Where a view hides a mistake
+## Views of what is refused
 
-The parser takes two forms that no program should have, and the view gives the checker no sign of them. So the compiler takes them too, and the program does something else than it says.
+The parser takes two forms that no program should have. A view of only the right parts would hide them from the checker, so it has a function that tells of them: `isFull()` and `named()`.
 
 {{check nodeviews-gives}}
 
 | Source | Function | Gives |
 | --- | --- | --- |
-| `x = a[1::3];` | `SliceExpr.high` | `3` |
-| `x = a[1::3];` | `SliceExpr.max` | none |
+| `x = a[1::3];` | `SliceExpr.high` | none |
+| `x = a[1::3];` | `SliceExpr.max` | `3` |
+| `x = a[1::3];` | `SliceExpr.isFull` | yes |
 | `match a { (x: 1, b) => {} }` | `TuplePat.elements` | `b` |
 
-The first is compiled as `a[1:3]`. In the second, the pattern `x: 1` is left out, and `b` is matched with the first part of the tuple: for `(5, 6)` the arm is taken, and `b` is 5. A rebuild should refuse both.
+The checker refuses the first with `a[1::3] does not say where the slice ends`, and the second with `a tuple's elements have no names`. Without the second the pattern `x: 1` would be left out, and `b` matched with the first part of the tuple.
 
 ## How to test your own
 
