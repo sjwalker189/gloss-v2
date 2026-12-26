@@ -28,7 +28,7 @@ Every number beside an operation is kept in 64 bits. A narrower one is extended 
 | `f64` | the 64 bits as an `f64` | its bits |
 | `f32` | the 64 bits as an `f64`, made an `f32` | the bits of the same number as an `f64` |
 
-There is no type without a sign but `u8`. A rule that means one says so: `u32(c) < u32(d)`.
+There is no type without a sign but `u8`. Only instructions for vectors have a number of that type. A rule that means one says so: `u32(c) < u32(d)`.
 
 Everything in between is Gloss's arithmetic in the type of the number. It wraps round, and a shift by the whole width or more gives 0, or -1 for a negative number shifted to the right. The width can decide:
 
