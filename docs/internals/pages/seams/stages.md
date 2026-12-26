@@ -83,36 +83,31 @@ An executable for macOS has a hash of each of its pages, and a signature over th
 
 ## The unit
 
-The unit is a file as well, but only for a moment. The front end writes it, starts the back end on it in the same process, and the back end removes it as soon as it has been read. To get hold of it, tell the back end to read another. Its flag `-glossunit` names the file, and what stands on the command line counts for more than what the front end adds. Then the real unit is written and nobody takes it away:
+The unit is a file as well, but only for a moment. The front end writes it, starts the back end on it in the same process, and the back end removes it as soon as it has been read. To get hold of it, let the compiler end between the two. With `-d=help` the back end lists its settings and stops, before it has read the unit, and nobody takes it away:
 
-```run | A unit is caught. The file none does not exist, so the back end stops, and the unit stays in the directory that TMPDIR names.
+```run | A unit is caught. It stays in the directory that TMPDIR names.
 mkdir units
 TMPDIR=$PWD/units "$T/glossc" -p main -importcfg importcfg \
-	-glossunit none -o none.a main.gl || echo "status $?"
+	-d=help main.gl >/dev/null 2>&1; echo "status $?"
 mv units/glossunit-* real.unit
 ```
 
 ```output
-<unknown line number>: internal compiler error: -glossunit: open none: no such file or directory (please report)
-status 3
+status 0
 ```
 
-The same flag hands in yours:
+The flag `-glossunit` names the file of a unit that is there already. The front end does not run then, and this is how you hand in yours:
 
 ```run | A unit of your own, compiled by the real back end.
 cp real.unit mine.unit     # your front end
 TMPDIR=$PWD/units "$T/glossc" -p main -importcfg importcfg \
 	-pack -glossunit mine.unit -o mine.a main.gl
 cmp real.a mine.a && echo the same archive
-ls mine.unit 2>/dev/null || echo the unit is gone
 ```
 
 ```output
 the same archive
-the unit is gone
 ```
-
-The back end removes the file that it was given, too. Give it a copy.
 
 The real front end still runs before the back end, on the file at the end of the line, and what it makes is thrown away. So it has to accept that file. When your front end is meant to take a program that the real one refuses, put any correct one there, `fn main() {}`: nothing of it gets into the archive.
 
@@ -200,9 +195,9 @@ Some mistakes are found by the stage that reads. Most are not: the stages trust 
 {{check seams-refused}}
 | In | Wrong | Status | Message |
 | --- | --- | --- | --- |
-| a unit | `version 5` | `3` | `export data version 5 is greater than maximum supported version 4` |
-| a unit | `a byte is missing` | `3` | `assertion failed` |
-| a unit | `a type is a string` | `3` | `assertion failed` |
+| a unit | `version 5` | `1` | `export data version 5 is greater than maximum supported version 4` |
+| a unit | `a byte is missing` | `1` | `the unit cannot be read: cannot decode "main"` |
+| a unit | `a type is a string` | `1` | `the unit cannot be read: assertion failed` |
 | an archive | `another version of the toolchain` | `2` | `linked object header mismatch` |
 | an archive | `another magic` | `2` | `cannot read object file` |
 | the archive of `main` | `the size of __.PKGDEF is 2 too large` | `2` | `not package main` |

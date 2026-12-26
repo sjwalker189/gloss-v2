@@ -117,7 +117,6 @@ A term is explained in full where it first appears. This page has a short defini
 | position base | | 3.12 | The record that the positions of a file refer to, with its name and, for an inlined body, the call it was copied to. |
 | place | | 3.12 | The half of a position that is not its base: line, column and marks in 32 bits. |
 | inlining tree | | 3.12 | The list of all calls that were replaced by the body of the function, each with the call that it was copied through. |
-| comparison class | algorithm kind | 3.14 | How two values of a type are compared: as bytes, as numbers, by a function of the runtime, by one that the compiler writes, or not at all. |
 | alignment | | 3.14 | The number that every address of a value of a type is a multiple of. |
 | padding | | 3.14 | Bytes between two fields, or after the last one, that belong to none. |
 | text for symbols | link string | 3.13 | The way to write a type in which two types have one text exactly if they are identical. Symbols and hashes are made from it. |
@@ -226,7 +225,6 @@ A term is explained in full where it first appears. This page has a short defini
 | compile queue | | 3.10 | The list of functions that are prepared and wait for a worker, the longest first. |
 | closure | | 3.10 | A function inside another that uses variables of it. |
 | setting | | 3.11 | A name with a value in the list of `-d`: `-d=nil,wb=1`. |
-| response file | | 3.11 | A file with arguments, which an argument `@FILE` stands for. |
 | hash pattern | | 3.11 | The value of a setting such as `fmahash`: digits that say at which places, by the end of their hash, an optimization is applied. |
 | pseudo-register | | 5.1 | A name for a place that is no register of the machine: `SB` for globals, `FP` for arguments, `SP` for locals, `PC` for code. |
 | pseudo-instruction | | 5.1 | A line of assembly that makes no instruction, such as `TEXT`, or stands for several. |

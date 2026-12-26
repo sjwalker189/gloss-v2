@@ -43,7 +43,7 @@ This page is about what holds the first four boxes together: which words of the 
 
 ## What the front end reads of the command line
 
-The command line is for the back end, whose [flags](../ref/flags.md#the-compiler) are many. The front end reads the same words before it, with a small loop that knows six things.
+The command line is for the back end, whose [flags](../ref/flags.md#the-compiler) are many. The front end reads the same words before it, with a small loop that knows seven things.
 
 | Word | What the front end does with it |
 | --- | --- |
@@ -52,6 +52,7 @@ The command line is for the back end, whose [flags](../ref/flags.md#the-compiler
 | `-trimpath LIST` | [how the names of files are changed](#the-names-of-files-in-the-unit) in the unit |
 | `-d LIST` | a list, split at `,`. The front end looks for `syncframes=N` or `syncframes:N` in it, which puts [marks into the unit](../pkgbits/writing.md#sync-markers), and passes over the rest |
 | `-dependency` | the package is of a project that the one being built depends on, so [some warnings](#what-is-printed) are left out |
+| `-glossunit FILE` | somebody has written the unit already. The front end does nothing at all, and [the back end reads that one](#how-to-test-your-own) |
 | a word that ends in `.gl` or `.go` and does not begin with `-` | a source file. One in `.go` is refused, with a message of its own |
 
 Every other word is passed over. The loop does not know which other flags have a value, and this can be seen: in `-o out.gl ok.gl` it takes `out.gl` for a source file. For the four flags with a value it does know, so in `-trimpath x.gl` the second word is no file.
@@ -71,6 +72,9 @@ while i < length of args:
     else:
         name <- rest
         value <- absent
+    if a begins with '-', and name is
+            glossunit:
+        go to the back end
     if a begins with '-', and name is p,
             importcfg, trimpath or d, and
             (value is there, or
@@ -333,7 +337,7 @@ The unit is a file in the directory that the variable `TMPDIR` names, or in `/tm
 
 Then the front end puts two words in front of the arguments, `-glossunit` and the name of the file, and the back end begins as if it had been called with them. It reads [the flags](../ref/flags.md#how-a-flag-is-read) again, all of them this time. This is why an unknown flag is reported only after the whole package was checked.
 
-The back end reads the unit into memory and removes the file at once. If it stops before that, the file stays: the rows with *yes* in the table show two ways. A panic while the unit is written leaves a part of one. Nothing cleans such files up.
+The back end reads the unit into memory, and the front end's own file is removed at once. If it stops before that, the file stays: the rows with *yes* in the table show two ways. A panic while the unit is written leaves a part of one. Nothing cleans such files up.
 
 ### The names of files in the unit
 
@@ -460,16 +464,15 @@ A first version needs `-p`, `-importcfg`, the files, the list of diagnostics on 
 
 Put the real parser and checker behind your version of this page if yours are not written, or the reverse. Then compare what it prints and its status with the table above, for the same files. Try each of the four flags in both forms, twice, last on the line, and after the files.
 
-**Give the real back end a unit.** The words that the front end adds stand first, and the last value of a flag counts. So a `-glossunit` of your own wins, and this is the way to try [[the unit of your own front end => 3.5]] with the real back end:
+**Give the real back end a unit.** If `-glossunit` is on the command line, the front end does not run, and the back end reads the file that is named. This is the way to try [[the unit of your own front end => 3.5]]:
 
-```run | The compiler is given a unit. Its own is taken from a run that stops at an unknown flag.
+```run | The compiler is given a unit. The unit is taken from a run that ends when it has listed the settings of `-d`.
 mkdir units
 TMPDIR=$PWD/units "$T/glossc" -p main -importcfg importcfg \
-  -nosuch main.gl 2>/dev/null || true
+  -d=help main.gl >/dev/null 2>&1
 mv units/glossunit-* main.unit
-cp main.unit copy.unit
 "$T/glossc" -p main -importcfg importcfg -pack -o main.a \
-  -glossunit copy.unit main.gl
+  -glossunit main.unit main.gl
 "$T/glosslink" -importcfg importcfg -o prog main.a
 ./prog
 ls *.unit
@@ -480,11 +483,7 @@ total 15.14
 main.unit
 ```
 
-Three things to know about it:
-
-- The compiler removes the file that you name. It believes that the unit is its own. So give it a copy. Its own one stays behind in its place.
-- The front end still parses and checks the files that are named, and stops if they are wrong.
-- What is compiled is the unit alone. The files need not have anything to do with it.
+What is compiled is the unit alone. The files that are named are not read, though the back end wants one on its command line. The unit stays where it is: only a unit that the front end wrote is removed.
 
 The tests of the real one are these.
 

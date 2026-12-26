@@ -42,7 +42,7 @@ A pointer to one of the first four is the same, and says that the value is kept 
 
 ## The front end reads them too
 
-The arguments are read twice. The front end comes first, with a loop of its own that looks only for `-p`, `-importcfg`, `-trimpath`, `-dependency` and the setting `syncframes`, and takes for source files all other arguments that end in `.gl` and do not begin with a `-`. It parses, checks, writes the unit, and puts `-glossunit FILE` in front of the arguments. Then the back end reads them all from the start. If there is no source file the front end does nothing at all, and the back end is the one that complains. That is what happens in the examples of this page: `x` is no name of a source file.
+The arguments are read twice. The front end comes first, with a loop of its own that looks only for `-p`, `-importcfg`, `-trimpath`, `-dependency`, the setting `syncframes`, and `-glossunit`, which tells it to do nothing, and takes for source files all other arguments that end in `.gl` and do not begin with a `-`. It parses, checks, writes the unit, and puts `-glossunit FILE` in front of the arguments. Then the back end reads them all from the start. If there is no source file the front end does nothing at all, and the back end is the one that complains. That is what happens in the examples of this page: `x` is no name of a source file.
 
 ## Arguments from a file
 

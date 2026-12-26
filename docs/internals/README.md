@@ -647,6 +647,48 @@ faults that were left, as rules. They matter more than the style.
 17. A listing that says what the pseudocode has said is left out. No motive
     is given that the source does not give.
 
+The second round, 27 chapters in twelve parts, added these.
+
+**Oracles**
+
+18. An oracle calls the real code, set up as the compiler sets it up. One
+    that is written from the same reading as the page confirms the page's
+    mistake, and a full score from it means nothing.
+19. A round trip does not test an order, a tie or a default, for what was
+    read is right already. Reverse or mix the input first. Give made input
+    names whose order is not that of the source, and two candidates for
+    every "first" and "last".
+20. A second program quietly does more than the page: it leaves out a
+    duplicate, it stops at a missing part. After each edit read the two
+    side by side, and run what is in tables from the generated page.
+21. A check says how many cases it saw and fails if they are few. An empty
+    figure, a skipped class of input and a check that is never called have
+    all passed. What a check sets aside is compared all the same.
+22. Plant one mistake at a time, and first see the check pass without it.
+23. A result that was guessed right is a finding. Look the guess up.
+
+**Words that hide something**
+
+24. "It has 4 bytes", "in the same way", "find the bracket that closes it",
+    "sorted by name": say what "it" is, write the loop out, say what a wrong
+    bracket and the end of the file do, and give the whole key of the sort.
+25. "The checker refuses it", "it means nothing anyway" and "you need none
+    of it" are claims about another stage. Ask that stage, with three
+    programs around the case.
+26. If two programs read the same thing, say what each does with a wrong
+    one. If two sources state one rule, say which one counts.
+27. For a new object give every property: its type, its place, its position
+    in the source, and what it takes over from the old one. For each error
+    say whether the step returns or goes on, and what is changed already.
+28. A list of names or of conditions in a sentence is a table, held to the
+    source. A helper of fewer than ten lines is printed, not described.
+29. A rule stands in one place. When a page is corrected, look for the same
+    sentence on the reference pages.
+
+Start the site's check in the foreground: started with `&` or `nohup` it
+inherits ignored signals. Headless Chrome follows the system's theme, so
+force light and dark, and look at 390 pixels in an iframe.
+
 ## A checklist for a page
 
 1. Its chapter's entry in `outline.md` is read, with "Rules for every

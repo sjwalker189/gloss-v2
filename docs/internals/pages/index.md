@@ -16,7 +16,7 @@ One small program goes through every stage. It has an enum, a function with a ma
 
 ## What is written
 
-The section on the lexer, in part 1, is complete, and so are the [glossary](glossary.md) and the reference pages that have a link below. All other chapters are planned, and listed below each part under their numbers in the plan of the site. No page describes a planned one as if it existed.
+Written are part 1, which goes from the bytes of a file to its tree, the plan for a rebuild, the reference pages, and a part of the others: parts 3 and 4 have their beginnings, and some of the hardest chapters were written ahead, on register allocation, the bits of arm64 and maps. A chapter that is only planned is listed below its part, under its number in the plan of the site. No page describes a planned one as if it existed.
 
 ## How to read it
 
