@@ -1,0 +1,225 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The measurements of chapters T.1 and L.3: compilers in which one piece
+// is replaced by another that is also right, and in how many packages of
+// the toolchain that can be seen. It copies the tree, builds three
+// compilers and a linker, and compiles the toolchain some twenty times
+// over: about ten minutes. Nothing of it runs in the site's check.
+
+import std.fmt;
+import std.fs;
+import std.process;
+import std.sync;
+import std.text;
+
+fn init() {
+	areas.push(Area(name: "seamsmeasure"));
+}
+
+// seamsmeasureHeap replaces the heap: a list that is searched from the
+// front. CHOICE says which of equal entries is taken.
+const seamsmeasureHeap = `
+	pub fn Init(h: Interface) {}
+
+	pub fn Push(h: Interface, x: any) { h.Push(x); }
+
+	pub fn Pop(h: Interface) any {
+		val n = h.Len();
+		var best = 0;
+		for var i = 1; i < n; i++ {
+			if CHOICE {
+				best = i;
+			}
+		}
+		for var i = best; i < n - 1; i++ {
+			h.Swap(i, i + 1);
+		}
+		return h.Pop();
+	}
+`;
+
+// seamsmeasureSort is the package that sorts in place of the library, in
+// the way that SEAMS_SORT says: a place in the source, all, or back.
+const seamsmeasureSort = `
+	package seamsort;
+
+	import std.os;
+	import std.slices;
+
+	var which = os.env("SEAMS_SORT").unwrap("");
+
+	pub fn sort<S ~List<E>, E any>(place: string, x: S, cmp: fn(a: E, b: E) int) {
+		if which == "back" {
+			var i, j = 0, len(x) - 1;
+			for i < j {
+				x[i], x[j] = x[j], x[i];
+				i++;
+				j--;
+			}
+		}
+		if which == "back" || which == "all" || which == place {
+			slices.sortBy(x, cmp);
+		} else {
+			slices.sortUnstableBy(x, cmp);
+		}
+	}
+`;
+
+// The variants: a name, the compiler's directory, a setting and a flag.
+const seamsmeasureRuns = [
+	("heapFirst", "first", "", ""),
+	("heapLast", "last", "", ""),
+	("sortStable", "sorted", "all", ""),
+	("sortBack", "sorted", "back", ""),
+	("siteRelocs", "sorted", "objfile.gl writeObjFile", ""),
+	("siteSplit", "sorted", "cse.gl 1", ""),
+	("siteClass", "sorted", "cse.gl 2", ""),
+	("sitePairs", "sorted", "pair.gl 1", ""),
+	("shaken1", "real", "", "-d=ssa/check/on,ssa/check/seed=1"),
+	("shaken2", "real", "", "-d=ssa/check/on,ssa/check/seed=2"),
+];
+
+// seamsmeasureSave is given to a build as its -toolexec: it keeps the
+// words of each compilation, and the directory with the files they name.
+const seamsmeasureSave = `#!/bin/sh
+tool=$1
+shift
+if [ "$(basename "$tool")" = glossc ]; then
+	out= last=
+	for w in "$@"; do
+		[ "$last" != -o ] || out=$w
+		last=$w
+	done
+	if [ -n "$out" ]; then
+		d=$(mktemp -d "$SAVE/XXXXXX")
+		cp -R "$(dirname "$out")" "$d/work"
+		dirname "$out" >"$d/args"
+		for w in "$@"; do printf '%s\n' "$w"; done >>"$d/args"
+	fi
+fi
+exec "$tool" "$@"
+`;
+
+fn seamsmeasureAll(root: string) Result<List<(string, string)>, string> {
+	val lab = newLab(root)?;
+	defer {
+		_ = fs.remove(path: lab.dir, recursive: true);
+	}
+	val sh = (script: string) => process.command("sh", "-eu", "-c", script).dir(lab.dir).unsetEnv(...settings).env("ROOT", root).env("GLOSS_ROOT", root).env("PATH", fs.join(root, "bin") + ":/usr/bin:/bin").mergeOutput().run().map(o => o.stdout).mapErr(e => failure(e));
+	for name in ["first", "last", "sorted"] {
+		sh(`mkdir -p tree-${name} tools/${name}
+(cd "$ROOT" && tar cf - gloss.toml compiler prelude runtime std sys) | (cd tree-${name} && tar xf -)
+ln -s "$ROOT/pkg" tree-${name}/pkg`)?;
+		val lib = fs.join(lab.dir, "tree-" + name, "compiler/lib");
+		if name == "sorted" {
+			seamsmeasurePatch(lib)?;
+		} else {
+			val file = fs.join(lib, "internal/heap/heap.gl");
+			val head = (fs.readText(file).mapErr(e => e.error())?).cut("pub fn Init(").okOr("heap.gl has no Init")?;
+			fs.write(file, head.0 + seamsmeasureHeap.replace("\n\t", "\n").replace("CHOICE", if name == "first" { "h.Less(i, best)" } else { "!h.Less(best, i)" })).mapErr(e => e.error())?;
+		}
+		sh(`cd tree-${name}/compiler/bin/glossc && GLOSS_ROOT=$(cd ../../.. && pwd) gloss build -trimpath -o ../../../../tools/${name}/glossc .`)?;
+	}
+	fs.write(fs.join(lab.dir, "save.sh"), seamsmeasureSave).mapErr(e => e.error())?;
+	sh("chmod +x save.sh; mkdir save; SAVE=$PWD/save gloss build -a -trimpath -toolexec $PWD/save.sh -o glossc cmd/glossc")?;
+	val dirs = (fs.list(fs.join(lab.dir, "save")).collect().mapErr(e => e.error())?).map(e => e.path).collect();
+	val lists = sync.mapAll(dirs, d => seamsmeasurePackage(&lab, d), 6)?;
+	var out = [("seams.packages", fmt.sprint(len(dirs)))];
+	for i, r in seamsmeasureRuns {
+		out.push(("seams." + r.0, fmt.sprint(lists.count(l => l[i]))));
+	}
+	out.push(("seams.unitPackages", fmt.sprint(lists.count(l => l[len(seamsmeasureRuns)]))));
+	if val Some(i) = lists.findIndex(l => l[len(seamsmeasureRuns) + 1]) {
+		return Err(`${dirs[i]}: the archive changes with the order of strings, types, objects or bodies`);
+	}
+	out.push(...seamscopyCounted(&lab)?);
+	val first = seamsjudgeFirst(root)?;
+	var all = 0;
+	for k, name in {"run": "Run", "rundir": "Rundir", "errorcheck": "Errorcheck", "errorcheckdir": "Errorcheckdir", "skip": "Skip"} {
+		all += first.get(k).unwrap(0);
+		out.push(("seams.tests" + name, fmt.sprint(first.get(k).unwrap(0))));
+	}
+	out.push(("seams.languageTests", fmt.sprint(all)));
+	out.push(("seams.libraryTests", fmt.sprint(seamsmeasureTests(fs.join(root, "std"))?)));
+	out.push(("seams.compilerTests", fmt.sprint(seamsmeasureTests(fs.join(root, "compiler"))?)));
+	out.sortBy((a, b) => text.compare(a.0, b.0));
+	return Ok(out);
+}
+
+// seamsmeasurePatch puts the package seamsort in place of the library's
+// unstable sort, in the back end and what it is built on.
+fn seamsmeasurePatch(lib: string) Result<void, string> {
+	fs.mkdir(fs.join(lib, "internal/seamsort")).mapErr(e => e.error())?;
+	fs.write(fs.join(lib, "internal/seamsort/seamsort.gl"), seamsmeasureSort.replace("\n\t", "\n")).mapErr(e => e.error())?;
+	for dir in ["backend", "internal"] {
+		for f in fs.walk(fs.join(lib, dir)).collect().mapErr(e => e.error())? {
+			if !f.name.endsWith(".gl") || f.name.endsWith("_test.gl") || f.name == "seamsort.gl" {
+				continue;
+			}
+			val parts = (fs.readText(f.path).mapErr(e => e.error())?).split("slices.sortUnstableBy(").collect();
+			if len(parts) == 1 {
+				continue;
+			}
+			var src = parts[0];
+			for i, p in parts[1:] {
+				val place = if f.name == "objfile.gl" { "writeObjFile" } else { fmt.sprint(i + 1) };
+				src += `seamsort.sort("${f.name} ${place}", ` + p;
+			}
+			if !src.replace("import std.slices;", "").contains("slices.") {
+				src = src.replace("import std.slices;\n", "");
+			}
+			val head = "\npackage " + (src.cut("\npackage ").andThen(c => c.1.cut(";\n")).okOr(f.path)?).0 + ";\n";
+			fs.write(f.path, src.replace(head, head + "\nimport compiler.internal.seamsort;\n")).mapErr(e => e.error())?;
+		}
+	}
+	return Ok();
+}
+
+fn seamsmeasureTests(dir: string) Result<int, string> {
+	var n = 0;
+	for f in fs.walk(dir).collect().mapErr(e => e.error())? {
+		if f.name.endsWith("_test.gl") {
+			n += (fs.readText(f.path).mapErr(e => e.error())?).lines().count(l => l.startsWith("pub fn test"));
+		}
+	}
+	return Ok(n);
+}
+
+// seamsmeasurePackage compiles one package with each variant, and says
+// for which the archive is another one; then for units with the packages
+// in the opposite order, and with everything else.
+fn seamsmeasurePackage(lab: *Lab, dir: string) Result<List<bool>, string> {
+	val lines = (fs.readText(fs.join(dir, "args")).mapErr(e => e.error())?).lines().collect();
+	val work = fs.join(dir, "work");
+	val words = lines[1:].map(w => w.replace(lines[0], work)).collect();
+	val at = words.indexOf("-o").okOr("no -o")? + 1;
+	val compile = (tool: string, first: List<string>, sort: string) => {
+		var all = first.concat(words);
+		all[len(first) + at] = fs.join(dir, "out.a");
+		lab.command(work, lab.host, tool, ...all).env("SEAMS_SORT", sort).env("TMPDIR", dir).run().mapErr(e => failure(e))?;
+		return fs.readBytes(fs.join(dir, "out.a")).mapErr(e => e.error()).map(b => string(b));
+	};
+	val glossc = fs.join(lab.tools, "glossc");
+	val real = compile(glossc, [], "")?;
+	var out: List<bool> = [];
+	for r in seamsmeasureRuns {
+		val tool = if r.1 == "real" { glossc } else { fs.join(lab.dir, "tools", r.1, "glossc") };
+		out.push(compile(tool, if r.3 == "" { [] } else { [r.3] }, r.2)? != real);
+	}
+	if compile(glossc, ["-glossunit", "none"], "").isOk() {
+		return Err("the unit was not left behind");
+	}
+	val left = (fs.list(dir).collect().mapErr(e => e.error())?).filter(e => e.name.startsWith("glossunit-")).collect();
+	val unit = pkgbitsRead(fs.readBytes(left[0].path).mapErr(e => e.error())?)?;
+	val turned = (which: List<int>) => {
+		fs.write(fs.join(dir, "unit"), pkgbitsWrite(seamscopyTurned(unit, which))).mapErr(e => e.error())?;
+		return compile(glossc, ["-glossunit", fs.join(dir, "unit")], "").map(b => b != real);
+	};
+	out.push(turned([3])?);
+	out.push(turned([0, 2, 4, 5, 6, 7, 8, 9])?);
+	return Ok(out);
+}
