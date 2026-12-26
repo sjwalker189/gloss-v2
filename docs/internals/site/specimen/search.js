@@ -24,6 +24,7 @@ window.siteIndex = {pages: [
 ["allocation-bits","allocation bits","","A bit for each object of a span that says whether it is in use. After marking, the mark bits take their place."],
 ["archive","archive","","One file with several in it. A compiled package is an archive with export data and object."],
 ["arena","arena","","A large, aligned stretch of address space that the heap takes at a time."],
+["arrangement","arrangement","","How a vector register is cut into elements: V1.S4 is four of 32 bits."],
 ["assembly-header","assembly header","go_asm.h","A file the compiler writes for the assembler, with the offsets of fields and the values of constants."],
 ["assignable","assignable","","Said of a value that may stand where another type is expected, by the rules of the language."],
 ["asynchronous-preemption","asynchronous preemption","","Interrupting a task by a signal, at an instruction that has no stack check."],
@@ -33,6 +34,7 @@ window.siteIndex = {pages: [
 ["auxiliary-value","auxiliary value","aux","A constant or a symbol that belongs to an operation itself and is not one of its arguments."],
 ["back-end","back end","","The part of the compiler that makes machine code from the unit."],
 ["base-layer","base layer","","The packages of the runtime and below it. They may use constructs that other Gloss code may not."],
+["base-word","base word","","The word of an arm64 instruction with zeros in all the fields that its operands fill."],
 ["bit-pattern-immediate","bit-pattern immediate","logical immediate","arm64's way to write a repeating pattern of ones as 13 bits."],
 ["block","block","basic block","A run of values that is entered at its start and left at its end."],
 ["bootstrap","bootstrap","","To build a compiler for the first time, when nothing can compile it yet. Of the runtime, the steps of its sta…"],
@@ -366,6 +368,7 @@ window.siteIndex = {pages: [
 ["wish","wish","desired register","A register that would suit a value, because of what is done with it later. It binds nobody."],
 ["work-stealing","work stealing","","Taking half of another processor's queue when one's own is empty."],
 ["write-barrier","write barrier","","Code around the store of a pointer that tells the collector about it while marking is going on."],
+["zero-register","zero register","ZR","Number 31 where it is not the stack pointer: it reads as 0 and forgets what is written."],
 ["zeroing","zeroing","","Filling memory with zeros before it is handed out."],
 ["zigzag","zigzag","","A way to write a signed number as an unsigned one, so that small negative numbers stay small."],
 ]};
