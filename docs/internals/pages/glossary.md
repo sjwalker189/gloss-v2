@@ -385,3 +385,6 @@ A term is explained in full where it first appears. This page has a short defini
 | golden file | | T.1 | An expected output that is kept in the tree and compared with. |
 | miscompilation | miscompiled | T.6 | A program that is right and is compiled into one that is not. |
 | wait reason | | 8.11 | A number in the record of a [[task]] that says why it stopped. A traceback shows it as a text. |
+| foreign block | foreign import | 1.11 | The functions of a C library that a file declares, `foreign libc { ... }`, for a library that a foreign import names. |
+| export fn | exported function | 1.11 | A function of a Gloss program that C can call under its name. |
+| syntax error | | 1.9 | What the parser says of a file that is not of the grammar: a place and a message. |

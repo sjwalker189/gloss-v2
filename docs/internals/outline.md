@@ -200,7 +200,7 @@ Statement and pattern grammar. The `;` rule (needed unless the statement ends in
 *Sources:* `compiler/lib/cst/parser.gl`, `compiler/lib/syntax/semis.gl`
 
 **1.9 Syntax errors and recovery** (required, M, 1 page)  
-Parsing never fails: one error for each position, the lexer's among them, Error nodes, closers never eaten, every loop must move. Where a missing ';' is reported; resynchronising at declarations; the "is a } missing above?" rule. Tailored messages for other languages' habits and for older Gloss.  
+Parsing never fails: one error at a position (and when there are two), the lexer's among them, Error nodes, closers left alone but for a loop that would not move. Every rule of the grammar with what it says and reads on a mistake, held to the parser by `gloss run ./grammar`. Where a missing ';' is reported; resynchronising at declarations; the "is a } missing above?" rule. Tailored messages for other languages' habits and for older Gloss.  
 *Required or optional:* The tailored messages are optional.  
 *Test:* The fuzz corpora of lsp/testdata must end with a lossless tree; `glossc parse` on every *_err.gl.  
 *After:* 1.8  

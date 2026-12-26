@@ -27,7 +27,7 @@ The look-ahead rules are in words, which a program cannot read. That parser has 
 
 The input is the list of tokens that [the lexer](../lexer.md) gives, without white space and comments. The space between two tokens matters in seven look-ahead rules (4, 5, 8 and 10 to 13), and nowhere else.
 
-The grammar is for files of today's Gloss, whose statements end with `;`. [After the loop](../lexer-after.md) says how an older file is told from them. It describes files without errors. What the parser does at an error, and where it reports it, is the subject of [[1.9]].
+The grammar is for files of today's Gloss, whose statements end with `;`. [After the loop](../lexer-after.md) says how an older file is told from them. It describes files without errors. What the parser does at an error, and where it reports it, is the subject of [[1.9]], whose [last page](../errors/rules.md) has the rules again that say something.
 
 ## The notation
 
@@ -58,9 +58,22 @@ The grammar is for files of today's Gloss, whose statements end with `;`. [After
 
 ### The first that can start
 
-At `( X | Y )` the parser takes the first alternative that can start here, and does not come back if it goes wrong later. "Can start here" looks at one token, together with the questions in `<>`, `&( )` and `!( )` that stand before the first token of the alternative. If an alternative can be empty and its questions are answered as it wants, it is taken too. So the order of the alternatives is a part of the grammar.
+At `( X | Y )` the parser takes the first alternative that can start here, and does not come back if it goes wrong later. So the order of the alternatives is a part of the grammar. "Can start here" looks at one token, together with the questions in `<>`, `&( )` and `!( )` that stand before the first token of the alternative. The answer is one of three, yes, no and not yet:
 
-`[ X ]` and `{ X }` go the same way: X is read if it can start here. A question in the middle of a rule, after a token, is a demand. If it is not met, the file has an error there.
+| Part | Can it start here? |
+|---|---|
+| a token, a kind, a set | yes if it is here, else no |
+| a question | no if its answer is not the one wanted, else not yet |
+| `^Kind` | not yet |
+| a rule | as what stands behind its `=` |
+| parts in a row | ask them from left to right. The first answer that is not "not yet" counts. If there is none: not yet |
+| `( X \| Y )` | the first answer among the alternatives that is not no. If there is none: no |
+| `[ X ]`, `{ X }`, `X ** ","` | yes if X says yes, else not yet |
+| `X ++ ","`, and X with a switch | as X, with the switch as it is for X |
+
+An alternative is taken if the answer is yes or not yet: one that can be empty, and whose questions are answered as it wants, is taken too. `[ X ]` and `{ X }` read X only if the answer is yes.
+
+A question in the middle of a rule, after a token, is a demand. If it is not met, the file has an error there. ([The rules for files with mistakes](../errors/rules.md) take the place of those where that can happen, so a parser that has them never meets it.)
 
 ### Nodes around what is already read
 
