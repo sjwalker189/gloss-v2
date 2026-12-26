@@ -26,6 +26,7 @@ Every type has a size and an [[alignment => 3.14]]: a value of it begins only at
 | `string`, `any`, `error` | 16 | 8 |
 | `List<T>` | 24 | 8 |
 
+- `?*T` is short for `Option<*T>`, and the figures write it out. The pointer is 0 if there is none.
 - A type with a name of its own, `type guintptr uintptr`, is as large as the one it is made of.
 - An array has the alignment of its elements, and n times their size. The elements stand without gaps, since a size is always a multiple of the alignment.
 - A struct is laid out by the steps below, and its size and alignment count for a field of that type.

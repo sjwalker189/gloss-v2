@@ -16,7 +16,7 @@ Most functions of a program may do anything at any time: ask for memory, write a
 | on a [[thread's own stack => 7.5]], where the [[scheduler]] runs, and in the handler of a signal | a stack that can grow |
 | between two changes that belong together, as while a task passes from one thread to another | the right to be stopped, for whoever looks meanwhile finds a task that is nowhere |
 
-A mistake here shows itself once in a million runs. So what can be checked is checked by the compiler, for the [packages of its list](../ref/path-rules.md#the-runtime-s-packages-to-the-back-end) and only with the flag `-std`. For the rest there are attributes and habits.
+A mistake here needs a rare moment to show itself. So what can be checked is checked by the compiler, for the [packages of its list](../ref/path-rules.md#the-runtime-s-packages-to-the-back-end) and only with the flag `-std`. For the rest there are attributes and habits.
 
 ## No memory that nobody asked for
 

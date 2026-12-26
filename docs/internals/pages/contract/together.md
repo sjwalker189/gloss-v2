@@ -5,7 +5,7 @@ place: 2
 need: Required. A first runtime with one thread needs the task, its saved registers and one queue, and can add the rest when it gets a second thread.
 search: The records of the Gloss runtime for tasks, threads, processors and what they share: how they point to each other, every change of a task's state and who makes it, which thread may write which field under which lock, the fields that a rebuild needs, and the links that the garbage collector does not see.
 
-{{dump contract-snapshot | m=0 lockedm, curg=21, status=1 | What the runtime prints of itself while [a program](#the-program-of-the-figure) with four tasks runs on two processors. A line for each processor P, each thread M and each task G. One task computes, and three wait. The other four are the runtime's own.}}
+{{dump contract-snapshot on darwin/arm64 | status=1, curg=21, status=2() | What the runtime prints of itself while [a program](#the-program-of-the-figure) with four tasks runs on two processors. A line for each processor P, each thread M and each task G. One task computes, and three wait. The other four are the runtime's own.}}
 
 A program may have a hundred thousand tasks, and the system would not stand as many threads. So the runtime runs tasks on a few threads, and changes from one task to the next by itself, without asking the system. For this it needs a record of each task that says where to go on. That makes two kinds: the [[task]], `g`, and the [[thread]], `m`.
 
@@ -20,13 +20,13 @@ sched : schedt / runq / pidle / midle
 m : m / curg / p / g0
 g : g / m / sched
 p : p / m / runq
-m.1 -> g
-g.1 -> m
-m.2 -> p
-p.1 -> m
-sched.1 -> g : waiting to run
-sched.2 -> p : idle
-sched.3 -> m : idle
+m.2 -> g
+g.2 -> m
+m.3 -> p
+p.2 -> m
+sched.2 -> g : ready
+sched.3 -> p : idle
+sched.4 -> m : idle
 ```
 
 Six rules hold whenever nobody is just changing something. They are what the figure at the top shows, and the site's check holds that figure and new runs of the program to them.
@@ -36,7 +36,7 @@ Six rules hold whenever nobody is just changing something. They are what the fig
 3. A task has a thread just if its state is running or "in a system call".
 4. A task and a thread that are tied to each other name each other: `g.lockedm` and `m.lockedg`.
 5. A thread that looks for work, `m.spinning`, runs no task.
-6. The counts in `sched` agree with the records: there are as many idle processors in the list as `npidle` says, and `nmidle` is the length of the list of idle threads. Each record is there once.
+6. The counts in `sched` agree with the records: there are as many processors with the state idle as `npidle` says, as many processors in all as `gomaxprocs`, and as many threads as were made and have not ended. Each record is there once.
 
 In the figure the thread 0 has the processor 1 and runs the task 21. The processor 0 is idle: nothing is ready to run. The thread 1 never has a processor. It is the [[monitor]], which looks after the others, and holds two locks just now, to print this. The thread 2 sleeps until somebody needs it. The thread 3 waits in the system for the next event or the time when a sleeping task is due.
 

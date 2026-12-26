@@ -5,7 +5,7 @@ place: 2
 need: Required. The check of the linker on who may name what can wait: it refuses programs and changes none.
 search: How the parts of a Gloss program find each other below the language: the names of symbols, the attribute linkname with which one package reaches into another, the two calling conventions and the wrappers between them, the registers that have one purpose everywhere, and what the linker gives to the runtime.
 
-{{dump asm usleep of runtime on linux/amd64 | CALL, XORPS, (TLS) | A function that nobody wrote. `usleep` is in assembly and takes its argument from the stack. The compiler has made a second function with the same name, which gets the argument in a register, puts it on the stack and calls the first.}}
+{{dump asm usleep of runtime on linux/amd64 | CALL runtime.usleep(SB), XORPS, (TLS) | A function that nobody wrote. `usleep` is in assembly and takes its argument from the stack. The compiler has made a second function with the same name, which gets the argument in a register, puts it on the stack and calls the first.}}
 
 [The page before](calls.md) says which functions there are. A call also needs the function's name for the linker, and both sides have to agree on where the arguments are and what is in the other registers. For code that the compiler makes from Gloss all of this follows from one rule. The runtime is not such code alone: some of it is in assembly, some functions belong to one package and are written in another, and the linker supplies variables that no file declares.
 
@@ -17,7 +17,7 @@ In the runtime and the packages beside it, in `runtime/lib`, the name is kept as
 
 ## A name for the linker
 
-The mutex of `internal/sync` has to put a task to sleep. Only the package `runtime` can do that, and it does not offer it: a `pub` function would be for everyone. It cannot be imported the other way round either. So the function is declared in one package without a body, and written in the other under the name of the first. The attribute `@linkname`, a [[linkname]], does this. It has three forms:
+The mutex of `internal/sync` has to put a task to sleep. Only the package `runtime` can do that, and it does not offer it: a `pub` function would be for everyone. It cannot be imported the other way round either. So the function is declared in one package without a body, and written in the other under the name of the first. The attribute `@linkname` does this, and the name is called a [[linkname]]. It has three forms:
 
 | Form | Where | What it does |
 | --- | --- | --- |

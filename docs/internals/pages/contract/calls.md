@@ -5,7 +5,7 @@ place: 1
 need: Required. The functions made for one size or one kind of key can wait: a call of the general one is right too.
 search: The functions and variables of the Gloss runtime that the compiler refers to: how the compiler declares them, how a declaration is filled in with the types of a call, what of it has to be the same in the runtime, and how the function is chosen for maps, for values that become interfaces, for new objects, for strings and for printing.
 
-{{dump asm main :: rel :: $ | concatstring2, convTstring, morestack_noctxt | What the code of `main` refers to. The linker puts an address in each of these places. Three of them are in the runtime, and none is in the source.}}
+{{dump asm main :: rel 0+0 :: $ | concatstring2, convTstring, morestack_noctxt | What the code of `main` refers to. The linker puts an address in each of these places. Three of them are in the runtime, and none is in the source.}}
 
 `main` in the running program adds up two areas and prints them. It says nothing of a runtime. But two texts are put together, so memory is needed for the result. The result becomes an `any`, so it needs a place that an address can lead to. And the function begins with a question whether there is stack enough. For each of these the compiler has written a call to a function whose name only it and the runtime know.
 
