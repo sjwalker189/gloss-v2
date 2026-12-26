@@ -5,7 +5,7 @@ search: The file format in which the front end hands a checked package to the ba
 chapter: 3.1
 place: 1
 
-{{dump unit Obj 2 | PosBase, "s", Type | What the front end writes for `area`: seven references to other parts of the file, and then 28 bytes.}}
+{{dump unit sections | Body | What the front end writes for the running program: a file of a few hundred pieces, sorted into ten kinds. `area`, `main` and `Shape` are among those counted as `Obj`, and the bodies of the two functions are the `Body`.}}
 
 The declaration of `area` names the type `Shape`, the type `f64`, the parameter `s` and the file it stands in. `Shape` names its variants and their fields. `main` calls `area`, and calls a function of another package too. In the compiler's memory these are pointers: a declaration points to its type, and the type may point back to the declaration. A pointer means nothing in a file. This page is about how such a graph is written as bytes, and how one part of it is found again.
 
@@ -100,9 +100,9 @@ A reader keeps three things: the ten ends of the sections, the ends of the eleme
 first <- 0
 if k > 0:
     first <- sectionEnd[k-1]
-n <- first + i
-if n >= sectionEnd[k]:
+if i >= sectionEnd[k] - first:
     the file is wrong; stop
+n <- first + i
 from <- 0
 if n > 0:
     from <- elementEnd[n-1]
@@ -116,6 +116,64 @@ The test in the middle is worth its cost. Without it a wrong number gives an ele
 For `Obj 0` of `tau` the section begins at 12, and so `n` is 12. The element 11 ends at 57 and the element 12 at 78, so its bytes are the 21 from 57 on. In the file that is the offset 108 + 57 = 165, or `a5`.
 
 Ends are stored, and not lengths, because lengths would have to be added up before the first lookup. They cost more: an end needs four bytes, and most lengths would fit into one. The source has a note that lengths should be written and added up on reading. The numbers also set the limit of the format: the elements of one file have less than 4 GiB together. Nothing checks this. A larger file would be written with ends that have started again at 0.
+
+## Opening a file
+
+```pseudo | Opening a file, before any element is read. u32 at o is the number in the four bytes from the offset o on, the lowest first. To refuse is to say what is wrong, and to stop.
+if the file has less than 56 bytes:
+    refuse
+version <- u32 at 0
+if version is not 4:
+    refuse
+flags <- u32 at 4
+if flags is more than 1:
+    refuse
+for each k from 0 to 9:
+    sectionEnd[k] <- u32 at 8 + 4*k
+    if k > 0, and it is less than
+            sectionEnd[k-1]:
+        refuse
+if sectionEnd[1] - sectionEnd[0] < 2:
+    refuse     -- a root is missing
+N <- sectionEnd[9]
+if 48 + 4*N + 8 > size of the file:
+    refuse
+for each n from 0 to N-1:
+    elementEnd[n] <- u32 at 48 + 4*n
+    if n > 0, and it is less than
+            elementEnd[n-1]:
+        refuse
+data <- the bytes from 48 + 4*N on,
+        without the last 8
+if length of data is not elementEnd[N-1]:
+    refuse
+if the last 8 bytes are not the first 8
+        of the SHA-256 of all before them:
+    refuse
+```
+
+Work out `4*N` with more than 32 bits. A wrong *N* may be so large that the product starts again at 0.
+
+This is stricter than the compiler. Its reader takes the [versions](writing.md#versions) 0 to 4, looks at the lowest bit of the flags and at no other, and makes one more test, that of the length of `data`. It does not look whether the ends grow or whether both roots are there, and it does not compute the hash. The build command has written the file itself, so damage is not expected. A program of your own meets the files of its own unfinished writer, and there each of these tests finds a mistake where it is made.
+
+Reading goes on from the public root, `Meta 0`, which lists the package and its objects. The importer reads the name of each, and [[the rest of an object => 3.4]] when it is first asked for.
+
+## Where the file is
+
+The unit is a file of its own, in the directory of the variable `TMPDIR` or else `/tmp`. Its name is `glossunit-` and the number of the process. The back end removes it when it has read it.
+
+Export data stands in the first member of the [[archive]] that a compiled package is. To get to it:
+
+1. Read 8 bytes, which are `!<arch>` and a line feed.
+2. Read the member's header of 60 bytes. Its name, the first 16, is `__.PKGDEF` and spaces. Its size is in the 10 bytes from offset 48 on, in decimal and followed by spaces.
+3. Read lines until one begins with `$$`. The first line says for which machine and by which version the file was made, and the others do not matter here. There may be empty ones.
+4. The line that begins with `$$` has to be `$$B`.
+5. The next byte is a `u`. The container begins after it.
+6. It ends 4 bytes before the end of the member: a line feed, `$$` and a line feed.
+
+Take the end from the member's size. A member of an odd size has one more byte behind it, which the size does not count. A search for `$$` might find one inside the container. [The object file](../ref/object-file.md) has the rest of the archive.
+
+`gloss list -export -f '{{.Export}}' gloss/std/fmt` prints where the archive of a package is, here that of `std.fmt`.
 
 ## Numbers and bools
 
@@ -139,7 +197,28 @@ write int n:
     write uint u
 ```
 
-To read an int, read the uint *u*. The number is *u* >> 1, with every bit turned over if *u* was odd.
+```pseudo | Reading them. b mod 128 is the low seven bits of b.
+read uint:
+    x <- 0
+    for each i from 0 to 9:
+        if no byte of the element is left:
+            the file is wrong; stop
+        b <- the next byte
+        if i = 9 and b > 1:
+            the file is wrong; stop
+        x <- x + ((b mod 128) << 7*i)
+        if b < 128:
+            if b = 0 and i > 0:
+                the file is wrong; stop
+            return x
+
+read int:
+    u <- read uint
+    n <- u >> 1
+    if u is odd:
+        n <- n with every bit turned over
+    return n
+```
 
 {{check pkgbits-uint}}
 | uint | Bytes |
@@ -162,11 +241,9 @@ To read an int, read the uint *u*. The number is *u* >> 1, with every bit turned
 | `9223372036854775807` | `fe ff ff ff ff ff ff ff ff 01` |
 | `-9223372036854775808` | `ff ff ff ff ff ff ff ff ff 01` |
 
-A number has ten bytes at most. Nine of them hold 63 bits, so the tenth can only be 1. A reader stops with an error if the tenth byte is larger than 1, and if the element ends in the middle of a number.
+A number has ten bytes at most. Nine of them hold 63 bits, so the tenth can only be 1. Because the test for that comes first, the loop always ends at a byte below 128.
 
-{{code compiler/lib/internal/pkgbits/decoder.gl readUvarint}}
-
-Bytes could be added to a number without changing it: `80 00` is also 0. This function takes such a number. No writer makes one, and [the site's own reader](writing.md#testing-your-own) refuses it, because it is a sign that the reader has lost its place.
+The last test, for a 0 at the end, is again stricter than the compiler. `80 00` is 0 with a byte too many, and the compiler's reader takes it. No writer makes such a number. It is a sign that the reader has lost its place.
 
 A **code** is a uint that says which of several forms follows, for example 0 for a basic type and 2 for a pointer. A **list** is a uint, its length, and then its items. An element has no count of its fields and no end mark: the reader knows the fields, and it knows how long the element is. When it has read the last field it should stand at the end. This is the cheapest test there is of a reader and a writer against each other.
 
@@ -175,22 +252,30 @@ A **code** is a uint that says which of several forms follows, for example 0 for
 A field may name another element. It does not write that element's address where it stands. Every element except a string begins with a list of the addresses it uses, its [[reference table]], and a field has the *place* in this list, counted from 0.
 
 ```pseudo | Reading an element that is not a string.
+refs <- an empty list
 n <- read uint
 n times:
     k <- read uint     -- a section
     i <- read uint     -- a number in it
-    add (k, i) to refs
+    if k > 9, or the section k has
+            no element i:
+        the file is wrong; stop
+    append (k, i) to refs
 the fields begin here
 
 read a reference to the section want:
     r <- read uint
+    if r is not less than length of refs:
+        the reader has lost its place
     (k, i) <- refs[r]
     if k is not want:
         the reader has lost its place
     the element is i of the section k
 ```
 
-In the figure at the top, `area` has seven references, and the fields begin at `000f`. The first four bytes of them are a place in the source: a bool that says there is one, then `00`, the reference 0, which is `PosBase 0`, the file, then line 9 and column 4. The same four bytes come three times more, for `s`, for the result and at the end. The file is named four times and is in the list once.
+{{dump unit Obj 2 | PosBase, "s" | The object of `area`: seven references, each a section and a number, and then 28 bytes of fields.}}
+
+The seven references of `area` take the bytes up to `000f`, where the fields begin. The first four bytes of the fields are a place in the source: a bool that says there is one, then `00`, the reference 0, which is `PosBase 0`, the file, then line 9 and column 4. The same four bytes come three times more, for `s`, for the result and at the end. The file is named four times and is in the list once.
 
 An element's list obeys three rules:
 
@@ -198,11 +283,13 @@ An element's list obeys three rules:
 2. The addresses stand in the order in which the fields first use them. So the first reference that is used is 0, and one that has not been used before is always the next.
 3. All of them are used.
 
-A reader needs none of the three. They make files the same for the same input, and they are a good test of a reader: one that has lost its place soon asks for the reference 5 before 4. One kind of element breaks them, a `Pkg` in export data. The page on [writing](writing.md#moving-elements-to-another-file) says how, and why a program that copies a file must keep the lists as it finds them.
+A reader needs none of the three. They make files the same for the same input, and they are a good test of a reader: one that has lost its place soon asks for the reference 5 before 4. One kind of element breaks all three, a `Pkg` in export data. The page on [writing](writing.md#moving-elements-to-another-file) says how, and why a program that copies a file must keep the lists as it finds them.
+
+Do not reserve memory for `n` references before they are read. In a damaged file `n` may be any number, and the loop ends by itself when the bytes do.
 
 The field does not say of which section the element is, although the list does. The reader knows it from the field, and compares. A type where a string should be is found at once.
 
-**Why there is a list.** The other way would be to write the address at each place of use. Then the second and every later use would cost two bytes or more, and not one. But the real reason is the moving of elements. In another file the elements have other numbers, so each address in an element has to be changed. With the list this is done without knowing a single field: read the list, write a new one, and copy the bytes behind it as they are. Without it, a program would have to understand every field of every kind of element to find the numbers in it.
+**Why there is a list.** The other way would be to write the address at each place of use. Then the second and every later use would cost two bytes or more, and not one. But the real reason is the moving of elements. In another file the elements have other numbers, so each address in an element has to be changed. With the list this is done without knowing the fields: read the list, write a new one, and copy the bytes behind it as they are. Without it, a program would have to understand every field of every kind of element to find the numbers in it.
 
 ## Strings
 
@@ -212,9 +299,11 @@ Each text is in the file once, whoever uses it. This is called [[interning]]. Fo
 
 ## Constants
 
+You can skip this section at first. What comes after it needs only that a constant is a code and its fields.
+
 The value of a constant is a number of any size, or a fraction, and the format keeps it exact. The checker's [[exact values => 2.9]] are all that is needed from before: a whole number without a limit, a fraction of two of them, and a binary number with 512 bits of precision for what is too large for a fraction.
 
-A value is a bool, which is 1 for a complex number, and then a code with its fields. A complex number has two codes with their fields, the real part and the imaginary part. Ordinary Gloss has no such numbers. Only packages of the runtime that came from Go use them.
+A value is a bool, which is 1 for a complex number, and then a code with its fields. A complex number has two codes with their fields, the real part and the imaginary part. Gloss has no such numbers. Only packages of the runtime that came from Go use them.
 
 {{check pkgbits-constants}}
 | Constant | Type | Code | Fields of the code | |
@@ -227,6 +316,7 @@ A value is a bool, which is 1 for a complex number, and then a code with its fie
 | `3.14` | `f64` | `ValBigRat`, 4 | `"\x9d" 0 "2" 0` | the two parts of the fraction, each written like a `ValBigInt`: 157 and 50 |
 | `-2.5` | `f64` | `ValBigRat`, 4 | `"\x05" 1 "\x02" 0` | the sign is on the first part |
 | `0.0` | `f64` | `ValBigRat`, 4 | `"" 0 "\x01" 0` | 0 has no bytes, and the second part is 1 |
+| `3.0` | `f64` | `ValBigRat`, 4 | `"\x03" 0 "\x01" 0` | written with a dot, so it is a fraction |
 | `3` | `f64` | `ValInt64`, 2 | `3` | a declared constant keeps the form in which it was written |
 | `1e1233 / 1e1233 * 1.5` | `f64` | `ValBigFloat`, 5 | `"0x.cp+1"` | a string, see below |
 
@@ -234,9 +324,21 @@ The form is chosen by the value:
 
 1. A whole number that fits into an `i64` is a `ValInt64`, and any other a `ValBigInt`. The string has no zero bytes at its start.
 2. A number with a fraction, or one that was made a floating-point number, is a `ValBigRat`, in its lowest terms and with a positive second part. It stays one if it happens to be whole: `3.0` is 3 and 1.
-3. If it is too large for that, it is a `ValBigFloat`. A literal is too large when, written as *m* · 2^*e* with *m* from ½ up to 1, *e* is -4096 or less, or 4096 or more. The result of an operation is when one of the parts of the fraction has 4096 bits or more.
+3. If it is too large for that, or too close to 0, it is a `ValBigFloat`. A literal is so when, written as *m* · 2^*e* with *m* from ½ up to 1, *e* is -4096 or less, or 4096 or more. The result of an operation is when one of the two parts of the fraction has 4096 bits or more.
+4. What is computed from a `ValBigFloat` is one too, however small it is. The last row of the table is such a value.
 
-The text of a `ValBigFloat` is a `-` if the number is negative, `0x.`, hexadecimal digits in lower case, `p`, a sign, and the power of two in decimal. The first digit is `8` or more and the last is not `0`, so there are 128 digits at most. `0x.cp+1` is ¾ · 2, which is 1.5. A 0 is only `0`. Such constants are rare: in all the export data of the toolchain and the library there is none.
+{{check pkgbits-limits}}
+| Constant | Code | Text | |
+| --- | --- | --- | --- |
+| `0x1p4094` | `ValBigRat` | | ½ · 2^4095 |
+| `0x1p4095` | `ValBigFloat` | `0x.8p+4096` | ½ · 2^4096 |
+| `0x1p-4096` | `ValBigRat` | | ½ · 2^-4095 |
+| `0x1p-4097` | `ValBigFloat` | `0x.8p-4096` | ½ · 2^-4096 |
+| `0x1p4094 * 1.0` | `ValBigRat` | | the first part has 4095 bits |
+| `0x1p4094 * 2.0` | `ValBigFloat` | `0x.8p+4096` | it has 4096 |
+| `0x1p-4094 * 0.5` | `ValBigFloat` | `0x.8p-4094` | the second part has 4096 |
+
+The text of a `ValBigFloat` is a `-` if the number is negative, `0x.`, hexadecimal digits in lower case, `p`, a sign, and the power of two in decimal. The first digit is `8` or more and the last is not `0`. `0x.cp+1` is ¾ · 2, which is 1.5. A 0 is only `0`. The number has 512 bits, which are 128 digits, so the text holds all of it, and neither the writer nor the reader rounds. What was rounded was rounded before, when [[the checker worked the value out => 2.9]]. Such constants are rare: in all the export data of the toolchain and the library there is none.
 
 A reader has to take a `ValInt64` where the type is a floating-point type, as the line with `3` shows. In the body of a function the front end changes the value to the kind of the type first, so there a `3` for an `f64` is 3 and 1.
 
@@ -256,45 +358,7 @@ With what this page has so far, `Obj 0` of `tau` can be read to its end. Its lis
 | `02` `00` | the reference 2, a string with the byte `9d`, 157; not negative |
 | `03` `00` | the reference 3, a string with the byte `19`, 25; not negative |
 
-157 / 25 is 6.28. That a constant has a place, a type and a value, in this order, is said by [the page of codes](../ref/unit-codes.md), and nowhere in the file.
-
-## Opening a file
-
-```pseudo | Opening a file, before any element is read.
-version <- the first number
-if version is more than 4:
-    refuse the file
-if version is 1 or more:
-    flags <- the next number
-read the ten ends of the sections
-N <- the last of them
-read the N ends of the elements
-data <- the rest of the file
-if length of data - 8 is not the end
-        of the last element:
-    the file is wrong; stop
-```
-
-The last test finds a file that was cut short. The compiler makes no other test here: it does not look whether the ends grow, and does not compute the hash. The build command has written the file itself, so damage is not expected. In a program of your own, test also that no end is smaller than the one before it, and that the hash is right. The file is never without an element, because the two of `Meta` are always there. The compiler's reader relies on that, and would crash on one with none.
-
-Reading goes on from the public root, `Meta 0`, which lists the package and its objects. The importer reads the name of each, and [[the rest of an object => 3.4]] when it is first asked for.
-
-## Where the file is
-
-The unit is a file of its own, in the directory of the variable `TMPDIR` or else `/tmp`. Its name is `glossunit-` and the number of the process. The back end removes it when it has read it.
-
-Export data stands in the first member of the [[archive]] that a compiled package is. To get to it:
-
-1. Read 8 bytes, which are `!<arch>` and a line feed.
-2. Read the member's header of 60 bytes. Its name, the first 16, is `__.PKGDEF` and spaces. Its size is in decimal, in the 10 bytes from offset 48 on.
-3. Read lines until one begins with `$$`. The first line says for which machine and by which version the file was made, and the others do not matter here. There may be empty ones.
-4. The line that begins with `$$` has to be `$$B`.
-5. The next byte is a `u`. The container begins after it.
-6. It ends 4 bytes before the end of the member: a line feed, `$$` and a line feed.
-
-Take the end from the member's size. A search for `$$` might find one inside the container. [The object file](../ref/object-file.md) has the rest of the archive.
-
-`gloss list -export -f '{{.Export}}' gloss/std/fmt` prints where the archive of a package is, here that of `std.fmt`.
+157 / 25 is 6.28. That a constant has a place, a type and a value, in this order, is said by [the page of codes](../ref/unit-codes.md), and nowhere in the file. That page has the fields of every element, in the notation that it explains at its start.
 
 ## Cost
 
