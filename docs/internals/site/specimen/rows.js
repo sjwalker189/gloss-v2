@@ -2,11 +2,6 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-package main;
-
-import kit;
-import std.fmt;
-
-fn main() {
-	fmt.println(kit.wide());
-}
+// Made by docs/internals/gen.
+window.siteRows = [
+];

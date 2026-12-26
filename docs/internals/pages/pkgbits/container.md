@@ -283,7 +283,7 @@ An element's list obeys three rules:
 2. The addresses stand in the order in which the fields first use them. So the first reference that is used is 0, and one that has not been used before is always the next.
 3. All of them are used.
 
-A reader needs none of the three. They make files the same for the same input, and they are a good test of a reader: one that has lost its place soon asks for the reference 5 before 4. One kind of element breaks all three, a `Pkg` in export data. The page on [writing](writing.md#moving-elements-to-another-file) says how, and why a program that copies a file must keep the lists as it finds them.
+A reader needs none of the three. They make files the same for the same input, and they are a good test of a reader: one that has lost its place soon asks for the reference 5 before 4. One element breaks all three, the `Pkg` of the package itself in its export data. The page on [writing](writing.md#moving-elements-to-another-file) says how, and why a program that copies a file must keep the lists as it finds them.
 
 Do not reserve memory for `n` references before they are read. In a damaged file `n` may be any number, and the loop ends by itself when the bytes do.
 

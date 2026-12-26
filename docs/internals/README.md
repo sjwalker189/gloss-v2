@@ -593,6 +593,60 @@ before your first page, and one of them again after it.
 - **A caption** is a whole sentence that says what to see.
 - Spelling is British (behaviour, colour), with -ize.
 
+## What the trial chapters taught
+
+Four chapters were written first and rebuilt from their text: the
+container of export data, register allocation, maps and the bits of arm64.
+Real input came out right nearly everywhere on the first run. These are the
+faults that were left, as rules. They matter more than the style.
+
+**Pseudocode**
+
+1. Every algorithm on a page is run. Its area has a program that does those
+   steps, line for line, on real input. The one block that nobody had run
+   was the one that never ended. After each edit, compare the two again: a
+   program that is quietly better than the page hides the page's mistake.
+2. If the text under a block corrects the block, change the block. Readers
+   copy the code first. Refusals, limits and conditions stand in it too.
+3. For what is kept between two steps, say what it holds at the start, when
+   it is emptied, and what happens if the loop runs no times.
+4. For recursion, say when the number is entered, what is filled, and in
+   which order.
+5. "First", "lowest" and "in order" need an "of what". One procedure has
+   one name, and its parameters are written out.
+6. Say how wide a number is, whether it has a sign, what a shift by the
+   whole width gives, and what an absent value is.
+7. Three conditions or more belong in a box or a table, not in a sentence.
+
+**Claims**
+
+8. "Each once", "always", "never" and "enough" are counted over the whole
+   tree before they are written, or somebody tries to break them.
+9. For each rule, break it in the program and see whether the check
+   notices. If nothing decides a rule, write an input that does, or say
+   that the rule is not checked.
+10. Test with little: few registers, a small limit, a short buffer. Normal
+    input hardly reaches the hard parts. Test with made input as well as
+    the tree, and compare what is refused, not only what is taken.
+11. Where the compiler's bytes can be compared, compare them. A count or a
+    round trip misses real mistakes. A check that looks at the beginning
+    only, or passes when there is nothing, is none.
+12. The generator holds what a caption says, and each input of a figure is
+    given: the seed, the offsets, a value to try with.
+
+**The text**
+
+13. The order on a page is that in which a reader builds. No figure needs a
+    term that comes later, and each name in a dump is explained there.
+14. A few words from a chapter that does not exist yet are explained where
+    they are used. A link that says "planned" explains nothing.
+15. Say what each step does for the odd kinds: nil, empty, of no size, not
+    equal to itself, already at its end.
+16. If the program does otherwise for some types or on one machine, say so
+    where the behaviour is taught.
+17. A listing that says what the pseudocode has said is left out. No motive
+    is given that the source does not give.
+
 ## A checklist for a page
 
 1. Its chapter's entry in `outline.md` is read, with "Rules for every
