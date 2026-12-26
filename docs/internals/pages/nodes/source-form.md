@@ -158,13 +158,13 @@ In this table a word is the text of the field with that name, and `T` the type o
 | `OADD` `OSUB` `OMUL` `ODIV` `OMOD` `OAND` `OANDNOT` `OOR` `OXOR` `OLSH` `ORSH` `OEQ` `ONE` `OLT` `OLE` `OGT` `OGE` `OANDAND` `OOROR` | `x op y` | *x* is <, *y* is > |
 | `OSEND` | `Chan <- value` | *Chan* is <, *value* is > |
 | `OADDSTR` | `list` | with ` + ` between, each < |
-| `ONEG` | `-x` | *x* is >. If the operation of *x* is the same, a space follows the sign, so that two in a row are `- -x` and not a decrement. This looks at *x* itself, before a sign that is left out is passed over |
+| `ONEG` | `-x` | *x* is >, and perhaps a space, see below |
 | `OPLUS` | `+x` | the same |
 | `OBITNOT` | `^x` | the same |
 | `ONOT` | `!x` | the same |
 | `ORECV` | `<-x` | the same |
 | `OADDR` | `&x` | the same |
-| `ODEREF` | `*x` | *x* is >. Never a space |
+| `ODEREF` | `*x` | *x* is >. Never a space, `**x` |
 | `OPAREN` | `(x)` | |
 | `OXDOT` `ODOT` `ODOTPTR` `ODOTINTER` `ODOTMETH` `OMETHVALUE` `OMETHEXPR` | `x.sel` | *x* is <, and `sel` is without a package |
 | `ODOTTYPE` `ODOTTYPE2` | `x.(T)` | *x* is < |
@@ -197,6 +197,8 @@ In this table a word is the text of the field with that name, and `T` the type o
 | `OLITERAL` | `sel` | the symbol of a declared constant. Any other is written [as above](#constants) |
 | `ODCLFUNC` | `nname` | |
 | `OTYPE` | `T` | |
+
+**The space after a sign.** For the six rows from `-x` to `&x`: if the operation of *x* is the same as that of the node, a space follows the sign. So two in a row are `- -x` and not a decrement. This looks at *x* itself, before a sign that is left out is passed over.
 
 Every operation that is in neither of these tables is written as `<node`, a space, how it is written or its own name, and `>`. `<node SELRECV2>` in a message means that somebody has forgotten a form.
 

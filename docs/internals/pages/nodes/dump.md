@@ -185,7 +185,7 @@ The name is that of the function inside the compiler, `(*Builder).Add` for a met
 
 The file is `NAME.ast` in the current directory, where `NAME` is the path of the package, a dot and the name. All bytes but letters, digits and `-_.~$&+=:@` are written as `%` and two hexadecimal digits in capitals. If that is longer than 125 bytes, the first eight bytes of its [[SHA-256 => B.2]] stand there instead, as sixteen digits in small letters. The file is emptied at the first dump of a function and grows with the others.
 
-Each tree in it is the whole function, as in `before escape`, below a title such as `escape, area`: the step that has just been done, a comma and the name. The titles of `area` are, in their order, `start`, `inline, OK`, `devirtualize-and-inline`, `loopvar`, `deadLocals`, `escape`, `slice` and `walk`. A function that is too large to be inlined has `inline, too hairy because`, the reason, a comma and the name in place of `inline, OK`. A step that has nothing to do for a function writes none: `bloop`, which comes second, is for loops of benchmarks, and a closure that takes variables has `deadlocals closure skipped` in place of `deadLocals`. Beside the file a page of HTML with the same trees is written, one column for each step.
+Each tree in it is the whole function, as in `before escape`, below a title without a line break before it, such as `escape, area`: the step that has just been done, a comma and the name. The titles of `area` are, in their order, `start`, `inline, OK`, `devirtualize-and-inline`, `loopvar`, `deadLocals`, `escape`, `slice` and `walk`. A function that is too large to be inlined has `inline, too hairy because`, the reason, a comma and the name in place of `inline, OK`. A step that has nothing to do for a function writes none: `bloop`, which comes second, is for loops of benchmarks, and a closure that takes variables has `deadlocals closure skipped` in place of `deadLocals`. Beside the file a page of HTML with the same trees is written, one column for each step.
 
 ## What the dump does not say
 
@@ -193,7 +193,7 @@ A dump is for reading and comparing. It cannot be read back in every case:
 
 - **A missing field leaves no trace.** `RANGE-Key` has the node of `Key` below it, and then that of `Value`, which has no line of its own. If there is only one, one cannot see that the other is nil. The same happens under `KEY-Key`.
 - **Symbols of other structs are not shown.** The label of a loop, the method that a `DOTMETH` has found, the table of a type assertion for the runtime are neither numbers nor nodes. They can be wrong and the dump is right.
-- **A node in two places is printed twice.** With `-d=dumpptrs=1` each line has its address, ` p(0x...)`, right after the operation, and for a name also those of `defn`, `curfn` and `outer`.
+- **A node in two places is printed twice.** With `-d=dumpptrs=1` each line has its address, ` p(0x...)`, right after the operation and its subject, and for a name, as far as they are there, ` defn(0x...)`, ` curfn(0x...)` and ` outer(0x...)` after it.
 - **Packages of one name look alike.**
 - Below depth 40 there is only `...`. In all of the library and the runtime that happens {{m nodes.deep}} times.
 
@@ -211,7 +211,7 @@ If you do not want to compare with the real compiler, any text will do that show
 
 ## How to test your own
 
-Compare with the real compiler as soon as a step runs. `gloss build -a -o /dev/null -gcflags=-W=2 main.gl` for the whole, or the file of `-d=astdump` for one function. Make both sides comparable first:
+Compare with the real compiler as soon as a step runs. `gloss build -a -o /dev/null -gcflags=-W=2 main.gl` for the whole, or the file of `-d=astdump` for one function. The machine hardly matters: the trees of `std.text` and of the package that writes numbers are the same to the byte for all three. Make both sides comparable first:
 
 1. Take the trees apart at their titles, and sort them by title. The order of the functions may differ from yours.
 2. Look at the first line that differs, and at nothing after it. One missing node moves all others.
