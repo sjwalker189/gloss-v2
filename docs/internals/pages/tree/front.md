@@ -192,7 +192,7 @@ put -glossunit and the unit's name
 go to the back end
 ```
 
-What is printed here goes to the standard error, each message with a line feed after it, and the messages above are one line each.
+What is printed here goes to the standard error, each message with a line feed after it, and the messages above are one line each. The back end is different: its messages about a package go to the standard output, those about the command line to the standard error.
 
 Some of the order can be seen from outside, and a build that reads the messages relies on it.
 
@@ -215,7 +215,7 @@ The front end reads three sorts of files, and two of them have to be there. The 
 | a part of its path is a file | `FILE: not a directory` | `open FILE: not a directory` |
 | it may not be read | `FILE: permission denied (reading)` | `open FILE: permission denied` |
 
-The import configuration may be missing. It then counts as an empty one, whatever the reason.
+The import configuration may be missing. To the front end it is then an empty one, whatever the reason. If a compiled package that it names cannot be opened, the message for the `import` has the words of the middle column.
 
 ## Where the imports are
 
@@ -242,6 +242,16 @@ for each line, split at line feeds:
 ```
 
 White space is that of Unicode, so a no-break space goes too. Spaces beside the `=` belong to the name and to the value. If a name comes twice, the later line counts. A line of any other form is passed over, comments and empty ones too.
+
+The back end reads the same file again when its turn comes, and is not so patient. It passes over empty lines and those that begin with `#`, and stops with the status 1 at any other line that is not one of the two forms. It also takes away the spaces behind the first one. So write a line with a single space, and refuse a wrong one at once in your own version.
+
+{{check tree-configs}}
+| The first line of a file `cfg` | What the compiler says of a right package |
+| --- | --- |
+| `# made by hand` | nothing |
+| `packagefile x` | `compile: cfg:1: invalid packagefile: syntax is "packagefile path=filename"` |
+| `importmap =y` | `compile: cfg:1: invalid importmap: syntax is "importmap old=new"` |
+| `module x=y` | `compile: cfg:1: unknown directive "module"` |
 
 ```pseudo | Finding the compiled package for an import path.
 real <- importpath
