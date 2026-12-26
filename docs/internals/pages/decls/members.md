@@ -2,7 +2,7 @@ title: Structs, enums and interfaces
 tab: Parsing members
 chapter: 1.5
 place: 4
-need: Required. What is marked `old` can be left out, and what is marked `base` is needed only for the runtime and the compiler.
+need: Required. What is marked `old` can be left out, and what is marked `base` is needed only to compile [some packages](files.md#what-can-be-left-out) of the Gloss tree.
 search: How the Gloss parser reads the members of a struct, an enum and an interface, how it decides whether a word such as pub is a modifier or the name of a field, and how to test a parser of declarations against the compiler's.
 
 ```decls-tree EnumDecl | The enum of the running program. What stands in the parentheses of a variant are parameters, as those of a function.
@@ -46,32 +46,9 @@ struct Point { pub x: i32, pub: i32, pub mut: bool }
 
 What decides is the token behind the modifiers. If it is a `:`, there is no other name, and the last modifier is the name.
 
-```pseudo | One member of a struct.
-structMember():
-    m <- modifierCount()
-    word <- lastIsModifier(m)
-    if at(m) "fn":           -- old
-        fnDecl()
-    else if word and at(m) ":":
-        wordField(m)
-    else if word and oldWord(m): -- old
-        wordField(m)
-    else if at(m)
-            ( "nil" | "true" | "false" )
-            ( ":" | TypeStart ): -- old
-        fieldDecl()
-    else if atEmbedded(m):   -- old
-        embeddedField()
-    else if at(m) Word ":":
-        fieldDecl()
-    else if at(m) Word
-            ( "," | TypeStart ): -- old
-        fieldDecl()
-    else if at(m) TypeStart: -- base
-        embeddedField()
-    else:
-        error()
+{{decls-today structMember | One member of a struct, without what older Gloss had. The last branch but one is needed only for packages that [the files page](files.md#what-can-be-left-out) lists.}}
 
+```pseudo | Whether the last of the m tokens before a member is a modifier, and not a part of an attribute.
 lastIsModifier(m):
     i <- 0
     word <- no
@@ -84,7 +61,7 @@ lastIsModifier(m):
     return word
 ```
 
-`m` is the number of [modifiers and tokens of attributes](files.md#modifiers-and-attributes) before the member, so `at(m)` is the token behind them. The order of the questions matters, and the first that says yes decides.
+`m` is the number of [modifiers and tokens of attributes](files.md#modifiers-and-attributes) before the member, so `at(m)` is the token behind them. The order of the questions matters, and the first that says yes decides. The `x` of `x: int` could start a type as well, so the question about types comes last.
 
 `lastIsModifier` is needed for `@a(1): int` and `@extern: int`. The last of the `m` tokens belongs to an attribute there, and cannot be the field's name. The answer for `m` = 0 is no.
 
@@ -135,11 +112,40 @@ embeddedField():
 
 A string after the type is a **tag**, a text for libraries that read the fields of a struct while the program runs: `` count: int `json:"n"` ``. A default may follow it.
 
-A type alone, `*Node`, is an **embedded** field, whose own fields can be used as if they were the outer struct's. Gloss does not have it any more. Some packages of the compiler and of the runtime do, and their files need the line that is marked `base`.
+A type alone, `*Node`, is an **embedded** field, whose own fields can be used as if they were the outer struct's. Gloss does not have it any more. The runtime and the compiler's back end do, and their files need the line that is marked `base`.
 
 ### The older forms
 
-Without a colon, a member such as `pub List<int>` can be a public field without a name, or a field that is called `pub`. The compiler decides for the second. These two procedures have its rules. A rebuild that reads only today's language needs neither.
+A rebuild that reads only today's language needs nothing of this section, and `structMember` is then the short one above. The compiler's parser also reads fields without a colon, several names with one type, `nil`, `true` and `false` as names, and functions in a struct:
+
+```pseudo | One member of a struct with the older forms, as the site's check runs it.
+structMember():
+    m <- modifierCount()
+    word <- lastIsModifier(m)
+    if at(m) "fn":           -- old
+        fnDecl()
+    else if word and at(m) ":":
+        wordField(m)
+    else if word and oldWord(m): -- old
+        wordField(m)
+    else if at(m)
+            ( "nil" | "true" | "false" )
+            ( ":" | TypeStart ): -- old
+        fieldDecl()
+    else if atEmbedded(m):   -- old
+        embeddedField()
+    else if at(m) Word ":":
+        fieldDecl()
+    else if at(m) Word
+            ( "," | TypeStart ): -- old
+        fieldDecl()
+    else if at(m) TypeStart: -- base
+        embeddedField()
+    else:
+        error()
+```
+
+Without a colon, a member such as `pub List<int>` can be a public field without a name, or a field that is called `pub`. The compiler decides for the second. `oldWord` has its rule, and `atEmbedded` the one for a word before a `,`, which is [[look-ahead rule 4 => look:4]].
 
 ```pseudo | Whether a modifier names a field that has no colon, and whether a word is an embedded type and not the first of several names.
 oldWord(m):
@@ -253,7 +259,7 @@ A member is a method, or else a type. The methods are read by [`fnDecl`](functio
 
 Which it is shows in the token after the word. A `(` makes it a method. A `<` does so only after a word with a small letter: [[rule:LowerWord]] is [[rule:Word]] without `TypeIdent`. `Container<int>` is therefore the type, and `map<T>(f: int)` a method.
 
-{{check grammar-parses}}
+{{check decls-files}}
 | File | The parser | Why |
 | --- | --- | --- |
 | `struct S { pub: int, pub mut: bool }` | taken | a field may be called like a modifier |
@@ -263,16 +269,34 @@ Which it is shows in the token after the word. A `(` makes it a method. A `<` do
 | `struct S { a: int,, b: int }` | refused | a `,` belongs to the member before it |
 | `struct S { a: int;; b: int }` | taken | a `;` may stand alone |
 | `enum E { dot }` | refused | a variant starts with a capital letter |
-| `enum E { A(int, b: f64) }` | taken | by the parser; `int` is now a name, and the checker refuses it |
+| `enum E { A(int, b: f64) }` | taken | `int` is now the name of a field |
 | `enum E { A(...int) }` | refused | the argument `no` of `typeEntries` |
 | `interface I { a() b() int }` | refused | `b` is the result of `a` |
 | `interface I { a(); b() int }` | taken | |
 | `interface I { List<int>; ~int \| nil }` | taken | types |
 | `interface I { list<int>; }` | refused | a small letter: a method, whose parentheses are missing |
 
+## What is left to the checker
+
+The parser takes much that has no meaning. What the compiler says of these comes from the [[checker]]. Some it takes as well.
+
+{{check diagnostics}}
+| File | What the compiler says |
+| --- | --- |
+| `fn f();` | `fn f has no body` |
+| `fn f(self) {}` | accepted: `self` is no parameter then, and has no value |
+| `fn f(int, b: string) {}` | accepted: `int` is a parameter's name, and its type `string` |
+| `fn f(t: (a: int, b: int)) { _ = t.0; }` | accepted, but the names mean nothing: `t.a` is an error |
+| `fn a() {} fn s = { a, () => {} };` | `() => {} is not a function of this package` |
+| `fn f<N const string>() {}` | `a constant parameter is an int or a bool, not string` |
+| `fn f(a: *nil) {}` | `nil is not a type` |
+| `fn f(a: List<int, int>) {}` | `List takes 1 arguments, not 2` |
+| `struct S { int }` | `Gloss has no struct embedding` |
+| `var a, b, type = 1, 2;` | `type is a reserved word` |
+
 ## How to test your own
 
-Print your tree in the form of the figures on these pages: for each node its kind, start and end, two spaces deeper than its parent, and for each token that is no trivia its kind and its text in quotes. That is the format of the compiler's own `cst.dump`, which [[1.4]] describes. In `docs/internals`,
+Print your tree in the form of the figures on these pages: for each node its kind, start and end, two spaces deeper than its parent, and for each token that is no trivia its kind and its text in quotes. In the text `"` and `\` get a `\` before them. A line break is `\n`, a tab `\t`, a byte that is no UTF-8 `\xff`, and any other character that cannot be printed `\x01` below 128 and `\u200b` above. That is the format of the compiler's own `cst.dump`, which [[1.4]] describes. In `docs/internals`,
 
 ```text
 gloss run ./grammar -tree FILE
@@ -285,4 +309,4 @@ prints it for a file. Then compare, in this order:
 3. **Sentences made from the grammar**, `gloss run ./grammar -sentences 1000`. They have forms next to each other that no program has.
 4. **What is refused.** Take a declaration out of a file, and leave out a token, double it, or put another in its place. `glossc parse FILE` prints nothing if the compiler takes the result. About six of seven are refused. Your parser has to refuse the same ones, and give the same tree for the others.
 
-The last of these is worth the most. The pseudocode of these pages was right for every file of the tree at its first run. It was wrong for a field that was declared as `pub nil: *byte`, which no file has, and which the fourth test found at once. The site's check does all of this on the pages: for every file, for 60,000 declarations with something changed or made from pieces, and for as many cases of [the question of the `<`](angles.md).
+The last of these is worth the most. No file has a field that is declared as `pub nil: *byte`, so a parser that reads it wrongly still gets every file right. The site's check does all of this on the pages: for every file, for 60,000 declarations with something changed or made from pieces, and for as many cases of [the question of the `<`](angles.md).

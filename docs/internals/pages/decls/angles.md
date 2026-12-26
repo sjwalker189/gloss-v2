@@ -22,9 +22,11 @@ A `<` after a name starts type arguments if two things hold:
 
 The second needs a word. If the angles hold type arguments, then what they belong to is complete at the `>`: `List<int>` in `List<int>()`, or `f<int>` in `g(f<int>, x)`. After it a `(`, a `.`, a `,`, a `)` or a `;` may come. If the `>` compares, an operand comes next, such as a name or a number. A `(`, a `.` and a `{` can do both. There Gloss decides for types.
 
-The question is asked only at a `<` that stands directly after a name, or after a selection such as `x.map`. In `3 < x` and `f() < x` the `<` can only compare. And it is only asked in expressions. In [a type](types.md#names), in [a declaration](functions.md#type-parameters) and after the name of a variant in [[a pattern => 1.8]] a `<` never compares, and always opens a list.
+The question is asked only at a `<` that stands directly after a name. The name may stand alone or behind a dot, `x.map` or `.Some`, it may be a keyword that is used as a name, and a number behind a dot counts as well, `x.0`. In `3 < x` and `f() < x` the `<` can only compare. And the question is only asked in expressions. In [a type](types.md#names), in [a declaration](functions.md#type-parameters) and after the name of a variant in [[a pattern => 1.8]] a `<` never compares, and always opens a list.
 
 ## The procedure
+
+These are the steps of [[look-ahead rule 7 => look:7]].
 
 ```pseudo | Whether the < at the place lt starts type arguments.
 typeArgsAhead(lt):
@@ -102,7 +104,7 @@ x = a §< b && c > (d);
 
 ## What becomes of it
 
-If the answer is yes, the tree depends on the name in front. After a name that starts with a capital letter, the whole is a type that stands as a value: a `TypeExpr` with a `NameType` in it, as `List<int>` in `List<int>()`. After any other it is an `InstantiateExpr`, with the name's own node and the `GenericArgList` as its children. [[1.7]] has the procedures that ask the question, and says what they do before and after it.
+If the answer is yes, the tree depends on the name in front. If it starts with a capital letter, and nothing but names and dots stands before it in the operand, the whole is a type that stands as a value: a `TypeExpr` with a `NameType` in it, as `List<int>` in `List<int>()` and `a.List<int>` in `a.List<int>()`. After any other name, and in `f().List<int>`, it is an `InstantiateExpr`, with the node of what stands before the `<` and the `GenericArgList` as its children. [[1.7]] has the procedures that ask the question, and says what they do before and after it.
 
 {{check grammar-reads}}
 | Input | Read as | A node that shows it |
@@ -110,6 +112,9 @@ If the answer is yes, the tree depends on the name in front. After a name that s
 | `f(a < b, c > (d))` | one argument, a call with type arguments | `InstantiateExpr` |
 | `f(a < b, c > d)` | two comparisons, for a name follows the `>` | `BinaryExpr` |
 | `List<List<int>>()` | types, where one token closes both lists | `TypeExpr` |
+| `f(p.0 < b, c > (d))` | type arguments, after a number behind a dot | `InstantiateExpr` |
+| `f(g() < b, c > (d))` | two comparisons, for no name stands before the `<` | `BinaryExpr` |
+| `f(g().B < b, c > (d))` | type arguments, but no type, for a call stands before the name | `InstantiateExpr` |
 | `sum<int>` | type arguments, with the end of the file or a `;` after them | `InstantiateExpr` |
 | `a < b > c` | comparisons, which the checker refuses | `BinaryExpr` |
 
@@ -152,7 +157,7 @@ In the Gloss tree the question is asked {{m decls.angles}} times. In {{m decls.o
 
 ## What it costs
 
-The look goes through each token once. In the Gloss tree it takes {{m decls.walk}} turns of the loop on average, and {{m decls.longest}} in the longest case. A comparison usually ends at the next `;` or `{`, and a list of types is short.
+The look goes through each token once. In the Gloss tree it takes {{m decls.walk}} turns of the loop on average, and {{m decls.longest}} in the longest case. For a comparison it is {{m decls.less}} on average. It ends at a `;` in {{m decls.atsemi}} of 100 cases, and in nearly all others at a token that no type has, such as `=`, `&&`, `||` or `return`.
 
 In the worst case the time grows with the square of the length. In a call with many comparisons as its arguments, `f(a < b, a < b, a < b)` and so on, every `<` looks to the end of the list. With 40,000 of them the compiler's parser took 7.5 seconds of a processor's time, and 0.02 seconds for the same text with `+` in place of `<`. Nobody writes such a call. If you read source from people that you do not trust, put a limit on the number of turns.
 
@@ -166,6 +171,6 @@ In the worst case the time grows with the square of the length. In a call with m
 
 Test types by themselves first. Take each type that stands in the files of the Gloss tree, and compare the trees as [for declarations](members.md#how-to-test-your-own). The types are in the bodies of functions as well.
 
-For the question of the `<`, the compiler's tree has the right answers. Print it with `gloss run ./grammar -tree FILE`. A `<` that starts type arguments is there as `LAngle "<"`, and one that compares as `Lt "<"`. Ask your procedure at every `<` that follows a name in an expression, and compare. The files alone do not test much: nearly every comparison ends at the first `;`. So make inputs too. Put `x = f <` in front of one to five tokens of the kinds on this page, then a `>`, `>>` or `>=`, and then one token of any kind. About one of eight should open type arguments. The kind of the `<` in the compiler's tree is the answer even if the rest of the text is an error.
+For the question of the `<`, the compiler's tree has the right answers. Print it with `gloss run ./grammar -tree FILE`. A `<` that starts type arguments is there as `LAngle "<"`, and one that compares as `Lt "<"`. Ask your procedure at every `<` that follows a name in an expression, and compare. The files alone do not test much: of the {{m decls.compares}} comparisons in them, only {{m decls.atangle}} come to a `>` that decides. So make inputs too. Put `x = f <` in front of one to five tokens of the kinds on this page, then a `>`, `>>` or `>=`, and then one token of any kind. About one of nine should open type arguments. The kind of the `<` in the compiler's tree is the answer even if the rest of the text is an error.
 
 The site's check asks the procedure above at every such `<` of the tree, and at 60,000 that are made in this way.

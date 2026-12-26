@@ -85,6 +85,10 @@ is held to is in the last column.
 | `pkgbits` | stage | `pkgbits marked SECTION N`: an element of a file with markers | the export data |
 | `pkgbitsmove` | stage | the steps that make export data from the unit | export data, equal to the compiler's |
 | `decls-answers` | check | a sample with a § before a token, and what a procedure of the pages answers there; its name follows | the pseudocode of 1.5 and 1.6, run |
+| `decls-base` | check | directories, and whether files in them have channels, `unsafe` in a type, and fields without a name | every file of the tree |
+| `decls-files` | check | a whole file, and "taken" or "refused" | the parser, and the pseudocode, run |
+| `decls-without` | check | a file, and what comes of it with the compiler's parser and with the pages' without the lines that can be left out | the parser, and the pseudocode, run |
+| `decls-today` | directive | `{{decls-today PROC \| CAPTION}}`: a procedure without its lines for older Gloss | the pseudocode |
 | `decls-shapes` | check | a type, and the kinds of the nodes in its tree | the parser, and the pseudocode of 1.6 |
 | `decls-state` | check | the variables that the parser of 1.5 keeps | the pseudocode |
 | `decls-scan` | fence | `decls-scan PROC VARIABLE...`: what a look ahead does at each token of a sample, from the § on | the pseudocode, run |

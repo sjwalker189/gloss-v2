@@ -41,7 +41,7 @@ fnDecl():
 
 **Without `fn`** it is a method in an interface, `area(self) f64`. The procedure is called for these too, and then asks for a word with a `(` or a `<` behind it.
 
-**The name** may be a keyword, since it is always clear from its place: `pub fn match(...)`. The words of the set `Word` keep their kind. `fn`, `struct`, `interface`, `pub` and `mut` are not in that set. They are taken as a name only if a `(` or a `<` follows, and then they become an `Ident`, for elsewhere they start a type or a declaration. `extern` and `foreign` are in `Word`, but are modifiers elsewhere, so they become an `Ident` too. If you leave out this change, a later stage finds a second modifier in `fn extern()`.
+**The name** may be a keyword, since it is always clear from its place: `pub fn match(...)`. The words of the set `Word` keep their kind. `fn`, `struct`, `interface`, `pub` and `mut` are not in that set. They are [[the set FnWord => rule:FnWord]], and are taken as a name only if a `(` or a `<` follows, and then they become an `Ident`, for elsewhere they start a type or a declaration. `extern` and `foreign` are in `Word`, but are modifiers elsewhere, so they become an `Ident` too. If you leave out this change, a later stage finds a second modifier in `fn extern()`.
 
 **The result** is a whole type, [a union](types.md#a-type-and-a-union) among them. In `fn f() int | nil { ... }` all of `int | nil` is the result. If no type can start at the next token, there is no result.
 
@@ -130,17 +130,19 @@ atSelf():
     return at(i) 'self' ( "," | ")" )
 ```
 
+`open` is the place of the token before the first entry that is still to be read: the `(`, or the `,` behind the receiver. `paramsNamed` begins to look after it.
+
 `self` is no keyword. It is the receiver of a method if it is alone in its entry: `self`, or `&self` for a method that changes its receiver. In `fn f(self: int)` a `:` follows, and it is a parameter like any other. The compiler reads `mut self` too, which older Gloss had.
 
-The parser does not ask whether the function is a method. `fn f(self) {}` outside of an `impl` is read without an error, and the checker refuses it.
+The parser does not ask whether the function is a method. `fn f(self) {}` outside of an `impl` is read without an error.
 
 `paramList(yes)` is for the parameters of an arrow function, which [[1.7]] reads.
 
 ## Names, or only types
 
-Every parameter of a function that a program declares has a name. A type need not: in `fn(int, string) bool` both entries are types, and in `fn(a: int, b: string) bool` both have names. The two look alike up to the second token of an entry. The kinds of the nodes differ, though. An entry without a name is read as a type, and may start with `*` or `(`.
+The parameters of a function nearly always have names. Those of a function type need none: in `fn(int, string) bool` both entries are types, and in `fn(a: int, b: string) bool` both have names. The two look alike up to the second token of an entry, and the nodes differ: an entry without a name is read as a type, and may start with `*` or `(`.
 
-Older Gloss had no colon, `fn f(a int, b string)`, and even let several names share a type, `(a, b int)`. There `(a, b)` could be two types or two names whose type is still to come. So one answer is found for the whole list, before its first entry is read, and `paramsNamed` looks through the list for an entry that shows a name.
+Several names may also share a type, that of the next entry that has one: in `(a, b: int)` both are of type `int`. (Older Gloss had no colon, and wrote `(a int, c, d string)`.) So `(a, b` can be the start of two types, or of two names whose type is still to come. That is why one answer is found for the whole list, before its first entry is read, and `paramsNamed` looks through the list for an entry that shows a name. ([[Look-ahead rule 3 => look:3]] says the same in words.)
 
 ```pseudo | Whether some entry of the list has a name. open is the place of the ( or, after a receiver, of the , behind it.
 paramsNamed(open):
@@ -178,7 +180,7 @@ startsNamed(i):
     return no
 ```
 
-An entry begins after the `(` and after each `,` that stands outside of all inner brackets. `depth` counts the brackets that are open. Angles count as brackets here, and a `>>` closes two.
+An entry begins after the `(` and after each `,` that stands outside of all inner brackets. `depth` counts the brackets that are open. Angles count as brackets here, and a `>>` closes two. A `>=` or a `>>=` changes nothing.
 
 ```decls-scan paramsNamed depth first | The look through a list whose first entry has no name. Each row is a token, with the variables after it. The second entry is a word with a `:` behind it, and the answer is there.
 type F = fn§(List<List<int>>, b: string);
@@ -199,7 +201,7 @@ A rebuild that reads only today's language can ask less: whether a word and then
 | `fn f§(a: int) {}` | yes | |
 | `fn f§() {}` | no | nothing shows a name, and there is nothing to read |
 | `type F = fn§(int, List<string>);` | no | |
-| `type F = fn§(int, b: string);` | yes | one is enough. `int` is then a name without a type, which the checker refuses |
+| `type F = fn§(int, b: string);` | yes | one is enough. `int` is then the name of a parameter, and its type is that of `b` |
 | `type F = fn§((a: int));` | no | the `:` is in inner brackets |
 | `type F = fn§(fn(a: int) int, int);` | no | the same |
 | `type F = fn§(int, ...string);` | no | a `...` before a type is no name |
@@ -209,7 +211,17 @@ A rebuild that reads only today's language can ask less: whether a word and then
 
 ## One parameter
 
-```pseudo | One entry of a list. named is the answer for the list.
+{{decls-today param | One entry of a list, without what older Gloss had. `named` is the answer for the list.}}
+
+A parameter with a colon is read by the first branch, whatever the answer for the list was. So `...T` stands behind the colon, and says that any number of arguments may follow.
+
+In the other branch a named entry is a name, and a type if one follows. An arrow function's parameters are read here, `(a, b) => a + b`, and a name that shares the type of a later one, and the older form `a int`. An entry without a name is a type.
+
+A default is one expression. It ends at a `,` or at the `)`.
+
+Older Gloss and Go have words as names that are none today. The whole procedure takes them too:
+
+```pseudo | The same with the older forms, as the site's check runs it.
 param(named):
     start(Param)
     if at ( "true" | "false" | "nil" )
@@ -237,11 +249,8 @@ param(named):
     finish()
 ```
 
-The first `if` that matters is `at Word ":"`. A parameter with a colon is read there, whatever the answer for the list was. So `...T` stands behind the colon, and says that any number of arguments may follow.
-
-In the other branch a named entry is a name, and a type if one follows. An arrow function's parameters are read here, `(a, b) => a + b`, and the older form `a int`. An entry without a name is a type.
-
-A default is one expression. It ends at a `,` or at the `)`.
+- **`true`, `false` and `nil`** are names if a type follows, as in Go's `newBool(pos Pos, true bool)`. They become an `Ident`, which the branches below take for a name. The type `nil` does not count here: `true nil` stays an error.
+- **`mut`** is a name if a `:` follows, `mut: bool`, or if a word and then a `,` or a `)` follow, `mut bool`. In front of anything else it is an old modifier: a token of the `Param`, with no other effect here.
 
 ## Methods
 
@@ -279,20 +288,6 @@ methodBlock():
     expect "}"
 ```
 
-The type is read by [`typeRef`](types.md), so the parser takes any type here, `impl *T | nil {}` among them. After `impl` a `<` starts type parameters. The type has a name in front of its own `<`, so the two cannot be mixed up.
+The type is read by [`typeRef`](types.md), so the parser takes any type here, `impl T | nil {}` among them. Only its first token is fixed: [`declaration`](files.md#which-declaration) wants a name or a `<` behind the `impl`, so `impl *T {}` is an error. After `impl` a `<` starts type parameters. The type has a name in front of its own `<`, so the two cannot be mixed up.
 
-A `for` ends no type and starts none, so it needs no question either.
-
-## The end of a member
-
-Methods in a block, fields of a struct and variants of an enum are all **members**, and end in the same way.
-
-```pseudo | After each member.
-memberEnd():
-    if eat ( ";" | "," ) or afterBrace():
-        return
-    if not at ( "}" | EOF ):
-        error()
-```
-
-A `,` does what a `;` does. After a `}` nothing is needed, as after a declaration, and before the `}` of the block nothing is needed either. The loops take any number of `;` before a member, but no `,`. So `{ a: int;; b: int }` is read, and `{ a: int,, b: int }` is an error.
+A `for` ends no type and starts none, so it needs no question either. [`memberEnd`](files.md#where-a-member-ends) reads what is behind a method.

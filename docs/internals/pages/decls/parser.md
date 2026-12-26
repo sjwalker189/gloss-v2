@@ -35,7 +35,7 @@ The parser has a procedure for each such rule. `paramList` reads a `(`, calls `p
 
 Where a rule has a choice, the procedure looks at the next token, and in some places at more than one. It never tries one way and comes back to try another. So the time does not depend on how the choices are nested.
 
-The pages of these two chapters have the procedures in full, as pseudocode. Together they are one program. The site's check runs it as it stands here, and compares its trees with those of the compiler. What a reader copies is what was tested.
+The pages of these two chapters have the procedures in full, as pseudocode. Together they are one program, and no part of it runs before the others are there: a function has parameters, a parameter has a type, and a type may be a struct with a function in it. So write all of both chapters first, and test then, [types](types.md) by themselves before [files](files.md). The site's check runs it as it stands here, and compares its trees with those of the compiler. What a reader copies is what was tested.
 
 ## What the parser keeps
 
@@ -91,17 +91,17 @@ Nearly every step asks whether certain tokens come next. The pseudocode has a no
 | `at(n) "("` | the same from `place(n)` on |
 | `i is "," "}"` | the same from the place `i` on |
 | `'impl'` | a token of the kind `Ident` with this text. The lexer does not know such words |
-| `IDENT` | any token of this kind. The kinds are in [their table](../ref/tokens.md) |
+| `IDENT`, `EOF` | any token of this kind. The kinds are in [their table](../ref/tokens.md), and are in capitals here only where a question is asked: `remap(Ident)` gives a kind |
 | `( "," \| ")" )` | one of these |
-| `Name`, `Word`, `TypeStart` | one token of [a set of the grammar](../ref/grammar-rules.md#sets-of-tokens). Every name with a capital letter is one, but for the kinds of nodes |
+| `Name`, `Word`, `TypeStart` | one token of [a set of the grammar](../ref/grammar-rules.md#sets-of-tokens). Every name in a question that has small letters after a capital one is a set |
 | `eat ","` | if the next token is a `,`, reads it with `bump()` and answers yes. If not, does nothing and answers no |
 | `expect ")"` | `eat ")"`, and `error()` if the answer is no |
 
 Between the tokens of a question there may be white space and comments. A question changes nothing. `not` belongs to the one question after it, `and` binds tighter than `or`, and what is right of either is not asked if the left side decides.
 
-Three sets occur all the time. [[rule:Name]] is `Ident` and `TypeIdent`. [[rule:Word]] has these and the keywords that may stand where only a name can: `type`, `match`, `for` and more. [[rule:TypeStart]] is what a type can begin with.
+Three sets occur all the time. [[rule:Name]] is `Ident` and `TypeIdent`. [[rule:Word]] has these and the keywords that may stand where only a name can: `type`, `match`, `for` and more. [[rule:TypeStart]] is what a type can begin with: a `Name`, one of `* ? ?? ~ ( [ <-`, or `fn`, `interface`, `struct`, `nil` and `unsafe`.
 
-A line that is indented by two steps more than the one above goes on with it. `break` leaves the innermost loop. A comment `-- old` or `-- base` marks [what can be left out](files.md#what-can-be-left-out).
+`<-` sets a variable, and `=` compares. A line that is indented by two steps more than the one above goes on with it. `break` leaves the innermost loop. A comment `-- old` or `-- base` marks [what can be left out](files.md#what-can-be-left-out).
 
 ## Reading a token
 
@@ -185,7 +185,13 @@ Two procedures are called here and belong to later chapters:
 - `expr()` reads one expression, from its first token to its last: the value of a constant, a default, an argument of an attribute. It reads as far as it can, so what follows is a token that no expression goes on with, such as a `,`, a `;` or a `)`.
 - `block()` reads a function's body, from its `{` to the matching `}`, as one node of the kind `Block`.
 
-You can test declarations before you have either. For a block, count the braces: `{` adds one, `}` takes one away, and the block ends where the count is 0 again. Strings and templates are tokens with kinds of their own, so no brace in them is counted. For an expression, take all tokens up to the first `,`, `;`, `)`, `]`, `}` or `EOF` that stands outside of any brackets which began in the expression, and among type arguments also up to the first `>`, `>>`, `>=` or `>>=`. That cuts about one in a hundred of the values in the Gloss tree wrongly, nearly all of them where type arguments have a comma, as in `Map<string, int>()`. Put one closed node in the tree for each, and do the same to the trees that you compare with.
+You can test declarations before you have either. For a block, count the braces: `{` adds one, `}` takes one away, and the block ends where the count is 0 again. Strings and templates are tokens with kinds of their own, so no brace in them is counted. For an expression, take all tokens up to the first one, outside of any brackets which began in the expression, that is
+
+- a `,`, `;`, `)`, `]`, `}` or `EOF`,
+- in a constant among type arguments, also a `>`, `>>`, `>=` or `>>=`,
+- right after a `}`, a token that starts a declaration: an `@`, a modifier, `fn`, `struct`, `enum`, `interface`, `type`, `const`, `var` or `impl`.
+
+One case is left, `Map<string, int>()`, where the `,` ends nothing. So at each `<` that follows a name ask [`typeArgsAhead`](angles.md#the-procedure), which you have to write anyway, and if it says yes, step over all tokens to the matching `>`. This finds the right end of every value in the declarations of the Gloss tree. Without the last step about one in a hundred is cut wrongly. Put one closed node in the tree for each expression and each block, and do the same to the trees that you compare with.
 
 ## What it costs
 

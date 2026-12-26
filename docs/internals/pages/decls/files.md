@@ -2,7 +2,7 @@ title: Files, imports and values
 tab: Parsing a file
 chapter: 1.5
 place: 2
-need: Required. What is marked `old` can be left out, and what is marked `base` is needed only to compile the runtime and the compiler as they are written.
+need: Required. What is marked `old` can be left out, and what is marked `base` is needed only to compile [some packages](#what-can-be-left-out) of the Gloss tree as they are written.
 search: How the Gloss parser reads a whole file. It covers the package clause, the semicolon after a declaration, modifiers and attributes, the choice of the kind of declaration, dotted imports, constants, variables and types, and groups in parentheses, each as a procedure in pseudocode.
 
 ```decls-tree SourceFile | A small file, and its tree. Each declaration is a child of the file, and so is the `;` behind it.
@@ -31,13 +31,13 @@ sourceFile():
 packageClause():
     start(PackageClause)
     bump()               -- package
-    if at "unsafe":          -- base
+    if at "unsafe":
         remap(Ident)
     expect IDENT
     finish()
 ```
 
-A `;` alone is nothing, so any number of them may stand between two declarations. The name of a package has to be an `Ident`, a name that starts with a small letter: `package Shapes;` is an error. The package clause needs its `;` even if the file ends there.
+A `;` alone is nothing, so any number of them may stand between two declarations. The name of a package has to be an `Ident`, a name that starts with a small letter: `package Shapes;` is an error. The one keyword that may stand there is `unsafe`, and becomes an `Ident`. The package clause needs its `;` even if the file ends there.
 
 After the last declaration the file may end in white space and comments, and `flushTrivia` puts these into the root before it is closed.
 
@@ -61,7 +61,7 @@ afterBrace():
 
 A `)` ends most things that need a `;`, such as `const a = f()`. Only the one that closes a group stands for itself. The procedure that reads a group notes the place behind its `)` in `groupEnd`. If the parser is still there, the declaration was a group.
 
-{{check grammar-parses}}
+{{check decls-files}}
 | File | The parser | Why |
 | --- | --- | --- |
 | `fn f() {} fn g() {}` | taken | after a `}` nothing is needed |
@@ -69,14 +69,29 @@ A `)` ends most things that need a `;`, such as `const a = f()`. Only the one th
 | `const ( a = 1 ) const b = 2;` | taken | the `)` of a group |
 | `const a = (1) const b = 2;` | refused | this `)` is of an expression |
 | `const a = 1 const b = 2;` | refused | a `;` is missing |
+| `val a = 1;` | refused | `val` belongs into functions, and no branch of [`declaration`](#which-declaration) takes it |
 | `;; const a = 1;; ;` | taken | each `;` alone is nothing |
 | `const a = 1, ;` | refused | a value has to follow the `,` |
 
+### Where a member ends
+
+The declarations of types and the [`impl` blocks](functions.md#methods) have **members** in braces: the fields of a struct, the variants of an enum, methods. These end by a rule of their own, which the next two pages use.
+
+```pseudo | After each member.
+memberEnd():
+    if eat ( ";" | "," ) or afterBrace():
+        return
+    if not at ( "}" | EOF ):
+        error()
+```
+
+A `,` does what a `;` does here. After a `}` nothing is needed, as after a declaration, and before the `}` of the block nothing is needed either. The loops that read members take any number of `;` before each, but no `,`. So `{ a: int;; b: int }` is read, and `{ a: int,, b: int }` is an error.
+
 ## Modifiers and attributes
 
-Before a declaration there may be **modifiers**, the words `pub`, `mut`, `extern`, `foreign` and `opaque`, and attributes such as `@noinline` or `@deprecated("use g")`, in any order and number. Which declaration it is shows only behind them.
+Before a declaration there may be **modifiers**, the words `pub`, `mut`, `extern`, `foreign` and `opaque` ([[Modifier => rule:Modifier]] in the pseudocode), and attributes such as `@noinline` or `@deprecated("use g")`, in any order and number. Which declaration it is shows only behind them.
 
-The node of the declaration has to hold them too, and its kind is needed when it is opened. So the parser looks past them first, without reading, and counts.
+The node of the declaration has to hold them too, and its kind is needed when it is opened. So the parser looks past them first, without reading, and counts. This is [[look-ahead rule 2 => look:2]] of the grammar as steps.
 
 ```pseudo | How many of the next tokens are modifiers and parts of attributes. attributeEnd gives the number of the first token behind the attribute whose @ has the number i.
 modifierCount():
@@ -169,7 +184,7 @@ declaration():
         error()
 ```
 
-`impl` is no keyword. It starts a declaration if a name or a `<` follows it, and it takes no modifiers: the test is made at the next token, and not behind the modifiers.
+`impl` is no keyword, and neither is `extend`, the word of older Gloss for it. It starts a declaration if a name or a `<` follows it, and it takes no modifiers: the test is made at the next token, and not behind the modifiers.
 
 An import after another declaration is an error. The build command reads the imports [from the beginning of the file](../lexer-parser.md#what-comes-between), and stops at the first declaration. It would not have seen this one.
 
@@ -348,10 +363,32 @@ A type that is no struct or enum may have [methods](functions.md#methods) in bra
 
 ## What can be left out
 
-A line of the pseudocode that ends in `-- old` is for a form of older Gloss, or of other languages. The checker refuses it everywhere. The parser reads it so that the message can say what to write, and so that a tool can rewrite the file. A line that ends in `-- base` is for a form that only packages below the standard library may use.
+A line of the pseudocode that ends in `-- old` is for a form of older Gloss, or of other languages. The checker refuses it in every program. (Two of them it lets through in the lowest packages, where no file has them: `mut` or `pub` as the name of a variable or a parameter, and a type alone, `Base,`, at the end of a line of a struct.) The parser reads it so that the message can say what to write, and so that a tool can rewrite the file. A line that ends in `-- base` is for a form that the checker allows only in the packages below the standard library and in a few others. These directories of the Gloss tree have such forms, and no others do:
 
-To leave such a line out, leave out what is indented under it as well. If it is an `if` with an `else if` after it, that one becomes the `if`. If it goes on over several lines, the comment is on the last of them, and all go. A procedure that is then called by none goes too.
+{{check decls-base}}
+| Directory | `chan` | `unsafe.Pointer` | Fields without a name |
+| --- | --- | --- | --- |
+| `runtime` | yes | yes | yes |
+| `compiler/lib/backend`, `compiler/lib/internal` | yes | no | yes |
+| `prelude` | yes | yes | no |
+| `sys` | yes | yes | no |
+| `std/lib/io`, `std/lib/process`, `std/lib/sync`, `std/lib/testing` | yes | no | no |
+| `std/lib/c` | no | yes | no |
 
-Without the lines marked `old` the parser gives the same trees for all files of the Gloss tree, except for the compiler's tests of the messages about such forms, whose names have `_err` in them. Without those marked `base` as well, it still gives the same for every file of the tools, the user interface library and the documentation. The site's check runs all of them both ways.
+To leave a marked line out, leave out what is indented under it as well. If it is an `if` with an `else if` after it, that one becomes the `if`. If it goes on over several lines, the comment is on the last of them, and all go. A procedure that is then called by none goes too.
 
-Without these lines a parser is stricter in nearly all cases, but not in all. In a struct, `foreign a: int` is an error to the compiler: it takes `foreign` for a field's name, without the colon, as older Gloss had it. Without the marked lines it is a field `a` with a modifier that means nothing there.
+Without the lines marked `old` the parser gives the same trees for all files of the Gloss tree, except for the compiler's tests of the messages about such forms, whose names have `_err` in them. Without those marked `base` as well, it still gives the same for every file of the tools, the user interface library and the documentation, and for [the sentences](members.md#how-to-test-your-own) that the grammar's program makes. The site's check runs all of them both ways.
+
+A parser without these lines refuses more than the compiler does. In a few places it takes more, or reads a member of a struct as something else:
+
+{{check decls-without}}
+| File | The compiler | Without `old` | Without both |
+| --- | --- | --- | --- |
+| `struct A { a int }` | taken | refused | refused |
+| `struct A { foreign a: int }` | refused | taken | taken |
+| `struct A { B,; }` | refused | taken | refused |
+| `struct A { pub fn(int) int }` | refused | taken | refused |
+| `struct A { pub List<int> }` | taken | another tree | refused |
+| `fn f(c: chan int) {}` | taken | taken | refused |
+
+In the second row the compiler takes `foreign` for a field's name without a colon, and then finds one. Without the marked lines it is a field `a`, with a modifier that means nothing there. In the next three rows there is no colon. Without `old`, every such member is a type without a name, as in the runtime.

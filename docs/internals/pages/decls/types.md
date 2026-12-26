@@ -2,7 +2,7 @@ title: Types
 tab: Parsing types
 chapter: 1.6
 place: 1
-need: Required. What is marked `base` is for the runtime layer, and what is marked `old` can be left out.
+need: Required. What is marked `old` can be left out, and what is marked `base` is needed only to compile [some packages](files.md#what-can-be-left-out) of the Gloss tree.
 search: How the Gloss parser reads a type: names with type arguments, pointers, optional types, functions, tuples, unions, and structs and interfaces without a name. It covers what binds tighter, how a token such as >> closes two lists, and which type argument is a constant expression.
 
 ```decls-tree TypeDecl | A type with three kinds of types in it, and the tree. The `|` holds the two outermost parts together.
@@ -136,8 +136,8 @@ typeEntries(dots):
     named <- paramsNamed(place(0))
     expect "("
     while not at ( ")" | EOF ):
-        if named or dots
-                and at ( "..." | "mut" ):
+        if named or (dots and
+                at ( "..." | "mut" )):
             param(named)
         else:
             typeRef()
@@ -148,7 +148,7 @@ typeEntries(dots):
 
 The entries are types, or parameters as in the head of a function. [`paramsNamed`](functions.md#names-or-only-types) decides it for the whole list. `...T` without a name is a `Param` too, since only a parameter can have the `...`. The parentheses belong to the `FnType` or the `TupleType`. There is no `ParamList` in a type.
 
-The parser takes names in a tuple, `(a: int, b: T)`, and leaves it to the checker to say that a tuple has none.
+The parser takes names in a tuple, `(a: int, b: T)`, though a tuple has none. The checker takes them too, and does nothing with them.
 
 A function type without a result ends at its `)`. In a list such as `fn(fn(), int)` the `,` after the inner `)` is no start of a type, so nothing goes wrong.
 
@@ -207,11 +207,11 @@ A `>` needs no cut. After the cut of a `>>`, the first half is read as a `RAngle
 type T = Map<int, List<int>>;
 ```
 
-Over the whole Gloss tree {{m decls.splits}} tokens are cut in this way, those in expressions among them.
+Over the whole Gloss tree the parser makes {{m decls.splits}} cuts, those in expressions among them.
 
 ### Constants among the arguments
 
-`Array<u8, 4>` has a type and a number as its arguments, and `Array<u8, N * 2>` has a constant expression. The parser has to know before it reads an argument which procedure to call. It looks at how the argument begins.
+`Array<u8, 4>` has a type and a number as its arguments, and `Array<u8, N * 2>` has a constant expression. The parser has to know before it reads an argument which procedure to call. It looks at how the argument begins. ([[Look-ahead rule 6 => look:6]] says the same in words.)
 
 ```pseudo | Whether the type argument at the place i is a constant.
 isConstant(i):
@@ -247,7 +247,21 @@ isConstant(i):
 
 **A name alone is read as a type.** In `Array<u8, N>` nothing shows whether `N` is a type or a constant, for the parser does not know what names mean. It makes a `NameType`, and the checker, which looks `N` up, takes it as the constant that it is.
 
-**The `>` must end the argument.** To an expression, `4 > x` is a comparison. While the variable `inArgs` says yes, the procedure for expressions therefore goes on only with the operators of [[rule:ArgOperator]]: `+ - * / % << & &^ ^`. No comparison is among them, nor `|`, `&&`, `||` or `>>`. In parentheses inside the argument `inArgs` is no again, until they close: `Array<int, (a >> 1)>` is right, and `Array<int, a >> 1>` is not. `was` keeps the value from before, because a type with arguments may stand in the argument of another.
+**The `>` must end the argument.** To an expression, `4 > x` is a comparison. While the variable `inArgs` says yes, the procedure for expressions therefore goes on only with the operators of [[rule:ArgOperator]]: `+ - * / % << & &^ ^`. No comparison is among them, nor `|`, `&&`, `||` or `>>`. `was` keeps the value from before, because a type with arguments may stand in the argument of another.
+
+One other thing sets `inArgs`: an operand in parentheses, as in `2 * (a >> 1)`, is read with `inArgs` at no, and the value from before comes back at its `)`. All other brackets leave it as it is, those of a call, a list, an index and an object among them. So a `>>` in the argument of a call needs parentheses of its own. That is a habit of the compiler and not a necessity, but a parser that is less strict takes files that the compiler refuses.
+
+{{check decls-files}}
+| File | The parser | Why |
+| --- | --- | --- |
+| `type T = A<2 * (a >> 1)>;` | taken | in the parentheses of an operand |
+| `type T = A<a >> 1>;` | refused | `a` is a type here, and the first `>` of the `>>` ends the list |
+| `type T = A<2 * a >> 1>;` | refused | a constant, which ends before the `>>` |
+| `type T = A<(8 >> 1)>;` | taken | it begins with a literal, so it is a constant |
+| `type T = A<(a >> 1)>;` | refused | `isConstant` says no, for `>>` is no operator that it knows, and a tuple is read |
+| `type T = A<f(a >> 1)>;` | refused | the parentheses of a call |
+| `type T = A<f((a >> 1))>;` | taken | those of an operand, in a call |
+| `type T = A<f([a \| 1])>;` | refused | square brackets |
 
 {{check decls-answers isConstant}}
 | Argument | A constant? | Why |
@@ -267,7 +281,7 @@ isConstant(i):
 
 ## The forms of the base layer
 
-The runtime, and packages near it, have channels, as Go does. Programs do not. If you want to compile the runtime as it is written, you need this procedure, and also `unsafe` as the first word of a name, `unsafe.Pointer`.
+The runtime and [some packages around it](files.md#what-can-be-left-out) have channels, as Go does. Programs do not. If you want to compile these packages as they are written, you need this procedure, and also `unsafe` as the first word of a name, `unsafe.Pointer`.
 
 ```pseudo | It reads chan T, <-chan T and chan<- T, and also chan[T], send chan[T] and recv chan[T].
 atChan():
@@ -294,7 +308,7 @@ chanType():
 
 `chan`, `send` and `recv` are names to the lexer. `chan` is the type only if another type follows, so a parameter may still be called `chan`. The brackets of `chan[T]` have to touch the word. With a space between, `chan []T` is a channel of an old slice type. `place(0) - 1` is the place right before the next token, where trivia would be.
 
-`[]T`, `[4]T` and `[...]T` are Go's slices and arrays. No file of today uses them, and the checker says to write `List<T>` or `Array<T, 4>`.
+`[]T`, `[4]T` and `[...]T` are Go's slices and arrays. No file of today uses them, and the checker says to write `List<T>`, `Array<T, 4>` or `Array<T, _>`.
 
 ```pseudo | An older type that starts with a bracket.
 sliceType():
