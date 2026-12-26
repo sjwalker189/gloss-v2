@@ -14,7 +14,7 @@ show
 
 Gloss's map is a **Swiss table**. The entries stand in **groups** of eight. Beside the eight there is a word with one byte for each, and one comparison of that word tells which of the eight can be the key at all.
 
-This page has the memory and everything that is done to a single entry. [The next one](loops.md) has loops over a map that changes, the versions of the functions for common keys, and what is done about programs that use a map wrongly.
+This page has the memory and everything that is done to a single entry. [The next one](loops.md) has loops over a map that changes, the versions of the functions for common keys, and what is done about programs that use a map wrongly. Not all of it is needed for a first version: [what can wait](#what-can-be-left-out-at-first) is listed near the end.
 
 ## What it is given
 
@@ -35,7 +35,7 @@ From elsewhere come `rand()`, a [[random number => 7.6]] of 64 bits, and `typedm
 
 ### The hash of the figures
 
-A map takes a new random seed each time it is made, so no two runs of a program give the same memory. The figures here are still the memory of a map that the runtime made: the site's generator gives it a fixed seed, and a type whose `Hasher` is this function. It is the runtime's own hash of 8 bytes for a machine without instructions for AES, with fixed numbers for two that the runtime draws when it starts. With it you can work out every figure on this page.
+A map takes a new random seed each time it is made, so no two runs of a program give the same memory. The figures here are still the memory of a map that the runtime made: the site's generator gives it a fixed seed, and a type whose `Hasher` is this function. It is the runtime's own hash of 8 bytes for a machine without instructions for AES, with fixed numbers for two that the runtime draws when it starts. With it and the seed you can work out the figures on this page, except the table of [what a search costs](#what-a-search-costs), whose keys are random. The seed of the figures with points is 118. That of the two tables of a map that grows, whose keys are the numbers 0, 1, 2 and so on, is 1.
 
 ```pseudo | The hash of a key of 8 bytes, here with the constants of the figures. mul gives all 128 bits of a product.
 mix(a, b):
@@ -51,7 +51,7 @@ hash(key, seed):
     return mix(K2 xor 8, x)
 ```
 
-A `Point` is two numbers of 32 bits, so as a number of 8 bytes it is `x + y * 2^32`.
+A `Point` is two numbers of 32 bits, so as a number of 8 bytes it is `x + y * 2^32`. The point 0,0 has the hash `ee36c9fce1111ce5`, and [further down](#the-first-table) are those of twelve more. For a key of 16 bytes, two numbers `a` and `b`, the last two steps are `x <- mix(a xor K1, b xor seed xor K0)` and `mix(K2 xor 16, x)`. The hashes of other keys are in [[the chapter on them => 8.4]].
 
 ## A group
 
@@ -85,7 +85,7 @@ A new group has the control word `8080808080808080`. It is not zero, so whoever 
 Two rules hold for every group, and the rest of the page depends on them:
 
 1. **A group never has an empty slot and a deleted one at the same time.**
-2. **The element of a slot that is not full is zero.** The key of such a slot may hold anything, unless its type has pointers: then it is zero too, so that it keeps nothing alive.
+2. **The element of a slot that is not full is zero.** The key in such a slot may be anything, unless it has or is a pointer: then it is zero too, so that it keeps nothing alive.
 
 ## Four questions to a control word
 
@@ -119,8 +119,6 @@ On arm64 this is what the machine does. `EON` makes `v`, and the last `AND` is t
 On amd64 the compiler replaces the four functions and those that take an answer apart by [vector instructions](../ref/intrinsics.md). An answer there has one bit for each slot, so the division by 8 falls away.
 
 {{dump asm runtime.mapaccess2_fast64 of internal/runtime/maps on linux/amd64 :: MOVQ R8, X0 :: PMOVMSKB | PCMPEQB, PMOVMSKB | The same question on amd64. Two instructions copy the seven bits into every byte, `PCMPEQB` compares all bytes at once, and `PMOVMSKB` collects the highest bit of each.}}
-
-The Go source from which the map comes has another `matchH2` for other machines, which may also name a slot whose byte is not `h`. That is allowed, since the key is compared anyway, and it changes no result.
 
 ## The parts of a hash
 
@@ -181,9 +179,11 @@ Groups belong to a **table**, and tables to a map.
 | `used` | `u16` | the entries in this table |
 | `capacity` | `u16` | its slots: a power of two from 16 to 1,024 |
 | `growthLeft` | `u16` | how many empty slots may still be filled before the table has to grow |
-| `localDepth` | `u8` | how many bits of the hash are the same in all its keys |
+| `localDepth` | `u8` | by how many of the highest bits of the hash its keys were chosen: they are the same in all of them |
 | `index` | `int` | the first entry of the directory that points to it, or -1 for a table that was replaced |
 | `groups` | `groupsReference` | `data`, the address of the first group, and `lengthMask`, the number of groups less one |
+
+The slots of a table have numbers too: slot `s` of the table is slot `s mod 8` of the group `s / 8`.
 
 For a table these equations hold between any two operations. **Tombstones** is the number of its deleted slots.
 
@@ -247,22 +247,26 @@ Most maps are small. Until a map has had more than eight entries at once it has 
 
 `m[k] = v` is two steps. The runtime finds the slot for `k`, a new one if need be, and returns the address of its element. Compiled code writes `v` there. The key is written by the runtime.
 
-```pseudo | The slot for a key: a small map.
+```pseudo | The slot for a key. The hash is worked out once. If the map has tables, the next listing goes on from here.
 slotFor(m, key):
     hash <- Hasher(key, m.seed)
     if m.dirPtr = nil:
         make a group, all slots empty
-    if m.dirLen = 0:
-        if the key is in the group:
-            return its slot
-        if a slot is empty:
-            fill the lowest empty slot
-        else:
-            make a table, see below, and
-            insert the key into it
-        m.used <- m.used + 1
-        return the slot
+    if m.dirLen > 0:
+        go on with the next listing
+    if the key is in the group:
+        return its slot
+    if a slot is empty:
+        slot <- the lowest empty one
+        fill slot
+    else:
+        t <- firstTable(m)
+        slot <- place(t, hash, key)
+    m.used <- m.used + 1
+    return slot
 ```
+
+`firstTable` and `place` are [below](#the-first-table).
 
 To **fill** a slot is to write the key, and H2 into the control byte. The element is zero already, by the second rule for groups. This matters: `m[k] += 1` for a new `k` adds to what is in the slot.
 
@@ -270,7 +274,7 @@ In a map with tables the way is that of a search, with one thing to remember: th
 
 ```pseudo | The slot for a key: a map with tables.
 again:
-    t, g, step <- as in find
+    t, g, step <- as in find, by hash
     grave <- none
     loop:
         if the key is in group g:
@@ -284,7 +288,8 @@ again:
         g <- (g + step) and t.lengthMask
 
     if grave is not none:
-        fill grave
+        slot <- grave
+        fill slot
     else:
         slot <- the lowest empty one of g
         if t.growthLeft = 0:
@@ -296,40 +301,58 @@ again:
         t.growthLeft <- t.growthLeft - 1
     t.used <- t.used + 1
     m.used <- m.used + 1
-    return the slot
+    return slot
 ```
 
 A tombstone that is filled does not change `growthLeft`: a deleted slot became a used one, and the number of empty slots is the same. So a table that is out of room can still take a key whose way leads past a tombstone.
 
 After `rehash` everything about `t` is out of date, and the key may belong to another table. That is why the search starts anew, from the directory.
 
-If the key is there and `NeedKeyUpdate`, the flag 1, is set, the new key is written over the old one. The two are equal but may not be the same: `0.0` and `-0.0`, or two strings with the same bytes, of which the older may be a part of a large text that should be freed. The flag is set if the key is or contains a float, a string or an interface.
+If the key is there and `NeedKeyUpdate`, the flag 1, is set, the new key is written over the old one before the slot is returned. The two are equal but may not be the same: `0.0` and `-0.0`, or two strings with the same bytes, of which the older may be a part of a large text that should be freed. The flag is set if the key is or contains a float, a string or an interface. A key with memory of its own is written into the memory that it has.
 
-If the key or the element has memory of its own, filling a slot makes that memory, writes its address into the slot, and copies the key there.
+If the key or the element has memory of its own, filling a slot makes that memory, writes its address into the slot, and copies the key there. What `slotFor` gives to compiled code is then the address of the element's own memory, and `find` too follows the address in the slot.
 
 ## The first table
 
-The ninth key does not fit. The map makes a table of 16 slots, two groups, and puts the old entries into it, from slot 0 to slot 7. The new key comes last. The directory gets one entry, `globalDepth` is 0, and `globalShift` 64.
+The ninth key does not fit. The map makes a table of 16 slots, two groups, and puts the old entries into it. Every hash is worked out again, since a slot keeps only seven bits of it.
 
-Every hash is worked out again, since a slot keeps only seven bits of it. To **insert** an entry into a new table is simpler than putting one in: the key is known not to be there, and there are no tombstones.
+```pseudo | The small map becomes one with a table.
+firstTable(m):
+    t <- a table of 16 slots, with
+         index 0 and localDepth 0
+    for i from 0 to 7, in the one group:
+        hash <- Hasher(key i, m.seed)
+        insert(t, hash, key i, element i)
+    m.dirPtr <- a directory: only t
+    m.dirLen <- 1
+    m.globalDepth <- 0
+    m.globalShift <- 64
+    return t
+```
 
-```pseudo | Putting an entry into a table that is being built.
-insert(t, key, element):
-    hash <- Hasher(key, m.seed)
+A new table has the control word `8080808080808080` in each group, `used` 0, and `growthLeft` at 7/8 of its slots. To put an entry into it is simpler than the general way: the key is known not to be there, there are no tombstones, and there is room.
+
+```pseudo | Putting an entry into a table that is being built. place is for a new key, and insert for an entry that moves.
+place(t, hash, key):
     g <- (hash >> 7) and t.lengthMask
     step <- 0
     while group g has no empty slot:
         step <- step + 1
         g <- (g + step) and t.lengthMask
-    fill the lowest empty slot of g,
-        and copy the element
+    slot <- the lowest empty one of g
+    fill slot
     t.used <- t.used + 1
     t.growthLeft <- t.growthLeft - 1
+    return slot
+
+insert(t, hash, key, element):
+    slot <- place(t, hash, key)
+    copy the element into slot
 ```
 
-A key or an element that has memory of its own keeps it. Only the address is copied.
+An entry that moves keeps the memory of its own that its key or element may have. `insert` then copies only the address, and makes no new memory.
 
-These are the hashes of the points of the program in a map with two groups. The seed of this example was chosen so that something goes wrong.
+These are the hashes of the points of the program in a map with two groups. The seed, 118, was chosen so that one group overflows.
 
 ```maps seed=118 | The ten points of the program, and three that are not in the map. The group is the lowest bit of H1.
 put 0..9
@@ -369,7 +392,8 @@ grow(m, t):
          with t's index and localDepth
     for each group of t, in order:
         for each full slot, in order:
-            insert(n, key, element)
+            hash <- Hasher(key, m.seed)
+            insert(n, hash, key, element)
     let every directory entry that points
         to t point to n
     t.index <- -1
@@ -389,11 +413,11 @@ A larger map would take longer and longer to copy, and the one write that starts
 
 The highest bits of a hash choose the table. While there is one table they choose nothing: `globalDepth` is 0. When it is split, the highest bit is taken into use. The keys whose hash begins with a 0 go to the left table, and the others to the right one.
 
-Later one of the two is full again, and is split by the second bit. The other is not, and stays whole. The directory now has four entries, one for each value of the two bits, and two of them point to the table that is still whole. A table is only as deep as it has been split: that is its `localDepth`. The technique is known as **extendible hashing**.
+Later one of the two is full again, and is split by the second bit. The other is not, and stays whole. The directory now has four entries, one for each value of the two bits, and two of them point to the table that is still whole. The map of [the numbers 0, 1, 2 and so on](#growing) is in this state when it has 1,800 entries:
 
 {{table maps-directory}}
 
-This is the directory of the map above when it has 2,600 entries. Table A has never been split a second time, and serves the entries 0 and 1. The hashes of B and C agree in the first bit only.
+Table A has been split off once and serves the entries 0 and 1: its keys agree in the first bit of their hashes. B and C come from a second split, and the keys of each agree in two bits. A table is only as deep as it has been split, and that is its `localDepth`. At entry 1,820 table A is full too. Its split finds room in the directory, which stays as long as it is. The technique is known as **extendible hashing**.
 
 ```pseudo | Splitting. A table of depth d has the bit 64 - d of the hash as its last one: the highest for d = 1.
 split(m, t):
@@ -404,9 +428,10 @@ split(m, t):
         for each full slot, in order:
             hash <- Hasher(key, m.seed)
             if bit 64 - d of hash is 0:
-                insert into left
+                to <- left
             else:
-                insert into right
+                to <- right
+            insert(to, hash, key, element)
 
     if t.localDepth = m.globalDepth:
         make a directory twice as long:
@@ -424,6 +449,8 @@ split(m, t):
     t.index <- -1
 ```
 
+The hash that chooses the half has to be the one that `insert` gets. For a [NaN](loops.md#keys-that-are-not-equal-to-themselves), a float that is no number, `Hasher` gives another one each time. Such a key may later be in a table to which its next hash does not lead. That does no harm, since nothing looks for it.
+
 `t.index` is the one after the doubling. A table that has several entries in the directory is in it several times, and its index must be doubled once only.
 
 Both halves are given 1,024 slots, though each gets about 448 entries. Nothing makes the split even. If all keys go to one side that table is full at once, and the next turn of `slotFor` splits it again. With hashes that agree in their first bits a directory could become very long without being of use, and this is one reason for [the seed](#why-the-seed-changes).
@@ -440,15 +467,15 @@ show
 
 It is not enough to mark the slot as empty. The point 8,64 begins in group 1 and stands in group 0. If group 1 had an empty slot, a search for 8,64 would end there and say that the point is not in the map.
 
-So the byte becomes `fe`: a [[tombstone]], a slot without an entry that a search has to pass over. It is needed only if the group is full. If a group has an empty slot, it has never been full: a key that comes to such a group stays there, and a full group gets tombstones and no empty slots. So no key has ever gone past it, and the slot can be made empty. This is also why the first rule for groups holds.
+So the byte becomes `fe`: a [[tombstone]], a slot without an entry that a search has to pass over. It is needed only if the group is full. If a group has an empty slot, it has never been full: a key that comes to such a group stays there, and a full group gets tombstones and no empty slots. So no key has ever gone past it, and the slot can be made empty. This is also why the first rule for groups holds. (A group whose tombstones were [taken back](#tombstones-that-are-taken-back) has been full and has empty slots. But that is done only if no key of the table has gone past it.)
 
 ```pseudo | Taking an entry out.
 delete(m, key):
     slot <- find(m, key)
     if there is none: return
-    clear the element
-    if the key's type has pointers:
-        clear the key
+    clear the element in the slot
+    if the slot's key has pointers:
+        clear the key in the slot
     m.used <- m.used - 1
     if m is small:
         the byte of slot <- 80
@@ -464,7 +491,7 @@ delete(m, key):
         m.seed <- rand()
 ```
 
-If the key or the element has memory of its own, only its address in the slot is cleared. Someone may still read what was there: a loop that has just returned it.
+If the key or the element has memory of its own, the slot has a pointer in any case. That address is cleared, even if the key itself has no pointers, and the memory behind it is left as it is. Someone may still read what is there: a loop that has just returned it.
 
 A map never becomes smaller. A map that once had a million entries keeps their tables. A program that wants the memory back makes a new map.
 
@@ -502,19 +529,19 @@ prune(m, t):
     t.growthLeft <- t.growthLeft + k
 ```
 
-`tombstones` is `t.capacity * 7 / 8 - t.used - t.growthLeft`. A group is needed as a whole, since one empty slot in it ends a search. So either all its tombstones go or none, and the first rule for groups stays true.
+A key that is not equal to itself, a NaN, is passed over because no search ever finds it. `tombstones` is `t.capacity * 7 / 8 - t.used - t.growthLeft`. A group is needed as a whole, since one empty slot in it ends a search. So either all its tombstones go or none, and the first rule for groups stays true.
 
 Both tests ask for a tenth of the slots. The work is in proportion to the size of the table, and a tenth of its size in new room pays for it. If the function made room for a single entry, the next write would come back for another.
 
 Afterwards the entry goes into the empty slot that was found before: no group on its way had a tombstone, or that one would have been taken, so nothing on its way has changed.
 
-The runtime does this only in [the versions for common keys](loops.md#versions-for-common-keys). For the others the table just grows.
+**The runtime does this only for some types of maps**: those with a key of 4 or 8 bytes that is compared byte by byte, such as an `int`, a `Point` or a pointer, or with a string as key, and with an element of at most 128 bytes. They are the maps that have [functions of their own](loops.md#versions-for-common-keys). For all others, such as one with two `int`s as key, the table just grows. If you compare your memory with the runtime's, prune for the first kind and not for the second.
 
 ## Clearing, and making room before
 
 `clear(m)` keeps all memory and empties it:
 
-```pseudo | clear, for a map that is not nil.
+```pseudo | clear. For a map that is nil it does nothing.
 clear(m):
     if m.used = 0 and
             not m.tombstonePossible:
@@ -534,11 +561,13 @@ clear(m):
             its control word <- 80 x 8
         t.used <- 0
         t.growthLeft <- t.capacity * 7 / 8
-        m.tombstonePossible <- false
+    m.tombstonePossible <- false
     m.used <- 0
     m.clearSeq <- m.clearSeq + 1
     m.seed <- rand()
 ```
+
+The flag is reset even if every table is passed over. That happens: a table with tombstones grows, the new one has none, and then each of its entries is deleted from a group with an empty slot. No tombstone is left, and the flag still says that there may be one.
 
 `look` is for speed: if few groups have an entry, or groups are large, it pays to ask first. Where a group without entries is passed over, keys without pointers that were deleted earlier stay in its slots. Nothing reads them.
 
@@ -559,11 +588,14 @@ make(hint):
             index i, m's globalDepth as
             its localDepth, and target / n
             slots, up to a power of two
+    return m
 ```
+
+`target / n` is at least 10, so no table has fewer than 16 slots.
 
 {{table maps-hints}}
 
-A negative hint counts as 0. A hint that is too large for memory gives a map without room, and no error: `target` smaller than `hint`, which is an overflow, or `n * 1024 * GroupSize` larger than an address can be. The hint is a wish, and the map would be right without it. For a map of several tables the room is only likely to be enough, since the entries are not spread evenly.
+A negative hint counts as 0. A hint that is too large for memory gives a map without room, and no error: `target` smaller than `hint`, which is an overflow, or `n * 1024 * GroupSize` larger than 2^48. The hint is a wish, and the map would be right without it. For a map of several tables the room is only likely to be enough, since the entries are not spread evenly.
 
 To **copy** a map, copy its record, seed and all, then each table once, with its groups byte for byte, and build a directory with the same repetitions. Keys and elements with memory of their own are copied into new memory. This is much faster than putting every entry in again, because no key is hashed.
 
@@ -585,8 +617,6 @@ A slot costs memory whether it is used or not. After a split a table is 7/16 ful
 
 **A linked list for each place**, the older way, needs a pointer and a piece of memory for every entry, and a load from a new place in memory for each step.
 
-**No order.** Entries stand where their hashes put them, and move when a table grows. A program that wants its entries in some order has to sort them.
-
 ## What can be left out at first
 
 A first version can do without pruning, `make`'s hint, the test `look`, and memory of their own for large keys and elements, if the compiler then sets no such flags. It can also do without tables above one: let the table double without a limit. But `capacity` is then too narrow with 16 bits, and one write may take very long. The small map is worth having from the start, since the compiler counts on it, and it is a good first step: search, put and delete in one group are forty lines.
@@ -595,8 +625,8 @@ A first version can do without pruning, `make`'s hint, the test `look`, and memo
 
 1. **Against a simple model.** Do millions of random operations on your map and on a list of pairs that is searched from the front. Few keys, so that they meet again: 12, 60, 1,000. After each operation compare the result and `used`.
 2. **The equations** of [the records](#the-records) and the two rules for groups, after every operation in a small map and now and then in a large one. Look up every key that stands in a slot.
-3. **What is rare.** Count how often each of these happens, and make sure that none is never: a tombstone filled again, a split without and with a longer directory, a table with four entries in the directory, a split that sends nothing to one side, a prune that succeeds and one that gives up. For the last two use a queue: put in key `i` and delete key `i - 780`. For uneven splits take only keys whose hash begins with four zeros.
-4. **Against the real one, byte by byte.** With the hash and the seed of the figures your map must have the control words that they show. For more than that, let a program print the memory of its own maps. This is enough to look into one:
+3. **What is rare.** Count how often each of these happens, and make sure that none is never: a tombstone filled again, a split without and with a longer directory, a table with four entries in the directory, a split that sends nothing to one side, a prune that succeeds and one that gives up at each of its two tests, a `clear` that passes over every table while `tombstonePossible` is set. For pruning use a queue: put in key `i` and delete key `i - 780`. For uneven splits take only keys whose hash begins with four zeros.
+4. **Against the real one, byte by byte.** With [the hash and the seeds of the figures](#the-hash-of-the-figures) your map must have the control words that they show, and grow at the entries of the table. For more than that, let a program print the memory of its own maps. This is enough to look into one:
 
 ```file maps/look.gl | A program that prints the memory of a map: first its record, then each table and the control words of its groups.
 import std.fmt;

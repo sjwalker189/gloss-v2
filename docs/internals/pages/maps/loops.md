@@ -5,7 +5,7 @@ place: 2
 need: Required, but for the versions for common keys, without which programs are slower, and the test for misuse.
 search: How a loop goes over a Gloss map that is changed by the loop's own body: the two random offsets, the record of the loop, what happens when a table is replaced or split under it, and keys that are not equal to themselves. Then the versions of the map functions for common keys, what the compiler does by itself, and how two tasks in one map are noticed.
 
-```maps-loop seed=118 entries=5 tables=0 | A loop over the ten points of the program. In the middle of it five points are put in, and one that the loop has not come to is deleted. The last column has the number of the slot in the table in which the loop began.
+```maps-loop seed=118 entries=5 tables=0 | A loop over the ten points of the program. In the middle of it five points are put in, and one that the loop has not come to is deleted. `entryIdx` is the loop's counter before the step. The last column has the number of the slot in the table in which the loop began, also after that table has been replaced.
 put 0..9
 loop
 next 4
@@ -16,7 +16,7 @@ next 9
 
 `for p, s in at` visits every entry of a map. The body of the loop may do what it likes with the map meanwhile: delete the entry it is at, or others, change them, and put in new ones, so many that the table is replaced by a larger one, in which every entry stands somewhere else. The loop has to go on, and must give no entry twice.
 
-[The page before](groups.md) has the memory of a map and the operations on it. This one uses its names.
+[The page before](groups.md) has the memory of a map and the operations on it. This one uses its names. Of the loop, the random beginning and the jumps over empty slots can wait, and so can the versions for common keys and the test for misuse: [what each costs you](#what-can-be-left-out-at-first).
 
 ## What a loop promises
 
@@ -68,11 +68,10 @@ The compiler makes room for this record in the frame of the function, sets it to
 
 `dirIdx` and `entryIdx` count from 0. The places they stand for are found by adding the offsets and taking the rest by the length, which is a power of two. So the loop goes over all tables in a circle, and over the slots of each in a circle, each time from the same offset.
 
-```pseudo | The start.
+```pseudo | The start, mapIterStart. All fields of the record are zero before it.
 start(it, m):
     if m is nil or m.used = 0:
-        it.key <- nil
-        return
+        return     -- key and m stay nil
     it.m <- m
     it.entryOffset <- rand()    -- first
     it.dirOffset <- rand()      -- second
@@ -82,11 +81,21 @@ start(it, m):
         it.dirIdx <- -1
         it.group <- m's group
     next(it)
+
+next(it):          -- mapIterNext
+    if it.m is nil:
+        return
+    if it.dirIdx = -1:
+        nextSmall(it)
+    else:
+        nextLarge(it)
 ```
+
+`dirIdx` keeps its -1 for the whole loop, whatever becomes of the map. In the listings below `m` is `it.m`. A loop that has ended may be asked again, and ends again: its counters are at the end and stay there, also if the directory doubles.
 
 ## One entry
 
-A step of the loop finds a full slot. If the slot is in memory that still belongs to the map, the key and the element are there. If not, the slot says only which key it was, and the map is asked what has become of it.
+A step of the loop finds a full slot. If the slot is in memory that still belongs to the map, the key and the element are there. If not, the slot says only which key it was, and the map is asked what has become of it. `find` is the search of [the page before](groups.md#searching), which goes to the table that the key belongs to now.
 
 ```pseudo | What the loop gives for a full slot. moved says that the slot is in a table or a group that the map has replaced.
 current(it, slot, moved):
@@ -106,7 +115,7 @@ Both the key and the element are taken from the new place. The key may have been
 ## A map that was small
 
 ```pseudo | The next entry, if the map was small when the loop began.
-next(it):
+nextSmall(it):
     while it.entryIdx < 8:
         i <- (it.entryIdx
               + it.entryOffset) mod 8
@@ -126,7 +135,7 @@ If the map gets a ninth entry during the loop, it makes a table and copies the e
 ## A map with tables
 
 ```pseudo | The next entry, if the map had tables when the loop began.
-next(it):
+nextLarge(it):
     more <- m.globalDepth - it.globalDepth
     it.dirIdx <- it.dirIdx << more
     it.dirOffset <- it.dirOffset << more
@@ -155,7 +164,9 @@ next(it):
 
 `dirOffset` is corrected once at most. The random place may be in the middle of several entries of the directory that point to one table. The loop then moves its beginning back to the first of them. From there on it goes from the first entry of one table to the first entry of the next, and after `dirLen` entries it is where it began.
 
-```pseudo | The next entry of a table, or nothing if it is at its end. Slot s is the slot s mod 8 of the group s / 8.
+`nextIn` goes over the slots of one table by their numbers: slot `s` is slot `s mod 8` of the group `s / 8`.
+
+```pseudo | The next entry of a table, or nothing if it is at its end.
 nextIn(it, t):
     c <- t.capacity
     if it.entryIdx >= c: return nothing
@@ -197,7 +208,7 @@ A loop that steps from slot to slot, without jumps, keeps the five promises as w
 
 ## The loop at the top of the page
 
-`entryOffset` is 5 there. The table has 16 slots, so the loop begins at slot 5 of group 0. That one and the next two are empty. `nextIn` looks at one of them alone and at the others by their control word, and finds slot 8, the first of group 1. It leaves with `entryIdx` at 4, which stands for slot 9, the next full one.
+The seed is 118, as on the page before, `entryOffset` is 5, and `dirOffset` 0. The table has 16 slots, so the loop begins at slot 5 of group 0. That one and the next two are empty. `nextIn` looks at one of them alone and at the others by their control word, and finds slot 8, the first of group 1. It leaves with `entryIdx` at 4, which the next row shows. 4 stands for slot 9, the next full one.
 
 After four turns the body puts in five points. The first four find room: the points 10,100 to 13,169 all go to group 0, where slots 2 to 5 are free. The slot of 13,169 is the one that the loop looked at first, so it will not come there again. Entry 15, which is 14,196, finds `growthLeft` at 0. The table is replaced by one of 32 slots, and gets an `index` of -1.
 
@@ -274,7 +285,7 @@ gloss run maps/nan.gl
 
 **Reading** `m[k]` calls `mapaccess1`, which returns the address of an element and never `nil`. If the key is not there it is the address of 1,024 bytes of zero that all types share, and so the value is zero. For a larger element the call is `mapaccess1_fat`, with the address of a larger piece of zeros. `val v, ok = m[k]` calls `mapaccess2`, which returns `ok` too. Nobody may write to what these return.
 
-**Writing** calls `mapassign`, and then writes the element to the address that it returns. `m[k] += 1` reads and writes there. The runtime is done with the map before the element is written.
+**Writing** calls `mapassign`, and then writes the element to the address that it returns. `m[k] += 1` reads and writes there, with one call. `/=` and `%=` read with a call of their own first, since a division by zero panics and must not leave a new entry behind. The runtime is done with the map before the element is written.
 
 **A `nil` map** reads as empty. A write through a variable makes the map first: the compiler puts the test in front of the call. Where it cannot, because the map is a parameter, `mapassign` panics.
 
@@ -283,6 +294,8 @@ gloss run maps/nan.gl
 **A map on the stack.** If a map does not outlive its function, its record is in the function's frame, and so is its first group if the hint is at most 8. The program's map is such a one. Its record gets a seed and the address of the group, with no call but that of `rand`:
 
 {{dump asm main in running/maps.gl :: $main..autotmp_22-144(SP), R0 :: CALL runtime.rand +1 | $-9187201950435737472, runtime.rand | The map of the program is made: 48 bytes of zero for the record, 264 for the group, `80` in every control byte, the group's address at the offset 16 of the record, and the seed at the offset 8.}}
+
+If the hint is known only when the program runs, the compiled code compares it with 8, takes a group from the frame if it is not larger, and calls `makemap(type, hint, record)`. The runtime then does what [`make`](groups.md#clearing-and-making-room-before) says to the record that it is given, and leaves the `dirPtr` that it finds there if the hint is at most 8. If the last argument is `nil` it makes the record too.
 
 The runtime does not know where the memory is. When the map grows, the table is made in the heap, and the group in the frame is left alone. A small map on the stack costs no allocation at all, which is the most important thing that is done for small maps.
 
@@ -332,7 +345,7 @@ What they do in another way than the general ones:
 - **A long string that is read in a small map.** To hash more than 64 bytes would cost more than the search. So each full slot is tested for the same length, the same first 8 bytes and the same last 8. If none passes, the key is not there. If one does, it is compared in full, and that decides. If several do, the search begins anew with the hash.
 - **A string is written again** each time it is assigned to, as [`NeedKeyUpdate`](groups.md#putting-an-entry-in) asks. The keys of the other two never need it.
 - **`mapdelete`** in these versions only passes the key's address on to the general one.
-- **Pruning** is done by these versions of `mapassign`, and not by the general one. That is no decision that anybody has written down: it was forgotten, in Go already. A queue of a hundred entries with a struct of two numbers as key needs a table of 1,024 slots, where 256 would do. A version of yours can prune in all of them. Its tables are then not the same as the runtime's for such keys, and everything else is.
+- **Pruning** is done by these versions of `mapassign`, and not by the general one. The source gives no reason, and Go's has the same difference. A queue of a hundred entries with a struct of two `int`s as key soon has a table of 512 or 1,024 slots, where 256 are enough with pruning. A version of yours can prune in all of them. Its tables are then not the same as the runtime's for such keys, and everything else is.
 
 ## Two tasks at once
 
@@ -353,7 +366,7 @@ m.writing <- m.writing xor 1
 
 If two tasks pass the first test together, both flip the bit. After the second it is 0 again, and the first of them that comes to the second test finds it so. A plain store of 1 would hide that. The bit is flipped only after the hash was worked out, since `Hasher` may panic. A program that catches the panic would be left with a map that seems to be written for ever.
 
-A read only tests once, at its start. All of these are ordinary loads and stores, not atomic ones, so the test may miss a race. It never reports one that is not there.
+A read only tests once, at its start. A read or a delete in a map without entries returns before the first test, and so does a `clear` that has nothing to do. All of these are ordinary loads and stores, not atomic ones, so the test may miss a race. It never reports one that is not there.
 
 | Who finds the bit set | The program ends with `fatal error:` and |
 |---|---|
