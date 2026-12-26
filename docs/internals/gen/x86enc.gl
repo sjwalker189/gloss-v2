@@ -100,6 +100,9 @@ fn x86encOperand(s: string) Result<X86encOperand, string> {
 		return Ok(X86encOperand(kind: kind, symbol: name, value: plus));
 	}
 	if val Some(c) = s.cutPrefix("$") {
+		if c.contains("(") {
+			return Ok(X86encOperand(...x86encOperand(c)?, kind: X86encKind.Address));
+		}
 		return Ok(X86encOperand(kind: X86encKind.Constant, value: number(c)?));
 	}
 	// disp(BASE)(INDEX*SCALE), each part of which may be missing.
@@ -243,6 +246,19 @@ impl X86encState {
 		for b in bytes {
 			self.out.push(b & 0xff);
 		}
+	}
+
+	// immediate writes the constant of an instruction in size bytes. It has
+	// to be a number of that size, with a sign or without one. If the
+	// processor extends four bytes to eight it is with their sign, and then
+	// so has the constant.
+	fn immediate(&self, name: string, v: int, size: int) Result<void, string> {
+		val signed = size == 4 && (self.rex & x86encW != 0 || name == "PUSHQ");
+		if size < 8 && (v < -1 << (8 * size - 1) || v >= 1 << (if signed { 31 } else { 8 * size })) {
+			return Err(`${v} does not fit in ${size} bytes`);
+		}
+		self.number(v, size);
+		return Ok();
 	}
 
 	// number writes the lowest bytes of a number, the lowest first.
@@ -429,7 +445,7 @@ impl X86encState {
 	// assembled again when that turns out not to reach. From then on the
 	// jump is long, even if its target comes nearer.
 	fn jump(&self, name: string, zcase: string, row: List<int>, distance: int) Result<void, string> {
-		val reach = if distance > 0 { distance - 2 - (if name == "JCXZL" { 1 } else { 0 }) } else { distance - 2 };
+		val reach = distance - 2 - (if name == "JCXZL" { 1 } else { 0 }); // JCXZL has a prefix, 67
 		if name != "XBEGIN" && reach >= -128 && reach <= 127 {
 			if name == "JCXZL" {
 				self.put(0x67);
@@ -509,14 +525,14 @@ fn x86encode(x: X86, rules: X86encRules, name: string, given: List<X86encOperand
 				}
 				given[i] = X86encOperand(...o, value: int(i32(o.value))); // its lowest 32 bits
 			}
-			// The assembler looks at the first operand and the last. For
-			// memory between two others the prefix is lost.
-			if i == 0 || i == len(given) - 1 {
-				if val Some(b) = x86encSegment(o) {
-					s.put(b);
-				}
+			if val Some(b) = x86encSegment(o) {
+				s.put(b);
 			}
 		}
+	}
+	val no = x86encRefused(parts[0], given);
+	if no != "" {
+		return Err(no);
 	}
 	val found = match x86encFind(x, row, classes, len(parts) > 1) {
 		Some(f) => f,
@@ -563,6 +579,35 @@ fn x86encode(x: X86, rules: X86encRules, name: string, given: List<X86encOperand
 	}
 	s.write(rules, X86encPlan(name: row.name, zcase: line.zcase, prefix: row.prefix, step: line.step, narrow: line.operands.first() != Some("yi32"), suffix: parts[1:].concat()), z, ops)?;
 	return Ok(s);
+}
+
+// x86encRefused says why an instruction is refused though a line of the
+// tables takes its operands, or "" if it is not.
+fn x86encRefused(name: string, ops: List<X86encOperand>) string {
+	val push = name.startsWith("PUSH") || name.startsWith("POP");
+	if ["BOUNDW", "PUSHAW", "POPAW"].contains(name) || push && ops.any(o => o.reg.kind == "segment" && o.kind == X86encKind.Register && (o.reg.number < 4 || name.endsWith("L"))) {
+		return "not there in 64-bit mode";
+	}
+	if ops.any(o => o.reg.kind == "TR") {
+		return "not there in 64-bit mode";
+	}
+	if ["FUCOMPP", "FCOMDPP"].contains(name) && ops.last().map(o => o.reg.number).unwrap(1) != 1 {
+		return "F0 is compared with F1 only";
+	}
+	if name == "CALL" && ops.any(o => o.kind == X86encKind.Branch && o.symbol == "") {
+		return "a call goes to a function";
+	}
+	if name.contains("GATHER") && len(ops) == 3 {
+		// The registers of a gather are all different. With EVEX the mask is
+		// of another kind.
+		val masked = ops[1].reg.kind == "K";
+		val index = if masked { ops[0].index.number } else { ops[1].index.number };
+		val to = ops[2].reg.number;
+		if index == to || !masked && (ops[0].reg.number == to || ops[0].reg.number == index) {
+			return "two registers of a gather are the same";
+		}
+	}
+	return "";
 }
 
 fn x86encFits(x: X86, classes: List<string>, wanted: List<string>) bool {
@@ -647,20 +692,25 @@ impl X86encState {
 					}
 				},
 				"R" => self.extend(one.reg, x86encR),
-				"ib" => self.number(one.value, 1),
+				"ib" => self.immediate(plan.name, one.value, 1)?,
 				"iw?" => {
 					if first.isSome() {
-						self.number(one.value, 2);
+						self.immediate(plan.name, one.value, 2)?;
 					}
 				},
-				"iz" => self.number(one.value, long),
-				"i" => self.number(one.value, if plan.narrow { 1 } else { long }),
+				"iz" => self.immediate(plan.name, one.value, long)?,
+				"i" => self.immediate(plan.name, one.value, if plan.narrow { 1 } else { long })?,
 				"is4" => self.put(one.reg.number << 4),
 				"mov64" => self.constant(two, one.value, at(0)),
-				"data" => self.number(one.value, at(0)),
+				"data" => self.immediate(plan.name, one.value, at(0))?,
 				"double" => self.double(z, ops[0], ops[1], ops[2]),
 				"vex" => self.vex(at(0), first, operand(1), operand(2)),
-				"evex" => self.evex(at(0), at(1), first, operand(1), operand(2), operand(3), plan.suffix)?,
+				"evex" => {
+					if plan.suffix.contains("Z") && ops.last().map(o => o.kind != X86encKind.Register).unwrap(false) {
+						return Err("a result in memory cannot be zeroed");
+					}
+					self.evex(at(0), at(1), first, operand(1), operand(2), operand(3), plan.suffix)?;
+				},
 				"call" => self.fixup("R_CALL", one.symbol, one.value),
 				"at" => self.fixup("R_PCREL", "", one.value),
 				"through" => self.fixup("R_PCREL", one.symbol, one.value),
@@ -675,6 +725,9 @@ impl X86encState {
 				},
 				_ => return Err(`the formula of ${plan.zcase}: ${what} is not known`),
 			}
+		}
+		if self.rex != 0 && !self.wide && ops.any(o => o.kind == X86encKind.Register && o.reg.kind == "high") {
+			return Err("with REX the numbers of AH, CH, DH and BH mean other bytes");
 		}
 		self.finish();
 		return Ok(());

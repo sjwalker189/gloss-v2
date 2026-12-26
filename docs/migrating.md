@@ -732,3 +732,74 @@ A field of `cli` with a `codec` tag could not be set (`` pub Name:
 string `codec:"nm"` `` took `--name` and then missed `--nm`). Its flag is
 the field's own, `--name`; to give the flag another name write
 `` `cli:"name=nm"` ``.
+
+## 15. Assembly that was assembled wrongly (by hand)
+
+`glossasm`, which assembles a package's `.s` files, refuses instructions
+that it cannot encode. It took them before, and wrote other
+ones. Only a file with such an instruction is affected, and the message
+names its line.
+
+**amd64**
+
+- **A constant that does not fit** was cut off: `ADDB $300, R9` added 44.
+  A constant of 8, 16 or 32 bits may have a sign or not, so `ADDB $255`
+  and `ADDB $-1` are both right. This is so for `BYTE`, `WORD` and `LONG`
+  too.
+- **A constant from 0x80000000 on in an operation of 64 bits** was made
+  negative by the processor, which extends 32 bits with their sign. `ADDQ
+  $0x89abcdef, R9` is an error. If the negative number was meant, write
+  it: `ANDQ $-16, SP`, not `ANDQ $0xfffffff0, SP`. If not, load the
+  constant into a register with `MOVQ` first.
+- **`AH`, `CH`, `DH` and `BH`** cannot stand beside `R8` to `R15`, `SIB`
+  or `DIB`, or in an operation of 64 bits: `MOVB AH, R9B` moved the
+  lowest byte of `SP`.
+- **`.Z`** needs a register for its result. A general register is refused
+  where an MMX one belongs, and the other way round, and `FUCOMPP` and
+  `FCOMDPP` take `F1` only. `BOUNDW`, `PUSHAW`, `POPAW`, `PUSHL FS`, and
+  pushes and pops of `CS`, `DS`, `ES` and `SS` are not there in 64-bit
+  mode, nor are `TR6` and `TR7`.
+- **An instruction that needs memory** does not take a register: `INVLPG
+  AX` was `SWAPGS`, and `XRSTOR AX` was `LFENCE`. The others are
+  `INVPCID`, `CMPXCHG8B`, `CMPXCHG16B`, `XRSTORS`, `MOVNTIL`, `MOVNTIQ`,
+  `MOVNTO`, `MOVNTPD`, `MOVNTPS` and `MOVNTQ`.
+- **`NEG`, `NOT`, `MOVSWW` and `MOVZWW`** of 16 bits or more take no
+  register of 8 bits. `NEGL AH` negated `SP`; write `NEGL AX` for `NEGL
+  AL`.
+- **`$8(AX)`** is taken by `MOVQ` and `MOVL` only. `ADDQ $8(AX), R9` added
+  8.
+- These are right now: memory on `FS` or `GS` between two other operands
+  (`IMUL3Q $7, 8(GS), R9` read another address), `MOVQ M5, M6`,
+  a `JCXZL` to a place behind it, and `FLDENV`, which was refused.
+
+**arm64**
+
+- **Offsets and constants out of range** are errors: an offset above 255
+  with `.P` or `.W`, one that is no multiple of 8 in `PRFM`, and
+  constants in `CCMP`, `CCMN`, `SVC` and its like, `DMB`, `DSB`, `ISB`,
+  `HINT`, `CLREX` and `VSHL`. So are a field of bits that goes beyond the
+  register or has no bit (`BFI`, `UBFX` and their like), and a comparison
+  such as `FCMPS $(1.0), F1`, which compared with 0.
+- **Vectors:** the number of registers in the list of `VLD2` and its like
+  has to be that of the name, and the arrangements of `VDUP`, `VTBL`,
+  `VFCVTL`, `VFCVTN`, `VREV64` and `VSHADD` have to be those of the
+  machine.
+- **Pairs** of `LDXP`, `STXP` and `CASPD` and their like are of general
+  registers. `RSP` in one was `ZR`, and `F4` was `R4`.
+- **`ZR` as a base** was `RSP`, and `RSP` as an index was `ZR`: `MOVD (ZR),
+  R1` and `MOVD (R9)(RSP), R1` are errors, and so is `VLD1.P (R9)(ZR), …`,
+  which moved the base by the size of the list.
+- **An index** beside an address or a named place was dropped: `MOVD
+  $(R1)(R2), R3` was `MOVD R1, R3`. Use `ADD`.
+- **`WORD` and `VMOVS`** take 32 bits.
+- **Scalable vectors:** a predicate or a vector of 128 bits is refused
+  where a scalable one belongs, and the other way round, and the mask of
+  `ZAND` and its like has to fit the elements.
+- These are right now: `MOVWU` of a constant, `ADR 3(PC), R1`, atomic
+  operations on a named place at the bottom of the frame (`SWPD R1,
+  x-0(SP), R2`), loads and stores with an offset above 32 bits, and
+  `MRS GMID_EL1, R1`.
+
+**Both:** the constant of `DATA x+0(SB)/1, $300` has to fit the bytes
+that it is given, and a `TEXT` with a frame or arguments of more than 1 GB
+is refused.

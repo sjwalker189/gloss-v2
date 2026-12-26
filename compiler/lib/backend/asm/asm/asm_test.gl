@@ -1,0 +1,392 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package asm;
+
+import std.internal.strings;
+import std.testing;
+
+import compiler.backend.asm.arch;
+import compiler.backend.asm.lex;
+import compiler.internal.bufstream;
+import compiler.internal.buildcfg;
+import compiler.internal.fmt;
+import compiler.internal.obj;
+import compiler.internal.osfile;
+
+// These tests assemble one or a few instructions, separated by semicolons,
+// as the body of a function without a frame, and compare the bytes, or a
+// part of the message for what is refused.
+
+struct AsmTest {
+	source: string,
+	want: string, // the bytes in hexadecimal; for arm64, words
+	message: string,
+}
+
+// ok and bad make the tables below short.
+fn ok(source: string, want: string) AsmTest {
+	return AsmTest(source: source, want: want, message: "");
+}
+
+fn bad(source: string, message: string) AsmTest {
+	return AsmTest(source: source, want: "", message: message);
+}
+
+var amd64Tests = List<AsmTest>([
+	// Constants of 32 bits in an operation of 64.
+	bad("ADDQ $0x89abcdef, R9", "constant 0x89abcdef does not fit in 32 bits with a sign"),
+	ok("ADDQ $-0x76543211, R9", "49 81 c1 ef cd ab 89"),
+	ok("ADDQ $0x7fffffff, R9", "49 81 c1 ff ff ff 7f"),
+	ok("ADDL $0x89abcdef, R9", "41 81 c1 ef cd ab 89"),
+	bad("ANDQ $0xffffffff, AX", "constant 0xffffffff does not fit in 32 bits with a sign"),
+	bad("CMPQ R9, $0xffffffff", "constant 0xffffffff does not fit in 32 bits with a sign"),
+	bad("MOVQ $0x89abcdef, (R9)", "constant 0x89abcdef does not fit in 32 bits with a sign"),
+	ok("MOVQ $0x89abcdef, R9", "41 b9 ef cd ab 89"),
+	bad("IMUL3Q $0x89abcdef, R9, R8", "constant 0x89abcdef does not fit in 32 bits with a sign"),
+	bad("PUSHQ $0x89abcdef", "constant 0x89abcdef does not fit in 32 bits with a sign"),
+	// Of 8 and 16 bits.
+	bad("ADDB $300, R9", "constant 300 does not fit in 8 bits"),
+	ok("ADDB $255, R9", "41 80 c1 ff"),
+	ok("ADDB $-128, R9", "41 80 c1 80"),
+	bad("ADDB $-129, R9", "constant -129 does not fit in 8 bits"),
+	bad("MOVB $300, AX", "constant 300 does not fit in 8 bits"),
+	bad("CMPB AX, $300", "constant 300 does not fit in 8 bits"),
+	bad("INT $300", "constant 300 does not fit in 8 bits"),
+	bad("ADDW $70000, R9", "constant 70000 does not fit in 16 bits"),
+	ok("ADDW $65535, R9", "66 41 81 c1 ff ff"),
+	bad("MOVW $70000, (R9)", "constant 70000 does not fit in 16 bits"),
+	bad("IMUL3W $70000, AX, BX", "constant 70000 does not fit in 16 bits"),
+	bad("RETFQ $70000", "constant 70000 does not fit in 16 bits"),
+	bad("BYTE $300", "constant 300 does not fit in 8 bits"),
+	ok("BYTE $-3", "fd"),
+	bad("WORD $70000", "constant 70000 does not fit in 16 bits"),
+	bad("LONG $0x1ffffffff", "constant 8589934591 does not fit in 32 bits"),
+	ok("LONG $0xffffffff", "ff ff ff ff"),
+	ok("QUAD $-1", "ff ff ff ff ff ff ff ff"),
+	// Jumps and calls.
+	ok("JCXZL 0(PC)", "67 e3 fd"),
+	ok("JCXZQ 0(PC)", "e3 fe"),
+	ok("MOVQ AX, BX; JCXZL -1(PC)", "48 89 c3 67 e3 fa"),
+	ok("JCXZL 1(PC); RET", "67 e3 00 c3"),
+	bad("CALL 0(PC)", "call without a function's name"),
+	bad("CALL 1(PC); RET", "call without a function's name"),
+	bad("DUFFZERO $7", "call without a function's name"),
+	bad("JMP 5(PC)", "branch out of range (0x7)"),
+	// Registers.
+	bad("MOVB AH, R9B", "AH, CH, DH and BH cannot be used with a REX prefix"),
+	bad("MOVB AH, (R9)", "AH, CH, DH and BH cannot be used with a REX prefix"),
+	bad("MOVB (R9), CH", "AH, CH, DH and BH cannot be used with a REX prefix"),
+	bad("MOVBQZX AH, BX", "AH, CH, DH and BH cannot be used with a REX prefix"),
+	ok("MOVBLZX AH, BX", "0f b6 dc"),
+	ok("MOVB AH, BL", "88 e3"),
+	ok("MOVQ M5, M6", "0f 6f f5"),
+	ok("MOVQ M5, AX", "48 0f 7e e8"),
+	ok("MOVQ AX, M5", "48 0f 6e e8"),
+	ok("MOVQ (AX), M5", "0f 6f 28"),
+	ok("PADDB M4, M5", "0f fc ec"),
+	bad("PADDB AX, M5", "invalid instruction"),
+	bad("PEXTRD $1, X1, M5", "invalid instruction"),
+	ok("PEXTRQ $1, X1, AX", "66 48 0f 3a 16 c8 01"),
+	bad("PINSRB $1, M5, X1", "invalid instruction"),
+	ok("PINSRB $1, AX, X1", "66 0f 3a 20 c8 01"),
+	bad("FUCOMPP F0, F7", "FUCOMPP compares F0 with F1 only"),
+	ok("FUCOMPP F0, F1", "da e9"),
+	bad("FCOMDPP F0, F7", "FCOMDPP compares F0 with F1 only"),
+	ok("FCOMDPP F0, F1", "de d9"),
+	// Segments.
+	ok("IMUL3Q $7, 8(GS), R9", "65 4c 6b 0c 25 08 00 00 00 07"),
+	ok("PSHUFD $1, (AX)(FS*1), X2", "64 66 0f 70 10 01"),
+	ok("VPSHUFD $1, 8(GS), X2", "65 c5 f9 70 14 25 08 00 00 00 01"),
+	ok("FLDENV (R9)", "41 d9 21"),
+	ok("FSTENV (R9)", "41 d9 31"),
+	// Not in 64-bit mode.
+	bad("BOUNDW BP, (R9)", "asmins: illegal in 64-bit mode"),
+	bad("PUSHAW", "asmins: illegal in 64-bit mode"),
+	bad("POPAW", "asmins: illegal in 64-bit mode"),
+	bad("PUSHL CS", "asmins: illegal in 64-bit mode"),
+	bad("PUSHW DS", "asmins: illegal in 64-bit mode"),
+	bad("POPL ES", "asmins: illegal in 64-bit mode"),
+	bad("POPW SS", "asmins: illegal in 64-bit mode"),
+	bad("PUSHL FS", "asmins: illegal in 64-bit mode"),
+	ok("PUSHQ FS", "0f a0"),
+	ok("POPW GS", "66 0f a9"),
+	// Zeroing.
+	bad("VMOVUPD.Z Z1, K1, (AX)", "illegal zeroing with memory result"),
+	ok("VMOVUPD.Z Z1, K1, Z2", "62 f1 fd c9 11 ca"),
+	ok("VMOVUPD Z1, K1, (AX)", "62 f1 fd 49 11 08"),
+	ok("MULPS X1, X2", "0f 59 d1"),
+	// Only memory: with a register INVLPG is SWAPGS, and XRSTOR is LFENCE.
+	bad("INVLPG AX", "invalid instruction"),
+	ok("INVLPG (AX)", "0f 01 38"),
+	bad("INVPCID AX, BX", "invalid instruction"),
+	ok("INVPCID (R10), R9", "66 45 0f 38 82 0a"),
+	bad("CMPXCHG8B AX", "invalid instruction"),
+	ok("CMPXCHG8B (R9)", "41 0f c7 09"),
+	bad("CMPXCHG16B AX", "invalid instruction"),
+	bad("MOVNTIL AX, BX", "invalid instruction"),
+	bad("MOVNTIQ AX, BX", "invalid instruction"),
+	ok("MOVNTIQ R8, (R9)", "4d 0f c3 01"),
+	bad("MOVNTO X3, AX", "invalid instruction"),
+	bad("MOVNTPD X3, AX", "invalid instruction"),
+	bad("MOVNTPS X3, AX", "invalid instruction"),
+	ok("MOVNTPS X3, (R9)", "41 0f 2b 19"),
+	bad("MOVNTQ M5, AX", "invalid instruction"),
+	bad("XRSTOR AX", "invalid instruction"),
+	ok("XRSTOR (R9)", "41 0f ae 29"),
+	bad("XRSTOR64 AX", "invalid instruction"),
+	bad("XRSTORS AX", "invalid instruction"),
+	bad("XRSTORS64 AX", "invalid instruction"),
+	// AH in an operation of more than 8 bits would be SP.
+	bad("NEGL AH", "invalid instruction"),
+	bad("NEGW AH", "invalid instruction"),
+	bad("NOTL AH", "invalid instruction"),
+	bad("NOTW AH", "invalid instruction"),
+	ok("NOTB AH", "f6 d4"),
+	ok("NOTL AX", "f7 d0"),
+	bad("MOVSWW AH, AX", "invalid instruction"),
+	bad("MOVZWW AH, AX", "invalid instruction"),
+	ok("MOVZWW R9, DX", "66 41 0f b7 d1"),
+	bad("MOVL TR6, AX", "asmins: illegal in 64-bit mode"),
+	bad("MOVL AX, TR7", "asmins: illegal in 64-bit mode"),
+	// The address $8(AX) is not the constant 8.
+	bad("ADDQ $8(AX), R9", "invalid instruction"),
+	bad("PUSHQ $8(AX)", "invalid instruction"),
+	ok("MOVQ $8(AX), R9", "4c 8d 48 08"),
+	bad("MOVQ (AH), R9", "asmand: bad address (AH): 00000 ("),
+	bad("MOVQ (AX)(AH*1), R9", "asmidx: bad address 1/AH/AX: 00000 ("),
+	// Data and sizes.
+	bad("RET; DATA x+0(SB)/1, $300", "DATA value 300 does not fit in 8 bits"),
+	bad("RET; DATA x+0(SB)/2, $-32769", "DATA value -32769 does not fit in 16 bits"),
+	bad("RET; DATA x+0(SB)/4, $0x100000000", "DATA value 4294967296 does not fit in 32 bits"),
+	ok("RET; DATA x+0(SB)/4, $0xffffffff; DATA x+4(SB)/1, $-128", "c3"),
+	bad("RET; TEXT ·g(SB), 4, $0x100000008", "TEXT p.g: frame size 4294967304 is too large"),
+	bad("RET; TEXT ·g(SB), 4, $0-0x100000008", "TEXT p.g: argument size 4294967304 is too large"),
+	// The tables of the function.
+	bad("ADJSP $-20000; POPQ AX", "overflow in spadj: 0 + -20000 = -20000"),
+]);
+
+var arm64Tests = List<AsmTest>([
+	// Offsets above 32 bits.
+	bad("MOVD.P 0x100000008(R1), R2", "offset out of range [-256,255]"),
+	bad("MOVD.W R2, 0x100000008(R1)", "offset out of range [-256,255]"),
+	bad("FMOVD.P 0x100000008(R1), F2", "offset out of range [-256,255]"),
+	bad("VLD1.P 0x100000001(R1), V1.B[1]", "invalid offset"),
+	bad("VST1.P V1.B[1], 0x100000001(R1)", "invalid offset"),
+	ok("MOVD 0x100000008(R1), R2", "5800007b f87b6822 00000000 00000008 00000001"),
+	ok("MOVD R2, 0x100000008(R1)", "5800007b f83b6822 00000000 00000008 00000001"),
+	ok("FMOVQ 0x100000010(R1), F2", "5800007b 3cfb6822 00000000 00000010 00000001"),
+	ok("LDP 0x100000010(R1), (R2, R3)", "5800009b 8b3b603b a9400f62 00000000 00000010 00000001"),
+	ok("STP (R2, R3), 0x100000010(R1)", "5800009b 8b3b603b a9000f62 00000000 00000010 00000001"),
+	// MOVWU of a constant is that of MOVW.
+	ok("MOVWU $1, R4", "320003e4"),
+	ok("MOVWU $-1, R4", "12800004"),
+	ok("MOVWU $0x12340000, R4", "52a24684"),
+	ok("MOVWU $0x12345678, R4", "528acf04 72a24684"),
+	bad("MOVWU $x(SB), R4", "invalid load of 32-bit address"),
+	// A named place at the bottom of the frame is at RSP.
+	ok("SWPD R1, x-0(SP), R2", "f82183e2"),
+	ok("CASD R1, x-0(SP), R2", "c8a17fe2"),
+	ok("CASPD (R2, R3), x-0(SP), (R4, R5)", "48227fe4"),
+	// Places in the code.
+	ok("ADR 3(PC), R4; MOVD R1, R2; MOVD R2, R3; MOVD R3, R4", "10000064 aa0103e2 aa0203e3 aa0303e4"),
+	ok("MOVD R1, R2; ADR -1(PC), R3", "aa0103e2 10ffffe3"),
+	ok("ADRP 1(PC), R4; MOVD R1, R2", "90000004 aa0103e2"),
+	bad("ADR 5(PC), R4", "branch out of range (0x7)"),
+	bad("BCC 2(PC)", "branch out of range (0x4)"),
+	bad("BEQ -9(PC)", "branch out of range (0xfffffff9)"),
+	bad("B 2(PC)", "branch out of range (0x4)"),
+	bad("TBZ $1, R1, 2(PC)", "branch out of range (0x4)"),
+	// Constants.
+	bad("CCMN EQ, R1, $33, $1", "constant out of range 0 to 31"),
+	bad("CCMN EQ, R1, R2, $77", "flags out of range 0 to 15"),
+	ok("CCMN EQ, R1, $31, $15", "ba5f082f"),
+	bad("BFI $60, R1, $30, R2", "illegal bit field"),
+	ok("BFI $0, R1, $64, R2", "b340fc22"),
+	bad("UBFX $3, R1, $0, R2", "illegal bit field"),
+	ok("UBFXW $31, R1, $1, R2", "531f7c22"),
+	bad("UBFXW $31, R1, $2, R2", "illegal bit field"),
+	bad("LSR $0x100000001, R1, R2", "illegal bit number"),
+	bad("TBZ $0x100000001, R1, 0(PC)", "illegal bit number"),
+	bad("BFM $0x100000001, R1, $3, R2", "illegal bit number"),
+	bad("EXTR $0x100000001, R1, R2, R3", "illegal bit number"),
+	bad("FCMPS $(1.0), F1", "comparison with a constant other than zero"),
+	ok("FCMPS $(0.0), F1", "1e202028"),
+	bad("PRFM 1(R1), PLDL1KEEP", "offset is not a multiple of 8"),
+	ok("PRFM 8(R1), PLDL1KEEP", "f9800420"),
+	bad("PRFM 8(R1), $0x100000001", "illegal prefetch operation:"),
+	bad("SVC $0x12345", "constant out of range 0 to 65535"),
+	bad("SVC $-1", "constant out of range 0 to 65535"),
+	ok("SVC $0xffff", "d41fffe1"),
+	bad("DMB $33", "constant out of range 0 to 15"),
+	bad("HINT $133", "constant out of range 0 to 127"),
+	bad("CLREX $33", "constant out of range 0 to 15"),
+	bad("ADD $20000, RSP", "overflow in spadj: 0 + -20000 = -20000"),
+	// Pairs.
+	bad("STXP (R2, RSP), (R1), R6", "invalid register pair"),
+	bad("LDXP (R1), (RSP, R5)", "invalid register pair"),
+	bad("STXP (F4, F5), (R9), R3", "invalid register pair"),
+	bad("LDXP (R9), (F4, F5)", "invalid register pair"),
+	ok("LDXP (R9), (ZR, R5)", "c87f153f"),
+	bad("CASPD (F4, F5), (R9), (R14, R15)", "invalid register pair"),
+	bad("CASPD (R4, R5), (R9), (F14, F15)", "invalid register pair"),
+	// ZR, RSP and an index that is left out all have the number 31.
+	bad("MOVD (ZR), R1", "ZR cannot be a base register"),
+	bad("MOVD R1, 8(ZR)", "ZR cannot be a base register"),
+	bad("LDAR (ZR), R1", "ZR cannot be a base register"),
+	bad("CASD R1, (ZR), R3", "ZR cannot be a base register"),
+	ok("B (ZR)", "d61f03e0"),
+	bad("MOVD (R9)(RSP), R1", "RSP cannot be an index register"),
+	bad("FMOVD F1, (R9)(RSP)", "RSP cannot be an index register"),
+	ok("MOVD (R9)(ZR), R1", "f87f6921"),
+	bad("VLD1.P (R9)(ZR), [V1.B16]", "ZR cannot be an index register"),
+	bad("VST1.P [V1.B16], (R9)(RSP)", "RSP cannot be an index register"),
+	ok("VLD1.P (R9)(R2), [V1.B16]", "4cc27121"),
+	// An index that no instruction adds.
+	bad("MOVD $(R1)(R2), R3", "illegal combination"),
+	bad("MOVD x-8(SP)(R2), R3", "illegal combination"),
+	bad("MOVD x(SB)(R2), R3", "illegal combination"),
+	bad("MOVD $x(SB)(R2), R3", "illegal combination"),
+	// Constants of 32 bits.
+	bad("WORD $0x1ffffffff", "constant 8589934591 does not fit in 32 bits"),
+	ok("WORD $0xd503201f", "d503201f"),
+	bad("VMOVS $0x123456789, V1", "constant 4886718345 does not fit in 32 bits"),
+	bad("VMOVQ $1, V1", "illegal combination"),
+	// Variables of the thread. The message names the line.
+	bad("RET; MOVD $·t(SB), R1; GLOBL ·t(SB), 256, $8", "x.s:3)"),
+	bad("RET; MOVD ·t+8(SB), R1; GLOBL ·t(SB), 256, $8", "x.s:3)"),
+	// Vectors.
+	bad("VSHL $-1, V1.S4, V2.S4", "shift out of range"),
+	bad("VLD2 (R1), [V1.B16]", "expected 2 registers, got 1"),
+	ok("VLD2 (R1), [V1.B16, V2.B16]", "4c408021"),
+	bad("VLD2.P (R1)(R2), [V1.B16]", "expected 2 registers, got 1"),
+	bad("VST3 [V1.S4, V2.S4], (R1)", "expected 3 registers, got 2"),
+	bad("VLD1R (R1), [V1.D1, V2.D1]", "expected 1 registers, got 2"),
+	bad("VLD2 (R1), [V4.D1, V5.D1]", "invalid arrangement, D1 is for VLD1 and VST1"),
+	bad("VST2 [V4.D1, V5.D1], (R1)", "invalid arrangement, D1 is for VLD1 and VST1"),
+	ok("VLD2R (R1), [V4.D1, V5.D1]", "0d60cc24"),
+	bad("VLD1 5(R1), V1.B[1]", "invalid offset"),
+	bad("VST1 V1.B[1], 5(R1)", "invalid offset"),
+	bad("VFCVTN V2.H8, V4.B8", "invalid arrangement on op"),
+	ok("VFCVTN V2.D2, V4.S2", "0e616844"),
+	bad("VFCVTL V2.S4, V4.D2", "operand mismatch"),
+	bad("VFCVTL2 V2.S2, V4.D2", "operand mismatch"),
+	ok("VFCVTL2 V2.S4, V4.D2", "4e617844"),
+	bad("VDUP V2.S[1], V4.B16", "operand mismatch"),
+	ok("VDUP V2.S[1], V4.S4", "4e0c0444"),
+	bad("VTBL V2.B16, [V5.H8], V4.B16", "invalid arrangement, the table should be B16"),
+	ok("VTBL V2.B8, [V5.B16], V4.B8", "0e0200a4"),
+	bad("VREV32 V2.D2, V4.D2", "invalid arrangement"),
+	bad("VREV64 V2.D2, V4.D2", "invalid arrangement"),
+	ok("VREV64 V2.S4, V4.S4", "4ea00844"),
+	bad("VSHADD V2.D2, V3.D2, V4.D2", "invalid arrangement"),
+	// System registers.
+	ok("MRS GMID_EL1, R1", "d5390081"),
+	// Scalable vectors.
+	ok("ZSQRSHRN $2, [Z4.H-Z5.H], Z5.B", "45ae2885"),
+	ok("ZSQRSHRUN $8, [Z4.H-Z5.H], Z5.B", "45a80885"),
+	ok("ZSQSHRN $2, [Z4.H-Z5.H], Z5.B", "45ae0085"),
+	bad("ZSQSHRN $2, F6, Z5.B", "illegal combination from SVE"),
+	ok("ZUQRSHRN $1, [Z4.H-Z5.H], Z5.B", "45af3885"),
+	ok("ZAND $-2, Z3.S, Z3.S", "0580fbc3"),
+	ok("ZAND $-2, Z3.D, Z3.D", "0583ffc3"),
+	ok("ZDUPM $-2, Z3.S", "05c0fbc3"),
+	ok("ZDUP R1, Z3.D", "05e03823"),
+	bad("ZDUP R1, Z3.B", "illegal combination from SVE"),
+	ok("ZDUPW R1, Z3.B", "05203823"),
+	bad("ZDUPW R1, Z3.D", "illegal combination from SVE"),
+	bad("ZINSRB V1, Z3.H", "illegal combination from SVE"),
+	bad("ZINSRH V1, Z3.B", "illegal combination from SVE"),
+	ok("ZLDR (VL*1)(RSP), Z1", "858047e1"),
+	bad("ZLDR (VL*1)(ZR), Z1", "illegal combination from SVE"),
+	ok("ZLDFF1B (R1), P1.Z, [Z2.B]", "a41f6422"),
+	ok("ZLDFF1B (ZR)(R1), P1.Z, [Z2.B]", "a41f6422"),
+	ok("ZLDNT1B (Z1.D), P1.Z, [Z2.D]", "c41fc422"),
+	bad("ZLDFF1H 8(R1), P1.Z, [Z2.H]", "illegal combination from SVE"),
+	bad("ZADD $0x100000001, Z1.B, Z1.B", "illegal combination from SVE"),
+	bad("ZAND $0x1234, Z3.B, Z3.B", "illegal combination from SVE"),
+	bad("ZAND $0x1fffffffe, Z3.S, Z3.S", "illegal combination from SVE"),
+	ok("ZAND $0xfe, Z3.B, Z3.B", "05803ec3"),
+	bad("ZINSRW R1, P3.B", "illegal combination from SVE"),
+	bad("PAND Z1.B, P2.B, P3.Z, P4.B", "illegal combination from SVE"),
+	bad("ZADD F6, Z1.B, Z1.B", "illegal combination from SVE"),
+	bad("PINCP P1.B, F6", "illegal combination from SVE"),
+	bad("PWHILEGEW $x(SB), R7, P5.B", "illegal combination from SVE"),
+]);
+
+// assemble returns the bytes of the function with the body source, or the
+// messages.
+fn assemble(t: *testing.T, name: string, source: string) (string, string) {
+	var messages = "";
+	val architecture = arch.set(name, false);
+	val ctxt = obj.linknew(architecture.LinkArch);
+	ctxt.bso = bufstream.newWriter(osfile.stdout);
+	ctxt.isAsm = true;
+	ctxt.pkgpath = "p";
+	ctxt.diagFunc = fn(format: string, args: ...any) {
+		messages += fmt.sprintf(format, args...) + "\n";
+	};
+	architecture.init(ctxt);
+
+	val file = t.tempDir() + "/x.s";
+	val text = "TEXT ·f(SB), 4, $0\n\t" + source.replace("; ", "\n\t") + "\n";
+	if val err = osfile.writeFile(file, List<byte>(text), 0o666); err != nil {
+		t.fatal(err.Error());
+	}
+	val said = &strings.Builder();
+	val parser = newParser(ctxt, architecture, lex.newLexer(file));
+	parser.errorWriter = said;
+	val first, parsed = parser.parse();
+	if !parsed {
+		return "", "the parser refuses it: " + said.string();
+	}
+	obj.flushplist(ctxt, &obj.Plist(firstpc: first), nil);
+	if messages != "" {
+		return "", messages;
+	}
+
+	val code = ctxt.lookup("p.f").p;
+	var words: List<string>;
+	if name == "arm64" {
+		for var i = 0; i < len(code); i += 4 {
+			words = append(words, fmt.sprintf("%02x%02x%02x%02x", code[i + 3], code[i + 2], code[i + 1], code[i]));
+		}
+		// (The function is padded with zeros.)
+		for len(words) > 0 && words[len(words) - 1] == "00000000" {
+			words = words[:len(words) - 1];
+		}
+	} else {
+		for b in code {
+			words = append(words, fmt.sprintf("%02x", b));
+		}
+	}
+	return strings.join(words, " "), "";
+}
+
+fn testAssembler(t: *testing.T, name: string, tests: List<AsmTest>) {
+	for test in tests {
+		val got, message = assemble(t, name, test.source);
+		if test.message != "" {
+			if !message.contains(test.message) {
+				t.error(`${test.source}: got ${if message == "" { got } else { message }}, want the message ${test.message}`);
+			}
+		} else if message != "" {
+			t.error(`${test.source}: ${message}`);
+		} else if got != test.want {
+			t.error(`${test.source}: got ${got}, want ${test.want}`);
+		}
+	}
+}
+
+pub fn testAMD64(t: *testing.T) {
+	testAssembler(t, "amd64", amd64Tests);
+}
+
+pub fn testARM64(t: *testing.T) {
+	// The scalable vectors are there only with the experiment.
+	val simd = buildcfg.experiment.simd;
+	buildcfg.experiment.simd = true;
+	defer fn() { buildcfg.experiment.simd = simd; }();
+	testAssembler(t, "arm64", arm64Tests);
+}

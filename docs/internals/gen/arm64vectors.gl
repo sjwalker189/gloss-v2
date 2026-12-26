@@ -232,7 +232,8 @@ fn arm64vectorsRule(body: string, field: string) Result<string, string> {
 			parts.push((if a.key != "" { a.key } else { arm64vectorsKey(a.cond[len(a.cond) - 1]) }) + " => " + v);
 			continue;
 		}
-		var conds = a.cond.map(c => arm64formulaText(c, 3)).collect();
+		// (The number 0 is no register: it stands for one that is left out.)
+		var conds = a.cond.map(c => arm64formulaText(c, 3)).map(c => if field == "Rm" && c == "v == 0" { "v == none" } else { c }).collect();
 		// The source compares numbers without a sign.
 		if !register && conds.any(c => c.contains(" <= ")) && !conds.any(c => c.contains(">=")) {
 			conds = ["0 <= v", ...conds];
@@ -342,6 +343,7 @@ struct Arm64vectorsValue {
 	// The kinds of the registers in a MEMEXT, R or Z, at their places:
 	// the class does not tell them apart.
 	files: List<string> = [],
+	noIndex: bool = false, // a MEMEXT whose index register is left out
 }
 
 impl Arm64vectorsValue {
@@ -357,8 +359,12 @@ impl Arm64vectorsValue {
 struct Arm64vectorsWay {
 	all: Arm64vectorsAll,
 	op: string,
-	strict: bool = true, // refuse what the assembler only should
 }
+
+// The opcodes for one size whose fixed bits do not say so: the size B has
+// no bits, and the register of 32 bits is that of B, H and S.
+const arm64vectorsByte = "ZANDVB ZCLASTAB ZCLASTBB ZCPYB ZEORVB ZINSRB ZLASTAB ZLASTBB ZORVB ZSMAXVB ZSMINVB ZUMAXVB ZUMINVB";
+const arm64vectorsWord = "ZCLASTAW ZCLASTBW ZCPYW ZDUPW ZINDEXW ZINSRW ZLASTAW ZLASTBW";
 
 // arm64vectorsParsed keeps the rules that have been read.
 var arm64vectorsParsed: Map<string, List<List<Arm64formulaLine>>> = {};
@@ -396,6 +402,7 @@ impl Arm64vectorsWay {
 				"op" => Some(Arm64formulaValue.Name(self.op)),
 				"RSP" => Some(Arm64formulaValue.Int(63)),
 				"ZR" => Some(Arm64formulaValue.Int(31)),
+				"none" => Some(Arm64formulaValue.Int(-1)), // no register
 				_ => Some(Arm64formulaValue.Name(n)),
 			},
 			attr: (_, _) => Err("a rule has no parts"),
@@ -424,6 +431,9 @@ impl Arm64vectorsWay {
 			val next = values.get(at + 1).map(v => v.size).unwrap(-1);
 			for n, e in self.all.operands[name].elements {
 				var v = values[at].values[n];
+				if n > 2 && values[at].noIndex {
+					break; // nor is there anything done with it
+				}
 				if !values[at].fits(n, e.field) {
 					return Ok(None);
 				}
@@ -441,8 +451,11 @@ impl Arm64vectorsWay {
 				match self.bits(e.rule, v, values[at].size, next)? {
 					None => return Ok(None),
 					Some((b, counts)) => {
-						if self.strict && (e.rule.contains("H => ") || e.rule.contains("D => ")) && i.fixed & arm64vectorsReach(e.rule) != 0 && i.fixed & arm64vectorsReach(e.rule) != b {
-							return Ok(None);
+						if e.rule.contains("H => ") || e.rule.contains("D => ") {
+							val had = i.fixed & arm64vectorsReach(e.rule);
+							if had != 0 && had != b || arm64operandsAmong(self.op, arm64vectorsByte) && values[at].size != 0 || arm64operandsAmong(self.op, arm64vectorsWord) && values[at].size == 3 {
+								return Ok(None);
+							}
 						}
 						word |= b;
 						if counts && e.field != "" {
@@ -479,7 +492,11 @@ impl Arm64vectorsWay {
 		var out: List<Arm64vectorsValue> = [];
 		var files: List<string> = [];
 		val try = (text: string, values: List<Arm64formulaValue>, size: int) => {
+			val noIndex = o.class == "MEMEXT" && !text.contains(")(");
 			for n, e in o.elements {
+				if noIndex && n > 2 {
+					break;
+				}
 				if ["shift3", "mask", "narrow"].any(w => e.rule.startsWith(w)) || (self.op == "ZFCPY" || self.op == "ZFDUP") && o.class == "IMM" {
 					continue; // it depends on the next operand
 				}
@@ -490,7 +507,7 @@ impl Arm64vectorsWay {
 					return Ok();
 				}
 			}
-			out.push(Arm64vectorsValue(text: text, values: values, size: size, files: files));
+			out.push(Arm64vectorsValue(text: text, values: values, size: size, files: files, noIndex: noIndex));
 			return Ok();
 		};
 		val shapes = if kind == "V" { ["B8", "B16", "H4", "H8", "S2", "S4", "D2"] } else { arm64vectorsSizes };
@@ -611,6 +628,9 @@ impl Arm64vectorsWay {
 								try(`(${say})(${file(kind, r)}${if t == "" { "" } else { "." + t }})`, [num(r), name(t), num(q), name(u), num(m), num(amount)], sizeOf(t))?;
 							}
 						}
+					}
+					if o.elements.get(2).map(e => e.rule.contains("v == none")).unwrap(false) {
+						try(`(${file(kind, r)}${if t == "" { "" } else { "." + t }})`, [num(r), name(t), num(-1), name(""), num(0), num(0)], sizeOf(t))?;
 					}
 				}
 			},
@@ -872,34 +892,29 @@ fn arm64vectorsWider(s: *Site, all: Arm64vectorsAll, examples: List<Arm64vectors
 			}
 			tried[name] = true;
 			val group = all.insts[max(0, n - 40):min(len(all.insts), n + 40)].filter(o => o.op == i.op && len(o.operands) == len(i.operands)).collect();
-			val loose = Arm64vectorsWay(all: all, op: i.op, strict: false);
+			val way = Arm64vectorsWay(all: all, op: i.op);
 			// A shift or a mask depends on the size of the elements beside it:
 			// each is tried with all sizes.
 			var bases = [examples[n].values];
 			if all.operands[name].elements.any(e => ["shift3", "mask", "narrow"].any(w => e.rule.startsWith(w))) {
 				for more in [1, 2, 3] {
-					if val Some(b) = loose.larger(i, examples[n].values, more)? {
+					if val Some(b) = way.larger(i, examples[n].values, more)? {
 						bases.push(b);
 					}
 				}
 			}
 			for base in bases {
-				for c in loose.choices(all.operands[name], at, true)? {
+				for c in way.choices(all.operands[name], at, true)? {
 					var values = base.concat();
 					values[at] = c;
 					var word = -1;
 					for o in group {
 						if word < 0 && [0, 1, 2, 3, 4, 5].all(k => k >= len(values) || all.operands[o.operands[k]].class == all.operands[i.operands[k]].class) {
-							word = (loose.encode(o, values)?).unwrap(-1);
+							word = (way.encode(o, values)?).unwrap(-1);
 						}
 					}
-					// (The page says that a mask for S with ones above its 32
-					// bits is encoded wrongly.)
-					val says = arm64vectorsLine(i, values);
-					if !(all.operands[name].elements.any(e => e.rule.startsWith("mask")) && says.contains(".S") && says.contains(" $-")) {
-						list.push(says);
-						words.push(word);
-					}
+					list.push(arm64vectorsLine(i, values));
+					words.push(word);
 				}
 			}
 		}
@@ -910,8 +925,7 @@ fn arm64vectorsWider(s: *Site, all: Arm64vectorsAll, examples: List<Arm64vectors
 	for i, e in list {
 		if refused.get(i).isSome() && words[i] >= 0 {
 			wrong.push(`glossasm refuses ${e}, and the page has the word ${fmt.sprintf("%08x", words[i])}: ${refused[i]}`);
-		} else if refused.get(i).isNone() && words[i] < 0 && !(e.contains("(ZR)") && (e.contains("VL*") || !e.contains(")("))) {
-			// (The page says that it takes ZR for RSP as the only register.)
+		} else if refused.get(i).isNone() && words[i] < 0 {
 			wrong.push(`the page refuses ${e}, and glossasm does not`);
 		} else if words[i] >= 0 {
 			some.push(i);
