@@ -20,6 +20,8 @@ Four things have been done when the encoder starts. Each has a chapter of its ow
 - A few operands have been rewritten: `$0` is `ZR` in most moves, and a floating-point constant is a [[symbol]] in memory unless it fits 8 bits. [The reference page](../ref/arm64.md#the-five-places) has the list.
 - Each instruction has its **row**: the first line of a table that has its opcode and takes the classes of its [[operands]] ([[5.10]], and [how a row is found](../ref/arm64.md#how-a-row-is-found)). The row names the **case**, which is a formula, and a size in bytes.
 
+The classes come before everything here, because they decide the size of an instruction and so the place of all that follow it. If you have not written that stage yet, write it first, with the three rules that are easy to miss: a constant of a 32-bit instruction [is cut to 32 bits](../ref/arm64.md#the-class-of-a-constant) before it is classed, one of 64 bits that fits nothing smaller is classed by the number of moves that load it, and the offset of a named place is counted from `RSP`, with [the size of the frame](../ref/arm64-cases.md#places-in-the-frame) in it.
+
 Out come one to five words, at most one [[relocation]], and at most one constant that has to stand somewhere near. Bytes are written with the lowest first, so the word `1e600821` stands in memory as `21 08 60 1e`.
 
 ## A base word and fields
@@ -36,14 +38,14 @@ This is one word of `area`, cut into its fields:
 4-0 Rd = 00000 : `to`, F0
 ```
 
-`FDIVD` has the same fields, and `000110` for the multiplication's `000010`. `FMULS` has `00` for the type. So there is one formula, the operands are shifted to their places, and what differs is a constant. That constant is the **base word** of the opcode: the word with zeros in all the fields that the operands fill.
+`FDIVD` has the same fields, and `000110` for the multiplication's `000010`. `FMULS` has `00` for the type. So there is one formula: the operands are shifted to their places, and what differs is a constant. That constant is the **base word** of the opcode: the word with zeros in all the fields that the operands fill.
 
 ```pseudo | Case 54, for all operations of floating point with two operands.
 word = REG | from<<16
            | (reg or to)<<5 | to
 ```
 
-`REG` is a table from an opcode to its base word. `1e600800` stands there for `FMULD`, `1e601800` for `FDIVD`, `1e602800` for `FADDD`. An opcode may have up to three base words, because an instruction that takes a constant is another one for the machine than the instruction with registers of the same name:
+An operand's name alone stands for the number of its register, and `reg or to` is `to` if there is no `reg`. `<<` binds tighter than `|`. `REG` is a table from an opcode to its base word. `1e600800` stands there for `FMULD`, `1e601800` for `FDIVD`, `1e602800` for `FADDD`. An opcode may have up to three base words, because an instruction that takes a constant is another one for the machine than the instruction with registers of the same name:
 
 - `REG`, for operands in registers,
 - `IMM`, for a constant inside the word, and for branches,
@@ -69,11 +71,11 @@ encode(p):
         append w to out, lowest byte first
 ```
 
-The formulas are all on [one page](../ref/arm64-cases.md), in a small language that is explained there. You can write a program that reads that language, or copy each formula into the language you use. The site's check does the first, and compares the words with those of `glossasm`.
+The formulas are all on [one page](../ref/arm64-cases.md), in a small language [that is explained there](../ref/arm64-cases.md#how-to-read-a-formula). You can write a program that reads that language, or copy each formula into the language you use. The site's check does the first, and compares the words with those of `glossasm`.
 
 An error does not end the work. The assembler prints it and goes on, so that one run shows all of them, and writes no object at the end. The two that a person meets most are "illegal combination", when no row takes the operands, and a limit of a formula, such as "shift amount out of range".
 
-After `encode` the number of words must be the size that the row promised, for the places of all later instructions were worked out from it. That is a good thing to test in your own program, at every instruction.
+After `encode` the number of words must be the size that the row promised, for the places of all later instructions were worked out from it. Test it in your own program, at every instruction. The assembler of the tree does not, and breaks the promise in one place: `CMP $1, ZR` comes to a row of three words and fills two. The third stays 0, which is an instruction that stops the program. The formulas refuse it, with [others of its kind](../ref/arm64.md#what-the-assembler-does-not-check).
 
 ## Where the fields are
 
@@ -115,7 +117,7 @@ A register field has the values 0 to 31, and there are 31 general registers. The
 
 | In the place of | Number 31 is |
 |---|---|
-| the base of an address | `RSP` |
+| the base of an address | `RSP`. The assembler should refuse `(ZR)`, and does not |
 | Rd and Rn of an addition with a constant, or with an extended register | `RSP`. With the S bit, only Rn |
 | Rd of `AND`, `ORR` and `EOR` with a constant, but not of `ANDS` | `RSP` |
 | any other | `ZR` |
@@ -206,7 +208,7 @@ A condition is 4 bits, and its lowest bit turns it over: 0 is equal, 1 is not eq
 
 This is also why `CSET AL` is refused. "Always" turned over is `NV`, and that means "always" too.
 
-`BNE` is the base word `54000001`: the condition is a part of it, and each such opcode has its own.
+The branches on a condition have it in the bits 3 to 0. `BNE` is the base word `54000001`: the condition is a part of it, and each such opcode has its own.
 
 ## Floating point and vectors
 

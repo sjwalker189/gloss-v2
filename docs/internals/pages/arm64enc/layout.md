@@ -52,8 +52,11 @@ An addition, a subtraction and a comparison have 12 bits for a constant, and one
 | `ADD $0x123456, R1, R2` | `91115822 91448c42` | first the lower half, then the upper one |
 | `ADDS $0x123456, R1, R2` | `d2868adb f2a0025b ab1b0022` | the flags need one addition: the constant is loaded first |
 | `ADD $-1, R1, R2` | `9280001b 8b1b0022` | a negative constant, loaded with one move |
+| `ADDW $0x100123456, R1, R2` | `11115822 11448c42` | 32 bits: the 1 above them does not count |
 
 The flags are the exception. `ADDS` sets them from its result, and after two additions they would be those of the second one alone. So for `ADDS`, `SUBS` and their 32-bit forms such a constant is loaded into `R27`, and added from there.
+
+For the 32-bit forms, and for `MOVW`, the constant is cut to its lower 32 bits before any of this, once and for all. If only the class is found from the cut number, and the word from the whole one, the 1 in the last line goes into the field `sh` and beyond it, and the word is another instruction.
 
 A negative constant is not turned into a subtraction here. The compiler does that, in its rules; the assembler does what is written.
 
@@ -74,6 +77,7 @@ The logical instructions `AND`, `ORR` and `EOR` have 13 bits for a constant. As 
 
 The 13 bits are `N`, `immr` with 6 and `imms` with 6. `immr` is the number of places. `imms` holds two things: the number of ones less 1, and above it the size of the unit, as a row of ones that ends in a 0.
 
+{{check arm64enc-units}}
 | Unit | N | imms |
 |---|---|---|
 | 64 | 1 | `xxxxxx` |
@@ -102,7 +106,7 @@ The assembler goes the other way: it is given a number and has to find out if it
 5. Count the ones, and build a unit with that many from that place on. If it is not the unit, there are several runs, and the number is no pattern.
 6. `immr` is the size of the unit less the place where the run begins, modulo the size.
 
-In this program `<<` and `>>` bind like a multiplication, as everywhere in Gloss, so `1 << ones - 1` is a row of `ones` ones.
+In this program `<<` and `>>` bind like a multiplication, as everywhere in Gloss, so `1 << ones - 1` is a row of `ones` ones. A shift by 64 gives 0. It occurs for a unit of 64 bits when `first`, or `turn` in the second program, is 0. In C it is undefined, and needs a test of its own.
 
 {{code docs/internals/gen/arm64encmask.gl arm64encmaskEncode}}
 
@@ -112,7 +116,7 @@ The way back is what the machine does, and what you need to test the first.
 
 Not every combination of the fields is allowed: `imms` with all ones below the size would be a full run, and `N` cannot be 1 in an instruction of 32 bits. `immr` may be written with bits above the size, which the machine ignores. The assembler leaves them 0.
 
-The site's check makes all patterns from the four steps above, encodes each, decodes it again, and compares it with what `glossasm` makes of `AND`.
+The site's check makes all patterns from the four steps above, encodes each, decodes it again, and compares it with what `glossasm` makes of `AND`. The reference page has [another program for the same](../ref/arm64-cases.md#two-programs), which tries every pattern. It is slower and gives the same bits, so you need only one of the two.
 
 `BIC`, `ORN` and `EON` work with the opposite of their operand, and have no form with a constant. For them the constant is turned over, and the word is that of `AND`, `ORR` or `EOR`. `MOVD $1, R1` in `main` is a pattern too. It could be a `MOVZ`. Where both fit, the assembler takes the pattern if the constant would also fit an addition, and the move if not, so `$0xffff` is a `MOVZ`. Both are one instruction, and nothing depends on the choice, but your bytes will differ if you choose otherwise. It comes from [the classes](../ref/arm64.md#the-class-of-a-constant): `ABCON0`, `ABCON` and `BITCON` give an `ORR`, `MBCON` a move.
 
@@ -147,7 +151,7 @@ Such numbers are not rare. A division by a constant becomes a multiplication by 
 | `MOVD $0x123456789abcdef0, R1` | `d29bde01 f2b35781 f2cacf01 f2e24681` | line 6 |
 | `MOVW $0x12345678, R1` | `528acf01 72a24681` | 32 bits: always `MOVZ` and `MOVK` |
 
-[The whole function](../ref/arm64-cases.md#two-programs) is on the reference page. The same six lines are asked twice: once to find the class of the constant, which is the number of instructions, and once to write them.
+[The same as a program](../ref/arm64-cases.md#two-programs) is on the reference page. The six lines are asked twice: once to find the class of the constant, which is the number of instructions, and once to write them. 0 and -1 never come here: they fit one move, and no quarter would be left to begin with.
 
 `ADD`, `CMP` and the logical instructions use the same sequence for a constant that they cannot hold. It loads `R27`, and the instruction with registers follows. A constant that is a value itself is never taken from the pool. In the longest case that would save four bytes, and cost a load.
 
@@ -190,7 +194,7 @@ The first try leaves as much as it can for the load, and takes the smallest `hig
 | `MOVD 0x12340(R1), R2` | `9140403b f951a362` | `ADD $0x10000`, and `0x2340` for the load |
 | `MOVD 0x1234568(R1), R2` | `1800007b f87b6822` | too large for both |
 
-A pair has only 7 bits for its offset. For it the second way is the same, and the third is another: `ADD` of the lower part, `ADD` of the upper one, and the load without an offset, three instructions. The two parts are found by the same program with `s` as 1. The fourth way takes three too.
+A pair has only 7 bits for its offset. For it the second way is the same, and the third is another, up to an offset of `0xffffff`: `ADD` of the lower part, `ADD` of the upper one, and the load without an offset, three instructions. The two parts are found by the same program with `s` as 1. The fourth way takes three too.
 
 [The rows](../ref/arm64.md#the-class-of-an-offset) know which way will be taken: an offset that needs a constant has a class of its own, `LOREGPOOL` or `LAUTOPOOL`.
 
@@ -236,16 +240,16 @@ if p is the last of the list
 
 524,288 is half of what the load can reach. The assembler does this before it replaces long branches, and never moves a constant afterwards. The other half is left for what the replacements may add. It is a margin and not a proof. A function made of hardly anything but branches that are too long would grow to three times its size, and its constants would be out of reach; then the assembler stops with "branch too far".
 
-Three details change the bytes:
+Two details change the bytes:
 
 - "The last of the list" counts everything in the list, also marks that make no bytes. If a mark follows the `RET`, then the mark is the last, it is no `RET`, and a word `UNDEF` is added that nobody can reach.
-- For `size` a constant of 8 bytes is counted as if it stood at a multiple of 8. It does not: the constants follow one another directly. Only the moment at which the pool is written depends on it. The source says that the constants are aligned, and that is wrong.
-- The source has a second limit, a pool of 1,048,560 bytes. It is never the one that decides, because the first condition is true long before.
+- For `size` a constant of 8 bytes is counted as if it stood at a multiple of 8. It does not: the constants follow one another directly. Only the moment at which the pool is written depends on it.
 
 ## Branches that do not reach
 
 A branch holds its distance in words, with a sign. How far it reaches depends on the bits that are left for it.
 
+{{check arm64enc-reach}}
 | Instruction | Bits | Reaches |
 |---|---|---|
 | `B`, `BL` | 26 | 128 MiB |
@@ -270,7 +274,7 @@ Which branches are too far depends on the places, and a replacement moves everyt
 2. If nothing was replaced yet in this round, and the instruction is a branch with 14 or 19 bits to a place in the function: take the distance `d` from its pc to that of its goal. If `d >= 2^(bits+1) - 10` or `d <= -(2^(bits+1) - 10)`, replace it.
 3. If something was replaced, do another round.
 
-The goal of a branch forward still has its pc from the round before. That is right as long as nothing has been replaced in this one, which is why only one branch is replaced in a round. The two new instructions need their pcs in the same round, 4 and 8 bytes after the branch. If they keep the 0 that a new record has, the next round measures the distance to 0, finds it too far again, and the work never ends.
+The goal of a branch forward still has its pc from the round before. That is right as long as nothing has been replaced in this one, which is why only one branch is replaced in a round. The two new instructions need their pcs in the same round, 4 and 8 bytes after the branch. If they keep the 0 that a new record has, the next round measures the distance to 0. From a branch far down in the function that is too far again, and the work never ends.
 
 The limit is 32,758 and 1,048,566 bytes. The true one is 32,764 forward and 32,768 back for 14 bits. The 10 is a margin that is not needed, and a rebuild that wants the same bytes needs it too.
 
@@ -278,9 +282,9 @@ The replaced branch itself now has a distance of 8. The two new ones are `B`, wi
 
 ## Padding
 
-`PCALIGN $n` asks that the next instruction stands at a multiple of `n`, a power of two from 8 to 2048. As many `NOOP`s are written as that needs. `PCALIGNMAX $n, $m` does the same if at most `m` bytes are needed, and otherwise nothing. `m` is less than `n`. The compiler uses the second before loops, with 64 for `n` ([[5.4]]); the first is for assembly.
+`PCALIGN $n` asks that the next instruction stands at a multiple of `n`, a power of two from 8 to 2048. As many `NOOP`s are written as that needs. `PCALIGNMAX $n, $m` does the same if at most `m` bytes are needed, and otherwise nothing. `m` is at least 0 and less than `n`; anything else is refused. The compiler uses the second before loops, with 64 for `n` ([[5.4]]); the first is for assembly.
 
-A pc is an offset in the function. So the offsets are right in memory only if the function itself starts at a multiple of `n`. The largest `n` of a function becomes its alignment, in the record of its symbol, also when `PCALIGNMAX` gave up. Without any, a function is aligned as the linker does it for all, to 16 bytes.
+A pc is an offset in the function. So the offsets are right in memory only if the function itself starts at a multiple of `n`. The largest `n` of a function becomes its alignment, in the record of its symbol, also when `PCALIGNMAX` gave up. Without any, the record says 0, and the linker puts the function at a multiple of 16, as it does with all.
 
 Padding has another size after each change of the places before it, so its size is worked out again in each round of the layout. It can become smaller, too: a replaced branch adds 8 bytes, and the padding after it may lose them again.
 
@@ -288,7 +292,7 @@ After the last word the function is filled up with zeros to a multiple of 16 byt
 
 ## Placing, as a program
 
-The program below is all of the first two steps. It knows nothing of words or operands. For each instruction it needs six things: its size, whether it is padding and to what, whether it leaves (`B`, `RET`, `ERET`), its goal if it is a branch, the 14 or 19 bits if it is one that may be replaced, and the constant that it needs. The site's check runs it with the formulas of the reference page, and compares the bytes with those of `glossasm` and of the compiler.
+The program below is all of the first two steps. It knows nothing of words or operands. For each instruction it needs six things: its size, whether it is padding and to what, whether it leaves (`B`, `RET`, `ERET`), its goal if it is a branch, the 14 or 19 bits if it is one that may be replaced, and the constant that it needs. The fields `scratch`, `again` and `mark` are not used here, but in [the last step](#where-the-program-may-be-stopped). The site's check runs it with the formulas of the reference page, and compares the bytes with those of `glossasm` and of the compiler.
 
 {{code docs/internals/gen/arm64enclayout.gl Arm64enclayoutOne}}
 
@@ -325,7 +329,7 @@ The offset of the relocation is the pc of the first word, the symbol is that of 
 **Two instructions or three.** The row for a load from a symbol says 12 bytes: `ADRP`, `ADD`, load. The load can do the addition itself if the place in the page is a multiple of its size, and then the size is 8. The size of the address is not known, but this much of it is:
 
 1. The number that is added to the symbol must be a multiple of the size.
-2. If the symbol has an alignment that is known, it must be at least the size. If none is set, the linker chooses one that is large enough for an object of that size, and all is well.
+2. If the symbol's record has an alignment, it must be at least the size. If it has none, which is a 0, the linker chooses one that is large enough for an object of that size, and all is well.
 
 The answer is needed twice, for the size of the row and for the words. Ask one function both times. If the two disagree, every pc after the instruction is wrong, and every branch over it goes to the wrong place.
 

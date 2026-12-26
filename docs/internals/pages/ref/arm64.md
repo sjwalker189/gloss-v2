@@ -183,7 +183,7 @@ These are examples of the limits that the formulas state with `must`. Both the a
 
 ## What the assembler does not check
 
-These instructions are wrong, and the assembler of the tree accepts them. A rebuild should refuse them, as the formulas do. In the second column are the words that the assembler makes, in the last the opcodes for which it is so. The lines were found by trying every opcode with the operands of all rows, and every vector opcode with all arrangements, and by reading the words back with LLVM's disassembler. Other limits, of constants in instructions that have few forms, were tried one by one. There may be more.
+These instructions are wrong, and the assembler of the tree accepts them. A rebuild should refuse them, as the formulas do. In the second column are the words that the assembler makes, in the last the opcodes for which it is so. The lines were found by trying every opcode with the operands of all rows, and every vector opcode with all arrangements, and by reading the words back with LLVM's disassembler. A second assembler, written from these pages, then made 270,000 instructions with random operands. Its words were the same, and what it refused and `glossasm` took had one of the reasons below. Other limits, of constants in instructions that have few forms, were tried one by one. There may be more.
 
 {{check arm64-unchecked}}
 
@@ -234,4 +234,4 @@ These instructions are wrong, and the assembler of the tree accepts them. A rebu
 | `LDXP (R1), (F4, F5)` | `c87f1424` | `LDXP LDXPW LDAXP LDAXPW` | The same |
 | `CASPD (F2, F3), (R1), (F6, F7)` | `48227c26` | `CASPD CASPW` | The same |
 
-In one place it is the other way round: the assembler refuses a load or store that is right. An offset of more than 32 bits stands after the code, but is examined by its lower 32 bits. `MOVD 0x100000008(R1), R2` is refused for its 8, and `MOVD 0x112345678(R1), R2` is taken. And an index with a shift of 0, `VLD1.P (R1)(R2<<0), [V1.B16]`, is refused, though it says no more than `(R2)`.
+In two places it is the other way round: the assembler refuses a load or store that is right. An offset of more than 32 bits stands after the code, but is examined by its lower 32 bits. `MOVD 0x100000008(R1), R2` is refused for its 8, and `MOVD 0x112345678(R1), R2` is taken. And an index with a shift of 0, `VLD1.P (R1)(R2<<0), [V1.B16]`, is refused, though it says no more than `(R2)`.

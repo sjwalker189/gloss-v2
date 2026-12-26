@@ -350,7 +350,7 @@ if to.SP || reg.SP {
 
 ```arm64-def | Whether a constant takes more than one instruction to load, as the rows of cases 13 and 28 promise. With `ZR` in a place that the shorter rows keep for `RSP`, as in `CMP $1, ZR`, a smaller constant comes to them too: [the assembler takes it](arm64.md#what-the-assembler-does-not-check). `load` has no answer for 0 and -1, and is not asked.
 def long(class) {
-	width(REG) == 32 || class in [ADDCON2, MOVCON2, MOVCON3, VCON]
+	width(REG) == 32 || class in [ADDCON, ADDCON2, MOVCON2, MOVCON3, VCON]
 }
 ```
 
@@ -1203,6 +1203,8 @@ word IMM[NOOP] | 32<<5 | (match from { C => 1, J => 2, JC => 3 })<<6
 ```
 
 ## Two programs
+
+`bitmask` looks for the pattern by trying them all. [The chapter](../arm64enc/layout.md#patterns-of-bits) has a faster way, with the same result. `load` is [the six lines](../arm64enc/layout.md#any-constant) that the chapter explains. It is not asked for 0 or -1.
 
 {{code docs/internals/gen/arm64operands.gl arm64operandsBitmask}}
 
