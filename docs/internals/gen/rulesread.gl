@@ -1,0 +1,236 @@
+// Copyright 2015 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Reading the rewrite rules, rules/text/*.rules, for the reference pages:
+// each rule as it is written, the comment above it, and what it is when
+// its alternatives are written out. rules/README.md has the notation. The
+// rule compiler, rules/compile, reads the same files with code of its own;
+// rulesback.gl holds what the pages show to it.
+
+import std.fs;
+import std.regex;
+import std.text;
+
+// A RulesreadRule is one rule as written.
+struct RulesreadRule {
+	line: int, // of the file, where it starts
+	text: string, // the rule in one line, with one space where there are more
+	lines: string, // the same as it is shown, over lines if it is long
+	comment: string, // the comment above the rules that it is one of
+	block: int, // rules without an empty line or a comment between them have one number
+	each: List<RulesreadOne>, // it with its alternatives written out
+}
+
+// A RulesreadOne is a rule after its alternatives are written out.
+struct RulesreadOne {
+	left: RulesreadTerm,
+	cond: string,
+}
+
+// A RulesreadTerm is one side of a rule or a part of it: an operation, or
+// a name or code, which has no op.
+struct RulesreadTerm {
+	name: string, // x in x:(Op ...), or the name or code itself
+	op: string,
+	typ: string,
+	auxInt: string,
+	aux: string,
+	args: List<RulesreadTerm>,
+}
+
+impl RulesreadRule {
+	// roots returns the operations that the rule is for, each once.
+	fn roots(self) List<string> {
+		var out: List<string> = [];
+		for e in self.each {
+			if !out.contains(e.left.op) {
+				out.push(e.left.op);
+			}
+		}
+		return out;
+	}
+
+	// isRename reports whether the rule only changes the operation.
+	fn isRename(self) bool {
+		return self.text.contains(" ...) => (");
+	}
+}
+
+// rulesreadTakenOut is a rule that is a comment.
+const rulesreadTakenOut = regex.must(`^\([A-Z].*[-=]>`);
+
+// rulesreadFile returns the rules of a file, in order.
+fn rulesreadFile(root: string, name: string) Result<List<RulesreadRule>, string> {
+	val file = `docs/internals/rules/text/${name}.rules`;
+	val src = sourceOf(root, file)?;
+	var out: List<RulesreadRule> = [];
+	var rule = ""; // what is read of the rule so far
+	var shown: List<string> = []; // its lines
+	var at = 0;
+	var comment: List<string> = [];
+	var block = 0;
+	var fresh = true; // the next rule starts a block
+	for i, line in src.lines().collect() {
+		if line.startsWith("import ") {
+			continue;
+		}
+		val code, said = match line.cut("//") {
+			Some((a, b)) => (a, b.trimPrefix(" ").trimEnd()),
+			None => (line, ""),
+		};
+		if code.trim() == "" {
+			if rule != "" {
+				continue;
+			}
+			// A comment belongs to the rules directly under it. A rule that
+			// is a comment is one that was taken out.
+			if said == "" {
+				if line.trim() == "" {
+					comment = [];
+				}
+			} else if !rulesreadTakenOut.matches(said.trim()) {
+				if !fresh {
+					comment = [];
+				}
+				comment.push(said);
+			}
+			fresh = true;
+			continue;
+		}
+		if rule == "" {
+			at = i + 1;
+			if fresh {
+				block++;
+				fresh = false;
+			}
+		}
+		if said != "" {
+			comment.push(said);
+		}
+		rule = rulesreadSpaces(rule + " " + code);
+		// The depth shows what is an argument of what.
+		val before = code[:len(code) - len(code.trimStart())];
+		shown.push(before.replace("\t", "  ") + rulesreadSpaces(code));
+		if text.count(rule, "(") != text.count(rule, ")") || !rule.contains("=>") || rule.endsWith("=>") {
+			continue;
+		}
+		val each = rulesreadExpand(rule).mapErr(e => `${file}:${at}: ${e}`)?;
+		out.push(RulesreadRule(line: at, text: rule, lines: rulesreadLines(rule, shown), comment: text.join(comment, "\n"), block: block, each: each));
+		rule = "";
+		shown = [];
+		if said != "" {
+			_ = comment.pop();
+		}
+	}
+	if rule != "" {
+		return Err(`${file}:${at}: a rule that does not end`);
+	}
+	return Ok(out);
+}
+
+// rulesreadSpaces leaves one space where there are more, and none just
+// inside parentheses and brackets.
+fn rulesreadSpaces(s: string) string {
+	return text.join(s.words(), " ").replace("( ", "(").replace(" )", ")");
+}
+
+// rulesreadLines is a rule as the pages show it. One over several lines
+// keeps them, and a long line is broken before its condition and before
+// its result.
+fn rulesreadLines(rule: string, lines: List<string>) string {
+	if len(lines) > 1 {
+		return text.join(lines, "\n");
+	}
+	if len(rule) <= 96 {
+		return rule;
+	}
+	val left, right = rule.cut(" => ").unwrap((rule, ""));
+	return (match left.cut(" && ") {
+		Some((m, c)) => m + "\n&& " + c,
+		None => left,
+	}) + "\n=> " + right;
+}
+
+const rulesreadChoice = regex.must(`\(\w+(\|\w+)+\)`);
+
+// rulesreadChoices finds the lists (8|16|32) of one side of a rule, by
+// their places. In [ ] the bar is an operator.
+fn rulesreadChoices(side: string) List<(int, int, List<string>)> {
+	var out: List<(int, int, List<string>)> = [];
+	for m in rulesreadChoice.findAll(side) {
+		if text.count(side[:m.start], "[") == text.count(side[:m.start], "]") {
+			out.push((m.start, m.end, side[m.start + 1:m.end - 1].split("|").collect()));
+		}
+	}
+	return out;
+}
+
+// rulesreadExpand writes the alternatives of a rule out: the first of
+// each list together, then the second of each. Only the left side and the
+// condition are kept.
+fn rulesreadExpand(rule: string) Result<List<RulesreadOne>, string> {
+	val before, right = rule.cut("=>").unwrap((rule, ""));
+	val left, cond = before.cut("&&").unwrap((before, ""));
+	val lists = rulesreadChoices(left);
+	val n = lists.concat(rulesreadChoices(right)).first().map(l => len(l.2)).unwrap(1);
+	var out: List<RulesreadOne> = [];
+	for i in n {
+		var s = "";
+		var done = 0;
+		for l in lists {
+			s += left[done:l.0] + l.2.get(i).okOr("lists of alternatives of different lengths")?;
+			done = l.1;
+		}
+		out.push(RulesreadOne(left: rulesreadTerm((s + left[done:]).trim())?, cond: cond.trim()));
+	}
+	return Ok(out);
+}
+
+// rulesreadTerm reads one side of a rule.
+fn rulesreadTerm(s: string) Result<RulesreadTerm, string> {
+	var t = RulesreadTerm(name: s, op: "", typ: "", auxInt: "", aux: "", args: []);
+	val before, _ = s.cut("(").unwrap((s, ""));
+	val name, _ = before.cut(":").unwrap(("", ""));
+	val body = if name == "" { s } else { s[len(name) + 1:].trim() };
+	if !body.startsWith("(") {
+		return Ok(t);
+	}
+	t.name = name;
+	for i, p in rulesreadPieces(body[1:len(body) - 1])? {
+		val inside = p[1:max(1, len(p) - 1)].trim();
+		match p[0] {
+			_ if i == 0 => t.op = p,
+			'<' => t.typ = inside,
+			'[' => t.auxInt = inside,
+			'{' => t.aux = inside,
+			_ => t.args.push(rulesreadTerm(p)?),
+		}
+	}
+	return Ok(t);
+}
+
+// rulesreadPieces splits what is inside an expression at the spaces that
+// are in no brackets and after no name's colon.
+fn rulesreadPieces(s: string) Result<List<string>, string> {
+	var out: List<string> = [];
+	var first, depth = 0, 0;
+	var open, close: byte = 0, 0;
+	for var i = 0; i < len(s); i++ {
+		if depth > 0 {
+			depth += if s[i] == open { 1 } else if s[i] == close { -1 } else { 0 };
+		} else if val Some(k) = "([{<".indexOf(string(rune(s[i]))) {
+			open, close, depth = s[i], ")]}>"[k], 1;
+		} else if s[i] == ' ' && s[i - 1] != ':' {
+			out.push(s[first:i]);
+			first = i + 1;
+		}
+	}
+	if depth > 0 {
+		return Err(`a bracket that is not closed: ${s}`);
+	}
+	out.push(s[first:]);
+	return Ok(out);
+}

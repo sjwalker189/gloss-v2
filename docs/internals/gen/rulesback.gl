@@ -1,0 +1,179 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Are the rules on the pages the compiler's? Someone who copies them has
+// only the pages, so the check does the same: it takes the rules out of
+// the pages' HTML, in reading order, and gives them to the rule compiler.
+// The code must be the same as that of rules/text, which rules/check holds
+// to the compiler's own rewrite*.gl.
+
+import std.fs;
+import std.process;
+import std.text;
+
+fn rulesbackWhole(s: *Site) Result<List<string>, string> {
+	var wrong: List<string> = [];
+	val places = rulesPlaces(s);
+	for name in rulesNames {
+		val f = rulesOf(s, name)?;
+		var on: Map<int, string> = {}; // the page of a rule, by its place
+		var last: Map<string, (int, string)> = {}; // of each operation
+		for p in places {
+			if p.pick.file != name {
+				continue;
+			}
+			for i in p.pick.places {
+				val r = f.rules[i];
+				if on.get(i).isSome() {
+					wrong.push(`pages/${p.page.file}.md: a rule of ${name} is there twice, first on pages/${on[i]}.md: ${r.text}`);
+					continue;
+				}
+				on[i] = p.page.file;
+				for o in r.roots() {
+					val before, page = last.get(o).unwrap((-1, p.page.file));
+					if before > i {
+						wrong.push(`pages/${p.page.file}.md: ${o}: the rule of line ${r.line} of ${name}.rules comes after that of line ${f.rules[before].line}: ${r.text}`);
+					}
+					if page != p.page.file && name != "simdAMD64" {
+						wrong.push(`pages/${p.page.file}.md: ${o} has rules of ${name} on pages/${page}.md too`);
+					}
+					last[o] = (i, p.page.file);
+				}
+			}
+		}
+		for i, r in f.rules {
+			if on.get(i).isNone() {
+				wrong.push(`the rule of line ${r.line} of ${name}.rules is on no page: ${r.text}`);
+			}
+		}
+	}
+	wrong.push(...rulesbackBare(s));
+	wrong.push(...rulesreachTry());
+	wrong.push(...rulesbackFacts(s)?);
+	val all = rulesNames.flatMap(n => rulesOf(s, n).map(f => f.rules).unwrap([])).collect();
+	for w in rulesWrong {
+		if !all.any(r => r.text.startsWith(w.0)) {
+			wrong.push(`gen/rules.gl: rulesWrong has a rule that is not there any more: ${w.0}`);
+		}
+	}
+	if len(wrong) > 0 {
+		return Ok(wrong);
+	}
+	return rulesbackCompile(s, places);
+}
+
+// rulesbackBare returns the groups of rules without a word above them on
+// what they are for.
+fn rulesbackBare(s: *Site) List<string> {
+	var wrong: List<string> = [];
+	for p in s.pages {
+		var said = false;
+		for b in p.blocks {
+			match b {
+				Para(_) => said = true,
+				Items(_, _) => said = true,
+				Directive(name, args) => {
+					if name == "rules" && !said {
+						wrong.push(`pages/${p.file}.md: nothing is said above {{rules ${args}}}`);
+					}
+					said = false;
+				},
+				_ => said = false,
+			}
+		}
+	}
+	return wrong;
+}
+
+// rulesbackFacts holds to the compiler what the marks "never applies" are
+// built on: registers and pointers have 8 bytes on both machines, and the
+// operations of rulesUnmade are made by nothing but rules.
+fn rulesbackFacts(s: *Site) Result<List<string>, string> {
+	var wrong: List<string> = [];
+	val config = sourceOf(s.root, "compiler/lib/backend/ssa/config.gl")?;
+	val sizes = config.lines().map(l => l.trim()).filter(l => l.startsWith("c.ptrSize =") || l.startsWith("c.regSize =")).collect();
+	if len(sizes) != 4 || sizes.any(l => !l.endsWith("= 8;")) {
+		wrong.push(`gen/rules.gl: the sizes of pointers and registers in config.gl are not 8 on both machines: ${text.join(sizes, " ")}`);
+	}
+	var read = 0;
+	for dir in ["ssa", "ssagen"] {
+		for e in fs.list(fs.join(s.root, "compiler/lib/backend", dir)).collect().mapErr(e => e.error())? {
+			if !e.name.endsWith(".gl") || e.name.startsWith("rewrite") && e.name != "rewrite.gl" || e.name == "opGen.gl" {
+				continue;
+			}
+			read++;
+			val src = sourceOf(s.root, `compiler/lib/backend/${dir}/${e.name}`)?;
+			for u in rulesUnmade {
+				if src.contains("op" + u.0) || src.contains("opAMD64" + u.0) || src.contains("opARM64" + u.0) {
+					wrong.push(`gen/rules.gl: rulesUnmade has ${u.0}, which ${dir}/${e.name} names`);
+				}
+			}
+		}
+	}
+	return Ok(if read < 50 { ["gen/rulesback.gl: the source of the back end is not where it was"] } else { wrong });
+}
+
+// rulesbackCompile compares what the rule compiler makes of the pages with
+// what it makes of rules/text.
+fn rulesbackCompile(s: *Site, places: List<RulesPlace>) Result<List<string>, string> {
+	return fs.withTempDir(dir => rulesbackIn(s, places, dir)).mapErr(e => e.error())?;
+}
+
+fn rulesbackIn(s: *Site, places: List<RulesPlace>, dir: string) Result<List<string>, string> {
+	val io = (e: fs.Error) => e.error();
+	for d in ["text", "of-pages", "of-text", "bin"] {
+		fs.mkdir(fs.join(dir, d)).mapErr(io)?;
+	}
+	for name in rulesNames {
+		val f = rulesOf(s, name)?;
+		val was = sourceOf(s.root, `docs/internals/rules/text/${name}.rules`)?;
+		var out = text.Builder();
+		for l in was.lines().filter(l => l.startsWith("import ")) {
+			out.addLine(l);
+		}
+		for p in places.filter(p => p.pick.file == name) {
+			for r in rulesbackRules(rulesHtml(f, p.pick, p.heading)) {
+				out.addLine(r);
+			}
+		}
+		fs.write(fs.join(dir, "text", name + ".rules"), out.string()).mapErr(io)?;
+	}
+	val rules = fs.join(s.root, "docs/internals/rules");
+	for e in fs.list(fs.join(rules, "ops")).collect().mapErr(io)? {
+		fs.mkdir(fs.join(dir, "ops")).mapErr(io)?;
+		fs.write(fs.join(dir, "ops", e.name), fs.readText(e.path).mapErr(io)?).mapErr(io)?;
+	}
+	val program = fs.join(dir, "bin", "compile");
+	process.command("gloss", "build", "-o", program, "./compile").dir(rules).run().mapErr(e => e.error())?;
+	process.command(program, fs.join(dir, "of-pages")).dir(dir).run().mapErr(e => "the rule compiler, given the rules of the pages: " + e.error())?;
+	process.command(program, fs.join(dir, "of-text")).dir(rules).run().mapErr(e => e.error())?;
+	var wrong: List<string> = [];
+	val made = fs.list(fs.join(dir, "of-text")).collect().mapErr(io)?;
+	for e in made {
+		val a = fs.readText(e.path).mapErr(io)?;
+		val b = fs.readText(fs.join(dir, "of-pages", e.name)).mapErr(io)?;
+		if a != b {
+			val want, got = a.split("\n").collect(), b.split("\n").collect();
+			var at = 0;
+			for at < len(want) && got.get(at) == Some(want[at]) {
+				at++;
+			}
+			wrong.push(`${e.name}:${at + 1}: the rules of the pages make "${got.get(at).unwrap("").trim()}" where those of rules/text make "${want.get(at).unwrap("").trim()}"`);
+		}
+	}
+	return Ok(if len(made) == 0 { ["the rule compiler made nothing"] } else { wrong });
+}
+
+// rulesbackRules takes the rules out of a table's HTML: what a reader sees
+// in the code of each row.
+fn rulesbackRules(html: string) List<string> {
+	var out: List<string> = [];
+	for part in html.split("<code>").skip(1) {
+		val code = part.cut("</code>").unwrap((part, "")).0;
+		out.push(code.replace("<b>", "").replace("</b>", "").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&"));
+	}
+	return out;
+}

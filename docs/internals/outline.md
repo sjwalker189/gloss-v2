@@ -1547,10 +1547,10 @@ A chapter teaches the shape of a table and how to read it. R.1, R.19 and R.32 ar
 | R.12 | General SSA operations | 455 in the old source, 2,012 in the table with vectors | `rules/ops/{generic,simdgeneric}.ops; history genericOps.go for what it computes` | one line: name, arguments, result type, aux, flags, what it computes | script, compared field by field with opcodeTable; what it computes by hand, and run |
 | R.13 | arm64 operations | 660 | `rules/ops/{ARM64,simdARM64}.ops, ssa/opGen.gl for registers and instruction; history ARM64Ops.go for what it computes` | as R.12, with the registers and the instruction | script; what it computes by hand, and run |
 | R.14 | amd64 operations | 3,785, most of them vectors | `rules/ops/{AMD64,simdAMD64}.ops, ssa/opGen.gl for registers and instruction; history AMD64Ops.go for what it computes` | as R.13 | script; what it computes by hand, and run; vectors apart |
-| R.15 | General rules | 1,656 (1,015 before alternatives expand) | `rules/text/generic.rules` | rule notation of 4.6, by root operation and topic; the 21 that never apply marked | script |
-| R.16 | Rules for aggregates and division | 47, 129, 32, 29 | `rules/text/{dec,dec64,divisible,divmod}.rules` | as R.15; dec64 and 8 of the 29 in divmod are for 32-bit machines, marked unused | script |
+| R.15 | General rules | 1,656 (1,015 before alternatives expand) | `rules/text/generic.rules` | rule notation of 4.6, by root operation and topic; those that never apply marked, 68 when written out | script |
+| R.16 | Rules for aggregates and division | 47, 129, 32, 29 | `rules/text/{dec,dec64,divisible,divmod}.rules` | as R.15; dec64 and 8 of the 29 in divmod are for 32-bit machines, and one more of divmod is never reached: marked | script |
 | R.17 | arm64 rules | 1,417 and 508 renames, 82 late | `rules/text/{ARM64,ARM64latelower,simdARM64}.rules` | as R.15 | script |
-| R.18 | amd64 rules | 4,961 and 1,131 renames, 33 and 9 late | `rules/text/{AMD64,AMD64latelower,AMD64splitload,simdAMD64}.rules` | as R.15; the 2,757 vector rules on a page of their own | script |
+| R.18 | amd64 rules | 4,961 and 1,131 renames, 33 and 9 late | `rules/text/{AMD64,AMD64latelower,AMD64splitload,simdAMD64}.rules` | as R.15; the 2,757 vector rules on four pages of their own | script |
 | R.19 | Passes and their order | 59 and 42 | `ssa/compile.gl` | name, function, required, off, must follow | script |
 | R.20 | Intrinsics | as intrinsics_test.gl | `ssagen/intrinsics.gl` | package.function, machines, operation or recipe | list by script, recipes by hand |
 | R.21 | arm64 instructions | about 550 rows | `obj/arm64/{asm7,a.out}.gl` | opcodes sharing a row, operand classes, case, size; base words; a bit-field formula for each case | rows by script, formulas by hand; checked by assembling one of each |
@@ -1582,7 +1582,8 @@ Found out for this plan, by reading the source or by running it:
 - `-N` runs 26 passes and the full list runs 56 for `area`; with every package built `-N -l` the program still prints "total 15.14".
 - The coverage phase has nothing to do because the build command never passes a coverage configuration. The `b.Loop` phase looks for a package path, "testing", that no Gloss package has.
 - Two amd64 vector rules are not Go's: `(KORB ...` and `(KORW ...` of `rules/text/simdAMD64.rules`, which turn "x is a NaN or y is a NaN" into one comparison. Go has them for `KANDB` and `KANDW`, where they are wrong. Nothing in the tree makes these operations.
-- 158 of the 8,395 rules never apply in Gloss: 129 in `dec64`, 8 in `divmod` and 20 in `generic` are for machines of 32 bits, and one in `generic` looks for a package `unique`. There may be more for other reasons.
+- Of the 5,539 rules that are not for vectors, 232 never apply in Gloss: 157 are for machines of 32 bits, and R.15 to R.18 mark the others with the reason. There may be more.
+- One arm64 rule is wrong, in Go's text too: `(CSINV [cc] _ y flag) && ccARM64Eval(cc, flag) < 0 => (Not y)`, `compiler/lib/backend/ssa/rewriteARM64.gl:6110`, has to give `(MVN y)`. A program can meet it. R.17 marks it.
 
 Not settled: how the Linux builds behave when run; the number of grammar rules and of diagnostics, which are estimates.
 

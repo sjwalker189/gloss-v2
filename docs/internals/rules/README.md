@@ -27,11 +27,11 @@ be false there, and `scripts/check-generated.sh` refuses it. Then run
 
 | File | Rules as written | Written out | Renames | Applied by the pass |
 | --- | --- | --- | --- | --- |
-| `generic` | 1,015 | 1,656 | 0 | "opt", "middle opt" and "late opt", for every machine; 21 of the rules never apply (below) |
+| `generic` | 1,015 | 1,656 | 0 | "opt", "middle opt" and "late opt", for every machine; some of the rules never apply (below) |
 | `dec` | 47 | 47 | 0 | "decompose builtin": strings, lists, interfaces |
 | `dec64` | 118 | 129 | 1 | machines with registers of 32 bits: none in Gloss, so never |
 | `divisible` | 20 | 32 | 0 | "divisible": `x % c == 0` |
-| `divmod` | 29 | 29 | 0 | "divmod": division by a constant; 8 of the rules never apply (below) |
+| `divmod` | 29 | 29 | 0 | "divmod": division by a constant; 9 of the rules never apply (below) |
 | `ARM64`, `simdARM64` | 1,222 and 436 | 1,417 | 508 | "lower" for arm64 |
 | `ARM64latelower` | 69 | 82 | 0 | "late lower" for arm64 |
 | `AMD64`, `simdAMD64` | 1,004 and 3,769 | 4,961 | 1,131 | "lower" for amd64 |
@@ -55,8 +55,13 @@ have:
 
 One more rule of `generic` waits for a call of `unique.Make`, and the tree
 has no package `unique`. This list was made by searching the conditions for
-the size of registers and pointers and for the names of functions; there may
-be others that never apply for another reason.
+the size of registers and pointers and for the names of functions.
+
+The site's pages with the rules mark these and what `gen/rules.gl` finds
+besides: two rules of `generic` for the race detector, one for `Mul32uhilo`,
+which only the rules of `dec64` make, those for `VPTEST` in `AMD64`, and 55
+rules, written out, that an earlier rule for the same operation keeps from
+ever being reached. There may be more.
 
 **Two rules that are not Go's.** `(KORB (VCMPPD512 ...` and `(KORW
 (VCMPPS512 ...` of `simdAMD64` turn "x is a NaN or y is a NaN" into one
