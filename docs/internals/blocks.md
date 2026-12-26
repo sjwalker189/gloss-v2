@@ -84,3 +84,14 @@ is held to is in the last column.
 | `regalloc-uses` | directive | the distances to the next use | the same |
 | `pkgbits` | stage | `pkgbits marked SECTION N`: an element of a file with markers | the export data |
 | `pkgbitsmove` | stage | the steps that make export data from the unit | export data, equal to the compiler's |
+| `btypes-hashes` | check | a type, its text for symbols, and its hash | the back end's own functions, called by `running/btypesprobe.gl` |
+| `btypes-inlined` | check | bases, positions and inlined calls, and the positions that come of them | the same |
+| `btypes-kinds` | check | every kind of type of the back end, with its number | the source |
+| `btypes-layouts` | check | a type, and columns of what is worked out of it: `Size`, `Alignment`, `Offsets`, `Class`, `Pointers`, `Words`, `Whole registers`, `Float registers`, `In an interface`. `gen/btypestables.gl` says how types are written | the back end's own functions |
+| `btypes-marks` | check | the marks of a position | the source |
+| `btypes-masks` | check | a type of `running/btypes.gl`, its words that are pointers, and the mask | the descriptor in the object file |
+| `btypes-pairs` | check | two types, whether they are identical, and by the strict rule | the back end's own functions |
+| `btypes-texts` | check | a type, and its three texts | the same |
+| `btypes-words` | check | a line, a column and marks, the place, and how it is printed | the same |
+| `backsteps` | stage | `backsteps TYPE`: the steps that work out the size of a type of `gen/btypestables.gl` | a program that does what the page says, held to the back end's |
+| `backtype` | stage | `backtype NAME...`: types of a program as the back end has them, with sizes, classes and fields | the back end, which reads the program's unit |
