@@ -162,6 +162,8 @@ These are examples of the limits that the formulas state with `must`. Both the a
 | `CASPD (F4, F5), (R9), (R14, R15)` | and is of general registers |
 | `LDXP (R9), (F4, F5)` | so is this one |
 | `MOVD (ZR), R1` | `ZR` cannot be a base: its number, 31, is that of `RSP` there |
+| `MOVD $0x3000000000(ZR), R4` | nor that of an address |
+| `ADD RSP<<7, R1, R4` | nor can `RSP` be shifted or widened |
 | `MOVD (R9)(RSP), R1` | nor `RSP` an index: there 31 is `ZR` |
 | `VLD1.P (R9)(ZR), [V1.B16]` | after `.P` 31 means "by what is loaded" |
 | `MOVD $(R1)(R2), R3` | no instruction adds an index to an address |

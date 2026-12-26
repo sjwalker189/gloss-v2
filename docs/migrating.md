@@ -787,8 +787,8 @@ names its line.
 - **Pairs** of `LDXP`, `STXP` and `CASPD` and their like are of general
   registers. `RSP` in one was `ZR`, and `F4` was `R4`.
 - **`ZR` as a base** was `RSP`, and `RSP` as an index was `ZR`: `MOVD (ZR),
-  R1` and `MOVD (R9)(RSP), R1` are errors, and so is `VLD1.P (R9)(ZR), …`,
-  which moved the base by the size of the list.
+  R1`, `MOVD $8(ZR), R1` and `MOVD (R9)(RSP), R1` are errors, and so is
+  `VLD1.P (R9)(ZR), …`, which moved the base by the size of the list.
 - **An index** beside an address or a named place was dropped: `MOVD
   $(R1)(R2), R3` was `MOVD R1, R3`. Use `ADD`. A shift of the index in
   `VLD1.P (R1)(R2<<1), V1.B[1]` and in `VST1.P` was dropped too.

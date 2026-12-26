@@ -16,9 +16,9 @@ A row of the table of [arm64 instructions](arm64.md) ends in a number, its **cas
 | a general register | `R1`, `RSP`, `ZR` | `.SP` and `.ZR`: is it this one? `.R`: is it a general register at all? |
 | memory | `8(R1)`, `x-8(SP)`, `·a+4(SB)` | `.base`, the register, absent for a named place. Only a jump can have `ZR` there; `.SP`: is the base `RSP`?; `.off`; `.sym`, the symbol; `.align`, its alignment if one is known |
 | memory with an index, not of a named place | `(R1)(R2.SXTW<<3)` | `.base`, `.SP`; `.index`, which is not `RSP`; `.option`, as for an extended register, absent without a name for it; `.amount`, 0 if none is written |
-| an address as a constant | `$8(R1)`, `$x-8(SP)`, `$·a(SB)` | `.base`, `.off`, `.sym` |
-| a shifted register | `R1<<2` | `.amount`; `.kind` is 0 for `<<`, 1 for `>>`, 2 for `->`, 3 for `@>` |
-| an extended register | `R1.UXTW<<2` | `.amount`; `.option` is 0 to 7 for `UXTB`, `UXTH`, `UXTW`, `UXTX`, `SXTB`, `SXTH`, `SXTW`, `SXTX` |
+| an address as a constant | `$8(R1)`, `$x-8(SP)`, `$·a(SB)` | `.base`, which is not `ZR`; `.off`, `.sym` |
+| a shifted register, which is not `RSP` | `R1<<2` | `.amount`; `.kind` is 0 for `<<`, 1 for `>>`, 2 for `->`, 3 for `@>` |
+| an extended register, which is not `RSP` | `R1.UXTW<<2` | `.amount`; `.option` is 0 to 7 for `UXTB`, `UXTH`, `UXTW`, `UXTX`, `SXTB`, `SXTH`, `SXTW`, `SXTX` |
 | a vector with an arrangement | `V1.H8` | `.T`, the arrangement; `.Q`, 1 if all 128 bits are used; `.size`, the size of an element: 0 for B, 1 for H, 2 for S, 3 for D, 4 for Q |
 | an element | `V1.S[3]` | `.size`; `.i`, the index |
 | a list, of one to four registers in a row, `V0` after `V31`, all with one arrangement, which is not `Q1` | `[V1.B16, V2.B16]` | `.first`, `.count`, `.Q`, `.size` |
