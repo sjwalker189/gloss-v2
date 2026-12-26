@@ -176,7 +176,7 @@ def high(v, z) {
 }
 ```
 
-```arm64-def | The load of a constant that stands after the code into `R27`, 32 or 64 bits long, and how many bytes it takes there.
+```arm64-def | The load of a constant that stands after the code into `R27`, 32 or 64 bits long, and how many bytes it takes there. If the same value stands there already in the other length, it is used, and the load has that length: see [the pool](../arm64enc/layout.md#the-pool-of-constants).
 def bytes(v) {
 	if 0 <= v && v < 1<<31 { 4 } else { 8 }
 }

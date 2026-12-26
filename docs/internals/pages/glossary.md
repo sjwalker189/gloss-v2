@@ -205,6 +205,9 @@ A term is explained in full where it first appears. This page has a short defini
 | immediate | | 5.11 | A constant inside an instruction. |
 | bit-pattern immediate | logical immediate | 5.11 | arm64's way to write a repeating pattern of ones as 13 bits. |
 | literal pool | constant pool | 5.11 | Constants placed near the code that loads them. |
+| base word | | 5.11 | The word of an arm64 instruction with zeros in all the fields that its operands fill. |
+| zero register | ZR | 5.11 | Number 31 where it is not the stack pointer: it reads as 0 and forgets what is written. |
+| arrangement | | 5.11 | How a vector register is cut into elements: `V1.S4` is four of 32 bits. |
 | veneer | trampoline, stub | 6.7 | A few instructions placed within reach of a call, that jump on to where the call cannot reach. |
 | ModRM | | 5.14 | The byte of an amd64 instruction that names a register and a second operand, in a register or in memory. |
 | SIB | | 5.14 | The byte after ModRM for an address of a base and a scaled index. |
