@@ -140,9 +140,9 @@ With `-d=panic`, or if `GLOSS_ICE_TRACE` is set, a traceback stands in place of 
 
 ## Why it is so
 
-Sorting could be left to whoever reads the messages, if each were a record. It is a text because it was always one, and editors read it as such. The sort is by position and not by text, because the text has the line as a word, and 10 would come before 9.
+The position is kept beside the text, though the text has it too. A sort by text would put the line 10 before the line 9.
 
-The limit of ten is a guess at how many errors one reads before compiling again.
+Ten errors are a habit, and another number would do as well. The source gives no reason for it.
 
 ## How to test your own
 

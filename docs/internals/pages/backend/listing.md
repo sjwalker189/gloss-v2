@@ -79,7 +79,7 @@ A negative offset has its own `-`. With the kind in front of it, this is the who
 | `INDIR` | `*` and place(a) |
 | `CONST` | `$` and place(a) |
 | `FCONST` | `$(`, [the number](#numbers-of-floating-point), `)` |
-| `SCONST` | `$` and the text in quotes, with escapes |
+| `SCONST` | `$` and the text in quotes, [with escapes](#texts) |
 | `REG` | the name of the register, from [the table of its numbers](instructions.md#numbers-of-registers). On arm64 a part of a vector is followed by `[INDEX]`. On amd64, if `offset` is not 0, `$OFFSET,` stands before it, without a blank |
 | `BRANCH` | the name of `sym` and `(SB)`, if there is one. Else the `pc` of the instruction that it leads to, in decimal. Else `OFFSET(PC)` |
 | `TEXTSIZE` | `$LOCALS-ARGS`, or only `$LOCALS` if the size of the arguments is -2147483648 |
@@ -140,6 +140,10 @@ A number has up to 17 digits, which are enough to tell each `f64` from all other
 
 The others are `+Inf.0`, `-Inf.0` and `NaN.0`, by the last step. -0 is `-0.0`. This is the form `%.17g` of C, but for the last step.
 
+### Texts
+
+A text stands between two `"`. In it `"` and `\` get a `\` before them. The bytes 7 to 13 are `\a` `\b` `\t` `\n` `\v` `\f` `\r`. Any other character below 32, the character 127, and each byte that is no part of valid UTF-8 are `\x` and two digits. A character above 127 stands as it is if it can be seen. One that cannot, such as a space that is not the usual one, is `\u` and four digits, or `\U` and eight if four are not enough. The digits are hexadecimal, and the letters among them small.
+
 ### Suffixes
 
 `scond` has eight bits.
@@ -158,7 +162,7 @@ They are for [vectors with masks](../ref/amd64-vex.md), and the compiler's code 
 
 ### Scalable vectors
 
-arm64's scalable vectors have three forms of their own. No program that the compiler makes has them, and a first version leaves them out. Z registers here are those from 8288 to 8319 and from 10240 to 11263.
+arm64's scalable vectors have forms of their own. No program that the compiler makes has them, and a first version leaves them out. Z registers here are those from 8288 to 8319 and from 10240 to 11263.
 
 - A `MEM` with a negative `scale`, or with an `index` where that or `reg` is a Z register. Without an index it is `(VL*N)(REG)`, or `(-VL*N)(REG)` if `offset` is negative, with its amount. With one it is `(REG)(INDEX)`, and if `scale` is negative, the bits 11 to 9 of it say what stands behind `REG`: 1 for `.UXTW`, 2 for `.SXTW`; and then the bits 14 to 12 a shift, `<<N`, if it is not 0.
 - A `REG` with the bit 62 of `offset` set: `[Rn,$i](Pm.T)`, with n in the bits 13 to 9, i in 19 to 14, m in 4 to 0, and T, by the bits 8 to 5, one of `B H S D Q` from 9 on.
