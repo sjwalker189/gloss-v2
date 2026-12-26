@@ -210,7 +210,7 @@ TEXT ·Cas(SB), NOSPLIT, $0-17
 #endif
 	MOVD	R1, R3
 	CASALW	R3, (R0), R2
-	CMP 	R1, R3
+	CMPW	R1, R3
 	CSET	EQ, R0
 	MOVB	R0, ret+16(FP)
 	RET

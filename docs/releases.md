@@ -369,7 +369,9 @@ scripts.
   with two, with a collection at every chance (`GLOSS_GC=1`), and with
   the collector checking its own marking (`GLOSS_DEBUG=gccheckmark=1`);
   the runtime's tests also with the processor's optional instructions
-  off (`GLOSS_DEBUG=cpu.all=off`), for the assembly's other paths.
+  off (`GLOSS_DEBUG=cpu.all=off`), for the assembly's other paths, and
+  compiled with `-d=ssa/intrinsics/off`, for the functions that the
+  compiler makes instructions of.
 - `scripts/runtime-stress.sh`, before a release and after a change to
   the runtime, to `gloss/std/sync` or to how the compiler lays values
   out; about a quarter of an hour. Every test ten times (`-count`) with
