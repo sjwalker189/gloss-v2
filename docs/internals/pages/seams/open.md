@@ -7,7 +7,8 @@ search: How a rebuilt lexer or parser takes the place of the real one inside the
 
 ```graph right | The compiler with a seam opened. The function `scan` asks the program that the variable names, and the parser works on what it prints.
 src -> scan
-scan -> yours -> scan2
+scan -> yours
+yours -> scan2
 scan2 -> parser
 src : main.gl
 scan : scan / SEAM_LEXER is set

@@ -330,7 +330,7 @@ for i from 0 to n - 2:
     swap the entries at i and j
 ```
 
-What this setting shows is worth knowing before you compare anything. The passes are right for any order of the values, but their output is not the same. With the seed 1, {{m seams.shaken1}} of the {{m seams.packages}} packages came out otherwise, and with the seed 2 {{m seams.shaken2}}. So the order of the values in a block is a part of what a pass hands on. A rebuild whose dumps have the right values in another order will not end with the same bytes.
+What this setting shows is worth knowing before you compare anything. The passes are right for any order of the values, but their output is not the same. With the seed 1, {{m seams.shaken1}} of the {{m seams.packages}} packages came out otherwise, and with the seed 2 it was {{m seams.shaken2}}. So the order of the values in a block is a part of what a pass hands on. A rebuild whose dumps have the right values in another order will not end with the same bytes.
 
 ## Where equal entries can be seen
 
@@ -347,7 +347,7 @@ The third row says for how many packages a stable sort will not do. The last one
 
 The heap has two users. [[Placing phis => 4.10]] has a heap only in a function of more than 500 blocks. Its entries are blocks, a deeper block in the tree of [[dominators]] comes first, and blocks of one depth are equal. The order in which the blocks come out is that in which the phis are made and get their numbers. [[Scheduling => 4.18]] has one for each block. Its comparison ends with the numbers of the two values, so no two are equal, and there any priority queue gives the same result.
 
-The unstable sort is called in more than forty places. In about half of them no two entries were ever equal, since the comparison ends with a number or a name that is there once. In these it could be seen, each with the packages that changed when only this one sort was made stable:
+The unstable sort is called in more than forty places. Where the comparison ends with a number or a name that is there once, no two entries are equal, and any sort will do. In these places the choice of the sort could be seen in the output, each with the packages that changed when only this one sort was made stable:
 
 {{check seams-ties}}
 | What is sorted | By | In | Packages |
