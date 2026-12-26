@@ -47,7 +47,7 @@ On amd64 a distance counts from the end of the place, since the processor adds i
 
 `R_ADDROFF` counts from the start of the section. A type descriptor thus needs 4 bytes for a reference to another, and no change if the program is moved. The linker also makes some of 8 bytes, in the debug information. In `R_ARM64_TLS_LE` the 16 is the size of what the system keeps at the start of a thread's block. In `R_TLS_LE` the 8 is the size of the variable, which is the last thing before the block that FS points at.
 
-The limit 32677 is what the source has. The instruction could take 65535, and 32767 may have been meant. The one variable that uses it is at 16.
+The instruction could take a distance up to 65535. The one variable that uses it is at 16.
 
 ## Weak references
 

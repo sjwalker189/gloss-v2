@@ -1,0 +1,129 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ld;
+
+import std.fs;
+import std.process;
+import std.testing;
+
+import compiler.backend.link.loader;
+import compiler.internal.debug.elf;
+import compiler.internal.debug.macho;
+import compiler.internal.objabi;
+
+// buildFor builds a small program for a platform, and returns its path.
+fn buildFor(t: *testing.T, os: string, arch: string) string {
+	val dir = fs.tempDir("glossexecutable").expect("temp dir");
+	t.cleanup(() => { _ = fs.remove(dir, true); });
+	fs.write(fs.join(dir, "main.gl"), "package main;\n\nfn main() {}\n").expect("write main.gl");
+	val app = fs.join(dir, "app");
+	val out = process.command("gloss", "build", "-o", app, "main.gl").dir(dir).env("GLOSS_OS", os).env("GLOSS_ARCH", arch).run().expect("gloss build");
+	if out.code != 0 {
+		t.fatal(`gloss build for ${os}/${arch}: ${out.stderr}`);
+	}
+	return app;
+}
+
+// testElfNotes checks that each note of an executable for Linux is in a
+// segment of its own: a tool that looks at a running program has only the
+// segments. The two notes shared one, which was given the place of the
+// second.
+pub fn testElfNotes(t: *testing.T) {
+	for arch in ["amd64", "arm64"] {
+		val f, err = elf.Open(buildFor(t, "linux", arch));
+		if err != nil {
+			t.fatal(`${err}`);
+		}
+		var notes = 0;
+		for s in f.Sections {
+			if s.SectionHeader.Type != elf.SHT_NOTE {
+				continue;
+			}
+			notes++;
+			val h = s.SectionHeader;
+			var covered = 0;
+			for segment in f.Progs {
+				val p = segment.ProgHeader;
+				if p.Type == elf.PT_NOTE && p.Off == h.Offset && p.Vaddr == h.Addr && p.Filesz == h.Size && p.Memsz == h.Size {
+					covered++;
+				}
+			}
+			if covered != 1 {
+				t.error(`linux/${arch}: ${covered} segments of the type PT_NOTE are the section ${h.Name}, want 1`);
+			}
+		}
+		if notes != 2 {
+			t.error(`linux/${arch}: ${notes} notes, want the build ID's and GNU's`);
+		}
+		f.Close();
+	}
+}
+
+// testMachoStubs checks the size of a stub in the record of the stubs'
+// section: with it, tools find which function a stub is for.
+pub fn testMachoStubs(t: *testing.T) {
+	val app = buildFor(t, "darwin", "arm64");
+	val f, err = macho.Open(app);
+	if err != nil {
+		t.fatal(`${err}`);
+	}
+	val stubs = f.Section("__symbol_stub1").SectionHeader;
+	val pointers = f.Section("__got").SectionHeader;
+	val raw = fs.readBytes(app).expect("read the program");
+	val at = raw.indexOf(Bytes("__symbol_stub1")).expect("the record of the section");
+	val u32At = (i: int) => u64(raw[i]) | u64(raw[i + 1]) << 8 | u64(raw[i + 2]) << 16 | u64(raw[i + 3]) << 24;
+	// (The record's reserved2 is its number at 72.)
+	val size = u32At(at + 72);
+	if size == 0 || stubs.Size / size != pointers.Size / 8 {
+		t.error(`stubs of ${size} bytes in a section of ${stubs.Size}, for ${pointers.Size / 8} pointers`);
+	}
+	f.Close();
+}
+
+// testMachoBindLibrary checks the number of a library in the list of
+// pointers to fill in. One of 16 to 127 lost its upper bits.
+pub fn testMachoBindLibrary(t: *testing.T) {
+	val cases: List<(int, List<byte>)> = [
+		(1, [0x11]),
+		(15, [0x1f]),
+		(16, [0x20, 16]),
+		(127, [0x20, 127]),
+		(128, [0x20, 0x80, 1]),
+		(BIND_SPECIAL_DYLIB_FLAT_LOOKUP, [0x3e]),
+	];
+	for c in cases {
+		val er = loader.ErrorReporter();
+		val bind = loader.newLoader(0, &er).makeSymbolBuilder("bind");
+		machoBindLibrary(bind, c.0);
+		if !matches(bind.data(), c.1) {
+			t.error(`library ${c.0}: ${bind.data()}, want ${c.1}`);
+		}
+	}
+}
+
+// testImportedTwice checks that one name for two functions of shared
+// libraries is an error. runtime had libc_exit for _exit and syscall for
+// exit, and the program got the one that was read first.
+pub fn testImportedTwice(t: *testing.T) {
+	val before = nerrors;
+	defer { nerrors = before; }
+	for c in List<(string, string, bool)>([
+		("_exit", "/usr/lib/libSystem.B.dylib", true),
+		("_exit", "", true),
+		("exit", "/usr/lib/libSystem.B.dylib", false),
+		("_exit", "/usr/lib/libother.dylib", false),
+	]) {
+		val er = loader.ErrorReporter();
+		val ctxt = &Link(loader: loader.newLoader(0, &er));
+		ctxt.Target.headType = objabi.hlinux;
+		val imports = (pkg: string, remote: string, lib: string) => setCgoAttr(ctxt, "", pkg, [["cgo_import_dynamic", "libc_exit", remote, lib]], {});
+		imports("runtime", "_exit", "/usr/lib/libSystem.B.dylib");
+		nerrors = 0;
+		imports("syscall", c.0, c.1);
+		if (nerrors == 0) != c.2 {
+			t.error(`${c.0} of "${c.1}": ${nerrors} errors`);
+		}
+	}
+}
