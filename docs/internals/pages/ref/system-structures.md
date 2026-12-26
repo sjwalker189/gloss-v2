@@ -31,7 +31,7 @@ The structures for signals are on the page [Signals](signals.md#what-the-handler
 
 Offsets and sizes are given once where the machines agree, and else for `linux/arm64 / linux/amd64 / darwin/arm64`. A field whose type differs between the machines has a row for each type. *The whole* is the size of the structure with what is unused at its end; a field without a name, `_`, is left out. The rows are in the order of `linux/arm64`, and those that it does not have come after, so for another machine take the rows that have a number for it, in the order of their offsets.
 
-Two sizes are not those of C. `InotifyEvent` has 20 bytes and not 16, because Gloss gives a list of no length at the end of a structure room of its own; the name begins at 16 in both. And `Log2phys_t` on macOS is wrong: C packs `struct log2phys` to multiples of 4, so its fields are at 0, 4 and 12 and it has 20 bytes. No function in Gloss uses it.
+One size is not that of C. `InotifyEvent` has 20 bytes and not 16, because Gloss gives a list of no length at the end of a structure room of its own; the name begins at 16 in both. C packs `struct log2phys` of macOS to multiples of 4, so `Log2phys_t` has its two numbers of 64 bits as two halves each.
 
 {{table std-fields}}
 
@@ -39,4 +39,4 @@ Two sizes are not those of C. `InotifyEvent` has 20 bytes and not 16, because Gl
 
 Where the site is checked on a machine with a C compiler, a program in C compares with the headers of that system the errors, the numbers of signals, the runtime's constants, the sizes of the runtime's structures that C has too, and the structures of the package `syscall`: the size of each, and the offset and the size of each field. So the check compares only the numbers of the machine it runs on. It was run for all three on 26 December 2026.
 
-Left out are ELAST, the last number of a system, since a newer system has more; fields that only fill up; `RawSockaddrAny`, which C does not have; `Ustat_t` and `Fbootstraptransfer_t`, which the headers have no longer; and `Log2phys_t`.
+Left out are ELAST, the last number of a system, since a newer system has more; fields that only fill up; `RawSockaddrAny`, which C does not have; and `Ustat_t` and `Fbootstraptransfer_t`, which the headers have no longer.

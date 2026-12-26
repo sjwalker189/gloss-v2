@@ -18,7 +18,7 @@ The value is a list, `gctrace=1,schedtrace=1000`. It is read from the left, and 
 
 {{table settings-debug}}
 
-The runtime looks at the variable again when the program changes it. Then only the settings with a *yes* under *Can change later* are taken over, and the list is read from the right, the first of a name being the one that counts. One of these that is not in the new list becomes 0. That is so for `tracebacklabels` too, which is 1 without the variable.
+The runtime looks at the variable again when the program changes it. Then only the settings with a *yes* under *Can change later* are taken over, and the list is read from the right, the first of a name being the one that counts. One of these that is not in the new list has its default again.
 
 `gccheckmark`, a debugging aid, turns `asyncpreemptoff` on, because the stack of a task that was interrupted is read word by word, and what looks like a pointer there counts as one. The second marking could then find an object that is truly dead, and call it a mistake of the first.
 
