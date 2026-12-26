@@ -1,0 +1,695 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// An encoder for amd64, as the reference pages describe it: the pages
+// show its functions. Its tables are the assembler's, and what it does
+// with them is told by the formulas in data/amd64-cases.txt and
+// data/amd64-prefixes.txt, which it reads. It shares no code with the
+// assembler, and x86ex.gl compares the two.
+
+import std.fmt;
+import std.text;
+
+enum X86encKind {
+	Register,
+	Constant, // $7
+	Memory, // 8(AX)(CX*4)
+	Global, // x·y+8(SB)
+	Address, // $x·y+8(SB)
+	Pointer, // *x·y(SB): what is called stands there
+	Branch, // a place in the same function
+	Registers, // [X4-X7]
+}
+
+// An X86encReg is a register: its kind and its number.
+struct X86encReg {
+	kind: string,
+	number: int,
+}
+
+struct X86encOperand {
+	kind: X86encKind,
+	reg: X86encReg = X86encReg(kind: "", number: 0), // the register, the first of a list, or the base
+	index: X86encReg = X86encReg(kind: "", number: 0),
+	scale: int = 1,
+	value: int = 0, // the constant, or the displacement
+	symbol: string = "",
+	distance: int = 0, // of a branch: from the start of the jump to its target
+}
+
+const x86encKinds = [
+	("byte", "AL CL DL BL SPB BPB SIB DIB R8B R9B R10B R11B R12B R13B R14B R15B"),
+	("general", "AX CX DX BX SP BP SI DI R8 R9 R10 R11 R12 R13 R14 R15"),
+	("high", "- - - - AH CH DH BH"),
+	("segment", "ES CS SS DS FS GS"),
+	("thread", "TLS"),
+	("table", "GDTR IDTR LDTR MSW TASK"),
+];
+
+// x86encRegister finds a register by its name.
+fn x86encRegister(name: string) Option<X86encReg> {
+	for k in x86encKinds {
+		if val Some(n) = k.1.words().collect().indexOf(name) {
+			return Some(X86encReg(kind: k.0, number: n));
+		}
+	}
+	for k in [("F", 8), ("M", 8), ("K", 8), ("X", 32), ("Y", 32), ("Z", 32), ("CR", 16), ("DR", 8), ("TR", 8)] {
+		if val Some(rest) = name.cutPrefix(k.0) {
+			if val Ok(n) = int.parse(rest) {
+				if n < k.1 {
+					return Some(X86encReg(kind: k.0, number: n));
+				}
+			}
+		}
+	}
+	return None;
+}
+
+// x86encOperand reads an operand as the assembler's language writes it.
+fn x86encOperand(s: string) Result<X86encOperand, string> {
+	val number = (t: string) => {
+		val neg = t.startsWith("-");
+		val d = t.trimPrefix("-");
+		val sign = if neg { "-" } else { "" };
+		val n = if val Some(h) = d.cutPrefix("0x") { u64.parse(s: h, base: 16).map(v => if neg { -int(v) } else { int(v) }) } else { int.parse(sign + d) };
+		return n.mapErr(_ => `${s}: ${t} is not a number`);
+	};
+	val named = (t: string) => {
+		val body = t.trimSuffix("(SB)");
+		val name, plus = body.cut("+").unwrap((body, "0"));
+		return number(plus).map(n => (name, n));
+	};
+	if val Some(r) = x86encRegister(s) {
+		return Ok(X86encOperand(kind: X86encKind.Register, reg: r));
+	}
+	if s.startsWith("[") {
+		val from, to = s[1:len(s) - 1].cut("-").okOr(s + ": two registers")?;
+		val a = x86encRegister(from).okOr(from)?;
+		val b = x86encRegister(to).okOr(to)?;
+		return if a.kind == b.kind && b.number == a.number + 3 { Ok(X86encOperand(kind: X86encKind.Registers, reg: a)) } else { Err(`${s}: not four registers of a kind`) };
+	}
+	if s.endsWith("(PC)") {
+		return if s == "0(PC)" { Ok(X86encOperand(kind: X86encKind.Branch)) } else { Err(s + ": only a jump to itself is written so here") };
+	}
+	if s.endsWith("(SB)") {
+		val kind, rest = if val Some(r) = s.cutPrefix("$") { (X86encKind.Address, r) } else if val Some(r) = s.cutPrefix("*") { (X86encKind.Pointer, r) } else { (X86encKind.Global, s) };
+		val name, plus = named(rest)?;
+		return Ok(X86encOperand(kind: kind, symbol: name, value: plus));
+	}
+	if val Some(c) = s.cutPrefix("$") {
+		return Ok(X86encOperand(kind: X86encKind.Constant, value: number(c)?));
+	}
+	// disp(BASE)(INDEX*SCALE), each part of which may be missing.
+	var out = X86encOperand(kind: X86encKind.Memory);
+	val parts = s.replace(")", "").split("(").collect();
+	if parts[0] != "" {
+		out.value = number(parts[0])?;
+	}
+	for p in parts[1:] {
+		if val Some((r, by)) = p.cut("*") {
+			out.index = x86encRegister(r).okOr(`${s}: no register ${r}`)?;
+			out.scale = number(by)?;
+		} else {
+			out.reg = x86encRegister(p).okOr(`${s}: no register ${p}`)?;
+		}
+	}
+	return Ok(out);
+}
+
+// x86encOperands reads the operands of an instruction. The name of a
+// function after CALL and JMP is a place, and not what is in memory there.
+fn x86encOperands(name: string, list: List<string>) Result<List<X86encOperand>, string> {
+	var out: List<X86encOperand> = [];
+	for s in list {
+		val o = x86encOperand(s)?;
+		out.push(if o.kind == X86encKind.Global && ["CALL", "JMP"].contains(name) { X86encOperand(...o, kind: X86encKind.Branch) } else { o });
+	}
+	return Ok(out);
+}
+
+// x86encClass is the narrowest class of an operand.
+fn x86encClass(o: X86encOperand) string {
+	val n = o.reg.number;
+	return match o.kind {
+		Constant => {
+			val v = o.value;
+			if v == 0 {
+				"yi0"
+			} else if v == 1 {
+				"yi1"
+			} else if v >= 0 && v <= 3 {
+				"yu2"
+			} else if v >= 0 && v <= 127 {
+				"yu7"
+			} else if v >= 0 && v <= 255 {
+				"yu8"
+			} else if v >= -128 && v <= 127 {
+				"yi8"
+			} else if v >= -1 << 31 && v < 1 << 31 {
+				"ys32"
+			} else if v >= 0 && v < 1 << 32 {
+				"yi32"
+			} else {
+				"yi64"
+			}
+		},
+		Memory => match o.index.kind {
+			"X" => if o.index.number < 16 { "yxvm" } else { "yxvmEvex" },
+			"Y" => if o.index.number < 16 { "yyvm" } else { "yyvmEvex" },
+			"Z" => "yzvm",
+			_ => if o.index == X86encReg(kind: "general", number: 4) { "yxxx" } else { "ym" },
+		},
+		Global => "ym",
+		Address => "yiauto",
+		Pointer => "yindir",
+		Branch => "ybr",
+		Registers => match o.reg.kind {
+			"X" => "yxrEvexMulti4",
+			"Y" => "yyrEvexMulti4",
+			_ => "yzrMulti4",
+		},
+		Register => match o.reg.kind {
+			"byte" => if n == 4 { "yxxx" } else { ["yal", "ycl"].get(n).unwrap("yrb") }, // SPB is no operand
+			"high" => "yrb",
+			"general" => ["yax", "ycx", "yrx", "yrx"].get(n).unwrap("yrl"),
+			"F" => if n == 0 { "yf0" } else { "yrf" },
+			"M" => "ymr",
+			"K" => if n == 0 { "yk0" } else { "yknot0" },
+			"X" => if n == 0 { "yxr0" } else if n < 16 { "yxr" } else { "yxrEvex" },
+			"Y" => if n < 16 { "yyr" } else { "yyrEvex" },
+			"Z" => "yzr",
+			"segment" => ["yes", "ycs", "yss", "yds", "yfs", "ygs"][n],
+			"thread" => "ytls",
+			"table" => ["ygdtr", "yidtr", "yldtr", "ymsw", "ytask"][n],
+			"CR" => if n < 9 { `ycr${n}` } else { "yxxx" },
+			"DR" => `ydr${n}`,
+			_ => `ytr${n}`,
+		},
+	};
+}
+
+// A X86encFound is the line of an instruction's forms that takes its
+// operands, and the place of the line's first byte in the row.
+struct X86encFound {
+	line: int,
+	cursor: int,
+}
+
+// x86encFind goes through the lines in their order. The first whose
+// classes cover the operands' is taken, whatever comes after it.
+fn x86encFind(x: X86, row: X86Row, classes: List<string>, suffix: bool) Option<X86encFound> {
+	var cursor = 0;
+	// A row that starts with 0F has one before the bytes of every line.
+	val more = if row.bytes.get(0) == Some(0x0f) { 1 } else { 0 };
+	for i, l in x.list(row.list) {
+		val fits = x86encFits(x, classes, l.operands);
+		// .Z, .BCST and the like are for EVEX only.
+		if fits && (!suffix || l.zcase.startsWith("zevex")) && !(row.prefix == "px1" && cursor == 0) {
+			return Some(X86encFound(line: i, cursor: cursor));
+		}
+		cursor += l.step + more;
+	}
+	return None;
+}
+
+// An X86encFixup is an address that the linker fills in.
+struct X86encFixup {
+	at: int,
+	size: int,
+	kind: string,
+	symbol: string,
+	add: int,
+}
+
+// An X86encState is an instruction that is being written.
+struct X86encState {
+	out: List<int> = [],
+	rex: int = 0, // the bits of the prefix REX; 0x40 is one without any of W, R, X and B
+	wide: bool = false, // whether VEX or EVEX is there, which have the bits of REX themselves
+	unit: int = 1, // what a displacement of one byte counts in: 1, or the N of EVEX
+	fixups: List<X86encFixup> = [],
+}
+
+const x86encW = 8;
+const x86encR = 4;
+const x86encX = 2;
+const x86encB = 1;
+
+impl X86encState {
+	fn put(&self, bytes: ...int) {
+		for b in bytes {
+			self.out.push(b & 0xff);
+		}
+	}
+
+	// number writes the lowest bytes of a number, the lowest first.
+	fn number(&self, v: int, size: int) {
+		for i in size {
+			self.put(v >> (8 * i));
+		}
+	}
+
+	// extend notes the upper bit of a register's number in REX. The bytes
+	// SPB, BPB, SIB and DIB need a REX with nothing in it: without one
+	// their numbers mean AH, CH, DH and BH.
+	fn extend(&self, r: X86encReg, bit: int) {
+		if r.number & 8 != 0 {
+			self.rex |= 0x40 | bit;
+		}
+		if r.kind == "byte" && r.number >= 4 && r.number < 8 {
+			self.rex |= 0x40;
+		}
+	}
+
+	// fixup is four bytes that the linker fills in, counted from the byte
+	// after them.
+	fn fixup(&self, kind: string, symbol: string, add: int) {
+		self.fixups.push(X86encFixup(at: len(self.out), size: 4, kind: kind, symbol: symbol, add: add));
+		self.number(0, 4);
+	}
+
+	// modrm writes the byte ModRM, and SIB and a displacement if m needs
+	// them. reg is what stands in the middle of ModRM, three bits.
+	fn modrm(&self, m: X86encOperand, reg: int) {
+		val r = (reg & 7) << 3;
+		if m.kind == X86encKind.Register {
+			self.put(3 << 6 | r | m.reg.number & 7);
+			self.extend(m.reg, x86encB);
+			return;
+		}
+		if m.symbol != "" {
+			// Counted from the end of the instruction, RIP.
+			self.put(0 << 6 | r | 5);
+			self.fixup("R_PCREL", m.symbol, m.value);
+			return;
+		}
+		// A segment register, or TLS, is a prefix and not a base.
+		val based = m.reg.kind == "general";
+		val indexed = m.index.kind != "" && m.index.kind != "segment";
+		var sib = 4 << 3; // no index
+		if indexed {
+			sib = [1, 2, 4, 8].indexOf(m.scale).unwrap(0) << 6 | (m.index.number & 7) << 3;
+			self.extend(m.index, x86encX);
+		}
+		if !based {
+			self.put(0 << 6 | r | 4, sib | 5);
+			if m.reg.kind == "thread" {
+				self.fixup("R_TLS_LE", "TLS", m.value);
+			} else {
+				self.number(m.value, 4);
+			}
+			return;
+		}
+		self.extend(m.reg, x86encB);
+		val base = m.reg.number & 7;
+		// 4 in the low bits of ModRM says that SIB follows, so SP and R12
+		// have one always.
+		val short = m.value % self.unit == 0 && m.value / self.unit >= -128 && m.value / self.unit <= 127;
+		val mod = if m.value == 0 && base != 5 { 0 } else if short { 1 } else { 2 };
+		if indexed || base == 4 {
+			self.put(mod << 6 | r | 4, sib | base);
+		} else {
+			self.put(mod << 6 | r | base);
+		}
+		if mod == 1 {
+			self.put(m.value / self.unit);
+		} else if mod == 2 {
+			self.number(m.value, 4);
+		}
+	}
+
+	// vex writes the prefix VEX. fields is the row's byte: W, three bits
+	// for the map of opcodes, L, and two for 66, F3 or F2. The prefix has
+	// R, X, B and vvvv inverted.
+	fn vex(&self, fields: int, m: Option<X86encOperand>, v: Option<X86encOperand>, reg: Option<X86encOperand>) {
+		val high = (r: X86encReg) => if r.kind != "" && r.number & 8 != 0 { 0 } else { 1 };
+		val r = reg.map(o => high(o.reg)).unwrap(1);
+		val x = m.map(o => high(o.index)).unwrap(1);
+		val b = m.map(o => high(o.reg)).unwrap(1);
+		self.wide = true;
+		val table = fields >> 3 & 7;
+		val last = (15 - v.map(o => o.reg.number & 15).unwrap(0)) << 3 | fields & 7;
+		if table == 1 && x == 1 && b == 1 && fields & 0x80 == 0 {
+			self.put(0xc5, r << 7 | last);
+		} else {
+			self.put(0xc4, r << 7 | x << 6 | b << 5 | table, fields & 0x80 | last);
+		}
+	}
+
+	// evex writes the prefix EVEX. The row's first byte has W, two bits for
+	// the map, two for the length and two for 66, F3 or F2; its second says
+	// what a short displacement counts in, and which suffixes are allowed.
+	fn evex(&self, fields: int, more: int, m: Option<X86encOperand>, v: Option<X86encOperand>, reg: Option<X86encOperand>, k: Option<X86encOperand>, suffix: List<string>) Result<void, string> {
+		val bit = (o: Option<X86encReg>, i: int) => if o.map(r => r.number >> i & 1).unwrap(0) == 1 { 0 } else { 1 };
+		val reg1 = reg.map(o => o.reg);
+		val memory = m.map(o => o.kind != X86encKind.Register).unwrap(false);
+		val index = m.map(o => o.index);
+		// A register in the place of memory has its fifth bit in X, which
+		// an index does not need then.
+		val x = if memory { bit(index, 3) } else { bit(m.map(o => o.reg), 4) };
+		val v4 = if memory && index.map(r => r.kind != "general" && r.kind != "").unwrap(false) { bit(index, 4) } else { bit(v.map(o => o.reg), 4) };
+		var length = fields >> 2 & 3;
+		var b = 0;
+		var z = 0;
+		var broadcast = false;
+		for s in suffix {
+			val rounding = ["RN_SAE", "RD_SAE", "RU_SAE", "RZ_SAE"].indexOf(s);
+			val wrong = match s {
+				"Z" => more & 4 == 0 || k.isNone(),
+				"BCST" => more & 0x18 == 0 || !memory,
+				"SAE" => more & 1 == 0 || memory,
+				_ => rounding.isNone() || more & 2 == 0 || memory,
+			};
+			if wrong {
+				return Err(`the suffix ${s} is not for this form`);
+			}
+			if s == "Z" {
+				z = 1;
+				continue;
+			}
+			b = 1;
+			broadcast = s == "BCST";
+			length = rounding.unwrap(length);
+		}
+		self.wide = true;
+		self.unit = if broadcast { 4 * (more >> 3 & 3) } else { 1 << (more >> 5) };
+		self.put(
+			0x62,
+			bit(reg1, 3) << 7 | x << 6 | bit(m.map(o => o.reg), 3) << 5 | bit(reg1, 4) << 4 | fields >> 4 & 3,
+			fields & 0x80 | (15 - v.map(o => o.reg.number & 15).unwrap(0)) << 3 | 1 << 2 | fields & 3,
+			z << 7 | length << 5 | b << 4 | v4 << 3 | k.map(o => o.reg.number).unwrap(0),
+		);
+		return Ok(());
+	}
+
+	// constant writes a number to a general register, in one of three ways.
+	fn constant(&self, to: X86encOperand, v: int, opcode: int) {
+		if v >= 0 && v < 1 << 32 {
+			self.rex = 0;
+			self.put(0xb8 + to.reg.number & 7);
+			self.extend(to.reg, x86encB);
+			self.number(v, 4);
+		} else if v >= -1 << 31 && v < 0 {
+			self.put(0xc7);
+			self.modrm(to, 0);
+			self.number(v, 4);
+		} else {
+			self.put(opcode + to.reg.number & 7);
+			self.extend(to.reg, x86encB);
+			self.number(v, 8);
+		}
+	}
+
+	// double writes a shift of to, by a constant or CL, that is filled in
+	// from another register.
+	fn double(&self, row: List<int>, by: X86encOperand, from: X86encOperand, to: X86encOperand) {
+		var z = row;
+		if z[0] == 0x48 {
+			self.rex |= 0x40 | x86encW;
+			z = z[1:];
+		} else if z[0] == 0x66 {
+			self.put(0x66);
+			z = z[1:];
+		}
+		val fixed = by.kind == X86encKind.Constant;
+		self.put(0x0f, if fixed { z[0] } else { z[1] });
+		self.modrm(to, from.reg.number);
+		self.extend(from.reg, x86encR);
+		if fixed {
+			self.number(by.value, 1);
+		}
+	}
+
+	// jump writes a jump inside a function. A target behind it, or the
+	// jump itself, is known, and the short form is taken if it reaches. A
+	// target ahead is tried with the short form, and all of the function is
+	// assembled again when that turns out not to reach. From then on the
+	// jump is long, even if its target comes nearer.
+	fn jump(&self, name: string, zcase: string, row: List<int>, distance: int) Result<void, string> {
+		val reach = if distance > 0 { distance - 2 - (if name == "JCXZL" { 1 } else { 0 }) } else { distance - 2 };
+		if name != "XBEGIN" && reach >= -128 && reach <= 127 {
+			if name == "JCXZL" {
+				self.put(0x67);
+			}
+			self.put(row[0], reach);
+			return Ok(());
+		}
+		if zcase == "zloop" {
+			return Err("loop too far");
+		}
+		if name == "XBEGIN" {
+			self.put(row[0]);
+		} else if zcase == "zbr" {
+			self.put(0x0f);
+		}
+		self.put(row[1]);
+		self.number(distance - len(self.out) - 4, 4);
+		return Ok(());
+	}
+
+	// finish puts REX in its place: after 66, F2, F3, 67 and the prefixes
+	// of segments, and before all else, 0F among it.
+	fn finish(&self) {
+		if self.rex != 0 && !self.wide {
+			val first = [0x26, 0x2e, 0x3e, 0x64, 0x65, 0x66, 0x67, 0xf2, 0xf3];
+			val at = self.out.findIndex(b => !first.contains(b)).unwrap(len(self.out));
+			self.out.insert(at, 0x40 | self.rex);
+			for i in len(self.fixups) {
+				self.fixups[i].at++;
+			}
+		}
+		// What the linker is told to add is counted from the end of the
+		// field, and the processor counts from the end of the instruction.
+		for i, f in self.fixups {
+			if f.kind == "R_PCREL" {
+				self.fixups[i].add = f.add - (len(self.out) - f.at - 4);
+			}
+		}
+	}
+}
+
+// The X86encRules are the pages' own: the formula of each case, and what
+// each prefix of a row puts before it.
+struct X86encRules {
+	cases: Map<string, string>,
+	prefixes: Map<string, string>,
+}
+
+// x86encSegment is the byte that a memory operand puts first. SS has
+// none: the assembler drops it, and a processor in 64-bit mode would
+// ignore it, as it does those of ES, CS and DS.
+fn x86encSegment(o: X86encOperand) Option<int> {
+	for r in [o.reg, o.index] {
+		if r.kind == "segment" {
+			return if r.number == 2 { None } else { Some([0x26, 0x2e, 0, 0x3e, 0x64, 0x65][r.number]) };
+		}
+		if r.kind == "thread" {
+			return Some(0x64); // on Linux; 0x65 on macOS
+		}
+	}
+	return None;
+}
+
+// x86encode encodes an instruction: its name with the suffixes, and its
+// operands.
+fn x86encode(x: X86, rules: X86encRules, name: string, given: List<X86encOperand>) Result<X86encState, string> {
+	val parts = name.split(".").collect();
+	val row = x.rows.find(r => r.name == parts[0]).okOr(`${parts[0]} is no instruction`)?;
+	val classes = given.map(x86encClass).collect();
+	var given = given.concat();
+	var s = X86encState();
+	for i, o in given {
+		if o.kind == X86encKind.Memory {
+			if o.value < -1 << 31 || o.value >= 1 << 31 {
+				if name != "LEAL" {
+					return Err(`${o.value} is too large for a displacement`);
+				}
+				given[i] = X86encOperand(...o, value: int(i32(o.value))); // its lowest 32 bits
+			}
+			// The assembler looks at the first operand and the last. For
+			// memory between two others the prefix is lost.
+			if i == 0 || i == len(given) - 1 {
+				if val Some(b) = x86encSegment(o) {
+					s.put(b);
+				}
+			}
+		}
+	}
+	val found = match x86encFind(x, row, classes, len(parts) > 1) {
+		Some(f) => f,
+		None => {
+			// The second table is for what the first has no line for.
+			for m in x.moves {
+				if m.name == name && x86encFits(x, classes, m.operands) {
+					s.write(rules, X86encPlan(name: name, zcase: m.zcase, prefix: "", step: 0, narrow: false, suffix: []), m.bytes.concat(), given.concat())?;
+					return Ok(s);
+				}
+			}
+			return Err(`${name}: no line takes these operands`);
+		},
+	};
+	val line = x.list(row.list)[found.line];
+	var ops = given.concat();
+	// The prefix of the row.
+	val before = rules.prefixes.get(row.prefix).okOr(`no rule for the prefix ${row.prefix}`)?;
+	for w in before.words() {
+		match w {
+			"-" => {},
+			"W" => s.rex |= 0x40 | x86encW,
+			"W?" => {
+				if found.cursor >= 8 {
+					s.rex |= 0x40 | x86encW;
+				}
+			},
+			"byte" => {
+				for i in len(ops) {
+					if i == 0 || i == len(ops) - 1 {
+						ops[i] = x86encByte(ops[i]);
+					}
+				}
+			},
+			_ => s.put(int.parse(s: w, base: 16).mapErr(_ => `${row.prefix}: ${w}?`)?),
+		}
+	}
+	// The bytes of the row, from this line's on. A 0F at their start is
+	// written before anything of the case.
+	var z = if found.cursor < len(row.bytes) { row.bytes[found.cursor:].concat() } else { [] };
+	if z.get(0) == Some(0x0f) {
+		s.put(0x0f);
+		z = z[1:].concat();
+	}
+	s.write(rules, X86encPlan(name: row.name, zcase: line.zcase, prefix: row.prefix, step: line.step, narrow: line.operands.first() != Some("yi32"), suffix: parts[1:].concat()), z, ops)?;
+	return Ok(s);
+}
+
+fn x86encFits(x: X86, classes: List<string>, wanted: List<string>) bool {
+	var fits = len(classes) == len(wanted);
+	for i, c in classes {
+		fits = fits && x.covered(c, wanted[i]);
+	}
+	return fits;
+}
+
+// An X86encPlan is what a formula needs besides the operands and the
+// bytes of the row.
+struct X86encPlan {
+	name: string,
+	zcase: string,
+	prefix: string,
+	step: int, // how many bytes of the row are the line's
+	narrow: bool, // whether the line's constant is one byte
+	suffix: List<string>,
+}
+
+impl X86encState {
+	// write does what the formula of a case says, part by part, and puts
+	// the prefix REX in its place. z is the bytes of the row from the
+	// line's first on.
+	fn write(&self, rules: X86encRules, plan: X86encPlan, z: List<int>, ops: List<X86encOperand>) Result<void, string> {
+		var z = z;
+		var ops = ops;
+		val at = (i: int) => z.get(i).unwrap(0);
+		val formula = rules.cases.get(plan.zcase).okOr(`no formula for the case ${plan.zcase}`)?;
+		for part in formula.split("; ") {
+			val what, rest = part.cut("(").unwrap((part, ")"));
+			val args = rest.trimSuffix(")").split(", ").collect();
+			val operand = (i: int) => x86encArgument(args.get(i).unwrap("-"), ops);
+			val first = operand(0);
+			val one = first.unwrap(X86encOperand(kind: X86encKind.Constant));
+			val two = operand(1).unwrap(one);
+			val long = if plan.prefix == "pe" { 2 } else { 4 };
+			match what {
+				"nothing" => {},
+				"op" => self.put(at(0)),
+				"z1" => self.put(at(1)),
+				"z1 of XABORT" => {
+					if plan.name == "XABORT" {
+						self.put(at(1));
+					}
+				},
+				"z2" => self.put(at(2)),
+				"8D" => self.put(0x8d),
+				"literal" => {
+					for b in z {
+						if b == 0 {
+							break;
+						}
+						self.put(b);
+					}
+				},
+				"media" => {
+					// A line of two bytes and more that starts with 66, F2 or F3
+					// has its own prefix there.
+					if [0x66, 0xf2, 0xf3].contains(at(0)) && plan.step > 1 {
+						self.put(at(0));
+						z = z[1:].concat();
+					}
+					if self.out.last() != Some(0x0f) {
+						self.put(0x0f);
+					}
+					self.put(at(0));
+				},
+				"no REX.W" => self.rex = 0,
+				"byte" => ops[0] = x86encByte(ops[0]),
+				"op+r" => {
+					self.put(at(0) + one.reg.number & 7);
+					self.extend(one.reg, x86encB);
+				},
+				"modrm" => {
+					if val Some(d) = args.get(1).unwrap("").cutPrefix("/z") {
+						self.modrm(one, at(int.parse(d).unwrap(0)));
+					} else {
+						self.modrm(one, two.reg.number);
+						self.extend(two.reg, x86encR);
+					}
+				},
+				"R" => self.extend(one.reg, x86encR),
+				"ib" => self.number(one.value, 1),
+				"iw?" => {
+					if first.isSome() {
+						self.number(one.value, 2);
+					}
+				},
+				"iz" => self.number(one.value, long),
+				"i" => self.number(one.value, if plan.narrow { 1 } else { long }),
+				"is4" => self.put(one.reg.number << 4),
+				"mov64" => self.constant(two, one.value, at(0)),
+				"data" => self.number(one.value, at(0)),
+				"double" => self.double(z, ops[0], ops[1], ops[2]),
+				"vex" => self.vex(at(0), first, operand(1), operand(2)),
+				"evex" => self.evex(at(0), at(1), first, operand(1), operand(2), operand(3), plan.suffix)?,
+				"call" => self.fixup("R_CALL", one.symbol, one.value),
+				"at" => self.fixup("R_PCREL", "", one.value),
+				"through" => self.fixup("R_PCREL", one.symbol, one.value),
+				"mark" => self.fixups.push(X86encFixup(at: 0, size: 0, kind: "R_CALLIND", symbol: "", add: 0)),
+				"jump" => {
+					if one.symbol != "" {
+						self.put(at(1));
+						self.fixup("R_CALL", one.symbol, 0);
+					} else {
+						self.jump(plan.name, plan.zcase, z, one.distance)?;
+					}
+				},
+				_ => return Err(`the formula of ${plan.zcase}: ${what} is not known`),
+			}
+		}
+		self.finish();
+		return Ok(());
+	}
+}
+
+// x86encArgument is the operand that an argument of a formula names.
+fn x86encArgument(a: string, ops: List<X86encOperand>) Option<X86encOperand> {
+	if a == "-" || a.endsWith("?") && len(ops) < 3 {
+		return None;
+	}
+	return if a == "n" { ops.last() } else { ops.get(int.parse(a.trimSuffix("?")).unwrap(0) - 1) };
+}
+
+// x86encByte is AX as AL, and so on.
+fn x86encByte(o: X86encOperand) X86encOperand {
+	return if o.kind == X86encKind.Register && o.reg.kind == "general" { X86encOperand(...o, reg: X86encReg(kind: "byte", number: o.reg.number)) } else { o };
+}
