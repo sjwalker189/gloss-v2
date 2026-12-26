@@ -3,7 +3,7 @@ tab: The back end's tree
 chapter: 3.15
 place: 1
 need: Required. All of part 3 after this page works on this tree, and the way to SSA begins with it.
-search: The tree that the back end of the Gloss compiler makes of a function. It says what a node is, which record holds each of the 150 operations, what every node has and what it answers, how a node is made, which nodes may stand in several places, and what the statements are that run before an expression.
+search: The tree that the back end of the Gloss compiler makes of a function. It says what a node is, which record holds each of the 149 operations, what every node has and what it answers, how a node is made, which nodes may stand in several places, and what the statements are that run before an expression.
 
 {{dump ir area before devirtualize-and-inline :: AS tc(1) # main.gl:11 :: NAME-main.r Class:PAUTO Offset:0 OnStack Used float64 tc(1) # main.gl:11:10 +3 | AS, MUL, LITERAL, NAME | The statement that the first arm of `area` has become: `.t1 = 3.14 * r * r`. Each line is a node, and what is indented below it belongs to it.}}
 
@@ -26,7 +26,7 @@ A node has to say what it does, and has to have room for its parts. A sum has tw
 
 The **operation** is a number from 1 to 149. `OADD` is `x + y`, `OCALLFUNC` a call of a known function or function value, `ORETURN` a `return`. The text of this chapter and the dumps leave out the `O`. The number 0, `OXXX`, is what a node has before anyone has set it. No finished node has it.
 
-The **struct** is the record in memory. One struct serves many operations if they have the same parts: `BinaryExpr` has the fields `x` and `y` for 24 of them, from `OADD` to `OCOPY`. So there are {{m nodes.structs}} kinds of record for 149 operations. An operation nearly always has one struct. Three have two: `OTYPE` and `OLITERAL` are a `Name` when the type or the constant has a name, and `OCASE` is a `CaseClause` in a switch and a `CommClause` in a select.
+The **struct** is the record in memory. One struct serves many operations if they have the same parts: `BinaryExpr` has the fields `x` and `y`, and may hold 24 of them, from `OADD` to `OCOPY`. So there are {{m nodes.structs}} kinds of record for 149 operations. An operation nearly always has one struct. Three are found in two: `OTYPE` and `OLITERAL` are a `Name` when the type or the constant has a name, and `OCASE` is a `CaseClause` in a switch and a `CommClause` in a select. A fourth, `OADDSTR`, is allowed in a `BinaryExpr`, but whoever makes one makes an `AddStringExpr`.
 
 [The reference page](../ref/tree-operations.md) has all operations with what they mean and the struct of each, and every field of every struct. This chapter does not repeat it.
 
@@ -166,6 +166,19 @@ Some nodes are finished when they are made, because all is known. Whoever makes 
 3. Otherwise it is an `OADDR`. Find [the variable that `x` is a part of](walks.md#the-variable-behind-a-place). If there is one, an `ONAME`, set its flag `Addrtaken`. From now on it may change without an assignment that names it, so it cannot live in a register. If it is a closure's copy of a variable around it, and is not known to be captured by value, set the flag of the original too.
 4. The type is a pointer to the type of `x`, and the state is 1.
 
+{{check nodes-address}}
+| `x` | The node | `Addrtaken` is set |
+| --- | --- | --- |
+| `v`, a variable | `OADDR` | of `v` |
+| `v.f` | `OADDR` | of `v` |
+| `v[1]`, `v` an array | `OADDR` | of `v` |
+| `v[1]`, `v` a list | `OADDR` | no |
+| `p.f`, `p` a pointer | `OADDR` | no |
+| `*p` | `OADDR` | no |
+| `T(f: 1)`, a struct | `OPTRLIT` | no |
+| `c`, a closure's copy of `v` | `OADDR` | of `c` and `v` |
+| `c`, and `v` is taken by value | `OADDR` | of `c` |
+
 **A constant** has a value and a type, and the two have to fit. The table is checked when the node is made:
 
 | The value | The types |
@@ -209,7 +222,7 @@ So the tree is not quite a tree. Four operations may have any number of parents:
 2. **They have no `init`.** It would run at every use.
 3. **They are not copied** when a tree is copied.
 
-All other nodes have one parent, and a step may change them where they are. When a step needs an expression twice, it copies it, or, better, puts its value into a new variable and uses that twice. Only near the end the compiler is less strict: walk lets some finished nodes, a field of a struct or the length of a list in a variable, stand in two places, because nothing after it changes them. If your walk changes nodes in place, copy there too.
+All other nodes have one parent, and a step may change them where they are. The functions that [[compare two values of a type => 3.38]] are an exception: when they compare an interface, one node for its type stands in two comparisons. No step changes that one. When a step needs an expression twice, it copies it, or, better, puts its value into a new variable and uses that twice. Only near the end the compiler is less strict: walk lets some finished nodes, a field of a struct or the length of a list in a variable, stand in two places, because nothing after it changes them. If your walk changes nodes in place, copy there too.
 
 ## Statements that run first
 
@@ -298,7 +311,7 @@ A node takes {{m nodes.smallest}} bytes at least, for a declaration, and {{m nod
 
 The tree is made by [[the reader => 3.20]], and there is no use in testing it before there is one. What can be tested before is what this page is about, with trees that you make by hand:
 
-- for each struct, set each operation from 0 to 150. Those that the [reference table](../ref/tree-operations.md#the-operations) names have to be taken, and all others refused;
+- for each struct, set each number from 0 to 150. Those that the [reference table](../ref/tree-operations.md#the-operations) names have to be taken, and all others refused;
 - `initExpr` on each of the four shared operations, on a name twice, and on a node that has an `init` already;
 - the address of a variable, of a field of a variable, of an element of an array, of an element of a list, and of a struct written out. The first three set `Addrtaken`, the last two do not.
 

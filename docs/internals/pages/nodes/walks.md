@@ -116,7 +116,7 @@ deepCopy(place, n):
 
 Two things stay common to both trees, and a rebuilder should know it. The names are the same, so an assignment in the copy sets the variable of the original. This is right for a condition that is needed twice, and wrong for a body that shall run on its own variables, which is why [[inlining => 3.25]] reads the body from the unit again and does not copy it. And the *hidden* fields point to the same nodes, since `editChildren` leaves them out. These are descriptors, which nobody changes.
 
-`copy` of an `OCLOSURE` gives a second node for the same function.
+A place that is given has no mark of [[a statement's start => 3.12]], whatever the old one had. `copy` of an `OCLOSURE` gives a second node for the same function.
 
 ## The variable behind a place
 

@@ -84,11 +84,13 @@ is held to is in the last column.
 | `regalloc-uses` | directive | the distances to the next use | the same |
 | `pkgbits` | stage | `pkgbits marked SECTION N`: an element of a file with markers | the export data |
 | `pkgbitsmove` | stage | the steps that make export data from the unit | export data, equal to the compiler's |
+| `nodes-address` | check | an expression, the node for its address, and which variables are marked | the second maker of nodes, which was compared with the compiler's |
 | `nodes-addressable` | check | operations, and whether they have an address | the operations that the function of the source names |
 | `nodes-answers` | check | a question that every node answers, and the structs that do not give the empty answer | the source |
 | `nodes-asked` | check | ways to name functions for `-d=astdump` | the examples are tried by the page's rule |
 | `nodes-classes` | check | the classes that a name can have | the source |
 | `nodes-closures` | check | names of functions that have none | the page's rule |
+| `nodes-declared` | check | parameters, results, variables that are added, and the names in `dcl` | the same |
 | `nodes-forms` | check | operations, the source text of a node whose fields are names, and the flags or missing fields it needs | the second printer, which is held to the compiler's |
 | `nodes-levels` | check | how tightly each operation binds | the source |
 | `nodes-same` | check | the operations of two equal expressions | the operations that the function of the source names |

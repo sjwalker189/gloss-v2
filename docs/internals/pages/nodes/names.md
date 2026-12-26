@@ -137,11 +137,20 @@ side(f, list, class, text):
         put n at the end of f.dcl
 ```
 
-The receiver counts as a parameter. In a method `fn (_) scale(_: int)` the two are `~p0` and `~p1`. A name with `~` cannot be written in a program.
+The receiver counts as a parameter. A name with `~` cannot be written in a program.
 
 A variable is added by `newLocal`: a new name of the class `PAUTO`, with `curfn`, at the end of `dcl`. The parameters have to be there already.
 
-**A temporary** is a variable that a step makes. `tempAt` computes the size of the type, and makes a local variable called `.autotmp_` with a number, which is the length of `dcl` before it is added. Two are never called the same, because `dcl` only grows. `Used` and `AutoTemp` are set, and `esc` is 3: escape analysis has run, or need not look at it.
+**A temporary** is a variable that a step makes. `tempAt` computes the size of the type, and makes a local variable called `.autotmp_` with a number, which is the length of `dcl` before it is added. Two that are made for one function are never called the same, because `dcl` only grows. But an inlined body brings its variables along with their names, so `.autotmp_2` may be there twice. `Used` and `AutoTemp` are set, and `esc` is 3: escape analysis has run, or need not look at it.
+
+The table has the names in `dcl`, in their order. A `T` in the third column is a temporary, and an `L` a local variable `v`.
+
+{{check nodes-declared}}
+| Receiver and parameters | Results | Then | `dcl` |
+| --- | --- | --- | --- |
+| `s` | `.t1` | `L` `T` | `s` `.t1` `v` `.autotmp_3` |
+| `_` `by` `_` | `_` | `T` `T` | `~p0` `by` `~p2` `~r0` `.autotmp_4` `.autotmp_5` |
+| | `_` `err` | `T` `L` `T` | `~r0` `err` `.autotmp_2` `v` `.autotmp_4` |
 
 ## Variables of a closure
 
@@ -199,7 +208,9 @@ Every function needs a name that no other in the program has. It is seen by the 
 | the call of a `go` statement needs arguments | `area.gowrap1` | `area.func1.gowrap1` |
 | the same for `defer` | `area.deferwrap1` | `area.func1.deferwrap1` |
 
-The number counts from 1, for each of the three reasons by itself and in each function by itself. For the first it is given when [[the body is read => 3.20]], so that it is the same however often it is read. For the other two the function around it counts. In a function called `_`, of which there may be several, the name begins with `glob.` and one counter serves all of them.
+Each function has two counters, which begin at 1. One is for the functions that are written in it, and [[the reader of its body => 3.20]] counts, so that a number is the same however often the body is read. The other is for `go` and `defer` together: a function with first a `defer` and then a `go` has `deferwrap1` and `gowrap2`. (Only the library and the runtime have a `go` statement. A program calls `sync.spawn`.)
+
+In a function called `_`, of which there may be several, the name begins with `glob.` in place of the function's name, as in `glob..func1`, and one counter serves all such functions and all reasons.
 
 **A copy by inlining.** If `f` with a closure in it is inlined into `g`, the closure is compiled again for `g`. It is called after `f`, where a reader would look for it, and there are now two of one name. While the compiler works, the second gets `#`, twelve characters that differ for each place of inlining, and `#`. When the object file is written this is taken off, and [[the linker tells the two apart by their content => 6.1]]. The real compiler makes the twelve of the numbers of the inlined calls; anything that is different for each will do.
 
