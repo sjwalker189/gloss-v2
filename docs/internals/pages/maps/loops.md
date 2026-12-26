@@ -328,8 +328,8 @@ else the general one
 What they do in another way than the general ones:
 
 - **The hash** is a direct call of the function for 4 bytes, for 8 or for a string. It has to be the same number that `Hasher` would give, since a table that grows uses `Hasher`, as does a loop.
-- **A small map is searched without a hash**, if the key has 4 or 8 bytes. Eight comparisons of numbers cost less. The slot has to be full *and* have the key, since an empty slot may hold any old key.
-- **A long string in a small map.** To hash more than 64 bytes would cost more than the search. So each full slot is tested for the same length, the same first 8 bytes and the same last 8. If none passes, the key is not there. If one does, it is compared in full, and that decides. If several do, the search begins anew with the hash.
+- **A small map is read without a hash**, if the key has 4 or 8 bytes. Eight comparisons of numbers cost less. The slot has to be full *and* have the key, since an empty slot may hold any old key.
+- **A long string that is read in a small map.** To hash more than 64 bytes would cost more than the search. So each full slot is tested for the same length, the same first 8 bytes and the same last 8. If none passes, the key is not there. If one does, it is compared in full, and that decides. If several do, the search begins anew with the hash.
 - **A string is written again** each time it is assigned to, as [`NeedKeyUpdate`](groups.md#putting-an-entry-in) asks. The keys of the other two never need it.
 - **`mapdelete`** in these versions only passes the key's address on to the general one.
 - **Pruning** is done by these versions of `mapassign`, and not by the general one. That is no decision that anybody has written down: it was forgotten, in Go already. A queue of a hundred entries with a struct of two numbers as key needs a table of 1,024 slots, where 256 would do. A version of yours can prune in all of them. Its tables are then not the same as the runtime's for such keys, and everything else is.
