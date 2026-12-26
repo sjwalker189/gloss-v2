@@ -133,7 +133,7 @@ The numbers 1, 10 and 100 are not measured. They say no more than that an unlike
 
 A value is [[live]] at a point if some way leads from there to a use of it. For each block the allocator needs the list of what is live at its end, each with the smallest distance over all ways. If the function has one block the lists are empty, and this section and the next are left out.
 
-One pass over the blocks in [[postorder]] finds nearly all: each block then comes after those that it leads to, but for the way back in a loop. `live` is a [[sparse map => 4.4]] from values to distances.
+One pass over the blocks in [[postorder]] finds nearly all: each block then comes after those that it leads to, but for the way back in a loop. The postorder is that of a walk that starts at the entry and takes the ways out of a block in their order. `live` is a [[sparse map => 4.4]] from values to distances.
 
 ```pseudo | One pass. `n` is the number of values in `b`, and `d(b, s)` what the way from `b` to `s` adds.
 for b in postorder:
@@ -185,7 +185,7 @@ The usual answer is to repeat the pass until nothing changes. The allocator does
 
 1. **From outer loops to inner ones.** For each loop inside another, in the order of their depth: what is in `begins` of the outer loop and not in that of the inner one is added to it.
 2. **From loops to blocks.** For each block in a loop: what is in `begins` of its innermost loop and not in the block's list is added, with the distance -1 for "not known yet". The distances in `begins` are of no use.
-3. **Distances.** All blocks are gone through in postorder, again and again, but after the first time only those that still have a -1. For each way from b to s, and each value in the lists of both whose distance at s is known, a candidate is
+3. **Distances.** All blocks are gone through in postorder, again and again, but after the first time only those that still have a -1. A distance that is found is used at once, by the blocks that come later in the same round. For each way from b to s, in order, and each value in the lists of both whose distance at s is known, a candidate is
 
 ```pseudo | The distance of a value at the end of b, by way of s.
 far <- its distance at the end of s

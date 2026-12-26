@@ -260,9 +260,9 @@ Of {{m regalloc.arm64.functions}} functions {{m regalloc.arm64.spilling}} have a
 8. `Copy`, `LoadReg` and `StoreReg` carry what is in one place to another, from a register to a register, from a slot to a register, and from a register to a slot. A value made again is like one of the input, in a register that its entry allows. All equal constants count as one.
 9. The controls are in registers of their kind, with the right values.
 
-The site's check has such a judge, `gen/regallocreplay.gl`, some 400 lines long. It accepts what the compiler makes of the functions of three programs, for both machines. It also puts a fault in each value of these in turn: a copy, a load or a store is left out, or a result gets the next register. The judge has to refuse every one.
+The site's check has such a judge, `gen/regallocreplay.gl`, some 400 lines long. It accepts what the compiler makes of the functions of three programs, for both machines. It also puts faults into them, one at a time: a copy, a load, a store or a constant that something uses is left out, or a result that has to be in one register gets the next one. The judge has to refuse every one.
 
-**Compare.** The site's check also has a second allocator, written by the rules of these pages. It makes the same of those functions, register by register and move by move. On 26 December 2026 it was compared with the compiler on all functions of the library and the runtime, 14,581 for arm64 and 14,597 for amd64. There was no difference. For this a changed compiler wrote each function down before and after the pass.
+**Compare.** The site's check also has a second allocator, written by the rules of these pages. It makes the same of those functions, register by register and move by move. On 26 December 2026 it was compared with the compiler on all functions of the library and of the runtime under it, 14,581 for arm64 and 14,597 for amd64, both on Linux. There was no difference. For this a changed compiler wrote each function down before and after the pass.
 
 To compare your own, walk over both functions side by side, and keep a table from your new numbers to the compiler's. The first difference in a function is the one to look at. All later ones may follow from it.
 
