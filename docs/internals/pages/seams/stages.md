@@ -5,7 +5,7 @@ place: 1
 need: Required. Without it the first test of anything is the whole compiler.
 search: How each stage of a rebuilt Gloss compiler is tested before the next one exists, by putting it between the stages of the released toolchain. The page names the six places where one side can be replaced, shows how to get the real output at each, how to hand in your own, and what of it has to be equal to the byte.
 
-```graph right | From the source to the running program. An arrow is a stage, and a box what it leaves for the next. At each box your work can take the place of the real one.
+```graph | From the source to the running program. An arrow is a stage, and a box what it leaves for the next. At each box your work can take the place of the real one.
 src -> tok : lexer
 tok -> tree : parser
 tree -> unit : checker, writer
@@ -38,9 +38,9 @@ What gives the right answer to compare with is an **oracle**. Here it is the rel
 | executable | the program | yes | [ELF](../ref/elf.md), [Mach-O](../ref/mach-o.md) |
 | packages of the tree | the runtime's functions, and any other package | source or archive | [the calls that the compiler makes](../ref/runtime-calls.md) |
 
-The assembler has the third and the fourth of these on its two sides: it reads text, and leaves an object that goes into the same archive.
+The assembler stands beside the compiler: it reads text, and leaves an object that goes into the same archive.
 
-The tree changes with each release, and so do its forms. Take the toolchain and the source of one release, and stay with it.
+The source tree changes with each release, and these forms with it. Take the toolchain and the source of one release, and stay with it.
 
 ## The tools by hand
 

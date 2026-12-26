@@ -28,11 +28,11 @@ It was tried. In a copy of the compiler one piece was replaced by another that i
 | the unstable sort, in the back end | a stable one | {{m seams.sortStable}} |
 | the unstable sort, in the back end | a stable one that is given the list backwards | {{m seams.sortBack}} |
 
-The last row says how many packages have lists with equal entries at all. The third says for how many a stable sort will not do.
+The third row says for how many packages a stable sort will not do. The last one is a sort that shares nothing with the real one but that the result is in order.
 
 The heap has two users. [[Placing phis => 4.10]] has a heap only in a function of more than 500 blocks. Its entries are blocks, a deeper block in the tree of [[dominators]] comes first, and blocks of one depth are equal. The order in which the blocks come out is that in which the phis are made and get their numbers. [[Scheduling => 4.18]] has one for each block. Its comparison ends with the numbers of the two values, so no two are equal, and there any priority queue gives the same result.
 
-The unstable sort is called in more than forty places. In most of them no two entries are equal, since the comparison ends with a number or a name that is there once. In these it could be seen, each with the packages that changed when only this one sort was made stable:
+The unstable sort is called in more than forty places. In about half of them no two entries were ever equal, since the comparison ends with a number or a name that is there once. In these it could be seen, each with the packages that changed when only this one sort was made stable:
 
 {{check seams-ties}}
 | What is sorted | By | In | Packages |
@@ -376,6 +376,6 @@ A test for this costs little: compile everything twice, and compare. Each run ha
 
 ## How to test yours
 
-- **The heap and the sort** against the tables here, and then against the real ones. The compiler's own packages cannot be imported by a program outside it, for the build command refuses. [Compiling by hand](numbers.md#asking-the-real-ones) goes round that. Give both lists with few different keys: with keys that are all different any sort passes. Use lengths around 12, 13, 49, 50 and some hundreds, lists that rise, that fall, and that repeat a pattern. To reach `heapsort` a list has to divide badly time after time; `gen/seamsmodel.gl` of this site builds one by answering the comparisons so that each pivot is one of the smallest, and writing down what it has answered.
+- **The heap and the sort** against the tables here, and then against the real ones. The compiler's own packages cannot be imported by a program outside it, for the build command refuses. [Compiling by hand](numbers.md#asking-the-real-ones) goes round that. Give both lists with few different keys: with keys that are all different any sort passes. Use lengths around 12, 13, 49, 50 and some hundreds, lists that rise, that fall, and that repeat a pattern. To reach `heapsort` a list has to divide badly time after time; `gen/seamsmodel.gl` of this site builds one by answering the comparisons so that each pivot is one of the smallest, and writing down what it has answered. With 36 to 49 entries that is enough to get there. But the keys written down are all different, and `sift` meets no equal entries. So take the larger keys in groups of two, three or five that follow each other, and make those of a group equal.
 - **In place**: build the compiler with your piece in place of the real one, and compile the compiler with it, as [the page on stages](stages.md#a-package-of-the-tree) shows. All packages have to come out the same.
 - The heap has no test of its own in the tree. The [tests of the sort](../lexer-cost.md) are the library's, and say nothing of equal entries, since the library promises nothing about them.

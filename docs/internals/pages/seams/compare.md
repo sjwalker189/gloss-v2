@@ -18,7 +18,7 @@ yours : your glossc / makes b.a
 cmp : the same? / a line for each package
 ```
 
-The commands of [the page before](stages.md) test a stage with one program. The running program has 23 lines. The toolchain, with the library and the runtime, has a hundred packages and more, and in them stands nearly everything that the language allows. Each of them is a test, if somebody compares.
+The commands of [the page before](stages.md) test a stage with one program. The running program has 22 lines. The toolchain, with the library and the runtime, has a hundred packages and more, and in them stands nearly everything that the language allows. Each of them is a test, if somebody compares.
 
 ## A tool in place of the installed one
 
