@@ -440,13 +440,13 @@ calcSize for each kind, padding after a zero-size last field, sizes put off for 
 *After:* 3.13, 3.2  
 *Sources:* `compiler/lib/backend/types/{size,alg,gloss}.gl`, `compiler/lib/backend/typecheck/gloss.gl`
 
-**3.15 The tree: nodes and operations** (required, L, 1 page)  
-The 151 operations, the structs that hold them, Name with its class, Func and the order of its variables, init lists, the walkers.  
+**3.15 The tree: nodes and operations** (required, L, 3 pages)  
+The 149 operations, the structs that hold them, Name with its class, Func and the order of its variables, init lists, the walkers.  
 *Test:* The running program's tree equals -W=2.  
 *After:* 3.13, 3.12  
 *Sources:* `compiler/lib/backend/ir`
 
-**3.16 Printing the tree** (optional, M, 1 page)  
+**3.16 Printing the tree** (optional, M, 2 pages)  
 The source-like printer and the indented dump: op, flags, class, escape, position. -W, -W=2, -d=astdump.  
 *Required or optional:* Without it no stage of this part can be looked at. Build it early.  
 *Test:* Text comparison with -W=2.  

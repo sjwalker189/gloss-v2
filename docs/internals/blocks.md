@@ -222,3 +222,19 @@ is held to is in the last column.
 | `btypes-words` | check | a line, a column and marks, the place, and how it is printed | the same |
 | `backsteps` | stage | `backsteps TYPE`: the steps that work out the size of a type of `gen/btypestables.gl` | a program that does what the page says, held to the back end's |
 | `backtype` | stage | `backtype NAME...`: types of a program as the back end has them, with sizes, classes and fields | the back end, which reads the program's unit |
+| `nodes-address` | check | an expression, the node for its address, and which variables are marked | the second maker of nodes, which was compared with the compiler's |
+| `nodes-addressable` | check | operations, and whether they have an address | the operations that the function of the source names |
+| `nodes-answers` | check | a question that every node answers, and the structs that do not give the empty answer | the source |
+| `nodes-asked` | check | ways to name functions for `-d=astdump` | the examples are tried by the page's rule |
+| `nodes-classes` | check | the classes that a name can have | the source |
+| `nodes-closures` | check | names of functions that have none | the page's rule |
+| `nodes-declared` | check | parameters, results, variables that are added, and the names in `dcl` | the same |
+| `nodes-forms` | check | operations, the source text of a node whose fields are names, and the flags or missing fields it needs. Every operation with a form has a row, and every flag that changes it | the second printer, which is held to the compiler's |
+| `nodes-functions` | check | functions of `running/nodesnames.gl`, and the names that the back end gives them | the compiler |
+| `nodes-levels` | check | how tightly each operation binds | the source |
+| `nodes-same` | check | the operations of two equal expressions | the operations that the function of the source names |
+| `nodes-titles` | check | the titles of `-W=2` | the compiler |
+| `nodes-typed` | check | the functions that make a node with its type | the source |
+| `nodes-written` | check | how an operation is written, and which are | the source |
+| `nodes-source` | directive | `{{nodes-source FUNC STEP \| CAPTION}}`: the statements of a function after a step of `ir`, as source text | the second printer |
+| `nodes-walk` | directive | `{{nodes-walk FUNC STEP \| CAPTION}}`: the nodes of a function in the order of a walk | the tree that `-W=2` prints |

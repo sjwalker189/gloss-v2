@@ -1,0 +1,387 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The back end's tree, chapters 3.15 and 3.16, as a second program has
+// it: written from the pages, and held to what the compiler prints. This
+// file has the tree, the walks over it, the copy, and the questions of
+// pages/nodes/walks.md. nodesdump.gl prints a tree as -W=2 does and reads
+// such text back, nodessource.gl prints it as source, nodesmake.gl makes
+// nodes, nodesname.gl the names of functions, and nodesshow.gl has the
+// checks and the table of what the dump shows of each struct.
+
+import std.text;
+
+// A NodesirNode is a node. Nodes stand in a list, and one names another by
+// its place there: a name that is used ten times is one node.
+struct NodesirNode {
+	op: string, // without its O: "AS"
+	kind: string, // the struct
+	at: List<NodesirPlace> = [], // the place itself, then the calls through which it was inlined
+	statement: string = "", // "yes", "no" or nothing
+	typecheck: int = 0,
+	esc: int = 0,
+	loopDepth: int = 0,
+	typ: *NodesirType = nodesirNoType,
+	sym: ?NodesirSym = None,
+	init: List<int> = [],
+	flags: List<string> = [], // the bits that are set, by their names
+	fields: Map<string, NodesirField> = {}, // those that are not empty, by their names in the source
+}
+
+struct NodesirPlace {
+	file: string,
+	line: int,
+	col: int,
+}
+
+// A NodesirType is what printing asks of a type. nodesirNoType is none.
+struct NodesirType {
+	text: string = "", // %v
+	debug: string = "", // %+v
+	kind: string = "",
+	named: bool = false, // it has a symbol
+	basic: bool = false, // it is the predeclared type of its kind
+	number: int = -1,
+	like: List<int> = [], // the types with lower numbers that are identical to it
+}
+
+const nodesirNoType = &NodesirType();
+
+impl NodesirType {
+	fn identical(&self, t: *NodesirType) bool {
+		return self.number == t.number || self.like.contains(t.number) || t.like.contains(self.number);
+	}
+}
+
+struct NodesirSym {
+	name: string,
+	pkg: string = "", // the package's name
+	path: string = "",
+	own: bool = false, // of the package that is compiled, or predeclared
+	twice: bool = false, // several packages have this name
+}
+
+enum NodesirField {
+	One(n: int), // a node, by its place
+	Many(l: List<int>), // -1 is nil
+	Word(s: string),
+	Number(n: i64),
+	Yes,
+	Symbol(s: NodesirSym),
+	Link(s: string), // a linker's symbol
+	Constant(v: NodesirValue),
+	Other, // what is not a node and is not printed
+}
+
+enum NodesirValue {
+	Str(b: Bytes),
+	Truth(b: bool),
+	Whole(s: string), // decimal
+	Real(s: string), // a fraction a/b, or a power of two, 0x.8p+1
+	Pair(re: *NodesirValue, im: *NodesirValue),
+	Said(s: string), // as a dump has it
+	Unknown,
+}
+
+// A NodesirTree is some nodes, and those that a dump begins with.
+struct NodesirTree {
+	nodes: List<NodesirNode>,
+	roots: List<int>,
+	visited: Map<string, List<(string, bool)>>, // for each struct the fields of a walk in order, and whether one is hidden
+}
+
+const nodesirNil = -1;
+
+impl NodesirTree {
+	fn one(self, n: int, field: string) int {
+		return match self.nodes[n].fields.get(field) {
+			Some(One(c)) => c,
+			_ => nodesirNil,
+		};
+	}
+
+	fn many(self, n: int, field: string) List<int> {
+		return match self.nodes[n].fields.get(field) {
+			Some(Many(l)) => l,
+			_ => [],
+		};
+	}
+
+	fn yes(self, n: int, field: string) bool {
+		return self.nodes[n].fields.get(field).isSome();
+	}
+
+	fn word(self, n: int, field: string) string {
+		return match self.nodes[n].fields.get(field) {
+			Some(Word(s)) => s,
+			_ => "",
+		};
+	}
+
+	fn flag(self, n: int, name: string) bool {
+		return self.nodes[n].flags.contains(name);
+	}
+
+	// children calls do for each child that is there, in the order of a
+	// walk, until one gives true, and says whether one did.
+	fn children(self, n: int, hidden: bool, do: fn(int) bool) bool {
+		val node = self.nodes[n];
+		if node.kind == "Name" {
+			return false;
+		}
+		for c in node.init {
+			if c != nodesirNil && do(c) {
+				return true;
+			}
+		}
+		for f in self.visited[node.kind] {
+			if f.1 && !hidden {
+				continue;
+			}
+			val all = match node.fields.get(f.0) {
+				Some(One(c)) => [c],
+				Some(Many(l)) => l,
+				_ => [],
+			};
+			for c in all {
+				if c != nodesirNil && do(c) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	// visit calls do for a node and all below it, each before its children.
+	fn visit(self, n: int, hidden: bool, do: fn(int)) {
+		if n == nodesirNil {
+			return;
+		}
+		do(n);
+		self.children(n, hidden, c => {
+			self.visit(c, hidden, do);
+			return false;
+		});
+	}
+
+	// anyNode looks for a node of which ok is true, and stops at the first.
+	fn anyNode(self, n: int, ok: fn(int) bool) bool {
+		return n != nodesirNil && (ok(n) || self.children(n, false, c => self.anyNode(c, ok)));
+	}
+
+	// withClosures is visit with the bodies of the functions that stand in
+	// the tree.
+	fn withClosures(self, list: List<int>, do: fn(int)) {
+		for n in list {
+			self.visit(n, false, x => {
+				do(x);
+				if self.nodes[x].op == "CLOSURE" {
+					self.withClosures(self.many(self.one(x, "Func"), "body"), do);
+				}
+			});
+		}
+	}
+
+	// editChildren puts edit(c) in the place of each child c, in the order
+	// of children, without the hidden ones.
+	fn editChildren(&self, n: int, edit: fn(int) int) {
+		if self.nodes[n].kind == "Name" {
+			return;
+		}
+		val put = (c: int) => if c == nodesirNil { c } else { edit(c) };
+		// (edit may add nodes to the list, so the node is looked up again.)
+		val init = self.nodes[n].init.map(put).collect();
+		self.nodes[n].init = init;
+		for f in self.visited[self.nodes[n].kind] {
+			if f.1 {
+				continue;
+			}
+			val made: NodesirField = match self.nodes[n].fields.get(f.0) {
+				Some(One(c)) => One(put(c)),
+				Some(Many(l)) => Many(l.map(put).collect()),
+				_ => continue,
+			};
+			self.nodes[n].fields[f.0] = made;
+		}
+	}
+
+	// copied is a new tree below n, whose nodes are added to the list. The
+	// shared ones are not copied.
+	fn copied(&self, n: int, at: List<NodesirPlace> = []) int {
+		if ["NAME", "NONAME", "LITERAL", "NIL", "TYPE"].contains(self.nodes[n].op) {
+			return n;
+		}
+		var made = self.nodes[n];
+		if len(at) > 0 {
+			made.at = at;
+			made.statement = "";
+		}
+		var fields: Map<string, NodesirField> = {};
+		for k, v in made.fields {
+			fields[k] = v;
+		}
+		made.fields = fields;
+		self.nodes.push(made);
+		val m = len(self.nodes) - 1;
+		self.editChildren(m, c => self.copied(c, at));
+		return m;
+	}
+
+	// simplified is the example of a step that changes a tree.
+	fn simplified(&self, n: int) int {
+		self.editChildren(n, c => self.simplified(c));
+		if self.nodes[n].op == "ADD" {
+			val y = self.one(n, "y");
+			if self.nodes[y].op == "LITERAL" && self.zero(y) {
+				return self.one(n, "x");
+			}
+		}
+		return n;
+	}
+
+	// canonical is the variable that a name of a closure stands for.
+	fn canonical(self, n: int) int {
+		val d = self.one(n, "defn");
+		return if self.flag(n, "IsClosureVar") && d != nodesirNil { d } else { n };
+	}
+
+	// outer is the variable or place that a write to n changes a part of.
+	// None is where the compiler stops with an error.
+	fn outer(self, n: int) ?int {
+		var n = n;
+		for {
+			val x = self.one(n, "x");
+			match self.nodes[n].op {
+				"XDOT" => return None,
+				"DOT" | "PAREN" | "CONVNOP" => n = x,
+				"INDEX" => {
+					if self.nodes[x].typ == nodesirNoType {
+						return None;
+					}
+					if self.nodes[x].typ.kind != "ARRAY" {
+						return Some(n);
+					}
+					n = x;
+				}
+				_ => return Some(n),
+			}
+			if n == nodesirNil {
+				return None;
+			}
+		}
+	}
+
+	// addressable says whether & may be put before n.
+	fn addressable(self, n: int) bool {
+		if n == nodesirNil {
+			return false;
+		}
+		val x = self.one(n, "x");
+		return match self.nodes[n].op {
+			"INDEX" => {
+				match self.nodes[x].typ.kind {
+					"ARRAY" => self.addressable(x),
+					"STRING" => false,
+					_ => true,
+				}
+			}
+			"DEREF" | "DOTPTR" | "LINKSYMOFFSET" => true,
+			"DOT" => self.addressable(x),
+			"NAME" => self.word(n, "class") != "PFUNC",
+			_ => false,
+		};
+	}
+
+	// zero says whether n is written as the zero value.
+	fn zero(self, n: int) bool {
+		if n == nodesirNil {
+			return false;
+		}
+		return match self.nodes[n].op {
+			"NIL" => true,
+			"LITERAL" => match self.nodes[n].fields.get("constant") {
+				Some(Constant(v)) => nodesirZero(v),
+				_ => false,
+			},
+			"ARRAYLIT" => self.many(n, "list").all(c => self.zero(if self.nodes[c].op == "KEY" { self.one(c, "value") } else { c })),
+			"STRUCTLIT" => self.many(n, "list").all(c => self.zero(self.one(c, "value"))),
+			_ => false,
+		};
+	}
+
+	// same says whether l and r are one expression, which may be worked out
+	// once in place of twice.
+	fn same(self, l: int, r: int) bool {
+		var l = l;
+		var r = r;
+		for self.nodes[l].op == "CONVNOP" {
+			l = self.one(l, "x");
+		}
+		for self.nodes[r].op == "CONVNOP" {
+			r = self.one(r, "x");
+		}
+		val a = self.nodes[l];
+		val b = self.nodes[r];
+		if a.op != b.op || !a.typ.identical(b.typ) {
+			return false;
+		}
+		val both = (f: string) => self.same(self.one(l, f), self.one(r, f));
+		return match a.op {
+			"NAME" => l == r,
+			"DOT" | "DOTPTR" => nodesirSameSym(a.sym, b.sym) && both("x"),
+			"DEREF" | "NOT" | "BITNOT" | "PLUS" | "NEG" => both("x"),
+			"CONV" => nodesirSimple.contains(a.typ.kind) && both("x"),
+			"INDEX" | "INDEXMAP" => both("x") && both("index"),
+			"ADD" | "SUB" | "OR" | "XOR" | "MUL" | "LSH" | "RSH" | "AND" | "ANDNOT" | "DIV" | "MOD" => both("x") && both("y"),
+			"LITERAL" => nodesirSameValue(a.fields["constant"], b.fields["constant"]),
+			"NIL" => true,
+			_ => false,
+		};
+	}
+}
+
+// The kinds of types that are numbers or truth.
+const nodesirSimple = ["INT8", "UINT8", "INT16", "UINT16", "INT32", "UINT32", "INT64", "UINT64", "INT", "UINT", "UINTPTR", "FLOAT32", "FLOAT64", "COMPLEX64", "COMPLEX128", "BOOL"];
+
+fn nodesirSameSym(a: ?NodesirSym, b: ?NodesirSym) bool {
+	return match (a, b) {
+		(Some(a), Some(b)) => a.name == b.name && a.path == b.path,
+		_ => false,
+	};
+}
+
+fn nodesirZero(v: NodesirValue) bool {
+	return match v {
+		Str(b) => len(b) == 0,
+		Truth(b) => !b,
+		Whole(s) => s == "0",
+		Real(s) => s == "0",
+		Pair(re, im) => nodesirZero(*re) && nodesirZero(*im),
+		Said(s) => ["0", "\"\"", "false"].contains(s),
+		Unknown => false,
+	};
+}
+
+// nodesirSameValue: two constants of one kind are equal if their exact
+// texts are.
+fn nodesirSameValue(a: NodesirField, b: NodesirField) bool {
+	return match (a, b) {
+		(Constant(a), Constant(b)) => nodesirExact(a) == nodesirExact(b),
+		_ => false,
+	};
+}
+
+fn nodesirExact(v: NodesirValue) string {
+	return match v {
+		Str(b) => "s" + string(b),
+		Truth(b) => if b { "true" } else { "false" },
+		Whole(s) => s,
+		Real(s) => s,
+		Pair(re, im) => nodesirExact(*re) + " " + nodesirExact(*im),
+		Said(s) => s,
+		Unknown => "?",
+	};
+}
