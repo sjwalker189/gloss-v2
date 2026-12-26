@@ -21,7 +21,7 @@ Here nothing is copied. A **[[typed view]]** is a struct with one field, the nod
 
 {{code compiler/lib/ast/ast.gl paramsOf}}
 
-[Page R.2](../ref/node-views.md) has a table of all views and all functions, with what each gives for an example. This page has the ideas, and the rules that a line in a table does not explain. [The next one](answers.md) is about two questions whose answers are a part of the language.
+[Page R.2](../ref/node-views.md) has the rule of every function in one line, with what it gives for an example: build from that table. This page has the ideas, and more on those rules that need it: the algorithms, and why a rule is as it is. [The next one](answers.md) is about two questions whose answers are a part of the language.
 
 ## The five sums
 
@@ -35,9 +35,20 @@ A stage that has a node in its hand wants to know first what sort of thing it is
 | `TypeRef` | a type, as it is written | `Name(NameType)` |
 | `Pattern` | a pattern | `Variant(VariantPat)` |
 
-For each sum there is a function from a node to the sum, `decl(node)`, `stmt(node)`, `expr(node)`, `typeRef(node)` and `pattern(node)`. It looks at the kind and nothing else, and returns nothing if the kind is not of this sum. The table of [node kinds](../ref/node-kinds.md) says which kind is in which. A few variants share a view: `const` and `var` are read alike, and so are `defer`, `yield`, `echo` and `go`.
+For each sum there is a function from a node to the sum, `decl(node)`, `stmt(node)`, `expr(node)`, `typeRef(node)` and `pattern(node)`. It looks at the kind and nothing else, and returns nothing if the kind is not of this sum.
 
-A kind is in one sum at most. The others are parts of something, such as `ParamList` and `MatchArm`, and are read through the view of the node around them. An `Error` is in no sum and is a part of nothing, so nobody meets it. No node is in two sums, because the same text gets another kind in another place: the `Circle(r)` of an expression is a `CallExpr`, and that of a pattern a `VariantPat`. The parser knows which of the two it is reading. A type that stands where an expression is expected has a node around it, a `TypeExpr`, which is an expression, and `if` as a value has a `StmtExpr`.
+{{check tree-sums}}
+| Sum | How many | The kinds of nodes in it |
+| --- | --- | --- |
+| `Decl` | 10 | `ImportDecl`, `FnDecl`, `StructDecl`, `EnumDecl`, `InterfaceDecl`, `TypeDecl`, `ConstDecl`, `VarDecl`, `OverloadDecl`, `ExtendDecl` |
+| `Stmt` | 21 | `Block`, `ExprStmt`, `DeclareStmt`, `AssignStmt`, `IfStmt`, `ForStmt`, `SwitchStmt`, `ReturnStmt`, `BreakStmt`, `ContinueStmt`, `DeferStmt`, `YieldStmt`, `EchoStmt`, `UnsafeStmt`, `IncDecStmt`, `SendStmt`, `LabeledStmt`, `GoStmt`, `SelectStmt`, `GotoStmt`, `FallthroughStmt` |
+| `Expr` | 29 | `Literal`, `StmtExpr`, `NameExpr`, `ParenExpr`, `TupleExpr`, `ListExpr`, `PrefixExpr`, `BinaryExpr`, `IsExpr`, `MatchesExpr`, `CallExpr`, `IndexExpr`, `SliceExpr`, `FieldExpr`, `ArrowFn`, `MatchExpr`, `RangeExpr`, `TypeExpr`, `Element`, `SwitchExpr`, `SpreadExpr`, `CastExpr`, `TodoExpr`, `AssertExpr`, `TryExpr`, `InstantiateExpr`, `FnLit`, `ObjectExpr`, `TemplateExpr` |
+| `TypeRef` | 11 | `NameType`, `SliceType`, `PointerType`, `FnType`, `TupleType`, `UnionType`, `OptionType`, `TildeType`, `ChanType`, `InterfaceType`, `StructType` |
+| `Pattern` | 9 | `WildcardPat`, `LiteralPat`, `BindPat`, `VariantPat`, `TuplePat`, `ListPat`, `RestPat`, `OrPat`, `TypePat` |
+
+To these 21 of `Stmt` come the ten of `Decl`. The table of [node kinds](../ref/node-kinds.md) has the same the other way round, with the rest of the 105. A few variants share a view: `const` and `var` are read alike, and so are `defer`, `yield`, `echo` and `go`.
+
+But for that a kind is in one sum at most. The others are parts of something, such as `ParamList` and `MatchArm`, and are read through the view of the node around them. An `Error` is in no sum and is a part of nothing, so nobody meets it. No node is in two sums, because the same text gets another kind in another place: the `Circle(r)` of an expression is a `CallExpr`, and that of a pattern a `VariantPat`. The parser knows which of the two it is reading. A type that stands where an expression is expected has a node around it, a `TypeExpr`, which is an expression, and `if` as a value has a `StmtExpr`.
 
 A stage takes such a value apart with a `match`. If a new kind of statement is added to the language, each `match` that does not know it is an error of the compiler, and not a program that is silently wrong.
 
@@ -100,9 +111,9 @@ A field may be called `pub` or `mut`. There the parser has [renamed](builder.md#
 
 A `ConstDecl` or a `VarDecl` may have several names, `var a, b = f();`, and the word at its start may be `val`. Its names are the name tokens *before the first* `=`, without `const`, `var` and `val`. The values are the expressions after it. The type is the first type.
 
-A group, `const ( A = 1; B = 2; )`, is a node of the kind `DeclGroup` whose children are the declarations, each without the word `const`. Nobody wants to deal with the group. So the lists of a file's declarations and of a block's statements have, in the place of a group, the declarations in it. A `pub` before the group is for all of them: a constant, a variable or a type is public if it has a `pub`, or if its parent is a `DeclGroup` that has one.
+A group, `const ( A = 1; B = 2; )`, is a node of the kind `DeclGroup` whose children are the declarations, each without the word `const`. Nobody wants to deal with the group. So wherever a function gives a list of declarations or statements, for a file, for a block or for a clause of the older `switch`, the declarations of a group stand in its place. The `DeclGroup` itself is in no sum. A `pub` before the group is for all of them: a constant, a variable or a type is public if it has a `pub`, or if its parent is a `DeclGroup` that has one.
 
-A `VarDecl` stands for a `val` or `var` in a function too, if names follow it. A `DeclareStmt` is something else. It is what the head of an `if` or a `for` declares, and what takes a list apart. Its sign is a `=` or an `in`, whichever comes first among its tokens. (A `:=` counts too. The parser has refused it by then.) Before the sign are the targets and after it the values. If the first child is a pattern, that is its pattern.
+A `VarDecl` stands for a `val` or `var` in a function too, if names follow it. A `DeclareStmt` is something else. It is what the head of an `if` or a `for` declares, and what takes a list apart. Its sign is a `=`, an `in` or a `:=`, whichever comes first among its tokens. (The parser has refused the `:=` by then.) Before the sign are the targets and after it the values. The keyword is the first `val` or `var` among the tokens. `for x in xs` has none. If the first of `nodes(n)` is a pattern, that is its pattern.
 
 An `AssignStmt` has one of a dozen signs, `=`, `+=` and so on. The sign is its first token that is no comma.
 
@@ -158,7 +169,7 @@ nothing is there
 | `init`, `post` | what is in the place 0, and 2, if it is a `Stmt`. If it is an `Expr`, `clauseExpr(0)` and `clauseExpr(2)` give it |
 | `condition` | what is in the place 1, if it is an `Expr` |
 | `isRange` | whether the loop goes over something: the place 0 has a `DeclareStmt` or an `AssignStmt` with a `RangeExpr` among its values, or the place 1 has a `RangeExpr`. For `x in xs` the parser makes a `DeclareStmt` whose value is a `RangeExpr` around `xs` |
-| `isForVal` | whether it is `for val Some(x) = next() { }`: a `DeclareStmt` in the place 0 that is not declared with `var`, no `RangeExpr`, and no `;` |
+| `isForVal` | whether it is `for val Some(x) = next() { }`: a `DeclareStmt` in the place 0 whose keyword is `val` or missing, no `isRange`, and no `;` |
 | `isLoop` | whether the first token is written `loop`. The parser gives this word the kind `For` |
 
 ### Match arms
@@ -167,7 +178,7 @@ The pattern of a `MatchArm` is its first pattern. The guard is there if the arm 
 
 ### Arguments and entries
 
-An `Arg` is `x`, `name: x`, or `:name`, which is short for `name: name`. Look at the first two tokens. If the first is a `:`, the second is the label, and the argument has no value. If the second is a `:`, the first is the label. Else it has none. These are tokens of the `Arg` itself. In `f({a: 1})` the name and the colon are in a node further down.
+An `Arg` is `x`, `name: x`, or `:name`, which is short for `name: name`. Look at the first two tokens. If the first is a `:`, the second is the label. If the second is a `:`, the first is the label. Else it has none. The value is the first expression in each case, and `:name` has none. These are tokens of the `Arg` itself. In `f({a: 1})` the name and the colon are in a node further down.
 
 An `ObjectEntry` is `name: v`, `key: v` with any expression as the key, or `v`. If its second token is a `:`, the first is the name, and the value is the first expression. If there is a `:` but no name, the key is the first expression and the value the second. Without a `:` it has only a value.
 
@@ -176,9 +187,10 @@ An `ObjectEntry` is `name: v`, `key: v` with any expression as the key, or `v`. 
 In `a[lo:hi]` both bounds may be missing, so counting expressions does not do.
 
 - The low bound is the *second* expression before the first `:`. The first is `a`.
-- The high bound is the first expression after the first `:` with no other `:` between.
+- The high bound is the first expression that has one `:` before it, not none and not two.
+- What has two before it is `max`, the third bound.
 
-The parser reads two colons, `a[1::3]`, and [the checker refuses them](../ref/node-views.md#views-of-what-is-refused). So the second bound must not be found where the third is, or the mistake would become another program.
+The parser reads up to two colons, `a[1::3]`, and [the checker refuses the second](../ref/node-views.md#views-of-what-is-refused). So the second bound must not be found where the third is, or the mistake would become another program.
 
 ### Impl blocks
 
@@ -186,13 +198,13 @@ The parser reads two colons, `a[1::3]`, and [the checker refuses them](../ref/no
 
 ### Parameters and results
 
-A function's parameters are the `Param`s of its `ParamList`. The receiver has a kind of its own, `SelfParam`, and is not among them. In the type of a function, `fn(int, string) bool`, the parameters are the nodes *before the* `)` and the result is the first one after it. They are types, or `Param`s if they have names or a `...`. The type of a tuple is a list of the same sort.
+A function's parameters are the `Param`s of its `ParamList`. The receiver has a kind of its own, `SelfParam`, and is not among them. In the type of a function, `fn(int, string) bool`, the parameters are the nodes *before the* `)` and the result is the first one after it. They are types, or `Param`s if they have names or a `...`. The type of a tuple is a list of the same sort, and so is what a variant of an enum holds. The answer is a list of types in the order of the nodes: a node that is a type gives itself, and a `Param` its type. A `Param` that has none is left out here. In the lists of a function's parameters and of a variant it keeps its place, without a type.
 
-In older Gloss one type could serve several names, `fn f(a, b int)`. The parser reads it still, for structs, enums, functions and their types, and the checker says "each name has its own type". For this message, and so that the function's body is not full of errors that follow from it, a name without a type gets that of the next one that has one:
+In older Gloss one type could serve several names, `fn f(a, b int)`. The parser reads it still, for structs, enums, functions and their types, and the checker says "each name has its own type". For this message, and so that the function's body is not full of errors that follow from it, a name without a type gets that of the next `Param` that has one. A type that stands between them without a name is not looked at:
 
-```pseudo | The types of a list of parameters. You need this only for older forms. Without them each parameter has its own type.
+```pseudo | The types of a list of `Param`s. You need this only for older forms. Without them each has its own type.
 next <- nothing
-for each parameter p, from the last to the
+for each Param p, from the last to the
         first:
     t <- first(p, TypeRef)
     if t is there:
@@ -202,7 +214,7 @@ for each parameter p, from the last to the
 
 ### Elements
 
-The children of an element, `<Row>{a}<Cell/> text</Row>`, are among the children of the node, but so are the expressions in braces that stand between the attributes. The view goes through the children, and what comes after the end of the opening tag, the token `ElementOpenEnd` or `FragmentOpen`, is a child: a token `ElementText` is a text, a node `Element` an element, and the first expression in an `EmbeddedExpr` an expression. An `EmbeddedExpr` before that is an error, `{...props}`, which the checker reports. The value of an attribute is its `String`, or the expression in its braces, or nothing. [Elements are optional](../lexer-elements.md).
+The children of an element, `<Row>{a}<Cell/> text</Row>`, are among the children of the node, but so are the expressions in braces that stand between the attributes. The opening tag ends with one of three tokens: `ElementOpenEnd`, which is the `>`, `FragmentOpen`, which is the `<>`, or `ElementVoidEnd`, which is the `/>`, after which nothing follows. The view goes through the children, and what comes after that token is a child: a token `ElementText` is a text, a node `Element` an element, and the first expression in an `EmbeddedExpr` an expression. An `EmbeddedExpr` before it, or in an element whose tag never ends, is a *spread*, `{...props}`, which the checker reports. Braces with nothing in them give nothing. The value of an attribute is its `String`, or the expression in its braces, or nothing. [Elements are optional](../lexer-elements.md).
 
 ### Parentheses
 

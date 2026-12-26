@@ -42,7 +42,7 @@ next():
     return i
 ```
 
-```pseudo | The moves that a parser makes. A kind here is a kind of node.
+```pseudo | The moves that a parser makes. A kind here is a kind of node. Two more, for tokens, are below.
 open(kind):
     flush()
     push (kind, length of pending)
@@ -88,9 +88,21 @@ close():
 
 A child starts and ends where its node or its token does. All offsets are known, since a node in `pending` is finished.
 
-**The root** is the exception in one point. It is opened before anything else, and *without* `flush`, by pushing (`SourceFile`, 0). So a comment at the start of the file is inside the root, which has no parent that could hold it. At the end the parser makes a `flush`, so that the spaces after the last token are in the tree, and then `close`. Now `pending` has one entry, the root, and `open` none. The root is the last node.
+**The root** is the exception in one point: it is opened without a `flush`. All moves of the parser stand between these two:
 
-There are two more moves, which change a token before it is taken. They concern the next token that is not trivia, and leave the trivia before it where it is.
+```pseudo | The first and the last step for a file.
+begin():
+    push (SourceFile, 0) onto open
+
+end():
+    flush()
+    close()
+    root <- length of nodes - 1
+```
+
+So a comment at the start of the file is inside the root, which has no parent that could hold it, and the spaces after the last token are in the tree. After `end` the list `pending` has one entry, the root, and `open` none.
+
+There are two more moves, `rename` and `split`, which change a token before it is taken. They concern the next token that is not trivia, and leave the trivia before it where it is.
 
 ```pseudo | Changing the next token. kind, one and two are kinds of tokens.
 rename(kind):

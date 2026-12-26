@@ -40,7 +40,9 @@ else:
 
 *Has an else* means that there is an `elseIf` or an `elseBlock` in [the parts of the `if`](views.md#the-head-of-an-if). The function `hasElse` tells it. It asks for this one `if` and not for the chain: whether the last `if` of a chain has an else is looked at when the value is needed, and then the checker says what is missing.
 
-A declaration is a `Stmt` too, so it replaces what stood before it as the last one. A comment or a line break changes nothing. A file of older Gloss ends its statements with line breaks, and there no block has a value.
+A declaration is a `Stmt` too, so it replaces what stood before it as the last one. A group of them, `var ( … )`, is a `DeclGroup`, which is in no sum, and the steps pass over it. That is an oversight of the compiler: in the body `if a { 1 } else { 2 } var (_ = two();)` the `if` is the tail, the function returns its value, and `two` is never called. Without the parentheses there is no tail, and the checker says "missing return". In your own version let a `DeclGroup` replace what stood before it.
+
+A comment or a line break changes nothing. A file of older Gloss ends its statements with line breaks, and there no block has a value.
 
 {{check tree-tails}}
 | In the braces of a function | The tail | Why |

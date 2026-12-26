@@ -49,8 +49,8 @@ The command line is for the back end, whose [flags](../ref/flags.md#the-compiler
 | --- | --- |
 | `-p PATH` | the import path of the package. A program is `main` |
 | `-importcfg FILE` | [where the compiled packages are](#where-the-imports-are) |
-| `-trimpath LIST` | how the names of files are changed in the unit |
-| `-d LIST` | only for its setting `syncframes`, which puts [marks into the unit](../pkgbits/writing.md#sync-markers) |
+| `-trimpath LIST` | [how the names of files are changed](#the-names-of-files-in-the-unit) in the unit |
+| `-d LIST` | a list, split at `,`. The front end looks for `syncframes=N` or `syncframes:N` in it, which puts [marks into the unit](../pkgbits/writing.md#sync-markers), and passes over the rest |
 | `-dependency` | the package is of a project that the one being built depends on, so [some warnings](#what-is-printed) are left out |
 | a word that ends in `.gl` or `.go` and does not begin with `-` | a source file. One in `.go` is refused, with a message of its own |
 
@@ -94,7 +94,7 @@ A flag that comes twice counts with its last value. A value may begin with `-`. 
 
 ### Response files
 
-A word `@FILE` stands for the words in a file, a **response file**. Those words may be of this form again. This is done before the loop above, over all words, those that are the value of a flag too. If the file cannot be read, the compiler prints `open FILE: no such file or directory`, or what else the system says, and ends with the status 1.
+A word `@FILE` stands for the words in a file, a **response file**. Those words may be of this form again. This is done before the loop above, over all words, those that are the value of a flag too. If the file cannot be read, the compiler [says why](#files-that-cannot-be-read) and ends with the status 1. The name of the file is taken as it stands, from the directory in which the compiler was started, also for a name that stands in another response file. Nothing stops a file that names itself: the program runs until its stack is full. In your own version stop at some depth.
 
 The text of the file is split at spaces, tabs, line feeds and carriage returns, unless they are quoted.
 
@@ -179,6 +179,9 @@ for each name in files, in their order:
         stop with 2
     parse text     -- never fails
 read the import configuration cfg
+if GLOSS_ICE_TEST is set and not empty,
+        and not "worker":
+    panic; see below
 check all files as the package path
 print the diagnostics, in their order
 if one of them is an error:
@@ -194,11 +197,25 @@ What is printed here goes to the standard error, each message with a line feed a
 Some of the order can be seen from outside, and a build that reads the messages relies on it.
 
 - **No files is no error of the front end.** `glossc -V` has none, and is a question to the back end. `glossc` alone gets the list of flags from it.
-- **A file that cannot be read hides the mistakes in all others.** All files are read before one message about their contents is printed. A missing file has the message `NAME: not found`.
+- **A file that cannot be read hides the mistakes in all others.** All files are read before one message about their contents is printed.
 - **An error of syntax does not stop the checker.** The trees go to it as they are, with the parser's errors, and it reports both sorts in one list. So one run shows a missing `;` and a wrong type in another function.
 - **An error stops before the unit.** The back end never gets a package that is wrong, and has no message for a mistake in a program but a few about its own limits.
 
 The last point is what makes the halves separate. If the back end had to be ready for a wrong program, each of its steps would have to be.
+
+### Files that cannot be read
+
+The front end reads three sorts of files, and two of them have to be there. The words of the message are not the same, because two libraries are at work.
+
+{{check tree-unread}}
+| What is wrong | For a source file | For a response file |
+| --- | --- | --- |
+| it is not there | `FILE: not found` | `open FILE: no such file or directory` |
+| it is a directory | `FILE: is a directory` | `read FILE: is a directory` |
+| a part of its path is a file | `FILE: not a directory` | `open FILE: not a directory` |
+| it may not be read | `FILE: permission denied (reading)` | `open FILE: permission denied` |
+
+The import configuration may be missing. It then counts as an empty one, whatever the reason.
 
 ## Where the imports are
 
@@ -209,7 +226,22 @@ packagefile gloss/std/fmt=/home/ada/.cache/gloss-build/2d/2db7…-d
 importmap old/path=new/path
 ```
 
-A line is trimmed, and cut at its first space. If the first part is `packagefile` or `importmap`, the rest is cut at its first `=`. Every other line is passed over, comments and empty ones too. A file that is not there counts as an empty one.
+```pseudo | Reading the import configuration. Both maps are empty at the start.
+for each line, split at line feeds:
+    take the white space off both its ends
+    cut it at its first space into
+            verb and rest
+    cut rest at its first '=' into
+            name and value
+    if one of the two is not there:
+        go on with the next line
+    if verb is "packagefile":
+        packagefile[name] <- value
+    if verb is "importmap":
+        importmap[name] <- value
+```
+
+White space is that of Unicode, so a no-break space goes too. Spaces beside the `=` belong to the name and to the value. If a name comes twice, the later line counts. A line of any other form is passed over, comments and empty ones too.
 
 ```pseudo | Finding the compiled package for an import path.
 real <- importpath
@@ -221,6 +253,8 @@ if packagefile has no line for real:
         for "importpath"
 open the file that packagefile names
 ```
+
+An `importmap` is followed once: what it gives is not looked up in it again. In the message the path that was asked for, not what the map made of it, is between quotes, and written as [a text in the dump of a tree](tree.md#the-dump). This is seen only if a path has such characters as `"`, which no `import` of today's Gloss can write.
 
 A failure is no end of the program. It is the checker that asks, when it comes to the `import`, and it reports what it was told, at that place. The [[prelude]] is imported without being written anywhere, so its message has no place, and begins with `-` in the place of one:
 
@@ -238,11 +272,25 @@ printf 'package p;\n\npub fn two() int { 2 }\n' >ok.gl
 The checker returns a finished list. The front end prints a line for each entry:
 
 - `FILE:LINE:COLUMN: TEXT` for an error, and `FILE:LINE:COLUMN: warning: TEXT` for a warning. `FILE` is the name as it was given on the command line. Lines and columns count from 1, and columns count bytes.
+- An entry without a place, for the whole package, has `-` in place of `FILE:LINE:COLUMN`. Its file counts as the empty name, so it comes first.
+- `TEXT` is one line. If it has a line feed in it, because it quotes a piece of source, each run of white space in it becomes one space.
 - The list is sorted by the name of the file, byte by byte, then by line, then by column. Entries of one place stay in the order in which they were found, so the sort has to be a stable one. The order of the files on the command line has no influence: `./use.gl` comes before `bad.gl`, because `.` is less than `b`.
 - An entry that only the author of the package can act on is marked as such. With `-dependency` it is left out. All of these are warnings.
 - One error is enough for the status 2. Warnings alone leave the status to the back end.
 
 [Every diagnostic](../ref/diagnostics.md) has the texts. If two files have the package clauses `p` and `q`, nothing is said here: the build command has read these clauses before, and does not call the compiler.
+
+```pseudo | The line and the column of the offset at in text.
+line, column <- 1, 1
+for each byte of text before at:
+    if it is a line feed:
+        line <- line + 1
+        column <- 1
+    else:
+        column <- column + 1
+```
+
+The checker asks for many places. So it makes a list of the offsets at which lines begin, once for each file, and looks in it, by halving, for the last that is not more than `at`. In a file with [foreign blocks](../lexer-parser.md#what-comes-between) the places are those of the text before it was rewritten.
 
 Here are a few files, all in one directory, with the import configuration of the running program.
 
@@ -271,39 +319,15 @@ The last column is the subject of the next section. That `notes.txt` alone gives
 
 ## Handing over
 
-The unit is a file in the directory that the variable `TMPDIR` names, or in `/tmp` if it is not set or empty. The file's name is `glossunit-` and the number of the process, so that compilers that run at the same time do not meet. If it cannot be written, the reason is printed, and the status is 2.
+The unit is a file in the directory that the variable `TMPDIR` names, or in `/tmp` if it is not set or empty. The file's name is `glossunit-` and the number of the process, so that compilers that run at the same time do not meet. If the directory's name ends in `/`, no second one is put behind it. If the file cannot be written, `FILE: ` and the reason are printed, as [for a source file](#files-that-cannot-be-read), and the status is 2.
 
 Then the front end puts two words in front of the arguments, `-glossunit` and the name of the file, and the back end begins as if it had been called with them. It reads [the flags](../ref/flags.md#how-a-flag-is-read) again, all of them this time. This is why an unknown flag is reported only after the whole package was checked.
 
-The back end reads the unit into memory and removes the file at once. If it stops before that, the file stays: the rows with *yes* in the table show two ways. Nothing cleans such files up.
+The back end reads the unit into memory and removes the file at once. If it stops before that, the file stays: the rows with *yes* in the table show two ways. A panic while the unit is written leaves a part of one. Nothing cleans such files up.
 
-**Naming a unit yourself.** The words that the front end adds stand first, and the last value of a flag counts. So a `-glossunit` of your own wins, and this is the way to try [[the unit of your own front end => 3.5]] with the real back end:
+### The names of files in the unit
 
-```run | The compiler is given a unit. Its own is taken from a run that stops at an unknown flag.
-mkdir units
-TMPDIR=$PWD/units "$T/glossc" -p main -importcfg importcfg \
-  -nosuch main.gl 2>/dev/null || true
-mv units/glossunit-* main.unit
-cp main.unit copy.unit
-"$T/glossc" -p main -importcfg importcfg -pack -o main.a \
-  -glossunit copy.unit main.gl
-"$T/glosslink" -importcfg importcfg -o prog main.a
-./prog
-ls *.unit
-```
-
-```output
-total 15.14
-main.unit
-```
-
-Three things to know about it:
-
-- The compiler removes the file that you name. It believes that the unit is its own. So give it a copy. Its own one stays behind in its place.
-- The front end still parses and checks the files that are named, and stops if they are wrong.
-- What is compiled is the unit alone. The files need not have anything to do with it.
-
-**Names of files in the unit.** The program that is built says in a traceback which file a function is from, and that name comes from the unit. The writer puts the directory of the first file in front of each name that does not begin with `/`, and then applies `-trimpath`. For `ok.gl` that directory is `.`, and nothing changes. For `sub/ok.gl` it is `sub`, and the name in the unit is `sub/sub/ok.gl`. This is wrong. It does no harm in a build, for the build command gives every name from the root on. Your own version can write the name as it was given.
+The program that is built says in a traceback which file a function is from, and that name comes from the unit. The writer puts the directory of the first file in front of each name that does not begin with `/`, and then applies `-trimpath`. For `ok.gl` that directory is `.`, and nothing changes. For `sub/ok.gl` it is `sub`, and the name in the unit is `sub/sub/ok.gl`. This is wrong. It does no harm in a build, for the build command gives every name from the root on. Your own version can write the name as it was given.
 
 ```run | The wrong name can be seen in the compiled package.
 mkdir sub
@@ -312,7 +336,41 @@ cp ok.gl sub/ok.gl
 grep -aqF sub/sub/ok.gl p.a
 ```
 
-The value of `-trimpath` is a list of `FROM=>TO`, with a `;` between two. The first entry whose `FROM` is the whole name or is followed in it by a `/` is applied: `FROM` becomes `TO`, and if `TO` is empty the `/` goes too. Here capital and small letters of ASCII are the same, and so are `/` and `\`. An empty `FROM` fits nothing. Each entry is cut at its last `=>`, and without one its `TO` is empty.
+The value of `-trimpath` is a list of `FROM=>TO`, with a `;` between two. The first entry that fits is applied, and only that one.
+
+```pseudo | What -trimpath makes of a name. Two bytes are alike if they are equal, or the same letter of ASCII, one of them a capital, or if each is a '/' or a '\'.
+for each entry of the list, cut at ';':
+    from, to <- cut entry at its last "=>"
+    if there is none:
+        from, to <- entry, ""
+    n <- length of from
+    if n = 0, or n > length of name, or
+            the first n bytes of name are
+            not alike those of from:
+        go on with the next entry
+    rest <- name without its first n bytes
+    if rest is empty:
+        the result is to; stop
+    if rest begins with neither '/' nor
+            '\':
+        go on with the next entry
+    if to is empty:
+        the result is rest without its
+                first byte; stop
+    the result is to and rest; stop
+the result is name
+```
+
+{{check tree-trims}}
+| The list | The name | What it becomes |
+| --- | --- | --- |
+| `/src/p=>acme/p` | `/src/p/a.gl` | `acme/p/a.gl` |
+| `/src/p` | `/src/p/a.gl` | `a.gl` |
+| `/src/p=>x` | `/src/pq/a.gl` | `/src/pq/a.gl` |
+| `/src/=>x` | `/src/a.gl` | `/src/a.gl` |
+| `=>x;/SRC=>y;/src=>z` | `/src/a.gl` | `y/a.gl` |
+| `/src/a.gl=>b.gl` | `/src/a.gl` | `b.gl` |
+| `/a=>b=>c` | `/a/a.gl` | `/a/a.gl` |
 
 ## When the front end is wrong
 
@@ -328,7 +386,7 @@ The place is found so:
 2. For any other panic it is the start of the statement that was last begun. The checker, and the writer of function bodies, note each statement as they come to it.
 3. If none was begun, it is `1:1` of the first file.
 
-If the variable `GLOSS_ICE_TRACE` is set to anything but an empty text, nothing is caught, and the panic ends the program with its traceback and the status 2. Whoever mends the compiler needs it. `GLOSS_ICE_TEST=1` makes the front end panic just before it checks, which is how the table shows the message.
+If the variable `GLOSS_ICE_TRACE` is set to anything but an empty text, nothing is caught, and the panic ends the program with its traceback and the status 2. Whoever mends the compiler needs it. `GLOSS_ICE_TEST=1` makes the front end panic just before it checks, which is how the table shows the message. Any other text does the same, but for `worker`: with that the back end panics, in one of the tasks that compile functions.
 
 Only the steps from the checking on are guarded. A panic in the parser is not caught. The parser is a simpler program, and [is tried on random text](../lexer-cost.md#how-the-real-one-is-tested).
 
@@ -359,21 +417,9 @@ bad.gl:4:10: expected an expression
 It differs from the main way in these points:
 
 - The word `parse` has to be the first after the program's name. All that follow are names of files, of whatever ending. `-` and `@` mean nothing.
-- The messages go to the standard output. That a file cannot be read, `NAME: not found`, goes to the standard error. It goes on with the next file in both cases, and the status is 1 at the end. Without any file the status is 0.
-- The files are read in their order, and nothing is sorted across them.
+- The messages go to the standard output. That [a file cannot be read](#files-that-cannot-be-read) goes to the standard error. It goes on with the next file in both cases, and the status is 1 at the end. Without any file the status is 0.
+- The files are read in their order. The errors of a file are printed in the order of [its list](tree.md#three-lists), which may differ from that of the text.
 - [Foreign blocks](../lexer-parser.md#what-comes-between) are not rewritten first, so a file that has one gets errors that it does not deserve.
-
-```pseudo | The line and the column of the offset at in text.
-line, column <- 1, 1
-for each byte of text before at:
-    if it is a line feed:
-        line <- line + 1
-        column <- 1
-    else:
-        column <- column + 1
-```
-
-For one message this is fast enough. The checker asks for many places, so it makes a list of the offsets at which lines begin, once for each file, and looks for the last that is not more than `at`.
 
 ## Cost
 
@@ -386,7 +432,7 @@ These are the times of the parts for the package that is the checker itself, the
 | writing the unit | {{m treefront.write}} |
 | the whole compiler, with a back end that compiles one function at a time | {{m treefront.all}} |
 
-The compiler prints the first three itself, in microseconds, as a line at the end of the file that the variable `GLOSS_FRONT_TIME` names. The numbers are the best of five runs, and the last is what the clock says of the whole process.
+The compiler counts the first three itself, in microseconds. If the variable `GLOSS_FRONT_TIME` names a file, it puts a line at the end of it: the import path, the sum, and `parse=N`, `check=N` and `write=N`, with a space between two. The numbers are the best of five runs, and the last is what the clock says of the whole process.
 
 The compiler makes many small objects and ends soon. So it starts with a [[heap goal]] of 128 MiB, 2^27 bytes: the garbage collector does not run before that much has been allocated, and for most packages it never does. This is left out if `GLOSS_GC` or `GLOSS_MEMLIMIT` is set to something, since then the user has decided. It is a matter of speed alone.
 
@@ -404,7 +450,31 @@ A first version needs `-p`, `-importcfg`, the files, the list of diagnostics on 
 
 Put the real parser and checker behind your version of this page if yours are not written, or the reverse. Then compare what it prints and its status with the table above, for the same files. Try each of the four flags in both forms, twice, last on the line, and after the files.
 
-For the hand-over, run `glossc` with a [unit of your own](#handing-over). It is the same command for a unit that is one day written by your own front end.
+**Give the real back end a unit.** The words that the front end adds stand first, and the last value of a flag counts. So a `-glossunit` of your own wins, and this is the way to try [[the unit of your own front end => 3.5]] with the real back end:
+
+```run | The compiler is given a unit. Its own is taken from a run that stops at an unknown flag.
+mkdir units
+TMPDIR=$PWD/units "$T/glossc" -p main -importcfg importcfg \
+  -nosuch main.gl 2>/dev/null || true
+mv units/glossunit-* main.unit
+cp main.unit copy.unit
+"$T/glossc" -p main -importcfg importcfg -pack -o main.a \
+  -glossunit copy.unit main.gl
+"$T/glosslink" -importcfg importcfg -o prog main.a
+./prog
+ls *.unit
+```
+
+```output
+total 15.14
+main.unit
+```
+
+Three things to know about it:
+
+- The compiler removes the file that you name. It believes that the unit is its own. So give it a copy. Its own one stays behind in its place.
+- The front end still parses and checks the files that are named, and stops if they are wrong.
+- What is compiled is the unit alone. The files need not have anything to do with it.
 
 The tests of the real one are these.
 

@@ -32,9 +32,9 @@ A tree could be made of objects with pointers. This one is made of three lists, 
 | `tokens` | `List<syntax.Token>` | all [tokens](../lexer.md#the-token), trivia and `EOF` too, in the order of the text |
 | `nodes` | `List<NodeData>` | all nodes, each after everything that is inside it |
 | `children` | `List<Child>` | the children of all nodes. Those of one node stand together |
-| `errors` | `List<SyntaxError>` | what is wrong with the syntax: messages, each with an offset, in the order of the offsets. [[1.9]] is about them |
+| `errors` | `List<SyntaxError>` | what is wrong with the syntax: messages, each with an offset. [[1.9]] is about them |
 | `rootIndex` | `int` | the root, which is the last node |
-| `semis` | `bool` | [whether the file is of today's Gloss](../lexer-after.md#which-kind-of-file-it-is), which ends its statements with `;` |
+| `semis` | `bool` | [whether the file is of today's Gloss](../lexer-after.md#which-kind-of-file-it-is), which ends its statements with `;`. [What gives a block its value](answers.md#the-tail) depends on it |
 
 ```layout 40 of=compiler/lib/cst/tree.gl:NodeData | A node. Its children are the entries `first` to `first` + `count` - 1 of the list of children.
 1 kind : [one of the 105](../ref/node-kinds.md)
@@ -57,6 +57,8 @@ Here is a small file, `const x = 2 * y;`, in these lists.
 ```tree-lists root=4 of=14,15 tokens=13 | The root is the node 4. Its two children are the entries 14 and 15, and the first of them is the node 3. A `·` is a space.
 const x = 2 * y;
 ```
+
+The list of errors is nearly in the order of the text, and a stage must not count on more. The parser adds an error when it finds it, and a missing `;` is reported at the end of the token before it, so it can come after an error that stands further on. Only if the lexer found something wrong too are its errors put behind those of the parser, and all sorted by the offset. The sort is a stable one.
 
 The tokens are not repeated in the figure. There are thirteen, `EOF` the last of them, and the numbers after *token* are their places.
 
@@ -125,7 +127,7 @@ Trivia has no line, but it is not lost to the comparison: a comment that is in t
 The text of a token is written so that it stays on one line. Go through it by characters:
 
 - A `"` and a `\` get a `\` in front.
-- A printable character stands for itself. These are the space of ASCII, and the letters, marks, digits and numbers, punctuation and symbols of Unicode, its categories L, M, N, P and S. [Page R.36](../ref/made-numbers.md) has a program that lists them.
+- A printable character stands for itself. These are the space of ASCII, and all characters whose category in Unicode 17.0.0 begins with L, M, N, P or S: letters, marks, numbers, punctuation and symbols. The category is the third field of a line of `UnicodeData.txt`; [a page of R.36](../ref/made-unicode.md#reading-the-files) says where the file is and how it is read. A library that knows an older Unicode writes some new characters as escapes: 17.0.0 has 4,803 more than 16.0.0.
 - The seven control characters that have a letter are written with it: `\a` `\b` `\t` `\n` `\v` `\f` `\r`, for the bytes 7 to 13 in this order.
 - Any other below 0x80 is `\x` and two hexadecimal digits.
 - Any other character is `\u` and four digits if it is below 0x10000, and `\U` and eight if not.
