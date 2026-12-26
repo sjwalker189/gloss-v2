@@ -616,7 +616,42 @@ it says; each is an error now, or does what docs/reference.md says.
   its name; for a list of children write `{xs}`, not `{...xs}`.
 - New: a label may open the block of an `if Debug { rows: for ... }`, a
   variable may be named `spawn` before `in` and `is`, and the message of a
-  `todo` and the operand of a `transmute` may be a template with insertions.
+  `todo` may be a template with insertions.
+- **A tuple's elements have no names** in a pattern. `(x: 5, _)` was
+  taken as `(_)`, so the arm matched every pair: write `(5, _)`. A
+  pattern for more or fewer elements than the tuple has is an error.
+- **`xs[1::3]`** was `xs[1:3]`. A slice with a second colon says where it
+  ends, `xs[1:2:3]`.
+- **A variant has no value of its own.** `Red = 1`, and whatever else stood
+  there, was read and ignored: take it out.
+- **Default values** belong to the parameters of a declared function. One
+  of an arrow function, `(a: int = 3) => a`, was ignored and is an
+  error. One in an interface's method is checked, and is for whoever
+  reads it: a call through the interface gives every argument.
+- **`T()`** of a union without `nil`, and of a pointer, is an error: they
+  have no zero value (docs/reference.md, Zero values). It gave the first
+  member's, and a pointer to nothing.
+- **`transmute(T) x`** needs what docs/reference.md (Conversions) says: two
+  types of one size, neither of which holds a pointer. `transmute(string)
+  n` made a string of memory that is none. Where the size of a type is
+  the compiler's to choose, an enum's or a union's, it is refused too.
+- **`@linkname`** is for a file with `import std.unsafe;`, and names the
+  symbol of a function or variable of the package. On a method it did
+  nothing.
+- **A constant converted to `f32` or `f64` fits it**, as one converted to an
+  integer type does: `f32(1e100)` failed inside the compiler.
+- **Words written twice**, `pub pub fn` and `@open @open`, and **names of
+  arguments** where they mean nothing, `int(x: 1)` and `len(s: "a")`,
+  are errors. So is `_ = nil;`, since nothing says of what type it is.
+- **`T(...v)`** of a field whose type is a union, or a `?*T`, that `v` has as
+  a member's type or a `*T`, failed inside the compiler. It is an error,
+  as for any field of another type: set the field after the spread.
+- New: a block that ends in `break;` or `continue;` needs no value in a
+  `match` or an `if` that gives one, as an arm that leaves needs none. An
+  arrow function may take any number of values, `(xs: ...int) => len(xs)`.
+  An arrow function that ends in a call of several results is one that
+  gives a tuple, where one value is expected: `xs.map(s => s.cut("=")
+  .unwrap(("", "")))` was a list of the first result alone.
 
 ## 14. A field's name in JSON is the name it is declared with (by hand)
 
