@@ -84,3 +84,14 @@ is held to is in the last column.
 | `regalloc-uses` | directive | the distances to the next use | the same |
 | `pkgbits` | stage | `pkgbits marked SECTION N`: an element of a file with markers | the export data |
 | `pkgbitsmove` | stage | the steps that make export data from the unit | export data, equal to the compiler's |
+| `tree-breaks` | check | the inside of a function, what its `break` ends, and whether something is passed on the way | the compiler's `breakTarget` |
+| `tree-front` | check | a command line of `glossc`, its status, what it prints, and whether a unit is left behind | `glossc`, and the steps of 1.1 done by the generator |
+| `tree-notnames` | check | the kinds of tokens that are no names in a declaration | the source |
+| `tree-quotes` | check | the text of a token, and what a dump of the tree has for it | the compiler's dump, and that of the second builder |
+| `tree-tails` | check | the inside of a function, and the statement that gives it its value, or none | the compiler's `tailOf` |
+| `tree-words` | check | the text of a response file, and its words | `glossc`, and the steps of 1.1 |
+| `tree-dump` | fence | the dump of the tree of a small source: `tree-dump [bytes]` | the second builder, which is held to the compiler's parser |
+| `tree-lists` | fence | the lists of nodes and children of a small source. `root=4 of=14,15 tokens=13` are what the text says of them | the same |
+| `tree-moves` | fence | moves of the builder, each on a line, and the dump of what they make of the text behind the name | the second builder |
+| `tree-steps` | fence | the moves that make the first node of a kind, with what is pending after each: `tree-steps KIND [bytes]` | the same, with moves worked out from the compiler's tree |
+| `tree-view` | fence | what the functions of a view give for a piece of code: `tree-view FnDecl` | the compiler's views |

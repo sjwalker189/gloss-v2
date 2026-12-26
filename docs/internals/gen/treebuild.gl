@@ -1,0 +1,758 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Chapter 1.4: the lossless tree. TreebuildTree is a second tree with a
+// second builder, which does what the pseudocode of the pages says, line
+// for line. It is driven by moves, and the moves that make a file's tree
+// are worked out from the compiler's tree of it. What it makes is
+// compared with the compiler's tree, number by number, for every file of
+// the tree and for pieces of them with a token changed, and its dump with
+// the compiler's.
+
+import std.cmd.glossc.cst;
+import std.cmd.glossc.syntax;
+import std.fmt;
+import std.fs;
+import std.text;
+import std.time;
+import std.ui.html.{Code, Pre};
+import std.unicode;
+import std.unicode.utf8;
+
+fn init() {
+	areas.push(Area(
+		name: "treebuild",
+		fences: {"tree-steps": treebuildSteps, "tree-lists": treebuildLists, "tree-dump": treebuildDumped, "tree-moves": treebuildByHand},
+		checks: {"tree-quotes": treebuildQuotes},
+		whole: [
+			Whole(name: "the builder of 1.4, on every file and on broken pieces", slow: true, covers: ["tree"], run: treebuildAll),
+			Whole(name: "the builder of 1.4, by hand", covers: ["tree"], run: treebuildHand),
+		],
+		measure: Some(treebuildMeasure),
+	));
+}
+
+// A TreebuildChild is an entry of the list of children.
+struct TreebuildChild {
+	isNode: bool,
+	index: int,
+}
+
+struct TreebuildNode {
+	kind: cst.NodeKind,
+	parent: int,
+	first: int,
+	count: int,
+	start: int,
+	end: int,
+}
+
+struct TreebuildOpen {
+	kind: cst.NodeKind,
+	from: int,
+}
+
+// A TreebuildMove is one call of the builder.
+enum TreebuildMove {
+	Open(cst.NodeKind),
+	Mark,
+	OpenAt(int, cst.NodeKind), // what the mark gave
+	Take,
+	Close,
+	Rename(syntax.TokenKind),
+	Split(syntax.TokenKind, int, syntax.TokenKind),
+}
+
+struct TreebuildTree {
+	src: string,
+	tokens: List<syntax.Token>,
+	nodes: List<TreebuildNode>,
+	children: List<TreebuildChild>,
+	root: int,
+	// The builder's own.
+	pos: int,
+	pending: List<TreebuildChild>,
+	open: List<TreebuildOpen>,
+}
+
+impl TreebuildTree {
+	fn new(src: string) *TreebuildTree {
+		// (A copy: rename and split change it.)
+		return &TreebuildTree(src: src, tokens: syntax.tokenize(src).concat(), nodes: [], children: [], root: 0, pos: 0, pending: [], open: []);
+	}
+
+	fn flush(&self) {
+		for syntax.isTrivia(self.tokens[self.pos].kind) {
+			self.pending.push(TreebuildChild(isNode: false, index: self.pos));
+			self.pos++;
+		}
+	}
+
+	fn next(self) int {
+		var i = self.pos;
+		for syntax.isTrivia(self.tokens[i].kind) {
+			i++;
+		}
+		return i;
+	}
+
+	fn begin(&self, kind: cst.NodeKind) {
+		self.flush();
+		self.open.push(TreebuildOpen(kind: kind, from: len(self.pending)));
+	}
+
+	fn mark(&self) int {
+		self.flush();
+		return len(self.pending);
+	}
+
+	fn beginAt(&self, m: int, kind: cst.NodeKind) {
+		self.open.push(TreebuildOpen(kind: kind, from: m));
+	}
+
+	fn take(&self) {
+		self.flush();
+		if self.tokens[self.pos].kind != EOF {
+			self.pending.push(TreebuildChild(isNode: false, index: self.pos));
+			self.pos++;
+		}
+	}
+
+	fn close(&self) {
+		val o = self.open.pop().unwrap(TreebuildOpen(kind: Error, from: 0));
+		val n = len(self.nodes);
+		var start = int(self.tokens[self.next()].start);
+		var end = start;
+		if len(self.pending) > o.from {
+			start = self.startOf(self.pending[o.from]);
+			end = self.endOf(self.pending[len(self.pending) - 1]);
+		}
+		val first = len(self.children);
+		for c in self.pending[o.from:] {
+			self.children.push(c);
+			if c.isNode {
+				self.nodes[c.index].parent = n;
+			}
+		}
+		self.nodes.push(TreebuildNode(kind: o.kind, parent: -1, first: first, count: len(self.pending) - o.from, start: start, end: end));
+		self.pending = self.pending[:o.from];
+		self.pending.push(TreebuildChild(isNode: true, index: n));
+	}
+
+	fn rename(&self, kind: syntax.TokenKind) {
+		self.tokens[self.next()].kind = kind;
+	}
+
+	fn split(&self, one: syntax.TokenKind, size: int, two: syntax.TokenKind) {
+		val i = self.next();
+		val t = self.tokens[i];
+		self.tokens[i] = syntax.Token(kind: one, start: t.start, len: u32(size));
+		self.tokens.insert(i + 1, syntax.Token(kind: two, start: t.start + u32(size), len: t.len - u32(size)));
+	}
+
+	fn startOf(self, c: TreebuildChild) int {
+		return if c.isNode { self.nodes[c.index].start } else { int(self.tokens[c.index].start) };
+	}
+
+	fn endOf(self, c: TreebuildChild) int {
+		return if c.isNode { self.nodes[c.index].end } else { int(self.tokens[c.index].start + self.tokens[c.index].len) };
+	}
+
+	// first opens the root: the trivia before the first token is its own.
+	fn start(&self) {
+		self.open.push(TreebuildOpen(kind: SourceFile, from: 0));
+	}
+
+	fn finish(&self) {
+		self.flush();
+		self.close();
+		self.root = len(self.nodes) - 1;
+	}
+
+	fn do(&self, m: TreebuildMove) {
+		match m {
+			Open(k) => self.begin(k),
+			Mark => _ = self.mark(),
+			OpenAt(m, k) => self.beginAt(m, k),
+			Take => self.take(),
+			Close => self.close(),
+			Rename(k) => self.rename(k),
+			Split(a, n, b) => self.split(a, n, b),
+		}
+	}
+
+	// kids are the children of a node.
+	fn kids(self, n: int) List<TreebuildChild> {
+		val d = self.nodes[n];
+		return self.children[d.first:d.first + d.count];
+	}
+
+	fn text(self, i: int) string {
+		return self.src[int(self.tokens[i].start):int(self.tokens[i].start + self.tokens[i].len)];
+	}
+
+	fn dump(self) string {
+		var out = text.Builder();
+		self.dumpNode(self.root, 0, &out);
+		return out.string();
+	}
+
+	fn dumpNode(self, n: int, depth: int, out: *text.Builder) {
+		val d = self.nodes[n];
+		out.add("  ".repeat(depth) + `${treebuildName(inspect(d.kind))} ${d.start}..${d.end}` + "\n");
+		for c in self.kids(n) {
+			if c.isNode {
+				self.dumpNode(c.index, depth + 1, out);
+			} else if val k = self.tokens[c.index].kind; !syntax.isTrivia(k) {
+				out.add("  ".repeat(depth + 1) + treebuildName(inspect(k)) + " " + treebuildQuote(self.text(c.index)) + "\n");
+			}
+		}
+	}
+}
+
+fn treebuildName(s: string) string {
+	return s.cutLast(".").unwrap(("", s)).1;
+}
+
+// treebuildQuote writes a text as the dump does.
+fn treebuildQuote(s: string) string {
+	var out = "\"";
+	var rest = s;
+	for rest != "" {
+		val d = utf8.decodeRune(rest);
+		val size = d.size();
+		val c = rest[0];
+		if size == 1 && c >= 0x80 {
+			out += fmt.sprintf("\\x%02x", c); // no character
+		} else if c == '"' || c == '\\' {
+			out += "\\" + rest[:1];
+		} else if unicode.isPrint(d.rune()) {
+			out += rest[:size];
+		} else {
+			out += match c {
+				'\a' => "\\a",
+				'\b' => "\\b",
+				'\f' => "\\f",
+				'\n' => "\\n",
+				'\r' => "\\r",
+				'\t' => "\\t",
+				'\v' => "\\v",
+				_ => if c < 0x80 { fmt.sprintf("\\x%02x", c) } else if d.rune() < 0x10000 { fmt.sprintf("\\u%04x", d.rune()) } else { fmt.sprintf("\\U%08x", d.rune()) },
+			};
+		}
+		rest = rest[size:];
+	}
+	return out + "\"";
+}
+
+// The moves.
+
+// A TreebuildMaker works out the moves that make the compiler's tree of a
+// source, as the compiler's parser makes them: a node whose first child
+// is a node is opened at a mark, after that child is made, and a token
+// that is not the lexer's is renamed or split just before it is taken.
+struct TreebuildMaker {
+	lexed: List<syntax.Token>,
+	at: int, // the next token of the lexer that is not taken
+	pending: int,
+	moves: List<TreebuildMove>,
+	ranges: Map<int, (int, int)>, // of each node, the moves that make it
+}
+
+fn treebuildMoves(real: *cst.Tree) *TreebuildMaker {
+	val m = &TreebuildMaker(lexed: syntax.tokenize(real.source()).concat(), at: 0, pending: 0, moves: [], ranges: {});
+	for e in real.root().elements() {
+		m.child(e);
+	}
+	return m;
+}
+
+impl TreebuildMaker {
+	fn child(&self, e: cst.NodeOrToken) {
+		match e {
+			ChildNode(n) => self.node(n, None),
+			ChildToken(t) => {
+				if syntax.isTrivia(t.kind()) {
+					self.at++; // the next move takes it along
+				} else {
+					self.token(t);
+				}
+				self.pending++;
+			},
+		}
+	}
+
+	// node makes n. marked is what a mark at its start gave, if there is
+	// one: a chain of nodes that begin at one place needs only one.
+	fn node(&self, n: cst.Node, marked: ?int) {
+		val es = n.elements();
+		val from = self.pending;
+		val move = len(self.moves);
+		if val Some(ChildNode(c)) = es.first() {
+			if marked.isNone() {
+				self.moves.push(Mark);
+			}
+			self.node(c, Some(from));
+			self.moves.push(OpenAt(from, n.kind()));
+			for e in es[1:] {
+				self.child(e);
+			}
+		} else {
+			self.moves.push(TreebuildMove.Open(n.kind()));
+			for e in es {
+				self.child(e);
+			}
+		}
+		// (A parser that looks for more and finds none has taken the trivia
+		// by then.)
+		if val Some(ChildToken(t)) = es.last() {
+			if syntax.isTrivia(t.kind()) {
+				self.moves.push(Mark);
+			}
+		}
+		self.moves.push(Close);
+		self.ranges[n.id()] = (move, len(self.moves));
+		self.pending = from + 1;
+	}
+
+	fn token(&self, t: cst.SyntaxToken) {
+		val l = self.lexed[self.at];
+		val size = int(t.end() - t.start());
+		if size < int(l.len) {
+			// What is left over is a token of the kind that its bytes have.
+			val rest = match l.kind {
+				BitshiftR => syntax.TokenKind.Gt,
+				ShrAssign => GtEq,
+				GtEq => Assign,
+				_ => Question,
+			};
+			self.moves.push(Split(t.kind(), size, rest));
+			self.lexed[self.at] = syntax.Token(kind: rest, start: l.start + u32(size), len: l.len - u32(size));
+		} else {
+			if l.kind != t.kind() {
+				self.moves.push(Rename(t.kind()));
+			}
+			self.at++;
+		}
+		self.moves.push(Take);
+	}
+}
+
+// treebuildMade is the tree that the moves of a source make.
+fn treebuildMade(src: string) *TreebuildTree {
+	val t = TreebuildTree.new(src);
+	t.start();
+	for m in treebuildMoves(cst.parse(src)).moves {
+		t.do(m);
+	}
+	t.finish();
+	return t;
+}
+
+// treebuildDiffer compares the two trees of a source, and holds the
+// compiler's to what the pages say of every tree. broken is whether the
+// source may have errors.
+fn treebuildDiffer(src: string, broken: bool, dumps: bool) ?string {
+	val real = cst.parse(src);
+	val mine = treebuildMade(src);
+	if len(mine.nodes) != real.nodeCount() || len(mine.tokens) != real.tokenCount() || mine.root != real.root().id() || mine.root != real.nodeCount() - 1 {
+		return Some(`${len(mine.nodes)} nodes and ${len(mine.tokens)} tokens, not ${real.nodeCount()} and ${real.tokenCount()}`);
+	}
+	if len(mine.children) != len(mine.nodes) - 1 + len(mine.tokens) - 1 {
+		return Some("a node or a token is no child of any node, or of two");
+	}
+	val right = len(real.errors()) == 0;
+	if !right && !broken {
+		return None; // a file that is wrong on purpose: it is among the pieces
+	}
+	var joined = text.Builder();
+	for i in len(mine.nodes) {
+		val n = real.node(i);
+		val m = mine.nodes[i];
+		if m.kind != n.kind() || m.start != int(n.start()) || m.end != int(n.end()) || m.parent != n.parent().map(p => p.id()).unwrap(-1) || m.count != n.rawCount() {
+			return Some(`the node ${i} is ${m}, not ${n.kind()} ${n.start()}..${n.end()}`);
+		}
+		if i != mine.root && m.parent <= i {
+			return Some(`the node ${i} comes after its parent`);
+		}
+		val es = n.elements();
+		for j, c in mine.kids(i) {
+			val same = match es[j] {
+				ChildNode(x) => c.isNode && c.index == x.id(),
+				ChildToken(x) => !c.isNode && c.index == x.id() && mine.tokens[c.index].kind == x.kind() && int(mine.tokens[c.index].start) == int(x.start()) && mine.text(c.index) == x.text(),
+			};
+			if !same {
+				return Some(`the child ${j} of the node ${i}`);
+			}
+		}
+		if i != mine.root {
+			val trivia = (c: TreebuildChild) => !c.isNode && syntax.isTrivia(mine.tokens[c.index].kind);
+			if m.count > 0 && trivia(mine.kids(i)[0]) {
+				return Some(`the node ${i} begins with trivia`);
+			}
+			if right && (m.count == 0 || trivia(mine.kids(i)[m.count - 1])) {
+				return Some(`the source has no error, and the node ${i} is empty or ends with trivia`);
+			}
+		}
+	}
+	val at = (i: int) => mine.tokens[i];
+	for i in len(mine.tokens) - 1 {
+		joined.add(mine.text(i));
+		if at(i).start + at(i).len != at(i + 1).start {
+			return Some(`the tokens do not meet at ${at(i + 1).start}`);
+		}
+	}
+	if joined.string() != src || cst.tokenText(real.root()) != src {
+		return Some("the tree does not give the source back");
+	}
+	if dumps && mine.dump() != cst.dump(real) {
+		return Some("the dump differs");
+	}
+	return None;
+}
+
+const treebuildDirs = ["compiler", "std", "prelude", "sys", "ui", "runtime", "docs/byexample/examples"];
+
+// treebuildPieces is how many broken pieces are tried.
+const treebuildPieces = 20000;
+
+// treebuildBroken is pieces of sources with a token left out, doubled or
+// exchanged, the same ones each time.
+fn treebuildBroken(sources: List<string>) List<string> {
+	var out: List<string> = [];
+	var seed: u64 = 20261226;
+	val rand = (n: int) => {
+		seed ^= seed << 13;
+		seed ^= seed >> 7;
+		seed ^= seed << 17;
+		return int(seed % u64(n));
+	};
+	val word = (src: string, t: syntax.Token) => src[int(t.start):int(t.start + t.len)];
+	for _ in 200 {
+		val src = sources[rand(len(sources))];
+		val toks = syntax.tokenize(src);
+		for _ in treebuildPieces / 200 {
+			val from = rand(len(toks));
+			val part = toks[from:min(len(toks), from + 1 + rand(60))];
+			val hit = rand(len(part));
+			val what = rand(4);
+			var piece = "";
+			for i, t in part {
+				piece += if i != hit { word(src, t) } else { match what {
+					0 => "",
+					1 => word(src, t) + word(src, t),
+					2 => word(src, toks[rand(len(toks))]),
+					_ => word(src, t),
+				} };
+			}
+			out.push(piece);
+		}
+	}
+	return out;
+}
+
+fn treebuildSources(root: string) List<(string, string)> {
+	var out: List<(string, string)> = [];
+	for dir in treebuildDirs {
+		for path in glossFiles(fs.join(root, dir)) {
+			if val Ok(src) = fs.readText(path) {
+				out.push((path, src));
+			}
+		}
+	}
+	return out;
+}
+
+// treebuildAll holds the second builder to the compiler's.
+fn treebuildAll(s: *Site) Result<List<string>, string> {
+	var wrong: List<string> = [];
+	var sources: List<string> = [];
+	val try = (src: string, from: string, broken: bool, dumps: bool) => {
+		if val Some(why) = treebuildDiffer(src, broken, dumps) {
+			if len(wrong) < 10 {
+				wrong.push(`the builder of 1.4, ${from}: ${why}`);
+			}
+		}
+	};
+	for f in treebuildSources(s.root) {
+		// (The compiler's dump copies its text for each line, so the long
+		// ones are left to the numbers.)
+		try(f.1, f.0, false, len(f.1) < 4000);
+		sources.push(f.1);
+	}
+	var broken = 0;
+	for piece in treebuildBroken(sources) {
+		try(piece, fmt.sprintf("%q", piece), true, true);
+		if len(cst.parse(piece).errors()) > 0 {
+			broken++;
+		}
+	}
+	if len(sources) < 2000 || broken < treebuildPieces / 2 {
+		wrong.push(`the builder of 1.4 was tried on ${len(sources)} files and ${broken} broken pieces only`);
+	}
+	s.notes.push(fmt.sprintf("the builder of 1.4 makes the compiler's trees of %d files and %d pieces, %d of them with errors", len(sources), treebuildPieces, broken));
+	return Ok(wrong);
+}
+
+// treebuildHand tries what the moves of a parser do not do: a mark for a
+// node that begins with a token, a mark that nobody uses, a take at the
+// end of the file, an empty node, and a node at the end of the file.
+fn treebuildHand(s: *Site) Result<List<string>, string> {
+	var wrong: List<string> = [];
+	val t = TreebuildTree.new(" a >> // c\n");
+	t.start();
+	_ = t.mark();
+	t.beginAt(t.mark(), NameExpr);
+	t.take();
+	t.close();
+	t.beginAt(1, BinaryExpr);
+	t.split(RAngle, 1, Gt);
+	t.take();
+	t.begin(Error);
+	t.close();
+	t.take();
+	t.take();
+	t.take();
+	t.begin(cst.NodeKind.Block);
+	t.close();
+	t.close();
+	t.finish();
+	val want = "SourceFile 0..11\n  BinaryExpr 1..11\n    NameExpr 1..2\n      Ident \"a\"\n    RAngle \">\"\n    Error 4..4\n    Gt \">\"\n    Block 11..11\n";
+	if t.dump() != want {
+		wrong.push("the builder of 1.4 by hand gives\n" + t.dump());
+	}
+	val none = treebuildMade("");
+	if none.dump() != "SourceFile 0..0\n" || len(none.children) != 0 {
+		wrong.push("the empty file");
+	}
+	// A name of one word with each character of a block of Unicode.
+	for var r = 0; r < 0x30000; r += 16 {
+		var word = "\"";
+		for k in 16 {
+			word += string(rune(r + k));
+		}
+		if treebuildQuote(word + "\xff") != fmt.sprintf("%q", word + "\xff") {
+			wrong.push(fmt.sprintf("the texts of the dump, from U+%04X", r));
+		}
+	}
+	return Ok(wrong);
+}
+
+// treebuildQuotes holds {{check tree-quotes}}: a text, whose bytes are
+// written \xNN and \n, and what the dump writes for it.
+fn treebuildQuotes(s: *Site, t: Checked) Result<List<string>, string> {
+	var wrong: List<string> = [];
+	for r in t.table.rows {
+		val src = inputOf(r[0]);
+		val real = cst.dump(cst.parse(src));
+		if !real.contains(" " + one(r[1])? + "\n") || !real.contains(" " + treebuildQuote(src) + "\n") {
+			wrong.push(`the dump of ${fmt.sprintf("%q", src)} is ${real}`);
+		}
+	}
+	return Ok(wrong);
+}
+
+// The figures. Each is of a small source, the body of the fence, and made
+// by the second builder, whose tree is first compared with the compiler's.
+
+fn treebuildSample(s: *Site, src: string) Result<*TreebuildTree, string> {
+	if val Some(why) = treebuildDiffer(src, true, true) {
+		return Err(why);
+	}
+	return Ok(treebuildMade(src));
+}
+
+// treebuildSteps shows the moves that make the first node of a kind, with
+// what waits after each: ```tree-steps KIND [bytes] | caption.
+fn treebuildSteps(s: *Site, f: Fenced) Shown {
+	val kind = f.args.words().first().unwrap("");
+	val src = if f.args.contains("bytes") { unescape(f.body) } else { f.body };
+	if val Err(why) = treebuildSample(s, src) {
+		return s.bad(`tree-steps: ${why}`);
+	}
+	val real = cst.parse(src);
+	var best: Option<cst.Node> = None;
+	for i in real.nodeCount() {
+		val n = real.node(i);
+		if treebuildName(inspect(n.kind())) == kind && best.map(b => n.start() < b.start() || n.start() == b.start() && n.end() > b.end()).unwrap(true) {
+			best = Some(n);
+		}
+	}
+	val node = match best {
+		Some(n) => n,
+		None => return s.bad(`tree-steps: the sample has no ${kind}`),
+	};
+	val made = treebuildMoves(real);
+	var from, to = made.ranges[node.id()];
+	if from > 0 {
+		if val Mark = made.moves[from - 1] {
+			from--; // it is this node's too
+		}
+	}
+	val t = TreebuildTree.new(src);
+	t.start();
+	var rows: List<List<string>> = [];
+	var base = 0;
+	for i, m in made.moves[:to] {
+		if i == from {
+			t.flush(); // the trivia before it is not its own
+			base = len(t.pending);
+		}
+		val nodes = len(t.nodes);
+		t.do(m);
+		if i < from {
+			continue;
+		}
+		val said = match m {
+			Open(k) => "open " + treebuildName(inspect(k)),
+			Mark => "mark",
+			OpenAt(_, k) => "openAt " + treebuildName(inspect(k)),
+			Take => "take",
+			Close => "close",
+			Rename(k) => "rename " + treebuildName(inspect(k)),
+			Split(a, n, b) => `split ${treebuildName(inspect(a))} ${n} ${treebuildName(inspect(b))}`,
+		};
+		val waits = t.pending[base:].map(c => if c.isNode { `${treebuildName(inspect(t.nodes[c.index].kind))} ${c.index}` } else { visible(t.text(c.index)) }).collect();
+		val new = if len(t.nodes) > nodes { val d = t.nodes[nodes]; `${nodes}: ${visible(src[d.start:d.end])}` } else { "" };
+		rows.push([said, text.join(waits, "  "), text.join(t.open[1:].map(o => treebuildName(inspect(o.kind))), " "), new]);
+	}
+	// (Only the nodes that are open inside the one that is shown.)
+	val above = len(t.open) - 1;
+	for r in rows {
+		r[2] = text.join(r[2].words().collect()[above:], " ");
+	}
+	return s.captioned("figure", [plainTable(["move", "pending", "open", "node made"], rows, [0, 1, 2, 3], "tokens", "The moves that make " + kind)], f.caption);
+}
+
+// treebuildLists shows the two lists of a tree. What the caption says of
+// them stands behind the name, and is held to it:
+// ```tree-lists root=4 of=14,15 tokens=13 | caption.
+fn treebuildLists(s: *Site, f: Fenced) Shown {
+	val t = match treebuildSample(s, f.body) {
+		Ok(t) => t,
+		Err(why) => return s.bad(`tree-lists: ${why}`),
+	};
+	val root = t.nodes[t.root];
+	for w in f.args.words() {
+		if !["root=" + fmt.sprint(t.root), `of=${root.first},${root.first + root.count - 1}`, "tokens=" + fmt.sprint(len(t.tokens))].contains(w) {
+			return s.bad(`tree-lists: ${w} is not so`);
+		}
+	}
+	var nodes: List<List<string>> = [];
+	for i, n in t.nodes {
+		nodes.push([fmt.sprint(i), treebuildName(inspect(n.kind)), fmt.sprint(n.parent), fmt.sprint(n.first), fmt.sprint(n.count), fmt.sprint(n.start), fmt.sprint(n.end)]);
+	}
+	var kids: List<List<string>> = [];
+	for i, n in t.nodes {
+		kids.push([if n.count == 1 { fmt.sprint(n.first) } else { `${n.first} to ${n.first + n.count - 1}` }, fmt.sprint(i), text.join(t.kids(i).map(c => if c.isNode { `node ${c.index}` } else { `token ${c.index} ${visible(t.text(c.index))}` }), ", ")]);
+	}
+	return s.captioned("figure", [
+		plainTable(["node", "kind", "parent", "first", "count", "start", "end"], nodes, [1], "tokens", "The list of nodes"),
+		plainTable(["children", "of node", "what they are"], kids, [2], "tokens", "The list of children"),
+	], f.caption);
+}
+
+// treebuildDumped shows the dump of a small source: ```tree-dump [bytes] | caption.
+fn treebuildDumped(s: *Site, f: Fenced) Shown {
+	val src = if f.args.contains("bytes") { unescape(f.body) } else { f.body };
+	return match treebuildSample(s, src) {
+		Ok(t) => s.listing(t.dump().trimEnd(), attr(t.dump().trimEnd()), f.caption),
+		Err(why) => s.bad(`tree-dump: ${why}`),
+	};
+}
+
+// treebuildByHand shows the dump that the moves of its body make of the
+// text after its name: ```tree-moves TEXT | caption. The numbers that the
+// marks give are written behind them, and are held to what they give.
+fn treebuildByHand(s: *Site, f: Fenced) Shown {
+	val kinds: Map<string, cst.NodeKind> = {"NameExpr": NameExpr, "BinaryExpr": BinaryExpr, "Error": Error};
+	val words: Map<string, syntax.TokenKind> = {"RAngle": RAngle, "Gt": Gt};
+	val t = TreebuildTree.new(unescape(f.args.trimPrefix("\"").trimSuffix("\"")));
+	t.start();
+	for l in f.body.lines() {
+		val w = l.words().collect();
+		val node = kinds.get(w.last().unwrap("")).unwrap(Error);
+		match w[0] {
+			"open" => t.begin(node),
+			"mark" => {
+				val m = t.mark();
+				if fmt.sprint(m) != w[1] {
+					return s.bad(`tree-moves: ${l} gives ${m}`);
+				}
+			},
+			"openAt" => t.beginAt(int.parse(w[1]).unwrap(0), node),
+			"take" => t.take(),
+			"close" => t.close(),
+			"split" => t.split(words[w[1]], 1, words[w[3]]),
+			_ => return s.bad(`tree-moves: ${l}`),
+		}
+	}
+	t.finish();
+	val dump = t.dump().trimEnd();
+	return s.captioned("listing", [Shown(node: <Pre tabindex="0"><Code>{f.body.trimEnd()}</Code></Pre>, text: f.body), Shown(node: <Pre tabindex="0"><Code>{dump}</Code></Pre>, text: dump)], f.caption);
+}
+
+// treebuildMeasure counts the trees of the toolchain's own files, and
+// times the parser, which runs the lexer too.
+fn treebuildMeasure(root: string) Result<List<(string, string)>, string> {
+	var files: List<string> = [];
+	for path in glossFiles(fs.join(root, "compiler/lib")) {
+		files.push(fs.readText(path).unwrap(""));
+	}
+	var bytes, tokens, trivia, nodes, children, single, most, splits, over = 0, 0, 0, 0, 0, 0, 0, 0, 0;
+	for src in files {
+		val t = cst.parse(src);
+		bytes += len(src);
+		tokens += t.tokenCount();
+		nodes += t.nodeCount();
+		splits += t.tokenCount() - len(syntax.tokenize(src));
+		if t.nodeCount() > t.tokenCount() / 2 + 8 {
+			over++;
+		}
+		for k in syntax.tokenize(src) {
+			if syntax.isTrivia(k.kind) {
+				trivia++;
+			}
+		}
+		var depth = make(List<int>, t.nodeCount());
+		for var i = t.nodeCount() - 1; i >= 0; i-- {
+			val n = t.node(i);
+			depth[i] = n.parent().map(p => depth[p.id()] + 1).unwrap(1);
+			most = max(most, depth[i]);
+			children += n.rawCount();
+			if n.rawCount() == 1 {
+				single++;
+			}
+		}
+	}
+	var best = 1e18;
+	for _ in 5 {
+		val start = time.now();
+		for src in files {
+			_ = cst.parse(src);
+		}
+		best = min(best, time.since(start).seconds());
+	}
+	val per = (n: int, size: int) => f64(n * size) / f64(bytes);
+	return Ok([
+		("treebuild.files", grouped(len(files))),
+		("treebuild.megabytes", fmt.sprintf("%.1f", f64(bytes) / 1e6)),
+		("treebuild.tokens", grouped(tokens)),
+		("treebuild.trivia", fmt.sprintf("%.0f", 100 * f64(trivia) / f64(tokens))),
+		("treebuild.nodes", grouped(nodes)),
+		("treebuild.children", grouped(children)),
+		("treebuild.single", fmt.sprintf("%.0f", 100 * f64(single) / f64(nodes))),
+		("treebuild.depth", grouped(most)),
+		("treebuild.splits", grouped(splits)),
+		("treebuild.over", grouped(over)),
+		("treebuild.tokenBytes", fmt.sprintf("%.1f", per(tokens, 12))),
+		("treebuild.nodeBytes", fmt.sprintf("%.1f", per(nodes, 40))),
+		("treebuild.childBytes", fmt.sprintf("%.1f", per(children, 16))),
+		("treebuild.allBytes", fmt.sprintf("%.0f", per(tokens, 12) + per(nodes, 40) + per(children, 16))),
+		("treebuild.milliseconds", fmt.sprintf("%.0f", best * 1e3)),
+		("treebuild.nanosPerToken", fmt.sprintf("%.0f", best * 1e9 / f64(tokens))),
+	]);
+}
