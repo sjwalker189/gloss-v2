@@ -787,15 +787,22 @@ names its line.
 - **Pairs** of `LDXP`, `STXP` and `CASPD` and their like are of general
   registers. `RSP` in one was `ZR`, and `F4` was `R4`.
 - **`ZR` as a base** was `RSP`, and `RSP` as an index was `ZR`: `MOVD (ZR),
-  R1` and `MOVD (R9)(RSP), R1` are errors, and so is `VLD1.P (R9)(ZR), …`,
-  which moved the base by the size of the list.
+  R1`, `MOVD $8(ZR), R1` and `MOVD (R9)(RSP), R1` are errors, and so is
+  `VLD1.P (R9)(ZR), …`, which moved the base by the size of the list.
 - **An index** beside an address or a named place was dropped: `MOVD
-  $(R1)(R2), R3` was `MOVD R1, R3`. Use `ADD`.
+  $(R1)(R2), R3` was `MOVD R1, R3`. Use `ADD`. A shift of the index in
+  `VLD1.P (R1)(R2<<1), V1.B[1]` and in `VST1.P` was dropped too.
+- **`DWORD`** takes a number or the address of a symbol. `DWORD $x-8(SP)`
+  became the address of a symbol `x`, and `DWORD $8(R1)` the number 8.
+- **`ADRP`** is refused. It counted pages from the start of the function,
+  which is right only if that is the start of a page. Use `ADR`.
 - **`WORD` and `VMOVS`** take 32 bits.
 - **Scalable vectors:** a predicate or a vector of 128 bits is refused
   where a scalable one belongs, and the other way round, and the mask of
   `ZAND` and its like has to fit the elements.
-- These are right now: `MOVWU` of a constant, `ADR 3(PC), R1`, atomic
+- These are right now: a constant beside `ZR`, as in `CMP $1, ZR`, `AND
+  $0x1000, R1, ZR` and `MOVD $0x1000, ZR`, which left a word 0 in the code
+  that stops the program; `MOVWU` of a constant, `ADR 3(PC), R1`, atomic
   operations on a named place at the bottom of the frame (`SWPD R1,
   x-0(SP), R2`), loads and stores with an offset above 32 bits, and
   `MRS GMID_EL1, R1`.

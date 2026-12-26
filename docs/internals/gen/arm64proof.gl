@@ -68,6 +68,9 @@ fn arm64proofBench(s: *Site, all: Arm64rowsAll) Result<Arm64proofBench, string> 
 	return Ok(Arm64proofBench(all: all, defs: defs, cases: cases, kept: {}, used: {}));
 }
 
+// The opcodes that see only the lower 32 bits of a constant.
+const arm64proofShort = "MOVW MOVWU ADDW ADDSW SUBW SUBSW CMNW CMPW ANDW ORRW EORW ANDSW TSTW BICW EONW ORNW BICSW";
+
 const arm64proofSlots = ["from", "reg", "from3", "to", "to2"];
 
 // arm64proofPlaces says which operand of the instruction each written one
@@ -111,14 +114,30 @@ impl Arm64proofBench {
 			return Ok(Arm64proofAsk(flag: flag, op: op, suffix: suffix, slots: slots));
 		}
 		for p in places {
-			val o = slots[p];
+			var o = slots[p];
+			if p == "from" && o.text.startsWith("$") && arm64operandsAmong(op, arm64proofShort) {
+				if val Int(v) = o.value {
+					o = Arm64operandsOne(...o, value: Int(v & 0xffffffff));
+				}
+			}
 			slots[p] = Arm64operandsOne(...o, class: self.classOf(op, suffix, p, o, flag));
+		}
+		// A mask of bits has no form beside ZR in some places: there the
+		// constant is loaded, and classed by what that takes.
+		if val Some(o) = slots.get("from") {
+			val to = if arm64operandsAmong(op, "CMP CMN") { "reg" } else if arm64operandsAmong(op, "MOVD AND ORR EOR BIC ORN EON") { "to" } else { "" };
+			if ["BITCON", "ABCON"].contains(o.class) && slots.get(to).map(x => x.class == "ZREG").unwrap(false) {
+				if val Int(v) = o.value {
+					slots["from"] = Arm64operandsOne(...o, class: arm64operandsLong(v));
+				}
+			}
 		}
 		// $0 is the zero register where the instruction has no form for it.
 		if val Some(o) = slots.get("from") {
 			val zero = arm64operandsAmong(op, "MOVD MOVW MOVWU MOVH MOVHU MOVB MOVBU SBC SBCW SBCS SBCSW ADC ADCW ADCS ADCSW FMOVD FMOVS MSR");
 			val isZero = match o.value {
-				Int(n) => o.text.startsWith("$") && n == 0,
+				// (As it is written, and not after it was cut to 32 bits.)
+				Int(n) => n == 0 && arm64operandsNumber(o.text.trimPrefix("$")) == Ok(0),
 				_ => o.class == "FCON" && o.number("bits") == 0,
 			};
 			if zero && isZero {
@@ -148,8 +167,7 @@ impl Arm64proofBench {
 			if val Int(v) = o.value {
 				val add = arm64operandsAmong(op, "ADD ADDS SUB SUBS CMN CMP");
 				val and = arm64operandsAmong(op, "AND ORR EOR ANDS TST BIC EON ORN BICS");
-				val short = arm64operandsAmong(op, "MOVW MOVWU ADDW ADDSW SUBW SUBSW CMNW CMPW ANDW ORRW EORW ANDSW TSTW BICW EONW ORNW BICSW");
-				var class = if short { arm64operandsConstant(v & 0xffffffff, 32) } else { o.class };
+				var class = if arm64operandsAmong(op, arm64proofShort) { arm64operandsConstant(v, 32) } else { o.class };
 				if class == "ADDCON2" && arm64operandsAmong(op, "ADDS ADDSW SUBS SUBSW") {
 					class = "LCON"; // two additions would set the flags twice
 				}
@@ -200,6 +218,10 @@ impl Arm64proofBench {
 		val row = self.find(a).mapErr(e => `${example}: ${e}`)?;
 		val lines = self.cases.get(row.form).okOr(`the case ${row.form} has no formula, and ${example} needs it`)?;
 		val out = arm64formulaDo(lines, self.scope(a, row)).mapErr(e => `${example}, case ${row.form}: ${e}`)?;
+		// (A load from a symbol may take one word less: the page says when.)
+		if out.refused == "" && 4 * len(out.words) != row.size && !([64, 65].contains(row.form) && 4 * len(out.words) == row.size - 4) {
+			return Err(`${example}: the formula of the case ${row.form} gives ${len(out.words)} words, and the row has the size ${row.size}`);
+		}
 		self.kept[example] = (out, row);
 		return Ok((out, row));
 	}
@@ -441,7 +463,17 @@ fn arm64proofCompare(s: *Site, bench: Arm64proofBench, name: string, list: List<
 		if len(some) == 0 {
 			continue;
 		}
-		val said, refused = arm64proofAssemble(s, name + flag, if flag == "" { [] } else { [flag] }, some.map(e => e.0.trimPrefix(flag).trim()).collect())?;
+		// Something follows the instruction where it can, so that a word 0
+		// too many is not taken for the end of the function.
+		val asked = some.map(e => {
+			val line = e.0.trimPrefix(flag).trim();
+			val alone = match bench.made(e.0) {
+				Ok((made, _)) => len(made.literals) > 0 || arm64proofJumps(line),
+				_ => true,
+			};
+			if alone { line } else { line + "; NOOP" }
+		}).collect();
+		val said, refused = arm64proofAssemble(s, name + flag, if flag == "" { [] } else { [flag] }, asked)?;
 		for i, e in some {
 			if val Some(why) = refused.get(i) {
 				wrong.push(`${e.1}: glossasm refuses ${e.0}: ${why}`);
@@ -461,7 +493,7 @@ fn arm64proofCompare(s: *Site, bench: Arm64proofBench, name: string, list: List<
 				continue; // it says nothing of the others
 			}
 			val got = said.get(i).unwrap(Arm64proofSaid(bytes: "nothing", relocs: []));
-			val want = arm64proofBytes(made, e.0);
+			val want = arm64proofBytes(if asked[i].endsWith("; NOOP") { Arm64formulaMade(...made, words: [...made.words, 0xd503201f]) } else { made }, e.0);
 			if got.bytes != want {
 				wrong.push(`${e.1}: ${e.0}: the page's formula gives ${want}, and glossasm ${got.bytes}`);
 			}
@@ -558,6 +590,8 @@ const arm64proofLike = {
 	"VST3": ("(R1), [V4.D1, V5.D1]", "[V4.D1, V5.D1, V6.D1], (R1)"),
 	"VST4": ("(R1), [V4.D1, V5.D1]", "[V4.D1, V5.D1, V6.D1, V7.D1], (R1)"),
 	"VFCVTN2": ("V4.B8", "V4.B16"),
+	"LSL": ("$0x100000001", "$-0xffffffff"),
+	"LSLW": ("$0x100000001", "$-0xffffffff"),
 	"VFCVTL2": ("V2.S4", "V2.S2"),
 };
 

@@ -19,6 +19,12 @@ is held to is in the last column.
 | `amd64-suffixes` | check | every suffix of an EVEX instruction | the assembler's list, and what is tried |
 | `amd64-words` | check | the words of the formulas; `narrow`, or `wide` for VEX and EVEX | the formulas: each word is there, and no other |
 | `arm64-conditions` | check | the numbers and names of the conditions | the bits that `glossasm` writes |
+| `arm64enc-fields` | check | a field of a word, its bits, and two instructions that differ in it | the words of both, which differ in every bit of the field and in no other |
+| `arm64enc-reach` | check | branches, the bits of their distance, and how far they reach | the words that `glossasm` makes |
+| `arm64enc-relocs` | check | an instruction, and its relocation | `glossasm` |
+| `arm64enc-units` | check | the sizes of a pattern's unit, `N` and `imms` | the encoder of the page |
+| `arm64enc-used` | check | who uses which cases | the cases of the page R.21, each once |
+| `arm64enc-words` | check | an instruction, and its words | the page's formulas and `glossasm` |
 | `arm64-frames` | check | a size in `TEXT`, the whole frame, and two offsets | the instructions that `glossasm` makes |
 | `arm64-limits` | check | an instruction that is refused, and the opcodes for which it is so | the page's formulas and `glossasm`, for each of the opcodes |
 | `arm64-refused` | check | an instruction that does not exist | the page's formulas and `glossasm` refuse it |
@@ -57,14 +63,17 @@ is held to is in the last column.
 | `assembly` | directive | `{{assembly FILE NAME \| CAPTION}}`: a function of a file in assembly | the file |
 | `grammar` | directive | `{{grammar SECTION}}`: a section of the grammar, each rule with its address | `grammar/gloss.ebnf` |
 | `lookahead` | directive | `{{lookahead}}`: every look-ahead rule, with its samples | `grammar/lookahead.txt` |
+| `arm64enc-function` | directive | `{{arm64enc-function NAME \| CAPTION}}`: a compiled function of the running program, each instruction with its case and its base word | the page's formulas and the compiler |
 | `rules` | directive | `{{rules FILE \| OPERATIONS :: FIRST :: LAST}}`: the rewrite rules of a file for these operations, `Add(8\|16) Sub*`, or those from the one that starts with `FIRST` to `LAST` (`$`: the last). Every rule has to be on one page, and those of an operation in their order | `rules/text` |
 | `arm64-case` | fence | the formula of a case of the assembler's table, by its number | `glossasm`, for the example of each row |
 | `arm64-def` | fence | a function that such formulas use | the same |
+| `arm64enc-list` | fence | a function in assembly, with a note for some lines; `:` stands before what the assembler adds | the page's layout and `glossasm` |
 | `descriptor` | stage | `descriptor TYPE`: the whole descriptor of a type | an executable for Linux |
 | `dwarf` | stage | `dwarf unit`, `dwarf lines`, `dwarf lines FUNC`, `dwarf frame`, `dwarf frame FUNC`: debug information with its bytes | an executable |
 | `function` | stage | `function FUNC`: the runtime's record of a function, and the offsets behind it | an executable for Linux |
 | `unitform` | stage | `unitform Obj NAME`, and `Body`, `ObjExt`, `ObjDict`, `Name`: an element of the unit with the fields that page R.7 gives it | the unit |
 | `look` | link | `[[look:7]]`: a look-ahead rule | `grammar/lookahead.txt` |
+| `arm64enc-case` | link | `[[arm64enc-case:27]]`: the formula of a case | the page R.21 |
 | `rule` | link | `[[rule:FnDecl]]`: a rule or a set of the grammar | `grammar/gloss.ebnf` |
 | `maps-versions` | check | the type of a map, and the function that an assignment calls | the compiler |
 | `pkgbits-constants` | check | a constant, its type, and how it is written | the front end |
