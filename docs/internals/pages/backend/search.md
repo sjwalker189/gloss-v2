@@ -14,18 +14,18 @@ For this each place needs a number that stays the same from one run to the next,
 ## What can be chosen
 
 {{check backend-hashes}}
-| Setting | Its lines say | The hash is of | It chooses where |
-| --- | --- | --- | --- |
-| `fmahash` | `fmahash` | a place | a product and a sum become one instruction, which rounds once and not twice |
-| `converthash` | `converthash` | a place, or a place and `U` | a number of floating point becomes an integer in the way that is the same on all machines. Without the setting nowhere |
-| `mergelocalshash` | `mergelocals` | a place and `mergelocals` | a variable may share its slot |
-| `literalallochash` | `literalalloc` | a place | a literal gets the cheaper sort of allocation |
-| `variablemakehash` | `variablemake` | a place | a list of unknown length begins on the stack |
-| `loopvarhash` | `loopvarhash` | the innermost place only, or with `IL` before the pattern a place | a loop has a new variable for each turn |
-| `pgohash` | `pgohash` | a place, and `inline` or `devirt` | a profile decides |
-| `gossahash` | `gossahash` | a function | whatever its author has put under it: today the pass that [[goes past branches => 4.25]] |
+| Setting | The hash is of | It chooses where |
+| --- | --- | --- |
+| `fmahash` | a place | a product and a sum become one instruction, which rounds once and not twice |
+| `converthash` | a place, or a place and `U` | a number of floating point becomes an integer in the way that is the same on all machines. Without the setting nowhere |
+| `mergelocalshash`, printed as `mergelocals` | a place and `mergelocals` | a variable may share its slot |
+| `literalallochash`, printed as `literalalloc` | a place | a literal gets the cheaper sort of allocation |
+| `variablemakehash`, printed as `variablemake` | a place | a list of unknown length begins on the stack |
+| `loopvarhash` | the innermost place only, or with `IL` before the pattern a place | a loop has a new variable for each turn |
+| `pgohash` | a place, and `inline` or `devirt` | a profile decides |
+| `gossahash` | a function | whatever its author has put under it: today the pass that [[goes past branches => 4.25]] |
 
-The second column is the name that the compiler prints, in [the lines](#the-lines) for each place and in the message about a wrong pattern. An empty value is the same as no setting.
+The compiler prints the name of the setting in [the lines](#the-lines) for each place and in the message about a wrong pattern. For three of them it is a shorter one, as the table says. An empty value is the same as no setting.
 
 To put another optimization under a hash, ask `matchPos` or `matchPkgFunc` where it is applied, and leave it out if the answer is no.
 
@@ -127,7 +127,7 @@ WORDS [bisect-match 0x0123456789abcdef]
 NAME triggered WORDS BITS
 ```
 
-`NAME` is [the second column](#what-can-be-chosen) of the settings. `WORDS` is the path of the package, a dot and the name of the function, or the positions as `FILE:LINE:COLUMN` with `; ` between them, and ` (WORD)` behind them if there is a word. For `loopvarhash` a `: ` and a description of the variable follow. Without `v` it is empty. If the place is not done, ` [DISABLED]` follows. Blanks at both ends of `WORDS` are taken off, and the blank after it stays, so a line may begin with one. `BITS` is the hash in binary, without the zeros in front, and only the last 24 digits.
+`NAME` is that of the setting, or [the shorter one](#what-can-be-chosen). `WORDS` is the path of the package, a dot and the name of the function, or the positions as `FILE:LINE:COLUMN` with `; ` between them, and ` (WORD)` behind them if there is a word. For `loopvarhash` a `: ` and a description of the variable follow. Without `v` it is empty. If the place is not done, ` [DISABLED]` follows. Blanks at both ends of `WORDS` are taken off, and the blank after it stays, so a line may begin with one. `BITS` is the hash in binary, without the zeros in front, and only the last 24 digits.
 
 They go to the standard output, or to the end of the file that `GSHS_LOGFILE` names. The first line is for a program that searches by itself, the second for a person.
 

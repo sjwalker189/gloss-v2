@@ -100,7 +100,7 @@ is held to is in the last column.
 | `backend-packed` | check | the bits of operands that are packed into a number | some examples, by the printer of the pages |
 | `backend-symbol-errors` | check | what the steps for symbols report | the messages in the source |
 | `backend-constants` | check | the names of the symbols of constants | the listings of some packages |
-| `backend-suffixes ARCH` | check | the suffixes of a machine's opcodes, by their numbers | the source |
+| `backend-suffixes` | check | after the name a machine: the suffixes of its opcodes, by their numbers | the source |
 | `backend-printed` | check | an operand by its fields, and how it is printed | the printer of the pages, which is compared with the compiler's |
 | `backend-workers` | directive | `{{backend-workers 2 in FILE \| CAPTION}}`: so many workers at the functions of a program | the steps of the page, with what the compiler prepares |
 | `backend` | stage | `backend order`: what is prepared and compiled; `backend abstract FUNC`: instructions before the assembler; `backend times`; `backend hash PATTERN`; `backend producer` | the compiler |

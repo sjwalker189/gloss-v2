@@ -41,14 +41,14 @@ file : the archive
 
 Hardly any step returns something. They read and change a few tables that all of them know:
 
-| Name in the source | What it holds | Filled by |
-| --- | --- | --- |
-| `base.flag`, `base.debug` | [the flags and the settings](flags.md) | reading the command line |
-| `base.ctxt` | the [[link context]]: a table from names to [[symbols]], the list of functions and the list of data that the object will have, and the table of source positions | all steps that make a symbol |
-| `typecheck.target` | the package: `funcs`, `externs`, `inits`, `imports`, `embeds` | reading the unit; later steps add functions |
-| `types.localPkg` and others | the packages, each with its names | reading the unit |
-| `signatslice` in `reflectdata` | the types whose [[descriptors => 3.39]] are wanted and not written yet | any step that meets such a type |
-| `compilequeue` in `gc` | the functions that are ready to be compiled | the loop on the next page |
+| Name in the source | What it holds | Filled by | Read by |
+| --- | --- | --- | --- |
+| `base.flag`, `base.debug` | [the flags and the settings](flags.md) | reading the command line | all steps |
+| `base.ctxt` | the [[link context]]: a table from names to [[symbols]], the list of functions and the list of data that the object will have, and the table of source positions | all steps that make a symbol | the assembler, and the steps that number the symbols and write the archive |
+| `typecheck.target` | the package: `funcs`, `externs`, `inits`, `imports`, `embeds` | reading the unit; later steps add functions | `funcs`: each step on the whole package, and the loop. `externs`: the loop. `inits` and `imports`: `makeTask`. `embeds`: `dumpdata` |
+| `types.localPkg` and others | the packages, each with its names | reading the unit | every step that needs something by its name |
+| `signatslice` in `reflectdata` | the types whose [[descriptors => 3.39]] are wanted and not written yet | any step that meets such a type | `writeRuntimeTypes`, in the loop |
+| `compilequeue` in `gc` | the functions that are ready to be compiled | `enqueueFunc`, in the loop on the next page | `compileFunctions`, in the same loop |
 
 `funcs` has every function that will be compiled, in one list: those of the source, the methods, the [[instances]] of generic functions, and the functions that stand inside others. `externs` has the declarations of the package that are no functions: its variables, its constants and its types. `inits` are functions of `funcs` too: those that give the package's variables their values.
 
@@ -127,7 +127,12 @@ Now the unit is read, and the package is worked on as one thing, by one task.
 
 Of these, inlining and escape analysis go through the functions in the order of the [[call graph => 3.23]]: a function comes after those that it calls, because what is known of the called one decides about the call. All others go through `target.funcs` from the first to the last, or do not care.
 
-In a first version these can be left out: the two that do nothing, the profile, devirtualization and inlining, `glossDeepCalls`, `deadlocals`, `slice` and the notes. The program is then slower and does the same. Not `escape`: without its marks a variable whose address leaves the function would lie on a stack that is gone. The cheap way is to say of every such variable that it escapes.
+In a first version these can be left out: the two that do nothing, the profile, devirtualization and inlining, `glossDeepCalls`, `deadlocals`, `slice` and the notes. The program is then slower and does the same. Not `escape`: without its marks a variable whose address leaves the function would lie on a stack that is gone. The cheap way is to say of every such variable that it escapes. These four are needed too, and this is what goes wrong without them:
+
+- `makeWrappers`: a method that a type has from an embedded field, or from the value that a pointer leads to, does not exist where it is called through an interface. The linker finds nothing under its name.
+- `forCapture`: closures that are made in the turns of a loop share one variable, and all see its last value.
+- `makeTask`: variables whose value is not known when the program is compiled stay 0.
+- `genABIWrappers`: compiled code and assembly do not find each other, since [their functions differ in the convention](symbols.md#finding-a-symbol).
 
 ## Function by function
 
@@ -153,7 +158,7 @@ In a first version these can be left out: the two that do nothing, the profile, 
 | `base.ctxt.numberSyms` | sorts the constants into the data and gives every symbol [[its number => 6.1]] | |
 | `dumpobj` | writes the archive: the export data and the [[object => 6.2]] | the file |
 | `dumpasmhdr` | with `-asmhdr`: writes the sizes of structs for files in assembly | a file, which stays if there are errors |
-| `ssagen.checkLargeStacks`, `typecheck.checkFuncStack` | reports each frame of more than 1 GB, in the order of the source | errors |
+| `ssagen.checkLargeStacks`, `typecheck.checkFuncStack` | reports each frame of more than 1 GB, in the order of the source: "stack frame too large (>1GB)" and its parts in MB | errors |
 | `logopt.flushLoggedOpts` | writes the [log of `-json`](reports.md#the-log-of-optimizations) | files |
 | `base.exitIfErrors`, `base.flushErrors` | prints the messages. After an error the archive is removed, and the status is 2 | |
 | `writebench` | with `-bench`: appends [the times](reports.md#times) to a file | a file |
@@ -164,7 +169,7 @@ The archive is written before the errors are looked at. That is no harm, since i
 
 `dumpdata` runs after the last function, by one task, because the lists it adds to are not safe for several. In this order it writes
 
-1. the masks of pointers for large types, sorted by the names of the types;
+1. the masks of pointers for large types, in [the order that all types have](queue.md#writing-the-types);
 2. the files that `#embed` names;
 3. `go:map.zero`, as many zeros as the largest value of a map needs: what a look-up without a result points to. Only if a map needs it;
 4. a [[function value => 4.1]] `F·f` for each function F that is used as a value, sorted by name;

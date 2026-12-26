@@ -2,7 +2,7 @@ title: Messages in the order of the source
 tab: The list of messages
 chapter: 3.11
 place: 2
-need: Required, but short: a list, a sort, and three ways to stop.
+need: Required, but short: a list, a sort, and the ways to stop.
 search: How the back end of the Gloss compiler keeps its errors and warnings, sorts them by their place in the source, leaves out the ones that say the same, stops after ten, and reports a fault of its own, with the status that each way of ending has.
 
 ```run
@@ -95,7 +95,7 @@ The text of the one before is that of the entry, printed or not: of three equal 
 
 One detail can be seen from outside. A function that is copied into another by inlining counts as a file of its own, met later. Its positions are sorted by the place in the callee, and printed with the place of the call. So messages on inlined code stand behind all others of the file, and may seem out of order:
 
-{{dump live stack object in running/backend.gl | backend.gl:18:3 | The messages of one kind for the program of the last page. The lines 18 to 20 and 26 come after 27, 29 and 30. They are about `fmt.Println` and `counter`, copied there.}}
+{{dump live stack object in running/backend.gl | backend.gl:18:3 | The messages of one kind for the program that the page on [the queue](queue.md) shows. The lines 18 to 20 and 26 come after 27, 29 and 30. They are about `fmt.Println` and `counter`, copied there.}}
 
 The list is flushed
 
@@ -118,7 +118,7 @@ Before printing, the compiler writes out what is still in the buffer of `-S`, so
 | a fault of the compiler | the list, and a line about the fault | 3 | is removed |
 | [a command line that makes no sense](flags.md#the-arguments), a file that cannot be read | `compile: ` and one line, without the list | 1 | is not touched |
 
-No other file is removed: what `-asmhdr` wrote stays. The build command could otherwise find a broken archive, and link it.
+The output file is removed because the build command could otherwise find a broken archive, and link it. No other file is: what `-asmhdr` wrote stays.
 
 ### When the compiler itself is wrong
 

@@ -254,7 +254,7 @@ When all is read, the compiler goes through these points in this order, and stop
 5. `-spectre` is split at each comma, and blanks around a word are left out, and empty words. The words are `all`, `index` and `ret`, and `all` means both. First each word is looked at, and one that is none of these is an error. Then `index` is refused on any machine but amd64. `ret` is for amd64 only too, but on arm64 it is refused much later, by the assembler: "-spectre=ret not supported on arm64", with the status 2.
 6. `-dynlink` switches `-shared` on.
 7. There has to be a file. Else the help is printed.
-8. If `-goversion` is given, is not empty and is not the version of the compiler, it stops with 2 and one line: `compile: version "V" does not match go tool version "X"`. V is the compiler's, X the one that was given.
+8. If `-goversion` is given, is not empty and is not the version of the compiler, it stops with 2 and one line, which [the end of this page](#how-to-test-your-own) shows.
 9. Without `-p` the path is `<unlinkable>`. If the package turns out to be named `main`, the path becomes `main` when it has been read.
 10. Without `-o` the output is the name of the first file, without its directory. If that has a dot, the last one and all behind it are cut off. Then `.o` is appended, or `.a` with `-pack`.
 11. Only one of `-race`, `-msan` and `-asan` is allowed: `cannot use both -race and -msan`, then `-race` and `-asan`, then `-msan` and `-asan`. With one of them `checkptr` is 1 if it is still -1.
@@ -303,7 +303,7 @@ It is made before `-l` is turned round, and only of flags that change the code: 
 
 ## How to test your own
 
-`-goversion=X` prints X back in a message, quoted. In a response file it shows how a word was split:
+`-goversion=X` prints X back in a message, quoted, behind the compiler's own version, which is a V here. In a response file it shows how a word was split:
 
 ```run fails
 printf "%s" "-goversion='a \"b' x" >args
