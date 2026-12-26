@@ -1,7 +1,7 @@
 # The rewrite rules and their compiler
 
 The compiler improves a function in SSA form, and turns it into the
-operations of a machine, by rewrite rules: 8,395 of them, and 1,640
+operations of a machine, by rewrite rules: 8,389 of them, and 1,640
 renames. In the compiler they are 191,000 lines of code,
 `compiler/lib/backend/ssa/rewrite*.gl`. Here they are as someone would
 write them, one short line for most, with the program that makes that code
@@ -32,7 +32,7 @@ be false there, and `scripts/check-generated.sh` refuses it. Then run
 | `dec64` | 118 | 129 | 1 | machines with registers of 32 bits: none in Gloss, so never |
 | `divisible` | 20 | 32 | 0 | "divisible": `x % c == 0` |
 | `divmod` | 29 | 29 | 0 | "divmod": division by a constant; 9 of the rules never apply (below) |
-| `ARM64`, `simdARM64` | 1,222 and 436 | 1,417 | 508 | "lower" for arm64 |
+| `ARM64`, `simdARM64` | 1,220 and 436 | 1,411 | 508 | "lower" for arm64 |
 | `ARM64latelower` | 69 | 82 | 0 | "late lower" for arm64 |
 | `AMD64`, `simdAMD64` | 1,004 and 3,769 | 4,961 | 1,131 | "lower" for amd64 |
 | `AMD64latelower` | 6 | 9 | 0 | "late lower" for amd64 |

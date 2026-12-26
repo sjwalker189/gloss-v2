@@ -30,7 +30,7 @@ The site's check holds this file to the tree and to the site. Every source a cha
 
 ## What most threatens the aim
 
-1. **Settled: the 8,395 rewrite rules say what the code does.** The rules are comments beside code that is edited by hand. `rules/` has them in short form, with a rule compiler in Gloss that makes the same code from them, token for token, and a compiler built from that code is the same, byte for byte (26 December 2026). `gloss run ./rules/check` keeps it so.
+1. **Settled: the 8,389 rewrite rules say what the code does.** The rules are comments beside code that is edited by hand. `rules/` has them in short form, with a rule compiler in Gloss that makes the same code from them, token for token, and a compiler built from that code is the same, byte for byte (26 December 2026). `gloss run ./rules/check` keeps it so.
 2. **What an operation computes, and its result type, are not in the compiler's source any more.** The result types are in `rules/ops/*.ops`, taken from the repository's history, for all 6,457 operations. What an operation computes was only in that history (the parent of 5ca6703f12). R.12 to R.14 now have it, as formulas that the site's check runs against the compiler.
 3. **Two grammars are missing:** function bodies in the unit, and Gloss's syntax as the compiler parses it (the editor's tree-sitter grammar is a separate, second description). Both must be written, and checked by a decoder and a sentence generator made from the pages.
 4. **No one has built Gloss from nothing.** The first binary came from a Go fork. The smallest runtime (7.10) and the first compiler (Z.1) are new work, and the site has the code of both. The step after them, from a compiler for a small subset to one that can compile the toolchain, is long, and only a reader who takes it can show that nothing is missing.
@@ -722,7 +722,7 @@ Which stores need one, a run of stores behind one test, the buffer entries, copi
 *Sources:* `compiler/lib/backend/ssa/writebarrier.gl`, `compiler/lib/backend/ssagen/nowb.gl`
 
 **4.16 Lowering to arm64** (required, L, 1 page)  
-The 1,417 rules, 508 renames and 82 late rules by group: arithmetic, constants, shifts, flags, addresses, moves, atomics, blocks. The least set: one rule for each operation.  
+The 1,411 rules, 508 renames and 82 late rules by group: arithmetic, constants, shifts, flags, addresses, moves, atomics, blocks. The least set: one rule for each operation.  
 *Required or optional:* Peephole rules are optional.  
 *Test:* checkLower over std; as 4.6.  
 *After:* 4.14  
@@ -1525,7 +1525,7 @@ A chapter teaches the shape of a table and how to read it. R.1, R.19 and R.32 ar
 
 **Operations.** One line each: name, what it computes, number of arguments, result type, registers, instruction, auxiliary value, flags, number. The registers are written with the names of about ten sets for each machine, `gpg gpg -> gp`, which are in a table of their own.
 
-**Vector operations.** 4,978 of the 6,457 operations, 2,757 of the 4,961 amd64 rules and 99 of the 1,417 arm64 rules serve an experiment that is off, and the library that would call them is not in the tree. They are in files of their own, `rules/ops/simd*.ops` and `rules/text/simd*.rules`, and go on separate pages, marked unused.
+**Vector operations.** 4,978 of the 6,457 operations, 2,757 of the 4,961 amd64 rules and 99 of the 1,411 arm64 rules serve an experiment that is off, and the library that would call them is not in the tree. They are in files of their own, `rules/ops/simd*.ops` and `rules/text/simd*.rules`, and go on separate pages, marked unused.
 
 **Instruction tables.** A row is opcode, operand classes, case number, size. What a case does is a formula of bit fields and is written by hand; one assembled example for each row tests it.
 
@@ -1549,7 +1549,7 @@ A chapter teaches the shape of a table and how to read it. R.1, R.19 and R.32 ar
 | R.14 | amd64 operations | 3,785, most of them vectors | `rules/ops/{AMD64,simdAMD64}.ops, ssa/opGen.gl for registers and instruction; history AMD64Ops.go for what it computes` | as R.13 | script; what it computes by hand, and run; vectors apart |
 | R.15 | General rules | 1,656 (1,015 before alternatives expand) | `rules/text/generic.rules` | rule notation of 4.6, by root operation and topic; those that never apply marked, 68 when written out | script |
 | R.16 | Rules for aggregates and division | 47, 129, 32, 29 | `rules/text/{dec,dec64,divisible,divmod}.rules` | as R.15; dec64 and 8 of the 29 in divmod are for 32-bit machines, and one more of divmod is never reached: marked | script |
-| R.17 | arm64 rules | 1,417 and 508 renames, 82 late | `rules/text/{ARM64,ARM64latelower,simdARM64}.rules` | as R.15 | script |
+| R.17 | arm64 rules | 1,411 and 508 renames, 82 late | `rules/text/{ARM64,ARM64latelower,simdARM64}.rules` | as R.15 | script |
 | R.18 | amd64 rules | 4,961 and 1,131 renames, 33 and 9 late | `rules/text/{AMD64,AMD64latelower,AMD64splitload,simdAMD64}.rules` | as R.15; the 2,757 vector rules on four pages of their own | script |
 | R.19 | Passes and their order | 59 and 42 | `ssa/compile.gl` | name, function, required, off, must follow | script |
 | R.20 | Intrinsics | as intrinsics_test.gl | `ssagen/intrinsics.gl` | package.function, machines, operation or recipe | list by script, recipes by hand |
@@ -1570,7 +1570,7 @@ A chapter teaches the shape of a table and how to read it. R.1, R.19 and R.32 ar
 | R.35 | System calls, errors and structures | 13 files, about 12,600 lines | `runtime/lib/syscall/z*.gl, runtime/lib/defs_*.gl` | for each target: the calls used here in full, the rest as a listing | script |
 | R.36 | Tables given by the program that makes them | Unicode ranges, powers of ten, printable runes, log2, size-specialized allocators, register saving | `runtime/lib/{unicode,internal/strconv,strconv}, malloc_generated.gl, preempt_*.s` | the generator, printed in full; the table is not printed | the generator's output must equal the file |
 
-Counts from the source, of 25 December 2026: 59 passes, 26 required, 3 off, 42 order rules; 1,656 general rules, 1,417 for arm64, 4,961 for amd64, and 129, 82, 47, 33, 32, 29 and 9 in the rest (8,395); 6,458 operations; 125 token kinds; 105 node kinds; 68 size classes; 202 package directories.
+Counts from the source, of 25 December 2026: 59 passes, 26 required, 3 off, 42 order rules; 1,656 general rules, 1,411 for arm64, 4,961 for amd64, and 129, 82, 47, 33, 32, 29 and 9 in the rest (8,389); 6,458 operations; 125 token kinds; 105 node kinds; 68 size classes; 202 package directories.
 
 ## What is left out, and what is not settled
 
@@ -1582,8 +1582,8 @@ Found out for this plan, by reading the source or by running it:
 - `-N` runs 26 passes and the full list runs 56 for `area`; with every package built `-N -l` the program still prints "total 15.14".
 - The coverage phase has nothing to do because the build command never passes a coverage configuration. The `b.Loop` phase looks for a package path, "testing", that no Gloss package has.
 - Two amd64 vector rules are not Go's: `(KORB ...` and `(KORW ...` of `rules/text/simdAMD64.rules`, which turn "x is a NaN or y is a NaN" into one comparison. Go has them for `KANDB` and `KANDW`, where they are wrong. Nothing in the tree makes these operations.
-- Of the 5,539 rules that are not for vectors, 232 never apply in Gloss: 157 are for machines of 32 bits, and R.15 to R.18 mark the others with the reason. There may be more.
-- One arm64 rule is wrong, in Go's text too: `(CSINV [cc] _ y flag) && ccARM64Eval(cc, flag) < 0 => (Not y)`, `compiler/lib/backend/ssa/rewriteARM64.gl:6110`, has to give `(MVN y)`. A program can meet it. R.17 marks it.
+- Of the 5,533 rules that are not for vectors, 232 never apply in Gloss: 157 are for machines of 32 bits, and R.15 to R.18 mark the others with the reason. There may be more.
+- Two arm64 rules were wrong, as Go's are: `CSINV` with a condition known to fail turned over one bit of its result and not all, and the sign of `c - x * y` was asked of `x * y - c`. Both are mended, and R.17 says what the second was.
 
 Not settled: how the Linux builds behave when run; the number of grammar rules and of diagnostics, which are estimates.
 
