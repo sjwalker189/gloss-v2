@@ -238,3 +238,17 @@ is held to is in the last column.
 | `nodes-written` | check | how an operation is written, and which are | the source |
 | `nodes-source` | directive | `{{nodes-source FUNC STEP \| CAPTION}}`: the statements of a function after a step of `ir`, as source text | the second printer |
 | `nodes-walk` | directive | `{{nodes-walk FUNC STEP \| CAPTION}}`: the nodes of a function in the order of a walk | the tree that `-W=2` prints |
+| `ssaabi-numbers` | check | a constant, and its value | the constants of `internal/abi` |
+| `ssaabi-others` | check | the registers without an argument, and what a call does to them; `ARM64` or `AMD64` | the compiler's tables of registers and operations |
+| `ssaabi-parts` | check | types, and the offsets and sorts of their parts | the page's rules, which are held to the compiler's package |
+| `ssabreak-keeps` | check | the sorts of what an operation keeps, and which of `aux` and `auxInt` may be there | the arms of the compiler's checker |
+| `ssabreak-never` | check | why, and a message of the SSA checker that cannot come up | the messages of the source, in their order |
+| `ssabreak-rules` | check | a rule of the SSA checker, and its message | the same, and a mistake for each that the page's checker refuses by this rule |
+| `ssabreak-sizes` | check | operations with N and M in their names, and the values of both | the compiler's checker, and the page's |
+| `ssatext-forms` | check | the sorts of what an operation keeps, an example, and its text in a dump | the page's writer, which is held to the dumps; the sorts are all that an operation has |
+| `ssatext-magic` | check | constants without a number, their operation, and the number they are looked up under | the source |
+| `ssatext-required` | check | passes that a compiler needs | the source |
+| `ssatext-types` | check | types, and their texts in a dump | the dump of `running/ssatext.gl` |
+| `ssaabi` | fence | structs and a function: where its parameters and results are on both machines | the page's rules |
+| `ssaabi-trace` | directive | `{{ssaabi-trace FUNC \| CAPTION}}`: the bytes that tell a trace where the arguments are | the page's rules, which are held to the compiler's output |
+| `ssatext-passes` | directive | `{{ssatext-passes FUNC [plain] \| CAPTION}}`: the passes that change a function, with its size after each | the dumps |

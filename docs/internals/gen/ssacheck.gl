@@ -1,0 +1,719 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The checker of functions in SSA form, chapter 4.3: the rules of the
+// pages as a program, in the order of the compiler's, with its messages.
+// It accepts every function of the pages' programs after every pass, and
+// refuses each of the mistakes of gen/ssabreak.gl with the message that
+// the page's table has.
+
+import std.fmt;
+import std.math;
+import std.text;
+
+// ssacheckRun returns the first thing that is wrong, in the compiler's
+// words, or "". The strings with % are those of the compiler's source.
+fn ssacheckRun(f: *SsatextFunc) string {
+	return match ssacheckAll(f) {
+		Ok(_) => "",
+		Err(e) => e.cut("\x00").unwrap(("", e)).1,
+	};
+}
+
+// ssacheckRule is the rule that was broken: the message before anything is
+// put into it.
+fn ssacheckRule(f: *SsatextFunc) string {
+	return match ssacheckAll(f) {
+		Ok(_) => "",
+		Err(e) => e.cut("\x00").unwrap((e, "")).0.replace("\n", "\\n"),
+	};
+}
+
+fn ssacheckAll(f: *SsatextFunc) Result<void, string> {
+	val long = (v: int) => f.values.get(v).map(x => ssatextLong(f, x, ssatextNames(f))).unwrap("nothing");
+	val name = (v: int) => `v${v}`;
+	val block = (b: int) => `b${b}`;
+	val typ = (v: int) => f.value(v).typ;
+	val bad = (format: string, args: ...any) => Err<void, string>(format + "\x00" + fmt.sprintf(format.replace("%d", "%v").replace("%s", "%v").replace("%T", "%v"), ...args));
+	var blockMark: Map<int, bool> = {};
+	var valueMark: Map<int, bool> = {};
+	for id in f.order {
+		if blockMark.get(id).isSome() {
+			return bad("block %s appears twice in %s!", block(id), f.name);
+		}
+		blockMark[id] = true;
+		val b = f.block(id);
+		for i, e in b.preds {
+			val se = f.blocks.get(e.b).andThen(p => p.succs.get(e.i)).unwrap(SsatextEdge(b: -1, i: -1));
+			if se.b != id || se.i != i {
+				return bad("block pred/succ not crosslinked correctly %d:%s %d:%s", i, block(id), se.i, block(se.b));
+			}
+		}
+		for i, e in b.succs {
+			val pe = f.blocks.get(e.b).andThen(p => p.preds.get(e.i)).unwrap(SsatextEdge(b: -1, i: -1));
+			if pe.b != id || pe.i != i {
+				return bad("block succ/pred not crosslinked correctly %d:%s %d:%s", i, block(id), pe.i, block(pe.b));
+			}
+		}
+		ssacheckKind(f, b, bad, long)?;
+		if len(b.succs) != 2 && b.likely != 0 {
+			return bad("likeliness prediction %d for block %s with %d successors", b.likely, block(id), len(b.succs));
+		}
+		for v in b.values {
+			val x = f.value(v);
+			ssacheckOwn(f, x, bad)?;
+			for i, a in x.args {
+				if !f.values.get(a).isSome() {
+					return bad("value %s has nil arg", long(v));
+				}
+				if x.op != "Phi" && ssacheckMemory(typ(a)) && i != len(x.args) - 1 {
+					return bad("value %s has non-final memory arg (%d < %d)", long(v), i, len(x.args) - 1);
+				}
+			}
+			if valueMark.get(v).isSome() {
+				return bad("value %s appears twice!", long(v));
+			}
+			valueMark[v] = true;
+			if x.block != id {
+				return bad("%s.block != %s", name(v), block(id));
+			}
+			if x.op == "Phi" && len(x.args) != len(b.preds) {
+				return bad("phi length %s does not match pred length %d for block %s", long(v), len(b.preds), block(id));
+			}
+			ssacheckTypes(f, x, bad, long)?;
+		}
+	}
+	// What is referred to is there.
+	if !blockMark.get(f.entry).isSome() {
+		return bad("entry block %v is missing", block(f.entry));
+	}
+	for id in f.order {
+		for e in f.block(id).preds {
+			if !blockMark.get(e.b).isSome() {
+				return bad("predecessor block %v for %v is missing", `{${block(e.b)},${e.i}}`, block(id));
+			}
+		}
+		for e in f.block(id).succs {
+			if !blockMark.get(e.b).isSome() {
+				return bad("successor block %v for %v is missing", `{${block(e.b)},${e.i}}`, block(id));
+			}
+		}
+	}
+	if len(f.block(f.entry).preds) > 0 {
+		return bad("entry block %s of %s has predecessor(s) %v", block(f.entry), f.name, "[" + text.join(f.block(f.entry).preds.map(e => `{${block(e.b)},${e.i}}`), " ") + "]");
+	}
+	for id in f.order {
+		for v in f.block(id).values {
+			for i, a in f.value(v).args {
+				if !valueMark.get(a).isSome() {
+					return bad("%v, arg %d of %s, is missing", name(a), i, long(v));
+				}
+			}
+		}
+		for c in f.block(id).controls {
+			if !valueMark.get(c).isSome() {
+				return bad("control value for %s is missing: %v", block(id), name(c));
+			}
+		}
+	}
+	for b in f.freeBlocks {
+		if blockMark.get(b).isSome() {
+			return bad("used block b%d in free list", b);
+		}
+	}
+	for v in f.freeValues {
+		if valueMark.get(v).isSome() {
+			return bad("used value v%d in free list", v);
+		}
+	}
+	// What is used has been computed.
+	if !f.allocated {
+		val d = ssacheckDominators(f);
+		for id in f.order {
+			val b = f.block(id);
+			for v in b.values {
+				val x = f.value(v);
+				for i, a in x.args {
+					val y = if x.op == "Phi" { b.preds[i].b } else { id };
+					if !d.above(f.value(a).block, y) {
+						return bad("arg %d of value %s does not dominate, arg=%s", i, long(v), long(a));
+					}
+				}
+			}
+			for c in b.controls {
+				if !d.above(f.value(c).block, id) {
+					return bad("control value %s for %s doesn't dominate", name(c), block(id));
+				}
+			}
+		}
+	}
+	var uses: Map<int, int> = {};
+	for id in f.order {
+		for v in f.block(id).values {
+			for a in f.value(v).args {
+				uses[a] = uses.get(a).unwrap(0) + 1;
+			}
+		}
+		for c in f.block(id).controls {
+			uses[c] = uses.get(c).unwrap(0) + 1;
+		}
+	}
+	for id in f.order {
+		for v in f.block(id).values {
+			if f.value(v).uses != uses.get(v).unwrap(0) {
+				return bad("%s has %d uses, but has Uses=%d", name(v), uses.get(v).unwrap(0), f.value(v).uses);
+			}
+		}
+	}
+	return ssacheckMemories(f, bad, long);
+}
+
+type SsacheckBad fn(string, ...any) Result<void, string>;
+
+// ssacheckMemory tells whether a type is that of memory, or has memory as
+// its last part.
+fn ssacheckMemory(t: SsatextType) bool {
+	return t.kind == "memory" || (t.kind == "pair" || t.kind == "results") && len(t.parts) > 0 && t.parts[len(t.parts) - 1].kind == "memory";
+}
+
+// ssacheckKind is what a block's kind asks for.
+fn ssacheckKind(f: *SsatextFunc, b: *SsatextBlock, bad: fn(string, ...any) Result<void, string>, long: fn(int) string) Result<void, string> {
+	val id = `b${b.id}`;
+	val n, c = len(b.succs), len(b.controls);
+	val memory = c > 0 && ssacheckMemory(f.value(b.controls[0]).typ);
+	match b.kind {
+		"Exit" => {
+			if n != 0 {
+				return bad("exit block %s has successors", id);
+			}
+			if c != 1 {
+				return bad("exit block %s has no control value", id);
+			}
+			if !memory {
+				return bad("exit block %s has non-memory control value %s", id, long(b.controls[0]));
+			}
+		}
+		"Ret" => {
+			if n != 0 {
+				return bad("ret block %s has successors", id);
+			}
+			if c != 1 {
+				return bad("ret block %s has nil control", id);
+			}
+			if !memory {
+				return bad("ret block %s has non-memory control value %s", id, long(b.controls[0]));
+			}
+		}
+		"RetJmp" => {
+			if n != 0 {
+				return bad("retjmp block %s len(Succs)==%d, want 0", id, n);
+			}
+			if c != 1 {
+				return bad("retjmp block %s has nil control", id);
+			}
+			if !memory {
+				return bad("retjmp block %s has non-memory control value %s", id, long(b.controls[0]));
+			}
+		}
+		"Plain" => {
+			if n != 1 {
+				return bad("plain block %s len(Succs)==%d, want 1", id, n);
+			}
+			if c != 0 {
+				return bad("plain block %s has non-nil control %s", id, long(b.controls[0]));
+			}
+		}
+		"If" => {
+			if n != 2 {
+				return bad("if block %s len(Succs)==%d, want 2", id, n);
+			}
+			if c != 1 {
+				return bad("if block %s has no control value", id);
+			}
+			if !ssacheckIs(f.value(b.controls[0]).typ, ["bool"]) {
+				return bad("if block %s has non-bool control value %s", id, long(b.controls[0]));
+			}
+		}
+		"Defer" => {
+			if n != 2 {
+				return bad("defer block %s len(Succs)==%d, want 2", id, n);
+			}
+			if c != 1 {
+				return bad("defer block %s has no control value", id);
+			}
+			if !memory {
+				return bad("defer block %s has non-memory control value %s", id, long(b.controls[0]));
+			}
+		}
+		"First" => {
+			if n != 2 {
+				return bad("plain/dead block %s len(Succs)==%d, want 2", id, n);
+			}
+			if c != 0 {
+				return bad("plain/dead block %s has a control value", id);
+			}
+		}
+		"JumpTable" => {
+			if c != 1 {
+				return bad("jumpTable block %s has no control value", id);
+			}
+		}
+		_ => {}
+	}
+	return Ok();
+}
+
+// ssacheckIs tells whether a type is of one of the kinds. One that is not
+// known may be.
+fn ssacheckIs(t: SsatextType, kinds: List<string>) bool { t.kind == "" || kinds.contains(t.kind) }
+
+const ssacheckPointers = ["ptr", "unsafeptr", "map", "chan", "func"];
+const ssacheckIntegers = ["int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64", "int", "uint", "uintptr"];
+
+// ssacheckOwn is what the table of operations says of a value: how many
+// arguments, and what is kept beside them.
+fn ssacheckOwn(f: *SsatextFunc, v: *SsatextValue, bad: fn(string, ...any) Result<void, string>) Result<void, string> {
+	val e = f.ops.of.get(v.op).okOr(`there is no operation ${v.op}`)?;
+	val name = `v${v.id}`;
+	val long = () => ssatextLong(f, v, ssatextNames(f));
+	val n = v.auxInt;
+	if e.args != -1 && len(v.args) != e.args {
+		return bad("value %s has %d args, expected %d", long(), len(v.args), e.args);
+	}
+	val float = math.f64FromBits(u64(n));
+	var canAux, canInt = false, false;
+	match e.aux {
+		"" | "Int128" => {}
+		"Bool" => {
+			if n < 0 || n > 1 {
+				return bad("bad bool AuxInt value for %v", name);
+			}
+			canInt = true;
+		}
+		"Int8" => {
+			if n != i64(i8(n)) {
+				return bad("bad int8 AuxInt value for %v", name);
+			}
+			canInt = true;
+		}
+		"Int16" => {
+			if n != i64(i16(n)) {
+				return bad("bad int16 AuxInt value for %v", name);
+			}
+			canInt = true;
+		}
+		"Int32" => {
+			if n != i64(i32(n)) {
+				return bad("bad int32 AuxInt value for %v", name);
+			}
+			canInt = true;
+		}
+		"UInt8" => {
+			if n != i64(i8(n)) {
+				return bad("bad uint8 AuxInt value for %v, saw %d but need %d", name, n, i64(i8(n)));
+			}
+			canInt = true;
+		}
+		"Int64" | "ARM64BitField" | "ARM64ConditionalParams" => canInt = true,
+		"Float32" => {
+			canInt = true;
+			if math.isNaN(float) {
+				return bad("value %v has an AuxInt that encodes a NaN", name);
+			}
+			if f64(f32(float)) != float {
+				return bad("value %v has an AuxInt value that is not an exact float32", name);
+			}
+		}
+		"Float64" => {
+			canInt = true;
+			if math.isNaN(float) {
+				return bad("value %v has an AuxInt that encodes a NaN", name);
+			}
+		}
+		"String" => {
+			if v.aux.isNone() || !ssacheckWhat(v, "string") {
+				return bad("value %v has Aux type %T, want string", name, ssacheckGiven(v));
+			}
+			canAux = true;
+		}
+		"CallOff" | "Call" => {
+			if v.aux.isNone() || !ssacheckWhat(v, "call") {
+				return bad("value %v has Aux type %T, want *AuxCall", name, ssacheckGiven(v));
+			}
+			if v.op == "StaticCall" && !v.fine {
+				return bad("value %v has *AuxCall with nil Fn", name);
+			}
+			canAux = true;
+			canInt = e.aux == "CallOff";
+		}
+		"NameOffsetInt8" => {
+			if v.aux.isNone() || !ssacheckWhat(v, "part") {
+				return bad("value %v has Aux type %T, want *AuxNameOffset", name, ssacheckGiven(v));
+			}
+			canAux = true;
+			canInt = true;
+		}
+		"Sym" | "Typ" => canAux = true,
+		"SymOff" | "SymValAndOff" | "TypSize" | "PanicBoundsC" | "PanicBoundsCC" => {
+			canAux = true;
+			canInt = true;
+		}
+		"CCop" => {
+			if n == 0 {
+				return bad("value %v has an AuxInt value that is not a valid opcode", name);
+			}
+			canInt = true;
+		}
+		"FlagConstant" => {
+			if n < 0 || n > 15 {
+				return bad("bad FlagConstant AuxInt value for %v", name);
+			}
+			canInt = true;
+		}
+		_ => return bad("unknown aux type for %s", v.op),
+	}
+	if !canAux && v.aux.isSome() {
+		return bad("value %s has an Aux value %v but shouldn't", long(), v.aux.unwrap(""));
+	}
+	if !canInt && n != 0 {
+		return bad("value %s has an AuxInt value %d but shouldn't", long(), n);
+	}
+	return Ok();
+}
+
+fn ssacheckWhat(v: *SsatextValue, want: string) bool { v.what == "" || v.what == want }
+
+// ssacheckGiven is the compiler's name for what aux is.
+fn ssacheckGiven(v: *SsatextValue) string {
+	return if v.aux.isNone() { "<nil>" } else {
+		match v.what {
+			"call" => "*ssa.AuxCall",
+			"string" => "ssa.StringAux",
+			"symbol" => "*obj.LSym",
+			"variable" => "*ir.Name",
+			"part" => "*ssa.AuxNameOffset",
+			"type" => "*types.Type",
+			_ => v.what,
+		}
+	};
+}
+
+// ssacheckTypes is what some operations ask of the types.
+fn ssacheckTypes(f: *SsatextFunc, v: *SsatextValue, bad: fn(string, ...any) Result<void, string>, long: fn(int) string) Result<void, string> {
+	val arg = (i: int) => f.value(v.args[i]);
+	val address = (t: SsatextType) => ssacheckIs(t, [...ssacheckPointers, "uintptr"]);
+	val name = `v${v.id}`;
+	match v.op {
+		"Addr" => {
+			if arg(0).op != "SB" {
+				return bad("bad arg to OpAddr %v", name);
+			}
+		}
+		"LocalAddr" => {
+			if arg(0).op != "SP" {
+				return bad("bad arg 0 to OpLocalAddr %v", name);
+			}
+			if !ssacheckMemory(arg(1).typ) {
+				return bad("bad arg 1 to OpLocalAddr %v", name);
+			}
+		}
+		"StructMake" | "ArrayMake1" => {
+			if v.typ.size == 0 {
+				return bad("zero-sized Make; use Empty instead %v", name);
+			}
+		}
+		"SP" | "SB" => {
+			if v.typ.text != "uintptr" {
+				return bad("bad %s type: want uintptr, have %s", v.op, v.typ.text);
+			}
+		}
+		"StringLen" => {
+			if v.typ.text != "int" {
+				return bad("bad %s type: want int, have %s", v.op, v.typ.text);
+			}
+		}
+		"Load" => {
+			if !ssacheckMemory(arg(1).typ) {
+				return bad("bad arg 1 type to %s: want mem, have %s", v.op, arg(1).typ.text);
+			}
+		}
+		"Store" => {
+			if !ssacheckMemory(v.typ) {
+				return bad("bad %s type: want mem, have %s", v.op, v.typ.text);
+			}
+			if !ssacheckMemory(arg(2).typ) {
+				return bad("bad arg 2 type to %s: want mem, have %s", v.op, arg(2).typ.text);
+			}
+		}
+		"CondSelect" => {
+			if !ssacheckIs(arg(2).typ, ["bool"]) {
+				return bad("bad arg 2 type to %s: want boolean, have %s", v.op, arg(2).typ.text);
+			}
+		}
+		"AddPtr" => {
+			if !ssacheckIs(arg(0).typ, ssacheckPointers) && arg(0).typ.text != "uintptr" {
+				return bad("bad arg 0 type to %s: want ptr, have %s", v.op, long(v.args[0]));
+			}
+			if !ssacheckIs(arg(1).typ, ssacheckIntegers) {
+				return bad("bad arg 1 type to %s: want integer, have %s", v.op, long(v.args[1]));
+			}
+		}
+		"VarDef" => {
+			if !v.fine {
+				return bad("vardef must be merge candidate or have pointer type %s", v.aux.unwrap(""));
+			}
+		}
+		"NilCheck" => {
+			if f.scheduled {
+				if v.uses != 0 {
+					return bad("nilcheck must have 0 uses %s", v.uses);
+				}
+				if v.typ.kind != "void" {
+					return bad("nilcheck must have void type %s", v.typ.text);
+				}
+			} else if !address(v.typ) {
+				return bad("nilcheck must have pointer type %s", v.typ.text);
+			}
+			if !address(arg(0).typ) {
+				return bad("nilcheck must have argument of pointer type %s", arg(0).typ.text);
+			}
+			if !ssacheckMemory(arg(1).typ) {
+				return bad("bad arg 1 type to %s: want mem, have %s", v.op, arg(1).typ.text);
+			}
+		}
+		_ => {}
+	}
+	val size = ssacheckSize(v.op);
+	if size != 0 {
+		for i, a in v.args {
+			val t = f.value(a).typ;
+			if t.size != size && t.kind != "" {
+				return bad("arg %d to %s (%v) should be %d bytes in size, it is %s", i, v.op, name, size, t.text);
+			}
+		}
+	}
+	return Ok();
+}
+
+// ssacheckSize is the size that all arguments of an operation have, or 0
+// if the checker does not ask.
+fn ssacheckSize(op: string) int {
+	for n in [8, 16, 32, 64] {
+		for w in ["Add", "Sub", "Mul", "Div", "Mod", "And", "Or", "Xor", "Eq", "Neq", "Less", "Leq", "Neg", "Com"] {
+			if op == `${w}${n}` || (w == "Div" || w == "Mod") && op == `${w}${n}u` {
+				return n / 8;
+			}
+		}
+		if ["SignExt", "ZeroExt", "Trunc"].any(w => op.startsWith(`${w}${n}to`)) {
+			return n / 8;
+		}
+	}
+	return 0;
+}
+
+// An SsacheckTree is the tree of dominators, by numbers in the postorder.
+struct SsacheckTree {
+	number: Map<int, int> = {}, // of a block, in the postorder; none if it cannot be reached
+	up: List<int> = [], // the parent of each, by numbers
+}
+
+impl SsacheckTree {
+	// above tells whether every way to y leads through x. A block that
+	// cannot be reached is below all.
+	fn above(self, x: int, y: int) bool {
+		val to = self.number.get(x).unwrap(-1);
+		var at = match self.number.get(y) {
+			Some(n) => n,
+			None => return true,
+		};
+		for at < to && to >= 0 {
+			at = self.up[at];
+		}
+		return at == to;
+	}
+}
+
+fn ssacheckDominators(f: *SsatextFunc) SsacheckTree {
+	var t = SsacheckTree();
+	var order: List<int> = [];
+	var seen: Map<int, bool> = {f.entry: true};
+	var stack = [(f.entry, 0)];
+	for len(stack) > 0 {
+		val b, i = stack[len(stack) - 1];
+		val succs = f.block(b).succs;
+		if i < len(succs) {
+			stack[len(stack) - 1] = (b, i + 1);
+			val c = succs[i].b;
+			if !seen.get(c).isSome() {
+				seen[c] = true;
+				stack.push((c, 0));
+			}
+		} else {
+			stack = stack[:len(stack) - 1];
+			t.number[b] = len(order);
+			order.push(b);
+		}
+	}
+	val top = len(order) - 1;
+	t.up = order.map(_ => -1).collect();
+	t.up[top] = top;
+	var again = true;
+	for again {
+		again = false;
+		for var n = top - 1; n >= 0; n-- {
+			var up = -1;
+			for e in f.block(order[n]).preds {
+				var p = t.number.get(e.b).unwrap(-1);
+				if p < 0 || t.up[p] < 0 {
+					continue;
+				}
+				if up < 0 {
+					up = p;
+					continue;
+				}
+				for p != up {
+					if p < up {
+						p = t.up[p];
+					} else {
+						up = t.up[up];
+					}
+				}
+			}
+			if t.up[n] != up {
+				t.up[n] = up;
+				again = true;
+			}
+		}
+	}
+	return t;
+}
+
+// ssacheckMemories is what is asked of memory.
+fn ssacheckMemories(f: *SsatextFunc, bad: fn(string, ...any) Result<void, string>, long: fn(int) string) Result<void, string> {
+	val all = f.order.flatMap(b => f.block(b).values).collect();
+	for v in all {
+		val t = f.value(v).typ;
+		if t.kind == "pair" && ssacheckMemory(t.parts[0]) {
+			return bad("memory is first in a tuple: %s\n", long(v));
+		}
+	}
+	for id in f.order {
+		for v in f.block(id).values {
+			val x = f.value(v);
+			if ssacheckMemory(x.typ) && (x.op == "Copy" || x.uses == 0) {
+				return Ok();
+			}
+		}
+		if id != f.entry && len(f.block(id).preds) == 0 {
+			return Ok();
+		}
+	}
+	// The memory that a value takes: its last argument, if that is one.
+	val takes = (v: int) => {
+		val x = f.value(v);
+		return x.args.last().filter(a => ssacheckMemory(f.value(a).typ));
+	};
+	var last: Map<int, int> = {};
+	for id in f.order {
+		var taken: Map<int, bool> = {};
+		for v in f.block(id).values {
+			if f.value(v).op != "Phi" && ssacheckMemory(f.value(v).typ) {
+				if val Some(m) = takes(v) {
+					taken[m] = true;
+				}
+			}
+		}
+		for v in f.block(id).values {
+			if ssacheckMemory(f.value(v).typ) && !taken.get(v).isSome() {
+				if val Some(l) = last.get(id) {
+					return bad("two live memory values in %s: %s and %s", `b${id}`, `v${l}`, `v${v}`);
+				}
+				last[id] = v;
+			}
+		}
+		if last.get(id).isSome() {
+			continue;
+		}
+		for v in f.block(id).values {
+			if f.value(v).op == "Phi" {
+				continue;
+			}
+			if val Some(m) = takes(v) {
+				if val Some(l) = last.get(id) {
+					if l != m {
+						return bad("two live memory values in %s: %s and %s", `b${id}`, `v${l}`, `v${m}`);
+					}
+				}
+				last[id] = m;
+			}
+		}
+	}
+	var again = true;
+	for again {
+		again = false;
+		for id in f.order {
+			if last.get(id).isSome() {
+				continue;
+			}
+			for e in f.block(id).preds {
+				if val Some(l) = last.get(e.b) {
+					last[id] = l;
+					again = true;
+					break;
+				}
+			}
+		}
+	}
+	for id in f.order {
+		for v in f.block(id).values {
+			if f.value(v).op == "Phi" && ssacheckMemory(f.value(v).typ) {
+				for i, a in f.value(v).args {
+					val l = last.get(f.block(id).preds[i].b);
+					if l != Some(a) {
+						return bad("inconsistent memory phi %s %d %s %s", long(v), i, `v${a}`, l.map(x => `v${x}`).unwrap("nil"));
+					}
+				}
+			}
+		}
+	}
+	if !f.scheduled {
+		return Ok();
+	}
+	for id in f.order {
+		var mem: ?int = None;
+		for v in f.block(id).values {
+			val x = f.value(v);
+			if x.op == "Phi" {
+				if ssacheckMemory(x.typ) {
+					mem = Some(v);
+				}
+				continue;
+			}
+			if mem.isNone() && len(f.block(id).preds) > 0 {
+				mem = last.get(f.block(id).preds[0].b);
+			}
+			for a in x.args {
+				if ssacheckMemory(f.value(a).typ) && mem != Some(a) {
+					return bad("two live mems @ %s: %s and %s", `v${v}`, mem.map(m => `v${m}`).unwrap("nil"), `v${a}`);
+				}
+			}
+			if ssacheckMemory(x.typ) {
+				mem = Some(v);
+			}
+		}
+	}
+	for id in f.order {
+		var seen = false;
+		for v in f.block(id).values {
+			if f.value(v).op != "Phi" {
+				seen = true;
+			} else if seen {
+				return bad("phi after non-phi @ %s: %s", `b${id}`, `v${v}`);
+			}
+		}
+	}
+	return Ok();
+}

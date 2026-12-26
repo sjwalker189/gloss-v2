@@ -1,0 +1,1173 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Functions in SSA form, chapter 4.2: a reader and a writer of the
+// compiler's dumps, made from the pages, with the operations on values,
+// blocks and edges. What is read and written again has to be the dump.
+// The checker of chapter 4.3, in gen/ssacheck.gl, works on the same
+// structures.
+
+import std.fmt;
+import std.fs;
+import std.math;
+import std.sync;
+import std.text;
+import std.time;
+
+fn init() {
+	areas.push(Area(
+		name: "ssatext",
+		directives: {"ssatext-passes": ssatextPassed},
+		measure: Some(ssatextMeasure),
+		checks: {"ssatext-forms": ssatextForms, "ssatext-magic": ssatextMagic, "ssatext-required": ssatextRequired, "ssatext-types": ssatextTypes},
+		whole: [Whole(name: "dumps, read and written again", covers: ["fields"], slow: true, run: ssatextRound)],
+	));
+}
+
+// An SsatextType is what is known of a type. A dump has only its text; of
+// a type with a name of its own it does not say what it is.
+struct SsatextType {
+	text: string,
+	kind: string = "", // memory, flags, void, pair, results, bool, int, ptr and so on; "" if it is not known
+	size: int = -1, // -1 for one that is not known, and for memory, flags, void, pairs and results, which have none
+	parts: List<SsatextType> = [], // of a pair or of results
+}
+
+struct SsatextEdge { b: int, i: int }
+
+struct SsatextValue {
+	id: int,
+	op: string,
+	typ: SsatextType,
+	auxInt: i64 = 0,
+	aux: ?string = None, // as a dump writes it, without the braces
+	what: string = "", // what aux is: string, call, part, variable, symbol, type, bounds; "" if it is not known
+	fine: bool = true, // of a variable: it holds a pointer, or its place may be shared; of a call: its function is known
+	args: List<int> = [],
+	block: int = 0,
+	uses: int = 0,
+	line: string = "?", // +14, -14, 14 or ?
+	home: string = "",
+	temp: string = "",
+	kept: bool = true, // of an InlMark: something of the function that was copied in is left
+}
+
+struct SsatextBlock {
+	id: int,
+	kind: string = "",
+	likely: int = 0, // 1: the first way out, -1: the second
+	preds: List<SsatextEdge> = [],
+	succs: List<SsatextEdge> = [],
+	controls: List<int> = [],
+	aux: ?string = None,
+	auxInt: i64 = 0,
+	values: List<int> = [],
+}
+
+struct SsatextName { slot: string, values: List<int> }
+
+struct SsatextFunc {
+	name: string,
+	typ: string,
+	entry: int = 0,
+	order: List<int> = [], // the blocks
+	blocks: Map<int, *SsatextBlock> = {},
+	values: Map<int, *SsatextValue> = {},
+	names: List<SsatextName> = [],
+	stale: List<SsatextName> = [], // variables that were cut into parts: still in the table, and no longer in the list
+	scheduled: bool = false,
+	allocated: bool = false, // register allocation is done
+	loops: bool = true, // a pass is running, so that the loops are looked at
+	freeValues: List<int> = [], // numbers to be given out again, the next one first
+	lastValue: int = 0, // the highest number that was given out
+	freeBlocks: List<int> = [],
+	ops: *SsatextOps,
+}
+
+// SsatextOps is the table of operations of one machine.
+struct SsatextOps {
+	of: Map<string, OpsEntry>,
+	names: Map<int, string>,
+}
+
+const ssatextKept = keep<Result<*SsatextOps, string>>();
+
+fn ssatextOps(root: string, machine: string) Result<*SsatextOps, string> {
+	return ssatextKept.get(machine, () => {
+		val o = &SsatextOps(of: {}, names: {});
+		// What a value has that a rule has taken away.
+		o.names[0] = "OpInvalid";
+		o.of["OpInvalid"] = OpsEntry(number: 0, machine: "", name: "OpInvalid", args: 0, aux: "", asm: "", flags: [], inputs: [], outputs: [], clobbers: 0, typ: "", vector: false);
+		for e in opsEntries(root)? {
+			if e.machine == "" || e.machine == machine {
+				o.of[e.name] = e;
+				o.names[e.number] = e.name;
+			}
+		}
+		return Ok(o);
+	});
+}
+
+impl SsatextOps {
+	fn has(self, op: string, flag: string) bool { self.of.get(op).map(e => e.flags.contains(flag)).unwrap(false) }
+
+	fn aux(self, op: string) string { self.of.get(op).map(e => e.aux).unwrap("") }
+}
+
+impl SsatextFunc {
+	fn block(self, id: int) *SsatextBlock { self.blocks.get(id).expect(`b${id}`) }
+
+	fn value(self, id: int) *SsatextValue { self.values.get(id).expect(`v${id}`) }
+
+	fn copy(self) SsatextFunc {
+		var f = SsatextFunc(...self, blocks: {}, values: {}, order: self.order.concat([]), names: self.names.concat([]), freeValues: self.freeValues.concat([]), freeBlocks: self.freeBlocks.concat([]));
+		for id, b in self.blocks {
+			f.blocks[id] = &SsatextBlock(...*b, preds: b.preds.concat([]), succs: b.succs.concat([]), controls: b.controls.concat([]), values: b.values.concat([]));
+		}
+		for id, v in self.values {
+			f.values[id] = &SsatextValue(...*v, args: v.args.concat([]));
+		}
+		return f;
+	}
+}
+
+// ssatextUntil finds where a piece of a dump ends: the first place, from
+// at on, that is in no bracket and no string and that end accepts. The <
+// of an arrow, as in <-chan int, is no bracket.
+fn ssatextUntil(s: string, at: int, end: fn(byte) bool) int {
+	var i, deep = at, 0;
+	for i < len(s) {
+		val c = s[i];
+		if c == '"' {
+			i++;
+			for i < len(s) && s[i] != '"' {
+				i += if s[i] == '\\' { 2 } else { 1 };
+			}
+		} else if c == '<' && i + 1 < len(s) && s[i + 1] == '-' {
+			i++;
+		} else if deep == 0 && end(c) {
+			return i;
+		} else if c == '(' || c == '[' || c == '{' || c == '<' {
+			deep++;
+		} else if c == ')' || c == ']' || c == '}' || c == '>' {
+			deep--;
+		}
+		i++;
+	}
+	return len(s);
+}
+
+// ssatextTyped is what the text of a type says of it.
+fn ssatextTyped(s: string, op: string) SsatextType {
+	val cut = ssatextUntil(s, 0, c => c == ',');
+	if cut < len(s) {
+		var parts: List<SsatextType> = [];
+		var at = 0;
+		for at < len(s) {
+			val end = ssatextUntil(s, at, c => c == ',');
+			parts.push(ssatextTyped(s[at:end], ""));
+			at = end + 1;
+		}
+		return SsatextType(text: s, kind: if ssatextMany(op) { "results" } else { "pair" }, parts: parts);
+	}
+	if ssatextMany(op) {
+		return SsatextType(text: s, kind: "results", parts: if s == "" { [] } else { [ssatextTyped(s, "")] });
+	}
+	val known = (kind: string, size: int) => SsatextType(text: s, kind: kind, size: size);
+	return match s {
+		"mem" => known("memory", -1),
+		"flags" => known("flags", -1),
+		"void" => known("void", -1),
+		"bool" => known("bool", 1),
+		"int8" | "uint8" => known(s, 1),
+		"int16" | "uint16" => known(s, 2),
+		"int32" | "uint32" => known(s, 4),
+		"int64" | "uint64" | "int" | "uint" | "uintptr" => known(s, 8),
+		"float32" => known(s, 4),
+		"float64" => known(s, 8),
+		"string" => known(s, 16),
+		"unsafe.Pointer" => known("unsafeptr", 8),
+		_ => if s.startsWith("*") || s.startsWith("func(") || s.startsWith("map[") || s.startsWith("chan ") || s.startsWith("<-chan ") || s.startsWith("chan<- ") { known("ptr", 8) } else if s.startsWith("[]") { known("slice", 24) } else { SsatextType(text: s) },
+	};
+}
+
+// ssatextMany tells the operations whose type is the list of the results
+// of a call. All others with several results have a pair.
+fn ssatextMany(op: string) bool { op.contains("LECall") || op.startsWith("CALL") || op.endsWith("Call") || op == "TailCallInter" || op == "MakeResult" }
+
+// Reading. An SsatextLine takes one line apart, from the left.
+struct SsatextLine { s: string, at: int = 0 }
+
+impl SsatextLine {
+	fn rest(self) string { self.s[self.at:] }
+
+	fn take(&self, w: string) bool {
+		if self.rest().startsWith(w) {
+			self.at += len(w);
+			return true;
+		}
+		return false;
+	}
+
+	// upTo gives what stands before the first of the ends that is in no
+	// bracket.
+	fn upTo(&self, ends: string) string {
+		val end = ssatextUntil(self.s, self.at, c => ends.contains(string(c)));
+		val out = self.s[self.at:end];
+		self.at = end;
+		return out;
+	}
+
+	// number reads a number after a letter, as in v12.
+	fn number(&self) int {
+		val from = self.at;
+		for self.at < len(self.s) && self.s[self.at] >= '0' && self.s[self.at] <= '9' {
+			self.at++;
+		}
+		return int.parse(self.s[from:self.at]).unwrap(-1);
+	}
+}
+
+fn ssatextRead(ops: *SsatextOps, dump: string) Result<SsatextFunc, string> {
+	val ls = dump.split("\n").collect();
+	val head = ssatextUntil(ls[0], 0, c => c == ' ');
+	var f = SsatextFunc(name: ls[0][:head], typ: ls[0][min(head + 1, len(ls[0])):], ops: ops);
+	var b = &SsatextBlock(id: 0);
+	var from: Map<int, List<int>> = {};
+	var to: Map<int, List<int>> = {};
+	var said: Map<int, List<string>> = {}; // the names behind each value
+	for text_ in ls[1:] {
+		var l = SsatextLine(s: text_);
+		if text_ == "" || text_ == "dependency cycle!" {
+			continue;
+		} else if l.take("name ") {
+			val slot = l.upTo(":");
+			_ = l.take(": [");
+			f.names.push(SsatextName(slot: slot, values: l.rest().trimSuffix("]").words().map(w => int.parse(w[1:]).unwrap(-1)).collect()));
+		} else if l.take("  b") {
+			b = &SsatextBlock(id: l.number());
+			_ = l.take(":");
+			var ways: List<int> = [];
+			if l.take(" <-") {
+				for l.take(" b") {
+					ways.push(l.number());
+				}
+			}
+			from[b.id] = ways;
+			to[b.id] = [];
+			f.order.push(b.id);
+			f.blocks[b.id] = b;
+		} else if text_.startsWith("    (") {
+			val v, names = ssatextValue(ops, text_).mapErr(e => `${f.name}: ${text_}: ${e}`)?;
+			said[v.id] = names;
+			v.block = b.id;
+			b.values.push(v.id);
+			f.values[v.id] = v;
+			f.lastValue = max(f.lastValue, v.id);
+			f.allocated = f.allocated || v.home != "";
+		} else if l.take("    ") {
+			b.kind = l.upTo(" ");
+			if l.take(" {") {
+				b.aux = Some(l.upTo("}"));
+				_ = l.take("}");
+			}
+			if l.take(" [") {
+				b.auxInt = i64.parse(l.upTo("]")).unwrap(0);
+				_ = l.take("]");
+			}
+			for l.take(" v") {
+				b.controls.push(l.number());
+			}
+			var ways: List<int> = [];
+			if l.take(" ->") {
+				for l.take(" b") {
+					ways.push(l.number());
+				}
+			}
+			to[b.id] = ways;
+			b.likely = if l.take(" (likely)") { 1 } else if l.take(" (unlikely)") { -1 } else { 0 };
+			if l.rest() != "" {
+				return Err(`${f.name}: ${text_}: ${l.rest()} is left`);
+			}
+		} else {
+			return Err(`${f.name}: ${text_}: what is this?`);
+		}
+	}
+	// The entry is the block that nothing leads to. While dead blocks are
+	// left there may be several, and then the memory of the start is in it.
+	val starts = f.order.filter(b => len(from.get(b).unwrap([])) == 0).collect();
+	f.entry = starts.find(b => len(starts) == 1 || f.block(b).values.any(v => f.value(v).op == "InitMem")).unwrap(f.order[0]);
+	// The n-th edge from b to c is the n-th that c has from b.
+	for id in f.order {
+		var met: Map<int, int> = {};
+		for i, c in to.get(id).expect("the block") {
+			val n = met.get(c).unwrap(0);
+			met[c] = n + 1;
+			val back = rangeOf(0, len(from.get(c).unwrap([]))).filter(j => from.get(c).unwrap([])[j] == id).collect();
+			if n >= len(back) {
+				return Err(`${f.name}: b${id} leads to b${c}, which does not say so`);
+			}
+			f.block(id).succs.push(SsatextEdge(b: c, i: back[n]));
+			_ = i;
+		}
+	}
+	for id in f.order {
+		f.block(id).preds = from.get(id).unwrap([]).map(_ => SsatextEdge(b: -1, i: -1)).collect();
+	}
+	for id in f.order {
+		for i, e in f.block(id).succs {
+			f.block(e.b).preds[e.i] = SsatextEdge(b: id, i: i);
+		}
+	}
+	ssatextCount(&f);
+	// A name behind a value that no line at the end has is a stale one.
+	val listed = ssatextNames(&f);
+	for id, l in said {
+		var left = listed.get(id).unwrap([]);
+		for n in l {
+			match left.indexOf(n) {
+				Some(i) => left = left[:i].concat(left[i + 1:]),
+				None => f.stale.push(SsatextName(slot: n, values: [id])),
+			}
+		}
+	}
+	return Ok(f);
+}
+
+// ssatextCount sets the numbers of uses.
+fn ssatextCount(f: *SsatextFunc) {
+	val add = (l: List<int>) => {
+		for a in l {
+			if val Some(v) = f.values.get(a) {
+				v.uses++;
+			}
+		}
+	};
+	for id in f.order {
+		for v in f.block(id).values {
+			add(f.value(v).args);
+		}
+		add(f.block(id).controls);
+	}
+}
+
+fn ssatextValue(ops: *SsatextOps, line: string) Result<(*SsatextValue, List<string>), string> {
+	var names: List<string> = [];
+	var l = SsatextLine(s: line);
+	_ = l.take("    (");
+	val place = l.upTo(")");
+	if !l.take(") v") {
+		return Err("no number");
+	}
+	val id = l.number();
+	_ = l.take(" = ");
+	val op = l.upTo(" ");
+	_ = l.take(" <");
+	val typ = l.upTo(">");
+	if !l.take(">") {
+		return Err("no type");
+	}
+	val v = &SsatextValue(id: id, op: op, typ: ssatextTyped(typ, op), line: place);
+	val kind = ops.aux(op);
+	// The number comes after the reference, but before the constants of a
+	// failed check.
+	for ;; {
+		if l.take(" {") {
+			v.aux = Some(l.upTo("}"));
+			_ = l.take("}");
+		} else if l.take(" [") || l.take("[") {
+			ssatextNumber(ops, v, kind, l.upTo("]"));
+			_ = l.take("]");
+		} else {
+			break;
+		}
+	}
+	for l.take(" v") {
+		v.args.push(l.number());
+	}
+	if l.take(" : ") {
+		v.home = l.upTo(" ");
+	}
+	if l.take(" tmp=") {
+		v.temp = l.upTo(" ");
+	}
+	if l.take(" (") {
+		for ;; {
+			names.push(l.upTo(",)"));
+			if !l.take(", ") {
+				break;
+			}
+		}
+		_ = l.take(")");
+	}
+	// (Whether a mark of copied code is dead depends on what is left of that
+	// code, which a dump does not say.)
+	v.kept = !l.take(" DEAD");
+	return if l.rest() == "" { Ok((v, names)) } else { Err(`${l.rest()} is left`) };
+}
+
+// ssatextNumber takes auxInt from what a dump has in brackets, and
+// ssatextAux writes it: the table of page R.12 in both directions.
+fn ssatextNumber(ops: *SsatextOps, v: *SsatextValue, kind: string, s: string) {
+	match kind {
+		"Bool" => v.auxInt = if s == "true" { 1 } else { 0 },
+		"UInt8" => v.auxInt = i64(i8(i64.parse(s).unwrap(0))),
+		"Float32" | "Float64" => v.auxInt = i64(math.f64Bits(f64.parse(s).unwrap(0.0))),
+		"SymValAndOff" => {
+			val a, b = s.trimPrefix("val=").cut(",off=").unwrap((s, ""));
+			v.auxInt = i64.parse(a).unwrap(0) << 32 + i64(u32(i64.parse(b).unwrap(0)));
+		}
+		"CCop" => v.auxInt = i64(ops.of.get(s).map(e => e.number).unwrap(0)),
+		"FlagConstant" => {
+			for i, w in s.split(",").collect() {
+				v.auxInt |= if w.endsWith("=true") { 1 << i } else { 0 };
+			}
+		}
+		"ARM64BitField" => {
+			val a, b = s.trimPrefix("lsb=").cut(",width=").unwrap((s, ""));
+			v.auxInt = i64.parse(a).unwrap(0) << 8 | i64.parse(b).unwrap(0);
+		}
+		"ARM64ConditionalParams" => {
+			var parts: Map<string, string> = {};
+			for w in s.split(",") {
+				val a, b = w.cut("=").unwrap((w, ""));
+				parts[a] = b;
+			}
+			v.auxInt = i64(ops.of.get(parts.get("cond").unwrap("")).map(e => e.number).unwrap(0)) | i64.parse(parts.get("nzcv").unwrap("")).unwrap(0) << 16;
+			if val Some(k) = parts.get("imm") {
+				v.auxInt |= i64.parse(k).unwrap(0) << 20 | 1 << 25;
+			}
+		}
+		_ => v.auxInt = i64.parse(s).unwrap(0),
+	}
+}
+
+fn ssatextAux(ops: *SsatextOps, v: *SsatextValue) string { ssatextForm(ops, ops.aux(v.op), v.auxInt, v.aux) }
+
+// ssatextForm writes what a value keeps, by the sort that its operation
+// has: the page's table of forms.
+fn ssatextForm(ops: *SsatextOps, kind: string, n: i64, kept: ?string) string {
+	val aux = match kept {
+		Some(s) => ` {${s}}`,
+		None => "",
+	};
+	return match kind {
+		"" => "",
+		"Bool" => if n == 0 { " [false]" } else { " [true]" },
+		"Int8" => ` [${i8(n)}]`,
+		"Int16" => ` [${i16(n)}]`,
+		"Int32" => ` [${i32(n)}]`,
+		"Int64" | "Int128" => ` [${n}]`,
+		"UInt8" => ` [${u8(n)}]`,
+		"Float32" | "Float64" => fmt.sprintf(" [%g]", math.f64FromBits(u64(n))),
+		"FlagConstant" => fmt.sprintf("[N=%t,Z=%t,C=%t,V=%t]", n & 1 != 0, n & 2 != 0, n & 4 != 0, n & 8 != 0),
+		"CCop" => ` [${ops.names.get(int(n)).unwrap("")}]`,
+		"SymValAndOff" => aux + ` [val=${n >> 32},off=${i32(n)}]`,
+		"ARM64BitField" => ` [lsb=${n >> 8},width=${n & 0xff}]`,
+		"ARM64ConditionalParams" => ` [cond=${ops.names.get(int(n & 0xffff)).unwrap("")},nzcv=${n >> 16 & 15}` + if n >> 25 & 1 == 1 { `,imm=${n >> 20 & 31}]` } else { "]" },
+		"PanicBoundsC" | "PanicBoundsCC" => ` [${n}]` + if kept.isNone() { " <nil>" } else { aux },
+		"NameOffsetInt8" => aux + ` [${n}]`,
+		"String" => if kept.isNone() { " {%!q(<nil>)}" } else { aux },
+		"Sym" | "Call" | "Typ" => aux,
+		_ => if n == 0 { aux } else { aux + ` [${n}]` }, // SymOff, CallOff, TypSize
+	};
+}
+
+// Writing.
+
+// ssatextLive finds the blocks that can be reached and the values that
+// count: liveValues of the page.
+fn ssatextLive(f: *SsatextFunc) (Map<int, bool>, Map<int, bool>) {
+	var reached: Map<int, bool> = {f.entry: true};
+	var work = [f.entry];
+	for len(work) > 0 {
+		val b = f.block(work.pop().unwrap(0));
+		for i, e in b.succs {
+			if (i == 0 || b.kind != "First") && !reached.get(e.b).isSome() {
+				reached[e.b] = true;
+				work.push(e.b);
+			}
+		}
+	}
+	var live: Map<int, bool> = {};
+	if f.allocated {
+		for id, _ in f.values {
+			live[id] = true;
+		}
+		return reached, live;
+	}
+	var queue: List<int> = [];
+	for id in f.order {
+		if !reached.get(id).isSome() {
+			continue;
+		}
+		queue.push(...f.block(id).controls);
+		for v in f.block(id).values {
+			val x = f.value(v);
+			if f.ops.has(x.op, "call") || f.ops.has(x.op, "hasSideEffects") || f.ops.has(x.op, "nilCheck") || x.op == "InlMark" && x.kept {
+				queue.push(v);
+			}
+		}
+	}
+	for len(queue) > 0 {
+		val id = queue.pop().unwrap(0);
+		if live.get(id).isSome() {
+			continue;
+		}
+		live[id] = true;
+		val x = f.value(id);
+		for i, a in x.args {
+			if x.op != "Phi" || reached.get(f.block(x.block).preds[i].b).isSome() {
+				queue.push(a);
+			}
+		}
+	}
+	return reached, live;
+}
+
+// ssatextLong is the line of a value from its number on.
+fn ssatextLong(f: *SsatextFunc, v: *SsatextValue, names: Map<int, List<string>>) string {
+	val b = &text.Builder();
+	b.add(`v${v.id} = ${v.op} <${v.typ.text}>`);
+	b.add(ssatextAux(f.ops, v));
+	for a in v.args {
+		b.add(if a == 0 { " nil" } else { ` v${a}` });
+	}
+	if v.home != "" {
+		b.add(` : ${v.home}`);
+	}
+	if v.temp != "" {
+		b.add(` tmp=${v.temp}`);
+	}
+	if val Some(l) = names.get(v.id) {
+		b.add(` (${text.join(l.sortedBy(text.compare), ", ")})`);
+	}
+	return b.string();
+}
+
+// ssatextNames gives for each value the variables that it was, in the
+// order of the text.
+fn ssatextNames(f: *SsatextFunc) Map<int, List<string>> {
+	var out: Map<int, List<string>> = {};
+	for n in f.names.concat(f.stale) {
+		var seen: Map<int, bool> = {};
+		for v in n.values {
+			if !seen.get(v).isSome() {
+				seen[v] = true;
+				out[v] = out.get(v).unwrap([]).concat([n.slot]);
+			}
+		}
+	}
+	return out;
+}
+
+fn ssatextEnd(b: *SsatextBlock) string {
+	var s = "    " + b.kind;
+	if val Some(a) = b.aux {
+		s += ` {${a}}`;
+	}
+	if ["TBZ", "TBNZ"].contains(b.kind) {
+		s += ` [${b.auxInt}]`;
+	}
+	for c in b.controls {
+		s += ` v${c}`;
+	}
+	if len(b.succs) > 0 {
+		s += " ->" + text.join(b.succs.map(e => ` b${e.b}`), "");
+	}
+	return s + if b.likely > 0 { " (likely)" } else if b.likely < 0 { " (unlikely)" } else { "" };
+}
+
+fn ssatextWrite(f: *SsatextFunc) string {
+	val reached, live = ssatextLive(f);
+	val names = ssatextNames(f);
+	val out = &text.Builder();
+	var written: Map<int, bool> = {};
+	out.add(`${f.name} ${f.typ}` + "\n");
+	for id in f.order {
+		val b = f.block(id);
+		out.add(`  b${id}:`);
+		if len(b.preds) > 0 {
+			out.add(" <-" + text.join(b.preds.map(e => ` b${e.b}`), ""));
+		}
+		out.add(if reached.get(id).isSome() { "\n" } else { " DEAD\n" });
+		for l in ssatextOrder(f, b, &written) {
+			if l < 0 {
+				out.add("dependency cycle!\n");
+				continue;
+			}
+			val v = f.value(l);
+			out.add(`    (${v.line}) ${ssatextLong(f, v, names)}` + if live.get(l).isSome() { "\n" } else { " DEAD\n" });
+		}
+		out.add(ssatextEnd(b) + "\n");
+	}
+	for n in f.names {
+		out.add(`name ${n.slot}: [${text.join(n.values.map(v => `v${v}`), " ")}]` + "\n");
+	}
+	return out.string();
+}
+
+// ssatextOrder is the order in which the values of a block are written.
+// -1 stands for the line that says that no order exists. An argument is
+// waited for if its own field says that it is of this block, and written
+// has those of all blocks: only a function that is broken shows it.
+fn ssatextOrder(f: *SsatextFunc, b: *SsatextBlock, written: *Map<int, bool>) List<int> {
+	var out: List<int> = [];
+	val write = (v: int) => {
+		out.push(v);
+		(*written)[v] = true;
+	};
+	if f.scheduled {
+		return b.values;
+	}
+	for v in b.values {
+		if f.value(v).op == "Phi" {
+			write(v);
+		}
+	}
+	val waits = (a: int) => f.values.get(a).map(x => x.block).unwrap(-1) == b.id && written.get(a).isNone();
+	for ;; {
+		val left = b.values.filter(v => written.get(v).isNone()).collect();
+		if len(left) == 0 {
+			return out;
+		}
+		val before = len(out);
+		for v in left {
+			if !f.value(v).args.any(a => waits(a)) {
+				write(v);
+			}
+		}
+		if len(out) == before {
+			out.push(-1);
+			for v in left {
+				write(v);
+			}
+		}
+	}
+}
+
+// Changing a function. Each of these keeps the two ends of every edge and
+// the numbers of uses right; the pages have them as pseudocode.
+
+impl SsatextFunc {
+	fn use(self, v: int, by: int) { self.value(v).uses += by; }
+
+	fn addEdge(self, b: int, c: int) {
+		val from, to = self.block(b), self.block(c);
+		val i, j = len(from.succs), len(to.preds);
+		from.succs.push(SsatextEdge(b: c, i: j));
+		to.preds.push(SsatextEdge(b: b, i: i));
+	}
+
+	// removePred takes the i-th way in from c. The last way in goes to its
+	// place, and the other end of that edge is told.
+	fn removePred(self, c: int, i: int) {
+		val b = self.block(c);
+		val n = len(b.preds) - 1;
+		if i != n {
+			val e = b.preds[n];
+			b.preds[i] = e;
+			self.block(e.b).succs[e.i] = SsatextEdge(b: c, i: i);
+		}
+		b.preds = b.preds[:n];
+	}
+
+	fn removeSucc(self, b: int, i: int) {
+		val x = self.block(b);
+		val n = len(x.succs) - 1;
+		if i != n {
+			val e = x.succs[n];
+			x.succs[i] = e;
+			self.block(e.b).preds[e.i] = SsatextEdge(b: b, i: i);
+		}
+		x.succs = x.succs[:n];
+	}
+
+	// removePhiArg does with the arguments of a phi what removePred did
+	// with the ways in.
+	fn removePhiArg(self, v: int, i: int) {
+		val x = self.value(v);
+		val n = len(x.args) - 1;
+		self.use(x.args[i], -1);
+		x.args[i] = x.args[n];
+		x.args = x.args[:n];
+		self.simplifyPhi(v);
+	}
+
+	// simplifyPhi makes a copy of a phi whose arguments are all one value,
+	// or the phi itself.
+	fn simplifyPhi(self, v: int) {
+		val x = self.value(v);
+		val others = x.args.filter(a => a != v).collect();
+		if x.op == "Phi" && len(others) > 0 && others.all(a => a == others[0]) {
+			x.op = "Copy";
+			self.setArgs(v, [others[0]]);
+		}
+	}
+
+	fn removeEdge(self, b: int, i: int) {
+		val e = self.block(b).succs[i];
+		self.removeSucc(b, i);
+		self.removePred(e.b, e.i);
+		for v in self.block(e.b).values {
+			if self.value(v).op == "Phi" {
+				self.removePhiArg(v, e.i);
+			}
+		}
+	}
+
+	fn swapSuccessors(self, b: int) {
+		val x = self.block(b);
+		val e0, e1 = x.succs[0], x.succs[1];
+		x.succs[0] = e1;
+		x.succs[1] = e0;
+		self.block(e0.b).preds[e0.i] = SsatextEdge(b: b, i: 1);
+		self.block(e1.b).preds[e1.i] = SsatextEdge(b: b, i: 0);
+		x.likely = -x.likely;
+	}
+
+	fn setArg(self, v: int, i: int, w: int) {
+		val x = self.value(v);
+		self.use(x.args[i], -1);
+		x.args[i] = w;
+		self.use(w, 1);
+	}
+
+	fn setArgs(self, v: int, l: List<int>) {
+		val x = self.value(v);
+		for a in x.args {
+			self.use(a, -1);
+		}
+		x.args = l;
+		for a in l {
+			self.use(a, 1);
+		}
+	}
+
+	fn setControls(self, b: int, l: List<int>) {
+		val x = self.block(b);
+		for a in x.controls {
+			self.use(a, -1);
+		}
+		x.controls = l;
+		for a in l {
+			self.use(a, 1);
+		}
+	}
+
+	// reset gives a value another operation, with nothing kept and no
+	// arguments; copyOf makes it another value.
+	fn reset(self, v: int, op: string) {
+		val x = self.value(v);
+		self.setArgs(v, []);
+		x.op = op;
+		x.auxInt = 0;
+		x.aux = None;
+	}
+
+	fn copyOf(self, v: int, w: int) {
+		if v != w {
+			self.reset(v, "Copy");
+			self.setArgs(v, [w]);
+			self.value(v).typ = self.value(w).typ;
+		}
+	}
+
+	// replaceUses puts new in place of old in a block, and nowhere else.
+	fn replaceUses(self, b: int, old: int, new: int) {
+		val x = self.block(b);
+		for v in x.values {
+			for i in len(self.value(v).args) {
+				if self.value(v).args[i] == old {
+					self.setArg(v, i, new);
+				}
+			}
+		}
+		self.setControls(b, x.controls.map(c => if c == old { new } else { c }).collect());
+	}
+
+	// newValue puts a value at the end of a block. A number that was given
+	// back is taken before a new one, the last that came back first.
+	fn newValue(&self, b: int, op: string, typ: SsatextType, args: List<int>) int {
+		var id = 0;
+		if len(self.freeValues) > 0 {
+			id = self.freeValues[0];
+			self.freeValues = self.freeValues[1:];
+		} else {
+			self.lastValue++;
+			id = self.lastValue;
+		}
+		self.values[id] = &SsatextValue(id: id, op: op, typ: typ, block: b);
+		self.setArgs(id, args);
+		self.block(b).values.push(id);
+		return id;
+	}
+
+	// drop takes a value that nothing uses out of its block.
+	fn drop(&self, v: int) {
+		val x = self.value(v);
+		self.setArgs(v, []);
+		val b = self.block(x.block);
+		b.values = b.values.filter(w => w != v).collect();
+		self.freeValues = [v].concat(self.freeValues);
+	}
+}
+
+// ssatextEdit makes one change that is given in words: removeEdge 3 0.
+fn ssatextEdit(f: *SsatextFunc, what: string) {
+	val w = what.words().collect();
+	val n = (i: int) => int.parse(w[i]).unwrap(0);
+	match w[0] {
+		"addEdge" => f.addEdge(n(1), n(2)),
+		"removeEdge" => f.removeEdge(n(1), n(2)),
+		"swapSuccessors" => f.swapSuccessors(n(1)),
+		"setArg" => f.setArg(n(1), n(2), n(3)),
+		"setControl" => f.setControls(n(1), [n(2)]),
+		"reset" => f.reset(n(1), w[2]),
+		"copyOf" => f.copyOf(n(1), n(2)),
+		"replaceUses" => f.replaceUses(n(1), n(2), n(3)),
+		"newValue" => _ = f.newValue(n(1), w[2], f.value(n(3)).typ, [n(3)]),
+		"drop" => f.drop(n(1)),
+		_ => {}
+	}
+}
+
+// The checks.
+
+// ssatextDumps is each dump that the compiler writes of a function: the
+// pass, and the function after it.
+fn ssatextDumps(lab: *Lab, a: Asked) Result<List<(string, string)>, string> {
+	val name = a.word(0);
+	val out = output(lab, a, [], [("GLOSS_SSAFUNC", name + "+"), ("GLOSS_SSADIR", lab.dir)])?;
+	var all: List<(string, string)> = [];
+	var pass = "";
+	var ls: List<string> = [];
+	val end = () => {
+		if pass != "" && len(ls) > 0 {
+			all.push((pass, text.join(ls, "\n") + "\n"));
+		}
+		pass = "";
+		ls = [];
+	};
+	for l in out.split("\n") {
+		if l.endsWith("compiling " + name) {
+			end();
+			pass = "start";
+		} else if l.startsWith("  pass ") && l.endsWith(" begin") || l.startsWith("dumped SSA for ") || l == "genssa " + name {
+			end();
+		} else if l.startsWith("  pass ") && l.contains(" end [") {
+			end();
+			pass = l.trimPrefix("  pass ").cut(" end [").unwrap(("", "")).0;
+		} else if pass != "" {
+			ls.push(l);
+		}
+	}
+	end();
+	return Ok(all);
+}
+
+// {{ssatext-passes FUNC [plain] | CAPTION}}: the passes that change a
+// function of the running program, with its size after each.
+fn ssatextPassed(s: *Site, args: string) Shown {
+	val what, caption = args.cut(" | ").unwrap((args, ""));
+	val a = Asked(stage: "ssa", words: [what.words().first().unwrap("")], machine: "linux/arm64", program: "running/main.gl", of: "", plain: what.contains(" plain"));
+	val dumps = match ssatextDumps(s.lab, a) {
+		Ok(l) => l,
+		Err(e) => return s.bad(`ssatext-passes: ${e}`),
+	};
+	val ops = match ssatextOps(s.root, "ARM64") {
+		Ok(o) => o,
+		Err(e) => return s.bad(`ssatext-passes: ${e}`),
+	};
+	var rows: List<List<string>> = [];
+	var last = "";
+	var same = 0;
+	for d in dumps {
+		if d.1 == last {
+			same++;
+			continue;
+		}
+		last = d.1;
+		match ssatextRead(ops, d.1) {
+			Ok(f) => rows.push([d.0, fmt.sprint(len(f.order)), fmt.sprint(f.order.reduce((n, b) => n + len(f.block(b).values), 0))]),
+			Err(e) => return s.bad(`ssatext-passes: ${e}`),
+		}
+	}
+	return s.captioned("listing", [plainTable(["after", "blocks", "values"], rows, [0], "tokens", "The passes that change the function")], caption.replace("SAME", fmt.sprint(same)).replace("ALL", fmt.sprint(len(dumps) - 1)));
+}
+
+// ssatextRequired holds the table of the passes that a compiler needs: the
+// names in its first column are those, in their order in each row.
+fn ssatextRequired(s: *Site, t: Checked) Result<List<string>, string> {
+	val want = (passesList(s)?).filter(p => p.2.contains("required: true")).map(p => p.0).collect();
+	var got: List<string> = [];
+	for r in t.table.rows {
+		got.push(...regexOf("`([^`]*)`").findAll(r[0]).map(m => m.groupAt(1).unwrap("")).collect());
+	}
+	return Ok(differ("the required passes", got.sortedBy(text.compare), want.sortedBy(text.compare)));
+}
+
+// ssatextForms holds the table of forms: a line for each sort that an
+// operation has, and an example of each, which this program writes. (That
+// it writes them as the compiler does, the dumps show.)
+fn ssatextForms(s: *Site, t: Checked) Result<List<string>, string> {
+	val ops = ssatextOps(s.root, "ARM64")?;
+	var wrong: List<string> = [];
+	var got: List<string> = [];
+	for r in t.table.rows {
+		// (auxInt, aux if there is one, and behind the colon the text. auxInt
+		// may be a sum of numbers, and of operations, which stand for theirs.)
+		val fields, shown = r[2].cut("`: `").map(p => (p.0 + "`", "`" + p.1)).okOr(`${r[2]}: no text behind a colon`)?;
+		val numbers, reference = fields.cut(", ").unwrap((fields, ""));
+		var n = i64(0);
+		for w in codeOf(numbers) {
+			n += match i64.parse(w) {
+				Ok(n) => n,
+				Err(_) => i64((ops.of.get(w).okOr(`there is no operation ${w}`)?).number),
+			};
+		}
+		val kept = codeOf(reference).first();
+		for kind in codeOf(r[0]) {
+			got.push(kind);
+			val is_ = ssatextForm(ops, kind, n, kept);
+			// (Behind the type there is a blank, but for one.)
+			val want = (if kind == "FlagConstant" { "" } else { " " }) + one(shown)?;
+			if is_ != want {
+				wrong.push(`${kind}: the text is "${is_}"`);
+			}
+		}
+	}
+	val all = (opsEntries(s.root)?).map(e => e.aux).filter(a => a != "").collect().sortedBy(text.compare);
+	var want: List<string> = [];
+	for a in all {
+		if want.last() != Some(a) {
+			want.push(a);
+		}
+	}
+	return Ok(wrong.concat(differ("the sorts of what an operation keeps", got.sortedBy(text.compare), want)));
+}
+
+// ssatextMagic holds the table of the constants that have no number to the
+// two places of the source that have the numbers in their stead.
+fn ssatextMagic(s: *Site, t: Checked) Result<List<string>, string> {
+	val source = sourceOf(s.root, "compiler/lib/backend/ssa/func.gl")?;
+	var want: List<string> = [];
+	for m in regexOf("op(Const\\w+) => aux = (const\\w+Magic),").findAll(source) {
+		val name = m.groupAt(2).unwrap("");
+		val n = regexOf(`${name} += (\d+);`).find(source).okOr(`func.gl: no ${name}`)?;
+		want.push(`${m.groupAt(1).unwrap("")} ${n.groupAt(1).unwrap("")}`);
+	}
+	var got: List<string> = [];
+	for r in t.table.rows {
+		got.push(`${one(r[1])?} ${one(r[2])?}`);
+	}
+	return Ok(differ("the constants without a number", got, want));
+}
+
+// ssatextTypes holds a table of types and their texts to the first line of
+// the dump of typed in running/ssatext.gl, whose parameters they are.
+fn ssatextTypes(s: *Site, t: Checked) Result<List<string>, string> {
+	val a = Asked(stage: "ssa", words: ["typed"], machine: "linux/arm64", program: "running/ssatext.gl", of: "", plain: false);
+	val head = (ssatextDumps(s.lab, a)?)[0].1.lines().first().unwrap("");
+	val source = (sourceOf(s.root, "docs/internals/running/ssatext.gl")?).lines().find(l => l.startsWith("fn typed(")).okOr("there is no typed")?;
+	val split = (l: string) => {
+		val from = l.indexOf("(").unwrap(0) + 1;
+		var at = from;
+		var out: List<string> = [];
+		for ;; {
+			val end = ssatextUntil(l, at, c => c == ',' || c == ')');
+			out.push(l[at:end].trim());
+			if end >= len(l) || l[end] == ')' {
+				return out;
+			}
+			at = end + 1;
+		}
+	};
+	val texts = split(head[len("typed "):]);
+	val types = split(source.replace("=>", "")).map(p => p.cut(": ").unwrap(("", p)).1).collect();
+	var got: List<string> = [];
+	for r in t.table.rows {
+		val l, x = codeOf(r[0]), codeOf(r[1]);
+		if len(l) != len(x) {
+			return Err(`${r[0]}: as many types as texts`);
+		}
+		for i, y in l {
+			got.push(`${y} as ${x[i]}`);
+		}
+	}
+	return Ok(differ("types in a dump", got, rangeOf(0, len(types)).map(i => `${types[i]} as ${texts.get(i).unwrap("nothing")}`).collect()));
+}
+
+// ssatextMeasure is what the compiler's checker costs: the time to compile
+// a package with it and without, in turns, and the middle of the ratios.
+fn ssatextMeasure(root: string) Result<List<(string, string)>, string> {
+	val lab = newLab(root)?;
+	var ratios: List<int> = [];
+	for i in 9 {
+		var took: List<int> = [];
+		for flags in [["-c=1"], ["-c=1", "-d=ssa/check/on"]] {
+			val from = time.now();
+			_ = lab.compilePackage("gloss/std/regex", "linux/arm64", flags, [("SSATEXT_TURN", fmt.sprint(i))])?;
+			took.push(int(time.now().sub(from).nanos()));
+		}
+		// (The first turn also reads the packages that are imported.)
+		if i > 0 {
+			ratios.push(took[1] * 100 / took[0] - 100);
+		}
+	}
+	_ = fs.remove(path: lab.dir, recursive: true);
+	return Ok([("ssatext.checker.more", fmt.sprint(ratios.sortedBy((a, b) => a - b)[len(ratios) / 2]))]);
+}
+
+const ssatextMachines = [("linux/arm64", "ARM64"), ("linux/amd64", "AMD64")];
+
+// ssatextRound reads every dump of the programs' functions, writes it
+// again, has it checked, and then changes it at random: the two ends of
+// each edge and the numbers of uses stay right.
+fn ssatextRound(s: *Site) Result<List<string>, string> {
+	val lab = s.lab;
+	val root = s.root;
+	var jobs: List<(Asked, string)> = [];
+	for p in ["running/main.gl", "running/regalloc.gl", "running/regallocmore.gl"] {
+		for name in regallocshowNames(p)? {
+			for m in ssatextMachines {
+				jobs.push((Asked(stage: "ssa", words: [name], machine: m.0, program: p, of: "", plain: false), m.1));
+			}
+		}
+	}
+	val done = sync.mapAll(jobs, j => Ok<(int, List<string>), string>(ssatextJob(lab, root, j.0, j.1)), 6)?;
+	var wrong = ssatextOrdered(ssatextOps(root, "ARM64")?)?;
+	var n = 0;
+	for d in done {
+		n += d.0;
+		wrong.push(...d.1);
+	}
+	s.notes.push(`${n} dumps of ${len(jobs) / 2} functions for two machines are the same when they are read and written again, and the pages' checker accepts them`);
+	return Ok(wrong);
+}
+
+fn ssatextJob(lab: *Lab, root: string, a: Asked, machine: string) (int, List<string>) {
+	val where_ = `${a.word(0)} of ${a.program} on ${a.machine}`;
+	val ops = match ssatextOps(root, machine) {
+		Ok(o) => o,
+		Err(e) => { return 0, [e]; }
+	};
+	val dumps = match ssatextDumps(lab, a) {
+		Ok(l) => l,
+		Err(e) => { return 0, [`${where_}: ${e}`]; }
+	};
+	for d in dumps {
+		val f = match ssatextRead(ops, d.1) {
+			Ok(f) => f,
+			Err(e) => { return 0, [`${where_}, after ${d.0}: ${e}`]; }
+		};
+		val again = ssatextWrite(&f);
+		if again != d.1 {
+			val x, y = again.split("\n").collect(), d.1.split("\n").collect();
+			val i = rangeOf(0, len(x)).find(i => y.get(i) != Some(x[i])).unwrap(0);
+			return 0, [`${where_}, after ${d.0}: ${x[i]} for ${y.get(i).unwrap("nothing")}`];
+		}
+		if val said = ssatextTurned(&f); said != "" {
+			return 0, [`${where_}, after ${d.0}: ${said}`];
+		}
+		if val said = ssacheckRun(&f); said != "" {
+			return 0, [`${where_}, after ${d.0}: refused: ${said}`];
+		}
+		if val said = ssatextChanged(&f.copy(), len(d.1)); said != "" {
+			return 0, [`${where_}, after ${d.0}: ${said}`];
+		}
+	}
+	return len(dumps), [];
+}
+
+// ssatextTurned turns the list of each block round, writes the function
+// and reads it again. A dump that is read has its values in an order that
+// fits, and gives it back whatever the writer does; so this is the test of
+// the order.
+fn ssatextTurned(f: *SsatextFunc) string {
+	val g = &f.copy();
+	for id in g.order {
+		val b = g.block(id);
+		b.values = rangeOf(0, len(b.values)).map(i => b.values[len(b.values) - 1 - i]).collect();
+	}
+	val dump = ssatextWrite(g);
+	val h = match ssatextRead(f.ops, dump) {
+		Ok(h) => h,
+		Err(e) => return e,
+	};
+	for id in h.order {
+		var seen: Map<int, bool> = {};
+		var other = false;
+		for v in h.block(id).values {
+			val x = h.value(v);
+			if x.op == "Phi" && other {
+				return `turned round, v${v}, a phi, stands behind another value`;
+			}
+			other = other || x.op != "Phi";
+			val early = x.args.find(a => x.op != "Phi" && h.value(a).block == id && seen.get(a).isNone());
+			if val Some(a) = early {
+				return `turned round, v${v} is written before v${a}, which it needs`;
+			}
+			seen[v] = true;
+		}
+	}
+	return if dump.contains("dependency cycle!") { "turned round, it has no order" } else { "" };
+}
+
+// ssatextOrdered is the page's example of the order, with its rounds.
+fn ssatextOrdered(ops: *SsatextOps) Result<List<string>, string> {
+	val f = ssatextRead(ops, "f func()\n  b1:\n    (?) v2 = Const64 <int> [1]\n    (?) v3 = Neg64 <int> v2\n    (?) v4 = Add64 <int> v3 v2\n    (?) v5 = Neg64 <int> v4\n    (?) v6 = Neg64 <int> v2\n    Plain")?;
+	val b = f.block(1);
+	b.values = [4, 3, 2, 5, 6];
+	var written: Map<int, bool> = {};
+	val got = ssatextOrder(&f, b, &written);
+	return Ok(if fmt.sprint(got) == "[2 6 3 4 5]" { [] } else { [`the page's example of the order gives ${got}`] });
+}
+
+// ssatextChanged makes some changes, and says which link is wrong then.
+fn ssatextChanged(f: *SsatextFunc, seed: int) string {
+	var n = seed;
+	val next = (below: int) => {
+		n = (n * 1103515245 + 12345) & 0x7fffffff;
+		return (n >> 8) % below;
+	};
+	for _ in 6 {
+		val b = f.order[next(len(f.order))];
+		val l = f.block(b).values;
+		if len(f.block(b).succs) == 2 && next(2) == 0 {
+			f.swapSuccessors(b);
+		} else if len(f.block(b).succs) > 0 {
+			f.removeEdge(b, next(len(f.block(b).succs)));
+		}
+		if len(l) > 1 {
+			f.replaceUses(b, l[next(len(l))], l[0]);
+			_ = f.newValue(b, "Copy", f.value(l[0]).typ, [l[0]]);
+		}
+		// (A phi would need an argument for a new way in.)
+		val c = f.order[next(len(f.order))];
+		if !f.block(c).values.any(v => f.value(v).op == "Phi") {
+			f.addEdge(b, c);
+		}
+	}
+	for id in f.order {
+		for i, e in f.block(id).preds {
+			if f.block(e.b).succs.get(e.i) != Some(SsatextEdge(b: id, i: i)) {
+				return `after some changes the ${i}-th way into b${id} is wrong`;
+			}
+		}
+		for i, e in f.block(id).succs {
+			if f.block(e.b).preds.get(e.i) != Some(SsatextEdge(b: id, i: i)) {
+				return `after some changes the ${i}-th way out of b${id} is wrong`;
+			}
+		}
+	}
+	val had = f.order.flatMap(b => f.block(b).values).map(v => (v, f.value(v).uses)).collect();
+	for v in had {
+		f.value(v.0).uses = 0;
+	}
+	ssatextCount(f);
+	return had.find(v => f.value(v.0).uses != v.1).map(v => `after some changes v${v.0} has ${v.1} uses`).unwrap("");
+}
