@@ -1,0 +1,210 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Chapters 4.4 to 4.7: dominators and loops, the table of operations, the
+// rewrite rules and their helpers. This file has the checks of the pages.
+// The second rule engine is in ruleschssa.gl (the data), ruleschcode.gl
+// (code in rules), ruleschhelp.gl and ruleschnum.gl (what that code
+// calls), ruleschrun.gl (matching, building, the driver) and
+// ruleschread.gl; ruleschgraph.gl has dominators and loops, and
+// ruleschshow.gl the figures.
+
+import std.fmt;
+import std.fs;
+import std.sync;
+import std.text;
+
+fn init() {
+	areas.push(Area(
+		name: "rulesch",
+		measure: Some(ruleschMeasure),
+		whole: [
+			Whole(name: "the pages' rule engine against the compiler's", covers: ["rulesch-trace", "rulesch-fit", "rulesch-expands", "rulesch-kinds"], slow: true, run: ruleschEngine),
+		],
+	));
+}
+
+const ruleschMachines = [("linux/arm64", "ARM64"), ("linux/amd64", "AMD64")];
+
+// The passes that apply rules, each with the pass before it.
+const ruleschPasses = [("opt", "pre-opt deadcode"), ("divisible", "prove"), ("divmod", "divisible"), ("late opt", "branchelim"), ("lower", "writebarrier"), ("late lower", "addressing modes")];
+
+// Functions for rules that those of gen/opscases.gl do not decide.
+const ruleschMore = [
+	// w is dead before the rule for o == 12 asks whether o has one use.
+	OpscasesFn(name: "more1", params: ["i64"], result: "bool", body: "val o = a + 5; val w = o ^ 3; return (o == 12) != (w * 0 == 1);"),
+	// The sum of the largest and the smallest number of a type.
+	OpscasesFn(name: "more2", params: ["i8"], result: "bool", body: "a & -128 == -128"),
+	OpscasesFn(name: "more3", params: ["f64"], result: "f64", body: "val zero = -0.0; return a * -1.0 + zero;"),
+	OpscasesFn(name: "more4", params: ["u64", "u64"], result: "bool", body: "a / 7 + b % 24 == 0"),
+];
+
+// ruleschOrders reads the lines that a pass prints of itself: for each
+// function the place of each value in its block, when the pass began.
+fn ruleschOrders(out: string, pass: string) Map<string, Map<int, int>> {
+	var all: Map<string, Map<int, int>> = {};
+	var name = "";
+	var first = false;
+	for l in out.lines() {
+		if val Some(n) = l.cutPrefix(pass + ": rewriting for ") {
+			name = n;
+			all[name] = {};
+		} else if val Some(n) = l.cutPrefix(pass + ": iter ") {
+			first = n == "0";
+		} else if val Some(rest) = l.cutPrefix(pass + ": consider v") {
+			if first {
+				val id = int.parse(rest.cut(" ").unwrap((rest, "")).0).unwrap(-1);
+				if all[name].get(id).isNone() {
+					all[name][id] = len(all[name]);
+				}
+			}
+		}
+	}
+	return all;
+}
+
+// A RuleschTally is what came of many functions.
+struct RuleschTally {
+	wrong: List<string> = [],
+	left: Map<string, int> = {}, // why functions were left out
+	compared: int = 0,
+	used: Map<string, int> = {}, // the rules that were applied
+	noticed: List<string> = [], // the mistakes that were seen
+}
+
+// ruleschCompare applies the rules of a pass to a function as the compiler
+// had it, and compares.
+fn ruleschCompare(root: string, name: string, pass: string, machine: string, before: string, after: string, order: Map<int, int>, broken: string) Result<(string, List<RuleschrunStep>), string> {
+	val f = ruleschreadFunc(root, before, name, pass, machine, order)?;
+	val want = ruleschreadFunc(root, after, name, pass, machine, {})?;
+	// Numbers of new values are ours, and larger than any of theirs.
+	f.next = max(f.next, want.next) + 1;
+	f.fresh = f.next;
+	var log: List<RuleschrunStep> = [];
+	val e = &RuleschrunEngine(f: f, rules: ruleschreadRules(root, pass, machine)?, log: Some(&log), broken: broken);
+	_ = e.drive(true)?;
+	return Ok((ruleschreadDiffer(f, want), log));
+}
+
+// ruleschAll goes through the functions of gen/opscases.gl.
+fn ruleschAll(s: *Site) Result<RuleschTally, string> {
+	// One in three of them meets three quarters of the rules that all do.
+	val cases = enumerate(opscasesAll()).filter(c => c.0 % 3 == 0).map(c => c.1).collect().concat(ruleschMore);
+	var t = RuleschTally();
+	val jobs = ruleschMachines;
+	val seen = sync.guard<List<string>>([]);
+	val done = sync.mapAll(jobs, m => {
+		val dir = opsrunPlace(s.lab, "rules-" + m.1, cases)?;
+		val phases = "~^(" + text.join(ruleschPasses.map(p => p.0 + "|" + p.1), "|").replace(" ", "_") + ")$";
+		val flags = "-d=" + text.join(ruleschPasses.map(p => `ssa/${p.0.replace(" ", "_")}/debug=2`), ",") + "," + text.join(cases.map(c => `ssa/${phases}/dump=${c.name}`), ",");
+		val out = opsrunCompile(s.lab, dir, m.0, "opscases.a", [flags], [])?;
+		var orders: Map<string, Map<string, Map<int, int>>> = {};
+		for p in ruleschPasses {
+			orders[p.0] = ruleschOrders(out, p.0);
+		}
+		var dumps: Map<string, string> = {};
+		for e in fs.list(dir).collect().mapErr(e => e.error())? {
+			if val Some((n, rest)) = e.name.trimSuffix(".dump").cut("_") {
+				if e.name.endsWith(".dump") {
+					dumps[n + " " + rest.cut("__").unwrap(("", rest)).1.replace("_", " ")] = fs.readText(e.path).mapErr(e => e.error())?;
+				}
+			}
+		}
+		val parts = sync.mapAll(cases, c => {
+			var x = RuleschTally();
+			for p in ruleschPasses {
+				val before = dumps.get(c.name + " " + p.1).okOr(`no dump of ${c.name} after ${p.1}`)?;
+				val after = dumps.get(c.name + " " + p.0).okOr(`no dump of ${c.name} after ${p.0}`)?;
+				match ruleschCompare(s.root, c.name, p.0, m.1, before, after, orders[p.0].get(c.name).unwrap({}), "") {
+					Ok(("", log)) => {
+						x.compared++;
+						for wrong in ruleschMistakes {
+							if len(log) > 0 && !seen.read(m => m.contains(wrong)) {
+								val r = ruleschCompare(s.root, c.name, p.0, m.1, before, after, orders[p.0].get(c.name).unwrap({}), wrong);
+								if r.map(r => r.0 != "").unwrap(true) {
+									seen.change(m => m.push(wrong));
+								}
+							}
+						}
+						for l in log {
+							x.used[l.at + " " + l.rule]++;
+						}
+					}
+					Ok((why, _)) => x.wrong.push(`${c.name}, ${p.0}, ${m.0}: ${why}, in ${c.body}`),
+					Err(why) => {
+						x.left[why.cutLast(": ").unwrap(("", why)).1 + p.0]++;
+					}
+				}
+			}
+			return Ok<RuleschTally, string>(x);
+		})?;
+		return Ok<List<RuleschTally>, string>(parts);
+	})?;
+	for l in done {
+		for x in l {
+			t.wrong.push(...x.wrong);
+			t.compared += x.compared;
+			for k, n in x.left {
+				t.left[k] += n;
+			}
+			for k, n in x.used {
+				t.used[k] += n;
+			}
+		}
+	}
+	t.noticed = seen.read(m => m);
+	return Ok(t);
+}
+
+// The ways to be wrong that the comparison has to notice, by the words that
+// RuleschrunEngine.broken knows.
+const ruleschMistakes = ["one order", "last rule", "one round", "two of one text", "dead ones stay", "copies stay"];
+
+fn ruleschEngine(s: *Site) Result<List<string>, string> {
+	val t = ruleschAll(s)?;
+	var wrong = t.wrong[:min(10, len(t.wrong))];
+	val left = t.left.values().collect().reduce((a, b) => a + b, 0);
+	if t.compared < 3000 || len(t.used) < 800 || left * 20 > t.compared {
+		wrong.push(`${t.compared} functions were compared, ${left} left out (${t.left}), and ${len(t.used)} rules applied: that is too little`);
+	}
+	for m in ruleschMistakes {
+		if !t.noticed.contains(m) {
+			wrong.push(`the comparison does not notice an engine with the mistake "${m}"`);
+		}
+	}
+	// The pages say that this fails, and why.
+	if s.lab.compilePackage("gloss/std/text", "linux/arm64", ["-d=ssa/opt/debug=2"], []).isOk() {
+		wrong.push("pages/rulesch/driver.md says that the compiler finds a circle in gloss/std/text with debug=2, and it does not");
+	}
+	s.notes.push(`the pages' rule engine made what the compiler makes in ${t.compared} cases, with ${len(t.used)} rules; ${left} were left out`);
+	return Ok(wrong);
+}
+
+// The packages whose functions are counted.
+const ruleschPackages = ["gloss/std/internal/strconv", "gloss/std/regex", "gloss/std/json", "gloss/std/time", "gloss/std/fs", "gloss/std/compress", "gloss/std/http"];
+
+// ruleschMeasure counts the rounds that the compiler makes, by what it
+// prints of itself.
+fn ruleschMeasure(root: string) Result<List<(string, string)>, string> {
+	val lab = newLab(root)?;
+	var out: List<(string, string)> = [];
+	for pass in ["opt", "lower"] {
+		var rounds: List<int> = [];
+		for p in ruleschPackages {
+			for l in (output(&lab, Asked(stage: "ssa", words: [], machine: "linux/arm64", program: "", of: p, plain: false), [`-d=ssa/${pass}/debug=2`])?).lines() {
+				if l.startsWith(pass + ": rewriting for ") {
+					rounds.push(0);
+				} else if l.startsWith(pass + ": iter ") {
+					rounds[len(rounds) - 1]++;
+				}
+			}
+		}
+		rounds = rounds.sortedBy((a, b) => a - b);
+		out.push((`rulesch.${pass}.functions`, grouped(len(rounds))), (`rulesch.${pass}.middle`, fmt.sprint(rounds[len(rounds) / 2])), (`rulesch.${pass}.most`, fmt.sprint(rounds[len(rounds) - 1])));
+	}
+	_ = fs.remove(path: lab.dir, recursive: true);
+	return Ok(out);
+}

@@ -142,13 +142,20 @@ A term is explained in full where it first appears. This page has a short defini
 | dominator tree | | 4.4 | The blocks, each below the nearest one that dominates it. |
 | postorder | | 4.4 | An order of the blocks in which each comes after those it leads to, loops apart. |
 | lowest common ancestor | | 4.4 | The deepest node of a tree that two others both stand below. |
+| reverse postorder | | 4.4 | The postorder read from its end, in which a block comes before those it leads to, loops apart. |
+| immediate dominator | parent of a block | 4.4 | The nearest other block that dominates a block: its parent in the dominator tree. |
 | loop nest | | 4.4 | The loops of a function and which stand inside which. |
 | loop header | | 4.4 | The block through which a loop is entered. |
 | sparse set | | 4.4 | A set of small numbers in two arrays that is emptied in one step. |
+| innermost loop | | 4.4 | Of the loops that a block is in, the one with no other of them inside it. |
+| sparse map | | 4.4 | A sparse set with a value beside each member. |
 | rewrite rule | rule | 4.6 | A pattern of values and what replaces it, with a condition: `(Add64 x (Const64 [0])) => x`. |
 | root operation | | 4.6 | The outermost operation of a rule's left side: the rule is tried only for values with it. |
 | rename | | 4.6 | A rewrite rule that changes the operation of a value and nothing else: `(AddPtr ...) => (ADDQ ...)`. |
 | fixed point | | 4.6 | The state in which another round changes nothing. |
+| magic number | | 4.7 | The factor with which a product and a shift give the quotient of a division by a constant. |
+| modular inverse | | 4.7 | For an odd number the one whose product with it is 1, in arithmetic of a fixed number of bits. |
+| recipe | | 4.7 | One or two instructions that make a product by a constant from sums and shifts. |
 | intrinsic | | 4.11 | A function whose call the compiler replaces by an operation. |
 | copy | | 4.12 | A value that is another value. Passes leave copies behind, and a later one removes them. |
 | dead code | | 4.12 | Values that nothing uses, and blocks that nothing reaches. |

@@ -1,0 +1,455 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Reading what the second rule engine needs: the tables of operations, the
+// rules, and functions as the compiler writes them down after a pass. A
+// dump has a type only as its name, so what is known of a type is worked
+// out from that, and a function whose rules ask for more is left out.
+
+import std.fs;
+import std.math;
+import std.text;
+
+const ruleschreadKeptOps = keep<Result<Map<string, *RuleschssaOp>, string>>();
+
+// ruleschreadOps are the operations of every machine and of one.
+fn ruleschreadOps(root: string, machine: string) Result<Map<string, *RuleschssaOp>, string> {
+	return ruleschreadKeptOps.get(root + machine, () => {
+		var ops: Map<string, *RuleschssaOp> = {"Invalid": &RuleschssaOp(name: "Invalid", args: -1)};
+		for e in opsEntries(root)? {
+			if e.machine != "" && e.machine != machine {
+				continue;
+			}
+			val has = (f: string) => e.flags.contains(f);
+			ops[e.name] = &RuleschssaOp(name: e.name, machine: e.machine, number: e.number, args: e.args, typ: e.typ, aux: e.aux, commutative: has("commutative"), faults: has("faultOnNilArg0") || has("faultOnNilArg1"), call: has("call"), nilCheck: has("nilCheck"), sideEffects: has("hasSideEffects"), takesAddress: has("symEffect=addr"), again: has("rematerializeable"), fixed: has("fixedReg"));
+		}
+		return Ok(ops);
+	});
+}
+
+const ruleschreadKeptRules = keep<Result<*RuleschrunRules, string>>();
+
+// ruleschreadRules are the rules that a pass applies.
+fn ruleschreadRules(root: string, pass: string, machine: string) Result<*RuleschrunRules, string> {
+	val files = match pass {
+		"lower" => [machine, "simd" + machine],
+		"late lower" => [machine + "latelower"],
+		"divisible" | "divmod" => [pass],
+		_ => ["generic"],
+	};
+	return ruleschreadKeptRules.get(root + machine + files[0], () => {
+		val ops = ruleschreadOps(root, machine)?;
+		val r = &RuleschrunRules(values: {}, blocks: {}, kinds: ruleschreadKinds(root, machine)?);
+		for f in files {
+			_ = ruleschrunParse(f + ".rules", sourceOf(root, `docs/internals/rules/text/${f}.rules`)?, machine, ops, r)?;
+		}
+		return Ok(r);
+	});
+}
+
+// ruleschreadKinds are the kinds of blocks, with the number of their
+// controls and the kind of their number and reference.
+fn ruleschreadKinds(root: string, machine: string) Result<Map<string, (int, string)>, string> {
+	var out: Map<string, (int, string)> = {};
+	for name in ["generic", machine] {
+		for l in (sourceOf(root, `docs/internals/rules/ops/${name}.ops`)?).lines() {
+			val w = l.words().collect();
+			if len(w) > 2 && w[0] == "block" {
+				out[w[1]] = (int.parse(w[2]).mapErr(_ => l)?, w.get(3).unwrap(""));
+			}
+		}
+	}
+	return Ok(out);
+}
+
+// The structs of the running programs that rules ask about: the types and
+// the offsets of their fields. A wrong one gives another result than the
+// compiler's, which is an error.
+const ruleschreadStructs = Map<string, (i64, List<(string, i64)>)>({
+	"Shape": (24, [("[0]struct {}", 0), ("float64", 0), ("float64", 8), ("uint8", 16)]),
+	"Point": (16, [("int", 0), ("int", 8)]),
+});
+
+// ruleschreadType is a type by its name in a dump. Of a named type that is
+// no basic one only the name is known: its kind is "?".
+fn ruleschreadType(f: *RuleschssaFunc, name: string) *RuleschssaType {
+	if val Some(t) = f.types.find(t => t.name == name) {
+		return t;
+	}
+	val t = &RuleschssaType(id: len(f.types), name: name, kind: "?", same: len(f.types));
+	f.types.push(t);
+	val set = (kind: string, size: i64, align: i64, pointers: bool) => {
+		t.kind = kind;
+		t.size = size;
+		t.align = align;
+		t.pointers = pointers;
+		t.ssa = true;
+	};
+	val parts = regallocTypes(name);
+	if len(parts) > 1 {
+		t.kind = if len(parts) == 2 && (parts[1] == "flags" || parts[1] == "mem") { "tuple" } else { "results" };
+		t.fields = parts.map(p => (ruleschreadType(f, p), i64(0))).collect();
+		return t;
+	}
+	val size: i64 = match name.trimStartChars("uinfloat") {
+		"8" => 1,
+		"16" => 2,
+		"32" => 4,
+		_ => 8,
+	};
+	match name {
+		"mem" | "flags" | "void" | "int128" => set(name, if name == "int128" { 16 } else { 0 }, 1, false),
+		"int8" | "uint8" | "int16" | "uint16" | "int32" | "uint32" | "int64" | "uint64" | "int" | "uint" | "uintptr" | "float32" | "float64" => set(name, size, size, false),
+		"bool" => set(name, 1, 1, false),
+		"string" => set(name, 16, 8, true),
+		"unsafe.Pointer" => set(name, 8, 8, true),
+		"error" | "any" => set("interface", 16, 8, true),
+		_ => {
+			if val Some((size, fields)) = ruleschreadStructs.get(name) {
+				set("struct", size, 8, false);
+				t.fields = fields.map(p => (ruleschreadType(f, p.0), p.1)).collect();
+			} else if val Some(e) = name.cutPrefix("*") {
+				set("ptr", 8, 8, true);
+				val elem = ruleschreadType(f, e);
+				t.elem = Some(elem);
+				elem.pointer = Some(t);
+			} else if val Some(e) = name.cutPrefix("[]") {
+				set("slice", 24, 8, true);
+				t.elem = Some(ruleschreadType(f, e));
+			} else if name.startsWith("interface {") {
+				set("interface", 16, 8, true);
+			} else if name.startsWith("func(") {
+				set("func", 8, 8, true);
+			} else if name.startsWith("map[") || name.startsWith("chan ") {
+				set(name[:3], 8, 8, true);
+			} else if val Some((n, e)) = name.trimPrefix("[").cut("]") {
+				if name[0] == '[' {
+					val elem = ruleschreadType(f, e);
+					val count = i64(int.parse(n).unwrap(0));
+					set("array", if elem.size < 0 { -1 } else { count * elem.size }, elem.align, elem.pointers);
+					t.elem = Some(elem);
+					t.count = count;
+					t.ssa = count == 0 || count == 1 && elem.ssa;
+				}
+			}
+		}
+	}
+	return t;
+}
+
+// ruleschreadSym is a symbol by its name in a dump. Constant texts have
+// theirs in it.
+fn ruleschreadSym(f: *RuleschssaFunc, name: string) *RuleschssaSym {
+	if val Some(quoted) = name.cutPrefix("go:string.\"") {
+		return f.stringSym(ruleschreadPlain(quoted.trimSuffix("\"")));
+	}
+	if val Some(s) = f.syms.find(s => s.name == name) {
+		return s;
+	}
+	val s = &RuleschssaSym(id: len(f.syms), name: name, local: name.startsWith(".") || !name.contains(".") && !name.contains(":"));
+	f.syms.push(s);
+	return s;
+}
+
+// ruleschreadPlain reads what stands between quotes.
+fn ruleschreadPlain(s: string) string {
+	var out: List<u8> = [];
+	var i = 0;
+	for i < len(s) {
+		if s[i] != '\\' || i + 1 == len(s) {
+			out.push(s[i]);
+			i++;
+			continue;
+		}
+		val c = s[i + 1];
+		i += 2;
+		match c {
+			'n' => out.push(10),
+			't' => out.push(9),
+			'r' => out.push(13),
+			'a' => out.push(7),
+			'b' => out.push(8),
+			'f' => out.push(12),
+			'v' => out.push(11),
+			'x' => {
+				out.push(u8(u64.parse(s[i:i + 2], 16).unwrap(0)));
+				i += 2;
+			}
+			'u' => {
+				out.push(...List<u8>(string(rune(u64.parse(s[i:i + 4], 16).unwrap(0)))));
+				i += 4;
+			}
+			_ => out.push(c),
+		}
+	}
+	return string(out);
+}
+
+// ruleschreadParts splits what a dump has of auxInt and aux: {aux} [n].
+fn ruleschreadParts(s: string) (string, string) {
+	var aux, number = "", "";
+	var i = 0;
+	for i < len(s) {
+		if s[i] != '{' && s[i] != '[' {
+			i++;
+			continue;
+		}
+		val open, close = s[i], if s[i] == '{' { '}' } else { ']' };
+		var deep, quoted = 0, false;
+		val from = i;
+		for i < len(s) {
+			val c = s[i];
+			if quoted && c == '\\' {
+				i++;
+			} else if c == '"' {
+				quoted = !quoted;
+			} else if !quoted && c == open {
+				deep++;
+			} else if !quoted && rune(c) == close {
+				deep--;
+				if deep == 0 {
+					break;
+				}
+			}
+			i++;
+		}
+		val inside = s[from + 1:min(i, len(s))];
+		if open == '{' { aux = inside; } else { number = inside; }
+		i++;
+	}
+	return aux, number;
+}
+
+// ruleschreadAux reads auxInt and aux as a dump writes them.
+fn ruleschreadAux(f: *RuleschssaFunc, o: *RuleschssaOp, s: string) Result<(i64, RuleschssaAux), string> {
+	val aux, number = ruleschreadParts(s);
+	val field = (k: string) => i64.parse(number.cut(k + "=").unwrap(("", "0")).1.cut(",").unwrap((number.cut(k + "=").unwrap(("", "0")).1, "")).0).unwrap(0);
+	val n: i64 = match o.aux {
+		_ if number == "" => 0,
+		"Bool" => if number == "true" { 1 } else { 0 },
+		"Float32" | "Float64" => i64(math.f64Bits(f64.parse(match number {
+			"+Inf" => "Inf",
+			_ => number,
+		}).mapErr(_ => `${s}: not a number`)?)),
+		"UInt8" => i64(i8(i64.parse(number).mapErr(_ => s)?)),
+		"SymValAndOff" => field("val") << 32 | i64(u32(field("off"))),
+		"ARM64BitField" => field("lsb") << 8 | field("width"),
+		"CCop" => i64((f.ops.get(number).okOr(s)?).number),
+		"FlagConstant" => i64(["N=true", "Z=true", "C=true", "V=true"].map(w => if number.contains(w) { 1 } else { 0 }).reduce((a, b) => a, 0)) | (if number.contains("N=true") { 1 } else { 0 }) | (if number.contains("Z=true") { 2 } else { 0 }) | (if number.contains("C=true") { 4 } else { 0 }) | (if number.contains("V=true") { 8 } else { 0 }),
+		_ => i64.parse(number).mapErr(_ => `${o.name}: ${s}: not a number`)?,
+	};
+	val a: RuleschssaAux = match o.aux {
+		_ if aux == "" => Nothing,
+		"String" => RuleschssaAux.Text(ruleschreadPlain(aux.trimPrefix("\"").trimSuffix("\""))),
+		"Typ" | "TypSize" => OfType(ruleschreadType(f, aux)),
+		"Call" | "CallOff" => {
+			val name = aux.trimPrefix("AuxCall{").trimSuffix("}");
+			if name == "nil" { Call(None) } else { Call(Some(ruleschreadSym(f, name))) }
+		},
+		"PanicBoundsC" | "PanicBoundsCC" => Bounds(aux.words().map(w => i64.parse(w).unwrap(0)).collect()),
+		_ => Sym(ruleschreadSym(f, aux)),
+	};
+	return Ok((n, a));
+}
+
+// ruleschreadFunc makes a function of a dump. order has the place of each
+// value in its block, where it is known: a dump has the values in an
+// order of its own.
+fn ruleschreadFunc(root: string, dump: string, name: string, pass: string, machine: string, order: Map<int, int>) Result<*RuleschssaFunc, string> {
+	val ops = ruleschreadOps(root, machine)?;
+	val f = &RuleschssaFunc(name: name, pass: pass, machine: machine, ops: ops);
+	for k in ["bool", "int8", "int16", "int32", "int64", "uInt8", "uInt16", "uInt32", "uInt64", "int", "float32", "float64", "uInt", "uintptr", "string", "mem", "flags", "void", "int128"] {
+		f.typ[k] = ruleschreadType(f, k.replace("uInt", "uint"));
+	}
+	for k in ["byte", "int32", "uInt32", "int", "uintptr", "float32", "float64"] {
+		f.typ[k + "Ptr"] = ruleschreadType(f, "*" + (if k == "byte" { "uint8" } else { k.replace("uInt", "uint") }));
+	}
+	f.zerobase = Some(ruleschreadSym(f, "runtime.zerobase"));
+	var at: Map<int, *RuleschssaBlock> = {};
+	var values: Map<int, *RuleschssaValue> = {};
+	var lines: List<RegallocLine> = [];
+	var ways: List<(int, List<int>, List<int>)> = []; // of each block: its controls, and where it goes
+	var from: Map<int, List<int>> = {};
+	val number = (w: string) => int.parse(w.trimStartChars("bv")).mapErr(_ => `${name}: ${w}: not a number`);
+	var b = &RuleschssaBlock(id: -1, kind: "");
+	for l in dump.lines().skip(1) {
+		if l.startsWith("name ") {
+			break;
+		}
+		if val Some(rest) = l.cutPrefix("  b") {
+			val head, list = rest.cut(":").okOr(l)?;
+			b = &RuleschssaBlock(id: number(head)?, kind: "");
+			f.blocks.push(b);
+			at[b.id] = b;
+			from[b.id] = list.words().filter(w => w != "<-" && w != "DEAD").map(w => number(w).unwrap(-1)).collect();
+		} else if l.trimStart().startsWith("(") {
+			val x = regallocLine(l).okOr(`${name}: ${l}: not a value`)?;
+			val o = ops.get(if x.op == "OpInvalid" { "Invalid" } else { x.op }).okOr(`${name}: no operation ${x.op}`)?;
+			val n, aux = ruleschreadAux(f, o, x.aux)?;
+			val line = int.parse(l.trim().cut(")").unwrap(("", "")).0.trimStartChars("(+-")).unwrap(0);
+			val v = &RuleschssaValue(id: x.id, op: o, typ: ruleschreadType(f, x.typ), auxInt: n, aux: aux, block: b, pos: RuleschssaPos(line: line));
+			b.values.push(v);
+			values[v.id] = v;
+			lines.push(x);
+			f.next = max(f.next, v.id + 1);
+		} else if l.trim() != "" {
+			val left, right = l.trim().cut(" ->").unwrap((l.trim(), ""));
+			b.kind = left.words().first().unwrap("");
+			val aux, n = ruleschreadParts(left);
+			b.auxInt = i64.parse(n).unwrap(0);
+			b.aux = if aux == "" { Nothing } else { Sym(ruleschreadSym(f, aux)) };
+			b.likely = if right.endsWith("(likely)") { 1 } else if right.endsWith("(unlikely)") { -1 } else { 0 };
+			ways.push((b.id, left.words().filter(w => len(w) > 1 && w[0] == 'v' && int.parse(w[1:]).isOk()).map(w => int.parse(w[1:]).unwrap(0)).collect(), right.words().filter(w => w.startsWith("b")).map(w => number(w).unwrap(-1)).collect()));
+		}
+	}
+	for x in lines {
+		for a in x.args {
+			(values.get(x.id).okOr("")?).addArg(values.get(a).okOr(`${name}: there is no v${a}`)?);
+		}
+	}
+	var taken: Map<int, int> = {};
+	for w in ways {
+		val home = at.get(w.0).okOr("")?;
+		home.setControls(w.1.map(c => values.get(c).expect(`v${c}`)).collect());
+		// (Two ways into one block from the same one are told apart by their
+		// order.)
+		for i, t in w.2 {
+			// (A block that nothing reaches may be gone, though one that is
+			// left still names it.)
+			if at.get(t).isNone() {
+				at[t] = &RuleschssaBlock(id: t, kind: "Exit");
+				from[t] = [home.id];
+			}
+			val to = at.get(t).okOr("")?;
+			val before = w.2[:i].filter(x => x == t).collect();
+			var skip = len(before);
+			var place = -1;
+			for j, p in from[t] {
+				if p == home.id {
+					if skip == 0 {
+						place = j;
+						break;
+					}
+					skip--;
+				}
+			}
+			home.to.push((to, place));
+			taken[t]++;
+		}
+	}
+	for x in f.blocks {
+		for j, p in from[x.id] {
+			val out = at.get(p).okOr(`${name}: there is no b${p}`)?;
+			x.from.push((out, out.to.findIndex(e => e.0 == x && e.1 == j).unwrap(-1)));
+		}
+		if len(order) > 0 {
+			x.values = x.values.sortedBy((a, b) => order.get(a.id).unwrap(1 << 30) - order.get(b.id).unwrap(1 << 30));
+		}
+	}
+	return Ok(f);
+}
+
+// ruleschreadSameAux compares by the names. The symbol of a jump table and
+// that of a text of more than 100 bytes have names that are made up later.
+fn ruleschreadSameAux(ours: RuleschssaAux, theirs: RuleschssaAux) bool {
+	val a, b = ours.show(), theirs.show();
+	return a == b || a.contains(".jump") && b.contains(".jump") || len(a) > 100 && a.startsWith(" {go:string.") && b.startsWith(" {go:string.");
+}
+
+// ruleschreadLive are the blocks and the values that a dump shows: those
+// that are reached, and those that something needs.
+fn ruleschreadLive(f: *RuleschssaFunc) (Map<int, bool>, Map<int, bool>) {
+	var blocks: Map<int, bool> = {f.blocks[0].id: true};
+	var stack = [f.blocks[0]];
+	for len(stack) > 0 {
+		val b = stack[len(stack) - 1];
+		stack = stack[:len(stack) - 1];
+		for e in if b.kind == "First" { b.to[:1] } else { b.to } {
+			if blocks.get(e.0.id).isNone() {
+				blocks[e.0.id] = true;
+				stack.push(e.0);
+			}
+		}
+	}
+	var values: Map<int, bool> = {};
+	var work: List<*RuleschssaValue> = [];
+	for b in f.blocks.filter(b => blocks.get(b.id).isSome()) {
+		work.push(...b.controls);
+		work.push(...b.values.filter(v => v.op.call || v.op.sideEffects || v.op.nilCheck || v.op.name == "InlMark").collect());
+	}
+	for len(work) > 0 {
+		val v = work[len(work) - 1];
+		work = work[:len(work) - 1];
+		if values.get(v.id).isSome() {
+			continue;
+		}
+		values[v.id] = true;
+		for i, a in v.args {
+			if v.op.name != "Phi" || blocks.get(v.block.from[i].0.id).isSome() {
+				work.push(a);
+			}
+		}
+	}
+	return blocks, values;
+}
+
+// ruleschreadDiffer compares a function that the engine changed with what
+// the compiler made of it: the same blocks, with the same values but for
+// the numbers of new ones. It returns the first difference, or "".
+fn ruleschreadDiffer(ours: *RuleschssaFunc, theirs: *RuleschssaFunc) string {
+	var pairs: Map<int, int> = {}; // our new values, by number, and theirs
+	var old: Map<int, *RuleschssaValue> = {};
+	for b in theirs.blocks {
+		for v in b.values {
+			old[v.id] = v;
+		}
+	}
+	var work: List<(*RuleschssaValue, *RuleschssaValue)> = [];
+	val reached, live = ruleschreadLive(ours);
+	val blocks = ours.blocks.filter(b => reached.get(b.id).isSome()).collect();
+	val reachedToo, liveToo = ruleschreadLive(theirs);
+	val others = theirs.blocks.filter(b => reachedToo.get(b.id).isSome()).collect();
+	if len(blocks) != len(others) {
+		return `${len(blocks)} blocks, not ${len(others)}`;
+	}
+	for i, b in blocks {
+		val c = others[i];
+		if b.id != c.id || b.kind != c.kind || b.likely != c.likely || b.auxInt != c.auxInt || len(b.controls) != len(c.controls) || text.join(b.to.map(e => `${e.0.id}`), " ") != text.join(c.to.map(e => `${e.0.id}`), " ") {
+			return `b${b.id}: ${b.show()}, not ${c.show()}`;
+		}
+		val values = b.values.filter(v => live.get(v.id).isSome() && v.op.name != "InlMark").collect();
+		val there = len(c.values.filter(v => liveToo.get(v.id).isSome() && v.op.name != "InlMark").collect());
+		if len(values) != there {
+			return `b${b.id}: ${len(values)} values, not ${there}`;
+		}
+		for j, x in b.controls {
+			work.push((x, c.controls[j]));
+		}
+		for v in values {
+			if val Some(w) = old.get(v.id) {
+				work.push((v, w));
+			}
+		}
+	}
+	for len(work) > 0 {
+		val v, w = work[len(work) - 1];
+		work = work[:len(work) - 1];
+		if val Some(n) = pairs.get(v.id) {
+			if n != w.id {
+				return `v${v.id} is v${n} and v${w.id}`;
+			}
+			continue;
+		}
+		pairs[v.id] = w.id;
+		if v.op != w.op || v.typ.name != w.typ.name || v.auxInt != w.auxInt || !ruleschreadSameAux(v.aux, w.aux) || len(v.args) != len(w.args) || v.block.id != w.block.id {
+			return `b${v.block.id}: ${v.show()}, not b${w.block.id}: ${w.show()}`;
+		}
+		for i, a in v.args {
+			work.push((a, w.args[i]));
+		}
+	}
+	return "";
+}

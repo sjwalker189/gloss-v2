@@ -84,3 +84,15 @@ is held to is in the last column.
 | `regalloc-uses` | directive | the distances to the next use | the same |
 | `pkgbits` | stage | `pkgbits marked SECTION N`: an element of a file with markers | the export data |
 | `pkgbitsmove` | stage | the steps that make export data from the unit | export data, equal to the compiler's |
+| `rulesch-combos` | check | the instructions of which products by a constant are made, with their costs | the source, in its order |
+| `rulesch-conditions` | check | each condition of arm64, when it holds, its opposite, and what it is for exchanged operands | the source, and all 16 flags |
+| `rulesch-counts` | check | what is counted of operations, registers and recipes, and how many there are | the tables of operations, and the second engine |
+| `rulesch-expands` | check | a rule with alternatives, and the rules it stands for | the second engine's reader |
+| `rulesch-gives` | check | code as it stands in rules, and its value; the machine follows, amd64 if none does | the second engine, which is held to the compiler |
+| `rulesch-kinds` | check | what an operation keeps beside its arguments, and the types a rule sees | the rule compiler's list |
+| `rulesch-names` | check | what the code of a rule reads by a dot | the rules: each is there, and no other |
+| `rulesch-fit` | directive | `{{rulesch-fit FUNC PASS vN RULE \| CAPTION}}`: the search for a match, step by step | the second engine |
+| `rulesch-tour` | directive | `{{rulesch-tour FUNC PASS \| CAPTION}}`: the walk round the tree of dominators, and the table over it | `gen/ruleschgraph.gl`, on the compiler's blocks |
+| `rulesch-trace` | directive | `{{rulesch-trace FUNC PASS :: FIRST :: LAST \| CAPTION}}`: the rules that a pass applies, in their order | the second engine, whose result must be the compiler's |
+| `rulesch-tree` | directive | `{{rulesch-tree FUNC PASS \| CAPTION}}`: postorder, dominators and loops of each block | `gen/ruleschgraph.gl`, on the compiler's blocks |
+| `rulesch-set` | fence | a sparse set, changed line by line | the steps of the page |

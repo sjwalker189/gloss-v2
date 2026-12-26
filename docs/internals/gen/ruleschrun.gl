@@ -1,0 +1,782 @@
+// Copyright 2015 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Applying the rewrite rules, chapter 4.6: a second engine, which reads
+// rules/text and applies the rules to a function without making code of
+// them. Its steps are those of the pages' pseudocode.
+
+import std.math;
+import std.text;
+
+// A RuleschrunTerm is one side of a rule, or a part of it.
+struct RuleschrunTerm {
+	text: string, // as written, without its name
+	name: string, // "x" of x:(Op ...), or a name or code that stands alone
+	op: ?*RuleschssaOp = None,
+	kind: string = "", // of a block
+	typ: ?RuleschcodeExpr = None,
+	auxInt: ?RuleschcodeExpr = None,
+	aux: ?RuleschcodeExpr = None,
+	args: List<RuleschrunTerm> = [],
+	more: bool = false, // ends with ___
+	code: ?RuleschcodeExpr = None, // of a term that is no operation
+}
+
+struct RuleschrunRule {
+	at: string, // where it stands
+	written: string, // with its alternatives written out
+	left: RuleschrunTerm,
+	cond: ?RuleschcodeExpr,
+	block: ?RuleschcodeExpr,
+	right: RuleschrunTerm,
+	rename: bool,
+}
+
+struct RuleschrunRules {
+	values: Map<string, List<RuleschrunRule>>, // by the operation on the left
+	blocks: Map<string, List<RuleschrunRule>>, // by the kind of block
+	kinds: Map<string, (int, string)>, // of blocks: how many controls, and the kind of auxInt and aux
+}
+
+// What the number and the reference beside the arguments are, for each
+// kind of the tables: the types of the names that a rule gives them.
+const ruleschrunAuxKinds = Map<string, (string, bool)>({
+	"Bool": ("bool", false),
+	"Int8": ("i8", false),
+	"Int16": ("i16", false),
+	"Int32": ("i32", false),
+	"Int64": ("i64", false),
+	"Int128": ("i64", false),
+	"UInt8": ("u8", false),
+	"Float32": ("f32", false),
+	"Float64": ("f64", false),
+	"CCop": ("op", false),
+	"FlagConstant": ("flags", false),
+	"ARM64BitField": ("bitField", false),
+	"ARM64ConditionalParams": ("params", false),
+	"String": ("", true),
+	"Sym": ("", true),
+	"Call": ("", true),
+	"Typ": ("", true),
+	"SymOff": ("i32", true),
+	"CallOff": ("i32", true),
+	"SymValAndOff": ("valAndOff", true),
+	"TypSize": ("i64", true),
+	"PanicBoundsC": ("i64", true),
+	"PanicBoundsCC": ("i64", true),
+});
+
+// ruleschrunParse reads the rules of a text: its lines, put together until
+// the parentheses are closed, and the alternatives of each written out.
+fn ruleschrunParse(file: string, src: string, machine: string, ops: Map<string, *RuleschssaOp>, into: *RuleschrunRules) Result<int, string> {
+	var rule = "";
+	var at = 0;
+	var count = 0;
+	for i, line in src.lines().collect() {
+		if line.startsWith("import ") {
+			continue;
+		}
+		val code = line.cut("//").map(p => p.0).unwrap(line);
+		if rule == "" {
+			at = i + 1;
+		}
+		rule = rulesreadSpaces(rule + " " + code);
+		if text.count(rule, "(") != text.count(rule, ")") || !rule.contains("=>") || rule.endsWith("=>") {
+			continue;
+		}
+		val left, right = rule.cut("=>").unwrap((rule, ""));
+		val pattern, cond = left.cut("&&").unwrap((left, ""));
+		val here, there = rulesreadChoices(pattern), rulesreadChoices(right);
+		val n = here.concat(there).first().map(l => len(l.2)).unwrap(1);
+		for k in n {
+			val l = (ruleschrunChoose(pattern, here, k)?).trim();
+			var r = (ruleschrunChoose(right, there, k)?).trim();
+			val whole = l + (if cond.trim() == "" { "" } else { " && " + cond.trim() }) + " => " + r;
+			val wrap = (e: string) => `${file}:${at}: ${e}`;
+			var block: ?RuleschcodeExpr = None;
+			if val Some(rest) = r.cutPrefix("@") {
+				val b, more = rest.cut(" ").unwrap((rest, ""));
+				block = Some(ruleschcodeCode(b).mapErr(wrap)?);
+				r = more;
+			}
+			val a = ruleschrunTerm(l, machine, ops).mapErr(wrap)?;
+			val b = ruleschrunTerm(r, machine, ops).mapErr(wrap)?;
+			val x = RuleschrunRule(at: `${file}:${at}`, written: whole, left: a, cond: if cond.trim() == "" { None } else { Some(ruleschcodeCode(cond.trim()).mapErr(wrap)?) }, block: block, right: b, rename: l.endsWith(" ...)"));
+			match a.op {
+				Some(o) => into.values[o.name] = into.values.get(o.name).unwrap([]).concat([x]),
+				None => into.blocks[a.kind] = into.blocks.get(a.kind).unwrap([]).concat([x]),
+			}
+			count++;
+		}
+		rule = "";
+	}
+	return Ok(count);
+}
+
+// ruleschrunChoose is a side of a rule with the k-th choice of each list.
+fn ruleschrunChoose(side: string, lists: List<(int, int, List<string>)>, k: int) Result<string, string> {
+	var out = "";
+	var done = 0;
+	for l in lists {
+		out += side[done:l.0] + l.2.get(k).okOr(`${side}: lists of different lengths`)?;
+		done = l.1;
+	}
+	return Ok(out + side[done:]);
+}
+
+// ruleschrunTerm reads a side of a rule, or an argument.
+fn ruleschrunTerm(s: string, machine: string, ops: Map<string, *RuleschssaOp>) Result<RuleschrunTerm, string> {
+	val before, _ = s.cut("(").unwrap((s, ""));
+	val name, _ = before.cut(":").unwrap(("", ""));
+	val body = if name == "" { s } else { s[len(name) + 1:].trim() };
+	if !body.startsWith("(") {
+		val inner = s.trimPrefix("{").trimSuffix("}");
+		return Ok(RuleschrunTerm(text: s, name: s, code: if s == "_" || s == "___" || s == "..." { None } else { Some(ruleschcodeCode(inner)?) }));
+	}
+	var t = RuleschrunTerm(text: body, name: name);
+	for i, p in rulesreadPieces(body[1:len(body) - 1])? {
+		val inside = p[1:max(1, len(p) - 1)].trim();
+		match p[0] {
+			_ if i == 0 => {
+				t.op = ops.get(p);
+				t.kind = p;
+			}
+			'<' => t.typ = Some(ruleschcodeCode(inside)?),
+			'[' => t.auxInt = Some(ruleschcodeCode(inside)?),
+			'{' => t.aux = Some(ruleschcodeCode(inside)?),
+			_ => {
+				val a = ruleschrunTerm(p, machine, ops)?;
+				if a.text == "___" {
+					t.more = true;
+				} else if a.text != "..." {
+					t.args.push(a);
+				}
+			}
+		}
+	}
+	return Ok(t);
+}
+
+// ruleschrunNumberOf is auxInt as the type that the kind of the operation
+// gives it.
+fn ruleschrunNumberOf(kind: string, n: i64, ops: Map<string, *RuleschssaOp>, machine: string) Result<RuleschcodeVal, string> {
+	val typ, _ = ruleschrunAuxKinds.get(kind).okOr(`no kind ${kind}`)?;
+	return Ok(match typ {
+		"bool" => Truth(n != 0),
+		"f32" => Float(f64(f32(ruleschrunBits(n))), "f32"),
+		"f64" => Float(ruleschrunBits(n), "f64"),
+		"op" => Op(ruleschrunOpNumber(ops, int(n)).okOr(`no operation ${n}`)?),
+		"params" => Params(ruleschrunOpNumber(ops, int(n & 0xffff)).okOr("no condition")?, n >> 16 & 0xf, n >> 20 & 0x1f, n >> 25 & 1 == 1),
+		"" => return Err(`${kind} has no number`),
+		_ => Num(ruleschcodeFit(n, typ), typ),
+	});
+}
+
+fn ruleschrunOpNumber(ops: Map<string, *RuleschssaOp>, n: int) Option<*RuleschssaOp> {
+	return ops.values().find(o => o.number == n);
+}
+
+// ruleschrunStore is the other way: what auxInt is for a value.
+fn ruleschrunStore(kind: string, v: RuleschcodeVal) Result<i64, string> {
+	val typ, _ = ruleschrunAuxKinds.get(kind).okOr(`no kind ${kind}`)?;
+	return Ok(match (typ, v) {
+		("bool", Truth(b)) => if b { 1 } else { 0 },
+		("f32", Num(n, _)) => ruleschrunOfBits(f64(n)),
+		("f64", Num(n, _)) => ruleschrunOfBits(f64(n)),
+		("f32", Float(x, _)) => ruleschrunOfBits(f64(f32(x))),
+		("f64", Float(x, _)) => ruleschrunOfBits(x),
+		("op", Op(o)) => i64(o.number),
+		("params", Params(o, nzcv, c, ind)) => i64(o.number) | nzcv << 16 | c << 20 | (if ind { 1 << 25 } else { 0 }),
+		// (A u8 is kept with its highest bit as a sign.)
+		("u8", Num(n, _)) => i64(i8(n)),
+		(t, Num(n, _)) if t != "" => ruleschcodeFit(n, t),
+		_ => return Err(`${v.what()} for ${kind}`),
+	});
+}
+
+// A RuleschrunStep is one use of a rule.
+struct RuleschrunStep {
+	round: int,
+	block: int,
+	at: string, // the rule's place
+	rule: string,
+	before: string,
+	after: string = "",
+}
+
+struct RuleschrunEngine {
+	f: *RuleschssaFunc,
+	rules: *RuleschrunRules,
+	log: ?*List<RuleschrunStep> = None, // what was applied
+	steps: ?*List<List<string>> = None, // each turn of fit, for a figure
+	round: int = 0,
+	broken: string = "", // the rule of the page that is left out, for the check of the check
+	lines: Map<(int, int), int> = {}, // a line whose mark lost its value, and the block it was in
+}
+
+impl RuleschrunEngine {
+	fn scope(self, v: ?*RuleschssaValue, b: *RuleschssaBlock, names: RuleschcodeNames) RuleschcodeScope {
+		return RuleschcodeScope(f: self.f, v: v, b: b, names: names);
+	}
+
+	// fit tries to match all pairs of work, and gives the names. It is the
+	// block "fit" of the page.
+	fn fit(&self, work: List<(RuleschrunTerm, *RuleschssaValue)>, names: RuleschcodeNames, rule: *RuleschrunRule, v: ?*RuleschssaValue, b: *RuleschssaBlock) Result<?RuleschcodeNames, string> {
+		if len(work) == 0 {
+			if val Some(c) = rule.cond {
+				if !((&self.scope(v, b, names)).eval(c)?).truth()? {
+					self.tell(work, names, "the condition does not hold: go back");
+					return Ok(None);
+				}
+				self.tell(work, names, "the condition holds: a match");
+			} else {
+				self.tell(work, names, "a match");
+			}
+			return Ok(Some(names));
+		}
+		val p, x = work[0];
+		val rest = work[1:];
+		if p.text == "_" {
+			self.tell(work, names, "anything will do");
+			return self.fit(rest, names, rule, v, b);
+		}
+		val o = match p.op {
+			None => {
+				return match names.get(p.name) {
+					Some(Value(y)) => if x == y {
+						self.tell(work, names, `${p.name} is v${y.id} already`);
+						self.fit(rest, names, rule, v, b)
+					} else {
+						self.tell(work, names, `${p.name} is v${y.id}: go back`);
+						Ok(None)
+					},
+					Some(w) => Err(`${rule.at}: ${p.name} is ${w.what()}`),
+					None => {
+						self.tell(work, names, `${p.name} is v${x.id}`);
+						self.fit(rest, names.with(p.name, Value(x)), rule, v, b)
+					},
+				};
+			}
+			Some(o) => o,
+		};
+		if x.op != o || len(x.args) < len(p.args) || len(x.args) > len(p.args) && !p.more {
+			self.tell(work, names, `v${x.id} is a ${x.op.name}: go back`);
+			return Ok(None);
+		}
+		var known = if p.name == "" { names } else { names.with(p.name, Value(x)) };
+		for part in 3 {
+			val e = [p.typ, p.auxInt, p.aux][part];
+			val code = match e {
+				Some(c) => c,
+				None => continue,
+			};
+			val there: RuleschcodeVal = if part == 0 { Typ(x.typ) } else if part == 1 { ruleschrunNumberOf(o.aux, x.auxInt, self.f.ops, self.f.machine)? } else { ruleschrunReference(x.aux) };
+			match self.field(code, there, known, v, b)? {
+				Some(n) => known = n,
+				None => {
+					self.tell(work, names, `v${x.id} has ${there.what()}: go back`);
+					return Ok(None);
+				}
+			}
+		}
+		val both = o.commutative && self.broken != "one order";
+		self.tell(work, names, `v${x.id} is a ${o.name}`);
+		for exchanged in if both { [false, true] } else { [false] } {
+			if exchanged {
+				self.tell(work, names, `the arguments of v${x.id} exchanged`);
+			}
+			var next: List<(RuleschrunTerm, *RuleschssaValue)> = [];
+			for i, a in p.args {
+				next.push((a, x.args[if exchanged && i < 2 { 1 - i } else { i }]));
+			}
+			next.push(...rest);
+			if val Some(n) = self.fit(next, known, rule, v, b)? {
+				return Ok(Some(n));
+			}
+		}
+		return Ok(None);
+	}
+
+	// tell notes a turn of fit for a figure.
+	fn tell(&self, work: List<(RuleschrunTerm, *RuleschssaValue)>, names: RuleschcodeNames, says: string) {
+		if val Some(l) = self.steps {
+			val left = work.map(w => `${if w.0.text == "" { w.0.name } else { w.0.text }} = v${w.1.id}`);
+			l.push([text.join(left, "; "), names.show(), says]);
+		}
+	}
+
+	// field gives a new name what stands there, or compares.
+	fn field(&self, code: RuleschcodeExpr, there: RuleschcodeVal, names: RuleschcodeNames, v: ?*RuleschssaValue, b: *RuleschssaBlock) Result<?RuleschcodeNames, string> {
+		if val Name(n) = code {
+			if n == "_" {
+				return Ok(Some(names));
+			}
+			if names.get(n).isNone() && !["true", "false", "nil"].contains(n) {
+				return Ok(Some(names.with(n, there)));
+			}
+		}
+		val want = (&self.scope(v, b, names)).eval(code)?;
+		return Ok(if ruleschcodeSame(there, want)? { Some(names) } else { None });
+	}
+
+	// value tries the rules for a value, and says whether one was applied.
+	fn value(&self, v: *RuleschssaValue) Result<bool, string> {
+		val rules = self.rules.values.get(v.op.name).unwrap([]);
+		for r in if self.broken == "last rule" { rules.reverse().collect() } else { rules } {
+			if r.rename {
+				self.note(r, v.block, v.show());
+				v.op = r.right.op.okOr(r.at)?;
+				self.noteAfter(v.show());
+				return Ok(true);
+			}
+			val names = match self.fit([(r.left, v)], End, &r, Some(v), v.block).mapErr(e => `${r.at}: v${v.id}: ${e}`)? {
+				Some(n) => n,
+				None => continue,
+			};
+			self.note(r, v.block, v.show());
+			self.replace(&r, names, v).mapErr(e => `${r.at}: v${v.id}: ${e}`)?;
+			self.noteAfter(v.show());
+			return Ok(true);
+		}
+		return Ok(false);
+	}
+
+	fn note(&self, r: RuleschrunRule, b: *RuleschssaBlock, before: string) {
+		if val Some(l) = self.log {
+			l.push(RuleschrunStep(round: self.round, block: b.id, at: r.at, rule: r.written, before: before));
+		}
+	}
+
+	fn noteAfter(&self, after: string) {
+		if val Some(l) = self.log {
+			(*l)[len(*l) - 1].after = after;
+		}
+	}
+
+	// replace makes v into the result.
+	fn replace(&self, r: *RuleschrunRule, names: RuleschcodeNames, v: *RuleschssaValue) Result<void, string> {
+		val pos = ruleschrunFaults(&r.left, v, names).map(x => x.pos).unwrap(v.pos);
+		var home = v.block;
+		if val Some(e) = r.block {
+			if val Home(b) = (&self.scope(Some(v), v.block, names)).eval(e)? {
+				home = b;
+			}
+		}
+		val m = &RuleschrunMaking(engine: self, v: Some(v), home: home, pos: pos, names: names, made: {});
+		val o = match r.right.op {
+			None => {
+				val x = (m.eval(r.right.code.okOr(r.at)?)?).value()?;
+				self.copy(v, x);
+				return Ok();
+			}
+			Some(o) => o,
+		};
+		if r.block.isSome() {
+			val x = m.declare(&r.right, o)?;
+			self.copy(v, x);
+			return m.fill(x, &r.right);
+		}
+		v.reset(o);
+		if val Some(t) = r.right.typ {
+			v.typ = (m.eval(t)?).typ()?;
+		}
+		return m.fill(v, &r.right);
+	}
+
+	// copy makes v a copy of x, with the type of x.
+	fn copy(&self, v: *RuleschssaValue, x: *RuleschssaValue) {
+		if v == x {
+			return;
+		}
+		v.reset(self.f.op("Copy"));
+		v.addArg(x);
+		v.typ = x.typ;
+	}
+
+	// block tries the rules for a block.
+	fn block(&self, b: *RuleschssaBlock) Result<bool, string> {
+		for r in self.rules.blocks.get(b.kind).unwrap([]) {
+			val n = len(b.controls);
+			var work: List<(RuleschrunTerm, *RuleschssaValue)> = [];
+			for i in n {
+				work.push((r.left.args[i], b.controls[i]));
+			}
+			// (What the block itself holds is looked at before the condition.)
+			val names = match self.blockFields(&r, b)? {
+				None => continue,
+				Some(names) => names,
+			};
+			val all = match self.fit(work, names, &r, None, b).mapErr(e => `${r.at}: b${b.id}: ${e}`)? {
+				None => continue,
+				Some(names) => names,
+			};
+			self.note(r, b, b.show());
+			var controls: List<*RuleschssaValue> = [];
+			val m = &RuleschrunMaking(engine: self, v: None, home: b, pos: b.pos, names: all, made: {});
+			val count = (self.kind(r.right.kind)?).0;
+			for i in count {
+				if i < n {
+					m.pos = ruleschrunFaults(&r.left.args[i], b.controls[i], all).map(x => x.pos).unwrap(b.controls[i].pos);
+				} else {
+					m.pos = b.pos;
+				}
+				controls.push(m.argument(&r.right.args[i]).mapErr(e => `${r.at}: b${b.id}: ${e}`)?);
+			}
+			b.kind = r.right.kind;
+			b.setControls(controls);
+			b.auxInt = 0;
+			b.aux = Nothing;
+			val held = (self.kind(b.kind)?).1;
+			if val Some(e) = r.right.auxInt {
+				b.auxInt = ruleschrunStore(held, m.eval(e)?)?;
+			}
+			if val Some(e) = r.right.aux {
+				b.aux = ruleschrunRefer(m.eval(e)?)?;
+			}
+			if len(r.right.args) == count + 2 && r.right.args[count].name != r.left.args[n].name {
+				b.exchange();
+			}
+			self.noteAfter(b.show());
+			return Ok(true);
+		}
+		return Ok(false);
+	}
+
+	fn kind(self, name: string) Result<(int, string), string> { self.rules.kinds.get(name).okOr(`no kind of block ${name}`) }
+
+	fn blockFields(&self, r: *RuleschrunRule, b: *RuleschssaBlock) Result<?RuleschcodeNames, string> {
+		var names: RuleschcodeNames = End;
+		val held = (self.kind(b.kind)?).1;
+		if val Some(c) = r.left.auxInt {
+			match self.field(c, ruleschrunNumberOf(held, b.auxInt, self.f.ops, self.f.machine)?, names, None, b)? {
+				Some(n) => names = n,
+				None => return Ok(None),
+			}
+		}
+		return Ok(Some(names));
+	}
+
+	// drive goes through the function until nothing changes, and gives the
+	// number of rounds.
+	fn drive(&self, removeDead: bool) Result<int, string> {
+		val f = self.f;
+		val invalid = f.op("Invalid");
+		val most = max(20, ruleschgraphMost(f) + 1);
+		var seen: Map<string, bool> = {};
+		var rounds = 0;
+		for {
+			var changed, died = false, false;
+			for b in f.blocks {
+				for i in len(b.controls) {
+					for b.controls[i].op.name == "Copy" {
+						val c = b.controls[i];
+						c.uses--;
+						b.controls[i] = c.args[0];
+						c.args[0].uses++;
+					}
+				}
+				if self.block(b)? {
+					changed = true;
+				}
+				// (Values that are added while this runs wait for the next round.)
+				for j in len(b.values) {
+					val v = b.values[j];
+					if v.uses == 0 && v.removable() {
+						if removeDead && v.op != invalid && self.broken != "dead ones stay" {
+							v.reset(invalid);
+							died = true;
+						}
+						continue;
+					}
+					var this = self.onlyOne(v);
+					for i in len(v.args) {
+						val a = v.args[i];
+						if a.op.name != "Copy" || self.broken == "copies stay" {
+							continue;
+						}
+						val x = ruleschrunSource(f, a);
+						v.setArg(i, x);
+						self.moveMark(a, x, v);
+						this = true;
+						var c = a;
+						for c.uses == 0 {
+							val under = c.args[0];
+							c.reset(invalid);
+							c = under;
+						}
+					}
+					if self.value(v)? {
+						this = true;
+						if v.pos.mark == ruleschssaMarkIs {
+							val k = ruleschrunNextStop(v, j, b);
+							if k != j {
+								v.pos = RuleschssaPos(...v.pos, mark: ruleschssaMarkNot);
+								b.values[k].pos = RuleschssaPos(...b.values[k].pos, mark: ruleschssaMarkIs);
+							}
+						}
+					}
+					changed = changed || this;
+				}
+			}
+			if !changed && !died || self.broken == "one round" {
+				break;
+			}
+			rounds++;
+			self.round = rounds;
+			if rounds > most && changed {
+				val state = f.show();
+				if seen.get(state).isSome() {
+					return Err("the rules go round in a circle");
+				}
+				seen[state] = true;
+			}
+		}
+		self.sweep(invalid);
+		return Ok(rounds);
+	}
+
+	// onlyOne makes a phi whose arguments are all one value, or the phi
+	// itself, a copy of it.
+	fn onlyOne(&self, v: *RuleschssaValue) bool {
+		if v.op.name != "Phi" {
+			return false;
+		}
+		var w: ?*RuleschssaValue = None;
+		for x in v.args {
+			if x == v || Some(x) == w {
+				continue;
+			}
+			if w.isSome() {
+				return false;
+			}
+			w = Some(x);
+		}
+		if val Some(x) = w {
+			v.op = self.f.op("Copy");
+			for a in v.args {
+				a.uses--;
+			}
+			v.args = [];
+			v.addArg(x);
+			return true;
+		}
+		return false;
+	}
+
+	// moveMark finds another place for the mark of a copy that is passed by.
+	fn moveMark(&self, a: *RuleschssaValue, x: *RuleschssaValue, v: *RuleschssaValue) {
+		if a.pos.mark != ruleschssaMarkIs {
+			return;
+		}
+		val near = (w: *RuleschssaValue) => w.block == a.block && w.pos.line == a.pos.line && w.pos.mark != ruleschssaMarkNot;
+		if near(x) {
+			x.pos = RuleschssaPos(...x.pos, mark: ruleschssaMarkIs);
+		} else if near(v) {
+			v.pos = RuleschssaPos(...v.pos, mark: ruleschssaMarkIs);
+		} else {
+			self.lines[(a.pos.file, a.pos.line)] = a.block.id;
+		}
+		a.pos = RuleschssaPos(...a.pos, mark: ruleschssaMarkNot);
+	}
+
+	// sweep takes the values out that are invalid, and gives the marks that
+	// were lost to what is left of their lines.
+	fn sweep(&self, invalid: *RuleschssaOp) {
+		for b in self.f.blocks {
+			var left: List<*RuleschssaValue> = [];
+			for v in b.values {
+				val line = (v.pos.file, v.pos.line);
+				if v.op == invalid {
+					if v.pos.mark == ruleschssaMarkIs {
+						self.lines[line] = b.id;
+					}
+					continue;
+				}
+				if v.pos.mark != ruleschssaMarkNot && !ruleschssaNoMark.contains(v.op.name) && self.lines.get(line) == Some(b.id) {
+					delete(self.lines, line);
+					v.pos = RuleschssaPos(...v.pos, mark: ruleschssaMarkIs);
+				}
+				left.push(v);
+			}
+			b.values = left;
+			val line = (b.pos.file, b.pos.line);
+			if self.lines.get(line) == Some(b.id) {
+				b.pos = RuleschssaPos(...b.pos, mark: ruleschssaMarkIs);
+				delete(self.lines, line);
+			}
+		}
+	}
+}
+
+// ruleschrunSource is what a copy of copies is a copy of. All of them become
+// copies of it.
+fn ruleschrunSource(f: *RuleschssaFunc, copy: *RuleschssaValue) *RuleschssaValue {
+	var x = copy.args[0];
+	var slow = x;
+	var step = false;
+	for x.op.name == "Copy" {
+		x = x.args[0];
+		if x == slow {
+			// Copies in a circle, in code that is never reached.
+			x.reset(f.op("Unknown"));
+			break;
+		}
+		if step {
+			slow = slow.args[0];
+		}
+		step = !step;
+	}
+	var c = copy;
+	for c != x {
+		val next = c.args[0];
+		c.setArg(0, x);
+		c = next;
+	}
+	return x;
+}
+
+// Operations that are likely to go, or that are no instruction.
+const ruleschrunPoorStops = ["Addr", "LocalAddr", "OffPtr", "StructSelect", "Phi", "ITab", "IData", "IMake", "StringMake", "SliceMake", "StructMake", "ConstBool", "Const8", "Const16", "Const32", "Const64", "Const32F", "Const64F", "SB", "SP", "ArgIntReg", "ArgFloatReg"];
+
+// ruleschrunNextStop is a better place for the mark of the value at i: a
+// later one of its line.
+fn ruleschrunNextStop(v: *RuleschssaValue, i: int, b: *RuleschssaBlock) int {
+	if !ruleschrunPoorStops.contains(v.op.name) {
+		return i;
+	}
+	for j in rangeOf(i + 1, len(b.values)) {
+		val u = b.values[j];
+		if u.pos.mark == ruleschssaMarkNot {
+			continue;
+		}
+		if u.pos.file != v.pos.file || u.pos.line != v.pos.line {
+			return i;
+		}
+		if !ruleschrunPoorStops.contains(u.op.name) {
+			return j;
+		}
+	}
+	return i;
+}
+
+// ruleschrunFaults is the value that the last operation with faults of the
+// left side matched, in reading order.
+fn ruleschrunFaults(p: *RuleschrunTerm, x: *RuleschssaValue, names: RuleschcodeNames) ?*RuleschssaValue {
+	var out: ?*RuleschssaValue = None;
+	if val Some(o) = p.op {
+		if o.faults {
+			out = Some(x);
+		}
+		for i, a in p.args {
+			if a.op.isSome() && i < len(x.args) {
+				// (Which of two exchanged arguments it was, its operation says.)
+				val y = if a.name != "" { ruleschrunNamed(names, a.name).unwrap(x.args[i]) } else if x.args[i].op == a.op.unwrap(x.args[i].op) || i > 1 { x.args[i] } else { x.args[1 - i] };
+				out = ruleschrunFaults(&a, y, names).orElse(() => out);
+			}
+		}
+	}
+	return out;
+}
+
+fn ruleschrunNamed(names: RuleschcodeNames, name: string) ?*RuleschssaValue {
+	return match names.get(name) {
+		Some(Value(v)) => Some(v),
+		_ => None,
+	};
+}
+
+// ruleschrunReference is aux as the code of a rule sees it.
+fn ruleschrunReference(a: RuleschssaAux) RuleschcodeVal {
+	return match a {
+		OfType(t) => Typ(t),
+		Text(s) => Words(s),
+		_ => Aux(a),
+	};
+}
+
+fn ruleschrunRefer(v: RuleschcodeVal) Result<RuleschssaAux, string> {
+	return Ok(match v {
+		Aux(a) => a,
+		Typ(t) => OfType(t),
+		Words(s) => RuleschssaAux.Text(s),
+		Nothing => Nothing,
+		_ => return Err(`${v.what()} as aux`),
+	});
+}
+
+// A RuleschrunMaking is the values that a result needs, while they are made.
+struct RuleschrunMaking {
+	engine: *RuleschrunEngine,
+	v: ?*RuleschssaValue,
+	home: *RuleschssaBlock,
+	pos: RuleschssaPos,
+	names: RuleschcodeNames,
+	made: Map<string, *RuleschssaValue>, // by their text
+}
+
+impl RuleschrunMaking {
+	fn eval(self, e: RuleschcodeExpr) Result<RuleschcodeVal, string> {
+		return (&self.engine.scope(self.v, self.home, self.names)).eval(e);
+	}
+
+	// declare adds a value for the term, still empty.
+	fn declare(&self, t: *RuleschrunTerm, o: *RuleschssaOp) Result<*RuleschssaValue, string> {
+		val typ = match t.typ {
+			Some(e) => (self.eval(e)?).typ()?,
+			None => self.engine.f.typeNamed(o.typ).mapErr(e => `${t.text}: ${e}`)?,
+		};
+		val x = self.engine.f.add(self.home, o, typ, self.pos);
+		if t.name != "" {
+			self.names = self.names.with(t.name, Value(x));
+		}
+		return Ok(x);
+	}
+
+	// fill gives a value its number, its reference and its arguments.
+	fn fill(&self, x: *RuleschssaValue, t: *RuleschrunTerm) Result<void, string> {
+		val o = t.op.okOr(t.text)?;
+		if val Some(e) = t.auxInt {
+			x.auxInt = ruleschrunStore(o.aux, self.eval(e)?)?;
+		}
+		if val Some(e) = t.aux {
+			x.aux = ruleschrunRefer(self.eval(e)?)?;
+		}
+		// First the operations among the arguments are made, and then the
+		// names are read: one of them may name a value just made.
+		var args: List<?*RuleschssaValue> = [];
+		for a in t.args {
+			args.push(if a.op.isSome() { Some(self.argument(&a)?) } else { None });
+		}
+		for i, a in t.args {
+			x.addArg(match args[i] {
+				Some(y) => y,
+				None => self.argument(&a)?,
+			});
+		}
+		return Ok();
+	}
+
+	// argument is the value of a term. Two terms with one text are one value.
+	fn argument(&self, t: *RuleschrunTerm) Result<*RuleschssaValue, string> {
+		val o = match t.op {
+			None => return (self.eval(t.code.okOr(t.text)?)?).value(),
+			Some(o) => o,
+		};
+		if self.engine.broken != "two of one text" {
+			if val Some(x) = self.made.get(t.text) {
+				return Ok(x);
+			}
+		}
+		val x = self.declare(t, o)?;
+		self.fill(x, t)?;
+		self.made[t.text] = x;
+		return Ok(x);
+	}
+}
+
+fn ruleschrunBits(n: i64) f64 { math.f64FromBits(u64(n)) }
+
+fn ruleschrunOfBits(x: f64) i64 { i64(math.f64Bits(x)) }
