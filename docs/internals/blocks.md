@@ -89,12 +89,14 @@ is held to is in the last column.
 | `contract-ends` | check | the functions that never return | the names in the code generator |
 | `contract-facts` | check | the size, the alignment, the class and the registers of the plain types | the table by which the page's steps choose a function |
 | `contract-layers` | check | the directories of the layers, and from which others each imports | the imports of every package of the tree |
+| `contract-lengths` | check | the lengths of arrays that are names, their values, and a field with each | the arrays of all records that the four hold |
 | `contract-linked` | check | names that the linker gives to the runtime | the source of both |
 | `contract-may` | check | the kinds of packages, and what they may write | the compiler's functions, for every package and made paths |
 | `contract-moves` | check | the changes of a task's state, and the functions that make them | the source of the runtime: these and no others |
 | `contract-needed` | check | fields of a record, and functions that write them; its name follows | the compiler's checker, as on page R.31 |
 | `contract-plain` | check | types, their size and alignment | the compiler |
 | `contract-processors` | check | the states of a processor, and who sets them | the source of the runtime |
+| `contract-reached` | check | a symbol in assembly of the library, the mark of its declaration, and whether a program may refer to it from Gloss and from assembly | the page's steps, and the linker |
 | `contract-refused` | check | a path, a file, and what the compiler says, or "accepted" | the whole compiler, front end and back end |
 | `contract-registers` | check | the registers with one purpose, and their names | the constants of the two assemblers |
 | `contract-types` | check | the types of the compiler's declarations, and the registers they take | every type of the declarations has a row |

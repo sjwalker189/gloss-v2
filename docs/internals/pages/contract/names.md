@@ -40,18 +40,28 @@ may(p, s):
     d <- the package that defines s
     if d is not of the library, or d = p:
         return yes
-    if s has the mark of @linkname:
-        return yes
-    if s has the mark of @linknamestd
-            and p is of the library:
-        return yes
-    if s is written in assembly:
+    if the code that is meant is in
+            assembly, and no wrapper:
         if s begins with p: return yes
         if s has no dot: return yes
-    return no
+    mark <- that of the declaration of s
+            in Gloss, or none
+    if mark is @linknamestd:
+        return p is of the library
+    return mark is @linkname
 ```
 
-For a function in assembly the mark is that of its declaration in Gloss: the wrapper that the next section makes has it. The message is `main: invalid reference to runtime.casgstatus`, and the linker stops at the first. The reserved names are a table of 71 in the linker's source, with one package for each, and none for `runtime.addmoduledata`. `runtime.mapaccess1` is there with `runtime`, though it has the mark: `internal/runtime/maps` pushes it, and nobody else is to pull it.
+Which code is meant? A function in assembly mostly has a **wrapper** beside it, which the next section makes, with the same name. A call from Gloss goes to the wrapper, and there the mark alone decides. A call from assembly goes to the function itself, and there the name is looked at first. A function `main.two` in assembly of the library was plainly written for the package `main`, and a name without a dot, like `_rt0_arm64_linux`, for code that is not Gloss at all. So one may be refused from Gloss and taken from assembly:
+
+{{check contract-reached}}
+| Written in assembly in the library | The mark of its declaration | A program names it in Gloss | and in assembly |
+| --- | --- | --- | --- |
+| `main.two` | `@linknamestd` | no | yes |
+| `other.three` | `@linknamestd` | no | no |
+| `other.four` | `@linkname` | yes | yes |
+| `nodot` | `@linknamestd` | no | yes |
+
+The message is `main: invalid reference to runtime.casgstatus`, and the linker stops at the first. The reserved names are a table of 71 in the linker's source, with one package for each, and none for `runtime.addmoduledata`. Most are names that one package of the library pushes into one other, and they are reserved for that other one: `internal/sync.throw` for `internal/sync`. A list of your own is made by this rule. `runtime.mapaccess1` is there with `runtime`, though it has the mark: `internal/runtime/maps` pushes it, and nobody else is to pull it.
 
 A definition is never refused. A linker without this check makes the same programs.
 
@@ -159,5 +169,5 @@ An attribute that stands before a function of the runtime is a promise, or an or
 ## How to test your own
 
 - **Wrappers.** Give your steps the lines of `-gensymabis` for a package and its functions, and compare with the compiler: `-d=abiwrap=1` prints a line for each wrapper it makes. The site's check does so for nine packages on all three machines, and the lists are equal.
-- **References.** Link a small program that pulls one function of the runtime, for some with a mark and some without. The check of this page does it for some thirty.
+- **References.** Link a small program that pulls one function of the runtime, for some with a mark and some without. The check of this page does it for some thirty, and for the four in the table.
 - **Registers.** Write a function in assembly, `ABI0`, that fills every register it may with rubbish, and call it from Gloss code that uses a zero value and grows its stack afterwards.
