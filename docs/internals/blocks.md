@@ -169,3 +169,24 @@ is held to is in the last column.
 | `errors` | fence | a file with what the parser says of it below each place. `edit`: lines of the running program to be changed, `- old` and `+ new`; `tree=KIND`: the first node of the kind | the parser |
 | `errors-columns` | fence | `errors-columns WORD WORD`: a file with foreign code, and where the words are before and after the rewrite | the compiler |
 | `errors-rewrite` | fence | a file with foreign code, and the text that the parser reads | the compiler |
+| `contract-assembly` | check | a record, and its fields that assembly names, on both processors, and on one | the runtime's files in assembly |
+| `contract-declared` | check | a construct, the function that it calls, the compiler's declaration, the types to fill in, the result, and the runtime's declaration | the compiler, and the source |
+| `contract-ends` | check | the functions that never return | the names in the code generator |
+| `contract-facts` | check | the size, the alignment, the class and the registers of the plain types | the table by which the page's steps choose a function |
+| `contract-layers` | check | the directories of the layers, and from which others each imports | the imports of every package of the tree |
+| `contract-lengths` | check | the lengths of arrays that are names, their values, and a field with each | the arrays of all records that the four hold |
+| `contract-linked` | check | names that the linker gives to the runtime | the source of both |
+| `contract-may` | check | the kinds of packages, and what they may write | the compiler's functions, for every package and made paths |
+| `contract-moves` | check | the changes of a task's state, and the functions that make them | the source of the runtime: these and no others |
+| `contract-needed` | check | fields of a record, and functions that write them; its name follows | the compiler's checker, as on page R.31 |
+| `contract-plain` | check | types, their size and alignment | the compiler |
+| `contract-processors` | check | the states of a processor, and who sets them | the source of the runtime |
+| `contract-reached` | check | a symbol in assembly of the library, the mark of its declaration, and whether a program may refer to it from Gloss and from assembly | the page's steps, and the linker |
+| `contract-refused` | check | a path, a file, and what the compiler says, or "accepted" | the whole compiler, front end and back end |
+| `contract-registers` | check | the registers with one purpose, and their names | the constants of the two assemblers |
+| `contract-types` | check | the types of the compiler's declarations, and the registers they take | every type of the declarations has a row |
+| `contract-variables` | check | variables that compiled code reads, and their types | the source of the runtime |
+| `contract-wrappers` | check | a function, its calling convention, and that of its wrapper | the page's steps, which are held to the compiler |
+| `contract-steps` | directive | `{{contract-steps RECORD MACHINE FIRST LAST \| CAPTION}}`: how the offsets of a record of the runtime are worked out | the page's steps, which are held to the compiler |
+| `contract-barriers` | stage | what the compiler says of a file that is compiled as a part of the runtime | the compiler |
+| `contract-snapshot` | stage | what the runtime prints of its tasks, threads and processors | a recorded run, and new ones, by the page's six rules |

@@ -1,0 +1,401 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Chapter 7.2, the page on tasks, threads and processors: the changes of
+// their states, read from the places of the runtime that make them; the
+// fields that a rebuild needs; and what the runtime prints of all three,
+// held to the page's rules.
+
+import std.fmt;
+import std.fs;
+import std.process;
+import std.text;
+
+fn init() {
+	areas.push(Area(
+		name: "contractstates",
+		checks: {"contract-moves": contractstatesMoves, "contract-processors": contractstatesProcessors, "contract-needed": contractstatesNeeded},
+		dumps: {"contract-snapshot": (lab, a) => contractstatesRecorded().map(s => s.text)},
+		whole: [Whole(name: "what the runtime prints of its tasks, threads and processors, by the page's rules", covers: ["contract-snapshot"], run: contractstatesSnapshots)],
+	));
+}
+
+// A ContractstatesPlace is a place that changes a state: from, to, and the
+// function. A state that is worked out there is "".
+struct ContractstatesPlace {
+	from: string,
+	to: string,
+	by: string,
+}
+
+// contractstatesPlaces finds the calls of these functions in the runtime,
+// and gives for each the arguments and the function it is in.
+fn contractstatesPlaces(root: string, called: string) List<(List<string>, string, string)> {
+	val dir = fs.join(root, "runtime", "lib");
+	val head = regexOf(`^(\t?)(?:pub )?fn (\w+)`);
+	val owner = regexOf(`^impl(?:<[^>]*>)? (\w+)`);
+	val call = regexOf(`\b(${called})\(([^;{]*)\)`);
+	var out: List<(List<string>, string, string)> = [];
+	for e in fs.list(dir).collect().unwrap([]).sortedBy((a, b) => text.compare(a.name, b.name)) {
+		if !e.name.endsWith(".gl") || e.name.endsWith("_test.gl") {
+			continue;
+		}
+		var by = "";
+		var typ = "";
+		for l in fs.readText(fs.join(dir, e.name)).unwrap("").lines() {
+			if val Some(m) = owner.find(l) {
+				typ = m.groupAt(1).unwrap("");
+			} else if val Some(m) = head.find(l) {
+				by = (if m.groupAt(1) == Some("\t") { typ + "." } else { "" }) + m.groupAt(2).unwrap("");
+			}
+			if l.trimStart().startsWith("//") || head.matches(l) {
+				continue;
+			}
+			for m in call.findAll(l) {
+				out.push((m.groupAt(2).unwrap("").split(", ").map(a => a.trim()).collect(), by, m.groupAt(1).unwrap("")));
+			}
+		}
+	}
+	return out;
+}
+
+// The functions through which a task's state is changed. What they do
+// themselves is no change of its own.
+const contractstatesOwn = ["casgstatus", "casGToWaiting", "casGToWaitingForSuspendG", "casGToPreemptScan", "casGFromPreempted", "castogscanstatus", "casfrom_Gscanstatus"];
+
+// Where the states are worked out: the page has these as they are here.
+const contractstatesWorked = [
+	ContractstatesPlace("_Gdead", "_Grunnable", "newproc1"), ContractstatesPlace("_Gdead", "_Gwaiting", "newproc1"),
+];
+
+fn contractstatesOf(s: string) string {
+	val names = regexOf(`_G\w+`).findAll(s).map(m => m.groupAt(0).unwrap("")).collect();
+	return if len(names) == 1 && names[0] == s { s } else if s == "_Gscan | _Gpreempted" { "_Gscanpreempted" } else { "" };
+}
+
+fn contractstatesMoves(s: *Site, t: Checked) Result<List<string>, string> {
+	var found: List<string> = [];
+	val add = (from: string, to: string, by: string) => {
+		val line = `${from} ${to} ${by}`;
+		if !found.contains(line) {
+			found.push(line);
+		}
+	};
+	var unknown: List<string> = [];
+	for p in contractstatesPlaces(s.root, text.join(contractstatesOwn, "|") + `|atomicstatus\.CompareAndSwap`) {
+		if contractstatesOwn.contains(p.1) {
+			continue;
+		}
+		val a = p.0;
+		val from, to = match p.2 {
+			"casGToWaiting" | "casGToWaitingForSuspendG" => (contractstatesOf(a[1]), "_Gwaiting"),
+			"atomicstatus.CompareAndSwap" => (contractstatesOf(a[0]), contractstatesOf(a[1])),
+			_ => (contractstatesOf(a[1]), contractstatesOf(a[2])),
+		};
+		if from == "" || to == "" {
+			// (suspendG and its like set and clear _Gscan on any state.)
+			val scan = p.2 == "castogscanstatus" || p.2 == "casfrom_Gscanstatus";
+			if !scan && !contractstatesWorked.any(w => w.by == p.1) && !unknown.contains(p.1) {
+				unknown.push(p.1);
+			}
+			continue;
+		}
+		add(from, to, p.1);
+	}
+	for w in contractstatesWorked {
+		add(w.from, w.to, w.by);
+	}
+	var listed: List<string> = [];
+	for r in t.table.rows {
+		for by in codeOf(r[2]) {
+			listed.push(`${one(r[0])?} ${one(r[1])?} ${by}`);
+		}
+	}
+	var wrong = differ("the changes of a task's state", listed, found);
+	for u in unknown {
+		wrong.push(`${u} changes the state of a task to one that is worked out there`);
+	}
+	return Ok(wrong);
+}
+
+fn contractstatesProcessors(s: *Site, t: Checked) Result<List<string>, string> {
+	val dir = fs.join(s.root, "runtime", "lib");
+	val set = regexOf(`(?:\.status = |atomic\.Store\(&[\w.]+\.status, )(\w+)`);
+	val head = regexOf(`^(\t?)(?:pub )?fn (\w+)`);
+	val owner = regexOf(`^impl(?:<[^>]*>)? (\w+)`);
+	var typ = "";
+	var found: List<string> = [];
+	for e in fs.list(dir).collect().unwrap([]) {
+		if !e.name.endsWith(".gl") {
+			continue;
+		}
+		var by = "";
+		for l in fs.readText(fs.join(dir, e.name)).unwrap("").lines() {
+			if val Some(m) = owner.find(l) {
+				typ = m.groupAt(1).unwrap("");
+			}
+			if val Some(m) = head.find(l) {
+				by = (if m.groupAt(1) == Some("\t") { typ + "." } else { "" }) + m.groupAt(2).unwrap("");
+			}
+			if val Some(m) = set.find(l) {
+				val to = m.groupAt(1).unwrap("");
+				// (releaseP is told which of two states.)
+				for state in if by == "syscallingThread.releaseP" { ["_Pidle", "_Pgcstop"] } else { [to] } {
+					if state.startsWith("_P") && !found.contains(state + " " + by) {
+						found.push(state + " " + by);
+					}
+				}
+			}
+		}
+	}
+	var listed: List<string> = [];
+	for r in t.table.rows {
+		for by in codeOf(r[1]) {
+			listed.push(`${one(r[0])?} ${by}`);
+		}
+	}
+	return Ok(differ("who sets a processor's state", listed, found));
+}
+
+// contractstatesNeeded holds {{check contract-needed RECORD}}: fields of a
+// record, and functions of which each writes one of them, and for each of
+// the fields there is one.
+fn contractstatesNeeded(s: *Site, t: Checked) Result<List<string>, string> {
+	val all = recordsOf(s.lab)?;
+	val fields = all.fields.get(t.args).okOr(`no record ${t.args}`)?;
+	var wrong: List<string> = [];
+	for r in t.table.rows {
+		val by = codeOf(r[2]);
+		var used: List<string> = [];
+		for name in codeOf(r[0]) {
+			val f = match fields.find(f => f.path == name) {
+				Some(f) => f,
+				None => {
+					wrong.push(`${t.args} has no field ${name}`);
+					continue;
+				},
+			};
+			val real = f.writes.keys().collect().concat(f.passes.keys().collect());
+			val some = by.filter(b => real.contains(b)).collect();
+			used.push(...some);
+			// (The links of a list are written by the list.)
+			if len(some) == 0 && len(real) > 0 {
+				wrong.push(`none of ${text.join(by, " ")} writes ${t.args}.${name}: ${text.join(recordsNames(f.writes, "").concat(recordsNames(f.passes, "")).take(12), " ")} do`);
+			}
+		}
+		for b in by {
+			if !used.contains(b) {
+				wrong.push(`${b} writes none of ${text.join(codeOf(r[0]), " ")} of ${t.args}`);
+			}
+		}
+	}
+	return Ok(wrong);
+}
+
+// A ContractstatesSnapshot is what the runtime prints of its records at
+// one time.
+struct ContractstatesSnapshot {
+	text: string,
+	head: Map<string, string>,
+	processors: Map<string, Map<string, string>>, // by number, "0"
+	threads: Map<string, Map<string, string>>,
+	tasks: Map<string, Map<string, string>>,
+	twice: List<string>,
+}
+
+fn contractstatesRead(lines: List<string>) ContractstatesSnapshot {
+	var out = ContractstatesSnapshot(text: text.join(lines, "\n") + "\n", head: {}, processors: {}, threads: {}, tasks: {}, twice: []);
+	val pair = regexOf(`(\w+)=([^\s(]*)(?:\((.*?)\) )?`);
+	val one = regexOf(`^  ([PMG])(\d+): (.*)$`);
+	for l in lines {
+		if val Some(m) = one.find(l) {
+			var values: Map<string, string> = {};
+			for v in pair.findAll(m.groupAt(3).unwrap("")) {
+				values[v.groupAt(1).unwrap("")] = v.groupAt(2).unwrap("");
+				if v.groupAt(1) == Some("status") {
+					values["reason"] = v.groupAt(3).unwrap("");
+				}
+			}
+			val id = m.groupAt(2).unwrap("");
+			val into = match m.groupAt(1).unwrap("") {
+				"P" => &out.processors,
+				"M" => &out.threads,
+				_ => &out.tasks,
+			};
+			if into.get(id).isSome() {
+				out.twice.push(m.groupAt(1).unwrap("") + id);
+			}
+			(*into)[id] = values;
+		} else if l.startsWith("SCHED ") {
+			for v in pair.findAll(l) {
+				out.head[v.groupAt(1).unwrap("")] = v.groupAt(2).unwrap("");
+			}
+		}
+	}
+	return out;
+}
+
+// contractstatesBroken is the page's rules: the number of each that a
+// snapshot breaks, with where.
+fn contractstatesBroken(s: ContractstatesSnapshot) List<(int, string)> {
+	var out: List<(int, string)> = [];
+	val value = (all: Map<string, Map<string, string>>, id: string, name: string) => all.get(id).andThen(v => v.get(name)).unwrap("");
+	for id, p in s.processors {
+		// 1: a processor has a thread just if it is running, and they have
+		// each other. One keeps its thread while all are stopped.
+		val keeps = p["status"] == "3" && s.head.get("gcwaiting") == Some("true");
+		if (p["status"] == "1") != (p["m"] != "nil") && !keeps || p["m"] != "nil" && value(s.threads, p["m"], "p") != id {
+			out.push((1, "P" + id));
+		}
+	}
+	for id, m in s.threads {
+		if m["p"] != "nil" && value(s.processors, m["p"], "m") != id {
+			out.push((1, "M" + id));
+		}
+		// 2: a thread and the task that runs on it have each other.
+		if m["curg"] != "nil" && value(s.tasks, m["curg"], "m") != id {
+			out.push((2, "M" + id));
+		}
+		// 4: and so have those that are tied.
+		if m["lockedg"] != "nil" && value(s.tasks, m["lockedg"], "lockedm") != id {
+			out.push((4, "M" + id));
+		}
+		// 5: a thread that looks for work has a processor, and no task.
+		if m["spinning"] == "true" && m["curg"] != "nil" {
+			out.push((5, "M" + id));
+		}
+	}
+	for id, g in s.tasks {
+		if g["m"] != "nil" && value(s.threads, g["m"], "curg") != id {
+			out.push((2, "G" + id));
+		}
+		// 3: just a task that runs or is in a system call has a thread. One
+		// that waits or whose stack is copied may keep it, if they have each
+		// other, and a record for C has one. (Without the bit _Gscan.)
+		val state = int.parse(g["status"]).unwrap(0) & 4095;
+		val keeps = (state == 4 || state == 8) && g["m"] != "nil" && value(s.threads, g["m"], "curg") == id;
+		if (state == 2 || state == 3 || state == 11) != (g["m"] != "nil") && !keeps {
+			out.push((3, "G" + id));
+		}
+		if g["lockedm"] != "nil" && value(s.threads, g["lockedm"], "lockedg") != id {
+			out.push((4, "G" + id));
+		}
+	}
+	// 6: the counts are those of the lines.
+	val count = (n: int, name: string) => {
+		if fmt.sprint(n) != s.head.get(name).unwrap("") {
+			out.push((6, name));
+		}
+	};
+	count(len(s.processors), "gomaxprocs");
+	count(len(s.processors.values().filter(p => p["status"] == "0").collect()), "idleprocs");
+	count(len(s.threads), "threads");
+	for id in s.twice {
+		out.push((6, id));
+	}
+	return out.sortedBy((a, b) => if a.0 != b.0 { a.0 - b.0 } else { text.compare(a.1, b.1) });
+}
+
+const contractstatesProgram = "running/contract.gl";
+const contractstatesEnv = [("GLOSS_DEBUG", "schedtrace=20,scheddetail=1"), ("GLOSS_MAXPROCS", "2")];
+
+// contractstatesLast is the last but one snapshot of a run: the end of the
+// program may cut the last.
+fn contractstatesLast(out: string) ContractstatesSnapshot {
+	var before: List<string> = [];
+	var lines: List<string> = [];
+	for l in out.lines() {
+		if l.startsWith("SCHED ") {
+			before = lines;
+			lines = [];
+		}
+		if l.startsWith("SCHED ") || l.startsWith("  ") {
+			lines.push(l);
+		}
+	}
+	return contractstatesRead(if len(before) == 0 { lines } else { before });
+}
+
+fn contractstatesRecorded() Result<ContractstatesSnapshot, string> {
+	return Ok(contractstatesRead((fs.readText("running/contract-snapshot.txt").mapErr(e => e.error())?).lines().filter(l => !l.startsWith("#")).collect()));
+}
+
+// contractstatesMistakes changes the recorded snapshot: each change with
+// the rules that are broken after it, none for the exceptions.
+fn contractstatesMistakes(was: string) List<string> {
+	val p0, p1 = "P0: status=0 schedtick=4 syscalltick=0 m=nil", "P1: status=1 schedtick=6 syscalltick=2 m=0";
+	var wrong: List<string> = [];
+	for c in [
+		([(p1, "P1: status=0 schedtick=6 syscalltick=2 m=0")], "1 6"),
+		([(p1, "P1: status=1 schedtick=6 syscalltick=2 m=2")], "1"),
+		([(p0, "P0: status=1 schedtick=4 syscalltick=0 m=nil")], "1 6"),
+		([("G21: status=2() m=0", "G21: status=2() m=nil")], "2 3"),
+		([("M0: p=1 curg=21", "M0: p=1 curg=23")], "2"),
+		([("G21: status=2()", "G21: status=1()")], "3"),
+		([("G1: status=4(sleep) m=nil", "G1: status=4(sleep) m=3")], "2 3"),
+		([("G1: status=4(sleep) m=nil lockedm=nil", "G1: status=4(sleep) m=nil lockedm=3")], "4"),
+		([("spinning=false blocked=false lockedg=nil\n  G1:", "spinning=true blocked=false lockedg=nil\n  G1:")], "5"),
+		([("threads=4", "threads=5")], "6"),
+		([("  P0:", "  P1:")], "6"),
+		([("  G17:", "  G1:")], "6"),
+		// The exceptions.
+		([("G21: status=2()", "G21: status=4(GC assist marking)")], ""),
+		([("G21: status=2()", "G21: status=4098()")], ""),
+		([("G21: status=2()", "G21: status=8()")], ""),
+		([("gcwaiting=false", "gcwaiting=true"), ("idleprocs=1", "idleprocs=0"), ("P0: status=0", "P0: status=3"), ("P1: status=1", "P1: status=3")], ""),
+		([("idleprocs=1", "idleprocs=0"), ("P0: status=0", "P0: status=3"), ("P1: status=1", "P1: status=3")], "1"),
+	] {
+		var made = was;
+		for r in c.0 {
+			if !made.contains(r.0) {
+				wrong.push(`running/contract-snapshot.txt has no ${text.quote(r.0)} to change`);
+			}
+			made = made.replace(r.0, r.1);
+		}
+		var broken: List<string> = [];
+		for b in contractstatesBroken(contractstatesRead(made.trimEnd().lines().collect())) {
+			if !broken.contains(fmt.sprint(b.0)) {
+				broken.push(fmt.sprint(b.0));
+			}
+		}
+		if text.join(broken, " ") != c.1 {
+			wrong.push(`with ${c.0} the rules ${text.join(broken, " ")} are broken, and it should be ${c.1}`);
+		}
+	}
+	return wrong;
+}
+
+// contractstatesSnapshots holds the recorded snapshot to the page's rules,
+// and those of new runs on this machine. A snapshot is taken while other
+// threads run, so one in which something is changing just then is asked for again.
+fn contractstatesSnapshots(s: *Site) Result<List<string>, string> {
+	val was = contractstatesRecorded()?;
+	val say = (what: string, b: List<(int, string)>) => b.map(x => `${what} breaks rule ${x.0} for ${x.1}`).collect();
+	var wrong = say("running/contract-snapshot.txt", contractstatesBroken(was));
+	wrong.push(...contractstatesMistakes(was.text));
+	val kinds = (x: ContractstatesSnapshot) => x.tasks.values().map(g => g["status"] + " " + g["reason"]).collect().sortedBy(text.compare);
+	val file = s.lab.executable(contractstatesProgram, s.lab.host, [])?;
+	var good = 0;
+	var last: List<string> = [];
+	for _ in 12 {
+		var c = process.command(file).dir(s.lab.dir).unsetEnv(...settings);
+		for kv in contractstatesEnv {
+			c = c.env(kv.0, kv.1);
+		}
+		val now = contractstatesLast((c.mergeOutput().run().mapErr(e => failure(e))?).stdout);
+		last = say("a new run", contractstatesBroken(now));
+		// (Which tasks the runtime has of its own is compared on a machine of
+		// the same kind.)
+		if len(last) == 0 && (s.lab.host != "darwin/arm64" || matches(kinds(now), kinds(was))) {
+			good++;
+			if good == 3 {
+				return Ok(wrong);
+			}
+		}
+	}
+	wrong.push(`only ${good} of 12 new runs of ${contractstatesProgram} are as the page says: ${text.join(last, "; ")}`);
+	return Ok(wrong);
+}

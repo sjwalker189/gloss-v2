@@ -1,0 +1,479 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Chapter 7.2, the page on records: where the fields of a struct are, by
+// the page's steps, for every record of the runtime and for structs made
+// here, on the three machines, compared with the compiler; the types that
+// the records hold; and the steps shown for a record.
+
+import std.cmd.glossc.types;
+import std.fmt;
+import std.fs;
+import std.text;
+
+fn init() {
+	areas.push(Area(
+		name: "contractlayout",
+		tables: {"contract-sizes": contractlayoutSizes},
+		checks: {"contract-lengths": contractlayoutLengths, "contract-plain": contractlayoutPlainHeld, "contract-assembly": contractlayoutAssembly},
+		directives: {"contract-steps": contractlayoutSteps},
+		whole: [
+			Whole(name: "the offsets of the runtime's records, by the page's steps and by the compiler", covers: ["contract-steps", "contract-sizes"], slow: true, run: contractlayoutCompared),
+			Whole(name: "the offsets of made structs, by the page's steps and by the compiler", covers: ["contract-steps"], run: contractlayoutMade),
+		],
+	));
+}
+
+// contractlayoutUp is n, or the next number that is a multiple of to.
+fn contractlayoutUp(n: int, to: int) int { return (n + to - 1) / to * to; }
+
+// contractlayoutPlace is the page's steps: the offsets of fields of such
+// sizes and alignments, and the size and the alignment of the struct.
+fn contractlayoutPlace(fields: List<(int, int)>) (List<int>, int, int) {
+	var offsets: List<int> = [];
+	var end = 0;
+	var most = 1;
+	for f in fields {
+		val at = contractlayoutUp(end, f.1);
+		offsets.push(at);
+		end = at + f.0;
+		most = max(most, f.1);
+	}
+	if end > 0 && fields[len(fields) - 1].0 == 0 {
+		end++;
+	}
+	return (offsets, contractlayoutUp(end, most), most);
+}
+
+// The sizes of the types that are no structs, arrays or enums, as the page
+// has them.
+fn contractlayoutPlain(t: types.Type) ?int {
+	val u = t.underlying();
+	return match typeof(u) {
+		*types.Basic => match u.name {
+			"bool" | "i8" | "u8" | "byte" => Some(1),
+			"i16" | "u16" => Some(2),
+			"i32" | "u32" | "f32" | "rune" => Some(4),
+			"int" | "uint" | "i64" | "u64" | "f64" | "uintptr" | "rawptr" | "unsafe.Pointer" => Some(8),
+			_ => None,
+		},
+		*types.Pointer | *types.MapType | *types.Signature | *types.Chan => Some(8),
+		_ => if types.optionPointerElem(t).isSome() { Some(8) } else { None },
+	};
+}
+
+// contractlayoutOf is the size and the alignment of a type.
+fn contractlayoutOf(t: types.Type) Result<(int, int), string> {
+	if val Some(n) = contractlayoutPlain(t) {
+		return Ok((n, n));
+	}
+	val u = t.underlying();
+	return match typeof(u) {
+		*types.Basic => if u.name == "string" { Ok((16, 8)) } else { Err(`the type ${u.name}`) },
+		*types.Slice => Ok((24, 8)),
+		*types.Interface => Ok((16, 8)),
+		*types.Array => contractlayoutOf(u.elem).map(e => (e.0 * int(u.len), e.1)),
+		*types.Struct => {
+			val _, size, most = contractlayoutPlace(contractlayoutFields(u)?);
+			Ok((size, most))
+		},
+		_ => Err(`the type ${t.string()}`),
+	};
+}
+
+fn contractlayoutFields(s: *types.Struct) Result<List<(int, int)>, string> {
+	var out: List<(int, int)> = [];
+	for f in s.fields {
+		out.push(contractlayoutOf(f.typ)?);
+	}
+	return Ok(out);
+}
+
+// A ContractlayoutRecord is a record of the package runtime for a machine:
+// its fields with their types, their sizes and where they are.
+struct ContractlayoutRecord {
+	fields: List<ContractlayoutField>,
+	size: int,
+	alignment: int,
+}
+
+struct ContractlayoutField {
+	name: string,
+	typ: string,
+	size: int,
+	alignment: int,
+	at: int,
+	parts: List<string>, // the types of the runtime that it holds by value
+	count: int, // the elements, if it is an array
+}
+
+const contractlayoutKept = keep<Result<Map<string, ContractlayoutRecord>, string>>();
+
+// contractlayoutRecords lays out all of the runtime's records that the
+// reference pages have.
+fn contractlayoutRecords(lab: *Lab, machine: string) Result<Map<string, ContractlayoutRecord>, string> {
+	return contractlayoutKept.get(machine, () => {
+		val src = recordsSource(lab, "runtime", machine)?;
+		var out: Map<string, ContractlayoutRecord> = {};
+		for g in recordsGroups {
+			for name in g.names {
+				if name.startsWith("abi.") {
+					continue;
+				}
+				val o = match src.pkg.scope.lookup(name) {
+					Some(o) => o,
+					None => continue, // another machine's
+				};
+				val u = o.objType().underlying();
+				if val st, ok = u.(*types.Struct); ok {
+					val fields = contractlayoutFields(st).mapErr(e => `${name}: ${e}`)?;
+					val offsets, size, most = contractlayoutPlace(fields);
+					out[name] = ContractlayoutRecord(size: size, alignment: most, fields: (st.fields.iter() |> enumerate).map(p => ContractlayoutField(name: p.1.name, typ: contractlayoutShort(p.1.typ), size: fields[p.0].0, alignment: fields[p.0].1, at: offsets[p.0], parts: contractlayoutParts(p.1.typ), count: contractlayoutCount(p.1.typ))).collect());
+				}
+			}
+		}
+		return Ok(out);
+	});
+}
+
+fn contractlayoutShort(t: types.Type) string {
+	return regexOf(`(?:core\.|internal/core\.)?Option<(\*[\w.]+)>`).replace(t.string(), "?$1").replace("runtime.", "").replace("internal/runtime/atomic.", "atomic.").replace("internal/chacha8rand.", "chacha8rand.").replace("internal/", "");
+}
+
+fn contractlayoutCount(t: types.Type) int {
+	if val a, ok = t.underlying().(*types.Array); ok {
+		return int(a.len);
+	}
+	return 0;
+}
+
+// contractlayoutParts is the names of the types that a value of the type
+// has inside, but for those of the language.
+fn contractlayoutParts(t: types.Type) List<string> {
+	if val n, ok = t.(*types.Named); ok {
+		return if types.optionPointerElem(t).isSome() { [] } else { [contractlayoutShort(n)] };
+	}
+	if val a, ok = t.(*types.Array); ok {
+		return contractlayoutParts(a.elem);
+	}
+	if val st, ok = t.(*types.Struct); ok {
+		return st.fields.flatMap(f => contractlayoutParts(f.typ)).collect();
+	}
+	return [];
+}
+
+fn contractlayoutCompared(s: *Site) Result<List<string>, string> {
+	val real = recordsOf(s.lab)?;
+	var wrong: List<string> = [];
+	var fields = 0;
+	for i, machine in machinesKnown {
+		for name, r in contractlayoutRecords(s.lab, machine)? {
+			if (r.size, r.alignment) != real.sizes[name][i] {
+				wrong.push(`${name} for ${machine} has the size and the alignment ${real.sizes[name][i]}, and by the page ${r.size} and ${r.alignment}`);
+			}
+			for f in real.fields[name] {
+				if f.at[i].0 < 0 || f.path.contains(".") {
+					continue;
+				}
+				fields++;
+				val mine = r.fields.find(g => g.name == f.path).map(g => (g.at, g.size)).unwrap((-1, -1));
+				if mine != f.at[i] {
+					wrong.push(`${name}.${f.path} for ${machine} is at ${f.at[i].0}, ${f.at[i].1} bytes, and by the page at ${mine.0}, ${mine.1}`);
+				}
+			}
+		}
+	}
+	if fields < 1500 {
+		wrong.push(`only ${fields} offsets were compared`);
+	}
+	return Ok(wrong[:min(len(wrong), 12)]);
+}
+
+// contractlayoutMade lays out structs of the made types of
+// contractcalls.gl, and asks the compiler for the same.
+fn contractlayoutMade(s: *Site) Result<List<string>, string> {
+	val made = contractcallsMade();
+	var src = text.Builder();
+	src.add(contractcallsDeclared);
+	var want: Map<string, int> = {};
+	for i in len(made) {
+		// Three neighbours of the list, between bytes.
+		val parts = [made[i], ContractcallsType.Plain("u8"), made[(i * 7 + 3) % len(made)], made[(i * 13 + 5) % len(made)]];
+		src.add(`struct Made${i} {` + "\n");
+		for k, p in parts {
+			src.add(`	f${k}: ${contractcallsText(p)},` + "\n");
+		}
+		src.add("}\n\n");
+		val offsets, size, _ = contractlayoutPlace(parts.map(p => {
+			val f = contractcallsFactsOf(p);
+			return (f.size, f.alignment);
+		}).collect());
+		want[`Made${i}__size`] = size;
+		for k, at in offsets {
+			want[`Made${i}_f${k}`] = at;
+		}
+	}
+	src.add("fn main() {}\n");
+	val dir = contractPlace(s.lab, "contract-made", src.string())?;
+	var wrong: List<string> = [];
+	for machine in ["linux/arm64", "linux/amd64"] {
+		val header = "made." + machine.replace("/", ".") + ".h";
+		contractListing(s.lab, dir, "contract-made.gl", machine, ["-asmhdr", header])?;
+		var real: Map<string, int> = {};
+		for l in (fs.readText(fs.join(dir, header)).mapErr(e => e.error())?).lines() {
+			val w = l.words().collect();
+			if len(w) == 3 {
+				real[w[1]] = int.parse(w[2]).unwrap(-1);
+			}
+		}
+		for name in want.keys().collect().sortedBy(text.compare) {
+			if real.get(name) != want.get(name) {
+				wrong.push(`${name} is ${real.get(name).unwrap(-1)} for ${machine}, and by the page ${want[name]}: ${src.string().cut("struct " + name.cut("_").unwrap(("", "")).0 + " {").map(p => p.1.cut("}\n\n").unwrap(("", "")).0).unwrap("").replace("\n\t", " ")}`);
+			}
+		}
+	}
+	return Ok(wrong[:min(len(wrong), 12)]);
+}
+
+// The four records of the page.
+const contractlayoutFour = ["g", "m", "p", "schedt"];
+
+// contractlayoutHeld is the four records and those with a table on the
+// reference pages that they have inside, or that one of those has.
+fn contractlayoutHeld(all: List<Map<string, ContractlayoutRecord>>) List<string> {
+	var held = contractlayoutFour.concat([]);
+	for var i = 0; i < len(held); i++ {
+		for r in all {
+			for f in r.get(held[i]).map(r => r.fields).unwrap([]) {
+				for n in f.parts {
+					if !held.contains(n) && all.any(r => r.get(n).isSome()) {
+						held.push(n);
+					}
+				}
+			}
+		}
+	}
+	return held;
+}
+
+// contractlayoutLengths holds {{check contract-lengths}}: the lengths of
+// arrays that the tables of those records give as a name.
+fn contractlayoutLengths(s: *Site, t: Checked) Result<List<string>, string> {
+	val real = recordsOf(s.lab)?;
+	val all = [contractlayoutRecords(s.lab, "linux/arm64")?, contractlayoutRecords(s.lab, "linux/amd64")?, contractlayoutRecords(s.lab, "darwin/arm64")?];
+	var used: List<string> = [];
+	for name in contractlayoutHeld(all) {
+		for f in real.fields.get(name).unwrap([]) {
+			for m in regexOf(`, ([a-zA-Z_][^<>]*)>`).findAll(f.typ) {
+				val n = m.groupAt(1).unwrap("");
+				if f.typ.startsWith("Array<") && !used.contains(n) {
+					used.push(n);
+				}
+			}
+		}
+	}
+	var wrong = differ("the lengths that are names", t.table.rows.flatMap(r => codeOf(r[0])).collect(), used);
+	// The value: what the array has in the record, divided by its element.
+	for r in t.table.rows {
+		val record, field = (one(r[2])?).cut(".").okOr(`${r[2]} is no field`)?;
+		val f = real.fields.get(record).unwrap([]).find(f => f.path == field).okOr(`no field ${r[2]}`)?;
+		if !f.typ.contains(", " + (one(r[0])?) + ">") {
+			wrong.push(`${r[2]} is ${f.typ}`);
+		}
+		for i, m in machinesKnown {
+			val g = all[i][record].fields.find(g => g.name == field).okOr(`no field ${r[2]} for ${m}`)?;
+			if fmt.sprint(g.count) != r[1] {
+				wrong.push(`${r[2]} has ${g.count} elements for ${m}, and the page has ${r[1]}`);
+			}
+		}
+	}
+	return Ok(wrong);
+}
+
+// contractlayoutSizes is the types that these records hold by value and
+// that have no table of their own on the reference pages.
+fn contractlayoutSizes(s: *Site) Result<Rows, string> {
+	val all = [contractlayoutRecords(s.lab, "linux/arm64")?, contractlayoutRecords(s.lab, "linux/amd64")?, contractlayoutRecords(s.lab, "darwin/arm64")?];
+	val known = recordsGroups.flatMap(g => g.names).collect();
+	val held = contractlayoutHeld(all);
+	var names: List<string> = [];
+	var holders: Map<string, List<string>> = {};
+	for r in all {
+		for rec in held {
+			for f in r.get(rec).map(r => r.fields).unwrap([]) {
+				for n in f.parts {
+					if known.contains(n) {
+						continue;
+					}
+					if !names.contains(n) {
+						names.push(n);
+					}
+					val at = rec + "." + f.name;
+					if !holders.get(n).unwrap([]).contains(at) {
+						holders[n] = holders.get(n).unwrap([]).concat([at]);
+					}
+				}
+			}
+		}
+	}
+	// (Their sizes: laid out by the same steps, which are held to the
+	// compiler for the records that they are in.)
+	val sizes = machinesKnown.map(m => contractlayoutNamed(s.lab, m, held, names)).collect();
+	var rows: List<Row> = [];
+	for n in names.sortedBy(text.compare) {
+		var size: List<int> = [];
+		var most: List<int> = [];
+		for m in sizes {
+			val at = (m?).get(n).unwrap((-1, -1));
+			size.push(at.0);
+			most.push(at.1);
+		}
+		rows.push(Row(key: n, cells: [n, recordsEach(size), recordsEach(most), text.join(holders[n].map(h => "`" + h + "`"), ", ")]));
+	}
+	return Ok(Rows(what: "types", columns: [column("Type", Code), column("Size", Number), column("Alignment", Number), column("What it is", Written), column("Held by", Marked)], rows: rows));
+}
+
+const contractlayoutNamedKept = keep<Result<Map<string, (int, int)>, string>>();
+
+fn contractlayoutNamed(lab: *Lab, machine: string, held: List<string>, names: List<string>) Result<Map<string, (int, int)>, string> {
+	return contractlayoutNamedKept.get(machine, () => {
+		var out: Map<string, (int, int)> = {};
+		val src = recordsSource(lab, "runtime", machine)?;
+		for rec in held {
+			val o = match src.pkg.scope.lookup(rec) {
+				Some(o) => o,
+				None => continue, // another machine's
+			};
+			val u = o.objType().underlying();
+			if val st, ok = u.(*types.Struct); ok {
+				contractlayoutInside(st, names, &out)?;
+			}
+		}
+		return Ok(out);
+	});
+}
+
+fn contractlayoutInside(st: *types.Struct, names: List<string>, out: *Map<string, (int, int)>) Result<void, string> {
+	for f in st.fields {
+		var t = f.typ;
+		for {
+			if val a, ok = t.(*types.Array); ok {
+				t = a.elem;
+				continue;
+			}
+			break;
+		}
+		if names.contains(contractlayoutShort(t)) {
+			(*out)[contractlayoutShort(t)] = contractlayoutOf(t)?;
+		} else if val inner, ok = t.(*types.Struct); ok {
+			contractlayoutInside(inner, names, out)?;
+		}
+	}
+	return Ok();
+}
+
+// contractlayoutSteps shows the steps for a record: {{contract-steps
+// RECORD MACHINE FIRST LAST | CAPTION}}.
+fn contractlayoutSteps(s: *Site, args: string) Shown {
+	val what, caption = args.cut(" | ").unwrap((args, ""));
+	val w = what.words().collect();
+	val records = match contractlayoutRecords(s.lab, w[1]) {
+		Ok(r) => r,
+		Err(e) => return s.bad(e),
+	};
+	val r = match records.get(w[0]) {
+		Some(r) => r,
+		None => return s.bad(`no record ${w[0]}`),
+	};
+	val from = r.fields.findIndex(f => f.name == w[2]).unwrap(-1);
+	val to = r.fields.findIndex(f => f.name == w[3]).unwrap(-1);
+	if from < 0 || to < from {
+		return s.bad(`${w[0]} has no fields from ${w[2]} to ${w[3]}`);
+	}
+	var rows: List<List<string>> = [];
+	for i, f in r.fields {
+		if i < from || i > to {
+			continue;
+		}
+		val before = if i == 0 { 0 } else { r.fields[i - 1].at + r.fields[i - 1].size };
+		rows.push([f.name, f.typ, fmt.sprint(f.size), fmt.sprint(f.alignment), fmt.sprint(before), fmt.sprint(f.at)]);
+	}
+	return s.captioned("figure", [plainTable(["Field", "Type", "Size", "Alignment", "End before", "Offset"], rows, [0, 1], "tokens", `The steps for ${w[0]}`)], caption);
+}
+
+// contractlayoutPlainHeld holds {{check contract-plain}}: types, and their
+// size and alignment.
+fn contractlayoutPlainHeld(s: *Site, t: Checked) Result<List<string>, string> {
+	val src = text.Builder();
+	src.add("package runtime; import std.unsafe; struct T { n: int } struct Holder {\n");
+	var want: Map<string, int> = {};
+	var n = 0;
+	for r in t.table.rows {
+		for x in codeOf(r[0]) {
+			// (A byte before it shows the alignment.)
+			src.add(`	b${n}: struct { a: byte, x: ${x} },` + "\n");
+			n++;
+		}
+	}
+	src.add("}\n");
+	n = 0;
+	for r in t.table.rows {
+		for x in codeOf(r[0]) {
+			src.add(`const size${n} = unsafe.Sizeof(Holder().b${n}.x); const at${n} = unsafe.Offsetof(Holder().b${n}.x);` + "\n");
+			want[`const_size${n}`] = int.parse(r[1]).unwrap(-1);
+			want[`const_at${n}`] = int.parse(r[2]).unwrap(-1);
+			n++;
+		}
+	}
+	val dir = contractPlace(s.lab, "contract-plain", src.string())?;
+	val out, ok = contractCompile(s.lab, dir, "contract-plain.gl", "linux/arm64", "runtime", ["-std", "-asmhdr", "plain.h"])?;
+	if !ok {
+		return Err(`the types of the table are refused: ${out}`);
+	}
+	var wrong: List<string> = [];
+	val header = fs.readText(fs.join(dir, "plain.h")).mapErr(e => e.error())?;
+	for name in want.keys().collect().sortedBy(text.compare) {
+		if !(header + "\n").contains(`#define ${name} ${want[name]}` + "\n") {
+			wrong.push(`${name} is not ${want[name]}`);
+		}
+	}
+	return Ok(wrong);
+}
+
+// contractlayoutAssembly holds {{check contract-assembly}}: a record, and
+// its fields that the runtime's files in assembly name, for each kind of
+// processor.
+fn contractlayoutAssembly(s: *Site, t: Checked) Result<List<string>, string> {
+	var wrong: List<string> = [];
+	val names = contractlayoutFour.concat(["stack", "gobuf"]);
+	for k, arch in ["arm64", "amd64"] {
+		var seen: List<string> = [];
+		for o in ["linux", "darwin"] {
+			if o == "darwin" && arch == "amd64" {
+				continue;
+			}
+			val _, dir, _, asm = s.lab.packageOf("runtime", o + "/" + arch)?;
+			for f in asm {
+				for l in (fs.readText(fs.join(dir, f)).mapErr(e => e.error())?).lines() {
+					for m in regexOf(`\b(g|m|p|schedt|stack|gobuf)_(\w+)`).findAll(l.cut("//").unwrap((l, "")).0) {
+						val x = m.groupAt(1).unwrap("") + "." + m.groupAt(2).unwrap("");
+						if !seen.contains(x) && !x.contains("._") {
+							seen.push(x);
+						}
+					}
+				}
+			}
+		}
+		val listed = t.table.rows.flatMap(r => codeOf(r[1]).concat(codeOf(r[2 + k])).map(f => codeOf(r[0]).first().unwrap("") + "." + f).collect()).collect();
+		wrong.push(...differ(`the fields that assembly for ${arch} names`, listed, seen));
+	}
+	for r in t.table.rows {
+		if !names.contains(one(r[0])?) {
+			wrong.push(`${r[0]} is no record of the page`);
+		}
+	}
+	return Ok(wrong);
+}

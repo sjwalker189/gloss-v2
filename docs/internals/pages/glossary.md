@@ -133,6 +133,11 @@ A term is explained in full where it first appears. This page has a short defini
 | interface table | itab | 3.39 | For an interface and a type, the type's functions for the interface's methods, in order. |
 | static data | | 3.40 | Bytes that the compiler puts in the executable, so that no code has to make them. |
 | initialization record | inittask | 3.41 | The list of functions that set up a package, run once before `main`. |
+| comparison class | algorithm kind | 3.14 | How two values of a type are compared: as bytes, as a string, as a number, or by a function that is made for the type. |
+| core of a type | sole component | 3.17 | The type that is left when structs with one field and arrays with one element are taken off. |
+| wrapper for a convention | ABI wrapper | 3.17 | A function that the compiler makes so that a function can be called with the other calling convention. It moves the arguments and calls it. |
+| experiment | | 7.1 | A setting of the compiler and the runtime that is fixed when they are compiled, `GLOSS_EXPERIMENT`. |
+| scan bit | `_Gscan` | 7.2 | A bit beside a task's state. Who has set it owns the stack, and nobody else can change the state. |
 | linkname | | 3.17 | An attribute that gives a function another name for the linker, by which another package can reach it. |
 | pragma | | 3.5 | A bit of a function that an attribute such as `@nosplit` sets for the back end. |
 | attribute | | R.6 | A word with an `@` before a declaration that tells the compiler something about it: `@noinline`. |
