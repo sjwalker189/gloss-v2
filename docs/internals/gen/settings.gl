@@ -1,0 +1,298 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Reference page R.33: what the environment sets in the runtime, why a
+// task waits, and the order of the runtime's locks. Names, defaults,
+// texts and orders are read from the runtime; what each is for is in
+// data/settings-*.txt.
+
+import std.fmt;
+import std.fs;
+import std.regex;
+import std.text;
+
+fn init() {
+	areas.push(Area(name: "settings", tables: {
+		"settings-variables": settingsVariables,
+		"settings-debug": settingsDebug,
+		"settings-cpu": settingsCpu,
+		"settings-removed": settingsRemoved,
+		"settings-traceback": settingsTraceback,
+		"settings-waits": settingsWaits,
+		"settings-ranks": settingsRanks,
+	}));
+}
+
+const settingsRuntime = "runtime/lib";
+const settingsFile = "runtime/lib/runtime1.gl";
+const settingsWaitsFile = "runtime/lib/runtime2.gl";
+const settingsRanksFile = "runtime/lib/lockrank.gl";
+
+// settingsSources is the runtime's own files, without its tests.
+fn settingsSources(s: *Site) Result<List<(string, string)>, string> {
+	var out: List<(string, string)> = [];
+	val entries = fs.list(fs.join(s.root, settingsRuntime)).collect().mapErr(e => e.error())?;
+	for e in entries.sortedBy((a, b) => text.compare(a.name, b.name)) {
+		if e.name.endsWith(".gl") && !e.name.endsWith("_test.gl") {
+			out.push((e.name, sourceOf(s.root, settingsRuntime + "/" + e.name)?));
+		}
+	}
+	return Ok(out);
+}
+
+// settingsUses is the functions that name something, by file: "chan.gl:
+// chansend". A function is what starts at the margin or, in an impl
+// block, one tab in.
+fn settingsUses(files: List<(string, string)>, name: string, but: List<string>) string {
+	var out: List<string> = [];
+	val word = regex.must(`\b${name}\b`);
+	val head = regex.must(`^\t?(?:pub )?fn (\w+)`);
+	for f in files {
+		val file, src = f;
+		if but.contains(file) || !src.contains(name) {
+			continue;
+		}
+		var fns: List<string> = [];
+		var cur = "";
+		for l in src.lines() {
+			if l.contains("fn ") {
+				if val Some(m) = head.find(l) {
+					cur = m.groupAt(1).unwrap("");
+				}
+			}
+			if l.contains(name) && word.matches(l.cut("//").unwrap((l, "")).0) && cur != "" && !fns.contains(cur) {
+				fns.push(cur);
+			}
+		}
+		if len(fns) > 0 {
+			out.push(file + ": " + text.join(fns, ", "));
+		}
+	}
+	return text.join(out, "; ");
+}
+
+// settingsBlock is the text between two others of a file.
+fn settingsBlock(s: *Site, file: string, from: string, to: string) Result<string, string> {
+	val src = sourceOf(s.root, file)?;
+	val _, rest = src.cut(from).okOr(`${file} no longer has ${from}`)?;
+	val block, _ = rest.cut(to).okOr(`${file}: nothing ends ${from}`)?;
+	return Ok(block);
+}
+
+fn settingsVariables(s: *Site) Result<Rows, string> {
+	var by: Map<string, List<string>> = {};
+	for f in settingsSources(s)? {
+		for m in regex.must(`gogetenv\("(\w+)"\)`).findAll(f.1) {
+			val name = m.groupAt(1).unwrap("");
+			if !by.get(name).unwrap([]).contains(f.0) {
+				by[name] = by.get(name).unwrap([]).concat([f.0]);
+			}
+		}
+	}
+	return Ok(Rows(what: "variables", columns: [column("Variable", Code), column("What it sets", Written), column("Read in")], rows: by.keys().collect().sortedBy(text.compare).map(n => Row(key: n, cells: [n, text.join(by[n], ", ")])).collect()));
+}
+
+fn settingsDebug(s: *Site) Result<Rows, string> {
+	val list = settingsBlock(s, settingsFile, "\nvar dbgvars = List<*dbgVar>([\n", "\n]);")?;
+	val start = settingsBlock(s, settingsFile, "// defaults\n", "// apply runtime defaults")?;
+	val linux = start.cut(`if OS == "linux" {`).unwrap(("", "")).1.cut("\n\t}").unwrap(("", "")).0;
+	val fields = settingsBlock(s, settingsFile, "\nvar debug: struct {\n", "\n}\n")?;
+	val files = settingsSources(s)?;
+	val assigned = (src: string, field: string) => regex.must(`(?m)^\t+debug\.${field} = (\w+);`).find(src).andThen(m => m.groupAt(1));
+	var rows: List<Row> = [];
+	for l in list.lines() {
+		val m = regex.must(`^\t\{name: "(\w+)", (value|atomic): Some\(&debug\.(\w+)\)(?:, def: (\d+))?\},$`).find(l).okOr(`${settingsFile}: dbgvars has a line of another form: ${l}`)?;
+		val name, field = m.groupAt(1).unwrap(""), m.groupAt(3).unwrap("");
+		if !regex.must(`(?m)^\t${field}: `).matches(fields) {
+			return Err(`${settingsFile}: debug has no field ${field}`);
+		}
+		var def = m.groupAt(4).unwrap("");
+		if def == "" {
+			def = match assigned(linux, field) {
+				Some(d) => d + " on Linux, 0 on macOS",
+				None => assigned(start, field).unwrap("0"),
+			};
+		}
+		if def == "defaultTraceAdvancePeriod" {
+			def = settingsBlock(s, "runtime/lib/trace.gl", "\nconst defaultTraceAdvancePeriod = ", ";")?;
+		}
+		val by = settingsUses(files, "debug." + field, ["runtime1.gl"]);
+		rows.push(Row(key: name, cells: [name, def, if m.groupAt(2) == Some("atomic") { "yes" } else { "" }, if by == "" { "nothing" } else { by }]));
+	}
+	if len(regex.must(`(?m)^\t\w+: (?:i32|atomic\.Int32),`).findAll(fields).collect()) != len(rows) {
+		return Err(`${settingsFile}: debug has another number of fields than dbgvars has lines, ${len(rows)}`);
+	}
+	val direct = settingsBlock(s, settingsFile, `if seen == nil && key == "`, `"`)?;
+	val rate = settingsBlock(s, "runtime/lib/mprof.gl", "\nvar MemProfileRate: int = ", ";")?;
+	rows.push(Row(key: direct, cells: [direct, rate, "", settingsUses(files, "MemProfileRate", ["runtime1.gl", "malloc_generated.gl", "malloc_stubs.gl"])]));
+	return Ok(Rows(what: "settings of GLOSS_DEBUG", columns: [column("Setting", Code), column("Without it", Number), column("What it does", Written), column("Can change later"), column("Read in")], rows: rows.sortedBy((a, b) => text.compare(a.key, b.key))));
+}
+
+fn settingsCpu(s: *Site) Result<Rows, string> {
+	var rows: List<Row> = [];
+	for m in [("arm64", "cpu_arm64.gl"), ("amd64", "cpu_x86.gl")] {
+		val src = sourceOf(s.root, "runtime/lib/internal/cpu/" + m.1)?;
+		val names = regex.must(`Name: "(\w+)", Feature: &(\w+\.\w+)[)}]`).findAll(src).collect();
+		if len(names) != src.count("Feature: ") {
+			return Err(`${m.1}: ${src.count("Feature: ")} features, and ${len(names)} were read`);
+		}
+		for n in names {
+			val name = n.groupAt(1).unwrap("");
+			rows.push(Row(key: m.0 + "/" + name, group: m.0, cells: ["cpu." + name, n.groupAt(2).unwrap("")]));
+		}
+	}
+	return Ok(Rows(what: "features of the processor", columns: [column("Setting", Code), column("Variable in internal/cpu", Code)], rows: rows));
+}
+
+fn settingsRemoved(s: *Site) Result<Rows, string> {
+	val list = settingsBlock(s, "runtime/lib/internal/godebugs/table.gl", "\nvar Removed = List<RemovedInfo>([\n", "\n]);")?;
+	val src = sourceOf(s.root, "runtime/lib/internal/godebugs/table.gl")?;
+	var rows: List<Row> = [];
+	for l in list.lines() {
+		val m = regex.must(`^\t\{Name: "(\w+)", Removed: (\d+), Old: (.*)\}, +// Old: (.*)$`).find(l).okOr(`godebugs/table.gl: a line of another form: ${l}`)?;
+		// The values are those that the function compares with; the comment
+		// has to say the same.
+		var old = m.groupAt(3).unwrap("");
+		if regex.must(`^\w+$`).matches(old) {
+			val _, body = src.cut("\nfn " + old + "(s: string) bool").okOr(`godebugs/table.gl has no ${old}`)?;
+			old = body.lines().first().unwrap("");
+		}
+		val values = regex.must(`s == "(\w+)"`).findAll(old).map(v => v.groupAt(1).unwrap("")).collect();
+		if m.groupAt(4) != Some(text.join(values.map(v => `"${v}"`), " or ")) {
+			return Err(`godebugs/table.gl: ${m.groupAt(1).unwrap("")} is refused with ${values}, and its comment says ${m.groupAt(4).unwrap("")}`);
+		}
+		rows.push(Row(key: m.groupAt(1).unwrap(""), cells: [m.groupAt(1).unwrap(""), text.join(values, " or "), m.groupAt(2).unwrap("")]));
+	}
+	return Ok(Rows(what: "settings that are gone", columns: [column("Setting", Code), column("Refused with"), column("The number in the message", Number)], rows: rows));
+}
+
+fn settingsTraceback(s: *Site) Result<Rows, string> {
+	val arms = settingsBlock(s, settingsFile, "\t\tmatch level {\n", "\"wer\" =>")?;
+	var rows: List<Row> = [];
+	for l in arms.lines() {
+		if l.trim() == "" {
+			continue;
+		}
+		val m = regex.must(`^\t+((?:"\w*"(?: \| )?)+) => t = (.*),$`).find(l).okOr(`${settingsFile}: setTraceback has an arm of another form: ${l}`)?;
+		val word = regex.must(`"(\w+)"`).find(m.groupAt(1).unwrap("")).andThen(m => m.groupAt(1)).unwrap("");
+		val expr = m.groupAt(2).unwrap("");
+		val level = expr.cut(" << tracebackShift").map(c => c.0).unwrap("0");
+		rows.push(Row(key: word, cells: [word, level, if expr.contains("tracebackAll") { "all" } else { "the one that failed" }, if expr.contains("tracebackCrash") { "yes" } else { "" }, if m.groupAt(1).unwrap("").contains(`""`) { "yes" } else { "" }]));
+	}
+	return Ok(Rows(what: "values of GLOSS_TRACEBACK", columns: [column("Value", Code), column("Level", Number), column("Tasks shown"), column("Ends with a signal"), column("Without the variable")], rows: rows));
+}
+
+// settingsWaits is the reasons why a task waits, by their number.
+fn settingsWaits(s: *Site) Result<Rows, string> {
+	val src = sourceOf(s.root, settingsWaitsFile)?;
+	val strings = settingsBlock(s, settingsWaitsFile, "\nvar waitReasonStrings = Array<string, _>({\n", "\n});")?;
+	val running = settingsBlock(s, settingsWaitsFile, "\nvar isWaitingForSuspendG = ", "\n});")?;
+	val idle = settingsBlock(s, settingsWaitsFile, "\nvar isIdleInSynctest = ", "\n});")?;
+	var said: Map<string, string> = {};
+	for m in regex.must(`(?m)^\t(waitReason\w+): +"(.*)",`).findAll(strings) {
+		said[m.groupAt(1).unwrap("")] = m.groupAt(2).unwrap("");
+	}
+	val files = settingsSources(s)?;
+	var rows: List<Row> = [];
+	for m in regex.must(`(?m)^\t(waitReason\w+): waitReason = (\d+); *// "(.*)"$`).findAll(src) {
+		val name = m.groupAt(1).unwrap("");
+		if m.groupAt(2) != Some(fmt.sprint(len(rows))) || said.get(name) != m.groupAt(3) {
+			return Err(`${settingsWaitsFile}: ${name} has the number ${m.groupAt(2).unwrap("")} in place ${len(rows)}, and the text ${said.get(name).unwrap("none")}`);
+		}
+		val short = name.trimPrefix("waitReason");
+		val by = settingsUses(files, name, [fs.base(settingsWaitsFile)]);
+		rows.push(Row(key: short, cells: [fmt.sprint(len(rows)), short, said[name], if running.contains(name + ":") { "yes" } else { "" }, if idle.contains(name + ":") { "yes" } else { "" }, if by == "" { "nothing" } else { by }]));
+	}
+	if len(rows) != len(said) {
+		return Err(`${settingsWaitsFile}: ${len(rows)} reasons and ${len(said)} texts`);
+	}
+	return Ok(Rows(what: "reasons to wait", columns: [column("No.", Number), column("Reason", Code), column("In a traceback", Code), column("What the task waits for", Written), column("Still runs"), column("Idle for synctest"), column("Given by")], rows: rows));
+}
+
+// settingsRanks is the order of the locks: for each rank, those that may
+// be held when it is taken.
+fn settingsRanks(s: *Site) Result<Rows, string> {
+	val src = sourceOf(s.root, settingsRanksFile)?;
+	val names = settingsBlock(s, settingsRanksFile, "\nvar lockNames = ", "\n});")?;
+	val order = settingsBlock(s, settingsRanksFile, "\nvar lockPartialOrder: ", "\n});")?;
+	var number: Map<string, int> = {};
+	var ranks: List<string> = [];
+	for m in regex.must(`(?m)^\tlockRank(\w+): lockRank = (\d+);`).findAll(src) {
+		if m.groupAt(2) != Some(fmt.sprint(len(ranks))) {
+			return Err(`${settingsRanksFile}: ${m.groupAt(1).unwrap("")} is not the next number`);
+		}
+		number[m.groupAt(1).unwrap("")] = len(ranks);
+		ranks.push(m.groupAt(1).unwrap(""));
+	}
+	var held: Map<string, List<int>> = {};
+	for m in regex.must(`(?m)^\tlockRank(\w+): +\[(.*)\],`).findAll(order) {
+		held[m.groupAt(1).unwrap("")] = regex.must(`lockRank(\w+)`).findAll(m.groupAt(2).unwrap("")).map(h => number[h.groupAt(1).unwrap("")]).collect();
+	}
+	val locks = settingsLocks(s)?;
+	var rows: List<Row> = [];
+	for i, r in ranks.skip(1).collect() {
+		val n = i + 1;
+		val before = held.get(r).okOr(`${settingsRanksFile}: lockPartialOrder has no ${r}`)?;
+		val name = regex.must(`(?m)^\tlockRank${r}: +"(\w+)",`).find(names).andThen(m => m.groupAt(1)).okOr(`${settingsRanksFile}: ${r} has no name`)?;
+		// The page says that the list is whole: what may be held with a
+		// lock that may be held is there too, and no rank above.
+		for b in before {
+			if b > n || held[ranks[b]].any(h => !before.contains(h)) {
+				return Err(`${settingsRanksFile}: ${r} may be taken with ${ranks[b]} held, but not with all that this one may`);
+			}
+		}
+		rows.push(Row(key: name, cells: [fmt.sprint(n), name, text.join(locks.get(r).unwrap([]), ", "), settingsSpans(before)]));
+	}
+	return Ok(Rows(what: "ranks of locks", columns: [column("Rank", Number), column("Name", Code), column("Locks", Code), column("What it guards", Written), column("May be held already")], rows: rows));
+}
+
+// settingsLocks is the locks that get each rank.
+fn settingsLocks(s: *Site) Result<Map<string, List<string>>, string> {
+	var out: Map<string, List<string>> = {};
+	val add = (rank: string, file: string, lock: string) => {
+		val l = `${lock.trimPrefix("&")} (${file})`;
+		if !out.get(rank).unwrap([]).contains(l) {
+			out[rank] = out.get(rank).unwrap([]).concat([l]);
+		}
+	};
+	for f in settingsSources(s)? {
+		var of = "self"; // the type whose method it is
+		for l in f.1.lines() {
+			if val Some(m) = regex.must(`^impl(?:<.*?>)? (\w+)`).find(l) {
+				of = m.groupAt(1).unwrap("");
+			}
+			if !l.contains("lockRank") {
+				continue;
+			}
+			if val Some(m) = regex.must(`\b(?:lockInit|lockWithRank)\((.*), lockRank(\w+)\)`).find(l) {
+				add(m.groupAt(2).unwrap(""), f.0, regex.must(`\bself\b`).replace(m.groupAt(1).unwrap(""), of));
+			}
+			if val Some(m) = regex.must(`(\w+)\.init\(lockRank(\w+), lockRank(\w+), lockRank(\w+)\)`).find(l) {
+				val rw = m.groupAt(1).unwrap("");
+				add(m.groupAt(2).unwrap(""), f.0, rw + ", to read");
+				add(m.groupAt(3).unwrap(""), f.0, rw + ".rLock");
+				add(m.groupAt(4).unwrap(""), f.0, rw + ".wLock");
+			}
+		}
+	}
+	return Ok(out);
+}
+
+// settingsSpans writes a list of numbers: "1-3, 11".
+fn settingsSpans(list: List<int>) string {
+	var out: List<string> = [];
+	val ns = list.sortedBy((a, b) => a - b);
+	var i = 0;
+	for i < len(ns) {
+		var j = i;
+		for j + 1 < len(ns) && ns[j + 1] == ns[j] + 1 {
+			j++;
+		}
+		out.push(if j == i { fmt.sprint(ns[i]) } else if j == i + 1 { `${ns[i]}, ${ns[j]}` } else { `${ns[i]}-${ns[j]}` });
+		i = j + 1;
+	}
+	return if len(out) == 0 { "none" } else { text.join(out, ", ") };
+}
