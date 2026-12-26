@@ -1,0 +1,234 @@
+// Copyright 2019 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Prints asyncPreempt, which saves every register of a task that a
+// signal stopped, and loads them again: preempt_arm64.s, preempt_amd64.s.
+// With the word regs it prints the struct that holds the vector
+// registers, in preempt_arm64.gl and preempt_amd64.gl.
+
+import std.fmt;
+import std.os;
+import std.text;
+
+// A Saved is a register, or several that one instruction moves, with its
+// place and the instructions that store and load it.
+struct Saved {
+	store: string,
+	load: string,
+	regs: string,
+	at: int,
+}
+
+// A Layout gives out places, one after another.
+struct Layout {
+	size: int,
+	saved: List<Saved> = [],
+}
+
+impl Layout {
+	fn add(&self, store: string, load: string, regs: string, size: int) {
+		self.saved.push(Saved(store: store, load: load, regs: regs, at: self.size));
+		self.size += size;
+	}
+
+	// store and load go through the registers forwards and backwards.
+	fn store(self, base: string) {
+		for s in self.saved {
+			line(`${s.store} ${s.regs}, ${s.at}(${base})`);
+		}
+	}
+
+	fn load(self, base: string) {
+		for i in len(self.saved) {
+			val s = self.saved[len(self.saved) - 1 - i];
+			line(`${s.load} ${s.at}(${base}), ${s.regs}`);
+		}
+	}
+}
+
+fn line(s: string) {
+	fmt.println("\t" + s);
+}
+
+fn lines(s: string) {
+	for l in s.trim().lines() {
+		line(l.trim());
+	}
+}
+
+fn head(includes: List<string>) {
+	fmt.println();
+	for i in includes {
+		fmt.println(`#include "${i}"`);
+	}
+	fmt.println("\nTEXT ·asyncPreempt(SB),NOSPLIT|NOFRAME,$0-0");
+}
+
+fn arm64() {
+	head(["go_asm.h", "textflag.h"]);
+	// The general registers, two at a time, from 8(RSP) on: at 0(RSP) is
+	// the link register. Left out are R18, which belongs to the system,
+	// R27, which the assembler uses, R28, which holds the task, and R29
+	// and R30, which are saved as every function does.
+	var l = Layout(size: 8);
+	var free: List<int> = [];
+	for i in 27 {
+		if i != 18 {
+			free.push(i);
+		}
+	}
+	for var i = 0; i < len(free); i += 2 {
+		l.add("STP", "LDP", `(R${free[i]}, R${free[i + 1]})`, 16);
+	}
+	val flags = l.size;
+	val floats = flags + 8;
+	// The stack pointer is a multiple of 16.
+	val size = (floats + 8 + 15) / 16 * 16;
+	lines(`
+MOVD R30, ${-size}(RSP)
+SUB $${size}, RSP
+MOVD R29, -8(RSP)
+SUB $8, RSP, R29
+#ifdef GOOS_ios
+MOVD R30, (RSP)
+#endif
+// Save GPs`);
+	l.store("RSP");
+	lines(`
+MOVD NZCV, R0
+MOVD R0, ${flags}(RSP)
+MOVD FPSR, R0
+MOVD R0, ${floats}(RSP)
+// Save extended register state to p.xRegs.scratch
+MOVD g_m(g), R0
+MOVD m_p(R0), R0
+ADD $(p_xRegs+xRegPerP_scratch), R0, R0`);
+	val four = (i: int) => text.join([i, i + 1, i + 2, i + 3].map(n => `V${n}.B16`), ", ");
+	for var i = 0; i < 32; i += 4 {
+		line(`VST1.P [${four(i)}], 64(R0)`);
+	}
+	lines(`
+CALL ·asyncPreempt2(SB)
+// Restore non-GPs from *p.xRegs.cache
+MOVD g_m(g), R0
+MOVD m_p(R0), R0
+MOVD (p_xRegs+xRegPerP_cache)(R0), R0`);
+	for var i = 0; i < 32; i += 4 {
+		line(`VLD1.P 64(R0), [${four(i)}]`);
+	}
+	lines(`
+// Restore GPs
+MOVD ${floats}(RSP), R0
+MOVD R0, FPSR
+MOVD ${flags}(RSP), R0
+MOVD R0, NZCV`);
+	l.load("RSP");
+	// The signal handler has put the link register at the place above this
+	// frame, and the address to go on at in R30.
+	lines(`
+MOVD ${size}(RSP), R30
+MOVD -8(RSP), R29
+MOVD (RSP), R27
+ADD $${size + 16}, RSP
+RET (R27)`);
+}
+
+// vectors is the registers of one of the three sets that a processor may
+// have. All three put register i at 64 * i.
+fn vectors(move: string, letter: string, n: int) Layout {
+	var l = Layout(size: 0);
+	for i in n {
+		l.add(move, move, `${letter}${i}`, 64);
+	}
+	return l;
+}
+
+fn amd64() {
+	head(["go_asm.h", "go_tls.h", "asm_amd64.h", "textflag.h"]);
+	var l = Layout(size: 0);
+	for r in ["AX", "CX", "DX", "BX", "SI", "DI", "R8", "R9", "R10", "R11", "R12", "R13", "R14", "R15"] {
+		l.add("MOVQ", "MOVQ", r, 8);
+	}
+	val sse, avx2 = vectors("MOVUPS", "X", 16), vectors("VMOVDQU", "Y", 16);
+	var avx512 = vectors("VMOVDQU64", "Z", 32);
+	for i in 8 {
+		avx512.add("KMOVQ", "KMOVQ", `K${i}`, 8);
+	}
+	val sets = [("SSE", sse), ("AVX2", avx2), ("AVX512", avx512)];
+	val choose = (what: string) => lines(`
+#ifdef GOEXPERIMENT_simd
+CMPB internal∕cpu·X86+const_offsetX86HasAVX512(SB), $1
+JE ${what}AVX512
+CMPB internal∕cpu·X86+const_offsetX86HasAVX2(SB), $1
+JE ${what}AVX2
+#endif`);
+	lines(`
+PUSHQ BP
+MOVQ SP, BP
+// Save flags before clobbering them
+PUSHFQ
+// obj doesn't understand ADD/SUB on SP, but does understand ADJSP
+ADJSP $${l.size}
+// But vet doesn't know ADJSP, so suppress vet stack checking
+NOP SP
+// Save GPs`);
+	l.store("SP");
+	lines(`
+// Save extended register state to p.xRegs.scratch
+// Don't make assumptions about ABI register state. See mkpreempt.go
+get_tls(CX)
+MOVQ g(CX), R14
+MOVQ g_m(R14), AX
+MOVQ m_p(AX), AX
+LEAQ (p_xRegs+xRegPerP_scratch)(AX), AX`);
+	choose("save");
+	for s in sets {
+		fmt.println(`save${s.0}:`);
+		s.1.store("AX");
+		line("JMP preempt");
+	}
+	fmt.println("preempt:");
+	lines(`
+CALL ·asyncPreempt2(SB)
+// Restore non-GPs from *p.xRegs.cache
+MOVQ g_m(R14), AX
+MOVQ m_p(AX), AX
+MOVQ (p_xRegs+xRegPerP_cache)(AX), AX`);
+	choose("restore");
+	for s in sets {
+		fmt.println(`restore${s.0}:`);
+		s.1.load("AX");
+		line("JMP restoreGPs");
+	}
+	fmt.println("restoreGPs:");
+	line("// Restore GPs");
+	l.load("SP");
+	lines(`
+ADJSP $-${l.size}
+POPFQ
+POPQ BP
+RET`);
+}
+
+// registers is the struct for the largest set of a machine.
+fn registers(letter: string, bytes: int, masks: int) {
+	fmt.println("\nstruct xRegs {");
+	for i in 32 {
+		line(`pub ${letter}${i}: Array<byte, ${bytes}>,`);
+	}
+	for i in masks {
+		line(`pub K${i}: u64,`);
+	}
+	fmt.println("}");
+}
+
+fn main() {
+	match text.join(os.args(), " ") {
+		"arm64" => arm64(),
+		"amd64" => amd64(),
+		"arm64 regs" => registers("V", 16, 0),
+		"amd64 regs" => registers("Z", 64, 8),
+		_ => fmt.eprintln("preempt arm64|amd64 [regs]"),
+	}
+}

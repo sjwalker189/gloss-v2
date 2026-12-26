@@ -708,7 +708,7 @@ Structs, calls, strings, lists and interfaces turned into single words; argument
 *Sources:* `compiler/lib/backend/ssa/{decompose,expand_calls,softfloat,tuple}.gl`
 
 **4.14 The machine-independent rules** (required, L, 1 page)  
-The 1,656 general rules and 61 division rules by topic, with the idea behind each group and the few that are required because an operation has no machine form. 21 general rules and 8 division rules never apply in Gloss, most of them because they are for machines of 32 bits: `rules/README.md` names them.  
+The 1,656 general rules and 61 division rules by topic, with the idea behind each group and the few that are required because an operation has no machine form. 68 general rules (as written out) and 9 division rules never apply in Gloss, most of them because they are for machines of 32 bits; the reference pages mark them.  
 *Required or optional:* Most are speed.  
 *Test:* As 4.6; -d=ssa/opt/debug=2 names each rewrite.  
 *After:* 4.7, 4.13  

@@ -25,9 +25,9 @@ A whole vector, or the parts that a mask chooses. Zero vectors, and tests for ze
 
 ## Tests for a NaN, joined
 
-`VCMPP [3] x y` is true where `x` or `y` is a NaN, so two tests with an `or` are one. The two rules with `KANDB` and `KANDW` do the same for an `and`, which looks wrong, here and in Go. A rebuild should not copy them.
+`VCMPP [3] x y` is true where `x` or `y` is a NaN, so two tests with an `or` are one. The two rules with `KORB` and `KORW` do the same for tests that have been made into bit masks. Go has them for `KANDB` and `KANDW`, which is wrong: "both are NaNs" is another question.
 
-{{rules simdAMD64 | * :: (VPOR128 (VCMPP(S|D)128 [3] x x) :: (KANDW (VCMPPS512 [3] x x)}}
+{{rules simdAMD64 | * :: (VPOR128 (VCMPP(S|D)128 [3] x x) :: (KORW (VCMPPS512 [3] x x)}}
 
 ## Logic on masks
 
