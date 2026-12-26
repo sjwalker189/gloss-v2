@@ -1555,7 +1555,8 @@ at 0
 
 A `*T` points to a variable of type `T`. `&x` is a pointer to the
 variable, field or element `x`, and `&T(...)` makes a new value and
-points to it. `*p` is the variable pointed to; `p.f` and `p.m()` reach
+points to it, as `&` of any other expression that is no variable does
+(`&(a + b)`, `&f()`). `*p` is the variable pointed to; `p.f` and `p.m()` reach
 through the pointer without it. Pointers are compared with `==`: equal
 when they point to the same variable.
 

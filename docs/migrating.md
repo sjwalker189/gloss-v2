@@ -646,6 +646,17 @@ it says; each is an error now, or does what docs/reference.md says.
 - **`T(...v)`** of a field whose type is a union, or a `?*T`, that `v` has as
   a member's type or a `*T`, failed inside the compiler. It is an error,
   as for any field of another type: set the field after the spread.
+- **A constant with a fraction or an exponent** where an integer is expected
+  fits it, as any other constant does. `val b: u8 = 1e3` was 232.
+- **`&` of an expression that is no variable** (`&xs[1:]`, `&(clone xs)`,
+  `&a.(int)`) points to a new variable that holds its value, as `&f()` did.
+  It pointed to memory that held something else.
+- **An arm of a `match`** on a union is one of its types, and `Some(x) =>` or
+  `Colour.Red =>` there is an error, as a pattern `(a, b)` is where the
+  value is no tuple. They failed inside the compiler.
+- New: an enum's static functions can be called, `Colour.parse(s)`. A
+  default value of a generic struct's field may be `Some(3)`, which has
+  nothing of the struct's `T`. `*A | *B => ...` is an arm for two types.
 - New: a block that ends in `break;` or `continue;` needs no value in a
   `match` or an `if` that gives one, as an arm that leaves needs none. An
   arrow function may take any number of values, `(xs: ...int) => len(xs)`.
