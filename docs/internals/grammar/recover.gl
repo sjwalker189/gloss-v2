@@ -1,0 +1,874 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// A parser that goes on after a mistake: it follows recovery.ebnf, and
+// gloss.ebnf for the rules that are not there. It makes a tree of any
+// file, and a list of errors. The look-ahead rules are those of
+// lookahead.gl. pages/errors/ has in words what is done here.
+
+import std.cmd.glossc.syntax;
+import std.fmt;
+import std.text;
+
+// Step is what a Part of a rule is.
+enum Step {
+	Read, // a token of set, with the text word if that is not ""
+	Rule, // the rule n
+	Seq, // the kids in order
+	Alt, // the first of the kids that can start here
+	Maybe, // [ kid ]
+	Turns, // { kid } to kids[1], or for as long as it can start
+	Wrap, // ^Kind
+	Look, // <L7 kid>
+	Ask, // <word kid>
+	Peek, // &(kid)
+	With, // arm+(kid)
+	Say, // say "word"
+	SayAfter,
+	Skip,
+	Turn, // turn IDENT
+	Stuck,
+	Stop,
+	Set, // set word
+	Do, // a rule in words, by the name word
+}
+
+struct Part {
+	step: Step,
+	line: int,
+	kids: List<int> = [],
+	n: int = 0,
+	set: Kinds = Kinds(0, 0),
+	word: string = "",
+	spelling: string = "",
+	kind: int = -1,
+	split: bool = false,
+	negate: bool = false,
+	on: bool = false, // With: the switch's state. Stuck: again
+	first: Kinds = Kinds(0, 0), // what it can start with
+	empty: bool = false, // it may read nothing
+}
+
+struct RecoveryRule {
+	name: string,
+	kind: int,
+	part: bool,
+	body: int,
+	text: string,
+	line: int,
+	own: bool, // of recovery.ebnf
+}
+
+struct Recovery {
+	g: *Grammar,
+	parts: List<Part>,
+	rules: List<RecoveryRule>,
+	ruleIds: Map<string, int>,
+	sets: Map<string, Kinds>,
+}
+
+const everyKind = Kinds(lo: ^u64(0), hi: ^u64(0));
+
+// The switches that are asked by a name and are not a matter of tokens.
+const askedWords = ["bad", "unclosed", "declared", "group", "last", "attributes", "tagged"];
+
+// The rules that recovery.ebnf names and the page has in words.
+const wordRules = ["lastModifier", "pastRest"];
+
+// readRecovery reads recovery.ebnf over the grammar.
+fn readRecovery(src: string, g: *Grammar) Result<Recovery, string> {
+	var r = Recovery(g: g, parts: [], rules: [], ruleIds: {}, sets: {});
+	for name, set in g.sets {
+		r.sets[name] = set;
+	}
+	var texts: List<(string, int, bool)> = [];
+	var body = "";
+	var start = 0;
+	for i, line in (src + "\n--").split("\n").collect() {
+		if line.startsWith("\t") {
+			body += line + "\n";
+			continue;
+		}
+		if body != "" {
+			texts.push((body, start, true));
+			body = "";
+		}
+		if line.trim() == "" || line.startsWith("--") || line.startsWith("== ") {
+			continue;
+		}
+		body = line + "\n";
+		start = i + 1;
+	}
+	for rule in g.rules {
+		texts.push((rule.text, rule.line, false));
+	}
+	for t in texts {
+		val src, line, own = t;
+		val left, _ = src.cut("=").okOr(`recovery.ebnf:${line}: no =`)?;
+		if val Some(name) = left.trim().cutPrefix("set ") {
+			r.sets[name] = r.readSet(src.cut("=").unwrap(("", "")).1, line)?;
+			continue;
+		}
+		val name, kind = match left.cut(":") {
+			Some((n, k)) => (n.trim(), g.names.node(k.trim())),
+			None => (left.trim(), -1),
+		};
+		if r.ruleIds.get(name).isSome() {
+			if own {
+				return Err(`recovery.ebnf:${line}: a second rule ${name}`);
+			}
+			continue;
+		}
+		r.ruleIds[name] = len(r.rules);
+		r.rules.push(RecoveryRule(name: name, kind: kind, part: name[0] >= 'a', body: -1, text: src, line: line, own: own));
+	}
+	for i, rule in r.rules {
+		// (A mark, %base, is for the reader.)
+		var toks: List<Meta> = [];
+		for m in metaTokens(rule.text.cut("=").unwrap(("", "")).1, rule.line)? {
+			if len(toks) > 0 && toks[len(toks) - 1].kind == "%" {
+				toks[len(toks) - 1] = m;
+				_ = toks.pop();
+				continue;
+			}
+			toks.push(m);
+		}
+		var p = RecoveryParser(r: &r, toks: toks, pos: 0);
+		r.rules[i].body = p.alternatives().mapErr(e => (if rule.own { "recovery.ebnf: " } else { "gloss.ebnf: " }) + e)?;
+		if !p.at("end") {
+			return Err(`${rule.name}, line ${rule.line}: ${p.toks[p.pos].text} is left over`);
+		}
+	}
+	r.workOut();
+	return Ok(r);
+}
+
+impl Recovery {
+	fn add(&self, p: Part) int {
+		self.parts.push(p);
+		return len(self.parts) - 1;
+	}
+
+	fn readSet(self, src: string, line: int) Result<Kinds, string> {
+		var out = Kinds(0, 0);
+		for m in metaTokens(src, line)? {
+			if m.kind == "end" {
+				break;
+			}
+			out = out.with(match m.kind {
+				"token" => Kinds.of(self.g.kindOf(m.text)),
+				_ => self.sets.get(m.text).unwrap(Kinds.of(self.g.names.token(m.text))),
+			});
+		}
+		return Ok(out);
+	}
+
+	fn workOut(&self) {
+		var changed = true;
+		for changed {
+			changed = false;
+			for i, p in self.parts {
+				var first = Kinds(0, 0);
+				var empty = true;
+				match p.step {
+					Read => {
+						first = p.set;
+						empty = false;
+					},
+					Rule => {
+						val b = self.parts[self.rules[p.n].body];
+						first = b.first;
+						empty = b.empty;
+					},
+					Seq => for k in p.kids {
+						if empty {
+							first = first.with(self.parts[k].first);
+							empty = self.parts[k].empty;
+						}
+					},
+					Alt => {
+						empty = false;
+						for k in p.kids {
+							first = first.with(self.parts[k].first);
+							empty = empty || self.parts[k].empty;
+						}
+					},
+					Maybe | Turns => first = self.parts[p.kids[0]].first,
+					With => {
+						first = self.parts[p.kids[0]].first;
+						empty = self.parts[p.kids[0]].empty;
+					},
+					Say | SayAfter | Skip | Turn | Do => {
+						first = everyKind;
+						empty = false;
+					},
+					_ => {},
+				}
+				if first != p.first || empty != p.empty {
+					self.parts[i].first = first;
+					self.parts[i].empty = empty;
+					changed = true;
+				}
+			}
+		}
+	}
+}
+
+struct RecoveryParser {
+	r: *Recovery,
+	toks: List<Meta>,
+	pos: int,
+}
+
+impl RecoveryParser {
+	fn at(self, kind: string) bool { self.toks[self.pos].kind == kind }
+
+	fn atName(self, name: string) bool { self.at("name") && self.toks[self.pos].text == name }
+
+	fn next(&self) Meta {
+		self.pos++;
+		return self.toks[self.pos - 1];
+	}
+
+	fn eat(&self, kind: string) bool {
+		if self.at(kind) {
+			self.pos++;
+			return true;
+		}
+		return false;
+	}
+
+	fn expect(&self, kind: string) Result<Meta, string> {
+		val m = self.toks[self.pos];
+		if m.kind != kind {
+			return Err(`line ${m.line}: ${m.text} where ${kind} should be`);
+		}
+		return Ok(self.next());
+	}
+
+	fn alternatives(&self) Result<int, string> {
+		val line = self.toks[self.pos].line;
+		var kids = [self.sequence()?];
+		for self.eat("|") {
+			kids.push(self.sequence()?);
+		}
+		return Ok(if len(kids) == 1 { kids[0] } else { self.r.add(Part(step: Step.Alt, line: line, kids: kids)) });
+	}
+
+	fn sequence(&self) Result<int, string> {
+		val line = self.toks[self.pos].line;
+		var kids: List<int> = [];
+		for !["|", ")", "]", "}", "end", ">"].contains(self.toks[self.pos].kind) {
+			var item = self.one()?;
+			if self.at("**") || self.at("++") {
+				// X ** "," is { X ( "," | stop ) }, and with ++ the first X
+				// is wanted.
+				val op = self.next().kind;
+				_ = self.expect("token")?;
+				var to: List<int> = [];
+				if self.atName("to") {
+					self.pos++;
+					to.push(self.one()?);
+				}
+				var turn = [item];
+				if self.atName("stuck") {
+					turn.push(self.one()?);
+				}
+				val comma = self.r.add(Part(step: Step.Read, line: line, set: Kinds.of(self.r.g.comma), spelling: `","`));
+				turn.push(self.r.add(Part(step: Step.Alt, line: line, kids: [comma, self.r.add(Part(step: Step.Stop, line: line))])));
+				val once = self.r.add(Part(step: Step.Seq, line: line, kids: turn));
+				if op == "++" {
+					return Err(`line ${line}: ++ is not for a parser that goes on`);
+				}
+				item = self.r.add(Part(step: Step.Turns, line: line, kids: [once].concat(to)));
+			}
+			kids.push(item);
+		}
+		return Ok(self.r.add(Part(step: Step.Seq, line: line, kids: kids)));
+	}
+
+	fn message(&self) Result<string, string> { Ok((self.expect("token")?).text) }
+
+	fn one(&self) Result<int, string> {
+		val m = self.next();
+		val line = m.line;
+		val names = self.r.g.names;
+		var item = -1;
+		match m.kind {
+			"token" => item = self.r.add(Part(step: Step.Read, line: line, set: Kinds.of(self.r.g.kindOf(m.text)), spelling: m.text)),
+			"word" => item = self.r.add(Part(step: Step.Read, line: line, set: Kinds.of(self.r.g.ident), word: m.text)),
+			"~" => {
+				val t = self.expect("token")?;
+				var set = Kinds.of(self.r.g.kindOf(t.text));
+				for longer in if t.text == ">" { [">>", ">=", ">>="] } else { ["??"] } {
+					set = set.with(Kinds.of(self.r.g.kindOf(longer)));
+				}
+				item = self.r.add(Part(step: Step.Read, line: line, n: self.r.g.kindOf(t.text), set: set, split: true));
+			},
+			"(" => {
+				item = self.alternatives()?;
+				self.expect(")")?;
+			},
+			"[" => {
+				val x = self.alternatives()?;
+				self.expect("]")?;
+				return Ok(self.r.add(Part(step: Step.Maybe, line: line, kids: [x])));
+			},
+			"{" => {
+				var kids = [self.alternatives()?];
+				self.expect("}")?;
+				if self.atName("to") {
+					self.pos++;
+					kids.push(self.one()?);
+				}
+				return Ok(self.r.add(Part(step: Step.Turns, line: line, kids: kids)));
+			},
+			"^" => return Ok(self.r.add(Part(step: Step.Wrap, line: line, n: names.node((self.expect("name")?).text)))),
+			"&" | "!" => {
+				self.expect("(")?;
+				val x = self.alternatives()?;
+				self.expect(")")?;
+				return Ok(self.r.add(Part(step: Step.Peek, line: line, kids: [x], negate: m.kind == "!")));
+			},
+			"<" => {
+				val not = self.eat("!");
+				val name = (self.expect("name")?).text;
+				var p = Part(step: Step.Ask, line: line, negate: not, word: name);
+				if name[0] == 'L' {
+					p.step = Step.Look;
+					p.n = int.parse(name[1:]).mapErr(e => `line ${line}: ${name}`)?;
+				} else if !askedWords.contains(name) && !self.r.g.switches.contains(name) {
+					return Err(`line ${line}: no question ${name}`);
+				}
+				if !self.at(">") {
+					p.kids.push(self.alternatives()?);
+				}
+				self.expect(">")?;
+				return Ok(self.r.add(p));
+			},
+			"name" => {
+				if m.text == "say" {
+					val after = self.atName("after");
+					if after {
+						self.pos++;
+					}
+					return Ok(self.r.add(Part(step: if after { Step.SayAfter } else { Step.Say }, line: line, word: self.message()?)));
+				}
+				if m.text == "skip" {
+					return Ok(self.r.add(Part(step: Step.Skip, line: line, word: self.message()?)));
+				}
+				if m.text == "stuck" {
+					val word = self.message()?;
+					val again = self.atName("again");
+					if again {
+						self.pos++;
+					}
+					return Ok(self.r.add(Part(step: Step.Stuck, line: line, word: word, on: again)));
+				}
+				if m.text == "stop" {
+					return Ok(self.r.add(Part(step: Step.Stop, line: line)));
+				}
+				if m.text == "turn" {
+					return Ok(self.r.add(Part(step: Step.Turn, line: line, n: names.token((self.expect("name")?).text))));
+				}
+				if m.text == "set" {
+					return Ok(self.r.add(Part(step: Step.Set, line: line, word: (self.expect("name")?).text)));
+				}
+				if self.at("+") || self.at("-") {
+					val on = self.next().kind == "+";
+					return Ok(self.r.add(Part(step: Step.With, line: line, word: m.text, on: on, kids: [self.one()?])));
+				}
+				if val Some(set) = self.r.sets.get(m.text) {
+					item = self.r.add(Part(step: Step.Read, line: line, set: set));
+				} else if val Some(n) = self.r.ruleIds.get(m.text) {
+					item = self.r.add(Part(step: Step.Rule, line: line, n: n));
+				} else if wordRules.contains(m.text) {
+					return Ok(self.r.add(Part(step: Step.Do, line: line, word: m.text)));
+				} else if m.text == "ANY" {
+					item = self.r.add(Part(step: Step.Read, line: line, set: everyKind, spelling: "ANY"));
+				} else if m.text.toUpper() == m.text {
+					item = self.r.add(Part(step: Step.Read, line: line, set: Kinds.of(names.token(m.text))));
+				} else {
+					return Err(`line ${line}: no rule or set ${m.text}`);
+				}
+			},
+			_ => return Err(`line ${line}: ${m.text} is not of the notation`),
+		}
+		if self.eat("/") {
+			val name = (self.expect("name")?).text;
+			val kind = names.token(name);
+			names.written[kind] = name;
+			self.retag(item, kind);
+		}
+		return Ok(item);
+	}
+
+	fn retag(&self, item: int, kind: int) {
+		self.r.parts[item].kind = kind;
+		for k in self.r.parts[item].kids {
+			self.retag(k, kind);
+		}
+	}
+}
+
+// A Fault is an error: a message, and the offset of its place.
+struct Fault {
+	at: int,
+	message: string,
+}
+
+// How a part ended: Go on with the next, begin the Next turn, or End the loop.
+enum Went { On, Next, End }
+
+// A Recoverer reads a file. It uses a Reader for its tokens, its place, its
+// tree and the look-ahead rules.
+struct Recoverer {
+	r: *Recovery,
+	in: Reader,
+	lexical: List<syntax.LexError>,
+	faults: List<Fault> = [],
+	on: Map<string, bool> = {}, // the switches that no look-ahead rule asks
+	groupEnd: int = -1, // where the last group ended
+	names: List<string> = [], // for name+
+	body: string = "", // the name of the function whose body is read
+	bodyAt: int = 0,
+	named: string = "", // the name of the function that is being read
+	turnAt: (int, int) = (-1, -1), // the place where this turn began
+	taken: List<bool>, // the parts that were chosen or said something
+	broken: List<string> = [], // what is wrong with the rules themselves
+}
+
+fn newRecoverer(r: *Recovery, src: string) Recoverer {
+	val tokens, lexical = syntax.scan(src);
+	return Recoverer(r: r, in: newReader(r.g, src, tokensOf(r.g.names, src, tokens)), lexical: lexical, taken: make(List<bool>, len(r.parts)));
+}
+
+impl Recoverer {
+	// readFile reads the file, and puts the lexer's errors among its own.
+	fn readFile(&self) {
+		val root = self.r.rules[self.r.ruleIds["SourceFile"]];
+		_ = self.read(root.body, 0);
+		self.in.finish(root.kind, 0);
+		self.in.tree.branches[len(self.in.tree.branches) - 1].start = 0;
+		self.in.tree.branches[len(self.in.tree.branches) - 1].end = len(self.in.src);
+		if len(self.lexical) > 0 {
+			for e in self.lexical {
+				self.faults.push(Fault(at: int(e.start), message: e.message));
+			}
+			self.faults.sortBy((a, b) => a.at - b.at);
+		}
+	}
+
+	fn here(self) Tok { self.in.toks[self.in.pos] }
+
+	fn place(self) (int, int) { (self.in.pos, self.here().start) }
+
+	// atBad reports whether the token here is an Error that the lexer has a
+	// message for.
+	fn atBad(self) bool {
+		val t = self.here();
+		return self.in.is(0, "ERROR") && self.lexical.any(e => int(e.start) >= t.start && int(e.start) < t.end);
+	}
+
+	fn say(&self, message: string) {
+		val at = self.here().start;
+		if !self.atBad() && self.faults.last().map(f => f.at) != Some(at) {
+			self.faults.push(Fault(at: at, message: message));
+		}
+	}
+
+	fn sayAfter(&self, message: string) {
+		if len(self.in.tree.leaves) == 0 {
+			self.say(message);
+		} else if !self.atBad() {
+			val end = self.in.tree.leaves[len(self.in.tree.leaves) - 1].end;
+			self.faults.push(Fault(at: end, message: message));
+		}
+	}
+
+	fn skip(&self, message: string) {
+		self.say(message);
+		val from = len(self.in.tree.pending);
+		if !self.in.isEnd(0) {
+			self.in.leaf(self.here().kind);
+		}
+		self.in.finish(self.r.g.names.node("Error"), from);
+	}
+
+	// filled puts what a hole stands for into a message.
+	fn filled(self, message: string) string {
+		if !message.contains("‹") {
+			return message;
+		}
+		return message
+			.replace("‹here›", self.in.textAt(0))
+			.replace("‹last›", if self.in.pos > 0 { self.in.textAt(-1) } else { "" })
+			.replace("‹next›", if self.in.at(0, "fn") { self.in.textAt(1) } else { "" })
+			.replace("‹name›", self.names.last().unwrap(""))
+			.replace("‹tag›", self.in.tags.last().unwrap(""))
+			.replace("‹body›", self.body)
+			.replace("‹line›", fmt.sprint(self.in.src[:self.bodyAt].count("\n") + 1));
+	}
+
+	fn can(&self, i: int) bool {
+		val p = &self.r.parts[i];
+		if !p.empty && !p.first.has(self.here().kind) {
+			return false;
+		}
+		return self.starts(i) != 0;
+	}
+
+	// starts returns 2 if the part does something here, 1 if it
+	// may be passed over, and 0 if it cannot stand here.
+	fn starts(&self, i: int) int {
+		val p = &self.r.parts[i];
+		match p.step {
+			Read => return if p.set.has(self.here().kind) && (p.spelling != "ANY" || !self.in.isEnd(0)) && (p.word == "" || p.word == self.in.textAt(0)) { 2 } else { 0 },
+			Rule => return self.starts(self.r.rules[p.n].body),
+			Seq => {
+				for k in p.kids {
+					val s = self.starts(k);
+					if s != 1 {
+						return s;
+					}
+				}
+				return 1;
+			},
+			Alt => {
+				var best = 0;
+				for k in p.kids {
+					if self.r.parts[k].empty || self.r.parts[k].first.has(self.here().kind) {
+						val s = self.starts(k);
+						if s != 0 {
+							return s;
+						}
+					}
+				}
+				return best;
+			},
+			Maybe | Turns => return if self.r.parts[p.kids[0]].first.has(self.here().kind) && self.starts(p.kids[0]) == 2 { 2 } else { 1 },
+			Look | Ask | Peek => return if self.holds(p) { 1 } else { 0 },
+			With => {
+				val was = self.flag(p.word);
+				self.setFlag(p.word, p.on);
+				val s = self.starts(p.kids[0]);
+				self.setFlag(p.word, was);
+				return s;
+			},
+			Wrap | Set | Stop | Stuck => return 1,
+			Say | SayAfter | Skip | Turn | Do => return 2,
+		}
+	}
+
+	fn flag(self, name: string) bool {
+		return match self.r.g.switches.indexOf(name) {
+			Some(i) => self.in.switches[i],
+			None => self.on.get(name).unwrap(false),
+		};
+	}
+
+	fn setFlag(&self, name: string, on: bool) {
+		match self.r.g.switches.indexOf(name) {
+			Some(i) => self.in.switches[i] = on,
+			None => self.on[name] = on,
+		}
+	}
+
+	fn holds(&self, p: *Part) bool {
+		val yes = match p.step {
+			Peek => self.peek(p.kids[0], 0) >= 0,
+			Look => if p.n == 2 { self.peek(p.kids[0], self.in.pastModifiers()) >= 0 } else { self.in.look(p.n, None) },
+			_ => match p.word {
+				"bad" => self.atBad(),
+				"group" => self.groupEnd == self.in.pos,
+				"tagged" => self.in.tags.last().unwrap("") != "",
+				"attributes" => self.modifiers().any(m => !m),
+				"last" => self.modifiers().last() == Some(true) && self.peek(p.kids[0], self.in.pastModifiers() - 1) >= 0,
+				_ => self.flag(p.word),
+			},
+		};
+		return yes != p.negate;
+	}
+
+	// modifiers says for each token that look-ahead rule 2 steps over
+	// whether it is a modifier. (The others are of attributes.)
+	fn modifiers(self) List<bool> {
+		var out: List<bool> = [];
+		val end = self.in.pastModifiers();
+		for len(out) < end {
+			if self.in.at(len(out), "@") {
+				val to = self.attributeEnd(len(out));
+				for len(out) < min(to, end) {
+					out.push(false);
+				}
+			} else {
+				out.push(true);
+			}
+		}
+		return out;
+	}
+
+	// attributeEnd returns the place after the attribute at the nth token.
+	fn attributeEnd(self, n: int) int {
+		var i = n + 1;
+		if self.in.in(i, "Word") {
+			i++;
+		}
+		if self.in.at(i, "(") {
+			val end = self.in.close(i, "(", ")");
+			i = if end < 0 { len(self.in.toks) } else { end + 1 };
+		}
+		return i;
+	}
+
+	fn peek(&self, i: int, n: int) int {
+		val p = &self.r.parts[i];
+		match p.step {
+			Read => return if p.set.has(self.in.kindAt(n)) && (p.word == "" || p.word == self.in.textAt(n)) { n + 1 } else { -1 },
+			Rule => return self.peek(self.r.rules[p.n].body, n),
+			Seq => {
+				var at = n;
+				for k in p.kids {
+					at = self.peek(k, at);
+					if at < 0 {
+						return -1;
+					}
+				}
+				return at;
+			},
+			Alt => {
+				for k in p.kids {
+					val at = self.peek(k, n);
+					if at >= 0 {
+						return at;
+					}
+				}
+				return -1;
+			},
+			Maybe => {
+				val at = self.peek(p.kids[0], n);
+				return if at >= 0 { at } else { n };
+			},
+			Turns => {
+				var at = n;
+				for {
+					val next = self.peek(p.kids[0], at);
+					if next < 0 {
+						return at;
+					}
+					at = next;
+				}
+			},
+			Peek => return if (self.peek(p.kids[0], n) >= 0) != p.negate { n } else { -1 },
+			Ask => return if self.flag(p.word) != p.negate { n } else { -1 },
+			_ => panic(fmt.sprintf("recovery.ebnf:%d: this cannot stand in &( )", p.line)),
+		}
+	}
+
+	// read does what the part says. base is the place in pending where the
+	// rule began.
+	fn read(&self, i: int, base: int) Went {
+		val p = &self.r.parts[i];
+		match p.step {
+			Read => self.token(i, p),
+			Rule => return self.rule(p.n, base),
+			Seq => for k in p.kids {
+				val went = self.read(k, base);
+				if went != Went.On {
+					return went;
+				}
+			},
+			Alt => {
+				for k in p.kids {
+					if self.can(k) {
+						self.taken[k] = true;
+						return self.read(k, base);
+					}
+				}
+				self.broken.push(`line ${p.line}: nothing is said when no choice can start, at ${self.in.textAt(0)}`);
+			},
+			Maybe => if self.starts(i) == 2 {
+				self.taken[i] = true;
+				return self.read(p.kids[0], base);
+			},
+			Turns => self.turns(i, p, base),
+			Wrap => self.in.finish(p.n, base),
+			Look | Ask | Peek => if !self.holds(p) {
+				self.broken.push(`line ${p.line}: a question in the middle of a rule is answered no`);
+			},
+			With => return self.with(p, base),
+			Say => {
+				self.taken[i] = true;
+				self.say(self.filled(p.word));
+			},
+			SayAfter => {
+				self.taken[i] = true;
+				self.sayAfter(p.word);
+			},
+			Skip => {
+				self.taken[i] = true;
+				self.skip(p.word);
+			},
+			Turn => {
+				val t = self.here();
+				self.in.toks[self.in.pos] = Tok(kind: p.n, start: t.start, end: t.end);
+			},
+			Stuck => if self.place() == self.turnAt {
+				self.taken[i] = true;
+				self.skip(p.word);
+				if p.on {
+					return Went.Next;
+				}
+			},
+			Stop => return Went.End,
+			Set => if p.word == "group" {
+				self.groupEnd = self.in.pos;
+			} else {
+				self.setFlag(p.word, true);
+			},
+			Do => if p.word == "lastModifier" {
+				self.lastModifier();
+			} else {
+				self.pastRest();
+			},
+		}
+		return Went.On;
+	}
+
+	fn rule(&self, n: int, base: int) Went {
+		val rule = &self.r.rules[n];
+		if rule.name == "fnName" {
+			val at = self.in.pos;
+			_ = self.read(rule.body, base);
+			self.named = if self.in.pos > at { self.in.textAt(-1) } else { "" };
+			return Went.On;
+		}
+		if rule.part {
+			return self.read(rule.body, base);
+		}
+		val from = len(self.in.tree.pending);
+		val named = self.named;
+		_ = self.read(rule.body, from);
+		self.named = named;
+		if rule.kind >= 0 {
+			self.in.finish(rule.kind, from);
+		}
+		return Went.On;
+	}
+
+	fn token(&self, i: int, p: *Part) {
+		val t = self.here();
+		if p.spelling == "ANY" {
+			if !self.in.isEnd(0) {
+				self.in.leaf(if p.kind >= 0 { p.kind } else { t.kind });
+			}
+			return;
+		}
+		if !p.set.has(t.kind) || p.word != "" && p.word != self.in.textAt(0) {
+			if p.spelling == "" {
+				self.broken.push(`line ${p.line}: a token is missing at ${self.in.textAt(0)}, and nothing says how it is called`);
+			}
+			self.taken[i] = true;
+			self.say("expected `" + p.spelling + "`");
+			return;
+		}
+		if p.split && t.end - t.start > 1 {
+			val rest = self.r.g.kindOf(self.in.src[t.start + 1:t.end]);
+			self.in.toks[self.in.pos] = Tok(kind: rest, start: t.start + 1, end: t.end);
+			self.in.tree.push(Tok(kind: if p.kind >= 0 { p.kind } else { p.n }, start: t.start, end: t.start + 1));
+			return;
+		}
+		self.in.leaf(if p.kind >= 0 { p.kind } else { t.kind });
+	}
+
+	fn turns(&self, i: int, p: *Part, base: int) {
+		val outer = self.turnAt;
+		for {
+			if len(p.kids) > 1 {
+				if self.in.isEnd(0) || self.can(p.kids[1]) {
+					break;
+				}
+			} else if self.starts(i) != 2 {
+				break;
+			}
+			self.taken[i] = true;
+			self.turnAt = self.place();
+			val began = self.turnAt;
+			val went = self.read(p.kids[0], base);
+			self.turnAt = began;
+			if went == Went.End {
+				break;
+			}
+			if self.place() == began {
+				self.broken.push(`line ${p.line}: a turn that reads nothing, at ${self.in.textAt(0)}`);
+				break;
+			}
+		}
+		self.turnAt = outer;
+	}
+
+	fn with(&self, p: *Part, base: int) Went {
+		match p.word {
+			"label" => self.in.labels.push(self.in.textAt(0)),
+			"tag" => self.in.tags.push(if self.in.is(0, "ELEMENTIDENT") { self.in.textAt(0) } else { "" }),
+			"name" => self.names.push(self.in.textAt(0)),
+			_ => {},
+		}
+		val was = self.flag(p.word);
+		val body, bodyAt = self.body, self.bodyAt;
+		if p.word == "body" {
+			// (The name is the token that was read as the function's.)
+			self.body = self.named;
+			self.bodyAt = self.here().start;
+			self.setFlag("unclosed", false);
+		}
+		self.setFlag(p.word, if p.word == "body" { self.body != "" } else { p.on });
+		val went = self.read(p.kids[0], base);
+		self.setFlag(p.word, was);
+		match p.word {
+			"label" => _ = self.in.labels.pop(),
+			"tag" => _ = self.in.tags.pop(),
+			"name" => _ = self.names.pop(),
+			"body" => {
+				self.body, self.bodyAt = body, bodyAt;
+				self.setFlag("unclosed", false);
+			},
+			_ => {},
+		}
+		return went;
+	}
+
+	// lastModifier reads the modifiers and attributes before a field that
+	// the last of them names, and that name.
+	fn lastModifier(&self) {
+		var left = self.in.pastModifiers();
+		for left > 1 {
+			if self.in.at(0, "@") {
+				left -= self.attributeEnd(0);
+				_ = self.rule(self.r.ruleIds["DeclAttribute"], 0);
+				continue;
+			}
+			left--;
+			self.in.leaf(self.here().kind);
+		}
+		if !self.in.isEnd(0) {
+			self.in.leaf(self.r.g.ident);
+		}
+	}
+
+	// pastRest reads up to the , or the ] that ends the entry of a pattern.
+	fn pastRest(&self) {
+		var depth = 0;
+		for !self.in.isEnd(0) && !(depth == 0 && (self.in.at(0, ",") || self.in.at(0, "]"))) {
+			if self.in.at(0, "(") || self.in.at(0, "[") {
+				depth++;
+			} else if self.in.at(0, ")") || self.in.at(0, "]") {
+				depth--;
+			}
+			self.in.leaf(self.here().kind);
+		}
+	}
+}
