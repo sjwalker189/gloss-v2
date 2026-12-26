@@ -32,9 +32,11 @@ The name of a setting is always that of its field in small letters. The type of 
 | --- | --- | --- |
 | `bool` | a switch | `-pack`, or `-pack=false`. The value is one of `1 t T true TRUE True` or `0 f F false FALSE False` |
 | `CountFlag` | a count | `-m` adds 1, and so does `-m=true`. `-m=3` sets it, `-m=false` sets it to 0. The value has decimal digits, with a `+` or `-` before them or none |
-| `int` | a number | `-c=4` or `-c 4`. The value is written as in Gloss: `0x1f`, `0b11`, `0o17`, `1_000`; and `017` is 15 |
+| `int` | a number | `-c=4` or `-c 4`. The value is written as in Gloss: `0x1f`, `0b11`, `0o17`, `1_000`; and `017` is 15. It may have a `+` or `-` before it |
 | `string` | a text | `-o x.a` or `-o=x.a` |
 | `fn(string)` | an action | as a text. The function is called at once with the value |
+
+Every number has to fit into 64 bits with a sign. A switch that is not given is off, a number 0 and a text empty, but for `-c`, which is the number of processors, `-gendwarfinl`, which is 2, and `-dwarf`, `-dwarflocationlists`, `-dwarfbasentries` (not on macOS) and `-wb`, which are on. A text that is given and empty, `-o=`, is the same as none.
 
 A pointer to one of the first four is the same, and says that the value is kept elsewhere: `-p` in the link context, for example. You need no reflection for this. A table with a name, a kind, a place and a text does as well, if one thing is certain: that the compiler stops when a flag has no words of help.
 
@@ -44,7 +46,7 @@ The arguments are read twice. The front end comes first, with a loop of its own 
 
 ## Arguments from a file
 
-An argument `@FILE` stands for the words in that file, and among these may be another `@FILE`. This is done before all else, for a system does not take command lines of any length.
+An argument `@FILE` stands for the words in that file, and among these may be another `@FILE`. This is done before all else, for a system does not take command lines of any length. A file that cannot be read ends the compiler.
 
 The words are split as a shell would, with fewer rules. A **space** here is a blank, a tab, a line feed or a carriage return. A line break is a line feed, or a carriage return with a line feed behind it.
 
@@ -116,33 +118,36 @@ the arguments that are left are the files
 - The value of any other flag is taken whatever it looks like. `-o -S` writes to the file `-S`.
 - The first file ends the flags. After it `-S` is a file too.
 - A flag may be there twice. The last one counts, or for a count, both. Each `-I` adds a directory, but for an empty one.
-- `-help` is no flag, and prints the help without a message. `-h` is one: it stops the compiler at its first error.
+- `-help` is no flag, and prints the help without a message, with the status 2. `-h` is one: it stops the compiler at its first error.
+- `-V` is a switch that acts at once: `glossc version` and the version are printed, and the status is 0. Nothing after it is read, and an error before it comes first. [[What `-V=full` adds => B.2]] is for the build command.
 
-What is wrong with a value is said in one of two ways:
+A command line that cannot be read ends with the status 2: the line about it, and then the help. One that can be read and makes no sense ends with 1, and one line. (A program that is wrong gives 2 as well.) A pattern [for a hash](search.md#the-pattern) that is wrong counts as a fault of the compiler, with 3.
 
 {{check backend-refused}}
 | Command line | The first line that is printed | Status |
 | --- | --- | --- |
+| `---S x` | `bad flag syntax: ---S` | 2 |
+| `-nosuch x` | `flag provided but not defined: -nosuch` | 2 |
+| `-o` | `flag needs an argument: -o` | 2 |
 | `-pack=yes x` | `invalid boolean value "yes" for -pack: parse error` | 2 |
 | `-m=x x` | `invalid boolean value "x" for -m: invalid count "x"` | 2 |
 | `-m=0x2 x` | `invalid boolean value "0x2" for -m: invalid count "0x2"` | 2 |
 | `-c=four x` | `invalid value "four" for flag -c: parse error` | 2 |
 | `-c=08 x` | `invalid value "08" for flag -c: parse error` | 2 |
 | `-c=99999999999999999999 x` | `invalid value "99999999999999999999" for flag -c: value out of range` | 2 |
-| `-nosuch x` | `flag provided but not defined: -nosuch` | 2 |
-| `---S x` | `bad flag syntax: ---S` | 2 |
-| `-o` | `flag needs an argument: -o` | 2 |
 | `-d=nosuch=1 x` | `invalid value "nosuch=1" for flag -d: unknown debug key nosuch` | 2 |
+| `-pack` | `usage: compile [options] file.go...` | 2 |
+| `@nosuch x` | `open nosuch: no such file or directory` | 1 |
 | `-d=nil= x` | `compile: invalid debug value nil` | 1 |
 | `-env=X x` | `compile: -env argument must be of the form key=value` | 1 |
 | `-importcfg=nosuch x` | `compile: -importcfg: open nosuch: no such file or directory` | 1 |
 | `-c=0 x` | `compile: -c must be at least 1, got 0` | 1 |
 | `-race -msan x` | `compile: cannot use both -race and -msan` | 1 |
 | `-spectre=index x` | `compile: GOARCH=arm64 does not support -spectre=index` | 1 |
-| `-spectre=foo x` | `compile: unknown setting -spectre=foo` | 1 |
-| `-pack` | `usage: compile [options] file.go...` | 2 |
+| `-spectre=index,foo x` | `compile: unknown setting -spectre=foo` | 1 |
+| `-d=fmahash=zz x` | `<unknown line number>: internal compiler error: fmahash: invalid pattern syntax: zz (please report)` | 3 |
 
-A status of 2 is for a command line that cannot be read, and 1 for one that can be read and makes no sense. A program that is wrong gives 2 as well.
+Texts in these lines are quoted as [in a listing](listing.md#texts).
 
 ## The settings of -d
 
@@ -159,7 +164,8 @@ for one in the value, split at each ",":
             it is value, or empty
         else if one has no "=" or ":":
             it is 1
-        else if value is a decimal number:
+        else if value is a decimal number,
+                with a sign or without:
             it is that number
         else:
             stop: invalid debug value name
@@ -173,9 +179,9 @@ for one in the value, split at each ",":
         wrong: unknown debug key name
 ```
 
-`together` is yes at the start. It says whether functions may be [compiled side by side](#one-function-at-a-time). A setting has a mark for it, `concurrent:"ok"`, which its author has to put there, so that a forgotten mark costs time and not a wrong listing.
+`together` is yes at the start. It says whether the settings allow that functions are [compiled side by side](#one-function-at-a-time). A setting has a mark for it, `concurrent:"ok"`, which its author has to put there, so that a forgotten mark costs time and not a wrong listing.
 
-The settings [of a pass](../ref/flags.md#the-settings-of-the-passes) are handed to the SSA passes, which know their own names: `ssa/PASS/FLAG=VALUE`.
+The settings [of a pass](../ref/flags.md#the-settings-of-the-passes) are handed to the SSA passes, which know their own names: `ssa/PASS/FLAG=VALUE`. One that they do not know ends the compiler with the status 1: `compile: Did not find a phase matching PASS in -d=ssa/... debug option`, or, for a flag, `compile: Did not find a flag matching FLAG in -d=ssa/PASS debug option`.
 
 The variable is read after all flags, by the same rules, and so has the last word. There is one difference: a setting that does not exist ends the reading of the variable there, and nobody hears of it.
 
@@ -210,11 +216,32 @@ importmap golang/sort=internal/sort
 packagefile gloss/std/fmt=/tmp/b007/_pkg_.a
 ```
 
-A line is a word, a blank, and `LEFT=RIGHT`, cut at its first `=`. Spaces around a line are left out, and so are empty lines and those that begin with `#`. `packagefile` names the archive of a package, `importmap` another path for a path. Of two lines for one path the last counts. Any other word is an error, with the number of the line, and so is a line without a left or a right side.
+A line is a word, a blank, and `LEFT=RIGHT`, cut at its first `=`. Spaces around a line are left out, and so are empty lines and those that begin with `#`. `packagefile` names the archive of a package, `importmap` another path for a path. Of two lines for one path the last counts. A line that is none of this ends the compiler with the status 1 and one of these messages, with the name of the file and the number of the line, from 1 on:
+
+```text
+compile: FILE:LINE: unknown directive "WORD"
+compile: FILE:LINE: invalid importmap: syntax is "importmap old=new"
+compile: FILE:LINE: invalid packagefile: syntax is "packagefile path=filename"
+```
+
+The last two are for a line without a `=`, or with nothing on the left or the right of it.
 
 The file is read at the moment the flag is met. If the flag is there twice, the second file takes the place of the first for `packagefile`, and is added to it for `importmap`. The front end reads the file by the same form, but passes over what it does not understand.
 
 Two more flags name a file with a form of its own. `-embedcfg` is JSON, an object with two members: `Patterns` has a list of files for each pattern of [[`#embed` => 3.40]], and `Files` the place of each file. Both have to be there. `-symabis` has the functions in assembly, and belongs to [[3.17]].
+
+## One function at a time
+
+Several workers compile functions side by side, and `-c` says how many. Workers that print at the same time mix up their lines. So functions can be compiled only one at a time if
+
+- one of `-%`, `-K`, `-L`, `-m` or `-r` is not 0, or `-v` is on;
+- `-live` is more than 0;
+- `together` is no: a setting without the mark was given, or one for a pass;
+- `-dynlink` or `-race` is on, which nobody has made safe.
+
+Then `-c` is set to 1, whatever it was.
+
+`-S` is not in the list. The listing is printed at the end, when the object is written, and by one task. Together with `-v` it does print from the workers, and `-v` is in the list.
 
 ## What follows from the flags together
 
@@ -222,24 +249,32 @@ When all is read, the compiler goes through these points in this order, and stop
 
 1. The settings of `GLOSS_COMPILEDEBUG`.
 2. If `-std` is given and the path of the package is [one of the runtime's](../ref/path-rules.md), `-+` is switched on.
-3. The settings that end in `hash` [are read](search.md#the-pattern). If `loopvarhash` is given and `loopvar` is less than 11, `loopvar` is 1. An `IL` at the beginning of `loopvarhash` is taken off: it says that the hash is of all places that a loop was inlined through, and not of the innermost.
-4. `-spectre` is split at each comma, and blanks around a word are left out. The words are `all`, `index` and `ret`, and `all` means both. `index` is for amd64 only. So is `ret`, but on arm64 it is refused much later, by the assembler: "-spectre=ret not supported on arm64", with the status 2.
-5. `-dynlink` switches `-shared` on.
-6. There has to be a file. Else the help is printed.
-7. If `-goversion` is not the version of the compiler, it stops with 2.
-8. Without `-p` the path is `<unlinkable>`. If the package turns out to be named `main`, the path becomes `main` when it has been read.
-9. Without `-o` the output is the name of the first file without its directory, and with `.o` in place of what stands behind the last dot, or `.a` with `-pack`.
-10. Only one of `-race`, `-msan` and `-asan` is allowed. With one of them `checkptr` is 1 if it is still -1.
-11. `-c` must be at least 1.
-12. If functions cannot be compiled side by side, `-c` is 1.
-13. With `-+`, `-N` is taken back, and `checkptr` and `libfuzzer` are 0. The runtime cannot do without the optimizations: too many write barriers would remain where none is allowed.
-14. If `checkptr` is still -1, it is 0.
+3. The settings that end in `hash` [are read](search.md#the-pattern), but for those that are empty. If `loopvarhash` is given and `loopvar` is less than 11, `loopvar` is 1. An `IL` at the beginning of the value of `loopvarhash` is taken off, before the pattern is read: it says that the hash is of all places that a loop was inlined through, and not of the innermost.
+4. `-msan`, `-asan` and `-race`, in this order, are refused on a system that has none: "darwin/arm64 does not support -msan", with 1. Of the systems of Gloss, macOS has only `-race`, and Linux all three.
+5. `-spectre` is split at each comma, and blanks around a word are left out, and empty words. The words are `all`, `index` and `ret`, and `all` means both. First each word is looked at, and one that is none of these is an error. Then `index` is refused on any machine but amd64. `ret` is for amd64 only too, but on arm64 it is refused much later, by the assembler: "-spectre=ret not supported on arm64", with the status 2.
+6. `-dynlink` switches `-shared` on.
+7. There has to be a file. Else the help is printed.
+8. If `-goversion` is given, is not empty and is not the version of the compiler, it stops with 2 and one line: `compile: version "V" does not match go tool version "X"`. V is the compiler's, X the one that was given.
+9. Without `-p` the path is `<unlinkable>`. If the package turns out to be named `main`, the path becomes `main` when it has been read.
+10. Without `-o` the output is the name of the first file, without its directory. If that has a dot, the last one and all behind it are cut off. Then `.o` is appended, or `.a` with `-pack`.
+11. Only one of `-race`, `-msan` and `-asan` is allowed: `cannot use both -race and -msan`, then `-race` and `-asan`, then `-msan` and `-asan`. With one of them `checkptr` is 1 if it is still -1.
+12. `-c` must be at least 1.
+13. If functions [cannot be compiled side by side](#one-function-at-a-time), `-c` is 1.
+14. With `-+`, `-N` is taken back, and `checkptr` and `libfuzzer` are 0. The runtime cannot do without the optimizations: too many write barriers would remain where none is allowed.
+15. If `checkptr` is still -1, it is 0.
 
-The numbers of the list matter only where two points touch one flag. `-c=0 -m` is an error, because 11 comes before 12.
+The numbers of the list matter only where two points touch one flag. `-c=0 -m` is an error, because 12 comes before 13.
 
 ### `-l` is turned round
 
-The field for `-l` counts how often inlining was switched off. The inliner wants to know how eagerly it should work. So after the flags have been [noted](#what-is-noted-for-a-debugger), 0 and 1 change places: without `-l` the field is 1, which means inlining, and with `-l` it is 0. A value of 2 or more stays: `-l=4` is inlining with more vigour. `-l=2` is therefore not "off", though it looks like it.
+The field for `-l` counts how often inlining was switched off. The inliner wants to know how eagerly it should work. So after the flags have been [noted](#what-is-noted-for-a-debugger), a value of 1 or less is replaced by 1 less that value:
+
+| Given | The field, from then on | It means |
+| --- | --- | --- |
+| nothing, `-l=0` | 1 | inlining |
+| `-l`, `-l=1` | 0 | no inlining |
+| `-l=4` | 4 | inlining, with calls [[counted as cheap => 3.25]], so that more functions are small enough |
+| any other above 1, `-l=2` or `-l -l` | the same number | inlining, as without `-l`. It is not "off", though it looks like it |
 
 ### What is changed after that
 
@@ -249,16 +284,7 @@ These come later still, when the note has been made, and only if they apply:
 - In a package that is [not instrumented](../ref/path-rules.md), `-race`, `-msan` and `-asan` are switched off. `checkptr` stays 1, unless `-+` has made it 0, and `-race` keeps its one worker.
 - When the last function is compiled, `-gendwarfinl` is 0: see [the loop](queue.md#the-loop).
 
-## One function at a time
-
-Workers that print at the same time mix up their lines. So the number of workers is set to 1 if
-
-- one of `-%`, `-K`, `-L`, `-m` or `-r` is not 0, or `-v` is on;
-- `-live` is more than 0;
-- a setting without the mark was given, or one for a pass;
-- `-dynlink` or `-race` is on, which nobody has made safe.
-
-`-S` is not in the list. The listing is printed at the end, when the object is written, and by one task. Together with `-v` it does print from the workers, and `-v` is in the list.
+Two flags are refused only here, with the status 1: `-t`, because the compiler is built without what it switches on, and a `-lang` that is no version, or a later one than the compiler knows.
 
 ## What is noted for a debugger
 
@@ -271,6 +297,7 @@ It is made before `-l` is turned round, and only of flags that change the code: 
 ## What is wrong here
 
 - `-l=-1` becomes 2, by the rule for 0 and 1. Nobody checks for less than 0, in any count.
+- `-d=loopvarhash=IL`, with nothing behind it, makes the compiler use a pattern that it has not made: "internal compiler error: panic: runtime error: invalid memory address or nil pointer dereference", with the status 3.
 - A setting that does not exist is an error in `-d` and silence in the variable.
 - The help calls the compiler `compile` and its files `file.go`.
 
@@ -280,12 +307,12 @@ It is made before `-l` is turned round, and only of flags that change the code: 
 
 ```run fails
 printf "%s" "-goversion='a \"b' x" >args
-$T/glossc @args 2>&1 | sed 's/.*match go/go/'
+$T/glossc @args 2>&1 | sed 's/version "[^"]*"/version "V"/'
 exit 1
 ```
 
 ```output
-go tool version "a \"b"
+compile: version "V" does not match go tool version "a \"b"
 ```
 
 The rows of the table above are run by the check of this site, and so are a hundred and fifty command lines made by chance. For each, the steps of this page and the compiler have to say the same, word for word. The number of a flag that is taken cannot be seen from outside, but its effect can: `-S` of any package prints the note for the debugger, and the listing of a package is the same with `-c=1` and without.

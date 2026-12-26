@@ -89,7 +89,7 @@ is held to is in the last column.
 | `backend-packages` | check | the packages that the back end makes: path, name, prefix | the source |
 | `backend-refused` | check | a command line, what the compiler says, its status | the compiler, and the steps of the page |
 | `backend-starts` | check | the settings that do not begin as 0 | the source |
-| `backend-hashes` | check | the settings that choose places by a hash | the source |
+| `backend-hashes` | check | the settings that choose places by a hash, and their names in what is printed | the source |
 | `backend-patterns` | check | a pattern, ends of hashes, whether the place is done and printed | the steps of the page, which are compared with the compiler's |
 | `backend-kinds` | check | the kinds of operands, their numbers, and the fields that must be empty | the source |
 | `backend-names` | check | what an address counts from, and its number; after the name those left out | the source |
@@ -98,8 +98,9 @@ is held to is in the last column.
 | `backend-attributes` | check | the bits of a symbol's attributes, and their words | the source |
 | `backend-ranges` | check | the numbers of arm64's registers: from, to, and what both are printed as | the source |
 | `backend-packed` | check | the bits of operands that are packed into a number | some examples, by the printer of the pages |
+| `backend-symbol-errors` | check | what the steps for symbols report | the messages in the source |
 | `backend-constants` | check | the names of the symbols of constants | the listings of some packages |
-| `backend-suffixes` | check | the suffixes of amd64's opcodes | the source |
+| `backend-suffixes ARCH` | check | the suffixes of a machine's opcodes, by their numbers | the source |
 | `backend-printed` | check | an operand by its fields, and how it is printed | the printer of the pages, which is compared with the compiler's |
 | `backend-workers` | directive | `{{backend-workers 2 in FILE \| CAPTION}}`: so many workers at the functions of a program | the steps of the page, with what the compiler prepares |
 | `backend` | stage | `backend order`: what is prepared and compiled; `backend abstract FUNC`: instructions before the assembler; `backend times`; `backend hash PATTERN`; `backend producer` | the compiler |

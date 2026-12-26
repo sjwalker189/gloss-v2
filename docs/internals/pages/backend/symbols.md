@@ -146,16 +146,19 @@ A function gets on the list `text` by `initTextSym`, with a set of flags and the
 
 One more, `TOPFRAME` with 2048, says that nobody called the function, so that a trace ends with it. It is kept in the function's own record and not among the attributes.
 
-```pseudo | initTextSym(s, flags, position).
+```pseudo | initTextSym(s, flags, position). To report is to say what is wrong; return ends the step.
 if s has a function's record:
-    error: symbol s redeclared, with the
-            place of the other one
+    report: redeclared, a function
+    return
+give s a new function's record
 if s has OnList:
-    error: symbol s redeclared
-give s a new function's record:
-    number <- that of a wrapper, if flags
-            have WRAPPER or ABIWRAPPER,
-            else that of its name
+    report: redeclared, no function
+    return
+fill the record:
+    number <- 23, that of a wrapper, if
+            flags have WRAPPER or
+            ABIWRAPPER, else that of its
+            name
     top <- flags have TOPFRAME
     asm <- this is the assembler
     line <- the line of position
@@ -167,7 +170,7 @@ kind of s <- STEXT
 append s to text
 ```
 
-After an error the step ends, and the symbol stays as it was. *The number of its name* is for the functions [that the runtime knows](../ref/shared-numbers.md#functions-that-the-runtime-knows), and 0 for all others.
+*The number of its name* is for the functions [that the runtime knows](../ref/shared-numbers.md#functions-that-the-runtime-knows), and 0 for all others. [What is reported](#what-is-refused) stands below, in one table for this step and the next ones.
 
 The function's record, `FuncInfo`, gets filled on the way to the bytes: the first instruction, the sizes of the locals and the arguments, the symbols of its tables and its descriptions for a debugger, its jump tables, and the calls that were inlined into it. The chapters that fill a field explain it. If the function was compiled for nothing, because each call of it was replaced by its body, the record has no instructions, and the function has the size 0 in the listing.
 
@@ -175,17 +178,17 @@ The function's record, `FuncInfo`, gets filled on the way to the bytes: the firs
 
 A piece of data is made in two steps, in either order: its bytes are written, and it is declared.
 
-**Writing.** `writeInt(s, off, size, value)` puts a number of 1, 2, 4 or 8 bytes at an offset, in the machine's order: the lowest byte first on both. `writeAddr(s, off, 8, t, add)` leaves the bytes 0, and adds a relocation of the type `R_ADDR`: here belongs the address of `t`, plus `add`. `writeOff` is the same for four bytes that shall have the distance of `t` from the start of its section, `R_ADDROFF`. `writeWeakAddr` and `writeWeakOff` make them weak. `writeString` puts a text at an offset, and `writeBytes` any bytes. All begin with the same step:
+**Writing.** `writeInt(s, off, size, value)` puts a number of 1, 2, 4 or 8 bytes at an offset, in the machine's order: the lowest byte first on both. `writeAddr(s, off, 8, t, add)` leaves the bytes 0, and adds a relocation of the type `R_ADDR`: here belongs the address of `t`, plus `add`. `writeOff` is the same for four bytes that shall have the distance of `t` from the start of its section, `R_ADDROFF`. `writeWeakAddr` and `writeWeakOff` make them weak. `writeString(s, off, size, text)` puts a text at an offset. It makes room for `size` bytes, and those behind the text stay as they are, 0 if nobody has written them. `writeBytes` puts any bytes. All begin with the same step:
 
-```pseudo | room(s, off, size): before size bytes are written at off.
+```pseudo | room(s, off, size): before size bytes are written at off. After a report it goes on.
 if off < 0 or size < 0 or off >= 1 << 30:
-    error
+    report: bad place
 if s has no kind, or SBSS:
     kind of s <- SDATA
 else if its kind is SNOPTRBSS:
     kind of s <- SNOPTRDATA
 else if its kind is STLSBSS:
-    error: such data starts as 0
+    report: such data starts as 0
 make the bytes of s off + size long, with
         zeros, if they are shorter
 size of s <- off + size, if it is less
@@ -195,9 +198,9 @@ size of s <- off + size, if it is less
 
 **Declaring.** `globl(s, size, flags)` puts the symbol on the list `data`:
 
-```pseudo | globl(s, size, flags).
+```pseudo | globl(s, size, flags). After the report it goes on: a second declaration changes the size and the kind, and puts s on the list again.
 if s has OnList:
-    error: symbol s redeclared
+    report: redeclared
 set OnList
 append s to data
 size of s <- size
@@ -217,6 +220,22 @@ else if flags have TLSBSS:
 `DuplicateOK` is only ever set here, and never cleared. The size is that of the last step, even if there are more bytes, so whoever declares has to know it. A symbol that is never declared is in no list and gets into no object, whatever is written into it. That is the usual slip: the program links, and the linker says "relocation target not defined".
 
 `NOPTR` matters to the collector: it does not look for pointers in such data.
+
+### What is refused
+
+These are mistakes of the compiler or of a file in assembly, never of a program. They count as [errors](messages.md#an-error), so no object is left. All steps but `initTextSym` go on after a report, and may make a second one that follows from the first.
+
+{{check backend-symbol-errors}}
+| When | The message | Then |
+| --- | --- | --- |
+| `initTextSym`, for a function that has its record | `PLACE: symbol NAME redeclared`, a line feed, a tab, and `OTHER: other declaration of symbol NAME`. PLACE is the position that was given, and OTHER that of the first instruction of the function, or `<unknown line number>` as long as it has none | the step ends |
+| `initTextSym`, for data that is declared | `PLACE: symbol NAME redeclared` | the step ends, but the symbol has an empty function's record now. A second try gives the message above |
+| `globl`, for what is on a list | `PLACE: symbol NAME redeclared`. The compiler gives no position, so PLACE is `<unknown line number>` | it goes on |
+| `room`, a bad place | `prepwrite: bad off=N siz=N s=NAME` | it goes on, and fails when the bytes are written |
+| `room`, for `STLSBSS` | `cannot supply data for STLSBSS var NAME` | it goes on |
+| `writeInt`, for a size that is not 1, 2, 4 or 8 | `WriteInt: bad integer size: N` | room has been made, and no byte is written |
+| `writeAddr`, for a size that is not 4 or 8 | `WriteAddr: bad address size N in NAME`, before room is made | it goes on |
+| `writeString`, for a text that is longer than the size | `WriteString: bad string size: N < N`, the size and the length, before room is made | it goes on, and writes as much as fits |
 
 ### Constants
 

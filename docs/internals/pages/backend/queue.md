@@ -20,7 +20,7 @@ These are two of its functions. `counter` returns a function that uses `n`, `ste
 Four sorts of things are made here, and each may ask for others:
 
 - **A function**, when it is prepared, asks for the descriptors of the types that it puts into an interface or allocates. Rewriting its body may also make new data, and new functions.
-- **A descriptor** refers to the descriptors of the type's parts. If values of the type can be compared, or be the keys of a map, it needs a function that does so. That is one more function to compile.
+- **A descriptor** refers to the descriptors of the type's parts. If values of the type can be compared, it needs a function that does so. For most types the runtime has one. For a struct of a string and an `f64` it has none, and that is one more function to compile.
 - **A declaration** of a type at the top of the package asks for its descriptor.
 - **A function**, when it is compiled, may ask for a descriptor that nobody has asked for yet.
 
@@ -58,19 +58,40 @@ The descriptions for a debugger are completed once, when nothing else is left. C
 
 ```pseudo | `wanted` holds the types whose descriptor was asked for. To ask for a type puts it there, unless it has been asked for before.
 while wanted is not empty:
-    now <- wanted, sorted
+    now <- wanted, sorted as said below
     wanted <- empty
     for each type t in now:
-        write the descriptor of t
-        if t has a name:
-            write that of *t
+        write(t)
+        if t has a name: write(*t)
+
+write(t):
+    if t is marked: return
+    mark t, and ask for t
+    if another package has the descriptor
+            of t: return
+    if a function has to be made that
+            compares two values of t:
+        append it to funcs
+    if t is no pointer: write(*t)
+    for each type p that t refers to:
+        write(p)
+    put the descriptor of t on data
 ```
 
-To write a descriptor is to ask for the types it refers to. They come into `wanted`, and are written in the next turn. The list is [[sorted by the names of the types => 3.39]], so that the object does not depend on who asked first.
+A descriptor has the addresses of others: that of a list has that of the element, that of a struct those of the fields. `write` writes them on the way, so in the object a descriptor stands behind all that it refers to. Only where types refer to each other in a circle does one of them come first: `*T` stands before `T`, unless it was `*T` that was asked for. The mark ends such a circle. A type with methods brings two types for each: `func()` for the caller, and `func(*T)`, with the receiver, to which nothing refers. [[Chapter 3.39 => 3.39]] has the order of the parts, the types that another package has, and the pointers to pointers, which are written only if the package uses them.
+
+A type that `write` meets for the first time is asked for as well. So it comes into `wanted`, and the next turn looks at it. It has its mark by then, and of a type with a name only `*t` may be left to write.
+
+The list is sorted, so that the object does not depend on who asked first:
+
+1. types with a name before those without, such as `*Point` and `List<int>`;
+2. then by [the name of the descriptor's symbol](../ref/symbol-kinds.md#names), byte by byte;
+3. then by the text of the type. It differs where two types share a descriptor, as `byte` and `u8` do;
+4. of two interfaces without a name that are equal so far, the one whose first method stands first in the source.
 
 ### Declaring
 
-`externs` has three sorts of names. A variable becomes a symbol with its size and its type. It has [the flag `NOPTR`](symbols.md#a-function) if there are no pointers in it. For a constant of an integer type, or one without a type whose value fits into an `int`, there is a note for a debugger, and no symbol. A type is asked for.
+`externs` has three sorts of names. A variable of this package becomes a symbol with its size, and refers to the descriptor of its type, which is asked for by this. It has [the flag `NOPTR`](symbols.md#a-function) if there are no pointers in it. For a constant of an integer type, or an integer one without a type whose value fits into an `int`, there is a note for a debugger, and no symbol; if it has a type, that is asked for. A type is asked for itself.
 
 ## Preparing a function
 

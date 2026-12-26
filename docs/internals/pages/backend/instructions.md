@@ -48,6 +48,7 @@ Whoever makes the list fills `ctxt`, `link`, `as`, `pos`, `pc` and the operands,
 | --- | --- | --- | --- | --- | --- |
 | `MOVD R0, R2` | `R0` | | | `R2` | |
 | `ADD $24, R2, R0` | `$24` | `R2` | | `R0` | |
+| `ADD R1<<1, R0, R2` | `R1<<1` | `R0` | | `R2` | |
 | `CMP $2, R1` | `$2` | `R1` | | | |
 | `CSEL EQ, R1, R2, R3` | `EQ` | `R1` | `R2` | `R3` | |
 | `SHLXQ CX, AX, DX` on amd64 | `CX` | | `AX` | `DX` | |
@@ -151,10 +152,10 @@ Some operands need more than the fields have, and are put into the 64 bits of `o
 | Operand | Bits |
 | --- | --- |
 | `SHIFT` | 20 to 16 the register, 23 and 22 the sort (`<<` `>>` `->` `@>`), 15 to 10 the count |
-| `REGLIST` on arm64 | 60 always 1, 30 and 11 to 10 the arrangement, 15 to 12 how many registers (7 one, 10 two, 6 three, 2 four), 4 to 0 the first. These are the bits of the instruction itself |
+| `REGLIST` on arm64 | 60 always 1, 30 and 11 to 10 the arrangement, 15 to 12 how many registers (7 one, 10 two, 6 three, 2 four), 4 to 0 the first. These are the bits of the instruction itself. The bits 30, 11 and 10, read as one number from 0 to 7, stand for `B8 H4 S2 D1 B16 H8 S4 D2` |
 | `REGLIST` on amd64 | 61 always 1, 31 to 16 the last register, 15 to 0 the first |
 
-The bits 60 and 61 tell one machine's list from the other's. `->` is a shift to the right that keeps the sign, and `@>` turns the bits round.
+The bits 60 and 61 tell one machine's list from the other's. The sorts of shift are numbered in the order of the table: `<<` is 0. `->` is a shift to the right that keeps the sign, and `@>` turns the bits round.
 
 ## Numbers of registers
 
@@ -193,7 +194,7 @@ In the last three rows the number is made of parts. With `r` the register, 0 to 
 - `Vr.T` is 9216 + 32 · t + r, and `Vr.T[i]` is 9728 + 32 · t + r, with t from 0 to 15 for `B8 B16 D1 H4 H8 S2 S4 D2 Q1 B H S D Q M Z`.
 - `Rr.EXT<<n` is 12288 + 256 · e + 32 · n + r, with e from 0 to 7 for `UXTB UXTH UXTW UXTX SXTB SXTH SXTW SXTX`. `<<0` is not written, and the register 31 is `ZR`.
 
-From 10240 to 12287 are the registers of scalable vectors with their parts, `Z` 10240, `Z` with an index 10752, `Z` or `P` with an index alone 11264, and masks 11776. From 16385 on are [the system's registers](../ref/arm64-system.md), one number for each name. The compiler uses none of these, and nothing depends on which number a name has.
+From 10240 to 12287 are the parts of scalable vectors, which [a section of a later page](listing.md#scalable-vectors) has. From 16385 on are [the system's registers](../ref/arm64-system.md), one number for each name. The compiler uses none of these, and nothing depends on which number a name has.
 
 amd64 begins at 2048, and has only plain registers:
 
@@ -228,15 +229,11 @@ These are **pseudo-instructions**: they make no code, or code that depends on th
 
 The machine's own opcodes begin at 6144 + 15 on amd64 and at 10240 + 15 on arm64. Each machine has a range of 2048, so the lowest eleven bits of an opcode can be the place in an array: the array of names for printing, and the array that leads to the rows of encodings. The order inside the range means nothing. [All names of arm64](../ref/arm64-opcodes.md) and [the rows of amd64](../ref/amd64-table.md) are in the reference.
 
-The names are not those of the manuals. arm64's `ldr x0, [x1]` is `MOVD (R1), R0`: every move of 64 bits is a `MOVD`, whether from memory, to memory, of a constant or of a register, and the operands tell which. The assembler chooses the instruction. So the code generator does not have to know how large a constant may be.
+The names are not those of the manuals. arm64's `ldr x0, [x1]` is `MOVD (R1), R0`: every move of 64 bits is a `MOVD`, whether from memory, to memory, of a constant or of a register, and the operands tell which. The assembler chooses the instruction, and makes several if one does not do: `MOVD $1000000, R2` becomes two. So the code generator may ask for any constant. It does better to know the limits all the same. `ADD $1000000, R0, R0` is taken too, but a constant that is in a register of its own can be used twice, so the compiler [[puts such a one => 4.16]] into a register by a `MOVD`, and adds that.
 
 ## Words that are operands
 
-A condition, such as the `EQ` of `CSET EQ, R0`, is an operand of the kind `SPECIAL`. So are the hints for `PRFM` and the operations on caches. They have one row of numbers:
-
-{{table backend-specials}}
-
-The compiler makes only the conditions, from `EQ` 128 to `NV` 143. The four lowest bits of these are the condition in the instruction.
+On arm64 a condition, such as the `EQ` of `CSET EQ, R0`, is an operand of the kind `SPECIAL`, with a number in `offset`. From 128 to 143 these are `EQ NE HS LO MI PL VS VC HI LS GE LT GT LE AL NV`. The four lowest bits are the condition in the instruction. The compiler makes no others. The assembler also has the hints for `PRFM` and the operations on caches: [all of them](#all-words-that-are-operands) stand at the end of this page, for they are only looked up.
 
 ## An example
 
@@ -258,3 +255,9 @@ The list at the top, line by line:
 `glossc -c=1 -S -v` prints each function as in the figure at the top, before the assembler has touched it, one line `obj: ` for each record. Give your generator the same function and compare the text, from the opcode on. The numbers in front are the values of `pc`, and have to agree too if the jumps are to.
 
 For an assembler, `glossasm -debug` prints the same of a file in assembly.
+
+## All words that are operands
+
+The operands of the kind `SPECIAL` have one row of numbers, from 0 to 150. A row of the table begins with the number of its first word, and each word after it is one more.
+
+{{table backend-specials}}

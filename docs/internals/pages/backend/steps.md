@@ -5,7 +5,7 @@ place: 1
 need: Required. The table of steps says which of them a first version can leave out.
 search: Every step of the back end of the Gloss compiler in its exact order, from the command line to the object file, with what each step leaves for the later ones, which of them work on the whole package and which on one function at a time, and the reasons for the order.
 
-{{dump backend times | fe:unit, be:compilefuncs | The parts of the back end by the compiler's own clock, for the running program. The times are never the same twice; the names are the subject of this page.}}
+{{dump backend times | fe:unit, be:compilefuncs | The parts of the back end by the compiler's own clock, for the running program. The times are never the same twice. [A later page](reports.md#the-parts) says which steps are in which part.}}
 
 The front end has checked the program and written the [[unit]]. The back end makes an [[object => 6.2]] of it: the machine code of `area` and `main`, the data that they use, and a description of the package for those that import it. No single step does that. The back end is a row of some forty steps over the same few tables, and most of the mistakes that one can make in writing it are mistakes of order. A step that comes too early reads a table that is not full yet, and one that comes too late finds that its input is gone.
 
@@ -70,7 +70,7 @@ The first column has the function as `gc.Main` calls it. The table and the three
 | `ssagen.newSymABIs`, `symABIs.readSymABIs` | reads which functions are written in assembly, or called from it: `-symabis` | needs it for packages with assembly |
 | `ssagen.arch.linkArch.init` | the machine's assembler gets its tables ready | needs it |
 | `startProfile` | begins the profiles of the compiler itself that a flag asks for | can do without |
-| `dwarf.enableLogging`, `logopt.logJsonOption` | two sorts of notes: `-d=dwarfinl` and [`-json`](search.md#the-log-of-optimizations) | can do without |
+| `dwarf.enableLogging`, `logopt.logJsonOption` | two sorts of notes: `-d=dwarfinl` and [`-json`](reports.md#the-log-of-optimizations) | can do without |
 | `ssagen.initEnv` | reads `GLOSS_SSAFUNC` and `GLOSS_SSADIR`, which ask for [[dumps => T.3]] | can do without |
 | `typecheck.initUniverse` | makes the types and the functions that every program knows | needs it |
 | `typecheck.initRuntime` | declares [the functions of the runtime](../ref/runtime-calls.md) that compiled code calls | needs it |
@@ -152,11 +152,11 @@ In a first version these can be left out: the two that do nothing, the profile, 
 | `dumpdata` | writes the data that belongs to all functions together, [see below](#data-that-comes-last) | data |
 | `base.ctxt.numberSyms` | sorts the constants into the data and gives every symbol [[its number => 6.1]] | |
 | `dumpobj` | writes the archive: the export data and the [[object => 6.2]] | the file |
-| `dumpasmhdr` | with `-asmhdr`: writes the sizes of structs for files in assembly | a file |
+| `dumpasmhdr` | with `-asmhdr`: writes the sizes of structs for files in assembly | a file, which stays if there are errors |
 | `ssagen.checkLargeStacks`, `typecheck.checkFuncStack` | reports each frame of more than 1 GB, in the order of the source | errors |
-| `logopt.flushLoggedOpts` | writes the [log of `-json`](search.md#the-log-of-optimizations) | files |
+| `logopt.flushLoggedOpts` | writes the [log of `-json`](reports.md#the-log-of-optimizations) | files |
 | `base.exitIfErrors`, `base.flushErrors` | prints the messages. After an error the archive is removed, and the status is 2 | |
-| `writebench` | with `-bench`: appends [the times](search.md#times) to a file | a file |
+| `writebench` | with `-bench`: appends [the times](reports.md#times) to a file | a file |
 
 The archive is written before the errors are looked at. That is no harm, since it is removed again, and it makes `-S` print the code of a package that has an error.
 
@@ -188,27 +188,6 @@ Each line is a dependency. Break it, and the program is wrong or the compiler st
 | escape analysis | `walk` | `walk` turns `&x` and closures into allocations, or not, by the marks |
 | the last `walk` | `addKeepRelocations` | which maps have a function of their own is known then |
 | the last function | `dumpdata`, `numberSyms` | the lists of symbols have to be complete |
-
-## The parts by the clock
-
-`-bench=FILE` makes the compiler append a line for each part. The clock is stopped nowhere, so a part goes on to the start of the next, and has more than its name says.
-
-{{check backend-timed}}
-| Name | From, up to the next |
-| --- | --- |
-| `fe:init` | the start of the back end |
-| `fe:loadsys` | declaring the runtime's functions |
-| `fe:unit` | reading the unit and the packages |
-| `fe:pgo-load-profile` | the profile, if there is one |
-| `fe:devirtualize-and-inline` | inlining, and all up to the wrappers of `genABIWrappers` and `deadlocals` |
-| `fe:escapes` | escape analysis, and the lists on the stack |
-| `fe:subtotal` | the sum |
-| `be:compilefuncs` | the loop: walking and compiling |
-| `be:dumpobj` | the data that comes last, the numbers and the archive |
-| `be:subtotal` | the sum |
-| `total` | |
-
-`fe` and `be` stand for front end and back end, from the time when both were one. The lexer, the parser and the checker are in none of these, because they are done before the clock starts.
 
 ## How to test your own
 

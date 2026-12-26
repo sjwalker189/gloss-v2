@@ -15,7 +15,7 @@ You have a code generator, and no assembler yet. Or an assembler, and no linker.
 
 A symbol begins with a line without a tab. Its parts are, with one blank between two of them:
 
-1. the name. With `-S=2` or more, `<0>` or `<1>` follows directly, the number of the calling convention, and with `-S=3` also `<idx P S>`, with `pkgIdx` and `symIdx`;
+1. the name. With `-S=2` or more, `<0>` or `<1>` follows directly, the number of the calling convention, and with `-S=3` or more also `<idx P S>` behind it, with `pkgIdx` and `symIdx`;
 2. the [kind](../ref/symbol-kinds.md#kinds-in-an-object), if it has one;
 3. those of these words that are true, in this order: `static`, `dupok`, `cfunc`, `nosplit` for [the attributes](symbols.md#attributes) of these names, `topframe`, and `asm` for a function from the assembler;
 4. `size=N`, in decimal, and `align=0xN`, in hexadecimal;
@@ -48,7 +48,7 @@ regTo2 of p, if it is not 0
 those of restArgs that are written
 ```
 
-**The words of `TEXT`** are joined by `|`. They stand in this order: `DUPOK`, `CFUNC`, `NOSPLIT`, `LEAF`, `REFLECTMETHOD`, `LOCAL`, `WRAPPER`, `NEEDCTXT`, `NOFRAME`, `STATIC`, `ABIWRAPPER`, `PKGINIT`, `LINKNAME`, `LINKNAMESTD`, `ABIInternal`, `TOPFRAME`. It is not quite the order of the bits. The two attributes without a word would give `UnknownAttribute(N)`, with N the sum of their bits, between `ABIInternal` and `TOPFRAME`.
+**The words of `TEXT`** are joined by `|`. They stand in this order: `DUPOK`, `CFUNC`, `NOSPLIT`, `LEAF`, `REFLECTMETHOD`, `LOCAL`, `WRAPPER`, `NEEDCTXT`, `NOFRAME`, `STATIC`, `ABIWRAPPER`, `PKGINIT`, `LINKNAME`, `LINKNAMESTD`, `ABIInternal`, `TOPFRAME`. It is not quite the order of the bits. The two attributes without a word would give `UnknownAttribute(N)`, with N the sum of their bits, between `ABIInternal` and `TOPFRAME`. So would a number of the convention other than 0 and 1, which stands in the bits from 21 on; it does not occur.
 
 ## An operand
 
@@ -70,7 +70,7 @@ if name is GOTREF: append "@GOT" to s
 return s, "(", base, ")"
 ```
 
-A negative offset has its own `-`. With the kind in front of it, this is the whole:
+A negative offset has its own `-`. With the kind in front of it, this is the whole, for operands whose fields [that must be empty](instructions.md#the-operand) are:
 
 | Kind | Printed as |
 | --- | --- |
@@ -83,9 +83,9 @@ A negative offset has its own `-`. With the kind in front of it, this is the who
 | `REG` | the name of the register, from [the table of its numbers](instructions.md#numbers-of-registers). On arm64 a part of a vector is followed by `[INDEX]`. On amd64, if `offset` is not 0, `$OFFSET,` stands before it, without a blank |
 | `BRANCH` | the name of `sym` and `(SB)`, if there is one. Else the `pc` of the instruction that it leads to, in decimal. Else `OFFSET(PC)` |
 | `TEXTSIZE` | `$LOCALS-ARGS`, or only `$LOCALS` if the size of the arguments is -2147483648 |
-| `SHIFT` | the register, the sort of shift, and the count: `R5->9` |
+| `SHIFT` | the name of the register, so that 28 is `g` and 31 is `ZR`, the sort of shift, and the count: `R5->9` |
 | `REGREG` | `(FIRST, SECOND)` |
-| `REGLIST` | on arm64 `[V4.S4,V5.S4]`: each register with its arrangement, without blanks, and after 31 comes 0. On amd64 `[X0-X3]` |
+| `REGLIST` | on arm64 `[V4.S4,V5.S4]`: each register with [its arrangement](instructions.md#packed-into-the-offset), without blanks, and after 31 comes 0. On amd64 `[X0-X3]` |
 | `SPECIAL` | [the word](instructions.md#words-that-are-operands) with the number `offset` |
 
 Some examples, with the fields that are not empty. The numbers of registers are arm64's, but where it says amd64:
@@ -124,10 +124,24 @@ Some examples, with the fields that are not empty. The numbers of registers are 
 | `TEXTSIZE offset=112 args=0` | `$112-0` |
 | `TEXTSIZE offset=-8 args=24` | `$-8-24` |
 | `SHIFT offset=8725504` | `R5->9` |
+| `SHIFT offset=1838080` | `g<<3` |
+| `REGLIST offset=1152921505680631812` | `[V4.S4,V5.S4]` |
 | `REGREG reg=8223 offset=8223` | `(ZR, ZR)` |
 | `SPECIAL offset=128` | `EQ` |
 
-The number of a register that nobody has given a name is printed as `R???N`, `Rgok(N)` or `badreg(N)`, that of an opcode as `A???N`, and an unknown kind of operand as `type=N`. If you see one of these, a record was not filled.
+Some numbers stand for nothing. They are printed all the same, with the number in decimal, so that the mistake can be seen:
+
+| What has no name | Printed as |
+| --- | --- |
+| the register 0, where a register has to be | `NONE` |
+| another register, on arm64 from 8192 to 17407 | `badreg(N)` |
+| any other register | `R???N` |
+| a `SPECIAL` below 0 or above 150 | `SPC???N` |
+| a `REGLIST` without the bit of its machine | `RL???N` |
+| an opcode | `A???N` |
+| a kind of operand | `type=N` |
+
+If you see one of these, a record was not filled.
 
 ### Numbers of floating point
 
@@ -148,26 +162,96 @@ A text stands between two `"`. In it `"` and `\` get a `\` before them. The byte
 
 `scond` has eight bits.
 
-On **arm64** the bits 4 to 7 are `.S`, `.P`, `.W` and `.U`, and those that are set are printed in this order. `.P` and `.W` are used, for loads and stores that change their base register: `MOVD.P 16(R0), R1` moves the base after the load, and `MOVD.W` before it. The four lowest bits belong to another machine, and are 0.
+On **arm64** the bits 4 to 7 are `.S`, `.P`, `.W` and `.U`, and those that are set are printed in this order. `.P` and `.W` are used, for loads and stores that change their base register: `MOVD.P 16(R0), R1` moves the base after the load, and `MOVD.W` before it. The four lowest bits are 0 in every instruction of arm64. They come from an older machine, where each instruction may have a condition. If they are not 0, the printer still puts that condition before the others, by the number of the four bits:
 
-On **amd64** it is a number, the place in this list, printed with a dot before it:
+{{check backend-suffixes arm64}}
+| From | Suffixes |
+| --- | --- |
+| 1 | `NV` `GT` `LE` `GE` `LT` `HI` `LS` `VS` |
+| 9 | `VC` `MI` `PL` `CS` `CC` `EQ` `NE` |
 
-{{check backend-suffixes}}
+So 33 is `.NV.P`. `CS` and `CC` are the older names of `HS` and `LO`. You need this list only to print the same as the compiler for a record that is wrong.
+
+On **amd64** `scond` is a number, the place in this list, printed with a dot before it:
+
+{{check backend-suffixes amd64}}
 | From | Suffixes |
 | --- | --- |
 | 1 | `Z` `SAE` `SAE.Z` `RN_SAE` `RZ_SAE` `RD_SAE` `RU_SAE` |
 | 8 | `RN_SAE.Z` `RZ_SAE.Z` `RD_SAE.Z` `RU_SAE.Z` `BCST` `BCST.Z` |
+| 14 | `<bad suffix>` |
 
-They are for [vectors with masks](../ref/amd64-vex.md), and the compiler's code for a program without them has none.
+They are for [vectors with masks](../ref/amd64-vex.md), and the compiler's code for a program without them has none. 14 is for the assembler: it is what a suffix gets that is not in the list. No number is above it, and the printer would stop with a panic.
 
 ### Scalable vectors
 
 arm64's scalable vectors have forms of their own. No program that the compiler makes has them, and a first version leaves them out. Z registers here are those from 8288 to 8319 and from 10240 to 11263.
 
-- A `MEM` with a negative `scale`, or with an `index` where that or `reg` is a Z register. Without an index it is `(VL*N)(REG)`, or `(-VL*N)(REG)` if `offset` is negative, with its amount. With one it is `(REG)(INDEX)`, and if `scale` is negative, the bits 11 to 9 of it say what stands behind `REG`: 1 for `.UXTW`, 2 for `.SXTW`; and then the bits 14 to 12 a shift, `<<N`, if it is not 0.
-- A `REG` with the bit 62 of `offset` set: `[Rn,$i](Pm.T)`, with n in the bits 13 to 9, i in 19 to 14, m in 4 to 0, and T, by the bits 8 to 5, one of `B H S D Q` from 9 on.
-- The registers from 10240 on have three more parts. With r in the five lowest bits and t in the four above them, 10240 is `Zr.T`; 10752 is `Zr.T[i]`, with i in `index`; and 11776 is `Pr.T`, or `PNn.T` with n = r - 16 if r is 16 or more. In 11264 the bit above the five is 0 for `Zr[i]` and 1 for `Pr[i]` or `PNn[i]`, and there is no arrangement.
-- A list with 1 in the bits 33 and 32 is of Z registers, with 2 of P. If it has 1 or 3 where the number of registers stands, it is a range of 2 or 4, `[Z0.B-Z3.B]`. The arrangement is, by the bits 31, 30, 11 and 10 together, `B8 H4 S2 D1 B16 H8 S4 D2`, none, `B H S`, none, `D Q`.
+**Registers with parts.** Below, r is the five lowest bits of the number, t the four bits above them, and T the arrangement with the number t [from the list](instructions.md#numbers-of-registers). A register P with r of 16 or more is written `PN`, with r less 16.
+
+| From | To | Printed as |
+| --- | --- | --- |
+| 10240 | 10751 | `Zr.T` |
+| 10752 | 11263 | `Zr.T[i]`, with i in `index` |
+| 11264 | 11775 | `Zr[i]`, or `Pr[i]` if the lowest bit of t is 1. There is no arrangement |
+| 11776 | 12287 | `Pr.T` |
+
+**An operand `REG` with the bit 62 of `offset` set** is one element of a mask, chosen by a register and a number. `reg` is not looked at.
+
+```pseudo | An element of a mask. All numbers are cut out of offset.
+n <- bits 13 to 9
+i <- bits 19 to 14
+m <- bits 4 to 0
+t <- bits 8 to 5
+T <- .B .H .S .D .Q for t = 9 10 11 12 13,
+        else nothing, and no dot
+P <- "P" and m, or "PN" and m - 16
+        if m is 16 or more
+print "[", the name of the register
+        8192 + n, ",$", i, "](", P, T, ")"
+```
+
+**A `MEM`** has another form if its `scale` is negative, or if it has an `index` and that or `reg` is a Z register. `name` and `sym` are not looked at.
+
+```pseudo | A place in memory of a scalable vector. Bits are those of scale, as a number of 16 bits.
+if index is 0:
+    v <- "-VL" if offset is negative,
+            else "VL"
+    print "(", v, "*", offset without
+            its sign, ")(", reg, ")"
+else:
+    e <- empty
+    if scale is negative:
+        e <- .UXTW or .SXTW, if the bits
+                11 to 9 are 1 or 2
+        s <- bits 14 to 12
+        if s is not 0: append "<<", s to e
+    print "(", reg, e, ")(", index, ")"
+```
+
+**Lists.** The bits 33 and 32 are the letter of the registers: 0 for `V`, 1 for `Z`, 2 for `P`. Here P goes up to 31, and there is no `PN`. The arrangement is in four bits, 31 and 30 before 11 and 10. From 0 to 7 it is that of [a plain list](instructions.md#packed-into-the-offset); 9, 10 and 11 are `B H S`, and 13 and 14 are `D Q`. For the others nothing follows the dot. If 1 or 3 stands where the number of registers is, the list is a range of 2 or of 4 registers and is written with its first and its last, whatever the letter. After 31 comes 0 here too.
+
+{{check backend-printed}}
+| Fields | Printed |
+| --- | --- |
+| `REG reg=10624` | `Z0.D` |
+| `REG reg=11139 index=2` | `Z3.D[2]` |
+| `REG reg=11267 index=2` | `Z3[2]` |
+| `REG reg=11299 index=2` | `P3[2]` |
+| `REG reg=11315 index=2` | `PN3[2]` |
+| `REG reg=12243` | `PN3.M` |
+| `REG offset=4611686018427443528` | `[R12,$3](P8.H)` |
+| `REG offset=4611686018427443208` | `[R12,$3](P8)` |
+| `REG offset=4611686018427451709` | `[g,$3](PN13.B)` |
+| `MEM reg=8193 scale=-32768 offset=3` | `(VL*3)(R1)` |
+| `MEM reg=8193 scale=-32768 offset=-3` | `(-VL*3)(R1)` |
+| `MEM reg=8193 index=8291` | `(R1)(Z3)` |
+| `MEM reg=8309 index=8199 scale=-32256` | `(Z21.UXTW)(R7)` |
+| `MEM reg=8309 index=8199 scale=-7168` | `(Z21.SXTW<<6)(R7)` |
+| `REGLIST offset=1152921512123081728` | `[Z0.D,Z1.D]` |
+| `REGLIST offset=1152921515344307231` | `[P31.B,P0.B]` |
+| `REGLIST offset=1152921511049311232` | `[Z0.B-Z3.B]` |
+| `REGLIST offset=1152921505680595969` | `[V1.D2-V2.D2]` |
 
 ## The bytes
 
@@ -187,11 +271,11 @@ If the symbol is larger than its bytes, nothing says so but `size`.
 	rel 16+4 t=R_CALLARM64 runtime.convTstring+0
 ```
 
-This is a tab, `rel `, the offset, `+`, the size, ` t=`, the type, a blank, the name of the symbol, `+`, and the number to add, which may be negative: `main.x+-8`. With `-S=2` the name is followed by the number of the convention, `<0>` or `<1>`. If there is no symbol, there is no name, but for the type `R_TLS_LE`, where it is `TLS`.
+This is a tab, `rel `, the offset, `+`, the size, ` t=`, the type, a blank, the name of the symbol, `+`, and the number to add, which may be negative: `main.x+-8`. With `-S=2` or more the name is followed by the number of the convention, `<0>` or `<1>`, and never by `<idx P S>`. If there is no symbol, there is neither a name nor a number, but for the type `R_TLS_LE` the name is `TLS`.
 
 A **weak** type has no name in the table of names, and is printed as a number: `RelocType(-32763)` is a weak `R_ADDROFF`, 5 less 32768. The listing of nearly every program has some.
 
-The relocations are sorted by their offset, and this changes their order in the object too. If two have the same offset, as the marks without a size often have, they stay in the order in which they were added, as long as there are no more than twelve. With more, the sort of the library is not stable, and only a copy of it would give the same order. So compare such lines as a set.
+The relocations are sorted by their offset, as they are in the object. Two with the same offset, as the marks without a size often have, stay in the order in which they were added if the symbol has no more than twelve relocations. With more, only a copy of the library's sort gives the same order, so compare such lines as a set.
 
 ## The whole listing
 

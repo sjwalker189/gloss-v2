@@ -99,23 +99,26 @@ One detail can be seen from outside. A function that is copied into another by i
 
 The list is flushed
 
-- at the end of the compiler, and at each point where it asks whether there are errors;
+- at the end of the compiler;
+- at each point where it asks whether there are errors, if there are. This ends the compiler. If there are none, the warnings stay on the list, and are sorted together with those to come;
 - after ten errors;
 - after each warning, with `-m`;
-- before anything that ends the compiler.
+- in every way to stop [below](#the-ways-to-stop), but one.
 
 Before printing, the compiler writes out what is still in the buffer of `-S`, so that the two do not mix.
 
 ## The ways to stop
 
-| Way | Prints | Status |
-| --- | --- | --- |
-| at the end, or after reading the unit, if there are errors | the list | 2 |
-| after ten errors | the list and "too many errors" | 2 |
-| a command line that makes no sense, a file that cannot be read | `compile: ` and one line | 1 |
-| a fault of the compiler | the list, and a line about the fault | 3 |
+| Way | Prints | Status | The output file |
+| --- | --- | --- | --- |
+| at the end, if there are no errors, however many warnings | the list | 0 | stays |
+| at the end, or after reading the unit, if there are errors | the list | 2 | is removed |
+| after ten errors | the list and "too many errors" | 2 | is removed |
+| the first error, with `-h` | the list and a traceback | 2 | is removed |
+| a fault of the compiler | the list, and a line about the fault | 3 | is removed |
+| [a command line that makes no sense](flags.md#the-arguments), a file that cannot be read | `compile: ` and one line, without the list | 1 | is not touched |
 
-In each of them but the third the output file is removed. The build command could otherwise find a broken archive, and link it.
+No other file is removed: what `-asmhdr` wrote stays. The build command could otherwise find a broken archive, and link it.
 
 ### When the compiler itself is wrong
 
@@ -136,7 +139,7 @@ If there were errors before, the fault is most likely their consequence. Then on
 
 With `-d=panic`, or if `GLOSS_ICE_TRACE` is set, a traceback stands in place of "(please report)". A worker does not catch a panic then. The status 3 is for the build command: it tells a wrong compiler from a wrong program, which is 2.
 
-`-h` stops with a panic at the first error, to see who reports it.
+`-h` stops with a panic at the first error or fault, after its message, to see who reports it. This panic is not caught.
 
 ## Why it is so
 
