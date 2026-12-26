@@ -167,7 +167,7 @@ A function without parameters has no such symbol. If the name of a function cont
 
 ## Testing your own
 
-- **The assignment.** `gloss build -gcflags=-S` prints for each function `args=0x30`, the `width`. `GLOSS_SSAFUNC=f`, as in [the dumps](dump.md), shows `ArgIntReg {s+16} [0]`: the part of `s` at offset 16 is in word register 0. The places on the stack are in the same dump, in the pass "expand calls", as `OffPtr` of the stack pointer. Compare them for functions with structs in structs, arrays of one and two elements, empty structs, and more arguments than registers.
+- **The assignment.** `gloss build -a -o prog -gcflags=-S main.gl` prints for each function `args=0x30`, the `width`. `GLOSS_SSAFUNC=f`, as in [the dumps](dump.md), shows `ArgIntReg {s+16} [0]`: the part of `s` at offset 16 is in word register 0. The places on the stack are in the same dump, in the pass "expand calls", as `OffPtr` of the stack pointer. Compare them for functions with structs in structs, arrays of one and two elements, empty structs, and more arguments than registers.
 - **With few registers.** Real functions seldom run out of them. Run your assignment with 0 to 4 registers of each sort, and look whether the rules still hold: a value is whole in registers or not at all, nothing on the stack overlaps, and results start again. The check of this site compares 6,000 made signatures with the compiler's own package that way.
 - **The bytes for a trace** are in the output of `-S` too, under `.arginfo1`.
 - **Both sides at once.** Compile a caller with your compiler and the function with the real one, and the other way round. Each function that adds up its arguments, and returns the sum and one of them, shows a mistake at once.
