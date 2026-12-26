@@ -1529,7 +1529,7 @@ A chapter teaches the shape of a table and how to read it. R.1, R.19 and R.32 ar
 
 **Instruction tables.** A row is opcode, operand classes, case number, size. What a case does is a formula of bit fields and is written by hand; one assembled example for each row tests it.
 
-**How many.** A number after the name of a table is that of its rows. The site's check compares it with the table, and fails when it is wrong by more than a tenth. The page [Which table answers which question](pages/reference.md) has the numbers of today, of all tables.
+**How many.** A number after the name of a table is that of its rows, after `NAME.rules` that of the rules in `rules/text` as written out, without renames, and in R.3 that of the rules, sets and look-ahead rules of the grammar. The site's check compares it with the source, and fails when it is wrong by more than a tenth. The page [Which table answers which question](pages/reference.md) has the numbers of today, of all tables.
 
 **Tables made by a program.** Where the program is shorter than its output, the page prints the program and the check compares its output with the file.
 
@@ -1537,7 +1537,7 @@ A chapter teaches the shape of a table and how to read it. R.1, R.19 and R.32 ar
 | --- | --- | --- | --- | --- | --- |
 | R.1 | Tokens and keywords | `tokens` 125 | `syntax/token.gl` | kind, spelling, may be a name, who assigns it | script |
 | R.2 | Node kinds and views | `node-kinds` 105, `node-views` 326 | `cst/kind.gl, ast/*.gl` | kind, example, grammar rule, view and its accessors | script; rule names by hand |
-| R.3 | The grammar | 182 rules and parts, and 26 sets | `cst/parser.gl; editor/tree-sitter-gloss/grammar.js to compare` | EBNF, plus numbered look-ahead rules | by hand; checked by generated sentences |
+| R.3 | The grammar | `grammar-rules` 184, `grammar-sets` 26, `look-ahead` 21 | `cst/parser.gl; editor/tree-sitter-gloss/grammar.js to compare` | EBNF, plus numbered look-ahead rules | by hand; checked by generated sentences |
 | R.4 | Predeclared names, builtins, conversions | `predeclared` 60, `builtins` 32, `conversions` 19 | `types/universe.gl, check/call.gl` | name, arguments, result; from-to matrix | names by script, rules by hand |
 | R.5 | Every diagnostic | `diagnostics` 579, `diagnostic-parts` 68 | `check/*.gl, cst/parser.gl` | message text with holes, position, the rule it holds, a test that shows it | script; rule by hand |
 | R.6 | Attributes, #forms and path rules | `attributes` 18, `forms` 8, `path-rules` 158 | `check/check.gl, unified/directives.gl, types/predicates.gl` | name, where, arguments, bits; path pattern by rule | script |
@@ -1549,10 +1549,10 @@ A chapter teaches the shape of a table and how to read it. R.1, R.19 and R.32 ar
 | R.12 | General SSA operations | `ops-generic` 445, `ops-generic-vectors` 1,567 | `rules/ops/{generic,simdgeneric}.ops; history genericOps.go for what it computes` | one line: name, arguments, result type, aux, flags, what it computes | script, compared field by field with opcodeTable; what it computes by hand, and run |
 | R.13 | arm64 operations | `ops-arm64` 354, `ops-arm64-vectors` 306 | `rules/ops/{ARM64,simdARM64}.ops, ssa/opGen.gl for registers and instruction; history ARM64Ops.go for what it computes` | as R.12, with the registers and the instruction | script; what it computes by hand, and run |
 | R.14 | amd64 operations | `ops-amd64` 680, `ops-amd64-vectors` 3,105 | `rules/ops/{AMD64,simdAMD64}.ops, ssa/opGen.gl for registers and instruction; history AMD64Ops.go for what it computes` | as R.13 | script; what it computes by hand, and run; vectors apart |
-| R.15 | General rules | 1,656 (1,015 before alternatives expand) | `rules/text/generic.rules` | rule notation of 4.6, by root operation and topic; those that never apply marked, 68 when written out | script |
-| R.16 | Rules for aggregates and division | 47, 129, 32, 29 | `rules/text/{dec,dec64,divisible,divmod}.rules` | as R.15; dec64 and 8 of the 29 in divmod are for 32-bit machines, and one more of divmod is never reached: marked | script |
-| R.17 | arm64 rules | 1,417 and 508 renames, 82 late | `rules/text/{ARM64,ARM64latelower,simdARM64}.rules` | as R.15 | script |
-| R.18 | amd64 rules | 4,961 and 1,131 renames, 33 and 9 late | `rules/text/{AMD64,AMD64latelower,AMD64splitload,simdAMD64}.rules` | as R.15; the 2,757 vector rules on four pages of their own | script |
+| R.15 | General rules | `generic.rules` 1,656 (1,015 before alternatives expand) | `rules/text/generic.rules` | rule notation of 4.6, by root operation and topic; those that never apply marked, 68 when written out | script |
+| R.16 | Rules for aggregates and division | `dec.rules` 47, `dec64.rules` 129, `divisible.rules` 32, `divmod.rules` 29 | `rules/text/{dec,dec64,divisible,divmod}.rules` | as R.15; dec64 and 8 of the 29 in divmod are for 32-bit machines, and one more of divmod is never reached: marked | script |
+| R.17 | arm64 rules | `ARM64.rules` 1,318, `ARM64latelower.rules` 82, `simdARM64.rules` 99, and 508 renames | `rules/text/{ARM64,ARM64latelower,simdARM64}.rules` | as R.15 | script |
+| R.18 | amd64 rules | `AMD64.rules` 2,204, `AMD64latelower.rules` 9, `AMD64splitload.rules` 33, `simdAMD64.rules` 2,757, and 1,131 renames | `rules/text/{AMD64,AMD64latelower,AMD64splitload,simdAMD64}.rules` | as R.15; the 2,757 vector rules on four pages of their own | script |
 | R.19 | Passes and their order | `passes` 59, `pass-order` 42 | `ssa/compile.gl` | name, function, required, off, must follow | script |
 | R.20 | Intrinsics | `intrinsics` 262 | `ssagen/intrinsics.gl` | package.function, machines, operation or recipe | list by script, recipes by hand |
 | R.21 | arm64 instructions | `arm64-rows` 546, `arm64-opcodes` 655, `arm64-classes` 116 | `obj/arm64/{asm7,a.out}.gl` | opcodes sharing a row, operand classes, case, size; base words; a bit-field formula for each case | rows by script, formulas by hand; checked by assembling one of each |

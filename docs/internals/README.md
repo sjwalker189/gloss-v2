@@ -46,8 +46,8 @@ gloss run ./grammar                          # is the grammar what the parser re
 
 `-times` prints how long each step takes, and `-quick` leaves out what is
 marked slow and says so. With `-page` every check runs that covers
-something on the page, slow ones too: a page of plain text takes under a
-second, and one with the operations of a machine about ten. Add `-quick`
+something on the page, slow ones too: a page of plain text takes one or
+two seconds, and one with the operations of a machine about ten. Add `-quick`
 while you only look. `scripts/check-internals.sh` runs `-check`, and
 so does `scripts/ci.sh`; `scripts/check-internals.sh -pages` is for a
 writer's branch. After a change of the compiler that a page quotes or
@@ -334,13 +334,15 @@ fn passesTable(s: *Site) Result<Rows, string> {
   fits the source must fail, and not give a shorter table.
 - The page says what the columns mean, and which chapter teaches the
   subject. It gets a box that narrows the rows by itself, the search of
-  the site finds its keys, and `pages/reference.md` lists it.
+  the site finds its rows by their keys and by what stands in the first
+  column of names, and `pages/reference.md` lists it.
 - A column of long texts gets a least width by itself, and one of short
   texts none. Set widths in an area's `style` only where that looks
   wrong, by the place of the column: `tr[id^="ops-a"] td:nth-child(9)`. A
   cell of a `Code` column is a `td` without a `code` inside.
 - `outline.md` may say how many rows a table has, `` `passes` 59 ``, and
-  the check holds it to within a tenth.
+  the check holds it to within a tenth. `` `generic.rules` 1,656 `` is
+  for the rules of a file in `rules/text`.
 
 ## Code that readers copy
 
@@ -541,6 +543,8 @@ check prints a line that starts with SKIPPED for each:
 | LLVM 22's `llvm-mc` | to ask it again about the examples of amd64 (its answers in `measured/x86.txt` are compared), and about the units and suffixes of EVEX |
 | a C compiler, `cc` | the numbers of the system against its headers |
 | a program of `needs=`, or the machine of `on=` | that `run` block |
+| the other system, Linux or macOS | what its signals do |
+| the machine of a recorded run | to run it again and compare the lines |
 
 All else runs everywhere: `glossc`, `glossasm` and `glosslink` make code
 for all three machines on each of them.

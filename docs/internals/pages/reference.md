@@ -2,7 +2,7 @@ title: Which table answers which question
 tab: Reference tables
 search: The way into the reference section, by questions such as which registers an operation takes or what a byte in an object file means. It ends with a list of every table that is made from the source, with the number of its rows.
 
-A chapter teaches how a table is made and read, and a reference page has all of it. Look for your question below, or for a name in the search box, which knows the first column of every table: `ADDSD`, `newobject`, `R_ARM64_GOT`. A page with a long table has a box above it that keeps only the rows with the words you type. Every row has an address, the link in its first cell.
+A chapter teaches how a table is made and read, and a reference page has all of it. Look for your question below, or for a name in the search box, which knows the name of every row: `ADDSD`, `newobject`, `-race`, the start of a message. A page with a long table has a box above it that keeps only the rows with the words you type. Every row has an address, the link in its first cell; a rewrite rule has none, and is found from the heading of its operation.
 
 ## The language
 
