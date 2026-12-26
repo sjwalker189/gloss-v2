@@ -138,7 +138,7 @@ And the types `int` and `string`. Together the first subset is 31 of the 165 con
 
 ## Its grammar
 
-This is the grammar of the subset, in [the notation of the whole one](../ref/grammar.md#the-notation). A parser for it needs no tables and one function for each rule.
+This is the grammar of the subset, in [the notation of the whole one](../ref/grammar.md#the-notation). A parser for it needs no tables and one function for each rule. The lines that begin with `==` are headings.
 
 ```file plan/first.ebnf | Files, declarations and types. The names after a colon are the kinds of the nodes.
 -- Copyright 2026 The Gloss Authors. The licence is in the file LICENSE.
@@ -151,7 +151,6 @@ set Compared = "==" "!=" "<" "<=" ">" ">="
 set Changed = "=" "+=" "-=" "*=" "/="
 
 == Files
-wrap @
 
 SourceFile : SourceFile = { Import ";" } { EnumDecl | FnDecl }
 Import : ImportDecl = "import" ImportPath
@@ -168,7 +167,6 @@ Type : NameType = Name
 
 ```file plan/first.ebnf | Statements.
 == Statements
-wrap fn f() { @ }
 
 Block : Block = "{" { Statement statementEnd } "}"
 statementEnd = ";" | &("}") | <L1>
@@ -191,7 +189,6 @@ ChangeOrCall = Expr ( Changed Expr ^AssignStmt | ^ExprStmt )
 
 ```file plan/first.ebnf | Expressions and match.
 == Expressions
-wrap fn f() { x = @; }
 
 Expr = Sum { Compared Sum ^BinaryExpr }
 Sum = Product { ( "+" | "-" ) Product ^BinaryExpr }
@@ -209,7 +206,6 @@ List : ListExpr = "[" Expr ** "," "]"
 NameUse : NameExpr = Name
 
 == Match
-wrap fn f() { x = match a { @ }; }
 
 Match : MatchExpr = "match" Expr "{" Arm ** "," "}"
 Arm : MatchArm = Pattern "=>" ArmValue

@@ -6,10 +6,11 @@ place: 3
 need: Required. It is what your compiler must know before the toolchain can compile itself.
 
 ```graph right | What the toolchain's programs are made of. The letters are used in the tables. Each layer stands on those to its right.
-t -> l -> r
-t : T / the toolchain / {{m plansubset.files.toolchain}} files
-l : L / prelude, std, sys / {{m plansubset.files.libraries}} files
-r : R / runtime and below / {{m plansubset.files.runtime}} files
+t -> l
+l -> r
+t : T / the toolchain
+l : L / prelude, std, sys
+r : R / the runtime / and below
 ```
 
 The last milestone is a toolchain that compiles itself. For that your compiler need not know all of Gloss. It must know what the source of the toolchain uses, and that of the packages that are linked with it. This is the **second subset**. If you write your own compiler in another language, or in fewer forms of Gloss, the first letter falls away, but not the other two: every program needs the library and the runtime.
@@ -32,7 +33,7 @@ for each file of files, once:
 
 `gloss list -deps` prints the packages of a program, and leaves out tests and the files of other systems. A package belongs to the toolchain, T, if its path begins with `cmd/`; to the libraries, L, if it begins with `gloss/`; and to R otherwise. [The constructs](constructs.md) has the steps for one file, and the two tables that came out.
 
-These are {{m plansubset.files}} files of {{m plan.packages.toolchain}} packages for one of the targets; the other two have a few more. If you build for one target only, you do not meet the files of the others, but there is no construct that only these have.
+That gives {{m plansubset.files}} files: {{m plansubset.files.toolchain}} in T, {{m plansubset.files.libraries}} in L and {{m plansubset.files.runtime}} in R. For `darwin/arm64` they belong to {{m plan.packages.toolchain}} packages, and for the others to a few more. If you build for one target only, you do not meet the files of the others, but there is no construct that only these have.
 
 ## What it is
 
