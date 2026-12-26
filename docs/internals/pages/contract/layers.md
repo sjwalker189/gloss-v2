@@ -16,12 +16,14 @@ The question is not only one of order. The code that starts a task cannot be wri
 {{check contract-layers}}
 | Directory | Its packages are called | Without an import they see | Imports from other layers |
 | --- | --- | --- | --- |
-| `runtime/lib` | `runtime`, `sync`, `internal/abi`: the path below the directory | `internal/core` | nothing |
+| `runtime/lib` | `runtime`, `sync`, `internal/abi`: the path below the directory | `internal/core`, which itself sees nothing | nothing |
 | `sys/lib` | `gloss/sys`, `gloss/sys/host` | nothing but the names of the language | `runtime/lib` |
-| `prelude/lib` | `gloss/prelude` | itself | `sys/lib` `runtime/lib` |
+| `prelude/lib` | `gloss/prelude` | nothing | `sys/lib` `runtime/lib` |
 | `std/lib` | `gloss/std/fmt` | `gloss/prelude` | `prelude/lib` `sys/lib` `runtime/lib` |
 | `ui/lib` | `gloss/ui/html` | `gloss/prelude` | `std/lib` `prelude/lib` `sys/lib` `runtime/lib` |
 | `compiler` | `cmd/glossc/check` | `gloss/prelude` | `std/lib` `prelude/lib` `sys/lib` `runtime/lib` |
+
+A package that is seen without an import is a [[prelude]]. `internal/core` and `gloss/prelude` declare `Option`, `Result` and what belongs to them, and there is nothing below them that has it. So a file of these two that writes `?*T` or `None` needs the package's other files, where `Option` is declared.
 
 **A package imports from its own layer and from lower ones, never from a higher one.** The compiler has no such rule. It only refuses a circle of imports, and most mistakes of this kind make one. The site's check goes through the imports of every package of the tree.
 
@@ -30,26 +32,6 @@ The names are those that the compiler and the linker use. In a program `import s
 The lowest layer is the largest, and has an order in itself. The package `runtime` stands in the middle of it: it imports some twenty small ones, and five import it: `internal/reflectlite`, `iter`, `sync`, `syscall` and `reflect`. What is below it has to do without memory from the heap, without tasks and without anything that `runtime` offers, though it may [pull a function by its name](names.md#a-name-for-the-linker). `internal/runtime/maps` does so to get memory for a map.
 
 A program always contains `runtime`, also one without an import: the build command adds it, because [compiled code calls it](calls.md).
-
-## The packages of the running program
-
-They are in an order in which they can be compiled: each after those that it imports. There are 58 packages on macOS, and 4 more on Linux.
-
-{{table contract-packages}}
-
-The package `runtime` is by far the largest. These are its parts, and where this guide has them:
-
-| Part | Files, for example | Chapters |
-| --- | --- | --- |
-| the start of the program | `rt0_linux_arm64.s`, `asm_arm64.s`, `os_linux.gl` | [[7.8]], [[7.9]] |
-| tasks, threads, processors, and who runs next | `runtime2.gl`, `proc.gl`, `preempt.gl` | [7.2](records.md), [[8.11]] to [[8.15]] |
-| memory | `malloc.gl`, `mheap.gl`, `mcache.gl`, `mpagealloc.gl` | [[8.2]], [[8.3]] |
-| the collector | `mgc.gl`, `mgcmark.gl`, `mgcsweep.gl`, `mgcpacer.gl`, `mbarrier.gl` | [[8.16]], [[8.18]] to [[8.22]] |
-| stacks and the tables of functions | `stack.gl`, `symtab.gl`, `traceback.gl` | [[8.8]], [[8.17]] |
-| panics and errors | `panic.gl`, `error.gl`, `signal_unix.gl` | [[8.9]], [[8.10]], [[8.14]] |
-| waiting | `chan.gl`, `select.gl`, `sema.gl`, `time.gl`, `netpoll.gl` | [[8.23]] to [[8.27]] |
-| strings, lists, interfaces | `string.gl`, `slice.gl`, `iface.gl`, `alg.gl` | [[8.4]], [[8.6]], [[8.7]] |
-| the system | `sys_linux_arm64.s`, `sys_darwin.gl`, `mem_linux.gl` | [[S.1]], [[S.2]] |
 
 ## What a path allows
 
@@ -85,11 +67,50 @@ The words of the library are the first names of the paths in Go's: `errors`, `sy
 | back end, base | yes | yes | yes |
 | program | no | no | no |
 
-Two packages alone may write `go`, `chan`, `<-` and `select`: `runtime`, which makes them work, and `gloss/std/sync`, which makes `spawn` and `Channel` of them. In packages whose pointers may be `nil` the compiler lets a channel pass too, but not in a program.
+`go`, `chan`, `<-` and `select` pass in two kinds of packages: those whose pointers may be `nil`, and two that are named for it, `runtime`, which makes them work, and `gloss/std/sync`, which makes `spawn` and `Channel` of them. In a program and in the rest of the runtime layer they are errors. That they pass does not mean that they work: a package below `runtime` cannot start a task.
+
+Some answers under different paths. The lines are whole files, but for their `package` line:
+
+{{check contract-refused}}
+| Package | File | The compiler says |
+| --- | --- | --- |
+| `main` | `fn f() { var p: *int; _ = p; }` | `*int has no zero value: give p a value` |
+| `errors` | `fn f() { var p: *int; _ = p; }` | accepted |
+| `main` | `var p: *int; fn f() int { return *p; }` | accepted |
+| `internal/cpu` | `var p: ?*int = None;` | accepted |
+| `internal/core` | `var p: ?*int = None;` | `undefined: None` |
+| `gloss/prelude` | `var p: ?*int = None;` | `undefined: None` |
+| `runtime` | `fn f() { go f(); }` | accepted |
+| `errors` | `fn f() { go f(); }` | accepted |
+| `internal/abi` | `fn f() { go f(); }` | `Gloss has no go statement: start a task with sync.spawn(() => f(x))` |
+| `runtime` | `fn f(p: *int);` | accepted |
+| `main` | `fn f(p: *int);` | `fn f has no body: write it in braces` |
+
+The third line is a gap in the rule. That a pointer has a value is asked of variables in a function, but not of those of a package: `p` starts as `nil` under every path, and `f` ends the program. The runtime has three such variables, `lastmoduledatap` among them, which [the linker sets](names.md#what-the-linker-gives).
 
 The runtime layer has the stricter rules though it is the lowest. A pointer that may be absent is a `?*T` there as in a program, so the code has to ask whether it is there, and the compiler refuses a use that does not. [Rules by path](../ref/path-rules.md) has every form with every kind, and all places of the compiler that ask.
 
 If you write a runtime of your own, you need none of these kinds but one. Give your packages the rules of the runtime layer, and let only the package `runtime` have tasks.
+
+## The packages of the running program
+
+They are in an order in which they can be compiled: each after those that it imports. There are 58 packages on macOS, and 4 more on Linux.
+
+{{table contract-packages}}
+
+The package `runtime` is by far the largest. These are its parts, and where this guide has them:
+
+| Part | Files, for example | Chapters |
+| --- | --- | --- |
+| the start of the program | `rt0_linux_arm64.s`, `asm_arm64.s`, `os_linux.gl` | [[7.8]], [[7.9]] |
+| tasks, threads, processors, and who runs next | `runtime2.gl`, `proc.gl`, `preempt.gl` | [7.2](records.md), [[8.11]] to [[8.15]] |
+| memory | `malloc.gl`, `mheap.gl`, `mcache.gl`, `mpagealloc.gl` | [[8.2]], [[8.3]] |
+| the collector | `mgc.gl`, `mgcmark.gl`, `mgcsweep.gl`, `mgcpacer.gl`, `mbarrier.gl` | [[8.16]], [[8.18]] to [[8.22]] |
+| stacks and the tables of functions | `stack.gl`, `symtab.gl`, `traceback.gl` | [[8.8]], [[8.17]] |
+| panics and errors | `panic.gl`, `error.gl`, `signal_unix.gl` | [[8.9]], [[8.10]], [[8.14]] |
+| waiting | `chan.gl`, `select.gl`, `sema.gl`, `time.gl`, `netpoll.gl` | [[8.23]] to [[8.27]] |
+| strings, lists, interfaces | `string.gl`, `slice.gl`, `iface.gl`, `alg.gl` | [[8.4]], [[8.6]], [[8.7]] |
+| the system | `sys_linux_arm64.s`, `sys_darwin.gl`, `mem_linux.gl` | [[S.1]], [[S.2]] |
 
 ## Settings of a build
 

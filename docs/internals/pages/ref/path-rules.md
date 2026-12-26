@@ -52,6 +52,17 @@ Each form was given to the checker as a file of a package with each path. *Yes* 
 
 {{table path-forms}}
 
+## The runtime's packages to the back end
+
+The back end has a list of its own, `compiler/lib/internal/objabi/pkgspecial.gl`, with four properties:
+
+- **Runtime**: with the flag `-std`, the package is compiled as a part of the runtime. Nothing in it may be put on the heap without being asked for, and it is always optimized.
+- **Not instrumented**: no code for detectors of races and of wrong memory is added.
+- **No race calls**: its functions do not report when they begin and end. Both of these are for flags that Gloss's build command does not have.
+- **Conventions in assembly**: its assembly files may say which calling convention a symbol has, `<ABIInternal>`.
+
+{{table path-specials}}
+
 ## Every place that asks
 
 The checker asks once for a package and keeps the answers:
@@ -78,17 +89,6 @@ The table has every function of the two ends that asks one of these or compares 
 What changes is written by hand. *Runtime* in the part of the back end is `compilingRuntime`. In a line like "with Go's features: ..." the rest of the sentence holds for such packages, and the opposite for all others.
 
 {{table path-rules}}
-
-## The runtime's packages to the back end
-
-The back end has a list of its own, `compiler/lib/internal/objabi/pkgspecial.gl`, with four properties:
-
-- **Runtime**: with the flag `-std`, the package is compiled as a part of the runtime. Nothing in it may be put on the heap without being asked for, and it is always optimized.
-- **Not instrumented**: no code for detectors of races and of wrong memory is added.
-- **No race calls**: its functions do not report when they begin and end. Both of these are for flags that Gloss's build command does not have.
-- **Conventions in assembly**: its assembly files may say which calling convention a symbol has, `<ABIInternal>`.
-
-{{table path-specials}}
 
 ## How to test your own
 

@@ -31,7 +31,7 @@ The compiler has a list of what it may ask for, 227 functions and variables. An 
 
 The list is a table in the compiler, and is not read from the runtime. The reason is the order of things: the package `runtime` is itself compiled with these calls in it, and a program that imports nothing needs them too. [The reference page](../ref/runtime-calls.md#the-numbers) has the whole list with the construct that calls each. When the compiler starts it makes a symbol of the package `runtime` for each entry, where the later stages find it by its name. A program cannot see them.
 
-`*byte` stands for a pointer to something the compiler does not look into. Mostly it is a type descriptor.
+`*byte` stands for a pointer to something the compiler does not look into. Mostly it is a type descriptor. `channel of T` is the type of a channel, which only packages of the tree can write.
 
 ## Filling in the types
 
@@ -95,7 +95,7 @@ The two sides do not write the same types, as the table shows. What has to agree
 | `complex64` | the same | `f4` `f4` |
 | `complex128` | the same | `f8` `f8` |
 | `Array<byte, 16>` | the same | on the stack |
-| `T` | the type that is put in: `any` or an interface for `printeface` and `printiface`, a pointer, a list | those of the type |
+| `T` | the type that is put in | those of the type. `printeface` gets an `any` and `printiface` another interface, `8` `8`; `printslice` a list, `8` `8` `8`; `printpointer` a pointer or a map, `8` |
 
 A struct has the words of its fields, one after another, and so has a tuple. An array of one element has the words of the element, one of none has none, and any longer one is passed on the stack. **A declaration of the runtime fits if its name is the same, and the words of its parameters and of its results.**
 
@@ -137,6 +137,8 @@ For most constructs there is one function, and the reference page has it: `for` 
 
 ### The facts of a type
 
+A first compiler can pass over the next four sections, but for the facts of a type: it calls `mapassign` and its like, `convT`, `newobject` and `concatstrings` everywhere. [The end of the page](#what-can-be-left-out-at-first) has the list.
+
 The choice asks for five things. The first three are the [[size, the alignment and whether there is a pointer in it => 3.14]]. The fourth is the **class**, which says how two values are compared:
 
 - *memory*: they are equal if their bytes are;
@@ -162,9 +164,11 @@ The choice asks for five things. The first three are the [[size, the alignment a
 | `Shape` | 24 | 8 | no | special | `f8` `f8` `1` |
 | `Side` | 1 | 1 | no | special | `1` |
 
-`Named` stands for any interface with methods, and `*int`, `List<int>` and the rest for all of their kind. The facts of a type that is made of others:
+`Shape` is the enum of the running program, and `Side` stands for any enum whose variants have no values, `enum Side { Left, Right }`. `Named` stands for any interface with methods, and `*int`, `List<int>` and the rest for all of their kind. The facts of a type that is made of others:
 
-```pseudo | place gives the offsets and the size of a struct, and is in chapter 7.2. The first line that fits counts.
+For a struct, `place` puts each field at the next multiple of its alignment after the end of the one before. The struct's alignment is the largest of its fields', and its size is the end of the last field, rounded up to a multiple of that. If the last field has no bytes, one byte is added before the rounding. [Where a field is](records.md#the-steps) has the steps and the reasons.
+
+```pseudo | place gives the offsets and the size of a struct. The first line that fits counts.
 struct or tuple of f1, f2, ...:
     size, alignment <- place(f1, f2, ...)
     pointers <- one of them has some
@@ -187,14 +191,16 @@ array of n elements e:
         otherwise             -> special
 
 enum:
-    as the struct of its tag and of what
-        its variants have
-    class: special, or none if a part is
+    as the struct of its slots, in their
+        order, and then the tag, a u8
+    class: special, or none if a slot is
 ```
 
-[Where a field is](records.md) has `place`. A field without bytes at the end of a struct gets one byte after it, which belongs to no field. A `?T` of a pointer is one word, the pointer or 0, and still special. The enums of the table and the check have one variant with values, such as `?u32`: a byte for the tag, and the value. [[Chapter 3.2 => 3.2]] has the others.
+The byte after a last field without bytes belongs to no field. So `struct { a: u32, b: struct {} }` is special, and `struct { a: struct {}, b: u32 }` memory.
 
-The fifth fact is the **core** of a type. That of a struct with one field is the core of the field, that of an array with one element the core of the element, and that of any other struct, tuple or array is nothing. All other types are their own core.
+An enum has **slots** for the values of its variants, and all variants share them. Each value takes the first slot of its type that its own variant has not taken yet, and if there is none, a new one is made after the others. `Circle(r: f64)` makes the first slot of a `Shape`; in `Rect(w: f64, h: f64)` `w` takes that one and `h` makes a second. With the tag this is 8 + 8 + 1 bytes, rounded up to 24. An enum without any values, like `Side`, is the tag alone: one byte, but no `bool` and no whole number for the steps below. A `?T` has the slot for the T and the tag. If T is a pointer, a `?T` is one word instead, the pointer or 0, and still special. [[Chapter 3.2 => 3.2]] has what is missing here: which types count as the same, and values that are kept apart.
+
+The fifth fact is the **core** of a type. That of a struct with one field is the core of the field, that of an array with one element the core of the element, and that of any other struct, tuple or array is nothing. All other types are their own core, an enum too.
 
 ### Maps
 
@@ -264,11 +270,11 @@ fresh(T):
         mallocgcSmallNoScanSC{c}
 ```
 
-These take three arguments: the size, the type and `true`, for memory that has to be zero. In a package of the runtime, and for a variable that moves to the heap alone, it is `newobject` for every size but 0. The names end in `SC` and a number because there is a function for each. A first compiler calls `newobject` everywhere.
+All of these but `newobject`, which takes the type alone, take three arguments: the size, the type and `true`, for memory that has to be zero. In words `8` `8` `1`, and the result is `8`. In a package of the runtime, and for a variable that moves to the heap alone, it is `newobject` for every size but 0. The names end in `SC` and a number because there is a function for each. A first compiler calls `newobject` everywhere.
 
 ### Texts
 
-`a + b + c` is one call and not two. The operands of all `+` that belong together are counted, through parentheses, and constants with them: `"x" + a + "y" + "z"` has four, and a template is such a sum. Only where two constants are the operands of one `+` has the checker made one of them before. Up to five are passed one by one, `concatstring2` to `concatstring5`. More are put in a list on the stack, for `concatstrings`. If the sum is the operand of `Bytes(...)`, the functions are `concatbyte2` to `concatbyte5` and `concatbytes`, which save a copy.
+`a + b + c` is one call and not two. The operands of all `+` that belong together are counted, through parentheses, and constants with them: `"x" + a + "y" + "z"` has four, and a template is such a sum. Only where both operands of one `+` are constants has the checker made one constant of them before. `+` goes from left to right, so `"x" + "y" + a` is `("x" + "y") + a` and has two operands, and `a + "x" + "y"` is `(a + "x") + "y"` and has three. Up to five are passed one by one, `concatstring2` to `concatstring5`. More are put in a list on the stack, for `concatstrings`. If the sum is the operand of `Bytes(...)`, the functions are `concatbyte2` to `concatbyte5` and `concatbytes`, which save a copy.
 
 The first argument of all of them is a buffer of 32 bytes on the caller's stack, or nil. It is passed if the result does not escape, and for a string only if the constants in it have less than 32 bytes. Then a short result needs no memory of the heap. `slicebytetostring`, `stringtoslicebyte` and `stringtoslicerune` take one in the same way, and `intstring` one of 4 bytes.
 
