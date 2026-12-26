@@ -1,0 +1,654 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The pseudocode of the pages on expressions and statements is a program.
+// This file reads it, and exprsrun.gl runs it, so what is compared with the
+// compiler's parser is what a reader copies, line for line.
+//
+// A line at the margin, name(a, b):, starts a procedure. Blocks are four
+// spaces deeper, and a line that begins with and or or goes on with the one
+// above. The page exprs/operators explains the rest to its reader.
+
+import std.cmd.glossc.syntax;
+import std.text;
+
+// ExprscodeKinds is a set of kinds of tokens, by their places in TokenKind.
+struct ExprscodeKinds {
+	lo: u64 = 0,
+	hi: u64 = 0,
+}
+
+impl ExprscodeKinds {
+	fn of(k: int) ExprscodeKinds {
+		return if k < 64 { ExprscodeKinds(lo: 1 << u64(k)) } else { ExprscodeKinds(hi: 1 << u64(k - 64)) };
+	}
+
+	fn has(self, k: int) bool {
+		return if k < 64 { self.lo >> u64(k) & 1 == 1 } else { self.hi >> u64(k - 64) & 1 == 1 };
+	}
+
+	fn with(self, o: ExprscodeKinds) ExprscodeKinds {
+		return ExprscodeKinds(lo: self.lo | o.lo, hi: self.hi | o.hi);
+	}
+
+	fn without(self, o: ExprscodeKinds) ExprscodeKinds {
+		return ExprscodeKinds(lo: self.lo &^ o.lo, hi: self.hi &^ o.hi);
+	}
+}
+
+enum ExprscodeOp {
+	// What has a value: a number, a place in the list of tokens, or 0 and 1
+	// for no and yes.
+	Num, // a
+	Local, // the variable a
+	Here, // the place a after the parser's
+	End, // the place of the end of the file
+	Add, // kids[0] + a
+	Is, // the token at kids[0] is one of set, or has a text of words
+	Not,
+	And,
+	Or,
+	Equal,
+	Differs,
+	Less,
+	Least, // kids[0] >= kids[1]
+	On, // the switch a is on
+	Call, // the procedure a, with kids
+	Ask, // the question a of exprscodeAsks, with kids
+	// What is done.
+	Assign, // the variable a gets kids[0]
+	If, // kids: a condition, its block, and so on; one more block: else
+	While,
+	Break,
+	Return, // kids[0], if any
+	Take, // as the kind a, or as it is with -1
+	Need, // like Is, and the token is taken
+	Halve, // the token becomes two, the first of one byte
+	Refuse,
+	Mark, // the variable a gets the number of pieces
+	Wrap, // what is after the mark kids[0] becomes a node of the kind a
+	With, // kids[0] is run with switches: a is a bit for each, b its state
+	Label, // kids[0] is run with the text here as a label
+	Lines, // each of kids in turn
+}
+
+struct ExprscodeNode {
+	op: ExprscodeOp,
+	a: int = 0,
+	b: int = 0,
+	kids: List<int> = [],
+	set: ExprscodeKinds = ExprscodeKinds(),
+	words: List<string> = [],
+}
+
+struct ExprscodeProc {
+	name: string,
+	page: string, // where it stands, "" for those of other chapters
+	params: int,
+	locals: int,
+	body: int,
+}
+
+// ExprsCode is the program.
+struct ExprsCode {
+	nodes: List<ExprscodeNode>,
+	procs: List<ExprscodeProc>,
+	kinds: List<string>, // the variants of TokenKind
+	sets: Map<string, ExprscodeKinds>, // of grammar/gloss.ebnf
+	levels: List<int>, // of each kind, 0 for one that is no operator
+}
+
+impl ExprsCode {
+	fn proc(self, name: string) int {
+		return self.procs.findIndex(p => p.name == name).unwrap(-1);
+	}
+
+	fn kind(self, name: string) int {
+		return self.kinds.indexOf(name).unwrap(-1);
+	}
+}
+
+const exprscodeSwitches = ["args", "guard", "header", "body", "arm", "clause"];
+
+// What a program may ask besides its own procedures: table(t) is the level
+// of the token at t.
+const exprscodeAsks = ["table", "spaced", "broken", "atMargin", "label", "sameText"];
+
+const exprscodePlaces = ["last", "here", "next", "third", "fourth"];
+
+// An ExprscodePiece is a text of pseudocode, and the page it is on.
+struct ExprscodePiece {
+	page: string,
+	body: string,
+}
+
+struct ExprscodeLine {
+	deep: int,
+	words: List<string>, // its tokens: a string starts with its quote
+	text: string,
+	page: string,
+}
+
+// ExprscodeReader makes an ExprsCode of the pieces.
+struct ExprscodeReader {
+	code: ExprsCode,
+	nodeKinds: List<string>,
+	lines: List<ExprscodeLine> = [],
+	at: int = 0, // the line
+	i: int = 0, // the token in it
+	locals: List<string> = [],
+	joined: bool = false, // the part of a condition that was read last has an and
+	wrong: string = "", // the first thing that is wrong
+}
+
+// exprscodeRead reads the program. levels has a text and its level.
+fn exprscodeRead(root: string, pieces: List<ExprscodePiece>, levels: List<(string, int)>) Result<(ExprsCode, List<string>), string> {
+	val kinds = variants(quoted(root, "compiler/lib/syntax/token.gl", "TokenKind")?).map(k => k.cut(" ").unwrap((k, "")).0).map(k => k.trimEndChars(",")).collect();
+	val nodeKinds = variants(quoted(root, "compiler/lib/cst/kind.gl", "NodeKind")?).map(k => k.cut(" ").unwrap((k, "")).0).map(k => k.trimEndChars(",")).collect();
+	var r = ExprscodeReader(code: ExprsCode(nodes: [], procs: [], kinds: kinds, sets: {}, levels: kinds.map(_ => 0).collect()), nodeKinds: nodeKinds);
+	r.sets(sourceOf(root, "docs/internals/grammar/gloss.ebnf")?)?;
+	for l in levels {
+		val k = r.spelled(l.0);
+		if k < 0 || r.code.levels[k] != 0 {
+			return Err(`${l.0} is no operator, or has two levels`);
+		}
+		r.code.levels[k] = l.1;
+	}
+	for p in pieces {
+		r.cut(p)?;
+	}
+	// The names first: a procedure may call one that comes later.
+	for l in r.lines {
+		if l.deep == 0 {
+			val name = l.words[0];
+			if len(l.words) < 4 || l.words[1] != "(" || l.words[len(l.words) - 1] != ":" {
+				return Err(`${l.page}: ${l.text}: not the start of a procedure`);
+			}
+			if r.code.proc(name) >= 0 {
+				return Err(`${l.page}: a second procedure ${name}`);
+			}
+			r.code.procs.push(ExprscodeProc(name: name, page: l.page, params: l.words[2:len(l.words) - 2].count(w => w != ","), locals: 0, body: 0));
+		}
+	}
+	for r.at < len(r.lines) && r.wrong == "" {
+		val l = r.lines[r.at];
+		r.locals = l.words[2:len(l.words) - 2].filter(w => w != ",").collect();
+		val i = r.code.proc(l.words[0]);
+		r.at++;
+		r.i = 0;
+		val body = r.block(4);
+		r.code.procs[i].body = body;
+		r.code.procs[i].locals = len(r.locals);
+	}
+	if r.wrong != "" {
+		return Err(r.wrong);
+	}
+	return Ok((r.code, nodeKinds));
+}
+
+// exprscodeWords cuts a line of pseudocode.
+fn exprscodeWords(l: string) Result<List<string>, string> {
+	var out: List<string> = [];
+	var i = 0;
+	for i < len(l) {
+		val c = l[i];
+		if c == ' ' {
+			i++;
+		} else if c == '"' || c == '\'' {
+			val j = l[i + 1:].indexOf(l[i:i + 1]).okOr("a text that does not end")?;
+			out.push(l[i:i + 1 + j]);
+			i += j + 2;
+		} else if isNameByte(c) {
+			var j = i;
+			for j < len(l) && isNameByte(l[j]) {
+				j++;
+			}
+			out.push(l[i:j]);
+			i = j;
+		} else if ["<-", ">=", "!="].contains(l[i:min(i + 2, len(l))]) {
+			out.push(l[i:i + 2]);
+			i += 2;
+		} else {
+			out.push(l[i:i + 1]);
+			i++;
+		}
+	}
+	return Ok(out);
+}
+
+impl ExprscodeReader {
+	// sets reads the sets of the grammar.
+	fn sets(&self, src: string) Result<(), string> {
+		var body = "";
+		for l in (src + "\nend").lines() {
+			if l.startsWith("\t") {
+				body += " " + l.trim();
+				continue;
+			}
+			if val Some(rest) = body.cutPrefix("set ") {
+				val name, right = rest.cut(" = ").okOr(`gloss.ebnf: ${rest}`)?;
+				var set = ExprscodeKinds();
+				var out = false;
+				for w in exprscodeWords(right)? {
+					if w == "-" {
+						out = true;
+						continue;
+					}
+					val more = if val Some(s) = self.code.sets.get(w) { s } else { ExprscodeKinds.of(self.kindOf(w)) };
+					set = if out { set.without(more) } else { set.with(more) };
+				}
+				if self.wrong != "" {
+					return Err(self.wrong);
+				}
+				self.code.sets[name] = set;
+			}
+			body = l;
+		}
+		return Ok(());
+	}
+
+	// spelled is the kind of a token with this text.
+	fn spelled(&self, s: string) int {
+		val name = if s == "opaque" { "Opaque" } else { kindName(syntax.tokenize(s)[0].kind) };
+		return self.code.kind(name);
+	}
+
+	// kindOf is the kind that a pattern names: "fn" or IDENT.
+	fn kindOf(&self, w: string) int {
+		val k = if w.startsWith("\"") { self.spelled(w[1:]) } else { self.code.kinds.findIndex(k => k.toUpper() == w).unwrap(-1) };
+		if k < 0 {
+			self.fail(`${w} is no kind of token`);
+			return 0;
+		}
+		return k;
+	}
+
+	fn cut(&self, p: ExprscodePiece) Result<(), string> {
+		for l in p.body.split("\n") {
+			val code = l.cut("-- ").unwrap((l, "")).0.trimEnd();
+			if code == "" {
+				continue;
+			}
+			val deep = len(code) - len(code.trimStart());
+			val words = exprscodeWords(code).mapErr(e => `${p.page}: ${l}: ${e}`)?;
+			if len(self.lines) > 0 && (words[0] == "and" || words[0] == "or") {
+				self.lines[len(self.lines) - 1].words.push(...words);
+				continue;
+			}
+			self.lines.push(ExprscodeLine(deep: deep, words: words, text: l.trim(), page: p.page));
+		}
+		return Ok(());
+	}
+
+	fn fail(&self, what: string) {
+		if self.wrong == "" {
+			val l = if self.at < len(self.lines) { self.lines[self.at] } else { ExprscodeLine(deep: 0, words: [], text: "the sets", page: "gloss.ebnf") };
+			self.wrong = `${l.page}: ${l.text}: ${what}`;
+		}
+	}
+
+	fn node(&self, n: ExprscodeNode) int {
+		self.code.nodes.push(n);
+		return len(self.code.nodes) - 1;
+	}
+
+	fn word(self) string {
+		val w = self.lines[self.at].words;
+		return if self.i < len(w) { w[self.i] } else { "" };
+	}
+
+	fn ahead(self, n: int) string {
+		val w = self.lines[self.at].words;
+		return if self.i + n < len(w) { w[self.i + n] } else { "" };
+	}
+
+	fn eat(&self, w: string) bool {
+		if self.word() == w {
+			self.i++;
+			return true;
+		}
+		return false;
+	}
+
+	fn need(&self, w: string) {
+		if !self.eat(w) {
+			self.fail(`${self.word()} where ${w} should be`);
+		}
+	}
+
+	fn local(&self, name: string) int {
+		if val Some(i) = self.locals.indexOf(name) {
+			return i;
+		}
+		self.locals.push(name);
+		return len(self.locals) - 1;
+	}
+
+	// block reads the lines from here that are deep or deeper.
+	fn block(&self, deep: int) int {
+		var kids: List<int> = [];
+		for self.at < len(self.lines) && self.wrong == "" {
+			val l = self.lines[self.at];
+			if l.deep < deep {
+				break;
+			}
+			if l.deep > deep {
+				self.fail("too far to the right");
+				break;
+			}
+			kids.push(self.statement(deep));
+		}
+		if len(kids) == 0 {
+			self.fail("a block without a line");
+		}
+		return self.node(ExprscodeNode(op: Lines, kids: kids));
+	}
+
+	// after reads what stands after a colon: the rest of the line, or a block.
+	fn after(&self, deep: int) int {
+		self.need(":");
+		if self.word() != "" {
+			val s = self.simple();
+			self.line();
+			return s;
+		}
+		self.line();
+		return self.block(deep + 4);
+	}
+
+	// line goes to the next line.
+	fn line(&self) {
+		if self.word() != "" {
+			self.fail(`${self.word()} is too much`);
+		}
+		self.at++;
+		self.i = 0;
+	}
+
+	fn statement(&self, deep: int) int {
+		if self.eat("if") {
+			var kids = [self.condition()];
+			kids.push(self.after(deep));
+			for self.at < len(self.lines) && self.wrong == "" && self.lines[self.at].deep == deep && self.eat("else") {
+				if self.eat("if") {
+					kids.push(self.condition());
+					kids.push(self.after(deep));
+				} else {
+					kids.push(self.after(deep));
+					break;
+				}
+			}
+			return self.node(ExprscodeNode(op: If, kids: kids));
+		}
+		if self.eat("while") {
+			val c = self.condition();
+			val body = self.after(deep);
+			return self.node(ExprscodeNode(op: While, kids: [c, body]));
+		}
+		if self.eat("with") {
+			if self.eat("label") {
+				self.need("here");
+				val body = self.after(deep);
+				return self.node(ExprscodeNode(op: Label, kids: [body]));
+			}
+			var set, on = 0, 0;
+			for {
+				val s = exprscodeSwitches.indexOf(self.word()).unwrap(-1);
+				if s < 0 {
+					self.fail(`${self.word()} is no switch`);
+					return 0;
+				}
+				self.i++;
+				set |= 1 << u64(s);
+				if self.eat("on") {
+					on |= 1 << u64(s);
+				} else {
+					self.need("off");
+				}
+				if !self.eat(",") {
+					break;
+				}
+			}
+			val body = self.after(deep);
+			return self.node(ExprscodeNode(op: With, a: set, b: on, kids: [body]));
+		}
+		val s = self.simple();
+		self.line();
+		return s;
+	}
+
+	// simple reads a statement of one line.
+	fn simple(&self) int {
+		if self.ahead(1) == "<-" {
+			val name = self.word();
+			self.i += 2;
+			if self.word() == "mark" {
+				self.i++;
+				self.need("(");
+				self.need(")");
+				return self.node(ExprscodeNode(op: Mark, a: self.local(name)));
+			}
+			val v = self.condition();
+			return self.node(ExprscodeNode(op: Assign, a: self.local(name), kids: [v]));
+		}
+		if self.eat("take") {
+			var k = -1;
+			if self.eat("as") {
+				k = self.code.kind(self.word());
+				if k < 0 {
+					self.fail(`${self.word()} is no kind of token`);
+				}
+				self.i++;
+			}
+			return self.node(ExprscodeNode(op: Take, a: k));
+		}
+		if self.eat("need") {
+			val n = self.patterns();
+			return self.node(ExprscodeNode(...n, op: Need));
+		}
+		if self.eat("halve") {
+			return self.node(ExprscodeNode(op: Halve));
+		}
+		if self.eat("refuse") {
+			return self.node(ExprscodeNode(op: Refuse));
+		}
+		if self.eat("break") {
+			return self.node(ExprscodeNode(op: Break));
+		}
+		if self.eat("return") {
+			if self.word() == "" {
+				return self.node(ExprscodeNode(op: Return));
+			}
+			val v = self.condition();
+			return self.node(ExprscodeNode(op: Return, kids: [v]));
+		}
+		if self.eat("wrap") {
+			self.need("(");
+			val m = self.value();
+			self.need(",");
+			val k = self.nodeKinds.indexOf(self.word()).unwrap(-1);
+			if k < 0 {
+				self.fail(`${self.word()} is no kind of node`);
+			}
+			self.i++;
+			self.need(")");
+			return self.node(ExprscodeNode(op: Wrap, a: k, kids: [m]));
+		}
+		if self.ahead(1) != "(" {
+			self.fail("nothing that can be done");
+			return 0;
+		}
+		return self.value();
+	}
+
+	fn condition(&self) int {
+		var c = self.both();
+		var joined = self.joined;
+		for self.eat("or") {
+			val d = self.both();
+			joined = joined || self.joined;
+			if joined && self.lines[self.at].page != "" {
+				// A reader of the pages need not know which binds tighter.
+				self.fail("an and beside an or, without parentheses");
+			}
+			c = self.node(ExprscodeNode(op: Or, kids: [c, d]));
+		}
+		return c;
+	}
+
+	fn both(&self) int {
+		var c = self.single();
+		var joined = false;
+		for self.eat("and") {
+			val d = self.single();
+			c = self.node(ExprscodeNode(op: And, kids: [c, d]));
+			joined = true;
+		}
+		self.joined = joined;
+		return c;
+	}
+
+	fn single(&self) int {
+		if self.eat("not") {
+			val c = self.single();
+			return self.node(ExprscodeNode(op: Not, kids: [c]));
+		}
+		if self.eat("(") {
+			val c = self.condition();
+			self.need(")");
+			return c;
+		}
+		val s = exprscodeSwitches.indexOf(self.word()).unwrap(-1);
+		if s >= 0 && self.ahead(1) == "is" {
+			self.i += 2;
+			val on = self.eat("on");
+			if !on {
+				self.need("off");
+			}
+			val n = self.node(ExprscodeNode(op: On, a: s));
+			return if on { n } else { self.node(ExprscodeNode(op: Not, kids: [n])) };
+		}
+		val v = self.value();
+		if self.word() == "not" && self.ahead(1) == "in" || self.word() == "in" {
+			val no = self.eat("not");
+			self.need("in");
+			return self.asked(v, no);
+		}
+		if self.eat("is") {
+			return self.asked(v, self.eat("not"));
+		}
+		val op: ?ExprscodeOp = match self.word() {
+			"=" => Some(Equal),
+			"!=" => Some(Differs),
+			"<" => Some(Less),
+			">=" => Some(Least),
+			_ => None,
+		};
+		if val Some(op) = op {
+			self.i++;
+			val w = self.value();
+			return self.node(ExprscodeNode(op: op, kids: [v, w]));
+		}
+		return v;
+	}
+
+	fn asked(&self, v: int, no: bool) int {
+		val from = self.i;
+		val p = self.patterns();
+		if no && self.i > from + 1 {
+			// "is not A or B" could mean two things.
+			self.fail("not, and more than one kind");
+		}
+		val n = self.node(ExprscodeNode(...p, op: Is, kids: [v]));
+		return if no { self.node(ExprscodeNode(op: Not, kids: [n])) } else { n };
+	}
+
+	// isPattern reports whether a word names a token or a set.
+	fn isPattern(self, w: string) bool {
+		return w.startsWith("\"") || w.startsWith("'") || self.code.sets.get(w).isSome() || len(w) > 1 && w == w.toUpper() && w[0] >= 'A';
+	}
+
+	// patterns reads A or B or C.
+	fn patterns(&self) ExprscodeNode {
+		var n = ExprscodeNode(op: Is);
+		for {
+			val w = self.word();
+			if !self.isPattern(w) {
+				self.fail(`${w} is no token and no set`);
+				return n;
+			}
+			self.i++;
+			if w.startsWith("'") {
+				n.words.push(w[1:]);
+			} else if val Some(s) = self.code.sets.get(w) {
+				n.set = n.set.with(s);
+			} else {
+				n.set = n.set.with(ExprscodeKinds.of(self.kindOf(w)));
+			}
+			// (Two commas in a list of tokens: "," or ";".)
+			if self.word() != "or" || !self.isPattern(self.ahead(1)) {
+				return n;
+			}
+			self.i++;
+		}
+	}
+
+	// value reads a number, a place, or a call.
+	fn value(&self) int {
+		var v = self.term();
+		for self.word() == "+" || self.word() == "-" {
+			val sign = if self.eat("+") { 1 } else { self.i++; -1 };
+			match int.parse(self.word()) {
+				Ok(n) => v = self.node(ExprscodeNode(op: Add, a: sign * n, kids: [v])),
+				Err(_) => self.fail("only a number is added"),
+			}
+			self.i++;
+		}
+		return v;
+	}
+
+	fn term(&self) int {
+		val w = self.word();
+		self.i++;
+		if val Ok(n) = int.parse(w) {
+			return self.node(ExprscodeNode(op: Num, a: n));
+		}
+		if w == "true" || w == "false" {
+			return self.node(ExprscodeNode(op: Num, a: if w == "true" { 1 } else { 0 }));
+		}
+		if val Some(i) = exprscodePlaces.indexOf(w) {
+			return self.node(ExprscodeNode(op: Here, a: i - 1));
+		}
+		if w == "end" {
+			return self.node(ExprscodeNode(op: End));
+		}
+		if self.word() == "(" {
+			self.i++;
+			var kids: List<int> = [];
+			for self.wrong == "" && !self.eat(")") {
+				kids.push(self.condition());
+				if self.word() != ")" {
+					self.need(",");
+				}
+			}
+			if val Some(a) = exprscodeAsks.indexOf(w) {
+				return self.node(ExprscodeNode(op: Ask, a: a, kids: kids));
+			}
+			val p = self.code.proc(w);
+			if p < 0 {
+				self.fail(`there is no procedure ${w}`);
+			} else if self.code.procs[p].params != len(kids) {
+				self.fail(`${w} takes ${self.code.procs[p].params} arguments`);
+			}
+			return self.node(ExprscodeNode(op: Call, a: p, kids: kids));
+		}
+		if self.locals.contains(w) {
+			return self.node(ExprscodeNode(op: Local, a: self.local(w)));
+		}
+		self.fail(`${w} has no value yet`);
+		return 0;
+	}
+}

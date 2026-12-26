@@ -32,6 +32,13 @@ A term is explained in full where it first appears. This page has a short defini
 | recursive descent | | 1.5 | A way to write a parser: a procedure for each rule of the grammar, which calls those of the rules inside it. |
 | modifier | | 1.5 | A word before a declaration or a field that says more about it: `pub`, `extern`, `opaque`. |
 | primary type | | 1.6 | A type that is no union: a name, a pointer, a function type and so on. A union is several of them with a `\|` between. |
+| piece | | 1.7 | A token or a finished node that has been read and belongs to no node yet. |
+| atom | | 1.7 | The first part of an operand, to which calls, indexes and fields are attached: a name, a literal, something in brackets. |
+| postfix | | 1.7 | What is attached behind an operand and applies to all of it: `(x)`, `[i]`, `.name`, `?`. |
+| parser switch | switch | 1.7 | A flag that the parser keeps while it reads one thing, because some tokens mean something else inside it. |
+| arm | match arm | 1.8 | A line of a `match`: a pattern, perhaps a guard, a `=>`, and what is done or given. |
+| guard | | 1.8 | The condition after an arm's pattern, `if x > 1`. |
+| value of a block | block's value | 1.8 | The last expression of a block, if no `;` follows it. |
 | look-ahead | | 1.7 | Reading tokens that come later to decide what the present one starts, without using them up. |
 | look-ahead rule | | R.3 | One of the 21 questions, by number, that the grammar asks about the next tokens where one token does not decide. |
 | node kind | | R.2 | Which sort of thing a node of the tree is, such as `FnDecl`. There are 105. |

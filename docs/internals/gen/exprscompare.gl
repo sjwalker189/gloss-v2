@@ -1,0 +1,319 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The parser of the pages against the compiler's, on the bodies of
+// functions: those of files, and texts made at random.
+
+import std.cmd.glossc.cst;
+import std.cmd.glossc.syntax;
+import std.fmt;
+import std.text;
+
+// Exprscompare counts what was compared.
+struct Exprscompare {
+	run: Exprsrun,
+	same: int = 0, // both gave this tree
+	refused: int = 0, // both refused
+	older: int = 0, // the compiler's parser takes a form that its checker refuses
+	forms: Map<string, string>, // those forms, by their names in exprscompareOlder, with a text
+	other: int = 0, // the lexer refuses it, or takes it for older Gloss
+	tokens: int = 0,
+	wrong: List<string> = [],
+}
+
+impl Exprscompare {
+	// file compares every function's body of a file.
+	fn file(&self, name: string, src: string) {
+		val tree = cst.parse(src);
+		if len(tree.errors()) > 0 || !tree.semis() {
+			self.other++;
+			return;
+		}
+		self.run.read(src, syntax.tokenize(src));
+		for i in tree.nodeCount() {
+			val n = tree.node(i);
+			if n.kind() != cst.NodeKind.FnDecl {
+				continue;
+			}
+			if val Some(body) = n.firstChild(cst.NodeKind.Block) {
+				val from = self.run.placeOf(int(body.start()));
+				val wrong = match self.run.run("block", from) {
+					Some(j) => self.run.differs(j, body),
+					None => `the pages refuse it at ${self.run.near()}`,
+				};
+				self.tokens += self.run.at - from;
+				if wrong == "" {
+					self.same++;
+				} else if val form = exprscompareOlder(body); form != "" {
+					self.older++;
+					self.forms[form] = `${name}, ${n.start()}`;
+				} else {
+					self.wrong.push(`${name}, ${n.start()}: ${wrong}`);
+				}
+			}
+		}
+	}
+
+	// text compares a body, which is given with its braces.
+	fn text(&self, body: string) {
+		val src = "fn f() " + body;
+		val said = self.differs(src);
+		if said != "" {
+			self.wrong.push(`${src}: ${said}`);
+		}
+	}
+
+	// constant compares the value of a constant, which is in no function.
+	fn constant(&self, value: string) {
+		val src = `const x = ${value};`;
+		val tree = cst.parse(src);
+		self.run.read(src, syntax.tokenize(src));
+		val i = self.run.runWith("expr", 3, 0);
+		val whole = i.isSome() && self.run.at == len(self.run.tokens) - 2;
+		val own = tree.root().firstChild(cst.NodeKind.ConstDecl).andThen(d => d.children().last());
+		if len(tree.errors()) > 0 || own.isNone() {
+			if whole {
+				self.wrong.push(`${src}: the pages take it, and the compiler does not`);
+			}
+			self.refused += if whole { 0 } else { 1 };
+			return;
+		}
+		if !whole {
+			self.wrong.push(`${src}: the pages refuse it`);
+			return;
+		}
+		if val Some(n) = own {
+			val said = self.run.differs(i.unwrap(0), n);
+			if said != "" {
+				self.wrong.push(`${src}: ${said}`);
+			} else {
+				self.same++;
+			}
+		}
+	}
+
+	// oldList reports whether the compiler takes a list of the pages' tree
+	// for a type of older Gloss, []T or [4]T, by what follows it.
+	fn oldList(&self) bool {
+		val list = self.run.nodeKinds.indexOf("ListExpr").unwrap(-1);
+		val starts = self.run.nodes.filter(n => n.kind == list).map(n => n.start).collect();
+		self.run.refused = false;
+		// (map, (chan and map < are read as types too, a fault: variables may
+		// have these names.)
+		val kindAt = (i: int) => self.run.code.kinds[self.run.token(i).kind];
+		for i, t in self.run.tokens {
+			val word = self.run.textOf(t);
+			if i > 0 && kindAt(i - 1) == "LParen" && ["map", "chan"].contains(word) || word == "map" && kindAt(i + 1) == "Lt" {
+				return true;
+			}
+		}
+		return starts.any(s => self.run.call(self.run.code.proc("olderType"), [self.run.placeOf(s)]) != 0);
+	}
+
+	// differs compares the function that a file consists of.
+	fn differs(&self, src: string) string {
+		val tokens, faults = syntax.scan(src);
+		val tree = cst.parse(src);
+		if len(faults) > 0 || !tree.semis() {
+			self.other++;
+			return "";
+		}
+		self.run.read(src, tokens);
+		val from = self.run.tokens.findIndex(t => self.run.src[t.start] == '{').unwrap(0);
+		val i = self.run.run("block", from);
+		val whole = i.isSome() && self.run.at == len(self.run.tokens) - 1;
+		self.tokens += len(tokens);
+		if len(tree.errors()) > 0 {
+			if whole && self.oldList() {
+				self.older++;
+				return "";
+			}
+			if whole {
+				val e = tree.errors()[0];
+				return `the pages take it, and the compiler's parser says at ${e.start}: ${e.message}`;
+			}
+			self.refused++;
+			return "";
+		}
+		val body = tree.root().firstChild(cst.NodeKind.FnDecl).andThen(f => f.firstChild(cst.NodeKind.Block));
+		val wrong = match body {
+			_ if !whole => `the pages refuse it at ${self.run.near()}`,
+			Some(b) => self.run.differs(i.unwrap(0), b),
+			None => "the compiler has no body",
+		};
+		if wrong == "" {
+			self.same++;
+		} else if val form = exprscompareOlder(tree.root()); form != "" {
+			self.older++;
+			self.forms[form] = src;
+			return "";
+		}
+		return wrong;
+	}
+}
+
+impl Exprsrun {
+	// placeOf is the place of the token that starts at an offset.
+	fn placeOf(self, start: int) int {
+		var lo, hi = 0, len(self.tokens) - 1;
+		for lo < hi {
+			val mid = (lo + hi) / 2;
+			if self.tokens[mid].start < start {
+				lo = mid + 1;
+			} else {
+				hi = mid;
+			}
+		}
+		return lo;
+	}
+
+	// near is where the parser stands.
+	fn near(self) string {
+		val t = self.token(self.at);
+		return `${t.start}, before ${fmt.sprintf("%q", self.src[t.start:min(t.start + 30, len(self.src))])}`;
+	}
+}
+
+// exprscompareOlder names the first form of a tree that the compiler reads
+// only to say what is wrong with it: the table of the page exprs/statements.
+// "" says that there is none.
+fn exprscompareOlder(n: cst.Node) string {
+	val form = match n.kind() {
+		SwitchStmt | SwitchExpr => "switch",
+		FallthroughStmt => "fallthrough",
+		MatchesExpr => "matches",
+		SliceType => "[]T",
+		CastExpr => if n.text().startsWith("transmute") { "" } else { "cast" },
+		SendStmt => if n.hasToken(Comma) { "a, b <- c" } else { "" },
+		AssertExpr => if n.hasToken(Type) { "x.(type)" } else { "" },
+		NameType => if n.text().startsWith("map") && n.firstChild(cst.NodeKind.GenericArgList).isSome() { "map<K, V>" } else { "" },
+		DeclGroup => if n.hasToken(Val) { "val ( )" } else { "" },
+		Element => if n.token(ElementOpenEnd).okOr(0).isErr() && n.token(ElementVoidEnd).isNone() { "" } else if exprscompareInTag(n) { "{...a} in a tag" } else { "" },
+		VarDecl | ConstDecl | Param | FieldDecl => if exprscompareNoColon(n) { "a T without a colon" } else { "" },
+		FieldPat => if n.parent().map(p => p.kind() == cst.NodeKind.TuplePat).unwrap(false) { "a name in a tuple's pattern" } else { "" },
+		FnDecl | OverloadDecl => if n.parent().map(p => p.kind() == cst.NodeKind.Block || p.kind() == cst.NodeKind.LabeledStmt || p.kind() == cst.NodeKind.MatchArm || p.kind() == cst.NodeKind.CaseClause || p.kind() == cst.NodeKind.StructDecl || p.kind() == cst.NodeKind.StructType || p.kind() == cst.NodeKind.EnumDecl || n.kind() == cst.NodeKind.OverloadDecl).unwrap(false) { "a function in a function" } else { "" },
+		ParenExpr => {
+			// (A fault of the compiler: a variable of this name.)
+			val t = n.firstChild(cst.NodeKind.TypeExpr).map(t => t.text()).unwrap("");
+			val word = syntax.tokenize(t)[0];
+			val channel = n.firstChild(cst.NodeKind.TypeExpr).andThen(t => t.firstChild(cst.NodeKind.ChanType)).isSome();
+			if !channel && ["map", "chan"].contains(t[:word.len]) { "(map)" } else { "" }
+		},
+		_ => "",
+	};
+	if form != "" {
+		return form;
+	}
+	for t in n.tokens() {
+		if t.kind() == syntax.TokenKind.Ident && (t.text() == "mut" || t.text() == "pub") {
+			return "mut and pub as names";
+		}
+	}
+	for c in n.children() {
+		val f = exprscompareOlder(c);
+		if f != "" {
+			return f;
+		}
+	}
+	return "";
+}
+
+// exprscompareNoColon reports whether a declaration has a name and a type
+// and no colon between them.
+fn exprscompareNoColon(n: cst.Node) bool {
+	// (The first word of a var or const is its keyword, but in a group.)
+	val grouped = n.parent().map(p => p.kind() == cst.NodeKind.DeclGroup).unwrap(false);
+	val keyword = if (n.kind() == cst.NodeKind.VarDecl || n.kind() == cst.NodeKind.ConstDecl) && !grouped { 1 } else { 0 };
+	val names = n.tokens().filter(t => syntax.isNameLike(t.kind())).count(_ => true);
+	return !n.hasToken(Colon) && names > keyword && n.children().any(c => fmt.sprint(c.kind()).endsWith("Type"));
+}
+
+// exprscompareInTag reports whether an element has a { } among its attributes.
+fn exprscompareInTag(n: cst.Node) bool {
+	for i in n.rawCount() {
+		if val Some(c) = n.rawNode(i) {
+			if c.kind() == cst.NodeKind.EmbeddedExpr {
+				return true;
+			}
+		} else if n.rawTokenKind(i) == ElementOpenEnd || n.rawTokenKind(i) == ElementVoidEnd {
+			return false;
+		}
+	}
+	return false;
+}
+
+// An ExprscompareRandom gives numbers that look random, the same each time.
+struct ExprscompareRandom {
+	seed: u64,
+}
+
+impl ExprscompareRandom {
+	fn below(&self, n: int) int {
+		self.seed ^= self.seed << 13;
+		self.seed ^= self.seed >> 7;
+		self.seed ^= self.seed << 17;
+		return int(self.seed >> 1) % n;
+	}
+}
+
+// exprscompareMutate changes one or two tokens of a body between its
+// braces: one is left out, put twice, changed for another, or two change
+// places. others are the texts that a token may become.
+fn exprscompareMutate(r: *ExprscompareRandom, body: string, others: List<string>) string {
+	var parts = syntax.tokenize(body).map(t => body[t.start:t.start + t.len]).collect();
+	// The first and the last brace, and the empty text of the end, stay.
+	for _ in 1 + r.below(2) {
+		val room = len(parts) - 3;
+		if room < 1 {
+			break;
+		}
+		val i = 1 + r.below(room);
+		match r.below(5) {
+			0 => parts[i] = "",
+			1 => parts[i] = parts[i] + " " + parts[i],
+			2 => {
+				val j = 1 + r.below(room);
+				val x = parts[i];
+				parts[i] = parts[j];
+				parts[j] = x;
+			},
+			3 => parts[i] = others[r.below(len(others))],
+			_ => parts[i] = parts[i] + others[r.below(len(others))],
+		}
+	}
+	return text.join(parts, "");
+}
+
+// exprscompareBodies returns the bodies of a file's functions that have at
+// most so many bytes, each on one line and with /**/ for a comment.
+fn exprscompareBodies(src: string, most: int) List<string> {
+	var out: List<string> = [];
+	val tree = cst.parse(src);
+	if len(tree.errors()) > 0 || !tree.semis() {
+		return out;
+	}
+	for i in tree.nodeCount() {
+		val n = tree.node(i);
+		if n.kind() != cst.NodeKind.FnDecl {
+			continue;
+		}
+		if val Some(b) = n.firstChild(cst.NodeKind.Block) {
+			val body = b.text();
+			if len(body) > most {
+				continue;
+			}
+			val line = text.join(syntax.tokenize(body).map(t => match t.kind {
+				Whitespace => " ",
+				Comment => "/**/",
+				_ => body[t.start:t.start + t.len],
+			}), "");
+			if !line.contains("\n") {
+				out.push(line);
+			}
+		}
+	}
+	return out;
+}
