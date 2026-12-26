@@ -37,11 +37,20 @@ document.querySelectorAll(".side a[aria-current]").forEach(function (a) {
 	if (a.offsetTop + a.offsetHeight > nav.clientHeight) nav.scrollTop = a.offsetTop - nav.clientHeight / 2;
 });
 
-// The tables made from the source: one box for all of a page's.
+// The tables made from the source: a row's first cell is a link to it,
+// and one box narrows all of a page's.
 (function () {
 	var tables = Array.prototype.slice.call(document.querySelectorAll("table.rows"));
 	var rows = [];
 	tables.forEach(function (t) { rows.push.apply(rows, t.tBodies[0].rows); });
+	rows.forEach(function (r) {
+		var cell = r.cells[0], a = document.createElement("a");
+		if (!r.id || cell.querySelector("a")) return;
+		a.href = "#" + r.id;
+		a.className = "own";
+		a.append.apply(a, cell.childNodes);
+		cell.append(a);
+	});
 	if (rows.length < 20) return;
 	var bar = document.createElement("div"), box = document.createElement("input"), said = document.createElement("span");
 	var words = null, wait = 0;
@@ -80,31 +89,67 @@ document.querySelectorAll(".side a[aria-current]").forEach(function (a) {
 	});
 })();
 
-// The search over titles, headings and terms. Its index is a script of
-// its own, loaded when a reader first goes to the box: a page opened from
-// a file may load scripts and nothing else.
+// The search over titles, headings, terms and the rows of tables. Its
+// two indexes are scripts of their own, loaded when a reader goes to the
+// box and when three letters are typed: a page opened from a file may
+// load scripts and nothing else.
 document.querySelectorAll(".find").forEach(function (place) {
 	var box = document.createElement("input"), list = document.createElement("ul"), said = document.createElement("span");
 	box.type = "search";
-	box.placeholder = "Search titles and terms";
-	box.setAttribute("aria-label", "Search the titles, headings and terms of the site");
+	box.placeholder = "Search titles, terms, rows";
+	box.setAttribute("aria-label", "Search the titles, headings, terms and table rows of the site");
 	list.className = "found";
 	said.className = "count";
 	said.setAttribute("aria-live", "polite");
 	place.append(box, said, list);
-	function load(then) {
-		if (window.siteIndex) return then();
+	function get(file, then) {
 		var s = document.createElement("script");
-		s.src = "search.js";
+		s.src = file;
 		s.onload = then;
 		document.head.append(s);
+	}
+	function load(then) {
+		if (window.siteIndex) return then();
+		get("search.js", then);
 	}
 	function rank(text, parts) {
 		var t = text.toLowerCase(), whole = parts.join(" ");
 		if (!parts.every(function (p) { return t.indexOf(p) >= 0; })) return 0;
 		return t === whole ? 4 : t.indexOf(whole) === 0 ? 3 : (" " + t).indexOf(" " + whole) >= 0 ? 2 : 1;
 	}
+	// The address of a row, as the generator makes it (anchorId).
+	function rowId(table, key) {
+		return table + "." + key.replace(/[\x00-\x7f]/g, function (c) {
+			return /[A-Za-z0-9_.-]/.test(c) ? c : "_" + (c < "\x10" ? "0" : "") + c.charCodeAt(0).toString(16);
+		});
+	}
+	// How well a name fits: it is what is typed, begins with it, or has it
+	// where a word begins.
+	function fits(name, word) {
+		var n = name.toLowerCase(), at = n.indexOf(word);
+		if (n === word) return 13;
+		for (; at > 0; at = n.indexOf(word, at + 1)) if (!/[a-z0-9]/.test(word[0]) || !/[a-z0-9]/.test(n[at - 1])) return 2;
+		return at === 0 ? 5 : 0;
+	}
+	// The rows by their names: the key, and after a tab what the row shows
+	// if that is something else. Their list is large, and comes with the
+	// third letter.
+	function findRows(word, hits) {
+		window.siteRows.forEach(function (t) {
+			if (typeof t[4] === "string") t[4] = t[4].split("\n");
+			t[4].forEach(function (row) {
+				var names = row.split("\t"), r = Math.max.apply(null, names.map(function (n) { return fits(n, word); }));
+				if (r) hits.push([r, names[names.length - 1], t[1] + ".html#" + rowId(t[0], names[0]), "row of " + t[3]]);
+			});
+		});
+	}
 	function find() {
+		var typed = box.value.trim().toLowerCase();
+		if (typed.length < 3 || window.siteRows) return show();
+		show();
+		get("rows.js", function () { if (box.value.trim().toLowerCase() === typed) show(); });
+	}
+	function show() {
 		var parts = box.value.toLowerCase().split(/\s+/).filter(Boolean), hits = [];
 		list.textContent = "";
 		said.textContent = "";
@@ -121,7 +166,9 @@ document.querySelectorAll(".find").forEach(function (place) {
 			var r = Math.max(rank(t[1], parts), t[2] ? Math.max.apply(null, t[2].split(", ").map(function (a) { return rank(a, parts); })) : 0);
 			if (r) hits.push([r * 3 + 2, t[1], "glossary.html#" + t[0], t[3]]);
 		});
-		hits.sort(function (a, b) { return b[0] - a[0]; });
+		if (window.siteRows && parts.join(" ").length > 2) findRows(parts.join(" "), hits);
+		// (Of two that fit alike, the shorter is nearer to what is typed.)
+		hits.sort(function (a, b) { return b[0] - a[0] || a[1].length - b[1].length; });
 		said.textContent = hits.length === 0 ? "Nothing found" : hits.length > 24 ? "The first 24 of " + hits.length : hits.length + " found";
 		hits.slice(0, 24).forEach(function (h) {
 			var li = document.createElement("li"), a = document.createElement("a"), s = document.createElement("span");

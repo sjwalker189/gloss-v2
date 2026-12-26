@@ -224,6 +224,9 @@ movePackage(in, i):
         return its number
     e <- begin(Pkg)
     out.packages[path] <- e.number
+    if the first field was not empty:
+        fill(e, in, Pkg, i)
+        return e.number
     moveRefs(e, in, Pkg, i)
     uint(e, length of e.refs)
     append (String, number of path in out)
@@ -240,7 +243,7 @@ movePackage(in, i):
 
 {{dump export Pkg 0 | reference 3 | The package `main` in its own export data. The reference 0 is the empty path from the unit, and the first field is now 3.}}
 
-The compiler does this each time it moves a package, even when the path was right already. A package that has come through four files has the same string in its list four times too often. Nothing is wrong with such a file, but it is the exception to the [three rules](container.md#references) for lists. To avoid it, end `movePackage` with `fill(e, in, Pkg, i)` if the path was not empty, and write a new path only if it was.
+This one element of a file is the exception to the [three rules](container.md#references) for lists. All other packages have their path already, and are moved like any other element. Do not write their paths anew too: each file on the way would put the same string into the list once more.
 
 **The whole file.** The export data of a package is made in this order:
 
@@ -310,25 +313,24 @@ The first of the two dumps was made without knowing any field. A program that kn
 3. The mistake is between the last marker that was right and this one. Usually a field is missing on one side, or stands in another place.
 4. Compare the two sides at that point: the lines of the writer, if they are in the file, and the reader's own calls.
 
-The compiler's reader does the second step. To see its report a file is needed that is wrong, and the compiler itself makes one. The front end never writes markers, and the back end only into elements that it writes itself. Those that it moves from the unit are copied without. So no file that the compiler makes with `-d=syncframes` can be read, and the flag is of use only for looking at what is written.
+The compiler's reader does the second step. To see its report a file is needed that is wrong, and that is easily made. With `-d=syncframes=0` the compiler puts markers into the unit and into the export data, but elements that come from the files of other packages are copied as they are. So the flag has to be given for every package, `gloss build -gcflags=all=-d=syncframes=0`. Here it is given for one only.
 
-```run | A package is compiled with markers in its export data, and then imported. It is named as a package of the library, so that std.lib finds it.
+```run | A package is compiled with markers, while the prelude, whose `Option` it uses, has none. Then it is imported. It is named as a package of the library, so that std.lib finds it.
 mkdir lib
-printf 'package lib;\npub fn one() int { return 1; }\n' >lib/lib.gl
+printf 'package lib;\npub fn one() ?int { return Some(1); }\n' >lib/lib.gl
 printf 'import std.lib;\nfn main() { _ = lib.one(); }\n' >use.gl
 gloss list -deps -export -f '{{if .Export}}packagefile {{.ImportPath}}={{.Export}}{{end}}' gloss/prelude >cfg
 "$T/glossc" -p gloss/std/lib -importcfg cfg -pack -d=syncframes=0 -o lib.a lib/lib.gl
 echo "packagefile gloss/std/lib=$PWD/lib.a" >>cfg
-"$T/glossc" -p main -importcfg cfg -pack -o use.a use.gl 2>&1 | grep -E '^(export|found|expected)'
+"$T/glossc" -p main -importcfg cfg -pack -o use.a use.gl 2>&1 | grep -E '^(export|found)'
 ```
 
 ```output
-export data desync: package "gloss/std/lib", section 3, index 0, offset 38
-found EOF, written at:
-expected String, reading at:
+export data desync: package "gloss/std/lib", section 4, index 1, offset 21
+found SyncMarker(0), written at:
 ```
 
-This is how to read it. Section 3 is `Pkg`, and the package's path, its first field, was read without complaint. The next field is the name. Its bytes begin with a 1, and the reader took that for a marker, which is `EOF`. So the name has no marker and the path has one: the path was written anew, and the name was copied.
+This is how to read it. Section 4 is `Name`, and `Name 0`, which is `one`, was read without complaint. At the start of `Name 1` the reader wants a marker and finds a 0, which is none. So this element has no markers and the one before has them: it was copied from another file. It is the name of `Option`.
 
 Without markers, four tests find most mistakes, and they cost nothing: a bool that is not 0 or 1, a reference to another section than the one expected, a reference that breaks the [order of first use](container.md#references), and bytes that are left over at the end of an element.
 
