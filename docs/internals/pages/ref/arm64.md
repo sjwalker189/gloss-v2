@@ -13,7 +13,7 @@ An instruction has five places for operands: `from`, `reg`, `from3`, `to` and `t
 
 | Operands | Places | For |
 | --- | --- | --- |
-| 1 | `to` | jumps and calls, `RET`, `WORD`, `DWORD`, `CLREX` |
+| 1 | `to` | `B`, `BL`, `RET`, `BEQ` and the other branches by the flags, `WORD`, `DWORD`, `CLREX` |
 | 1 | `from` | all others |
 | 2 | `from`, `reg` | `CMP`, `CMPW`, `CMN`, `CMNW`, `TST`, `TSTW`, `FCMPS`, `FCMPD`, `FCMPES`, `FCMPED` |
 | 2 | `from`, `to` | all others |
@@ -76,12 +76,12 @@ The class of an operand is the smallest set that it belongs to. For most operand
 
 {{code docs/internals/gen/arm64operands.gl arm64operandsConstant}}
 
-`arm64operandsQuarter` gives the place of the 16 bits that hold all ones of a number, or -1, and `arm64operandsBitmask` is -1 for what is [not a bit mask](arm64-cases.md#two-programs). The opcode has a say in four ways:
+`arm64operandsQuarter` gives the place of the 16 bits that hold all ones of a number, 0 for the lowest and also for the number 0, or -1, and `arm64operandsBitmask` is -1 for what is [not a bit mask](arm64-cases.md#two-programs). The opcode has a say in four ways:
 
-- For `MOVW`, and for the 32-bit forms of `ADD`, `SUB`, `CMP`, `CMN` and of all logical instructions, only the lower 32 bits count, and `width` is 32. `MOVWU` is not among them.
+- For `MOVW`, and for the 32-bit forms of `ADD`, `SUB`, `CMP`, `CMN` and of all logical instructions, the constant is cut to its lower 32 bits, and `width` is 32. The class is that of the number that is left, and the formulas get that number, too: `$-1` is `0xffffffff` there. This comes after `$0` has become `ZR`. `MOVWU` is not among these opcodes.
 - `ADDCON2` becomes `LCON` for `ADDS`, `SUBS` and their 32-bit forms: two additions would set the flags twice.
 - For `MOVD` and the 64-bit forms of additions, comparisons and logical instructions, a constant that came out as `LCON` or `VCON` is classed again, by the number of instructions that [load it](arm64-cases.md#two-programs): 1 is `MOVCON`, 2 `MOVCON2`, 3 `MOVCON3` and 4 `VCON`.
-- A constant in any other instruction keeps its class. `VCON` takes all of them, so the rows for shifts and the like say `VCON`, and the formula of the case checks the limits.
+- A constant in any other instruction keeps its class and all its bits. `VCON` takes all of them, so the rows for shifts and the like say `VCON`, and the formula of the case checks the limits.
 
 ## The class of an offset
 
@@ -189,6 +189,10 @@ These instructions are wrong, and the assembler of the tree accepts them. A rebu
 
 | Instruction | Words | Opcodes | What is wrong |
 | --- | --- | --- | --- |
+| `CMP $1, ZR` | `d280003b eb1b03ff 00000000` | `CMP CMN` | The short row takes `RSP` and not `ZR`, so the instruction comes to a row of 12 bytes. One word loads the constant, and the third stays 0, which stops the program. `$0` and `$-1` are refused. `CMPW` is right |
+| `AND $0x1000, R1, ZR` | `d282001b 8a1b003f 00000000` | `AND BIC ORR ORN EOR EON` | The same, but not for all constants: `AND $1, R1, ZR` has two words |
+| `MOVD (ZR), R1` | `f94003e1` | `MOVD` | The base is `RSP`. So it is for every address |
+| `DWORD $x-8(SP)` | `00000000 00000000` | `DWORD` | A place in the frame is no constant. The assembler takes it for the address of a symbol `x` |
 | `MOVWU $0x12340000, R4` | `00000000` | `MOVWU` | A constant for `MOVWU` gives the word 0, which stops the program. `MOVW` and `MOVD` are right |
 | `SWPD R1, x-0(SP), R2` | `f8218002` | `SWPD` | With a named place at the bottom of the frame the base register is lost, and the word has `R0`. So it is for all opcodes with the rows of `SWPD` |
 | `CASPD (R2, R3), x-0(SP), (R4, R5)` | `48227c04` | `CASPD CASPW` | The same |
@@ -196,12 +200,22 @@ These instructions are wrong, and the assembler of the tree accepts them. A rebu
 | `MOVD.P 0x100000008(R1), R2` | `f8408422` | `MOVD MOVW MOVWU MOVH MOVHU MOVB MOVBU` | With `.P` or `.W` an offset loses all bits above 32, and what is left is taken. So it is for stores, and for `FMOVS`, `FMOVD` and `FMOVQ` |
 | `CCMN EQ, R1, $33, $1` | `ba410821` | `CCMN CCMNW CCMP CCMPW` | A constant above 31 loses its upper bits |
 | `CCMN EQ, R1, R2, $77` | `ba42006d` | `CCMN CCMNW CCMP CCMPW` | A value above 15 for the flags spoils other fields |
+| `LSR $0x100000001, R1, R2` | `d341fc22` | `LSL LSR ASR ROR LSLW LSRW ASRW RORW` | A constant that has to be small loses the bits above 32 before it is looked at. `LSL` and `LSLW` do so with a negative one, such as `$-0xffffffff` |
+| `TBZ $0x100000001, R1, 2(PC)` | `36080041` | `TBZ TBNZ` | The same |
+| `EXTR $0x100000001, R1, R2, R3` | `93c10443` | `EXTR EXTRW` | The same |
+| `UBFM $0x100000001, R1, $5, R2` | `d3411422` | `BFM BFMW SBFM SBFMW UBFM UBFMW` | The same |
+| `PRFM (R1), $0x100000001` | `f9800021` | `PRFM` | The same |
+| `RPRFM (R1), R2, $0x100000001` | `f8a24839` | `RPRFM` | The same |
 | `BFI $60, R1, $30, R2` | `b3447422` | `BFI BFIW SBFIZ SBFIZW UBFIZ UBFIZW` | The field goes beyond the register, and becomes another operation |
 | `UBFX $3, R1, $0, R2` | `d3430822` | `BFXIL BFXILW SBFX SBFXW UBFX UBFXW` | A field without a bit becomes another operation |
-| `FCMPS $(1.0), F1` | `1e202028` | `FCMPS` | The comparison is with 0, whatever the constant is |
+| `FCMPS $(1.0), F1` | `1e202028` | `FCMPS FCMPD FCMPES FCMPED` | The comparison is with 0, whatever the constant is |
 | `PRFM 1(R1), PLDL1KEEP` | `f9800020` | `PRFM` | An offset that is no multiple of 8 is rounded down |
 | `VSHL $-1, V1.S4, V2.S4` | `4f1f5422` | `VSHL VSLI VSQSHL VUQSHL` | A negative shift changes the size of the elements |
-| `VLD2 (R1), [V1.B16]` | `4c408021` | `VLD2 VLD3 VLD4 VLD2R VLD3R VLD4R` | The number of registers is compared with the opcode only if the base moves by a constant |
+| `VLD2 (R1), [V1.B16]` | `4c408021` | `VLD2 VLD3 VLD4 VLD2R VLD3R VLD4R` | The number of registers is compared with the opcode only if the base moves by a constant that is written, as in `VLD2.P 32(R1)` |
+| `VST2 [V1.B16], (R1)` | `4c008021` | `VST2 VST3 VST4` | The same |
+| `VLD1R (R1), [V1.B16, V2.B16]` | `4d40c021` | `VLD1R` | The same |
+| `VLD1.P (R1)(R2<<1), V1.B[1]` | `0dc20421` | `VLD1` | A shift or a widening of the index is lost. So it is for `VST1`. With a list both are refused |
+| `VST1.P V1.B[1], (R1)(R2<<1)` | `0d820421` | `VST1` | The same |
 | `VLD2 (R1), [V4.D1, V5.D1]` | `0c408c24` | `VLD2 VLD3 VLD4 VST2 VST3 VST4` | There is no such instruction |
 | `VLD1 5(R1), V1.B[1]` | `0d5f0421` | `VLD1` | An offset without `.P` changes other fields. So it is for `VST1` |
 | `VFCVTN V2.H8, V4.B8` | `0e616844` | `VFCVTN VFCVTN2` | Any arrangement gives the words for D and S |
@@ -216,5 +230,8 @@ These instructions are wrong, and the assembler of the tree accepts them. A rebu
 | `CLREX $33` | `d503315f` | `CLREX` | The same |
 | `STXP (R2, RSP), (R1), R6` | `c8267c22` | `STXP STXPW STLXP STLXPW` | `RSP` in a pair is taken for `ZR`. `STP` and `LDP` refuse it |
 | `LDXP (R1), (RSP, R5)` | `c87f143f` | `LDXP LDXPW LDAXP LDAXPW` | The same |
+| `STXP (F2, F3), (R1), R6` | `c8260c22` | `STXP STXPW STLXP STLXPW` | Registers for floating point in a pair are taken for general ones |
+| `LDXP (R1), (F4, F5)` | `c87f1424` | `LDXP LDXPW LDAXP LDAXPW` | The same |
+| `CASPD (F2, F3), (R1), (F6, F7)` | `48227c26` | `CASPD CASPW` | The same |
 
-In one place it is the other way round: the assembler refuses a load or store that is right. An offset of more than 32 bits stands after the code, but is examined by its lower 32 bits. `MOVD 0x100000008(R1), R2` is refused for its 8, and `MOVD 0x112345678(R1), R2` is taken.
+In one place it is the other way round: the assembler refuses a load or store that is right. An offset of more than 32 bits stands after the code, but is examined by its lower 32 bits. `MOVD 0x100000008(R1), R2` is refused for its 8, and `MOVD 0x112345678(R1), R2` is taken. And an index with a shift of 0, `VLD1.P (R1)(R2<<0), [V1.B16]`, is refused, though it says no more than `(R2)`.

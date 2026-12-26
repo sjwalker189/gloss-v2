@@ -14,14 +14,14 @@ A row of the table of [arm64 instructions](arm64.md) ends in a number, its **cas
 | Operand | Example | Its parts |
 | --- | --- | --- |
 | a general register | `R1`, `RSP`, `ZR` | `.SP` and `.ZR`: is it this one? `.R`: is it a general register at all? |
-| memory | `8(R1)`, `x-8(SP)`, `·a+4(SB)` | `.base`, the register, absent for a named place; `.off`; `.sym`, the symbol |
-| memory with an index | `(R1)(R2.SXTW<<3)` | `.base`, `.index`, `.option`, `.amount` |
+| memory | `8(R1)`, `x-8(SP)`, `·a+4(SB)` | `.base`, the register, absent for a named place; `.SP`: is the base `RSP`?; `.off`; `.sym`, the symbol; `.align`, its alignment if one is known |
+| memory with an index | `(R1)(R2.SXTW<<3)` | `.base`, `.SP`, `.index`; `.option`, as for an extended register, absent without a name for it; `.amount`, 0 if none is written |
 | an address as a constant | `$8(R1)`, `$x-8(SP)`, `$·a(SB)` | `.base`, `.off`, `.sym` |
 | a shifted register | `R1<<2` | `.amount`; `.kind` is 0 for `<<`, 1 for `>>`, 2 for `->`, 3 for `@>` |
 | an extended register | `R1.UXTW<<2` | `.amount`; `.option` is 0 to 7 for `UXTB`, `UXTH`, `UXTW`, `UXTX`, `SXTB`, `SXTH`, `SXTW`, `SXTX` |
 | a vector with an arrangement | `V1.H8` | `.T`, the arrangement; `.Q`, 1 if all 128 bits are used; `.size`, the size of an element: 0 for B, 1 for H, 2 for S, 3 for D, 4 for Q |
 | an element | `V1.S[3]` | `.size`; `.i`, the index |
-| a list, of one to four registers in a row, `V0` after `V31`, all with one arrangement | `[V1.B16, V2.B16]` | `.first`, `.count`, `.Q`, `.size` |
+| a list, of one to four registers in a row, `V0` after `V31`, all with one arrangement, which is not `Q1` | `[V1.B16, V2.B16]` | `.first`, `.count`, `.Q`, `.size` |
 | a pair, without `RSP` | `(R1, R2)` | `.first`, `.second`; `.float`: are they registers for floating point? |
 | a floating-point constant | `$(1.5)` | `.bits`, the 64 bits of the number |
 | a place in the code | `3(PC)`, a label | `.dist`, the bytes from this instruction to it; `.page`, the distance in pages of 4096 bytes: the number of the page of the place less that of the page of the instruction, both counted from the start of the function; `.sym` for a function |
@@ -29,13 +29,13 @@ A row of the table of [arm64 instructions](arm64.md) ends in a number, its **cas
 | any other name | `PLDL1KEEP` | `.name`, the name; alone it is the name too |
 | a system register | `TPIDR_EL0` | its bits as the number, `.name`, `.readable`, `.writable` |
 
-`.class` is the [class](arm64.md#all-classes) of any operand. Below, `has(x)` asks if the operand or the part `x` is there.
+`.class` is the [class](arm64.md#all-classes) of any operand. Below, `has(x)` asks if the operand or the part `x` is there. A part of an operand that is not there is not there either, but `.SP`, `.ZR` and `.R` are false for it. So are they for an operand of another kind. What is not there is equal to nothing: `==` is false and `!=` is true.
 
 ### Places in the frame
 
 A place that has a name is counted from an edge of the frame, and `.off` is its offset from `RSP`, which is the base. The size that a program writes in `TEXT` is not that of the whole frame. The assembler adds 8 bytes for the return address, and then 8 or 16 more, so that the sum is a multiple of 16; the saved frame pointer is there. A function without a call and with the size 0 has no frame, nor has one with `NOFRAME`.
 
-- To the number in `x-8(SP)` it adds the size in `TEXT` and 8, or 0 if there is no frame.
+- To the number in `x-8(SP)` it adds the size in `TEXT` and 8, or 0 if there is no frame. That is the size of the whole frame less the 8 or 16 bytes.
 - To the number in `x+8(FP)` it adds the size of the whole frame and 8.
 
 {{check arm64-frames}}
@@ -81,7 +81,9 @@ The lowest bit turns a condition over, so `EQ` and `NE` are neighbours. N, Z, C 
 
 `op` is the opcode, and `size` the size that the row gives. `post` and `pre` are true for an opcode with `.P` and `.W`. `REG`, `IMM` and `MEM` are the [base words of the opcode](arm64-opcodes.md), and `REG[ADD]` is the one of `ADD`.
 
-The operators and what binds tighter are those of Gloss: `<<`, `>>`, `&` and `&^` bind like a multiplication, `|` and `^` like an addition. So `a<<5 | b` needs no parentheses. `a or b` is `b` if the operand `a` is not there. `a in [b, c]` is true if `a` is one of the list. A name in capitals that is none of these stands for itself: an opcode, a class, an arrangement, a type of relocation. A `match` without a line for its value refuses the instruction. The last line of a helper is its value.
+The operators and what binds tighter are those of Gloss: `<<`, `>>`, `&` and `&^` bind like a multiplication, `|` and `^` like an addition. So `a<<5 | b` needs no parentheses. `a or b` is `b` if `a`, an operand or a part of one, is not there; it binds weakest of all. `&&` and `||` look at their second side only if the first does not decide. `a in [b, c]` is true if `a` is one of the list. A name in capitals that is none of these stands for itself: an opcode, a class, an arrangement, a type of relocation. `if` and `match` choose between lines, or between values where a value is needed; an `else` may stand on the line after the brace. A `match` without a line for its value refuses the instruction. The last line of a helper is its value, also if that line is an `if`.
+
+Numbers have 64 bits and a sign, and what does not fit is cut off: `0xffff<<48` is negative. `>>` keeps the sign. `^` before a number turns all 64 bits over. A word is the lowest 32 bits of what stands after `word`.
 
 Four more tables are used like `REG`: `SYSOP` has the bits of the [operations by name](arm64-system.md#operations-by-name) and `NEEDS` whether a register follows; `PRFOP` and `RPRFOP` have the numbers of the [hints](arm64-system.md#hints) for `PRFM` and `RPRFM`.
 
@@ -91,7 +93,7 @@ Four more tables are used like `REG`: `SYSOP` has the bits of the [operations by
 | `words l` | the next words are those of the list `l` |
 | `must x` | if `x` is false, the instruction is refused |
 | `reloc T n x` | a relocation of the type `R_T`, at the first word of the instruction, for `n` bytes, with the symbol and the offset of `x` |
-| `literal v, n` | the constant `v` is put after the code, in `n` bytes. `there` is the distance to it from the instruction |
+| `literal v, n` | the constant `v` is put after the code, in `n` bytes, or found there. From here on `there` is the distance to it from the instruction, and `kept` the bytes that it has: `n`, or the other length if [it was there already](../arm64enc/layout.md#the-pool-of-constants) |
 
 Register 27 is kept for the assembler. The longer sequences use it, so a program that has something in `R27` loses it at such an instruction.
 
@@ -125,7 +127,7 @@ def store(w) {
 def plain(w) { if width(w) == 64 { 3 } else { 2 } }
 ```
 
-```arm64-def | The 8 bits for a floating-point constant, from the 64 bits of the number: its sign, one bit of the exponent, and the six bits after that part of the exponent which all such numbers share. These are the 256 numbers `n/16 * 2^e`, with `n` from 16 to 31 and `e` from -3 to 4, and their negatives.
+```arm64-def | The 8 bits for a floating-point constant, from the 64 bits of the number: its sign, one bit of the exponent, and the six bits after that part of the exponent which all such numbers share. These are the 256 numbers `n/16 * 2^e`, with `n` from 16 to 31 and `e` from -3 to 4, and their negatives. 2.0 is one of them, but never comes here: [it is put into a symbol](arm64.md#the-five-places).
 def float8(b) {
 	must b & (1<<48 - 1) == 0
 	must b>>54 & 0x1ff in [0x100, 0x0ff]
@@ -176,12 +178,12 @@ def high(v, z) {
 }
 ```
 
-```arm64-def | The load of a constant that stands after the code into `R27`, 32 or 64 bits long, and how many bytes it takes there. If the same value stands there already in the other length, it is used, and the load has that length: see [the pool](../arm64enc/layout.md#the-pool-of-constants).
+```arm64-def | How many bytes an offset takes after the code, and the load of what stands there into `R27`. The load is as long as the constant there is.
 def bytes(v) {
 	if 0 <= v && v < 1<<31 { 4 } else { 8 }
 }
-def nearby(n) {
-	0x18000000 | (n>>3)<<30 | (there>>2)<<5 | 27
+def nearby() {
+	0x18000000 | (kept>>3)<<30 | (there>>2)<<5 | 27
 }
 ```
 
@@ -190,24 +192,21 @@ def nearby(n) {
 ```arm64-case 0 | Nothing. `PCALIGN` is padding, which the layout of the function makes, and the others are for the tables of the function.
 ```
 
-```arm64-case 14 | A word of data.
-if has(to.sym) {
-	word 0
-	reloc ADDR 4 to
-} else {
-	word to & 0xffffffff
-}
+```arm64-case 14 | A word of data. An address does not fit.
+must !has(to.sym)
+word to
 ```
 
-```arm64-case 11 | Two words of data, the lower first.
+```arm64-case 11 | Two words of data, the lower first. A place in the frame is no data: `off` without a base.
+must has(to.sym) || has(to.base) || !has(to.off)
 if has(to.sym) {
 	word 0
 	word 0
 	reloc ADDR 8 to
 } else {
 	v = to.off or to
-	word v & 0xffffffff
-	word v>>32 & 0xffffffff
+	word v
+	word v>>32
 }
 ```
 
@@ -349,7 +348,14 @@ if to.SP || reg.SP {
 }
 ```
 
+```arm64-def | Whether a constant takes more than one instruction to load, as the rows of cases 13 and 28 promise. With `ZR` in a place that the shorter rows keep for `RSP`, as in `CMP $1, ZR`, a smaller constant comes to them too: [the assembler takes it](arm64.md#what-the-assembler-does-not-check). `load` has no answer for 0 and -1, and is not asked.
+def long(class) {
+	width(REG) == 32 || class in [ADDCON2, MOVCON2, MOVCON3, VCON]
+}
+```
+
 ```arm64-case 13 | An addition or comparison with a constant that takes two to four instructions to load.
+must long(from.class)
 must !(has(reg) && reg == 27)
 must !(op in [ADDS, ADDSW, SUBS, SUBSW] && to.SP)
 Rd = to or 31
@@ -363,6 +369,7 @@ if to.SP || has(to) && reg.SP {
 ```
 
 ```arm64-case 28 | The same for logic, which has no form for `RSP`.
+must long(from.class)
 must !(has(reg) && reg == 27)
 Rd = to or 31
 words load(27, from, width(REG))
@@ -451,7 +458,7 @@ if size == 4 {
 
 ```arm64-case 34 | The same with an offset that no two additions make. It is always 8 bytes after the code.
 literal from.off, 8
-word nearby(8)
+word nearby()
 word REG[ADD] | 1<<21 | 27<<16 | 3<<13 | (from.base or 31)<<5 | to
 ```
 
@@ -541,7 +548,7 @@ if -4095 <= v && v <= 4095 {
 } else {
 	must to != 27 && Rn != 27
 	literal v, bytes(v)
-	word nearby(bytes(v))
+	word nearby()
 	word MEM | 1<<21 | 27<<16 | 3<<13 | 2<<10 | Rn<<5 | to
 }
 ```
@@ -560,28 +567,31 @@ if -4095 <= v && v <= 4095 {
 } else {
 	must from != 27 && Rn != 27
 	literal v, bytes(v)
-	word nearby(bytes(v))
+	word nearby()
 	word store(MEM) | 1<<21 | 27<<16 | 3<<13 | 2<<10 | Rn<<5 | from
 }
 ```
 
-```arm64-case 98 | A load with an index, which may be shifted by the size of what is loaded, or not at all.
+```arm64-case 98 | A load with an index, which may be shifted by the size of what is loaded, or not at all. It may be widened by `UXTW`, `SXTW` or `SXTX`.
+must !has(from.option) || from.option in [2, 6, 7]
 must from.amount in [0, scale(MEM)]
 s = if from.amount == 0 { 0 } else { 1 }
 word MEM | 1<<21 | from.index<<16 | (from.option or 3)<<13 | s<<12 | 2<<10 | from.base<<5 | to
 ```
 
 ```arm64-case 99 | The same for a store.
+must !has(to.option) || to.option in [2, 6, 7]
 must to.amount in [0, scale(MEM)]
 s = if to.amount == 0 { 0 } else { 1 }
 word store(MEM) | 1<<21 | to.index<<16 | (to.option or 3)<<13 | s<<12 | 2<<10 | to.base<<5 | from
 ```
 
-A load from a symbol needs its page and its place in the page. If the place is a multiple of the size, the load itself can hold it, and the sequence is two instructions, not the three of the row's size. The assembler knows this if the offset is such a multiple, and the symbol has no smaller alignment that is known. The vector forms, and `FMOVQ`, always take three.
+A load from a symbol needs its page and its place in the page. If the place is a multiple of the size, the load itself can hold it, and the sequence is two instructions, not the three of the row's size. The assembler knows this if the offset is such a multiple, and the symbol has no smaller alignment that is known. [The layout](../arm64enc/layout.md#symbols-and-relocations) asks the same question for the size. The vector forms, and `FMOVQ`, always take three.
 
 ```arm64-def | Whether the place in the page goes into the load, and the relocation for it.
-def two(off) {
-	!(op in [VMOVS, VMOVD, VMOVQ, FMOVQ]) && off % (1<<scale(MEM)) == 0
+def two(off, align) {
+	unit = 1<<scale(MEM)
+	!(op in [VMOVS, VMOVD, VMOVQ, FMOVQ]) && off % unit == 0 && (align or unit) >= unit
 }
 def inload() {
 	match scale(MEM) {
@@ -595,7 +605,7 @@ def inload() {
 
 ```arm64-case 65 | A load from a symbol.
 word IMM[ADRP] | 27
-if two(from.off) {
+if two(from.off, from.align) {
 	word MEM | 1<<24 | 27<<5 | to
 	reloc (inload()) 8 from
 } else {
@@ -608,7 +618,7 @@ if two(from.off) {
 ```arm64-case 64 | A store to a symbol.
 must from != 27
 word IMM[ADRP] | 27
-if two(to.off) {
+if two(to.off, to.align) {
 	word store(MEM) | 1<<24 | 27<<5 | from
 	reloc (inload()) 8 to
 } else {
@@ -693,7 +703,7 @@ if high(v, 0) >= 0 {
 } else {
 	must op in [LDP, LDPW, FLDPQ, STP, STPW, FSTPQ]
 	literal v, bytes(v)
-	word nearby(bytes(v))
+	word nearby()
 	word REG[ADD] | 1<<21 | 27<<16 | 3<<13 | Rn<<5 | 27
 }
 word pair(1, 0, 27, to.first, to.second, to.float)
@@ -710,7 +720,7 @@ if high(v, 0) >= 0 {
 } else {
 	must op in [LDP, LDPW, FLDPQ, STP, STPW, FSTPQ]
 	literal v, bytes(v)
-	word nearby(bytes(v))
+	word nearby()
 	word REG[ADD] | 1<<21 | 27<<16 | 3<<13 | Rn<<5 | 27
 }
 word pair(0, 0, 27, from.first, from.second, from.float)
@@ -736,7 +746,7 @@ reloc ADDRARM64 8 to
 
 ```arm64-case 58 | A load with an order, or one that watches the address. A field that is not used is all ones.
 if has(to.first) {
-	must to.first != to.second
+	must to.first != to.second && !to.float
 	word REG | 31<<16 | to.second<<10 | from.base<<5 | to.first
 } else {
 	word REG | 31<<16 | 31<<10 | from.base<<5 | to
@@ -747,7 +757,7 @@ if has(to.first) {
 a = from.first or from
 if has(to2) {
 	must to2 != a && (to.SP || to2 != to.base)
-	must !has(from.second) || to2 != from.second
+	must !has(from.second) || to2 != from.second && !from.float
 }
 word REG | (to2 or 31)<<16 | (from.second or 31)<<10 | to.base<<5 | a
 ```
@@ -760,6 +770,7 @@ word REG | from<<16 | to.base<<5 | to2
 ```arm64-case 106 | A comparison and exchange of two registers. Each pair starts at an even one.
 must from.first & 1 == 0 && to2.first & 1 == 0
 must from.second == from.first + 1 && to2.second == to2.first + 1
+must !from.float && !to2.float
 must has(to.base)
 word REG | from.first<<16 | to.base<<5 | to2.first
 ```
@@ -896,6 +907,7 @@ word REG | from.Q<<30 | s<<22 | (if op == VMOV { from } else { 0 })<<16 | from<<
 ```
 
 ```arm64-case 109 | A comparison with 0.
+must if has(from.bits) { from.bits &^ (1<<63) == 0 } else { from == 0 }
 must reg.T == to.T && reg.T != D1 && reg.T != Q1
 s = if has(from.bits) { fsize(reg.size) } else { reg.size }
 word IMM | reg.Q<<30 | s<<22 | reg<<5 | to
@@ -1048,20 +1060,20 @@ def lanes(n, Q, z) {
 }
 ```
 
-```arm64-def | After a load with `.P` the base moves by a register, or by exactly the bytes that were loaded: then the field is 31. The offset may be left out, and is the same: `VLD1.P (R0), [V1.B16]`.
-def moved(index, off, n, Q, z) {
+```arm64-def | After a load with `.P` the base moves by a register, as it is, or by exactly the bytes that were loaded: then the field is 31. The offset may be left out, and is the same: `VLD1.P (R0), [V1.B16]`.
+def moved(index, how, by, off, n, Q, z) {
 	many = if op in [VLD1R, VLD2R, VLD3R, VLD4R] { n<<z } else { n * (8<<Q) }
-	must has(index) || off == many || off == 0
+	must if has(index) { !has(how) && by == 0 } else { off == many || off == 0 }
 	1<<23 | (index or 31)<<16
 }
 ```
 
 ```arm64-case 81 | Loads of whole registers.
-word REG | (if post { moved(from.index, from.off, to.count, to.Q, to.size) } else { 0 }) | to.Q<<30 | lanes(to.count, to.Q, to.size)<<12 | to.size<<10 | from.base<<5 | to.first
+word REG | (if post { moved(from.index, from.option, from.amount, from.off, to.count, to.Q, to.size) } else { 0 }) | to.Q<<30 | lanes(to.count, to.Q, to.size)<<12 | to.size<<10 | from.base<<5 | to.first
 ```
 
 ```arm64-case 84 | Stores of whole registers.
-word 0x0c000000 | (if post { moved(to.index, to.off, from.count, from.Q, from.size) } else { 0 }) | from.Q<<30 | lanes(from.count, from.Q, from.size)<<12 | from.size<<10 | to.base<<5 | from.first
+word 0x0c000000 | (if post { moved(to.index, to.option, to.amount, to.off, from.count, from.Q, from.size) } else { 0 }) | from.Q<<30 | lanes(from.count, from.Q, from.size)<<12 | from.size<<10 | to.base<<5 | from.first
 ```
 
 ```arm64-def | One element: its place in the register, in bytes, is spread over Q, S and size, and above them stands the kind.
@@ -1075,7 +1087,7 @@ def one(i, z) {
 
 ```arm64-case 97 | A load of one element.
 if post {
-	must has(from.index) || from.off == 1<<to.size
+	must if has(from.index) { !has(from.option) && from.amount == 0 } else { from.off == 1<<to.size }
 	word 0x0dc00000 | (from.index or 31)<<16 | one(to.i, to.size) | from.base<<5 | to
 } else {
 	must from.off == 0
@@ -1085,7 +1097,7 @@ if post {
 
 ```arm64-case 96 | A store of one element.
 if post {
-	must has(to.index) || to.off == 1<<from.size
+	must if has(to.index) { !has(to.option) && to.amount == 0 } else { to.off == 1<<from.size }
 	word 0x0d800000 | (to.index or 31)<<16 | one(from.i, from.size) | to.base<<5 | from
 } else {
 	must to.off == 0
