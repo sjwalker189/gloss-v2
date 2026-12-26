@@ -84,3 +84,14 @@ is held to is in the last column.
 | `regalloc-uses` | directive | the distances to the next use | the same |
 | `pkgbits` | stage | `pkgbits marked SECTION N`: an element of a file with markers | the export data |
 | `pkgbitsmove` | stage | the steps that make export data from the unit | export data, equal to the compiler's |
+| `errors-counts` | check | a number of errors, and how many files have so many when one token of the running program is left out | the parser |
+| `errors-first` | check | a file, and all that the parser says of it, in order | the parser |
+| `errors-foreign` | check | a file, and code that is in the text for the parser, or "unchanged" | the rewrite of foreign code |
+| `errors-hidden` | check | the messages of loops that never show | the rules of `grammar/recovery.ebnf` and their samples |
+| `errors-older` | check | a file, and "older" or "today's" | `usesSemicolons` |
+| `errors-parts` | check | a set of `grammar/recovery.ebnf`, and its tokens | the file, which `gloss run ./grammar` holds to the parser |
+| `errors-program` | directive | `{{errors-program NAME \| CAPTION}}`: a program of `running/`, and the text that the parser reads of it | the rewrite, by the page's steps and by the compiler |
+| `errors-rules` | directive | `{{errors-rules SECTION}}`: the rules of a section of `grammar/recovery.ebnf`, with what the parser says of each sample | the parser |
+| `errors` | fence | a file with what the parser says of it below each place. `edit`: lines of the running program to be changed, `- old` and `+ new`; `tree=KIND`: the first node of the kind | the parser |
+| `errors-columns` | fence | `errors-columns WORD WORD`: a file with foreign code, and where the words are before and after the rewrite | the compiler |
+| `errors-rewrite` | fence | a file with foreign code, and the text that the parser reads | the compiler |
