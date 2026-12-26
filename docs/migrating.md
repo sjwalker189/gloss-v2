@@ -399,6 +399,10 @@ Scripts and `gloss.toml` files that relied on that need a look:
   (`-json`, `-cover`, `-coverprofile`, `-covermode`, `-coverpkg`,
   `-vet`, `-exec`, `-cpu`, `-parallel`, `-shuffle`) are still taken and
   ignored.
+- **The compiler's flags** (`-gcflags`) `-E`, `-j`, `-complete` and
+  `-errorurl`, and the settings `gccheck`, `gcprog`, `interfacecycles`,
+  `simd` and `syncframes` of `-d`, are gone and so are errors. They showed
+  nothing and checked nothing; take them out.
 - **Exit status.** A command line that is wrong (an unknown command,
   flag or help topic, a flag without its value) exits with 2; a command
   that fails at what it was asked exits with 1, as before. An unknown
