@@ -89,6 +89,7 @@ A term is explained in full where it first appears. This page has a short defini
 | export data | | 3.3 | What a compiled package tells the packages that import it: its types, its declarations and the bodies that may be inlined. |
 | reference table | | 3.1 | The list at the start of an element of the container, with the other elements it refers to. |
 | varint | variable-length number | 3.1 | A number written in as few bytes as it needs, seven bits in each, the last byte below 0x80. |
+| interning | to intern | 3.1 | Keeping each text once, and naming it by its number or its address, so that equal texts are found without comparing them. |
 | zigzag | | 3.1 | A way to write a signed number as an unsigned one, so that small negative numbers stay small. |
 | fingerprint | | 3.1 | A hash of a package's export data. The linker uses it to see that all packages were compiled against the same version of it. |
 | sync marker | | 3.1 | A number written between the values of a unit, only for finding mistakes, that says what comes next. |

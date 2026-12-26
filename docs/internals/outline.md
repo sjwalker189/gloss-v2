@@ -343,8 +343,8 @@ Info: each table, what keys it, who writes it, who reads it. The key of file, st
 
 ### Part 3. Lowering: the unit, the tree and its rewrites
 
-**3.1 The container format: pkgbits** (required, M, 1 page)  
-Header, ten sections, element ends, 8-byte fingerprint; each element's reference table; varints, strings, constants; sync markers and how to use them to find a reader that has lost its place; versions.  
+**3.1 The container format: pkgbits** (required, M, 2 pages)  
+Page 1: header, ten sections, element ends, 8-byte fingerprint; each element's reference table; varints, strings, constants. Page 2: writing it, and moving elements to another file; sync markers and how to use them to find a reader that has lost its place; versions.  
 *Test:* Decode and encode every export file of std to the same bytes.  
 *After:* 1.1  
 *Sources:* `compiler/lib/internal/pkgbits`
