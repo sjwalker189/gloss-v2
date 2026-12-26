@@ -62,7 +62,7 @@ A **writer** has the function `write(p)`. It either writes all of `p` and return
 
 The buffered writer has 4,096 bytes too. `flush` writes out what is in it. Four things are relied on:
 
-1. **The first error stays.** After a write has failed, all later ones do nothing and return the same error. So the compiler makes thousands of small writes without looking at one result, and looks once at the end.
+1. **The first error stays.** After a write has failed, all later ones, and `flush`, do nothing and return the same error. So the compiler makes thousands of small writes without looking at one result, and looks once at the end.
 2. **Nothing is written until the buffer is full, or `flush` is called.** Whoever closes the file without a `flush` loses the end of it. Closing the toolchain's own files flushes them.
 3. **To ask for the position, or to change it, flushes first.** That is what the first figure shows.
 4. **Large writes go past the buffer** if it is empty, and are not copied.
@@ -119,7 +119,7 @@ return the mapping from at on, read only
 
 A first version reads each file whole. It costs memory and a little time, and nothing else changes.
 
-The output of the linker is mapped as well, and written to. When all sizes are known, the file is given its full length and mapped, and each symbol is copied to its place. Several tasks do this at once, each in a part of its own. What is written behind the end that was planned goes to an ordinary list first, and is added when it reaches 10 MiB or at the end. Three details have cost somebody a day:
+The output of the linker is mapped as well, and written to. When all sizes are known, the file is given its full length and mapped, and each symbol is copied to its place. Several tasks do this at once, each in a part of its own. What is written behind the end that was planned goes to an ordinary list first, and is added when it has more than 10 MiB, and at the end. Three details have cost somebody a day:
 
 - Room on the disk is asked for before the file is mapped. Otherwise a full disk shows as a signal in the middle of a copy, and not as an error. If the file system does not know the request, the linker goes on without.
 - The linker removes an old output file before it makes the new one, if it is a regular file. Many systems refuse to write to a program that is running. On macOS the kernel remembers the signature of a file it has run, and kills the program if other bytes appear in the same file. For the same reason the [scripts](compare.md#a-tool-in-place-of-the-installed-one) that install a tool delete the old one and do not copy over it.
@@ -143,7 +143,7 @@ A few more habits belong to files:
 
 - A system call that was interrupted by a signal is made again. The standard streams may be in a mode in which they say "not now" when a pipe is full. Then the writer waits a thousandth of a second and tries again, or the end of a long message is lost.
 - One read or write asks the system for at most 2^30 bytes. macOS refuses 2^31 and more.
-- **Half a file must not look like a whole one.** The compiler and the assembler write to the name after `-o` at once, and on an error remove the file before they exit. The linker does too. The build command gives them names in a directory of its own, and copies the file to the cache only when the tool has ended with status 0. If the compiler is killed, no one takes its half file for an archive.
+- **Half a file must not look like a whole one.** The compiler and the assembler write to the name after `-o` at once, and on an error remove the file before they exit. The linker does too. The build command gives them names in a directory of its own, and copies the file to the cache only when the tool has ended with status 0. If the compiler is killed, no one takes its half file for an archive. Whoever runs a tool by hand has to look at its status.
 - **Temporary files** stand where the variable `TMPDIR` says, or else in `/tmp`. Two compilers run at the same time, so a name has to be one that no other has. The front end uses the number of its process, `glossunit-` and the number. The linker makes a directory whose name ends in a random number of 32 bits, and tries another if it exists, up to 10,000 times. A program that is killed leaves its files behind. That is why a name made of the process's number has to be overwritten without a complaint.
 
 ## Sizes that come from a file

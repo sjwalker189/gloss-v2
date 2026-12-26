@@ -1,7 +1,7 @@
 title: Finding the first difference
 tab: The first difference
 chapter: T.1
-place: 2
+place: 3
 need: Required. The program that makes a source file smaller can be replaced by patience.
 search: How two versions of a tool of the Gloss toolchain are compared over every package of a build with a small script, how the first difference is followed down to a symbol, and how the source that shows it is made smaller by a program until no line can be left out.
 
@@ -18,7 +18,7 @@ yours : your glossc / makes b.a
 cmp : the same? / a line for each package
 ```
 
-The commands of [the page before](stages.md) test a stage with one program. The running program has 22 lines. The toolchain, with the library and the runtime, has a hundred packages and more, and in them stands nearly everything that the language allows. Each of them is a test, if somebody compares.
+The commands of [the first page](stages.md) test a stage with one program. The running program has 22 lines. The toolchain, with the library and the runtime, has a hundred packages and more, and in them stands nearly everything that the language allows. Each of them is a test, if somebody compares.
 
 ## A tool in place of the installed one
 
@@ -99,7 +99,12 @@ A small reader that prints the symbols of an object as text, one line for each, 
 
 Now you have a function of 300 lines, and somewhere in it is an expression that your compiler gets wrong. Leave out a line and see whether the difference is still there. If it is, the line had nothing to do with it. This is boring, so a program does it. It begins with large parts, and goes on with smaller ones when no large part can be left out:
 
-```pseudo | list is the lines of the file. bad says whether a list of lines still shows the mistake; it is so for the whole list. "Rounded up" is for a length that n does not divide.
+```pseudo | bad says whether a list of lines still shows the mistake. "Rounded up" is for a length that n does not divide.
+list <- the lines of the file, each with
+        its line feed; what stands behind
+        the last line feed is dropped
+if not bad(list):
+    stop, with status 1
 n <- 2               -- in how many parts
 while list has more than one line:
     size <- length of list div n,
@@ -118,9 +123,10 @@ while list has more than one line:
             stop
         n <- the smaller of 2*n
                 and the length of list
+ask bad(list) once more
 ```
 
-When it stops, no single line can be left out. Two together sometimes can. If `n` is larger than the list after a part has gone, `size` is 1. The number of tries is a few times the number of lines if the mistake is in one place, and grows with the square of that number at the worst.
+To ask `bad` is to write the list to the file and to run a command on it. So the last question leaves the file with the lines that are left. When the program stops, no single line can be left out. Two together sometimes can. If `n` is larger than the list after a part has gone, `size` is 1. The number of tries is a few times the number of lines if the mistake is in one place, and grows with the square of that number at the worst.
 
 Everything depends on `bad`. A program with a line less is usually no program at all, and both compilers refuse it. That is not the mistake you are looking for. So `bad` asks for two things: the real compiler takes the program, **and** the two outputs differ. For a compiler that crashes it is: the real one takes it, and yours ends with status 3. For a program that runs wrongly: it compiles, runs to its end within a second, and prints something else. If you leave out the first half, you end with a small file that is wrong in some quite different way.
 

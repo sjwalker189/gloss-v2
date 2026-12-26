@@ -14,7 +14,7 @@ search: How the Gloss toolchain writes numbers into files, in both byte orders a
 
 A number in memory has an order of bytes that the machine chooses. A number in a file has the one that the format chooses, and the program that writes it may run on another machine. So a stage never copies a number from memory to a file. It writes the bytes one by one.
 
-All three machines of Gloss, and nearly all its formats, have the lowest byte first: the container, the object, the instructions of both machines, ELF, Mach-O, the debugging information. The highest byte comes first in the signature of an executable for macOS, and in the length before a packed section. The hashes below have the highest first too, inside.
+All three machines of Gloss, and nearly all its formats, have the lowest byte first: the container, the object, the instructions of both machines, ELF, Mach-O, the debugging information. The highest byte comes first in the signature of an executable for macOS, and in the length in front of a section that is packed in an old way, `.zdebug_`, which only occurs in objects of C. The hashes below have the highest first too, inside.
 
 ## Numbers of a few bytes
 
@@ -103,7 +103,8 @@ Messages are made from a pattern with places in it, `%d` for a number. Most of t
 | `%b` | `5` | `101` | in binary |
 | `%o` | `8` | `10` | in octal |
 | `%s` | `"a b"` | `a b` | a text as it is |
-| `%q` | `"a\tb\"é\x01"` | `"a\tb\"é\x01"` | a text as it stands in source: between quotes, with escapes |
+| `%q` | `"a\tb\"é\x01"` | `"a\tb\"é\x01"` | [a text between quotes](#a-text-between-quotes), with escapes |
+| `%q` | `"\xff\u200b\U0001f600"` | `"\xff\u200b😀"` | a byte that is no character, one that cannot be seen, and one that can |
 | `%x` | `"area"` | `61726561` | the bytes of a text |
 | `%v` | `"a b"` | `a b` | whatever suits the value |
 | `%v` | `true` | `true` | |
@@ -117,13 +118,29 @@ Messages are made from a pattern with places in it, `%d` for a number. Most of t
 
 `*` in place of a width takes it from the values. `%T` gives the type of a value, `%p` an address, and `%w` an error that is kept inside a new one. They only occur in messages.
 
+### A text between quotes
+
+`%q` gives a text back as it could stand in source. It goes over the characters in order. Each is written in the first of these ways that fits:
+
+| What is there | What is written |
+| --- | --- |
+| a byte that belongs to no character in valid UTF-8 | `\x` and two digits |
+| `"` or `\` | itself, with a `\` in front |
+| a character that can be printed | itself |
+| the bytes 7 to 13 | `\a` `\b` `\t` `\n` `\v` `\f` `\r` |
+| below 32, or 127 | `\x` and two digits |
+| up to `ffff` | `\u` and four digits |
+| any other | `\U` and eight digits |
+
+The digits are hexadecimal and in lower case. *Can be printed* are the letters, marks, numbers, punctuation and symbols of Unicode, and of all kinds of spaces only the ordinary one. [A program of the reference pages](../ref/made-numbers.md#printable-characters) makes the list.
+
 Types, nodes of the tree and positions have a method that writes them, and `%v`, `%+v`, `%s`, `%S`, `%L` and `%-S` call it. What it writes for a type is a name in the object. It belongs to the stage and not to the plumbing: see [[symbols and names => 6.1]].
 
 ## Flags
 
 The three tools read their [flags](../ref/flags.md) alike. The build command writes them, and two things in how it does so decide what has to be read: a flag with a value may be `-p main` or `-buildid=x`, and a flag that is only on or off never takes the next word.
 
-```pseudo | Reading the words after the tool's name. A flag has a kind: a bool, or something with a value.
+```pseudo | Reading the words after the tool's name. A flag has a kind: a bool, a counter, or something with a value. An error ends the program.
 while there is a word w:
     if w is shorter than 2, or
             does not begin with '-':
@@ -140,10 +157,22 @@ while there is a word w:
         value <- all after the first '='
         name <- all before it
     if there is no flag with this name:
+        if it is h or help:
+            print all flags
         error: provided but not defined
     if it is a bool:
         set it to value, or to true
             if there was no '='
+    else if it is a counter:
+        if there was no '=', or
+                value is true:
+            add 1
+        else if value is false:
+            set it to 0
+        else:
+            set it to value, a decimal
+                number, or error:
+                invalid count
     else:
         if there was no '=':
             if no word is left:
@@ -156,7 +185,16 @@ while there is a word w:
 the words that are left are the files
 ```
 
-A flag given twice has the last value. A bool can be `1`, `t`, `T`, `true`, `TRUE`, `True`, and the same for false. A whole number may be `0x10`, `0b1`, `0o17`, and with a `0` in front it is octal, so `08` is no number. It may have a `_` between digits. A flag that *counts*, such as `-N`, `-l` and `-m`, is a bool that goes up by one each time it stands there: `-l -l` is `-l=2`. For it `true` adds one, `false` is 0, and a number is that number.
+A flag given twice has the last value. What fits a kind is this:
+
+| Kind | Values |
+| --- | --- |
+| bool | `1` `t` `T` `true` `TRUE` `True`, and `0` `f` `F` `false` `FALSE` `False` |
+| counter, such as `-N`, `-l` and `-m` | `true`, `false`, or digits `0` to `9` with a `+` or a `-` in front or none. `010` is ten, and `0x1f` and `1_000` are errors. `-l -l` is the same as `-l=2` |
+| whole number | a sign or none, then `0x`, `0b` or `0o` and digits of that kind, in either case. With only a `0` in front it is octal, so `08` is an error. Without any it is decimal. A `_` may stand between two digits and behind the prefix, so `0x_1f` is right here, though [not in source](../lexer-numbers.md) |
+| text | anything |
+
+A whole number and a counter have 64 bits with a sign. For a whole number that does not fit, the message ends in `value out of range` and not in `parse error`. If a text is wrong *and* too large, the digits decide, from the left: once they make more than 2^64 - 1, it is out of range, whatever follows. Before that a character that is no digit is a parse error. Whether a `_` stands in a wrong place is looked at last.
 
 {{check seams-flags}}
 | Words | Read as |
@@ -166,7 +204,10 @@ A flag given twice has the last value. A bool can be `1`, `t`, `T`, `true`, `TRU
 | `-b true` | `b=true n=0 s="" count=0 rest=["true"]` |
 | `-n 3 -n 4 -` | `b=false n=4 s="" count=0 rest=["-"]` |
 | `-s=a=b -s=` | `b=false n=0 s="" count=0 rest=[]` |
+| `-n=0x_1F -count=010` | `b=false n=31 s="" count=10 rest=[]` |
 | `-n 08` | `error: invalid value "08" for flag -n: parse error` |
+| `-n 9223372036854775808` | `error: invalid value "9223372036854775808" for flag -n: value out of range` |
+| `-count=0x1f` | `error: invalid boolean value "0x1f" for -count: invalid count "0x1f"` |
 | `-b=yes` | `error: invalid boolean value "yes" for -b: parse error` |
 | `-z` | `error: flag provided but not defined: -z` |
 | `-s` | `error: flag needs an argument: -s` |
@@ -178,7 +219,7 @@ The front end looks at the same words before the back end does, and only for [th
 
 ### Words from a file
 
-A system limits how long a command may be. So a word `@FILE` stands for the words in the file FILE, which may have such words too. The build command does not use it. It is there for a build command that does, and it is optional.
+A system limits how long a command may be. So a word `@FILE` stands for the words in the file FILE. It is replaced before anything looks at the words, wherever it stands, also behind a flag that wants a value. A word in the file that begins with `@` is replaced in the same way. Its name counts from the directory in which the tool was started, and not from that of the file. If a file is missing the tool ends with status 1. The build command does not use all this. It is there for a build command that does, and it is optional.
 
 ```pseudo | The words in a file. A blank is a space, a tab, a line feed or a carriage return. "Begun" is what makes an empty word between two quotes count.
 word <- empty; begun <- no; mode <- plain
@@ -230,7 +271,7 @@ A line end is a line feed, or a carriage return with a line feed behind it. A qu
 
 ### Lists inside a flag
 
-`-extldflags 'a "b c"'` gives a list of words as one value. It is split by a simpler rule. Blanks separate the words. A word that *begins* with a quote goes up to the next quote of the same kind, blanks and all. Nothing is escaped, a quote inside a word is a character like any other, and what follows a closing quote is a new word, even without a blank between. A quote that is not closed is an error.
+`-extldflags 'a "b c"'` gives a list of words as one value. It is split by a simpler rule. Blanks, the same four as above, separate the words. A word that *begins* with a quote goes up to the next quote of the same kind, blanks and all. Nothing is escaped, a quote inside a word is a character like any other, and what follows a closing quote is a new word, even without a blank between. A quote that is not closed is an error.
 
 {{check seams-split}}
 | Value | Words |
@@ -243,7 +284,7 @@ A line end is a line feed, or a carriage return with a line feed behind it. A qu
 
 ## Messages and the end of a program
 
-What a tool has to say about a place in the source is a [[diagnostic]], and [[has rules of its own => 2.6]]. All else is a line on standard error, with a name in front: `compile: `, `asm: ` or `link: `, or for errors that the linker finds late the path it was started by. There is one line feed at the end, and a second is not added if the text has one.
+What a tool has to say about a place in the source is a [[diagnostic]], and [[has rules of its own => 2.6]]. All else is a line on standard error. Mostly a name stands in front: `compile: `, `asm: ` or `link: `, or for errors that the linker finds late the path it was started by. A wrong flag is reported without a name, and all flags after it. There is one line feed at the end, and a second is not added if the text has one.
 
 How a program ends is the one thing that every caller reads. These are the statuses of the three tools:
 
@@ -252,27 +293,91 @@ How a program ends is the one thing that every caller reads. These are the statu
 | --- | --- | --- |
 | `0` | `glossc`, `glossasm`, `glosslink` | it is done; warnings may have been printed |
 | `1` | `glossc parse` | a file has a syntax error, or is missing |
+| `1` | `glossc` | a flag has a value of the right kind that is not allowed, such as `-c=0`, or a file is missing that a flag or an `@` names, but for the importcfg |
 | `1` | `glossasm` | a file is missing, or a line of it is wrong |
-| `1` | `glosslink` | the importcfg is missing |
-| `2` | `glossc` | the source is wrong, or a file or a flag is |
-| `2` | `glossasm` | a flag is wrong |
-| `2` | `glosslink` | a flag is wrong, an archive is missing, or it cannot be linked |
+| `1` | `glosslink` | the importcfg is missing, or a line of it is wrong, or an object names a package that was not found in any archive |
+| `2` | `glossc` | the source is wrong, a source file or a package is missing, or a flag cannot be read |
+| `2` | `glossasm` | a flag cannot be read |
+| `2` | `glosslink` | a flag cannot be read, an archive is missing or not in the importcfg, or it cannot be linked |
 | `3` | `glossc` | the compiler itself is wrong: an [[internal error => 1.1]] |
 
-The build command tells 3 from the rest, and asks for a report. A test should do the same. A compiler that stops with 2 at a wrong program is right, and one that stops with 3 never is.
+Whether it is 1 or 2 has grown, and nobody relies on it. The build command tells 3 from the rest, and asks for a report. A test should do the same. A compiler that stops with 2 at a wrong program is right, and one that stops with 3 never is.
 
 ## Asking the real ones
 
 Most of these pieces are small packages of the compiler. The build command does not let a program outside the compiler import them. The compiler has no such rule: it finds a package if the [[importcfg]] says where it is. So a program can use them if it is compiled by hand:
 
-```file seams/ask.gl | It uses the compiler's own random numbers, and its rule for splitting words.
+```file seams/ask.gl | It answers a question on each line of its input: a list to sort, a heap and what is done to it, a seed, words of a file.
+import std.cmd.glossc.internal.heap;
 import std.cmd.glossc.internal.objabi;
 import std.cmd.glossc.internal.prng;
 import std.fmt;
+import std.io;
+import std.slices;
+import std.text;
+
+struct Item {
+	key: int,
+	place: int,
+}
+
+struct Queue {
+	list: List<Item>,
+}
+
+// The five functions that the heap wants of its user.
+impl Queue {
+	pub fn len(&self) int { return len(self.list); }
+
+	pub fn less(&self, i: int, j: int) bool { return self.list[i].key < self.list[j].key; }
+
+	pub fn swap(&self, i: int, j: int) { self.list[i], self.list[j] = self.list[j], self.list[i]; }
+
+	pub fn push(&self, x: any) { self.list.push(x.(Item)); }
+
+	pub fn pop(&self) any {
+		val x = self.list[len(self.list) - 1];
+		self.list = self.list[:len(self.list) - 1];
+		return x;
+	}
+}
 
 fn main() {
-	fmt.println(prng.seeded(1).perm(10));
-	fmt.println(len(objabi.parseArgs(List<byte>("a 'b c' d"))));
+	for l in string(io.readAll(io.stdin()).expect("standard input")).lines() {
+		val what, rest = l.cut(" ").unwrap((l, ""));
+		val n = rest.words().map(w => int.parse(w).unwrap(0)).collect();
+		match what {
+			// The keys. The answer is the places they had before.
+			"sort" => {
+				var list = items(n);
+				slices.sortUnstableBy(list, (a, b) => a.key - b.key);
+				fmt.println(list.map(x => x.place).collect());
+			}
+			// The keys. All are put in with init, and taken out one by one.
+			"heap" => {
+				val q = &Queue(list: items(n));
+				heap.init(q);
+				var out: List<int> = [];
+				for q.len() > 0 {
+					out.push(heap.pop(q).(Item).place);
+				}
+				fmt.println(out);
+			}
+			// A seed and a number.
+			"permutation" => fmt.println(prng.seeded(i64(n[0])).perm(n[1])),
+			// What stands in the file, between quotes with escapes.
+			"words" => fmt.printf("%q\n", objabi.parseArgs(List<byte>(text.unquote(rest).expect(l)))),
+			_ => fmt.println("?"),
+		}
+	}
+}
+
+fn items(keys: List<int>) List<Item> {
+	var out: List<Item> = [];
+	for i, k in keys {
+		out.push(Item(key: k, place: i));
+	}
+	return out;
 }
 ```
 
@@ -287,17 +392,26 @@ shift
 ```
 
 ```run slow | T is the directory with the toolchain's programs, and ROOT the tree.
-sh -eu seams/byhand.sh ask gloss/std/fmt \
+sh -eu seams/byhand.sh ask gloss/std/fmt gloss/std/io \
+	gloss/std/slices gloss/std/text cmd/glossc/internal/heap \
 	cmd/glossc/internal/objabi cmd/glossc/internal/prng
-./ask
+cat >questions <<'END'
+sort 2 2 2 2 2 2 2 2 2 2 2 2 1
+heap 3 5 5 1 3 5
+permutation 1 10
+words "a 'b c' d"
+END
+./ask <questions
 ```
 
 ```output
+[12 6 2 3 4 5 0 7 8 9 10 11 1]
+[3 0 4 1 2 5]
 [8 3 7 6 5 9 1 0 4 2]
-3
+["a" "b c" "d"]
 ```
 
-The tables on this page and the next were made with such a program, `docs/internals/running/seamsprobe.gl`. It reads a question from each line of its input: a heap and what is done to it, a list to sort, a seed, some bytes, a row of words. Whatever language your own version is in, print its answers in the same form and compare the two.
+The heap here gives out the smallest key first. Whatever language your own version is in, let it answer the same questions in the same form, and compare the two outputs with `cmp`. Another package is asked in the same way: import it, name it behind `byhand.sh`, and add a question. The tables on this page and the next come from such a program.
 
 ## How to test yours
 

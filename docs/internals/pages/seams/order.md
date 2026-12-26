@@ -15,39 +15,7 @@ pop
 
 A priority queue gives back the entry that comes first. A sort puts a list in order. Both are used everywhere, and any book has them. But what do they do with two entries of which *neither* comes first? Any answer is right, and the answers are not the same. If the entries are phis that get numbers, or relocations that are written to a file, the answer can be seen in the compiler's output.
 
-So a rebuild that has another queue or another sort makes programs that work and are not the same bytes. That costs you the best test there is, [to compare with the real one](stages.md). This page has the three pieces for which the answer matters, exactly enough to copy.
-
-## Where equal entries can be seen
-
-It was tried. In a copy of the compiler one piece was replaced by another that is also right, and both compilers were given the {{m seams.packages}} packages of the compiler itself with those of the runtime and the library that it needs. This is how many of the compiled packages were then not the same:
-
-| Replaced | By | Packages that differ |
-| --- | --- | --- |
-| the heap | a queue that takes, of equal entries, the one that came first | {{m seams.heapFirst}} |
-| the heap | one that takes the one that came last | {{m seams.heapLast}} |
-| the unstable sort, in the back end | a stable one | {{m seams.sortStable}} |
-| the unstable sort, in the back end | a stable one that is given the list backwards | {{m seams.sortBack}} |
-
-The third row says for how many packages a stable sort will not do. The last one is a sort that shares nothing with the real one but that the result is in order.
-
-The heap has two users. [[Placing phis => 4.10]] has a heap only in a function of more than 500 blocks. Its entries are blocks, a deeper block in the tree of [[dominators]] comes first, and blocks of one depth are equal. The order in which the blocks come out is that in which the phis are made and get their numbers. [[Scheduling => 4.18]] has one for each block. Its comparison ends with the numbers of the two values, so no two are equal, and there any priority queue gives the same result.
-
-The unstable sort is called in more than forty places. In about half of them no two entries were ever equal, since the comparison ends with a number or a name that is there once. In these it could be seen, each with the packages that changed when only this one sort was made stable:
-
-{{check seams-ties}}
-| What is sorted | By | In | Packages |
-| --- | --- | --- | --- |
-| a symbol's relocations, before they are written | the offset | `compiler/lib/internal/obj/objfile.gl`, `writeObjFile` | {{m seams.siteRelocs}} |
-| values that may be equal, to find out which are | the classes of their arguments | `compiler/lib/backend/ssa/cse.gl`, `cse` | {{m seams.siteSplit}} |
-| a class of equal values, to find one that all others can be replaced by | the place of its block in the tree of dominators | `compiler/lib/backend/ssa/cse.gl`, `cse` | {{m seams.siteClass}} |
-| loads that may be joined to pairs | operation, address, memory and offset | `compiler/lib/backend/ssa/pair.gl`, `pairLoads` | {{m seams.sitePairs}} |
-| types and method tables, in the linker | what they are, then their text | `compiler/lib/backend/link/ld/data.gl`, `DodataState.dodataSect` | the program |
-| the units of debugging information, in the linker | the address of their first function | `compiler/lib/backend/link/ld/dwarf.gl`, `Dwctxt.dwarfGenerateDebugSyms` | the program |
-| the symbols of an executable for macOS, in the linker | kind and name | `compiler/lib/backend/link/ld/macho.gl`, `machosymorder` | the program |
-
-The first row has a simple cause. Some relocations change no bytes and only tell the linker that a type or a method is needed. All of them have the offset 0, and a symbol of debugging information can have hundreds. Other lists have equal entries too, such as the loops of a function by their depth, or the edges between values by the number of the first. There the order did not reach the output of these packages. That is no proof that it never does.
-
-Two things follow for a rebuild. Use the algorithms below wherever the compiler does, and do not turn an unstable sort into a stable one because it is safer. And if a list of twelve entries or fewer comes out in another order, the sort is not to blame: up to that size the unstable sort is a stable one.
+So a rebuild that has another queue or another sort makes programs that work and are not the same bytes. That costs you the best test there is, [to compare with the real one](stages.md). This page has the three pieces for which the answer matters, exactly enough to copy: a heap that two passes use, a sort that is called in more than forty places, and random numbers that are drawn only on request. After them it says [which uses can be seen in the output](#where-equal-entries-can-be-seen).
 
 ## The heap
 
@@ -90,7 +58,7 @@ down(i, n):   -- only the first n places
         i <- j
 ```
 
-Four things decide what happens to equal entries. Change one, and the first figure comes out otherwise:
+Four things decide what happens to equal entries:
 
 - `down` takes the left of two equal children.
 - An entry moves only if it comes strictly before the other. An equal one stays.
@@ -306,7 +274,7 @@ The order of what is *not* equal is always right, and that of equal entries depe
 
 The toolchain draws random numbers for two settings that shake it. In a normal build it draws none. They are here for whoever wants to look at the same shaken build as the real compiler:
 
-- `-randlayout=N` of the linker puts the functions of a program in an order drawn with the seed N, and none for 0. It is there to see whether the speed of a program depends on where its functions lie.
+- `-randlayout=N` of the linker puts the functions of a program in an order drawn with the seed N, or leaves them as they are for 0. It is there to see whether the speed of a program depends on where its functions lie. The linker calls `shuffle` once, for its list of functions without the first, if that is `go:buildid`, and without those of C objects behind it. Then it sorts the list by the kind of symbol with a stable sort.
 - `-d=ssa/check/seed=N` of the compiler shuffles the values of each block before each pass, as long as [[they are not scheduled => 4.18]], to find a pass that depends on their order. `-d=ssa/check/on` does so with the seed 0.
 
 The generator is the one known as SplitMix64. Its state is one number of 64 bits, and the seed is the first state. A negative seed is its 64 bits without a sign. All sums and products are cut to 64 bits.
@@ -364,6 +332,38 @@ for i from 0 to n - 2:
 
 What this setting shows is worth knowing before you compare anything. The passes are right for any order of the values, but their output is not the same. With the seed 1, {{m seams.shaken1}} of the {{m seams.packages}} packages came out otherwise, and with the seed 2 {{m seams.shaken2}}. So the order of the values in a block is a part of what a pass hands on. A rebuild whose dumps have the right values in another order will not end with the same bytes.
 
+## Where equal entries can be seen
+
+It was tried. In a copy of the compiler one piece was replaced by another that is also right, and both compilers were given the {{m seams.packages}} packages of the compiler itself with those of the runtime and the library that it needs. This is how many of the compiled packages were then not the same:
+
+| Replaced | By | Packages that differ |
+| --- | --- | --- |
+| the heap | a queue that takes, of equal entries, the one that came first | {{m seams.heapFirst}} |
+| the heap | one that takes the one that came last | {{m seams.heapLast}} |
+| the unstable sort, in the back end | a stable one | {{m seams.sortStable}} |
+| the unstable sort, in the back end | a stable one that is given the list backwards | {{m seams.sortBack}} |
+
+The third row says for how many packages a stable sort will not do. The last one is a sort that shares nothing with the real one but that the result is in order.
+
+The heap has two users. [[Placing phis => 4.10]] has a heap only in a function of more than 500 blocks. Its entries are blocks, a deeper block in the tree of [[dominators]] comes first, and blocks of one depth are equal. The order in which the blocks come out is that in which the phis are made and get their numbers. [[Scheduling => 4.18]] has one for each block. Its comparison ends with the numbers of the two values, so no two are equal, and there any priority queue gives the same result.
+
+The unstable sort is called in more than forty places. In about half of them no two entries were ever equal, since the comparison ends with a number or a name that is there once. In these it could be seen, each with the packages that changed when only this one sort was made stable:
+
+{{check seams-ties}}
+| What is sorted | By | In | Packages |
+| --- | --- | --- | --- |
+| a symbol's relocations, before they are written | the offset | `compiler/lib/internal/obj/objfile.gl`, `writeObjFile` | {{m seams.siteRelocs}} |
+| values that may be equal, to find out which are | the classes of their arguments | `compiler/lib/backend/ssa/cse.gl`, `cse` | {{m seams.siteSplit}} |
+| a class of equal values, to find one that all others can be replaced by | the place of its block in the tree of dominators | `compiler/lib/backend/ssa/cse.gl`, `cse` | {{m seams.siteClass}} |
+| loads that may be joined to pairs | operation, address, memory and offset | `compiler/lib/backend/ssa/pair.gl`, `pairLoads` | {{m seams.sitePairs}} |
+| types and method tables, in the linker | what they are, then their text | `compiler/lib/backend/link/ld/data.gl`, `DodataState.dodataSect` | the program |
+| the units of debugging information, in the linker | the address of their first function | `compiler/lib/backend/link/ld/dwarf.gl`, `Dwctxt.dwarfGenerateDebugSyms` | the program |
+| the symbols of an executable for macOS, in the linker | kind and name | `compiler/lib/backend/link/ld/macho.gl`, `machosymorder` | the program |
+
+The first row has a simple cause. Some relocations change no bytes and only tell the linker that a type or a method is needed. All of them have the offset 0, and a symbol of debugging information can have hundreds. Other lists have equal entries too, such as the loops of a function by their depth, or the edges between values by the number of the first. There the order did not reach the output of these packages. That is no proof that it never does.
+
+Two things follow for a rebuild. Use the algorithms above wherever the compiler does, and do not turn an unstable sort into a stable one because it is safer. And if a list of twelve entries or fewer comes out in another order, the sort is not to blame: up to that size the unstable sort is a stable one.
+
 ## Maps
 
 A map gives its entries in another order each time, [by intent](../maps/loops.md). Nothing of the output may come from such a loop directly. The compiler has three ways out, and a rebuild in a language whose maps have an order should keep to them all the same, for it would not notice that it relies on that order:
@@ -374,8 +374,30 @@ A map gives its entries in another order each time, [by intent](../maps/loops.md
 
 A test for this costs little: compile everything twice, and compare. Each run has other maps.
 
+## A list that divides badly
+
+Whoever answers the questions of the sort can lead it astray. The entries have no keys at first. When the sort compares two of them that both have none, one gets the smallest key that is left. That is the pivot, if one of the two is likely to be it, and so each pivot turns out to be among the smallest. At the end the keys are the list:
+
+```pseudo | n keys on which the sort above ends in heapsort, for each n from 36 to 49 and some larger ones, 123 the first of them. An entry keeps its key when it changes its place.
+no entry has a key; next <- 0
+likely <- the entry at the place 0
+sort n entries, and each time the sort
+        asks whether x is less than y:
+    if neither x nor y has a key:
+        if x = likely:  key of x <- next
+        else:           key of y <- next
+        next <- next + 1
+    if x has no key:      likely <- x
+    else if y has none:   likely <- y
+    the answer is yes if x has a key,
+        and y has a greater one or none
+every entry without a key gets the key n
+the keys are the list, in the order in
+        which the entries stood at first
+```
+
 ## How to test yours
 
-- **The heap and the sort** against the tables here, and then against the real ones. The compiler's own packages cannot be imported by a program outside it, for the build command refuses. [Compiling by hand](numbers.md#asking-the-real-ones) goes round that. Give both lists with few different keys: with keys that are all different any sort passes. Use lengths around 12, 13, 49, 50 and some hundreds, lists that rise, that fall, and that repeat a pattern. To reach `heapsort` a list has to divide badly time after time; `gen/seamsmodel.gl` of this site builds one by answering the comparisons so that each pivot is one of the smallest, and writing down what it has answered. With 36 to 49 entries that is enough to get there. But the keys written down are all different, and `sift` meets no equal entries. So take the larger keys in groups of two, three or five that follow each other, and make those of a group equal.
-- **In place**: build the compiler with your piece in place of the real one, and compile the compiler with it, as [the page on stages](stages.md#a-package-of-the-tree) shows. All packages have to come out the same.
+- **The heap and the sort** against the tables here, and then against the real ones. The compiler's own packages cannot be imported by a program outside it, for the build command refuses. [Compiling by hand](numbers.md#asking-the-real-ones) goes round that. Give both lists with few different keys: with keys that are all different any sort passes. Use lengths around 12, 13, 49, 50 and some hundreds, lists that rise, that fall, and that repeat a pattern. To reach `heapsort` a list has to divide badly time after time; [the box above](#a-list-that-divides-badly) makes one. But its keys are nearly all different, and `sift` meets no equal entries. So take the larger keys in groups of two, three or five that follow each other, and make those of a group equal. Take lists of 50 entries and more that *fall* and have equal keys, too. A sort that never reverses a falling part passes with all other lists. In some of them put ten entries elsewhere, or the pivot's place after the reversal is never used. And take rising lists of 50 entries and more with four or five faults, one of them in the last two entries: only there is the second loop of `nearly` seen to be asked at the right places.
+- **In place**: build the compiler with your piece in place of the real one, and compile the compiler with it, as [the page on opening a seam](open.md#a-package-of-the-tree) shows. All packages have to come out the same.
 - The heap has no test of its own in the tree. The [tests of the sort](../lexer-cost.md) are the library's, and say nothing of equal entries, since the library promises nothing about them.

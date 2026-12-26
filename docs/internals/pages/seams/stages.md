@@ -25,18 +25,18 @@ A compiler prints nothing that is right until its last stage is there. Suppose y
 
 There is a better way, as long as there is a compiler that works. Between any two of its stages lies something that one writes and the next reads: a list of tokens, a file, a table. Such a place is a **seam**. At a seam you can do two things. You can look at what the real stage has left there, and compare. And you can take away one side and put your own in its place, while everything before it and after it stays real. Then a lexer of yours is part of a compiler that makes running programs, on the day it is finished.
 
-What gives the right answer to compare with is an **oracle**. Here it is the released toolchain. This page is about the seams. The next one [compares over many packages and finds the first difference](compare.md), and the third has [the tests that come with Gloss](suites.md). Someone who has no toolchain that runs on their machine has no oracle either, and begins at [the end of this page](#with-no-toolchain).
+What gives the right answer to compare with is an **oracle**. Here it is the released toolchain. This page is about the seams. The next one [opens a seam inside the compiler](open.md), for a lexer or a parser. The third [compares over many packages and finds the first difference](compare.md), and the fourth has [the tests that come with Gloss](suites.md). Someone who has no toolchain that runs on their machine has no oracle either, and begins at [the end of this page](#with-no-toolchain).
 
 ## The six seams
 
 | Seam | What crosses it | Is it a file? | Its form |
 | --- | --- | --- | --- |
-| tokens | kinds, places and lengths, and what the lexer found wrong | no | [the token](../lexer.md#the-token) |
-| tree | nodes with their kinds and children | no | [[flat lists => 1.4]], and [the kinds](../ref/node-kinds.md) |
+| tokens | kinds, places and lengths, and what the lexer found wrong | no: [it has to be opened](open.md#tokens-and-tree) | [the token](../lexer.md#the-token) |
+| tree | nodes with their kinds and children | no: [the same](open.md#tokens-and-tree) | [[flat lists => 1.4]], and [the kinds](../ref/node-kinds.md) |
 | unit | the checked package | yes, for a moment | [the container](../pkgbits/container.md), with [these elements](../ref/unit-codes.md) |
 | archive | what other packages need to know, code, data and relocations | yes | [the object file](../ref/object-file.md) |
 | executable | the program | yes | [ELF](../ref/elf.md), [Mach-O](../ref/mach-o.md) |
-| packages of the tree | the runtime's functions, and any other package | source or archive | [the calls that the compiler makes](../ref/runtime-calls.md) |
+| packages of the tree | the runtime's functions, and any other package | source, [in a copy of the tree](open.md#a-package-of-the-tree), or archive | [the calls that the compiler makes](../ref/runtime-calls.md) |
 
 The assembler stands beside the compiler: it reads text, and leaves an object that goes into the same archive.
 
@@ -116,300 +116,15 @@ The back end removes the file that it was given, too. Give it a copy.
 
 The real front end still runs before the back end, on the file at the end of the line, and what it makes is thrown away. So it has to accept that file. When your front end is meant to take a program that the real one refuses, put any correct one there, `fn main() {}`: nothing of it gets into the archive.
 
-## Tokens and tree
-
-Between the lexer, the parser and the checker nothing is written. The tokens are a list in memory, and the tree is a few more. So this seam has to be opened first, with a change of the compiler's source, which you have, and a form for the lists, which you may choose. The one here is plain text, a line for each thing:
-
-```text
-token KIND START LENGTH
-node KIND START END CHILD...
-error START MESSAGE
-older
-```
-
-A child is `t` or `n` and the number of a token or a node. Both count from 0, in the order of the lines. The last node is the root. The tokens are those that the parser has at the end, for it [splits some](../lexer-parser.md#splitting-a-closing-angle). `older` stands there only if the file [ends its statements with line breaks](../lexer-after.md#files-of-older-gloss).
-
-This program prints the real lists. It needs nothing but the released toolchain, whose own lexer and parser it imports:
-
-```file seams/form.gl | Its word says what to print: tokens, tree, or bare. The source comes on standard input.
-import std.cmd.glossc.cst;
-import std.cmd.glossc.syntax;
-import std.fmt;
-import std.io;
-import std.os;
-
-fn main() {
-	val src = string(io.readAll(io.stdin()).expect("standard input"));
-	if os.args()[0] == "tokens" {
-		val tokens, errors = syntax.scan(src);
-		for t in tokens {
-			fmt.println("token", name(t.kind), t.start, t.len);
-		}
-		for e in errors {
-			fmt.println("error", e.start, e.message);
-		}
-		return;
-	}
-	val tree = cst.parse(src);
-	var leaves: Map<int, cst.SyntaxToken> = {};
-	var nodes: List<string> = [];
-	for i in tree.nodeCount() {
-		val n = tree.node(i);
-		var line = fmt.sprint("node ", name(n.kind()), " ", n.start(), " ", n.end());
-		for c in n.elements() {
-			match c {
-				ChildNode(m) => line += fmt.sprint(" n", m.id()),
-				ChildToken(t) => {
-					leaves[t.id()] = t;
-					if os.args()[0] != "bare" || !syntax.isTrivia(t.kind()) {
-						line += fmt.sprint(" t", t.id());
-					}
-				},
-			}
-		}
-		nodes.push(line);
-	}
-	for i in len(leaves) {
-		val t = leaves[i];
-		fmt.println("token", name(t.kind()), t.start(), t.end() - t.start());
-	}
-	for l in nodes {
-		fmt.println(l);
-	}
-	for e in tree.errors() {
-		fmt.println("error", e.start, e.message);
-	}
-	if !tree.semis() {
-		fmt.println("older");
-	}
-}
-
-// name is the name of a kind: Ident for TokenKind.Ident.
-fn name(kind: any) string {
-	return fmt.sprint(kind).cut(".").unwrap(("", "")).1;
-}
-```
-
-```run | The tokens and the nodes of the smallest program.
-gloss build -o form seams/form.gl
-printf 'fn main() {}' | ./form tree
-```
-
-```output
-token Fn 0 2
-token Whitespace 2 1
-token Ident 3 4
-token LParen 7 1
-token RParen 8 1
-token Whitespace 9 1
-token LBrace 10 1
-token RBrace 11 1
-node ParamList 7 9 t3 t4
-node Block 10 12 t6 t7
-node FnDecl 0 12 t0 t1 t2 n0 t5 n1
-node SourceFile 0 12 n2
-```
-
-The list has an [empty token](../lexer.md#the-rules-a-list-of-tokens-obeys) of the kind `EOF` at its end, which is in no node, so this program does not see it in a tree. Give it all the same if yours has it: the reader below does not mind.
-
-Now the other direction. The parser calls [`scan`](../lexer-after.md#the-word-opaque) for its tokens, and everything that wants a tree calls `parse`. Two new files give these names to functions that ask a program, if a variable names one, and call the old ones if not:
-
-```file seams/scan.gl | It becomes a file of the package syntax.
-package syntax;
-
-import std.fmt;
-import std.os;
-import std.process;
-import std.unsafe;
-
-// scan asks the program of SEAM_LEXER for the tokens, if there is one.
-pub fn scan(src: string) (List<Token>, List<LexError>) {
-	val out = match seam("SEAM_LEXER", src) {
-		Some(s) => s,
-		None => return ownScan(src),
-	};
-	return readTokens(out), readErrors(out);
-}
-
-// seam gives src to the program that a variable names. The program must
-// not see the variables: it may have been built from this very tree.
-pub fn seam(name: string, src: string) ?string {
-	val words = os.env(name).map(v => v.words().collect()).unwrap([]);
-	if len(words) == 0 {
-		return None;
-	}
-	return Some(process.command(words[0], ...words[1:]).unsetEnv("SEAM_LEXER", "SEAM_PARSER").input(src).run().expect(name).stdout);
-}
-
-pub fn readTokens(form: string) List<Token> {
-	var kinds: Map<string, TokenKind> = {};
-	for i in 256 {
-		val k = kindAt(u8(i));
-		kinds[fmt.sprint(k).trimPrefix("TokenKind.")] = k;
-		if k == TokenKind.EOF {
-			break;
-		}
-	}
-	var out: List<Token> = [];
-	for l in form.lines().filter(l => l.startsWith("token ")) {
-		val w = l.words().collect();
-		out.push(Token(kind: kinds.get(w[1]).expect(l), start: number(w[2]), len: number(w[3])));
-	}
-	return out;
-}
-
-pub fn readErrors(form: string) List<LexError> {
-	var out: List<LexError> = [];
-	for l in form.lines() {
-		if val Some(rest) = l.cutPrefix("error ") {
-			val at, message = rest.cut(" ").expect(l);
-			out.push(LexError(message: message, start: number(at)));
-		}
-	}
-	return out;
-}
-
-pub fn number(s: string) u32 { return u32(int.parse(s).expect(s)); }
-
-// kindAt is the kind with a number: a kind is one byte.
-fn kindAt(n: u8) TokenKind { unsafe {
-	return *(*TokenKind)(unsafe.Pointer(&n));
-}}
-```
-
-```file seams/parse.gl | It becomes a file of the package cst.
-package cst;
-
-import std.fmt;
-import std.unsafe;
-
-import compiler.syntax;
-
-// parse asks the program of SEAM_PARSER for the tree, if there is one.
-pub fn parse(src: string) *Tree {
-	val out = match syntax.seam("SEAM_PARSER", src) {
-		Some(s) => s,
-		None => return ownParse(src),
-	};
-	var kinds: Map<string, NodeKind> = {};
-	for i in 256 {
-		val k = kindAt(u8(i));
-		kinds[fmt.sprint(k).trimPrefix("NodeKind.")] = k;
-		if k == NodeKind.TypePat { // the last one
-			break;
-		}
-	}
-	val t = &Tree(src: src, tokens: syntax.readTokens(out), errors: syntax.readErrors(out).map(e => SyntaxError(message: e.message, start: e.start)).collect(), semis: !out.endsWith("\nolder\n"));
-	for l in out.lines().filter(l => l.startsWith("node ")) {
-		val w = l.words().collect();
-		val first = len(t.children);
-		for c in w[4:] {
-			t.children.push(Child(isNode: c.startsWith("n"), index: int(syntax.number(c[1:]))));
-		}
-		t.nodes.push(NodeData(kind: kinds.get(w[1]).expect(l), parent: -1, first: first, count: len(w) - 4, start: syntax.number(w[2]), end: syntax.number(w[3])));
-	}
-	for i, n in t.nodes {
-		for c in t.children[n.first:n.first + n.count] {
-			if c.isNode {
-				t.nodes[c.index].parent = i;
-			}
-		}
-	}
-	t.rootIndex = len(t.nodes) - 1;
-	return t;
-}
-
-// kindAt is the kind with a number: a kind is one byte.
-fn kindAt(n: u8) NodeKind { unsafe {
-	return *(*NodeKind)(unsafe.Pointer(&n));
-}}
-```
-
-The change is made in a copy of the tree, so that the toolchain you compare with stays what it was:
-
-```file seams/open.sh | A copy of the tree with both seams open, and the compiler built from it. The variable GLOSS_ROOT says which tree the build command works on.
-mkdir tree
-(cd "$ROOT" && tar cf - gloss.toml compiler prelude runtime std sys) |
-	(cd tree && tar xf -)
-ln -s "$ROOT/pkg" tree/pkg
-cd tree/compiler/lib
-sed 's/^pub fn scan(/fn ownScan(/' "$ROOT/compiler/lib/syntax/syntax.gl" >syntax/syntax.gl
-sed 's/^pub fn parse(/fn ownParse(/' "$ROOT/compiler/lib/cst/parser.gl" >cst/parser.gl
-cp ../../../seams/scan.gl syntax/seam.gl
-cp ../../../seams/parse.gl cst/seam.gl
-cd ../bin/glossc
-GLOSS_ROOT=$(cd ../../.. && pwd) gloss build -trimpath -o ../../../../glossc-open .
-```
-
-```run slow | The compiler with open seams gets the tokens and the trees of the program form in place of its own.
-sh -eu seams/open.sh
-compile() {
-	./glossc-open -p main -importcfg importcfg -pack -o open.a main.gl
-	cmp real.a open.a && echo the same archive
-}
-SEAM_LEXER="$PWD/form tokens"; export SEAM_LEXER
-compile
-unset SEAM_LEXER
-SEAM_PARSER="$PWD/form tree"; export SEAM_PARSER
-compile
-SEAM_PARSER="$PWD/form bare"
-compile
-```
-
-```output
-the same archive
-the same archive
-the same archive
-```
-
-With `bare` the nodes have no spaces and comments among their children, and the archive is the same. So the compiler does not look for them there.
-
-Your lexer or parser goes into the place of `form`. It is a program in any language that reads a source file and prints lines. It is started for each file, and a second time for some, so a large package takes a few seconds. If a compiler like this meets a wrong list, it may do anything: a token that is missing is a syntax error, but a wrong offset is a name with a letter too few, or a crash. So compare the lists as text first, and use the seam for what the lists do not show.
-
-## A package of the tree
-
-Every package of the tree is a seam too. What crosses it are the names that other packages use of it. The runtime is the largest of them, and [[the smallest runtime => 7.10]] is a replacement of all of it. The [heap and the sort](order.md) are two small ones. It works in the same way: copy the tree, change files of the package in the copy, and let the build command work on the copy.
-
-- If the package is a part of a *program*, such as the runtime, build a program with it: `GLOSS_ROOT=$PWD/tree gloss build -a -o prog main.gl`. The build command finds by the contents of the files that they are others, and compiles everything again that depends on them. `-a` is only for those who do not trust it.
-- If it is a part of the *compiler*, build the compiler, as above, and compile something with it. Then you have two compilers to [compare](compare.md).
-
-Keep the names, types and results of all `pub` declarations of the package, and in the runtime the [functions that are called by name](../ref/runtime-calls.md). The rest may change.
-
-A compiler or a linker with a broken runtime in it does not start, or never ends. Then nothing can be built with it, the next runtime included. That is one more reason to work on a copy. Try a small program first, under a time limit.
-
 ## What has to be equal
 
-"The same" means different things at different seams. This is what may differ, and what then becomes of the output. For a unit the archive is compared that the real back end makes of it, for an archive the program that the real linker makes.
-
-{{check seams-free}}
-| In the | Changed | What the next stage makes of it |
-| --- | --- | --- |
-| unit | `strings in another order` | the same |
-| unit | `types in another order` | the same |
-| unit | `objects in another order` | the same |
-| unit | `bodies in another order` | the same |
-| unit | `an element that nothing refers to` | the same |
-| unit | `another hash at the end` | the same: nobody looks at it |
-| unit | `packages in another order` | another archive |
-| archive | `strings elsewhere` | the same |
-| archive | `no RefNames` | the same |
-| archive | `another date` | the same |
-| archive | `equal relocations in another order` | the same: those of a symbol with one offset |
-| archive | `no fingerprints in Autolib` | the same, and the check of fingerprints is off |
-| archive | `no export data` | the same: only the compiler reads it |
-| archive | `relocations in another order` | another program, which prints the same |
-
-The numbers of the elements in a unit are the front end's own affair. So do not try to give yours the real one's numbers. It is enough that your archive is right. This was tried on more than the running program: with each of the five orders turned round, the {{m seams.packages}} packages of the compiler and all that it needs gave the same archives, but for the order of the packages, which was seen in {{m seams.unitPackages}} of them. The same goes for the tree. The order of its nodes may be any, if the last is the root.
-
-An archive is another matter. The order of the symbols in it decides where they lie in the program. Two archives with the symbols in two orders give two programs that do the same, at other addresses. Then you cannot compare the programs any more, and that is the reason to go for equal bytes here even though nothing needs them.
-
-As a rule:
+"The same" means different things at different seams. As a rule:
 
 | Seam | Compare | Do not ask for |
 | --- | --- | --- |
-| tokens | every line | |
+| tokens | every line of [the list](open.md#tokens-and-tree) | |
 | tree | the nodes, from the root down: kind, start, end, children | the numbers of the nodes |
-| unit | the archive that comes of it | the bytes of the unit |
+| unit | the archive that the real back end makes of it | the bytes of the unit |
 | [[SSA after a pass => T.3]] | the dumps, value by value, with their numbers and their order | |
 | archive | every byte | |
 | executable | every byte, with the same `-buildid` | |
@@ -418,22 +133,84 @@ The fourth row is a seam inside the back end that has no file, but [a dump](../r
 
 Equal bytes are the stronger test, and an easy one. If your output is the same as the real one's for a thousand packages, you need no other test. But a difference is not yet a mistake. Whether to remove it is a question of what it costs. A difference that stays hides all later ones in the same file.
 
+### What a unit may have otherwise
+
+The numbers of the elements in a unit are the front end's own affair. So do not try to give yours the real one's numbers. It is enough that your archive is right. In the table the real back end made an archive of the changed unit of `main`:
+
+{{check seams-free}}
+| Changed in the unit | The archive is |
+| --- | --- |
+| `strings in another order` | the same |
+| `types in another order` | the same |
+| `objects in another order` | the same |
+| `bodies in another order` | the same |
+| `an element that nothing refers to` | the same |
+| `another hash at the end` | the same: nobody looks at it |
+| `packages in another order` | another one |
+
+This was tried on more than the running program. All {{m seams.packages}} packages of the compiler and of what it needs gave the same archives with strings, names of files, types, objects and bodies turned round, all at once. With the packages turned round, {{m seams.unitPackages}} of them gave another archive.
+
+To turn sections round is also a good first test of your own reader and writer of units, long before there is a front end to feed them. To copy the bytes proves nothing. This proves that you know every place where a number stands:
+
+1. Leave the section `Meta` as it is. Its elements 0 and 1 are the two [roots](../pkgbits/container.md#elements), and every reader begins there.
+2. Turn round the elements of the other sections that you choose. `Name`, `Obj`, `ObjExt` and `ObjDict` go together or not at all, because an object has *one* number in the four.
+3. In the [list of references](../pkgbits/container.md#references) of every element, those of `Meta` too, change each that leads into a section you have turned: the number *n* becomes *k* - 1 - *n*, where *k* is how many elements that section has. The order of the list stays.
+4. Leave the fields behind the list alone. They have places in this list, and no numbers of elements.
+5. Write the file. Each end of an element has to be added up again, since a changed reference may need another number of bytes, and the hash at the end is made anew.
+
+### What an archive may have otherwise
+
+An archive is another matter. The order of the symbols in it decides where they lie in the program. Two archives with the symbols in two orders give two programs that do the same, at other addresses. Then you cannot compare the programs any more, and that is the reason to go for equal bytes here even though nothing needs them.
+
+In this table the real linker made a program with a changed archive, once in the place of `main`, and once in that of a package that others import, `gloss/std/fmt` and `runtime`:
+
+{{check seams-moved}}
+| Changed in the archive | Of `main`: the program is | Of an import: the program is |
+| --- | --- | --- |
+| `strings elsewhere` | the same | the same |
+| `no RefNames` | the same | the same |
+| `another date` | the same | the same |
+| `no export data` | the same: only the compiler reads it | the same |
+| `equal relocations in another order` | the same | another one. With `-w`, without debugging information, it is the same |
+| `relocations in another order` | another one, which prints the same | another one, which prints the same |
+| `no fingerprints in Autolib` | the same | refused: `fingerprint mismatch` |
+
+The two columns differ in two rows, so one test with `main` is not enough.
+
+*Equal* relocations are those of one symbol with one offset. Some only say that a type is used, and all of those have the offset 0. The linker describes types for the debugger in the order in which it meets them there. So the order is seen in the section `__debug_info`, or `.debug_info` on Linux, and in what is computed from its bytes, such as a hash. Of the {{m seams.linked}} packages that the running program has on Linux with arm64, {{m seams.equalRelocs}} have such relocations, and with {{m seams.equalRelocsSeen}} of them another order gave another program. This is one reason why the [sort of the relocations](order.md#where-equal-entries-can-be-seen) has to be the real one.
+
+A *fingerprint* in `Autolib` is what an object expects of a package that it imports. The linker keeps one for each package, with zeros for "not known". When an object names a package that is not read yet, and was not named before, its fingerprint is kept. When the package is read, a kept zero is replaced by the package's own, and anything else has to be equal to that. After this every object that names the package has to have the same number, and zeros are not the same. `main` is read first, so its zeros are always replaced. With all other packages that import anything they are an error. An object of the assembler has no fingerprint of its own and names no packages, so it is not concerned.
+
+Moving the strings is the test for a writer of objects that turning sections round is for one of units:
+
+1. Put a few bytes, say seven, between the header of the object, which has 96 bytes, and the first string.
+2. Add seven to each of the 19 offsets in the header.
+3. Add seven to the offset in every `string` of [the records](../ref/object-file.md#the-records): in `Autolib`, `PkgIndex`, `Files`, the five blocks of symbols, and `RefNames`. An empty string has the length 0, and what its offset says is not read.
+4. Change nothing else. All other numbers count entries, or bytes from the beginning of a block or a symbol.
+5. Write the new size into the header of the member, and add a zero byte behind the member if the size has become odd.
+
+Do this with a package that the program really contains. The linker reads only what `main` imports and what that imports in turn. With an archive that it never opens every test succeeds.
+
 ## What is refused
 
 Some mistakes are found by the stage that reads. Most are not: the stages trust each other, and what is wrong comes out as a crash far away.
 
 {{check seams-refused}}
-| In the | Wrong | Status | Message |
+| In | Wrong | Status | Message |
 | --- | --- | --- | --- |
-| unit | `version 5` | `3` | `export data version 5 is greater than maximum supported version 4` |
-| unit | `a byte is missing` | `3` | `assertion failed` |
-| unit | `a type is a string` | `3` | |
-| archive | `another version of the toolchain` | `2` | `linked object header mismatch` |
-| archive | `another magic` | `2` | `cannot read object file` |
-| archive | `the size of a member is wrong` | `2` | |
-| archive | `made for another export data` | `2` | `fingerprint mismatch` |
+| a unit | `version 5` | `3` | `export data version 5 is greater than maximum supported version 4` |
+| a unit | `a byte is missing` | `3` | `assertion failed` |
+| a unit | `a type is a string` | `3` | `assertion failed` |
+| an archive | `another version of the toolchain` | `2` | `linked object header mismatch` |
+| an archive | `another magic` | `2` | `cannot read object file` |
+| the archive of `main` | `the size of __.PKGDEF is 2 too large` | `2` | `not package main` |
+| the archive of an import | `the size of __.PKGDEF is 2 too large` | `1` | `reference to nonexistent package` |
+| the archive of `main` | `the size of _go_.o is 2 too large` | `0` | nothing is said, and the program is the same |
+| an archive | `made for another export data` | `2` | `fingerprint mismatch` |
 
 In the first line of an object is the version of the toolchain, and the linker wants the same in every object of a program. So your archives have to say that they were made by the release you compare with.
+
+The sizes show how far a mistake can be from its message. If the size of the first member is wrong, the linker looks for the second header at the wrong place, and finds no object. It does not say so. It says that the package is not there. The size of the *last* member is hardly looked at, since the object says itself where its parts are. And a member in which the linker finds no Gloss object is taken for an object of C. Then it looks for `runtime/cgo`, or starts a C compiler. If you see `loadinternal: cannot find runtime/cgo` or a message of `clang` or `gcc`, look at the headers of your members first.
 
 ## With no toolchain
 

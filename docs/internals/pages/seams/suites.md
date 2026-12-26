@@ -1,7 +1,7 @@
 title: The tests that come with Gloss
 tab: The test suites
 chapter: T.1
-place: 3
+place: 4
 need: Required.
 search: The tests of the Gloss tree that a rebuilt compiler and runtime can be run against. The format of the language tests with their ERROR comments and the rules by which their output is judged, the tests of the library and the runtime with the settings that shake them, and the build in which the compiler compiles itself until nothing changes.
 
@@ -28,13 +28,13 @@ They stand in `compiler/tests`: {{m seams.languageTests}} tests, small programs 
 | `// errorcheckdir` | {{m seams.testsErrorcheckdir}} | the same for a program in a directory |
 | `// skip` | {{m seams.testsSkip}} | nothing, but it is counted |
 
-After the word may stand flags for the compiler, such as `-m`, which asks what was inlined. A file without such a line is an error, so that no test is forgotten in silence.
+After `errorcheck` may stand flags for the compiler, such as `-m`, which asks what was inlined. `-0` among them says nothing and is passed over. After the other words nothing is read. A file without such a line is an error, so that no test is forgotten in silence.
 
 **A program that runs** is built first, and its output is what it prints by itself, to standard output and standard error together, in the order in which it comes. It is compared byte by byte. If there is no `.out` file, it has to print nothing. The build and the run may take 120 seconds each. A program that takes longer is sent the signal `QUIT`, on which a Gloss program writes what each of its tasks is waiting for, and five seconds later it is killed. A test runner needs such a limit from the first day, since most mistakes of a new runtime are programs that do not end.
 
-**A program with errors** is compiled with the flag `-e`, which asks for all errors and not only the first ten. Then each message has to be wanted, and each that is wanted has to be there.
+**A program with errors** is compiled with the flag `-e`, which asks for all errors and not only the first ten. Then each message has to be wanted, and each that is wanted has to be there. The status of the compiler is not looked at. In a directory each file is judged by itself, from one output.
 
-```pseudo | What the compiler prints, read as a list of messages. FILE is the name of the test's file.
+```pseudo | What the compiler prints, read as a list of messages. FILE is the name of the test's file. LINE and COLUMN are decimal digits, and TEXT is all after the first blank.
 for each line that the compiler prints:
     if it is FILE:LINE:COLUMN: TEXT,
             with or without ./ in front,
@@ -43,7 +43,8 @@ for each line that the compiler prints:
     else if it begins with a tab, and the
             line before is of a message:
         append a line feed and this line
-            to that message
+            to that message, which stays
+            the one of the line before
     else if it is empty, or begins with
             '# ', or is a message of
             another file:
@@ -58,8 +59,10 @@ for each line of the source
     read the patterns after the first
             '// ERROR '
     if there is none:
-        problem; next line
+        problem: bad comment; next line
     for each pattern:
+        if it is no regular expression:
+            problem; next pattern
         if no message of the line matches:
             problem: no error matches
         else if it has a column, and no
@@ -69,12 +72,27 @@ for each line of the source
     for each message of this line
             that no pattern matches:
         problem: unexpected error
-for each message of any other line:
+for each message of any other line, and of
+        a line with a bad comment:
     problem: unexpected error
 the test passes if there is no problem
 ```
 
-A pattern stands between two `"` or two `` ` ``. There are no escapes in it: `"a \(b\)"` is the expression `a \(b\)`, and it goes up to the next quote of the same kind. A number and a colon before it, `9:"text"`, are the column at which the message has to be. Whatever else stands in the comment is passed over. In the text of a message `command-line-arguments.`, the name that the build command gives a program without one, is read as `p.`.
+*A message of another file* has the same form with another name. The name ends in `.gl` and has no blank and no colon in it. So `other.gl:3: x` is passed over, and `other.s:3: x` is unexpected output. So is a line with a tab behind either of the two, since the line before it is not of a message that was kept.
+
+A pattern stands between two `"` or two `` ` ``. There are no escapes in it: `"a \(b\)"` is the expression `a \(b\)`, and it goes up to the next quote of the same kind. A quote that has no second one begins no pattern. A number and a colon before it, `9:"text"`, are the column at which the message has to be; `0:` asks for none. Whatever else stands in the comment is passed over. In the text of a message `command-line-arguments.`, the name that the build command gives a program without one, is read as `p.`.
+
+The expressions are those of the library's package `regex`, which has the syntax of RE2. The tests need little of it, and this is all that occurs in them:
+
+{{check seams-patterns}}
+| In a pattern | Means |
+| --- | --- |
+| `.` | any character but a line feed |
+| `.*` | any number of them |
+| `^`, `$` | the beginning and the end of the whole message, not of a line in it |
+| `a\|b` | one or the other, each as long as it can be |
+| `\(` and other signs | this character. So is a `{` that no number follows, and a `}` |
+| `\x22` | the character with this number, here a `"` |
 
 {{check seams-judged}}
 | Comment | The messages on its line | Judged |
@@ -85,7 +103,8 @@ A pattern stands between two `"` or two `` ` ``. There are no escapes in it: `"a
 | `// ERROR "undefined"` | `5: undefined: x`, `7: missing return` | the second was not wanted |
 | `// ERROR 5:"undefined"` | `5: undefined: x` | right |
 | `// ERROR 9:"undefined"` | `5: undefined: x`, `9: missing return` | wrong: the message that matches has another column |
-| `// ERROR undefined` | `5: undefined: x` | wrong: there is no pattern |
+| `// ERROR undefined` | `5: undefined: x` | wrong: there is no pattern, and so the message is not wanted either |
+| `// ERROR "(undefined"` | `5: undefined: x` | wrong twice as well: it is no regular expression |
 | `// ERROR "f\(\) is \[ab\]"` | `1: f() is [ab]` | right |
 
 `gloss run ./tools/bin/testgloss`, in the tree, runs all of them with the build command that is first on the `PATH`, and `-run 'enum'` those whose names have the word in them. So put your own build command there, or the real one with [your tools behind it](compare.md#a-tool-in-place-of-the-installed-one).
@@ -143,7 +162,7 @@ What the test does not show: a mistake that is in the source is in both, and the
 
 | You have | Run |
 | --- | --- |
-| a lexer, a parser | the [comparison of the lists](stages.md#tokens-and-tree) for every file of the tree |
+| a lexer, a parser | the [comparison of the lists](open.md#tokens-and-tree) for every file of the tree |
 | a checker | `testErrorCheck`; no message for any package of the library |
 | a front end | the [archives that the real back end makes](stages.md#the-unit) of your units |
 | a back end | [`both.sh`](compare.md#a-tool-in-place-of-the-installed-one) over the toolchain, and then the language tests that run |

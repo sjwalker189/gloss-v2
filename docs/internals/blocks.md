@@ -92,13 +92,15 @@ is held to is in the last column.
 | `seams-room` | check | a size, a count, and for how many room is made | the same packages |
 | `seams-sorted` | check | keys, and their places after the unstable sort | the same, and the page's boxes |
 | `seams-split` | check | the value of a flag that is a list, and its words | the same packages |
-| `seams-status` | check | an exit status, and the tools that end with it | the tools, run fifteen times |
+| `seams-status` | check | an exit status, and the tools that end with it | the tools, run with each of these mistakes |
 | `seams-ties` | check | a list, its order, and the function that sorts it | the source |
 | `seams-uvarint` | check | bytes, and the number read without a sign and with one | the same packages as `seams-args` |
 | `seams-verbs` | check | a pattern, a value and the text | the library's `fmt`, and the patterns in the source |
 | `seams-heap` | fence | a heap after each of its steps: entries `NAME:DEPTH`, then lines `init`, `pop` and `push NAME:DEPTH` | the page's boxes |
-| `seams-free` | check | what is changed in a unit or an archive, and what comes of it | the real back end and linker |
+| `seams-free` | check | what is changed in a unit, and whether the archive is the same | the real back end |
+| `seams-moved` | check | what is changed in an archive, and what program comes of it, for `main` and for two packages that are imported | the real linker |
 | `seams-refused` | check | what is wrong in a unit or an archive, the status and a part of the message | the same |
 | `seams-judged` | check | an `ERROR` comment, the messages on its line, and how it is judged | the functions of `tools/bin/testgloss`, also for 600 made cases |
+| `seams-patterns` | check | what occurs in the expressions of `ERROR` comments | the language tests |
 | `seams-kinds` | check | the first lines of the language tests | `tools/bin/testgloss`, and the tests |
 | `seams-shaken` | check | the settings under which the runtime is tested | `scripts/check-runtime.sh` |
