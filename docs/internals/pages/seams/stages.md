@@ -172,12 +172,14 @@ In this table the real linker made a program with a changed archive, once in the
 | `another date` | the same | the same |
 | `no export data` | the same: only the compiler reads it | the same |
 | `equal relocations in another order` | the same | another one. With `-w`, without debugging information, it is the same |
-| `relocations in another order` | another one, which prints the same | another one, which prints the same |
+| `relocations in another order` | another one | another one, and it may crash |
 | `no fingerprints in Autolib` | the same | refused: `fingerprint mismatch` |
 
 The two columns differ in two rows, so one test with `main` is not enough.
 
 *Equal* relocations are those of one symbol with one offset. Some only say that a type is used, and all of those have the offset 0. The linker describes types for the debugger in the order in which it meets them there. So the order is seen in the section `__debug_info`, or `.debug_info` on Linux, and in what is computed from its bytes, such as a hash. Of the {{m seams.linked}} packages that the running program has on Linux with arm64, {{m seams.equalRelocs}} have such relocations, and with {{m seams.equalRelocsSeen}} of them another order gave another program. This is one reason why the [sort of the relocations](order.md#where-equal-entries-can-be-seen) has to be the real one.
+
+The relocations of a symbol as a whole may *not* be turned round. In a type descriptor three relocations of the kind [`R_METHODOFF`](../ref/relocations.md) stand one behind the other for each method: its type, and its two entries. They have rising offsets. The linker goes by their order, takes the first as the type, and leaves out methods that nobody can call. Turned round in `gloss/std/io`, they made a program that jumps to a function that is not there. With all other packages of the running program it printed the right total, so such a mistake can stay unseen for long. Write the relocations in the order of their offsets.
 
 A *fingerprint* in `Autolib` is what an object expects of a package that it imports. The linker keeps one for each package, with zeros for "not known". When an object names a package that is not read yet, and was not named before, its fingerprint is kept. When the package is read, a kept zero is replaced by the package's own, and anything else has to be equal to that. After this every object that names the package has to have the same number, and zeros are not the same. `main` is read first, so its zeros are always replaced. With all other packages that import anything they are an error. An object of the assembler has no fingerprint of its own and names no packages, so it is not concerned.
 
