@@ -1,0 +1,161 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The chapters 3.12 to 3.14: positions, the back end's types, and their
+// sizes. running/btypesprobe.gl is a program made with the back end's own
+// packages. It is asked here about types and positions, and its answers
+// are compared with those of btypesmodel.gl and btypespos.gl, which do
+// what the pages say.
+
+import std.fmt;
+import std.fs;
+import std.io;
+import std.process;
+import std.text;
+
+fn init() {
+	areas.push(Area(name: "btypes", dumps: {
+		"backtype": btypesShow,
+	}, whole: [
+		Whole(name: "types made at random, by the pages and by the compiler", slow: true, run: btypesMade),
+		Whole(name: "the types of the tree, by the pages and by the compiler", slow: true, run: btypesTree),
+	]));
+}
+
+const btypesKept = keep<Result<string, string>>();
+
+// btypesProbe is the file of the probe, compiled for this machine. The
+// command gloss does not let a program import the compiler's internal
+// packages, so the compiler and the linker are called by hand.
+fn btypesProbe(lab: *Lab) Result<string, string> {
+	return btypesKept.get("", () => {
+		val list = lab.command(lab.root, lab.host, "gloss", "list", "-deps", "-export", "-f", "{{if .Export}}packagefile {{.ImportPath}}={{.Export}}{{end}}", "gloss/std/fmt", "gloss/std/io", "gloss/std/os", "gloss/std/text", "cmd/glossc/backend/amd64", "cmd/glossc/backend/arm64", "cmd/glossc/backend/noder").run().mapErr(e => "the back end's packages: " + failure(e))?;
+		val dir = fs.join(lab.dir, "btypes");
+		fs.mkdir(dir).mapErr(e => e.error())?;
+		fs.write(fs.join(dir, "importcfg"), list.stdout).mapErr(e => e.error())?;
+		val shared = if lab.host.startsWith("darwin") { ["-shared"] } else { [] };
+		val pie = if lab.host.startsWith("darwin") { ["-buildmode=pie"] } else { [] };
+		lab.command(dir, lab.host, fs.join(lab.tools, "glossc"), "-p", "main", ...shared, "-importcfg", "importcfg", "-pack", "-o", "probe.a", fs.join(lab.root, "docs/internals/running/btypesprobe.gl")).mergeOutput().run().mapErr(e => "compiling the probe: " + failure(e))?;
+		lab.command(dir, lab.host, fs.join(lab.tools, "glosslink"), ...pie, "-importcfg", "importcfg", "-o", "probe", "probe.a").mergeOutput().run().mapErr(e => "linking the probe: " + failure(e))?;
+		return Ok(fs.join(dir, "probe"));
+	});
+}
+
+// btypesAsk gives the probe lines, and returns what it prints, a list of
+// words for each line.
+fn btypesAsk(lab: *Lab, lines: List<string>) Result<List<List<string>>, string> {
+	val out = process.command(btypesProbe(lab)?).dir(lab.dir).unsetEnv(...settings).input(text.join(lines, "\n") + "\n").run().mapErr(e => "the probe: " + failure(e))?;
+	return Ok(out.stdout.lines().map(l => l.split("\t").collect()).collect());
+}
+
+fn btypesMade(s: *Site) Result<List<string>, string> {
+	var seen: Map<string, bool> = {};
+	var wrong: List<string> = [];
+	for round in 42 {
+		val target, lines, asked = btypesdifferRound(round);
+		val said = btypesAsk(s.lab, asked.map(l => text.join(l, "\t")).collect()).mapErr(e => `round ${round}: ${e}`)?;
+		wrong.push(...btypesdifferOf(lines.concat(said), target, &seen).map(w => `made types, round ${round}: ${w}`).collect());
+	}
+	for what in btypesdifferHave {
+		if seen.get(what).isNone() {
+			wrong.push("the made types never have this: " + what);
+		}
+	}
+	return Ok(wrong[:min(len(wrong), 10)].concat());
+}
+
+// btypesUnit is what the probe says of a unit: all types of a package,
+// as the back end makes them, and what it works out of each.
+fn btypesUnit(lab: *Lab, path: string, unit: string, cfg: string, machine: string, more: List<string>) Result<List<List<string>>, string> {
+	val osName, arch = machine.cut("/").unwrap((machine, ""));
+	val out = process.command(btypesProbe(lab)?, "-p", path, ...more, "-importcfg", cfg, "-glossunit", unit, "x.gl").dir(lab.dir).unsetEnv(...settings).env("GLOSS_OS", osName).env("GLOSS_ARCH", arch).input("").allowFailure().run().mapErr(e => `the probe, for ${path}: ` + failure(e))?;
+	// (The back end says what is wrong where the answers should be.)
+	if val Some(l) = out.stdout.lines().find(l => l.contains("internal compiler error")) {
+		return Err(`the probe, for ${path}: ${l}`);
+	}
+	return Ok(out.stdout.lines().map(l => l.split("\t").collect()).collect());
+}
+
+// btypesProgram is the same for a program of running/.
+fn btypesProgram(lab: *Lab, a: Asked) Result<List<List<string>>, string> {
+	_ = dumpUnit(lab, Asked(stage: "unit", words: ["header"], machine: a.machine, program: a.program, of: "", plain: false))?;
+	val dir = lab.place(a.program)?;
+	return btypesUnit(lab, "main", fs.join(dir, "unit." + a.machine.replace("/", ".")), fs.join(dir, lab.imports(a.program, a.machine)?), a.machine, []);
+}
+
+// btypesShow is {{dump backtype NAME...}}: types of a program as the back
+// end has them, with the types of their fields.
+fn btypesShow(lab: *Lab, a: Asked) Result<string, string> {
+	val lines = btypesProgram(lab, a)?;
+	val of = (what: string) => lines.filter(l => l[0] == what).collect();
+	val types, layouts, names = of("type"), of("layout"), of("names");
+	val called = (i: int) => names.find(l => l[1] == fmt.sprint(i)).map(l => l[5]).unwrap("?");
+	var out: List<List<string>> = [];
+	for name in a.words {
+		val i = names.findIndex(l => l[5] == name).okOr(`the program has no type ${name}`)?;
+		val at = int.parse(names[i][1]).unwrap(0);
+		val l = layouts[at];
+		out.push([name, `size ${l[2]}, alignment ${l[3]}, pointers up to ${l[4]}, class ${l[5]}`]);
+		val t = types[if types[at][1] == "named" { int.parse(types[at][4]).unwrap(0) } else { at }];
+		if t[1] != "struct" {
+			continue;
+		}
+		val offsets = l[9].split(",").collect();
+		for var k = 2; k + 4 < len(t); k += 5 {
+			out.push([`  ${offsets[(k - 2) / 5]} ${t[k + 1]}`, called(int.parse(t[k + 2]).unwrap(0)) + if t[k + 4] == "" { "" } else { "  " + btypesmodelQuote(t[k + 4]) }]);
+		}
+	}
+	return Ok(aligned(out));
+}
+
+// btypesBig are packages of the tree with many types.
+const btypesBig = ["gloss/std/fmt", "gloss/std/json", "gloss/std/http", "runtime", "cmd/glossc/check", "cmd/glossc/unified", "cmd/glossc/backend/ssagen"];
+
+// btypesTree compares the types of a program for every machine, and those
+// of some packages of the tree for this one.
+fn btypesTree(s: *Site) Result<List<string>, string> {
+	var seen: Map<string, bool> = {};
+	var wrong: List<string> = [];
+	var count = 0;
+	for machine in machinesKnown {
+		for program in ["running/main.gl", "running/maps.gl"] {
+			val said = btypesProgram(s.lab, Asked(stage: "backtype", words: [], machine: machine, program: program, of: "", plain: false))?;
+			count += said.count(l => l[0] == "type");
+			wrong.push(...btypesdifferOf(said, btypesdifferTargets[0], &seen).map(w => `${program} for ${machine}: ${w}`).collect());
+		}
+	}
+	val format = "{{if .Export}}{{.ImportPath}}!{{.Export}}!{{.Dir}}!{{.GoFiles}}!{{.ImportMap}}{{end}}";
+	val out = s.lab.command(s.root, s.lab.host, "gloss", "list", "-deps", "-export", "-f", format, ...btypesBig).run().mapErr(e => "the packages: " + failure(e))?;
+	val packages = out.stdout.lines().filter(l => l != "").map(l => l.split("!").collect()).collect();
+	val cfg = fs.join(s.lab.dir, "btypes-tree.cfg");
+	fs.write(cfg, text.join(packages.map(p => `packagefile ${p[0]}=${p[1]}`), "\n") + "\n").mapErr(e => e.error())?;
+	val words = (l: string) => l.trimPrefix("[").trimSuffix("]").words().collect();
+	for p in packages.filter(p => btypesBig.contains(p[0])) {
+		val maps = words(p[4]);
+		val look = (path: string) => {
+			val real = maps.find(m => m.startsWith(path + "=")).map(m => m[len(path) + 1:]).unwrap(path);
+			val file = packages.find(q => q[0] == real || q[0] == "gloss/std/" + real).map(q => q[1]).okOr(fmt.errorf("no export data for %s", path))?;
+			return fs.open(file).map(f => {
+				val r: io.Reader = f;
+				return r;
+			}).mapErr(e => {
+				val err: error = e;
+				return err;
+			});
+		};
+		val unit = unitformUnit(p[0], words(p[3]).map(f => fs.join(p[2], f)).collect(), p[2], look)?;
+		val file = fs.join(s.lab.dir, "btypes-unit");
+		fs.write(file, unit).mapErr(e => e.error())?;
+		val said = btypesUnit(s.lab, p[0], file, cfg, s.lab.host, ["-std"])?;
+		count += said.count(l => l[0] == "type");
+		wrong.push(...btypesdifferOf(said, btypesdifferTargets[0], &seen).map(w => `${p[0]}: ${w}`).collect());
+	}
+	if count < 10000 {
+		wrong.push(`the packages have only ${count} types`);
+	}
+	s.notes.push(`the sizes, pointers, classes and texts of ${count} types of the tree are those of the pages`);
+	return Ok(wrong[:min(len(wrong), 10)].concat());
+}

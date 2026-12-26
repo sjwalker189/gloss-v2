@@ -1,0 +1,458 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// The compiler's own types and positions, asked from outside: it reads
+// lines, makes the types and positions that they describe with the
+// functions of the back end, and prints what the back end says of them.
+// The check of the pages on types compares the answers with those of a
+// program written from the pages. A line has its words separated by tabs.
+//
+//	target PTR REG MAX PACKAGE         sizes of a pointer, of a register, of the largest value;
+//	                                   and the path of the package that is compiled, or main
+//	pkg PATH NAME
+//	type basic NAME
+//	type named PATH NAME UNDERLYING [shape]    types are numbered from 0; a number may be of a later
+//	                                   one. shape: an instance with a shape among its arguments
+//	type ptr|slice|both|send|recv ELEM
+//	type array N ELEM [noalg]
+//	type map KEY ELEM
+//	type func RECV|- PARAMS RESULTS [variadic]     numbers with commas between, or -
+//	type struct [noalg] [PATH NAME TYPE EMBEDDED NOTE]...
+//	type interface [PATH NAME TYPE]...             an embedded one has - for PATH and NAME
+//	compare A B
+//	base file NAME ABSOLUTE            position bases, from 1
+//	base line BASE LINE COL NAME ABSOLUTE TO-LINE TO-COL
+//	base inlined BASE INDEX
+//	pos BASE LINE COL                  positions, from 0
+//	mark POS stmt|not|default|prologue|epilogue|bogus|column1
+//	call PARENT POS NAME               calls that were inlined, from 0
+//	order P Q
+//
+// With arguments, those of the back end itself (-p, -importcfg and
+// -glossunit), it reads the unit first, and writes all types that the back
+// end has made of it as lines of this form, which it then answers.
+
+package main;
+
+import std.fmt;
+import std.io;
+import std.os;
+import std.text;
+
+import std.cmd.glossc.backend.amd64;
+import std.cmd.glossc.backend.arm64;
+import std.cmd.glossc.backend.base;
+import std.cmd.glossc.backend.bitvec;
+import std.cmd.glossc.backend.ir;
+import std.cmd.glossc.backend.noder;
+import std.cmd.glossc.backend.rttype;
+import std.cmd.glossc.backend.ssagen;
+import std.cmd.glossc.backend.typebits;
+import std.cmd.glossc.backend.typecheck;
+import std.cmd.glossc.backend.types;
+import std.cmd.glossc.internal.flag;
+import std.cmd.glossc.internal.obj;
+import std.cmd.glossc.internal.src;
+
+// A Probe is what has been read.
+struct Probe {
+	lines: List<List<string>> = [], // the types, as they are written
+	made: List<?*types.Type> = [],
+	bases: List<*src.PosBase> = [src.NoPos.base()], // (nil)
+	own: *src.PosBase, // of the types
+	positions: List<src.XPos> = [],
+	out: text.Builder,
+}
+
+fn number(s: string) int { return int.parse(s).unwrap(0); }
+
+fn numbers(s: string) List<int> {
+	return if s == "-" { [] } else { s.split(",").map(w => number(w)).collect() };
+}
+
+// The pointers that are nil, which a program can only be given.
+fn nobody() *types.Sym { return types.newInterface([]).sym(); }
+
+fn nothing() *types.Field { return types.incomparableField(types.newStruct([])); }
+
+impl Probe {
+	fn say(&self, words: ...any) {
+		_ = self.out.add(text.join(words.map(w => fmt.sprint(w)), "\t") + "\n");
+	}
+
+	// symbol is the name of a field or of a method. One that is exported
+	// belongs to the package that is compiled, whoever declares it.
+	fn symbol(self, path: string, name: string) *types.Sym {
+		return if types.isExported(name) { types.localPkg.lookup(name) } else { types.newPkg(path, "").lookup(name) };
+	}
+
+	fn field(&self, path: string, name: string, t: int) *types.Field {
+		return types.newField(self.at(t), self.symbol(path, name), self.type_(t));
+	}
+
+	// at is a position for a type: a line for each, so that no error is
+	// taken for one that was reported.
+	fn at(self, t: int) src.XPos { return base.ctxt.posTable.xPos(src.makePos(self.own, uint(t + 1), 1)); }
+
+	fn unnamed(&self, list: string) List<*types.Field> {
+		return numbers(list).map(t => types.newField(src.noXPos, nobody(), self.type_(t))).collect();
+	}
+
+	// type_ is the type of a number, made when it is first asked for.
+	fn type_(&self, id: int) *types.Type {
+		if val Some(t) = self.made[id] {
+			return t;
+		}
+		val w = self.lines[id];
+		if w[0] == "named" {
+			val n = ir.newDeclNameAt(self.at(id), ir.OTYPE, types.newPkg(w[1], "").lookup(w[2]));
+			val t = types.newNamed(n);
+			n.setType(t);
+			n.setTypecheck(1);
+			self.made[id] = Some(t);
+			if len(w) > 4 {
+				t.setHasShape(true);
+			}
+			t.setUnderlying(self.type_(number(w[3])));
+			return t;
+		}
+		val t = self.composite(id, w);
+		// (The type may contain a named one that contains it.)
+		if val Some(known) = self.made[id] {
+			return known;
+		}
+		self.made[id] = Some(t);
+		if !t.isUntyped() {
+			types.checkSize(t);
+		}
+		return t;
+	}
+
+	fn composite(&self, id: int, w: List<string>) *types.Type {
+		match w[0] {
+			"basic" => return basic(w[1]),
+			"ptr" => return types.newPtr(self.type_(number(w[1]))),
+			"slice" => return types.newSlice(self.type_(number(w[1]))),
+			"both" => return types.newChan(self.type_(number(w[1])), types.Cboth),
+			"send" => return types.newChan(self.type_(number(w[1])), types.Csend),
+			"recv" => return types.newChan(self.type_(number(w[1])), types.Crecv),
+			"map" => return types.newMap(self.type_(number(w[1])), self.type_(number(w[2]))),
+			"array" => {
+				val t = types.newArray(self.type_(number(w[2])), i64(number(w[1])));
+				t.setNoalg(len(w) > 3);
+				return t;
+			},
+			"func" => {
+				val params, results = self.unnamed(w[2]), self.unnamed(w[3]);
+				if len(w) > 4 {
+					params[len(params) - 1].setIsDDD(true);
+				}
+				return if w[1] == "-" { types.newSignature(nothing(), params, results) } else { types.newSignature(self.unnamed(w[1])[0], params, results) };
+			},
+			"struct" => {
+				val from = if len(w) % 5 == 2 { 2 } else { 1 };
+				var fields: List<*types.Field> = [];
+				for var i = from; i < len(w); i += 5 {
+					val f = self.field(w[i], w[i + 1], number(w[i + 2]));
+					f.embedded = if w[i + 3] == "1" { 1 } else { 0 };
+					f.note = w[i + 4];
+					fields.push(f);
+				}
+				if types.glossNicheEligible(fields) {
+					fields[2].Type = types.newGlossNicheTag();
+				}
+				val t = types.newStruct(fields);
+				t.setNoalg(from == 2);
+				return t;
+			},
+			"interface" => {
+				var methods: List<*types.Field> = [];
+				for var i = 1; i < len(w); i += 3 {
+					val t = self.type_(number(w[i + 2]));
+					methods.push(if w[i] == "-" { types.newField(src.noXPos, nobody(), t) } else { types.newField(self.at(id), self.symbol(w[i], w[i + 1]), t) });
+				}
+				return if len(methods) == 0 { types.types[types.TINTER] } else { types.newInterface(methods) };
+			},
+			_ => panic(`no such type: ${w[0]}`),
+		}
+	}
+
+	// layout says what the back end knows of a type.
+	fn layout(&self, id: int) {
+		val t = self.type_(id);
+		val size = t.size();
+		val ints, floats = t.registers();
+		val pointers = types.ptrDataSize(t);
+		val word = i64(types.ptrSize);
+		var mask: List<string> = [];
+		if pointers > 0 && pointers <= 1 << 20 {
+			val bits = bitvec.new(i32(pointers / word));
+			typebits.set(t, 0, bits);
+			for i in int(pointers / word) {
+				if bits.get(i32(i)) {
+					mask.push(fmt.sprint(i));
+				}
+			}
+		}
+		var offsets: List<string> = [];
+		if t.isStruct() {
+			for f in t.fields() {
+				offsets.push(fmt.sprint(f.offset));
+			}
+		} else if t.isInterface() {
+			for m in t.allMethods() {
+				offsets.push(m.sym.pkg.path + "." + m.sym.name);
+			}
+		}
+		val list = (l: List<string>) => if len(l) == 0 { "-" } else { text.join(l, ",") };
+		self.say("layout", id, size, t.alignment(), pointers, types.algType(t), ints, floats, list(mask), list(offsets), if types.isDirectIface(t) { "direct" } else { "apart" });
+	}
+
+	fn compare(&self, a: int, b: int) {
+		val x, y = self.type_(a), self.type_(b);
+		self.say("compare", a, b, types.identical(x, y), types.identicalIgnoreTags(x, y), types.identicalStrict(x, y), x.compare(y));
+	}
+
+	fn base(&self, w: List<string>) {
+		self.bases.push(match w[0] {
+			"file" => src.newFileBase(w[1], w[2]),
+			"line" => src.newLinePragmaBase(src.makePos(self.bases[number(w[1])], uint(number(w[2])), uint(number(w[3]))), w[4], w[5], uint(number(w[6])), uint(number(w[7]))),
+			_ => src.newInliningBase(self.bases[number(w[1])], number(w[2])),
+		});
+	}
+
+	fn position(&self, x: src.XPos) {
+		val c = base.ctxt;
+		val p = c.posTable.pos(x);
+		self.say("pos", len(self.positions), x.fileIndex(), fmt.sprintf("%08x", u32(x.Lico)), x.line(), x.col(), x.isStmt(), uint(x.xlogue()), x.isKnown(), x.lineNumber(), p.string(), p.format(false, false), p.fileIndex(), p.relLine(), p.relCol(), c.outermostPos(x));
+		var stack: List<string> = [];
+		c.allPos(x, q => stack.push(q.string()));
+		self.say("stack", len(self.positions), text.join(stack, " "));
+		self.positions.push(x);
+	}
+
+	fn mark(&self, p: int, how: string) {
+		val x = self.positions[p];
+		self.position(match how {
+			"stmt" => x.withIsStmt(),
+			"not" => x.withNotStmt(),
+			"default" => x.withDefaultStmt(),
+			"prologue" => x.withXlogue(src.PosPrologueEnd),
+			"epilogue" => x.withXlogue(src.PosEpilogueBegin),
+			"bogus" => x.withBogusLine(),
+			_ => x.atColumn1(),
+		});
+	}
+
+	fn print(&self) {
+		fmt.print(self.out.string());
+		self.out = text.Builder();
+	}
+}
+
+fn basic(name: string) *types.Type {
+	match name {
+		"unsafe.Pointer" => return types.types[types.TUNSAFEPTR],
+		"untyped int" => return types.UntypedInt,
+		"untyped nil" => return types.types[types.TNIL],
+		"mem" => return types.TypeMem,
+		"flags" => return types.TypeFlags,
+		"int128" => return types.TypeInt128,
+		"vec128" => return types.TypeVec128,
+		_ => return types.BuiltinPkg.lookup(name).def.Type(),
+	}
+}
+
+// start does what gc.Main does before it reads a package.
+fn start(ptr: int, reg: int, most: int) {
+	types.ptrSize, types.regSize, types.maxWidth = ptr, reg, i64(most);
+	types.localPkg = types.newPkg(base.ctxt.pkgpath, "");
+	types.builtinPkg = types.newPkg("go.builtin", "");
+	types.builtinPkg.prefix = "go:builtin";
+	types.unsafePkg = types.newPkg("unsafe", "unsafe");
+	ir.Pkgs.runtime = types.newPkg("go.runtime", "runtime");
+	ir.Pkgs.runtime.prefix = "runtime";
+	ir.Pkgs.internalMaps = types.newPkg("go.internal/runtime/maps", "internal/runtime/maps");
+	ir.Pkgs.internalMaps.prefix = "internal/runtime/maps";
+	ir.Pkgs.itab = types.newPkg("go.itab", "go.itab");
+	ir.Pkgs.itab.prefix = "go:itab";
+	ir.Pkgs.Go = types.newPkg("go", "");
+	ir.Pkgs.coverage = types.newPkg("go.coverage", "runtime/coverage");
+	ir.Pkgs.coverage.prefix = "runtime/coverage";
+	typecheck.target = &ir.Package();
+	base.autogeneratedPos = base.ctxt.posTable.xPos(src.makePos(src.newFileBase("<autogenerated>", "<autogenerated>"), 1, 0));
+	typecheck.initUniverse();
+}
+
+// load reads a package, and writes down its types.
+fn load(p: *Probe) {
+	base.debugSSA = (phase, flag, val_, valString) => "";
+	base.parseFlags();
+	ssagen.arch.linkArch.init(base.ctxt);
+	start(ssagen.arch.linkArch.ptrSize, ssagen.arch.linkArch.regSize, int(ssagen.arch.maxwidth));
+	typecheck.initRuntime();
+	rttype.init();
+	ssagen.initTables();
+	noder.loadPackage(flag.args());
+	p.say("target", types.ptrSize, types.regSize, types.maxWidth, types.localPkg.path);
+	var w = Walk(ids: {}, lines: []);
+	for path in types.pkgMap().keys().collect().sortedBy(text.compare) {
+		val pkg = types.newPkg(path, "");
+		p.say("pkg", path, pkg.name);
+		for name in pkg.syms.keys().filter(n => n != "_").collect().sortedBy(text.compare) {
+			val s = pkg.lookup(name);
+			if !path.startsWith("go.") && path != "unsafe" && s.def != nil && s.def.Type() != types.types[0] {
+				w.id(s.def.Type());
+			}
+		}
+	}
+	for f in typecheck.target.funcs {
+		for n in f.dcl {
+			w.id(n.Type());
+		}
+	}
+	for l in w.lines {
+		_ = p.out.addLine("type\t" + text.join(l, "\t"));
+		p.lines.push(l);
+	}
+	for t in w.types {
+		p.made.push(Some(t));
+	}
+}
+
+// A Walk numbers the types that it meets.
+struct Walk {
+	ids: Map<*types.Type, int>,
+	types: List<*types.Type> = [],
+	lines: List<List<string>>,
+}
+
+impl Walk {
+	fn id(&self, t: *types.Type) int {
+		if val Some(i) = self.ids.get(t) {
+			return i;
+		}
+		val i = len(self.lines);
+		self.ids[t] = i;
+		self.lines.push([]);
+		self.types.push(t);
+		self.lines[i] = self.line(t);
+		return i;
+	}
+
+	fn list(&self, fs: List<*types.Field>) string {
+		return if len(fs) == 0 { "-" } else { text.join(fs.map(f => fmt.sprint(self.id(f.Type))), ",") };
+	}
+
+	fn line(&self, t: *types.Type) List<string> {
+		if t.isUntyped() {
+			return ["basic", if t.kind() == types.TNIL { "untyped nil" } else { t.string() }];
+		}
+		if val s = t.sym(); s != nobody() {
+			if s.pkg == types.builtinPkg {
+				return ["basic", s.name];
+			}
+			if s.pkg == types.unsafePkg {
+				return ["basic", "unsafe.Pointer"];
+			}
+			for m in t.methods() {
+				_ = self.id(m.Type);
+			}
+			val l = ["named", s.pkg.path, s.name, fmt.sprint(self.id(t.underlying()))];
+			return if t.hasShape() && s.pkg.path != "go.shape" { l.concat(["shape"]) } else { l };
+		}
+		val id = (e: *types.Type) => fmt.sprint(self.id(e));
+		match t.kind() {
+			types.TPTR => return ["ptr", id(t.elem())],
+			types.TSLICE => return ["slice", id(t.elem())],
+			types.TCHAN => return [["", "recv", "send", "both"][int(t.chanDir())], id(t.elem())],
+			types.TMAP => return ["map", id(t.key()), id(t.elem())],
+			types.TARRAY => return ["array", fmt.sprint(t.numElem()), id(t.elem())],
+			types.TFUNC => {
+				val l = ["func", self.list(t.recvs()), self.list(t.params()), self.list(t.results())];
+				return if t.isVariadic() { l.concat(["variadic"]) } else { l };
+			},
+			types.TSTRUCT => {
+				var l = ["struct"];
+				for f in t.fields() {
+					l.push(f.sym.pkg.path, f.sym.name, id(f.Type), if f.embedded != 0 { "1" } else { "0" }, f.note);
+				}
+				return l;
+			},
+			types.TINTER => {
+				var l = ["interface"];
+				for f in t.allMethods() {
+					l.push(f.sym.pkg.path, f.sym.name, id(f.Type));
+				}
+				return l;
+			},
+			_ => panic(`a type of the kind ${t.kind()}`),
+		}
+	}
+}
+
+fn main() {
+	var p = Probe(out: text.Builder(), own: src.newFileBase("types", "types"));
+	if os.env("GLOSS_ARCH").unwrap("arm64") == "amd64" {
+		amd64.Init(&ssagen.arch);
+	} else {
+		arm64.Init(&ssagen.arch);
+	}
+	base.ctxt = obj.linknew(ssagen.arch.linkArch);
+	base.ctxt.pkgpath = "main";
+	base.flag.lowerE = 1;
+	base.debug.panic = 1; // say what is wrong in the types, even after an error
+	if len(os.args()) > 0 {
+		load(&p);
+	}
+	val lines = io.readAll(io.stdin()).unwrap([]);
+	var pairs: List<(int, int)> = [];
+	for l in string(lines).lines() {
+		val w = l.split("\t").collect();
+		match w[0] {
+			"target" => {
+				start(number(w[1]), number(w[2]), number(w[3]));
+				base.ctxt.posTable = src.PosTable(); // the bases of the lines come first
+			},
+			"pkg" => types.newPkg(w[1], "").name = w[2],
+			"type" => {
+				p.lines.push(w[1:].concat());
+				p.made.push(None);
+			},
+			"compare" => pairs.push((number(w[1]), number(w[2]))),
+			"base" => p.base(w[1:].concat()),
+			"pos" => p.position(base.ctxt.posTable.xPos(src.makePos(p.bases[number(w[1])], uint(number(w[2])), uint(number(w[3]))))),
+			"mark" => p.mark(number(w[1]), w[2]),
+			"call" => _ = base.ctxt.inlTree.add(number(w[1]), p.positions[number(w[2])], &obj.LSym(), w[3]),
+			"order" => {
+				val x, y = p.positions[number(w[1])], p.positions[number(w[2])];
+				p.say("order", w[1], w[2], x.before(y), x.after(y), x.sameFile(y), x.sameFileAndLine(y));
+			},
+			_ => panic(`no such line: ${l}`),
+		}
+	}
+	types.deferCheckSize();
+	for i in len(p.lines) {
+		_ = p.type_(i);
+	}
+	types.resumeCheckSize();
+	for i in len(p.lines) {
+		if !p.type_(i).isUntyped() {
+			p.layout(i);
+		}
+	}
+	for i in len(p.lines) {
+		val t = p.type_(i);
+		if !t.isUntyped() {
+			// (The hash is made of the text for symbols.)
+			p.say("names", i, fmt.sprintf("%08x", types.typeHash(t)), t.linkString(), t.nameString(), t.string());
+		}
+	}
+	for ab in pairs {
+		p.compare(ab.0, ab.1);
+	}
+	p.print();
+	// (The errors: the types that are too large.)
+	base.flushErrors();
+}

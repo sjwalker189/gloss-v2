@@ -112,6 +112,12 @@ A term is explained in full where it first appears. This page has a short defini
 | intermediate representation | IR | 3.15 | A form of the program between source and machine code. In part 3 it is the back end's tree. |
 | tree operation | | R.9 | What a node of the back end's tree does: `OADD`, `OCALLFUNC`. |
 | position base | | 3.12 | The record that the positions of a file refer to, with its name and, for an inlined body, the call it was copied to. |
+| place | | 3.12 | The half of a position that is not its base: line, column and marks in 32 bits. |
+| inlining tree | | 3.12 | The list of all calls that were replaced by the body of the function, each with the call that it was copied through. |
+| comparison class | algorithm kind | 3.14 | How two values of a type are compared: as bytes, as numbers, by a function of the runtime, by one that the compiler writes, or not at all. |
+| alignment | | 3.14 | The number that every address of a value of a type is a multiple of. |
+| padding | | 3.14 | Bytes between two fields, or after the last one, that belong to none. |
+| text for symbols | link string | 3.13 | The way to write a type in which two types have one text exactly if they are identical. Symbols and hashes are made from it. |
 | inlining index | inline tree | 5.16 | The record that lets one instruction say which functions it was copied through. |
 | shape | | 3.21 | A stand-in for all types that look the same to compiled code, so that one body can serve several instances. |
 | dictionary | | 3.21 | A table given to a shared body of a generic function, with what differs between its instances. |

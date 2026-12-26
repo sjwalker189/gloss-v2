@@ -1,0 +1,980 @@
+// Copyright 2009 The Go Authors. All rights reserved.
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The back end's types by the pages of the chapters 3.13 and 3.14: what
+// their pseudocode does, line for line, on types that are given as lines
+// of words (running/btypesprobe.gl has their form). btypes.gl compares
+// what comes out with what the compiler's own functions say.
+
+import std.crypto.sha256;
+import std.fmt;
+import std.text;
+import std.unicode;
+import std.unicode.utf8;
+
+// A BtypesmodelField is a field, a parameter, or a method of an interface.
+struct BtypesmodelField {
+	path: string,
+	name: string, // "" for what has none
+	typ: int,
+	embedded: bool = false,
+	note: string = "",
+	dots: bool = false, // a parameter ...T
+}
+
+// A BtypesmodelType is the record of a type: its number stands for its
+// address.
+struct BtypesmodelType {
+	kind: string, // as a line says it; "" while it is not known
+	path: string = "", // of a named type
+	name: string = "",
+	elem: int = -1,
+	key: int = -1,
+	bound: int = 0,
+	fields: List<BtypesmodelField> = [],
+	recvs: List<BtypesmodelField> = [],
+	params: List<BtypesmodelField> = [],
+	results: List<BtypesmodelField> = [],
+	made: bool = false,
+	noalg: bool = false,
+	shaped: bool = false, // an instance with a shape among its arguments
+	shape: bool = false, // hasShape
+	outside: bool = false, // notInHeap
+	// What calcSize fills in. The size is -2 while it is at work, and the
+	// alignment 0 until it is done.
+	size: int = -1000000000,
+	align: int = 0,
+	pointers: int = 0,
+	class: string = "",
+	ints: int = 0,
+	floats: int = 0,
+	offsets: List<int> = [],
+	pending: bool = false,
+	methods: ?List<BtypesmodelField> = None, // all methods, sorted
+}
+
+struct Btypesmodel {
+	ptr: int,
+	reg: int,
+	most: int,
+	local: string, // the path of the package that is compiled
+	names: Map<string, string>, // of packages, by path
+	types: List<BtypesmodelType>,
+	deferred: int = 0,
+	stack: List<int> = [],
+	errors: List<string> = [],
+	steps: ?List<List<string>> = None, // what calcSize did, if it is asked for
+	depth: int = 0,
+}
+
+const btypesmodelNote = `gloss:"enum"`;
+
+// btypesmodelOwn are the packages that only the back end has: the path,
+// the prefix and the name. The page on types has the same table.
+const btypesmodelOwn: Map<string, (string, string)> = {
+	"go.builtin": ("go:builtin", ""),
+	"unsafe": ("unsafe", "unsafe"),
+	"go.runtime": ("runtime", "runtime"),
+	"go.internal/runtime/maps": ("internal/runtime/maps", "internal/runtime/maps"),
+	"go.itab": ("go:itab", "go.itab"),
+	"go": ("go", ""),
+	"go.coverage": ("runtime/coverage", "runtime/coverage"),
+	"go.shape": ("go.shape", "go.shape"),
+	"type": ("type", "type"),
+};
+
+// btypesmodelRead makes the records of the lines.
+fn btypesmodelRead(lines: List<List<string>>, names: Map<string, string>, ptr: int = 8, reg: int = 8, most: int = 1 << 50, local: string = "main") Btypesmodel {
+	var m = Btypesmodel(ptr: ptr, reg: reg, most: most, local: local, names: names, types: []);
+	val n = (s: string) => int.parse(s).unwrap(-1);
+	val list = (s: string) => if s == "-" { List<BtypesmodelField>([]) } else { s.split(",").map(w => BtypesmodelField(path: "", name: "", typ: n(w))).collect() };
+	for w in lines {
+		var t = BtypesmodelType(kind: w[0]);
+		match w[0] {
+			"basic" => t.kind = w[1],
+			"named" => {
+				t.path = w[1];
+				t.name = w[2];
+				t.elem = n(w[3]);
+				t.shaped = len(w) > 4;
+			},
+			"map" => {
+				t.key = n(w[1]);
+				t.elem = n(w[2]);
+			},
+			"array" => {
+				t.bound = n(w[1]);
+				t.elem = n(w[2]);
+				t.noalg = len(w) > 3;
+			},
+			"func" => {
+				t.recvs = list(w[1]);
+				t.params = list(w[2]);
+				t.results = list(w[3]);
+				if len(w) > 4 {
+					t.params[len(t.params) - 1].dots = true;
+				}
+			},
+			"struct" => {
+				val from = if len(w) % 5 == 2 { 2 } else { 1 };
+				t.noalg = from == 2;
+				for var i = from; i < len(w); i += 5 {
+					t.fields.push(BtypesmodelField(path: w[i], name: w[i + 1], typ: n(w[i + 2]), embedded: w[i + 3] == "1", note: w[i + 4]));
+				}
+			},
+			"interface" => {
+				for var i = 1; i < len(w); i += 3 {
+					t.fields.push(BtypesmodelField(path: w[i], name: if w[i] == "-" { "" } else { w[i + 1] }, typ: n(w[i + 2])));
+				}
+			},
+			_ => t.elem = n(w[1]),
+		}
+		m.types.push(t);
+	}
+	for i in len(lines) {
+		m.make(i);
+	}
+	return m;
+}
+
+// btypesmodelEscape is the prefix of a path that is not one of those.
+fn btypesmodelEscape(path: string) string {
+	val last = path.lastIndexOf("/").unwrap(-1);
+	var out = "";
+	for i in len(path) {
+		val c = path[i];
+		if c <= ' ' || c == '%' || c == '"' || c >= 0x7f || c == '.' && i > last {
+			out += fmt.sprintf("%%%02x", c);
+		} else {
+			out += path[i:i + 1];
+		}
+	}
+	return out;
+}
+
+fn btypesmodelExported(name: string) bool { return unicode.isUpper(utf8.decodeRune(name).rune()); }
+
+impl Btypesmodel {
+	// under is the number of a type's underlying type.
+	fn under(self, t: int) int { return if self.types[t].kind == "named" { self.types[t].elem } else { t }; }
+
+	fn kind(self, t: int) string { return self.types[self.under(t)].kind; }
+
+	// make sets the flags of a type from those of its parts, in the order
+	// in which the back end makes types: a part before the whole, but a
+	// named type before what it stands for.
+	fn make(&self, i: int) {
+		if self.types[i].made {
+			return;
+		}
+		if self.types[i].kind == "named" {
+			val path, name = self.types[i].path, self.types[i].name;
+			self.types[i].made = true;
+			self.types[i].shape = path == "go.shape" || self.types[i].shaped;
+			self.types[i].outside = path == "internal/runtime/sys" && name == "nih";
+			val e = self.types[i].elem;
+			self.make(e);
+			self.types[i].shape = self.types[i].shape || self.types[e].shape;
+			self.types[i].outside = self.types[i].outside || self.types[e].outside;
+			if self.types[e].align > 0 {
+				self.types[i].size = self.types[e].size;
+				self.types[i].align = self.types[e].align;
+				self.types[i].ints = self.types[e].ints;
+				self.types[i].floats = self.types[e].floats;
+				self.types[i].pointers = self.types[e].pointers;
+				self.types[i].class = self.types[e].class;
+				self.types[i].offsets = self.types[e].offsets;
+			}
+			return;
+		}
+		val t = self.types[i];
+		val parts = [t.key, t.elem].filter(e => e >= 0).collect().concat([...t.fields, ...t.params, ...t.results, ...t.recvs].map(f => f.typ).collect());
+		for p in parts {
+			self.make(p);
+		}
+		if self.types[i].made {
+			return; // on the way, as a part of a named type
+		}
+		self.types[i].made = true;
+		self.types[i].shape = parts.any(p => self.types[p].shape);
+		if t.kind == "array" || t.kind == "struct" {
+			self.types[i].outside = parts.any(p => self.types[p].outside);
+		}
+		if t.kind == "ptr" {
+			self.types[i].noalg = self.types[t.elem].noalg;
+			self.types[i].size = self.ptr;
+			self.types[i].align = self.ptr;
+			self.types[i].ints = 1;
+			self.types[i].pointers = self.ptr;
+			self.types[i].class = if self.types[i].noalg { "NOALG" } else { "MEM" };
+		}
+		if self.isPointerEnum(i) {
+			self.types[i].fields[2].typ = len(self.types);
+			self.types.push(BtypesmodelType(kind: "array", bound: 0, elem: len(self.types) + 1, made: true));
+			self.types.push(BtypesmodelType(kind: "uint8", made: true));
+		}
+	}
+
+	// isPointerEnum is whether a struct is an enum that is stored as the
+	// one pointer that it has.
+	fn isPointerEnum(self, t: int) bool {
+		val fs = self.types[t].fields;
+		if self.types[t].kind != "struct" || len(fs) != 3 {
+			return false;
+		}
+		if fs[0].note != `gloss:"variants"` || fs[2].note != btypesmodelNote || self.types[fs[0].typ].kind != "array" {
+			return false;
+		}
+		val vs = self.types[self.types[fs[0].typ].elem];
+		if vs.kind != "struct" || len(vs.fields) != 2 || vs.fields[0].note != `gloss:"variant"` {
+			return false;
+		}
+		if vs.fields[1].note != `gloss:"variant,1"` && vs.fields[1].note != `gloss:"variant,*1"` {
+			return false;
+		}
+		return ["ptr", "unsafe.Pointer"].contains(self.kind(fs[1].typ));
+	}
+
+	// Sizes: the page on sizes.
+
+	fn round(self, n: int, to: int) int { return (n + to - 1) & ^(to - 1); }
+
+	fn setClass(&self, t: int, c: string) {
+		val rank = (c: string) => match c {
+			"MEM" => 0,
+			"SPECIAL" => 2,
+			"NOEQ" => 3,
+			"NOALG" => 4,
+			_ => 1,
+		};
+		if rank(c) > rank(self.types[t].class) {
+			self.types[t].class = c;
+		}
+	}
+
+	fn error(&self, t: int, what: string) { self.errors.push(`${t} ${what}`); }
+
+	fn checkSize(&self, t: int) {
+		if self.deferred == 0 {
+			self.calcSize(t);
+			return;
+		}
+		if self.types[t].pending {
+			self.step(t, "is waiting already");
+		} else if self.types[t].align == 0 {
+			self.step(t, "has to wait");
+		} else {
+			self.step(t, "has to wait, though its size is known");
+		}
+		if !self.types[t].pending {
+			self.types[t].pending = true;
+			self.stack.push(t);
+		}
+	}
+
+	fn step(&self, t: int, what: string) {
+		if val Some(list) = self.steps {
+			self.steps = Some(list.concat([[" ".repeat(2 * self.depth) + self.text(t, "user"), what]]));
+		}
+	}
+
+	fn hold(&self) { self.deferred++; }
+
+	fn resume(&self) {
+		if self.deferred == 1 {
+			for val Some(t) = self.stack.pop() {
+				self.types[t].pending = false;
+				self.step(t, "is taken from the stack");
+				self.calcSize(t);
+			}
+		}
+		self.deferred--;
+	}
+
+	fn calcSize(&self, n: int) {
+		var t = &self.types[n];
+		if t.size == -2 {
+			panic(`the type ${n} contains itself`);
+		}
+		if t.align > 0 {
+			return;
+		}
+		self.hold();
+		self.step(n, "is begun");
+		self.depth++;
+		t.size = -2;
+		t.class = if t.noalg { "NOALG" } else { "MEM" };
+		val u = self.under(n);
+		val k = self.types[u].kind;
+		var size = 0;
+		var align = 0;
+		var ints, floats, pointers = 0, 0, 0;
+		val p = self.ptr;
+		// given notes the size, the alignment (0: the size) and the registers.
+		val given = (n: int, a: int, i: int, f: int) => {
+			size, align, ints, floats = n, a, i, f;
+		};
+		val word = () => {
+			given(p, 0, 1, 0);
+			pointers = p;
+		};
+		match k {
+			"int8" | "uint8" | "byte" | "bool" => given(1, 0, 1, 0),
+			"int16" | "uint16" => given(2, 0, 1, 0),
+			"int32" | "uint32" | "rune" => given(4, 0, 1, 0),
+			"int64" | "uint64" => given(8, self.reg, 8 / self.reg, 0),
+			"int" | "uint" | "uintptr" => if p == 8 {
+				given(8, self.reg, 8 / self.reg, 0);
+			} else {
+				given(4, 0, 1, 0);
+			},
+			"float32" => {
+				given(4, 0, 0, 1);
+				self.setClass(n, "FLOAT32");
+			},
+			"float64" => {
+				given(8, self.reg, 0, 1);
+				self.setClass(n, "FLOAT64");
+			},
+			"complex64" => {
+				given(8, 4, 0, 2);
+				self.setClass(n, "CPLX64");
+			},
+			"complex128" => {
+				given(16, self.reg, 0, 2);
+				self.setClass(n, "CPLX128");
+			},
+			"unsafe.Pointer" => word(),
+			"func" => {
+				word();
+				self.setClass(n, "NOEQ");
+				for f in [...self.types[u].recvs, ...self.types[u].params, ...self.types[u].results] {
+					self.checkSize(f.typ);
+				}
+			},
+			"both" | "send" | "recv" => {
+				word();
+				self.checkSize(self.types[u].elem);
+			},
+			"map" => {
+				word();
+				self.setClass(n, "NOEQ");
+				self.checkSize(self.types[u].elem);
+				self.checkSize(self.types[u].key);
+				for e in [self.types[u].elem, self.types[u].key] {
+					if self.types[e].size >= 1 << 31 {
+						self.error(n, "map");
+					}
+				}
+			},
+			"string" => {
+				given(2 * p, p, 2, 0);
+				pointers = p;
+				self.setClass(n, "STRING");
+			},
+			"slice" => {
+				given(3 * p, p, 3, 0);
+				self.setClass(n, "NOEQ");
+				self.checkSize(self.types[u].elem);
+				if !self.types[self.types[u].elem].outside {
+					pointers = p;
+				}
+			},
+			"interface" | "error" | "any" | "comparable" => {
+				given(2 * p, p, 2, 0);
+				pointers = 2 * p;
+				self.setClass(n, if len(self.methodsOf(u)) == 0 { "NILINTER" } else { "INTER" });
+			},
+			"array" => {
+				val e = self.types[u].elem;
+				val count = self.types[u].bound;
+				self.calcSize(e);
+				val el = self.types[e];
+				if el.outside {
+					self.types[n].outside = true;
+				}
+				if el.size > 0 && count > (self.most - 1) / el.size {
+					self.error(n, "address space");
+				}
+				size = el.size * count;
+				align = el.align;
+				if count == 1 {
+					ints, floats = el.ints, el.floats;
+				} else if count > 1 {
+					ints, floats = 255, 255;
+				}
+				if ["MEM", "NOEQ", "NOALG"].contains(el.class) {
+					self.setClass(n, el.class);
+				} else if count == 1 {
+					self.setClass(n, el.class);
+				} else if count > 1 {
+					self.setClass(n, "SPECIAL");
+				}
+				val reach = self.reach(e);
+				if count > 0 && reach > 0 {
+					pointers = el.size * (count - 1) + reach;
+				}
+			},
+			"struct" => {
+				size, align, ints, floats, pointers = self.structSize(n, u);
+			},
+			_ => panic(`the size of the kind ${k}`),
+		}
+		if p == 4 && size >= 1 << 31 {
+			self.error(n, "too large");
+		}
+		t.size = size;
+		t.align = if align == 0 { size } else { align };
+		t.ints = ints;
+		t.floats = floats;
+		t.pointers = pointers;
+		self.depth--;
+		self.step(n, `is done: size ${t.size}, alignment ${t.align}`);
+		self.resume();
+	}
+
+	fn structSize(&self, n: int, u: int) (int, int, int, int, int) {
+		val fs = self.types[u].fields;
+		val whole = self.types[n];
+		var most = if whole.name == "align64" && ["sync/atomic", "internal/runtime/atomic"].contains(whole.path) { 8 } else { 1 };
+		var limit = self.most;
+		if limit < 1 << 32 {
+			limit = 1 << 31 - 1;
+		}
+		var at = 0;
+		var ints, floats = 0, 0;
+		var offsets: List<int> = [];
+		for f in fs {
+			self.calcSize(f.typ);
+			val ft = self.types[f.typ];
+			if ft.outside {
+				self.types[n].outside = true;
+			}
+			at = self.round(at, ft.align);
+			offsets.push(at);
+			at += ft.size;
+			if at >= limit {
+				self.error(n, "too large");
+				at = 8;
+			}
+			most = max(most, ft.align);
+			ints += ft.ints;
+			floats += ft.floats;
+		}
+		if at > 0 {
+			val last = fs[len(fs) - 1];
+			if self.types[last.typ].size == 0 && last.note != btypesmodelNote {
+				at++;
+			}
+		}
+		val size = self.round(at, most);
+		if ints > 255 || floats > 255 {
+			ints, floats = 255, 255;
+		}
+		self.types[n].offsets = offsets;
+		if len(fs) == 1 && fs[0].name != "_" {
+			self.setClass(n, self.types[fs[0].typ].class);
+		} else {
+			for i, f in fs {
+				var c = self.types[f.typ].class;
+				val end = if i + 1 < len(fs) { offsets[i + 1] } else { size };
+				if c == "MEM" && (f.name == "_" || offsets[i] + self.types[f.typ].size != end) {
+					c = "SPECIAL";
+				} else if !["MEM", "NOEQ", "NOALG"].contains(c) {
+					c = "SPECIAL";
+				}
+				self.setClass(n, c);
+			}
+		}
+		var pointers = 0;
+		for i, f in fs {
+			val r = self.reach(f.typ);
+			if r > 0 {
+				pointers = offsets[i] + r;
+			}
+		}
+		return size, most, ints, floats, pointers;
+	}
+
+	// Pointers: the page on pointers.
+
+	// reach is where the last pointer of a type ends.
+	fn reach(&self, t: int) int {
+		self.calcSize(t);
+		val u = self.types[self.under(t)];
+		return if u.kind == "ptr" && self.types[u.elem].outside { 0 } else { self.types[t].pointers };
+	}
+
+	// pointersOf marks the words of a value at the offset at.
+	fn pointersOf(&self, t: int, at: int, words: *List<int>) {
+		if self.reach(t) == 0 {
+			return;
+		}
+		val u = self.types[self.under(t)];
+		match u.kind {
+			"interface" | "error" | "any" | "comparable" => words.push(at / self.ptr + 1),
+			"array" => {
+				val size = self.types[u.elem].size;
+				for i in u.bound {
+					self.pointersOf(u.elem, at + i * size, words);
+				}
+			},
+			"struct" => {
+				for i, f in u.fields {
+					self.pointersOf(f.typ, at + self.types[t].offsets[i], words);
+				}
+			},
+			_ => words.push(at / self.ptr),
+		}
+	}
+
+	// Symbols and methods: the pages on types and on identity.
+
+	// prefix is a package's path in the names of symbols.
+	fn prefix(self, path: string) string {
+		if val Some(own) = btypesmodelOwn.get(path) {
+			return own.0;
+		}
+		return btypesmodelEscape(path);
+	}
+
+	fn sameSymbol(self, a: BtypesmodelField, b: BtypesmodelField) bool {
+		return a.name == b.name && (btypesmodelExported(a.name) || a.path == b.path);
+	}
+
+	// order is how the methods of an interface are sorted.
+	fn order(self, a: BtypesmodelField, b: BtypesmodelField) int {
+		val ea, eb = btypesmodelExported(a.name), btypesmodelExported(b.name);
+		if ea != eb {
+			return if ea { -1 } else { 1 };
+		}
+		val c = text.compare(a.name, b.name);
+		return if c != 0 || ea { c } else { text.compare(a.path, b.path) };
+	}
+
+	// methodsOf gives all methods of an interface, those of embedded ones
+	// among them.
+	fn methodsOf(&self, t: int) List<BtypesmodelField> {
+		val u = self.under(t);
+		if val Some(ms) = self.types[u].methods {
+			return ms;
+		}
+		if self.types[u].kind == "error" {
+			return [BtypesmodelField(path: self.local, name: "Error", typ: -1)];
+		}
+		var all: List<BtypesmodelField> = self.types[u].fields.filter(f => f.name != "").collect();
+		for f in self.types[u].fields {
+			if f.name == "" && ["interface", "error"].contains(self.kind(f.typ)) {
+				for m in self.methodsOf(f.typ) {
+					if !all.any(a => self.sameSymbol(a, m)) {
+						all.push(m);
+					}
+				}
+			}
+		}
+		all = all.sortedBy((a, b) => self.order(a, b));
+		self.types[u].methods = Some(all);
+		return all;
+	}
+
+	// Identity: the page on identity.
+
+	// short is the name of a package with a dot, if it has a name.
+	fn short(self, path: string) string {
+		val name = self.names.get(path).unwrap(btypesmodelOwn.get(path).map(own => own.1).unwrap(""));
+		return if name == "" { "" } else { name + "." };
+	}
+
+	// The three ways to write a type.
+	fn write(&self, out: *string, t: int, mode: string, short: bool = false) {
+		val r = self.types[t];
+		val qualifier = (path: string) => match mode {
+			"link" => self.prefix(path) + ".",
+			"name" => self.short(path),
+			_ => if path == self.local { "" } else { self.short(path) },
+		};
+		match r.kind {
+			"named" => {
+				*out += qualifier(r.path) + if mode == "link" { r.name } else { btypesmodelTrim(r.name) };
+			},
+			"byte" => *out += if mode == "user" { "byte" } else { "uint8" },
+			"rune" => *out += if mode == "user" { "rune" } else { "int32" },
+			"any" => *out += if mode == "user" { "any" } else { "interface {}" },
+			"comparable" => *out += if mode == "link" { "go:builtin.comparable" } else { "comparable" },
+			"ptr" => {
+				*out += "*";
+				self.write(out, r.elem, mode);
+			},
+			"array" => {
+				val e = self.types[r.elem];
+				if e.kind == "struct" && len(e.fields) == 1 && e.fields[0].name == "Const$int" {
+					*out += fmt.sprint(r.bound);
+				} else if e.kind == "struct" && len(e.fields) == 1 && e.fields[0].name == "Const$bool" {
+					*out += if r.bound != 0 { "true" } else { "false" };
+				} else {
+					*out += `[${r.bound}]`;
+					self.write(out, r.elem, mode);
+				}
+			},
+			"slice" => {
+				*out += "[]";
+				self.write(out, r.elem, mode);
+			},
+			"recv" => {
+				*out += "<-chan ";
+				self.write(out, r.elem, mode);
+			},
+			"send" => {
+				*out += "chan<- ";
+				self.write(out, r.elem, mode);
+			},
+			"both" => {
+				val inner = self.types[r.elem].kind == "recv";
+				*out += if inner { "chan (" } else { "chan " };
+				self.write(out, r.elem, mode);
+				*out += if inner { ")" } else { "" };
+			},
+			"map" => {
+				*out += "map[";
+				self.write(out, r.key, mode);
+				*out += "]";
+				self.write(out, r.elem, mode);
+			},
+			"interface" => {
+				val ms = self.methodsOf(t);
+				*out += "interface {";
+				for i, m in ms {
+					*out += if i > 0 { "; " } else { " " };
+					if !btypesmodelExported(m.name) {
+						*out += if mode == "name" { qualifier(m.path) } else { self.prefix(m.path) + "." };
+					}
+					*out += m.name;
+					self.writeMethod(out, m, mode);
+				}
+				*out += if len(ms) > 0 { " }" } else { "}" };
+			},
+			"func" => {
+				if !short {
+					if len(r.recvs) > 0 {
+						*out += "method";
+						self.writeList(out, r.recvs, mode);
+						*out += " ";
+					}
+					*out += "func";
+				}
+				self.writeList(out, r.params, mode);
+				if len(r.results) == 1 {
+					*out += " ";
+					self.write(out, r.results[0].typ, mode);
+				} else if len(r.results) > 1 {
+					*out += " ";
+					self.writeList(out, r.results, mode);
+				}
+			},
+			"struct" => {
+				*out += "struct {";
+				for i, f in r.fields {
+					*out += if i > 0 { "; " } else { " " };
+					*out += self.fieldName(f, mode);
+					self.write(out, f.typ, mode);
+					if f.note != "" {
+						*out += " " + btypesmodelQuote(f.note);
+					}
+				}
+				*out += if len(r.fields) > 0 { " }" } else { "}" };
+			},
+			_ => *out += r.kind,
+		}
+	}
+
+	fn writeMethod(&self, out: *string, m: BtypesmodelField, mode: string) {
+		if m.typ < 0 {
+			*out += "() string";
+			return;
+		}
+		self.write(out, m.typ, mode, true);
+	}
+
+	fn writeList(&self, out: *string, fs: List<BtypesmodelField>, mode: string) {
+		*out += "(";
+		for i, f in fs {
+			*out += if i > 0 { ", " } else { "" };
+			if f.dots {
+				*out += "...";
+				self.write(out, self.types[f.typ].elem, mode);
+			} else {
+				self.write(out, f.typ, mode);
+			}
+		}
+		*out += ")";
+	}
+
+	// fieldName is what stands before the type of a field.
+	fn fieldName(self, f: BtypesmodelField, mode: string) string {
+		var name = f.name;
+		if !btypesmodelExported(name) {
+			name = match mode {
+				"link" => self.prefix(f.path) + ".",
+				"name" => "",
+				_ => if f.path == self.local { "" } else { self.short(f.path) },
+			} + name;
+		}
+		if !f.embedded {
+			return name + " ";
+		}
+		if mode != "link" {
+			return "";
+		}
+		var t = self.types[f.typ];
+		if t.kind == "ptr" {
+			t = self.types[t.elem];
+		}
+		val path, own = if t.kind == "named" { (t.path, t.name) } else { ("go.builtin", t.kind) };
+		if ["ptr", "slice", "array", "map", "func", "struct", "interface", "both", "send", "recv"].contains(own) && path == "go.builtin" {
+			return name + " = ";
+		}
+		if own == f.name && (btypesmodelExported(own) || path == f.path) {
+			return "";
+		}
+		return name + " = ";
+	}
+
+	fn text(&self, t: int, mode: string) string {
+		var out = "";
+		self.write(&out, t, mode);
+		return out;
+	}
+
+	fn hash(&self, t: int) u32 {
+		var h = sha256.sum(List<u8>(self.text(t, "link")));
+		return u32(h[0] ^ 0xff) | u32(h[1]) << 8 | u32(h[2]) << 16 | u32(h[3]) << 24;
+	}
+
+	// identical is whether two types are one.
+	fn identical(&self, a: int, b: int, tags: bool, strict: bool, assumed: *Map<(int, int), bool>) bool {
+		if a == b {
+			return true;
+		}
+		val x, y = self.types[a], self.types[b];
+		val ka, kb = btypesmodelKind(self.kind(a)), btypesmodelKind(self.kind(b));
+		if ka != kb {
+			return false;
+		}
+		val simple = !["func", "slice", "array", "struct", "both", "map", "interface"].contains(ka);
+		if btypesmodelNamed(x) || btypesmodelNamed(y) {
+			if !strict && (x.shape || y.shape) {
+				if simple {
+					return true;
+				}
+				// (Their parts are compared below.)
+			} else if ka == "interface" {
+				val empty = (t: int) => !btypesmodelNamed(self.types[t]) && len(self.methodsOf(t)) == 0;
+				return x.kind == "any" && empty(b) && !(strict && y.shape) || y.kind == "any" && empty(a) && !(strict && x.shape) || x.kind == y.kind && x.kind != "named" && x.kind != "interface";
+			} else {
+				return x.kind != "named" && y.kind != "named";
+			}
+		}
+		if assumed.get((a, b)).isSome() {
+			return true;
+		}
+		(*assumed)[(a, b)] = true;
+		val u, v = self.types[self.under(a)], self.types[self.under(b)];
+		val same = (p: int, q: int) => self.identical(p, q, tags, strict, assumed);
+		match ka {
+			"interface" => {
+				val ms, ns = self.methodsOf(a), self.methodsOf(b);
+				if len(ms) != len(ns) {
+					return false;
+				}
+				for i, m in ms {
+					if !self.sameSymbol(m, ns[i]) || m.typ != ns[i].typ && (m.typ < 0 || ns[i].typ < 0 || !same(m.typ, ns[i].typ)) {
+						return false;
+					}
+				}
+				return true;
+			},
+			"struct" => {
+				if len(u.fields) != len(v.fields) {
+					return false;
+				}
+				for i, f in u.fields {
+					val g = v.fields[i];
+					if !self.sameSymbol(f, g) || f.embedded != g.embedded || !same(f.typ, g.typ) || tags && f.note != g.note {
+						return false;
+					}
+				}
+				return true;
+			},
+			"func" => {
+				val dots = (t: BtypesmodelType) => t.params.any(p => p.dots);
+				if len(u.params) != len(v.params) || len(u.results) != len(v.results) || dots(u) != dots(v) {
+					return false;
+				}
+				val ps, qs = u.params.concat(u.results), v.params.concat(v.results);
+				for i, p in ps {
+					if !same(p.typ, qs[i].typ) {
+						return false;
+					}
+				}
+				return true;
+			},
+			"array" => return u.bound == v.bound && same(u.elem, v.elem),
+			"both" => return u.kind == v.kind && same(u.elem, v.elem),
+			"map" => return same(u.key, v.key) && same(u.elem, v.elem),
+			"ptr" | "slice" => return same(u.elem, v.elem),
+			_ => return true,
+		}
+	}
+
+	// compare is the order that the passes use to sort by type.
+	fn compare(&self, a: int, b: int) int {
+		if a == b {
+			return 0;
+		}
+		val x, y = self.types[a], self.types[b];
+		val ka, kb = btypesmodelNumber(self.kind(a)), btypesmodelNumber(self.kind(b));
+		if ka != kb {
+			return if ka < kb { -1 } else { 1 };
+		}
+		val same = (t: string) => ["byte", "uint8"].contains(t) || ["rune", "int32"].contains(t);
+		if x.kind != "named" && y.kind != "named" && same(x.kind) && same(y.kind) {
+			return 0;
+		}
+		val empty = (t: int) => self.kind(t) != "struct" && len(self.methodsOf(t)) == 0;
+		if x.kind == "any" && empty(b) || y.kind == "any" && empty(a) {
+			return 0;
+		}
+		val nx, ny = btypesmodelNamed(x), btypesmodelNamed(y);
+		if nx || ny {
+			if !nx || !ny {
+				return if nx { 1 } else { -1 };
+			}
+			return self.compareSymbols(btypesmodelSymbol(x), btypesmodelSymbol(y));
+		}
+		val less = (p: int, q: int) => if p < q { -1 } else { 1 };
+		match x.kind {
+			"struct" => {
+				for i in min(len(x.fields), len(y.fields)) {
+					val f, g = x.fields[i], y.fields[i];
+					if f.embedded != g.embedded {
+						return if g.embedded { -1 } else { 1 };
+					}
+					if f.note != g.note {
+						return text.compare(f.note, g.note);
+					}
+					val c = self.compareSymbols(f, g);
+					if c != 0 {
+						return c;
+					}
+					val d = self.compare(f.typ, g.typ);
+					if d != 0 {
+						return d;
+					}
+				}
+				return if len(x.fields) == len(y.fields) { 0 } else { less(len(x.fields), len(y.fields)) };
+			},
+			"interface" => {
+				val ms, ns = self.methodsOf(a), self.methodsOf(b);
+				for i in min(len(ms), len(ns)) {
+					val c = self.compareSymbols(ms[i], ns[i]);
+					if c != 0 {
+						return c;
+					}
+					val d = if ms[i].typ < 0 || ns[i].typ < 0 { 0 } else { self.compare(ms[i].typ, ns[i].typ) };
+					if d != 0 {
+						return d;
+					}
+				}
+				return if len(ms) == len(ns) { 0 } else { less(len(ms), len(ns)) };
+			},
+			"func" => {
+				for pq in [(len(x.recvs), len(y.recvs)), (len(x.params), len(y.params)), (len(x.results), len(y.results))] {
+					if pq.0 != pq.1 {
+						return less(pq.0, pq.1);
+					}
+				}
+				val dx, dy = x.params.any(p => p.dots), y.params.any(p => p.dots);
+				if dx != dy {
+					return if dy { -1 } else { 1 };
+				}
+				val ps, qs = [...x.recvs, ...x.params, ...x.results], [...y.recvs, ...y.params, ...y.results];
+				for i, p in ps {
+					val c = self.compare(p.typ, qs[i].typ);
+					if c != 0 {
+						return c;
+					}
+				}
+				return 0;
+			},
+			"map" => {
+				val c = self.compare(x.key, y.key);
+				return if c != 0 { c } else { self.compare(x.elem, y.elem) };
+			},
+			"array" => return if x.bound != y.bound { less(x.bound, y.bound) } else { self.compare(x.elem, y.elem) },
+			"both" | "send" | "recv" => {
+				val dir = (k: string) => ["recv", "send", "both"].indexOf(k).unwrap(0);
+				return if x.kind != y.kind { less(dir(x.kind), dir(y.kind)) } else { self.compare(x.elem, y.elem) };
+			},
+			"ptr" | "slice" => return self.compare(x.elem, y.elem),
+			_ => return 0,
+		}
+	}
+
+	// compareSymbols orders by length first: it is meant to be fast.
+	fn compareSymbols(self, a: BtypesmodelField, b: BtypesmodelField) int {
+		val pa, pb = if btypesmodelExported(a.name) && a.typ >= 0 { self.prefix(self.local) } else { self.prefix(a.path) }, if btypesmodelExported(b.name) && b.typ >= 0 { self.prefix(self.local) } else { self.prefix(b.path) };
+		if len(a.name) != len(b.name) {
+			return if len(a.name) < len(b.name) { -1 } else { 1 };
+		}
+		if len(pa) != len(pb) {
+			return if len(pa) < len(pb) { -1 } else { 1 };
+		}
+		return if pa != pb { text.compare(pa, pb) } else { text.compare(a.name, b.name) };
+	}
+}
+
+// btypesmodelNamed is whether a type has a name: a declared type, or one
+// of the language's own.
+fn btypesmodelNamed(t: BtypesmodelType) bool {
+	return !["ptr", "slice", "array", "map", "func", "struct", "interface", "both", "send", "recv"].contains(t.kind);
+}
+
+// btypesmodelSymbol is the name of a type that has one.
+fn btypesmodelSymbol(t: BtypesmodelType) BtypesmodelField {
+	return match t.kind {
+		"named" => BtypesmodelField(path: t.path, name: t.name, typ: -1),
+		"unsafe.Pointer" => BtypesmodelField(path: "unsafe", name: "Pointer", typ: -1),
+		_ => BtypesmodelField(path: "go.builtin", name: t.kind, typ: -1),
+	};
+}
+
+// btypesmodelKind is the kind of a type, where several words mean one.
+fn btypesmodelKind(k: string) string {
+	return match k {
+		"byte" => "uint8",
+		"rune" => "int32",
+		"any" | "error" | "comparable" => "interface",
+		"send" | "recv" => "both",
+		_ => k,
+	};
+}
+
+const btypesmodelKinds = ["", "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64", "int", "uint", "uintptr", "complex64", "complex128", "float32", "float64", "bool", "ptr", "func", "slice", "array", "struct", "both", "map", "interface", "", "", "string", "unsafe.Pointer"];
+
+fn btypesmodelNumber(k: string) int { return btypesmodelKinds.indexOf(btypesmodelKind(k)).unwrap(-1); }
+
+// btypesmodelTrim takes the number away that a type declared in a
+// function has after its name.
+fn btypesmodelTrim(name: string) string {
+	var i = len(name);
+	for i > 0 && name[i - 1] >= '0' && name[i - 1] <= '9' {
+		i--;
+	}
+	return if name[:i].endsWith("·") { name[:i].trimSuffix("·") } else { name };
+}
+
+fn btypesmodelQuote(s: string) string { return fmt.sprintf("%q", s); }
