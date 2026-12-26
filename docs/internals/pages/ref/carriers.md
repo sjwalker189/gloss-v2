@@ -22,7 +22,7 @@ A name may have a `_` in it, and then the parts could not be told apart: `A_b_c`
 
 {{code compiler/lib/types/objects.gl joinNames}}
 
-The importer takes `GlossDefault_` apart by the same rule. Two names are of a function and its parameter, and three of a type, a method and its parameter. If it begins with `GlossStatic_` or `GlossExt_`, all that is before the last `·` is the name of a function. For the other prefixes the importer does not cut: it asks whether the name of the type and the member is there.
+The importer takes `GlossDefault_` apart by the same rule. Two names are of a function and its parameter, and three of a type, a method and its parameter. If it begins with `GlossStatic_` or `GlossExt_`, all that is before the last `·` is the name of a function. In `GlossDeprecated_` a `·` always stands between a type and its method, because that prefix has whole names too, and `A_b` may be one. For the other prefixes the importer does not cut: it asks whether the name of the type and the member is there.
 
 In `GlossExt_` the method's name is all that is before the last two `_`.
 
@@ -102,8 +102,9 @@ A front end that does not find `GlossFieldDefault_Pair_count` must not stay sile
 | `pub fn wide(max_width: int = 80) {}` | `GlossDefault_Wide·max_width` | a constant, int, 80 |
 | `pub struct S { pub xs: List<int> = [1] }` | `GlossFieldDefault_S_xs` | a function, fn() List<int> |
 | `pub struct Pair<T> { pub count: int = 2, pub value: T }` | `GlossFieldDefault_Pair_count` | a constant, int, 2 |
+| `pub struct Pair<T> { pub name: string \| T = "a", pub value: T }` | `GlossFieldDefault_Pair_name` | a constant, string, "a" |
 | `@default(5) pub type Level int;` | `GlossTypeDefault_Level` | a constant, shapes.Level, 5 |
-| `pub struct Box {} impl Box { @deprecated("use b") pub fn a(self) {} }` | `GlossDeprecated_Box_a` | a constant, string, "use b" |
+| `pub struct Box {} impl Box { @deprecated("use b") pub fn a(self) {} }` | `GlossDeprecated_Box·a` | a constant, string, "use b" |
 | `pub enum Shape { Circle(Radius: f64) }` | `GlossDeclaredField_Shape_Circle_Radius` | a constant, string, "Radius" |
 
 A default is a constant if its type is a basic one, or made of one, and its value is a constant. Every other default is a function, which is called each time.
