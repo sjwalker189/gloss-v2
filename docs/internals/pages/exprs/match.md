@@ -137,7 +137,7 @@ pattern():
         refuse
 ```
 
-The first letter carries the main decision, and [the lexer](../lexer-names.md) has already made it. `Red` is a `TypeIdent`, and so a variant to compare with. `red` is an `Ident`, a new name that fits every value. In a language without this rule the parser cannot tell, and a variant that is spelled wrongly silently becomes a name that takes everything. Here `Rde` is an error, since no variant is called so.
+The first letter carries the main decision, and [the lexer](../lexer-names.md) has already made it. `Red` is a `TypeIdent`, and so a variant to compare with. `red` is an `Ident`, and gets a `BindPat`: a new name that fits every value, unless a constant is called so. In a language without this rule the parser cannot tell, and a variant that is spelled wrongly silently becomes a name that takes everything. Here `Rde` is an error, since no variant is called so.
 
 That is a decision about the tree only. A `VariantPat` with one name may stand for a type, `Circle` in a match over `typeof(x)`, or for a constant. The [[checker]] knows which.
 

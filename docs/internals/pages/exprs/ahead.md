@@ -110,6 +110,7 @@ So `match(a) { ... }` without a space is a call, and then a `{` that nobody expe
 stands():
     return next is STRING or TEMPLATEHEAD
         or "}" or ")" or "]" or "," or ";"
+        or EOF
 ```
 
 `todo` is an expression that stops the program, with a text if one follows. It counts as one if nothing follows that could go on with a name.
