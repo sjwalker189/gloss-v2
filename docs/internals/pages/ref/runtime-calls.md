@@ -37,7 +37,7 @@ These are asked for by their names, and an object that refers to one has the nam
 
 {{table runtime-names}}
 
-Beside these, there is a function for each small size class *n*. `&T(...)`, a parameter that moves to the heap, and several variables that move there together call it, for up to 80 bytes: `mallocgcSmallScanNoHeaderSC`*n* if it has pointers, and `mallocgcSmallNoScanSC`*n* if it has none. [Size classes](size-classes.md) has the numbers. The table has the one for the smallest, `mallocgcTinySC2`. A variable that moves there alone, and `&f()`, call `newobject` whatever their size.
+Beside these, there is a function for each small size class *n*. `&T(...)`, a parameter that moves to the heap, and several variables that move there together call it, for up to 80 bytes: `mallocgcSmallScanNoHeaderSC`*n* if it has pointers, and `mallocgcSmallNoScanSC`*n* if it has none. [Size classes](size-classes.md) has the numbers. The table has the one for the smallest, `mallocgcTinySC2`. A variable of less than 16 bytes without pointers that moves there alone calls `newobject`, and so does everything in a package of the runtime.
 
 One more symbol of the runtime is in nearly every object, and is no function: `runtime..inittask`, with two dots. A package that has work to do before `main` has a record of that name, and refers to the records of the packages that it imports. [[8.2]] has it.
 

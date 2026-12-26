@@ -270,13 +270,26 @@ fresh(T):
         mallocgcSmallNoScanSC{c}
 ```
 
-All of these but `newobject`, which takes the type alone, take three arguments: the size, the type and `true`, for memory that has to be zero. In words `8` `8` `1`, and the result is `8`. In a package of the runtime, and for a variable that moves to the heap alone, it is `newobject` for every size but 0. The names end in `SC` and a number because there is a function for each. A first compiler calls `newobject` everywhere.
+All of these but `newobject`, which takes the type alone, take three arguments: the size, the type and `true`, for memory that has to be zero. In words `8` `8` `1`, and the result is `8`. In [a package of the runtime](rules.md#which-packages) it is `newobject` for every size but 0.
+
+A variable that [[moves to the heap => 3.31]] gets its memory by the same steps, but for the smallest. Those of 1 to 15 bytes without pointers are **put together**: the variables of this kind that are declared in the same [[basic block]] get one piece of memory, as long as it needs no more than 16 bytes. One that does not fit any more begins the next piece. In it those with the larger alignment stand first, and among equals the one declared first, so nothing has to be left out between them. The call is that for an object of the size of all, rounded up to the largest alignment, and in place of the type it gets nil. If a variable stays alone, it is `newobject`.
+
+```gloss-part
+fn f(n: int, m: int, k: int) (*int, *int, *int) {
+	var a = n;
+	var b = m;      // a and b: mallocgcSmallNoScanSC2
+	var c = k;      // c alone: newobject
+	return (&a, &b, &c);
+}
+```
+
+The names end in `SC` and a number because there is a function for each. A first compiler calls `newobject` everywhere.
 
 ### Texts
 
 `a + b + c` is one call and not two. The operands of all `+` that belong together are counted, through parentheses, and constants with them: `"x" + a + "y" + "z"` has four, and a template is such a sum. Only where both operands of one `+` are constants has the checker made one constant of them before. `+` goes from left to right, so `"x" + "y" + a` is `("x" + "y") + a` and has two operands, and `a + "x" + "y"` is `(a + "x") + "y"` and has three. Up to five are passed one by one, `concatstring2` to `concatstring5`. More are put in a list on the stack, for `concatstrings`. If the sum is the operand of `Bytes(...)`, the functions are `concatbyte2` to `concatbyte5` and `concatbytes`, which save a copy.
 
-The first argument of all of them is a buffer of 32 bytes on the caller's stack, or nil. It is passed if the result does not escape, and for a string only if the constants in it have less than 32 bytes. Then a short result needs no memory of the heap. `slicebytetostring`, `stringtoslicebyte` and `stringtoslicerune` take one in the same way, and `intstring` one of 4 bytes.
+The first argument of all of them is a buffer of 32 bytes on the caller's stack, or nil. It is passed if the result does not escape, and for a string only if the constants in it have less than 32 bytes. Then a short result needs no memory of the heap. `slicebytetostring` and `stringtoslicebyte` take one in the same way. That of `stringtoslicerune` has room for 32 characters, which is 128 bytes, and that of `intstring` has 4 bytes.
 
 ### Printing
 
@@ -324,6 +337,7 @@ A call of the runtime costs what any call does, and all registers: the caller ke
 ## What can be left out at first
 
 - The three versions of the map functions, `convT16` to `convTslice`, and the functions for one size of object. Use `mapassign` and its like, `convT` for everything, and `newobject`. `convT` is right for a value without pointers too.
+- Putting small variables together: ask for each alone.
 - `concatstring2` to `concatstring5`, and the seven for `Bytes(a + b)`: call `concatstrings` with a list.
 - Everything that the reference page says is called for nothing. The names have to stay in [the list of numbers](../ref/runtime-calls.md#the-numbers) as long as you exchange objects with the real tools.
 
