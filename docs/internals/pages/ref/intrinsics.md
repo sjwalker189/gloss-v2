@@ -18,7 +18,7 @@ The older packages, with paths such as `math/bits`, are the runtime's own. The p
 
 A name in `glossGeneric` is left out, because the function of that name in `std` is generic, and an operation is for one size.
 
-Where the column *In the tree* says `none`, the package has no function of that name, so the entry never does anything. Most of these are the names of the other kind that this function makes for every entry. One is a loss: `std.math` has a function `fma`, whose compiled name is `Fma`, and the entry is for `FMA`. A call of it stays a call, and works the result out in many steps, although arm64 has an instruction for it.
+Where the column *In the tree* says `none`, the package has no function of that name, so the entry never does anything. Most of these are the names of the other kind that this function makes for every entry.
 
 ## When a call is replaced
 
@@ -26,7 +26,7 @@ The table is asked when SSA is built. A pass before it must leave these calls al
 
 Only a call that names the function is replaced. If the function is stored in a variable, its ordinary body is what runs. `GetClosurePtr`, `GetCallerPC` and `GetCallerSP` have no body, neither in Gloss nor in assembly, so the compiler gives them one that calls the function itself, and that call is replaced.
 
-The option `-d=ssa/intrinsics/off` leaves every call a call, but for those three. A package of your own must do the same with it, which makes it a test of the operations. The runtime cannot be compiled so: a program with such a runtime crashes at its start, in `KeepAlive`, which is then called before there is a task.
+The option `-d=ssa/intrinsics/off` leaves every call a call, but for those three. A package of your own must do the same with it, which makes it a test of the operations. With `-gcflags=all=-d=ssa/intrinsics/off` the runtime is compiled so too, and is slower: every atomic operation is then a call of a function in assembly. `KeepAlive` must be `@nosplit` for that, because on macOS it is called before there is a task whose stack could be looked at.
 
 ## A test of the processor
 

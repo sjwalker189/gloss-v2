@@ -180,16 +180,17 @@ The settings inside `GLOSS_DEBUG` keep their names
 (`GLOSS_DEBUG=gctrace=1`), and so do the values of the others
 (`GLOSS_GC=off`, `GLOSS_TRACEBACK=all`, `GLOSS_MEMLIMIT=2GiB`).
 
-The compiler, assembler and linker, run by themselves (`gloss build`
-doesn't pass the first five on, as it didn't before: the build cache
-doesn't key by them):
+The compiler, assembler and linker, run by themselves. `gloss build`
+takes the first three away from them, as it did before, since the build
+cache doesn't key by them: a program that it makes runs on every arm64 or
+amd64 processor, and no variable makes it one for newer ones only.
 
 | Before | Now |
 |---|---|
 | `GOEXPERIMENT` | `GLOSS_EXPERIMENT` |
-| `GO386`, `GOAMD64`, `GOARM`, `GOARM64` | `GLOSS_386`, `GLOSS_AMD64`, `GLOSS_ARM`, `GLOSS_ARM64` |
-| `GOMIPS`, `GOMIPS64`, `GOPPC64`, `GORISCV64`, `GOWASM` | `GLOSS_MIPS`, `GLOSS_MIPS64`, `GLOSS_PPC64`, `GLOSS_RISCV64`, `GLOSS_WASM` |
-| `GOFIPS140` | `GLOSS_FIPS140` |
+| `GOAMD64`, `GOARM64` | `GLOSS_AMD64`, `GLOSS_ARM64` |
+| `GO386`, `GOARM`, `GOMIPS`, `GOMIPS64`, `GOPPC64`, `GORISCV64`, `GOWASM` | none: Gloss does not build for these processors |
+| `GOFIPS140` | none: Gloss has no such mode |
 | `GO_EXTLINK_ENABLED` | `GLOSS_EXTLINK_ENABLED` |
 | `GOCOMPILEDEBUG` | `GLOSS_COMPILEDEBUG` |
 | `GOSSAFUNC`, `GOSSADIR` | `GLOSS_SSAFUNC`, `GLOSS_SSADIR` |
@@ -398,6 +399,10 @@ Scripts and `gloss.toml` files that relied on that need a look:
   (`-json`, `-cover`, `-coverprofile`, `-covermode`, `-coverpkg`,
   `-vet`, `-exec`, `-cpu`, `-parallel`, `-shuffle`) are still taken and
   ignored.
+- **The compiler's flags** (`-gcflags`) `-E`, `-j`, `-complete` and
+  `-errorurl`, and the settings `gccheck`, `gcprog`, `interfacecycles`,
+  `simd` and `syncframes` of `-d`, are gone and so are errors. They showed
+  nothing and checked nothing; take them out.
 - **Exit status.** A command line that is wrong (an unknown command,
   flag or help topic, a flag without its value) exits with 2; a command
   that fails at what it was asked exits with 1, as before. An unknown

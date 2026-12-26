@@ -505,7 +505,7 @@ fn function(template: string, scan: bool, class: int, name: string, slowName: st
 		"PARAMS": "size: uintptr, typ: " + (if slow && scan { "*_type" } else { "?*_type" }) + ", needzero: bool" + more,
 		"CLASS":  fmt.sprint(class),
 		"NOSCAN": if scan { "0" } else { "1" },
-		"SIZE":   if template == "tiny" { "16" } else if slow { "elemsize_" } else { fmt.sprint(sizes[class]) },
+		"SIZE":   if template == "tiny" { "16" } else if slow { "elemsize" } else { fmt.sprint(sizes[class]) },
 		"TYP":    if scan { "Some(typ)" } else { "typ" },
 	}));
 }
@@ -565,5 +565,3 @@ sed '1,/^package /d' "$ROOT/runtime/lib/malloc_tables_generated.gl" | cmp - tabl
 ```
 
 The sizes in the program are the first of [the size classes](size-classes.md#the-classes), and a change there has to be made here too.
-
-One test in the slow function for objects with pointers is weaker than in the fast ones. It asks whether `elemsize_` fits, a constant of the stubs that is always 8, and not `elemsize`. The program gives it as the file has it. The test runs only with `doubleCheckHeapSetType`, which is off.

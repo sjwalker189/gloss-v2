@@ -26,7 +26,7 @@
 #define SYS_mincore		27
 #define SYS_madvise		28
 #define SYS_nanosleep		35
-#define SYS_setittimer		38
+#define SYS_setitimer		38
 #define SYS_getpid		39
 #define SYS_socket		41
 #define SYS_connect		42
@@ -180,7 +180,7 @@ TEXT runtime·setitimer(SB),NOSPLIT,$0-24
 	MOVL	mode+0(FP), DI
 	MOVQ	new+8(FP), SI
 	MOVQ	old+16(FP), DX
-	MOVL	$SYS_setittimer, AX
+	MOVL	$SYS_setitimer, AX
 	SYSCALL
 	RET
 

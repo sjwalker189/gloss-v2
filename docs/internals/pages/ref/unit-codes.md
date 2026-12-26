@@ -161,7 +161,7 @@ The back end writes it when it has compiled the package. It copies elements out 
 - In `ObjExt`, the package's own functions and types have been compiled. A function has the first form of `funcExt`, without a body, and *index* is the symbol's number in the object where it was -1. A generic function keeps its body, for it is compiled where it is used.
 - The section `Body` has the functions that may be inlined, which `ExportRoot` lists, those that are generic, and the functions without a name inside both. The list has the symbol of a function without its package: `f`, `T.m` for a method, or `(*T).m` if its receiver is a pointer, with `[...]` after `T` if the type has arguments. A reader needs the object of `f` or `T` before it can read the body, which begins with the parameters.
 - The path of the package itself is written out, not empty.
-- An element of `Pkg` has references that no field uses. Each time one is copied, the back end adds the path to the end of its list of references and leaves those that were there. So the path is the last reference, and a package that has been handed on through four others names it four times more than it has to.
+- The element of `Pkg` for the package itself has one reference that no field uses. The back end puts the path at the end of the list of references, and leaves the first, which is to the empty path. The elements of other packages are copied as they are.
 
 ## The basic types
 
@@ -179,7 +179,7 @@ The number in `pragmas`. A function with several attributes has the bits of all 
 
 A **sync marker** is a number that says what comes next. With the flag 1 in the header, each rule with a marker in the table above has it before its first field, each code before the code, and each `bool`, `int`, `uint` and reference before itself. After the marker's number, a `uint`, comes a `uint` that says how many strings follow, and that many references to strings: the lines of the writer that wrote it. A reader that finds another marker than the one it expects can say at once where, instead of failing somewhere after it.
 
-No file has them. The front end always leaves them out. The back end puts them into what it writes itself when it is given `-d=syncframes=0`, but the elements that it copies have none, so that the file it makes cannot be read. Someone who writes a front end of their own should put them in from the start, for both sides, and compare. The marker 0 is none.
+No file has them: the front end and the back end leave them out. Someone who writes a front end of their own should put them in from the start, for both sides, and compare. The marker 0 is none.
 
 {{table unit-markers}}
 

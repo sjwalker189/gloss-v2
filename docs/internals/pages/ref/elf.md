@@ -51,9 +51,9 @@ There are two **notes**, side by side, each a section of the type `SHT_NOTE`. A 
 | Section | Name | Type | In a segment `PT_NOTE` | Contents |
 | --- | --- | --- | --- | --- |
 | `.note.go.buildid` | `Go\x00\x00` | 4 | yes | the ID that the build command made, as text |
-| `.note.gnu.build-id` | `GNU\x00` | 3 | no | the first 20 bytes of [a hash](object-file.md#hashes) of that text |
+| `.note.gnu.build-id` | `GNU\x00` | 3 | yes | the first 20 bytes of [a hash](object-file.md#hashes) of that text |
 
-The linker has one segment for both and sets its place twice, so only the note that it does last is covered. This is a mistake: a tool that reads the segments, and not the sections, does not find the second. Both are in memory with the code all the same.
+Each note has a segment of its own, so that a tool that reads the segments, and not the sections, finds both. They are in memory with the code besides.
 
 ## The names and values
 

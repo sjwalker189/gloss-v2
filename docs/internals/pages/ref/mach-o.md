@@ -33,7 +33,7 @@ The commands stand behind the header, one after the other. Each has its number a
 
 The six segments are `__PAGEZERO`, which is 4 GB without any right to touch them, `__TEXT`, `__DATA_CONST`, `__DATA`, `__DWARF`, which takes no memory, and `__LINKEDIT` with the tables behind all sections. The protection is a sum: 1 to read, 2 to write, 4 to execute.
 
-The stubs' section `__symbol_stub1` has the size of a stub in *reserved 2*. The linker writes 6, which was right for another processor. A stub for arm64 has 12 bytes.
+The stubs' section `__symbol_stub1` has the size of a stub in *reserved 2*, which is 12: three instructions. By it, tools such as `otool` tell which entry of `__got` a stub is for.
 
 ## The symbols
 

@@ -5,7 +5,7 @@ place: 4
 need: Reference, made from the text of the rules. All of them are optional.
 search: The rewrite rules of the Gloss compiler for comparisons on arm64: constants and shifted operands in a comparison, bools made of flags, conditional selection, and branches on flags, on a register or on one bit.
 
-A comparison sets four flags, and everything here reads them or avoids them. Three operations need an explanation. `InvertFlags f` stands for the flags that a comparison with its operands exchanged would have set, and is no instruction: whatever reads it asks for the opposite order. `FlagConstant` stands for flags that are known. And the endings `Noov` and `noov` say that a condition is read without the overflow flag, because the sum that set the flags may have overflowed, where a comparison of that sum with 0 would not have. [arm64 rules](rules-arm64.md) explains the other names. The rules further up are tried first.
+A comparison sets four flags, and everything here reads them or avoids them. Three operations need an explanation. `InvertFlags f` stands for the flags that a comparison with its operands exchanged would have set, and is no instruction: whatever reads it asks for the opposite order. `FlagConstant` stands for flags that are known. And the endings `Noov` and `noov` say that a condition is read without the overflow flag, because the sum that set the flags may have overflowed, where a comparison of that sum with 0 would not have. They have no opposite order: if `a - b` is the lowest number, `b - a` is that number too, and both are below 0. So the sign of `a - x*y` is asked of the sum of `a` and `-(x*y)`, whose flags are never inverted. [arm64 rules](rules-arm64.md) explains the other names. The rules further up are tried first.
 
 ## Comparisons
 
@@ -30,8 +30,6 @@ If the comparison is one of a sum, a product or an `and` with 0, the instruction
 ## Conditional selection
 
 `CSEL [cc] x y f` is `x` if the condition `cc` holds for the flags `f`, and otherwise `y`. The instruction can also add 1 to `y` (`CSINC`), complement it (`CSINV`) or negate it (`CSNEG`). `CSEL0` has 0 for `y`, and `CSETM` gives -1 or 0. `ccARM64Eval` is 1 if the condition is known to hold, -1 if it is known not to, and else 0.
-
-One of the rules is wrong, here and in Go. `CSINV` with a condition that is known to fail gives the complement of `y`, which is `MVN y`. The rule makes `Not y`, the opposite of a bool, which flips only the lowest bit. A program that chooses between a number and `^y` by a condition that only this pass can work out gets a wrong number.
 
 {{rules ARM64 | CSEL CSEL0 CSETM CSINC CSINV CSNEG}}
 

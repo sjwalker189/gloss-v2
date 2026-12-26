@@ -15,7 +15,9 @@
 #   - the runtime's tests (gloss/std/internal/runtimetest: the scheduler,
 #     channels, timers, stacks, the collector on Gloss's own values,
 #     locks, the poller, signals, how a program that fails ends, and a
-#     short soak that must leave no task and no memory behind);
+#     short soak that must leave no task and no memory behind)
+#     (and once more with -d=ssa/intrinsics/off, which runs the functions
+#     that the compiler otherwise makes instructions of);
 #   - the tests of the packages that are tasks, sockets, processes and
 #     calls into C (sync, net, http, process, time, os, c, ffi, atomic);
 #   - the language tests that make Gloss's own values and tasks, with
@@ -57,6 +59,15 @@ for settings in GLOSS_MAXPROCS=1 GLOSS_MAXPROCS=2 GLOSS_GC=1 GLOSS_DEBUG=gccheck
 	"GLOSS_MAXPROCS=2 GLOSS_DEBUG=clobberfree=1,gcstoptheworld=1" GLOSS_DEBUG=cpu.all=off; do
 	step "the runtime's tests with $settings" runtests "$settings" $rtpkg
 done
+# A runtime whose calls the compiler makes no instructions of: the
+# functions themselves then run, those of the atomics among them.
+withcalls() {
+	local d
+	for d in $rtpkg sys/lib/atomic; do
+		(cd "$root/$d" && gloss test -gcflags=all=-d=ssa/intrinsics/off .) || return 1
+	done
+}
+step "the tests of the runtime and of atomic with every operation a call (-d=ssa/intrinsics/off)" withcalls
 for settings in GLOSS_MAXPROCS=1 GLOSS_MAXPROCS=2 "GLOSS_GC=1 GLOSS_DEBUG=gccheckmark=1"; do
 	# shellcheck disable=SC2086
 	step "the tests of sync, net, http, process, time, os, c, ffi and atomic with $settings" runtests "$settings" $conc
