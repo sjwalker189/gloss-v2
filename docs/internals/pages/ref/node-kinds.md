@@ -1,5 +1,5 @@
 title: Node kinds
-tab: All node kinds
+tab: Node kinds
 chapter: R.2
 place: 1
 search: The table of all 105 kinds of nodes in the syntax tree of Gloss, with an example of each, the grammar's rules that make it, the variant of Decl, Stmt, Expr, TypeRef or Pattern that it is, and the typed view that reads it.

@@ -1,5 +1,5 @@
 title: Operations of arm64 on vectors
-tab: arm64 vectors
+tab: arm64 vector operations
 chapter: R.13
 place: 2
 need: Optional. Nothing in the tree makes these operations; a rebuild can leave them out.

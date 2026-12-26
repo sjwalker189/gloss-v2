@@ -11,6 +11,7 @@ package main;
 
 import std.fmt;
 import std.fs;
+import std.sync;
 import std.text;
 import std.ui.html.*;
 
@@ -46,6 +47,9 @@ struct Row {
 	group: string = "", // the heading it stands under, if the table has them
 }
 
+// How many columns columnRules (style.gl) has a look for.
+const lookedAfter = 12;
+
 // The most rows that one page has: beyond it, the page is split by groups.
 const mostRows = 2000;
 
@@ -54,6 +58,21 @@ struct Full {
 	rows: Rows,
 	index: Map<string, int>, // the place of each key
 	groups: List<string>, // in the order of the source
+}
+
+// A TableShown is a table on a page.
+struct TableShown {
+	name: string,
+	page: Page,
+	under: string, // the heading above it, or "" at the top of the page
+	full: Full,
+	groups: List<string>, // those that are shown; none: all
+}
+
+impl TableShown {
+	fn rows(self) List<Row> {
+		return self.full.rows.rows.filter(r => len(self.groups) == 0 || self.groups.contains(r.group)).collect();
+	}
 }
 
 // anchorId is the id of a row on its page: the table's name and the key,
@@ -127,6 +146,11 @@ fn fullTable(name: string, rows: Rows) Result<Full, List<string>> {
 	if len(rows.rows) == 0 {
 		wrong.push(`the table ${name}: the source gives no row`);
 	}
+	for i, c in rows.columns {
+		if i >= lookedAfter && (c.kind == ColumnKind.Number || c.kind == ColumnKind.Code) {
+			wrong.push(`the table ${name}: the column ${c.title} is beyond the ${lookedAfter} that the style sheet can show as numbers or code: raise lookedAfter`);
+		}
+	}
 	if len(wrong) > 0 {
 		return Err(wrong);
 	}
@@ -180,6 +204,33 @@ fn strayData(known: Known) List<string> {
 	return wrong;
 }
 
+// A Look is how the columns of a table are shown: the classes of the
+// table, and what each heading has besides.
+struct Look {
+	classes: string, // " n1 c2": the first column has numbers, the second code
+	heads: List<string>,
+}
+
+// columnLook gives numbers and code their look by the place of the column
+// (style.gl has a rule for each), and a column of long texts a least
+// width, by its longest: short ones need none.
+fn columnLook(t: Rows) Look {
+	var out = Look(classes: "", heads: []);
+	for i, c in t.columns {
+		if c.kind == ColumnKind.Number || c.kind == ColumnKind.Code {
+			out.classes += (if c.kind == ColumnKind.Number { " n" } else { " c" }) + fmt.sprint(i + 1);
+		}
+		var longest = 0;
+		if c.kind == Written {
+			for r in t.rows {
+				longest = max(longest, len(r.cells[i]));
+			}
+		}
+		out.heads.push(if longest > 80 { ` class="w"` } else if longest > 36 { ` class="w2"` } else { "" });
+	}
+	return out;
+}
+
 impl Site {
 	// tableOf makes a table, once.
 	fn tableOf(&self, name: string) Option<Full> {
@@ -205,6 +256,71 @@ impl Site {
 		self.failed.push(name);
 		self.errors.push(...wrong);
 		return None;
+	}
+
+	// makeTables makes the tables that the pages show, many at once: they
+	// are most of the work of the pages. Whatever else a page asks for is
+	// made when it is met.
+	fn makeTables(&self, only: List<string>) {
+		var names: List<string> = [];
+		val all = len(only) == 0 || self.pages.any(p => only.contains(p.file) && shownBy(p).contains(allTables));
+		for p in self.pages.filter(p => all || only.contains(p.file)) {
+			for b in p.blocks {
+				if val Directive("table", args) = b {
+					val name = args.cut("|").unwrap((args, "")).0.trim();
+					if name != allTables && self.known.tables.get(name).isSome() && !names.contains(name) {
+						names.push(name);
+					}
+				}
+			}
+		}
+		val from = self.apart();
+		val made = sync.mapAll(names, name => {
+			val mine = from.apart();
+			_ = mine.tableOf(name);
+			return Ok<*Site, string>(mine);
+		}, sideBySide).unwrap([]);
+		for m in made {
+			for k, t in m.made {
+				self.made[k] = t;
+			}
+			for f in m.failed {
+				if !self.failed.contains(f) {
+					self.failed.push(f);
+				}
+			}
+			for e in m.errors {
+				if !self.errors.contains(e) {
+					self.errors.push(e);
+				}
+			}
+			self.notes.push(...m.notes);
+		}
+	}
+
+	// tablesShown is each table on each page that shows it, or some of its
+	// groups, in the order of the pages, but for the list of all tables. A
+	// page of rules is not among them, for rules are no table's rows.
+	fn tablesShown(&self) List<TableShown> {
+		var out: List<TableShown> = [];
+		for p in self.pages {
+			var under = "";
+			for b in p.blocks {
+				if val Heading(_, _, id) = b {
+					under = id;
+				}
+				if val Directive("table", args) = b {
+					val fields = args.split("|").map(s => s.trim()).collect();
+					if fields[0] == allTables {
+						continue;
+					}
+					if val Some(t) = self.tableOf(fields[0]) {
+						out.push(TableShown(name: fields[0], page: p, under: under, full: t, groups: fields[1:].concat()));
+					}
+				}
+			}
+		}
+		return out;
 	}
 
 	// rowGoal is the row of a table that a link names, on the page that
@@ -251,6 +367,7 @@ impl Site {
 		val groups = if len(fields) > 1 { fields[1:].concat() } else { t.groups };
 		var b = text.Builder();
 		var says: List<string> = [];
+		val look = columnLook(t.rows);
 		if len(groups) > 1 {
 			b.add(`<p class="jump">` + text.join(groups.map(g => `<a href="#${groupId(name, g)}">${attr(g)}</a>`), " ") + "</p>");
 		}
@@ -260,9 +377,9 @@ impl Site {
 				b.add(`<h3 id="${groupId(name, g)}">${attr(g)} <span class="count">${len(rows)}</span></h3>`);
 				says.push(`### ${g} (${len(rows)})` + "\n");
 			}
-			b.add(`<div class="wide" tabindex="0" role="region" aria-label="Table: ${attr(if g == "" { t.rows.what } else { g })}"><table class="rows"><thead><tr>`);
-			for c in t.rows.columns {
-				b.add((if c.kind == Number { `<th scope="col" class="n">` } else { `<th scope="col">` }) + attr(c.title) + "</th>");
+			b.add(`<div class="wide" tabindex="0" role="region" aria-label="Table: ${attr(if g == "" { t.rows.what } else { g })}"><table class="rows${look.classes}"><thead><tr>`);
+			for i, c in t.rows.columns {
+				b.add(`<th scope="col"${look.heads[i]}>${attr(c.title)}</th>`);
 			}
 			b.add("</tr></thead><tbody>\n");
 			says.push(text.join(t.rows.columns.map(c => c.title), " | "));
@@ -283,7 +400,10 @@ impl Site {
 	}
 
 	// rowHtml is written without the tree of nodes that other blocks are
-	// made of: a page may have two thousand.
+	// made of: a page may have two thousand. What is the same in all rows
+	// is said once, in the class of the table (columnLook), the ends of
+	// cells and rows are left out, as HTML allows, and the link of a row to
+	// itself is put there by the page's script.
 	fn rowHtml(&self, name: string, columns: List<Column>, r: Row) string {
 		val id = anchorId(name, r.key);
 		var out = `<tr id="${id}">`;
@@ -292,18 +412,13 @@ impl Site {
 			val shown = match c.kind {
 				Words => attr(s),
 				Number => attr(s),
-				Code => if s == "" { "" } else { "<code>" + attr(s) + "</code>" },
+				Code => attr(s),
 				Marked => self.inline(s),
 				Written => self.inline(s),
 			};
-			val cell = if i == 0 && c.kind != Marked && c.kind != Written { `<a href="#${id}">${shown}</a>` } else { shown };
-			out += (match c.kind {
-				Number => `<td class="n">`,
-				Written => `<td class="w">`,
-				_ => "<td>",
-			}) + cell + "</td>";
+			out += "<td>" + shown;
 		}
-		return out + "</tr>\n";
+		return out + "\n";
 	}
 
 	// missedRows returns what a table that is shown leaves out, and what

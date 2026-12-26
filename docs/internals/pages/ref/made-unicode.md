@@ -1,5 +1,5 @@
 title: The tables of the package unicode, given by a program
-tab: Unicode tables
+tab: Made: Unicode tables
 chapter: R.36
 place: 2
 need: Reference. The program is run by the site's check, and its output is compared with the file of the runtime.

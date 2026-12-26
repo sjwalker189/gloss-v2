@@ -1,5 +1,5 @@
 title: amd64 rules
-tab: Rules for amd64
+tab: amd64 rules
 chapter: R.18
 place: 1
 need: Reference, made from the text of the rules. A back end for amd64 needs the rules of the next page; the others make its code better.

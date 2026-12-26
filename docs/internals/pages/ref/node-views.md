@@ -1,5 +1,5 @@
 title: Typed views of nodes
-tab: All typed views
+tab: Views of nodes
 chapter: R.2
 place: 2
 search: The table of all typed views over the syntax tree of Gloss and of their functions, with the type of what each gives, what it gives for an example, and which children and tokens it reads.

@@ -1,5 +1,5 @@
 title: Tables given by a program: numbers and printable characters
-tab: Tables by program
+tab: Made: number tables
 chapter: R.36
 place: 1
 need: Reference. The programs are run by the site's check, and their output is compared with the files of the runtime.

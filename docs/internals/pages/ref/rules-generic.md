@@ -1,5 +1,5 @@
 title: General rules
-tab: Rewrite rules
+tab: General rules
 chapter: R.15
 place: 1
 need: Reference. The rules are taken from their text each time the site is, and the check gives what the pages show to the rule compiler: it has to make the compiler's own code.

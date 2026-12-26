@@ -2,6 +2,12 @@ title: Code to copy
 tab: Specimen: code
 search: Code in pieces over a page, commands that are run, tables from the source and links, for the people who write the site.
 
+## Code of the tree
+
+A constant whose list spans lines is quoted to its end.
+
+{{code docs/internals/gen/measure.gl sized}}
+
 ## A file in pieces
 
 ```file small/main.gl | It has the types.

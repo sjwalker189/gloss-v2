@@ -13,7 +13,7 @@
 # say, the lexer the pages describe gives the tokens the compiler's does,
 # and every package of the toolchain and the runtime is in
 # docs/internals/coverage.txt. It writes nothing in the tree, and takes
-# some seconds.
+# under a minute.
 #
 # It also checks that the short form of the rewrite rules, in
 # docs/internals/rules, gives the code of the compiler's rewrite*.gl

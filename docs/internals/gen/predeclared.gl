@@ -14,7 +14,6 @@ import std.cmd.glossc.cst;
 import std.cmd.glossc.importer;
 import std.cmd.glossc.types;
 import std.fmt;
-import std.regex;
 import std.text;
 
 fn init() {
@@ -28,14 +27,13 @@ fn init() {
 const predeclaredFile = "compiler/lib/types/universe.gl";
 
 // One importer for all that this file checks, so that the prelude is read
-// once.
-var predeclaredImporter = importer.newImporter();
+// once. (It is used by one task at a time: see checkAlone.)
+const predeclaredImporter = importer.newImporter();
 
 // predeclaredSays returns what the checker says of a file of the package
 // with an import path.
 fn predeclaredSays(path: string, src: string) List<string> {
-	val _, _, diags = check.checkPackage(path, [check.parseFile("main.gl", src)], predeclaredImporter);
-	return diags.filter(d => !d.warning).map(d => d.msg).collect();
+	return checkAlone(path, [check.parseFile("main.gl", src)], predeclaredImporter, (_, _, diags) => diags).filter(d => !d.warning).map(d => d.msg).collect();
 }
 
 // The variables that the examples of the predeclared functions use.
@@ -99,8 +97,14 @@ fn predeclaredType(expr: string, path: string) Result<string, string> {
 fn predeclaredTried(before: string, expr: string, path: string) Result<string, string> {
 	val src = `import std.unsafe; ${predeclaredVars} fn try() { unsafe { ${before}${expr}; } } fn main() {}`;
 	val file = check.parseFile("main.gl", src);
-	val _, info, diags = check.checkPackage(path, [file], predeclaredImporter);
 	val from = src.indexOf("unsafe { ").unwrap(0) + 9 + len(before);
+	return checkAlone(path, [file], predeclaredImporter, (_, info, diags) => predeclaredFound(file, expr, from, info, diags));
+}
+
+// predeclaredFound is the type that the checker found for the expression
+// that stands at from.
+fn predeclaredFound(file: *check.File, expr: string, from: int, info: check.Info, diags: List<check.Diagnostic>) Result<string, string> {
+	var table = info; // (a look-up may change it)
 	val line = from + 1;
 	// (A channel is no variable of a program: the variable's error counts.)
 	val said = diags.filter(d => !d.warning && (expr.contains("(ch)") || d.pos.col > line - 1 && d.pos.col < line + len(expr) + 1)).map(d => d.msg).collect();
@@ -110,7 +114,7 @@ fn predeclaredTried(before: string, expr: string, path: string) Result<string, s
 	var found: Option<string> = None;
 	eachNode(file.root.syntax(), n => {
 		if int(n.start()) == from && int(n.end()) == from + len(expr) && n.kind() != cst.NodeKind.ExprStmt {
-			if val Some(tm) = info.types.get(check.nodeKey(0, n)) {
+			if val Some(tm) = table.types.get(check.nodeKey(0, n)) {
 				val typ = tm.typ.string().replace("main.", "");
 				found = found ?? Some(match tm.val {
 					Some(v) => `${typ}, the constant ${v.string()}`,
@@ -128,7 +132,7 @@ fn predeclaredTried(before: string, expr: string, path: string) Result<string, s
 fn predeclaredCount(name: string) string {
 	for args in ["", "n, n, n, n, n, n"] {
 		if val Err(e) = predeclaredTried("", `${name}(${args})`, "gloss/sys/x") {
-			if val Some(m) = regex.must(`^(?:not enough|too many) arguments in call to .*, want (.+)$`).find(e) {
+			if val Some(m) = regexOf(`^(?:not enough|too many) arguments in call to .*, want (.+)$`).find(e) {
 				return m.groupAt(1).unwrap("");
 			}
 		}
@@ -138,9 +142,9 @@ fn predeclaredCount(name: string) string {
 
 fn predeclaredBuiltins(s: *Site) Result<Rows, string> {
 	val list = sourceOf(s.root, predeclaredFile)?;
-	val named = regex.must(`"(\w+)"`).findAll(list.cut("var builtinNames = ").unwrap(("", "")).1.cut("]);").unwrap(("", "")).0).map(m => m.groupAt(1).unwrap("")).collect();
+	val named = regexOf(`"(\w+)"`).findAll(list.cut("var builtinNames = ").unwrap(("", "")).1.cut("]);").unwrap(("", "")).0).map(m => m.groupAt(1).unwrap("")).collect();
 	val code = quoted(s.root, "compiler/lib/importer/importer.gl", "newUnsafe")?;
-	val lower = regex.must(`"(\w+)"`).findAll(code.cut("for name in ").unwrap(("", "")).1.cut("{").unwrap(("", "")).0).map(m => m.groupAt(1).unwrap("")).collect();
+	val lower = regexOf(`"(\w+)"`).findAll(code.cut("for name in ").unwrap(("", "")).1.cut("{").unwrap(("", "")).0).map(m => m.groupAt(1).unwrap("")).collect();
 	val wrong = differ("the predeclared functions", predeclaredFns.map(f => f.name).collect(), named.concat(lower));
 	if len(wrong) > 0 {
 		return Err(text.join(wrong, "; "));
@@ -164,46 +168,56 @@ fn predeclaredBuiltins(s: *Site) Result<Rows, string> {
 // predeclaredTable is the names that a file has without an import: those
 // of the universe, and those of the prelude.
 fn predeclaredTable(s: *Site) Result<Rows, string> {
-	val prelude = predeclaredImporter.importPkg(types.Prelude).mapErr(e => e.error())?;
-	var rows: List<Row> = [];
 	val src = quoted(s.root, predeclaredFile, "newUniverse")?;
-	val universe = types.universeScope();
 	// In the order of the source, for those that it names there.
-	val order = regex.must(`"(\w+)"`).findAll(src).map(m => m.groupAt(1).unwrap("")).collect();
+	val order = regexOf(`"(\w+)"`).findAll(src).map(m => m.groupAt(1).unwrap("")).collect();
 	val place = (n: string) => order.indexOf(n).unwrap(len(order));
-	val basic = regex.must(`List<\*Basic>\(\[(.*?)\]\)`).find(src).andThen(m => m.groupAt(1)).unwrap("").split(", ").map(b => b.toLower()).collect();
-	val names = universe.names().sortedBy((a, b) => {
-		val x, y = basic.indexOf(a).unwrap(100 + place(a)), basic.indexOf(b).unwrap(100 + place(b));
-		return if x != y { x - y } else { text.compare(a, b) };
-	});
-	for n in names {
-		val o = universe.lookup(n).expect("a name of the scope");
-		val group, is_, use = match typeof(o) {
-			*types.TypeName => ("Types of the universe", predeclaredUnder(o), predeclaredTypeUse(n)),
-			*types.Builtin => ("Functions of the universe", "a function", ""),
-			*types.Const => ("Values of the universe", `a constant, ${o.typ.string()}`, `fn f() { _ = ${n}; }`),
-			_ => ("Values of the universe", "a value, " + o.objType().string(), `fn f() { val x: ?error = ${n}; _ = x; }`),
-		};
-		if group == "Functions of the universe" {
-			continue; // (They have a table of their own.)
+	val basic = regexOf(`List<\*Basic>\(\[(.*?)\]\)`).find(src).andThen(m => m.groupAt(1)).unwrap("").split(", ").map(b => b.toLower()).collect();
+	// Their names, groups, what they are, and a use: as they are found with
+	// the lock of the checker, which asks for it again below.
+	val found = frontEnd.with(_ => {
+		val universe = types.universeScope();
+		val prelude = predeclaredImporter.importPkg(types.Prelude).mapErr(e => e.error())?;
+		var named: List<(string, string, string, string)> = [];
+		val names = universe.names().sortedBy((a, b) => {
+			val x, y = basic.indexOf(a).unwrap(100 + place(a)), basic.indexOf(b).unwrap(100 + place(b));
+			return if x != y { x - y } else { text.compare(a, b) };
+		});
+		for n in names {
+			val o = universe.lookup(n).expect("a name of the scope");
+			val group, is_, use = match typeof(o) {
+				*types.TypeName => ("Types of the universe", predeclaredUnder(o), predeclaredTypeUse(n)),
+				*types.Builtin => ("Functions of the universe", "a function", ""),
+				*types.Const => ("Values of the universe", `a constant, ${o.typ.string()}`, `fn f() { _ = ${n}; }`),
+				_ => ("Values of the universe", "a value, " + o.objType().string(), `fn f() { val x: ?error = ${n}; _ = x; }`),
+			};
+			if group == "Functions of the universe" {
+				continue; // (They have a table of their own.)
+			}
+			named.push((n, group, is_, use));
 		}
-		rows.push(Row(key: n, group: group, cells: [n, is_, predeclaredIn(use)]));
-	}
-	for n in prelude.scope.names().sortedBy(text.compare) {
-		val o = prelude.scope.lookup(n).expect("a name of the scope");
-		if !o.isPub() || o.objName() != n || n.toLower().startsWith("gloss") {
-			continue;
+		for n in prelude.scope.names().sortedBy(text.compare) {
+			val o = prelude.scope.lookup(n).expect("a name of the scope");
+			if !o.isPub() || o.objName() != n || n.toLower().startsWith("gloss") {
+				continue;
+			}
+			val is_, use = match typeof(o) {
+				*types.TypeName => (predeclaredShort(o.objType().underlying()), predeclaredTypeUse(n)),
+				*types.Func => ("fn" + o.sig.string().trimPrefix("fn").replace("gloss/prelude.", "").replace("prelude.", ""), `fn f() { _ = ${n}; }`),
+				_ => (o.objType().string(), `fn f() { _ = ${n}; }`),
+			};
+			// (List and Map are the universe's, whose methods the prelude has.)
+			if universe.lookup(n).isSome() {
+				continue;
+			}
+			named.push((n, "Of the prelude", is_, use));
 		}
-		val is_, use = match typeof(o) {
-			*types.TypeName => (predeclaredShort(o.objType().underlying()), predeclaredTypeUse(n)),
-			*types.Func => ("fn" + o.sig.string().trimPrefix("fn").replace("gloss/prelude.", "").replace("prelude.", ""), `fn f() { _ = ${n}; }`),
-			_ => (o.objType().string(), `fn f() { _ = ${n}; }`),
-		};
-		// (List and Map are the universe's, whose methods the prelude has.)
-		if universe.lookup(n).isSome() {
-			continue;
-		}
-		rows.push(Row(key: n, group: "Of the prelude", cells: [n, is_, if use.contains("_ = ") { predeclaredKnown(n) } else { predeclaredIn(use) }]));
+		return Ok<List<(string, string, string, string)>, string>(named);
+	})?;
+	var rows: List<Row> = [];
+	for f in found {
+		val n, group, is_, use = f;
+		rows.push(Row(key: n, group: group, cells: [n, is_, if group == "Of the prelude" && use.contains("_ = ") { predeclaredKnown(n) } else { predeclaredIn(use) }]));
 	}
 	rows.push(Row(key: "context", group: "Set beside them", cells: ["context", "a variable, Context", predeclaredIn("fn f() { _ = context; }")]));
 	rows.push(Row(key: "rawptr", group: "Set beside them", cells: ["rawptr", predeclaredShort(types.Rawptr), predeclaredIn(predeclaredTypeUse("rawptr"))]));

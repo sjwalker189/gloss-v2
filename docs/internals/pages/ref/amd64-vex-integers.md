@@ -1,5 +1,5 @@
 title: VEX and EVEX: integers
-tab: VEX table, 2
+tab: VEX: integers
 chapter: R.24
 place: 3
 need: Reference, for a reader who builds for amd64. The tables are made from the assembler's source each time the site is.
