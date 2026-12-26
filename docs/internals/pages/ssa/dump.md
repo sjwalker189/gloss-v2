@@ -22,7 +22,7 @@ prints `area` before the first pass and after each, and also writes a page of HT
 | the first | the name | the function's name, a blank, its type |
 | a block begins | two blanks, `b` | its number, `:`, and if there are ways in ` <-` and the blocks that they come from |
 | a value | four blanks, `(` | see below |
-| the block ends | four blanks | its kind, its constants, its controls, ` ->` and the blocks that it leads to, and how it falls |
+| the block ends | four blanks | [see below](#the-end-of-a-block) |
 | `dependency cycle!` | the start | the values after it, up to the end of the block, need one another. This is a mistake |
 | a variable | `name ` | the variable with its type, `: [`, the values that it was, `]` |
 
@@ -50,7 +50,22 @@ There is one blank between the parts, with a single exception: the brackets of t
 
 Whether `aux` or `auxInt` is written, and how, depends on the operation, not on what is in them. An operation that keeps an offset, `SymOff`, writes `[8]` and leaves `[0]` out. One that keeps a number, `Int64`, writes `[0]`. If a value has something in a field that its operation does not use, a dump does not show it, and [the checker](checker.md) does.
 
-Numbers with a fraction have the fewest digits that give the same number back, `3.14`, and an exponent if it would be less than -4 or more than 5: `1e-05`, `1.5e+06`. Infinity is `+Inf` or `-Inf`. A string is in quotes, with `\n`, `\t`, `\"`, `\\` and the like, `\x00` for a byte that is no character, and characters that can be printed as they are.
+A floating-point number has the fewest digits that give the same `f64` back, `3.14` or `1`, and an exponent of two digits at least if it would be less than -4 or more than 5: `1e-05`, `1.5e+06`. A constant of 32 bits is kept as an `f64` too, so an `f32` of 0.1 is written `0.10000000149011612`. Infinity is `+Inf` or `-Inf`. A string is in quotes, with `\n`, `\t`, `\"`, `\\` and the like, `\x00` for a byte that is no character, and characters that can be printed as they are.
+
+### The end of a block
+
+```text
+    TBNZ [63] v28 -> b15 b7 (unlikely)
+```
+
+The parts, in this order, each with one blank before it:
+
+1. the kind;
+2. `{…}`, the symbol of the table, only for a block that jumps by a table of the machine, `JUMPTABLE`;
+3. `[…]`, the number of the bit, only for `TBZ` and `TBNZ`, and there always, `[0]` too;
+4. the controls;
+5. `->` and the blocks that it leads to, if there are any, in the order of `succs`;
+6. `(likely)` if `likely` is 1, and `(unlikely)` if it is -1.
 
 ### Types
 

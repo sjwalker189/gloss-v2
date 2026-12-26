@@ -27,7 +27,7 @@ The rules are asked in this order, and the first one that is broken is the messa
 4. [The numbers of uses](#uses).
 5. [Memory](#memory).
 
-Each table below has its rules in the order in which they are asked. In the messages of the compiler `%s`, `%v` and `%d` stand for a name, a line of a dump or a number.
+Each table below has its rules in the order in which they are asked. In the first step all of them are asked of one block and of one value before the next is looked at. In the messages of the compiler `%s`, `%v` and `%d` stand for a name, a line of a dump or a number.
 
 ## Blocks and edges
 
@@ -123,7 +123,7 @@ Only some operations are asked. These are the commonest, and those whose misuse 
 | `StructMake`, `ArrayMake1`: the type has a size. One without is `Empty` | `zero-sized Make; use Empty instead %v` |
 | `SP`, `SB`: the type is `uintptr` itself | `bad %s type: want uintptr, have %s` |
 | `StringLen`: the type is `int` itself | `bad %s type: want int, have %s` |
-| `Load`, `NilCheck`: the second argument is a memory | `bad arg 1 type to %s: want mem, have %s` |
+| `Load`, `NilCheck`: the second argument is a memory. Of a `NilCheck` this is asked after the rest below | `bad arg 1 type to %s: want mem, have %s` |
 | `Store`: it is a memory | `bad %s type: want mem, have %s` |
 | `Store`: so is the third argument | `bad arg 2 type to %s: want mem, have %s` |
 | `CondSelect`: the third argument is a `bool` | `bad arg 2 type to %s: want boolean, have %s` |
@@ -155,6 +155,8 @@ The last row is for these operations, with N the size in bits: `Add`N, `Sub`N, `
 | So is each control | `control value for %s is missing: %v` |
 | No block is in the list of [free ones](values.md#numbers-and-constants) too | `used block b%d in free list` |
 | and no value | `used value v%d in free list` |
+
+The second and third rows are asked together, block by block, first of the ways in, and so are the arguments and the controls: of each block first the arguments of its values, then its controls. The two rules of the next section go through the blocks in the same way.
 
 The entry has no way in because its phis would have no argument for the start.
 

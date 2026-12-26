@@ -64,7 +64,7 @@ partsOf(t, at):
 
 A field without a size, such as an empty struct, has no parts and does no harm. Padding is nobody's part, so it is not passed.
 
-(The back end knows two more sorts of types, which no Gloss program has. A complex number is two floats. A vector, an experiment that is off, is one float of its whole size.)
+(The back end knows two more sorts of types, which today's Gloss cannot write. A complex number, which some older code of the toolchain has, is two floats, each half its size. A vector, an experiment that is off, is one float of its whole size.)
 
 ## The registers
 

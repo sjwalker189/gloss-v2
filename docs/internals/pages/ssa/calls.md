@@ -115,10 +115,15 @@ It does not know the types. For each function the compiler writes a short row of
 
 {{ssaabi-trace structs | The bytes for `structs(p: Point, n: Name, m: Mixed)`. A `Point` is two `f64`, a `Name` a string and a `u32`, and a `Mixed` a `u8`, an `f64`, a `u16` and an `f32`.}}
 
-```pseudo | The bytes. An offset counts from the beginning of the arguments; for a parameter in registers it is that of its room. The inside of a string or an interface is two words, of a list three, of an array its elements, of a struct its fields.
-traceBytes(call):
+```pseudo | The bytes. An offset counts from the beginning of the arguments; for a parameter in registers it is that of its room. The inside of a string or an interface is two words, of a list three, of a complex number two floats, of an array its elements, of a struct its fields.
+traceBytes(f):
     n <- 0
-    for each parameter p, in order:
+    list <- f's parameters
+    if f's name has a "[" in it
+    and list is not empty:
+        drop the first of list
+    for each parameter p of list,
+            in order:
         if not visit(p.type, p's offset,
                      0):
             leave the loop
@@ -163,7 +168,7 @@ Three limits keep the row short: ten words, a depth of five, and offsets below 2
 | `TraceArgsOffsetTooLarge` | `0xfb` |
 | `TraceArgsSpecial` | `0xf0` |
 
-A function without parameters has no such symbol. If the name of a function contains a `[`, it was made from a generic one, and its first parameter is skipped. This is meant for the [[dictionary]], which no program knows of. It is wrong in two cases: a method has its receiver before the dictionary, so a trace shows the dictionary and leaves the receiver out; and a function that was compiled for a single set of types has no dictionary, and loses its first argument.
+A compiled function without parameters has no such symbol. One in assembly with the older convention always has it, `NAME.arginfo0`, with nothing but `ff` if there are no parameters: the package that declares the function writes it. A function whose name contains a `[` was made from a generic one, and its first parameter is skipped. This is meant for the [[dictionary]], which no program knows of. It is wrong in two cases: a method has its receiver before the dictionary, so a trace shows the dictionary and leaves the receiver out; and a function that was compiled for a single set of types has no dictionary, and loses its first argument.
 
 ## Testing your own
 

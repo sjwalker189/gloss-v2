@@ -76,11 +76,11 @@ The values of a block have no order because they need none: an argument has to b
 An [[edge]] is a way from one block to another. Both blocks have it in a list, and each entry says where the other is:
 
 ```graph right | One edge, from its two ends. The first way out of `b8` is the second way into `b2`, so the entry in `b8` says 1, and the entry in `b2` says 0.
-b8 : *succs[0] = (b2, 1)
-b2 : preds[0] = (b7, 0) / *preds[1] = (b8, 0)
-b7 : succs[0] = (b2, 0)
-b8.1 -> b2
-b7.1 -> b2
+b7 : b7 / succs[0] = (b2, 0)
+*b8 : b8 / succs[0] = (b2, 1)
+b2 : b2 / preds[0] = (b7, 0) / preds[1] = (b8, 0)
+b7.2 -> b2
+b8.2 -> b2
 ```
 
 {{check fields compiler/lib/backend/ssa/block.gl Edge}}
@@ -110,7 +110,7 @@ Not everything is a value. A load gives what the last store left, and nothing in
 
 The remedy is to make all of memory one value more. A store takes the memory before it as its last argument, and its result is the memory after it. Its type is `mem`. A load takes the memory that it reads from.
 
-{{dump ssa calls start in running/ssaabi.gl :: v8 = Store :: v14 = Store | v1, v8, v11 | Three stores into the parameter `b`. Each takes the memory that the one before has made, which puts them into an order.}}
+{{dump ssa calls start in running/ssaabi.gl :: v8 = Store :: v14 = Store | v8 = Store, v9 v8, v11 = Store, v12 v11 | Three stores into the parameter `b`. Each takes the memory that the one before has made, which puts them into an order.}}
 
 A [[memory value]] is held in no register and costs no instruction. It is a token that is handed on, and it does three things without any rule of its own. Two stores stay in their order, for the second needs the first. A load stays between two stores, for it needs the first one's memory, and the second store makes another. And two loads of the same memory at the same address give the same: they are the same operation with the same arguments.
 
