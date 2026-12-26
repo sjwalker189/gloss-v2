@@ -135,6 +135,6 @@ The file `importcfg` has a line for each package, with the path of its archive. 
 | `linux/arm64` | arm64 | Linux | ELF |
 | `linux/amd64` | amd64, also called x86-64 | Linux | ELF |
 
-You need one of them. The first four forms are the same for all three, but for the sizes of a few constants of the runtime. The text builds arm64 first and amd64 after it, each in full; [the order](order.md#your-machine) says which chapters you can pass over.
+You need one of them. The first three forms of the running program are the same for all. The text builds arm64 first and amd64 after it, each in full; [the order](order.md#your-machine) says which chapters you can pass over.
 
 The compiler does not care on which machine it runs: with `GLOSS_OS` and `GLOSS_ARCH` set, `gloss build` makes a program for any of the three on each of them. So the bytes for all three can be compared on one machine, and only the last step, the run, needs the other.
