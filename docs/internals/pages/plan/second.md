@@ -63,15 +63,26 @@ And these are the names that no file uses:
 
 The functions of the prelude cost nothing: the prelude is compiled from its source, and they are in it. But that they are declared there means that their declarations have to compile.
 
-## What only the lower layers have
+## What no program may write
 
-The packages of R were translated from Go, and so was the back end, which is most of T. The checker lets them write [what no program may](../ref/path-rules.md). In the table of constructs these stand among the others: `field-embedded`, `goto`, `start-task`, `select`, `send`, `receive`, `channel-type`, and `function-without-body` for what is written in assembly. More of the difference does not show in a tree at all, because it is not a form but a rule:
+The packages of R were translated from Go, and so was the back end, which is most of T. The checker lets them, the prelude and some low packages of the library write [what no program may](../ref/path-rules.md). These are constructs of the table too, with the layers that have them:
+
+{{check plansubset-layers}}
+| Construct | Layers | What it is |
+| --- | --- | --- |
+| `function-without-body` | T L R | its code is in assembly |
+| `channel-type` `start-task` `send` `receive` | T L R | Go's tasks, and the queues between them |
+| `select` | L R | waits for the first of several queues |
+| `field-embedded` | T R | a struct that has the fields of another as its own |
+| `goto` | T R | a jump |
+
+More of the difference does not show in a tree at all, because it is not a form but a rule:
 
 - a pointer may be `nil`, has a zero value, and is compared with `nil`;
 - a name is found in another spelling, `Sizeof` for `sizeof`, and a capital letter makes it `pub`;
 - there are complex numbers and `new`.
 
-A compiler that is to compile the runtime, or the back end as it is written, needs all of it. If you write both yourself, in the language that programs have, you need none of it.
+A compiler that is to compile the runtime, or the back end as it is written, needs all of it. If you write both yourself, in the language that programs have, the rows with an L are left: the prelude and the library's packages for tasks are written with them. Compile these as they are, or write them again too.
 
 The attributes too are nearly all in R. They are agreements between the runtime and the compiler: `@nosplit` says that a function runs where the stack must not move. A compiler may not pass over one that it does not know, for the program would compile, and fail later. [[Another chapter => 3.17]] has what each means.
 

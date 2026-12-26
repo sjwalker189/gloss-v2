@@ -62,6 +62,10 @@ fn digits(n: int) string {
 
 // number returns the shortest text that is read as x again, or "?".
 fn number(x: f64) string {
+	// Only what is no number is unequal to itself.
+	if x != x {
+		return "?";
+	}
 	if x < 0.0 {
 		return "-" + number(-x);
 	}
@@ -104,7 +108,9 @@ The digits in front of the point are `n / place`. Each digit after it is found b
 
 **Why this is right.** `n` and `scale` are whole numbers below 2^53, or powers of ten up to 10^22, and an `f64` holds both exactly. The machine divides them with one rounding, to the nearest number that there is. Reading the text `15.14` means the same: the `f64` that is nearest to 1514 / 100. So the comparison asks just the right question. Every decimal number of 15 digits or less has an `f64` of its own, so no other text of that length can be meant, and the smallest `scale` gives the shortest one.
 
-**What it cannot do.** `number` gives `?` where these reasons do not hold, or where the real library writes something else. That is so if the text needs more than 15 digits, such as that of 1.0 / 3.0; from 1,000,000 on, and below 0.0001 but for 0, where `std.fmt` writes a power of ten, `1e+06`; and for what is no number. For -0.0 it writes `0`, and `std.fmt` writes `-0`. For all other numbers it gives what `std.fmt` prints: the site's check compares 300,000 of them. [[The library's own algorithms => P.2]] do it for all.
+**When it ends.** `scale` grows with each turn, and the loop is left when `x * scale` reaches 10^15. That holds for every *x* from 0.0001 on. For 0 the first comparison already fits. What is no number, the result of 0.0 / 0.0, is below nothing and equal to nothing, so without the first test of `number` the loop would never end.
+
+**What it cannot do.** `number` gives `?`, or `-?` for a negative one, where these reasons do not hold, or where the real library writes something else. That is so if the text needs more than 15 digits, such as that of 1.0 / 3.0; from 1,000,000 on, and below 0.0001 but for 0, where `std.fmt` writes a power of ten, `1e+06`; and for what is no number. For -0.0 it writes `0`, and `std.fmt` writes `-0`. For all other numbers it gives what `std.fmt` prints: the site's check compares 300,000 of them. [[The library's own algorithms => P.2]] do it for all.
 
 This is the whole library. The running program, with the two replacements made by hand, needs nothing else:
 
@@ -221,7 +227,7 @@ It is a part of the whole grammar, and gives the same trees. The site's check re
 - The `{` after `if x` or `for x < y` always begins the block. In the whole language an expression may begin with `{` too, and the parser has to know that it stands [in the head of a statement](../ref/grammar.md#switches).
 - `<` always compares. Nothing in the subset has type arguments.
 
-The lexer is small too: names, whole numbers and fractions in decimal, strings with `\n`, templates, comments that run to the end of the line, and the operators and words that the rules name. If you have written [the lexer](../lexer.md) in full, use it as it is.
+The lexer is small too: names, whole numbers and fractions in decimal, strings with `\n`, templates, comments that run to the end of the line, and the operators and words that the rules name. The grammar only asks for a token `INT`, `FLOAT` or `STRING`. A lexer that also reads `0x1F`, `1_000`, other escapes and `/* */` does no harm, and nothing in the two files needs it. If you have written [the lexer](../lexer.md) in full, use it as it is.
 
 ### What the grammar cannot see
 
@@ -256,7 +262,7 @@ A checker for the subset is a table. There is no conversion between types but th
 | `-a` | `int` or `f64` | the same |
 | `a == b`, `a != b`, `a < b` and so on | two `int` or two `f64` | a truth value, which only `if` and `for` take |
 | `s[a:b]` | a `string` and two `int` | the bytes from `a` up to `b`, without `b`: a `string` that shares the memory |
-| `int(x)`, `f64(x)` | `f64`, `int` | the other. `int` cuts off the fraction |
+| `int(x)`, `f64(x)` | `f64`, `int` | the other. `int` cuts off the fraction. A number that is too large gives the largest or the smallest `int`; `number` never asks for that |
 | `[a, b]` | values of one type | a list, which only `for` takes |
 | `f(a, b)` | a value for each parameter, of its type | the type after the parameters |
 | `E.V(a, b)` | a value for each field of the variant | `E` |
@@ -265,12 +271,16 @@ A checker for the subset is a table. There is no conversion between types but th
 The rest, form by form:
 
 - **A function** gives the value of its last expression, if there is no `;` after it, or that of a `return`. One without a type after the parameters gives nothing. A function may be used before it is declared, and may call itself: `digits` does.
+- **Operands and arguments** are evaluated from left to right, before the operation or the call.
+- **`if c`** runs its block if `c` is true. **`for c`** asks before each turn, the first too.
+- **`for x in xs`** evaluates `xs` once, and runs its block for each value in order. `x` is a new variable in each turn.
+- **`a += b`** is `a = a + b`, and the three others alike.
 - **A variable** lives in its block. `var` can be changed. `val` cannot, and a first compiler may treat it like `var`. A name may not be declared twice in one block.
 - **The names of a pattern** are new variables in their arm. They stand for the fields of the variant in their order.
 - **A string** is an address and a length. `a + b` needs new memory for both. The running program and the library ask for less than 100 bytes in all, so a first runtime can hand out memory and never take it back.
 - **An `int`** has 64 bits and starts again from below when it gets too large.
 
-What a program in the subset can do wrong at run time is little: to divide by zero, and to cut a string outside its bounds. The real runtime stops the program with a message then. The two files do neither, and a first compiler may leave the tests out, until it compiles programs that somebody else wrote.
+What a program in the subset can do wrong at run time is little: to divide an `int` by zero, to cut a string outside its bounds, and to call itself without end. The real runtime stops the program with a message then. The two files do neither, and a first compiler may leave the tests out, until it compiles programs that somebody else wrote.
 
 ## How to test your own
 

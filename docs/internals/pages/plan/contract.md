@@ -57,8 +57,8 @@ for each line l of the file:
         if l begins with ```, and is
                 longer than that:
             open a block; its kind is the
-                rest of l, without spaces
-                at both ends
+                rest of l, without white
+                space at both ends
             body <- no lines
     else if l does not begin with ```:
         add l to body
@@ -69,30 +69,51 @@ for each line l of the file:
                 and body to programs
         else if there is a program, and
                 the last has no output:
-            body is its output
+            body is its output, even if
+                it has no lines
+-- a block that is still open at the end
+-- of the file is dropped
 
 the files of a program:
     name <- main.gl; lines <- none
     for each line l of its body:
         if l begins with "// file: ":
             if there are lines:
-                write them to file name
+                write(lines, name)
             name <- the rest of l, without
-                spaces at both ends
+                white space at both ends
             lines <- none
         else:
             add l to lines
-    write lines to the file name
+    write(lines, name)
+
+write(lines, name):
+    text <- the lines with a line break
+        between two, and one at the end
+    put text into the file name. If there
+        is one of this name, replace it
 ```
 
 | Kind | What must happen |
 | --- | --- |
-| `gloss` | the program compiles, runs and ends with the status 0. If it has an output, that is what the program writes, to both outputs together. Spaces and line breaks at the start and the end do not count |
-| `gloss-error` | the compiler refuses it. If it has an output, each line of it that is not empty stands somewhere in the messages, without the spaces around it. An internal error of the compiler is no refusal |
+| `gloss` | the program compiles, runs and ends with the status 0. If it has an output, that is what the program writes, to both outputs together. White space at the start and the end does not count |
+| `gloss-error` | the compiler refuses it. If it has an output, each line of it that is not empty stands somewhere in the messages, without the white space around it. An internal error of the compiler is no refusal |
 | `gloss-part` | nothing: it shows a form, and is no program |
 | any other | nothing |
 
-The name in a `// file: ` line may have directories in it, which are made. An output block belongs to the last program before it, of whatever kind, and only the first one counts. Four blocks as these steps see them, by a piece of their text:
+The name in a `// file: ` line may have directories in it, which are made. The last file is written even if it has no lines, and holds one line break then. These are the odd cases:
+
+{{check plancontract-files}}
+| The lines of a body | Files, with their bytes |
+| --- | --- |
+| none | `main.gl` 1 |
+| `x` | `main.gl` 2 |
+| `// file: a.gl`, then `x`, then `// file: lib/b.gl` | `a.gl` 2, `lib/b.gl` 1 |
+| `x`, then `y`, then `// file: a.gl`, then `z` | `main.gl` 4, `a.gl` 2 |
+| `// file: a.gl`, then `x`, then `// file: a.gl`, then `y`, then `z` | `a.gl` 4: the second text replaces the first |
+| ` // file: a.gl` | `main.gl` 15: the line begins with a space |
+
+An output block belongs to the last program before it, of whatever kind, and only the first one counts. Four blocks as these steps see them, by a piece of their text:
 
 {{check plancontract-blocks}}
 | Kind | With the text | Files | Its output begins |

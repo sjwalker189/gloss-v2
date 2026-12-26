@@ -13,6 +13,8 @@ Is this file in the subset? A reader sees an enum and a match, and overlooks tha
 
 A pattern asks for a node of [a kind](../ref/node-kinds.md), and may ask for its children. White space and comments are never counted as children.
 
+Some patterns ask whether a word is the name of a package in this file: `fmt.b` is another construct than `a.b`. These names come from the `import` lines. Each gives the last part of its path, or the name after `as`. An import that ends in `.{` and names, or in `.*`, gives none.
+
 {{check planforms-notation}}
 | Written | It fits | Fits, for example | Does not |
 | --- | --- | --- | --- |
@@ -24,24 +26,25 @@ A pattern asks for a node of [a kind](../ref/node-kinds.md), and may ask for its
 | `AssignStmt("=" !",")` | all that is asked, in whatever order the children stand | `a = 1;` | `a, b = 1, 2;` |
 | `Arg(^":")` | the first child is this | `f(:a);` | `f(a: 1);` |
 | `Block(ExprStmt."}")` | a child `ExprStmt`, and the one directly after it is a `}` | `fn f() int { 1 }` | `fn f() { g(); }` |
+| `ArgList(^"(".")")` | the first child is a `(`, and the one directly after it is a `)` | `f();` | `f(a);` |
+| `ForStmt(!"for".Block)` | there is no such pair: no `for` with a `Block` directly after it | `for a < b {}` | `for {}` |
 | `SliceExpr(2:":")` | at least two such children | `a = b[1:2:3];` | `a = b[1:2];` |
-| `BreakStmt(*)` | any node as a child, but not a token | `loop { break 1; }` | `loop { break; }` |
+| `BreakStmt(*)` | any node as a child. A token does not do | `loop { break 1; }` | `loop { break; }` |
 | `*("pub")` | a node of any kind, with this child | `pub fn f() {}` | `fn f() {}` |
 | `CallExpr(^NameExpr(TYPEIDENT))` | the child is asked for its children in turn | `a = P(1);` | `a = p(1);` |
 | `Block > Block` | a `Block` whose parent is a `Block` | `{ f(); }` | `if a { f(); }` |
 | `!ExprStmt > MatchExpr` | a `MatchExpr` whose parent is anything else | `a = match b { _ => 1 };` | `match b { _ => {} }` |
-| `FieldExpr(^NameExpr(IMPORTED))` | `IMPORTED` is an `Ident` or a `TypeIdent` whose text is the name of a package here, see below | `fmt.b;` | `a.b;` |
+| `FieldExpr(^NameExpr(IMPORTED))` | `IMPORTED` is a token whose text is the name of a package in this file. Its kind does not matter: `unsafe` is a keyword, and the name of a package where `std.unsafe` is imported | `fmt.b;` | `a.b;` |
 | `ConstDecl \| VarDecl` | one of the two fits | `const A = 1;` | `fn f() {}` |
-
-The name of a package in a file is the last part of the path in its `import`, or the name after `as`. An import that ends in `.{` and names, or in `.*`, gives none.
 
 ```pseudo | Which constructs a file has. The children of a node are its nodes and tokens in order, without white space and comments.
 has <- an empty set
 for each node n of the tree:
     for each construct c:
-        if one of the patterns of c,
-                which | separates, fits n:
+        if a pattern of c fits n:
             put c into has
+-- " | ", with its spaces, stands between
+-- two patterns of c, and " > " before S.
 
 a pattern [ [!]P > ] S fits n:
     without P: S fits n
@@ -52,18 +55,25 @@ a pattern [ [!]P > ] S fits n:
 
 K( q1 q2 ... ) fits n:
     n has the kind K, or K is *;
-    and each q holds:
-        x     some child is x
-        2:x   at least two children are x
-        ^x    there is a first child, and
-              it is x
-        x.y   some child is x, and the
-              next one is there and is y
-        !q    q does not hold
+    and each q holds
+
+q holds, where q is [!] [^] [2:] x [.y]:
+    hits <- 0
+    for each child c of n,
+            with ^ for the first only:
+        if c is x, and with .y there is a
+                next child and it is y:
+            hits <- hits + 1
+    needed <- 2 if q has 2: , and else 1
+    without !: hits >= needed
+    with !:    hits < needed
 
 a child is x:
     x in quotes: a token with this text
-    x in capitals: a token of this kind
+    IMPORTED: a token whose text is the
+        name of a package here
+    other capitals: a token of this kind
+    *: any node
     else: a node, and x fits it
 ```
 
@@ -75,6 +85,8 @@ There is one pass over the nodes, in any order. A construct counts once, however
 | `struct P { x: int }` | `struct` |
 | `f(1);` | `whole-number` `call` |
 | `fmt.println(1);` | `whole-number` `call` `member-of-package` |
+| `import std.unsafe; fn f() { unsafe.add(a, b); }` | `import` `function` `call` `member-of-package` |
+| `unsafe.add(a, b);` | `call` `member` |
 | `val a = P.new(b);` | `val` `call` `member-of-type` |
 | `val a: List<int> = [];` | `type-arguments` `val` `declare-with-type` `list` |
 | `val a = List<int>();` | `type-arguments` `val` `call` `construct` `type-as-value` |
@@ -112,15 +124,74 @@ Foreign blocks and `export fn` are in no tree. They are [taken out of the text](
 
 ## The names
 
-A file also uses names that nobody declares: `int`, `len`, `Some`. [Predeclared names](../ref/predeclared.md) explains each, and [attributes and # forms](../ref/attributes.md) the words that begin with `@` and `#`. A file has a name of this table in these cases:
+A file also uses names that nobody declares: `int`, `len`, `Some`. [Predeclared names](../ref/predeclared.md) explains each, and [attributes and # forms](../ref/attributes.md) the words that begin with `@` and `#`. The table below has them in six groups. These steps find those that a file uses:
 
-1. **A type**: it is the first token of a `NameType`, or the text of a `NameExpr`, as in `int(x)`. In a package below the standard library `unsafe.Pointer` counts as `rawptr`, which is the same type.
-2. **A value or a variant**: the same, or it is the first token of a `VariantPat`. `None` is in this list, although it is declared nowhere: the checker knows it by its text.
-3. **A function**: it is the text of a `NameExpr` that is a child of a `CallExpr`. `unsafe.slice` and its like are a `FieldExpr`, and count with a capital letter after the dot too.
-4. **An attribute**: it is the name in a `DeclAttribute`.
-5. **A # form**: a comment token begins with it, or, for `#embed`, a call.
+```pseudo | Which names of the table a file has. The text of a node is what stands in the file for it. The first token is not white space.
+own <- the names that the file declares
+for each node n of the tree, by its kind:
+    NameType:
+        if its text is unsafe.Pointer:
+            use(rawptr)
+        else:
+            use(its first token)
+    VariantPat:
+        use(its first token)
+    NameExpr:
+        use(its text), and it is called if
+            the parent of n is a CallExpr
+    FieldExpr:
+        if its text is unsafe. and a name:
+            the file has it, with a small
+                letter after the dot
+    DeclAttribute:
+        the file has @ and the name after
+for each comment that begins with #:
+    the file has its first word
 
-A name does not count in the cases 1 to 3 if the file declares it itself, anywhere: as a function, a type, a constant, a variable, a variant, a parameter, a type parameter or a name in a pattern. Nor does it if another file of the package declares it at its top. The names of methods and fields do not matter, since they stand after a dot.
+use(t):
+    if t is in own: nothing
+    else if t is in one of the two groups
+            of functions:
+        the file has t if it is called
+    else:
+        the file has t
+```
+
+The comments are not in the tree as it is printed. Take them from the tokens of [the lexer](../lexer.md), which give a `#` form as a comment. `#embed` is the one form that is no comment: it is a `NameExpr`, and called.
+
+**What a file declares** is each of these names, wherever in the file it stands. The steps know no scopes: a parameter `len` in one function hides every `len` of the file.
+
+| Declared by | The names |
+| --- | --- |
+| a function or an overload set at the top of the file | its name. The name of a method, in an `impl` or an `interface`, does not count |
+| `struct`, `enum`, `interface`, `type` | its name, and the names of its type parameters |
+| `const`, `var`, `val`, and a `for` with `in` | each name before the `=`, the `:` or the `in` |
+| a `Param` with a name | that name. A `Param` stands in every list of parameters, also in that of a method, an arrow function or a function type, and it is a field with a name in a variant |
+| a type parameter of a function or an `impl` | its name |
+| a variant | its name |
+| a pattern | each `BindPat`, and the name of a `RestPat` |
+
+Nothing else declares a name here: not an `import`, a label, or a field of a struct. A name may be a token of another kind than `Ident` and `TypeIdent`, since some keywords are names where they mean nothing else, `matches` among them.
+
+If you have the whole package, add to `own` what its other files declare at their top: functions, types, constants, variables, but no variants.
+
+{{check plannames-has}}
+| File or statement | Its names of the table |
+| --- | --- |
+| `a = int(len(b));` | `int` `len` |
+| `a = len;` | none: it is not called |
+| `match a { ParseError => {} }` | `ParseError` |
+| `match a { int => f(int(b)) }` | none: `int` is a name of the pattern, and so declared |
+| `match a { Some(len) => len(b) }` | `Some` |
+| `a = Array(b);` | `Array` |
+| `a = unsafe.sizeof;` | `unsafe.sizeof` |
+| `var a: unsafe.Pointer = unsafe.Add(b, 1);` | `rawptr` `unsafe.add` |
+| `impl P { fn len(self) int { len(self.a) } }` | `int` `len` |
+| `enum E { A(len: int) } fn f() { len(a); }` | `int` |
+| `import std.text as len; fn f() { len(a); }` | `len` |
+| `@noinline fn f(x: fn(cap: int)) { cap(a); }` | `int` `@noinline` |
+
+`None` is in the table, although it is declared nowhere: the checker knows it by its text.
 
 {{table plan-names}}
 

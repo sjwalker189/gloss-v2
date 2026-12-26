@@ -56,7 +56,7 @@ The two ways need different first stages. For M1 the parser reads every file of 
 
 ## Your machine
 
-Some chapters are about one processor or one system. Nobody needs all of them. Two rows of this table are for you: one for your processor, if it is amd64, and one for your system.
+Some chapters are about one processor or one system. Nobody needs all of them. To **pass over** a chapter is to leave it out although it is marked required, because it is about a machine that is not yours. Where another chapter says that it builds on one that you pass over, read the one in its place. The rows with your system are for you, and those with your processor, if it is amd64.
 
 {{check plan-passed}}
 | You build for | You pass over | In its place, where another chapter builds on it |
@@ -77,7 +77,7 @@ On Linux two required chapters shrink. Of 6.13 you need only the build IDs, sinc
 
 ## Which chapters a milestone needs
 
-The table above was made by these steps. Follow them for another target, or for a goal of your own: put any chapters in place of *own*.
+The table above was made by these steps. Follow them for another target.
 
 ```pseudo | You build for a target, which is a processor and a system. Places are counted in the list of all chapters, before anything is passed over.
 needed(c):  -- is the chapter c for you?
@@ -96,6 +96,8 @@ end(m):     -- the last place of m
         else if it is marked required:
             stop
     return e
+    -- "marked" is what the list says:
+    -- end is the same for each target
 
 own(m):     -- for M1 from place 1 on
     every c with needed(c), in order,
@@ -111,9 +113,12 @@ near(m):
     for each c of own(m):
         for each a that c builds on:
             if you pass over a:
+                if none is in its place:
+                    go on with the next a
                 a <- the one in its place
-            if there is one:
-                put a into set
+            put a into set
+            -- a is replaced once, and not
+            -- looked up again
     return set, in the list's order
 ```
 
@@ -122,22 +127,23 @@ What the steps rest on:
 - The chapters T are about testing, and stand after the stage that they test. `end` takes them into the milestone although "After" does not name them: [[T.3 => T.3]], on testing SSA, belongs to M5. The chapters that `end` steps over on its way to one are optional, and `needed` leaves them out again.
 - `needed` is not asked for the chapters that `near` adds. It would change nothing: no required chapter builds on an optional one, and the site's check holds the plan to that.
 - No chapter builds on a later one, for any target. So the order of the list is one in which the result can be read.
-- The replacement is looked up once. The one in the place of a chapter is never passed over itself.
 
-Three results of the steps, for a comparison:
+**For a goal of your own**, such as the chapters on the collector, there is no milestone. Take your chapters as the set at the start of `near`, in place of `own(m)`, and do its loop for each of them. That is one step back. For all that they rest on, do the loop for each chapter that was added too, until none is added. For everything before them, take the steps of `everything` with the place of your last chapter as the end.
+
+Three results of the steps, for a comparison. "7.1 to 7.5" are the chapters with these two numbers and all numbers between them:
 
 {{check plan-needs}}
 | Milestone | Target | Which | The chapters |
 | --- | --- | --- | --- |
-| `M1` | `darwin/arm64` | everything | L.1 to 1.10 |
+| `M1` | `darwin/arm64` | everything | L.1, L.2, T.1, L.3, 1.1 to 1.10 |
 | `M6` | `linux/amd64` | near | 3.39, 4.1, 4.17, 4.21, 5.1, 5.2, 5.3, 5.4, 5.6, 5.7, 5.9, 5.13, 5.14, 5.15, 5.16, A.1, A.2, A.3 |
-| `M9` | `linux/arm64` | near | 3.17, 4.11, A.3, 6.6, 6.10, 7.1 to 7.10 |
+| `M9` | `linux/arm64` | near | 3.17, 4.11, A.3, 6.6, 6.10, 7.1 to 7.5, S.2, 7.6 to 7.10 |
 
 And how many there are for each target: the milestone's own, those with the ones that they build on, and everything from the start.
 
 {{table plan-counts}}
 
-Two things that you need are in no list of this kind. [[L.3 => L.3]] describes the plumbing that the back end, the assembler and the linker stand on, and no chapter names it: read it before M4. And the [reference pages](../reference.md) are named by the chapters that use them.
+Two things are easy to miss when you take a milestone by itself. [[L.3 => L.3]] describes the plumbing that the back end, the assembler and the linker stand on. It belongs to M1, but no chapter says that it builds on it, so no list `near` of a later milestone has it: read it before M4. And the [reference pages](../reference.md) are in no list: the chapters that use them link to them.
 
 ## What "optional" costs
 
