@@ -19,7 +19,7 @@ What comes in is a type, as [the chapter before](types.md) describes it. What go
 
 ## Types without parts
 
-The two constants are `P`, the size of an address, and `R`, the size of a register. Both are 8 on all machines that Gloss has: `linux/arm64`, `linux/amd64` and `darwin/arm64` give the same result for every type on this page. The rules are written with `P` and `R` all the same. The types that depend on them have them in brackets.
+Three constants describe a machine: `P`, the size of an address, `R`, the size of a register, and `M`, the limit for sizes. The first two are 8 and `M` is 2^50 on all machines that Gloss has: `linux/arm64`, `linux/amd64` and `darwin/arm64` give the same result for every type on this page. The rules are written with the names all the same, so that they can be tried with other numbers.
 
 {{check btypes-layouts}}
 | Type | Size | Alignment | Class | Whole registers | Float registers |
@@ -62,7 +62,7 @@ for each field f, in order:
     at <- round(at, f.type.align)
     f.offset <- at
     at <- at + f.type.size
-    if at >= 2^50: refuse
+    if at >= M: refuse
     most <- the larger of most and
             f.type.align
 if at > 0 and the last field has size 0,
@@ -90,20 +90,20 @@ registers <- the sums over the fields,
 | `{z: Array<i64, 0>}` | 0 | 0 | 8 |
 | `{a: i32, z: Array<i64, 0>}` | 0, 8 | 16 | 8 |
 
-**The last line of the loop is not the whole size.** The size is a multiple of the alignment, so that in an array each element is aligned when the first is.
+**The end of the last field is not yet the size.** The size is a multiple of the alignment, so that in an array each element is aligned when the first is.
 
 **The byte after a last field without a size.** A program can take the address of the field `z` in `{a: i64, z: {}}`. Without the extra byte that address would be the end of the struct, and so the beginning of whatever lies behind it in the heap. The collector would see a pointer to that other object and keep it. With the byte the address stays inside. The byte is rounded up to a whole alignment, so it costs 8 here. A struct in which nothing has a size needs no byte. The tag of an enum that is stored as a pointer has no size either, but nobody can take its address, and the note of the field, `gloss:"enum"`, says so.
 
 A field may have an alignment without a size, as `Array<i64, 0>` does, and it counts. The first field of every enum is one like that.
 
-Two types have rules of their own, by their names. A struct `align64` in `sync/atomic` or `internal/runtime/atomic` has the alignment 8, whatever `R` is; structs with 64-bit counters have a field of it. On machines with registers of 8 bytes this changes nothing.
+One type has a rule of its own, by its name. A struct `align64` in `sync/atomic` or `internal/runtime/atomic` has the alignment 8, whatever `R` is; structs with 64-bit counters have a field of it. On machines with registers of 8 bytes this changes nothing.
 
 ## Arrays
 
 ```pseudo | The layout of an array t of n elements of the type e.
 calcSize(e)
 if e.size > 0
-        and n > (2^50 - 1) / e.size:
+        and n > (M - 1) / e.size:
     refuse
 t.size <- e.size * n
 t.align <- e.align
@@ -249,7 +249,7 @@ While functions are compiled in parallel nothing is worked out any more, because
 | the key or the element of a map | less than 2^31 bytes | the back end, if the size is known by then: "map key type too large" |
 | the element of a channel | less than 2^16 bytes | the back end |
 
-With addresses of 4 bytes the numbers would be others: the second row's limit holds for every type, and a field has to end before 2^31 - 1.
+With `P` = 4 two more limits hold: every type has to be smaller than 2^31 bytes, and if `M` is less than 2^32, each field of a struct has to end before 2^31 - 1.
 
 The front end does not add up the parameters of a function and the parts of a tuple. The back end does, and stops with an internal error if they reach 2^50 bytes together. That is a mistake in the compiler; it should say what the first row says. The check at a map is made before the element is certain to have a size, and misses one that has none yet.
 
