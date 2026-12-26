@@ -1,0 +1,671 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Holds the formulas of operations that no function of opscases.gl meets
+// to the compiler's rewrite rules. A rule says that two expressions give
+// the same, such as (Hmul32 x y) and (SRAconst (MULL x y) [32]). If all
+// operations in it but one have a formula that was run, or was held to a
+// rule before, the two sides must agree, and they do only if the formula
+// of the last one is right too. rules/check holds the rules to the
+// compiler. The pass "addressing modes" has a table in place of rules,
+// which is read as if it were some.
+
+import std.fmt;
+import std.regex;
+import std.sync;
+import std.text;
+
+fn init() {
+	areas.push(Area(name: "opsrule", whole: [Whole(name: "the formulas that only a rule tests", slow: true, run: opsruleCheck)]));
+}
+
+// An OpsruleExpr is one side of a rule.
+enum OpsruleExpr {
+	Variable(string),
+	Made(OpsruleOp),
+}
+
+struct OpsruleOp {
+	label: string, // the name before a colon
+	op: string,
+	typ: string, // what stands in < >
+	number: string, // in [ ]
+	symbol: string, // in { }
+	args: List<OpsruleExpr>,
+}
+
+struct OpsruleRule {
+	text: string,
+	machine: string, // whose operations it may have
+	left: OpsruleExpr,
+	when: List<string>,
+	right: OpsruleExpr,
+}
+
+// An OpsruleReader reads an expression of rules/README.md.
+struct OpsruleReader {
+	src: string,
+	at: int,
+}
+
+impl OpsruleReader {
+	fn space(&self) {
+		for self.at < len(self.src) && self.src[self.at] == ' ' {
+			self.at++;
+		}
+	}
+
+	fn word(&self) string {
+		val from = self.at;
+		for self.at < len(self.src) && isNameByte(self.src[self.at]) {
+			self.at++;
+		}
+		return self.src[from:self.at];
+	}
+
+	// inside is the text up to the bracket that ends it.
+	fn inside(&self, open: u8, close: u8) Result<string, string> {
+		val from = self.at + 1;
+		var deep = 0;
+		for self.at < len(self.src) {
+			val c = self.src[self.at];
+			self.at++;
+			if c == open {
+				deep++;
+			} else if c == close {
+				deep--;
+				if deep == 0 {
+					return Ok(self.src[from:self.at - 1]);
+				}
+			}
+		}
+		return Err("a bracket is not closed");
+	}
+
+	fn expr(&self) Result<OpsruleExpr, string> {
+		self.space();
+		var label = "";
+		if self.src[self.at:].startsWith("(") == false {
+			label = self.word();
+			if label == "" {
+				return Err("no expression");
+			}
+			if !self.src[self.at:].startsWith(":") {
+				return Ok(Variable(label));
+			}
+			self.at++;
+			self.space();
+		}
+		if !self.src[self.at:].startsWith("(") {
+			return Err("no expression after a label");
+		}
+		self.at++;
+		var e = OpsruleOp(label: label, op: self.word(), typ: "", number: "", symbol: "", args: []);
+		for {
+			self.space();
+			if self.at >= len(self.src) {
+				return Err("an expression does not end");
+			}
+			match self.src[self.at] {
+				')' => {
+					self.at++;
+					return Ok(Made(e));
+				},
+				'<' => {
+					e.typ = self.inside('<', '>')?;
+				},
+				'[' => {
+					e.number = self.inside('[', ']')?;
+				},
+				'{' => {
+					e.symbol = self.inside('{', '}')?;
+				},
+				_ => e.args.push(self.expr()?),
+			}
+		}
+	}
+}
+
+// opsruleWritten writes the alternatives of a rule out: (A|B) outside of
+// brackets and conditions.
+fn opsruleWritten(rule: string) List<string> {
+	val lists = regex.must(`\(((?:\w*\|)+\w*)\)`);
+	val first = match lists.find(rule) {
+		Some(m) => m.groupAt(1).unwrap(""),
+		None => return [rule],
+	};
+	var out: List<string> = [];
+	for i in len(first.split("|").collect()) {
+		var one = rule;
+		for m in lists.findAll(rule) {
+			val all = m.groupAt(1).unwrap("");
+			one = one.replace("(" + all + ")", all.split("|").collect().get(i).unwrap("?"));
+		}
+		out.push(one);
+	}
+	return out;
+}
+
+// opsruleTexts are the rules of a file, each on one line.
+fn opsruleTexts(root: string, file: string) Result<List<string>, string> {
+	var out: List<string> = [];
+	var rule = "";
+	for l in (sourceOf(root, `docs/internals/rules/text/${file}.rules`)?).lines() {
+		val code = l.cut("//").unwrap((l, "")).0.trim();
+		if code == "" || rule == "" && !code.startsWith("(") {
+			continue;
+		}
+		rule = (rule + " " + code).trim();
+		if rule.contains("=>") && !rule.endsWith("=>") && rule.count("(") == rule.count(")") {
+			out.push(...opsruleWritten(text.join(rule.words(), " ")));
+			rule = "";
+		}
+	}
+	return if rule == "" { Ok(out) } else { Err(`rules/text/${file}.rules: a rule does not end: ${rule}`) };
+}
+
+// opsruleRead reads a rule; it fails for one with Gloss code that this
+// check cannot work out.
+fn opsruleRead(rule: string, machine: string, entries: Map<string, OpsEntry>) Result<OpsruleRule, string> {
+	val l, right = rule.cut(" => ").okOr("no =>")?;
+	if val Some(op) = l.cutPrefix("(").andThen(s => s.cutSuffix(" ...)")) {
+		// A rename: the arguments get names.
+		val e = entries.get(op).orElse(() => entries.get(machine + " " + op)).okOr(op)?;
+		val to = right.cutPrefix("(").andThen(s => s.cutSuffix(" ...)")).okOr(right)?;
+		val names = if op.startsWith("Atomic") {
+			["ptr", "val", "new"].take(e.args - 1).collect().concat(["mem"])
+		} else {
+			["x", "y", "z", "w"].take(max(e.args, 0)).collect()
+		};
+		val args = text.join(names, " ");
+		return opsruleRead(`(${op} ${args}) => (${to} ${args})`, machine, entries);
+	}
+	val a = &OpsruleReader(src: l, at: 0);
+	val left = a.expr()?;
+	val b = &OpsruleReader(src: right, at: 0);
+	val made = b.expr()?;
+	b.space();
+	if b.at != len(right) {
+		return Err("more after the result");
+	}
+	return Ok(OpsruleRule(text: rule, machine: machine, left: left, when: l[a.at:].split("&&").map(s => s.trim()).filter(s => s != "").collect(), right: made));
+}
+
+// opsruleOps are the operations of an expression.
+fn opsruleOps(e: OpsruleExpr) List<string> {
+	return match e {
+		Variable(_) => [],
+		Made(o) => o.args.map(opsruleOps).collect().reduce((all, more) => all.concat(more), [o.op]),
+	};
+}
+
+// opsruleOffset are offsets that stay in the test's memory.
+const opsruleOffset: Array<i64, 4> = [0, 8, -16, 40];
+const opsruleFields = ["0 8", "3 5", "8 56", "63 1", "12 20", "0 32"];
+const opsruleWhole: Array<i64, 14> = [0, 1, 2, 5, 31, 63, 64, 127, 255, 4096, -1, -8, -128, 0x7fffffff];
+const opsruleAny: Array<u64, 22> = [
+	0,
+	1,
+	2,
+	3,
+	7,
+	8,
+	0x7f,
+	0x80,
+	0xff,
+	0x1234,
+	0x8000,
+	0xffff,
+	0x40490fdb,
+	0x7fffffff,
+	0x80000000,
+	0xffffffff,
+	0x100000000,
+	0x123456789abcdef0,
+	0x400921fb54442d18,
+	0x7fffffffffffffff,
+	0x8000000000000000,
+	0xffffffffffffffff,
+];
+
+// An OpsruleTry is one set of values for the names of a rule.
+struct OpsruleTry {
+	entries: Map<string, OpsEntry>,
+	machine: string,
+	seed: u64,
+	pairs: bool, // the variables are values of two parts
+	numbers: Map<string, string>, // the names in [ ]: "c", "vo.val()"
+	names: Map<string, int>,
+	env: Map<int, OpsformVal>,
+	values: Map<int, OpsrunValue>,
+	next: int,
+	truths: Map<string, bool>, // the variables that are 1 or 0
+	symbols: bool, // whether the rule names a symbol
+}
+
+// opsruleSized is the type of a general operation's result where neither
+// the rule nor rules/ops gives one, and the operation's name says how large
+// it is.
+fn opsruleSized(op: string) string {
+	if op == "CvtBoolToUint8" {
+		return "uint8";
+	}
+	return regex.must(`^(?:Trunc\d+to|(?:Sign|Zero)Ext\d+to|Bswap|Hmul|[LR]sh|Add|Sub)(\d+)(?:u|U?x\d+)?$`).find(op).andThen(m => m.groupAt(1)).map(n => "uint" + n).unwrap("");
+}
+
+impl OpsruleTry {
+	fn pick(&self, n: int) int {
+		self.seed = self.seed * 6364136223846793005 + 1442695040888963407;
+		return int((self.seed >> 33) % u64(n));
+	}
+
+	fn entry(self, op: string) Result<OpsEntry, string> {
+		return self.entries.get(op).orElse(() => self.entries.get(self.machine + " " + op)).okOr(`no operation ${op}`);
+	}
+
+	// choose gives values to the numbers that the left side names.
+	fn choose(&self, e: OpsruleExpr) Result<void, string> {
+		if val Made(o) = e {
+			val aux = (self.entry(o.op)?).aux;
+			val w = o.number;
+			if w != "" && w[0] > '9' && rangeOf(0, len(w)).all(i => isNameByte(w[i])) && !["true", "false"].contains(w) && self.numbers.get(w).isNone() {
+				val offset = opsruleOffset[self.pick(4)];
+				match aux {
+					"SymOff" => {
+						self.numbers[w] = fmt.sprint(offset);
+					},
+					"SymValAndOff" => {
+						val n = opsruleWhole[self.pick(6) * 2];
+						self.numbers[w] = `val=${n},off=${offset}`;
+						self.numbers[w + ".val()"] = fmt.sprint(n);
+						self.numbers[w + ".val16()"] = fmt.sprint(i16(n));
+						self.numbers[w + ".val8()"] = fmt.sprint(i8(n));
+						self.numbers[w + ".off()"] = fmt.sprint(offset);
+					},
+					"ARM64BitField" => {
+						val lsb, width = opsruleFields[self.pick(len(opsruleFields))].cut(" ").unwrap(("", ""));
+						self.numbers[w] = `lsb=${lsb},width=${width}`;
+						self.numbers[w + ".lsb()"] = lsb;
+						self.numbers[w + ".width()"] = width;
+					},
+					_ => {
+						// (A count stays below the size.)
+						val count = ["SLL", "SRL", "SRA", "ROR", "shift", "SH", "SAR", "ROL"].any(s => o.op.contains(s));
+						self.numbers[w] = fmt.sprint(if count { i64(self.pick(32)) } else { opsruleWhole[self.pick(len(opsruleWhole))] });
+					},
+				}
+			}
+			for i, x in o.args {
+				if val Variable(name) = x {
+					if ["CvtBoolToUint8", "Not"].contains(o.op) || o.op == "CondSelect" && i == 2 {
+						self.truths[name] = true;
+					}
+				}
+				self.choose(x)?;
+			}
+		}
+		return Ok();
+	}
+
+	// code works out the Gloss code of a rule, as far as it is a formula.
+	fn code(self, src: string) Result<OpsnumberInt, string> {
+		var s = src;
+		for name in self.numbers.keys().collect().sortedBy((a, b) => len(b) - len(a)) {
+			if name.endsWith("()") {
+				s = s.replace(name, `(${self.numbers[name]})`);
+			}
+		}
+		s = regex.must(`\w+`).replaceWith(s, m => match m.text {
+			"uint" => "u64",
+			"int" => "i64",
+			w => self.numbers.get(w).map(n => `(${n})`).unwrap(w),
+		});
+		val none: OpsformVal = Failed("a rule has no arguments");
+		val scope = &OpsformScope(args: [], number: {}, symbol: none, size: 0, element: 0, memory: OpsformMemory(bytes: [], features: false), intel: false, holds: (a, b) => none, bend: false);
+		return opsformInt(scope.eval(opsformRead(s)?)?);
+	}
+
+	// holds is a part of a condition. One that a number is equal to
+	// something gives the number that value.
+	fn holds(&self, when: string) Result<bool, string> {
+		if when.startsWith("clobberIfDead(") || when.endsWith(".hasPointers()") {
+			return Ok(true); // (nothing that changes a value)
+		}
+		if val Some(inner) = when.cutPrefix("is32Bit(") {
+			val n = self.code(inner.trimSuffix(")"))?;
+			return Ok(n.compare(n.signed(32)) == 0);
+		}
+		if val Some(inner) = when.cutPrefix("isPowerOfTwo(") {
+			val n = self.code(inner.trimSuffix(")"))?;
+			return Ok(!n.negative() && !n.isZero() && n.and(n.sub(opsnumberU(1))).isZero());
+		}
+		if val Some((name, value)) = when.cut(" == ") {
+			if self.numbers.get(name).isSome() && !name.endsWith("()") {
+				self.numbers[name] = fmt.sprint(i64((self.code(value)?).low()));
+				return Ok(true);
+			}
+		}
+		return self.code(when).map(n => !n.isZero());
+	}
+
+	// typeOf is a type of a rule, or of rules/ops, as a dump writes it.
+	fn typeOf(self, typ: string) string {
+		val s = typ.trimPrefix("types.newTuple").trimPrefix("(").trimSuffix(")");
+		return text.join(s.split(",").map(t => {
+			val w = t.trim().trimPrefix("types.").trimPrefix("typ.").trimPrefix("type").toLower();
+			return if w.endsWith("ptr") { "*uint8" } else { w };
+		}), ",");
+	}
+
+	// make puts the values of an expression into the function, and gives
+	// the last one's number.
+	fn make(&self, e: OpsruleExpr) Result<int, string> {
+		match e {
+			Variable(name) => {
+				if val Some(id) = self.names.get(name) {
+					return Ok(id);
+				}
+				val id = self.next;
+				self.next++;
+				val some = () => {
+					val out: OpsformVal = Int(opsnumberU(opsruleAny[self.pick(len(opsruleAny))]));
+					return out;
+				};
+				self.env[id] = match name {
+					"mem" => {
+						// (Numbers near 0 and near the ends, or two operations
+						// on what is loaded would leave the same flags.)
+						var bytes: List<u8> = [];
+						for _ in 64 {
+							val word = opsruleAny[self.pick(len(opsruleAny))];
+							for i in 8 {
+								bytes.push(u8(word >> (8 * i)));
+							}
+						}
+						Memory(OpsformMemory(bytes: bytes, features: false))
+					},
+					// (Where a rule has a symbol, that is the start of the memory.)
+					"ptr" => Int(opsnumberU(if self.symbols { 128 } else { opsformBase + 128 })),
+					"idx" => Int(opsnumberU(u64(self.pick(6)))),
+					_ => if self.truths.get(name).isSome() {
+						// (Of a truth value only the lowest byte is promised.)
+						Int(opsnumberU(0x5a5a5a5a5a5a5a00 | u64(self.pick(2))))
+					} else if self.pairs {
+						Many([some(), some()])
+					} else {
+						some()
+					},
+				};
+				if name != "_" {
+					self.names[name] = id;
+				}
+				return Ok(id);
+			},
+			Made(o) => {
+				var args: List<int> = [];
+				for x in o.args {
+					args.push(self.make(x)?);
+				}
+				if o.op == "Last" {
+					return args.get(len(args) - 1).okOr("nothing is last");
+				}
+				val entry = self.entry(o.op)?;
+				if o.op == "Addr" {
+					return Err("the address of a variable, which is never 0");
+				}
+				var number = "";
+				if o.number == "true" || o.number == "false" {
+					number = o.number;
+				} else if ["SymValAndOff", "ARM64BitField"].contains(entry.aux) && o.number != "" {
+					number = if val Some(two) = o.number.cutPrefix("armBFAuxInt(") {
+						val lsb, width = two.trimSuffix(")").cut(", ").okOr(two)?;
+						`lsb=${(self.code(lsb)?).low()},width=${(self.code(width)?).low()}`
+					} else {
+						self.numbers.get(o.number).okOr(o.number)?
+					};
+				} else if o.number != "" {
+					number = fmt.sprint(i64((self.code(o.number)?).low()));
+				}
+				val written = self.typeOf(o.typ);
+				val known = self.typeOf(entry.typ);
+				val fits = regex.must(`^(\*?u?int\d+|\*uint8|bool|flags|float\d+|mem)(,|$)`).find(written).isSome();
+				val id = self.next;
+				self.next++;
+				self.values[id] = OpsrunValue(id: id, op: o.op, typ: if known != "" { known } else if fits { written } else { opsruleSized(o.op) }, aux: if o.symbol == "" { "" } else { "main.buf_" }, number: number, args: args);
+				if o.label != "" {
+					self.names[o.label] = id;
+				}
+				return Ok(id);
+			},
+		}
+	}
+}
+
+// opsruleAgree compares two results of one expression that differ in
+// what the formulas leave open, with one of the other side: what the first
+// two agree in, the other must have too.
+fn opsruleAgree(a: OpsformVal, b: OpsformVal, other: OpsformVal, floats: bool) bool {
+	return match (a, b, other) {
+		(Int(x), Int(y), Int(z)) => {
+			val open = x.xor(y).low();
+			val none = (n: u64) => floats && n << 33 > 0xff000000 << 32;
+			(x.low() ^ z.low()) &^ open == 0 || none(x.low()) && none(z.low())
+		},
+		(Flags(f), _, Flags(g)) => f.bits.keys().all(k => g.bits.get(k) == f.bits.get(k)),
+		(Memory(m), _, Memory(n)) => string(m.bytes) == string(n.bytes),
+		(Many(xs), Many(ys), Many(zs)) => len(xs) == len(zs) && rangeOf(0, len(xs)).all(i => opsruleAgree(xs[i], ys[i], zs[i], floats)),
+		// (A list or a struct of one value is that value.)
+		(Many(xs), Many(ys), _) if len(xs) == 1 && len(ys) == 1 => opsruleAgree(xs[0], ys[0], other, floats),
+		(_, _, Many(zs)) if len(zs) == 1 => opsruleAgree(a, b, zs[0], floats),
+		_ => false,
+	};
+}
+
+const opsruleRound: u64 = 0xffffffffffffffff;
+
+fn opsruleCopy(env: Map<int, OpsformVal>) Map<int, OpsformVal> {
+	var out: Map<int, OpsformVal> = {};
+	for k, v in env {
+		out[k] = v;
+	}
+	return out;
+}
+
+// opsruleTurn works both sides out with one set of values: whether they
+// agree. It fails if a value cannot be worked out.
+fn opsruleTurn(r: OpsruleRule, rules: *OpsrunRules, entries: Map<string, OpsEntry>, seed: int, pairs: bool, bend: string, how: int) Result<Option<bool>, string> {
+	val t = &OpsruleTry(entries: entries, machine: r.machine, seed: u64(seed) * 0x9e3779b97f4a7c15, pairs: pairs, numbers: {}, names: {}, env: {}, values: {}, next: 1, truths: {}, symbols: r.text.contains("{"));
+	t.choose(r.left)?;
+	for w in r.when {
+		if !t.holds(w)? {
+			return Ok(None);
+		}
+	}
+	if val (Made(o), Variable(_)) = (r.left, r.right) {
+		if t.entries.get(o.op).isNone() {
+			// (ADDLconst [0] x) is x, whose upper half may be anything, for a
+			// value of 32 bits promises no more: not what ADDLconst computes.
+			return Err("the result is an argument");
+		}
+	}
+	val left = t.make(r.left)?;
+	val right = t.make(r.right)?;
+	// The new value has the type of the old one.
+	if val (Some(old), Some(new)) = (t.values.get(left), t.values.get(right)) {
+		if old.typ == "" || new.typ == "" {
+			val typ = old.typ + new.typ;
+			t.values[left] = OpsrunValue(...old, typ: typ);
+			t.values[right] = OpsrunValue(...new, typ: typ);
+		}
+	}
+	// (Without a type opsrun.gl would take the number of an operation with
+	// "const" in its name for a floating-point one.)
+	for id in t.values.keys().collect() {
+		val v = t.values[id];
+		if v.typ == "" && !["FMOV", "MOVSS", "MOVSD"].any(p => v.op.startsWith(p)) {
+			t.values[id] = OpsrunValue(...v, typ: "uint64");
+		}
+	}
+	val f = OpsrunFunc(name: "", machine: r.machine, where_: r.text, text: "", blocks: {}, first: 0, values: t.values, home: {});
+	val call = OpsrunCall(args: [], before: [], results: [], after: [], line: "");
+	val work = (id: int, open: u64) => {
+		var met: Map<string, bool> = {};
+		val turn = &OpsrunTurn(f: &f, rules: rules, params: [], call: &call, features: false, env: opsruleCopy(t.env), met: &met, bend: bend, how: how, open: open);
+		return match turn.value(id) {
+			Failed(why) => Err<OpsformVal, string>(why),
+			x => Ok(x),
+		};
+	};
+	val a, b = work(left, 0)?, work(left, opsruleRound)?;
+	val floats = opsruleOps(r.left).contains("FCVTSD");
+	for open in [0, opsruleRound, 0x3c965aa5f00f6996] {
+		if !opsruleAgree(a, b, work(right, open)?, floats) {
+			return Ok(Some(false));
+		}
+	}
+	return Ok(Some(true));
+}
+
+// An OpsruleDone is what a rule shows.
+struct OpsruleDone {
+	worked: bool, // it could be worked out
+	wrong: bool,
+	seen: bool, // a wrong result of the operation is noticed
+}
+
+fn opsruleTest(r: OpsruleRule, rules: *OpsrunRules, entries: Map<string, OpsEntry>, op: string) OpsruleDone {
+	var done = OpsruleDone(worked: false, wrong: false, seen: false);
+	for pairs in [false, true] {
+		var good: List<int> = [];
+		for seed in rangeOf(1, 120) {
+			match opsruleTurn(r, rules, entries, seed, pairs, "", 0) {
+				Ok(Some(true)) => good.push(seed),
+				Ok(Some(false)) => {
+					done.wrong = true;
+				},
+				Ok(None) => {},
+				Err(_) => {},
+			}
+		}
+		if len(good) == 0 && !done.wrong {
+			continue;
+		}
+		done.worked = true;
+		done.seen = good.any(seed => [0, 1, 2].any(how => match opsruleTurn(r, rules, entries, seed, pairs, op, how) {
+			Ok(Some(same)) => !same,
+			_ => false,
+		}));
+		break;
+	}
+	return done;
+}
+
+// opsruleModes are the rules that the table of the pass "addressing modes"
+// stands for: an operation on memory whose address is a sum.
+fn opsruleModes(root: string, entries: Map<string, OpsEntry>) Result<List<string>, string> {
+	val src = sourceOf(root, "compiler/lib/backend/ssa/addressingmodes.gl")?;
+	var out: List<string> = [];
+	for m in regex.must(`(?m)^\tArray<Op, 2>\(\[opAMD64(\w+), opAMD64(\w+)\]\): +opAMD64(\w+),`).findAll(src) {
+		val op, sum, to = m.groupAt(1).unwrap(""), m.groupAt(2).unwrap(""), m.groupAt(3).unwrap("");
+		val e = entries.get("AMD64 " + op).okOr(op)?;
+		if e.aux != "SymOff" || !sum.startsWith("LEAQ") {
+			continue;
+		}
+		val first = if e.flags.contains("resultInArg0") { "x " } else { "" };
+		val rest = if e.args > (if first == "" { 2 } else { 3 }) { " y" } else { "" };
+		out.push(`(${op} [o] {s} ${first}(${sum} [p] ptr idx)${rest} mem) => (${to} [o+p] {s} ${first}ptr idx${rest} mem)`);
+	}
+	return if len(out) < 100 { Err(`addressingmodes.gl: only ${len(out)} pairs were read`) } else { Ok(out) };
+}
+
+// opsruleCheck finds what the rules show, one operation after another,
+// and compares it with the column "Checked".
+fn opsruleCheck(s: *Site) Result<List<string>, string> {
+	var entries: Map<string, OpsEntry> = {};
+	for e in opsEntries(s.root)? {
+		entries[(if e.machine == "" { "" } else { e.machine + " " }) + e.name] = e;
+	}
+	// Which operations have a formula, and what the tables say of it.
+	var said: Map<string, string> = {};
+	var tables: Map<string, string> = {};
+	for t in [("", "ops-generic"), ("ARM64 ", "ops-arm64"), ("AMD64 ", "ops-amd64")] {
+		val rows = (s.tableOf(t.1).okOr(`there is no table ${t.1}`)?).rows;
+		val at = rows.columns.findIndex(c => c.title == "Checked").okOr(t.1)?;
+		val what = rows.columns.findIndex(c => c.title == "What it computes").okOr(t.1)?;
+		for r in rows.rows {
+			tables[t.0 + r.key] = t.1;
+			said[t.0 + r.key] = if r.cells[at] == "-" && opsformOf(r.cells[what]).isNone() { "words" } else { r.cells[at] };
+		}
+	}
+	var known: Map<string, bool> = {"Last": true};
+	for k, c in said {
+		if c == "run" {
+			known[k] = true;
+		}
+	}
+	val general = opsrunRules(s, "ops-generic", "What it computes")?;
+	var rules: Map<string, *OpsrunRules> = {};
+	for m in ["ARM64", "AMD64"] {
+		rules[m] = &OpsrunRules(general: general, machine: opsrunRules(s, "ops-" + m.toLower(), "What it computes")?, blocks: {});
+	}
+	// The rules with an operation that is not known yet, and has a formula.
+	val key = (op: string, m: string) => if entries.get(op).isSome() { op } else { m + " " + op };
+	val unknown = (r: OpsruleRule) => {
+		var out: List<string> = [];
+		for op in opsruleOps(r.left).concat(opsruleOps(r.right)) {
+			val k = key(op, r.machine);
+			if known.get(k).isNone() && !out.contains(k) {
+				out.push(k);
+			}
+		}
+		return out;
+	};
+	var open: List<OpsruleRule> = [];
+	for f in [("ARM64", "ARM64"), ("ARM64latelower", "ARM64"), ("AMD64", "AMD64"), ("AMD64latelower", "AMD64"), ("AMD64splitload", "AMD64"), ("", "AMD64"), ("generic", "ARM64"), ("dec", "ARM64"), ("dec64", "ARM64"), ("divmod", "ARM64")] {
+		for t in if f.0 == "" { opsruleModes(s.root, entries)? } else { opsruleTexts(s.root, f.0)? } {
+			// (A rule that cannot be read shows nothing.)
+			if val Ok(r) = opsruleRead(t, f.1, entries) {
+				val u = unknown(r);
+				if len(u) > 0 && !u.any(k => said.get(k).unwrap("words") == "words") {
+					open.push(r);
+				}
+			}
+		}
+	}
+	var wrong: List<string> = [];
+	var shown: Map<string, bool> = {};
+	for {
+		val ready = open.filter(r => len(unknown(r)) == 1).collect();
+		val done = sync.mapAll(ready, r => {
+			val k = unknown(r)[0];
+			return Ok<(OpsruleRule, string, OpsruleDone), string>((r, k, opsruleTest(r, rules.get(r.machine).expect("the rules of a machine"), entries, k.cut(" ").map(p => p.1).unwrap(k))));
+		})?;
+		var more = false;
+		for d in done {
+			if d.2.wrong {
+				wrong.push(`data/${tables[d.1]}.txt: the formula of ${d.1} does not fit the rule ${d.0.text}`);
+			} else if d.2.seen && known.get(d.1).isNone() {
+				known[d.1] = true;
+				shown[d.1] = true;
+				more = true;
+			}
+		}
+		if !more || len(wrong) > 0 {
+			break;
+		}
+	}
+	if len(wrong) > 0 {
+		return Ok(wrong);
+	}
+	for k, c in said {
+		if c == "rule" && shown.get(k).isNone() {
+			wrong.push(`data/${tables[k]}.txt: ${k} says rule, and no rule shows its formula to be right`);
+		} else if c == "-" && shown.get(k).isSome() {
+			wrong.push(`data/${tables[k]}.txt: ${k} is shown by a rule: say so`);
+		}
+	}
+	return Ok(wrong);
+}

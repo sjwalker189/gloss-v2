@@ -1,0 +1,803 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The formulas that say what an operation computes, in data/ops-*.txt:
+// how one is read, and what it gives. The table ops-notation shows the
+// words of the list opsformWords to the reader. opsrun.gl runs formulas
+// against the compiler.
+
+import std.fmt;
+import std.math;
+import std.math.bits;
+import std.text;
+
+fn init() {
+	areas.push(Area(
+		name: "opsform",
+		tables: {"ops-notation": opsformNotation},
+		checks: {"ops-float": opsformFloats},
+		whole: [Whole(name: "the words of the formulas are explained, and used", slow: false, run: opsformSpoken)],
+	));
+}
+
+// An OpsformVal is a value while a formula is worked out.
+enum OpsformVal {
+	@default None_,
+	Int(OpsnumberInt),
+	Truth(bool), // 1 or 0 where a number is wanted
+	Float(bits: u64, size: int), // of 32 or 64 bits
+	Low(n: OpsnumberInt, size: int), // a number of which only the lowest bits are promised
+	Flags(OpsformFlags),
+	Many(List<OpsformVal>),
+	Memory(OpsformMemory),
+	Condition(string), // the operation that is one, such as LessThan
+	Failed(string),
+}
+
+// An OpsformFlags is what a comparison leaves: the bits, by their letters.
+struct OpsformFlags {
+	bits: Map<string, bool>,
+}
+
+// An OpsformMemory is the bytes that a test function may use, from the
+// address opsformBase, and the switches of the processor's features. A
+// store makes a new one: the old value of the memory stays as it was.
+struct OpsformMemory {
+	bytes: List<u8>,
+	features: bool, // whether every switch says yes
+}
+
+const opsformBase: u64 = 0x5000000;
+const opsformFeature: u64 = 0x7000000;
+
+enum OpsformExpr {
+	Number(OpsnumberInt),
+	Name(string),
+	Member(OpsformExpr, string),
+	Call(string, List<OpsformExpr>),
+	Unary(string, OpsformExpr),
+	Binary(string, OpsformExpr, OpsformExpr),
+	Choice(OpsformExpr, OpsformExpr, OpsformExpr),
+	List_(List<OpsformExpr>),
+}
+
+struct OpsformReader {
+	words: List<string>,
+	at: int,
+}
+
+// opsformOf is the formula of a cell: what stands in its first pair of
+// backquotes, if the cell starts with it.
+fn opsformOf(cell: string) Option<string> {
+	return cell.cutPrefix("`").andThen(rest => rest.cut("`")).map(p => p.0);
+}
+
+fn opsformRead(formula: string) Result<OpsformExpr, string> {
+	var words: List<string> = [];
+	var i = 0;
+	for i < len(formula) {
+		val c = formula[i];
+		if c == ' ' {
+			i++;
+			continue;
+		}
+		var n = 1;
+		if isNameByte(c) {
+			for i + n < len(formula) && isNameByte(formula[i + n]) {
+				n++;
+			}
+		} else {
+			for two in ["<<", ">>", "&^", "==", "!=", "<=", ">=", "&&", "||"] {
+				if formula[i:].startsWith(two) {
+					n = 2;
+				}
+			}
+		}
+		words.push(formula[i:i + n]);
+		i += n;
+	}
+	var r = &OpsformReader(words: words, at: 0);
+	val e = r.list()?;
+	return if r.at == len(words) { Ok(e) } else { Err(`${formula}: ${r.peek()} is one too many`) };
+}
+
+// opsformBinds is how tightly an operator binds, as in Gloss.
+fn opsformBinds(op: string) int {
+	return match op {
+		"||" => 1,
+		"&&" => 2,
+		"==" | "!=" | "<" | "<=" | ">" | ">=" => 3,
+		"+" | "-" | "|" | "^" => 4,
+		"*" | "/" | "%" | "<<" | ">>" | "&" | "&^" => 5,
+		_ => 0,
+	};
+}
+
+impl OpsformReader {
+	fn peek(self) string { return self.words.get(self.at).unwrap(""); }
+
+	fn next(&self) string {
+		self.at++;
+		return self.words.get(self.at - 1).unwrap("");
+	}
+
+	fn need(&self, word: string) Result<void, string> {
+		val got = self.next();
+		return if got == word { Ok() } else { Err(`${text.join(self.words, " ")}: ${got} where ${word} belongs`) };
+	}
+
+	// list is expressions split by commas: one of them stands for itself.
+	fn list(&self) Result<OpsformExpr, string> {
+		var all = [self.binary(1)?];
+		for self.peek() == "," {
+			self.at++;
+			all.push(self.binary(1)?);
+		}
+		return Ok(if len(all) == 1 { all[0] } else { List_(all) });
+	}
+
+	fn binary(&self, least: int) Result<OpsformExpr, string> {
+		var left = self.unary()?;
+		for opsformBinds(self.peek()) >= least {
+			val op = self.next();
+			left = Binary(op, left, self.binary(opsformBinds(op) + 1)?);
+		}
+		return Ok(left);
+	}
+
+	fn unary(&self) Result<OpsformExpr, string> {
+		val w = self.next();
+		if ["-", "^", "!"].contains(w) {
+			return Ok(Unary(w, self.unary()?));
+		}
+		var e: OpsformExpr = Name(w);
+		if w == "(" {
+			e = self.list()?;
+			self.need(")")?;
+		} else if w == "if" {
+			val c = self.binary(1)?;
+			self.need("{")?;
+			val x = self.list()?;
+			self.need("}")?;
+			self.need("else")?;
+			if self.peek() == "if" {
+				return Ok(Choice(c, x, self.unary()?));
+			}
+			self.need("{")?;
+			val y = self.list()?;
+			self.need("}")?;
+			return Ok(Choice(c, x, y));
+		} else if w != "" && w[0] >= '0' && w[0] <= '9' {
+			val n = if val Some(h) = w.cutPrefix("0x") { u64.parse(h, 16) } else { u64.parse(w) };
+			return Ok(Number(opsnumberU(n.mapErr(_ => `${w}: not a number`)?)));
+		} else if w == "*" && self.peek() == "T" {
+			self.at++;
+			return Ok(Name("*T"));
+		} else if w == "" || !isNameByte(w[0]) {
+			return Err(`${text.join(self.words, " ")}: nothing starts with ${w}`);
+		} else if self.peek() == "(" {
+			self.at++;
+			var args: List<OpsformExpr> = [];
+			for self.peek() != ")" {
+				args.push(self.binary(1)?);
+				if self.peek() != "," {
+					break;
+				}
+				self.at++;
+			}
+			self.need(")")?;
+			e = Call(w, args);
+		}
+		for self.peek() == "." {
+			self.at++;
+			e = OpsformExpr.Member(e, self.next());
+		}
+		return Ok(e);
+	}
+}
+
+// An OpsformScope is what the names of a formula mean for one value of a
+// function.
+struct OpsformScope {
+	args: List<OpsformVal>,
+	number: Map<string, OpsformVal>, // n and its fields: "" for n itself, "off", "val", ...
+	symbol: OpsformVal, // s
+	size: int, // of T, in bytes
+	element: int, // of what T points to, in bytes
+	memory: OpsformMemory,
+	intel: bool, // whether the machine is amd64
+	// What the condition named in n is with these flags.
+	holds: fn(string, OpsformVal) OpsformVal,
+	// Whether a store writes something wrong, to see whether it is noticed.
+	bend: bool,
+}
+
+struct OpsformWord {
+	name: string,
+	written: string,
+	means: string,
+}
+
+const opsformWords = [
+	OpsformWord("a", "`a`, `b`, `c`, `d`", "the arguments, in their order, as the bits that their registers hold. Of an argument that is narrower than its register the upper bits may be anything, so a formula says `u32(a)` or `i32(a)` where they would matter"),
+	OpsformWord("args", "`args`", "all arguments but the memory"),
+	OpsformWord("n", "`n`", "the number in `auxInt`. `n.val` and `n.off` are the two halves of a `SymValAndOff`; `n.lsb` and `n.width` the lowest bit and the width of a field; `n.cond`, `n.nzcv` and `n.imm` the condition, the flags and the constant of an `ARM64ConditionalParams`"),
+	OpsformWord("s", "`s`", "the address of the symbol in `aux`, or 0 if there is none"),
+	OpsformWord("T", "`size(T)`, `size(*T)`", "the size in bytes of the type in `aux`, or of the result if `aux` has none; and of what a pointer of that type points to"),
+	OpsformWord("u8", "`u8(x)`, `u16`, `u32`, `u64`", "the number from 0 on that the lowest 8, 16, 32 or 64 bits of `x` are"),
+	OpsformWord("i8", "`i8(x)`, `i16`, `i32`, `i64`", "the same bits as a signed number"),
+	OpsformWord("low8", "`low8(x)`, `low16`, `low32`, `low64`", "`x`, of which only so many bits are promised: the others of the register may be anything"),
+	OpsformWord("f32", "`f32(x)`, `f64(x)`", "the floating-point number that the lowest 32 or 64 bits of `x` are"),
+	OpsformWord("round32", "`round32(x)`, `round64(x)`", "the `f32` or `f64` nearest to the number `x`, and of two as near the one whose last bit is 0"),
+	OpsformWord("fit32", "`fit32(x)`, `fit64`, `ufit32`, `ufit64`", "the floating-point number `x` without its fraction as an integer of so many bits, signed or, with `u`, not. A number that does not fit gives the nearest that does, and a NaN 0"),
+	OpsformWord("cvt32", "`cvt32(x)`, `cvt64`", "the same as Intel's machines do it: a number that does not fit, and a NaN, give the lowest negative number"),
+	OpsformWord("conv32", "`conv32(x)`, `conv64`", "`fit32` and `fit64` on arm64, `cvt32` and `cvt64` on amd64: the builder of SSA knows it, and adds code for the numbers that do not fit"),
+	OpsformWord("sqrt", "`sqrt(x)`, `abs(x)`, `fma(x, y, z)`", "the square root, the number without its sign, and `x * y + z` rounded once"),
+	OpsformWord("floor", "`floor(x)`, `ceil`, `trunc`, `even`, `away`", "the whole number below, above, toward 0, or nearest to `x`, still as a floating-point number. Of two as near, `even` gives the even one and `away` the one farther from 0"),
+	OpsformWord("fmin", "`fmin(x, y)`, `fmax(x, y)`", "the smaller or the larger. -0 is smaller than 0, and a NaN on either side gives a NaN"),
+	OpsformWord("min", "`min(x, y)`, `max(x, y)`", "the same of whole numbers"),
+	OpsformWord("ctz", "`ctz64(x)`, `ctz32`, `ctz16`, `ctz8`", "how many bits from the lowest up are 0 before the first 1, or 64, 32, 16 or 8 if there is none"),
+	OpsformWord("clz", "`clz64(x)`, `clz32`", "how many bits from the highest down are 0 before the first 1, or 64 or 32"),
+	OpsformWord("ones", "`ones(x)`, `length(x)`", "how many bits of a number from 0 on are 1; how many it has from its highest 1 down"),
+	OpsformWord("ones8", "`ones8(x)`, `sum8(x)`", "the lowest eight bytes, in the place of each how many of its bits are 1; the sum of the lowest eight bytes"),
+	OpsformWord("swap", "`swap64(x)`, `swap32`, `swap16`", "the lowest 8, 4 or 2 bytes in the opposite order"),
+	OpsformWord("turn", "`turn64(x)`, `turn32`, `turn16`, `turn8`", "the lowest so many bits in the opposite order"),
+	OpsformWord("rol", "`rol64(x, k)`, `rol32`, `rol16`, `rol8`", "the lowest so many bits turned left by `k` places, where `k` may be any number: what leaves at the top comes in below"),
+	OpsformWord("load", "`load8(p)`, `load16`, `load32`, `load64`, `load128`", "the 1, 2, 4, 8 or 16 bytes in memory from the address `p` on, the lowest first, as a number from 0 on; `load(p, size)` has the size in bytes"),
+	OpsformWord("store", "`store8(p, x)`, `store16`, `store32`, `store64`, `store128`", "writes the lowest bytes of `x` to memory from `p` on, and is `x`; `store(p, x, size)` has the size in bytes"),
+	OpsformWord("replace", "`replace8(p, x)`, `replace32`, `replace64`", "does the same, and is what was there before, as a number from 0 on"),
+	OpsformWord("cas", "`cas32(p, x, y)`, `cas64`", "if the bytes at `p` are the lowest of `x`, writes those of `y` and is 1; if not, is 0"),
+	OpsformWord("fill", "`fill(p, size)`, `copy(p, q, size)`", "writes so many zero bytes from `p` on; copies so many bytes from `q` to `p`"),
+	OpsformWord("same", "`same(p, q, size)`", "whether so many bytes from `p` and from `q` on are the same"),
+	OpsformWord("part", "`part(x, k)`", "the part number `k` of a value with several, counted from 0"),
+	OpsformWord("a.Z", "`a.N`, `a.Z`, `a.C`, `a.V`; `a.S`, `a.O`, `a.P`", "one of the flags that are the argument, 0 or 1. The first four are arm64's; amd64 has `a.S`, `a.Z`, `a.C`, `a.O` and `a.P`"),
+	OpsformWord("nzcvSub", "`nzcvSub64(x, y)`, `nzcvSub32`", "arm64's flags of `x - y`"),
+	OpsformWord("nzcvAdd", "`nzcvAdd64(x, y, k)`, `nzcvAdd32(x, y)`", "arm64's flags of `x + y`, or of `x + y + k`, where `k` is 0 or 1"),
+	OpsformWord("nzcvAnd", "`nzcvAnd64(x)`, `nzcvAnd32(x)`", "arm64's flags of the number `x`: N and Z are its own, C and V are 0"),
+	OpsformWord("nzcvFloat", "`nzcvFloat(x, y)`", "arm64's flags of comparing two floating-point numbers"),
+	OpsformWord("nzcv", "`nzcv(k)`", "arm64's flags N, Z, C and V as the bits 3, 2, 1 and 0 of `k`"),
+	OpsformWord("holds", "`holds(n, x)`", "whether the condition that `n` names, such as `LessThan`, holds for the flags `x`"),
+	OpsformWord("eflagsSub", "`eflagsSub64(x, y)`, `eflagsSub32`, `eflagsSub16`, `eflagsSub8`", "amd64's flags of `x - y`; with a third argument that is 0 or 1, of `x - y - k`"),
+	OpsformWord("eflagsAdd", "`eflagsAdd64(x, y, k)`, `eflagsAdd32`", "the same of `x + y` and `x + y + k`"),
+	OpsformWord("eflagsAnd", "`eflagsAnd64(x)`, `eflagsAnd32`, `eflagsAnd16`, `eflagsAnd8`", "amd64's flags of the number `x`: C and O are 0"),
+	OpsformWord("eflagsFloat", "`eflagsFloat(x, y)`", "amd64's flags of comparing two floating-point numbers"),
+	OpsformWord("eflagsBit", "`eflagsBit(x)`, `eflagsOver(x)`", "amd64's flags with C, or with C and O, 1 if `x` holds and 0 if not; the others are not promised"),
+	OpsformWord("x, y", "`x, y`", "a value of two parts, or two stores, one after the other"),
+	OpsformWord("if", "`if c { x } else { y }`", "`x` if `c` holds or is a number other than 0, and else `y`; the other is not worked out, so it neither loads nor stores"),
+];
+
+fn opsformNotation(s: *Site) Result<Rows, string> {
+	return Ok(Rows(what: "words of the formulas", columns: [column("Written", Marked), column("Means", Marked)], rows: opsformWords.map(w => Row(key: w.name, cells: [w.written, w.means])).collect()));
+}
+
+// opsformFloats works out the flags of the page's table: two numbers in
+// the order that a row says, on both machines.
+fn opsformFloats(s: *Site, t: Checked) Result<List<string>, string> {
+	val pairs = [("`x < y`", 1.0, 2.0), ("`x == y`", 2.0, 2.0), ("`x > y`", 2.0, 1.0), ("one of them is a NaN", math.nan(), 1.0)];
+	var wrong = differ("the comparisons of floating-point numbers", t.table.rows.map(r => r[0]).collect(), pairs.map(p => p.0).collect());
+	for r in t.table.rows {
+		val p = pairs.find(p => p.0 == r[0]).unwrap(("", 0, 0));
+		val scope = &OpsformScope(args: [opsformF(p.1, 64), opsformF(p.2, 64)], number: {}, symbol: Failed(""), size: 0, element: 0, memory: OpsformMemory(bytes: [], features: false), intel: false, holds: (a, b) => Failed(""), bend: false);
+		for i, f in [("nzcvFloat(a, b)", "NZCV"), ("eflagsFloat(a, b)", "ZPC")] {
+			val flags = scope.eval(opsformRead(f.0)?)?;
+			val got = f.1.split("").map(k => match flags {
+				Flags(fl) => if fl.bits[k] { "1" } else { "0" },
+				_ => "?",
+			});
+			val want = text.join(got, " ");
+			if r[i + 1] != want {
+				wrong.push(`the flags of ${r[0]}: the page has ${r[i + 1]}, and the check of the formulas works with ${want}`);
+			}
+		}
+	}
+	return Ok(wrong);
+}
+
+// opsformSpoken holds the words of all formulas to those the table
+// explains, both ways.
+fn opsformSpoken(s: *Site) Result<List<string>, string> {
+	val wordsOf = (t: string) => t.splitOn(r => r > 127 || !isNameByte(u8(r))).filter(w => w != "" && (w[0] < '0' || w[0] > '9')).collect();
+	var known: Map<string, bool> = {};
+	for w in opsformWords {
+		// (Only what stands in backquotes is a formula.)
+		for i, part in enumerate((w.written + " " + w.means).split("`")) {
+			for x in if i % 2 == 1 { wordsOf(part) } else { [] } {
+				known[x] = false;
+			}
+		}
+	}
+	var wrong: List<string> = [];
+	for table in ["ops-generic", "ops-arm64", "ops-amd64", "ops-generic-blocks", "ops-arm64-blocks", "ops-amd64-blocks"] {
+		for r in (s.tableOf(table).okOr(`there is no table ${table}`)?).rows.rows {
+			for f in r.cells.filter(c => c.startsWith("`")).map(c => opsformOf(c).unwrap("")) {
+				for w in wordsOf(f) {
+					if known.get(w).isNone() {
+						wrong.push(`data/${table}.txt: ${r.key}: the table of notation does not explain ${w}`);
+					}
+					known[w] = true;
+				}
+			}
+		}
+	}
+	// (In the flags' names, and in what else the explanations say, are
+	// words that no formula needs.)
+	for w in opsformWords {
+		if !["T", "x, y"].contains(w.name) && !wordsOf(w.written).any(x => known.get(x).unwrap(false)) {
+			wrong.push(`gen/opsform.gl: no formula uses ${w.written}`);
+		}
+	}
+	return Ok(wrong);
+}
+
+fn opsformInt(v: OpsformVal) Result<OpsnumberInt, string> {
+	return match v {
+		Int(n) => Ok(n),
+		Low(n, size) => Ok(n),
+		Truth(b) => Ok(opsnumberU(if b { 1 } else { 0 })),
+		Failed(why) => Err(why),
+		_ => Err(`${v}: a number is wanted`),
+	};
+}
+
+fn opsformTruth(v: OpsformVal) Result<bool, string> {
+	return match v {
+		Truth(b) => Ok(b),
+		_ => opsformInt(v).map(n => !n.isZero()),
+	};
+}
+
+fn opsformFloat(v: OpsformVal) Result<f64, string> {
+	return match v {
+		Float(b, 32) => Ok(f64(math.f32FromBits(u32(b)))),
+		Float(b, size) => Ok(math.f64FromBits(b)),
+		Failed(why) => Err(why),
+		_ => Err(`${v}: a floating-point number is wanted`),
+	};
+}
+
+fn opsformF(x: f64, size: int) OpsformVal {
+	return if size == 32 { Float(u64(math.f32Bits(f32(x))), 32) } else { Float(math.f64Bits(x), 64) };
+}
+
+// opsformWidth splits a word into its name and the size at its end:
+// "load32" is ("load", 32).
+fn opsformWidth(word: string) (string, int) {
+	val name = word.trimEndChars("0123456789");
+	return name, int.parse(word[len(name):]).unwrap(0);
+}
+
+impl OpsformScope {
+	fn eval(&self, e: OpsformExpr) Result<OpsformVal, string> {
+		match e {
+			Number(n) => {
+				return Ok(Int(n));
+			},
+			Name(w) => {
+				val i = "abcde".indexOf(w).unwrap(-1);
+				if len(w) == 1 && i >= 0 {
+					return self.args.get(i).okOr(`there is no argument ${w}`);
+				}
+				return match w {
+					"n" => self.number.get("").okOr("the operation has no number"),
+					"s" => Ok(self.symbol),
+					"args" => Ok(Many(self.args.filter(x => match x {
+						Memory(_) => false,
+						_ => true,
+					}).collect())),
+					_ => Err(`${w}: not a name of a formula`),
+				};
+			},
+			Member(Name("n"), f) => {
+				return self.number.get(f).okOr(`n has no ${f}`);
+			},
+			Member(x, f) => {
+				return match self.eval(x)? {
+					Flags(fl) => fl.bits.get(f).okOr(`the flags have no ${f}`).map(b => {
+						val out: OpsformVal = Truth(b);
+						return out;
+					}),
+					v => Err(`${v} has no field ${f}`),
+				};
+			},
+			List_(xs) => {
+				var out: List<OpsformVal> = [];
+				for x in xs {
+					out.push(self.eval(x)?);
+				}
+				return Ok(Many(out));
+			},
+			Choice(c, x, y) => {
+				return self.eval(if opsformTruth(self.eval(c)?)? { x } else { y });
+			},
+			Unary(op, x) => {
+				val v = self.eval(x)?;
+				if op == "!" {
+					return Ok(Truth(!opsformTruth(v)?));
+				}
+				if val Float(b, size) = v {
+					return if op == "-" { Ok(Float(b ^ 1 << (size - 1), size)) } else { Err("^ of a floating-point number") };
+				}
+				val n = opsformInt(v)?;
+				return Ok(Int(if op == "-" { n.neg() } else { n.not() }));
+			},
+			Binary("&&", x, y) => {
+				return Ok(Truth(opsformTruth(self.eval(x)?)? && opsformTruth(self.eval(y)?)?));
+			},
+			Binary("||", x, y) => {
+				return Ok(Truth(opsformTruth(self.eval(x)?)? || opsformTruth(self.eval(y)?)?));
+			},
+			Binary(op, x, y) => {
+				return opsformBinary(op, self.eval(x)?, self.eval(y)?);
+			},
+			Call("size", [Name("T")]) => {
+				return Ok(Int(opsnumberU(u64(self.size))));
+			},
+			Call("size", [Name("*T")]) => {
+				return Ok(Int(opsnumberU(u64(self.element))));
+			},
+			Call(f, xs) => {
+				var args: List<OpsformVal> = [];
+				for x in xs {
+					args.push(self.eval(x)?);
+				}
+				return self.call(f, args);
+			},
+		}
+	}
+
+	fn call(&self, word: string, args: List<OpsformVal>) Result<OpsformVal, string> {
+		val written, w = opsformWidth(word);
+		val name = if written != "conv" { written } else if self.intel { "cvt" } else { "fit" };
+		val num = (i: int) => args.get(i).okOr(`${word} needs more arguments`).andThen(opsformInt);
+		val flo = (i: int) => args.get(i).okOr(`${word} needs more arguments`).andThen(opsformFloat);
+		val low = (i: int) => num(i).map(n => n.low());
+		val cut = (i: int) => num(i).map(n => n.unsigned(w));
+		// The size of the floating-point numbers it is given.
+		val same = if val Some(Float(_, size)) = args.first() { size } else { 64 };
+		match name {
+			"u" => {
+				return Ok(Int(cut(0)?));
+			},
+			"i" => {
+				return Ok(Int((num(0)?).signed(w)));
+			},
+			"low" => {
+				return Ok(Low(num(0)?, w));
+			},
+			"f" => {
+				if val Float(b, size) = args[0] {
+					return if size == w { Ok(args[0]) } else { Err(`${word} of a number of ${size} bits`) };
+				}
+				return Ok(Float((cut(0)?).low(), w));
+			},
+			"round" => {
+				if val Float(_, _) = args[0] {
+					return Ok(opsformF(flo(0)?, w));
+				}
+				val n = num(0)?;
+				val x = if n.negative() { i64(n.low()) } else { 0 };
+				return Ok(if w == 32 {
+					Float(u64(math.f32Bits(if x < 0 { f32(x) } else { f32(n.low()) })), 32)
+				} else {
+					Float(math.f64Bits(if x < 0 { f64(x) } else { f64(n.low()) }), 64)
+				});
+			},
+			"fit" | "ufit" | "cvt" => {
+				val x = flo(0)?;
+				val signed = name != "ufit";
+				val least = if signed { -math.ldexp(1, w - 1) } else { 0.0 };
+				val most = math.ldexp(1, if signed { w - 1 } else { w });
+				val t = math.trunc(x);
+				if x != x {
+					return Ok(Int(if name == "cvt" { opsnumberU(1).shl(opsnumberU(u64(w - 1))) } else { opsnumberU(0) }));
+				}
+				if t < least || t >= most {
+					if name == "cvt" || signed && t < 0 {
+						return Ok(Int(opsnumberU(1).shl(opsnumberU(u64(w - 1))).neg()));
+					}
+					return Ok(Int(if t < 0 { opsnumberU(0) } else { opsnumberU(1).shl(opsnumberU(u64(if signed { w - 1 } else { w }))).sub(opsnumberU(1)) }));
+				}
+				return Ok(Int(if t < 0 { opsnumberI(i64(t)) } else { opsnumberU(u64(t)) }));
+			},
+			"sqrt" => {
+				// (The root of an f32 as an f64, rounded again, is the f32
+				// nearest to the root.)
+				return Ok(opsformF(math.sqrt(flo(0)?), same));
+			},
+			"abs" => {
+				if val Some(Float(b, size)) = args.first() {
+					return Ok(Float(b &^ (1 << (size - 1)), size));
+				}
+				return Err("abs of a whole number");
+			},
+			"fma" => {
+				if same == 32 {
+					// The product is exact in 64 bits. The sum is rounded to
+					// odd there, so that rounding it again to 32 bits is as
+					// if it were exact.
+					val p, z = flo(0)? * flo(1)?, flo(2)?;
+					val s = p + z;
+					val back = s - p;
+					val off = (p - (s - back)) + (z - back);
+					val even = math.f64Bits(s) & 1 == 0;
+					if off == off && off != 0 && even && s != 0 && !math.isInf(s) {
+						return Ok(opsformF(math.f64FromBits(if (off > 0) == (s > 0) { math.f64Bits(s) + 1 } else { math.f64Bits(s) - 1 }), 32));
+					}
+					return Ok(opsformF(s, 32));
+				}
+				return Ok(opsformF(math.fma(flo(0)?, flo(1)?, flo(2)?), 64));
+			},
+			"floor" => {
+				return Ok(opsformF(math.floor(flo(0)?), same));
+			},
+			"ceil" => {
+				return Ok(opsformF(math.ceil(flo(0)?), same));
+			},
+			"trunc" => {
+				return Ok(opsformF(math.trunc(flo(0)?), same));
+			},
+			"even" => {
+				return Ok(opsformF(math.roundToEven(flo(0)?), same));
+			},
+			"away" => {
+				return Ok(opsformF(math.round(flo(0)?), same));
+			},
+			"fmin" | "fmax" => {
+				val x, y = flo(0)?, flo(1)?;
+				if x != x || y != y {
+					return Ok(opsformF(math.nan(), same));
+				}
+				val less = x < y || x == y && math.f64Bits(x) >> 63 == 1;
+				return Ok(if less == (name == "fmin") { args[0] } else { args[1] });
+			},
+			"min" | "max" => {
+				val x, y = num(0)?, num(1)?;
+				return Ok(Int(if (x.compare(y) < 0) == (name == "min") { x } else { y }));
+			},
+			"ctz" => {
+				val x = (cut(0)?).low();
+				return Ok(Int(opsnumberU(u64(if x == 0 { w } else { bits.trailingZeros(x) }))));
+			},
+			"clz" => {
+				return Ok(Int(opsnumberU(u64(w - bits.bitLength((cut(0)?).low())))));
+			},
+			"ones" => {
+				if w == 8 {
+					val x = low(0)?;
+					var out: u64 = 0;
+					for i in 8 {
+						out |= u64(bits.onesCount(x >> (8 * i) & 0xff)) << (8 * i);
+					}
+					return Ok(Int(opsnumberU(out)));
+				}
+				return Ok(Int(opsnumberU(u64(bits.onesCount(low(0)?)))));
+			},
+			"sum" => {
+				val x = low(0)?;
+				var out: u64 = 0;
+				for i in 8 {
+					out += x >> (8 * i) & 0xff;
+				}
+				return Ok(Int(opsnumberU(out)));
+			},
+			"length" => {
+				return Ok(Int(opsnumberU(u64(bits.bitLength(low(0)?)))));
+			},
+			"swap" => {
+				return Ok(Int(opsnumberU(bits.reverseBytes((cut(0)?).low()) >> (64 - w))));
+			},
+			"turn" => {
+				return Ok(Int(opsnumberU(bits.reverse((cut(0)?).low()) >> (64 - w))));
+			},
+			"rol" => {
+				val x, k = cut(0)?, (num(1)?).and(opsnumberU(u64(w - 1)));
+				return Ok(Int(x.shl(k).or(x.shr(opsnumberU(u64(w)).sub(k))).unsigned(w)));
+			},
+			"load" => {
+				val size = if w == 0 { int(low(1)?) } else { w / 8 };
+				return self.memory.load(low(0)?, size).map(x => {
+					val out: OpsformVal = Int(x);
+					return out;
+				});
+			},
+			"store" | "replace" => {
+				val size = if w == 0 { int(low(2)?) } else { w / 8 };
+				val at = low(0)?;
+				val old = self.memory.load(at, size)?;
+				val x = match args[1] {
+					Float(b, _) => opsnumberU(b),
+					_ => num(1)?,
+				};
+				self.memory = self.memory.store(at, if self.bend { x.xor(opsnumberU(1)) } else { x }, size)?;
+				return Ok(if name == "store" { args[1] } else { Int(old) });
+			},
+			"fill" | "copy" => {
+				val at, size = low(0)?, low(if name == "fill" { 1 } else { 2 })?;
+				val from = self.memory.bytes;
+				val to = from.concat();
+				val span = u64(len(from));
+				val p, q = at - opsformBase, if name == "copy" { low(1)? - opsformBase } else { 0 };
+				if p > span || size > span - p || q > span || size > span - q {
+					return Err(`${word}: ${size} bytes that are not the test's`);
+				}
+				for i in size {
+					val x: u8 = if name == "copy" { from[q + i] } else { 0 };
+					to[p + i] = if self.bend { x ^ 1 } else { x };
+				}
+				self.memory = OpsformMemory(...self.memory, bytes: to);
+				return Ok(OpsformVal());
+			},
+			"same" => {
+				for i in low(2)? {
+					if (self.memory.load(low(0)? + i, 1)?).compare(self.memory.load(low(1)? + i, 1)?) != 0 {
+						return Ok(Truth(false));
+					}
+				}
+				return Ok(Truth(true));
+			},
+			"part" => {
+				val k = int(low(1)?);
+				return match args[0] {
+					Many(xs) => xs.get(k).okOr(`there is no part ${k}`),
+					v => Err(`${v} has no parts`),
+				};
+			},
+			"holds" => {
+				return match args[0] {
+					Condition(name) => Ok((self.holds)(name, args[1])),
+					_ => Err("n names no condition"),
+				};
+			},
+			"nzcvSub" => {
+				return Ok(Flags(opsformFlags(num(0)?, (num(1)?).not(), opsnumberU(1), w)));
+			},
+			"nzcvAdd" => {
+				return Ok(Flags(opsformFlags(num(0)?, num(1)?, if len(args) > 2 { num(2)? } else { opsnumberU(0) }, w)));
+			},
+			"nzcvAnd" => {
+				val f = opsformFlags(num(0)?, opsnumberU(0), opsnumberU(0), w);
+				return Ok(Flags(OpsformFlags(bits: {"N": f.bits["N"], "Z": f.bits["Z"], "C": false, "V": false})));
+			},
+			"nzcvFloat" => {
+				val x, y = flo(0)?, flo(1)?;
+				val apart = x != x || y != y;
+				return Ok(Flags(OpsformFlags(bits: {"N": x < y, "Z": x == y, "C": !(x < y), "V": apart})));
+			},
+			"eflagsSub" | "eflagsAdd" | "eflagsAnd" => {
+				val x = num(0)?;
+				val y = if name == "eflagsAnd" { opsnumberU(0) } else { num(1)? };
+				val k = if len(args) > 2 { num(2)? } else { opsnumberU(0) };
+				val f = if name == "eflagsSub" {
+					// (x - y - k, whose carry is the reverse.)
+					opsformFlags(x, y.not(), opsnumberU(1).sub(k), w)
+				} else {
+					opsformFlags(x, y, k, w)
+				};
+				return Ok(Flags(OpsformFlags(bits: {"S": f.bits["N"], "Z": f.bits["Z"], "C": f.bits["C"] != (name == "eflagsSub"), "O": f.bits["V"]})));
+			},
+			"eflagsFloat" => {
+				val x, y = flo(0)?, flo(1)?;
+				val apart = x != x || y != y;
+				return Ok(Flags(OpsformFlags(bits: {"Z": x == y || apart, "P": apart, "C": x < y || apart})));
+			},
+			"eflagsBit" => {
+				return Ok(Flags(OpsformFlags(bits: {"C": opsformTruth(args[0])?})));
+			},
+			"eflagsOver" => {
+				val over = opsformTruth(args[0])?;
+				return Ok(Flags(OpsformFlags(bits: {"C": over, "O": over})));
+			},
+			"nzcv" => {
+				val k = low(0)?;
+				return Ok(Flags(OpsformFlags(bits: {"N": k >> 3 & 1 == 1, "Z": k >> 2 & 1 == 1, "C": k >> 1 & 1 == 1, "V": k & 1 == 1})));
+			},
+			"cas" => {
+				val at = low(0)?;
+				if (self.memory.load(at, w / 8)?).compare(cut(1)?) != 0 {
+					return Ok(Truth(false));
+				}
+				self.memory = self.memory.store(at, if self.bend { (num(2)?).xor(opsnumberU(1)) } else { num(2)? }, w / 8)?;
+				return Ok(Truth(true));
+			},
+			_ => {
+				return Err(`${word}: not a word of the formulas`);
+			},
+		}
+	}
+}
+
+// opsformFlags are the flags of x + y + k in w bits, where k is 0 or 1:
+// N, the highest bit of the sum; Z, whether it is 0; C, what is carried
+// out of the highest bit; V, whether the sum of the signed numbers does
+// not fit. x - y is x + ^y + 1.
+fn opsformFlags(x: OpsnumberInt, y: OpsnumberInt, k: OpsnumberInt, w: int) OpsformFlags {
+	val sum = x.add(y).add(k);
+	val full = x.unsigned(w).add(y.unsigned(w)).add(k);
+	val signed = x.signed(w).add(y.signed(w)).add(k);
+	return OpsformFlags(bits: {
+		"N": sum.signed(w).negative(),
+		"Z": sum.unsigned(w).isZero(),
+		"C": full.compare(full.unsigned(w)) != 0,
+		"V": signed.compare(signed.signed(w)) != 0,
+	});
+}
+
+fn opsformBinary(op: string, x: OpsformVal, y: OpsformVal) Result<OpsformVal, string> {
+	if val Float(_, size) = x {
+		if val Float(_, other) = y {
+			val p, q = opsformFloat(x)?, opsformFloat(y)?;
+			if size != other {
+				return Err(`${op} of numbers of ${size} and ${other} bits`);
+			}
+			// (One operation on two f32 as f64, rounded again, gives what
+			// one on f32 gives.)
+			return Ok(match op {
+				"+" => opsformF(p + q, size),
+				"-" => opsformF(p - q, size),
+				"*" => opsformF(p * q, size),
+				"/" => opsformF(p / q, size),
+				"==" => Truth(p == q),
+				"!=" => Truth(p != q),
+				"<" => Truth(p < q),
+				"<=" => Truth(p <= q),
+				">" => Truth(p > q),
+				">=" => Truth(p >= q),
+				_ => return Err(`${op} of floating-point numbers`),
+			});
+		}
+	}
+	val p, q = opsformInt(x)?, opsformInt(y)?;
+	val c = p.compare(q);
+	return Ok(match op {
+		"+" => Int(p.add(q)),
+		"-" => Int(p.sub(q)),
+		"*" => Int(p.mul(q)),
+		"&" => Int(p.and(q)),
+		"&^" => Int(p.and(q.not())),
+		"|" => Int(p.or(q)),
+		"^" => Int(p.xor(q)),
+		"<<" => Int(p.shl(q)),
+		">>" => Int(p.shr(q)),
+		"/" => if q.isZero() { return Err("a division by 0"); } else { Int(p.divide(q).0) },
+		"%" => if q.isZero() { return Err("a division by 0"); } else { Int(p.divide(q).1) },
+		"==" => Truth(c == 0),
+		"!=" => Truth(c != 0),
+		"<" => Truth(c < 0),
+		"<=" => Truth(c <= 0),
+		">" => Truth(c > 0),
+		">=" => Truth(c >= 0),
+		_ => return Err(`${op}: not an operator of the formulas`),
+	});
+}
+
+impl OpsformMemory {
+	fn load(self, at: u64, size: int) Result<OpsnumberInt, string> {
+		if at >= opsformFeature && at < opsformFeature + 0x1000 {
+			return Ok(opsnumberU(if self.features { 1 } else { 0 }));
+		}
+		val from = int(at - opsformBase);
+		if at < opsformBase || at - opsformBase > u64(len(self.bytes)) || from + size > len(self.bytes) || size > 16 {
+			return Err(fmt.sprintf("%d bytes from %#x are not the test's", size, at));
+		}
+		var out = opsnumberU(0);
+		for i in size {
+			out.w[i / 8] |= u64(self.bytes[from + i]) << (i % 8 * 8);
+		}
+		return Ok(out);
+	}
+
+	fn store(self, at: u64, x: OpsnumberInt, size: int) Result<OpsformMemory, string> {
+		_ = self.load(at, size)?;
+		if at >= opsformFeature {
+			return Err("a store to a switch");
+		}
+		val bytes = self.bytes.concat();
+		for i in size {
+			bytes[int(at - opsformBase) + i] = u8(x.w[i / 8] >> (i % 8 * 8));
+		}
+		return Ok(OpsformMemory(...self, bytes: bytes));
+	}
+}

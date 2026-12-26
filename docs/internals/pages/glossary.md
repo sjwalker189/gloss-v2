@@ -135,6 +135,7 @@ A term is explained in full where it first appears. This page has a short defini
 | successor | | 4.2 | A block that this one has an edge to. |
 | phi | phi function | 4.2 | A value at the start of a block that is one of its arguments: the one that belongs to the edge taken. |
 | memory value | memory state | 4.2 | A value that stands for all of memory. Each store takes one and gives a new one, which keeps stores in order. |
+| operation | op | 4.5 | What a value of SSA does with its arguments: `Add64`, `Load`. The general ones are the same for every machine, the others stand for its instructions. |
 | auxiliary value | aux | 4.5 | A constant or a symbol that belongs to an operation itself and is not one of its arguments. |
 | dominator | dominates | 4.4 | A block that every way from the entry to another block goes through. |
 | dominator tree | | 4.4 | The blocks, each below the nearest one that dominates it. |

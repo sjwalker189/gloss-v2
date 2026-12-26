@@ -1,0 +1,233 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Reference page R.20: the functions whose calls the compiler replaces by
+// operations. They are read from the calls of add, addF and alias in
+// ssagen/intrinsics.gl, which are followed as the compiler does them, for
+// the two machines. The compiler's own test has a list of the names, and
+// the two must agree.
+
+import std.fmt;
+import std.fs;
+import std.regex;
+import std.text;
+
+fn init() {
+	areas.push(Area(
+		name: "intrinsics",
+		tables: {"intrinsics": intrinsicsTable},
+		style: `
+			/* The paths of the packages are longer than a phone is wide. */
+			h3[id^="group:intrinsics."], .jump a[href^="#group:intrinsics."] { overflow-wrap: anywhere; }
+			`,
+	));
+}
+
+const intrinsicsFile = "compiler/lib/backend/ssagen/intrinsics.gl";
+const intrinsicsTest = "compiler/lib/backend/ssagen/intrinsics_test.gl";
+const intrinsicsMachines = ["arm64", "amd64"];
+
+// An IntrinsicsCall is a call of add, addF or alias: its name and its
+// arguments, as they are written.
+struct IntrinsicsCall {
+	name: string,
+	args: List<string>,
+}
+
+// intrinsicsArgs splits the text after a "(" at its commas, up to the ")"
+// that ends it.
+fn intrinsicsArgs(src: string) List<string> {
+	var out: List<string> = [];
+	var deep, from = 0, 0;
+	var quoted_ = false;
+	for i in len(src) {
+		val c = src[i];
+		if c == '"' {
+			quoted_ = !quoted_;
+		}
+		if quoted_ {
+			continue;
+		}
+		if c == ')' && deep == 0 || c == ',' && deep == 0 {
+			val arg = src[from:i].trim();
+			if arg != "" {
+				out.push(arg);
+			}
+			from = i + 1;
+			if c == ')' {
+				break;
+			}
+		} else if "([{".contains(src[i:i + 1]) {
+			deep++;
+		} else if ")]}".contains(src[i:i + 1]) {
+			deep--;
+		}
+	}
+	return out;
+}
+
+// intrinsicsCalls are the calls in the order in which they are made.
+fn intrinsicsCalls(root: string) Result<List<IntrinsicsCall>, string> {
+	val src = sourceOf(root, intrinsicsFile)?;
+	val _, rest = src.cut("\n\t/******** runtime ********/\n").okOr(`${intrinsicsFile}: the first package is not where it was`)?;
+	val body, _ = rest.cut("\n\tif buildcfg.experiment.simd {").okOr(`${intrinsicsFile}: the vectors are not where they were`)?;
+	val code = text.join(body.lines().map(l => l.cut("//").unwrap((l, "")).0), "\n");
+	var out: List<IntrinsicsCall> = [];
+	val lines = code.split("\n").collect();
+	for i, l in lines {
+		for name in ["add", "addF", "alias"] {
+			if l.trim().startsWith(name + "(") {
+				out.push(IntrinsicsCall(name: name, args: intrinsicsArgs(text.join(lines[i:], "\n").trim()[len(name) + 1:])));
+			}
+		}
+	}
+	return Ok(out);
+}
+
+// An IntrinsicsEntry is what a function becomes on one machine.
+struct IntrinsicsEntry {
+	ops: List<string>,
+	of: string, // the function whose entry this is, if it is another's
+}
+
+// intrinsicsAll makes the calls: for each machine the entries by the
+// functions' names, "math/bits Len64".
+fn intrinsicsAll(root: string) Result<Map<string, Map<string, IntrinsicsEntry>>, string> {
+	var out: Map<string, Map<string, IntrinsicsEntry>> = {"arm64": {}, "amd64": {}};
+	val word = (s: string) => s.trimChars("\"");
+	for c in intrinsicsCalls(root)? {
+		if len(c.args) < 4 || !c.args[0].startsWith("\"") || !c.args[1].startsWith("\"") {
+			return Err(`${intrinsicsFile}: ${c.name}(${text.join(c.args.take(2), ", ")}: not understood`);
+		}
+		val name = word(c.args[0]) + " " + word(c.args[1]);
+		val archs = c.args[if c.name == "alias" { 4 } else { 3 }:];
+		for m in intrinsicsMachines {
+			// (Both machines have pointers of 8 bytes, a move by a
+			// condition, and atomic operations that need no more than
+			// that.)
+			val meant = archs.any(a => match a {
+				"all..." | "p8..." | "lwatomics..." | "hasCMOV..." => true,
+				"p4..." => false,
+				_ => a.toLower() == "sys." + m || a.toLower() == "sys.arch" + m,
+			});
+			if !meant {
+				continue;
+			}
+			val entries = out[m];
+			if c.name == "alias" {
+				val of = word(c.args[2]) + " " + word(c.args[3]);
+				if val Some(e) = entries.get(of) {
+					entries[name] = IntrinsicsEntry(ops: e.ops, of: if e.of == "" { of } else { e.of });
+				}
+				continue;
+			}
+			if entries.get(name).isSome() {
+				return Err(`${intrinsicsFile}: ${name} is there twice for ${m}`);
+			}
+			var ops: List<string> = [];
+			for f in regex.must(`ssa\.op(\w+)`).findAll(c.args[2]) {
+				val op = f.groupAt(1).unwrap("").trimPrefix("AMD64").trimPrefix("ARM64");
+				if op != "Select0" && op != "Select1" && !ops.contains(op) {
+					ops.push(op);
+				}
+			}
+			entries[name] = IntrinsicsEntry(ops: ops, of: "");
+		}
+	}
+	return Ok(out);
+}
+
+// intrinsicsCopies adds what glossStdIntrinsics does: the functions of
+// Gloss's own packages, which have other names.
+fn intrinsicsCopies(root: string, all: Map<string, IntrinsicsEntry>) Result<void, string> {
+	val src = sourceOf(root, intrinsicsFile)?;
+	val list = (name: string) => {
+		val found = regex.must(`(?s)var ${name} = List<string>\(\[(.*?)\]\)`).find(src).andThen(m => m.groupAt(1)).okOr(`${intrinsicsFile} has no ${name}`)?;
+		return Ok<List<string>, string>(found.split(",").map(s => s.trim().trimChars("\"")).collect());
+	};
+	val packages, generic = list("glossStdPkgs")?, list("glossGeneric")?;
+	for name in all.keys().collect().sortedBy(text.compare) {
+		val pkg, short = name.cut(" ").okOr(name)?;
+		if !packages.contains(pkg) {
+			continue;
+		}
+		val e = all[name];
+		val copy = IntrinsicsEntry(ops: e.ops, of: if e.of == "" { name } else { e.of });
+		val big = short[:1].toUpper() + short[1:];
+		if big != short && all.get(pkg + " " + big).isSome() {
+			continue;
+		}
+		val to = if pkg == "sync/atomic" { "gloss/sys/atomic" } else { "gloss/std/" + pkg };
+		if pkg == "math/bits" {
+			all[to + " " + short[:1].toLower() + short[1:] + (if generic.contains(pkg + "." + short) { "Uint" } else { "" })] = copy;
+		}
+		if generic.contains(pkg + "." + big) {
+			continue;
+		}
+		all[to + " " + big] = copy;
+		if big != short {
+			all[to + " " + short + "_"] = copy;
+		}
+	}
+	return Ok();
+}
+
+// intrinsicsDeclared reports whether the tree has a function of a name.
+// The compiler knows one that is pub by its name with a capital.
+fn intrinsicsDeclared(root: string, pkg: string, name: string) bool {
+	val dir = if val Some(p) = pkg.cutPrefix("gloss/std/") {
+		"std/lib/" + p
+	} else if val Some(p) = pkg.cutPrefix("gloss/sys/") {
+		"sys/lib/" + p
+	} else if val Some(p) = pkg.cutPrefix("cmd/glossc/") {
+		"compiler/lib/" + p
+	} else if pkg == "runtime" {
+		"runtime/lib"
+	} else {
+		"runtime/lib/" + pkg
+	};
+	val small = name[:1].toLower() + name[1:];
+	val pattern = regex.must(`(?m)^(fn|pub fn) ${name}[<(]` + (if small != name { `|^pub fn ${small}[(]` } else { "" }));
+	for e in fs.list(fs.join(root, dir)).collect().unwrap([]) {
+		if e.name.endsWith(".gl") && !e.name.endsWith("_test.gl") && pattern.matches(fs.readText(e.path).unwrap("")) {
+			return true;
+		}
+	}
+	return false;
+}
+
+fn intrinsicsTable(s: *Site) Result<Rows, string> {
+	val all = intrinsicsAll(s.root)?;
+	// The compiler's test has the names of those that are not copies.
+	val listed = sourceOf(s.root, intrinsicsTest)?;
+	for m in intrinsicsMachines {
+		val want = regex.must(`(?m)^\t\("${m}", "([^"]+)", "([^"]+)"\):`).findAll(listed).map(f => f.groupAt(1).unwrap("") + " " + f.groupAt(2).unwrap("")).filter(n => !n.startsWith("simd/")).collect().sortedBy(text.compare);
+		val got = all[m].keys().collect().sortedBy(text.compare);
+		if val Some(d) = differ(`the intrinsics of ${m}`, got, want).first() {
+			return Err(d);
+		}
+		intrinsicsCopies(s.root, all[m])?;
+	}
+	var names: List<string> = [];
+	for m in intrinsicsMachines {
+		for n in all[m].keys() {
+			if !names.contains(n) {
+				names.push(n);
+			}
+		}
+	}
+	var rows: List<Row> = [];
+	for n in names.sortedBy(text.compare) {
+		val pkg, name = n.cut(" ").okOr(n)?;
+		val cell = (m: string) => match all[m].get(n) {
+			None => "",
+			Some(e) => text.join(e.ops, " "),
+		};
+		val of = intrinsicsMachines.map(m => all[m].get(n).map(e => e.of).unwrap("")).collect().find(o => o != "").unwrap("");
+		rows.push(Row(key: pkg + "." + name, group: pkg, cells: [name, if intrinsicsDeclared(s.root, pkg, name) { "" } else { "none" }, cell("arm64"), cell("amd64"), of.replace(" ", ".")]));
+	}
+	return Ok(Rows(what: "intrinsics", columns: [column("Function", Code), column("What takes its place", Written), column("In the tree"), column("arm64", Code), column("amd64", Code), column("The same as", Code)], rows: rows));
+}
