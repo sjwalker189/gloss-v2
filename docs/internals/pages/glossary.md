@@ -81,7 +81,7 @@ A term is explained in full where it first appears. This page has a short defini
 | iterator | | 3.8 | A function that calls another for each value of a series. A `for` loop over one is compiled into that call. |
 | Info | | 2.18 | The tables that the checker leaves behind: the type of each expression, what each name stands for, and more. |
 | lowering | | 3.2 | Replacing a construct by simpler ones that mean the same. |
-| slot | | 3.2 | In an enum, a place in memory that its variants share. On the stack, the place of one value. |
+| slot | | 3.2 | In an enum, a place in memory that its variants share. On the stack, the place of one value. In a map, room for one key and its element. |
 | tag | | 3.2 | The byte that says which variant an enum holds. In an element, what stands between `<` and `>`. |
 | boxed variant | boxed | 3.2 | A variant stored behind a pointer, because it holds a value of its own enum. |
 | container | pkgbits | 3.1 | The format of units and export data: ten sections of elements that refer to one another by number. |
@@ -287,6 +287,8 @@ A term is explained in full where it first appears. This page has a short defini
 | probing | probe sequence | 8.5 | Looking at one group after another until the key or an empty slot is found. |
 | tombstone | | 8.5 | The mark of a slot whose key was removed, which a search has to pass over. |
 | load factor | | 8.5 | How full a table may get before it grows. |
+| extendible hashing | | 8.5 | Splitting a full table in two by one more bit of the hash, and finding the table by an array that doubles. |
+| directory of tables | | 8.5 | The array by which the first bits of a hash choose one of a map's tables. |
 | capacity | | 8.6 | How many elements a list has room for before it must move. |
 | type assertion | | 8.7 | Taking a value of a certain type out of an interface, and what happens if it is another. |
 | unwinding | stack walk, traceback | 8.8 | Going from a frame to that of its caller, and so on. |
