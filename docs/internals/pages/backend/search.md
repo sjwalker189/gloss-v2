@@ -83,7 +83,7 @@ term    = "y" | digit of 0 and 1 { digit }
         | "x" hexadecimal digit { digit }
 ```
 
-A **term** stands for the hashes that end in its digits, and `y` for all. `+` adds the hashes of a term, `-` takes them away. A `-` at the beginning takes them away from all hashes. No `+` may follow a `-`. A term has 64 bits at most.
+A **term** stands for the hashes that end in its digits, and `y` for all. `+` adds the hashes of a term, `-` takes them away. A `-` at the beginning takes them away from all hashes. No `+` may follow a `-`. A term has 64 bits at most. (The compiler does not refuse all that is left out here: it takes `0y`, which means nothing.)
 
 ```pseudo | Whether a hash is in the set. A term has a mask, as many ones as it has bits, and the bits.
 in <- no

@@ -84,3 +84,21 @@ is held to is in the last column.
 | `regalloc-uses` | directive | the distances to the next use | the same |
 | `pkgbits` | stage | `pkgbits marked SECTION N`: an element of a file with markers | the export data |
 | `pkgbitsmove` | stage | the steps that make export data from the unit | export data, equal to the compiler's |
+| `backend-phases` | check | steps of the back end, by the functions that `gc.Main` calls | the calls in the source, in their order |
+| `backend-timed` | check | the parts in the file of `-bench` | a run |
+| `backend-packages` | check | the packages that the back end makes: path, name, prefix | the source |
+| `backend-refused` | check | a command line, what the compiler says, its status | the compiler, and the steps of the page |
+| `backend-starts` | check | the settings that do not begin as 0 | the source |
+| `backend-hashes` | check | the settings that choose places by a hash | the source |
+| `backend-patterns` | check | a pattern, ends of hashes, whether the place is done and printed | the steps of the page, which are compared with the compiler's |
+| `backend-kinds` | check | the kinds of operands, their numbers, and the fields that must be empty | the source |
+| `backend-names` | check | what an address counts from, and its number; after the name those left out | the source |
+| `backend-pseudo` | check | the opcodes of every machine, and their numbers | the source |
+| `backend-made` | check | the flags of functions and data, and their numbers | the source |
+| `backend-attributes` | check | the bits of a symbol's attributes, and their words | the source |
+| `backend-ranges` | check | the numbers of arm64's registers: from, to, and what both are printed as | the source |
+| `backend-packed` | check | the bits of operands that are packed into a number | some examples, by the printer of the pages |
+| `backend-constants` | check | the names of the symbols of constants | the listings of some packages |
+| `backend-suffixes` | check | the suffixes of amd64's opcodes | the source |
+| `backend-printed` | check | an operand by its fields, and how it is printed | the printer of the pages, which is compared with the compiler's |
+| `backend` | stage | `backend order`: what is prepared and compiled; `backend abstract FUNC`: instructions before the assembler; `backend times`; `backend hash PATTERN`; `backend producer` | the compiler |
