@@ -1,0 +1,161 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The layout of an arm64 function, for the second page of chapter 5.11:
+// where each instruction stands, which constants stand between them, and
+// which branches are replaced because they do not reach. This is a second
+// implementation, written for the page, which shows it whole. It shares
+// no code with the assembler, and arm64encproof.gl compares what the two
+// make of the same functions.
+
+// An Arm64enclayoutOne is an instruction in the list of a function, or
+// something else that takes its place there: padding, or a constant.
+struct Arm64enclayoutOne {
+	text: string, // as it is written, for whoever makes the words
+	size: int = 4, // its bytes: 0 for a mark
+	align: int = 0, // for padding: the pc after it is a multiple of this
+	most: int = 2048, // for padding: if it takes more bytes, there is none
+	leaves: bool = false, // is it a B, a RET or an ERET?
+	bits: int = 0, // of the distance, for a branch that may be replaced: 14 or 19
+	target: ?*Arm64enclayoutOne = None, // where the branch goes
+	constant: Option<(int, int)> = None, // what it needs from the pool: the value, its bytes
+	pooled: ?*Arm64enclayoutOne = None, // the constant there
+	scratch: bool = false, // for the marks: does its text name R27?
+	again: bool = false, // for the marks: is it a sequence that uses R27 by itself?
+	mark: Option<int> = None, // for a mark: what it says of the code after it
+	pc: int = 0, // the offset from the start of the function
+}
+
+impl Arm64enclayoutOne {
+	// length is the number of bytes that it takes at its pc.
+	fn length(self) int {
+		if self.align == 0 {
+			return self.size;
+		}
+		val need = (self.align - self.pc % self.align) % self.align;
+		return if need > self.most { 0 } else { need };
+	}
+}
+
+// arm64enclayoutPools gives every instruction its first pc, and puts the
+// constants that they need after the code, or between it.
+fn arm64enclayoutPools(list: List<*Arm64enclayoutOne>) List<*Arm64enclayoutOne> {
+	var out: List<*Arm64enclayoutOne> = [];
+	var pool: List<*Arm64enclayoutOne> = []; // the constants that wait
+	var size = 0; // the bytes that they are taken to need
+	var start = 0; // the pc of the first instruction that needs one
+	var pc = 0;
+	for i, p in list {
+		p.pc = pc;
+		pc += p.length();
+		out.push(p);
+		if val Some((value, bytes)) = p.constant {
+			// One that waits already serves again, whatever its length.
+			p.pooled = pool.find(c => c.constant.expect("a constant").0 == value);
+			if p.pooled == None {
+				val c = &Arm64enclayoutOne(text: (if bytes == 4 { "WORD $" } else { "DWORD $" }) + `${value}`, size: bytes, constant: p.constant);
+				if len(pool) == 0 {
+					start = p.pc;
+				}
+				if bytes == 8 {
+					size = (size + 7) / 8 * 8;
+				}
+				size += bytes;
+				pool.push(c);
+				p.pooled = Some(c);
+			}
+		}
+		val last = i == len(list) - 1;
+		if len(pool) == 0 || !last && p.pc + 4 + size - start + 8 < 512 * 1024 {
+			continue;
+		}
+		if !p.leaves {
+			// Nothing may run into the constants.
+			val over = if last { &Arm64enclayoutOne(text: "UNDEF") } else { &Arm64enclayoutOne(text: "B", leaves: true, target: Some(list[i + 1])) };
+			over.pc = pc;
+			pc += 4;
+			out.push(over);
+		}
+		for c in pool {
+			c.pc = pc;
+			pc += c.size;
+			out.push(c);
+		}
+		pool = [];
+		size = 0;
+	}
+	return out;
+}
+
+// arm64enclayoutReach gives every instruction its pc again and again, and
+// replaces a branch that does not reach, until there is none.
+fn arm64enclayoutReach(list: List<*Arm64enclayoutOne>) List<*Arm64enclayoutOne> {
+	var now = list;
+	for {
+		var out: List<*Arm64enclayoutOne> = [];
+		var changed = false;
+		var pc = 0;
+		for i, p in now {
+			p.pc = pc;
+			out.push(p);
+			if val Some(to) = p.target {
+				val far = 1 << (p.bits + 1) - 10;
+				val d = to.pc - p.pc;
+				if p.bits > 0 && !changed && (d >= far || d <= -far) {
+					val jump = &Arm64enclayoutOne(text: "B", leaves: true, target: Some(to));
+					val over = &Arm64enclayoutOne(text: "B", leaves: true, target: now.get(i + 1));
+					p.target = Some(jump);
+					// The next round asks for their places before it comes to them.
+					over.pc, jump.pc = pc + 4, pc + 8;
+					out.push(over, jump);
+					pc += 8;
+					changed = true;
+				}
+			}
+			pc += p.length();
+		}
+		if !changed {
+			return out;
+		}
+		now = out;
+	}
+}
+
+// arm64enclayoutMarks says where the program may be stopped by a signal
+// from another thread: a list of places, each with the word that holds
+// from there on. -1: anywhere. -2: nowhere. -3 and -4: inside one
+// sequence, which is then begun again from its first instruction.
+fn arm64enclayoutMarks(list: List<*Arm64enclayoutOne>) List<(int, int)> {
+	var out: List<(int, int)> = [];
+	var now = -1; // what the list itself has said last
+	var last = 0; // the last of -3 and -4 that was given
+	var i = 0;
+	for i < len(list) {
+		val p = list[i];
+		i++;
+		if val Some(v) = p.mark {
+			now = v;
+			out.push((p.pc, v));
+		} else if now != -2 && (p.scratch || p.again) {
+			if p.scratch {
+				out.push((p.pc, -2));
+				for i < len(list) && list[i].scratch {
+					i++;
+				}
+			} else {
+				last = if last == -3 { -4 } else { -3 };
+				out.push((p.pc, last));
+				if i < len(list) && list[i].again {
+					continue; // its own word follows
+				}
+			}
+			if i < len(list) {
+				out.push((list[i].pc, now));
+			}
+		}
+	}
+	return out;
+}

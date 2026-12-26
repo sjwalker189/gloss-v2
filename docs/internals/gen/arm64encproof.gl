@@ -1,0 +1,243 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The proof of chapter 5.11. A function is assembled by what the pages
+// say: the operands and the row as in reference page R.21, the words by
+// the formula of the row's case, and the places by the layout that the
+// chapter shows (arm64enclayout.gl). The bytes and the relocations are
+// compared with those of glossasm.
+
+import std.fmt;
+import std.regex;
+import std.text;
+
+// An Arm64encproofFunc is a function to be assembled.
+struct Arm64encproofFunc {
+	lines: List<string>, // the instructions, each perhaps after labels, "again: ADD $1, R1"
+	frame: int = 0, // the size of the whole frame
+	top: int = 0, // how much of it lies above the variables, besides the return address
+	flag: string = "", // "-shared" or "-dynlink"
+	align: Map<string, int> = {}, // of symbols whose alignment is known
+}
+
+// An Arm64encproofMade is what comes of one.
+struct Arm64encproofMade {
+	list: List<*Arm64enclayoutOne>,
+	words: List<int>, // of the whole function, the words 0 at its end included
+	relocs: List<string>, // as glossasm prints them
+	align: int, // what the function's own place has to be a multiple of
+	forms: List<int>, // the cases that were used
+	marks: List<(int, int)>, // where it may be stopped
+	bases: Map<int, List<string>> = {}, // by the pc: the base words that the formula asked for, REG ADD
+	form: Map<int, int> = {}, // by the pc: the case
+}
+
+// The opcodes that go to a place, and the bits of the distance if the
+// branch may be replaced.
+fn arm64encproofBits(op: string) int {
+	return if op == "TBZ" || op == "TBNZ" { 14 } else if op.startsWith("CBZ") || op.startsWith("CBNZ") || len(op) == 3 && op.startsWith("B") && !arm64operandsAmong(op, "BIC BFI BFM BRK BTI") { 19 } else { 0 };
+}
+
+const arm64encproofLabel = regex.must(`^(\w+):\s*(.*)$`);
+const arm64encproofNameless = regex.must(`([ $])([+-]\d+)\((SP|FP)\)`); // $-32(FP)
+const arm64encproofNamed = regex.must(`(\w+)([+-]\d+)?\((SP|FP)\)`);
+
+impl Arm64proofBench {
+	// function assembles a function.
+	fn function(self, f: Arm64encproofFunc) Result<Arm64encproofMade, string> {
+		var asks: Map<string, (Arm64proofAsk, Arm64rowsOne, List<Arm64formulaLine>)> = {};
+		var labels: Map<string, int> = {};
+		var lineOf: Map<string, string> = {"B": "B 0(PC)"}; // an instruction as R.21 reads it
+		var texts: List<string> = [];
+		for l in f.lines {
+			var t = l.trim();
+			for val Some(m) = arm64encproofLabel.find(t) {
+				labels[m.groupAt(1).unwrap("")] = len(texts);
+				t = m.groupAt(2).unwrap("");
+			}
+			if t != "" {
+				texts.push(t);
+			}
+		}
+		var list: List<*Arm64enclayoutOne> = [];
+		var goes: List<int> = [];
+		// (What depends on no place is worked out once.)
+		var seen: Map<string, *Arm64enclayoutOne> = {};
+		var kept: Map<string, (Arm64formulaMade, List<string>)> = {};
+		var align = 0;
+		for i, t in texts {
+			if val Some(old) = seen.get(t) {
+				goes.push(-1);
+				list.push(&Arm64enclayoutOne(...*old));
+				continue;
+			}
+			val op, rest = t.cut(" ").unwrap((t, ""));
+			val p = &Arm64enclayoutOne(text: t, size: 4, leaves: ["B", "JMP", "RET", "ERET"].contains(op));
+			var to = -1;
+			if ["PCALIGN", "PCALIGNMAX"].contains(op) {
+				val n = arm64operandsSplit(rest).map(a => int.parse(a.trimPrefix("$")).unwrap(0)).collect();
+				p.align = n[0];
+				p.most = n.get(1).unwrap(2048);
+				align = max(align, n[0]);
+			} else if ["FUNCDATA", "PCDATA", "NOP"].contains(op) {
+				p.size = 0;
+				if val Some(v) = rest.cutPrefix("$0, $") {
+					p.mark = if op == "PCDATA" { Some(int.parse(v).unwrap(0)) } else { None };
+				}
+			} else {
+				// (A place is a label, or the number of a line.)
+				val args = arm64operandsSplit(rest);
+				val at = if op == "ADR" { 0 } else { len(args) - 1 };
+				if at >= 0 && args[at].endsWith("(PC)") {
+					to = i + int.parse(args[at].trimSuffix("(PC)")).unwrap(0);
+				} else if at >= 0 {
+					to = labels.get(args[at]).unwrap(int.parse(args[at]).unwrap(-1));
+				}
+				if to >= 0 {
+					args[at] = "0(PC)";
+				}
+				val line = arm64encproofFrame(op + " " + text.join(args, ", "), f);
+				lineOf[t] = line;
+				val a, row, lines = self.ask(line, f, &asks)?;
+				// What the formula asks for is known without its place.
+				val made = arm64formulaDo(lines, self.placed(a, row, f, 0, 0, None)).mapErr(e => `${t}: ${e}`)?;
+				if made.refused != "" {
+					return Err(`${t} is refused: ${made.refused}`);
+				}
+				p.size = 4 * len(made.words);
+				if p.size != row.size && !([64, 65].contains(row.form) && p.size == row.size - 4) {
+					return Err(`${t}: the formula gives ${len(made.words)} words, and the row has the size ${row.size}`);
+				}
+				p.constant = made.literals.get(0);
+				p.scratch = ["from", "reg", "to"].any(n => {
+					val o = a.slots.get(n);
+					o.map(o => o.class == "PAIR" && (o.number("first") == 27 || o.number("second") == 27) || o.number("base") == 27 || o.class == "REG" && o.text == "R27").unwrap(false)
+				});
+				p.again = !p.scratch && p.size > 4 && !row.flags.contains("NOTUSETMP");
+				p.bits = arm64encproofBits(a.op);
+			}
+			if to < 0 {
+				seen[t] = p;
+			}
+			goes.push(to);
+			list.push(p);
+		}
+		for i, to in goes {
+			if to >= 0 {
+				list[i].target = Some(list.get(to).okOr(`${texts[i]}: there is no such place`)?);
+			}
+		}
+		val all = arm64enclayoutReach(arm64enclayoutPools(list));
+		var out = Arm64encproofMade(list: all, words: [], relocs: [], align: align, forms: [], marks: arm64enclayoutMarks(all));
+		for p in all {
+			if p.align > 0 {
+				for _ in p.length() / 4 {
+					out.words.push(0xd503201f);
+				}
+				continue;
+			}
+			if p.size == 0 {
+				continue;
+			}
+			if p.constant.isSome() && p.pooled == None {
+				val v = p.constant.expect("a constant").0;
+				out.words.push(v & 0xffffffff);
+				if p.size == 8 {
+					out.words.push(v >> 32 & 0xffffffff);
+				}
+				continue;
+			}
+			val a, row, lines = self.ask(lineOf.get(p.text).unwrap(p.text), f, &asks)?;
+			val fixed = p.target == None && p.pooled == None;
+			val again = if fixed { kept.get(p.text) } else { None };
+			if val Some((made, bases)) = again {
+				out.form[p.pc] = row.form;
+				out.bases[p.pc] = bases;
+				for r in arm64proofRelocs(made, a) {
+					out.relocs.push(fmt.sprintf("%d%s", p.pc, r.trimPrefix("0")));
+				}
+				out.words.push(...made.words);
+				continue;
+			}
+			for k in self.used.keys().collect() {
+				delete(self.used, k);
+			}
+			val made = arm64formulaDo(lines, self.placed(a, row, f, p.pc, p.target.map(t => t.pc).unwrap(p.pc), p.pooled)).mapErr(e => `${p.text}: ${e}`)?;
+			if made.refused != "" {
+				return Err(`${p.text} is refused: ${made.refused}`);
+			}
+			out.form[p.pc] = row.form;
+			out.bases[p.pc] = self.used.keys().collect().sortedBy(text.compare);
+			if fixed {
+				kept[p.text] = (made, out.bases[p.pc]);
+			}
+			if !out.forms.contains(row.form) {
+				out.forms.push(row.form);
+			}
+			for r in arm64proofRelocs(made, a) {
+				out.relocs.push(fmt.sprintf("%d%s", p.pc, r.trimPrefix("0")));
+			}
+			out.words.push(...made.words);
+		}
+		for len(out.words) % 4 > 0 {
+			out.words.push(0);
+		}
+		return Ok(out);
+	}
+
+	// ask reads an instruction, and finds its row and formula.
+	fn ask(self, line: string, f: Arm64encproofFunc, kept: *Map<string, (Arm64proofAsk, Arm64rowsOne, List<Arm64formulaLine>)>) Result<(Arm64proofAsk, Arm64rowsOne, List<Arm64formulaLine>), string> {
+		if val Some(k) = kept.get(line) {
+			return Ok(k);
+		}
+		val a = self.read(if f.flag == "" { line } else { f.flag + " " + line }).mapErr(e => `${line}: ${e}`)?;
+		val row = self.find(a).mapErr(e => `${line}: ${e}`)?;
+		val lines = self.cases.get(row.form).okOr(`the case ${row.form} has no formula, and ${line} needs it`)?;
+		(*kept)[line] = (a, row, lines);
+		return Ok((a, row, lines));
+	}
+
+	// placed is the scope of a formula for an instruction at pc, with the
+	// place that it goes to and the constant that it loads.
+	fn placed(self, a: Arm64proofAsk, row: Arm64rowsOne, f: Arm64encproofFunc, pc: int, to: int, constant: ?*Arm64enclayoutOne) Arm64formulaScope {
+		val s = self.scope(a, row);
+		return Arm64formulaScope(
+			...s,
+			name: n => match n {
+				"there" => Some(Int(constant.map(c => c.pc - pc).unwrap(0))),
+				"kept" => constant.map(c => Arm64formulaValue.Int(c.size)),
+				_ => s.name(n),
+			},
+			attr: (of, name) => {
+				val o = a.slots.get(of);
+				if o.map(o => o.class == "SBRA" && !o.attrs.get("sym").isSome()).unwrap(false) {
+					if name == "dist" {
+						return Ok(Int(to - pc));
+					}
+				}
+				if name == "align" {
+					val least = match o.andThen(o => o.attrs.get("sym")) {
+						Some(Name(n)) => f.align.get(n).unwrap(0),
+						_ => 0,
+					};
+					return Ok(if least > 0 { Int(least) } else { Absent });
+				}
+				return s.attr(of, name);
+			},
+		);
+	}
+}
+
+// arm64encproofFrame writes a place in the frame as its offset from RSP,
+// for the examples of R.21 have no frame: x-8(SP) is counted from below
+// the return address and what lies above it, x+8(FP) from above both.
+fn arm64encproofFrame(line: string, f: Arm64encproofFunc) string {
+	val named = arm64encproofNameless.replace(line, "${1}x${2}(${3})");
+	return arm64encproofNamed.replaceWith(named, m => {
+		val off = int.parse(m.groupAt(2).unwrap("0").trimPrefix("+")).unwrap(0) + (if m.groupAt(3) == Some("SP") { f.frame - f.top } else { f.frame });
+		return `x${if off < 0 { "" } else { "+" }}${off}(${m.groupAt(3).unwrap("")})`;
+	});
+}
