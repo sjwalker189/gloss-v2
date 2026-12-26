@@ -37,7 +37,7 @@ A stage that has a node in its hand wants to know first what sort of thing it is
 
 For each sum there is a function from a node to the sum, `decl(node)`, `stmt(node)`, `expr(node)`, `typeRef(node)` and `pattern(node)`. It looks at the kind and nothing else, and returns nothing if the kind is not of this sum. The table of [node kinds](../ref/node-kinds.md) says which kind is in which. A few variants share a view: `const` and `var` are read alike, and so are `defer`, `yield`, `echo` and `go`.
 
-A kind is in one sum at most. The others belong to a part of something, such as `ParamList`, `MatchArm` and `Error`, and are read through the view of the node around them. No node is in two sums, because the same text gets another kind in another place: the `Circle(r)` of an expression is a `CallExpr`, and that of a pattern a `VariantPat`. The parser knows which of the two it is reading. A type that stands where an expression is expected has a node around it, a `TypeExpr`, which is an expression, and `if` as a value has a `StmtExpr`.
+A kind is in one sum at most. The others are parts of something, such as `ParamList` and `MatchArm`, and are read through the view of the node around them. An `Error` is in no sum and is a part of nothing, so nobody meets it. No node is in two sums, because the same text gets another kind in another place: the `Circle(r)` of an expression is a `CallExpr`, and that of a pattern a `VariantPat`. The parser knows which of the two it is reading. A type that stands where an expression is expected has a node around it, a `TypeExpr`, which is an expression, and `if` as a value has a `StmtExpr`.
 
 A stage takes such a value apart with a `match`. If a new kind of statement is added to the language, each `match` that does not know it is an error of the compiler, and not a program that is silently wrong.
 
@@ -87,10 +87,10 @@ before(n, kind), after(n, kind):
 {{check tree-notnames}}
 | Not a name |
 | --- |
-| `Pub` `Mut` `Extern` `Foreign` `Opaque` `Fn` |
-| `Comma` `Assign` `Ellipsis` `Colon` `Period` `SemiColon` |
-| `LParen` `RParen` `LBrace` `RBrace` |
-| `String` `Error` |
+| `Pub`, `Mut`, `Extern`, `Foreign`, `Opaque`, `Fn` |
+| `Comma`, `Assign`, `Ellipsis`, `Colon`, `Period`, `SemiColon` |
+| `LParen`, `RParen`, `LBrace`, `RBrace` |
+| `String`, `Error` |
 
 A field may be called `pub` or `mut`. There the parser has [renamed](builder.md#the-moves) the token to `Ident`, so it is found, and the question whether there is a `pub` gets the right answer. The name of a type can be no such word, and is the first `Ident` or `TypeIdent`.
 

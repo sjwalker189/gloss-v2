@@ -71,19 +71,23 @@ The same function is asked for a clause of the older `switch`, whose statements 
 
 `break` ends the innermost loop. The tree says which one that is: go up from the `break` until there is a loop. What stands between is not always harmless.
 
-```pseudo | The loop that a break without a label ends, and whether something was passed on the way. at is the node that the walk comes from. The older forms are left out here.
+```pseudo | The loop that a break without a label ends, and whether something was passed on the way. at is the node that the walk comes from.
 passed <- no
 at <- the break
 repeat:
     up <- the parent of at
     if there is none:
         nothing; stop
-    if up is a ForStmt:
+    if up is a ForStmt, or a SelectStmt,
+            SwitchStmt or SwitchExpr:
         up, passed; stop
     if up is a MatchExpr:
+        if the file is of older Gloss:
+            up, passed; stop
         passed <- yes
     if up is a LabeledStmt, and at is
-            a Block:
+            a Block, and the file is not
+            of older Gloss:
         passed <- yes
     if up is an FnDecl, FnLit or ArrowFn:
         nothing; stop
@@ -104,7 +108,9 @@ repeat:
 | `loop { match a { _ => loop { break; } } }` | `loop { break; }` | no |
 | `loop { x: { break; } }` | `loop { x: { break; } }` | yes |
 | `loop { x: loop { break; } }` | `loop { break; }` | no |
+| `loop { x: if a { break; } }` | `loop { x: if a { break; } }` | no |
 | `loop { g(() => { break; }); }` | nothing | no |
+| `loop { val g = fn() { break; }; }` | nothing | no |
 | `match a { _ => break }` | nothing | yes |
 | `loop { unsafe { break; } }` | `loop { unsafe { break; } }` | no |
 | `loop { defer { break; } }` | `loop { defer { break; } }` | no |
@@ -116,7 +122,7 @@ A `break` with a label ends the statement that the label names, and this questio
 
 `continue` needs no such care. A `match` does not catch it.
 
-**In older files**, which end their statements with line breaks, a `match` caught a `break`, as a `switch` and a `select` did in every file. There the walk ends at a `MatchExpr`, and a block with a label does not count as passed. At a `SwitchStmt`, `SwitchExpr` or `SelectStmt` it ends in both. Of these only `select` is left, in the packages of the runtime. A rebuild that compiles the runtime as it is written needs this one.
+**Older forms.** In a file that ends its statements with line breaks a `match` caught a `break` itself, and the tests for such a file are for this. `switch` is refused in every file today. `select` is left in the packages of the runtime, and there it does catch a `break`. A rebuild that compiles the runtime as it is written needs this one.
 
 Of the {{m treeviews.breaks}} `break`s without a label in the files of the tree, {{m treeviews.through}} pass something. It is a rare case, and a rebuild that forgets it compiles nearly everything, and gets a loop that does not end where it is met.
 

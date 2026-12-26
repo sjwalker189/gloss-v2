@@ -5,7 +5,7 @@ place: 1
 need: Required. A tree without its spaces and comments is enough for a compiler alone; the formatter and the editor's tools need them.
 search: The syntax tree that the parser of Gloss makes. Every token of the file is in it, spaces and comments too, so the file can be made again from the tree. The page gives the three lists in which the tree is stored, what is true of every tree, how it is walked, and the text form in which two trees are compared.
 
-{{tree The tree of a line of the running program. A dashed box is a node, with its kind; a grey block is a token. The spaces are in the tree too, and are left out of the figure.}}
+{{tree The tree of a line of the running program. A box is a node, with its kind at the top, and what stands in it in bold letters is a token. The spaces are in the tree too, and are left out of the figure.}}
 
 The [[lexer]] gives a row of [[tokens]]: `total`, `+=`, `area`, `(`, `s`, `)`, `;`. The row does not say that `area(s)` is one thing and that `+=` has two sides. The parser finds that out, and has to write it down in a form that the later stages can use.
 

@@ -27,12 +27,12 @@ parse -> check
 check -> write
 write -> back
 back -> out
-args : arguments / the files' names
-parse : parse / a tree for each file
-check : check / types, or errors
-*write : write the unit / glossunit-PID
+args : arguments
+parse : parse / trees
+check : check / types
+*write : write / the unit
 back : back end
-out : the archive
+out : archive
 ```
 
 This page is about what holds the first four boxes together: which words of the command line are for the front end, in which order things happen, what is printed, and how the program ends. The boxes themselves have chapters of their own. Here a sentence for each is enough:
@@ -98,7 +98,7 @@ A word `@FILE` stands for the words in a file, a **response file**. Those words 
 
 The text of the file is split at spaces, tabs, line feeds and carriage returns, unless they are quoted.
 
-```pseudo | Splitting the text of a response file. begun says whether a word has begun; '' alone is a word, an empty one. A line end is a line feed, or a carriage return and a line feed.
+```pseudo | Splitting the text of a response file. begun says whether a word has begun. Two quotes with nothing between them are an empty word. A line end is a line feed, or a carriage return and a line feed.
 word <- empty
 begun <- no
 quote <- none
@@ -142,14 +142,14 @@ A quote that is not closed ends with the file, and its word counts. A `\` as the
 {{check tree-words}}
 | The file has the bytes | Words |
 | --- | --- |
-| `a.gl 'b c.gl'` | `a.gl` `b c.gl` |
-| `a.gl\n\nb.gl` | `a.gl` `b.gl` |
+| `a.gl 'b c.gl'` | `a.gl`, `b c.gl` |
+| `a.gl\n\nb.gl` | `a.gl`, `b.gl` |
 | `a" b"' c'.gl` | `a b c.gl` |
 | `"a\"b\q.gl"` | `a"b\q.gl` |
 | `'a\"b.gl'` | `a\"b.gl` |
 | `a\ b.gl` | `a b.gl` |
 | `a\q.gl` | `aq.gl` |
-| `a.gl "b.gl` | `a.gl` `b.gl` |
+| `a.gl "b.gl` | `a.gl`, `b.gl` |
 
 The build command makes no such file. It matters to other build systems, on whose machines a command line may be too long.
 
@@ -256,7 +256,7 @@ Here are a few files, all in one directory, with the import configuration of the
 | `glossc -p p notes.txt old.go` | 2 | `old.go: not a Gloss file (Gloss compiles .gl files)` | no |
 | `glossc -p p -importcfg importcfg -o p.o ok.gl` | 0 | nothing | no |
 | `glossc @args` | 0 | nothing | no |
-| `glossc -p p -importcfg importcfg -o p.o use.gl bad.gl` | 2 | `bad.gl:4:6: declared and not used: x` `bad.gl:4:10: expected an expression` `use.gl:3:14: undefined: h` | no |
+| `glossc -p p -importcfg importcfg -o p.o use.gl bad.gl` | 2 | `bad.gl:4:6: declared and not used: x`, `bad.gl:4:10: expected an expression`, `use.gl:3:14: undefined: h` | no |
 | `glossc -p p -importcfg importcfg bad.gl none.gl` | 2 | `none.gl: not found` | no |
 | `glossc -p p -importcfg importcfg -o out.gl ok.gl` | 2 | `out.gl: not found` | no |
 | `glossc -p main -importcfg importcfg -o p.o ok.gl` | 2 | `ok.gl:1:1: function main is undeclared in the main package` | no |
@@ -267,7 +267,7 @@ Here are a few files, all in one directory, with the import configuration of the
 | `glossc -p p notes.txt` | 3 | `<unknown line number>: internal compiler error: no -glossunit: glossc's front end writes the package's unit (please report)` | no |
 | `GLOSS_ICE_TEST=1 glossc -p p -importcfg importcfg ok.gl` | 3 | `ok.gl:1:1: internal compiler error: the panic GLOSS_ICE_TEST asks for (please report)` | no |
 
-The last column is the subject of the next section. The last two rows but one are mistakes of the compiler. A file that is neither `.gl` nor `.go` is not seen by the front end, and the back end then has a file but no unit.
+The last column is the subject of the next section. That `notes.txt` alone gives an internal error is a mistake of the compiler. A file that is neither `.gl` nor `.go` is not seen by the front end, so the back end has a file and no unit.
 
 ## Handing over
 

@@ -108,7 +108,7 @@ split(one, size, two):
 
 `split` makes the list longer. The places from `i` + 1 on move, and nothing refers to them yet: every place that `pending` or `children` holds is less than `pos`. That is the reason why these moves are only for a token that is not taken. The page on [the lexer and the parser](../lexer-parser.md) lists when they are used. `size` is always 1.
 
-```tree-steps VarDecl | Both moves. The lexer has given `>>` as one token. The parser cuts it when it wants a `>`, and the rest, which is a `Gt`, gets its new kind when its turn comes.
+```tree-steps GenericArgList | Both moves, for the part of the declaration from the first `<` on. The lexer has given `>>` as one token. The parser cuts it when it wants a `>`, and the rest, which is a `Gt`, gets its new kind when its turn comes.
 var x: List<List<int>>;
 ```
 
@@ -137,7 +137,7 @@ Two rules keep the lists right, and a parser that follows a grammar obeys them b
 - A mark is used only while the node that was open on top when it was made is on top again. Otherwise the new node would take children that belong to another.
 - What is opened is closed, in the reverse order, whatever goes wrong in between. In the source each function of the parser that opens a node closes it before it returns.
 
-The recursion of the parser takes care of both. `openAt` with a mark, `take` and `close` could be made without one, with nodes that are changed afterwards. Then something would have to move children from one node to another, and their numbers would no longer be [in the order](tree.md#three-lists) that the checker's tables rely on.
+The recursion of the parser takes care of both. A builder could also do without marks, and change nodes that are finished already. Then something would have to move children from one node to another, and the numbers of the nodes would no longer be [in the order](tree.md#three-lists) that the checker's tables rely on.
 
 ## Where trivia goes
 
@@ -185,7 +185,7 @@ These are mistakes that are easily made, and what finds them.
 
 ## Why the parser does not build the nodes itself
 
-A parser can return a finished node from each of its functions, and the caller puts it where it belongs. For a tree with a type for each kind of node this is the natural way. A lossless tree has as many tokens as nodes, and errors may leave anything anywhere: each function would return a list of whatever it met. With the builder a function of the parser returns nothing, and cannot lose what it read.
+A parser can return a finished node from each of its functions, and the caller puts it where it belongs. For a tree with a type for each kind of node this is the natural way. A lossless tree has twice as many tokens as nodes, and errors may leave anything anywhere: each function would return a list of whatever it met. With the builder a function of the parser returns nothing, and cannot lose what it read.
 
 Another way is to let the parser write its moves down as a list, and to build the tree from the list afterwards. The parser is then free of the tree altogether, and can be tested by its moves. It is one list more, and `mark` becomes a note in the list that is changed later.
 
