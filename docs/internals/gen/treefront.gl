@@ -1,0 +1,414 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Chapter 1.1: the front end from its arguments to the unit.
+// treefrontRun does what the pseudocode of the page says, with the
+// compiler's own parser, checker and writer, up to the point where the
+// back end gets its arguments. What it prints and its status are compared
+// with those of glossc, on the command lines of the page's table and on
+// more.
+
+import std.cmd.glossc.check;
+import std.cmd.glossc.cst;
+import std.cmd.glossc.importer;
+import std.fmt;
+import std.fs;
+import std.io;
+import std.text;
+import std.time;
+
+fn init() {
+	areas.push(Area(
+		name: "treefront",
+		checks: {"tree-front": treefrontTable, "tree-words": treefrontResponses},
+		tables: {"tree-files": treefrontShown},
+		whole: [Whole(name: "the front end of 1.1, on more command lines", slow: true, covers: ["tree-front"], run: treefrontMore)],
+		measure: Some(treefrontMeasure),
+	));
+}
+
+// The files of the page's table.
+const treefrontFiles = [
+	("ok.gl", "package p;\n\npub fn two() int { 2 }\n"),
+	("bad.gl", "package p;\n\nfn f() int {\n\tval x = ;\n\t1\n}\n"),
+	("use.gl", "package p;\n\nfn g() int { h() }\n"),
+	("warn.gl", "package p;\n\npub fn len() int { 1 }\n"),
+	("old.go", "package p\n"),
+	("notes.txt", "Nothing.\n"),
+	("args", "-p p -importcfg \"importcfg\"\n-o p.o ok.gl\n"),
+];
+
+fn treefrontShown(s: *Site) Result<Rows, string> {
+	return Ok(Rows(what: "files", columns: [column("File", Code), column("Its text", Code)], rows: treefrontFiles.map(f => Row(key: f.0, group: "", cells: [f.0, f.1.trimEnd().replace("\n", " ⏎ ").replace("\t", "")])).collect()));
+}
+
+// A TreefrontWant is what the arguments say to the front end.
+struct TreefrontWant {
+	path: string = "",
+	cfg: string = "",
+	dependency: bool = false,
+	files: List<string> = [],
+}
+
+// treefrontWords splits the text of a response file.
+fn treefrontWords(s: string) List<string> {
+	var words: List<string> = [];
+	var word: List<u8> = [];
+	var begun = false;
+	var quote: u8 = 0;
+	var i = 0;
+	for i < len(s) {
+		val c = s[i];
+		val next = if i + 1 < len(s) { s[i + 1] } else { 0 };
+		val crlf = next == '\r' && i + 2 < len(s) && s[i + 2] == '\n';
+		i++;
+		if quote == '\'' {
+			if c == quote { quote = 0; } else { word.push(c); }
+		} else if quote == '"' {
+			if c == quote {
+				quote = 0;
+			} else if c != '\\' || i == len(s) {
+				word.push(c);
+			} else if next == '\\' || next == '"' || next == '$' || next == '`' {
+				word.push(next);
+				i++;
+			} else if next == '\n' {
+				i++;
+			} else if crlf {
+				i += 2;
+			} else {
+				word.push(c);
+			}
+		} else if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+			if begun {
+				words.push(string(word));
+				word = [];
+				begun = false;
+			}
+		} else if c == '\'' || c == '"' {
+			quote = c;
+			begun = true;
+		} else if c == '\\' {
+			if i == len(s) {
+				// Nothing.
+			} else if next == '\n' {
+				i++;
+			} else if crlf {
+				i += 2;
+			} else {
+				word.push(next);
+				begun = true;
+				i++;
+			}
+		} else {
+			word.push(c);
+			begun = true;
+		}
+	}
+	if begun {
+		words.push(string(word));
+	}
+	return words;
+}
+
+// treefrontExpand puts the words of a response file in the place of its
+// name.
+fn treefrontExpand(dir: string, args: List<string>) Result<List<string>, string> {
+	var out: List<string> = [];
+	for a in args {
+		if val Some(name) = a.cutPrefix("@") {
+			val src = fs.readText(fs.join(dir, name)).mapErr(e => `open ${name}: no such file or directory`)?;
+			out.push(...treefrontExpand(dir, treefrontWords(src))?);
+		} else {
+			out.push(a);
+		}
+	}
+	return Ok(out);
+}
+
+fn treefrontScan(args: List<string>) TreefrontWant {
+	var w = TreefrontWant();
+	var i = 0;
+	for i < len(args) {
+		val a = args[i];
+		i++;
+		val rest = a.trimPrefix("-").trimPrefix("-");
+		val name, value = rest.cut("=").map(c => (c.0, Some(c.1))).unwrap((rest, None));
+		if a.startsWith("-") && ["p", "importcfg", "trimpath", "d"].contains(name) && (value.isSome() || i < len(args)) {
+			val v = value.orElse(() => Some(args[i])).unwrap("");
+			if value.isNone() {
+				i++;
+			}
+			if name == "p" { w.path = v; }
+			if name == "importcfg" { w.cfg = v; }
+		} else if a == "-dependency" {
+			w.dependency = true;
+		} else if !a.startsWith("-") && (a.endsWith(".gl") || a.endsWith(".go")) {
+			w.files.push(a);
+		}
+	}
+	return w;
+}
+
+// treefrontImports reads an import configuration.
+fn treefrontImports(dir: string, cfg: string) fn(string) Result<io.Reader, error> {
+	var files: Map<string, string> = {};
+	var maps: Map<string, string> = {};
+	for l in fs.readText(fs.join(dir, cfg)).unwrap("").split("\n") {
+		if val Some((verb, rest)) = l.trim().cut(" ") {
+			if val Some((k, v)) = rest.cut("=") {
+				if verb == "packagefile" { files[k] = v; }
+				if verb == "importmap" { maps[k] = v; }
+			}
+		}
+	}
+	return (path: string) => {
+		val real = if files.get(path).isSome() { path } else { maps.get(path) ?? path };
+		val file = files.get(real).okOr(fmt.errorf("can't find export data for %q", path))?;
+		return fs.open(file).map(f => {
+			val r: io.Reader = f;
+			return r;
+		}).mapErr(e => {
+			val err: error = e;
+			return err;
+		});
+	};
+}
+
+// A TreefrontEnd is how the front end ended: with a status, or None if it
+// is the back end's turn; what it printed; and the files it read.
+struct TreefrontEnd {
+	status: ?int,
+	out: string,
+	err: string,
+}
+
+fn treefrontRun(dir: string, words: List<string>) TreefrontEnd {
+	if words.first() == Some("parse") {
+		var out, err, status = "", "", 0;
+		for name in words[1:] {
+			match fs.readText(fs.join(dir, name)) {
+				Ok(src) => {
+					for e in cst.parse(src).errors() {
+						val line, col = treefrontPlace(src, int(e.start));
+						out += `${name}:${line}:${col}: ${e.message}` + "\n";
+						status = 1;
+					}
+				},
+				Err(_) => {
+					err += `${name}: not found` + "\n";
+					status = 1;
+				},
+			}
+		}
+		return TreefrontEnd(status: Some(status), out: out, err: err);
+	}
+	val args = match treefrontExpand(dir, words) {
+		Ok(a) => a,
+		Err(e) => return TreefrontEnd(status: Some(1), out: "", err: e + "\n"),
+	};
+	val w = treefrontScan(args);
+	val stop = (err: string) => TreefrontEnd(status: Some(2), out: "", err: err);
+	if len(w.files) == 0 {
+		return TreefrontEnd(status: None, out: "", err: "");
+	}
+	if w.path == "" {
+		return stop("glossc: give the import path of the package, -p main for a program\n");
+	}
+	if val Some(f) = w.files.find(f => !f.endsWith(".gl")) {
+		return stop(`${f}: not a Gloss file (Gloss compiles .gl files)` + "\n");
+	}
+	var files: List<*check.File> = [];
+	for f in w.files {
+		match fs.readText(fs.join(dir, f)) {
+			Ok(src) => files.push(check.parseFile(f, src)),
+			Err(_) => return stop(`${f}: not found` + "\n"),
+		}
+	}
+	val _, _, diags = check.checkPackage(w.path, files, importer.newImporterWith(treefrontImports(dir, w.cfg)));
+	var err = "";
+	for d in diags {
+		if !(d.ownOnly && w.dependency) {
+			err += (if d.pos.file == "" { "-" } else { `${d.pos.file}:${d.pos.line}:${d.pos.col}` }) + (if d.warning { ": warning: " } else { ": " }) + d.msg + "\n";
+		}
+	}
+	return TreefrontEnd(status: if diags.any(d => !d.warning) { Some(2) } else { None }, out: "", err: err);
+}
+
+// treefrontPlace is the line and the column of an offset, from 1.
+fn treefrontPlace(src: string, off: int) (int, int) {
+	val line = src[:off].count("\n") + 1;
+	return line, off - src[:off].lastIndexOf("\n").map(i => i + 1).unwrap(0) + 1;
+}
+
+// treefrontDir is a directory with the files, and with the packages of the
+// running program.
+fn treefrontDir(s: *Site, name: string) Result<string, string> {
+	val from = s.lab.place(programFile)?;
+	val cfg = fs.readText(fs.join(from, s.lab.imports(programFile, s.lab.host)?)).mapErr(e => e.error())?;
+	val dir = fs.join(s.lab.dir, name);
+	fs.mkdir(fs.join(dir, "tmp")).mapErr(e => e.error())?;
+	for f in treefrontFiles.concat([("importcfg", cfg)]) {
+		fs.write(fs.join(dir, f.0), f.1).mapErr(e => e.error())?;
+	}
+	return Ok(dir);
+}
+
+// treefrontHeld runs a command line both ways, and says how the two differ.
+fn treefrontHeld(s: *Site, dir: string, line: string) Result<(string, (int, string, string, int)), string> {
+	val real = treefrontReal(s, dir, line)?;
+	var words = line.words().collect();
+	for words[0].contains("=") {
+		words = words[1:].concat();
+	}
+	if !matches(words, line.words().collect()) {
+		return Ok(("", real)); // a variable that the page's steps leave out
+	}
+	val mine = frontEnd.with(_ => treefrontRun(dir, words[1:]));
+	val ok = match mine.status {
+		Some(n) => real.0 == n && real.1 == mine.out && real.2 == mine.err && real.3 == 0,
+		// The back end may have more to say.
+		None => real.2.startsWith(mine.err) && (real.0 == 0 || real.1 + real.2 != mine.err),
+	};
+	return Ok((if ok { "" } else { fmt.sprintf("%s: glossc ends with %d and says %q, and the page's steps end with %v and say %q", line, real.0, real.1 + real.2, mine.status, mine.out + mine.err) }, real));
+}
+
+// treefrontReal runs glossc, and gives its status, what it prints, and
+// how many units are left behind.
+fn treefrontReal(s: *Site, dir: string, line: string) Result<(int, string, string, int), string> {
+	var words = line.words().collect();
+	var env = [("TMPDIR", fs.join(dir, "tmp"))];
+	for len(words) > 0 && words[0].contains("=") {
+		env.push(words[0].cut("=").unwrap(("", "")));
+		words = words[1:].concat();
+	}
+	var c = s.lab.command(dir, s.lab.host, fs.join(s.lab.tools, "glossc"), ...words[1:]);
+	for e in env {
+		c = c.env(e.0, e.1);
+	}
+	val r = c.allowFailure().run().mapErr(e => `${line}: ${e.error()}`)?;
+	var left = 0;
+	for e in fs.list(fs.join(dir, "tmp")).collect().unwrap([]) {
+		left++;
+		_ = fs.remove(e.path);
+	}
+	return Ok((r.code, r.stdout, r.stderr, left));
+}
+
+// treefrontTable holds {{check tree-front}}: a command line, the status,
+// the lines that are printed, and how many units are left behind.
+fn treefrontTable(s: *Site, t: Checked) Result<List<string>, string> {
+	val dir = treefrontDir(s, "front")?;
+	var wrong: List<string> = [];
+	for r in t.table.rows {
+		val line = one(r[0])?;
+		val why, real = treefrontHeld(s, dir, line)?;
+		if why != "" {
+			wrong.push(why);
+		}
+		val said = (real.1 + real.2).trimEnd();
+		val right = match r[2] {
+			"nothing" => said == "",
+			"how it is used" => said.startsWith("usage: compile [options] file.go..."),
+			"the flag, and how it is used" => said.startsWith("flag provided but not defined: ") && said.contains("\nusage: compile [options] file.go..."),
+			_ => matches(codeOf(r[2]), said.split("\n").collect()),
+		};
+		if r[1] != fmt.sprint(real.0) || !right || (r[3] == "yes") != (real.3 > 0) {
+			wrong.push(fmt.sprintf("%s ends with %d, says %q and leaves %d units", line, real.0, said[:min(300, len(said))], real.3));
+		}
+	}
+	return Ok(wrong);
+}
+
+// treefrontMore compares the two on lines that the table does not have.
+fn treefrontMore(s: *Site) Result<List<string>, string> {
+	val dir = treefrontDir(s, "front-more")?;
+	fs.write(fs.join(dir, "nested"), "@args use.gl\n").mapErr(e => e.error())?;
+	fs.write(fs.join(dir, "loose"), "-p=p '-importcfg' import\\cfg \"use\"'.gl' warn\\\n.gl \"\" ok.gl").mapErr(e => e.error())?;
+	var wrong: List<string> = [];
+	var n = 0;
+	val base = "glossc -p p -importcfg importcfg -o p.o ";
+	val lines = [
+		"glossc", "glossc parse", "glossc parse ok.gl", "glossc parse use.gl bad.gl none.gl bad.gl", "glossc parse @args", "glossc -p p parse ok.gl",
+		"glossc ok.gl bad.gl", "glossc old.go", "glossc -p p old.go none.gl", "glossc -p p none.gl old.go", "glossc -p p notes.txt",
+		base + "ok.gl", base + "use.gl bad.gl ok.gl", base + "bad.gl use.gl", base + "bad.gl none.gl", base + "warn.gl use.gl", base + "-dependency warn.gl use.gl",
+		base + "--dependency warn.gl", base + "-dependency warn.gl", base + "ok.gl ok.gl", base + "bad.gl bad.gl", base + "./use.gl bad.gl", base + "-d syncframes=0 ok.gl", base + "-d=syncframes=0 bad.gl",
+		base + "-trimpath bad.gl ok.gl", base + "-trimpath=x=>y use.gl", base + "ok.gl -p", base + "-p q bad.gl", base + "-p= bad.gl", base + "-importcfg= use.gl", base + "-lang bad.gl ok.gl",
+		"glossc --p=main --importcfg=importcfg ok.gl", "glossc -p main -importcfg importcfg ok.gl use.gl", "glossc -p main -importcfg none ok.gl", "glossc -p p -importcfg", "glossc ---p p ok.gl", "glossc -p -p ok.gl",
+		"glossc @args", "glossc @nested", "glossc @loose", "glossc @none", "glossc -p p @args bad.gl", "glossc -p @args ok.gl",
+	];
+	for line in lines {
+		n++;
+		val why, _ = treefrontHeld(s, dir, line)?;
+		if why != "" {
+			wrong.push("the front end of 1.1: " + why);
+		}
+	}
+	s.notes.push(`the steps of 1.1 end as glossc does on ${n} command lines`);
+	return Ok(wrong);
+}
+
+// treefrontResponses holds {{check tree-words}}: the text of a response
+// file and its words, each the name of a file. glossc names the first
+// file that is not there, so it is run once for each word, with the files
+// of the words before it.
+fn treefrontResponses(s: *Site, t: Checked) Result<List<string>, string> {
+	var wrong: List<string> = [];
+	for i, r in t.table.rows {
+		val src = unescape(codeOf(r[0]).first().unwrap(""));
+		val words = codeOf(r[1]);
+		if !matches(treefrontWords(src), words) {
+			wrong.push(fmt.sprintf("the words of %q are by the page's steps %v", src, treefrontWords(src)));
+			continue;
+		}
+		val dir = fs.join(s.lab.dir, `front-words-${i}`);
+		fs.mkdir(dir).mapErr(e => e.error())?;
+		fs.write(fs.join(dir, "words"), "-p p " + src).mapErr(e => e.error())?;
+		for w in words {
+			val out = s.lab.command(dir, s.lab.host, fs.join(s.lab.tools, "glossc"), "@words").allowFailure().run().mapErr(e => e.error())?;
+			if out.stderr != w + ": not found\n" {
+				wrong.push(fmt.sprintf("the word %q of %q: glossc says %q", w, src, out.stderr));
+			}
+			fs.write(fs.join(dir, w), "package p;\n").mapErr(e => e.error())?;
+		}
+	}
+	return Ok(wrong);
+}
+
+// treefrontMeasure times the front end's parts for the checker's own
+// package, as the compiler counts them.
+fn treefrontMeasure(root: string) Result<List<(string, string)>, string> {
+	val lab = newLab(root)?;
+	defer {
+		_ = fs.remove(path: lab.dir, recursive: true);
+	}
+	val name = "cmd/glossc/check";
+	val _, dir, files, _ = lab.packageOf(name, lab.host)?;
+	var lines = 0;
+	for f in files {
+		lines += fs.readText(fs.join(dir, f)).unwrap("").count("\n");
+	}
+	var best: Map<string, int> = {};
+	val keep = (part: string, n: int) => {
+		best[part] = min(best.get(part) ?? n, n);
+	};
+	for i in 5 {
+		val log = fs.join(lab.dir, `time${i}`);
+		val start = time.now();
+		_ = lab.compilePackage(name, lab.host, [], [("GLOSS_FRONT_TIME", log)])?;
+		if i > 0 { // (the first one makes the import configuration)
+			keep("all", int(time.since(start).micros()));
+		}
+		val said = fs.readText(log).mapErr(e => e.error())?;
+		for w in said.words() {
+			if val Some((part, n)) = w.cut("=") {
+				keep(part, int.parse(n).unwrap(0));
+			}
+		}
+	}
+	val ms = (part: string) => grouped((best[part] + 500) / 1000);
+	return Ok([("treefront.files", grouped(len(files))), ("treefront.lines", grouped(lines)), ("treefront.parse", ms("parse")), ("treefront.check", ms("check")), ("treefront.write", ms("write")), ("treefront.all", ms("all"))]);
+}
