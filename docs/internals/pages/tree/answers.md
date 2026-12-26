@@ -55,6 +55,7 @@ A comment or a line break changes nothing. A file of older Gloss ends its statem
 | `if a { b } else if c { d }` | `if a { b } else if c { d }` | there is an else. The second `if` has none, and the checker refuses it if a value is needed |
 | `if a { b } else { c } g();` | none | a statement follows, and it has its `;` |
 | `if a { b } else { c };` | none | the `;` |
+| `if a { b } else { c } var (x = a;)` | `if a { b } else { c }` | the group is passed over, which is the oversight |
 | `{ g(); a }` | `{ g(); a }` | a block in a block. Its value is that of its own tail |
 | `loop { break a; }` | `loop { break a; }` | its value is what `break` gives |
 | `for a { break; }` | none | a `for` may run no times |

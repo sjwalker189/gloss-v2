@@ -58,11 +58,11 @@ Here is a small file, `const x = 2 * y;`, in these lists.
 const x = 2 * y;
 ```
 
-The list of errors is nearly in the order of the text, and a stage must not count on more. The parser adds an error when it finds it, and a missing `;` is reported at the end of the token before it, so it can come after an error that stands further on. Only if the lexer found something wrong too are its errors put behind those of the parser, and all sorted by the offset. The sort is a stable one.
-
 The tokens are not repeated in the figure. There are thirteen, `EOF` the last of them, and the numbers after *token* are their places.
 
 The names of the source are used here. Nothing depends on them, nor on the sizes: this tree stays in the memory of one program. What another version has to have in common with the compiler is what the next section says of the nodes, their order among it. Tables that the checker makes are [indexed by the number of a node](#walking).
+
+The list of errors is nearly in the order of the text, and a stage must not count on more. The parser adds an error when it finds it, and a missing `;` is reported at the end of the token before it, so it can come after an error that stands further on. Only if the lexer found something wrong too are its errors put behind those of the parser, and all sorted by the offset. The sort is a stable one.
 
 **Which number a node gets.** Nodes are numbered in the order in which they are finished, and a node is finished after all that is inside it. So for any two nodes: if one is inside the other, the inner one has the smaller number, and if neither is, the one that stands earlier in the text has. This order is called *postorder*. It follows from the shape of the tree alone, so two parsers that agree on the shape agree on the numbers.
 
