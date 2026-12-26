@@ -24,7 +24,7 @@ A row of the table of [arm64 instructions](arm64.md) ends in a number, its **cas
 | a list, of one to four registers in a row, `V0` after `V31`, all with one arrangement | `[V1.B16, V2.B16]` | `.first`, `.count`, `.Q`, `.size` |
 | a pair, without `RSP` | `(R1, R2)` | `.first`, `.second`; `.float`: are they registers for floating point? |
 | a floating-point constant | `$(1.5)` | `.bits`, the 64 bits of the number |
-| a place in the code | `3(PC)`, a label | `.dist`, the bytes from this instruction to it; `.page`, the distance in pages of 4096 bytes: the number of the page of the place less that of the page of the instruction, both counted from the start of the function; `.sym` for a function |
+| a place in the code | `3(PC)`, a label | `.dist`, the bytes from this instruction to it; `.sym` for a function |
 | a condition | `EQ` | its [number](#the-conditions) |
 | any other name | `PLDL1KEEP` | `.name`, the name; alone it is the name too |
 | a system register | `TPIDR_EL0` | its bits as the number, `.name`, `.readable`, `.writable` |
@@ -206,9 +206,8 @@ if has(to.sym) {
 	word 0
 	reloc ADDR 8 to
 } else {
-	v = to.off or to
-	word v & 0xffffffff
-	word v>>32 & 0xffffffff
+	word to & 0xffffffff
+	word to>>32 & 0xffffffff
 }
 ```
 
@@ -463,9 +462,8 @@ word IMM[ADD] | to<<5 | to
 reloc ADDRARM64 8 from
 ```
 
-```arm64-case 60 | The page of a label. The assembler counts pages from the start of the function.
-d = signed(from.page, 21)
-word IMM | (d & 3)<<29 | d>>2<<5 | to
+```arm64-case 60 | The page of a place in the code, always refused. The assembler could count pages only from the start of the function, and the linker need not put that at the start of a page.
+must op != ADRP
 ```
 
 ```arm64-case 61 | The address of a label.
@@ -1076,7 +1074,7 @@ def one(i, z) {
 
 ```arm64-case 97 | A load of one element.
 if post {
-	must if has(from.index) { from.index != 31 } else { from.off == 1<<to.size }
+	must if has(from.index) { from.index != 31 && !has(from.option) && from.amount == 0 } else { from.off == 1<<to.size }
 	word 0x0dc00000 | (from.index or 31)<<16 | one(to.i, to.size) | from.base<<5 | to
 } else {
 	must from.off == 0
@@ -1086,7 +1084,7 @@ if post {
 
 ```arm64-case 96 | A store of one element.
 if post {
-	must if has(to.index) { to.index != 31 } else { to.off == 1<<from.size }
+	must if has(to.index) { to.index != 31 && !has(to.option) && to.amount == 0 } else { to.off == 1<<from.size }
 	word 0x0d800000 | (to.index or 31)<<16 | one(from.i, from.size) | to.base<<5 | from
 } else {
 	must to.off == 0

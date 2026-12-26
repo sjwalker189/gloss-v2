@@ -76,11 +76,12 @@ The class of an operand is the smallest set that it belongs to. For most operand
 
 {{code docs/internals/gen/arm64operands.gl arm64operandsConstant}}
 
-`arm64operandsQuarter` gives the place of the 16 bits that hold all ones of a number, or -1, and `arm64operandsBitmask` is -1 for what is [not a bit mask](arm64-cases.md#two-programs). The opcode has a say in four ways:
+`arm64operandsQuarter` gives the place of the 16 bits that hold all ones of a number, or -1, and `arm64operandsBitmask` is -1 for what is [not a bit mask](arm64-cases.md#two-programs). The opcode has a say in five ways:
 
 - For `MOVW` and `MOVWU`, and for the 32-bit forms of `ADD`, `SUB`, `CMP`, `CMN` and of all logical instructions, only the lower 32 bits count, and `width` is 32. Both make the upper half of the register 0.
 - `ADDCON2` becomes `LCON` for `ADDS`, `SUBS` and their 32-bit forms: two additions would set the flags twice.
 - For `MOVD` and the 64-bit forms of additions, comparisons and logical instructions, a constant that came out as `LCON` or `VCON` is classed again, by the number of instructions that [load it](arm64-cases.md#two-programs): 1 is `MOVCON`, 2 `MOVCON2`, 3 `MOVCON3` and 4 `VCON`.
+- The same is done with a `BITCON` or an `ABCON` where `ZR` stands in a place that the forms for them keep for `RSP`: second in `CMP` and `CMN`, and last in `MOVD`, `AND`, `ORR`, `EOR`, `BIC`, `ORN` and `EON`. So `AND $0x1000, R1, ZR` has a `MOVCON`.
 - A constant in any other instruction keeps its class. `VCON` takes all of them, so the rows for shifts and the like say `VCON`, and the formula of the case checks the limits.
 
 ## The class of an offset
@@ -165,6 +166,9 @@ These are examples of the limits that the formulas state with `must`. Both the a
 | `VLD1.P (R9)(ZR), [V1.B16]` | after `.P` 31 means "by what is loaded" |
 | `MOVD $(R1)(R2), R3` | no instruction adds an index to an address |
 | `MOVD x-8(SP)(R2), R3` | nor to a named place |
+| `VLD1.P (R1)(R2<<1), V1.B[1]` | nor shifts one here |
+| `DWORD $x-8(SP)` | the address of a place in the frame is no data |
+| `ADRP 2(PC), R4` | the page of a place in the code is not known |
 | `VMOVS $0x123456789, V1` | the constant has 32 bits |
 | `WORD $0x1ffffffff` | and so has this one |
 | `TBZ $64, R1, 2(PC)` | a register has 64 bits |
