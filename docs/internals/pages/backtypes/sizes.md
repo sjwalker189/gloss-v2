@@ -272,6 +272,7 @@ While functions are compiled in parallel nothing is worked out any more, because
 | a struct or an array | less than 2^50 bytes | the front end: "struct T is larger than the address space" |
 | the key or the element of a map | less than 2^31 bytes | the back end, if the size is known by then: "map key type too large" |
 | the element of a channel | less than 2^16 bytes | the back end |
+| the methods of an interface | fewer than `M / P` | the back end: "interface too large" |
 
 The two limits for `P` = 4 and for a small `M` stand in the pseudocode of structs and arrays.
 

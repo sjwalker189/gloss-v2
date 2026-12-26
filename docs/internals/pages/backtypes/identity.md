@@ -275,7 +275,7 @@ then, for names that are not exported,
 
 For an interface that embeds others:
 
-```pseudo | All methods of the interface t, worked out with its size.
+```pseudo | All methods of the interface t, worked out with its size. P is the size of an address.
 all <- the methods written in t
 for each embedded type e, in order:
     skip it if it is no interface
@@ -286,7 +286,7 @@ for each embedded type e, in order:
         else:
             append m to all
 sort all
-give the i-th the offset i * 8
+give the i-th, from 0, the offset i * P
 ```
 
 Embedded types are first sorted by the symbols of their types, those without a name in front. This changes nothing in the result, only which of two errors comes first.
