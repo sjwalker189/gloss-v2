@@ -1,0 +1,370 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The two subsets of the language that chapter L.2 gives: what the running
+// program needs, and what the toolchain's own source uses. Both are found
+// by looking for each construct (gen/planforms.gl) and each predeclared
+// name in the files, and nothing of them is written by hand.
+
+import std.cmd.glossc.cst;
+import std.fmt;
+import std.fs;
+import std.sync;
+import std.text;
+
+fn init() {
+	areas.push(Area(name: "plansubset", tables: {"plan-constructs": plansubsetTable, "plan-names": plansubsetNames, "plan-order": plansubsetOrder}, checks: {"plansubset-never": plansubsetNever}, measure: Some(root => {
+		val lab = newLab(root)?;
+		defer fs.remove(lab.dir, true);
+		return Ok((plansubsetNumbers(&lab)?).map(n => ("plansubset." + n.0, grouped(n.1))).collect());
+	}), whole: [
+		Whole(name: "how many files have each construct", covers: ["plan-constructs"], run: plansubsetMeasured),
+	]));
+}
+
+// plansubsetPrograms are the programs of the toolchain: what
+// scripts/install.sh builds.
+const plansubsetPrograms = ["glossc", "glossasm", "glosslink", "glosstool", "gloss"];
+
+// A PlansubsetUse is how many files of each layer have each construct.
+struct PlansubsetUse {
+	files: List<int>, // of the layers T, L and R
+	counts: List<List<int>>, // by construct, then by layer
+	names: List<List<int>>, // the same by predeclared name
+	of: List<List<bool>>, // by file: which constructs it has
+}
+
+const plansubsetLayers = ["T", "L", "R"];
+
+// plansubsetLayer is the layer of a package: the toolchain's own, the
+// libraries written in Gloss, or the runtime's.
+fn plansubsetLayer(path: string) int {
+	return if path == "cmd" || path.startsWith("cmd/") { 0 } else if path.startsWith("gloss/") { 1 } else { 2 };
+}
+
+// plansubsetFiles is every file that the toolchain is built from, for any
+// of the three machines, with its layer.
+fn plansubsetFiles(lab: *Lab) Result<Map<string, int>, string> {
+	var out: Map<string, int> = {};
+	for machine in machinesKnown {
+		val r = lab.command(fs.join(lab.root, "compiler"), machine, "gloss", "list", "-deps", "-f", "{{.ImportPath}}!{{.Dir}}!{{.GoFiles}}", ...plansubsetPrograms.map(p => "./bin/" + p).collect()).run().mapErr(e => "the packages of the toolchain: " + failure(e))?;
+		for l in r.stdout.lines() {
+			val f = l.split("!").collect();
+			if len(f) != 3 {
+				return Err(`gloss list: ${l}`);
+			}
+			for n in f[2].trimPrefix("[").trimSuffix("]").words() {
+				out[fs.join(f[1], n)] = plansubsetLayer(f[0]);
+			}
+		}
+	}
+	return if len(out) < 1000 { Err(`the toolchain has only ${len(out)} files`) } else { Ok(out) };
+}
+
+const plansubsetKept = keep<Result<PlansubsetUse, string>>();
+
+fn plansubsetUse(lab: *Lab) Result<PlansubsetUse, string> {
+	return plansubsetKept.get("", () => {
+		val b = planformsBook()?;
+		val names = plannamesAll()?;
+		val all = plansubsetFiles(lab)?;
+		val paths = all.keys().collect().sortedBy(text.compare);
+		val tasks = 8;
+		var parts: List<sync.Task<Result<PlansubsetUse, string>>> = [];
+		for k in tasks {
+			parts.push(sync.spawn(() => {
+				var u = PlansubsetUse(files: [0, 0, 0], counts: b.forms.map(_ => [0, 0, 0]).collect(), names: names.map(_ => [0, 0, 0]).collect(), of: []);
+				// The files of a directory go to one task, which needs the names
+				// that all of them declare.
+				var dir = "";
+				var top: Map<string, bool> = {};
+				var turn = -1;
+				for i, p in paths {
+					if fs.dir(p) != dir {
+						dir = fs.dir(p);
+						turn++;
+						top = {};
+						if turn % tasks == k {
+							for q in paths[i:] {
+								if fs.dir(q) != dir {
+									break;
+								}
+								plannamesDeclared(cst.parse(fs.readText(q).mapErr(e => e.error())?), true, &top);
+							}
+						}
+					}
+					if turn % tasks != k {
+						continue;
+					}
+					val tree = cst.parse(fs.readText(p).mapErr(e => e.error())?);
+					if len(tree.errors()) > 0 {
+						return Err(`${p}: ${tree.errors()[0].message}`);
+					}
+					val layer = all[p];
+					u.files[layer]++;
+					val has = planformsIn(b, tree);
+					u.of.push(has);
+					for j, n in has {
+						if n {
+							u.counts[j][layer]++;
+						}
+					}
+					val used = plannamesIn(tree, top);
+					for j, n in names {
+						if plannamesHas(used, n) {
+							u.names[j][layer]++;
+						}
+					}
+				}
+				return Ok(u);
+			}));
+		}
+		var u = PlansubsetUse(files: [0, 0, 0], counts: b.forms.map(_ => [0, 0, 0]).collect(), names: names.map(_ => [0, 0, 0]).collect(), of: []);
+		for t in parts {
+			val one = t.wait()?;
+			u.of.push(...one.of);
+			for l in 3 {
+				u.files[l] += one.files[l];
+				for j in len(b.forms) {
+					u.counts[j][l] += one.counts[j][l];
+				}
+				for j in len(names) {
+					u.names[j][l] += one.names[j][l];
+				}
+			}
+		}
+		return Ok(u);
+	});
+}
+
+// plansubsetPage is the page that has the files of the first subset.
+const plansubsetPage = "pages/plan/first.md";
+
+// plansubsetBlock is a file that the page gives: its pieces with an empty
+// line between them.
+fn plansubsetBlock(file: string) Result<string, string> {
+	var pieces: List<string> = [];
+	for part in (fs.readText(plansubsetPage).mapErr(e => e.error())?).split("\n```file " + file + " ").skip(1) {
+		val body = part.cut("\n").unwrap(("", "")).1;
+		pieces.push((body.cut("\n```\n").okOr(`${plansubsetPage}: a piece of ${file} has no end`)?).0 + "\n");
+	}
+	return if len(pieces) == 0 { Err(`${plansubsetPage} does not give ${file}`) } else { Ok(text.join(pieces, "\n")) };
+}
+
+// A PlansubsetFirst is what the two files of the first subset have.
+struct PlansubsetFirst {
+	program: List<string>,
+	library: List<string>,
+	programNames: Map<string, bool>,
+	libraryNames: Map<string, bool>,
+}
+
+fn plansubsetFirst() Result<PlansubsetFirst, string> {
+	val main_ = programSource("running/main.gl")?;
+	val least = plansubsetBlock("plan/least.gl")?;
+	return Ok(PlansubsetFirst(
+		program: planformsOf(main_)?,
+		library: planformsOf(least)?,
+		programNames: plannamesIn(cst.parse(main_), {}),
+		libraryNames: plannamesIn(cst.parse(least), {}),
+	));
+}
+
+// plansubsetWhere says which of the two needs a construct or a name.
+fn plansubsetWhere(program: bool, library: bool) string {
+	return if program && library { "both" } else if program { "program" } else if library { "library" } else { "" };
+}
+
+// plansubsetIn says which layers have it: T L R.
+fn plansubsetIn(counts: List<int>) string {
+	return text.join(enumerate(counts.iter()).filter(c => c.1 > 0).map(c => plansubsetLayers[c.0]), " ");
+}
+
+fn plansubsetSum(counts: List<int>) int {
+	return counts[0] + counts[1] + counts[2];
+}
+
+fn plansubsetTable(s: *Site) Result<Rows, string> {
+	val b = planformsBook()?;
+	val u = plansubsetUse(s.lab)?;
+	val first = plansubsetFirst()?;
+	var rows: List<Row> = [];
+	for i, f in b.forms {
+		val got = planformsOf(planformsWrapped(f)).mapErr(e => `${f.key}: ${e}`)?;
+		if !got.contains(f.key) {
+			return Err(`the example of ${f.key} does not have it: ${f.example}`);
+		}
+		rows.push(Row(key: f.key, group: f.group, cells: [
+			f.key,
+			f.example,
+			plansubsetWhere(first.program.contains(f.key), first.library.contains(f.key)),
+			plansubsetIn(u.counts[i]),
+			s.measured.get("plansubset.form." + f.key).unwrap("?"),
+			f.pattern,
+		]));
+	}
+	return Ok(Rows(what: "constructs", columns: [column("Construct", Code), column("Example", Code), column("First"), column("Second"), column("Files", Number), column("Pattern", Code)], rows: rows));
+}
+
+fn plansubsetNames(s: *Site) Result<Rows, string> {
+	val u = plansubsetUse(s.lab)?;
+	val first = plansubsetFirst()?;
+	var rows: List<Row> = [];
+	for i, n in plannamesAll()? {
+		rows.push(Row(key: n.key, group: n.group, cells: [
+			n.key,
+			plansubsetWhere(plannamesHas(first.programNames, n), plannamesHas(first.libraryNames, n)),
+			plansubsetIn(u.names[i]),
+			s.measured.get("plansubset.name." + n.key).unwrap("?"),
+		]));
+	}
+	return Ok(Rows(what: "names", columns: [column("Name", Code), column("First"), column("Second"), column("Files", Number)], rows: rows));
+}
+
+// plansubsetOrder is the packages of the toolchain in the order in which
+// they are compiled for the first machine, each after those that it
+// imports, and what each is the first to need beyond the first subset.
+// Packages that need nothing new are left out.
+fn plansubsetOrder(s: *Site) Result<Rows, string> {
+	val b = planformsBook()?;
+	val names = plannamesAll()?;
+	val first = plansubsetFirst()?;
+	val r = s.lab.command(fs.join(s.root, "compiler"), machinesKnown[0], "gloss", "list", "-deps", "-f", "{{.ImportPath}}!{{.Dir}}!{{.GoFiles}}", ...plansubsetPrograms.map(p => "./bin/" + p).collect()).run().mapErr(e => "the packages of the toolchain: " + failure(e))?;
+	var have = b.forms.map(f => first.program.contains(f.key) || first.library.contains(f.key)).collect();
+	var haveNames = names.map(n => plannamesHas(first.programNames, n) || plannamesHas(first.libraryNames, n)).collect();
+	var rows: List<Row> = [];
+	var at = 0;
+	for l in r.stdout.lines().filter(l => l != "") {
+		at++;
+		val f = l.split("!").collect();
+		var trees: List<*cst.Tree> = [];
+		var top: Map<string, bool> = {};
+		for n in f[2].trimPrefix("[").trimSuffix("]").words() {
+			val tree = cst.parse(fs.readText(fs.join(f[1], n)).mapErr(e => e.error())?);
+			plannamesDeclared(tree, true, &top);
+			trees.push(tree);
+		}
+		var forms: List<string> = [];
+		var used: List<string> = [];
+		for tree in trees {
+			for i, h in planformsIn(b, tree) {
+				if h && !have[i] {
+					have[i] = true;
+					forms.push(`[[plan-constructs:${b.forms[i].key}]]`);
+				}
+			}
+			val uses = plannamesIn(tree, top);
+			for i, n in names {
+				if !haveNames[i] && plannamesHas(uses, n) {
+					haveNames[i] = true;
+					used.push("`" + n.key + "`");
+				}
+			}
+		}
+		if len(forms) + len(used) > 0 {
+			rows.push(Row(key: f[0], group: "", cells: [fmt.sprint(at), f[0], plansubsetLayers[plansubsetLayer(f[0])], text.join(forms, ", "), text.join(used, ", ")]));
+		}
+	}
+	// (The page says that the files of the other machines have no more.)
+	val u = plansubsetUse(s.lab)?;
+	for i, f in b.forms {
+		if plansubsetSum(u.counts[i]) > 0 && !have[i] {
+			return Err(`${f.key} is only in files that are not for ${machinesKnown[0]}`);
+		}
+	}
+	return Ok(Rows(what: "packages", columns: [column("No.", Number), column("Package", Code), column("Layer"), column("Constructs that are new", Marked), column("Names that are new", Marked)], rows: rows));
+}
+
+// plansubsetNumbers is what the pages give as measured: how many files of
+// the toolchain have each construct and each name. The numbers move with
+// every change of the tree, and which layers have one hardly ever does: so
+// that is in the tables as it is now.
+fn plansubsetNumbers(lab: *Lab) Result<List<(string, int)>, string> {
+	val b = planformsBook()?;
+	val u = plansubsetUse(lab)?;
+	var out: List<(string, int)> = [("files", plansubsetSum(u.files))];
+	for i, l in ["toolchain", "libraries", "runtime"] {
+		out.push(("files." + l, u.files[i]));
+	}
+	for i, f in b.forms {
+		out.push(("form." + f.key, plansubsetSum(u.counts[i])));
+	}
+	for i, n in plannamesAll()? {
+		out.push(("name." + n.key, plansubsetSum(u.names[i])));
+	}
+	for n, files in plansubsetSteps(b, u, plansubsetFirst()?) {
+		if n % 20 == 0 || files == plansubsetSum(u.files) {
+			out.push((`step.${n}`, files));
+		}
+	}
+	return Ok(out);
+}
+
+// plansubsetSteps is how many files can be read with the first subset and
+// the n constructs after it that most files have, for each n.
+fn plansubsetSteps(b: PlanformsBook, u: PlansubsetUse, first: PlansubsetFirst) List<int> {
+	val inFirst = b.forms.map(f => first.program.contains(f.key) || first.library.contains(f.key)).collect();
+	var order: List<int> = [];
+	for i in len(b.forms) {
+		if !inFirst[i] && plansubsetSum(u.counts[i]) > 0 {
+			order.push(i);
+		}
+	}
+	order = order.sortedBy((x, y) => if plansubsetSum(u.counts[x]) != plansubsetSum(u.counts[y]) { plansubsetSum(u.counts[y]) - plansubsetSum(u.counts[x]) } else { x - y });
+	var can = inFirst;
+	var out: List<int> = [];
+	for n in len(order) + 1 {
+		if n > 0 {
+			can[order[n - 1]] = true;
+		}
+		out.push(u.of.count(has => {
+			for i, h in has {
+				if h && !can[i] {
+					return false;
+				}
+			}
+			return true;
+		}));
+	}
+	return out;
+}
+
+// plansubsetMeasured holds the numbers to a fifth, or to five files.
+fn plansubsetMeasured(s: *Site) Result<List<string>, string> {
+	var wrong: List<string> = [];
+	for n in plansubsetNumbers(s.lab)? {
+		val name, now = n;
+		val was = int.parse(s.measured.get("plansubset." + name).unwrap("-1").replace(",", "")).unwrap(-1);
+		if was < 0 || (was == 0) != (now == 0) || max(was, now) - min(was, now) > max(5, now / 5) {
+			wrong.push(`measured/plansubset.txt: ${name} is ${was}, and ${now} files have it (gloss run ./gen -measure -area plansubset)`);
+		}
+	}
+	return Ok(wrong);
+}
+
+// plansubsetNever holds {{check plansubset-never forms}} and {{check
+// plansubset-never names}}: what no file of the toolchain has; and the
+// numbers of constructs that the page gives.
+fn plansubsetNever(s: *Site, t: Checked) Result<List<string>, string> {
+	val u = plansubsetUse(s.lab)?;
+	val says = t.table.rows.flatMap(r => codeOf(r[1])).collect();
+	val none = (keys: List<string>, counts: List<List<int>>) => enumerate(keys.iter()).filter(k => plansubsetSum(counts[k.0]) == 0).map(k => k.1).collect();
+	if t.args == "names" {
+		return Ok(differ("the names that no file has", says, none((plannamesAll()?).map(n => n.key).collect(), u.names)));
+	}
+	val forms = planformsList();
+	val never = none(forms.map(f => f.key).collect(), u.counts);
+	var wrong = differ("the constructs that no file has", says, never);
+	val first = plansubsetFirst()?;
+	val more = forms.filter(f => !first.program.contains(f.key) && !first.library.contains(f.key) && !never.contains(f.key)).collect();
+	val page = fs.readText("pages/plan/second.md").mapErr(e => e.error())?;
+	for line in [`Of the ${len(forms)} constructs the source uses ${len(forms) - len(never)}.`, `the other ${len(more)} constructs`, `| ${len(more)} | {{m plansubset.step.${len(more)}}} |`] {
+		if !page.contains(line) {
+			wrong.push(`pages/plan/second.md does not say: ${line}`);
+		}
+	}
+	return Ok(wrong);
+}

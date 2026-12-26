@@ -355,6 +355,8 @@ A term is explained in full where it first appears. This page has a short defini
 | seam | | T.1 | A place where one stage hands a file or a table to the next, so that either side can be replaced and tested. |
 | oracle | | T.1 | Something that gives the right answer to compare with, here mostly the released toolchain. |
 | running program | | L.1 | The small program with `area` and `main` that the site follows through every stage. |
+| milestone | | L.1 | A place in the order of building at which something of the rebuild runs, or can be compared with the real toolchain. |
+| construct | | L.2 | A form of the language that a program has or has not: an enum, a loop over a list, the operator `%`. |
 | subset | | L.2 | The part of the language that a certain program uses, and that a first compiler can do with. |
 | stage | | Z.2 | A step of the way from source to a running program. Of a build of the compiler, which generation of it did the compiling. |
 | self-hosted | | Z.2 | Said of a compiler written in the language it compiles. |

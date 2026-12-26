@@ -43,6 +43,16 @@ is held to is in the last column.
 | `objread-text` | check | the text before and after the contents of a member | every archive of the tree |
 | `ops-float` | check | a comparison of two floating-point numbers, and the flags after it | the formulas, on both machines |
 | `pathrules-roots` | check | the first names of the paths of the base layer | the compiler's two lists |
+| `plan-needs` | check | a milestone, a target, `near` or `everything`, and the chapters | the plan, by the steps of the page |
+| `plan-optional` | check | optional chapters, and what is lost without them | the plan has these optional chapters and no others |
+| `plan-passed` | check | the chapters that a target passes over, and those in their place | the steps that make the tables of milestones |
+| `plancontract-blocks` | check | a program of the language reference, by its kind and a piece of its text; its files, and its output | the reference |
+| `planfirst-both` | check | a statement, and whether the first subset has it by its grammar and by its constructs | the reader of grammars with the page's grammar, and the patterns |
+| `planfirst-constructs` | check | constructs; `program` for those of the running program, `library` for what the least library adds | the two files |
+| `planforms-has` | check | a file or a statement, and its constructs | the patterns, on the tree of the compiler's parser |
+| `planforms-kinds` | check | the kinds of nodes that no pattern names | the source |
+| `planforms-notation` | check | a pattern, what it means, code that it fits and code that it does not | the program that follows the patterns |
+| `plansubset-never` | check | `forms` or `names` that no file of the toolchain has | every file of the toolchain |
 | `predeclared-gives` | check | an expression, and its type or the error | the checker |
 | `reference-asked` | check | a question, and links to the pages that answer it | every reference page is an answer |
 | `reloc-stub` | check | the words of a stub for a call into a library, with their relocations | the executable for macOS |
