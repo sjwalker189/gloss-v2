@@ -13,7 +13,7 @@ search: The language of the rewrite rules of the Gloss compiler in full: how a f
 
 Even [[lowering => 4.16]], the step from general operations to those of a machine, is nothing but rules. `(Mul64F ...) => (FMULD ...)` is all there is to say about a product of two `f64` on arm64.
 
-This page is the language. [The next one](driver.md) applies rules to a function, and [the last](compiler.md) turns them into code. The rules themselves are in the reference: [general ones](../ref/rules-generic.md), for [strings, lists and division](../ref/rules-parts.md), for [arm64](../ref/rules-arm64.md) and for [amd64](../ref/rules-amd64.md). That page R.15 says in short how to read a rule. Here is what a program needs.
+This page is the language. [The next one](driver.md) applies rules to a function, and [the last](compiler.md) turns them into code. The rules themselves are in the reference: [general ones](../ref/rules-generic.md), for [strings, lists and division](../ref/rules-parts.md), for [arm64](../ref/rules-arm64.md) and for [amd64](../ref/rules-amd64.md). That page R.15 says in short how to read a rule. Here is what a program needs. The code in the rules also reads fields and calls functions of the compiler: before you can read a whole file you need the two tables of [the page on helpers](helpers.md), of [what is read with a dot](helpers.md#what-else-the-code-reads) and of [the functions](helpers.md#all-functions).
 
 ## Reading a file
 
@@ -113,7 +113,7 @@ What is compared, and when two are the same, depends on the place:
 
 This is more than a note on spelling. With `c` an `i8`, `c+d` wraps round at 8 bits, and `c < 0` asks for the sign of an `i8`. The number in `auxInt` always has 64 bits, with the sign extended, so to read it is to cut it, and to write it back is to extend it again. For a floating-point number the equality is that of floating-point numbers. So `[0]` fits -0 as well, and a rule that must not take it has to ask, as `(Neg64F (Const64F [c])) && c != 0` does. A NaN is equal to nothing, itself included.
 
-Some names mean something from the start, and are not given to anything else: `v`, the value that the rule is tried on; `b`, its block, or the block that the rule is tried on; `config`, what is known of the machine; `typ`, the common types, as in `<typ.uInt64>`; `fe`, functions of the compiler around; and `true`, `false`, `nil`. An operation in code is `opConst64`, and one of a machine `opARM64Equal`. What has a dot in it, such as `x.uses` or `t.size()`, is [in one table](helpers.md#what-else-the-code-reads).
+Some names mean something from the start. `v` is the value that the rule is tried on. `b` is its block, or in a [rule for blocks](driver.md#rules-for-blocks) the block that the rule is tried on; in a result [after `@`](driver.md#the-result) it is the block that the code behind the `@` gives. `config` is what is known of the machine, `typ` the common types, as in `<typ.uInt64>`, and `fe` functions of the compiler around. A left side that gives one of these five to something else is an error. `true`, `false` and `nil` stand for themselves. An operation in code is `opConst64`, and one of a machine `opARM64Equal`.
 
 ## Code
 
@@ -126,6 +126,23 @@ The code in a rule is an expression of Gloss. An engine that reads the rules has
 - `i8(x)` to `u64(x)`, `f32(x)` and `f64(x)`, which convert a number, and `ValAndOff(x)`. `int` is `i64`, and `uint` is `u64`.
 
 A number written in a rule has no type of its own, and no limit. It takes that of the other operand: `1<<63` is the highest bit beside a `u64`, and beside an `f64` it is 2 to the power of 63. `/`, `%`, `>>` and `<` go by the type of the numbers, so those of a `u64` have no sign.
+
+Three cases need care:
+
+- **A shift has the type of its left side alone.** The count may have any type. If the left side is a number without a type, it takes the type that the whole shift is used as: in `1<<uint(8-c)-1 < d` that is the type of `d`, for `uint(8-c)` is only a count.
+- **A count** of the whole width or more gives 0, or -1 for a negative number shifted to the right. A negative count of a type with a sign is an error, on which the compiler would stop. The conditions leave none: they ask for `c >= 0` before, or the count is made a `u64`, in which -1 is very large.
+- **`f32(n)`** of a whole number is rounded once, to the nearest `f32`, and between two that are as near to the even one. By way of an `f64` some would be rounded twice. A floating-point number becomes a whole one only where a condition has asked before that it fits; its fraction is dropped.
+
+{{check rulesch-gives}}
+| Code | Value | Why |
+| --- | --- | --- |
+| `1<<3+1` | `9` | a shift binds more than a sum |
+| `6 &^ 3` | `4` | 6 without the bits of 3 |
+| `^i32(5)` | `-6` | all 32 bits turned over |
+| `i64(-7) / 2` | `-3` | the fraction is dropped, toward 0 |
+| `i64(-7) % 4` | `-3` | the sign of the left number |
+| `i32(1) << u64(i64(-1))` | `0` | the count is very large |
+| `i64(f32(i64(1152921573326323713)))` | `1152921642045800448` | 2^60 + 2^36 + 1 is above the middle of two `f32`. Rounded to an `f64` first it would be the middle, and become 2^60 |
 
 ## Matching
 
@@ -176,7 +193,6 @@ fit(work, names):
             arguments in those pairs
     return fit(the pairs, and then rest,
             names)
-    return nothing
 ```
 
 `names` is a list that is handed on and never changed, so what a failed attempt has added is forgotten with it.

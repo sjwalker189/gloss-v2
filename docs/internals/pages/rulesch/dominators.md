@@ -83,7 +83,10 @@ The first round finds all, and the second sees that nothing changes. A way back 
 
 To ask whether a dominates b by climbing from b would take as long as the chain is. Instead, walk round the tree once and count. Each block gets a number when the walk comes to it, and one when it leaves:
 
-```pseudo | First the children of each block, then the numbers. Both start with none.
+```pseudo | First the children of each block, then the numbers.
+for every block b:
+    child[b], sibling[b] <- none
+    enter[b], leave[b] <- 0
 for b in the postorder:
     p <- parent[b]
     if p is not none:
@@ -117,7 +120,7 @@ And if blocks are sorted by `enter`, a dominator stands before what it dominates
 
 **The order of the children.** Each block is put in front of its siblings, and the last one put there is the last in the postorder. So the children of a block stand in reverse postorder. Several passes walk over the tree by `child` and `sibling`, and meet blocks in this order.
 
-**Blocks that are never reached** have no parent, and 0 for both numbers. No block is above them by the rule, and they are above none.
+**Blocks that are never reached** have no parent and keep 0 for both numbers. No block is above them by the rule, and they are above none.
 
 ## The lowest block above two others
 

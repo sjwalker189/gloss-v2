@@ -28,7 +28,7 @@ An operation is a number, and the table a list in the order of the numbers. The 
 
 {{code compiler/lib/backend/ssa/opGen.gl opcodeTable :: name:        "FMULD", :: asm:}}
 
-These are the fields, with the passes that go wrong without each. *Speed* means that a wrong `false`, or an empty field, only makes slower code.
+In the source `asm` is a constant named after the instruction, `arm64.afmuld` for the assembler's `FMULD`. These are the fields, with the passes that go wrong without each. *Speed* means that a wrong `false`, or an empty field, only makes slower code.
 
 {{check fields compiler/lib/backend/ssa/op.gl OpInfo}}
 | Field | Type | Who relies on it, and for what |
@@ -43,9 +43,9 @@ These are the fields, with the passes that go wrong without each. *Speed* means 
 | `commutative` | `bool` | [the rules](language.md#matching), which try both orders; the search for equal values. Speed |
 | `resultInArg0` | `bool` | the register allocator. Without it the instruction gets a register it does not write |
 | `resultNotInArgs` | `bool` | the register allocator. Without it a result overwrites an argument that is still needed |
-| `clobberFlags` | `bool` | [[4.18]]: flags are made again after such a value |
+| `clobberFlags` | `bool` | [[4.18]]: flags are made again after such a value. An operation that gives flags as a result needs no such mark, for that says the same (only `MULQU` and `MULLU` have both) |
 | `needIntTemp` | `bool` | the register allocator, which finds one more register |
-| `call` | `bool` | the register allocator, the order of values, the maps of live pointers: at a call every register is lost |
+| `call` | `bool` | whoever removes values, for a call stays although nothing uses its result; the register allocator, the order of values and the maps of live pointers, for at a call every register is lost |
 | `tailCall` | `bool` | the same, for a call that never comes back |
 | `nilCheck` | `bool` | whoever removes values, for it stays although nothing uses it; `disjoint` looks through it |
 | `faultOnNilArg0` | `bool` | the removal of nil checks, which is speed; and [the position of a rule's result](driver.md#the-result) |
@@ -103,14 +103,14 @@ Of the 41 sets, ten for each machine have names on the reference pages, such as 
 
 ## Writing your own
 
-Keep the table as text, one line for an operation, and let a program expand it. This is enough for everything above:
+Keep the table as text, one line for an operation, and let a program expand it. This is enough for everything above: the name, the number of arguments, the registers, the type of the result, the instruction, what `auxInt` and `aux` hold, and the flags, with `-` for nothing.
 
 ```text
-FMULD     2  fp fp -> fp      FMULD  -       commutative earlyOk
-MOVDload  2  addr -> gp       MOVD   SymOff  faultOnNilArg0 addrSinkArg0 symEffect=read
+FMULD     2  fp fp -> fp  -       FMULD  -       commutative earlyOk
+MOVDload  2  addr -> gp   uInt64  MOVD   SymOff  faultOnNilArg0 addrSinkArg0 symEffect=read
 ```
 
-The tables of the reference are such lines. To expand one:
+The type of the result is for the rule compiler, and no field of the entry. The tables of the reference have the same columns, and the number of the operation besides. To expand a line:
 
 1. Number the operations in the order of the lines: amd64's, arm64's, the general ones. The [order of the numbers](../ref/ops.md#the-order-of-the-numbers) decides what some rules do.
 2. Turn each name of a set into a word, with the lists of registers of R.13 and R.14.

@@ -194,7 +194,7 @@ offer(n, recipe, cost):
 | products by a constant that arm64 makes of one or two instructions | 5,984 |
 | products by a constant that amd64 makes of one or two instructions | 680 |
 
-For a product of 4 bytes amd64 takes the operations of 32 bits, `ADDL` for `ADDQ`. arm64 uses the same ones, and leaves something in the upper half of the register, which nobody may read. The first instruction of a recipe is made before the second, both in the block and with the position and the type of the product. Rules for constants such as `c+1` a power of two stand [among those of arm64](../ref/rules-arm64-arithmetic.md) too, further back: a recipe that is there is taken first.
+On amd64 the type of the product decides about the operations. If it has 4 bytes, they are those of 32 bits: `ADDL` for `ADDQ`, `NEGL`, `SUBL`, `LEAL2` to `LEAL8` and `SHLLconst`. For a type of 1, 2 or 8 bytes they are those of the table, although a product of 1 or 2 bytes is a `MULL` as well. arm64 uses the operations of the table for all, and leaves something in the upper half of the register, which nobody may read. The first instruction of a recipe is made before the second, both in the block and with the position and the type of the product. Rules for constants such as `c+1` a power of two stand [among those of arm64](../ref/rules-arm64-arithmetic.md) too, further back: a recipe that is there is taken first.
 
 ## Testing your own
 

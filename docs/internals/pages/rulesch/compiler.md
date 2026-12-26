@@ -2,14 +2,14 @@ title: Making code of rules
 tab: The rule compiler
 chapter: 4.6
 place: 3
-need: Optional. An engine that reads the rules while it runs, as on the last two pages, does the same work, more slowly.
+need: Optional. An engine that reads the rules while it runs, as on the last two pages, does the same work, more slowly. This page adds nothing to what a rule means.
 search: The rule compiler of the Gloss compiler's rewrite rules, given in full. It turns each rule into a list of steps, leaves out what no step needs, and writes a function for each operation. The code it makes is that of the compiler, token for token.
 
 {{code compiler/lib/backend/ssa/rewriteARM64.gl rewriteValueARM64_OpARM64FADDD :: fn rewriteValueARM64 :: 	// match: (FADDD a (FNMULD}}
 
 This is the rule `(FADDD a (FMULD x y)) && a.block.Func.useFMA(v) => (FMADDD a x y)` as the compiler has it. No name is looked up and no list of terms is made: what [the search for a match](language.md#matching) decides at each step is decided here once, when the code is made. In the compiler all rules together are about 190,000 lines of such code, one function for each operation.
 
-The program that makes them has five files, 1,000 lines in all, and they stand on this page. It is `gloss run ./compile DIR` in `docs/internals/rules`. The compiler itself [does not use it](../ref/rules-generic.md): its files are edited by hand since they were made. But a check runs this program over the rules of the reference and compares what comes out with the compiler's files, token by token.
+The program that makes them has five files, 1,000 lines in all, and what they do stands on this page. Left out is only the function `main`, which calls `compile` for each file of rules and writes down what it returns. It is `gloss run ./compile DIR` in `docs/internals/rules`. The compiler itself [does not use it](../ref/rules-generic.md): its files are edited by hand since they were made. But a check runs this program over the rules of the reference and compares what comes out with the compiler's files, token by token.
 
 If you write your compiler in another language, the code in the conditions and results has to become code of that language. There are about a hundred functions, [[4.7]], and [simple expressions](language.md#code).
 
@@ -190,15 +190,11 @@ What an operation keeps has the types of [this table](language.md#names):
 
 {{code docs/internals/rules/compile/ops.gl auxKinds}}
 
-What is left is which files make which:
+What is left is which files make which. An `Output` is one file of code: the machine whose operations its rules may name, the end of the names of its functions, and the files of rules, in order.
 
 {{code docs/internals/rules/compile/main.gl Output}}
 
 {{code docs/internals/rules/compile/main.gl outputs}}
-
-{{code docs/internals/rules/compile/main.gl main}}
-
-{{code docs/internals/rules/compile/main.gl orFail}}
 
 ## Testing your own
 
