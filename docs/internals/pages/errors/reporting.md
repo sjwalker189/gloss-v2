@@ -16,9 +16,16 @@ So the parser never fails. For any text at all it gives a tree and a list of err
 
 ## What comes in, and what goes out
 
-In come the tokens of [the lexer](../lexer.md), and [its messages](../lexer-errors.md#the-list-of-messages), which are few and mostly none. The parser reads them by [the rules of the grammar](../ref/grammar-rules.md), in the manner of [[1.5]] to [[1.8]]: a function for each rule, which looks at the token that is next and decides. Out come the [[lossless tree => 1.4]] and the errors. An error is a place and a text:
+In come the tokens of [the lexer](../lexer.md), and [its messages](../lexer-errors.md#the-list-of-messages), which are few and mostly none. The parser reads them by the rules of the grammar, in the manner of [[1.5]] to [[1.8]]: a function for each rule, which looks at the token that is next and decides. Out come the [[lossless tree => 1.4]] and the errors. An error is a place and a text:
 
 {{code compiler/lib/cst/tree.gl SyntaxError}}
+
+To write such a parser you need four things beside the three pages of this chapter:
+
+- [the notation of the grammar](../ref/grammar.md), and how an alternative is chosen;
+- [its rules](../ref/grammar-rules.md), for all that the last page does not have;
+- [the look-ahead rules](../ref/grammar-lookahead.md), all but the few that they say can be left out;
+- [the kinds of tokens](../ref/tokens.md) with their spellings.
 
 These hold for every file, right or wrong, and make the first tests of a rebuild:
 
@@ -80,7 +87,7 @@ want(kind, name):
 
 That is the whole answer to a missing token, and the most frequent mistake is a missing token. In the figure, `ArgList` has read the `(` and `s`. No comma follows, so the list is at its end, and it wants a `)`. The token here is the `;`. The parser says so, takes the list as closed, and comes back to the statement, which finds the `;` that it needs. One mistake has given one error.
 
-The name is what the reader of the message sees. For a sign it is the sign between backquotes, as in ``expected `)` ``. For a kind of token it is in words: `expected function name`. [The rules](rules.md) have all of them.
+The name is what the reader of the message sees. For a sign or a keyword it is its spelling between backquotes, as in `` expected `)` ``. For a kind of token it is in words: `expected function name`. [The rules](rules.md) have all of them.
 
 ## One error at a place
 
@@ -88,7 +95,7 @@ Often the first error makes others. In `a + ;` the `+` finds no operand. Then th
 
 That is why `say` looks at the last error, and is silent if it is at the same place. It is one comparison, with the last error and not with all. That is nearly always enough, because the token here only moves on.
 
-It is not always enough. `sayAfter` puts an error at an earlier place without this test. If the parser then says something of the token here once more, the last error in the list is another one, and the place gets a second message.
+It is not always enough. `sayAfter` puts an error at an earlier place without this test. If the parser then says something of the token here once more, the last error in the list is another one, and the place gets a second message. And two calls of `sayAfter` for one token give two errors at one place, as in the last row of this table.
 
 {{check errors-first}}
 | File | All that the parser says, in the order of its list |
@@ -99,8 +106,9 @@ It is not always enough. `sayAfter` puts an error at an earlier place without th
 | `import ) a;` | `1:8 expected import path` / `1:7 expected ; after the declaration` / `1:8 expected a declaration` |
 | `fn f() { x = 5 $ 6; }` | `1:15 expected ; after the statement` / `1:16 expected an expression` / `1:17 expected ; after the statement` |
 | `fn main() { a(1` | `1:16 expected )` |
+| the bytes `fn f() { if a { b;\nfn g() {}\n` | `2:1 fn g declared inside the body of f (line 1): is a } missing above?` / `1:19 expected ; after the statement` / `1:19 expected ; after the declaration` |
 
-(The backquotes of the messages are left out in this table.) In the third row the `)` that closes the call is reported at `c`, and the missing `;` behind `b`. In the last row the file ends in a call, a statement and a function. All three miss something at one place, and one error is said.
+(The backquotes of the messages are left out in this table.) In the third row the `)` that closes the call is reported at `c`, and the missing `;` behind `b`. In the row before the last the file ends in a call, a statement and a function. All three miss something at one place, and one error is said.
 
 ## Behind the last token, or at the next one
 

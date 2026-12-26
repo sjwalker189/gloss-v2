@@ -37,7 +37,7 @@ else:
     skip("expected an expression")
 ```
 
-After the skip the rule is at its end. It does not try the next token, though an operand may well stand there: `x = / 2;` gives `expected an expression` at the `/`, and then the list of statements misses a `;` before the `2`. Then `2` is read as a statement of its own.
+After the skip the parser goes on as if an operand had been read. It does not look for another, though one may well stand there: `x = / 2;` gives `expected an expression` at the `/`, and then the list of statements misses a `;` before the `2`. Then `2` is read as a statement of its own. What can follow an operand is read, though. So `x = / (2);` gives one error, since the `(2)` is taken for the arguments of a call.
 
 A type is more careful. It never skips. After `x:` a wrong token is so often the start of the next thing that it is left where it is, whatever it is.
 
@@ -59,9 +59,20 @@ until the token here is the closer
 want(closer)
 ```
 
-Two entries without a comma end the list. In `f(a b)` the parser does not know whether a comma is missing or a `)`. It takes the second for granted. So `b` is the start of a new statement, and the `)` after it is a token that no statement starts with. That makes three errors, where a parser that supposed a comma would have made one. In exchange, a `)` that is missing never costs more than one, as [the first figure of this chapter](reporting.md) shows. That is the more frequent mistake: a half-written call has no `)` yet, and the lines below it are to stay what they are.
+Two entries without a comma end the list. In `f(a b)` the parser does not know whether a comma is missing or a `)`. It takes the second for granted. So `b` is the start of a new statement, and the `)` after it is a token that no statement starts with. That makes three errors, where a parser that supposed a comma would have made one. In exchange, a missing `)` mostly costs only one, as [the first figure of this chapter](reporting.md) shows. A half-written call has no `)` yet, and the lines below it are to stay what they are.
 
-The members of a struct, an enum, an interface and an `impl` block, and the arms of a match, are lists of another sort. Each member starts with something that can be recognized, and stands on a line of its own. So the loop does not end at a missing separator:
+This works when what follows cannot be a part of the list. If a comma follows, the list takes it for its own and goes on. If the list was empty, the token behind it is read as its first entry. The running program has ten `)`, and this is what comes of taking out each in its turn:
+
+{{check errors-counts )}}
+| Errors | Files |
+|---|---|
+| 1 | 7 |
+| 3 | 2 |
+| 4 | 1 |
+
+The two are `Circle(r: f64,` and `Rect(w: f64, h: f64,`, whose comma ends a variant. The one is `fn main( {`.
+
+The members of a struct, an enum, an interface and an `impl` block are lists of another sort. Each member starts with something that can be recognized, and stands on a line of its own. So the loop does not end at a missing separator:
 
 ```pseudo | Members of a type.
 until the token here is a '}' or EOF:
@@ -78,7 +89,14 @@ until the token here is a '}' or EOF:
 want('}')
 ```
 
-A list of statements is alike. Its separator is `;`, its message `` expected `;` after the statement ``, and if a turn has read nothing, the next turn begins at once.
+Two more lists go the same way, with these differences:
+
+| List | Separator | Message | If a turn has read nothing |
+|---|---|---|---|
+| statements | `;` | `` expected `;` after the statement ``, said after | skip, and the next turn begins at once |
+| arms of a match | `,` | `` expected `,` after the match arm ``, said at the token here | the same |
+
+A `;` between two arms gives that error, and the next turn reads the `;`.
 
 ## Every loop moves
 
@@ -86,22 +104,7 @@ A list of statements is alike. Its separator is `;`, its message `` expected `;`
 
 In `f(;)` the argument says `expected an expression` and reads nothing. The `;` is no `)`, so the loop goes on. But nothing was read in this turn, so the loop itself skips the `;`. This is the one place where a closer is taken that may have been somebody's: in `f( }` it is the `}` of the function around it, and a second error follows at the end of the file.
 
-The loop's message is hardly ever seen. The entry has said something at the same place, and [the second message at a place is dropped](reporting.md#one-error-at-a-place). These are never the error that is shown, in {{m errors.texts}} broken texts that were tried:
-
-{{check errors-hidden}}
-| Message | The loop |
-|---|---|
-| `expected a function` | a set of functions, `fn f = { g }` |
-| `expected type parameter` | type parameters |
-| `expected a parameter` | parameters |
-| `expected a payload type` | the parts of a variant |
-| `expected an argument` | arguments |
-| `expected a list element` | a list |
-| `expected a field` | an object |
-| `expected a match arm` | a match |
-| `expected a statement` | statements |
-
-A rebuild can give these any text it likes. What it cannot leave out is the skip.
+The loop's message is hardly ever seen. The entry has said something at the same place, and [the second message at a place is dropped](reporting.md#one-error-at-a-place). What counts is the skip.
 
 Only loops need this. A rule that calls another goes on to its own end whether or not something was read, and each rule has an end. So a parser whose loops all move comes to an end too. While you write one, let each loop count the tokens read in a turn, and stop with a message of your own at 0.
 
@@ -140,27 +143,65 @@ Inside of a function a list of statements goes on until its `}`. If that is miss
 
 Almost all source is laid out so that a function of the file begins at the left margin, and nothing inside of a function does. So the list of statements asks before each statement:
 
-```pseudo | In the list of statements, before a statement. `name` is of the function whose body is being read.
-if there is such a function, it has
-        a name, and
-   the token here is `fn` or `pub`, and
-   it is the first byte of the file or
-        a line feed is right before it:
-    if `unclosed` is off:
-        turn `unclosed` on
-        say("fn G declared inside the
-            body of NAME (line N): is
-            a } missing above?")
-    end this list of statements
+```pseudo | Three values, kept while a body is read. A function's body, a block, and the question of the list of statements before each statement.
+name <- "";  place <- 0
+unclosed <- off
+
+body(n, reading a function named n):
+    save name and place
+    name <- n, or "" if none was found
+    place <- where the token here starts
+    unclosed <- off
+    block()
+    unclosed <- off
+    put name and place back
+
+block():
+    if the token here is no '{':
+        say("expected `{`")
+        return
+    read it
+    statements()
+    if unclosed is off or a '}' is here:
+        want('}')
+
+before a statement, in statements():
+    if name is not "", and
+       the token here is `fn` or `pub`,
+       and it is the first byte of the
+       file or a line feed is right
+       before it:
+        if unclosed is off:
+            unclosed <- on
+            say("fn G declared inside
+                the body of NAME (line
+                N): is a } missing
+                above?")
+        end this list of statements
 ```
 
-G is the text of the token after the `fn`. After a `pub` it is empty, and the message starts with `fn` and two spaces. N is the line on which the body of the function begins, the line of its `{`. The two lines of the pseudocode that hold the message are one line in truth.
+The message is one line. G is the text of the token after the `fn`. After a `pub` it is empty, and the message starts with `fn` and two spaces. NAME is `name`, and N the line of `place`, which is that of the body's `{`.
 
-While `unclosed` is on, a block that does not find its `}` says nothing. Each block around finds the same `fn` before its next statement, and ends too. So all of them end at this one token, up to the body of the function. There `unclosed` is turned off, and the `fn` is read as what it is, a declaration of the file. In an `impl` it is the next method.
+The body of an arrow function, or of `fn(a: int) { }` as a value, is read by `block` alone, and leaves the three as they are. In a function without a name, `fn () {`, nothing is asked.
 
-Three values belong to this: the name and the place of the body, and `unclosed`. A function's body saves the first two, sets its own, turns `unclosed` off before it and after it, and puts the first two back at its end. The body of an arrow function and of `fn(a: int) { }` as a value does not touch them. If the parser found no name after `fn`, the name is empty, and nothing is asked in that body.
+Each block around finds the same `fn` before its next statement, and ends too. So all of them end at this one token, up to the body of the function, and none says that its `}` is missing. The `fn` is then read as what it is, a declaration of the file. If the function was a method, that is as a method of the same `impl`.
 
-This depends on the layout of the source, which is otherwise never looked at. It is right only because it is asked when something is wrong anyway: a function in a function is refused by the checker, with or without it. The methods of an `impl` are indented, so a missing `}` in one of them is found at the next `fn` or `pub` at the left margin, and not at the next method.
+What ends in this way is still a statement or a declaration that wants its `;`. If the last token that was read is no `}`, each level asks for one behind that token, as in [the last row of the table](reporting.md#one-error-at-a-place) on the first page. In the figure at the top of this page a `}` stands last, and there is one error.
+
+This depends on the layout of the source, which is otherwise never looked at. It is right only because it is asked when something is wrong anyway: a function in a function is refused by the checker, with or without it.
+
+It does not help with the methods of an `impl`, which are indented. The next method is then read as a function inside the one that is open. The `}` that was meant for the `impl` ends that method, and what follows at the left margin is read as more methods. The mistake is said at the first token that starts none, or at the end of the file:
+
+```errors | The `}` of `name` is missing. Each line is read as something that Gloss has, up to the end of the file.
+impl Shape {
+	fn name() {
+		fmt.println("shape");
+
+	fn corners() int { 4 }
+}
+
+fn main() {}
+```
 
 ## Words of other languages, and of older Gloss
 

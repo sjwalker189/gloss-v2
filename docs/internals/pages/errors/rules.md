@@ -5,20 +5,9 @@ place: 3
 need: Required for the same errors as the compiler's. What stands under a message about another language or older Gloss can be left out.
 search: The rules of the Gloss parser for files with mistakes, in the notation of the grammar with a few words more. Each rule says which message is given at which token, what is skipped, and what is read next, with samples and the errors the compiler gives for them. The end of the page says how to test a parser's errors.
 
-```text | The rule for a function, and what it does with `fn f { }`.
-FnDecl : FnDecl =
-	modifiers ( "fn" | ... | say "expected `fn`" ) fnRest
-fnRest =
-	fnName [ GenericParams ] ( ParamList | say "expected `(`" ) ...
-	[ &(TypeStart) Type ] [ &("{") body+( Block ) ]
-
-modifiers      nothing here is one
-"fn"           read
-fnName         f, read
-GenericParams  the { starts none
-ParamList      the { starts none: say "expected `(`"
-Type           the { starts none
-Block          read
+```errors edit | A function without its parameters and its result. One rule reads it, takes the body all the same, and says one thing.
+- fn area(s: Shape) f64 {
++ fn area {
 ```
 
 [The grammar](../ref/grammar.md) says what a right file is. It leaves open what a parser does when a rule does not fit, and that is most of what decides which errors come out. These rules fill the gap. They are the rules of the grammar that say something, or that go on in a way of their own.
@@ -36,34 +25,43 @@ It is [the notation of the grammar](../ref/grammar.md#the-notation), with these 
 | `skip "M"` | say M, and put the token here into a new node `Error` |
 | `turn IDENT` | the token here gets the kind `Ident`. It is not read yet |
 | `{ X } to C` | read X again and again, until a C or `EOF` is here |
-| `stuck "M"` | in such a loop: if nothing has been read since this turn began, `skip "M"` |
+| `stuck "M"` | in such a loop: if nothing has been read since this turn began, `skip "M"`. The turn is that of the innermost loop, and the first half of a [token that is cut](../ref/grammar.md#tokens-that-are-cut-in-two) counts as read |
 | `stuck "M" again` | the same, and if so the next turn begins at once |
 | `stop` | the loop ends |
 | `X ** "," to C stuck "M"` | short for `{ X stuck "M" ( "," \| stop ) } to C` |
 | `set S` | the switch S is on from here |
 | `ANY` | the token here, whatever it is. At the end of the file nothing |
 
-### A token that is not here
-
-A `","` or a `")"` that stands in a rule by itself is wanted: if it is here it is read, and if not the parser says ``expected `)` `` and goes on. Every token that is written with its spelling is wanted in this way, those in the rules of the other pages too. `"fn"` alone would say ``expected `fn` ``.
-
-Tokens written as a kind or a set, such as `IDENT` or `Word`, have no spelling to name. Where one may be missing, the rule has the words.
+**A token written with its spelling**, like `","` or `")"`, is read by [`want`](reporting.md#the-token-here): if it is not here, that is said, and the parser goes on. This holds for the rules of the other pages too. Tokens written as a kind or a set, such as `IDENT` or `Word`, have no spelling that `want` could name. Where one may be missing, the rule has the words.
 
 ### Which alternative
 
-At `( X | Y )` the first alternative is taken that can start here, as in [the grammar](../ref/grammar.md#the-first-that-can-start). `say`, `skip`, `turn` and `ANY` can always start. So an alternative that says something stands last, and is taken when no other is.
+An alternative is chosen as in [the grammar](../ref/grammar.md#the-first-that-can-start), by the answers yes, no and not yet. These are the answers of the parts that are new:
 
-"Can start here" is asked from left to right through the parts of an alternative:
+| Part | Can it start here? |
+|---|---|
+| `say`, `say after`, `skip`, `turn` | yes, whatever is here |
+| `ANY` | yes, but no at the end of the file |
+| `lastModifier`, `pastRest` | yes |
+| `stuck`, `stop`, `set S` | not yet: the parts after it decide |
+| `{ X } to C` | as `{ X }`: yes if X says yes, else not yet |
 
-- A question in `<>`, `&( )` or `!( )`: if the answer is not the one wanted, no. Else go on to the next part.
-- A token: yes if it is here, no if not.
-- A rule: ask its own first parts.
-- `[ X ]` or `{ X }`: yes if X can start here, else go on to the next part.
-- At the end of the alternative, with every question answered as wanted: yes.
+So an alternative that says something stands last, and is taken when no other is. In `( "," | stop )` the second is taken at every token but a comma, since nothing in it says no.
 
-`[ X ]` and `{ X }` without a `to` read X only if one of its tokens, a `say`, a `skip` or a `turn` is reached in this way.
+The grammar has it that a question in the middle of a rule, after a token, is a demand. In these rules none is ever answered otherwise than it wants: where it might be, the rule has an alternative for that. A program can stop with a message of its own if it happens.
 
-A question after the first token of a rule is always answered as it wants here. Where it might not be, the rule has an alternative for it.
+This is how the parser comes through the function in the figure, by the rules `FnDecl` and `fnRest` [below](#declarations):
+
+| Part | The token here | What happens |
+|---|---|---|
+| `modifiers` | `fn` | it is no modifier and no `@`: nothing is read |
+| `( "fn" \| ... )` | `fn` | the first alternative can start: read |
+| `fnName` | `area` | read |
+| `[ GenericParams ]` | `{` | needs a `<`, so it is passed over |
+| `( ParamList \| say ... )` | `{` | `ParamList` needs a `(`. The second can always start: `` expected `(` `` is said, and nothing is read |
+| `[ &("-" ">") ... ]` | `{` | passed over |
+| `[ &(TypeStart) Type ]` | `{` | passed over |
+| `[ &("{") body+( Block ) ]` | `{` | the question is answered yes, so the block is read |
 
 ### Switches and questions
 
@@ -78,8 +76,8 @@ A question after the first token of a rule is always answered as it wants here. 
 | `<unclosed>` | [a `}` is missing above](going-on.md#a-brace-that-is-missing-above) |
 | `<last X>` | what look-ahead rule 2 steps over ends with a modifier that is X, and not with an attribute |
 | `<attributes>` | what rule 2 steps over has an attribute in it |
-| `body+( X )` | the function that is being read is the one whose body X is. Its name is the token that `fnName` read, and it has none if `fnName` said something |
-| `tag+( X )`, `label+( X )`, `name+( X )` | the text of the token here is kept while X is read |
+| `body+( X )` | X is read as the body of a function: see [a brace that is missing above](going-on.md#a-brace-that-is-missing-above), which also says what is saved, and when `unclosed` goes off. The function's name is the token that `fnName` read in the same `fnRest`, and it has none if `fnName` said something. Keep it in a variable of that rule, since a default value can have a whole function in it, `fn f(a: int = {fn k() {}; 1}) { }` |
+| `tag+( X )`, `label+( X )`, `name+( X )` | the text of the token here is kept while X is read, on a stack for each of the three. Nothing takes the stacks away in a function inside |
 
 A message can have holes. ‹here› is the text of the token here, ‹last› that of the token read last, ‹tag› and ‹name› what `tag+` and `name+` keep. The holes ‹next›, ‹body› and ‹line› belong to [the missing brace](going-on.md#a-brace-that-is-missing-above): G, NAME and N there.
 

@@ -7,7 +7,7 @@ need: Required, but for rules 4, 5, 8, 19 and 21, which [the end of the page](#w
 
 Most choices of [the grammar](grammar-rules.md) need one token. The others are 21 questions, the [[look-ahead rules]], which are numbered and are asked in the grammar by their numbers. They only look. Whatever they find, the next token to be read is the same as before.
 
-A program cannot read these words. The parser that checks the grammar has the rules as a second program, written by hand from the words. The samples under each rule hold that program to them, and the comparison of trees holds it to the compiler. So a mistake in the words alone is found by nobody but a reader.
+A program cannot read these words. The parser that checks the grammar has the rules as a second program, written by hand from the words. The samples under each rule hold that program to them, and the comparison of trees holds it to the compiler. So a mistake in the words alone is found by nobody but a reader. The words hold for files with mistakes too, where a bracket may have no partner, or one of another sort.
 
 In a sample the mark § stands before the token at which the question is asked. It is not a part of the text. `\n` and `\t` are a line's end and a tab. Some samples are wrong further on, and only the answer counts.
 

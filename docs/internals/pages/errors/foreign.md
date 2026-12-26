@@ -33,6 +33,8 @@ It does so before the parser starts, by changing the text of the file. `foreign`
 
 {{errors-program errorsforeign | The program as it is written, and what the parser reads. `abs` had a parameter without a name, so its whole signature is written anew. The last three lines let C call `rect_area`.}}
 
+The rewrite is the same for every machine that is compiled for. What differs is behind the functions of `std.c` that it calls.
+
 A file has to import `std.c` for the last two, since the text that is put in calls it. And `std.unsafe`, which the checker asks for: nobody can check what C does.
 
 ## What comes in, and what goes out
@@ -42,8 +44,8 @@ In comes the text of a file. Out come the text for the parser, and four things t
 {{check fields compiler/lib/syntax/foreign.gl ForeignInfo}}
 | Field | What it is | Who asks |
 |---|---|---|
-| `foreign` | the names of the functions in the blocks | the checker: they have C's types, and are called in `unsafe` |
-| `exports` | the names of the functions after `export` | the checker, and [[the linker => 8.30]], which makes a C function for each |
+| `foreign` | the names of the functions in the blocks: a set, in which a name that is declared twice is once | the checker: they have C's types, and are called in `unsafe` |
+| `exports` | the names of the functions after `export`: a list in the order of the file, in which such a name is twice | the checker, and [[the linker => 8.30]], which makes a C function for each |
 | `errors` | what is wrong with the blocks themselves, each with an offset in the new text | the checker, which reports it |
 | `inserted` | what was put into the lines: for each piece its offset in the new text and its length, in the order of the text | whoever reports a place, see [below](#back-to-the-column) |
 
@@ -53,6 +55,8 @@ Two rules keep the places in the file what they were:
 2. No line is added inside of the file. New declarations go behind its end.
 
 So every line has the number that it had, and a column is off only behind a piece that was put into the same line.
+
+The rewrite itself is the next section, up to [Putting it together](#putting-it-together). [Back to the column](#back-to-the-column) and what follows are for the stages that use its result.
 
 ## The steps
 
@@ -65,8 +69,10 @@ C <- the name of std.c, or "", see below
 semi <- ";" if the file is of today's
         Gloss, "" if of the older
 out <- a copy of the bytes of src
-inserts, added, libs, foreign,
-    exports, errors <- empty
+inserts, added, exports, errors
+    <- empty lists
+libs <- an empty map of names to specs
+foreign <- an empty set of names
 depth <- 0
 i <- 0
 while t[i] exists:
@@ -97,7 +103,7 @@ while t[i] exists:
         i += 1
     else:
         i += 1
-join()
+return join()
 ```
 
 `blank(a, b)` puts a space for each byte of `out` from `a` up to but not including `b` that is no line feed. `bare` takes off all quotes, `"` and backquotes, at both ends of a text. It does not read escapes.
@@ -163,7 +169,7 @@ An error is noted with the offset of the token in `src`. The messages are
 - `no foreign import LIB (foreign import LIB "system:..." names a library)`, with the text of `t[i+1]` for both LIB;
 - `a foreign block needs import std.c (C's types, and what foreign calls use)`.
 
-A block with such an error becomes blanks as a whole, so that the parser has nothing to say of it. What stands in a good block and is no function stays where it is, and the parser finds it at the top of the file. So a comment stays a comment, and a `const` in a block declares a constant.
+A block with such an error becomes blanks as a whole, so that the parser has nothing to say of it. (The blanks are lost if the file has no other foreign code and no foreign import: see [`join`](#putting-it-together).) What stands in a good block and is no function stays where it is, and the parser finds it at the top of the file. So a comment stays a comment, and a `const` in a block declares a constant.
 
 ### A function in a block
 
@@ -206,7 +212,7 @@ else:
 append to added:
     var Gloss_foreign_NAME = C.Gloss_sym
         ("SPEC", "NAME")
-add NAME to foreign
+add NAME to the set foreign
 return r + 1 if t[r] is ';', else r
 ```
 
@@ -259,12 +265,12 @@ C knows nothing of Gloss's way to call a function. So C is given another one, wh
 ```pseudo | wrapper(i): t[i] is `export`, t[i+3] the parenthesis.
 name <- text of t[i+2]
 params, shut <- parameters(i + 4)
-b <- the first place after shut where a
-     '{' is, or past the end of the list
+b <- shut + 1
+while t[b] exists and is no '{':
+    b += 1
 R <- the text of src from t[shut+1] up
      to the end of t[b-1], or "" if
-     b = shut + 1 or t[shut+1] does not
-     exist
+     b = shut + 1
 args <- empty
 for the parameters (from, to):
     if from = to: next one
@@ -304,9 +310,12 @@ var Gloss_export_NAME = C.Gloss_export(NAME,
 ```pseudo | join. `inserts` is in the order of the text, since the functions were met in it.
 if inserts, added and libs are all
         empty:
-    the new text is src, unchanged
+    -- not out: what was made blank
+    -- comes back
+    the new text is src
+    inserted is empty
     return
-for each error, at offset o:
+for each error, at offset o in src:
     o += the lengths of all pieces of
          inserts whose offset is <= o
 shift <- 0;  from <- 0
@@ -355,21 +364,23 @@ The other way is needed too, by an editor that asks what is under the cursor. Ad
 
 ## What the checker asks
 
-The new text is checked like any other, so a type that does not exist is found in the ordinary way, at the place of the signature. A few questions are left that only C has, and the checker asks them of the names in `foreign` and `exports`, after everything else. All errors are reported at the function's name.
+The new text is checked like any other, so a type that does not exist is found in the ordinary way, at the place of the signature. A few questions are left that only C has, and the checker asks them of the names in `foreign` and `exports`, after everything else. A name that is no function of the package is passed over, since something has been said of it. For each function the questions come in the order of this table, up to the last row, and the errors are reported at the function's name.
 
 {{check diagnostics}}
 | A file with | What the compiler says |
 |---|---|
 | `import std.c; foreign import l "system:c"; foreign l { fn f(); }` | `foreign function f needs import std.unsafe in its file` |
-| `import std.c; import std.unsafe; foreign import l "system:c"; foreign l { fn f(s: string); }` | `s has type string, which isn't a C type` |
-| `import std.c; import std.unsafe; foreign import l "system:c"; foreign l { fn f() (c.int, c.int); }` | `a foreign function returns at most one value` |
 | `import std.c; export fn f<T any>(a: c.int) { _ = a; }` | `export fn f can't have type parameters: C calls it` |
-| `import std.c; export fn f() c.cstring { c.cstring("a") }` | `export fn f can't return a c.cstring` |
+| `import std.c; import std.unsafe; foreign import l "system:c"; foreign l { fn f(s: string); }` | `foreign function f: s has type string, which isn't a C type (a number, bool, pointer, rawptr, extern struct or c.cstring)` |
+| `import std.c; import std.unsafe; foreign import l "system:c"; foreign l { fn f() (c.int, c.int); }` | `a foreign function returns at most one value` |
+| `import std.c; export fn f() (c.int, c.int) { return 1, 2; }` | `export fn f returns at most one value` |
+| `import std.c; export fn f() c.cstring { c.cstring("a") }` | `export fn f can't return a c.cstring: C would keep Gloss's memory (return a rawptr from c.malloc)` |
+| `import std.c; export fn f() string { "a" }` | `export fn f returns string, which isn't a C type (a number, bool, pointer, rawptr, extern struct or c.cstring)` |
 | `import std.c; import std.unsafe; foreign import l "system:c"; foreign l { fn f(); } fn g() { f(); }` | `calling foreign function f must be inside an unsafe { } block` |
 
-A **C type** is a number that is not complex, `bool`, a pointer, `rawptr`, `c.cstring`, or a struct with a name whose fields all are such. In a struct an array of these is one too, and `c.cstring` is none. An alias counts as what it stands for. The same is asked of the fields of an `extern struct`.
+A **C type** is a number that is not complex, `bool`, a pointer, `rawptr`, `c.cstring`, or a struct with a name whose fields all are such. In a struct an array of these is one too, and `c.cstring` is none. An alias counts as what it stands for. The same is asked of the fields of an `extern struct`, and reported at the field.
 
-The last row comes from the check of calls, which looks a function up in `foreign`.
+A `c.cstring` may be a foreign function's result, but not an exported one's. The last row comes from the check of calls, which looks a function up in `foreign`.
 
 ## What it gets wrong
 
