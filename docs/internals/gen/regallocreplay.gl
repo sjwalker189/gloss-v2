@@ -1,0 +1,407 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Judges what a register allocator made, whichever: the function is gone
+// through as the processor would, with a note of which value each
+// register and each place on the stack holds. Every argument has to be in
+// a register that its operation allows, with the right value in it.
+
+import std.fmt;
+
+// What a place holds: a value of the input, or from here down a result of
+// a value that has several, which its Select has yet to take.
+const regallocreplayPart = -100;
+
+struct RegallocreplayState {
+	m: *RegallocMachine,
+	before: *RegallocFunc,
+	after: *RegallocFunc,
+	same: List<int> = [], // for values that are made again, the first that is just like each
+	made: Map<string, int> = {}, // the first of them, by its operation, aux and arguments
+	out: Map<int, Map<int, int>> = {}, // what the places hold at the end of each block
+	wrong: List<string> = [],
+	idle: List<int> = [], // new values that change nothing
+	loud: bool = false, // whether faults are noted: only when the states are final
+}
+
+// regallocreplay returns what is wrong with after, which was made of
+// before.
+fn regallocreplay(m: *RegallocMachine, before: *RegallocFunc, after: *RegallocFunc) List<string> {
+	return regallocreplayRun(m, before, after).wrong;
+}
+
+fn regallocreplayRun(m: *RegallocMachine, before: *RegallocFunc, after: *RegallocFunc) *RegallocreplayState {
+	val s = &RegallocreplayState(m: m, before: before, after: after);
+	s.twins();
+	if fmt.sprint(before.order) != fmt.sprint(after.order) {
+		s.wrong.push("the blocks are not the same");
+		return s;
+	}
+	for id in before.order {
+		s.kept(id);
+	}
+	if len(s.wrong) > 0 {
+		return s;
+	}
+	for {
+		val old = fmt.sprint(before.order.map(b => s.out.get(b).map(o => len(o)).unwrap(-1)).collect());
+		for id in before.order {
+			s.block(id);
+		}
+		if fmt.sprint(before.order.map(b => s.out.get(b).map(o => len(o)).unwrap(-1)).collect()) == old {
+			break;
+		}
+	}
+	s.loud = true;
+	for id in before.order {
+		s.block(id);
+	}
+	return s;
+}
+
+impl RegallocreplayState {
+	fn fault(&self, b: int, v: int, what: string) {
+		if self.loud {
+			self.wrong.push(`b${b}: v${v} ${self.after.value(v).op}: ${what}`);
+		}
+	}
+
+	fn place(self, c: int) int {
+		val x = self.after.value(c);
+		return if x.reg >= 0 { x.reg } else { x.place };
+	}
+
+	fn needs(self, v: int) bool {
+		return match self.before.value(v).class {
+			Word | Float => true,
+			_ => false,
+		};
+	}
+
+	// again tells whether a value of the input may be made again.
+	fn again(self, v: int) bool {
+		val x = self.before.value(v);
+		return x.info.again && x.args.all(a => self.before.value(a).info.fixed);
+	}
+
+	// twins finds the values that are made again, or stand for a register
+	// that never changes, and are the same but for their numbers: a register
+	// with one of them has the others too.
+	fn twins(&self) {
+		for v in self.before.values {
+			if v.block < 0 || !self.again(v.id) && !v.info.fixed {
+				self.same.push(v.id);
+				continue;
+			}
+			val key = `${v.op} ${v.aux} ${v.args}`;
+			self.same.push(self.made.get(key).unwrap(v.id));
+			if self.made.get(key).isNone() {
+				self.made[key] = v.id;
+			}
+		}
+	}
+
+	// old tells whether a value of the output is one of the input.
+	fn old(self, v: int) bool {
+		return v < len(self.before.values) && self.before.value(v).block >= 0 && (self.before.value(v).op == self.after.value(v).op || self.before.value(v).op == "KeepAlive");
+	}
+
+	// kept sees to it that a block has the values that it had, in their
+	// order, less those that are made again.
+	fn kept(&self, id: int) {
+		val want = self.before.block(id).values.filter(v => !self.again(v)).collect();
+		val have = self.after.block(id).values.filter(v => self.old(v) && !self.again(v)).collect();
+		if fmt.sprint(want) != fmt.sprint(have) {
+			val i = rangeOf(0, min(len(want), len(have))).find(i => want[i] != have[i]).unwrap(min(len(want), len(have)));
+			self.wrong.push(`b${id}: the values of the input are not there in their order: v${want.get(i).unwrap(0)} was to come, and v${have.get(i).unwrap(0)} does`);
+		}
+	}
+
+	fn block(&self, id: int) {
+		val b = self.after.block(id);
+		var state: Map<int, int> = {};
+		var first = true;
+		for i, p in b.from {
+			val end = match self.out.get(p.0) {
+				Some(end) => end,
+				None => continue, // not known yet
+			};
+			val now = self.edge(id, i, end);
+			if first {
+				state = now;
+				first = false;
+				continue;
+			}
+			for k in state.keys().collect() {
+				if now.get(k) != state.get(k) {
+					delete(state, k);
+				}
+			}
+		}
+		if first && len(b.from) > 0 {
+			return;
+		}
+		var begun = false;
+		for v in b.values {
+			val op = self.after.value(v).op;
+			if op == "Phi" {
+				continue;
+			}
+			val early = ["ArgIntReg", "ArgFloatReg", "LoweredGetClosurePtr"].contains(op);
+			if early && begun {
+				self.fault(id, v, "something comes before a value that a register brings into the function");
+			}
+			begun = begun || !early && op != "InitMem" && op != "SP" && op != "SB" && !self.before.value(min(v, len(self.before.values) - 1)).info.fixed;
+			self.one(id, v, &state);
+		}
+		val wants = self.before.block(id).controls;
+		if len(wants) != len(b.controls) {
+			self.fault(id, 0, "the block has other controls");
+			return;
+		}
+		for i, c in b.controls {
+			if self.needs(wants[i]) {
+				self.holds(id, c, c, wants[i], self.m.kindOf(self.before.value(wants[i]).class), state);
+			} else if c != wants[i] {
+				self.fault(id, c, "another control");
+			}
+		}
+		self.out[id] = state;
+	}
+
+	// edge is the state after an edge into a block: the phis are made there,
+	// all at once.
+	fn edge(&self, id: int, i: int, end: Map<int, int>) Map<int, int> {
+		var now: Map<int, int> = {};
+		val phis = self.after.block(id).values.filter(v => self.after.value(v).op == "Phi").collect();
+		for k, v in end {
+			if !phis.contains(v) {
+				now[k] = v;
+			}
+		}
+		for v in phis {
+			if !self.needs(v) {
+				if fmt.sprint(self.after.value(v).args) != fmt.sprint(self.before.value(v).args) {
+					self.fault(id, v, "other arguments");
+				}
+				continue;
+			}
+			val c = self.after.value(v).args[i];
+			val want = self.before.value(v).args[i];
+			val at = self.place(v);
+			if at < 0 || self.place(c) != at {
+				self.fault(id, v, `its argument v${c} is not in the same place`);
+			} else if end.get(at).unwrap(-1) != self.same[want] {
+				self.fault(id, v, `on the edge from b${self.after.block(id).from[i].0} its place holds ${self.name(end.get(at))}, not v${want}`);
+			}
+			now[at] = v;
+		}
+		return now;
+	}
+
+	fn name(self, v: Option<int>) string {
+		return match v {
+			None => "nothing",
+			Some(v) => if v <= regallocreplayPart { "a part of a result" } else { `v${v}` },
+		};
+	}
+
+	// holds sees to it that c, which stands for want, is in a register of a
+	// set, and that the register has it.
+	fn holds(&self, b: int, v: int, c: int, want: int, set: u64, state: Map<int, int>) {
+		val at = self.place(c);
+		if at < 0 || at >= regallocedgeSlots {
+			self.fault(b, v, `v${c} is in no register`);
+			return;
+		}
+		if set >> at & 1 == 0 {
+			self.fault(b, v, `v${c} may not be in ${self.m.registers[at]}`);
+		}
+		if state.get(at).unwrap(-1) != self.same[want] {
+			self.fault(b, v, `${self.m.registers[at]} holds ${self.name(state.get(at))}, not v${want}`);
+		}
+	}
+
+	// define puts a value in a place, and nowhere else: what others hold of
+	// it is from the last time round a loop.
+	fn define(&self, state: *Map<int, int>, at: int, v: int) {
+		for k in state.keys().collect() {
+			if (*state)[k] == v {
+				delete(*state, k);
+			}
+		}
+		if at >= 0 {
+			(*state)[at] = v;
+		}
+	}
+
+	fn one(&self, b: int, v: int, state: *Map<int, int>) {
+		if !self.old(v) || self.again(v) {
+			self.new(b, v, state);
+			return;
+		}
+		val x = self.after.value(v);
+		val y = self.before.value(v);
+		if y.op == "KeepAlive" {
+			// Its first argument is kept on the stack, or need not be kept.
+			if x.op == "KeepAlive" && (self.place(x.args[0]) < regallocedgeSlots || state.get(self.place(x.args[0])).unwrap(-1) != y.args[0]) {
+				self.fault(b, v, `the stack does not have v${y.args[0]}`);
+			}
+			return;
+		}
+		if len(x.args) != len(y.args) || x.aux != y.aux {
+			self.fault(b, v, "it is not what it was");
+			return;
+		}
+		var args = y.args;
+		if y.info.commutative && len(args) > 1 {
+			// They may have changed places.
+			val at = self.place(x.args[0]);
+			if self.needs(args[0]) && self.needs(args[1]) && state.get(at).unwrap(-1) != self.same[args[0]] && state.get(at).unwrap(-1) == self.same[args[1]] {
+				args = [args[1], args[0]].concat(args[2:]);
+			}
+		}
+		for i, a in args {
+			if !self.needs(a) {
+				if x.args[i] != a {
+					self.fault(b, v, `v${x.args[i]} in place of v${a}`);
+				}
+				continue;
+			}
+			if val Some(set) = y.info.inputs.find(p => p.0 == i) {
+				self.holds(b, v, x.args[i], a, set.1, *state);
+			}
+		}
+		val fixed = match y.op {
+			"SP" => self.m.sp,
+			"SB" => self.m.sb,
+			"ZERO" => self.m.zero,
+			"GetG" => self.m.g,
+			_ => -1,
+		};
+		if fixed >= 0 {
+			if x.reg != fixed {
+				self.fault(b, v, "it is in another register than its own");
+			}
+			(*state)[fixed] = self.same[v];
+			return;
+		}
+		if ["Select0", "Select1", "SelectN"].contains(y.op) {
+			if self.needs(v) {
+				val i = match y.op {
+					"Select0" => 0,
+					"Select1" => 1,
+					_ => int.parse(y.aux.trimChars("[]")).unwrap(0),
+				};
+				if x.reg < 0 || state.get(x.reg).unwrap(-1) != regallocreplayPart - 100 * x.args[0] - i {
+					self.fault(b, v, "the result that it takes is not in its register");
+				}
+				self.define(state, x.reg, v);
+			}
+			return;
+		}
+		if y.op == "Arg" {
+			self.define(state, x.place, v);
+			return;
+		}
+		// What the instruction overwrites.
+		val from = x.args.map(a => self.place(a)).filter(p => p >= 0 && p < regallocedgeSlots).collect();
+		for i in y.info.loses {
+			delete(*state, self.place(x.args[i]));
+		}
+		if y.info.temp {
+			if x.temp < 0 || self.m.ints & self.m.open(self.before) >> x.temp & 1 == 0 || from.contains(x.temp) || x.temp == x.reg || x.regs.contains(x.temp) {
+				self.fault(b, v, "it has no register of its own to work in");
+			} else {
+				delete(*state, x.temp);
+			}
+		}
+		for r in len(self.m.registers) {
+			if y.info.clobbers >> r & 1 == 1 {
+				delete(*state, r);
+			}
+		}
+		val single = self.needs(v);
+		var taken: List<int> = [];
+		for o in y.info.outputs {
+			if o.1 == 0 {
+				continue;
+			}
+			val r = if single { x.reg } else { x.regs.get(o.0).unwrap(-1) };
+			if r < 0 || o.1 >> r & 1 == 0 {
+				self.fault(b, v, `its result ${o.0} is in a register that is not allowed, or in none`);
+				continue;
+			}
+			// (A register that no value may have is allowed if the entry says so.)
+			if self.m.open(self.before) >> r & 1 == 0 {
+				self.fault(b, v, `${self.m.registers[r]} is never given out`);
+			}
+			if taken.contains(r) {
+				self.fault(b, v, "two results are in one register");
+			}
+			taken.push(r);
+			if y.info.inPlace && o.0 == 0 && r != self.place(x.args[0]) {
+				self.fault(b, v, "its result is not in the register of its first argument");
+			}
+			if y.info.apart && from.contains(r) {
+				self.fault(b, v, "its result is in the register of an argument");
+			}
+			if single {
+				self.define(state, r, v);
+			} else {
+				(*state)[r] = regallocreplayPart - 100 * v - o.0;
+			}
+		}
+	}
+
+	// sets notes what a new value puts into its place.
+	fn sets(&self, v: int, at: int, has: int, state: *Map<int, int>) {
+		if self.loud && state.get(at).unwrap(-1) == has {
+			self.idle.push(v);
+		}
+		(*state)[at] = has;
+	}
+
+	// new is a value that the allocator added.
+	fn new(&self, b: int, v: int, state: *Map<int, int>) {
+		val x = self.after.value(v);
+		val at = self.place(v);
+		if at < 0 {
+			self.fault(b, v, "it is nowhere");
+			return;
+		}
+		if ["Copy", "LoadReg", "StoreReg"].contains(x.op) {
+			val from = self.place(x.args.first().unwrap(v));
+			val has = state.get(from).unwrap(-1);
+			if from < 0 || has < 0 {
+				self.fault(b, v, `there is nothing in the place of v${x.args.first().unwrap(v)}`);
+				delete(*state, at);
+				return;
+			}
+			if (from >= regallocedgeSlots) != (x.op == "LoadReg") || (at >= regallocedgeSlots) != (x.op == "StoreReg") {
+				self.fault(b, v, "it is between places that it cannot join");
+			}
+			if at < regallocedgeSlots && (self.m.kindOf(self.before.value(has).class) & self.m.open(self.before)) >> at & 1 == 0 {
+				self.fault(b, v, `v${has} may not be in ${self.m.registers[at]}`);
+			}
+			self.sets(v, at, has, state);
+			return;
+		}
+		match self.made.get(`${x.op} ${x.aux} ${x.args}`) {
+			Some(first) => {
+				val y = self.before.value(first);
+				if at >= regallocedgeSlots || (y.info.outputs[0].1 & self.m.open(self.before)) >> at & 1 == 0 {
+					self.fault(b, v, "it is made in a register that is not allowed");
+				}
+				self.sets(v, at, first, state);
+			},
+			None => {
+				self.fault(b, v, "the function had no such value that may be made again");
+				delete(*state, at);
+			},
+		}
+	}
+}
