@@ -126,3 +126,18 @@ is held to is in the last column.
 | `seams-patterns` | check | what occurs in the expressions of `ERROR` comments | the language tests |
 | `seams-kinds` | check | the first lines of the language tests | `tools/bin/testgloss`, and the tests |
 | `seams-shaken` | check | the settings under which the runtime is tested | `scripts/check-runtime.sh` |
+| `tree-breaks` | check | the inside of a function, what its `break` ends, and whether something is passed on the way | the compiler's `breakTarget` |
+| `tree-configs` | check | a line of an import configuration, and what the compiler says of it | `glossc` |
+| `tree-front` | check | a command line of `glossc`, its status, what it prints, and whether a unit is left behind | `glossc`, and the steps of 1.1 done by the generator |
+| `tree-notnames` | check | the kinds of tokens that are no names in a declaration | the source |
+| `tree-quotes` | check | the text of a token, and what a dump of the tree has for it | the compiler's dump, and that of the second builder |
+| `tree-sums` | check | a sum of the views, how many kinds of nodes are in it, and which | the source |
+| `tree-tails` | check | the inside of a function, and the statement that gives it its value, or none | the compiler's `tailOf` |
+| `tree-trims` | check | a list of `-trimpath`, the name of a file, and what it becomes | the steps of 1.1, and the compiler's function, on made lists too |
+| `tree-unread` | check | why a file cannot be read, and what the compiler says for a source file and for a response file | `glossc`, and the steps of 1.1 |
+| `tree-words` | check | the text of a response file, and its words | `glossc`, and the steps of 1.1 |
+| `tree-dump` | fence | the dump of the tree of a small source: `tree-dump [bytes]` | the second builder, which is held to the compiler's parser |
+| `tree-lists` | fence | the lists of nodes and children of a small source. `root=4 of=14,15 tokens=13` are what the text says of them | the same |
+| `tree-moves` | fence | moves of the builder, each on a line, and the dump of what they make of the text behind the name | the second builder |
+| `tree-steps` | fence | the moves that make the first node of a kind, with what is pending after each: `tree-steps KIND [bytes]` | the same, with moves worked out from the compiler's tree |
+| `tree-view` | fence | what the functions of a view give for a piece of code: `tree-view FnDecl` | the compiler's views |

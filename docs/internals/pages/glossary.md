@@ -24,7 +24,8 @@ A term is explained in full where it first appears. This page has a short defini
 | syntax tree | lossless tree | 1.4 | The parser's result. It has every token of the file in it, trivia included, so the file can be made again from it. |
 | node | | 1.4 | One thing in a tree with the things that belong to it: a statement, an expression. |
 | leaf | | 1.4 | A token in the syntax tree. |
-| checkpoint | | 1.4 | A place the parser notes while it reads, so that a node can later begin there. |
+| checkpoint | mark | 1.4 | A place the parser notes while it reads, so that a node can later begin there. |
+| tree builder | | 1.4 | The part of the parser that makes the syntax tree from the leaves up, one move after another. |
 | typed view | | 1.10 | A struct around a node that reads its parts when asked. It takes the place of a second tree. |
 | precedence | | 1.7 | Which of two operators takes the operand between them: `*` before `+`. |
 | precedence climbing | | 1.7 | A way to parse expressions with one function that is told the lowest precedence it may take. |
@@ -34,6 +35,8 @@ A term is explained in full where it first appears. This page has a short defini
 | recovery | resynchronising | 1.9 | What the parser does after an error so that the rest of the file is still understood. |
 | diagnostic | error message | 2.6 | What the compiler says of a program: a place and a message, as an error or a warning. |
 | front end | | 1.1 | The part of the compiler that reads source: lexer, parser, checker and the writing of the unit. |
+| response file | | 1.1 | A file with arguments for a tool, named on its command line as `@FILE`. |
+| internal compiler error | | 1.1 | A mistake of the compiler itself, reported in one line and with a status of its own, 3. |
 | back end | | 3.10 | The part of the compiler that makes machine code from the unit. |
 | pass | | 4.3 | One walk over a whole program or function that changes or examines one thing. |
 | checker | type checker | 2.6 | The stage that finds what each name means and what type each expression has, and refuses programs that do not fit. |
