@@ -1,0 +1,308 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Chapter T.1: a unit and an archive, taken apart and put together again,
+// with something changed or not, and given to the real stage that reads
+// them. Its tables say what may differ, and what is refused.
+
+import std.fmt;
+import std.fs;
+import std.text;
+
+fn init() {
+	areas.push(Area(
+		name: "seamscopy",
+		checks: {"seams-free": seamscopyFree, "seams-refused": seamscopyRefused},
+	));
+}
+
+// The sizes of an entry in the blocks of an object, on page R.26.
+const seamscopyEntries = [16, 8, 8, 21, 21, 21, 21, 21, 10, 8, 16, 4, 4, 4, 23, 9, 1, 16];
+
+struct SeamscopyMember {
+	head: string, // the first 48 bytes of the header: all but the size
+	text: string, // the lines before the object, or everything
+	object: ?SeamscopyObject,
+}
+
+struct SeamscopyObject {
+	head: Bytes, // magic, fingerprint, flags
+	strings: Bytes,
+	blocks: List<List<Bytes>>, // the entries of each; Data is one
+}
+
+fn seamscopyArchive(b: Bytes) List<SeamscopyMember> {
+	var out: List<SeamscopyMember> = [];
+	var p = 8;
+	for p < len(b) {
+		val n = int.parse(string(b[p + 48:p + 58]).trim()).unwrap(0);
+		val body = b[p + 60:p + 60 + n];
+		val at = string(body).indexOf("\x00go120ld").unwrap(n);
+		out.push(SeamscopyMember(head: string(b[p:p + 48]), text: string(body[:at]), object: if at < n { Some(seamscopyRead(body[at:])) } else { None }));
+		p += 60 + n + n % 2;
+	}
+	return out;
+}
+
+fn seamscopyRead(b: Bytes) SeamscopyObject {
+	val at = (k: int) => pkgbitsFour(b, 20 + 4 * k);
+	var blocks: List<List<Bytes>> = [];
+	for k, size in seamscopyEntries {
+		var l: List<Bytes> = [];
+		if k == 16 {
+			l.push(b[at(k):at(k + 1)]);
+		} else {
+			for var p = at(k); p < at(k + 1); p += size {
+				l.push(b[p:p + size].concat());
+			}
+		}
+		blocks.push(l);
+	}
+	return SeamscopyObject(head: b[:20], strings: b[96:at(0)], blocks: blocks);
+}
+
+fn seamscopyFour(n: int) Bytes { return [u8(n), u8(n >> 8), u8(n >> 16), u8(n >> 24)]; }
+
+fn seamscopyWrite(list: List<SeamscopyMember>, more: int = 0) Bytes {
+	var out: Bytes = Bytes("!<arch>\n");
+	for m in list {
+		var body: Bytes = Bytes(m.text);
+		if val Some(o) = m.object {
+			var data: Bytes = [];
+			var ends: Bytes = [];
+			val start = 96 + len(o.strings);
+			for l in o.blocks {
+				ends.push(...seamscopyFour(start + len(data)));
+				for e in l {
+					data.push(...e);
+				}
+			}
+			ends.push(...seamscopyFour(start + len(data)));
+			body.push(...o.head, ...ends, ...o.strings, ...data);
+		}
+		out.push(...Bytes(m.head + fmt.sprintf("%-10d", len(body) + more) + "`\n"));
+		out.push(...body);
+		if len(body) % 2 == 1 {
+			out.push(0);
+		}
+	}
+	return out;
+}
+
+struct SeamscopyLab {
+	lab: *Lab,
+	dir: string,
+	cfg: string,
+	unit: Bytes,
+	archive: Bytes,
+	program: Bytes,
+	n: int, // the files made so far
+}
+
+const seamscopyMachine = "linux/arm64";
+
+fn seamscopyLab(lab: *Lab) Result<*SeamscopyLab, string> {
+	val dir = lab.place(programFile)?;
+	val l = &SeamscopyLab(lab: lab, dir: dir, cfg: lab.imports(programFile, seamscopyMachine)?, unit: [], archive: [], program: [], n: 0);
+	// The unit is caught as the page shows it.
+	val apart = fs.tempDir("seamscopy").mapErr(e => e.error())?;
+	val at = fs.join(dir, "seamscopy");
+	fs.mkdir(at, true).mapErr(e => e.error())?;
+	val caught = l.tool("glossc", ["-p", "main", "-importcfg", l.cfg, "-glossunit", "none", "-o", "seamscopy/none.a", fs.base(programFile)], apart)?;
+	val units = fs.list(apart).collect().mapErr(e => e.error())?;
+	if caught.0 != 3 || len(units) != 1 {
+		return Err("no unit was left behind: " + caught.1);
+	}
+	l.unit = fs.readBytes(units[0].path).mapErr(e => e.error())?;
+	_ = fs.remove(apart, true);
+	l.archive = (l.compiled(l.unit)?).1;
+	l.program = (l.linked(l.archive)?).1;
+	return Ok(l);
+}
+
+impl SeamscopyLab {
+	fn tool(&self, tool: string, args: List<string>, tmp: string = "") Result<(int, string), string> {
+		var c = self.lab.command(self.dir, seamscopyMachine, fs.join(self.lab.tools, tool), ...args);
+		if tmp != "" {
+			c = c.env("TMPDIR", tmp);
+		}
+		val o = c.mergeOutput().allowFailure().run().mapErr(e => failure(e))?;
+		return Ok((o.code, o.stdout));
+	}
+
+	fn place(&self, kind: string, b: Bytes) Result<string, string> {
+		self.n++;
+		val f = `seamscopy/${self.n}.${kind}`;
+		fs.write(fs.join(self.dir, f), b).mapErr(e => e.error())?;
+		return Ok(f);
+	}
+
+	// compiled is what the back end makes of a unit: an archive, or a
+	// status and a message.
+	fn compiled(&self, unit: Bytes) Result<(int, Bytes, string), string> {
+		val f = self.place("unit", unit)?;
+		val code, said = self.tool("glossc", ["-p", "main", "-importcfg", self.cfg, "-pack", "-glossunit", f, "-o", f + ".a", fs.base(programFile)], self.dir)?;
+		return Ok((code, if code == 0 { fs.readBytes(fs.join(self.dir, f + ".a")).mapErr(e => e.error())? } else { [] }, said));
+	}
+
+	fn linked(&self, archive: Bytes) Result<(int, Bytes, string), string> {
+		val f = self.place("a", archive)?;
+		val code, said = self.tool("glosslink", ["-importcfg", self.cfg, "-o", f + ".prog", f], self.dir)?;
+		return Ok((code, if code == 0 { fs.readBytes(fs.join(self.dir, f + ".prog")).mapErr(e => e.error())? } else { [] }, said));
+	}
+}
+
+// seamscopyTurned is a unit with the elements of some sections in the
+// opposite order, and all references to them changed.
+fn seamscopyTurned(f: PkgbitsFile, which: List<int>) PkgbitsFile {
+	var out = PkgbitsFile(version: f.version, flags: f.flags, sections: []);
+	for s, l in f.sections {
+		var es: List<PkgbitsElement> = [];
+		for e in l {
+			es.push(PkgbitsElement(refs: e.refs.map(r => if which.contains(r.0) { (r.0, len(f.sections[r.0]) - 1 - r.1) } else { r }).collect(), rest: e.rest));
+		}
+		if which.contains(s) {
+			for i in len(es) / 2 {
+				es[i], es[len(es) - 1 - i] = es[len(es) - 1 - i], es[i];
+			}
+		}
+		out.sections.push(es);
+	}
+	return out;
+}
+
+// seamscopyMoved is a copy of the archive with a change of its object.
+fn seamscopyMoved(b: Bytes, change: fn(*SeamscopyObject)) Bytes {
+	var list = seamscopyArchive(b);
+	for i, m in list {
+		if val Some(o) = m.object {
+			var c = o;
+			change(&c);
+			list[i].object = Some(c);
+		}
+	}
+	return seamscopyWrite(list);
+}
+
+// seamscopyOrder puts the relocations of each symbol in another order:
+// all of them turned round, or only those of one offset.
+fn seamscopyOrder(o: *SeamscopyObject, all: bool) {
+	val first = o.blocks[11].map(e => pkgbitsFour(e, 0)).collect();
+	var out: List<Bytes> = [];
+	for i in len(first) - 1 {
+		var l = o.blocks[14][first[i]:first[i + 1]].concat([]);
+		for j in len(l) / 2 {
+			l[j], l[len(l) - 1 - j] = l[len(l) - 1 - j], l[j];
+		}
+		if !all {
+			l.sortBy((a, b) => pkgbitsFour(a, 0) - pkgbitsFour(b, 0));
+		}
+		out.push(...l);
+	}
+	o.blocks[14] = out;
+}
+
+// seamscopyShifted moves the strings of an object: a few bytes stand in
+// front of them, and each reference to one is changed.
+fn seamscopyShifted(o: *SeamscopyObject) {
+	val by = 7;
+	o.strings = Bytes("unused.").concat(o.strings);
+	val fix = (e: Bytes, at: int) => e[:at + 4].concat(seamscopyFour(pkgbitsFour(e, at + 4) + by)).concat(e[at + 8:]);
+	for k in 18 {
+		if k < 8 || k == 17 {
+			o.blocks[k] = o.blocks[k].map(e => fix(e, if k == 17 { 8 } else { 0 })).collect();
+		}
+	}
+}
+
+fn seamscopyFree(s: *Site, t: Checked) Result<List<string>, string> {
+	val l = seamscopyLab(s.lab)?;
+	val f = pkgbitsRead(l.unit)?;
+	if string(pkgbitsWrite(f)) != string(l.unit) || string(seamscopyWrite(seamscopyArchive(l.archive))) != string(l.archive) {
+		return Err("a copy is not the same as what was copied");
+	}
+	val more = seamscopyTurned(f, []);
+	more.sections[0].push(PkgbitsElement(refs: [], rest: Bytes("unused")));
+	more.sections[5].push(more.sections[5][0]);
+	val units: Map<string, Bytes> = {
+		"strings in another order": pkgbitsWrite(seamscopyTurned(f, [0])),
+		"types in another order": pkgbitsWrite(seamscopyTurned(f, [5])),
+		"objects in another order": pkgbitsWrite(seamscopyTurned(f, [4, 6, 7, 8])),
+		"bodies in another order": pkgbitsWrite(seamscopyTurned(f, [9])),
+		"packages in another order": pkgbitsWrite(seamscopyTurned(f, [3])),
+		"an element that nothing refers to": pkgbitsWrite(more),
+		"another hash at the end": l.unit[:len(l.unit) - 8].concat(Bytes("12345678")),
+	};
+	val archives: Map<string, Bytes> = {
+		"strings elsewhere": seamscopyMoved(l.archive, seamscopyShifted),
+		"no RefNames": seamscopyMoved(l.archive, o => {
+			o.blocks[17] = [];
+		}),
+		"another date": seamscopyWrite(seamscopyArchive(l.archive).map(m => SeamscopyMember(head: m.head[:16] + "1700000000  " + m.head[28:], text: m.text, object: m.object)).collect()),
+		"equal relocations in another order": seamscopyMoved(l.archive, o => seamscopyOrder(o, false)),
+		"relocations in another order": seamscopyMoved(l.archive, o => seamscopyOrder(o, true)),
+		"no fingerprints in Autolib": seamscopyMoved(l.archive, o => {
+			o.blocks[0] = o.blocks[0].map(e => e[:8].concat(seamscopyFour(0)).concat(seamscopyFour(0))).collect();
+		}),
+		"no export data": seamscopyWrite(seamscopyArchive(l.archive)[1:]),
+	};
+	var wrong: List<string> = [];
+	var shown = 0;
+	for r in t.table.rows {
+		val what = codeOf(r[1])[0];
+		val of = if r[0] == "unit" { units.get(what) } else { archives.get(what) };
+		val b = of.okOr(`${r[0]}, ${what}: the check does not know this change`)?;
+		shown++;
+		if string(b) == string(if r[0] == "unit" { l.unit } else { l.archive }) {
+			wrong.push(`${what}: nothing was changed`);
+			continue;
+		}
+		val code, made, said = if r[0] == "unit" { l.compiled(b)? } else { l.linked(b)? };
+		if code != 0 {
+			wrong.push(`${what}: it is refused: ${said}`);
+			continue;
+		}
+		val same = string(made) == string(if r[0] == "unit" { l.archive } else { l.program });
+		if same != r[2].startsWith("the same") {
+			wrong.push(`${what}: what is made of it is ${if same { "the same" } else { "another" }}`);
+		}
+	}
+	return Ok(if shown == len(units) + len(archives) { wrong } else { [...wrong, `the check knows ${len(units) + len(archives)} changes, and the page has ${shown}`] });
+}
+
+fn seamscopyRefused(s: *Site, t: Checked) Result<List<string>, string> {
+	val l = seamscopyLab(s.lab)?;
+	// A reference to a type that leads to a string.
+	val f = pkgbitsRead(l.unit)?;
+	val object = f.sections[6].findIndex(e => e.refs.any(r => r.0 == 5)).okOr("no object with a type")?;
+	val e = f.sections[6][object];
+	f.sections[6][object] = PkgbitsElement(refs: e.refs.map(r => if r.0 == 5 { (0, 0) } else { r }).collect(), rest: e.rest);
+	val made = seamscopyArchive(l.archive);
+	val other = made.map(m => SeamscopyMember(head: m.head, text: m.text.replace(" gloss", " glass"), object: m.object)).collect();
+	val cases: Map<string, Bytes> = {
+		"version 5": Bytes([5]).concat(l.unit[1:]),
+		"a byte is missing": l.unit[:len(l.unit) - 9].concat(l.unit[len(l.unit) - 8:]),
+		"a type is a string": pkgbitsWrite(f),
+		"another version of the toolchain": seamscopyWrite(other),
+		"another magic": seamscopyMoved(l.archive, o => {
+			o.head = Bytes("\x00go119ld").concat(o.head[8:]);
+		}),
+		"the size of a member is wrong": seamscopyWrite(made, 2),
+		"made for another export data": seamscopyMoved(l.archive, o => {
+			o.blocks[0] = o.blocks[0].map(e => e[:8].concat(Bytes("12345678"))).collect();
+		}),
+	};
+	var wrong: List<string> = [];
+	for r in t.table.rows {
+		val what = codeOf(r[1])[0];
+		val b = cases.get(what).okOr(`${what}: the check does not know this mistake`)?;
+		val code, _, said = if r[0] == "unit" { l.compiled(b)? } else { l.linked(b)? };
+		if fmt.sprint(code) != codeOf(r[2])[0] || !said.contains(codeOf(r[3]).first().unwrap("")) {
+			wrong.push(`${what}: the status is ${code}: ${said[:min(len(said), 300)]}`);
+		}
+	}
+	return Ok(if len(t.table.rows) == len(cases) { wrong } else { [...wrong, "the page has not every mistake that the check knows"] });
+}
