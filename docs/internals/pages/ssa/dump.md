@@ -50,26 +50,26 @@ There is one blank between two parts. An argument that is missing, which only a 
 
 ### What an operation keeps
 
-The table of operations says for each one [what it keeps](../ref/ops.md#what-an-operation-keeps): the *sort* of its `aux` and `auxInt`. The sort alone decides what is written. Here is the form of each, with an example of what is in the two fields and of the text that this gives:
+The table of operations says for each one [what it keeps](../ref/ops.md#what-an-operation-keeps): the *sort* of its `aux` and `auxInt`. The sort alone decides what is written. Here is the form of each. An example has what is in `auxInt`, what is in `aux` if anything is, and behind the colon the text that this gives:
 
 {{check ssatext-forms}}
-| Sort | What is written | `auxInt` | `aux` | Text |
-| --- | --- | --- | --- | --- |
-| `Bool` | `[false]` if `auxInt` is 0, else `[true]` | `1` | nil | `[true]` |
-| `Int8`, `Int16`, `Int32` | the lowest 8, 16 or 32 bits, as a number with a sign | `-3` | nil | `[-3]` |
-| `Int64` | the whole number, 0 too | `0` | nil | `[0]` |
-| `UInt8` | the lowest 8 bits, as a number without a sign | `-56` | nil | `[200]` |
-| `Float32`, `Float64` | the `f64` of these bits, [as below](#numbers-and-strings) | `4591870180066957722` | nil | `[0.1]` |
-| `String` | the string in quotes, [as below](#numbers-and-strings) | `0` | `"a"` | `{"a"}` |
-| `Sym`, `Typ` | `aux`, or nothing if it is nil | `0` | `main.x` | `{main.x}` |
-| `SymOff`, `CallOff`, `TypSize` | the same, and then `auxInt`, **but not if it is 0** | `0` | `main.x` | `{main.x}` |
-| `NameOffsetInt8` | the same, and then `auxInt`, 0 too | `0` | `s+8` | `{s+8} [0]` |
-| `SymValAndOff` | the same, and then always the upper and the lower 32 bits, each with a sign | `0` | `main.x` | `{main.x} [val=0,off=0]` |
-| `PanicBoundsC`, `PanicBoundsCC` | **first** `auxInt`, 0 too, and then `aux` | `0` | `7` | `[0] {7}` |
-| `CCop` | the name of the operation that has this number | `LessThan` | nil | `[LessThan]` |
-| `FlagConstant` | bits 0 to 3, **directly behind the type** without a blank | `5` | nil | `[N=true,Z=false,C=true,V=false]` |
-| `ARM64BitField` | the bits from 8 up, and the lowest 8 | `1032` | nil | `[lsb=4,width=8]` |
-| `ARM64ConditionalParams` | the operation of bits 0 to 15, the number of bits 16 to 19, and only if bit 25 is 1 that of bits 20 to 24, as `,imm=3` | `NotEqual` + `36962304` | nil | `[cond=NotEqual,nzcv=4,imm=3]` |
+| Sort | What is written | For example |
+| --- | --- | --- |
+| `Bool` | `[false]` if `auxInt` is 0, else `[true]` | `1`: `[true]` |
+| `Int8`, `Int16`, `Int32` | the lowest 8, 16 or 32 bits, as a number with a sign | `-3`: `[-3]` |
+| `Int64` | the whole number, 0 too | `0`: `[0]` |
+| `UInt8` | the lowest 8 bits, as a number without a sign | `-56`: `[200]` |
+| `Float32`, `Float64` | the `f64` of these bits, [as below](#numbers-and-strings) | `4591870180066957722`: `[0.1]` |
+| `String` | the string in quotes, [as below](#numbers-and-strings) | `0`, `"a"`: `{"a"}` |
+| `Sym`, `Typ` | `aux`, or nothing if it is nil | `0`, `main.x`: `{main.x}` |
+| `SymOff`, `CallOff`, `TypSize` | the same, and then `auxInt`, **but not if it is 0** | `0`, `main.x`: `{main.x}` |
+| `NameOffsetInt8` | the same, and then `auxInt`, 0 too | `0`, `s+8`: `{s+8} [0]` |
+| `SymValAndOff` | the same, and then always the upper and the lower 32 bits, each with a sign | `0`, `main.x`: `{main.x} [val=0,off=0]` |
+| `PanicBoundsC`, `PanicBoundsCC` | **first** `auxInt`, 0 too, and then `aux` | `0`, `7`: `[0] {7}` |
+| `CCop` | the name of the operation that has this number | `LessThan`: `[LessThan]` |
+| `FlagConstant` | bits 0 to 3, **directly behind the type** without a blank | `5`: `[N=true,Z=false,C=true,V=false]` |
+| `ARM64BitField` | the bits from 8 up, and the lowest 8 | `1032`: `[lsb=4,width=8]` |
+| `ARM64ConditionalParams` | the operation of bits 0 to 15, the number of bits 16 to 19, and only if bit 25 is 1 that of bits 20 to 24, as `,imm=3` | `NotEqual` + `36962304`: `[cond=NotEqual,nzcv=4,imm=3]` |
 
 The source has two sorts more, `Int128` and `Call`, and no operation has them.
 
@@ -77,7 +77,7 @@ What stands for `aux` in the braces:
 
 - of a symbol its name, `main.x`. The [convention](calls.md#the-older-convention) of a function is not said;
 - of a variable its name, and of a part of a parameter the name, `+` and the offset, `s+0` too;
-- of a type its text, and of a call `AuxCall{main.f}`, or `AuxCall{nil` and `}` if the function is known only when the program runs;
+- of a type its text, and of a call `AuxCall{main.f}`, or `AuxCall{nil}` if the function is known only when the program runs;
 - of the bounds that were broken the one number `{7}` or the two `{7 3}`.
 
 The form hides mistakes. If a value has something in a field that its operation does not use, nothing is written. If an `Int32` has a number that needs more bits, the text has the lowest 32 only. [The checker](checker.md#a-value-by-itself) refuses both, so believe it and not the dump. An `aux` that is nil where there must be one is written as the format of the compiler's language writes a nil: `{%!q(<nil>)}` for a string, and `<nil>` without braces for the bounds.
@@ -86,7 +86,14 @@ The form hides mistakes. If a value has something in a field that its operation 
 
 A floating-point number has the fewest digits that give the same `f64` back, `3.14` or `1`, and an exponent of two digits at least if it would be less than -4 or more than 5: `1e-05`, `1.5e+06`. A constant of 32 bits is kept as an `f64` too, so an `f32` of 0.1 is written `0.10000000149011612`. Zero is `0` or `-0`, and infinity `+Inf` or `-Inf`.
 
-A string is in quotes, with `\n`, `\t`, `\"`, `\\` and the like, `\x00` for a byte that is no character, and characters that can be printed as they are.
+A string is in quotes, and characters that can be printed stand as they are, those outside ASCII too. The others are written with a `\`:
+
+| In the string | Written |
+| --- | --- |
+| `"` and the backslash | `\"`, `\\` |
+| the bytes 7 to 13 | `\a`, `\b`, `\t`, `\n`, `\v`, `\f`, `\r` |
+| another byte below 32, the byte 127, and a byte that is no valid UTF-8 | `\x1f`, `\xff` |
+| another character that cannot be printed | `\u200b`, or `\U000e0001` if it needs more than four digits |
 
 ### Places
 
