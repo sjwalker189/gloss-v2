@@ -1,0 +1,253 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Chapter 3.17, the page on names: which functions get a second form for
+// the other calling convention, by the page's steps, for the packages of
+// the runtime that have assembly; compared with those that the compiler
+// says it makes.
+
+import std.cmd.glossc.ast;
+import std.cmd.glossc.check;
+import std.fs;
+import std.sync;
+import std.text;
+
+fn init() {
+	areas.push(Area(
+		name: "contractnames",
+		checks: {"contract-linked": contractnamesLinked, "contract-registers": contractnamesRegisters},
+		whole: [
+			Whole(name: "the wrappers between two calling conventions, by the page's steps and by the compiler", holds: ["contract-wrappers"], slow: true, run: contractnamesWrappers),
+			Whole(name: "the functions that a program may name, by the page's steps and by the linker", covers: ["contract-linked"], slow: true, run: contractnamesPulls),
+		],
+	));
+}
+
+// A ContractnamesFunc is what the steps ask about a function of a package
+// that is declared outside of a type.
+struct ContractnamesFunc {
+	name: string,
+	link: string, // the name of @linkname, "" without one
+	linked: bool, // it has @linkname
+	body: bool,
+	forStd: bool, // the attribute is @linknamestd
+	unsafeArgs: bool, // @cgo_unsafe_args
+}
+
+// What the assembly of a package defines and uses, by symbol.
+struct ContractnamesAssembly {
+	defines: Map<string, string>,
+	uses: Map<string, List<string>>,
+}
+
+fn contractnamesRead(symabis: string) ContractnamesAssembly {
+	var out = ContractnamesAssembly(defines: {}, uses: {});
+	for l in symabis.lines() {
+		val w = l.words().collect();
+		if len(w) != 3 {
+			continue;
+		}
+		if w[0] == "def" {
+			out.defines[w[1]] = w[2];
+		} else {
+			out.uses[w[1]] = out.uses.get(w[1]).unwrap([]).concat([w[2]]);
+		}
+	}
+	return out;
+}
+
+const contractnamesBoth = ["ABI0", "ABIInternal"];
+
+// contractnamesForms is the page's steps: for a function the convention of
+// its code, and those for which a wrapper is made.
+fn contractnamesForms(path: string, f: ContractnamesFunc, asm: ContractnamesAssembly) (string, List<string>) {
+	val symbol = if f.link != "" { f.link } else { path + "." + f.name };
+	var own = asm.defines.get(symbol).unwrap("ABIInternal");
+	if f.unsafeArgs {
+		own = "ABI0";
+	}
+	var asked = asm.uses.get(symbol).unwrap([]).concat(["ABIInternal"]);
+	if f.linked && (f.body || asm.defines.get(symbol).isSome()) {
+		asked = contractnamesBoth;
+	}
+	return (own, contractnamesBoth.filter(c => asked.contains(c) && c != own).collect());
+}
+
+// contractnamesFuncs is the functions that the files of a package declare
+// outside of types.
+fn contractnamesFuncs(dir: string, files: List<string>) Result<List<ContractnamesFunc>, string> {
+	var out: List<ContractnamesFunc> = [];
+	for n in files {
+		val f = check.parseFile(n, fs.readText(fs.join(dir, n)).mapErr(e => e.error())?);
+		for d in f.root.decls() {
+			if val Fn(fd) = d {
+				val name = fd.name().map(t => t.text()).unwrap("");
+				if name == "_" || len(fd.genericParams()) > 0 {
+					continue;
+				}
+				var one = ContractnamesFunc(name: name, link: "", linked: false, body: fd.body().isSome(), forStd: false, unsafeArgs: false);
+				for a in ast.attributes(fd.syntax()) {
+					if a.name() == "linkname" || a.name() == "linknamestd" {
+						one.linked = true;
+						one.forStd = a.name() == "linknamestd";
+						one.link = regexOf("\"([^\"]+)\"").find(a.syntax().text()).andThen(m => m.groupAt(1)).unwrap("");
+					} else if a.name() == "cgo_unsafe_args" {
+						one.unsafeArgs = true;
+					}
+				}
+				out.push(one);
+			}
+		}
+	}
+	return Ok(out);
+}
+
+// The packages of the running program that have files in assembly.
+const contractnamesPackages = ["runtime", "internal/bytealg", "internal/cpu", "internal/runtime/atomic", "internal/runtime/sys", "internal/chacha8rand", "reflect", "sync/atomic", "syscall"];
+
+fn contractnamesWrappers(s: *Site) Result<List<string>, string> {
+	var wrong: List<string> = [];
+	var counts: List<int> = [];
+	val said = regexOf(`^=-= (\w+) to (\w+) wrapper for (\S+)$`);
+	for machine in ["linux/arm64", "linux/amd64", "darwin/arm64"] {
+		for p in contractnamesPackages {
+			val path, dir, files, asm = s.lab.packageOf(p, machine)?;
+			val out = s.lab.compilePackage(p, machine, ["-d=abiwrap=1"], [])?;
+			val symabis = if len(asm) == 0 { "" } else { fs.readText(fs.join(s.lab.dir, "package-" + path.replace("/", "-") + "." + machine.replace("/", "."), "symabis")).mapErr(e => e.error())? };
+			val made = out.lines().flatMap(l => said.find(l).map(m => [m.groupAt(3).unwrap("") + " " + m.groupAt(1).unwrap("") + " " + m.groupAt(2).unwrap("")]).unwrap([])).collect().sortedBy(text.compare);
+			val names = contractnamesRead(symabis);
+			var steps: List<string> = [];
+			for f in contractnamesFuncs(dir, files)? {
+				val own, more = contractnamesForms(path, f, names);
+				for c in more {
+					steps.push(f.name + " " + c + " " + own);
+				}
+			}
+			if p == "runtime" {
+				counts.push(len(made));
+			}
+			wrong.push(...differ(`${p} for ${machine}: the wrappers`, steps, made));
+		}
+	}
+	// The rows of the page: a package, a function, its own convention, and
+	// that of the wrapper.
+	for r in rowsOf(s.pages, "contract-wrappers")? {
+		val path, name = (one(r[0])?).cutLast(".").okOr(r[0])?;
+		val _, dir, files, _ = s.lab.packageOf(path, "linux/arm64")?;
+		val f = (contractnamesFuncs(dir, files)?).find(f => f.name == name).okOr(`${path} has no ${name}`)?;
+		val symabis = fs.readText(fs.join(s.lab.dir, "package-" + path.replace("/", "-") + ".linux.arm64", "symabis")).unwrap("");
+		val own, more = contractnamesForms(path, f, contractnamesRead(symabis));
+		if one(r[2])? != own || !matches(codeOf(r[3]), more) {
+			wrong.push(`${path}.${name} has the convention ${own}, and wrappers for ${more}: ${r}`);
+		}
+	}
+	if counts.any(c => c < 400 || c > 520) {
+		wrong.push(`the runtime has ${counts} wrappers, and the page says between 400 and 520`);
+	}
+	return Ok(wrong);
+}
+
+// contractnamesLinked holds {{check contract-linked}}: names that the
+// linker and the runtime both have. A name with <> in it has a text of the
+// machine there.
+fn contractnamesLinked(s: *Site, t: Checked) Result<List<string>, string> {
+	val all = (dir: string, suffixes: List<string>) => text.join(fs.walk(fs.join(s.root, dir)).collect().unwrap([]).filter(e => suffixes.any(x => e.name.endsWith(x)) && !e.name.endsWith("_test.gl")).map(e => fs.readText(e.path).unwrap("")), "\n");
+	val linker = all("compiler/lib/backend/link", [".gl"]);
+	val runtime_ = all("runtime/lib", [".gl", ".s"]);
+	var wrong: List<string> = [];
+	for r in t.table.rows {
+		for n in codeOf(r[0]) {
+			val plain = n.trimPrefix("runtime.");
+			if n.startsWith("_rt0_") {
+				if !linker.contains(`"_rt0_%s_%s"`) || !runtime_.contains(`TEXT ${n}(SB)`) {
+					wrong.push(`${n} is not where a program begins`);
+				}
+			} else if !linker.contains(`"${n}"`) && !linker.contains(`"${n}=`) || !regexOf(`\b` + contractnamesQuoted(plain) + `\b`).matches(runtime_) && plain != "main..inittask" {
+				wrong.push(`the linker and the runtime do not both have ${n}`);
+			}
+		}
+	}
+	return Ok(wrong);
+}
+
+fn contractnamesQuoted(s: string) string { return s.replace(".", "[.]"); }
+
+// contractnamesRegisters holds {{check contract-registers}}: what a
+// register is for, by the names that the two assemblers give to it.
+fn contractnamesRegisters(s: *Site, t: Checked) Result<List<string>, string> {
+	var wrong: List<string> = [];
+	val files = [sourceOf(s.root, "compiler/lib/internal/obj/arm64/a.out.gl")?, sourceOf(s.root, "compiler/lib/internal/obj/x86/a.out.gl")?];
+	for r in t.table.rows {
+		val names = codeOf(r[3]);
+		for k in 2 {
+			val reg = codeOf(r[1 + k]).first().unwrap("");
+			if len(names) <= k || names[k] == "-" {
+				continue;
+			}
+			val says = regexOf(`(?m)^\t` + names[k] + `\s+= (?:REG_)?(\w+)( \+ 15)?`).find(files[k]).map(m => m.groupAt(1).unwrap("") + m.groupAt(2).unwrap("")).unwrap("nothing").replace("X0 + 15", "X15");
+			if says != reg {
+				wrong.push(`${names[k]} is ${says}, and the page has ${reg}`);
+			}
+		}
+	}
+	return Ok(wrong);
+}
+
+// contractnamesMay is the page's steps: whether a package outside of the
+// library may refer to a function of the runtime by @linkname.
+fn contractnamesMay(from: string, symbol: string, reserved: Map<string, List<string>>, marked: bool, forStd: bool, std: bool) bool {
+	if val Some(list) = reserved.get(symbol) {
+		return list.contains(from);
+	}
+	return marked || forStd && std;
+}
+
+// contractnamesReserved reads the linker's list of symbols that only some
+// packages may name.
+fn contractnamesReserved(root: string) Result<Map<string, List<string>>, string> {
+	val src = (sourceOf(root, "compiler/lib/backend/link/loader/loader.gl")?).cut("var blockedLinknames = ").okOr("no blockedLinknames")?;
+	var out: Map<string, List<string>> = {};
+	for m in regexOf(`(?m)^\t"([^"]+)":\s+\[([^\]]*)\]`).findAll(src.1.cut("\n});").unwrap((src.1, "")).0) {
+		out[m.groupAt(1).unwrap("")] = regexOf(`"([^"]+)"`).findAll(m.groupAt(2).unwrap("")).map(q => q.groupAt(1).unwrap("")).collect();
+	}
+	return if len(out) != 71 || out.values().any(l => len(l) > 1) { Err(`blockedLinknames has ${len(out)} names, and pages/contract/names.md says 71 with one package each`) } else { Ok(out) };
+}
+
+// contractnamesPulls links programs that each name one function of the
+// runtime, and compares which of them the linker takes.
+fn contractnamesPulls(s: *Site) Result<List<string>, string> {
+	val reserved = contractnamesReserved(s.root)?;
+	val _, dir, files, _ = s.lab.packageOf("runtime", s.lab.host)?;
+	var asked: List<(string, bool)> = [];
+	var n = 0;
+	for f in contractnamesFuncs(dir, files)? {
+		val symbol = if f.link != "" { f.link } else { "runtime." + f.name };
+		if !symbol.startsWith("runtime.") {
+			continue;
+		}
+		n++;
+		// (Some of each sort.)
+		if n % (if f.linked { 17 } else { 199 }) == 0 || ["runtime.nanotime", "runtime.casgstatus", "runtime.memmove", "runtime.publicationBarrier", "runtime.newcoro", "runtime.rand"].contains(symbol) {
+			asked.push((symbol, contractnamesMay("main", symbol, reserved, f.linked && !f.forStd, f.forStd, false)));
+		}
+	}
+	asked.push(("runtime.mapaccess1", contractnamesMay("main", "runtime.mapaccess1", reserved, true, false, false)));
+	val said = match sync.mapAll<(string, bool), string, string>(asked, a => {
+		val name = "contract-pull-" + a.0.replace(".", "-");
+		val at = contractPlace(s.lab, name, `import std.unsafe;` + "\n" + `@linkname("${a.0}") fn other();` + "\n" + `fn main() { unsafe { other(); } }` + "\n")?;
+		val out = s.lab.command(at, s.lab.host, "gloss", "build", "-o", "program", name + ".gl").mergeOutput().allowFailure().run().mapErr(e => failure(e))?;
+		val refused = out.stdout.contains("invalid reference to " + a.0);
+		return Ok(if refused == a.1 || !refused && out.code != 0 { `a program that names ${a.0}: ${text.quote(out.stdout)}, and by the page it is ${if a.1 { "taken" } else { "refused" }}` } else { "" });
+	}, 4) {
+		Ok(l) => l,
+		Err(e) => return Err(e),
+	};
+	var wrong = said.filter(l => l != "").collect();
+	if len(asked) < 20 || !asked.any(a => a.1) || asked.all(a => a.1) {
+		wrong.push(`only ${len(asked)} names were asked for`);
+	}
+	return Ok(wrong);
+}

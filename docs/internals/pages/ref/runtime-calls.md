@@ -25,7 +25,7 @@ Else it is written like any other, and that is not wrong, only longer. The objec
 ## How to read the table
 
 - *Called for* is the piece of a program that the compiler makes the call for. "Nothing" is said of a function that no program calls for these reasons: the list was made for more machines and tools than Gloss has. Nothing that the compiler makes of the tree refers to one of those, though the runtime's own assembly may. Channels, `uintptr` and complex numbers are types that only some packages of the tree can name.
-- *Declared as* is the type that the compiler checks its own calls with. `T` stands for a type that is put in for each call: the element, the key. `*byte` stands for a pointer to something that the compiler does not look into, most often the descriptor of a type. The first 228 have a declaration, in `typecheck/builtin.gl`. The code generator calls the others without one, and for these the column has the runtime's own.
+- *Declared as* is the type that the compiler checks its own calls with. `T` stands for a type that is put in for each call: the element, the key. `*byte` stands for a pointer to something that the compiler does not look into, most often the descriptor of a type. The first 227 have a declaration, in `typecheck/builtin.gl`. The code generator calls the others without one, and for these the column has the runtime's own.
 - *Convention* is "registers" for functions that take their arguments as [[4.1]] says, and "its own" for those in [the last table](#functions-with-rules-of-their-own). It is empty for variables and descriptors.
 - *In the runtime* is where it is declared, below `runtime/lib/`. For a function in assembly this is the file with its Gloss declaration, if it has one.
 
