@@ -266,6 +266,10 @@ The tables have lines for these, or room, and the assembler refuses them all the
 | `PUSHW CS` | Of the segment registers only `FS` and `GS` can be pushed, |
 | `POPW DS` | and popped, |
 | `PUSHL FS` | with 64 bits or 16. |
+| `MOVL TR6, AX` | `TR6` and `TR7` were registers of the 386 and the 486. |
+| `INVLPG AX` | The operand has to be memory: with a register, this is `SWAPGS`. The same is true of `INVPCID`, `CMPXCHG8B`, `CMPXCHG16B`, `XRSTOR`, `XRSTORS`, and moves such as `MOVNTIL`. |
+| `NEGL AH` | In an operation of 32 bits, 4 is the number of `SP`. |
+| `ADDQ $8(AX), R9` | An address is not a constant. `MOVQ` and `MOVL` take it, because they [become](#what-has-been-changed-before) `LEAQ` and `LEAL`. |
 | `FUCOMPP F0, F7` | Only `F1` has an encoding. |
 | `FCOMDPP F0, F7` | The same. |
 | `CALL 0(PC)` | A call is of a function by its name, or of an address in a register or memory. |

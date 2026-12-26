@@ -14,8 +14,8 @@ A row of the table of [arm64 instructions](arm64.md) ends in a number, its **cas
 | Operand | Example | Its parts |
 | --- | --- | --- |
 | a general register | `R1`, `RSP`, `ZR` | `.SP` and `.ZR`: is it this one? `.R`: is it a general register at all? |
-| memory | `8(R1)`, `x-8(SP)`, `·a+4(SB)` | `.base`, the register, absent for a named place; `.off`; `.sym`, the symbol |
-| memory with an index | `(R1)(R2.SXTW<<3)` | `.base`, `.index`, `.option`, `.amount` |
+| memory | `8(R1)`, `x-8(SP)`, `·a+4(SB)` | `.base`, the register, absent for a named place. Only a jump can have `ZR` there; `.off`; `.sym`, the symbol |
+| memory with an index, not of a named place | `(R1)(R2.SXTW<<3)` | `.base`; `.index`, which is not `RSP`; `.option`, `.amount` |
 | an address as a constant | `$8(R1)`, `$x-8(SP)`, `$·a(SB)` | `.base`, `.off`, `.sym` |
 | a shifted register | `R1<<2` | `.amount`; `.kind` is 0 for `<<`, 1 for `>>`, 2 for `->`, 3 for `@>` |
 | an extended register | `R1.UXTW<<2` | `.amount`; `.option` is 0 to 7 for `UXTB`, `UXTH`, `UXTW`, `UXTX`, `SXTB`, `SXTH`, `SXTW`, `SXTX` |
@@ -195,6 +195,7 @@ if has(to.sym) {
 	word 0
 	reloc ADDR 4 to
 } else {
+	must -(1<<31) <= to && to < 1<<32
 	word to & 0xffffffff
 }
 ```
@@ -736,7 +737,7 @@ reloc ADDRARM64 8 to
 
 ```arm64-case 58 | A load with an order, or one that watches the address. A field that is not used is all ones.
 if has(to.first) {
-	must to.first != to.second
+	must to.first != to.second && !to.float
 	word REG | 31<<16 | to.second<<10 | from.base<<5 | to.first
 } else {
 	word REG | 31<<16 | 31<<10 | from.base<<5 | to
@@ -745,6 +746,7 @@ if has(to.first) {
 
 ```arm64-case 59 | A store with an order, or one that says in `to2` whether it was done. That register has to be another than those it depends on.
 a = from.first or from
+must !has(from.first) || !from.float
 if has(to2) {
 	must to2 != a && (to.SP || to2 != to.base)
 	must !has(from.second) || to2 != from.second
@@ -757,6 +759,7 @@ word REG | from<<16 | (to.base or 31)<<5 | to2
 ```
 
 ```arm64-case 106 | A comparison and exchange of two registers. Each pair starts at an even one.
+must !from.float && !to2.float
 must from.first & 1 == 0 && to2.first & 1 == 0
 must from.second == from.first + 1 && to2.second == to2.first + 1
 word REG | from.first<<16 | (to.base or 31)<<5 | to2.first
@@ -1049,7 +1052,7 @@ def lanes(n, Q, z) {
 ```arm64-def | After a load with `.P` the base moves by a register, or by exactly the bytes that were loaded: then the field is 31. The offset may be left out, and is the same: `VLD1.P (R0), [V1.B16]`.
 def moved(index, off, n, Q, z) {
 	many = if op in [VLD1R, VLD2R, VLD3R, VLD4R] { n<<z } else { n * (8<<Q) }
-	must has(index) || off == many || off == 0
+	must if has(index) { index != 31 } else { off == many || off == 0 }
 	1<<23 | (index or 31)<<16
 }
 ```
@@ -1073,7 +1076,7 @@ def one(i, z) {
 
 ```arm64-case 97 | A load of one element.
 if post {
-	must has(from.index) || from.off == 1<<to.size
+	must if has(from.index) { from.index != 31 } else { from.off == 1<<to.size }
 	word 0x0dc00000 | (from.index or 31)<<16 | one(to.i, to.size) | from.base<<5 | to
 } else {
 	must from.off == 0
@@ -1083,7 +1086,7 @@ if post {
 
 ```arm64-case 96 | A store of one element.
 if post {
-	must has(to.index) || to.off == 1<<from.size
+	must if has(to.index) { to.index != 31 } else { to.off == 1<<from.size }
 	word 0x0d800000 | (to.index or 31)<<16 | one(from.i, from.size) | to.base<<5 | from
 } else {
 	must to.off == 0

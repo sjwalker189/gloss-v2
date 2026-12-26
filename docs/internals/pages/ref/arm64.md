@@ -158,6 +158,15 @@ These are examples of the limits that the formulas state with `must`. Both the a
 | `STXR R1, (R2), R1` | the register for the outcome is the one stored |
 | `STXR R1, (R2), R2` | or the base |
 | `CASPD (R1, R2), (R3), (R4, R5)` | a pair starts at an even register |
+| `CASPD (F4, F5), (R9), (R14, R15)` | and is of general registers |
+| `LDXP (R9), (F4, F5)` | so is this one |
+| `MOVD (ZR), R1` | `ZR` cannot be a base: its number, 31, is that of `RSP` there |
+| `MOVD (R9)(RSP), R1` | nor `RSP` an index: there 31 is `ZR` |
+| `VLD1.P (R9)(ZR), [V1.B16]` | after `.P` 31 means "by what is loaded" |
+| `MOVD $(R1)(R2), R3` | no instruction adds an index to an address |
+| `MOVD x-8(SP)(R2), R3` | nor to a named place |
+| `VMOVS $0x123456789, V1` | the constant has 32 bits |
+| `WORD $0x1ffffffff` | and so has this one |
 | `TBZ $64, R1, 2(PC)` | a register has 64 bits |
 | `CSET AL, R1` | "always" cannot be turned over |
 | `FCCMPS EQ, F1, F2, $16` | there are four flags |

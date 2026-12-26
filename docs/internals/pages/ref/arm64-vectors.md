@@ -40,6 +40,8 @@ The names of the fields matter. In `ZADD Z1.H, Z3.H, Z3.H` both the second and t
 
 The first instruction that takes the operands is used.
 
+A rule sees the number of a register, and `P3.B` has the same as `Z3.B`. The name of the field says which kind is meant: one that begins with `Z` takes scalable vectors only, with `P` predicates and with `V` vectors of 128 bits.
+
 An instruction may be for one size only, though the rules of its operands are for all. `agrees` finds that out. If the fixed bits have some of the bits that the rule of a size can give, the rule has to give the same: `ZDUP` has the size D in its fixed bits, so `ZDUP R1, Z3.B` is refused. Two cases cannot be seen in the bits, and the assembler has a list of the opcodes:
 
 - The size B has no bits. So `ZANDVB`, `ZCLASTAB`, `ZCLASTBB`, `ZCPYB`, `ZEORVB`, `ZINSRB`, `ZLASTAB`, `ZLASTBB`, `ZORVB`, `ZSMAXVB`, `ZSMINVB`, `ZUMAXVB` and `ZUMINVB` take B only.
@@ -115,6 +117,7 @@ def narrow(v) {
 ```arm64-def | A bit mask, repeated to 64 bits first.
 def mask(v) {
 	must 0 <= next && next <= 3
+	must next == 3 || -(1<<((8<<next) - 1)) <= v && v < 1<<(8<<next)
 	x = match next {
 		0 => (v & 0xff) * 0x0101010101010101
 		1 => (v & 0xffff) * 0x0001000100010001
