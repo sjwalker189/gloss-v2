@@ -12,13 +12,17 @@ For `pub fn listen(port: int = 80)` the package gets a second object, the consta
 
 ## The names
 
-After the prefix come one, two or three names with a `_` between them. The samples were given to the front end, and the table shows the name and the value that it made. *Named in* is the files under `compiler/lib` that have the prefix.
+After the prefix come one, two or three names with a `_` between them, or a `·`. The samples were given to the front end, and the table shows the name and the value that it made. *Named in* is the files under `compiler/lib` that have the prefix.
 
 {{table carriers}}
 
 ### Where the parts end
 
-A name may have a `_` in it, so the parts cannot always be told apart. The importer has a rule for `GlossDefault_` only, where it matters: the parameter is what follows the last `_`. If what is before it ends in a `_`, or begins with `GlossStatic_` or `GlossExt_`, all of it is the name of a function. Otherwise the first `_` divides a type from its method, if there is one. For the other prefixes the importer does not cut: it asks whether `T_name` is there.
+A name may have a `_` in it, and then the parts could not be told apart: `A_b_c` would be the field `c` of `A_b` and the field `b_c` of `A`. So if one of the parts has a `_`, a `·` stands between all of them, which no name can have:
+
+{{code compiler/lib/types/objects.gl joinNames}}
+
+The importer takes `GlossDefault_` apart by the same rule. Two names are of a function and its parameter, and three of a type, a method and its parameter. If it begins with `GlossStatic_` or `GlossExt_`, all that is before the last `·` is the name of a function. In `GlossDeprecated_` a `·` always stands between a type and its method, because that prefix has whole names too, and `A_b` may be one. For the other prefixes the importer does not cut: it asks whether the name of the type and the member is there.
 
 In `GlossExt_` the method's name is all that is before the last two `_`.
 
@@ -40,9 +44,9 @@ The other nine depend on the [path of the package](path-rules.md). The samples o
 
 A function gets no `GlossPrivate_` if its name begins with `Test`, `Benchmark`, `Fuzz` or `Example`, because `gloss test` calls it by that name.
 
-### What goes wrong with defaults
+### Defaults with a hard name
 
-Two defaults are lost between packages. This project has both:
+Two kinds of default are easily lost between packages: that of a field of a generic struct, and that of a parameter with a `_` in its name. This project has both:
 
 ```file defaults/gloss.toml | A project of a library and a program.
 [package]
@@ -60,42 +64,27 @@ pub struct Pair<T> { pub count: int = 2, pub value: T }
 pub struct Plain { pub count: int = 2 }
 ```
 
-```file defaults/bin/main.gl | The first program leaves out the default of a field.
+```file defaults/bin/main.gl | The program leaves out both.
 package main;
 
 import kit;
 import std.fmt;
 
 fn main() {
-	fmt.println(kit.Plain().count, kit.Pair(value: "a").count);
-}
-```
-
-```file defaults/bin/wide/main.gl | The second leaves out an argument.
-package main;
-
-import kit;
-import std.fmt;
-
-fn main() {
-	fmt.println(kit.wide());
+	fmt.println(kit.Plain().count, kit.Pair(value: "a").count, kit.wide());
 }
 ```
 
 ```run
 cd defaults
 gloss run ./bin
-gloss run ./bin/wide 2>&1 | grep -o 'not enough arguments in call to kit.wide: have 0, want 1'
 ```
 
 ```output
-2 0
-not enough arguments in call to kit.wide: have 0, want 1
+2 2 80
 ```
 
-The 0 should be a 2. A generic struct has no `GlossFieldDefault_`, and the front end sees that no default is there and says nothing. Inside the package the default works.
-
-The second program is right and is refused. The name is `GlossDefault_Wide_max_width`, and the rule above finds the parameter `width` of a method `max` of a type `Wide`. The same happens to every parameter of a function or a type that has a `_` in its name, and to every parameter with one in its own name. A `_` in the name of a method does no harm. A rebuild should not cut the name. For each function of the package it can ask whether there is a name made of the function's and each parameter's.
+A front end that does not find `GlossFieldDefault_Pair_count` must not stay silent: the field would be 0. And one that cuts `Wide_max_width` at its first `_` would look for a method `max` of a type `Wide`, and refuse a right call.
 
 ### Other values
 
@@ -106,13 +95,16 @@ The second program is right and is refused. The name is `GlossDefault_Wide_max_w
 | `pub fn f(xs: List<int> = []) {}` | `GlossDefault_F_xs` | a function, fn() List<int> |
 | `pub struct Box {} impl Box { pub fn put(self, n: int = 2) {} }` | `GlossDefault_Box_Put_n` | a constant, int, 2 |
 | `fn f(n: int = 1) {}` | `GlossDefault_f_n` | a constant, int, 1 |
-| `impl int { pub fn up(self, n: int = 1) {} }` | `GlossDefault_GlossExt_up_0_0_n` | a constant, int, 1 |
-| `pub struct Lexer {} pub fn lexer(n: int = 1) {}` | `GlossDefault_Lexer__n` | a constant, int, 1 |
-| `pub struct Box {} impl Box { pub fn new(n: int = 2) Self { Self() } }` | `GlossDefault_GlossStatic_Box_new_n` | a constant, int, 2 |
+| `impl int { pub fn up(self, n: int = 1) {} }` | `GlossDefault_GlossExt_up_0_0·n` | a constant, int, 1 |
+| `pub struct Lexer {} pub fn lexer(n: int = 1) {}` | `GlossDefault_Lexer_·n` | a constant, int, 1 |
+| `pub struct Box {} impl Box { pub fn new(n: int = 2) Self { Self() } }` | `GlossDefault_GlossStatic_Box_new·n` | a constant, int, 2 |
 | `pub fn f(x: f64 = 2) {}` | `GlossDefault_F_x` | a constant, f64, 2 |
+| `pub fn wide(max_width: int = 80) {}` | `GlossDefault_Wide·max_width` | a constant, int, 80 |
 | `pub struct S { pub xs: List<int> = [1] }` | `GlossFieldDefault_S_xs` | a function, fn() List<int> |
+| `pub struct Pair<T> { pub count: int = 2, pub value: T }` | `GlossFieldDefault_Pair_count` | a constant, int, 2 |
+| `pub struct Pair<T> { pub name: string \| T = "a", pub value: T }` | `GlossFieldDefault_Pair_name` | a constant, string, "a" |
 | `@default(5) pub type Level int;` | `GlossTypeDefault_Level` | a constant, shapes.Level, 5 |
-| `pub struct Box {} impl Box { @deprecated("use b") pub fn a(self) {} }` | `GlossDeprecated_Box_a` | a constant, string, "use b" |
+| `pub struct Box {} impl Box { @deprecated("use b") pub fn a(self) {} }` | `GlossDeprecated_Box·a` | a constant, string, "use b" |
 | `pub enum Shape { Circle(Radius: f64) }` | `GlossDeclaredField_Shape_Circle_Radius` | a constant, string, "Radius" |
 
 A default is a constant if its type is a basic one, or made of one, and its value is a constant. Every other default is a function, which is called each time.

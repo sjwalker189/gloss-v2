@@ -23,19 +23,15 @@ The flags are a part of the key under which the [[build cache => B.2]] keeps a p
 - An argument `@FILE` stands for the arguments in a file. They are split at white space, and quoted as for a C compiler. The build command uses none.
 - Flags stand before the names of files.
 
-The front end reads the same command line before the back end does, with a loop of its own that knows less. It looks only for `-p`, `-importcfg`, `-trimpath` and `-dependency`, and takes every other argument that ends in `.gl` and does not begin with `-` for a source file. So the rules above do not hold for the first three:
-
-- The value has to be the next argument. With `-p=main` the front end finds no package and does nothing, and the back end then stops with an internal error, because it has no unit to read:
+The front end reads the same command line before the back end does, with a loop of its own that knows less. It looks only for `-p`, `-importcfg`, `-trimpath`, `-dependency` and the setting `syncframes` of `-d`, by the rules above, and takes every other argument that ends in `.gl` and does not begin with `-` for a source file. It cannot do without the path of the package:
 
 ```run fails
-$T/glossc -p=main -o main.a main.gl 2>&1
+$T/glossc -o main.a main.gl 2>&1
 ```
 
 ```output
-<unknown line number>: internal compiler error: no -glossunit: glossc's front end writes the package's unit (please report)
+glossc: give the import path of the package, -p main for a program
 ```
-
-- An argument `@FILE` is not opened by the front end, so these flags and the names of the source files cannot be in it.
 
 ## The compiler
 

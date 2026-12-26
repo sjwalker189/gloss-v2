@@ -1471,7 +1471,7 @@ enum Name {
 expects the enum, the `Name.` may be left out. A payload with named
 fields is given by name or in order, and fields left out are zero.
 `Name()` is the variant marked `@default`, and is an error for an enum
-that marks none.
+that marks none. A variant has no number or other value of its own.
 
 A payload is reached only by matching ([Patterns](#patterns)). Enums
 whose payloads are comparable are compared with `==`: the same variant
@@ -1555,7 +1555,8 @@ at 0
 
 A `*T` points to a variable of type `T`. `&x` is a pointer to the
 variable, field or element `x`, and `&T(...)` makes a new value and
-points to it. `*p` is the variable pointed to; `p.f` and `p.m()` reach
+points to it, as `&` of any other expression that is no variable does
+(`&(a + b)`, `&f()`). `*p` is the variable pointed to; `p.f` and `p.m()` reach
 through the pointer without it. Pointers are compared with `==`: equal
 when they point to the same variable.
 
@@ -1825,7 +1826,8 @@ fn main() {
 A constant converted to a type must fit it.
 
 `transmute(T) x` is the bits of `x` read as a `T` of the same size;
-neither type may hold a pointer.
+neither type may hold a pointer. (The size of an enum or a union is the
+compiler's to choose, and it has no such conversion.)
 
 ```gloss
 import std.fmt;
@@ -1874,7 +1876,9 @@ A `val` whose value is a constant expression is itself a constant: it
 may give an array its length. One whose address the function takes, by
 `&x` or by a `&self` method of it, called or taken as a value, is not:
 it is a variable of the constant's default type, and like any other
-`val` it holds what is stored through the pointer.
+`val` it holds what is stored through the pointer. (In an arm of a `match`
+whose pattern is its name, it is the constant that the pattern tests, and
+has no address.)
 
 ```gloss
 import std.fmt;
@@ -2644,7 +2648,8 @@ a `;`. This is what makes these expressions:
 
 A function's body is such a block: its last expression is its result.
 A block that ends in a statement, or in an expression with its `;`,
-has no value.
+has no value. A branch or an arm that ends in one that leaves it
+(`return`, `break`, `continue`, a `panic`) needs none.
 
 ```gloss
 import std.fmt;
@@ -3037,7 +3042,8 @@ this arm is never reached: the arm _ before it matches every value
 As a statement, an arm is an expression, a statement or a block. As
 a value ([Blocks as values](#blocks-as-values)), the arms' values
 have one type, or all go where the context's type is expected; an arm
-that leaves (`return`, `break`, `continue`, `panic`) needs no value.
+that leaves (`return`, `break`, `continue`, `panic`), or a block that
+ends so, needs no value.
 
 ```gloss
 import std.fmt;

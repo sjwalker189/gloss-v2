@@ -33,9 +33,9 @@ The back end has names for two bits more. `nointerface`, 1, and `goBuildPragma`,
 | `@deprecated fn f() {}` | `@deprecated takes what to use instead, as a string` |
 | `@linkname(a) fn f() {}` | `@linkname takes the symbol's name as a string` |
 | `@linkname("a.b") const A = 1;` | `@linkname names a function or a variable's symbol` |
-| `struct S {} impl S { @linkname("a.b") fn g(self); }` | accepted, though it does nothing |
-
-The last is a mistake of the compiler. The method has no body and no other name, and the program fails only in the linker, with `relocation target main.S.g not defined`. A rebuild should refuse it.
+| `struct S {} impl S { @linkname("a.b") fn g(self); }` | `@linkname names the symbol of a function of the package, and this is a type's` |
+| `@linkname("a.b") fn f() {}` | `@linkname is for a file with import std.unsafe;` |
+| `@noinline @noinline fn f() {}` | `@noinline is written twice` |
 
 ## Forms with a number sign
 

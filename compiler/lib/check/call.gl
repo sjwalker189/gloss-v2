@@ -837,7 +837,10 @@ impl Checker {
 		}
 		for f in s.fields {
 			if val Some(vf) = vs.field(f.name) {
-				if types.identical(vf.typ, f.typ) || types.assignable(vf.typ, f.typ).isOk() || isZeroSize(vf.typ) || names.skip(i + 1).any(n => n == f.name) {
+				// (An int doesn't become an int | string here, nor a *T a
+				// ?*T: a field is copied, as it is or into an interface.)
+				val copied = types.optionPointerElem(f.typ).isNone() && if val _, isUnion = f.typ.underlying().(*types.Union); isUnion { false } else { true };
+				if types.identical(vf.typ, f.typ) || copied && types.assignable(vf.typ, f.typ).isOk() || isZeroSize(vf.typ) || names.skip(i + 1).any(n => n == f.name) {
 					continue;
 				}
 				val where = if names.take(i).any(n => n == f.name) {
@@ -980,7 +983,13 @@ impl Checker {
 				return invalid();
 			}
 			if len(args) == 0 {
-				return value(t); // T(): the zero value
+				// T(): the zero value, if there is one.
+				if val u, isUnion = t.underlying().(*types.Union); isUnion && !u.hasNil && !types.isTypeParam(t) && self.unevaluated == 0 && !self.hasDefault(c, t) {
+					self.error(c.syntax(), `${self.localString(t)} has no zero value (a union without nil): convert a value of one of its types`);
+				} else if !types.isTypeParam(t) && types.hasNoZero(t) && self.unevaluated == 0 && !self.hasDefault(c, t) {
+					self.error(c.syntax(), `${self.localString(t)} has no zero value: a pointer points to something, &x`);
+				}
+				return value(t);
 			}
 			self.error(c.syntax(), `conversion to ${t.string()} takes one value`);
 			return invalid();
@@ -988,8 +997,48 @@ impl Checker {
 		return self.conversion(c, t, args[0]);
 	}
 
+	// hasDefault reports whether T(), a call c of the type t, is a value
+	// that T was declared with, @default(value). (T may be an alias's
+	// name, type T = A | B.)
+	fn hasDefault(&self, c: ast.CallExpr, t: types.Type) bool {
+		var named = Option<*types.TypeName>.None;
+		if val Some(tok) = c.callee().andThen(e => calleeToken(e)) {
+			if val Some(o) = self.info.uses.get(self.keyOfTok(tok)) ?? self.scope.lookupParent(tok.text()).map(p => p.1) {
+				if val tn, ok = o.(*types.TypeName); ok {
+					named = Some(tn);
+				}
+			}
+		}
+		if val n, ok = types.unalias(t).(*types.Named); ok && named.isNone() {
+			named = Some((n.origin ?? n).obj);
+		}
+		val obj = match named {
+			Some(tn) => tn,
+			None => return false,
+		};
+		if val Some(p) = obj.pkg {
+			if p != self.pkg {
+				return p.scope.lookup("GlossTypeDefault_" + obj.name).isSome();
+			}
+		}
+		if val Some(TypeInfo(_, d)) = self.decls.get(obj.name) {
+			return ast.attributes(d.syntax()).any(a => a.name() == "default");
+		}
+		return false;
+	}
+
 	fn conversion(&self, c: ast.CallExpr, tIn: types.Type, a: ast.Arg) Operand {
 		val v = a.value();
+		if val Some(l) = a.label().filter(_ => tIn != types.Invalid) {
+			if val Some(e) = v {
+				self.valueExpr(e, None);
+			} else {
+				self.errorTok(l, `a conversion takes one value, without a name: write ${self.localString(tIn)}(${l.text()})`);
+				return invalid();
+			}
+			self.error(a.syntax(), `a conversion takes one value, without a name: take out ${l.text()}:`);
+			return invalid();
+		}
 		if val None = v {
 			return invalid();
 		}
@@ -1081,8 +1130,13 @@ impl Checker {
 		}
 		if x.typ == types.Invalid || t == types.Invalid {
 			// (An error has said why the value or the type is neither.)
+		} else if val gs, isFn = x.typ.(*types.Signature); isFn && len(gs.tparams) > 0 && types.isInterface(t) {
+			// any(id): nothing says which of its instances.
+			self.assign(x, t, must(v).syntax(), "conversion");
+			return value(t);
 		} else if !convertible(x.typ, t) {
 			self.error(c.syntax(), `cannot convert ${x.typ.string()} to ${t.string()}`);
+			return value(t);
 		} else if isUnsafePointer(x.typ) && types.isPointer(t) && !isUnsafePointer(t) {
 			self.needUnsafe(c.syntax(), "converting a rawptr to a pointer");
 		} else if isUintptr(x.typ) && isUnsafePointer(t) {
@@ -1107,7 +1161,9 @@ impl Checker {
 				// A constant converted to an integer type must be an
 				// integer in its range: i8(300) and i32(2.5) are errors,
 				// not wrapped or saturated values.
-				if b.isInteger() && (cv.kind() == constant.Int || cv.kind() == constant.Float) {
+				// (So must one converted to a floating-point type be in its
+				// range, f32(1e100), though it need not be exact.)
+				if (b.isInteger() || b.isFloat()) && (cv.kind() == constant.Int || cv.kind() == constant.Float) {
 					if val Err(msg) = fits(cv, b) {
 						var why = msg;
 						if msg != "truncated" {
@@ -1275,6 +1331,40 @@ impl Checker {
 		return true;
 	}
 
+	// unsafeArgs reports whether the arguments of unsafe's function name
+	// are of types it takes, with an error for the first that is not: the
+	// back end trusts them.
+	fn unsafeArgs(&self, name: string, args: List<ast.Arg>, xs: List<Operand>) bool {
+		if len(xs) != len(args) {
+			return false; // (reported)
+		}
+		for x in xs {
+			if !x.isValid() || x.typ == types.Invalid {
+				return true;
+			}
+		}
+		val bad = (i: int, takes: string) => {
+			self.error(args[i].syntax(), `unsafe.${name} takes ${takes}: ${strings.trimSpace(args[i].syntax().text())} (${self.operandDesc(xs[i])}) is not one`);
+			return false;
+		};
+		val first = coreType(xs[0].typ);
+		val fits = match name {
+			"add" => (isUnsafePointer(xs[0].typ) || types.isPointer(first), "a rawptr"),
+			"slice" => (types.isPointer(first), "a pointer to the first element, *T"),
+			"string" => (types.assignable(xs[0].typ, &types.Pointer(elem: types.U8)).isOk(), "a pointer to the first byte, *u8"),
+			"stringData" => (isString(xs[0].typ), "a string"),
+			"sliceData" => (isSliceType(first), "a list"),
+			_ => (true, ""),
+		};
+		if !fits.0 {
+			return bad(0, fits.1);
+		}
+		if len(xs) == 2 && !isInteger(xs[1].typ) && !integralFloat(xs[1]) {
+			return bad(1, "a number of " + if name == "add" { "bytes" } else { "elements" });
+		}
+		return true;
+	}
+
 	// builtin checks a call of a predeclared function.
 	fn builtin(&self, c: ast.CallExpr, name: string, args: List<ast.Arg>, hint: ?types.Type) Operand {
 		val vals = (h: ?types.Type) => {
@@ -1297,7 +1387,13 @@ impl Checker {
 			}
 			val want = if most < 0 { `at least ${least}` } else if least == most { `${least}` } else { `${least} to ${most}` };
 			val which = if len(args) < least { "not enough" } else { "too many" };
-			self.error(c.syntax(), `${which} arguments in call to ${name}: have ${len(args)}, want ${want}`);
+			val called = if unsafeFunc(name) { "unsafe." + unsafeSpelling(name) } else { name };
+			self.error(c.syntax(), `${which} arguments in call to ${called}: have ${len(args)}, want ${want}`);
+			return invalid();
+		}
+		if val Some(l) = args.find(a => a.label().isSome()).andThen(a => a.label()) {
+			self.errorTok(l, `the arguments of ${name} have no names: write them in order`);
+			vals(None);
 			return invalid();
 		}
 		match name {
@@ -1349,6 +1445,8 @@ impl Checker {
 						if val Some(et) = elem {
 							if !spread {
 								self.assign(x, et, v.syntax(), "append element");
+							} else if isNilType(x.typ) {
+								self.error(v.syntax(), "nil is no list: there is nothing to append");
 							} else if !isString(x.typ) && !isByteString(x.typ) {
 								// append(bytes, s...) appends a string's bytes.
 								self.assign(x, &types.Slice(elem: et), v.syntax(), "append");
@@ -1369,6 +1467,11 @@ impl Checker {
 							t = self.expr(v, None).typ;
 						} else {
 							self.intIndex(v);
+							if val Some(n) = self.info.types.get(self.keyOf(v.syntax())).andThen(tv => tv.val) {
+								if (n.kind() == constant.Int || n.kind() == constant.Float) && constant.sign(n) < 0 {
+									self.error(v.syntax(), `${strings.trimSpace(v.syntax().text())} is negative, and make takes a number of elements`);
+								}
+							}
 							// make([]*T, n): n elements with no zero value.
 							if i == 1 {
 								if val sl, ok = coreType(t).(*types.Slice); ok && types.hasNoZero(sl.elem) {
@@ -1596,6 +1699,9 @@ impl Checker {
 				} else {
 					`unsafe.${unsafeSpelling(name)}`
 				});
+				if !self.unsafeArgs(unsafeSpelling(name), args, xs) {
+					return invalid();
+				}
 				match name {
 					"String" | "string" => {
 						return value(types.String);
@@ -2168,6 +2274,11 @@ fn goLayout(t: types.Type) ?(i64, i64) {
 				}
 				return None;
 			}
+			// (A tuple is a struct of its elements.)
+			*types.Tuple => {
+				val fields = u.elems.map(e => &types.Var(name: "", typ: e)).collect();
+				return goLayout(&types.Struct(fields: fields));
+			}
 			*types.Struct => {
 				var off: i64 = 0;
 				var align: i64 = 1;
@@ -2280,6 +2391,59 @@ impl Checker {
 		}
 		self.error(node, `${what} must be inside an unsafe { } block`);
 	}
+}
+
+impl Checker {
+	// transmuted checks the types of transmute(to) x, x a from: neither
+	// holds a pointer, and they are of one size.
+	fn transmuted(&self, at: cst.Node, from: types.Type, to: types.Type) {
+		if from == types.Invalid || to == types.Invalid {
+			return;
+		}
+		for t in [from, to] {
+			if holdsPointer(t) {
+				self.error(at, `transmute reads the bits of a value that holds no pointer, and ${self.localString(t)} ${if types.isTypeParam(t) { "may be a type that holds" } else { "is or holds" }} one`);
+				return;
+			}
+			if bitSize(t).isNone() {
+				self.error(at, `transmute needs two types of one size, and the size of ${self.localString(t)} is not known here`);
+				return;
+			}
+		}
+		val n, m = bitSize(from).unwrap(0), bitSize(to).unwrap(0);
+		if n != m {
+			self.error(at, `transmute needs two types of one size: ${self.localString(from)} has ${n} bytes, and ${self.localString(to)} ${m}`);
+		}
+	}
+}
+
+// bitSize returns the size of a t in bytes, if it is one the checker
+// knows: of a type parameter, if all types it may be have the same.
+fn bitSize(t: types.Type) ?i64 {
+	if types.isTypeParam(t) {
+		val sizes = types.typeSetMembers(types.unalias(t).(*types.TypeParam).constraint).map(m => bitSize(m)).collect();
+		return if sizes.all(s => s == sizes[0]) { sizes.first()? } else { None };
+	}
+	return goLayout(t).map(l => l.0);
+}
+
+// holdsPointer reports whether a t is, holds or, of a type parameter, may
+// be something that points to memory.
+fn holdsPointer(t: types.Type) bool {
+	if types.isTypeParam(t) {
+		val ms = types.typeSetMembers(types.unalias(t).(*types.TypeParam).constraint);
+		return len(ms) == 0 || ms.any(m => holdsPointer(m));
+	}
+	val u = t.underlying();
+	return match typeof(u) {
+		*types.Basic => u.kind == types.BasicKind.String || u.kind == types.BasicKind.UnsafePointer,
+		*types.Array => holdsPointer(u.elem),
+		*types.Struct => u.fields.any(f => holdsPointer(f.typ)),
+		*types.Tuple => u.elems.any(e => holdsPointer(e)),
+		*types.Union => u.members.any(m => holdsPointer(m)),
+		*types.Enum => u.variants.any(v => v.boxed || v.fields.any(f => holdsPointer(f.typ))),
+		_ => true,
+	};
 }
 
 // unsafeSpelling returns Gloss's spelling of a function of package unsafe
@@ -2494,6 +2658,11 @@ fn withoutDefaults(sig: *types.Signature) *types.Signature {
 	return &types.Signature(...*sig, params: params);
 }
 
+// unsafeFunc reports whether name is a function of package unsafe.
+fn unsafeFunc(name: string) bool {
+	return ["sizeof", "alignof", "offsetof", "stringData", "sliceData", "add", "slice", "string"].contains(unsafeSpelling(name));
+}
+
 // builtinArity is the least and the most arguments a predeclared
 // function takes (-1: any number), for those builtin checks itself;
 // (0, -1) for the others.
@@ -2510,6 +2679,13 @@ fn builtinArity(name: string) (int, int) {
 		}
 		"append" | "min" | "max" => {
 			return 1, -1;
+		}
+		// Those of package unsafe.
+		"sizeof" | "Sizeof" | "alignof" | "Alignof" | "offsetof" | "Offsetof" | "stringData" | "StringData" | "sliceData" | "SliceData" => {
+			return 1, 1;
+		}
+		"add" | "Add" | "slice" | "Slice" | "string" | "String" => {
+			return 2, 2;
 		}
 		"make" => {
 			return 1, 3;

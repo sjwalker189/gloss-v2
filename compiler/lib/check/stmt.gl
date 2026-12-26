@@ -99,6 +99,7 @@ impl Checker {
 						self.methodBodies(o, f, d.methods());
 					},
 					EnumInfo(f, d) => self.methodBodies(o, f, d.methods()),
+					InterfaceInfo(f, d) => self.methodDefaults(o, f, d),
 					ValueInfo(f, d, _) => {
 						self.file = Some(f);
 						self.scope = f.scope;
@@ -138,14 +139,23 @@ impl Checker {
 	}
 
 	// usesTypeParams reports whether an expression in n has a type made
-	// of type parameters.
-	fn usesTypeParams(&self, n: cst.Node) bool {
+	// of the type parameters that s replaces. (Those of a function n
+	// calls, Some, are its own.)
+	fn usesTypeParams(&self, n: cst.Node, s: types.Subst) bool {
 		if val Some(tm) = self.info.types.get(self.keyOf(n)) {
-			if types.hasTypeParams(tm.typ) {
+			if types.hasTypeParams(tm.typ) && !types.identical(s.apply(tm.typ), tm.typ) {
 				return true;
 			}
 		}
-		return n.children().any(c => self.usesTypeParams(c));
+		// (N, a constant one, is an int.)
+		if val Some(ast.Expr.Name(e)) = ast.expr(n) {
+			if val Some(o) = e.name().andThen(t => self.scope.elems.get(t.text())) {
+				if val tn, ok = o.(*types.TypeName); ok && types.isTypeParam(tn.objType()) {
+					return true;
+				}
+			}
+		}
+		return n.children().any(c => self.usesTypeParams(c, s));
 	}
 
 	// fieldDefaults checks the default values of a struct's fields, which
@@ -166,6 +176,13 @@ impl Checker {
 						}
 						val saved = self.scope;
 						self.scope = sc;
+						// (To tell which types have the struct's parameters:
+						// they change if others stand for those.)
+						var others: List<types.Type> = [];
+						for tp in named.tparams {
+							others.push(&types.TypeParam(...*tp));
+						}
+						val own = types.Subst(params: named.tparams, args: others);
 						for fd in d.fields() {
 							if val Some(dv) = fd.defaultValue() {
 								for n in fd.names() {
@@ -175,7 +192,7 @@ impl Checker {
 										// (It is written into each construction that
 										// leaves the field out, which has types of
 										// its own for the struct's parameters.)
-										if len(named.tparams) > 0 && x.isValid() && x.mode != Mode.Constant && self.usesTypeParams(dv.syntax()) {
+										if len(named.tparams) > 0 && x.isValid() && x.mode != Mode.Constant && self.usesTypeParams(dv.syntax(), own) {
 											self.error(dv.syntax(), `${dv.syntax().text()} depends on ${tn.name}'s type parameters: a field's default value is one for every ${tn.name}, so leave it out, or set the field in a function that makes one`);
 										}
 									}
@@ -189,6 +206,43 @@ impl Checker {
 		}
 	}
 
+	// methodDefaults checks the default values written for the parameters
+	// of an interface's methods, against the parameters' types.
+	fn methodDefaults(&self, o: ?types.Object, f: *File, d: ast.InterfaceDecl) {
+		val iface = match o.map(o => o.objType().underlying()) {
+			Some(t) => match typeof(t) {
+				*types.Interface => t,
+				_ => return,
+			},
+			None => return,
+		};
+		for m in d.methods() {
+			// (One with a body has its values checked with that.)
+			if m.body().isSome() || !m.params().any(p => p.defaultValue().isSome()) {
+				continue;
+			}
+			val name = m.name().map(n => n.text()).unwrap("");
+			if val Some(fn_) = iface.methods.find(x => x.name == name) {
+				self.file = Some(f);
+				val saved = self.scope;
+				self.scope = types.newScope(Some(f.scope));
+				if val named, ok = must(o).objType().(*types.Named); ok {
+					for tp in named.tparams {
+						self.scope.insert(tp.obj);
+					}
+				}
+				for i, p in m.params() {
+					if val Some(dv) = p.defaultValue() {
+						if i < len(fn_.sig.params) {
+							self.assign(self.valueExpr(dv, Some(fn_.sig.params[i].typ)), fn_.sig.params[i].typ, dv.syntax(), "default value");
+						}
+					}
+				}
+				self.scope = saved;
+			}
+		}
+	}
+
 	// typeDefault checks the value of a type's @default(value) against the
 	// type: T() is that value.
 	fn typeDefault(&self, o: ?types.Object, f: *File, d: ast.TypeDecl) {
@@ -197,11 +251,11 @@ impl Checker {
 				continue;
 			}
 			if val Some(obj) = o {
+				self.file = Some(f);
 				if len(d.genericParams()) > 0 {
 					self.error(a.syntax(), "a generic type has no @default value");
 					return;
 				}
-				self.file = Some(f);
 				val saved = self.scope;
 				self.scope = f.scope;
 				val t = obj.objType();
@@ -1053,7 +1107,10 @@ impl Checker {
 				}
 			} else {
 				// _ = v: v of its own type.
-				_ = self.defaultOf(x, v.syntax());
+				val vt = self.defaultOf(x, v.syntax());
+				if x.mode != Mode.Variable {
+					_ = self.typed(vt, v.syntax()); // (a variable's nil has been reported)
+				}
 			}
 		}
 		// (No values: the parser has reported the right-hand side.)
@@ -2075,6 +2132,7 @@ impl Checker {
 			if val Some(b) = basicOf(t) {
 				if b.isInteger() && types.isUntyped(x.typ) && isFloatConst(x.typ) {
 					if constant.toInt(v).kind() == constant.Int {
+						self.fitsWanted(x, t, at, context); // (1e3 is no u8)
 						return;
 					}
 				}
@@ -2165,6 +2223,11 @@ impl Checker {
 	}
 
 	fn arrow0(&self, a: ast.ArrowFn, hint: ?types.Type) Operand {
+		for p in a.params() {
+			if val Some(dv) = p.defaultValue() {
+				self.error(dv.syntax(), "only the parameters of a declared function can have default values");
+			}
+		}
 		var want = Option<*types.Signature>.None;
 		if val Some(h) = hint {
 			if val s, ok = h.underlying().(*types.Signature); ok {
@@ -2195,6 +2258,14 @@ impl Checker {
 			} else {
 				self.error(p.syntax(), "cannot infer the type of the arrow function's parameter: write it");
 			}
+			// (xs: ...T): a list, as in a declared function.
+			if p.isVariadic() {
+				if i < len(aps) - 1 {
+					self.error(p.syntax(), "only the last parameter takes any number of arguments: a parameter after a ...T has nothing left to take");
+				}
+				t = &types.Slice(elem: t);
+				sig.variadic = true;
+			}
 			var name = "";
 			if val Some(n) = p.name() {
 				name = n.text();
@@ -2215,6 +2286,8 @@ impl Checker {
 			for var i = len(sig.params); i < len(w.params); i++ {
 				sig.params.push(&types.Var(name: "", typ: w.params[i].typ, pkg: Some(self.pkg)));
 			}
+			// (The list that xs is of a fn(...T) is the arguments'.)
+			sig.variadic = sig.variadic || w.variadic && len(sig.params) == len(w.params);
 		}
 		val saved = self.fctx;
 		val outer = self.scope;
@@ -2258,12 +2331,17 @@ impl Checker {
 				ast.Expr.Call(_) => true,
 				_ => false,
 			};
+			// (Of a type parameter, map's U, the call's tuple is one value.)
+			val wantsOne = match want {
+				Some(w) => len(w.results) == 1,
+				None => false,
+			};
 			// (() => (a, b) where several results are wanted: those.)
 			val wantsSeveral = match want {
 				Some(w) => len(w.results) > 1,
 				None => false,
 			};
-			if val tt, isTuple = x.typ.(*types.Tuple); isTuple && (isCall || wantsSeveral) && x.isValid() && x.mode != Mode.NoValue && !noResult && wantResult.isNone() {
+			if val tt, isTuple = x.typ.(*types.Tuple); isTuple && (isCall && !wantsOne || wantsSeveral) && x.isValid() && x.mode != Mode.NoValue && !noResult && wantResult.isNone() {
 				// x => f(x) of a call with several results: its results
 				// (those wanted, if known).
 				if val Some(w) = want {
@@ -2433,8 +2511,10 @@ impl Checker {
 				if val ast.Pattern.Type(tp) = p {
 					if val Some(ast.Expr.Name(n)) = matchedName(m.subject()) {
 						if val Some(tok) = n.name() {
-							if val Some(tr) = tp.typ() {
-								val nv = &types.Var(name: tok.text(), typ: self.typeOf(tr, self.scope), pkg: Some(self.pkg), isVal: true);
+							val at = tp.typ().map(tr => self.typeOf(tr, self.scope)).unwrap(types.Invalid);
+							// (*A | *B => ...: of several, as A | B =>.)
+							if !(isUnionType(subject) && isUnionType(at)) {
+								val nv = &types.Var(name: tok.text(), typ: at, pkg: Some(self.pkg), isVal: true);
 								self.scope.elems[tok.text()] = nv;
 								self.recordImplicit(arm.syntax(), nv);
 							}
@@ -2648,11 +2728,27 @@ impl Checker {
 			},
 			Tuple(tp) => {
 				val elems = tp.elements();
+				if val Some(n) = tp.named().first() {
+					self.error(n.syntax(), "a tuple's elements have no names: write their patterns in order");
+					for f in tp.named() {
+						if val Some(p) = f.pattern() {
+							self.pattern(p, types.Invalid); // (its names are declared)
+						}
+					}
+				} else if val tt, ok = t.underlying().(*types.Tuple); ok && len(tt.elems) != len(elems) {
+					self.error(tp.syntax(), `${strings.trimSpace(tp.syntax().text())} is a pattern for ${len(elems)} elements, and the value, of type ${self.localString(t)}, has ${len(tt.elems)}`);
+				}
 				if val tt, ok = t.underlying().(*types.Tuple); ok {
 					for i, e in elems {
 						self.pattern(e, if i < len(tt.elems) { tt.elems[i] } else { types.Invalid });
 					}
 				} else {
+					// (An arm of a match on a union: valueArm. Ok(()) of a
+					// Result<void, E>: void's one value.)
+					val isVoid = len(elems) == 0 && isVoidType(t);
+					if t != types.Invalid && !isVoid && (!isUnionType(t) || withinPattern(tp.syntax())) {
+						self.error(tp.syntax(), `cannot match ${self.localString(t)} with a tuple pattern`);
+					}
 					for e in elems {
 						self.pattern(e, types.Invalid);
 					}
@@ -3191,10 +3287,14 @@ impl Checker {
 				return out;
 			},
 			Type(tp) => {
-				if val Some(tr) = tp.typ() {
-					return [self.typeOf(tr, self.scope).string()];
-				}
-				return [];
+				// (*A | *B, written as one type: each.)
+				return match tp.typ().map(tr => self.typeOf(tr, self.scope)) {
+					Some(at) => match typeof(at) {
+						*types.Union => at.members.map(m => m.string()).collect().concat(if at.hasNil { ["nil"] } else { [] }),
+						_ => [at.string()],
+					},
+					None => [],
+				};
 			},
 			Variant(vp) => {
 				if val Some(at) = self.armType(p, t) {
@@ -3280,6 +3380,11 @@ impl Checker {
 				val t = tn.objType();
 				for m in u.members {
 					if types.identical(m, t) {
+						// (A type parameter's name, or a local type's, is
+						// not one that lowering finds in the package.)
+						if self.pkg.scope.elems.get(name).isNone() {
+							self.recordType(p.syntax(), typeOperand(m));
+						}
 						return Some(m);
 					}
 					if val mn, ok = types.unalias(m).(*types.Named); ok {
@@ -3314,6 +3419,10 @@ impl Checker {
 				self.valueArm(alt, subject);
 			},
 			Literal(_) | Tuple(_) | List(_) | Rest(_) => if strings.trimSpace(p.syntax().text()) != "nil" {
+				self.valueOfUnion(p.syntax(), subject);
+			},
+			// (Some(x), or E.A, of an enum that is one of the types.)
+			Variant(vp) => if len(vp.args()) > 0 || len(vp.fields()) > 0 || !vp.isImplicit() && !self.typePath(vp.path()) {
 				self.valueOfUnion(p.syntax(), subject);
 			},
 			_ => {},

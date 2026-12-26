@@ -129,6 +129,8 @@ module.exports = grammar(Go, {
       [$.break_statement],
       [$.union_type, $.match_arm],
       [$.arrow_parameters, $.tuple_expression],
+      [$.variadic_parameter_declaration, $._expression],
+      [$.var_spec, $.parameter_declaration, $.variadic_parameter_declaration],
       [$.tuple_type, $.arrow_parameters, $.tuple_expression],
       [$.var_spec, $._simple_type, $._expression],
       [$.var_spec, $._expression],
@@ -980,7 +982,9 @@ module.exports = grammar(Go, {
     arrow_parameters: ($) =>
       seq(
         "(",
-        optional(seq(commaSep1(choice($.identifier, $.parameter_declaration)), optional(","))),
+        optional(
+          seq(commaSep1(choice($.identifier, $.parameter_declaration, $.variadic_parameter_declaration)), optional(",")),
+        ),
         ")",
       ),
 

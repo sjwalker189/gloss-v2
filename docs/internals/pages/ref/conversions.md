@@ -31,7 +31,7 @@ Three things are checked around it:
 
 ## Constants
 
-A constant is converted when the program is compiled, and has to fit. For a whole number type the value has to be whole and within the type's limits. For a floating-point type it is not rounded here. With a variable, the same conversions would cut the value off.
+A constant is converted when the program is compiled, and has to fit. For a whole number type the value has to be whole and within the type's limits. For a floating-point type it has to be within the limits, and is not rounded here. With a variable, the same conversions would cut the value off.
 
 {{check predeclared-gives}}
 
@@ -43,19 +43,12 @@ A constant is converted when the program is compiled, and has to fit. For a whol
 | `int(2.0)` | int, the constant 2 |
 | `int(2.5)` | refused: `cannot convert 2.5 to int: truncated` |
 | `f32(0.1)` | f32, the constant 0.1 |
+| `f32(1e100)` | refused: `cannot convert 1e+100 to f32: overflows f32` |
 | `string(65)` | string, the constant "A" |
 | `List<u8>("a")` | List<u8> |
 | `int(f)` | int |
 
 A constant keeps its exact value until it is used, so `f32(0.1)` is still 0.1 to the checker, and `f64(f32(0.1))` prints as 0.1. With a variable `x` of the type `f32` in place of the constant it is 0.10000000149011612. [[2.9]] has the arithmetic.
-
-The checker does not refuse a constant that is too large for an `f32`. The back end then stops with an internal error, `infinity is not a valid constant`. A rebuild should say `overflows f32`, as for whole numbers.
-
-{{check predeclared-gives}}
-
-| Expression | Its type, or the error |
-| --- | --- |
-| `f32(1e100)` | f32, the constant 1e+100 |
 
 ## What the value becomes
 
