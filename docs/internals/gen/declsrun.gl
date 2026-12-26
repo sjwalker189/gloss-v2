@@ -1,0 +1,559 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Chapters 1.5 and 1.6: running the pseudocode of the pages, which
+// declsread.gl has read. It parses the declarations and the types of a
+// file. The expressions and the blocks of functions are the subject of
+// other chapters, so they are taken from the compiler's tree, as places
+// where one begins and ends.
+
+import std.cmd.glossc.cst;
+import std.cmd.glossc.syntax;
+import std.fmt;
+
+// A DeclsrunGiven is an expression or a block, which is not parsed here.
+struct DeclsrunGiven {
+	end: int,
+	kind: string,
+}
+
+struct DeclsrunToken {
+	kind: string, // Ident, as the compiler writes it
+	start: int,
+	len: int,
+}
+
+enum DeclsrunChild {
+	Node(int),
+	Token(int),
+	Given(int, int, string),
+}
+
+struct DeclsrunNode {
+	kind: string,
+	start: int,
+	end: int,
+	children: List<DeclsrunChild>,
+}
+
+// A DeclsrunSeen is something that happened, for a figure.
+enum DeclsrunSeen {
+	Enter(string),
+	Leave,
+	Start(string),
+	Read(string), // a token's text
+	Took(string, int, int), // a given part
+	Turn(string, Map<string, int>), // a turn of a loop, and the variables
+	Answer(string, int), // what a procedure returned
+}
+
+struct DeclsrunMachine {
+	program: *DeclsreadProgram,
+	src: string,
+	tokens: List<DeclsrunToken>,
+	given: Map<int, DeclsrunGiven>, // by where it starts
+	globals: List<int>,
+	nodes: List<DeclsrunNode> = [],
+	pending: List<DeclsrunChild> = [],
+	open: List<(string, int)> = [],
+	kinds: List<string> = [], // the kinds that were arguments, by number
+	failed: bool = false, // error() was called
+	endless: bool = false,
+	why: string = "",
+	watch: bool = false,
+	seen: List<DeclsrunSeen> = [],
+	steps: int = 0,
+	depth: int = 0, // of the calls
+}
+
+// How a list of steps came to its end.
+const declsrunOn = 0;
+const declsrunBreak = 1;
+const declsrunReturn = 2;
+
+struct DeclsrunFrame {
+	proc: string,
+	names: List<string>,
+	vars: List<int>,
+	result: int,
+}
+
+const declsrunKindBase = 1 << 40;
+
+// declsrunMachine makes a parser at the start of src. The tokens are the
+// compiler's lexer's.
+fn declsrunMachine(p: *DeclsreadProgram, src: string, given: Map<int, DeclsrunGiven>) DeclsrunMachine {
+	var toks: List<DeclsrunToken> = [];
+	for t in syntax.tokenize(src) {
+		toks.push(DeclsrunToken(kind: fmt.sprint(t.kind).trimPrefix("TokenKind."), start: int(t.start), len: int(t.len)));
+	}
+	return DeclsrunMachine(program: p, src: src, tokens: toks, given: given, globals: make(List<int>, len(declsreadGlobals)));
+}
+
+// declsrunYes is a yes or a no as a number.
+fn declsrunYes(b: bool) int {
+	return if b { 1 } else { 0 };
+}
+
+impl DeclsrunMachine {
+	fn call(&self, name: string, args: List<int>) int {
+		val p = self.program.procs[name];
+		var f = DeclsrunFrame(proc: name, names: p.locals, vars: make(List<int>, len(p.locals)), result: 0);
+		for i, a in args {
+			f.vars[i] = a;
+		}
+		if self.watch {
+			self.seen.push(DeclsrunSeen.Enter(name));
+		}
+		self.depth++;
+		if self.depth > 5000 {
+			self.endless = true;
+			self.fail(`${name} calls itself without an end`);
+		}
+		_ = self.run(p.steps, &f);
+		self.depth--;
+		if self.watch {
+			self.seen.push(DeclsrunSeen.Answer(name, f.result));
+			self.seen.push(DeclsrunSeen.Leave);
+		}
+		return f.result;
+	}
+
+	fn run(&self, steps: List<DeclsreadStep>, f: *DeclsrunFrame) int {
+		for s in steps {
+			if self.failed {
+				return declsrunReturn;
+			}
+			match s {
+				Do(e) => {
+					_ = self.value(e, f);
+				},
+				Set(i, e) => {
+					f.vars[i] = self.value(e, f);
+				},
+				SetGlobal(i, e) => {
+					self.globals[i] = self.value(e, f);
+				},
+				If(c, yes, no) => {
+					val end = self.run(if self.value(c, f) != 0 { yes } else { no }, f);
+					if end != declsrunOn {
+						return end;
+					}
+				},
+				While(c, body) => {
+					for self.value(c, f) != 0 && !self.failed {
+						self.turn(f);
+						val end = self.run(body, f);
+						if end == declsrunBreak {
+							break;
+						}
+						if end == declsrunReturn {
+							return end;
+						}
+					}
+				},
+				Repeat(body) => {
+					for !self.failed {
+						self.turn(f);
+						val end = self.run(body, f);
+						if end == declsrunBreak {
+							break;
+						}
+						if end == declsrunReturn {
+							return end;
+						}
+					}
+				},
+				Return(e) => {
+					if val Some(x) = e {
+						f.result = self.value(x, f);
+					}
+					return declsrunReturn;
+				},
+				Break => return declsrunBreak,
+			}
+		}
+		return if self.failed { declsrunReturn } else { declsrunOn };
+	}
+
+	// turn notes the variables at a loop's turn, and stops a loop that has
+	// no end.
+	fn turn(&self, f: *DeclsrunFrame) {
+		self.steps++;
+		if self.steps > 200 * len(self.tokens) + 20_000 {
+			self.endless = true;
+			self.fail(`${f.proc} does not end`);
+		}
+		if self.watch {
+			var vars: Map<string, int> = {};
+			for i, n in f.names {
+				vars[n] = f.vars[i];
+			}
+			self.seen.push(DeclsrunSeen.Turn(f.proc, vars));
+		}
+	}
+
+	fn fail(&self, why: string) {
+		if !self.failed {
+			self.failed = true;
+			self.why = why;
+		}
+	}
+
+	fn value(&self, e: DeclsreadExpr, f: *DeclsrunFrame) int {
+		return match e {
+			Num(n) => n,
+			Local(i) => f.vars[i],
+			Global(i) => self.globals[i],
+			Kind(k) => {
+				if !self.kinds.contains(k) {
+					self.kinds.push(k);
+				}
+				declsrunKindBase + self.kinds.indexOf(k).unwrap(0)
+			},
+			Add(a, b) => self.value(a, f) + self.value(b, f),
+			Sub(a, b) => self.value(a, f) - self.value(b, f),
+			Same(a, b) => declsrunYes(self.value(a, f) == self.value(b, f)),
+			Less(a, b) => declsrunYes(self.value(a, f) < self.value(b, f)),
+			And(a, b) => if self.value(a, f) != 0 { self.value(b, f) } else { 0 },
+			Or(a, b) => if self.value(a, f) != 0 { 1 } else { self.value(b, f) },
+			Not(a) => declsrunYes(self.value(a, f) == 0),
+			At(n, p) => {
+				val from = self.value(n, f);
+				declsrunYes(self.matches(self.call("place", [from]), p))
+			},
+			Is(i, p) => declsrunYes(self.matches(self.value(i, f), p)),
+			Eat(p) => self.eat(p),
+			Expect(p) => {
+				if self.eat(p) == 0 {
+					self.fail(`${f.proc} at ${self.here()}`);
+				}
+				0
+			},
+			Call(name, args) => {
+				var vs: List<int> = [];
+				for a in args {
+					vs.push(self.value(a, f));
+				}
+				if self.failed { 0 } else if self.program.procs.get(name).isSome() { self.call(name, vs) } else { self.builtin(name, vs, f) }
+			},
+		};
+	}
+
+	fn here(self) string {
+		val t = self.tokens[self.place(0)];
+		return `${t.start}: ${self.src[t.start:t.start + t.len]}`;
+	}
+
+	// place is the pages' place, for what the program does itself.
+	fn place(self, n: int) int {
+		var i = self.globals[0];
+		var left = n;
+		for {
+			if !self.trivia(i) {
+				if left <= 0 || i >= len(self.tokens) - 1 {
+					return min(i, len(self.tokens) - 1);
+				}
+				left--;
+			}
+			i++;
+		}
+	}
+
+	// (A place outside of the list is no trivia, so a walk ends there.)
+	fn trivia(self, i: int) bool {
+		if i < 0 || i >= len(self.tokens) {
+			return false;
+		}
+		val k = self.tokens[i].kind;
+		return k == "Whitespace" || k == "Comment";
+	}
+
+	fn matches(self, from: int, pattern: int) bool {
+		var i = from;
+		val ones = self.program.patterns[pattern];
+		for n, one in ones {
+			if i < 0 || i >= len(self.tokens) {
+				return false;
+			}
+			val t = self.tokens[i];
+			val word = t.kind == "Ident" && one.words.contains(self.src[t.start:t.start + t.len]);
+			if !word && !one.kinds.get(t.kind.toUpper()).unwrap(false) {
+				return false;
+			}
+			if n + 1 < len(ones) && i < len(self.tokens) - 1 {
+				i++;
+				for self.trivia(i) {
+					i++;
+				}
+			}
+		}
+		return true;
+	}
+
+	fn eat(&self, pattern: int) int {
+		if self.matches(self.call("place", [0]), pattern) {
+			_ = self.call("bump", []);
+			return 1;
+		}
+		return 0;
+	}
+
+	fn kindOf(self, n: int) string {
+		if n < declsrunKindBase {
+			return "nothing";
+		}
+		return self.kinds[n - declsrunKindBase];
+	}
+
+	fn builtin(&self, name: string, args: List<int>, f: *DeclsrunFrame) int {
+		if ["hasLineFeed", "b.token", "b.finishNode"].contains(name) && (args[0] < 0 || args[0] >= len(self.tokens)) {
+			self.fail(`${f.proc}: there is no token ${args[0]}`);
+			return 0;
+		}
+		match name {
+			"isTrivia" => return declsrunYes(self.trivia(args[0])),
+			"hasLineFeed" => {
+				val t = self.tokens[args[0]];
+				return declsrunYes(self.src[t.start:t.start + t.len].contains("\n"));
+			},
+			"error" => self.fail(`${f.proc} at ${self.here()}`),
+			"remap" => {
+				self.tokens[self.place(0)].kind = self.kindOf(args[0]);
+			},
+			"cut" => self.cut(self.place(0), 1, self.kindOf(args[0]), self.kindOf(args[1])),
+			"expr" | "block" => self.skip(f),
+			"b.checkpoint" => return len(self.pending),
+			"b.startNode" => {
+				self.open.push((self.kindOf(args[0]), len(self.pending)));
+				if self.watch {
+					self.seen.push(DeclsrunSeen.Start(self.kindOf(args[0])));
+				}
+			},
+			"b.startNodeAt" => self.open.push((self.kindOf(args[1]), args[0])),
+			"b.token" => {
+				self.pending.push(DeclsrunChild.Token(args[0]));
+				if self.watch && !self.trivia(args[0]) {
+					val t = self.tokens[args[0]];
+					self.seen.push(DeclsrunSeen.Read(self.src[t.start:t.start + t.len]));
+				}
+			},
+			_ => self.finishNode(self.tokens[args[0]].start),
+		}
+		return 0;
+	}
+
+	fn cut(&self, i: int, n: int, first: string, second: string) {
+		val t = self.tokens[i];
+		self.tokens[i] = DeclsrunToken(kind: first, start: t.start, len: n);
+		self.tokens.insert(i + 1, DeclsrunToken(kind: second, start: t.start + n, len: t.len - n));
+	}
+
+	// skip passes over an expression or a block that the compiler's tree
+	// has here. If it has none, there is an error here.
+	fn skip(&self, f: *DeclsrunFrame) {
+		_ = self.call("flushTrivia", []);
+		var i = self.globals[0];
+		val from = self.tokens[i].start;
+		val g = match self.given.get(from) {
+			Some(g) => g,
+			None => {
+				self.fail(`${f.proc} at ${self.here()}: no expression`);
+				return;
+			},
+		};
+		for self.tokens[i].start < g.end {
+			val t = self.tokens[i];
+			if t.start + t.len > g.end {
+				// (f<N * 2> in a type: the expression ends in a >>.)
+				self.cut(i, g.end - t.start, "RAngle", match self.src[g.end:t.start + t.len] {
+					">" => "Gt",
+					">=" => "GtEq",
+					_ => "Assign",
+				});
+			}
+			i++;
+		}
+		self.globals[0] = i;
+		self.pending.push(DeclsrunChild.Given(from, g.end, g.kind));
+		if self.watch {
+			self.seen.push(DeclsrunSeen.Took(g.kind, from, g.end));
+		}
+	}
+
+	fn finishNode(&self, empty: int) {
+		if len(self.open) == 0 || self.open[len(self.open) - 1].1 > len(self.pending) {
+			self.fail("finish() has no node to finish");
+			return;
+		}
+		val kind, first = self.open[len(self.open) - 1];
+		_ = self.open.pop();
+		val children = self.pending[first:].concat();
+		self.pending = self.pending[:first];
+		var start, end = empty, empty;
+		if len(children) > 0 {
+			start = self.bounds(children[0]).0;
+			end = self.bounds(children[len(children) - 1]).1;
+		}
+		self.nodes.push(DeclsrunNode(kind: kind, start: start, end: end, children: children));
+		self.pending.push(DeclsrunChild.Node(len(self.nodes) - 1));
+	}
+
+	fn bounds(self, c: DeclsrunChild) (int, int) {
+		return match c {
+			Node(i) => (self.nodes[i].start, self.nodes[i].end),
+			Token(i) => (self.tokens[i].start, self.tokens[i].start + self.tokens[i].len),
+			Given(a, z, _) => (a, z),
+		};
+	}
+
+	// text writes the tree below a node as cst.dump does, a given part as
+	// one line.
+	fn text(self, i: int, depth: int) string {
+		val n = self.nodes[i];
+		var out = fmt.sprintf("%s%s %d..%d\n", "  ".repeat(depth), n.kind, n.start, n.end);
+		for c in n.children {
+			match c {
+				Node(j) => out += self.text(j, depth + 1),
+				Given(a, z, kind) => out += fmt.sprintf("%s%s %d..%d\n", "  ".repeat(depth + 1), kind, a, z),
+				Token(j) => if !self.trivia(j) {
+					val t = self.tokens[j];
+					out += fmt.sprintf("%s%s %q\n", "  ".repeat(depth + 1), t.kind, self.src[t.start:t.start + t.len]);
+				},
+			}
+		}
+		return out;
+	}
+}
+
+// What the pages' parser makes itself. Any other node inside of these is
+// an expression or a block, and is given.
+const declsrunOwn: Map<string, bool> = {
+	"SourceFile": true, "PackageClause": true, "ImportGroup": true, "ImportDecl": true, "ImportPath": true, "ImportNames": true,
+	"DeclAttribute": true, "FnDecl": true, "OverloadDecl": true, "GenericParamList": true, "GenericParam": true, "ParamList": true,
+	"SelfParam": true, "Param": true, "StructDecl": true, "FieldDecl": true, "EnumDecl": true, "Variant": true, "InterfaceDecl": true,
+	"TypeDecl": true, "ConstDecl": true, "VarDecl": true, "DeclGroup": true, "ExtendDecl": true, "UnionType": true, "NameType": true,
+	"GenericArgList": true, "SliceType": true, "PointerType": true, "OptionType": true, "TildeType": true, "FnType": true,
+	"TupleType": true, "InterfaceType": true, "StructType": true, "ChanType": true, "Error": true,
+};
+
+fn declsrunKindOf(n: cst.Node) string {
+	return fmt.sprint(n.kind()).trimPrefix("NodeKind.");
+}
+
+// declsrunGivens gathers the expressions and the blocks that the
+// compiler's tree has in declarations and types below n.
+fn declsrunGivens(n: cst.Node, out: *Map<int, DeclsrunGiven>) {
+	for c in n.children() {
+		val kind = declsrunKindOf(c);
+		if declsrunOwn.get(kind).unwrap(false) {
+			declsrunGivens(c, out);
+		} else {
+			(*out)[int(c.start())] = DeclsrunGiven(end: int(c.end()), kind: kind);
+		}
+	}
+}
+
+// declsrunText is the compiler's tree in the same form.
+fn declsrunText(n: cst.Node, depth: int) string {
+	val kind = declsrunKindOf(n);
+	var out = fmt.sprintf("%s%s %d..%d\n", "  ".repeat(depth), kind, n.start(), n.end());
+	if !declsrunOwn.get(kind).unwrap(false) {
+		return out;
+	}
+	for e in n.elements() {
+		match e {
+			ChildNode(c) => out += declsrunText(c, depth + 1),
+			ChildToken(t) => if !syntax.isTrivia(t.kind()) {
+				out += fmt.sprintf("%s%s %q\n", "  ".repeat(depth + 1), fmt.sprint(t.kind()).trimPrefix("TokenKind."), t.text());
+			},
+		}
+	}
+	return out;
+}
+
+// A DeclsrunVerdict is what comes of parsing one text both ways.
+struct DeclsrunVerdict {
+	taken: bool, // by the compiler
+	inside: bool, // or it finds an error, but in a part that is given
+	differs: string,
+}
+
+// declsrunCompare parses src both ways: both have to refuse it, or give
+// the same tree. None is a text that is no file of today's Gloss.
+fn declsrunCompare(p: *DeclsreadProgram, written: string) Option<DeclsrunVerdict> {
+	val src, _ = syntax.desugarForeign(written);
+	val _, faults = syntax.scan(src);
+	val tree = cst.parse(src);
+	if len(faults) > 0 || !tree.semis() {
+		return None;
+	}
+	var given: Map<int, DeclsrunGiven> = {};
+	declsrunGivens(tree.root(), &given);
+	var m = declsrunMachine(p, src, given);
+	_ = m.call("sourceFile", []);
+	if m.endless {
+		return Some(DeclsrunVerdict(taken: false, inside: false, differs: m.why));
+	}
+	val errors = tree.errors();
+	val taken = len(errors) == 0;
+	if !m.failed && (len(m.nodes) == 0 || len(m.pending) != 1) {
+		m.fail("the file is no tree");
+	}
+	if taken == m.failed {
+		if m.failed {
+			return Some(DeclsrunVerdict(taken: true, inside: false, differs: `the pages refuse what the compiler takes: ${m.why}`));
+		}
+		val at = int(errors[0].start);
+		// (An error in an expression may be at the token after it.)
+		var last = 0;
+		for t in m.tokens {
+			if t.start < at && t.kind != "Whitespace" && t.kind != "Comment" {
+				last = t.start + t.len;
+			}
+		}
+		if declsrunInside(given, at) || declsrunInside(given, last) {
+			return Some(DeclsrunVerdict(taken: false, inside: true, differs: ""));
+		}
+		return Some(DeclsrunVerdict(taken: false, inside: false, differs: `the pages take what the compiler refuses at ${at}: ${errors[0].message}`));
+	}
+	if !taken {
+		return Some(DeclsrunVerdict(taken: false, inside: false, differs: ""));
+	}
+	val want, got = declsrunText(tree.root(), 0), m.text(len(m.nodes) - 1, 0);
+	if want == got {
+		return Some(DeclsrunVerdict(taken: true, inside: false, differs: ""));
+	}
+	val a, b = want.split("\n").collect(), got.split("\n").collect();
+	var i = 0;
+	for i < len(a) && i < len(b) && a[i] == b[i] {
+		i++;
+	}
+	val line = (x: List<string>) => if i < len(x) { x[i].trim() } else { "nothing" };
+	return Some(DeclsrunVerdict(taken: true, inside: false, differs: `the compiler has ${line(a)} where the pages give ${line(b)}`));
+}
+
+// declsrunInside says whether a place is in a given part, or at its end.
+fn declsrunInside(given: Map<int, DeclsrunGiven>, at: int) bool {
+	for start, g in given {
+		if at >= start && at <= g.end {
+			return true;
+		}
+	}
+	return false;
+}
+
+// The spelling of each token, and each kind by its name in capitals.
+fn declsrunSpelling() Map<string, string> {
+	var out: Map<string, string> = {"opaque": "OPAQUE"};
+	for w in "package import as is pub fn mut var const interface struct enum type extern foreign if else for range break continue yield default return match switch case defer unsafe echo clone matches true false nil . ^ ! : ; , ( ) { } [ ] < > = => += -= *= /= %= + - * / % == != <= >= && || | ~ & << >> &^ &= |= ^= <<= >>= &^= ++ -- <- ? ?. ?? |> ... @".words() {
+		out[w] = fmt.sprint(syntax.tokenize(w)[0].kind).trimPrefix("TokenKind.").toUpper();
+	}
+	for k in ["IDENT", "TYPEIDENT", "INT", "FLOAT", "STRING", "CHAR", "TEMPLATEHEAD", "TEMPLATEMIDDLE", "TEMPLATETAIL", "ELEMENTOPENSTART", "FRAGMENTOPEN", "RANGLE", "EOF"] {
+		out[k] = k;
+	}
+	return out;
+}

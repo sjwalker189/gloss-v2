@@ -28,6 +28,9 @@ A term is explained in full where it first appears. This page has a short defini
 | typed view | | 1.10 | A struct around a node that reads its parts when asked. It takes the place of a second tree. |
 | precedence | | 1.7 | Which of two operators takes the operand between them: `*` before `+`. |
 | precedence climbing | | 1.7 | A way to parse expressions with one function that is told the lowest precedence it may take. |
+| recursive descent | | 1.5 | A way to write a parser: a procedure for each rule of the grammar, which calls those of the rules inside it. |
+| modifier | | 1.5 | A word before a declaration or a field that says more about it: `pub`, `extern`, `opaque`. |
+| primary type | | 1.6 | A type that is no union: a name, a pointer, a function type and so on. A union is several of them with a `\|` between. |
 | look-ahead | | 1.7 | Reading tokens that come later to decide what the present one starts, without using them up. |
 | look-ahead rule | | R.3 | One of the 21 questions, by number, that the grammar asks about the next tokens where one token does not decide. |
 | node kind | | R.2 | Which sort of thing a node of the tree is, such as `FnDecl`. There are 105. |

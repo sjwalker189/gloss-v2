@@ -1,0 +1,592 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Chapters 1.5 and 1.6: the pseudocode of their pages is a program. This
+// file reads it, and declsrun.gl runs it: so what a reader copies is what
+// is held to the compiler's parser, and nothing is copied by hand.
+//
+//	name(a, b):            a procedure, at the left margin
+//	x <- E                 if C:  else if C:  else:  while C:  repeat:
+//	return E               break
+//	at P    at(n) P        the tokens from here, or from the nth, are P
+//	i is P                 the same from the place i
+//	eat P   expect P       the token here, if it is P
+//	"fn"  'impl'  IDENT    a token, a name with this text, a kind
+//	Word                   a set of the grammar, or here a kind to give
+//	( "a" | "b" )          one of them
+//	-- old   -- base       a comment that marks a line: it, and what is
+//	                       indented under it, can be left out
+
+import std.fmt;
+import std.text;
+
+// A DeclsreadPiece is a word of the pseudocode.
+struct DeclsreadPiece {
+	text: string,
+	spaced: bool, // a space stands before it
+}
+
+// A DeclsreadOne is one token that a pattern wants: a kind of a set, or a
+// name with one of the texts.
+struct DeclsreadOne {
+	kinds: Map<string, bool>, // by the names in capitals
+	words: List<string>,
+}
+
+enum DeclsreadExpr {
+	Num(int),
+	Local(int),
+	Global(int),
+	Kind(string), // a node's or a token's kind, as an argument
+	Add(DeclsreadExpr, DeclsreadExpr),
+	Sub(DeclsreadExpr, DeclsreadExpr),
+	Same(DeclsreadExpr, DeclsreadExpr),
+	Less(DeclsreadExpr, DeclsreadExpr),
+	And(DeclsreadExpr, DeclsreadExpr),
+	Or(DeclsreadExpr, DeclsreadExpr),
+	Not(DeclsreadExpr),
+	At(DeclsreadExpr, int), // from the nth token here on, the pattern
+	Is(DeclsreadExpr, int), // from a place on
+	Eat(int),
+	Expect(int),
+	Call(string, List<DeclsreadExpr>),
+}
+
+enum DeclsreadStep {
+	Set(int, DeclsreadExpr),
+	SetGlobal(int, DeclsreadExpr),
+	Do(DeclsreadExpr),
+	If(DeclsreadExpr, List<DeclsreadStep>, List<DeclsreadStep>),
+	While(DeclsreadExpr, List<DeclsreadStep>),
+	Repeat(List<DeclsreadStep>),
+	Return(Option<DeclsreadExpr>),
+	Break,
+}
+
+struct DeclsreadProc {
+	name: string,
+	params: int,
+	locals: List<string>, // the parameters first
+	steps: List<DeclsreadStep>,
+}
+
+struct DeclsreadProgram {
+	procs: Map<string, DeclsreadProc>,
+	patterns: List<List<DeclsreadOne>>,
+	sets: Map<string, Map<string, bool>>,
+	marks: Map<string, int>, // how many lines each mark takes out
+}
+
+// The variables that the parser keeps, and which the pages list.
+const declsreadGlobals = ["pos", "groupEnd", "declared", "inArgs"];
+
+// A DeclsreadLine is a line of pseudocode with those that go on with it.
+struct DeclsreadLine {
+	indent: int,
+	text: string,
+	mark: string, // "old", "base" or ""
+}
+
+// declsreadLines puts lines together that are one, and leaves out what has
+// one of the marks, with all that is indented under it.
+fn declsreadLines(src: string, without: List<string>) Result<List<DeclsreadLine>, string> {
+	var out: List<DeclsreadLine> = [];
+	for l in src.split("\n") {
+		val code, note = l.cut("--").unwrap((l, ""));
+		if code.trim() == "" {
+			continue;
+		}
+		val indent = len(code) - len(code.trimStart());
+		val n = len(out);
+		val word = note.words().first().unwrap("");
+		val mark = if ["old", "base"].contains(word) { word } else { "" };
+		if n > 0 && indent >= out[n - 1].indent + 8 {
+			out[n - 1].text += " " + code.trim();
+			if mark != "" {
+				out[n - 1].mark = mark;
+			}
+			continue;
+		}
+		if indent % 4 != 0 {
+			return Err(`${l}: indented by ${indent}`);
+		}
+		out.push(DeclsreadLine(indent: indent, text: code.trim(), mark: mark));
+	}
+	var kept: List<DeclsreadLine> = [];
+	var gone = 1000; // the indentation of what is left out
+	var headless = false; // an if is gone, and its else if takes its place
+	for l in out {
+		if l.indent > gone {
+			continue;
+		}
+		headless = headless && l.indent == gone;
+		gone = 1000;
+		if l.mark != "" && without.contains(l.mark) {
+			gone = l.indent;
+			headless = headless || l.text.startsWith("if ");
+			continue;
+		}
+		if headless && l.text.startsWith("else") {
+			val rest = l.text.cutPrefix("else if ").okOr(`${l.text}: this else has lost its if`)?;
+			kept.push(DeclsreadLine(indent: l.indent, text: "if " + rest, mark: l.mark));
+		} else {
+			kept.push(l);
+		}
+		headless = false;
+	}
+	return Ok(kept);
+}
+
+fn declsreadPieces(src: string) Result<List<DeclsreadPiece>, string> {
+	var out: List<DeclsreadPiece> = [];
+	var i = 0;
+	var spaced = false;
+	for i < len(src) {
+		val c = src[i];
+		if c == ' ' {
+			spaced = true;
+			i++;
+			continue;
+		}
+		var n = 1;
+		if c == '"' || c == '\'' {
+			n = src[i + 1:].indexOf(src[i:i + 1]).okOr(`${src}: a quote is missing`)? + 2;
+		} else if declsreadWordByte(c) {
+			for i + n < len(src) && (declsreadWordByte(src[i + n]) || src[i + n] == '.') {
+				n++;
+			}
+		} else if ["<-", "<=", ">="].contains(src[i:min(i + 2, len(src))]) {
+			n = 2;
+		} else if !"()|,:=<>+-".contains(src[i:i + 1]) {
+			return Err(`${src}: ${src[i:i + 1]} means nothing here`);
+		}
+		out.push(DeclsreadPiece(text: src[i:i + n], spaced: spaced));
+		spaced = false;
+		i += n;
+	}
+	return Ok(out);
+}
+
+fn declsreadWordByte(c: u8) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_';
+}
+
+// A DeclsreadReader reads the lines, and one of them at a time.
+struct DeclsreadReader {
+	program: DeclsreadProgram,
+	spelling: Map<string, string>, // "fn" -> FN
+	lines: List<DeclsreadLine>,
+	at: int, // the line
+	ps: List<DeclsreadPiece>,
+	i: int, // the piece
+	locals: List<string>,
+	calls: List<(string, int)>, // what is called, with how many arguments
+	wrong: string,
+}
+
+// declsreadProgram reads the pseudocode of all blocks, and the sets of the
+// grammar's file.
+fn declsreadProgram(blocks: List<string>, grammar: string, spelling: Map<string, string>, without: List<string>) Result<DeclsreadProgram, string> {
+	var r = DeclsreadReader(
+		program: DeclsreadProgram(procs: {}, patterns: [], sets: declsreadSets(grammar, spelling)?, marks: {}),
+		spelling: spelling, lines: [], at: 0, ps: [], i: 0, locals: [], calls: [], wrong: "",
+	);
+	for b in blocks {
+		r.lines.push(...declsreadLines(b, without)?);
+		for l in declsreadLines(b, [])? {
+			if l.mark != "" {
+				r.program.marks[l.mark] = r.program.marks.get(l.mark).unwrap(0) + 1;
+			}
+		}
+	}
+	for r.at < len(r.lines) {
+		r.proc();
+		if r.wrong != "" {
+			return Err(r.wrong);
+		}
+	}
+	for c in r.calls {
+		val name, n = c;
+		if val Some(p) = r.program.procs.get(name) {
+			if p.params != n {
+				return Err(`${name} has ${p.params} parameters and is called with ${n}`);
+			}
+		} else if val Some(want) = declsreadGiven.get(name) {
+			if want != n {
+				return Err(`${name} is called with ${n} arguments`);
+			}
+		} else {
+			return Err(`${name} is called, and no block of the pages has it`);
+		}
+	}
+	return Ok(r.program);
+}
+
+// What the pages explain in words, with the number of arguments: the
+// builder of 1.4, the parts of the parser that other chapters have, and a
+// few questions about one token.
+const declsreadGiven: Map<string, int> = {
+	"b.startNode": 1, "b.startNodeAt": 2, "b.finishNode": 1, "b.token": 1, "b.checkpoint": 0,
+	"isTrivia": 1, "hasLineFeed": 1, "remap": 1, "cut": 2, "error": 0, "expr": 0, "block": 0,
+};
+
+impl DeclsreadReader {
+	fn fail(&self, what: string) {
+		if self.wrong == "" {
+			val l = if self.at < len(self.lines) { self.lines[self.at].text } else { "the end" };
+			self.wrong = `${l}: ${what}`;
+		}
+	}
+
+	fn piece(self) string {
+		return if self.i < len(self.ps) { self.ps[self.i].text } else { "" };
+	}
+
+	fn take(&self, s: string) bool {
+		if self.piece() == s {
+			self.i++;
+			return true;
+		}
+		return false;
+	}
+
+	fn want(&self, s: string) {
+		if !self.take(s) {
+			self.fail(`${s} expected before ${self.piece()}`);
+		}
+	}
+
+	fn line(&self) {
+		match declsreadPieces(self.lines[self.at].text) {
+			Ok(ps) => {
+				self.ps = ps;
+				self.i = 0;
+			},
+			Err(e) => self.fail(e),
+		}
+	}
+
+	fn proc(&self) {
+		self.line();
+		val name = self.piece();
+		self.i++;
+		self.locals = [];
+		self.want("(");
+		for self.wrong == "" && !self.take(")") {
+			self.locals.push(self.piece());
+			self.i++;
+			_ = self.take(",");
+		}
+		self.want(":");
+		if self.lines[self.at].indent != 0 || self.i != len(self.ps) {
+			self.fail("a procedure begins at the margin with name():");
+		}
+		if self.program.procs.get(name).isSome() {
+			self.fail("a second procedure of this name");
+		}
+		val params = len(self.locals);
+		self.at++;
+		val steps = self.steps(4);
+		self.program.procs[name] = DeclsreadProc(name: name, params: params, locals: self.locals, steps: steps);
+	}
+
+	fn steps(&self, indent: int) List<DeclsreadStep> {
+		var out: List<DeclsreadStep> = [];
+		for self.wrong == "" && self.at < len(self.lines) && self.lines[self.at].indent == indent {
+			out.push(self.step(indent));
+		}
+		if self.wrong == "" && (len(out) == 0 || self.at < len(self.lines) && self.lines[self.at].indent > indent) {
+			self.fail("the indentation");
+		}
+		return out;
+	}
+
+	// ended holds a line to its end, and goes to the next.
+	fn ended(&self) {
+		if self.i != len(self.ps) {
+			self.fail(`${self.piece()} is left over`);
+		}
+		self.at++;
+	}
+
+	fn step(&self, indent: int) DeclsreadStep {
+		self.line();
+		if self.take("if") {
+			return self.branches(indent);
+		}
+		if self.take("while") {
+			val c = self.or();
+			self.want(":");
+			self.ended();
+			return DeclsreadStep.While(c, self.steps(indent + 4));
+		}
+		if self.take("repeat") {
+			self.want(":");
+			self.ended();
+			return DeclsreadStep.Repeat(self.steps(indent + 4));
+		}
+		if self.take("break") {
+			self.ended();
+			return DeclsreadStep.Break;
+		}
+		if self.take("return") {
+			val e: Option<DeclsreadExpr> = if self.i == len(self.ps) { None } else { Some(self.or()) };
+			self.ended();
+			return DeclsreadStep.Return(e);
+		}
+		if len(self.ps) > 1 && self.ps[1].text == "<-" {
+			val name = self.piece();
+			self.i += 2;
+			val e = self.or();
+			self.ended();
+			if val Some(g) = declsreadGlobals.indexOf(name) {
+				return DeclsreadStep.SetGlobal(g, e);
+			}
+			if !self.locals.contains(name) {
+				self.locals.push(name);
+			}
+			return DeclsreadStep.Set(self.locals.indexOf(name).unwrap(0), e);
+		}
+		val e = self.or();
+		if !(match e {
+			Call(_, _) | Eat(_) | Expect(_) => true,
+			_ => false,
+		}) {
+			self.fail("this does nothing");
+		}
+		self.ended();
+		return DeclsreadStep.Do(e);
+	}
+
+	fn branches(&self, indent: int) DeclsreadStep {
+		val c = self.or();
+		self.want(":");
+		self.ended();
+		val yes = self.steps(indent + 4);
+		var no: List<DeclsreadStep> = [];
+		if self.wrong == "" && self.at < len(self.lines) && self.lines[self.at].indent == indent && self.lines[self.at].text.startsWith("else") {
+			self.line();
+			self.want("else");
+			if self.take("if") {
+				no = [self.branches(indent)];
+			} else {
+				self.want(":");
+				self.ended();
+				no = self.steps(indent + 4);
+			}
+		}
+		return DeclsreadStep.If(c, yes, no);
+	}
+
+	fn or(&self) DeclsreadExpr {
+		var a = self.and();
+		for self.take("or") {
+			a = DeclsreadExpr.Or(a, self.and());
+		}
+		return a;
+	}
+
+	fn and(&self) DeclsreadExpr {
+		var a = self.not();
+		for self.take("and") {
+			a = DeclsreadExpr.And(a, self.not());
+		}
+		return a;
+	}
+
+	fn not(&self) DeclsreadExpr {
+		if self.take("not") {
+			return DeclsreadExpr.Not(self.not());
+		}
+		val a = self.sum();
+		if self.take("is") {
+			return DeclsreadExpr.Is(a, self.pattern());
+		}
+		if self.take("=") {
+			return DeclsreadExpr.Same(a, self.sum());
+		}
+		if self.take("<") {
+			return DeclsreadExpr.Less(a, self.sum());
+		}
+		if self.take(">") {
+			return DeclsreadExpr.Less(self.sum(), a);
+		}
+		if self.take(">=") {
+			return DeclsreadExpr.Not(DeclsreadExpr.Less(a, self.sum()));
+		}
+		return a;
+	}
+
+	fn sum(&self) DeclsreadExpr {
+		var a = self.operand();
+		for {
+			if self.take("+") {
+				a = DeclsreadExpr.Add(a, self.operand());
+			} else if self.take("-") {
+				a = DeclsreadExpr.Sub(a, self.operand());
+			} else {
+				return a;
+			}
+		}
+	}
+
+	fn operand(&self) DeclsreadExpr {
+		if self.take("(") {
+			val e = self.or();
+			self.want(")");
+			return e;
+		}
+		val name = self.piece();
+		if name == "" {
+			self.fail("something is missing at the end");
+			return DeclsreadExpr.Num(0);
+		}
+		self.i++;
+		if val Ok(n) = int.parse(name) {
+			return DeclsreadExpr.Num(n);
+		}
+		val called = self.piece() == "(" && !self.ps[self.i].spaced;
+		match name {
+			"yes" => return DeclsreadExpr.Num(1),
+			"no" => return DeclsreadExpr.Num(0),
+			"eat" => return DeclsreadExpr.Eat(self.pattern()),
+			"expect" => return DeclsreadExpr.Expect(self.pattern()),
+			"at" => {
+				var from = DeclsreadExpr.Num(0);
+				if called {
+					self.i++;
+					from = self.or();
+					self.want(")");
+				}
+				return DeclsreadExpr.At(from, self.pattern());
+			},
+			_ => {},
+		}
+		if called {
+			self.i++;
+			var args: List<DeclsreadExpr> = [];
+			for self.wrong == "" && !self.take(")") {
+				args.push(self.or());
+				if self.piece() != ")" {
+					self.want(",");
+				}
+			}
+			self.calls.push((name, len(args)));
+			return DeclsreadExpr.Call(name, args);
+		}
+		if val Some(g) = declsreadGlobals.indexOf(name) {
+			return DeclsreadExpr.Global(g);
+		}
+		if val Some(l) = self.locals.indexOf(name) {
+			return DeclsreadExpr.Local(l);
+		}
+		if name[0] >= 'A' && name[0] <= 'Z' {
+			return DeclsreadExpr.Kind(name);
+		}
+		self.fail(`${name} has no value yet`);
+		return DeclsreadExpr.Num(0);
+	}
+
+	// pattern reads tokens in a row, and returns their number in the list.
+	fn pattern(&self) int {
+		var out: List<DeclsreadOne> = [];
+		for {
+			val p = self.piece();
+			if p == "(" {
+				self.i++;
+				var one = DeclsreadOne(kinds: {}, words: []);
+				for {
+					self.oneOf(&one);
+					if !self.take("|") {
+						break;
+					}
+				}
+				self.want(")");
+				out.push(one);
+			} else if p != "" && (p[0] == '"' || p[0] == '\'' || p[0] >= 'A' && p[0] <= 'Z') {
+				var one = DeclsreadOne(kinds: {}, words: []);
+				self.oneOf(&one);
+				out.push(one);
+			} else {
+				break;
+			}
+		}
+		if len(out) == 0 {
+			self.fail("no token is named");
+		}
+		self.program.patterns.push(out);
+		return len(self.program.patterns) - 1;
+	}
+
+	fn oneOf(&self, one: *DeclsreadOne) {
+		val p = self.piece();
+		self.i++;
+		if p.startsWith("'") {
+			one.words.push(p.trimChars("'"));
+			return;
+		}
+		if val Some(set) = self.program.sets.get(p) {
+			for k, _ in set {
+				one.kinds[k] = true;
+			}
+			return;
+		}
+		match declsreadKind(p, self.spelling) {
+			Some(k) => one.kinds[k] = true,
+			None => self.fail(`${p} is no token and no set of the grammar`),
+		}
+	}
+}
+
+// declsreadKind is the kind of "fn", or of IDENT.
+fn declsreadKind(written: string, spelling: Map<string, string>) Option<string> {
+	if written.startsWith("\"") {
+		return spelling.get(written.trimChars("\""));
+	}
+	return if spelling.values().any(k => k == written) { Some(written) } else { None };
+}
+
+// declsreadSets reads the sets of the grammar's file.
+fn declsreadSets(grammar: string, spelling: Map<string, string>) Result<Map<string, Map<string, bool>>, string> {
+	var out: Map<string, Map<string, bool>> = {};
+	val ls = grammar.split("\n").collect();
+	for i, l in ls {
+		val def = match l.cutPrefix("set ") {
+			Some(d) => d,
+			None => continue,
+		};
+		val name, first = def.cut(" = ").okOr(l)?;
+		var body = first;
+		for var j = i + 1; j < len(ls) && ls[j].startsWith("\t"); j++ {
+			body += " " + ls[j].trim();
+		}
+		var set: Map<string, bool> = {};
+		var less = false;
+		for w in body.words() {
+			if w == "-" {
+				less = true;
+				continue;
+			}
+			var these: List<string> = [];
+			if val Some(other) = out.get(w) {
+				for k, _ in other {
+					these.push(k);
+				}
+			} else {
+				these.push(declsreadKind(w, spelling).okOr(`the set ${name}: ${w} is no token`)?);
+			}
+			for k in these {
+				if less {
+					delete(set, k);
+				} else {
+					set[k] = true;
+				}
+			}
+		}
+		out[name] = set;
+	}
+	return Ok(out);
+}
