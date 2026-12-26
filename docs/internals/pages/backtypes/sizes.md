@@ -249,6 +249,8 @@ While functions are compiled in parallel nothing is worked out any more, because
 | the key or the element of a map | less than 2^31 bytes | the back end, if the size is known by then: "map key type too large" |
 | the element of a channel | less than 2^16 bytes | the back end |
 
+With addresses of 4 bytes the numbers would be others: the second row's limit holds for every type, and a field has to end before 2^31 - 1.
+
 The front end does not add up the parameters of a function and the parts of a tuple. The back end does, and stops with an internal error if they reach 2^50 bytes together. That is a mistake in the compiler; it should say what the first row says. The check at a map is made before the element is certain to have a size, and misses one that has none yet.
 
 ## What it costs, and what can wait

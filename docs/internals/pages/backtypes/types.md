@@ -235,6 +235,9 @@ readNamed(s):
          with underlying = t
     if s is in go.shape:
         set typeIsShape and typeHasShape
+    if s is an instance, and one of its
+            arguments has a shape:
+        set typeHasShape
     if s is "nih" of
             internal/runtime/sys:
         set typeNotInHeap
