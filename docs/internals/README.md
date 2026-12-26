@@ -12,9 +12,11 @@ kind of block once (its source is `specimen/`).
 | Where | What |
 | --- | --- |
 | `outline.md` | the plan of the whole site: every chapter, what it says, its sources, how it is tested, the rules for every page, and the order of writing |
-| `pages/index.txt` | the parts and the numbers and titles of their chapters, in reading order |
+| `pages/index.txt` | the parts and the numbers and titles of their chapters, in reading order; a large group has themes |
 | `pages/<name>.md`, `pages/<directory>/<name>.md` | the text of a page. The reference pages are in `pages/ref/` |
 | `pages/glossary.md` | one line for each term |
+| `pages/reference.md` | the way into the reference pages: which of them answers which question, and a list of all tables |
+| `blocks.md` | the checks, directives, fences and stages that areas have added |
 | `running/main.gl` | the program that is followed through every stage. Other programs that a page shows stand beside it |
 | `data/<table>.txt` | the columns of a table that a person writes, by the rows' keys |
 | `recorded/<trace>.txt` | runs of a program whose output is never the same twice |
@@ -29,7 +31,7 @@ With the Gloss toolchain on your `PATH`:
 
 ```sh
 cd docs/internals
-gloss run ./gen -out /tmp/x -page ssa/phis   # only pages/ssa/phis.md and its checks: under a second
+gloss run ./gen -out /tmp/x -page ssa/phis   # only pages/ssa/phis.md and its checks
 gloss run ./gen -out /tmp/x                  # the whole site, somewhere else
 gloss run ./gen -check-pages                 # is every page right? (site/ is not compared)
 gloss run ./gen -terms ssa/phis              # terms of the glossary the page uses and never links
@@ -43,7 +45,10 @@ gloss run ./grammar                          # is the grammar what the parser re
 ```
 
 `-times` prints how long each step takes, and `-quick` leaves out what is
-marked slow and says so. `scripts/check-internals.sh` runs `-check`, and
+marked slow and says so. With `-page` every check runs that covers
+something on the page, slow ones too: a page of plain text takes under a
+second, and one with the operations of a machine about ten. Add `-quick`
+while you only look. `scripts/check-internals.sh` runs `-check`, and
 so does `scripts/ci.sh`; `scripts/check-internals.sh -pages` is for a
 writer's branch. After a change of the compiler that a page quotes or
 describes, run the generator, read what it says, and correct the page.
@@ -59,7 +64,9 @@ together. These rules keep the branches from meeting.
   (`git checkout site` if you wrote it by mistake). Whoever merges runs
   `gloss run ./gen` once at the end and commits the result.
 - **A new page needs no other file changed.** It says at its start which
-  chapter it is, `chapter: 4.20`, and the site puts it there. The files
+  chapter it is, `chapter: 4.20`, and the site puts it there. (A new
+  reference page also has to be the answer to a question in
+  `pages/reference.md`.) The files
   `pages/index.txt`, `outline.md` and `coverage.txt` name chapters and
   not pages, so they stay as they are. Change your own chapter's entry in
   `outline.md` only when it turns out to be wrong, and a title there and
@@ -73,7 +80,8 @@ together. These rules keep the branches from meeting.
 - **The glossary** has one line for a term, in no order. Git keeps both
   lines when two branches add at one place (`.gitattributes`), and the
   check finds a term that is defined twice. Look for your term, in the
-  second column too, before you add it.
+  second column too, before you add it. `blocks.md` is alike: a check,
+  directive, fence or stage that your area adds has a line there.
 - **Tables, traces, measurements and programs** have a file each, under a
   name that begins with your area's.
 - **To name what is not written yet**, link its chapter by number:
@@ -88,7 +96,7 @@ A page starts with `name: value` lines, up to the first blank one:
 | Line | Meaning |
 | --- | --- |
 | `title:` | the heading, and the name in the contents |
-| `tab:` | the title of the browser's tab, two to four words |
+| `tab:` | the title of the browser's tab, two to four words that no other page has |
 | `search:` | two or three sentences that describe the page |
 | `need:` | (may be left out) whether a rebuild requires the subject, shown under the heading |
 | `chapter:` | the number of the chapter in `outline.md` that the page is, or a part of |
@@ -111,11 +119,13 @@ item is one line, however long. `{{m name}}` in the text is a value of
 
 The check fails for a link to what is not there.
 
-A directive is a line of its own:
+A directive is a line of its own. These are for all pages; `blocks.md`
+has those of the areas, `{{rules}}` and `{{grammar}}` among them, and the
+same goes for the fences, stages and checks below:
 
 | Directive | What it shows |
 | --- | --- |
-| `{{code FILE NAME}}` | the declaration `NAME` of `FILE` (`Type.method` for a method), with its comment |
+| `{{code FILE NAME}}` | the declaration `NAME` of `FILE` (`Type.method` for a method), with its comment; a `const` or `var` to the end of its list |
 | `{{code FILE NAME :: FIRST :: LAST}}` | its lines from the one that starts with `FIRST` to the next that starts with `LAST`; `LAST +2` is two more |
 | `{{dump STAGE ... \| POINTS \| CAPTION}}` | a stage of a program, made by the toolchain: see "Stages of the program" |
 | `{{flow FUNC PASS \| POINTS \| CAPTION}}` | the blocks of a function after a pass, as a graph |
@@ -323,7 +333,14 @@ fn passesTable(s: *Site) Result<Rows, string> {
   says or that another way of counting gives. A pattern that no longer
   fits the source must fail, and not give a shorter table.
 - The page says what the columns mean, and which chapter teaches the
-  subject. It gets a box that narrows the rows by itself.
+  subject. It gets a box that narrows the rows by itself, the search of
+  the site finds its keys, and `pages/reference.md` lists it.
+- A column of long texts gets a least width by itself, and one of short
+  texts none. Set widths in an area's `style` only where that looks
+  wrong, by the place of the column: `tr[id^="ops-a"] td:nth-child(9)`. A
+  cell of a `Code` column is a `td` without a `code` inside.
+- `outline.md` may say how many rows a table has, `` `passes` 59 ``, and
+  the check holds it to within a tenth.
 
 ## Code that readers copy
 
@@ -392,7 +409,7 @@ fn init() {
 | Field | What it adds |
 | --- | --- |
 | `checks` | `{{check NAME ARGS}}`: a function that gets the site and the table after it, and returns what is wrong |
-| `whole` | a check of several tables or of the source; `holds` lists the `{{check}}`s it is for. `slow` if it takes more than a second |
+| `whole` | a check of several tables or of the source. `holds` lists the `{{check}}`s it is for, and `covers` the tables, fences and stages of other areas that it tests, so that `-page` runs it; `wholeSite` if it is about no page. `slow` if it takes more than a second |
 | `tables` | `{{table NAME}}` |
 | `dumps` | a stage for `{{dump}}`: a function from what is asked to the text |
 | `traces` | runs for `-record` and `{{dump trace NAME}}` |
@@ -411,14 +428,38 @@ machine only. Helpers that all may use: `quoted`, `part` and `sourceOf`
 `diagnosticsOf` (`gen/checks.gl`), `plainTable` (`gen/figures.gl`),
 `aligned` and `record` (`gen/formats.gl`).
 
-**Keeping it fast.** All of the site's check takes about nine seconds
-today, two of them for the comparison of the two lexers and three for the
-specimen's commands. A made-up site of 245 pages, with 1,400 dumps and 60
-blocks of commands, took eighteen. That is because a tool is run once for
-each program, machine and set of flags, and many run side by side. Before
-you add something slow, make it smaller: a sample in place of the whole
-tree. If it still takes more than a second, mark it `slow`. CI runs
-everything, slow or not; nothing may be left out there.
+**Side by side.** The tables are made at once, and so are the checks, each
+with a `Site` of its own. So a function of `gen/` may not keep anything
+in a variable at the top of a file, and the check refuses one. What is
+worked out once is a `const` made with `keep`, and three helpers of
+`gen/keep.gl` are for all:
+
+```gloss-part
+const livenessKept = keep<Result<Liveness, string>>();
+
+fn livenessOf(s: *Site) Result<Liveness, string> {
+	return livenessKept.get("", () => livenessRead(s));  // read once, whoever asks first
+}
+```
+
+- `regexOf(PATTERN)` is `regex.must`, which reads its pattern again at
+  each call: in a loop that took more time than the work.
+- `checkAlone(PATH, FILES, IMPORTER, USE)` is the compiler's checker. It
+  keeps state in variables, and one runs at a time. `USE` gets the result,
+  and returns plain data of it.
+- A long text is put together with `text.Builder`. `src += line` copies
+  all of it for each line.
+- A map has no order. Sort its keys before they become rows or messages,
+  or the site differs from one run to the next.
+
+**Keeping it fast.** TIMES
+A tool is run once for each program, machine and set of flags
+(`lab.once`), and the largest check decides how long the end takes.
+Before you add something slow, make it smaller: a sample in place of the
+whole tree. If it still takes more than a second, mark it `slow`. CI runs
+everything, slow or not; nothing may be left out there. On macOS each
+program that is started costs more the more memory the generator holds,
+about 0.07 seconds for each GB, so give a tool many inputs at once.
 
 **The same on every machine.** The site is generated on one machine and
 checked on three. So a page has no path, time or number of cores, a dump
@@ -448,7 +489,10 @@ program on one system is a trace, or a block with `on=`.
 - Tables made from the source, their hand-written columns, and that each
   row is on one page.
 - Links, those to files of code among them; two things on a page with one
-  address; terms that are defined twice.
+  address; terms that are defined twice; tabs with one title.
+- `blocks.md` and the tables of this file: they have every check,
+  directive, fence, stage and kind of link that the generator has, and no
+  other. `pages/reference.md`: every reference page answers a question.
 - Layouts with `of=`, and that the numbers that may move are no others.
 - The commands of `run` blocks, and the files that the pages build.
 - The running program is compiled for all three machines, linked, and run.
@@ -461,6 +505,8 @@ program on one system is a trace, or a block with `on=`.
   are not checked.
 - The specimen, so that a change of the generator is seen in each kind of
   block.
+
+`blocks.md` has the checks of the reference pages.
 
 | Check | The table | Held to |
 | --- | --- | --- |
@@ -481,6 +527,19 @@ program on one system is a trace, or a block with `on=`.
 | `escapes` | each escape and its value, in a string and in a character | the checker, and a program that is run |
 | `tests` | tests that a page names, with their directories | the source |
 | `glossary` | the terms, on their page | each once, with a chapter of the plan |
+
+What needs a program or a machine that is not here is left out, and the
+check prints a line that starts with SKIPPED for each:
+
+| Without | is left out |
+| --- | --- |
+| LLVM's `llvm-objdump` of a known version | that a second assembler reads the words of arm64 as the page writes them, and finds none unknown |
+| LLVM 22's `llvm-mc` | to ask it again about the examples of amd64 (its answers in `measured/x86.txt` are compared), and about the units and suffixes of EVEX |
+| a C compiler, `cc` | the numbers of the system against its headers, and `run` blocks with `needs=cc` |
+| the machine of `on=` | that `run` block |
+
+All else runs everywhere: `glossc`, `glossasm` and `glosslink` make code
+for all three machines on each of them.
 
 Everything else is not checked by a program: the prose, among it the rules
 for a bare line break, the speeds, and the tables without a `{{check}}`,
@@ -546,9 +605,61 @@ before your first page, and one of them again after it.
 10. Looked at in a browser, at 1280 and at 390 pixels, light and dark.
     Nothing but listings, wide tables and graphs scrolls sideways.
 11. `scripts/check-internals.sh -pages` and `scripts/check-docs.sh` pass,
-    and `gloss fmt` changes nothing in your files of `gen/`.
+    and `gloss fmt` changes nothing in your files of `gen/`. What your area
+    adds has its line in `blocks.md`.
 12. `site/` is not in the commit. What you found wrong in the compiler,
     the runtime or std is reported, and not changed.
+
+## Rebuilding a chapter from its text
+
+The aim is that a reader can write the stage again. Whether a chapter is
+enough for that, its writer cannot say. So someone who has not seen the
+source writes the stage from the pages alone, and the result is the
+chapter's score.
+
+The lexer shows what to expect of it. `gen/lexer_model.gl` is a second
+lexer, and it takes its tables from the pages themselves: the bytes, the
+operators, the keywords, the machines for numbers, the messages. A
+comparison with the compiler's on short strings, on every character and on
+every file of the tree finds each wrong row. But the rules for names,
+strings, templates and comments are code in it, and whoever wrote that
+code had read the source. Where the page is silent about such a rule, the
+second lexer is right all the same, and no comparison can say so. Only a
+writer who does not know the answer finds what is missing.
+
+1. **The kit** has two things. The pages are the generated site with the
+   chapter, the chapters before it and the reference pages. The test is a
+   set of inputs and a program that says what is right for each, without
+   its source or a hint of how it is done. First try the test on the real
+   stage, which has to pass, and on one with planted mistakes, which has
+   to fail.
+2. **The rebuilder** opens nothing but the kit: not the repository, not
+   Go's source, not the web. What one remembers of such programs counts as
+   opening them. Where the pages do not say something, that is a finding:
+   it is written down before the guess.
+3. **The first run** is complete, over all inputs, and its numbers are
+   noted before any difference is looked at. They are the score. A
+   corrected program always gets everything right in the end.
+4. **Each difference** has one cause: the page is *wrong*, *silent* or
+   *unclear*, with the sentence quoted, or the *slip* is the rebuilder's
+   own. A slip that two people make is an unclear page.
+5. **The report** is short, and has a line for each of these:
+
+| Line | For example |
+| --- | --- |
+| The pages, the commit, the language of the rebuild | chapter N.N, two pages, at the commit C, in Python |
+| The first run | N of M inputs, before any look at the differences |
+| Findings | wrong N, silent N, unclear N, slips N; each with its sentence |
+| After the corrections | N of M |
+| Guesses that happened to be right | they are findings too, and no run shows them |
+| Read more than twice, or needed earlier | the sentence, or the term |
+| Superfluous | what could go |
+| Not tried | what the test does not reach |
+
+6. **The writer** finds the truth of each finding in the source, not in
+   the report, and corrects the page. If the rebuild is short enough, it
+   becomes an area that runs in the site's check, as the second lexer
+   does, and then reads its tables from the pages.
 
 ## Putting the branches together
 
@@ -558,6 +669,7 @@ Merge them one after another, and only then:
    with two pages of the same place, and two areas with one name show here.
 2. Read the pages in their order across the seams between writers: a term
    that is used before it is explained is found by no program.
-3. `gloss run ./gen`, look at the front page, and commit `site/`.
+3. `gloss run ./gen`, look at the front page and at `reference.html`, and
+   commit `site/`.
 4. `scripts/check-internals.sh`, `scripts/check-docs.sh`,
    `scripts/ci.sh -quick`.
