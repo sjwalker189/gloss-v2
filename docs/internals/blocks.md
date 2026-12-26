@@ -35,6 +35,12 @@ is held to is in the last column.
 | `execs-notes` | check | the notes of ELF | the executables |
 | `execs-operands` | check | what follows a form or an operation of DWARF | the executables, read to the last byte |
 | `execs-symbols` | check | the types of symbols in Mach-O | the executables |
+| `exprs-arms` | check | an arm, and the kind of its body in a match that is a statement and in one that is a value | the compiler's parser and the pages' |
+| `exprs-levels` | check | the operators by their levels | the comparison of the pages' parser with the compiler's |
+| `exprs-older` | check | a statement that the parser takes and the checker refuses, a node in it, and the message | both |
+| `exprs-patterns` | check | a pattern, and its nodes from the outside in | the parser |
+| `exprs-shapes` | check | an expression, and the same with parentheses that show how it is read | the parser |
+| `exprs-switches` | check | a switch of the parser, and which procedures turn it on, off, and ask it | the pages' pseudocode, which is run |
 | `funcnum-bounds` | check | the bits of the number of a failed bounds check | the function that makes it |
 | `funcnum-limits` | check | names and values | the constants of `internal/abi` |
 | `grammar-parses` | check | a sample, and "taken" or "refused" | the parser |
@@ -76,6 +82,8 @@ is held to is in the last column.
 | `regalloc-added` | check | the operations that the pass adds | the compiler |
 | `regalloc-distances` | check | what a way between two blocks adds | the constants of the source |
 | `regalloc-state` | check | the fields of the allocator's state | the source |
+| `exprs-climb` | fence | an expression, and the steps in which its operators are read | the pages' pseudocode, which is run |
+| `exprs-tree` | fence | an expression on each line, and its tree as boxes | the parser |
 | `maps` | fence | a figure of a map in memory: see `gen/mapsshow.gl` | a map that the runtime made |
 | `maps-loop` | fence | a loop over a map, step by step | the same |
 | `regalloc` | directive | the steps of the second allocator for a function: see `gen/regallocshow.gl` | the second allocator, which is held to the compiler's |

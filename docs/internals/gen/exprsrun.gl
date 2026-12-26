@@ -1,0 +1,423 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Running the pseudocode of the pages (exprscode.gl) on tokens, and
+// comparing the tree that it makes with the compiler's.
+
+import std.cmd.glossc.cst;
+import std.cmd.glossc.syntax;
+import std.fmt;
+import std.text;
+
+// An ExprsrunToken is a token that is no white space and no comment.
+struct ExprsrunToken {
+	kind: int,
+	start: int,
+	end: int,
+	spaced: bool, // white space or a comment is before it
+	broken: bool, // with a line feed in it
+}
+
+// An ExprsrunNode is a node of the tree, and its children are pieces.
+struct ExprsrunNode {
+	kind: int,
+	start: int,
+	end: int,
+	children: List<int>,
+}
+
+// An ExprsrunStep is one thing that was done, for the figures.
+struct ExprsrunStep {
+	what: string,
+	deep: int, // how many calls of climb are open
+	pieces: List<int>, // those that wait, after it
+}
+
+enum ExprsrunFlow {
+	Goes,
+	Broke,
+	Returned,
+}
+
+struct Exprsrun {
+	code: *ExprsCode,
+	nodeKinds: List<string>,
+	ofToken: Map<syntax.TokenKind, int>,
+	ofNode: Map<cst.NodeKind, int>,
+	src: string = "",
+	tokens: List<ExprsrunToken> = [],
+	at: int = 0,
+	refused: bool = false,
+	switches: int = 0,
+	labels: List<string> = [],
+	pieces: List<int> = [], // a leaf l is 2l, a node n is 2n + 1
+	leaves: List<ExprsrunToken> = [],
+	nodes: List<ExprsrunNode> = [],
+	vars: List<int> = [],
+	base: int = 0,
+	value: int = 0, // what was returned
+	steps: int = 0,
+	hollow: int = 0, // the nodes without a token in them
+	met: List<int>, // how often each node of the program was run
+	traced: bool = false,
+	trace: List<ExprsrunStep> = [],
+	deep: int = 0,
+	// For measured/exprs.txt: the tokens that the searches for a closing
+	// bracket went over, the expressions, and those without an operator.
+	far: int = 0,
+	looked: int = 0,
+	exprs: int = 0,
+	alone: int = 0,
+}
+
+// The procedures that go over the tokens to a closing bracket.
+const exprsrunSearches = ["closer", "opensBlock", "casts", "opensTypes"];
+
+fn exprsrunNew(code: *ExprsCode, nodeKinds: List<string>) Exprsrun {
+	return Exprsrun(code: code, nodeKinds: nodeKinds, ofToken: {}, ofNode: {}, met: code.nodes.map(_ => 0).collect());
+}
+
+impl Exprsrun {
+	fn tokenKind(&self, k: syntax.TokenKind) int {
+		if val Some(i) = self.ofToken.get(k) {
+			return i;
+		}
+		val i = self.code.kind(kindName(k));
+		self.ofToken[k] = i;
+		return i;
+	}
+
+	fn nodeKind(&self, k: cst.NodeKind) int {
+		if val Some(i) = self.ofNode.get(k) {
+			return i;
+		}
+		val i = self.nodeKinds.indexOf(fmt.sprint(k).trimPrefix("NodeKind.")).unwrap(-1);
+		self.ofNode[k] = i;
+		return i;
+	}
+
+	// read takes a file's tokens.
+	fn read(&self, src: string, tokens: List<syntax.Token>) {
+		self.src = src;
+		self.tokens = make(List<ExprsrunToken>, 0, len(tokens) / 2 + 1);
+		var spaced, broken = false, false;
+		for t in tokens {
+			val start, end = int(t.start), int(t.start + t.len);
+			if syntax.isTrivia(t.kind) {
+				spaced = true;
+				broken = broken || src[start:end].contains("\n");
+				continue;
+			}
+			self.tokens.push(ExprsrunToken(kind: self.tokenKind(t.kind), start: start, end: end, spaced: spaced, broken: broken));
+			spaced = false;
+			broken = false;
+		}
+	}
+
+	// run runs a procedure from a token on, and returns the one node that it
+	// makes, or None if it refuses.
+	fn run(&self, proc: string, from: int) ?int {
+		self.at = from;
+		self.refused = false;
+		self.switches = 0;
+		self.labels.clear();
+		self.pieces.clear();
+		self.leaves.clear();
+		self.nodes.clear();
+		self.vars.clear();
+		self.base = 0;
+		self.steps = 0;
+		self.trace = [];
+		self.deep = 0;
+		self.call(self.code.proc(proc), []);
+		if self.refused || len(self.pieces) != 1 || self.pieces[0] % 2 == 0 {
+			return None;
+		}
+		return Some(self.pieces[0] / 2);
+	}
+
+	fn token(self, i: int) ExprsrunToken {
+		return self.tokens[min(max(i, 0), len(self.tokens) - 1)];
+	}
+
+	fn textOf(self, t: ExprsrunToken) string {
+		return self.src[t.start:t.end];
+	}
+
+	fn call(&self, p: int, args: List<int>) int {
+		val proc = &self.code.procs[p];
+		val base = self.base;
+		self.base = len(self.vars);
+		for i in proc.locals {
+			self.vars.push(if i < len(args) { args[i] } else { 0 });
+		}
+		val climbs = self.traced && proc.name == "climb";
+		if climbs {
+			self.deep++;
+			self.note(`climb(${args[0]})`);
+		}
+		self.value = 0;
+		val far = self.far;
+		self.far = self.at;
+		self.do(proc.body);
+		if exprsrunSearches.contains(proc.name) {
+			self.looked += self.far - self.at;
+		}
+		self.far = max(self.far, far);
+		if proc.name == "expr" && !self.refused {
+			self.exprs++;
+			val made = self.nodeKinds[self.nodes[self.pieces[len(self.pieces) - 1] / 2].kind];
+			self.alone += exprsrunBit(made != "BinaryExpr" && made != "IsExpr");
+		}
+		if climbs {
+			self.note(`the end of climb(${args[0]})`);
+			self.deep--;
+		}
+		self.vars = self.vars[:self.base];
+		self.base = base;
+		return self.value;
+	}
+
+	fn note(&self, what: string) {
+		if self.traced && !self.refused {
+			self.trace.push(ExprsrunStep(what: what, deep: self.deep, pieces: self.pieces.concat()));
+		}
+	}
+
+	fn isOne(&self, n: *ExprscodeNode, place: int) bool {
+		self.far = max(self.far, place);
+		val t = self.token(place);
+		if n.set.has(t.kind) {
+			return true;
+		}
+		return len(n.words) > 0 && self.code.kinds[t.kind] == "Ident" && n.words.contains(self.textOf(t));
+	}
+
+	// ask is the value of a node of the program.
+	fn ask(&self, i: int) int {
+		val n = &self.code.nodes[i];
+		self.met[i]++;
+		return match n.op {
+			Num => n.a,
+			Local => self.vars[self.base + n.a],
+			Here => self.at + n.a,
+			End => len(self.tokens) - 1,
+			Add => self.ask(n.kids[0]) + n.a,
+			Is => exprsrunBit(self.isOne(n, self.ask(n.kids[0]))),
+			Not => 1 - self.ask(n.kids[0]),
+			And => if self.ask(n.kids[0]) == 0 { 0 } else { self.ask(n.kids[1]) },
+			Or => if self.ask(n.kids[0]) != 0 { 1 } else { self.ask(n.kids[1]) },
+			Equal => exprsrunBit(self.ask(n.kids[0]) == self.ask(n.kids[1])),
+			Differs => exprsrunBit(self.ask(n.kids[0]) != self.ask(n.kids[1])),
+			Less => exprsrunBit(self.ask(n.kids[0]) < self.ask(n.kids[1])),
+			Least => exprsrunBit(self.ask(n.kids[0]) >= self.ask(n.kids[1])),
+			On => self.switches >> u64(n.a) & 1,
+			Call => {
+				var args: List<int> = [];
+				for k in n.kids {
+					args.push(self.ask(k));
+				}
+				self.call(n.a, args)
+			},
+			Ask => {
+				val place = self.ask(n.kids[0]);
+				match exprscodeAsks[n.a] {
+					"table" => self.code.levels[self.token(place).kind],
+					"spaced" => exprsrunBit(self.token(place).spaced),
+					"broken" => exprsrunBit(self.token(place).broken),
+					"atMargin" => {
+						val s = self.token(place).start;
+						exprsrunBit(s == 0 || self.src[s - 1] == '\n')
+					},
+					"label" => exprsrunBit(self.labels.contains(self.textOf(self.token(place)))),
+					_ => exprsrunBit(self.textOf(self.token(place)) == self.textOf(self.token(self.ask(n.kids[1])))),
+				}
+			},
+			_ => {
+				self.do(i);
+				0
+			},
+		};
+	}
+
+	fn do(&self, i: int) ExprsrunFlow {
+		if self.refused {
+			return Returned;
+		}
+		self.steps++;
+		if self.steps > 200 * len(self.tokens) + 100000 {
+			// Nothing real comes near.
+			self.refused = true;
+			return Returned;
+		}
+		val n = &self.code.nodes[i];
+		self.met[i]++;
+		match n.op {
+			Lines => {
+				for k in n.kids {
+					val f = self.do(k);
+					if f != Goes || self.refused {
+						return if self.refused { Returned } else { f };
+					}
+				}
+			},
+			Assign => {
+				val v = self.ask(n.kids[0]);
+				self.vars[self.base + n.a] = v;
+			},
+			If => {
+				var j = 0;
+				for j + 1 < len(n.kids) {
+					if self.ask(n.kids[j]) != 0 {
+						return self.do(n.kids[j + 1]);
+					}
+					j += 2;
+				}
+				if j < len(n.kids) {
+					return self.do(n.kids[j]);
+				}
+			},
+			While => {
+				for !self.refused && self.ask(n.kids[0]) != 0 {
+					val f = self.do(n.kids[1]);
+					if f == Broke {
+						break;
+					}
+					if f == Returned {
+						return f;
+					}
+				}
+			},
+			Break => return Broke,
+			Return => {
+				self.value = if len(n.kids) > 0 { self.ask(n.kids[0]) } else { 0 };
+				return Returned;
+			},
+			Take => self.take(n.a),
+			Need => if self.isOne(n, self.at) {
+				self.take(-1);
+			} else {
+				self.refused = true;
+			},
+			Halve => {
+				// The second half is a token of its own, without a space.
+				val t = self.token(self.at);
+				val rest = self.src[t.start + 1:t.end];
+				val first = self.tokenKind(syntax.tokenize(self.src[t.start:t.start + 1])[0].kind);
+				val second = self.tokenKind(syntax.tokenize(rest)[0].kind);
+				self.tokens = [...self.tokens[:self.at], ExprsrunToken(...t, kind: first, end: t.start + 1), ExprsrunToken(kind: second, start: t.start + 1, end: t.end, spaced: false, broken: false), ...self.tokens[self.at + 1:]];
+			},
+			Refuse => self.refused = true,
+			Mark => self.vars[self.base + n.a] = len(self.pieces),
+			Wrap => self.wrap(self.ask(n.kids[0]), n.a),
+			With => {
+				val before = self.switches;
+				self.switches = before &^ n.a | n.b;
+				val f = self.do(n.kids[0]);
+				self.switches = before;
+				return f;
+			},
+			Label => {
+				self.labels.push(self.textOf(self.token(self.at)));
+				val f = self.do(n.kids[0]);
+				self.labels.pop();
+				return f;
+			},
+			_ => {
+				self.ask(i);
+			},
+		}
+		return if self.refused { Returned } else { Goes };
+	}
+
+	fn take(&self, kind: int) {
+		if self.at >= len(self.tokens) - 1 {
+			self.refused = true; // the end of the file is no token to take
+			return;
+		}
+		val t = self.tokens[self.at];
+		self.leaves.push(if kind < 0 { t } else { ExprsrunToken(...t, kind: kind) });
+		self.pieces.push(2 * (len(self.leaves) - 1));
+		self.at++;
+		self.note(`take ${self.textOf(t)}`);
+	}
+
+	fn wrap(&self, mark: int, kind: int) {
+		var n = ExprsrunNode(kind: kind, start: self.token(self.at).start, end: self.token(self.at).start, children: self.pieces[mark:].concat());
+		if len(n.children) == 0 {
+			self.hollow++;
+		} else {
+			n.start = self.startOf(n.children[0]);
+			n.end = self.endOf(n.children[len(n.children) - 1]);
+		}
+		self.nodes.push(n);
+		self.pieces = self.pieces[:mark];
+		self.pieces.push(2 * (len(self.nodes) - 1) + 1);
+		self.note("wrap " + self.nodeKinds[kind]);
+	}
+
+	fn startOf(self, p: int) int {
+		return if p % 2 == 1 { self.nodes[p / 2].start } else { self.leaves[p / 2].start };
+	}
+
+	fn endOf(self, p: int) int {
+		return if p % 2 == 1 { self.nodes[p / 2].end } else { self.leaves[p / 2].end };
+	}
+
+	// differs compares the node i with one of the compiler's, and returns
+	// the first difference, or "".
+	fn differs(&self, i: int, n: cst.Node) string {
+		val own = self.nodes[i];
+		val kind = self.nodeKind(n.kind());
+		if own.kind != kind || own.start != int(n.start()) || own.end != int(n.end()) {
+			return `the compiler has ${self.nodeKinds[kind]} ${n.start()}..${n.end()}, the pages ${self.nodeKinds[own.kind]} ${own.start}..${own.end}`;
+		}
+		var at = 0;
+		for e in n.elements() {
+			val here = if at < len(own.children) { own.children[at] } else { -1 };
+			match e {
+				ChildNode(c) => {
+					if here < 0 || here % 2 == 0 {
+						return `in ${self.nodeKinds[kind]} ${own.start}..${own.end} the pages have no ${fmt.sprint(c.kind())} at ${c.start()}`;
+					}
+					val d = self.differs(here / 2, c);
+					if d != "" {
+						return d;
+					}
+					at++;
+				},
+				ChildToken(t) => if !syntax.isTrivia(t.kind()) {
+					if here < 0 || here % 2 == 1 || self.leaves[here / 2].kind != self.tokenKind(t.kind()) || self.leaves[here / 2].start != int(t.start()) {
+						return `in ${self.nodeKinds[kind]} ${own.start}..${own.end} the pages do not have the token ${t.text()}, ${kindName(t.kind())}, at ${t.start()}`;
+					}
+					at++;
+				},
+			}
+		}
+		if at != len(own.children) {
+			return `in ${self.nodeKinds[kind]} ${own.start}..${own.end} the pages have more`;
+		}
+		return "";
+	}
+
+	// dump writes a node as cst.dump does.
+	fn dump(self, i: int, deep: int, out: *text.Builder) {
+		val n = self.nodes[i];
+		out.add(`${"  ".repeat(deep)}${self.nodeKinds[n.kind]} ${n.start}..${n.end}` + "\n");
+		for p in n.children {
+			if p % 2 == 1 {
+				self.dump(p / 2, deep + 1, out);
+			} else {
+				val t = self.leaves[p / 2];
+				out.add(fmt.sprintf("%s%s %q\n", "  ".repeat(deep + 1), self.code.kinds[t.kind], self.textOf(t)));
+			}
+		}
+	}
+}
+
+fn exprsrunBit(b: bool) int {
+	return if b { 1 } else { 0 };
+}
