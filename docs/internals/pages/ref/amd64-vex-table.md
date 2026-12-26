@@ -1,5 +1,5 @@
 title: VEX and EVEX: floating point, masks and general registers
-tab: VEX table, 1
+tab: VEX: floats, masks
 chapter: R.24
 place: 2
 need: Reference, for a reader who builds for amd64. The tables are made from the assembler's source each time the site is.

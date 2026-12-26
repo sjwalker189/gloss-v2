@@ -1,5 +1,5 @@
 title: Saving all registers, given by a program
-tab: Saving registers
+tab: Made: saving registers
 chapter: R.36
 place: 4
 need: Reference. The program is run by the site's check, and its output is compared with the files of the runtime.

@@ -1,5 +1,5 @@
 title: General operations on vectors
-tab: Vector SSA operations
+tab: General vector operations
 chapter: R.12
 place: 3
 need: Optional. Nothing in the tree makes these operations; a rebuild can leave them out.

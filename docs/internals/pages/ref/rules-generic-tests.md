@@ -1,5 +1,5 @@
 title: General rules: comparisons and conditions
-tab: Rules: conditions
+tab: General rules: conditions
 chapter: R.15
 place: 4
 need: Reference, made from the text of the rules.

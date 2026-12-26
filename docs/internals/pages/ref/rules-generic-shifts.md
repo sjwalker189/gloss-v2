@@ -1,5 +1,5 @@
 title: General rules: shifts, rotations and widths
-tab: Rules: shifts
+tab: General rules: shifts
 chapter: R.15
 place: 3
 need: Reference, made from the text of the rules.

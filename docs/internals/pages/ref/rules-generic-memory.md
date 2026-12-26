@@ -1,5 +1,5 @@
 title: General rules: memory, aggregates and calls
-tab: Rules: memory
+tab: General rules: memory
 chapter: R.15
 place: 5
 need: Reference, made from the text of the rules.

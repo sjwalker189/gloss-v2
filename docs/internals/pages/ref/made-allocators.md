@@ -1,5 +1,5 @@
 title: The allocators for one size, given by a program
-tab: Allocators by program
+tab: Made: allocators
 chapter: R.36
 place: 3
 need: Optional. Without these functions the runtime allocates by the general way, and small objects take longer.

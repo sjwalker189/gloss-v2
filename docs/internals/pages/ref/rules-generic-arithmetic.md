@@ -1,5 +1,5 @@
 title: General rules: arithmetic
-tab: Rules: arithmetic
+tab: General rules: arithmetic
 chapter: R.15
 place: 2
 need: Reference, made from the text of the rules.

@@ -2,7 +2,7 @@
 
 This is what the site will hold when it is complete, chapter by chapter, and in what order it is written. It is for the people who write it. `README.md` has the format of a page and what is checked.
 
-The aim is the owner's: "Someone who reads the entire site should be able to implement the project again on their own." So the plan has **211 chapters on 242 pages**, and **36 reference pages** made from the source. **167 chapters are required** to build a working Gloss again; 44 are optional, and each says what is lost without it. That is about 690,000 words, estimated from the sizes of the chapters.
+The aim is the owner's: "Someone who reads the entire site should be able to implement the project again on their own." So the plan has **211 chapters on 242 pages**, and **36 reference chapters**, written, whose 85 pages are made from the source. **167 chapters are required** to build a working Gloss again; 44 are optional, and each says what is lost without it. That is about 690,000 words, estimated from the sizes of the chapters.
 
 The chapters are in reading order and in building order at once: none depends on a later one. Supporting chapters (system calls, testing, the prelude) stand where they are first needed, so their letters recur along the way.
 
@@ -441,7 +441,7 @@ calcSize for each kind, padding after a zero-size last field, sizes put off for 
 *Sources:* `compiler/lib/backend/types/{size,alg,gloss}.gl`, `compiler/lib/backend/typecheck/gloss.gl`
 
 **3.15 The tree: nodes and operations** (required, L, 1 page)  
-The 150 operations, the structs that hold them, Name with its class, Func and the order of its variables, init lists, the walkers.  
+The 151 operations, the structs that hold them, Name with its class, Func and the order of its variables, init lists, the walkers.  
 *Test:* The running program's tree equals -W=2.  
 *After:* 3.13, 3.12  
 *Sources:* `compiler/lib/backend/ir`
@@ -1519,7 +1519,7 @@ Doc comments as JSON; the public surface as text and the check that holds it.
 
 ## Reference pages: how complete tables are given
 
-A chapter teaches the shape of a table and how to read it. R.1, R.19 and R.32 are written, as examples of the three ways to make one: all by script, by script with columns written by hand, and by a program that the page prints (`README.md`, "Reference pages"). The whole table is on a reference page that a script makes from the source each time the site is built, and the site's check fails if the two differ. "Script" means the rows come from the source without retyping; "by hand" means a person writes that column and the named test holds it.
+A chapter teaches the shape of a table and how to read it. R.1, R.19 and R.32 are examples of the three ways to make one: all by script, by script with columns written by hand, and by a program that the page prints (`README.md`, "Reference pages"). The whole table is on a reference page that a script makes from the source each time the site is built, and the site's check fails if the two differ. "Script" means the rows come from the source without retyping; "by hand" means a person writes that column and the named test holds it.
 
 **Rewrite rules.** The notation is one rule on a line: `(Add64 (Const64 [c]) (Const64 [d])) => (Const64 [c+d])`, with a condition after `&&` where there is one. 4.6 defines it in full and gives the rule compiler. In the source every rule stands as three comments (`// match:`, `// cond:`, `// result:`); plain renames are one-line match arms. The shorter text, before alternatives such as (8|16|32) are written out, is in `rules/text`, and `rules/README.md` has the notation. The code in the short text is in Gloss's spelling, and in the comments it is in Go's (`i64(c)`, `int64(c)`). The page shows the short text; `rules/check` holds it to the comments and to the code.
 
@@ -1529,48 +1529,50 @@ A chapter teaches the shape of a table and how to read it. R.1, R.19 and R.32 ar
 
 **Instruction tables.** A row is opcode, operand classes, case number, size. What a case does is a formula of bit fields and is written by hand; one assembled example for each row tests it.
 
+**How many.** A number after the name of a table is that of its rows. The site's check compares it with the table, and fails when it is wrong by more than a tenth. The page [Which table answers which question](pages/reference.md) has the numbers of today, of all tables.
+
 **Tables made by a program.** Where the program is shorter than its output, the page prints the program and the check compares its output with the file.
 
 | Page | Contents | How many | Source | Notation | Made by |
 | --- | --- | --- | --- | --- | --- |
-| R.1 | Tokens and keywords | 125 kinds | `syntax/token.gl` | kind, spelling, may be a name, who assigns it | script |
-| R.2 | Node kinds and views | 105 kinds | `cst/kind.gl, ast/*.gl` | kind, example, grammar rule, view and its accessors | script; rule names by hand |
+| R.1 | Tokens and keywords | `tokens` 125 | `syntax/token.gl` | kind, spelling, may be a name, who assigns it | script |
+| R.2 | Node kinds and views | `node-kinds` 105, `node-views` 326 | `cst/kind.gl, ast/*.gl` | kind, example, grammar rule, view and its accessors | script; rule names by hand |
 | R.3 | The grammar | 182 rules and parts, and 26 sets | `cst/parser.gl; editor/tree-sitter-gloss/grammar.js to compare` | EBNF, plus numbered look-ahead rules | by hand; checked by generated sentences |
-| R.4 | Predeclared names, builtins, conversions | types/universe.gl | `types/universe.gl, check/call.gl` | name, arguments, result; from-to matrix | names by script, rules by hand |
-| R.5 | Every diagnostic | about 540 call sites in check, 90 in the parser (rg count, approximate) | `check/*.gl, cst/parser.gl` | message text with holes, position, the rule it holds, a test that shows it | script; rule by hand |
-| R.6 | Attributes, #forms and path rules | two tables | `check/check.gl, unified/directives.gl, types/predicates.gl` | name, where, arguments, bits; path pattern by rule | script |
-| R.7 | Export data and unit codes | all codes | `internal/pkgbits/*.gl, unified/codes.gl, noder/codes.gl` | the byte grammar: code, then its fields in order | numbers by script, fields by hand; checked by a decoder made from the page |
-| R.8 | Names that carry declarations | 16 prefixes | `unified/unit.gl, importer/importer.gl` | prefix, what follows, value, reader | script |
-| R.9 | Tree operations | 150 | `backend/ir/node.gl, node_gen.gl` | operation, struct, fields, meaning | script |
-| R.10 | Runtime functions the compiler calls | 228, and 299 by number | `typecheck/builtin.gl, goobj/builtinlist.gl` | Gloss signature, construct, chapter; the number is part of the object format | script; construct by hand |
-| R.11 | Compiler flags and -d settings | all | `backend/base/{flag,debug}.gl` | name, meaning | script |
-| R.12 | General SSA operations | 455 in the old source, 2,012 in the table with vectors | `rules/ops/{generic,simdgeneric}.ops; history genericOps.go for what it computes` | one line: name, arguments, result type, aux, flags, what it computes | script, compared field by field with opcodeTable; what it computes by hand, and run |
-| R.13 | arm64 operations | 660 | `rules/ops/{ARM64,simdARM64}.ops, ssa/opGen.gl for registers and instruction; history ARM64Ops.go for what it computes` | as R.12, with the registers and the instruction | script; what it computes by hand, and run |
-| R.14 | amd64 operations | 3,785, most of them vectors | `rules/ops/{AMD64,simdAMD64}.ops, ssa/opGen.gl for registers and instruction; history AMD64Ops.go for what it computes` | as R.13 | script; what it computes by hand, and run; vectors apart |
+| R.4 | Predeclared names, builtins, conversions | `predeclared` 60, `builtins` 32, `conversions` 19 | `types/universe.gl, check/call.gl` | name, arguments, result; from-to matrix | names by script, rules by hand |
+| R.5 | Every diagnostic | `diagnostics` 579, `diagnostic-parts` 68 | `check/*.gl, cst/parser.gl` | message text with holes, position, the rule it holds, a test that shows it | script; rule by hand |
+| R.6 | Attributes, #forms and path rules | `attributes` 18, `forms` 8, `path-rules` 158 | `check/check.gl, unified/directives.gl, types/predicates.gl` | name, where, arguments, bits; path pattern by rule | script |
+| R.7 | Export data and unit codes | `unit-codes` 83, `unit-parts` 64 | `internal/pkgbits/*.gl, unified/codes.gl, noder/codes.gl` | the byte grammar: code, then its fields in order | numbers by script, fields by hand; checked by a decoder made from the page |
+| R.8 | Names that carry declarations | `carriers` 16 | `unified/unit.gl, importer/importer.gl` | prefix, what follows, value, reader | script |
+| R.9 | Tree operations | `tree-operations` 151, `tree-fields` 202 | `backend/ir/node.gl, node_gen.gl` | operation, struct, fields, meaning | script |
+| R.10 | Runtime functions the compiler calls | `runtime-calls` 299, of which the compiler declares 228; `runtime-names` 46 | `typecheck/builtin.gl, goobj/builtinlist.gl` | Gloss signature, construct, chapter; the number is part of the object format | script; construct by hand |
+| R.11 | Compiler flags and -d settings | `flags-compiler` 71, `flags-debug` 73, `flags-ssa` 22, `flags-assembler` 17, `flags-linker` 60, `flags-build` 19, `flags-variables` 41 | `backend/base/{flag,debug}.gl` | name, meaning | script |
+| R.12 | General SSA operations | `ops-generic` 445, `ops-generic-vectors` 1,567 | `rules/ops/{generic,simdgeneric}.ops; history genericOps.go for what it computes` | one line: name, arguments, result type, aux, flags, what it computes | script, compared field by field with opcodeTable; what it computes by hand, and run |
+| R.13 | arm64 operations | `ops-arm64` 354, `ops-arm64-vectors` 306 | `rules/ops/{ARM64,simdARM64}.ops, ssa/opGen.gl for registers and instruction; history ARM64Ops.go for what it computes` | as R.12, with the registers and the instruction | script; what it computes by hand, and run |
+| R.14 | amd64 operations | `ops-amd64` 680, `ops-amd64-vectors` 3,105 | `rules/ops/{AMD64,simdAMD64}.ops, ssa/opGen.gl for registers and instruction; history AMD64Ops.go for what it computes` | as R.13 | script; what it computes by hand, and run; vectors apart |
 | R.15 | General rules | 1,656 (1,015 before alternatives expand) | `rules/text/generic.rules` | rule notation of 4.6, by root operation and topic; those that never apply marked, 68 when written out | script |
 | R.16 | Rules for aggregates and division | 47, 129, 32, 29 | `rules/text/{dec,dec64,divisible,divmod}.rules` | as R.15; dec64 and 8 of the 29 in divmod are for 32-bit machines, and one more of divmod is never reached: marked | script |
 | R.17 | arm64 rules | 1,417 and 508 renames, 82 late | `rules/text/{ARM64,ARM64latelower,simdARM64}.rules` | as R.15 | script |
 | R.18 | amd64 rules | 4,961 and 1,131 renames, 33 and 9 late | `rules/text/{AMD64,AMD64latelower,AMD64splitload,simdAMD64}.rules` | as R.15; the 2,757 vector rules on four pages of their own | script |
-| R.19 | Passes and their order | 59 and 42 | `ssa/compile.gl` | name, function, required, off, must follow | script |
-| R.20 | Intrinsics | as intrinsics_test.gl | `ssagen/intrinsics.gl` | package.function, machines, operation or recipe | list by script, recipes by hand |
-| R.21 | arm64 instructions | about 550 rows | `obj/arm64/{asm7,a.out}.gl` | opcodes sharing a row, operand classes, case, size; base words; a bit-field formula for each case | rows by script, formulas by hand; checked by assembling one of each |
-| R.22 | arm64 scalable vectors, system registers | 21,000 lines of tables | `obj/arm64/{inst_gen,encoding_gen,sysRegEnc}.gl` | syntax, fixed bits, operand fields | script |
-| R.23 | amd64 instructions | optab and its forms | `obj/x86/{asm6,aenum,anames}.gl` | opcode, form list, prefix, bytes; forms as 'operands -> case' | script; a formula for each case by hand |
-| R.24 | amd64 VEX and EVEX | 735 opcodes | `obj/x86/avx_optabs.gl` | operands, fields, opcode byte | script |
-| R.25 | Relocation types | those the three targets use | `objabi/reloctype.gl` | number, size, formula, range, target | numbers by script |
-| R.26 | Object file records | 18 blocks, 11 records | `goobj/{objfile,funcinfo}.gl` | offset tables | offsets by script, meanings by hand; checked by a reader made from the page |
-| R.27 | Symbol kinds, sections, names | 26 and 73 kinds, 31 patterns of names | `link/sym/symkind.gl, objabi/symkind.gl` | kind, segment, section, writable, pointers | script |
-| R.28 | Shared numbers | funcID 0 to 23, flags, PCDATA, FUNCDATA | `runtime/lib/internal/abi/{symtab,stack}.gl, funcdata.h` | four tables | script |
-| R.29 | Mach-O, ELF and DWARF constants used | 111 ELF, 41 Mach-O, 109 DWARF, 49 abbreviations | `link/ld/{macho,elf}.gl, internal/dwarf` | name, value, use; hex dumps of the running program | script; the rest by reference to the public standards |
-| R.30 | Descriptor, moduledata and function records | all fields | `internal/abi/type.gl, runtime/lib/symtab.gl` | offset, size, field, writer, reader | offsets from debug information |
-| R.31 | g, m, p, sched, span and heap records | all fields | `runtime/lib/{runtime2,mheap}.gl` | as R.30, for each target | as R.30 |
-| R.32 | Size classes | 68 | `internal/runtime/gc/sizeclasses.gl` | size, pages; divisor and look-ups by rule | script |
-| R.33 | Runtime settings, wait reasons, lock ranks | 33 names found, 47, all ranks | `runtime/lib/{runtime1,runtime2,lockrank}.gl` | name, default, effect; text; what may be held | script; effects by hand |
-| R.34 | Signals | 32 and 65 | `runtime/lib/{signal_darwin,sigtab_linux_generic}.gl` | number, name, flags | script |
-| R.35 | System calls, errors and structures | 13 files, about 12,600 lines | `runtime/lib/syscall/z*.gl, runtime/lib/defs_*.gl` | for each target: the calls used here in full, the rest as a listing | script |
+| R.19 | Passes and their order | `passes` 59, `pass-order` 42 | `ssa/compile.gl` | name, function, required, off, must follow | script |
+| R.20 | Intrinsics | `intrinsics` 262 | `ssagen/intrinsics.gl` | package.function, machines, operation or recipe | list by script, recipes by hand |
+| R.21 | arm64 instructions | `arm64-rows` 546, `arm64-opcodes` 655, `arm64-classes` 116 | `obj/arm64/{asm7,a.out}.gl` | opcodes sharing a row, operand classes, case, size; base words; a bit-field formula for each case | rows by script, formulas by hand; checked by assembling one of each |
+| R.22 | arm64 scalable vectors, system registers | `arm64-vectors` 1,395, `arm64-registers` 431, `arm64-operations` 106 | `obj/arm64/{inst_gen,encoding_gen,sysRegEnc}.gl` | syntax, fixed bits, operand fields | script |
+| R.23 | amd64 instructions | `amd64-instructions` 868, `amd64-examples` 1,323, `amd64-classes` 89 | `obj/x86/{asm6,aenum,anames}.gl` | opcode, form list, prefix, bytes; forms as 'operands -> case' | script; a formula for each case by hand |
+| R.24 | amd64 VEX and EVEX | `amd64-wide` 2,226 | `obj/x86/avx_optabs.gl` | operands, fields, opcode byte | script |
+| R.25 | Relocation types | `reloc-types` 18, `reloc-markers` 8, `reloc-rare` 15 | `objabi/reloctype.gl` | number, size, formula, range, target | numbers by script |
+| R.26 | Object file records | `objfile-blocks` 19, `objfile-records` 44 | `goobj/{objfile,funcinfo}.gl` | offset tables | offsets by script, meanings by hand; checked by a reader made from the page |
+| R.27 | Symbol kinds, sections, names | `symkind-object` 26, `symkind-link` 73, `symkind-names` 31 | `link/sym/symkind.gl, objabi/symkind.gl` | kind, segment, section, writable, pointers | script |
+| R.28 | Shared numbers | `funcnum-ids` 24, `funcnum-flags` 3, `funcnum-pcdata` 5, `funcnum-funcdata` 8 | `runtime/lib/internal/abi/{symtab,stack}.gl, funcdata.h` | four tables | script |
+| R.29 | Mach-O, ELF and DWARF constants used | `elf-constants` 111, `macho-constants` 41, `dwarf-constants` 109, `dwarf-abbrevs` 49 | `link/ld/{macho,elf}.gl, internal/dwarf` | name, value, use; hex dumps of the running program | script; the rest by reference to the public standards |
+| R.30 | Descriptor, moduledata and function records | `descriptor-fields` 82, `module-fields` 98 | `internal/abi/type.gl, runtime/lib/symtab.gl` | offset, size, field, writer, reader | offsets from debug information |
+| R.31 | g, m, p, sched, span and heap records | `task-fields` 244, `scheduler-fields` 141, `heap-fields` 231 | `runtime/lib/{runtime2,mheap}.gl` | as R.30, for each target | as R.30 |
+| R.32 | Size classes | `size-classes` 67, and the class 0 | `internal/runtime/gc/sizeclasses.gl` | size, pages; divisor and look-ups by rule | script |
+| R.33 | Runtime settings, wait reasons, lock ranks | `settings-variables` 6, `settings-debug` 34, `settings-waits` 47, `settings-ranks` 67 | `runtime/lib/{runtime1,runtime2,lockrank}.gl` | name, default, effect; text; what may be held | script; effects by hand |
+| R.34 | Signals | `signals` 97 | `runtime/lib/{signal_darwin,sigtab_linux_generic}.gl` | number, name, flags | script |
+| R.35 | System calls, errors and structures | `linux-calls` 44, `macos-calls` 49, `call-numbers` 674, `system-errors` 153, `system-constants` 2,751, `std-fields` 570 | `runtime/lib/syscall/z*.gl, runtime/lib/defs_*.gl` | for each target: the calls used here in full, the rest as a listing | script |
 | R.36 | Tables given by the program that makes them | Unicode ranges, powers of ten, printable runes, log2, size-specialized allocators, register saving | `runtime/lib/{unicode,internal/strconv,strconv}, malloc_generated.gl, preempt_*.s` | the generator, printed in full; the table is not printed | the generator's output must equal the file |
 
-Counts from the source, of 25 December 2026: 59 passes, 26 required, 3 off, 42 order rules; 1,656 general rules, 1,417 for arm64, 4,961 for amd64, and 129, 82, 47, 33, 32, 29 and 9 in the rest (8,395); 6,458 operations; 125 token kinds; 105 node kinds; 68 size classes; 202 package directories.
+Counts from the source, of 25 December 2026: 59 passes, 26 required, 3 off, 42 order rules; 1,656 general rules, 1,417 for arm64, 4,961 for amd64, and 129, 82, 47, 33, 32, 29 and 9 in the rest (8,395); 6,457 operations; 125 token kinds; 105 node kinds; 67 size classes and the class 0; 202 package directories.
 
 ## What is left out, and what is not settled
 
@@ -1585,7 +1587,7 @@ Found out for this plan, by reading the source or by running it:
 - Of the 5,539 rules that are not for vectors, 232 never apply in Gloss: 157 are for machines of 32 bits, and R.15 to R.18 mark the others with the reason. There may be more.
 - One arm64 rule is wrong, in Go's text too: `(CSINV [cc] _ y flag) && ccARM64Eval(cc, flag) < 0 => (Not y)`, `compiler/lib/backend/ssa/rewriteARM64.gl:6110`, has to give `(MVN y)`. A program can meet it. R.17 marks it.
 
-Not settled: how the Linux builds behave when run; the number of grammar rules and of diagnostics, which are estimates.
+Not settled: how the Linux builds behave when run.
 
 ## Writing it, in batches
 
@@ -1593,7 +1595,7 @@ Writers in one batch do not depend on one another's text. Each has its chapters'
 
 | Batch | Chapters | Why together |
 | --- | --- | --- |
-| 0 | The dumps, the glossary and R.1, R.19, R.32 (done); the other reference pages with their extractors; the rule compiler | Everything else quotes them. The rule compiler answers the first risk before anyone writes about rules |
+| 0 | The dumps, the glossary and R.1, R.19, R.32 (done); the other reference pages with their extractors (done); the rule compiler (done) | Everything else quotes them. The rule compiler answers the first risk before anyone writes about rules |
 | 1, a trial | 1.2 and 1.3 (written), 3.1, 4.20, 8.5, 5.11 | One easy, one format, three of the hardest and one table-driven. Written ahead of the chapters they build on; rebuild each from its text, then fix the rules for pages |
 | 2 | L.1 to L.3, T.1, rest of part 1, 3.17, 5.1, 7.1, 7.2 | The formats and contracts others refer to |
 | 3 | Part 2 with P.1; 3.10 to 3.16; 4.1 to 4.7 | Three separate areas |

@@ -1,5 +1,5 @@
 title: arm64 rules
-tab: Rules for arm64
+tab: arm64 rules
 chapter: R.17
 place: 1
 need: Reference, made from the text of the rules. A back end for arm64 needs the rules of the next page; the others make its code better.
