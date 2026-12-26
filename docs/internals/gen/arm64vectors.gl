@@ -1,0 +1,929 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Reference page R.22, the scalable vectors: the tables that drive the
+// assembler's second encoder, read from its source. The source has a
+// function for each kind of element, which says what bits a value gives;
+// here each becomes a rule of one line, which the page shows and this
+// program follows. For every instruction an example is looked for by the
+// rules alone, and arm64vectorsProof compares its word with glossasm's.
+
+import std.fmt;
+import std.math;
+import std.regex;
+import std.text;
+
+fn init() {
+	areas.push(Area(name: "arm64vectors", tables: {
+		"arm64-vectors": arm64vectorsTable,
+		"arm64-vector-operands": arm64vectorsOperands,
+	}, whole: [
+		Whole(name: "every scalable vector instruction of arm64, by the page's rules and by glossasm", slow: true, run: arm64vectorsProof),
+	]));
+}
+
+const arm64vectorsInsts = "compiler/lib/internal/obj/arm64/inst_gen.gl";
+const arm64vectorsRules = "compiler/lib/internal/obj/arm64/encoding_gen.gl";
+
+// An Arm64vectorsElement is a value of an operand and what it gives: the
+// field it fills, and the rule.
+struct Arm64vectorsElement {
+	field: string,
+	rule: string,
+}
+
+struct Arm64vectorsOperand {
+	name: string,
+	class: string,
+	elements: List<Arm64vectorsElement>,
+}
+
+struct Arm64vectorsInst {
+	syntax: string, // ZADD <Zm>.<T>, <Zn>.<T>, <Zd>.<T>
+	op: string,
+	fixed: int,
+	operands: List<string>,
+}
+
+struct Arm64vectorsAll {
+	insts: List<Arm64vectorsInst>,
+	operands: Map<string, Arm64vectorsOperand>,
+	order: List<string>, // of the operands' names
+	defs: Map<string, Arm64formulaDef>,
+}
+
+// The delegated rules: those that need more than the value itself. The
+// source has a number for each, and a function in inst.gl; the page has
+// them as helpers.
+const arm64vectorsMore = {
+	"codeI1Tsz": "place(v, T)",
+	"codeImm2Tsz": "place512(v, T)",
+	"codeShift161919212223": "shift3(v, 16, 19, 1)",
+	"codeShift161919212224": "shift3(v, 16, 19, 3)",
+	"codeShift588102224": "shift3(v, 5, 8, 3)",
+	"codeLogicalImmArrEncoding": "mask(v)",
+	"codeImm3Tsize1621": "narrow(v)",
+	"codeNoOp": "nothing",
+};
+
+// An Arm64vectorsArm is a value and the condition for it, or, with key,
+// the one value of v for which it is.
+struct Arm64vectorsArm {
+	key: string,
+	cond: List<Arm64formulaExpr>,
+	value: Arm64formulaExpr,
+}
+
+// An Arm64vectorsReader goes through the body of a source function.
+struct Arm64vectorsReader {
+	p: *Arm64formulaParser,
+	register: bool, // v is a register, never below 0
+	names: Map<string, Arm64formulaExpr>, // what a local variable stands for
+	arms: List<Arm64vectorsArm>,
+}
+
+impl Arm64vectorsReader {
+	// plain puts the values in place of the names, and drops conversions.
+	fn plain(self, e: Arm64formulaExpr) Arm64formulaExpr {
+		return match e {
+			Var(name) => match self.names.get(name) {
+				Some(x) => x,
+				None => Var(match name {
+					"REG_R31" => "ZR",
+					"REG_RSP" => "RSP",
+					_ => regex.must(`^ARNG_(\d+)([BHSDQ])$`).find(name).map(m => m.groupAt(2).unwrap("") + m.groupAt(1).unwrap("")).unwrap(name.trimPrefix("ARNG_").trimPrefix("PRED_").trimPrefix("SPOP_")),
+				}),
+			},
+			Call(name, args) => if name == "u8" { Two("&", self.plain(args[0]), Lit(Int(255))) } else { self.plain(args[0]) },
+			Not(x) => self.opposite(self.plain(x)),
+			Neg(x) => match self.plain(x) {
+				Lit(Int(n)) => Lit(Int(-n)),
+				y => Neg(y),
+			},
+			Two(op, a, b) => {
+				val x, y = self.plain(a), self.plain(b);
+				// 0<<22 is 0, and 31&31 is 31.
+				match (op, x, y) {
+					("<<", Lit(Int(n)), _) => if n == 0 { Lit(Int(0)) } else { Two(op, x, y) },
+					("|", Lit(Int(n)), _) => if n == 0 { y } else { Two(op, x, y) },
+					("<<", Var("ZR"), _) => Two(op, Lit(Int(31)), y),
+					("&", Var("ZR"), _) => Lit(Int(31)),
+					_ => Two(op, x, y),
+				}
+			},
+			_ => e,
+		};
+	}
+
+	fn opposite(self, e: Arm64formulaExpr) Arm64formulaExpr {
+		return match e {
+			Two(op, a, b) => match op {
+				"||" => Two("&&", self.opposite(a), self.opposite(b)),
+				"&&" => Two("||", self.opposite(a), self.opposite(b)),
+				"==" => Two("!=", a, b),
+				"!=" => Two("==", a, b),
+				"<" => Two(">=", a, b),
+				">" => Two("<=", a, b),
+				"<=" => Two(">", a, b),
+				">=" => Two("<", a, b),
+				_ => Arm64formulaExpr.Not(e),
+			},
+			_ => Arm64formulaExpr.Not(e),
+		};
+	}
+
+	// results reads "return value, ok;".
+	fn results(&self, cond: List<Arm64formulaExpr>, key: string) Result<void, string> {
+		val v = self.p.expr()?;
+		self.p.want(",")?;
+		val ok = self.plain(self.p.expr()?);
+		self.p.want(";")?;
+		self.p.skip();
+		match ok {
+			Lit(Bool(true)) => self.arms.push(Arm64vectorsArm(key: key, cond: cond, value: self.plain(v))),
+			Lit(Bool(false)) => {
+				if val Var(name) = v {
+					self.arms.push(Arm64vectorsArm(key: key, cond: cond, value: Var(arm64vectorsMore.get(name).okOr(`${name} is a new kind of rule`)?)));
+				}
+			},
+			_ => self.arms.push(Arm64vectorsArm(key: key, cond: [...cond, ok], value: self.plain(v))),
+		}
+		return Ok();
+	}
+
+	// block reads the statements up to a "}" or the end. cond is what is
+	// true there. It returns what is true after it.
+	fn block(&self, cond: List<Arm64formulaExpr>, key: string) Result<List<Arm64formulaExpr>, string> {
+		var now = cond;
+		for {
+			self.p.skip();
+			val t = self.p.next();
+			if t == "}" || t == "" {
+				return Ok(now);
+			}
+			if t == "val" {
+				val name = self.p.next();
+				self.p.want("=")?;
+				self.names[name] = self.plain(self.p.expr()?);
+			} else if t == "return" {
+				self.results(now, key)?;
+			} else if t == "if" {
+				val c = self.plain(self.p.expr()?);
+				self.p.want("{")?;
+				val before = len(self.arms);
+				_ = self.block([...now, c], key)?;
+				if self.p.peek() == "else" {
+					self.p.at += 2;
+					val d = self.plain(self.p.expr()?);
+					self.p.want("{")?;
+					_ = self.block([...now, d], key)?;
+				}
+				if len(self.arms) == before {
+					// (Of several rules the first that fits counts, so the next
+					// does not say that this one does not.)
+					now = [...now, self.opposite(c)];
+				}
+			} else if t == "match" {
+				_ = self.p.expr()?;
+				self.p.want("{")?;
+				self.p.skip();
+				for self.p.peek() != "}" {
+					val k = arm64formulaText(self.plain(self.p.expr()?));
+					self.p.want("=>")?;
+					self.p.want("{")?;
+					_ = self.block(now, k)?;
+					if self.p.peek() == "," {
+						self.p.at++;
+					}
+					self.p.skip();
+				}
+				self.p.at++;
+			} else {
+				return Err(`${t}: a statement of a new kind`);
+			}
+		}
+	}
+}
+
+// arm64vectorsRule makes a rule of the body of a source function.
+fn arm64vectorsRule(body: string, field: string) Result<string, string> {
+	val register = field[0] >= 'A' && field[0] <= 'Z';
+	var src = "";
+	for l in body.lines() {
+		src += l.cut("//").unwrap((l, "")).0.replace("SpecialOperand(v)", "v") + "\n";
+	}
+	// A register may come with its kind: both of these remove it.
+	src = regex.must(`(?s)if !(?:stripRawZ\(&v_\)|checkIsR\(v\)) \{.*?\}`).replace(src, "");
+	val r = Arm64vectorsReader(p: &Arm64formulaParser(toks: arm64formulaTokens(src)?), register: register, names: {}, arms: []);
+	_ = r.block([], "")?;
+	var parts: List<string> = [];
+	val keyed = r.arms.any(a => a.key != "" || len(a.cond) > 0 && arm64vectorsKey(a.cond[len(a.cond) - 1]) != "" && len(r.arms) > 1);
+	for a in r.arms {
+		// (RSP has the number 63, and its lower five bits are those that a
+		// special line of the source gives it.)
+		if a.cond.any(c => arm64formulaText(c) == "v == RSP") {
+			continue;
+		}
+		val v = arm64formulaText(a.value);
+		if keyed {
+			parts.push((if a.key != "" { a.key } else { arm64vectorsKey(a.cond[len(a.cond) - 1]) }) + " => " + v);
+			continue;
+		}
+		var conds = a.cond.map(c => arm64formulaText(c, 3)).collect();
+		// The source compares numbers without a sign.
+		if !register && conds.any(c => c.contains(" <= ")) && !conds.any(c => c.contains(">=")) {
+			conds = ["0 <= v", ...conds];
+		}
+		parts.push(v + (if len(conds) == 0 { "" } else { " where " + text.join(conds, " && ") }));
+	}
+	if len(parts) == 0 {
+		return Err(`${body}: no value`);
+	}
+	return Ok(text.join(parts, if keyed { ", " } else { "; " }));
+}
+
+// arm64vectorsReach is all bits that a rule with arrows can set.
+fn arm64vectorsReach(rule: string) int {
+	var out = 0;
+	for m in regex.must(`=> (\d+)<<(\d+)`).findAll(rule) {
+		out |= int.parse(m.groupAt(1).unwrap("")).unwrap(0) << int.parse(m.groupAt(2).unwrap("")).unwrap(0);
+	}
+	return out;
+}
+
+// arm64vectorsKey is the B of the condition v == B, or "".
+fn arm64vectorsKey(e: Arm64formulaExpr) string {
+	return match e {
+		Two("==", Var("v"), Var(k)) => if k == "RSP" { "" } else { k },
+		_ => "",
+	};
+}
+
+// arm64vectorsKept is what has been read and found: the source does not
+// change while the generator runs.
+var arm64vectorsKept: Option<(Arm64vectorsAll, List<Arm64vectorsExample>)> = None;
+
+fn arm64vectorsRead(s: *Site) Result<(Arm64vectorsAll, List<Arm64vectorsExample>), string> {
+	if val Some(k) = arm64vectorsKept {
+		return Ok(k);
+	}
+	val all = arm64vectorsParse(s)?;
+	val out = (all, arm64vectorsExamples(all)?);
+	arm64vectorsKept = Some(out);
+	return Ok(out);
+}
+
+fn arm64vectorsParse(s: *Site) Result<Arm64vectorsAll, string> {
+	val rules = sourceOf(s.root, arm64vectorsRules)?;
+	val insts = sourceOf(s.root, arm64vectorsInsts)?;
+	var bodies: Map<string, string> = {};
+	for m in regex.must(`(?s)\nfn (encode\w+)\(v: u32\) \(u32, bool\) \{\n(.*?)\n\}`).findAll(rules) {
+		bodies[m.groupAt(1).unwrap("")] = m.groupAt(2).unwrap("");
+	}
+	if len(bodies) != text.count(rules, "\nfn encode") {
+		return Err(`${arm64vectorsRules}: some functions have another form`);
+	}
+	var operands: Map<string, Arm64vectorsOperand> = {};
+	var order: List<string> = [];
+	for m in regex.must(`(?s)\nvar a_(\w+) = Operand\(\n\tclass: AC_(\w+), elemEncoders: List<ElemEncoder>\(\[\n(.*?)\t\]\),\n\);`).findAll(insts) {
+		val name = m.groupAt(1).unwrap("");
+		var elements: List<Arm64vectorsElement> = [];
+		for e in regex.must(`\((\w+), enc_(\w+)\),`).findAll(m.groupAt(3).unwrap("")) {
+			val field = e.groupAt(2).unwrap("");
+			val f = e.groupAt(1).unwrap("");
+			if m.groupAt(2).unwrap("").startsWith("MEM") && (field.startsWith("R") && !bodies[f].contains("!checkIsR(v)") || field.startsWith("Z") && !bodies[f].contains("!stripRawZ(")) {
+				return Err(`${f} does not look at the kind of the register, and the page says that it does`);
+			}
+			val rule = arm64vectorsRule(bodies.get(f).okOr(`no function ${f}`)?, field).mapErr(x => `${f}: ${x}`)?;
+			elements.push(Arm64vectorsElement(field: if field == "NIL" { "" } else { field }, rule: rule));
+		}
+		order.push(name);
+		operands[name] = Arm64vectorsOperand(name: name, class: m.groupAt(2).unwrap(""), elements: elements);
+	}
+	if len(operands) != text.count(insts, "\nvar a_") {
+		return Err(`${arm64vectorsInsts}: some operands have another form`);
+	}
+	var lists: Map<string, List<string>> = {};
+	for m in regex.must(`(?s)\n(?:pub )?var (\w+) = List<Operand>\(\[(.*?)\]\);`).findAll(insts) {
+		lists[m.groupAt(1).unwrap("")] = regex.must(`a_(\w+),`).findAll(m.groupAt(2).unwrap("")).map(x => x.groupAt(1).unwrap("")).collect();
+	}
+	var out: List<Arm64vectorsInst> = [];
+	for m in regex.must(`\t\t// (\w+)(.*)\n\t\t\{\n\t\t\tgoOp:\s+A(\w+),\n\t\t\tfixedBits: 0x([0-9a-f]+),\n\t\t\targs:\s+(\w+),`).findAll(insts) {
+		val list = m.groupAt(5).unwrap("");
+		out.push(Arm64vectorsInst(syntax: m.groupAt(1).unwrap("") + m.groupAt(2).unwrap(""), op: m.groupAt(3).unwrap(""), fixed: arm64formulaNumber("0x" + m.groupAt(4).unwrap(""))?, operands: lists.get(list).okOr(`no list ${list}`)?));
+	}
+	if len(out) != text.count(insts, "fixedBits:") {
+		return Err(`${arm64vectorsInsts}: ${len(out)} instructions were read of ${text.count(insts, "fixedBits:")}`);
+	}
+	var defs: Map<string, Arm64formulaDef> = {};
+	for p in s.pages {
+		for b in p.blocks {
+			if val Fence(info, body) = b {
+				if info.cut("|").unwrap((info, "")).0.trim() == "arm64-def" {
+					for k, d in arm64formulaDefs(body)? {
+						defs[k] = d;
+					}
+				}
+			}
+		}
+	}
+	return Ok(Arm64vectorsAll(insts: out, operands: operands, order: order, defs: defs));
+}
+
+// An Arm64vectorsValue is an operand as it is written, with the values
+// that its elements have, in their order.
+struct Arm64vectorsValue {
+	text: string,
+	values: List<Arm64formulaValue>,
+	size: int, // of its arrangement: 0 for B to 4 for Q, or -1
+	// The kinds of the registers in a MEMEXT, R or Z, at their places:
+	// the class does not tell them apart.
+	files: List<string> = [],
+}
+
+impl Arm64vectorsValue {
+	// fits says whether element n is of the kind that its field is for.
+	fn fits(self, n: int, field: string) bool {
+		val f = self.files.get(n).unwrap("");
+		return f == "" || field == "" || field.startsWith(f);
+	}
+}
+
+// An Arm64vectorsWay is what the rules of one instruction need besides
+// the value: the opcode, and the arrangements around the operand.
+struct Arm64vectorsWay {
+	all: Arm64vectorsAll,
+	op: string,
+	strict: bool = true, // refuse what the assembler only should
+}
+
+// arm64vectorsParsed keeps the rules that have been read.
+var arm64vectorsParsed: Map<string, List<List<Arm64formulaLine>>> = {};
+
+// arm64vectorsLines is a rule as formulas: with arrows it is a match, and
+// otherwise the first that fits counts.
+fn arm64vectorsLines(rule: string) Result<List<List<Arm64formulaLine>>, string> {
+	if val Some(l) = arm64vectorsParsed.get(rule) {
+		return Ok(l);
+	}
+	val texts = if rule.contains("=>") { ["match v { " + rule + " }"] } else { rule.split("; ").collect() };
+	var out: List<List<Arm64formulaLine>> = [];
+	for t in texts {
+		val e, cond = t.cut(" where ").unwrap((t, "true"));
+		out.push(arm64formulaRead("must " + cond + "\nword " + e)?);
+	}
+	arm64vectorsParsed[rule] = out;
+	return Ok(out);
+}
+
+const arm64vectorsSizes = ["B", "H", "S", "D", "Q"];
+
+impl Arm64vectorsWay {
+	// bits follows a rule for a value: the bits, or None if it does not
+	// take the value. own and next are the arrangements of the operand and
+	// of the one after it. The second result says whether the field is one
+	// that has to agree with others.
+	fn bits(self, rule: string, v: Arm64formulaValue, own: int, next: int) Result<Option<(int, bool)>, string> {
+		val scope = Arm64formulaScope(
+			name: n => match n {
+				"v" => Some(v),
+				"nothing" => Some(Arm64formulaValue.Int(0)),
+				"T" => Some(Arm64formulaValue.Int(own)),
+				"next" => Some(Arm64formulaValue.Int(next)),
+				"op" => Some(Arm64formulaValue.Name(self.op)),
+				"RSP" => Some(Arm64formulaValue.Int(63)),
+				"ZR" => Some(Arm64formulaValue.Int(31)),
+				_ => Some(Arm64formulaValue.Name(n)),
+			},
+			attr: (_, _) => Err("a rule has no parts"),
+			index: (_, _) => Err("a rule has no table"),
+			call: (n, args) => match (n, args) {
+				("bitmask", [Int(x), Int(w)]) => Some(Ok(Int(arm64operandsBitmask(x, w)))),
+				_ => None,
+			},
+			defs: self.all.defs,
+		);
+		for lines in arm64vectorsLines(rule)? {
+			val made = arm64formulaDo(lines, scope).mapErr(x => `${rule}: ${x}`)?;
+			if made.refused == "" && len(made.words) == 1 {
+				return Ok(Some((made.words[0], !rule.startsWith("nothing"))));
+			}
+		}
+		return Ok(None);
+	}
+
+	// encode gives the word of an instruction, or None if an operand does
+	// not fit, or two of them give one field different bits.
+	fn encode(self, i: Arm64vectorsInst, values: List<Arm64vectorsValue>) Result<Option<int>, string> {
+		var word = i.fixed;
+		var fields: Map<string, int> = {};
+		for at, name in i.operands {
+			val next = values.get(at + 1).map(v => v.size).unwrap(-1);
+			for n, e in self.all.operands[name].elements {
+				var v = values[at].values[n];
+				if !values[at].fits(n, e.field) {
+					return Ok(None);
+				}
+				if self.op == "ZFCPY" || self.op == "ZFDUP" {
+					if e.field == "imm8" {
+						// The constant in its 8 bits.
+						match (self.bits("float8(wide(v))", v, 0, 0)?) {
+							Some((b, _)) => {
+								v = Int(b);
+							},
+							None => return Ok(None),
+						}
+					}
+				}
+				match self.bits(e.rule, v, values[at].size, next)? {
+					None => return Ok(None),
+					Some((b, counts)) => {
+						if self.strict && (e.rule.contains("H => ") || e.rule.contains("D => ")) && i.fixed & arm64vectorsReach(e.rule) != 0 && i.fixed & arm64vectorsReach(e.rule) != b {
+							return Ok(None);
+						}
+						word |= b;
+						if counts && e.field != "" {
+							if fields.get(e.field).unwrap(b) != b {
+								return Ok(None);
+							}
+							fields[e.field] = b;
+						}
+					},
+				}
+			}
+		}
+		return Ok(Some(word));
+	}
+
+	// choices are the ways to write an operand that its own rules take,
+	// for the place at in the instruction. The first are those that make
+	// the example clear: registers that differ from place to place.
+	// With any they are also ways that the rules do not take.
+	fn choices(self, o: Arm64vectorsOperand, at: int, any: bool = false) Result<List<Arm64vectorsValue>, string> {
+		var regs: List<int> = if any { [2 * at + 1, 0, 2, 4, 7, 8, 15, 16, 31] } else { [] };
+		for n in (if any { 0 } else { 32 }) {
+			regs.push((2 * at + 1 + n) % 32);
+		}
+		val field = o.elements.find(e => e.field != "" && e.field[0] >= 'A' && e.field[0] <= 'Z').map(e => e.field).unwrap("");
+		val kind = if field.startsWith("PN") { "PN" } else { field[:min(1, len(field))] };
+		val num = (n: int) => Arm64formulaValue.Int(n);
+		val name = (n: string) => Arm64formulaValue.Name(n);
+		val file = (k: string, r: int) => if k == "PN" { `PN${r}` } else if k == "R" && r == 63 { "RSP" } else if k == "R" && r == 31 { "ZR" } else if k == "R" && r == 28 { "g" } else { k + fmt.sprint(r) };
+		var numbers = [2, 3, 1, 4, 5, 6, 8, 12, 16, 24, 32, 48, 64, 90, 180, 270, 128, 256, 0, -2, -3, -4, -8, -16, -32, 15, 7];
+		if any {
+			numbers.push(9, 14, 17, 21, 28, 29, 30, 31, 33, 62, 63, 65, 112, 124, 126, 127, 129, 224, 248, 252, 254, 255, 257, 504, 512, 0x7f00, 0xff00, 0x10000, -1, -5, -6, -7, -9, -17, -24, -25, -28, -33, -112, -128, -129, -224, -256, -257, -32768, 0xff, 0xf0f0, 0x5555, 0xffff0000);
+		}
+		var out: List<Arm64vectorsValue> = [];
+		var files: List<string> = [];
+		val try = (text: string, values: List<Arm64formulaValue>, size: int) => {
+			for n, e in o.elements {
+				if ["shift3", "mask", "narrow"].any(w => e.rule.startsWith(w)) || (self.op == "ZFCPY" || self.op == "ZFDUP") && o.class == "IMM" {
+					continue; // it depends on the next operand
+				}
+				if n >= len(values) {
+					return Err<void, string>(`${o.name}: ${len(o.elements)} elements, and a value for ${len(values)}`);
+				}
+				if !any && (self.bits(e.rule, values[n], size, -1)?).isNone() {
+					return Ok();
+				}
+			}
+			out.push(Arm64vectorsValue(text: text, values: values, size: size, files: files));
+			return Ok();
+		};
+		val shapes = if kind == "V" { ["B8", "B16", "H4", "H8", "S2", "S4", "D2"] } else { arm64vectorsSizes };
+		val sizeOf = (t: string) => arm64vectorsSizes.indexOf(t).unwrap(-1);
+		// PN8 has the number 24: these registers come after P0 to P15.
+		val number = (r: int) => if kind == "PN" { r + 16 } else { r };
+		val count = if kind.startsWith("P") { 16 } else { 32 };
+		match o.class {
+			"ARNG" => {
+				for r in regs {
+					for t in shapes {
+						if r < count {
+							try(file(kind, r) + "." + t, [num(number(r)), name(t)], sizeOf(t))?;
+						}
+					}
+				}
+			},
+			"PREG" | "ZREG" => {
+				for r in regs {
+					if r < count {
+						try(file(kind, r), [num(number(r)), name("none")], -1)?;
+					}
+				}
+			},
+			"PREGZM" => {
+				for r in regs {
+					for t in ["M", "Z"] {
+						if r < count {
+							try(file(kind, r) + "." + t, [num(number(r)), name(t)], -1)?;
+						}
+					}
+				}
+			},
+			"PREGIDX" | "ZREGIDX" | "ARNGIDX" => {
+				for r in regs {
+					for t in (if o.class == "ARNGIDX" { shapes } else { [""] }) {
+						for i in (if any && r == regs[0] { [1, 0, 2, 3, 4, 7, 8, 15, 16, 31, 63] } else { [1, 0] }) {
+							if r < count {
+								try(file(kind, r) + (if t == "" { "" } else { "." + t }) + `[${i}]`, [num(number(r)), name(t), num(i)], sizeOf(t))?;
+							}
+						}
+					}
+				}
+			},
+			"SPZGREG" | "VREG" => {
+				for r in [...regs, 63] {
+					if !(kind == "R" && r == 18) && !(kind != "R" && r == 63) {
+						try(file(kind, r), [num(0), num(r)], -1)?;
+					}
+				}
+			},
+			"IMM" => {
+				if self.op.contains("F") && o.elements[0].rule.contains("0x") || self.op == "ZFCPY" || self.op == "ZFDUP" {
+					var floats = [("0.5", 0x3f000000), ("1.0", 0x3f800000), ("2.0", 0x40000000), ("0.0", 0)];
+					if any {
+						floats.push(("-1.5", 0xbfc00000), ("0.125", 0x3e000000), ("31.0", 0x41f80000), ("32.0", 0x42000000), ("0.0625", 0x3d800000), ("1.03125", 0x3f840000), ("-7.75", 0xc0f80000), ("1.0001220703125", 0x3f800400));
+					}
+					for f in floats {
+						try("$(" + f.0 + ")", [num(f.1)], -1)?;
+					}
+				}
+				for n in numbers {
+					try(`$${n}`, [num(n)], -1)?;
+				}
+			},
+			"REGLIST1" | "REGLIST2" | "REGLIST3" | "REGLIST4" | "REGLIST_RANGE" => {
+				val step = if o.class == "REGLIST_RANGE" { [1, 3] } else { [1] };
+				val n = if o.class == "REGLIST_RANGE" { 2 } else { int(o.class[7] - '0') };
+				for r in regs {
+					for t in shapes {
+						for d in step {
+							if r < count && r + (n - 1) * d < count {
+								var values: List<Arm64formulaValue> = [];
+								var texts: List<string> = [];
+								for i in n {
+									values.push(num(r + i * d), name(t));
+									texts.push(file(kind, r + i * d) + "." + t);
+								}
+								try("[" + text.join(texts, if o.class == "REGLIST_RANGE" { "-" } else { ", " }) + "]", values, sizeOf(t))?;
+							}
+						}
+					}
+				}
+			},
+			"SPECIAL" => {
+				for n in (if any { ["VLx4", "VLx2", "PSTL2STRM", "PLDL1KEEP", "PLDL3STRM", "PLIL1KEEP", "PSTL3KEEP"] } else { ["VLx4", "VLx2", "PSTL2STRM"] }) {
+					try(n, [name(n)], -1)?;
+				}
+			},
+			"MEMOFF" | "MEMOFFMULVL" => {
+				val vl = o.class == "MEMOFFMULVL";
+				for r in regs {
+					for t in (if kind == "Z" { arm64vectorsSizes } else { [""] }) {
+						for n in (if any && r != regs[0] { numbers[:2] } else { numbers }) {
+							val at = file(kind, r) + (if t == "" { "" } else { "." + t });
+							if !(kind == "R" && r == 18) {
+								try((if vl { if n < 0 { `(-VL*${-n})` } else { `(VL*${n})` } } else if n == 0 { "" } else { fmt.sprint(n) }) + "(" + at + ")", [num(r), name(t), num(n)], sizeOf(t))?;
+							}
+						}
+						if !any && len(out) > 8 && t == "" {
+							break;
+						}
+					}
+				}
+			},
+			"MEMEXT" => {
+				// The base is the last in parentheses, the index the first.
+				val index = o.elements.get(2).map(e => e.field[:min(1, len(e.field))]).unwrap("");
+				val i = if index == "" { "R" } else { index };
+				val r, q = regs[0], regs[4];
+				files = [kind, "", i];
+				for t in (if kind == "Z" { arm64vectorsSizes } else { [""] }) {
+					for u in (if i == "Z" { arm64vectorsSizes } else { [""] }) {
+						for mod in [("", 0), (".UXTW", 1), (".SXTW", 2)] {
+							for amount in [0, 1, 2, 3, 4] {
+								val say = file(i, q) + (if u == "" { "" } else { "." + u }) + mod.0 + (if amount == 0 { "" } else { `<<${amount}` });
+								val m = if mod.1 == 0 && amount > 0 { 4 } else { mod.1 };
+								try(`(${say})(${file(kind, r)}${if t == "" { "" } else { "." + t }})`, [num(r), name(t), num(q), name(u), num(m), num(amount)], sizeOf(t))?;
+							}
+						}
+					}
+				}
+			},
+			_ => return Err(`${o.class}: a class without examples`),
+		}
+		return Ok(out);
+	}
+
+	// find looks for operands that fit together.
+	fn find(self, i: Arm64vectorsInst, others: List<Arm64vectorsInst>) Result<(List<Arm64vectorsValue>, int), string> {
+		var lists: List<List<Arm64vectorsValue>> = [];
+		for at, name in i.operands {
+			val c = self.choices(self.all.operands[name], at)?;
+			if len(c) == 0 {
+				return Err(`${i.syntax}: nothing fits ${name}`);
+			}
+			lists.push(c);
+		}
+		var chosen: List<Arm64vectorsValue> = [];
+		var tries = 0;
+		val got = arm64vectorsSearch(self, i, others, lists, chosen, &tries)?;
+		return got.okOr(`${i.syntax}: no operands that fit together were found, in ${tries} tries`);
+	}
+}
+
+// arm64vectorsSearch goes through the choices for the operands, one
+// operand after another.
+fn arm64vectorsSearch(w: Arm64vectorsWay, i: Arm64vectorsInst, others: List<Arm64vectorsInst>, lists: List<List<Arm64vectorsValue>>, chosen: List<Arm64vectorsValue>, tries: *int) Result<Option<(List<Arm64vectorsValue>, int)>, string> {
+	if len(chosen) == len(lists) {
+		*tries += 1;
+		match w.encode(i, chosen)? {
+			None => return Ok(None),
+			Some(word) => {
+				// The first instruction that takes the operands is the one
+				// the assembler uses.
+				for o in others {
+					if len(o.operands) == len(chosen) && [0, 1, 2, 3, 4, 5].all(n => n >= len(chosen) || w.all.operands[o.operands[n]].class == w.all.operands[i.operands[n]].class) && (w.encode(o, chosen)?).isSome() {
+						return Ok(None);
+					}
+				}
+				return Ok(Some((chosen, word)));
+			},
+		}
+	}
+	for c in lists[len(chosen)] {
+		if *tries > 20000 {
+			return Ok(None);
+		}
+		val more = [...chosen, c];
+		if !w.agree(i, more)? {
+			continue;
+		}
+		val got = arm64vectorsSearch(w, i, others, lists, more, tries)?;
+		if got.isSome() {
+			return Ok(got);
+		}
+	}
+	return Ok(None);
+}
+
+impl Arm64vectorsWay {
+	// larger is the operands with elements of a larger size, more steps up,
+	// or None if there are no such.
+	fn larger(self, i: Arm64vectorsInst, values: List<Arm64vectorsValue>, more: int) Result<Option<List<Arm64vectorsValue>>, string> {
+		var out: List<Arm64vectorsValue> = [];
+		for at, v in values {
+			if v.size < 0 {
+				out.push(v);
+				continue;
+			}
+			if v.size + more > 3 {
+				return Ok(None);
+			}
+			val says = v.text.replace("." + arm64vectorsSizes[v.size], "." + arm64vectorsSizes[v.size + more]);
+			match (self.choices(self.all.operands[i.operands[at]], at)?).find(c => c.text == says) {
+				Some(c) => out.push(c),
+				None => return Ok(None),
+			}
+		}
+		return Ok(Some(out));
+	}
+
+	// agree says whether the operands so far give each field one value.
+	fn agree(self, i: Arm64vectorsInst, values: List<Arm64vectorsValue>) Result<bool, string> {
+		var fields: Map<string, int> = {};
+		for at, v in values {
+			for n, e in self.all.operands[i.operands[at]].elements {
+				if e.field == "" || ["shift3", "mask", "narrow", "nothing"].any(w => e.rule.startsWith(w)) || self.op == "ZFCPY" || self.op == "ZFDUP" {
+					continue;
+				}
+				if val Some((b, _)) = self.bits(e.rule, v.values[n], v.size, -1)? {
+					if fields.get(e.field).unwrap(b) != b {
+						return Ok(false);
+					}
+					fields[e.field] = b;
+				}
+			}
+		}
+		return Ok(true);
+	}
+}
+
+struct Arm64vectorsExample {
+	text: string,
+	values: List<Arm64vectorsValue>,
+	word: int,
+}
+
+fn arm64vectorsLine(i: Arm64vectorsInst, values: List<Arm64vectorsValue>) string {
+	return i.op + " " + text.join(values.map(v => v.text), ", ");
+}
+
+// arm64vectorsExamples finds an example for every instruction.
+fn arm64vectorsExamples(all: Arm64vectorsAll) Result<List<Arm64vectorsExample>, string> {
+	var out: List<Arm64vectorsExample> = [];
+	for n, i in all.insts {
+		val others = all.insts[max(0, n - 40):n].filter(o => o.op == i.op).collect();
+		val values, word = Arm64vectorsWay(all: all, op: i.op).find(i, others)?;
+		out.push(Arm64vectorsExample(text: arm64vectorsLine(i, values), values: values, word: word));
+	}
+	return Ok(out);
+}
+
+// arm64vectorsShort gives the operands short names, ARNG-12: the class
+// and a number, in the order in which the instructions use them. Those
+// with the same class and the same rules are one, and share a name: the
+// source has a copy for each text of ARM's manual.
+fn arm64vectorsShort(all: Arm64vectorsAll) Map<string, string> {
+	var by: Map<string, string> = {}; // the class and the rules, to the name
+	var count: Map<string, int> = {};
+	var out: Map<string, string> = {};
+	for i in all.insts {
+		for name in i.operands {
+			val o = all.operands[name];
+			val what = o.class + " " + arm64vectorsSays(o);
+			if by.get(what).isNone() {
+				count[o.class] = count[o.class] + 1;
+				by[what] = `${o.class}-${count[o.class]}`;
+			}
+			out[name] = by[what];
+		}
+	}
+	return out;
+}
+
+fn arm64vectorsSays(o: Arm64vectorsOperand) string {
+	return text.join(o.elements.map(e => "`" + (if e.field == "" { "" } else { e.field + ": " }) + e.rule + "`"), " / ");
+}
+
+fn arm64vectorsOperands(s: *Site) Result<Rows, string> {
+	val all, _ = arm64vectorsRead(s)?;
+	var rows: List<Row> = [];
+	val short = arm64vectorsShort(all);
+	var seen: Map<string, bool> = {};
+	var groups: List<string> = [];
+	for i in all.insts {
+		for name in i.operands {
+			val o = all.operands[name];
+			if !groups.contains(o.class) {
+				groups.push(o.class);
+			}
+			if !seen[short[name]] {
+				seen[short[name]] = true;
+				rows.push(Row(key: name, group: o.class, cells: [short[name], arm64vectorsSays(o)]));
+			}
+		}
+	}
+	for name in all.order {
+		if short.get(name).isNone() {
+			return Err(`no instruction has the operand ${name}`);
+		}
+	}
+	rows = rows.sortedBy((a, b) => groups.indexOf(a.group).unwrap(0) - groups.indexOf(b.group).unwrap(0));
+	return Ok(Rows(what: "operands", columns: [column("Operand", Code), column("Its values, and the bits they give", Marked)], rows: rows));
+}
+
+fn arm64vectorsTable(s: *Site) Result<Rows, string> {
+	val all, examples = arm64vectorsRead(s)?;
+	val short = arm64vectorsShort(all);
+	var rows: List<Row> = [];
+	var seen: Map<string, bool> = {};
+	for n, i in all.insts {
+		// (Two have the same text, and differ in the sizes they take.)
+		val key = if seen[i.syntax] { i.syntax + " (2)" } else { i.syntax };
+		seen[i.syntax] = true;
+		rows.push(Row(key: key, group: arm64vectorsGroup(i.op), cells: [i.syntax, fmt.sprintf("%08x", i.fixed), text.join(i.operands.map(o => short[o]), " "), examples[n].text, fmt.sprintf("%08x", examples[n].word)]));
+	}
+	return Ok(Rows(what: "instructions", columns: [column("Instruction", Code), column("Fixed bits", Code), column("Operands", Code), column("Example", Code), column("Word", Code), column("In ARM's syntax", Written)], rows: rows));
+}
+
+// arm64vectorsGroup is a heading, by the first letters of the opcode.
+fn arm64vectorsGroup(op: string) string {
+	return if !op.startsWith("Z") {
+		"General registers and predicates"
+	} else if op.startsWith("ZLD") {
+		"Loads"
+	} else if op.startsWith("ZST") {
+		"Stores"
+	} else if op.startsWith("ZF") || op.startsWith("ZBF") {
+		"Floating point"
+	} else {
+		"Integers, " + (if op[1] <= 'E' { "ZA to ZE" } else if op[1] <= 'R' { "ZG to ZR" } else if op[1] == 'S' { "ZS" } else { "ZT to ZZ" })
+	};
+}
+
+fn arm64vectorsProof(s: *Site) Result<List<string>, string> {
+	val all, examples = arm64vectorsRead(s)?;
+	val list = examples.map(e => e.text).collect();
+	val refused = arm64proofRefusals(s, "arm64vectors", list)?;
+	var wrong: List<string> = [];
+	var some: List<int> = [];
+	for i, e in list {
+		if val Some(why) = refused.get(i) {
+			wrong.push(`${all.insts[i].syntax}: glossasm refuses ${e}: ${why}`);
+		} else {
+			some.push(i);
+		}
+	}
+	val said, _ = arm64proofAssemble(s, "arm64vectors", [], some.map(i => list[i]).collect())?;
+	for at, i in some {
+		val want = arm64proofBytes(Arm64formulaMade(words: [examples[i].word]), list[i]);
+		val got = said.get(at).map(g => g.bytes).unwrap("nothing");
+		if got != want {
+			wrong.push(`${all.insts[i].syntax}: ${list[i]}: the page's rules give ${want[:8]}, and glossasm ${got[:min(8, len(got))]}`);
+		}
+	}
+	match arm64objdumpFind() {
+		Err(why) => s.notes.push(`SKIPPED: reading the scalable vectors of arm64 back with a disassembler (${why})`),
+		Ok((tool, version)) => {
+			val texts = arm64objdumpRead(s, tool, "arm64scalable", examples.map(e => [e.word]).collect())?;
+			val _, written = readWritten("data/arm64-vectors.txt")?;
+			var seen: Map<string, bool> = {};
+			for i, inst in all.insts {
+				val key = if seen[inst.syntax] { inst.syntax + " (2)" } else { inst.syntax };
+				seen[inst.syntax] = true;
+				val has = written.get(key).andThen(c => codeOf(c[1]).first()).unwrap("");
+				// (The newest instructions of 2025 came with LLVM 22.)
+				if has != texts[i] && !(version < 22 && texts[i] == "<unknown>") {
+					wrong.push(`data/arm64-vectors.txt: ${key}: ${list[i]} is "${has}" there, and LLVM reads "${texts[i]}"`);
+				}
+			}
+		},
+	}
+	wrong.push(...arm64vectorsWider(s, all, examples)?);
+	return Ok(wrong);
+}
+
+// arm64vectorsWider tries every operand with many values, good and bad,
+// in the first instruction that has it, and compares whether the page and
+// glossasm take it, and the word.
+fn arm64vectorsWider(s: *Site, all: Arm64vectorsAll, examples: List<Arm64vectorsExample>) Result<List<string>, string> {
+	var tried: Map<string, bool> = {};
+	var list: List<string> = [];
+	var words: List<int> = []; // -1 for one that the page refuses
+	for n, i in all.insts {
+		for at, name in i.operands {
+			if tried[name] {
+				continue;
+			}
+			tried[name] = true;
+			val group = all.insts[max(0, n - 40):min(len(all.insts), n + 40)].filter(o => o.op == i.op && len(o.operands) == len(i.operands)).collect();
+			val loose = Arm64vectorsWay(all: all, op: i.op, strict: false);
+			// A shift or a mask depends on the size of the elements beside it:
+			// each is tried with all sizes.
+			var bases = [examples[n].values];
+			if all.operands[name].elements.any(e => ["shift3", "mask", "narrow"].any(w => e.rule.startsWith(w))) {
+				for more in [1, 2, 3] {
+					if val Some(b) = loose.larger(i, examples[n].values, more)? {
+						bases.push(b);
+					}
+				}
+			}
+			for base in bases {
+				for c in loose.choices(all.operands[name], at, true)? {
+					var values = base.concat();
+					values[at] = c;
+					var word = -1;
+					for o in group {
+						if word < 0 && [0, 1, 2, 3, 4, 5].all(k => k >= len(values) || all.operands[o.operands[k]].class == all.operands[i.operands[k]].class) {
+							word = (loose.encode(o, values)?).unwrap(-1);
+						}
+					}
+					// (The page says that a mask for S with ones above its 32
+					// bits is encoded wrongly.)
+					val says = arm64vectorsLine(i, values);
+					if !(all.operands[name].elements.any(e => e.rule.startsWith("mask")) && says.contains(".S") && says.contains(" $-")) {
+						list.push(says);
+						words.push(word);
+					}
+				}
+			}
+		}
+	}
+	val refused = arm64proofRefusals(s, "arm64wider", list)?;
+	var wrong: List<string> = [];
+	var some: List<int> = [];
+	for i, e in list {
+		if refused.get(i).isSome() && words[i] >= 0 {
+			wrong.push(`glossasm refuses ${e}, and the page has the word ${fmt.sprintf("%08x", words[i])}: ${refused[i]}`);
+		} else if refused.get(i).isNone() && words[i] < 0 && !(e.contains("(ZR)") && (e.contains("VL*") || !e.contains(")("))) {
+			// (The page says that it takes ZR for RSP as the only register.)
+			wrong.push(`the page refuses ${e}, and glossasm does not`);
+		} else if words[i] >= 0 {
+			some.push(i);
+		}
+	}
+	val said, _ = arm64proofAssemble(s, "arm64wider", [], some.map(i => list[i]).collect())?;
+	for at, i in some {
+		val want = arm64proofBytes(Arm64formulaMade(words: [words[i]]), list[i]);
+		if said.get(at).map(g => g.bytes).unwrap("") != want {
+			wrong.push(`${list[i]}: the page's rules give ${want[:8]}, and glossasm ${said.get(at).map(g => g.bytes).unwrap("nothing")}`);
+		}
+	}
+	s.notes.push(`arm64, scalable vectors: ${len(some)} more instructions have the word that the page's rules give, and ${len(list) - len(some)} are refused by the page and by glossasm`);
+	return Ok(wrong);
+}

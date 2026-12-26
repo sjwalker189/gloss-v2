@@ -1,0 +1,312 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// A wider proof of reference page R.21 than its examples: every opcode
+// with the operands of every row that it may use, constants and offsets
+// at the edges of the classes, and every vector opcode with every
+// arrangement. For each of these instructions the page and glossasm have
+// to agree on whether it exists, and on its bytes. Where they do not,
+// the instruction has to be among those that the page names: what
+// glossasm does not check.
+
+import std.fmt;
+import std.fs;
+import std.regex;
+import std.text;
+
+fn init() {
+	areas.push(Area(name: "arm64sweep", whole: [
+		Whole(name: "arm64 opcodes with the operands of all their rows, edges of constants and offsets, all arrangements", slow: true, run: arm64sweepAll),
+	]));
+}
+
+fn arm64sweepAll(s: *Site) Result<List<string>, string> {
+	val all = arm64rowsRead(s)?;
+	val bench = arm64proofBench(s, all)?;
+	val tree = arm64sweepTree(s, all)?;
+	val list = (arm64sweepList(all)?).concat(tree);
+	val refused = arm64proofRefusals(s, "arm64sweep", list)?;
+	val loose = arm64sweepLoose(s, bench)?;
+	var wrong: List<string> = [];
+	var both: List<(string, string)> = [];
+	var agreed = 0;
+	for i, e in list {
+		if i >= len(list) - len(tree) && refused.get(i).isSome() {
+			wrong.push(`glossasm refuses ${e}, which a file of the tree has: ${refused[i]}`);
+		}
+		val no = match bench.made(e) {
+			Ok((made, _)) => made.refused,
+			Err(x) => x,
+		};
+		if no == "" && refused.get(i).isSome() {
+			wrong.push(`glossasm refuses ${e}, and the page has words for it: ${refused[i]}`);
+		} else if no == "" {
+			both.push((e, "sweep"));
+		} else if refused.get(i).isSome() {
+			agreed++;
+		} else if arm64sweepRight.contains(e) || !loose[regex.must(`^\w+`).find(e).andThen(m => m.groupAt(0)).unwrap("") + " " + no] {
+			wrong.push(`the page refuses ${e} (${no}), and glossasm does not`);
+		}
+	}
+	wrong.push(...arm64proofCompare(s, bench, "arm64both", both)?);
+	// A base word that no formula needs is not on the page, and one that is
+	// there has been used, and so compared.
+	for kind in ["REG", "IMM", "MEM"] {
+		for op in all.base[kind].keys() {
+			if !bench.used[kind + " " + op] {
+				wrong.push(`the base word ${kind} of ${op} is used by no instruction that was tried`);
+			}
+		}
+	}
+	if val Ok((tool, _)) = arm64objdumpFind() {
+		val said = arm64objdumpRead(s, tool, "arm64known", both.map(e => bench.made(e.0).map(m => m.0.words).unwrap([])).collect())?;
+		for i, e in both {
+			if said[i].contains("<unknown>") && !e.0.startsWith("DWORD") && !e.0.startsWith("WORD") {
+				wrong.push(`the page has words for ${e.0}, and LLVM knows no such instruction`);
+			}
+		}
+	} else {
+		s.notes.push("SKIPPED: looking for unknown words among the wider arm64 instructions with a disassembler (no LLVM objdump of a known version)");
+	}
+	s.notes.push(`arm64: the page's formulas give the bytes of ${len(tree)} instructions that the assembly files of the tree have`);
+	s.notes.push(`arm64: ${len(both) - len(tree)} more instructions have the bytes that the page's formulas give, and ${agreed} are refused by the page and by glossasm`);
+	return Ok(wrong);
+}
+
+// arm64sweepTree is the instructions of the tree's own files of assembly
+// for arm64, each once: all whose operands can be read by themselves. It
+// leaves out jumps to a label, and what has a name of a #define in it.
+// Symbols become ·a, for only where a symbol stands matters.
+fn arm64sweepTree(s: *Site, all: Arm64rowsAll) Result<List<string>, string> {
+	var out: Map<string, bool> = {};
+	var files = 0;
+	for dir in ["runtime/lib", "std/lib"] {
+		for e in fs.walk(fs.join(s.root, dir), "**/*arm64*.s").collect().mapErr(e => e.error())? {
+			files++;
+			val code = fs.readText(e.path).mapErr(e => e.error())?;
+			for l in code.lines() {
+				if l.startsWith("#") || l.trimEnd().endsWith("\\") {
+					continue;
+				}
+				for one in l.cut("//").unwrap((l, "")).0.split(";") {
+					val t = text.join(regex.must(`^\s*(?:\w+:)?\s*`).replace(one, "").words(), " ");
+					val op, rest = t.cut(" ").unwrap((t, ""));
+					val name = op.cut(".").unwrap((op, "")).0;
+					if !all.opcodes.contains(arm64namesOpcodes.get(name).unwrap(name)) || name == "TEXT" || name.startsWith("PC") {
+						continue;
+					}
+					val plain = if rest.contains("tls_g(SB)") {
+						regex.must(`[^\s$,]*tls_g\(SB\)`).replace(rest, "·tls(SB)")
+					} else {
+						regex.must(`[^\s$,()+-]+((?:[+-]\d+)?)\(SB\)`).replace(rest, "·a$1(SB)")
+					};
+					if arm64operandsSplit(plain).all(o => arm64operandsRead(o, all.names).isOk()) {
+						out[(op + " " + plain).trim()] = true;
+					}
+				}
+			}
+		}
+	}
+	if files < 20 || len(out) < 1000 {
+		return Err(`only ${len(out)} instructions in ${files} files of assembly`);
+	}
+	return Ok(out.keys().collect().sortedBy(text.compare));
+}
+
+// arm64sweepLoose collects the page's remarks on what glossasm does not
+// check, from its table {{check arm64-unchecked}}: for each opcode that a
+// line names, the condition that refuses the line's example.
+fn arm64sweepLoose(s: *Site, bench: Arm64proofBench) Result<Map<string, bool>, string> {
+	var out: Map<string, bool> = {};
+	for r in rowsOf(s.pages, "arm64-unchecked")? {
+		if r[0].contains("0x100000008") {
+			continue; // no offset here is so large, and the condition holds others
+		}
+		val no = match bench.made(codeOf(r[0]).first().unwrap("")) {
+			Ok((made, _)) => made.refused,
+			Err(x) => x,
+		};
+		for c in codeOf(r[2]) {
+			for op in c.words() {
+				out[op + " " + no] = true;
+			}
+		}
+	}
+	return Ok(out);
+}
+
+// arm64sweepRight are instructions at the limits of constants that
+// glossasm does not check: the page has to take these.
+const arm64sweepRight = ["HINT $0", "HINT $127", "DMB $0", "DSB $15", "CLREX $0", "CLREX $15", "SVC $0", "BRK $0xffff", "CCMN EQ, R1, $0, $0", "CCMP EQ, R1, $31, $15", "CCMP EQ, R1, R2, $15", "BFI $0, R1, $64, R2", "BFI $63, R1, $1, R2", "SBFIZW $0, R1, $32, R2", "UBFX $0, R1, $64, R2", "UBFXW $31, R1, $1, R2", "VSHL $0, V1.B8, V2.B8", "VSHL $63, V1.D2, V2.D2", "PRFM (R1), PLDL1KEEP"];
+
+fn arm64sweepList(all: Arm64rowsAll) Result<List<string>, string> {
+	var out: Map<string, bool> = {};
+	// Every opcode with the example of every row it may use.
+	val _, lines = readWritten("data/arm64-rows.txt")?;
+	for op in all.opcodes {
+		for r in all.rows {
+			val e = codeOf(lines[r.key()][1]).first().unwrap("");
+			if all.share.get(op) == Some(r.op) && e != "" && !e.startsWith("-") {
+				out[op + e[len(r.op):]] = true;
+			}
+		}
+	}
+	// The same with one register in place of another: R27, which the
+	// longer sequences use, the ones that are not what they seem, and two
+	// operands that are one register.
+	for r in all.rows {
+		val e = codeOf(lines[r.key()][1]).first().unwrap("");
+		if e == "" || e.startsWith("-") {
+			continue;
+		}
+		for a in [("R1", "R27"), ("R2", "R27"), ("R3", "R27"), ("R4", "R27"), ("R4", "ZR"), ("R1", "RSP"), ("R3", "ZR"), ("R3", "RSP"), ("R4", "RSP"), ("R2", "ZR"), ("R5", "R4"), ("R5", "R7"), ("R6", "R2"), ("R6", "R3"), ("R6", "R1"), ("R6", "R7"), ("R6", "ZR"), ("R3", "R2"), ("R4", "R1"), ("R5", "R1"), ("R2", "R1"), ("R3", "R1"), ("F5", "F4"), ("F3", "F2"), ("V4", "V31"), ("F4", "F31")] {
+			// (An addition to RSP counts as a change of the frame, and
+			// glossasm stops at one so large.)
+			if !(e.startsWith("ADD $") && a.1 == "RSP" && a.0 == "R4") {
+				out[regex.must(`\b` + a.0 + `\b`).replace(e, a.1)] = true;
+			}
+		}
+	}
+	// The limits of the small constants.
+	for n in [-1, 0, 1, 3, 4, 7, 8, 9, 14, 15, 16, 17, 30, 31, 32, 33, 47, 59, 62, 63, 64, 65, 127, 128, 0xffff, 0x10000, 0x20, 0x7ffe0, 0x80000, 0x80020] {
+		for e in ["HINT $#", "DMB $#", "DSB $#", "ISB $#", "CLREX $#", "SVC $#", "BRK $#", "HLT $#", "SYS $#", "SYSL $#, R4", "CCMN EQ, R1, $#, $3", "CCMPW EQ, R1, $#, $3", "CCMN EQ, R1, $3, $#", "CCMP EQ, R1, R2, $#", "FCCMPD EQ, F1, F2, $#", "LSL $#, R1, R2", "ASRW $#, R1, R2", "ROR $#, R1, R2", "LSRW $#, R1, R2", "EXTR $#, R1, R2, R3", "EXTRW $#, R1, R2, R3", "BFM $#, R1, $5, R2", "BFM $5, R1, $#, R2", "UBFMW $#, R1, $5, R2", "BFI $#, R1, $1, R2", "BFI $3, R1, $#, R2", "BFXILW $#, R1, $1, R2", "UBFX $3, R1, $#, R2", "SBFIZW $3, R1, $#, R2", "TBZ $#, R1, L20", "TBNZ $#, R1, M20", "PRFM 8(R1), $#", "RPRFM (R1), R2, $#", "MSR $#, DAIFSet", "MSR $#, DAIFClr", "MSR $#, SPSel", "MOVD $#, DIT", "VMOVI $#, V1.B8", "VEXT $#, V1.B8, V2.B8, V3.B8", "VEXT $#, V1.B16, V2.B16, V3.B16", "VXAR $#, V1.D2, V2.D2, V3.D2", "VUSHLL $#, V1.B8, V2.H8", "VSSHLL2 $#, V1.H8, V2.S4", "VUSHLL $#, V1.S2, V2.D2", "VSHRN $#, V1.H8, V2.B8", "VSHRN2 $#, V1.D2, V2.S4", "VMOV V1.B[#], R2", "VMOV V1.H[#], V2", "VMOV R1, V2.S[#]", "VMOV V1.B[#], V2.B[1]", "VMOV V1.H[1], V2.H[#]", "VMOV V1.D[#], V2.D[1]", "VMOV V1.D[1], V2.D[#]", "VDUP V1.H[#], V2.H8", "VLD1 (R1), V1.B[#]", "VLD1 (R1), V1.H[#]", "VST1 V1.S[#], (R1)", "VST1 V1.D[#], (R1)", "ADD R1<<#, R2, R3", "ANDW R1->#, R2, R3", "ORR R1@>#, R2, R3", "SUB R1.SXTH<<#, R2, R3"] {
+			out[e.replace("#", fmt.sprint(n))] = true;
+		}
+		for t in ["B8", "B16", "H4", "H8", "S2", "S4", "D2"] {
+			for op in ["VSHL", "VSLI", "VUSHR", "VSRI", "VUQSHL"] {
+				out[`${op} $${n}, V1.${t}, V2.${t}`] = true;
+			}
+		}
+	}
+	for c in ["EQ", "NE", "HS", "LO", "MI", "PL", "VS", "VC", "HI", "LS", "GE", "LT", "GT", "LE", "AL", "NV"] {
+		for e in ["CSEL #, R1, R2, R3", "CINC #, R1, R2", "CSETM #, R1", "CCMP #, R1, R2, $5", "FCSELS #, F1, F2, F3"] {
+			out[e.replace("#", c)] = true;
+		}
+	}
+	for t in ["C", "J", "JC"] {
+		out["BTI " + t] = true;
+	}
+	// Places before the instruction and after it, the pairs of the atomic
+	// loads and stores, and what other opcodes store.
+	for to in ["L4", "L20", "L32", "M20"] {
+		for e in ["B #", "BL #", "BNE #", "CBZW R1, #", "TBZ $33, R1, #", "ADR #, R1"] {
+			out[e.replace("#", to)] = true;
+		}
+	}
+	for e in ["ADRP L12292, R1", "ADRP L20492, R1", "ADR L12292, R1", "BL ·a+4(SB)", "TBZ $33, R1, L32756", "VLD1.P (R1), [V1.B16]", "VST2.P [V1.H8, V2.H8], (R1)", "VLD3R.P (R1), [V1.H8, V2.H8, V3.H8]", "ADDS $1, R1, RSP", "SUBSW $0x12340000, R1, RSP", "ADDS $0x123456789abcdef0, R1, RSP", "ADDS R1, R2, RSP", "B ·a(SB)", ...arm64sweepRight] {
+		out[e] = true;
+	}
+	// Every constant of 8 bits for floating point but 2, which is put into
+	// a symbol.
+	for n in 16 {
+		for e in [0.125, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0] {
+			val f = f64(16 + n) / 16.0 * e;
+			if f != 2.0 {
+				out[`FMOVD $(${fmt.sprintf("%.7f", f)}), F1`] = true;
+				out[`FMOVS $(${fmt.sprintf("-%.7f", f)}), F1`] = true;
+			}
+		}
+	}
+	// Constants.
+	var numbers: List<int> = [0, 1, 2, 5, 0xfff, 0x1000, 0x1001, 0xffff, 0x10000, 0xfff000, 0xffffff, 0x1000000, 0x7fffffff, 0x80000000, 0xffffffff, 0x100000000, 0x5555555555555555, 0x0f0f0f0f0f0f0f0f, 0x00ff00ff00ff00ff, 0x0000ffff0000ffff, 0x0005000000000000, 0x1234, 0x12340000, 0x123400000000, 0x1234000000000000, 0x12345678, 0x123456789abc, 0x1234567800000000, 0x1234000000005678, 0x123400005678abcd, 0x0123456789abcdef, 0x7ffffffffffffffe, 0x3fffc0, 0x3fffc00000, 0x6666666666666666, 0x3333333333331234, 0x5555123455555555, 0xaaaaaaab, 0xcccccccd];
+	numbers = [...numbers, ...numbers.map(n => ^n).collect(), ...numbers.map(n => -n).collect()];
+	for n in numbers {
+		for op in ["ADD", "SUBW", "ADDS", "SUBSW", "AND", "BIC", "ORRW", "EON", "ANDS", "BICSW"] {
+			out[`${op} $${n}, R3, R4`] = true;
+		}
+		for op in ["CMP", "CMNW", "TST", "TSTW"] {
+			out[`${op} $${n}, R3`] = true;
+		}
+		for op in ["MOVD", "MOVW", "MOVK", "MOVZW"] {
+			out[`${op} $${n}, R4`] = true;
+		}
+		out[`MOVD $${n}, ZR`] = true;
+		out[`ADD $${n}, RSP, R4`] = true;
+	}
+	// Offsets, on both sides of every limit.
+	var offs: List<int> = [];
+	for at in [0, 252, 255, 256, 504, 512, 1008, 1024, 4095, 4096, 8190, 16380, 32760, 65520, 0xfff000, 0xffffff, 0x1000ffe, 0x1002ffc, 0x1006ff8, 0x100eff0, 0x7fffffff] {
+		for d in [-16, -8, -4, -2, -1, 0, 1, 2, 4, 8, 16] {
+			if at + d <= 0x7fffffff {
+				offs.push(at + d, -at - d);
+			}
+		}
+	}
+	for n in offs {
+		for op in ["MOVB", "MOVHU", "MOVW", "MOVD"] {
+			out[`${op} ${n}(R1), R4`] = true;
+			out[`${op} R4, ${n}(R1)`] = true;
+		}
+		for op in ["FMOVS", "FMOVD", "FMOVQ"] {
+			out[`${op} ${n}(R1), F4`] = true;
+			out[`${op} F4, ${n}(RSP)`] = true;
+		}
+		for op in ["LDP", "LDPW"] {
+			out[`${op} ${n}(R1), (R4, R5)`] = true;
+			out[`${op.replace("LD", "ST")} (R4, R5), ${n}(R1)`] = true;
+		}
+		out[`FLDPQ ${n}(R1), (F4, F5)`] = true;
+		out[`FSTPQ (F4, F5), ${n}(R1)`] = true;
+		for op in ["MOVH", "MOVD"] {
+			out[`${op} x${if n < 0 { "" } else { "+" }}${n}(FP), R4`] = true;
+			out[`${op} R4, x${if n < 0 { "" } else { "+" }}${n}(SP)`] = true;
+		}
+		out[`MOVD $${n}(R1), R4`] = true;
+		out[`MOVD.P ${n}(R1), R4`] = true;
+		out[`MOVB.W R4, ${n}(R1)`] = true;
+		out[`LDP.P ${n}(R1), (R4, R5)`] = true;
+		out[`STPW.W (R4, R5), ${n}(R1)`] = true;
+	}
+	for op in ["MOVB", "MOVHU", "MOVW", "MOVD"] {
+		for how in ["", "<<1", "<<2", "<<3", ".UXTW", ".SXTW<<2", ".SXTX<<3", ".SXTX", ".UXTW<<1"] {
+			out[`${op} (R1)(R7${how}), R4`] = true;
+			out[`${op} R4, (R1)(R7${how})`] = true;
+		}
+	}
+	for op in ["ADD", "SUBSW", "ADDW"] {
+		for how in ["<<1", ">>63", "->31", "@>3", "<<32", ".UXTB", ".UXTH<<4", ".UXTX<<5", ".SXTX<<2", ".SXTB"] {
+			out[`${op} R2${how}, R3, R4`] = true;
+			out[`${op} R2${how}, RSP, R4`] = true;
+		}
+	}
+	// Every vector opcode with all arrangements: one for the operands that
+	// have the same in the example, and any other for the rest.
+	val _, ops = readWritten("data/arm64-opcodes.txt")?;
+	val shape = regex.must(`\b(B8|B16|H4|H8|S2|S4|D1|D2|Q1)\b`);
+	for op in all.opcodes {
+		val e = codeOf(ops[op][1]).first().unwrap("");
+		if e != "" && !e.startsWith("-") {
+			out[e] = true;
+		}
+		var kinds: List<string> = [];
+		for m in shape.findAll(e) {
+			val k = m.groupAt(1).unwrap("");
+			if !kinds.contains(k) {
+				kinds.push(k);
+			}
+		}
+		if len(kinds) == 0 || arm64rowsTheme(op) != "Vectors" && arm64rowsTheme(op) != "Cryptography" {
+			continue;
+		}
+		for a in arm64operandsShapes {
+			val one = e.replace("." + kinds[0], ".*" + a.0);
+			if len(kinds) == 1 {
+				out[one.replace("*", "")] = true;
+				// The same with another one for the first operand, and the last.
+				val first = e.indexOf("." + kinds[0]).unwrap(0);
+				val last = e.lastIndexOf("." + kinds[0]).unwrap(0);
+				for at in [first, last] {
+					out[e[:at] + "." + a.0 + e[at + 1 + len(kinds[0]):]] = true;
+				}
+				continue;
+			}
+			for b in arm64operandsShapes {
+				out[one.replace("." + kinds[1], "." + b.0).replace("*", "")] = true;
+			}
+		}
+	}
+	return Ok(out.keys().collect().sortedBy(text.compare));
+}

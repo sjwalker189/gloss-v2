@@ -1,0 +1,449 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Reference page R.21: the assembler's table of arm64 instructions, read
+// from its source: the rows, which opcodes share them, the classes of
+// operands with what each accepts, and the base word of every opcode.
+// The examples and ARM's names are in data/. The words come from the
+// formulas on the page of the cases (arm64formula.gl), and arm64proof.gl
+// compares them with those of the assembler.
+
+import std.fmt;
+import std.regex;
+import std.text;
+
+const arm64rowsAsm = "compiler/lib/internal/obj/arm64/asm7.gl";
+const arm64rowsNames = "compiler/lib/internal/obj/arm64/a.out.gl";
+const arm64rowsSystem = "compiler/lib/internal/obj/arm64/sysRegEnc.gl";
+
+fn init() {
+	areas.push(Area(name: "arm64rows", tables: {
+		"arm64-rows": arm64rowsTable,
+		"arm64-opcodes": arm64rowsOpcodes,
+		"arm64-classes": arm64rowsClasses,
+	}));
+}
+
+// An Arm64rowsOne is a row of the assembler's table.
+struct Arm64rowsOne {
+	op: string, // without the A in front
+	classes: List<string>, // from, reg, from3, to, to2; "" for none
+	form: int, // the encoding case
+	size: int,
+	param: string,
+	flags: List<string>,
+	suffix: string, // "", ".P" or ".W"
+}
+
+impl Arm64rowsOne {
+	fn key(self) string {
+		return self.op + self.suffix + " " + text.join(self.classes.map(c => if c == "" { "-" } else { c }), ",");
+	}
+}
+
+// An Arm64rowsAll is what the page needs of the source.
+struct Arm64rowsAll {
+	rows: List<Arm64rowsOne>, // in the order of the search
+	share: Map<string, string>, // each opcode, and the opcode whose rows it uses
+	opcodes: List<string>, // every opcode, in the order of its number
+	accepts: Map<string, List<string>>, // a class of a row, and the classes of operands that fit
+	classes: List<string>, // in the order of their numbers
+	base: Map<string, Map<string, int>>, // REG, IMM and MEM: the base words
+	names: Arm64operandsNames,
+	special: Map<string, Map<string, int>>, // the numbers of special operands: PRFOP, RPRFOP, SYSOP
+	needsReg: Map<string, bool>, // of SYSOP: whether a register follows
+}
+
+// arm64rowsArms finds the arms of buildop's match: their opcodes, and
+// the lines up to the next arm.
+fn arm64rowsArms(code: string) List<(List<string>, string)> {
+	var out: List<(List<string>, string)> = [];
+	for l in code.lines() {
+		if val Some(m) = regex.must(`^\t\t\t((?:obj\.a\w+|A[A-Z0-9]+)(?:\s*\|\s*(?:obj\.a\w+|A[A-Z0-9]+))*)\s*=>(.*)$`).find(l) {
+			out.push((m.groupAt(1).unwrap("").split("|").map(s => arm64rowsOp(s.trim())).collect(), m.groupAt(2).unwrap("")));
+		} else if len(out) > 0 {
+			val i = len(out) - 1;
+			out[i] = (out[i].0, out[i].1 + "\n" + l);
+		}
+	}
+	return out;
+}
+
+// arm64rowsBetween is what stands in a text between two others.
+fn arm64rowsBetween(src: string, from: string, to: string) Result<string, string> {
+	val _, rest = src.cut(from).okOr(`the source has no ${from.trim()}`)?;
+	val body, _ = rest.cut(to).okOr(`nothing ends ${from.trim()}`)?;
+	return Ok(body);
+}
+
+// arm64rowsOp is an opcode as a program writes it: ADD for AADD, RET for
+// obj.aret.
+fn arm64rowsOp(s: string) string {
+	return if val Some(o) = s.cutPrefix("obj.a") { o.toUpper() } else { s.trimPrefix("A") };
+}
+
+// arm64rowsKept is what arm64rowsRead has read: the source does not
+// change while the generator runs.
+var arm64rowsKept: Option<Arm64rowsAll> = None;
+
+fn arm64rowsRead(s: *Site) Result<Arm64rowsAll, string> {
+	if val Some(all) = arm64rowsKept {
+		return Ok(all);
+	}
+	val all = arm64rowsParse(s)?;
+	arm64rowsKept = Some(all);
+	return Ok(all);
+}
+
+fn arm64rowsParse(s: *Site) Result<Arm64rowsAll, string> {
+	val src = sourceOf(s.root, arm64rowsAsm)?;
+	val named = sourceOf(s.root, arm64rowsNames)?;
+	var numbers: Map<string, int> = {};
+	var opcodes: List<string> = [];
+	for m in regex.must(`(?m)^\t(A[A-Z0-9]+): obj\.As = (\d+);`).findAll(named) {
+		val op = arm64rowsOp(m.groupAt(1).unwrap(""));
+		numbers[op] = int.parse(m.groupAt(2).unwrap("")).unwrap(0);
+		if op != "LAST" && op != "SVESTART" {
+			opcodes.push(op);
+		}
+	}
+	var classes: List<string> = [];
+	for m in regex.must(`(?m)^\tc_([A-Z0-9_]+) = (\d+);`).findAll(named) {
+		if m.groupAt(1) != Some("NCLASS") {
+			classes.push(m.groupAt(1).unwrap(""));
+			if m.groupAt(2) != Some(fmt.sprint(len(classes))) {
+				return Err(`${arm64rowsNames}: the classes are not numbered from 1 on`);
+			}
+		}
+	}
+	// The rows.
+	val table = arm64rowsBetween(src, "\nvar optab = List<Optab>([", "\n]);")?;
+	val row = regex.must(`(?m)^\t\(((?:obj\.a|A)\w+), (c_\w+), (c_\w+), (c_\w+), (c_\w+), (c_\w+), (\d+), (\d+), (\w+), ([^,]+), (\w+)\),`);
+	var rows: List<Arm64rowsOne> = [];
+	for m in row.findAll(table) {
+		val g = (i: int) => m.groupAt(i).unwrap("");
+		rows.push(Arm64rowsOne(
+			op: arm64rowsOp(g(1)),
+			classes: [2, 3, 4, 5, 6].map(i => g(i).trimPrefix("c_")).map(c => if c == "NONE" { "" } else { c }).collect(),
+			form: int.parse(g(7)).unwrap(-1),
+			size: int.parse(g(8)).unwrap(-1),
+			param: g(9).trimPrefix("0"),
+			flags: g(10).split("|").map(f => f.trim()).filter(f => f != "0").collect(),
+			suffix: match g(11) {
+				"0" => "",
+				"c_XPOST" => ".P",
+				_ => ".W",
+			},
+		));
+	}
+	if len(rows) != len(regex.must(`(?m)^\t\([^)]*\),`).findAll(table).collect()) {
+		return Err(`${arm64rowsAsm}: some rows of the table have another form than those read`);
+	}
+	// The search goes through them in the order that buildop gives.
+	val rank = (c: string) => classes.indexOf(if c == "" { "NONE" } else { c }).unwrap(-1);
+	val order = (r: Arm64rowsOne) => [numbers.get(r.op).unwrap(0), ...r.classes[:4].map(rank).collect(), ["", ".P", ".W"].indexOf(r.suffix).unwrap(0)];
+	rows = rows.sortedBy((a, b) => {
+		val x, y = order(a), order(b);
+		if x[0] == y[0] && a.op != b.op {
+			return text.compare(a.op, b.op);
+		}
+		for i in len(x) {
+			if x[i] != y[i] {
+				return x[i] - y[i];
+			}
+		}
+		return 0;
+	});
+	var distinct: List<Arm64rowsOne> = [];
+	for i, r in rows {
+		if i > 0 && rows[i - 1].key() == r.key() {
+			// Twice the same, or the order of the two would matter.
+			if rows[i - 1].form != r.form || rows[i - 1].size != r.size {
+				return Err(`two rows ${r.key()} that differ in what they do`);
+			}
+			continue;
+		}
+		distinct.push(r);
+	}
+	rows = distinct;
+	for r in rows {
+		// Those that every machine has: RET, UNDEF and so on.
+		if !opcodes.contains(r.op) {
+			opcodes.push(r.op);
+		}
+	}
+	// Which opcodes share them, as buildop goes about it: opcode by
+	// opcode, and the last word counts.
+	val build = quoted(s.root, arm64rowsAsm, "buildop")?;
+	val sets = arm64rowsArms(arm64rowsBetween(build, "oprangeset(as, t);", "ctxt.diag(")?);
+	val maps = (name: string) => regex.must(`(?m)^\t(A\w+):`).findAll(arm64rowsBetween(src, "\nvar " + name + " = ", "\n});").unwrap("")).map(m => arm64rowsOp(m.groupAt(1).unwrap(""))).collect();
+	var share: Map<string, string> = {};
+	for i, r in rows {
+		if i > 0 && rows[i - 1].op == r.op {
+			continue;
+		}
+		share[r.op] = r.op;
+		val arm = sets.find(a => a.0.contains(r.op)).okOr(`buildop does not say who shares the rows of ${r.op}`)?;
+		for m in regex.must(`oprangeset\((\w+), t\)`).findAll(arm.1) {
+			val to = m.groupAt(1).unwrap("");
+			if to != "i" {
+				share[arm64rowsOp(to)] = r.op;
+			}
+		}
+		for m in regex.must(`for i in (\w+) \{`).findAll(arm.1) {
+			for op in maps(m.groupAt(1).unwrap("")) {
+				share[op] = r.op;
+			}
+		}
+	}
+	// What the class of a row accepts besides itself.
+	val cmp = quoted(s.root, arm64rowsAsm, "cmp")?;
+	var accepts: Map<string, List<string>> = {};
+	for part in cmp.split("\n\t\tc_").skip(1) {
+		val name, body = part.cut(" => {").okOr("cmp has changed")?;
+		val all = regex.must(`\bc_([A-Z0-9_]+)`).findAll(body).map(m => m.groupAt(1).unwrap("")).collect();
+		accepts[name] = if body.contains("return cmp(") {
+			val of = all[0];
+			[of, ...accepts[of]]
+		} else if body.contains(">=") {
+			classes[classes.indexOf(all[0]).unwrap(0):classes.indexOf(all[1]).unwrap(0) + 1].concat()
+		} else {
+			all
+		};
+	}
+	val base, special = arm64rowsBase(s, src)?;
+	val names, more, needs = arm64rowsSpecial(s, src, named)?;
+	for k, v in more {
+		special[k] = v;
+	}
+	return Ok(Arm64rowsAll(rows: rows, share: share, opcodes: opcodes, accepts: accepts, classes: classes, base: base, names: names, special: special, needsReg: needs));
+}
+
+// arm64rowsBase works out the base words: the constant expressions that
+// the source has for each opcode, in a function for each kind of form.
+fn arm64rowsBase(s: *Site, src: string) Result<(Map<string, Map<string, int>>, Map<string, Map<string, int>>), string> {
+	// The helpers of the source, OPDP2(x) and so on, as formulas.
+	var helpers = "";
+	for m in regex.must(`(?m)^pub fn (\w+)\(([^)]*)\) u32 \{\n((?:\t.*\n)+)\}`).findAll(src) {
+		val params = text.join(m.groupAt(2).unwrap("").split(",").map(p => p.trim().cut(":").unwrap(("", "")).0), ", ");
+		val e = regex.must(`(?m)^\treturn (.*);$`).find(m.groupAt(3).unwrap("")).andThen(m => m.groupAt(1)).unwrap("0");
+		helpers += `def ${m.groupAt(1).unwrap("")}(${params}) {` + "\n" + (if e.contains("u32(") { "0" } else { e }) + "\n}\n";
+	}
+	val defs = arm64formulaDefs(helpers)?;
+	var constants: Map<string, int> = {};
+	for m in regex.must(`(?m)^\t(s32|s64|sbit)\s+= (\d+) << (\d+);`).findAll(src) {
+		constants[m.groupAt(1).unwrap("")] = int.parse(m.groupAt(2).unwrap("")).unwrap(0) << int.parse(m.groupAt(3).unwrap("")).unwrap(0);
+	}
+	val scope = Arm64formulaScope(
+		name: n => constants.get(n).map(v => Arm64formulaValue.Int(v)),
+		attr: (_, _) => Err("a field in a base word"),
+		index: (_, _) => Err("a table in a base word"),
+		call: (_, _) => None,
+		defs: defs,
+	);
+	val word = (e: string) => match arm64formulaValueOf(arm64formulaExprOf(e)?, scope)? {
+		Int(n) => Ok<int, string>(n),
+		_ => Err(`${e}: no number`),
+	};
+	var out: Map<string, Map<string, int>> = {"REG": {}, "IMM": {}, "MEM": {}};
+	val put = (kind: string, op: string, n: int) => {
+		if val Some(old) = out[kind].get(op) {
+			if old != n {
+				return Err<void, string>(`${op} has two base words of the kind ${kind}`);
+			}
+		}
+		out[kind][op] = n;
+		return Ok();
+	};
+	val from = (kind: string, name: string) => {
+		val code = quoted(s.root, arm64rowsAsm, "Ctxt7." + name)?;
+		var n = 0;
+		val arm = regex.must(`(?s)(?m)^\s*((?:obj\.a\w+|A[A-Z0-9]+)(?:\s*\|\s*(?:obj\.a\w+|A[A-Z0-9]+))*)\s*=>\s*(?:op = ([^;=]+?),\n|\{\s*return ([^;]+);)`);
+		for m in arm.findAll(code) {
+			n++;
+			val e = word(m.groupAt(2).unwrap("") + m.groupAt(3).unwrap(""))?;
+			for op in m.groupAt(1).unwrap("").split("|") {
+				put(kind, arm64rowsOp(op.trim()), e).mapErr(e => `${name}: ${e}`)?;
+			}
+		}
+		if n != text.count(code, " => ") - text.count(code, "_ => ") || n == 0 {
+			return Err<void, string>(`${name} has ${text.count(code, " => ")} arms, and ${n} were read`);
+		}
+		return Ok();
+	};
+	for f in ["oprrr", "opbit", "opbrr", "opload", "opstore"] {
+		from("REG", f)?;
+	}
+	for f in ["opirr", "opimm", "opbra", "op0"] {
+		from("IMM", f)?;
+	}
+	from("MEM", "opldr")?;
+	for name in ["atomicLDADD", "atomicSWP", "atomicCASP"] {
+		val body = arm64rowsBetween(src, "\nvar " + name + " = ", "\n});")?;
+		for m in regex.must(`(?m)^\t(A\w+):\s+(.*),$`).findAll(body) {
+			put("REG", arm64rowsOp(m.groupAt(1).unwrap("")), word(m.groupAt(2).unwrap(""))?)?;
+		}
+	}
+	// Pairs: what the kind of register and its size give, and the bits
+	// that all have.
+	val pairs = quoted(s.root, arm64rowsAsm, "Ctxt7.opldpstp")?;
+	for m in regex.must(`(?m)^\t\t((?:A\w+)(?: \| A\w+)*) => \{\n(?:\t\t\t.*\n)*?\t\t\tret = (.*);`).findAll(pairs) {
+		for op in m.groupAt(1).unwrap("").split(" | ") {
+			put("MEM", arm64rowsOp(op), word("5<<27 | " + m.groupAt(2).unwrap(""))?)?;
+		}
+	}
+	// The other forms have no base words of their own: they are those
+	// above with fixed bits changed. The page says so.
+	val same = (name: string, of: Map<string, int>, change: fn(int) int) => {
+		val code = quoted(s.root, arm64rowsAsm, "Ctxt7." + name)?;
+		for m in regex.must(`(?m)^\t\t((?:A\w+)(?: \| A\w+)*) => op = (.*),`).findAll(code) {
+			for op in m.groupAt(1).unwrap("").split(" | ") {
+				val e = word(m.groupAt(2).unwrap("").replace("extension", "0").replace("OptionS", "0"))?;
+				if change(of.get(arm64rowsOp(op)).unwrap(0)) != e {
+					return Err<void, string>(fmt.sprintf("%s: the word for %s is %08x, and the page has another rule", name, op, e));
+				}
+			}
+		}
+		return Ok();
+	};
+	same("opxrrr", out["REG"], w => w | 1 << 21)?;
+	same("opldrr", out["MEM"], w => w | 1 << 21)?;
+	same("opstrr", out["MEM"], w => (if w >> 26 & 1 == 1 && w >> 23 & 1 == 1 { w &^ (1 << 22) } else { w &^ (3 << 22) }) | 1 << 21)?;
+	// The source has some words that nothing reads (that of BFI is one for
+	// another instruction). They are left out, and arm64sweepAll fails if
+	// one that is on the page is read by no formula.
+	for op in ["ASR", "ASRW", "BFI", "BFIW", "BFXIL", "BFXILW", "MOVW"] {
+		delete(out["IMM"], op);
+	}
+	return Ok((out, {}));
+}
+
+// arm64rowsSpecial reads the operands that have a name.
+fn arm64rowsSpecial(s: *Site, src: string, named: string) Result<(Arm64operandsNames, Map<string, Map<string, int>>, Map<string, bool>), string> {
+	var system: Map<string, (int, bool, bool)> = {};
+	for m in regex.must(`(?m)^\t\("(\w+)", REG_(\w+), 0x([0-9a-f]+), ([^)]*)\),`).findAll(sourceOf(s.root, arm64rowsSystem)?) {
+		val may = m.groupAt(4).unwrap("");
+		system[m.groupAt(1).unwrap("")] = (arm64formulaNumber("0x" + m.groupAt(3).unwrap(""))?, may.contains("SR_READ"), may.contains("SR_WRITE"));
+	}
+	val special = regex.must(`(?m)^\tSPOP_(\w+): SpecialOperand = \d+;`).findAll(named).map(m => m.groupAt(1).unwrap("")).filter(n => n != "BEGIN" && n != "END" && !arm64operandsConditions.contains(n)).collect();
+	var out: Map<string, Map<string, int>> = {};
+	for t in [("PRFOP", "prfopfield"), ("RPRFOP", "rprfopfield")] {
+		var of: Map<string, int> = {};
+		val body = arm64rowsBetween(src, "\nvar " + t.1 + " = ", "\n});")?;
+		for m in regex.must(`(?m)^\tSPOP_(\w+):\s+(\d+),`).findAll(body) {
+			of[m.groupAt(1).unwrap("")] = int.parse(m.groupAt(2).unwrap("")).unwrap(0);
+		}
+		out[t.0] = of;
+	}
+	var sys: Map<string, int> = {};
+	var needs: Map<string, bool> = {};
+	val body = arm64rowsBetween(src, "\nvar sysInstFields = ", "\n});")?;
+	for m in regex.must(`(?m)^\tSPOP_(\w+):\s+\((\d+), (\d+), (\d+), (\d+), (true|false)\),`).findAll(body) {
+		val g = (i: int) => int.parse(m.groupAt(i).unwrap("")).unwrap(0);
+		val name = m.groupAt(1).unwrap("");
+		sys[name] = g(2) << 16 | g(3) << 12 | g(4) << 8 | g(5) << 5;
+		needs[name] = m.groupAt(6) == Some("true");
+	}
+	if len(system) < 400 || len(sys) != text.count(body, "SPOP_") {
+		return Err(`${len(system)} system registers and ${len(sys)} system operations were read`);
+	}
+	out["SYSOP"] = sys;
+	return Ok((Arm64operandsNames(system: system, special: special), out, needs));
+}
+
+// arm64rowsTheme is the heading under which an opcode's rows stand.
+fn arm64rowsTheme(op: string) string {
+	return if arm64operandsAmong(op, "TEXT PCDATA FUNCDATA NOP PCALIGN PCALIGNMAX UNDEF WORD DWORD") {
+		"What is no instruction"
+	} else if arm64operandsAmong(op, "SHA1C SHA1H SHA1M SHA1P SHA1SU0 SHA1SU1 SHA256H SHA256H2 SHA256SU0 SHA256SU1 SHA512H SHA512H2 SHA512SU0 SHA512SU1 AESD AESE AESIMC AESMC") {
+		"Cryptography"
+	} else if op.startsWith("V") {
+		"Vectors"
+	} else if op.startsWith("MOV") || arm64operandsAmong(op, "FMOVS FMOVD FMOVQ PRFM PRFUM RPRFM") {
+		"Moves, loads and stores"
+	} else if arm64operandsAmong(op, "LDP LDPW LDPSW STP STPW FLDPS FLDPD FLDPQ FSTPS FSTPD FSTPQ") {
+		"Pairs of registers"
+	} else if ["LDADD", "LDCLR", "LDEOR", "LDOR", "SWP", "CAS", "LDAR", "LDXR", "LDAXR", "LDXP", "LDAXP", "STLR", "STXR", "STLXR", "STXP", "STLXP"].any(p => op.startsWith(p)) {
+		"Atomic instructions"
+	} else if op.startsWith("F") || op.startsWith("SCVTF") || op.startsWith("UCVTF") {
+		"Floating point"
+	} else if arm64operandsAmong(op, "B BL RET CBZ CBZW CBNZ CBNZW TBZ TBNZ ADR ADRP") || len(op) == 3 && op.startsWith("B") && !arm64operandsAmong(op, "BIC BFI BFM BRK BTI") {
+		"Branches and addresses"
+	} else if arm64operandsAmong(op, "AT DC IC TLBI SYS SYSL MRS MSR DMB DSB ISB SB HINT CLREX ERET DRPS NOOP YIELD WFE WFI SEV SEVL SVC HVC SMC BRK HLT DCPS1 DCPS2 DCPS3 BTI PACIASP PACIBSP AUTIASP AUTIBSP AUTIA1716 AUTIB1716") {
+		"The system"
+	} else {
+		"Integers"
+	};
+}
+
+const arm64rowsThemes = ["Integers", "Moves, loads and stores", "Pairs of registers", "Atomic instructions", "Branches and addresses", "Floating point", "Vectors", "Cryptography", "The system", "What is no instruction"];
+
+fn arm64rowsHex(words: List<int>) string {
+	return text.join(words.map(w => fmt.sprintf("%08x", w)), " ");
+}
+
+fn arm64rowsTable(s: *Site) Result<Rows, string> {
+	val all = arm64rowsRead(s)?;
+	val lab = arm64proofBench(s, all)?;
+	val written = (readWritten("data/arm64-rows.txt")?).1;
+	var rows: List<Row> = [];
+	for theme in arm64rowsThemes {
+		for i, r in all.rows {
+			if arm64rowsTheme(r.op) != theme {
+				continue;
+			}
+			val example = written.get(r.key()).andThen(c => c.get(1)).unwrap("-");
+			val words = if example == "-" || !example.startsWith("`") { "" } else { arm64rowsHex((lab.made(codeOf(example)[0])?).0.words) };
+			var notes: List<string> = r.flags.concat();
+			if r.param != "" {
+				notes.push(r.param);
+			}
+			rows.push(Row(key: r.key(), group: theme, cells: [fmt.sprint(i + 1), r.op + r.suffix, ...r.classes, fmt.sprint(r.form), fmt.sprint(r.size), text.join(notes, " "), words]));
+		}
+	}
+	return Ok(Rows(what: "rows", columns: [column("No.", Number), column("Opcode", Code), column("from"), column("reg"), column("from3"), column("to"), column("to2"), column("Case", Number), column("Size", Number), column("More"), column("Example", Written), column("Words", Code), column("In ARM's syntax", Written)], rows: rows));
+}
+
+fn arm64rowsOpcodes(s: *Site) Result<Rows, string> {
+	val all = arm64rowsRead(s)?;
+	val lab = arm64proofBench(s, all)?;
+	val written = (readWritten("data/arm64-opcodes.txt")?).1;
+	var rows: List<Row> = [];
+	for theme in arm64rowsThemes {
+		for op in all.opcodes {
+			if arm64rowsTheme(op) != theme {
+				continue;
+			}
+			val example = written.get(op).andThen(c => c.get(1)).unwrap("-");
+			val words = if example == "-" || !example.startsWith("`") { "" } else { arm64rowsHex((lab.made(codeOf(example)[0])?).0.words) };
+			val word = (kind: string) => all.base[kind].get(op).map(w => fmt.sprintf("%08x", w)).unwrap("");
+			val first = all.share.get(op);
+			rows.push(Row(key: op, group: theme, cells: [op, first.unwrap("none"), word("REG"), word("IMM"), word("MEM"), words]));
+		}
+	}
+	return Ok(Rows(what: "opcodes", columns: [column("Opcode", Code), column("Rows of", Code), column("REG", Code), column("IMM", Code), column("MEM", Code), column("Example", Written), column("Words", Code), column("In ARM's syntax", Written)], rows: rows));
+}
+
+fn arm64rowsClasses(s: *Site) Result<Rows, string> {
+	val all = arm64rowsRead(s)?;
+	// The words for the offsets are those of the program on the page.
+	val written = (readWritten("data/arm64-classes.txt")?).1;
+	for c in arm64operandsOffsets() {
+		val span = if c.0 == "Z" { "0" } else { `${c.1} to ${c.2}${if c.3 == 1 { "" } else { `, a multiple of ${c.3}` }}` };
+		for k in [("AUTO", "a named place in the frame"), ("OREG", "memory")] {
+			val name = arm64operandsNamed(c.0, k.0);
+			if written.get(name).andThen(w => w.get(1)) != Some(`${k.1}, offset ${span}`) {
+				return Err(`data/arm64-classes.txt: ${name} is ${k.1}, offset ${span}`);
+			}
+		}
+	}
+	var rows: List<Row> = [];
+	for i, c in all.classes {
+		val used = all.rows.any(r => r.classes.contains(c));
+		rows.push(Row(key: c, cells: [fmt.sprint(i + 1), c, text.join(all.accepts.get(c).unwrap([]), " "), if used || c == "NONE" { "" } else { "no row" }]));
+	}
+	return Ok(Rows(what: "classes", columns: [column("No.", Number), column("Class", Code), column("An operand of this class", Written), column("Also takes"), column("In rows")], rows: rows));
+}
