@@ -63,7 +63,7 @@ An operation has one number. amd64 has instructions that store a constant at an 
 | `x.val16()` `x.val8()` | the lowest 16 or 8 bits of the value |
 | `x.off()` `x.off64()` | the lower 32 bits with their sign |
 | `x.canAdd32(n)` `x.canAdd64(n)` | whether offset plus n fits into 32 bits |
-| `x.addOffset32(n)` `x.addOffset64(n)` | the same value with the offset n larger |
+| `x.addOffset32(n)` `x.addOffset64(n)` | the same value with the offset n larger. An error if it does not fit: `canAdd` is asked first |
 
 {{check rulesch-gives}}
 | Code | Value |
