@@ -134,7 +134,9 @@ run(g, new):
         p.schedtick <- p.schedtick + 1
     load the registers in g.sched
 
-park(g, unlock):       -- g ran until now
+-- in park and yield g is m.curg, and its
+-- state is running
+park(g, unlock):
     change(g, _Grunning, _Gwaiting)
     g.m <- none
     m.curg <- none

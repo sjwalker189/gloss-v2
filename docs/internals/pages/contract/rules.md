@@ -69,7 +69,7 @@ The compiler puts a write barrier at **a store of a type with pointers**, unless
 
 Writing `None` over a pointer is a store as any other. The pointer that goes has to be told.
 
-Copying and clearing count too: `copy(a, b)` and `append(a, ...b)` for elements with pointers call a function of the runtime that tells the collector, and `clear` of such a list does.
+Copying and clearing count too: `copy(a, b)` and `append(a, ...b)` for elements with pointers call a function of the runtime that tells the collector, and so does `clear` of such a list.
 
 Three attributes are about it, and each is read in the packages of the list only:
 

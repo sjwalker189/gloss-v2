@@ -135,9 +135,9 @@ In the packages of [the back end's list](rules.md#which-packages) a call of a fu
 
 For most constructs there is one function, and the reference page has it: `for` over a map calls `mapIterStart` and `mapIterNext` whatever the map. For maps, interfaces, new objects, strings and printing there are several, and the choice follows from the types. It is a part of the contract only in this sense: the runtime has to have every function that can be chosen. A compiler may choose the general one always.
 
-### The facts of a type
+A first compiler can pass over the sections on maps, values that become interfaces, new objects and texts: it calls `mapassign` and its like, `convT`, `newobject` and `concatstrings` everywhere. [The end of the page](#what-can-be-left-out-at-first) has the list.
 
-A first compiler can pass over the next four sections, but for the facts of a type: it calls `mapassign` and its like, `convT`, `newobject` and `concatstrings` everywhere. [The end of the page](#what-can-be-left-out-at-first) has the list.
+### The facts of a type
 
 The choice asks for five things. The first three are the [[size, the alignment and whether there is a pointer in it => 3.14]]. The fourth is the **class**, which says how two values are compared:
 
@@ -164,9 +164,9 @@ The choice asks for five things. The first three are the [[size, the alignment a
 | `Shape` | 24 | 8 | no | special | `f8` `f8` `1` |
 | `Side` | 1 | 1 | no | special | `1` |
 
-`Shape` is the enum of the running program, and `Side` stands for any enum whose variants have no values, `enum Side { Left, Right }`. `Named` stands for any interface with methods, and `*int`, `List<int>` and the rest for all of their kind. The facts of a type that is made of others:
+`Shape` is the enum of the running program, and `Side` stands for any enum whose variants have no values, `enum Side { Left, Right }`. `Named` stands for any interface with methods, and `*int`, `List<int>` and the rest for all of their kind.
 
-For a struct, `place` puts each field at the next multiple of its alignment after the end of the one before. The struct's alignment is the largest of its fields', and its size is the end of the last field, rounded up to a multiple of that. If the last field has no bytes, one byte is added before the rounding. [Where a field is](records.md#the-steps) has the steps and the reasons.
+The facts of a type that is made of others follow from theirs. For a struct, `place` puts each field at the next multiple of its alignment after the end of the one before. The struct's alignment is the largest of its fields', and its size is the end of the last field, rounded up to a multiple of that. If the last field has no bytes, one byte is added before the rounding. [Where a field is](records.md#the-steps) has the steps and the reasons.
 
 ```pseudo | place gives the offsets and the size of a struct. The first line that fits counts.
 struct or tuple of f1, f2, ...:
