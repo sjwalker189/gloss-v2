@@ -263,6 +263,8 @@ One other thing sets `inArgs`: an operand in parentheses, as in `2 * (a >> 1)`, 
 | `type T = A<f((a >> 1))>;` | taken | those of an operand, in a call |
 | `type T = A<f([a \| 1])>;` | refused | square brackets |
 
+These are the answers of `isConstant` at the argument behind the mark §.
+
 {{check decls-answers isConstant}}
 | Argument | A constant? | Why |
 | --- | --- | --- |

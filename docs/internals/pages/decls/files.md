@@ -69,7 +69,7 @@ A `)` ends most things that need a `;`, such as `const a = f()`. Only the one th
 | `const ( a = 1 ) const b = 2;` | taken | the `)` of a group |
 | `const a = (1) const b = 2;` | refused | this `)` is of an expression |
 | `const a = 1 const b = 2;` | refused | a `;` is missing |
-| `val a = 1;` | refused | `val` belongs into functions, and no branch of [`declaration`](#which-declaration) takes it |
+| `val a = 1;` | refused | `val` belongs in functions, and no branch of [`declaration`](#which-declaration) takes it |
 | `;; const a = 1;; ;` | taken | each `;` alone is nothing |
 | `const a = 1, ;` | refused | a value has to follow the `,` |
 
@@ -363,10 +363,10 @@ A type that is no struct or enum may have [methods](functions.md#methods) in bra
 
 ## What can be left out
 
-A line of the pseudocode that ends in `-- old` is for a form of older Gloss, or of other languages. The checker refuses it in every program. (Two of them it lets through in the lowest packages, where no file has them: `mut` or `pub` as the name of a variable or a parameter, and a type alone, `Base,`, at the end of a line of a struct.) The parser reads it so that the message can say what to write, and so that a tool can rewrite the file. A line that ends in `-- base` is for a form that the checker allows only in the packages below the standard library and in a few others. These directories of the Gloss tree have such forms, and no others do:
+A line of the pseudocode that ends in `-- old` is for a form of older Gloss, or of other languages. The checker refuses it in every program. (Two of them it lets through in the lowest packages, where no file has them: `mut` or `pub` as the name of a variable or a parameter, and a type alone, `Base,`, at the end of a line of a struct.) The parser reads it so that the message can say what to write, and so that a tool can rewrite the file. A line that ends in `-- base` is for a form that the checker allows only in the packages below the standard library and in a few others. There are three such forms: channels, `chan int`, the type `unsafe.Pointer`, and fields that are only a type. These directories of the Gloss tree have them, and no others do:
 
 {{check decls-base}}
-| Directory | `chan` | `unsafe.Pointer` | Fields without a name |
+| Directory | Channels | Unsafe pointers | Unnamed fields |
 | --- | --- | --- | --- |
 | `runtime` | yes | yes | yes |
 | `compiler/lib/backend`, `compiler/lib/internal` | yes | no | yes |
