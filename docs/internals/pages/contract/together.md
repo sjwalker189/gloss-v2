@@ -136,7 +136,7 @@ park(g, unlock):       -- g ran until now
     m.curg <- none
     if unlock says that the wait is over:
         change(g, _Gwaiting, _Grunnable)
-        run(g)
+        run(g), in the time it has
     choose another task
 
 yield(g):
@@ -149,7 +149,7 @@ yield(g):
 
 **The links are set before the state says "running", and cut before anyone can find the task again.** In `yield` it is put into the queue last. In `park` the task is already in some list, a channel's for example, where another thread could find it and run it, while this one is still clearing `g.m`. That is why the lock of that list is held until now. `unlock` is a function that the waiting code hands over, and it is called here, on another stack, when the task has let go of everything. `m.waitunlockf` and `m.waitlock` carry it there.
 
-`p.schedtick` is not counted if the task goes on in the time of the one before it. The monitor reads this number to find a task that has run for 10 milliseconds.
+`p.schedtick` counts the times that are given out. It stays as it is if a task goes on in the time that it had, or in that of the task before it. The monitor reads this number to find a task that has run for 10 milliseconds.
 
 ## The states of a processor
 
