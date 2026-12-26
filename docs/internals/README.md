@@ -452,7 +452,11 @@ fn livenessOf(s: *Site) Result<Liveness, string> {
 - A map has no order. Sort its keys before they become rows or messages,
   or the site differs from one run to the next.
 
-**Keeping it fast.** TIMES
+**Keeping it fast.** With four processors, on Linux, all of the check
+takes about 40 seconds once the packages of the three machines are in the
+build cache, and 35 on a Mac with fifteen. Most of it is the units of the
+tree (R.7), the two lexers, the formulas of the operations (R.12 to R.14)
+and the sweeps of the two assemblers (R.21 to R.24); `-times` has the rest.
 A tool is run once for each program, machine and set of flags
 (`lab.once`), and the largest check decides how long the end takes.
 Before you add something slow, make it smaller: a sample in place of the
@@ -535,8 +539,8 @@ check prints a line that starts with SKIPPED for each:
 | --- | --- |
 | LLVM's `llvm-objdump` of a known version | that a second assembler reads the words of arm64 as the page writes them, and finds none unknown |
 | LLVM 22's `llvm-mc` | to ask it again about the examples of amd64 (its answers in `measured/x86.txt` are compared), and about the units and suffixes of EVEX |
-| a C compiler, `cc` | the numbers of the system against its headers, and `run` blocks with `needs=cc` |
-| the machine of `on=` | that `run` block |
+| a C compiler, `cc` | the numbers of the system against its headers |
+| a program of `needs=`, or the machine of `on=` | that `run` block |
 
 All else runs everywhere: `glossc`, `glossasm` and `glosslink` make code
 for all three machines on each of them.
