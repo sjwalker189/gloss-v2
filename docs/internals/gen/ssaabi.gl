@@ -1,0 +1,727 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The calling convention, chapter 4.1: the rules of the pages as a
+// program, which is compared with the compiler's package abi on random
+// signatures and with the compiled functions of running/ssaabi.gl, and
+// the figures that it draws.
+
+import std.cmd.glossc.backend.abi;
+import std.cmd.glossc.backend.base;
+import std.cmd.glossc.backend.types as backtypes;
+import std.fmt;
+import std.fs;
+import std.random;
+import std.sync;
+import std.text;
+
+const ssaabiProgram = "running/ssaabi.gl";
+
+fn init() {
+	areas.push(Area(
+		name: "ssaabi",
+		tables: {"ssaabi-registers": ssaabiRegisters},
+		fences: {"ssaabi": ssaabiFence},
+		directives: {"ssaabi-trace": ssaabiTraceShown},
+		checks: {"ssaabi-parts": ssaabiPartsHeld, "ssaabi-others": ssaabiOthers, "ssaabi-numbers": ssaabiNumbers},
+		whole: [
+			Whole(name: "the rules for arguments and results against the compiler's", slow: true, run: ssaabiRandom),
+			Whole(name: "the arguments of compiled functions", slow: true, run: ssaabiCompiled),
+			Whole(name: "the wrappers between the two conventions", slow: true, run: ssaabiWrappers),
+		],
+	));
+}
+
+// An SsaabiType is a type as it is laid out in memory.
+struct SsaabiType {
+	kind: string, // word, float, string, list, interface, array, struct
+	size: int,
+	align: int,
+	fields: List<SsaabiField> = [], // of a struct
+	count: int = 0, // of an array
+	of: List<SsaabiType> = [], // its element
+}
+
+struct SsaabiField { at: int, type_: SsaabiType }
+
+// A SsaabiPart is what goes into one register.
+struct SsaabiPart { at: int, size: int, float: bool }
+
+// A SsaabiPlace is where a parameter or a result is.
+struct SsaabiPlace {
+	parts: List<SsaabiPart> = [],
+	registers: List<string> = [], // I0, F3, one for each part; empty: on the stack
+	at: int = -1, // from the start of the arguments, or of the spill area
+	type_: SsaabiType,
+}
+
+struct SsaabiCall {
+	params: List<SsaabiPlace>,
+	results: List<SsaabiPlace>,
+	spillArea: int = 0,
+	spillSize: int = 0,
+	width: int = 0,
+}
+
+// ssaabiParts is partsOf of the page: the parts of a type that lies at an
+// offset, or None if there are none that registers can take.
+fn ssaabiParts(t: SsaabiType, at: int) ?List<SsaabiPart> {
+	val word = (i: int) => SsaabiPart(at: at + 8 * i, size: 8, float: false);
+	match t.kind {
+		"word" => return Some([SsaabiPart(at: at, size: t.size, float: false)]),
+		"float" => return Some([SsaabiPart(at: at, size: t.size, float: true)]),
+		"string" | "interface" => return Some([word(0), word(1)]),
+		"list" => return Some([word(0), word(1), word(2)]),
+		"array" => {
+			return if t.count >= 2 { None } else if t.count == 0 { Some([]) } else { ssaabiParts(t.of[0], at) };
+		}
+		_ => {}
+	}
+	var out: List<SsaabiPart> = [];
+	for f in t.fields {
+		match ssaabiParts(f.type_, at + f.at) {
+			Some(l) => out.push(...l),
+			None => return None,
+		}
+	}
+	return Some(out);
+}
+
+fn ssaabiUp(n: int, to: int) int { (n + to - 1) / to * to }
+
+// ssaabiAssign is assign of the page.
+fn ssaabiAssign(params: List<SsaabiType>, results: List<SsaabiType>, ints: int, floats: int) SsaabiCall {
+	var stack, spill, usedI, usedF = 0, 0, 0, 0;
+	val place = (t: SsaabiType, isResult: bool) => {
+		val parts = ssaabiParts(t, 0);
+		val i = len(parts.unwrap([]).filter(p => !p.float).collect());
+		val f = len(parts.unwrap([]).filter(p => p.float).collect());
+		if t.size == 0 || parts.isNone() || usedI + i > ints || usedF + f > floats {
+			stack = ssaabiUp(stack, t.align);
+			val at = stack;
+			stack += t.size;
+			return SsaabiPlace(at: at, type_: t);
+		}
+		var registers: List<string> = [];
+		for p in parts.unwrap([]) {
+			if p.float {
+				registers.push(`F${usedF}`);
+				usedF++;
+			} else {
+				registers.push(`I${usedI}`);
+				usedI++;
+			}
+		}
+		var at = -1;
+		if !isResult {
+			spill = ssaabiUp(spill, t.align);
+			at = spill;
+			spill += t.size;
+		}
+		return SsaabiPlace(parts: parts.unwrap([]), registers: registers, at: at, type_: t);
+	};
+	val ps = params.map(t => place(t, false)).collect();
+	stack = ssaabiUp(stack, 8);
+	usedI = 0;
+	usedF = 0;
+	val rs = results.map(t => place(t, true)).collect();
+	stack = ssaabiUp(stack, 8);
+	val size = ssaabiUp(spill, 8);
+	return SsaabiCall(params: ps, results: rs, spillArea: stack, spillSize: size, width: stack + size);
+}
+
+// ssaabiTrace is the bytes that tell a trace of the stack where the
+// arguments are: traceBytes of the page.
+fn ssaabiTrace(c: SsaabiCall) List<int> {
+	var out: List<int> = [];
+	var n = 0;
+	var visit: fn(SsaabiType, int, int) bool = (_, _, _) => true;
+	visit = (t, at, depth) => {
+		if n >= 10 {
+			out.push(0xfc);
+			return false;
+		}
+		if t.kind == "word" || t.kind == "float" {
+			if at >= 0xf0 {
+				out.push(0xfb);
+			} else {
+				out.push(at, t.size);
+			}
+			n++;
+			return true;
+		}
+		out.push(0xfe);
+		if depth + 1 >= 5 {
+			out.push(0xfc, 0xfd);
+			n++;
+			return true;
+		}
+		val inside = ssaabiInside(t);
+		if len(inside) == 0 {
+			n++;
+		}
+		for f in inside {
+			if !visit(f.type_, at + f.at, depth + 1) {
+				break;
+			}
+		}
+		out.push(0xfd);
+		return true;
+	};
+	for p in c.params {
+		if !visit(p.type_, p.at + if len(p.registers) > 0 { c.spillArea } else { 0 }, 0) {
+			break;
+		}
+	}
+	out.push(0xff);
+	return out;
+}
+
+// ssaabiInside is what a trace shows between the braces of a type.
+fn ssaabiInside(t: SsaabiType) List<SsaabiField> {
+	val word = SsaabiType(kind: "word", size: 8, align: 8);
+	return match t.kind {
+		"string" | "interface" => rangeOf(0, 2).map(i => SsaabiField(at: 8 * i, type_: word)).collect(),
+		"list" => rangeOf(0, 3).map(i => SsaabiField(at: 8 * i, type_: word)).collect(),
+		"array" => rangeOf(0, t.count).map(i => SsaabiField(at: t.of[0].size * i, type_: t.of[0])).collect(),
+		_ => t.fields,
+	};
+}
+
+// ssaabiStruct lays fields out, as chapter 3.2 does.
+fn ssaabiStruct(fields: List<SsaabiType>) SsaabiType {
+	var at, align = 0, 1;
+	var out: List<SsaabiField> = [];
+	for t in fields {
+		at = ssaabiUp(at, t.align);
+		out.push(SsaabiField(at: at, type_: t));
+		at += t.size;
+		align = max(align, t.align);
+	}
+	if at > 0 && len(fields) > 0 && fields[len(fields) - 1].size == 0 {
+		at++;
+	}
+	return SsaabiType(kind: "struct", size: ssaabiUp(at, align), align: align, fields: out);
+}
+
+// Signatures, as they are written in Gloss.
+
+struct SsaabiSignature {
+	name: string,
+	names: List<string>, // of the parameters
+	written: List<string>, // the types of the parameters, and after them those of the results
+	params: List<SsaabiType>,
+	results: List<SsaabiType>,
+}
+
+// ssaabiType reads a type; named are the structs that are known.
+fn ssaabiType(s: string, named: Map<string, SsaabiType>) Result<SsaabiType, string> {
+	val t = s.trim();
+	val word = (n: int) => Ok<SsaabiType, string>(SsaabiType(kind: "word", size: n, align: n));
+	if t.startsWith("*") || t.startsWith("?*") || t.startsWith("fn(") || t.startsWith("Map<") {
+		return word(8);
+	}
+	if t.startsWith("List<") {
+		return Ok(SsaabiType(kind: "list", size: 24, align: 8));
+	}
+	if val Some(l) = t.cutPrefix("Array<") {
+		val parts = ssaabiSplit(l.trimSuffix(">"));
+		val n = int.parse(parts[len(parts) - 1].trim()).mapErr(_ => `${t}: no number of elements`)?;
+		val e = ssaabiType(parts[0], named)?;
+		return Ok(SsaabiType(kind: "array", size: n * e.size, align: e.align, count: n, of: [e]));
+	}
+	if t.startsWith("(") {
+		var parts: List<SsaabiType> = [];
+		for x in ssaabiSplit(t[1:len(t) - 1]) {
+			parts.push(ssaabiType(x, named)?);
+		}
+		return Ok(ssaabiStruct(parts));
+	}
+	return match t {
+		"bool" | "u8" | "i8" => word(1),
+		"u16" | "i16" => word(2),
+		"u32" | "i32" => word(4),
+		"u64" | "i64" | "int" | "uint" | "uintptr" => word(8),
+		"f32" => Ok(SsaabiType(kind: "float", size: 4, align: 4)),
+		"f64" => Ok(SsaabiType(kind: "float", size: 8, align: 8)),
+		"string" => Ok(SsaabiType(kind: "string", size: 16, align: 8)),
+		"any" => Ok(SsaabiType(kind: "interface", size: 16, align: 8)),
+		_ => named.get(t).okOr(`${t}: a type that gen/ssaabi.gl does not know`),
+	};
+}
+
+// ssaabiSplit splits at the commas that are in no brackets.
+fn ssaabiSplit(s: string) List<string> {
+	var out: List<string> = [""];
+	var deep = 0;
+	for c in s {
+		deep += if "(<{".contains(string(c)) { 1 } else if ")>}".contains(string(c)) { -1 } else { 0 };
+		if c == ',' && deep == 0 {
+			out.push("");
+		} else {
+			out[len(out) - 1] += string(c);
+		}
+	}
+	return out.map(p => p.trim()).filter(p => p != "").collect();
+}
+
+// ssaabiRead reads the lines that declare a struct and those that begin a
+// function. A tuple of results is as many results.
+fn ssaabiRead(src: string) Result<List<SsaabiSignature>, string> {
+	var named: Map<string, SsaabiType> = {};
+	var out: List<SsaabiSignature> = [];
+	for l in src.lines() {
+		if val Some(rest) = l.cutPrefix("struct ") {
+			val name, body = rest.cut(" {").okOr(l)?;
+			if name.contains("<") {
+				continue; // a generic one
+			}
+			var fields: List<SsaabiType> = [];
+			for f in ssaabiSplit(body.trimSuffix("}")) {
+				fields.push(ssaabiType(f.cut(":").unwrap(("", f)).1, named)?);
+			}
+			named[name] = ssaabiStruct(fields);
+		} else if val Some(rest) = l.cutPrefix("fn ") {
+			val name, more = rest.cut("(").okOr(l)?;
+			var deep, end = 1, 0;
+			for end < len(more) && deep > 0 {
+				deep += if more[end] == '(' { 1 } else if more[end] == ')' { -1 } else { 0 };
+				end++;
+			}
+			val list = ssaabiSplit(more[:end - 1]).map(p => p.cut(":").unwrap((p, ""))).collect();
+			val result = more[end:].cut(" {").unwrap((more[end:], "")).0.trim();
+			val results = if result.startsWith("(") { ssaabiSplit(result[1:len(result) - 1]) } else if result == "" { [] } else { [result] };
+			val written = list.map(p => p.1.trim()).collect().concat(results);
+			var all: List<SsaabiType> = [];
+			for w in written {
+				all.push(ssaabiType(w, named)?);
+			}
+			out.push(SsaabiSignature(name: name, names: list.map(p => p.0).collect(), written: written, params: all[:len(list)], results: all[len(list):]));
+		}
+	}
+	return Ok(out);
+}
+
+// The machines: the name in the compiler's tables, that of a build, and
+// how far above the stack pointer of the caller the arguments begin.
+const ssaabiMachines = [("ARM64", "linux/arm64", 8), ("AMD64", "linux/amd64", 0)];
+
+struct SsaabiMachine { ints: List<string>, floats: List<string>, begin: int, registers: List<string>, clobbered: u64 }
+
+const ssaabiKept = keep<Result<SsaabiMachine, string>>();
+
+fn ssaabiMachine(s: *Site, name: string) Result<SsaabiMachine, string> {
+	val root = s.root;
+	return ssaabiKept.get(name, () => {
+		val m = regallocMachine(root, name)?;
+		val at = ssaabiMachines.iter().find(x => x.0 == name).map(x => x.2).unwrap(0);
+		return Ok(SsaabiMachine(
+			ints: m.intParams.map(r => m.registers[r]).collect(),
+			floats: m.floatParams.map(r => m.registers[r]).collect(),
+			begin: at,
+			registers: m.registers,
+			clobbered: m.ops.get("CALLstatic").map(o => o.clobbers).unwrap(0),
+		));
+	});
+}
+
+impl SsaabiMachine {
+	fn name(self, r: string) string {
+		val i = int.parse(r[1:]).unwrap(0);
+		return if r[0] == 'I' { self.ints[i] } else { self.floats[i] };
+	}
+}
+
+// ssaabiFence draws the places of a signature on both machines.
+fn ssaabiFence(s: *Site, f: Fenced) Shown {
+	return match ssaabiDraw(s, f) {
+		Ok(x) => x,
+		Err(e) => s.bad("ssaabi: " + e),
+	};
+}
+
+fn ssaabiDraw(s: *Site, f: Fenced) Result<Shown, string> {
+	val sig = (ssaabiRead(f.body)?).first().okOr("no function")?;
+	val a, b = ssaabiMachine(s, "ARM64")?, ssaabiMachine(s, "AMD64")?;
+	val x = ssaabiAssign(sig.params, sig.results, len(a.ints), len(a.floats));
+	val y = ssaabiAssign(sig.params, sig.results, len(b.ints), len(b.floats));
+	val show = (m: SsaabiMachine, p: SsaabiPlace) => if len(p.registers) == 0 { "stack" } else { text.join(p.registers.map(r => m.name(r)), " ") };
+	val room = (c: SsaabiCall, p: SsaabiPlace) => if len(p.registers) > 0 && p.at < 0 { "no room" } else { fmt.sprint(p.at + if len(p.registers) > 0 { c.spillArea } else { 0 }) + if len(p.registers) > 0 { ", spill" } else { "" } };
+	var rows: List<List<string>> = [];
+	for i in len(sig.written) {
+		val param = i < len(sig.params);
+		val p = if param { x.params[i] } else { x.results[i - len(sig.params)] };
+		val q = if param { y.params[i] } else { y.results[i - len(sig.params)] };
+		val parts = match ssaabiParts(p.type_, 0) {
+			Some(l) => if len(l) == 0 { "none" } else { text.join(l.map(h => `${h.at}:${if h.float { "f" } else { "" }}${h.size * 8}`), " ") },
+			None => "an array",
+		};
+		val r1, r2 = room(x, p), room(y, q);
+		rows.push([if param { sig.names[i] } else { "result" }, sig.written[i], parts, show(a, p), show(b, q), if r1 == r2 { r1 } else { `arm64 ${r1}; amd64 ${r2}` }]);
+	}
+	return Ok(s.captioned("listing", [plainTable(["", "type", "parts", "arm64", "amd64", "offset"], rows, [1, 2, 3, 4], "tokens", "Where each parameter and result is")], f.caption));
+}
+
+// {{ssaabi-trace FUNC | CAPTION}}: the bytes for a trace, with what each
+// makes the runtime print.
+fn ssaabiTraceShown(s: *Site, args: string) Shown {
+	val name, caption = args.cut(" | ").unwrap((args, ""));
+	val sig = match programSource(ssaabiProgram).andThen(src => ssaabiRead(src)) {
+		Ok(l) => l.find(x => x.name == name),
+		Err(e) => return s.bad("ssaabi-trace: " + e),
+	};
+	val m = match (sig, ssaabiMachine(s, "ARM64")) {
+		(Some(_), Ok(m)) => m,
+		_ => return s.bad(`ssaabi-trace: no function ${name}`),
+	};
+	val g = sig.expect("a signature");
+	val b = ssaabiTrace(ssaabiAssign(g.params, g.results, len(m.ints), len(m.floats)));
+	var rows: List<List<string>> = [];
+	var i = 0;
+	for i < len(b) {
+		val one = fmt.sprintf("%02x", b[i]);
+		match b[i] {
+			0xff => rows.push([one, "the end", ""]),
+			0xfe => rows.push([one, "a value of several parts begins", "{"]),
+			0xfd => rows.push([one, "it ends", "}"]),
+			0xfc => rows.push([one, "there is more", "..."]),
+			0xfb => rows.push([one, "a word that is too far away", "_"]),
+			_ => {
+				rows.push([fmt.sprintf("%02x %02x", b[i], b[i + 1]), `${b[i + 1]} bytes at offset ${b[i]}`, "the word"]);
+				i++;
+			}
+		}
+		i++;
+	}
+	return s.captioned("listing", [plainTable(["bytes", "meaning", "printed"], rows, [0, 2], "tokens", "The bytes for a trace of the stack")], caption);
+}
+
+// ssaabiRegisters is the registers for arguments and results, in order.
+fn ssaabiRegisters(s: *Site) Result<Rows, string> {
+	val a, b = ssaabiMachine(s, "ARM64")?, ssaabiMachine(s, "AMD64")?;
+	var rows: List<Row> = [];
+	val at = (l: List<string>, i: int) => l.get(i).unwrap("-");
+	for i in max(len(a.ints), len(a.floats), len(b.ints), len(b.floats)) {
+		rows.push(Row(key: fmt.sprint(i), cells: [fmt.sprint(i), at(a.ints, i), at(b.ints, i), at(a.floats, i), at(b.floats, i)]));
+	}
+	return Ok(Rows(what: "registers for arguments and results", columns: [column("No.", Number), column("arm64, word", Code), column("amd64, word", Code), column("arm64, float", Code), column("amd64, float", Code)], rows: rows));
+}
+
+// ssaabiOthers holds the table of the registers that no argument is in:
+// all are there, and what a call does with each.
+fn ssaabiOthers(s: *Site, t: Checked) Result<List<string>, string> {
+	var wrong: List<string> = [];
+	val m = ssaabiMachine(s, t.args)?;
+	var page: List<string> = [];
+	for r in t.table.rows {
+		for part in (one(r[0])?).split(", ") {
+			var names = [part];
+			if val Some((x, y)) = part.cut("-") {
+				val letter = x.trimEndChars("0123456789");
+				names = rangeOf(int.parse(x[len(letter):]).unwrap(0), int.parse(y[len(letter):]).unwrap(0) + 1).map(i => `${letter}${i}`).collect();
+			}
+			for n in names {
+				page.push(n);
+				val i = m.registers.indexOf(n).unwrap(-1);
+				if i < 0 {
+					// (Registers that the compiler does not know.)
+					if !["R18", "R27", "X15"].contains(n) {
+						wrong.push(`${n}: no register`);
+					}
+					continue;
+				}
+				val over = m.clobbered >> i & 1 == 1;
+				if over != r[1].startsWith("overwritten") {
+					wrong.push(`${n}: a call overwrites it: ${over}`);
+				}
+			}
+		}
+	}
+	val left = m.registers.filter(r => !m.ints.contains(r) && !m.floats.contains(r) && r != "SB").collect();
+	wrong.push(...left.filter(r => !page.contains(r)).map(r => `the table has no ${r}`).collect());
+	return Ok(wrong);
+}
+
+// ssaabiPartsHeld holds a table of types and their parts.
+fn ssaabiPartsHeld(s: *Site, t: Checked) Result<List<string>, string> {
+	val a = ssaabiMachine(s, "ARM64")?;
+	var wrong: List<string> = [];
+	for r in t.table.rows {
+		for w in regexOf("`[^`]*`").findAll(r[0]).map(m => m.groupAt(0).unwrap("")) {
+			val ty = ssaabiType((one(w)?).replace("Array<T, 0>", "Array<int, 0>").replace("Array<T, 1>", "Array<f64, 1>").replace("Array<T, 2>", "Array<int, 2>"), {})?;
+			val said = match ssaabiParts(ty, 0) {
+				None => "none, and nothing that it is in",
+				Some(l) => if len(l) == 0 { "none" } else { text.join(l.map(p => `${p.at}`), ", ") + if l.all(p => p.float) { " float" } else { " word" } },
+			};
+			if said != r[1] {
+				wrong.push(`${w}: the parts are ${said}, not ${r[1]}`);
+			}
+		}
+	}
+	_ = a;
+	return Ok(wrong);
+}
+
+// ssaabiNumbers holds a table of constants of internal/abi.
+fn ssaabiNumbers(s: *Site, t: Checked) Result<List<string>, string> {
+	val src = sourceOf(s.root, "runtime/lib/internal/abi/type.gl")?;
+	var wrong: List<string> = [];
+	for r in t.table.rows {
+		val n = one(r[0])?;
+		val said = regexOf(`(?m)^\t${n}\s+= ([^;]+);`).find(src).andThen(m => m.groupAt(1)).unwrap("nothing");
+		if said != one(r[1])? {
+			wrong.push(`${n} is ${said}`);
+		}
+	}
+	return Ok(wrong);
+}
+
+// The comparison with the compiler's package.
+
+// (The package keeps its basic types in variables.)
+const ssaabiReady = keep<Map<string, *backtypes.Type>>();
+
+fn ssaabiBasic() Map<string, *backtypes.Type> {
+	return ssaabiReady.get("", () => {
+		backtypes.ptrSize = 8;
+		backtypes.regSize = 8;
+		backtypes.maxWidth = 1 << 50;
+		backtypes.initTypes((_, _) => nil);
+		val t = (k: backtypes.Kind) => backtypes.types[k];
+		return {
+			"u8": t(backtypes.tuint8), "bool": t(backtypes.tbool), "i16": t(backtypes.tint16), "u32": t(backtypes.tuint32), "int": t(backtypes.tint), "uintptr": t(backtypes.tuintptr),
+			"f32": t(backtypes.tfloat32), "f64": t(backtypes.tfloat64), "string": t(backtypes.tstring), "any": t(backtypes.tinter),
+			"pointer": backtypes.newPtr(t(backtypes.tuint8)), "list": backtypes.newSlice(t(backtypes.tuint8)),
+		};
+	});
+}
+
+// ssaabiMade makes a random type, for the compiler and for the pages.
+fn ssaabiMade(basic: Map<string, *backtypes.Type>, deep: int) (*backtypes.Type, SsaabiType) {
+	val pick = random.int(0, if deep > 3 { 11 } else { 16 });
+	if pick < 12 {
+		val name = basic.keys().collect().sortedBy(text.compare)[pick];
+		val here = match name {
+			"pointer" => "*u8",
+			"list" => "List<u8>",
+			_ => name,
+		};
+		return basic.get(name).expect(name), ssaabiType(here, {}).expect("a type");
+	}
+	if pick < 14 {
+		val n = [0, 1, 1, 1, 2, 3][random.int(0, 5)];
+		val a, b = ssaabiMade(basic, deep + 1);
+		val t = backtypes.newArray(a, i64(n));
+		return t, SsaabiType(kind: "array", size: n * b.size, align: b.align, count: n, of: [b]);
+	}
+	var fields: List<*backtypes.Field> = [];
+	var gs: List<SsaabiType> = [];
+	for i in random.int(0, 4) {
+		val a, b = ssaabiMade(basic, deep + 1);
+		fields.push(backtypes.newField(base.pos, backtypes.localPkg.lookup(`f${i}`), a));
+		gs.push(b);
+	}
+	return backtypes.newStruct(fields), ssaabiStruct(gs);
+}
+
+fn ssaabiRandom(s: *Site) Result<List<string>, string> { random.withSource(random.seeded(41), () => ssaabiRounds(s)) }
+
+fn ssaabiRounds(s: *Site) Result<List<string>, string> {
+	val basic = ssaabiBasic();
+	var onStack, inRegisters = 0, 0;
+	val rounds = 6000;
+	for round in rounds {
+		// The two machines, and few registers, where most values do not fit.
+		val ints, floats = match round % 4 {
+			0 => (16, 16),
+			1 => (9, 15),
+			_ => (random.int(0, 5), random.int(0, 4)),
+		};
+		val made = (n: int) => rangeOf(0, n).map(_ => ssaabiMade(basic, 0)).collect();
+		val ps, rs = made(random.int(0, 7)), made(random.int(0, 3));
+		for t in ps.concat(rs) {
+			backtypes.calcSize(t.0);
+			if t.0.size() != i64(t.1.size) || t.0.alignment() != i64(t.1.align) {
+				return Ok([`${t.0.string()}: ${t.0.size()} bytes, not ${t.1.size}`]);
+			}
+		}
+		val begin = if round % 2 == 0 { 8 } else { 0 };
+		val c = abi.newABIConfig(ints, floats, i64(begin), 1);
+		val theirs = c.abiAnalyzeTypes(ps.map(t => t.0).collect(), rs.map(t => t.0).collect());
+		val ours = ssaabiAssign(ps.map(t => t.1).collect(), rs.map(t => t.1).collect(), ints, floats);
+		val what = `round ${round}, ${ints} and ${floats} registers, ${text.join(ps.map(t => t.0.string()), ", ")} -> ${text.join(rs.map(t => t.0.string()), ", ")}`;
+		val named = (l: List<abi.RegIndex>) => text.join(l.map(x => if int(x) < ints { `I${int(x)}` } else { `F${int(x) - ints}` }), " ");
+		for i, p in ours.params.concat(ours.results) {
+			val q = if i < len(ps) { theirs.inParam(i) } else { theirs.outParam(i - len(ps)) };
+			val isResult = i >= len(ps);
+			if named(q.registers) != text.join(p.registers, " ") {
+				return Ok([`${what}: value ${i} is in ${named(q.registers)}, not ${text.join(p.registers, " ")}`]);
+			}
+			if len(p.registers) == 0 {
+				onStack++;
+			} else {
+				inRegisters++;
+				val _, at = q.registerTypesAndOffsets();
+				if text.join(at.map(x => fmt.sprint(x)), " ") != text.join(p.parts.map(x => fmt.sprint(x.at)), " ") {
+					return Ok([`${what}: the parts of value ${i} are at ${at}`]);
+				}
+			}
+			if !isResult || len(p.registers) == 0 {
+				val at = p.at + if len(p.registers) > 0 { ours.spillArea } else { 0 };
+				if q.frameOffset(theirs) != i64(at) {
+					return Ok([`${what}: value ${i} is at ${q.frameOffset(theirs)}, not ${at}`]);
+				}
+			}
+		}
+		if theirs.spillAreaSize() != i64(ours.spillSize) || theirs.argWidth() != i64(ours.width) || theirs.spillAreaOffset() != i64(ours.spillArea + begin) {
+			return Ok([`${what}: the spill area`]);
+		}
+	}
+	s.notes.push(`the pages' rules put the arguments and results of ${rounds} made signatures where the compiler does: ${inRegisters} in registers, ${onStack} on the stack`);
+	return Ok([]);
+}
+
+// ssaabiCompiled compares the functions of the program: the stack that a
+// call takes, the bytes for a trace, and the registers of the parts.
+fn ssaabiCompiled(s: *Site) Result<List<string>, string> {
+	var wrong: List<string> = [];
+	val sigs = ssaabiRead(programSource(ssaabiProgram)?)?;
+	val lab = s.lab;
+	var parts = 0;
+	for m in ssaabiMachines {
+		val mach = ssaabiMachine(s, m.0)?;
+		val listing = lab.compile(ssaabiProgram, m.1, ["-S"], [])?;
+		for g in sigs.filter(g => g.name != "main") {
+			val c = ssaabiAssign(g.params, g.results, len(mach.ints), len(mach.floats));
+			val width = regexOf(`(?m)^main\.${g.name} STEXT .*\bargs=0x([0-9a-f]+)`).find(listing).andThen(m => m.groupAt(1)).unwrap("");
+			if width != fmt.sprintf("%x", c.width) {
+				wrong.push(`${g.name} on ${m.1}: 0x${width} bytes of arguments, not ${c.width}`);
+			}
+			val _, rest = listing.cut("\nmain." + g.name + ".arginfo1 ").unwrap(("", "\n"));
+			var got: List<string> = [];
+			for l in rest.lines().skip(1) {
+				if !l.startsWith("\t0x") {
+					break;
+				}
+				got.push(...l.trim()[7:].cut("  ").unwrap((l.trim()[7:], "")).0.words().collect());
+			}
+			val want = if len(g.params) == 0 { "" } else { text.join(ssaabiTrace(c).map(b => fmt.sprintf("%02x", b)), " ") };
+			if text.join(got, " ") != want {
+				wrong.push(`${g.name} on ${m.1}: a trace has ${text.join(got, " ")}, and the pages' rules give ${want}`);
+			}
+			val dump = dumpSsa(lab, Asked(stage: "ssa", words: [g.name, "expand", "calls"], machine: m.1, program: ssaabiProgram, of: "", plain: false))?;
+			for x in regexOf(`Arg(Int|Float)Reg <[^\n]*> \{(\w+)\+(\d+)\} \[(\d+)\]`).findAll(dump) {
+				val at = (i: int) => x.groupAt(i).unwrap("");
+				val i = g.names.indexOf(at(2)).unwrap(-1);
+				val p = c.params[i];
+				val j = p.parts.findIndex(h => fmt.sprint(h.at) == at(3)).unwrap(-1);
+				parts++;
+				if j < 0 || p.registers[j] != at(1)[:1] + at(4) {
+					wrong.push(`${g.name} on ${m.1}: ${at(2)}+${at(3)} is in ${at(1)} ${at(4)}`);
+				}
+			}
+		}
+	}
+	// A method of a generic type: the receiver of 32 bytes is left out, and
+	// the dictionary behind it shown. If this fails, the compiler does what
+	// it should, and the page has to say so.
+	val listing = lab.compile(ssaabiProgram, "linux/arm64", ["-S"], [])?;
+	if !regexOf("main\\.Box\\[[^\n]*\\]\\.Get\\.arginfo1 [^\n]*\n\t0x0000 20 08 28 08 ff").matches(listing) {
+		wrong.push("the trace of a method of a generic type has its receiver now");
+	}
+	s.notes.push(`${len(sigs) - 1} compiled functions for two machines have their arguments where the pages say, ${parts} parts in registers among them, and the bytes for a trace`);
+	return Ok(wrong);
+}
+
+// The wrappers. An SsaabiFunction is a function of a package that is no
+// method and not generic, as its source has it.
+struct SsaabiFunction {
+	name: string,
+	linker: string, // the name for the linker
+	named: bool, // by @linkname
+	inMemory: bool, // @cgo_unsafe_args
+	body: bool,
+}
+
+// ssaabiFunctions reads them from a file.
+fn ssaabiFunctions(src: string, path: string) List<SsaabiFunction> {
+	var out: List<SsaabiFunction> = [];
+	var attributes: List<string> = [];
+	var ls = src.split("\n").collect();
+	for i, l in ls {
+		if l.startsWith("@") {
+			attributes.push(l);
+			continue;
+		}
+		// (An attribute may stand before the comment of its function.)
+		if l == "" || l.startsWith("//") {
+			continue;
+		}
+		if val Some(m) = regexOf(`^(?:pub )?fn (\w+)\(`).find(l) {
+			val name = m.groupAt(1).unwrap("");
+			// The first { or ; behind the parameters and the result.
+			val rest = text.join(ls[i:min(i + 30, len(ls))], "\n");
+			val end = ssatextUntil(rest, 0, c => c == ';' || c == '{');
+			val link = attributes.find(a => a.startsWith("@linkname"));
+			val given = link.andThen(a => regexOf(`\("([^"]*)"\)`).find(a)).andThen(m => m.groupAt(1));
+			if name != "_" {
+				out.push(SsaabiFunction(name: name, linker: given.unwrap(`${path}.${name}`), named: link.isSome(), inMemory: attributes.any(a => a == "@cgo_unsafe_args"), body: end < len(rest) && rest[end] == '{'));
+			}
+		}
+		attributes = [];
+	}
+	return out;
+}
+
+// ssaabiWrapped is the pseudocode of the page: for a function, the
+// conventions that get a wrapper, and its own.
+fn ssaabiWrapped(f: SsaabiFunction, defined: Map<string, string>, called: Map<string, List<string>>) (string, List<string>) {
+	val listed = defined.get(f.linker);
+	val own = if f.inMemory { "ABI0" } else { listed.unwrap("ABIInternal") };
+	var used = called.get(f.linker).unwrap([]).concat(["ABIInternal"]);
+	if f.named && (f.body || listed.isSome()) {
+		used.push("ABI0");
+	}
+	return own, ["ABI0", "ABIInternal"].filter(w => w != own && used.contains(w)).collect();
+}
+
+// ssaabiWrappers compares them with those that the compiler says it makes.
+fn ssaabiWrappers(s: *Site) Result<List<string>, string> {
+	val lab = s.lab;
+	val packages = [("runtime", "linux/arm64"), ("runtime", "darwin/arm64"), ("internal/cpu", "linux/amd64"), ("math", "linux/amd64"), ("reflect", "linux/arm64")];
+	val done = sync.mapAll(packages, p => ssaabiWrappersOf(lab, p.0, p.1), 5)?;
+	s.notes.push(`${done.reduce((n, d) => n + d.0, 0)} wrappers in ${len(packages)} compiled packages are those that the page's rule gives`);
+	return Ok(done.flatMap(d => d.1).collect());
+}
+
+// ssaabiWrappersOf returns how many a package has, and what differs.
+fn ssaabiWrappersOf(lab: *Lab, pkg: string, machine: string) Result<(int, List<string>), string> {
+	val said = lab.compilePackage(pkg, machine, ["-d=abiwrap"], [])?;
+	val path, from, files, asm = lab.packageOf(pkg, machine)?;
+	var defined: Map<string, string> = {};
+	var called: Map<string, List<string>> = {};
+	if len(asm) > 0 {
+		// (The compiler's run has made the assembler's list.)
+		val list = lab.once(`prepare ${path} ${machine}`, () => Err("not prepared"))?;
+		for l in (fs.readText(list).mapErr(e => e.error())?).lines() {
+			val w = l.words().collect();
+			if len(w) == 3 && w[0] == "def" {
+				defined[w[1]] = w[2];
+			} else if len(w) == 3 && w[0] == "ref" {
+				called[w[1]] = called.get(w[1]).unwrap([]).concat([w[2]]);
+			}
+		}
+	}
+	var ours: List<string> = [];
+	for file in files {
+		for f in ssaabiFunctions(fs.readText(fs.join(from, file)).mapErr(e => e.error())?, path) {
+			val own, wrappers = ssaabiWrapped(f, defined, called);
+			ours.push(...wrappers.map(w => `=-= ${w} to ${own} wrapper for ${f.name}`).collect());
+		}
+	}
+	val theirs = said.lines().filter(l => l.startsWith("=-= ")).collect();
+	return Ok((len(theirs), differ(`the wrappers of ${pkg} on ${machine}`, ours.sortedBy(text.compare), theirs.sortedBy(text.compare))));
+}

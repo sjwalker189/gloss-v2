@@ -84,3 +84,12 @@ is held to is in the last column.
 | `regalloc-uses` | directive | the distances to the next use | the same |
 | `pkgbits` | stage | `pkgbits marked SECTION N`: an element of a file with markers | the export data |
 | `pkgbitsmove` | stage | the steps that make export data from the unit | export data, equal to the compiler's |
+| `ssaabi-numbers` | check | a constant, and its value | the constants of `internal/abi` |
+| `ssaabi-others` | check | the registers without an argument, and what a call does to them; `ARM64` or `AMD64` | the compiler's tables of registers and operations |
+| `ssaabi-parts` | check | types, and the offsets and sorts of their parts | the page's rules, which are held to the compiler's package |
+| `ssabreak-never` | check | why, and a message of the SSA checker that cannot come up | the messages of the source, in their order |
+| `ssabreak-rules` | check | a rule of the SSA checker, and its message | the same, and a mistake for each that the page's checker refuses by this rule |
+| `ssatext-required` | check | passes that a compiler needs | the source |
+| `ssaabi` | fence | structs and a function: where its parameters and results are on both machines | the page's rules |
+| `ssaabi-trace` | directive | `{{ssaabi-trace FUNC \| CAPTION}}`: the bytes that tell a trace where the arguments are | the page's rules, which are held to the compiler's output |
+| `ssatext-passes` | directive | `{{ssatext-passes FUNC [plain] \| CAPTION}}`: the passes that change a function, with its size after each | the dumps |
