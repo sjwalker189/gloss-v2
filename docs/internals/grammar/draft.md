@@ -78,6 +78,7 @@ Some forms mean something else inside others. The parser keeps a few flags for t
 | Switch | On in | Effect |
 |---|---|---|
 | `header` | what stands between `if` or `for` and its block | `loop {` is the name `loop` and the block. Off again in a block |
+| `head` | the same, but not in brackets there | `Debug {` is a name and the block, also before a label, `if Debug { rows: for ... }`. Elsewhere `T{a: 1}` is an error with a message of its own. Off again in a block, in a match and a switch, in parentheses, arguments, lists, objects, an index, a template and the `{ }` of an element |
 | `guard` | the condition after an arm's pattern | the `=>` ends the condition: `x => e` is no arrow function there. Off again in parentheses, arguments, lists and objects |
 | `args` | a constant among type arguments | `>` ends the arguments. Only the operators `+ - * / % << & &^ ^` are read. Off again in parentheses |
 | `arm` | the statement or value of a match's arm | a `,` ends the arm and does not go on with a list. Off again in a block and in a match inside |
@@ -98,13 +99,11 @@ A switch must also go back. When X of `arm-( X )` has been read, `arm` is again 
 | `%base` | forms that the checker takes only in packages below the standard library | to compile the prelude, the runtime, the standard library and the compiler's back end as they are written |
 | `%unused` | the same, but no file of the Gloss tree has it | never |
 | `%refused` | the parser reads it, and the checker or the back end refuses it in every package | never. Most of these are here so that older Gloss and habits from other languages get a good message |
-| `%loose` | the parser reads it, nothing refuses it, and it means nothing | never, but for one field, see below |
+| `%loose` | the parser reads it, nothing refuses it, and the reference does not have it: `val ( a = 1; b = 2 )` | never |
 
 The forms under `%base` are Go's tasks and channels, types embedded in structs, and `unsafe.Pointer`: `go f(x)`, `select`, `goto`, `chan T`, `ch <- v` and `<-ch`, a struct's field without a name. The runtime uses nearly all of them. The back end of the compiler, the prelude and the lowest packages of the standard library use some. `const` in a function and a method with type parameters in an interface are among the `%unused` ones.
 
-One line of the compiler needs a form under `%loose`. In `compiler/lib/backend/base/debug.gl` a struct has the field `pub nil int`, without a colon, as older Gloss wrote it. To read that file, take the alternative for `nil` in `OldWordField`, or put a colon in the line.
-
-A form without a mark is one that some program may have. It may still be wrong where it stands, and the checker says so: `val type = 1;` is of the grammar, though a variable may not be called `type`, and so is `extern const A = 1;`, where `extern` means nothing.
+A form without a mark is one that some program may have. It may still be wrong where it stands, and the checker says so: `val type = 1;` is of the grammar, though a variable may not be called `type`.
 
 `switch` and `fallthrough` are not among them. The parser still reads them, but the checker refuses them in every package, so no source has them. The same is true of `[]T`, `[4]T` and `map<K, V>`.
 
@@ -173,23 +172,6 @@ That a variable may not be called `type` is not in the grammar. The parser reads
 The levels are the rules from `OrExpr` to `MulExpr`, and the page on expressions has them as a table. One thing does not show there. After `x is T` and `x matches P` the loop goes on with the operators of every tighter level too. `x is T * b + c` is `((x is T) * b) + c`. The type has been read by then, so there is no right operand that the `*` could belong to. In the grammar these are the last three alternatives of `CompareExpr`. A parser with one loop and a table of levels does it without a rule.
 
 `echo` is no operator in this sense. It takes a whole expression: `echo a + b` prints the sum.
-
-## What the parser gets wrong
-
-A rebuild should do these differently. The compiler's parser is not changed for this page, and the grammar here says what it does.
-
-| Input | What happens |
-|---|---|
-| `if Debug { rows: for x in xs {} }` | refused: the label after a name with a capital letter and a `{` is taken for a field, `T{a: 1}` |
-| `for spawn in xs {}` | refused: `spawn` before a word is taken for `spawn f()` |
-| ``todo `a ${b}` `` | refused, though `todo "a"` is read: the message cannot have insertions |
-| ``transmute(T) `a ${b}` `` | not read as a cast: a template is missing in the set `OperandStart` |
-| `fn 3 = { f }` | taken: any token may be the name of a set of functions |
-| `struct S { @a pub: int }` | the attribute gets no node |
-| `a, b++;` | taken. With `a` 1 and `b` 2 before, they are 0 and 2 after |
-| a file that ends in `` `a ${ `` | taken by the parser, without a message that the template has no end |
-
-The first four are refused although they mean something. The others are taken although they do not.
 
 ## How to test your own
 

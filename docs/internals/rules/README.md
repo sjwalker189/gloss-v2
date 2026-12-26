@@ -58,10 +58,11 @@ has no package `unique`. This list was made by searching the conditions for
 the size of registers and pointers and for the names of functions; there may
 be others that never apply for another reason.
 
-**Rules that look wrong.** Two vector rules of `simdAMD64`, `(KANDB
-(VCMPPD512 ...` and `(KANDW (VCMPPS512 ...`, turn "x is a NaN and y is a
-NaN" into something else. The compiler has them, so they are here, with a
-comment that says what is wrong. No operation of the tree meets them.
+**Two rules that are not Go's.** `(KORB (VCMPPD512 ...` and `(KORW
+(VCMPPS512 ...` of `simdAMD64` turn "x is a NaN or y is a NaN" into one
+comparison. Go has them for `KANDB` and `KANDW`, where the results would be
+wrong: they would make "and" into "x is a NaN", or into "or". No operation of
+the tree meets them.
 
 ## The notation
 
@@ -182,6 +183,6 @@ git ls-tree --name-only 9c9aef0f85:src/cmd/compile/internal/ssa/_gen
 
 The rules and the tables here are those, under Go's licence, with the code in them in
 Gloss's spelling, comments that were about Go's sources corrected, and the
-vector rules moved to files of their own. No rule was added, left out or
-changed in meaning. The rule compiler is written anew in Gloss, and follows
+vector rules moved to files of their own. No rule was added or left
+out, and two were changed, those named above. The rule compiler is written anew in Gloss, and follows
 Go's `rulegen.go` in what it makes of a rule; so it has the same notice.

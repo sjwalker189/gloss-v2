@@ -2439,7 +2439,8 @@ hello! 6 0.75
 
 `fn name = { f, g, h }` names a set of functions. A call of the name
 calls the one member whose parameters the arguments fit, chosen when
-the program is compiled; the members stay ordinary functions.
+the program is compiled; the members stay ordinary functions. A set is
+declared at package level, and is no member of a type.
 
 ```gloss
 import std.fmt;
@@ -2712,7 +2713,7 @@ With several places, every value is evaluated before any is stored,
 so `a, b = b, a` swaps; one tuple on the right is taken apart.
 
 `x op= v` is `x = x op v` for an arithmetic or bitwise operator, with
-`x` evaluated once. `x++` and `x--` add and subtract 1. Assignments
+`x` evaluated once. `x++` and `x--` change one place, by 1. Assignments
 are statements, and have no value.
 
 ```gloss
@@ -4075,8 +4076,10 @@ is a value of that type with the attributes as its fields; if it
 names a function, the element is a call with the attributes as its
 labeled arguments. What is between the tags is given as the field or
 parameter named `children`: text, nested elements, and `{expression}`
-for any value. An attribute without a value is `true`. `<>...</>`
-groups children without a tag of its own.
+for any value, or for a list whose elements are all children. An
+attribute without a value is `true`. Each attribute is written with its
+name: an element takes no spread, `{...props}`. `<>...</>` groups
+children without a tag of its own.
 
 ```gloss
 import std.fmt;
@@ -4246,7 +4249,8 @@ the C types of package `c`. They are called in `unsafe` blocks,
 directly, with C's calling convention; no C compiler is involved.
 
 `extern struct` declares a struct with C's layout, whose fields are C
-types. `export fn` declares a function C can call by that name, from
+types; `extern` goes before nothing else, and `foreign` only before an
+import or a block. `export fn` declares a function C can call by that name, from
 any thread; `c.funcptr(f)` is its address.
 
 ```gloss

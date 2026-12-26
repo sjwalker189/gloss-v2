@@ -512,7 +512,7 @@ Page 1: what an operation costs, the budget of 80 and its exceptions, what is re
 
 **3.26 Scoring call sites** (optional, M, 1 page)  
 Properties of functions, parameters and results; fifteen adjustments with their values; how they travel in export data.  
-*Watch:* One row of mayMustAdj pairs a flag with itself (in `scoring.gl`). It looks like a mistake in the source; copy it to get equal scores.  
+*Watch:* `mayMustAdj` (in `scoring.gl`) is Go's but for one row, which pairs a flag with itself there.  
 *Test:* -d=dumpinlcallsitescores=1.  
 *After:* 3.25  
 *Sources:* `compiler/lib/backend/inline/inlheur`
@@ -1581,8 +1581,7 @@ Found out for this plan, by reading the source or by running it:
 - A unit named with `-glossunit` is the one the back end uses, not the front end's own, and the compiler then deletes the file.
 - `-N` runs 26 passes and the full list runs 56 for `area`; with every package built `-N -l` the program still prints "total 15.14".
 - The coverage phase has nothing to do because the build command never passes a coverage configuration. The `b.Loop` phase looks for a package path, "testing", that no Gloss package has.
-- One row of `mayMustAdj` in `compiler/lib/backend/inline/inlheur/scoring.gl` pairs a flag with itself. Whether that is a mistake is for the owner to say.
-- Two amd64 vector rules look wrong, in Go's text too: `compiler/lib/backend/ssa/rewriteAMD64.gl:26939` and `:26963` turn "x is a NaN and y is a NaN" into a comparison that drops y, or that means "or". Nothing in the tree makes these operations. They are marked in `rules/text/simdAMD64.rules`; R.18 must mark them too.
+- Two amd64 vector rules are not Go's: `(KORB ...` and `(KORW ...` of `rules/text/simdAMD64.rules`, which turn "x is a NaN or y is a NaN" into one comparison. Go has them for `KANDB` and `KANDW`, where they are wrong. Nothing in the tree makes these operations.
 - 158 of the 8,395 rules never apply in Gloss: 129 in `dec64`, 8 in `divmod` and 20 in `generic` are for machines of 32 bits, and one in `generic` looks for a package `unique`. There may be more for other reasons.
 
 Not settled: how the Linux builds behave when run; the number of grammar rules and of diagnostics, which are estimates.
