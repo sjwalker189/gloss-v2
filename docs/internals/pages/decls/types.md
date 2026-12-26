@@ -123,7 +123,7 @@ After a type's name a `<` always starts type arguments, because no type goes on 
 
 ## Tuples and function types
 
-```pseudo | fn(int, string) bool, and the list in parentheses that tuples and variants have too.
+```pseudo | typeEntries reads the list in parentheses. Function types, tuples and variants have one.
 fnType():
     start(FnType)
     bump()               -- fn
@@ -158,7 +158,7 @@ A function type without a result ends at its `)`. In a list such as `fn(fn(), in
 
 ## Type arguments
 
-```pseudo | <int, List<T>, 4>
+```pseudo | A list such as <int, List<T>, 4>. A type is read by typeRef, and a constant by expr.
 genericArgs():
     start(GenericArgList)
     remap(LAngle)
@@ -269,7 +269,7 @@ isConstant(i):
 
 The runtime, and packages near it, have channels, as Go does. Programs do not. If you want to compile the runtime as it is written, you need this procedure, and also `unsafe` as the first word of a name, `unsafe.Pointer`.
 
-```pseudo | chan T, <-chan T, chan<- T, and the forms chan[T], send chan[T] and recv chan[T].
+```pseudo | It reads chan T, <-chan T and chan<- T, and also chan[T], send chan[T] and recv chan[T].
 atChan():
     if at ( 'send' | 'recv' ) 'chan':
         return yes

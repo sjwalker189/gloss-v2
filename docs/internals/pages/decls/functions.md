@@ -70,7 +70,7 @@ The test in `fnDecl` does not look at the token between. If it is no word, `over
 
 ## Type parameters
 
-```pseudo | <T, U Constraint, N const int>
+```pseudo | It reads a list such as <T, U Constraint, N const int>.
 genericParams():
     start(GenericParamList)
     remap(LAngle)
@@ -97,7 +97,7 @@ The last constraint may end in type arguments itself, as in `<T Set<int>>`. The 
 
 ## The list of parameters
 
-```pseudo | (self, a: int, b: ...T = c). Arrow functions have no self, and their parameters always have names.
+```pseudo | It reads a list such as (self, a: int, b: ...T = c). Arrow functions have no self, and their parameters always have names.
 paramList(arrow):
     start(ParamList)
     open <- place(0)
