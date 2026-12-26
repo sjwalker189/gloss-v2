@@ -1,0 +1,329 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// A function in SSA form as chapters 4.4 to 4.7 need it: the data that
+// the second rule engine works on. ruleschread.gl makes it of what the
+// compiler writes down, ruleschcode.gl works out the code in a rule,
+// ruleschhelp.gl has the functions such code calls, and ruleschrun.gl
+// applies rules.
+
+import std.math;
+import std.text;
+
+// A RuleschssaOp is what the engine has to know of an operation.
+struct RuleschssaOp {
+	name: string,
+	machine: string = "", // "" for one of every machine
+	number: int = 0,
+	args: int = 0, // -1 for any number
+	typ: string = "", // of the result, "" if a rule has to say it
+	aux: string = "", // the kind of auxInt and aux
+	commutative: bool = false,
+	faults: bool = false, // faultOnNilArg0 or faultOnNilArg1
+	call: bool = false,
+	nilCheck: bool = false,
+	sideEffects: bool = false,
+	takesAddress: bool = false, // symEffect has symAddr
+	again: bool = false, // rematerializeable
+	fixed: bool = false, // fixedReg
+}
+
+struct RuleschssaType {
+	id: int,
+	name: string,
+	kind: string, // "int64", "ptr", "struct", "tuple", "mem", ...
+	same: int, // types that the back end takes for equal have one number here
+	size: i64 = -1,
+	align: i64 = -1,
+	ssa: bool = false, // canSSA
+	pointers: bool = false,
+	notInHeap: bool = false,
+	elem: ?*RuleschssaType = None,
+	fields: List<(*RuleschssaType, i64)> = [],
+	count: i64 = 0,
+	pointer: ?*RuleschssaType = None, // the type *T, once it was asked for
+}
+
+// A RuleschssaSym is a symbol, or a variable of the function.
+struct RuleschssaSym {
+	id: int,
+	name: string,
+	local: bool = false,
+	abi: int = 1,
+	rodata: bool = false, // in the section of read-only data
+	length: i64 = 0,
+	zero: bool = false, // all of its bytes are 0
+	data: List<u8> = [], // its first bytes
+	points: List<(i64, bool, i64, *RuleschssaSym)> = [], // its relocations: offset, whether it is an address, what is added, and the target
+	describes: ?RuleschssaDescribes = None, // the type whose descriptor it is
+	itab: ?(bool, bool) = None, // of a table of methods: whether its type is direct, and comparable
+}
+
+struct RuleschssaDescribes {
+	pointer: bool,
+	direct: bool,
+	comparable: bool,
+	numbers: Map<string, i64>,
+	gcdata: *RuleschssaSym,
+	elem: ?*RuleschssaSym,
+	elemAt: i64,
+	fields: List<(string, i64, *RuleschssaType)>, // of the runtime's type of descriptors
+}
+
+enum RuleschssaAux {
+	@default Nothing,
+	Sym(*RuleschssaSym),
+	OfType(*RuleschssaType),
+	Call(?*RuleschssaSym),
+	Text(string),
+	Bounds(List<i64>),
+	Other(string),
+}
+
+// The marks of a position: whether a debugger may stop there.
+const ruleschssaMarkDefault = 0;
+const ruleschssaMarkIs = 1;
+const ruleschssaMarkNot = 2;
+
+struct RuleschssaPos {
+	file: int = 0,
+	line: int = 0,
+	mark: int = 2,
+}
+
+struct RuleschssaValue {
+	id: int,
+	op: *RuleschssaOp,
+	typ: *RuleschssaType,
+	auxInt: i64 = 0,
+	aux: RuleschssaAux = Nothing,
+	args: List<*RuleschssaValue> = [],
+	uses: int = 0,
+	block: *RuleschssaBlock,
+	pos: RuleschssaPos = RuleschssaPos(),
+}
+
+struct RuleschssaBlock {
+	id: int,
+	kind: string,
+	likely: int = 0, // 1: the first way out, -1: the second
+	auxInt: i64 = 0,
+	aux: RuleschssaAux = Nothing,
+	controls: List<*RuleschssaValue> = [],
+	to: List<(*RuleschssaBlock, int)> = [], // where it goes, and which way in that is there
+	from: List<(*RuleschssaBlock, int)> = [],
+	values: List<*RuleschssaValue> = [],
+	pos: RuleschssaPos = RuleschssaPos(),
+}
+
+struct RuleschssaFunc {
+	name: string,
+	pass: string,
+	machine: string, // "ARM64" or "AMD64"
+	blocks: List<*RuleschssaBlock> = [],
+	next: int = 0, // the number of the next new value, when free is empty
+	fresh: int = 1 << 60, // numbers from here on are not the compiler's
+	free: List<int> = [], // numbers to give out again, the first one first
+	typ: Map<string, *RuleschssaType> = {}, // the common types, by their names in rules
+	types: List<*RuleschssaType> = [],
+	syms: List<*RuleschssaSym> = [],
+	zerobase: ?*RuleschssaSym = None,
+	abi: int = 1,
+	ops: Map<string, *RuleschssaOp> = {},
+	nest: ?*RuleschgraphNest = None, // worked out when a rule asks
+}
+
+impl RuleschssaType {
+	fn isInteger(self) bool {
+		return ["int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64", "int", "uint", "uintptr"].contains(self.kind);
+	}
+
+	fn isSigned(self) bool { return ["int8", "int16", "int32", "int64", "int"].contains(self.kind); }
+
+	fn isFloat(self) bool { return self.kind == "float32" || self.kind == "float64"; }
+
+	fn isPtrShaped(self) bool { return ["ptr", "unsafe.Pointer", "map", "chan", "func"].contains(self.kind); }
+
+	// isMemory holds for memory, and for a pair or results that end in it.
+	fn isMemory(self) bool {
+		return self.kind == "mem" || (self.kind == "tuple" || self.kind == "results") && self.fields.last().map(f => f.0.kind == "mem").unwrap(false);
+	}
+}
+
+impl RuleschssaFunc {
+	// pointerTo is the type *T. There is one of each.
+	fn pointerTo(&self, t: *RuleschssaType) *RuleschssaType {
+		if val Some(p) = t.pointer {
+			return p;
+		}
+		val p = &RuleschssaType(id: len(self.types), name: "*" + t.name, kind: "ptr", same: len(self.types), size: 8, align: 8, ssa: true, pointers: true, elem: Some(t));
+		self.types.push(p);
+		t.pointer = Some(p);
+		return p;
+	}
+
+	// tuple is the type of a pair of results.
+	fn tuple(&self, a: *RuleschssaType, b: *RuleschssaType) *RuleschssaType {
+		val t = &RuleschssaType(id: len(self.types), name: a.name + "," + b.name, kind: "tuple", same: len(self.types), fields: [(a, 0), (b, 0)]);
+		self.types.push(t);
+		return t;
+	}
+
+	// stringSym is the symbol of a constant text: one for each text.
+	fn stringSym(&self, s: string) *RuleschssaSym {
+		val name = "go:string." + s;
+		if val Some(x) = self.syms.find(x => x.name == name) {
+			return x;
+		}
+		val x = &RuleschssaSym(id: len(self.syms), name: name, rodata: true, length: i64(len(s)), data: List<u8>(s));
+		self.syms.push(x);
+		return x;
+	}
+
+	// typeNamed is the type of a result as the tables of operations write
+	// it: a common one, or a pair in parentheses.
+	fn typeNamed(&self, s: string) Result<*RuleschssaType, string> {
+		if val Some(pair) = s.cutPrefix("(") {
+			val a, b = pair.trimSuffix(")").cut(",").okOr(s)?;
+			return Ok(self.tuple(self.typeNamed(a)?, self.typeNamed(b)?));
+		}
+		return self.typ.get(s).okOr(`no type ${s}`);
+	}
+
+	fn op(self, name: string) *RuleschssaOp { self.ops.get(name).expect(name) }
+
+	// add makes a new value at the end of a block.
+	fn add(&self, b: *RuleschssaBlock, op: *RuleschssaOp, typ: *RuleschssaType, pos: RuleschssaPos) *RuleschssaValue {
+		var id = self.next;
+		if len(self.free) > 0 {
+			id = self.free[0];
+			self.free = self.free[1:];
+		} else {
+			self.next++;
+		}
+		val at = RuleschssaPos(...pos, mark: if ruleschssaNoMark.contains(op.name) { ruleschssaMarkNot } else { pos.mark });
+		val v = &RuleschssaValue(id: id, op: op, typ: typ, block: b, pos: at);
+		b.values.push(v);
+		return v;
+	}
+
+	// show writes the function down: two functions with one text are alike.
+	fn show(self) string {
+		var out = text.Builder();
+		for b in self.blocks {
+			out.addLine(`b${b.id}`);
+			for v in b.values {
+				out.addLine("  " + v.show());
+			}
+			out.addLine(b.show());
+		}
+		return out.string();
+	}
+}
+
+impl RuleschssaAux {
+	fn show(self) string {
+		return match self {
+			Nothing => "",
+			Sym(s) => " {" + s.name + "}",
+			OfType(t) => " {" + t.name + "}",
+			Call(Some(s)) => " {call " + s.name + "}",
+			Call(None) => " {call}",
+			Text(s) => ` {"${s}"}`,
+			Bounds(l) => " {" + text.join(l.map(n => `${n}`), " ") + "}",
+			Other(s) => ` {${s}}`,
+		};
+	}
+
+	fn same(self, o: RuleschssaAux) bool {
+		return match (self, o) {
+			(Nothing, Nothing) => true,
+			(Sym(a), Sym(b)) => a == b,
+			(OfType(a), OfType(b)) => a == b,
+			(Call(Some(a)), Call(Some(b))) => a == b,
+			(Call(None), Call(None)) => true,
+			(Text(a), Text(b)) => a == b,
+			(Bounds(a), Bounds(b)) => `${a}` == `${b}`,
+			(Other(a), Other(b)) => a == b,
+			_ => false,
+		};
+	}
+}
+
+impl RuleschssaValue {
+	fn show(self) string {
+		val number = match self.op.aux {
+			"Float32" | "Float64" => ` [${math.f64FromBits(u64(self.auxInt))}]`,
+			"Bool" => ` [${self.auxInt != 0}]`,
+			"Int8" | "Int16" | "Int32" | "Int64" => ` [${self.auxInt}]`,
+			_ => if self.auxInt != 0 { ` [${self.auxInt}]` } else { "" },
+		};
+		return `v${self.id} = ${self.op.name} <${self.typ.name}>${self.aux.show()}${number}${text.join(self.args.map(a => ` v${a.id}`), "")}`;
+	}
+
+	// reset makes it a value of another operation without arguments. Its
+	// type stays.
+	fn reset(&self, op: *RuleschssaOp) {
+		for a in self.args {
+			a.uses--;
+		}
+		self.args = [];
+		self.op = op;
+		self.auxInt = 0;
+		self.aux = Nothing;
+	}
+
+	fn addArg(&self, a: *RuleschssaValue) {
+		self.args.push(a);
+		a.uses++;
+	}
+
+	fn setArg(&self, i: int, a: *RuleschssaValue) {
+		self.args[i].uses--;
+		self.args[i] = a;
+		a.uses++;
+	}
+
+	// removable reports whether it can go when nothing uses it.
+	fn removable(self) bool {
+		return self.typ.kind != "void" && !self.op.nilCheck && !self.typ.isMemory() && !self.op.sideEffects;
+	}
+
+	// memory is its argument that is memory: the last one, if any.
+	fn memory(self) ?*RuleschssaValue {
+		return self.args.last().filter(a => a.typ.isMemory());
+	}
+}
+
+impl RuleschssaBlock {
+	fn show(self) string {
+		val number = if self.auxInt != 0 { ` [${self.auxInt}]` } else { "" };
+		val likely = if self.likely > 0 { " (likely)" } else if self.likely < 0 { " (unlikely)" } else { "" };
+		return `${self.kind}${self.aux.show()}${number}${text.join(self.controls.map(c => ` v${c.id}`), "")} ->${text.join(self.to.map(e => ` b${e.0.id}`), "")}${likely}`;
+	}
+
+	fn setControls(&self, l: List<*RuleschssaValue>) {
+		for c in self.controls {
+			c.uses--;
+		}
+		self.controls = l;
+		for c in l {
+			c.uses++;
+		}
+	}
+
+	// exchange makes the first way out the second.
+	fn exchange(&self) {
+		val a, b = self.to[0], self.to[1];
+		self.to = [b, a];
+		a.0.from[a.1] = (self, 1);
+		b.0.from[b.1] = (self, 0);
+		self.likely = -self.likely;
+	}
+}
+
+// Operations at which a debugger never stops.
+const ruleschssaNoMark = ["Copy", "Phi", "VarDef", "VarLive", "Unknown", "FwdRef", "Arg", "ArgIntReg", "ArgFloatReg"];

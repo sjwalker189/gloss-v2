@@ -1,0 +1,835 @@
+// Copyright 2015 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The functions that the code in a rule calls, chapter 4.7, written again
+// for the second engine.
+
+import std.math;
+import std.math.bits;
+
+// ruleschhelpNumMethod is a method of a number that packs others.
+fn ruleschhelpNumMethod(n: i64, kind: string, name: string, args: List<RuleschcodeVal>) Result<RuleschcodeVal, string> {
+	val flag = (i: int) => n >> i & 1 == 1;
+	match kind + "." + name {
+		"valAndOff.val" => return Ok(Num(n >> 32, "i32")),
+		"valAndOff.val64" => return Ok(Num(n >> 32, "i64")),
+		"valAndOff.val16" => return Ok(Num(i64(i16(n >> 32)), "i16")),
+		"valAndOff.val8" => return Ok(Num(i64(i8(n >> 32)), "i8")),
+		"valAndOff.off" => return Ok(Num(i64(i32(n)), "i32")),
+		"valAndOff.off64" => return Ok(Num(i64(i32(n)), "i64")),
+		"valAndOff.canAdd32" | "valAndOff.canAdd64" => {
+			val sum = i64(i32(n)) + args[0].num()?;
+			return Ok(Truth(sum == i64(i32(sum))));
+		}
+		"valAndOff.addOffset32" | "valAndOff.addOffset64" => return Ok(ruleschhelpPack(n >> 32, i64(i32(n)) + args[0].num()?)),
+		"bitField.lsb" => return Ok(Num(n >> 8 & 0xff, "i64")),
+		"bitField.width" => return Ok(Num(n & 0xff, "i64")),
+		_ => {},
+	}
+	if kind != "flags" {
+		return Err(`the method ${name} of a number`);
+	}
+	val negative, zero, carry, over = flag(0), flag(1), flag(2), flag(3);
+	return Ok(Truth(match name {
+		"eq" => zero,
+		"ne" => !zero,
+		"lt" => negative != over,
+		"le" => zero || negative != over,
+		"gt" => !zero && negative == over,
+		"ge" => negative == over,
+		"ult" => !carry,
+		"ule" => zero || !carry,
+		"ugt" => !zero && carry,
+		"uge" => carry,
+		"ltNoov" => negative,
+		"leNoov" => zero || negative,
+		"gtNoov" => !zero && !negative,
+		"geNoov" => !negative,
+		_ => return Err(`the condition ${name} of flags`),
+	}));
+}
+
+fn ruleschhelpPack(high: i64, low: i64) RuleschcodeVal {
+	return Num(high << 32 | i64(u32(low)), "valAndOff");
+}
+
+// ruleschhelpAgain reports whether a value can be made again: its operation
+// can, and all its arguments are always in their registers.
+fn ruleschhelpAgain(v: *RuleschssaValue) bool {
+	return v.op.again && v.args.all(a => a.op.fixed);
+}
+
+fn ruleschhelpFlagsOf(negative: bool, zero: bool, carry: bool, over: bool) RuleschcodeVal {
+	return Num(i64(if negative { 1 } else { 0 }) | i64(if zero { 2 } else { 0 }) | i64(if carry { 4 } else { 0 }) | i64(if over { 8 } else { 0 }), "flags");
+}
+
+fn ruleschhelpOneBit(n: i64) bool { return n & (n - 1) == 0 && n != 0; }
+
+impl RuleschcodeScope {
+	fn known(&self, name: string) Result<*RuleschssaOp, string> {
+		return self.f.ops.get(name).okOr(`no operation ${name}`);
+	}
+
+	// make is a new value in the block of another.
+	fn make(&self, near: *RuleschssaValue, op: string, typ: *RuleschssaType, args: List<*RuleschssaValue>, number: i64 = 0, aux: RuleschssaAux = Nothing) Result<*RuleschssaValue, string> {
+		val v = self.f.add(near.block, self.known(op)?, typ, near.pos);
+		v.auxInt = number;
+		v.aux = aux;
+		for a in args {
+			v.addArg(a);
+		}
+		return Ok(v);
+	}
+
+	fn helper(&self, f: string, args: List<RuleschcodeVal>) Result<RuleschcodeVal, string> {
+		val num = (i: int) => args.get(i).okOr(`${f} needs more`).andThen((a: RuleschcodeVal) => a.num());
+		val value = (i: int) => args.get(i).okOr(`${f} needs more`).andThen((a: RuleschcodeVal) => a.value());
+		val typ = (i: int) => args.get(i).okOr(`${f} needs more`).andThen((a: RuleschcodeVal) => a.typ());
+		val sym = (i: int) => args.get(i).okOr(`${f} needs more`).andThen((a: RuleschcodeVal) => a.sym());
+		val truth = (b: bool) => {
+			val out: Result<RuleschcodeVal, string> = Ok(Truth(b));
+			return out;
+		};
+		val width = if val Some(Num(_, k)) = args.first() { ruleschcodeWidth(k) } else { 64 };
+		match f {
+			"min" => return Ok(if ruleschcodeLess(args[1], args[0])? { args[1] } else { args[0] }),
+			"max" => return Ok(if ruleschcodeLess(args[0], args[1])? { args[1] } else { args[0] }),
+			"len" => return if val Words(s) = args[0] { Ok(Num(i64(len(s)), "i64")) } else { Err("len") },
+			// Numbers.
+			"isPowerOfTwo" => {
+				val n = num(0)?;
+				val big = if val Num(_, "u64") = args[0] { n != 0 } else { n > 0 };
+				return truth(big && n & (n - 1) == 0);
+			}
+			"oneBit" => {
+				// (In the width of its type: -128 has one bit as an i8.)
+				val n = u64(num(0)?) << u64(64 - width);
+				return truth(n != 0 && n & (n - 1) == 0);
+			}
+			"log8" | "log16" | "log32" | "log64" | "log8u" | "log16u" | "log32u" | "log64u" => {
+				val low = u64(num(0)?) & (^u64(0) >> u64(64 - width));
+				return Ok(Num(i64(bits.bitLength(low)) - 1, "i64"));
+			}
+			"nlz8" | "nlz16" | "nlz32" | "nlz64" => {
+				val low = u64(num(0)?) & (^u64(0) >> u64(64 - width));
+				return Ok(Num(i64(width - bits.bitLength(low)), "i64"));
+			}
+			"ntz8" | "ntz16" | "ntz32" | "ntz64" => {
+				val n = u64(num(0)?);
+				return Ok(Num(i64(min(width, bits.trailingZeros(n))), "i64"));
+			}
+			"is32Bit" => return truth(num(0)? == i64(i32(num(0)?))),
+			"is16Bit" => return truth(num(0)? == i64(i16(num(0)?))),
+			"is8Bit" => return truth(num(0)? == i64(i8(num(0)?))),
+			"isU8Bit" => return truth(num(0)? == i64(u8(num(0)?))),
+			"isU16Bit" => return truth(num(0)? == i64(u16(num(0)?))),
+			"isU32Bit" => return truth(num(0)? == i64(u32(num(0)?))),
+			"is12Bit" => return truth(-(1 << 11) <= num(0)? && num(0)? < 1 << 11),
+			"isU12Bit" => return truth(0 <= num(0)? && num(0)? < 1 << 12),
+			"is20Bit" => return truth(-(1 << 19) <= num(0)? && num(0)? < 1 << 19),
+			"uaddOvf" => return truth(u64(num(0)?) + u64(num(1)?) < u64(num(0)?)),
+			"b2i" | "bool2int" => return Ok(Num(if args[0].truth()? { 1 } else { 0 }, "i64")),
+			"b2i32" => return Ok(Num(if args[0].truth()? { 1 } else { 0 }, "i32")),
+			"rotateLeft32" => return Ok(Num(i64(bits.rotateLeft(u32(num(0)?), int(num(1)?))), "i64")),
+			"rotateRight64" => return Ok(Num(i64(bits.rotateLeft(u64(num(0)?), -int(num(1)?))), "i64")),
+			"bitsAdd64" => {
+				val sum, carry = bits.add64(u64(num(0)?), u64(num(1)?), u64(num(2)?));
+				return Ok(Record({"sum": Num(i64(sum), "i64"), "carry": Num(i64(carry), "i64")}));
+			}
+			"bitsMulU64" => {
+				val hi, lo = bits.mul64(u64(num(0)?), u64(num(1)?));
+				return Ok(Record({"hi": Num(i64(hi), "i64"), "lo": Num(i64(lo), "i64")}));
+			}
+			"bitsMulU32" => {
+				val product = u64(u32(num(0)?)) * u64(u32(num(1)?));
+				return Ok(Record({"hi": Num(i64(i32(product >> 32)), "i32"), "lo": Num(i64(i32(product)), "i32")}));
+			}
+			"modularMultiplicativeInverse" => return Ok(Num(i64(ruleschnumInverse(u64(num(0)?))), "u64")),
+			"reciprocalExact32" => return if val Float(x, _) = args[0] { truth(ruleschhelpReciprocal(u64(math.f32Bits(f32(x))), 8, 23)) } else { Err(f) },
+			"reciprocalExact64" => return if val Float(x, _) = args[0] { truth(ruleschhelpReciprocal(math.f64Bits(x), 11, 52)) } else { Err(f) },
+			"makeValAndOff" => return Ok(ruleschhelpPack(num(0)?, num(1)?)),
+			"validVal" => return truth(num(0)? == i64(i32(num(0)?))),
+			"addFlags32" | "addFlags64" => {
+				val x, y = num(0)?, num(1)?;
+				val sum = ruleschcodeFit(x + y, if f == "addFlags32" { "i32" } else { "i64" });
+				val carry = if f == "addFlags32" { u32(sum) < u32(x) } else { u64(sum) < u64(x) };
+				return Ok(ruleschhelpFlagsOf(sum < 0, sum == 0, carry, x >= 0 && y >= 0 && sum < 0 || x < 0 && y < 0 && sum >= 0));
+			}
+			"subFlags32" | "subFlags64" => {
+				val x, y = num(0)?, num(1)?;
+				val less = ruleschcodeFit(x - y, if f == "subFlags32" { "i32" } else { "i64" });
+				val carry = if f == "subFlags32" { u32(y) <= u32(x) } else { u64(y) <= u64(x) };
+				return Ok(ruleschhelpFlagsOf(less < 0, less == 0, carry, x >= 0 && y < 0 && less < 0 || x < 0 && y >= 0 && less >= 0));
+			}
+			"logicFlags32" | "logicFlags64" => return Ok(ruleschhelpFlagsOf(num(0)? < 0, num(0)? == 0, false, false)),
+			"isARM64bitcon" => return truth(ruleschnumBitcon(u64(num(0)?))),
+			"isARM64addcon" => {
+				val n = num(0)?;
+				return truth(n >= 0 && (if n & 0xfff == 0 { n >> 12 } else { n }) <= 0xfff);
+			}
+			"armBFAuxInt" => {
+				val low, wide = num(0)?, num(1)?;
+				return if low < 0 || low > 63 || wide < 1 || low + wide > 64 { Err(`a bit field of ${wide} bits from ${low}`) } else { Ok(Num(wide | low << 8, "bitField")) };
+			}
+			"isARM64BFMask" | "arm64BFWidth" => {
+				val by = f == "arm64BFWidth";
+				val mask, shift = num(if by { 0 } else { 1 })?, num(if by { 1 } else { 2 })?;
+				val m = i64(u64(mask) >> u64(shift));
+				val ones = i64(bits.trailingZeros(u64(^m)));
+				return if by { Ok(Num(ones, "i64")) } else { truth(m != 0 && m + 1 > 0 && m & (m + 1) == 0 && ones + num(0)? < 64) };
+			}
+			"amd64CapAVXShift" => return Ok(Num(if u64(num(0)?) > 255 { 255 } else { num(0)? }, "u8")),
+			"arm64ConditionalParamsAuxInt" | "arm64ConditionalParamsAuxIntWithValue" => {
+				val o = match args[0] {
+					Op(o) => o,
+					_ => return Err(f),
+				};
+				return Ok(Params(o, num(1)?, if len(args) > 2 { num(2)? } else { 0 }, len(args) > 2));
+			}
+			// Division.
+			"umagicOK8" | "umagicOK16" | "umagicOK32" | "umagicOK64" | "udivisibleOK8" | "udivisibleOK16" | "udivisibleOK32" | "udivisibleOK64" => {
+				val low = u64(num(0)?) << u64(64 - width);
+				return truth(low & (low - 1) != 0);
+			}
+			"smagicOK8" | "smagicOK16" | "smagicOK32" | "smagicOK64" | "sdivisibleOK8" | "sdivisibleOK16" | "sdivisibleOK32" | "sdivisibleOK64" => return truth(num(0)? > 0 && !ruleschhelpOneBit(num(0)?)),
+			"umagic8" | "umagic16" | "umagic32" | "umagic64" => {
+				val r = ruleschnumUmagic(width, u64(num(0)?) << u64(64 - width) >> u64(64 - width));
+				return Ok(Record({"m": Num(i64(r.0), "u64"), "s": Num(i64(r.1), "i64")}));
+			}
+			"smagic8" | "smagic16" | "smagic32" | "smagic64" => {
+				val r = ruleschnumSmagic(width, u64(num(0)?));
+				return Ok(Record({"m": Num(i64(r.0), "u64"), "s": Num(i64(r.1), "i64")}));
+			}
+			"udivisible8" | "udivisible16" | "udivisible32" | "udivisible64" => {
+				val r = ruleschnumUdivisible(width, u64(num(0)?) << u64(64 - width) >> u64(64 - width));
+				return Ok(Record({"k": Num(i64(r.0), "i64"), "m": Num(i64(r.1), "u64"), "max": Num(i64(r.2), "u64")}));
+			}
+			"sdivisible8" | "sdivisible16" | "sdivisible32" | "sdivisible64" => {
+				val r = ruleschnumSdivisible(width, u64(num(0)?));
+				return Ok(Record({"k": Num(i64(r.0), "i64"), "m": Num(i64(r.1), "u64"), "a": Num(i64(r.2), "u64"), "max": Num(i64(r.3), "u64")}));
+			}
+			// Types.
+			"is8BitInt" => return truth((typ(0)?).isInteger() && (typ(0)?).size == 1),
+			"is16BitInt" => return truth((typ(0)?).isInteger() && (typ(0)?).size == 2),
+			"is32BitInt" => return truth((typ(0)?).isInteger() && (typ(0)?).size == 4),
+			"is64BitInt" => return truth((typ(0)?).isInteger() && (typ(0)?).size == 8),
+			"is32BitFloat" => return truth((typ(0)?).kind == "float32"),
+			"is64BitFloat" => return truth((typ(0)?).kind == "float64"),
+			"isPtr" => return truth((typ(0)?).isPtrShaped()),
+			"canSSA" => return if (typ(0)?).size < 0 { Err(`the size of ${(typ(0)?).name}`) } else { truth((typ(0)?).ssa) },
+			"registerizable" => {
+				val t = typ(1)?;
+				return truth(t.isPtrShaped() || t.isFloat() || t.kind == "bool" || t.isInteger());
+			}
+			"copyCompatibleType" => return ruleschhelpAlike(typ(0)?, typ(1)?).map(b => {
+				val out: RuleschcodeVal = Truth(b);
+				return out;
+			}),
+			// The machine.
+			"canLoadUnaligned" | "canRotate" | "isInlinableMemclr" => return truth(f != "isInlinableMemclr" || num(1)? >= 0),
+			"hasSmallRotate" => return truth(self.f.machine == "AMD64"),
+			"canMulStrengthReduce" | "canMulStrengthReduce32" => return truth(ruleschnumRecipe(self.f.machine, num(1)?).isSome()),
+			"mulStrengthReduce" | "mulStrengthReduce32" => {
+				val r = ruleschnumRecipe(self.f.machine, num(2)?).okOr(f)?;
+				return Ok(Value(self.follow(r, value(0)?, value(1)?)?));
+			}
+			"rewriteCondSelectIntoMath" => {
+				val op = if val Op(o) = args[1] { o.name } else { "" };
+				return truth(ruleschhelpSelectIsMath(self.f.machine, op, num(2)?));
+			}
+			"addToSub" => return if val Op(o) = args[0] { Ok(Op(self.known(o.name.replace("Add", "Sub"))?)) } else { Err(f) },
+			"arm64Negate" => return if val Op(o) = args[0] { Ok(Op(self.known(ruleschhelpNegate(o.name)?)?)) } else { Err(f) },
+			"arm64Invert" => return if val Op(o) = args[0] { Ok(Op(self.known(ruleschhelpMirror(o.name)?)?)) } else { Err(f) },
+			"ccARM64Eval" => {
+				var name = if val Op(o) = args[0] { o.name } else { return Err(f) };
+				var flags = value(1)?;
+				for flags.op.name == "InvertFlags" {
+					name = ruleschhelpMirror(name)?;
+					flags = flags.args[0];
+				}
+				if flags.op.name != "FlagConstant" || name.endsWith("F") {
+					return Ok(Num(0, "i64"));
+				}
+				val holds = (ruleschhelpNumMethod(flags.auxInt, "flags", ruleschhelpConditions.get(name).okOr(name)?, [])?).truth()?;
+				return Ok(Num(if holds { 1 } else { -1 }, "i64"));
+			}
+			"makeJumpTableSym" => {
+				val s = &RuleschssaSym(id: len(self.f.syms), name: `${self.f.name}.jump${self.b.id}`);
+				self.f.syms.push(s);
+				return Ok(Aux(Sym(s)));
+			}
+			// Values.
+			"shiftIsBounded" => return truth((value(0)?).auxInt != 0),
+			"isNonNegative" => return truth(ruleschhelpNotNegative(value(0)?)),
+			"isConstZero" => return truth(ruleschhelpIsZero(value(0)?)),
+			"isSamePtr" => return truth(ruleschhelpSamePointer(value(0)?, value(1)?)),
+			"disjoint" => return truth(ruleschhelpDisjoint(value(0)?, num(1)?, value(2)?, num(3)?)),
+			"isStackPtr" => {
+				var v = value(0)?;
+				for v.op.name == "OffPtr" || v.op.name == "AddPtr" {
+					v = v.args[0];
+				}
+				return truth(v.op.name == "SP" || v.op.name == "LocalAddr");
+			}
+			"isVolatile" => {
+				var v = value(0)?;
+				for ["OffPtr", "AddPtr", "PtrIndex", "Copy", "SelectNAddr"].contains(v.op.name) {
+					v = v.args[0];
+				}
+				return truth(v.op.name == "SP");
+			}
+			"flagArg" => {
+				val v = value(0)?;
+				return Ok(if len(v.args) != 1 || v.args[0].typ.kind != "flags" { Nothing } else { Value(v.args[0]) });
+			}
+			"canonLessThan" => {
+				val x, y = value(0)?, value(1)?;
+				if x.op != y.op {
+					return truth(x.op.number < y.op.number);
+				}
+				if x.pos.file != y.pos.file || x.pos.line != y.pos.line {
+					return truth(x.pos.file < y.pos.file || x.pos.file == y.pos.file && x.pos.line < y.pos.line);
+				}
+				if max(x.id, y.id) >= self.f.fresh {
+					return Err("the numbers of new values decide");
+				}
+				return truth(x.id < y.id);
+			}
+			"zeroUpper32Bits" | "zeroUpper48Bits" | "zeroUpper56Bits" => {
+				val kept = if f == "zeroUpper32Bits" { 32 } else if f == "zeroUpper48Bits" { 16 } else { 8 };
+				return truth(ruleschhelpClearAbove(self.f.machine, value(0)?, int(num(1)?), kept));
+			}
+			"canMergeLoad" => return ruleschhelpCanMerge(value(0)?, value(1)?).map(b => {
+				val out: RuleschcodeVal = Truth(b);
+				return out;
+			}),
+			"canMergeLoadClobber" => {
+				val target, load, x = value(0)?, value(1)?, value(2)?;
+				val turns = x.uses == 2 && x.op.name == "Phi" && len(x.args) == 2 && (x.args[0] == target || x.args[1] == target) && target.uses == 1;
+				if !turns && x.uses > 1 {
+					return truth(false);
+				}
+				val nest = self.nestOf();
+				if nest.depth(target.block.id) > nest.depth(x.block.id) {
+					return truth(false);
+				}
+				return ruleschhelpCanMerge(target, load).map(b => {
+					val out: RuleschcodeVal = Truth(b);
+					return out;
+				});
+			}
+			"sequentialAddresses" => {
+				val x, y, n = value(0)?, value(1)?, num(2)?;
+				if x == y && n == 0 {
+					return truth(true);
+				}
+				if y.op.name != "LEAQ1" || len(x.args) < 2 {
+					return truth(false);
+				}
+				val pair = x.args[0] == y.args[0] && x.args[1] == y.args[1] || x.args[0] == y.args[1] && x.args[1] == y.args[0];
+				val plain = x.op.name == "ADDQ" && y.auxInt == n && y.aux.same(Nothing);
+				return truth(pair && (plain || x.op.name == "LEAQ1" && y.auxInt == x.auxInt + n && x.aux.same(y.aux)));
+			}
+			// What changes something.
+			"clobber" => {
+				for i in len(args) {
+					(value(i)?).reset(self.known("Invalid")?);
+				}
+				return truth(true);
+			}
+			"clobberIfDead" => {
+				val v = value(0)?;
+				if v.uses == 1 {
+					v.reset(self.known("Invalid")?);
+				}
+				return truth(true);
+			}
+			"resetCopy" => {
+				(value(0)?).reset(self.known("Copy")?);
+				(value(0)?).addArg(value(1)?);
+				return truth(true);
+			}
+			"setPos" => {
+				if val At(p) = args[1] {
+					(value(0)?).pos = p;
+				}
+				return truth(true);
+			}
+			"flagify" => {
+				val v = value(0)?;
+				val pair = self.f.tuple(v.typ, self.f.typeNamed("flags")?);
+				val inner = self.f.add(v.block, self.known(v.op.name + "flags")?, pair, RuleschssaPos(...v.pos, mark: ruleschssaMarkNot));
+				inner.auxInt = v.auxInt;
+				inner.aux = v.aux;
+				for a in v.args {
+					inner.addArg(a);
+				}
+				v.reset(self.known("Select0")?);
+				v.addArg(inner);
+				return truth(true);
+			}
+			"warnRule" | "logLargeCopy_" => return truth(true),
+			"devirtLECall" => {
+				val v = value(0)?;
+				v.op = self.known("StaticLECall")?;
+				v.aux = Call(sym(1)?);
+				v.args[0].uses--;
+				v.args = v.args[1:];
+				return Ok(Value(v));
+			}
+			"imakeOfStructMake" => {
+				val v = value(0)?;
+				val data = v.args[1].args.find(a => a.typ.size > 0).okOr(f)?;
+				return Ok(Value(self.make(v, "IMake", v.typ, [v.args[0], data])?));
+			}
+			"rewriteStructLoad" => {
+				val v = value(0)?;
+				var parts: List<*RuleschssaValue> = [];
+				for field in v.typ.fields {
+					val at = self.make(v, "OffPtr", self.f.pointerTo(field.0), [v.args[0]], field.1)?;
+					parts.push(self.make(v, "Load", field.0, [at, v.args[1]])?);
+				}
+				v.reset(self.known("StructMake")?);
+				for p in parts {
+					v.addArg(p);
+				}
+				return Ok(Value(v));
+			}
+			"rewriteStructStore" => {
+				val v = value(0)?;
+				var memory = v.args[2];
+				for i, field in v.args[1].typ.fields {
+					val at = self.make(v, "OffPtr", self.f.pointerTo(field.0), [v.args[0]], field.1)?;
+					memory = self.make(v, "Store", self.f.typeNamed("mem")?, [at, v.args[1].args[i], memory], 0, OfType(field.0))?;
+				}
+				return Ok(Value(memory));
+			}
+			// Symbols.
+			"mergeSym" => return Ok(match (sym(0)?, sym(1)?) {
+				(None, s) => if val Some(x) = s { Aux(Sym(x)) } else { Aux(Nothing) },
+				(Some(x), None) => Aux(Sym(x)),
+				_ => return Err("mergeSym of two symbols"),
+			}),
+			"canMergeSym" => return truth((sym(0)?).isNone() || (sym(1)?).isNone()),
+			"isSameCall" => {
+				val name = if val Words(s) = args[1] { s } else { "" };
+				return truth((sym(0)?).map(s => s.name) == Some(name));
+			}
+			"isMalloc" => {
+				val name = (sym(0)?).map(s => s.name).unwrap("");
+				return truth(name == "runtime.newobject" || ["runtime.mallocgcSmallNoScanSC", "runtime.mallocgcSmallScanNoHeaderSC", "runtime.mallocgcTinySC"].any(p => name.startsWith(p)));
+			}
+			"needRaceCleanup" => return truth(false),
+			"isInlinableMemmove_" => {
+				val n = num(2)?;
+				val small, most = if self.f.machine == "AMD64" { (i64(16), i64(1023)) } else { (i64(64), i64(1024)) };
+				return truth(n <= small || n <= most && ruleschhelpDisjoint(value(0)?, n, value(1)?, n));
+			}
+			"symIsRO" => return truth((sym(0)?).map(s => s.rodata && len(s.points) == 0).unwrap(false)),
+			"symIsROZero" => return truth((sym(0)?).map(s => s.rodata && len(s.points) == 0 && s.zero).unwrap(false)),
+			"read8" | "read16" | "read32" | "read64" => return ruleschhelpReadSym((sym(0)?).okOr(f)?, num(1)?, int.parse(f[4:]).unwrap(8) / 8),
+			"isDictArgSym" => return truth((sym(0)?).map(s => s.local && s.name == ".dict").unwrap(false)),
+			"isFixedLoad" => return ruleschhelpFixed(value(0)?, (sym(1)?).okOr(f)?, num(2)?).map(x => {
+				val out: RuleschcodeVal = Truth(x.isSome());
+				return out;
+			}),
+			"rewriteFixedLoad" => {
+				val v = value(0)?;
+				match (ruleschhelpFixed(v, (sym(1)?).okOr(f)?, num(3)?)?).okOr(f)? {
+					Address(s) => {
+						v.reset(self.known("Addr")?);
+						v.aux = Sym(s);
+						v.addArg(value(2)?);
+					}
+					Constant(op, n) => {
+						v.reset(self.known(op)?);
+						v.auxInt = n;
+					}
+				}
+				return Ok(Value(v));
+			}
+			"isDirectAndComparableType" => return truth(ruleschhelpDirectType(value(0)?)),
+			"isDirectAndComparableIface" => return truth(ruleschhelpDirectTable(value(0)?, 9)),
+			"PanicBoundsC" => return Ok(Aux(Bounds([num(0)?]))),
+			"PanicBoundsCC" => return Ok(Aux(Bounds([num(0)?, num(1)?]))),
+			_ => return Err(`the function ${f}`),
+		}
+	}
+
+	fn nestOf(&self) *RuleschgraphNest {
+		if val Some(n) = self.f.nest {
+			return n;
+		}
+		val g = ruleschgraphGraphOf(self.f);
+		val n = &ruleschgraphNestOf(&g);
+		self.f.nest = Some(n);
+		return n;
+	}
+}
+
+fn ruleschhelpAlike(a: *RuleschssaType, b: *RuleschssaType) Result<bool, string> {
+	if a.size < 0 || b.size < 0 {
+		return Err(`the size of ${a.name} or ${b.name}`);
+	}
+	if a.size != b.size {
+		return Ok(false);
+	}
+	if a.isInteger() {
+		return Ok(b.isInteger());
+	}
+	if a.isPtrShaped() {
+		return Ok(b.isPtrShaped());
+	}
+	return Ok(a.same == b.same);
+}
+
+fn ruleschhelpReciprocal(b: u64, exponent: int, mantissa: int) bool {
+	val e = b >> u64(mantissa) & (1 << u64(exponent) - 1);
+	return b & (1 << u64(mantissa) - 1) == 0 && e != 0 && e < 1 << u64(exponent) - 2;
+}
+
+fn ruleschhelpReadSym(s: *RuleschssaSym, at: i64, size: int) Result<RuleschcodeVal, string> {
+	var n: u64 = 0;
+	for i in size {
+		val p = at + i64(i);
+		// (What is outside is 0. It can only be asked for in dead code.)
+		if at < 0 || p >= s.length {
+			break;
+		}
+		val byte = s.data.get(int(p)).okOr(`the data of ${s.name}`)?;
+		n |= u64(byte) << u64(8 * i);
+	}
+	return Ok(Num(i64(n), ruleschhelpFmtKind(size)));
+}
+
+fn ruleschhelpFmtKind(size: int) string {
+	return match size {
+		1 => "u8",
+		2 => "u16",
+		4 => "u32",
+		_ => "u64",
+	};
+}
+
+const ruleschhelpConditions = Map<string, string>({"Equal": "eq", "NotEqual": "ne", "LessThan": "lt", "LessThanU": "ult", "GreaterThan": "gt", "GreaterThanU": "ugt", "LessEqual": "le", "LessEqualU": "ule", "GreaterEqual": "ge", "GreaterEqualU": "uge", "LessThanNoov": "ltNoov", "GreaterEqualNoov": "geNoov"});
+
+// The conditions of arm64: each, its opposite, and what it is when the two
+// that were compared are exchanged ("" if there is none).
+const ruleschhelpOpposites = [
+	("Equal", "NotEqual", "Equal"),
+	("NotEqual", "Equal", "NotEqual"),
+	("LessThan", "GreaterEqual", "GreaterThan"),
+	("LessThanU", "GreaterEqualU", "GreaterThanU"),
+	("LessEqual", "GreaterThan", "GreaterEqual"),
+	("LessEqualU", "GreaterThanU", "GreaterEqualU"),
+	("GreaterThan", "LessEqual", "LessThan"),
+	("GreaterThanU", "LessEqualU", "LessThanU"),
+	("GreaterEqual", "LessThan", "LessEqual"),
+	("GreaterEqualU", "LessThanU", "LessEqualU"),
+	("LessThanF", "NotLessThanF", "GreaterThanF"),
+	("NotLessThanF", "LessThanF", "NotGreaterThanF"),
+	("LessEqualF", "NotLessEqualF", "GreaterEqualF"),
+	("NotLessEqualF", "LessEqualF", "NotGreaterEqualF"),
+	("GreaterThanF", "NotGreaterThanF", "LessThanF"),
+	("NotGreaterThanF", "GreaterThanF", "NotLessThanF"),
+	("GreaterEqualF", "NotGreaterEqualF", "LessEqualF"),
+	("NotGreaterEqualF", "GreaterEqualF", "NotLessEqualF"),
+	("LessThanNoov", "GreaterEqualNoov", ""),
+	("GreaterEqualNoov", "LessThanNoov", ""),
+];
+
+fn ruleschhelpNegate(op: string) Result<string, string> {
+	return ruleschhelpOpposites.find(r => r.0 == op).map(r => r.1).okOr(`the opposite of ${op}`);
+}
+
+fn ruleschhelpMirror(op: string) Result<string, string> {
+	return ruleschhelpOpposites.find(r => r.0 == op && r.2 != "").map(r => r.2).okOr(`${op} the other way round`);
+}
+
+// ruleschhelpSelectIsMath: whether x + c*b is better than a choice between x
+// and x + c by the truth value b.
+fn ruleschhelpSelectIsMath(machine: string, op: string, c: i64) bool {
+	val base = op.trimEndChars("0123456789");
+	if machine == "AMD64" {
+		return c == 1 || base == "Add" && [2, 4, 8].contains(int(c));
+	}
+	return match base {
+		"Add" => c != 1 && u64(c) != 0 && ruleschhelpOneBit(c),
+		"Sub" | "And" | "Or" | "Xor" => ruleschhelpOneBit(c),
+		_ => c == 1,
+	};
+}
+
+// ruleschhelpNotNegative: whether a value is known to be 0 or more.
+fn ruleschhelpNotNegative(v: *RuleschssaValue) bool {
+	val name = v.op.name;
+	match name {
+		"Const64" => return v.auxInt >= 0,
+		"Const32" => return i32(v.auxInt) >= 0,
+		"Const16" => return i16(v.auxInt) >= 0,
+		"Const8" => return i8(v.auxInt) >= 0,
+		"StringLen" | "SliceLen" | "SliceCap" => return true,
+		"Rsh64Ux64" | "Rsh32Ux64" => return v.args[1].op.name == "Const64" && v.args[1].auxInt > 0,
+		"Rsh64x64" | "Rsh32x64" | "Rsh8x64" | "Rsh16x64" | "Rsh32x32" | "Rsh64x32" => return ruleschhelpNotNegative(v.args[0]),
+		_ => {},
+	}
+	if name.startsWith("ZeroExt") || name.startsWith("Ctz") || name.startsWith("BitLen") {
+		return true;
+	}
+	if name.startsWith("SignExt") && name != "SignExt8to16" {
+		return ruleschhelpNotNegative(v.args[0]);
+	}
+	return match name.trimEndChars("0123456789") {
+		"And" => ruleschhelpNotNegative(v.args[0]) || ruleschhelpNotNegative(v.args[1]),
+		"Mod" | "Div" | "Or" | "Xor" => ruleschhelpNotNegative(v.args[0]) && ruleschhelpNotNegative(v.args[1]),
+		_ => false,
+	};
+}
+
+fn ruleschhelpIsZero(v: *RuleschssaValue) bool {
+	return match v.op.name {
+		"ConstNil" => true,
+		"Const64" | "Const32" | "Const16" | "Const8" | "ConstBool" | "Const32F" | "Const64F" => v.auxInt == 0,
+		"StringMake" | "IMake" | "ComplexMake" | "SliceMake" => v.args.all(a => ruleschhelpIsZero(a)),
+		"StringPtr" | "StringLen" | "SlicePtr" | "SliceLen" | "SliceCap" | "ITab" | "IData" | "ComplexReal" | "ComplexImag" => ruleschhelpIsZero(v.args[0]),
+		_ => false,
+	};
+}
+
+// ruleschhelpSamePointer: whether two pointers are known to be equal.
+fn ruleschhelpSamePointer(p: *RuleschssaValue, q: *RuleschssaValue) bool {
+	if p == q {
+		return true;
+	}
+	var a, b = p, q;
+	if a.op != b.op {
+		for a.op.name == "OffPtr" && a.auxInt == 0 {
+			a = a.args[0];
+		}
+		for b.op.name == "OffPtr" && b.auxInt == 0 {
+			b = b.args[0];
+		}
+		if a == b {
+			return true;
+		}
+		if a.op != b.op {
+			return false;
+		}
+	}
+	return match a.op.name {
+		"OffPtr" => a.auxInt == b.auxInt && ruleschhelpSamePointer(a.args[0], b.args[0]),
+		"Addr" | "LocalAddr" => a.aux.same(b.aux),
+		"AddPtr" => a.args[1] == b.args[1] && ruleschhelpSamePointer(a.args[0], b.args[0]),
+		_ => false,
+	};
+}
+
+// ruleschhelpDisjoint: whether n bytes at p and m bytes at q are known not to
+// overlap.
+fn ruleschhelpDisjoint(p: *RuleschssaValue, n: i64, q: *RuleschssaValue, m: i64) bool {
+	if n == 0 || m == 0 {
+		return true;
+	}
+	if p == q {
+		return false;
+	}
+	if ruleschhelpTypesApart(p.typ, q.typ) {
+		return true;
+	}
+	val a, i = ruleschhelpBase(p);
+	val b, j = ruleschhelpBase(q);
+	if ruleschhelpSamePointer(a, b) {
+		return i + n <= j || j + m <= i;
+	}
+	val x, y = a.op.name, b.op.name;
+	val parameter = (s: string) => s == "Arg" || s == "ArgIntReg";
+	return match x {
+		"Addr" | "LocalAddr" => ["Addr", "LocalAddr", "SP"].contains(y) || parameter(y) && a.args[0].op.name == "SP",
+		"Arg" | "ArgIntReg" => y == "SP" || y == "LocalAddr",
+		"SP" => ["Addr", "LocalAddr", "SP"].contains(y) || parameter(y),
+		_ => false,
+	};
+}
+
+// ruleschhelpBase takes constant offsets off a pointer.
+fn ruleschhelpBase(p: *RuleschssaValue) (*RuleschssaValue, i64) {
+	var base = p;
+	var offset: i64 = 0;
+	for base.op.name == "OffPtr" {
+		offset += base.auxInt;
+		base = base.args[0];
+	}
+	if base.op.nilCheck {
+		base = base.args[0];
+	}
+	return base, offset;
+}
+
+// ruleschhelpTypesApart: a word that is a pointer and a type without pointers
+// never share memory.
+fn ruleschhelpTypesApart(p: *RuleschssaType, q: *RuleschssaType) bool {
+	if p.kind != "ptr" || q.kind != "ptr" {
+		return false;
+	}
+	val a, b = match (p.elem, q.elem) {
+		(Some(a), Some(b)) => (a, b),
+		_ => return false,
+	};
+	if a.notInHeap || b.notInHeap {
+		return false;
+	}
+	return a.size == 8 && a.pointers && !b.pointers || b.size == 8 && b.pointers && !a.pointers;
+}
+
+// ruleschhelpClearAbove: whether the bits of a register above the lowest 32,
+// 16 or 8 are known to be 0.
+fn ruleschhelpClearAbove(machine: string, x: *RuleschssaValue, depth: int, kept: int) bool {
+	if x.typ.isSigned() && x.typ.size < 8 {
+		return false;
+	}
+	val name = x.op.name;
+	if ruleschhelpClears.any(r => r.0 == kept && r.1.contains(name)) {
+		return true;
+	}
+	return match name {
+		"MOVQconst" => u64(x.auxInt) < 1 << u64(kept),
+		"MOVLconst" => kept < 32 && u64(x.auxInt) < 1 << u64(kept),
+		"Arg" => x.typ.size * 8 == i64(kept) && machine == "AMD64",
+		"Phi" | "Select0" | "Select1" => depth > 0 && x.args.all(a => ruleschhelpClearAbove(machine, a, depth - 1, kept)),
+		_ => false,
+	};
+}
+
+const ruleschhelpClears = List<(int, List<string>)>([
+	(32, ["MOVLconst", "MOVLload", "MOVLQZX", "MOVLloadidx1", "MOVWload", "MOVWloadidx1", "MOVBload", "MOVBloadidx1", "MOVLloadidx4", "ADDLload", "SUBLload", "ANDLload", "ORLload", "XORLload", "CVTTSD2SL", "ADDL", "ADDLconst", "SUBL", "SUBLconst", "ANDL", "ANDLconst", "ORL", "ORLconst", "XORL", "XORLconst", "NEGL", "NOTL", "SHRL", "SHRLconst", "SARL", "SARLconst", "SHLL", "SHLLconst", "REV16W", "REVW", "RBITW", "CLZW", "EXTRWconst", "MULW", "MNEGW", "UDIVW", "DIVW", "UMODW", "MADDW", "MSUBW", "RORW", "RORWconst"]),
+	(16, ["MOVWQZX", "MOVWload", "MOVWloadidx1", "MOVWloadidx2"]),
+	(8, ["MOVBQZX", "MOVBload", "MOVBloadidx1"]),
+]);
+
+// ruleschhelpCanMerge: whether a load can become a part of the operation that
+// uses it, at the place of that one.
+fn ruleschhelpCanMerge(target: *RuleschssaValue, load: *RuleschssaValue) Result<bool, string> {
+	val home = target.block;
+	if home != load.block || load.uses != 1 {
+		return Ok(false);
+	}
+	val memory = load.memory().okOr("a load without memory")?;
+	var work = target.args.filter(a => a != load && a.block == home).collect();
+	var before: List<*RuleschssaValue> = []; // states of memory that led to the load's
+	var known = false;
+	var turns = 0;
+	for len(work) > 0 {
+		if turns >= 100 {
+			return Ok(false);
+		}
+		turns++;
+		val v = work[len(work) - 1];
+		work = work[:len(work) - 1];
+		if v.op.name == "Phi" {
+			continue;
+		}
+		if v.typ.kind == "tuple" && v.typ.fields[1].0.kind == "mem" || v.op.takesAddress {
+			return Ok(false);
+		}
+		if v.typ.isMemory() {
+			if !known {
+				known = true;
+				var m = memory;
+				for _ in 50 {
+					if m.op.name == "Phi" || m.block != home || !m.typ.isMemory() {
+						break;
+					}
+					before.push(m);
+					match m.memory() {
+						Some(x) => m = x,
+						None => break,
+					}
+				}
+			}
+			if before.contains(v) {
+				continue;
+			}
+			return Ok(false);
+		}
+		if v.args.last() == Some(memory) {
+			continue;
+		}
+		for a in v.args {
+			if a.block == home {
+				work.push(a);
+			}
+		}
+	}
+	return Ok(true);
+}
+
+enum RuleschhelpFixed {
+	Address(*RuleschssaSym),
+	Constant(string, i64),
+}
+
+// ruleschhelpFixed is what a load from read-only data gives, if it is known.
+fn ruleschhelpFixed(v: *RuleschssaValue, s: *RuleschssaSym, at: i64) Result<?RuleschhelpFixed, string> {
+	if (v.typ.isPtrShaped() || v.typ.kind == "uintptr") && s.rodata {
+		return Ok(s.points.find(p => p.0 == at && p.1 && p.2 == 0).map(p => {
+			val out: RuleschhelpFixed = Address(p.3);
+			return out;
+		}));
+	}
+	val d = match s.describes {
+		Some(d) => d,
+		None => return Ok(None),
+	};
+	for field in d.fields {
+		if field.1 == at && ruleschhelpAlike(v.typ, field.2)? {
+			return Ok(match field.0 {
+				"Size_" | "PtrBytes" => Some(Constant("Const64", d.numbers[field.0])),
+				"Hash" => Some(Constant("Const32", d.numbers[field.0])),
+				"Kind_" => Some(Constant("Const8", d.numbers[field.0])),
+				"GCData" => Some(Address(d.gcdata)),
+				_ => None,
+			});
+		}
+	}
+	if d.pointer && at == d.elemAt {
+		return Ok(d.elem.map(e => {
+			val out: RuleschhelpFixed = Address(e);
+			return out;
+		}));
+	}
+	return Ok(None);
+}
+
+fn ruleschhelpDirectType(v: *RuleschssaValue) bool {
+	return match v.op.name {
+		"ITab" => v.args[0].op.name == "IMake" && ruleschhelpDirectType(v.args[0].args[0]),
+		"Addr" => if val Sym(s) = v.aux { s.describes.map(d => d.direct && d.comparable).unwrap(false) } else { false },
+		_ => false,
+	};
+}
+
+fn ruleschhelpDirectTable(v: *RuleschssaValue, depth: int) bool {
+	if depth == 0 {
+		return false;
+	}
+	return match v.op.name {
+		"ITab" => ruleschhelpDirectData(v.args[0], depth - 1),
+		"Addr" => if val Sym(s) = v.aux { s.itab == Some((true, true)) } else { false },
+		"ConstNil" => true,
+		_ => false,
+	};
+}
+
+fn ruleschhelpDirectData(v: *RuleschssaValue, depth: int) bool {
+	if depth == 0 {
+		return false;
+	}
+	return match v.op.name {
+		"IMake" => ruleschhelpDirectTable(v.args[0], depth - 1),
+		"Phi" => v.args.all(a => ruleschhelpDirectData(a, depth - 1)),
+		_ => false,
+	};
+}

@@ -40,7 +40,7 @@ Of the rules for one operation, the first in the file whose left side and condit
 
 For an operation whose first two arguments can be exchanged, both orders are tried, and the condition with each. That holds at every place of the left side, and the page of the operations says which ones those are, [[R.12 => R.12]].
 
-One round goes through the blocks in their order. In each block, the rule for the block is tried first, and then one rule for each value from the first to the last. A value that nothing uses is skipped, unless it does something besides giving a result, and most passes remove it. Before a value or a block is tried, each argument that is a copy is replaced by what was copied, so no rule has to look through a `Copy`. Rounds follow each other until one changes nothing. A rule that undoes what another did would go on for ever, so each group of rules has a direction, such as constants outwards. The driver counts the rounds: beyond 20, or the number of blocks if that is more, it keeps a hash of the function after each. If one comes back, it prints the rewrites of one more turn of the cycle and stops the compiler.
+In which order the values of a function are tried, what happens to copies and to values that nothing uses, and when a pass ends, is in [applying rules to a function](../rulesch/driver.md#the-rounds).
 
 ## Rules that never apply
 

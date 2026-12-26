@@ -1,0 +1,729 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The code in a rule: the conditions, types, numbers and symbols are
+// expressions of Gloss. They are read once and worked out for each value
+// that a rule is tried on.
+
+import std.math;
+import std.math.bits;
+import std.text;
+
+enum RuleschcodeExpr {
+	Number(i64), // a constant without a type
+	Quoted(string),
+	Name(string),
+	Member(RuleschcodeExpr, string),
+	Index(RuleschcodeExpr, RuleschcodeExpr),
+	Call(RuleschcodeExpr, List<RuleschcodeExpr>),
+	Unary(string, RuleschcodeExpr),
+	Binary(string, RuleschcodeExpr, RuleschcodeExpr),
+}
+
+enum RuleschcodeVal {
+	@default Nothing,
+	// A whole number in 64 bits, and its type: i8 to i64, u8 to u64, valAndOff,
+	// bitField, flags, or "" for a constant that has none yet.
+	Num(n: i64, kind: string),
+	Float(x: f64, kind: string), // f32, f64 or ""
+	Truth(bool),
+	Words(string),
+	Op(*RuleschssaOp),
+	Typ(*RuleschssaType),
+	Value(*RuleschssaValue),
+	Home(*RuleschssaBlock),
+	Aux(RuleschssaAux),
+	At(RuleschssaPos),
+	Params(*RuleschssaOp, i64, i64, bool), // of a conditional comparison of arm64
+	Record(Map<string, RuleschcodeVal>),
+	List_(List<*RuleschssaValue>),
+	Space(string), // a package or another thing that only its members say something of
+}
+
+struct RuleschcodeCodeReader {
+	words: List<string>,
+	at: int,
+	whole: string,
+}
+
+// ruleschcodeCode reads an expression.
+fn ruleschcodeCode(s: string) Result<RuleschcodeExpr, string> {
+	val r = &RuleschcodeCodeReader(words: ruleschcodeCodeWords(s)?, at: 0, whole: s);
+	val e = r.binary(1)?;
+	return if r.at == len(r.words) { Ok(e) } else { Err(`${s}: ${r.words[r.at]} is one too many`) };
+}
+
+// ruleschcodeCodeWords cuts an expression into names, numbers, texts and signs.
+fn ruleschcodeCodeWords(s: string) Result<List<string>, string> {
+	var out: List<string> = [];
+	var i = 0;
+	for i < len(s) {
+		if s[i] == ' ' || s[i] == '\t' {
+			i++;
+			continue;
+		}
+		var n = 1;
+		if isNameByte(s[i]) {
+			for i + n < len(s) && isNameByte(s[i + n]) {
+				n++;
+			}
+		} else if s[i] == '"' {
+			n = 2 + s[i + 1:].indexOf("\"").okOr(`${s}: a text that does not end`)?;
+		} else {
+			for two in ["<<", ">>", "&^", "==", "!=", "<=", ">=", "&&", "||"] {
+				if s[i:].startsWith(two) {
+					n = 2;
+				}
+			}
+		}
+		out.push(s[i:i + n]);
+		i += n;
+	}
+	return Ok(out);
+}
+
+impl RuleschcodeCodeReader {
+	fn peek(self) string { return self.words.get(self.at).unwrap(""); }
+
+	fn need(&self, w: string) Result<void, string> {
+		if self.peek() != w {
+			return Err(`${self.whole}: ${self.peek()} where ${w} belongs`);
+		}
+		self.at++;
+		return Ok();
+	}
+
+	fn binary(&self, least: int) Result<RuleschcodeExpr, string> {
+		var left = self.unary()?;
+		for opsformBinds(self.peek()) >= least {
+			val op = self.peek();
+			self.at++;
+			left = Binary(op, left, self.binary(opsformBinds(op) + 1)?);
+		}
+		return Ok(left);
+	}
+
+	fn unary(&self) Result<RuleschcodeExpr, string> {
+		if ["-", "!", "^"].contains(self.peek()) {
+			val op = self.peek();
+			self.at++;
+			return Ok(Unary(op, self.unary()?));
+		}
+		var e: RuleschcodeExpr = Name("");
+		val w = self.peek();
+		self.at++;
+		if w == "(" {
+			e = self.binary(1)?;
+			self.need(")")?;
+		} else if w != "" && text.isDigit(rune(w[0])) {
+			val n = if val Some(h) = w.cutPrefix("0x") { u64.parse(h, 16) } else { u64.parse(w) };
+			e = Number(i64(n.mapErr(_ => `${self.whole}: ${w}: not a number`)?));
+		} else if val Some(t) = w.cutPrefix("\"") {
+			e = Quoted(t.trimSuffix("\""));
+		} else if w != "" && isNameByte(w[0]) {
+			e = Name(w);
+		} else {
+			return Err(`${self.whole}: ${w} where an operand belongs`);
+		}
+		for {
+			match self.peek() {
+				"." => {
+					self.at++;
+					if self.peek() == "(" {
+						// (x.(T) is x: only what holds x is another.)
+						for self.peek() != ")" {
+							self.at++;
+						}
+						self.at++;
+						continue;
+					}
+					val name = self.peek();
+					e = RuleschcodeExpr.Member(e, name);
+					self.at++;
+				}
+				"[" => {
+					self.at++;
+					e = Index(e, self.binary(1)?);
+					self.need("]")?;
+				}
+				"(" => {
+					self.at++;
+					var args: List<RuleschcodeExpr> = [];
+					for self.peek() != ")" {
+						// (A name before a colon only says which field it is.)
+						if self.words.get(self.at + 1) == Some(":") {
+							self.at += 2;
+						}
+						args.push(self.binary(1)?);
+						if self.peek() == "," {
+							self.at++;
+						} else if self.peek() != ")" {
+							return Err(`${self.whole}: ${self.peek()} in the arguments`);
+						}
+					}
+					self.at++;
+					e = Call(e, args);
+				}
+				_ => return Ok(e),
+			}
+		}
+	}
+}
+
+// ruleschcodeFit cuts a number to a type of whole numbers.
+fn ruleschcodeFit(n: i64, kind: string) i64 {
+	return match kind {
+		"i8" => i64(i8(n)),
+		"i16" => i64(i16(n)),
+		"i32" => i64(i32(n)),
+		"u8" => i64(u8(n)),
+		"u16" => i64(u16(n)),
+		"u32" => i64(u32(n)),
+		_ => n,
+	};
+}
+
+fn ruleschcodeWidth(kind: string) int {
+	return match kind {
+		"i8" | "u8" => 8,
+		"i16" | "u16" => 16,
+		"i32" | "u32" => 32,
+		_ => 64,
+	};
+}
+
+impl RuleschcodeVal {
+	fn num(self) Result<i64, string> {
+		return match self {
+			Num(n, _) => Ok(n),
+			_ => Err(`${self.what()} where a whole number belongs`),
+		};
+	}
+
+	fn truth(self) Result<bool, string> {
+		return match self {
+			Truth(b) => Ok(b),
+			_ => Err(`${self.what()} where a truth value belongs`),
+		};
+	}
+
+	fn typ(self) Result<*RuleschssaType, string> {
+		return match self {
+			Typ(t) => Ok(t),
+			Aux(OfType(t)) => Ok(t),
+			_ => Err(`${self.what()} where a type belongs`),
+		};
+	}
+
+	fn value(self) Result<*RuleschssaValue, string> {
+		return match self {
+			Value(v) => Ok(v),
+			_ => Err(`${self.what()} where a value belongs`),
+		};
+	}
+
+	fn sym(self) Result<?*RuleschssaSym, string> {
+		return match self {
+			Aux(Sym(s)) => Ok(Some(s)),
+			Aux(Call(s)) => Ok(s),
+			Aux(Nothing) | Nothing => Ok(None),
+			_ => Err(`${self.what()} where a symbol belongs`),
+		};
+	}
+
+	// short is the value alone, for a figure.
+	fn short(self) string {
+		return match self {
+			Num(n, _) => `${n}`,
+			Typ(t) => t.name,
+			Op(o) => o.name,
+			_ => self.what().trimPrefix("the number "),
+		};
+	}
+
+	fn what(self) string {
+		return match self {
+			Nothing => "nil",
+			Num(n, kind) => `the number ${n} ${kind}`,
+			Float(x, _) => `the number ${x}`,
+			Truth(b) => `${b}`,
+			Words(s) => `"${s}"`,
+			Op(o) => `the operation ${o.name}`,
+			Typ(t) => `the type ${t.name}`,
+			Value(v) => `v${v.id}`,
+			Home(b) => `b${b.id}`,
+			At(p) => `line ${p.line}`,
+			Aux(a) => `the aux${a.show()}`,
+			Params(_, _, _, _) => "parameters",
+			Record(_) => "a record",
+			List_(_) => "a list",
+			Space(s) => s,
+		};
+	}
+}
+
+// ruleschcodeSame is == of two things of one type.
+fn ruleschcodeSame(a: RuleschcodeVal, b: RuleschcodeVal) Result<bool, string> {
+	return Ok(match (a, b) {
+		(Num(x, _), Num(y, _)) => x == y,
+		(Float(x, _), Float(y, _)) => x == y,
+		(Float(x, _), Num(y, _)) => x == f64(y),
+		(Num(x, _), Float(y, _)) => f64(x) == y,
+		(Truth(x), Truth(y)) => x == y,
+		(Words(x), Words(y)) => x == y,
+		(Op(x), Op(y)) => x == y,
+		(Typ(x), Typ(y)) => x == y,
+		(Value(x), Value(y)) => x == y,
+		(Home(x), Home(y)) => x == y,
+		(Aux(x), Aux(y)) => x.same(y),
+		(Aux(OfType(x)), Typ(y)) => x == y,
+		(Typ(x), Aux(OfType(y))) => x == y,
+		(Aux(x), Nothing) => x.same(Nothing),
+		(Nothing, Aux(x)) => x.same(Nothing),
+		(Nothing, Nothing) => true,
+		(Value(_), Nothing) | (Nothing, Value(_)) => false,
+		_ => return Err(`${a.what()} is compared with ${b.what()}`),
+	});
+}
+
+fn ruleschcodeLess(a: RuleschcodeVal, b: RuleschcodeVal) Result<bool, string> {
+	return Ok(match (a, b) {
+		(Num(x, k), Num(y, l)) => if k == "u64" || l == "u64" { u64(x) < u64(y) } else { x < y },
+		(Float(x, _), Float(y, _)) => x < y,
+		(Float(x, _), Num(y, _)) => x < f64(y),
+		(Num(x, _), Float(y, _)) => f64(x) < y,
+		_ => return Err(`${a.what()} < ${b.what()}`),
+	});
+}
+
+fn ruleschcodeFloat(x: f64, kind: string) RuleschcodeVal {
+	return Float(if kind == "f32" { f64(f32(x)) } else { x }, kind);
+}
+
+// ruleschcodeBinary works out x op y, for all operators but && and ||.
+fn ruleschcodeBinary(op: string, x: RuleschcodeVal, y: RuleschcodeVal) Result<RuleschcodeVal, string> {
+	match op {
+		"==" => return Ok(Truth(ruleschcodeSame(x, y)?)),
+		"!=" => return Ok(Truth(!ruleschcodeSame(x, y)?)),
+		"<" => return Ok(Truth(ruleschcodeLess(x, y)?)),
+		">" => return Ok(Truth(ruleschcodeLess(y, x)?)),
+		// (a <= b is not !(b < a) if one is a NaN.)
+		"<=" => return Ok(Truth(ruleschcodeLess(x, y)? || ruleschcodeSame(x, y)?)),
+		">=" => return Ok(Truth(ruleschcodeLess(y, x)? || ruleschcodeSame(x, y)?)),
+		"<<" | ">>" => {
+			val n, count = x.num()?, y.num()?;
+			val kind = if val Num(_, k) = x { k } else { "" };
+			if op == ">>" {
+				return Ok(Num(ruleschcodeShiftRight(n, u64(count), kind), kind));
+			}
+			// 1<<63 is a constant above every i64.
+			if kind == "" && n == 1 && count == 63 {
+				if val Num(_, "") = y {
+					return Ok(Float(9223372036854775808.0, ""));
+				}
+			}
+			return Ok(Num(if u64(count) >= u64(ruleschcodeWidth(kind)) { 0 } else { ruleschcodeFit(n << u64(count), kind) }, kind));
+		}
+		_ => {},
+	}
+	// (Beside a whole number with a type, 1<<63 is one too.)
+	match (x, y) {
+		(Float(9223372036854775808.0, ""), Num(_, k)) if k != "" => return ruleschcodeBinary(op, Num(-1 << 63, k), y),
+		(Num(_, k), Float(9223372036854775808.0, "")) if k != "" => return ruleschcodeBinary(op, x, Num(-1 << 63, k)),
+		_ => {},
+	}
+	val ax = if val Num(n, _) = x { f64(n) } else if val Float(f, _) = x { f } else { 0.0 };
+	val ay = if val Num(n, _) = y { f64(n) } else if val Float(f, _) = y { f } else { 0.0 };
+	var kind = "";
+	var floats = false;
+	for v in [x, y] {
+		match v {
+			Num(_, k) => {
+				if k != "" {
+					kind = k;
+				}
+			}
+			Float(_, k) => {
+				floats = true;
+				if k != "" {
+					kind = k;
+				}
+			}
+			_ => return Err(`${x.what()} ${op} ${y.what()}`),
+		}
+	}
+	if floats {
+		return Ok(ruleschcodeFloat(match op {
+			"+" => ax + ay,
+			"-" => ax - ay,
+			"*" => ax * ay,
+			"/" => ax / ay,
+			_ => return Err(`${op} of floating-point numbers`),
+		}, kind));
+	}
+	val a, b = x.num()?, y.num()?;
+	if (op == "/" || op == "%") && b == 0 {
+		return Err("a division by 0");
+	}
+	val wide = kind == "u64";
+	return Ok(Num(ruleschcodeFit(match op {
+		"+" => a + b,
+		"-" => a - b,
+		"*" => a * b,
+		"/" => if wide { i64(u64(a) / u64(b)) } else { a / b },
+		"%" => if wide { i64(u64(a) % u64(b)) } else { a % b },
+		"&" => a & b,
+		"|" => a | b,
+		"^" => a ^ b,
+		"&^" => a &^ b,
+		_ => return Err(`the operator ${op}`),
+	}, kind), kind));
+}
+
+// ruleschcodeShiftRight shifts by any count: the sign comes in from the left,
+// or zeros.
+fn ruleschcodeShiftRight(n: i64, count: u64, kind: string) i64 {
+	if kind.startsWith("u") {
+		return if count >= 64 { 0 } else { i64(u64(n) >> count) };
+	}
+	return n >> min(count, 63);
+}
+
+// ruleschcodeConvert works out i32(x) and its like.
+fn ruleschcodeConvert(kind: string, v: RuleschcodeVal) Result<RuleschcodeVal, string> {
+	if kind == "f32" || kind == "f64" {
+		return Ok(match v {
+			Num(n, "u64") => ruleschcodeFloat(f64(u64(n)), kind),
+			Num(n, _) => if kind == "f32" { Float(f64(f32(n)), kind) } else { Float(f64(n), kind) },
+			Float(x, _) => ruleschcodeFloat(x, kind),
+			_ => return Err(`${kind}(${v.what()})`),
+		});
+	}
+	return match v {
+		Num(n, _) => Ok(Num(ruleschcodeFit(n, kind), kind)),
+		Float(x, _) => Ok(Num(ruleschcodeFit(if kind == "u64" { i64(u64(x)) } else { i64(x) }, kind), kind)),
+		_ => Err(`${kind}(${v.what()})`),
+	};
+}
+
+// A RuleschcodeNames is the names of a rule that have a value: a list that is
+// never changed, so an attempt that fails leaves nothing behind.
+enum RuleschcodeNames {
+	@default End,
+	More(name: string, value: RuleschcodeVal, rest: RuleschcodeNames),
+}
+
+impl RuleschcodeNames {
+	fn get(self, name: string) Option<RuleschcodeVal> {
+		var at = self;
+		for {
+			match at {
+				End => return None,
+				More(n, v, rest) => {
+					if n == name {
+						return Some(v);
+					}
+					at = rest;
+				}
+			}
+		}
+	}
+
+	// show lists them, the first one first.
+	fn show(self) string {
+		return match self {
+			End => "",
+			More(n, v, rest) => {
+				val before = rest.show();
+				before + (if before == "" { "" } else { ", " }) + `${n} ${v.short()}`
+			},
+		};
+	}
+
+	fn with(self, name: string, v: RuleschcodeVal) RuleschcodeNames {
+		return More(name: name, value: v, rest: self);
+	}
+}
+
+// A RuleschcodeScope is what code can see: the function, the value or the
+// block that a rule is tried on, and the names of the rule.
+struct RuleschcodeScope {
+	f: *RuleschssaFunc,
+	v: ?*RuleschssaValue,
+	b: *RuleschssaBlock,
+	names: RuleschcodeNames,
+}
+
+const ruleschcodeKinds = Map<string, string>({"i8": "i8", "i16": "i16", "i32": "i32", "i64": "i64", "u8": "u8", "u16": "u16", "u32": "u32", "u64": "u64", "int": "i64", "uint": "u64", "f32": "f32", "f64": "f64", "ValAndOff": "valAndOff"});
+
+impl RuleschcodeScope {
+	fn eval(&self, e: RuleschcodeExpr) Result<RuleschcodeVal, string> {
+		match e {
+			Number(n) => return Ok(Num(n, "")),
+			Quoted(s) => return Ok(Words(s)),
+			Name(n) => return self.name(n),
+			Unary(op, x) => {
+				val v = self.eval(x)?;
+				return match v {
+					Truth(b) => Ok(Truth(!b)),
+					Float(x, k) => Ok(Float(-x, k)),
+					Num(n, k) => Ok(Num(ruleschcodeFit(if op == "-" { -n } else { ^n }, k), k)),
+					_ => Err(`${op} of ${v.what()}`),
+				};
+			}
+			Binary("&&", x, y) => return Ok(Truth((self.eval(x)?).truth()? && (self.eval(y)?).truth()?)),
+			Binary("||", x, y) => return Ok(Truth((self.eval(x)?).truth()? || (self.eval(y)?).truth()?)),
+			Binary(op, x, y) => return ruleschcodeBinary(op, self.eval(x)?, self.eval(y)?),
+			Index(x, i) => {
+				val at = (self.eval(i)?);
+				return match self.eval(x)? {
+					List_(l) => l.get(int(at.num()?)).okOr("no such argument").map(v => {
+						val out: RuleschcodeVal = Value(v);
+						return out;
+					}),
+					Space("types.types") => match at {
+						Words(k) => self.f.typ.get(k).okOr(k).map(t => {
+							val out: RuleschcodeVal = Typ(t);
+							return out;
+						}),
+						_ => Err("types.types of what?"),
+					},
+					v => Err(`an element of ${v.what()}`),
+				};
+			}
+			Member(x, name) => return self.member(self.eval(x)?, name),
+			Call(Name(f), xs) => {
+				var args: List<RuleschcodeVal> = [];
+				for x in xs {
+					args.push(self.eval(x)?);
+				}
+				if val Some(kind) = ruleschcodeKinds.get(f) {
+					return ruleschcodeConvert(kind, args[0]);
+				}
+				return self.helper(f, args);
+			}
+			Call(Member(x, f), xs) => {
+				var args: List<RuleschcodeVal> = [];
+				for a in xs {
+					args.push(self.eval(a)?);
+				}
+				return self.method(self.eval(x)?, f, args);
+			}
+			Call(_, _) => return Err("a call of what?"),
+		}
+	}
+
+	fn name(&self, n: string) Result<RuleschcodeVal, string> {
+		if val Some(v) = self.names.get(n) {
+			return Ok(v);
+		}
+		match n {
+			"true" | "false" => return Ok(Truth(n == "true")),
+			"nil" => return Ok(Nothing),
+			"repZeroThreshold" | "repMoveThreshold" => return Ok(Num(1408, "i64")),
+			"v" => return self.v.okOr("a block has no v").map(v => {
+				val out: RuleschcodeVal = Value(v);
+				return out;
+			}),
+			"b" => return Ok(Home(self.b)),
+			"config" | "typ" | "types" | "fe" | "math" | "bits" | "objabi" | "obj" | "ir" | "base" | "buildcfg" => return Ok(Space(n)),
+			_ => {},
+		}
+		if val Some(o) = n.cutPrefix("op") {
+			if val Some(op) = self.f.ops.get(o).orElse(() => self.f.ops.get(o.trimPrefix(self.f.machine))) {
+				return Ok(Op(op));
+			}
+		}
+		return Err(`${n} has no value`);
+	}
+
+	fn member(&self, x: RuleschcodeVal, name: string) Result<RuleschcodeVal, string> {
+		match x {
+			Value(v) => {
+				return match name {
+					"op" => Ok(Op(v.op)),
+					"Type" => Ok(Typ(v.typ)),
+					"auxInt" => Ok(Num(v.auxInt, "i64")),
+					"aux" => Ok(Aux(v.aux)),
+					"args" => Ok(List_(v.args)),
+					"uses" => Ok(Num(i64(v.uses), "i32")),
+					"block" => Ok(Home(v.block)),
+					"pos" => Ok(At(v.pos)),
+					_ => Err(`a value has no ${name}`),
+				};
+			}
+			Home(b) => {
+				return match name {
+					"Func" => Ok(Space("Func")),
+					"ID" => Ok(Num(i64(b.id), "i32")),
+					_ => Err(`a block has no ${name}`),
+				};
+			}
+			Aux(Bounds(l)) => return Ok(Num(l[0], "i64")),
+			Record(r) => return r.get(name).okOr(`the record has no ${name}`),
+			Space(s) => return self.inside(s, name),
+			_ => return Err(`${x.what()} has no ${name}`),
+		}
+	}
+
+	// inside is what a package, or the machine's settings, have by a name.
+	fn inside(&self, s: string, name: string) Result<RuleschcodeVal, string> {
+		val whole = `${s}.${name}`;
+		if s == "typ" {
+			return self.f.typ.get(name).okOr(whole).map(t => {
+				val out: RuleschcodeVal = Typ(t);
+				return out;
+			});
+		}
+		if s == "types" && name.startsWith("t") && name != "types" && !name.startsWith("type") {
+			// types.types[types.tuint64]
+			val at = "tuint" == name[:min(5, len(name))];
+			return Ok(Words(if at { "uInt" + name[5:] } else { name[1:] }));
+		}
+		return match whole {
+			"config.ptrSize" | "config.regSize" => Ok(Num(8, "i64")),
+			"config.arch" => Ok(Words(self.f.machine.toLower())),
+			"config.bigEndian" | "config.ctxt_.flag_dynlink" | "config.ctxt_.flag_shared" => Ok(Truth(false)),
+			"config.race" => Ok(Truth(false)),
+			"Func.pass.name" => Ok(Words(self.f.pass)),
+			"math.MinInt8" => Ok(Num(-128, "")),
+			"math.MaxInt8" => Ok(Num(127, "")),
+			"math.MinInt16" => Ok(Num(-32768, "")),
+			"math.MaxInt16" => Ok(Num(32767, "")),
+			"math.MinInt32" => Ok(Num(-2147483648, "")),
+			"math.MaxInt32" => Ok(Num(2147483647, "")),
+			"math.MinInt64" => Ok(Num(-1 << 63, "")),
+			"math.MaxInt64" => Ok(Num(1 << 63 - 1, "")),
+			"types.cmPeq" => Ok(Num(0, "")),
+			"buildcfg.AMD64" => Ok(Num(1, "i64")), // the level of amd64: v1
+			"obj.abiInternal" => Ok(Num(1, "")),
+			"types.typeMem" => self.inside("typ", "mem"),
+			"types.typeFlags" => self.inside("typ", "flags"),
+			"ir.syms.zerobase" => match self.f.zerobase {
+				Some(s) => Ok(Aux(Sym(s))),
+				None => Err("the symbol zerobase"),
+			},
+			_ => Ok(Space(whole)),
+		};
+	}
+
+	fn method(&self, x: RuleschcodeVal, name: string, args: List<RuleschcodeVal>) Result<RuleschcodeVal, string> {
+		match x {
+			Typ(t) => return self.typeMethod(t, name, args),
+			Aux(OfType(t)) => return self.typeMethod(t, name, args),
+			Num(n, kind) => return ruleschhelpNumMethod(n, kind, name, args),
+			Op(o) => {
+				return match name {
+					"isCall" => Ok(Truth(o.call)),
+					_ => Err(`the method ${name} of an operation`),
+				};
+			}
+			Value(v) => {
+				return match name {
+					"rematerializeable" => Ok(Truth(ruleschhelpAgain(v))),
+					_ => Err(`the method ${name} of a value`),
+				};
+			}
+			Space("math") => {
+				if name == "copysign" {
+					return match (args[0], args[1]) {
+						(Float(a, k), Float(b, _)) => Ok(Float(math.copysign(a, b), k)),
+						(Num(a, _), Float(b, k)) => Ok(Float(math.copysign(f64(a), b), k)),
+						(Num(a, _), Num(b, _)) => Ok(Float(math.copysign(f64(a), f64(b)), "f64")),
+						_ => Err("math.copysign"),
+					};
+				}
+				return ruleschcodeMath(name, args[0]);
+			}
+			Space("bits") => {
+				val n, width = u64((args[0]).num()?), if val Num(_, k) = args[0] { ruleschcodeWidth(k) } else { 64 };
+				val low = if width == 64 { n } else { n & (1 << u64(width) - 1) };
+				return match name {
+					"bitLength" => Ok(Num(i64(bits.bitLength(low)), "i64")),
+					"onesCount" => Ok(Num(i64(bits.onesCount(low)), "i64")),
+					_ => Err(`bits.${name}`),
+				};
+			}
+			Space("types") => {
+				return match name {
+					"newTuple" => Ok(Typ(self.f.tuple(args[0].typ()?, args[1].typ()?))),
+					_ => Err(`types.${name}`),
+				};
+			}
+			Space("Func") => {
+				return match name {
+					"useFMA" => Ok(Truth(true)),
+					_ => Err(`the method ${name} of a function`),
+				};
+			}
+			Space("Func.ownAux.Fn") => return Ok(Num(i64(self.f.abi), "")),
+			Space("fe") => {
+				if name == "stringData" {
+					return Ok(Aux(Sym(self.f.stringSym(if val Words(w) = args[0] { w } else { "" }))));
+				}
+				return Ok(Truth(false)); // debug_checknil
+			}
+			Space("base.convertHash") => return Ok(Truth(false)),
+			_ => return Err(`the method ${name} of ${x.what()}`),
+		}
+	}
+
+	fn typeMethod(&self, t: *RuleschssaType, name: string, args: List<RuleschcodeVal>) Result<RuleschcodeVal, string> {
+		val known = (n: i64) => if n < 0 { Err<i64, string>(`the size of ${t.name} is not known`) } else { Ok<i64, string>(n) };
+		return Ok(match name {
+			"size" => Num(known(t.size)?, "i64"),
+			"alignment" => Num(known(t.align)?, "i64"),
+			"isInteger" => Truth(t.isInteger()),
+			"isSigned" => Truth(t.isSigned()),
+			"isFloat" => Truth(t.isFloat()),
+			"isBoolean" => Truth(t.kind == "bool"),
+			"isComplex" => Truth(t.kind.startsWith("complex")),
+			"isPtr" => Truth(t.kind == "ptr"),
+			"isPtrShaped" => Truth(t.isPtrShaped()),
+			"isUintptr" => Truth(t.kind == "uintptr"),
+			"isString" => Truth(t.kind == "string"),
+			"isSlice" => Truth(t.kind == "slice"),
+			"isInterface" => Truth(t.kind == "interface"),
+			"isStruct" => Truth(t.kind == "struct"),
+			"isArray" => Truth(t.kind == "array"),
+			"isFlags" => Truth(t.kind == "flags"),
+			"isSIMD" => Truth(t.kind == "simd"),
+			"hasPointers" => Truth(t.pointers),
+			"numElem" => Num(t.count, "i64"),
+			"elem" => Typ(t.elem.okOr(`${t.name} has no elements`)?),
+			"ptrTo" => Typ(self.f.pointerTo(t)),
+			"fieldType" => Typ((t.fields.get(int(args[0].num()?)).okOr(`${t.name} has no such field`)?).0),
+			"fieldOff" => Num((t.fields.get(int(args[0].num()?)).okOr(`${t.name} has no such field`)?).1, "i64"),
+			"compare" => Num(if t.same == (args[0].typ()?).same { 0 } else { 1 }, ""),
+			_ => return Err(`the method ${name} of a type`),
+		});
+	}
+}
+
+fn ruleschcodeMath(name: string, x: RuleschcodeVal) Result<RuleschcodeVal, string> {
+	if val Num(n, _) = x {
+		return match name {
+			"float64frombits" => Ok(Float(math.f64FromBits(u64(n)), "f64")),
+			"float32frombits" => Ok(Float(f64(math.f32FromBits(u32(n))), "f32")),
+			_ => Err(`math.${name} of a whole number`),
+		};
+	}
+	val f, kind = match x {
+		Float(f, k) => (f, k),
+		_ => return Err(`math.${name}(${x.what()})`),
+	};
+	return Ok(match name {
+		"isNaN" => Truth(f != f),
+		"sqrt" => Float(math.sqrt(f), kind),
+		"floor" => Float(math.floor(f), kind),
+		"ceil" => Float(math.ceil(f), kind),
+		"trunc" => Float(math.trunc(f), kind),
+		"roundToEven" => Float(math.roundToEven(f), kind),
+		"float64bits" | "f64Bits" => Num(i64(math.f64Bits(f)), "u64"),
+		"float32bits" | "f32Bits" => Num(i64(math.f32Bits(f32(f))), "u32"),
+		_ => return Err(`math.${name}`),
+	});
+}
