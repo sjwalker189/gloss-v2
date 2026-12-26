@@ -648,6 +648,9 @@ it says; each is an error now, or does what docs/reference.md says.
   as for any field of another type: set the field after the spread.
 - **A constant with a fraction or an exponent** where an integer is expected
   fits it, as any other constant does. `val b: u8 = 1e3` was 232.
+- **A tuple that holds a pointer** has no zero value, as a struct that does has
+  none: `make(List<(int, *int)>, 2)`, `m[key]` of such a map and `S()` of a
+  struct with such a field gave a pointer to nothing.
 - **`&` of an expression that is no variable** (`&xs[1:]`, `&(clone xs)`,
   `&a.(int)`) points to a new variable that holds its value, as `&f()` did.
   It pointed to memory that held something else.
