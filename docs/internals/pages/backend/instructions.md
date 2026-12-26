@@ -42,7 +42,7 @@ An **abstract instruction** is a `Prog`. The instructions of a function are a li
 
 Whoever makes the list fills `ctxt`, `link`, `as`, `pos`, `pc` and the operands, and `scond` if there is a suffix. All else is empty and belongs to the assembler.
 
-**The operands stand from left to right** as the instruction is written: what is read, and at the end what is written. `ADD $24, R2, R0` adds 24 to R2 and puts the sum into R0, the other way round from ARM's own notation. Two places were enough when this form was made, and three soon were not. So there are five:
+**The operands stand from left to right** as the instruction is written: what is read, and at the end what is written. `ADD $24, R2, R0` adds 24 to R2 and puts the sum into R0, the other way round from ARM's own notation. Two places are enough for most instructions, and not for all. So there are five:
 
 | Written | `from` | `reg` | `restArgs`, read | `to` | `regTo2` |
 | --- | --- | --- | --- | --- | --- |
@@ -82,6 +82,19 @@ An operand is an `Addr`, and one form serves for all:
 | `offset` | `i64` | a number |
 | `sym` | `*LSym` | [a symbol](symbols.md), or none |
 | `val` | `any` | what fits into none of these |
+
+```layout 48 of=compiler/lib/internal/obj/link.gl:Addr | An operand in memory. Most of it is empty most of the time.
+2 reg
+2 index
+2 scale
+1 Type
+1 name
+1 class
+7 -
+8 offset
+8 sym : a pointer
+16 val : any value, with its type
+```
 
 The kind decides which fields count. The last column has those that must be empty. The assembler checks them before it does anything with the list, for `from`, `to` and each of `restArgs`, and reports "invalid encoding for argument" and the instruction. A field that is in neither column is not looked at.
 
@@ -167,13 +180,20 @@ A register is a number, and each machine has a range of them, so that a wrong mi
 
 The instruction's five bits are the lowest five of the number, for all of them: 8192, 8224 and 9216 are multiples of 32, and `RSP` is 8383 because the processor writes it as 31, like `ZR`.
 
+```bits 16 2762 | 10082, which is `V2.S[1]` with the 1 in the field for the index.
+15-13 = 001 : arm64
+12-9 = 0011 : 9728, a part of a vector
+8-5 = 1011 : t is 11, `S`
+4-0 = 00010 : V2
+```
+
 In the last three rows the number is made of parts. With `r` the register, 0 to 31:
 
 - `Rr<<n` is 8704 + 32 · n + r. As an index of a `MEM` it has `scale` 0.
 - `Vr.T` is 9216 + 32 · t + r, and `Vr.T[i]` is 9728 + 32 · t + r, with t from 0 to 15 for `B8 B16 D1 H4 H8 S2 S4 D2 Q1 B H S D Q M Z`.
 - `Rr.EXT<<n` is 12288 + 256 · e + 32 · n + r, with e from 0 to 7 for `UXTB UXTH UXTW UXTX SXTB SXTH SXTW SXTX`. `<<0` is not written, and the register 31 is `ZR`.
 
-From 10240 to 12287 are the registers of scalable vectors with their parts, `Z` 10240, `Z` with an index 10752, `Z` or `P` with an index alone 11264, and masks 11776. From 16385 on are [the system's registers](../ref/arm64-system.md), in the order of their names in the assembler's source. The compiler uses none of these.
+From 10240 to 12287 are the registers of scalable vectors with their parts, `Z` 10240, `Z` with an index 10752, `Z` or `P` with an index alone 11264, and masks 11776. From 16385 on are [the system's registers](../ref/arm64-system.md), one number for each name. The compiler uses none of these, and nothing depends on which number a name has.
 
 amd64 begins at 2048, and has only plain registers:
 

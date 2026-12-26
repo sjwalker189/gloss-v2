@@ -19,6 +19,24 @@ Out: one file, an [[archive]] with two members. `__.PKGDEF` is the [[export data
 
 The front end and the back end are one program, `glossc`. The first hands the unit to the second through a file, as if they were two, and puts `-glossunit FILE` before the arguments. So you can write either half and put it in the place of the real one.
 
+```graph | What passes from one part of the row to the next. The arrows on the left go in a circle until nothing new appears.
+flags -> read
+read -> whole
+whole -> loop
+loop -> prepare, last
+prepare -> compile
+compile -> loop : new types and functions
+last -> file
+flags : the command line / the runtime's functions, the machine
+read : the unit and the packages / functions, declarations
+whole : the whole package / inlining, wrappers, escape analysis
+loop : what is wanted / descriptors, variables
+*prepare : one function at a time / order, walk
+*compile : several at once / SSA, instructions, bytes
+last : data for all functions / numbers of symbols
+file : the archive
+```
+
 ## What the steps share
 
 Hardly any step returns something. They read and change a few tables that all of them know:

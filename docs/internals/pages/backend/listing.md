@@ -48,7 +48,7 @@ regTo2 of p, if it is not 0
 those of restArgs that are written
 ```
 
-**The words of `TEXT`** are joined by `|`. They stand in this order: `DUPOK`, `CFUNC`, `NOSPLIT`, `LEAF`, `REFLECTMETHOD`, `LOCAL`, `WRAPPER`, `NEEDCTXT`, `NOFRAME`, `STATIC`, `ABIWRAPPER`, `PKGINIT`, `LINKNAME`, `LINKNAMESTD`, `ABIInternal`, `TOPFRAME`. It is not quite the order of the bits.
+**The words of `TEXT`** are joined by `|`. They stand in this order: `DUPOK`, `CFUNC`, `NOSPLIT`, `LEAF`, `REFLECTMETHOD`, `LOCAL`, `WRAPPER`, `NEEDCTXT`, `NOFRAME`, `STATIC`, `ABIWRAPPER`, `PKGINIT`, `LINKNAME`, `LINKNAMESTD`, `ABIInternal`, `TOPFRAME`. It is not quite the order of the bits. The two attributes without a word would give `UnknownAttribute(N)`, with N the sum of their bits, between `ABIInternal` and `TOPFRAME`.
 
 ## An operand
 
@@ -162,6 +162,7 @@ arm64's scalable vectors have three forms of their own. No program that the comp
 
 - A `MEM` with a negative `scale`, or with an `index` where that or `reg` is a Z register. Without an index it is `(VL*N)(REG)`, or `(-VL*N)(REG)` if `offset` is negative, with its amount. With one it is `(REG)(INDEX)`, and if `scale` is negative, the bits 11 to 9 of it say what stands behind `REG`: 1 for `.UXTW`, 2 for `.SXTW`; and then the bits 14 to 12 a shift, `<<N`, if it is not 0.
 - A `REG` with the bit 62 of `offset` set: `[Rn,$i](Pm.T)`, with n in the bits 13 to 9, i in 19 to 14, m in 4 to 0, and T, by the bits 8 to 5, one of `B H S D Q` from 9 on.
+- The registers from 10240 on have three more parts. With r in the five lowest bits and t in the four above them, 10240 is `Zr.T`; 10752 is `Zr.T[i]`, with i in `index`; and 11776 is `Pr.T`, or `PNn.T` with n = r - 16 if r is 16 or more. In 11264 the bit above the five is 0 for `Zr[i]` and 1 for `Pr[i]` or `PNn[i]`, and there is no arrangement.
 - A list with 1 in the bits 33 and 32 is of Z registers, with 2 of P. If it has 1 or 3 where the number of registers stands, it is a range of 2 or 4, `[Z0.B-Z3.B]`. The arrangement is, by the bits 31, 30, 11 and 10 together, `B8 H4 S2 D1 B16 H8 S4 D2`, none, `B H S`, none, `D Q`.
 
 ## The bytes

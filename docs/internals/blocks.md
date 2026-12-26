@@ -101,4 +101,5 @@ is held to is in the last column.
 | `backend-constants` | check | the names of the symbols of constants | the listings of some packages |
 | `backend-suffixes` | check | the suffixes of amd64's opcodes | the source |
 | `backend-printed` | check | an operand by its fields, and how it is printed | the printer of the pages, which is compared with the compiler's |
+| `backend-workers` | directive | `{{backend-workers 2 in FILE \| CAPTION}}`: so many workers at the functions of a program | the steps of the page, with what the compiler prepares |
 | `backend` | stage | `backend order`: what is prepared and compiled; `backend abstract FUNC`: instructions before the assembler; `backend times`; `backend hash PATTERN`; `backend producer` | the compiler |

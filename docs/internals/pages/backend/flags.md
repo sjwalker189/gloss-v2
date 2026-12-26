@@ -115,7 +115,7 @@ the arguments that are left are the files
 - The value of a switch or a count needs the `=`. In `-pack false` the switch is on, and `false` is a file.
 - The value of any other flag is taken whatever it looks like. `-o -S` writes to the file `-S`.
 - The first file ends the flags. After it `-S` is a file too.
-- A flag may be there twice. The last one counts, or for a count, both.
+- A flag may be there twice. The last one counts, or for a count, both. Each `-I` adds a directory, but for an empty one.
 - `-help` is no flag, and prints the help without a message. `-h` is one: it stops the compiler at its first error.
 
 What is wrong with a value is said in one of two ways:
@@ -134,6 +134,8 @@ What is wrong with a value is said in one of two ways:
 | `-o` | `flag needs an argument: -o` | 2 |
 | `-d=nosuch=1 x` | `invalid value "nosuch=1" for flag -d: unknown debug key nosuch` | 2 |
 | `-d=nil= x` | `compile: invalid debug value nil` | 1 |
+| `-env=X x` | `compile: -env argument must be of the form key=value` | 1 |
+| `-importcfg=nosuch x` | `compile: -importcfg: open nosuch: no such file or directory` | 1 |
 | `-c=0 x` | `compile: -c must be at least 1, got 0` | 1 |
 | `-race -msan x` | `compile: cannot use both -race and -msan` | 1 |
 | `-spectre=index x` | `compile: GOARCH=arm64 does not support -spectre=index` | 1 |
@@ -221,7 +223,7 @@ When all is read, the compiler goes through these points in this order, and stop
 1. The settings of `GLOSS_COMPILEDEBUG`.
 2. If `-std` is given and the path of the package is [one of the runtime's](../ref/path-rules.md), `-+` is switched on.
 3. The settings that end in `hash` [are read](search.md#the-pattern). If `loopvarhash` is given and `loopvar` is less than 11, `loopvar` is 1. An `IL` at the beginning of `loopvarhash` is taken off: it says that the hash is of all places that a loop was inlined through, and not of the innermost.
-4. `-spectre` is split at each comma. The words are `all`, `index` and `ret`, and `all` means both. `index` is for amd64 only.
+4. `-spectre` is split at each comma, and blanks around a word are left out. The words are `all`, `index` and `ret`, and `all` means both. `index` is for amd64 only. So is `ret`, but on arm64 it is refused much later, by the assembler: "-spectre=ret not supported on arm64", with the status 2.
 5. `-dynlink` switches `-shared` on.
 6. There has to be a file. Else the help is printed.
 7. If `-goversion` is not the version of the compiler, it stops with 2.
@@ -238,6 +240,14 @@ The numbers of the list matter only where two points touch one flag. `-c=0 -m` i
 ### `-l` is turned round
 
 The field for `-l` counts how often inlining was switched off. The inliner wants to know how eagerly it should work. So after the flags have been [noted](#what-is-noted-for-a-debugger), 0 and 1 change places: without `-l` the field is 1, which means inlining, and with `-l` it is 0. A value of 2 or more stays: `-l=4` is inlining with more vigour. `-l=2` is therefore not "off", though it looks like it.
+
+### What is changed after that
+
+These come later still, when the note has been made, and only if they apply:
+
+- Without `-dwarf`, `-gendwarfinl` is 0, and `-dwarflocationlists` is off.
+- In a package that is [not instrumented](../ref/path-rules.md), `-race`, `-msan` and `-asan` are switched off. `checkptr` stays 1, unless `-+` has made it 0, and `-race` keeps its one worker.
+- When the last function is compiled, `-gendwarfinl` is 0: see [the loop](queue.md#the-loop).
 
 ## One function at a time
 

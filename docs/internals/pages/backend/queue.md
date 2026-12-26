@@ -70,7 +70,7 @@ To write a descriptor is to ask for the types it refers to. They come into `want
 
 ### Declaring
 
-`externs` has three sorts of names. A variable becomes a symbol with its size and its type. It is read-only if the compiler has found that nobody changes it, and is marked if there are no pointers in it. For a constant of an integer type, or one without a type whose value fits into an `int`, there is a note for a debugger, and no symbol. A type is asked for.
+`externs` has three sorts of names. A variable becomes a symbol with its size and its type. It has [the flag `NOPTR`](symbols.md#a-function) if there are no pointers in it. For a constant of an integer type, or one without a type whose value fits into an `int`, there is a note for a debugger, and no symbol. A type is asked for.
 
 ## Preparing a function
 
@@ -130,9 +130,11 @@ The number of statements is that of the body after `walk`, and counts a loop or 
 
 A function is compiled before the closures in it. The source gives no reason for that. A worker puts the closures of its last function at the end of the queue, and takes the last from there. With one worker they follow the function directly, the last closure first, and the closures of that one before the next. In the figure `counter.func2` comes behind `counter`, though it has 49 statements and `counter` has 5.
 
-A worker that finds the queue empty ends, even if another is still compiling a function with closures. That other one compiles them itself. A few closures are then compiled one after another where several workers could have done it. It costs little, and nobody has to wait for work that may never come.
+A worker that finds the queue empty ends, even if another is still compiling a function with closures. That other one compiles them itself. In the figure worker 2 ends at 77, and the two closures that `main` brings at 114 are compiled one after another where two workers could have done it. It costs little, and nobody has to wait for work that may never come.
 
-**An example.** In the figure `main` is taken first, and brings the copy of `counter.func2` that was made when `counter` was inlined into it, and that brings its own closure. Then come the others by size: `counter.func1`, `type..eq.SG`, `counter` with its closure, and last the three that have one statement or two.
+{{backend-workers 2 in running/backend.gl | The same functions with two workers, if each takes as long as it has statements. The longest is begun first, and the closures of the shorter ones run beside it.}}
+
+**An example.** In the figure at the top, with one worker, `main` is taken first, and brings the copy of `counter.func2` that was made when `counter` was inlined into it, and that brings its own closure. Then come the others by size: `counter.func1`, `type..eq.SG`, `counter` with its closure, and last the three that have one statement or two.
 
 ### If a worker fails
 
@@ -162,7 +164,7 @@ The rule behind the table: whatever is on a list in the object is put there befo
 
 The compiler could first find everything that is needed and then compile it. It would have to walk through descriptors, functions and their bodies twice, by the same rules, and the two would have to agree for ever. Asking and writing at once needs one set of rules, and a loop that is a dozen lines long.
 
-The other way out is to compile each function as soon as it is prepared. This was done once in the compiler that Gloss's comes from, and every worker would have to lock the types, the data and the tree.
+The other way out is to compile each function as soon as it is prepared. Then every worker would ask for types, make data and rewrite trees while the others do, and all three would need locks.
 
 ## Cost
 
