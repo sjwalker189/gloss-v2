@@ -1,0 +1,206 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Reference page R.25: the types of relocations. The numbers and names
+// are the source's. What each one computes, and which bits get it, is
+// written in data/reloc-types.txt in a notation that gen/relocread.gl
+// reads: it holds every row to the bytes of the executables that the
+// linker makes of the running program.
+
+import std.fmt;
+import std.regex;
+import std.text;
+
+fn init() {
+	areas.push(Area(name: "reloc", tables: {"reloc-types": relocTypes, "reloc-markers": relocMarkers, "reloc-rare": relocRare, "reloc-others": relocOthers}, whole: [Whole(name: "the limits of relocations, by the linker's code", run: relocLinker)], style: `
+tr[id^="reloc-types."] .w:nth-child(-n+5) { min-width: 0; }
+tr[id^="reloc-types."] .w:nth-child(6) { min-width: 250px; }
+tr[id^="reloc-types."] .w:nth-child(7) { min-width: 140px; }
+tr[id^="reloc-markers."] .w:nth-child(-n+5) { min-width: 0; }
+tr[id^="reloc-rare."] .w:nth-child(3) { min-width: 0; }
+`));
+}
+
+const relocFile = "compiler/lib/internal/objabi/reloctype.gl";
+
+// The types that have no bytes to change: they tell the linker something.
+const relocMarkerNames = ["R_CALLIND", "R_USEFIELD", "R_USETYPE", "R_USEIFACE", "R_USEIFACEMETHOD", "R_USENAMEDMETHOD", "R_KEEP", "R_INITORDER"];
+
+// The types that the linker knows on the three machines and that no
+// package of the tree has.
+const relocRareNames = [
+	"R_SIZE", "R_CONST", "R_TLS_IE", "R_GOTOFF", "R_GOTPCREL", "R_ARM64_TLS_IE", "R_ARM64_GOTPCREL", "R_ARM64_GOT", "R_ARM64_PCREL",
+	"R_ARM64_LDST8", "R_ARM64_LDST16", "R_ARM64_LDST32", "R_ARM64_LDST64", "R_ARM64_LDST128", "R_DWTXTADDR_U3",
+];
+
+// relocList is every type: its number and its name as the tools print it,
+// which is R_ADDR for the constant r_ADDR.
+fn relocList(s: *Site) Result<List<(int, string)>, string> {
+	var src = sourceOf(s.root, relocFile)?;
+	for weak in ["\tr_WEAK = -1 << 15;\n", "\tr_WEAKADDR    = r_WEAK | r_ADDR;\n", "\tr_WEAKADDROFF = r_WEAK | r_ADDROFF;\n"] {
+		if !src.contains(weak) {
+			return Err(`${relocFile} has no line ${weak.trim()}`);
+		}
+		src = src.replace(weak, "");
+	}
+	val list = (objfileConsts(src, "r_ADDR")?).map(c => (c.1, "R_" + c.0.trimPrefix("r_"))).collect();
+	for i, r in list {
+		if r.0 != i + 1 {
+			return Err(`${relocFile}: ${r.1} is ${r.0}, after ${i}`);
+		}
+	}
+	// (The names that the source prints are in a string of their own.)
+	val names = sourceOf(s.root, "compiler/lib/internal/objabi/reloctype_string.gl")?;
+	return if names.contains(`"${text.join(list.map(r => r.1), "")}"`) { Ok(list) } else { Err("reloctype_string.gl has other names than reloctype.gl") };
+}
+
+// relocOther is the machine that a type is for, if it is none of Gloss's.
+fn relocOther(name: string) string {
+	for p in [("POWER", "Power"), ("MIPS", "MIPS"), ("RISCV", "RISC-V"), ("LOONG64", "LoongArch"), ("WASM", "WebAssembly"), ("XCOFF", "AIX"), ("PEIMAGE", "Windows"), ("CALLARM", "arm, 32 bits"), ("PCRELDBL", "s390x"), ("PLT", "arm, 32 bits")] {
+		if name.contains(p.0) && name != "R_CALLARM64" {
+			return p.1;
+		}
+	}
+	return "";
+}
+
+// relocRows gives the rows of one of the tables: every type is in one.
+fn relocRows(s: *Site, of: fn(string) bool, more: fn(string) List<string> = _ => []) Result<List<Row>, string> {
+	return Ok((relocList(s)?).filter(r => of(r.1)).map(r => Row(key: r.1, cells: [fmt.sprint(r.0), r.1].concat(more(r.1)))).collect());
+}
+
+// Where the part of archreloc begins that does the work itself, and does
+// not leave it to the system's linker.
+const relocWork = "\n\n\t{\n\t\tval rt = r_.Type();\n\t\tmatch rt {\n";
+
+// relocArm is the arm of a match in the linker's source that does a type:
+// from "objabi.r_NAME", in a list of types or alone, to the first line
+// that is indented like it.
+fn relocArm(src: string, name: string, after: string) Result<string, string> {
+	val _, rest = src.cut(after).okOr(`the linker has no longer ${after}`)?;
+	val word = regex.must(`(?m)^(\t+)(?:objabi\.\w+ \| )*objabi\.r_${name.trimPrefix("R_")}(?: \| objabi\.\w+)* => \{\n`);
+	val m = word.find(rest).okOr(`the linker has no arm for ${name}`)?;
+	val body = rest[m.end:];
+	return body.cut("\n" + m.groupAt(1).unwrap("") + "}").map(c => c.0).okOr(`the arm for ${name} has no end`);
+}
+
+// relocLimit is what the linker tests for a type, in the words of the
+// page.
+fn relocLimit(s: *Site, name: string, size: string, bits: string) Result<string, string> {
+	val arm = sourceOf(s.root, "compiler/lib/backend/link/arm64/asm.gl")?;
+	val data = sourceOf(s.root, "compiler/lib/backend/link/ld/data.gl")?;
+	if name.startsWith("R_DWTXTADDR_") {
+		val src = sourceOf(s.root, relocFile)?;
+		val m = regex.must(`r_${name.trimPrefix("R_")} => \{\n\t+return (0x[0-9a-f]+), ${size};`).find(src).okOr(`${relocFile} has no limit for ${name}`)?;
+		return Ok(`0 to ${objreadHex(m.groupAt(1).unwrap(""))}`);
+	}
+	if bits == "`all = V`" {
+		// The number is written by its size, after a test.
+		if size == "8" {
+			return if data.contains("\n\t\t\t\t8 => target.arch.byteOrder.putUint64(P[off:], u64(o)),\n") { Ok("none") } else { Err("ld/data.gl does not write 8 bytes without a test") };
+		}
+		if !data.contains("if (rt == objabi.r_PCREL || rt == objabi.r_CALL) && o != i64(i32(o)) {") || !data.contains("} else if o != i64(i32(o)) && o != i64(u32(o)) {") {
+			return Err("the tests of a number of 4 bytes in ld/data.gl are others");
+		}
+		return Ok(if ["R_PCREL", "R_CALL"].contains(name) { "-2^31 to 2^31 - 1" } else { "-2^31 to 2^32 - 1" });
+	}
+	val body = relocArm(arm, name, relocWork)?;
+	// (An arm for several types goes on with one for each.)
+	val own = regex.must(`objabi\.r_${name.trimPrefix("R_")} => \{\n\t+if t & (0x\d) != 0 \{`).find(body).map(m => objreadHex(m.groupAt(1).unwrap("")) + 1);
+	val ends = if val Some(m) = regex.must(`if t >= 1 << (\d+) \|\| t < -1 << (\d+) \{`).find(body) {
+		`-2^${m.groupAt(2).unwrap("")} to 2^${m.groupAt(1).unwrap("")} - 1`
+	} else if val Some(m) = regex.must(`if v < 0 \|\| v >= (\d+) \{`).find(body) {
+		`0 to ${int.parse(m.groupAt(1).unwrap("")).unwrap(0) - 1}`
+	} else {
+		return Err(`the arm for ${name} has no test that is known`);
+	};
+	return Ok(ends + own.map(n => `, and V is a multiple of ${n}`).unwrap(""));
+}
+
+// relocLinker holds the column Limits to the tests of the linker, and the
+// rows that no executable has to its code, as far as that is a formula.
+fn relocLinker(s: *Site) Result<List<string>, string> {
+	var wrong: List<string> = [];
+	val rows = (name: string) => s.tableOf(name).okOr(`no table ${name}`).map(t => t.rows.rows);
+	var last = "";
+	for r in rows("reloc-types")? {
+		val says = r.cells[6].replace("the same", last);
+		last = says.cut(",").map(c => c.0).unwrap(says);
+		val has = relocLimit(s, r.key, r.cells[2], r.cells[5])?;
+		if says != has {
+			wrong.push(`the table reloc-types: the linker's limits for ${r.key} are ${has}, and the page says ${says}`);
+		}
+	}
+	val arm = sourceOf(s.root, "compiler/lib/backend/link/arm64/asm.gl")?;
+	val shift = regex.must(`\(u32\(t & 0xfff\) >> (\d)\) << 10|u32\(t & 0xfff\) << 10`);
+	for r in rows("reloc-rare")? {
+		if r.key.startsWith("R_ARM64_LDST") {
+			val m = shift.find(relocArm(arm, r.key, relocWork)?).okOr(`no shift for ${r.key}`)?;
+			val k = int.parse(m.groupAt(1).unwrap("0")).unwrap(0);
+			val want = `1: ${21 - k}-10 = V 11-${k}`;
+			if r.cells[4] != "`" + want + "`" {
+				wrong.push(`the table reloc-rare: ${r.key} has the bits ${want}, and the page says ${r.cells[4]}`);
+			}
+		}
+	}
+	return Ok(wrong);
+}
+
+fn relocTypes(s: *Site) Result<Rows, string> {
+	val rows = relocRows(s, n => !relocMarkerNames.contains(n) && !relocRareNames.contains(n) && relocOther(n) == "")?;
+	return Ok(Rows(what: "types that change bytes", columns: [column("No.", Number), column("Type", Code), column("Size", Written), column("On", Written), column("V", Written), column("Bits", Written), column("Limits", Written), column("Used for", Written)], rows: rows));
+}
+
+fn relocMarkers(s: *Site) Result<Rows, string> {
+	val rows = relocRows(s, n => relocMarkerNames.contains(n))?;
+	return Ok(Rows(what: "types that change nothing", columns: [column("No.", Number), column("Type", Code), column("In", Written), column("Symbol", Written), column("Addend", Written), column("What the linker does", Written)], rows: rows));
+}
+
+fn relocRare(s: *Site) Result<Rows, string> {
+	val rows = relocRows(s, n => relocRareNames.contains(n))?;
+	return Ok(Rows(what: "types of other ways to link", columns: [column("No.", Number), column("Type", Code), column("Size", Written), column("V", Written), column("Bits", Written), column("Made by", Written)], rows: rows));
+}
+
+fn relocOthers(s: *Site) Result<Rows, string> {
+	val rows = relocRows(s, n => relocOther(n) != "", n => [relocOther(n)])?;
+	val all = len((relocList(s)?));
+	return if all == 106 { Ok(Rows(what: "types for other machines", columns: [column("No.", Number), column("Type", Code), column("For")], rows: rows)) } else { Err(`${all} types of relocations, not 106`) };
+}
+
+// relocMachines is the machines that a cell of the column On means.
+fn relocMachines(on: string) List<string> {
+	return machinesKnown.filter(m => on == "all" || m == on || m.endsWith("/" + on) || m.startsWith(on + "/")).collect();
+}
+
+// relocSeen holds Size and On to what the archives have, by gen/objread.gl:
+// a line "reloc R_ADDR 8 weak" with its machines.
+fn relocSeen(s: *Site, on: Map<string, List<string>>) List<string> {
+	var wrong: List<string> = [];
+	val rows = (name: string) => s.tableOf(name).map(t => t.rows.rows).unwrap([]);
+	val has = (name: string) => on.keys().filter(k => k.startsWith(`reloc ${name} `)).collect();
+	for r in rows("reloc-types") {
+		val found = on.get(`reloc ${r.key} ${r.cells[2]}`).unwrap([]);
+		if text.join(found, " ") != text.join(relocMachines(r.cells[3]), " ") || has(r.key).any(k => !k.trimSuffix(" weak").endsWith(" " + r.cells[2])) {
+			wrong.push(`the table reloc-types: ${r.key} is in the objects as ${has(r.key)}, of ${found}`);
+		}
+	}
+	for r in rows("reloc-markers") {
+		if (len(on.get(`reloc ${r.key} 0`).unwrap([])) == 3) != (r.cells[2] == "all") || has(r.key).any(k => k != `reloc ${r.key} 0`) {
+			wrong.push(`the table reloc-markers: ${r.key} is in the objects as ${has(r.key)}`);
+		}
+	}
+	for r in rows("reloc-rare").concat(rows("reloc-others")) {
+		if len(has(r.key)) > 0 {
+			wrong.push(`an object has ${r.key}, and the page says that none has`);
+		}
+	}
+	// The weak ones are in a table on the page.
+	match rowsOf(s.pages, "reloc-weak") {
+		Ok(list) => wrong.push(...differ("the weak relocations", list.map(r => codeOf(r[0]).first().unwrap("")).collect(), on.keys().filter(k => k.endsWith(" weak")).map(k => k.words().collect()[1]).collect())),
+		Err(e) => wrong.push(e),
+	}
+	return wrong;
+}

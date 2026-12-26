@@ -1558,10 +1558,10 @@ A chapter teaches the shape of a table and how to read it. R.1, R.19 and R.32 ar
 | R.23 | amd64 instructions | optab and its forms | `obj/x86/{asm6,aenum,anames}.gl` | opcode, form list, prefix, bytes; forms as 'operands -> case' | script; a formula for each case by hand |
 | R.24 | amd64 VEX and EVEX | 735 opcodes | `obj/x86/avx_optabs.gl` | operands, fields, opcode byte | script |
 | R.25 | Relocation types | those the three targets use | `objabi/reloctype.gl` | number, size, formula, range, target | numbers by script |
-| R.26 | Object file records | 19 blocks | `goobj/{objfile,funcinfo}.gl` | offset tables | by hand; checked by a reader made from the page |
-| R.27 | Symbol kinds, sections, names | 72 kinds | `link/sym/symkind.gl, objabi/symkind.gl` | kind, segment, section, writable, pointers | script |
+| R.26 | Object file records | 18 blocks, 11 records | `goobj/{objfile,funcinfo}.gl` | offset tables | offsets by script, meanings by hand; checked by a reader made from the page |
+| R.27 | Symbol kinds, sections, names | 26 and 73 kinds, 31 patterns of names | `link/sym/symkind.gl, objabi/symkind.gl` | kind, segment, section, writable, pointers | script |
 | R.28 | Shared numbers | funcID 0 to 23, flags, PCDATA, FUNCDATA | `runtime/lib/internal/abi/{symtab,stack}.gl, funcdata.h` | four tables | script |
-| R.29 | Mach-O, ELF and DWARF constants used | about 60 ELF, 36 abbreviations | `link/ld/{macho,elf}.gl, internal/dwarf` | name, value, use; hex dumps of the running program | script; the rest by reference to the public standards |
+| R.29 | Mach-O, ELF and DWARF constants used | 111 ELF, 41 Mach-O, 109 DWARF, 49 abbreviations | `link/ld/{macho,elf}.gl, internal/dwarf` | name, value, use; hex dumps of the running program | script; the rest by reference to the public standards |
 | R.30 | Descriptor, moduledata and function records | all fields | `internal/abi/type.gl, runtime/lib/symtab.gl` | offset, size, field, writer, reader | offsets from debug information |
 | R.31 | g, m, p, sched, span and heap records | all fields | `runtime/lib/{runtime2,mheap}.gl` | as R.30, for each target | as R.30 |
 | R.32 | Size classes | 68 | `internal/runtime/gc/sizeclasses.gl` | size, pages; divisor and look-ups by rule | script |

@@ -186,6 +186,7 @@ A term is explained in full where it first appears. This page has a short defini
 | pseudo-register | | 5.1 | A name for a place that is no register of the machine: `SB` for globals, `FP` for arguments, `SP` for locals, `PC` for code. |
 | pseudo-instruction | | 5.1 | A line of assembly that makes no instruction, such as `TEXT`, or stands for several. |
 | relocation | | 5.2 | A note that the linker has to put an address into certain bytes, with the formula for it. |
+| weak relocation | | 5.2 | A relocation that does not keep its symbol in the program. |
 | addend | | 5.2 | A number that a relocation adds to the symbol's address. |
 | liveness | live | 5.3 | Whether a value may still be used after a point. |
 | stack map | | 5.3 | For a point of a function, which words of its frame hold live pointers. |
@@ -246,6 +247,7 @@ A term is explained in full where it first appears. This page has a short defini
 | section header | | 6.14 | A record of an ELF file that describes a section. |
 | stack split check | nosplit check | 6.15 | The linker's proof that functions without a stack check fit in the room left for them. |
 | DWARF | debug information | 6.17 | The format that tells a debugger the functions, lines, variables and types of a program. |
+| abbreviation | | 6.17 | In debug information, the shape that many entries share: a tag, and the attributes with their forms. |
 | location list | | 6.16 | Where a variable is, for each stretch of code. |
 | runtime | | 7.1 | The code in every program that hands out memory, runs tasks, and collects what is no longer used. |
 | task | goroutine | 8.11 | A function that runs beside others, on a small stack of its own. The runtime puts tasks on threads. |
