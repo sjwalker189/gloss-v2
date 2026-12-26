@@ -454,7 +454,7 @@ The source-like printer and the indented dump: op, flags, class, escape, positio
 *Sources:* `compiler/lib/backend/ir/{fmt,dump,html}.gl`
 
 **3.17 The contract between compiler, linker and runtime** (required, L, 1 page)  
-One place for everything the three must agree on: the 228 runtime functions and variables the compiler calls, by topic, with signatures and the construct that calls each; symbols the linker supplies; attributes (nosplit, nowritebarrier, noescape, linkname); numbers shared by all (stack guard, funcID, PCDATA, FUNCDATA). Which chapter teaches each.  
+One place for everything the three must agree on: the 227 runtime functions and variables the compiler calls, by topic, with signatures and the construct that calls each; symbols the linker supplies; attributes (nosplit, nowritebarrier, noescape, linkname); numbers shared by all (stack guard, funcID, PCDATA, FUNCDATA). Which chapter teaches each.  
 *Test:* Names extracted from builtin.gl equal the table, and each has a declaration in the runtime with the same type.  
 *After:* 3.15  
 *Sources:* `compiler/lib/backend/typecheck/builtin.gl`, `compiler/lib/internal/goobj/builtinlist.gl`, `compiler/lib/types/predicates.gl`, `compiler/lib/unified/directives.gl`, `runtime/lib/internal/abi`
@@ -1146,7 +1146,7 @@ What the first task does, the init records, main, leaving while other tasks run,
 *Sources:* `runtime/lib/proc.gl`, `runtime/lib/internal/runtime/exithook`, `runtime/lib/panic.gl`
 
 **7.10 The first boot: the smallest runtime** (required, M, 1 page)  
-A runtime of a few hundred lines, given whole as code, that runs area(): one thread, one task with a large stack, memory handed out and never taken back, print by write, panic by exit. Which of the 228 functions it must have and which may stop the program. The order in which part 8 replaces its pieces.  
+A runtime of a few hundred lines, given whole as code, that runs area(): one thread, one task with a large stack, memory handed out and never taken back, print by write, panic by exit. Which of the 227 functions it must have and which may stop the program. The order in which part 8 replaces its pieces.  
 *Test:* The page's code is built and prints "total 15.14". It does not exist yet: it must be written and tested with the page.  
 *After:* 7.9, 7.4  
 *Sources:* `runtime/lib/stubs.gl`, `runtime/lib/print.gl`, `compiler/lib/backend/typecheck/builtin.gl`
@@ -1542,7 +1542,7 @@ A chapter teaches the shape of a table and how to read it. R.1, R.19 and R.32 ar
 | R.7 | Export data and unit codes | all codes | `internal/pkgbits/*.gl, unified/codes.gl, noder/codes.gl` | the byte grammar: code, then its fields in order | numbers by script, fields by hand; checked by a decoder made from the page |
 | R.8 | Names that carry declarations | 16 prefixes | `unified/unit.gl, importer/importer.gl` | prefix, what follows, value, reader | script |
 | R.9 | Tree operations | 150 | `backend/ir/node.gl, node_gen.gl` | operation, struct, fields, meaning | script |
-| R.10 | Runtime functions the compiler calls | 228, and 299 by number | `typecheck/builtin.gl, goobj/builtinlist.gl` | Gloss signature, construct, chapter; the number is part of the object format | script; construct by hand |
+| R.10 | Runtime functions the compiler calls | 227, and 297 by number | `typecheck/builtin.gl, goobj/builtinlist.gl` | Gloss signature, construct, chapter; the number is part of the object format | script; construct by hand |
 | R.11 | Compiler flags and -d settings | all | `backend/base/{flag,debug}.gl` | name, meaning | script |
 | R.12 | General SSA operations | 455 in the old source, 2,012 in the table with vectors | `rules/ops/{generic,simdgeneric}.ops; history genericOps.go for what it computes` | one line: name, arguments, result type, aux, flags, what it computes | script, compared field by field with opcodeTable; what it computes by hand, and run |
 | R.13 | arm64 operations | 660 | `rules/ops/{ARM64,simdARM64}.ops, ssa/opGen.gl for registers and instruction; history ARM64Ops.go for what it computes` | as R.12, with the registers and the instruction | script; what it computes by hand, and run |

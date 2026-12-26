@@ -10,7 +10,7 @@ search: The functions and variables of the Gloss runtime that compiled code refe
 
 ## The numbers
 
-The first 299 symbols have a **number**. An object refers to a symbol by a package and an index. For these the package is 2147483644, a number that no package has, and the index is the number of the row, so that no object needs to have their names. The last 36 are descriptors of types, whose names begin with `type:` and not with `runtime.` The linker has the same list, and finds the name there.
+The first 297 symbols have a **number**. An object refers to a symbol by a package and an index. For these the package is 2147483644, a number that no package has, and the index is the number of the row, so that no object needs to have their names. The last 36 are descriptors of types, whose names begin with `type:` and not with `runtime.` The linker has the same list, and finds the name there.
 
 So the order is a part of the format of objects. A symbol that is put in the middle changes the meaning of every object that was made before, and the linker cannot see it. New ones belong at the end, and the compiler, the linker and all packages have to be built again.
 
