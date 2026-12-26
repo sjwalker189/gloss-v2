@@ -27,6 +27,8 @@ fill(i, operands):
   for each value v of each operand:
     bits, name = rule(v)
     if the rule refuses v: return none
+    if v is a size:
+      if not agrees(i, bits): return none
     if name in fields:
       if fields[name] != bits: return none
     fields[name] = bits
@@ -37,6 +39,11 @@ fill(i, operands):
 The names of the fields matter. In `ZADD Z1.H, Z3.H, Z3.H` both the second and the third operand give the field `Zdn`, so they have to be one register, and all three give `size`, so they have to have elements of one size. That is how the table says what belongs together, with no code for it. A rule with the bits `nothing` takes no part in this, and one without a field, such as `0 where v == H`, only looks.
 
 The first instruction that takes the operands is used.
+
+An instruction may be for one size only, though the rules of its operands are for all. `agrees` finds that out. If the fixed bits have some of the bits that the rule of a size can give, the rule has to give the same: `ZDUP` has the size D in its fixed bits, so `ZDUP R1, Z3.B` is refused. Two cases cannot be seen in the bits, and the assembler has a list of the opcodes:
+
+- The size B has no bits. So `ZANDVB`, `ZCLASTAB`, `ZCLASTBB`, `ZCPYB`, `ZEORVB`, `ZINSRB`, `ZLASTAB`, `ZLASTBB`, `ZORVB`, `ZSMAXVB`, `ZSMINVB`, `ZUMAXVB` and `ZUMINVB` take B only.
+- The register of `ZCLASTAW`, `ZCLASTBW`, `ZCPYW`, `ZDUPW`, `ZINDEXW`, `ZINSRW`, `ZLASTAW` and `ZLASTBW` has 32 bits. It goes with B, H and S, and not with D.
 
 ## The values of an operand
 
@@ -58,7 +65,7 @@ The classes, the way an operand is written, and its values in the order in which
 | `MEMOFFMULVL` | `(VL*2)(R1)`, `(-VL*2)(R1)` | base register, its size, how many times the length of a vector |
 | `MEMEXT` | `(R2<<1)(R1)`, `(Z2.D.UXTW<<2)(R1)` | base register, its size, index register, its size, kind of extension, shift |
 
-A register is its number, 0 to 31. `PN0` to `PN15` are 16 to 31, and `RSP` is 63, so that its lower five bits are 31 too and it is not `ZR`. The kind of extension is 1 for `UXTW`, 2 for `SXTW`, 4 for a shift without one, and 0 for neither. In a `MEMEXT` a rule for a field that begins with `R` takes general registers only, and one that begins with `Z` scalable ones only. For `ZFCPY` and `ZFDUP` the constant is first made into its [8 bits](arm64-cases.md#helpers); for the few others with a constant such as `$(0.5)` it is the 32 bits of the number, written in hexadecimal in the rules.
+A register is its number, 0 to 31. `PN0` to `PN15` are 16 to 31, and `RSP` is 63, so that its lower five bits are 31 too and it is not `ZR`. The kind of extension is 1 for `UXTW`, 2 for `SXTW`, 4 for a shift without one, and 0 for neither. In a `MEMEXT` a rule for a field that begins with `R` takes general registers only, and one that begins with `Z` scalable ones only. A few loads may be written without the index register of their `MEMEXT`, as `ZLDFF1B (R1), P1.Z, [Z2.B]`: then its value is `none`, for which their rule gives `ZR`, and the three values after it are not looked at. For `ZFCPY` and `ZFDUP` the constant is first made into its [8 bits](arm64-cases.md#helpers); for the few others with a constant such as `$(0.5)` it is the 32 bits of the number, written in hexadecimal in the rules.
 
 Operands are written in the opposite order to ARM's, as everywhere: the result is last. The opcodes are ARM's names with a `Z` in front if the instruction has a vector, or a `P` if only predicates, and some have a letter at the end for the size of a register that is not a vector.
 
@@ -138,13 +145,3 @@ The text in the first column is that of the source, in ARM's manner with the ope
 The last column was read by LLVM 22. It knows a dozen of them that LLVM 21 does not.
 
 {{table arm64-vectors}}
-
-## What is wrong in the tables
-
-Every operand was tried with values on both sides of its limits, and the assembler does what the rules say. In these places the rules, or the code around them, are not what the processor needs:
-
-- `ZSQRSHRN`, `ZSQRSHRUN` and `ZUQRSHRN` from H to B have the rule `v<<16` for a shift from 1 to 8, and it has to be `(8 - v)<<16`. A shift by 2 is encoded as one by 6. The last column shows it.
-- `ZAND`, `ZORR`, `ZEOR` and `ZDUPM` with elements of 32 bits and a constant that has ones above them, such as `ZAND $-2, Z3.S, Z3.S`, get the mask for elements of 64 bits, which is another one. The constant has to be cut to 32 bits first, as `mask` does here.
-- An instruction for one size may have that size in its fixed bits, and a rule that adds the size of the operand. `ZDUP R1, Z3.B` is taken, and becomes the instruction for `Z3.D`. The examples here have the size that agrees with the fixed bits. A rebuild should refuse the others: where the fixed bits already have some of a rule's bits, the rule has to give the same. For an opcode that ends in `B`, whose size is 0, it has to look at the name.
-- `ZR` as the base register of a `MEMOFF` or a `MEMOFFMULVL` is taken for `RSP`, which has the same number. The rule says that it is refused, but it is given only the lower five bits.
-- The rule `Rm: 31 where v == 0` is meant for an index register that is left out. It is never followed, for without an index the operand is a `MEMOFF`, and no instruction of these takes one. So `ZLDFF1B (R1), P1.Z, [Z2.B]` is refused, though the text in the first column allows it.

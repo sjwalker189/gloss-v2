@@ -3,7 +3,7 @@ tab: arm64 instructions
 chapter: R.21
 place: 1
 need: Reference. The table is made from the assembler's source each time the site is. The examples are written by hand, and assembled and read back by the check.
-search: The table by which the Gloss assembler encodes arm64 instructions: opcode, classes of operands, encoding case and size, in the order of the search, with an example of every row, its words and its text in ARM's syntax. It explains the classes of operands, and what the assembler does not check.
+search: The table by which the Gloss assembler encodes arm64 instructions: opcode, classes of operands, encoding case and size, in the order of the search, with an example of every row, its words and its text in ARM's syntax. It explains the classes of operands, and what the assembler refuses.
 
 The assembler finds the bits of an instruction in three steps. It gives each operand a class. It looks for the first row of a table that has the opcode and takes these classes. The row names a case, which is a formula for the bits. This page has the classes and the rows, [the second](arm64-cases.md) the formulas, and [the third](arm64-opcodes.md) the opcodes with the constant parts of their words. With the three, and [the system registers](arm64-system.md), you can write an assembler for all that the Gloss toolchain uses. Chapters [[5.10 => 5.10]] and [[5.11 => 5.11]] teach how it is done; the scalable vectors have [tables of their own](arm64-vectors.md).
 
@@ -78,7 +78,7 @@ The class of an operand is the smallest set that it belongs to. For most operand
 
 `arm64operandsQuarter` gives the place of the 16 bits that hold all ones of a number, or -1, and `arm64operandsBitmask` is -1 for what is [not a bit mask](arm64-cases.md#two-programs). The opcode has a say in four ways:
 
-- For `MOVW`, and for the 32-bit forms of `ADD`, `SUB`, `CMP`, `CMN` and of all logical instructions, only the lower 32 bits count, and `width` is 32. `MOVWU` is not among them.
+- For `MOVW` and `MOVWU`, and for the 32-bit forms of `ADD`, `SUB`, `CMP`, `CMN` and of all logical instructions, only the lower 32 bits count, and `width` is 32. Both make the upper half of the register 0.
 - `ADDCON2` becomes `LCON` for `ADDS`, `SUBS` and their 32-bit forms: two additions would set the flags twice.
 - For `MOVD` and the 64-bit forms of additions, comparisons and logical instructions, a constant that came out as `LCON` or `VCON` is classed again, by the number of instructions that [load it](arm64-cases.md#two-programs): 1 is `MOVCON`, 2 `MOVCON2`, 3 `MOVCON3` and 4 `VCON`.
 - A constant in any other instruction keeps its class. `VCON` takes all of them, so the rows for shifts and the like say `VCON`, and the formula of the case checks the limits.
@@ -181,40 +181,34 @@ These are examples of the limits that the formulas state with `must`. Both the a
 | `TLBI VMALLE1IS, R1` | the operation has no register |
 | `DC IVAC` | the operation has one |
 
-## What the assembler does not check
+These limits hold for several opcodes, and each was tried with all of them:
 
-These instructions are wrong, and the assembler of the tree accepts them. A rebuild should refuse them, as the formulas do. In the second column are the words that the assembler makes, in the last the opcodes for which it is so. The lines were found by trying every opcode with the operands of all rows, and every vector opcode with all arrangements, and by reading the words back with LLVM's disassembler. Other limits, of constants in instructions that have few forms, were tried one by one. There may be more.
+{{check arm64-limits}}
 
-{{check arm64-unchecked}}
+| Instruction | Opcodes | Why |
+| --- | --- | --- |
+| `MOVD.P 0x100000008(R1), R2` | `MOVD MOVW MOVWU MOVH MOVHU MOVB MOVBU` | With `.P` or `.W` the offset has 9 bits with a sign. So it is for stores, and for `FMOVS`, `FMOVD` and `FMOVQ` |
+| `CCMN EQ, R1, $33, $1` | `CCMN CCMNW CCMP CCMPW` | The constant has five bits |
+| `CCMN EQ, R1, R2, $77` | `CCMN CCMNW CCMP CCMPW` | There are four flags |
+| `BFI $60, R1, $30, R2` | `BFI BFIW SBFIZ SBFIZW UBFIZ UBFIZW` | The field would go beyond the register |
+| `UBFX $3, R1, $0, R2` | `BFXIL BFXILW SBFX SBFXW UBFX UBFXW` | A field has a bit at least |
+| `FCMPS $(1.0), F1` | `FCMPS` | The only constant to compare with is 0 |
+| `PRFM 1(R1), PLDL1KEEP` | `PRFM` | The offset is a multiple of 8 |
+| `VSHL $-1, V1.S4, V2.S4` | `VSHL VSLI VSQSHL VUQSHL` | A shift to the left goes from 0 |
+| `VLD2 (R1), [V1.B16]` | `VLD2 VLD3 VLD4 VLD2R VLD3R VLD4R` | The list has as many registers as the name of the opcode says |
+| `VLD2 (R1), [V4.D1, V5.D1]` | `VLD2 VLD3 VLD4 VST2 VST3 VST4` | There is no such instruction: `D1` is for `VLD1`, `VST1` and the forms with `R` |
+| `VLD1 5(R1), V1.B[1]` | `VLD1` | An offset is only for `.P`. So it is for `VST1` |
+| `VFCVTN V2.H8, V4.B8` | `VFCVTN VFCVTN2` | It makes S of D. The machine has a form from S to H, which the assembler does not know |
+| `VFCVTL V2.S4, V4.D2` | `VFCVTL VFCVTL2` | `VFCVTL` takes `V2.S2`, and `VFCVTL2` takes `V2.S4` |
+| `VDUP V2.S[1], V4.B16` | `VDUP` | The element and the result have one size |
+| `VTBL V2.B16, [V5.H8], V4.B16` | `VTBL VTBX` | A table is of bytes, `B16` |
+| `VREV32 V2.D2, V4.D2` | `VREV32 VREV64` | There is no such instruction |
+| `VSHADD V2.D2, V3.D2, V4.D2` | `VSHADD VSRHADD VUHADD VURHADD` | There is no such instruction |
+| `SVC $0x12345` | `SVC HVC SMC BRK HLT DCPS1 DCPS2 DCPS3` | The constant has 16 bits |
+| `DMB $33` | `DMB DSB ISB` | Four bits |
+| `HINT $133` | `HINT` | Seven bits |
+| `CLREX $33` | `CLREX` | Four bits |
+| `STXP (R2, RSP), (R1), R6` | `STXP STXPW STLXP STLXPW` | `RSP` cannot be in a pair: its number is that of `ZR` there |
+| `LDXP (R1), (RSP, R5)` | `LDXP LDXPW LDAXP LDAXPW` | The same |
 
-| Instruction | Words | Opcodes | What is wrong |
-| --- | --- | --- | --- |
-| `MOVWU $0x12340000, R4` | `00000000` | `MOVWU` | A constant for `MOVWU` gives the word 0, which stops the program. `MOVW` and `MOVD` are right |
-| `SWPD R1, x-0(SP), R2` | `f8218002` | `SWPD` | With a named place at the bottom of the frame the base register is lost, and the word has `R0`. So it is for all opcodes with the rows of `SWPD` |
-| `CASPD (R2, R3), x-0(SP), (R4, R5)` | `48227c04` | `CASPD CASPW` | The same |
-| `ADR 5(PC), R4` | `10000004` | `ADR` | A distance in instructions counts as 0, also in `ADRP`. A label is right |
-| `MOVD.P 0x100000008(R1), R2` | `f8408422` | `MOVD MOVW MOVWU MOVH MOVHU MOVB MOVBU` | With `.P` or `.W` an offset loses all bits above 32, and what is left is taken. So it is for stores, and for `FMOVS`, `FMOVD` and `FMOVQ` |
-| `CCMN EQ, R1, $33, $1` | `ba410821` | `CCMN CCMNW CCMP CCMPW` | A constant above 31 loses its upper bits |
-| `CCMN EQ, R1, R2, $77` | `ba42006d` | `CCMN CCMNW CCMP CCMPW` | A value above 15 for the flags spoils other fields |
-| `BFI $60, R1, $30, R2` | `b3447422` | `BFI BFIW SBFIZ SBFIZW UBFIZ UBFIZW` | The field goes beyond the register, and becomes another operation |
-| `UBFX $3, R1, $0, R2` | `d3430822` | `BFXIL BFXILW SBFX SBFXW UBFX UBFXW` | A field without a bit becomes another operation |
-| `FCMPS $(1.0), F1` | `1e202028` | `FCMPS` | The comparison is with 0, whatever the constant is |
-| `PRFM 1(R1), PLDL1KEEP` | `f9800020` | `PRFM` | An offset that is no multiple of 8 is rounded down |
-| `VSHL $-1, V1.S4, V2.S4` | `4f1f5422` | `VSHL VSLI VSQSHL VUQSHL` | A negative shift changes the size of the elements |
-| `VLD2 (R1), [V1.B16]` | `4c408021` | `VLD2 VLD3 VLD4 VLD2R VLD3R VLD4R` | The number of registers is compared with the opcode only if the base moves by a constant |
-| `VLD2 (R1), [V4.D1, V5.D1]` | `0c408c24` | `VLD2 VLD3 VLD4 VST2 VST3 VST4` | There is no such instruction |
-| `VLD1 5(R1), V1.B[1]` | `0d5f0421` | `VLD1` | An offset without `.P` changes other fields. So it is for `VST1` |
-| `VFCVTN V2.H8, V4.B8` | `0e616844` | `VFCVTN VFCVTN2` | Any arrangement gives the words for D and S |
-| `VFCVTL V2.S4, V4.D2` | `0e617844` | `VFCVTL VFCVTL2` | This is the word for `V2.S2`. `VFCVTL2` accepts `V2.S2` in the same way |
-| `VDUP V2.S[1], V4.B16` | `4e030444` | `VDUP` | The index is counted in elements of the result |
-| `VTBL V2.B16, [V5.H8], V4.B16` | `4e0200a4` | `VTBL VTBX` | The arrangement of the table is not looked at |
-| `VREV32 V2.D2, V4.D2` | `6ee00844` | `VREV32 VREV64` | There is no such instruction |
-| `VSHADD V2.D2, V3.D2, V4.D2` | `4ee20464` | `VSHADD VSRHADD VUHADD VURHADD` | There is no such instruction |
-| `SVC $0x12345` | `d40468a1` | `SVC HVC SMC BRK HLT DCPS1 DCPS2 DCPS3` | The constant loses the bits for which there is no room |
-| `DMB $33` | `d50331bf` | `DMB DSB ISB` | The same |
-| `HINT $133` | `d50320bf` | `HINT` | The same |
-| `CLREX $33` | `d503315f` | `CLREX` | The same |
-| `STXP (R2, RSP), (R1), R6` | `c8267c22` | `STXP STXPW STLXP STLXPW` | `RSP` in a pair is taken for `ZR`. `STP` and `LDP` refuse it |
-| `LDXP (R1), (RSP, R5)` | `c87f143f` | `LDXP LDXPW LDAXP LDAXPW` | The same |
-
-In one place it is the other way round: the assembler refuses a load or store that is right. An offset of more than 32 bits stands after the code, but is examined by its lower 32 bits. `MOVD 0x100000008(R1), R2` is refused for its 8, and `MOVD 0x112345678(R1), R2` is taken.
+An offset that stands after the code has up to 64 bits: `MOVD 0x100000008(R1), R2` is taken. Only the pairs of the opcodes in [the list above](#the-class-of-an-offset) can have one.

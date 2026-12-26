@@ -136,21 +136,15 @@ The bytes of a row, for a line of VEX, are `op`, the fields of the prefix; `z1`,
 
 ## What is refused
 
-{{check amd64-faults}}
-| Instruction | `glossasm` says | Why |
-| --- | --- | --- |
-| `VPGATHERDD Y2, (AX)(Y7*4), Y2` | `refused` | The mask, the index and the result of a gather have to be three registers. The processor would stop the program. |
-| `VPGATHERDD (AX)(Y7*4), K1, Y7` | `refused` | With EVEX, the index and the result. |
-| `VADDPD.Z Z1, Z2, Z3` | `refused` | Zeroing without a mask. |
-| `VADDPD.RU_SAE (AX), Z2, Z3` | `refused` | Rounding with memory. |
-| `VADDPD.BCST Z1, Z2, Z3` | `refused` | Broadcast without memory. |
-| `VADDPD Z1, Z2, K0, Z3` | `refused` | `K0` as a mask. |
+{{check amd64-refused}}
+| Instruction | Why |
+| --- | --- |
+| `VPGATHERDD Y2, (AX)(Y7*4), Y2` | The mask, the index and the result of a gather have to be three registers. The processor would stop the program. |
+| `VPGATHERDD (AX)(Y7*4), K1, Y7` | With EVEX, the index and the result. |
+| `VADDPD.Z Z1, Z2, Z3` | Zeroing without a mask. |
+| `VADDPD.RU_SAE (AX), Z2, Z3` | Rounding with memory. |
+| `VADDPD.BCST Z1, Z2, Z3` | Broadcast without memory. |
+| `VADDPD Z1, Z2, K0, Z3` | `K0` as a mask. |
+| `VMOVUPD.Z Z1, K1, (AX)` | A processor does not zero parts of memory, and stops the program at this. The same is true of every other instruction whose result is in memory. |
 
-The encoder on this page does not look for the first two. The rest it refuses, and the check gives it every form of EVEX with every suffix. Whatever it accepts is read by LLVM as well, with a displacement of three units.
-
-One thing is accepted and should not be:
-
-{{check amd64-faults}}
-| Instruction | `glossasm` makes | What is wrong |
-| --- | --- | --- |
-| `VMOVUPD.Z Z1, K1, (AX)` | `62 f1 fd c9 11 08` | A processor does not zero parts of memory, and stops the program at this. The same is true of `.Z` in every other instruction that takes it and whose result is in memory. |
+The check gives the encoder on this page every form of EVEX with every suffix, and it refuses what the assembler refuses. Whatever it accepts is read by LLVM as well, with a displacement of three units.

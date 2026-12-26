@@ -26,7 +26,7 @@ A register that is only read is refused in `MSR`, and one that is only written i
 
 ## The registers
 
-The numbers of all but one agree with those that LLVM has for the names. `GMID_EL1` is wrong: ARM's number is op0 3, op1 1, CRn 0, CRm 0 and op2 4, or `0x190080`. For the names `AMEVCNTR04_EL0` to `AMEVCNTR015_EL0` and `AMEVTYPER04_EL0` to `AMEVTYPER015_EL0` LLVM has none. `ICV_` registers have the numbers of the `ICC_` ones, and are what a virtual machine finds there.
+The numbers agree with those that LLVM has for the names. For the names `AMEVCNTR04_EL0` to `AMEVCNTR015_EL0` and `AMEVTYPER04_EL0` to `AMEVTYPER015_EL0` LLVM has none. `ICV_` registers have the numbers of the `ICC_` ones, and are what a virtual machine finds there.
 
 {{table arm64-registers}}
 

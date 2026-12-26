@@ -3,7 +3,7 @@ tab: amd64 encoding
 chapter: R.23
 place: 1
 need: Reference, for a reader who builds for amd64. The classes, the prefixes and the rows are made from the assembler's source. The formulas are written by hand, and encode every row as the assembler does.
-search: How an amd64 instruction becomes bytes in Gloss's assembler: the classes of operands and which includes which, the prefixes of the rows, a formula for each case, the rules for REX, ModRM, SIB and displacements, the table of moves to special registers, and what the assembler gets wrong.
+search: How an amd64 instruction becomes bytes in Gloss's assembler: the classes of operands and which includes which, the prefixes of the rows, a formula for each case, the rules for REX, ModRM, SIB and displacements, the table of moves to special registers, and what the assembler refuses.
 
 An instruction for amd64 has from one to fifteen bytes, and which it has depends on its operands. `ADDQ` alone has five forms: one for a small constant, one for a constant and `AX`, one for any other constant, and two for registers and memory, with the register first or last. This is the last `ADDQ` of the running program:
 
@@ -47,7 +47,7 @@ A register has a kind and a number. The numbers go up in the order of the row. F
 
 {{table amd64-registers}}
 
-The general registers are not in the order of the alphabet: `AX` is 0, `CX` 1, `DX` 2 and `BX` 3. An instruction for a byte reads the numbers 4 to 7 in two ways. With any REX prefix they are the lowest bytes of `SP`, `BP`, `SI` and `DI`; without one they are `AH`, `CH`, `DH` and `BH`.
+The general registers are not in the order of the alphabet: `AX` is 0, `CX` 1, `DX` 2 and `BX` 3. An instruction for a byte reads the numbers 4 to 7 in two ways. With any REX prefix they are the lowest bytes of `SP`, `BP`, `SI` and `DI`; without one they are `AH`, `CH`, `DH` and `BH`. So these four cannot be used in an instruction that needs REX.
 
 ## Classes of operands
 
@@ -86,7 +86,7 @@ What the prefix writes is the first thing after the byte of a segment. `W` stand
 
 A memory operand on a segment register, `8(FS)` or `(AX)(GS*1)`, puts a byte before all of this: `26` for `ES`, `2E` for `CS`, `3E` for `DS`, `64` for `FS` and `65` for `GS`. `(TLS)` is `64` on Linux as well. `SS` has none. In 64-bit mode a processor obeys only the bytes of `FS` and `GS`, so nothing is lost by that.
 
-The assembler looks for a segment in the first operand and the last. In three operands or more, memory may stand between them, and there [the byte is forgotten](#what-the-assembler-does-wrongly). An encoder of your own should look at every operand.
+The assembler looks for a segment in every operand: of three or more, memory may stand between two others.
 
 {{code docs/internals/gen/x86enc.gl x86encSegment}}
 
@@ -108,9 +108,9 @@ A formula has parts, split by semicolons, that are done from left to right. In t
 | `modrm(1, 2)` | Writes ModRM for operand 1, in memory or a register, and the register 2, and after it SIB and a displacement if the address needs them. The fourth bit of 2 goes to the bit R of REX. |
 | `modrm(1, /z1)` | The same with a digit of the opcode in place of the register: here the byte after the cursor. |
 | `R(1)` | Writes nothing. The fourth bit of the register's number goes to the bit R of REX. |
-| `ib(1)` | Writes the lowest byte of the constant. |
-| `iw?(1)` | Writes the lowest two bytes of the constant, if there is one. |
-| `iz(1)` | Writes the lowest four bytes of the constant, or two if the row's prefix is `pe`. |
+| `ib(1)` | Writes the constant as one byte. As in all of these, one that does not fit is [refused](#what-is-refused). |
+| `iw?(1)` | Writes the constant as two bytes, if there is one. |
+| `iz(1)` | Writes the constant as four bytes, or as two if the row's prefix is `pe`. |
 | `i(1)` | As `iz` if the line's first class is `yi32`, and as `ib` otherwise. |
 | `media` | If the line has two bytes or more of the row and the first is `66`, `F2` or `F3`, writes it and moves the cursor on. Then writes `0F`, unless that was the last byte written, and the byte at the cursor. |
 | `byte(1)` | Takes `AL` for `AX` and so on, in this operand. |
@@ -231,9 +231,13 @@ The parts above, put together. `vex` and `evex` are on [the page on VEX and EVEX
 
 {{code docs/internals/gen/x86enc.gl x86encode}}
 
+{{code docs/internals/gen/x86enc.gl x86encRefused}}
+
 {{code docs/internals/gen/x86enc.gl X86encState.write}}
 
 {{code docs/internals/gen/x86enc.gl X86encState.put}}
+
+{{code docs/internals/gen/x86enc.gl X86encState.immediate}}
 
 {{code docs/internals/gen/x86enc.gl X86encState.number}}
 
@@ -241,23 +245,31 @@ The parts above, put together. `vex` and `evex` are on [the page on VEX and EVEX
 
 {{code docs/internals/gen/x86enc.gl x86encArgument}}
 
-## What the assembler does wrongly
+## What is refused
 
-These are mistakes of Gloss's assembler. The bytes are what it writes now, and the check fails when one of them is put right.
+The tables have lines for these, or room, and the assembler refuses them all the same, and so does the encoder above:
 
-{{check amd64-faults}}
-| Instruction | `glossasm` makes | What is wrong |
-| --- | --- | --- |
-| `ADDQ $0x89abcdef, R9` | `49 81 c1 ef cd ab 89` | The class `yi32` takes constants up to 2^32 - 1, but the processor extends the four bytes with their sign. This adds a negative number. All instructions with W and `iz` do so, and `PUSHQ`. |
-| `ADDB $300, R9` | `41 80 c1 2c` | What does not fit is cut off without a word. Every constant in one or two bytes is cut so, if its class is `yi32`. |
-| `JCXZL 0(PC)` | `67 e3 fe` | The jump has three bytes, and with a target behind it the distance is counted as if it had two. It ends one byte too far. |
-| `MOVB AH, R9B` | `41 88 e1` | With REX the number 4 is not `AH` but the lowest byte of `SP`. |
-| `MOVQ M5, M6` | `48 0f 6e f5` | The class `ymm` includes the MMX registers, and the opcode reads a general one: this moves `BP`. `PEXTRD`, `PEXTRQ`, `PEXTRB`, `PINSRB`, `PINSRD` and `PINSRQ` take MMX registers likewise. |
-| `BOUNDW BP, (R9)` | `66 41 62 29` | The instruction is not there in 64-bit mode, where `62` starts EVEX. `PUSHAW`, `POPAW`, and `PUSHL` and `POPL` or `PUSHW` and `POPW` of `CS`, `SS`, `DS` and `ES`, are not refused either. |
-| `FUCOMPP F0, F7` | `da ef` | Only `F1` has an encoding. The same is true of `FCOMDPP`. |
-| `FLDENV (R9)` | `refused` | The operand counts as one that is written, and the case looks for one that is read. |
-| `IMUL3Q $7, 8(GS), R9` | `4c 6b 0c 25 08 00 00 00 07` | The byte `65` for `GS` is missing, because the memory is neither the first operand nor the last. This reads another place in memory. The same is true of every instruction with memory between two others, as `PSHUFD $1, (AX)(FS*1), X2`. |
-| `CALL 0(PC)` | `crash` | A call of a place in the same function is reported, and then the assembler reads through a null pointer. |
+{{check amd64-refused}}
+| Instruction | Why |
+| --- | --- |
+| `ADDQ $0x89abcdef, R9` | The processor extends the four bytes of the constant with their sign, and would add a negative number. All instructions with W and `iz` do so, and `PUSHQ`. `ADDQ $-0x76543211, R9` has those bytes, and says what it does. |
+| `ADDB $300, R9` | The constant has room for one byte. |
+| `ADDW $70000, R9` | Or for two. |
+| `BYTE $300` | The same is true of data. |
+| `MOVB AH, R9B` | With REX the number 4 is not `AH` but the lowest byte of `SP`. |
+| `MOVBQZX AH, BX` | W is in REX too. |
+| `PADDB AX, M5` | The number of a general register would be read as that of an MMX one, |
+| `PINSRB $1, M5, X1` | and the other way round. |
+| `BOUNDW BP, (R9)` | The instruction is not there in 64-bit mode, where `62` starts EVEX. |
+| `PUSHAW` | Nor is this one, |
+| `POPAW` | nor this. |
+| `PUSHW CS` | Of the segment registers only `FS` and `GS` can be pushed, |
+| `POPW DS` | and popped, |
+| `PUSHL FS` | with 64 bits or 16. |
+| `FUCOMPP F0, F7` | Only `F1` has an encoding. |
+| `FCOMDPP F0, F7` | The same. |
+| `CALL 0(PC)` | A call is of a function by its name, or of an address in a register or memory. |
+| `MOVQ 2147483648(AX), R9` | A displacement has 32 bits with its sign. |
 
 `JCXZW` is the same instruction as `JCXZQ`: on amd64 there is none that tests 16 bits of `CX`.
 

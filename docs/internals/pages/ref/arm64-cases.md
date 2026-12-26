@@ -422,12 +422,12 @@ word IMM | reg<<16 | from<<10 | from3<<5 | to
 ## Loading a constant or an address
 
 ```arm64-case 32 | One instruction.
-must op in [MOVD, MOVW]
+must op in [MOVD, MOVW, MOVWU]
 word move(to, to.ZR, from, from.class, if op == MOVD { 64 } else { 32 })
 ```
 
 ```arm64-case 12 | Two to four instructions.
-must op in [MOVD, MOVW]
+must op in [MOVD, MOVW, MOVWU]
 words load(to, from, if op == MOVD { 64 } else { 32 })
 ```
 
@@ -456,7 +456,7 @@ word REG[ADD] | 1<<21 | 27<<16 | 3<<13 | (from.base or 31)<<5 | to
 ```
 
 ```arm64-case 68 | The address of a symbol: its page, then its place in the page. The linker fills both.
-must op != MOVW
+must op == MOVD
 word IMM[ADRP] | to
 word IMM[ADD] | to<<5 | to
 reloc ADDRARM64 8 from
@@ -753,15 +753,13 @@ word REG | (to2 or 31)<<16 | (from.second or 31)<<10 | to.base<<5 | a
 ```
 
 ```arm64-case 47 | An operation on memory that gives the old value.
-must has(to.base)
-word REG | from<<16 | to.base<<5 | to2
+word REG | from<<16 | (to.base or 31)<<5 | to2
 ```
 
 ```arm64-case 106 | A comparison and exchange of two registers. Each pair starts at an even one.
 must from.first & 1 == 0 && to2.first & 1 == 0
 must from.second == from.first + 1 && to2.second == to2.first + 1
-must has(to.base)
-word REG | from.first<<16 | to.base<<5 | to2.first
+word REG | from.first<<16 | (to.base or 31)<<5 | to2.first
 ```
 
 ## Branches
