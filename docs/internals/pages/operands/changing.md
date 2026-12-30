@@ -1,0 +1,394 @@
+title: What can be changed
+tab: Changing and pointing
+chapter: 2.10
+place: 6
+need: Required for the packages of the library and the compiler, which take addresses. The refusals can wait: they only make wrong programs errors.
+search: Which expressions the Gloss checker lets a program assign to, point to, or call a method with &self on: val and var, parameters and self, fields and elements, a map's value, constants, and when the val of a constant becomes a variable because its address is taken.
+
+{{check operands-says}}
+| In `ask` | What the checker says |
+| --- | --- |
+| `pen.at.x = 1;` | accepted |
+| `p.x = 1;` | `cannot assign to p.x: parameter p is immutable` |
+| `q.at.x = 1;` | accepted |
+| `xs[0] = 1;` | accepted |
+| `xs = [];` | `cannot assign to xs: parameter xs is immutable` |
+| `val k = p; k.x = 1;` | accepted |
+| `val k = p; k = p;` | `cannot assign to k: it is declared with val` |
+| `Home.ink = 1;` | `cannot assign to Home.ink: Home is a constant` |
+| `pens["a"].ink = 1;` | `cannot assign to pens["a"].ink: pens["a"] is a map's value, not a variable: change a copy of it, and store that in the map` |
+
+`total += area(s)` changes `total`, which was declared with `var`. In the table `p` and `q` are both parameters, and only `q.at.x` may change. `q` is a pointer. The parameter is a copy of the pointer, but the pen is the caller's, and the caller has handed out its address on purpose.
+
+So the rule is about memory, and not about names. The question is always the same: from a name, over fields and elements, which memory is reached, and may this function change it? Three constructs ask it: an assignment, `&`, and a call of a method with `&self`.
+
+## The two marks
+
+The operand of a name and of its parts has the marks `readonly` and `inParam`. This is how they arise, from [the names](modes.md#names) over [the fields](parts.md#fields-and-methods-of-a-value) to [the elements](parts.md#an-element):
+
+| Expression | Mode | `readonly` | `inParam` |
+| --- | --- | --- | --- |
+| a `var`, and a name of `for x in xs` | `Variable` | no | no |
+| a `val` of something that is no constant | `Variable` | yes | no |
+| a `val` of a constant | [mostly `Constant`](#a-constant-that-is-pointed-to) | | |
+| a parameter, `self` | `Variable` | yes | yes |
+| a computed constant | `Variable` | yes | yes |
+| a field, an element of a tuple or an array | `Variable` | as `inParam` | as before the dot or the bracket |
+| the same through a pointer | `Variable` | no | no |
+| an element of a list or a map | `Variable` | no | no |
+| `*p` | `Variable` | no | no |
+
+A `val` fixes the name and not what it holds: `k.x = 1` is allowed after `val k = p`. A parameter fixes both. A caller who passes a struct may rely on it that nothing of the struct changes under a name that the function shows. It is a rule for readers, since the function has a copy anyway. A list that is a parameter may change in its elements, which lie outside of it. It may not grow, for its length is a part of it.
+
+## Assigning
+
+```pseudo | The left side e of an assignment. Its operand is returned, so that the right side can be compared with its type.
+target(e):
+    x <- expr(e, none)
+    if x.mode = Invalid: return x
+    why <- none
+    if x.mode = Constant
+            or x.mode = Variable
+            and x.readonly:
+        why <- reason(e)
+    else if x.mode /= Variable:
+        error(e, "no target", e)
+        return x
+    else:
+        why <- noHome(e)
+        k <- inConstant(e)
+        if why = none and k /= none:
+            why <- say("a constant", k)
+    if why /= none:
+        error(e, "no assignment", e, why)
+    return x
+```
+
+While `e` is looked at, `stored(e)` is true, for this node and none inside it. So a map may be [stored into](parts.md#an-element) whose elements have no zero value, and [a tested `?*T`](modes.md#down-and-up) is an `Option` again. `x = v` does not count as a use of `x`, but `x.f = v` and `x += v` do. In an arm of `match typeof(self.state)` the path `self.state` and what begins with it cannot be assigned to: "its type is narrowed there". [[2.16]] keeps these paths.
+
+If something is wrong with the left side, the right one is still looked at and compared.
+
+```pseudo | Why a name cannot change. findName(n) is the object that the name n stands for here, isLocal(o) says that a constant is the val of a function, and say gives a text of the table without reporting it.
+reason(e):
+    k <- inConstant(e)
+    if k /= none:
+        return say("a constant", k)
+    o <- none
+    if root(e) /= none:
+        o <- findName(root(e))
+    if o is Var and isParam(o):
+        if o.name = "self":
+            return say("self as it is")
+        return say("a parameter", o.name)
+    if o is Const or o is Var
+            and o.isVal:
+        return say("a val")
+    return say("no reason")
+
+root(e):
+    if e is NameExpr: return e
+    if e is ParenExpr:
+        return root(e.inner)
+    if e is FieldExpr or IndexExpr:
+        return root(e.base)
+    return none
+```
+
+## What has a place
+
+A `Variable` is not always in a place that lasts. `home().ink` is a field of a value that is gone after the statement, and its operand is a `Variable` like that of any field. So before an assignment and before `&` one more question is asked:
+
+```pseudo | Why e, a field or an element, is in no variable, or none if it is in one. typed(b) is the type that note has written for b, which has an entry whenever e has one.
+noHome(e):
+    if e is ParenExpr:
+        return noHome(e.inner)
+    if e is FieldExpr:
+        if e.isOptional:
+            return say("after ?.")
+        if e.base = none: return none
+        if under(typed(e.base))
+                is Pointer:
+            return none
+        return noHomeIn(e.base)
+    if e is IndexExpr:
+        u <- coreOf(typed(e.base))
+        if u is Array:
+            return noHomeIn(e.base)
+        if kindIn(u, texts()):
+            return say("a byte of a text")
+    return none
+
+noHomeIn(b):
+    if b is ParenExpr:
+        return noHomeIn(b.inner)
+    if b is NameExpr: return none
+    if b is PrefixExpr and b.op = "*":
+        return none
+    if b is FieldExpr: return noHome(b)
+    if b is IndexExpr:
+        return mapValue(b) ?? noHome(b)
+    return say("a value", b)
+
+mapValue(e):
+    if e is ParenExpr:
+        return mapValue(e.inner)
+    if e is IndexExpr
+            and under(typed(e.base))
+                is MapType:
+        return say("in a map", e)
+    return none
+```
+
+A field of a map's value is refused, because `m[k]` gives a copy: the change would be lost. The map moves its values when it grows, so it cannot give their places away.
+
+`m[k] = v` is another matter, and so `noHome` says nothing against `m[k]` itself. The address of it is refused for the same reason as that of its field, and `address` below asks `mapValue` too. The compiler accepts `&m[k]`. The pointer then goes on pointing to where the value was. For a missing key it points to [[the zero value that all maps share => 8.5]], and a program that writes there gives every map another zero.
+
+## Constants and their parts
+
+```pseudo | The name of the constant that e is a part of, or none. modeOf(e) is the mode that note has written.
+inConstant(e):
+    if e is ParenExpr:
+        return inConstant(e.inner)
+    if e is NameExpr:
+        if isConstant(findName(e)):
+            return code(e)
+    if e is IndexExpr:
+        return constantAround(e.base)
+    if e is not FieldExpr
+            or e.base = none:
+        return none
+    if e.base is NameExpr:
+        o <- findName(e.base)
+        if o is PkgName:
+            m <- exported(o.imported,
+                code(e.field))
+            if m /= none
+                    and isConstant(m):
+                return code(e.base) + "."
+                    + code(e.field)
+            return none
+    if modeOf(e) = Constant:
+        return code(e)
+    return constantAround(e.base)
+
+constantAround(b):
+    if under(typed(b)) is Pointer:
+        return none
+    return inConstant(b)
+
+isConstant(o):
+    if o is Var: return o.fixed
+    if o is Const:
+        return o.pkg /= none
+            and not isLocal(o)
+    return o is TypeName
+        and constParam(o) /= none
+```
+
+This looks at the tree again and not at the marks, for a [[computed constant => 2.9]] protects more than a parameter: `Home.marks[0] = 1` is refused as well, though the element lies outside of `Home`. The pens of a constant are shared by the whole program. Only a pointer ends it.
+
+A constant parameter, the `N` of `N const int`, counts as a constant. `true` and `false` have no package, and are none.
+
+## Taking an address
+
+```pseudo | &e. hint is the type that is expected of the pointer.
+address(e, hint):
+    v <- e.operand
+    h <- none
+    if hint /= none and under(hint)
+            is Pointer:
+        h <- under(hint).elem
+    x <- expr(v, h)
+    if x.mode = Invalid: return x
+    if x.mode = TypeExpr:
+        return error(e.op,
+            "address of a type")
+    if noOperand(x, v) or noNil(x.type,
+            v) = basic(Invalid):
+        return invalid()
+    if x.object is Func
+            and x.mode /= Variable:
+        return error(v,
+            "address of a function", v)
+    why <- noHome(v) ?? mapValue(v)
+    if why /= none:
+        return error(v, "no address", v,
+            why)
+    k <- localConstant(v)
+        ?? inConstant(v)
+    if k /= none:
+        if x.mode = Variable:
+            error(v,
+                "into a constant", v,
+                k)
+        else:
+            error(v,
+                "constant has none", v,
+                k)
+    return value(Pointer(
+        elem: default(x.type)))
+
+localConstant(e):
+    if e is ParenExpr:
+        return localConstant(e.inner)
+    if e is not NameExpr: return none
+    o <- findName(e)
+    if o is Const and isLocal(o):
+        return code(e)
+    return none
+```
+
+What stands after `&` need not be in memory yet. `&Point(x: 1, y: 2)` puts a new struct there, and so do `&5` and `&double(1)`. Only a field or an element has to be in a place that lasts, for a copy of it would be surprising. The type is the default one, `*int` for `&5`.
+
+A parameter may be pointed to, and changed through the pointer. It is the function's own copy.
+
+{{check operands-says}}
+| In `ask` | What the checker says |
+| --- | --- |
+| `_ = &p.x;` | accepted |
+| `_ = &5;` | accepted |
+| `_ = &double;` | `cannot take the address of double: it is a function, not a variable` |
+| `_ = &word[0];` | `cannot take the address of word[0]: a string's bytes don't change` |
+| `_ = &home().ink;` | `cannot take the address of home().ink: home() is a value, not a variable` |
+| `_ = &Limit;` | `cannot take the address of Limit: Limit is a constant: point to a variable that has its value (var v = Limit; then &v)` |
+| `_ = &Home.at;` | `cannot take the address of Home.at: Home is a constant, and a pointer to it could change it` |
+| `_ = &pens["a"].ink;` | `cannot take the address of pens["a"].ink: pens["a"] is a map's value, not a variable: change a copy of it, and store that in the map` |
+| `_ = &nil;` | `nothing here says what type this nil is of: write the type` |
+
+## A constant that is pointed to
+
+`val k = 5` makes a [[constant => 2.9]], and a constant is nowhere in memory. After `&k` it has to be somewhere. So the checker makes `k` a variable if its address is taken. It has to know this when it meets the declaration, and the `&k` comes later. The function is therefore searched before the declaration is entered:
+
+```pseudo | Whether the val name, declared by the node d with a constant of the type t, can stay a constant. top is the function, the method or the other declaration of the file that d is in.
+staysConstant(d, name, t):
+    top <- d
+    while top.parent.parent /= none:
+        top <- top.parent
+    return not any(changes(u, t)
+        and reaches(u, name, d)
+        for u in uses(top, name))
+
+uses(n, name):
+    out <- []
+    for c in n.children:
+        if c is PrefixExpr and c.op = "&"
+                and bare(c.operand)
+                    = name
+                or c is FieldExpr
+                and bare(c.base) = name:
+            append c to out
+        out <- out + uses(c, name)
+    return out
+
+bare(e):
+    if e is ParenExpr:
+        return bare(e.inner)
+    if e is NameExpr: return code(e)
+    return none
+
+changes(u, t):
+    if u is PrefixExpr: return true
+    m <- lookup(default(t),
+        code(u.field))
+    if m is Method: return m.method.mut
+    return addedChanges(default(t),
+        code(u.field))
+```
+
+```pseudo | Whether the name at u is the one that d declares, going outwards from u to the block of d. The parameters of an arrow function stand among its children. hasToken looks at the tokens directly in a node, and mentions at all below it. c.names are the names or the pattern of a declaration.
+reaches(u, name, d):
+    if u.start < d.end: return false
+    n <- u
+    while n.parent /= none:
+        p <- n.parent
+        for c in p.children:
+            if c.start < n.start
+                    and (p /= d.parent
+                    or c.start > d.start)
+                    and declares(c,
+                        name):
+                return false
+        if p = d.parent: return true
+        n <- p
+    return false
+
+declares(c, name):
+    if c is DeclareStmt:
+        return any(mentions(t, name)
+            for t in c.names)
+    if c is VarDecl, ConstDecl or Param:
+        return hasToken(c, name)
+    if c is ParamList:
+        return any(declares(q, name)
+            for q in c.children)
+    return c is BindPat, VariantPat,
+            TuplePat or ListPat
+        and mentions(c, name)
+
+mentions(n, name):
+    return hasToken(n, name)
+        or any(mentions(c, name)
+            for c in n.children)
+```
+
+The search goes by the text of names, for no scopes are there yet. It walks from the use outwards, and wherever something before it declares the same name, another `k` is meant. What it misses is reported by `address` as a constant that cannot be pointed to. `addedChanges` asks [[the added methods => 2.17]].
+
+A `var` is never a constant, and neither is `k` in `if val k = 5`, which is a pattern. `val k: any = 5` is a variable too, since only basic types have constants.
+
+The compiler keeps the list of uses for the last function it has searched, so that a function with many constants is walked through once.
+
+## Methods that change
+
+```pseudo | A call of the method m, which takes &self, on the operand x of e.base.
+changing(e, x, m):
+    if under(x.type) is Pointer:
+        return none
+    n <- code(e.field)
+    if inConstant(e.base) = none:
+        if m.sig.results = []
+                and unnamed(e.base, x):
+            error(e.field,
+                "method of a value", n,
+                e.base)
+            return none
+        if not x.inParam: return none
+    if m.pkg /= none
+            and corePath(m.pkg.path):
+        error(e.field,
+            "method of the prelude", n,
+            e.base, reason(e.base))
+    else:
+        error(e.field,
+            "method that changes", n,
+            e.base, reason(e.base))
+
+unnamed(b, x):
+    if b is CallExpr: return true
+    if b is IndexExpr and under(
+            typed(b.base)) is MapType:
+        return true
+    return x.mode /= Variable
+```
+
+A pointer is passed on as it is. For everything else the compiler takes the address of the value, so the value should be a variable. It is an error to call such a method on a parameter or a constant. On a value without a name it is an error only if the method has no result, because then the call would do nothing at all. With a result it works on a copy: `pens["a"].take()` returns a number and leaves the map as it was.
+
+The two wordings are for methods of the prelude, `xs.push(1)`, and all others. `corePath` is true for `gloss/prelude` and `internal/core`.
+
+{{check operands-says}}
+| In `ask` | What the checker says |
+| --- | --- |
+| `pen.fill();` | accepted |
+| `q.fill();` | accepted |
+| `home().fill();` | `cannot call &self method fill on home(): it isn't a variable` |
+| `_ = home().take();` | accepted |
+| `Home.fill();` | `cannot call fill (an &self method) on Home: Home is a constant` |
+| `xs.push(1);` | `cannot call &self method push on xs: parameter xs is immutable` |
+| `val ys = [1]; ys.push(2);` | accepted |
+
+In a method with `self` the receiver is a parameter like others. With `&self` it is a pointer, so `self.ink = 9` goes through it, and only `self` itself cannot be replaced.
+
+## Why parameters do not change
+
+In Go a function may assign to its parameters, and the caller sees nothing of it. The commonest mistake with this is a method that was meant to change its receiver and changes a copy. Gloss refuses the assignment, and the author learns that the method needs `&self`. Whoever wants a working copy writes `var q = p`.
+
+The rule costs nothing at run time and is not needed to generate code. The marks have done their work when the checker ends: the next stage gets a tree without wrong assignments, and does not ask.
