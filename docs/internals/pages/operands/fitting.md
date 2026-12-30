@@ -16,8 +16,8 @@ fit(x, t, at, place):
     if x.const /= none
             and untyped(x.type)
             and p /= none:
-        error(at, "opaque from a constant",
-            t, p, at)
+        error(at, "constant as opaque",
+            closed(t, p), at)
         return none
     if x.type is Signature
             and x.type.tparams /= []:
@@ -51,14 +51,16 @@ fit(x, t, at, place):
         return none
     if not identical(x.type, t):
         if p /= none:
-            error(at, "becoming opaque", t,
-                p, x.type, place)
+            error(at, "becoming opaque",
+                closed(t, p), x.type,
+                place)
             return none
         q <- opaqueIn(x.type)
         if q /= none
                 and u is not Interface:
             error(at, "used as another",
-                x.type, q, t, place)
+                closed(x.type, q), t,
+                place)
             return none
     why <- assignable(x.type, t)
     if why /= ok:
@@ -67,6 +69,11 @@ fit(x, t, at, place):
         return none
     changed(at, x, t)
     holds(x, t, at, place)
+
+closed(t, p):
+    if iterated(t) /= none:
+        return say("only a generator", t)
+    return say("only its package", t, p)
 
 unfit(x, t, why):
     if x.type = basic(UntypedNil)

@@ -19,7 +19,7 @@ binary(e, hint):
         else:
             x <- valued(e.lhs, none)
             y <- valued(e.rhs,
-                beside(x, none))
+                beside(x, hint))
     else:
         x <- valued(e.lhs, hint)
         y <- valued(e.rhs,

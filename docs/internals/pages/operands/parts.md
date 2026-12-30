@@ -65,10 +65,9 @@ chosen(t, n, called):
         if m /= none
                 and (under(s.field.typ)
                     is not Signature
-                or m.pub
+                or m.method.pub
                 and not s.field.pub):
-            return Method(method: m,
-                pointer: s.pointer)
+            return m
     if not called and s is Method:
         b <- under(t)
         if b is Pointer:
@@ -90,8 +89,8 @@ ofField(e, x, s):
             and not f.pub:
         m <- findMethod(x.type,
             code(e.field))
-        if m /= none and m.pub:
-            return value(m.sig)
+        if m /= none and m.method.pub:
+            return function(m.method)
         if f.pkg.gloss:
             error(e.field,
                 "private field", e.field,
@@ -112,7 +111,11 @@ ofMethod(e, x, m):
     onlyOne(e.base, x.type)
     if m.mut:
         changing(e, x, m)
-    return value(m.sig)
+    return function(m)
+
+function(f):
+    x <- value(f.sig)
+    return x with object: f
 ```
 
 ```pseudo | Three.
@@ -229,8 +232,8 @@ dotVariant(e, hint, called):
 variantAt(e, t, v, hint, called):
     p <- opaqueIn(t)
     if p /= none:
-        error(e, "opaque variant", t, p,
-            v.name)
+        error(e, "opaque variant",
+            closed(t, p), v.name)
         return value(t)
     n <- unalias(t)
     if n is Named and n.tparams /= []

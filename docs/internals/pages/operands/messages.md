@@ -114,10 +114,10 @@ search: S
 | no member holds it | `cannot use ‹1› as ‹2› value in ‹3›: none of its types can hold it` |
 | own type | `cannot use ‹1› (‹2›) as ‹3› value in ‹4›: the constant has type ‹5› there` |
 | generic as another | `‹1› is a generic function, and ‹2› doesn't say what ‹3› is: write its type arguments (‹1›<...>)` |
-| opaque from a constant | `‹1› is opaque: only package ‹2› can make one, so the constant ‹3› can't become one here` |
-| becoming opaque | `‹1› is opaque: only package ‹2› can make one, so a ‹3› can't become one in ‹4›` |
-| used as another | `‹1› is opaque: only package ‹2› can make one, so it can't be used as ‹3› in ‹4›` |
-| opaque variant | `‹1› is opaque: only package ‹2› can make one, so its variant ‹3› can't be named here` |
+| constant as opaque | `‹1›, so the constant ‹2› can't become one here` |
+| becoming opaque | `‹1›, so a ‹2› can't become one in ‹3›` |
+| used as another | `‹1›, so it can't be used as ‹2› in ‹3›` |
+| opaque variant | `‹1›, so its variant ‹2› can't be named here` |
 | no target | `cannot assign to ‹1›` |
 | no assignment | `cannot assign to ‹1›: ‹2›` |
 | address of a type | `& of a type` |
@@ -132,6 +132,8 @@ search: S
 {{check operands-messages}}
 | Name | Text |
 | --- | --- |
+| only its package | `‹1› is opaque: only package ‹2› can make one` |
+| only a generator | `‹1› is opaque: a generator makes one (a function returning ‹1› whose body yields)` |
 | a constant | `‹1› is a constant` |
 | self as it is | `receiver self is immutable: take &self to change it` |
 | a parameter | `parameter ‹1› is immutable` |

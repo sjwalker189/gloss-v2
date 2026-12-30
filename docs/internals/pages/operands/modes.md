@@ -147,7 +147,7 @@ meant(o):
         else:
             x <- typeOperand(o.typ)
     else if o is Func:
-        x <- value(o.sig)
+        x <- function(o)
     else if o is Builtin:
         x <- Operand(mode: BuiltinMode,
             type: basic(Invalid))
