@@ -47,8 +47,6 @@ builtin(e, name, hint):
         return extreme(name, xs)
     if name = "copy":
         return value(basic(Int))
-    if name = "inspect":
-        return value(basic(String))
     if name = "recover":
         return value(universe("any").typ)
     if name = "typeof":
@@ -472,8 +470,6 @@ offsetIn(e, v):
             return constant(
                 basic(Uintptr),
                 asConst(n))
-    if not shrunk:
-        return value(basic(Uintptr))
     return error(v, "no field to find", v)
 ```
 

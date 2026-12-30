@@ -32,6 +32,7 @@
 | not generic | `‹1› is not generic` |
 | not a generic type | `‹1› is not a generic type: it takes no type arguments` |
 | too many type arguments | `‹1› type arguments for ‹2› type parameters` |
+| other type arguments | `‹1› takes ‹2›, not ‹3›` |
 | no type arguments | `‹1› gives no type arguments: write them, or leave out the <>` |
 | no default variant | `‹1› has no default variant: construct one of its variants, or mark one @default` |
 | enum as a call | `cannot construct enum ‹1›: construct one of its variants` |

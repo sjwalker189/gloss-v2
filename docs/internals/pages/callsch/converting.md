@@ -52,17 +52,12 @@ converted(x, t, e, v):
     if x.mode = Invalid
             or x.type = bad or t = bad:
         return value(t)
-    if not identical(x.type, t):
-        p <- opaqueIn(x.type)
-        if p /= none:
-            error(e, "opaque converted",
-                closed(x.type, p), t)
-            return value(t)
-        p <- opaqueIn(t)
-        if p /= none:
-            error(e, "into opaque",
-                closed(t, p))
-            return value(t)
+    p <- opaqueIn(x.type)
+    if p /= none
+            and not identical(x.type, t):
+        error(e, "opaque converted",
+            closed(x.type, p), t)
+        return value(t)
     if x.type is Signature
             and x.type.tparams /= []
             and under(t) is Interface:
