@@ -262,7 +262,7 @@ Two faults let an arm take a value that is not its own:
 | `fn f(x: List<int> \| string) { match typeof(x) { List => {}, string => {} } }` | `match typeof(x) is not exhaustive: missing case List<int>` `List<T> is not one of the types of List<int> \| string` | accepted |
 | `fn f(x: int \| string) { match x { f64 => {} } }` | `match on int \| string is not exhaustive: missing case int` `f64 is not one of the types of int \| string` | `f64 is not one of the types of int \| string` |
 | `fn f<T any>(x: T) { match x { int => {} } }` | accepted | `int can't match a value of type T: int is a type, and a pattern tests the value: to match on its type, write match typeof(v) { int => ... }` |
-| `enum E { A(a: bool, b: bool) } fn f(x: E) { match x { A(a: true, a: false) => {}, A(a: false) => {} } }` | accepted | `duplicate argument a` |
+| `enum E { A(a: bool, b: bool) } fn f(x: E) { match x { A(a: true, a: false) => {}, A(a: false) => {} } }` | accepted | `duplicate argument a` `match on E is not exhaustive: missing case A(true, true)` |
 | `fn f(x: int \| string, y: bool) { match x { int \| f64 if y => {}, _ => {} } }` | accepted | `f64 is not one of the types of int \| string` |
 | `fn f<T int \| u8>(x: T) { match x { 3 => {}, _ => {} } }` | `a match on T has type arms, and 3 is a value: match the type, and test the value in its arm` | accepted |
 | `fn f(xs: List<int>) { match xs { [a, ...b, ...c] => {}, _ => {} } }` | accepted | `a list pattern can have only one ...` |

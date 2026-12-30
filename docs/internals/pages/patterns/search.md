@@ -212,9 +212,9 @@ inOrder(p, c, t):
         q <- none
         if i < len(p.args):
             q <- p.args[i]
-        f <- first(f for f in p.fields
-            if f.name = fs[i].name)
-        if f /= none: q <- f.pattern
+        for f in p.fields:
+            if f.name = fs[i].name:
+                q <- f.pattern
         append q to out
     return out
 ```
