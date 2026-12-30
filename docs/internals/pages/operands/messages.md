@@ -189,6 +189,7 @@ These texts are parts of others, which `say` puts into a hole:
 | after ?. | `?. gives a value, not a field to change` |
 | a byte of a text | `a string's bytes don't change` |
 | in a map | `‹1› is a map's value, not a variable: change a copy of it, and store that in the map` |
+| in a union | `‹1› is what a union holds, not a variable: change a copy of it, and store that in ‹1›` |
 | a value | `‹1› is a value, not a variable` |
 
 [The page with every diagnostic](../ref/diagnostics.md) has a sample for each, and those of the other chapters.
@@ -243,7 +244,7 @@ The second has those that other chapters teach:
 | `find(e, called)`, `findName(n)`, `exported(p, n)`, `universe(n)` | the object of a name here, or `none`; the same for a token; the object of a package; the object of the universe | [[2.2]] |
 | `piped(e)`, `elsewhere(e, hint, called)` | the value that `_` stands for behind a `\|>`, or `none`; the operand of a node of another chapter | [[2.11]], [the first page](modes.md#down-and-up) |
 | `typeOf(e)` | the type that is written at the node | [[2.7]] |
-| `narrowed(e)`, `armType(e)` | the `*T` that a test has made of a `?*T`; the type of a path in an arm of `match typeof(...)`, or `none` | [[2.16]] |
+| `narrowed(e)`, `armType(e)` | the `*T` that a test has made of a `?*T`, or the type that a path of a union has in an arm of `match typeof(...)`; the same for a path of an interface or a type parameter's value; or `none` | [[2.16]] |
 | `open(t)`, `ofGeneric(x, t, at, place)` | whether `t` has a type parameter that is still to be found; the instance of a generic function | [[2.12]] |
 | `isParam(o)`, `isLocal(o)`, `constParam(o)` | whether `o` is a parameter or `self`; whether it is the `val` of a function; the type of a constant parameter, or `none` | [[2.2]] |
 | `legacy`, `shrunk`, `tasks`, `corePath(p)`, `basePath(p)`, `goNamedPath(p)`, `runtimePath(p)` | what holds for the package that is checked, or for the path `p` | [the page on paths](../ref/path-rules.md) |

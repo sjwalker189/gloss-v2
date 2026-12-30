@@ -33,9 +33,10 @@ binary(e, hint):
             y <- valued(e.rhs,
                 beside(x, none))
     else:
-        x <- valued(e.lhs, hint)
+        h <- ofOperands(hint)
+        x <- valued(e.lhs, h)
         y <- valued(e.rhs,
-            beside(x, hint))
+            beside(x, h))
     if x.mode = Invalid
             or y.mode = Invalid:
         return invalid()
@@ -55,6 +56,13 @@ beside(x, hint):
         return hint
     return x.type
 
+ofOperands(hint):
+    if hint = none or param(hint)
+            or under(hint)
+                is not Interface or Union:
+        return hint
+    return none
+
 compares(o):
     return o in ["==", "!=", "<", "<=",
         ">", ">="]
@@ -65,6 +73,8 @@ waits(e):
 ```
 
 The first operand is looked at with the hint of the whole, and the second with the type of the first. If the first is an untyped constant, it says nothing, and the second gets the hint of the whole as well. So the hint of `val z: u8 = 1 << n` reaches the shift, and the type of `r` reaches a `.5` on its right.
+
+Only a hint that is an interface or a union stays behind. No operator gives such a value, for it is made by a conversion of the result. In `val x: any = 1 + (if b { 1 } else { 2 })` the branches would be converted to `any` one by one, and `+` has nothing to do with an `any`.
 
 Both sides are always looked at, also when the first is invalid. Two mistakes on the two sides give two messages.
 
@@ -516,7 +526,8 @@ prefix(e, hint):
         ks <- truths()
         need <- "needs a bool"
     else:
-        x <- valued(e.operand, hint)
+        x <- valued(e.operand,
+            ofOperands(hint))
         ks <- numbers()
         need <- "needs a number"
     if x.mode = Invalid: return x

@@ -89,7 +89,10 @@ check(e, hint, called):
     x <- byForm(e, hint, called)
     if x.mode = Invalid: return x
     p <- narrowed(e)
-    if p /= none: x <- x with type: p
+    if p /= none:
+        if under(x.type) is Union:
+            x <- x with mode: Value
+        x <- x with type: p
     if x.type = basic(Invalid)
             and (x.mode = Variable
                 or x.mode = Value
@@ -99,7 +102,7 @@ check(e, hint, called):
     return x
 ```
 
-`narrowed(e)` is for a `?*T` that a test has shown not to be `None`. [[2.16]] keeps the list of such paths, and answers here with `*T` for a name or a field that is one of them. For two nodes it answers `none` all the same: the whole left side of an assignment, and the whole operand of `&`. There the variable is meant and not the pointer in it, so in `near = None` and `&near` the name is a `?*Pen`. Nothing else inside such a node is excepted, so `near` is a `*Pen` in `near.ink = 1`. Parentheses change nothing: `(near) = None` and `&(near)` are the same. [A test that is needless](../stmts/narrowing.md#paths) is the third exception.
+`narrowed(e)` is for a `?*T` that a test has shown not to be `None`. [[2.16]] keeps the list of such paths, and answers here with `*T` for a name or a field that is one of them. For two nodes it answers `none` all the same: the whole left side of an assignment, and the whole operand of `&`. There the variable is meant and not the pointer in it, so in `near = None` and `&near` the name is a `?*Pen`. Nothing else inside such a node is excepted, so `near` is a `*Pen` in `near.ink = 1`. Parentheses change nothing: `(near) = None` and `&(near)` are the same. [A test that is needless](../stmts/narrowing.md#paths) is the third exception. The other paths in the list are those of a union, which have a type of the union in [an arm of `match typeof(p.x)`](../stmts/narrowing.md#arms-blocks-and-labels). Such an operand is a value: `p.x.n = 1` would store into the union, and `p.x` is no variable of that type.
 
 {{check operands-says}}
 | In a function | What the checker says |

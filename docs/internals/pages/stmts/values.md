@@ -226,7 +226,8 @@ matched(e, hint, asValue):
     out <- none
     for a in e.arms:
         enter()
-        here.paths <- from
+        here.paths <- adding(from,
+            armPath(e.subject, a))
         inArm(e, a, st)
         if a.guard /= none:
             w <- ways(a.guard)

@@ -21,7 +21,7 @@ What is narrowed is a **path**: the name of a variable, or a variable and fields
 | --- | --- |
 | `key` | the path as text, without parentheses: `self.next` |
 | `root` | the object of the first name |
-| `type` | the `*T` that the path has while it is narrowed |
+| `type` | the `*T` that the path has while it is narrowed, or the type of [an arm](#arms-blocks-and-labels) |
 | `copy` | false. It is true for what `x is T` shows, which is [another matter](#a-member-of-a-union) |
 
 `root` is there for shadowing. If another `p` is declared further inside, then `p` there is another variable, and the entry does not fit. So `key` and `root` together say which path is meant.
@@ -53,13 +53,17 @@ testedAgain(e):
     up <- e.parent
     if up is ParenExpr:
         return testedAgain(up)
+    if up is Arg:
+        c <- up.parent.parent
+        return c is CallExpr
+            and code(c.callee) = "typeof"
     return up is BinaryExpr
         and up.op in ["==", "!="]
         and (code(up.lhs) = "None"
             or code(up.rhs) = "None")
 ```
 
-[Every expression](../operands/modes.md#down-and-up) asks this. `stored(e)` is true for the left side of the assignment that is looked at: in `p = None` the variable itself is meant, with its own type. So it is behind `&`, and parentheses change nothing there. If `&(p)` were a `**T`, a `None` stored in `p` later would make it a pointer to `nil`. The third exception is a second test. In `if p != None { if p != None { } }` a `*T` could not be compared with `None`, and a test that is needless is no mistake. The path may be known because of a line far above.
+[Every expression](../operands/modes.md#down-and-up) asks this. `stored(e)` is true for the left side of the assignment that is looked at: in `p = None` the variable itself is meant, with its own type. So it is behind `&`, and parentheses change nothing there. If `&(p)` were a `**T`, a `None` stored in `p` later would make it a pointer to `nil`. The third exception is a second test. In `if p != None { if p != None { } }` a `*T` could not be compared with `None`, nor could `typeof(p.x)` be asked again in an arm, and a test that is needless is no mistake. The path may be known because of a line far above.
 
 A narrowed name is not only for the reader. The back end needs no test for a `*T`, and a `?*T` is [[a pointer that may be 0 => 3.13]], so nothing has to be copied. The checker writes down the node with its older type, and [[the writer of the unit => 3.5]] reads the variable and changes the type.
 
@@ -232,6 +236,25 @@ A guard may stand where control can go around it: `if b { save(); } else if p ==
 
 The arms of a `match` are a fork with many ways. [`matched`](values.md#a-match) begins each with what is known where its turn comes: the guards of the arms before it have run, and were false. Behind the `match` all arms meet.
 
+An arm of `match typeof(p.x)` that names one type adds to that, if `p.x` is a union: in `*Pen => p.x.ink` the path has the type `*Pen`. The unit then reads that member of the union and tests nothing, so all that ends a test of a `?*T` has to end this too.
+
+```pseudo | The path x in s, which is typeof(x), with the type that the arm a gives it, or none. onlyType(a) is the one type that the arm names, or none.
+armPath(s, a):
+    if s is not CallExpr
+            or code(s.callee) /= "typeof":
+        return none
+    x <- s.args[0].value
+    t <- onlyType(a)
+    if t = none or path(x) = none
+            or x is not FieldExpr
+            or under(typed(x))
+                is not Union:
+        return none
+    return Path(key: path(x),
+        root: findName(root(x)),
+        type: t, copy: false)
+```
+
 What stands in an operand may be skipped, on the right of `??` for example. So a block, an `if`, a `match` or a `loop` in an expression may take away from the list and not add to it. [`ofBlock`](values.md#an-if-a-block-or-a-loop-in-an-expression) and `matched` see to that with a `common` of the lists before and behind.
 
 A `break` jumps, and takes the list along to where it goes. For this there is one more record, a `Way`, for each loop and each statement with a label that the walk is in, in the list `here.jumps`:
@@ -346,7 +369,7 @@ fn main() {
 }
 ```
 
-Only names are narrowed by `is`. In an arm of `match typeof(self.state)` that names one type, the path `self.state` has it where a field or a method follows, and there may be no assignment to it or to a part of it.
+Only names are narrowed by `is`. A path gets the type of [an arm of `match typeof(self.state)`](#arms-blocks-and-labels). If `self.state` is an interface, or a value of a type parameter, it has that type only where a field or a method follows, each read tests it anew when the program runs, and there may be no assignment to it or to a part of it.
 
 ## Twenty-four ways to nothing
 

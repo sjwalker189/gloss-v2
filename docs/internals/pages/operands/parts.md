@@ -50,7 +50,7 @@ nothing(x, at):
 
 A variable whose declaration was wrong has the type `Invalid`. Its declaration has the message, and nothing is said about its fields.
 
-`settled` is called for its message only: `(1 << 70).toString()` is refused, since the methods of an untyped number are those of its default type. `armType` is for `match typeof(self.state)`: in an arm that names one type, the path `self.state` has it. [[2.16]] notes the paths, and here they are asked for.
+`settled` is called for its message only: `(1 << 70).toString()` is refused, since the methods of an untyped number are those of its default type. `armType` is for `match typeof(self.state)`: in an arm that names one type, the path `self.state` has it. This is for an interface or a value of a type parameter, whose type is tested again at each read when the program runs. If `self.state` is a union, the path is [one of those](../stmts/narrowing.md#paths) that `narrowed` knows.
 
 ### After a package
 

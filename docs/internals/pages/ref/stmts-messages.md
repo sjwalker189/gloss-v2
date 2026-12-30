@@ -124,6 +124,7 @@ The second has those that other chapters teach:
 | Word | What it gives | Where |
 | --- | --- | --- |
 | `unpack(d, tested)`, `testsName(n)`, `mayFail(p)` | binds the names of a pattern, and looks at the value; whether a name alone is a pattern, a variant or a constant; whether a value can fail to fit the pattern | [[2.15]] |
+| `onlyType(a)` | the type that the arm `a` names, if it names one and no other; or `none` | [[2.15]] |
 | `subject(e)`, `inArm(e, a, t)` | the type of the value behind `match`, which is looked at; binds the names of an arm, and looks at its guard | [[2.15]] |
 | `isVariant(e)`, `isZeroOf(e)`, `isVoid(t)` | whether the node was noted as a variant; whether it is `T()` for a type parameter `T`; whether the type is a struct without fields and without a name | [[2.10]], [[2.11]], [[2.1]] |
 | `defaultRuns(t, f)` | whether the field `f` of the struct `t` has a default value, and one that is no constant: a call in it runs when a `t` is made. For a struct of another package [[the export data => 3.3]] has a constant or a function | [[2.10]] |

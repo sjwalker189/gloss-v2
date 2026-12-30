@@ -61,7 +61,7 @@ What they say, and who asks:
 | `implicit` | `check` `unified` | the [[conversion => 2.10]] of the value to the type of its place: its kind, from, to |
 | `variants` | `check` `unified` `lsp` | the enum, and the place of the variant in it, counted from 0 |
 | `implicits` | `unified` | the variables that a test makes: in `if v is string` a second `v`, of the type `string`, for the block. [[2.16]] has them |
-| `narrowed` | `unified` | the `?*T` that a name has, where a test has shown that it is not `None`. `types` has `*T` there |
+| `narrowed` | `check` `lsp` `unified` | the `?*T` that a name has, where a test has shown that it is not `None`. `types` has `*T` there. For a path in [[an arm of `match typeof(x.f)` => 2.16]] it is the union, and `types` has the type of the arm |
 | `scopes` | | the [scope of a function's body](entries.md#the-scope-of-a-body), by its block |
 | `extSels` | `check` `unified` | the [extension method](extension.md#the-call) that is called, the types for the parameters of its block, and what is done to the receiver |
 | `several` | `unified` | that the results of `g` in this call `f(g())` [are the arguments](../callsch/arguments.md#the-results-of-a-call) of `f` |
@@ -165,7 +165,7 @@ A program can test these nine sentences in the tables of any correct package. Th
 5. No token is in `uses` and in `defs`.
 6. A node with a conversion has a type, and it is the one that the conversion starts from. The argument `:n` has none, for it is no expression: its conversion starts from the type of the `n`.
 7. In `variants` the type is an enum, and the number is one of its variants'.
-8. For a node in `narrowed` the type is `*T` where the table has `Option<*T>`.
+8. For a node in `narrowed` the type is `*T` where the table has `Option<*T>`, and one of the types of a union where it has the union.
 9. The name in the node of an `extSels` is in `uses`, and stands for the function.
 
 ## Why tables beside the tree

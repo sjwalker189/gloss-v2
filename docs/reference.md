@@ -3333,7 +3333,10 @@ match on Light is not exhaustive: missing case Green
 the name of another union for all of its types,
 and `match typeof(v)` names the types an interface value `v` may
 hold, with `_` for the rest. In an arm that names one type, the value
-matched has that type.
+matched has that type. A field that holds a union is matched with
+`match typeof(s.state)`, and `s.state` has the arm's type until something
+may have changed it: an assignment to `s` or a call, for a variable or
+behind a pointer. It is read, not assigned to in part.
 
 ```gloss
 import std.fmt;
@@ -3366,6 +3369,31 @@ fn main() {
 ```output
 number 42 text hi 1 items nothing
 yes an integer something
+```
+
+```gloss
+import std.fmt;
+
+struct Failed { code: int }
+struct Job { name: string, state: Failed | string | nil }
+
+fn show(j: Job) string {
+	match typeof(j.state) {
+		Failed => `${j.name} failed with ${j.state.code}`,
+		string => j.name + " is " + j.state,
+		nil => j.name,
+	}
+}
+
+fn main() {
+	fmt.println(show(Job(name: "copy", state: Failed(code: 2))));
+	fmt.println(show(Job(name: "sort", state: "running")));
+}
+```
+
+```output
+copy failed with 2
+sort is running
 ```
 
 ### Defer

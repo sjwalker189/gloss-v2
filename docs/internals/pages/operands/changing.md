@@ -129,7 +129,10 @@ noHomeIn(b):
         return none
     if b is PrefixExpr and b.op = "*":
         return none
-    if b is FieldExpr: return noHome(b)
+    if b is FieldExpr:
+        if narrowed(b) /= none:
+            return say("in a union", b)
+        return noHome(b)
     if b is IndexExpr:
         return mapValue(b) ?? noHome(b)
     return say("a value", b)
