@@ -1118,277 +1118,151 @@ impl Checker {
 		return invalid();
 	}
 
-	// pipeline checks x |> f, x |> f(a), x |> f(a, _) and x |> _.m(a).
-	fn pipeline(&self, at_: cst.Node, lhs: ast.Expr, rhs: ast.Expr, hint: ?types.Type) Operand {
+	// pipeline checks x |> f, x |> f(a), x |> f(a, _) and x |> _.m(a), which
+	// are the calls f(x), f(x, a), f(a, x) and x.m(a), and x |> T, which is
+	// T(x).
+	fn pipeline(&self, at: cst.Node, lhs: ast.Expr, rhs: ast.Expr, hint: ?types.Type) Operand {
+		self.callDepth++;
+		val x = self.pipeline0(at, lhs, rhs, hint);
+		self.callEnds();
+		return x;
+	}
+
+	fn pipeline0(&self, at: cst.Node, lhs: ast.Expr, rhs: ast.Expr, hint: ?types.Type) Operand {
 		val x = self.valueExpr(lhs, None);
-		if !x.isValid() {
-			self.expr(rhs, None);
-			return invalid();
-		}
-		val text = strings.trimSpace(rhs.syntax().text());
-		if strings.hasPrefix(text, "_.") {
-			// x |> _.m(a), x |> _.m<T>(a): a call of a method of x.
-			if val ast.Expr.Call(c) = rhs {
-				if val Some(p) = pipedName(c) {
-					val saved = self.piped;
-					self.piped = Some((p.syntax().start(), x));
-					val r = self.expr(rhs, hint);
-					self.piped = saved;
-					return r;
-				}
-			}
-		}
-		// x |> f: f(x); x |> f(a): f(x, a).
 		var callee = rhs;
-		var extra: List<ast.Arg>;
+		var more: List<ast.Arg>;
 		if val ast.Expr.Call(c) = rhs {
+			if val Some(p) = pipedName(c) {
+				// x |> _.m(a): a call of a method of x.
+				val saved = self.piped;
+				self.piped = Some((p.syntax().start(), x));
+				val r = self.expr(rhs, hint);
+				self.piped = saved;
+				return r;
+			}
 			if val Some(ce) = c.callee() {
 				callee = ce;
-				extra = c.args();
+				more = c.args();
 			}
 		}
-		// (x |> v.m(a) calls v.m as v.m(x, a) does.)
-		val called = self.inCallee;
-		match callee {
-			Field(fe) => self.inCallee = fe.base().isSome(),
-			Instantiate(_) => self.inCallee = true,
-			_ => {},
+		// x goes where the first _ is, or first.
+		val into = CallArg(at: lhs.syntax(), label: None, value: Some(lhs), spread: false, behind: false, known: Some(x));
+		var args = callArgs(more);
+		match args.findIndex(a => a.label.isNone() && isBlank(a.value)) {
+			Some(i) => args[i] = into,
+			None => args = [into].concat(args),
 		}
-		val f = self.expr(callee, None);
+		val called = self.inCallee;
+		self.inCallee = true;
+		val f = self.expr(callee, hint);
 		self.inCallee = called;
-		if val Some(vu) = self.info.variants.get(self.keyOf(callee.syntax())) {
+		if !x.isValid() {
+			self.lookAll(args);
+			return invalid();
+		}
+		val name = strings.trimSpace(callee.syntax().text());
+		if f.mode == Mode.TypeExpr {
+			if len(more) > 0 {
+				self.lookAll(args);
+				self.error(rhs.syntax(), `a pipeline into a type converts the value piped, and takes no other: write ${name}(...) out`);
+				return invalid();
+			}
+			return self.convertPiped(lhs, x, callee, f.typ);
+		}
+		if f.mode == Mode.BuiltinMode {
+			self.lookAll(args);
+			self.error(rhs.syntax(), `cannot pipe into ${name}, which is no function value: write ${name}(...) out`);
+			return invalid();
+		}
+		if val Some(vu) = self.info.variants.get(self.keyOf(ast.unparen(callee).syntax())) {
 			// (Some, Ok and Err are functions.)
 			if val _, isCtor = f.typ.(*types.Signature); isCtor && self.shrunk && !types.isOption(vu.typ) && !types.isResult(vu.typ) {
+				self.lookAll(args);
 				self.error(callee.syntax(), variantNoFunc(callee.syntax()));
 				return invalid();
 			}
 		}
-		if f.mode == Mode.TypeExpr {
-			// x |> T is T(x), the conversion, and takes nothing else.
-			if len(extra) > 0 && self.shrunk {
-				self.error(rhs.syntax(), `a pipeline into a type converts the value piped, and takes no other: write ${strings.trimSpace(callee.syntax().text())}(...) out`);
-				for a in extra {
-					if val Some(v) = a.value() {
-						self.expr(v, None);
-					}
-				}
+		if val Some(a) = args.find(a => a.label.isSome() || a.spread || a.behind) {
+			self.lookAll(args);
+			self.error(a.at, "a pipeline's other arguments are written in order, without labels or spreads: write the call out, f(x, ...)");
+			return invalid();
+		}
+		val c = Calling(node: at, at: rhs.syntax(), callee: callee, args: args, piped: true);
+		var r = invalid();
+		if val set, ok = f.obj.unwrap(nil).(*types.OverloadSet); ok {
+			r = self.overloadCall(c, set);
+		} else {
+			r = self.calling(c, f, hint);
+		}
+		self.killNilSelectors(); // (as any call)
+		return r;
+	}
+
+	// convertPiped checks x |> T, the conversion T(x) of x, which lhs is.
+	fn convertPiped(&self, lhs: ast.Expr, x: Operand, into: ast.Expr, tIn: types.Type) Operand {
+		val at = into.syntax();
+		var t = tIn;
+		if val al, ok = t.(*types.Alias); ok && len(al.tparams) > 0 {
+			val name = al.obj.name;
+			self.error(at, if al.obj == types.ListName {
+				"drop |> List: every list has List's methods"
+			} else if al.obj == types.MapName {
+				"drop |> Map: every map has Map's methods"
+			} else if al.obj == types.ArrayName {
+				"drop |> Array: Array needs type arguments: Array<T, N>"
+			} else {
+				`cannot infer the type arguments of ${name} from the value piped: write them, ${name}<...>`
+			});
+			return invalid();
+		}
+		// x |> Box: its type arguments are x's.
+		if val n, ok = t.(*types.Named); ok && len(n.tparams) > 0 && len(n.targs) == 0 {
+			var m: Map<*types.TypeParam, types.Type> = {};
+			if val Some(u) = n.under {
+				unify(u, x.typ.underlying(), m);
+			}
+			if n.tparams.any(tp => m.get(tp).isNone()) {
+				self.error(at, `cannot infer the type arguments of ${n.obj.name} from the value piped: write them, ${n.obj.name}<...>`);
 				return invalid();
 			}
-			// x |> Box: a conversion, its type arguments from x.
-			if val n, ok = f.typ.(*types.Named); ok && len(n.tparams) > 0 && len(n.targs) == 0 {
-				var m: Map<*types.TypeParam, types.Type> = {};
-				if val Some(u) = n.under {
-					unify(u, x.typ.underlying(), m);
-				}
-				if len(m) < len(n.tparams) && self.shrunk {
-					self.error(rhs.syntax(), `cannot infer the type arguments of ${n.obj.name} from the value piped: write them, ${n.obj.name}<...>`);
-					return invalid();
-				}
-				val targs = knownArgs(n.tparams, m);
-				self.typeArgs(rhs.syntax(), n.tparams, targs);
-				return value(types.instantiate(n, targs));
-			}
-			if val al, ok = f.typ.(*types.Alias); ok && len(al.tparams) > 0 {
-				self.error(rhs.syntax(), `drop |> ${al.obj.name}: ` + strings.trimPrefix(collectionWrapError(al.obj.name, "x"), "write x, not " + al.obj.name + "(x): "));
-				var m: Map<*types.TypeParam, types.Type> = {};
-				unify(al.rhs, x.typ.underlying(), m);
-				return value(types.instantiate(al, knownArgs(al.tparams, m)));
-			}
-			if self.shrunk {
-				val xt = types.defaultType(x.typ);
-				if val Some(p) = self.opaqueOf(xt) {
-					if !types.identical(xt, f.typ) {
-						self.error(rhs.syntax(), self.opaqueMsg(xt, p, `it can't be converted to ${f.typ.string()} here`));
-						return invalid();
-					}
-				}
-				if val Some(p) = self.opaqueOf(f.typ) {
-					if !types.identical(xt, f.typ) {
-						self.error(rhs.syntax(), self.opaqueMsg(f.typ, p, "nothing converts to it here"));
-						return invalid();
-					}
-				}
-				if !convertible(xt, f.typ) || isUnsafePointer(xt) || isUnsafePointer(f.typ) {
-					// x |> int where int is the package's own function too.
-					if len(self.predecls) > 0 {
-						if val Some(t) = nameOf(callee) {
-							if val Some(b) = self.predecls.get(t.text()) {
-								if val Some(o) = self.pkg.scope.elems.get(t.text()) {
-									if takesFirst(o, x.typ) {
-										self.ownNamed(t, o, b);
-										return invalid();
-									}
-								}
-							}
-						}
-					}
-					self.error(rhs.syntax(), `cannot convert ${strings.trimSpace(lhs.syntax().text())} (${xt.string()}) to ${f.typ.string()} in pipeline`);
-					return invalid();
-				}
-				return self.convertedConst(x, f.typ, rhs.syntax());
-			}
-			return value(f.typ);
+			val targs = knownArgs(n.tparams, m);
+			self.typeArgs(at, n.tparams, targs);
+			t = types.instantiate(n, targs);
 		}
-		if val sig, ok = f.typ.underlying().(*types.Signature); ok {
-			var s = sig;
-			// x goes where the placeholder _ is, or first.
-			var at = 0;
-			for i, a in extra {
-				if val Some(ast.Expr.Name(n)) = a.value() {
-					if val Some(t) = n.name() {
-						if t.text() == "_" {
-							at = i;
-						}
-					}
-				}
-			}
-			val hasPlaceholder = extra.any(a => strings.trimSpace(a.syntax().text()) == "_");
-			if len(sig.tparams) > 0 && len(sig.params) > 0 {
-				// Infer from x, then the other arguments (arrow functions
-				// last, with the parameters known so far), then the
-				// expected result. The instance is recorded on the
-				// pipeline.
-				var m: Map<*types.TypeParam, types.Type> = {};
-				val paramType = (i: int) => {
-					var pt = sig.params[min(i, len(sig.params) - 1)].typ;
-					if sig.variadic && i >= len(sig.params) - 1 {
-						if val sl, ok = pt.underlying().(*types.Slice); ok {
-							pt = sl.elem;
-						}
-					}
-					return pt;
-				};
-				if at < len(sig.params) || sig.variadic {
-					// (A constant's default type, as an argument's.)
-					unify(paramType(at), types.defaultType(x.typ), m);
-				}
-				var arrows: List<(int, ast.Expr)>;
-				var pi = 0;
-				if !hasPlaceholder {
-					pi = 1;
-				}
-				for a in extra {
-					if strings.trimSpace(a.syntax().text()) == "_" {
-						pi++;
-						continue;
-					}
-					if pi < len(sig.params) || sig.variadic {
-						if val Some(v) = a.value() {
-							if val ast.Expr.Arrow(_) = v {
-								arrows.push((pi, v));
-							} else if val Some(t) = self.peekType(v) {
-								unify(paramType(pi), types.defaultType(t), m);
-							}
-						}
-					}
-					pi++;
-				}
-				for ar in arrows {
-					val i, v = ar;
-					val partial = types.Subst(params: sig.tparams, args: knownArgs(sig.tparams, m)).apply(paramType(i));
-					if val Some(t) = self.peekTypeAgainst(v, partial) {
-						unify(paramType(i), t, m);
-					}
-				}
-				// (S ~List<E> gives E, as in a call.)
-				unifyConstraints(sig, m);
-				if val Some(h) = hint {
-					if len(sig.results) == 1 && !types.isInterface(h) {
-						unify(sig.results[0].typ, h, m);
-					}
-				}
-				val targs = knownArgs(sig.tparams, m);
-				for tp in sig.tparams {
-					if m.get(tp).isNone() && self.shrunk {
-						self.error(rhs.syntax(), `cannot infer ${tp.obj.name}: nothing here says what it is; write the call out with its type arguments`);
-						for a in extra {
-							if val Some(v) = a.value() {
-								self.expr(v, None);
-							}
-						}
-						return invalid();
-					}
-				}
-				self.recordInstance(at_, targs);
-				self.gives(at_, sig.tparams, targs);
-				self.verifySig(at_, sig, targs);
-				s = types.Subst(params: sig.tparams, args: targs).signature(sig);
-				s.tparams = nil;
-			}
-			var pi = 0;
-			if !hasPlaceholder {
-				pi = 1;
-			}
-			// As many values as f has parameters: x and the others.
-			{
-				val given = len(extra) + pi;
-				val n = len(s.params);
-				// (The parameters left out have their defaults; not
-				// those before a variadic one.)
-				var needed = if s.variadic { n - 1 } else { n };
-				for !s.variadic && needed > 0 && s.params[needed - 1].hasDefault {
-					needed--;
-				}
-				val name = strings.trimSpace(callee.syntax().text());
-				if given > n && !s.variadic {
-					self.error(rhs.syntax(), `too many arguments in pipeline into ${name}: have ${given} with the value piped, want ${n}`);
-					for a in extra {
-						if val Some(v) = a.value() {
-							self.expr(v, None);
-						}
-					}
-					return invalid();
-				}
-				if given < needed {
-					self.error(rhs.syntax(), `not enough arguments in pipeline into ${name}: have ${given} with the value piped, want ${needed}`);
-					for a in extra {
-						if val Some(v) = a.value() {
-							self.expr(v, None);
-						}
-					}
-					return invalid();
-				}
-			}
-			if at < len(s.params) {
-				var pt = s.params[at].typ;
-				if s.variadic && at == len(s.params) - 1 {
-					if val sl, ok = pt.underlying().(*types.Slice); ok {
-						pt = sl.elem;
-					}
-				}
-				if val Err(msg) = types.assignable(x.typ, pt) {
-					self.error(lhs.syntax(), msg + " in pipeline");
-				}
-			}
-			for a in extra {
-				if strings.trimSpace(a.syntax().text()) == "_" {
-					pi++;
-					continue;
-				}
-				if a.label().isSome() || isSpreadArg(a) {
-					self.error(a.syntax(), "a pipeline's other arguments are written in order, without labels or spreads: write the call out, f(x, ...)");
-				}
-				if pi < len(s.params) {
-					self.argAgainst(a, s.params[pi].typ);
-				} else if val Some(v) = a.value() {
-					self.expr(v, None);
-				}
-				pi++;
-			}
-			return self.results(s);
+		if t == types.Invalid {
+			return value(t); // (reported)
 		}
-		var isSet = false;
-		if val Some(o) = f.obj {
-			val _, ok = o.(*types.OverloadSet);
-			isSet = ok;
+		val xt = types.defaultType(x.typ);
+		if !types.identical(xt, t) {
+			if val Some(p) = self.opaqueOf(xt) {
+				self.error(at, self.opaqueMsg(xt, p, `it can't be converted to ${t.string()} here`));
+				return invalid();
+			}
+			if val Some(p) = self.opaqueOf(t) {
+				self.error(at, self.opaqueMsg(t, p, "nothing converts to it here"));
+				return invalid();
+			}
 		}
-		if f.mode == Mode.BuiltinMode || isSet {
-			val name = strings.trimSpace(callee.syntax().text());
-			self.error(rhs.syntax(), `cannot pipe into ${name}, which is no function value: write ${name}(...) out`);
-		} else if f.isValid() {
-			self.error(rhs.syntax(), `cannot pipe into ${f.typ.string()}: not a function`);
+		if !convertible(xt, t) || isUnsafePointer(xt) || isUnsafePointer(t) {
+			// x |> int where int is the package's own function too.
+			if len(self.predecls) > 0 {
+				if val Some(n) = nameOf(into) {
+					if val (Some(b), Some(o)) = (self.predecls.get(n.text()), self.pkg.scope.elems.get(n.text())) {
+						if takesFirst(o, x.typ) {
+							self.ownNamed(n, o, b);
+							return invalid();
+						}
+					}
+				}
+			}
+			self.error(at, `cannot convert ${strings.trimSpace(lhs.syntax().text())} (${xt.string()}) to ${t.string()} in pipeline`);
+			return invalid();
 		}
-		return invalid();
+		if self.shiftedFraction(x, t, lhs.syntax()) {
+			return value(t);
+		}
+		return self.convertedConst(x, t, at);
 	}
 
 	// selectOn is lookup with slices and maps having List's and Map's
@@ -1682,17 +1556,25 @@ fn variantNoFunc(n: cst.Node) string {
 }
 
 // pipedName returns the _ of a call _.m(a) or _.m<T>(a).
-fn pipedName(c: ast.CallExpr) ?ast.NameExpr {
+pub fn pipedName(c: ast.CallExpr) ?ast.NameExpr {
 	var callee = c.callee();
 	if val Some(ast.Expr.Instantiate(inst)) = callee {
 		callee = inst.base();
 	}
 	if val Some(ast.Expr.Field(f)) = callee {
 		if val Some(ast.Expr.Name(n)) = f.base() {
-			return if n.syntax().text() == "_" { Some(n) } else { None };
+			return if isBlank(Some(ast.Expr.Name(n))) { Some(n) } else { None };
 		}
 	}
 	return None;
+}
+
+// isBlank reports whether an argument is _ alone.
+pub fn isBlank(v: ?ast.Expr) bool {
+	if val Some(ast.Expr.Name(n)) = v {
+		return n.name().map(t => t.text() == "_").unwrap(false);
+	}
+	return false;
 }
 
 // bareExpr returns the expression n is, without the parentheses around

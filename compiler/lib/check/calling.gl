@@ -1,0 +1,943 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package check;
+
+// Calls of functions: the arguments matched with the parameters, and the
+// type arguments that a call leaves out.
+//
+// A pipeline into a function, x |> f(a), is the call f(x, a), and both are
+// checked here, as a Calling. What is different of a pipeline is that x is
+// looked at once, before f and with nothing expected of it (CallArg.known),
+// that it is one value, that the other arguments are written in order, and
+// some messages.
+
+import std.internal.strings;
+
+import compiler.ast;
+import compiler.cst;
+import compiler.types;
+
+// A Calling is a call of a function that is being checked.
+struct Calling {
+	node: cst.Node,   // the call or the pipeline: its type arguments are recorded there
+	at: cst.Node,     // where a message about the whole begins: the call, or what x is piped into
+	callee: ast.Expr,
+	args: List<CallArg>,
+	piped: bool,
+}
+
+// A CallArg is an argument of a call.
+struct CallArg {
+	at: cst.Node,
+	label: ?cst.SyntaxToken,
+	value: ?ast.Expr, // None: :a, short for a: a
+	spread: bool,     // ...v
+	behind: bool,     // v...
+	// known is what the value was found to be before anybody knew what is
+	// called: that on the left of a pipeline.
+	known: ?Operand,
+}
+
+// callArg returns the argument a.
+fn callArg(a: ast.Arg) CallArg {
+	val v = a.value();
+	var dots = false;
+	var first = false;
+	if val Some(ast.Expr.Spread(_)) = v {
+		dots = true;
+		first = isSpreadArg(a);
+	}
+	return CallArg(at: a.syntax(), label: a.label(), value: v, spread: dots && first, behind: dots && !first, known: None);
+}
+
+fn callArgs(args: List<ast.Arg>) List<CallArg> {
+	val out = make(List<CallArg>, 0, len(args));
+	for a in args {
+		out.push(callArg(a));
+	}
+	return out;
+}
+
+impl Calling {
+	// name returns the text of what is called.
+	fn name(self) string {
+		return strings.trimSpace(self.callee.syntax().text());
+	}
+
+	// hasDots reports whether the last argument is a list for the variadic
+	// parameter, f(a, xs...).
+	fn hasDots(self) bool {
+		return len(self.args) > 0 && self.args[len(self.args) - 1].behind;
+	}
+}
+
+// A Piece is something that may say what the type parameters of a call are:
+// an argument, the type of its parameter, and its own type if that is known
+// before the argument is looked at.
+struct Piece {
+	value: ?ast.Expr,
+	param: types.Type,
+	known: ?types.Type,
+}
+
+// A Learned is what is found out of the type arguments of a call: the
+// signature with them in place, and the arrow functions that have been
+// looked at, by their places among the arguments.
+struct Learned {
+	sig: *types.Signature,
+	arrows: List<(int, Operand)>,
+}
+
+// A Peek is what peek found of an expression, and what the answer depends
+// on besides the expression and the type expected of it.
+struct Peek {
+	hint: ?types.Type,
+	typ: ?types.Type,
+	scope: *types.Scope,
+	fctx: ?*FuncCtx,
+	called: bool,
+	ownSecond: bool,
+	owns: int,
+	fixed: int,
+	narrowed: List<(string, types.Type)>,
+}
+
+impl Checker {
+	// calling checks the call c of what f is, if that is a function.
+	fn calling(&self, c: Calling, f: Operand, hint: ?types.Type) Operand {
+		var x = f;
+		// A value of an opaque function type (an Iterator) isn't called
+		// outside its package: what it is made of is its own.
+		if x.mode == Mode.Variable || x.mode == Mode.Value {
+			if val Some(p) = self.opaqueOf(x.typ) {
+				if val _, ok = x.typ.underlying().(*types.Signature); ok {
+					self.error(c.at, self.opaqueMsg(x.typ, p, "it can't be called here: a for loop runs it"));
+					for a in c.args {
+						// (Nothing says what an arrow function's parameters are.)
+						if val Some(ast.Expr.Arrow(_)) = a.value.map(v => ast.unparen(v)) {
+							continue;
+						}
+						self.look(a, None);
+					}
+					return invalid();
+				}
+			}
+		}
+		if val Some(o) = x.obj {
+			if val fo, ok = o.(*types.Func); ok {
+				x = self.specialCallee(c, fo, x);
+			}
+			// import std.fmt; fn fmt() {}: the import hides the function.
+			if val pn, isPkg = o.(*types.PkgName); isPkg && x.mode == Mode.PkgMode {
+				self.lookAll(c.args);
+				val hides = self.pkg.scope.lookup(pn.name).isSome();
+				self.error(c.at, `${pn.name} is an imported package here, and not a function${if hides { ": the import hides this package's own " + pn.name + " in this file (give the package another name with as)" } else { "" }}`);
+				return invalid();
+			}
+		}
+		if !x.isValid() || self.noOperand(x, c.callee) || x.typ == types.Invalid {
+			self.lookAll(c.args); // (An error has said why.)
+			return invalid();
+		}
+		if val sig, ok = x.typ.underlying().(*types.Signature); ok {
+			return self.arguments(c, if declaredCallee(c.callee, x) { sig } else { withoutDefaults(sig) }, hint);
+		}
+		// x?.f(): an Option of f's result.
+		if isChained(c.callee) {
+			if val Some(elem) = self.optionElem(x.typ) {
+				if val sig, ok = elem.underlying().(*types.Signature); ok {
+					val r = self.arguments(c, if x.obj.isSome() { sig } else { withoutDefaults(sig) }, None);
+					if r.mode == Mode.Value && !types.isOption(r.typ) {
+						return value(self.optionOf(r.typ));
+					}
+					return r;
+				}
+			}
+		}
+		self.lookAll(c.args);
+		self.error(c.at, `cannot ${if c.piped { "pipe into" } else { "call" }} ${x.typ.string()}: not a function`);
+		return invalid();
+	}
+
+	// specialCallee asks what more there is to ask of the function f, which
+	// c calls by its name and whose operand is x, and returns the operand of
+	// what is called.
+	fn specialCallee(&self, c: Calling, f: *types.Func, x: Operand) Operand {
+		if self.isForeign(f) {
+			if self.shrunk && !self.fileImportsUnsafe() {
+				self.error(c.at, `calling foreign function ${f.name} needs import std.unsafe and an unsafe { } block`);
+			} else {
+				self.needUnsafe(c.at, "calling foreign function " + f.name);
+			}
+		}
+		// sync.spawn(() => { ... }) of a block without a value is
+		// spawnVoid's: a task that has no result to keep.
+		if f.name == "spawn" && len(c.args) == 1 && f.sig.recv.isNone() && f.pkg.map(p => p.path == "gloss/std/sync").unwrap(false) && c.args[0].value.map(v => givesNothing(v)).unwrap(false) {
+			val ce = ast.unparen(c.callee);
+			if val (Some(tok), Some(sv)) = (calleeToken(ce), must(f.pkg).scope.lookup("spawnVoid")) {
+				if val svf, ok = sv.(*types.Func); ok {
+					self.recordUse(tok, svf);
+					val y = Operand(mode: Mode.Value, typ: svf.sig, val: None, obj: Some<types.Object>(svf), readonly: true, inParam: false);
+					self.recordType(c.callee.syntax(), y);
+					self.recordType(ce.syntax(), y);
+					return y;
+				}
+			}
+		}
+		return x;
+	}
+
+	// look looks at an argument that is not compared with anything, for its
+	// own mistakes and for what it uses: with the type t expected, if one
+	// is known.
+	fn look(&self, a: CallArg, t: ?types.Type) {
+		if a.known.isSome() {
+			return;
+		}
+		match a.value {
+			Some(v) => {
+				self.expr(v, t);
+			},
+			None => if val Some(l) = a.label {
+				_ = self.shorthand(l);
+			},
+		}
+	}
+
+	fn lookAll(&self, args: List<CallArg>) {
+		for a in args {
+			self.look(a, None);
+		}
+	}
+
+	// shorthand returns what the name l of :l is.
+	fn shorthand(&self, l: cst.SyntaxToken) Operand {
+		if val Some((sc, o)) = self.scope.lookupParent(l.text()) {
+			if len(self.predecls) > 0 && sc == self.pkg.scope {
+				if val Some(b) = self.predecls.get(l.text()) {
+					self.ownNamed(l, o, b);
+				}
+			}
+			return self.objOperand(o, l);
+		}
+		self.undefined(l, l.text());
+		return invalid();
+	}
+
+	// arguments checks the arguments of the call c of a function of type
+	// sigIn and returns its result.
+	fn arguments(&self, c: Calling, sigIn: *types.Signature, hint: ?types.Type) Operand {
+		var sig = sigIn;
+		var labels = 0;
+		var spreads = false;
+		for a in c.args {
+			if a.label.isSome() {
+				labels++;
+			}
+			spreads = spreads || a.spread;
+		}
+		if labels > 0 && labels < len(c.args) {
+			self.lookAll(c.args);
+			self.error(c.at, "cannot mix positional and labeled arguments: a call is all positional or all labeled");
+			return invalid();
+		}
+		var arrows: List<(int, Operand)>;
+		if len(sig.tparams) > 0 {
+			match self.inferred(c, sig, hint) {
+				Some(l) => {
+					sig = l.sig;
+					arrows = l.arrows;
+				},
+				None => return invalid(),
+			}
+		}
+		if labels > 0 {
+			return self.byName(c, sig, arrows);
+		}
+		if val Some(ts) = self.resultsAsArgs(c, sig) {
+			return self.ofSeveral(c, sig, ts);
+		}
+		if spreads {
+			return self.spreadOut(c, sig, arrows);
+		}
+		if c.piped && self.miscounted(c, sig) {
+			return invalid();
+		}
+		return self.inOrder(c, sig, arrows);
+	}
+
+	// inOrder matches arguments without names: the k-th with the k-th
+	// parameter, or with an element of the variadic one.
+	fn inOrder(&self, c: Calling, sig: *types.Signature, arrows: List<(int, Operand)>) Operand {
+		val n = len(sig.params);
+		val place = "argument to " + c.name();
+		for k, a in c.args {
+			match argParam(c, sig, k) {
+				Some(t) => self.give(a, t, place, lookedAt(arrows, k)),
+				None => {
+					self.error(a.at, `too many arguments in call: want ${n}`);
+					self.look(a, None);
+				},
+			}
+		}
+		for p in sig.params.skip(len(c.args)) {
+			if p.hasDefault {
+				self.needsDefault(p);
+			}
+		}
+		val needed = neededArgs(sig);
+		if len(c.args) < needed {
+			self.error(c.at, `not enough arguments in call to ${c.name()}: have ${len(c.args)}, want ${needed}`);
+		}
+		return results(sig);
+	}
+
+	// give checks the argument a against its parameter's type t. arrow is
+	// what an arrow function was found to be while the type arguments were
+	// looked for.
+	fn give(&self, a: CallArg, t: types.Type, place: string, arrow: ?Operand) {
+		match a.value {
+			Some(v) => {
+				if val Some(x) = a.known {
+					self.assign(x, t, v.syntax(), "pipeline");
+					return;
+				}
+				if val Some(x) = arrow {
+					if !saidAlready(x, t) {
+						self.assign(x, t, v.syntax(), place);
+					}
+					return;
+				}
+				self.assign(self.valueExpr(v, Some(t)), t, v.syntax(), place);
+			},
+			// :a, the shorthand for a: a.
+			None => if val Some(l) = a.label {
+				self.assign(self.shorthand(l), t, a.at, place);
+			},
+		}
+	}
+
+	// byName matches arguments that all have names.
+	fn byName(&self, c: Calling, sig: *types.Signature, arrows: List<(int, Operand)>) Operand {
+		val n = len(sig.params);
+		// Sh.Num(n: 1) of a tuple variant: no labels.
+		if n > 0 && len(sig.results) == 1 && sig.params.all(p => p.name == "") {
+			if val _, isEnum = derefEnum(sig.results[0].typ).underlying().(*types.Enum); isEnum {
+				self.error(c.at, `tuple variant of ${sig.results[0].typ.string()}: its elements have no labels`);
+				self.lookAll(c.args);
+				return results(sig);
+			}
+		}
+		val name = c.name();
+		val place = "argument to " + name;
+		var seen: List<string> = [];
+		var unknown = false;
+		for k, a in c.args {
+			val label = must(a.label).text();
+			if seen.contains(label) {
+				self.error(a.at, `duplicate argument ${label}`);
+				self.look(a, None);
+				continue;
+			}
+			seen.push(label);
+			match paramNamed(sig, label) {
+				Some(i) => if sig.variadic && i == n - 1 {
+					self.error(a.at, `cannot label the variadic argument ${label}`);
+					self.look(a, None);
+				} else {
+					self.give(a, sig.params[i].typ, place, lookedAt(arrows, k));
+				},
+				None => {
+					self.error(a.at, `${name} has no parameter named ${label}`);
+					unknown = true;
+					self.look(a, None);
+				},
+			}
+		}
+		// (A misspelt label is the error, not the argument it misses.)
+		for i, p in sig.params {
+			if seen.contains(p.name) {
+				continue;
+			}
+			if p.hasDefault {
+				self.needsDefault(p);
+			} else if !unknown && !(sig.variadic && i == n - 1) {
+				self.error(c.at, `missing argument ${p.name} in call to ${name}`);
+			}
+		}
+		return results(sig);
+	}
+
+	// resultsAsArgs returns the types of the results of g in f(g()), if
+	// they are f's arguments.
+	fn resultsAsArgs(&self, c: Calling, sig: *types.Signature) ?List<types.Type> {
+		if len(c.args) != 1 || len(sig.params) < 2 || c.args[0].known.isSome() {
+			return None;
+		}
+		if val Some(v) = c.args[0].value {
+			if val Call(_) = v {
+				if val Some(t) = self.peek(v, None) {
+					if val tt, ok = t.(*types.Tuple); ok {
+						return Some(tt.elems);
+					}
+				}
+			}
+		}
+		return None;
+	}
+
+	// ofSeveral matches the results of a call, of the types ts, with the
+	// parameters.
+	fn ofSeveral(&self, c: Calling, sig: *types.Signature, ts: List<types.Type>) Operand {
+		val v = must(c.args[0].value);
+		self.valueExpr(v, None);
+		val n = len(sig.params);
+		if len(ts) > n && !sig.variadic {
+			self.error(c.at, `too many arguments in call: want ${n}`);
+			return results(sig);
+		}
+		if len(ts) < n - 1 || len(ts) < n && !sig.variadic {
+			self.error(c.at, `not enough arguments in call: have ${len(ts)}, want ${n}`);
+			return results(sig);
+		}
+		for k, t in ts {
+			self.elementFits(v, t, sig, k);
+		}
+		return results(sig);
+	}
+
+	// elementFits checks a value of type t that has no expression of its
+	// own, one of those v gives, against the k-th parameter.
+	fn elementFits(&self, v: ast.Expr, t: types.Type, sig: *types.Signature, k: int) {
+		match paramAt(sig, k) {
+			Some(pt) => if !self.isOpen(pt) {
+				if val Err(why) = types.assignable(t, pt) {
+					self.error(v.syntax(), why + " in argument");
+				}
+			},
+			None => self.error(v.syntax(), "too many arguments in call"),
+		}
+	}
+
+	// spreadOut matches arguments of which some are spreads: f(a, ...t, b)
+	// of a tuple t passes each of its elements, and f(a, b, ...xs) the
+	// elements of the list xs among the variadic parameter's.
+	fn spreadOut(&self, c: Calling, sig: *types.Signature, arrows: List<(int, Operand)>) Operand {
+		val n = len(sig.params);
+		var k = 0;
+		var tuples = false;
+		var lists = false;
+		for i, a in c.args {
+			if !a.spread {
+				match paramAt(sig, k) {
+					Some(t) => self.give(a, t, "argument", lookedAt(arrows, i)),
+					None => {
+						self.look(a, None);
+						self.error(a.at, `too many arguments in call: want ${n}`);
+					},
+				}
+				k++;
+				continue;
+			}
+			val v = must(a.value);
+			val x = self.valueExpr(v, None);
+			if val tt, ok = x.typ.underlying().(*types.Tuple); ok {
+				tuples = true;
+				for t in tt.elems {
+					self.elementFits(v, t, sig, k);
+					k++;
+				}
+				continue;
+			}
+			if sig.variadic && k >= n - 1 {
+				lists = true;
+				self.assign(x, sig.params[n - 1].typ, v.syntax(), "argument");
+			} else if x.isValid() {
+				self.error(v.syntax(), `cannot spread ${v.syntax().text()} here: a list spreads only into a variadic parameter's values`);
+			}
+			k++;
+		}
+		if tuples {
+			self.spreadCount(c, sig, k, lists);
+		}
+		return results(sig);
+	}
+
+	// spreadCount checks the number of values a call with a spread tuple
+	// gives: one for each parameter, as the tuple's elements are the
+	// arguments written out. No default fills in for one left out, and a
+	// list isn't spread in the same call (the unit's writer has code for
+	// neither).
+	fn spreadCount(&self, c: Calling, sig: *types.Signature, k: int, lists: bool) {
+		if lists {
+			self.error(c.at, "a call spreads a tuple's elements or a list's, and this spreads both: take the tuple apart first (val a, b = t)");
+			return;
+		}
+		if val Some(f) = calledField(ast.unparen(c.callee)) {
+			if self.info.extSels.get(self.keyOf(f.syntax())).isSome() {
+				self.error(c.at, "a tuple isn't spread into the call of a method added to a type by an impl elsewhere: take the tuple apart first (val a, b = t)");
+				return;
+			}
+		}
+		val needed = if sig.variadic { len(sig.params) - 1 } else { len(sig.params) };
+		if k < needed {
+			var why = "";
+			if sig.params[k].hasDefault {
+				why = ` (${sig.params[k].name}'s default isn't used with a spread tuple: give it a value)`;
+			}
+			self.error(c.at, `not enough arguments in call: have ${k}, want ${needed}${why}`);
+		}
+	}
+
+	// miscounted reports a pipeline that gives its function too many or too
+	// few arguments: nothing is compared then.
+	fn miscounted(&self, c: Calling, sig: *types.Signature) bool {
+		val n = len(sig.params);
+		val have = len(c.args);
+		val needed = neededArgs(sig);
+		if have >= needed && (have <= n || sig.variadic) {
+			return false;
+		}
+		for k, a in c.args {
+			self.look(a, paramAt(sig, k));
+		}
+		val how, want = if have < needed { ("not enough", needed) } else { ("too many", n) };
+		self.error(c.at, `${how} arguments in pipeline into ${c.name()}: have ${have} with the value piped, want ${want}`);
+		return true;
+	}
+
+	// inferred finds the type arguments of the call c of a function of type
+	// sig: from the arguments (peeked at first without expectations), the
+	// constraints and the expected result; arrow functions are then checked
+	// with the parameter types known so far, and their results complete the
+	// inference. None: something is not found, which it has reported.
+	fn inferred(&self, c: Calling, sig: *types.Signature, hint: ?types.Type) ?Learned {
+		var m: Map<*types.TypeParam, types.Type> = {};
+		var at: List<int> = [];
+		val ps = self.pieces(c, sig, &at);
+		self.learnAll(sig, ps, m, hint);
+		val arrows = self.learnArrows(sig, ps, at, m);
+		// A type parameter of a parameter's type that no argument fixed.
+		var missing = sig.tparams.find(tp => m.get(tp).isNone() && sig.params.any(p => mentions(p.typ, tp)));
+		var why = " from the arguments: write the type arguments";
+		if missing.isNone() && !sig.tparams.any(tp => m.get(tp) == Some<types.Type>(types.UntypedNil)) {
+			// One that no argument, expected type or other parameter's
+			// constraint fixes. (Of a nil verifySig has more to say.)
+			missing = sig.tparams.find(tp => m.get(tp).isNone());
+			why = ": nothing here says what it is; write the type arguments";
+		}
+		if val Some(tp) = missing {
+			self.error(c.at, `cannot infer ${tp.obj.name}${why}`);
+			for k, a in c.args {
+				if a.known.isSome() || a.value.isNone() {
+					self.look(a, None);
+				} else if lookedAt(arrows, k).isNone() {
+					if val ast.Expr.Arrow(_) = ast.unparen(must(a.value)) {
+						continue; // (Nothing says what its parameters are.)
+					}
+					val i = at.findIndex(j => j == k);
+					self.look(a, i.map(j => ps[j].param));
+				}
+			}
+			return None;
+		}
+		val targs = knownArgs(sig.tparams, m);
+		self.recordInstance(c.node, targs);
+		self.gives(c.node, sig.tparams, targs);
+		self.verifySig(c.node, sig, targs);
+		if targs.any(t => t == types.UntypedNil) {
+			return None; // (reported)
+		}
+		val s = types.Subst(params: sig.tparams, args: targs).signature(sig);
+		s.tparams = nil;
+		return Some(Learned(sig: s, arrows: arrows));
+	}
+
+	// pieces returns what the arguments of c may say, and in at the places
+	// of the arguments they come from (-1: none has it for its own).
+	fn pieces(&self, c: Calling, sig: *types.Signature, at: *List<int>) List<Piece> {
+		var ps = make(List<Piece>, 0, len(c.args));
+		val n = len(sig.params);
+		val add = (i: int, v: ?ast.Expr, t: types.Type, known: ?types.Type) => {
+			ps.push(Piece(value: v, param: t, known: known));
+			at.push(i);
+		};
+		if val Some(ts) = self.resultsAsArgs(c, sig) {
+			for k, t in ts {
+				if val Some(pt) = paramAt(sig, k) {
+					add(-1, None, pt, Some(t));
+				}
+			}
+			return ps;
+		}
+		var k = 0; // the place of the next value
+		for i, a in c.args {
+			if a.spread {
+				if val Some(t) = self.peek(must(a.value), None) {
+					if val tt, ok = t.underlying().(*types.Tuple); ok {
+						for et in tt.elems {
+							if val Some(pt) = paramAt(sig, k) {
+								add(-1, None, pt, Some(et));
+							}
+							k++;
+						}
+						continue;
+					}
+					if sig.variadic {
+						// f(...xs): the list is the variadic parameter's.
+						add(-1, None, sig.params[n - 1].typ, Some(coreType(t)));
+					}
+				}
+				k++;
+				continue;
+			}
+			val pt = match a.label {
+				Some(l) => paramNamed(sig, l.text()).map(j => sig.params[j].typ),
+				None => argParam(c, sig, k),
+			};
+			k++;
+			if val Some(t) = pt {
+				if val Some(x) = a.known {
+					add(i, a.value, t, Some(x.typ));
+				} else if a.value.isSome() {
+					add(i, a.value, t, None);
+				} else if val Some((_, o)) = self.scope.lookupParent(must(a.label).text()) {
+					add(i, None, t, Some(o.objType()));
+				}
+			}
+		}
+		return ps;
+	}
+
+	// learnAll finds in m the type arguments that the pieces, the
+	// constraints and the type expected of the call say. The first that
+	// speaks is believed.
+	fn learnAll(&self, sig: *types.Signature, ps: List<Piece>, m: Map<*types.TypeParam, types.Type>, hint: ?types.Type) {
+		// What the expected result says each type parameter is: an
+		// argument of a parameter it fixes is peeked at expecting that, so
+		// a generic call in it is inferred from it (Some(Ok(x)) where an
+		// Option<Result<T, E>> is expected gives Ok its E). (An expected
+		// interface, such as println's any, says nothing.)
+		var result = Option<types.Type>.None;
+		var fromHint: Map<*types.TypeParam, types.Type> = {};
+		if val Some(h) = hint {
+			if len(sig.results) == 1 && !types.isInterface(h) {
+				result = Some(sig.results[0].typ);
+				unify(sig.results[0].typ, h, fromHint);
+			}
+		}
+		var late: List<(types.Type, types.Type)>;
+		for p in ps {
+			var t = p.known;
+			if t.isNone() {
+				val v = must(p.value);
+				// Arrow functions are checked once their parameters' types
+				// are known: after the other arguments.
+				if val ast.Expr.Arrow(_) = ast.unparen(v) {
+					continue;
+				}
+				t = self.peek(v, expectedOf(p.param, fromHint));
+			}
+			if val Some(t) = t {
+				// (A generic function's value: its own type parameters say
+				// nothing; it takes the instance the call's give it.)
+				if val sg, isSig = t.(*types.Signature); isSig && len(sg.tparams) > 0 {
+					continue;
+				}
+				// An untyped argument (1, or (1, 2)) gives its default type
+				// only if the expected result doesn't say. So does a list or
+				// map literal: Ok([x]) is a List when a List is expected.
+				if isUntypedish(t) || p.known.isNone() && (isUntypedLit(must(p.value)) || isCollectionLit(must(p.value))) {
+					late.push((p.param, t));
+				} else {
+					unify(p.param, t, m);
+				}
+			}
+		}
+		// A parameter's constraint relates it to others: S ~List<E> gives E
+		// once S is known.
+		unifyConstraints(sig, m);
+		// The expected result fills what the arguments leave open.
+		if val Some(r) = result {
+			unify(r, must(hint), m);
+		}
+		for l in late {
+			unify(l.0, defaultOf(l.1), m);
+		}
+		// (Again, for what the untyped arguments gave: slices.retain([1,
+		// 2], x => ...) gives S, then E.)
+		if len(late) > 0 {
+			unifyConstraints(sig, m);
+		}
+	}
+
+	// learnArrows checks the arrow functions among the pieces, with what m
+	// says of their parameters, and adds what their results say. It stops
+	// at one of which a parameter has no type yet.
+	fn learnArrows(&self, sig: *types.Signature, ps: List<Piece>, at: List<int>, m: Map<*types.TypeParam, types.Type>) List<(int, Operand)> {
+		var done: List<(int, Operand)>;
+		for i, p in ps {
+			if p.known.isSome() || p.value.isNone() {
+				continue;
+			}
+			val v = must(p.value);
+			if val ast.Expr.Arrow(a) = ast.unparen(v) {
+				if isBlind(a, p.param, sig, m) {
+					break;
+				}
+				val partial = types.Subst(params: sig.tparams, args: knownArgs(sig.tparams, m)).apply(p.param);
+				val x = self.valueExpr(v, Some(partial));
+				done.push((at[i], x));
+				if x.isValid() {
+					unify(p.param, x.typ, m);
+				}
+			}
+		}
+		return done;
+	}
+
+	// peek returns the type of the value e, with the type hint expected of
+	// it, and leaves nothing behind: no error, no record.
+	//
+	// The arguments of a call are peeked at and then checked, and so are
+	// those of a call among them each time: 2^n times, n calls deep. So what
+	// a peek found is kept until the outermost call is checked. An answer is
+	// taken again only for the same expression, expecting the same type,
+	// where nothing has changed that a type can depend on: the scope (which
+	// is another one each time an arrow function or an arm is checked, and
+	// whose names before e, a part of a statement, are all declared), what
+	// the function around returns, and what is narrowed.
+	fn peek(&self, e: ast.Expr, hint: ?types.Type) ?types.Type {
+		val key = self.keyOf(e.syntax());
+		val narrowed = self.narrowings();
+		val fixed = len(self.unnarrowable);
+		if val Some(ps) = self.peeked.get(key) {
+			for p in ps {
+				if p.scope == self.scope && p.fctx == self.fctx && p.called == self.inCallee && p.ownSecond == self.ownSecond && p.owns == len(self.ownCalls) && p.fixed == fixed && sameHint(p.hint, hint) && sameNarrowings(p.narrowed, narrowed) {
+					return p.typ;
+				}
+			}
+		}
+		val before = len(self.diags);
+		val recording = self.recording;
+		self.recording = false;
+		// (A call ends narrowings, when it is made.)
+		val nils = if len(self.nilNarrow) == 0 { List<(string, NilNarrowing)>([]) } else { self.nilNarrow.entries().collect() };
+		val scope, fctx, called, second, owns = self.scope, self.fctx, self.inCallee, self.ownSecond, len(self.ownCalls);
+		val x = self.expr(e, hint);
+		for n in nils {
+			self.nilNarrow[n.0] = n.1;
+		}
+		self.recording = recording;
+		if len(self.diags) > before {
+			self.diags = self.diags.take(before).collect();
+		}
+		val t = if x.isValid() && x.isValue() { Some(x.typ) } else { None };
+		if self.callDepth > 0 {
+			val p = Peek(hint: hint, typ: t, scope: scope, fctx: fctx, called: called, ownSecond: second, owns: owns, fixed: fixed, narrowed: narrowed);
+			self.peeked[key] = append(self.peeked.get(key).unwrap(nil), p);
+		}
+		return t;
+	}
+
+	// narrowings returns what is narrowed here, in the order of the names.
+	fn narrowings(&self) List<(string, types.Type)> {
+		var out: List<(string, types.Type)>;
+		if len(self.nilNarrow) + len(self.pathNarrow) == 0 {
+			return out;
+		}
+		for k, n in self.nilNarrow {
+			out.push((k, n.typ));
+		}
+		for k, t in self.pathNarrow {
+			out.push((":" + k, t));
+		}
+		out.sortBy((a, b) => strings.compare(a.0, b.0));
+		return out;
+	}
+}
+
+fn sameNarrowings(a: List<(string, types.Type)>, b: List<(string, types.Type)>) bool {
+	if len(a) != len(b) {
+		return false;
+	}
+	for i, x in a {
+		if x.0 != b[i].0 || x.1 != b[i].1 {
+			return false;
+		}
+	}
+	return true;
+}
+
+// sameHint reports whether a and b, types expected of one expression, are
+// the same.
+fn sameHint(a: ?types.Type, b: ?types.Type) bool {
+	return match (a, b) {
+		(Some(x), Some(y)) => x == y || types.identical(x, y),
+		(None, None) => true,
+		_ => false,
+	};
+}
+
+// lookedAt returns what the k-th argument was found to be, if arrows has it.
+fn lookedAt(arrows: List<(int, Operand)>, k: int) ?Operand {
+	for a in arrows {
+		if a.0 == k {
+			return Some(a.1);
+		}
+	}
+	return None;
+}
+
+// saidAlready reports whether the errors in the arrow function x are why it
+// is not of its parameter's type t: its body, so that it has no result, or
+// no function was expected, and nothing said what its parameters are.
+fn saidAlready(x: Operand, t: types.Type) bool {
+	if val s, ok = x.typ.(*types.Signature); ok {
+		if val want, isFn = t.underlying().(*types.Signature); isFn {
+			return len(s.results) == 0 && len(want.results) > 0;
+		}
+		return s.params.any(p => p.typ == types.Invalid);
+	}
+	return true;
+}
+
+// isBlind reports whether the arrow function a, for a parameter of type t of
+// a function of type sig, has a parameter without a type that m doesn't say
+// yet.
+fn isBlind(a: ast.ArrowFn, t: types.Type, sig: *types.Signature, m: Map<*types.TypeParam, types.Type>) bool {
+	val open = sig.tparams.filter(tp => m.get(tp).isNone()).collect();
+	if len(open) == 0 {
+		return false;
+	}
+	val f, ok = t.underlying().(*types.Signature);
+	if !ok {
+		return false;
+	}
+	val ps = a.params();
+	for i, p in f.params {
+		// ((a, b: int): the type after b is a's too.)
+		if !ps.skip(i).any(q => q.typ().isSome()) && open.any(tp => mentions(p.typ, tp)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// argParam returns the type of the parameter that the k-th argument of c is
+// for, where no argument has a name or is a spread: xs... is for the
+// variadic parameter itself.
+fn argParam(c: Calling, sig: *types.Signature, k: int) ?types.Type {
+	val n = len(sig.params);
+	if sig.variadic && k >= n - 1 && k == len(c.args) - 1 && c.hasDots() {
+		return Some(sig.params[n - 1].typ);
+	}
+	return paramAt(sig, k);
+}
+
+// paramNamed returns the place of the parameter called name.
+fn paramNamed(sig: *types.Signature, name: string) ?int {
+	for i, p in sig.params {
+		if p.name == name {
+			return Some(i);
+		}
+	}
+	return None;
+}
+
+// neededArgs returns how many arguments a call has to have: those after
+// have defaults, or are of type void (Ok() needs no value).
+fn neededArgs(sig: *types.Signature) int {
+	var n = if sig.variadic { len(sig.params) - 1 } else { len(sig.params) };
+	for n > 0 && (sig.params[n - 1].hasDefault || isVoid(sig.params[n - 1].typ)) {
+		n--;
+	}
+	return n;
+}
+
+// results returns what a call of a function of type sig gives.
+fn results(sig: *types.Signature) Operand {
+	return match len(sig.results) {
+		0 => noValue(),
+		1 => value(sig.results[0].typ),
+		_ => value(&types.Tuple(elems: sig.results.map(r => r.typ).collect())),
+	};
+}
+
+// declaredCallee reports whether the callee e, which x is, names a declared
+// function, whose parameters' defaults are then known. What a variable, a
+// list or a call gives is any function of its type.
+fn declaredCallee(e: ast.Expr, x: Operand) bool {
+	return x.mode == Mode.Value && match ast.unparen(e) {
+		Name(_) | Field(_) | Instantiate(_) | TypeValue(_) => true,
+		_ => false,
+	};
+}
+
+// isChained reports whether e is x?.f, or x?.f<T>.
+fn isChained(e: ast.Expr) bool {
+	return match e {
+		Field(f) => f.isOptional(),
+		Instantiate(i) => i.base().map(b => isChained(b)).unwrap(false),
+		_ => false,
+	};
+}
+
+// calledField returns the x.m of a callee x.m or x.m<T>.
+pub fn calledField(e: ast.Expr) ?ast.FieldExpr {
+	return match e {
+		Field(f) => Some(f),
+		Instantiate(i) => i.base().andThen(b => calledField(b)),
+		_ => None,
+	};
+}
+
+// givesNothing reports whether e is an arrow function with a block that
+// gives no value: no return in it has one, and it ends in none. (Of a call
+// it ends in, work() without a ;, that isn't known here: it is taken for a
+// value, which may be void.)
+fn givesNothing(e: ast.Expr) bool {
+	if val ast.Expr.Arrow(a) = ast.unparen(e) {
+		if val Some(b) = a.block() {
+			return !tailGives(ast.blockTail(b)) && !returnsValue(b.syntax());
+		}
+	}
+	return false;
+}
+
+// tailGives reports whether the tail s of a block may be a value.
+fn tailGives(s: ?ast.Stmt) bool {
+	if val Some(s) = s {
+		return match s {
+			Expr(es) => match es.expr() {
+				Some(Match(m)) => m.arms().any(a => match a.body() {
+					Some(.Value(_)) => true,
+					Some(.Statement(st)) => tailGives(Some(st)),
+					None => false,
+				}),
+				Some(_) => true,
+				None => false,
+			},
+			If(i) => ifGives(i),
+			Block(b) => tailGives(ast.blockTail(b)),
+			_ => true,
+		};
+	}
+	return false;
+}
+
+fn ifGives(i: ast.IfStmt) bool {
+	return i.then().map(b => tailGives(ast.blockTail(b))).unwrap(false) || i.elseIf().map(e => ifGives(e)).unwrap(false) || i.elseBlock().map(b => tailGives(ast.blockTail(b))).unwrap(false);
+}
+
+// returnsValue reports whether a return in n, but not one of a function in
+// it, has a value.
+fn returnsValue(n: cst.Node) bool {
+	return match n.kind() {
+		ReturnStmt => len(n.children()) > 0,
+		ArrowFn | FnLit => false,
+		_ => n.children().any(c => returnsValue(c)),
+	};
+}

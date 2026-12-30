@@ -20,87 +20,45 @@ impl Checker {
 	// construction T(f: v) or a conversion T(x)) or a variant's
 	// constructor.
 	fn call(&self, c: ast.CallExpr, hint: ?types.Type) Operand {
-		val callee = c.callee();
-		if val None = callee {
-			return invalid();
+		self.callDepth++;
+		val x = self.call0(c, hint);
+		self.callEnds();
+		return x;
+	}
+
+	// callEnds ends the check of a call or a pipeline. What peeks found is
+	// kept no longer than the outermost.
+	fn callEnds(&self) {
+		self.callDepth--;
+		if self.callDepth == 0 && len(self.peeked) > 0 {
+			self.peeked = {};
 		}
+	}
+
+	fn call0(&self, c: ast.CallExpr, hint: ?types.Type) Operand {
+		val ce = match c.callee() {
+			Some(e) => e,
+			None => return invalid(),
+		};
 		if isEmbedCall(c) {
 			return self.embed(c, hint);
 		}
-		var f = invalid();
-		if val Some(ce) = callee {
-			// The callee of a variant constructor is found by the
-			// expected type: Some(x), Circle(r: 1) where a Shape is
-			// expected.
-			val savedCallee = self.inCallee;
-			self.inCallee = true;
-			// Array<T, _>([...]): the one place a length is the list's.
-			self.lengthFromList = len(c.args()) == 1 && strings.hasPrefix(strings.trimSpace(ce.syntax().text()), "Array<") && strings.hasSuffix(strings.trimSpace(ce.syntax().text()), ">");
-			f = self.expr(ce, hint);
-			self.lengthFromList = false;
-			self.inCallee = savedCallee;
-			// A value of an opaque function type (an Iterator) isn't
-			// called outside its package: what it is made of is its own.
-			if f.mode == Mode.Variable || f.mode == Mode.Value {
-				if val Some(p) = self.opaqueOf(f.typ) {
-					if val _, ok = f.typ.underlying().(*types.Signature); ok {
-						self.error(c.syntax(), self.opaqueMsg(f.typ, p, "it can't be called here: a for loop runs it"));
-						for a in c.args() {
-							if val Some(v) = a.value() {
-								if val ast.Expr.Arrow(_) = v {
-									continue;
-								}
-								self.expr(v, None);
-							}
-						}
-						return invalid();
-					}
-				}
-			}
-			if val Some(o) = f.obj {
-				if val fo, ok = o.(*types.Func); ok && self.isForeign(fo) {
-					if self.shrunk && !self.fileImportsUnsafe() {
-						self.error(c.syntax(), `calling foreign function ${fo.name} needs import std.unsafe and an unsafe { } block`);
-					} else {
-						self.needUnsafe(c.syntax(), "calling foreign function " + fo.name);
-					}
-				}
-			}
-			// sync.spawn(() => { ... }) of a block without a value is
-			// spawnVoid's, as v1 calls it.
-			if val Some(o) = f.obj {
-				if val fo, ok = o.(*types.Func); ok && fo.name == "spawn" && len(c.args()) == 1 {
-					if val Some(p) = fo.pkg {
-						if p.path == "gloss/std/sync" && isVoidBlockArrow(c.args()[0]) {
-							if val Some(sv) = p.scope.lookup("spawnVoid") {
-								if val svf, ok2 = sv.(*types.Func); ok2 {
-									if val Some(tok) = calleeToken(ce) {
-										self.recordUse(tok, svf);
-									}
-									f = Operand(mode: Mode.Value, typ: svf.sig, val: None, obj: Some<types.Object>(svf), readonly: true, inParam: false);
-									self.recordType(ce.syntax(), f);
-								}
-							}
-						}
-					}
-				}
-			}
-		}
 		val args = c.args();
+		// The callee of a variant constructor is found by the expected
+		// type: Some(x), Circle(r: 1) where a Shape is expected.
+		val savedCallee = self.inCallee;
+		self.inCallee = true;
+		// Array<T, _>([...]): the one place a length is the list's.
+		self.lengthFromList = len(args) == 1 && strings.hasPrefix(strings.trimSpace(ce.syntax().text()), "Array<") && strings.hasSuffix(strings.trimSpace(ce.syntax().text()), ">");
+		val f = self.expr(ce, hint);
+		self.lengthFromList = false;
+		self.inCallee = savedCallee;
 		if len(self.predecls) > 0 && (f.mode == Mode.TypeExpr || f.mode == Mode.BuiltinMode) {
 			if val Some(x) = self.ownCall(c, f, args, hint) {
 				return x;
 			}
 		}
 		match f.mode {
-			Invalid => {
-				for a in args {
-					if val Some(v) = a.value() {
-						self.expr(v, None);
-					}
-				}
-				return invalid();
-			},
 			TypeExpr => return self.construct(c, f.typ, args),
 			BuiltinMode => {
 				var name = "";
@@ -114,598 +72,13 @@ impl Checker {
 			},
 			_ => {},
 		}
+		val called = Calling(node: c.syntax(), at: c.syntax(), callee: ce, args: callArgs(args), piped: false);
 		if val Some(o) = f.obj {
 			if val set, ok = o.(*types.OverloadSet); ok {
-				return self.overloadCall(c, set, args);
+				return self.overloadCall(called, set);
 			}
 		}
-		if val sig, ok = f.typ.underlying().(*types.Signature); ok {
-			// A call through a variable: the function it holds is not
-			// known here, so neither are its parameters' defaults.
-			var held = false;
-			if val Some(o) = f.obj {
-				if val _, isVar = o.(*types.Var); isVar {
-					held = true;
-				}
-			}
-			if val Some(Name(n)) = callee {
-				if val Some(t) = n.name() {
-					if val Some((_, o)) = self.scope.lookupParent(t.text()) {
-						if val _, isVar = o.(*types.Var); isVar {
-							held = true;
-						}
-					}
-				}
-			}
-			if held {
-				return self.callSig(c, withoutDefaults(sig), args, hint);
-			}
-			return self.callSig(c, sig, args, hint);
-		}
-		// x?.f(): an Option of f's result.
-		if val Some(elem) = self.optionElem(f.typ) {
-			if val sig, ok = elem.underlying().(*types.Signature); ok {
-				val r = self.callSig(c, sig, args, None);
-				if r.mode == Mode.NoValue {
-					return r;
-				}
-				if r.isValid() && !types.isOption(r.typ) {
-					return value(self.optionOf(r.typ));
-				}
-				return r;
-			}
-		}
-		// import std.fmt; fn fmt() {}: the import hides the function.
-		if val pn, isPkg = f.obj.unwrap(nil).(*types.PkgName); isPkg && f.mode == Mode.PkgMode {
-			val hides = self.pkg.scope.lookup(pn.name).isSome();
-			self.error(c.syntax(), `${pn.name} is an imported package here, and not a function${if hides { ": the import hides this package's own " + pn.name + " in this file (give the package another name with as)" } else { "" }}`);
-			return invalid();
-		}
-		if f.typ == types.Invalid && f.mode != Mode.NoValue && f.mode != Mode.PkgMode {
-			for a in args { // (An error has said why.)
-				if val Some(v) = a.value() {
-					self.expr(v, None);
-				}
-			}
-			return invalid();
-		}
-		self.error(c.syntax(), `cannot call ${f.typ.string()}: not a function`);
-		return invalid();
-	}
-
-	// callSig checks the arguments of a call of a function of type sig
-	// and returns its result.
-	fn callSig(&self, c: ast.CallExpr, sigIn: *types.Signature, args: List<ast.Arg>, hint: ?types.Type) Operand {
-		var sig = sigIn;
-		val savedContext = self.argContext;
-		self.argContext = "argument";
-		if val Some(ce) = c.callee() {
-			self.argContext = "argument to " + strings.trimSpace(ce.syntax().text());
-		}
-		defer {
-			self.argContext = savedContext;
-		}
-		val labeled = args.any(a => isLabeled(a));
-		if labeled && !args.all(a => isLabeled(a)) {
-			self.error(c.syntax(), "cannot mix positional and labeled arguments: a call is all positional or all labeled");
-			return invalid();
-		}
-		// Generic functions: infer the type arguments from the arguments
-		// (peeked at first without expectations) and the expected result;
-		// arrow functions are then checked with the parameter types
-		// known so far, and their results complete the inference.
-		var checkedArrows: Map<int, bool> = {};
-		if len(sig.tparams) > 0 {
-			val m = self.inferMap(sig, args, hint, hasDots(c));
-			if !labeled {
-				for i, a in args {
-					if i >= len(sig.params) {
-						break;
-					}
-					if val Some(ast.Expr.Arrow(_)) = a.value() {
-						var pt = sig.params[i].typ;
-						if sig.variadic && i >= len(sig.params) - 1 {
-							if val sl, ok = pt.underlying().(*types.Slice); ok {
-								pt = sl.elem;
-							}
-						}
-						val partial = types.Subst(params: sig.tparams, args: knownArgs(sig.tparams, m)).apply(pt);
-						val x = self.valueExpr(a.value().unwrap(must(a.value())), Some(partial));
-						checkedArrows[i] = true;
-						if x.isValid() {
-							unify(pt, x.typ, m);
-						}
-					}
-				}
-			}
-			val targs = knownArgs(sig.tparams, m);
-			// A type parameter of a parameter's type that no argument fixed.
-			// (One only in another's constraint, as E of S ~[]E in
-			// Grow<S>(nil, n), is left to the instance.)
-			if val Some(tp) = sig.tparams.find(tp => m.get(tp) == None && sig.params.any(p => mentions(p.typ, tp))) {
-				self.error(c.syntax(), `cannot infer ${tp.obj.name} from the arguments: write the type arguments`);
-				for i, a in args {
-					if val Some(v) = a.value() {
-						if checkedArrows.get(i) == None {
-							self.expr(v, paramAt(sig, i));
-						}
-					}
-				}
-				return invalid();
-			}
-			// One no argument, expected type or other parameter's
-			// constraint fixes.
-			if val Some(tp) = sig.tparams.find(tp => m.get(tp) == None && !sig.params.any(p => mentions(p.typ, tp)) && !sig.tparams.any(o => o != tp && setMembers(o.constraint).any(mem => mentions(mem, tp)))) {
-				// (grow<S>(nil, n) of S ~List<E>: E is S's, which the
-				// instance works out.)
-				var explicit = false;
-				if val Some(ce) = c.callee() {
-					explicit = strings.contains(ce.syntax().text(), "<");
-				}
-				if !explicit {
-					self.error(c.syntax(), `cannot infer ${tp.obj.name}: nothing here says what it is; write the type arguments`);
-					for i, a in args {
-						if val Some(v) = a.value() {
-							if checkedArrows.get(i) == None {
-								self.expr(v, paramAt(sig, i));
-							}
-						}
-					}
-					return invalid();
-				}
-			}
-			self.recordInstance(c.syntax(), targs);
-			self.gives(c.syntax(), sig.tparams, targs);
-			self.verifySig(c.syntax(), sig, targs);
-			if targs.any(t => t == types.UntypedNil) {
-				return invalid(); // (reported)
-			}
-			sig = types.Subst(params: sig.tparams, args: targs).signature(sig);
-			sig.tparams = nil;
-		}
-		val params = sig.params;
-		val n = len(params);
-		// Sh.Num(n: 1) of a tuple variant: no labels.
-		if labeled && n > 0 && params.all(p => p.name == "") && len(sig.results) == 1 {
-			if val _, isEnum = derefEnum(sig.results[0].typ).underlying().(*types.Enum); isEnum {
-				self.error(c.syntax(), `tuple variant of ${sig.results[0].typ.string()}: its elements have no labels`);
-				for a in args {
-					if val Some(v) = a.value() {
-						self.expr(v, None);
-					}
-				}
-				return value(sig.results[0].typ);
-			}
-		}
-		if labeled {
-			var fname = "the function";
-			if val Some(ce) = c.callee() {
-				fname = strings.trimSpace(ce.syntax().text());
-			}
-			var seen: Map<string, bool> = {};
-			var unknown = false;
-			for a in args {
-				var label = "";
-				if val Some(t) = a.label() {
-					label = t.text();
-				}
-				val drop = () => {
-					if val Some(v) = a.value() {
-						self.expr(v, None);
-					}
-				};
-				if seen[label] {
-					self.error(a.syntax(), `duplicate argument ${label}`);
-					drop();
-					continue;
-				}
-				seen[label] = true;
-				var pi = Option<int>.None;
-				for j, q in params {
-					if q.name == label && isNone(pi) {
-						pi = Some(j);
-					}
-				}
-				match pi {
-					Some(i) => {
-						if sig.variadic && i == n - 1 {
-							self.error(a.syntax(), `cannot label the variadic argument ${label}`);
-							drop();
-						} else {
-							self.argAgainst(a, params[i].typ);
-						}
-					},
-					None => {
-						self.error(a.syntax(), `${fname} has no parameter named ${label}`);
-						unknown = true;
-						drop();
-					},
-				}
-			}
-			// (A misspelt label is the error, not the argument it misses.)
-			for i, p in params {
-				if !seen[p.name] && p.hasDefault {
-					self.needsDefault(p);
-				}
-				if !unknown && !seen[p.name] && !p.hasDefault && !(sig.variadic && i == n - 1) && p.name != "" {
-					self.error(c.syntax(), `missing argument ${p.name} in call to ${fname}`);
-				}
-			}
-			return self.results(sig);
-		}
-		// One multi-valued call as the arguments: f(g()).
-		if len(args) == 1 && n > 1 {
-			if val Some(v) = args[0].value() {
-				if val Call(_) = v {
-					val pt = self.peekType(v);
-					if val Some(t) = pt {
-						if val tt, ok = t.(*types.Tuple); ok {
-							self.valueExpr(v, None);
-							if len(tt.elems) != n && !(sig.variadic && len(tt.elems) >= n - 1) {
-								self.error(c.syntax(), `not enough arguments in call: have ${len(tt.elems)}, want ${n}`);
-								return self.results(sig);
-							}
-							for i, et in tt.elems {
-								val p = if i < n { params[i].typ } else { params[n - 1].typ };
-								var want = p;
-								if sig.variadic && i >= n - 1 {
-									if val sl, ok2 = p.underlying().(*types.Slice); ok2 {
-										want = sl.elem;
-									}
-								}
-								if val Err(msg) = types.assignable(et, want) {
-									self.error(v.syntax(), `${msg} in argument`);
-								}
-							}
-							return self.results(sig);
-						}
-					}
-					// One value: an ordinary argument (makeSig(x.typ())).
-				}
-			}
-		}
-		// Arguments with a spread tuple (f(a, ...t, b)): each element is
-		// an argument.
-		if args.any(a => isSpreadArg(a)) {
-			var k = 0;
-			var tuples = false; // ...t of a tuple
-			var lists = false;  // ...xs of a list
-			defer {
-				self.spreadCount(c, sig, k, tuples, lists);
-			}
-			for a in args {
-				if isSpreadArg(a) {
-					if val Some(v) = a.value() {
-						val x = self.valueExpr(v, None);
-						if val tt, ok = x.typ.underlying().(*types.Tuple); ok {
-							tuples = true;
-							for et in tt.elems {
-								self.argType(v, et, sig, k);
-								k++;
-							}
-							continue;
-						}
-						// ...xs: a list's elements among the variadic
-						// parameter's (f(a, b, ...xs) passes [b, ...xs]).
-						if sig.variadic && k >= len(sig.params) - 1 {
-							lists = true;
-							self.assign(x, sig.params[len(sig.params) - 1].typ, v.syntax(), "argument");
-						} else if x.isValid() {
-							self.error(v.syntax(), `cannot spread ${v.syntax().text()} here: a list spreads only into a variadic parameter's values`);
-						}
-						k++;
-					}
-					continue;
-				}
-				if val Some(v) = a.value() {
-					val pt = paramAt(sig, k);
-					val x = self.valueExpr(v, pt);
-					if val Some(t) = pt {
-						self.assign(x, t, v.syntax(), "argument");
-					}
-				}
-				k++;
-			}
-			return self.results(sig);
-		}
-		for i, a in args {
-			if checkedArrows[i] {
-				continue;
-			}
-			if i < n - 1 || i == n - 1 && !sig.variadic {
-				self.argAgainst(a, params[i].typ);
-				continue;
-			}
-			if sig.variadic && n > 0 {
-				val last = params[n - 1].typ;
-				if val s, ok = last.underlying().(*types.Slice); ok {
-					if hasDots(c) && i == len(args) - 1 {
-						self.argAgainst(a, last);
-					} else {
-						self.argAgainst(a, s.elem);
-					}
-					continue;
-				}
-			}
-			self.error(a.syntax(), `too many arguments in call: want ${n}`);
-			if val Some(v) = a.value() {
-				self.expr(v, None);
-			}
-		}
-		var needed = if sig.variadic { n - 1 } else { n };
-		for needed > 0 && (params[needed - 1].hasDefault || isVoid(params[needed - 1].typ)) {
-			needed--;
-		}
-		for p in params.skip(len(args)) {
-			if p.hasDefault {
-				self.needsDefault(p);
-			}
-		}
-		if len(args) < needed {
-			var callee = "";
-			if val Some(ce) = c.callee() {
-				callee = " to " + strings.trimSpace(ce.syntax().text());
-			}
-			self.error(c.syntax(), `not enough arguments in call${callee}: have ${len(args)}, want ${needed}`);
-		}
-		return self.results(sig);
-	}
-
-	// spreadCount checks the number of values a call with a spread tuple
-	// gives: one for each parameter, as the tuple's elements are the
-	// arguments written out. No default fills in for one left out, and a
-	// list isn't spread in the same call (the unit's writer has code for
-	// neither).
-	fn spreadCount(&self, c: ast.CallExpr, sig: *types.Signature, k: int, tuples: bool, lists: bool) {
-		if !tuples {
-			return;
-		}
-		if lists {
-			self.error(c.syntax(), "a call spreads a tuple's elements or a list's, and this spreads both: take the tuple apart first (val a, b = t)");
-			return;
-		}
-		if val Some(ast.Expr.Field(f)) = c.callee() {
-			if self.info.extSels.get(self.keyOf(f.syntax())).isSome() {
-				self.error(c.syntax(), "a tuple isn't spread into the call of a method added to a type by an impl elsewhere: take the tuple apart first (val a, b = t)");
-				return;
-			}
-		}
-		val n = len(sig.params);
-		val needed = if sig.variadic { n - 1 } else { n };
-		if k < needed {
-			var why = "";
-			if sig.params[k].hasDefault {
-				why = ` (${sig.params[k].name}'s default isn't used with a spread tuple: give it a value)`;
-			}
-			self.error(c.syntax(), `not enough arguments in call: have ${k}, want ${needed}${why}`);
-		}
-	}
-
-	// argType checks an argument's type, from a spread tuple, against
-	// parameter k.
-	fn argType(&self, at: ast.Expr, t: types.Type, sig: *types.Signature, k: int) {
-		if val Some(pt) = paramAt(sig, k) {
-			if !self.isOpen(pt) {
-				if val Err(msg) = types.assignable(t, pt) {
-					self.error(at.syntax(), msg + " in argument");
-				}
-			}
-		} else {
-			self.error(at.syntax(), "too many arguments in call");
-		}
-	}
-
-	fn argAgainst(&self, a: ast.Arg, t: types.Type) {
-		if val Some(v) = a.value() {
-			var x = self.valueExpr(v, Some(t));
-			// A generic function as a value (slices.sortUnstableBy(xs,
-			// slices.compare)): the instance of the parameter's type.
-			// (With the type arguments it was given, f<int>, if any: gs has
-			// the parameters left.)
-			if val gs, ok = x.typ.(*types.Signature); ok && len(gs.tparams) > 0 {
-				if x.obj.isSome() {
-					if val want, isSig = t.underlying().(*types.Signature); isSig {
-						var m: Map<*types.TypeParam, types.Type> = {};
-						for i, p in gs.params {
-							if i < len(want.params) {
-								unify(p.typ, want.params[i].typ, m);
-							}
-						}
-						for i, r in gs.results {
-							if i < len(want.results) {
-								unify(r.typ, want.results[i].typ, m);
-							}
-						}
-						// A parameter's constraint relates it to others
-						// (S ~[]E gives E).
-						for tp in gs.tparams {
-							if val Some(ta) = m.get(tp) {
-								val ms = setMembers(tp.constraint);
-								if len(ms) == 1 {
-									unifyMember(ms[0], ta, m);
-								}
-							}
-						}
-						val targs = knownArgs(gs.tparams, m);
-						self.recordInstance(bareExpr(v.syntax()), self.givenBefore(v.syntax(), x, gs).concat(targs));
-						self.gives(v.syntax(), gs.tparams, targs);
-						self.verifySig(v.syntax(), gs, targs);
-						val inst = types.Subst(params: gs.tparams, args: targs).signature(gs);
-						inst.tparams = nil;
-						x = Operand(mode: Mode.Value, typ: inst, val: None, obj: x.obj, readonly: true, inParam: false);
-						self.recordType(v.syntax(), x);
-						self.recordType(bareExpr(v.syntax()), x);
-					}
-				}
-			}
-			self.assign(x, t, v.syntax(), self.argContext);
-			return;
-		}
-		// :a, the shorthand for a: a.
-		if a.isShorthand() {
-			if val Some(l) = a.label() {
-				if val Some((sc, o)) = self.scope.lookupParent(l.text()) {
-					if len(self.predecls) > 0 && sc == self.pkg.scope {
-						if val Some(b) = self.predecls.get(l.text()) {
-							self.ownNamed(l, o, b);
-						}
-					}
-					val x = self.objOperand(o, l);
-					self.assign(x, t, a.syntax(), self.argContext);
-				} else {
-					self.undefined(l, l.text());
-				}
-			}
-		}
-	}
-
-	fn results(&self, sig: *types.Signature) Operand {
-		return match len(sig.results) {
-			0 => noValue(),
-			1 => value(sig.results[0].typ),
-			_ => value(&types.Tuple(elems: sig.results.map(r => r.typ).collect())),
-		};
-	}
-
-	// inferMap infers type arguments of a call of a generic function:
-	// each parameter's type is matched against its argument's.
-	fn inferMap(&self, sig: *types.Signature, args: List<ast.Arg>, hint: ?types.Type, dots: bool) Map<*types.TypeParam, types.Type> {
-		var m: Map<*types.TypeParam, types.Type> = {};
-		var untyped: List<(types.Type, types.Type)>;
-		// f(g()), g with several results: one argument each.
-		if len(args) == 1 && len(sig.params) > 1 {
-			if val Some(ast.Expr.Call(_)) = args[0].value() {
-				if val Some(t) = self.peekType(must(args[0].value())) {
-					if val tt, ok = t.(*types.Tuple); ok {
-						for i, et in tt.elems {
-							if i < len(sig.params) {
-								unify(sig.params[i].typ, et, m);
-							}
-						}
-						return m;
-					}
-				}
-			}
-		}
-		// What the expected result says each type parameter is: an
-		// argument of a parameter it fixes is peeked at expecting that, so
-		// a generic call in it is inferred from it (Some(Ok(x)) where an
-		// Option<Result<T, E>> is expected gives Ok its E).
-		var fromHint: Map<*types.TypeParam, types.Type> = {};
-		if val Some(h) = hint {
-			if len(sig.results) == 1 && !types.isInterface(h) {
-				unify(sig.results[0].typ, h, fromHint);
-			}
-		}
-		for i, a in args {
-			if i >= len(sig.params) {
-				break;
-			}
-			var pt = sig.params[i].typ;
-			// f(xs...) passes the variadic parameter's slice itself.
-			if sig.variadic && i >= len(sig.params) - 1 && !(dots && i == len(args) - 1) {
-				if val s, ok = pt.underlying().(*types.Slice); ok {
-					pt = s.elem;
-				}
-			}
-			// Arrow functions are checked once their parameters' types are
-			// known: after the other arguments.
-			if val Some(ast.Expr.Arrow(_)) = a.value() {
-				continue;
-			}
-			if isSpreadArg(a) {
-				if val Some(v) = a.value() {
-					if val Some(t) = self.peekType(v) {
-						if val tt, ok = t.underlying().(*types.Tuple); ok {
-							for j, et in tt.elems {
-								if val Some(pt2) = paramAt(sig, i + j) {
-									unify(pt2, et, m);
-								}
-							}
-						} else if sig.variadic && len(sig.params) > 0 {
-							// f(...xs): the list is the variadic parameter's.
-							unify(sig.params[len(sig.params) - 1].typ, coreType(t), m);
-						}
-					}
-				}
-				continue;
-			}
-			if val Some(v) = a.value() {
-				var t = Option<types.Type>.None;
-				if val Some(want) = expectedOf(pt, fromHint) {
-					t = self.peekTypeAgainst(v, want);
-				} else {
-					t = self.peekType(v);
-				}
-				// (A generic function's value: its own type parameters
-				// say nothing; it takes the instance the call's give it.)
-				if val Some(gs) = t {
-					if val sg, isSig = gs.(*types.Signature); isSig && len(sg.tparams) > 0 {
-						continue;
-					}
-				}
-				if val Some(t) = t {
-					// An untyped argument (1, or (1, 2)) gives its default
-					// type only if the expected result doesn't say.
-					// So does a list or map literal: Ok([x]) is a List when
-					// a List is expected.
-					if isUntypedish(t) || isUntypedLit(v) || isCollectionLit(v) {
-						untyped.push((pt, t));
-						continue;
-					}
-					unify(pt, types.defaultType(t), m);
-				}
-			}
-		}
-		// A parameter's constraint relates it to others: S ~[]E gives E
-		// once S is known.
-		unifyConstraints(sig, m);
-		// The expected result fills what the arguments leave open (an
-		// expected interface, such as println's any, says nothing).
-		if val Some(h) = hint {
-			if len(sig.results) == 1 && !types.isInterface(h) {
-				unify(sig.results[0].typ, h, m);
-			}
-		}
-		for pa in untyped {
-			val pt, t = pa;
-			unify(pt, defaultOf(t), m);
-		}
-		// (Again, for what the untyped arguments gave: slices.retain([1,
-		// 2], x => ...) gives S, then E.)
-		if len(untyped) > 0 {
-			unifyConstraints(sig, m);
-		}
-		return m;
-	}
-
-	// peekType returns the type of an expression without reporting errors
-	// or recording anything: for inference, before it is checked.
-	fn peekType(&self, e: ast.Expr) ?types.Type {
-		val saved = len(self.diags);
-		val savedTypes = self.recording;
-		self.recording = false;
-		val x = self.expr(e, None);
-		self.recording = savedTypes;
-		self.diags = self.diags.take(saved).collect();
-		if x.isValid() && x.isValue() {
-			return Some(x.typ);
-		}
-		return None;
-	}
-
-	// peekTypeAgainst is peekType with the type expected of e.
-	fn peekTypeAgainst(&self, e: ast.Expr, want: types.Type) ?types.Type {
-		val saved = len(self.diags);
-		val savedTypes = self.recording;
-		self.recording = false;
-		val x = self.expr(e, Some(want));
-		self.recording = savedTypes;
-		self.diags = self.diags.take(saved).collect();
-		if x.isValid() && x.isValue() {
-			return Some(x.typ);
-		}
-		return None;
+		return self.calling(called, f, hint);
 	}
 
 	// ownFuncFor returns the package's pub function a call by a builtin's
@@ -732,7 +105,7 @@ impl Checker {
 			return None;
 		}
 		for i, a in args {
-			val t = self.peekType(a.value()?)?;
+			val t = self.peek(a.value()?, None)?;
 			if i == 0 && builtinTakes(name, t) {
 				return None;
 			}
@@ -750,20 +123,22 @@ impl Checker {
 			self.recordUse(tok, f);
 		}
 		self.recordType(callee.syntax(), Operand(mode: Mode.Value, typ: f.sig, val: None, obj: Some<types.Object>(f)));
-		return self.callSig(c, f.sig, args, hint);
+		return self.arguments(Calling(node: c.syntax(), at: c.syntax(), callee: callee, args: callArgs(args), piped: false), f.sig, hint);
 	}
 
-	fn overloadCall(&self, c: ast.CallExpr, set: *types.OverloadSet, args: List<ast.Arg>) Operand {
+	// overloadCall checks a call of one of several functions of a name: the
+	// first that takes the arguments.
+	fn overloadCall(&self, c: Calling, set: *types.OverloadSet) Operand {
 		var argTypes: List<?types.Type>;
-		for a in args {
-			match a.value() {
-				Some(v) => argTypes.push(self.peekType(v)),
-				None => argTypes.push(None),
-			}
+		for a in c.args {
+			argTypes.push(match a.known {
+				Some(x) => Some(x.typ),
+				None => a.value.andThen(v => self.peek(v, None)),
+			});
 		}
 		for f in set.funcs {
 			val n = len(f.sig.params);
-			if !f.sig.variadic && n != len(args) || f.sig.variadic && len(args) < n - 1 {
+			if !f.sig.variadic && n != len(c.args) || f.sig.variadic && len(c.args) < n - 1 {
 				continue;
 			}
 			var fits = true;
@@ -778,22 +153,18 @@ impl Checker {
 			}
 			if fits {
 				// The callee denotes the function chosen.
-				if val Some(callee) = c.callee() {
-					var tok = Option<cst.SyntaxToken>.None;
-					if val Name(n) = callee {
-						tok = n.name();
-					} else if val Field(fe) = callee {
-						tok = fe.field();
-					}
-					if val Some(t) = tok {
-						self.recordUse(t, f);
-					}
-					self.recordType(callee.syntax(), Operand(mode: Mode.Value, typ: f.sig, val: None, obj: Some<types.Object>(f)));
+				val x = Operand(mode: Mode.Value, typ: f.sig, val: None, obj: Some<types.Object>(f));
+				val callee = ast.unparen(c.callee);
+				if val Some(t) = calleeToken(callee) {
+					self.recordUse(t, f);
 				}
-				return self.callSig(c, f.sig, args, None);
+				self.recordType(c.callee.syntax(), x);
+				self.recordType(callee.syntax(), x);
+				return self.arguments(c, f.sig, None);
 			}
 		}
-		self.error(c.syntax(), `no function of ${set.name} takes these arguments`);
+		self.lookAll(c.args);
+		self.error(c.at, `no function of ${set.name} takes these arguments`);
 		return invalid();
 	}
 
@@ -801,43 +172,35 @@ impl Checker {
 	// without its type arguments: they come from the fields' values, as a
 	// generic function's come from its arguments, so this is Cell<int>.
 	fn constructGeneric(&self, c: ast.CallExpr, n: *types.Named, s: *types.Struct, args: List<ast.Arg>) Operand {
-		// The fields the arguments set, in the arguments' order, as a
-		// signature's parameters.
-		var params: List<*types.Var> = [];
-		var ok = true;
-		for i, a in args {
-			if isSpreadArg(a) {
-				ok = false;
-			} else if val Some(tok) = a.label() {
-				match s.field(tok.text()) {
-					Some(f) => params.push(&types.Var(name: f.name, typ: f.typ)),
-					None => ok = false,
-				}
-			} else if i < len(s.fields) {
-				params.push(&types.Var(name: s.fields[i].name, typ: s.fields[i].typ));
-			} else {
-				ok = false;
+		// The fields the arguments set are the parameters of a function
+		// that has the struct's type parameters.
+		var ps: List<Piece> = [];
+		var whole = true;
+		for i, a in callArgs(args) {
+			val f = match a.label {
+				Some(l) => s.field(l.text()),
+				None => if i < len(s.fields) { Some(s.fields[i]) } else { None },
+			};
+			if a.spread || f.isNone() {
+				whole = false;
+			} else if a.value.isSome() {
+				ps.push(Piece(value: a.value, param: must(f).typ, known: None));
+			} else if val Some((_, o)) = self.scope.lookupParent(must(a.label).text()) {
+				ps.push(Piece(value: None, param: must(f).typ, known: Some(o.objType())));
 			}
 		}
-		if ok {
-			val m = self.inferMap(&types.Signature(tparams: n.tparams, params: params), args, None, false);
-			var targs: List<types.Type> = [];
-			for tp in n.tparams {
-				if val Some(x) = m.get(tp) {
-					targs.push(x);
-				}
-			}
-			if len(targs) == len(n.tparams) {
+		if whole {
+			var m: Map<*types.TypeParam, types.Type> = {};
+			val sig = &types.Signature(tparams: n.tparams);
+			self.learnAll(sig, ps, m, None);
+			if n.tparams.all(tp => m.get(tp).isSome()) {
+				val targs = knownArgs(n.tparams, m);
 				self.typeArgs(c.syntax(), n.tparams, targs);
 				return self.construct(c, types.instantiate(n, targs), args);
 			}
 		}
 		self.error(c.syntax(), `cannot infer the type arguments of ${n.obj.name}: write them, ${n.obj.name}<...>(...)`);
-		for a in args {
-			if val Some(v) = a.value() {
-				self.expr(v, None);
-			}
-		}
+		self.lookAll(callArgs(args));
 		return invalid();
 	}
 
@@ -881,21 +244,13 @@ impl Checker {
 	fn construct(&self, c: ast.CallExpr, t: types.Type, args: List<ast.Arg>) Operand {
 		if val Some(callee) = c.callee() {
 			if self.aliasArgs(callee.syntax(), t) {
-				for a in args {
-					if val Some(v) = a.value() {
-						self.expr(v, None);
-					}
-				}
+				self.lookAll(callArgs(args));
 				return invalid();
 			}
 		}
 		if val Some(p) = self.opaqueOf(t) {
 			self.error(c.syntax(), self.opaqueMsg(t, p, "it can't be constructed here"));
-			for a in args {
-				if val Some(v) = a.value() {
-					self.expr(v, None);
-				}
-			}
+			self.lookAll(callArgs(args));
 			return value(t);
 		}
 		if val n, ok = t.(*types.Named); ok && len(n.tparams) > 0 && len(n.targs) == 0 {
@@ -919,11 +274,14 @@ impl Checker {
 					}
 					match s.field(label) {
 						Some(f) => {
+							if args.take(ai).any(b => b.label().map(l => l.text() == label).unwrap(false)) {
+								self.error(a.syntax(), `duplicate field ${label}`);
+							}
 							if val Some(tok) = a.label() {
 								self.fieldSpelled(tok, f);
 							}
 							self.fieldOfOurs(a.syntax(), f, t);
-							self.argAgainst(a, f.typ);
+							self.give(callArg(a), f.typ, "argument", None);
 						},
 						None => {
 							if label == "" {
@@ -931,9 +289,7 @@ impl Checker {
 							} else {
 								self.error(a.syntax(), `${t.string()} has no field ${label}`);
 							}
-							if val Some(v) = a.value() {
-								self.expr(v, None);
-							}
+							self.look(callArg(a), None);
 						},
 					}
 				}
@@ -950,10 +306,13 @@ impl Checker {
 				}
 				return value(t);
 			}
+			// One argument of another struct type: a conversion.
+			if len(args) == 1 && (len(s.fields) != 1 || self.sameFields(args[0], s)) {
+				return self.conversion(c, t, args[0]);
+			}
 			if len(args) != len(s.fields) {
-				// One argument of another struct type: a conversion.
-				if len(args) == 1 {
-					return self.conversion(c, t, args[0]);
+				for i, a in callArgs(args) {
+					self.look(a, if i < len(s.fields) { Some(s.fields[i].typ) } else { None });
 				}
 				if len(args) > len(s.fields) {
 					self.error(c.syntax(), `too many values in ${t.string()}(...): it has ${len(s.fields)} fields`);
@@ -967,7 +326,7 @@ impl Checker {
 			}
 			for i, a in args {
 				self.fieldOfOurs(a.syntax(), s.fields[i], t);
-				self.argAgainst(a, s.fields[i].typ);
+				self.give(callArg(a), s.fields[i].typ, "argument", None);
 			}
 			return value(t);
 		}
@@ -981,11 +340,7 @@ impl Checker {
 				return invalid();
 			}
 			self.error(c.syntax(), `cannot construct enum ${self.localString(t)}: construct one of its variants`);
-			for a in args {
-				if val Some(v) = a.value() {
-					self.expr(v, None);
-				}
-			}
+			self.lookAll(callArgs(args));
 			return invalid();
 		}
 		// Channel<T>(n), Channel<T>(buffer: n): a new channel. (chan T)(x)
@@ -996,17 +351,16 @@ impl Checker {
 					self.intIndex(v);
 				}
 			}
+			if len(args) > 1 {
+				self.error(c.syntax(), `too many arguments in call: have ${len(args)}, want 1`);
+			}
 			return value(t);
 		}
 		if len(args) != 1 {
 			// List(), Map(1, 2): the collection's name alone is no type.
 			if val al, ok = t.(*types.Alias); ok && len(al.tparams) > 0 {
 				self.needsArgs(c.syntax(), al.obj.name, al);
-				for a in args {
-					if val Some(v) = a.value() {
-						self.expr(v, None);
-					}
-				}
+				self.lookAll(callArgs(args));
 				return invalid();
 			}
 			if len(args) == 0 {
@@ -1018,10 +372,21 @@ impl Checker {
 				}
 				return value(t);
 			}
+			self.lookAll(callArgs(args));
 			self.error(c.syntax(), `conversion to ${t.string()} takes one value`);
 			return invalid();
 		}
 		return self.conversion(c, t, args[0]);
+	}
+
+	// sameFields reports whether the one argument a of T(a), for a struct T
+	// of the one field in s, is a value of another struct type to convert,
+	// and not the field's: it has the same field, and doesn't fit it.
+	fn sameFields(&self, a: ast.Arg, s: *types.Struct) bool {
+		if val Some(t) = a.value().andThen(v => self.peek(v, None)) {
+			return convertsWhole(t, s);
+		}
+		return false;
 	}
 
 	// leftOut reports the fields of a value at at of the struct type t
@@ -1141,6 +506,12 @@ impl Checker {
 				if val Some(u) = n.under {
 					unify(u, x.typ.underlying(), m);
 				}
+				if n.tparams.any(tp => m.get(tp).isNone()) {
+					if x.isValid() {
+						self.error(c.syntax(), `cannot infer the type arguments of ${n.obj.name}: write them, ${n.obj.name}<...>(...)`);
+					}
+					return invalid();
+				}
 				val targs = knownArgs(n.tparams, m);
 				self.recordInstance(c.syntax(), targs);
 				self.typeArgs(c.syntax(), n.tparams, targs);
@@ -1148,12 +519,13 @@ impl Checker {
 			} else if val al, ok = tIn.(*types.Alias); ok && len(al.tparams) > 0 {
 				// List(xs), Map(m): no conversion, as every list has List's
 				// methods.
-				x = self.valueExpr(e, None);
-				self.error(c.syntax(), collectionWrapError(al.obj.name, strings.trimSpace(e.syntax().text())));
-				var m: Map<*types.TypeParam, types.Type> = {};
-				unify(al.rhs, x.typ.underlying(), m);
-				val targs = knownArgs(al.tparams, m);
-				t = types.instantiate(al, targs);
+				self.valueExpr(e, None);
+				if al.obj.name == "Array" {
+					self.needsArgs(c.syntax(), al.obj.name, al);
+				} else {
+					self.error(c.syntax(), collectionWrapError(al.obj.name, strings.trimSpace(e.syntax().text())));
+				}
+				return invalid();
 			} else if isArmsExpr(e) {
 				// A switch or match converts its value: its arms needn't
 				// be the target type already (i64(switch { ... int ... })).
@@ -1306,7 +678,7 @@ impl Checker {
 			}
 			return true;
 		}
-		if name != "min" && name != "max" && xs.any(x => types.isTypeParam(x.typ)) {
+		if name != "min" && name != "max" && name != "copy" && xs.any(x => types.isTypeParam(x.typ)) {
 			val takes, what = match name {
 				"len" => (["string", "list", "array", "map", "channel"], "a string, a list, an array or a map"),
 				"cap" => (["list", "array", "channel"], "a list or an array"),
@@ -1314,12 +686,11 @@ impl Checker {
 				"clear" => (["list", "map"], "a list or a map"),
 				"delete" => (["map"], "a map and a key of it"),
 				"close" => (["channel"], "a channel"),
-				"copy" => (["list"], "a list to copy into"),
 				_ => (List<string>([]), ""),
 			};
 			if len(takes) > 0 {
 				val t = xs[0].typ;
-				val ms = if val tp, ok = types.unalias(t).(*types.TypeParam); ok { setMembers(tp.constraint) } else { [t] };
+				val ms = typesOf(t);
 				if len(ms) == 0 || !ms.all(m => takes.contains(kindOf(m))) {
 					return bad(0, what);
 				}
@@ -1358,19 +729,23 @@ impl Checker {
 				}
 			}
 			"copy" => {
-				val dst, ok = xs[0].typ.underlying().(*types.Slice);
-				if !ok {
+				// (Lists of one element, or bytes from a text: whatever the
+				// type parameters may be.)
+				val into = typesOf(xs[0].typ);
+				if len(into) == 0 || !into.all(m => isSliceType(m)) {
 					return bad(0, "a list to copy into");
 				}
-				if isString(xs[1].typ) {
-					if !types.identical(dst.elem, types.U8) {
-						return bad(1, `a list of ${self.localString(dst.elem)} to copy from`);
-					}
+				val elem = into[0].underlying().(*types.Slice).elem;
+				val from = typesOf(xs[1].typ);
+				val good = from.all(m => if isString(m) {
+					types.identical(elem, types.U8)
+				} else if val s, ok = m.underlying().(*types.Slice); ok {
+					types.identical(s.elem, elem)
 				} else {
-					val src, isList = xs[1].typ.underlying().(*types.Slice);
-					if !isList || !types.identical(src.elem, dst.elem) {
-						return bad(1, `a list of ${self.localString(dst.elem)} to copy from`);
-					}
+					false
+				});
+				if len(from) == 0 || !good || !into.all(m => types.identical(m.underlying().(*types.Slice).elem, elem)) {
+					return bad(1, `a list of ${self.localString(elem)} to copy from`);
 				}
 			}
 			"min" | "max" => {
@@ -1467,7 +842,7 @@ impl Checker {
 			return invalid();
 		}
 		if val Some(l) = args.find(a => a.label().isSome()).andThen(a => a.label()) {
-			self.errorTok(l, `the arguments of ${name} have no names: write them in order`);
+			self.errorTok(l, `the arguments of ${if unsafeFunc(name) { unsafeSpelling(name) } else { name }} have no names: write them in order`);
 			vals(None);
 			return invalid();
 		}
@@ -1501,17 +876,18 @@ impl Checker {
 			"append" => {
 				var xs = List<Operand>();
 				var elem = Option<types.Type>.None;
+				val dots = callArg(args[len(args) - 1]).behind;
 				for i, a in args {
 					if val Some(v) = a.value() {
 						if i == 0 {
 							val s = self.valueExpr(v, hint);
 							xs.push(s);
-							if val sl, ok = s.typ.underlying().(*types.Slice); ok {
+							if val sl, ok = coreType(s.typ).(*types.Slice); ok {
 								elem = Some(sl.elem);
 							}
 							continue;
 						}
-						val spread = hasDots(c) || isSpreadArg(a);
+						val spread = dots || isSpreadArg(a);
 						var h = elem;
 						if spread {
 							h = None;
@@ -1522,7 +898,7 @@ impl Checker {
 								self.assign(x, et, v.syntax(), "append element");
 							} else if isNilType(x.typ) {
 								self.error(v.syntax(), "nil is no list: there is nothing to append");
-							} else if !isString(x.typ) && !isByteString(x.typ) {
+							} else if !isString(x.typ) && !isByteString(x.typ) || !types.identical(et, types.U8) {
 								// append(bytes, s...) appends a string's bytes.
 								self.assign(x, &types.Slice(elem: et), v.syntax(), "append");
 							}
@@ -1536,10 +912,13 @@ impl Checker {
 			}
 			"make" => {
 				var t = types.Invalid;
+				var named = false;
 				for i, a in args {
 					if val Some(v) = a.value() {
 						if i == 0 {
-							t = self.expr(v, None).typ;
+							val x = self.expr(v, None);
+							t = x.typ;
+							named = x.mode == Mode.TypeExpr;
 						} else {
 							self.intIndex(v);
 							if val Some(n) = self.info.types.get(self.keyOf(v.syntax())).andThen(tv => tv.val) {
@@ -1560,24 +939,24 @@ impl Checker {
 					}
 				}
 				// A list is made with its length; a map with no more than
-				// a size. (The back end said so of []int and map[K]V.)
-				if self.shrunk && t != types.Invalid && !types.isTypeParam(t) {
-					val made = coreType(t);
-					match typeof(made) {
-						*types.Slice | *types.MapType | *types.Chan => {},
-						_ => {
-							self.error(c.syntax(), `make takes the type of a list or a map, and ${strings.trimSpace(args[0].syntax().text())} is not one`);
-							return invalid();
-						}
+				// a size. (The back end said so of []int and map[K]V.) Of a
+				// type parameter, whatever it may be.
+				if self.shrunk && t != types.Invalid {
+					val us = typesOf(t).map(m => m.underlying()).collect();
+					val made = named && len(us) > 0 && us.all(u => match typeof(u) {
+						*types.Slice | *types.MapType | *types.Chan => true,
+						_ => false,
+					});
+					if !made {
+						self.error(c.syntax(), `make takes the type of a list or a map, and ${strings.trimSpace(args[0].syntax().text())} is not one`);
+						return invalid();
 					}
-				}
-				if self.shrunk {
-					if val _, ok = coreType(t).(*types.Slice); ok {
-						if len(args) == 1 {
-							self.error(c.syntax(), `${c.syntax().text()}: a list is made with its length: make(${self.localString(t)}, n)`);
-							return invalid();
-						}
-					} else if len(args) == 3 {
+					val lists = us.all(u => isSliceType(u));
+					if lists && len(args) == 1 {
+						self.error(c.syntax(), `${c.syntax().text()}: a list is made with its length: make(${self.localString(t)}, n)`);
+						return invalid();
+					}
+					if !lists && len(args) == 3 {
 						self.error(c.syntax(), `too many arguments in call to make: only a list has a capacity (make(List<T>, n, capacity))`);
 						return invalid();
 					}
@@ -1663,24 +1042,24 @@ impl Checker {
 				if val Some(x) = xs.find(x => !types.isUntyped(x.typ)) {
 					return value(x.typ);
 				}
+				var typ = xs[0].typ;
+				for x in xs[1:] {
+					typ = self.combine(typ, x.typ);
+				}
 				if xs.all(x => isSome(x.val)) {
 					// Of constants: the least or the greatest of them, a
 					// constant (of the float's type if one is a float:
 					// max(1.5, 2) is 2.0).
 					var best = xs[0];
-					var typ = xs[0].typ;
 					for x in xs[1:] {
 						val op = if name == "min" { token.LSS } else { token.GTR };
 						if constant.compare(must(x.val), op, must(best.val)) {
 							best = x;
 						}
-						if types.identical(x.typ, types.UntypedFloat) || types.identical(x.typ, types.UntypedRune) && !types.identical(typ, types.UntypedFloat) {
-							typ = x.typ;
-						}
 					}
 					return constantOf(typ, must(best.val));
 				}
-				return value(types.defaultType(xs[0].typ));
+				return value(types.defaultType(typ));
 			}
 			"typeof" => {
 				vals(None);
@@ -1713,6 +1092,8 @@ impl Checker {
 							Some(t) => if !asAny && x.isValid() && x.typ != types.Invalid && t != types.Invalid {
 								if val Err(_) = types.assignable(x.typ, t) {
 									self.error(v.syntax(), `mismatched types ${self.localString(t)} and ${self.localString(x.typ)} in call to matches`);
+								} else if !self.shiftedFraction(x, t, v.syntax()) {
+									self.fitsWanted(x, t, v.syntax(), "argument to matches");
 								}
 							},
 						}
@@ -1743,8 +1124,11 @@ impl Checker {
 			}
 			"Offsetof" | "offsetof" => {
 				self.unevaluated++;
-				vals(None);
+				val xs = vals(None);
 				self.unevaluated--;
+				if xs.any(x => !x.isValid()) {
+					return value(types.Uintptr); // (reported)
+				}
 				// x.f: the field's offset in x's struct, with Go's layout.
 				var isField = false;
 				if len(args) == 1 {
@@ -1941,11 +1325,14 @@ fn knownArgs(tps: List<*types.TypeParam>, m: Map<*types.TypeParam, types.Type>) 
 // conversions that are gone: every list has List's methods, and every map
 // Map's.
 fn collectionWrapError(name: string, x: string) string {
-	return match name {
-		"List" => `write ${x}, not List(${x}): every list has List's methods`,
-		"Map" => `write ${x}, not Map(${x}): every map has Map's methods`,
-		_ => `${name} needs type arguments: Array<T, N>`,
-	};
+	return `write ${x}, not ${name}(${x}): every ${if name == "List" { "list" } else { "map" }} has ${name}'s methods`;
+}
+
+// convertsWhole reports whether T(x), for a struct T of the one field in s
+// and an x of type t, converts x, a struct with the same field: and is not
+// a T of which x is the field.
+pub fn convertsWhole(t: types.Type, s: *types.Struct) bool {
+	return len(s.fields) == 1 && types.identical(t.underlying(), s) && types.assignable(t, s.fields[0].typ).isErr();
 }
 
 // printable reports whether print and println write a value of type t:
@@ -2213,9 +1600,14 @@ fn isLabeled(a: ast.Arg) bool {
 	return a.isShorthand();
 }
 
-// hasDots reports whether the call's last argument is spread: f(xs...).
-fn hasDots(c: ast.CallExpr) bool {
-	return strings.hasSuffix(c.syntax().text(), "...)");
+// typesOf returns the types that a value of type t may have: t, or those
+// that the constraint of the type parameter t lists (none, if it may be
+// anything).
+fn typesOf(t: types.Type) List<types.Type> {
+	if val tp, ok = types.unalias(t).(*types.TypeParam); ok {
+		return setMembers(tp.constraint);
+	}
+	return [t];
 }
 
 // isZeroSize reports whether values of t hold no data: struct {}, a
@@ -2235,31 +1627,6 @@ fn isZeroSize(t: types.Type) bool {
 			}
 			_ => {},
 		}
-	}
-	return false;
-}
-
-// isVoidBlockArrow reports an argument () => { ... } whose block returns
-// no value.
-fn isVoidBlockArrow(a: ast.Arg) bool {
-	if val Some(ast.Expr.Arrow(ar)) = a.value() {
-		val text = strings.trimSpace(ar.syntax().text());
-		val i = strings.index(text, "=>").unwrap(-1);
-		if i < 0 {
-			return false;
-		}
-		val body = strings.trimSpace(text[i + 2:]);
-		if !strings.hasPrefix(body, "{") {
-			return false;
-		}
-		// A return with a value makes it a function of a result.
-		for line in strings.split(body, "\n") {
-			val t = strings.trimSpace(line);
-			if strings.hasPrefix(t, "return ") {
-				return false;
-			}
-		}
-		return true;
 	}
 	return false;
 }
