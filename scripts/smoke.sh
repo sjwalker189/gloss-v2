@@ -101,7 +101,7 @@ lsp() {
 }
 said=$(lsp | (cd "$work/hello" && "$gloss" lsp)) || fail "gloss lsp failed"
 case $said in
-*"fn println("*) ;;
+*"fn fmt.println("*) ;;
 *) fail "gloss lsp does not know fmt.println: $said" ;;
 esac
 echo "smoke.sh: the language server ok"
