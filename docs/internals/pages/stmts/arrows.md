@@ -121,7 +121,7 @@ arrow(e, hint):
             and under(hint) is
                 Signature:
         w <- under(hint)
-    m <- setAside()
+    m <- setAside(e)
     ps <- paramsOf(e, w)
     enter()
     for p in ps: bring(p)
@@ -174,7 +174,7 @@ ofExpression(e, w):
     if ts /= none and len(ts) > 1:
         h <- Tuple(elems: ts)
     outer <- here.fn
-    here.fn <- functionOf1(ts)
+    here.fn <- functionOf1(ts, w)
     x <- worth(v, h)
     here.fn <- outer
     if x.mode = Invalid or ts = []:
@@ -211,10 +211,14 @@ known(w):
         return none
     return [r.typ for r in w.results]
 
-functionOf1(ts):
+functionOf1(ts, w):
     return Function(results: ts ?? [],
         infer: ts = none, found: none,
-        bare: false, named: false,
+        bare: false,
+        named: w /= none
+            and w.results /= []
+            and w.results[0].name
+                /= "",
         generator: false,
         optional: ts /= none
             and len(ts) = 1
@@ -231,7 +235,7 @@ mayBeVoid(w):
 ofBody(e, w):
     b <- e.block
     ts <- known(w)
-    fn <- functionOf1(ts)
+    fn <- functionOf1(ts, w)
     fn.generator <- yields(b)
         and ts /= none
     t <- none
@@ -311,7 +315,7 @@ worth(e, hint):
 | `val f: fn() int = () => { save(); }; _ = f;` | `missing return` |
 | `val f = (x: int = 1) => x; _ = f;` | `only the parameters of a declared function can have default values` |
 | `fn f() (int, string) { return 1; }` | `not enough return values: have 1, want 2` |
-| `fn f() (int, string) { return pair(); } fn pair() (int, int) { (1, 2) }` | `cannot use pair() (value of type (int, int)) as (int, string) value in return statement: result 2: cannot use int value as string value` |
+| `fn f() (int, string) { return pair(); } fn pair() (int, int) { (1, 2) }` | `cannot use pair() (value of type (int, int)) as (int, string) value in return statement: result 2: cannot use value of type int as string value` |
 | `fn f() int { return; }` | `not enough return values: want 1` |
 | `fn f() { return 1; }` | `too many return values: want 0` |
 | `fn f() (n: int) { n = 3; return; }` | accepted |
@@ -326,9 +330,9 @@ older(e):
     if alone: begin(e)
     s <- headOf(e)
     fn <- functionOf1([r.typ
-        for r in s.results])
+        for r in s.results], s)
     fn.generator <- yields(e.body)
-    m <- setAside()
+    m <- setAside(e)
     enter()
     for v in s.params + s.results:
         bring(v)

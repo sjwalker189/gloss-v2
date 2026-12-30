@@ -259,7 +259,7 @@ Whether a `match` has a value is known only at its end. `match n { 1 => save(), 
 | In a function | What the checker says |
 | --- | --- |
 | `val z = match n { 1 => 1, _ => "a" }; _ = z;` | `cannot use "a" (untyped string constant) as int value in match arm` |
-| `val z = match n { 1 => 1, _ => { save(); "a" } }; _ = z;` | `cannot use "a" (untyped string constant) as int value in match arm value` |
+| `val z = match n { 1 => 1, _ => { save(); "a" } }; _ = z;` | `cannot use "a" (untyped string constant) as int value in block value` |
 | `val z = match n { 1 => save(), _ => save() }; _ = z;` | `match n { 1 => save(), _ => save() } has no value` |
 | `match n { 1 => 1, _ => save() }` | `1 is not used` |
 | `for c { val z = match n { 1 => 1, _ => break }; _ = z; }` | accepted |
@@ -274,7 +274,7 @@ It puts nothing aside. If one arm gives a value, the arms that give none pass in
 | --- | --- | --- |
 | `struct P { n: int } fn save() {} fn f(n: int) *P { match n { 1 => &P(n: 1), _ => { save(); } } }` | accepted | `this block has no value: the match arm's value is the last expression of each of its blocks, without a ;` |
 | `fn save() {} fn f(n: int) int { val z = match n { 1 => 1, _ => save() }; z }` | accepted | `save() (no value) used as the match arm's value` |
-| `fn save() {} fn f(n: int) *int { match n { 1 => &n, _ => if n > 3 { save(); } } }` | accepted | `an if without an else has no value: add an else` |
+| `fn save() {} fn f(n: int) *int { match n { 1 => &n, _ => if n > 3 { save(); } } }` | accepted | `if n > 3 { save(); } (no value) used as the match arm's value` |
 | `fn save() {} fn main() { val f = (c: bool) => { if c { 1 } else { save(); } }; _ = f; }` | accepted | `missing return` |
 | `fn main() { val c = true; L: for c { val z = loop { if c { break L; } break 3; }; _ = z; } }` | `break without a value from a loop with one: break value` | accepted |
 

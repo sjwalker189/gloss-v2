@@ -26,6 +26,8 @@ const stmtArity: Map<string, int> = {
 	"unpack": 2, "testsName": 1, "subject": 1, "inArm": 3, "isVariant": 1, "isZeroOf": 1, "holdsOpaque": 1, "isVoid": 1, "refused": 1, "mayBeUnsafe": 0,
 	// The order of the variables.
 	"namesIn": 1, "textsOf": 1, "placeOf": 2, "min": 2,
+	// (Only in what the compiler does wrongly, faults.txt.)
+	"bodiesOf": 1,
 };
 
 // A Held is what a scope has for a name: the object, or only a type for a
@@ -42,8 +44,7 @@ struct Deep {
 	scopes: List<Map<string, Held>> = [],
 	reads: Map<types.Object, bool> = {}, // read anywhere, but as the left side of =
 	wrong: List<string> = [],
-	narrowed: Map<check.NodeKey, bool> = {}, // the paths that the pages narrow
-	seen: Map<check.NodeKey, cst.Node> = {}, // and all that were asked about
+	asked: int = 0, // how many paths were asked about where nothing is known of the place
 	names: List<(string, types.Type, int)> = [], // what is declared, with its depth, for the tables
 	sets: List<(string, string, string)> = [],
 	texts: ?*Texts = None,
@@ -110,7 +111,7 @@ impl Deep {
 		}
 		if val Some(o) = o {
 			if val v, ok = o.(*types.Var); ok && len(self.scopes) > 0 {
-				if self.world.pkg.scope.lookup(name) != Some<types.Object>(o) && v.pkg == Some(self.world.pkg) && name != "context" {
+				if !self.isPackageVar(v) && v.pkg == Some(self.world.pkg) && name != "context" {
 					self.wrong.push(`${self.walk.place(at)}: the pages have no ${name} here`);
 				}
 			}
@@ -179,7 +180,11 @@ impl Deep {
 						}
 					}
 				}
-				_ = self.run.call("narrowed", [Val.Node(n)]);
+				val ours = if val Absent = self.run.call("narrowed", [Val.Node(n)]) { false } else { true };
+				self.asked++;
+				if ours != self.world.info.narrowed.get(self.key(n)).isSome() {
+					self.wrong.push(`${self.walk.place(n)}: the pages say that it is ${if ours { "" } else { "not " }}narrowed`);
+				}
 				return true;
 			},
 			CallExpr => {
@@ -202,7 +207,7 @@ impl Deep {
 				for c in n.children() {
 					self.walk.unknown(c);
 				}
-				_ = self.run.call("changedByCall", []);
+				_ = self.run.call("afterRun", [Val.Node(n)]);
 				return true;
 			},
 			TemplateExpr => {
@@ -214,6 +219,9 @@ impl Deep {
 		if n.kind() == cst.NodeKind.PrefixExpr {
 			// (&p: what is in it is not the pointer.)
 			return false;
+		}
+		if n.kind() == cst.NodeKind.FnDecl {
+			return true; // (a method of an interface that is written in place)
 		}
 		if ast.stmt(n).isSome() {
 			_ = self.run.call("statement", [Val.Node(n), Val.Absent]);
@@ -245,7 +253,7 @@ impl Deep {
 				if n.kind() == cst.NodeKind.CallExpr {
 					_ = self.run.call("afterCall", [args[0]]);
 				} else if n.kind() == cst.NodeKind.Element || n.kind() == cst.NodeKind.BinaryExpr {
-					_ = self.run.call("changedByCall", []);
+					_ = self.run.call("afterRun", [args[0]]);
 				}
 				return Some(self.run.given(n));
 			},
@@ -429,7 +437,7 @@ impl Deep {
 					val end = d.values().first().map(v => v.syntax().start()).unwrap(0);
 					for c in n.children() {
 						if c.start() < end {
-							self.bound(c, true);
+							self.bound(c, false);
 						}
 					}
 				}
@@ -499,6 +507,9 @@ impl Deep {
 			},
 			"textsOf" => if val Some(t) = self.texts {
 				return Some(t.textsOf(args[0]));
+			},
+			"bodiesOf" => if val Some(t) = self.texts {
+				return Some(t.bodiesOf(args[0]));
 			},
 			"placeOf" => {
 				for i, x in listOfVal(args[1]) {
@@ -570,6 +581,12 @@ impl Deep {
 				}),
 				_ => None,
 			};
+		}
+		if n.kind() == cst.NodeKind.CaseClause && name == "stmts" {
+			return Some(items(n.children().filter(c => ast.stmt(c).isSome()).map(c => Val.Node(c)).collect()));
+		}
+		if n.kind() == cst.NodeKind.SelectStmt && name == "cases" {
+			return Some(items(n.children().filter(c => c.kind() == cst.NodeKind.CaseClause).map(c => Val.Node(c)).collect()));
 		}
 		if n.kind() == cst.NodeKind.Param {
 			val p = paramOf(n)?;
@@ -736,7 +753,7 @@ fn deepOf(run: *Run) *Deep {
 	run.more = Some((name, args) => d.word(name, args));
 	run.part = Some((n, name) => d.part(n, name));
 	d.walk.mine = Some(n => d.unknown(n));
-	run.here = Val.Rec(&Rec(kind: "State", fields: [("fn", Val.Absent), ("loops", items([])), ("names", items([])), ("unset", items([])), ("paths", items([])), ("guards", items([])), ("never", items([])), ("stored", Val.Absent), ("only", Val.Truth(false))]));
+	run.here = Val.Rec(&Rec(kind: "State", fields: [("fn", Val.Absent), ("loops", items([])), ("names", items([])), ("unset", items([])), ("paths", items([])), ("guards", items([])), ("never", items([])), ("stored", Val.Absent), ("only", Val.Truth(false)), ("within", Val.Num(0)), ("assigned", items([]))]));
 	for i, f in run.world.files {
 		d.readsIn(i, f.root.syntax());
 	}
@@ -759,10 +776,8 @@ impl Deep {
 			}
 		}
 		for t in n.tokens() {
-			if t.kind() == syntax.TokenKind.Ident || t.kind() == syntax.TokenKind.TypeIdent {
-				if val Some(o) = self.world.info.uses.get(check.tokenKey(file, t)) {
-					self.reads[o] = true;
-				}
+			if val Some(o) = self.world.info.uses.get(check.tokenKey(file, t)) {
+				self.reads[o] = true;
 			}
 		}
 		for c in n.children() {
@@ -825,8 +840,6 @@ impl Deep {
 		self.run.found = Found();
 		self.walk.wrong = [];
 		self.wrong = [];
-		self.narrowed = {};
-		self.seen = {};
 		for d in self.world.files[i].root.decls() {
 			match d {
 				Fn(f) => self.function(f),

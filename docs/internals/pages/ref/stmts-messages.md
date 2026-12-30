@@ -28,6 +28,7 @@ The pages on [statements](../stmts/functions.md), [values of blocks](../stmts/va
 | nil to declare | `use of untyped nil in declaration: write the variable's type` |
 | constant inside | `constants are declared at package level: write val in a function` |
 | no type | `‹1› needs a type or a value` |
+| no types | `‹1› need a type or values` |
 | no zero value | `‹1› has no zero value: give ‹2› a value` |
 | no zero value in it | `‹1› has no zero value (it holds a pointer): give ‹2› a value` |
 | opaque inside | `‹1› needs a value: ‹2›, so it has no zero value here` |

@@ -162,7 +162,7 @@ The checker does this for each name by itself. In `var a, b = f();` both `a` and
 | Program | What the checker says |
 | --- | --- |
 | `var a: int = f(); fn f() int { a }` | `initialization cycle: the value of a uses a itself, which is not set until it has its value: give it that value in fn init()` |
-| `const K = f(); fn f() int { len(K) } ` | `initialization cycle: the value of K uses K itself, which is not set until it has its value` |
+| `const K = f(); fn f() List<int> { [len(K)] }` | `initialization cycle: the value of K uses K itself, which is not set until it has its value` |
 | `var a: int = b; var b: int = f(); fn f() int { a }` | `initialization cycle: a needs b, which needs a` |
 | `var a: int = b; var b: int = c; var c: int = b;` | `initialization cycle: b needs c, which needs b` |
 | `var h: Map<string, fn() int> = {"n": () => len(h)};` | `initialization cycle: the value of h uses h itself, which is not set until it has its value: give it that value in fn init()` |

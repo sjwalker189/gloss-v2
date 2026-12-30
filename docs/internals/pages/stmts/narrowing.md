@@ -110,7 +110,8 @@ branch(s, t):
     yes <- []
     no <- []
     is1 <- []
-    if c /= none and isTruth(c, "if"):
+    if c /= none:
+        truth(c, "if")
         is1 <- members1(c)
         yes <- tests(c, true)
         no <- tests(c, false)
@@ -192,7 +193,7 @@ The right side of `a && b` runs only if `a` was true, and that of `a || b` only 
 
 Three things can change what a path holds: an assignment to a part of it, a store through some pointer, and other code that runs.
 
-```pseudo | After an assignment to the node t. After anything that runs code of which nothing is known here. After the call e.
+```pseudo | After an assignment to the node t. After anything that runs code of which nothing is known here. After the call e, and after a pipeline or an element.
 changedBy(t):
     if t is NameExpr:
         here.paths <- [p
@@ -221,6 +222,9 @@ afterCall(e):
         return none
     changedByCall()
 
+afterRun(e):
+    changedByCall()
+
 quiet():
     return ["len", "cap", "min", "max",
         "print", "println",
@@ -235,7 +239,7 @@ quiet():
 
 A variable of the function can be reached by its name alone. So an assignment to `p` ends `p` and all paths that begin with it, and no call can touch `p`. It is otherwise with `a.next`. The node behind `a` may be known elsewhere by another name, and a call, or a store `b.next = None`, may change it. So they end every path with a dot, whatever its name. A variable of the package is as open as a field: every function can assign to it. `inFunction(o)` says that `o` is declared in a function, its parameters included.
 
-`afterCall` belongs to [[calls => 2.11]]: whoever has checked a call, its arguments included, calls it. A conversion runs nothing, and of the language's functions those in `quiet` change no memory that a path can go through. Code can run without a call being seen, too, and `changedByCall` is called there as well:
+`afterCall` and `afterRun` belong to [[calls => 2.11]]: whoever has checked a call, its arguments included, calls them. A conversion runs nothing, and of the language's functions those in `quiet` change no memory that a path can go through. Code can run without a call being seen, too, and `changedByCall` is called there as well:
 
 | Where | What runs |
 | --- | --- |
@@ -280,10 +284,27 @@ spoiled(p, ch):
         or far(p) and "." in ch
 
 changedIn(s):
+    expose(exposes(s))
     ch <- changesIn(s)
     here.paths <- [p
         for p in here.paths
         if not spoiled(p, ch)]
+
+exposes(n):
+    out <- []
+    for c in n.children:
+        if c is ArrowFn or FnLit:
+            out <- out + shared(c, c)
+        else:
+            if c is PrefixExpr
+                    and c.op = "&"
+                    and bare(c.operand)
+                        /= none
+                    and not vouched(c):
+                out <- out
+                    + [bare(c.operand)]
+            out <- out + exposes(c)
+    return out
 
 lasting(ps, b):
     ch <- changesIn(b)
@@ -302,7 +323,8 @@ In a loop over `x in e` inside of the loop, the type of `e` is not known yet whe
 The body of an arrow function runs at another time. So it begins with nothing narrowed, and what was known outside holds again behind it. The block of a `defer` is the same:
 
 ```pseudo | Around a body that runs at another time.
-setAside():
+setAside(e):
+    expose(shared(e, e))
     before <- [here.paths, here.guards]
     here.paths <- []
     here.guards <- []
@@ -313,31 +335,49 @@ takeBack(before):
     here.guards <- before[1]
 ```
 
-And such a body can assign to `p`. From then on every call may change `p`, although `p` is a name in the function: `val f = () => { p = None; };` and later `f()`. The same goes for `val q = &p;` and later `*q = None`. Such a name is never narrowed, in the whole function. The names are collected before the walk begins:
+And such a body can assign to `p`. From where it is made, every call may change `p`, although `p` is a name in the function: `val f = () => { p = None; };` and later `f()`. The same goes for `val q = &p;` and later `*q = None`. Such a name is **exposed**, and it is not narrowed again to the end of the declared function. `here.never` has these names.
 
-```pseudo | The names in d that a function inside of the one that declares them assigns to, or whose address is taken. f is the function that n is in.
+```pseudo | From here on the names ns can be changed from elsewhere. The second is called after &e has been looked at.
+expose(ns):
+    here.never <- here.never + ns
+    here.paths <- [p
+        for p in here.paths
+        if p.root.name not in ns]
+
+exposed(e):
+    if bare(e) /= none
+            and not vouched(e.parent):
+        expose([bare(e)])
+
+vouched(a):
+    c <- a.parent
+    if c is Arg: c <- c.parent.parent
+    return c is CallExpr
+        and code(c.callee)
+            in ["unsafe.Pointer",
+                "unsafe.pointer"]
+```
+
+```pseudo | The names of variables outside of f that the arrow function f assigns to, in it or in a function inside of it, or whose address it takes. ownIn says that f has declared the name before n.
 shared(n, f):
     out <- []
     for c in n.children:
+        ns <- []
         if c is AssignStmt:
-            for t in c.targets:
-                if t is NameExpr and not
-                        ownIn(t,
-                            code(t), f):
-                    out <- out
-                        + [code(t)]
+            ns <- [t for t in c.targets
+                if t is NameExpr]
         if c is PrefixExpr and c.op = "&"
                 and bare(c.operand)
                     /= none:
-            out <- out
-                + [bare(c.operand)]
-        if c is ArrowFn or FnLit:
-            out <- out + shared(c, c)
-        else: out <- out + shared(c, f)
+            ns <- [c.operand]
+        out <- out + [bare(t)
+            for t in ns
+            if not ownIn(t, bare(t),
+                f)]
+        out <- out + shared(c, f)
     return out
 
 ownIn(n, name, f):
-    if f is FnDecl: return true
     if n = f: return false
     return any(declares(c, name)
             for c in n.parent.children
@@ -345,9 +385,9 @@ ownIn(n, name, f):
         or ownIn(n.parent, name, f)
 ```
 
-[`bare` and `declares`](../operands/changing.md#a-constant-that-is-pointed-to) are those of the page on changing. An assignment in the declared function itself is always to its own variable, or to one of the package, so `ownIn` says yes there. In an arrow function it is asked whether the function has declared the name before the assignment. If not, the variable belongs to a function around.
+`setAside` calls `expose` before the body of the function is looked at, and `&e` calls `exposed`, in [`address`](../operands/changing.md#taking-an-address) after the line `x <- expr(v, h)`. A loop has to know it before: a function that is made at the end of the body can be called at the beginning of the next turn. So [`changedIn`](#loops) exposes what the loop exposes anywhere.
 
-The names go by text, so another variable of the same name is not narrowed either. That is cautious, and hardly ever noticed.
+[`bare` and `declares`](../operands/changing.md#a-constant-that-is-pointed-to) are those of the page on changing. The names go by text, so another variable of the same name is not narrowed either. That is cautious, and hardly ever noticed. An address that goes into `unsafe.Pointer` does not count: whoever writes `unsafe` vouches for what happens there, and the runtime does this with variables that it goes on using.
 
 {{check stmts-says}}
 | In a function, `near` a parameter of the type `?*Pen` | What the checker says |

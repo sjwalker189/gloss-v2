@@ -41,7 +41,7 @@ goes(n, jumps):
     if n is ReturnStmt: return true
     if n is BreakStmt or ContinueStmt:
         return jumps
-    if n is Block:
+    if n is Block or CaseClause:
         return n.stmts /= []
             and goes(n.stmts[
                 len(n.stmts) - 1], jumps)
@@ -60,6 +60,12 @@ goes(n, jumps):
             and not leftBy(n, n)
     if n is ExprStmt:
         return goes(n.expr, jumps)
+    if n is StmtExpr:
+        return goes(n.stmt, jumps)
+    if n is SelectStmt:
+        return all(goes(c, jumps)
+                for c in n.cases)
+            and not leftBy(n, n)
     if n is MatchExpr:
         return n.arms /= []
             and all(goes(a.body, jumps)
@@ -122,6 +128,9 @@ aim(b, at):
     if b.label = none and up is ForStmt
             and at is Block:
         return up
+    if b.label = none
+            and up is SelectStmt:
+        return up
     if b.label /= none
             and up is LabeledStmt
             and up.label = b.label:
@@ -129,7 +138,7 @@ aim(b, at):
     return aim(b, up)
 ```
 
-`leftBy` goes into every node, expressions included. An `if`, a `match` and a block can be operands, so a `break` may stand to the right of a `val y =` or in an argument. In the packages that make tasks, a `select` catches a `break` as a loop does, and is counted in `aim` like one.
+`leftBy` goes into every node, expressions included. An `if`, a `match` and a block can be operands, so a `break` may stand to the right of a `val y =` or in an argument. A `select`, which only the packages that make tasks have, catches a `break` as a loop does. Its `cases` are `CaseClause`s with statements.
 
 {{check stmts-ends}}
 | The body of a function with the result `int` | Its end is | Why |

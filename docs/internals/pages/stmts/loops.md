@@ -35,8 +35,8 @@ loop(s, t):
         firstPart(s)
         c <- s.condition
         if c /= none:
-            if isTruth(c, "loop"):
-                shown <- tests(c, true)
+            truth(c, "loop")
+            shown <- tests(c, true)
         m <- show(lasting(shown,
             s.body))
         if s.post /= none:
@@ -58,17 +58,16 @@ firstPart(s):
     else if clause(s, 0) /= none:
         expr(clause(s, 0), none)
 
-isTruth(c, what):
+truth(c, what):
     x <- valued(c, basic(Bool))
-    if x.mode = Invalid: return false
-    if not kindIn(x.type, truths()):
-        if what = "loop":
-            error(c, "loop condition",
-                c)
-        else:
-            error(c, "condition", c,
-                x.type)
-    return true
+    if x.mode = Invalid
+            or kindIn(x.type, truths()):
+        return none
+    if what = "loop":
+        error(c, "loop condition", c)
+    else:
+        error(c, "condition", c,
+            x.type)
 ```
 
 `changedIn`, `tests`, `lasting`, `show` and `forget` are about [what a test shows](narrowing.md#loops). The names of the head live in a scope around the body, so the body may declare another `i`. The last part of `for a; c; p` is checked before the body, but runs after it.
@@ -326,7 +325,7 @@ deferred(s):
     if s.block /= none:
         loops <- here.loops
         here.loops <- []
-        m <- setAside()
+        m <- setAside(s.block)
         block(s.block, none)
         takeBack(m)
         here.loops <- loops

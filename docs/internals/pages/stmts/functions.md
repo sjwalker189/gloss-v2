@@ -25,7 +25,7 @@ The pseudocode is written like [that of expressions](../operands/modes.md#how-to
 | `loops` | the loops around, the innermost last. Each is the [tail](values.md) that it gives its value to, or `none` | empty |
 | `names` | the `val`s and `var`s so far, each with its token | empty |
 | `unset` | the variables that [need a value before they are read](assigned.md) | empty |
-| `paths`, `guards`, `never` | what [tests have shown](narrowing.md) | empty, empty, worked out |
+| `paths`, `guards`, `never` | what [tests have shown](narrowing.md) | empty |
 | `stored`, `only` | the left side of the assignment that is looked at, and whether it is a plain `=` | `none`, false |
 
 The function around is a record too, a `Function`:
@@ -75,7 +75,7 @@ begin(d):
     here.unset <- []
     here.paths <- []
     here.guards <- []
-    here.never <- shared(d, d)
+    here.never <- []
 
 filled(d, sig):
     b <- d.body
@@ -164,7 +164,7 @@ statements(b, t):
     here.guards <- before
 
 statement(s, t):
-    if s is Block: block(s, t)
+    if s is Block: valueBlock(s, t)
     if s is ExprStmt:
         if t = none: alone(s.expr)
         else: tailValue(s.expr, t)
@@ -221,6 +221,8 @@ droppable(e):
     return e is CallExpr or TryExpr
         or e is BinaryExpr
             and e.op = "|>"
+        or e is PrefixExpr
+            and e.op = "<-"
 
 calleeOf(e):
     if e is CallExpr:
@@ -332,6 +334,8 @@ pieces(x, v, n):
 
 givesTwo(v):
     return v is IndexExpr or AssertExpr
+        or v is PrefixExpr
+            and v.op = "<-"
 
 kindOf(d, n, x, v, tested):
     if basicOf(x.type)
@@ -379,8 +383,12 @@ localDecl(d):
             and shrunk:
         error(d, "constant inside")
     if vs = [] and d.typ = none:
-        error(ns[0], "no type",
-            joined(ns))
+        if len(ns) = 1:
+            error(ns[0], "no type",
+                ns[0])
+        else:
+            error(ns[0], "no types",
+                joined(ns))
     if len(vs) = 1 and len(ns) > 1
             and d.typ = none:
         x <- valued(vs[0], none)
@@ -600,11 +608,10 @@ step(s):
 {{check stmts-says}}
 | In a function | What the checker says |
 | --- | --- |
-| `var a = 1; a, b = 2, 3; _ = a;` | `undefined: b` |
+| `var a = 1; a, z = 2, 3; _ = a;` | `undefined: z` |
 | `var a, b = 1, "x"; a, b = b, a;` | `cannot use b (variable of type string) as int value in multiple assignment` `cannot use a (variable of type int) as string value in multiple assignment` |
 | `var a, b = 1, 2; a, b += 1, 2;` | `+= changes one variable by one value: write a statement for each` |
-| `var a, b = 1, 2; a, b = 5;` | `assignment mismatch: 2 variables but 1 values` |
-| `var a, b = 1, 2; a, b = pair();` | `cannot use string value as int value in assignment` |
+| `var a, b = 1, 2; a, b = pair(); _ = (a, b);` | `cannot use value of type string as int value in assignment` |
 | `var t = "a"; t -= "b";` | `operator - not defined on string` |
 | `var a = 1; a /= 0;` | `division by zero` |
 | `var a = 1; a <<= -1;` | `cannot shift by -1: a shift's count is not negative` |

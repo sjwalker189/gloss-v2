@@ -57,7 +57,8 @@ assignedFirst(n):
     if here.unset = []: return none
     f <- Flow(all: here.unset,
         told: [], exits: [])
-    lookIn(n, [], f)
+    if isStatement(n): after(n, [], f)
+    else: lookIn(n, [], f)
 
 afterAll(l, set, f):
     for s in l:
