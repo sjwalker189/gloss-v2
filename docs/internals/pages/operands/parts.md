@@ -270,12 +270,14 @@ chosen(t, n, called):
     return s
 ```
 
-`lookup` answers with one of the two. Here the call decides: `b.count` is the field and `b.count()` the method. A field that is a function is called, though, unless it is private and the method is `pub`. `findMethod` and `fieldNamed` find a member [[in either spelling => 2.5]].
+`lookup` answers with one of the two. Here the call decides: `b.count` is the field and `b.count()` the method, also if the field is a function. To call the function in the field a program writes `(b.act)()`. For a program the second half of the first condition would be enough. `lookup` gives the method itself, except where the field is private and the method `pub`. The question whether the field is a function matters only for names found [[in another spelling => 2.5]] and in packages that keep Go's names, for which `findMethod` and `fieldNamed` look too.
 
 {{check operands-says}}
 | The program | What the checker says |
 | --- | --- |
 | `struct B { count: int } impl B { pub fn count(self) int { self.count } } fn f(b: B) int { b.count + b.count() }` | accepted |
+| `struct B { act: fn() int } impl B { pub fn act(self) string { "a" } } fn f(b: B) int { b.act() }` | `cannot use b.act() (value of type string) as int value in return statement` |
+| `struct B { act: fn() int } impl B { pub fn act(self) string { "a" } } fn f(b: B) int { (b.act)() }` | accepted |
 | `import std.time; fn f(t: time.Instant) i64 { t.wall }` | `wall is a private field of time.Instant` |
 | `import std.time; fn f(t: time.Date) i64 { t.days() }` | `days is a private method of time.Date` |
 
