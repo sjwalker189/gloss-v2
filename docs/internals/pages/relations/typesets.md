@@ -152,7 +152,7 @@ Unlike an assignment this has no conversion. A `*Point` can be assigned to a `?*
 {{check relations-answers satisfies}}
 | The argument | The constraint | Answer |
 | --- | --- | --- |
-| `*Point` | `?*Point` | *Point is not Option<*Point> |
+| `*Point` | `?*Point` | `*Point` is not `Option<*Point>` |
 | `List<int>` | `~List<int>` | yes |
 
 If the argument is an untyped constant's type, the caller takes its [default type](identical.md#the-type-of-a-constant) first. For a constant parameter, `N const int`, nothing is asked here. Its argument is a constant of that type, and [[2.7]] sees to it. If the constraint mentions other parameters, as in `fn f<E any, S ~List<E>>`, the caller has [put their arguments in](instances.md#methods-with-parameters-of-their-own).

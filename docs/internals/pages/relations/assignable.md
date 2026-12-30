@@ -246,7 +246,7 @@ nilTo(t):
 | `untyped nil` | `List<int>` | yes |
 | `untyped nil` | `int \| nil` | yes |
 | `untyped nil` | `int \| string` | nil is not a value of int \| string |
-| `untyped nil` | `*Point` | nil is not a value of *Point: pointers are never nil; an absent one is ?*Point |
+| `untyped nil` | `*Point` | nil is not a value of `*Point`: pointers are never nil; an absent one is `?*Point` |
 | `untyped nil` | `U` | nil is not a value of U |
 | `untyped nil` | `N` | yes |
 
@@ -266,7 +266,7 @@ The checker does not call `assignable` at once. These cases come first, and [[2.
 
 So your procedure has to give the right answer for `Invalid`, but nobody will see it. It is identical to itself, assignable to `any`, and to nothing else.
 
-If the answer is no, the message begins with what stands in the program: "cannot use p (variable of type *Vector) as *Point value in return statement". The reason follows after a colon, if it is more than that the types differ. The program that follows gets both sorts:
+If the answer is no, the message begins with what stands in the program: "cannot use p (variable of type `*Vector`) as `*Point` value in return statement". The reason follows after a colon, if it is more than that the types differ. The program that follows gets both sorts:
 
 {{check diagnostics}}
 | The program | What the checker says |
