@@ -37,9 +37,10 @@ Linux arm64, built and tested on that platform (the
 Unpack it anywhere and put `gloss/bin` on your PATH:
 
 ```sh
-curl -fsSLO https://github.com/sjwalker189/gloss-v2/releases/latest/download/SHA256SUMS
+base=https://github.com/sjwalker189/gloss-v2/releases/download/v1.0.0-rc.4
+curl -fsSLO $base/SHA256SUMS
 file=$(grep -E ' gloss-[0-9v][^ ]*-linux-amd64\.tar\.gz$' SHA256SUMS | awk '{print $2}')
-curl -fsSLO "https://github.com/sjwalker189/gloss-v2/releases/latest/download/$file"
+curl -fsSLO "$base/$file"
 grep " $file\$" SHA256SUMS | sha256sum -c -
 tar -xzf "$file" && export PATH=$PWD/gloss/bin:$PATH
 ```
@@ -54,8 +55,8 @@ scripts/install.sh
 ```
 
 Because Gloss is written in Gloss, a Gloss toolchain has to build it. On a
-fresh checkout, `install.sh` downloads one for your machine from the newest
-`bootstrap-*` (or `v*`) release, checks it against the release's `SHA256SUMS`, and
+fresh checkout, `install.sh` downloads one for your machine from the release that
+`scripts/bootstrap.sums` names, checks it against the digest there, and
 caches it in `~/.cache/gloss`. It then builds this tree's toolchain twice:
 once with the downloaded toolchain, then again with that result. It
 installs the second build into `bin/gloss` and `pkg/tool/<os>_<arch>/`

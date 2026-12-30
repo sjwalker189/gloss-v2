@@ -543,7 +543,7 @@ fn main() {
 
 ```output
 0b12 is not a number: a binary number's digits are 0 and 1
-010 starts with a 0: write 10, or 0o10 for an octal number
+010 starts with a 0: write 0o10 for an octal number, or 10
 0x1.8 has no exponent: a hexadecimal number with a fraction needs one, 0x1.8p0
 1__000 has a _ that is not between two digits
 2i is not a number: Gloss has no imaginary numbers
@@ -2802,12 +2802,17 @@ conversion `T(x)`.
 
 A pipeline into a function is that call in everything: its defaults, its
 variadic parameter, what is inferred and converted, and what must stand in
-an `unsafe` block. Only, `x` is one value, a tuple if it is a call of
-several results; its type is known before `f`'s, so that an empty list has
-none; it is evaluated first, as it is written first, also where `_` puts
-it behind other arguments, and where the `v` of `x |> v?.m(a)` is `None`;
-and the other arguments are written in order, without names and without
-`...`.
+an `unsafe` block. It differs in this:
+
+- What is piped is one value. If `pair()` has two results, `f(pair())`
+  gives `f` two arguments ([Functions](#functions)), and `pair() |> f` gives
+  it one, a tuple.
+- What is piped is evaluated first, as it is written first, also where `_`
+  puts it behind other arguments, and where the `v` of `x |> v?.m(a)` is
+  `None`.
+- Its type is known before `f`'s, so an empty list, `[] |> f`, has none.
+- The other arguments are written in order, without names and without
+  `...`.
 
 ```gloss
 import std.fmt;
@@ -2817,11 +2822,17 @@ fn clamp(lo: int, x: int, hi: int) int { min(max(x, lo), hi) }
 
 fn main() {
 	fmt.println(3 |> double |> clamp(0, _, 5), [1, 2] |> _.map(double) |> _.collect());
+	fmt.println(pair());
+	pair() |> fmt.println;
 }
+
+fn pair() (int, int) { (1, 2) }
 ```
 
 ```output
 5 [2 4]
+1 2
+(1, 2)
 ```
 
 ### Tracing and placeholders
@@ -3517,16 +3528,23 @@ an integer by zero, a failed `v.(T)` and `expect` on a `None` or
 `Err` panic in the same way.
 
 `recover()` in deferred work stops a panic in progress and returns
-its value, and the function returns normally to its caller with
-whatever its named results then hold, and zero values for others;
-otherwise it returns `nil`. If a result's type has no zero value
-([Zero values](#zero-values)), there is nothing to return, and the function
-panics again: have a variable outside of it hold the result (`val run = ()
-=> { defer { ... } result = f(); }; run();`). So does a generic function
-whose result is of a type parameter's type, if the `recover()` is in a
-function that it defers and not in the `defer` itself. A
-panic is for a mistake in the program. A failure the program expects
-is a `Result` ([Errors and missing values](#errors-and-missing-values)).
+its value; otherwise it returns `nil`. The function that deferred the work
+then returns normally to its caller:
+
+- a named result is what its variable holds by then;
+- a result without a name is what `return` gave it, if the panic came after
+  that, in other deferred work. Else it is its zero value, also where the
+  panic came from the operand of the `return` itself;
+- if a result's type has no zero value ([Zero values](#zero-values)), the
+  function does not return, whether a `return` was reached or not: it panics
+  again.
+
+For such a result have a variable outside of it hold the result, as the
+last example does. A generic function panics again too if its result is of a
+type parameter's type and the `recover()` is in a function that it defers,
+and not in the `defer` itself. A panic is for a mistake in the program. A
+failure the program expects is a `Result`
+([Errors and missing values](#errors-and-missing-values)).
 
 ```gloss
 import std.fmt;
@@ -3554,6 +3572,67 @@ leaving
 fine
 leaving
 recovered: runtime error: integer divide by zero
+```
+
+What the caller gets:
+
+```gloss
+import std.fmt;
+
+fn before(n: int) int {
+	defer { _ = recover(); }
+	return 1 / n;
+}
+
+fn after() int {
+	defer { _ = recover(); }
+	defer { panic("late"); }
+	return 7;
+}
+
+fn named(n: int) (r: int) {
+	defer { _ = recover(); }
+	r = 4;
+	return 1 / n;
+}
+
+fn main() {
+	fmt.println(before(0), after(), named(0));
+}
+```
+
+```output
+0 7 4
+```
+
+A panic made into a `Result`. The function that recovers is the inner one,
+which has no result:
+
+```gloss
+import std.fmt;
+
+fn guarded(f: fn() int) Result<int, string> {
+	var result: Result<int, string> = Err("did not end");
+	val run = () => {
+		defer {
+			if val problem = recover(); problem != nil {
+				result = Err(fmt.sprint(problem));
+			}
+		}
+		result = Ok(f());
+	};
+	run();
+	return result;
+}
+
+fn main() {
+	var zero = 0;
+	fmt.println(guarded(() => 7), guarded(() => 1 / zero));
+}
+```
+
+```output
+Ok(7) Err(runtime error: integer divide by zero)
 ```
 
 ## Patterns

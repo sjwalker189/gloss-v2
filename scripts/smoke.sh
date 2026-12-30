@@ -11,7 +11,8 @@
 #
 # The distribution: its RELEASE file names a tag (the one given, if one
 # is) and a commit, its gloss says its version with that tag, formats,
-# builds and runs a program, and runs two packages' tests.
+# builds and runs a program, serves an editor (gloss lsp), and runs two
+# packages' tests.
 #
 # The bootstrap toolchain, gloss-bootstrap-<os>-<arch>.tar.gz beside
 # it, which every later build of the tree starts from: it holds the
@@ -85,6 +86,25 @@ GL
 }
 hello "$work/hello" "$gloss"
 echo "smoke.sh: hello ok"
+
+# The language server, as an editor starts it: it reads the packages of the
+# tree it was unpacked with.
+message() { printf 'Content-Length: %d\r\n\r\n%s' "${#1}" "$1"; }
+lsp() {
+	uri=file://$work/hello/main.gl
+	message '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":null,"rootUri":"file://'"$work"'/hello","capabilities":{}}}'
+	message '{"jsonrpc":"2.0","method":"initialized","params":{}}'
+	message '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"'"$uri"'","languageId":"gloss","version":1,"text":"import std.fmt;\n\nfn main() {\n\tfmt.println(1);\n}\n"}}}'
+	message '{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"'"$uri"'"},"position":{"line":3,"character":7}}}'
+	message '{"jsonrpc":"2.0","id":3,"method":"shutdown"}'
+	message '{"jsonrpc":"2.0","method":"exit"}'
+}
+said=$(lsp | (cd "$work/hello" && "$gloss" lsp)) || fail "gloss lsp failed"
+case $said in
+*"fn fmt.println("*) ;;
+*) fail "gloss lsp does not know fmt.println: $said" ;;
+esac
+echo "smoke.sh: the language server ok"
 (cd "$work/gloss" && "$gloss" test gloss/std/internal/strings gloss/std/json)
 echo "smoke.sh: the distribution ok"
 

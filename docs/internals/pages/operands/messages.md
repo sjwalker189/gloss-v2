@@ -65,6 +65,7 @@ If a message has a line break in it after that, each run of white space in the w
 | shifted fraction | `‹1› can't have the type ‹2›: only whole numbers are shifted‹3›` |
 | shift beyond u64 | `cannot shift by ‹1›: it overflows u64` |
 | not a pointer | `cannot dereference ‹1›: not a pointer` |
+| not yet a pointer | `cannot dereference ‹1›: ‹2› may be None; test it first (if ‹2› != None { ... }), or unwrap it` |
 | arrow of a channel | `Gloss receives with a method: write ch.receive() (ch a sync.Channel), an Option, not <-ch` |
 | not a channel | `cannot receive from ‹1›: not a channel` |
 | is without a union | `is tests which type a union holds, and ‹1› has type ‹2›: for an interface value, write match typeof(v) { T => ... }` |
