@@ -187,10 +187,6 @@ The fifth would work, if the function were called later only. But the checker do
 
 A call through an interface goes to a method that no name says, and so does a template, which calls the method `string` of its values. If that method reads a variable of the package, the order does not know of it. The variable may still be 0 then, or a pointer that is `nil`. No rule by names can find this. Go has the same gap.
 
-## What the compiler does wrongly
-
-[A warning anywhere hides every cycle](../package/passes.md), for they are looked for only if nothing else was said.
-
 ## Two stages, one rule
 
 The checker looks for cycles, and [[the writer of the unit => 3.4]] works out the order. If the two disagreed about what a value needs, a cycle that one of them does not see would become an order that cannot be right. So they share one walk over the names, and the writer takes the lists that the checker has made.

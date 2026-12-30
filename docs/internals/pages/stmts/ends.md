@@ -91,7 +91,8 @@ stops(e):
         return p is PkgName
             and p.imported.path
                 = "gloss/std/os"
-            and code(f.field) = "exit"
+            and code(f.field)
+                in ["exit", "fail"]
     if f is not NameExpr: return false
     o <- findName(f)
     if o is Builtin:

@@ -28,30 +28,39 @@ loop(s, t):
     if s.isLoop:
         here.loops <- before + [t]
     enter()
-    changedIn(s)
-    shown <- []
-    if s.isRange: over(s)
-    else:
+    code <- false
+    if s.isRange: code <- over(s)
+    else if not isForVal(s):
         firstPart(s)
-        c <- s.condition
-        if c /= none:
-            truth(c, "loop")
-            shown <- tests(c, true)
-        m <- show(lasting(shown,
-            s.body))
-        if s.post /= none:
-            statement(s.post, none)
-        forget(m)
-    m <- show(shown)
+    changedIn(s)
+    if isForVal(s):
+        declare(s.init, true)
+    w <- [here.paths, here.paths]
+    c <- s.condition
+    if endless(s):
+        w <- [here.paths, none]
+    if c /= none:
+        truth(c, "loop")
+        w <- ways(c)
+    turn <- wayOut(s, w[1])
+    here.paths <- w[0]
     block(s.body, none)
-    forget(m)
+    if s.post /= none:
+        turn.again <- common(
+            turn.again,
+            behind(s.body))
+        if turn.again /= none:
+            here.paths <- turn.again
+        statement(s.post, none)
+    wayEnds()
+    if turn.out /= none:
+        here.paths <- turn.out
+    if code: changedByCall()
     leave()
     here.loops <- before
 
 firstPart(s):
-    if isForVal(s):
-        declare(s.init, true)
-    else if s.init /= none:
+    if s.init /= none:
         statement(s.init, none)
     else if clause(s, 0) /= none:
         expr(clause(s, 0), none)
@@ -68,7 +77,7 @@ truth(c, what):
             x.type)
 ```
 
-`changedIn`, `tests`, `lasting`, `show` and `forget` are about [what a test shows](narrowing.md#loops). The names of the head live in a scope around the body, so the body may declare another `i`. The last part of `for a; c; p` is checked before the body, but runs after it.
+The parts are looked at in the order in which they run: the last part of `for a; c; p` after the body. In between is what [is known of paths](narrowing.md#loops). `changedIn` takes away what a turn may change. `ways(c)` has two lists, for a condition that is true and one that is false. The first goes into the body. The second leads out of the loop, and `turn.out` has what it shares with every `break`. `turn.again` is the same for the end of the body and every `continue`, and with it the last part begins. The names of the head live in a scope around the body, so the body may declare another `i`.
 
 For `for val P = e` the pattern is tested before each turn, and [[the page of patterns => 2.15]] says which names it binds.
 
@@ -98,6 +107,9 @@ over(s):
                 x.type)
     if u is Signature:
         ofIterator(s)
+        if iterated(x.type) = none:
+            here.open <- here.open
+                + changesOf(s.body, s.body)
         changedByCall()
     for i from 0 to len(ns) - 1:
         t <- basic(Invalid)
@@ -108,6 +120,7 @@ over(s):
         if code(ns[i]) /= "_":
             makeName(ns[i].name, t, false,
                 true)
+    return u is Signature
 
 parts(u, x, n, e):
     int <- basic(Int)
@@ -143,7 +156,7 @@ ofYield(y, x, n, e):
     return [ts[0], ts[0]]
 ```
 
-An iterator is [a function that takes the loop's body](../package/prelude.md): `Iterator<T>` is a type for `fn(yield: fn(T) bool)`. So any function of this form can be gone through, and two parameters of `yield` give two names.
+An iterator is [a function that takes the loop's body](../package/prelude.md): `Iterator<T>` is a type for `fn(yield: fn(T) bool)`. So any function of this form can be gone through, and two parameters of `yield` give two names. A function that is no `Iterator<T>` can do more with the body than a generator can: keep it, and call it when the loop is over. So what the body assigns to is then [given away](narrowing.md#functions-and-defer), as with an arrow function.
 
 {{check stmts-names}}
 | In a function | Names and types |
@@ -234,7 +247,26 @@ labelled(s):
     if w /= s:
         error(s, "label twice",
             s.label)
+    out <- wayOut(s, none)
     statement(s.stmt, none)
+    ps <- common(out.out,
+        behind(s.stmt))
+    wayEnds()
+    if ps /= none: here.paths <- ps
+
+ofSelect(s):
+    out <- wayOut(s, none)
+    from <- here.paths
+    for c in s.cases:
+        here.paths <- from
+        enter()
+        selectCase(c)
+        leave()
+        out.out <- common(out.out,
+            behind(c))
+    wayEnds()
+    if out.out /= none:
+        here.paths <- out.out
 
 functionOf(n):
     p <- n.parent
@@ -321,10 +353,13 @@ deferred(s):
     for v in s.values: expr(v, none)
     if s.block /= none:
         loops <- here.loops
+        fn <- here.fn
         here.loops <- []
+        here.fn <- functionWith([])
         m <- setAside(s.block)
         block(s.block, none)
         takeBack(m)
+        here.fn <- fn
         here.loops <- loops
         return none
     if s.values = [] or not shrunk:
@@ -359,7 +394,7 @@ throughOption(n):
             or ArrowFn)
 ```
 
-The block of a `defer` runs when everything else is done. So [nothing that a test has shown](narrowing.md#functions-and-defer) holds in it, and `setAside` and `takeBack` see to that.
+The block of a `defer` is like the body of a function without a result. `return;` ends the block and nothing else, `return 5;` in it has nobody to give the 5 to, and a `yield` comes too late for whoever goes through the values. So `here.fn` is another record while the block is looked at. The block runs when everything else is done. So [nothing that a test has shown](narrowing.md#functions-and-defer) holds in it, and `setAside` and `takeBack` see to that.
 
 {{check stmts-says}}
 | In a function | What the checker says |
@@ -382,8 +417,8 @@ yields(n):
     if n is YieldStmt: return true
     return any(yields(c)
         for c in n.children
-        if c is not ArrowFn, FnLit
-            or FnDecl)
+        if c is not ArrowFn, FnLit,
+            FnDecl or DeferStmt)
 
 yielded(s):
     vs <- s.values

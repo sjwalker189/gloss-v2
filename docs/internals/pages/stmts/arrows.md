@@ -174,11 +174,14 @@ ofExpression(e, w):
     if ts /= none and len(ts) > 1:
         h <- Tuple(elems: ts)
     outer <- here.fn
-    here.fn <- functionOf1(ts, w)
+    loops <- here.loops
+    here.fn <- functionWith(ts)
+    here.loops <- []
     if ts = [] and v is MatchExpr:
         x <- matched(v, none, false)
         note(v, x)
     else: x <- worth(v, h)
+    here.loops <- loops
     here.fn <- outer
     if x.mode = Invalid or ts = []:
         return []
@@ -214,14 +217,10 @@ known(w):
         return none
     return [r.typ for r in w.results]
 
-functionOf1(ts, w):
+functionWith(ts):
     return Function(results: ts ?? [],
         infer: ts = none, found: none,
-        bare: false,
-        named: w /= none
-            and w.results /= []
-            and w.results[0].name
-                /= "",
+        bare: false, named: false,
         generator: false,
         optional: ts /= none
             and len(ts) = 1
@@ -238,7 +237,7 @@ mayBeVoid(w):
 ofBody(e, w):
     b <- e.block
     ts <- known(w)
-    fn <- functionOf1(ts, w)
+    fn <- functionWith(ts)
     fn.generator <- yields(b)
         and ts /= none
     t <- none
@@ -336,8 +335,10 @@ older(e):
     alone <- here.fn = none
     if alone: begin(e)
     s <- headOf(e)
-    fn <- functionOf1([r.typ
-        for r in s.results], s)
+    fn <- functionWith([r.typ
+        for r in s.results])
+    fn.named <- s.results /= []
+        and s.results[0].name /= ""
     fn.generator <- yields(e.body)
     m <- setAside(e)
     enter()

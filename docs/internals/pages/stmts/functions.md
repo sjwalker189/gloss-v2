@@ -25,7 +25,8 @@ The pseudocode is written like [that of expressions](../operands/modes.md#how-to
 | `loops` | the loops around, the innermost last. Each is the [tail](values.md) that it gives its value to, or `none` | empty |
 | `names` | the `val`s and `var`s so far, each with its token | empty |
 | `unset` | the variables that [need a value before they are read](assigned.md) | empty |
-| `paths`, `guards`, `never` | what [tests have shown](narrowing.md) | empty |
+| `paths`, `ways`, `jumps` | what [tests have shown](narrowing.md#a-list-that-walks): what is known here, what the last `&&` or `\|\|` has shown, and what `break` and `continue` take along | empty, `none`, empty |
+| `all`, `open` | the variables that [other code can change](narrowing.md#functions-and-defer) in the whole function, and at this place | what the search finds |
 | `stored` | the left side of the assignment that is looked at | `none` |
 
 The function around is a record too, a `Function`:
@@ -61,7 +62,9 @@ declaredFn(d, sig):
             bring(v)
         for v in sig.results:
             if v.name not in ["", "_"]
-                    and noZero(v.typ):
+                    and (noZero(v.typ)
+                    or needsValue(
+                        v.typ)):
                 error(d, "named result",
                     v.name, v.typ)
         filled(d, sig)
@@ -74,8 +77,11 @@ begin(d):
     here.names <- []
     here.unset <- []
     here.paths <- []
-    here.guards <- []
-    here.never <- []
+    here.ways <- none
+    here.jumps <- []
+    here.all <- givenAway(d, none)
+    here.open <- [o for o in here.all
+        if o.by /= none]
 
 filled(d, sig):
     b <- d.body
@@ -152,16 +158,12 @@ block(b, t):
     leave()
 
 statements(b, t):
-    before <- here.guards
-    here.guards <- []
     last <- tailOf(b)
     for s in b.stmts:
         if last /= none and s = last:
             statement(s, t)
         else:
             statement(s, none)
-    forget(here.guards)
-    here.guards <- before
 
 statement(s, t):
     if s is Block: valueBlock(s, t)
@@ -178,9 +180,12 @@ statement(s, t):
     if s is ForStmt: loop(s, t)
     if s is ReturnStmt:
         returned(s.values, s)
-    if s is BreakStmt: breaks(s)
+    if s is BreakStmt:
+        breaks(s)
+        carried(s)
     if s is ContinueStmt:
         jump(s, "continue", s)
+        carried(s)
     if s is LabeledStmt: labelled(s)
     if s is DeferStmt: deferred(s)
     if s is YieldStmt: yielded(s)
@@ -189,13 +194,14 @@ statement(s, t):
         if shrunk and not mayBeUnsafe():
             error(s, "unsafe, no import")
         block(s.body, none)
+    if s is SelectStmt: ofSelect(s)
     if s is FnDecl:
         error(s, "function inside",
             s.name)
     refused(s)
 ```
 
-`here.guards` has what a test has shown [for the rest of these statements](narrowing.md#after-the-if). `refused` has a message for each form that is no longer in the language: `goto`, `fallthrough`, and outside of [the packages that make tasks](../ref/path-rules.md) `go`, `select` and `ch <- v`. A type that is declared inside a function is [[resolved => 2.7]] in the scope where it stands, and its name holds from there on.
+`carried` takes [what is known](narrowing.md#arms-blocks-and-labels) to the place where the jump goes. `refused` has a message for each form that is no longer in the language: `goto`, `fallthrough`, and outside of [the packages that make tasks](../ref/path-rules.md) `go`, `select` and `ch <- v`. In these packages [`ofSelect`](loops.md#break-and-continue) looks at a `select`. A type that is declared inside a function is [[resolved => 2.7]] in the scope where it stands, and its name holds from there on.
 
 `if`, which has the most to do, is on [the page on narrowing](narrowing.md#an-if). `unsafe { }` is a block. `mayBeUnsafe()` says that the file imports `std.unsafe`. What may only stand in such a block is told in [[2.11]].
 
@@ -369,7 +375,7 @@ All values are looked at before the first name exists. In `val x = x + 1` the `x
 
 A second name for one value is there for three forms besides the tuple: `val v, ok = m[k]` and `val v, ok = x.(T)`, whose second name is a `bool`, and in the packages that make tasks also `<-ch`.
 
-With a type, or without a value, the parser makes [[another node => 1.5]]:
+With a type, or without a value, the parser makes [[another node => 1.5]]. Its first token is `val`, `var` or `const`, and only the first counts: in `var val: int` the second is a name.
 
 ```pseudo | var x: T, var x: T = v, val x: T = v, and the same with several names.
 localDecl(d):
@@ -378,10 +384,9 @@ localDecl(d):
         t <- typeOf(d.typ)
     ns <- d.names
     vs <- d.values
-    isVal <- hasToken(d, "val")
-        or hasToken(d, "const")
-    if hasToken(d, "const")
-            and shrunk:
+    word <- code(d.tokens[0])
+    isVal <- word in ["val", "const"]
+    if word = "const" and shrunk:
         error(d, "constant inside")
     if vs = [] and d.typ = none:
         if len(ns) = 1:
