@@ -75,7 +75,9 @@ arity(name):
     if name in ["append", "min", "max"]:
         return 1, none
     if name = "make": return 1, 3
-    if name = "echo": return 0, none
+    if name in ["print", "println",
+            "echo"]:
+        return 0, none
     if name = "recover": return 0, 0
     if name in ["delete", "copy",
             "matches", "complex", "add",
@@ -97,10 +99,12 @@ unsafeNames():
 
 ```pseudo
 takes(name, as, xs):
-    if not shrunk
-            or any(x.mode = Invalid
-                or x.type = basic(Invalid)
-                for x in xs):
+    loose <- not shrunk
+        or name in ["print", "println"]
+        and goNamedPath(current.path)
+    if loose or any(x.mode = Invalid
+            or x.type = basic(Invalid)
+            for x in xs):
         return true
     for i from 0 to len(xs) - 1:
         t <- xs[i].type

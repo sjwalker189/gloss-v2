@@ -78,4 +78,5 @@
 | piped into a type | `a pipeline into a type converts the value piped, and takes no other: write ‹1›(...) out` |
 | piped, type arguments | `cannot infer the type arguments of ‹1› from the value piped: write them, ‹1›<...>` |
 | no pipe to it | `drop \|> ‹1›: every ‹2› has ‹1›'s methods` |
+| no pipe to an array | `drop \|> Array: Array needs type arguments: Array<T, N>` |
 | piped, cannot convert | `cannot convert ‹1› (‹2›) to ‹3› in pipeline` |

@@ -16,8 +16,8 @@ construct(e, t):
                 for a in e.args):
             return byFields(e, t, u)
         if n = 0: return zeroOf(e, t)
-        if n = 1 and alike(e.args[0], t,
-                u):
+        if n = 1 and (len(u.fields) /= 1
+                or alike(e.args[0], u)):
             return conversion(e, t)
         return inFieldOrder(e, t, u)
     if u is Enum and n /= 1:
@@ -45,7 +45,6 @@ construct(e, t):
         lookAll(e)
         return invalid()
     if n = 0: return zeroOf(e, t)
-    lookAll(e)
     return error(e, "one value", t)
 
 openArgs(t):
@@ -125,7 +124,6 @@ inFieldOrder(e, t, u):
     n <- len(e.args)
     m <- len(u.fields)
     if n /= m:
-        lookAll(e)
         if n > m:
             return error(e,
                 "too many values given",
@@ -141,13 +139,11 @@ inFieldOrder(e, t, u):
             "argument")
     return value(t)
 
-alike(a, t, u):
+alike(a, u):
     x <- peek(a.value, none)
-    if x = none
-            or not identical(under(x), u):
-        return false
-    return len(u.fields) /= 1
-        or assignable(x,
+    return x /= none
+        and identical(under(x), u)
+        and assignable(x,
             u.fields[0].typ) /= ok
 
 zeroOf(e, t):

@@ -17,10 +17,13 @@ inferred(e, s, hint):
         why <- "cannot infer"
     if p /= none:
         error(e, why, p.name)
-        for q in ps:
-            if q[0] not in done and q[0]
-                    is not ArrowFn:
-                expr(q[0], q[1])
+        for a in e.args:
+            v <- a.value
+            if v /= none and v not in done
+                    and v is not ArrowFn:
+                expr(v, first(q[1]
+                    for q in ps
+                    if q[0] = v))
         return none
     args <- known(s, m)
     instanceAt(e, args)

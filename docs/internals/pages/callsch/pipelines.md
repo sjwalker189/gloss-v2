@@ -141,8 +141,9 @@ pipedInstance(e, s, vs, hint):
                     and v not in done
                     and v is not ArrowFn:
                 expr(v, none)
-        return error(e.rhs,
+        error(e.rhs,
             "cannot infer, piped", p.name)
+        return none
     args <- known(s, m)
     instanceAt(e, args)
     verify(e, s.tparams, args, s.given)
@@ -170,6 +171,9 @@ intoType(e, x, c, t, more):
     if t is Alias and t.tparams /= []:
         what <- "list"
         if t.name = "Map": what <- "map"
+        if t.name = "Array":
+            return error(r,
+                "no pipe to an array")
         error(r, "no pipe to it", t.name,
             what)
         unify(t.rhs, under(x.type), m)

@@ -27,7 +27,7 @@ const callArity: Map<string, int> = {
 	// Constants.
 	"asConst": 1, "textIn": 1, "letter": 1, "less": 2, "contents": 1,
 	// (Only in what the compiler does wrongly, faults.txt.)
-	"endsIn": 2, "lineReturns": 1, "placeAround": 1, "zeroText": 1,
+	"endsIn": 2, "lineReturns": 1, "placeAround": 1, "goSpelled": 1,
 };
 
 const callGiven = ["importsUnsafe"];
@@ -87,6 +87,19 @@ fn returnsSome(n: cst.Node) bool {
 		Some(Return(r)) => len(r.values()) > 0,
 		_ => c.kind() != cst.NodeKind.ArrowFn && c.kind() != cst.NodeKind.FnLit && returnsSome(c),
 	});
+}
+
+// returned are the values of the returns in a body.
+fn returned(n: cst.Node) List<ast.Expr> {
+	var out: List<ast.Expr> = [];
+	for c in n.children() {
+		if val Some(Return(r)) = ast.stmt(c) {
+			out.push(...r.values().take(1).collect());
+		} else if c.kind() != cst.NodeKind.ArrowFn && c.kind() != cst.NodeKind.FnLit {
+			out.push(...returned(c));
+		}
+	}
+	return out;
 }
 
 // tailsOf are the expressions that a match, a block or an if may give.
@@ -249,7 +262,10 @@ impl Run {
 	fn unused(&self, t: cst.SyntaxToken) ?types.Object {
 		val n = self.at ?? self.world.files[self.world.file].root.syntax();
 		var sc: ?*types.Scope = Some(self.world.scopeAt(n));
-		return sc?.lookupParent(t.text()).map(p => p.1);
+		return sc?.lookupParent(t.text()).map(p => p.1).filter(o => match typeof(o) {
+			*types.Builtin => types.removedUniverse(o.name) == "",
+			_ => true,
+		});
 	}
 
 	// stack is what has been found, the last thing that is peeked at first.
@@ -297,6 +313,103 @@ impl Run {
 			}
 		}
 		return None;
+	}
+
+	// arrow is an arrow function where another type is expected than the
+	// compiler has looked at it with. (Its parameters are the objects that the
+	// names in it stand for.)
+	fn arrow(&self, n: cst.Node, hint: Val) ?Val {
+		val a = arrowOf(n)?;
+		if val Of(t) = hint {
+			if val want, ok = t.underlying().(*types.Signature); ok {
+				// (What the compiler has is right, if it has the same parameters.)
+				if val Some(tm) = self.world.typ(n) {
+					if val have, isFn = tm.typ.(*types.Signature); isFn && len(have.params) >= len(want.params) {
+						var same = len(self.given_) == 0;
+						for i, p in want.params {
+							if !types.identical(p.typ, have.params[i].typ) && !a.params().skip(i).any(q => typeRefIn(q.syntax()).isSome()) {
+								same = false;
+							}
+						}
+						if want.results.any(r => self.world.open(r.typ)) == false && text.join(want.results.map(r => r.typ.string()), ",") != text.join(have.results.map(r => r.typ.string()), ",") {
+							same = false;
+						}
+						if same {
+							return None;
+						}
+					}
+				}
+				return self.arrowOfType(n, a, want);
+			}
+		}
+		return None;
+	}
+
+	fn arrowOfType(&self, n: cst.Node, a: ast.ArrowFn, want: *types.Signature) ?Val {
+		val w = self.world;
+		val aps = a.params();
+		var params: List<*types.Var> = [];
+		for i, p in aps {
+			val tr = aps.skip(i).find(q => typeRefIn(q.syntax()).isSome()).andThen(q => typeRefIn(q.syntax()));
+			val t = match tr {
+				Some(r) => w.typ(r.syntax()).map(tm => tm.typ) ?? types.Invalid,
+				None => if i < len(want.params) { want.params[i].typ } else { types.Invalid },
+			};
+			params.push(&types.Var(name: p.name().map(n => n.text()).unwrap(""), typ: t));
+			if val Some(name) = p.name() {
+				self.retype(n, name.text(), t);
+			}
+		}
+		params.push(...want.params.skip(len(params)).map(p => &types.Var(name: "", typ: p.typ)).collect());
+		val sig = &types.Signature(params: params, variadic: want.variadic && len(params) == len(want.params));
+		val open = want.results.any(r => w.open(r.typ));
+		if !open {
+			sig.results = want.results;
+			return Some(Val.Of(sig));
+		}
+		var tails: List<ast.Expr> = [];
+		if val Some(e) = a.value() {
+			tails.push(e);
+		} else if val Some(b) = a.block() {
+			tails.push(...returned(b.syntax()));
+			if val Some(s) = ast.blockTail(b) {
+				tails.push(...tailsIn(s));
+			}
+		}
+		for e in tails {
+			val x = self.call("expr", [Val.Node(e.syntax()), Val.Absent]);
+			if val Symbol(m) = self.field(x, "mode") {
+				if m == "Invalid" {
+					return Some(Val.Of(sig));
+				}
+				if m != "NoValue" {
+					if val Of(t) = self.call("settled", [x, Val.Node(e.syntax())]) {
+						sig.results = [&types.Var(name: "", typ: t)];
+						return Some(Val.Of(sig));
+					}
+				}
+			}
+		}
+		if len(want.results) == 1 {
+			sig.results = [&types.Var(name: "", typ: types.VoidType)];
+		}
+		return Some(Val.Of(sig));
+	}
+
+	// retype gives a parameter another type wherever it is named.
+	fn retype(&self, n: cst.Node, name: string, t: types.Type) {
+		if val Some(Name(x)) = ast.expr(n) {
+			if val Some(tok) = x.name().filter(t => t.text() == name) {
+				if val Some(o) = self.world.use(tok) {
+					if val v, ok = o.(*types.Var); ok {
+						self.given_[v] = t;
+					}
+				}
+			}
+		}
+		for c in n.children() {
+			self.retype(c, name, t);
+		}
 	}
 
 	fn callWord(&self, name: string, args: List<Val>) ?Val {
@@ -357,6 +470,11 @@ impl Run {
 				return Some(Val.Truth(!body.startsWith("{") || body.lines().any(l => l.trim().startsWith("return "))));
 			},
 			"endsIn" => return Some(Val.Truth(node(0).text().trim().endsWith(txt(1)))),
+			"goSpelled" => {
+				val s = txt(0);
+				val isGo = ["sizeof", "alignof", "offsetof", "add", "slice", "string", "stringData", "sliceData"].contains(s);
+				return Some(Val.Text(if isGo { s[:1].toUpper() + s[1:] } else { s }));
+			},
 			"placeAround" => return Some(Val.Text(w.around(node(0)))),
 			"inUnsafe" => return Some(Val.Truth(within(node(0), n => n.kind() == cst.NodeKind.UnsafeStmt))),
 			"measured" => return Some(Val.Truth(within(node(0), n => match ast.expr(n) {
