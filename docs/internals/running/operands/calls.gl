@@ -1,0 +1,509 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// What the pages on calls and inference (chapters 2.11 and 2.12) take from
+// elsewhere, besides the words of host.gl. With these pages in the program an
+// expression of theirs is looked at by them, and not taken from the
+// compiler's record.
+
+import std.cmd.glossc.ast;
+import std.cmd.glossc.check;
+import std.cmd.glossc.cst;
+import std.cmd.glossc.internal.go.constant;
+import std.cmd.glossc.internal.go.token;
+import std.cmd.glossc.types;
+import std.fmt;
+import std.text;
+
+const callArity: Map<string, int> = {
+	// The program, and what has been written down.
+	"peek": 2, "standFor": 2, "instanceAt": 2, "instanceOf": 1, "constAt": 1, "isVariant": 1, "isAdded": 1, "givesValue": 1, "inUnsafe": 1, "measured": 1, "mayGrow": 1, "respelled": 2, "foreign": 1, "isMethod": 1,
+	// Types.
+	"apply": 2, "satisfies": 2, "withoutDefaults": 1, "hasDefault": 2, "argsAt": 1, "functionAt": 1, "lengthFor": 1,
+	"sizeOf": 1, "alignOf": 1, "offsetOf": 2,
+	// Constants.
+	"asConst": 1, "textIn": 1, "letter": 1, "less": 2, "contents": 1,
+	// (Only in what the compiler does wrongly, faults.txt.)
+	"endsIn": 2, "lineReturns": 1, "placeAround": 1, "zeroText": 1,
+};
+
+const callGiven = ["importsUnsafe"];
+
+fn callNode(k: cst.NodeKind) bool {
+	return [cst.NodeKind.CallExpr, cst.NodeKind.InstantiateExpr, cst.NodeKind.CastExpr, cst.NodeKind.BinaryExpr].contains(k);
+}
+
+fn typeRefIn(n: cst.Node) ?ast.TypeRef {
+	for c in n.children() {
+		if val Some(t) = ast.typeRef(c) {
+			return Some(t);
+		}
+	}
+	return None;
+}
+
+// callField is a part of a node that only these pages ask for.
+fn callField(n: cst.Node, name: string) ?Val {
+	if n.kind() == cst.NodeKind.Param && name == "typ" {
+		return Some(typeRefVal(typeRefIn(n)));
+	}
+	if n.kind() == cst.NodeKind.Arg {
+		val c = n.parent().andThen(p => p.parent()).andThen(p => ast.expr(p));
+		if val Some(Call(c)) = c {
+			val a = c.args().find(a => a.syntax().id() == n.id())?;
+			return match name {
+				"label" => Some(tokenVal(a.label())),
+				"value" => Some(exprVal(a.value())),
+				_ => None,
+			};
+		}
+		return None;
+	}
+	return match (ast.expr(n)?, name) {
+		(Call(c), "callee") => Some(exprVal(c.callee())),
+		(Call(c), "args") => Some(items(c.args().map(a => Val.Node(a.syntax())).collect())),
+		(Instantiate(i), "base") => Some(exprVal(i.base())),
+		(Cast(c), "typ") => Some(typeRefVal(c.typ())),
+		(Cast(c), "value") => Some(exprVal(c.value())),
+		(Spread(_), "isBehind") => Some(Val.Truth(!n.text().trim().startsWith("..."))),
+		_ => None,
+	};
+}
+
+fn arrowOf(n: cst.Node) ?ast.ArrowFn {
+	return match ast.expr(n)? {
+		Arrow(a) => Some(a),
+		_ => None,
+	};
+}
+
+// returnsSome tells whether a return with a value is in a body, outside of
+// the functions in it.
+fn returnsSome(n: cst.Node) bool {
+	return n.children().any(c => match ast.stmt(c) {
+		Some(Return(r)) => len(r.values()) > 0,
+		_ => c.kind() != cst.NodeKind.ArrowFn && c.kind() != cst.NodeKind.FnLit && returnsSome(c),
+	});
+}
+
+// tailsOf are the expressions that a match, a block or an if may give.
+fn tailsOf(n: cst.Node) List<ast.Expr> {
+	var out: List<ast.Expr> = [];
+	if val Some(Match(m)) = ast.expr(n) {
+		for a in m.arms() {
+			match a.body() {
+				Some(Value(e)) => out.push(e),
+				Some(Statement(s)) => out.push(...tailsIn(s)),
+				None => {},
+			}
+		}
+	} else if val Some(Stmt(s)) = ast.expr(n) {
+		if val Some(s) = s.stmt() {
+			out.push(...tailsIn(s));
+		}
+	}
+	return out;
+}
+
+fn tailsIn(s: ast.Stmt) List<ast.Expr> {
+	val block = (b: ?ast.Block) => match b.andThen(b => ast.blockTail(b)) {
+		Some(s) => tailsIn(s),
+		None => List<ast.Expr>(),
+	};
+	return match s {
+		Expr(e) => e.expr().map(e => [e]).unwrap([]),
+		Block(b) => block(Some(b)),
+		If(i) => {
+			val more = if val Some(e) = i.elseIf() { tailsIn(ast.Stmt.If(e)) } else { block(i.elseBlock()) };
+			block(i.then()).concat(more)
+		},
+		_ => [],
+	};
+}
+
+impl World {
+	// scopeAt is the innermost scope that is on record around a node.
+	fn scopeAt(&self, n: cst.Node) *types.Scope {
+		var at = Some(n);
+		for val Some(x) = at {
+			if val Some(s) = self.info.scopes.get(self.key(x)) {
+				return s;
+			}
+			at = x.parent();
+		}
+		return self.pkg.scope;
+	}
+
+	fn hasDefaultValue(&self, e: cst.Node, t: types.Type) bool {
+		val n, isNamed = types.unalias(t).(*types.Named);
+		if !isNamed {
+			return false;
+		}
+		var obj = n.origin.map(o => o.obj) ?? n.obj;
+		if obj.defaultVariant != 0 {
+			return true;
+		}
+		// (An alias has a default of its own.)
+		if val Some(Call(c)) = ast.expr(e) {
+			val tok = c.callee().map(f => f.syntax().tokens().last() ?? f.syntax().children().last().andThen(c => c.tokens().last())).andThen(t => t);
+			if val Some(o) = tok.andThen(t => self.use(t)) {
+				if val tn, ok = o.(*types.TypeName); ok {
+					obj = tn;
+				}
+			}
+		}
+		if val Some(p) = obj.pkg.filter(p => p != self.pkg) {
+			return p.scope.lookup("GlossTypeDefault_" + obj.name).isSome();
+		}
+		return self.files.any(f => f.root.decls().any(d => match d {
+			Type(t) => t.name().map(n => n.text() == obj.name).unwrap(false) && ast.attributes(t.syntax()).any(a => a.name() == "default"),
+			_ => false,
+		}));
+	}
+
+	// around is the text of the function whose arguments are looked at.
+	fn around(&self, n: cst.Node) string {
+		var at = n;
+		for val Some(up) = at.parent() {
+			if at.kind() == cst.NodeKind.ArgList {
+				if val Some(Call(c)) = ast.expr(up) {
+					if val Some(f) = c.callee() {
+						if val Some(tm) = self.typ(f.syntax()) {
+							if tm.mode == check.Mode.Value || tm.mode == check.Mode.Variable {
+								return "argument to " + f.syntax().text().trim();
+							}
+						}
+					}
+				}
+			}
+			at = up;
+		}
+		return "argument";
+	}
+}
+
+fn within(n: cst.Node, pred: fn(cst.Node) bool) bool {
+	var at = n.parent();
+	for val Some(x) = at {
+		if pred(x) {
+			return true;
+		}
+		at = x.parent();
+	}
+	return false;
+}
+
+fn layout(t: types.Type) ?(int, int) {
+	if types.isTypeParam(t) {
+		return None;
+	}
+	if types.optionPointerElem(t).isSome() {
+		return Some((8, 8));
+	}
+	val u = t.underlying();
+	return match typeof(u) {
+		*types.Basic => match u.kind {
+			Bool | I8 | U8 => Some((1, 1)),
+			I16 | U16 => Some((2, 2)),
+			I32 | U32 | F32 => Some((4, 4)),
+			Int | I64 | Uint | U64 | Uintptr | F64 | UnsafePointer => Some((8, 8)),
+			Complex64 => Some((8, 4)),
+			Complex128 | String => Some((16, 8)),
+			_ => None,
+		},
+		*types.Pointer | *types.MapType | *types.Chan | *types.Signature => Some((8, 8)),
+		*types.Slice => Some((24, 8)),
+		*types.Interface => Some((16, 8)),
+		*types.Array => if u.lenOf.isSome() { None } else { layout(u.elem).map(l => (l.0 * int(u.len), l.1)) },
+		*types.Tuple => laid(u.elems).map(l => (l.0, l.1)),
+		*types.Struct => laid(u.fields.map(f => f.typ).collect()).map(l => (l.0, l.1)),
+		_ => None,
+	};
+}
+
+// laid is the size, the alignment and the offsets of the fields of a struct.
+fn laid(ts: List<types.Type>) ?(int, int, List<int>) {
+	var off = 0;
+	var align = 1;
+	var at: List<int> = [];
+	var last = 1;
+	for t in ts {
+		val size, a = layout(t)?;
+		off = (off + a - 1) / a * a;
+		at.push(off);
+		off += size;
+		align = max(align, a);
+		last = size;
+	}
+	if last == 0 && off > 0 {
+		off++;
+	}
+	return Some(((off + align - 1) / align * align, align, at));
+}
+
+impl Run {
+	// lookup finds a name that the compiler has no use for on record.
+	fn unused(&self, t: cst.SyntaxToken) ?types.Object {
+		val n = self.at ?? self.world.files[self.world.file].root.syntax();
+		var sc: ?*types.Scope = Some(self.world.scopeAt(n));
+		return sc?.lookupParent(t.text()).map(p => p.1);
+	}
+
+	// stack is what has been found, the last thing that is peeked at first.
+	fn stack(&self) List<Found> {
+		var out = [self.found];
+		for var i = len(self.under_) - 1; i >= 0; i-- {
+			out.push(self.under_[i]);
+		}
+		return out;
+	}
+
+	// peek looks at an expression and leaves nothing behind.
+	fn peek(&self, n: cst.Node, want: Val) Val {
+		self.under_.push(self.found);
+		self.found = Found();
+		val said = len(self.said);
+		val calls = self.calls;
+		val x = self.call("expr", [Val.Node(n), want]);
+		self.calls = calls;
+		self.said = self.said.take(said).collect();
+		self.found = self.under_.pop() ?? Found();
+		if self.wrong != "" {
+			return Val.Absent;
+		}
+		val mode = self.field(x, "mode");
+		if val Symbol(m) = mode {
+			if ["Constant", "Variable", "Value"].contains(m) {
+				return self.field(x, "type");
+			}
+		}
+		return Val.Absent;
+	}
+
+	// chosen is what a match or a block gives, looked at with this hint.
+	fn chosenTail(&self, n: cst.Node, hint: Val) ?Val {
+		if val Of(t) = hint {
+			return Some(self.call("value", [hint]));
+		}
+		for e in tailsOf(n) {
+			val x = self.call("expr", [Val.Node(e.syntax()), Val.Absent]);
+			if val Symbol(m) = self.field(x, "mode") {
+				if ["Constant", "Variable", "Value"].contains(m) {
+					return Some(self.call("value", [self.call("settled", [x, Val.Node(e.syntax())])]));
+				}
+			}
+		}
+		return None;
+	}
+
+	fn callWord(&self, name: string, args: List<Val>) ?Val {
+		val typ = (i: int) => self.typeAt(name, args, i);
+		val txt = (i: int) => self.textAt(name, args, i);
+		val node = (i: int) => self.nodeAt(name, args, i);
+		val number = (n: ?int) => match n {
+			Some(n) => Val.Num(n),
+			None => Val.Absent,
+		};
+		val w = self.world;
+		match name {
+			"peek" => return Some(self.peek(node(0), args[1])),
+			"standFor" => {
+				self.stands[w.key(node(0))] = args[1];
+				return Some(Val.Absent);
+			},
+			"instanceAt" => {
+				self.found.instances[w.key(node(0))] = self.typesOf(args[1]);
+				return Some(Val.Absent);
+			},
+			"instanceOf" => {
+				val k = w.key(node(0));
+				for f in self.stack() {
+					if val Some(ts) = f.instances.get(k) {
+						return Some(typeItems(ts));
+					}
+				}
+				return Some(typeItems(w.info.instances.get(k) ?? []));
+			},
+			"constAt" => {
+				if val Some(v) = self.found.types.get(w.key(node(0))) {
+					return Some(self.field(v, "const"));
+				}
+				return Some(Val.Absent);
+			},
+			"isVariant" => return Some(Val.Truth(self.found.variants.get(w.key(node(0))).map(v => !types.isOption(v.0) && !types.isResult(v.0)).unwrap(false))),
+			"isAdded" => return Some(Val.Truth(w.info.extSels.get(w.key(node(0))).isSome())),
+			"givesValue" => {
+				val a = match arrowOf(node(0)) {
+					Some(a) => a,
+					None => return Some(Val.Truth(true)),
+				};
+				val b = match a.block() {
+					Some(b) => b,
+					None => return Some(Val.Truth(true)),
+				};
+				val tail = match ast.blockTail(b) {
+					Some(Expr(e)) => e.expr().andThen(e => w.typ(e.syntax())).map(tm => tm.mode != check.Mode.NoValue).unwrap(false),
+					Some(_) => true,
+					None => false,
+				};
+				return Some(Val.Truth(tail || returnsSome(b.syntax())));
+			},
+			"lineReturns" => {
+				val s = node(0).text();
+				val body = s.cut("=>").map(p => p.1.trim()).unwrap("");
+				return Some(Val.Truth(!body.startsWith("{") || body.lines().any(l => l.trim().startsWith("return "))));
+			},
+			"endsIn" => return Some(Val.Truth(node(0).text().trim().endsWith(txt(1)))),
+			"placeAround" => return Some(Val.Text(w.around(node(0)))),
+			"inUnsafe" => return Some(Val.Truth(within(node(0), n => n.kind() == cst.NodeKind.UnsafeStmt))),
+			"measured" => return Some(Val.Truth(within(node(0), n => match ast.expr(n) {
+				Some(Call(c)) => c.callee().map(f => ["unsafe.sizeof", "unsafe.alignof", "unsafe.offsetof", "unsafe.Sizeof", "unsafe.Alignof", "unsafe.Offsetof"].contains(f.syntax().text().trim())).unwrap(false),
+				_ => false,
+			}))),
+			"mayGrow" => {
+				if val n, ok = types.unalias(typ(0)).(*types.Named); ok {
+					if val Some(p) = n.obj.pkg {
+						return Some(Val.Truth(p != w.pkg && p.open[n.obj.name]));
+					}
+				}
+				return Some(Val.Truth(false));
+			},
+			"respelled" => {
+				if val (Token(t), Var(f)) = (args[0], args[1]) {
+					val same = f.name == t.text() || f.name.trimSuffix("_") == t.text().trimSuffix("_") || types.isGoNamedPkg(w.path) || types.isRuntimeLayer(w.path);
+					val theirs = f.pkg.map(p => !p.gloss || types.isGoNamedPkg(p.path) || types.isRuntimeLayer(p.path) || p != w.pkg && !f.pub_).unwrap(false);
+					if !same && !theirs {
+						self.found.messages.push(Message(at: int(t.start()), name: "", msg: `write ${f.name}, not ${t.text()}: a field is written as it is declared`));
+					}
+				}
+				return Some(Val.Absent);
+			},
+			"foreign" => if val Func(f) = args[0] {
+				return Some(Val.Truth(f.pkg == Some(w.pkg) && f.sig.recv.isNone() && w.files.any(fl => fl.foreign.get(f.name).unwrap(false))));
+			},
+			"isMethod" => if val Func(f) = args[0] {
+				return Some(Val.Truth(f.sig.recv.isSome()));
+			},
+			"apply" => if val Subst(s) = args[0] {
+				return Some(Val.Of(s.apply(typ(1))));
+			},
+			"satisfies" => return Some(said(types.satisfies(typ(0), typ(1)))),
+			"withoutDefaults" => {
+				val s, ok = typ(0).(*types.Signature);
+				if !ok {
+					return None;
+				}
+				if !s.params.any(p => p.hasDefault) {
+					return Some(args[0]);
+				}
+				return Some(Val.Of(&types.Signature(...*s, params: s.params.map(p => &types.Var(...*p, hasDefault: false)).collect())));
+			},
+			"hasDefault" => return Some(Val.Truth(w.hasDefaultValue(node(0), typ(1)))),
+			"argsAt" => {
+				val n = node(0);
+				var refs: List<cst.Node> = [];
+				if val Some(l) = n.firstChild(cst.NodeKind.GenericArgList) ?? n.children().first().andThen(c => c.firstChild(cst.NodeKind.GenericArgList)) {
+					refs = l.children();
+				}
+				val all = w.info.instances.get(w.key(n)) ?? [];
+				var out: List<types.Type> = [];
+				for i, r in refs {
+					val at = len(all) - len(refs) + i;
+					out.push(if at >= 0 && at < len(all) { all[at] } else { w.typ(r).map(tm => tm.typ) ?? types.Invalid });
+				}
+				return Some(typeItems(out));
+			},
+			"functionAt" => return Some(objectVal(self.named(node(0)))),
+			"lengthFor" => return Some(Val.Num(self.listLength(node(0)))),
+			"sizeOf" => return Some(number(layout(typ(0)).map(l => l.0))),
+			"alignOf" => return Some(number(layout(typ(0)).map(l => l.1))),
+			"offsetOf" => if val Var(f) = args[1] {
+				var u = typ(0).underlying();
+				if val p, ok = u.(*types.Pointer); ok {
+					u = p.elem.underlying();
+				}
+				if val s, ok = u.(*types.Struct); ok {
+					val i = match s.fields.findIndex(g => g == f) {
+						Some(i) => i,
+						None => return Some(Val.Absent),
+					};
+					// (Only the fields up to it have to be known.)
+					return Some(number(laid(s.fields.take(i + 1).map(f => f.typ).collect()).map(l => l.2[i])));
+				}
+				return Some(Val.Absent);
+			},
+			"asConst" => if val Num(n) = args[0] {
+				return Some(Val.Known(constant.makeInt64(i64(n))));
+			},
+			"textIn" => return Some(Val.Text(constant.stringVal(self.knownAt(name, args, 0)))),
+			"letter" => {
+				val i, exact = constant.int64Val(self.knownAt(name, args, 0));
+				return Some(Val.Known(constant.makeString(string(rune(if exact { i } else { 0xfffd })))));
+			},
+			"less" => return Some(Val.Truth(constant.compare(self.knownAt(name, args, 0), token.LSS, self.knownAt(name, args, 1)))),
+			"contents" => return Some(match check.embedded(w.files[w.file].dir, constant.stringVal(self.knownAt(name, args, 0))) {
+				Ok(s) => items([Val.Known(constant.makeString(s)), Val.Absent]),
+				Err(e) => items([Val.Absent, Val.Text(e)]),
+			}),
+			_ => {},
+		}
+		return None;
+	}
+
+	// named is the function that the name in a TypeExpr is, if it is one.
+	fn named(&self, n: cst.Node) ?types.Object {
+		val path = match typeRefIn(n)? {
+			Name(t) => t.path(),
+			_ => return None,
+		};
+		val o = match len(path) {
+			1 => self.world.use(path[0]) ?? self.unused(path[0]),
+			2 => match self.world.use(path[0]) ?? self.unused(path[0]) {
+				Some(p) => match typeof(p) {
+					*types.PkgName => p.imported.scope.lookup(path[1].text()),
+					_ => None,
+				},
+				None => None,
+			},
+			_ => None,
+		};
+		return o.filter(o => match typeof(o) {
+			*types.Func => len(o.sig.tparams) > 0,
+			_ => false,
+		});
+	}
+
+	// listLength is how many elements the list has that gives an array its
+	// length.
+	fn listLength(&self, n: cst.Node) int {
+		return match ast.expr(n) {
+			Some(List(l)) => len(l.elements()),
+			Some(Object(o)) => {
+				var next = 0;
+				var most = 0;
+				for en in o.entries() {
+					val v = match en.key() {
+						Some(k) => self.world.typ(k.syntax()).andThen(tm => tm.val),
+						None => en.label().andThen(l => self.world.use(l)).andThen(o => match typeof(o) {
+							*types.Const => Some(o.value),
+							_ => None,
+						}),
+					};
+					if val Some(v) = v {
+						val i, exact = constant.int64Val(constant.toInt(v));
+						if exact {
+							next = int(i);
+						}
+					}
+					next++;
+					most = max(most, next);
+				}
+				most
+			},
+			_ => 0,
+		};
+	}
+}
