@@ -122,11 +122,11 @@ a use of context:
 an assignment, a ++ or a --, of which a
         target is context or a part of it:
     { c <- *Gloss_current()   -- a copy
-      the assignment, with c for context
+      the statement, with c for context
       Gloss_setContext(&c) }
 
-the body of a function that has such an
-        assignment in it, but not only in
+the body of a function that has such a
+        statement in it, but not only in
         functions inside of it:
     saved <- Gloss_current()
     defer Gloss_setContext(saved)

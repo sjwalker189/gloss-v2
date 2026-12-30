@@ -48,8 +48,10 @@ hasMethod(v, t, m):
             + shown(m) + " (it has "
             + shown(h) + ": a method is "
             + "named as it is declared)"
-    if not same(typesOf(h.sig.params),
-            typesOf(m.sig.params))
+    if h.sig.variadic /= m.sig.variadic
+            or not same(
+                typesOf(h.sig.params),
+                typesOf(m.sig.params))
             or not same(
                 typesOf(h.sig.results),
                 typesOf(m.sig.results)):
@@ -89,7 +91,7 @@ Each condition stands for a mistake that a program can make:
 
 The last condition has three exceptions. `v` may be a pointer. It may be an interface, whose methods are called through what it holds. Or the method may be that of an embedded field, and a pointer was on the way to it. If the *interface* has written `&self` in a method, that asks for nothing: a type whose method takes `self` implements it too.
 
-`variadic` is not compared. The last parameter of `fn log(self, xs: ...string)` has the type `List<string>`, and so a method with a list in this place implements the interface. The back end compares the two signatures as wholes and refuses the program. This is a fault.
+`variadic` has to be compared by itself. The last parameter of `fn log(self, xs: ...string)` has the type `List<string>`, and so a method with a list in this place has the same types. But whoever calls `log` through the interface may give three strings, or none.
 
 ```pseudo | The types whose methods never count: lists, options and the other generic types of the prelude, and channels and locks.
 static(v):

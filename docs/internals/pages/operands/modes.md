@@ -90,6 +90,11 @@ check(e, hint, called):
     if x.mode = Invalid: return x
     p <- narrowed(e)
     if p /= none: x <- x with type: p
+    if x.type = basic(Invalid)
+            and (x.mode = Variable
+                or x.mode = Value
+                and x.object = none):
+        return invalid()
     note(e, x)
     return x
 ```
@@ -107,7 +112,7 @@ check(e, hint, called):
 
 `near` is a parameter of the type `?*Pen`, and [below](#where-a-value-is-needed) are the declarations of all examples.
 
-`note` writes the operand into the table that later stages read, by the node. An invalid one leaves no entry.
+`note` writes the operand into the table that later stages read, by the node. An invalid one leaves no entry. A variable, a field or a result whose type is in error is invalid too: its declaration has been reported, and nothing more is said of what is done with it.
 
 `called` matters in two places. A struct may have a field and a method of one name, and `x.count()` means the method. And `Circle` alone is no value, while `Circle(1.0)` is one. It holds for the node directly under the call, and not for what is inside it.
 

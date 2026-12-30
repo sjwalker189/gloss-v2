@@ -62,6 +62,7 @@ If a message has a line break in it after that, each run of white space in the w
 | shift | `shift of ‹1› by ‹2›: both must be integers` |
 | negative shift | `cannot shift by ‹1›: a shift's count is not negative` |
 | too long a shift | `cannot shift a constant left by ‹1›: that is more bits than the compiler keeps` |
+| shifted fraction | `‹1› can't have the type ‹2›: only whole numbers are shifted‹3›` |
 | shift beyond u64 | `cannot shift by ‹1›: it overflows u64` |
 | not a pointer | `cannot dereference ‹1›: not a pointer` |
 | arrow of a channel | `Gloss receives with a method: write ch.receive() (ch a sync.Channel), an Option, not <-ch` |
@@ -175,6 +176,7 @@ These texts are parts of others, which `say` puts into a hole:
 | a parameter | `parameter ‹1› is immutable` |
 | a val | `it is declared with val` |
 | no reason | `it can't change` |
+| write the shift | `: write ‹1›(int(‹2›) ‹3› ‹4›)` |
 | after ?. | `?. gives a value, not a field to change` |
 | a byte of a text | `a string's bytes don't change` |
 | in a map | `‹1› is a map's value, not a variable: change a copy of it, and store that in the map` |

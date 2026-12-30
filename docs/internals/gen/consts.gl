@@ -48,7 +48,6 @@ struct ConstsOperand {
 	typ: ConstsType,
 	value: ConstsValue,
 	variable: bool = false, // a variable's name
-	loose: bool = false, // a whole number that the compiler keeps as a fraction: a fault of it
 }
 
 struct ConstsError {
@@ -74,8 +73,6 @@ struct Constsmodel {
 	find: ?fn(string) ?ConstsOperand = None, // of a package's constants: constsdecl.gl
 	traced: bool = false,
 	trace: List<(string, ConstsOperand)> = [], // each part of the expression, once it is done
-	fault: string = "", // a step of these that the compiler does not take as it should
-	known: string = "", // likewise, but the checker says what it should: the back end does not
 }
 
 const constsUnits = ["i8", "i16", "i32", "i64", "int", "u8", "u16", "u32", "u64", "uint"];
@@ -449,14 +446,8 @@ fn constsFits(v: ConstsValue, kind: string) string {
 		return if constsOrder(w, lo) < 0 || constsOrder(w, hi) > 0 { `${constsFull(v)} overflows ${kind}` } else { "" };
 	}
 	if (kind == "f32" || kind == "f64") && constsRank(v) > 0 {
-		val near = constsNear64(v);
-		var over = near.x.huge;
-		if kind == "f32" && !over {
-			// (By way of f64: it is rounded twice.)
-			val m = constsbigOf(near.x.m);
-			over = constsbigNearest(constsbigLeft(m, max(0, near.x.e)), constsbigLeft([1], max(0, -near.x.e)), 24, -149, 128).huge;
-		}
-		return if over { `${constsSay(v)} overflows ${kind}` } else { "" };
+		val near = if kind == "f32" { constsNear32(v) } else { constsNear64(v) };
+		return if near.x.huge { `${constsSay(v)} overflows ${kind}` } else { "" };
 	}
 	return "";
 }
@@ -546,16 +537,13 @@ fn constsSix(x: ConstsbigFloat) string {
 			}
 		}
 	}
-	// Beyond f64: by logarithms. Each rounding is written out with fma, which
-	// rounds once on every machine, for a product and a sum that stand beside
-	// each other are one step for arm64 and two for amd64. The message depends
-	// on it: constsEither keeps both texts where they differ.
-	val c: f64 = math.Ln2 / math.Ln10;
-	val d = math.fma(f64(x.e), c, 0);
+	// Beyond f64: by logarithms. The product is rounded before the
+	// difference is taken: fma keeps the two apart, which are one step on
+	// some machines where they stand beside each other.
+	val d = math.fma(f64(x.e), math.Ln2 / math.Ln10, 0);
 	val t = math.trunc(d);
-	val head = if x.neg { "-" } else { "" };
 	val m = constsbigPlain(constsNear64(ConstsValue.Real(ConstsbigFloat(m: x.m, e: 0))).x);
-	return constsEither(head + constsPowered(m, math.fma(f64(x.e), c, -t), int(t)), head + constsPowered(m, d - t, int(t)));
+	return (if x.neg { "-" } else { "" }) + constsPowered(m, d - t, int(t));
 }
 
 // constsPowered is m * 10^part * 10^e with six digits.
@@ -569,28 +557,6 @@ fn constsPowered(m: f64, part: f64, e: int) string {
 		e++;
 	}
 	return fmt.sprintf("%.6ge%+d", m, e);
-}
-
-// constsEither is a text, or two between marks: that of a machine that
-// rounds a product and a sum once, and that of one that rounds twice.
-fn constsEither(once: string, twice: string) string {
-	return if once == twice { once } else { "\x01" + once + "\x02" + twice + "\x03" };
-}
-
-// constsPick is a text with the numbers of one kind of machine.
-fn constsPick(s: string, once: bool) string {
-	var out = "";
-	var rest = s;
-	for {
-		val before, after = match rest.cut("\x01") {
-			Some(p) => p,
-			None => return out + rest,
-		};
-		val a, more = after.cut("\x02").unwrap((after, ""));
-		val b, tail = more.cut("\x03").unwrap((more, ""));
-		out += before + (if once { a } else { b });
-		rest = tail;
-	}
 }
 
 // constsFull is a value in full: a fraction as n/d, and a number with 512
@@ -675,11 +641,6 @@ impl Constsmodel {
 
 	fn eval(&self, t: ConstsTree, hint: ?ConstsType) ConstsOperand {
 		val x = self.step(t, hint);
-		if val Real(r) = x.value {
-			if r.e == constsbigLeast {
-				self.fault = "the least exponent there is";
-			}
-		}
 		if self.traced && t.what != "group" {
 			self.trace.push((self.src[t.at:t.end].trim(), x));
 		}
@@ -692,7 +653,8 @@ impl Constsmodel {
 				val isInt = !t.word.contains(".") && (t.word.startsWith("0x") && !t.word.toLower().contains("p") || !t.word.startsWith("0x") && !t.word.toLower().contains("e"));
 				val v = constsNumber(t.word, isInt);
 				if val Lost = v {
-					return self.error(t.at, `${t.word} is a larger number than the compiler keeps`);
+					val small = t.word.toLower().contains("e-") || t.word.toLower().contains("p-");
+					return self.error(t.at, `${t.word} is ${if small { "nearer to 0" } else { "a larger number" }} than the compiler keeps`);
 				}
 				return constsAs(constsBare(if isInt { "int" } else { "float" }), v);
 			},
@@ -736,8 +698,13 @@ impl Constsmodel {
 		return self.error(t.at, `undefined: ${t.word}`);
 	}
 
-	// typed is a value of a type, which has to hold it.
-	fn typed(&self, t: ConstsType, v: ConstsValue, at: int) ConstsOperand {
+	// typed is the result of the expression e, a value of a type, which has
+	// to hold it.
+	fn typed(&self, t: ConstsType, v: ConstsValue, e: ConstsTree) ConstsOperand {
+		val at = e.at;
+		if constsLost(v) {
+			return self.error(at, `${self.src[at:e.end].trim()} is a larger number than the compiler keeps`);
+		}
 		if !constsIsBare(t) && constsFits(v, t.under) != "" {
 			self.error(at, `constant ${constsSay(v)} overflows ${t.name}`);
 			return constsAs(t, ConstsValue.None);
@@ -767,21 +734,18 @@ impl Constsmodel {
 		if constsNone(x.value) {
 			return constsAs(x.typ, x.value);
 		}
-		if x.loose || constsLost(x.value) && op != "-" && op != "+" {
-			self.fault = `${op} of a whole number kept as a fraction, or of one that is lost`;
-		}
 		if op == "-" {
-			return self.typed(x.typ, constsNegate(x.value), t.at);
+			return self.typed(x.typ, constsNegate(x.value), t);
 		}
 		if op == "+" {
-			return self.typed(x.typ, x.value, t.at);
+			return self.typed(x.typ, x.value, t);
 		}
 		// ~x is -x - 1, and in a type without a sign that many of its low bits.
 		val v = constsToWhole(x.value);
 		if x.typ.under.startsWith("u") && constsWholes.contains(x.typ.under) {
-			return self.typed(x.typ, constsBits("&", constsCalc("-", constsNegate(v), constsInt(1), true), constsRange(x.typ.under).1), t.at);
+			return self.typed(x.typ, constsBits("&", constsCalc("-", constsNegate(v), constsInt(1), true), constsRange(x.typ.under).1), t);
 		}
-		return self.typed(x.typ, constsCalc("-", constsNegate(v), constsInt(1), true), t.at);
+		return self.typed(x.typ, constsCalc("-", constsNegate(v), constsInt(1), true), t);
 	}
 
 	fn binary(&self, t: ConstsTree, hint: ?ConstsType) ConstsOperand {
@@ -815,6 +779,9 @@ impl Constsmodel {
 		if op == "<<" || op == ">>" {
 			return self.shift(t, x, y, hint);
 		}
+		if self.shifted(x, y.typ, t.args[0]) || self.shifted(y, x.typ, t.args[1]) {
+			return constsInvalid;
+		}
 		val typ = self.common(x, y, t);
 		if typ.name == "" {
 			return constsInvalid;
@@ -826,10 +793,6 @@ impl Constsmodel {
 			}
 			if !constant {
 				return constsAs(constsBare("bool"), ConstsValue.None);
-			}
-			if constsLost(x.value) || constsLost(y.value) {
-				self.known = "a comparison with a number that is lost";
-				return constsAs(constsBare("bool"), ConstsValue.Truth(false));
 			}
 			val o = constsOrder(x.value, y.value);
 			return constsAs(constsBare("bool"), ConstsValue.Truth(match op {
@@ -852,38 +815,36 @@ impl Constsmodel {
 		if !constant {
 			return constsAs(typ, ConstsValue.None);
 		}
-		if constsLost(x.value) || constsLost(y.value) {
-			self.known = "an operator on a number that is lost";
-			return constsAs(typ, ConstsValue.None);
-		}
 		if (op == "/" || op == "%") && constsSign(y.value) == 0 {
 			return self.error(t.opAt, "division by zero");
 		}
 		if constsIsWhole(typ) {
-			val a, b = constsToWhole(x.value), constsToWhole(y.value);
-			if op == "/" && constsOrder(a, constsRange("i64").0) == 0 && constsOrder(b, constsInt(-1)) == 0 {
-				self.fault = "the least i64 divided by -1";
-			}
-			return self.typed(typ, constsCalc(op, a, b, true), t.at);
+			return self.typed(typ, constsCalc(op, constsToWhole(x.value), constsToWhole(y.value), true), t);
 		}
-		if op == "+" || op == "-" {
-			val a, b = constsToReal(x.value), constsToReal(y.value);
-			if len(a.m) > 0 && len(b.m) > 0 && constsbigSize(a.e - b.e) > 1 << 32 - 2048 {
-				self.fault = "a sum of two numbers that are 2^32 bits apart";
-			}
+		return self.typed(typ, constsCalc(op, x.value, y.value, false), t);
+	}
+
+	// shifted gives an error for 1 << n, x at e, where a fraction is wanted.
+	fn shifted(&self, x: ConstsOperand, t: ConstsType, e: ConstsTree) bool {
+		if x.typ.name != "untyped int" || !constsNone(x.value) || !constsIsNumber(t) || constsIsWhole(t) {
+			return false;
 		}
-		val v = constsCalc(op, x.value, y.value, false);
-		if val Lost = v {
-			self.known = "a result that is too large";
+		var s = e;
+		for s.what == "group" {
+			s = s.args[0];
 		}
-		return self.typed(typ, v, t.at);
+		var l = s.args[0];
+		for l.what == "group" {
+			l = l.args[0];
+		}
+		val name = constsDefault(t).name;
+		val part = (p: ConstsTree) => self.src[p.at:p.end].trim();
+		self.error(e.at, `${part(s)} can't have the type ${name}: only whole numbers are shifted: write ${name}(int(${part(l)}) ${s.word} ${part(s.args[1])})`);
+		return true;
 	}
 
 	fn shift(&self, t: ConstsTree, x: ConstsOperand, y: ConstsOperand, hint: ?ConstsType) ConstsOperand {
 		val left = t.word == "<<";
-		if constsLost(x.value) || constsLost(y.value) {
-			self.fault = "a shift of a number that is lost";
-		}
 		if !constsIsWhole(x.typ) || !constsIsWhole(y.typ) {
 			return self.error(t.opAt, `shift of ${x.typ.name} by ${y.typ.name}: both must be integers`);
 		}
@@ -910,10 +871,7 @@ impl Constsmodel {
 			}
 		}
 		if !constsNone(x.value) && !constsNone(y.value) {
-			if x.loose {
-				self.fault = "a shift of a whole number kept as a fraction";
-			}
-			return self.typed(x.typ, constsShift(constsToWhole(x.value), left, n), t.at);
+			return self.typed(x.typ, constsShift(constsToWhole(x.value), left, n), t);
 		}
 		if constsIsBare(x.typ) {
 			if val Some(h) = hint {
@@ -937,11 +895,7 @@ impl Constsmodel {
 				self.error(t.opAt, mixed);
 				return none;
 			}
-			val typ = constsWider(x.typ, y.typ);
-			if typ.name == "untyped float" && (constsNone(x.value) || constsNone(y.value)) {
-				self.known = "a shift by a variable where a fraction is wanted";
-			}
-			return typ;
+			return constsWider(x.typ, y.typ);
 		}
 		if !a && !b {
 			if x.typ.name != y.typ.name {
@@ -951,9 +905,6 @@ impl Constsmodel {
 			return x.typ;
 		}
 		val bare, typ = if a { (x, y.typ) } else { (y, x.typ) };
-		if constsNone(bare.value) && bare.typ.name == "untyped int" && !constsIsWhole(typ) && constsIsNumber(typ) {
-			self.known = "a shift by a variable where a fraction is wanted";
-		}
 		val why = constsMayBe(bare.typ, typ);
 		if !self.whole(bare, typ) && why != "" {
 			self.error(t.opAt, `${mixed}: ${why}`);
@@ -980,34 +931,20 @@ impl Constsmodel {
 			self.error(t.at, `cannot convert ${x.typ.name} to ${typ.name}`);
 			return nothing;
 		}
-		if constsNone(x.value) {
+		if self.shifted(x, typ, t.args[0]) || constsNone(x.value) {
 			return nothing;
 		}
-		if constsLost(x.value) {
-			self.known = "a conversion of a number that is lost";
-			if constsIsWhole(x.typ) {
-				self.fault = self.known;
-			}
-		}
 		if constsIsText(typ) && constsIsWhole(x.typ) {
-			val w = constsToWhole(x.value);
-			if x.loose || constsOrder(w, constsRange("u32").1) > 0 || constsOrder(w, constsRange("i32").0) < 0 {
-				self.fault = "a character's number that is a fraction, or has more than 32 bits";
-			}
 			return constsAs(typ, ConstsValue.Text(constsLetter(constsToWhole(x.value))));
 		}
 		val not = constsFits(x.value, typ.under);
 		if not != "" {
 			val why = if not == "truncated" { not } else { `overflows ${typ.name}` };
-			if x.loose {
-				self.fault = "a message with a whole number kept as a fraction";
-			}
 			self.error(t.at, `cannot convert ${constsSay(x.value)} to ${typ.name}: ${why}`);
 			return nothing;
 		}
 		if constsIsWhole(typ) {
-			val w = constsToWhole(x.value);
-			return ConstsOperand(typ: typ, value: if constsLost(x.value) { x.value } else { w }, loose: constsRank(x.value) != 1 || x.loose);
+			return constsAs(typ, constsToWhole(x.value));
 		}
 		return constsAs(typ, x.value);
 	}
@@ -1032,7 +969,6 @@ impl Constsmodel {
 		// min and max.
 		val xs = t.args.map(a => self.eval(a, hint)).collect();
 		if xs.any(x => x.typ.name == "") {
-			self.fault = "min or max of something that is wrong already";
 			return constsInvalid;
 		}
 		val typed = xs.find(x => !constsIsBare(x.typ));
@@ -1045,7 +981,7 @@ impl Constsmodel {
 			val at = t.args[i].at;
 			if val Some(o) = typed {
 				if constsIsBare(x.typ) {
-					self.give(x, o.typ, at, self.src[at:t.args[i].end], "argument to " + t.word);
+					self.give(x, o.typ, t.args[i], self.src[at:t.args[i].end], "argument to " + t.word);
 				} else if x.typ.name != o.typ.name {
 					return self.error(at, `mismatched types ${o.typ.name} and ${x.typ.name} in call to ${t.word}`);
 				}
@@ -1078,10 +1014,14 @@ impl Constsmodel {
 	}
 
 	// give checks that a value may be stored where a t is wanted.
-	fn give(&self, x: ConstsOperand, t: ConstsType, at: int, code: string, where: string) {
+	fn give(&self, x: ConstsOperand, t: ConstsType, e: ConstsTree, code: string, where: string) {
+		val at = e.at;
 		val why = if constsIsBare(x.typ) { constsMayBe(x.typ, t) } else if x.typ.name == t.name { "" } else { "other" };
 		if !self.whole(x, t) && why != "" {
 			self.error(at, `cannot use ${code} (${constsDescribed(x)}) as ${t.name} value in ${where}`);
+			return;
+		}
+		if self.shifted(x, t, e) {
 			return;
 		}
 		val not = constsFits(x.value, t.under);

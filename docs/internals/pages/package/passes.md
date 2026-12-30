@@ -103,9 +103,10 @@ check(path, files):
         that the package declares itself
     -- 6 to 12: what the declarations are
     work out each alias, by names
-    look for aliases that are made of
-        themselves, by names
-    work out each other type, by names
+    say which aliases are made of
+        themselves
+    work out each other type, by names,
+        and those called "_"
     look for types that contain
         themselves, by names
     look at the head of each impl block,
@@ -294,7 +295,7 @@ Each question remembers the file that it was asked for, because a message needs 
 
 One thing breaks the neat order. `var a = b; var b = 1;` needs the type of `b` to give one to `a`. The checker does not sort the variables first. When it meets the name of a variable or a constant of the package whose type is not known, it leaves what it is doing, works out that value, and comes back. It remembers for each one that this was done, so step 18 does not do it again. The place, the scope and the function that it was in are kept aside meanwhile, and put back. A variable that is met while its own value is being worked out gets no type there: that is a cycle, which step 24 may report.
 
-In the same way step 8 works out `B` first when it comes to `type A B;`. If both `B` and another type are interfaces with default methods, step 15 goes by this order too, and not by the names alone.
+In the same way step 8 works out `B` first when it comes to `type A B;`. If both `B` and another type are interfaces with default methods, step 15 goes by this order too, and not by the names alone. Of any other type that is named, only [what others have to know](../resolve/order.md#a-type-that-is-needed-early) is worked out before its turn, in step 6 as in step 8: its type parameters, and what an alias stands for. An alias that is made of itself is found, and cut, as soon as it has been read. Step 7 only says it.
 
 ## Cost
 

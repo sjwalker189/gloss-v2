@@ -1,9 +1,9 @@
-title: Constants: messages and faults
+title: Constants: messages
 tab: Messages about constants
 chapter: 2.9
 place: 5
 need: Optional. A checker needs the places of its errors and a reason. The exact words matter only to whoever compares messages with the compiler's.
-search: Every message of the Gloss checker about a wrong constant, with its place. It says how a value is written in a message, in full or with six digits, how an operand is named, why two machines can print a different last digit, and what the compiler of today does wrongly with constants.
+search: Every message of the Gloss checker about a wrong constant, with its place. It says how a value is written in a message, in full or with six digits, how an operand is named, and why the last digit of a message must not depend on the machine.
 
 {{check consts-gives}}
 | Expression | Type | Message |
@@ -78,11 +78,12 @@ written(digits, t):
 
 Outside the range of an `f64` the text is worked out with logarithms:
 
-```pseudo | The short text of a Rounded number 0.m * 2^e beyond f64. All numbers are f64, and each line rounds once but the third, which says how.
+```pseudo | The short text of a Rounded number 0.m * 2^e beyond f64. All numbers are f64, and each line rounds once.
 beyond(v):
     c <- 3fd34413509f79ff, log10 of 2
-    t <- e * c, without its fraction
-    p <- e * c - t, rounded once or twice
+    d <- e * c
+    t <- d, without its fraction
+    p <- d - t
     x <- 0.m * 10^p
     if x < 1 - 0.0000005:
         x <- x * 10, t <- t - 1
@@ -94,17 +95,17 @@ beyond(v):
 
 `c` is given by its bits. It is the `f64` nearest to the logarithm, and not the quotient of the `f64` of two others, which is one step off. `x` may end as 0.57 and not as 5.7, if `e` is negative: `-0.570801e-1109` is a real message.
 
-**The last digit depends on the machine.** The compiler's source has `d = e * c` and then `d - t`, and its own back end decides how that is done. For arm64 it makes one instruction of the product and the difference, which rounds once. For amd64 it makes two, and the product is rounded before the difference is taken. With an `e` of 2,000,000,000 the product has nine digits before its point, and its rounding reaches the sixth digit of the text in about one number of a hundred. So a compiler on a Mac and one on a PC can give a different message for one program:
+**Round the product by itself.** `d` is a number of its own, and the difference is taken from what is left after rounding. In the source it says `f64(f64(e) * c)`, for a product in a conversion is never joined with what follows. Without the conversion a back end for arm64 makes one instruction of the product and the difference, which rounds once, and one for amd64 makes two. With an `e` of 2,000,000,000 the product has nine digits before its point, and its rounding reaches the sixth digit of the text in about one number of a hundred. Then a compiler on a Mac and one on a PC have different messages for one program, and nobody would look for the reason here.
 
-{{check consts-machine}}
-| Value | Rounded once | Rounded twice |
-|---|---|---|
-| `0x1p2000000000` | `2.12795e+602059991` | `2.12796e+602059991` |
-| `0x1p767000000` | `4.72361e+230890006` | `4.7236e+230890006` |
-| `0x1p-207000000` | `0.78987e-62313209` | `0.789871e-62313209` |
-| `1e2000` | `1e+2000` | `1e+2000` |
+{{check consts-says}}
+| Value | Short |
+|---|---|
+| `0x1p2000000000` | `2.12796e+602059991` |
+| `0x1p767000000` | `4.7236e+230890006` |
+| `0x1p-207000000` | `0.789871e-62313209` |
+| `1e2000` | `1e+2000` |
 
-Neither way is the more exact one: the first number begins with 2.1279548. That a compiler's output depends on its machine is a fault, though a harmless one. In your own, round the product on purpose: in Gloss `f64(e * c)` does that, for a product in a conversion is never joined with what follows.
+Neither way is the more exact one: the first number begins with 2.1279548.
 
 ## How an operand is named
 
@@ -143,6 +144,10 @@ The list is complete for the expressions of these pages, and for a constant wher
 | `n << (1 << 64)` | `cannot shift by CODE: it overflows u64` | count |
 | `u8(200) + 100` | `constant V overflows X` | start |
 | `1e700000000` | `CODE is a larger number than the compiler keeps` | start |
+| `1e600000000 * 1e600000000` | `CODE is a larger number than the compiler keeps` | start |
+| `1e-3000000000` | `CODE is nearer to 0 than the compiler keeps` | start |
+| `1.5 * (1 << n)` | `SHIFT can't have the type X: only whole numbers are shifted: write X(int(A) OP B)` | operand |
+| `var x: f64 = 1 << n` | `SHIFT can't have the type X: only whole numbers are shifted: write X(int(A) OP B)` | start |
 | `bool(1)` | `cannot convert X to Y` | start |
 | `u8(300)` | `cannot convert V to X: overflows X` | start |
 | `u8(2.5)` | `cannot convert V to X: truncated` | start |
@@ -159,40 +164,5 @@ The list is complete for the expressions of these pages, and for a constant wher
 
 - In `X and Y in call to min` the `X` is the type of the first typed argument, and if there is none that of the first one. `min(1, "a")` has this message too.
 - The hint with `&^` is given for `&` with a negative untyped constant beside a type of whole numbers. `W` is `^` of the constant: `h & ^7` is written `h &^ 7`.
+- `SHIFT` is the shift without the parentheses around it, and `A` and `B` are its operands. The place is that of the operand with its parentheses.
 - "argument to min" and "declaration" name [the place](taking.md#a-value-where-a-type-is-wanted). A package's `const` has three messages more, which are [with its procedure](declared.md#in-which-order).
-
-## What the compiler does wrongly
-
-These are faults of the compiler of today, and the check of this page fails when one is corrected. Do not copy them.
-
-{{check consts-faults}}
-| Expression | What should come of it | What the compiler does |
-|---|---|---|
-| `int(7.0) << 2` | `28` | `internal compiler error: invalid shift 7 << 2` |
-| `^int(7.0)` | `-8` | `internal compiler error: invalid unary operation ^7` |
-| `-u8(3.0)` | `constant -3 overflows u8` | `internal compiler error: -3 out of range for uint8` |
-| `-(-u16(255.0))` | `constant -255 overflows u16` | gives `255` |
-| `string(rune(65.0))` | `"A"` | `internal compiler error: InitConst unhandled OLITERAL string(unknown)` |
-| `string(1 << 70)` | `"\uFFFD"` | `internal compiler error: InitConst unhandled OLITERAL string(unknown)` |
-| `string(4294967361)` | `"\uFFFD"` | gives `A` |
-| `1e600000000 * 1e600000000` | a message | `internal compiler error: unified: a constant of an unknown value not written yet` |
-| `1e600000000 * 1e600000000 != 2` | a message | gives `false` |
-| `f64(0x1p-2147483649)` | a number near 0 | `cannot convert 2.83831e-646456994 to f64: overflows f64` |
-| `0x1p2147483646 + 0x1p-2147483640 == 0x1p2147483646` | `true` | gives `false` |
-| `-9223372036854775808 / -1` | `9223372036854775808`, which no `int` holds | gives `-9223372036854775808` |
-| `1.5 * (1 << n)` | a message | `invalid operation: 1 << n (shift of type float64)` |
-| `-min(1 / 0, 2)` | `division by zero` | `operator - needs a number, not invalid type` |
-| `min(u8(1), 1 / 0) + 300` | `division by zero` | `mismatched types untyped int and u8: 300 overflows u8` |
-
-Whoever compares messages has to know where each comes from:
-
-- **Rows 1 to 5.** Where a Fraction becomes a value of a whole type, by a conversion or by `const A: u8 = 2.0`, the compiler leaves the Fraction as the value. The steps of these pages make it a Whole. `+`, `-`, `*`, `/` and comparisons with two operands are right all the same.
-- **Rows 6 and 7.** The number of a character is taken from its lowest 32 bits, and one that no `i64` holds becomes no text at all. The same with a variable is right.
-- **Rows 8 and 9.** A result that is Lost gives no message. `-x`, `+x`, `min`, `max` and a conversion to a type of numbers keep it. Another operator leaves its type without a value. A comparison with a Lost number is false, `!=` too. If a Lost value is left at the end, writing [[the unit => 3.5]] fails.
-- **Row 10.** The exponent -2^31 is the least that a Rounded number has, and the rounding to an `f64` takes a number with it for infinity.
-- **Row 11.** The sum of two numbers that are nearly 2^32 bits apart is a number of so many bits. The rounding counts them in 32 bits, finds few, and leaves all of them.
-- **Row 12.** The quotient of the least `i64` by -1 is worked out in 64 bits. In a type with a size it is wrong in the same way.
-- **Row 13.** It is refused, but late and in the words of the back end.
-- **The last two rows** have the right message and then a second one. If an argument of `min` or `max` is invalid, the result takes the type of the first argument that is typed or invalid: here "invalid type", which the next operator does not know, and there `u8`.
-
-Two more faults are only of wording. A literal that is too small, `1e-3000000000`, is called "a larger number", and the last digit of a number can depend on the machine, as [above](#how-a-value-is-written).

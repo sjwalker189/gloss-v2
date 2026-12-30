@@ -83,7 +83,7 @@ A **member** is a function whose parent in the tree is one of these: `StructDecl
 
 Empty parentheses are no argument: `@nosplit()` is accepted. An argument is not worked out. But `@linkname` and `@deprecated` want a string that stands there as such, so `@linkname("a" + "b")` is refused. `@default(f())` passes here, for the value of a `@default` is looked at with the bodies, in step 18.
 
-Only the string of a `@deprecated` is needed now. It is made from the text of the argument, without the white space and the comments around it:
+Only the string of a `@deprecated` is needed now. The argument has to be a literal with a single token. A template with a value in it has several, and so has a sum of two strings. From the text of the token comes the string:
 
 ```pseudo | The string that the argument A is, or none. T is the text of its token.
 stringOf(A):
@@ -196,7 +196,7 @@ forms(src):
         else if T begins with "//go:" or
                 "//gloss:", and
                 startsLine(t):
-            directive(t)
+            directive(t, T)
         else if T has a '#' first and an
                 ASCII letter behind it:
             form(t)
@@ -215,7 +215,7 @@ form(t):
         say at t: "#build must start its
             line"
 
-directive(t):
+directive(t, T):
     v <- the letters a to z and '_'
         behind the first ':', as many as
         follow
