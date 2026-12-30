@@ -5,7 +5,7 @@ place: 3
 need: Required. Two stages use it, the checker for cycles and the writer of the unit for the order.
 search: In which order a Gloss program sets the variables and computed constants of a package before main, each after those that its value needs: how the needs are found through functions, methods and default values, the depth-first walk that gives the order, how a cycle is found and which message it gets.
 
-```graph | Each arrow leads from a variable to one that its value needs. A number says when it is set.
+```graph | Each arrow leads from a variable to one that its value needs. Below it stands when it is set.
 total.1 -> base : names it
 total : var total = base + size(); / set third
 base : var base = 21; / set first

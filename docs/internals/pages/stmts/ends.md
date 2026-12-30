@@ -2,7 +2,7 @@ title: Where a body does not reach its end
 tab: Reaching the end
 chapter: 2.13
 place: 3
-need: Required. A function that ends without its result returns whatever is in the register, which may be a pointer to nowhere.
+need: Required. A function that ends without its result gives something that nobody has set, such as a pointer that is `nil`.
 search: When the end of a function's body cannot be reached, decided from the syntax tree: return, if with else, match, loops without a condition, break that leaves a loop from inside an operand, labels, panic, todo and os.exit. With pseudocode, a table of cases, and a test by running programs made at random.
 
 ```graph right | `loop { if c { break; } save(); }`. The way out of the loop decides whether the end is reached. Without the `break` nothing would lead there.
@@ -11,7 +11,7 @@ test -> leave : c is true
 test -> save : c is false
 save -> loop
 *leave : break
-*leave -> end
+leave -> end
 end : the end of the body
 ```
 
