@@ -119,8 +119,8 @@ The checker does not test the prelude. Each name is asked for when it is needed.
 | nothing in it | `fn f(xs: List<int>) int { var n = 0; for x in xs { n += x; } n + len(xs[1:]) }` | nothing |
 | nothing in it | `enum E { A, B(int) } fn f(e: E, m: Map<int, string>) string { match e { A => "a", B(x) => m[x] } }` | nothing |
 | nothing in it | `fn f(xs: List<int>) { xs.first(); }` | `1:26: xs.first undefined (type List<int> has no field or method first)` |
-| nothing in it | `fn f() ?int { None }` | `1:15: undefined: None` |
-| nothing in it | `fn f(x: ?int) {}` | `1:4: internal compiler error: doTyp returned nil for info={0 false} (please report)` |
+| nothing in it | `fn f() ?int { None }` | `1:8: ?int is an Option<int>, and this prelude declares no Option` `1:15: undefined: None` |
+| nothing in it | `fn f(x: ?int) {}` | `1:9: ?int is an Option<int>, and this prelude declares no Option` |
 | `pub enum Option<T any> { None, Some(T) }` | `fn f() ?int { None }` | nothing |
 | `pub enum Option<T any> { None, Some(T) }` | `fn f() ?int { Some(1) }` | nothing |
 | `pub enum Option<T any> { None, Some(T) }` | `fn f() { val x = Some(1); _ = x; }` | `1:18: undefined: Some` |
@@ -130,7 +130,7 @@ The checker does not test the prelude. Each name is asked for when it is needed.
 | nothing in it | `fn f() { context.log("a"); }` | `1:10: undefined: context` |
 | nothing in it | `` fn f(x: int) string { `${x}` } `` | `1:23: internal compiler error: unified: missing syntax (please report)` |
 
-In the first and second way a missing name is an ordinary error of the program, or no error at all. `fn f(x: ?int) {}` shows the bad case of the second: without an `Option` the type is `Invalid`, and [who meets it says nothing](messages.md), since somebody must have spoken before. Nobody has. The unit gets a type that does not exist, and the back end stops. In a rebuild, say that the prelude has no `Option`.
+In the first and second way a missing name is an ordinary error of the program. For `?int` the checker has to ask: without an `Option` the type is `Invalid`, and [who meets it says nothing](messages.md), since somebody must have spoken before. If nobody has, the unit gets a type that does not exist, and the back end stops.
 
 In the fourth way the front end takes for granted that the function is there, and stops with an [internal error](../tree/front.md#when-the-front-end-is-wrong) if it is not.
 

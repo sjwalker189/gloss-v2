@@ -145,9 +145,17 @@ fitsBeside(c, t, o):
         if under(m) is Union:
             i <- member(under(m), c.type,
                 c.const)
+            own <- basicOf(
+                default(c.type))
             if i /= none:
                 b <- basicOf(
                     under(m).members[i])
+            else if fits(c.const, own)
+                    = ok:
+                error(o,
+                    "mismatch, no type",
+                    c.type, t, c.const)
+                return false
         b <- b
             ?? basicOf(default(c.type))
         why <- fits(c.const, b)
@@ -224,7 +232,7 @@ basicOf(t):
     return bs[0]
 ```
 
-The first is only right for a question that has the same answer for all. The compiler knows `basicOf` alone, and asks it in three places where the answers differ. [The table of its faults](messages.md#what-the-compiler-does-wrongly) shows what comes of it.
+The first is only right for a question that has the same answer for all. A checker that knows `basicOf` alone accepts `^x` for a `T ~int | ~f64`, and depends on the order in which the types are written.
 
 ```pseudo | Three small helpers. rank orders the untyped numbers.
 sortOf(t):
@@ -303,12 +311,12 @@ Only a division by a constant zero of a constant is an error of the checker. `n 
 
 ## Comparisons
 
-A comparison gives a truth value, which says nothing of what is compared. So the hint of the whole goes to neither side: the left one gets none, and the right one the type of the left, or none if that is untyped. The compiler does it wrongly for the right side. If the left one is an untyped constant, it hands down the hint of the whole after all. In `if 2 == match n { ... }` it then expects the arms of the match to be of type `bool`, and refuses a program that is right. Turned round the program is accepted:
+A comparison gives a truth value, which says nothing of what is compared. So the hint of the whole goes to neither side: the left one gets none, and the right one the type of the left, or none if that is untyped. If the left one is an untyped constant, it is easy to hand down the hint of the whole after all. In `if 2 == match n { ... }` the arms of the match would then be expected to be of type `bool`, and a program that is right would be refused, though it would be accepted when turned round.
 
 {{check operands-says}}
-| In `ask` | What the compiler says |
+| In `ask` | What the checker says |
 | --- | --- |
-| `if 2 == match n { 1 => 1, _ => 2 } {}` | `mismatched types untyped int and bool: cannot use untyped int constant as bool value` `cannot use 1 (untyped int constant) as bool value in match arm` `cannot use 2 (untyped int constant) as bool value in match arm` |
+| `if 2 == match n { 1 => 1, _ => 2 } {}` | accepted |
 | `if match n { 1 => 1, _ => 2 } == 2 {}` | accepted |
 
 If the left side is a variant that begins with a dot, or `None`, it waits for the type of the right side. The compiler tells this by the text: the first byte is a `.`, or the whole text is `None`. `(None) == near` does not wait and is refused.

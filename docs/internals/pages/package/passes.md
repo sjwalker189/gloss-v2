@@ -114,6 +114,8 @@ check(path, files):
     for each impl I for T, by files:
         add I's default methods to T, and
             test that T has all of I
+    test that no method that extends a
+        type has a name of the type's own
     work out the signature of each
         function, the members of each set
         of functions, and the written type
@@ -174,8 +176,8 @@ capital(d, N):
 
 enter(f, N):
     if N is "_":
-        if it is of a var or a const:
-            put it on the list for step 14
+        put it, with f, on the list of
+            nameless ones
         return
     if N is "init", and of an fn:
         put it on the list for step 13
@@ -196,7 +198,7 @@ enter(f, N):
 
 WHAT is `constant` or `variable`, and N2 is N with a capital. PLACE is that of the first declaration, `FILE:LINE:COLUMN`, with the last part of the file's name only. For [the linker](../ref/carriers.md#how-a-name-is-spelled) a `pub fn div` is called `Div`. So beside a function or a set K that is `pub` and begins with a small letter, there may be no M that is the same but for a capital, unless M is a type.
 
-So a constant that is `pub` and has a small letter is told of it in step 3, before it is entered in step 5. In the list for step 14 all variables `_` come before the constants `_`.
+So a constant that is `pub` and has a small letter is told of it in step 3, before it is entered in step 5. In the list of nameless declarations the constants `_` come last. Step 8 works out the types in it after all others, and step 14 looks at the rest.
 
 The bodies have an order of their own, and it is not the one a reader would guess:
 
@@ -206,9 +208,13 @@ bodies():
     for each fn init, by files:
         its signature, and its body
     -- 14
-    for each var _ = v, by files, and then
-            each const _ = v, by files:
-        its type, and the value v
+    for each var _ = v and fn _, by files,
+            and then each const _ = v, by
+            files:
+        its type, and the value v or the
+            body
+    for each struct _, by files:
+        the default values of its fields
     -- 15
     for each default method of an
             interface, in the order in

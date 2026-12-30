@@ -15,7 +15,7 @@ search: How the Gloss checker keeps one mistake from being reported many times, 
 | Package | Files | All that is said |
 | --- | --- | --- |
 | `kit` | `fn g(n: int) {} fn f(a: NoSuch) { g(a + 1); }` | `a.gl:1:25: undefined: NoSuch` |
-| `kit` | `fn f(a: NoSuch) { a.b; }` | `a.gl:1:9: undefined: NoSuch` `a.gl:1:21: a.b undefined (type invalid type has no field or method b)` |
+| `kit` | `fn f(a: NoSuch) { a.b; }` | `a.gl:1:9: undefined: NoSuch` |
 
 The second is a mistake of the compiler. A rebuild should be silent there.
 
@@ -104,12 +104,12 @@ The second package is compiled, and `a` is 0. A rebuild should ask whether there
 
 Nobody gives `main` an argument, and it finds in `a` whatever was in the register. A rebuild should refuse parameters and results, as is done for `fn init`.
 
-**A function called `_` is not looked at.** `_` declares nothing, and `enter` keeps only variables and constants of this name. A function, a struct or an alias with it is parsed, and forgotten:
+**What is called `_` is looked at too.** `_` declares nothing, so no scope has it, and a checker that goes through the names of the package would pass over a function, a struct or an alias of this name. `enter` keeps [a list of them](passes.md):
 
 {{check package-says}}
 | Package | Files | All that is said |
 | --- | --- | --- |
-| `kit` | `fn _() { noSuch; } struct _ { a: NoSuch }` | accepted |
+| `kit` | `fn _() { noSuch; } struct _ { a: NoSuch }` | `a.gl:1:10: undefined: noSuch` `a.gl:1:34: undefined: NoSuch` |
 | `kit` | `var _: NoSuch = 1;` | `a.gl:1:8: undefined: NoSuch` |
 
-A rebuild should refuse the name for all but variables and constants.
+Nothing is made of a function or a type called `_`: the back end does not get it.

@@ -16,9 +16,9 @@ field(e, hint, called):
     if e.base = none:
         return dotVariant(e, hint, called)
     x <- expr(e.base, none)
-    if x.mode in [Invalid, NoValue,
-            BuiltinMode]:
-        noOperand(x, e.base)
+    if x.mode = Invalid: return x
+    if x.mode /= PkgMode and nothing(x,
+            e.base):
         return invalid()
     settled(x, e.base)
     t <- armType(e.base)
@@ -40,7 +40,15 @@ field(e, hint, called):
     return selected(e, x, called)
 ```
 
-`noOperand` has [the messages](modes.md#where-a-value-is-needed) for `save().x`, where `save()` has no value, and for `len.x`. The compiler does not ask here, nor before a bracket, and gives a message about an "invalid type".
+`noOperand` has [the messages](modes.md#where-a-value-is-needed) for `save().x`, where `save()` has no value, and for `len.x`.
+
+```pseudo | Whether there is nothing in x to look into: it is no operand, or something is wrong with it that has been said.
+nothing(x, at):
+    return noOperand(x, at)
+        or x.type = basic(Invalid)
+```
+
+A variable whose declaration was wrong has the type `Invalid`. Its declaration has the message, and nothing is said about its fields.
 
 `settled` is called for its message only: `(1 << 70).toString()` is refused, since the methods of an untyped number are those of its default type. `armType` is for `match typeof(self.state)`: in an arm that names one type, the path `self.state` has it. [[2.16]] notes the paths, and here they are asked for.
 
@@ -66,6 +74,11 @@ ofPackage(e, o):
 ```pseudo | Shape.Circle, int.Max, Pen.new, (*Pen).take: t is the type before the dot.
 ofType(e, t, hint, called):
     n <- code(e.field)
+    if t is Alias and t.tparams /= []
+            and not collection(t.obj):
+        return error(e.base,
+            "no arguments", e.base,
+            parameters(t))
     b <- unalias(t)
     if b is Basic:
         v <- limit(b, n)
@@ -109,6 +122,15 @@ ofType(e, t, hint, called):
             "no variant", t, n)
     return error(e.field,
         "nothing of a type", t, n)
+```
+
+```pseudo | The names of the parameters of t, for a message.
+parameters(t):
+    s <- ""
+    for p in t.tparams:
+        if s /= "": s <- s + ", "
+        s <- s + p.name
+    return s
 ```
 
 In words, and in this order:
@@ -162,6 +184,7 @@ variantAt(e, t, v, hint, called):
     if p /= none:
         error(e, "opaque variant",
             closed(t, p), v.name)
+        if called: return invalid()
         return value(t)
     n <- unalias(t)
     if n is Named and n.tparams /= []
@@ -174,6 +197,13 @@ variantAt(e, t, v, hint, called):
             return variantAt(e, hint,
                 variant(hint, v.name),
                 none, called)
+        if v.unit and open(ofParams(t))
+                and (hint = none
+                or not open(hint)):
+            return error(e,
+                "enum of what",
+                n.tparams[0].name, n.obj,
+                v.name)
     if v.unit:
         x <- value(ofParams(t))
     else:
@@ -189,7 +219,7 @@ variantAt(e, t, v, hint, called):
 
 A variant without fields is a value of the enum. One with fields is a function that makes a value: `constructor` gives the signature, with the fields as parameters that all may be left out. It may only stand before a call. `Some`, `Ok` and `Err` are the exception, `xs.map(Some)`.
 
-`Maybe.Just(1)` names a generic enum without its argument. If an instance of the same enum is expected, that one is taken. Otherwise `ofParams` gives the enum with its own parameters as arguments, and the call [[finds them => 2.12]]. `chosenVariant` notes which variant the node means, by the number of the variant in the enum. The later stages need it to choose the [[tag => 3.2]].
+`Maybe.Just(1)` names a generic enum without its argument. If an instance of the same enum is expected, that one is taken. Otherwise `ofParams` gives the enum with its own parameters as arguments, and the call [[finds them => 2.12]]. A variant without fields has no call, so nothing would ever find them, and `Maybe.Nothing` alone is refused. `chosenVariant` notes which variant the node means, by the number of the variant in the enum. The later stages need it to choose the [[tag => 3.2]].
 
 `opaqueIn(t)` is the package of an enum that [only its package may make](fitting.md#opaque-types), if that is another package, and `closed` begins the message about it.
 
@@ -535,7 +565,7 @@ errorOf(t):
 index(e):
     x <- expr(e.base, none)
     if x.mode = Invalid: return x
-    if noOperand(x, e.base):
+    if nothing(x, e.base):
         return invalid()
     if x.mode = TypeExpr:
         return error(e,
@@ -621,7 +651,7 @@ What comes out depends on where the element lies:
 
 Reading a missing key gives the [[zero value => 2.3]] of the element's type. Where there is none, `m[k]` can only be stored into, and only if it is the whole left side: `(m[k]) = q` and `m[k].ink = 1` are refused with this message.
 
-A call hands `called` to the node under it, and an index hands nothing on. In `b.items[0]()` the call calls an element, and `b.items` is a field like any other. The compiler forgets to reset the mark at the bracket. If `b` has a method `items` as well, it takes that.
+A call hands `called` to the node under it, and an index hands nothing on. In `b.items[0]()` the call calls an element, and `b.items` is a field like any other. Whoever forgets to reset the mark at the bracket takes the method `items`, if `b` has one as well.
 
 {{check operands-says}}
 | In `ask` | What the checker says |
