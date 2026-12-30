@@ -108,6 +108,7 @@ The pseudocode of the two chapters uses these words besides [those of 2.10](../o
 | `constAt(e)` | the constant that is noted for a node, or `none` |
 | `standFor(n, x)` | from now on `piped(n)` is the operand `x` for this `_` |
 | `isVariant(c)` | whether the node has a noted variant, not of the prelude's `Option` or `Result` |
+| `valueless(e)` | true for an arrow function whose body is an expression that is right and gives no value |
 | `givesSeveral(e)` | whether the function that the call `e` calls is declared with several results |
 | `givesValue(e)` | false for an arrow function with a block that has no `return` with a value and does not end in an expression: [the page on calls](../callsch/calls.md#foreign-functions-and-spawn) |
 | `inUnsafe(e)`, `importsUnsafe` | whether an `unsafe` block is around the node; whether the file imports `std.unsafe` |
