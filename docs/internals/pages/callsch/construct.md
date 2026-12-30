@@ -103,9 +103,7 @@ byFields(e, t, u):
     ns <- [label(a) for a in e.args]
     for i from 0 to len(ns) - 1:
         a <- e.args[i]
-        f <- none
-        if a.label /= none:
-            f <- fieldNamed(u, ns[i])
+        f <- fieldNamed(u, ns[i])
         if spreads(a.value)
                 and a.label = none:
             spreadArg(a, t, u, ns, i)

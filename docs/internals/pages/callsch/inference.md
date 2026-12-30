@@ -203,9 +203,7 @@ learnAll(s, ps, m, hint):
 learn(v, t, x, wanted, m, late):
     sure <- x /= none
     if not sure:
-        w <- none
-        if param(t):
-            w <- found(wanted, t)
+        w <- found(wanted, t)
         if w /= none and under(w)
                 is Interface:
             w <- none
@@ -269,8 +267,7 @@ arrows(s, ps, m):
                 args: filled(s, m)),
                 q[1]))
             append [q[0], x] to done
-            if x.mode /= Invalid:
-                unify(q[1], x.type, m)
+            unify(q[1], x.type, m)
     return done
 
 blind(v, t, s, m):
@@ -356,7 +353,6 @@ ofNamed(p, a, m):
             = (b.origin ?? b):
         pairs(p.targs, b.targs, m)
     else if isOption(p)
-            and len(p.targs) = 1
             and under(a) is Pointer:
         unify(p.targs[0], a, m)
     else if iterated(p) /= none

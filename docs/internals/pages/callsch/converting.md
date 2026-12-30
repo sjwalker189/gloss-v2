@@ -13,8 +13,7 @@ A number does not become another kind of number by itself. `r + n` is refused fo
 conversion(e, t):
     a <- e.args[0]
     v <- a.value
-    if a.label /= none
-            and t /= basic(Invalid):
+    if a.label /= none:
         if v = none:
             return error(a.label,
                 "conversion of a name",
@@ -81,8 +80,7 @@ converted(x, t, e, v):
             or x.type = bad or t = bad:
         return value(t)
     p <- opaqueIn(x.type)
-    if p /= none
-            and not identical(x.type, t):
+    if p /= none:
         error(e, "opaque converted",
             closed(x.type, p), t)
         return value(t)

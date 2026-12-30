@@ -199,7 +199,7 @@ special(c, x):
             unsafely(c.at,
                 "calling foreign "
                 + "function " + f.name)
-    if f.name /= "spawn" or f.pkg = none
+    if f.name /= "spawn"
             or f.pkg.path
                 /= "gloss/std/sync"
             or len(c.args) /= 1

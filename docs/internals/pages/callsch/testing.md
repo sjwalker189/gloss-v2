@@ -137,6 +137,8 @@ What becomes of the programs that are accepted:
 - **Some are refused by the back end**, with words that do not help: an arrow function of another type, a string spread into an `int` list, a second size of a channel, a tuple of other types in a generic type. `make(L, 3)`, `copy(xs, two)` and `size(1)` are refused for each type argument for which they mean nothing.
 - **The others run.** `Point(x: 1, x: 2)` takes the last `x`. `P()` makes the opaque value that its package wanted to make alone, and `g |> c` calls an opaque function. `make(xs, 3)` takes the type of `xs`. `3 |> add(_, _)` gives 3 to both. `n |> abs` calls a foreign function without an `unsafe` block.
 
+One right program passes the checker and is refused by the back end: `show(pair())` for a `show(v: any, u: int | string)`. The results of a call, and the elements of a spread tuple, have no nodes where the checker could note that an `int` becomes an `int | string` or a `*T` a `?*T`, and the later stage does not make the conversion by itself.
+
 Four differences have no row:
 
 - `T(1)` for a type `T` that is wrong gives a constant of an invalid type. Nobody sees it.

@@ -39,7 +39,6 @@ verify(at, ps, args, given):
 
 meets(at, p, a, ps, all):
     if a = basic(Invalid)
-            or p.constOf /= none
             or any(q /= p
                 and unknown(q, all)
                 and limits(p.constraint,
@@ -65,7 +64,7 @@ unknown(q, all):
 | `_ = key(xs);` | `List<int> is not comparable (K's constraint)` |
 | `_ = key(any1);` | `T does not satisfy comparable: it may be a type without == (K's constraint)` |
 
-A constraint is not asked about a [[constant parameter => 2.4]], whose argument has been compared with its type before. The same message at the same place is given once: `error` leaves out a "constraint" that is the last message, as it does with ["nil of no type"](../operands/modes.md#literals).
+A [[constant parameter => 2.4]] allows every constant here, for its argument has been compared with its type before. The same message at the same place is given once: `error` leaves out a "constraint" that is the last message, as it does with ["nil of no type"](../operands/modes.md#literals).
 
 `instanceAt(e, args)` notes the type arguments at the node. This is all that a later stage gets: which function it is stands at the name, and which instance stands here. For [[types that grow without end => 2.8]] the checker also keeps, for each argument that is made of the type parameters around, which parameter it goes to.
 
@@ -103,8 +102,6 @@ asInstance(x, t, at):
 
 earlier(n, x):
     f <- x.object
-    if n is InstantiateExpr or TypeExpr:
-        return instanceOf(n)
     if f is Func and len(f.sig.tparams)
             > len(x.type.tparams):
         return instanceOf(n)[
@@ -113,7 +110,7 @@ earlier(n, x):
     return []
 ```
 
-The two signatures are matched as types. The instance is noted at the name itself, [inside of parentheses](calls.md#what-stands-before-the-parentheses), and has all type arguments: `earlier` finds those that were written, as in `each<int>` where a function type is expected. A static method of a generic type has the type's arguments before its own.
+The two signatures are matched as types. The instance is noted at the name itself, [inside of parentheses](calls.md#what-stands-before-the-parentheses), and has all type arguments. Some may have been noted there [when they were written](#type-arguments-that-are-written), as in `each<int>`, and a static method of a generic type has the type's arguments before its own. `earlier` gives as many of them as the function has type parameters more than the operand.
 
 {{check callsch-says}}
 | In a function | What the checker says |
@@ -233,7 +230,7 @@ The running program calls no generic function, so these two calls are from the e
 4. Both constraints are `any` and say nothing. The expected type adds `U` = `f64`. `late` is empty.
 5. The arrow function is not blind, as `T` is known. It is checked against `fn(int) f64`. The 1 is a constant that an `f64` can hold, so the arrow function's type is `fn(x: int) f64`. Matching it finds nothing new.
 6. `T` and `U` are both found. `instanceAt` notes `int, f64` at the call, and the signature becomes `fn(xs: List<int>, f: fn(int) f64) List<f64>`.
-7. `inOrder` checks `xs` against `List<int>`, skips the arrow function, and the result is a `List<f64>`.
+7. `inOrder` looks at `xs` with `List<int>` expected, compares the operand of the arrow function, which `done` has, with `fn(int) f64`, and the result is a `List<f64>`.
 
 The second is one call in another, `Some(Some(1))`, where a `??int` is expected, that is, an `Option<Option<int>>`:
 

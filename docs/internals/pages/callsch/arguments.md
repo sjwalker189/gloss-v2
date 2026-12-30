@@ -205,7 +205,6 @@ byName(c, s, done):
         if not unknown
                 and p.name not in seen
                 and not p.hasDefault
-                and p.name /= ""
                 and not (s.variadic
                     and i = last):
             error(c.at,
@@ -331,7 +330,7 @@ element(v, t, s, k):
     p <- paramAt(s, k)
     if p = none:
         error(v, "too many values")
-    else if not open(p):
+    else:
         why <- assignable(t, p)
         if why /= ok:
             error(v, "in a place", why,

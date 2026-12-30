@@ -135,14 +135,14 @@ takes(name, as, xs):
         return true
     for i from 0 to len(xs) - 1:
         t <- xs[i].type
-        what <- toBe(name, i)
+        what <- toBe(name)
         good <- true
         if name in ["print", "println"]:
-            t <- noNil(settled(xs[i],
-                as[i]), as[i])
-            if t = basic(Invalid):
+            if noNil(settled(xs[i],
+                    as[i]), as[i])
+                    = basic(Invalid):
                 return false
-            good <- printable(xs[i].type)
+            good <- printable(t)
         else if name in ["min", "max"]:
             good <- kindIn(t, ordered())
         else if name = "copy" and i = 1:
@@ -203,8 +203,8 @@ ordered():
         + [F32, F64, UntypedFloat]
 ```
 
-```pseudo | The words for a message, for argument i, and which forms are taken.
-toBe(name, i):
+```pseudo | The words for a message, for what the argument has to be, and which forms are taken.
+toBe(name):
     if name in ["print", "println"]:
         return "numbers, strings, bools, "
             + "and what is written as a "
@@ -212,7 +212,6 @@ toBe(name, i):
             + "writes any value)"
     if name in ["min", "max"]:
         return "numbers or strings"
-    if i > 0: return none
     if name = "len":
         return "a string, a list, an "
             + "array or a map"

@@ -85,14 +85,13 @@ There are three forms:
 
 **Into a function**, a pipeline is a call, and is checked by the same steps. `withPiped` makes the list of its arguments: those that are written, and `x` as an argument of its own, in front or in the place of the first `_`. A second `_` stays a name, and `_` alone is no value. What is in the list as `x` is never looked at again, not even by `lookAll`. `calling` then asks everything that it asks of a call: whether the function is opaque or foreign, whether it has defaults, what its type arguments are, and whether each argument fits.
 
-Four things are different, and this list is complete:
+Five things are different, and this list is complete:
 
 1. **`x` is looked at once, before `f`, and with nothing expected.** Whoever reads from left to right has a value before knowing where it goes. The operand stands in the argument's field `known`, and inference and `give` take it from there. So `[] |> f` is refused, for an empty list needs to know its type, and so is `same |> use` with a generic function on the left. An untyped constant is still open: in `val z: f64 = 1 |> same` the 1 speaks after the expected type, as in `same(1)`, and `T` is `f64`. A list like `[1]` has its type already: `val z: List<any> = [1] |> same` is refused, though `same([1])` is not.
 2. **`x` is one value.** If `pair()` returns two, `add(pair())` is a call with two arguments, and `pair() |> add` has one too few.
 3. **The other arguments are written in order.** Names and spreads, in front or behind, are refused, since nobody could see at a glance where `x` goes.
-4. **A wrong number of arguments gets a message of its own**, which counts `x` and says so, and nothing is compared then.
-
-If `x` is wrong, its message has been given. The rest is looked at for mistakes of its own, and the pipeline is invalid.
+4. **A wrong number of arguments gets a message of its own**, which counts `x` and says so. Then nothing is compared, and the pipeline is invalid.
+5. **If `x` is wrong, the pipeline is invalid.** Its message has been given, and the rest is looked at for mistakes of its own only.
 
 ```pseudo | Whether the call c that a pipeline makes has too many or too few arguments. It gives the message.
 miscounted(c, s):
