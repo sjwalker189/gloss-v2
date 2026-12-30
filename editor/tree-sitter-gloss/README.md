@@ -1,7 +1,7 @@
 # tree-sitter-gloss
 
 A [tree-sitter](https://tree-sitter.github.io) grammar for Gloss (`.gl`
-files), the Go-based language in this repository (see `../../GLOSS.md`).
+files), the language in this repository (see `../../docs/reference.md`).
 
 `grammar.js` extends the Go grammar of
 [tree-sitter-go](https://github.com/tree-sitter/tree-sitter-go)
