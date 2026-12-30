@@ -100,7 +100,6 @@ converted(x, t, e, v):
 
 throughRaw(e, f, t):
     if raw(f) and (under(t) is Pointer
-            and not raw(t)
             or optionPointer(t) /= none):
         unsafely(e, "converting a rawptr "
             + "to a pointer")

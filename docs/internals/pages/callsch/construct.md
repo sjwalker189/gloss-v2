@@ -123,7 +123,7 @@ byFields(e, t, u):
             else:
                 error(a, "no field", t,
                     ns[i])
-            look(a)
+            look(a, none)
     if not any(spreads(a.value)
             for a in e.args):
         for f in u.fields:
@@ -194,7 +194,10 @@ inFieldOrder(e, t, u):
     n <- len(e.args)
     m <- len(u.fields)
     if n /= m:
-        lookAll(e.args)
+        for i from 0 to n - 1:
+            h <- none
+            if i < m: h <- u.fields[i].typ
+            look(e.args[i], h)
         if n > m:
             return error(e,
                 "too many values given",

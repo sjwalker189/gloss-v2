@@ -104,7 +104,8 @@ miscounted(c, s):
         n <- needed(s)
     else if have <= n or s.variadic:
         return false
-    lookAll(c.args)
+    for k from 0 to have - 1:
+        look(c.args[k], paramAt(s, k))
     error(c.at, "piped, arity", how,
         c.callee, have, n)
     return true

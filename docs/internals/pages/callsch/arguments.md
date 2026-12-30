@@ -94,7 +94,7 @@ inOrder(c, s, done):
         else:
             error(as[k],
                 "too many arguments", n)
-            look(as[k])
+            look(as[k], none)
     if len(as) < needed(s):
         error(c.at, "too few arguments",
             to, len(as), needed(s))
@@ -186,16 +186,16 @@ byName(c, s, done):
         i <- placeOf(s, n)
         if n in seen:
             error(a, "given twice", n)
-            look(a)
+            look(a, none)
         else if i = none:
             error(a, "no such parameter",
                 f, n)
             unknown <- true
-            look(a)
+            look(a, none)
         else if s.variadic and i = last:
             error(a, "variadic by name",
                 n)
-            look(a)
+            look(a, none)
         else:
             give(a, s.params[i].typ,
                 "argument to " + f, done)
@@ -318,7 +318,7 @@ spreadOut(c, s, done):
                 give(a, t, "argument",
                     done)
             else:
-                look(a)
+                look(a, none)
                 error(a,
                     "too many arguments",
                     n)

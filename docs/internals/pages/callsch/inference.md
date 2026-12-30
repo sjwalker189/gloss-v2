@@ -42,7 +42,7 @@ inferred(c, s, hint):
             v <- a.value
             if v = none
                     or a.known /= none:
-                look(a)
+                look(a, none)
             else if not any(q[0] = v
                     for q in done)
                     and inner(v)
@@ -67,6 +67,23 @@ filled(s, m):
 found(m, p):
     return first(q[1] for q in m
         if q[0] = p)
+```
+
+The examples call these functions. `xs` is a `List<int>`, `n` an `int`, `w` an `i64` and `f` a `fn(int) int`.
+
+```gloss-part
+fn same<T any>(x: T) T
+fn most<T ~int | ~i64 | ~f64>(a: T, b: T) T
+fn both<A, B any>(a: A, b: B) (A, B)
+fn all<T any>(xs: ...T) List<T>
+fn each<T, U any>(xs: List<T>, f: fn(T) U) List<U>
+fn first<S ~List<E>, E any>(s: S) E
+fn size<S ~List<E>, E any>(s: S) int
+fn zero<T any>() ?T
+fn back<A, B any>(a: A) ?B
+fn key<K comparable>(k: K) int
+fn blank<T any>(f: fn(T) int)
+fn use(f: fn(List<int>) int)
 ```
 
 `m` is a list of pairs, a type parameter and the type that is found for it. It is empty at first. A pair is only ever added, and never changed. The pieces speak in this order:
@@ -154,7 +171,7 @@ paramOf(c, s, a, k):
     return paramAt(s, k)
 ```
 
-The arguments can be named, spread, or the results of one call, as [the page on arguments](arguments.md) has them. Here each form becomes the same list. `k` is the place of the next value. A spread tuple gives one triple for each of its elements, and moves `k` by as many. The third part is there if nobody has to look: for the elements of a tuple, for `:n`, and for the value on the left of a pipeline. It is `Invalid` for a name that does not exist. Then the type parameter becomes `Invalid` too, and nothing more is said of it.
+The arguments can be named, spread, or the results of one call, as [the page on arguments](arguments.md) has them. Here each form becomes the same list. `k` is the place of the next value. A spread tuple gives one triple for each of its elements, and moves `k` by as many. The third part is there if nobody has to look: for the elements of a tuple, for `:n`, and for the value on the left of a pipeline. It is `Invalid` for a name that does not exist.
 
 ## Learning
 
@@ -259,9 +276,8 @@ arrows(s, ps, m):
 blind(v, t, s, m):
     f <- under(t)
     if f is not Signature: return false
-    for i from 0 to len(v.params) - 1:
-        if i < len(f.params)
-                and not written(v, i)
+    for i from 0 to len(f.params) - 1:
+        if not written(v, i)
                 and any(found(m, p) = none
                     and names(f.params[i]
                     .typ, p)
@@ -280,7 +296,7 @@ An arrow function is not peeked at. It is checked for good, with what is known o
 - If the result type that is expected still has an unknown parameter, the body decides, and a body that gives no value makes the result `void`. That is why `each(xs, x => { save(x); })` is a `List<void>`. If the result is known, the body is compared with it, and the arrow function has this result.
 - If no function type is expected, as in `same(x => x)`, a parameter without a written type is an error there: `cannot infer the type of the arrow function's parameter: write it`.
 
-If a parameter of the arrow function has no written type, and the expected one is not known, the function is **blind**. Its body cannot be checked, and the call is stuck there. `written` looks at the parameters from `i` on, because in `(a, b: int) => a` the type after `b` is meant for both.
+If a parameter of the arrow function has no written type, and the expected one is not known, the function is **blind**. Its body cannot be checked, and the call is stuck there. `written` looks at the parameters from `i` on, because in `(a, b: int) => a` the type after `b` is meant for both. An arrow function may leave out its last parameters, `x => 1` for an `fn(T, U) int`. It says nothing of their types either, so `blind` goes through the parameters that are expected.
 
 {{check callsch-says}}
 | In a function | What the checker says |

@@ -46,6 +46,7 @@ The tables have a program for each cause, and other programs show the same. The 
 | `_ = back<int>(1);` | accepted | `cannot infer B: nothing here says what it is; write the type arguments` |
 | `_ = Box(nil);` | accepted | `nil doesn't say what T is: write the type arguments` |
 | `blank(x => 1);` | accepted | `cannot infer T from the arguments: write the type arguments` |
+| `fn two<T, U any>(x: T, f: fn(T, U) int) {} fn g() { two(1, x => 1); }` | accepted | `cannot infer U from the arguments: write the type arguments` |
 | `_ = each(xs, (x => x + 1));` | `cannot use x + 1 (value of type int) as struct {} value in arrow function result` | accepted |
 | `_ = each(xs, (x => zork));` | `cannot use (x => zork) (value of type fn(x: int)) as fn(int) struct {} value in argument to each` `undefined: zork` | `undefined: zork` |
 | `_ = each(xs, (x: string) => "a");` | accepted | `cannot use (x: string) => "a" (value of type fn(x: string) string) as fn(int) string value in argument to each` |

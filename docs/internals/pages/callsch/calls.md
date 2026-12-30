@@ -69,7 +69,7 @@ calling(c, x, hint):
         for a in c.args:
             if inner(a.value)
                     is not ArrowFn:
-                look(a)
+                look(a, none)
         return invalid()
     if x.object is Func:
         x <- special(c, x)
@@ -98,16 +98,16 @@ calling(c, x, hint):
         return y
     return value(optionOf(y.type))
 
-look(a):
+look(a, t):
     if a.known /= none: return none
     if a.value /= none:
-        expr(a.value, none)
+        expr(a.value, t)
     else if findName(a.label) = none:
         error(a.label, "undefined",
             a.label)
 
 lookAll(as):
-    for a in as: look(a)
+    for a in as: look(a, none)
 
 inner(e):
     if e is ParenExpr:
@@ -140,7 +140,7 @@ The callee is looked at with `called` true, so that `x.count()` finds the method
 | `_ = near?.left();` | accepted |
 | `_ = unknown(1, unknown2);` | `undefined: unknown` `undefined: unknown2` |
 
-The last row shows why `lookAll` is there. Even if the callee is wrong, the arguments are looked at, with nothing expected of them. Their mistakes are found in the same run, and a variable that is used only there [[counts as used => 2.13]]. The same goes for every later step that gives up a call before its arguments have been looked at. An argument without a value is [the short form `:n`](arguments.md#in-order), and only the name can be wrong in it.
+The last row shows why `lookAll` is there. Even if the callee is wrong, the arguments are looked at, with nothing expected of them unless something is known. Their mistakes are found in the same run, and a variable that is used only there [[counts as used => 2.13]]. The same goes for every later step that gives up a call before its arguments have been looked at. An argument without a value is [the short form `:n`](arguments.md#in-order), and only the name can be wrong in it.
 
 **An [[opaque type]] that is a function** cannot be called outside of its package. `Iterator` is one. In this case arrow functions among the arguments are left out, in parentheses or not. Without a type for their parameters they would only add a message.
 
