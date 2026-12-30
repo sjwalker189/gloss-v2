@@ -3707,8 +3707,8 @@ the compiler then works each out from the arguments, from the type
 the result is wanted as, and from the results of arrow functions
 passed to it. A struct's are worked out from the fields given, and a
 variant's from the type expected. What cannot be worked out must be
-written. Some may be written and the rest worked out, `pair<int>(1, "a")`;
-more than there are type parameters is an error.
+written. Some may be written and the rest worked out, `pair<int>(1, "a")`
+or `pair<int, _>(1, "a")`; more than there are type parameters is an error.
 
 Without a call, `first<string>` is the function for that type as a
 value, and so is a method's, `v.convert<int>`. Where a function type is
