@@ -28,8 +28,8 @@ The last two columns have a part of what is said, or of what the declarations co
 | 6 | `type A<T> = S<T>; struct S<T I<A<T>>> {} interface I<T> {}` | `type S<T I<invalid>> struct` | `invalid recursive type A: an alias` |
 | 7 | `fn f(a: (Map<int, int>)) {}` | `fn f (a: (Map<int, int>,))` | `fn f (a: Map<int, int>)` |
 | 8 | `fn f(a: int<3>) {}` | accepted | `3 is not a type` |
-| 8 | `struct Box<T> { x: T } fn f(a: Box<int, 3>) {}` | accepted | `3 is not a type` `Box takes 1 type argument, not 2` |
-| 9 | `fn f(a: any<int>, b: void<int>) {}` | accepted | `any is not a generic type` `void is not a generic type` |
+| 8 | `struct Box<T> { x: T } fn f(a: Box<int, 3>) {}` | accepted | `3 is not a type` and `Box takes 1 type argument, not 2` |
+| 9 | `fn f(a: any<int>, b: void<int>) {}` | accepted | `any is not a generic type` and `void is not a generic type` |
 | 10 | `type D<T D> = int;` | accepted | `D needs type arguments: D<T>` |
 | 11 | `struct A { pub _: int, _: int }` | `A's fields _ and _ differ only in the case of the first letter` | accepted |
 | 12 | `struct Vec<N const int> { x: Array<int, N> } impl Vec<3> { fn d(self) {} }` | `method Vec.d self ()` | `extension d (self: Vec<3>)` |
@@ -50,7 +50,7 @@ The last two columns have a part of what is said, or of what the declarations co
 | 3 | A star, then a list | A name that a star has given at some time gives way to the package's own, even if a list has given it since. The compiler goes through all names of stars, and not through those that are still a star's. |
 | 4 | Two spellings | What is no type is in the export data twice, as `E` and as `e`. A star enters both, so `e` is found where nobody has declared it, and the `text` of `std.ui.html` clashes with the `Text` of `std.ui.tui`. A name of the prelude in the wrong case is found in the same way: for `fn f(a: some)` the compiler says `write Some, not some` and then `some is not a type`. |
 | 5 | Arguments before the type | The compiler asks for the constant parameters of a type first, and has the type worked out afterwards. If it is new at that moment, it has none, and the `3` is dropped, as in fault 8. `need` has to come first, in [`nameType`](../resolve/written.md#names). |
-| 6 | All at once | Whoever names a type has it worked out whole, with its fields. If one of these fields comes back to the start, what is not ready yet is `Invalid`, and nobody says so. In the same way an alias for a union that is not ready becomes a member of another union, and is not taken apart. [The page on the order](../resolve/order.md#why-not-all-at-once) has the reason. In the fourth row the program is wrong and the compiler silent, and in the last it is right and the steps refuse it. |
+| 6 | All at once | Whoever names a type has it worked out whole, with its fields. If one of these fields comes back to the start, what is not ready yet is `Invalid`, and nobody says so. In the same way an alias for a union that is not ready becomes a member of another union, and is not taken apart. [The page on the order](../resolve/order.md#why-not-all-at-once) has the reason. Of its five programs the fourth is wrong and the compiler silent, and the last is right and the steps refuse it. |
 | 7 | A comma inside | A type in parentheses is a tuple if there is a comma anywhere in its text. |
 | 8 | An argument that is no type | If no parameter of the type is a constant one, an argument that is an expression is dropped without a word, and not counted. |
 | 9 | Names without parameters | Only declared types, basic types and type parameters are asked whether they are generic. `any`, `void` and `comparable` are none of these, and take any arguments. |
@@ -61,6 +61,16 @@ The last two columns have a part of what is said, or of what the declarations co
 | 14 | Types in braces | Whoever goes through the types that a type is [written with](../resolve/circles.md#aliases) does not look into a struct or an interface written in place. An alias that is made of itself in this way is not found, nor is an instance that grows. A program that uses the `A` of the second row makes the compiler take memory until there is none. |
 | 15 | Instances are looked into | The walk makes [the fields of an instance](../resolve/circles.md#instances) and goes on in them. If an instance leads to itself, or to ever larger ones, the walk has no end: it ends in a stack overflow, takes all memory, or gets slower with each step and is still at work when somebody stops it. With `value` before `next` the first row is accepted. When a struct is finished the compiler also asks whether a field is an array, and this brings the second row, before anybody has looked for aliases. The answer is kept with the instance, too. So an instance can have a field that has been cut from its generic type, and in a program that is wrong anyway another type is reported than by the steps. |
 | 16 | A list with two owners | `A` and `F` have one record. While the compiler goes through the embedded types for `A`, it takes `F` out for `F`. Then it writes back the list that it has kept for `A`, and `F` is in it again. |
+
+## A program without an end
+
+Fault 15 can also look like a compiler that has stopped. When this page was written, `glossc` was still at work on the first of these after 20 seconds, with less than 4 GB of memory. Each instance of `H` that it looks into has an argument twice as large as the one before. The steps come to an end, and the message is that of [the search for growing instances](../resolve/growing.md).
+
+{{check resolvepage-ends}}
+| A package | The steps |
+| --- | --- |
+| `struct Link<T> { to: ?*T } struct H<T, U> { b: Link<H<(T, T), U>>, c: U } enum D { A, X(H<int, D>) }` | `variant D.X boxed (H<int, D>)` and `instances without end: T is (T, T) here` |
+| `enum G<T, U> { A, B(Link<G<struct { a: T }, U>>), C(U) } struct Link<T> { to: ?*T } enum D { A, X(G<int, D>) }` | `variant D.X boxed (G<int, D>)` and `instances without end: T is struct { a: T } here` |
 
 ## What both do
 

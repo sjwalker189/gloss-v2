@@ -269,6 +269,7 @@ is held to is in the last column.
 | `resolvepage-messages` | check | the short name of a message, the message with its words in capitals to be filled in, and a sample | the checker; the packages made at random bring no message that is not there |
 | `resolvepage-binds` | check | a file, a name, and what the file's imports give it | the checker, and the steps of the page |
 | `resolvepage-faults` | check | the number of a fault, a package, and a part of what the compiler and what the steps say or have of it, or "accepted" | `glossc` run by itself, and the steps; with the one fault they have to give what the checker gives. Every number has a row |
+| `resolvepage-ends` | check | a package on which the compiler does not come back, and a part of what the steps say or have | the steps |
 | `resolvepage-held` | check | a package, a generic type of it, and the type parameters that it holds by value | the steps |
 | `resolvepage-boxed` | check | a program or package of the tree, and its boxed variants | the checker, for the whole library and the programs that test the compiler |
 | `resolveplaces-table` | check | a directory of the page's example, an import written there, and the import path | `gloss list`, and the steps of the page |
