@@ -61,7 +61,11 @@ fit(x, t, at, place):
             return none
         q <- opaqueIn(x.type)
         if q /= none
-                and u is not Interface:
+                and u is not Interface
+                and not (u is Union
+                    and any(identical(m,
+                        x.type)
+                    for m in u.members)):
             error(at, "used as another",
                 closed(x.type, q), t,
                 place)
@@ -219,7 +223,7 @@ A constant that becomes a `T` has to fit every type that the parameter `T` may b
 A type that is declared with `opaque` is an **[[opaque type]]**. It can be used everywhere, but made in its own package only. `Iterator` is one: underneath it is a function, but a program must not call it, nor pass a function of its own for one. Three things could break this, and each is refused outside of the package:
 
 - a value of another type where the opaque one is expected, be it one with the same type underneath,
-- an opaque value where another type is expected, except an interface, which hides nothing new,
+- an opaque value where another type is expected, except an interface, which hides nothing new, and a union that has the opaque type itself,
 - making one: `T(...)`, `T.Variant`, `{...}` or a tuple where a `T` is expected, and a call of a value whose type is an opaque function type. The first and the last belong to [[2.11]].
 
 `opaqueIn(t)` is the package of the declared type `t`, if it is another one than `current` and has marked the type, and `none` otherwise. An alias is looked through. For an instance the mark is that of the generic type. The package's [[export data]] says which of its types are opaque.

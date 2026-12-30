@@ -480,6 +480,8 @@ noValue(t):
         return say("no zero", t)
     what <- "a pointer"
     if isResult(p): what <- "a Result"
+    else if under(p) is Chan:
+        what <- "a channel"
     else if under(p) is Union:
         what <- text(p)
             + ", a union without nil"

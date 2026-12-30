@@ -961,6 +961,35 @@ that it leaves without one is not affected by the first three.
   value: `first<*int>` is an error if `first` returns `T()` for an empty
   list. Return a `?T`. `val v, ok = m[k]` with `v` read where `ok` is true
   makes nothing.
+- **Types of the standard library that only it can make** are
+  [opaque](reference.md#opaque-types) now. `var g: sync.Guarded<int>;`
+  crashed where `g` was used, and `var re: regex.Regex;`, `fs.File()` (which
+  was the standard input) and the like did, or waited for ever, or
+  encrypted with an empty key. Call the function that makes one,
+  `sync.guard(0)`, and where it comes later hold a `?regex.Regex`. In place
+  of `var re: regex.Regex; match regex.compile(s) { Ok(r) => re = r, ... }`
+  write `val re = match regex.compile(s) { Ok(r) => r, ... };`. They are:
+  `sync`'s `Guarded`, `Atomic`, `AtomicInt`, `Lazy`, `Limit`, `Scope`, `Task`
+  and `Case`; `io`'s `BufferedReader`, `BufferedWriter` and `PipeWriter`;
+  `net`'s `Conn`, `Listener` and `UdpSocket`; `http`'s `Request`, `Socket`,
+  `Takeover` and `TestServer`; `fs.File`, `process.Child`, `regex.Regex`,
+  `sql.Db`, `sql.Tx`, `log.Memory`, `compress.Writer`, `time.Zone`,
+  `time.ZonedDateTime`, `testing.F`, `testing.B` and the prelude's `Stream`;
+  and the keys, ciphers, hashes and connections of `crypto`. In `std.ui`:
+  `Signal`, `Memo`, `Key`, `Runtime` and `Owner`, and the `App`s, elements and
+  nodes. A `sync.Channel<T>` has no zero value either: `sync.Channel<T>()`
+  makes one.
+- **`json.decode` and the other decoders** (`toml`, `csv`, `config`, `cli`)
+  give an error for a type with a field that no document gives, since it is
+  private or has the tag `"-"`, and that has no zero value: `at: *T`. It
+  was a pointer to nothing. Make it a `?*T`, or decode into a struct without
+  it. A union is an error too: an object with `V1` and `V2` was taken for
+  one. `regex.captures` panics for such a field.
+- **`cmp.or`** takes one argument at least.
+- **`sync.mapAll`** in a cancelled context calls its function for the
+  elements that are left, too. It returned a list with zero values for them.
+- New: a value of an opaque type may go into a union that has the type, and
+  be converted to an interface.
 - **A list that gets shorter** (`pop`, `removeAt`, `removeRange`, `retain`,
   `compactBy`, `clear`) leaves an element, and no pointer to nothing, in
   the places that it gives up, for a second list that still has them. What

@@ -899,7 +899,8 @@ the type, hold, pass and compare its values, read its `pub` fields and
 call its `pub` methods, but they cannot:
 
 - construct it, `T(...)`, `{...}` or a tuple where a `T` is expected, or
-  convert to or from it;
+  convert to or from it (but it goes into an interface, and into a
+  union that has it, as any value does);
 - declare a variable of it without a value, or leave out a field of
   it when constructing a struct that holds one (its zero value is the
   package's to make);
@@ -1118,10 +1119,11 @@ The default of a struct's field is no part of the struct's zero value:
 element of `make(List<Options>, 2)` and `m[k]` of a missing key all hold
 zeros. `Options()` has the defaults ([Structs](#structs)).
 
-A pointer `*T`, a `Result` and a union without `nil` have no zero
-value, and nor has a struct, array or tuple that holds one, an enum
-whose first variant does, and an [opaque type](#opaque-types) outside
-its package. Wherever a program would come by a value of such a type
+A pointer `*T`, a `sync.Channel`, a `Result` and a union without `nil`
+have no zero value, and nor has a struct, array or tuple that holds one,
+an enum whose first variant does, and an [opaque type](#opaque-types)
+outside its package, as many of the standard library are
+(`sync.Guarded`, `regex.Regex`, `net.Conn`): their functions make them. Wherever a program would come by a value of such a type
 that nothing gave it, it is refused:
 
 - a variable or a named result without a value. Only a local variable
