@@ -80,6 +80,29 @@ struct Piece {
 	value: ?ast.Expr,
 	param: types.Type,
 	known: ?types.Type,
+	// looked is set if the argument has been peeked at with nothing
+	// expected of it, and typ is what that found.
+	looked: bool,
+	typ: ?types.Type,
+}
+
+// An Alone is what a peek at the one argument of a call found, if it is a
+// call too: its results may be the arguments (results). It isn't looked at
+// again for its type alone, or the calls in it would be 2^n times.
+struct Alone {
+	looked: bool,
+	typ: ?types.Type,
+}
+
+impl Alone {
+	// results returns the types of the results of g in f(g()), if they are
+	// f's arguments.
+	fn results(self) ?List<types.Type> {
+		if val tt, ok = self.typ.unwrap(types.Invalid).(*types.Tuple); ok {
+			return Some(tt.elems);
+		}
+		return None;
+	}
 }
 
 // A Learned is what is found out of the type arguments of a call: the
@@ -88,20 +111,6 @@ struct Piece {
 struct Learned {
 	sig: *types.Signature,
 	arrows: List<(int, Operand)>,
-}
-
-// A Peek is what peek found of an expression, and what the answer depends
-// on besides the expression and the type expected of it.
-struct Peek {
-	hint: ?types.Type,
-	typ: ?types.Type,
-	scope: *types.Scope,
-	fctx: ?*FuncCtx,
-	called: bool,
-	ownSecond: bool,
-	owns: int,
-	fixed: int,
-	narrowed: List<(string, types.Type)>,
 }
 
 impl Checker {
@@ -192,7 +201,7 @@ impl Checker {
 	// own mistakes and for what it uses: with the type t expected, if one
 	// is known.
 	fn look(&self, a: CallArg, t: ?types.Type) {
-		if a.known.isSome() {
+		if a.known.isSome() || self.guessing() {
 			return;
 		}
 		match a.value {
@@ -243,8 +252,9 @@ impl Checker {
 			return invalid();
 		}
 		var arrows: List<(int, Operand)>;
+		val alone = if self.guessing() && len(sig.tparams) == 0 { Alone(looked: false, typ: None) } else { self.aloneArg(c, sig) };
 		if len(sig.tparams) > 0 {
-			match self.inferred(c, sig, hint) {
+			match self.inferred(c, sig, alone, hint) {
 				Some(l) => {
 					sig = l.sig;
 					arrows = l.arrows;
@@ -252,10 +262,13 @@ impl Checker {
 				None => return invalid(),
 			}
 		}
+		if self.guessing() {
+			return if c.piped && self.miscounted(c, sig) { invalid() } else { results(sig) };
+		}
 		if labels > 0 {
 			return self.byName(c, sig, arrows);
 		}
-		if val Some(ts) = self.resultsAsArgs(c, sig) {
+		if val Some(ts) = alone.results() {
 			return self.ofSeveral(c, sig, ts);
 		}
 		if spreads {
@@ -361,6 +374,9 @@ impl Checker {
 	// what an arrow function was found to be while the type arguments were
 	// looked for.
 	fn give(&self, a: CallArg, t: types.Type, place: string, arrow: ?Operand) {
+		if self.guessing() {
+			return;
+		}
 		match a.value {
 			Some(v) => {
 				if val Some(x) = a.known {
@@ -463,22 +479,16 @@ impl Checker {
 		return results(sig);
 	}
 
-	// resultsAsArgs returns the types of the results of g in f(g()), if
-	// they are f's arguments.
-	fn resultsAsArgs(&self, c: Calling, sig: *types.Signature) ?List<types.Type> {
-		if len(c.args) != 1 || len(sig.params) < 2 || c.args[0].known.isSome() {
-			return None;
-		}
-		if val Some(v) = c.args[0].value {
-			if val Call(_) = v {
-				if val Some(t) = self.peek(v, None) {
-					if val tt, ok = t.(*types.Tuple); ok {
-						return Some(tt.elems);
-					}
+	// aloneArg peeks at g() in f(g()), where f takes several arguments.
+	fn aloneArg(&self, c: Calling, sig: *types.Signature) Alone {
+		if len(c.args) == 1 && (len(sig.params) > 1 || sig.variadic) && c.args[0].known.isNone() {
+			if val Some(v) = c.args[0].value {
+				if val Call(_) = v {
+					return Alone(looked: true, typ: self.peek(v, None));
 				}
 			}
 		}
-		return None;
+		return Alone(looked: false, typ: None);
 	}
 
 	// ofSeveral matches the results of a call, of the types ts, with the
@@ -604,10 +614,10 @@ impl Checker {
 	// constraints and the expected result; arrow functions are then checked
 	// with the parameter types known so far, and their results complete the
 	// inference. None: something is not found, which it has reported.
-	fn inferred(&self, c: Calling, sig: *types.Signature, hint: ?types.Type) ?Learned {
+	fn inferred(&self, c: Calling, sig: *types.Signature, alone: Alone, hint: ?types.Type) ?Learned {
 		var m: Map<*types.TypeParam, types.Type> = {};
 		var at: List<int> = [];
-		val ps = self.pieces(c, sig, &at);
+		val ps = self.pieces(c, sig, alone, &at);
 		self.learnAll(sig, ps, m, hint);
 		val arrows = match self.learnArrows(c, sig, ps, at, m) {
 			Some(done) => done,
@@ -668,14 +678,14 @@ impl Checker {
 
 	// pieces returns what the arguments of c may say, and in at the places
 	// of the arguments they come from (-1: none has it for its own).
-	fn pieces(&self, c: Calling, sig: *types.Signature, at: *List<int>) List<Piece> {
+	fn pieces(&self, c: Calling, sig: *types.Signature, alone: Alone, at: *List<int>) List<Piece> {
 		var ps = make(List<Piece>, 0, len(c.args));
 		val n = len(sig.params);
 		val add = (i: int, v: ?ast.Expr, t: types.Type, known: ?types.Type) => {
-			ps.push(Piece(value: v, param: t, known: known));
+			ps.push(Piece(value: v, param: t, known: known, looked: alone.looked, typ: alone.typ));
 			at.push(i);
 		};
-		if val Some(ts) = self.resultsAsArgs(c, sig) {
+		if val Some(ts) = alone.results() {
 			for k, t in ts {
 				if val Some(pt) = paramAt(sig, k) {
 					add(-1, None, pt, Some(t));
@@ -749,7 +759,8 @@ impl Checker {
 				if val ast.Expr.Arrow(_) = ast.unparen(v) {
 					continue;
 				}
-				t = self.peek(v, expectedOf(p.param, fromHint));
+				val want = expectedOf(p.param, fromHint);
+				t = if p.looked && want.isNone() { p.typ } else { self.peek(v, want) };
 			}
 			if val Some(t) = t {
 				// (A generic function's value: its own type parameters say
@@ -821,95 +832,49 @@ impl Checker {
 	// peek returns the type of the value e, with the type hint expected of
 	// it, and leaves nothing behind: no error, no record.
 	//
-	// The arguments of a call are peeked at and then checked, and so are
-	// those of a call among them each time: 2^n times, n calls deep. So what
-	// a peek found is kept until the outermost call is checked. An answer is
-	// taken again only for the same expression, expecting the same type,
-	// where nothing has changed that a type can depend on: the scope (which
-	// is another one each time an arrow function or an arm is checked, and
-	// whose names before e, a part of a statement, are all declared), what
-	// the function around returns, and what is narrowed.
+	// The arguments of a call are peeked at and then checked. If the peek
+	// checked them so too, those of a call n calls deep would be looked at
+	// 2^n times. But what type a call gives never depends on whether its
+	// arguments fit: so while nothing is recorded they are looked at only
+	// as far as inference asks (guessing), each once, and nothing has to be
+	// remembered of a peek.
 	fn peek(&self, e: ast.Expr, hint: ?types.Type) ?types.Type {
-		val key = self.keyOf(e.syntax());
-		val narrowed = self.narrowings();
-		val fixed = len(self.unnarrowable);
-		if val Some(ps) = self.peeked.get(key) {
-			for p in ps {
-				if p.scope == self.scope && p.fctx == self.fctx && p.called == self.inCallee && p.ownSecond == self.ownSecond && p.owns == len(self.ownCalls) && p.fixed == fixed && sameHint(p.hint, hint) && sameNarrowings(p.narrowed, narrowed) {
-					return p.typ;
-				}
-			}
-		}
+		return self.peeking(() => self.expr(e, hint));
+	}
+
+	// peeking returns the type of the value that look finds.
+	fn peeking(&self, look: fn() Operand) ?types.Type {
 		val before = len(self.diags);
 		val recording = self.recording;
 		self.recording = false;
 		// (A call ends narrowings, when it is made.)
-		val nils = if len(self.nilNarrow) == 0 { List<(string, NilNarrowing)>([]) } else { self.nilNarrow.entries().collect() };
-		val scope, fctx, called, second, owns = self.scope, self.fctx, self.inCallee, self.ownSecond, len(self.ownCalls);
-		val x = self.expr(e, hint);
-		for n in nils {
+		val narrowed = if len(self.nilNarrow) == 0 { List<(string, NilNarrowing)>([]) } else { self.nilNarrow.entries().collect() };
+		val x = look();
+		for n in narrowed {
 			self.nilNarrow[n.0] = n.1;
 		}
 		self.recording = recording;
 		if len(self.diags) > before {
 			self.diags = self.diags.take(before).collect();
 		}
-		val t = if x.isValid() && x.isValue() { Some(x.typ) } else { None };
-		if self.callDepth > 0 {
-			val p = Peek(hint: hint, typ: t, scope: scope, fctx: fctx, called: called, ownSecond: second, owns: owns, fixed: fixed, narrowed: narrowed);
-			self.peeked[key] = append(self.peeked.get(key).unwrap(nil), p);
+		if recording && len(self.found) > 0 {
+			self.diags.push(...self.found);
+			self.found = nil;
 		}
-		return t;
+		return if x.isValid() && x.isValue() { Some(x.typ) } else { None };
+	}
+
+	// guessing reports whether only the type of what is checked is asked
+	// for. (Which function a call by a name of predecls is of depends on
+	// the errors of its arguments.)
+	fn guessing(&self) bool {
+		return !self.recording && len(self.predecls) == 0;
 	}
 
 	// peekName is peek for :l, the value of the name l.
 	fn peekName(&self, l: cst.SyntaxToken) ?types.Type {
-		val before = len(self.diags);
-		val recording = self.recording;
-		self.recording = false;
-		val x = self.shorthand(l);
-		self.recording = recording;
-		self.diags = self.diags.take(before).collect();
-		return if x.isValid() && x.isValue() { Some(x.typ) } else { None };
+		return self.peeking(() => self.shorthand(l));
 	}
-
-	// narrowings returns what is narrowed here, in the order of the names.
-	fn narrowings(&self) List<(string, types.Type)> {
-		var out: List<(string, types.Type)>;
-		if len(self.nilNarrow) + len(self.pathNarrow) == 0 {
-			return out;
-		}
-		for k, n in self.nilNarrow {
-			out.push((k, n.typ));
-		}
-		for k, t in self.pathNarrow {
-			out.push((":" + k, t));
-		}
-		out.sortBy((a, b) => strings.compare(a.0, b.0));
-		return out;
-	}
-}
-
-fn sameNarrowings(a: List<(string, types.Type)>, b: List<(string, types.Type)>) bool {
-	if len(a) != len(b) {
-		return false;
-	}
-	for i, x in a {
-		if x.0 != b[i].0 || x.1 != b[i].1 {
-			return false;
-		}
-	}
-	return true;
-}
-
-// sameHint reports whether a and b, types expected of one expression, are
-// the same.
-fn sameHint(a: ?types.Type, b: ?types.Type) bool {
-	return match (a, b) {
-		(Some(x), Some(y)) => x == y || types.identical(x, y),
-		(None, None) => true,
-		_ => false,
-	};
 }
 
 // lookedAt returns what the k-th argument was found to be, if arrows has it.
