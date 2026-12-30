@@ -1,63 +1,13 @@
 title: What each entry says
-tab: Entries, name by name
+tab: Form of the entries
 chapter: 2.18
-place: 2
+place: 3
 need: Required, but for the scopes of bodies, which nobody reads.
-search: Which names of a Gloss program are in the checker's table uses, which in defs and which in neither, what an object says there, what a pattern leaves behind, which node has the entry of a test's variable, of type arguments and of a conversion, what is in the scope of a body, how a table is written as text, and which questions belong to other chapters.
+search: What an object says in the Gloss checker's tables uses and defs, when a val is a constant there, which node has the entry of a test's variable and of a conversion, what is in the scope of a body, how a table is written as text, and which questions belong to other chapters.
 
-{{dump info defs in running/methods.gl :: glossStatic_Point :: glossStatic_Pair +2 | fn glossStatic_Point_origin, fn glossStatic_Pair_of | A part of [the program with methods](hidden.md). It declares the methods `move`, `name` and `label` too, and they are not in the table.}}
+{{dump info uses in running/methods.gl :: xs :: xs +3 | glossExt_dropFirst_1_1 | A few entries of `main` in [the program with methods](hidden.md): a variable, and the function that its method is.}}
 
-A table is right if it has the right entries, at the right places, with the right values. [The page before](tables.md) has the places for `types`. This one has them for the other tables, and says what the values are. The rules for names and for scopes are held to every name and every body of the library, the front end and the programs that test the compiler: 265,000 names, and 7,200 bodies.
-
-## Names
-
-A name in the source is in `defs`, in `uses`, or in neither, and never in both. In the first table are the names of all this:
-
-{{check info-names}}
-| What | A file | In `defs` | In `uses` | In neither |
-| --- | --- | --- | --- | --- |
-| a declaration of the package. `init` has an entry each time. `_` has none | `struct P {} enum E { A } type T = P; const C = 1; var v = C; var _ = C; fn init() {} fn f() {}` | `P`, `E`, `T`, `C`, `v`, `init`, `f` | `C` | `A`, `P`, `_` |
-| a set of functions, but not its members | `fn a(x: int) {} fn b(x: string) {} fn set = { a, b }` | `a`, `b`, `x`, `set` | | `int`, `string`, `a`, `b` |
-| a static function and an extension method. Own methods and those of an interface have none, but the parameters of all four have one | `struct P {} impl P { fn s(a: int) {} fn m(self, b: int) {} } impl int { fn e(self, c: int) {} } interface I { fn i(self, d: int); }` | `P`, `s`, `a`, `b`, `e`, `c`, `I`, `d` | | `int`, `P`, `m`, `i` |
-| a parameter of a function, also `_` and that of an `fn` literal. **A parameter of an arrow function has none**, and neither has one of a function type, of a variant, or a result with a name | `enum E { A(p: int) } fn f(_: int, g: fn(q: int)) (r: int) { val h = fn(s: int) {}; val k = (t: int) => {}; h(1); k(1); 1 }` | `E`, `f`, `_`, `g`, `h`, `s`, `k` | `h`, `k` | `A`, `p`, `int`, `q`, `r`, `t` |
-| a `val`, a `var`, a type in a function, and the names of a `for`. `_` has an entry after `var _: T` or `val _: T` alone | `fn f(xs: List<int>) { type T int; val a = 1; var _: int = a; val _ = a; for i, _ in xs { _ = i; } }` | `f`, `xs`, `T`, `a`, `_`, `i` | `List`, `a`, `xs`, `i` | `int`, `_` |
-| a name that a pattern makes, `...rest` too | `fn f(o: ?int, xs: List<int>) { match xs { [a, ...r] => { _ = (a, r); }, _ => {} } if val Some(n) = o { _ = n; } }` | `f`, `o`, `xs`, `a`, `r`, `n` | `List`, `xs`, `a`, `r`, `o`, `n` | `int`, `_`, `Some` |
-
-In `uses` are these:
-
-{{check info-names}}
-| What | A file | In `defs` | In `uses` | In neither |
-| --- | --- | --- | --- | --- |
-| a name that is an expression, unless it is a variant or `_`. `self` is one. So is a type before a dot or a `(`, if nothing in `<>` follows it | `struct P { x: int } impl P { fn m(self) P { self } } fn f(p: P) { val q: ?P = None; _ = (q, p, P(x: 1)); }` | `P`, `f`, `p`, `q` | `self`, `q`, `p`, `P` | `P`, `x`, `int`, `m`, `_`, `None` |
-| after a dot a method, a static function, an extension method, and all that belongs to a package | `import std.fmt; struct P { x: int } impl P { fn m(self) {} fn s() {} } impl int { fn e(self) {} } fn f(p: P) { p.m(); P.s(); p.x.e(); fmt.println(); }` | `P`, `s`, `e`, `f`, `p` | `p`, `m`, `P`, `s`, `e`, `fmt`, `println` | `std`, `fmt`, `P`, `x`, `int`, `m` |
-| after a dot none: a field, the number of a part, a variant, a limit of a number, and a method after a type | `enum E { A } struct P { x: (int, int) } impl P { fn m(self) {} } fn f(p: P) { _ = (p.x.0, E.A, int.Max); val g = P.m; g(p); }` | `E`, `P`, `f`, `p`, `g` | `p`, `E`, `int`, `P`, `g` | `A`, `P`, `x`, `int`, `m`, `_`, `Max` |
-| in a type: `List`, `Map` and `Array` before `<`. No other type, and no package | `import std.text; struct B<T> { v: T } fn f(a: List<int>, b: B<Map<string, int>>, c: text.Builder) {}` | `B`, `f`, `a`, `b`, `c` | `List`, `Map` | `std`, `text`, `T`, `v`, `B`, `string`, `int`, `Builder` |
-| in `<>`: a constant, and a type parameter that is one | `const L = 3; struct V<N const int> { a: Array<int, N> } fn f(v: V<L>) {}` | `L`, `V`, `f`, `v` | `Array`, `N`, `L` | `N`, `a`, `int`, `V` |
-| a function of this package or the prelude before `<>`, if the parser took it for a type | `fn Make<T>(x: T) T { x } fn f() { _ = Make<int>(1); _ = Some<int>(2); }` | `Make`, `x`, `f` | `x`, `Make`, `Some` | `T`, `_`, `int` |
-| before `:` a constant that is an index of a list or an array. No key of a map, no field, and no parameter's name | `struct P { x: int } const K = 1; fn f(n: int) { val a: List<int> = {K: 5}; val m: Map<string, int> = {K: 5}; f(n: 1); _ = (a, m, P(x: 1)); }` | `P`, `K`, `f`, `n`, `a`, `m` | `List`, `K`, `Map`, `f`, `a`, `m`, `P` | `x`, `int`, `string`, `K`, `n`, `_` |
-| `:n` for `n: n`, and `n` alone in an object | `struct P { n: int } fn f(n: int) { f(:n); val p: P = {n}; _ = p; }` | `P`, `f`, `n`, `p` | `f`, `n`, `p` | `n`, `int`, `P`, `_` |
-
-`import std.fmt` has no entry in either table, and neither have labels, the word `self` among the parameters, and what follows an `@`. A name in a type of another package leaves no trace in the tables: the node's type says all of it. For a method after a type, `P.m`, the node has its function type `fn(P)`, and whoever writes the unit has to look the method up again.
-
-{{check info-names}}
-| What | A file | In `defs` | In `uses` | In neither |
-| --- | --- | --- | --- | --- |
-| in a pattern: a constant, and the enum before a variant. The variant itself is not | `const K = 1; enum E { A(int) } fn f(e: E) { match e { E.A(K) => {}, .A(_) => {} } }` | `K`, `E`, `f`, `e` | `e`, `E`, `K` | `A`, `int`, `E`, `_` |
-| but not the enum if the value is of a union | `enum E { A } fn f(v: ?(E \| int)) { match v { Some(E.A) => {}, _ => {} } }` | `E`, `f`, `v` | `v` | `A`, `E`, `int`, `Some`, `_` |
-| a type in an arm of a `match` on a union is not | `struct P {} fn f(u: int \| P) { match u { int => {}, P => {} } }` | `P`, `f`, `u` | `u` | `int`, `P` |
-| **a type in an arm of `match typeof` is**, with the package before it, but not what stands in `*`, `<>` or a function type | `struct P {} fn f(u: any) { match typeof(u) { int => {}, P => {}, List<P> => {}, *P => {}, _ => {} } }` | `P`, `f`, `u` | `typeof`, `u`, `int`, `P`, `List` | `any`, `P`, `_` |
-
-What a name in a pattern means is a question of [[2.15]]. In these tables a name can be in two columns if it stands at several places.
-
-### Where a function is replaced
-
-In three cases the object in `uses` is not the one that the name was found to be, but the one that is called: for a [set of functions](../types/objects.md#the-records) the member that fits, for a name that is a function of the package and of the language [[the one that is meant => 2.2]], and in `sync.spawn` of a block without a value the function `spawnVoid`. The entry in `types` has the type of that function.
-
-{{check info-gives}}
-| A file | Table | Entries |
-| --- | --- | --- |
-| `fn a(x: int) {} fn b(x: string) {} fn set = { a, b } fn f() { set(1); set("s"); }` | `uses` | `token set -> fn a: fn(x: int)`, `token set -> fn b: fn(x: string)` |
-| `import std.sync; fn f() { sync.spawn(() => {}); }` | `uses` | `token spawn -> fn spawnVoid: fn(f: fn()) sync.Task<struct {}> of gloss/std/sync` |
+A table is right if it has the right entries, at the right places, with the right values. [The first page](tables.md) has the places for `types`, and [the second](names.md) those for `uses` and `defs`. This one has them for the other tables, and says what the values are.
 
 ## What an object says
 
@@ -87,43 +37,10 @@ Only methods are treated so. A function, a static function and an extension meth
 | `fn f() { val n: i8 = 1; val a: any = 3; val e = -n; _ = (a, e); }` | `defs` | `token n -> const n: i8`, `token a -> val a: any`, `token e -> const e: i8` |
 | `impl int { fn grow(&self) {} } fn f() { val k = 5; k.grow(); val j = 5; _ = &j; }` | `defs` | `token k -> val k: int`, `token j -> val j: int` |
 | `fn f() { var n = 1; val m = n; val t = (1, 2); if val k = 3; k > n { _ = (m, t); } }` | `defs` | `token n -> var n: int`, `token m -> val m: int`, `token t -> val t: (int, int)`, `token k -> const k: untyped int` |
+| `fn f() { if val k = 3 { _ = k; } }` | `defs` | `token k -> val k: int` |
 | `fn f(xs: List<int>) { for i, x in xs { _ = i + x; } }` | `defs` | `token xs -> var xs: List<int>`, `token i -> var i: int`, `token x -> var x: int` |
 
 The conditions are three: the value is a constant, the type is basic or made from a basic one, and [nothing takes the address](../operands/changing.md) of the name. In the fifth row `k.grow()` and `&j` do. In `if val k = 3 { ... }` the `k` belongs to a pattern, and is a `val`. Parameters and the variables of a `for` are `var` in the record although a parameter cannot be assigned to.
-
-## Patterns
-
-{{check info-patterns}}
-| What the pattern is | A file | The pattern | Its entries |
-| --- | --- | --- | --- |
-| a variant, with parts or without | `enum E { A, B(int) } fn f(e: E) { match e { A => {}, E.B(n) => { _ = n; } } }` | `E.B(n)` | `variants E 1`, `uses type E` |
-| a name | `enum E { A, B(int) } fn f(e: E) { match e { A => {}, E.B(n) => { _ = n; } } }` | `n` | `defs val n: int` |
-| a literal. It has the type of the value that it is compared with | `fn f(n: u8) { match n { 1 => {}, _ => {} } }` | `1` | `types Constant u8 = 1` |
-| a literal that is compared with an interface or a type parameter has its default type | `fn f(a: any) { match a { 1 => {}, _ => {} } }` | `1` | `types Constant int = 1` |
-| and with a union it keeps its own, and has a conversion. For a constant that has a type itself this is `ToUnion` | `fn f(o: ?(int \| string)) { match o { Some(1) => {}, _ => {} } }` | `1` | `types Constant untyped int = 1`, `implicit FromUntyped untyped int to int \| string` |
-| the name of a constant. The same three cases | `const K = 1; fn f(n: u8) { match n { K => {}, _ => {} } }` | `K` | `types Constant u8 = 1`, `uses const K: untyped int` |
-| a constant that is [[worked out when the program starts => 2.9]] | `struct P { n: int } const K = P(n: 1); fn f(p: P) { match p { K => {}, _ => {} } }` | `K` | `uses val K: P` |
-| a type that is a name, on a union | `fn f(u: int \| string) { match u { int => {}, string => {} } }` | `int` | `types TypeExpr int` |
-| a type that is written otherwise, on a union. The type inside the pattern has an entry | `fn f(u: *int \| string) { match u { *int => {}, string => {} } }` | `*int` | |
-| several types on a union, with a guard. Without a guard they have one each | `fn f(u: int \| string, b: bool) { match u { int \| string if b => {}, _ => {} } }` | `int` | |
-| a type, after `typeof` | `fn f(u: any) { match typeof(u) { *int => {}, _ => {} } }` | `*int` | `types TypeExpr *int` |
-| `nil` on a union | `fn f(u: int \| nil) { match u { int => {}, nil => {} } }` | `nil` | `types Value untyped nil`, `implicit FromUntyped untyped nil to int \| nil` |
-| `nil` after `typeof` | `fn f(u: int \| nil) { match typeof(u) { int => {}, nil => {} } }` | `nil` | |
-| `_`. The same goes for `\|`, tuples, lists, `...` and `name:`, whose parts have their own | `fn f(n: int) { match n { _ => {} } }` | `_` | |
-
-`Some(x)` for the result of [[`recover()` => 2.11]] has no entry either, as that is no `Option` but any value or `nil`.
-
-After `val`, `if val` and `for val` the node of a name alone is a `NameExpr` and no pattern. Then the rule is a little different:
-
-{{check info-gives}}
-| A file | Table | Entries |
-| --- | --- | --- |
-| `const K = 1; fn f(n: int) { if val K = n {} }` | `types` | `NameExpr K -> Constant untyped int = 1` |
-| `struct P { n: int } const K = P(n: 1); fn f(p: P) { if val K = p {} }` | `types` | `NameExpr K -> Variable P` |
-| `struct P { n: int } const K = P(n: 1); fn f(p: P) { if val K = p {} }` | `uses` | `token K -> val K: P` |
-| `enum E { A } fn f(e: E) { if val A = e {} }` | `variants` | |
-
-A constant is an ordinary expression there, and has the entry of one, also if it is worked out at the start. A variant alone leaves nothing at all. The later stage sees that the name is in no table, and finds the variant by the type of the value.
 
 ## Tests, conversions, type arguments
 
@@ -137,6 +54,7 @@ What a test shows is a question of [[2.16]]. This is where the answer stands:
 | `fn f(u: int \| string) { if u is int && u > 1 { _ = u; } }` | `implicits` | `IfStmt if u is int && u > 1 { _ = u; } -> val u: int`, `BinaryExpr u is int && u > 1 -> val u: int` |
 | `fn f(u: int \| *int \| bool) { match u { int if true => {}, *int => {}, int \| bool => {} } }` | `implicits` | `MatchArm int if true => {} -> val u: int`, `MatchArm *int => {} -> val u: *int` |
 | `fn f(a: any) { match typeof(a) { int => {}, bool \| string => {}, nil => {}, _ => {} } }` | `implicits` | `MatchArm int => {} -> val a: int` |
+| `fn f(a: any, b: int \| string) { var x = a; match typeof(x) { int => {}, _ => {} } var u = b; if u is int {} match u { int => {}, string => {} } }` | `implicits` | `MatchArm int => {} -> var x: int`, `IfStmt if u is int {} -> var u: int`, `MatchArm int => {} -> val u: int`, `MatchArm string => {} -> val u: string` |
 | `fn f(u: int \| string) { for u is int { break; } if !(u is int) { return; } }` | `implicits` | |
 | `struct N { next: ?*N } fn f(n: ?*N) { if n == None { return; } _ = n.next; }` | `narrowed` | `NameExpr n -> Option<*N>` |
 
@@ -156,7 +74,7 @@ A conversion stands at the node that is converted, by the rules of [`fit`](../op
 | `fn f(p: *int) ?*int { p }` | `implicit` | `NameExpr p -> ToOption *int to Option<*int>` |
 | `fn f(xs: List<int>) { _ = (xs).first(); }` | `implicit` | `ParenExpr (xs) -> ToCollection List<int> to List<int>` |
 
-`...xs` has the entry of `xs`, with its mode. [The types for type parameters](tables.md#type-arguments) are on the page before.
+`...xs` has the entry of `xs`, with its mode. [The types for type parameters](tables.md#type-arguments) are on the first page.
 
 ## The scope of a body
 
@@ -220,7 +138,7 @@ An object is a word, its name, `: ` and its type, and its place:
 
 ## What other chapters decide
 
-These two pages say where an entry stands and what it is made of. Which *type* it has is worked out by the rules of the whole part. For a program of your own you need this besides, and nothing else:
+The pages of this chapter say where an entry stands and what it is made of. Which *type* it has is worked out by the rules of the whole part. For a program of your own you need this besides, and nothing else:
 
 | Entry | What has to be known | Where |
 | --- | --- | --- |

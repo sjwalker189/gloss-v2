@@ -332,7 +332,7 @@ For lists and maps it is alike. The prelude declares `List<T>` and `Map<K, V>` w
 
 ## What is written down
 
-The checker makes two tables that later stages read. **uses** has for the token of each name that was looked up the object that was found, and **defs** for the token of each declaration the object that it made. The key is the file and the [number of the token](../tree/tree.md#walking). Where a type is written, the entry of the node in a third table says it, and most names in it are in neither. [A page of the last chapter](../methods/entries.md#names) has the rule for every name.
+The checker makes two tables that later stages read. **uses** has for the token of each name that was looked up the object that was found, and **defs** for the token of each declaration the object that it made. The key is the file and the [number of the token](../tree/tree.md#walking). Where a type is written, the entry of the node in a third table says it, and most names in it are in neither. [A page of the last chapter](../methods/names.md) has the rule for every name.
 
 Some code is looked at twice, an arrow function for example, first to find its type and then again. Each time its scope and its objects are new. The later result replaces the earlier in both tables, so in the end they agree.
 

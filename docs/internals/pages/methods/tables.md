@@ -13,7 +13,7 @@ The checker has worked out that `s` is the variable of the loop, that `area` is 
 
 What goes out of the checker is `Info`, the [[package with its scope => 2.2]], and the messages. If there was a mistake the tables have gaps, and only an editor reads them then.
 
-This page has the tables, their keys, and the nodes that have a type on record. [The next](entries.md) goes through the other tables name by name and says what each entry looks like, and [the last](program.md) has all tables of the running program.
+This page has the tables, their keys, and the nodes that have a type on record. [The next](names.md) says which names are in `uses` and `defs`, [the third](entries.md) what each entry looks like, and [the last](program.md) has all tables of the running program.
 
 ## The key
 
@@ -46,7 +46,7 @@ The tree is not changed. An entry is found by the node or the token that it is a
 | `scopes` | `Block` |
 | `extSels` | `FieldExpr` |
 
-`types` has one for [nearly every expression and type](#nodes-without-a-type) and for [some patterns](entries.md#patterns), and `implicit` for expressions, and constants in patterns, that are converted. [Which names](entries.md#names) are in `uses` and `defs` is on the next page. `defaultBodies` and `defaultStubs` have functions as their keys, and `predeclared` has names.
+`types` has one for [nearly every expression and type](#nodes-without-a-type) and for [some patterns](names.md#patterns), and `implicit` for expressions, and constants in patterns, that are converted. [The next page](names.md) says which names are in `uses` and `defs`. `defaultBodies` and `defaultStubs` have functions as their keys, and `predeclared` has names.
 
 What they say, and who asks:
 
@@ -88,7 +88,7 @@ What they say, and who asks:
 - **A variant is in `variants` and not in `uses`.** `Some`, `Ok` and `Err` are an exception outside of the prelude: they are functions there, and in `Some(1)` the name is in `uses`. `None` is in `variants`, and so is `Some(x)` as a pattern.
 - **A type, where one is written**, is in `types` by its node, and its name is in no table but for a few exceptions.
 
-[The next page](entries.md#names) has the rule for every name.
+[The next page](names.md) has the rule for every name.
 
 ## When entries are made
 
@@ -124,7 +124,7 @@ A later stage that finds no entry stops with an error of the compiler. So it mat
 
 The head of a `for` has a node `RangeExpr` around what comes after `in`. It has no entry either, and its child has one.
 
-Patterns are no expressions, and [the next page](entries.md#patterns) has them.
+Patterns are no expressions, and [the next page](names.md#patterns) has them.
 
 ## Type arguments
 
@@ -180,6 +180,6 @@ If you write the front end alone, you may merge tables as you like: `variants` w
 
 ## How to test your own
 
-[The next page](program.md) has all tables of the running program. Print yours in the same form, sort the lines, and compare. Then test the nine sentences on every file that your checker takes, for they find a node that was forgotten faster than any comparison.
+[The last page](program.md) has all tables of the running program. Print yours in the same form, sort the lines, and compare. Then test the nine sentences on every file that your checker takes, for they find a node that was forgotten faster than any comparison.
 
 What counts in the end is what comes out of the next stage. Two checkers may differ in an entry that nobody reads.
