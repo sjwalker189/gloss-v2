@@ -1,9 +1,33 @@
-title: What the checker says of expressions
+title: Messages, faults, and how to test
 tab: Messages on expressions
 chapter: 2.10
 place: 7
-need: Required.
-search: S
+need: Required. The table of words is for looking up.
+search: All messages of the Gloss checker on expressions, by the names that the pseudocode uses, how an operand is described in them, the words that the pages on expressions take from other chapters, what the compiler does wrongly, and how to test your own checker of expressions.
+
+The pseudocode of this chapter names a message and does not write it out. The texts are here. ‹1› is the first thing that follows the name in `error` or `say`, ‹2› the second, and so on.
+
+A hole is filled in by what is given:
+
+| Given | What stands in the message |
+| --- | --- |
+| a node or a token | its text, as it is in the program. A line break and the white space around it become one space |
+| a type | [[the type as text => 2.1]] |
+| `local(t)` | the same, without the name of the package that is checked |
+| a constant | [[its short form => 2.9]] |
+| a reason | what `assignable` or `fits` has returned |
+| a package | its name |
+
+`operand(x)` is a description, for "cannot use n (variable of type int)":
+
+| The operand | Its description |
+| --- | --- |
+| has an untyped type | `untyped int constant`, also for `nil` and for `1 << n` |
+| `Constant` with another type | `constant of type u8` |
+| `Variable` | `variable of type int` |
+| anything else | `value of type int` |
+
+## The messages
 
 {{check operands-messages}}
 | Name | Text |
@@ -16,10 +40,10 @@ search: S
 | generic value | `‹1› is a generic function, and nothing here says what ‹2› is: write its type arguments (‹1›<...>)` |
 | blank | `cannot use _ as a value` |
 | undefined | `undefined: ‹1›` |
-| beyond the default | `constant ‹1›: nothing gives ‹2› another type here` |
+| beyond default | `constant ‹1›: nothing gives ‹2› another type here` |
 | nil of no type | `nothing here says what type this nil is of: write the type` |
 | mismatched | `mismatched types ‹1› and ‹2›` |
-| mismatched, why | `mismatched types ‹1› and ‹2›: ‹3›` |
+| mismatch, why | `mismatched types ‹1› and ‹2›: ‹3›` |
 | clears bits | `mismatched types ‹1› and ‹2›: ‹3› (to clear bits, write &^ ‹4›)` |
 | not defined | `operator ‹1› not defined on ‹2›` |
 | T without == | `operator ‹1› not defined on ‹2›, which may be ‹3›: constrain it, ‹4› comparable` |
@@ -42,7 +66,7 @@ search: S
 | is without a union | `is tests which type a union holds, and ‹1› has type ‹2›: for an interface value, write match typeof(v) { T => ... }` |
 | no nil in it | `nil is not one of the union's types` |
 | not in it | `‹1› is not one of the union's types` |
-| no Option before ?. | `cannot use ?. on ‹1› (‹2›): not an Option` |
+| no Option for ?. | `cannot use ?. on ‹1› (‹2›): not an Option` |
 | no element | `‹1› has no element ‹2›` |
 | private field | `‹1› is a private field of ‹2›` |
 | private method | `‹1› is a private method of ‹2›` |
@@ -67,7 +91,7 @@ search: S
 | try an Option | `? of an Option returns None from the function, which returns ‹1›, not an Option: match on the value, or give it a default with ??` |
 | try a Result | `? returns the ‹1› from the function, which returns ‹2›: it must return a Result or an error` |
 | another failure | `? would return this ‹1› from the function, which returns ‹2›: its failure is a ‹3›` |
-| no Option before ?? | `cannot use ?? on ‹1› (‹2›): not an Option` |
+| no Option for ?? | `cannot use ?? on ‹1› (‹2›): not an Option` |
 | no default | `cannot use ‹1› (‹2›) as the default of ‹3› (‹4›): want ‹5› or ‹6›` |
 | type in brackets | `Gloss writes type arguments in <>` |
 | no value for a key | `‹1›: ‹2› has no zero value, so a missing key has no value; use Map(‹3›).get(‹4›)` |
@@ -95,10 +119,10 @@ search: S
 | spread in no struct | `‹1› in a value of type ‹2›: only a struct value takes a spread here` |
 | map as another | `cannot use map literal as ‹1› value` |
 | struct as another | `cannot use struct value as ‹1› value` |
-| no such field | `‹1› has no field ‹2›` |
+| no field | `‹1› has no field ‹2›` |
 | field without a name | `‹1› names no field: a struct value's fields are all named (name: value) or all in the struct's order` |
 | too many fields | `too many values in struct value: ‹1› has ‹2›` |
-| private to its package | `‹1› is a private field of ‹2›: only package ‹3› can set it` |
+| field not ours | `‹1› is a private field of ‹2›: only package ‹3› can set it` |
 | spread no struct | `cannot spread ‹1› (‹2›) in ‹3›: it isn't a struct` |
 | spread, wrong type | `field ‹1› has type ‹2›, want ‹3› (set it after the spread: ‹1›: ...)` |
 | spread over it | `field ‹1› has type ‹2›, want ‹3›: the spread sets it after ‹1›: (set it after the spread)` |
@@ -111,7 +135,7 @@ search: S
 | cannot use | `cannot use ‹1› (‹2›) as ‹3› value in ‹4›` |
 | cannot use, why | `cannot use ‹1› (‹2›) as ‹3› value in ‹4›: ‹5›` |
 | nil as a pointer | `nil is not a pointer: a pointer that may be absent is Option<‹3›>` |
-| no member holds it | `cannot use ‹1› as ‹2› value in ‹3›: none of its types can hold it` |
+| no type for it | `cannot use ‹1› as ‹2› value in ‹3›: none of its types can hold it` |
 | own type | `cannot use ‹1› (‹2›) as ‹3› value in ‹4›: the constant has type ‹5› there` |
 | generic as another | `‹1› is a generic function, and ‹2› doesn't say what ‹3› is: write its type arguments (‹1›<...>)` |
 | constant as opaque | `‹1›, so the constant ‹2› can't become one here` |
@@ -123,11 +147,13 @@ search: S
 | address of a type | `& of a type` |
 | address of a function | `cannot take the address of ‹1›: it is a function, not a variable` |
 | no address | `cannot take the address of ‹1›: ‹2›` |
-| address in a constant | `cannot take the address of ‹1›: ‹2› is a constant, and a pointer to it could change it` |
-| address of a constant | `cannot take the address of ‹1›: ‹2› is a constant: point to a variable that has its value (var v = ‹2›; then &v)` |
+| into a constant | `cannot take the address of ‹1›: ‹2› is a constant, and a pointer to it could change it` |
+| constant has none | `cannot take the address of ‹1›: ‹2› is a constant: point to a variable that has its value (var v = ‹2›; then &v)` |
 | method of a value | `cannot call &self method ‹1› on ‹2›: it isn't a variable` |
 | method of the prelude | `cannot call &self method ‹1› on ‹2›: ‹3›` |
 | method that changes | `cannot call ‹1› (an &self method) on ‹2›: ‹3›` |
+
+These texts are parts of others, which `say` puts into a hole:
 
 {{check operands-messages}}
 | Name | Text |
@@ -143,3 +169,72 @@ search: S
 | a byte of a text | `a string's bytes don't change` |
 | in a map | `‹1› is a map's value, not a variable: change a copy of it, and store that in the map` |
 | a value | `‹1› is a value, not a variable` |
+
+[The page with every diagnostic](../ref/diagnostics.md) has a sample for each, and those of the other chapters.
+
+## Words from other chapters
+
+| Word | What it gives | Where |
+| --- | --- | --- |
+| `basic(K)` | the one record of the basic type of the kind `K`. `basic(Invalid)` is the type of what is wrong | [[2.1]] |
+| `under(t)`, `unalias(t)`, `param(t)` | the type under `t`; `t` without aliases; whether it is a type parameter | [[2.4]] |
+| `untyped(t)`, `default(t)` | whether `t` is the type of an untyped constant or of `nil`; the type that it becomes | [[2.3]] |
+| `identical(a, b)`, `assignable(v, t)` | whether the types are one; `ok` or the reason why not | [[2.3]] |
+| `withoutEq(t)`, `noZero(t)` | the part of `t` that has no `==`, or `none`; whether it has no zero value | [[2.3]] |
+| `members(c)`, `isMember(t, u)` | the types that a constraint lists; whether `t` is one of the union `u` | [[2.5]], [[2.3]] |
+| `lookup(t, n)`, `findMethod(t, n)` | a `Field` with `field` and `pointer`, a `Method` with `method` and `pointer`, or `none` | [[2.5]] |
+| `fieldNamed(s, n)` | the field `n` of the struct `s`, or `none`; in another spelling if there is none with this one | [[2.5]] |
+| `isOption(t)`, `isResult(t)`, `iterated(t)` | whether `t` is the prelude's `Option`, its `Result`; the `T` of its `Iterator<T>`, or `none` | [[2.3]] |
+| `optionOf(t)`, `optionPointer(t)` | `Option<t>`; the `*T` of a `?*T`, or `none` | [[2.4]], [[2.3]] |
+| `carrier(t)` | the prelude's type with the methods of `t`, for a pointer to a list or a map a pointer to it, or `none` | [[2.2]] |
+| `instance(sig, args)` | the signature with these arguments for its first type parameters, which are taken away | [[2.4]] |
+| `withReceiver(t, m)`, `constructor(t, v)`, `ofParams(t)` | the signatures of a method and of a variant; a generic type with its own parameters as arguments | [the page on fields](parts.md#variants) |
+| `static(t, n)`, `added(e, x, called)`, `addedChanges(t, n)` | the static function `n` of `t`; the operand of an added method; whether one of the name takes `&self` | [[2.17]] |
+| `valueOf(e)`, `formOf(v)`, `whole(v)`, `zero(v)`, `negative(v)`, `count(v)` | a literal's value; its form; whether it is a whole number, is 0, is below 0; the whole number, up to 2^64 - 1 | [[2.9]] |
+| `calc(op, a, b, w)`, `turned(op, v, t)`, `inverted(v)` | the value of an operator; of one before its operand; of `^v` | [[2.9]] |
+| `fits(v, t)`, `member(u, t, v)`, `limit(t, n)` | `ok` or the reason; the place of the type in the union `u` that a constant of the type `t` becomes; `Min` and `Max` | [[2.9]] |
+| `find(e, called)`, `findName(n)`, `exported(p, n)` | the object of a name here, or `none`; the same for a token; the object of a package | [[2.2]] |
+| `typeOf(e)` | the type that is written at the node | [[2.7]] |
+| `narrowed(e)`, `armType(e)` | the `*T` that a test has made of a `?*T`; the type of a path in an arm of `match typeof(...)`, or `none` | [[2.16]] |
+| `open(t)`, `ofGeneric(x, t, at, place)` | whether `t` has a type parameter that is still to be found; the instance of a generic function | [[2.12]] |
+| `isParam(o)`, `isLocal(o)`, `constParam(o)` | whether `o` is a parameter or `self`; whether it is the `val` of a function; the type of a constant parameter, or `none` | [[2.2]] |
+| `legacy`, `shrunk`, `tasks`, `corePath(p)`, `basePath(p)`, `goNamedPath(p)` | what holds for the package that is checked, or for the path `p` | [the page on paths](../ref/path-rules.md) |
+
+In the page on paths `legacy` is the column "`nil` pointers", `shrunk` the opposite of "Go's features", `tasks` is "Tasks", `goNamedPath` "Go's names", and `basePath` "Base layer".
+
+## What the compiler does wrongly
+
+The pseudocode does what the compiler does, except in the row on `items`. An implementation should do better:
+
+{{check diagnostics}}
+| Program | What the compiler says | What is right |
+| --- | --- | --- |
+| `fn f(n: int, r: f64) { val z = [n, r]; _ = z; }` | accepted | "cannot use r": each element has to fit the first. The program turns 2.7 into 2 |
+| `struct P { x: int } fn f(m: Map<string, P>) *P { &m["a"] }` | accepted | the address of a map's value is refused, like that of its field |
+| `fn f<T ~u16 \| ~u8>() T { 300 }` | accepted | 300 is compared with both types. As a `u8` it is 44 |
+| `struct P { at: *int, n: int } fn f() P { val p: P = {n: 1}; p }` | accepted | "missing field at": the pointer has no value. `P(n: 1)` is refused |
+| `fn f(k: int) { if 2 == match k { 1 => 1, _ => 2 } {} }` | `cannot use 1 (untyped int constant) as bool value` | accepted: the comparison says nothing about its operands |
+| `struct B { items: List<fn() int> } impl B { pub fn items(self) int { 3 } } fn f(b: B) int { b.items[0]() }` | `cannot index fn() int` | accepted: `items` is not what is called. `(b.items[0])()` works |
+| `fn f<T ~int \| ~f64>(x: T) T { ^x }` | accepted | "needs an integer". The back end refuses it, for the instance with `f64` |
+| `fn f(a: Array<int, 3>) { a[:][0] = 1; }` | accepted | the array of a parameter is not sliced, for the slice can change it |
+| `fn save() {} fn f() { _ = save().x; }` | `type invalid type has no field or method x` | "save() has no value" |
+| `fn f(x: int) int { ~x }` | accepted | that is right, but the compiler then stops with "the unary operator ~ not written yet". `^x` works |
+
+## How to test your own
+
+The best test is the compiler's own record. Take a file, and let your checker print for each node its place, mode, type and constant. This is the same list for the running program:
+
+{{dump types area | r * r, w * h | The expressions of `area` as the compiler has them on record.}}
+
+The site's generator makes it with `check.checkPackage`, as [the plan of tests](../plan/order.md) describes, and `gen/dumps.gl` can print it for any program. The conversions are in the table `Info.implicit`.
+
+Four sorts of input find most mistakes:
+
+1. **Real files.** They have no errors, and test that you accept what is right, with the right types. Give your checker the types of all calls and of all names, and it needs no other chapter.
+2. **One statement for each pair of types.** For every operator, two operands of all types that you have. Most are wrong, and the message says which rule has refused them.
+3. **The same expression with an expected type and without.** A hint that is dropped or handed on wrongly shows only so.
+4. **Left sides.** Paths of three steps from a variable, a parameter, a `val` and a constant, over fields, elements, pointers and calls. Each of them once before `=`, after `&`, and before a method with `&self`.
+
+If two messages differ only in their place, the operand was right and the node was not: an error in an operator stands at the operator, one in a value at the value's first byte.
+
+The pages of this chapter are tested in the same way. The check of the site runs their pseudocode on nine packages of the tree, some 80,000 expressions, and on 12,000 statements that are made at random, most of them wrong, and compares operands, constants, conversions, variants and messages with the compiler's. What it leaves out are the arguments of generic calls, whose expected types belong to [[2.12]].

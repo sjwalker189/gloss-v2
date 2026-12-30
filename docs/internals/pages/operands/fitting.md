@@ -3,9 +3,19 @@ tab: Implicit conversions
 chapter: 2.10
 place: 5
 need: Required.
-search: S
+search: What the Gloss checker does where a value meets the type of its place: the cases before and after assignable, the implicit conversions to interfaces, unions, Option, pointers and iterators and the table that records them, how an untyped constant is tested against its place, and opaque types.
 
-```pseudo | One.
+```operands-steps | Three values in places with a wider type. Each keeps its own type on record; that it becomes another is noted beside it.
+any <- n
+int | string <- word
+?*Pen <- q
+```
+
+`double(n)` gives an `int` to an `int`, and nothing has to happen. `fmt.println(n)` gives it to an `any`. There the value must take its type along, or nobody could print it later. The program does not say so. The checker does: it notes at the node of `n` that this `int` becomes an `any`. Such a note is an **[[implicit conversion]]**.
+
+The question is asked in every place that has a type: a declaration with one, `=`, `return`, an argument, a field, an element, a key. All of them call one procedure with the operand, the type of the place, the node for the message, and the name of the place.
+
+```pseudo | The operand x comes to a place of the type t. place is a few words for the message, such as "declaration".
 fit(x, t, at, place):
     bad <- basic(Invalid)
     if x.mode = Invalid
@@ -69,12 +79,22 @@ fit(x, t, at, place):
         return none
     changed(at, x, t)
     holds(x, t, at, place)
+```
 
-closed(t, p):
-    if iterated(t) /= none:
-        return say("only a generator", t)
-    return say("only its package", t, p)
+In words:
 
+1. If something is `Invalid`, its message has been given. If `t` holds a type parameter that is [[still to be found => 2.12]], it is compared later.
+2. A constant cannot become an [opaque type](#opaque-types).
+3. A generic function takes its type arguments from the function type that is expected: `ofGeneric`, in [[2.12]].
+4. A constant like `2.0` is a whole number for a place that wants one. `assignable` alone would refuse it.
+5. A value of an enum fits where a pointer to this enum is expected. The rule was made for enums that [[hold themselves => 2.8]], and holds for all. The later stage puts the value into new memory. No other pointer takes a value.
+6. A list fits an `Iterator` of the same elements. `iterated` is the `T` of an `Iterator<T>`.
+7. Opaque types do not mix with others.
+8. `assignable` decides about all that is left, and gives the reason of a refusal: [[2.3]].
+
+The order matters twice. Step 6 has to come before step 7, since `Iterator` is opaque and a list is not one. And step 4 stands before `assignable`, which would say no.
+
+```pseudo | Which of three messages is given, by the name of its row.
 unfit(x, t, why):
     if x.type = basic(UntypedNil)
             and under(t) is Pointer:
@@ -84,7 +104,19 @@ unfit(x, t, why):
     return "cannot use, why"
 ```
 
-```pseudo | Two.
+{{check operands-says}}
+| In `ask` | What the checker says |
+| --- | --- |
+| `val z: Meters = r; _ = z;` | `cannot use r (variable of type f64) as Meters value in declaration` |
+| `val z: error = p; _ = z;` | `cannot use p (variable of type Point) as error value in declaration: Point does not implement error: missing method error` |
+| `val z: *Pen = nil; _ = z;` | `nil is not a pointer: a pointer that may be absent is Option<*Pen>` |
+| `val z: ?int = n; _ = z;` | `cannot use n (variable of type int) as Option<int> value in declaration` |
+| `val z: ?*Pen = q; _ = z;` | accepted |
+| `val z: any = ask; _ = z;` | `ask is a generic function, and any doesn't say what T is: write its type arguments (ask<...>)` |
+
+## The conversions
+
+```pseudo | The note at the node of x, if the two types are not one.
 changed(at, x, t):
     if identical(x.type, t): return none
     u <- under(t)
@@ -99,15 +131,46 @@ changed(at, x, t):
             t)
     else if u is Union:
         convert(at, ToUnion, x.type, t)
-    else if u is Pointer and identical(
-            u.elem, x.type):
-        convert(at, Box, x.type, t)
     else if isOption(t)
             and not isOption(x.type):
         convert(at, ToOption, x.type, t)
 ```
 
-```pseudo | Three.
+`convert` writes the kind and both types into a table, by the node. There are seven kinds:
+
+{{check operands-gives}}
+| Expression | Expected | Mode | Type | Conversion |
+| --- | --- | --- | --- | --- |
+| `1` | `any` | `Constant` | `untyped int` | `FromUntyped` |
+| `1` | `int \| string` | `Constant` | `untyped int` | `FromUntyped` |
+| `n` | `any` | `Variable` | `int` | `ToInterface` |
+| `n` | `int \| string` | `Variable` | `int` | `ToUnion` |
+| `q` | `?*Pen` | `Variable` | `*Pen` | `ToOption` |
+| `xs` | `Iterator<int>` | `Variable` | `List<int>` | `ToSeq` |
+| `1` | `u8` | `Constant` | `untyped int` | |
+| `r` | `f64` | `Variable` | `f64` | |
+
+| Kind | When | What the later stage makes |
+| --- | --- | --- |
+| `FromUntyped` | a constant, or `nil`, where an interface, a union or a type parameter is expected | the value in its default type, or in the member of the union [[that takes it => 2.9]], and then as below |
+| `ToInterface` | a value where an interface is expected | the value with the number of its type |
+| `ToUnion` | a value where a union is expected. The value may itself be a union with fewer types | the value with its [[tag => 3.2]] |
+| `ToOption` | a `*T` where a `?*T` is expected | nothing: the two have the same bits |
+| `Box` | an enum where a pointer to it is expected | new memory, and a pointer to it |
+| `ToSeq` | a list where an iterator is expected | a call of `iter()` |
+| `ToCollection` | the base of `xs.first()`, and a type parameter with one type: [the page before](parts.md#fields-and-methods-of-a-value) | the same value under another type |
+
+A node has one entry at most. An expression that is in parentheses has the note at the node that the place holds, so at the parentheses.
+
+Nothing is noted for a constant that takes a basic type. In `val b: u8 = 1` the node of the 1 keeps the type untyped int, and whoever writes the constant asks the place for its type. Neither is it noted if an interface becomes another one. The later stage compares the types itself there.
+
+`changed` alone is called for the elements of [a tuple](literals.md#tuples). There `fit` has nothing to add, since the tuple as a whole is compared next.
+
+## A constant and its place
+
+`assignable` has compared the kinds of the types only. Whether 300 is a `u8` depends on the number:
+
+```pseudo | Whether the constant in x is a value of t. It is called after the types have been found to fit.
 holds(x, t, at, place):
     if x.const = none
             or not untyped(x.type):
@@ -132,7 +195,7 @@ holds(x, t, at, place):
             error(at, "own type", at, why,
                 t, place, own)
             return none
-        error(at, "no member holds it", at,
+        error(at, "no type for it", at,
             t, place)
         return none
     why <- fits(x.const, own)
@@ -140,3 +203,48 @@ holds(x, t, at, place):
         error(at, "own type", at, why, t,
             place, own)
 ```
+
+A place with an interface gives the constant its default type, which has to hold it. In a union [[the member that takes it => 2.9]] is asked for, and if there is none the message tells why: a type is there and too small, or none is.
+
+{{check operands-says}}
+| In `ask` | What the checker says |
+| --- | --- |
+| `val z: u8 = 300; _ = z;` | `cannot use 300 (300 overflows u8) as u8 value in declaration` |
+| `val z: int = 2.0; _ = z;` | accepted |
+| `val z: int = 2.5; _ = z;` | `cannot use 2.5 (untyped float constant) as int value in declaration` |
+| `val z: any = 1 << 70; _ = z;` | `cannot use 1 << 70 (1180591620717411303424 overflows int) as any value in declaration: the constant has type int there` |
+| `val z: u8 \| string = 300; _ = z;` | `cannot use 300 as u8 \| string value in declaration: none of its types can hold it` |
+| `val z: int \| string = 1 << 70; _ = z;` | `cannot use 1 << 70 (1180591620717411303424 overflows int) as int \| string value in declaration: the constant has type int there` |
+
+For a type parameter `basicOf` gives the first type of its list, and the number is compared with that one alone. With `T ~u16 | ~u8` the constant 300 is accepted as a `T`, and is 44 where `T` is a `u8`. This is a mistake. Compare it with every type, as [the operators do](operators.md#one-type-for-two-operands).
+
+## Opaque types
+
+A type that is declared with `opaque` can be used everywhere, but made in its own package only. `Iterator` is one: underneath it is a function, but a program must not call it, nor pass a function of its own for one. Three things could break this, and each is refused outside of the package:
+
+- a value of another type where the opaque one is expected, be it one with the same type underneath,
+- an opaque value where another type is expected, except an interface, which hides nothing new,
+- making one: `T(...)`, `T.Variant` and a call of a value whose type is an opaque function type. The first and the last belong to [[2.11]].
+
+`opaqueIn(t)` is the package of the declared type `t`, if it is another one than `current` and has marked the type, and `none` otherwise. An alias is looked through. For an instance the mark is that of the generic type. The package's [[export data]] says which of its types are opaque.
+
+```pseudo | How a message about an opaque type begins. p is its package.
+closed(t, p):
+    if iterated(t) /= none:
+        return say("only a generator", t)
+    return say("only its package", t, p)
+```
+
+{{check operands-says}}
+| In `ask` | What the checker says |
+| --- | --- |
+| `val z: Iterator<int> = xs; _ = z;` | accepted |
+| `val z: Iterator<string> = xs; _ = z;` | `Iterator<string> is opaque: a generator makes one (a function returning Iterator<string> whose body yields), so a List<int> can't become one in declaration` |
+| `val z: Iterator<int> = 3; _ = z;` | `Iterator<int> is opaque: a generator makes one (a function returning Iterator<int> whose body yields), so the constant 3 can't become one here` |
+| `val z: any = xs.iter(); _ = z;` | accepted |
+
+## Why the types stay on record
+
+The checker could replace the type of `n` by `any` when it finds the conversion. Then the later stage would see an `any` that is made from nothing, and would have to find out what it was. With the note beside the type, both ends are known. It also keeps the table true to the program: the type of a node is what the expression is, and the conversion belongs to the place.
+
+The conversion could be made without a note, by comparing the two types again. The back end [[does so for ordinary conversions => 3.35]]. But that a list becomes an iterator, or an enum is put into new memory, is a rule of the language, and one place should know it.

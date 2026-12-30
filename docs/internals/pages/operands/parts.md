@@ -3,9 +3,15 @@ tab: Checking selectors
 chapter: 2.10
 place: 3
 need: Required.
-search: S
+search: How the Gloss checker works out x.f, x[i], x[a:b], x?.f, x?, x ?? y and x.(T): what may stand before a dot, a field and a method of one name, private members, variants of an enum, bytes of a string, missing keys of a map, optional chains and the question mark, with pseudocode and messages.
 
-```pseudo | One.
+{{dump types main | fmt.println, Shape.Circle | All expressions of `main` as the checker has them on record. A package before a dot, a type and a variant stand beside ordinary values.}}
+
+A dot joins four different things. In `fmt.println` a package stands before it, in `Shape.Circle` a type, in `p.x` a value, and in `.Circle(1.0)` nothing. What comes after it is looked for in four different places, so the first question is what the operand before the dot is.
+
+## The four sorts of dots
+
+```pseudo | e.base . e.field, or ?. in place of the dot. operand(x) describes an operand for a message.
 field(e, hint, called):
     if e.base = none:
         return dotVariant(e, hint, called)
@@ -21,7 +27,7 @@ field(e, hint, called):
         if x.mode not in
                 [PkgMode, TypeExpr]:
             return error(e.field,
-                "no Option before ?.",
+                "no Option for ?.",
                 e.base, operand(x))
     if x.mode = PkgMode:
         return ofPackage(e, x.object)
@@ -31,7 +37,170 @@ field(e, hint, called):
     return selected(e, x, called)
 ```
 
-```pseudo | Two.
+`settled` is called for its message only: `(1 << 70).toString()` is refused, since the methods of an untyped number are those of its default type. `armType` is for `match typeof(self.state)`: in an arm that names one type, the path `self.state` has it. [[2.16]] notes the paths, and here they are asked for.
+
+### After a package
+
+```pseudo | fmt.println: o is the object of the package's name.
+ofPackage(e, o):
+    n <- code(e.field)
+    m <- exported(o.imported, n)
+    if m = none:
+        return error(e.field,
+            "not in package", o.name, n)
+    if not m.pub and o.imported.gloss:
+        error(e.field, "not pub", n,
+            o.imported.name)
+    return meant(m)
+```
+
+`exported` is the scope of the package. Names without `pub` are found in it only if something public mentions them, as a type of a field for example. All others are "undefined".
+
+### After a type
+
+```pseudo | Shape.Circle, int.Max, Pen.new, (*Pen).take: t is the type before the dot.
+ofType(e, t, hint, called):
+    n <- code(e.field)
+    b <- unalias(t)
+    if b is Basic:
+        v <- limit(b, n)
+        if v /= none:
+            return constant(t, v)
+        s <- static(carrier(b), n)
+        if s /= none: return meant(s)
+        if b.kind in integers():
+            return error(e.field,
+                "no limit, whole", b.name,
+                n)
+        if b.kind in [F32, F64]:
+            return error(e.field,
+                "no limit, float", b.name,
+                n)
+        return error(e.field, "no limit",
+            b.name, n)
+    v <- variant(t, n)
+    if v /= none:
+        return variantAt(e, t, v, hint,
+            called)
+    s <- static(t, n)
+    if s /= none:
+        x <- meant(s)
+        if b is Named
+                and b.targs /= []:
+            x <- x with type:
+                instance(s.sig, b.targs)
+        return x
+    f <- lookup(t, n)
+    if f is Method:
+        if f.method.mut and not
+                byPointer(t, f.method):
+            error(e.field,
+                "receiver is a pointer",
+                n, e.base)
+        return value(
+            withReceiver(t, f.method))
+    if under(t) is Enum:
+        return error(e.field,
+            "no variant", t, n)
+    return error(e.field,
+        "nothing of a type", t, n)
+```
+
+In words, and in this order:
+
+1. A number type has [[its limits => 2.9]], and otherwise the static functions of the private type that [[carries its methods => 2.2]], `int.parse` for example.
+2. An enum has its variants.
+3. A type has its [[static functions => 2.17]]. If the type is an instance, `Cell<int>.of`, its arguments are the first ones of the function. `instance` puts them into the signature and takes these parameters away.
+4. What is left is a method, which becomes a function whose first parameter is the receiver: `Pen.empty` is a `fn(Pen) bool`. A method with `&self` needs a pointer there, so it is `(*Pen).take`. `byPointer` is true if the type is a pointer without a name, or the method lies in an embedded field that is one.
+
+{{check operands-says}}
+| In `ask` | What the checker says |
+| --- | --- |
+| `_ = Pen.empty(pen);` | accepted |
+| `_ = Pen.take;` | `cannot use &self method take as Pen.take: its receiver is a pointer; write (*Pen).take` |
+| `_ = (*Pen).take(q);` | accepted |
+| `_ = Shape.Square;` | `Shape has no variant Square` |
+| `_ = Point.area;` | `Point has no variant, method or static function area` |
+| `_ = f64.Min;` | `f64 has no constant or static function Min: it has Max and SmallestNonzero` |
+| `_ = errors.fresh;` | `undefined: errors.fresh` |
+
+## Variants
+
+```pseudo | .Circle(1.0): the enum is the one that is expected, or the one that an expected pointer leads to.
+dotVariant(e, hint, called):
+    n <- code(e.field)
+    if hint = none:
+        return error(e.field,
+            "no enum expected", n)
+    t <- hint
+    u <- under(hint)
+    if u is Pointer
+            and under(u.elem) is Enum:
+        t <- u.elem
+    if under(t) is not Enum:
+        return error(e.field,
+            "expected is no enum", n,
+            hint)
+    v <- variant(t, n)
+    if v = none:
+        return error(e.field,
+            "no variant", t, n)
+    return variantAt(e, t, v, hint,
+        called)
+```
+
+The pointer is for an enum that holds itself. Its inner values lie [[behind a pointer => 2.8]], and nobody who writes `.Fork(.Leaf, .Leaf)` should have to know that.
+
+```pseudo | The operand of the variant v of the enum t at the node e. v.unit says that it has no fields. t.tparams are the parameters of a generic type, and t.targs the arguments of an instance.
+variantAt(e, t, v, hint, called):
+    p <- opaqueIn(t)
+    if p /= none:
+        error(e, "opaque variant",
+            closed(t, p), v.name)
+        return value(t)
+    n <- unalias(t)
+    if n is Named and n.tparams /= []
+            and n.targs = []:
+        h <- none
+        if hint /= none:
+            h <- unalias(hint)
+        if h is Named and h.targs /= []
+                and h.origin = n:
+            return variantAt(e, hint,
+                variant(hint, v.name),
+                none, called)
+    if v.unit:
+        x <- value(ofParams(t))
+    else:
+        if shrunk and not called
+                and not isOption(t)
+                and not isResult(t):
+            return error(e,
+                "variant as function", e)
+        x <- value(constructor(t, v))
+    chosenVariant(e, ofParams(t), v)
+    return x
+```
+
+A variant without fields is a value of the enum. One with fields is a function that makes a value: `constructor` gives the signature, with the fields as parameters that all may be left out. It may only stand before a call. `Some`, `Ok` and `Err` are the exception, `xs.map(Some)`.
+
+`Maybe.Just(1)` names a generic enum without its argument. If an instance of the same enum is expected, that one is taken. Otherwise `ofParams` gives the enum with its own parameters as arguments, and the call [[finds them => 2.12]]. `chosenVariant` notes which variant the node means, by the number of the variant in the enum. The later stages need it to choose the [[tag => 3.2]].
+
+`opaqueIn` and `closed` are about [types that only their package may make](fitting.md#opaque-types).
+
+{{check operands-says}}
+| In `ask` | What the checker says |
+| --- | --- |
+| `val z: Shape = .Circle(1.0); _ = z;` | accepted |
+| `val z: Shape = Circle(1.0); _ = z;` | accepted |
+| `val z = .Circle(1.0); _ = z;` | `.Circle: no enum type is expected here` |
+| `val z: int = .Circle; _ = z;` | `.Circle: int is not an enum` |
+| `val z: Shape = .Square; _ = z;` | `Shape has no variant Square` |
+| `_ = Shape.Circle;` | `Shape.Circle is a variant with values, not a function: write Shape.Circle(...), or x => Shape.Circle(x) for a function that makes one` |
+
+## Fields and methods of a value
+
+```pseudo | x.f for a value x. digits(n) is the number that the text n is, or none.
 selected(e, x, called):
     n <- code(e.field)
     u <- under(x.type)
@@ -57,7 +226,20 @@ selected(e, x, called):
         return ofMethod(e, x, s.method)
     return added(e, x, called)
         ?? missing(e, x)
+```
 
+`lookup` is [[the search in a type => 2.5]], and gives a `Field`, a `Method` or `none`. Lists, maps, texts and numbers have no methods of their own. `carrier` is the type of the [[prelude => P.1]] that has them: `List<T>` for a list, `IntType` for an `int`. The conversion to it is noted for the base, so that the later stages call the method on a value of the right type. It changes no bit.
+
+`added` looks for [[a method that an impl elsewhere has given the type => 2.17]].
+
+{{check operands-gives}}
+| Expression | Expected | Mode | Type | Conversion |
+| --- | --- | --- | --- | --- |
+| `q.ink` | nothing | `Variable` | `int` | |
+| `pair().1` | nothing | `Variable` | `string` | |
+| `q.empty()` | nothing | `Value` | `bool` | |
+
+```pseudo | Which of a field and a method with one name is meant.
 chosen(t, n, called):
     s <- lookup(t, n)
     if called and s is Field:
@@ -81,7 +263,18 @@ chosen(t, n, called):
                 pointer: under(t)
                     is Pointer)
     return s
+```
 
+`lookup` answers with one of the two. Here the call decides: `b.count` is the field and `b.count()` the method. A field that is a function is called, though, unless it is private and the method is `pub`. `findMethod` and `fieldNamed` find a member [[in either spelling => 2.5]].
+
+{{check operands-says}}
+| The program | What the checker says |
+| --- | --- |
+| `struct B { count: int } impl B { pub fn count(self) int { self.count } } fn f(b: B) int { b.count + b.count() }` | accepted |
+| `import std.time; fn f(t: time.Instant) i64 { t.wall }` | `wall is a private field of time.Instant` |
+| `import std.time; fn f(t: time.Date) i64 { t.days() }` | `days is a private method of time.Date` |
+
+```pseudo | The operand of a field, and of a method with its receiver already in place.
 ofField(e, x, s):
     f <- s.field
     if f.pkg /= none
@@ -118,7 +311,13 @@ function(f):
     return x with object: f
 ```
 
-```pseudo | Three.
+`current` is the package that is checked. `gloss` is false only for packages below the prelude, and `goNamedPath` true for [those that keep Go's names](../ref/path-rules.md); between them nothing is private in this sense.
+
+A field of a parameter is a part of the parameter. If the way to it led through a pointer, it lies elsewhere, and `inParam` ends. `changing` looks at what [a method with `&self`](changing.md#methods-that-change) is called on.
+
+A name that is found in another spelling, `p.X` for `p.x`, is reported in all these places, "write x, not X". The checking goes on with what was found. [[2.5]] has the rule.
+
+```pseudo | If t is a type parameter that stands for one declared type, the type is noted. Then: nothing has the name.
 onlyOne(at, t):
     p <- unalias(t)
     if p is Pointer: p <- p.elem
@@ -147,119 +346,26 @@ missing(e, x):
         x.type, n)
 ```
 
-```pseudo | Four.
-ofPackage(e, o):
-    n <- code(e.field)
-    m <- exported(o.imported, n)
-    if m = none:
-        return error(e.field,
-            "not in package", o.name, n)
-    if not m.pub and o.imported.gloss:
-        error(e.field, "not pub", n,
-            o.imported.name)
-    return meant(m)
+A parameter such as `I Iterator<int>` has only one type that it can be. The methods are those of this type, and the note tells the later stages to use the value as one.
 
-ofType(e, t, hint, called):
-    n <- code(e.field)
-    b <- unalias(t)
-    if b is Basic:
-        v <- limit(b, n)
-        if v /= none:
-            return constant(t, v)
-        s <- static(carrier(b), n)
-        if s /= none: return meant(s)
-        if b.kind in integers():
-            return error(e.field,
-                "no limit, whole", b.name,
-                n)
-        if b.kind in [F32, F64]:
-            return error(e.field,
-                "no limit, float", b.name,
-                n)
-        return error(e.field, "no limit",
-            b.name, n)
-    v <- variant(t, n)
-    if v /= none:
-        return variantAt(e, t, v, hint,
-            called)
-    s <- static(t, n)
-    if s /= none:
-        x <- meant(s)
-        if b is Named and b.targs /= []
-                and len(b.targs)
-                <= len(s.sig.tparams):
-            x <- x with type:
-                instance(s.sig, b.targs)
-        return x
-    f <- lookup(t, n)
-    if f is Method:
-        if f.method.mut and not
-                byPointer(t, f.method):
-            error(e.field,
-                "receiver is a pointer",
-                n, e.base)
-        return value(
-            withReceiver(t, f.method))
-    if under(t) is Enum:
-        return error(e.field,
-            "no variant", t, n)
-    return error(e.field,
-        "nothing of a type", t, n)
-```
+If nothing is found on an `Option` of a pointer, but would be on the pointer, the message advises a test, provided that `path` can name what is to be tested: a name, or names with dots. An [[added method => 2.17]] of the same name that belongs to other types is mentioned at the end of the message, which is left out here.
 
-```pseudo | Five.
-dotVariant(e, hint, called):
-    n <- code(e.field)
-    if hint = none:
-        return error(e.field,
-            "no enum expected", n)
-    t <- hint
-    u <- under(hint)
-    if u is Pointer
-            and under(u.elem) is Enum:
-        t <- u.elem
-    if under(t) is not Enum:
-        return error(e.field,
-            "expected is no enum", n,
-            hint)
-    v <- variant(t, n)
-    if v = none:
-        return error(e.field,
-            "no variant", t, n)
-    return variantAt(e, t, v, hint,
-        called)
+{{check operands-says}}
+| In `ask` | What the checker says |
+| --- | --- |
+| `_ = p.z;` | `p.z undefined (type Point has no field or method z)` |
+| `_ = near.ink;` | `near.ink undefined (type Option<*Pen> has no field or method ink): near may be None; test it first (if near != None { ... }), or unwrap it` |
+| `if near != None { _ = near.ink; }` | accepted |
+| `_ = pair().2;` | `(int, string) has no element 2` |
+| `val z = &pair(); _ = z.0;` | `z.0 undefined (type *(int, string) has no field or method 0)` |
 
-variantAt(e, t, v, hint, called):
-    p <- opaqueIn(t)
-    if p /= none:
-        error(e, "opaque variant",
-            closed(t, p), v.name)
-        return value(t)
-    n <- unalias(t)
-    if n is Named and n.tparams /= []
-            and n.targs = []:
-        h <- none
-        if hint /= none:
-            h <- unalias(hint)
-        if h is Named and h.targs /= []
-                and h.origin = n:
-            return variantAt(e, hint,
-                variant(hint, v.name),
-                none, called)
-    if v.unit:
-        x <- value(ofParams(t))
-    else:
-        if shrunk and not called
-                and not isOption(t)
-                and not isResult(t):
-            return error(e,
-                "variant as function", e)
-        x <- value(constructor(t, v))
-    chosenVariant(e, ofParams(t), v)
-    return x
-```
+The last row shows a gap: a dot looks through a pointer to a struct, but not through one to a tuple.
 
-```pseudo | Six.
+## What may be absent
+
+`near?.ink` is the ink of the pen, if there is one, and `None` if not. So the member is looked up in the type inside, and the result is wrapped again:
+
+```pseudo | x?.f, for a value of type t in the Option before it. optionOf(t) is the prelude's Option of it.
 chained(e, t, called):
     n <- code(e.field)
     x <- selected(e, variable(t, false),
@@ -278,7 +384,11 @@ chained(e, t, called):
     if isOption(x.type):
         return value(x.type)
     return value(optionOf(x.type))
+```
 
+A result that is an `Option` already is not wrapped twice. `x?.f.g` is not a chain: the second dot stands after an `Option`, and needs a `?.` too.
+
+```pseudo | The type inside an Option: of any enum that has the variants Some, with one field, and None.
 inOption(t):
     u <- under(t)
     if u is not Enum: return none
@@ -288,7 +398,38 @@ inOption(t):
             or len(s.fields) /= 1:
         return none
     return s.fields[0].typ
+```
 
+Only the shape of the enum counts here, and not that it is the prelude's.
+
+```pseudo | x ?? y: the value in x, or y.
+coalesced(e):
+    x <- valued(e.lhs, none)
+    if x.mode = Invalid:
+        expr(e.rhs, none)
+        return x
+    t <- inOption(x.type)
+    if t = none:
+        error(e.lhs, "no Option for ??",
+            e.lhs, operand(x))
+        expr(e.rhs, none)
+        return invalid()
+    y <- valued(e.rhs, t)
+    if y.mode = Invalid: return value(t)
+    if isOption(y.type):
+        return value(x.type)
+    if assignable(y.type, t) /= ok:
+        error(e.rhs, "no default", e.rhs,
+            operand(y), e.lhs, operand(x),
+            t, x.type)
+        return value(t)
+    fit(y, t, e.rhs, "?? operand")
+    return value(t)
+```
+
+If `y` is an `Option` as well, the whole is one. That is how `a ?? b ?? 0` works, which [the parser reads](../exprs/operators.md) as `(a ?? b) ?? 0`.
+
+```pseudo | x?, which leaves the function if x holds no value. void is the type without a value, errorType the interface error, and results are the results of the function around, or none if they are not known yet.
 tried(e):
     x <- valued(e.value, none)
     if x.mode = Invalid: return x
@@ -320,15 +461,11 @@ tried(e):
             type: basic(Invalid))
     return error(e, "nothing to try",
         x.type)
+```
 
-errorOf(t):
-    v <- variant(t, "Err")
-    if v = none
-            or variant(t, "Ok") = none
-            or len(v.fields) /= 1:
-        return none
-    return v.fields[0].typ
+`errors.new("a")?` has no value, so it can only be a statement of its own. The tuple is for functions with several results whose last is an error, `(int, error)`.
 
+```pseudo | Whether the function around can return what x? would return: t is the type of the error, or none for a None.
 failure(e, t):
     if results = none: return none
     if results = []:
@@ -349,34 +486,29 @@ failure(e, t):
     if assignable(t, want) /= ok:
         error(e, "another failure", t, r,
             want)
+
+errorOf(t):
+    v <- variant(t, "Err")
+    if v = none
+            or variant(t, "Ok") = none
+            or len(v.fields) /= 1:
+        return none
+    return v.fields[0].typ
 ```
 
-```pseudo | Seven.
-coalesced(e):
-    x <- valued(e.lhs, none)
-    if x.mode = Invalid:
-        expr(e.rhs, none)
-        return x
-    t <- inOption(x.type)
-    if t = none:
-        error(e.lhs, "no Option before ??",
-            e.lhs, operand(x))
-        expr(e.rhs, none)
-        return invalid()
-    y <- valued(e.rhs, t)
-    if y.mode = Invalid: return value(t)
-    if isOption(y.type):
-        return value(x.type)
-    if assignable(y.type, t) /= ok:
-        error(e.rhs, "no default", e.rhs,
-            operand(y), e.lhs, operand(x),
-            t, x.type)
-        return value(t)
-    fit(y, t, e.rhs, "?? operand")
-    return value(t)
-```
+{{check operands-says}}
+| The program | What the checker says |
+| --- | --- |
+| `fn f(x: ?int) ?string { val y = x?; Some("a") }` | accepted |
+| `fn f(x: ?int) int { x? }` | `? of an Option returns None from the function, which returns int, not an Option: match on the value, or give it a default with ??` |
+| `fn f(x: ?int) { _ = x?; }` | `? returns the failure from the function, and this function returns nothing: match on the value, or give it a default with ??` |
+| `fn f(x: Result<int, string>) Result<int, error> { val y = x?; Ok(y) }` | `? would return this string from the function, which returns Result<int, error>: its failure is a error` |
+| `fn f(x: Result<int, string>) ?int { val y = x?; Some(y) }` | `? returns the string from the function, which returns Option<int>: it must return a Result or an error` |
+| `fn f(x: ?int) int { x ?? "a" }` | `cannot use "a" (untyped string constant) as the default of x (variable of type Option<int>): want int or Option<int>` |
 
-```pseudo | Eight.
+## An element
+
+```pseudo | x[i]. stored(e) is true if e is the whole of what an assignment stores into.
 index(e):
     x <- expr(e.base, none)
     if x.mode = Invalid: return x
@@ -408,7 +540,11 @@ index(e):
     if p is Array:
         return variable(p.elem, false)
     return value(basic(U8))
+```
 
+Then come the questions that it asks:
+
+```pseudo | An index or a bound of a slice. It has to be a whole number.
 position(i):
     k <- valued(i, basic(Int))
     if k.mode = Invalid: return none
@@ -420,7 +556,9 @@ position(i):
         if why /= ok:
             error(i, "position too large",
                 why)
+```
 
+```pseudo | Whether t is a text; whether t is a type parameter that may only be a text or a list of bytes; and the type under t, which for a type parameter with one type in its list is the one under that.
 isText(u):
     return u is Basic
         and u.kind in texts()
@@ -444,7 +582,34 @@ coreOf(t):
     return under(t)
 ```
 
-```pseudo | Nine.
+`xs[1.0]` is refused, though `val i: int = 1.0` is accepted. `position` compares a constant with `int` alone: the checker looks neither for a negative one nor for one beyond the end of an array. `xs[-1]` stops the program when it runs.
+
+What comes out depends on where the element lies:
+
+| Before the bracket | The operand | Why |
+| --- | --- | --- |
+| a list | `Variable` | the elements lie behind the list, whoever holds it. So a function may change the elements of a parameter |
+| an array | `Variable`, `inParam` if the array is | the elements are a part of the array |
+| a pointer to an array | `Variable` | what it points to can change |
+| a text | `Value` of type `u8` | bytes of a text never change |
+| a map | `Variable` | so that `m[k] = v` is allowed. [What else is](changing.md#what-has-a-place) is another matter |
+
+Reading a missing key gives the [[zero value => 2.3]] of the element's type. Where there is none, `m[k]` can only be stored into.
+
+{{check operands-says}}
+| In `ask` | What the checker says |
+| --- | --- |
+| `_ = xs[1.0];` | `index must be an integer, not untyped float` |
+| `_ = xs[-1];` | accepted |
+| `_ = xs[1 << 70];` | `index 1180591620717411303424 overflows int` |
+| `_ = pens[1];` | `cannot use 1 (untyped int constant) as string value in map key` |
+| `val m: Map<string, *Pen> = {}; _ = m["a"];` | `m["a"]: *Pen has no zero value, so a missing key has no value; use Map(m).get("a")` |
+| `val m: Map<string, *Pen> = {}; m["a"] = q;` | accepted |
+| `_ = n[1];` | `cannot index int` |
+
+## A slice
+
+```pseudo | x[a:b] and x[a:b:c]. e.isFull says that there are two colons.
 slice(e):
     x <- valued(e.base, none)
     for i in [e.low, e.high, e.max]:
@@ -485,7 +650,15 @@ slice(e):
     if isText(u):
         return value(default(x.type))
     return error(e, "no slice", x.type)
+```
 
+A slice of an array shares its elements, so the array must be somewhere: the result of a call is nowhere. A part of a [[computed constant => 2.9]] is refused, for the slice could change it. A parameter should be refused for the same reason and is not: after `a[:][0] = 9` the array `a` is another. The caller's array stays as it was.
+
+The part with `?.` in it is for `x?.name[1:3]`. The slice of an `Option` of a text is one too. It is decided by the text of the base, and only for texts.
+
+## x.(T)
+
+```pseudo | The value of the type T in an interface. typeOf gives the type that is written.
 asserted(e):
     x <- valued(e.value, none)
     t <- typeOf(e.typ)
@@ -513,3 +686,17 @@ asserted(e):
                 why)
     return value(t)
 ```
+
+{{check operands-says}}
+| In `ask` | What the checker says |
+| --- | --- |
+| `_ = thing.(int);` | accepted |
+| `_ = errors.new("a").(int);` | `error holds no int: int does not implement error: missing method error` |
+| `_ = either.(int);` | `either is of type int \| string, and .(T) finds out only what an interface holds; ask a union with match typeof(either)` |
+| `_ = n.(int);` | `n is of type int, and .(T) finds out only what an interface holds` |
+
+If the value does not have the type, the program stops. The older form `v.(type)` is refused with a message that names the new one.
+
+## Why a dot decides so late
+
+The parser could tell `fmt.println` from `p.x` if packages were written differently, and the tree could have four kinds of nodes. In Gloss a variable may be called `time` in a file that imports `time`, and which of the two is meant is known only after the scopes have been asked. So there is one node, and the checker decides. It writes its answer into [the tables](modes.md#down-and-up), and the next stage reads the mode of the base and asks nothing again.

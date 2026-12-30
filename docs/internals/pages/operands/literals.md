@@ -2,10 +2,19 @@ title: Tuples, lists and objects
 tab: Checking literals
 chapter: 2.10
 place: 4
-need: Required.
-search: S
+need: Required. Objects are needed only for programs that have them.
+search: How the Gloss checker types a tuple, a list literal and an object in braces, with an expected type and without one. It has the rules for spreads, for which element decides the type of a list, for structs, maps and indexed lists written in braces, and all messages.
 
-```pseudo | One.
+```operands-steps | Two lists. In the first the elements agree on a type among themselves. In the second each is told what is expected of it.
+[1, 2.5]
+List<Shape> <- [.Circle(1.0), s]
+```
+
+In `for s in [Shape.Circle(1.0), Shape.Rect(3.0, 4.0)]` nothing says what the list is made of. Its elements do: both are a `Shape`, so it is a `List<Shape>`. In `val xs: List<f64> = [1, 2]` it is the other way round. The list is told what it is, and hands `f64` to each element. So a literal with several parts has two procedures, one for each direction.
+
+## Tuples
+
+```pseudo | (a, b). e.elements are its expressions.
 tuple(e, hint):
     es <- e.elements
     u <- none
@@ -44,7 +53,24 @@ tuple(e, hint):
     return value(Tuple(elems: ts))
 ```
 
-```pseudo | Two.
+Three cases are in it:
+
+- **A struct is expected**, with as many fields as the tuple has elements. Then this makes the struct, with the fields in their order: `val p: Point = (1, 2)`.
+- **A tuple is expected.** Each element gets the type at its place, and takes it if it can. If all do, and none is missing, the whole has the expected type.
+- **Nothing helpful is expected.** Each element has its own type, and a constant its default one.
+
+An element that cannot take its type keeps its own, without a message. The tuple then has a type that differs from the expected one, and [`fit`](fitting.md) says so for the whole. `changed` notes a conversion for the element, but not for a constant: the later stage sees an untyped constant in a tuple whose type is known.
+
+{{check operands-gives}}
+| Expression | Expected | Mode | Type |
+| --- | --- | --- | --- |
+| `(1, 'a')` | nothing | `Value` | `(int, i32)` |
+| `(1, 'a')` | `(f64, any)` | `Value` | `(f64, any)` |
+| `(1, 2)` | `Point` | `Value` | `Point` |
+
+## Lists
+
+```pseudo | [a, b], with the expected type hint or none.
 list(e, hint):
     h <- hint
     if h /= none and under(h) is Union:
@@ -73,7 +99,13 @@ list(e, hint):
             valued(v, none)
         return invalid()
     return freeList(e)
+```
 
+An array may get fewer elements than it has, and the others are zero. `u.lenOf` is the parameter that a length is, as in `Array<T, N>`, and `len` is below 0 for `Array<T, _>`: in both cases nothing is counted. `open(t)` is true if a type parameter in `t` is still [[to be found => 2.12]]. Such a hint would tie the elements to a type that nobody knows, so it is dropped.
+
+If a union is expected that has a list among its types, the first such list is.
+
+```pseudo | The type is known: each element has to fit it.
 listOf(e, t, elem):
     for v in e.elements:
         if v is SpreadExpr:
@@ -84,7 +116,9 @@ listOf(e, t, elem):
     return value(t)
 ```
 
-```pseudo | Three.
+### Without an expected type
+
+```pseudo | The first element that has a type decides. Constants before it wait in early, as pairs of an operand and its node, and c is the type that they have together.
 freeList(e):
     if e.elements = []:
         return error(e, "empty list")
@@ -131,7 +165,27 @@ freeList(e):
 agree(a, b):
     return assignable(b, default(a)) = ok
         or assignable(a, default(b)) = ok
+```
 
+Take `[1, n, 2.5]`. The 1 waits. `n` is an `int`, so the list is one of `int`: the 1 is compared with it now, and 2.5 later, which is refused. In `[1, 2.5]` no element has a type. The two agree on untyped float, whose default is `f64`.
+
+An element with a type that comes after the first one is not compared. `[n, word]` hands `int` to `word`, gets a `string` back, and calls the whole a `List<int>`. This is a serious mistake of the compiler. The next stage converts the element, so in `[n, r]` an `r` of 2.7 becomes 2 without a word, and an `n` of 65 in `[word, n]` becomes `"A"`. An implementation has to call `fit` for each later element, with a type or without.
+
+{{check operands-says}}
+| In `ask` | What the checker says |
+| --- | --- |
+| `_ = [1, n, 2.5];` | `cannot use 2.5 (untyped float constant) as int value in list element` |
+| `_ = [1, "a"];` | `cannot use "a" (untyped string constant) as int value in list element` |
+| `_ = [n, r];` | accepted |
+| `val z: List<int> = [n, r]; _ = z;` | `cannot use r (variable of type f64) as int value in list element` |
+| `_ = [];` | `cannot infer type of empty list` |
+| `_ = [nil];` | `nothing here says what type this nil is of: write the type` |
+| `val z: Array<Point, 1> = [p, p]; _ = z;` | `the list has 2 elements, and Array<Point, 1> has room for 1` |
+| `val z: List<int> \| string = [1]; _ = z;` | accepted |
+
+### Spreads
+
+```pseudo | ...v in a list. The result is the type of the elements, or none. whole is the expected type of the list.
 spreadIn(v, elem, whole):
     h <- none
     if elem /= none:
@@ -155,7 +209,13 @@ spreadIn(v, elem, whole):
             local(u.elem))
         return none
     return u.elem
+```
 
+The elements are copied, so their type has to be the same and not only to fit: `[...ints]` is no `List<any>`. An array cannot take a spread, since nobody knows how many elements it brings.
+
+A spread may also stand in a call, in a `yield` and in a struct. The parser takes it anywhere, so where it means nothing the checker has to say so:
+
+```pseudo | ...v on its own. e.parent is the node around it.
 spread(e, hint):
     x <- valued(e.value, hint)
     p <- e.parent
@@ -177,7 +237,13 @@ spread(e, hint):
         e.value)
 ```
 
-```pseudo | Four.
+A list and the arguments of a call look at the spread themselves. They reach this procedure only in the wrong places, `f(x: ...xs)` for example.
+
+## Objects
+
+`{x: 1, y: 2}` can be a struct, a map or a list with places. Only the expected type tells:
+
+```pseudo | {...}. Each of e.entries is name: value, with n.label; key: value, with n.key; a value alone; or ...value, with n.isSpread.
 object(e, hint):
     h <- hint
     if h /= none:
@@ -220,7 +286,13 @@ object(e, hint):
         local(h))
 ```
 
-```pseudo | Five.
+An interface that is expected says nothing about the fields, so it counts as no type. If a pointer to a struct is expected, a new struct is made and pointed to.
+
+The entry `name: value` is no expression with a colon but a label, since it may name a field. An entry with any other expression before the colon, `"a": 1` or `(n): 1`, has a key.
+
+### A struct
+
+```pseudo | The fields by name, or all in order, or taken over from another struct.
 structOf(e, t, u):
     names <- [label(n)
         for n in e.entries]
@@ -239,7 +311,7 @@ structOf(e, t, u):
                     names[i])
                 if f = none:
                     error(n.label,
-                        "no such field", t,
+                        "no field", t,
                         n.label)
             else:
                 if named and shrunk:
@@ -265,7 +337,9 @@ several(n, what):
 label(n):
     if n.label = none: return ""
     return code(n.label)
+```
 
+```pseudo | The value of a field. Private fields of other packages cannot be given.
 given(n, f, t):
     if f = none:
         valued(n.value, none)
@@ -286,9 +360,13 @@ ours(at, f, t):
                 f.pkg.path)
             and not goNamedPath(
                 current.path):
-        error(at, "private to its package",
+        error(at, "field not ours",
             f.name, t, f.pkg.name)
+```
 
+Fields that are left out get their default or their zero value. If a field has neither, as a pointer has not, the compiler says so for `P(n: 1)`, [[the other way to write it => 2.11]], and [forgets it here](messages.md#what-the-compiler-does-wrongly).
+
+```pseudo | ...v, entry i of a struct value: the fields of v that have a name of the struct. names are the labels of all entries.
 spreadFields(n, t, u, names, i):
     x <- valued(n.value, t)
     if x.mode = Invalid
@@ -322,7 +400,11 @@ copied(g, f):
         and assignable(g.typ, f.typ) = ok
 ```
 
-```pseudo | Six.
+A field that `v` has with another type must be given after the spread, where it takes the place of the copied one. Before it, it would be overwritten. A copy converts to an interface at most. `empty` is true for a type whose values have no bytes.
+
+### A map
+
+```pseudo | A map whose type is known, and whether name: value means the text "name".
 mapOf(e, t, u):
     for n in e.entries:
         if n.key /= none:
@@ -332,8 +414,8 @@ mapOf(e, t, u):
                 and not nameIsText(u.key):
             o <- findName(n.label)
             if o = none:
-                error(n.label, "undefined",
-                    n.label)
+                error(n.label,
+                    "undefined", n.label)
             else:
                 fit(meant(o), u.key, n,
                     "map key")
@@ -344,7 +426,11 @@ mapOf(e, t, u):
 nameIsText(key):
     return kindIn(key, texts())
         and not basePath(current.path)
+```
 
+In a `Map<string, int>` the entry `ink: 9` has the key `"ink"`, and in a map with other keys it is the value of the variable `ink`. In the [[base layer]] it is always the variable, as in Go.
+
+```pseudo | A list or an array with places: {0: a, 4: b}.
 indexedOf(e, t, elem):
     for n in e.entries:
         if n.key /= none:
@@ -359,7 +445,9 @@ indexedOf(e, t, elem):
     return value(t)
 ```
 
-```pseudo | Seven.
+Without an expected type every entry must have a key that is written as an expression. Keys and values each get a type like the elements of a list, with one difference: here every entry is compared.
+
+```pseudo | A map whose type nobody has said. ku and vu are the types of the constants so far.
 freeMap(e):
     if e.entries = []:
         return error(e, "empty map")
@@ -404,7 +492,9 @@ freeMap(e):
     mapKey(ks[0][1], key)
     return value(MapType(key: key,
         elem: elem))
+```
 
+```pseudo | A key has to have ==.
 mapKey(at, key):
     p <- withoutEq(key)
     if key = basic(Invalid)
@@ -423,7 +513,27 @@ mapKey(at, key):
     else:
         error(at, "part as a key", key, p,
             may)
+```
 
+{{check operands-says}}
+| In `ask` | What the checker says |
+| --- | --- |
+| `_ = {"a": 1, "b": 2.5};` | accepted |
+| `_ = {"a": n, "b": word};` | `cannot use word (variable of type string) as int value in map value` |
+| `val z: Point = {x: 1, y: 2}; _ = z;` | accepted |
+| `val z: Point = {1, 2, 3}; _ = z;` | `too many values in struct value: Point has 2 fields` |
+| `val z: Point = {x: 1, 2}; _ = z;` | `2 names no field: a struct value's fields are all named (name: value) or all in the struct's order` |
+| `val z: Point = {...p, y: 2}; _ = z;` | accepted |
+| `val z: Map<string, int> = {n: 1}; _ = z;` | accepted |
+| `val z: any = {n: 1}; _ = z;` | `cannot infer type of struct value` |
+| `_ = {[1]: 1};` | `List<int> cannot be a map's key: a key is compared with ==, which List<int> does not have` |
+| `val z: int = {"a": 1}; _ = z;` | `cannot use map literal as int value` |
+
+Two equal keys are no error. The later one counts.
+
+## todo
+
+```pseudo | todo, or todo "message", stands for code that is not written.
 todo(e, hint):
     if e.message /= none:
         valued(e.message, none)
@@ -431,3 +541,9 @@ todo(e, hint):
     return Operand(mode: NoValue,
         type: basic(Invalid))
 ```
+
+It takes the type that is expected. So a function that ends in `todo` can be compiled, and `val x = todo` cannot.
+
+## Why two directions
+
+A list could always be typed from its elements and then be converted. For `[.Circle(1.0), s]` there would be nothing to start from, and `[1, 2]` as a `List<any>` would first be a list of `int`, whose elements lie in memory in another way. Handing the type down makes one list of the right kind, and each element is converted by itself, in its place.
