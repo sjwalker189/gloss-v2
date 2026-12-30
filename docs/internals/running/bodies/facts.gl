@@ -1,0 +1,783 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package unified;
+
+// What a name, a selector or a call stands for (tree.gl), asked of the
+// compiler's own functions: which parameter an argument is for, the instance
+// that is called, how a receiver is fitted to its method.
+
+import std.internal.strings;
+
+import std.cmd.glossc.ast;
+import std.cmd.glossc.check;
+import std.cmd.glossc.cst;
+import std.cmd.glossc.internal.go.constant;
+import std.cmd.glossc.types;
+
+impl Tree {
+	// factsOf are the facts of n, kept: in a chain x?.a.b with the types that
+	// its parts have once x has a value.
+	fn factsOf(&self, n: cst.Node, e: ast.Expr) *TreeFacts {
+		val k = self.b.key(n);
+		if val Some(f) = self.facts.get(k) {
+			return f;
+		}
+		val f = &TreeFacts();
+		self.facts[k] = f;
+		val savedPipe = self.b.pipe;
+		self.b.pipe = self.pipedInto(n);
+		self.inChain(n, e, inner => {
+			if val Some(tv) = inner {
+				val r = self.new("Inner", _ => {});
+				r.set("type", Val.Rec(self.typ(tv.typ)));
+				r.set("mode", treeText(modeText(tv.mode)));
+				f.fields.push(("inner", Val.Rec(r)));
+			}
+			match e {
+				Field(x) => self.selectorFacts(f, x),
+				Call(x) => {
+					f.fields.push(("arguments", Val.Absent));
+					self.calledFacts(f, Called(at: n, typ: types.Bool, callee: must(x.callee()), args: passedArgs(x.args()), piped: false));
+				},
+				Binary(x) => if must(x.op()).text() == "|>" {
+					val rhs = must(x.rhs());
+					var hole = false;
+					var args = [Passed(at: must(x.lhs()).syntax(), value: x.lhs(), label: None)];
+					if val Call(c) = rhs {
+						hole = check.pipedName(c).isSome();
+						val more = passedArgs(c.args());
+						match more.findIndex(a => a.label.isNone() && check.isBlank(a.value)) {
+							Some(i) => {
+								more[i] = args[0];
+								args = more;
+							},
+							None => args.push(...more),
+						}
+					}
+					if !hole {
+						self.calledFacts(f, Called(at: n, typ: types.Bool, callee: pipedCallee(x), args: args, piped: true));
+					}
+				},
+				_ => {},
+			}
+		});
+		self.b.pipe = savedPipe;
+		return f;
+	}
+
+	// pipedInto is what _ stands for at n: in the call _.m(a) of a pipeline.
+	fn pipedInto(&self, n: cst.Node) ?ast.Expr {
+		var at = n;
+		for val Some(p) = at.parent() {
+			if val Some(Binary(b)) = ast.expr(p) {
+				if must(b.op()).text() == "|>" {
+					if val Some(Call(c)) = b.rhs() {
+						if check.pipedName(c).isSome() && c.syntax().start() == at.start() && c.syntax().end() == at.end() && at.kind() == cst.NodeKind.CallExpr {
+							return b.lhs();
+						}
+					}
+				}
+			}
+			if ast.stmt(p).isSome() {
+				return None;
+			}
+			at = p;
+		}
+		return None;
+	}
+
+	// inChain does write with the types of the chain that n is a part of.
+	fn inChain(&self, n: cst.Node, e: ast.Expr, write: fn(?check.TypeAndMode)) {
+		val b = self.b;
+		var from = n;
+		if val Binary(x) = e {
+			if must(x.op()).text() != "|>" {
+				write(None);
+				return;
+			}
+			val f = pipedCallee(x);
+			if !check.isChained(f) {
+				write(None);
+				return;
+			}
+			from = f.syntax();
+		} else if n.kind() != cst.NodeKind.FieldExpr && n.kind() != cst.NodeKind.CallExpr && n.kind() != cst.NodeKind.IndexExpr && n.kind() != cst.NodeKind.SliceExpr && n.kind() != cst.NodeKind.InstantiateExpr {
+			write(None);
+			return;
+		}
+		val fe = match optionalChain(from) {
+			Some(x) => x,
+			None => {
+				write(None);
+				return;
+			},
+		};
+		val base = must(fe.base());
+		var t = b.typeOf(base);
+		loop {
+			val p, ok = t.underlying().(*types.Pointer);
+			if !ok {
+				break;
+			}
+			t = p.elem;
+		}
+		val some = must(must(enumOf(t)).variants.findIndex(v => v.name == "Some"));
+		val bk = b.key(base.syntax());
+		b.over[bk] = Access(typ: must(enumOf(t)).variants[some].fields[0].typ, write: () => {});
+		var saved: List<(check.NodeKey, ?check.TypeAndMode)> = [];
+		val path = chainPath(n, fe);
+		var last: ?check.TypeAndMode = None;
+		for var i = len(path) - 1; i >= 0; i-- {
+			val x = path[i];
+			val k = b.key(x.syntax());
+			saved.push((k, b.u.info.types.get(k)));
+			val t = b.chainType(x, isCalled(x.syntax()));
+			last = Some(check.TypeAndMode(typ: t, mode: if isVoid(t) { check.Mode.NoValue } else { check.Mode.Value }, val: None));
+			b.u.info.types.set(k, must(last));
+			b.tvOK = false;
+		}
+		write(last);
+		for i in len(saved) {
+			val k, was = saved[len(saved) - 1 - i];
+			if val Some(x) = was {
+				b.u.info.types.set(k, x);
+			}
+		}
+		b.tvOK = false;
+		delete(b.over, bk);
+	}
+
+	fn put(&self, f: *TreeFacts, name: string, v: Val) { f.fields.push((name, v)); }
+
+	fn selectorFacts(&self, f: *TreeFacts, x: ast.FieldExpr) {
+		val b = self.b;
+		val n = x.syntax();
+		val base = must(x.base());
+		val name = must(x.field()).text();
+		// x.m<A> and the call of either.
+		var at = n;
+		if val Some(p) = n.parent() {
+			if p.kind() == cst.NodeKind.InstantiateExpr {
+				at = p;
+			}
+		}
+		val call = calledBy(at) ?? at;
+		if val Some(es) = b.u.info.extSels.get(b.key(n)) {
+			val sig = es.fn_.sig;
+			var t = sig.params[0].typ;
+			var instance = Val.Absent;
+			if len(sig.tparams) > 0 {
+				val targs = es.targs.concat(b.typeArgsAt(len(sig.tparams) - len(es.targs), at, call));
+				t = types.Subst(params: sig.tparams, args: targs).signature(sig).params[0].typ;
+				instance = treeText(self.instance(es.fn_, targs));
+			}
+			val r = self.new("Extension", _ => {});
+			r.set("instance", instance);
+			r.set("symbol", treeText(self.p.symbol(es.fn_)));
+			r.set("how", if es.addr { treeText("address") } else if es.deref { treeText("dereference") } else { Val.Absent });
+			r.set("type", Val.Rec(self.typ(t)));
+			self.put(f, "extends", Val.Rec(r));
+			self.put(f, "changes", treeTruth(es.addr));
+			return;
+		}
+		if val Some(o) = b.fieldObj(x) {
+			self.put(f, "object", Val.Rec(self.object(o)));
+			if val fun, ok = o.(*types.Func); ok && len(fun.sig.tparams) > 0 {
+				if val Some(ts) = b.u.info.instances.get(b.key(at)) {
+					if len(ts) == len(fun.sig.tparams) {
+						self.put(f, "instance", treeText(self.instance(fun, ts)));
+					}
+				}
+			}
+			self.put(f, "ofInstance", treeTruth(!b.isPkgName(base) && isInstance(b.recvType(base))));
+			return;
+		}
+		val bt = b.typeOf(base);
+		if val _, ok = bt.underlying().(*types.Tuple); ok && name[0] >= '0' && name[0] <= '9' {
+			self.put(f, "selects", Val.Rec(self.fieldRec(self.selector(Some(self.p.pkg), "F" + name))));
+			return;
+		}
+		if b.placeholder(base).isNone() && b.tv(base).mode == check.Mode.TypeExpr {
+			return;
+		}
+		self.put(f, "ofInstance", treeTruth(isInstance(b.recvType(base))));
+		val called = isCalled(n) && !n.parent().map(p => p.kind() == cst.NodeKind.ParenExpr).unwrap(false);
+		var sel = types.chosen(if called { b.recvType(base) } else { bt }, name, called);
+		if val NoSel = sel {
+			sel = types.lookup(b.recvType(base), name);
+		}
+		match sel {
+			FieldSel(fld, _) => self.put(f, "selects", Val.Rec(self.fieldRec(self.selector(fld.pkg, fieldName(fld))))),
+			MethodSel(m, _) => {
+				self.put(f, "changes", treeTruth(m.mut_));
+				val t = b.recvType(base);
+				if len(embedPath(t, m.name).unwrap([])) > 0 {
+					return;
+				}
+				val own = b.ownArgs(m, at, call);
+				val lazy = isLazyMethod(m);
+				val recv = match m.sig.recv {
+					Some(r) => r.typ,
+					None => t,
+				};
+				val r = self.new("Method", _ => {});
+				r.set("type", Val.Rec(self.typ(t)));
+				r.set("wantsPointer", treeTruth(isPointerType(recv)));
+				r.set("apart", treeTruth(lazy));
+				r.set("name", treeText(self.selector(m.pkg, if lazy { goName(m.name, m.pub_ || !isLocalGeneric(m)) } else { funcGoName(m) })));
+				r.set("args", self.typeList(own));
+				r.set("function", Val.Absent);
+				r.set("signature", treeText(self.signature(self.methodSignature(m, t), false)));
+				if lazy {
+					var nt = t;
+					if val p, ok = types.unalias(nt).(*types.Pointer); ok {
+						nt = p.elem;
+					}
+					if val nn, ok = types.unalias(nt).(*types.Named); ok {
+						val named = nn.origin ?? nn;
+						r.set("function", treeText(self.p.lazySymbol(named.method(m.name) ?? m, named)));
+					}
+				}
+				self.put(f, "selects", Val.Rec(r));
+			},
+			NoSel => {},
+		}
+	}
+
+	// methodSignature is m's, with the type arguments of the receiver t.
+	fn methodSignature(&self, m: *types.Func, t: types.Type) *types.Signature {
+		var msig = m.sig;
+		var rt = t;
+		if val p, ok = rt.(*types.Pointer); ok {
+			rt = p.elem;
+		}
+		if val nn, ok = types.unalias(rt).(*types.Named); ok && len(nn.targs) > 0 {
+			msig = types.substOf(nn).signature(m.sig);
+			if val Some(r) = m.sig.recv {
+				var mr = r.typ;
+				if val p, ok2 = mr.(*types.Pointer); ok2 {
+					mr = p.elem;
+				}
+				if val rn, ok3 = types.unalias(mr).(*types.Named); ok3 && len(rn.targs) == len(nn.targs) {
+					var params: List<*types.TypeParam> = [];
+					for a in rn.targs {
+						if val tp, isTP = a.(*types.TypeParam); isTP {
+							params.push(tp);
+						}
+					}
+					if len(params) == len(nn.targs) {
+						msig = types.Subst(params: params, args: nn.targs).signature(msig);
+					}
+				}
+			}
+		}
+		return msig;
+	}
+
+	fn fieldRec(&self, name: string) *Rec {
+		val r = self.new("Field", _ => {});
+		r.set("name", treeText(name));
+		return r;
+	}
+
+	fn calledFacts(&self, f: *TreeFacts, c: Called) {
+		val b = self.b;
+		val callee = ast.unparen(c.callee);
+		val ctv = b.calleeTV(callee);
+		self.put(f, "callee", Val.Rec(self.node(c.callee.syntax())));
+		var several = b.givesSeveral(c);
+		self.put(f, "several", treeTruth(several));
+		self.put(f, "onHole", treeTruth(false));
+		if val Some(Call(x)) = ast.expr(c.at) {
+			self.put(f, "onHole", treeTruth(check.pipedName(x).isSome()));
+			self.put(f, "pushes", treeTruth(self.isPush(x)));
+		}
+		if val Some(vu) = b.variantOf(callee) {
+			val fields = must(enumOf(vu.enumType)).variants[vu.index].fields;
+			self.arguments(f, c, l => fields.findIndex(v => v.name == l), _ => true, i => Some(fields[i].typ));
+			return;
+		}
+		if ctv.mode == check.Mode.TypeExpr {
+			val t = if c.piped { ctv.typ } else { b.typeOf(must(ast.expr(c.at))) };
+			if c.piped {
+				self.arguments(f, c, _ => None);
+				return;
+			}
+			self.put(f, "default", treeMaybe(self.typeDefault(callee, t)));
+			if val st, ok = t.underlying().(*types.Struct); ok {
+				val one = len(c.args) == 1 && c.args[0].label.isNone() && !c.args[0].spread();
+				self.put(f, "converts", treeTruth(one && b.convertsTo(must(c.args[0].value), t, st)));
+				self.arguments(f, c, l => {
+					val name = givenField(st, l);
+					return st.fields.findIndex(v => v.name == name);
+				}, l => st.fields.any(v => v.name == l || v.name == l + "_"), i => Some(st.fields[i].typ));
+				return;
+			}
+			self.arguments(f, c, _ => None);
+			return;
+		}
+		if ctv.mode == check.Mode.BuiltinMode {
+			val name = strings.split(callee.syntax().text(), "<")[0];
+			self.put(f, "asAny", treeTruth(strings.contains(callee.syntax().text(), "<any>")));
+			self.arguments(f, c, _ => None);
+			var symbol = strings.trimSpace(name);
+			val tok = match callee {
+				Field(x) => x.field(),
+				Name(x) => x.name(),
+				_ => None,
+			};
+			if val Some(o) = tok.andThen(k => b.use(k)) {
+				if val bi, ok = o.(*types.Builtin); ok && bi.pkg.isSome() {
+					symbol = self.p.symbol(bi);
+				}
+			}
+			self.put(f, "builtin", treeText(symbol));
+			self.put(f, "symbol", treeText(symbol));
+			return;
+		}
+		val sig, isSig = ctv.typ.underlying().(*types.Signature);
+		if !isSig {
+			return;
+		}
+		// What is called, as callOf looks for it.
+		var fun: ?*types.Func = None;
+		var targs: ?List<types.Type> = None;
+		var psig = sig;
+		if val Some(x) = check.calledField(callee) {
+			if val Some(es) = b.u.info.extSels.get(b.key(x.syntax())) {
+				fun = Some(es.fn_);
+				psig = es.fn_.sig;
+				if len(psig.tparams) > 0 {
+					psig = types.Subst(params: psig.tparams, args: es.targs.concat(b.typeArgsAt(len(psig.tparams) - len(es.targs), callee.syntax(), c.at))).signature(psig);
+				}
+				psig = &types.Signature(params: psig.params[1:], results: psig.results, variadic: psig.variadic);
+			}
+		}
+		if fun.isNone() {
+			fun = self.calledFunc(callee, c, x => { targs = Some(x); });
+			if len(sig.tparams) > 0 {
+				psig = types.Subst(params: sig.tparams, args: b.instanceOf(c.at)).signature(sig);
+			}
+		}
+		if val Some(ts) = targs {
+			self.put(f, "calls", treeText(self.instance(must(fun), ts)));
+		}
+		val r = self.new("Signature", _ => {});
+		r.set("variadic", treeTruth(psig.variadic));
+		r.set("results", self.typesOf(psig.results));
+		var ps: List<Val> = [];
+		for i, p in psig.params {
+			val x = self.new("Param", _ => {});
+			x.set("name", treeText(p.name));
+			x.set("type", Val.Rec(self.typ(p.typ)));
+			x.set("default", treeMaybe(self.paramDefault(i, p, fun)));
+			ps.push(Val.Rec(x));
+		}
+		r.set("params", treeItems(ps));
+		self.put(f, "signature", Val.Rec(r));
+		self.arguments(f, c, l => psig.params.findIndex(p => p.name == l || p.name == l + "_"), _ => true, i => Some(psig.params[i].typ));
+	}
+
+	// isPush reports whether c, a statement, is xs.push(a, b) of a list.
+	fn isPush(&self, c: ast.CallExpr) bool {
+		val b = self.b;
+		val f = match c.callee() {
+			Some(Field(f)) => f,
+			_ => return false,
+		};
+		val base = must(f.base());
+		if must(f.field()).text() != "push" || !b.isPlace(base) || b.u.info.several.get(b.key(c.syntax())).isSome() {
+			return false;
+		}
+		var t = b.typeOf(base);
+		if val p, ok = t.(*types.Pointer); ok {
+			t = p.elem;
+		}
+		if isPointerType(t) || sliceElemOf(t).isNone() || len(c.args()) == 0 || c.args().any(a => a.label().isSome() || isSpreadValue(a)) {
+			return false;
+		}
+		return match types.lookup(b.recvType(base), "push") {
+			MethodSel(m, _) => isLazyMethod(m) && recvTypeName(must(m.sig.recv).typ) == "List" && m.pkg.map(p => types.isCorePkg(p.path)).unwrap(false),
+			_ => false,
+		};
+	}
+
+	// calledFunc is the function that callee names, if its declaration is
+	// known; found has the type arguments of an instance.
+	fn calledFunc(&self, callee: ast.Expr, c: Called, found: fn(List<types.Type>)) ?*types.Func {
+		val b = self.b;
+		val inParens = c.callee.syntax().kind() == cst.NodeKind.ParenExpr;
+		val method = (f: ast.FieldExpr, called: bool) => {
+			val base = must(f.base());
+			var m: ?*types.Func = None;
+			if !b.isPkgName(base) && (b.placeholder(base).isSome() || b.tv(base).mode != check.Mode.TypeExpr) {
+				if val MethodSel(x, _) = types.chosen(b.recvType(base), must(f.field()).text(), called) {
+					m = Some(x);
+				}
+			}
+			return m;
+		};
+		match callee {
+			Field(f) => {
+				if val Some(m) = method(f, !inParens) {
+					return Some(m);
+				}
+				if val Some(o) = b.fieldObj(f) {
+					if val g, ok = o.(*types.Func); ok {
+						if len(g.sig.tparams) > 0 {
+							var targs: List<types.Type> = [];
+							if b.staticFunc(f).isSome() {
+								targs = b.u.info.instances.get(b.key(f.syntax())).unwrap([]);
+							}
+							if len(targs) < len(g.sig.tparams) {
+								targs = targs.concat(b.instanceOf(c.at));
+							}
+							found(targs);
+						}
+						return Some(g);
+					}
+				}
+				return None;
+			},
+			Instantiate(inst) => {
+				var o: ?types.Object = None;
+				if val Some(Field(f)) = inst.base() {
+					if val Some(m) = method(f, true) {
+						return Some(m);
+					}
+					o = b.fieldObj(f);
+				} else if val Some(Name(n)) = inst.base() {
+					o = b.use(must(n.name()));
+				}
+				if val Some(x) = o {
+					if val g, ok = x.(*types.Func); ok && len(g.sig.tparams) > 0 {
+						found(b.typeArgsAt(len(g.sig.tparams), inst.syntax(), c.at));
+						return Some(g);
+					}
+				}
+				return None;
+			},
+			TypeValue(te) => if val Some(g) = b.namedFunc(te) {
+				var targs = b.u.info.instances.get(b.key(te.syntax())).unwrap([]);
+				if len(targs) < len(g.sig.tparams) {
+					targs = targs.concat(b.u.info.instances.get(b.key(c.at)).unwrap([]));
+				}
+				found(targs);
+				return Some(g);
+			},
+			Name(n) => if val Some(o) = b.use(must(n.name())) {
+				if val g, ok = o.(*types.Func); ok {
+					if len(g.sig.tparams) > 0 {
+						found(b.instanceOf(c.at));
+					}
+					return Some(g);
+				}
+			},
+			_ => {},
+		}
+		return None;
+	}
+
+	fn arguments(&self, f: *TreeFacts, c: Called, at: fn(string) ?int, exact: fn(string) bool = _ => true, wants: fn(int) ?types.Type = _ => None) {
+		var out: List<Val> = [];
+		for a in c.args {
+			// (An argument that is a node is that node; what is piped is none.)
+			val r = if a.at.kind() == cst.NodeKind.Arg { self.node(a.at) } else { self.new("Arg", _ => {}) };
+			if val Some(g) = r.fill {
+				r.fill = None;
+				g(r);
+			}
+			self.argument(r, a.at, a.value, a.label, at, exact, wants);
+			out.push(Val.Rec(r));
+		}
+		self.put(f, "args", treeItems(out));
+	}
+
+	fn argument(&self, r: *Rec, n: cst.Node, value: ?ast.Expr, label: ?cst.SyntaxToken, at: fn(string) ?int, exact: fn(string) bool, wants: fn(int) ?types.Type) {
+		val b = self.b;
+		r.set("pos", treeText(self.place(n.start())));
+		var spread = false;
+		var v = value;
+		if val Some(Spread(s)) = value {
+			spread = true;
+			v = s.value();
+		}
+		r.set("spread", treeTruth(spread));
+		r.set("value", self.maybeExpr(v));
+		r.set("isHole", treeTruth(label.isNone() && check.isBlank(value)));
+		r.set("label", label.map(l => treeText(l.text())) ?? Val.Absent);
+		r.set("to", label.andThen(l => at(l.text())).map(i => Val.Num(i)) ?? Val.Absent);
+		// (Whether the parameter's name is the label's, letter for letter.)
+		r.set("exact", treeTruth(label.map(l => exact(l.text())).unwrap(true)));
+		for name in ["object", "const", "type", "instance"] {
+			r.set(name, Val.Absent);
+		}
+		if val Some(c) = b.u.info.implicit.get(b.key(n)) {
+			r.set("implicit", self.conversion(c, c.to));
+		} else {
+			r.set("implicit", Val.Absent);
+		}
+		if value.isSome() || label.isNone() {
+			return;
+		}
+		val o = match b.use(must(label)) {
+			Some(o) => o,
+			None => return,
+		};
+		r.set("object", Val.Rec(self.object(o)));
+		r.set("type", Val.Rec(self.typ(o.objType())));
+		if val k, ok = o.(*types.Const); ok {
+			// (An untyped one is of the type that it becomes.)
+			var typ = k.typ;
+			if types.isUntyped(typ) {
+				typ = defaultType(typ);
+				if val Some(dst) = b.u.info.implicit.get(b.key(n)).map(c => c.to) ?? label.andThen(l => at(l.text())).andThen(i => wants(i)) {
+					if val bt, ok = dst.underlying().(*types.Basic); ok && !isTypeParam(dst) && !types.isUntyped(bt) {
+						typ = dst;
+					} else if val u, ok = dst.underlying().(*types.Union); ok && !isTypeParam(dst) {
+						typ = u.members[must(check.constMember(u, k.typ, k.value))];
+					} else if isTypeParam(dst) {
+						typ = dst;
+					}
+				}
+			}
+			r.set("type", Val.Rec(self.typ(typ)));
+			r.set("const", treeText(constText(constantAs(k.value, typ))));
+		}
+		if val g, ok = o.(*types.Func); ok && len(g.sig.tparams) > 0 {
+			if val Some(ts) = b.u.info.instances.get(b.key(n)) {
+				r.set("instance", treeText(self.instance(g, ts)));
+			}
+		}
+		// A list where an Iterator is expected.
+	}
+
+	// paramDefault is what stands for a parameter that is left out.
+	fn paramDefault(&self, i: int, p: *types.Var, fun: ?*types.Func) ?*Rec {
+		val b = self.b;
+		val zero = self.new("Zero", _ => {});
+		if !p.hasDefault && p.defaultPkg.isNone() {
+			return None;
+		}
+		if val Some(pkg) = p.defaultPkg {
+			if p.zeroDefault {
+				return Some(zero);
+			}
+			if val Some(d) = b.u.info.ifaceDefaults.get(p.defaultOf).filter(_ => pkg == self.p.pkg) {
+				return Some(self.here(d.value, d.file));
+			}
+			return pkg.scope.lookup(p.defaultOf).map(o => self.elsewhere(o));
+		}
+		val f = fun?;
+		if val Some((fd, file)) = b.u.decls.get(f) {
+			val ps = fd.params();
+			if i < len(ps) {
+				if val Some(dv) = ps[i].defaultValue() {
+					if val Some(callee) = check.zeroDefaultCallee(dv) {
+						if check.isZeroDefault(b.u.info.types.get(check.nodeKey(file, callee.syntax()))) {
+							return Some(zero);
+						}
+					}
+					return Some(self.here(dv, file));
+				}
+			}
+		}
+		val pkg = f.pkg?;
+		var name = "GlossDefault_" + types.joinNames(goName(f.name, f.pub_), p.name);
+		if val Some(r) = f.sig.recv {
+			name = "GlossDefault_" + types.joinNames(recvTypeName(r.typ), goName(f.name, f.pub_), p.name);
+		}
+		val alt = "GlossDefault_" + types.joinNames(exportName(f), p.name);
+		if val Some(_) = pkg.scope.lookup(zeroDefaultName(name)) ?? pkg.scope.lookup(zeroDefaultName(alt)) {
+			return Some(zero);
+		}
+		return (pkg.scope.lookup(name) ?? pkg.scope.lookup(alt)).map(o => self.elsewhere(o));
+	}
+
+	// typeDefault is what T() makes if T has a default.
+	fn typeDefault(&self, callee: ast.Expr, t: types.Type) ?*Rec {
+		var tn: ?*types.TypeName = None;
+		val tok = match callee {
+			Name(n) => n.name(),
+			Field(f) => f.field(),
+			_ => None,
+		};
+		if val Some(o) = tok.andThen(k => self.b.use(k)) {
+			if val x, ok = o.(*types.TypeName); ok {
+				tn = Some(x);
+			}
+		}
+		if tn.isNone() {
+			if val n, ok = types.unalias(t).(*types.Named); ok {
+				tn = Some((n.origin ?? n).obj);
+			}
+		}
+		val x = tn?;
+		val pkg = x.pkg?;
+		val d = pkg.scope.lookup("GlossTypeDefault_" + x.name)?;
+		if val k, ok = d.(*types.Const); ok {
+			if enumOf(t).isSome() {
+				val r = self.new("Variant", _ => {});
+				val i, _ = constant.int64Val(k.value);
+				r.set("index", Val.Num(int(i)));
+				return Some(r);
+			}
+		}
+		return Some(self.elsewhere(d));
+	}
+
+	fn callFields(&self, r: *Rec, n: cst.Node, x: ast.CallExpr) {
+		r.set("signature", Val.Absent);
+		r.set("default", Val.Absent);
+		r.set("builtin", Val.Absent);
+		r.set("symbol", Val.Absent);
+		r.set("args", treeItems([]));
+		r.set("callee", self.maybeExpr(x.callee()));
+		val ct = must(x.callee()).syntax().text();
+		val args = x.args();
+		if len(args) != 1 {
+			return;
+		}
+		val of = args[0].value();
+		val ask = (kind: string, t: types.Type) => {
+			val a = self.new(kind, _ => {});
+			a.set("type", Val.Rec(self.typ(t)));
+			r.set("asks", Val.Rec(a));
+			return a;
+		};
+		match ct {
+			"unsafe.Sizeof" | "unsafe.sizeof" => {
+				ask("SizeOf", defaultType(self.b.typeOf(must(of))));
+			},
+			"unsafe.Alignof" | "unsafe.alignof" => {
+				ask("AlignOf", defaultType(self.b.typeOf(must(of))));
+			},
+			"Gloss_zeroless" => if self.p.pkg.path == types.Prelude {
+				ask("Zeroless", self.b.typeOf(must(of)));
+			},
+			"unsafe.Offsetof" | "unsafe.offsetof" => if val Some(Field(f)) = of {
+				var st = defaultType(self.b.typeOf(must(f.base())));
+				if val p, ok = st.underlying().(*types.Pointer); ok {
+					st = p.elem;
+				}
+				if val s, ok = st.underlying().(*types.Struct); ok {
+					val name = must(f.field()).text();
+					if val Some(i) = s.fields.findIndex(v => v.name == name || s.field(name) == Some(v)) {
+						ask("OffsetOf", st).set("field", Val.Num(i));
+					}
+				}
+			},
+			_ => {},
+		}
+	}
+
+	// entry is a part {k: v}, {v} or ...s of an object.
+	fn entry(&self, en: ast.ObjectEntry, whole: ast.Expr) *Rec {
+		val b = self.b;
+		val n = en.syntax();
+		val r = self.new("Entry", _ => {});
+		for name in ["label", "key", "const", "object", "field", "to", "keyPos", "instance", "implicit"] {
+			r.set(name, Val.Absent);
+		}
+		r.set("pos", treeText(self.place(n.start())));
+		r.set("spread", treeTruth(en.isSpread()));
+		r.set("value", self.maybeExpr(en.value()));
+		r.set("at", treeText(self.place(if en.label().isSome() { n.start() } else { must(en.value()).syntax().start() })));
+		if val Some(k) = en.key() {
+			r.set("key", Val.Rec(self.node(k.syntax())));
+			r.set("keyPos", treeText(self.place(k.syntax().start())));
+		}
+		var lt = b.typeOf(whole);
+		if val p, ok = lt.underlying().(*types.Pointer); ok {
+			lt = p.elem;
+		}
+		val u = lt.underlying();
+		if val Some(l) = en.label() {
+			r.set("label", treeText(l.text()));
+			r.set("keyPos", treeText(self.place(l.start())));
+			if val st, ok = u.(*types.Struct); ok {
+				val field = st.fields.findIndex(f => f.name == l.text()) ?? st.fields.findIndex(f => Some(f) == st.field(l.text()));
+				val at = field.map(i => Val.Num(i)) ?? Val.Absent;
+				r.set("field", at);
+				r.set("to", at);
+			} else {
+				val keyType = match typeof(u) {
+					*types.MapType => u.key,
+					_ => {
+						val x: types.Type = types.Int;
+						x
+					},
+				};
+				if check.labelIsString(keyType, self.p.pkg.path) {
+					r.set("const", self.constantOf(constant.makeString(l.text()), true));
+				} else if val Some(o) = b.use(l) ?? b.u.info.files[b.file].scope.lookupParent(l.text()).map(p => p.1) {
+					if val c, ok = o.(*types.Const); ok {
+						r.set("const", self.constantOf(c.value, false));
+					} else {
+						r.set("object", Val.Rec(self.object(o)));
+					}
+				}
+			}
+		} else if val _, ok = u.(*types.Struct); ok && !en.isSpread() {
+			val i = n.parent().map(p => p.children().count(c => c.kind() == cst.NodeKind.ObjectEntry && c.start() < n.start())).unwrap(0);
+			r.set("field", Val.Num(i));
+			r.set("to", Val.Num(i));
+		}
+		return r;
+	}
+
+	// constantOf is a constant that is a key; text if its type is the key's.
+	fn constantOf(&self, v: constant.Value, typed: bool) Val {
+		val c = self.constant(v);
+		if val Rec(r) = c {
+			r.set("typed", treeTruth(typed));
+		}
+		return c;
+	}
+}
+
+// isCalled reports whether n is what a call or a pipeline calls.
+fn isCalled(n: cst.Node) bool {
+	if val Some(p) = n.parent() {
+		if p.kind() == cst.NodeKind.InstantiateExpr {
+			return true;
+		}
+	}
+	return calledBy(n).isSome();
+}
+
+// calledBy is the call or the pipeline that calls n.
+fn calledBy(n: cst.Node) ?cst.Node {
+	val same = (a: cst.Node, b: cst.Node) => a.start() == b.start() && a.end() == b.end() && a.kind() == b.kind();
+	var at = n;
+	for val Some(p) = at.parent() {
+		match ast.expr(p) {
+			Some(Paren(_)) => {
+				at = p;
+				continue;
+			},
+			Some(Call(c)) => {
+				if !same(must(c.callee()).syntax(), at) {
+					return None;
+				}
+				// In a pipeline the instance is the pipeline's, unless it is a
+				// call on _.
+				if val Some(q) = p.parent() {
+					if val Some(Binary(b)) = ast.expr(q) {
+						if must(b.op()).text() == "|>" && same(must(b.rhs()).syntax(), p) && check.pipedName(c).isNone() {
+							return Some(q);
+						}
+					}
+				}
+				return Some(p);
+			},
+			Some(Binary(b)) => {
+				return if must(b.op()).text() == "|>" && same(must(b.rhs()).syntax(), at) { Some(p) } else { None };
+			},
+			_ => return None,
+		}
+	}
+	return None;
+}

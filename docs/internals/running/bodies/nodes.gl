@@ -1,0 +1,713 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package unified;
+
+// The nodes of a function as records (tree.gl): what a node is, what the
+// checker found, and what a name, a selector or a call stands for. A node
+// that other chapters lower has a kind that the pages do not know.
+
+import std.fmt;
+import std.fs;
+import std.internal.strings;
+
+import std.cmd.glossc.ast;
+import std.cmd.glossc.check;
+import std.cmd.glossc.cst;
+import std.cmd.glossc.internal.go.constant;
+import std.cmd.glossc.syntax;
+import std.cmd.glossc.types;
+
+impl Tree {
+	fn nodeIn(&self, file: int, n: cst.Node) *Rec {
+		val saved = self.b.file;
+		self.b.file = file;
+		val r = self.node(n);
+		self.b.file = saved;
+		return r;
+	}
+
+	fn node(&self, n: cst.Node) *Rec {
+		val k = self.b.key(n);
+		if val Some(r) = self.nodes.get(k) {
+			return r;
+		}
+		val r = self.new(self.kind(n), r => self.nodeFields(r, n));
+		self.nodes[k] = r;
+		return r;
+	}
+
+	fn maybeNode(&self, n: ?cst.Node) Val { return treeMaybe(n.map(x => self.node(x))); }
+
+	fn maybeExpr(&self, e: ?ast.Expr) Val { return treeMaybe(e.map(x => self.node(x.syntax()))); }
+
+	fn maybeStmt(&self, s: ?ast.Stmt) Val { return treeMaybe(s.map(x => self.node(x.syntax()))); }
+
+	fn nodeList(&self, ns: List<cst.Node>) Val { return treeItems(ns.map(n => Val.Rec(self.node(n))).collect()); }
+
+	fn exprList(&self, es: List<ast.Expr>) Val { return self.nodeList(es.map(e => e.syntax()).collect()); }
+
+	fn place(&self, off: u32) string { return posText(self.b.u.info.files[self.b.file].pos(off)); }
+
+	// kind is the name of a node's kind, or another one for what stands in
+	// other chapters.
+	fn kind(&self, n: cst.Node) string {
+		val b = self.b;
+		var name = fmt.sprint(n.kind());
+		if val Some(i) = strings.lastIndex(name, ".").filter(i => i >= 0) {
+			name = name[i + 1:];
+		}
+		match ast.stmt(n) {
+			Some(If(s)) => {
+				if s.binding().isSome() || len(b.implicitsOf(n)) > 0 {
+					return "IfPattern";
+				}
+			},
+			Some(For(s)) => {
+				if ast.isForVal(s) || b.isRangeFunc(s) {
+					return "ForOther";
+				}
+			},
+			Some(Declare(d)) => {
+				if d.pattern().isSome() || d.targets().any(t => match t {
+					Name(_) => false,
+					_ => true,
+				}) {
+					return "DeclarePattern";
+				}
+			},
+			_ => {},
+		}
+		match ast.expr(n) {
+			Some(Literal(l)) => if l.syntax().children().any(c => ast.expr(c).isSome()) {
+				return "TemplateExpr";
+			},
+			Some(Binary(e)) => if len(b.implicitsOf(n)) > 0 {
+				return "AndPattern";
+			},
+			Some(Name(e)) => if val Some(t) = e.name() {
+				if val Some(o) = b.use(t) {
+					if val v, ok = o.(*types.Var); ok && v.name == "context" && !isGlobal(v) && v.pkg.map(p => p.path == types.Prelude).unwrap(false) {
+						return "ContextName";
+					}
+				}
+			},
+			Some(TypeValue(t)) => if b.namedFunc(t).isSome() {
+				return "InstantiateExpr";
+			},
+			_ => {},
+		}
+		return name;
+	}
+
+	fn nodeFields(&self, r: *Rec, n: cst.Node) {
+		val none = Val.Absent;
+		r.set("pos", treeText(self.place(n.start())));
+		r.set("start", Val.Num(int(n.start())));
+		r.set("end", treeText(self.place(max(n.end(), 1) - 1)));
+		r.set("children", self.nodeList(n.children()));
+		for f in ["type", "mode", "const", "implicit", "narrowed", "variant", "instance", "object", "results", "calls", "asks", "chain", "echoes", "within", "extends", "selects", "op", "name", "label", "goes", "gives", "message", "member"] {
+			r.set(f, none);
+		}
+		for f in ["isNil", "wraps", "onHole", "several", "pushes", "converts", "ofInstance", "asAny", "hasPlace", "optional", "isHole", "rightWider", "changes"] {
+			r.set(f, treeTruth(false));
+		}
+		if val Some(s) = ast.stmt(n) {
+			self.stmtFields(r, n, s);
+			return;
+		}
+		if val Some(e) = ast.expr(n) {
+			r.set("text", treeText(strings.trimSpace(n.text())));
+			self.exprFields(r, n, e);
+			if val Some(x) = self.b.echoCall(n) {
+				r.set("echoes", self.maybeExpr(Some(x)));
+			}
+			val p = self.b.u.info.files[self.b.file].pos(n.start());
+			r.set("place", treeText(`${fs.base(p.file)}:${p.line}`));
+			return;
+		}
+		match n.kind() {
+			Arg => r.set("top", Val.Rec(self.node(topOf(n)))),
+			Block => self.blockFields(r, n),
+			VarDecl => self.varFields(r, n),
+			_ => {},
+		}
+	}
+
+	fn blockFields(&self, r: *Rec, n: cst.Node) {
+		val stmts = n.children().filter(c => ast.stmt(c).isSome()).collect();
+		r.set("block", Val.Rec(r));
+		r.set("stmts", self.nodeList(stmts));
+		r.set("tail", self.maybeStmt(ast.tailOf(n)));
+		r.set("defers", treeTruth(check.defers(n, false)));
+		r.set("recovers", treeTruth(check.defers(n, true)));
+	}
+
+	fn names(&self, toks: List<cst.SyntaxToken>) Val {
+		return treeItems(toks.map(t => {
+			val r = self.new("NameExpr", _ => {});
+			r.set("object", treeMaybe(self.b.def(t).map(o => self.object(o))));
+			return Val.Rec(r);
+		}).collect());
+	}
+
+	fn varFields(&self, r: *Rec, n: cst.Node) {}
+
+	fn stmtFields(&self, r: *Rec, n: cst.Node, s: ast.Stmt) {
+		match s {
+			Expr(x) => r.set("expr", self.maybeExpr(x.expr())),
+			Block(b) => self.blockFields(r, n),
+			Unsafe(u) => r.set("block", self.maybeNode(u.body().map(b => b.syntax()))),
+			Declare(d) => {
+				var toks: List<cst.SyntaxToken> = [];
+				for t in d.targets() {
+					if val Name(x) = t {
+						toks.push(must(x.name()));
+					}
+				}
+				r.set("names", self.names(toks));
+				r.set("values", self.exprList(d.values()));
+			},
+			Decl(d) => match d {
+				Var(vd) => {
+					r.kind = "VarDecl";
+					r.set("names", self.names(vd.names()));
+					r.set("values", self.exprList(vd.values()));
+				},
+				Struct(sd) => {
+					r.kind = "TypeDecl";
+					if val Some(tn) = sd.name().andThen(x => self.b.def(x)) {
+						if val st, ok = tn.objType().underlying().(*types.Struct); ok {
+							self.b.u.noteDefaults(st, sd, self.b.file);
+						}
+					}
+				},
+				Const(_) | Type(_) | Enum(_) | Interface(_) => r.kind = "TypeDecl",
+				_ => r.kind = "DeclOther",
+			},
+			Assign(a) => {
+				val op = must(a.op()).text();
+				r.set("op", treeText(op[:len(op) - 1]));
+				r.set("targets", self.exprList(a.targets()));
+				r.set("values", self.exprList(a.values()));
+			},
+			IncDec(d) => {
+				r.set("op", treeText(must(d.op()).text()));
+				r.set("target", self.maybeExpr(d.target()));
+			},
+			Return(x) => r.set("values", self.exprList(x.values())),
+			If(x) => {
+				val init = match ast.ifInitExpr(x) {
+					Some(e) => {
+						val i = self.new("ExprStmt", _ => {});
+						i.set("expr", Val.Rec(self.node(e.syntax())));
+						i.set("goes", Val.Absent);
+						i.set("pos", treeText(self.place(e.syntax().start())));
+						Val.Rec(i)
+					},
+					None => self.maybeStmt(ifInit(x)),
+				};
+				r.set("init", init);
+				r.set("condition", self.maybeExpr(x.condition()));
+				r.set("then", self.maybeNode(x.then().map(b => b.syntax())));
+				r.set("elseIf", self.maybeNode(x.elseIf().map(b => b.syntax())));
+				r.set("elseBlock", self.maybeNode(x.elseBlock().map(b => b.syntax())));
+			},
+			For(x) => self.loopFields(r, n, x),
+			Break(j) => {
+				self.jumpFields(r, j);
+				r.set("value", self.maybeExpr(j.value()));
+				val target, through = ast.breakTarget(j);
+				r.set("through", treeTruth(through && target.map(t => t.kind() == cst.NodeKind.ForStmt).unwrap(false)));
+				r.set("target", self.maybeNode(target));
+			},
+			Continue(j) => self.jumpFields(r, j),
+			Labeled(l) => {
+				r.set("label", treeText(must(l.label()).text()));
+				r.set("stmt", self.maybeStmt(l.stmt()));
+			},
+			Defer(k) => {
+				r.set("block", self.maybeNode(k.block().map(b => b.syntax())));
+				r.set("value", self.maybeExpr(k.values().first()));
+			},
+			Echo(_) => r.kind = "EchoOther",
+			_ => r.kind = r.kind + "Other",
+		}
+	}
+
+	fn jumpFields(&self, r: *Rec, j: ast.JumpStmt) {
+		if val Some(l) = j.label() {
+			r.set("label", treeText(l.text()));
+		}
+	}
+
+	fn clause(&self, s: ?ast.Stmt, e: ?ast.Expr) Val {
+		if val Some(x) = s {
+			return self.maybeStmt(Some(x));
+		}
+		if val Some(x) = e {
+			val i = self.new("ExprStmt", _ => {});
+			i.set("expr", Val.Rec(self.node(x.syntax())));
+			i.set("goes", Val.Absent);
+			i.set("pos", treeText(self.place(x.syntax().start())));
+			return Val.Rec(i);
+		}
+		return Val.Absent;
+	}
+
+	fn loopFields(&self, r: *Rec, n: cst.Node, x: ast.ForStmt) {
+		r.set("over", Val.Absent);
+		r.set("body", self.maybeNode(x.body().map(b => b.syntax())));
+		r.set("forever", treeTruth(x.isLoop()));
+		r.set("leftThrough", treeTruth(n.semis() && breaksThrough(n, n)));
+		if val Some(p) = n.parent() {
+			if val Some(Labeled(l)) = ast.stmt(p) {
+				r.set("label", treeText(must(l.label()).text()));
+			}
+		}
+		if x.isRange() {
+			if val Some(Declare(d)) = ast.forInit(x) {
+				r.set("over", Val.Rec(self.node(rangeValue(d).syntax())));
+				r.set("varsPos", treeText(self.place(d.syntax().start())));
+				var vars: List<Val> = [];
+				for t in d.targets() {
+					if val Name(x) = t {
+						vars.push(treeMaybe(self.b.def(must(x.name())).map(o => self.object(o))));
+					}
+				}
+				r.set("vars", treeItems(vars));
+			}
+			return;
+		}
+		r.set("init", self.clause(forInit(x), x.clauseExpr(0)));
+		r.set("condition", self.maybeExpr(x.condition()));
+		r.set("post", self.clause(x.post(), x.clauseExpr(2)));
+	}
+
+	fn exprFields(&self, r: *Rec, n: cst.Node, e: ast.Expr) {
+		val b = self.b;
+		val k = b.key(n);
+		val info = b.u.info;
+		if val Some(tv) = info.types.get(k) {
+			r.set("type", Val.Rec(self.typ(tv.typ)));
+			r.set("mode", treeText(modeText(tv.mode)));
+			if val Some(v) = tv.val {
+				r.set("const", self.constant(v));
+				if val Some(c) = info.implicit.get(k) {
+					if val u, ok = c.to.underlying().(*types.Union); ok && types.isUntyped(tv.typ) {
+						r.set("member", check.constMember(u, tv.typ, v).map(i => Val.Num(i)) ?? Val.Absent);
+					}
+				}
+			}
+		} else if val Some(p) = self.pipeOf(n) {
+			val tv = b.tv(p);
+			r.set("type", Val.Rec(self.typ(tv.typ)));
+			r.set("mode", treeText("Value"));
+		}
+		if val Some(c) = info.implicit.get(k) {
+			r.set("implicit", self.conversion(c, c.to));
+		}
+		if val Some(t) = info.narrowed.get(k) {
+			r.set("narrowed", Val.Rec(self.typ(t)));
+		}
+		if val Some(v) = info.variants.get(k) {
+			// (The type of a generic one that is called is the call's.)
+			val u = self.new("VariantUse", u => {
+				u.set("type", Val.Rec(self.typ(must(b.variantOf(e)).enumType)));
+			});
+			u.set("index", Val.Num(v.index));
+			r.set("variant", Val.Rec(u));
+		}
+		r.set("isNil", treeTruth(strings.trimSpace(n.text()) == "nil"));
+		r.set("hasPlace", treeTruth(hasPlace(e)));
+		if val Some(ts) = info.types.get(k).andThen(_ => b.multiResults(e)) {
+			r.set("results", self.typeList(ts));
+		}
+		if val Some(fe) = optionalChain(n) {
+			val postfix = n.kind() == cst.NodeKind.FieldExpr || n.kind() == cst.NodeKind.CallExpr || n.kind() == cst.NodeKind.IndexExpr || n.kind() == cst.NodeKind.SliceExpr;
+			if postfix {
+				r.set("chain", Val.Rec(self.node(fe.syntax())));
+			}
+		}
+		match e {
+			Name(x) => {
+				r.set("name", treeText(must(x.name()).text()));
+				r.set("top", Val.Rec(self.node(topOf(n))));
+				val o = b.use(must(x.name()));
+				r.set("object", treeMaybe(o.map(o => self.object(o))));
+				if val Some(o) = o {
+					if val f, ok = o.(*types.Func); ok {
+						r.set("wraps", treeTruth((f.name == "Some" || f.name == "Ok" || f.name == "Err") && f.sig.recv.isNone() && f.pkg.map(p => types.isCorePkg(p.path)).unwrap(false)));
+						if len(f.sig.tparams) > 0 {
+							self.instanceAt(r, f, info.instances.get(k));
+						}
+					}
+				}
+			},
+			Paren(x) => r.set("inner", self.maybeExpr(x.inner())),
+			Field(x) => {
+				r.set("base", self.maybeExpr(x.base()));
+				r.set("optional", treeTruth(x.isOptional()));
+			},
+			Instantiate(x) => {
+				r.set("base", self.maybeExpr(x.base()));
+				match x.base() {
+					Some(Name(bn)) => if val Some(o) = b.use(must(bn.name())) {
+						if val f, ok = o.(*types.Func); ok {
+							self.instanceAt(r, f, info.instances.get(k));
+						}
+					},
+					Some(Field(bf)) => if val Some(o) = b.fieldObj(bf) {
+						if val f, ok = o.(*types.Func); ok {
+							self.instanceAt(r, f, info.instances.get(k));
+						}
+					},
+					_ => {},
+				}
+			},
+			TypeValue(x) => {
+				r.set("base", Val.Absent);
+				if val Some(f) = b.namedFunc(x) {
+					self.instanceAt(r, f, info.instances.get(k));
+				}
+			},
+			Call(x) => self.callFields(r, n, x),
+			Binary(x) => self.binaryFields(r, n, x),
+			Prefix(x) => {
+				r.set("op", treeText(must(x.op()).text()));
+				r.set("value", self.maybeExpr(x.operand()));
+				if must(x.op()).text() == "echo" {
+					r.set("echoes", self.maybeExpr(x.operand()));
+				}
+			},
+			Index(x) => {
+				r.set("base", self.maybeExpr(x.base()));
+				r.set("index", self.maybeExpr(x.index()));
+			},
+			Slice(x) => {
+				r.set("base", self.maybeExpr(x.base()));
+				r.set("low", self.maybeExpr(x.low()));
+				r.set("high", self.maybeExpr(x.high()));
+				r.set("limit", self.maybeExpr(x.max()));
+				r.set("baseText", treeText(strings.trimSpace(must(x.base()).syntax().text())));
+				r.set("highText", treeText(x.high().map(h => strings.trimSpace(h.syntax().text())).unwrap("")));
+			},
+			List(x) => r.set("elements", treeItems(x.elementNodes().map(en => self.item(must(ast.expr(en)))).collect())),
+			Tuple(x) => r.set("elements", self.nodeList(x.elementNodes())),
+			Assert(x) => r.set("value", self.maybeExpr(x.value())),
+			Cast(x) => r.set("value", self.maybeExpr(x.value())),
+			Try(x) => r.set("value", self.maybeExpr(x.value())),
+			Todo(x) => r.set("message", self.maybeExpr(x.message())),
+			Stmt(x) => r.set("stmt", self.maybeStmt(x.stmt())),
+			Spread(x) => r.set("value", self.maybeExpr(x.value())),
+			Template(x) => self.pieces(r, x.parts(), x.values()),
+			Literal(x) => {
+				val values = n.children().map(c => ast.expr(c)).filter(c => c.isSome()).map(c => must(c)).collect();
+				if len(values) > 0 {
+					self.pieces(r, n.tokens(), values);
+				}
+			},
+			Object(x) => r.set("entries", treeItems(x.entries().map(en => Val.Rec(self.entry(en, e))).collect())),
+			Arrow(x) => self.literalFields(r, e, x.block(), x.value()),
+			FnLit(x) => self.literalFields(r, e, x.body(), None),
+			_ => {},
+		}
+		if val Some(v) = info.variants.get(k) {
+			if val Some(tv) = info.types.get(k) {
+				if val _, isFn = tv.typ.(*types.Signature); isFn {
+					val vu = must(b.variantOf(e));
+					if val Some(en) = enumOf(vu.enumType) {
+						if val Some(o) = b.preludeObj(en.variants[v.index].name) {
+							if val f, ok = o.(*types.Func); ok {
+								if val nn, ok = types.unalias(vu.enumType).(*types.Named); ok {
+									r.set("instance", treeText(self.instance(f, nn.targs)));
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		for f in self.factsOf(n, e).fields {
+			r.set(f.0, f.1);
+		}
+	}
+
+	fn item(&self, e: ast.Expr) Val {
+		val r = self.new("Item", _ => {});
+		if val Spread(s) = e {
+			r.set("spread", treeTruth(true));
+			r.set("value", self.maybeExpr(s.value()));
+		} else {
+			r.set("spread", treeTruth(false));
+			r.set("value", self.maybeExpr(Some(e)));
+		}
+		return Val.Rec(r);
+	}
+
+	fn pieces(&self, r: *Rec, parts: List<cst.SyntaxToken>, values: List<ast.Expr>) {
+		var out: List<Val> = [];
+		for i, p in parts {
+			val text = syntax.templateText(p.kind(), p.text());
+			if text != "" || len(values) == 0 {
+				val x = self.new("Piece", _ => {});
+				x.set("text", treeText(constText(constant.makeString(text))));
+				x.set("x", Val.Absent);
+				out.push(Val.Rec(x));
+			}
+			if i < len(values) {
+				val x = self.new("Piece", _ => {});
+				x.set("text", Val.Absent);
+				x.set("x", Val.Rec(self.node(values[i].syntax())));
+				out.push(Val.Rec(x));
+			}
+		}
+		r.set("pieces", treeItems(out));
+	}
+
+	fn literalFields(&self, r: *Rec, e: ast.Expr, block: ?ast.Block, value: ?ast.Expr) {
+		if val sig, ok = self.b.tv(e).typ.(*types.Signature); ok {
+			var vars: List<Val> = [];
+			for v in sig.params.concat(sig.results) {
+				vars.push(Val.Rec(self.variable(v)));
+			}
+			r.set("vars", treeItems(vars));
+			r.set("returns", self.typesOf(sig.results));
+		}
+		r.set("block", self.maybeNode(block.map(b => b.syntax())));
+		r.set("value", self.maybeExpr(value));
+	}
+
+	fn conversion(&self, c: check.Conversion, dst: types.Type) Val {
+		var kind = fmt.sprint(c.kind);
+		if val Some(i) = strings.lastIndex(kind, ".").filter(i => i >= 0) {
+			kind = kind[i + 1:];
+		}
+		if c.kind == check.ConversionKind.ToUnion && isWidening(c.from, c.to) {
+			kind = "Widen";
+		}
+		val r = self.new(kind, _ => {});
+		r.set("from", Val.Rec(self.typ(c.from)));
+		r.set("to", Val.Rec(self.typ(c.to)));
+		if c.kind == check.ConversionKind.ToSeq {
+			self.seq(r, c.to);
+		}
+		return Val.Rec(r);
+	}
+
+	fn seq(&self, r: *Rec, to: types.Type) {
+		val el = must(types.iteratorElem(to));
+		r.set("elem", Val.Rec(self.typ(el)));
+		val f = must(self.b.preludeObj("Gloss_seqOf")).(*types.Func);
+		r.set("list", Val.Rec(self.typ(types.Subst(params: f.sig.tparams, args: [el]).apply(f.sig.params[0].typ))));
+	}
+
+	fn instance(&self, f: *types.Func, targs: List<types.Type>) string {
+		return self.p.symbol(f) + self.args(targs);
+	}
+
+	fn args(&self, targs: List<types.Type>) string {
+		var s = "";
+		for i, t in targs {
+			s += (if i > 0 { ", " } else { "" }) + self.text(t, false);
+		}
+		return "<" + s + ">";
+	}
+
+	fn instanceAt(&self, r: *Rec, f: *types.Func, targs: ?List<types.Type>) {
+		if val Some(ts) = targs {
+			if len(ts) == len(f.sig.tparams) && len(ts) > 0 {
+				r.set("instance", treeText(self.instance(f, ts)));
+			}
+		}
+	}
+
+	// pipeOf is what _ stands for in n, if n is _ or the call _.m(a) of a
+	// pipeline.
+	fn pipeOf(&self, n: cst.Node) ?ast.Expr {
+		var at = n;
+		for val Some(p) = at.parent() {
+			if val Some(Binary(b)) = ast.expr(p) {
+				if must(b.op()).text() == "|>" {
+					if val Some(Call(c)) = b.rhs() {
+						if check.pipedName(c).isSome() && c.syntax() == at {
+							return if at == n { Some(ast.Expr.Binary(b)) } else { b.lhs() };
+						}
+					}
+				}
+			}
+			if ast.expr(p).isNone() && p.kind() != cst.NodeKind.Arg && p.kind() != cst.NodeKind.ArgList {
+				return None;
+			}
+			at = p;
+		}
+		return None;
+	}
+
+	fn binaryFields(&self, r: *Rec, n: cst.Node, x: ast.BinaryExpr) {
+		val b = self.b;
+		val op = must(x.op()).text();
+		val a, c = must(x.lhs()), must(x.rhs());
+		r.set("op", treeText(op));
+		r.set("left", Val.Rec(self.node(a.syntax())));
+		r.set("right", Val.Rec(self.node(c.syntax())));
+		if op == "|>" {
+			var hole = false;
+			if val Call(cc) = c {
+				hole = check.pipedName(cc).isSome();
+			}
+			val callee = pipedCallee(x);
+			if !hole && check.isChained(callee) {
+				r.set("chain", Val.Rec(self.node(must(optionalChain(callee.syntax())).syntax())));
+			}
+			return;
+		}
+		if ["==", "!=", "<", "<=", ">", ">="].contains(op) {
+			val xt, yt = b.typeOf(self.held(a)), b.typeOf(self.held(c));
+			if !types.isUntyped(xt) && !types.isUntyped(yt) && !types.identical(xt, yt) {
+				r.set("rightWider", treeTruth(types.assignable(yt, xt).isErr()));
+			}
+		}
+	}
+
+	// held is e, or what _ stands for.
+	fn held(&self, e: ast.Expr) ast.Expr {
+		if check.isBlank(Some(e)) && self.b.u.info.types.get(self.b.key(e.syntax())).isNone() {
+			return self.pipeOf(e.syntax()) ?? e;
+		}
+		return e;
+	}
+}
+
+fn modeText(m: check.Mode) string {
+	return match m {
+		Invalid => "Invalid",
+		NoValue => "NoValue",
+		Constant => "Constant",
+		Variable => "Variable",
+		Value => "Value",
+		TypeExpr => "TypeExpr",
+		BuiltinMode => "Builtin",
+		PkgMode => "Package",
+	};
+}
+
+impl Tree {
+	// typeNamed finds a type by its text: among those that the checker gave to
+	// the function's expressions, and what they are made of.
+	pub fn typeNamed(&self, want: string, plain: fn(string) string) ?*Rec {
+		if len(self.named) == 0 {
+			for name in TreeBasics {
+				if !name.startsWith("invalid") && name != "untyped complex" {
+					self.note(self.basic(name), plain);
+				}
+			}
+			self.note(self.basic("any"), plain);
+			self.note(self.basic("void"), plain);
+			if val Some(r) = self.root {
+				self.walk(Val.Rec(r), plain);
+			}
+		}
+		loop {
+			if val Some(r) = self.named.get(want) {
+				return Some(r);
+			}
+			if self.seen < len(self.made) {
+				if self.made[self.seen].same != "" {
+					self.note(self.made[self.seen], plain);
+				}
+				self.seen++;
+				continue;
+			}
+			if self.next == len(self.queue) {
+				if self.all {
+					return None;
+				}
+				self.all = true;
+				for e in self.b.u.info.types.entries() {
+					if e.1.mode != check.Mode.Invalid && e.1.mode != check.Mode.PkgMode && e.1.mode != check.Mode.BuiltinMode && inPlay(e.1.typ, self.dict.tparams) {
+						self.note(self.typ(e.1.typ), plain);
+					}
+				}
+				continue;
+			}
+			val r = self.queue[self.next];
+			self.next++;
+			_ = r.get("text");
+			for f in r.fields {
+				self.walk(f.1, plain);
+			}
+		}
+	}
+
+	fn note(&self, r: *Rec, plain: fn(string) string) {
+		val name = plain(treeShown(r.get("text")));
+		if self.named.get(name).isNone() {
+			self.named[name] = r;
+			self.queue.push(r);
+		}
+	}
+
+	// walk notes the types in v, without filling what is not filled.
+	fn walk(&self, v: Val, plain: fn(string) string) {
+		match v {
+			Rec(r) => {
+				if r.same != "" {
+					self.note(r, plain);
+				} else if r.kind == "Variant" || r.kind == "Field" || r.kind == "Var" || r.kind == "Body" {
+					_ = r.get("text");
+					for f in r.fields {
+						self.walk(f.1, plain);
+					}
+				}
+			},
+			Items(l) => for x in l.items {
+				self.walk(x, plain);
+			},
+			_ => {},
+		}
+	}
+}
+
+// topOf is the declaration at the top of the file that n stands in.
+fn topOf(n: cst.Node) cst.Node {
+	var top = n;
+	for val Some(p) = top.parent() {
+		if p.parent().isNone() {
+			break;
+		}
+		top = p;
+	}
+	return top;
+}
+
+fn treeShown(v: ?Val) string {
+	return match v {
+		Some(Text(s)) => s,
+		_ => "",
+	};
+}
+
+// inPlay reports whether every type parameter in t is one of those of the
+// function.
+fn inPlay(t: types.Type, tparams: List<*types.TypeParam>) bool {
+	return match typeof(t) {
+		*types.TypeParam => tparams.any(p => p == t),
+		*types.Named => t.targs.all(x => inPlay(x, tparams)) && (len(t.tparams) == 0 || len(t.targs) > 0),
+		*types.Pointer => inPlay(t.elem, tparams),
+		*types.Slice => inPlay(t.elem, tparams),
+		*types.Array => inPlay(t.elem, tparams) && (match t.lenOf {
+			Some(n) => tparams.any(p => p == n),
+			None => true,
+		}),
+		*types.Chan => inPlay(t.elem, tparams),
+		*types.MapType => inPlay(t.key, tparams) && inPlay(t.elem, tparams),
+		*types.Tuple => t.elems.all(x => inPlay(x, tparams)),
+		*types.Union => t.members.all(x => inPlay(x, tparams)),
+		*types.Struct => t.fields.all(f => inPlay(f.typ, tparams)),
+		*types.Signature => len(t.tparams) == 0 && t.params.concat(t.results).all(v => inPlay(v.typ, tparams)),
+		*types.Interface => len(t.terms) == 0 && t.methods.all(m => inPlay(m.sig, tparams)) && t.embeddeds.all(x => inPlay(x, tparams)),
+		_ => true,
+	};
+}
