@@ -305,6 +305,14 @@ is held to is in the last column.
 | `info-read` | check | a table of `Info`, and the directories of `compiler/lib` that read it | the source |
 | `info-skipped` | check | why, a file, and nodes that have no entry in `types`; after "but" those that have one | the checker, and the rules of the page, which are held to all packages |
 | `info` | stage | `info TABLE`: a table of `Info`, a line for each entry | the checker |
+| `phis-kinds` | check | a pass, and the changes of blocks that it asks for, in their order | the source |
+| `phis-shapes` | check | the shapes of blocks in which other phis can be repaired, as conditions in words | the steps of the page, on the made functions of `running/phis-cases.txt` |
+| `phis-words` | check | the operations of a list; `poor`, `nomark` or `divides` says which | the source |
+| `phiscalls-steps` | check | a function of the runtime, and the values that stand for its call | the dumps of the maps; for the others the operations of R.20 |
+| `phiscalls-switches` | check | the switch of the processor, and the operations that ask it | the values that the compiler makes |
+| `phiscalls-types` | check | operations, what they give, and its type. Operations behind the name need not be met | the values that the compiler makes of a call of each intrinsic, for both machines |
+| `phis-roots` | directive | `{{phis-roots FUNC VARIABLE \| CAPTION}}`: the blocks that the algorithm for large functions takes for a variable | the steps of the page |
+| `phis-steps` | directive | `{{phis-steps FUNC \| CAPTION}}`: the reads that the simple algorithm resolves, in order | the steps of the page, whose result is the compiler's |
 | `consts-gives` | check | a constant expression, its type, and its value in full, "none", or "refused" and a part of the message | the checker, and the pages' evaluator |
 | `consts-near` | check | a value, and the bits of its nearest `f64` and `f32` | the same, and a program that prints them |
 | `consts-says` | check | a value, and how a message has it | the same |
