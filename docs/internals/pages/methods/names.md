@@ -46,8 +46,8 @@ The names that stand for something:
 | --- | --- | --- | --- | --- |
 | in a pattern: a constant, and the enum before a variant. The variant itself is not | `const K = 1; enum E { A(int) } fn f(e: E) { match e { E.A(K) => {}, .A(_) => {} } }` | `K`, `E`, `f`, `e` | `e`, `E`, `K` | `A`, `int`, `E`, `_` |
 | but not the enum if the value is of a union | `enum E { A } fn f(v: ?(E \| int)) { match v { Some(E.A) => {}, _ => {} } }` | `E`, `f`, `v` | `v` | `A`, `E`, `int`, `Some`, `_` |
-| a type in an arm of a `match` on a union is not | `struct P {} fn f(u: int \| P) { match u { int => {}, P => {} } }` | `P`, `f`, `u` | `u` | `int`, `P` |
-| **a type in an arm of `match typeof` is**, with the package before it, but not what stands in `*`, `<>` or a function type | `struct P {} fn f(u: any) { match typeof(u) { int => {}, P => {}, List<P> => {}, *P => {}, _ => {} } }` | `P`, `f`, `u` | `typeof`, `u`, `int`, `P`, `List` | `any`, `P`, `_` |
+| a type in an arm of a `match` on a union is | `struct P {} fn f(u: int \| P) { match u { int => {}, P => {} } }` | `P`, `f`, `u` | `u`, `int`, `P` | `int`, `P` |
+| and so is one in an arm of `match typeof`, with the package before it, but not what stands in `*`, `<>` or a function type | `struct P {} fn f(u: any) { match typeof(u) { int => {}, P => {}, List<P> => {}, *P => {}, _ => {} } }` | `P`, `f`, `u` | `typeof`, `u`, `int`, `P`, `List` | `any`, `P`, `_` |
 
 What a name in a pattern means is a question of [[2.15]].
 
@@ -73,9 +73,9 @@ In three cases the object in `uses` is not the one that the name was found to be
 | and with a union it keeps its own, and has a conversion. For a constant that has a type itself this is `ToUnion` | `fn f(o: ?(int \| string)) { match o { Some(1) => {}, _ => {} } }` | `1` | `types Constant untyped int = 1`, `implicit FromUntyped untyped int to int \| string` |
 | the name of a constant. The same three cases | `const K = 1; fn f(n: u8) { match n { K => {}, _ => {} } }` | `K` | `types Constant u8 = 1`, `uses const K: untyped int` |
 | a constant that is [[worked out when the program starts => 2.9]] | `struct P { n: int } const K = P(n: 1); fn f(p: P) { match p { K => {}, _ => {} } }` | `K` | `uses val K: P` |
-| a type that is a name, on a union | `fn f(u: int \| string) { match u { int => {}, string => {} } }` | `int` | `types TypeExpr int` |
-| a type that is written otherwise, on a union. The type inside the pattern has an entry | `fn f(u: *int \| string) { match u { *int => {}, string => {} } }` | `*int` | |
-| several types on a union, with a guard. Without a guard they have one each | `fn f(u: int \| string, b: bool) { match u { int \| string if b => {}, _ => {} } }` | `int` | |
+| a type that is a name, on a union | `fn f(u: int \| string) { match u { int => {}, string => {} } }` | `int` | `types TypeExpr int`, `uses type int` |
+| a type that is written otherwise, on a union | `fn f(u: *int \| string) { match u { *int => {}, string => {} } }` | `*int` | `types TypeExpr *int` |
+| several types on a union have one each, with a guard or without | `fn f(u: int \| string, b: bool) { match u { int \| string if b => {}, _ => {} } }` | `int` | `types TypeExpr int`, `uses type int` |
 | a type, after `typeof` | `fn f(u: any) { match typeof(u) { *int => {}, _ => {} } }` | `*int` | `types TypeExpr *int` |
 | `nil` on a union | `fn f(u: int \| nil) { match u { int => {}, nil => {} } }` | `nil` | `types Value untyped nil`, `implicit FromUntyped untyped nil to int \| nil` |
 | `nil` after `typeof` | `fn f(u: int \| nil) { match typeof(u) { int => {}, nil => {} } }` | `nil` | |

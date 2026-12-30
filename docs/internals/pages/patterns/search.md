@@ -407,6 +407,10 @@ The last three are hard for a reason. A value without an arm would have a differ
 
 The compiler of this repository searches twice. The first search is the one above, and it ends after 20,000 rows that it has looked at. Then a second one begins, which leaves out a row if another takes all that it takes, never searches the same table twice, and takes the column first on which the shortest row and most others depend. It may name another hole than the first would, since it goes through the columns in another order. After two million rows, which is less than a second, the message is "match on ... needs a _ arm: its arms combine in too many ways to see whether one is missing". The same variant in two places of nine enums of eight variants is such a match. In real programs the search is over soon: no match in 21 packages of the compiler and the library takes 100 calls.
 
+## If the search is wrong
+
+An error in the search would let a value through for which no arm runs, and a match that is a value would then give the [[zero value => 2.3]] of its type: 0, or a pointer that points to nothing. So the later stage writes one more arm, which stops the program with "no arm of the match takes the value" and the place of the match. It leaves this arm out where there is one that takes everything, and where counting is enough: each variant, each type of the union or both values of a `bool` have an arm without a guard that asks for nothing else. The packages for which `translated` is true get none, since they have such matches on purpose. Counting is enough for nearly all matches, and the others grow by a few instructions that never run.
+
 ## Why it is searched and not counted
 
 One could keep a set of names for each arm, and compare it with the names of the variants. This is a page shorter, and the first compilers of Gloss did it. It finds a forgotten variant, which is by far the most frequent mistake. But it does not see that `Rect(0, _)` leaves something out, and for each form of a type that has parts it needs a rule of its own. Each of these rules is a place for a hole. With the table there is one rule.
