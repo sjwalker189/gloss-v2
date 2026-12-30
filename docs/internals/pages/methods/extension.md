@@ -201,9 +201,10 @@ What is said, with the name `n`, the text of `x` and its type:
 | `const K = 1; impl int { fn a(&self) {} }` | `K.a()` | `cannot call &self method a on K: K is a constant` |
 | `impl int { fn a(&self) int { 1 } }` | `_ = 1.a()` | `cannot call &self method a on 1: it isn't a variable` |
 | `impl int { fn a(&self) {} } fn f(p: int) { p.a(); }` | `f(1)` | `cannot call &self method a on p: a parameter can't change` |
+| `impl int { fn a(self) {} }` | `_ = Some(1)?.a()` | `?. reaches a field, or a method int declares, and a is a method added to it: write .map(v => v.a(...))` |
 | `impl int { fn a(self) {} } impl u8 { fn a(self) {} }` | `"x".a()` | `"x".a undefined (type untyped string has no field or method a): a is an extension method of int and u8` |
 
-For two methods that fit, the paths of their packages are named, sorted by their bytes. If nothing fits, `added` gives `none`, and the message is the usual one for a name that is not there. If `extensions` has found anything, the message goes on with ": n is an extension method of", and the types of all their receivers with " and " between them. These come in the order of `extensions`, and for the imported packages the compiler has none: it goes through a map, and two runs may name the types in another order. Take the order of the imports.
+For two methods that fit, the paths of their packages are named, sorted by their bytes. If nothing fits, `added` gives `none`, and the message is the usual one for a name that is not there. If `extensions` has found anything, the message goes on with ": n is an extension method of", and the types of all their receivers with " and " between them. Those of its own package come first, by the number `n` in their names. For the imported packages the compiler has no order: it goes through a map, and two runs may name the types in another order. Take the order of the imports, and `n` in each.
 
 One more question comes from the chapter on [[constants => 2.10]]. `val k = 5;` is no constant if a method changes `k`:
 
@@ -308,7 +309,7 @@ It says "shout is ambiguous: acme/extending/loud and acme/extending/loud both ex
 
 **One must fit, and no more.** `List<int>` is more special than `List<T>`, and the compiler could take the more special one. Then an `impl List<int>` in one package would change what a call means that was written for another's `impl<T> List<T>`. As it is, the program is refused and its author decides.
 
-**Only calls.** For a type's own method, `val f = p.move` is a function that has `p` in it. The stage that writes units has no form for this with a hidden function. `x => x.ends()` says the same.
+**Only calls.** For a type's own method, `val f = p.move` is a function that has `p` in it. The stage that writes units has no form for this with a hidden function. `x => x.ends()` says the same. After a type, as in `List<int>.ends`, no extension method is looked for either.
 
 **No interfaces.** A type does not implement an interface by an extension method. The table by which a value in an interface finds its methods [[belongs to the type => 3.39]] and is made where the type is declared, and there nobody knows of the extension.
 

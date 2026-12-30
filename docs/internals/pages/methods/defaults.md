@@ -121,7 +121,7 @@ The new method has no body in the source. The table `defaultStubs` has from the 
 fn label(self) string { return GlossIfaceDefault_Drawn_label<Point>(self); }
 ```
 
-Such a small method that only calls another is a **stub**. The call has all parameters of the method after `self`, and the last of a variadic one is passed on as the list that it is. The back end usually [[copies the function into it => 3.25]].
+The source calls such a small method a stub. The call has all parameters of the method after `self`, and the last of a variadic one is passed on as the list that it is. The back end usually [[copies the function into it => 3.25]].
 
 {{dump info defaultStubs in running/methods.gl | GlossIfaceDefault_Drawn_label | The entry for `Point`.}}
 
@@ -179,7 +179,7 @@ A default method may have a parameter with a default value, `fn show(self, n: in
 
 ## Why it must be declared
 
-`Point` in the third row of this page has a method `name`, and with a default it would have all of `Drawn`. It gets nothing, since nobody has asked. If a type got the methods of every interface that it nearly implements, then each new interface with a default would add methods to types all over the program, and to those of other packages. So the wish has to be written down, and only the package of the type may do it. The table of a type's methods [[is made with the type => 3.39]], once.
+`Point` in the third row of this page has a method `name`, and with a default it would have all of `Drawn`. It gets nothing, since nobody has asked. If a type got the methods of every interface that it nearly implements, then each new interface with a default would add methods to types all over the program, and to those of other packages. So a type has to ask for them, and only its own package may do so. The table of a type's methods [[is made with the type => 3.39]], once.
 
 The checks of `impl I for T` are useful without any default, too. A misspelt method is reported in the package of the type, and not where somebody passes a value for the interface.
 

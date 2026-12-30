@@ -9,11 +9,11 @@ search: Three things that a Gloss program writes in an impl block or an interfac
 
 {{dump info defaultBodies in running/methods.gl | glossStatic_Point_origin, GlossIfaceDefault_Drawn_label, glossExt_ends_0_1 | Five functions of the same program. None of these names stands in its source.}}
 
-`Point.origin()` has no value before the dot, only a type. `xs.ends()` calls a method on a list, and the type of lists belongs to the prelude, which has no such method. `p.label()` is written nowhere for a `Point`: an interface that `Point` implements has a body for it.
+`Point.origin()` has no value before the dot, only a type. `xs.ends()` and `xs.dropFirst()` call methods on a list, and the type of lists belongs to the prelude, which has no such methods. `p.label()` is written nowhere for a `Point`: an interface that `Point` implements has a body for it.
 
-The [[records of the checker => 2.1]] have no place for the three. A declared type has a list of methods, and each is called on a value of that type. `origin` has no value. `ends` is for all lists, whatever they hold, and this package may not add to the prelude's list. The body of `label` belongs to an interface, which is only a list of wishes.
+The [[checker]]'s [[records => 2.1]] have no place for the three. A declared type has a list of methods, and each is called on a value of that type. `origin` has no value. `ends` and `dropFirst` are for all lists, whatever they hold, and this package may not add to the prelude's list. The body of `label` belongs to an interface, which has no values and only says what a type must have.
 
-So the checker makes a plain function of each. It is put into the scope of the package under a **hidden name**, one that the program did not write. From then on it is a function like `main`. It can be generic, it is exported, and the later stages compile it without knowing where it came from. Only two things are special: how it is declared, and how a name after a dot leads to it.
+So the checker makes a plain function of each. It is put into the scope of the package under a **[[hidden name]]**, one that the program did not write. From then on it is a function like `main`. It can be [[generic]], it stands in the [[export data]], and the later stages compile it without knowing where it came from. Only two things are special: how it is declared, and how a name after a dot leads to it.
 
 The three are the **[[static functions]]**, the **[[extension methods]]** and the **[[default methods]]**. This page is about their names and the first sort. [The next](extension.md) is about the second, and [the last](defaults.md) about the third.
 
@@ -37,7 +37,7 @@ g -> y
 h -> z
 ```
 
-What a function of each sort has, in this order:
+What a function of each sort has, in this order, as its [[type parameters]] and its parameters:
 
 | Sort | Its type parameters | Its parameters |
 | --- | --- | --- |

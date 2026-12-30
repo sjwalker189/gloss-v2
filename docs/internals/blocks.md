@@ -265,3 +265,11 @@ is held to is in the last column.
 | `rulesch-trace` | directive | `{{rulesch-trace FUNC PASS :: FIRST :: LAST \| CAPTION}}`: the rules that a pass applies, in their order | the second engine, whose result must be the compiler's |
 | `rulesch-tree` | directive | `{{rulesch-tree FUNC PASS \| CAPTION}}`: postorder, dominators and loops of each block | `gen/ruleschgraph.gl`, on the compiler's blocks |
 | `rulesch-set` | fence | a sparse set, changed line by line | the steps of the page |
+| `methods-names` | check | a package, and all its functions with hidden names, each with its type | the checker, and the steps of 2.17 |
+| `methods-calls` | check | declarations, an expression with a call, and the extension method that is called with its types, or a part of the message | the same |
+| `methods-gets` | check | a package, and the methods that its types get of interfaces, or a part of a message | the same |
+| `info-gives` | check | a file, a table of `Info`, and some of its entries, as the stage `info` writes them without the places. No entries: the table is empty | the checker |
+| `info-keys` | check | a table of `Info`, and the kinds of nodes that have an entry in it | the tables of all packages of std and the front end, and of the programs that test the compiler |
+| `info-read` | check | a table of `Info`, and the directories of `compiler/lib` that read it | the source |
+| `info-skipped` | check | why, a file, and nodes that have no entry in `types`; after "but" those that have one | the checker, and the rules of the page, which are held to all packages |
+| `info` | stage | `info TABLE`: a table of `Info`, a line for each entry | the checker |
