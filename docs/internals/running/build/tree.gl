@@ -1,0 +1,592 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// The tree of a function as the maker of SSA gets it, as text (the page
+// "The tree as text" has the form).
+
+package main;
+
+import std.fmt;
+
+import std.cmd.glossc.backend.abi;
+import std.cmd.glossc.backend.base;
+import std.cmd.glossc.backend.ir;
+import std.cmd.glossc.backend.typecheck;
+import std.cmd.glossc.backend.types;
+import std.cmd.glossc.internal.go.constant;
+import std.math;
+import std.cmd.glossc.internal.obj;
+import std.cmd.glossc.internal.src;
+
+struct BuildTree {
+	out: List<string>,
+	types: List<*types.Type>,
+	texts: List<string>,
+	links: Map<string, int>, // the types by their long names
+	whole: List<bool>, // the types that are described with all their parts
+	todo: List<int>, // those of them whose parts have not been looked at
+	names: List<*ir.Name>, // the function's, by number
+	ints: int, // how many registers hold integers that are passed
+	abi1: *abi.ABIConfig,
+	abi0: *abi.ABIConfig,
+	nobody: *ir.Name, // the pointers that are nil
+	nothing: *types.Sym,
+	nowhere: *obj.LSym,
+	never: *ir.Func,
+	untyped: *types.Type,
+	odd: string, // the operation of a node that the form has no words for
+}
+
+fn buildTree(ints: int, floats: int, frame: i64) *BuildTree {
+	val n = ir.newNameAt(src.noXPos, types.localPkg.lookup("build"), types.types[types.TINT]);
+	val a = ir.newTypeAssertExpr(src.noXPos, n, types.types[types.TINT]);
+	return &BuildTree(
+		out: [], types: [], texts: [], links: {}, whole: [], todo: [], names: [],
+		ints: ints, abi1: abi.newABIConfig(ints, floats, frame, 1), abi0: abi.newABIConfig(0, 0, frame, 0),
+		nobody: n.heapaddr, nothing: types.newInterface([]).sym(), nowhere: a.descriptor, never: n.Func, untyped: ir.newBlockStmt(src.noXPos, []).Type(), odd: "",
+	);
+}
+
+fn buildPos(p: src.XPos) string {
+	val i = base.ctxt.posTable.pos(p).base().inliningIndex();
+	val at = if i >= 0 { fmt.sprintf("@%d", i) } else { "" };
+	if !p.isKnown() {
+		return "(?" + at + ")";
+	}
+	val m = if p.isStmt() == src.PosIsStmt { "+" } else if p.isStmt() == src.PosNotStmt { "-" } else { "" };
+	return fmt.sprintf("(%s%d%s)", m, p.line(), at);
+}
+
+fn buildQuote(s: string) string { return fmt.sprintf("%q", s); }
+
+impl BuildTree {
+	fn add(&self, s: string) { self.out = append(self.out, s); }
+
+	// typ is the number of a type that a node or a variable has.
+	fn typ(&self, t: *types.Type) int {
+		val i = self.brief(t);
+		if !self.whole[i] {
+			self.whole[i] = true;
+			self.todo = append(self.todo, i);
+		}
+		return i;
+	}
+
+	// brief is the number of a type of which nobody asks what is in it. Two
+	// descriptions of one type have one number.
+	fn brief(&self, t: *types.Type) int {
+		val link = buildLink(t);
+		val known, ok = self.links[link];
+		if ok {
+			return known;
+		}
+		val i = len(self.types);
+		self.links[link] = i;
+		self.types = append(self.types, t);
+		self.whole = append(self.whole, false);
+		self.texts = append(self.texts, buildShort(fmt.sprintf("%v", t)));
+		return i;
+	}
+
+	fn text(&self, t: *types.Type) string { return self.texts[self.brief(t)]; }
+
+	// describe writes the types.
+	fn describe(&self) {
+		val parts: Map<int, string> = {};
+		for len(self.todo) > 0 {
+			val i = self.todo[len(self.todo) - 1];
+			self.todo = self.todo[:len(self.todo) - 1];
+			val t = self.types[i];
+			if t.widthCalculated() {
+				parts[i] = self.partsOf(t);
+			} else if t.isArray() {
+				// (A table of the runtime: nobody has asked for its size.)
+				parts[i] = fmt.sprintf(" elem t%d len %d", self.brief(t.elem()), t.numElem());
+			}
+		}
+		for i, t in self.types {
+			var s = fmt.sprintf("type t%d ", i) + buildKind(t);
+			if t.widthCalculated() {
+				s += fmt.sprintf(" size %d align %d", t.size(), t.alignment());
+				if t.hasPointers() {
+					s += " pointers";
+				}
+				if types.isDirectIface(t) {
+					s += " direct";
+				}
+				if t.isInterface() && t.isEmptyInterface() {
+					s += " empty";
+				}
+			}
+			s += parts[i] + " " + buildQuote(self.texts[i]);
+			val link = buildLink(t);
+			if link != self.texts[i] {
+				s += " link " + buildQuote(link);
+			}
+			self.add(s);
+		}
+	}
+
+	fn partsOf(&self, t: *types.Type) string {
+		return match t.kind() {
+			types.TPTR => fmt.sprintf(" elem t%d", if t.elem().isArray() { self.typ(t.elem()) } else { self.brief(t.elem()) }) + (if t.elem().notInHeap() { " outside" } else { "" }),
+			types.TSLICE => fmt.sprintf(" elem t%d", self.brief(t.elem())),
+			types.TARRAY => fmt.sprintf(" elem t%d len %d", if t.size() == 0 { self.brief(t.elem()) } else { self.typ(t.elem()) }, t.numElem()),
+			types.TSTRUCT => self.fields(t),
+			types.TFUNC => self.signature(t),
+			_ => "",
+		};
+	}
+
+	fn fields(&self, t: *types.Type) string {
+		val fs = t.fields();
+		var s = if len(fs) > 0 && (fs[len(fs) - 1].note == "gloss:\"enum\"" || fs[0].note == "gloss:\"tuple\"") { " value" } else { "" };
+		s += " fields [";
+		for k, f in fs {
+			// (A struct that is too large for a value is only ever asked
+			// for the fields that a node names.)
+			s += (if k > 0 { " " } else { "" }) + fmt.sprintf("t%d:%d", if t.size() > 64 { self.brief(f.Type) } else { self.typ(f.Type) }, f.offset);
+		}
+		return s + "]";
+	}
+
+	fn signature(&self, t: *types.Type) string {
+		var s = " params [";
+		for i, p in t.params() {
+			s += (if i > 0 { " " } else { "" }) + fmt.sprintf("t%d", self.typ(p.Type));
+		}
+		val a = self.abi1.abiAnalyze(t, false);
+		s += "] results [";
+		for i, p in a.outParams() {
+			s += (if i > 0 { " " } else { "" }) + fmt.sprintf("t%d", self.typ(p.Type));
+		}
+		s += "] inregs [";
+		for i, p in a.outParams() {
+			s += (if i > 0 { " " } else { "" }) + (if len(p.registers) > 0 { "1" } else { "0" });
+		}
+		return s + fmt.sprintf("] area %d area0 %d", a.argWidth(), self.abi0.abiAnalyze(t, false).argWidth());
+	}
+
+	fn func_(&self, f: *ir.Func, runtime: bool) {
+		self.names = f.dcl;
+		val t = f.Type();
+		self.add(fmt.sprintf("func %s t%d %s end %s", buildQuote(ir.funcName(f)), self.typ(t), buildPos(f.pos()), buildPos(f.endlineno)));
+		var flags = "flags";
+		if runtime { flags += " runtime"; }
+		if f.hasDefer() { flags += fmt.sprintf(" defers %d returns %d", f.numDefers, f.numReturns); }
+		if f.openCodedDeferDisallowed() { flags += " noopen"; }
+		if f.nilCheckDisabled() { flags += " nonilchecks"; }
+		if f.needctxt() { flags += " closure"; }
+		if f.pragma & ir.CgoUnsafeArgs != 0 { flags += " unsafeargs"; }
+		if f.ABI == obj.ABI0 { flags += " abi0"; }
+		self.add(flags);
+		val a = (if f.ABI == obj.ABI0 { self.abi0 } else { self.abi1 }).abiAnalyze(t, false);
+		// The registers of the parameters that are too large for a value.
+		val fields = t.recvParams();
+		for i, n in f.dcl {
+			var regs = "";
+			if n.class == ir.PPARAM {
+				for k, p in a.inParams() {
+					if k < len(fields) && fields[k].nname == n && len(p.registers) > 0 {
+						val ts, offs = p.registerTypesAndOffsets();
+						regs = " regs [";
+						for j, r in p.registers {
+							regs += (if j > 0 { " " } else { "" }) + fmt.sprintf("%d:t%d:%d", if ts[j].isFloat() { int(r) - self.ints } else { int(r) }, self.typ(ts[j]), offs[j]);
+						}
+						regs += "]";
+					}
+				}
+			}
+			for k, p in a.outParams() {
+				if t.results()[k].nname == n && len(p.registers) > 0 {
+					regs = " inregs";
+				}
+			}
+			self.name(i, n, regs);
+		}
+		if f.needctxt() {
+			val it = typecheck.newClosureStructIter(f.closureVars);
+			for k in len(f.closureVars) {
+				val n, typ, offset = it.next();
+				self.names = append(self.names, n);
+				self.name(len(self.names) - 1, n, fmt.sprintf(" captured %d slot t%d%s", offset, self.typ(typ), if n.byval() { " byval" } else { "" }));
+			}
+		}
+		var order = "";
+		for p in fields {
+			order += " " + self.formal(p);
+		}
+		self.add("params" + order);
+		order = "";
+		for p in t.results() {
+			order += " " + self.formal(p);
+		}
+		self.add("results" + order);
+		self.add("body");
+		self.nodes("-", f.body, 1);
+		self.describe();
+	}
+
+	fn formal(&self, p: *types.Field) string {
+		for i, n in self.names {
+			if p.nname == n {
+				return fmt.sprintf("n%d", i);
+			}
+		}
+		return "-";
+	}
+
+	fn number(&self, n: *ir.Name) int {
+		for i, m in self.names {
+			if m == n {
+				return i;
+			}
+		}
+		return -1;
+	}
+
+	fn name(&self, i: int, n: *ir.Name, more: string) {
+		var s = fmt.sprintf("name n%d ", i) + buildQuote(n.sym().name) + fmt.sprintf(" t%d ", self.typ(n.Type()));
+		s += match n.class {
+			ir.PPARAM => "param",
+			ir.PPARAMOUT => "result",
+			ir.PAUTO => "auto",
+			ir.PAUTOHEAP => "captive",
+			_ => "?",
+		};
+		s += " " + buildPos(n.pos());
+		if n.esc() == ir.escHeap { s += " heap"; }
+		if n.addrtaken() { s += " addrtaken"; }
+		if n.autoTemp() { s += " temp"; }
+		if n.nonMergeable() { s += " unmergeable"; }
+		if n.nonNil() { s += " nonnil"; }
+		if n.sym().isBlank() { s += " blank"; }
+		self.add(s + more);
+	}
+
+	fn nodes(&self, slot: string, l: ir.Nodes, deep: int) {
+		for n in l {
+			self.node(slot, n, deep);
+		}
+	}
+
+	// list writes a field that is a list, if there is anything in it.
+	fn list(&self, field: string, l: ir.Nodes, deep: int) {
+		if len(l) > 0 {
+			self.add(buildDeep(deep) + field + ":");
+			self.nodes("-", l, deep + 1);
+		}
+	}
+
+	fn node(&self, slot: string, n: ir.Node, deep: int) {
+		if n == nil {
+			return;
+		}
+		var s = buildDeep(deep) + slot + " ";
+		val op = n.op();
+		if op == ir.ONAME {
+			val x = n.(*ir.Name);
+			val i = self.number(x);
+			if i >= 0 {
+				self.add(s + fmt.sprintf("NAME n%d", i));
+				return;
+			}
+			if x.sym().isBlank() {
+				self.add(s + fmt.sprintf("NAME blank t%d", self.typ(x.Type())));
+				return;
+			}
+			s += "NAME " + (if x.class == ir.PFUNC { "func" } else { "global" });
+			s += " " + buildQuote(x.linksym().name) + fmt.sprintf(" t%d", self.typ(x.Type()));
+			val called = x.sym().pkg.prefix + "." + x.sym().name;
+			if x.class == ir.PFUNC && x.sym().pkg == ir.pkgs.runtime { s += " helper"; }
+			if x.class == ir.PFUNC && called != x.linksym().name { s += " called " + buildQuote(called); }
+			if x.class == ir.PFUNC && x.Func != self.never && x.Func.ABI == obj.ABI0 { s += " abi0"; }
+			if x.nonNil() { s += " nonnil"; }
+			self.add(s);
+			return;
+		}
+		s += op.string();
+		if n.Type() != self.untyped {
+			s += fmt.sprintf(" t%d", self.typ(n.Type()));
+		}
+		s += " " + buildPos(n.pos()) + self.words(n);
+		if n.Type() != self.untyped {
+			if n.nonNil() { s += " nonnil"; }
+		}
+		self.add(s);
+		self.list("init", n.Init(), deep + 1);
+		self.parts(n, deep + 1);
+	}
+
+	// words are what a node has besides its type, its position and the
+	// nodes under it.
+	fn words(&self, n: ir.Node) string {
+		val bounded = match n.op() {
+			ir.ODEREF => n.(*ir.StarExpr).bounded(),
+			ir.ODOTPTR => n.(*ir.SelectorExpr).bounded(),
+			ir.OINDEX => n.(*ir.IndexExpr).bounded(),
+			ir.OSPTR => n.(*ir.UnaryExpr).bounded(),
+			ir.OSLICE | ir.OSLICEARR | ir.OSLICESTR | ir.OSLICE3 | ir.OSLICE3ARR => n.(*ir.SliceExpr).bounded(),
+			_ => false,
+		};
+		return self.own(n) + (if bounded { " bounded" } else { "" });
+	}
+
+	fn own(&self, n: ir.Node) string {
+		match n.op() {
+			ir.OLITERAL => return self.literal(n),
+			ir.OCFUNC => return " " + buildQuote(n.(*ir.UnaryExpr).x.(*ir.Name).linksym().name),
+			ir.OLINKSYMOFFSET => {
+				val x = n.(*ir.LinksymOffsetExpr);
+				return fmt.sprintf(" %s offset %d", buildQuote(x.linksym.name), x.offset_);
+			}
+			ir.OCONVNOP => return if n.Type() == n.(*ir.ConvExpr).x.Type() { " same" } else { "" },
+			ir.ODOT => {
+				val x = n.(*ir.SelectorExpr);
+				val data = if ir.isReflectHeaderDataField(n) { " header" } else { "" };
+				for i, f in x.x.Type().fields() {
+					if f.sym == x.sel {
+						return fmt.sprintf(" field %d offset %d", i, x.offset()) + data;
+					}
+				}
+				return data;
+			}
+			ir.ODOTPTR => {
+				val x = n.(*ir.SelectorExpr);
+				val data = if ir.isReflectHeaderDataField(n) { " header" } else { "" };
+				if x.x.Type().isPtr() && x.x.Type().elem().isStruct() {
+					for i, f in x.x.Type().elem().fields() {
+						if f.sym == x.sel {
+							return fmt.sprintf(" field %d offset %d", i, x.offset()) + data;
+						}
+					}
+				}
+				return fmt.sprintf(" offset %d", x.offset()) + data;
+			}
+			ir.ODOTINTER => return fmt.sprintf(" offset %d", n.(*ir.SelectorExpr).offset()),
+			ir.ORESULT => return fmt.sprintf(" index %d", n.(*ir.ResultExpr).index),
+			ir.OSLICE | ir.OSLICEARR | ir.OSLICESTR | ir.OSLICE3 | ir.OSLICE3ARR => return if n.(*ir.SliceExpr).inLen { " inlen" } else { "" },
+			ir.OCALLFUNC | ir.OCALLINTER | ir.OAPPEND => {
+				val x = n.(*ir.CallExpr);
+				var s = "";
+				if n.op() == ir.OCALLFUNC && ir.isIntrinsicCall(x) { s += " intrinsic"; }
+				if x.reshape { s += " reshape"; }
+				if n.op() == ir.OAPPEND && x.esc() == ir.escNone { s += " local"; }
+				if x.useBuf { s += " usebuf"; }
+				if len(x.keepAlive) > 0 {
+					s += " alive [";
+					for i, v in x.keepAlive {
+						s += (if i > 0 { " " } else { "" }) + fmt.sprintf("n%d", self.number(v));
+					}
+					s += "]";
+				}
+				return s;
+			}
+			ir.OMOVE2HEAP => return if n.(*ir.MoveToHeapExpr).preserveCapacity { " keepcap" } else { "" },
+			ir.ODOTTYPE | ir.ODOTTYPE2 => {
+				val x = n.(*ir.TypeAssertExpr);
+				return (if x.useNilPanic { " nilpanic" } else { "" }) + (if x.descriptor != self.nowhere { " descriptor " + buildQuote(x.descriptor.name) } else { "" });
+			}
+			ir.OINTERFACESWITCH => return " descriptor " + buildQuote(n.(*ir.InterfaceSwitchStmt).descriptor.name),
+			ir.OLABEL => {
+				val l = n.(*ir.LabelStmt).label;
+				return if l.isBlank() { " blank" } else { " " + buildQuote(l.name) };
+			}
+			ir.OGOTO | ir.OBREAK | ir.OCONTINUE => return self.label(n.(*ir.BranchStmt).label),
+			ir.OFOR => return self.label(n.(*ir.ForStmt).label),
+			ir.OSWITCH => return self.label(n.(*ir.SwitchStmt).label),
+			ir.OSELECT => return self.label(n.(*ir.SelectStmt).label),
+			ir.OIF => return if n.(*ir.IfStmt).likely { " likely" } else { "" },
+			ir.ODEFER => return if n.esc() == ir.escNever { " stack" } else { "" },
+			ir.OINLMARK => return fmt.sprintf(" index %d", n.(*ir.InlineMarkStmt).index),
+			ir.OJUMPTABLE => {
+				val x = n.(*ir.JumpTableStmt);
+				var s = " cases [";
+				for i, c in x.cases {
+					val v, ok = constant.int64Val(c);
+					val u, _ = constant.uint64Val(c);
+					s += (if i > 0 { " " } else { "" }) + fmt.sprintf("%d", if ok { v } else { i64(u) });
+				}
+				s += "] targets [";
+				for i, l in x.targets {
+					s += (if i > 0 { " " } else { "" }) + buildQuote(l.name);
+				}
+				return s + "]";
+			}
+			_ => return "",
+		}
+	}
+
+	fn label(&self, l: *types.Sym) string { return if l == self.nothing { "" } else { " " + buildQuote(l.name) }; }
+
+	fn literal(&self, n: ir.Node) string {
+		val u = n.val();
+		val named = if n.sym() != self.nothing { " named" } else { "" };
+		val t = n.Type();
+		return named + match u.kind() {
+			constant.Int => fmt.sprintf(" int %d", ir.intVal(t, u)),
+			constant.Bool => " bool " + (if constant.boolVal(u) { "1" } else { "0" }),
+			constant.String => " string " + buildQuote(constant.stringVal(u)),
+			constant.Float => " float " + buildFloat(u, t.size() == 4),
+			_ => " complex " + buildFloat(constant.real(u), t.size() == 8) + " " + buildFloat(constant.imag(u), t.size() == 8),
+		};
+	}
+
+	// parts writes the nodes under a node, by the fields that they are in.
+	fn parts(&self, n: ir.Node, d: int) {
+		match n.op() {
+			ir.OLITERAL | ir.ONIL | ir.OCFUNC | ir.OLINKSYMOFFSET | ir.ORESULT | ir.OGETG | ir.OGETCALLERSP | ir.OFALL | ir.OLABEL | ir.OGOTO | ir.OBREAK | ir.OCONTINUE | ir.OINLMARK | ir.OSTRUCTLIT | ir.OARRAYLIT | ir.OSLICELIT => {}
+			ir.OBYTES2STRTMP | ir.OSTR2BYTESTMP | ir.OCONV | ir.OCONVNOP | ir.OSLICE2ARRPTR => self.node("x", n.(*ir.ConvExpr).x, d),
+			ir.OLT | ir.OEQ | ir.ONE | ir.OLE | ir.OGE | ir.OGT | ir.OADD | ir.OSUB | ir.OMUL | ir.ODIV | ir.OMOD | ir.OAND | ir.OOR | ir.OXOR | ir.OANDNOT | ir.OLSH | ir.ORSH | ir.OCOMPLEX | ir.OMAKEFACE | ir.OUNSAFEADD => {
+				val x = n.(*ir.BinaryExpr);
+				self.node("x", x.x, d);
+				self.node("y", x.y, d);
+			}
+			ir.OANDAND | ir.OOROR => {
+				val x = n.(*ir.LogicalExpr);
+				self.node("x", x.x, d);
+				self.node("y", x.y, d);
+			}
+			ir.ONEG | ir.ONOT | ir.OBITNOT | ir.OIMAG | ir.OREAL | ir.OPLUS | ir.OLEN | ir.OCAP | ir.OSPTR | ir.OITAB | ir.OIDATA | ir.OCHECKNIL => self.node("x", n.(*ir.UnaryExpr).x, d),
+			ir.ONEW => {
+				val x = n.(*ir.UnaryExpr).x;
+				if x != nil && x.op() == ir.ODYNAMICTYPE {
+					self.node("rtype", x.(*ir.DynamicType).rType, d);
+				}
+			}
+			ir.OADDR => self.node("x", n.(*ir.AddrExpr).x, d),
+			ir.ODEREF => self.node("x", n.(*ir.StarExpr).x, d),
+			ir.ODOT | ir.ODOTPTR | ir.ODOTINTER => self.node("x", n.(*ir.SelectorExpr).x, d),
+			ir.OINDEX => {
+				val x = n.(*ir.IndexExpr);
+				self.node("x", x.x, d);
+				self.node("index", x.index, d);
+			}
+			ir.OSLICEHEADER => {
+				val x = n.(*ir.SliceHeaderExpr);
+				self.node("ptr", x.ptr, d);
+				self.node("len", x.len, d);
+				self.node("cap", x.cap, d);
+			}
+			ir.OSTRINGHEADER => {
+				val x = n.(*ir.StringHeaderExpr);
+				self.node("ptr", x.ptr, d);
+				self.node("len", x.len, d);
+			}
+			ir.OSLICE | ir.OSLICEARR | ir.OSLICESTR | ir.OSLICE3 | ir.OSLICE3ARR => {
+				val x = n.(*ir.SliceExpr);
+				self.node("x", x.x, d);
+				self.node("low", x.low, d);
+				self.node("high", x.high, d);
+				self.node("max", x.max, d);
+			}
+			ir.OCALLFUNC | ir.OCALLINTER | ir.OAPPEND | ir.OMIN | ir.OMAX => {
+				val x = n.(*ir.CallExpr);
+				self.node("fun", x.fun, d);
+				self.list("args", x.args, d);
+			}
+			ir.OMOVE2HEAP => {
+				val x = n.(*ir.MoveToHeapExpr);
+				self.node("slice", x.slice, d);
+				self.node("rtype", x.rType, d);
+			}
+			ir.ODOTTYPE | ir.ODOTTYPE2 => {
+				val x = n.(*ir.TypeAssertExpr);
+				self.node("x", x.x, d);
+				self.node("itab", x.iTab, d);
+			}
+			ir.ODYNAMICDOTTYPE | ir.ODYNAMICDOTTYPE2 => {
+				val x = n.(*ir.DynamicTypeAssertExpr);
+				self.node("x", x.x, d);
+				self.node("source", x.srcRType, d);
+				self.node("rtype", x.rType, d);
+				self.node("itab", x.iTab, d);
+			}
+			ir.OBLOCK => self.list("list", n.(*ir.BlockStmt).list, d),
+			ir.ODCL => self.node("x", n.(*ir.Decl).x, d),
+			ir.OAS => {
+				val x = n.(*ir.AssignStmt);
+				self.node("x", x.x, d);
+				self.node("y", x.y, d);
+			}
+			ir.OAS2DOTTYPE | ir.OAS2FUNC => {
+				val x = n.(*ir.AssignListStmt);
+				self.list("lhs", x.lhs, d);
+				self.list("rhs", x.rhs, d);
+			}
+			ir.OIF => {
+				val x = n.(*ir.IfStmt);
+				self.node("cond", x.cond, d);
+				self.list("body", x.body, d);
+				self.list("else", x.Else, d);
+			}
+			ir.OFOR => {
+				val x = n.(*ir.ForStmt);
+				self.node("cond", x.cond, d);
+				self.node("post", x.post, d);
+				self.list("body", x.body, d);
+			}
+			ir.OSWITCH => self.list("compiled", n.(*ir.SwitchStmt).compiled, d),
+			ir.OSELECT => self.list("compiled", n.(*ir.SelectStmt).compiled, d),
+			ir.OJUMPTABLE => self.node("idx", n.(*ir.JumpTableStmt).idx, d),
+			ir.OINTERFACESWITCH => {
+				val x = n.(*ir.InterfaceSwitchStmt);
+				self.node("case", x.Case, d);
+				self.node("itab", x.itab, d);
+				self.node("rtype", x.runtimeType, d);
+				self.node("hash", x.hash, d);
+			}
+			ir.ORETURN => self.list("results", n.(*ir.ReturnStmt).results, d),
+			ir.OTAILCALL => self.node("call", n.(*ir.TailCallStmt).call, d),
+			ir.OGO | ir.ODEFER => {
+				val x = n.(*ir.GoDeferStmt);
+				self.node("call", x.call, d);
+				self.node("at", x.deferAt, d);
+			}
+			_ => self.odd = n.op().string(),
+		}
+	}
+}
+
+// buildLink is the name of a type in the whole program.
+fn buildLink(t: *types.Type) string { return (if t.noalg() { "noalg." } else { "" }) + t.linkString(); }
+
+// buildShort is the text of a type with the old names of uint8 and int32
+// replaced: a type has one record, whichever name the source has.
+fn buildShort(s: string) string {
+	var out = "";
+	var i = 0;
+	for i < len(s) {
+		var j = i;
+		for j < len(s) && (s[j] == '_' || s[j] == '.' || s[j] >= '0' && s[j] <= '9' || s[j] >= 'a' && s[j] <= 'z' || s[j] >= 'A' && s[j] <= 'Z' || s[j] >= 0x80) {
+			j++;
+		}
+		if j == i {
+			j = i + 1;
+		}
+		val w = s[i:j];
+		out += if w == "byte" { "uint8" } else if w == "rune" { "int32" } else if w == "any" { "interface {}" } else { w };
+		i = j;
+	}
+	return out;
+}
+
+fn buildFloat(u: constant.Value, small: bool) string {
+	val f, _ = constant.float64Val(u);
+	return fmt.sprintf("%d", i64(math.f64Bits(if small { f64(f32(f)) } else { f })));
+}
+
+fn buildDeep(n: int) string {
+	var s = "";
+	for _ in n { s += "  "; }
+	return s;
+}
+
+fn buildKind(t: *types.Type) string {
+	return match t.kind() {
+		types.TUNSAFEPTR => "rawptr",
+		types.TINTER => "interface",
+		_ => t.kind().string(),
+	};
+}

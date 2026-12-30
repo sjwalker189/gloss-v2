@@ -1,0 +1,682 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The pseudocode of the pages on building SSA is a program. This file reads
+// it, and buildrun.gl runs it on trees that the compiler wrote down, so what
+// is compared with the compiler is what a reader copies, line for line. The
+// page build/state explains the notation to its reader.
+
+import std.text;
+
+enum BuildreadExpr {
+	Local(slot: int),
+	Global(at: int),
+	Value(v: BuildrunVal),
+	Field(of: BuildreadExpr, name: int),
+	Index(of: BuildreadExpr, at: BuildreadExpr),
+	Cut(of: BuildreadExpr, from: BuildreadExpr, to: BuildreadExpr),
+	Call(site: int, args: List<BuildreadExpr>),
+	Items(es: List<BuildreadExpr>),
+	Make(kind: string, names: List<int>, es: List<BuildreadExpr>),
+	// how is list, first, any, all or sum.
+	Each(how: string, body: BuildreadExpr, slot: int, over: BuildreadExpr, cond: BuildreadExpr, id: int),
+	Not(e: BuildreadExpr),
+	Both(op: string, a: BuildreadExpr, b: BuildreadExpr, id: int),
+}
+
+enum BuildreadStep {
+	Set(to: List<BuildreadExpr>, e: BuildreadExpr, id: int),
+	Append(e: BuildreadExpr, to: BuildreadExpr, id: int),
+	If(conds: List<BuildreadExpr>, blocks: List<List<BuildreadStep>>, id: int),
+	For(slot: int, over: BuildreadExpr, body: List<BuildreadStep>, id: int),
+	While(cond: BuildreadExpr, body: List<BuildreadStep>, id: int),
+	Return(e: BuildreadExpr, id: int),
+	Do(e: BuildreadExpr, id: int),
+	Stop(why: string, id: int),
+}
+
+struct BuildreadProc {
+	name: string,
+	page: string,
+	params: int,
+	slots: List<string>, // its variables, the parameters first
+	body: List<BuildreadStep>,
+}
+
+struct BuildreadProgram {
+	procs: List<BuildreadProc>,
+	index: Map<string, int>, // the procedures by name
+	fields: Map<string, int>, // the names of fields, numbered
+	fieldNames: List<string>,
+	globals: Map<string, int>,
+	sites: List<int>, // what each call calls: a procedure, or -1 - k for builtin k
+	ids: List<string>, // each step and each and, or and if by its number
+	asks: List<bool>, // which of these can be yes or no
+}
+
+struct BuildreadPiece {
+	page: string,
+	body: string,
+}
+
+struct BuildreadLine {
+	deep: int,
+	words: List<string>,
+	text: string,
+}
+
+// buildreadGiven are the names that have a value before the first step, or that
+// the procedures share.
+const buildreadGiven = [
+	"fn", "entry", "cur", "blocks", "vars", "reads", "lines", "last", "labels", "breaks", "continues", "breakTo", "continueTo", "consts", "panics", "lastCall", "pending", "rooms", "saved", "deferReturn", "notes", "start", "sp", "sb", "open", "bitsAt",
+	"machine", "frame", "caches", "small", "nowhere",
+	"int", "uint8", "int32", "uint32", "int64", "uint64", "uintptr", "bool", "float32", "float64", "rawptr", "bytePtr", "mem", "void", "deferRecord",
+];
+
+// buildreadNamed are names that stand for themselves.
+const buildreadNamed = ["param", "result", "auto", "captive", "global", "func", "normal", "tail", "go", "deferred", "deferStack", "never", "arm64", "amd64"];
+
+// buildreadBuiltins are the functions of the notation, with the most arguments
+// that each takes.
+const buildreadBuiltins = [
+	("len", 1), ("text", 1), ("marked", 2), ("known", 1), ("lineOf", 1), ("ptr", 1), ("several", 1), ("roomType", 2), ("empty", 0), ("upto", 2), ("downto", 2), ("min", 2), ("max", 2), ("power", 1), ("wrap", 2), ("byteAt", 2), ("byAlign", 1), ("waysIn", 1), ("trace", 1),
+];
+
+const buildreadLoose = ["and", "or", "+", "*", "/", "??", "=", "/=", "in", "is", "to", "<-", "startsWith", "endsWith"];
+
+fn buildreadWords(l: string) Result<List<string>, string> {
+	var out: List<string> = [];
+	var i = 0;
+	for i < len(l) {
+		val c = l[i];
+		if c == ' ' {
+			i++;
+		} else if l[i:].startsWith("-- ") {
+			break;
+		} else if c == '"' || c == '\'' {
+			// (A string in single quotes is one with double quotes in it.)
+			val n = l[i + 1:].indexOf(l[i:i + 1]).okOr("a string without its end")?;
+			out.push(l[i:i + n + 2]);
+			i += n + 2;
+		} else if isNameByte(c) {
+			var j = i;
+			for j < len(l) && isNameByte(l[j]) {
+				j++;
+			}
+			out.push(l[i:j]);
+			i = j;
+		} else if val Some(op) = ["<-", "/=", "<=", ">=", "??"].find(o => l[i:].startsWith(o)) {
+			out.push(op);
+			i += len(op);
+		} else if "=<>+-*/()[]{},:.".contains(l[i:i + 1]) {
+			out.push(l[i:i + 1]);
+			i++;
+		} else {
+			return Err(`no word of the notation begins with ${l[i:]}`);
+		}
+	}
+	return Ok(out);
+}
+
+// buildreadLines puts the lines together that are one step: a line goes on
+// while a bracket is open, after an operator, and before one.
+fn buildreadLines(p: BuildreadPiece) Result<List<BuildreadLine>, string> {
+	var out: List<BuildreadLine> = [];
+	var open = 0;
+	for l in p.body.lines() {
+		val words = buildreadWords(l).mapErr(e => `pages/${p.page}.md: ${l}: ${e}`)?;
+		if len(words) == 0 {
+			continue;
+		}
+		val deep = len(l) - len(l.trimStart());
+		var more = open > 0;
+		if len(out) > 0 {
+			val before = out[len(out) - 1];
+			val end = before.words[len(before.words) - 1];
+			more = more || end == "," || end == "not" || end == "-" || buildreadLoose.contains(end) || buildreadLoose.contains(words[0]);
+			if more {
+				if deep <= before.deep * 4 && open == 0 {
+					return Err(`pages/${p.page}.md: the line "${l.trim()}" goes on with the one above and is not deeper`);
+				}
+				out[len(out) - 1].words.push(...words);
+				out[len(out) - 1].text += " " + l.trim();
+			}
+		}
+		if !more {
+			if deep % 4 != 0 {
+				return Err(`pages/${p.page}.md: the line "${l.trim()}" is ${deep} spaces deep`);
+			}
+			out.push(BuildreadLine(deep: deep / 4, words: words, text: l.trim()));
+		}
+		open += words.count(w => ["(", "[", "{"].contains(w)) - words.count(w => [")", "]", "}"].contains(w));
+	}
+	return Ok(out);
+}
+
+struct BuildReader {
+	page: string,
+	lines: List<BuildreadLine>,
+	at: int = 0,
+	words: List<string> = [],
+	w: int = 0,
+	slots: List<string> = [],
+	program: *BuildreadProgram,
+	calls: List<(string, int, string)> = [],
+	tables: Map<string, BuildrunVal>, // the tables that the pages name
+	wrong: string = "",
+}
+
+// buildread reads the pieces. What is wrong in them is said with the line.
+fn buildread(pieces: List<BuildreadPiece>) Result<*BuildreadProgram, string> {
+	val program = &BuildreadProgram(procs: [], index: {}, fields: {}, fieldNames: [], globals: {}, sites: [], ids: [], asks: []);
+	for g in buildreadGiven {
+		program.globals[g] = len(program.globals);
+	}
+	val r = &BuildReader(page: "", lines: [], program: program, tables: {});
+	// The tables come first: a page may use that of a later one.
+	for tables in [true, false] {
+		for p in pieces {
+			r.page = p.page;
+			r.lines = buildreadLines(p)?;
+			r.at = 0;
+			for r.at < len(r.lines) {
+				val l = r.lines[r.at];
+				if (l.deep == 0 && len(l.words) > 1 && l.words[1] == "<-") != tables {
+					r.at++;
+					continue;
+				}
+				r.proc();
+				if r.wrong != "" {
+					return Err(`pages/${p.page}.md: ${r.wrong}, in the line "${r.lines[min(r.at, len(r.lines) - 1)].text}"`);
+				}
+			}
+		}
+	}
+	for c in r.calls {
+		val name, args, page = c;
+		var takes = -1;
+		if val Some(i) = program.index.get(name) {
+			takes = program.procs[i].params;
+			program.sites.push(i);
+		} else if val Some(k) = buildreadBuiltins.map(b => b.0).collect().indexOf(name) {
+			takes = buildreadBuiltins[k].1;
+			program.sites.push(-1 - k);
+		} else {
+			return Err(`pages/${page}.md calls ${name}, which no page of the chapters has`);
+		}
+		if args > takes {
+			return Err(`pages/${page}.md calls ${name} with ${args} arguments, and it takes ${takes}`);
+		}
+	}
+	return Ok(program);
+}
+
+impl BuildReader {
+	fn fail(&self, why: string) {
+		if self.wrong == "" {
+			self.wrong = why;
+		}
+		self.w = len(self.words);
+	}
+
+	fn word(self, n: int = 0) string {
+		return if self.w + n < len(self.words) { self.words[self.w + n] } else { "" };
+	}
+
+	fn has(&self, w: string) bool {
+		if self.word() == w {
+			self.w++;
+			return true;
+		}
+		return false;
+	}
+
+	fn need(&self, w: string) {
+		if !self.has(w) {
+			self.fail(`"${w}" is expected before "${self.word()}"`);
+		}
+	}
+
+	fn name(&self) string {
+		val n = self.word();
+		if n == "" || !isNameByte(n[0]) || n[0] >= '0' && n[0] <= '9' {
+			self.fail(`a name is expected before "${n}"`);
+			return "";
+		}
+		self.w++;
+		return n;
+	}
+
+	fn id(&self, asks: bool) int {
+		self.program.asks.push(asks);
+		self.program.ids.push(`pages/${self.page}.md: ${self.lines[self.at].text}`);
+		return len(self.program.ids) - 1;
+	}
+
+	fn slot(&self, name: string) int {
+		if val Some(i) = self.slots.indexOf(name) {
+			return i;
+		}
+		if buildreadNamed.contains(name) {
+			self.fail(`${name} is a word of the notation`);
+		}
+		self.slots.push(name);
+		return len(self.slots) - 1;
+	}
+
+	fn field(&self, name: string) int { return self.program.field(name); }
+
+	fn proc(&self) {
+		val l = self.lines[self.at];
+		if l.deep != 0 {
+			self.fail("a procedure begins at the margin");
+			return;
+		}
+		self.words = l.words;
+		self.w = 0;
+		self.slots = [];
+		val name = self.name();
+		if self.has("<-") {
+			// A table of the pages.
+			if self.tables.get(name).isSome() {
+				self.fail(`there are two tables ${name}`);
+				return;
+			}
+			self.tables[name] = self.table();
+			self.ends();
+			return;
+		}
+		self.need("(");
+		for self.wrong == "" && !self.has(")") {
+			_ = self.slot(self.name());
+			if self.word() != ")" {
+				self.need(",");
+			}
+		}
+		val params = len(self.slots);
+		self.need(":");
+		if self.program.index.get(name).isSome() || buildreadBuiltins.any(b => b.0 == name) {
+			self.fail(`there are two procedures ${name}`);
+		}
+		if self.wrong != "" {
+			return;
+		}
+		val body = self.after(0);
+		self.program.index[name] = len(self.program.procs);
+		self.program.procs.push(BuildreadProc(name: name, page: self.page, params: params, slots: self.slots, body: body));
+	}
+
+	fn table(&self) BuildrunVal {
+		if self.has("[") {
+			var l: List<BuildrunVal> = [];
+			for self.wrong == "" && !self.has("]") {
+				l.push(self.symbol());
+				if self.word() != "]" {
+					self.need(",");
+				}
+			}
+			return BuildrunVal.List(&BuildrunList(items: l));
+		}
+		self.need("{");
+		val t = &BuildrunTable(keys: [], vals: [], at: {});
+		for self.wrong == "" && !self.has("}") {
+			val k = self.symbol();
+			self.need(":");
+			t.put(k, self.symbol());
+			if self.word() != "}" {
+				self.need(",");
+			}
+		}
+		return BuildrunVal.Table(t);
+	}
+
+	fn symbol(&self) BuildrunVal {
+		val w = self.word();
+		self.w++;
+		if w != "" && w[0] == '"' {
+			return BuildrunVal.Text(w[1:len(w) - 1]);
+		}
+		return BuildrunVal.Text(w);
+	}
+
+	// after reads what stands after a colon: the rest of the line, or a block
+	// that is deeper than deep.
+	fn after(&self, deep: int) List<BuildreadStep> {
+		if self.wrong != "" {
+			return [];
+		}
+		if self.w < len(self.words) {
+			val s = self.step(deep);
+			return [s];
+		}
+		self.at++;
+		var out: List<BuildreadStep> = [];
+		for self.wrong == "" && self.at < len(self.lines) && self.lines[self.at].deep > deep {
+			if self.lines[self.at].deep != deep + 1 {
+				self.fail("the block is too deep");
+				break;
+			}
+			self.words = self.lines[self.at].words;
+			self.w = 0;
+			out.push(self.step(deep + 1));
+		}
+		if len(out) == 0 {
+			self.fail("a block is expected");
+		}
+		return out;
+	}
+
+	fn ends(&self) {
+		if self.w < len(self.words) {
+			self.fail(`nothing is expected at "${self.word()}"`);
+		}
+		if self.wrong == "" {
+			self.at++;
+		}
+	}
+
+	fn step(&self, deep: int) BuildreadStep {
+		val id = self.id(self.word() == "if");
+		if self.has("if") {
+			var conds: List<BuildreadExpr> = [];
+			var blocks: List<List<BuildreadStep>> = [];
+			for self.wrong == "" {
+				conds.push(self.expr());
+				self.need(":");
+				blocks.push(self.after(deep));
+				if self.wrong != "" || self.at >= len(self.lines) || self.lines[self.at].deep != deep || self.lines[self.at].words[0] != "else" {
+					break;
+				}
+				self.words = self.lines[self.at].words;
+				self.w = 1;
+				if self.has("if") {
+					continue;
+				}
+				self.need(":");
+				blocks.push(self.after(deep));
+				break;
+			}
+			return BuildreadStep.If(conds, blocks, id);
+		}
+		if self.has("for") {
+			val s = self.slot(self.name());
+			self.need("in");
+			val over = self.expr();
+			self.need(":");
+			return BuildreadStep.For(s, over, self.after(deep), id);
+		}
+		if self.has("while") {
+			val c = self.expr();
+			self.need(":");
+			return BuildreadStep.While(c, self.after(deep), id);
+		}
+		if self.has("return") {
+			val e = if self.w < len(self.words) { self.expr() } else { BuildreadExpr.Value(BuildrunVal.Nothing) };
+			self.ends();
+			return BuildreadStep.Return(e, id);
+		}
+		if self.has("stop") {
+			val w = self.word();
+			self.w++;
+			self.ends();
+			return BuildreadStep.Stop(w, id);
+		}
+		if self.has("append") {
+			val e = self.expr();
+			self.need("to");
+			val to = self.expr();
+			self.ends();
+			return BuildreadStep.Append(e, to, id);
+		}
+		if !self.words[self.w:].contains("<-") {
+			val e = self.expr();
+			self.ends();
+			return BuildreadStep.Do(e, id);
+		}
+		// The value is read first: it may not use a variable that has none.
+		val from = self.w;
+		self.w += self.words[self.w:].indexOf("<-").unwrap(0) + 1;
+		var e = self.expr();
+		if self.word() == "," {
+			var es = [e];
+			for self.has(",") {
+				es.push(self.expr());
+			}
+			e = BuildreadExpr.Items(es);
+		}
+		self.ends();
+		if self.wrong != "" {
+			return BuildreadStep.Do(e, id);
+		}
+		self.w = from;
+		var to: List<BuildreadExpr> = [];
+		for self.wrong == "" {
+			val n = self.word();
+			if [",", "<-"].contains(self.word(1)) && self.program.globals.get(n).isNone() {
+				self.w++;
+				to.push(BuildreadExpr.Local(self.slot(n)));
+			} else {
+				to.push(self.primary());
+			}
+			if !self.has(",") {
+				break;
+			}
+		}
+		if self.word() != "<-" && self.wrong == "" {
+			self.at--;
+			self.fail("a place is expected before <-");
+		}
+		return BuildreadStep.Set(to, e, id);
+	}
+
+	fn expr(&self) BuildreadExpr {
+		var a = self.conjunction();
+		for self.has("or") {
+			val id = self.id(true);
+			val b = self.conjunction();
+			a = BuildreadExpr.Both("or", a, b, id);
+		}
+		return a;
+	}
+
+	fn conjunction(&self) BuildreadExpr {
+		var a = self.negation();
+		for self.has("and") {
+			val id = self.id(true);
+			val b = self.negation();
+			a = BuildreadExpr.Both("and", a, b, id);
+		}
+		return a;
+	}
+
+	fn negation(&self) BuildreadExpr {
+		if self.has("not") {
+			return BuildreadExpr.Not(self.negation());
+		}
+		val a = self.other();
+		for op in ["=", "/=", "<", ">", "<=", ">=", "in", "startsWith", "endsWith"] {
+			if self.has(op) {
+				return BuildreadExpr.Both(op, a, self.other(), -1);
+			}
+		}
+		return a;
+	}
+
+	fn other(&self) BuildreadExpr {
+		var a = self.sum();
+		for self.has("??") {
+			a = BuildreadExpr.Both("??", a, self.sum(), -1);
+		}
+		return a;
+	}
+
+	fn sum(&self) BuildreadExpr {
+		var a = self.product();
+		for self.word() == "+" || self.word() == "-" {
+			val op = self.word();
+			self.w++;
+			a = BuildreadExpr.Both(op, a, self.product(), -1);
+		}
+		return a;
+	}
+
+	fn product(&self) BuildreadExpr {
+		var a = self.primary();
+		for self.word() == "*" || self.word() == "/" {
+			val op = self.word();
+			self.w++;
+			a = BuildreadExpr.Both(op, a, self.primary(), -1);
+		}
+		return a;
+	}
+
+	// each reads what follows a bracket, if it is a for, up to the bracket
+	// that closes it.
+	fn each(&self, how: string, close: string) ?BuildreadExpr {
+		// The variable is found first, since the expression uses it.
+		var depth = 0;
+		var i = self.w;
+		for i < len(self.words) && (depth > 0 || self.words[i] != "for" && self.words[i] != close) {
+			depth += if ["(", "["].contains(self.words[i]) { 1 } else if [")", "]"].contains(self.words[i]) { -1 } else { 0 };
+			i++;
+		}
+		if i + 1 >= len(self.words) || self.words[i] != "for" {
+			return None;
+		}
+		val s = self.slot(self.words[i + 1]);
+		val id = self.id(false);
+		val body = self.expr();
+		self.need("for");
+		_ = self.name();
+		self.need("in");
+		val over = self.expr();
+		val cond = if self.has("if") { self.expr() } else { BuildreadExpr.Value(BuildrunVal.Bool(true)) };
+		self.need(close);
+		return Some(BuildreadExpr.Each(how, body, s, over, cond, id));
+	}
+
+	fn primary(&self) BuildreadExpr {
+		var e = self.first();
+		for self.wrong == "" {
+			if self.has(".") {
+				e = BuildreadExpr.Field(e, self.field(self.name()));
+			} else if self.has("[") {
+				val none = BuildreadExpr.Value(BuildrunVal.Nothing);
+				if self.has(":") {
+					e = BuildreadExpr.Cut(e, none, self.expr());
+				} else {
+					val i = self.expr();
+					if self.has(":") {
+						e = BuildreadExpr.Cut(e, i, if self.word() == "]" { none } else { self.expr() });
+					} else {
+						e = BuildreadExpr.Index(e, i);
+					}
+				}
+				self.need("]");
+			} else {
+				break;
+			}
+		}
+		return e;
+	}
+
+	fn first(&self) BuildreadExpr {
+		val w = self.word();
+		val none = BuildreadExpr.Value(BuildrunVal.Nothing);
+		if w == "" {
+			self.fail("something is expected at the end");
+			return none;
+		}
+		if self.has("(") {
+			val e = self.expr();
+			self.need(")");
+			return e;
+		}
+		if self.has("[") {
+			if val Some(e) = self.each("list", "]") {
+				return e;
+			}
+			return BuildreadExpr.Items(self.items("]"));
+		}
+		if w[0] == '"' || w[0] == '\'' {
+			self.w++;
+			return BuildreadExpr.Value(BuildrunVal.Text(w[1:len(w) - 1]));
+		}
+		if val Ok(n) = i64.parse(w) {
+			self.w++;
+			return BuildreadExpr.Value(BuildrunVal.Num(n));
+		}
+		val n = self.name();
+		if self.word() == "(" {
+			self.w++;
+			if ["any", "all", "first", "sum"].contains(n) {
+				if val Some(e) = self.each(n, ")") {
+					return e;
+				}
+				self.fail(`${n} needs a for`);
+				return none;
+			}
+			if n[0] >= 'A' && n[0] <= 'Z' {
+				var names: List<int> = [];
+				var es: List<BuildreadExpr> = [];
+				for self.wrong == "" && !self.has(")") {
+					names.push(self.field(self.name()));
+					self.need(":");
+					es.push(self.expr());
+					if self.word() != ")" {
+						self.need(",");
+					}
+				}
+				return BuildreadExpr.Make(n, names, es);
+			}
+			val args = self.items(")");
+			self.calls.push((n, len(args), self.page));
+			return BuildreadExpr.Call(len(self.calls) - 1, args);
+		}
+		if n == "true" || n == "false" {
+			return BuildreadExpr.Value(BuildrunVal.Bool(n == "true"));
+		}
+		if n == "none" {
+			return none;
+		}
+		if val Some(i) = self.slots.indexOf(n) {
+			return BuildreadExpr.Local(i);
+		}
+		if val Some(g) = self.program.globals.get(n) {
+			return BuildreadExpr.Global(g);
+		}
+		if val Some(t) = self.tables.get(n) {
+			return BuildreadExpr.Value(t);
+		}
+		if n != "" && n[0] >= 'A' && n[0] <= 'Z' || buildreadNamed.contains(n) {
+			return BuildreadExpr.Value(BuildrunVal.Text(n));
+		}
+		self.fail(`${n} has no value yet`);
+		return none;
+	}
+
+	fn items(&self, close: string) List<BuildreadExpr> {
+		var out: List<BuildreadExpr> = [];
+		for self.wrong == "" && !self.has(close) {
+			out.push(self.expr());
+			if self.word() != close {
+				self.need(",");
+			}
+		}
+		return out;
+	}
+}
+
+impl BuildreadProgram {
+	fn field(&self, name: string) int {
+		if val Some(i) = self.fields.get(name) {
+			return i;
+		}
+		self.fields[name] = len(self.fieldNames);
+		self.fieldNames.push(name);
+		return len(self.fieldNames) - 1;
+	}
+}
