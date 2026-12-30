@@ -183,6 +183,7 @@ A term is explained in full where it first appears. This page has a short defini
 | modular inverse | | 4.7 | For an odd number the one whose product with it is 1, in arithmetic of a fixed number of bits. |
 | recipe | | 4.7 | One or two instructions that make a product by a constant from sums and shifts. |
 | intrinsic | | 4.11 | A function whose call the compiler replaces by an operation. |
+| dominance frontier | | 4.10 | The blocks at which the part of a function that a block dominates ends: an edge leads to them from that part, and the block does not dominate them. |
 | copy | | 4.12 | A value that is another value. Passes leave copies behind, and a later one removes them. |
 | dead code | | 4.12 | Values that nothing uses, and blocks that nothing reaches. |
 | critical edge | | 4.12 | An edge from a block with several ways out to one with several ways in. Nothing can be put on it without a block of its own. |

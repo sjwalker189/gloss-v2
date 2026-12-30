@@ -265,3 +265,11 @@ is held to is in the last column.
 | `rulesch-trace` | directive | `{{rulesch-trace FUNC PASS :: FIRST :: LAST \| CAPTION}}`: the rules that a pass applies, in their order | the second engine, whose result must be the compiler's |
 | `rulesch-tree` | directive | `{{rulesch-tree FUNC PASS \| CAPTION}}`: postorder, dominators and loops of each block | `gen/ruleschgraph.gl`, on the compiler's blocks |
 | `rulesch-set` | fence | a sparse set, changed line by line | the steps of the page |
+| `phis-kinds` | check | a pass, and the changes of blocks that it asks for, in their order | the source |
+| `phis-shapes` | check | the shapes of blocks in which other phis can be repaired, as conditions in words | the steps of the page, on the made functions of `running/phis-cases.txt` |
+| `phis-words` | check | the operations of a list; `poor`, `nomark` or `divides` says which | the source |
+| `phiscalls-steps` | check | a function of the runtime, and the values that stand for its call | the dumps of the maps; for the others the operations of R.20 |
+| `phiscalls-switches` | check | the switch of the processor, and the operations that ask it | the values that the compiler makes |
+| `phiscalls-types` | check | operations, what they give, and its type. Operations behind the name need not be met | the values that the compiler makes of a call of each intrinsic, for both machines |
+| `phis-roots` | directive | `{{phis-roots FUNC VARIABLE \| CAPTION}}`: the blocks that the algorithm for large functions takes for a variable | the steps of the page |
+| `phis-steps` | directive | `{{phis-steps FUNC \| CAPTION}}`: the reads that the simple algorithm resolves, in order | the steps of the page, whose result is the compiler's |
