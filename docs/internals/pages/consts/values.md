@@ -11,7 +11,7 @@ search: How the Gloss checker keeps the value of a constant while a program is c
 
 The compiler need not calculate like that. It has time, and it can use as many digits as it likes. So in Gloss `0.1 + 0.2 == 0.3` is true, and `1 << 70 >> 60` is 1024 though no integer type holds `1 << 70`. An expression whose value the compiler works out in this way is a **constant**, and to work it out is [[constant folding]]. Only where the program stores the result is it rounded, once.
 
-What comes in is an expression of [the tree](../tree/views.md). What goes out are its type and its value, or a message. This page has the values and what is done with them. [The next](numbers.md) has the arithmetic of long numbers below it. [The third](types.md) has the types, and the procedure that goes through an expression. [The fourth](taking.md) says which types can take which value, and [the fifth](declared.md) how `const` and `val` name one.
+What comes in is an expression of [the tree](../tree/views.md). What goes out are its type and its value, or a message. This page has the values and what is done with them. [The next](numbers.md) has the arithmetic of long numbers below it. [The third](types.md) has the types, and the procedure that goes through an expression. [The fourth](taking.md) says which types can take which value, [the fifth](messages.md) how the messages are worded, and [the last](declared.md) how `const` and `val` name a constant.
 
 ## What is a constant
 
@@ -19,7 +19,7 @@ These expressions are constants, and no others are:
 
 - a number, a character, `true`, `false`, and a string, unless it has a `${` in it;
 - the name of a constant;
-- `T.Min` and `T.Max` of an integer type `T`, and `T.Max` and `T.SmallestNonzero` of a floating-point type;
+- `T.Min` and `T.Max` of an integer type `T`, and `T.Max` and `T.SmallestNonzero` of a floating-point type, where `T` is one of [the types with a size](taking.md#ranges) and none that a program declares;
 - a constant in parentheses, and an operator with constant operands;
 - `T(x)` of a constant `x`, where `T` is a type of numbers, strings or bools;
 - `len(s)` of a constant string, and `len(a)` and `cap(a)` of an array or of a pointer to one, whatever is in it;
@@ -50,9 +50,9 @@ A value is one of these. The last column has the compiler's own names, from `int
 | Whole | `neg`, `n` | a whole number: its sign, and its size as a [natural number](numbers.md#natural-numbers) of any length | `int64Val`, `intVal` |
 | Fraction | `neg`, `n`, `d` | exactly `n / d` | `ratVal` |
 | Rounded | `neg`, `m`, `e` | `0.m * 2^e`: a number with [512 bits](numbers.md#numbers-with-512-bits) | `floatVal` |
-| Lost | | a number that is too large to be kept | `unknownVal` |
+| Lost | | nothing: the number was too large to be kept, and [an error](#a-lost-number) follows | `unknownVal` |
 
-The source has two forms for whole numbers. The first is for those that an `i64` holds, and saves memory; it changes no result. It also has one for complex numbers, which Gloss does not have. The compiler's back end, code translated from Go, still handles them.
+The source has a second form for whole numbers that an `i64` holds. It saves memory and changes no result.
 
 These hold for every value:
 
@@ -137,7 +137,6 @@ Two numbers of different forms are first brought to the wider one: Whole, then F
 
 ```pseudo | a op b for two numbers of one form, and for Text. whole says that the type is one of whole numbers. The signs are as usual: a difference is a sum with the second sign turned, and a product is negative if one of the two is. b is not 0 in a division.
 calc(op, a, b, whole):
-    if either is Lost: return Lost
     if both are Text:
         return a.s followed by b.s
     widen the narrower one
@@ -185,7 +184,9 @@ The test for 4096 bits is made after each operation, and only there. A literal m
 | `1e2000 / 3 * 3 == 1e2000` | untyped bool | `true` | rounded twice, and right by luck |
 | `1e1234 * 7 / 7 - 1e1234` | untyped float | `0` | |
 
-**Lost.** The exponent of a Rounded number has 32 bits. A result above that is Lost, and one below it is 0. After the first Lost value every number that comes of it is Lost, and every comparison with it is false. The compiler has no message for this, and it should have the one for literals: the front end goes on, and the unit's writer stops the compiler with an internal error. A constant of 600 million digits is no accident, so report it where the operation stands.
+### A Lost number
+
+The exponent of a Rounded number has 32 bits. A result below that range is 0, and one above it is Lost. A Lost number is never an operand: the literal is an error, and so is the operator whose result is Lost, by [the procedure](types.md#the-procedure) of the third page. The compiler of today has the error for literals only, and goes on with a Lost result. What comes of that is among [its faults](messages.md#what-the-compiler-does-wrongly).
 
 ## The bits of whole numbers
 
@@ -283,6 +284,6 @@ The 4 is a number that has worked. An error can grow beyond four bits in a long 
 
 A compiler that folds with the machine's own `f64` is simpler, and wrong in three ways. Its results depend on the order of the operations. `0.1 + 0.2 == 0.3` is false for it, and a table of constants written as `1.0 / 3` has a last bit that a reader does not expect. And `1 << 64 - 1` needs 64 bits without a sign while `-1` needs a sign, so one machine type is not enough even for whole numbers.
 
-What Go's specification asks for is less than what the compiler has: 256 bits for whole numbers, the same for the mantissa of others, and an error where something is lost. The limits here, 512 bits and 4096, are Go's compiler's, whose package this is.
+The limits, 512 bits and 4096, come from Go's compiler, whose package this is. They could be others.
 
 **In a first version** leave Rounded out. Keep every number that is not whole as a Fraction, and refuse a literal whose exponent is beyond 4096 bits. None of the {{m constsarea.all}} constants in {{m constsarea.packages}} packages of the tree, the runtime and the mathematics of the library among them, is Rounded. Whole numbers above 64 bits cannot be left out: to work out `1 << 64 - 1` a number of 65 bits is needed on the way.

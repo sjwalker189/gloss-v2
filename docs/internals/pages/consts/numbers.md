@@ -3,7 +3,7 @@ tab: Long numbers
 chapter: 2.9
 place: 2
 need: Required. Numbers with 512 bits can wait: see the page before.
-search: The arithmetic under the constants of the Gloss compiler. Natural numbers of any length with addition, multiplication, long division and the greatest common divisor, numbers with 512 bits and their rounding, the nearest f64 and f32 of a fraction, and how a value is written in a message.
+search: The arithmetic under the constants of the Gloss compiler. Natural numbers of any length with addition, multiplication, long division and the greatest common divisor, numbers with 512 bits and their rounding, and the nearest f64 and f32 of a fraction.
 
 ```bits 64 40091eb851eb851f | 3.14 as an `f64`. The 52 bits at the end are what is left of 157/50 after the first bit, rounded.
 63 sign = 0
@@ -211,6 +211,8 @@ nearest(n, d, p, least, above):
 
 `n/d` is between 2^(k-1) and 2^(k+1). So the first quotient has `p` bits or one more, and the loop runs at most twice. Where `least` is the larger, `m` has fewer bits: these are the **subnormal** numbers, near 0, whose steps are all the same size. If `m` is 0 at the end the value was too small, and it is 0. That is no error.
 
+The sign is put before the result, but not before a 0: a tiny negative number gives 0, and not the -0 that the machine also has.
+
 "Too large" is decided after rounding. The greatest `f64` is (2^53 - 1) * 2^971. A value above it by less than half a step is still that number, and from half a step on the rounded `m` has 54 bits.
 
 A Rounded number is `n/d` with `d` or `n` a power of two. If its `e` is above 1100 it is too large, and below -1200 it is 0. A **Whole** is made a Rounded number first, which matters for more than 512 bits: `(1 << 1024) - (1 << 970) - 1` is just below the half step, is rounded up to it, and counts as too large for an `f64`. As a Fraction it would not be.
@@ -221,6 +223,8 @@ A Rounded number is `n/d` with `d` or `n` a power of two. If its `e` is above 11
 | `3.14` | `40091eb851eb851f` | `4048f5c3` | |
 | `1` | `3ff0000000000000` | `3f800000` | |
 | `-0.0` | `0000000000000000` | `00000000` | no constant is a negative zero |
+| `-1e-400` | `0000000000000000` | `00000000` | and none becomes one |
+| `-1e-45` | `b696d601ad376ab9` | `80000001` | |
 | `9007199254740993` | `4340000000000000` | `5a000000` | 2^53 + 1: in the middle, and 2^53 is even |
 | `9007199254740995` | `4340000000000002` | `5a000000` | 2^53 + 3: in the middle, and goes up |
 | `16777217` | `4170000010000000` | `4b800000` | 2^24 + 1 |
@@ -231,70 +235,3 @@ A Rounded number is `n/d` with `d` or `n` a power of two. If its `e` is above 11
 | `7e-46` | `368ff868bf4d956a` | `00000000` | |
 
 For an `f32` the rounding is from the exact value too, and not from the `f64`. There is one place where [the compiler does it the other way](taking.md#ranges).
-
-## A number in a message
-
-The messages of the checker name values: `constant 300 overflows u8`. A Whole is written in full. Fractions and Rounded numbers are written with six digits, as C's `%.6g` does.
-
-```pseudo | A Fraction or a Rounded number in a message. A Fraction is made Rounded first.
-say(v):
-    x <- nearest f64
-    if v = 0: return "0"
-    if x is too large, or 0:
-        return as in the next box
-    digits, t <- the first 6 decimal
-        digits of x, to the nearest, in
-        the middle to the even one; t is
-        the power of ten of the first one
-    s <- written(digits, t)
-    if s has a "." or v is whole:
-        return s
-    -- it looks whole, and is not
-    digits, t <- the fewest digits whose
-        nearest f64 is x
-    return written(digits, t)
-
-written(digits, t):
-    drop the zeros at the end of digits
-    if t < -4 or t >= 6:
-        d.ddde+tt : with the sign always,
-        and two digits of t or more;
-        no "." if there is one digit
-    else:
-        the digits with the point where it
-        belongs, zeros up to the units,
-        no "." if nothing comes after it
-```
-
-The digits of `x` are found with natural numbers: `x` is a fraction with a power of two in it. `written` gives `3.5e+38`, `1e-05`, `0.0001` and `100000`. The second attempt is for a value such as 100000.5, whose first six digits would say 100000.
-
-Outside the range of an `f64` the text is worked out with logarithms, in `f64`:
-
-```pseudo | A Rounded number 0.m * 2^e beyond f64. Every step is one of f64.
-x <- 0.m as an f64
-d <- e * (ln 2 / ln 10)
-t <- d without its fraction
-x <- x * 10^(d - t)
-if x < 1 - 0.0000005:
-    x <- x * 10, t <- t - 1
-else if x >= 10:
-    x <- x / 10, t <- t + 1
-return x with 6 digits, "e", and t with
-       its sign and no zeros before it
-```
-
-The sixth digit may be wrong here for a large `t`. Only a message shows it. `x` may end as 0.57 and not as 5.7, if `d` is negative: `-0.570801e-1109` is a real message.
-
-{{check consts-says}}
-| Value | In a message |
-|---|---|
-| `2.5` | `2.5` |
-| `1e30 / 1` | `1e+30` |
-| `100000.5` | `100000.5` |
-| `1000000.5` | `1.0000005e+06` |
-| `1234567.5` | `1.23457e+06` |
-| `0.00001` | `1e-05` |
-| `1 / 3.0` | `0.333333` |
-| `1e2000 / 3` | `3.33333e+1999` |
-
-There is one exception. A number that [does not fit an integer type](taking.md#ranges) is written in full, and a Rounded one then as `0x.Mp+E`.

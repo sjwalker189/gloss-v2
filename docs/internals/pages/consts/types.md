@@ -3,7 +3,7 @@ tab: Types of constants
 chapter: 2.9
 place: 3
 need: Required.
-search: How the Gloss checker gives a constant expression its type. It explains the untyped types, how two operands agree on a type, the procedure for each operator, shifts, min, max and len, and every message about a wrong constant with its place.
+search: How the Gloss checker gives a constant expression its type. It explains the untyped types, how two operands agree on a type, the procedure for each operator, shifts, min, max and len.
 
 ```consts-steps | The checker's steps for four expressions, the operands first.
 3.14 * 2
@@ -47,7 +47,7 @@ An error leaves one of two things behind, and the difference decides which messa
 
 ## The procedure
 
-```pseudo | The operand of an expression. error(at, text) gives a message and returns an invalid operand. hint is the type that the place of the expression expects, if any; it matters only for shifts.
+```pseudo | The operand of an expression. error(at, text) gives a message, ends the procedure it stands in, and returns an invalid operand from it; if at and text are left out, the page on messages has them. message(...) gives one and goes on. hint is the type that the place of the expression expects, if any; it matters only for shifts.
 check(e, hint):
     a literal: its value, untyped
     a name: what its declaration gave
@@ -74,15 +74,16 @@ check(e, hint):
 typed(type, v):
     -- for a result; at is where
     -- the whole expression begins
+    if v is Lost: error(at)
     if type is untyped: return type, v
     if v does not fit type:
-        error(at, "constant v overflows
-                   type")
+        message(at, "constant V
+                     overflows type")
         return type, no value
     return type, v
 ```
 
-`convert` and "fits" are on [the next page](taking.md). The steps for `-x` and the others on values are on [the first](values.md#arithmetic). A result is tested after each operator, so `u8(255) + 1 - 1` is an error at the sum.
+`convert` and "fits" are on [the next page](taking.md), and [the one after it](messages.md#every-message) has the text and the place of every message. The steps for `-x` and the others on values are on [the first](values.md#arithmetic). A result is tested after each operator, so `u8(255) + 1 - 1` is an error at the sum.
 
 For two operands:
 
@@ -123,7 +124,7 @@ binary(op, x, y, hint):
     return typed(t, calc(op, x, y))
 ```
 
-Both sides are always checked, also of `false && x`. The compiler says the messages of both.
+Both sides are always checked, also of `false && x`, and the messages of both are given. The bool that a comparison gives says nothing of its operands, so neither of them gets the hint of the whole.
 
 {{check consts-operators}}
 | Operators | Defined on |
@@ -136,7 +137,7 @@ Both sides are always checked, also of `false && x`. The compiler says the messa
 
 An untyped float is not one of the whole numbers here, whatever its value: `7.0 % 3` and `2.0 | 1` are refused.
 
-A division by zero is found only if both operands have values. `n / 0` with a variable `n` is no error of the checker, and the program panics.
+A division by zero is found only if both operands have values. `n / 0` with a variable `n` is no error of the checker, and the program panics. The statement `n /= 0` is refused.
 
 ## Which type two operands get
 
@@ -227,6 +228,8 @@ The limit of 2^17 bits keeps the compiler from filling the memory for `1 << 1000
 
 The last lines are for `1 << n`. The value of `1` is known, and that of `n` is not, so the program has to shift, in some integer type. It is the one that `1` would have in the place of the whole: in `var x: u8 = 1 << n` the shift is one of 8 bits. This is the only use of `hint` for constants, and the reason why it is handed down. With no hint, the shift is of an untyped int that has no value, and gets the default type, `int`, where it is used.
 
+A fraction has no bits to shift. In `var x: f64 = 1 << n` and `1.5 * (1 << n)` the 1 would have to be an `f64`, and there is no such shift. In the terms of this chapter: an untyped int without a value cannot become a fraction, typed or not. The checker of today lets it pass, and [the back end refuses it](messages.md#what-the-compiler-does-wrongly).
+
 {{check consts-gives}}
 | Expression | Type | Value |
 |---|---|---|
@@ -240,11 +243,11 @@ The last lines are for `1 << n`. The value of `1` is known, and that of `n` is n
 
 ## len, min and max
 
-`len(s)` of a value of text with a value is an `int`: the number of bytes. An invalid argument leaves an `int` without a value.
+`len(s)` of a text is an `int`: the number of bytes, or without a value if `s` has none. If the argument is of another kind the error leaves an invalid operand. If it was invalid already the result is an `int` without a value, for a length is an `int` in any case.
 
-For `min` and `max` check all arguments, each with the hint of the call. If one is invalid, so is the result. Then:
+For `min` and `max` check all arguments, each with the hint of the call. If one is invalid, so is the result, without another message. Then:
 
-```pseudo | min and max. at is the place of the argument that is named.
+```pseudo | min and max. The first error ends it; only give goes on with the next argument.
 minmax(which, args):
     for each argument a:
         if a is neither number nor text:
@@ -276,63 +279,3 @@ minmax(which, args):
 `give` is [on the next page](taking.md#a-value-where-a-type-is-wanted): it tests whether the constant can be stored in `t`. Of two equal values the first is taken. It shows only in the form: `min(1, 1.0)` is the Whole 1, and `min(1.0, 1)` the Fraction.
 
 With a typed argument the result is not constant, even if all arguments are. `const N = max(u8(3), 7)` is refused with "is not constant". Nothing speaks against folding it. The compiler does not.
-
-## The messages
-
-This list is complete for the expressions of this page and the next. `X` and `Y` stand for types, `V` for [a value in a message](numbers.md#a-number-in-a-message), `OP` for the operator, and `CODE` for the text of the expression that is meant. The message stands at the place in the last column. "Start" is the first byte of the expression that has the operator or the conversion in it.
-
-{{check consts-messages}}
-| Sample | Message | Place |
-|---|---|---|
-| `!1` | `operator ! needs a bool, not X` | operator |
-| `-"a"` | `operator OP needs a number, not X` | operator |
-| `^1.5` | `operator OP needs an integer, not X` | operator |
-| `1 && true` | `operator OP needs bool operands, not X and Y` | operator |
-| `"a" - "b"` | `operator OP not defined on X` | operator |
-| `1 == "a"` | `mismatched types X and Y` | operator |
-| `u8(1) + "a"` | `mismatched types X and Y: cannot use Z constant as T value` | operator |
-| `u8(1) + 300` | `mismatched types X and Y: V overflows T` | operator |
-| `u8(1) & -8` | `mismatched types X and Y: V overflows T (to clear bits, write &^ W)` | operator |
-| `1 / 0` | `division by zero` | operator |
-| `1.0 << 2` | `shift of X by Y: both must be integers` | operator |
-| `1 << -1` | `cannot shift by CODE: a shift's count is not negative` | count |
-| `1 << 200000` | `cannot shift a constant left by CODE: that is more bits than the compiler keeps` | count |
-| `n << (1 << 64)` | `cannot shift by CODE: it overflows u64` | count |
-| `u8(200) + 100` | `constant V overflows X` | start |
-| `1e700000000` | `CODE is a larger number than the compiler keeps` | start |
-| `bool(1)` | `cannot convert X to Y` | start |
-| `u8(300)` | `cannot convert V to X: overflows Y` | start |
-| `u8(2.5)` | `cannot convert V to X: truncated` | start |
-| `len(1)` | `len takes a string, a list, an array or a map: CODE (WHAT) is not one` | argument |
-| `max(true)` | `max takes numbers or strings: CODE (WHAT) is not one` | argument |
-| `min(u8(1), i8(2))` | `mismatched types X and Y in call to min` | argument |
-| `min(u8(1), 300)` | `cannot use CODE (V overflows T) as X value in argument to min` | argument |
-| `min(u8(1), "a")` | `cannot use CODE (WHAT) as X value in argument to min` | argument |
-
-`WHAT` describes an operand: `untyped int constant`, `constant of type u8`, `variable of type int` for a variable's name, and `value of type u8` for the rest.
-
-Four details of the wording:
-
-- `mismatched types X and Y` has the types in the order of the source, but where a value does not fit, the untyped one comes first: `u8(1) + 300` gives `mismatched types untyped int and u8: 300 overflows u8`.
-- In `V overflows T`, `T` is the type *under* the other one, so for a `Small` it says `u8`. In `constant V overflows X` it is the type itself, `Small`.
-- The hint with `&^` is given for `&` with a negative untyped constant beside a type of whole numbers. `W` is `^` of the constant: `h & ^7` is written `h &^ 7`.
-- The text of a type is that of [[2.1]]: `i32` for `rune` and `u8` for `byte`.
-
-## What the compiler does wrongly
-
-These are faults of the compiler of today, and the check of this page fails when one is corrected. Do not copy them. Most come from one omission: a conversion of a fraction to an integer type, `int(2.0)`, leaves the Fraction 2/1 as the value, where the steps of these pages make it the Whole 2.
-
-{{check consts-faults}}
-| Expression | What should come of it | What the compiler does |
-|---|---|---|
-| `int(7.0) << 2` | `28` | `internal compiler error: invalid shift 7 << 2` |
-| `^int(7.0)` | `-8` | `internal compiler error: invalid unary operation ^7` |
-| `-u8(3.0)` | `constant -3 overflows u8` | `internal compiler error: -3 out of range for uint8` |
-| `string(rune(65.0))` | `"A"` | `internal compiler error: InitConst unhandled OLITERAL string(unknown)` |
-| `string(1 << 70)` | `"\uFFFD"` | `internal compiler error: InitConst unhandled OLITERAL string(unknown)` |
-| `string(4294967361)` | `"\uFFFD"` | gives `A` |
-| `1e600000000 * 1e600000000` | a message | `internal compiler error: unified: a constant of an unknown value not written yet` |
-| `f64(0x1p-2147483649)` | a number near 0 | `cannot convert 2.83831e-646456994 to f64: overflows f64` |
-| `-9223372036854775808 / -1` | `9223372036854775808`, which no `int` holds | gives `-9223372036854775808` |
-
-An argument of `min` or `max` that is invalid makes a result of the type "invalid type", and an operator around it then says `operator + needs a number, not invalid type`. A second message for one mistake is a fault too.

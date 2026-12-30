@@ -29,7 +29,7 @@ Types meet constants in four places: beside a typed operand, in a conversion `T(
 | `u32` | 0 | 4294967295 |
 | `u64` `uint` | 0 | 18446744073709551615 |
 
-`T.Min` and `T.Max` are these numbers, as constants of the type `T`. `uintptr`, which only the toolchain's own packages have, is like `u64`. The floating-point types have two constants, both positive:
+`T.Min` and `T.Max` are these numbers, as constants of the type `T`. `uintptr`, which only the toolchain's own packages have, is like `u64`. The floating-point types have two constants, both positive, and both of the form Fraction:
 
 | Constant | Value | About |
 |---|---|---|
@@ -44,20 +44,20 @@ fits(v, u):
     if v is Text: u has to be string
     if u is a type of whole numbers:
         w <- towhole(v)
-        if none: "truncated"
+        if none: return "truncated"
         if w < least or w > greatest:
-            "V overflows u"
+            return "V overflows u"
     if u is f64:
         if nearest f64 of v is too large:
-            "V overflows f64"
+            return "V overflows f64"
     if u is f32:
         x <- nearest f64 of v
         if x is too large, or
            nearest f32 of x is too large:
-            "V overflows f32"
+            return "V overflows f32"
 ```
 
-In the message for a whole type `V` is [the value in full](values.md#from-a-literal-to-a-value), and for a floating-point type [with six digits](numbers.md#a-number-in-a-message).
+How `V` is written is said with [the messages](messages.md#how-a-value-is-written).
 
 A value that is not exact in an `f64` fits it. `0.1` fits, and so does `1e-400`, which becomes 0. Only what is too large is refused.
 
@@ -77,21 +77,30 @@ A value that is not exact in an `f64` fits it. `0.1` fits, and so does `1e-400`,
 
 ## Conversions
 
-```pseudo | T(x) for a type T with a basic type under it. The errors stand at the T.
+```pseudo | T(x) for a type T with a basic type under it. T in a message is the type itself, Small and not u8.
 convert(T, x):
     x <- check(x, hint T)
     if x is invalid: return T, no value
-    if none of these holds: error,
-                and return T, no value
-        both are of truth
-        both are of text
-        both are of numbers
-        x is of whole numbers, T of text
+    if both are of truth, or of text,
+            or of numbers: go on
+    else if x is of whole numbers
+            and T is of text: go on
+    else:
+        message(at T, "cannot convert X
+            to T"), X the type of x
+        return T, no value
     if x has no value: return T, no value
     if T is of text and x is not:
         return T, letter(towhole(x))
-    if x's value does not fit T: error,
-                and return T, no value
+    why <- fits(x's value, T)
+    if why is "truncated":
+        message(at T, "cannot convert V
+                       to T: truncated")
+        return T, no value
+    if why is another reason:
+        message(at T, "cannot convert V
+                       to T: overflows T")
+        return T, no value
     if T is of whole numbers:
         return T, towhole(x)
     return T, x's value
@@ -125,27 +134,28 @@ A conversion always leaves the type `T`, also when it fails. So `u8("a") + 1` ha
 
 In `var x: u8 = 300`, `f(300)`, `return 300` and `[300]` for a list of `u8`, the place has a type and the constant has none. How the checker finds the type of the place is told where these forms are: [[2.10]], [[2.11]] and [[2.13]]. Here is what it does with the constant.
 
-```pseudo | Whether the operand x can be stored as a T that has a basic type under it. place says where that is, such as "declaration".
+```pseudo | Whether the operand x can be stored as a T that has a basic type under it. place says where that is, such as "declaration". The message stands where the text of x begins, with its parentheses, and x is not invalid.
 give(x, T, place):
     if x is typed:
         if x's type is not T:
-            error "cannot use CODE (WHAT)
-                   as T value in place"
+            message "cannot use CODE
+                (WHAT) as T value in
+                place"
         return
     whole <- x is an untyped float,
         T is one of whole numbers, and
         towhole(x) is not none
     if not whole and x's type
                 cannot be a T:
-        error "cannot use CODE (WHAT)
-               as T value in place"
+        message "cannot use CODE (WHAT)
+                 as T value in place"
         return
     if x's value does not fit T:
-        error "cannot use CODE (WHY)
-               as T value in place"
+        message "cannot use CODE (WHY)
+                 as T value in place"
 ```
 
-`WHY` is what `fits` returned. It names the type under `T`.
+`WHY` is what `fits` returned, so it names the type under `T`. `CODE` and `WHAT` are [the text and the kind of the operand](messages.md#how-an-operand-is-named).
 
 {{check consts-takes}}
 | Wanted | Constant | What happens |
@@ -160,7 +170,7 @@ give(x, T, place):
 | `string` | `65` | `cannot use 65 (untyped int constant) as string value in declaration` |
 | `i16` | `u8(3)` | `cannot use u8(3) (constant of type u8) as i16 value in declaration` |
 
-The place is named at the end: "declaration" for a variable with a type, "assignment", "return statement", "argument", and so on. [The list of messages](../ref/diagnostics.md) has them all.
+The place is named at the end: "declaration" for a variable of a function with a type, "variable declaration" for one of the package, "assignment", "return statement", "argument", and so on. [The list of messages](../ref/diagnostics.md) has them all.
 
 A typed constant is not converted. `u8(3)` is no `i16`, though 3 fits. It is a value like any other `u8`.
 
@@ -191,7 +201,7 @@ member(x, members):
     return none
 ```
 
-"Can be" is [the table](types.md#which-type-two-operands-get) without its last case: an untyped float never becomes a whole member, even if its value is whole. A member that is a union itself is searched in the same way, and is the result if something is found in it.
+"Can be" is [the table](types.md#which-type-two-operands-get) without its last case: an untyped float never becomes a whole member, even if its value is whole. A member that is a union itself is searched in the same way by the second loop, and is the result if something is found in it.
 
 {{check consts-unions}}
 | Union | Constant | Becomes |
@@ -241,9 +251,9 @@ Four things are decided while the program is compiled, and need a value then:
 
 | Place | What it takes |
 |---|---|
-| the length in `Array<T, N>` | a constant that is [whole](values.md#whether-a-number-is-whole), so `2.0` too, and fits an `i64` |
+| the length in `Array<T, N>` | a constant that is [whole](values.md#whether-a-number-is-whole), so `2.0` too, fits an `i64` and is not negative |
 | the argument of a [[constant parameter => 2.12]], `N const int` | the same and not negative; for a `bool` parameter a constant bool |
 | the literal or the name in a [[pattern => 2.15]] | a constant that fits the type of what is matched, as in `give`, with "pattern" as the place |
 | a key in a list of [[indexed elements => 2.10]] | a constant that is whole and fits an `i64` |
 
-An index is no such place, but if it is constant it is tested against `int`: `xs[1 << 70]` is refused.
+An index is no such place. It has to be of a type of whole numbers, so `xs[1.0]` is refused, and if it is an untyped constant it is tested against `int`: `xs[1 << 70]` is refused too.
