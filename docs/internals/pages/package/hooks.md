@@ -22,9 +22,9 @@ There are many such places. The function has a name that begins with `Gloss_`, w
 
 The table is made from the prelude's scope. The first group is the agreement: the front end calls these. Every signature has to be exactly so, since the front end converts the arguments to the types of the parameters, and gives the type arguments in the order of the type parameters. *A program that calls it* was given to the front end, and its unit has the call.
 
-The second group is called by code that the back end makes. The third belongs to packages of `std`, such as `fmt` and the readers of JSON, which need to look into a value of any enum. The last is the prelude's own business.
+The second group is called by code that the back end makes. The prelude has two dozen more names that begin so, most of them functions, for packages of `std` and for itself. The compiler knows none of them, and [the reference page](../ref/prelude.md#functions-that-the-compiler-does-not-call) has them.
 
-{{table prelude-hooks}}
+{{table prelude-hooks | Called by the front end | Called by the back end}}
 
 A function that is missing is noticed only when a program needs it. The front end then stops with [an internal error](prelude.md#if-a-name-is-missing).
 
@@ -68,6 +68,28 @@ textOf(x):
 
 The last row prints `97 2 2.5`: a character is an `i32`.
 
+**Two texts lose something.** The compiler cuts the signs of a template off the ends of its pieces, and cuts too much if a piece itself begins with a `}` or ends with a `\${`:
+
+```run | The first line should be }a1 and the second 1a${.
+cat >y.gl <<'END'
+import std.fmt;
+
+fn main() {
+	val x = 1;
+	fmt.println(`}a${x}`);
+	fmt.println(`${x}a\${`);
+}
+END
+gloss run y.gl
+```
+
+```output
+a1
+1a\
+```
+
+A rebuild should take away one sign at each end and look at nothing behind it: at the start a backquote for the first piece and a `}` for all others, and at the end a backquote for the last piece and a `${` for all others. Only then is each `\${` replaced by `${`.
+
 What `Gloss_strFloat64` has to give is the shortest text of digits from which the same number is read again. [[P.2]] has the algorithm. A first prelude can do with less.
 
 ## Clone and matches
@@ -91,7 +113,7 @@ A first compiler can leave the replacement out, and keep the reflection. Or it c
 
 ## The context
 
-`context` looks like a variable. Every [[task]] has one of its own, a task inherits it from the one that started it, and what a function does to it is undone when the function returns. No variable is like that. The front end writes it with two functions. The runtime keeps a pointer for each task, `Gloss_current` returns it, and `Gloss_setContext` replaces it.
+`context` looks like a variable. Every [[task]] has one of its own, a task inherits it from the one that started it, and what a function does to it is undone when the function returns. No variable is like that. The front end writes it with two functions. The runtime keeps a pointer for each task, `Gloss_current` returns it, and `Gloss_setContext` replaces it. As long as a program has only one task, a private variable of the prelude can be this pointer. It has to lead to a context from the start, since nobody tests it.
 
 ```pseudo | The three forms. `context` here is the checker's variable, not one of the program.
 a use of context:

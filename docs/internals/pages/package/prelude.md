@@ -37,9 +37,9 @@ The last row shows a fifth way, which asks for no name of a type. `??` and the p
 
 ## The names that the compiler knows
 
-The table is made from the source. It has every name of the prelude that stands between quotes in the front end, but for the functions of [the next page](hooks.md). *Asked for in* is the functions of the compiler that do.
+The table is made from the source: every name of the prelude's scope that stands between quotes in the front end is in it. Two sorts are elsewhere. The functions `Gloss_` are on [the next page](hooks.md), and [a reference page](../ref/prelude.md#the-types-that-hold-methods) has the types that hold the methods of `string`, of `bool` and of each type of number, such as `Text` and `IntType`.
 
-{{table prelude-names}}
+{{table prelude-names | Types, and the functions that make their values}}
 
 What follows says what each has to be.
 
@@ -68,9 +68,34 @@ impl<T> List<T> {
 }
 ```
 
-The `List<T>` on the right is that of the language, and the one on the left is only there to have methods. When a program writes `xs.first()`, and the type of `xs` has no field or method `first` of its own, the checker takes the prelude's `List` with the element type of `xs`, and looks there. It notes that `xs` is converted. Both types have the same bytes, so nothing happens when the program runs. A type `type Names List<string>;` gets these methods too, because it is asked what is *behind* the type. For `xs[1]`, `len(xs)`, `for` and `append` the prelude is not needed.
+The `List<T>` on the right is that of the language, and the one on the left is only there to have methods. When a program writes `xs.first()`, and the type of `xs` has no field or method `first` of its own, the checker takes the prelude's `List` with the element type of `xs`, and looks there. It notes that `xs` is converted. Both types have the same bytes, so nothing happens when the program runs. A type `type Names List<string>;` gets these methods too, because it is asked what is *behind* the type. For `xs[1]`, `len(xs)`, `for` and `append` the prelude is not needed. A pointer to a list or to a map has the methods too, and `p.first()` is right for a `p` of the type `*List<int>`. A pointer to a string or to a number has none.
+
+One method is known by its name. The method `push` gets a list of its arguments and a pointer to `xs`, and both cost memory. So the front end writes the statement `xs.push(a, b);` as `xs = append(xs, a, b);`, and the prelude's `push` is not called:
+
+{{check package-push}}
+| A statement | What is written for it |
+| --- | --- |
+| `xs.push(1);` | `xs = append(xs, 1)` |
+| `s.l.push(1, 2);` | `s.l = append(s.l, 1, 2)`, for a field of a variable, however deep |
+| `ps.push(1);` | `*ps = append(*ps, 1)`, for a pointer to a list |
+| `xs.push(...[1]);` | a call, since an argument is spread |
+| `xs.push();` | a call, since there is no argument |
+| `us[0].push(1);` | a call: what is before the dot is neither a variable nor a field of one |
+| `(xs).push(1);` | a call, for the parentheses |
+| `defer xs.push(1);` | a call: it is no statement of its own |
+
+A first compiler can call the method each time.
 
 **Text, IntType and the others** do the same for strings, numbers and `bool`. They are private types, `type IntType int;`, so that nobody uses them by mistake. An untyped constant has the methods of its default type. `int.parse("1")` finds `parse` there as well, as a static function.
+
+**Methods of the generic types** of the prelude, of `List`, `Map`, `Option`, `Result`, `Iterator` and the rest, are called directly and never through an interface. An `Option<int>` or a list can be given to an `any`, but not to an interface that asks for one of these methods:
+
+{{check package-says}}
+| Package | Files | All that is said |
+| --- | --- | --- |
+| `kit` | `interface I { fn isSome(self) bool; } fn f(x: ?int) I { x }` | `a.gl:1:57: cannot use x (variable of type Option<int>) as kit.I value in return statement: Option<int> does not implement kit.I: missing method isSome` |
+
+So the compiler need not make all the methods for each type of element that some package uses, only those that are called. [[2.3]] and [[3.4]] go on from there. The message shows another rule for names of the prelude: a type of the prelude is written without its package, `Option<int>` beside `kit.I`.
 
 **Iterator** is an opaque type for a function that is given a function:
 
@@ -105,7 +130,7 @@ The checker does not test the prelude. Each name is asked for when it is needed.
 | nothing in it | `fn f() { context.log("a"); }` | `1:10: undefined: context` |
 | nothing in it | `` fn f(x: int) string { `${x}` } `` | `1:23: internal compiler error: unified: missing syntax (please report)` |
 
-In the first and second way a missing name is an ordinary error of the program, or no error at all. `fn f(x: ?int) {}` shows the bad case of the second: without an `Option` the type is `Invalid`, and [who meets it says nothing](passes.md#one-mistake-one-message), since somebody must have spoken before. Nobody has. The unit gets a type that does not exist, and the back end stops. In a rebuild, say that the prelude has no `Option`.
+In the first and second way a missing name is an ordinary error of the program, or no error at all. `fn f(x: ?int) {}` shows the bad case of the second: without an `Option` the type is `Invalid`, and [who meets it says nothing](messages.md), since somebody must have spoken before. Nobody has. The unit gets a type that does not exist, and the back end stops. In a rebuild, say that the prelude has no `Option`.
 
 In the fourth way the front end takes for granted that the function is there, and stops with an [internal error](../tree/front.md#when-the-front-end-is-wrong) if it is not.
 
@@ -147,7 +172,7 @@ The compiler asks for `Option` in the prelude that belongs to the package at han
 
 ## How to test your own
 
-**A new compiler with the real prelude.** Compile the prelude, then a file for each row of the table of names. A name that you ask for in the wrong scope shows itself when the file declares the same name.
+**A new compiler with the real prelude.** Compile the prelude, then a file for each row of the tables of names. A name that you ask for in the wrong scope shows itself when the file declares the same name.
 
 **The real compiler with a new prelude.** That is [the subject of the last page](stub.md). Take names away from it one at a time. What the compiler says should be what the table above has.
 

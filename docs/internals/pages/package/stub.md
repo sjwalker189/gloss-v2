@@ -77,7 +77,7 @@ echo 'packagefile gloss/std/fmt=fmt.a' >>config
 total 15.14
 ```
 
-`fmt.gl` gets a warning, for [`println` is a function of the language](passes.md#what-a-message-is) as well. The library's own `fmt` would get it, too, if it were outside of Gloss's tree.
+`fmt.gl` gets a warning, for [`println` is a function of the language](messages.md#what-a-message-is) as well. The library's own `fmt` would get it, too, if it were outside of Gloss's tree.
 
 The path in `-p gloss/prelude` is what makes the package a prelude. Nothing in the file does.
 

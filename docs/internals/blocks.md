@@ -246,6 +246,7 @@ is held to is in the last column.
 | `package-links` | check | the `#` forms that go to the linker, in one cell | as `package-functions` |
 | `package-older` | check | a kind of node, a condition, a place, and what is said | as `package-judges` |
 | `package-order` | check | a step of the checker, what it goes by, a file that is wrong there, and what is said | the checker: every two rows are put at one place of two files with one name, and the first message is that of the earlier step |
+| `package-push` | check | a statement that calls `push`, and whether an `append` or a call is written for it | the names in the unit |
 | `package-says` | check | an import path, files with their names, and all that is said, or "accepted" | the checker, to the letter and in the order |
 | `nodes-source` | directive | `{{nodes-source FUNC STEP \| CAPTION}}`: the statements of a function after a step of `ir`, as source text | the second printer |
 | `nodes-walk` | directive | `{{nodes-walk FUNC STEP \| CAPTION}}`: the nodes of a function in the order of a walk | the tree that `-W=2` prints |

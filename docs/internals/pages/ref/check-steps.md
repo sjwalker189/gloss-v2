@@ -23,6 +23,63 @@ The step is that of the row's sample. It was found by running the checker on the
 
 {{table package-messages}}
 
+## A mistake for each step
+
+The messages are sorted at the end, so the order of the steps cannot be seen in them, with one exception. Messages of *one* place stay in the order in which they were found. The table uses this. Two files with the same name are made. In one a mistake of one row is moved to line 1, column 90, and in the other a mistake of another row. Both messages are said of one place then, and the first is of the earlier step. The site's check does this for every two rows, and for every row with itself.
+
+Where the table says *names*, `abe` in the second file comes before `zed` in the first. Where it says *files*, the first file does. In step 1 all is said of the first file before anything is said of the second.
+
+{{check package-order}}
+| Step | What is done | Goes by | A file that is wrong there | What is said |
+| --- | --- | --- | --- | --- |
+| 1 | the parser's errors | files | `fn zed() { _ = 1 + ; }` | `expected an expression` |
+| 1 | attributes | files | `@zed fn zed() {}` | `unknown attribute @zed` |
+| 1 | # forms | files | `#zed` | `unknown #zed` |
+| 1 | opaque types | files | `opaque struct Zed {}` | `opaque goes on a pub type` |
+| 1 | older forms | files | `struct Zed { fn zed = { a } }` | `fn zed = { ... } names a set of functions` |
+| 3 | imports | files | `import std.fmt.{noZed};` | `std.fmt has no noZed` |
+| 3 | declarations | files | `var zed = 1; var zed = 2;` | `zed redeclared in this package` |
+| 5 | constants | files | `const zed = 1; const zed = 2;` | `zed redeclared in this package` |
+| 6 | aliases | names | `type Zed = NoZed;` | `undefined: NoZed` |
+| 7 | aliases made of themselves | names | `type Zed = Zed \| f64;` | `invalid recursive type Zed: an alias` |
+| 8 | the other types | names | `struct Zed { a: NoZed }` | `undefined: NoZed` |
+| 9 | types that contain themselves | names | `struct Zed { a: Zed }` | `invalid recursive type Zed` |
+| 10 | heads of `impl` blocks | files | `impl NoZed { fn f(self) {} }` | `undefined: NoZed` |
+| 11 | `impl I for T` | files | `struct Zed {} interface Zeds { fn f(self); } impl Zeds for Zed {}` | `sample.Zed does not implement sample.Zeds` |
+| 12 | signatures | names | `fn zed(a: NoZed) {}` | `undefined: NoZed` |
+| 13 | `fn init` | files | `fn init() { noZed; }` | `undefined: noZed` |
+| 14 | values without a name | files | `var _ = noZed;` | `undefined: noZed` |
+| 15 | default methods | names | `interface Zed { fn f(self) { noZed; } }` | `undefined: noZed` |
+| 16 | static functions | files | `struct Zed {} impl Zed { fn new() Self { noZed } }` | `undefined: noZed` |
+| 16 | extension methods | files | `impl int { fn zed(self) { noZed; } }` | `undefined: noZed` |
+| 17 | methods | files | `struct Zed {} impl Zed { fn f(self) { noZed; } }` | `undefined: noZed` |
+| 18 | bodies of functions | names | `fn zed() { noZed; }` | `undefined: noZed` |
+| 18 | values of variables | names | `var zed = noZed;` | `undefined: noZed` |
+| 18 | defaults of fields | names | `struct zed { a: int = noZed }` | `undefined: noZed` |
+| 19 | instances without end | found | `fn zed<T any>(x: T) { zed([x]); }` | `instances without end` |
+| 20 | late questions | found | `struct Zed {} impl Zed { pub fn String(self) string { "" } }` | `String is not the method` |
+| 21 | functions for C | files | `import std.c; export fn zed() string { "" }` | `export fn zed returns string` |
+| 22 | structs for C | files | `extern struct Zed { a: string }` | `extern struct Zed: field a` |
+| 23 | `@linkname` | files | `@linkname("zed") fn zed();` | `@linkname is for a file` |
+
+*Found* is the order in which earlier steps came to the thing. The questions of steps 21 and 22 are [with the foreign code](../errors/foreign.md#what-the-checker-asks), in the order in which they are asked of one function. The rows of one number are one walk: in step 3 the imports of a file come before its declarations, and both before the next file.
+
+## The six warnings
+
+Everything that the checker says is an error but for these six messages. The list is complete, and [the marks](../package/messages.md#what-a-message-is) are fields of a message:
+
+{{check package-flags}}
+| A file | What is said | Marks |
+| --- | --- | --- |
+| `import std.unsafe; fn f() { unsafe { val x = 1; _ = x; } }` | `unsafe block with nothing unsafe in it` | `warning` |
+| `import std.fmt; fn f() { val fmt = 1; _ = fmt; }` | `fmt hides package std.fmt` | `warning` |
+| `struct S {} impl S { pub fn String(self) string { "" } }` | `String is not the method fmt and ${} call: that is string` | `warning` |
+| `import std.iter; fn f(q: iter.Seq<int>) { _ = q; }` | `iter.Seq is deprecated: use Iterator<V>` | `warning`, `deprecated` |
+| `pub fn len() {}` | `len is the predeclared function inside this package` | `warning`, `ownOnly` |
+| `pub struct max {}` | `max is the predeclared function in this package's expressions` | `warning`, `ownOnly` |
+
+The second and the last two are said only of files outside of Gloss's own tree. There a local name such as `src` hides a package in many places, and nobody wants to read of it.
+
 ## The record of a file
 
 [A file that has been parsed](../package/passes.md#what-comes-in-and-what-goes-out) is this record. *Before* is what is filled in when the checker gets it.

@@ -3,7 +3,7 @@ tab: Steps of checking
 chapter: 2.6
 place: 1
 need: Required. The step for older forms, the questions about C and the warnings can be left out at first.
-search: The order in which the Gloss checker goes through a package. It gives what comes in and what goes out, what the order of the files decides, the steps as pseudocode, how names are entered, a table of samples that proves the order, why the steps stand so, how a mistake is kept from being reported many times, and how the messages are sorted.
+search: The order in which the Gloss checker goes through a package. It gives what comes in and what goes out, what the order of the files decides, the steps as pseudocode, how names are entered, why the steps stand so, and which questions wait until the types are known.
 
 {{check package-says}}
 | Package | Files | All that is said, in this order |
@@ -14,7 +14,7 @@ Two files with three mistakes, and all three are reported in one run. They were 
 
 A package is checked as a whole. Its files see one another's names without any import, and a function may call one that stands below it or in another file. So no single walk from the first line to the last can do it. The checker goes over the package many times. Each time it asks one sort of question, and may use the answers to all the earlier ones.
 
-This page has the list of these steps and their order. What happens inside most of them is told in the chapters up to [[2.18]]. The [next two pages](attributes.md) have the first step whole, which asks each file by itself.
+This page has the list of these steps and their order. What happens inside most of them is told in the chapters up to [[2.18]]. [The next page](messages.md) is about the messages, and [the one after it](attributes.md) has the first step whole, which asks each file by itself.
 
 ## What comes in, and what goes out
 
@@ -238,48 +238,11 @@ bodies():
 
 In the running program step 3 enters `Shape`, `area` and `main` in the package's scope, and `fmt` in the file's. Step 8 gives `Shape` its two variants. Step 12 gives `area` the type `fn(s: Shape) f64`, for which `Shape` only has to be a type, and `main` the type `fn()`. Step 18 looks into `area` and then into `main`, because `a` is less than `m`. There is nothing to do in the others, and there is nothing to say.
 
-## The proof of the order
+## What the order shows in
 
-The messages are sorted at the end, so the order of the steps cannot be seen in them, with one exception. Messages of *one* place stay in the order in which they were found. The table uses this. Two files with the same name are made. In one a mistake of one row is moved to line 1, column 90, and in the other a mistake of another row. Both messages are said of one place then, and the first is of the earlier step. The site's check does this for every two rows, and for every row with itself.
+The messages are sorted at the end, so the order of the steps cannot be seen in them, with one exception. Messages of *one* place stay in the order in which they were found. [A table on the reference page](../ref/check-steps.md#a-mistake-for-each-step) has a mistake for each step, and proves the order by this exception.
 
-Where the table says *names*, `abe` in the second file comes before `zed` in the first. Where it says *files*, the first file does. In step 1 all is said of the first file before anything is said of the second.
-
-{{check package-order}}
-| Step | What is done | Goes by | A file that is wrong there | What is said |
-| --- | --- | --- | --- | --- |
-| 1 | the parser's errors | files | `fn zed() { _ = 1 + ; }` | `expected an expression` |
-| 1 | attributes | files | `@zed fn zed() {}` | `unknown attribute @zed` |
-| 1 | # forms | files | `#zed` | `unknown #zed` |
-| 1 | opaque types | files | `opaque struct Zed {}` | `opaque goes on a pub type` |
-| 1 | older forms | files | `struct Zed { fn zed = { a } }` | `fn zed = { ... } names a set of functions` |
-| 3 | imports | files | `import std.fmt.{noZed};` | `std.fmt has no noZed` |
-| 3 | declarations | files | `var zed = 1; var zed = 2;` | `zed redeclared in this package` |
-| 5 | constants | files | `const zed = 1; const zed = 2;` | `zed redeclared in this package` |
-| 6 | aliases | names | `type Zed = NoZed;` | `undefined: NoZed` |
-| 7 | aliases made of themselves | names | `type Zed = Zed \| f64;` | `invalid recursive type Zed: an alias` |
-| 8 | the other types | names | `struct Zed { a: NoZed }` | `undefined: NoZed` |
-| 9 | types that contain themselves | names | `struct Zed { a: Zed }` | `invalid recursive type Zed` |
-| 10 | heads of `impl` blocks | files | `impl NoZed { fn f(self) {} }` | `undefined: NoZed` |
-| 11 | `impl I for T` | files | `struct Zed {} interface Zeds { fn f(self); } impl Zeds for Zed {}` | `sample.Zed does not implement sample.Zeds` |
-| 12 | signatures | names | `fn zed(a: NoZed) {}` | `undefined: NoZed` |
-| 13 | `fn init` | files | `fn init() { noZed; }` | `undefined: noZed` |
-| 14 | values without a name | files | `var _ = noZed;` | `undefined: noZed` |
-| 15 | default methods | names | `interface Zed { fn f(self) { noZed; } }` | `undefined: noZed` |
-| 16 | static functions | files | `struct Zed {} impl Zed { fn new() Self { noZed } }` | `undefined: noZed` |
-| 16 | extension methods | files | `impl int { fn zed(self) { noZed; } }` | `undefined: noZed` |
-| 17 | methods | files | `struct Zed {} impl Zed { fn f(self) { noZed; } }` | `undefined: noZed` |
-| 18 | bodies of functions | names | `fn zed() { noZed; }` | `undefined: noZed` |
-| 18 | values of variables | names | `var zed = noZed;` | `undefined: noZed` |
-| 18 | defaults of fields | names | `struct zed { a: int = noZed }` | `undefined: noZed` |
-| 19 | instances without end | found | `fn zed<T any>(x: T) { zed([x]); }` | `instances without end` |
-| 20 | late questions | found | `struct Zed {} impl Zed { pub fn String(self) string { "" } }` | `String is not the method` |
-| 21 | functions for C | files | `import std.c; export fn zed() string { "" }` | `export fn zed returns string` |
-| 22 | structs for C | files | `extern struct Zed { a: string }` | `extern struct Zed: field a` |
-| 23 | `@linkname` | files | `@linkname("zed") fn zed();` | `@linkname is for a file` |
-
-*Found* is the order in which earlier steps came to the thing. The questions of steps 21 and 22 are [with the foreign code](../errors/foreign.md#what-the-checker-asks), in the order in which they are asked of one function. The rows of one number are one walk: in step 3 the imports of a file come before its declarations, and both before the next file.
-
-In a program that people write, two messages hardly ever have one place. So why does the order matter? For four reasons, and the table is a test of the third:
+In a program that people write, two messages hardly ever have one place. So why does the order matter? For four reasons:
 
 - A step can only use what is there already.
 - A step that finds a mistake repairs it, and so decides what the later ones say.
@@ -294,7 +257,7 @@ In a program that people write, two messages hardly ever have one place. So why 
 
 **Constants after all other names.** The word `const` covers two things. `const Max = 8;` is a number for the compiler, and `const None = errors.new("none");` is a variable that is set at the start and never changed. Which of the two a declaration is depends on its value. `const A = f(1);` is the second if `f` is a function, and the first if `f` is a type: `const A = u8(1);`. So the checker has to know every other name before it can enter a constant as the one or the other. [[2.7]] has the rule.
 
-**Cycles directly after the types.** `struct S { s: S }` has no size, and a program that asks for its size, or goes through what it contains, never ends. All later steps do such things. So the cycles are found and broken before anybody else looks: the field becomes [invalid](#one-mistake-one-message), and there is no cycle any more.
+**Cycles directly after the types.** `struct S { s: S }` has no size, and a program that asks for its size, or goes through what it contains, never ends. All later steps do such things. So the cycles are found and broken before anybody else looks: the field becomes [invalid](messages.md), and there is no cycle any more.
 
 **`impl` after the types.** The methods of a type are added to its record, and each is compared with the fields: beside a `pub` field `side` there may be no method `Side`, since [both would have one name](../ref/carriers.md#how-a-name-is-spelled) for the linker. So the fields have to be there. Step 11 comes after all of step 10, since the methods of one type may be in several blocks and files. Step 12 could as well stand before both: what a signature asks about the methods of a type is [a late question](#some-questions-are-late).
 
@@ -327,129 +290,6 @@ One thing breaks the neat order. `var a = b; var b = 1;` needs the type of `b` t
 
 In the same way step 8 works out `B` first when it comes to `type A B;`. If both `B` and another type are interfaces with default methods, step 15 goes by this order too, and not by the names alone.
 
-## One mistake, one message
-
-`fn f(a: NoSuch) { g(a + 1); }` has one mistake, and could give three messages: there is no `NoSuch`, `a` cannot be added to, and `g` wants something else. A checker that reports all three is no help. The rule is:
-
-> Whoever finds a mistake says so, and gives what is wrong the type `Invalid`. Whoever meets a value of the type `Invalid` says nothing, and gives its own result this type too.
-
-`Invalid` is one record, a [[basic type => 2.1]] that is in no program. It fits everywhere, so no test of it fails. The rule is simple, and each function of the checker has to keep it. The compiler has places where one forgot, such as a field or a method of an invalid value:
-
-{{check package-says}}
-| Package | Files | All that is said |
-| --- | --- | --- |
-| `kit` | `fn g(n: int) {} fn f(a: NoSuch) { g(a + 1); }` | `a.gl:1:25: undefined: NoSuch` |
-| `kit` | `fn f(a: NoSuch) { a.b; }` | `a.gl:1:9: undefined: NoSuch` `a.gl:1:21: a.b undefined (type invalid type has no field or method b)` |
-
-The second is a mistake of the compiler. A rebuild should be silent there.
-
-The rule covers the tree too. The parser has reported a missing expression, so whoever finds [that a part is not there](../tree/views.md#how-a-part-is-found) says nothing.
-
-Some pieces of a program are looked at twice, a pattern once as a pattern and once as a type. They would be reported twice. The functions for such pieces use another way to say something, which is silent if the *last* message has the same place and the same text. It looks at no earlier one. The pieces are the types and values that an arm of a `match` is tested with, type arguments against their constraints, a number that is too large, and a `nil` without a type.
-
-```pseudo | The two ways to say something of a node of the file f.
-say(f, node, text):
-    append (the place of node in f, text)
-        to said
-
-sayOnce(f, node, text):
-    p <- the place of node in f
-    if said is empty, or its last entry
-            has another place than p or
-            another text:
-        append (p, text) to said
-```
-
-Three things more keep a message out of the list:
-
-- `N is a reserved word, and cannot name a variable, ...` is left out if any *error* has the same place, however long ago it was said.
-- `N is deprecated: ...` is left out if another warning of this sort has the same place.
-- Some expressions are looked at only to learn their type, before their turn. What is said meanwhile is taken off the list again.
-
-The place is the file's name, the line and the column of the node's first byte. Lines and columns count from 1, and a column counts bytes. [The way from an offset to a column](../errors/foreign.md#back-to-the-column) goes through what the rewriting of foreign code has added.
-
-## What a message is
-
-{{check fields compiler/lib/check/check.gl Diagnostic}}
-| Field | Type | What it means |
-| --- | --- | --- |
-| `pos` | `types.Pos` | the place. A message about the whole package has an empty one, and it is printed as `-` |
-| `msg` | `string` | the text |
-| `warning` | `bool` | the package compiles all the same |
-| `deprecated` | `bool = false` | it is about the use of a deprecated name. An editor strikes the name out |
-| `ownOnly` | `bool = false` | only who may change this package can do something about it. [The compiler leaves it out](../tree/front.md#what-is-printed) for a package that belongs to somebody else |
-
-Everything is an error but these six. The list is complete:
-
-{{check package-flags}}
-| A file | What is said | Marks |
-| --- | --- | --- |
-| `import std.unsafe; fn f() { unsafe { val x = 1; _ = x; } }` | `unsafe block with nothing unsafe in it` | `warning` |
-| `import std.fmt; fn f() { val fmt = 1; _ = fmt; }` | `fmt hides package std.fmt` | `warning` |
-| `struct S {} impl S { pub fn String(self) string { "" } }` | `String is not the method fmt and ${} call: that is string` | `warning` |
-| `import std.iter; fn f(q: iter.Seq<int>) { _ = q; }` | `iter.Seq is deprecated: use Iterator<V>` | `warning`, `deprecated` |
-| `pub fn len() {}` | `len is the predeclared function inside this package` | `warning`, `ownOnly` |
-| `pub struct max {}` | `max is the predeclared function in this package's expressions` | `warning`, `ownOnly` |
-
-The second and the last two are said only of files outside of Gloss's own tree. There a local name such as `src` hides a package in many places, and nobody wants to read of it.
-
-No message stops the checker, and there is no limit on their number.
-
-### Sorted, and on one line
-
-```pseudo | Step 26. The sort is stable: two entries that are equal by this order stay as they were.
-sort said, by
-    first: the file's name, byte by byte
-    then: the line
-    then: the column
-for each entry of said:
-    if its text has a line feed in it:
-        cut the text at white space, and
-            join the pieces with one
-            space between each two
-```
-
-White space is here what has Unicode's property `White_Space`, and that is more than the six bytes that [the lexer](../lexer-loop.md) knows: also U+0085, U+00A0, U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F and U+3000.
-
-An entry without a place has the empty name and the line 0, and so comes first. A text gets a line feed in it when it quotes a piece of the program that goes over several lines. Then each run of white space becomes one space, also the runs that were in no line's end:
-
-{{check package-says}}
-| Package | Files | All that is said |
-| --- | --- | --- |
-| `kit` | `fn g(a: int) string { "" }\nfn f() int { g(\n    1  +  2) }` | `a.gl:2:14: cannot use g( 1 + 2) (value of type string) as int value in return statement` |
-
-## What the compiler does wrong
-
-**A warning hides a cycle.** Step 24 asks whether *anything* was said, and a warning is something. This program is wrong, and the compiler finds it only when the method with the capital letter is taken away:
-
-{{check package-says}}
-| Package | Files | All that is said |
-| --- | --- | --- |
-| `kit` | `var a: int = f(); fn f() int { a }` | `a.gl:1:5: initialization cycle: the value of a uses a itself, which is not set until it has its value: give it that value in fn init()` |
-| `kit` | `var a: int = f(); fn f() int { a } struct S {} impl S { pub fn String(self) string { "" } }` | `a.gl:1:64: warning: String is not the method fmt and ${} call: that is string (a method is found by the name it is declared with)` |
-
-The second package is compiled, and `a` is 0. A rebuild should ask whether there was an *error*.
-
-**`main` may have parameters.** Step 25 asks only whether there is a function of this name:
-
-{{check package-says}}
-| Package | Files | All that is said |
-| --- | --- | --- |
-| `main` | `var main = 1;` | `a.gl:1:1: function main is undeclared in the main package` |
-| `main` | `fn main(a: int) int { a }` | accepted |
-
-Nobody gives `main` an argument, and it finds in `a` whatever was in the register. A rebuild should refuse parameters and results, as is done for `fn init`.
-
-**A function called `_` is not looked at.** `_` declares nothing, and `enter` keeps only variables and constants of this name. A function, a struct or an alias with it is parsed, and forgotten:
-
-{{check package-says}}
-| Package | Files | All that is said |
-| --- | --- | --- |
-| `kit` | `fn _() { noSuch; } struct _ { a: NoSuch }` | accepted |
-| `kit` | `var _: NoSuch = 1;` | `a.gl:1:8: undefined: NoSuch` |
-
-A rebuild should refuse the name for all but variables and constants.
-
 ## Cost
 
 Each step is a walk over the names or over the files. None goes back to the start, so the time grows with the size of the package, but for the search for cycles. The steps through the names sort them each time. It would be enough to do that once, after step 5.
@@ -475,6 +315,6 @@ printf 'fn f() int { "a" }\n' >a.gl
 "$T/glossc" -p main b.gl a.gl 2>&1 || true
 ```
 
-**The order.** Put two files with the same *name* in two directories, and make a mistake of another step in each, at the same line and column. Give both to your checker under that one name. What comes first was found first. The table above has a mistake for each step, and [the reference page](../ref/check-steps.md#messages-by-step) has the step of every other message.
+**The order.** Put two files with the same *name* in two directories, and make a mistake of another step in each, at the same line and column. Give both to your checker under that one name. What comes first was found first. [The reference page](../ref/check-steps.md) has a mistake for each step, and the step of every other message.
 
 **Broken trees.** Give the checker files in which a token is left out, doubled or exchanged. It has to come to an end, and it must say nothing where only the parser is to blame.

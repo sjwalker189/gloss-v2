@@ -1,7 +1,7 @@
 title: Attributes, # forms and opaque types
 tab: Reading attributes
 chapter: 2.6
-place: 2
+place: 3
 need: Required for the runtime, whose files have hundreds of attributes. For programs alone you can accept @noinline, @open and @deprecated, and do nothing with them.
 search: What the Gloss checker asks each file by itself before it looks at any name. It gives the steps that judge every attribute, with the declarations it may stand on and what it takes, where a deprecated name is noted down, the steps for lines that begin with a # sign, and the rule for the word opaque.
 
@@ -257,7 +257,7 @@ W, what should have been written, is `#V ...` if V is one of the six, `@V("sym")
 - `code` is set by every token but white space and comments, so a lone `;` counts.
 - A block comment is a comment, and its text begins with `/*`. So nothing in it is a form.
 - `T` goes to the end of the line, without the line feed. A carriage return before the line feed belongs to it, and is taken off as white space.
-- White space of E is that of [the messages](passes.md#sorted-and-on-one-line), so a no-break space goes too. That of `startsLine` is the five bytes in the box.
+- White space of E is that of [the messages](messages.md#sorted-and-on-one-line), so a no-break space goes too. That of `startsLine` is the five bytes in the box.
 - The six may stand anywhere in the file. An `#embed(` is no comment, and never comes here. With a space before the parenthesis it is one, and gives `unknown #embed`.
 
 The test for `//go:build` is not `startsLine`. It wants the very first byte of the line. So an indented one falls to the next case, whose message proposes an attribute `@build`, which does not exist. A `//go:builder` is taken for a build constraint `er`. Both are small mistakes of the compiler. The better test is `startsLine`, and a white space or the end behind the word.
