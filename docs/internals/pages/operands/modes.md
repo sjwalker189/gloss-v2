@@ -99,7 +99,7 @@ check(e, hint, called):
     return x
 ```
 
-`narrowed(e)` is for a `?*T` that a test has shown not to be `None`. [[2.16]] keeps the list of such paths, and answers here with `*T` for a name or a field that is one of them. For two nodes it answers `none` all the same: the whole left side of an assignment, and the whole operand of `&`. There the variable is meant and not the pointer in it, so in `near = None` and `&near` the name is a `?*Pen`. Nothing else inside such a node is excepted, so `near` is a `*Pen` in `near.ink = 1`. Parentheses should change nothing. But the compiler of today takes `near` for a `*Pen` in `(near) = None`, and refuses it, and in `&(near)`, which is [a way to a pointer to nothing](../ref/stmts-faults.md#pointers-to-nothing). [A test that is needless](../stmts/narrowing.md#paths) is the third exception.
+`narrowed(e)` is for a `?*T` that a test has shown not to be `None`. [[2.16]] keeps the list of such paths, and answers here with `*T` for a name or a field that is one of them. For two nodes it answers `none` all the same: the whole left side of an assignment, and the whole operand of `&`. There the variable is meant and not the pointer in it, so in `near = None` and `&near` the name is a `?*Pen`. Nothing else inside such a node is excepted, so `near` is a `*Pen` in `near.ink = 1`. Parentheses change nothing: `(near) = None` and `&(near)` are the same. [A test that is needless](../stmts/narrowing.md#paths) is the third exception.
 
 {{check operands-says}}
 | In a function | What the checker says |
