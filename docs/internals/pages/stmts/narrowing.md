@@ -533,23 +533,47 @@ atLarge(e):
             none)
     if f is FnDecl or f = here.top:
         return out
-    return out + around(here.top, f)
+    return out
+        + around(here.top, f, false)
 
-around(n, f):
+around(n, f, again):
     out <- []
     for c in n.children:
-        if c is ArrowFn or FnLit
-                and (c.end < f.start
-                or c.start > f.end):
+        holds <- c.start <= f.start
+            and f.end <= c.end
+        fun <- c is ArrowFn or FnLit
+        if fun and not holds:
             out <- out
                 + changesOf(c, c)
         else if c /= f:
-            out <- out + gift(c, true)
-                + around(c, f)
+            if again or c.start > f.start
+                    or c is not
+                        AssignStmt:
+                out <- out
+                    + gift(c, true)
+            out <- out + around(c, f,
+                again or holds
+                and (fun
+                or c is ForStmt))
     return out
 ```
 
-For a `defer` of the declared function these are the findings of the whole function. The rest of it is over by then. An arrow function is not so lucky. It may run in [[another task => 8.1]], and wait there for a channel while the function that made it goes on. So for it every assignment counts that stands anywhere outside of it, to a variable that it can know. For the same reason the body of a loop is among the findings if the loop may go over an iterator: it is a function too, and the iterator can call it while something else is waiting.
+For a `defer` of the declared function these are the findings of the whole function. The rest of it is over by then. An arrow function is not so lucky. It may run in [[another task => 8.1]], and wait there for a channel while the function that made it goes on:
+
+```gloss-part
+val t = sync.spawnVoid(() => {
+	if p != None {
+		ready.send(1);
+		_ = go.receive();
+		use(p.v);
+	}
+});
+_ = ready.receive();
+p = None;
+go.send(1);
+```
+
+No two tasks are at `p` at the same time here, so nothing is wrong with the program but the use of `p.v`. For an arrow function every assignment counts, therefore, that can run after it was made: those behind it, those in a loop around both, and all in other functions. An assignment before it does no harm, and that is the common case: `if client == None { client = Some(usual); }`, and then a function that uses `client`. For a similar reason the body of a loop is among the findings if the loop may go over an iterator. It is a function too, and the iterator can call it while something else is waiting.
 
 Everything here goes by names and not by objects, for the search comes before the walk. So another variable of the same name is far as well. That is cautious, and hardly ever noticed.
 
