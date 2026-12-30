@@ -294,6 +294,65 @@ impl Checker {
 		return results(sig);
 	}
 
+	// instantiated returns the generic function x, whose type is sig, with
+	// the type arguments targs written at n: f<int>. before are those it has
+	// already, as the int of Stack<int>.of<string>.
+	fn instantiated(&self, n: cst.Node, x: Operand, sig: *types.Signature, before: List<types.Type>, targs: List<types.Type>) Operand {
+		if len(targs) > len(sig.tparams) {
+			self.error(n, `${len(targs)} type arguments for ${len(sig.tparams)} type parameters`);
+			return invalid();
+		}
+		// f<>(): type arguments, and none of them. (It was the function
+		// with its parameters left to be inferred, even where nothing could
+		// say what they are.)
+		if len(targs) == 0 {
+			self.error(n, `${strings.trimSpace(n.text())} gives no type arguments: write them, or leave out the <>`);
+			return invalid();
+		}
+		self.recordInstance(n, before.concat(targs));
+		self.gives(n, sig.tparams, targs);
+		self.verifySig(n, sig, targs);
+		// Err<int>(e): the rest of the type arguments are inferred.
+		val s = types.Subst(params: sig.tparams[:len(targs)], args: targs).signature(sig);
+		s.tparams = sig.tparams[len(targs):];
+		// One left out that no parameter's or result's type mentions, nor
+		// another's constraint, has nothing to say what it is.
+		if val Some(tp) = s.tparams.find(tp => !sig.params.any(p => mentions(p.typ, tp)) && !sig.results.any(r => mentions(r.typ, tp)) && !sig.tparams.any(o => o != tp && setMembers(o.constraint).any(mem => mentions(mem, tp)))) {
+			self.error(n, `cannot infer ${tp.obj.name}: write it with the other type arguments`);
+			return invalid();
+		}
+		return Operand(mode: Mode.Value, typ: s, val: None, obj: x.obj, readonly: true, inParam: false);
+	}
+
+	// writtenArgs returns the type arguments written in n, f<A, B>, for the
+	// type parameters tps: a constant where one takes that (N const int).
+	fn writtenArgs(&self, n: cst.Node, tps: List<*types.TypeParam>) List<types.Type> {
+		var out: List<types.Type>;
+		if val Some(list) = n.firstChild(cst.NodeKind.GenericArgList) {
+			val cs = list.children();
+			for i, c in cs {
+				// (f<int, _>: _ leaves what is left to be inferred.)
+				if isBlank(ast.expr(c)) {
+					if val Some(d) = cs.skip(i).find(d => !isBlank(ast.expr(d))) {
+						self.error(c, `_ leaves the last type arguments to be inferred, and ${strings.trimSpace(d.text())} stands after it: write what it is`);
+						out.push(types.Invalid);
+						continue;
+					}
+					break;
+				}
+				if i < len(tps) && tps[i].constOf.isSome() {
+					out.push(self.constArg(c, self.scope, tps[i]));
+				} else if val Some(t) = ast.typeRef(c) {
+					out.push(self.typeOf(t, self.scope));
+				} else {
+					self.error(c, `${strings.trimSpace(c.text())} is not a type`);
+					out.push(types.Invalid);
+				}
+			}
+		}
+		return out;
+	}
+
 	// give checks the argument a against its parameter's type t. arrow is
 	// what an arrow function was found to be while the type arguments were
 	// looked for.
@@ -310,13 +369,43 @@ impl Checker {
 					}
 					return;
 				}
-				self.assign(self.valueExpr(v, Some(t)), t, v.syntax(), place);
+				var x = self.valueExpr(v, Some(t));
+				if val gs, ok = x.typ.(*types.Signature); ok && len(gs.tparams) > 0 && !self.isOpen(t) {
+					if val want, isFn = t.underlying().(*types.Signature); isFn {
+						x = self.instanceFor(x, gs, want, t, v.syntax());
+					}
+				}
+				self.assign(x, t, v.syntax(), place);
 			},
 			// :a, the shorthand for a: a.
 			None => if val Some(l) = a.label {
 				self.assign(self.shorthand(l), t, a.at, place);
 			},
 		}
+	}
+
+	// instanceFor returns the instance of the generic function x, of type
+	// gs, that a function of the type t, want underneath, is expected to be
+	// at at.
+	fn instanceFor(&self, x: Operand, gs: *types.Signature, want: *types.Signature, t: types.Type, at: cst.Node) Operand {
+		var m: Map<*types.TypeParam, types.Type> = {};
+		unify(gs, want, m);
+		// (S ~List<E> gives E, as in a call.)
+		unifyConstraints(gs, m);
+		if val Some(tp) = gs.tparams.find(tp => m.get(tp).isNone()) {
+			self.error(at, `cannot infer ${tp.obj.name} from ${t.string()}: write the type arguments`);
+			return invalid();
+		}
+		val targs = knownArgs(gs.tparams, m);
+		self.recordInstance(bareExpr(at), self.givenBefore(at, x, gs).concat(targs));
+		self.gives(at, gs.tparams, targs);
+		self.verifySig(at, gs, targs);
+		val inst = types.Subst(params: gs.tparams, args: targs).signature(gs);
+		inst.tparams = nil;
+		val y = Operand(mode: Mode.Value, typ: inst, val: None, obj: x.obj, readonly: true, inParam: false);
+		self.recordType(at, y);
+		self.recordType(bareExpr(at), y);
+		return y;
 	}
 
 	// byName matches arguments that all have names.
@@ -413,8 +502,12 @@ impl Checker {
 	fn elementFits(&self, v: ast.Expr, t: types.Type, sig: *types.Signature, k: int) {
 		match paramAt(sig, k) {
 			Some(pt) => if !self.isOpen(pt) {
-				if val Err(why) = types.assignable(t, pt) {
-					self.error(v.syntax(), why + " in argument");
+				match types.assignable(t, pt) {
+					Err(why) => self.error(v.syntax(), why + " in argument"),
+					// (The unit's writer has no code for it.)
+					Ok(_) => if isUnionType(t) && isUnionType(pt) && !types.identical(t, pt) {
+						self.error(v.syntax(), `a ${self.localString(t)} among several values doesn't become a ${self.localString(pt)}: take them apart first (val a, b = ...)`);
+					},
 				}
 			},
 			None => self.error(v.syntax(), "too many arguments in call"),
@@ -603,8 +696,8 @@ impl Checker {
 					add(i, a.value, t, Some(x.typ));
 				} else if a.value.isSome() {
 					add(i, a.value, t, None);
-				} else if val Some((_, o)) = self.scope.lookupParent(must(a.label).text()) {
-					add(i, None, t, Some(o.objType()));
+				} else if val Some(kt) = self.peekName(must(a.label)) {
+					add(i, None, t, Some(kt));
 				}
 			}
 		}
@@ -742,6 +835,17 @@ impl Checker {
 		return t;
 	}
 
+	// peekName is peek for :l, the value of the name l.
+	fn peekName(&self, l: cst.SyntaxToken) ?types.Type {
+		val before = len(self.diags);
+		val recording = self.recording;
+		self.recording = false;
+		val x = self.shorthand(l);
+		self.recording = recording;
+		self.diags = self.diags.take(before).collect();
+		return if x.isValid() && x.isValue() { Some(x.typ) } else { None };
+	}
+
 	// narrowings returns what is narrowed here, in the order of the names.
 	fn narrowings(&self) List<(string, types.Type)> {
 		var out: List<(string, types.Type)>;
@@ -877,7 +981,7 @@ fn declaredCallee(e: ast.Expr, x: Operand) bool {
 }
 
 // isChained reports whether e is x?.f, or x?.f<T>.
-fn isChained(e: ast.Expr) bool {
+pub fn isChained(e: ast.Expr) bool {
 	return match e {
 		Field(f) => f.isOptional(),
 		Instantiate(i) => i.base().map(b => isChained(b)).unwrap(false),
