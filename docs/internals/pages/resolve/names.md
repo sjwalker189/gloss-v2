@@ -41,7 +41,7 @@ The steps keep four things for each file, all empty at first:
 | Kept for the file `f` | What it is |
 | --- | --- |
 | `f.names` | the scope of the file: for each name its object |
-| `f.star` | for each name that is in `f.names` because of a star, the path as it was written, `std.toml` |
+| `f.star` | for each name that a star gave first, and no list and no package has taken since: the path of that star as it was written, `std.toml` |
 | `f.ever` | all names that a star has given at some time, even if they were taken out again |
 | `f.two` | for each name that two stars have, a text with both paths, `std.toml and std.json` |
 
@@ -172,7 +172,7 @@ Three collisions are silent, and a rebuild should report them.
 
 ## Cost, and what to leave out
 
-Reading a package's names costs time, and `std.math` has hundreds. So [[its objects are made when they are asked for => 2.2]], and an import without a star asks for few. A star asks for all, which is one more reason to write few of them.
+Reading a package's names costs time, and `std.math` has nearly ninety. So [[its objects are made when they are asked for => 2.2]], and an import without a star asks for few. A star asks for all, which is one more reason to write few of them.
 
 A first version can do with `package` and `listed`. Then `f.star`, `f.ever` and `f.two` are not needed.
 

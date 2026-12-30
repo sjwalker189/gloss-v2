@@ -52,7 +52,8 @@ Each type that is worked out is also noted for its node, in [[the table that lat
 
 ```pseudo | The type that a name stands for, with its arguments. t has one word, or two with a dot between them. "At t" is the place where t begins, and "at last" that of its last word.
 nameType(t, s):
-    if t is map<K, V>: say oldMap at t
+    if t is map<K, V>:
+        say oldMap at t
         return a MapType of K and V
     o <- findType(t, s)
     if o is refused: return Invalid

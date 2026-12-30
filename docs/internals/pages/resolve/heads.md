@@ -188,7 +188,7 @@ If the interface is written in place, a default value is `noDefault`, and all me
 
 Whether an `e` is a constraint such as `int | string` or another interface is not asked here. It is an `embedded` type in both cases, and the chapter on [[type sets => 2.5]] takes it apart.
 
-The prelude may give a method of an interface parameters of its own. It uses this for its iterators.
+`methodGeneric` is not asked in the prelude, in `gloss/sys` and in the base layer. None of them has such a method.
 
 ## Signatures
 
@@ -397,7 +397,7 @@ The fourth row is a trap: an alias is not the type "as it was declared", so `f` 
 
 ## What to leave out at first
 
-Without constant parameters `generics` loses its middle, and [`constArgument`](written.md#constants-among-the-arguments) is not needed. The four messages about the case of a letter are needed only if your linker sees other names than the program has. Extension methods can wait: the running program has none, and the prelude has few.
+Without constant parameters `generics` loses its middle, and [`constArgument`](written.md#constants-among-the-arguments) is not needed. The four messages about the case of a letter are needed only if your linker sees other names than the program has. Extension methods can wait: neither the library nor the compiler declares one.
 
 ## How to test your own
 

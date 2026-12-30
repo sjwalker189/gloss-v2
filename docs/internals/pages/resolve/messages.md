@@ -62,6 +62,8 @@ The reason after `noPackage` is the importer's, such as `can't find export data 
 | `argumentOther` | `NAME is TYPE, and PARAMETER is OTHER` | `struct A<N const int> {} struct C<B const bool> { a: A<B> }` |
 | `noDefault` | `only the parameters of a declared function can have default values` | `fn f(g: fn(a: int = 1)) {}` |
 
+`WHAT` after `Gloss has no` is `uintptr`; `complex numbers` for `complex`, `complex64`, `complex128`, `real` and `imag`; and for `new` it is `new: use &T(...) for a pointer to a new value`. `FORM` is the name with its parameters: `Box<T>` for a declared type, and `List<T>`, `Map<K, V>` or `Array<T, N>`. `TEXT` is the source of the argument. `WHAT` is `parameter` or `result` in the next table, and `constant` or `variable` in the one above.
+
 ## Declarations
 
 {{check resolvepage-messages}}
