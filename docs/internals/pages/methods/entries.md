@@ -78,7 +78,7 @@ A conversion stands at the node that is converted, by the rules of [`fit`](../op
 
 ## The scope of a body
 
-`scopes` has an entry for the block of each `fn` that is declared, and for no other block. An arrow function and an `fn` literal have none. The scope is the one that is made for the function, after the whole body has been checked. In it are, without `_`:
+`scopes` has an entry for the block of each `fn` that is declared, and for no other block. An arrow function and an `fn` literal have none. The scope is the one that is made for the function, after the whole body has been checked. In it are the names of the table. `_` is there after a `var _: T` alone.
 
 | Of | Names |
 | --- | --- |
@@ -110,7 +110,7 @@ The lines are sorted by the file, the offset where the node begins, the larger n
 
 | Table | The value |
 | --- | --- |
-| `types` | the mode and the type, and for a constant ` = ` and its [short text](../consts/messages.md#how-a-value-is-written). `invalid type` is the type of what has none. The text of a string is quoted as in a program |
+| `types` | the mode and the type, and for a constant ` = ` and its [short text](../consts/messages.md#how-a-value-is-written). `invalid type` is the type of what has none. A string is quoted, with `\"`, `\\`, `\n`, `\t`, and `\x01` for a byte that cannot be printed, and if it then has more than 72 characters, the first 69 and `...` are left of it |
 | `uses`, `defs` | the object |
 | `instances` | the types, with `, ` between them |
 | `implicit` | the kind, and `FROM to TO` |

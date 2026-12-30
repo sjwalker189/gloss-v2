@@ -14,7 +14,7 @@ A name in the source is in `defs`, in `uses`, or in neither, and never in both. 
 The names of declarations:
 
 {{check info-names}}
-| What | A file | In `defs` | In `uses` | In neither |
+| What | A file | In defs | In uses | In neither |
 | --- | --- | --- | --- | --- |
 | a declaration of the package. `init` has an entry each time. `_` has none | `struct P {} enum E { A } type T = P; const C = 1; var v = C; var _ = C; fn init() {} fn f() {}` | `P`, `E`, `T`, `C`, `v`, `init`, `f` | `C` | `A`, `P`, `_` |
 | a set of functions, but not its members | `fn a(x: int) {} fn b(x: string) {} fn set = { a, b }` | `a`, `b`, `x`, `set` | | `int`, `string`, `a`, `b` |
@@ -28,7 +28,7 @@ The names of declarations:
 The names that stand for something:
 
 {{check info-names}}
-| What | A file | In `defs` | In `uses` | In neither |
+| What | A file | In defs | In uses | In neither |
 | --- | --- | --- | --- | --- |
 | a name that is an expression, unless it is a variant or `_`. `self` is one. So is a type before a dot or a `(`, if nothing in `<>` follows it | `struct P { x: int } impl P { fn m(self) P { self } } fn f(p: P) { val q: ?P = None; _ = (q, p, P(x: 1)); }` | `P`, `f`, `p`, `q` | `self`, `q`, `p`, `P` | `P`, `x`, `int`, `m`, `_`, `None` |
 | after a dot a method, a static function, an extension method, and all that belongs to a package | `import std.fmt; struct P { x: int } impl P { fn m(self) {} fn s() {} } impl int { fn e(self) {} } fn f(p: P) { p.m(); P.s(); p.x.e(); fmt.println(); }` | `P`, `s`, `e`, `f`, `p` | `p`, `m`, `P`, `s`, `e`, `fmt`, `println` | `std`, `fmt`, `P`, `x`, `int`, `m` |
@@ -42,7 +42,7 @@ The names that stand for something:
 `import std.fmt` has no entry in either table, and neither have labels, the word `self` among the parameters, and what follows an `@`. A name in a type of another package leaves no trace in the tables: the node's type says all of it. For a method after a type, `P.m`, the node has its function type `fn(P)`, and whoever writes the unit has to look the method up again.
 
 {{check info-names}}
-| What | A file | In `defs` | In `uses` | In neither |
+| What | A file | In defs | In uses | In neither |
 | --- | --- | --- | --- | --- |
 | in a pattern: a constant, and the enum before a variant. The variant itself is not | `const K = 1; enum E { A(int) } fn f(e: E) { match e { E.A(K) => {}, .A(_) => {} } }` | `K`, `E`, `f`, `e` | `e`, `E`, `K` | `A`, `int`, `E`, `_` |
 | but not the enum if the value is of a union | `enum E { A } fn f(v: ?(E \| int)) { match v { Some(E.A) => {}, _ => {} } }` | `E`, `f`, `v` | `v` | `A`, `E`, `int`, `Some`, `_` |
