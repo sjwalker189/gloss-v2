@@ -76,7 +76,7 @@ empty(b):      -- no value can begin one
 
 `b.pos` is the position of the end of the block, of its branch. Where a block has no values left, or only constants and copies, the branch is the only place at which one can stop.
 
-In the [[reverse postorder => postorder]] a block comes after those that lead to it, but for the way back in a loop. That way comes from a block whose `ends` is still unknown, and unknown is another line than any. So the first value of a loop's head is marked, and a debugger stops at the line of the condition on each turn, as one expects.
+In the [reverse postorder](../rulesch/dominators.md#the-postorder), whose steps chapter 4.4 has, a block comes after those that lead to it, but for the way back in a loop. That way comes from a block whose `ends` is still unknown, and unknown is another line than any. So the first value of a loop's head is marked, and a debugger stops at the line of the condition on each turn, as one expects.
 
 Blocks that nothing reaches are not in the postorder, and keep what they have.
 

@@ -247,7 +247,7 @@ The assignment is in the block b, where it needs no instruction. So b is harmles
 
 {{dump ssa last early fuse in running/phis.gl | Phi | The function `last` after the pass. Both branches are still there, for the phi has another value on each way.}}
 
-Without the question the change would drop the way from p, and `last(1)` would give 5 and not 0. The compiler comes from Go's, where an operand cannot set a variable that is not in memory, and the question is not needed there. It was missing here until this page was written. Whenever you take over an optimization, ask what the other language cannot express. A phi without uses does not count.
+Without the question the change would drop the way from p, and `last(1)` would give 5 and not 0. The pass was taken over from Go's compiler, where an operand is an expression and has no statements in it, and the question was missing until this page was written. A phi without uses does not count.
 
 What must not be made for nothing: a load, since the address may be wrong if the first test says no; a division, which can fail; and the address of a field or an element, since a pointer that points nowhere [[must not exist => 8.16]]. The divisions are these:
 

@@ -95,7 +95,8 @@ known(b):
     if others is not empty:
         repair(b, c, k, s)
     if b has no way in:
-        b.kind <- BlockInvalid -- no more
+        b.kind <- BlockInvalid
+        -- and nothing else of b
     simplifyPhi(c)
     return yes
 ```

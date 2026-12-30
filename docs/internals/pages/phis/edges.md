@@ -176,6 +176,8 @@ handOver(b, s):
         s.pos <- s.pos, marked
 ```
 
+The poor operations of `handOver` are in [the table of the page before](lines.md#a-better-place).
+
 `trim` is given only blocks that are reached. A block without a way in has no first one, and the compiler would stop.
 
 ## What it costs
