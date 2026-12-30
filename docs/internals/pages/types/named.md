@@ -87,7 +87,20 @@ struct Tree<T> { value: T, kids: List<Tree<T>> }
 
 Here `Tree<T>` is an instance too, whose argument is the parameter of `Tree` itself. If making an instance filled in its fields, the first would ask for the second, and that for the next, without end. So the fields are worked out when somebody asks for them, once, as in the pseudocode above, and are then kept in `under`.
 
-`replace` goes through a type and returns one in which each parameter has given way to its argument. From `struct { first: A, second: B }` it makes a new struct, with `int` and `string`. A type inside that is an instance becomes a new instance with other arguments, whose `under` is empty again. A named type without arguments is returned as it is. The chapter on [[substitution => 2.4]] has the rule for every record.
+`replace(t, parameters, arguments)` returns `t` with the first argument in the place of the first parameter, and so on. From `struct { first: A, second: B }` it makes a new struct, with `int` and `string`. What it does depends on the record that it meets:
+
+| `t` | What `replace` returns |
+| --- | --- |
+| a `TypeParam` | its argument, as it is: nothing is replaced in that. If `t` is not among the parameters, or there are fewer arguments, `t` itself |
+| a `Named` without `targs` | `t` itself |
+| an instance | a new instance of the same `origin`, with each of the `targs` replaced, and an empty `under` |
+| `Basic`, `ConstArg`, `Alias` | `t` itself. The type behind an alias is not looked at |
+| `Array` | a new one with `elem` replaced. Its `lenOf` has [rules of its own](#type-parameters) |
+| `Signature` | a new one with the types of the parameters and results replaced. Its own `tparams` stay the same records, and their constraints are not touched |
+| `Union` | a new one with each member replaced. [Nothing is taken apart or merged](model.md#what-is-true-of-every-type) |
+| every other | a new record of the same kind with each part replaced. Names, order and marks stay |
+
+The chapter on [[substitution => 2.4]] has the procedure itself, and what a signature notes in `given`.
 
 The instance of an instance does not exist. `Tree<T>` with `int` for `T` has `Tree` as its origin, never `Tree<T>`.
 
@@ -123,7 +136,7 @@ In a list of parameters one constraint can serve several: a parameter without a 
 
 The underlying type of a parameter is that of its constraint. This is why a parameter cannot be the constraint of a parameter: with `<T U, U T>` the question would have no end. The parameters of a list are all entered before the first constraint is read, since a constraint may mention them, as in `<T Ordered<T>>`.
 
-A **constant parameter** is written `N const int`. Where it is declared it is a name for a number and not for a type, but it stands among the type parameters, so it has the same record. The argument for it is a `ConstArg`, which holds the value, 0 or 1 for a `bool`. The length of an `Array<T, N>` is the one place where a type mentions it by itself: `lenOf`. When `replace` meets it, there are three cases. If the argument is a `ConstArg`, the result has its value as `len`, and no `lenOf`. If the argument is another parameter, `lenOf` becomes that one. If there is no argument for it, it stays.
+A **constant parameter** is written `N const int`. Where it is declared it is a name for a number and not for a type, but it stands among the type parameters, so it has the same record. The argument for it is a `ConstArg`, which holds the value, 0 or 1 for a `bool`. The length of an `Array<T, N>` is the one place where a type mentions it by itself: `lenOf`. When `replace` meets it, the argument decides. If it is a `ConstArg`, the result has its value as `len`, and no `lenOf`. If it is another parameter, `lenOf` becomes that one. If there is no argument, or it is anything else, as it can be in a program with errors, `lenOf` stays.
 
 ## Aliases
 

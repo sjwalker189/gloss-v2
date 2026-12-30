@@ -109,7 +109,7 @@ The scope of a file is **inside** that of the package, and not around it. So the
 | `import std.fmt; fn fmt() {} fn main() { fmt(); }` | `fmt` | refused: `cannot call invalid type: not a function` |
 | `import std.text.*; fn join() int { 1 } fn main() { val x = join(); _ = x; }` | `x` | `int` |
 
-In the first program nothing says that the function `fmt` cannot be called from this file. The second shows the exception. `import std.text.*` brings all names of a package, and nobody can know them all, so a name that the package declares itself goes before them. The checker reaches this by taking such names out of the file's scope again, once all files have entered their declarations.
+In the first program nothing says that the function `fmt` cannot be called from this file. The second shows the exception. `import std.text.*` brings all names of a package, and nobody can know them all, so a name that the package declares itself goes before them. The checker reaches this by taking such names out of the file's scope again, once all files have entered their declarations. Within the imports of a file, the name of a package and a name in `.{ }` go before one of a `.*`, in whatever order they stand. A name that two `.*` bring is entered for neither, and is [an error where it is used](finding.md#if-the-name-is-not-found).
 
 `context` has a scope of its own because it is no declaration of any package. A package may declare another `context`, and then has that.
 

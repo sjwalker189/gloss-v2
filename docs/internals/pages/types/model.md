@@ -109,10 +109,13 @@ The checker reads a type from the tree and makes the record for it, with the par
 
 ### Unions
 
+A `|` or a `~` makes a union. A type that stands alone is itself, and `nil` alone is refused, "nil is not a type". So `union` is called for two members or more, or for one with a `~`.
+
 `type Num = int | f64` gives a union a second name. In `Num | string` that name is an alias, and an alias is only another way to write its type. So this union has three members and not two. A union that was declared without the `=`, `type Num int | f64`, is a type of its own, and is one member.
 
 ```pseudo | The union that a list of written members gives. unalias takes an alias away, see the next page; identical asks whether two types are the same, which is chapter 2.3.
 union(written members):
+    -- two or more, or one that is ~T
     u <- a Union without members
     terms <- an empty list
     for each member m, in order:
@@ -142,6 +145,8 @@ add t:
 
 The members stay in the order in which they are written, and it matters: it is the order of the tags in a value of the union. Where `nil` stands does not matter.
 
+An `Interface` has no place for `nil`. `~int | nil` is the interface with the one term `~int`, and the `nil` is lost without a message.
+
 A union can end with one member. `int | int` is a `Union` of `int` alone, which is another type than `int`, and the message for a wrong use of it makes no sense:
 
 {{check diagnostics}}
@@ -149,9 +154,9 @@ A union can end with one member. `int | int` is a `Union` of `int` alone, which 
 | --- | --- |
 | `fn f(x: int \| int) int { x }` | `cannot use x (variable of type int) as int value` |
 
-That is a mistake of the compiler. A rebuild should return the member, or refuse the union.
+That is a mistake of the compiler, and so is `nil | nil`, a union without any member that is accepted. A rebuild should return the member, or refuse the union.
 
-If the type `Invalid` is a member, it is added each time. A union may also stand in an alias that is made of itself, `type A = A | int`, before [[the check for such circles => 2.8]] has refused it. Then nothing may be compared, for the comparison would not end. The compiler looks whether the member's alias comes back to itself, and from the first such member on it only appends.
+If the type `Invalid` is a member, it is added each time. And if the type of a member is an alias that is [made of itself](named.md#aliases), this member and all after it are only appended to both lists: `unalias` and `identical` would not come back from it.
 
 ## What is true of every type
 
@@ -161,8 +166,18 @@ The later chapters count on these. The site's check asks them of each type that 
 2. The type that a `Named` is made from is never a `Named`, an `Alias` or a `TypeParam`. One step leads to the bottom.
 3. An instance has an `origin`, which is no instance, and as many `targs` as the origin has `tparams`. It has no `tparams` and no `methods` of its own.
 4. The last parameter of a `variadic` signature is a `Slice`.
-5. No member of a union is an alias for a union.
+5. In a union as a program writes it, no member is an alias for a union, and no two members are the same type. After [`replace`](named.md#generic-types-and-instances) neither holds.
 6. A variant of the kind `Unit` has no fields, those of a `TupleVariant` have no names, and those of a `StructVariant` all have one.
+
+The fifth fails because `replace` puts a type in the place of a member and does no more. The compiler does not repair it, and its messages show it:
+
+{{check diagnostics}}
+| Program | What the compiler says |
+| --- | --- |
+| `type Id = int \| string; struct B<T> { x: T \| bool } fn f(b: B<Id>) int { b.x }` | `(variable of type Id \| bool)` |
+| `struct B<T> { x: T \| int } fn f(b: B<int>) int { b.x }` | `(variable of type int \| int)` |
+
+In the first program a `match` on `b.x` has to have an arm for `Id`, and refuses one for `int`. In the second nothing takes the `int` out of the union. Both are mistakes. A rebuild should make the union again by the steps above whenever `replace` has changed a member.
 
 In a program with errors, `Invalid` can stand in any place where a type can.
 

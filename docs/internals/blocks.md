@@ -47,6 +47,7 @@ is held to is in the last column.
 | `exprs-patterns` | check | a pattern, and its nodes from the outside in | the parser |
 | `exprs-shapes` | check | an expression, and the same with parentheses that show how it is read | the parser |
 | `exprs-switches` | check | a switch of the parser, and which procedures turn it on, off, and ask it | the pages' pseudocode, which is run |
+| `typesunion-universe` | check | names of the universe, the sort of their object, the record of a type, and the text of the underlying type | the compiler's outermost scope: each name once |
 | `types-basics` | check | the basic types by their texts, with their kinds, and which are whole numbers, numbers and untyped | the checker's records, and the source for the kinds |
 | `types-carriers` | check | the basic types, and the private types of the prelude with their methods | the function that knows them, and the prelude |
 | `types-finds` | check | a program, a name, and the type of what the name stands for at its last use, or "refused" and a part of the first message | the checker, and the page's steps, which must find the same declarations |

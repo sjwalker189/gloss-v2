@@ -88,6 +88,16 @@ impl TypesuseForm {
 		return out;
 	}
 
+	// result is what a function gives: the results, or the types alone.
+	fn result(&self, r: ast.TypeRef) List<TypesuseItem> {
+		if val Tuple(t) = r {
+			if len(t.params()) > 0 {
+				return self.params("result", t.params());
+			}
+		}
+		return self.node(r.syntax());
+	}
+
 	fn function(&self, d: ast.FnDecl) TypesuseItem {
 		var items = self.typeParams(d.genericParams());
 		if d.selfParam().isSome() {
@@ -95,14 +105,7 @@ impl TypesuseForm {
 		}
 		items.push(...self.params("param", d.params()));
 		if val Some(r) = d.returnType() {
-			match r {
-				Tuple(t) => if len(t.params()) > 0 {
-					items.push(...self.params("result", t.params()));
-				} else {
-					items.push(...self.node(r.syntax()));
-				},
-				_ => items.push(...self.node(r.syntax())),
-			}
+			items.push(...self.result(r));
 		}
 		if val Some(b) = d.body() {
 			items.push(self.within("body", b.syntax().children()));
@@ -134,12 +137,21 @@ impl TypesuseForm {
 			}
 			FnLit => {
 				if val Some(ast.Expr.FnLit(l)) = ast.expr(n) {
-					val result = n.children().filter(c => c.kind() != cst.NodeKind.ParamList && c.kind() != cst.NodeKind.Block).collect();
-					var items = self.params("param", l.params()).concat(self.all(result));
+					var items: List<TypesuseItem> = [];
+					if val Some(t) = l.typ() {
+						if len(t.namedParams()) == len(t.params()) {
+							items.push(...self.params("param", t.namedParams()));
+						} else {
+							items.push(...self.all(t.params().map(x => x.syntax()).collect()));
+						}
+						if val Some(r) = t.result() {
+							items.push(...self.result(r));
+						}
+					}
 					if val Some(b) = l.body() {
 						items.push(self.within("body", b.syntax().children()));
 					}
-					return [TypesuseItem(word: "function", items: items)];
+					return [TypesuseItem(word: "arrow", items: items)];
 				}
 			}
 			ArrowFn => {
@@ -231,23 +243,30 @@ impl TypesuseForm {
 			}
 			ExtendDecl => {
 				if val Some(ast.Decl.Extend(d)) = ast.decl(n) {
-					// impl<T> Box<T>: the names in the type that are its
-					// parameters are declared here.
-					var items: List<TypesuseItem> = [];
+					// impl<T> Box<T>: which of the names in the type are
+					// parameters is for the page to say. (An argument is a
+					// name alone.)
+					var bare: List<cst.SyntaxToken> = [];
+					var count = 0;
 					if val Some(ast.TypeRef.Name(t)) = d.typ() {
+						count = len(t.args());
 						for a in t.args() {
 							if val Name(an) = a {
-								val tm = self.info.types.get(check.nodeKey(self.file, an.syntax()));
-								if val Some(tm) = tm {
-									if val _, ok = tm.typ.(*types.TypeParam); ok && len(an.path()) == 1 {
-										items.push(self.named("typeparam", an.path()[0]));
-									}
+								if len(an.path()) == 1 && len(an.args()) == 0 {
+									bare.push(an.path()[0]);
 								}
 							}
 						}
 					}
+					val gps = d.genericParams();
+					val written = gps.map(p => if p.constraint().isSome() { "" } else { p.name().map(t => t.text()).unwrap("") }).collect();
+					var items: List<TypesuseItem> = [];
+					if count != len(bare) || text.join(written, ",") != text.join(bare.map(t => t.text()), ",") {
+						items.push(...self.typeParams(gps));
+					}
+					items.push(...bare.map(t => self.named("argument", t)).collect());
 					items.push(...self.all(n.children().filter(c => c.kind() != cst.NodeKind.GenericParamList).collect()));
-					return [TypesuseItem(word: "impl", items: items)];
+					return [TypesuseItem(word: "impl", at: d.typ().map(t => int(t.syntax().start())).unwrap(0), items: items)];
 				}
 			}
 			PackageClause | ImportDecl | DeclAttribute => return [],
@@ -277,7 +296,7 @@ struct TypesuseOwn {
 // offsets of their declarations.
 struct TypesuseScope {
 	parent: int, // -1: the file's
-	names: Map<string, int> = {},
+	names: Map<string, TypesuseItem> = {},
 }
 
 // A TypesuseWalk goes through an outline and answers each use.
@@ -297,24 +316,25 @@ impl TypesuseWalk {
 	// insert leaves a name that is there; set puts the new one in its place.
 	fn insert(&self, s: int, i: TypesuseItem) {
 		if i.name != "_" && self.scopes[s].names.get(i.name).isNone() {
-			self.scopes[s].names[i.name] = i.at;
+			self.scopes[s].names[i.name] = i;
 		}
 	}
 
 	fn set(&self, s: int, i: TypesuseItem) {
-		self.scopes[s].names[i.name] = i.at;
+		self.scopes[s].names[i.name] = i;
 	}
 
 	fn find(&self, s: int, i: TypesuseItem) string {
 		var at = s;
 		for at >= 0 {
 			if val Some(d) = self.scopes[at].names.get(i.name) {
-				return if i.args && self.universal(i.name) { "universe" } else { fmt.sprint(d) };
+				return if i.args && !self.generic(d) && self.collection(i.name) { "universe" } else { fmt.sprint(d.at) };
 			}
 			at = self.scopes[at].parent;
 		}
 		val l = self.levels;
-		val generic = (is_: bool) => !is_ && i.args && self.universal(i.name);
+		// (A name with arguments that is no generic type here.)
+		val generic = (is_: bool) => !is_ && i.args && self.collection(i.name);
 		if l.file.get(i.name).isSome() {
 			return if generic(l.file[i.name]) { "universe" } else { "file" };
 		}
@@ -336,8 +356,13 @@ impl TypesuseWalk {
 		return if l.universe.get(i.name).isSome() { "universe" } else { "none" };
 	}
 
-	fn universal(&self, name: string) bool {
-		return self.levels.universe.get(name).isSome();
+	fn collection(&self, name: string) bool {
+		return ["List", "Map", "Array"].contains(name);
+	}
+
+	// generic says whether a declaration in a function is a generic type.
+	fn generic(&self, d: TypesuseItem) bool {
+		return d.word == "type" && d.items.any(x => x.word == "typeparam");
 	}
 
 	// predeclared says whether a name of the package gives way to the
@@ -414,9 +439,11 @@ impl TypesuseWalk {
 			"default" => self.all(i.items, s),
 			"arrow" => {
 				val f = self.scope(s);
+				self.all(i.items.filter(x => x.word == "use").collect(), s);
 				self.inner(i.items, "param", s);
+				self.inner(i.items, "result", s);
 				for p in i.items {
-					if p.word == "param" {
+					if ["param", "result"].contains(p.word) {
 						self.insert(f, p);
 					}
 				}
@@ -446,8 +473,14 @@ impl TypesuseWalk {
 			"impl" => {
 				val f = self.scope(s);
 				self.typeParams(i.items, f);
-				self.scopes[f].names["Self"] = -1;
-				self.all(i.items.filter(x => x.word != "typeparam").collect(), f);
+				for a in i.items {
+					if a.word == "argument" && self.find(f, TypesuseItem(word: "use", name: a.name)) == "none" {
+						self.insert(f, a);
+					}
+				}
+				// (Self is known by the place of the type.)
+				self.insert(f, TypesuseItem(word: "Self", name: "Self", at: -2 - i.at));
+				self.all(i.items.filter(x => !["typeparam", "argument"].contains(x.word)).collect(), f);
 			}
 			_ => self.all(i.items, s),
 		}
@@ -475,7 +508,7 @@ fn typesuseLines(items: List<TypesuseItem>, deep: int) List<(string, TypesuseIte
 	var out: List<(string, TypesuseItem)> = [];
 	for i in items {
 		val name = if i.name == "" { "" } else { " " + i.name };
-		val at = if i.at < 0 { "" } else { ` ${i.at}` };
+		val at = if i.at < 0 || i.word == "impl" { "" } else { ` ${i.at}` };
 		out.push(("  ".repeat(deep) + i.word + (if i.typ { " type" } else { "" }) + name + at + if i.args { " <>" } else { "" }, i));
 		out.push(...typesuseLines(i.items, deep + 1));
 	}
@@ -587,6 +620,16 @@ fn typesuseStands(had: ?types.Object, o: types.Object) bool {
 	return false;
 }
 
+// typesuseSelf is the declaration of the type that Self stands for.
+fn typesuseSelf(o: types.Object) types.Object {
+	if o.objName() == "Self" {
+		if val n, ok = types.unalias(o.objType()).(*types.Named); ok {
+			return (n.origin ?? n).obj;
+		}
+	}
+	return o;
+}
+
 // typesuseAsValue says whether o is a function or a type of the package
 // whose name means the universe's, at a place where only a value can stand.
 // That is an error, and the package's own is what the checker goes on with.
@@ -628,10 +671,11 @@ fn typesuseCompare(pkg: *types.Package, info: check.Info) TypesuseSaid {
 			given[a.0] = a.1;
 		}
 		// Where the page has type parameters.
-		val params = typesuseLines(outline, 0).filter(l => l.1.word == "typeparam").map(l => fmt.sprint(l.1.at)).collect();
+		val params = typesuseLines(outline, 0).filter(l => ["typeparam", "argument"].contains(l.1.word)).map(l => fmt.sprint(l.1.at)).collect();
 		// Which parameter without a place a declaration of the page is.
 		var pairs: Map<types.Object, string> = {};
 		var back: Map<string, types.Object> = {};
+		var impls: Map<string, types.Object> = {}; // what stands at each type's name
 		eachNode(f.root.syntax(), n => {
 			val t = match n.kind() {
 				NameExpr | NameType | BindPat => match n.tokens().find(t => t.kind() == Ident || t.kind() == TypeIdent || t.text() != ".") {
@@ -653,6 +697,9 @@ fn typesuseCompare(pkg: *types.Package, info: check.Info) TypesuseSaid {
 				},
 			};
 			val name = t.text();
+			if n.kind() == cst.NodeKind.NameType {
+				impls[fmt.sprint(-2 - int(n.start()))] = o;
+			}
 			// (Of a.B the type is known, and not what a is.)
 			if n.kind() == cst.NodeKind.NameType && n.hasToken(syntax.TokenKind.Period) {
 				said.answers["of a package"] = said.answers["of a package"] + 1;
@@ -670,7 +717,7 @@ fn typesuseCompare(pkg: *types.Package, info: check.Info) TypesuseSaid {
 				*types.TypeParam => true,
 				_ => false,
 			}).unwrap(false);
-			val sort = if !local { page } else if narrowed[o] { "narrowed" } else if param { "type parameter" } else if declared.get(o).isSome() { "local" } else { "parameter" };
+			val sort = if !local { page } else if page.startsWith("-") && page != "-1" { "Self" } else if narrowed[o] { "narrowed" } else if param { "type parameter" } else if declared.get(o).isSome() { "local" } else { "parameter" };
 			val same = match sort {
 				// (List and Map are also those of the prelude, which mean the
 				// same.)
@@ -681,6 +728,7 @@ fn typesuseCompare(pkg: *types.Package, info: check.Info) TypesuseSaid {
 				// (spawn of a function without a result is spawnVoid: 2.11.)
 				"package" => typesuseStands(pkg.scope.elems.get(name), o) || name == "spawn" && o.objName() == "spawnVoid",
 				"narrowed" => o.objName() == name,
+				"Self" => impls.get(page) == Some(typesuseSelf(o)),
 				"local" => declared.get(o) == Some(`${fi}:${page}`),
 				"type parameter" => params.contains(page),
 				"parameter" => {

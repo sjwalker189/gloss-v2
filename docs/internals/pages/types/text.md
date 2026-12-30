@@ -152,25 +152,6 @@ An alias has its name and no parameters. It is met only in one that has none, be
 
 The names stop the recursion. The text of `Node` is the word `Node`, whatever is in it. So the text of a type ends, although the type may contain itself.
 
-## Messages leave the package out
-
-In a package `kit` a message like "no arm for kit.Point" would be odd, as the programmer has written `Point`. So some messages use a second form. It takes the text, and deletes every occurrence of the package's name with a dot after it.
-
-That is wrong. The deletion does not look at where a name begins. If a program, whose package is `main`, has a union with a `domain.X`, then `main.` stands inside that text, and the message says
-
-```text
-match typeof(u) is not exhaustive: missing case doX
-```
-
-The same can be seen in a package with the name `e`, for the text `time.Duration` has an `e.` in it:
-
-{{check types-finds}}
-| Program | Name | What the compiler says |
-| --- | --- | --- |
-| `package e; import std.time; fn f(u: int \| time.Duration) { match typeof(u) { int => {} } }` | `u` | refused: `missing case timDuration` |
-
-A rebuild should pass the package to `text`, and leave out the prefix there, where the name is known. The texts are otherwise the same.
-
 ## Two types with one text
 
 The text is not a name for a type. Different types can have one text:
@@ -187,6 +168,17 @@ The text is not a name for a type. Different types can have one text:
 The first two are a union with a function in it, and a function whose result is a union. No parentheses are added to tell them apart. The last two are a function with two results, and one with a tuple as its only result. Two packages with one name are a third case: `a/time` and `b/time` both print `time.Point`. Two types of one name in two functions are a fourth.
 
 So nothing may take a text for the type itself. Where the checker needs to know whether two types are the same, it [[compares the records => 2.3]]. There is one place where it does not. A `match` on a union has to have an arm for each member, and the checker makes the text of each arm's type and looks for the text of each member among them. That goes wrong only for two members with one text, which hardly happens. A rebuild can compare types there and be right always.
+
+## Messages leave the package out
+
+In a package `kit` a message like "no arm for kit.Point" would be odd, as the programmer has written `Point`. So some messages take the text and delete every occurrence of the package's name with a dot after it. That is wrong, for the deletion does not look at where a name begins. In a package `e` the text `time.Duration` has an `e.` in it:
+
+{{check types-finds}}
+| Program | Name | What the compiler says |
+| --- | --- | --- |
+| `package e; import std.time; fn f(u: int \| time.Duration) { match typeof(u) { int => {} } }` | `u` | refused: `missing case timDuration` |
+
+A rebuild should pass the package to `text`, and leave out the prefix there, where the name is known. The texts are otherwise the same.
 
 ## How to test your own
 

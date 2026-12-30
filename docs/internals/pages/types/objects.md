@@ -55,12 +55,12 @@ The object is known by its address. Two variables named `x` are two records, and
 | `const` in a package | a `Const`, or a `Var` with `fixed` and `isVal` if the value [[cannot be worked out by the compiler => 2.9]] |
 | `var` in a package | a `Var` |
 | `var` in a function | a `Var` |
-| `val` in a function | a `Var` with `isVal`. If the value is a constant, a `Const`, unless `&` is used on the name somewhere |
+| `val` in a function | a `Var` with `isVal`. If the value is a constant and the type a basic one or made from one, a `Const`, unless something takes the address of the name: `&n`, or a call of a method with `&self` |
 | a name in a pattern | a `Var` with `isVal` |
 | the names of a `for x in xs` | a `Var` without `isVal` |
 | a parameter, a result with a name, `self` | a `Var` |
 | a type parameter | a `TypeName`, whose `typ` is a `TypeParam` |
-| an import | a `PkgName`, and for `.{A, B}` and `.*` the objects of the other package themselves |
+| an import | a `PkgName`, and for `.{A, B}` and `.*` besides it the objects of the other package themselves |
 
 At first a package's objects are nearly empty. The checker enters all of them before it looks into any declaration, so that functions can call each other and types can mention each other in any order. A `Func` gets its signature later, and a variable without a written type has the type `Invalid` until its value has been looked at. The chapter on [[declarations => 2.7]] has the order.
 
@@ -76,7 +76,7 @@ The second message is wrong. In `var b = f; fn f(b: Missing) { if b {} }` the pa
 
 ### What is pub
 
-`pub` before a declaration sets `pub_`. Three objects have it from elsewhere. The fields of an enum's variants are `pub` if the enum is. A method of an interface is `pub` if the interface is. The names of the universe all are.
+`pub` before a declaration sets `pub_`. Some objects have it from elsewhere. The fields of an enum's variants that have names are `pub` if the enum is. A method of a declared interface is `pub` if the interface is, and one of an interface without a name always. The names of the universe all are.
 
 Nothing in these records forbids a use. The stage that finds `kit.area` asks `isPub` and compares the package of the object with its own.
 
@@ -86,7 +86,7 @@ A function in an `impl` block that has no `self`, such as `User.new`, is not a m
 
 ## Positions
 
-A `Pos` is the name of a file, a line and a column. The first line is 1, and the first column is 1. A column counts bytes, not characters: after an `é` it is one higher than an editor may show. An object of the language and one that was read without a position have an empty file name.
+A `Pos` is the name of a file, a line and a column. The first line is 1, and the first column is 1. A line begins after each byte `\n`, and nothing else ends one: a `\r` counts as a byte of its line. A column counts bytes, not characters: after an `é` it is one higher than an editor may show. An object of the language and one that was read without a position have an empty file name.
 
 The checker works with offsets into the text and turns one into a line only for a message or an object. It has a list of the offsets at which the lines of a file begin, and finds the last that is not greater than the offset, by halving. The column is the difference plus 1.
 
@@ -94,7 +94,7 @@ The parameters of a function, `self` and the results have no position in their r
 
 ## Packages
 
-A package is no object, for the name in a program is the import's. Two files can import one package under two names.
+A package is no object, for the name in a program is the import's. Two files can import one package under two names. The first five fields are all that part 2 needs. The others are for the [[export data]], and can wait until [[the importer => 3.4]].
 
 {{check fields compiler/lib/types/objects.gl Package}}
 | Field | Meaning |
@@ -120,9 +120,7 @@ The name of a package that is checked from its source comes from the first of th
 The fields from `private` on are side tables, and there are two sorts.
 
 - `open`, `opaque` and `deprecated` hold what a declaration says about itself and the records have no field for. They are filled when the package is checked, and when it is read as an import.
-- The others exist because the [[export data]] marks what is `pub` by a capital letter and so spells many names in another way than the program. They are filled only for a package that is read as an import, and serve to undo that. The chapter on [[the importer => 3.4]] has the rules. If the format of your export data has a field for `pub`, you need none of them.
-
-The keys of `private`, `fixedVars` and `declaredFns` are names as the export data has them, and those of `open` and `opaque` names of types as declared. A member is written with its type before it. In `deprecated` there is always a `·` between the two, `User·name`, because this table has the names of types and functions too, and `User_name` could be one of them. In the other tables it is a `_`, or [a `·` if one of the parts has a `_`](../ref/carriers.md#where-the-parts-end).
+- The others exist because the [[export data]] marks what is `pub` by a capital letter and so spells many names in another way than the program. They are filled only for a package that is read as an import, and serve to undo that. The chapter on [[the importer => 3.4]] has the rules, and how the keys of these tables are written. If the format of your export data has a field for `pub`, you need none of them.
 
 ## What to leave out at first
 
