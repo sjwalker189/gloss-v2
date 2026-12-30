@@ -234,7 +234,7 @@ P is the text of `p`, with its default value if it has one. A list in which no e
 {{check package-says}}
 | Package | Files | All that is said |
 | --- | --- | --- |
-| `kit` | `fn f(a, b: int) {} type F fn(int, string); fn g(x: int, y, z: List<int> = []) {}` | `a.gl:1:6: each name has its own type: write a: int, b: int` `a.gl:1:61: each name has its own type: write y: List<int>, z: List<int> = []` |
+| `kit` | `fn f(a, b: int) {} type F fn(int, string); fn g(x: int, y, z: List<int> = []) {}` | `a.gl:1:6: each name has its own type: write a: int, b: int` `a.gl:1:57: each name has its own type: write y: List<int>, z: List<int> = []` |
 | `kit` | `fn f() { val ( a = 1; b: int = 2 ); _ = a + b; }` | `a.gl:1:10: a group of declarations is for package level: in a function write each by itself, val a = 1; val b: int = 2;` |
 | `kit` | `fn f() { val g: fn(int, int) int = (a, b) => a + b; _ = g; }` | accepted |
 | `kit` | `struct S { a, b: int, c, d int }` | `a.gl:1:12: each name has its own type: a: int, b: int (glosstool colons -w rewrites a, b int)` `a.gl:1:23: write a name's type after a colon, name: Type (glosstool colons -w rewrites the older name Type)` |

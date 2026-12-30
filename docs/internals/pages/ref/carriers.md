@@ -30,17 +30,19 @@ In `GlossExt_` the method's name is all that is before the last two `_`.
 
 `GlossDefault_`, `GlossDefaultZero_`, `GlossFieldDefault_`, `GlossTypeDefault_`, `GlossStatic_`, `GlossExt_` and `GlossIfaceDefault_` are written for every package. They are also written for what is not `pub`, with the name that it has in the unit: `fn f(n: int = 1) {}` gives `GlossDefault_f_n`. No importer needs those.
 
-The other nine depend on the [path of the package](path-rules.md). The samples of the first table were given to the front end as packages with these paths:
+The other ten depend on the [path of the package](path-rules.md). The samples of the first table were given to the front end as packages with these paths:
 
 {{check carriers-writes}}
 
-| Package | Which of the nine it writes |
+| Package | Which of the ten it writes |
 | --- | --- |
 | of the base layer, such as `internal/*` | none. A capital letter is what exports there |
 | `cmd/glossc/backend/*` | `GlossPrivate_`, `GlossOpen_`, `GlossOpaque_`, `GlossDeprecated_` |
 | `gloss/prelude` | `GlossPrivate_`, `GlossPrivateMember_`, `GlossFixed_`, `GlossOpen_`, `GlossOpaque_`, `GlossDeprecated_`, and `GlossDeclared_` for its functions |
-| any other, such as `gloss/std/*` | all |
+| any other of the tree, such as `gloss/std/*` | `GlossPrivate_`, `GlossPrivateMember_`, `GlossFixed_`, `GlossDeclared_`, `GlossDeclaredMember_`, `GlossDeclaredField_`, `GlossOpen_`, `GlossOpaque_`, `GlossDeprecated_` |
 | of a project, such as `acme/kit` | all |
+
+Only a package without `nil` pointers has a `GlossNeedsZero_`. In the others every type has a zero value.
 
 A function gets no `GlossPrivate_` if its name begins with `Test`, `Benchmark`, `Fuzz` or `Example`, because `gloss test` calls it by that name.
 

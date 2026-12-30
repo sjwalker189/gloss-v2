@@ -3,7 +3,7 @@ tab: Comparable types
 chapter: 2.3
 place: 3
 need: Required. A wrong answer about == leads to code that compares nothing, and one about the zero value to a pointer that points nowhere.
-search: How the Gloss checker finds the part of a type that keeps its values from being compared, with recursive types and type parameters, and how it finds the types without a zero value, those that hold a pointer. With the pseudocode, the limits of both searches, and the cases that they miss.
+search: How the Gloss checker finds the part of a type that keeps its values from being compared, with recursive types and type parameters, and how it finds the types without a zero value, those that hold a pointer, a Result or a union without nil. With the pseudocode and the limits of both searches.
 
 {{check relations-answers withoutEq}}
 | The type | Answer |
@@ -149,7 +149,7 @@ The other question, `comparable(t)`, takes a type parameter for good if *some* t
 
 ## Types without a zero value
 
-`var total: f64;` is 0 at the start, a list is empty, an `Option` is `None`, and an enum is its first variant. All bits are zero in each case. For a pointer all bits zero would be the address 0, where nothing is, and a pointer in Gloss always points to something. So a pointer has **no zero value**, and neither has a type that holds one directly.
+`var total: f64;` is 0 at the start, a list is empty, an `Option` is `None`, and an enum is its first variant. All bits are zero in each case. For a pointer all bits zero would be the address 0, where nothing is, and a pointer in Gloss always points to something. For a `Result` they would be an `Ok` that nobody made, and for a union without `nil` its first member. So these three have **no zero value**, and neither has a type that holds one of them directly.
 
 {{check relations-answers noZero}}
 | The type | Answer |
@@ -169,54 +169,87 @@ The other question, `comparable(t)`, takes a type parameter for good if *some* t
 
 {{relations-declared Segment Path}}
 
-`P` is the parameter of `P *Point`, whose [[underlying type]] is that pointer. An answer yes means that there is no zero value, and the checker asks wherever one would come into being: `var p: Path;`, `Path(name: "a")` without the other field, `make(List<Path>, 3)`, a function that has the result `Path` and a name for it, but no value.
+`P` is the parameter of `P *Point`, whose [[underlying type]] is that pointer. An answer yes means that there is no zero value, and the checker asks wherever one would come into being: `var p: Path;`, `Path(name: "a")` or `{name: "a"}` without the other field, `make(List<Path>, 3)`, `m[k]` for a key that is not there, a function that has the result `Path` and a name for it, but no value. [The list of all places](../ref/diagnostics.md) stands with the messages, under *Values that nothing gave*.
 
-```pseudo | Whether t has no zero value.
+```pseudo | Whether t has no zero value. seen has the declared types that the search has been in.
 noZero(t):
-    return noZeroIn(t, 0)
+    return not legacy
+        and lacksZero(t, [])
 
-noZeroIn(t, depth):
-    if depth > 10 or legacy:
-        return false
+lacksZero(t, seen):
     n <- unalias(t)
-    if n is Named and n.pkg /= none
-            and (legacyPath(n.pkg.path)
-                or not n.pkg.gloss):
-        return false
-    u <- under(t)
+    u <- under(n)
+    if param(n):
+        return u is Pointer
+    if core(n, "Result"): return true
+    if u is Union: return not u.hasNil
+    if n is Named:
+        if len(seen) > 2000
+                or any(identical(s, n)
+                    for s in seen):
+            return false
+        append n to seen
+        if n.pkg /= none
+                and (legacyPath(n.pkg.path)
+                    or not n.pkg.gloss):
+            return givenZero(n, u, seen)
     if u is Pointer: return true
     if u is Struct:
-        return any(noZeroIn(f.typ,
-            depth + 1) for f in u.fields)
+        return anyLacks(u.fields, seen)
     if u is Array:
-        return u.len > 0
-            and noZeroIn(u.elem,
-                depth + 1)
+        return u.len /= 0
+            and lacksZero(u.elem, seen)
     if u is Tuple:
-        return any(noZeroIn(e, depth + 1)
+        return any(lacksZero(e, seen)
             for e in u.elems)
+    if u is Enum and len(u.variants) > 0:
+        return anyLacks(
+            u.variants[0].fields, seen)
+    return false
+
+anyLacks(fields, seen):
+    return any(lacksZero(f.typ, seen)
+        for f in fields)
+```
+
+```pseudo | The same for a type that a package with nil pointers declares. Its own pointers may be nil. Only a field whose type is a type parameter can hold something without a zero value.
+givenZero(n, u, seen):
+    if len(n.targs) = 0
+            or u is not Struct:
+        return false
+    o <- under(n.origin ?? n)
+    if o is not Struct: return false
+    for i in [0 .. len(u.fields)]:
+        if param(o.fields[i].typ)
+                and lacksZero(
+                    u.fields[i].typ, seen):
+            return true
     return false
 ```
 
-`legacy` and `legacyPath` are about [the packages where a pointer may be `nil`](../ref/path-rules.md): the library, the base layer without the runtime, the back end. While one of them is checked, every type has its zero value, and types that such a package declares have it everywhere. `gloss` of a package is false if it was read from its [[export data]] and belongs to the [[base layer]]. That adds the packages of the runtime to those that `legacyPath` knows.
+`legacy` and `legacyPath` are about [the packages where a pointer may be `nil`](../ref/path-rules.md): the library, the base layer without the runtime, the back end. While one of them is checked, every type has its zero value, and types that such a package declares have it everywhere, but for what a type argument puts into them. `gloss` of a package is false if it was read from its [[export data]] and belongs to the [[base layer]]. That adds the packages of the runtime to those that `legacyPath` knows.
 
-For a union and a `Result` the answer is no: all bits zero is a value of the first member, or of the first variant. The checker does not want a program to come by it unseen, so a local variable of a union without `nil`, or of a `Result`, has to be assigned before it is read. That is a rule about the paths through a function, and [[2.16]] has it.
+A type of another package that is [[opaque => 2.10]] has no zero value either. The record of a type does not say so, and the procedure leaves it out: the checker asks for it first, at `if n is Named`.
 
-Interfaces, functions, lists and maps are not entered. They have a zero value of their own, `nil`, whatever they may hold later.
+A local variable that is itself a `Result` or a union may be declared without a value, if it is assigned before it is read. That is a rule about the paths through a function, and [[2.16]] has it.
 
-### What the search misses
+Interfaces, functions, lists and maps are not entered. They have a zero value of their own, `nil`, whatever they may hold later. For an enum the first variant decides. The mark `@default` changes nothing here: it names the variant that `E()` makes, and `var e: E;` would be the first variant all the same.
+
+`seen` ends the search in a type that contains itself, which is an error that may not be reported yet. The number 2000 is for types that grow, as the 400 above.
+
+### What a generic function needs
+
+For a type parameter `T` the answer is no, since nothing is known of it. But `T()` in a generic function needs a zero value of whatever `T` stands for. So the checker keeps a second answer: the type parameters that the search came by. Each of them is marked, and the instance that gives it a type without a zero value is an error, `none<*Point>()` of a `fn none<T>() T { T() }`. An instance that gives it a type parameter of the function around it hands the mark on to that one, until no mark is new. [Another package's marks](../ref/carriers.md) are in its export data. A call `none<T>()` says nothing at the place of the `T()`, and that is right: which types are given is known only at the instances.
 
 {{check relations-misses}}
 | The program | What comes of it |
 | --- | --- |
-| `enum E { A(p: *int), B } fn main() { var e: E; match e { A(p) => println(*p), B => {} } }` | runtime error: invalid memory address or nil pointer dereference |
-| `struct A { p: *int } struct B { a: A } struct C { b: B } struct D { c: C } struct E { d: D } struct F { e: E } struct G { f: F } struct H { g: G } struct I { h: H } struct J { i: I } struct K { j: J } fn main() { var k: K; println(*k.j.i.h.g.f.e.d.c.b.a.p); }` | runtime error: invalid memory address or nil pointer dereference |
-
-Both programs are accepted, and both should be refused. The first is an enum whose first variant holds a pointer: its zero value is that variant with an address 0 in it. The second has a pointer inside of eleven structs. The depth 10 is there to end the search in a struct that contains itself, which is an error that may not be reported yet. An implementation that keeps a list of the types it is in, as the search for `==` does, needs no such number. For an enum it should look into the first variant. The mark `@default` changes nothing here: it names the variant that `E()` makes, and `var e: E;` is the first variant all the same.
+| `enum E { A(p: *int), B } fn main() { var e: E; match e { A(p) => println(*p), B => {} } }` | E has no zero value (its first variant, A, holds a pointer): give e a value |
+| `fn none<T>() T { T() } fn main() { println(*none<*int>()); }` | *int has no zero value, and it is given as T to none, which makes a value of T from nothing |
 
 ## What it costs, and what can wait
 
-`seen` makes sure that each struct, tuple and enum is entered once for a question. Without it `((T, T), (T, T))` of a `T` that is made in the same way would be entered 2, 4, 8 times. The list is searched from its beginning each time, which is the square of a small number. `noZero` has no list. It ends at the first pointer it finds.
+`seen` makes sure that each struct, tuple and enum is entered once for a question. Without it `((T, T), (T, T))` of a `T` that is made in the same way would be entered 2, 4, 8 times. The list is searched from its beginning each time, which is the square of a small number. `noZero` keeps declared types only, and most questions are answered before it makes a list: numbers, texts, lists, maps, functions and interfaces.
 
 A first version can do without `strict` until it has generic functions. It cannot do without the search for the zero value, unless it lets pointers be `nil`.
 
