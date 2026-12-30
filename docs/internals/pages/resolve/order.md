@@ -204,7 +204,7 @@ The type `A` in the field of the third row stays an `A`: an alias is replaced by
 | `struct A { v: Vec<3> } struct Vec<N const int> { x: Array<int, N> }` | `Vec needs type arguments: Vec<N>` |
 | `struct Z { v: Vec<3> } struct Vec<N const int> { x: Array<int, N> }` | accepted |
 
-A rebuild should call `need` as soon as the object is known. The steps on the next page do so in their second line, and there a note says what to change if you want to compare with the compiler.
+A rebuild should call `need` as soon as the object is known. The steps on the next page do so. If you compare your version with the compiler on packages of your own, look out for this difference: of the packages that the site's check makes, about every fourth is refused by the compiler for it.
 
 **Aliases are looked into before the circles are broken.** The compiler asks whether a field is an array, as soon as a struct is finished. If the field's type is an alias that is made of itself and of nothing else, the question never ends:
 

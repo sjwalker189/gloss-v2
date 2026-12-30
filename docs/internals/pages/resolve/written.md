@@ -79,7 +79,9 @@ nameType(t, s):
         say isConstant at last
         return Invalid
     if n = 0:
-        if ps is empty: return o's type
+        if o is declared without type
+                parameters:
+            return its type
         say needsArguments at last
         return Invalid
     if o is an alias that has begun,
@@ -312,8 +314,8 @@ functionType(t, s):
     for each parameter p of t that has a
             default value:
         say noDefault at p
-    if any parameter of t has a name,
-            or a ":" or "..." and a type:
+    if each parameter of t has a name
+            or "...":
         for each parameter p, in order:
             u <- the type of the first
                 of p and those after it
@@ -325,6 +327,9 @@ functionType(t, s):
         for each type u in t:
             append a parameter without a
                 name, of typeOf(u, s)
+        if the last one has "...":
+            its type <- a Slice of it
+            g.variadic <- true
     g.results <- results(t, s)
     return g
 
