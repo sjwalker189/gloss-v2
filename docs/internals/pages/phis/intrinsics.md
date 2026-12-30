@@ -154,7 +154,7 @@ return Div128u <uint64,uint64> hi lo y
 
 [[`check` => 4.9]] ends the block with a likely branch to the rest, and to a block that calls the function given and does not come back.
 
-The other functions with a recipe of more than one step belong to the runtime. The table has the last part of each package's path. a, b and c are the arguments, m is the memory, and each line is a value. The first seven are on amd64 only, and are how [a map looks at eight control bytes at once](../maps/groups.md). The last six are on both machines, but for `memequal`, which is on arm64.
+The other functions with a recipe of more than one step belong to the runtime. The table has the last part of each package's path. a, b and c are the arguments, m is the memory, and each line is a value. The first seven are on amd64 only, and are how [a map looks at eight control bytes at once](../maps/groups.md). The last six are on both machines, but for `memequal` and `publicationBarrier`, which are on arm64 only.
 
 {{check phiscalls-steps}}
 | Function | Values |

@@ -238,9 +238,9 @@ After this p leads only to b, and `plain` makes one block of them. Of three test
 
 {{code docs/internals/running/phiswrong.gl last}}
 
-The assignment in the second operand is in the block b, where it needs no instruction. The phi of `q` behind both tests has 0 for the way from p and 5 for that from b, and the change drops the way from p. So `last(1)` gives 5. With `-N` it gives 0, as it should. The three lines marked "see below" are not in the source. For all functions of the library that were compared the result is the same with them, for an operand rarely sets a variable.
+The assignment in the second operand is in the block b, where it needs no instruction. The phi of `q` behind both tests has 0 for the way from p and 5 for that from b, and the change drops the way from p. So `last(1)` gives 5. With `-N` it gives 0, as it should. The loop marked "see below" is not in the source. For all functions of the library that were compared the result is the same with them, for an operand rarely sets a variable.
 
-What must not be made for nothing: a load, since the address may be wrong if the first test says no; a division, which can fail; and the address of a field or an element, since a pointer that points nowhere [must not exist => 8.16]. The divisions are these:
+What must not be made for nothing: a load, since the address may be wrong if the first test says no; a division, which can fail; and the address of a field or an element, since a pointer that points nowhere [[must not exist => 8.16]]. The divisions are these:
 
 {{check phis-words divides}}
 | Division | Remainder |
