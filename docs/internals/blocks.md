@@ -295,6 +295,25 @@ is held to is in the last column.
 | `rulesch-trace` | directive | `{{rulesch-trace FUNC PASS :: FIRST :: LAST \| CAPTION}}`: the rules that a pass applies, in their order | the second engine, whose result must be the compiler's |
 | `rulesch-tree` | directive | `{{rulesch-tree FUNC PASS \| CAPTION}}`: postorder, dominators and loops of each block | `gen/ruleschgraph.gl`, on the compiler's blocks |
 | `rulesch-set` | fence | a sparse set, changed line by line | the steps of the page |
+| `methods-names` | check | a package, and all its functions with hidden names, each with its type | the checker, and the steps of 2.17 |
+| `methods-calls` | check | declarations, an expression with a call, and the extension method that is called with its types, or a part of the message | the same |
+| `methods-gets` | check | a package, and the methods that its types get of interfaces, or a part of a message | the same |
+| `methods-faults` | check | what is right, a program, and what the compiler does: a part of a message, "accepted", or an entry of a table of `Info` with the table before it | the checker: it fails when the compiler is corrected |
+| `info-names` | check | a file, and all names in it: those in `defs`, those in `uses`, those in neither | the checker, and the rules of the page, which are held to every name of all packages |
+| `info-patterns` | check | a file, a pattern in it, and its entries in the tables of `Info` | the checker |
+| `info-gives` | check | a file, a table of `Info`, and some of its entries, as the stage `info` writes them without the places. No entries: the table is empty | the checker |
+| `info-keys` | check | a table of `Info`, and the kinds of nodes that have an entry in it | the tables of all packages of std and the front end, and of the programs that test the compiler |
+| `info-read` | check | a table of `Info`, and the directories of `compiler/lib` that read it | the source |
+| `info-skipped` | check | why, a file, and nodes that have no entry in `types`; after "but" those that have one | the checker, and the rules of the page, which are held to all packages |
+| `info` | stage | `info TABLE`: a table of `Info`, a line for each entry | the checker |
+| `phis-kinds` | check | a pass, and the changes of blocks that it asks for, in their order | the source |
+| `phis-shapes` | check | the shapes of blocks in which other phis can be repaired, as conditions in words | the steps of the page, on the made functions of `running/phis-cases.txt` |
+| `phis-words` | check | the operations of a list; `poor`, `nomark` or `divides` says which | the source |
+| `phiscalls-steps` | check | a function of the runtime, and the values that stand for its call | the dumps of the maps; for the others the operations of R.20 |
+| `phiscalls-switches` | check | the switch of the processor, and the operations that ask it | the values that the compiler makes |
+| `phiscalls-types` | check | operations, what they give, and its type. Operations behind the name need not be met | the values that the compiler makes of a call of each intrinsic, for both machines |
+| `phis-roots` | directive | `{{phis-roots FUNC VARIABLE \| CAPTION}}`: the blocks that the algorithm for large functions takes for a variable | the steps of the page |
+| `phis-steps` | directive | `{{phis-steps FUNC \| CAPTION}}`: the reads that the simple algorithm resolves, in order | the steps of the page, whose result is the compiler's |
 | `consts-gives` | check | a constant expression, its type, and its value in full, "none", or "refused" and a part of the message | the checker, and the pages' evaluator |
 | `consts-near` | check | a value, and the bits of its nearest `f64` and `f32` | the same, and a program that prints them |
 | `consts-says` | check | a value, and how a message has it | the same |
@@ -324,3 +343,18 @@ is held to is in the last column.
 | `operands-says` | check | statements in that function, or a whole program, and all messages, or "accepted" | the compiler's checker, and the pseudocode |
 | `operands-steps` | fence | an expression in that function, a line each, with `TYPE <- ` before it if a type is expected | the pseudocode, run: the calls of `check` |
 | `operands-words` | check | words that the pseudocode of 2.10 takes from elsewhere | the pseudocode uses each, no page defines it, and all tables together have every such word once |
+| `resolvepage-gives` | check | a package, with ` -- ` between its files, and what comes of it: lines as `{{dump declared}}` has them, and all that is said, or "accepted" | the checker, and the steps of chapters 2.7 and 2.8, which have to agree |
+| `resolvepage-messages` | check | the short name of a message, the message with its words in capitals to be filled in, and a sample | the checker; the packages made at random bring no message that is not there |
+| `resolvepage-binds` | check | a file, a name, and what the file's imports give it | the checker, and the steps of the page |
+| `resolvepage-faults` | check | the number of a fault, a package, and a part of what the compiler and what the steps say or have of it, or "accepted" | `glossc` run by itself, and the steps; with the one fault they have to give what the checker gives. Every number has a row |
+| `resolvepage-ends` | check | a package on which the compiler does not come back, and a part of what the steps say or have | the steps |
+| `resolvepage-held` | check | a package, a generic type of it, and the type parameters that it holds by value | the steps |
+| `resolvepage-boxed` | check | a program or package of the tree, and its boxed variants | the checker, for the whole library and the programs that test the compiler |
+| `resolveplaces-table` | check | a directory of the page's example, an import written there, and the import path | `gloss list`, and the steps of the page |
+| `resolveplaces-written` | check | a dotted path, and what its words say alone | the compiler's view of an import |
+| `resolveplaces-tree` | check | directories of the tree, and their import paths | `gloss list`, by way of all imports of the tree |
+| `declared` | stage | `{{dump declared [NAME ...]}}`: what a program declares, a line for each thing | the checker, and the steps of chapters 2.7 and 2.8 |
+| `outline` | stage | `{{dump outline [NAME ...]}}`: the declarations of a program as those steps see them | the parser |
+| `resolvepage-order` | fence | a package, and the order in which its types are worked out | the steps, whose result has to be the checker's |
+| `resolvepage-walk` | fence | a package, and the questions of the walk over what types hold | the steps, whose result has to be the checker's |
+| `resolvepage-given` | fence | a package, and the graph of its type parameters | the steps, whose result has to be the checker's |
