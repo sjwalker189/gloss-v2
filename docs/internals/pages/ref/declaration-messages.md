@@ -140,4 +140,4 @@ A program that still has a form of older Gloss gets one of these. A first versio
 
 ## Said by other steps
 
-Of a head the compiler says a few things more, and they belong to other chapters: that `init` has parameters and that a `...` parameter has a default value to [[the bodies => 2.13]], that a type is too large to [[layouts => 3.2]], that a key cannot be compared and that an argument does not satisfy its constraint to [[type sets => 2.5]], and that an extension method has the name of a method that the type has to [[2.17]].
+Of a head the compiler says a few things more, and they belong to other chapters: that `init` has parameters or a result and that a `...` parameter has a default value to [[the bodies => 2.13]], that a type is too large to [[layouts => 3.2]], that a key cannot be compared and that an argument does not satisfy its constraint to [[type sets => 2.5]], and that an extension method has the name of a method that the type has to [[2.17]].

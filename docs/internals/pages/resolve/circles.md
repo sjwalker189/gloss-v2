@@ -69,7 +69,7 @@ endless(t, open):
 
 ## A type defined as itself
 
-`type A B; type B A;` declares two types, each made of what the other is made of. That is nothing. [`need`](order.md#a-type-that-is-needed-early) has come to an end all the same, with `Invalid` for both.
+`type A B; type B A;` declares two types, each made of what the other is made of. That is nothing. [`body`](order.md#a-type-that-is-needed-early) has come to an end all the same, with `Invalid` for both.
 
 ```pseudo | After all types have been worked out.
 definedCircles():
