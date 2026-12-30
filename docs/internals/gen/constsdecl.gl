@@ -1,0 +1,298 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The constants of a package by the page consts/declared.md: which are
+// computed when the program starts, and the types, values and errors of
+// the others. The evaluator is that of consts.gl.
+
+import std.cmd.glossc.ast;
+import std.cmd.glossc.cst;
+import std.fmt;
+import std.text;
+
+// A ConstsdeclConst is a name of a const declaration.
+struct ConstsdeclConst {
+	name: string,
+	at: int,
+	value: ?cst.Node,
+	typ: string, // as it is written, or ""
+	whole: bool, // the declaration has as many values as names
+}
+
+struct Constsdecl {
+	src: string,
+	consts: List<ConstsdeclConst> = [],
+	things: List<string> = [], // variables and functions of the package
+	values: Map<string, cst.Node> = {}, // of its variables
+	made: List<string> = [], // structs and enums
+	types: Map<string, ConstsType>,
+	asking: List<string> = [], // constants that computed is deciding
+	kinds: Map<string, bool> = {}, // whether a constant is computed
+	done: List<string> = [],
+	busy: List<string> = [],
+	known: Map<string, ConstsOperand> = {},
+	errors: List<ConstsError> = [],
+	fault: string = "", // as in Constsmodel
+}
+
+fn constsdeclRead(src: string) Constsdecl {
+	var p = Constsdecl(src: src, types: constsareaScope().types);
+	for d in ast.sourceFile(cst.parse(src)).decls() {
+		match d {
+			Const(vd) => {
+				for i, n in vd.names() {
+					p.consts.push(ConstsdeclConst(name: n.text(), at: int(n.start()), value: vd.values().get(i).map(v => v.syntax()), typ: vd.typ().map(t => t.syntax().text().trim()).unwrap(""), whole: len(vd.values()) == len(vd.names())));
+				}
+			},
+			Var(vd) => {
+				p.things.push(...vd.names().map(n => n.text()).collect());
+				for i, n in vd.names() {
+					if val Some(v) = vd.values().get(i) {
+						p.values[n.text()] = v.syntax();
+					}
+				}
+			},
+			Fn(f) => p.things.push(f.name().map(n => n.text()).unwrap("")),
+			Struct(s) => p.made.push(s.name().map(n => n.text()).unwrap("")),
+			Enum(e) => p.made.push(e.name().map(n => n.text()).unwrap("")),
+			Type(t) => {
+				val name = t.name().map(n => n.text()).unwrap("");
+				p.types[name] = ConstsType(name, t.syntax().children().last().map(c => c.text().trim()).unwrap(""));
+			},
+			_ => {},
+		}
+	}
+	return p;
+}
+
+impl Constsdecl {
+	fn const_(&self, name: string) ?ConstsdeclConst {
+		return self.consts.find(c => c.name == name);
+	}
+
+	// isComputed is computed(value) for a constant.
+	fn isComputed(&self, name: string) bool {
+		if val Some(k) = self.kinds.get(name) {
+			return k;
+		}
+		if self.asking.contains(name) {
+			return false;
+		}
+		self.asking.push(name);
+		val v = self.const_(name).andThen(c => if c.whole { c.value } else { None });
+		val k = if val Some(n) = v { self.computed(n) } else { false };
+		_ = self.asking.pop();
+		if len(self.asking) == 0 {
+			self.kinds[name] = k;
+		}
+		return k;
+	}
+
+	fn computed(&self, n: cst.Node) bool {
+		val cs = n.children();
+		val word = n.tokens().first().map(t => t.text()).unwrap("");
+		match n.kind() {
+			cst.NodeKind.Literal => return false,
+			cst.NodeKind.ParenExpr => return self.computed(cs[0]),
+			cst.NodeKind.PrefixExpr => return word == "&" || word == "*" || self.computed(cs[0]),
+			cst.NodeKind.BinaryExpr => return self.computed(cs[0]) || self.computed(cs[1]),
+			cst.NodeKind.NameExpr => return self.computedName(n.text().trim()),
+			cst.NodeKind.FieldExpr => return self.computedField(n.text().trim()),
+			cst.NodeKind.CallExpr => {
+				val f = cs[0].text().trim();
+				if cs[0].kind() == cst.NodeKind.NameExpr {
+					if self.things.contains(f) || self.made.contains(f) || self.const_(f).isSome() {
+						return true;
+					}
+					if self.types.get(f).isNone() && !["len", "cap", "min", "max"].contains(f) {
+						return true;
+					}
+				} else if ["unsafe.sizeof", "unsafe.alignof", "unsafe.offsetof"].contains(f) {
+					return false;
+				} else if cs[0].kind() != cst.NodeKind.FieldExpr || self.computedField(f) {
+					return true;
+				}
+				return constsareaArgs(n).any(a => self.computed(a));
+			},
+			_ => return true,
+		}
+	}
+
+	fn computedName(&self, name: string) bool {
+		if self.const_(name).isSome() {
+			return self.isComputed(name);
+		}
+		if self.things.contains(name) {
+			return true;
+		}
+		if self.made.contains(name) || self.types.get(name).isSome() {
+			return false;
+		}
+		return !["true", "false", "nil", "_"].contains(name);
+	}
+
+	// computedField knows one package: std.math, and of it Pi.
+	fn computedField(&self, s: string) bool {
+		return s != "math.Pi";
+	}
+
+	// find works out a constant, if that has not been done.
+	fn find(&self, name: string) {
+		val c = self.const_(name).expect("a constant");
+		if self.busy.contains(name) {
+			self.busy = self.busy.filter(b => b != name).collect();
+			self.errors.push(ConstsError(c.at, `constant ${name} is defined by itself`));
+			return;
+		}
+		if self.done.contains(name) {
+			return;
+		}
+		self.done.push(name);
+		self.busy.push(name);
+		if val Some(v) = c.value {
+			val t = self.types.get(c.typ);
+			var m = Constsmodel(types: self.types, src: self.src, find: Some((n: string) => {
+				if self.things.contains(n) {
+					self.fault = "a variable in a constant that was not decided as a whole";
+				}
+				if self.const_(n).isNone() {
+					return None;
+				}
+				if self.isComputed(n) {
+					self.fault = "a computed constant in one that was not decided as a whole";
+					return Some(constsAs(ConstsType("?", "?"), ConstsValue.None));
+				}
+				self.find(n);
+				return Some(self.operand(n));
+			}));
+			val tree = constsareaTree(v, n => if self.types.get(n.text().trim()).isSome() { Some(n.text().trim()) } else { None });
+			if constsareaOther(tree) {
+				self.fault = "an expression that is no constant, in one that was not decided as a whole";
+			}
+			val x = m.eval(tree, t);
+			val at = int(v.start());
+			if x.typ.name != "" && constsNone(x.value) {
+				m.errors.push(ConstsError(at, `${v.text()} is not constant`));
+			} else if val Some(typ) = t {
+				if x.typ.name != "" {
+					m.give(x, typ, at, v.text(), "constant declaration");
+				}
+				val kind = if constsIsBare(x.typ) { constsMayBe(x.typ, typ) != "" && !m.whole(x, typ) } else { x.typ.name != typ.name };
+				if x.typ.name != "" && kind {
+					self.fault = "a value of another type than the one that is declared";
+				}
+				self.known[name] = constsAs(typ, if kind { ConstsValue.None } else { x.value });
+			} else {
+				self.known[name] = x;
+			}
+			self.errors.push(...m.errors);
+			self.fault = if m.fault == "" { self.fault } else { m.fault };
+		} else {
+			self.errors.push(ConstsError(c.at, `constant ${name} needs a value`));
+		}
+		self.busy = self.busy.filter(b => b != name).collect();
+	}
+
+	// operand is what a constant's name is: without a value it is of the type
+	// that the constant is declared with, or invalid.
+	fn operand(&self, name: string) ConstsOperand {
+		if val Some(x) = self.known.get(name) {
+			return x;
+		}
+		val t = self.const_(name).andThen(c => self.types.get(c.typ));
+		return if val Some(typ) = t { constsAs(typ, ConstsValue.None) } else { constsInvalid };
+	}
+
+	// meet works out a constant, or those that the value of a variable or of a
+	// computed constant needs, each when it is met.
+	fn meet(&self, name: string) {
+		if self.const_(name).isSome() && !self.isComputed(name) {
+			self.find(name);
+			return;
+		}
+		if self.done.contains(name) {
+			return;
+		}
+		self.done.push(name);
+		if val Some(v) = self.const_(name).andThen(c => c.value) ?? self.values.get(name) {
+			eachNode(v, n => {
+				if n.kind() == cst.NodeKind.NameExpr {
+					self.meet(n.text().trim());
+				}
+			});
+		}
+	}
+
+	// inComputed reports whether a place in the source is in the value of a
+	// computed constant or a variable, whose errors are of other chapters.
+	fn inComputed(&self, at: int) bool {
+		return self.consts.any(c => self.isComputed(c.name) && c.value.map(v => int(v.start()) <= at && at < int(v.end())).unwrap(false)) || self.values.values().any(v => int(v.start()) <= at && at < int(v.end()));
+	}
+
+	// all is the answer for the package: a field for each constant, in the
+	// order of the source, and the errors.
+	fn all(&self) string {
+		for c in self.consts {
+			_ = self.isComputed(c.name);
+		}
+		for name in self.consts.map(c => c.name).collect().concat(self.values.keys().collect()).sortedBy(text.compare) {
+			self.meet(name);
+		}
+		var out: List<string> = [];
+		for c in self.consts {
+			if self.isComputed(c.name) {
+				out.push(`${c.name} computed`);
+			} else {
+				val x = self.operand(c.name);
+				out.push(`${c.name} constant, ${if x.typ.name == "" { "invalid type" } else { x.typ.name }}, ${constsFull(x.value)}`);
+			}
+		}
+		out.push(...self.errors.map(e => `${e.at} ${e.say}`).collect().sortedBy(text.compare));
+		return text.join(out, "\t");
+	}
+}
+
+// constsdeclMade is a package made at random: constants of both kinds that
+// use each other in any order, and in circles.
+fn constsdeclMade(m: *Constsmake) string {
+	val names = ["A", "B", "C", "D", "E", "F"][:2 + m.next(5)];
+	var out = ["fn f(x: any) int { return 1; }", "struct S { x: any }", "type T u8;"];
+	val atom = () => match m.next(8) {
+		0 => fmt.sprint(m.next(300)),
+		1 => m.one(["1.5", "2.0", "'a'"]),
+		2 if m.next(3) == 0 => m.one(["true", "\"ab\""]),
+		_ => m.one(names),
+	};
+	val value = () => match m.next(18) {
+		0 | 1 | 2 => atom(),
+		3 => `${m.one(["-", "+", "^"])}${atom()}`,
+		4 => `${m.one(["u8", "T", "int", "f32"])}(${atom()})`,
+		5 => `(${atom()} ${m.one(["+", "*", "<<"])} ${atom()}) - ${atom()}`,
+		6 if m.next(2) == 0 => `f(${m.one(names)})`,
+		7 if m.next(2) == 0 => `[${m.one(names)}]`,
+		8 if m.next(2) == 0 => `S(${m.one(names)})`,
+		10 => m.one(["300", "-1", "1 << 40", "255", "2.0"]),
+		9 => m.one(["len(\"abc\")", "max(3, 7)", "max(u8(3), 7)", "u8.Max", "1 + V"]),
+		_ => `${atom()} ${m.one(["+", "-", "*", "/", "==", "&"])} ${atom()}`,
+	};
+	for var i = 0; i < len(names); i++ {
+		val n = names[i];
+		out.push(match m.next(9) {
+			0 | 1 => `const ${n}: ${m.one(["u8", "int", "T", "f64", "string", "bool"])} = ${value()};`,
+			2 if i + 1 < len(names) => {
+				i++;
+				`const ${n}, ${names[i]} = ${value()}${if m.next(6) == 0 { "" } else { ", " + value() }};`
+			},
+			_ => `const ${n} = ${value()};`,
+		});
+	}
+	out.push(`var V = [${m.one(names)}];`);
+	for var i = len(out) - 1; i > 0; i-- {
+		val j = m.next(i + 1);
+		out[i], out[j] = out[j], out[i];
+	}
+	return text.join(out, " ");
+}

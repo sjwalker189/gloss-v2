@@ -5,7 +5,7 @@ place: 4
 need: Required.
 search: How a constant without a type gets one in the Gloss checker. It has the range of each type, the test whether a value fits, conversions of constants, the check where a value of a given type is wanted, which member of a union a constant becomes, and the places that accept only constants.
 
-```consts-steps | One value, and three types that it is asked to have.
+```consts-steps | Three constants, and a type that each is asked to have. The second is too large for it.
 u8(255)
 f32(1e39)
 string(65)
@@ -176,7 +176,7 @@ If the place has an interface type, such as `any`, the constant gets its default
 
 ## Which member of a union
 
-`var x: f64 | string = 1` is allowed, and so is `int | f64`. In the second the 1 could be either, and the program can tell which it is. So there has to be a rule, and the back end's side of the compiler has to follow the same one, because [the tag of the union => 3.2] is written there.
+`var x: f64 | string = 1` is allowed, and so is `int | f64`. In the second the 1 could be either, and the program can tell which it is. So there has to be a rule, and the back end's side of the compiler has to follow the same one, because [[the tag of the union => 3.2]] is written there.
 
 ```pseudo | The place of the member of a union that an untyped constant x becomes, or none.
 member(x, members):
@@ -244,6 +244,6 @@ Four things are decided while the program is compiled, and need a value then:
 | the length in `Array<T, N>` | a constant that is [whole](values.md#whether-a-number-is-whole), so `2.0` too, and fits an `i64` |
 | the argument of a [[constant parameter => 2.12]], `N const int` | the same and not negative; for a `bool` parameter a constant bool |
 | the literal or the name in a [[pattern => 2.15]] | a constant that fits the type of what is matched, as in `give`, with "pattern" as the place |
-| a key in a list of [indexed elements => 2.10] | a constant that is whole and fits an `i64` |
+| a key in a list of [[indexed elements => 2.10]] | a constant that is whole and fits an `i64` |
 
 An index is no such place, but if it is constant it is tested against `int`: `xs[1 << 70]` is refused.

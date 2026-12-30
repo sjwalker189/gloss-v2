@@ -162,7 +162,7 @@ divide(x, y):             -- y is not 0
     return round(m, e, more: r is not 0)
 ```
 
-`x.e - bits(x.m)` is the exponent of `x` if its `m` is read as a whole number. The sum needs both numbers in the same unit, so the one with the larger unit is shifted left. The second `if` of `add` saves that shift where it cannot matter: the smaller number is less than a quarter of the last bit of the other. The source has no such line. It gives the same result, and shifts by up to 2^32 bits: `1e600000000 + 1` takes half a gigabyte.
+`x.e - bits(x.m)` is the exponent of `x` if its `m` is read as a whole number. The sum needs both numbers in the same unit, so the one with the larger unit is shifted left. The second `if` of `add` saves that shift where it cannot matter: the smaller number is less than a quarter of the last bit of the other. The source has no such line. It gives the same result, and shifts by up to 2^32 bits: `1e600000000 + 1` takes a quarter of a gigabyte.
 
 The quotient gets at least 513 bits by the choice of `s`, so the bit that rounding looks at is there, and the remainder says whether there is more.
 
@@ -243,7 +243,7 @@ say(v):
     if x is too large, or 0:
         return as in the next box
     digits, t <- the first 6 decimal
-        digits of x, to the nearest, and in
+        digits of x, to the nearest, in
         the middle to the even one; t is
         the power of ten of the first one
     s <- written(digits, t)

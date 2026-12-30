@@ -96,9 +96,11 @@ computedName(name):
 
 "Anything else" has the lists, the maps, templates with `${`, `if` and `match`, and a field of a value. The names `None` and those of variants are neither declared by a name alone nor predeclared, so they come to the last line: yes.
 
-A const that names itself, by way of others or not, is met again while it is being decided. The answer is no then, and [the next step](#in-which-order) reports the cycle.
+Three cases are easy to miss:
 
-A look-up in this package ends here: a constant declared as `T.Max` of a type counts as computed by the line `a.b`, since `T` is no package.
+- A const that names itself, by way of others or not, is met again while it is being decided. The answer is no then, and [the next step](#in-which-order) reports the cycle.
+- If a declaration has more names than values, or fewer, none of its constants is computed. The error comes later.
+- `const A = u8.Max` is computed, by the line `a.b`: `u8` is no package. It works, but `A` can be no length of an array.
 
 {{check consts-computed}}
 | Declaration | Kind |
@@ -124,7 +126,7 @@ A name can have only one of the kinds for a whole package, so no user of it has 
 
 Constants of a package may stand in any order and use each other. The checker follows the uses:
 
-```pseudo | done and busy are sets of constants, empty when the package begins. find is called for each name of a constant that is met in an expression, and in the end for each constant of the package.
+```pseudo | done and busy are sets of constants, empty when the package begins. The types that constants are declared with are known before the first call.
 find(k):
     if k is of another package: return
     if k is in busy:
@@ -135,6 +137,9 @@ find(k):
         return
     if k is in done: return
     add k to done and to busy
+    if its declaration has no value for k:
+        error at the name: "constant k
+                       needs a value"
     x <- check(k's value, hint: the type
                           of the const)
     if x is valid and has no value:
@@ -148,9 +153,19 @@ find(k):
     take k out of busy
 ```
 
+`find(k)` is called when the name of a constant is met in an expression, before its value is used. When all declarations are entered, [[the checker goes over the names => 2.6]] of the package, sorted by their bytes, and checks what each stands for: the body of a function, the value of a variable or of a computed constant, and for a constant `find`. So every constant is found in the end. The order decides nothing but which constant of a cycle is reported: the first that is met.
+
 While `find` checks a value it works in the file and the scope of that declaration, and in no function, and goes back to its own place afterwards.
 
-`const Big = 1 << 70` has no type, so `Big` is an untyped int wherever it is used: `f64(Big)` is allowed and `var x = Big` is not. `const Seven: u8 = 7` is a `u8` everywhere. A constant whose value is an error has its type and no value if it was declared with one. Its uses say nothing more.
+`const Big = 1 << 70` has no type, so `Big` is an untyped int wherever it is used: `f64(Big)` is allowed and `var x = Big` is not. `const Seven: u8 = 7` is a `u8` everywhere. What an expression gets for the name of a constant follows from what `find` left:
+
+| Type | Value | The operand of the name |
+|---|---|---|
+| yes | yes | a constant |
+| yes | no | a value of the type, not constant. It was declared with a type, and its value is an error or needs itself |
+| no | no | invalid |
+
+If `give` has an error the value stays all the same. After `const A: u8 = 300` the sum `A + 1` is one more error, `constant 301 overflows u8`.
 
 {{check consts-values}}
 | Declarations | What comes of `A` |
@@ -160,6 +175,8 @@ While `find` checks a value it works in the file and the scope of that declarati
 | `const A, B = 1, 2.5;` | untyped int, `1` |
 | `const A = A + 1;` | `constant A is defined by itself` |
 | `const A = B; const B = C; const C = A;` | `constant A is defined by itself` |
+| `const A: u8 = B; const B = A;` | `constant A is defined by itself` |
+| `const B, A = 1;` | `constant A needs a value` |
 | `const A: u8 = 300;` | `cannot use 300 (300 overflows u8) as u8 value in constant declaration` |
 
 Computed constants are variables from here on. They are set in the order of [[package variables => 2.16]], each after those that its value needs, and a cycle among them is found there. Their object has a mark, `fixed`, and the checks for assignments refuse to change anything that is reached from it without a pointer.

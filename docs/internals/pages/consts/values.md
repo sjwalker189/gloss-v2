@@ -5,7 +5,7 @@ place: 1
 need: Required.
 search: How the Gloss checker keeps the value of a constant while a program is compiled. It gives the forms that a value can have, whole numbers of any length, exact fractions and numbers with 512 bits, how literals become values, and the arithmetic, the bits, the shifts and the comparisons of values.
 
-{{dump types :: 3.14 * r * r :: 3.14 | 3.14 | What the checker notes of the first arm of `area`. Of the two operands only `3.14` has a value before the program runs.}}
+{{dump types :: 154 :: 165 | 3.14 | What the checker notes of the first arm of `area`. Of the two operands only `3.14` has a value before the program runs.}}
 
 `3.14` cannot be stored. The machine's numbers with 64 bits are sums of powers of two, and 3.14 is no such sum. The nearest is 3.140000000000000124. A program that adds 0.1 and 0.2 in such numbers gets 0.30000000000000004.
 

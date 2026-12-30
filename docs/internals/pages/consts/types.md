@@ -18,7 +18,7 @@ So a literal has no type yet. It has a value, and a rough kind: a whole number, 
 
 ## Types without a size
 
-An **untyped** type is the type of such an expression. There are five for constants, and one for `nil`, which is no constant.
+Such an expression is an **untyped constant**, and has an *untyped type*. There are five for constants, and one for `nil`, which is no constant.
 
 {{check consts-default}}
 | Untyped type | Of | Default |
@@ -279,7 +279,7 @@ With a typed argument the result is not constant, even if all arguments are. `co
 
 ## The messages
 
-This list is complete for the expressions of this page and the next. `X` and `Y` stand for types, `V` for [a value in a message](numbers.md#a-number-in-a-message), `OP` for the operator, `CODE` for the text of the expression that is meant, and `WHY` for one of the texts below. The message stands at the place in the last column. "Start" is the first byte of the expression that has the operator or the conversion in it.
+This list is complete for the expressions of this page and the next. `X` and `Y` stand for types, `V` for [a value in a message](numbers.md#a-number-in-a-message), `OP` for the operator, and `CODE` for the text of the expression that is meant. The message stands at the place in the last column. "Start" is the first byte of the expression that has the operator or the conversion in it.
 
 {{check consts-messages}}
 | Sample | Message | Place |
