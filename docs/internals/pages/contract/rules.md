@@ -136,7 +136,7 @@ The names are compared as bytes, so `f10` comes before `f2`, and `T` before `a`.
 
 A function may have several write barriers, and only the one that was put in first is said. This is not the first in the source:
 
-1. Calls for `copy`, `append(a, ...b)` and `clear` are written before the SSA form is made, in the order of the source. If there is one, it is the first of these. For `clear(a)` the place is not that of the call, but where the variable `a` is declared, and for a parameter the name of the function.
+1. Calls for `copy`, `append(a, ...b)` and `clear` are written before the SSA form is made, in the order of the source. If there is one, it is the first of these.
 2. Else it is the work of [[the pass that puts write barriers in => 4.15]]. It goes through the blocks in the order of the function's list, which is the order in which they were made. For the first block with such a store, it takes the stores in **rows**: a row is a number of them with no other instruction between, neither a call nor a load nor the working out of an address, but for at most two stores without a barrier. **The last row of the block comes first.** In a row the first store of a pointer is taken, and if there is none, the first of the moves of whole structs.
 
 A store that a later one overwrites before anyone can look [[is gone by then => 4.26]], and has no barrier.
