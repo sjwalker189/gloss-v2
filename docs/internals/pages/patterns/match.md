@@ -42,13 +42,17 @@ match(m):
 arm(a, s, t):
     p <- a.pattern
     pattern(p, t)
-    if under(t) is Union:
+    if isUnion(t):
         onlyTypes(p, t)
         u <- memberOf(p, t)
         if u /= none and s is NameExpr:
             narrow(a, s.name, u)
     if a.guard /= none:
         guard(a.guard)
+
+isUnion(t):
+    return under(t) is Union
+        and not param(t)
 
 guard(g):
     x <- valued(g, basic(Bool))
@@ -257,8 +261,7 @@ meantBy(a, p, ms, t):
 
 ```pseudo | p stands after val in the head of an if or a for, and t is the type of the value.
 tested(p, t):
-    if under(t) is Union
-            and not param(t):
+    if isUnion(t):
         for q in alternatives([p]):
             if q is VariantPat
                     and alone(q)

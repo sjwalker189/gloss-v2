@@ -35,7 +35,7 @@ noteConstant(p, x, t):
     if under(t) is Interface:
         u <- default(u)
     else if t /= basic(Invalid)
-            and under(t) is not Union:
+            and not isUnion(t):
         u <- t
     note(p, x with type: u)
 ```
@@ -51,7 +51,7 @@ compared(p, x, t):
         return none
     if param(t):
         everyType(p, x, t)
-    else if under(t) is Union
+    else if isUnion(t)
             and not within(p):
         aValue(p, t)
     else if under(t) is Interface:
@@ -144,6 +144,13 @@ namesConstant(p):
 constantAt(p, n, t):
     x <- constantOf(p, n)
     if x = none: return false
+    if p is VariantPat
+            and len(p.path) = 2:
+        o <- named(p.path[0], p)
+        if o is PkgName and not exported(
+                o.imported, n).pub:
+            error(n, "not pub", n,
+                o.imported)
     if x is Var:
         computed(p, n, x, t)
     else:
@@ -154,10 +161,6 @@ constantAt(p, n, t):
 
 ```pseudo | The constant c is computed when the program starts. n is its name in the pattern p.
 computed(p, n, c, t):
-    if p is VariantPat
-            and len(p.path) = 2
-            and not c.pub:
-        error(n, "not pub", n, c.pkg)
     if c.typ = basic(Invalid)
             or t = basic(Invalid):
         return none

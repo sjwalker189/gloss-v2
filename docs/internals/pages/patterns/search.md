@@ -174,7 +174,7 @@ takesAll(p, t):
         return any(takesAll(q, t)
             for q in p.alternatives)
     if p is not BindPat: return false
-    if under(t) is Union
+    if isUnion(t)
             and named(p.name, p)
                 is TypeName:
         return false
@@ -275,8 +275,7 @@ If the value is a union, the arms are types, and a count is enough:
 ```pseudo | A value of the type t that none of the patterns ps takes, as a text, or none. ps are those of the arms without a guard.
 uncovered(t, ps):
     if t = basic(Invalid): return none
-    if under(t) is not Union
-            or param(t):
+    if not isUnion(t):
         w <- unmatched([t],
             [[p] for p in ps])
         if w = none: return none

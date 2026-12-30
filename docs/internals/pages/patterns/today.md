@@ -47,7 +47,7 @@ seek(t, ps):
     e <- enumOf(t)
     if e /= none:
         return seekVariant(e, qs)
-    if u is Union:
+    if isUnion(t):
         return seekType(t, qs)
     if u is Struct, Slice or Array
             or translated():

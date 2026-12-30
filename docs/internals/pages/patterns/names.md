@@ -56,7 +56,7 @@ tupleIn(p, t):
             and t /= basic(Invalid)
             and not (p.elements = []
                 and isVoid(t))
-            and (u is not Union
+            and (not isUnion(t)
                 or within(p)):
         error(p, "no tuple", local(t))
     for i from 0 to len(p.elements) - 1:
@@ -108,7 +108,7 @@ within(p):
 single(p, t):
     n <- p.name
     o <- named(n, p)
-    if under(t) is Union
+    if isUnion(t)
             and o is TypeName:
         typeWithin(p)
         return none
@@ -148,7 +148,7 @@ typeIn2(p, t):
     if t = basic(Invalid): return none
     if within(p):
         typeWithin(p)
-    else if under(t) is not Union:
+    else if not isUnion(t):
         error(p, "type for a value",
             code(p), local(t), code(p))
     else:
@@ -183,7 +183,7 @@ namesUnion(p):
 ```pseudo | p is a VariantPat. The last name of its path is the variant's, or that of a constant.
 variantIn(p, t):
     n <- p.path[len(p.path) - 1]
-    if under(t) is Union
+    if isUnion(t)
             and not inUnion(p, n, t):
         return none
     e <- enumOf(t)
