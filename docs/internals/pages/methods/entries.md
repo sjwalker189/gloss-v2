@@ -151,7 +151,7 @@ The pages of this chapter say where an entry stands and what it is made of. Whic
 | `types` of a `MatchExpr`; which entry a pattern gets; the types of its names | what a name in a pattern means | [[2.15]] |
 | `implicits`, `narrowed`, and the type of a tested name | what a test shows, and how long it holds | [[2.16]] |
 
-The names and parameters of `map`, `push` and the others are in the source of the prelude, `std/lib/prelude`. It is a package like any other and has to be read first, by [[3.4]] or from its source.
+The names and parameters of `map`, `push` and the others are in the source of the prelude, `prelude/lib`. It is a package like any other and has to be read first, by [[3.4]] or from its source.
 
 ## A fault
 
