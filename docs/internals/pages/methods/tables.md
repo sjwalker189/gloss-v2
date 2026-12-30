@@ -3,7 +3,7 @@ tab: The checker's tables
 chapter: 2.18
 place: 1
 need: Required. Eight of the thirteen tables are needed to compile the library, and five are enough for the running program.
-search: The thirteen tables of Info, in which the Gloss checker leaves the type of each expression, the object of each name, type arguments, conversions and more for the later stages. Their keys, their values, who reads them, which nodes have no entry, how type arguments are put together, and nine sentences that are always true.
+search: The thirteen tables of Info, in which the Gloss checker leaves the type of each expression, the object of each name, type arguments, conversions and more for the later stages. Their keys, who reads them, when an entry is made, which nodes have no entry in types, how type arguments are put together, and nine sentences that are always true.
 
 {{dump info types in running/main.gl :: 19:3 :: 19:17 | 19:12 CallExpr area(s) -> Value f64 | What is on record for the line `total += area(s);`. The first column is the place, then come the kind of the node and its text, and after the arrow the mode and the type.}}
 
@@ -12,6 +12,8 @@ search: The thirteen tables of Info, in which the Gloss checker leaves the type 
 The checker has worked out that `s` is the variable of the loop, that `area` is the function on line 9, and that the call gives an `f64`. If it kept this to itself, the stage that writes the [[unit => 3.5]] would have to find it out again, with all rules of this part. So the checker writes down what it finds, and nobody after it decides such a question. The tables for this are together in one record with the name **[[Info]]**.
 
 What goes out of the checker is `Info`, the [[package with its scope => 2.2]], and the messages. If there was a mistake the tables have gaps, and only an editor reads them then.
+
+This page has the tables, their keys, and the nodes that have a type on record. [The next](entries.md) goes through the other tables name by name and says what each entry looks like, and [the last](program.md) has all tables of the running program.
 
 ## The key
 
@@ -44,7 +46,7 @@ The tree is not changed. An entry is found by the node or the token that it is a
 | `scopes` | `Block` |
 | `extSels` | `FieldExpr` |
 
-`types` has one for [nearly every expression and type](#nodes-without-a-type) and for some patterns, and `implicit` for expressions and patterns that are converted. `defaultBodies` and `defaultStubs` have functions as their keys, and `predeclared` has names.
+`types` has one for [nearly every expression and type](#nodes-without-a-type) and for [some patterns](entries.md#patterns), and `implicit` for expressions that are converted. [Which names](entries.md#names) are in `uses` and `defs` is on the next page. `defaultBodies` and `defaultStubs` have functions as their keys, and `predeclared` has names.
 
 What they say, and who asks:
 
@@ -59,7 +61,7 @@ What they say, and who asks:
 | `variants` | `check` `unified` `lsp` | the enum, and the place of the variant in it, counted from 0 |
 | `implicits` | `unified` | the variables that a test makes: in `if v is string` a second `v`, of the type `string`, for the block. [[2.16]] has them |
 | `narrowed` | `unified` | the `?*T` that a name has, where a test has shown that it is not `None`. `types` has `*T` there |
-| `scopes` | | the scope of a function's body, by its block |
+| `scopes` | | the [scope of a function's body](entries.md#the-scope-of-a-body), by its block |
 | `extSels` | `check` `unified` | the [extension method](extension.md#the-call) that is called, the types for the parameters of its block, and what is done to the receiver |
 | `defaultBodies` | `check` `unified` | for a [function with a hidden name](hidden.md#what-is-made) its declaration, and the number of its file |
 | `defaultStubs` | `unified` | for a method that [an interface has given](defaults.md#what-impl-i-for-t-adds) the function that it calls, its types, the node of the interface and the file |
@@ -84,8 +86,9 @@ What they say, and who asks:
 
 - **A field is in no table.** Its name after a dot has no entry in `uses`. The type of the base is on record, and with the name it gives the field. The same goes for a name before a `:`.
 - **A variant is in `variants` and not in `uses`.** `Some`, `Ok` and `Err` are an exception outside of the prelude: they are functions there, and in `Some(1)` the name is in `uses`. `None` is in `variants`, and so is `Some(x)` as a pattern.
-- **Where a type is written**, its name is not in `uses`, except for `List`, `Map` and `Array`. The node's entry in `types` has the type.
-- **`defs` has no entry** for a method in the `impl` of its type, for a field, a variant, a type parameter, `self`, or a method of an interface. These are found through the type. It has one for static functions and extension methods.
+- **A type, where one is written**, is in `types` by its node, and its name is in no table but for a few exceptions.
+
+[The next page](entries.md#names) has the rule for every name.
 
 ## When entries are made
 
@@ -104,7 +107,9 @@ A later stage that finds no entry stops with an error of the compiler. So it mat
 {{check info-skipped}}
 | What | A file | The nodes without an entry |
 | --- | --- | --- |
-| a name that is declared, or that stands for nothing | `fn f() { val a = 1; for i in [2] { _ = i + a; } }` | `a`, `i` but `i + a`, `1` |
+| a name that is declared | `fn f() { val a = 1; for i in [2] { _ = i + a; } }` | `a`, `i` but `i + a`, `1` |
+| a variant alone after `val`, `if val` and `for val`. A constant there has one, and so has every other form of a variant if it is an expression | `const K = 1; fn f(o: ?int, n: int) { if val None = o {} if val K = n {} _ = o == .None; }` | `None` but `K`, `.None` |
+| `_` on the left of `=`, and as an argument in `x \|> f(_)`, where it only marks a place. Before a dot it is the value, and has one | `fn g(a: int, b: int) int { a } fn f() int { 1 \|> g(2, _) }` | `_` but `g`, `2` |
 | a call after `\|>`. Its function and its arguments have one. A call with a `_` in front of its first dot has one too | `fn g(x: int, y: int) int { x } fn f() { _ = 1 \|> g(2); }` | `g(2)` but `g`, `2`, `1 \|> g(2)` |
 | `...x` in a list or after `yield`. In a call it has one | `fn g(xs: ...int) {} fn f(xs: List<int>) { _ = [...xs, 1]; }` | `...xs` but `[...xs, 1]` |
 | the members of a set of functions | `fn a(x: int) {} fn b(x: string) {} fn set = { a, b }` | `a`, `b` |
@@ -119,7 +124,7 @@ A later stage that finds no entry stops with an error of the compiler. So it mat
 
 The head of a `for` has a node `RangeExpr` around what comes after `in`. It has no entry either, and its child has one.
 
-For patterns the rule is another. `Circle(r)`, or a name alone that is a variant, has its entry in `variants`. A pattern that is a type or a constant has one in `types`, and a name that it makes has one in `defs`. Tuples, lists, `|`, `_`, `...` and the fields with a name have none, and neither do a constant that is [[worked out when the program starts => 2.9]], which is in `uses` alone, `Some(x)` for the result of `recover()`, and types in a pointer or before an `if` guard's `|`. There the later stage decides by the type of the value.
+Patterns are no expressions, and [the next page](entries.md#patterns) has them.
 
 ## Type arguments
 

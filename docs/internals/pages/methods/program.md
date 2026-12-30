@@ -1,7 +1,7 @@
 title: All tables of the running program
 tab: Tables of a program
 chapter: 2.18
-place: 2
+place: 3
 need: For comparison. It has no rule that is not on the pages before.
 search: The complete tables that the Gloss checker leaves for the running program, 35 types, 13 uses, 9 definitions, 4 variants, 1 conversion and 2 scopes, with notes on what is surprising in them. A second program shows the tables that are empty for the first: type arguments, narrowed names and the variables that a test makes.
 
