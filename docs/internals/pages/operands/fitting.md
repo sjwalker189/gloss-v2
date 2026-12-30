@@ -75,7 +75,7 @@ fit(x, t, at, place):
         error(at, unfit(x, t, why), at,
             what, t, place, why)
         return none
-    if noFraction(x, t, at): return none
+    if unfitShift(x, t, at): return none
     changed(at, x, t)
     holds(x, t, at, place)
 ```
@@ -90,7 +90,7 @@ fit(x, t, at, place):
 6. A list fits an `Iterator` of the same elements. `iterated` is the `T` of an `Iterator<T>`.
 7. Opaque types do not mix with others.
 8. `assignable` decides about all that is left, and gives the reason of a refusal: [[2.3]].
-9. It allows every untyped whole number to become a fraction. For [a shift that the program does](operators.md#shifts) this is not possible.
+9. It allows every untyped whole number to become a fraction. For [a shift that the program does](operators.md#shifts) this is not possible, and a constant in a shift has to be a value of `t` as well.
 
 The order matters twice. Step 6 has to come before step 7, since `Iterator` is opaque and a list is not one. And step 4 stands before `assignable`, which would say no.
 

@@ -149,8 +149,8 @@ takes(name, as, xs):
         what <- toBe(name)
         good <- true
         if name in ["print", "println"]:
-            if noNil(settled(xs[i],
-                    as[i]), as[i])
+            v <- as[i].value
+            if noNil(settled(xs[i], v), v)
                     = basic(Invalid):
                 return false
             good <- printable(t)
@@ -293,7 +293,7 @@ oneType(name, as, xs):
     for i from 0 to len(xs) - 1:
         x <- xs[i]
         if t /= none and untyped(x.type):
-            fit(x, t, as[i],
+            fit(x, t, as[i].value,
                 "argument to " + name)
         else if t /= none:
             if not identical(x.type, t):
@@ -334,8 +334,11 @@ extreme(name, as, xs):
     if best = none:
         t <- default(t)
         for i from 0 to len(xs) - 1:
-            if noFraction(xs[i], t,
-                    as[i].value):
+            if unfitShift(xs[i], t,
+                        as[i].value)
+                    or xs[i].const /= none
+                    and unfitPart(
+                        as[i].value, t):
                 return value(t)
         return value(t)
     return constant(t, best)
@@ -343,7 +346,7 @@ extreme(name, as, xs):
 
 The length of an array is a part of its type and so a constant, even for a variable: `Array<int, len(four)>` is a type. If the length is [[a constant parameter => 2.4]], it is known only for each instance, and the result is a plain value. `asConst(n)` is the constant of the whole number `n`, and `textIn(v)` the string that the constant `v` is. Its length is counted in bytes.
 
-`min` and `max` want one type. A typed operand gives it, and the constants have to be values of it. If all are constants, the result is one too: `max(1, 2.5)` is the untyped constant 2.5, and `max(1.0, 2)` the untyped *float* 2. In `max(1 << n, 2.5)` [the shift](../operands/operators.md#shifts) would have to be a fraction, and [`noFraction`](../operands/operators.md#shifts) says so.
+`min` and `max` want one type. A typed operand gives it, and the constants have to be values of it. If all are constants, the result is one too: `max(1, 2.5)` is the untyped constant 2.5, and `max(1.0, 2)` the untyped *float* 2. In `max(1 << n, 2.5)` [the shift](../operands/operators.md#shifts) would have to be a fraction, and [`unfitShift`](../operands/operators.md#shifts) says so.
 
 {{check callsch-gives}}
 | Expression | Expected | Mode | Type | Value |

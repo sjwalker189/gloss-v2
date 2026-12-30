@@ -63,6 +63,7 @@ If a message has a line break in it after that, each run of white space in the w
 | negative shift | `cannot shift by ‹1›: a shift's count is not negative` |
 | too long a shift | `cannot shift a constant left by ‹1›: that is more bits than the compiler keeps` |
 | shifted fraction | `‹1› can't have the type ‹2›: only whole numbers are shifted‹3›` |
+| unfit in a shift | `cannot use ‹1› as ‹2›, the type it takes in this shift: ‹3›` |
 | shift beyond u64 | `cannot shift by ‹1›: it overflows u64` |
 | not a pointer | `cannot dereference ‹1›: not a pointer` |
 | not yet a pointer | `cannot dereference ‹1›: ‹2› may be None; test it first (if ‹2› != None { ... }), or unwrap it` |

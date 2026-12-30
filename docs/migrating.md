@@ -1204,3 +1204,7 @@ is refused.
   was refused, since `{ 2 }` was the value of a struct. Only a struct of one
   field written so in an arm needs an edit: for `_ => { size }` write
   `_ => {size: size}` or `_ => Box(size)`.
+- **A constant that a variable shifts** has to be a value of the type it
+  takes there, as every other constant: `val x: u8 = 300 << n` compiled, and
+  shifted what is left of 300 in a `u8`. Write that number, or shift an
+  `int` and convert the result: `u8(int(300) << n)`.

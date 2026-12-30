@@ -582,6 +582,9 @@ compound(x, y, o, at):
             error(o, "shift", x.type,
                 y.type)
         else: shiftBy(y, at)
+        unfitShift(y, basic(Int), at)
+        return none
+    if unfitShift(y, x.type, at):
         return none
     t <- together(x, y, o)
     if t = basic(Invalid): return none
@@ -644,6 +647,7 @@ step(s):
 | `var a, b = 1, 2; a, b = pair(); _ = (a, b);` | `cannot use value of type string as int value in assignment` |
 | `var t = "a"; t -= "b";` | `operator - not defined on string` |
 | `var a = 1; a /= 0;` | `division by zero` |
+| `var a, m = 1.5, 2; a += 1 << m;` | `1 << m can't have the type f64: only whole numbers are shifted: write f64(int(1) << m)` |
 | `var a = 1; a <<= -1;` | `cannot shift by -1: a shift's count is not negative` |
 | `n++;` | `cannot change n: parameter n is immutable` |
 | `var t = "a"; t++;` | `t is not a number` |

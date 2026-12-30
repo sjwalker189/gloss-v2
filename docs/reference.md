@@ -2143,7 +2143,8 @@ takes the type its use needs, which must be able to hold it: beside a
 `u64` it is a `u64`, which `-1` and `^7` are not (`x &^ 7` clears
 bits). In `1 << n` with a variable `n` the 1 takes the type of its place
 too, which must be one of whole numbers: `f64(int(1) << n)`, not
-`f64(1 << n)`. In `string(1 << n)` it is an `int`. Where
+`f64(1 << n)`. A `u8` can't hold the 300 of `u8(300 << n)`, or the -1 of
+`u8(-1 << n)`, whatever `n` is. In `string(1 << n)` it is an `int`. Where
 nothing gives a type, an integer constant is an `int`, a
 floating-point one an `f64`, a character a `rune`, a string a
 `string` and a boolean a `bool`.

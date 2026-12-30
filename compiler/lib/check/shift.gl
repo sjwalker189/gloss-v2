@@ -1,0 +1,157 @@
+package check;
+
+// The type of a constant that a variable shifts. In 1 << n the 1 takes
+// the type of the shift's place, and has to be a value of it: a whole
+// number (1.5 * (1 << n) shifts a fraction), and one that fits (-1 << n is
+// no u8). The type may be known only after the shift is checked, so
+// whatever gives it one asks here (unfitShift).
+
+import compiler.ast;
+import compiler.internal.go.constant;
+import compiler.cst;
+import compiler.syntax;
+import compiler.types;
+import std.internal.strings;
+
+impl Checker {
+	// unfitShift reports x, written at at, if it is a shift of an untyped
+	// constant by a variable, 1 << n, or made of some, that can't be a
+	// value of t, the type it takes there.
+	fn unfitShift(&self, x: Operand, t: types.Type, at: cst.Node) bool {
+		if x.mode != Mode.Value || x.val.isSome() || x.typ != types.UntypedInt {
+			return false;
+		}
+		val e = match ast.expr(at) {
+			Some(e) => e,
+			None => return false,
+		};
+		var to = t;
+		if val u, ok = t.underlying().(*types.Union); ok && isUnionValue(t) {
+			// (As a constant is: of the int, or else of another member.)
+			to = match self.shiftMember(u, e) {
+				Some(m) => m,
+				None => return false,
+			};
+		}
+		if val b, ok = to.underlying().(*types.Basic); ok && b.isFloat() {
+			self.shiftedFraction(at, types.defaultType(to));
+			return true;
+		}
+		if types.isUntyped(to) {
+			return false; // (beside another shift: neither has a type yet)
+		}
+		if !isNumeric(to) {
+			to = types.Int; // (in an any, or converted to a string)
+		}
+		if self.unfitParts(e, to) {
+			return true;
+		}
+		if isUnionValue(t) && !types.identical(to, types.Int) {
+			// (Its place doesn't tell the back end which.)
+			self.recordType(at, value(to));
+		}
+		return false;
+	}
+
+	// shiftedFraction is the error for the shift at at as a value of t,
+	// a floating-point type: the constant shifted would be one of it, and no
+	// fraction is shifted.
+	fn shiftedFraction(&self, at: cst.Node, t: types.Type) {
+		val shift = bareExpr(at);
+		val name = t.string();
+		var write = "";
+		if val Some(ast.Expr.Binary(b)) = ast.expr(shift) {
+			if val (Some(l), Some(o), Some(r)) = (b.lhs(), b.op(), b.rhs()) {
+				write = `: write ${name}(int(${strings.trimSpace(bareExpr(l.syntax()).text())}) ${o.text()} ${strings.trimSpace(r.syntax().text())})`;
+			}
+		}
+		self.error(at, `${strings.trimSpace(shift.text())} can't have the type ${name}: only whole numbers are shifted${write}`);
+	}
+
+	// parts calls f with the constants and the shifts that take the type
+	// that e takes, which is made of shifts and is no constant: in
+	// 300 + (1 << n) the 300 and the 1. It stops where f returns true, and
+	// returns that.
+	fn parts(&self, e: ast.Expr, f: fn(ast.Expr, ?constant.Value) bool) bool {
+		val tm = match self.info.types.get(self.keyOf(e.syntax())) {
+			Some(tm) => tm,
+			None => return false, // (only peeked at)
+		};
+		if !types.isUntyped(tm.typ) {
+			return false;
+		}
+		if f(e, tm.val) {
+			return true;
+		}
+		if tm.val.isSome() {
+			return false;
+		}
+		return match e {
+			Paren(p) => p.inner().map(x => self.parts(x, f)).unwrap(false),
+			Prefix(p) => p.operand().map(x => self.parts(x, f)).unwrap(false),
+			Binary(b) => {
+				if b.lhs().map(x => self.parts(x, f)).unwrap(false) {
+					return true;
+				}
+				// (How far it is shifted has a type of its own.)
+				val shift = b.op().map(o => o.kind() == syntax.TokenKind.BitshiftL || o.kind() == syntax.TokenKind.BitshiftR).unwrap(false);
+				!shift && b.rhs().map(x => self.parts(x, f)).unwrap(false)
+			},
+			_ => false,
+		};
+	}
+
+	// unfitParts reports the first constant in e, made of shifts, that is
+	// no value of t, which e is.
+	fn unfitParts(&self, e: ast.Expr, t: types.Type) bool {
+		return self.parts(e, (p, v) => match v {
+			Some(c) => self.unfit(p.syntax(), c, t),
+			None => false,
+		});
+	}
+
+	// unfitConst reports the untyped constant x at at if it is no value of
+	// t, which it takes in a shift.
+	fn unfitConst(&self, at: cst.Node, x: Operand, t: types.Type) bool {
+		return x.val.map(v => self.unfit(at, v, t)).unwrap(false);
+	}
+
+	fn unfit(&self, at: cst.Node, v: constant.Value, t: types.Type) bool {
+		for b in basicsOf(t) {
+			if val Err(why) = fits(v, b) {
+				self.error(at, `cannot use ${strings.trimSpace(at.text())} as ${t.string()}, the type it takes in this shift: ${why}`);
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// shiftMember returns the type that e, made of shifts, has as a value
+	// of the union u: int, if u has it and it holds e's constants, or else
+	// the first of u's that does. If none does, the first of numbers.
+	fn shiftMember(&self, u: *types.Union, e: ast.Expr) ?types.Type {
+		val ms = heldBy(u);
+		val holds = (m: types.Type) => isInteger(m) && !self.parts(e, (_, v) => match v {
+			Some(c) => basicsOf(m).any(b => fits(c, b).isErr()),
+			None => false,
+		});
+		if ms.any(m => types.identical(m, types.Int)) && holds(types.Int) {
+			return Some<types.Type>(types.Int);
+		}
+		return ms.find(holds).orElse(() => ms.find(m => isInteger(m))).orElse(() => ms.find(m => isNumeric(m)));
+	}
+}
+
+// heldBy returns the types u's values are of, with those of a member that
+// is itself a union (type A u8 | bool, in A | string).
+fn heldBy(u: *types.Union) List<types.Type> {
+	var ms: List<types.Type>;
+	for m in u.members {
+		if val mu, ok = m.underlying().(*types.Union); ok {
+			ms.push(...heldBy(mu));
+		} else {
+			ms.push(m);
+		}
+	}
+	return ms;
+}
