@@ -118,7 +118,7 @@ repeat:
 | `loop { defer { break; } }` | `loop { defer { break; } }` | no |
 | `for x in (match a { 1 => break, _ => b }) { }` | `for x in (match a { 1 => break, _ => b }) { }` | yes |
 
-For the last two the answer is wrong, and it does not matter. The block of a `defer` is run at the end of the function, and in the head of a loop the loop has not begun. The checker walks up by itself before, with these two cases, and refuses the program. If your version has one walk for both purposes, let it stop at a `DeferStmt`, and at a `ForStmt` that it reaches from another child than its `Block`.
+For the last two the answer is wrong, and it does not matter. The block of a `defer` is run at the end of the function, and in the head of a loop the loop has not begun. The checker walks up by itself before, with these two cases, and refuses the program. If your version has one walk for both purposes, let it stop at a `Block` whose parent is a `DeferStmt`, and at a `ForStmt` that it reaches from another child than its `Block`.
 
 A `break` with a label ends the statement that the label names, and this question is not asked. Whether `x` in `break x` is a label or a value the parser has decided: it is a label if one of the statements that are being read has that label. Then the name is a token of the `BreakStmt`, its second one. Else it is an expression in a node of its own.
 

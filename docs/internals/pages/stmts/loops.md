@@ -212,8 +212,7 @@ wants(t):
 
 jump(s, word, at):
     up <- at.parent
-    if up = none or up is ArrowFn,
-            FnLit, FnDecl or DeferStmt:
+    if up = none or apart(at):
         if s.label = none:
             error(s, "no loop", word)
         else:
@@ -233,7 +232,14 @@ jump(s, word, at):
     else if up is not ForStmt
             or s.label /= none:
         jump(s, word, up)
+
+apart(n):
+    if n is Block:
+        return n.parent is DeferStmt
+    return n is ArrowFn, FnLit or FnDecl
 ```
+
+`apart(n)` says that `n` is run as a function of its own. Of a `defer { ... }` this is the block. The arguments in `defer f(x)` are evaluated at once, so a `break` in one of them ends the loop that the `defer` stands in.
 
 `here.loops` is empty at the start of each function and of [each block of a `defer`](#defer), so it never has a loop that the `break` cannot reach.
 
@@ -401,6 +407,10 @@ The block of a `defer` is like the body of a function without a result. `return;
 | --- | --- |
 | `defer save();` | accepted |
 | `defer { save(); }` | accepted |
+| `for { defer print(if c { break; } else { n }); }` | accepted |
+| `for { defer print({ if c { continue; } n }); }` | accepted |
+| `L: { for { defer print(if c { break L; } else { n }); } }` | accepted |
+| `defer print(if c { break; } else { n });` | `break is not in a loop` |
 | `defer n;` | `defer needs a call to run when the function …` |
 | `defer int(r);` | `defer needs a call of a function, and int(r) …` |
 | `defer len(xs);` | `defer discards the result of len(xs): nothing would run` |
@@ -417,8 +427,7 @@ yields(n):
     if n is YieldStmt: return true
     return any(yields(c)
         for c in n.children
-        if c is not ArrowFn, FnLit,
-            FnDecl or DeferStmt)
+        if not apart(c))
 
 yielded(s):
     vs <- s.values
