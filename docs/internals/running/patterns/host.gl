@@ -1,0 +1,330 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// What the pseudocode of the pages on patterns (chapter 2.15) takes from
+// elsewhere, beside the words of the pages on expressions, which are in
+// running/operands/host.gl. The scopes of chapter 2.2 are here: what a name
+// means at a place is worked out from the declarations, and never read from
+// what the compiler has on record for the pattern.
+
+import std.cmd.glossc.ast;
+import std.cmd.glossc.check;
+import std.cmd.glossc.cst;
+import std.cmd.glossc.internal.go.constant;
+import std.cmd.glossc.internal.go.token;
+import std.cmd.glossc.syntax;
+import std.cmd.glossc.types;
+import std.text;
+
+// patternWords are the words and how many arguments each takes.
+const patternWords: Map<string, int> = {
+	"insideTypeof": 1, "openIn": 1, "narrow": 3, "bind": 2, "namesIn": 1, "joined": 1, "named": 2, "constantNamed": 2,
+	"typeIn": 1, "unfilled": 1, "origin": 1, "filled": 2, "sameLetters": 2, "valueIn": 1, "uncertain": 1, "upTo": 1, "errorOnce": -1,
+};
+
+// A Declared is a name with the stretch of the file in which it is known.
+struct Declared {
+	name: string,
+	object: types.Object,
+	from: int,
+	to: int,
+}
+
+// A Marked is a name that the pages have declared: the token's place, and the
+// type. A Narrowed is a name that has another type in an arm.
+struct Marked { at: int, name: string, typ: types.Type }
+
+struct Narrowed { arm: check.NodeKey, name: string, typ: types.Type }
+
+struct Patterns {
+	run: *Run,
+	declared: Map<int, List<Declared>> = {}, // by the file
+	marked: List<Marked> = [],
+	narrowed: List<Narrowed> = [],
+	opened: Map<string, bool> = {}, // the @open types, "PATH.NAME"
+}
+
+// declaredIn finds the declarations inside the functions of a file.
+fn declaredIn(w: *World, file: int) List<Declared> {
+	var out: List<Declared> = [];
+	patternWalk(w.files[file].root.syntax(), n => {
+		for t in n.tokens() {
+			val o = match w.info.defs.get(check.tokenKey(file, t)) {
+				Some(o) => o,
+				None => continue,
+			};
+			var c = n;
+			if n.kind() == cst.NodeKind.FnDecl {
+				continue; // (the function's own name)
+			}
+			if n.kind() == cst.NodeKind.ArrowFn {
+				out.push(Declared(name: t.text(), object: o, from: int(n.start()), to: int(n.end())));
+				continue;
+			}
+			for val Some(up) = c.parent() {
+				val k = up.kind();
+				if [cst.NodeKind.FnDecl, cst.NodeKind.ArrowFn, cst.NodeKind.FnLit, cst.NodeKind.ExtendDecl].contains(k) {
+					out.push(Declared(name: t.text(), object: o, from: int(up.start()), to: int(up.end())));
+					break;
+				}
+				if [cst.NodeKind.Block, cst.NodeKind.MatchArm, cst.NodeKind.IfStmt, cst.NodeKind.ForStmt].contains(k) {
+					// (A type is known in its own declaration.)
+					val from = if ast.stmt(c).map(s => match s { Declare(_) => false, _ => true }).unwrap(false) && c.kind() != cst.NodeKind.DeclareStmt { c.start() } else { c.end() };
+					out.push(Declared(name: t.text(), object: o, from: int(from), to: int(up.end())));
+					break;
+				}
+				c = up;
+			}
+		}
+	});
+	return out;
+}
+
+fn patternWalk(n: cst.Node, use: fn(cst.Node)) {
+	use(n);
+	for c in n.children() {
+		patternWalk(c, use);
+	}
+}
+
+impl Patterns {
+	fn world(&self) *World { return self.run.world; }
+
+	// named is what a name means at a place, or none.
+	fn named(&self, name: string, at: int) ?types.Object {
+		val w = self.world();
+		if self.declared.get(w.file).isNone() {
+			self.declared[w.file] = declaredIn(w, w.file);
+		}
+		var best: ?Declared = None;
+		for d in self.declared[w.file] {
+			if d.name == name && d.from <= at && at < d.to && best.map(b => b.from <= d.from).unwrap(true) {
+				best = Some(d);
+			}
+		}
+		if val Some(b) = best {
+			return Some(b.object);
+		}
+		return w.files[w.file].scope.lookupParent(name).map(p => p.1);
+	}
+
+	// ask answers for the words of these pages.
+	fn ask(&self, name: string, args: List<Val>) ?Val {
+		val run = self.run;
+		if patternWords.get(name).isNone() {
+			return None;
+		}
+		val node = (i: int) => run.nodeAt(name, args, i);
+		val typ = (i: int) => run.typeAt(name, args, i);
+		val txt = (i: int) => run.textAt(name, args, i);
+		val w = self.world();
+		match name {
+			"insideTypeof" => return Some(match ast.expr(node(0)) {
+				Some(Call(c)) if c.callee().map(f => f.syntax().text().trim() == "typeof").unwrap(false) && len(c.args()) == 1 => exprVal(c.args()[0].value()),
+				_ => Val.Absent,
+			}),
+			"openIn" => {
+				if val n, ok = types.unalias(typ(0)).(*types.Named); ok {
+					if val Some(p) = n.obj.pkg {
+						return Some(Val.Truth(p != w.pkg && p.open[n.obj.name]));
+					}
+				}
+				return Some(Val.Truth(false));
+			},
+			"narrow" => {
+				self.narrowed.push(Narrowed(arm: w.key(node(0)), name: txt(1), typ: typ(2)));
+				return Some(Val.Absent);
+			},
+			"bind" => {
+				if val Token(t) = args[0] {
+					self.marked.push(Marked(at: int(t.start()), name: t.text(), typ: typ(1)));
+				}
+				return Some(Val.Absent);
+			},
+			"namesIn" => {
+				val n = node(0);
+				var out: List<string> = [];
+				for m in self.marked {
+					if m.at >= int(n.start()) && m.at < int(n.end()) && !out.contains(m.name) {
+						out.push(m.name);
+					}
+				}
+				out.sort();
+				return Some(items(out.map(s => Val.Text(s)).collect()));
+			},
+			"joined" => if val Items(l) = args[0] {
+				return Some(Val.Text(text.join(l.items.map(v => match v {
+					Text(s) => s,
+					Token(t) => t.text(),
+					_ => run.shown(v),
+				}), ", ")));
+			},
+			"named" => return Some(objectVal(self.named(txt(0), int(node(1).start())))),
+			"constantNamed" => {
+				val n = txt(0);
+				val here = self.named(n, int(node(1).start()));
+				if here.isNone() && (types.isGoNamedPkg(w.path) || types.isRuntimeLayer(w.path)) {
+					val c = n[:1];
+					val other = (if c.toLower() == c { c.toUpper() } else { c.toLower() }) + n[1:];
+					return Some(objectVal(self.named(other, int(node(1).start()))));
+				}
+				return Some(objectVal(here));
+			},
+			"typeIn" => return Some(match self.typeIn(node(0)) {
+				Some(t) => Val.Of(t),
+				None => Val.Absent,
+			}),
+			"unfilled" => {
+				val t = typ(0);
+				return Some(match typeof(t) {
+					*types.Named => if len(t.targs) == 0 { paramItems(t.tparams) } else { items([]) },
+					*types.Alias => paramItems(t.tparams),
+					_ => items([]),
+				});
+			},
+			"origin" => {
+				var t = typ(0);
+				if val a, ok = t.(*types.Alias); ok {
+					t = types.unalias(a.rhs);
+				}
+				if val n, ok = types.unalias(t).(*types.Named); ok {
+					return Some(Val.Of(n.origin ?? n));
+				}
+				return Some(Val.Absent);
+			},
+			"filled" => return Some(match self.filled(typ(0), node(1)) {
+				Some(t) => Val.Of(t),
+				None => Val.Absent,
+			}),
+			"sameLetters" => return Some(Val.Truth(txt(0).equalFold(txt(1)))),
+			"valueIn" => if val Some(Literal(l)) = ast.pattern(node(0)) {
+				val t = match l.token() {
+					Some(t) => t,
+					None => return Some(Val.Absent),
+				};
+				val v = patternValue(t);
+				return Some(match v {
+					Known(k) if l.isNegative() => Val.Known(constant.unaryOp(token.SUB, k, 0)),
+					_ => v,
+				});
+			},
+			"uncertain" => return Some(Val.Truth(!types.surelyComparable(typ(0)))),
+			"upTo" => if val Num(n) = args[0] {
+				var out: List<Val> = [];
+				for var i = 0; i < n; i++ {
+					out.push(Val.Num(i));
+				}
+				return Some(items(out));
+			},
+			"errorOnce" => {
+				val at = match args[0] {
+					Node(n) => int(n.start()),
+					Token(t) => int(t.start()),
+					_ => 0,
+				};
+				val msg = run.filled(txt(1), args[2:]);
+				if run.found.messages.last().map(m => m.at == at && m.msg == msg).unwrap(false) {
+					return Some(Val.Absent);
+				}
+				return Some(run.error(args[0], txt(1), args[2:]));
+			},
+			_ => {},
+		}
+		return Some(run.fail(`${name}(${text.join(args.map(a => run.shown(a)), ", ")}) means nothing`));
+	}
+
+	// typeIn is the type that is written at a pattern (2.7).
+	fn typeIn(&self, n: cst.Node) ?types.Type {
+		val w = self.world();
+		match ast.pattern(n)? {
+			Type(t) => return w.typ((t.typ()?).syntax()).map(tm => tm.typ),
+			Bind(b) => return self.typeNamed(b.name()?, n),
+			Variant(v) => {
+				val path = v.path();
+				var t = if len(path) == 1 {
+					self.typeNamed(path[0], n)?
+				} else if len(path) == 2 {
+					match self.named(path[0].text(), int(n.start()))? {
+						o => {
+							val p, ok = o.(*types.PkgName);
+							if !ok {
+								return None;
+							}
+							val tn, isType = (p.imported.scope.lookup(path[1].text())?).(*types.TypeName);
+							if !isType {
+								return None;
+							}
+							tn.objType()
+						},
+					}
+				} else {
+					return None;
+				};
+				return match v.syntax().firstChild(cst.NodeKind.GenericArgList) {
+					Some(l) => self.filled(t, l),
+					None => Some(t),
+				};
+			},
+			_ => return None,
+		}
+	}
+
+	fn typeNamed(&self, t: cst.SyntaxToken, at: cst.Node) ?types.Type {
+		val o = self.named(t.text(), int(at.start()))?;
+		if val tn, ok = o.(*types.TypeName); ok {
+			return Some(tn.objType());
+		}
+		// (A function log.error does not hide the type error.)
+		if val Some(u) = types.universeScope().lookup(t.text()) {
+			if val tn, ok = u.(*types.TypeName); ok {
+				return Some(tn.objType());
+			}
+		}
+		return None;
+	}
+
+	// filled is a generic type with the arguments that are written in a list.
+	fn filled(&self, t: types.Type, l: cst.Node) ?types.Type {
+		val w = self.world();
+		var ts: List<types.Type> = [];
+		for c in l.children() {
+			ts.push(w.typ(c).map(tm => tm.typ) ?? types.Invalid);
+		}
+		if val n, ok = types.unalias(t).(*types.Named); ok && n.obj.pkg.map(p => p.path == "gloss/prelude").unwrap(true) {
+			match (n.obj.name, len(ts)) {
+				("List", 1) => {
+					val l: types.Type = &types.Slice(elem: ts[0]);
+					return Some(l);
+				},
+				("Map", 2) => {
+					val m: types.Type = &types.MapType(key: ts[0], elem: ts[1]);
+					return Some(m);
+				},
+				_ => {},
+			}
+		}
+		return Some(types.instantiate(t, ts));
+	}
+}
+
+fn patternValue(t: cst.SyntaxToken) Val {
+	val s = t.text();
+	return match t.kind() {
+		syntax.TokenKind.True => Val.Known(constant.makeBool(true)),
+		syntax.TokenKind.False => Val.Known(constant.makeBool(false)),
+		syntax.TokenKind.String => match syntax.stringValue(s) {
+			Some(s) => Val.Known(constant.makeString(s)),
+			None => Val.Absent,
+		},
+		syntax.TokenKind.Char => match syntax.charValue(s) {
+			Some(r) => Val.Known(constant.makeInt64(i64(r))),
+			None => Val.Absent,
+		},
+		syntax.TokenKind.Int => number(s, token.INT),
+		syntax.TokenKind.Float => number(s, token.FLOAT),
+		_ => Val.Absent,
+	};
+}

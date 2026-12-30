@@ -1,0 +1,165 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// The pseudocode of the pages on patterns (chapter 2.15), run beside the
+// compiler's checker. gen/patterns.gl compiles and starts it, together with
+// the files of running/operands that read and run pseudocode.
+//
+//	probe -pages FILE -importcfg FILE packages FILE     packages of the tree
+//	probe -pages FILE -importcfg FILE ask PROGRAM FILE  the examples of a file, a line each
+//	probe -pages FILE -importcfg FILE made SEED N       N matches at random
+//
+// The files are those that running/operands/main.gl reads.
+
+package main;
+
+import std.cmd.glossc.check;
+import std.cmd.glossc.importer;
+import std.cmd.glossc.types;
+import std.fmt;
+import std.fs;
+import std.io;
+import std.json;
+import std.os;
+import std.text;
+
+fn main() {
+	val args = os.args();
+	if len(args) < 6 {
+		fmt.println("usage: probe -pages FILE -importcfg FILE MODE ...");
+		os.exit(2);
+	}
+	val program, messages = patternPages(args[1]);
+	val cfg = fs.readText(args[3]).expect("the import configuration");
+	match args[4] {
+		"ask" => patternAsk(program, messages, cfg, args[5], args[6]),
+		"packages" => patternPackages(program, messages, cfg, args[5]),
+		"made" => patternMade(program, messages, cfg, int.parse(args[5]).unwrap(1), int.parse(args[6]).unwrap(1000)),
+		_ => fmt.println("no mode " + args[4]),
+	}
+}
+
+fn patternPages(file: string) (*PageProgram, Map<string, string>) {
+	var pieces: List<PagePiece> = [];
+	var messages: Map<string, string> = {};
+	for part in ("\n" + fs.readText(file).expect("the pages")).split("\n=== ").skip(1) {
+		val name, body = part.cut("\n").expect("a page");
+		if name == "messages" {
+			for l in body.lines() {
+				if val Some((n, m)) = l.cut("\t") {
+					messages[n] = m;
+				}
+			}
+		} else {
+			pieces.push(PagePiece(page: name, body: body));
+		}
+	}
+	return match readPages(pieces, patternWords) {
+		Ok(p) => (p, messages),
+		Err(e) => {
+			fmt.println(e);
+			os.exit(1);
+			(&PageProgram(procs: {}, ids: [], asks: []), messages)
+		},
+	};
+}
+
+fn patternImporter(cfg: string) *importer.Importer {
+	var at: Map<string, string> = {};
+	for l in cfg.lines() {
+		if val Some((name, file)) = l.trimPrefix("packagefile ").cut("=") {
+			at[name] = file;
+		}
+	}
+	return importer.newImporterWith(path => match at.get(path) {
+		Some(file) => fs.open(file).map(f => {
+			val r: io.Reader = f;
+			return r;
+		}).mapErr(e => {
+			val err: error = e;
+			return err;
+		}),
+		None => Err(fmt.errorf("no export data for %s", path)),
+	});
+}
+
+fn patternWorld(path: string, files: List<*check.File>, cfg: string) *World {
+	val imp = patternImporter(cfg);
+	val pkg, info, diags = check.checkPackage(path, files, imp);
+	val prelude = if types.isBasePkg(path) { types.BasePrelude } else { types.Prelude };
+	return &World(path: path, pkg: pkg, files: files, info: info, diags: diags, prelude: if types.isCorePkg(path) { Some(pkg) } else { (match imp.importPkg(prelude) {
+		Ok(p) => Some(p),
+		Err(_) => None,
+	}) }, params: {});
+}
+
+fn patternPackages(p: *PageProgram, messages: Map<string, string>, cfg: string, list: string) {
+	var yes: List<int> = p.ids.map(_ => 0).collect();
+	var no: List<int> = p.ids.map(_ => 0).collect();
+	for l in fs.readText(list).expect("the packages").lines() {
+		val ws = l.split("\t").collect();
+		val files = ws[1:].map(f => check.parseFile(f, fs.readText(f).expect(f))).collect();
+		val w = patternWorld(ws[0], files, cfg);
+		for d in w.diags.filter(d => !d.warning).take(3) {
+			fmt.println(`  ${ws[0]}: the compiler says ${d.string()}`);
+		}
+		val look = lookerOf(p, messages, w);
+		for i in len(files) {
+			look.file(i);
+		}
+		for i, n in look.run.yes {
+			yes[i] += n;
+			no[i] += look.run.no[i];
+		}
+		fmt.println(`package ${ws[0]}: ${look.matches} matches, ${look.tests} tests, ${look.patterns} patterns, ${look.names} names, ${len(look.wrong)} differ`);
+		for s in look.wrong.take(40) {
+			fmt.println("  " + s);
+		}
+	}
+	patternCovered(p, yes, no);
+}
+
+fn patternCovered(p: *PageProgram, yes: List<int>, no: List<int>) {
+	for i, at in p.ids {
+		fmt.println(text.join(["step", fmt.sprint(i), fmt.sprint(yes[i]), fmt.sprint(no[i]), fmt.sprint(p.asks[i]), at], "\t"));
+	}
+}
+
+// A PatternAnswer is what is said of an example, and found in it.
+struct PatternAnswer {
+	pub theirs: List<string>,
+	pub ours: List<string>,
+	pub others: List<string>, // what the compiler says of other parts
+	pub differ: List<string>,
+	pub names: List<string>, // the messages, by the names of the pages
+	pub binds: List<string>, // "NAME TYPE"
+	pub steps: List<List<string>>,
+	pub twice: int,
+}
+
+// patternAsk answers for each line: a statement in the function ask of the
+// program, or after "file " a whole program.
+fn patternAsk(p: *PageProgram, messages: Map<string, string>, cfg: string, program: string, list: string) {
+	val src = fs.readText(program).expect(program);
+	var yes: List<int> = p.ids.map(_ => 0).collect();
+	var no: List<int> = p.ids.map(_ => 0).collect();
+	for l in fs.readText(list).expect(list).lines() {
+		val whole = match l.cutPrefix("file ") {
+			Some(s) => s,
+			None => src.replace("\t// Here.\n", "\t" + l + "\n"),
+		};
+		val w = patternWorld("main", [check.parseFile("ask.gl", whole)], cfg);
+		val look = lookerOf(p, messages, w);
+		look.run.traced = ["pattern", "bind", "unmatched", "seek", "seekRow", "seekList"];
+		look.file(0);
+		for i, n in look.run.yes {
+			yes[i] += n;
+			no[i] += look.run.no[i];
+		}
+		val all = w.diags.filter(d => !d.warning && d.msg != "function main is undeclared in the main package").map(d => d.msg).collect();
+		val a = PatternAnswer(theirs: look.theirs.map(s => s.msg).collect(), ours: look.ours.map(s => s.msg).collect(), others: all.filter(m => !look.theirs.any(s => s.msg == m)).collect(), differ: look.wrong, names: look.names_, binds: look.binds, steps: look.steps, twice: look.joined);
+		fmt.println(json.encode(a));
+	}
+	patternCovered(p, yes, no);
+}
