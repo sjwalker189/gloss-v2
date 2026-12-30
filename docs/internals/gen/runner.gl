@@ -17,6 +17,10 @@ package main;
 // so many bytes for each: the parts of a request or of an answer. The
 // first part is the request's number, since answers come in the order in
 // which programs end.
+//
+// If the small process ends too early, each program that is asked for is an
+// error that says so. If the generator ends, by a signal too, the small
+// process kills the programs that it has started, and ends.
 
 import std.fmt;
 import std.io;
@@ -62,9 +66,11 @@ impl RunnerCommand {
 	fn within(self, most: time.Duration) RunnerCommand { return RunnerCommand(...self, most: most); }
 
 	// run runs the program to its end.
-	fn run(self) Result<process.Output, process.Error> {
+	fn run(self) Result<process.Output, process.Error> { self.runBy(runner.get()) }
+
+	fn runBy(self, r: *Runner) Result<process.Output, process.Error> {
 		val yes = (b: bool) => if b { "yes" } else { "" };
-		val said = runner.get().ask([self.program, self.dir_, yes(self.merged), yes(self.failOk), yes(self.given.isSome()), self.given.unwrap(""), fmt.sprint(self.most.millis()), fmt.sprint(len(self.unset)), fmt.sprint(len(self.set)), ...self.unset, ...self.set, ...self.args_]);
+		val said = r.ask([self.program, self.dir_, yes(self.merged), yes(self.failOk), yes(self.given.isSome()), self.given.unwrap(""), fmt.sprint(self.most.millis()), fmt.sprint(len(self.unset)), fmt.sprint(len(self.set)), ...self.unset, ...self.set, ...self.args_]);
 		val number = int.parse(said[1]).unwrap(0);
 		return match said[0] {
 			"ok" => Ok(process.Output(stdout: said[2], stderr: said[3], code: number)),
@@ -79,9 +85,13 @@ impl RunnerCommand {
 // A Runner is the generator's side of the pipes.
 struct Runner {
 	to: sync.Guarded<int>, // the pipe for requests. One task writes at a time
-	waiting: sync.Guarded<Map<int, sync.Channel<List<string>>>>, // for the answer to each request
+	waiting: sync.Guarded<?Map<int, sync.Channel<List<string>>>>, // for the answer to each request. None: no more will come
 	last: sync.Guarded<int>, // the last request's number
+	pid: int,
 }
+
+// runnerGone is the answer to what the runner did not come to.
+const runnerGone = ["error", "0", "", "the process that starts the tools has ended"];
 
 // runner is started by who asks first, which newLab does at once.
 const runner: sync.Lazy<*Runner> = sync.lazy(runnerStart);
@@ -89,20 +99,21 @@ const runner: sync.Lazy<*Runner> = sync.lazy(runnerStart);
 fn runnerStart() *Runner {
 	val askedR, askedW, e1 = host.pipe();
 	val saidR, saidW, e2 = host.pipe();
-	val _, e3 = host.spawn(os.program(), [os.program(), "-runner"], host.environ(), "", [askedR, saidW, 2]);
+	val pid, e3 = host.spawn(os.program(), [os.program(), "-runner"], host.environ(), "", [askedR, saidW, 2]);
 	if e1 != 0 || e2 != 0 || e3 != 0 {
 		os.fail("gen: the process that starts the tools cannot be started");
 	}
 	_ = host.close(askedR);
 	_ = host.close(saidW);
-	val r = &Runner(to: sync.guard(askedW), waiting: sync.guard<Map<int, sync.Channel<List<string>>>>({}), last: sync.guard(0));
+	val r = &Runner(to: sync.guard(askedW), waiting: sync.guard<?Map<int, sync.Channel<List<string>>>>(Some({})), last: sync.guard(0), pid: pid);
 	_ = sync.spawn(() => {
 		val from = io.bufferedReader(io.Fd(saidR));
 		for val Some(parts) = runnerRead(from) {
 			val n = int.parse(parts[0]).unwrap(0);
 			val c = r.waiting.with(w => {
-				val c = w.get(n);
-				delete(*w, n);
+				val all = (*w)?;
+				val c = all.get(n);
+				delete(all, n);
 				return c;
 			});
 			if val Some(c) = c {
@@ -110,9 +121,15 @@ fn runnerStart() *Runner {
 			}
 		}
 		// It ended before the generator did: nothing can be run any more.
-		if r.waiting.with(w => len(*w)) > 0 {
-			os.fail("gen: the process that starts the tools has ended");
+		val left = r.waiting.with(w => {
+			val left = *w;
+			*w = None;
+			return left;
+		});
+		for _, c in left.unwrap({}) {
+			c.send(runnerGone);
 		}
+		_ = host.close(saidR);
 	});
 	return r;
 }
@@ -124,24 +141,49 @@ impl Runner {
 			return *n;
 		});
 		val answer = sync.Channel<List<string>>(1);
-		self.waiting.with(w => {
-			(*w)[n] = answer;
+		val asked = self.waiting.with(w => {
+			if val Some(all) = *w {
+				all[n] = answer;
+				return true;
+			}
+			return false;
 		});
+		if !asked {
+			return runnerGone;
+		}
 		self.to.with(fd => runnerWrite(*fd, [fmt.sprint(n), ...parts]));
 		return answer.receive().expect("an answer of the runner");
 	}
 }
 
 // runnerServe is what gen -runner does: it runs what it is asked to, each
-// in a task of its own, until the generator is gone.
+// in a task of its own, until the generator is gone. What still runs then
+// is killed: nobody waits for it.
 fn runnerServe() {
+	// (An answer that nobody reads must not end this process first.)
+	_ = os.signals(os.signal(13)); // SIGPIPE
 	val from = io.bufferedReader(io.Fd(0));
 	val to = sync.guard(1);
-	for val Some(parts) = runnerRead(from) {
-		_ = sync.spawn(() => {
-			val said = runnerDo(parts[1:].concat());
-			to.with(fd => runnerWrite(*fd, [parts[0], ...said]));
-		});
+	val running = sync.guard(0);
+	sync.withCancel(cancel => {
+		for val Some(parts) = runnerRead(from) {
+			running.with(n => {
+				*n += 1;
+			});
+			_ = sync.spawn(() => {
+				val said = runnerDo(parts[1:].concat());
+				to.with(fd => runnerWrite(*fd, [parts[0], ...said]));
+				running.with(n => {
+					*n -= 1;
+				});
+			});
+		}
+		cancel();
+	});
+	// (Not longer: a program may have started another, which holds its
+	// output open.)
+	for var i = 0; i < 50 && running.with(n => *n) > 0; i++ {
+		time.sleep(10 * time.Millisecond);
 	}
 }
 

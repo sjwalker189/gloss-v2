@@ -188,9 +188,9 @@ Some tokens mean something else inside others. In the [[guard]] of a match's arm
 {{check exprs-switches}}
 | Switch | Turned on by | Turned off by | Who asks |
 |---|---|---|---|
-| `args` | `typeArgs`, for a constant | `arguments` `index` `parens` `list` `object` `template` `embedded` `block` `matchExpr` | `level` |
-| `guard` | `matchArm` | `arguments` `index` `parens` `list` `object` `template` `embedded` `block` `matchExpr` | `arrows` |
-| `header` | `ifStmt` `forStmt` | `arguments` `index` `parens` `list` `object` `template` `embedded` `block` `matchExpr` | `atom` |
+| `args` | `typeArgs`, for a constant | `arguments` `index` `parens` `list` `object` `template` `embedded` `block` `arms` | `level` |
+| `guard` | `matchArm` | `arguments` `index` `parens` `list` `object` `template` `embedded` `block` `arms` | `arrows` |
+| `header` | `ifStmt` `forStmt` | `arguments` `index` `parens` `list` `object` `template` `embedded` `block` `arms` | `atom` |
 | `body` | `function`, the body of a function with a name: [[1.5]] | nothing | `strayFn` |
 | `arm` | `matchArm` | `block` `matchExpr` | `exprs` `simple` `statement` `armEnds` |
 | `clause` | `selectStmt` | `block` `matchExpr` | `nextClause` |
