@@ -8,9 +8,14 @@ package main;
 // the value and the errors of expressions, and the pages' evaluator
 // (consts.gl) has to give the same.
 
+import std.cmd.glossc.check;
 import std.cmd.glossc.cst;
+import std.cmd.glossc.importer;
+import std.cmd.glossc.syntax;
+import std.cmd.glossc.types;
 import std.fmt;
 import std.fs;
+import std.io;
 import std.math;
 import std.process;
 import std.text;
@@ -18,8 +23,8 @@ import std.text;
 fn init() {
 	areas.push(Area(
 		name: "constsarea",
-		whole: [Whole(name: "the pages' evaluator of constants against the compiler's", slow: true, run: constsareaSame)],
-		checks: {"consts-gives": constsareaGives},
+		whole: [Whole(name: "the pages' evaluator of constants against the compiler's", holds: ["consts-messages"], covers: ["consts-gives"], slow: true, run: constsareaSame)],
+		measure: Some(constsareaMeasure),
 	));
 }
 
@@ -35,7 +40,7 @@ struct ConstsareaAnswer {
 
 impl ConstsareaAnswer {
 	fn string(self) string {
-		return text.join([`${self.typ} | ${self.value} | ${self.near} | ${self.member}`, ...self.errors], "\n    ");
+		return text.join([`${self.typ} | ${self.value} | ${self.near} | ${self.member}`, ...self.errors], " | ");
 	}
 }
 
@@ -63,7 +68,7 @@ fn constsareaProbe(lab: *Lab) Result<string, string> {
 fn constsareaAsk(lab: *Lab, decls: string, lines: List<string>) Result<List<ConstsareaAnswer>, string> {
 	val dir = fs.join(lab.place(programFile)?);
 	val cfg = fs.join(dir, lab.imports(programFile, lab.host)?);
-	val out = process.command(constsareaProbe(lab)?, "-importcfg", cfg).dir(lab.dir).unsetEnv(...settings).input(`decl\t${decls}\n` + text.join(lines, "\n") + "\n").run().mapErr(e => "the probe: " + failure(e))?;
+	val out = process.command(constsareaProbe(lab)?, "-importcfg", cfg).dir(lab.dir).unsetEnv(...settings).input("decl\t" + decls + "\n" + text.join(lines, "\n") + "\n").run().mapErr(e => "the probe: " + failure(e))?;
 	val got = out.stdout.lines().map(l => {
 		val ws = l.split("\t").collect();
 		return ConstsareaAnswer(typ: ws[0], value: ws[1], near: ws[2], member: int.parse(ws[3]).unwrap(-9), errors: ws[4:]);
@@ -104,7 +109,7 @@ fn constsareaTree(n: cst.Node, isType: fn(cst.Node) ?string) ConstsTree {
 					return ConstsTree(what: "convert", word: t, at: at, end: end, args: rest.map(c => constsareaTree(c, isType)).collect());
 				}
 			}
-			if callee == "len" && len(rest) == 1 || (callee == "min" || callee == "max") && len(rest) > 0 {
+			if (callee == "len" || callee == "cap") && len(rest) == 1 || (callee == "min" || callee == "max") && len(rest) > 0 {
 				return ConstsTree(what: "call", word: callee, at: at, end: end, args: rest.map(c => constsareaTree(c, isType)).collect());
 			}
 			return other;
@@ -153,13 +158,13 @@ fn constsareaScope() Constsmodel {
 	return m;
 }
 
-fn constsareaEval(m: *Constsmodel, code: string) ConstsOperand {
+fn constsareaEval(m: *Constsmodel, code: string, hint: ?ConstsType = None) ConstsOperand {
 	val src = `const x = ${code};`;
 	val n = cst.parse(src).root().firstChild(cst.NodeKind.ConstDecl).andThen(d => d.children().last()).expect(code);
 	m.src = src;
 	m.errors = [];
 	m.fault = "";
-	return m.eval(constsareaTree(n, c => if m.types.get(c.text().trim()).isSome() { Some(c.text().trim()) } else { None }), None);
+	return m.eval(constsareaTree(n, c => if m.types.get(c.text().trim()).isSome() { Some(c.text().trim()) } else { None }), hint);
 }
 
 // constsareaOurs is the answer of the pages to a line, and the fault of the
@@ -167,43 +172,29 @@ fn constsareaEval(m: *Constsmodel, code: string) ConstsOperand {
 fn constsareaOurs(scope: Constsmodel, line: string) (ConstsareaAnswer, string) {
 	var m = scope;
 	val what, code = line.cut("\t").unwrap(("expr", line));
-	val x = constsareaEval(&m, code);
+	val x = constsareaEval(&m, code, m.types.get(what));
 	val at = len("const x = ");
 	var out = ConstsareaAnswer();
 	if x.typ.name != "" {
 		out.typ = x.typ.name;
-		out.value = constsareaText(x.value);
+		out.value = constsFull(x.value);
 		out.near = constsareaNear(x);
 		if what == "default" {
 			_ = m.given(x, at, code);
 		} else if what.contains(" | ") {
 			val members = what.split(" | ").map(t => m.types[t]).collect();
-			_ = m.giveUnion(x, members, at, code, "declaration");
-			out.member = if constsNone(x.value) { -1 } else { m.member(x, members) };
+			out.member = m.giveUnion(x, members, at, code, "declaration");
+			if constsNone(x.value) {
+				out.member = -1;
+			}
+		} else if what == "any" {
+			m.giveAny(x, at, code, "declaration");
 		} else if what != "expr" {
 			m.give(x, m.types[what], at, code, "declaration");
 		}
 	}
 	out.errors = m.errors.map(e => `${e.at - at} ${e.say}`).collect().sortedBy(text.compare);
 	return out, m.fault;
-}
-
-// constsareaText is a value in full, as constsareaShown has the compiler's.
-fn constsareaText(v: ConstsValue) string {
-	return match v {
-		Whole(_, _) => constsSay(v),
-		Ratio(neg, n, d) => (if neg { "-" } else { "" }) + constsbigDecimal(n) + (if len(d) == 1 && d[0] == 1 { "" } else { "/" + constsbigDecimal(d) }),
-		Real(x) => if len(x.m) == 0 { "0" } else { `${if x.neg { "-" } else { "" }}0x.${constsareaHex(x.m)}p${if x.e >= 0 { "+" } else { "" }}${x.e}` },
-		Truth(b) => fmt.sprint(b),
-		Text(s) => text.quote(s),
-		Lost => "unknown",
-		None => "",
-	};
-}
-
-// constsareaHex is the digits of a fraction whose first bit is set.
-fn constsareaHex(m: List<u32>) string {
-	return constsbigHex(constsbigLeft(m, (4 - constsbigBits(m) % 4) % 4));
 }
 
 fn constsareaNear(x: ConstsOperand) string {
@@ -215,16 +206,168 @@ fn constsareaNear(x: ConstsOperand) string {
 	return if x.typ.under == "f32" { fmt.sprintf("%08x", math.f32Bits(f32(f))) } else { fmt.sprintf("%016x", math.f64Bits(f)) };
 }
 
+// The packages of the tree whose constants are compared: with much
+// arithmetic, with large numbers, and ordinary ones.
+const constsareaPackages = ["gloss/std/math", "gloss/std/time", "gloss/std/unicode/utf8", "gloss/std/text", "gloss/std/crypto/sha256", "gloss/std/fmt", "gloss/std/io", "gloss/std/json", "internal/abi", "internal/runtime/maps", "internal/runtime/math", "runtime", "cmd/glossc/syntax", "cmd/glossc/check", "cmd/glossc/internal/big", "cmd/glossc/backend/ssa"];
+
+// A ConstsareaTree counts the constants of packages.
+struct ConstsareaTree {
+	packages: int = 0,
+	all: int = 0, // expressions that are constants
+	folded: int = 0, // made by an operator, a conversion or a call
+	wide: int = 0, // no i64
+	rounded: int = 0,
+	calls: int = 0, // len, min, max
+	passed: int = 0, // what the pages leave to other chapters
+	wrong: List<string> = [],
+}
+
+// constsareaSource reads a package of the tree and checks it.
+fn constsareaSource(lab: *Lab, path: string) Result<(List<*check.File>, check.Info), string> {
+	val _, dir, names, _ = lab.packageOf(path, lab.host)?;
+	val list = lab.command(lab.root, lab.host, "gloss", "list", "-deps", "-export", "-f", "{{if .Export}}{{.ImportPath}}={{.Export}}{{end}}", path).run().mapErr(e => `the packages that ${path} imports: ${failure(e)}`)?;
+	var exports: Map<string, string> = {};
+	for l in list.stdout.lines() {
+		if val Some((p, file)) = l.cut("=") {
+			exports[p] = file;
+		}
+	}
+	val imp = importer.newImporterWith((p: string) => match exports.get(p) {
+		Some(file) => match fs.open(file) {
+			Ok(f) => Ok<io.Reader, error>(f),
+			Err(e) => Err<io.Reader, error>(e),
+		},
+		None => Err<io.Reader, error>(fmt.errorf("no export data for %q", p)),
+	});
+	var files: List<*check.File> = [];
+	for n in names {
+		files.push(check.parseFile(fs.join(dir, n), fs.readText(fs.join(dir, n)).mapErr(e => e.error())?));
+	}
+	val info, diags = checkAlone(path, files, imp, (_, i, d) => (i, d));
+	if val Some(d) = diags.find(d => !d.warning) {
+		return Err(`${path}: ${d.string()}`);
+	}
+	return Ok((files, info));
+}
+
+// constsareaReal works out every constant expression of a package from the
+// values that the checker has for its names, and compares what comes out.
+fn constsareaReal(lab: *Lab, path: string, c: *ConstsareaTree) Result<void, string> {
+	val files, info = constsareaSource(lab, path)?;
+	c.packages++;
+	var table = info;
+	for i, f in files {
+		val whole = f.root.syntax().text();
+		eachNode(f.root.syntax(), n => {
+			val tm = match table.types.get(check.nodeKey(i, n)) {
+				Some(tm) if tm.val.isSome() => tm,
+				_ => return,
+			};
+			val v = tm.val.unwrap(nil);
+			c.all++;
+			val exact = v.exactString();
+			val kind = fmt.sprint(v.kind());
+			c.rounded += if exact.contains("0x.") && kind == "Float" { 1 } else { 0 };
+			c.wide += if kind == "Float" && exact.contains("/") || kind == "Int" && i64.parse(exact).isErr() { 1 } else { 0 };
+			if ![cst.NodeKind.BinaryExpr, cst.NodeKind.PrefixExpr, cst.NodeKind.CallExpr, cst.NodeKind.Literal].contains(n.kind()) {
+				return;
+			}
+			c.folded += if n.kind() == cst.NodeKind.Literal { 0 } else { 1 };
+			var m = Constsmodel(src: whole);
+			val typeOf = (t: types.Type) => ConstsType(t.string(), constsareaUnder(t));
+			eachNode(n, x => {
+				if x.kind() == cst.NodeKind.NameExpr || x.kind() == cst.NodeKind.FieldExpr {
+					if val Some(tm) = table.types.get(check.nodeKey(i, x)) {
+						m.names[x.text().trim()] = ConstsOperand(typ: typeOf(tm.typ), value: tm.val.map(v => constsareaValue(fmt.sprint(v.kind()), v.exactString())).unwrap(ConstsValue.None));
+						if tm.mode == check.Mode.TypeExpr {
+							m.types[x.text().trim()] = typeOf(tm.typ);
+						}
+					}
+				}
+			});
+			val tree = constsareaTree(n, x => match table.types.get(check.nodeKey(i, x)) {
+				Some(tm) if tm.mode == check.Mode.TypeExpr => Some(x.text().trim()),
+				_ => None,
+			});
+			if constsareaOther(tree) {
+				c.passed++;
+				return;
+			}
+			c.calls += if tree.what == "call" { 1 } else { 0 };
+			val got = m.eval(tree, None);
+			// (An int that is kept as a fraction prints alike.)
+			if got.typ.name != tm.typ.string() || constsFull(got.value) != exact || len(m.errors) > 0 {
+				c.wrong.push(`${path}, ${fs.base(f.name)}: ${n.text().trim()} is ${tm.typ.string()} ${exact}, and the pages say ${got.typ.name} ${constsFull(got.value)} ${m.errors.map(e => e.say).collect()}`);
+			}
+		});
+	}
+	return Ok();
+}
+
+// constsareaUnder is the type under a type, by its name: of a pointer to
+// an array, with the array.
+fn constsareaUnder(t: types.Type) string {
+	if val p, ok = t.underlying().(*types.Pointer); ok {
+		return "*" + p.elem.underlying().string();
+	}
+	return t.underlying().string();
+}
+
+// constsareaOther reports whether an expression has a part that is taught
+// elsewhere: the size of a type, the length of an array.
+fn constsareaOther(t: ConstsTree) bool {
+	return t.what == "other" || t.args.any(a => constsareaOther(a));
+}
+
+// constsareaValue reads a value back from its text in full.
+fn constsareaValue(kind: string, s: string) ConstsValue {
+	val neg = s.startsWith("-");
+	val size = s.trimPrefix("-");
+	match kind {
+		"Bool" => return ConstsValue.Truth(s == "true"),
+		"String" => return ConstsValue.Text(syntax.stringValue(s).unwrap("")),
+		"Int" => return constsWhole(neg, constsbigRead(size, 10)),
+		"Float" => {
+			if val Some((m, e)) = size.trimPrefix("0x.").cut("p") {
+				val n = constsbigRead(m, 16);
+				// (0.M has four bits for each digit of M.)
+				return ConstsValue.Real(constsbigRound(neg, n, int.parse(e.trimPrefix("+")).unwrap(0) - 4 * len(m) + constsbigBits(n), false, 512, 0));
+			}
+			val n, d = size.cut("/").unwrap((size, "1"));
+			return constsReduced(neg, constsbigRead(n, 10), constsbigRead(d, 10));
+		},
+		_ => return ConstsValue.Lost,
+	}
+}
+
+const constsareaMade = 12000;
+
+fn constsareaMeasure(root: string) Result<List<(string, string)>, string> {
+	val lab = newLab(root)?;
+	var c = ConstsareaTree();
+	for p in constsareaPackages {
+		constsareaReal(&lab, p, &c)?;
+	}
+	if len(c.wrong) > 0 {
+		return Err(c.wrong[0]);
+	}
+	return Ok([
+		("constsarea.packages", grouped(c.packages)), ("constsarea.all", grouped(c.all)), ("constsarea.folded", grouped(c.folded)), ("constsarea.wide", grouped(c.wide)),
+		("constsarea.rounded", grouped(c.rounded)), ("constsarea.calls", grouped(c.calls)), ("constsarea.made", grouped(constsareaMade)),
+	]);
+}
+
 // constsareaSame compares both on lines made at random.
 fn constsareaSame(s: *Site) Result<List<string>, string> {
 	var wrong: List<string> = [];
 	val scope = constsareaScope();
-	var make_ = Constsmake(seed: 20261230);
+	var make_ = Constsmake(seed: 777);
 	var lines: List<string> = [];
 	var ours: List<ConstsareaAnswer> = [];
 	var values, refused, faults = 0, 0, 0;
-	for len(lines) < 6000 {
-		val l = make_.line();
+	var said: Map<string, string> = {}; // the messages about expressions, each with one that has it
+	for len(lines) < constsareaMade {
+		val l = if len(lines) % 4 == 0 { make_.limit() } else { make_.line() };
 		val a, fault = constsareaOurs(scope, l);
 		if fault != "" {
 			faults++;
@@ -232,50 +375,29 @@ fn constsareaSame(s: *Site) Result<List<string>, string> {
 		}
 		lines.push(l);
 		ours.push(a);
+		if l.startsWith("expr\t") {
+			for e in a.errors {
+				said[e.cut(" ").unwrap((e, "")).1] = l;
+			}
+		}
 		values += if len(a.errors) == 0 { 1 } else { 0 };
 		refused += if len(a.errors) == 0 { 0 } else { 1 };
 	}
 	for i, a in constsareaAsk(s.lab, constsmakeDecls, lines)? {
 		if a.string() != ours[i].string() {
-			wrong.push(`${lines[i]}\n  the compiler: ${a}\n  the pages:    ${ours[i]}`);
+			wrong.push(`${lines[i]}: the compiler says ${a.string()}, and the pages ${ours[i].string()}`);
 		}
 	}
 	if values < 2000 || refused < 1000 {
 		return Err(`${values} made expressions without an error, and ${refused} with one: too few`);
 	}
-	fmt.println("made:", values, refused, faults, len(wrong));
-	return Ok(wrong[:min(len(wrong), 40)]);
-}
-
-// constsareaGives holds {{check consts-gives}}: an expression, its type,
-// and its value in full; or "refused", and what the message says. The
-// compiler and the pages' evaluator have to agree with the row. After the
-// check's name stands what is wanted, if not the constant alone: a type,
-// or "default".
-fn constsareaGives(s: *Site, t: Checked) Result<List<string>, string> {
-	val what = if t.args == "" { "expr" } else { t.args };
-	val lines = t.table.rows.map(r => what + "\t" + inputOf(r[0])).collect();
-	return constsareaRows(s, t, lines, 1);
-}
-
-fn constsareaRows(s: *Site, t: Checked, lines: List<string>, first: int) Result<List<string>, string> {
-	var wrong: List<string> = [];
-	val scope = constsareaScope();
-	for i, theirs in constsareaAsk(s.lab, constsmakeDecls, lines)? {
-		val r = t.table.rows[i][first:];
-		val ours, _ = constsareaOurs(scope, lines[i]);
-		for from in [("the compiler", theirs), ("the pages' evaluator", ours)] {
-			val who, a = from;
-			val want = s.plain(r[0]);
-			val right = if want == "refused" {
-				a.errors.any(e => e.contains(codeOf(r[1]).first().unwrap("?")))
-			} else {
-				len(a.errors) == 0 && a.typ == want && a.value == codeOf(r[1]).first().unwrap("")
-			};
-			if !right {
-				wrong.push(`${lines[i]}: ${who} says ${a}, and the page ${text.join(r, " | ")}`);
-			}
-		}
+	var c = ConstsareaTree();
+	for p in constsareaPackages {
+		constsareaReal(s.lab, p, &c)?;
 	}
-	return Ok(wrong);
+	wrong.push(...c.wrong[:min(len(c.wrong), 20)]);
+	if c.folded < 3000 {
+		return Err(`${c.folded} constants of the tree are made by an operator: too few`);
+	}
+	return Ok(wrong[:min(len(wrong), 40)].concat(constscheckMessages(s, said)?));
 }

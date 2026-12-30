@@ -71,10 +71,13 @@ struct Constsmodel {
 	types: Map<string, ConstsType> = {}, // the types in scope
 	src: string = "",
 	errors: List<ConstsError> = [],
+	traced: bool = false,
+	trace: List<(string, ConstsOperand)> = [], // each part of the expression, once it is done
 	fault: string = "", // a step of these that the compiler does not take as it should
 }
 
 const constsUnits = ["i8", "i16", "i32", "i64", "int", "u8", "u16", "u32", "u64", "uint"];
+const constsWholes = ["i8", "i16", "i32", "i64", "int", "u8", "u16", "u32", "u64", "uint", "uintptr"]; // the last only in the toolchain
 
 // ---- Values
 
@@ -432,13 +435,13 @@ fn constsRange(kind: string) (ConstsValue, ConstsValue) {
 
 // constsFits says why a value is none of a basic type, or nothing.
 fn constsFits(v: ConstsValue, kind: string) string {
-	if constsUnits.contains(kind) && constsRank(v) > 0 {
+	if constsWholes.contains(kind) && constsRank(v) > 0 {
 		val w = constsToWhole(v);
 		if constsRank(w) == 0 {
 			return "truncated";
 		}
 		val lo, hi = constsRange(kind);
-		return if constsOrder(w, lo) < 0 || constsOrder(w, hi) > 0 { `${constsSay(w)} overflows ${kind}` } else { "" };
+		return if constsOrder(w, lo) < 0 || constsOrder(w, hi) > 0 { `${constsFull(v)} overflows ${kind}` } else { "" };
 	}
 	if (kind == "f32" || kind == "f64") && constsRank(v) > 0 {
 		val near = constsNear64(v);
@@ -553,6 +556,25 @@ fn constsSix(x: ConstsbigFloat) string {
 	return fmt.sprintf("%s%.6ge%+d", if x.neg { "-" } else { "" }, m, e);
 }
 
+// constsFull is a value in full: a fraction as n/d, and a number with 512
+// bits as 0x.Mp+E, which is 0.M * 2^E with M in hexadecimal.
+fn constsFull(v: ConstsValue) string {
+	return match v {
+		Whole(_, _) => constsSay(v),
+		Ratio(neg, n, d) => (if neg { "-" } else { "" }) + constsbigDecimal(n) + (if len(d) == 1 && d[0] == 1 { "" } else { "/" + constsbigDecimal(d) }),
+		Real(x) => if len(x.m) == 0 { "0" } else { `${if x.neg { "-" } else { "" }}0x.${constsHex(x.m)}p${if x.e >= 0 { "+" } else { "" }}${x.e}` },
+		Truth(b) => fmt.sprint(b),
+		Text(s) => text.quote(s),
+		Lost => "unknown",
+		None => "",
+	};
+}
+
+// constsHex is the digits of a fraction whose first bit is set.
+fn constsHex(m: List<u32>) string {
+	return constsbigHex(constsbigLeft(m, (4 - constsbigBits(m) % 4) % 4));
+}
+
 // ---- Expressions
 
 fn constsIsBare(t: ConstsType) bool {
@@ -560,7 +582,7 @@ fn constsIsBare(t: ConstsType) bool {
 }
 
 fn constsIsWhole(t: ConstsType) bool {
-	return constsUnits.contains(t.under) || t.under == "untyped int" || t.under == "untyped rune";
+	return constsWholes.contains(t.under) || t.under == "untyped int" || t.under == "untyped rune";
 }
 
 fn constsIsNumber(t: ConstsType) bool {
@@ -611,6 +633,19 @@ impl Constsmodel {
 	}
 
 	fn eval(&self, t: ConstsTree, hint: ?ConstsType) ConstsOperand {
+		val x = self.step(t, hint);
+		if val Real(r) = x.value {
+			if r.e == constsbigLeast {
+				self.fault = "the least exponent there is";
+			}
+		}
+		if self.traced && t.what != "group" {
+			self.trace.push((self.src[t.at:t.end].trim(), x));
+		}
+		return x;
+	}
+
+	fn step(&self, t: ConstsTree, hint: ?ConstsType) ConstsOperand {
 		match t.what {
 			"number" => {
 				val isInt = !t.word.contains(".") && (t.word.startsWith("0x") && !t.word.toLower().contains("p") || !t.word.startsWith("0x") && !t.word.toLower().contains("e"));
@@ -640,7 +675,7 @@ impl Constsmodel {
 		}
 		val of, member = t.word.cut(".").unwrap((t.word, ""));
 		if val Some(typ) = self.types.get(of) {
-			if constsUnits.contains(typ.under) {
+			if constsWholes.contains(typ.under) {
 				val lo, hi = constsRange(typ.under);
 				return constsAs(typ, if member == "Min" { lo } else { hi });
 			}
@@ -697,7 +732,7 @@ impl Constsmodel {
 		}
 		// ~x is -x - 1, and in a type without a sign the greatest less x.
 		val v = constsToWhole(x.value);
-		if x.typ.under.startsWith("u") && constsUnits.contains(x.typ.under) {
+		if x.typ.under.startsWith("u") && constsWholes.contains(x.typ.under) {
 			return self.typed(x.typ, constsCalc("-", constsRange(x.typ.under).1, v, true), t.at);
 		}
 		return self.typed(x.typ, constsCalc("-", constsNegate(v), constsInt(1), true), t.at);
@@ -744,6 +779,9 @@ impl Constsmodel {
 			}
 			if !constant {
 				return constsAs(constsBare("bool"), ConstsValue.None);
+			}
+			if constsRank(x.value) == 0 && constsIsNumber(typ) || constsRank(y.value) == 0 && constsIsNumber(typ) {
+				return constsAs(constsBare("bool"), ConstsValue.Truth(false)); // (one is Lost)
 			}
 			val o = constsOrder(x.value, y.value);
 			return constsAs(constsBare("bool"), ConstsValue.Truth(match op {
@@ -902,8 +940,13 @@ impl Constsmodel {
 	}
 
 	fn call(&self, t: ConstsTree, hint: ?ConstsType) ConstsOperand {
-		if t.word == "len" {
+		if t.word == "len" || t.word == "cap" {
 			val x = self.eval(t.args[0], None);
+			if x.typ.under.trimPrefix("*").startsWith("Array<") {
+				// Array<T, N>, or a pointer to one: N.
+				val n = x.typ.under.trimSuffix(">").cutLast(", ").unwrap(("", "")).1;
+				return constsAs(ConstsType("int", "int"), constsInt(int.parse(n).unwrap(0)));
+			}
 			val int_ = ConstsType("int", "int");
 			if x.typ.name == "" {
 				return constsAs(int_, ConstsValue.None);
@@ -915,24 +958,26 @@ impl Constsmodel {
 		}
 		// min and max.
 		val xs = t.args.map(a => self.eval(a, hint)).collect();
+		if xs.any(x => x.typ.name == "") {
+			self.fault = "min or max of something that is wrong already";
+			return constsInvalid;
+		}
 		val typed = xs.find(x => !constsIsBare(x.typ));
-		if !xs.any(x => x.typ.name == "") {
-			for i, x in xs {
-				if !constsIsNumber(x.typ) && !constsIsText(x.typ) {
-					return self.error(t.args[i].at, `${t.word} takes numbers or strings: ${self.src[t.args[i].at:t.args[i].end].trim()} (${constsDescribed(x)}) is not one`);
-				}
+		for i, x in xs {
+			if !constsIsNumber(x.typ) && !constsIsText(x.typ) {
+				return self.error(t.args[i].at, `${t.word} takes numbers or strings: ${self.src[t.args[i].at:t.args[i].end].trim()} (${constsDescribed(x)}) is not one`);
 			}
-			for i, x in xs {
-				val at = t.args[i].at;
-				if val Some(o) = typed {
-					if constsIsBare(x.typ) {
-						self.give(x, o.typ, at, self.src[at:t.args[i].end], "argument to " + t.word);
-					} else if x.typ.name != o.typ.name {
-						return self.error(at, `mismatched types ${o.typ.name} and ${x.typ.name} in call to ${t.word}`);
-					}
-				} else if constsIsText(x.typ) != constsIsText(xs[0].typ) {
-					return self.error(at, `mismatched types ${xs[0].typ.name} and ${x.typ.name} in call to ${t.word}`);
+		}
+		for i, x in xs {
+			val at = t.args[i].at;
+			if val Some(o) = typed {
+				if constsIsBare(x.typ) {
+					self.give(x, o.typ, at, self.src[at:t.args[i].end], "argument to " + t.word);
+				} else if x.typ.name != o.typ.name {
+					return self.error(at, `mismatched types ${o.typ.name} and ${x.typ.name} in call to ${t.word}`);
 				}
+			} else if constsIsText(x.typ) != constsIsText(xs[0].typ) {
+				return self.error(at, `mismatched types ${xs[0].typ.name} and ${x.typ.name} in call to ${t.word}`);
 			}
 		}
 		if val Some(o) = xs.find(x => !constsIsBare(x.typ)) {
@@ -1005,6 +1050,15 @@ impl Constsmodel {
 			}
 		}
 		return t;
+	}
+
+	// giveAny checks that a value may be stored where any is wanted.
+	fn giveAny(&self, x: ConstsOperand, at: int, code: string, where: string) {
+		val own = constsDefault(x.typ);
+		val not = constsFits(x.value, own.under);
+		if constsIsBare(x.typ) && not != "" {
+			self.error(at, `cannot use ${code} (${not}) as any value in ${where}: the constant has type ${own.name} there`);
+		}
 	}
 
 	// member is the type of a union that a constant is a value of, by its
