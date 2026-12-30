@@ -82,6 +82,7 @@ A term is explained in full where it first appears. This page has a short defini
 | receiver | | 2.5 | The value that a method is called on, `self` in its body. |
 | embedding | embedded field | 2.5 | A field without a name of its own, whose fields and methods can be used as if they were those of the struct around it. |
 | extension method | | 2.17 | A method declared for a type outside the type's own package. |
+| hidden name | | 2.17 | The name of a function that the compiler makes of a static function, an extension method or a default method, such as `glossStatic_Point_origin`. |
 | default method | | 2.17 | A method that an interface gives to the types that implement it and do not have their own. |
 | static function | | 2.17 | A function in an `impl` that is called on the type and not on a value. |
 | prelude | | P.1 | The package whose names every file has without importing it: `Option`, `Result`, the methods of lists. |

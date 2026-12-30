@@ -330,7 +330,7 @@ Three pages. Narrowing by tests of paths and what ends it. Definite assignment w
 
 **2.17 Static, extension and default methods** (required, M, 1 page)  
 All three become functions with hidden names; own methods and extensions; matching a receiver; own methods win; impl I for T and its defaults.  
-*Required or optional:* A first compiler can leave out extensions and defaults; std cannot.  
+*Required or optional:* A first compiler can leave out extensions and defaults: no package of the tree declares any.  
 *Test:* The hidden names and extension selections compared.  
 *After:* 2.12, 2.5  
 *Sources:* `compiler/lib/check/{static,extension,conform}.gl`
