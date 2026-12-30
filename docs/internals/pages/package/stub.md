@@ -110,7 +110,7 @@ impl<T> Option<T> {
 }
 ```
 
-In the real prelude the enums come from `internal/core`, because the runtime needs them as well. They could stand here if the runtime did not have them.
+In the real prelude the enums come from `internal/core`, because the runtime needs them as well. Here they are types of their own. An option that a package below the prelude returns would not be one of these, and no program on this page meets one.
 
 ## Methods for the types of the language
 
