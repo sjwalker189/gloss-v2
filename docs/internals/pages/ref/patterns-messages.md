@@ -46,6 +46,7 @@ A type from a package `p` is written `p.Shape` where the pseudocode gives `t`, a
 | variant of a struct | `a pattern takes apart an enum, a tuple or a list, and this is a struct, ‹1›: name the value and read its fields` |
 | too many parts | `‹1› holds ‹2›, and the pattern has ‹3›` |
 | both ways | `a payload is matched all in order or all by name: write ‹1›'s other fields by name too` |
+| declared twice | `duplicate name ‹1› in a pattern` |
 | given twice | `duplicate argument ‹1›` |
 | no parts | `‹1› holds no value, and the pattern names ‹2›` |
 | another case | `write ‹1›, not ‹2›: a field is written as it is declared` |

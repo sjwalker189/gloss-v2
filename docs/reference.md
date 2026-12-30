@@ -3329,7 +3329,7 @@ a value of that type, as with `==`: `Y` of a `const Y: i32` is an error
 where the value is an `int`. A name that starts with a capital letter is never
 a new `val`: it is a variant or a constant, or an error. A variable
 is not tested by a pattern; a condition does that, `x if x == limit`.
-Patterns nest to any depth. An enum's variants are written without
+Patterns nest to any depth, and give each name once. An enum's variants are written without
 the enum's name, or after it: `Tree.Leaf`, `Tree<int>.Leaf`. The name,
 and the type arguments if there are any, must be those of the value's
 type.

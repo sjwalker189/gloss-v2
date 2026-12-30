@@ -681,7 +681,8 @@ it says; each is an error now, or does what docs/reference.md says.
   300 the `u8` 44, and `nil` in a `match typeof(x)`, where the union has no
   nil, its first type. The first two are right now, the others errors. So
   are `int => ...` where the value is of a type parameter's type, which
-  named the value `int`; a field given twice in a pattern; two `...` in a
+  named the value `int`; a field given twice in a pattern, or a name, as in
+  `(b, b)`; two `...` in a
   list's; and a constant that another package keeps for itself.
 - New: `(_, (a, b))` and lists within a tuple's pattern;
   `Box<int>` and `Box<string>` as arms of one match; `time.Duration`, and

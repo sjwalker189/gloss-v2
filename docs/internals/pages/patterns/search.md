@@ -212,9 +212,9 @@ inOrder(p, c, t):
         q <- none
         if i < len(p.args):
             q <- p.args[i]
-        f <- first(f for f in p.fields
-            if f.name = fs[i].name)
-        if f /= none: q <- f.pattern
+        for f in p.fields:
+            if f.name = fs[i].name:
+                q <- f.pattern
         append q to out
     return out
 ```
@@ -405,7 +405,7 @@ Each step removes a column or takes a pattern apart, so the depth is that of the
 
 The last three are hard for a reason. A value without an arm would have a different variant in each place, and there is one variant too few. Nothing in the table says so, and the search tries nearly all combinations. The question is one of those for which nobody knows a method that is quick for every table. So a compiler counts its steps, and gives up at a limit with a message that asks for an arm `_`. It must not accept the match in silence. The limit is a choice: below it the answers are the same whatever it is.
 
-The compiler of this repository searches twice. The first search is the one above, and it ends after 20,000 rows that it has looked at. Then a second one begins, which leaves out a row if another takes all that it takes, never searches the same table twice, and takes the column first on which the shortest row and most others depend. It may name another hole than the first would, since it goes through the columns in another order. After two million rows, which is less than a second, the message is "match on ... needs a _ arm: its arms combine in too many ways to see whether one is missing". The same variant in two places of nine enums of eight variants is such a match. In real programs the search is over soon: no match in 21 packages of the compiler and the library takes 100 calls.
+The compiler of this repository searches twice. The first search is the one above, and it ends after 20,000 rows that it has looked at. Then a second one begins, which leaves out a row if another takes all that it takes, never searches the same table twice, and takes the column first on which the shortest row and most others depend. It may name another hole than the first would, since it goes through the columns in another order. After two million rows, which takes a second at most, the message is "match on ... needs a _ arm: its arms combine in too many ways to see whether one is missing". The same variant in two places of nine enums of eight variants is such a match. In real programs the search is over soon: no match in 21 packages of the compiler and the library takes 100 calls.
 
 ## If the search is wrong
 

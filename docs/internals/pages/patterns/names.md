@@ -84,12 +84,22 @@ listIn(p, t):
         if q is not RestPat:
             pattern(q, e)
         else if q.name /= none:
-            bind(q.name, t)
+            newName(q, q.name, t)
+
+newName(p, n, t):
+    whole <- p
+    while whole.parent is TuplePat,
+            VariantPat, FieldPat
+            or ListPat:
+        whole <- whole.parent
+    if code(n) in namesIn(whole):
+        error(n, "declared twice", n)
+    bind(n, t)
 ```
 
 `_` and `...` have no line, for there is nothing to ask. Every new name is a `val`: an arm cannot assign to it.
 
-A mistake does not end the work. Its parts are looked at against `Invalid`, against which nothing is wrong, so that their names are declared and the body of the arm does not report each of them. `[a, ...rest]` gives `rest` the type of the whole, so of a `type Row List<int>` the rest is a `Row`. An array has a fixed length and is not matched by a list pattern.
+A mistake does not end the work. Its parts are looked at against `Invalid`, against which nothing is wrong, so that their names are declared and the body of the arm does not report each of them. `[a, ...rest]` gives `rest` the type of the whole, so of a `type Row List<int>` the rest is a `Row`. An array has a fixed length and is not matched by a list pattern. One name twice, as in `(b, b)` or `[a, ...a]`, is refused as it is among the parameters of a function: the body could mean one of them only.
 
 `namesIn(p)` are the names that `bind` has got from inside `p`, each once and sorted by their bytes. `within(p)` asks whether `p` is a part of a pattern:
 
@@ -115,7 +125,7 @@ single(p, t):
         error(p, "type for a value", n,
             local(t), n)
     else if not constantAt(p, n, t):
-        bind(n, t)
+        newName(p, n, t)
 
 variantOf(t, n):
     e <- enumOf(t)
@@ -288,8 +298,6 @@ partsOfNothing(p):
 ```
 
 Fewer parts than the variant has are no error: `Rect(w)` takes every rectangle, and `Rect` alone too. What is not named is not asked. But a part that is named twice is refused. `A(a: true, a: false)` would ask for both, and take nothing.
-
-The same name twice, as in `(b, b)`, is no error today. Both are declared, one after the other, and the body sees the last.
 
 Where the value is of no enum, a variant has nothing to mean. The message says what the writer may have wanted:
 
