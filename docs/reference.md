@@ -3528,16 +3528,23 @@ an integer by zero, a failed `v.(T)` and `expect` on a `None` or
 `Err` panic in the same way.
 
 `recover()` in deferred work stops a panic in progress and returns
-its value, and the function returns normally to its caller with
-whatever its named results then hold, and zero values for others;
-otherwise it returns `nil`. If a result's type has no zero value
-([Zero values](#zero-values)), there is nothing to return, and the function
-panics again: have a variable outside of it hold the result, as the second
-example does. So does a generic function
-whose result is of a type parameter's type, if the `recover()` is in a
-function that it defers and not in the `defer` itself. A
-panic is for a mistake in the program. A failure the program expects
-is a `Result` ([Errors and missing values](#errors-and-missing-values)).
+its value; otherwise it returns `nil`. The function that deferred the work
+then returns normally to its caller:
+
+- a named result is what its variable holds by then;
+- a result without a name is what `return` gave it, if the panic came after
+  that, in other deferred work. Else it is its zero value, also where the
+  panic came from the operand of the `return` itself;
+- if a result's type has no zero value ([Zero values](#zero-values)), the
+  function does not return, whether a `return` was reached or not: it panics
+  again.
+
+For such a result have a variable outside of it hold the result, as the
+last example does. A generic function panics again too if its result is of a
+type parameter's type and the `recover()` is in a function that it defers,
+and not in the `defer` itself. A panic is for a mistake in the program. A
+failure the program expects is a `Result`
+([Errors and missing values](#errors-and-missing-values)).
 
 ```gloss
 import std.fmt;
@@ -3565,6 +3572,37 @@ leaving
 fine
 leaving
 recovered: runtime error: integer divide by zero
+```
+
+What the caller gets:
+
+```gloss
+import std.fmt;
+
+fn before(n: int) int {
+	defer { _ = recover(); }
+	return 1 / n;
+}
+
+fn after() int {
+	defer { _ = recover(); }
+	defer { panic("late"); }
+	return 7;
+}
+
+fn named(n: int) (r: int) {
+	defer { _ = recover(); }
+	r = 4;
+	return 1 / n;
+}
+
+fn main() {
+	fmt.println(before(0), after(), named(0));
+}
+```
+
+```output
+0 7 4
 ```
 
 A panic made into a `Result`. The function that recovers is the inner one,
@@ -4189,7 +4227,8 @@ operators:
 | `x?.f`, `x?.m()` | an `Option` | `None` when `x` is, else `Some` of the field or call; an Option inside is not wrapped again |
 | `x ?? d` | an `Option` | the `Some`'s value, else `d`, which is evaluated only then; `d` may itself be an Option |
 
-`x?` may be used only in a function that can return the failure:
+`x?` may be used only in a function that can return the failure (so not
+in the value of a package variable, or a default value):
 for an `Option`, one returning an `Option`; for a `Result<T, E>`, one
 returning a `Result` whose error type an `E` goes into, or an
 `error`. An error of a type with an `error` method goes into a

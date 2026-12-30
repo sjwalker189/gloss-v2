@@ -27,11 +27,14 @@ field(e, hint, called):
         v <- inOption(x.type)
         if v /= none:
             return chained(e, v, called)
-        if x.mode not in
-                [PkgMode, TypeExpr]:
-            return error(e.field,
-                "no Option for ?.",
-                e.base, operand(x))
+        what <- operand(x)
+        if x.mode = PkgMode:
+            what <- "package"
+        if x.mode = TypeExpr:
+            what <- "type"
+        return error(e.field,
+            "no Option for ?.",
+            e.base, what)
     if x.mode = PkgMode:
         return ofPackage(e, x.object)
     if x.mode = TypeExpr:

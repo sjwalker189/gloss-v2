@@ -668,7 +668,8 @@ compiles as before and may give other results:
 - a [union](#the-standard-library-and-what-a-program-does-as-it-runs) in
   JSON, and in the other formats, is the value that it holds: the 1 of an
   `int | string` was `"1"`, and is `1`;
-- and smaller ones, each of which was a fault: a
+- and smaller ones, each of which was a fault: what is
+  [after an operand that panics](#operands-and-calls), a
   [constant](#types-constants-and-conversions) that a conversion cut off,
   `&xs[1:]`, a [`Box<int>` in an arm](#patterns-and-match) for a
   `Box<string>`, and the braces at the ends of a
@@ -912,6 +913,14 @@ with a field that nothing can give.
   evaluated after it, or twice: in `(f() + 1) + (if c { 10 } else { 20 })`
   `f` was called two times, and in `two(f(), match g() { ... })` `g` was
   called before `f`.
+- **An operand that panics stops what is after it**, which shows where the
+  panic is recovered. `a / b + f()` with a `b` of 0 called `f` first, `p.x,
+  p.y = 1, a / b` had set `p.x`, and `x, m[k] = 1, xs[i]` left the map with
+  the key `k` and a zero value for it.
+- **`return`, `?` and `yield` stand in a function.** In the value of a
+  package's variable, or in a default value, they are errors: `?` of a `None`
+  gave a zero value there, or a pointer to nothing, and the others stopped the
+  compiler. Write `var port = parse(s).unwrap(80);`, or `expect("...")`.
 - **`a, b++`** took 1 from `a` and left `b` as it was, and is an error:
   write a statement for each. A label needs a statement after it.
 - **Assignments are counted and compared.** `v, ok = m[k]` into variables of
@@ -1016,8 +1025,11 @@ with a field that nothing can give.
 
 - **A list that gets shorter** (`pop`, `removeAt`, `removeRange`, `retain`,
   `compactBy`, `clear`) leaves an element, and no pointer to nothing, in
-  the places that it gives up, for a second list that still has them. What
-  has a zero value leaves that, as before.
+  the places that it gives up, for a second list that still has them. So do
+  `removeRange`, `retain`, `replace`, `compact` and `compactBy` of
+  `std.slices`, which return the shorter list and leave the one they were
+  given as long as it was: go on with what they return. What has a zero value
+  leaves that, as before.
 - **These panic now.** `xs[:n]` with `n` beyond `len(xs)`, where the
   elements have no zero value, and in a generic function where they are
   of a type parameter's type: append instead of slicing up to the capacity.
