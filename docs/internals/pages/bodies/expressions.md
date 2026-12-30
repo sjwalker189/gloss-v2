@@ -139,7 +139,7 @@ convertIn(b, e, t, implicit):
             expr(b, e))
         return variantValue(b, to,
             variantOf(to, "Some"), e.pos,
-                [x])
+            [x])
     if from.option /= none and isRaw(to):
         x <- payload(from,
             variantOf(from, "Some"), 0,
@@ -152,7 +152,7 @@ convertIn(b, e, t, implicit):
         from: default(from),
         toParameter: to is TypeParam,
         identical: from = to,
-            x: expr(b, e))
+        x: expr(b, e))
 ```
 
 These are the questions of `convertIn`, in order:
@@ -219,7 +219,7 @@ as(b, pos, from, x, to):
             to.option, x)
         return variantValue(b, to,
             variantOf(to, "Some"), pos,
-                [x])
+            [x])
     return implicit(pos, from, to, x)
 ```
 
@@ -275,7 +275,7 @@ narrowedRead(b, e):
     return exprReshape(type: e.type,
         x: payload(e.narrowed,
             variantOf(e.narrowed, "Some"),
-                0,
+            0,
             x, e.pos))
 
 asked(e):
@@ -296,7 +296,7 @@ bare(b, e):
     if e.variant /= none:
         return variantValue(b,
             e.variant.type,
-                e.variant.index,
+            e.variant.index,
             e.pos, [])
     if e is NameExpr: return named(b, e)
     if e is FieldExpr: return field(b, e)
@@ -322,13 +322,13 @@ bare(b, e):
     if e is AssertExpr:
         return exprAssert(
             x: expr(b, e.value),
-                pos: e.pos,
+            pos: e.pos,
             type: typeOf(b, e),
             from: typeOf(b, e.value))
     if e is CastExpr:
         return exprGlossTransmute(
             pos: e.pos,
-                type: typeOf(b, e),
+            type: typeOf(b, e),
             x: expr(b, e.value))
     if e is ArrowFn or FnLit:
         return funcLit(b, e)
@@ -383,7 +383,7 @@ binary(b, e):
                     is Union:
             return tagTest(binaryOp(e.op),
                 typeOf(b, x), 0,
-                    expr(b, x),
+                expr(b, x),
                 e.pos)
     t <- common(b, e)
     was <- b.context
@@ -471,7 +471,7 @@ part(b, e):
     if withinLength(b, e):
         return exprGlossSliceInLen(x: x,
             pos: e.pos, from: from,
-                to: to,
+            to: to,
             limit: limit)
     return exprSlice(x: x, pos: e.pos,
         from: from, to: to, limit: limit)
@@ -564,7 +564,7 @@ variantValue(b, t, i, pos, values):
         if values[k] /= none:
             parts <- parts + inSlots(b, t,
                 v.fields[k], pos,
-                    values[k])
+                values[k])
     return exprCompLit(pos: pos, type: t,
         parts: parts)
 
@@ -643,7 +643,7 @@ list(b, e):
     t <- typeOf(b, e)
     return appended(b, e.pos, t,
         t.under.elem, none,
-            runs(e.elements))
+        runs(e.elements))
 
 runs(es):
     out <- [Run(spread: false,
@@ -697,7 +697,7 @@ tuple(b, e):
         type: t,
         parts: [Part(
             pos: e.elements[i].pos,
-                field: none,
+            field: none,
             value: conv(b, e.elements[i],
                 ts[i]))
             for i in indexes(ts)])
@@ -824,22 +824,22 @@ helperOf(t):
         if t.name[:1] = "u":
             return Helper(
                 name: "Gloss_strUint",
-                    type: "u64")
+                type: "u64")
         return Helper(
             name: "Gloss_strInt",
-                type: "i64")
+            type: "i64")
     if t.name = "bool":
         return Helper(
             name: "Gloss_strBool",
-                type: "bool")
+            type: "bool")
     if t.name = "f32":
         return Helper(
             name: "Gloss_strFloat32",
-                type: "f32")
+            type: "f32")
     if t.name = "f64":
         return Helper(
             name: "Gloss_strFloat64",
-                type: "f64")
+            type: "f64")
     return none
 ```
 

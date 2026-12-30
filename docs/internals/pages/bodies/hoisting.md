@@ -39,7 +39,7 @@ temp(b, t, n):
     b.temps <- b.temps + 1
     return Var(name: ".t" + text(b.temps),
         type: t, pos: n.pos,
-            global: false,
+        global: false,
         fixed: false)
 
 define(b, v, x):
@@ -645,7 +645,7 @@ try(b, n, r):
             bad <- partOf(t, no, a, n.pos)
         test <- tagTest("OEQ", t, no
             ?? variantOf(t, "None"), a,
-                n.pos)
+            n.pos)
     else:
         bad <- Typed(type: t, x: a)
         if t.under is Tuple:
@@ -818,9 +818,9 @@ echo(b, n):
     emit(b,
         stmtExpr(x: callTo("Gloss_echo",
         n.pos,
-            [at,
-                implicit(n.pos, t,
-                    basic("any"),
+        [at,
+            implicit(n.pos, t,
+                basic("any"),
             localOf(b, v))])))
     hold(b, n, v)
     return none

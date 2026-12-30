@@ -38,7 +38,7 @@ call(b, e):
         return cast(e.pos,
             basic("string"),
             typeOf(b, e),
-                exprConst(pos: e.pos,
+            exprConst(pos: e.pos,
                 type: basic("string"),
                 value: e.embeds))
     f <- unparen(e.callee)
@@ -149,10 +149,10 @@ receiver(b, e, s):
             and base.mode = "Variable":
         x <- exprUnaryOp(op: "OADDR",
             pos: base.pos,
-                x: expr(b, base))
+            x: expr(b, base))
         x <- implicit(base.pos,
             pointerTo(from), pointerTo(t),
-                x)
+            x)
         t <- pointerTo(t)
     else: x <- conv(b, base, t)
     how <- none
@@ -203,11 +203,11 @@ extension(b, c, f, s):
     if s.how = "address":
         x <- exprUnaryOp(op: "OADDR",
             pos: base.pos,
-                x: expr(b, base))
+            x: expr(b, base))
     else if s.how = "dereference":
         x <- exprUnaryOp(op: "ODEREF",
             pos: base.pos,
-                x: expr(b, base))
+            x: expr(b, base))
     else: x <- conv(b, base, s.type)
     return called(b, c, callee, [x])
 ```
@@ -254,7 +254,7 @@ arguments(b, c, before):
         if c.node.several and before = []:
             return several(b, c.pos,
                 types[:n],
-                    c.args[0].value)
+                c.args[0].value)
         return before
             + inOrder(b, c, types, false)
     plain <- [a for a in c.args
@@ -377,7 +377,7 @@ defaultOf(b, d, t, at):
         if d.const /= none:
             x <- exprConst(pos: at,
                 type: d.type,
-                    value: d.const)
+                value: d.const)
         else:
             x <- callTo(d.symbol, at, [])
         return as(b, at, d.type, x, t)
@@ -396,7 +396,7 @@ atOnce(b, v, ts):
     return exprCall(callee: closure(b, f,
         v.pos, "fn()" + given(ts), body),
         pos: v.pos, args: [],
-            spread: false,
+        spread: false,
         rtype: none)
 
 given(ts):
@@ -524,7 +524,7 @@ spreadLit(b, pos, t, xs):
                         to sources
             g <- Given(source:
                 len(sources) - 1,
-                    field: none)
+                field: none)
         if g /= none:
             append taking(i, f, g)
                 to taken
@@ -539,7 +539,7 @@ giver(b, xs, i, f):
         if x.spread:
             g <- fieldNamed(
                 typeOf(b, x.value),
-                    f.name)
+                f.name)
             if g /= none:
                 out <- Given(source: j,
                     field: g)
@@ -594,7 +594,7 @@ builtin(b, e):
             rtype <- result.under.elem
         return exprMake(pos: e.pos,
             type: result,
-                typePos: xs[0].pos,
+            typePos: xs[0].pos,
             sizes: [conv(b, x,
                 basic("int"))
                 for x in xs[1:]],
@@ -650,7 +650,7 @@ callTo(name, pos, args):
     return exprCall(
         callee: exprGlobal(object: name),
         pos: pos, args: args,
-            spread: false,
+        spread: false,
         rtype: none)
 
 callInstance(name, types, pos, args):
@@ -658,7 +658,7 @@ callInstance(name, types, pos, args):
         pos: pos,
         object: instance(name, types)),
         pos: pos, args: args,
-            spread: false,
+        spread: false,
         rtype: none)
 
 instance(name, types):

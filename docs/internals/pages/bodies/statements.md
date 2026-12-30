@@ -5,7 +5,7 @@ need: Required. A first version can leave out labels, `defer` with a block, and 
 chapter: 3.5
 place: 1
 
-{{dump unitform Body area :: 0000 :: _tag | stmtAssign, stmtSwitch, exprFieldVal | How the body of `area` begins in the [[unit]]: offset, bytes, field, value. A name of a variable is nowhere used. `useLocal` with 0 is `s`.}}
+{{dump unitform Body area :: 0000 :: _tag | stmtAssign, stmtSwitch, exprFieldVal | How the body of `area` begins in the [[unit]]: offset, bytes, field, value. A name stands only where a variable is declared. `useLocal` with 0 is `s`.}}
 
 The [[checker]] leaves `area` as a tree of nodes, as the program was written, with tables beside it: this name is that variable, this expression has this type. The [[back end]] takes a row of numbered elements, `stmtAssign`, `exprFieldVal` and so on, whose bytes [the page of unit codes](../ref/unit-codes.md) gives. This chapter is about the way from one to the other. Three things make it more than copying:
 
@@ -13,7 +13,7 @@ The [[checker]] leaves `area` as a tree of nodes, as the program was written, wi
 - **Everything has a type.** `total += 1` is written as an addition of two `f64`, and a value that becomes an `any` as a conversion that no one wrote.
 - **Names are gone.** A variable is a number, and the reader finds the number by counting.
 
-This page has the statements, [the next](expressions.md) the expressions, [the third](calls.md) the calls, and [the last](root.md) what is written of the package around the functions. What cannot stand inside of an expression is taken out of it [before the statement is written](hoisting.md), which is chapter [[3.6]].
+This page has the statements, [the next](expressions.md) the expressions, [the third](calls.md) the calls, and [the last](root.md) what is written of the package around the functions. What cannot stand inside of an expression is taken out of it [before the statement is written](hoisting.md).
 
 ## What the writer makes
 
@@ -113,7 +113,7 @@ writer(pos, results, around):
         captured: [], results: results,
         temps: temps, numbers: numbers,
         scope: pos, loops: [],
-            void: false,
+        void: false,
         pipe: none, context: none,
         held: [], over: [], raw: none,
         apart: none)
@@ -267,7 +267,7 @@ assign(b, s):
             for t in s.targets]
         emit(b, stmtAssign(pos: s.pos,
             to: to,
-                values: values(b, s.pos,
+            values: values(b, s.pos,
                 types, s.values)))
         return none
     t <- typeOf(b, x)
@@ -546,7 +546,7 @@ endIf(b, i, pos, c, end):
     stmts <- finish(b, i.outer)
     then <- Block(open: i.open,
         stmts: stmts,
-            close: scopeAt(b, end))
+        close: scopeAt(b, end))
     emit(b, stmtIf(open: i.open, pos: pos,
         init: [], condition: c, static: 0,
         then: then, others: []))
@@ -653,7 +653,7 @@ deferred(b, s):
         Body(stmts: x.stmts, end: n.end))
     return exprCall(callee: f, pos: s.pos,
         args: [], spread: false,
-            rtype: none)
+        rtype: none)
 ```
 
 A label can be before any statement, but the back end can only leave a loop or a switch by one. So a block with a label becomes a switch without a value, whose only case has no values and always runs. If a loop with a label hoists something, that comes before the label.

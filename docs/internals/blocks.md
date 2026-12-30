@@ -65,7 +65,8 @@ is held to is in the last column.
 | `stmts-planted` | check | a mistake in a rule of flow, and the page with the rule | `running/stmts/planted.txt`: one of 100 made bodies shows each |
 | `stmts-order` | check | variables of a package, and the order in which they are set | the pseudocode, and the program, whose values print their names |
 | `stmts-unset` | check | programs whose variable `a` needs `b`, and by what way | each is run: `a` has the value of `b` |
-| `bodies-written` | check, fence | a function `f`, with others or alone, and its body in the unit, written as text. `running/bodies/made.txt` has the declarations that it can use | the unit that the compiler writes, and the pseudocode, which `running/bodies` runs |
+| `bodies-written` | check | a function `f`, with others or alone, and its body in the unit, written as text in one line. `running/bodies/made.txt` has the declarations that it can use | the unit that the compiler writes, and the pseudocode, which `running/bodies` runs |
+| `bodies-written` | fence | such a function. What it becomes is shown below it | the same |
 | `bodies-facts` | check | the fields that the pseudocode reads of what the checker left. Several tables have each once | the pseudocode, and `running/bodies`, which makes the records |
 | `bodies-words` | check | the words that no page defines, all of them | `running/bodies/host.gl` |
 | `bodies-others` | check | the kinds of nodes that chapters 3.5 and 3.6 leave to others | the bodies of the tree |
