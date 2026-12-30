@@ -87,7 +87,6 @@ module.exports = grammar(Go, {
       [$.parameter_declaration, $._simple_type, $._expression],
       [$._expression, $.arrow_parameters],
       [$.literal_value, $.block],
-      [$.implicit_length_array_type, $.rest_pattern],
       [$._expression, $._array_length],
       [$._expression, $.array_length],
       [$._simple_type, $.union_type],

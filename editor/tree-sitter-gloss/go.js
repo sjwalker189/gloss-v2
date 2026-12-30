@@ -308,7 +308,6 @@ module.exports = grammar({
       $.pointer_type,
       $.struct_type,
       $.interface_type,
-      $.array_type,
       $.slice_type,
       prec.dynamic(3, $.map_type),
       $.channel_type,
@@ -329,20 +328,6 @@ module.exports = grammar({
     )),
 
     pointer_type: $ => prec(PREC.unary, seq('*', $._type)),
-
-    array_type: $ => prec.right(seq(
-      '[',
-      field('length', $._expression),
-      ']',
-      field('element', $._type),
-    )),
-
-    implicit_length_array_type: $ => seq(
-      '[',
-      '...',
-      ']',
-      field('element', $._type),
-    ),
 
     slice_type: $ => prec.right(seq(
       '[',
@@ -782,8 +767,6 @@ module.exports = grammar({
       field('type', choice(
         $.map_type,
         $.slice_type,
-        $.array_type,
-        $.implicit_length_array_type,
         $.struct_type,
         $._type_identifier,
         $.generic_type,
