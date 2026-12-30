@@ -433,8 +433,9 @@ made(e):
             error(e,
                 "elements of nothing", e,
                 noValue(u.elem), t)
-    if not shrunk
-            or t = basic(Invalid):
+    if not shrunk or t = basic(Invalid)
+            and x.mode not in [NoValue,
+                BuiltinMode, PkgMode]:
         return value(t)
     if x.mode /= TypeExpr
             or oneOf(t) = []
