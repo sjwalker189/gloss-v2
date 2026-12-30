@@ -14,8 +14,13 @@ A chapter teaches how a table is made and read, and a reference page has all of 
 | How does the parser choose between two readings? | [The look-ahead rules](ref/grammar-lookahead.md) |
 | Which node does this text give, and with which children? | [Node kinds](ref/node-kinds.md); [typed views](ref/node-views.md) for how the later stages read it |
 | What is this name that no file declares? | [Predeclared names and functions](ref/predeclared.md) |
+| In which type are the methods of `string` and `int`, and what is this function `Gloss_...`? | [The rest of the prelude](ref/prelude.md) |
 | May a value of this type be converted to that one, and what happens to it? | [Conversions](ref/conversions.md) |
 | When is this message given, and for which program? | [Every diagnostic](ref/diagnostics.md) |
+| Which step of the checker says it, and what does the checker keep between two steps? | [Which step says what](ref/check-steps.md) |
+| How was this written before 2027, and what is said of it now? | [Older forms, and words out of place](ref/older-forms.md) |
+| What is said of a wrong import, type or declaration, and under which name do the steps of 2.7 and 2.8 have it? | [Messages of declarations](ref/declaration-messages.md) |
+| Where does the compiler work out a declaration otherwise than these steps? | [Faults with declarations](ref/declaration-faults.md) |
 | Which text has this message about a call, and what does this word of the pseudocode on calls give? | [Messages and words of calls](ref/callsch-messages.md) |
 | What does this `@name` or `#name` do, and where may it stand? | [Attributes and # forms](ref/attributes.md) |
 | Why may one package do what another may not? | [Rules by path](ref/path-rules.md) |

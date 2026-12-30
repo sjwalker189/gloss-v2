@@ -171,8 +171,8 @@ while there is a word w:
             set it to 0
         else:
             set it to value, a decimal
-                number, or error:
-                invalid count
+                number not below 0, or
+                error: invalid count
     else:
         if there was no '=':
             if no word is left:
@@ -293,7 +293,7 @@ How a program ends is the one thing that every caller reads. These are the statu
 | --- | --- | --- |
 | `0` | `glossc`, `glossasm`, `glosslink` | it is done; warnings may have been printed |
 | `1` | `glossc parse` | a file has a syntax error, or is missing |
-| `1` | `glossc` | a flag has a value of the right kind that is not allowed, such as `-c=0`, or a file is missing that a flag or an `@` names, but for the importcfg |
+| `1` | `glossc` | a flag has a value of the right kind that is not allowed, such as `-c=0`, a file is missing that a flag or an `@` names, or a line of the importcfg is wrong |
 | `1` | `glossasm` | a file is missing, or a line of it is wrong |
 | `1` | `glosslink` | the importcfg is missing, or a line of it is wrong, or an object names a package that was not found in any archive |
 | `2` | `glossc` | the source is wrong, a source file or a package is missing, or a flag cannot be read |

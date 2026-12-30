@@ -68,7 +68,7 @@ A line break before a postfix makes no difference. White space is not looked at,
 arguments():
     m <- mark()
     take
-    with guard off:
+    with args off, guard off, header off:
         while here is not ")":
             argument()
             if here is not ",": break
@@ -110,18 +110,19 @@ Every argument gets a node `Arg`, also if it is a single name. The code that rea
 ```pseudo | What stands in square brackets after an operand. m is the mark before the operand.
 index(m):
     take
-    if here is not ":": expr()
-    if here is "]":
-        take
-        wrap(m, IndexExpr)
-        return
-    need ":"
-    if here is not "]"
-            and here is not ":":
-        expr()
-    if here is ":":
-        take
-        expr()
+    with args off, guard off, header off:
+        if here is not ":": expr()
+        if here is "]":
+            take
+            wrap(m, IndexExpr)
+            return
+        need ":"
+        if here is not "]"
+                and here is not ":":
+            expr()
+        if here is ":":
+            take
+            expr()
     need "]"
     wrap(m, SliceExpr)
 ```
@@ -172,7 +173,8 @@ atom():
             wrap(m, TypeExpr)
     else if here is "interface"
             or "struct" or "?"
-            or genericType() or channel():
+            or genericType()
+            or channelHere():
         type()
         wrap(m, TypeExpr)
     else if here is ELEMENTOPENSTART
@@ -209,7 +211,7 @@ Everything else is refused by the `need` in the last branch: a missing operand i
 parens():
     m <- mark()
     take
-    with args off, guard off:
+    with args off, guard off, header off:
         if here is ")":
             take
             wrap(m, TupleExpr)
@@ -233,7 +235,7 @@ One value without a comma is a `ParenExpr`. The parentheses have done their work
 list():
     m <- mark()
     take
-    with guard off:
+    with args off, guard off, header off:
         while here is not "]":
             spreadable()
             if here is not ",": break
@@ -244,7 +246,7 @@ list():
 object():
     m <- mark()
     take
-    with guard off:
+    with args off, guard off, header off:
         while here is not "}":
             entry()
             if here is not ",": break
@@ -280,10 +282,11 @@ entry():
 template():
     m <- mark()
     take
-    expr()
-    while here is TEMPLATEMIDDLE:
-        take
+    with args off, guard off, header off:
         expr()
+        while here is TEMPLATEMIDDLE:
+            take
+            expr()
     need TEMPLATETAIL
     wrap(m, TemplateExpr)
 ```
@@ -364,7 +367,8 @@ attribute():
 embedded():
     m <- mark()
     take
-    if here is not "}": spreadable()
+    with args off, guard off, header off:
+        if here is not "}": spreadable()
     need "}"
     wrap(m, EmbeddedExpr)
 

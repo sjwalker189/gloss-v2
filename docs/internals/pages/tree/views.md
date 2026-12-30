@@ -109,7 +109,7 @@ A field may be called `pub` or `mut`. There the parser has [renamed](builder.md#
 
 ### Constants and variables
 
-A `ConstDecl` or a `VarDecl` may have several names, `var a, b = f();`, and the word at its start may be `val`. Its names are the name tokens *before the first* `=`, without `const`, `var` and `val`. The values are the expressions after it. The type is the first type.
+A `ConstDecl` or a `VarDecl` may have several names, `var a, b = f();`, and in a function the word at its start may be `val`. Its names are the name tokens *before the first* `=`, without those of the kinds `Const`, `Var` and `Val`. It is the kind that counts, and not the text. The parser gives a word `val` the kind `Val` only where it begins a declaration, and any other `val` stays an `Ident`: `var val = 1;` declares the name `val`. The values are the expressions after it. The type is the first type.
 
 A group, `const ( A = 1; B = 2; )`, is a node of the kind `DeclGroup` whose children are the declarations, each without the word `const`. Nobody wants to deal with the group. So wherever a function gives a list of declarations or statements, for a file, for a block or for a clause of the older `switch`, the declarations of a group stand in its place. The `DeclGroup` itself is in no sum. A `pub` before the group is for all of them: a constant, a variable or a type is public if it has a `pub`, or if its parent is a `DeclGroup` that has one.
 

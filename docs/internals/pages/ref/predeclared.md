@@ -17,6 +17,8 @@ The packages of the [[base layer]], which the prelude stands on, have a smaller 
 
 The list of the prelude's names is complete, but for those that begin with `Gloss_`. The compiler writes calls of these for the forms of the language, and [[P.1]] has them.
 
+One name is missing, for it is in no scope: `None`, an `Option` without a value. The checker knows it by its text when no scope has a `None`.
+
 {{table predeclared}}
 
 ## The functions

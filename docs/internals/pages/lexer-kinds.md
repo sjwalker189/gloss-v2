@@ -164,7 +164,7 @@ Gloss has a notation for trees of user interface elements that looks like HTML: 
 | Kind | Sample | What it covers |
 |---|---|---|
 | `Error` | `$` | what no rule reads, or what is not closed; see [errors](lexer-errors.md) |
-| `EOF` | `` | nothing, at the end of every list |
+| `EOF` | | nothing, at the end of every list |
 
 ## Kinds the lexer never gives
 

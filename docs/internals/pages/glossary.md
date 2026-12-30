@@ -51,6 +51,10 @@ A term is explained in full where it first appears. This page has a short defini
 | pass | | 4.3 | One walk over a whole program or function that changes or examines one thing. |
 | checker | type checker | 2.6 | The stage that finds what each name means and what type each expression has, and refuses programs that do not fit. |
 | type | | 2.1 | What a value can be and what can be done with it. |
+| type model | | 2.1 | The records that the checker keeps for the types of a program. |
+| basic type | | 2.1 | A type that is made of no others: a number, a string, a bool. |
+| invalid type | | 2.1 | The type of an expression or a declaration that is wrong. It keeps one mistake from being reported many times. |
+| constant parameter | | 2.1 | A type parameter whose argument is a number or a bool: the `N` of `Vec<N const int>`. |
 | underlying type | | 2.1 | The type that a named type is made from: the struct behind the name `Point`. |
 | named type | | 2.1 | A type that a declaration gave a name. Two of them are different even if made alike. |
 | alias | | 2.1 | A second name for a type, which is the same type. |
@@ -61,6 +65,8 @@ A term is explained in full where it first appears. This page has a short defini
 | builtin | | 2.11 | A function that the compiler handles itself, such as `len`. |
 | identical | | 2.3 | Said of two types that are the same type, however they were written. |
 | assignable | | 2.3 | Said of a value that may stand where another type is expected, by the rules of the language. |
+| default type | | 2.3 | The type that an untyped constant gets where nothing asks for one: `int` for `1`. |
+| zero value | | 2.3 | What a variable holds that was declared without a value: 0, an empty list, `None`. A pointer has none. |
 | generic | | 2.4 | Said of a function or a type with parameters that are types. |
 | type parameter | | 2.4 | A name that stands for a type in a generic declaration. |
 | type argument | | 2.4 | The type given for a type parameter: the `int` of `List<int>`. |
@@ -71,10 +77,12 @@ A term is explained in full where it first appears. This page has a short defini
 | type inference | inference | 2.12 | Finding type arguments that a call leaves out, from its arguments and the result it is used as. |
 | unification | | 2.12 | Comparing two types part by part, and noting what each type parameter has to be for them to fit. |
 | selector | | 2.5 | What stands after a dot: a field, a method, a name of a package. |
+| lookup | | 2.5 | Finding the field or the method that a name after a dot means for a value of a type. |
 | method set | | 2.5 | The methods that can be called on a value of a type. |
 | receiver | | 2.5 | The value that a method is called on, `self` in its body. |
 | embedding | embedded field | 2.5 | A field without a name of its own, whose fields and methods can be used as if they were those of the struct around it. |
 | extension method | | 2.17 | A method declared for a type outside the type's own package. |
+| hidden name | | 2.17 | The name of a function that the compiler makes of a static function, an extension method or a default method, such as `glossStatic_Point_origin`. |
 | default method | | 2.17 | A method that an interface gives to the types that implement it and do not have their own. |
 | static function | | 2.17 | A function in an `impl` that is called on the type and not on a value. |
 | prelude | | P.1 | The package whose names every file has without importing it: `Option`, `Result`, the methods of lists. |
@@ -82,9 +90,9 @@ A term is explained in full where it first appears. This page has a short defini
 | untyped constant | | 2.9 | A constant that has a value and no type yet, and takes the type its use needs. |
 | constant folding | | 2.9 | Computing an expression of constants while the program is compiled. |
 | operand mode | mode | 2.10 | What the checker knows of an expression beside its type: a constant, a variable, a value, a type. |
+| implicit conversion | | 2.10 | A conversion that the program does not write, such as from `Shape` to `any`, or from `*T` to `?*T`. |
 | expected type | hint | 2.10 | The type that the place of an expression asks for. The checker hands it down to the expression, which may take it or not. |
 | opaque type | | 2.10 | A type whose values only its own package can make. Others can use and pass them. |
-| implicit conversion | | 2.10 | A conversion that the program does not write, such as from `T` to `Option<T>`. |
 | pattern | | 2.15 | What stands before the `=>` of a match arm. It says which values fit, and names their parts. |
 | exhaustive | | 2.15 | Said of a match whose arms leave no value out. |
 | narrowing | | 2.16 | Treating a variable as a smaller type after a test has shown that it is one. |
@@ -417,3 +425,7 @@ A term is explained in full where it first appears. This page has a short defini
 | foreign block | foreign import | 1.11 | The functions of a C library that a file declares, `foreign libc { ... }`, for a library that a foreign import names. |
 | export fn | exported function | 1.11 | A function of a Gloss program that C can call under its name. |
 | syntax error | | 1.9 | What the parser says of a file that is not of the grammar: a place and a message. |
+| computed constant | | 2.9 | A `const` whose value is worked out when the program starts, such as a list. It is a variable that nothing may change. |
+| subnormal number | denormal | 2.9 | A floating-point number near zero with fewer significant bits than the others of its type. |
+| project | | 2.7 | A directory with a `gloss.toml`, which gives it a name, `owner/name`, and lists the projects that it uses. |
+| dependency | | 2.7 | A project that another one lists in its `gloss.toml`, and whose library it may import. |

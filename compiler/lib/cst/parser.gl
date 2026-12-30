@@ -67,8 +67,8 @@ struct Parser {
 	// The labels of the statements being parsed: `break name` names one
 	// of them, or else breaks with a value.
 	labels: List<string>,
-	// Parsing the header of an if, for, switch or match: `loop {` there
-	// is a name and the block after it.
+	// Parsing the header of an if, for, switch or match, outside of
+	// brackets: `loop {` there is a name and the block after it.
 	header: bool,
 	// The same of an if or a for, outside of brackets: a `{` after a name
 	// starts the block.
@@ -91,9 +91,13 @@ struct Parser {
 	// `(x) =>` there (outside brackets) are no arrow functions.
 	guard: bool,
 
-	// Parsing a constant among type arguments (Array<T, N * 2>): a `>`
-	// closes the arguments rather than comparing.
+	// Parsing a constant among type arguments (Array<T, N * 2>), outside
+	// of brackets: a `>` closes the arguments rather than comparing.
 	inArgs: bool,
+
+	// What typeArgsAhead uses and keeps.
+	angles: List<int>,
+	angleKnown: Map<int, bool>,
 
 	// The function whose body is being parsed (its name and line), and
 	// whether a declaration at the start of a line inside it ended it
@@ -119,6 +123,14 @@ struct Parser {
 	// ---- Patterns ----
 
 	// ---- Elements ----
+}
+
+// Held is what enterBrackets turned off, for leaveBrackets.
+struct Held {
+	guard: bool,
+	blockNext: bool,
+	header: bool,
+	inArgs: bool,
 }
 
 impl Parser {
@@ -208,6 +220,15 @@ impl Parser {
 			}
 		}
 		return last;
+	}
+
+	// Raw index of the significant token before raw index i (0 if none).
+	fn prevSig(&self, i: int) int {
+		var j = i - 1;
+		for j > 0 && syntax.isTrivia(self.tokens[j].kind) {
+			j -= 1;
+		}
+		return max(j, 0);
 	}
 
 	fn kindAt(&self, i: int) syntax.TokenKind {
@@ -1588,6 +1609,21 @@ impl Parser {
 		return self.atWord("chan") && !self.newlineBeforeNth(1) && (isTypeStart(self.nth(1)) || self.nth(1) == Arrow);
 	}
 
+	// atChanValue is atChanType where a value stands. There chan may be a
+	// variable, and what can go on with one, `chan * 2`, `chan[0]`, does.
+	fn atChanValue(&self) bool {
+		if !self.atChanType() {
+			return false;
+		}
+		if !self.semis || !self.atWord("chan") {
+			return true;
+		}
+		return match self.nth(1) {
+			Mul | LParen | LBracket | Question | Coalesce => false,
+			_ => true,
+		};
+	}
+
 	fn chanType(&self) {
 		self.start(ChanType);
 		if self.atWord("send") || self.atWord("recv") {
@@ -1688,10 +1724,7 @@ impl Parser {
 					if self.text(i) == "_" {
 						return true;
 					}
-					var j = self.nextSig(i);
-					for self.kindAt(j) == Period && (self.kindAt(self.nextSig(j)) == Ident || self.kindAt(self.nextSig(j)) == TypeIdent) {
-						j = self.nextSig(self.nextSig(j));
-					}
+					val j = self.pastPath(i);
 					return self.kindAt(j) == LParen || operatorInArgs(self.kindAt(j));
 				}
 			}
@@ -1706,7 +1739,7 @@ impl Parser {
 								{
 									depth -= 1;
 									if depth == 0 {
-										return operatorInArgs(self.kindAt(self.nextSig(j))) || self.exprArgAt(self.nextSig(i));
+										return operatorInArgs(self.kindAt(self.nextSig(j))) || self.exprInParens(self.nextSig(i));
 									}
 								}
 							}
@@ -1725,85 +1758,163 @@ impl Parser {
 		}
 	}
 
+	// exprInParens is exprArgAt after a `(`, in which every operator but
+	// `|` and `<` shows an expression: those two stand in types as well.
+	fn exprInParens(&self, i: int) bool {
+		if self.exprArgAt(i) {
+			return true;
+		}
+		if self.kindAt(i) != Ident && self.kindAt(i) != TypeIdent {
+			return false;
+		}
+		val op = self.kindAt(self.pastPath(i));
+		return op != Lt && op != BitwiseOr && infixPrecedence(op) > 0;
+	}
+
+	// pastPath returns the raw index after the name at i, and the names
+	// after dots that follow it.
+	fn pastPath(&self, i: int) int {
+		var j = self.nextSig(i);
+		for self.kindAt(j) == Period && (self.kindAt(self.nextSig(j)) == Ident || self.kindAt(self.nextSig(j)) == TypeIdent) {
+			j = self.nextSig(self.nextSig(j));
+		}
+		return j;
+	}
+
 	// Whether the `<` at raw index `lt`, after a name in an expression,
 	// starts type arguments rather than a comparison: the tokens up to
 	// the matching `>` can make a list of types, and the token after it
 	// can follow an operand. So `List<int>()` and `f<T>(x)` are type
 	// arguments and `a < b && c > d` is not.
+	//
+	// A `>` or `>>` in brackets, with no `<` open in them, is an operator
+	// of a constant, Array<int, f(a >> 1)>(xs), if the name before `lt` is
+	// written as a type's. After others it shows a comparison:
+	// g(a < f(b >> 1), c > (d)) has two.
+	//
+	// One look answers for each `<` on its way, as a look from there
+	// would. A long one keeps the answers, so that the time for
+	// f(a < b, a < b, ...) doesn't grow with its square.
 	fn typeArgsAhead(&self, lt: int) bool {
-		var depth = 1;
-		var nested = 0;
+		if len(self.angleKnown) > 0 {
+			if val Some(known) = self.angleKnown.get(int(self.tokens[lt].start)) {
+				return known;
+			}
+		}
+		// The indexes of the `<`s that are open, and -1 for each open
+		// bracket.
+		self.angles = self.angles[:0];
+		self.angles.push(lt);
 		var braces = 0;
 		var prev = self.kindAt(lt);
+		var operator = 0; // where the last `>` in brackets was
 		var i = lt;
 		for {
 			prev = self.kindAt(i);
 			i = self.nextSig(i);
+			val kind = self.kindAt(i);
 			// In a struct's braces (List<struct { pub name string }>),
 			// any field.
 			if braces > 0 {
-				match self.kindAt(i) {
+				match kind {
 					LBrace => braces += 1,
 					RBrace => braces -= 1,
 					EOF => {
-						return false;
+						return self.anglesFail(lt, i);
 					}
 					_ => {},
 				}
 				continue;
 			}
-			match self.kindAt(i) {
+			val top = self.angles[len(self.angles) - 1];
+			match kind {
 				Ident | TypeIdent | Period | Comma | Mul | Fn | Interface | Struct | Int | Ellipsis | Question | Coalesce | Nil | BitwiseNot | BitwiseOr | Arrow | Unsafe | Plus | Minus | Div | Mod | BitshiftL | Char | True | False => {},
-				LParen | LBracket => nested += 1,
+				LParen | LBracket => self.angles.push(-1),
 				LBrace => {
-					{
-						if prev == Struct || prev == Interface {
-							braces += 1;
-						} else {
-							nested += 1;
-						}
+					if prev == Struct || prev == Interface {
+						braces += 1;
+					} else {
+						self.angles.push(-1);
 					}
 				}
 				RParen | RBracket | RBrace => {
-					{
-						if nested == 0 {
-							return false;
-						}
-						nested -= 1;
-					}
-				}
-				SemiColon => {
-					if nested == 0 {
+					if !self.anglesClose(lt, i) {
 						return false;
 					}
+					self.angles = self.angles[:len(self.angles) - 1];
 				}
 				// fn(size: uintptr) in List<fn(size: uintptr)>.
-				Colon => {
-					if nested == 0 {
+				SemiColon | Colon => {
+					if !self.anglesClose(lt, i) {
 						return false;
 					}
 				}
-				Lt => depth += 1,
+				Lt => self.angles.push(i),
 				Gt | BitshiftR => {
-					{
-						if self.kindAt(i) == Gt {
-							depth -= 1;
-						} else {
-							depth -= 2;
-						}
-						if depth < 0 || depth == 0 && nested != 0 {
+					if top < 0 {
+						operator = i;
+						continue;
+					}
+					var open = top;
+					if kind == BitshiftR {
+						// The first of two closes no argument list alone.
+						self.angleIs(open, false, lt, i);
+						self.angles = self.angles[:len(self.angles) - 1];
+						if len(self.angles) == 0 {
 							return false;
 						}
-						if depth == 0 {
-							return self.typeArgsFollow(i);
+						open = self.angles[len(self.angles) - 1];
+						if open < 0 {
+							// (Its second is an operator, or nothing.)
+							operator = i;
+							continue;
 						}
+					}
+					val compares = operator > open && self.kindAt(self.prevSig(open)) != TypeIdent;
+					val yes = !compares && self.typeArgsFollow(i);
+					self.angleIs(open, yes, lt, i);
+					self.angles = self.angles[:len(self.angles) - 1];
+					if len(self.angles) == 0 {
+						return yes;
 					}
 				}
 				_ => {
-					return false;
+					return self.anglesFail(lt, i);
 				}
 			}
 		}
+	}
+
+	// angleIs keeps the answer yes for the `<` open, an entry of angles,
+	// if the look from lt has come far.
+	fn angleIs(&self, open: int, yes: bool, lt: int, i: int) {
+		if i - lt > 200 {
+			self.angleKnown[int(self.tokens[open].start)] = yes;
+		}
+	}
+
+	// anglesClose drops the `<`s that are open in the innermost bracket,
+	// which hold no type arguments, and reports whether there is one.
+	fn anglesClose(&self, lt: int, i: int) bool {
+		for len(self.angles) > 0 {
+			val open = self.angles[len(self.angles) - 1];
+			if open < 0 {
+				return true;
+			}
+			self.angleIs(open, false, lt, i);
+			self.angles = self.angles[:len(self.angles) - 1];
+		}
+		return false;
+	}
+
+	// anglesFail drops them all. It returns false.
+	fn anglesFail(&self, lt: int, i: int) bool {
+		for open in self.angles {
+			if open >= 0 {
+				self.angleIs(open, false, lt, i);
+			}
+		}
+		return false;
 	}
 
 	// Whether the token after raw index i can follow type arguments in an
@@ -1833,6 +1944,10 @@ impl Parser {
 		self.blockNext = false;
 		val c = self.clause;
 		self.clause = false;
+		val a = self.inArgs;
+		self.inArgs = false;
+		val g = self.guard;
+		self.guard = false;
 		self.start(Block);
 		if self.expect(LBrace, "`{`") {
 			self.statements();
@@ -1845,6 +1960,8 @@ impl Parser {
 		self.header = h;
 		self.blockNext = b;
 		self.clause = c;
+		self.inArgs = a;
+		self.guard = g;
 	}
 
 	// clauseStatements parses the statements of a clause of a switch or a
@@ -2540,8 +2657,8 @@ impl Parser {
 			return true;
 		}
 		var depth = 0;
-		for var i = 1; ; i++ {
-			match self.nth(i) {
+		for var i = self.nthIndex(1); ; i = self.nextSig(i) {
+			match self.kindAt(i) {
 				EOF => {
 					return false;
 				}
@@ -2739,9 +2856,21 @@ impl Parser {
 		var depth = 0;
 		var i = self.nthIndex(0);
 		for {
+			val prev = self.kindAt(i);
 			i = self.nextSig(i);
 			match self.kindAt(i) {
-				LParen | LBracket | LBrace => depth += 1,
+				LBrace => {
+					if prev == Struct || prev == Interface {
+						// Its fields may have `;`s between them.
+						i = self.pastBraces(i);
+						if self.kindAt(i) == EOF {
+							return false;
+						}
+					} else {
+						depth += 1;
+					}
+				}
+				LParen | LBracket => depth += 1,
 				RBracket | RBrace => depth -= 1,
 				RParen => {
 					{
@@ -2759,6 +2888,28 @@ impl Parser {
 				_ => {},
 			}
 		}
+	}
+
+	// pastBraces returns the raw index of the `}` that closes the `{` at i,
+	// counting braces only, or of the end of the file.
+	fn pastBraces(&self, i: int) int {
+		var depth = 0;
+		for var j = i; ; j = self.nextSig(j) {
+			match self.kindAt(j) {
+				LBrace => depth += 1,
+				RBrace => {
+					depth -= 1;
+					if depth == 0 {
+						return j;
+					}
+				}
+				EOF => {
+					return j;
+				}
+				_ => {},
+			}
+		}
+		return i;
 	}
 
 	// Whether the todo at the current token is the expression todo,
@@ -2794,8 +2945,7 @@ impl Parser {
 				LBracket => {
 					{
 						// `a[i]`, `a[i:j]`, `a[:j]`, `a[i:]`, `a[i:j:k]`
-						val b = self.blockNext;
-						self.blockNext = false;
+						val h = self.enterBrackets();
 						self.bump();
 						if !self.at(Colon) {
 							self.expr();
@@ -2811,7 +2961,7 @@ impl Parser {
 							}
 						}
 						self.expect(RBracket, "`]`");
-						self.blockNext = b;
+						self.leaveBrackets(h);
 						self.startAt(cp, kind);
 						self.finish();
 						nameLike = false;
@@ -2871,14 +3021,25 @@ impl Parser {
 
 	// `(a, label: b, :c, ...xs, xs...)`
 	fn argList(&self) {
-		// (Brackets end a guard's hold on =>.)
-		val g = self.guard;
-		self.guard = false;
-		val b = self.blockNext;
-		self.blockNext = false;
+		val h = self.enterBrackets();
 		self.argList0();
-		self.guard = g;
-		self.blockNext = b;
+		self.leaveBrackets(h);
+	}
+
+	// enterBrackets turns off what holds only outside of brackets: in
+	// them a guard's `=>`, a header's `{` and a type argument's `>` mean
+	// what they do elsewhere. leaveBrackets gets back what held.
+	fn enterBrackets(&self) Held {
+		val h = Held(guard: self.guard, blockNext: self.blockNext, header: self.header, inArgs: self.inArgs);
+		self.leaveBrackets(Held(guard: false, blockNext: false, header: false, inArgs: false));
+		return h;
+	}
+
+	fn leaveBrackets(&self, h: Held) {
+		self.guard = h.guard;
+		self.blockNext = h.blockNext;
+		self.header = h.header;
+		self.inArgs = h.inArgs;
 	}
 
 	fn argList0(&self) {
@@ -2946,9 +3107,7 @@ impl Parser {
 							self.loopStmt();
 							self.finish();
 						}
-					} else if self.atChanType() {
-						self.typeExpr();
-					} else if self.atWord("map") && self.nth(1) == Lt {
+					} else if self.atChanValue() {
 						self.typeExpr();
 					} else if self.typePathAhead() {
 						self.typeExpr();
@@ -2975,8 +3134,7 @@ impl Parser {
 			TemplateHead => {
 				{
 					// `text ${e} text`
-					val b = self.blockNext;
-					self.blockNext = false;
+					val h = self.enterBrackets();
 					self.start(TemplateExpr);
 					self.bump();
 					for {
@@ -2990,7 +3148,7 @@ impl Parser {
 						}
 					}
 					self.finish();
-					self.blockNext = b;
+					self.leaveBrackets(h);
 				}
 			}
 			Switch => self.switchStmt(SwitchExpr),
@@ -3218,8 +3376,13 @@ impl Parser {
 								return false;
 							}
 							match self.kindAt(n) {
-								Ident | TypeIdent | Mul | Fn | Interface | Struct => {
+								Ident | TypeIdent | Fn | Interface | Struct => {
 									return true;
+								}
+								Mul => {
+									// [10, 20][i] * 2: today's Gloss has no
+									// such types.
+									return !self.semis;
 								}
 								LBracket => {
 									return self.bracketChainIsType(n);
@@ -3247,31 +3410,15 @@ impl Parser {
 		self.finish();
 	}
 
-	// (In parentheses a > compares: Array<int, (a > b) ...>.)
 	fn parenOrTuple(&self) {
-		val savedArgs = self.inArgs;
-		self.inArgs = false;
-		val g = self.guard;
-		self.guard = false;
-		val b = self.blockNext;
-		self.blockNext = false;
+		val h = self.enterBrackets();
 		self.parenOrTuple0();
-		self.guard = g;
-		self.blockNext = b;
-		self.inArgs = savedArgs;
+		self.leaveBrackets(h);
 	}
 
 	fn parenOrTuple0(&self) {
 		val cp = self.checkpoint();
 		self.bump();
-		// (map<K, V>)(nil), (chan T)(nil): a type, parenthesized.
-		if self.atWord("map") || self.atWord("chan") {
-			self.typeExpr();
-			self.expect(RParen, "`)`");
-			self.startAt(cp, NodeKind.ParenExpr);
-			self.finish();
-			return;
-		}
 		var kind = NodeKind.ParenExpr;
 		if self.at(RParen) {
 			kind = NodeKind.TupleExpr;
@@ -3291,14 +3438,9 @@ impl Parser {
 	}
 
 	fn listExpr(&self) {
-		// (Brackets end a guard's hold on =>.)
-		val g = self.guard;
-		self.guard = false;
-		val b = self.blockNext;
-		self.blockNext = false;
+		val h = self.enterBrackets();
 		self.listExpr0();
-		self.guard = g;
-		self.blockNext = b;
+		self.leaveBrackets(h);
 	}
 
 	fn listExpr0(&self) {
@@ -3321,14 +3463,9 @@ impl Parser {
 	// `{}`, `{f: v, ...}`, `{k: v}`, `{a, b}`, `{...x, f: v}`: an object
 	// or map literal, typed by its context.
 	fn objectExpr(&self) {
-		// (Brackets end a guard's hold on =>.)
-		val g = self.guard;
-		self.guard = false;
-		val b = self.blockNext;
-		self.blockNext = false;
+		val h = self.enterBrackets();
 		self.objectExpr0();
-		self.guard = g;
-		self.blockNext = b;
+		self.leaveBrackets(h);
 	}
 
 	fn objectExpr0(&self) {
@@ -3435,6 +3572,7 @@ impl Parser {
 		self.bump();
 		self.expr();
 		if self.expect(LBrace, "`{`") {
+			val h = self.enterBrackets();
 			for !self.at(RBrace) && !self.atEOF() {
 				if self.eat(SemiColon) {
 					continue;
@@ -3449,6 +3587,7 @@ impl Parser {
 					self.error("expected `,` after the match arm");
 				}
 			}
+			self.leaveBrackets(h);
 			self.expect(RBrace, "`}`");
 		}
 		self.finish();
@@ -3758,8 +3897,7 @@ impl Parser {
 	}
 
 	fn embeddedExpr(&self) {
-		val b = self.blockNext;
-		self.blockNext = false;
+		val h = self.enterBrackets();
 		self.start(EmbeddedExpr);
 		self.bump();
 		if !self.at(RBrace) {
@@ -3767,7 +3905,7 @@ impl Parser {
 		}
 		self.expect(RBrace, "`}`");
 		self.finish();
-		self.blockNext = b;
+		self.leaveBrackets(h);
 	}
 
 	fn closeTag(&self, open: string) {

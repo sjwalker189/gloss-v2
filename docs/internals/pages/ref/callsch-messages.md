@@ -1,7 +1,7 @@
 title: Messages and words of calls
 tab: Messages of calls
 chapter: R.5
-place: 3
+place: 6
 need: Reference. A rebuild that is to give the compiler's messages needs the first table. The words are for looking up beside the pseudocode.
 search: All messages of the Gloss checker on calls, construction, conversions, builtins, type inference and pipelines, by the names that the pseudocode uses, and the words that its pages take from other chapters.
 
