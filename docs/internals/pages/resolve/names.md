@@ -15,7 +15,7 @@ search: Which names a Gloss file knows from its imports. The page gives the tabl
 | `import std.toml.*; import std.json.*; import std.json.{Value};` | `Value` | `json.Value` |
 | `import std.toml.*; struct Value {}` | `Value` | nothing |
 
-An import does two things. It says that this package needs another one, and it gives the file names for what is in it. The path is settled by now, and the compiled package has been [[read => 3.4]]: a [scope](../ref/carriers.md) with an object for each of its names. This page is about the second thing.
+An import does two things. It says that this package needs another one, and it gives the file names for what is in it. The path is settled by now, and the compiled package has been [[read => 3.4]]: a [[scope]] with an object for each of its names. This page is about the second thing.
 
 The names go into the scope of the *file*, not into that of the package. Another file of the package that uses `toml` has to import it as well. The scope of a file lies between that of the package and the bodies of its functions, so [[a name that is looked up => 2.2]] is looked for in the function, then among the imports, then in the package.
 
@@ -175,7 +175,7 @@ Three collisions are silent, and a rebuild should report them.
 
 ## Cost, and what to leave out
 
-Reading a package's names costs time, and `std.math` has hundreds. So [its objects are made when they are asked for](../ref/carriers.md), and an import without a star asks for few. A star asks for all, which is one more reason to write few of them.
+Reading a package's names costs time, and `std.math` has hundreds. So [[its objects are made when they are asked for => 2.2]], and an import without a star asks for few. A star asks for all, which is one more reason to write few of them.
 
 A first version can do with `package` and `listed`. Then `f.star`, `f.ever` and `f.two` are not needed, and `f.listed` neither.
 

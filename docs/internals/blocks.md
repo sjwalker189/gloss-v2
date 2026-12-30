@@ -265,3 +265,16 @@ is held to is in the last column.
 | `rulesch-trace` | directive | `{{rulesch-trace FUNC PASS :: FIRST :: LAST \| CAPTION}}`: the rules that a pass applies, in their order | the second engine, whose result must be the compiler's |
 | `rulesch-tree` | directive | `{{rulesch-tree FUNC PASS \| CAPTION}}`: postorder, dominators and loops of each block | `gen/ruleschgraph.gl`, on the compiler's blocks |
 | `rulesch-set` | fence | a sparse set, changed line by line | the steps of the page |
+| `resolvepage-gives` | check | a package, with ` -- ` between its files, and what comes of it: lines as `{{dump declared}}` has them, and all that is said, or "accepted" | the checker, and the steps of chapters 2.7 and 2.8, which have to agree |
+| `resolvepage-messages` | check | the short name of a message, the message with its words in capitals to be filled in, and a sample | the checker; the packages made at random bring no message that is not there |
+| `resolvepage-binds` | check | a file, a name, and what the file's imports give it | the checker, and the steps of the page |
+| `resolvepage-fails` | check | a package, and a part of what `glossc` prints when it is run by itself, or "accepted" | `glossc` |
+| `resolvepage-boxed` | check | a program or package of the tree, and its boxed variants | the checker, for the whole library and the programs that test the compiler |
+| `resolveplaces-table` | check | a directory of the page's example, an import written there, and the import path | `gloss list`, and the steps of the page |
+| `resolveplaces-written` | check | a dotted path, and what its words say alone | the compiler's view of an import |
+| `resolveplaces-tree` | check | directories of the tree, and their import paths | `gloss list`, by way of all imports of the tree |
+| `declared` | stage | `{{dump declared [NAME ...]}}`: what a program declares, a line for each thing | the checker, and the steps of chapters 2.7 and 2.8 |
+| `outline` | stage | `{{dump outline [NAME ...]}}`: the declarations of a program as those steps see them | the parser |
+| `resolvepage-order` | fence | a package, and the order in which its types are worked out | the steps, whose result has to be the checker's |
+| `resolvepage-walk` | fence | a package, and the questions of the walk over what types hold | the steps, whose result has to be the checker's |
+| `resolvepage-given` | fence | a package, and the graph of its type parameters | the steps, whose result has to be the checker's |

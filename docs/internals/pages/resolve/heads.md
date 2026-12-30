@@ -272,7 +272,7 @@ impl(d):
         extend(base, d, H, fresh, ps, s)
 ```
 
-`impl<T> Box<T>` and `impl Box<T>` are the same by the first test. That an argument is "fresh" if no scope knows it is the compiler's way to tell a new name from a type. It [goes wrong](../ref/carriers.md) if the package has a type `T`.
+`impl<T> Box<T>` and `impl Box<T>` are the same by the first test. That an argument is "fresh" if no scope knows it is the compiler's way to tell a new name from a type. It goes wrong if the package has a type `T`: [[then `impl<T> Box<T>` is about the `Box` of this one type => 2.2]].
 
 ```pseudo | A block for a type of this package. Self and the parameters go into s.
 own(T, d, H, A, s):
@@ -401,6 +401,6 @@ Without constant parameters `generics` loses its middle, and [`constArgument`](w
 
 ## How to test your own
 
-Write out what your version has for each name of a package, in lines like those at the top of this page, and compare it with what the released compiler has for the same package. For `pub` names that is [in the export data](../pkgbits/container.md).
+Write out what your version has for each name of a package, in lines like those at the top of this page, and compare it with what the released compiler has for the same package. For `pub` names that is in the [[export data]].
 
 The site's check does so with every package of the library, of the user interface and of the compiler's front end: about 5,000 fields, 3,000 functions and 3,000 methods. Correct programs do not test the messages. So it also makes 1,500 packages at random, in which eight types, a few functions and their methods are declared with every mistake of the [table](messages.md), and compares the lines and all that is said.

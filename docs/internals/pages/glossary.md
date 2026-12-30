@@ -415,3 +415,5 @@ A term is explained in full where it first appears. This page has a short defini
 | foreign block | foreign import | 1.11 | The functions of a C library that a file declares, `foreign libc { ... }`, for a library that a foreign import names. |
 | export fn | exported function | 1.11 | A function of a Gloss program that C can call under its name. |
 | syntax error | | 1.9 | What the parser says of a file that is not of the grammar: a place and a message. |
+| project | | 2.7 | A directory with a `gloss.toml`, which gives it a name, `owner/name`, and lists the projects that it uses. |
+| dependency | | 2.7 | A project that another one lists in its `gloss.toml`, and whose library it may import. |

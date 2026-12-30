@@ -16,7 +16,7 @@ search: How Gloss finds the package that a dotted import means. The page gives t
 
 All five are written alike: words with dots between them. The first is a package of the library. The second is one of the project that the file is in, `acme/app`, and the third belongs to another project. The last two are plain directories. The import does not say which of the four it is, so somebody has to decide it.
 
-What comes out is an **import path**, a text such as `gloss/std/fmt` that names one package and no other. Everything after this page uses it: the names of symbols begin with it, and two types of the name `Shape` are different if their packages have different paths.
+What comes out is an [[import path]], a text such as `gloss/std/fmt` that names one package and no other. Everything after this page uses it: the names of symbols begin with it, and two types of the name `Shape` are different if their packages have different paths.
 
 This chapter goes from the text of a file to its declarations. This page is about paths, [the next](names.md) about the names that an import gives. Then come [the names that a package declares](order.md), [types as they are written](written.md) and [what each declaration makes](heads.md). [All messages](messages.md) are in one table at the end.
 
@@ -196,7 +196,7 @@ The checker, which comes after it, refuses `std.strings` and `std.strconv` itsel
 
 ## Who takes the steps
 
-The compiler gets one package at a time, and never looks for a file by itself. The build command takes the steps for each import and writes the results in a file, the **import configuration**:
+The compiler gets one package at a time, and never looks for a file by itself. The build command takes the steps for each import and writes the results in a file, the [[import configuration]]:
 
 ```text
 importmap fmt=gloss/std/fmt

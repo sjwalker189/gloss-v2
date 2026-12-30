@@ -7,7 +7,7 @@ search: How the Gloss checker makes the record of a type from the way it is writ
 
 {{dump outline draw Drawing in running/resolve.gl | option, name 208 | Two declarations of a small program, as the steps of these pages see them. A line has the kind of the thing, the offset where it begins, and the names in it with theirs. Behind a type stands its source. What is inside of a thing is deeper.}}
 
-A type is written with names, brackets and signs, and the tree has a node for each. This page goes from such a node to a [record](../ref/carriers.md) of the type model: `List<Shape>` becomes a `Slice` with the address of the record of `Shape`. What comes in is the node and a [scope](names.md). What goes out is a type, always. If something is wrong, that is `Invalid`, and the mistake has been reported.
+A type is written with names, brackets and signs, and the tree has a node for each. This page goes from such a node to a [[record => 2.1]] of the type model: `List<Shape>` becomes a `Slice` with the address of the record of `Shape`. What comes in is the node and a [scope](names.md). What goes out is a type, always. If something is wrong, that is `Invalid`, and the mistake has been reported.
 
 The site's check works on outlines like the one above. They hold what the parser read and nothing that it did not.
 
@@ -42,7 +42,7 @@ typeOf(t, s):
     return Invalid  -- the parser said why
 ```
 
-A part that is missing, as the `T` of `*` in a broken program, is `Invalid`. `union` is [in chapter 2.1](../ref/carriers.md), with all that it does to its members. The parts are worked out from left to right.
+A part that is missing, as the `T` of `*` in a broken program, is `Invalid`. `union` is [[in the chapter on the type model => 2.1]], with all that it does to its members. The parts are worked out from left to right.
 
 `Option` here is the prelude's own, and not whatever the name `Option` means in the file. In the prelude itself it is the one of the package.
 
@@ -133,7 +133,7 @@ instance(o, args):
 
 ### Finding the name
 
-This is [`find` of chapter 2.2](../ref/predeclared.md) for a place where a type is expected, with the names after a dot added.
+This is [[`find` of the chapter on names => 2.2]] for a place where a type is expected, with the names after a dot added.
 
 ```pseudo | What the name of a type means: an object, nothing, or refused, which has been said.
 findType(t, s):
@@ -187,7 +187,7 @@ unknown(t):
         say undefined at last
 ```
 
-"Not generic" asks for the declaration, if `o` has not been worked out: a type with a `<` after its name is generic. After `say notPubIn` the object is used all the same, so there is one message and not two.
+`universeWins` is [[a procedure of the same chapter => 2.2]]: it says yes for a `pub fn` or an overloaded name of the package that is called like a type of the language, such as `pub fn int`. "Withheld" are `uintptr`, the names for complex numbers and `new`, but for the prelude and `gloss/sys`, and `uintptr` is not if a file of the package imports `std.unsafe`. "Not generic" asks for the declaration, if `o` has not been worked out: a type with a `<` after its name is generic. After `say notPubIn` the object is used all the same, so there is one message and not two.
 
 {{check resolvepage-gives}}
 | A package | What comes of it |
@@ -381,6 +381,6 @@ The `need` in `nameType` comes later in the compiler, behind the call of `argume
 
 ## How to test your own
 
-Write `fn f(a: T) {}` with your type for `T`, and a body that uses `a` wrongly, such as `{ val x: bool = a; _ = x; }`. The message has [the text of the type](../decls/types.md) as the compiler understands it.
+Write `fn f(a: T) {}` with your type for `T`, and a body that uses `a` wrongly, such as `{ val x: bool = a; _ = x; }`. The message has [[the text of the type => 2.1]] as the compiler understands it.
 
-For whole packages, compare what comes out with the export data of the released compiler. It has every `pub` declaration, and [every type that these mention](../pkgbits/container.md).
+For whole packages, compare what comes out with the export data of the released compiler. It has every `pub` declaration, and every type that these mention.

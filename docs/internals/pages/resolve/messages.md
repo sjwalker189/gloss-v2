@@ -7,7 +7,7 @@ search: The table of the messages that the Gloss checker gives for a wrong impor
 
 The steps on the [other](names.md) [pages](order.md) of this chapter say things such as "say `notGeneric` at the last name". The word stands for a row of these tables, and the wording is here and nowhere else. What stands in capitals is filled in. A file is a sample: the compiler says just this about it, and nothing else that this chapter has.
 
-A type in a message is written by [the rules for the text of a type](../decls/types.md). In the samples the package has the name `kit`, so its type `A` is `kit.A`.
+A type in a message is written by [[the rules for the text of a type => 2.1]]. In the samples the package has the name `kit`, so its type `A` is `kit.A`.
 
 ## Imports
 

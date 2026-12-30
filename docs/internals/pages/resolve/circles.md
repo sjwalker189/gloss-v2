@@ -13,9 +13,9 @@ struct Sheet { cells: List<Sheet>, total: Expr }
 
 `struct A { a: A }` cannot exist. An `A` would have an `A` in it, which has an `A` in it, and no number is large enough for its size. `struct Sheet { cells: List<Sheet> }` can: a list is a small record with an address, and the sheets are elsewhere.
 
-`Neg(Expr)` stands between the two. In the program an expression contains an expression, by value. A compiler could refuse it and ask for a pointer. Gloss does not. It puts the payload of such a variant somewhere else by itself and keeps its address. The variant is **boxed**. Somebody has to find out which variants these are, and that is done here, together with the search for what is wrong.
+`Neg(Expr)` stands between the two. In the program an expression contains an expression, by value. A compiler could refuse it and ask for a pointer. Gloss does not. It puts the payload of such a variant somewhere else by itself and keeps its address. The variant is a [[boxed variant]]. Somebody has to find out which variants these are, and that is done here, together with the search for what is wrong.
 
-This comes [after the aliases, and again after all types](order.md#the-order). What goes out is the mark `boxed` on variants, messages, and types that have an end: where one is found that has none, a part of it is made `Invalid`. The rest of the compiler can follow any type without fear. The [layout of enums => 3.2] reads the mark, and it goes into the export data.
+This comes [after the aliases, and again after all types](order.md#the-order). What goes out is the mark `boxed` on variants, messages, and types that have an end: where one is found that has none, a part of it is made `Invalid`. The rest of the compiler can follow any type without fear. The [[layout of enums => 3.2]] reads the mark, and it goes into the export data.
 
 ## Aliases
 
@@ -54,7 +54,7 @@ The types written in `t` are the element of a `Pointer`, `Slice`, `Array` or `Ch
 
 The last one is a mistake of the compiler: [see below](#what-the-compiler-does-wrong).
 
-While the aliases are being worked out none is cut yet, and a union that has such a member must not [compare it with the others](../ref/carriers.md). So `union` asks this first:
+While the aliases are being worked out none is cut yet, and a union that has such a member must not [[compare it with the others => 2.1]]. So `union` asks this first:
 
 ```pseudo | Whether writing t out would never end. open is empty at first.
 endless(t, open):
@@ -144,7 +144,8 @@ holds(t):
         from(T)
         if t has no arguments:
             return false
-        if t is in inside: return false
+        if inside has the same type as t,
+                or 100 types: return false
         put t in inside
         r <- holds(a) for one of its
             arguments a, and holdsIn(t)
@@ -214,7 +215,7 @@ struct Node<T> { next: Link<Node<T>>, value: T }
 enum Graph { Empty, Start(Node<Graph>) }
 ```
 
-`Node<Graph>` has the argument `Graph`, which is open, so the walk looks inside. There it finds `Link<Node<Graph>>`, whose argument is `Node<Graph>`. To know whether *that* holds a `Graph` is the question being asked. The answer is no for the time being: what else it holds is found by the question that is open. With arguments that grow, `inside` would grow without end as well. Give up at a hundred, and leave the matter to [the next page](growing.md).
+`Node<Graph>` has the argument `Graph`, which is open, so the walk looks inside. There it finds `Link<Node<Graph>>`, whose argument is `Node<Graph>`. To know whether *that* holds a `Graph` is the question being asked. The answer is no for the time being: what else it holds is found by the question that is open. With arguments that grow no type is ever the same as one before. That is what the limit of a hundred is for: such a type is reported by [the search of the next page](growing.md).
 
 {{check resolvepage-gives}}
 | A package | What comes of it |
@@ -259,7 +260,7 @@ The walk from `S` finds that `Z.Node` closes the circle and boxes it. The walk f
 
 ## Cost
 
-Each declared type is walked once, and each part of it is asked once or twice. Only instances are asked again and again. The library has some two hundred instances in its fields, and all of it takes no time that can be measured.
+Each declared type is walked once, and each part of it is asked once or twice. Only instances are asked again and again.
 
 No package of the library, of the user interface or of the compiler has a boxed variant. The programs that test the compiler do, and so have the examples of the language's guide:
 
@@ -280,6 +281,32 @@ A compiler that is only given right programs needs `boxed`, and so it needs `fro
 
 ## How to test your own
 
-The size of a value shows whether a variant is boxed: `unsafe.sizeof` of an enum with one variant `Node(E, E)` is that of a tag and an address. For the messages give the compiler the package and compare the lines.
+The size of a value shows whether a variant is boxed. This program prints it for three enums:
 
-Exchange the names of your types, too. The set of boxed variants may change then, and the compiler's changes in the same way.
+```file boxed/main.gl | The sizes of enums with a boxed variant and without.
+import std.fmt;
+import std.unsafe;
+
+enum Two { Leaf, Node(Two, Two) }
+enum Three { Leaf, Node(Three, Three), Last(int) }
+enum Apart { Leaf, Node(?*Apart, ?*Apart), Last(int) }
+
+fn main() {
+	val a: Two = Leaf;
+	val b: Three = Leaf;
+	val c: Apart = Leaf;
+	fmt.println(unsafe.sizeof(a), unsafe.sizeof(b), unsafe.sizeof(c));
+}
+```
+
+```run
+gloss run boxed/main.gl
+```
+
+```output
+8 24 32
+```
+
+`Three` needs one address for its `Node`, a number for its `Last` and a tag, and `Apart` needs two addresses. `Two` is one address and nothing more, by [[a rule for enums with one variant beside an empty one => 3.2]].
+
+For the messages give the compiler the package and compare the lines. Then exchange the names of your types. The set of boxed variants may change, and the compiler's changes in the same way. The site's check does this with [packages made at random](heads.md#how-to-test-your-own), a quarter of which are made for circles: every type in them may mention every other. What the compiler does not come back from is left out there, and counted.

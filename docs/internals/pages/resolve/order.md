@@ -63,7 +63,7 @@ The constants are entered after all files have been collected, by the same `decl
 
 | Declaration | The object, and what is known of it now |
 | --- | --- |
-| `struct`, `enum`, `interface`, `type A B` | a `TypeName` with a [`Named`](../ref/carriers.md) that has neither `under` nor parameters |
+| `struct`, `enum`, `interface`, `type A B` | a `TypeName` with a [[`Named` => 2.1]] that has neither `under` nor parameters |
 | `type A = B` | a `TypeName` with an `Alias` whose `rhs` is `Invalid` |
 | `fn` | a `Func` with an empty signature |
 | `fn f = { g, h }` | an `OverloadSet` without functions |
@@ -155,7 +155,7 @@ Struct `A` has a field of the type `B`. Is it enough to know that `B` is a type?
 
 - how many type parameters it has, to know whether `B<int>` is right;
 - for an alias, what it stands for;
-- in `type A B;` what `B` is made of, because [that is what `A` is made of](../ref/carriers.md).
+- in `type A B;` what `B` is made of, because [[that is what `A` is made of => 2.1]].
 
 So the checker does not wait for the turn of `B`. It works it out as soon as its name comes up in a type, and goes on with `A` afterwards.
 
