@@ -239,11 +239,25 @@ pub fn Gloss_strBool(v: bool) string {
 pub fn Gloss_todo(msg: string) {
 	panic(msg);
 }
+
+// The back end puts code of its own in the place of these calls, where it
+// knows the type.
+@noinline
+pub fn Gloss_clone<T any>(x: T) T {
+	panic("clone in generic code");
+}
+
+@noinline
+pub fn Gloss_cmp<T any>(a: T, b: T) bool {
+	panic("matches in generic code");
+}
 ```
 
 This context is one variable for the whole program. The real one is a field of each [[task => 8.8]], which two functions of the runtime read and write. The fields are the prelude's own affair. The compiler knows only the type's name.
 
-Still missing are `Gloss_str`, `Gloss_echo`, `Gloss_clone` and `Gloss_cmp`, which take a value of any type apart and need reflection, and the texts of `f32` and of numbers without a sign.
+`Gloss_clone` and `Gloss_cmp` only have to be there. The [back end replaces the calls](hooks.md#clone-and-matches), and it finds them only if they were not copied into their callers, so `@noinline` is needed. In generic code the calls remain, and there these two give up.
+
+Still missing are `Gloss_str` and `Gloss_echo`, which take a value of any type apart and need reflection, and the texts of `f32` and of numbers without a sign.
 
 A program that uses everything on this page:
 
@@ -310,6 +324,9 @@ fn main() {
 	fmt.println(`${"abc".size()} ${xs[0].twice()} ${int.one()}`);
 	val m = {"a": 5};
 	fmt.println(`${m.get("a") ?? 0} ${m.get("b").isSome()}`);
+	val copy = clone xs;
+	xs[0] = 9;
+	fmt.println(`${copy[0]} ${matches(copy, xs)} ${matches(copy, [1, 2, 3])}`);
 }
 ```
 
@@ -333,6 +350,7 @@ b 2
 0 1 0
 3 2 1
 5 false
+1 false true
 ```
 
 34 is the sum of 0, 1, 2, 7, 8 and 0, 1, 7, 8. In the line `0 1 0` the context is 1 inside of `deeper` and in what it calls, and 0 again after it.

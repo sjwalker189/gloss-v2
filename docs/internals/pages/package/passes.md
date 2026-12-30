@@ -105,8 +105,8 @@ check(path, files):
     look for types that contain
         themselves, by names
     look at the head of each impl block,
-        and at the signatures of its
-        methods, by files
+        and enter its methods with their
+        signatures, by files
     for each impl I for T, by files:
         add I's default methods to T, and
             test that T has all of I
@@ -219,7 +219,7 @@ Where the table says *names*, `abe` in the second file comes before `zed` in the
 | 22 | structs for C | files | `extern struct Zed { a: string }` | `extern struct Zed: field a` |
 | 23 | `@linkname` | files | `@linkname("zed") fn zed();` | `@linkname is for a file` |
 
-*Found* is the order in which earlier steps came to the thing. The rows of one number are one walk: in step 3 the imports of a file come before its declarations, and both before the next file.
+*Found* is the order in which earlier steps came to the thing. The questions of steps 21 and 22 are [with the foreign code](../errors/foreign.md#what-the-checker-asks), in the order in which they are asked of one function. The rows of one number are one walk: in step 3 the imports of a file come before its declarations, and both before the next file.
 
 In a program that people write, two messages hardly ever have one place. So why does the order matter? For four reasons, and the table is a test of the third:
 

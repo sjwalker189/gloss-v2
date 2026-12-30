@@ -85,7 +85,9 @@ For `matches` the type T is that of the first value, or `any` if the program say
 
 The functions in the prelude work by reflection. They ask the value for its type while the program runs, and go through its fields. That is slow. So the back end goes through all calls, after it has copied small functions into their callers. Where T is known, it puts a function in the place of the call that it makes for this one type: a loop over the elements, a comparison for each field. [[3.28]] describes it. In generic code T is not known. The call remains there, unless all types that share the code can be copied or compared by their bytes.
 
-A first compiler can leave that out, and keep the reflection. Or it can leave out the reflection, refuse `clone` in generic code, and make the functions for each type.
+The two functions have the attribute `@noinline`, and need it. A small `Gloss_clone` without it would be copied into its callers, and the back end would find no call to replace.
+
+A first compiler can leave the replacement out, and keep the reflection. Or it can leave out the reflection, refuse `clone` in generic code, and make the functions for each type.
 
 ## The context
 
