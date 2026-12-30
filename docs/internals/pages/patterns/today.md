@@ -239,7 +239,7 @@ Two faults let an arm take a value that is not its own:
 | `u8` | `top => 1`, `_ => 2` | `44` | `1` | refused |
 
 - **The arguments of a type** in an arm are dropped, unless it is a list, a map or an array. `Box<string>` stands for the first `Box` of the union, and that is the `Box<int>`.
-- **`top` is the constant 300.** The checker goes through the declarations of a package in the order of their names, by bytes, and works a constant out when an expression asks for it. A pattern does not ask. If the constant's name comes after that of the function, its type is not known yet, and nothing is compared. The later stage cuts 300 to a byte, which is 44. A text in such a constant against a number stops the compiler.
+- **`top` is the constant 300.** The checker goes through the declarations of a package in the order of their names, by bytes, and works a constant out when an expression asks for it. A pattern does not ask. If the constant's name comes after that of the function, its type is not known yet, and nothing is compared. The later stage cuts 300 to a byte, which is 44. If the value is a text and the constant a number, the compiler stops with an internal error.
 
 ## The other faults
 

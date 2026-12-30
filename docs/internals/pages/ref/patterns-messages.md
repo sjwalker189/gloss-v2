@@ -5,7 +5,7 @@ place: 6
 need: Reference, for the pages on patterns.
 search: The texts of all messages that the Gloss checker gives about a match and its patterns, by the names that the pseudocode uses, and the words that the pages on patterns take from other chapters.
 
-The pseudocode of [the pages on patterns](../patterns/match.md) names a message and does not write it out. ‹1› is the first thing that follows the name in `error` or `say`. What is put into a hole is told [with the messages on expressions](../operands/messages.md). Six names stand there and not here: "cannot use", "cannot use, why", "undefined", "no variant", "no field" and "holds no such", with "not in package" and "not pub".
+The pseudocode of [the pages on patterns](../patterns/match.md) names a message and does not write it out. ‹1› is the first thing that follows the name in `error` or `say`. What is put into a hole is told [with the messages on expressions](../operands/messages.md). Eight names stand there and not here: "cannot use", "cannot use, why", "undefined", "no variant", "no field", "holds no such", "not in package" and "not pub".
 
 A type from a package `p` is written `p.Shape` where the pseudocode gives `t`, and `Shape` where it gives `local(t)`. In the package `main` there is no difference, since [[the name of a type => 2.1]] is written without `main`.
 
