@@ -46,8 +46,7 @@ capitals(d, what):
 declare(n, d):          -- n is a token
     if n is missing: return
     if n is "_":
-        if d is a const or var:
-            append d to blanks
+        append d to blanks
         return
     if n is "init", and d is a fn:
         append d to inits
@@ -58,6 +57,8 @@ declare(n, d):          -- n is a token
         say reserved at n, unless
             d is pub and this package
             is not main
+    if n is "init", and o is a Var:
+        say initVariable at n
     if the package has the name n:
         say declaredTwice at n
         return
@@ -74,7 +75,9 @@ The parser takes eight words of the language as the name of a function: `fn`, `i
 
 A package that keeps [Go's names](../ref/path-rules.md#kinds-of-packages) is not asked about `twoCases`, and those of them that are not of the runtime layer are not asked about `capitals` either. The place in `declaredTwice` and in `twoCases` is that of the *other* name, the one that was there before.
 
-The object that was there first stays, and the second declaration is lost: no later step looks at it. `blanks` and `inits` are for [[the bodies => 2.13]]. There may be many of both.
+The object that was there first stays, and the second declaration is lost: no later step looks at it. `blanks` and `inits` are for [[the bodies => 2.13]]. There may be many of both. A type or a function named `_` is worked out like any other, only later, for the sake of the mistakes in it.
+
+The functions `init` need no name in the package, but the program does: the linker knows the code that sets a package up by it. So a constant or a type may be named `init`, and a variable may not. A computed constant is a variable here.
 
 The constants are entered after all files have been collected, by the same `declare` in the same order. What object a constant gets [[depends on the other names => 2.9]].
 

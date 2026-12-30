@@ -633,6 +633,13 @@ it says; each is an error now, or does what docs/reference.md says.
   ends, `xs[1:2:3]`.
 - **A variant has no value of its own.** `Red = 1`, and whatever else stood
   there, was read and ignored: take it out.
+- **A name stands for one value.** `for i, i in xs` named the value only,
+  and the second field of `Move(x: int, x: int)`, a variant, could not be
+  given or matched by its name. Both are errors: give each its own name, or
+  `_`.
+- **No variable is named `init`.** `var init = 1`, or a constant that is
+  worked out as the program starts, failed inside the compiler, and is an
+  error that says so.
 - **Default values** belong to the parameters of a declared function. One
   of an arrow function, `(a: int = 3) => a`, was ignored and is an
   error. One in an interface's method is checked, and is for whoever
