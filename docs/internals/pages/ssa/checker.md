@@ -44,7 +44,7 @@ Three words are used on the whole page:
 | For the i-th way into b, which says (p, j): the j-th way out of p says (b, i) | `block pred/succ not crosslinked correctly %d:%s %d:%s` |
 | The same for each way out | `block succ/pred not crosslinked correctly %d:%s %d:%s` |
 
-The source takes the j-th entry without asking whether there are so many. If the number is far off, the compiler stops with another message.
+If there is no j-th entry, the message is the same. It then names j and p.
 
 ## Kinds of blocks
 
@@ -143,6 +143,7 @@ Only some operations are asked. These are the commonest, and those whose misuse 
 | `CondSelect`: the third argument is a `bool` | `bad arg 2 type to %s: want boolean, have %s` |
 | `AddPtr`: the first argument is a pointer or `uintptr` itself | `bad arg 0 type to %s: want ptr, have %s` |
 | `AddPtr`: the second is a whole number | `bad arg 1 type to %s: want integer, have %s` |
+| `VarDef`: `aux` is a variable | `value %v has Aux type %T, want *ir.Name` |
 | `VarDef`: the variable has a pointer in it, or its place [[may be shared => 4.21]] | `vardef must be merge candidate or have pointer type %s` |
 | `NilCheck` in a function that is scheduled: nothing uses it | `nilcheck must have 0 uses %s` |
 | and its type is `void` | `nilcheck must have void type %s` |
@@ -150,8 +151,6 @@ Only some operations are asked. These are the commonest, and those whose misuse 
 | `NilCheck` at any time: the first argument is a pointer or `uintptr` | `nilcheck must have argument of pointer type %s` |
 | and the second is a memory | `bad arg 1 type to %s: want mem, have %s` |
 | Every argument has the [size that the operation is named for](#operations-with-a-size) | `arg %d to %s (%v) should be %d bytes in size, it is %s` |
-
-The compiler takes it for granted that the `aux` of a `VarDef` is a variable, and stops with a failure of another kind if it is not. So make this a rule of its own in yours.
 
 `NilCheck` changes when values are scheduled. Before, it gives the pointer back, and who uses that pointer comes after the check. After, the order says so.
 
@@ -166,7 +165,7 @@ The last row is asked of these. N is the size in bits, and M that of the result:
 | `SignExtNtoM`, `ZeroExtNtoM` | `8`, `16`, `32` | `16`, `32`, `64`, if larger than N |
 | `TruncNtoM` | `16`, `32`, `64` | `8`, `16`, `32`, if smaller |
 
-Others with such a name are not asked: a shift, since its two arguments may have different sizes, and `LessNU` and `LeqNU`, though they could be. `mem`, flags and `void` have no size and so fit none. Keep that apart from the size 0, which an empty struct has and which the rule for `StructMake` asks about: the compiler writes the size -1000000000 for them. A pair and a list of results have none either, and there the compiler stops with a failure of another kind when it is asked. Refuse them as well.
+Others with such a name are not asked: a shift, since its two arguments may have different sizes, and `LessNU` and `LeqNU`, though they could be. `mem`, flags and `void` have no size and so fit none. Keep that apart from the size 0, which an empty struct has and which the rule for `StructMake` asks about: the compiler writes the size -1000000000 for them. A pair and a list of results have none either.
 
 ## What is referred to
 
