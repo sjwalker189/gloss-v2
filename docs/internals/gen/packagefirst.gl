@@ -1,0 +1,392 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The first step of checking a package, as pages/package/attributes.md and
+// pages/package/older.md give it: what each file is asked by itself. The
+// functions here follow the pseudocode of those pages, line for line, and
+// are compared with the compiler's on the files of the tree and on made
+// ones. They use the compiler's lexer and parser and the views
+// of its tree, and nothing of its checker.
+
+import std.cmd.glossc.ast;
+import std.cmd.glossc.check;
+import std.cmd.glossc.cst;
+import std.cmd.glossc.syntax;
+import std.fmt;
+import std.fs;
+import std.text;
+
+fn init() {
+	areas.push(Area(name: "packagefirst", whole: [
+		Whole(name: "attributes, # forms and older forms, by the pages and by the checker", covers: ["package-says"], run: packagefirstMade),
+		Whole(name: "attributes, # forms and older forms in the files of the tree", covers: ["package-says"], slow: true, run: packagefirstTree),
+	]));
+}
+
+// A PackagefirstSaid is a message, with its offset.
+struct PackagefirstSaid {
+	at: int,
+	msg: string,
+}
+
+struct PackagefirstFile {
+	path: string, // the import path of the package
+	src: string,
+	tree: *cst.Tree,
+	said: List<PackagefirstSaid> = [],
+	deprecated: Map<string, string> = {},
+	open: Map<string, bool> = {},
+	opaque: Map<string, bool> = {},
+}
+
+impl PackagefirstFile {
+	fn say(&self, at: u32, msg: string) {
+		self.said.push(PackagefirstSaid(at: int(at), msg: msg));
+	}
+}
+
+const packagefirstOfFunctions = ["noinline", "nosplit", "noescape", "norace", "nocheckptr", "systemstack", "nowritebarrier", "nowritebarrierrec", "yeswritebarrierrec", "uintptrkeepalive", "uintptrescapes", "cgo_unsafe_args", "registerparams"];
+const packagefirstLinks = ["cgo_import_dynamic", "cgo_import_static", "cgo_export_dynamic", "cgo_export_static", "cgo_ldflag", "cgo_dynamic_linker"];
+
+impl PackagefirstFile {
+	// The rules by path that this step asks.
+	fn base(self) bool { return self.path == "runtime" || self.path == "sort"; }
+	fn runtimeLayer(self) bool { return self.path == "runtime"; }
+
+	fn attributes(&self, n: cst.Node) {
+		for c in n.children() {
+			if c.kind() != cst.NodeKind.DeclAttribute {
+				self.attributes(c);
+			}
+		}
+		var seen: List<string> = [];
+		for a in n.childrenOf(cst.NodeKind.DeclAttribute) {
+			val name = a.token(syntax.TokenKind.Ident).map(t => t.text()).unwrap("");
+			val args = a.children().filter(c => ast.expr(c).isSome()).map(c => c.text().trim()).collect();
+			if seen.contains(name) && !self.base() {
+				self.say(a.start(), `@${name} is written twice: take one out`);
+			} else {
+				seen.push(name);
+				self.judge(n, a.start(), name, args);
+			}
+		}
+	}
+
+	fn judge(&self, n: cst.Node, at: u32, name: string, args: List<string>) {
+		val k = n.kind();
+		if name == "linkname" || name == "linknamestd" {
+			val member = match n.parent().map(p => p.kind()) {
+				Some(StructDecl | EnumDecl | TypeDecl | InterfaceDecl | InterfaceType | ExtendDecl) => true,
+				_ => false,
+			};
+			if k != FnDecl && k != VarDecl {
+				self.say(at, `@${name} names a function or a variable's symbol`);
+			} else if k == FnDecl && member && !self.runtimeLayer() {
+				self.say(at, `@${name} names the symbol of a function of the package, and this is a type's: declare a function, and call it from here`);
+			} else if len(args) > 1 {
+				self.say(at, `@${name} takes the symbol's name, a string, or nothing (the package's own)`);
+			} else if len(args) == 1 && !args[0].startsWith("\"") {
+				self.say(at, `@${name} takes the symbol's name as a string`);
+			}
+		} else if name == "default" {
+			if k == Variant {
+				if len(args) > 0 {
+					self.say(at, "@default on a variant takes no value: the variant is the enum's default");
+				}
+			} else if k == TypeDecl {
+				if len(args) != 1 {
+					self.say(at, "@default on a type takes its default value: @default(value)");
+				}
+			} else if k == StructDecl {
+				self.say(at, "a struct's default, T(), is its fields' default values: write them field Type = value");
+			} else {
+				self.say(at, "@default goes on an enum's variant, or on a type with its value");
+			}
+		} else if name == "deprecated" {
+			val m = if len(args) == 1 { syntax.stringValue(args[0]) } else { None };
+			if val Some(what) = m {
+				val keys = self.keys(n);
+				if len(keys) == 0 {
+					self.say(at, "@deprecated goes on a function, a method, a type, a constant or a variable");
+				}
+				for key in keys {
+					self.deprecated[key] = what;
+				}
+			} else {
+				self.say(at, `@deprecated takes what to use instead, as a string: @deprecated("use parse")`);
+			}
+		} else if name == "open" {
+			if k != StructDecl && k != EnumDecl {
+				self.say(at, "@open goes on a struct, which may then gain fields, or an enum, which may gain variants");
+			} else if len(args) > 0 {
+				self.say(at, "@open takes nothing");
+			} else if val Some(t) = packagefirstName(n) {
+				self.open[t] = true;
+			}
+		} else if packagefirstOfFunctions.contains(name) {
+			if k != FnDecl {
+				self.say(at, `@${name} is an attribute of a function`);
+			}
+			if len(args) > 0 {
+				self.say(at, `@${name} takes no arguments`);
+			}
+		} else {
+			self.say(at, `unknown attribute @${name}`);
+		}
+	}
+
+	// keys gives the names that a @deprecated before n is kept under.
+	fn keys(self, n: cst.Node) List<string> {
+		match n.kind() {
+			ConstDecl | VarDecl => return packagefirstNames(n),
+			StructDecl | EnumDecl | TypeDecl | InterfaceDecl => return packagefirstName(n).map(t => [t]).unwrap([]),
+			FnDecl => {},
+			_ => return [],
+		}
+		val name = match packagefirstName(n) {
+			Some(t) => t,
+			None => return [],
+		};
+		var p = n.parent();
+		for val Some(up) = p {
+			match up.kind() {
+				StructDecl | EnumDecl | TypeDecl | InterfaceDecl => return packagefirstName(up).map(t => [t + "·" + name]).unwrap([]),
+				ExtendDecl => {
+					if val Some(Extend(ed)) = ast.decl(up) {
+						if val Some(Name(t)) = ed.typ() {
+							val path = t.path();
+							if len(path) == 1 {
+								return [path[0].text() + "·" + name];
+							}
+						}
+					}
+					return [];
+				},
+				_ => {},
+			}
+			p = up.parent();
+		}
+		return [name];
+	}
+
+	fn forms(&self) {
+		var code = false;
+		for t in syntax.tokenize(self.src) {
+			if t.kind != Comment {
+				if t.kind != Whitespace && t.kind != EOF {
+					code = true;
+				}
+				continue;
+			}
+			val at = int(t.start);
+			val s = self.src[at:at + int(t.len)];
+			if s.startsWith("//go:build") && (at == 0 || self.src[at - 1] == '\n') {
+				self.say(t.start, `a build constraint is written #build ${s[len("//go:build"):].trim()}, not //go:build`);
+			} else if (s.startsWith("//go:") || s.startsWith("//gloss:")) && self.startsLine(at) {
+				val from = s.indexOf(":").unwrap(0) + 1;
+				var to = from;
+				for to < len(s) && (s[to] == '_' || 'a' <= s[to] && s[to] <= 'z') {
+					to++;
+				}
+				val verb = s[from:to];
+				if verb != "" {
+					val want = if packagefirstLinks.contains(verb) { `#${verb} ...` } else if verb == "linkname" || verb == "linknamestd" { `@${verb}("sym") on the declaration` } else { `@${verb}` };
+					self.say(t.start, `a //go:${verb} directive is written ${want}`);
+				}
+			} else if len(s) > 1 && s[0] == '#' && packagefirstLetter(s[1]) {
+				var to = 1;
+				for to < len(s) && (s[to] == '_' || packagefirstLetter(s[to]) || '0' <= s[to] && s[to] <= '9') {
+					to++;
+				}
+				val name = s[1:to];
+				if packagefirstLinks.contains(name) {
+					continue;
+				}
+				if name != "build" {
+					self.say(t.start, `unknown #${name}`);
+				} else if code {
+					self.say(t.start, "#build must come before the file's code");
+				} else if !self.startsLine(at) {
+					self.say(t.start, "#build must start its line");
+				}
+			}
+		}
+	}
+
+	fn startsLine(self, at: int) bool {
+		val first = if self.src.startsWith("\xef\xbb\xbf") { 3 } else { 0 };
+		var i = at - 1;
+		for i >= first && " \t\r\x0b\x0c".contains(self.src[i:i + 1]) {
+			i--;
+		}
+		return i < first || self.src[i] == '\n';
+	}
+
+	fn opaques(&self) {
+		for d in self.tree.root().children() {
+			if d.kind() != StructDecl && d.kind() != EnumDecl && d.kind() != TypeDecl || !d.hasToken(syntax.TokenKind.Opaque) {
+				continue;
+			}
+			if !d.hasToken(syntax.TokenKind.Pub) {
+				self.say(d.start(), "opaque goes on a pub type: one that isn't pub is closed to other packages already");
+			} else if d.kind() == TypeDecl && d.hasToken(syntax.TokenKind.Assign) {
+				self.say(d.start(), "an alias can't be opaque: it is the type it names; declare a new type, type T U");
+			} else if val Some(t) = packagefirstName(d) {
+				self.opaque[t] = true;
+			}
+		}
+	}
+}
+
+fn packagefirstLetter(c: u8) bool {
+	return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z';
+}
+
+// packagefirstName is the name that a declaration declares.
+fn packagefirstName(n: cst.Node) ?string {
+	return ast.declName(n).map(t => t.text());
+}
+
+// packagefirstNames are the names of a var, a val or a const.
+fn packagefirstNames(n: cst.Node) List<string> {
+	return match ast.decl(n) {
+		Some(Const(d)) => d.names().map(t => t.text()).collect(),
+		Some(Var(d)) => d.names().map(t => t.text()).collect(),
+		_ => [],
+	};
+}
+
+// packagefirstOf is all that the first step says of a file, in order, but
+// for the errors of the parser and of foreign blocks.
+fn packagefirstOf(path: string, src: string, tree: *cst.Tree) PackagefirstFile {
+	var f = PackagefirstFile(path: path, src: src, tree: tree);
+	f.attributes(tree.root());
+	f.forms();
+	f.opaques();
+	f.older();
+	return f;
+}
+
+// packagefirstIs says whether a message can come from this step. The
+// beginnings are those of every message of the functions above.
+fn packagefirstIs(msg: string) bool {
+	if regexOf(`^@\w* (is|names|takes|goes|on|is written twice)\b`).matches(msg) && !msg.contains("is for a file with import std.unsafe") {
+		return true;
+	}
+	return ["unknown attribute @", "a struct's default, T()", "unknown #", "#build must ", "a build constraint is written", "a //go:", "opaque goes on a pub type", "an alias can't be opaque", "this file ends its statements", "a method goes in an impl block", "extend T { ... } is written", "impl T: I { ... } is written", "extern goes before a struct", "foreign goes before the import", "Gloss has no mut", "nil, true and false are literals, and cannot name", "write a name's type after a colon", "each name has its own type"].any(b => msg.startsWith(b)) || msg.contains(" is written twice: take one out") || msg.contains("names a set of functions at package level: a type has no such member") || msg.contains("means nothing before an import: take it out") || msg.contains("self is a pointer to the value there, so");
+}
+
+// packagefirstCompare compares a file's first step, by the pages and by
+// the checker. It returns what differs, and the messages.
+fn packagefirstCompare(path: string, name: string, src: string) (List<string>, List<string>) {
+	val file = check.parseFile(name, src);
+	val f = packagefirstOf(path, file.src, file.tree);
+	val lines = f.said.map(m => { val p = file.pos(u32(m.at)); (p.line, p.col, m.msg) }).collect();
+	// (A place's messages keep their order: the sort is stable.)
+	val mine = lines.sortedBy((a, b) => if a.0 != b.0 { a.0 - b.0 } else { a.1 - b.1 });
+	val syntax_ = file.tree.errors().map(e => e.message).collect();
+	val made: List<(string, Map<string, string>, Map<string, bool>, Map<string, bool>)> = [];
+	val theirs = checkAlone(path, [file], packageImporter, (pkg, _, diags) => {
+		made.push((fmt.sprint(pkg.deprecated), pkg.deprecated, pkg.open, pkg.opaque));
+		return diags.filter(d => packagefirstIs(d.msg) && !syntax_.contains(d.msg)).map(d => (d.pos.line, d.pos.col, d.msg)).collect();
+	});
+	var wrong: List<string> = [];
+	if !matches(mine, theirs) {
+		wrong.push(`${name}: by the pages ${mine}, by the checker ${theirs}, of\n${src}`);
+	}
+	val m = made[0];
+	if !matches(m.1, f.deprecated) || !matches(m.2, f.open) || !matches(m.3, f.opaque) {
+		wrong.push(`${name}: the pages keep ${f.deprecated} ${f.open} ${f.opaque}, the checker ${m.1} ${m.2} ${m.3}, of\n${src}`);
+	}
+	return wrong, mine.map(l => l.2).collect();
+}
+
+// The pieces that made files are put together from.
+const packagefirstPieces = {
+	"A": ["@noinline", "@nosplit(1)", "@default", "@default(1)", "@default(1, 2)", `@deprecated("a")`, `@deprecated("b", 1)`, "@deprecated(`c`)", "@deprecated(x)", "@open", "@open(1)", "@linkname", `@linkname("a")`, `@linkname( "a" )`, "@linkname(a)", `@linkname("a", "b")`, "@linknamestd", "@linknames", "@inline", "@registerparams", "@", "", "", "", "", ""],
+	"M": ["pub", "pub", "pub opaque", "mut", "extern", "opaque", "foreign", "pub pub", "opaque pub", "extern extern", "", "", "", "", "", "", "", ""],
+	"D": ["fn a() {}", "fn b(x int) {}", "fn c(x, y: int) {}", "fn d<T any>(mut x: T) T { x }", "struct S {}", "struct S { A M x: int, A M y: int, nil: int }", "struct S { x, y: int, z int, M fn a(self) {} }", "enum E { A X, A Y(int) }", "enum E { X, fn a(self, x int) {} }", "type T int;", "type U = int;", "type V { a: int }", "type W int { M fn a(self) {} }", "interface I { A M fn a(self); }", "interface I { A M fn a(self, x int) {} fn s = { a } }", "impl S { A M fn a(self) {} A M fn b(&self, x: int) {} A fn c() {} }", "impl S { M fn a(mut self) {} fn b(mut self, x: int) {} fn t = { a } }", "impl I for S { A fn a(self) {} }", "impl p.S { A fn a(self) {} }", "impl S<int> { A fn a(self) {} }", "impl S: I { A fn a(self) {} }", "impl S: I { fn a(self) {} }", "extend S { A M fn a(self) {} }", "extend S: I { A fn a(self) {} }", "var x = 1;", "val x: int = 1;", "var x, y: int = 1, 2;", "var x int;", "const K = 1;", "const K int = 1;", "const (\nJ = 1;\nK: int = 2;\n)", "var (\nj int;\n)", "fn s = { a, b }", "import std.fmt;", "import \"fmt\";", "fn f() { val x int = 1; var y, z: int; A }", "fn g() { val h = (mut x: int, y int) => x; struct L { a int } }", "val nil = 1;"],
+	"F": ["#build linux", "#build", "#foo a", "#cgo_ldflag \"a\"", "#cgo_ldflags", "#builder", "#a1_B c", "//go:build linux", "//go:build", "//go:builder x", "//go:nosplit", "//gloss:linkname a b", "//go:linknamestd", "//go:cgo_ldflag \"x\"", "//go:Up", "//go:", "// go:nosplit", "/* #foo */", "// @open", "#é", "#embed (a)", "//go:build  a b  \r"],
+	"S": ["\n", "\n", " ", "\t", "\n  ", " ;", "\r\n", "/* a */ "],
+};
+
+// packagefirstMake puts a file together, by a table of what is drawn.
+fn packagefirstMake(r: *PackagefirstRandom) string {
+	val pick = (k: string) => { val l = packagefirstPieces[k]; l[r.below(len(l))] };
+	val fill = (s: string) => {
+		var out: List<string> = [];
+		for w in s.split(" ") {
+			out.push(if w == "A" || w == "M" { pick(w) } else { w });
+		}
+		return text.join(out, " ");
+	};
+	var src = if r.below(20) == 0 { "\xef\xbb\xbf" } else { "" };
+	for _ in 1 + r.below(4) {
+		match r.below(5) {
+			0 | 1 => src += pick("F") + if r.below(8) == 0 { " " } else { "\n" },
+			2 => src += pick("S"),
+			_ => src += fill("A A M " + pick("D")) + pick("S"),
+		}
+	}
+	return src;
+}
+
+// A PackagefirstRandom gives numbers that are the same each time.
+struct PackagefirstRandom {
+	x: u64,
+}
+
+impl PackagefirstRandom {
+	fn below(&self, n: int) int {
+		self.x ^= self.x << 13;
+		self.x ^= self.x >> 7;
+		self.x ^= self.x << 17;
+		return int(self.x % u64(n));
+	}
+}
+
+fn packagefirstMade(s: *Site) Result<List<string>, string> {
+	var r = PackagefirstRandom(88172645463325252);
+	var wrong: List<string> = [];
+	var seen: Map<string, int> = {};
+	for i in 4000 {
+		val path = ["sample", "sample", "main", "runtime", "sort"][r.below(5)];
+		val bad, said = packagefirstCompare(path, "made.gl", packagefirstMake(&r));
+		wrong.push(...bad);
+		for m in said {
+			val k = if m.startsWith("a build constraint") { "a build constraint" } else { regexOf(`@\w+|#\w+|go:\w+|fn \w+`).replace(m, "N") };
+			seen[k] = seen[k] + 1;
+		}
+		if len(wrong) > 5 {
+			return Ok(wrong);
+		}
+	}
+	// Every message of the step has to be among them.
+	if len(seen) < 49 {
+		wrong.push(`the made files have only ${len(seen)} messages: ${text.join(seen.keys().collect().sortedBy(text.compare), "\n")}`);
+	}
+	return Ok(wrong);
+}
+
+fn packagefirstTree(s: *Site) Result<List<string>, string> {
+	var wrong: List<string> = [];
+	var n = 0;
+	for dir in ["compiler/tests", "std/lib", "runtime/lib"] {
+		for p in glossFiles(fs.join(s.root, dir)) {
+			val src = fs.readText(p).unwrap("");
+			if !src.contains("@") && !src.contains("#") && !src.contains("//go:") && !src.contains("mut") && dir != "compiler/tests" {
+				continue;
+			}
+			val bad, said = packagefirstCompare(if dir == "runtime/lib" { "runtime" } else { "sample" }, fs.relative(s.root, p).unwrap(""), src);
+			wrong.push(...bad.map(b => b[:min(len(b), 600)]).collect());
+			n += len(said);
+		}
+	}
+	if n < 30 {
+		wrong.push(`the files of the tree have only ${n} messages of the first step`);
+	}
+	return Ok(wrong);
+}
