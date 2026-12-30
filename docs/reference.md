@@ -2030,8 +2030,8 @@ A `var` with a type and no value holds the zero value
 ([Zero values](#zero-values)).
 
 Several names take several values, or the elements of one tuple, such
-as the results of a call. Each `val` and `var` in a function is written by
-itself: a group, `var ( a = 1; b = 2; );`, is for package level.
+as the results of a call. No two of them are the same, but for `_`.
+Each `val` and `var` in a function is written by itself: a group, `var ( a = 1; b = 2; );`, is for package level.
 
 A `val` whose value is a constant expression is itself a constant: it
 may give an array its length. One whose address the function takes, by
