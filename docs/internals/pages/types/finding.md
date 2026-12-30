@@ -208,6 +208,9 @@ A package may declare what it likes. A private function `len` hides the `len` of
 | `pub fn max(a: int, b: int) string { "" } fn f() { val x = max(1, 2); _ = x; }` | `x` | `untyped int` |
 | `pub fn close() string { "" } fn f() { val x = close(); _ = x; }` | `x` | `string` |
 | `pub fn new() string { "" } fn f() { val x = new(); _ = x; }` | `x` | `string` |
+| `pub fn uintptr() string { "" } fn f() { val x = uintptr(); _ = x; }` | `x` | `string` |
+| `import std.unsafe; pub fn uintptr() string { "" } fn f() { val x = uintptr(3); _ = x; }` | `x` | `uintptr` |
+| `pub struct len { a: string } fn f(x: len) { val y = x.a; _ = y; }` | `y` | `string` |
 | `pub struct int { a: string } fn f(x: int) { val y = x.a; _ = y; }` | `y` | `string` |
 
 So one more question follows if `lookupParent` returns the package's scope:
@@ -343,4 +346,4 @@ Ask for each name in a program where it is declared, and compare. The compiler h
 
 The rules of this page are in the site's check as a program. It makes an outline like the ones above of each file of thirteen packages, among them the prelude, `std.http`, `std.c` and the checker itself, finds the declaration of each name by the steps given here, and compares it with the checker's tables. That is more than fifty thousand names.
 
-Real programs avoid the hard cases, because their authors avoid confusion. So it makes programs too, by the hundred, with ten names for everything: a type, a function, a parameter and a variable are all called `a`, and one is inside the other. Most of these programs are wrong, because a type stands where a value should. That does no harm, for the names are looked up all the same. The steps of this page were changed in the check, one at a time, and it noticed each of them.
+Real programs avoid the hard cases, because their authors avoid confusion. So it makes programs too, by the hundred, with a dozen names for everything: a type, a function, a parameter and a variable are all called `a`, and one is inside the other. Most of these programs are wrong, because a type stands where a value should. That does no harm, for the names are looked up all the same. The steps of this page were changed in the check, one at a time, and it noticed each of them.

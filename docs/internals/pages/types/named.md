@@ -126,7 +126,7 @@ In the body of a generic function `T` is a type like others: a value can have it
 | Field | Meaning |
 | --- | --- |
 | `obj` | the name, with its package and its place |
-| `index` | which of the parameters it is, from 0. A method of a generic type counts its own from 0 |
+| `index` | which of the parameters it is, from 0. A method of a generic type counts its own from 0. In a [hidden function](objects.md#hidden-functions) they follow those of the `impl`, and the numbers go on |
 | `constraint` | an interface, or a union, that says what can be done with a value |
 | `constOf` | for a constant parameter the type of the constant, `int` or `bool`. Else nothing |
 
