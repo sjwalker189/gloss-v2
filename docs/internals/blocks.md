@@ -242,7 +242,7 @@ is held to is in the last column.
 | `package-functions` | check | the attributes that only functions have, in one cell | the checker's list, and that of the pages' program |
 | `package-judges` | check | an attribute, a condition, and what is said | the messages of the pages' program, which is compared with the checker |
 | `package-lacks` | check | a prelude, a file, and what the compiler says of it with that prelude | `glossc`, run on both |
-| `package-late` | check | a question that the checker puts off, a file, and what is said of it | the checker, and the number of such places in its source |
+| `package-late` | check | a question that the checker puts off, a file, and what is said of it | the checker, the number of such places in its source, and the order of the answers |
 | `package-links` | check | the `#` forms that go to the linker, in one cell | as `package-functions` |
 | `package-older` | check | a kind of node, a condition, a place, and what is said | as `package-judges` |
 | `package-order` | check | a step of the checker, what it goes by, a file that is wrong there, and what is said | the checker: every two rows are put at one place of two files with one name, and the first message is that of the earlier step |

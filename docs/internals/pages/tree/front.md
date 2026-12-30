@@ -288,7 +288,7 @@ The checker returns a finished list. The front end prints a line for each entry:
 - `FILE:LINE:COLUMN: TEXT` for an error, and `FILE:LINE:COLUMN: warning: TEXT` for a warning. `FILE` is the name as it was given on the command line. Lines and columns count from 1, and columns count bytes.
 - An entry without a place, for the whole package, has `-` in place of `FILE:LINE:COLUMN`. Its file counts as the empty name, so it comes first.
 - `TEXT` is one line. If it has a line feed in it, because it quotes a piece of source, each run of white space in it becomes one space.
-- The list is sorted by the name of the file, byte by byte, then by line, then by column. Entries of one place stay in the order in which they were found, so the sort has to be a stable one. The order of the files on the command line has no influence: `./use.gl` comes before `bad.gl`, because `.` is less than `b`.
+- The list is sorted by the name of the file, byte by byte, then by line, then by column. Entries of one place stay in the order in which they were found, so the sort has to be a stable one. The order of the files on the command line is not the order of the list: `./use.gl` comes before `bad.gl`, because `.` is less than `b`. It does decide what a few of the messages say, and [the steps of the checker](../package/passes.md#what-the-order-of-the-files-decides) have the cases.
 - An entry that only the author of the package can act on is marked as such. With `-dependency` it is left out. All of these are warnings.
 - One error is enough for the status 2. Warnings alone leave the status to the back end.
 

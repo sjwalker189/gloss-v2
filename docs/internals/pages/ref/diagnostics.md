@@ -1,6 +1,7 @@
 title: Every diagnostic
 tab: Every diagnostic
 chapter: R.5
+place: 1
 need: Reference. The messages are read from the compiler's source each time the site is made, and the samples are run; what a message holds the program to is written by hand.
 search: Every message of the parser and the checker of Gloss, with the errors for older forms of the language. For each it gives the text with its holes, the rule, a sample that the compiler was run on, the place and the full text of the message there, and the function that reports it.
 
@@ -27,6 +28,8 @@ One mistake should give one message. The parser has two rules for this. An error
 The checker gives a type that it could not work out the type `Invalid`, and says nothing of a value of that type. It looks for cycles between the initial values of variables only when it has found nothing else.
 
 ## How to read the table
+
+[Another page](check-steps.md) says which step of the checker a message is of.
 
 What stands between ‹ and › in a message is a **hole**, which is filled in when the message is made. It shows what the source fills in: ‹x.typ› is the type of `x`, and ‹name› a name of the program. There are three more kinds of hole.
 

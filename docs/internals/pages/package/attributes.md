@@ -14,7 +14,7 @@ fn area(s: Shape) f64 {
 
 `@noinline` is a wish: `area` is not to be copied into the functions that call it. To the parser an [[attribute]] is an `@`, a name, and perhaps something in parentheses. It takes any name before any declaration. So `@noinlin` is read without a word, and if nobody looked further the wish would be lost, and nobody would be told. Somebody has to know all the names, and what each may stand on.
 
-That is asked in the first step of [checking a package](passes.md#the-steps), of one file at a time and before any name of the program is known. It asks three things, in this order: what the attributes are, what the lines are that begin with a `#`, and where the word `opaque` stands. A fourth, about forms of older Gloss, has [a page of its own](older.md).
+That is asked in the first step of [checking a package](passes.md#the-steps), of one file at a time and before any name of the program is known. It asks three things, in this order: what the attributes are, what the lines are that begin with a `#`, and where the word `opaque` stands. A fourth, about forms of older Gloss, has [a page of its own](../ref/older-forms.md) among the references.
 
 What comes in is the file's text and its [tree](../tree/tree.md). What goes out is messages, and three tables of the package: the names that are deprecated, open and opaque.
 
@@ -63,7 +63,7 @@ It does not matter that the inner declarations are judged first. The messages ar
 | | it is a `TypeDecl`, and the arguments are not exactly one | `@default on a type takes its default value: @default(value)` |
 | | it is a `StructDecl` | `a struct's default, T(), is its fields' default values: write them field Type = value` |
 | | it is anything else but a `Variant` and a `TypeDecl` | `@default goes on an enum's variant, or on a type with its value` |
-| `@deprecated` | the arguments are not exactly one, or it is no string that [has a value](../lexer-strings.md) | `@deprecated takes what to use instead, as a string: @deprecated("use parse")` |
+| `@deprecated` | the arguments are not exactly one, or `stringOf` gives none for it | `@deprecated takes what to use instead, as a string: @deprecated("use parse")` |
 | | `n` declares no name that is kept, see below | `@deprecated goes on a function, a method, a type, a constant or a variable` |
 | `@open` | `n` is neither a `StructDecl` nor an `EnumDecl` | `@open goes on a struct, which may then gain fields, or an enum, which may gain variants` |
 | | there is an argument | `@open takes nothing` |
@@ -81,7 +81,30 @@ NAME is the name as it was written. The thirteen are
 
 A **member** is a function whose parent in the tree is one of these: `StructDecl`, `EnumDecl`, `TypeDecl`, `InterfaceDecl`, `InterfaceType`, `ExtendDecl`. The last is an `impl` block. So a static function is a member too.
 
-Empty parentheses are no argument: `@nosplit()` is accepted. An argument is not worked out. `@linkname("a" + "b")` begins with a quote and passes, and `@default(f())` passes here, for the value of a `@default` is looked at with the bodies, in step 18. The string of a `@deprecated` is the one that is needed now. It is the value of a single string token, in double quotes or in backquotes, with its escapes replaced.
+Empty parentheses are no argument: `@nosplit()` is accepted. An argument is not worked out. `@linkname("a" + "b")` begins with a quote and passes, and `@default(f())` passes here, for the value of a `@default` is looked at with the bodies, in step 18.
+
+Only the string of a `@deprecated` is needed now. It is made from the text of the argument, without the white space and the comments around it:
+
+```pseudo | The string that a @deprecated keeps, or none. T is the text of its argument.
+stringOf(T):
+    if T has less than two bytes, or its
+            first is not its last:
+        return none
+    S <- T without these two bytes
+    if T begins with a backquote:
+        put "${" in the place of each
+            "\${" in S, and then take out
+            all carriage returns
+        return S
+    if T does not begin with a '"', or S
+            has a '"' with no '\' before
+            it that begins an escape, or
+            an escape that is none:
+        return none
+    return S with its escapes replaced
+```
+
+[The page on strings](../lexer-strings.md) has the escapes. `stringOf` looks at a text and not at a token, and that is a small mistake of the compiler. The template `` `use ${x}` `` is taken for the string `use ${x}`, and `` `a` + `b` `` for the string `` a` + `b ``. With double quotes the same is refused. A rebuild should ask for a literal with a single token.
 
 An `OverloadDecl`, `fn show = { a, b };`, is no `FnDecl`. No attribute may stand on it.
 
@@ -115,30 +138,40 @@ The test is on the beginning of the name, so that it catches `@linknamestd`. It 
 `@deprecated("use parse")` does nothing to the package itself. Whoever uses the name in *another* package is warned. So the name has to be written down in a way that a use can look up. The package has a table for it, from a key to the text. For a method the key is the name of the type, a `·` and the name of the method, so that a method `size` and a function `size` are two things.
 
 ```pseudo | The keys for the declaration n, none if it cannot be deprecated.
+nameOf(n):
+    the first direct token of n that is an
+        Ident or a TypeIdent, or none
+
 keys(n):
     if n is a ConstDecl or VarDecl:
         return each name that it declares
     if n is a StructDecl, EnumDecl,
             TypeDecl or InterfaceDecl:
-        return its name
-    if n is no FnDecl, or has no name:
+        return nameOf(n), if there is one
+    if n is no FnDecl, or nameOf(n) is
+            none:
         return nothing
     p <- the parent of n
     while p is there:
         if p is a StructDecl, EnumDecl,
                 TypeDecl or InterfaceDecl:
-            return p's name + "·" + n's
+            if nameOf(p) is none:
+                return nothing
+            return nameOf(p) + "·" +
+                nameOf(n)
         if p is an ExtendDecl:
             T <- the type that it is for
             if T is a NameType with one
                     word:
-                return T + "·" + n's name
+                return T + "·" + nameOf(n)
             return nothing
         p <- the parent of p
-    return n's name
+    return nameOf(n)
 ```
 
-The names that a node declares, and the type that a block is for, are given by [the views](../ref/node-views.md#the-functions): `names` of a constant or a variable, `typ` of an `ExtendDecl`, and else the first name of the node. A word of a `NameType` is a token `Ident` or `TypeIdent`, so `kit.S` has two. The arguments in `Stack<T>` are nodes, and do not count.
+[The views](../ref/node-views.md#the-functions) give the names that a constant or a variable declares, `ValueDecl.names`, and the type that a block is for, `ExtendDecl.typ`. A word of a `NameType` is a token `Ident` or `TypeIdent`, so `kit.S` has two. The arguments in `Stack<T>` are nodes, and do not count.
+
+`nameOf` is not `FnDecl.name`. A function may be named by a word of the language, `fn default()`, and then its token is no `Ident`. So such a function has no key, and the compiler refuses its `@deprecated` as if it stood on something else. That is a mistake too: a rebuild should take [the name that the view gives](../tree/views.md#how-a-part-is-found).
 
 If `keys` gives something, each key gets the text, and a later text for the same key takes the place of the older one. `const ( A = 1; B = 2; )` is a node that holds two `ConstDecl`s. It declares no name itself, so an attribute before it is refused, and one before each constant in it is not.
 
@@ -167,7 +200,7 @@ forms(src):
                 is a line feed:
             E <- T behind these ten bytes,
                 without white space at
-                its two ends
+                its two ends, by Unicode
             say at t: "a build constraint
                 is written #build E, not
                 //go:build"
@@ -224,6 +257,7 @@ W, what should have been written, is `#V ...` if V is one of the six, `@V("sym")
 - `code` is set by every token but white space and comments, so a lone `;` counts.
 - A block comment is a comment, and its text begins with `/*`. So nothing in it is a form.
 - `T` goes to the end of the line, without the line feed. A carriage return before the line feed belongs to it, and is taken off as white space.
+- White space of E is that of [the messages](passes.md#sorted-and-on-one-line), so a no-break space goes too. That of `startsLine` is the five bytes in the box.
 - The six may stand anywhere in the file. An `#embed(` is no comment, and never comes here. With a space before the parenthesis it is one, and gives `unknown #embed`.
 
 The test for `//go:build` is not `startsLine`. It wants the very first byte of the line. So an indented one falls to the next case, whose message proposes an attribute `@build`, which does not exist. A `//go:builder` is taken for a build constraint `er`. Both are small mistakes of the compiler. The better test is `startsLine`, and a white space or the end behind the word.
@@ -238,6 +272,7 @@ The test for `//go:build` is not `startsLine`. It wants the very first byte of t
 | `kit` | `@noinline @noinline("a") @odd fn f() {}` | `a.gl:1:11: @noinline is written twice: take one out` `a.gl:1:26: unknown attribute @odd` |
 | `kit` | `@nosplit("a") struct S {}` | `a.gl:1:1: @nosplit is an attribute of a function` `a.gl:1:1: @nosplit takes no arguments` |
 | `kit` | `@linknames fn f() {}` | `a.gl:1:1: unknown attribute @linknames` `a.gl:1:1: @linknames is for a file with import std.unsafe;, since nothing checks that the symbol is what the declaration says` |
+| `kit` | `@deprecated("a") fn default() {}` | `a.gl:1:1: @deprecated goes on a function, a method, a type, a constant or a variable` |
 | `kit` | `@deprecated("a") const (\nA = 1;\n)` | `a.gl:1:1: @deprecated goes on a function, a method, a type, a constant or a variable` |
 | `runtime` | `package runtime; @nosplit @nosplit fn f() {}` | accepted |
 
@@ -290,4 +325,4 @@ An attribute that is not known is an error and not a warning. A misspelled `@nos
 
 For each attribute, put it before each kind of declaration, without an argument, with a string and with a number. Compare with [the table of attributes](../ref/attributes.md#attributes). Then draw files from pieces: an attribute or two, a modifier, a declaration, a comment with a form, white space of all sorts, a byte order mark at the start. Compare the messages with those that the compiler gives when you call it by hand, and compare the three tables through what an importing package is told.
 
-The site's check does so. It has the steps of this page and of [the next](older.md) as a program, and compares it with the checker on four thousand such files and on the files of the tree that have an attribute or a form.
+The site's check does so. It has the steps of this page and of [the one on older forms](../ref/older-forms.md) as a program, and compares it with the checker on four thousand such files and on the files of the tree that have an attribute or a form.

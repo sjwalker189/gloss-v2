@@ -3,7 +3,7 @@ tab: Steps of checking
 chapter: 2.6
 place: 1
 need: Required. The step for older forms, the questions about C and the warnings can be left out at first.
-search: The order in which the Gloss checker goes through a package. It gives what comes in and what goes out, the steps as pseudocode, what each goes through and in which order, a table of samples that proves the order, why the steps stand so, how a mistake is kept from being reported many times, and how the messages are sorted.
+search: The order in which the Gloss checker goes through a package. It gives what comes in and what goes out, what the order of the files decides, the steps as pseudocode, how names are entered, a table of samples that proves the order, why the steps stand so, how a mistake is kept from being reported many times, and how the messages are sorted.
 
 {{check package-says}}
 | Package | Files | All that is said, in this order |
@@ -20,24 +20,13 @@ This page has the list of these steps and their order. What happens inside most 
 
 The [front end](../tree/front.md) calls the checker once, with three things: the [[import path]] of the package, its files, and the [[importer => 3.4]], which reads compiled packages. A file has been parsed before, and is this record:
 
-{{check fields compiler/lib/check/check.gl File}}
-| Field | What it holds | Filled |
-| --- | --- | --- |
-| `name` | the name as it was given on the command line. Every message begins with it | before |
-| `dir` | the name without its last part. Older relative imports are looked for from there | before |
-| `src` | the text that was parsed. It is the file's, unless there was [foreign code](../errors/foreign.md) in it | before |
-| `tree` | the [tree](../tree/tree.md), with the errors of the lexer and the parser | before |
-| `root` | the [view](../ref/node-views.md) of the root | before |
-| `lines` | the offsets in `src` at which lines begin: 0, and the offset after each line feed | before |
-| `rewrite` | what was put into the lines of `src`, from which a column is found | before |
-| `scope` | the names of the file's imports. It is new and empty at first | step 3 |
-| `importsUnsafe` | whether the file imports `std.unsafe` | step 3 |
-| `foreign` | the functions of its foreign blocks, by name | before |
-| `exports` | the names of its `export fn`s | before |
-| `foreignErrors` | what is wrong with the foreign blocks, each with its offset | before |
-| `ambiguous` | names that two imports with `.*` both have, with the two packages | step 3 |
-| `dottedPkgs` | the names of imported packages, for a warning about a variable that hides one | step 3 |
-| `lost` | names that an import of older Gloss would have given | step 3 |
+| Of the file | What it holds |
+| --- | --- |
+| its name | as it was given on the command line. Every message begins with it |
+| the text | what was parsed, the tree with the errors of the lexer and the parser, and the offsets at which lines begin |
+| the names of its imports | a scope of its own. It is empty until step 3 |
+
+It has a few fields more, and [the reference page](../ref/check-steps.md#the-record-of-a-file) has all of them with the step that fills each.
 
 Three things come out:
 
@@ -60,7 +49,20 @@ packageName(path, files):
         last '/', with '_' for each '-'
 ```
 
-The order of the files is that of the command line. `gloss build` gives them sorted by name.
+### What the order of the files decides
+
+The files are taken in the order of the command line, in every step that goes "in order of files". `gloss build` gives them sorted by name. Who calls the compiler by hand decides it, and it shows in these places:
+
+{{check package-says}}
+| Package | Files | All that is said, in this order |
+| --- | --- | --- |
+| `main` | `b.gl`: `fn show() {}` `a.gl`: `fn show() {}` | `a.gl:1:4: show redeclared in this package (other declaration at b.gl:1:4)` `b.gl:1:1: function main is undeclared in the main package` |
+| `main` | `a.gl`: `fn show() {}` `b.gl`: `fn show() {}` | `a.gl:1:1: function main is undeclared in the main package` `b.gl:1:4: show redeclared in this package (other declaration at a.gl:1:4)` |
+
+- The second declaration of a name is the wrong one, and the first is kept.
+- That `main` is missing is said of the first file.
+- The name of the package is that of the first package clause.
+- The program does things in this order too. The functions `init` run by files, and so are variables set whose values do not need one another.
 
 ## The steps
 
@@ -85,15 +87,17 @@ check(path, files):
     for each file, in order:
         enter the names of its imports
             in the scope of the file
-        enter what it declares in the
-            package's scope, but not the
-            constants
+        for each declaration d, from the
+                top down:
+            declare(f, d)
     -- 4
     warn of each pub function or type
         with the name of one of the
         language, in any order
     -- 5
-    enter the constants, by files
+    for each constant of the list for
+            this step, with its file f:
+        enter(f, its name)
     take from the files' scopes each name
         that an import with .* gave, and
         that the package declares itself
@@ -142,6 +146,58 @@ check(path, files):
     sort said; make each text one line
 ```
 
+Steps 3 and 5 put the names into the scope of the package:
+
+```pseudo | Entering names. The lists are of the package, and empty at first. What is said is said at the name.
+declare(f, d):
+    if d is an impl block:
+        put it on the list for step 10
+        return
+    if d is a const:
+        for each name N of d, in order:
+            capital(d, N)
+        put the names of d, with f, on the
+            list for step 5
+        return
+    for each name N of d, in order:
+        if d is a var:
+            capital(d, N)
+        enter(f, N)
+
+capital(d, N):
+    if d is pub, and N begins with one of
+            a to z:
+        say "name the pub WHAT N2:
+            constants and package
+            variables start with a capital
+            letter"
+
+enter(f, N):
+    if N is "_":
+        if it is of a var or a const:
+            put it on the list for step 14
+        return
+    if N is "init", and of an fn:
+        put it on the list for step 13
+        return
+    if the scope of the package has an N:
+        say "N redeclared in this package
+            (other declaration at PLACE)"
+        return
+    put N in the scope
+    if it would have the name of another
+            for the linker:
+        say "N and M differ only in the
+            case of the first letter, and
+            K is pub: name one of them
+            otherwise (other declaration
+            at PLACE)"
+```
+
+WHAT is `constant` or `variable`, and N2 is N with a capital. PLACE is that of the first declaration, `FILE:LINE:COLUMN`, with the last part of the file's name only. For [the linker](../ref/carriers.md#how-a-name-is-spelled) a `pub fn div` is called `Div`. So beside a function or a set K that is `pub` and begins with a small letter, there may be no M that is the same but for a capital, unless M is a type.
+
+So a constant that is `pub` and has a small letter is told of it in step 3, before it is entered in step 5. In the list for step 14 all variables `_` come before the constants `_`.
+
 The bodies have an order of their own, and it is not the one a reader would guess:
 
 ```pseudo | Steps 13 to 18.
@@ -150,12 +206,14 @@ bodies():
     for each fn init, by files:
         its signature, and its body
     -- 14
-    for each var _ = v, by files:
+    for each var _ = v, by files, and then
+            each const _ = v, by files:
         its type, and the value v
     -- 15
     for each default method of an
-            interface, by the names of
-            the interfaces:
+            interface, in the order in
+            which step 8 worked out the
+            interfaces:
         its body
     -- 16
     for each impl block, by files:
@@ -245,15 +303,17 @@ In a program that people write, two messages hardly ever have one place. So why 
 `Map<K, int>` asks whether two values of `K` can be compared, and if `K` is a struct, the answer depends on its fields. They may not be known when the map is met, in step 8 or even in step 6. The checker does not try to be clever about it. It puts the question on a list, and goes on as if the answer were yes. Step 20 goes through the list. These are all questions that wait:
 
 {{check package-late}}
-| The question | A file for which the answer is bad | What is said |
-| --- | --- | --- |
-| can the key of a map be compared? | `fn f(m: Map<K, int>) {} struct K { a: List<int> }` | `cannot be a map's key` |
-| do type arguments satisfy the constraints? | `fn f(b: Box<S>) {} struct Box<T comparable> {} struct S { a: List<int> }` | `is not comparable` |
-| is an array too large for the machine? | `fn f(a: Array<S, 4611686018427387904>) {} struct S { a: i64 }` | `is larger than the address space` |
-| is a struct that has arrays too large? | `struct S { a: Array<i64, 100000000000000>, b: Array<i64, 100000000000000> }` | `struct S is larger than the address space` |
-| has a type with a method `String` one named `string` too? | `struct S {} impl S { pub fn String(self) string { "" } }` | `String is not the method fmt and ${} call` |
+| The question | A file for which the answer is bad | What is said | It is put |
+| --- | --- | --- | --- |
+| can the key of a map be compared? | `fn f(m: Map<K, int>) {} struct K { a: List<int> }` | `cannot be a map's key` | wherever a type `Map<K, V>` is read |
+| do type arguments satisfy the constraints? | `fn f(b: Box<S>) {} struct Box<T comparable> {} struct S { a: List<int> }` | `is not comparable` | wherever type arguments are given |
+| is an array too large for the machine? | `fn f(a: Array<S, 4611686018427387904>) {} struct S { a: i64 }` | `is larger than the address space` | wherever a type `Array<T, N>` is read |
+| is a struct that has arrays too large? | `struct S { a: Array<i64, 100000000000000>, b: Array<i64, 100000000000000> }` | `struct S is larger than the address space` | step 8, when the fields of the struct are known |
+| has a type with a method `String` one named `string` too? | `struct S {} impl S { pub fn String(self) string { "" } }` | `String is not the method fmt and ${} call` | step 10, when the method is added |
 
-Each question remembers the file that it was asked for, because a message needs it.
+Each question remembers the file that it was asked for, because a message needs it. The last is asked of a few names more, such as `Error`: of each method that the library looks for in a value.
+
+*Read* is in the step that reads the type as it is written: for a field that is step 8, for the parameters of a method step 10, for those of a function step 12, and inside of functions step 13 or later.
 
 ### What waits for the bodies
 
@@ -265,7 +325,7 @@ Each question remembers the file that it was asked for, because a message needs 
 
 One thing breaks the neat order. `var a = b; var b = 1;` needs the type of `b` to give one to `a`. The checker does not sort the variables first. When it meets the name of a variable or a constant of the package whose type is not known, it leaves what it is doing, works out that value, and comes back. It remembers for each one that this was done, so step 18 does not do it again. The place, the scope and the function that it was in are kept aside meanwhile, and put back. A variable that is met while its own value is being worked out gets no type there: that is a cycle, which step 24 may report.
 
-In the same way step 8 works out `B` first when it comes to `type A B;`.
+In the same way step 8 works out `B` first when it comes to `type A B;`. If both `B` and another type are interfaces with default methods, step 15 goes by this order too, and not by the names alone.
 
 ## One mistake, one message
 
@@ -285,7 +345,7 @@ The second is a mistake of the compiler. A rebuild should be silent there.
 
 The rule covers the tree too. The parser has reported a missing expression, so whoever finds [that a part is not there](../tree/views.md#how-a-part-is-found) says nothing.
 
-Some pieces of a program are looked at twice, a pattern once as a pattern and once as a type. They would be reported twice. The functions for such pieces use another way to say something, which is silent if the *last* message has the same place and the same text. It looks at no earlier one.
+Some pieces of a program are looked at twice, a pattern once as a pattern and once as a type. They would be reported twice. The functions for such pieces use another way to say something, which is silent if the *last* message has the same place and the same text. It looks at no earlier one. The pieces are the types and values that an arm of a `match` is tested with, type arguments against their constraints, a number that is too large, and a `nil` without a type.
 
 ```pseudo | The two ways to say something of a node of the file f.
 say(f, node, text):
@@ -299,6 +359,12 @@ sayOnce(f, node, text):
             another text:
         append (p, text) to said
 ```
+
+Three things more keep a message out of the list:
+
+- `N is a reserved word, and cannot name a variable, ...` is left out if any *error* has the same place, however long ago it was said.
+- `N is deprecated: ...` is left out if another warning of this sort has the same place.
+- Some expressions are looked at only to learn their type, before their turn. What is said meanwhile is taken off the list again.
 
 The place is the file's name, the line and the column of the node's first byte. Lines and columns count from 1, and a column counts bytes. [The way from an offset to a column](../errors/foreign.md#back-to-the-column) goes through what the rewriting of foreign code has added.
 
@@ -343,6 +409,8 @@ for each entry of said:
             space between each two
 ```
 
+White space is here what has Unicode's property `White_Space`, and that is more than the six bytes that [the lexer](../lexer-loop.md) knows: also U+0085, U+00A0, U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F and U+3000.
+
 An entry without a place has the empty name and the line 0, and so comes first. A text gets a line feed in it when it quotes a piece of the program that goes over several lines. Then each run of white space becomes one space, also the runs that were in no line's end:
 
 {{check package-says}}
@@ -372,33 +440,21 @@ The second package is compiled, and `a` is 0. A rebuild should ask whether there
 
 Nobody gives `main` an argument, and it finds in `a` whatever was in the register. A rebuild should refuse parameters and results, as is done for `fn init`.
 
-## What the checker keeps
+**A function called `_` is not looked at.** `_` declares nothing, and `enter` keeps only variables and constants of this name. A function, a struct or an alias with it is parsed, and forgotten:
 
-The steps share one record. Most of its many fields belong to a single chapter. These hold the steps together:
-
-| Kept | From step | Read by |
+{{check package-says}}
+| Package | Files | All that is said |
 | --- | --- | --- |
-| the package with its scope | 3 | all |
-| for each name of the package the declaration, with its file | 3, 5 | 4, 6 to 9, 12, 18: they go through the names, and take the syntax from here |
-| the constants, as they were met | 3 | 5 |
-| the names that imports with `.*` have given | 3 | 5 |
-| the `impl` blocks with their files; for each its type, or that it extends another's | 3; 10 | 10, 11, 16, 17 |
-| the bodies that belong to no name: of default methods, static functions, extension methods | 8, 10 | 15 and 16, which are one walk through this list |
-| the functions `init`, and the `var _` | 3 | 13, 14 |
-| the late questions | 6 to 18 | 20 |
-| which type parameter was given to which | 6 to 18 | 19 |
-| the file that is being looked at | each | all messages |
-| the answers of the [rules by path](../ref/path-rules.md#every-place-that-asks) | the start | all |
+| `kit` | `fn _() { noSuch; } struct _ { a: NoSuch }` | accepted |
+| `kit` | `var _: NoSuch = 1;` | `a.gl:1:8: undefined: NoSuch` |
 
-Steps 15 and 16 are one because an interface is a type and is worked out in step 8, and the `impl` blocks follow in step 10. So the default methods of interfaces are in the list first.
-
-Two answers of the rules by path are in variables of the whole program and not in the record: whether a pointer may be `nil` here, and which package is being checked. Functions about types ask for them that have no checker at hand. They are set at the start, and put back at the end, because an editor checks one package while it is in the middle of another.
+A rebuild should refuse the name for all but variables and constants.
 
 ## Cost
 
 Each step is a walk over the names or over the files. None goes back to the start, so the time grows with the size of the package, but for the search for cycles. The steps through the names sort them each time. It would be enough to do that once, after step 5.
 
-A large package could look at its bodies side by side. After step 12 nothing that several bodies need is changed any more, except by the values that [do not wait for their turn](#what-does-not-wait-for-its-turn). The compiler does not do it. It runs once for each package, and the [[build => B.4]] runs many compilers at once.
+A large package could look at its bodies side by side. After step 12 nothing that several bodies read is changed any more, except by the values that [do not wait for their turn](#what-does-not-wait-for-its-turn). The compiler does not do it. It runs once for each package, and the [[build => B.4]] runs many compilers at once.
 
 ## What to leave out at first
 
@@ -413,12 +469,12 @@ You cannot leave out step 7 or 9, for the same reason. If you leave out step 24,
 
 **The messages.** `compiler/tests` in the tree has more than a hundred programs that are wrong, with names that end in `_err.gl`. In each a comment on the line of a mistake has a part of the message after the word `ERROR`. Your checker has to say something on each of these lines, and nothing on any other. The real one says it when it is called by hand:
 
-```run | The order of the files on the command line does not matter. The messages go to the standard error.
+```run | The files are named in the other order, and the list is sorted. The messages go to the standard error.
 printf 'fn main() { x; }\n' >b.gl
 printf 'fn f() int { "a" }\n' >a.gl
 "$T/glossc" -p main b.gl a.gl 2>&1 || true
 ```
 
-**The order.** Put two files with the same *name* in two directories, and make a mistake of another step in each, at the same line and column. Give both to your checker under that one name. What comes first was found first. The table above has a mistake for each step.
+**The order.** Put two files with the same *name* in two directories, and make a mistake of another step in each, at the same line and column. Give both to your checker under that one name. What comes first was found first. The table above has a mistake for each step, and [the reference page](../ref/check-steps.md#messages-by-step) has the step of every other message.
 
 **Broken trees.** Give the checker files in which a token is left out, doubled or exchanged. It has to come to an end, and it must say nothing where only the parser is to blame.

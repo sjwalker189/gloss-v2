@@ -1,8 +1,8 @@
 title: Older forms, and words out of place
 tab: Older forms
-chapter: 2.6
+chapter: R.5
 place: 3
-need: Optional. No program needs it. Without it a mut, a type without its colon or a method in the braces of a struct is accepted in silence, or refused by the parser.
+need: Optional. No program needs it. Without it, a mut, a type without its colon or a method in the braces of a struct is accepted in silence, or refused by the parser.
 search: The part of the Gloss checker that refuses what the parser still reads - statements that end with a line break, mut, a type without a colon, methods in a struct's braces, extend, and modifiers in the wrong place. For each it gives the rule as pseudocode, the message to the letter and the place, with the order of the messages of one place.
 
 {{check package-says}}
@@ -16,7 +16,7 @@ Today they are errors, and somebody has to say so. The parser could, but then th
 
 The same walk refuses a few things that never were right but that the parser lets through: `extern` before a function, `pub` before an import, `pub pub`. For the parser they are modifiers before a declaration, and it does not ask which go together.
 
-This is the last part of [the first step](passes.md#the-steps). What comes in is the tree of one file. Nothing but messages comes out, and the tree stays as it is. The later steps meet the older forms again, and work with them as if nothing had been said. So a method in a struct's braces is still a method, and nobody is told that it does not exist.
+This is the last part of [the first step](../package/passes.md#the-steps). What comes in is the tree of one file. Nothing but messages comes out, and the tree stays as it is. The later steps meet the older forms again, and work with them as if nothing had been said. So a method in a struct's braces is still a method, and nobody is told that it does not exist. It is added to its type in step 8, with the fields, and its body is looked at in step 18, after the default values of the fields.
 
 ## The walk
 
@@ -49,7 +49,7 @@ The four functions look at the direct tokens of a node, those that are its child
 
 ## mut
 
-A method that changes its value was a `mut fn`, and a parameter that could be assigned was `mut x`. Today such a method has [`&self`](../ref/node-kinds.md), and there is no `mut` any more.
+A method that changes its value was a `mut fn`, and a parameter that could be assigned was `mut x`. Today such a method has [`&self`](node-kinds.md), and there is no `mut` any more.
 
 ```pseudo | n is any node.
 mutWord(n):
@@ -151,9 +151,7 @@ The rest depends on the kind of the node alone:
 | `ImportDecl` | its first token is `Extern`, `Foreign`, `Pub`, `Mut` or `Opaque` | the token | `WORD means nothing before an import: take it out` |
 | `Param`, `FieldDecl`, `VarDecl`, `ConstDecl` | see below | the node | |
 
-F is the text of the node's first token `Ident`, or `f` without one. The first token of an import is its first that is no white space and no comment, and WORD is its text.
-
-The compiler asks two things more that decide nothing, since the parser makes no such tree: whether a `mut` stands before an `impl`, or behind an `fn`.
+F is the text of the node's first token `Ident`, or `f` without one. The first token of an import is its first direct token that is no white space and no comment, so an attribute before it does not count. WORD is its text.
 
 An interface's methods stand in its braces, and those of a `type T int { ... }` are passed over too, though such a type is written with an `impl` block today.
 
@@ -200,7 +198,9 @@ typedName(n):
             a, b int)"
 ```
 
-A node *of a type* is one whose kind is in [the sum](../ref/node-kinds.md) `TypeRef`. A child that is another node, such as an attribute, is passed over. The loop ends at the type, so what stands behind it does not count. `var a, b: int;` is right, for a `var` may give several names one type.
+A node *of a type* is one whose kind is in [the sum](node-kinds.md) `TypeRef`. A child that is another node, such as an attribute, is passed over. The loop ends at the type, so what stands behind it does not count. `var a, b: int;` is right, for a `var` may give several names one type.
+
+The step with `"val"` is meant for a `val` that begins a declaration. But the parser gives that word [a kind of its own](../tree/views.md#constants-and-variables), and `names` never counts it. What is left is a variable of the name `val` that stands first in a group, `var ( val int; )`. It has one name less than it should, and its missing colon is not reported. A rebuild can leave the step out.
 
 A parameter without a name, as in `fn(int) int`, has a type and no name. That is the reason for the test of `names`.
 
@@ -209,6 +209,7 @@ A parameter without a name, as in `fn(int) int`, has a type and no name. That is
 | --- | --- | --- |
 | `kit` | `struct S { a, b: int, c, d int }` | `a.gl:1:12: each name has its own type: a: int, b: int (glosstool colons -w rewrites a, b int)` `a.gl:1:23: write a name's type after a colon, name: Type (glosstool colons -w rewrites the older name Type)` |
 | `kit` | `fn f(g: fn(int) int, var_: int) { val x, y: int = 1, 2; _ = x + y; }` | accepted |
+| `kit` | `var (\nval int;\nx int;\n)` | `a.gl:3:1: write a name's type after a colon, name: Type (glosstool colons -w rewrites the older name Type)` |
 | `kit` | `struct S { nil: int }` | `a.gl:1:12: nil, true and false are literals, and cannot name a field` |
 | `kit` | `struct S {} impl S { mut fn grow(self, n: int) {} fn f(mut self) {} fn g(self, mut n: int) {} }` | `a.gl:1:22: mut fn grow(self, ...) is written fn grow(&self, ...): self is a pointer to the value there, so grow can change it` `a.gl:1:56: mut self is written &self: self is a pointer to the value there, so the method can change it` `a.gl:1:80: Gloss has no mut: take it out (a var can be assigned, and a method with &self changes its value)` |
 | `kit` | `struct S { pub pub fn f(self) {} }` | `a.gl:1:12: pub is written twice: take one out` `a.gl:1:12: a method goes in an impl block after its type: impl T { ... } (glosstool impl -w moves it)` |
@@ -218,7 +219,7 @@ A parameter without a name, as in `fn(int) int`, has a type and no name. That is
 
 ## What is refused elsewhere
 
-Not all older forms are found here. `switch` is refused with the bodies, in step 18, when its cases are looked at: `Gloss has no switch: use match (match x { 1 | 2 => ..., _ => ... }), or if/else if for conditions`. The parser itself refuses those that have no node of their own. [The list of diagnostics](../ref/diagnostics.md) names the function that reports each.
+Not all older forms are found here. `switch` is refused with the bodies, in step 18, when its cases are looked at: `Gloss has no switch: use match (match x { 1 | 2 => ..., _ => ... }), or if/else if for conditions`. The parser itself refuses those that have no node of their own. [The list of diagnostics](diagnostics.md) names the function that reports each.
 
 ## Why it is one walk, and not a rule here and there
 
@@ -228,4 +229,4 @@ That is also what a rebuild can do from the start. A new parser need not read th
 
 ## How to test your own
 
-Compare with the compiler as on [the page before](attributes.md#how-to-test-your-own), with the pieces of this page: each modifier before each declaration, fields and parameters with and without a colon, methods in braces. The walk needs only a file, so no imports have to be there. The trees must be the parser's own, for a test with a tree that you have built by hand shows only what you had in mind.
+Compare with the compiler as for [the attributes](../package/attributes.md#how-to-test-your-own), with the pieces of this page: each modifier before each declaration, fields and parameters with and without a colon, methods in braces. The walk needs only a file, so no imports have to be there. The trees must be the parser's own, for a test with a tree that you have built by hand shows only what you had in mind.
