@@ -178,6 +178,11 @@ version() {
 			return 1
 		fi
 		"$here/release-notes.sh" "$tag" >/dev/null || return 1
+		# What a reader of this tree is told to download.
+		if grep -n 'gloss-v2/releases/' README.md docs/first-hour.md | grep -v "releases/download/$tag\$" >&2; then
+			echo "ci.sh: these name another release than $tag" >&2
+			return 1
+		fi
 		;;
 	esac
 }

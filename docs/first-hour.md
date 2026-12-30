@@ -12,7 +12,7 @@ needs nothing else installed: no C compiler, no Go.
 Download the release for your machine, check it, and unpack it:
 
 ```sh
-base=https://github.com/sjwalker189/gloss-v2/releases/latest/download
+base=https://github.com/sjwalker189/gloss-v2/releases/download/v1.0.0-rc.4
 case "$(uname -s)-$(uname -m)" in
 	Darwin-arm64) target=darwin-arm64 ;;
 	Linux-x86_64) target=linux-amd64 ;;

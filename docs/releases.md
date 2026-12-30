@@ -56,11 +56,13 @@ To make a versioned release, `x.y.z` being all of its version
    docs/migrating.md says of it. Links in them are whole addresses
    (`https://...`, with the tag in place of a branch): they are read on
    the release's page. `scripts/release-notes.sh v<x.y.z>` prints what
-   that page will say.
+   that page will say. Put the tag in the addresses that `README.md` and
+   `docs/first-hour.md` download from: GitHub's `releases/latest` is never a
+   candidate.
 2. Set `version` to `gloss<x.y.z>` and `gloss.toml`'s
    `[workspace.package]` version to `<x.y.z>`, and commit.
 3. Run `scripts/ci.sh -tag v<x.y.z>`, which checks on your machine what
-   the workflow will check, the notes among it.
+   the workflow will check, the notes and those addresses among it.
 4. Push the commit to `v1`, wait until its checks have passed, and push
    the tag `v<x.y.z>` for that commit. The workflow does the rest:
    nothing is published unless every platform passed.
