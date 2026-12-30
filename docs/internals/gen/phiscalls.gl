@@ -1,0 +1,357 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// What the call of an intrinsic becomes, chapter 4.11. The page has a table
+// with the form and the type of each operation, and R.20 the operations of
+// each function. From these two the steps of the page make the values that
+// stand in the place of a call, and they are compared with what the
+// compiler makes of the program of gen/intrinsicsrun.gl, for both machines.
+
+import std.fmt;
+import std.fs;
+import std.sync;
+import std.text;
+
+fn init() {
+	areas.push(Area(
+		name: "phiscalls",
+		checks: {"phiscalls-types": phiscallsTypes, "phiscalls-steps": phiscallsSteps, "phiscalls-switches": phiscallsSwitches},
+	));
+}
+
+// A PhiscallsForm is what a row of the page says of an operation.
+struct PhiscallsForm {
+	form: string, // value, two values, both or memory
+	typ: string,
+}
+
+// phiscallsRead compiles the program that calls each function and gives,
+// by the row's key, what the compiler made.
+fn phiscallsRead(s: *Site, calls: List<IntrinsicsrunCall>, arch: string) Result<Map<string, string>, string> {
+	val dir = fs.join(s.lab.dir, "phiscalls-" + arch);
+	fs.mkdir(dir).mapErr(e => e.error())?;
+	val imports = text.join(intrinsicsrunPackages.map(p => `import ${p.1};` + "\n"), "");
+	val main = calls.map(c => "\t_ = " + c.name + ";\n");
+	fs.write(fs.join(dir, "main.gl"), "package main;\n\nimport std.unsafe;\n" + imports + "\n" + text.join(calls.map(c => c.code), "\n") + "\nfn main() {\n" + text.join(main, "") + "}\n").mapErr(e => e.error())?;
+	val machine = "linux/" + arch;
+	val packages = s.lab.command(s.root, machine, "gloss", "list", "-trimpath", "-deps", "-export", "-f", "{{if .Export}}packagefile {{.ImportPath}}={{.Export}}{{end}}", ...intrinsicsrunPackages.map(p => p.0).collect()).run().mapErr(e => `the packages with intrinsics, for ${machine}: ${failure(e)}`)?;
+	val hidden = intrinsicsrunPackages.filter(p => p.1.startsWith("low.")).map(p => `importmap @/${p.1.replace(".", "/")}=${p.0}` + "\n");
+	fs.write(fs.join(dir, "importcfg"), text.join(packages.stdout.lines().filter(l => l != ""), "\n") + "\n" + text.join(hidden, "")).mapErr(e => e.error())?;
+	val flags = "-d=" + text.join(calls.map(c => "ssa/number_lines/dump=" + c.name), ",");
+	_ = s.lab.compiler(dir, machine, "main", dir + "=>", "importcfg", "main.a", [flags, "main.gl"]).mergeOutput().run().mapErr(e => `compiling the calls of the intrinsics for ${machine}: ${failure(e)}`)?;
+	val ops = ssatextOps(s.root, arch.toUpper())?;
+	var out: Map<string, string> = {};
+	for e in fs.list(dir).collect().mapErr(e => e.error())? {
+		if e.name.endsWith(".dump") {
+			val name = e.name.cut("_").unwrap((e.name, "")).0;
+			val c = calls.find(c => c.name == name).okOr(e.name)?;
+			val f = ssatextRead(ops, fs.readText(e.path).mapErr(e => e.error())?)?;
+			out[c.row.key] = phiscallsText(&f);
+		}
+	}
+	return Ok(out);
+}
+
+// phiscallsText writes what stands between the parameters and the return:
+// the parameters are a, b, c, the memory of the start m, and the values are
+// numbered as they come. A copy is what it copies.
+fn phiscallsText(f: *SsatextFunc) string {
+	var names: Map<int, string> = {};
+	var params = 0;
+	var n = 0;
+	var named: fn(int) string = v => "";
+	named = v => {
+		if val Some(s) = names.get(v) {
+			return s;
+		}
+		return if f.value(v).op == "Copy" { named(f.value(v).args[0]) } else { `v${v}?` };
+	};
+	val out = &text.Builder();
+	for i, b in f.order {
+		if i > 0 {
+			out.add(`b${i + 1}:` + "\n");
+		}
+		for v in f.block(b).values {
+			val x = f.value(v);
+			if x.op == "InitMem" {
+				names[v] = "m";
+			} else if x.op == "SB" {
+				names[v] = "sb";
+			} else if x.op == "Arg" {
+				names[v] = "abcdefgh"[params:params + 1];
+				params++;
+			}
+		}
+		for v in f.block(b).values {
+			val x = f.value(v);
+			if ["InitMem", "SP", "SB", "Arg", "LocalAddr", "Copy"].contains(x.op) || x.uses == 0 && !f.ops.has(x.op, "nilCheck") {
+				continue;
+			}
+			if x.op == "MakeResult" {
+				out.add("gives " + text.join(x.args.map(named), " ") + "\n");
+				continue;
+			}
+			n++;
+			names[v] = fmt.sprintf("v%d", n);
+			out.add(`v${n} = ${x.op} <${x.typ.text}>${ssatextAux(f.ops, x)}${text.join(x.args.map(a => " " + named(a)), "")}` + "\n");
+		}
+		val e = f.block(b);
+		if e.kind != "Ret" {
+			out.add(`${e.kind}${text.join(e.controls.map(c => " " + named(c)), "")}${if len(e.succs) > 0 { " ->" } else { "" }}${text.join(e.succs.map(s => ` b${f.order.indexOf(s.b).unwrap(0) + 1}`), "")}${if e.likely > 0 { " (likely)" } else { "" }}` + "\n");
+		}
+	}
+	return out.string();
+}
+
+// A PhiscallsMaker writes the same from the page.
+struct PhiscallsMaker {
+	out: text.Builder = text.Builder(),
+	n: int = 0,
+	late: bool, // on amd64 the logical operations take the memory out last
+}
+
+impl PhiscallsMaker {
+	fn value(&self, op: string, typ: string, args: string) string {
+		self.n++;
+		self.out.add(`v${self.n} = ${op} <${typ}>${if args == "" { "" } else { " " + args }}` + "\n");
+		return `v${self.n}`;
+	}
+
+	// apply is one operation of the page's table: what it gives, and the
+	// memory after it.
+	fn apply(&self, op: string, form: PhiscallsForm, args: string, mem: string, results: List<string>) (string, string) {
+		val both = if args == "" { mem } else { args + " " + mem };
+		return match form.form {
+			"a value" => (self.value(op, form.typ, args), mem),
+			"a value, from the memory" => (self.value(op, form.typ, both), mem),
+			"the memory" => ("", self.value(op, "mem", both)),
+			"two values" => {
+				val v = self.value(op, form.typ + "," + form.typ, args);
+				val x = self.value("Select0", results[0], v);
+				(x + " " + self.value("Select1", results[1], v), mem)
+			}
+			_ => {
+				val v = self.value(op, form.typ + ",mem", both);
+				if self.late && op.endsWith("value") {
+					val x = self.value("Select0", form.typ, v);
+					return (x, self.value("Select1", "mem", v));
+				}
+				val after = self.value("Select1", "mem", v);
+				(if len(results) == 0 { "" } else { self.value("Select0", form.typ, v) }, after)
+			}
+		};
+	}
+
+	fn line(&self, s: string) { self.out.add(s + "\n"); }
+
+	fn gives(&self, x: string, mem: string) { self.line("gives " + (if x == "" { mem } else { x + " " + mem })); }
+}
+
+// phiscallsGoName is a type as a dump writes it.
+fn phiscallsGoName(t: string) string {
+	return match t {
+		"f64" => "float64",
+		"u8" => "uint8",
+		"u16" => "uint16",
+		"u32" => "uint32",
+		"u64" => "uint64",
+		"i32" => "int32",
+		"i64" => "int64",
+		"rawptr" => "unsafe.Pointer",
+		_ => t,
+	};
+}
+
+const phiscallsSwitch = Map<string, string>({
+	"Floor": "x86HasSSE41",
+	"Ceil": "x86HasSSE41",
+	"Trunc": "x86HasSSE41",
+	"RoundToEven": "x86HasSSE41",
+	"FMA": "x86HasFMA",
+	"PopCount16": "x86HasPOPCNT",
+	"PopCount32": "x86HasPOPCNT",
+	"PopCount64": "x86HasPOPCNT",
+});
+
+// phiscallsMake is what the page's steps make of a call.
+fn phiscallsMake(c: IntrinsicsrunCall, ops: List<string>, forms: Map<string, PhiscallsForm>, arch: string) Result<string, string> {
+	var m = &PhiscallsMaker(late: arch == "amd64");
+	val head = c.code.cut("(").unwrap(("", "")).1;
+	val list, rest = head.cut(") ").unwrap((head, ""));
+	val n = if list.trim() == "" { 0 } else { len(list.split(",").collect()) };
+	val gives = rest.cut(" { ").unwrap((rest, "")).0.trim();
+	val results: List<string> = if gives == "" || gives == "{" { [] } else { gives.trimPrefix("(").trimSuffix(")").split(",").map(t => phiscallsGoName(t.trim())).collect() };
+	val args = text.join(["a", "b", "c", "d"][:n], " ");
+	val formOf = (op: string) => forms.get(op).okOr(`the page has no form for ${op}`);
+	val op = ops[0];
+	if c.row.key == "math/bits.Reverse" {
+		m.gives(m.value(op, "uint", args), "m"); // the one function that has a type of its own
+		return Ok(m.out.string());
+	}
+	if ops.contains("Div128u") {
+		val zero = m.value("Const64", "uint64", "[0]");
+		val some = m.value("Neq64", "bool", "c " + zero);
+		m.line(`If ${some} -> b2 b3 (likely)`);
+		m.line("b2:");
+		val fits = m.value("Less64U", "bool", "a c");
+		m.line(`If ${fits} -> b4 b5 (likely)`);
+		m.line("b3:");
+		m.line("Exit " + m.value("StaticLECall", "mem", "{AuxCall{runtime.panicdivide}} m"));
+		m.line("b4:");
+		val x, after = m.apply("Div128u", formOf("Div128u")?, args, "m", results);
+		m.gives(x, after);
+		m.line("b5:");
+		m.line("Exit " + m.value("StaticLECall", "mem", "{AuxCall{runtime.panicoverflow}} m"));
+		return Ok(m.out.string());
+	}
+	val variant = ops.find(o => o.endsWith("Variant"));
+	val switch_ = phiscallsSwitch.get(op);
+	if variant.isNone() && (arch == "arm64" || switch_.isNone()) {
+		val x, after = m.apply(op, formOf(op)?, args, "m", results);
+		m.gives(x, after);
+		return Ok(m.out.string());
+	}
+	// Two ways, after a test.
+	val yes = match switch_ {
+		Some(name) if arch == "amd64" => m.value("HasCPUFeature", "bool", `{runtime.${name}}`),
+		_ => m.value("Load", "bool", m.value("Addr", "*bool", "{runtime.arm64HasATOMICS} sb") + " m"),
+	};
+	m.line(`If ${yes} -> b2 b3 (likely)`);
+	m.line("b2:");
+	val first = match variant {
+		Some(v) => m.apply(v, formOf(v.trimSuffix("Variant"))?, args, "m", results),
+		None => m.apply(op, formOf(op)?, args, "m", results),
+	};
+	m.line("Plain -> b4");
+	m.line("b3:");
+	val second = if variant.isSome() {
+		m.apply(ops.find(o => !o.endsWith("Variant")).okOr(op)?, formOf(variant.unwrap("").trimSuffix("Variant"))?, args, "m", results)
+	} else {
+		val call = m.value("StaticLECall", results[0] + ",mem", `{AuxCall{${c.row.key}}} [${n * 8}] ${args} m`);
+		val after = m.value("SelectN", "mem", "[1] " + call);
+		(m.value("SelectN", results[0], "[0] " + call), after)
+	};
+	m.line("Plain -> b4");
+	m.line("b4:");
+	val typ = (formOf(op.trimSuffix("Variant"))?).typ;
+	val x = if first.0 == "" { "" } else { m.value("Phi", typ, first.0 + " " + second.0) };
+	m.gives(x, m.value("Phi", "mem", first.1 + " " + second.1));
+	return Ok(m.out.string());
+}
+
+// {{check phiscalls-types}}: operations, their form, and the type.
+fn phiscallsTypes(s: *Site, t: Checked) Result<List<string>, string> {
+	var forms: Map<string, PhiscallsForm> = {};
+	for r in t.table.rows {
+		for op in codeOf(r[0]) {
+			if forms.get(op).isSome() {
+				return Ok([`${op} is there twice`]);
+			}
+			forms[op] = PhiscallsForm(form: r[1], typ: codeOf(r[2]).first().unwrap(""));
+		}
+	}
+	val table = (s.tableOf("intrinsics").okOr("there is no table of intrinsics")?).rows;
+	var wrong: List<string> = [];
+	var used: Map<string, bool> = {};
+	val both = sync.mapAll(intrinsicsMachines, arch => {
+		val calls = intrinsicsrunCalls(s.root, table, arch)?;
+		val real = phiscallsRead(s, calls, arch)?;
+		return Ok<(List<IntrinsicsrunCall>, Map<string, string>), string>((calls, real));
+	})?;
+	for k, arch in intrinsicsMachines {
+		val at = table.columns.findIndex(c => c.title == arch).okOr(arch)?;
+		var n = 0;
+		for c in both[k].0 {
+			val ops = c.row.cells[at].words().filter(o => o != "Mul32uover").collect();
+			if len(ops) == 0 {
+				continue; // a call stays a call
+			}
+			n++;
+			for o in ops {
+				used[o.trimSuffix("Variant")] = true;
+			}
+			val mine = match phiscallsMake(c, ops, forms, arch) {
+				Ok(m) => m,
+				Err(e) => {
+					wrong.push(`${c.row.key} on ${arch}: ${e}`);
+					continue;
+				}
+			};
+			val real = both[k].1.get(c.row.key).unwrap("nothing");
+			if mine != real {
+				wrong.push(`${c.row.key} on ${arch}: the compiler makes` + "\n" + real + "and the page" + "\n" + mine);
+			}
+		}
+		if n < 120 {
+			wrong.push(`only ${n} calls were compared for ${arch}`);
+		}
+	}
+	for o in forms.keys().collect().sortedBy(text.compare) {
+		if used.get(o).isNone() && !t.args.words().any(w => w == o) {
+			wrong.push(`no call that was compared becomes ${o}`);
+		}
+	}
+	return Ok(wrong);
+}
+
+// {{check phiscalls-switches}}: the switch of each operation on amd64.
+fn phiscallsSwitches(s: *Site, t: Checked) Result<List<string>, string> {
+	var got: List<string> = [];
+	for r in t.table.rows {
+		for op in codeOf(r[1]) {
+			got.push(op + " " + codeOf(r[0]).first().unwrap(""));
+		}
+	}
+	val want = phiscallsSwitch.keys().map(k => k + " " + phiscallsSwitch[k]).collect().sortedBy(text.compare);
+	return Ok(differ("the switches of amd64", got.sortedBy(text.compare), want));
+}
+
+// The functions of the maps that have only such a call in them.
+const phiscallsCallers = Map<string, string>({
+	"ctrlGroupMatchH2": "ctrlGroup.matchH2",
+	"ctrlGroupMatchEmpty": "ctrlGroup.matchEmpty",
+	"ctrlGroupMatchFull": "ctrlGroup.matchFull",
+	"ctrlGroupMatchEmptyOrDeleted": "ctrlGroup.matchEmptyOrDeleted",
+	"bitsetRemoveBelow": "bitset.removeBelow",
+	"bitsetLowestSet": "bitset.lowestSet",
+	"bitsetShiftOutLowest": "bitset.shiftOutLowest",
+});
+
+// {{check phiscalls-steps}}: functions of the runtime, and the values that
+// stand for a call. Those of the maps are compiled. No program can be made
+// to call the others, and for them the operations are those of R.20.
+fn phiscallsSteps(s: *Site, t: Checked) Result<List<string>, string> {
+	val table = (s.tableOf("intrinsics").okOr("there is no table of intrinsics")?).rows;
+	val ops = ssatextOps(s.root, "AMD64")?;
+	var wrong: List<string> = [];
+	var compiled = 0;
+	for r in t.table.rows {
+		val short = codeOf(r[0]).first().unwrap("");
+		val key = (table.rows.find(x => x.key == short || x.key.endsWith("/" + short)).okOr(`${short} is not in R.20`)?).key;
+		val steps = codeOf(r[1]);
+		val pkg, name = key.cutLast(".").okOr(key)?;
+		if val Some(caller) = phiscallsCallers.get(name) {
+			val dumps = ssatextDumps(s.lab, Asked(stage: "ssa", words: [caller], machine: "linux/amd64", program: "", of: pkg, plain: false))?;
+			val f = ssatextRead(ops, dumps.find(d => d.0 == "start").map(d => d.1).okOr(`no dump of ${caller}`)?)?;
+			val want = phiscallsText(&f).split("\n").filter(l => l != "" && !l.startsWith("gives ")).collect();
+			wrong.push(...differ(`the values for ${name}`, steps, want));
+			compiled++;
+			continue;
+		}
+		val row = table.rows.find(x => x.key == key).okOr(`${key} is not in R.20`)?;
+		val known = text.join(row.cells, " ").words().collect();
+		for l in steps {
+			val op = l.words().skip(2).first().unwrap("");
+			if op != "Const64" && !known.contains(op) {
+				wrong.push(`${key}: ${op} is not in its row of R.20`);
+			}
+		}
+	}
+	if compiled != len(phiscallsCallers) {
+		wrong.push(`${compiled} functions of the maps are in the table, and not all`);
+	}
+	return Ok(wrong);
+}

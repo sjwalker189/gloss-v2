@@ -157,7 +157,7 @@ An `Interface` has no place for `nil`. A list with a `~` is a [[constraint]], wh
 | `fn f<T ~int \| nil>(x: T) {}` | `a constraint with ~ lists types, and nil is none: take out nil` |
 | `type B = nil \| nil;` | `a union of nil alone holds nothing: name a type` |
 
-If the type `Invalid` is a member, it is added each time.
+If a member that is written has the type `Invalid`, it is added each time, even if there is one already. The members that come out of an inner union are compared like all others, `Invalid` too: `(Missing | int) | (Gone | string)` is `Invalid | int | string`.
 
 [`replace`](named.md#generic-types-and-instances) does not come here. With `int` for `T` it makes a union of `T | int` that has the member `int` twice, and with an alias of `int | string` for `T` one that has a union inside. That is what a value of such a type is made of, for the generic function was compiled for a union of two, and its values have two [[tags => 3.2]].
 
