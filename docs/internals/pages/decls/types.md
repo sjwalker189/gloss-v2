@@ -148,7 +148,7 @@ typeEntries(dots):
 
 The entries are types, or parameters as in the head of a function. [`paramsNamed`](functions.md#names-or-only-types) decides it for the whole list. `...T` without a name is a `Param` too, since only a parameter can have the `...`. The parentheses belong to the `FnType` or the `TupleType`. There is no `ParamList` in a type.
 
-The parser takes names in a tuple, `(a: int, b: T)`, though a tuple has none. The checker takes them too, and does nothing with them.
+The parser takes names in a tuple, `(a: int, b: T)`, though a tuple has none. The checker refuses them, but in the results of a function and of a function type.
 
 A function type without a result ends at its `)`. In a list such as `fn(fn(), int)` the `,` after the inner `)` is no start of a type, so nothing goes wrong.
 
@@ -239,17 +239,26 @@ isConstant(i):
         if depth = 0:
             return i is ArgOperator
                     or isConstant(inside)
+                    or operates(inside)
+
+operates(i):   -- a name, and an operator
+    if not i is ( IDENT | TYPEIDENT ):
+        return no
+    i <- after(i)
+    while i is "." ( IDENT | TYPEIDENT ):
+        i <- after(after(i))
+    return i is ParenOperator
 ```
 
 - A literal of a number, a text or a truth value is a constant, and so is what starts with a sign. `_`, which stands for a length that the compiler counts, is read as an expression too.
 - After a name, with the names of packages before it, a `(` means a call, `len(names)`, and [[one of a few operators => rule:ArgOperator]] means a sum or the like.
-- A parenthesis starts a tuple or an expression. It is an expression if an operator follows behind it, or if what is inside begins like one.
+- A parenthesis starts a tuple or an expression. It is an expression if an operator follows behind it, or if what is inside begins like one. In parentheses more operators show that, those of [[rule:ParenOperator]]: `(a > b)` can be no type. Only `<` and `|` stand in types there too, `(List<int>, b)` and `(a | b)`.
 
 **A name alone is read as a type.** In `Array<u8, N>` nothing shows whether `N` is a type or a constant, for the parser does not know what names mean. It makes a `NameType`, and the checker, which looks `N` up, takes it as the constant that it is.
 
 **The `>` must end the argument.** To an expression, `4 > x` is a comparison. While the variable `inArgs` says yes, the procedure for expressions therefore goes on only with the operators of [[rule:ArgOperator]]: `+ - * / % << & &^ ^`. No comparison is among them, nor `|`, `&&`, `||` or `>>`. `was` keeps the value from before, because a type with arguments may stand in the argument of another.
 
-One other thing sets `inArgs`: an operand in parentheses, as in `2 * (a >> 1)`, is read with `inArgs` at no, and the value from before comes back at its `)`. All other brackets leave it as it is, those of a call, a list, an index and an object among them. So a `>>` in the argument of a call needs parentheses of its own. That is a habit of the compiler and not a necessity, but a parser that is less strict takes files that the compiler refuses.
+Brackets set `inArgs` too, for in them a `>` closes nothing outside. What stands in the parentheses of `2 * (a >> 1)`, in those of a call, in a list, an index, an object, a template or a block is read with `inArgs` at no, and the value from before comes back at the closing bracket.
 
 {{check decls-files}}
 | File | The parser | Why |
@@ -258,10 +267,11 @@ One other thing sets `inArgs`: an operand in parentheses, as in `2 * (a >> 1)`, 
 | `type T = A<a >> 1>;` | refused | `a` is a type here, and the first `>` of the `>>` ends the list |
 | `type T = A<2 * a >> 1>;` | refused | a constant, which ends before the `>>` |
 | `type T = A<(8 >> 1)>;` | taken | it begins with a literal, so it is a constant |
-| `type T = A<(a >> 1)>;` | refused | `isConstant` says no, for `>>` is no operator that it knows, and a tuple is read |
-| `type T = A<f(a >> 1)>;` | refused | the parentheses of a call |
+| `type T = A<(a >> 1)>;` | taken | a name after a parenthesis, and an operator that no type has |
+| `type T = A<(a \| b)>;` | taken | a union of types, in parentheses |
+| `type T = A<f(a >> 1)>;` | taken | the parentheses of a call |
 | `type T = A<f((a >> 1))>;` | taken | those of an operand, in a call |
-| `type T = A<f([a \| 1])>;` | refused | square brackets |
+| `type T = A<f([a \| 1])>;` | taken | square brackets |
 
 These are the answers of `isConstant` at the argument behind the mark §.
 

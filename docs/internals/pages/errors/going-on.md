@@ -266,7 +266,7 @@ Here the parser would do better to pass over everything up to the end of the lin
 
 A correct file pays nothing for all this but a comparison in each turn of a loop, and in a function a look at whether `fn` or `pub` stands here. The look-ahead rules cost more, and a broken file can make them costly. [Rules 18, 19 and 20](../ref/grammar-lookahead.md) look for a closing bracket, and if it is missing they go to the end of the file. A row of *n* opening brackets asks *n* times. So a file of *n* brackets takes time in the square of *n*, which nobody writes, though a tool that makes files at random will.
 
-In the compiler's parser rule 20 is worse. It finds the *k*th token by counting from the token here, each time anew. So one look at an object of *n* tokens takes time in the square of *n*, also when nothing is wrong. An object with 8,000 entries takes {{m errors.object}} seconds ({{m errors.commit}}, {{m errors.date}}). Go from one token to the next, and it is gone.
+Whatever a rule looks through, go from one token to the next. A procedure that finds the *k*th token by counting from the token here, each time anew, makes one look at an object of *n* tokens cost the square of *n*, also when nothing is wrong. The compiler's rule 20 was once written so, and an object with 8,000 entries took 3 seconds. Now it takes {{m errors.object}} ({{m errors.commit}}, {{m errors.date}}).
 
 The other limit is depth. Each bracket is a call of some functions within each other, and a file with very many of them needs a deep stack. Gloss's stacks grow. In a language where they do not, count the depth, and refuse a file with more than some thousands.
 

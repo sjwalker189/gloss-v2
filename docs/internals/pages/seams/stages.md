@@ -200,14 +200,16 @@ Some mistakes are found by the stage that reads. Most are not: the stages trust 
 | a unit | `a type is a string` | `1` | `the unit cannot be read: assertion failed` |
 | an archive | `another version of the toolchain` | `2` | `linked object header mismatch` |
 | an archive | `another magic` | `2` | `cannot read object file` |
-| the archive of `main` | `the size of __.PKGDEF is 2 too large` | `2` | `not package main` |
-| the archive of an import | `the size of __.PKGDEF is 2 too large` | `1` | `reference to nonexistent package` |
-| the archive of `main` | `the size of _go_.o is 2 too large` | `0` | nothing is said, and the program is the same |
+| an archive | `the size of __.PKGDEF is 2 too large` | `2` | `malformed archive: no header of a member at` |
+| an archive | `the size of _go_.o is 2 too large` | `2` | `malformed archive` |
+| an archive | `something else in _go_.o` | `2` | `malformed archive: _go_.o is no Gloss object` |
+| an archive | `no _go_.o` | `2` | `malformed archive: no object in it` |
+| an archive | `text in its place` | `2` | `neither an archive nor an object file` |
 | an archive | `made for another export data` | `2` | `fingerprint mismatch` |
 
 In the first line of an object is the version of the toolchain, and the linker wants the same in every object of a program. So your archives have to say that they were made by the release you compare with.
 
-The sizes show how far a mistake can be from its message. If the size of the first member is wrong, the linker looks for the second header at the wrong place, and finds no object. It does not say so. It says that the package is not there. The size of the *last* member is hardly looked at, since the object says itself where its parts are. And a member in which the linker finds no Gloss object is taken for an object of C. Then it looks for `runtime/cgo`, or starts a C compiler. If you see `loadinternal: cannot find runtime/cgo` or a message of `clang` or `gcc`, look at the headers of your members first.
+The sizes show how far a mistake can be from its message. If the size of the first member is wrong, the linker looks for the second header at the wrong place. So it looks for the two bytes that end every header, and a member may not go on behind the end of the file. A member that is not called `_go_.o` may be an object of C, and is not looked at so closely: the linker then looks for `runtime/cgo`, or starts a C compiler. If you see `loadinternal: cannot find runtime/cgo` or a message of `clang` or `gcc`, look at the names of your members first.
 
 ## With no toolchain
 

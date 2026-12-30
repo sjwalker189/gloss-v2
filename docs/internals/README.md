@@ -446,6 +446,11 @@ fn livenessOf(s: *Site) Result<Liveness, string> {
 
 - `regexOf(PATTERN)` is `regex.must`, which reads its pattern again at
   each call: in a loop that took more time than the work.
+- `runnerCommand(PROGRAM, ARGS...)` is `process.command` for the generator,
+  with `within(TIME)` for a limit, and `s.lab.command` gives one for a tool.
+  A small process of its own starts the program (`runner.gl`). With
+  `process.command` macOS copies the table of all the generator's memory for
+  each program, which once took more time than the checks.
 - `checkAlone(PATH, FILES, IMPORTER, USE)` is the compiler's checker. It
   keeps state in variables, and one runs at a time. `USE` gets the result,
   and returns plain data of it.

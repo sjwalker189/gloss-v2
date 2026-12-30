@@ -104,16 +104,16 @@ Every column is made as wide as its widest cell, the last one too, so a line may
 gloss build -o /dev/null "-gcflags=-json=0,$PWD/log" main.gl
 sed -e "s|$PWD|DIR|" -e 's/"gc_version":"[^"]*"/"gc_version":"V"/' \
   -e 's/"goos":"[^"]*","goarch":"[^"]*"/"goos":"S","goarch":"M"/' \
-  log/main/main.gl.json | head -3
+  log/main/main.json | head -3
 ```
 
 ```output
 {"version":0,"package":"main","goos":"S","goarch":"M","gc_version":"V","file":"DIR/main.gl"}
-{"range":{"start":{"line":9,"character":4},"end":{"line":9,"character":4}},"severity":3,"code":"canInlineFunction","source":"go compiler","message":"cost: 48"}
-{"range":{"start":{"line":16,"character":4},"end":{"line":16,"character":4}},"severity":3,"code":"cannotInlineFunction","source":"go compiler","message":"function too complex: cost 203 exceeds budget 80"}
+{"range":{"start":{"line":8,"character":3},"end":{"line":8,"character":3}},"severity":3,"code":"canInlineFunction","source":"gloss compiler","message":"cost: 48"}
+{"range":{"start":{"line":15,"character":3},"end":{"line":15,"character":3}},"severity":3,"code":"cannotInlineFunction","source":"gloss compiler","message":"function too complex: cost 203 exceeds budget 80"}
 ```
 
-The value is a version, which has to be 0, a comma, and a directory: an absolute path, or `file://` and one. In it is a directory for each package and in that a file for each source file that there is something to say of, both with the characters escaped that a part of a URL cannot have. A name of a file gets `.json`.
+The value is a version, which has to be 0, a comma, and a directory: an absolute path, or `file://` and one. In it is a directory for each package and in that a file for each source file that there is something to say of, both with the characters escaped that a part of a URL cannot have. A name of a file gets `.json` in the place of its `.gl`.
 
 1. While the compiler works, each fact is put on a list, under a lock: a position, a code, a message, and in rare cases a second position where the fact ends.
 2. At the end the list is sorted by the outermost position: the name of the file, the line, the column. Facts with the same position stay in the order in which they came.
@@ -126,7 +126,7 @@ These are the codes. The message is empty where the table has none.
 | --- | --- | --- |
 | `canInlineFunction` | calls of the function can be replaced by its body | `cost: 48` |
 | `cannotInlineFunction` | they cannot | the reason |
-| `cannotInlineCall` | this call is not replaced | the function, or the reason |
+| `cannotInlineCall` | this call is not replaced | the reason |
 | `escape`, `escapes` | a variable or a literal goes to the heap | what it is, or nothing |
 | `leak` | a parameter can be reached from outside after the call | the parameter |
 | `isInBounds`, `isSliceInBounds` | the check of an index remains, or of the bounds of a piece | |
@@ -136,7 +136,7 @@ These are the codes. The message is empty where the table has none.
 
 A line for a fact has `range`, `severity`, which is always 3, `code`, `source`, `message` and `relatedInformation`, in this order. The last is left out if it is empty. An element of it has `location`, with `uri` and `range`, and `message`; for a step of an escape that is `escflow: ` and what flows where.
 
-Two things in it are wrong. Lines and columns count from 1, where the form says from 0. And `.go` is taken off the end of a file's name before `.json` is put there, but `.gl` is not.
+Lines and characters count from 0, as in all that a language server sends, and `character` counts bytes.
 
 ## How to test your own
 
