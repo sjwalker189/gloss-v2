@@ -58,6 +58,11 @@ To make a versioned release:
 2. Push the tag `v<x.y.z>` for that commit.
 3. Set `version` to the next `gloss<x.y+1>-devel` (and `gloss.toml`'s to
    match) and commit.
+4. The workflow gives the release a text that says what its archives are.
+   Put the release's notes in its place:
+   `gh release edit v<x.y.z> --notes-file docs/release-notes/v<x.y.z>.md`.
+   Write the file before the tag, from what docs/migrating.md says of the
+   release.
 
 Both kinds publish `gloss-<version>-<os>-<arch>.tar.gz` (the version is
 the tag without `bootstrap-`), `gloss-bootstrap-<os>-<arch>.tar.gz` and

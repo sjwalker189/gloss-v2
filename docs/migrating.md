@@ -399,10 +399,6 @@ Scripts and `gloss.toml` files that relied on that need a look:
   (`-json`, `-cover`, `-coverprofile`, `-covermode`, `-coverpkg`,
   `-vet`, `-exec`, `-cpu`, `-parallel`, `-shuffle`) are still taken and
   ignored.
-- **The compiler's flags** (`-gcflags`) `-E`, `-j`, `-complete` and
-  `-errorurl`, and the settings `gccheck`, `gcprog`, `interfacecycles`
-  and `simd` of `-d`, are gone and so are errors. They showed
-  nothing and checked nothing; take them out.
 - **Exit status.** A command line that is wrong (an unknown command,
   flag or help topic, a flag without its value) exits with 2; a command
   that fails at what it was asked exits with 1, as before. An unknown
@@ -576,308 +572,6 @@ it says; each is an error now, or does what docs/reference.md says.
   function was used for a type without `==`, and a `Map<T, V>` was not
   checked: write `<T comparable>`, or `a.isNone()` for `a == None`.
   `None == a` is refused where `a == None` is.
-- **Numbers** (docs/reference.md, Integer literals). A whole number
-  starts with no `0`: `0644` was octal, 420, and is an error, written
-  `0o644`, and `07` is written `7`. A `_` is between two digits, once:
-  `1__000`, `1_` and `0x_ff` were accepted. `0b12`, `08`, `0x1.8` and
-  `2i`, which failed inside the compiler, are errors that say what is
-  wrong.
-- **A character literal holds one character.** `'ab'` was `'a'`. A `\`
-  before a line break in a string was kept as a `\`, and is an error as
-  any other escape that is not one: write `\\`. In an element's
-  attribute, a string with such an escape, or a line break, was the empty
-  string. New: `\'` in a string and `\"` in a character.
-- **A name has letters, digits and `_`** (docs/reference.md, Names). Curved
-  quotes, symbols and no-break spaces were taken for letters; a no-break
-  space between two tokens is a space to write. New: a byte order mark
-  at the start of a file is ignored.
-- **A function that nothing can call by its name.** `fn range(n: int)`
-  could be declared, and `range(1)` not written. Where such a function
-  (docs/reference.md, Keywords) isn't `pub`, or is a program's, it is an
-  error: give it another name.
-- **`mut` is an error** wherever it was read and ignored, and `mut fn
-  f(self)`, the older form of `fn f(&self)`, is too: write `&self`.
-  `cast(T) x`, which converted, is written `T(x)`; `auto_cast x` failed
-  inside the compiler, and is an error.
-- **`#build` starts its line.** Blanks may come before it: such a line was
-  skipped by `gloss build`, with the imports after it, so the file was
-  in every build. After a comment on its line it is an error, and so are
-  a `#build` with nothing after it and a second one, which replaced the
-  first, and a no-break space in one.
-- **Words that meant nothing** are errors: `extern` before anything but a
-  `struct`, `foreign` before a declaration, and `pub` or another such word
-  before an `import`. Take them out. So is a field named by a literal,
-  `nil int`, the last of the older fields without a colon.
-- **A set of functions is no member of a type** (docs/reference.md, Overload
-  sets). `fn show = { a, b }` in the braces of a struct, an enum, an
-  interface or an `impl` was ignored: move it to package level. `impl T: I
-  { ... }`, which was read as `impl T`, is `impl I for T { ... }`.
-- **`a, b++`** took 1 from `a` and left `b` as it was, and is an error:
-  write a statement for each. A label needs a statement after it.
-- **`...xs`** stands in a call, a list, a struct value or a `yield`. Elsewhere
-  it failed inside the compiler, or was taken as `xs`; a conversion,
-  `List<int>(...xs)`, is no such call, and takes one value. In an element, `<Div {x}>` and `<Div
-  {...props}>` were ignored, whatever `x` was: write each attribute with
-  its name; for a list of children write `{xs}`, not `{...xs}`.
-- **An operand before a block is evaluated once, and first.** In `(f() + 1) +
-  (if c { 10 } else { 20 })` `f` was called twice, and in `two(f(), match g()
-  { ... })` `g` was called before `f`. A program that counted on it, a random
-  number in each argument for instance, gives other results now.
-- New: a label may open the block of an `if Debug { rows: for ... }`, a
-  variable may be named `spawn` before `in` and `is`, and the message of a
-  `todo` may be a template with insertions.
-- **A tuple's elements have no names** in a pattern. `(x: 5, _)` was
-  taken as `(_)`, so the arm matched every pair: write `(5, _)`. A
-  pattern for more or fewer elements than the tuple has is an error.
-- **`xs[1::3]`** was `xs[1:3]`. A slice with a second colon says where it
-  ends, `xs[1:2:3]`.
-- **A variant has no value of its own.** `Red = 1`, and whatever else stood
-  there, was read and ignored: take it out.
-- **`int | string` is one type in all packages.** A union without a name of
-  its own was another type in each package that wrote it: a value of the one
-  did not go where the other was wanted, or, held in an `any`, was not equal
-  to it and was in no arm for it. `v is T` of a union that another package
-  declares, and a pattern with the names of the fields of a `pub` enum that
-  holds itself, failed inside the compiler. All of these work now.
-- **A name stands for one value.** `for i, i in xs` named the value only,
-  and the second field of `Move(x: int, x: int)`, a variant, could not be
-  given or matched by its name. Both are errors: give each its own name, or
-  `_`.
-- **No variable is named `init`.** `var init = 1`, or a constant that is
-  worked out as the program starts, failed inside the compiler, and is an
-  error that says so.
-- **Default values** belong to the parameters of a declared function. One
-  of an arrow function, `(a: int = 3) => a`, was ignored and is an
-  error. One in an interface's method is checked, and is for whoever
-  reads it: a call through the interface gives every argument.
-- **`T()`** of a union without `nil`, and of a pointer, is an error: they
-  have no zero value (docs/reference.md, Zero values). It gave the first
-  member's, and a pointer to nothing.
-- **`transmute(T) x`** needs what docs/reference.md (Conversions) says: two
-  types of one size, neither of which holds a pointer. `transmute(string)
-  n` made a string of memory that is none. Where the size of a type is
-  the compiler's to choose, an enum's or a union's, it is refused too.
-- **`@linkname`** is for a file with `import std.unsafe;`, and names the
-  symbol of a function or variable of the package. On a method it did
-  nothing.
-- **A constant converted to `f32` or `f64` fits it**, as one converted to an
-  integer type does: `f32(1e100)` failed inside the compiler.
-- **Words written twice**, `pub pub fn` and `@open @open`, and **names of
-  arguments** where they mean nothing, `int(x: 1)` and `len(s: "a")`,
-  are errors. So is `_ = nil;`, since nothing says of what type it is.
-- **`T(...v)`** of a field whose type is a union, or a `?*T`, that `v` has as
-  a member's type or a `*T`, failed inside the compiler. It is an error,
-  as for any field of another type: set the field after the spread.
-- **A constant with a fraction or an exponent** where an integer is expected
-  fits it, as any other constant does. `val b: u8 = 1e3` was 232.
-- **A tuple that holds a pointer** has no zero value, as a struct that does has
-  none: `make(List<(int, *int)>, 2)`, `m[key]` of such a map and `S()` of a
-  struct with such a field gave a pointer to nothing.
-- **`&` of an expression that is no variable** (`&xs[1:]`, `&(clone xs)`,
-  `&a.(int)`) points to a new variable that holds its value, as `&f()` did.
-  It pointed to memory that held something else.
-- **An arm of a `match`** on a union is one of its types, and `Some(x) =>` or
-  `Colour.Red =>` there is an error, as a pattern `(a, b)` is where the
-  value is no tuple. They failed inside the compiler.
-- **A match that leaves a value out** (docs/reference.md, Match) is an
-  error wherever the value differs from the others. `Circle(_)` and
-  `Rect(0, _)` were taken for all shapes, `(Some(true), _)` and `(None, _)`
-  for all pairs, and so were lists of which two elements are tested, arms
-  that all have a condition where the value is a list, an array or a
-  struct, and `match typeof(x)` with a condition, without `nil`, or with
-  `int` for a `~int`. For such a value no arm ran, and the match gave a
-  zero value or a pointer to nothing. Add the arm that the message names.
-  An `@open` enum of another package needs `_` within an option or a tuple
-  too.
-- **An arm took a value that is not its own**: `Box<string>` a `Box<int>`,
-  one of two types with the same name in two packages the other, and `nil` in a `match typeof(x)`, where the union has no
-  nil, its first type. The first two are right now, the others errors. So
-  are `int => ...` where the value is of a type parameter's type, which
-  named the value `int`; a field given twice in a pattern, or a name, as in
-  `(b, b)`; two `...` in a
-  list's; and a constant that another package keeps for itself.
-- New: `(_, (a, b))` and lists within a tuple's pattern;
-  `Box<int>` and `Box<string>` as arms of one match; `time.Duration`, and
-  the name of a union, as an arm; `3 => ...` where the value is a
-  `T int | u8`.
-- **`self` outside of an `impl` block**, `fn f(self) {}`, was a function
-  without parameters. **Names in a tuple type**, `(x: int, y: int)`, were
-  forgotten: write `(int, int)`, or a struct. Both are errors.
-- **A group of declarations at the end of a body**, `if a { 1 } else { 2 }
-  var (_ = f();)`, was left out, and the value before it returned. The
-  group is the last statement: such a body has no value.
-- New: right programs that were refused. `[10, 20][i] * 2`;
-  `transmute(struct { a: i32; b: i32 }) x`; `>` and `>>` in the brackets of
-  a constant argument, `Array<int, min(n >> 1, 8)>`; `if f(loop { break 1;
-  }) {}` and `if match a { 1 => loop { break true; }, _ => false } {}`;
-  variables named `map` and `chan` in parentheses; and a string with
-  a line that starts with `#cgo_`.
-- New: an enum's static functions can be called, `Colour.parse(s)`. A
-  default value of a generic struct's field may be `Some(3)`, which has
-  nothing of the struct's `T`. `*A | *B => ...` is an arm for two types.
-- New: a block that ends in `break;` or `continue;` needs no value in a
-  `match` or an `if` that gives one, as an arm that leaves needs none. An
-  arrow function may take any number of values, `(xs: ...int) => len(xs)`.
-  An arrow function that ends in a call of several results is one that
-  gives a tuple, where one value is expected: `xs.map(s => s.cut("=")
-  .unwrap(("", "")))` was a list of the first result alone.
-- **Names that clash.** Two lists that name two things, `import
-  std.math.{max}; import std.slices.{max};`, took the first. A name that
-  two `.*` imports export was the language's or the prelude's of that name,
-  if there is one. `import std.ui.gui.*` brought `Blue` as `blue` too, which
-  `gui.blue` never was: write `Blue`. The prelude's private types (`IntType`,
-  `Text`) could be named. Two type parameters, two types of one block, a
-  result and a parameter, `self` and a parameter, a parameter and a type
-  parameter, and a field and a method that are both `pub`, or both not, can
-  no longer have one name: one of them was lost without a word.
-- **`fn main` has no parameters and no result.** `fn main(a: int) int`
-  was compiled, and `a` was whatever was there.
-- **Constraints are compared by the types they list.** A function whose `N`
-  may be an `int` or an `f64` could call one that wants a string or a
-  bool. `nil` was a value of a type parameter that may be an `int` (0).
-  `interface I { Point; }` allowed every type as a constraint. A constraint
-  that lists its own parameter, `<T int | T>`, stopped the compiler.
-- **Type arguments and unions.** `int<3>`, `Box<int, 3>` for a `Box` of one
-  parameter, `any<int>`, `nil | nil` and `~int | nil` are errors; the part
-  that means nothing was dropped.
-- **Declarations with too many values,** `const A = 1, 2;`, or with too few
-  for several names, are errors.
-- **Constants.** `-9223372036854775808 / -1` was the negative number again,
-  `string(4294967361)` was `"A"`, and `-(-u16(255.0))` was 255. The first is
-  9223372036854775808, which no `int` holds, the second `"\uFFFD"` and the
-  third an error. A result beyond 2^(2^31) was no error. `1.5 * (1 << n)`
-  is an error of the checker: write `1.5 * f64(int(1) << n)`.
-- **`impl Vec<3>`** of a `Vec<N const int>` of the package gave its methods
-  to every `Vec`.
-- **A cycle of package variables** was not reported if the package had a
-  warning, and one of them was read before it was set.
-- New: right programs that were refused, some only with certain names of
-  types. `struct A { v: Vec<3> }` before a `struct Vec<N const int>`;
-  `struct S { a: ?*Z } type Z S;`; `struct S { e: E } enum E { Leaf,
-  Node(S) }`; generic types that hold instances of each other; `impl<T>
-  Box<T>` in a package that has a type `T`; `f32` constants just below the
-  limit; `x?.size()` of a type with a private field `size` and a `pub`
-  method `size()`, or a `pub` field and a private method; and a
-  `~Option<int>` constraint.
-- `int | int` is `int`, and no type of its own.
-- **The elements of a list agree.** `[n, r]` of an `int` and an `f64` made a
-  `List<int>`, with 2.7 as 2, and a string and an `int` 65 gave `"A"`. Convert
-  one, `[f64(n), r]`, or say what the list is of, `List<any>`.
-- **A field left out of a struct value has its default value**, however the
-  value is written. `{f: 1}`, `T(...v)` and a struct declared in a function
-  gave it the zero value of its type. A field without a zero value, `at:
-  *int`, has to be given in `{...}` too, as in `T(...)`.
-- **A constant of a type parameter** fits each type it may be. `300` was taken
-  for `T ~u16 | ~u8`, and `T(7) / T(2)` was worked out once for all types.
-- **Private fields and opaque types** are closed to a tuple and to `{...}` as
-  they are to `T(...)`: `val t: time.Instant = (1, 2)` is an error.
-- **A constant that a pattern names in a method** is compared as elsewhere.
-  `K => ...`, with `K = 300`, matched the `u8` 44.
-- **The context** is changed for the function by `context.x++` and `context.x,
-  y = a, b` too, and nothing may point into it. They changed what the callers
-  and other tasks have.
-- **A template** keeps a `}` at the start of a piece, and a `\${` at the end:
-  `` `}a${x}` `` lost the first.
-- **An extension method, or a static function, of a name that the type has**
-  for a method is an error wherever it stands. Below the type's own it was
-  refused, and above it never called.
-- **Declarations of `_`** are checked: `fn _() { ... }` and `struct _ { ... }`
-  could say anything. So is the text of `@deprecated`, which is a string and
-  no template.
-- New: right programs that were refused or stopped the compiler. A guard may
-  have a `?`, an `if`, a `match` or a block, and a function that uses the
-  names of the pattern; so may a default value. `if 2 == match k { ... }`;
-  `b.items[0]()` beside a method `items`; a pointer field with a default;
-  `type J I;` with the default methods of `I`; one package imported under two
-  names; `Some<int>` and `Option<int>.Some` as values, `Option.None` where an
-  option is expected, and `~x`. `type Same<T> = Box<T>` is `Box` in
-  `Same.of(1)` too.
-- **A pipeline into a function is the call it stands for.** `300 |> small`
-  gave a `u8` parameter 44, `3 |> f(_, _)` gave 3 to both, `n |> abs` called
-  a foreign function outside of `unsafe`, and `x |> it` called an `Iterator`.
-  `x |> h` of a variable `h` has no defaults, as `h(x)` has none.
-- **An arrow function is compared with its parameter.** `each(xs, (x: string)
-  => ...)` for a `List<int>` was not, and more parameters than there are
-  values for them, or a type parameter that nothing gives, stopped the
-  compiler or reached the back end.
-- **Constants fit** where `matches(b, 300)` compares them with a `u8`, and
-  `max(1 << n, 2.5)` is an `f64`, which a shift is not: it was 2.
-- **Given twice or too often**: `Point(x: 1, x: 2)`, a second size for a
-  channel, a value after a tuple that fills the parameters (`add(...t, 3)`),
-  and a second type argument for a type that has one. `f<_, int>(x)` took the
-  `int` for the first.
-- **`make`** takes a type, and `make(xs, 3)` of a list `xs` is an error. For a
-  type parameter, each type it may be is a list, a map or a channel; `copy`
-  asks the same of both its arguments. `append(xs, ...s)` spreads a string `s`
-  among bytes only.
-- **An `Option` of a function** is called with `?.` only: `maybe(1)` stopped
-  the compiler. A function out of a list or a tuple has no defaults.
-- **`xs...` and `...xs`** are errors where no variadic parameter takes the
-  list, as in `len(...xs)`.
-- **`Wrap(q)`**, for a struct `Wrap` of one field, is a `Wrap` with `q` in the
-  field if `q` fits it, and converts a `q` with the same field otherwise. It
-  was refused, or the compiler converted what it had checked as a field.
-- **`xs.push(g())`** of a `List<any>`, for a `g` with several results, pushes
-  each of them, as every variadic function takes them. It pushed one tuple.
-- **`pair() |> fmt.println`** writes one value, `(1, 2)`: what is piped is one.
-- New: right calls that were refused or stopped the compiler. In a generic
-  call the arguments may have names in any order, `:name` too; an arrow
-  function may be named, or stand in parentheses; `all(1, w)` takes its type
-  from `w`; a tuple's elements and a call's results say what a type parameter
-  is, and become an `int | string` or a `?*T`, also in a variant,
-  `Rect(...t)`, and in a method added by an `impl`; `append(xs, 1, ...ys)`;
-  `Point(...p, :x)`, which lost `x`; `sync.spawn(() => { 3 })`, and one with a
-  `return` anywhere on a line. A pipeline takes a list for an `Iterator`, more
-  than one value for a variadic parameter, `v?.m(a)` and `_?.m()`, and a name
-  of several functions. Generic calls inside each other no longer take twice
-  the time to compile with each one.
-- New: `string(1 << n)`, whose `1` is an `int`, `sync.Channel<int>(:buffer)`,
-  and a package's variable that is a tuple, `var x = pair();`, or holds a tuple
-  that a call gives. Each stopped the compiler.
-- **Operands are read from left to right** (docs/reference.md, Operators,
-  Order). In `n + f()`, `f(n, g())`, `(n, g())` and `n += f()` a call that
-  changes `n` came first, and so did a block, `n + { n = 5; 0 }`; in
-  `a().m({ ... })` and `xs[a()] = { ... }` the block ran before `a`; and
-  arguments given by name were evaluated in the order of the parameters. The
-  `x` of `x |> f(a, _)` and of `x |> v?.m(a)` came after `a` and after the
-  test of `v`, or, if there is no `v`, not at all. A program that counted on it gives other results now.
-- **The end of a function with a result** (docs/reference.md, Blocks as
-  values). `for val P = v { ... }` ends when `v` doesn't match, a `break`
-  in an operand or below a label leaves its loop, and only the language's
-  `panic` and `todo` and `std.os`'s `exit` and `fail` stop the program,
-  not a function called `todos`, nor one of your own that calls them:
-  write `die(e); panic("unreachable")` in an arm that has no value. A
-  function that reached its end so returned 0, or a pointer to nothing. An
-  `fn(x: int) int { ... }` without its last `return` failed inside the
-  compiler.
-- **Every arm of a `match` that has a value gives one**, or leaves. `match n
-  { 1 => 1, _ => { save(); } }` gave 0, or a pointer to nothing. What a
-  `defer { ... }` runs has no result to give: `return 5;` and `yield 1;` in
-  it are errors, and `return;` ends the block.
-- **A `Result` is assigned before it is read** also after a `for val`, a
-  `break` out of an operand, below a label or with a value, a label before
-  a `match`, in an arrow function outside of all functions, and as the
-  65th such variable of a function. It read as `Ok(0)`.
-- **What a test against `None` shows** ends where other code may have
-  changed the variable (docs/reference.md, Pointers): `&p`, an assignment
-  in the condition, `|>`, templates, `echo`, `yield`, iterators, `defer`
-  blocks, functions made further down, default values, and calls, for a
-  variable of the package. A test after an `else`, in an arm or below a
-  label, `if b { ... } else if p == None { return; }`, says nothing of what
-  follows, and `&(p)` is a `*?*T`, as `&p` is. Test again, or give what was
-  found a name: `if val Some(q) = p`. New: what every branch leaves holds
-  behind an `if` or a `match`, `!(p == None)` is a test, and so is one of a
-  variable that was tested before.
-- **The order of a package's variables** knows of default values, of
-  methods of generic types, and of those a type has from an interface. A
-  variable that was needed so was read as 0, and one that needs itself
-  so is an error.
-- **Assignments are counted and compared.** `a, b = 5`, `v, ok = m[k]`
-  into variables of other types, `var a, b: int = 1`, `var a, b: *int;`
-  and `yield "a", 1` where an `int` and a `string` are wanted are errors.
-- New: a label before any statement, `L: if c { break L; }`; `break L` out
-  of a loop with a value; an arrow function that yields, where an iterator
-  is wanted; `var a, b = v;` of a package, `v` any tuple.
 
 ## 14. A field's name in JSON is the name it is declared with (by hand)
 
@@ -940,7 +634,427 @@ string `codec:"nm"` `` took `--name` and then missed `--nm`). Its flag is
 the field's own, `--name`; to give the flag another name write
 `` `cli:"name=nm"` ``.
 
-## 15. Assembly that was assembled wrongly (by hand)
+## 15. What 1.0.0-rc.4 refuses, or does otherwise than 1.0.0-rc.3 (by hand)
+
+The compiler was held against the reference, rule by rule. Nearly all that
+follows is a program that rc.3 accepted, and that then did something
+other than it says, followed a pointer to nothing, or stopped the compiler.
+No tool rewrites these: the message of each error says what to write.
+
+Compile first, and mend what is refused. Then four changes are left that a
+program may have relied on and no message tells of, for it compiles as
+before and may give other results:
+
+- operands and arguments run [from left to right](#operands-and-calls);
+- `pair() |> fmt.println` writes one value, and `xs.push(pair())` of a
+  `List<any>` pushes two;
+- a field that a struct value leaves out has
+  [its default](#values-that-nothing-gave), however the value is written;
+- the variables of a package are set in
+  [an order](#declarations) that knows more of what each needs.
+
+### The source text
+
+- **Numbers** (docs/reference.md, Integer literals). A whole number
+  starts with no `0`: `0644` was octal, 420, and is an error, written
+  `0o644`, and `07` is written `7`. A `_` is between two digits, once:
+  `1__000`, `1_` and `0x_ff` were accepted. `0b12`, `08`, `0x1.8` and
+  `2i`, which failed inside the compiler, are errors that say what is
+  wrong.
+- **A character literal holds one character.** `'ab'` was `'a'`. A `\`
+  before a line break in a string was kept as a `\`, and is an error as
+  any other escape that is not one: write `\\`. In an element's
+  attribute, a string with such an escape, or a line break, was the empty
+  string. New: `\'` in a string and `\"` in a character.
+- **A name has letters, digits and `_`** (docs/reference.md, Names). Curved
+  quotes, symbols and no-break spaces were taken for letters; a no-break
+  space between two tokens is a space to write. New: a byte order mark
+  at the start of a file is ignored.
+- **A function that nothing can call by its name.** `fn range(n: int)`
+  could be declared, and `range(1)` not written. Where such a function
+  (docs/reference.md, Keywords) isn't `pub`, or is a program's, it is an
+  error: give it another name.
+- **`mut` is an error** wherever it was read and ignored, and `mut fn
+  f(self)`, the older form of `fn f(&self)`, is too: write `&self`.
+  `cast(T) x`, which converted, is written `T(x)`; `auto_cast x` failed
+  inside the compiler, and is an error.
+- **`#build` starts its line.** Blanks may come before it: such a line was
+  skipped by `gloss build`, with the imports after it, so the file was
+  in every build. After a comment on its line it is an error, and so are
+  a `#build` with nothing after it and a second one, which replaced the
+  first, and a no-break space in one.
+- **Words that meant nothing** are errors: `extern` before anything but a
+  `struct`, `foreign` before a declaration, and `pub` or another such word
+  before an `import`. Take them out. So is a field named by a literal,
+  `nil int`, the last of the older fields without a colon.
+- **Words written twice**, `pub pub fn` and `@open @open`, and **names of
+  arguments** where they mean nothing, `int(x: 1)` and `len(s: "a")`,
+  are errors. So is `_ = nil;`, since nothing says of what type it is.
+- **`fn f(a, b: int)`** is written `fn f(a: int, b: int)`, in every list of
+  names with types, and **`val ( a = 1; b: int = 2 );` in a function** as `val a = 1;
+  val b: int = 2;`. Both are errors that show what to write. Groups at
+  package level stay.
+- **`self` outside of an `impl` block**, `fn f(self) {}`, was a function
+  without parameters. **Names in a tuple type**, `(x: int, y: int)`, were
+  forgotten: write `(int, int)`, or a struct. Both are errors.
+- **A group of declarations at the end of a body**, `if a { 1 } else { 2 }
+  var (_ = f();)`, was left out, and the value before it returned. The
+  group is the last statement: such a body has no value.
+
+### Declarations
+
+- **Names that clash.** Two lists that name two things, `import
+  std.math.{max}; import std.slices.{max};`, took the first. A name that
+  two `.*` imports export was the language's or the prelude's of that name,
+  if there is one. `import std.ui.gui.*` brought `Blue` as `blue` too, which
+  `gui.blue` never was: write `Blue`. The prelude's private types (`IntType`,
+  `Text`) could be named. Two type parameters, two types of one block, a
+  result and a parameter, `self` and a parameter, a parameter and a type
+  parameter, and a field and a method that are both `pub`, or both not, can
+  no longer have one name: one of them was lost without a word.
+- **A name stands for one value.** `for i, i in xs` named the value only,
+  and the second field of `Move(x: int, x: int)`, a variant, could not be
+  given or matched by its name. Both are errors: give each its own name, or
+  `_`.
+- **No variable is named `init`.** `var init = 1`, or a constant that is
+  worked out as the program starts, failed inside the compiler, and is an
+  error that says so.
+- **`fn main` has no parameters and no result.** `fn main(a: int) int`
+  was compiled, and `a` was whatever was there.
+- **Declarations of `_`** are checked: `fn _() { ... }` and `struct _ { ... }`
+  could say anything. So is the text of `@deprecated`, which is a string and
+  no template.
+- **A variant has no value of its own.** `Red = 1`, and whatever else stood
+  there, was read and ignored: take it out.
+- **A set of functions is no member of a type** (docs/reference.md, Overload
+  sets). `fn show = { a, b }` in the braces of a struct, an enum, an
+  interface or an `impl` was ignored: move it to package level. `impl T: I
+  { ... }`, which was read as `impl T`, is `impl I for T { ... }`.
+- **An extension method, or a static function, of a name that the type has**
+  for a method is an error wherever it stands. Below the type's own it was
+  refused, and above it never called.
+- **Default values** belong to the parameters of a declared function. One
+  of an arrow function, `(a: int = 3) => a`, was ignored and is an
+  error. One in an interface's method is checked, and a call
+  through the interface may leave the argument out, which it could not. An
+  implementation with other defaults keeps them for calls on its own type.
+- **Declarations with too many values,** `const A = 1, 2;`, or with too few
+  for several names, are errors.
+- **Type arguments and unions.** `int<3>`, `Box<int, 3>` for a `Box` of one
+  parameter, `any<int>`, `nil | nil` and `~int | nil` are errors; the part
+  that means nothing was dropped.
+- **Constraints are compared by the types they list.** A function whose `N`
+  may be an `int` or an `f64` could call one that wants a string or a
+  bool. `nil` was a value of a type parameter that may be an `int` (0).
+  `interface I { Point; }` allowed every type as a constraint. A constraint
+  that lists its own parameter, `<T int | T>`, stopped the compiler.
+- **`impl Vec<3>`** of a `Vec<N const int>` of the package gave its methods
+  to every `Vec`.
+- **`@linkname`** is for a file with `import std.unsafe;`, and names the
+  symbol of a function or variable of the package. On a method it did
+  nothing.
+- **The order of a package's variables** knows of default values, of
+  methods of generic types, and of those a type has from an interface. A
+  variable that was needed so was read as 0, and one that needs itself
+  so is an error. A cycle was not reported if the package had a warning.
+
+### Values that nothing gave
+
+- **No value where there is no zero value** (docs/reference.md, Zero
+  values). `var p: *T;`, `var r: Result<int, string>;` and `var s: S;` of
+  an `S` that holds such a field were accepted at package level, and
+  `{n: 1}`, `T(...v)`, a variant and an element could leave the field out:
+  `*p` then stopped the program, and a `Result` was an `Ok` that no one
+  made. Give a value, a default in the struct (`next: *T = &first`), or
+  make the field an `Option`. The same is so of a `Result` and a union in
+  `make(List<T>, n)` (`make(List<T>, 0, n)`, and `push`), in `m[k]`
+  (`m.get(k)`), in a named result (`(r: Result<int, string>)`: `return` the
+  value) and in an enum's first variant (put one without it first), and of
+  these forms for all of them: `clear(xs)` of a list (`xs = []`), an array
+  literal with fewer elements than the array, and a type nested deeper
+  than ten structs.
+- **`T()`** of a union without `nil`, and of a pointer, is an error: they
+  have no zero value (docs/reference.md, Zero values). It gave the first
+  member's, and a pointer to nothing.
+- **A tuple that holds a pointer** has no zero value, as a struct that does has
+  none: `make(List<(int, *int)>, 2)`, `m[key]` of such a map and `S()` of a
+  struct with such a field gave a pointer to nothing.
+- **`val v, ok = x.(*T)`** gives `v` nothing if `ok` is `false`, and `v` is
+  read only where `ok` is known to be `true`. After `if !ok { fail(); }`
+  the compiler does not know that `fail` never returns, `t.fatal` of a
+  test among them: add a `return;`. A function that gives back both, `return
+  v, ok;`, returns an `Option`: `if ok { Some(v) } else { None }`.
+- **A generic function or type that makes a `T` from nothing**, by `T()`,
+  `var x: T;`, `make(List<T>, n)` or `m[k]`, takes no type without a zero
+  value: `first<*int>` is an error if `first` returns `T()` for an empty
+  list. Return a `?T`. `val v, ok = m[k]` with `v` read where `ok` is true
+  makes nothing.
+- **Types of the standard library that only it can make** are
+  [opaque](reference.md#opaque-types) now. `var g: sync.Guarded<int>;`
+  crashed where `g` was used, and `var re: regex.Regex;`, `fs.File()` (which
+  was the standard input) and the like did, or waited for ever, or
+  encrypted with an empty key. Call the function that makes one,
+  `sync.guard(0)`, and where it comes later hold a `?regex.Regex`. In place
+  of `var re: regex.Regex; match regex.compile(s) { Ok(r) => re = r, ... }`
+  write `val re = match regex.compile(s) { Ok(r) => r, ... };`. They are:
+  `sync`'s `Guarded`, `Atomic`, `AtomicInt`, `Lazy`, `Limit`, `Scope`, `Task`
+  and `Case`; `io`'s `BufferedReader`, `BufferedWriter` and `PipeWriter`;
+  `net`'s `Conn`, `Listener` and `UdpSocket`; `http`'s `Request`, `Socket`,
+  `Takeover` and `TestServer`; `fs.File`, `process.Child`, `regex.Regex`,
+  `sql.Db`, `sql.Tx`, `log.Memory`, `compress.Writer`, `time.Zone`,
+  `time.ZonedDateTime`, `testing.F`, `testing.B` and the prelude's `Stream`;
+  and the keys, ciphers, hashes and connections of `crypto`. In `std.ui`:
+  `Signal`, `Memo`, `Key`, `Runtime` and `Owner`, and the `App`s, elements and
+  nodes. A `sync.Channel<T>` has no zero value either: `sync.Channel<T>()`
+  makes one.
+- **`json.decode` and the other decoders** (`toml`, `csv`, `config`, `cli`)
+  give an error for a type with a field that no document gives, since it is
+  private or has the tag `"-"`, and that has no zero value: `at: *T`. It
+  was a pointer to nothing. Make it a `?*T`, or decode into a struct without
+  it. A union is an error too: an object with `V1` and `V2` was taken for
+  one. `regex.captures` panics for such a field.
+- **A `Result` is assigned before it is read** also after a `for val`, a
+  `break` out of an operand, below a label or with a value, a label before
+  a `match`, in an arrow function outside of all functions, and as the
+  65th such variable of a function. It read as `Ok(0)`.
+- **A field left out of a struct value has its default value**, however the
+  value is written. `{f: 1}`, `T(...v)` and a struct declared in a function
+  gave it the zero value of its type. A field without a zero value, `at:
+  *int`, has to be given in `{...}` too, as in `T(...)`.
+
+### Types, constants and conversions
+
+- **`int | string` is one type in all packages.** A union without a name of
+  its own was another type in each package that wrote it: a value of the one
+  did not go where the other was wanted, or, held in an `any`, was not equal
+  to it and was in no arm for it. `v is T` of a union that another package
+  declares, and a pattern with the names of the fields of a `pub` enum that
+  holds itself, failed inside the compiler. All of these work now.
+- **Constants.** `-9223372036854775808 / -1` was the negative number again,
+  `string(4294967361)` was `"A"`, and `-(-u16(255.0))` was 255. The first is
+  9223372036854775808, which no `int` holds, the second `"\uFFFD"` and the
+  third an error. A result beyond 2^(2^31) was no error. `1.5 * (1 << n)`
+  is an error of the checker: write `1.5 * f64(int(1) << n)`.
+- **A constant with a fraction or an exponent** where an integer is expected
+  fits it, as any other constant does. `val b: u8 = 1e3` was 232.
+- **A constant converted to `f32` or `f64` fits it**, as one converted to an
+  integer type does: `f32(1e100)` failed inside the compiler.
+- **Constants fit** where `matches(b, 300)` compares them with a `u8`, and
+  `max(1 << n, 2.5)` is an `f64`, which a shift is not: it was 2.
+- **A constant of a type parameter** fits each type it may be. `300` was taken
+  for `T ~u16 | ~u8`, and `T(7) / T(2)` was worked out once for all types.
+- **The elements of a list agree.** `[n, r]` of an `int` and an `f64` made a
+  `List<int>`, with 2.7 as 2, and a string and an `int` 65 gave `"A"`. Convert
+  one, `[f64(n), r]`, or say what the list is of, `List<any>`.
+- **Private fields and opaque types** are closed to a tuple and to `{...}` as
+  they are to `T(...)`: `val t: time.Instant = (1, 2)` is an error.
+- **`T(...v)`** of a field whose type is a union, or a `?*T`, that `v` has as
+  a member's type or a `*T`, failed inside the compiler. It is an error,
+  as for any field of another type: set the field after the spread.
+- **`transmute(T) x`** needs what docs/reference.md (Conversions) says: two
+  types of one size, neither of which holds a pointer. `transmute(string)
+  n` made a string of memory that is none. Where the size of a type is
+  the compiler's to choose, an enum's or a union's, it is refused too.
+- **`&` of an expression that is no variable** (`&xs[1:]`, `&(clone xs)`,
+  `&a.(int)`) points to a new variable that holds its value, as `&f()` did.
+  It pointed to memory that held something else.
+- **`&m[k]`** and `&(m[k])` are errors, as `&m[k].x` was. For a missing
+  key they pointed to a zero that all maps share. A `&self` method on
+  `m[k]` or on a part of it is one also if it returns something: it changed
+  a copy. Copy the value to a `var`, change that, and store it.
+
+### Operands and calls
+
+- **Operands are read from left to right** (docs/reference.md, Operators,
+  Order). A program that
+  counted on another order gives other results now. In `n + f()`, `f(n, g())`, `(n, g())` and `n += f()` a call that
+  changes `n` came first, and so did a block, `n + { n = 5; 0 }`; in
+  `a().m({ ... })` and `xs[a()] = { ... }` the block ran before `a`; and
+  arguments given by name were evaluated in the order of the parameters. The
+  `x` of `x |> f(a, _)` and of `x |> v?.m(a)` came after `a` and after the
+  test of `v`, or, if there is no `v`, not at all. An operand before a block was
+  evaluated after it, or twice: in `(f() + 1) + (if c { 10 } else { 20 })`
+  `f` was called two times, and in `two(f(), match g() { ... })` `g` was
+  called before `f`.
+- **`a, b++`** took 1 from `a` and left `b` as it was, and is an error:
+  write a statement for each. A label needs a statement after it.
+- **Assignments are counted and compared.** `a, b = 5`, `v, ok = m[k]`
+  into variables of other types, `var a, b: int = 1`, `var a, b: *int;`
+  and `yield "a", 1` where an `int` and a `string` are wanted are errors.
+- **`...xs`** stands in a call, a list, a struct value or a `yield`. Elsewhere
+  it failed inside the compiler, or was taken as `xs`; a conversion,
+  `List<int>(...xs)`, is no such call, and takes one value. In an element, `<Div {x}>` and `<Div
+  {...props}>` were ignored, whatever `x` was: write each attribute with
+  its name; for a list of children write `{xs}`, not `{...xs}`.
+- **`xs[1::3]`** was `xs[1:3]`. A slice with a second colon says where it
+  ends, `xs[1:2:3]`.
+- **A pipeline into a function is the call it stands for.** `300 |> small`
+  gave a `u8` parameter 44, `3 |> f(_, _)` gave 3 to both, `n |> abs` called
+  a foreign function outside of `unsafe`, and `x |> it` called an `Iterator`.
+  `x |> h` of a variable `h` has no defaults, as `h(x)` has none.
+- **An arrow function is compared with its parameter.** `each(xs, (x: string)
+  => ...)` for a `List<int>` was not, and more parameters than there are
+  values for them, or a type parameter that nothing gives, stopped the
+  compiler or reached the back end.
+- **Given twice or too often**: `Point(x: 1, x: 2)`, a second size for a
+  channel, a value after a tuple that fills the parameters (`add(...t, 3)`),
+  and a second type argument for a type that has one. `f<_, int>(x)` took the
+  `int` for the first.
+- **`xs...` and `...xs`** are errors where no variadic parameter takes the
+  list, as in `len(...xs)`.
+- **`make`** takes a type, and `make(xs, 3)` of a list `xs` is an error. For a
+  type parameter, each type it may be is a list, a map or a channel; `copy`
+  asks the same of both its arguments. `append(xs, ...s)` spreads a string `s`
+  among bytes only.
+- **`Wrap(q)`**, for a struct `Wrap` of one field, is a `Wrap` with `q` in the
+  field if `q` fits it, and converts a `q` with the same field otherwise. It
+  was refused, or the compiler converted what it had checked as a field.
+- **An `Option` of a function** is called with `?.` only: `maybe(1)` stopped
+  the compiler. A function out of a list or a tuple has no defaults.
+- **`xs.push(g())`** of a `List<any>`, for a `g` with several results, pushes
+  each of them, as every variadic function takes them. It pushed one tuple.
+- **`pair() |> fmt.println`** writes one value, `(1, 2)`: what is piped is one.
+- **The context** is changed for the function by `context.x++` and `context.x,
+  y = a, b` too, and nothing may point into it. They changed what the callers
+  and other tasks have.
+
+### Patterns and `match`
+
+- **A match that leaves a value out** (docs/reference.md, Match) is an
+  error wherever the value differs from the others. `Circle(_)` and
+  `Rect(0, _)` were taken for all shapes, `(Some(true), _)` and `(None, _)`
+  for all pairs, and so were lists of which two elements are tested, arms
+  that all have a condition where the value is a list, an array or a
+  struct, and `match typeof(x)` with a condition, without `nil`, or with
+  `int` for a `~int`. For such a value no arm ran, and the match gave a
+  zero value or a pointer to nothing. Add the arm that the message names.
+  An `@open` enum of another package needs `_` within an option or a tuple
+  too.
+- **An arm took a value that is not its own**: `Box<string>` a `Box<int>`,
+  one of two types with the same name in two packages the other, and `nil` in a `match typeof(x)`, where the union has no
+  nil, its first type. The first two are right now, the others errors. So
+  are `int => ...` where the value is of a type parameter's type, which
+  named the value `int`; a field given twice in a pattern, or a name, as in
+  `(b, b)`; two `...` in a
+  list's; and a constant that another package keeps for itself.
+- **An arm of a `match`** on a union is one of its types, and `Some(x) =>` or
+  `Colour.Red =>` there is an error, as a pattern `(a, b)` is where the
+  value is no tuple. They failed inside the compiler.
+- **A tuple's elements have no names** in a pattern. `(x: 5, _)` was
+  taken as `(_)`, so the arm matched every pair: write `(5, _)`. A
+  pattern for more or fewer elements than the tuple has is an error.
+- **A constant that a pattern names in a method** is compared as elsewhere.
+  `K => ...`, with `K = 300`, matched the `u8` 44.
+
+### Where a function ends, and what a test shows
+
+- **The end of a function with a result** (docs/reference.md, Blocks as
+  values). `for val P = v { ... }` ends when `v` doesn't match, a `break`
+  in an operand or below a label leaves its loop, and only the language's
+  `panic` and `todo` and `std.os`'s `exit` and `fail` stop the program,
+  not a function called `todos`, nor one of your own that calls them:
+  write `die(e); panic("unreachable")` in an arm that has no value. A
+  function that reached its end so returned 0, or a pointer to nothing. An
+  `fn(x: int) int { ... }` without its last `return` failed inside the
+  compiler.
+- **Every arm of a `match` that has a value gives one**, or leaves. `match n
+  { 1 => 1, _ => { save(); } }` gave 0, or a pointer to nothing. What a
+  `defer { ... }` runs has no result to give: `return 5;` and `yield 1;` in
+  it are errors, and `return;` ends the block.
+- **What a test against `None` shows** ends where other code may have
+  changed the variable (docs/reference.md, Pointers): `&p`, an assignment
+  in the condition, `|>`, templates, `echo`, `yield`, iterators, `defer`
+  blocks, functions made further down, default values, and calls, for a
+  variable of the package. A test after an `else`, in an arm or below a
+  label, `if b { ... } else if p == None { return; }`, says nothing of what
+  follows, and `&(p)` is a `*?*T`, as `&p` is. Test again, or give what was
+  found a name: `if val Some(q) = p`. New: what every branch leaves holds
+  behind an `if` or a `match`, `!(p == None)` is a test, and so is one of a
+  variable that was tested before.
+
+### The standard library, and what a program does as it runs
+
+- **A list that gets shorter** (`pop`, `removeAt`, `removeRange`, `retain`,
+  `compactBy`, `clear`) leaves an element, and no pointer to nothing, in
+  the places that it gives up, for a second list that still has them. What
+  has a zero value leaves that, as before.
+- **These panic now.** `xs[:n]` with `n` beyond `len(xs)`, where the
+  elements have no zero value, and in a generic function where they are
+  of a type parameter's type: append instead of slicing up to the capacity.
+  A function that recovers a panic and whose result has no zero value: it
+  returned a pointer to nothing. Give the result to a variable around it
+  (docs/reference.md, Panics).
+- **`cmp.or`** takes one argument at least.
+- **`sync.mapAll`** in a cancelled context calls its function for the
+  elements that are left, too. It returned a list with zero values for them.
+- **A template** keeps a `}` at the start of a piece, and a `\${` at the end:
+  `` `}a${x}` `` lost the first.
+
+### The compiler's flags
+
+
+### New: what was refused, or stopped the compiler
+
+- A label may open the block of an `if Debug { rows: for ... }`, a
+  variable may be named `spawn` before `in` and `is`, and the message of a
+  `todo` may be a template with insertions.
+- `(_, (a, b))` and lists within a tuple's pattern;
+  `Box<int>` and `Box<string>` as arms of one match; `time.Duration`, and
+  the name of a union, as an arm; `3 => ...` where the value is a
+  `T int | u8`.
+- Right programs that were refused. `[10, 20][i] * 2`;
+  `transmute(struct { a: i32; b: i32 }) x`; `>` and `>>` in the brackets of
+  a constant argument, `Array<int, min(n >> 1, 8)>`; `if f(loop { break 1;
+  }) {}` and `if match a { 1 => loop { break true; }, _ => false } {}`;
+  variables named `map` and `chan` in parentheses; and a string with
+  a line that starts with `#cgo_`.
+- An enum's static functions can be called, `Colour.parse(s)`. A
+  default value of a generic struct's field may be `Some(3)`, which has
+  nothing of the struct's `T`. `*A | *B => ...` is an arm for two types.
+- A block that ends in `break;` or `continue;` needs no value in a
+  `match` or an `if` that gives one, as an arm that leaves needs none. An
+  arrow function may take any number of values, `(xs: ...int) => len(xs)`.
+  An arrow function that ends in a call of several results is one that
+  gives a tuple, where one value is expected: `xs.map(s => s.cut("=")
+  .unwrap(("", "")))` was a list of the first result alone.
+- Right programs that were refused, some only with certain names of
+  types. `struct A { v: Vec<3> }` before a `struct Vec<N const int>`;
+  `struct S { a: ?*Z } type Z S;`; `struct S { e: E } enum E { Leaf,
+  Node(S) }`; generic types that hold instances of each other; `impl<T>
+  Box<T>` in a package that has a type `T`; `f32` constants just below the
+  limit; `x?.size()` of a type with a private field `size` and a `pub`
+  method `size()`, or a `pub` field and a private method; and a
+  `~Option<int>` constraint.
+- `int | int` is `int`, and no type of its own.
+- Right programs that were refused or stopped the compiler. A guard may
+  have a `?`, an `if`, a `match` or a block, and a function that uses the
+  names of the pattern; so may a default value. `if 2 == match k { ... }`;
+  `b.items[0]()` beside a method `items`; a pointer field with a default;
+  `type J I;` with the default methods of `I`; one package imported under two
+  names; `Some<int>` and `Option<int>.Some` as values, `Option.None` where an
+  option is expected, and `~x`. `type Same<T> = Box<T>` is `Box` in
+  `Same.of(1)` too.
+- Right calls that were refused or stopped the compiler. In a generic
+  call the arguments may have names in any order, `:name` too; an arrow
+  function may be named, or stand in parentheses; `all(1, w)` takes its type
+  from `w`; a tuple's elements and a call's results say what a type parameter
+  is, and become an `int | string` or a `?*T`, also in a variant,
+  `Rect(...t)`, and in a method added by an `impl`; `append(xs, 1, ...ys)`;
+  `Point(...p, :x)`, which lost `x`; `sync.spawn(() => { 3 })`, and one with a
+  `return` anywhere on a line. A pipeline takes a list for an `Iterator`, more
+  than one value for a variadic parameter, `v?.m(a)` and `_?.m()`, and a name
+  of several functions. Generic calls inside each other no longer take twice
+  the time to compile with each one.
+- `string(1 << n)`, whose `1` is an `int`, `sync.Channel<int>(:buffer)`,
+  and a package's variable that is a tuple, `var x = pair();`, or holds a tuple
+  that a call gives. Each stopped the compiler.
+- A label before any statement, `L: if c { break L; }`; `break L` out
+  of a loop with a value; an arrow function that yields, where an iterator
+  is wanted; `var a, b = v;` of a package, `v` any tuple.
+- A value of an opaque type may go into a union that has the type, and
+  be converted to an interface.
+
+### Assembly
 
 `glossasm`, which assembles a package's `.s` files, refuses instructions
 that it cannot encode. It took them before, and wrote other
@@ -1017,83 +1131,3 @@ names its line.
 **Both:** the constant of `DATA x+0(SB)/1, $300` has to fit the bytes
 that it is given, and a `TEXT` with a frame or arguments of more than 1 GB
 is refused.
-
-## 16. Values that nothing gave, and names that share a type (by hand)
-
-Safe code can no longer come by a pointer to nothing. A program that
-does not hold a pointer, a `Result` or a union without `nil` in a value
-that it leaves without one is not affected by the first three.
-
-- **No value where there is no zero value** (docs/reference.md, Zero
-  values). `var p: *T;`, `var r: Result<int, string>;` and `var s: S;` of
-  an `S` that holds such a field were accepted at package level, and
-  `{n: 1}`, `T(...v)`, a variant and an element could leave the field out:
-  `*p` then stopped the program, and a `Result` was an `Ok` that no one
-  made. Give a value, a default in the struct (`next: *T = &first`), or
-  make the field an `Option`. The same is so of a `Result` and a union in
-  `make(List<T>, n)` (`make(List<T>, 0, n)`, and `push`), in `m[k]`
-  (`m.get(k)`), in a named result (`(r: Result<int, string>)`: `return` the
-  value) and in an enum's first variant (put one without it first), and of
-  these forms for all of them: `clear(xs)` of a list (`xs = []`), an array
-  literal with fewer elements than the array, and a type nested deeper
-  than ten structs.
-- **`val v, ok = x.(*T)`** gives `v` nothing if `ok` is `false`, and `v` is
-  read only where `ok` is known to be `true`. After `if !ok { fail(); }`
-  the compiler does not know that `fail` never returns, `t.fatal` of a
-  test among them: add a `return;`. A function that gives back both, `return
-  v, ok;`, returns an `Option`: `if ok { Some(v) } else { None }`.
-- **A generic function or type that makes a `T` from nothing**, by `T()`,
-  `var x: T;`, `make(List<T>, n)` or `m[k]`, takes no type without a zero
-  value: `first<*int>` is an error if `first` returns `T()` for an empty
-  list. Return a `?T`. `val v, ok = m[k]` with `v` read where `ok` is true
-  makes nothing.
-- **Types of the standard library that only it can make** are
-  [opaque](reference.md#opaque-types) now. `var g: sync.Guarded<int>;`
-  crashed where `g` was used, and `var re: regex.Regex;`, `fs.File()` (which
-  was the standard input) and the like did, or waited for ever, or
-  encrypted with an empty key. Call the function that makes one,
-  `sync.guard(0)`, and where it comes later hold a `?regex.Regex`. In place
-  of `var re: regex.Regex; match regex.compile(s) { Ok(r) => re = r, ... }`
-  write `val re = match regex.compile(s) { Ok(r) => r, ... };`. They are:
-  `sync`'s `Guarded`, `Atomic`, `AtomicInt`, `Lazy`, `Limit`, `Scope`, `Task`
-  and `Case`; `io`'s `BufferedReader`, `BufferedWriter` and `PipeWriter`;
-  `net`'s `Conn`, `Listener` and `UdpSocket`; `http`'s `Request`, `Socket`,
-  `Takeover` and `TestServer`; `fs.File`, `process.Child`, `regex.Regex`,
-  `sql.Db`, `sql.Tx`, `log.Memory`, `compress.Writer`, `time.Zone`,
-  `time.ZonedDateTime`, `testing.F`, `testing.B` and the prelude's `Stream`;
-  and the keys, ciphers, hashes and connections of `crypto`. In `std.ui`:
-  `Signal`, `Memo`, `Key`, `Runtime` and `Owner`, and the `App`s, elements and
-  nodes. A `sync.Channel<T>` has no zero value either: `sync.Channel<T>()`
-  makes one.
-- **`json.decode` and the other decoders** (`toml`, `csv`, `config`, `cli`)
-  give an error for a type with a field that no document gives, since it is
-  private or has the tag `"-"`, and that has no zero value: `at: *T`. It
-  was a pointer to nothing. Make it a `?*T`, or decode into a struct without
-  it. A union is an error too: an object with `V1` and `V2` was taken for
-  one. `regex.captures` panics for such a field.
-- **`cmp.or`** takes one argument at least.
-- **`sync.mapAll`** in a cancelled context calls its function for the
-  elements that are left, too. It returned a list with zero values for them.
-- New: a value of an opaque type may go into a union that has the type, and
-  be converted to an interface.
-- **A list that gets shorter** (`pop`, `removeAt`, `removeRange`, `retain`,
-  `compactBy`, `clear`) leaves an element, and no pointer to nothing, in
-  the places that it gives up, for a second list that still has them. What
-  has a zero value leaves that, as before.
-- **These panic now.** `xs[:n]` with `n` beyond `len(xs)`, where the
-  elements have no zero value, and in a generic function where they are
-  of a type parameter's type: append instead of slicing up to the capacity.
-  A function that recovers a panic and whose result has no zero value: it
-  returned a pointer to nothing. Give the result to a variable around it
-  (docs/reference.md, Panics).
-- **`&m[k]`** and `&(m[k])` are errors, as `&m[k].x` was. For a missing
-  key they pointed to a zero that all maps share. A `&self` method on
-  `m[k]` or on a part of it is one also if it returns something: it changed
-  a copy. Copy the value to a `var`, change that, and store it.
-- **Default values of interfaces' methods work.** A call through the
-  interface had to give every argument. An implementation with other
-  defaults keeps them for calls on its own type.
-- **`fn f(a, b: int)`** is written `fn f(a: int, b: int)`, in every list of
-  names with types, and **`val ( a = 1; b: int = 2 );` in a function** as `val a = 1;
-  val b: int = 2;`. Both are errors that show what to write. Groups at
-  package level stay.
