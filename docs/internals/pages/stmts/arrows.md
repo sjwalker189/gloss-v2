@@ -175,7 +175,10 @@ ofExpression(e, w):
         h <- Tuple(elems: ts)
     outer <- here.fn
     here.fn <- functionOf1(ts, w)
-    x <- worth(v, h)
+    if ts = [] and v is MatchExpr:
+        x <- matched(v, none, false)
+        note(v, x)
+    else: x <- worth(v, h)
     here.fn <- outer
     if x.mode = Invalid or ts = []:
         return []
@@ -267,6 +270,8 @@ ofBody(e, w):
     return [fn.found]
 ```
 
+In `xs.forEach(x => match x { ... })` nobody wants a result. Such a `match` is looked at like one that [stands alone](values.md#a-match), and its arms may give a value or none.
+
 `worth` looks at a value of which it is not yet known whether it is one:
 
 ```pseudo | Like valued, but a call without a value is no mistake here.
@@ -286,20 +291,22 @@ worth(e, hint):
 
 `isVoid` is true for `void` and for every struct without fields that has no name. `void` is a type with one value, which takes no room. So `fn() void` has a result, and still nobody has to write it. An arrow function that ends without a value is one of `void` where a `void` is wanted, or where nothing is known: `sync.spawn(() => work())` makes a `Task<void>`.
 
+A type is printed with the names of the parameters, and `void` as [`struct {}`](../types/text.md).
+
 {{check stmts-gives}}
 | Expression | Expected | Type |
 | --- | --- | --- |
-| `(x: int) => x > 1` | nothing | `fn(int) bool` |
-| `x => x + 1` | `fn(int) int` | `fn(int) int` |
+| `(x: int) => x > 1` | nothing | `fn(x: int) bool` |
+| `x => x + 1` | `fn(int) int` | `fn(x: int) int` |
 | `() => 1` | `fn(int, string) int` | `fn(int, string) int` |
-| `(x: int) => save()` | nothing | `fn(int)` |
+| `(x: int) => save()` | nothing | `fn(x: int)` |
 | `() => pair()` | nothing | `fn() (int, string)` |
 | `() => (1, "a")` | nothing | `fn() (int, string)` |
 | `() => (1, "a")` | `fn() (int, string)` | `fn() (int, string)` |
-| `() => save()` | `fn() void` | `fn() void` |
+| `() => save()` | `fn() void` | `fn() struct {}` |
 | `() => { save(); }` | nothing | `fn()` |
-| `(c: bool) => { if c { return 1; } 2 }` | nothing | `fn(bool) int` |
-| `(xs: ...int) => len(xs)` | nothing | `fn(...int) int` |
+| `(c: bool) => { if c { return 1; } 2 }` | nothing | `fn(c: bool) int` |
+| `(xs: ...int) => len(xs)` | nothing | `fn(xs: ...int) int` |
 
 {{check stmts-says}}
 | In a function, or a program | What the checker says |

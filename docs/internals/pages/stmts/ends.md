@@ -206,4 +206,4 @@ The answer could also come from the back end, which has [[a graph of blocks => 4
 
 ## How to test your own
 
-Compare the table first. Then make bodies at random, out of `if`, `match`, `for`, labels, `break` and `return`, with blocks as operands, and with conditions that are taken from a list of random bits. Give each function a result that cannot be there by accident, and run what your rule accepts with many lists. The site's check does this with {{m stmts.bodies}} functions, and with the compiler's own rule it finds functions that return nothing. Run without the condition `for val` first: this one mistake would hide all others.
+Compare the table first. Then make bodies at random, out of `if`, `match`, `for`, labels, `break` and `return`, with blocks as operands, and with conditions that are taken from a list of random bits. Give each function a result that cannot be there by accident, and run what your rule accepts with many lists. The site's check does this with 1,500 functions, and with the compiler's own rule it finds functions that return nothing. Run without the condition `for val` first: this one mistake would hide all others.

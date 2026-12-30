@@ -165,10 +165,7 @@ afterMatch(e, set, f):
     for a in e.arms:
         if a.guard /= none:
             lookIn(a.guard, set, f)
-        b <- set
-        if isStatement(a.body):
-            b <- after(a.body, set, f)
-        else: lookIn(a.body, set, f)
+        b <- after(a.body, set, f)
         if ends(a.body): b <- f.all
         out <- both(out, b)
     return out
@@ -226,11 +223,11 @@ A `break` with a label is counted for every loop and label around it. That is mo
 | `var r: Result<int, string>;` | nothing | nothing |
 | `var u: int \| string;` | nothing | nothing |
 | `for { if n > 3 { r = Ok(n); break; } save(); }` | nothing | `r` |
-| `if n > 3` | nothing | nothing |
+| `if n > 3 { r = Ok(n); break; }` | nothing | nothing |
 | `r = Ok(n);` | nothing | `r` |
 | `break;` | `r` | all |
 | `save();` | nothing | nothing |
-| `match n { 1 => { u = 1; }, 2 => { return; }, _ => { u = "x"; } }` | `r` | `r` `u` |
+| `match n { 1 => { u = 1; }, 2 => { return; }, _ => { u = "x"; }, }` | `r` | `r` `u` |
 | `u = 1;` | `r` | `r` `u` |
 | `return;` | `r` | all |
 | `u = "x";` | `r` | `r` `u` |
@@ -282,4 +279,4 @@ Each statement is gone through once, and `ends` looks into the last statements a
 
 ## How to test your own
 
-The set is a claim about all ways through a program, so try the ways. Make bodies at random, with one or two such variables, with loops, labels, `match`, `defer`, blocks as operands and conditions that assign. Assign only `Ok(1)` and more, never `Ok(0)`. Run what your rule accepts with random answers for the conditions. If `Ok(0)` is ever printed, a way was missed. The site's check runs {{m stmts.bodies}} functions so.
+The set is a claim about all ways through a program, so try the ways. Make bodies at random, with one or two such variables, with loops, labels, `match`, `defer`, blocks as operands and conditions that assign. Assign only `Ok(1)` and more, never `Ok(0)`. Run what your rule accepts with random answers for the conditions. If `Ok(0)` is ever printed, a way was missed. The site's check runs 1,500 functions so.

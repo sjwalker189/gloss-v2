@@ -17,7 +17,7 @@ The pages on [statements](../stmts/functions.md), [values of blocks](../stmts/va
 | unused | `declared and not used: ‹1›` |
 | variadic default | `a variadic parameter can't have a default value` |
 | default not constant | `‹1› (‹2›) is not constant: a generic function's default value is a constant or a type parameter's zero value, A()` |
-| unsafe not imported | `an unsafe block is only allowed in a file that imports std.unsafe` |
+| unsafe, no import | `an unsafe block is only allowed in a file that imports std.unsafe` |
 | function inside | `a function is declared at package level or in an impl: inside a function, write val ‹1› = (x: T) => ...` |
 | inspect alone | `‹1› returns ‹2› formatted as a string and prints nothing: print it with echo ‹2› or fmt.println(‹1›)` |
 | not used | `‹1› is not used` |
@@ -95,3 +95,38 @@ These texts are parts of others, which `say` puts into a hole:
 | spread alone | `yield ...xs gives each value of xs, and is written alone: write a yield for each of the others` |
 | one value a time | `yield gives one value at a time, and this gives ‹1›: write a yield for each, or yield (a, b) for a tuple` |
 | so many values | `yield gives ‹1› values here, and this gives ‹2›` |
+
+Where a message stands is in the pseudocode, by the first argument of `error`: at the beginning of a node or a token. "missing return" and "block without" stand at the `}` of the block. A message about a variable of a package stands at its name.
+
+## Words from elsewhere
+
+The pseudocode uses these words, and no page of its chapters defines them. The words of [the pages on expressions](../operands/messages.md#words-from-elsewhere) are used as well. The first table has those that read the tree and the scopes:
+
+{{check stmts-words}}
+| Word | What it gives |
+| --- | --- |
+| `tailOf(b)` | [the statement that gives a block its value](../tree/answers.md#the-tail), or `none` |
+| `closing(b)` | the token `}` of a block |
+| `clause(s, 0)` | what stands before the first `;` in the head of a `for` or an `if`, if it is an expression and no statement |
+| `isForVal(s)` | whether a loop is a `for val P = e { }` |
+| `isStatement(n)` | whether the kind of the node is one of [the statements](node-kinds.md), a declaration in a function included. A `Block` is one |
+| `unparen(e)`, `blockOf(e)` | `e` without parentheses around it; the block of the statement that `e` is |
+| `joined(ns)`, `min(a, b)`, `placeOf(x, l)` | names with ", " between them; the smaller number; the place of `x` in the list `l`, from 0 |
+| `enter()`, `leave()` | makes a new innermost scope; drops it |
+| `bring(v)`, `makeName(t, u, c, w)`, `smaller(n, t)` | puts a variable into the innermost scope; makes a variable with the name `t` and the type `u`, a constant if `c`, one that can be assigned to if `w`, and puts it there; does so for a name that [a test has made smaller](../stmts/narrowing.md#a-member-of-a-union) |
+| `declaredBy(s)` | the objects that a declaration has made |
+| `used(o)`, `inFunction(o)` | whether the object is read anywhere, which is more than being the whole left side of a plain `=`; whether it is declared in a function |
+| `parameter(e, i, t)`, `unnamed1(v)`, `signature(e, ps, rs, w)`, `headOf(e)` | the parts of [the type of an arrow function](../stmts/arrows.md#the-type-of-an-arrow-function) |
+
+The second has those that other chapters teach:
+
+{{check stmts-words}}
+| Word | What it gives | Where |
+| --- | --- | --- |
+| `unpack(d, tested)`, `testsName(n)`, `mayFail(p)` | binds the names of a pattern, and looks at the value; whether a name alone is a pattern, a variant or a constant; whether a value can fail to fit the pattern | [[2.15]] |
+| `subject(e)`, `inArm(e, a, t)` | the type of the value behind `match`, which is looked at; binds the names of an arm, and looks at its guard | [[2.15]] |
+| `isVariant(e)`, `isZeroOf(e)`, `isVoid(t)` | whether the node was noted as a variant; whether it is `T()` for a type parameter `T`; whether the type is a struct without fields and without a name | [[2.10]], [[2.11]], [[2.1]] |
+| `holdsOpaque(t)` | the package of an opaque type of another package that `t` is, or that a field, an element or a part of `t` is; or `none` | [[2.10]] |
+| `mayBeUnsafe()` | whether the file imports `std.unsafe` | [[2.7]] |
+| `refused(s)` | looks at a statement that only the packages that make tasks may have, and reports the older forms | [the page on paths](path-rules.md) |
+| `namesIn(n)`, `textsOf(o)` | the objects of the names in a node, in the order of the text; [what belongs to an object](../stmts/order.md#what-a-value-needs) | [[2.18]], [[2.17]] |

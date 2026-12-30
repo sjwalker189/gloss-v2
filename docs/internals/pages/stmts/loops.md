@@ -21,7 +21,7 @@ for x in xs { _ = x; } for k, v in m { _ = (k, v); } for i in n { _ = i; }
 | `for val P = e { }` | `isForVal`; `init` is a `DeclareStmt` with a pattern |
 | `loop { }` | `isLoop` and nothing else. `for { }` is the same without a value |
 
-```pseudo | A loop. t is where its value goes, or none: only loop { } has one. clause(s, i) is the part i of the three between the semicolons, if it is an expression.
+```pseudo | A loop. t is where its value goes, or none: only loop { } has one. clause(s, 0) is what stands before the first semicolon, if it is an expression.
 loop(s, t):
     before <- here.loops
     here.loops <- before + [none]
@@ -41,8 +41,6 @@ loop(s, t):
             s.body))
         if s.post /= none:
             statement(s.post, none)
-        else if clause(s, 2) /= none:
-            expr(clause(s, 2), none)
         forget(m)
     m <- show(shown)
     block(s.body, none)
@@ -240,7 +238,6 @@ labelled(s):
 
 functionOf(n):
     p <- n.parent
-    if p = none: return n
     if p is ArrowFn, FnLit or FnDecl:
         return p
     return functionOf(p)
@@ -380,7 +377,6 @@ A function whose body has a `yield` is a **[[generator]]**. It returns an `Itera
 
 ```pseudo | Whether a body has a yield, functions inside apart. Then yield v and yield ...xs.
 yields(n):
-    if n = none: return false
     if n is YieldStmt: return true
     return any(yields(c)
         for c in n.children

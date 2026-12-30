@@ -17,6 +17,7 @@ A chapter teaches how a table is made and read, and a reference page has all of 
 | In which type are the methods of `string` and `int`, and what is this function `Gloss_...`? | [The rest of the prelude](ref/prelude.md) |
 | May a value of this type be converted to that one, and what happens to it? | [Conversions](ref/conversions.md) |
 | When is this message given, and for which program? | [Every diagnostic](ref/diagnostics.md) |
+| Which text has this message about a statement, and what does this word of the pseudocode on statements give? | [Messages and words of statements](ref/stmts-messages.md) |
 | Which step of the checker says it, and what does the checker keep between two steps? | [Which step says what](ref/check-steps.md) |
 | How was this written before 2027, and what is said of it now? | [Older forms, and words out of place](ref/older-forms.md) |
 | What does this `@name` or `#name` do, and where may it stand? | [Attributes and # forms](ref/attributes.md) |

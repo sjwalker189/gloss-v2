@@ -1,5 +1,5 @@
 title: What a test shows
-tab: Narrowing
+tab: Narrowing by tests
 chapter: 2.16
 place: 1
 need: Required. Without it a pointer that may be absent has to be taken out by hand at each use, and std does not compile.
@@ -175,7 +175,7 @@ This is less than [`leaves`](ends.md#the-rule), which would be right too: after 
 
 ## && and ||
 
-The right side of `a && b` runs only if `a` was true, and that of `a || b` only if it was false. [The operator](../operands/operators.md#and-and) shows it before it looks at the right side. In `logic(e)` these lines stand between those that look at the two sides:
+The right side of `a && b` runs only if `a` was true, and that of `a || b` only if it was false. [The operator](../operands/operators.md#and) shows it before it looks at the right side. In `logic(e)` these lines stand between those that look at the two sides:
 
 ```stmts-part | In `logic(e)`, in place of `y <- valued(e.rhs, b)`.
     enter()
@@ -454,7 +454,7 @@ The compiler of today ends narrowing in fewer places. Each of these programs is 
 | `fn main() { var p: ?*N = Some(&N(v: 1)); val q = &p; if p != None { *q = None; _ = p.v; } }` | the address of `p` |
 | `fn main() { var p: ?*N = Some(&N(v: 1)); if p != None && { p = None; true } { _ = p.v; } }` | an assignment in the condition |
 | `fn main() { val a = &N(v: 1, next: Some(&N(v: 2))); if a.next != None { a \|> cut; _ = a.next.v; } }` | a call by `\|>` |
-| `fn main() { val a = &N(v: 1, next: Some(&N(v: 2))); val w = W(n: a); if a.next != None { val s = \`${w}\`; _ = (s, a.next.v); } }` | the method `string` in a template |
+| `` fn main() { val a = &N(v: 1, next: Some(&N(v: 2))); val w = W(n: a); if a.next != None { val s = `${w}`; _ = (s, a.next.v); } } `` | the method `string` in a template |
 | `fn main() { val a = &N(v: 1, next: Some(&N(v: 2))); val w = W(n: a); if a.next != None { echo w; _ = a.next.v; } }` | the same in `echo` |
 | `fn main() { val a = &N(v: 1, next: Some(&N(v: 2))); for x in gives(a) { a.next = None; _ = x; } }` | what runs at a `yield` in `gives` |
 | `fn main() { val a = &N(v: 1, next: Some(&N(v: 2))); val it = cuts(a); var t = 0; if a.next != None { for x in it { t += x + a.next.v; } } }` | what an iterator does |
@@ -464,9 +464,17 @@ The compiler of today ends narrowing in fewer places. Each of these programs is 
 | `fn main() { var p: ?*N = Some(&N(v: 1)); if p != None { defer { _ = p.v; } p = None; } }` | that a `defer` runs later |
 | `fn at(p: ?*N) int { if p == None { for { L: { break; } } } return p.v; } fn main() { _ = at(None); }` | [the `break` below a label](ends.md#what-the-compiler-does-wrongly) |
 
-`N` has the fields `v: int` and `next: ?*N`, `G` is a variable of the package, and `cut`, `cuts`, `gives`, `drop` and `W` [do harm](../../code) as their names say.
+`N` has the fields `v: int` and `next: ?*N`, and `G` is a variable of the package. The others do harm, as their names say:
 
-One more has nothing to do with the rule: `a.next.v + cut2(a)` crashes too, because the back end reads `a.next` after the call. The language says that operands are evaluated from left to right. With numbers the same fault gives a wrong sum: [[3.16]] has the order.
+{{code docs/internals/running/stmtscrash.gl cut}}
+
+{{code docs/internals/running/stmtscrash.gl cuts}}
+
+{{code docs/internals/running/stmtscrash.gl gives}}
+
+`W` holds the node `n`, and its method `string` calls `cut(self.n)`. `drop()` sets `G` to `None`.
+
+One more has nothing to do with the rule: `a.next.v + cutting(a)` crashes too, because the back end reads `a.next` after the call. The language says that operands are evaluated from left to right. With numbers the same fault gives a wrong sum: [[3.16]] has the order.
 
 ## What stays open
 
@@ -488,4 +496,4 @@ A name for each path is less than what compilers can do. A finer analysis would 
 
 ## How to test your own
 
-Make programs that walk through lists with `if`, loops, calls that cut the list, arrow functions, `defer`, `&` and blocks in conditions. Compare what your checker accepts with the compiler's, and expect the differences of the table above. Then run what yours accepts, with random answers for the other conditions. Not one may stop at a pointer that is `nil`. The site's check runs {{m stmts.bodies}} functions.
+Make programs that walk through lists with `if`, loops, calls that cut the list, arrow functions, `defer`, `&` and blocks in conditions. Compare what your checker accepts with the compiler's, and expect the differences of the table above. Then run what yours accepts, with random answers for the other conditions. Not one may stop at a pointer that is `nil`. The site's check runs 1,500 functions.

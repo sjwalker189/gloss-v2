@@ -208,18 +208,20 @@ A `break` without a value in a loop that needs one is an error. The rule has a c
 
 A `match` gives the value of the arm that runs. What a pattern means, and whether there is an arm for each value, is [[the next chapter => 2.15]]. Here only the bodies of the arms count:
 
-```pseudo | match s { p => body, ... }. asValue is false for one that stands alone as a statement. subject looks at the value after match and at whether the arms are enough; it returns the type. inArm binds the names of the pattern and looks at the guard.
+```pseudo | match s { p => body, ... }. asValue is false for one that stands alone, or whose value nobody wants. subject looks at the value after match and at whether the arms are enough; it returns the type. inArm binds the names of the pattern and looks at the guard.
 matched(e, hint, asValue):
     st <- subject(e)
     t <- tail("match arm", hint, false)
     for a in e.arms:
         enter()
         inArm(e, a, st)
-        if asValue: armValue(a.body, t)
+        if asValue or not
+                isStatement(a.body):
+            armValue(a.body, t)
         else: statement(a.body, none)
         leave()
     if not t.any: return nothing()
-    report(t)
+    if asValue: report(t)
     return value(t.type)
 
 armValue(b, t):

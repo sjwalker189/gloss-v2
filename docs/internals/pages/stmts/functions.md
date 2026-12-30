@@ -187,7 +187,7 @@ statement(s, t):
     if s is EchoStmt: echoed(s)
     if s is UnsafeStmt:
         if shrunk and not mayBeUnsafe():
-            error(s, "unsafe not imported")
+            error(s, "unsafe, no import")
         block(s.body, none)
     if s is FnDecl:
         error(s, "function inside",
