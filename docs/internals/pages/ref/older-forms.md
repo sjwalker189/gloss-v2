@@ -211,7 +211,8 @@ sharedType(n):
     bare <- an empty list
     for each child p of n that is a Param:
         if p has no direct token Colon:
-            append p to bare
+            if p's text is one word:
+                append p to bare
         else if bare is not empty:
             T <- the text of p's type
             EACH <- for each b in bare the
@@ -223,7 +224,7 @@ sharedType(n):
             return
 ```
 
-P is the text of `p`, with its default value if it has one. A list in which no entry has a colon is right: there the entries are types, or the names of an arrow function whose types are known from where it stands. So is one with bare entries behind the last colon, for this function. Of a declared function the later steps want a type for them.
+P is the text of `p`, with its default value if it has one. An entry such as `(int)` or `List<int>` is a type and no name, so it is passed over. A list in which no entry has a colon is right: there the entries are types, or the names of an arrow function whose types are known from where it stands. So is one with bare entries behind the last colon, for this function. Of a declared function the later steps want a type for them.
 
 {{check package-says}}
 | Package | Files | All that is said |

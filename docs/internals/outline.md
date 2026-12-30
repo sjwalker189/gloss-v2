@@ -1542,7 +1542,7 @@ A chapter teaches the shape of a table and how to read it. R.1, R.19 and R.32 ar
 | R.5 | Every diagnostic | `diagnostics` 579, `diagnostic-parts` 68 | `check/*.gl, cst/parser.gl` | message text with holes, position, the rule it holds, a test that shows it | script; rule by hand |
 | R.6 | Attributes, #forms and path rules | `attributes` 18, `forms` 8, `path-rules` 158 | `check/check.gl, unified/directives.gl, types/predicates.gl` | name, where, arguments, bits; path pattern by rule | script |
 | R.7 | Export data and unit codes | `unit-codes` 83, `unit-parts` 64 | `internal/pkgbits/*.gl, unified/codes.gl, noder/codes.gl` | the byte grammar: code, then its fields in order | numbers by script, fields by hand; checked by a decoder made from the page |
-| R.8 | Names that carry declarations | `carriers` 16 | `unified/unit.gl, importer/importer.gl` | prefix, what follows, value, reader | script |
+| R.8 | Names that carry declarations | `carriers` 18 | `unified/unit.gl, importer/importer.gl` | prefix, what follows, value, reader | script |
 | R.9 | Tree operations | `tree-operations` 151, `tree-fields` 202 | `backend/ir/node.gl, node_gen.gl` | operation, struct, fields, meaning | script |
 | R.10 | Runtime functions the compiler calls | `runtime-calls` 299, of which the compiler declares 228; `runtime-names` 46 | `typecheck/builtin.gl, goobj/builtinlist.gl` | Gloss signature, construct, chapter; the number is part of the object format | script; construct by hand |
 | R.11 | Compiler flags and -d settings | `flags-compiler` 71, `flags-debug` 73, `flags-ssa` 22, `flags-assembler` 17, `flags-linker` 60, `flags-build` 19, `flags-variables` 33 | `backend/base/{flag,debug}.gl` | name, meaning | script |
@@ -1562,7 +1562,7 @@ A chapter teaches the shape of a table and how to read it. R.1, R.19 and R.32 ar
 | R.25 | Relocation types | `reloc-types` 18, `reloc-markers` 8, `reloc-rare` 15 | `objabi/reloctype.gl` | number, size, formula, range, target | numbers by script |
 | R.26 | Object file records | `objfile-blocks` 19, `objfile-records` 44 | `goobj/{objfile,funcinfo}.gl` | offset tables | offsets by script, meanings by hand; checked by a reader made from the page |
 | R.27 | Symbol kinds, sections, names | `symkind-object` 26, `symkind-link` 73, `symkind-names` 31 | `link/sym/symkind.gl, objabi/symkind.gl` | kind, segment, section, writable, pointers | script |
-| R.28 | Shared numbers | `funcnum-ids` 24, `funcnum-flags` 3, `funcnum-pcdata` 5, `funcnum-funcdata` 8 | `runtime/lib/internal/abi/{symtab,stack}.gl, funcdata.h` | four tables | script |
+| R.28 | Shared numbers | `funcnum-ids` 24, `funcnum-flags` 4, `funcnum-pcdata` 5, `funcnum-funcdata` 8 | `runtime/lib/internal/abi/{symtab,stack}.gl, funcdata.h` | four tables | script |
 | R.29 | Mach-O, ELF and DWARF constants used | `elf-constants` 111, `macho-constants` 41, `dwarf-constants` 109, `dwarf-abbrevs` 49 | `link/ld/{macho,elf}.gl, internal/dwarf` | name, value, use; hex dumps of the running program | script; the rest by reference to the public standards |
 | R.30 | Descriptor, moduledata and function records | `descriptor-fields` 82, `module-fields` 98 | `internal/abi/type.gl, runtime/lib/symtab.gl` | offset, size, field, writer, reader | offsets from debug information |
 | R.31 | g, m, p, sched, span and heap records | `task-fields` 244, `scheduler-fields` 141, `heap-fields` 231 | `runtime/lib/{runtime2,mheap}.gl` | as R.30, for each target | as R.30 |
