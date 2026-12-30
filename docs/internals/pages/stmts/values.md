@@ -125,13 +125,10 @@ lastValue(e, t):
         if h /= none:
             fit(x, h, e,
                 "return statement")
-        else if fn.infer:
+        else:
             if fn.bare:
                 error(e, "value after", e)
             fn.found <- settled(x, e)
-        else:
-            error(e, "value for nobody",
-                e)
 ```
 
 [`worth`](arrows.md#the-type-of-an-arrow-function) looks at an expression and lets a call without a value pass. `blockOf(e)` is the block that the statement `e` stands in.
@@ -150,7 +147,7 @@ In a function the type is the result, and every tail is compared with it alone. 
 | `{ val a = n; a * 2 }` | nothing | `int` |
 | `loop { if c { break 1; } }` | nothing | `int` |
 | `match n { 1 => "one", _ => "more" }` | nothing | `string` |
-| `match n { 1 => { save(); 7 }, _ => { return none(); } }` | nothing | `int` |
+| `match n { 1 => { save(); 7 }, _ => { return absent(); } }` | nothing | `int` |
 | `match n { 1 => 1, _ => 2 }` | `f64` | `f64` |
 
 {{check stmts-says}}
@@ -160,7 +157,7 @@ In a function the type is the result, and every tail is compared with it alone. 
 | `val z = if c { 1 } else { save(); }; _ = z;` | `this block has no value: the if's value is the last expression of each of its blocks, without a ;` |
 | `val z = if c { 1 } else { save() }; _ = z;` | `save() (no value) used as the if's value` |
 | `val z = if c { 1 }; _ = z;` | `an if without an else has no value: add an else` |
-| `val z = if c { 1 } else { return none(); }; _ = z;` | accepted |
+| `val z = if c { 1 } else { return absent(); }; _ = z;` | accepted |
 | `val z = { val a = 1; _ = a; }; _ = z;` | `this block has no value: the block's value is the last expression of each of its blocks, without a ;` `{ val a = 1; _ = a; } has no value` |
 | `fn f(c: bool) int { if c { 1 } else { save(); } } fn save() {}` | `missing return` |
 | `fn f(c: bool) int { save() } fn save() {}` | `save() (no value) used as the function's result: it ends its body without a ;` |
@@ -263,7 +260,7 @@ Whether a `match` has a value is known only at its end. `match n { 1 => save(), 
 | `val z = match n { 1 => save(), _ => save() }; _ = z;` | `match n { 1 => save(), _ => save() } has no value` |
 | `match n { 1 => 1, _ => save() }` | `1 is not used` |
 | `for c { val z = match n { 1 => 1, _ => break }; _ = z; }` | accepted |
-| `for c { val z = match n { 1 => 1, _ => { if c { break; } else { return none(); } } }; _ = z; }` | accepted |
+| `for c { val z = match n { 1 => 1, _ => { if c { break; } else { return absent(); } } }; _ = z; }` | accepted |
 
 ## What the compiler does wrongly
 

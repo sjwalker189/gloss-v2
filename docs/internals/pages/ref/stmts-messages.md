@@ -71,7 +71,6 @@ The pages on [statements](../stmts/functions.md), [values of blocks](../stmts/va
 | result after | `too many return values: a return before this one has none` |
 | one result only | `too many return values: want 1 (a function of several results says so: fn(...) (A, B) { ... })` |
 | value after | `too many return values: ‹1› ends the body without a ;, and a return before it has no value` |
-| value for nobody | `too many return values: ‹1› ends the body without a ; (the function has no result)` |
 | default in an arrow | `only the parameters of a declared function can have default values` |
 | arrow parameter | `cannot infer the type of the arrow function's parameter: write it` |
 | variadic not last | `only the last parameter takes any number of arguments: a parameter after a ...T has nothing left to take` |

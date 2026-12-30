@@ -394,15 +394,15 @@ ownIn(n, name, f):
 | --- | --- |
 | `if near != None { near.ink = 1; }` | accepted |
 | `near.ink = 1;` | `near.ink undefined (type Option<*Pen> has no field or method ink): near may be None; test it first (if near != None { ... }), or unwrap it` |
-| `if near == None { return none(); } near.ink = 1;` | accepted |
+| `if near == None { return absent(); } near.ink = 1;` | accepted |
 | `if near == None { save(); } near.ink = 1;` | `near.ink undefined (type Option<*Pen> has no field or method ink): near may be None; test it first (if near != None { ... }), or unwrap it` |
-| `if near == None \|\| c { return none(); } near.ink = 1;` | accepted |
+| `if near == None \|\| c { return absent(); } near.ink = 1;` | accepted |
 | `if near != None && near.ink > 1 { save(); }` | accepted |
 | `val f = () => near.ink; if near != None { _ = f; }` | `near.ink undefined (type Option<*Pen> has no field or method ink): near may be None; test it first (if near != None { ... }), or unwrap it` |
 | `if near != None && near.next != None { near.next.ink = 1; }` | accepted |
 | `if near != None && near.next != None { save(); near.next.ink = 1; }` | `near.next.ink undefined (type Option<*Pen> has no field or method ink): near.next may be None; test it first (if near.next != None { ... }), or unwrap it` |
 | `var p = near; if p != None { save(); p.ink = 1; p = p.next; }` | accepted |
-| `var p = near; if p == None { return none(); } for c { p.ink = 1; p = None; }` | `p.ink undefined (type Option<*Pen> has no field or method ink): p may be None; test it first (if p != None { ... }), or unwrap it` |
+| `var p = near; if p == None { return absent(); } for c { p.ink = 1; p = None; }` | `p.ink undefined (type Option<*Pen> has no field or method ink): p may be None; test it first (if p != None { ... }), or unwrap it` |
 | `for var p = near; p != None; p = p.next { save(); }` | accepted |
 | `for c { if near == None { continue; } near.ink = 1; }` | accepted |
 

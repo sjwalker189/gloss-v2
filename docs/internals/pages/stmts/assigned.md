@@ -242,7 +242,7 @@ The rows are in the order of the text, with the inner statements below the one t
 | In a function | What the checker says |
 | --- | --- |
 | `var r: Result<int, string>; if c { r = Ok(1); } show(r);` | `r may be read before it is assigned: a Result variable declared without a value has no zero value to read; assign it on every path before this, or give it a value where it is declared` |
-| `var r: Result<int, string>; if c { r = Ok(1); } else { return none(); } show(r);` | accepted |
+| `var r: Result<int, string>; if c { r = Ok(1); } else { return absent(); } show(r);` | accepted |
 | `var r: Result<int, string>; for x in xs { r = Ok(x); } show(r);` | `r may be read before it is assigned: a Result variable declared without a value has no zero value to read; assign it on every path before this, or give it a value where it is declared` |
 | `var u: int \| string; val f = () => { u = 1; }; f(); _ = u;` | `u may be read before it is assigned: a union variable without nil declared without a value has no zero value to read; assign it on every path before this, or give it a value where it is declared` |
 | `var u: int \| string; val p = &u; _ = p;` | `u may be read before it is assigned: a union variable without nil declared without a value has no zero value to read; assign it on every path before this, or give it a value where it is declared` |

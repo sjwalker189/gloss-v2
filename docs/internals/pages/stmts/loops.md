@@ -310,7 +310,7 @@ wordOf(c):
 {{check stmts-says}}
 | In a function | What the checker says |
 | --- | --- |
-| `for x in evens(n) { if x > 2 { return none(); } }` | accepted |
+| `for x in evens(n) { if x > 2 { return absent(); } }` | accepted |
 | `for x in evens(n) { defer save(); }` | `defer is not allowed in the body of a loop over an iterator, which is run as a function of its own: defer before the loop, or call a function that defers` |
 | `L: for c { for x in evens(n) { break L; } }` | `break L would leave a loop over an iterator for a statement around it: only the loop's own break and continue, and return, leave its body (set a variable and break)` |
 | `L: for x in evens(n) { for c { continue L; } }` | accepted |
@@ -466,6 +466,17 @@ A generator has no tail, and [its `return` has no value](arrows.md#return). `cha
 | `fn g() int { yield 1; }` | `yield gives the next value of an iterator: it belongs to a generator, a function that returns an Iterator<T>` |
 | `fn g() Iterator<int> { yield 1; return 2; }` | `a generator's values are yielded: return ends it, and has no value` |
 | `fn g() { val f = () => { yield 1; }; _ = f; }` | `yield needs to know the iterator it gives values to: give the arrow function's type (val f: fn() Iterator<int> = () => { ... }), or declare a function` |
+
+## What the compiler does wrongly
+
+{{check stmts-faults}}
+| Program | What the compiler says | What is right |
+| --- | --- | --- |
+| `fn g() fn(fn(int, string) bool) { yield "a", 1; }` | accepted | `cannot use "a" (untyped string constant) as int value in yield` `cannot use 1 (untyped int constant) as string value in yield` |
+| `fn main() { val z = loop { defer { break 4; } break 3; }; _ = z; }` | accepted | `break with a value is only allowed in a loop used as a value (val x = loop { ... })` |
+| `fn main() { val z = loop { defer { break; } break 3; }; _ = z; }` | `break without a value from a loop with one: break value` `break is not in a loop` | `break is not in a loop` |
+
+The first is refused by the back end only, with the older words "cannot convert". Behind the second the front end stops with an internal error. The cause of the second and the third is that `here.loops` is not emptied for the block of a `defer`.
 
 ## What can wait
 
