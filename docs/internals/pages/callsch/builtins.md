@@ -15,7 +15,7 @@ builtin(e, name, hint):
     least, most <- arity(name)
     if len(as) < least or most /= none
             and len(as) > most:
-        lookAll(e)
+        lookAll(as)
         want <- text(least)
         if most = none:
             want <- "at least " + want
@@ -370,7 +370,7 @@ onCollection(e, name, hint):
 
 appended(e, v, elem):
     if not spreads(v)
-            and not dots(e):
+            and not dots(e.args):
         y <- valued(v, elem)
         if elem /= none:
             fit(y, elem, v,
@@ -487,6 +487,8 @@ ofUnsafe(e, name):
         return constant(basic(Uintptr),
             asConst(n))
     if name = "offsetof":
+        if xs[0].mode = Invalid:
+            return value(basic(Uintptr))
         return offsetIn(e, as[0].value)
     what <- "unsafe." + name
     if name = "add":
@@ -548,8 +550,8 @@ backFrom(name, x):
     return value(basic(UnsafePointer))
 
 offsetIn(e, v):
-    if v is FieldExpr and v.base /= none
-            and modeOf(v.base) /= Invalid:
+    if v is FieldExpr
+            and v.base /= none:
         t <- typed(v.base)
         s <- lookup(t, code(v.field))
         if s is Field:

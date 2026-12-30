@@ -19,10 +19,10 @@ What comes in is a call and a signature with type parameters. What goes out is t
 
 ## The order
 
-```pseudo | The type arguments of the call e of a function with the signature s. It gives the signature without type parameters and the arrow functions that have been looked at, or none after a message.
-inferred(e, s, hint):
+```pseudo | The type arguments of the call c of a function with the signature s. It gives the signature without type parameters and the arrow functions that have been looked at, or none after a message.
+inferred(c, s, hint):
     m <- []
-    ps <- placed(e, s)
+    ps <- placed(c, s)
     learnAll(s, ps, m, hint)
     done <- arrows(s, ps, m)
     p <- first(p for p in s.tparams
@@ -37,24 +37,30 @@ inferred(e, s, hint):
             if found(m, p) = none)
         why <- "cannot infer"
     if p /= none:
-        error(e, why, p.name)
-        for a in e.args:
+        error(c.at, why, p.name)
+        for a in c.args:
             v <- a.value
-            if v /= none and v not in done
-                    and v is not ArrowFn:
+            if v = none
+                    or a.known /= none:
+                look(a)
+            else if not any(q[0] = v
+                    for q in done)
+                    and inner(v)
+                    is not ArrowFn:
                 expr(v, first(q[1]
                     for q in ps
                     if q[0] = v))
         return none
-    args <- known(s, m)
-    instanceAt(e, args)
-    verify(e, s.tparams, args, s.given)
+    args <- filled(s, m)
+    instanceAt(c.node, args)
+    verify(c.node, s.tparams, args,
+        s.given)
     if any(t = basic(UntypedNil)
             for t in args):
         return none
     return [instance(s, args), done]
 
-known(s, m):
+filled(s, m):
     return [found(m, p) ?? p
         for p in s.tparams]
 
@@ -88,15 +94,15 @@ If a parameter is not found, the type arguments have to be written, and the call
 ## Pairs of arguments and parameters
 
 ```pseudo | A triple for each piece: the argument or none, the parameter's type, and the piece's type if it is known already.
-placed(e, s):
+placed(c, s):
     ps <- []
     k <- 0
-    ts <- resultsOf(e, s)
+    ts <- resultsOf(c, s)
     if ts /= none:
         fromTuple(ts, s, k, ps)
         return ps
-    for a in e.args:
-        t <- paramOf(e, s, a, k)
+    for a in c.args:
+        t <- paramOf(c, s, a, k)
         v <- a.value
         k <- k + 1
         if spreads(v):
@@ -115,14 +121,16 @@ placed(e, s):
                     u]
                 append q to ps
         else if t /= none:
-            q <- [v, t, typeOfName(a)]
+            q <- [v, t, typeOfArg(a)]
             append q to ps
     return ps
 
-typeOfName(a):
+typeOfArg(a):
+    if a.known /= none:
+        return a.known.type
     if a.value /= none: return none
     o <- findName(a.label)
-    if o = none: return none
+    if o = none: return basic(Invalid)
     return meant(o).type
 
 fromTuple(ts, s, k, ps):
@@ -133,20 +141,20 @@ fromTuple(ts, s, k, ps):
             append q to ps
         k <- k + 1
 
-paramOf(e, s, a, k):
+paramOf(c, s, a, k):
     if a.label /= none:
         i <- placeOf(s, code(a.label))
         if i = none: return none
         return s.params[i].typ
     n <- len(s.params)
-    if dots(e) and s.variadic
+    if dots(c.args) and s.variadic
             and k >= n - 1
-            and k = len(e.args) - 1:
+            and k = len(c.args) - 1:
         return s.params[n - 1].typ
     return paramAt(s, k)
 ```
 
-The arguments can be named, spread, or the results of one call, as [the page on arguments](arguments.md) has them. Here each form becomes the same list. `k` is the place of the next value. A spread tuple gives one triple for each of its elements, and moves `k` by as many.
+The arguments can be named, spread, or the results of one call, as [the page on arguments](arguments.md) has them. Here each form becomes the same list. `k` is the place of the next value. A spread tuple gives one triple for each of its elements, and moves `k` by as many. The third part is there if nobody has to look: for the elements of a tuple, for `:n`, and for the value on the left of a pipeline. It is `Invalid` for a name that does not exist.
 
 ## Learning
 
@@ -162,12 +170,11 @@ learnAll(s, ps, m, hint):
         r <- s.results[0].typ
         unify(r, hint, wanted)
     for q in ps:
-        if q[2] /= none:
-            unify(q[1], q[2], m)
-        else if q[0] /= none
-                and q[0] is not ArrowFn:
-            learn(q[0], q[1], wanted, m,
-                late)
+        if q[2] /= none
+                or inner(q[0])
+                is not ArrowFn:
+            learn(q[0], q[1], q[2],
+                wanted, m, late)
     fromConstraints(s.tparams, s.given, m)
     if r /= none: unify(r, hint, m)
     for q in late:
@@ -176,18 +183,24 @@ learnAll(s, ps, m, hint):
         fromConstraints(s.tparams,
             s.given, m)
 
-learn(v, t, wanted, m, late):
-    w <- none
-    if param(t): w <- found(wanted, t)
-    if w /= none
-            and under(w) is Interface:
+learn(v, t, x, wanted, m, late):
+    sure <- x /= none
+    if not sure:
         w <- none
-    x <- peek(v, w)
-    if x = none or x is Signature
+        if param(t):
+            w <- found(wanted, t)
+        if w /= none and under(w)
+                is Interface:
+            w <- none
+        x <- peek(v, w)
+    if x = none
+            or sure and x = basic(Invalid)
+            or x is Signature
             and x.tparams /= []:
         return none
-    if untyped(x) or v is ObjectExpr
-            or onlyLiterals(v):
+    if untyped(x) or not sure
+            and (v is ObjectExpr
+            or onlyLiterals(v)):
         append [t, x] to late
     else:
         unify(t, x, m)
@@ -209,7 +222,7 @@ An argument is **peeked** at to know its type. Mostly nothing is expected of it 
 
 An interface that is expected says nothing. `fmt.println(same(n))` expects an `any` from `same`, and an `any` made of an `int` would be of no use to anyone.
 
-`late` has the literals. In `most(1, w)` the 1 could be any number, and must not make `T` an `int` before `w` is heard. A list literal such as `[1]` is late too, for `Some([1])` may be wanted as an `Option<List<any>>`. `default` gives an untyped one its type in the end; a list has its type already.
+`late` has the literals. In `most(1, w)` the 1 could be any number, and must not make `T` an `int` before `w` is heard. The same goes for an untyped constant whose type is `sure`, one that is given as `:n` or stands on the left of a pipeline. A list literal such as `[1]` is late too, for `Some([1])` may be wanted as an `Option<List<any>>`. That needs a second look at the literal with the type that has been found, and what is `sure` gets none: a list on the left of a pipeline speaks at once. `default` gives an untyped one its type in the end; a list has its type already.
 
 ## Peeking
 
@@ -231,13 +244,16 @@ With 18 calls the compiler of today needs a quarter of a second for this one lin
 arrows(s, ps, m):
     done <- []
     for q in ps:
-        if q[0] is ArrowFn:
-            if blind(q[0], q[1], s, m):
+        if inner(q[0]) is ArrowFn
+                and q[2] = none:
+            if blind(inner(q[0]), q[1],
+                    s, m):
                 return done
             x <- valued(q[0], apply(Subst(
                 params: s.tparams,
-                args: known(s, m)), q[1]))
-            append q[0] to done
+                args: filled(s, m)),
+                q[1]))
+            append [q[0], x] to done
             if x.mode /= Invalid:
                 unify(q[1], x.type, m)
     return done
@@ -260,7 +276,11 @@ written(v, i):
         for p in v.params[i:])
 ```
 
-An arrow function is not peeked at. It is checked for good, with what is known of its type put in and the unknown parameters left as they are. [[2.13]] has the rules for its body. If the result type that is expected of it still has an unknown parameter, the body decides, and a body that gives no value makes the result `void`. That is why `each(xs, x => { save(x); })` is a `List<void>`.
+An arrow function is not peeked at. It is checked for good, with what is known of its type put in and the unknown parameters left as they are. Parentheses around it change nothing. Its operand goes into `done`, and [`give`](arguments.md#in-order) compares it later. [[2.13]] has the rules for its body. Three of them matter here:
+
+- A parameter without a written type gets that of the expected function type. A type parameter that is still unknown stays in it, and must not come to a parameter that the body uses: that is what `blind` is for.
+- If the result type that is expected still has an unknown parameter, the body decides, and a body that gives no value makes the result `void`. That is why `each(xs, x => { save(x); })` is a `List<void>`. If the result is known, the body is compared with it, and the arrow function has this result.
+- If no function type is expected, as in `same(x => x)`, a parameter without a written type is an error there: `cannot infer the type of the arrow function's parameter: write it`.
 
 If a parameter of the arrow function has no written type, and the expected one is not known, the function is **blind**. Its body cannot be checked, and the call is stuck there. `written` looks at the parameters from `i` on, because in `(a, b: int) => a` the type after `b` is meant for both.
 

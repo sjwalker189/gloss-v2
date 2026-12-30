@@ -30,12 +30,11 @@ conversion(e, t):
             v.value, local(t))
     if t is Alias and t.tparams /= []:
         valued(v, none)
-        if t.name = "Array":
+        what <- everyOne(t)
+        if what = none:
             return error(e,
                 "collection alone",
                 t.name, listed(t))
-        what <- "list"
-        if t.name = "Map": what <- "map"
         return error(e, "no wrapping",
             t.name, v, what)
     if t is Array and t.len < 0:
@@ -45,7 +44,12 @@ conversion(e, t):
         x <- valued(v, none)
         m <- []
         unify(under(t), under(x.type), m)
-        args <- [found(m, p) ?? p
+        if any(found(m, p) = none
+                for p in t.tparams):
+            return error(e,
+                "type arguments of",
+                t.name)
+        args <- [found(m, p)
             for p in t.tparams]
         instanceAt(e, args)
         verify(e, t.tparams, args, none)
@@ -55,13 +59,20 @@ conversion(e, t):
     else:
         x <- valued(v, t)
     return converted(x, t, e, v)
+
+everyOne(t):
+    if t = universe("List").typ:
+        return "list"
+    if t = universe("Map").typ:
+        return "map"
+    return none
 ```
 
 The value is looked at with the type `T` expected, so that `List<f64>([1, 2])` and `(?int)(None)` find their types. There is one exception. `i64(match n { 1 => a, _ => b })` gives nothing to its arms, which may all be `int`, and converts what comes out. The same goes for an `if` or a block that gives a value.
 
 `Array<int, _>([1, 2, 3])` takes its length from the literal. [[2.7]] allows the `_` in this place only and gives a length below 0 for it. `lengthFor` counts the elements of a list; for an object with positions, `{0: a, 4: b}`, it is one more than the highest.
 
-For a generic type without its arguments, `Row(xs)` with `type Row<T any> List<T>`, they are found by matching what is under both types with [`unify`](inference.md#matching-two-types).
+For a generic type without its arguments, `Row(xs)` with `type Row<T any> List<T>`, they are found by matching what is under both types with [`unify`](inference.md#matching-two-types). If one is not found, the type has to be written. For a generic alias, `type Pairs<T any> = List<(T, T)>`, they always have to be. `List` and `Map` are such aliases too. To convert a list to a list is of no use, and `everyOne` picks the message that says so.
 
 ```pseudo | The value x becomes a t. e is the call, v the argument.
 converted(x, t, e, v):

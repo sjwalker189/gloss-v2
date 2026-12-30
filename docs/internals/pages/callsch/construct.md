@@ -22,7 +22,7 @@ construct(e, t):
     if p /= none:
         error(e, "constructed",
             closed(t, p))
-        lookAll(e)
+        lookAll(e.args)
         return value(t)
     u <- under(t)
     n <- len(e.args)
@@ -47,7 +47,7 @@ construct(e, t):
         else:
             error(e, "enum as a call",
                 local(t))
-            lookAll(e)
+            lookAll(e.args)
         return invalid()
     if u is Chan and t is Named:
         for a in e.args:
@@ -60,9 +60,10 @@ construct(e, t):
     if t is Alias and t.tparams /= []:
         error(e, "collection alone",
             t.name, listed(t))
-        lookAll(e)
+        lookAll(e.args)
         return invalid()
     if n = 0: return zeroOf(e, t)
+    lookAll(e.args)
     return error(e, "one value", t)
 
 openArgs(t):
@@ -71,9 +72,13 @@ openArgs(t):
         and t.targs = []
 
 listed(t):
-    if t.name = "Array": return "T, N"
-    if t.name = "Map": return "K, V"
-    return "T"
+    if t = universe("Array").typ:
+        return "T, N"
+    x <- ""
+    for p in t.tparams:
+        if x /= "": x <- x + ", "
+        x <- x + p.name
+    return x
 ```
 
 | The type | The parentheses hold |
@@ -116,7 +121,7 @@ byFields(e, t, u):
                     ns[i])
             respelled(a.label, f)
             ours(a, f, t)
-            give(a, f.typ, "argument")
+            give(a, f.typ, "argument", [])
         else:
             if a.label = none:
                 error(a, "field unnamed",
@@ -195,6 +200,7 @@ inFieldOrder(e, t, u):
     n <- len(e.args)
     m <- len(u.fields)
     if n /= m:
+        lookAll(e.args)
         if n > m:
             return error(e,
                 "too many values given",
@@ -207,7 +213,7 @@ inFieldOrder(e, t, u):
     for i from 0 to n - 1:
         ours(e.args[i], u.fields[i], t)
         give(e.args[i], u.fields[i].typ,
-            "argument")
+            "argument", [])
     return value(t)
 
 alike(a, u):
@@ -270,7 +276,7 @@ structOfArgs(e, t, u):
             whole <- false
         else:
             q <- [a.value, f.typ,
-                typeOfName(a)]
+                typeOfArg(a)]
             append q to ps
     if whole:
         learnAll(Signature(
@@ -287,7 +293,7 @@ structOfArgs(e, t, u):
             return construct(e,
                 instance(t, args))
     error(e, "type arguments of", t.name)
-    lookAll(e)
+    lookAll(e.args)
     return invalid()
 ```
 

@@ -37,7 +37,6 @@ The pages on [calls](../callsch/calls.md) and on [inference](../callsch/inferenc
 | cannot infer | `cannot infer ‹1›: nothing here says what it is; write the type arguments` |
 | cannot infer, type | `cannot infer ‹1› from ‹2›: write the type arguments` |
 | cannot infer, left out | `cannot infer ‹1›: write it with the other type arguments` |
-| cannot infer, piped | `cannot infer ‹1›: nothing here says what it is; write the call out with its type arguments` |
 | nil says nothing | `nil doesn't say what ‹1› is: write the type arguments` |
 | constraint | `‹1› (‹2›'s constraint)` |
 | not generic | `‹1› is not generic` |

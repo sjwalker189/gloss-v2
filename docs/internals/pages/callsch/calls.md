@@ -33,56 +33,86 @@ ofCalls(e, hint, called):
 
 ```pseudo | A call. e.args are the arguments, nodes of the kind Arg, each with a label or none and a value.
 call(e, hint):
-    c <- e.callee
-    if code(c) = "#embed":
+    if code(e.callee) = "#embed":
         return embedded(e, hint)
-    x <- check(c, hint, true)
+    x <- check(e.callee, hint, true)
+    if x.mode = TypeExpr:
+        return construct(e, x.type)
+    if x.mode = BuiltinMode:
+        return builtin(e, x.object.name,
+            hint)
+    return calling(Call(node: e, at: e,
+        callee: e.callee, args: e.args),
+        x, hint)
+```
+
+A type and a function of the language have [pages](construct.md) [of their own](builtins.md). What is left is a function, and a pipeline can call one too: `x |> f(a)` is `f(x, a)`. So the procedures from here on do not take the node of the call. They take a record `Call`, which either form can make:
+
+| Field of `Call` | In `f(x, a)` | In `x \|> f(a)` |
+| --- | --- | --- |
+| `callee` | `f` | `f` |
+| `args` | the arguments `x` and `a` | the same two, [the first of them made](pipelines.md) |
+| `node`: where the type arguments are noted | the call | the pipeline |
+| `at`: where a message about the whole begins | the call | the right side |
+
+An argument of a pipeline that stands on the left has been looked at before anybody knew what is called. It has the field `known`, its operand. For all other arguments `known` is `none`. Nothing else differs, and a first version without pipelines can leave out whatever asks for `known`.
+
+```pseudo | A call c of what x is, if this is a function.
+calling(c, x, hint):
     f <- x.type
     p <- opaqueIn(f)
     if x.mode in [Variable, Value]
             and p /= none
             and under(f) is Signature:
-        error(e, "opaque called",
+        error(c.at, "opaque called",
             closed(f, p))
-        for a in e.args:
-            if a.value is not ArrowFn:
+        for a in c.args:
+            if inner(a.value)
+                    is not ArrowFn:
                 look(a)
         return invalid()
     if x.object is Func:
-        x <- special(e, x)
-    if x.mode = TypeExpr:
-        return construct(e, f)
-    if x.mode = BuiltinMode:
-        return builtin(e, x.object.name,
-            hint)
+        x <- special(c, x)
     if x.mode = Invalid
-            or noOperand(x, c):
-        lookAll(e)
+            or noOperand(x, c.callee):
+        lookAll(c.args)
         return invalid()
     s <- under(x.type)
     if s is Signature:
-        if not declared(c, x):
+        if not declared(c.callee, x):
             s <- withoutDefaults(s)
-        return arguments(e, s, hint)
+        return arguments(c, s, hint)
     s <- none
-    if chainedIn(c):
+    if chainedIn(c.callee):
         s <- inOption(x.type)
     if s = none
             or under(s) is not Signature:
-        return error(e, "not a function",
-            x.type)
-    y <- arguments(e, under(s), none)
+        lookAll(c.args)
+        why <- "not a function"
+        if c.node is BinaryExpr:
+            why <- "piped, no function"
+        return error(c.at, why, x.type)
+    y <- arguments(c, under(s), none)
     if y.mode /= Value
             or isOption(y.type):
         return y
     return value(optionOf(y.type))
 
 look(a):
+    if a.known /= none: return none
     if a.value /= none:
         expr(a.value, none)
+    else if findName(a.label) = none:
+        error(a.label, "undefined",
+            a.label)
 
-lookAll(e):
-    for a in e.args: look(a)
+lookAll(as):
+    for a in as: look(a)
+
+inner(e):
+    if e is ParenExpr:
+        return inner(e.inner)
+    return e
 
 declared(c, x):
     if c is ParenExpr:
@@ -110,11 +140,11 @@ The callee is looked at with `called` true, so that `x.count()` finds the method
 | `_ = near?.left();` | accepted |
 | `_ = unknown(1, unknown2);` | `undefined: unknown` `undefined: unknown2` |
 
-The last row shows why `lookAll` is there. Even if the callee is wrong, the arguments are looked at, with nothing expected of them. Their mistakes are found in the same run, and a variable that is used only there [[counts as used => 2.13]].
+The last row shows why `lookAll` is there. Even if the callee is wrong, the arguments are looked at, with nothing expected of them. Their mistakes are found in the same run, and a variable that is used only there [[counts as used => 2.13]]. The same goes for every later step that gives up a call before its arguments have been looked at. An argument without a value is [the short form `:n`](arguments.md#in-order), and only the name can be wrong in it.
 
-**An [[opaque type]] that is a function** cannot be called outside of its package. `Iterator` is one. In this case arrow functions among the arguments are left out. Without a type for their parameters they would only add a message.
+**An [[opaque type]] that is a function** cannot be called outside of its package. `Iterator` is one. In this case arrow functions among the arguments are left out, in parentheses or not. Without a type for their parameters they would only add a message.
 
-**An Option.** `near?.left` gives [the method's type in an `Option`](../operands/parts.md#what-may-be-absent), so a call with `?.` finds an `Option` where a function should be. The call is checked as one of the function in it, and what comes out is put into an `Option`, unless it is one already or there is no value. `chainedIn` asks for the `?.` itself: a variable that holds an `Option<fn(int) int>` cannot be called, for it may be `None`.
+**An Option.** `near?.left` gives [the method's type in an `Option`](../operands/parts.md#what-may-be-absent), so a call with `?.` finds an `Option` where a function should be. The call is checked as one of the function in it, with nothing expected, and what comes out is put into an `Option`, unless it is one already or there is no value. `chainedIn` asks for the `?.` itself: a variable that holds an `Option<fn(int) int>` cannot be called, for it may be `None`.
 
 The examples stand in one function with a parameter for each kind of type, as those of 2.10:
 
@@ -158,28 +188,29 @@ The result of a call is never a `Variable`, so `f() = 1` and `&f()` are refused 
 ## Foreign functions, and spawn
 
 ```pseudo | Two more questions about a function that is called by its name. The operand that comes back may be another.
-special(e, x):
+special(c, x):
     f <- x.object
     if foreign(f):
         if shrunk and not importsUnsafe:
-            error(e, "foreign, no import",
+            error(c.at,
+                "foreign, no import",
                 f.name)
         else:
-            unsafely(e, "calling foreign "
+            unsafely(c.at, "calling foreign "
                 + "function " + f.name)
     if f.name /= "spawn" or f.pkg = none
             or f.pkg.path
                 /= "gloss/std/sync"
-            or len(e.args) /= 1
+            or len(c.args) /= 1
             or givesValue(
-                e.args[0].value):
+                c.args[0].value):
         return x
-    if e.callee is InstantiateExpr
+    if c.callee is InstantiateExpr
             or isMethod(f):
         return x
     y <- function(exported(f.pkg,
         "spawnVoid"))
-    note(e.callee, y)
+    note(c.callee, y)
     return y
 
 unsafely(at, what):
@@ -192,7 +223,7 @@ unsafely(at, what):
 
 A [[foreign function => 1.11]] can do anything to the memory, so its call has to be in an `unsafe` block. `unsafely` is asked in the same way by [some conversions](converting.md) and [the functions of `unsafe`](builtins.md#the-functions-of-unsafe). In a file that does not import `std.unsafe` it says nothing, for without the import none of them can be named.
 
-`sync.spawn(f)` starts a [[task => 8.11]] and wants an `fn() T`. For a block that gives no value, `() => { work(); }`, the checker takes `spawnVoid` instead, whose parameter is an `fn()`. From there on it is as if the program had named that function. `givesValue` is true for everything but an arrow function with a block in which no `return` has a value and whose last expression, if there is one, gives none.
+`sync.spawn(f)` starts a [[task => 8.11]] and wants an `fn() T`. For a block that gives no value, `() => { work(); }`, the checker takes `spawnVoid` instead, whose parameter is an `fn()`. From there on it is as if the program had named that function. `givesValue` is true for everything but an arrow function, in parentheses or not, with a block in which no `return` has a value and whose last expression, if there is one, gives none.
 
 ## Embedded files
 

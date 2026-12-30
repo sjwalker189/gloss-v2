@@ -92,7 +92,7 @@ asInstance(x, t, at):
         return error(at,
             "cannot infer, type", p.name,
             t)
-    args <- known(s, m)
+    args <- filled(s, m)
     n <- inner(at)
     instanceAt(n, earlier(n, x) + args)
     verify(at, s.tparams, args, s.given)
@@ -100,11 +100,6 @@ asInstance(x, t, at):
     note(at, y)
     note(n, y)
     return y with object: x.object
-
-inner(e):
-    if e is ParenExpr:
-        return inner(e.inner)
-    return e
 
 earlier(n, x):
     f <- x.object
@@ -118,7 +113,7 @@ earlier(n, x):
     return []
 ```
 
-The two signatures are matched as types. The instance is noted at the name itself, inside of parentheses, and has all type arguments: `earlier` finds those that were written, as in `each<int>` where a function type is expected. A static method of a generic type has the type's arguments before its own.
+The two signatures are matched as types. The instance is noted at the name itself, [inside of parentheses](calls.md#what-stands-before-the-parentheses), and has all type arguments: `earlier` finds those that were written, as in `each<int>` where a function type is expected. A static method of a generic type has the type's arguments before its own.
 
 {{check callsch-says}}
 | In a function | What the checker says |
@@ -128,7 +123,7 @@ The two signatures are matched as types. The instance is noted at the name itsel
 | `val z: fn(int) string = same; _ = z;` | `cannot use value of type fn(x: int) int as fn(int) string value in declaration` |
 | `_ = each(xs, same);` | `cannot infer U from the arguments: write the type arguments` |
 
-The last row is a limit. While the type arguments of `each` are being found, `same` is skipped, since its own type parameters say nothing. `U` could only come from it. With a result that is expected, `val z: List<int> = each(xs, same)`, all is known.
+The last row is a limit. While the type arguments of `each` are being found, `same` is skipped, since its own type parameters say nothing. `U` could only come from it. With a result that is expected, `val z: List<int> = each(xs, same)`, all is known. It holds for a pipeline too: `xs |> each(same)`.
 
 ## Type arguments that are written
 

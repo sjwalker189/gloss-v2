@@ -18,37 +18,41 @@ sum(...pair())                // one tuple gives two arguments
 
 Each argument needs the parameter that it is for, since the parameter's type is what [is expected](../operands/modes.md#down-and-up) of the argument. And each parameter needs an argument or a default. In the plain case the third argument belongs to the third parameter. The other forms move the count: a tuple stands for several arguments, and a variadic parameter takes many.
 
-What comes in is a call and a signature: `params` with their names, types and `hasDefault`, `results`, and `variadic`, which says that the last parameter is a `...T`. Its type is then a list of `T`.
+What comes in is [the record `Call`](calls.md#what-stands-before-the-parentheses) of a call or a pipeline, and a signature: `params` with their names, types and `hasDefault`, `results`, and `variadic`, which says that the last parameter is a `...T`. Its type is then a list of `T`.
 
 ## The order of the questions
 
-```pseudo | A call e of a function with the signature s.
-arguments(e, s, hint):
+```pseudo | A call c of a function with the signature s.
+arguments(c, s, hint):
     named <- any(a.label /= none
-        for a in e.args)
+        for a in c.args)
     if named and any(a.label = none
-            for a in e.args):
-        return error(e,
+            for a in c.args):
+        lookAll(c.args)
+        return error(c.at,
             "by name and in order")
     done <- []
     if s.tparams /= []:
-        g <- inferred(e, s, hint)
+        g <- inferred(c, s, hint)
         if g = none: return invalid()
         s <- g[0]
         done <- g[1]
-    if named: return byName(e, s)
-    ts <- resultsOf(e, s)
+    if named: return byName(c, s, done)
+    ts <- resultsOf(c, s)
     if ts /= none:
-        return ofSeveral(e, s, ts)
+        return ofSeveral(c, s, ts)
     if any(spreads(a.value)
-            for a in e.args):
-        return spreadOut(e, s)
-    return inOrder(e, s, done)
+            for a in c.args):
+        return spreadOut(c, s, done)
+    if c.node is BinaryExpr
+            and miscounted(c, s):
+        return invalid()
+    return inOrder(c, s, done)
 ```
 
-Names and places do not mix. `f(1, b: 2)` is refused as a whole, and its arguments are not looked at.
+Names and places do not mix. `f(1, b: 2)` is refused as a whole, and its arguments are looked at with nothing expected. `miscounted` is [for pipelines](pipelines.md): they count their arguments before they look at them.
 
-If the function has type parameters, [`inferred`](inference.md) finds their arguments first, and gives the signature with these filled in. Some arrow functions have been looked at by then, and `done` has them. They are not looked at twice, for each time their bodies would give the same messages again.
+If the function has type parameters, [`inferred`](inference.md) finds their arguments first, and gives the signature with these filled in. Some arrow functions have been looked at by then. `done` has a pair for each, the node of the argument and its operand. They are not looked at twice, for each time their bodies would give the same messages again. But they are compared with their parameters like all others.
 
 `...xs` before a value is a spread. The older form `xs...` is still read, for a list that is the last argument. Both are a `SpreadExpr`; `isBehind` says that the dots come after the value.
 
@@ -57,8 +61,8 @@ spreads(v):
     return v is SpreadExpr
         and not v.isBehind
 
-dots(e):
-    v <- e.args[len(e.args) - 1].value
+dots(as):
+    v <- as[len(as) - 1].value
     return v is SpreadExpr
         and v.isBehind
 ```
@@ -74,27 +78,25 @@ paramAt(s, k):
     if k < n: return s.params[k].typ
     return none
 
-inOrder(e, s, done):
-    as <- e.args
+inOrder(c, s, done):
+    as <- c.args
     n <- len(s.params)
-    to <- code(e.callee)
+    to <- code(c.callee)
     for k from 0 to len(as) - 1:
         t <- paramAt(s, k)
-        if k = len(as) - 1 and dots(e)
+        if k = len(as) - 1 and dots(as)
                 and s.variadic
                 and k >= n - 1:
             t <- s.params[n - 1].typ
-        if as[k].value in done:
-            t <- none
-        else if t /= none:
+        if t /= none:
             give(as[k], t,
-                "argument to " + to)
+                "argument to " + to, done)
         else:
             error(as[k],
                 "too many arguments", n)
             look(as[k])
     if len(as) < needed(s):
-        error(e, "too few arguments",
+        error(c.at, "too few arguments",
             to, len(as), needed(s))
     return resultOf(s)
 
@@ -117,7 +119,7 @@ For `sum`, `paramAt` gives `int` for `k` = 0 by the first parameter, and `int` f
 `needed` counts how many arguments there have to be. Parameters with a default are left out from the end backwards, up to the first that has none. So is a parameter of an empty struct type, and with it `void`: `Ok()` for a `Result<void, E>` needs no value. The variadic parameter is never needed.
 
 ```pseudo | One argument a for a parameter of the type t. place is for the message: "argument to greet".
-give(a, t, place):
+give(a, t, place, done):
     v <- a.value
     if v = none:
         o <- findName(a.label)
@@ -127,15 +129,31 @@ give(a, t, place):
         else:
             fit(meant(o), t, a, place)
         return none
-    x <- valued(v, t)
+    x <- a.known
+    if x /= none: place <- "pipeline"
+    if x = none:
+        x <- first(q[1] for q in done
+            if q[0] = v)
+        if x = none: x <- valued(v, t)
+        else if saidAlready(x, t):
+            return none
     if x.type is Signature
             and x.type.tparams /= []
             and under(t) is Signature:
         x <- asInstance(x, t, v)
     fit(x, t, v, place)
+
+saidAlready(x, t):
+    if x.type is not Signature:
+        return false
+    if under(t) is Signature:
+        return x.type.results = []
+            and under(t).results /= []
+    return any(p.typ = basic(Invalid)
+        for p in x.type.params)
 ```
 
-`:n` is short for `n: n`. The parser gives such an argument a label and no value, and [the name's object](../operands/modes.md#names) is what is given. A generic function as an argument becomes [an instance](instances.md#a-generic-function-as-a-value).
+`:n` is short for `n: n`. The parser gives such an argument a label and no value, and [the name's object](../operands/modes.md#names) is what is given. A generic function as an argument becomes [an instance](instances.md#a-generic-function-as-a-value). A value that has been looked at already is taken as it is: what a pipeline has on its left, and an arrow function in `done`. `saidAlready` keeps the comparison from giving a second message about such an arrow function. If its body was wrong, its type has no result though one is expected. If no function was expected, it has a parameter without a type, and [that has been reported](inference.md#arrow-functions).
 
 {{check callsch-says}}
 | In a function | What the checker says |
@@ -151,20 +169,21 @@ give(a, t, place):
 ## By name
 
 ```pseudo | The arguments by the names of the parameters.
-byName(e, s):
-    f <- code(e.callee)
+byName(c, s, done):
+    f <- code(c.callee)
     last <- len(s.params) - 1
     if last >= 0 and all(p.name = ""
             for p in s.params)
             and len(s.results) = 1
             and ofEnum(s.results[0].typ):
-        error(e, "elements have no names",
+        error(c.at,
+            "elements have no names",
             s.results[0].typ)
-        lookAll(e)
+        lookAll(c.args)
         return resultOf(s)
     seen <- []
     unknown <- false
-    for a in e.args:
+    for a in c.args:
         n <- code(a.label)
         i <- placeOf(s, n)
         if n in seen:
@@ -181,7 +200,7 @@ byName(e, s):
             look(a)
         else:
             give(a, s.params[i].typ,
-                "argument to " + f)
+                "argument to " + f, done)
         append n to seen
     for i from 0 to last:
         p <- s.params[i]
@@ -191,7 +210,7 @@ byName(e, s):
                 and p.name /= ""
                 and not (s.variadic
                     and i = last):
-            error(e, "missing argument",
+            error(c.at, "missing argument",
                 p.name, f)
     return resultOf(s)
 
@@ -227,26 +246,29 @@ A name is compared to the letter. A variadic parameter cannot be named, for `res
 `add(pair())` is allowed, where `pair` returns `(int, int)`. The two results are the two arguments. It is so only if the call is the one argument and the function has more than one parameter.
 
 ```pseudo | The types that a call gives as arguments, or none. And what is checked of them.
-resultsOf(e, s):
-    if len(e.args) /= 1
+resultsOf(c, s):
+    if len(c.args) /= 1
             or len(s.params) < 2:
         return none
-    v <- e.args[0].value
-    if v is not CallExpr: return none
+    v <- c.args[0].value
+    if v is not CallExpr
+            or c.args[0].known /= none:
+        return none
     t <- peek(v, none)
     if t is Tuple: return t.elems
     return none
 
-ofSeveral(e, s, ts):
-    v <- e.args[0].value
+ofSeveral(c, s, ts):
+    v <- c.args[0].value
     valued(v, none)
     n <- len(s.params)
     if len(ts) > n and not s.variadic:
-        error(e, "too many arguments", n)
+        error(c.at,
+            "too many arguments", n)
         return resultOf(s)
     if len(ts) < n - 1 or len(ts) < n
             and not s.variadic:
-        error(e, "too few values",
+        error(c.at, "too few values",
             len(ts), n)
         return resultOf(s)
     for k from 0 to len(ts) - 1:
@@ -265,12 +287,12 @@ These types come out of a function, so no constant is among them, and `assignabl
 ## Spreads
 
 ```pseudo | Arguments of which some are spreads. k is the place that the next value is for.
-spreadOut(e, s):
+spreadOut(c, s, done):
     n <- len(s.params)
     k <- 0
     tuples <- false
     lists <- false
-    for a in e.args:
+    for a in c.args:
         v <- a.value
         if spreads(v):
             x <- valued(v, none)
@@ -293,16 +315,17 @@ spreadOut(e, s):
                 k <- k + 1
         else:
             t <- paramAt(s, k)
-            x <- valued(v, t)
             if t /= none:
-                fit(x, t, v, "argument")
+                give(a, t, "argument",
+                    done)
             else:
+                look(a)
                 error(a,
                     "too many arguments",
                     n)
             k <- k + 1
     if tuples:
-        counted(e, s, k, lists)
+        counted(c, s, k, lists)
     return resultOf(s)
 
 element(v, t, s, k):
@@ -315,19 +338,21 @@ element(v, t, s, k):
             error(v, "in a place", why,
                 "argument")
 
-counted(e, s, k, lists):
+counted(c, s, k, lists):
     n <- len(s.params)
     if s.variadic: n <- n - 1
     if lists:
-        error(e, "tuple and list")
-    else if isAdded(e.callee):
-        error(e, "tuple to an added one")
+        error(c.at, "tuple and list")
+    else if isAdded(c.callee):
+        error(c.at,
+            "tuple to an added one")
     else if k < n:
         if s.params[k].hasDefault:
-            error(e, "default and tuple",
+            error(c.at,
+                "default and tuple",
                 k, n, s.params[k].name)
         else:
-            error(e, "too few values",
+            error(c.at, "too few values",
                 k, n)
 ```
 

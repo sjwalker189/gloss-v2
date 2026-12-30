@@ -5,47 +5,49 @@ place: 3
 need: Optional. No part of the compiler or of std needs a pipeline.
 search: How the Gloss checker treats x |> f(a): where the value goes, the placeholder _, type arguments, a conversion in a pipeline, and the messages. With the pseudocode.
 
-`3 |> double |> clamp(0, _, 5)` is `clamp(0, double(3), 5)`. The value on the left becomes the first argument, or goes where a `_` stands. The parser makes a `BinaryExpr` with the operator `|>` and two sides, and knows nothing of calls. So `clamp(0, _, 5)` is a call in the tree that is not one: it has an argument too few, and a `_` that means nothing by itself.
+`3 |> double |> clamp(0, _, 5)` is `clamp(0, double(3), 5)`. The value on the left becomes the first argument, or goes where a `_` stands. The parser makes a `BinaryExpr` with the operator `|>` and two sides, and knows nothing of calls. So `clamp(0, _, 5)` is a call in the tree that is not one: its `_` means nothing by itself.
 
-```pseudo | lhs |> rhs. c is what the value goes into, more the arguments that are written.
+A pipeline into a function has to do all that a call does. So there is no second set of rules for it here: this page makes the record `Call` that [the first page of 2.11](calls.md) and [inference](inference.md) work on.
+
+```pseudo | lhs |> rhs. to is what the value goes into, more the arguments that are written.
 piping(e, hint):
     x <- valued(e.lhs, none)
     r <- e.rhs
-    if x.mode = Invalid:
-        expr(r, none)
-        return x
-    c <- r
+    to <- r
     more <- []
     if r is CallExpr:
-        c <- r.callee
+        to <- r.callee
         more <- r.args
-        n <- placeholder(c)
+        n <- placeholder(to)
         if n /= none:
             standFor(n, x)
             return expr(r, hint)
-    f <- check(c, none,
-        c is InstantiateExpr
-        or c is FieldExpr
-        and c.base /= none)
+    f <- check(to, hint, true)
+    if x.mode = Invalid:
+        lookAll(more)
+        return x
     if f.mode = TypeExpr:
-        return intoType(e, x, c, f.type,
+        return intoType(e, x, to, f.type,
             more)
-    s <- under(f.type)
-    if f.mode = Invalid:
-        return f
     if f.mode = BuiltinMode:
+        lookAll(more)
         return error(r, "piped, builtin",
-            c)
-    if s is not Signature:
-        return error(r, "piped, no "
-            + "function", f.type)
-    if shrunk and isVariant(c):
-        return error(c,
-            "variant as function", c)
-    if not declared(c, f):
-        s <- withoutDefaults(s)
-    return intoFunction(e, x, s, c, more,
-        hint)
+            to)
+    if shrunk and isVariant(to):
+        lookAll(more)
+        return error(to,
+            "variant as function", to)
+    bad <- first(a for a in more
+        if a.label /= none
+        or a.value is SpreadExpr)
+    if bad /= none:
+        lookAll(more)
+        return error(bad,
+            "piped, in order")
+    return calling(Call(node: e, at: r,
+        callee: to,
+        args: withPiped(e.lhs, x, more)),
+        f, hint)
 
 placeholder(c):
     if c is InstantiateExpr:
@@ -55,138 +57,80 @@ placeholder(c):
             and code(c.base) = "_":
         return c.base
     return none
+
+withPiped(v, x, more):
+    p <- Arg(label: none, value: v,
+        known: x)
+    as <- []
+    hole <- false
+    for a in more:
+        if code(a) = "_" and not hole:
+            append p to as
+            hole <- true
+        else:
+            append a to as
+    if hole: return as
+    return [p] + as
 ```
 
 There are three forms:
 
 | Right side | It means | Who does it |
 | --- | --- | --- |
-| `_.map(f)`, `_.map<int>(f)` | `x.map(f)` | the right side is checked as the call that it is. `standFor` keeps the operand of `x` for this `_`, and `piped(e)` [finds it](../operands/modes.md#names) |
-| `f`, `f(a)`, `v.m(a)` | `f(x)`, `f(x, a)`, `v.m(x, a)` | `intoFunction` |
+| `f`, `f(a)`, `f(a, _)`, `v.m(a)`, `v?.m(a)` | `f(x)`, `f(x, a)`, `f(a, x)`, `v.m(x, a)`, `v?.m(x, a)` | [`calling`](calls.md#what-stands-before-the-parentheses), as for a call |
+| `_.map(f)`, `_.map<int>(f)`, `_?.left()` | `x.map(f)`, `x.map<int>(f)`, `x?.left()` | the right side is checked as the call that it is. `standFor` keeps the operand of `x` for this `_`, and `piped(e)` [finds it](../operands/modes.md#names) |
 | `f64`, `Meters` | `f64(x)` | `intoType` |
 
-## Into a function
+**Into a function**, a pipeline is a call, and is checked by the same steps. `withPiped` makes the list of its arguments: those that are written, and `x` as an argument of its own, in front or in the place of the first `_`. A second `_` stays a name, and `_` alone is no value. `calling` then asks everything that it asks of a call: whether the function is opaque or foreign, whether it has defaults, what its type arguments are, and whether each argument fits.
 
-```pseudo | The value x goes into a function with the signature s.
-intoFunction(e, x, s, c, more, hint):
-    r <- e.rhs
-    vs <- []
-    hole <- false
-    bad <- first(a for a in more
-        if a.label /= none
-        or spreads(a.value))
-    if bad /= none:
-        for a in more: look(a)
-        return error(bad,
-            "piped, in order")
-    for a in more:
-        if code(a) = "_" and not hole:
-            append e.lhs to vs
-            hole <- true
-        else:
-            append a.value to vs
-    if not hole: vs <- [e.lhs] + vs
-    if s.tparams /= []
-            and s.params /= []:
-        s <- pipedInstance(e, s, vs, hint)
-        if s = none: return invalid()
+Four things are different, and this list is complete:
+
+1. **`x` is looked at once, before `f`, and with nothing expected.** Whoever reads from left to right has a value before knowing where it goes. The operand stands in the argument's field `known`, and inference and `give` take it from there. So `[] |> f` is refused, for an empty list needs to know its type, and so is `same |> use` with a generic function on the left. An untyped constant is still open: in `val z: f64 = 1 |> same` the 1 speaks after the expected type, as in `same(1)`, and `T` is `f64`. A list like `[1]` has its type already: `val z: List<any> = [1] |> same` is refused, though `same([1])` is not.
+2. **`x` is one value.** If `pair()` returns two, `add(pair())` is a call with two arguments, and `pair() |> add` has one too few.
+3. **The other arguments are written in order.** Names and spreads, in front or behind, are refused, since nobody could see at a glance where `x` goes.
+4. **A wrong number of arguments gets a message of its own**, which counts `x` and says so, and nothing is compared then.
+
+If `x` is wrong, its message has been given. The rest is looked at for mistakes of its own, and the pipeline is invalid.
+
+```pseudo | Whether the call c that a pipeline makes has too many or too few arguments. It gives the message.
+miscounted(c, s):
+    have <- len(c.args)
     n <- len(s.params)
-    how <- "enough"
-    if len(vs) > n and not s.variadic:
-        how <- "too many"
-    if len(vs) < leastPiped(s):
+    how <- "too many"
+    if have < needed(s):
         how <- "not enough"
-        n <- leastPiped(s)
-    if how /= "enough":
-        for v in vs:
-            if v /= e.lhs: expr(v, none)
-        return error(r, "piped, arity",
-            how, c, len(vs), n)
-    for k from 0 to len(vs) - 1:
-        t <- paramAt(s, k)
-        if vs[k] = e.lhs:
-            fitPiped(x, t, e.lhs)
-        else:
-            y <- valued(vs[k], t)
-            if y.type is Signature
-                    and y.type.tparams
-                        /= []
-                    and under(t)
-                    is Signature:
-                y <- asInstance(y, t,
-                    vs[k])
-            fit(y, t, vs[k], "argument")
-    return resultOf(s)
-
-leastPiped(s):
-    n <- len(s.params)
-    if s.variadic: return n - 1
-    ps <- s.params
-    while n > 0
-            and ps[n - 1].hasDefault:
-        n <- n - 1
-    return n
-
-fitPiped(x, t, at):
-    i <- iterated(t)
-    if i /= none
-            and under(x.type) is Slice
-            and identical(i,
-                under(x.type).elem):
-        convert(at, ToSeq, x.type, t)
-        return none
-    why <- assignable(x.type, t)
-    if why = ok or wholeFraction(x)
-            and kindIn(t, integers()):
-        holds(x, t, at, "pipeline")
-    else:
-        error(at, "in a place", why,
-            "pipeline")
+        n <- needed(s)
+    else if have <= n or s.variadic:
+        return false
+    lookAll(c.args)
+    error(c.at, "piped, arity", how,
+        c.callee, have, n)
+    return true
 ```
 
-`vs` is the list of values in the order of the parameters, with the left side in its place. From here on it goes as with [arguments in order](arguments.md#in-order), with messages of its own. Names and spreads are not allowed, since nobody could see at a glance where the value goes. `x` has been looked at already, with nothing expected, and is not looked at again; so `[] |> f` does not work, for an empty list needs to know its type.
-
-```pseudo | Type arguments, found as for a call.
-pipedInstance(e, s, vs, hint):
-    m <- []
-    ps <- []
-    for k from 0 to len(vs) - 1:
-        t <- paramAt(s, k)
-        if t /= none:
-            q <- [vs[k], t, none]
-            append q to ps
-    learnAll(s, ps, m, hint)
-    done <- arrows(s, ps, m)
-    p <- first(p for p in s.tparams
-        if found(m, p) = none)
-    if p /= none:
-        for v in vs:
-            if v /= e.lhs
-                    and v not in done
-                    and v is not ArrowFn:
-                expr(v, none)
-        error(e.rhs,
-            "cannot infer, piped", p.name)
-        return none
-    args <- known(s, m)
-    instanceAt(e, args)
-    verify(e, s.tparams, args, s.given)
-    return instance(s, args)
-```
-
-The instance is noted at the node of the pipeline, not at the call on its right side, for there is no such call.
+`give` has said for `x` that its place is "pipeline", so that the message does not speak of an argument that nobody sees in the brackets. The type arguments are noted at the node of the pipeline, not at the call on its right side, for that is no call: it has an argument too few.
 
 {{check callsch-says}}
 | In a function | What the checker says |
 | --- | --- |
 | `_ = 3 \|> add(1);` | accepted |
+| `_ = 3 \|> add(1, _);` | accepted |
 | `_ = 3 \|> add;` | `not enough arguments in pipeline into add: have 1 with the value piped, want 2` |
+| `_ = pair() \|> add;` | `not enough arguments in pipeline into add: have 1 with the value piped, want 2` |
 | `_ = 3 \|> add(b: 1);` | `a pipeline's other arguments are written in order, without labels or spreads: write the call out, f(x, ...)` |
-| `_ = "a" \|> add(1);` | `cannot use untyped string constant as int value in pipeline` |
+| `_ = 3 \|> add(...[1]);` | `a pipeline's other arguments are written in order, without labels or spreads: write the call out, f(x, ...)` |
 | `_ = xs \|> each(x => fmt.sprint(x));` | accepted |
+| `_ = [] \|> size;` | `cannot infer type of empty list` |
 | `_ = 3 \|> len;` | `cannot pipe into len, which is no function value: write len(...) out` |
 | `_ = 1.0 \|> Shape.Circle;` | `Shape.Circle is a variant with values, not a function: write Shape.Circle(...), or x => Shape.Circle(x) for a function that makes one` |
 | `_ = 3 \|> n;` | `cannot pipe into int: not a function` |
+
+{{check callsch-infers}}
+| Call | Expected | Type arguments | Which step decides |
+| --- | --- | --- | --- |
+| `xs \|> each(f)` | nothing | `int, int` | 1, by `xs` and by `f` |
+| `1 \|> same` | nothing | `int` | 4 |
+| `w \|> most(1)` | nothing | `i64` | 1, by `w` |
 
 ## Into a type
 
@@ -194,10 +138,22 @@ The instance is noted at the node of the pipeline, not at the call on its right 
 intoType(e, x, c, t, more):
     r <- e.rhs
     if more /= []:
-        for a in more: look(a)
+        lookAll(more)
         return error(r,
             "piped into a type", c)
     m <- []
+    if t is Alias and t.tparams /= []:
+        what <- everyOne(t)
+        if what /= none:
+            return error(r,
+                "no pipe to it", t.name,
+                what)
+        if t = universe("Array").typ:
+            return error(r,
+                "no pipe to an array")
+        return error(r,
+            "piped, type arguments",
+            t.name)
     if openArgs(t):
         unify(under(t), under(x.type), m)
         if any(found(m, p) = none
@@ -205,20 +161,9 @@ intoType(e, x, c, t, more):
             return error(r,
                 "piped, type arguments",
                 t.name)
-        args <- known(t, m)
+        args <- filled(t, m)
         verify(r, t.tparams, args, none)
-        return value(instance(t, args))
-    if t is Alias and t.tparams /= []:
-        what <- "list"
-        if t.name = "Map": what <- "map"
-        if t.name = "Array":
-            return error(r,
-                "no pipe to an array")
-        error(r, "no pipe to it", t.name,
-            what)
-        unify(t.rhs, under(x.type), m)
-        return value(instance(t,
-            known(t, m)))
+        t <- instance(t, args)
     y <- default(x.type)
     if not identical(y, t):
         p <- opaqueIn(y)
@@ -238,7 +183,7 @@ intoType(e, x, c, t, more):
     return convertedTo(x, t, r)
 ```
 
-It takes what [`T(x)`](converting.md) takes, but for `rawptr`: what needs an `unsafe` block is to be seen as a call. A constant on the left gets its default type before the types are compared, and the constant itself is compared with `T` after that.
+This is the conversion [`T(x)`](converting.md#which-types-convert), and never a construction: `5 |> Point` is refused, and so is `5 |> Single` for a struct of one field. `openArgs`, `everyOne`, `converts` and `convertedTo` are those of `T(x)`. A `rawptr` is refused on both sides, since what needs an `unsafe` block is to be seen as a call. `x` has been looked at already, so a constant gets its default type before the types are compared, and the constant itself is compared with `T` after that. The node gets the full type, `Row<int>` for `xs |> Row`, and no type arguments are noted beside it.
 
 {{check callsch-says}}
 | In a function | What the checker says |
@@ -249,4 +194,4 @@ It takes what [`T(x)`](converting.md) takes, but for `rawptr`: what needs an `un
 
 ## Why so
 
-The parser could write `f(x, a)` into the tree in place of the pipeline, and this page would not be needed. It would have to know that `T` in `x |> T` is a type, which it cannot. And each message would show a call that the author has not written. The reference implementation pays for the choice with a second copy of the matching, and [six of its faults](testing.md#what-the-compiler-does-wrongly) are in this copy alone: a constant that is too large goes through, for one. The pseudocode shares `learnAll` and `arrows` with the call, and your version should.
+The parser could write `f(x, a)` into the tree in place of the pipeline, and this page would not be needed. It would have to know that `T` in `x |> T` is a type, which it cannot. And each message would show a call that the author has not written. But a pipeline can make the record that a call makes, and be checked by the same procedures. The reference implementation has a second copy of the matching and of the inference instead, and [most of its faults with pipelines](testing.md#what-the-compiler-does-wrongly) come from what this copy does not know: a constant that is too large goes through, a foreign function needs no `unsafe` block, and defaults before a variadic parameter do not count. Two copies of one rule are two rules after a while.
