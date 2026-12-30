@@ -821,6 +821,10 @@ before and may give other results:
   `break` out of an operand, below a label or with a value, a label before
   a `match`, in an arrow function outside of all functions, and as the
   65th such variable of a function. It read as `Ok(0)`.
+- **`slices.removeRange`, `retain`, `replace`, `compact` and `compactBy`** of
+  a list of pointers, or of other values without a zero, leave live ones in
+  the places they give up, as `List`'s own methods do. They left pointers to
+  nothing, which the list they were given still had.
 - **A field left out of a struct value has its default value**, however the
   value is written. `{f: 1}`, `T(...v)` and a struct declared in a function
   gave it the zero value of its type. A field without a zero value, `at:
@@ -880,6 +884,12 @@ before and may give other results:
   evaluated after it, or twice: in `(f() + 1) + (if c { 10 } else { 20 })`
   `f` was called two times, and in `two(f(), match g() { ... })` `g` was
   called before `f`.
+- **An operand that panics stops what is after it.** `a / b + f()` with a
+  `b` of 0 called `f` first, and `p.x, p.y = 1, a / b` had set `p.x`. After
+  a recovered panic in `x, m[k] = 1, xs[i]` the map had the key `k`, with a
+  zero in it.
+- **`return`, `?` and `yield` stand in a function.** In the value of a
+  package variable, or a default value, `?` of a `None` gave a zero value.
 - **`a, b++`** took 1 from `a` and left `b` as it was, and is an error:
   write a statement for each. A label needs a statement after it.
 - **Assignments are counted and compared.** `a, b = 5`, `v, ok = m[k]`
