@@ -178,6 +178,7 @@ These are faults of the compiler of today, and the check of this page fails when
 | `1e600000000 * 1e600000000` | a message | `internal compiler error: unified: a constant of an unknown value not written yet` |
 | `1e600000000 * 1e600000000 != 2` | a message | gives `false` |
 | `f64(0x1p-2147483649)` | a number near 0 | `cannot convert 2.83831e-646456994 to f64: overflows f64` |
+| `0x1p2147483646 + 0x1p-2147483640 == 0x1p2147483646` | `true` | gives `false` |
 | `-9223372036854775808 / -1` | `9223372036854775808`, which no `int` holds | gives `-9223372036854775808` |
 | `1.5 * (1 << n)` | a message | `invalid operation: 1 << n (shift of type float64)` |
 | `u8(300 == 1 << n)` | `cannot convert untyped bool to u8` | `mismatched types untyped int and u8: 300 overflows u8` |
@@ -190,9 +191,10 @@ Whoever compares messages has to know where each comes from:
 - **Rows 6 and 7.** The number of a character is taken from its lowest 32 bits, and one that no `i64` holds becomes no text at all. The same with a variable is right.
 - **Rows 8 and 9.** A result that is Lost gives no message. `-x`, `+x`, `min`, `max` and a conversion to a type of numbers keep it. Another operator leaves its type without a value. A comparison with a Lost number is false, `!=` too. If a Lost value is left at the end, writing [[the unit => 3.5]] fails.
 - **Row 10.** The exponent -2^31 is the least that a Rounded number has, and the rounding to an `f64` takes a number with it for infinity.
-- **Row 11.** The quotient of the least `i64` by -1 is worked out in 64 bits. In a type with a size it is wrong in the same way.
-- **Row 12.** It is refused, but late and in the words of the back end.
-- **Row 13.** In `x op y` with a comparison only the left operand is without the hint. The right one gets the hint of the whole, unless the left one is typed. It takes a program that is wrong anyway to see it.
+- **Row 11.** The sum of two numbers that are nearly 2^32 bits apart is a number of so many bits. The rounding counts them in 32 bits, finds few, and leaves all of them.
+- **Row 12.** The quotient of the least `i64` by -1 is worked out in 64 bits. In a type with a size it is wrong in the same way.
+- **Row 13.** It is refused, but late and in the words of the back end.
+- **Row 14.** In `x op y` with a comparison only the left operand is without the hint. The right one gets the hint of the whole, unless the left one is typed. It takes a program that is wrong anyway to see it.
 - **The last two rows** have the right message and then a second one. If an argument of `min` or `max` is invalid, the result takes the type of the first argument that is typed or invalid: here "invalid type", which the next operator does not know, and there `u8`.
 
 Two more faults are only of wording. A literal that is too small, `1e-3000000000`, is called "a larger number", and the last digit of a number can depend on the machine, as [above](#how-a-value-is-written).

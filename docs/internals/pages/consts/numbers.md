@@ -162,7 +162,7 @@ divide(x, y):             -- y is not 0
     return round(m, e, more: r is not 0)
 ```
 
-`x.e - bits(x.m)` is the exponent of `x` if its `m` is read as a whole number. The sum needs both numbers in the same unit, so the one with the larger unit is shifted left. The second `if` of `add` saves that shift where it cannot matter: the smaller number is less than a quarter of the last bit of the other. The source has no such line. It gives the same result, and shifts by up to 2^32 bits: `1e600000000 + 1` takes a quarter of a gigabyte.
+`x.e - bits(x.m)` is the exponent of `x` if its `m` is read as a whole number. The sum needs both numbers in the same unit, so the one with the larger unit is shifted left. The second `if` of `add` saves that shift where it cannot matter: the smaller number is less than a quarter of the last bit of the other. The source has no such line. It shifts by up to 2^32 bits, so that `1e600000000 + 1` takes a quarter of a gigabyte, and [goes wrong](messages.md#what-the-compiler-does-wrongly) with the largest and the smallest numbers.
 
 The quotient gets at least 513 bits by the choice of `s`, so the bit that rounding looks at is there, and the remainder says whether there is more.
 
