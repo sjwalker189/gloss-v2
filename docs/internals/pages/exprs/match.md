@@ -20,12 +20,13 @@ matchExpr(statements):
     with arm off, clause off:
         expr()
         need "{"
-        while here is not "}":
-            if here is ";":
-                take
-            else:
-                matchArm(statements)
-                comma()
+        with args off, guard off, header off:
+            while here is not "}":
+                if here is ";":
+                    take
+                else:
+                    matchArm(statements)
+                    comma()
     take
     wrap(m, MatchExpr)
 

@@ -188,9 +188,9 @@ Some tokens mean something else inside others. In the [[guard]] of a match's arm
 {{check exprs-switches}}
 | Switch | Turned on by | Turned off by | Who asks |
 |---|---|---|---|
-| `args` | `typeArgs`, for a constant | `arguments` `index` `parens` `list` `object` `template` `embedded` `block` | `level` |
-| `guard` | `matchArm` | `arguments` `index` `parens` `list` `object` `template` `embedded` | `arrows` |
-| `header` | `ifStmt` `forStmt` | `arguments` `index` `parens` `list` `object` `template` `embedded` `block` | `atom` |
+| `args` | `typeArgs`, for a constant | `arguments` `index` `parens` `list` `object` `template` `embedded` `block` `matchExpr` | `level` |
+| `guard` | `matchArm` | `arguments` `index` `parens` `list` `object` `template` `embedded` `block` `matchExpr` | `arrows` |
+| `header` | `ifStmt` `forStmt` | `arguments` `index` `parens` `list` `object` `template` `embedded` `block` `matchExpr` | `atom` |
 | `body` | `function`, the body of a function with a name: [[1.5]] | nothing | `strayFn` |
 | `arm` | `matchArm` | `block` `matchExpr` | `exprs` `simple` `statement` `armEnds` |
 | `clause` | `selectStmt` | `block` `matchExpr` | `nextClause` |
@@ -201,7 +201,7 @@ A switch must have its old state back when the procedure that changed it is done
 
 The table is complete. Whatever is not in it leaves the switches as they are, the procedures for types and declarations too. In `x if fn(n: int = a => b) {} => ...` the guard is still on when the parameter's value is read, so its first `=>` is refused, and in parentheses the same function is taken.
 
-All brackets of an expression turn off the same three. In them a `>` closes nothing outside, a `=>` ends no guard, and the brace of `if f(loop { break 1; }) { }` cannot be that of the `if`. A block leaves the guard on, as the last two lines but two show. Two parsers agree on every file only if they agree on these.
+All brackets of an expression turn off the same three. In them a `>` closes nothing outside, a `=>` ends no guard, and the brace of `if f(loop { break 1; }) { }` cannot be that of the `if`. The braces of a block and of a `match` do the same. A function type has no brackets of an expression, and leaves the guard on, as two of the lines show. Two parsers agree on every file only if they agree on these.
 
 {{check grammar-parses}}
 | Input | |
@@ -209,10 +209,13 @@ All brackets of an expression turn off the same three. In them a `>` closes noth
 | `match a { b if b => c, _ => d }` | taken: the first `=>` ends the guard |
 | `match a { b if f(b => c) => d, _ => e }` | taken |
 | `match a { b if x[b => c] => d, _ => e }` | taken |
+| `match a { b if { x = c => d; x(b) } => 1, _ => 2 }` | taken |
+| `match a { b if match b { c => d => e, _ => f } => 1, _ => 2 }` | taken |
 | `match a { b if fn(n: int = c => d) {} => 1, _ => 2 }` | refused |
 | `match a { b if (fn(n: int = c => d) {}) => 1, _ => 2 }` | taken |
 | `x = f(loop { break 1; });` | taken |
 | `if f(loop { break 1; }) {}` | taken |
+| `if match a { b => loop { break true; } } {}` | taken |
 
 `header` and `arm` belong to [statements](statements.md) and to [the match](match.md), and `clause` to the [[base layer]]. `body` is for [one mistake](statements.md#blocks). If you read a function's body by itself, for a test, turn it on first. The grammar has one more, `head`, which is needed for a message only: to a programmer who writes `Circle{r: 1.0}`, as in Go, the compiler says that Gloss writes `Circle(r: 1.0)`. In Go such a brace makes the head of an `if` hard to read, since `if x == T { ... }` could start a value of the type `T`. In Gloss a `{` never goes on with an expression, and the difficulty does not exist.
 

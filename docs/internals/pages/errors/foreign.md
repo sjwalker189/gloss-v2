@@ -119,7 +119,9 @@ The program may have written `import std.c as clib;`, and then the new text has 
 
 ```pseudo | The name of std.c in this file. The last import that fits counts.
 C <- ""
-for each i with t[i-1] = 'import':
+for each i with t[i-1] = 'import', or
+        between the '(' and the ')' of
+        import ( ... ) with t[i-1] no '.':
     if t[i] is a String and its text
             is "c", with the quotes:
         after <- i + 1
@@ -134,7 +136,7 @@ for each i with t[i-1] = 'import':
         C <- the text of t[after+1]
 ```
 
-The first case is for the imports of older Gloss, `import "c";`.
+The first case is for the imports of older Gloss, `import "c";`, and so is the group, `import ( std.c; std.fmt; )`, which the parser still reads.
 
 ### A block
 
@@ -413,6 +415,7 @@ The rewrite works on tokens, without a grammar. In these files somebody could ex
 | `import std.c; foreign l { fn f(); }` | `import std.c;` and blanks | the message is about the library, and the parser says nothing |
 | `import std.c; export fn f<T>() {}` | `fn f<T>() {}` | no wrapper, and the checker says that C cannot call it |
 | `foreign import l "a"; foreign l { fn f(); } const x = "c";` | `const x = "c";` and blanks before it | only an import names a package |
+| `import ( std.fmt; std.c as d; ) foreign import l "a"; foreign l { fn f(); }` | `d.Gloss_newCall()` | an import in a group is one too |
 | `import std.c; export fn f(a: c.int c.int { return 1; }` | `fn f(a: c.int c.int { return 1; }` | without a `)` there is no wrapper, and the parser says what is missing |
 | `import std.c; foreign import l "a"; foreign l { fn f(a: c.int; fn g(); }` | `fn f(a: c.int; fn g() {` | the same in a block. The next function is read again |
 

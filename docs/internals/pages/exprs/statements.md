@@ -17,8 +17,9 @@ A block is a row of statements. For most of them the first token says what comes
 block():
     m <- mark()
     need "{"
-    with args off, arm off, header off:
-        with clause off: statements()
+    with args off, guard off, header off:
+        with arm off, clause off:
+            statements()
     need "}"
     wrap(m, Block)
 
