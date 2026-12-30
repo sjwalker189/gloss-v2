@@ -14,12 +14,16 @@ A type in a message is written by [the rules for the text of a type](../decls/ty
 {{check resolvepage-messages}}
 | Name | Message | A file that brings it |
 | --- | --- | --- |
+| `noPackage` | `could not import PATH: REASON` | `import std.nope;` |
+| `libraryOnly` | `package PATH is internal to the standard library: use std.text` | `import std.strings;` |
 | `boundTwice` | `NAME imported twice: PATH has the last segment of another import; give one of them as name` | `import std.math as x; import std.text as x;` |
 | `nameTaken` | `NAME imported twice` | `import std.math.{max}; import std.text as max;` |
 | `noSuch` | `PATH has no NAME` | `import std.math.{Nope};` |
 | `privateName` | `NAME is not pub in PATH` | `import std.json.{Parser};` |
 | `spelled` | `write PACKAGE.NAME, not PACKAGE.WRITTEN` | `import std.math.{pi};` |
 | `ofTwo` | `NAME is exported by both FIRST and SECOND: import it by name, as in import a.b.{NAME}` | `import std.json.*; import std.toml.*; fn f(x: Value) {}` |
+
+The reason after `noPackage` is the importer's, such as `can't find export data for "gloss/std/nope"`. For a path without `std` it is: `NAME is not the project's own name, the owner of one of its dependencies, or a directory of the project (a standard package is std.NAME)`. A user of `gloss build` sees neither, because [the build has refused the import](paths.md#what-is-refused) before.
 
 ## Names of a package
 

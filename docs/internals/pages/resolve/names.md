@@ -51,9 +51,15 @@ imports(f):
     for each import i of f, in order:
         path <- its words with dots
         last <- the last word
+        if path is std.strings or
+                std.strconv, and this
+                package is not below the
+                library:
+            say libraryOnly at last
+            go on with the next import
         p <- the package that it means
         if there is none:
-            say so at last
+            say noPackage at last
             go on with the next import
         if p is unsafe:
             f.importsUnsafe <- true
@@ -114,11 +120,13 @@ listed(f, p, n, path):
         f.names[n] <- o
 ```
 
+"Below the library" are [the base layer](../ref/path-rules.md#kinds-of-packages), `gloss/sys` and what is under it. The library has two packages of its own in `gloss/std/internal`, and no other uses the short names.
+
 The object is that of the other package itself, and not a copy. So `Value` and `toml.Value` are one type.
 
 `rawptr` is the type of an address of anything. It is no name of the language: a file has it only if it imports `std.unsafe`.
 
-The importer finds a function, a constant or a variable by its name with a small first letter too, because of [how names are spelled in the export data](../ref/carriers.md#how-a-name-is-spelled). `import std.math.{pi}` therefore finds `Pi`, says `spelled`, and enters the object under `pi`, so that its uses bring no more messages. A star enters both spellings: after `import std.math.*` the name `e` leads to `E`, and the message is `otherCase`. If your export data has each name once, as it is declared, you need none of this.
+The importer finds a function, a constant or a variable by its name with a small first letter too, because of [how names are spelled in the export data](../ref/carriers.md#how-a-name-is-spelled). `import std.math.{pi}` therefore finds `Pi`, says `spelled`, and enters the object under `pi`, so that its uses bring no more messages. A star enters both spellings: after `import std.math.*` the name `e` leads to `E`, and the message is `otherCase`. The `Text` of `std.ui.tui` and the `text` of `std.ui.html` even count as one name of two stars, which is wrong. If your export data has each name once, as it is declared, you need none of this.
 
 ### The package's own names win over a star
 
