@@ -329,6 +329,14 @@ is held to is in the last column.
 | `consts-messages` | check | a sample, the message with words in capitals, one text for a word that is there twice, and its place | the checker, with every message about 12,000 made expressions |
 | `consts-faults` | check | an expression, its value by the pages, and what the compiler does wrongly | a program that is compiled and run: it fails when the compiler is corrected |
 | `consts-steps` | fence | constant expressions, one on a line, and the operand of each of their parts | the pages' evaluator, which is held to the checker |
+| `patterns-falls` | check | the type of a value, the arms of a match, a value, and what the match gives; with `arm` a last column has what is right, an arm or "refused" | a program with all of them, which is run, and the pages' pseudocode |
+| `patterns-faults` | check | a program, what the compiler says of it, and what is right | the compiler's checker; and the pages' pseudocode, with the changes of `running/patterns/faults.txt` for the second column and without them for the third |
+| `patterns-messages` | check | the names that the pseudocode of 2.15 has for messages, and their texts | the pseudocode uses each; the texts are compared with the compiler's when it is run |
+| `patterns-misses` | check | the type of a value, the patterns of the arms, and the case that none takes, or nothing | the search of the pages, which is run |
+| `patterns-says` | check | a match in the function `ask` of `running/patterns.gl`, or a whole program, and all messages, or "accepted" | the compiler's checker, and the pseudocode |
+| `patterns-search` | fence | the type of a value, and a pattern to a line. With `now`: by today's compiler | the pseudocode, run: the calls of the search |
+| `patterns-steps` | fence | a match in that function to a line | the pseudocode, run: the calls of `pattern` |
+| `patterns-words` | check | words that the pseudocode of 2.15 takes from elsewhere | `running/patterns` has a function for each, and all tables together have every one once |
 | `operands-faults` | check | a program, what the compiler says of it, and what is right | the compiler's checker; and the pages' pseudocode, with the changes of `running/operands/faults.txt` for the second column and without them for the third |
 | `operands-gives` | check | an expression in the function `ask` of `running/operands.gl`, the type that is expected or nothing, and what the record has: the columns Mode, Type, Value and Conversion | the compiler's checker, and the pages' pseudocode, which is run |
 | `operands-messages` | check | the names that the pseudocode of 2.10 has for messages, and their texts | the pseudocode uses each, and no other; the texts are compared with the compiler's when it is run |
