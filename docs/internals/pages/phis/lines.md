@@ -72,6 +72,8 @@ empty(b):      -- no value can begin one
     ends(b) <- b.pos
 ```
 
+`here` is the position as it was found, with the mark that it had until now, which is open for nearly every value. `last` keeps that one, and not the new mark. This shows only where `empty` takes over `ends` of another block for its own end.
+
 `b.pos` is the position of the end of the block, of its branch. Where a block has no values left, or only constants and copies, the branch is the only place at which one can stop.
 
 In the [[reverse postorder => postorder]] a block comes after those that lead to it, but for the way back in a loop. That way comes from a block whose `ends` is still unknown, and unknown is another line than any. So the first value of a loop's head is marked, and a debugger stops at the line of the condition on each turn, as one expects.
@@ -124,6 +126,8 @@ A few get their position in another way and can be open all the same, such as th
 ## When a marked value goes
 
 Rules replace values, blocks are joined, and dead values go. A pass that does such a thing tries to hand the mark on to another value of the same line. If none is found, the line cannot be stopped at. That is no fault of the program, and the debugger says so.
+
+A mark is for a debugger, and yet it can change the code, though never what the code does. Of two values that may stand in either order, the one with the smaller position [[comes first in the final list => 4.19]], and the mark is a part of the position. An `InlMark` borrows an instruction of its own line, and where there is none it becomes an instruction that does nothing. When one rule of this page was corrected in the compiler, some fifty functions of the toolchain got two instructions exchanged or other registers. So if your code differs from the compiler's in this way, compare the marks first.
 
 **Dead code** has a list of all marks that it is about to lose, `lost`, by file and line, with the block. A second mark for the same line replaces the first. It also has [the list `found`](copies.md#dead-code), all living values that are not **not**, in the order in which they were met.
 

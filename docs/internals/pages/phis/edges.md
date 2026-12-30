@@ -32,6 +32,8 @@ critical(f):
                 a <- phi.args[i]
                 if made has a:
                     share(b, i, made[a])
+                    if phi is a Copy now:
+                        phi <- none
                     go on with the next
                         round, the same i
             d <- a new block, Plain
@@ -54,7 +56,6 @@ share(b, i, d):  -- lead the way i of b
     take argument i out of the phi, as
         removeEdge does
     simplifyPhi(the phi)
-    if it is a Copy now: phi <- none
 ```
 
 Only a `Plain` block counts as one with a single way out. All other kinds that lead somewhere have two or more. A new block goes to the end of `f.blocks`, and gets a number that [was given back](copies.md#numbers-come-back), if there is one.
@@ -63,7 +64,7 @@ Only a `Plain` block counts as one with a single way out. All other kinds that l
 
 The shared block has several ways in, and they come from blocks with several ways out. So these edges are critical too. This is why the loop looks at the new blocks: when it comes to d, it puts a block on each of them, and since d has no phi, each has its own.
 
-**A phi of one value.** The last removal of copies comes before this pass, so a phi has two different arguments here, and nothing in between changes that at present. The last line of `share` is for the day on which it does. If three ways bring one value, the phi has two arguments after the first `share` and one after the second, and `simplifyPhi` makes a copy of it. A copy has no argument for the third way. So from then on the block counts as one without a phi, and each edge that is left gets a block of its own.
+**A phi of one value.** The last removal of copies comes before this pass, so a phi has two different arguments here, and nothing in between changes that at present. The question after `share` is for the day on which something does. If three ways bring one value, the phi has two arguments after the first `share` and one after the second, and `simplifyPhi` makes a copy of it. A copy has no argument for the third way. So from then on the block counts as one without a phi, and each edge that is left gets a block of its own.
 
 ## An example with three ways
 

@@ -120,7 +120,7 @@ tested(yes, op, other, args):
     return the phi of x1 and x2
 ```
 
-The builder does not make the phi itself. It treats the call as [a variable](simple.md#what-the-builder-leaves) that both blocks set, and reads it in the last. The type of this variable, and so of the phi, is that of the operation in the table above, and not that of the function: for `atomic.Xaddint32` on arm64 it is `<uint32>`. Memory is a variable anyway. So the phis come out of [the chapter before](simple.md), that of the result and that of the memory.
+The builder does not make the phi itself. It treats the call as [a variable](simple.md#what-the-builder-leaves) that both blocks set, and reads it in the last. The type of this variable, and so of the phi, is that of the operation in the table above, and not that of the function: for `atomic.AddInt32` on arm64 it is `<uint32>`. Memory is a variable anyway. So the phis come out of [the chapter before](simple.md), that of the result and that of the memory.
 
 b1, b2 and b3 are made in this order, before anything is built in them, and b1 is the first way out of b.
 
