@@ -1,0 +1,419 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package check;
+
+import std.fmt;
+import std.internal.strings;
+import std.testing;
+
+// The search of cover.gl, held to trying all values: matches are made at
+// random over types with few values (and of int 0, 1 and one more), and the
+// checker has to refuse those that leave a value out, and name a case none
+// of whose values has an arm.
+
+struct coverDice { state: u64 }
+
+impl coverDice {
+	fn roll(&self, n: int) int {
+		self.state = self.state * 6364136223846793005 + 1442695040888963407;
+		return int((self.state >> 33) % u64(n));
+	}
+}
+
+// A coverType is a type, with the cases of its values: a bool's, an
+// enum's, one of a tuple ("()"). A list ("[]") has its element's type.
+struct coverType {
+	text: string,
+	cases: List<coverCase> = [],
+	elem: ?*coverType = None,
+	open: bool = false, // a value that no pattern names (2, of an int)
+	again: bool = false, // Next's part: the type itself
+}
+
+struct coverCase { name: string, parts: List<*coverType> = [], names: List<string> = [] }
+
+struct coverValue { name: string, parts: List<coverValue> = [] }
+
+// A coverPattern takes a coverValue: name is "_", "|" (one of parts), a
+// case, "()" or "[]" with rest as Pat has it.
+struct coverPattern { name: string, parts: List<coverPattern> = [], rest: int = -1, by: List<string> = [], bare: bool = false }
+
+const coverHeader = `package main;
+enum Color { Red, Green, Blue }
+enum Part { A(bool), C(p: bool, q: Color), N }
+enum Nat { Zero, Next(Nat) }
+enum Pair<T> { Empty, Full(T, T) }
+const zlim = 1;
+fn main() {}
+`;
+
+fn coverTypes() List<*coverType> {
+	val b = &coverType(text: "bool", cases: [coverCase(name: "true"), coverCase(name: "false")]);
+	val n = &coverType(text: "int", cases: [coverCase(name: "0"), coverCase(name: "1"), coverCase(name: "2")], open: true);
+	val color = &coverType(text: "Color", cases: [coverCase(name: "Red"), coverCase(name: "Green"), coverCase(name: "Blue")]);
+	val part = &coverType(text: "Part", cases: [coverCase(name: "A", parts: [b]), coverCase(name: "C", parts: [b, color], names: ["p", "q"]), coverCase(name: "N")]);
+	val nat = &coverType(text: "Nat", cases: [coverCase(name: "Zero"), coverCase(name: "Next")], again: true);
+	val option = (t: *coverType) => &coverType(text: "?" + t.text, cases: [coverCase(name: "Some", parts: [t]), coverCase(name: "None")]);
+	val tuple = (ts: List<*coverType>) => &coverType(text: "(" + strings.join(ts.map(t => t.text).collect(), ", ") + ")", cases: [coverCase(name: "()", parts: ts)]);
+	val list = (t: *coverType) => &coverType(text: `List<${t.text}>`, elem: Some(t));
+	val pair = &coverType(text: "Pair<bool>", cases: [coverCase(name: "Empty"), coverCase(name: "Full", parts: [b, b])]);
+	val result = &coverType(text: "Result<Color, bool>", cases: [coverCase(name: "Ok", parts: [color]), coverCase(name: "Err", parts: [b])]);
+	return [b, n, color, part, nat, pair, result, option(b), option(option(b)), option(part), tuple([b, b, b]), tuple([option(b), color]), tuple([n, tuple([b, b])]), tuple([part, option(n)]), option(tuple([b, color])), tuple([list(b), b]), tuple([tuple([b, b]), option(tuple([b, b])), b]), tuple([b, option(tuple([b, b]))]), list(b), list(b), list(b), list(color), list(option(b)), option(list(b))];
+}
+
+// Lists have up to coverLongest elements. No pattern of a fixed length is
+// as long, and none asks for more than half of them from one end: so a
+// longer list is taken as one of these is. And a Nat is up to six deep,
+// which no pattern looks to the bottom of.
+const coverLongest = 6;
+
+fn coverValues(t: *coverType) List<coverValue> {
+	var out: List<coverValue> = [];
+	if val Some(e) = t.elem {
+		val es = coverValues(e);
+		var rows: List<List<coverValue>> = [[]];
+		for _ in coverLongest + 1 {
+			for r in rows {
+				out.push(coverValue(name: "[]", parts: r));
+			}
+			var longer: List<List<coverValue>> = [];
+			for r in rows {
+				for x in es {
+					longer.push(r.concat([x]));
+				}
+			}
+			rows = longer;
+		}
+		return out;
+	}
+	if t.again {
+		var v = coverValue(name: "Zero");
+		for _ in 6 {
+			out.push(v);
+			v = coverValue(name: "Next", parts: [v]);
+		}
+		return out;
+	}
+	for c in t.cases {
+		var rows: List<List<coverValue>> = [[]];
+		for p in c.parts {
+			var longer: List<List<coverValue>> = [];
+			for r in rows {
+				for x in coverValues(p) {
+					longer.push(r.concat([x]));
+				}
+			}
+			rows = longer;
+		}
+		for r in rows {
+			out.push(coverValue(name: c.name, parts: r));
+		}
+	}
+	return out;
+}
+
+fn coverTakes(p: coverPattern, v: coverValue) bool {
+	if p.name == "_" {
+		return true;
+	}
+	if p.name == "|" {
+		return p.parts.any(q => coverTakes(q, v));
+	}
+	if p.name == "zlim" {
+		return v.name == "1";
+	}
+	if p.name != v.name {
+		return false;
+	}
+	if p.bare {
+		return true;
+	}
+	val n, k = len(v.parts), len(p.parts);
+	if p.name == "[]" && (p.rest < 0 && n != k || n < k) {
+		return false;
+	}
+	for i, q in p.parts {
+		if !coverTakes(q, v.parts[if p.rest >= 0 && i >= p.rest { n - k + i } else { i }]) {
+			return false;
+		}
+	}
+	return true;
+}
+
+fn coverText(p: coverPattern) string {
+	var parts = p.parts.map(q => coverText(q)).collect();
+	if p.name == "|" {
+		return strings.join(parts, " | ");
+	}
+	if p.name == "()" {
+		return "(" + strings.join(parts, ", ") + ")";
+	}
+	if p.name == "[]" {
+		if p.rest >= 0 {
+			parts = parts[:p.rest].concat(["..."], parts[p.rest:]);
+		}
+		return "[" + strings.join(parts, ", ") + "]";
+	}
+	if len(parts) == 0 {
+		return p.name;
+	}
+	if len(p.by) > 0 {
+		// By name, and the last first.
+		return p.name + "(" + strings.join([1, 0].map(i => p.by[i] + ": " + parts[i]).collect(), ", ") + ")";
+	}
+	return p.name + "(" + strings.join(parts, ", ") + ")";
+}
+
+impl coverDice {
+	fn pattern(&self, t: *coverType, deep: int) coverPattern {
+		val n = self.roll(100);
+		if n < 28 || deep <= 0 {
+			return coverPattern(name: "_");
+		}
+		if n < 38 && !(t.elem.isSome() && deep > 3) {
+			val a, b = self.pattern(t, deep - 1), self.pattern(t, deep - 1);
+			return if a.name == "|" || b.name == "|" { a } else { coverPattern(name: "|", parts: [a, b]) };
+		}
+		if val Some(e) = t.elem {
+			var parts: List<coverPattern> = [];
+			for _ in self.roll(4) {
+				parts.push(self.pattern(e, deep - 1));
+			}
+			return coverPattern(name: "[]", parts: parts, rest: if self.roll(3) > 0 { self.roll(len(parts) + 1) } else { -1 });
+		}
+		val c = t.cases[self.roll(len(t.cases) - if t.open { 1 } else { 0 })];
+		if t.text == "int" && c.name == "1" && self.roll(2) == 0 {
+			return coverPattern(name: "zlim");
+		}
+		if t.again && c.name == "Next" {
+			return coverPattern(name: "Next", parts: [self.pattern(t, deep - 1)]);
+		}
+		if len(c.parts) > 0 && c.name != "()" && self.roll(6) == 0 {
+			return coverPattern(name: c.name, bare: true);
+		}
+		return coverPattern(name: c.name, parts: c.parts.map(p => self.pattern(p, deep - 1)).collect(), by: if len(c.names) > 0 && self.roll(2) == 0 { c.names } else { [] });
+	}
+
+	// about is a pattern that takes v, and as little else as its form can
+	// say, or a little more.
+	fn about(&self, v: coverValue, level: int) coverPattern {
+		if v.name == "2" || self.roll(12) == 0 || v.name == "Next" && level >= 4 {
+			return coverPattern(name: "_");
+		}
+		val parts = v.parts.map(p => self.about(p, level + 1)).collect();
+		if v.name == "[]" && len(parts) == coverLongest {
+			val front, back = self.roll(4), self.roll(4);
+			return coverPattern(name: "[]", parts: parts[:front].concat(parts[coverLongest - back:]), rest: front);
+		}
+		return coverPattern(name: v.name, parts: parts);
+	}
+}
+
+// coverRead reads the case that a message names.
+fn coverRead(s: string, at: *int) coverPattern {
+	var close = "";
+	var name = "";
+	if s[*at] == '(' || s[*at] == '[' {
+		close = if s[*at] == '(' { ")" } else { "]" };
+		name = s[*at:*at + 1] + close;
+		*at += 1;
+	} else {
+		val from = *at;
+		for *at < len(s) && !strings.contains("(), ]", s[*at:*at + 1]) {
+			*at += 1;
+		}
+		name = s[from:*at];
+		if *at == len(s) || s[*at] != '(' {
+			return coverPattern(name: name, bare: true);
+		}
+		*at += 1;
+		close = ")";
+	}
+	var parts: List<coverPattern> = [];
+	var rest = -1;
+	for s[*at:*at + 1] != close {
+		if strings.hasPrefix(s[*at:], ", ") {
+			*at += 2;
+		}
+		if strings.hasPrefix(s[*at:], "...") {
+			rest = len(parts);
+			*at += 3;
+		} else {
+			parts.push(coverRead(s, at));
+		}
+	}
+	*at += 1;
+	return coverPattern(name: name, parts: parts, rest: rest);
+}
+
+pub fn testCoverAgainstAllValues(t: *testing.T) {
+	coverAll(t, 12);
+}
+
+// The same with the careful search alone.
+pub fn testCoverCarefully(t: *testing.T) {
+	val quick = quickWork;
+	quickWork = 0;
+	coverAll(t, 13);
+	quickWork = quick;
+}
+
+fn coverAll(t: *testing.T, seed: u64) {
+	val dice = &coverDice(state: seed);
+	val kinds = coverTypes();
+	val all = kinds.map(k => coverValues(k)).collect();
+	var lacking, complete = 0, 0;
+	for _ in 80 {
+		var src = strings.Builder();
+		src.writeString(coverHeader);
+		val first = strings.count(coverHeader, "\n") + 1;
+		var made: List<(int, List<coverPattern>)> = [];
+		for i in 200 {
+			val k = dice.roll(len(kinds));
+			val values = all[k];
+			var arms: List<coverPattern> = [];
+			for _ in 1 + dice.roll(4) {
+				arms.push(dice.pattern(kinds[k], 4));
+			}
+			// Arms for what is left, and then sometimes one fewer.
+			for {
+				val left = values.filter(v => !arms.any(p => coverTakes(p, v))).collect();
+				if len(left) == 0 || len(arms) > 40 {
+					break;
+				}
+				arms.push(dice.about(left[dice.roll(len(left))], 0));
+			}
+			for dice.roll(4) > 0 && len(arms) > 1 {
+				val out = dice.roll(len(arms));
+				arms = arms[:out].concat(arms[out + 1:]);
+			}
+			made.push((k, arms));
+			src.writeString(`fn f${i}(v: ${kinds[k].text}) int { match v { `);
+			for p in arms {
+				src.writeString(coverText(p) + " => 1, ");
+			}
+			src.writeString("} }\n");
+		}
+		val _, diags = checkFiles("main", [parseFile("made.gl", src.string())], testImporter);
+		var said: Map<int, string> = {};
+		for d in diags {
+			if strings.contains(d.msg, "never reached") {
+				continue; // (two arms with one text)
+			}
+			said[d.pos.line] = d.msg;
+		}
+		for i, m in made {
+			val k, arms = m;
+			val msg = said[first + i];
+			val left = all[k].filter(v => !arms.any(p => coverTakes(p, v))).collect();
+			val text = strings.join(arms.map(p => coverText(p)).collect(), ", ");
+			if len(left) == 0 {
+				complete++;
+				if msg != "" {
+					t.error(fmt.sprintf("%s { %s }: every value has an arm, and the checker says %s", kinds[k].text, text, msg));
+				}
+				continue;
+			}
+			lacking++;
+			val _, name, ok = coverCut(msg, "is not exhaustive: missing case ");
+			if !ok {
+				t.error(fmt.sprintf("%s { %s }: %v has no arm, and the checker says %q", kinds[k].text, text, left[0], msg));
+				continue;
+			}
+			var at = 0;
+			val missing = coverRead(name, &at);
+			// (_ for an int is one that no arm names.)
+			val those = all[k].filter(v => coverTakes(missing, v) && !coverNamed(v)).collect();
+			if len(those) == 0 || those.any(v => arms.any(p => coverTakes(p, v))) {
+				t.error(fmt.sprintf("%s { %s }: the checker names %s, which has an arm (or is no value)", kinds[k].text, text, name));
+			}
+		}
+	}
+	if lacking < 4000 || complete < 4000 {
+		t.error(fmt.sprintf("only %d matches that leave a value out and %d that don't", lacking, complete));
+	}
+}
+
+// coverNamed reports whether v has a number that a pattern may name.
+fn coverNamed(v: coverValue) bool {
+	return v.name == "0" || v.name == "1" || v.parts.any(p => coverNamed(p));
+}
+
+fn coverCut(s: string, sep: string) (string, string, bool) {
+	return match strings.cut(s, sep) {
+		Some((a, b)) => (a, b, true),
+		None => (s, "", false),
+	};
+}
+
+// coverTuple is a match on k columns of the type column, with the arms
+// that rows gives: which columns ask for what.
+fn coverTuple(column: string, k: int, rows: List<List<(int, string)>>, last: string) string {
+	var ts: List<string> = [];
+	for _ in k {
+		ts.push(column);
+	}
+	var arms: List<string> = [];
+	for r in rows {
+		var ps: List<string> = [];
+		for i in k {
+			ps.push(r.find(x => x.0 == i).map(x => x.1).unwrap("_"));
+		}
+		arms.push("(" + strings.join(ps, ", ") + ") => {}");
+	}
+	if last != "" {
+		arms.push(last + " => {}");
+	}
+	return `fn f(v: (${strings.join(ts, ", ")})) { match v { ${strings.join(arms, ", ")} } }`;
+}
+
+// The search ends soon on tables where every combination of cases would be
+// too many, and where it can't tell in time it says so.
+pub fn testCoverHard(t: *testing.T) {
+	var twenty: List<string> = [];
+	for i in 20 {
+		twenty.push(`V${i}`);
+	}
+	val big = `enum E { ${strings.join(twenty, ", ")} } fn main() {}` + "\n";
+	val check = (name: string, src: string, want: string) => {
+		val _, diags = checkFiles("main", [parseFile("hard.gl", src)], testImporter);
+		val got = strings.join(diags.map(d => d.msg).collect(), "; ");
+		if want == "" && got != "" || !strings.contains(got, want) {
+			t.error(fmt.sprintf("%s: got %q, want %q", name, got, want));
+		}
+	};
+	// Seven values of 20 variants, and two arms: it took a minute.
+	check("two arms", big + coverTuple("E", 7, [[(0, "V0")], [(1, "V1")]], ""), "missing case (V1, V0, V0, V0, V0, V0, V0)");
+	var each: List<List<(int, string)>> = [];
+	for i in 12 {
+		each.push([(i, "V0")]);
+	}
+	check("a column each", big + coverTuple("E", 12, each, "_"), "");
+	for i in 19 {
+		each.push([(0, `V${i + 1}`)]);
+	}
+	check("a column each, and the first", big + coverTuple("E", 12, each, ""), "");
+	// x differs from y, thirty times over, and the last pair is alike.
+	var pairs: List<List<(int, string)>> = [];
+	for i in 30 {
+		pairs.push([(i, "true"), (30 + i, "false")]);
+		pairs.push([(i, "false"), (30 + i, "true")]);
+	}
+	pairs.push([(29, "true"), (59, "true")], [(29, "false"), (59, "false")]);
+	check("pairs", "fn main() {}\n" + coverTuple("bool", 60, pairs, ""), "");
+	// Twelve values of eleven cases: two are alike, which takes every
+	// combination to see.
+	var alike: List<List<(int, string)>> = [];
+	for i in 12 {
+		for j in i {
+			for v in 11 {
+				alike.push([(i, `V${v}`), (j, `V${v}`)]);
+			}
+		}
+	}
+	val eleven = strings.replaceAll(big, strings.join(twenty, ", "), strings.join(twenty[:11], ", "));
+	check("alike", eleven + coverTuple("E", 12, alike, ""), "needs a _ arm: its arms combine in too many ways to see whether one is missing");
+	check("alike, and _", eleven + coverTuple("E", 12, alike, "_"), "");
+}
