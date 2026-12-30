@@ -9,6 +9,19 @@ A program that imports `std.fmt` names perhaps one function of it. Its export da
 
 This makes one thing difficult. An object can be met in several files. The type `io.Reader` is in the export data of `io`, and also in that of `fmt`, where a function takes one. For the checker two records are two types, and `fmt`'s reader would not be `io`'s. So there must be **one record for a name, in the whole run**.
 
+These words come from elsewhere, beside those of the pages before:
+
+{{check unitsite-words}}
+| Word | What it gives | Where |
+| --- | --- | --- |
+| `trim(s)`, `linesOf(s)` | without white space at the ends; cut at line breaks | |
+| `cutAt(s, t)` | two texts, before and after the first `t`; `s` and `none` if there is none | |
+| `ends(s, t)`, `wholeOf(s)` | whether `s` ends with `t`; the number that the digits say | |
+| `openData(b)`, `read(d, k, n)` | the container; the element `n` of the section `k`, to be read from the front | [3.1](../pkgbits/container.md) |
+| `uintOf(r)`, `boolOf(r)`, `stringOf(r)`, `codeOf(r, T)`, `valueOf(r)`, `refOf(r)` | the next field; `T` is the table of the code, `refOf` gives the number without the section | [3.1](../pkgbits/container.md) |
+| `bytesFor(p)`, `canImport(p)` | the bytes of the file that `fileFor` finds for the path; whether there is one | [above](#which-file) |
+| `builtins()`, `unsafe()`, `predeclared(p, n)` | the two packages without a file; a type of one of them: `any`, `comparable` and `error` of `builtin`, `Pointer` of `unsafe` | [[2.2]] |
+
 ## Which file
 
 The compiler does not search for packages. The [[build command => B.2]] hands it a file, the [[importcfg]], with a line for each package that it may need:
@@ -43,7 +56,7 @@ fileFor(c, path):
     stop "no export data"
 ```
 
-Blank lines are passed over, and lines that begin with `#`. `importmap a=b` says that the path `a` in the source means the package `b`, which is how [vendored](../ref/path-rules.md) packages of the toolchain are found. If a path has both, the file wins. `cutAt(l, " ")` gives what stands before the first blank and what stands after it.
+Blank lines are passed over, and lines that begin with `#`. `importmap a=b` says that the path `a` in the source means the package `b`, which is how [vendored](../ref/path-rules.md) packages of the toolchain are found. If a path has both, the file wins. All behind the first `=` is the name of the file, blanks too: a `#` begins a comment only at the start of a line.
 
 {{check unitsite-config}}
 | Lines | Import | File |
@@ -51,6 +64,7 @@ Blank lines are passed over, and lines that begin with `#`. `importmap a=b` says
 | `packagefile gloss/std/kit=/x/kit.a` | `gloss/std/kit` | `/x/kit.a` |
 | `# a comment` `packagefile gloss/std/kit=kit.a` | `gloss/std/kit` | `kit.a` |
 | `packagefile gloss/std/kit=a=b.a` | `gloss/std/kit` | `a=b.a` |
+| `packagefile gloss/std/kit=k.a # x` | `gloss/std/kit` | `k.a # x` |
 | `importmap gloss/std/kit=gloss/std/other` `packagefile gloss/std/other=o.a` | `gloss/std/kit` | `o.a` |
 | `importmap gloss/std/kit=gloss/std/other` `packagefile gloss/std/kit=k.a` `packagefile gloss/std/other=o.a` | `gloss/std/kit` | `k.a` |
 | `importmap gloss/std/kit=gloss/std/other` | `gloss/std/kit` | refused |
@@ -177,6 +191,8 @@ exported(p, name):
 The loop reads the element `Name` of every object in the root, and no `Obj`. Of an archive that the back end wrote, the root also lists objects of other packages that were moved in, and those are passed over. So are names with a dot, the functions that methods became: they are reached through their type.
 
 `called` turns names back. A program writes `fmt.println`, and the file has `Println`. Both are entered, since types keep their capital, and a program may have declared one. If two exported names are possible for one name, `lookup` prefers the one that is `pub`, and among equals the one that is spelled as it was asked for. The function `shape` and the type `Shape` do not get into each other's way: `Shape_` is called `shape` only, and `Shape` is a type and is called by nothing else.
+
+A static function is asked for by its whole name: for `kit.T.new` the checker looks up `GlossStatic_T_new`, which is in `called` as it stands. The small form of such a name is asked for by nobody.
 
 ```pseudo | The package and the name that an element stands for.
 packageAt(f, n):

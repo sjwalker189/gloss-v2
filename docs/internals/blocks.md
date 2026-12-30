@@ -124,6 +124,7 @@ is held to is in the last column.
 | `unitsite-relies` | check | the files that know the layout of enums, unions and tuples | the files of the tree with one of its notes |
 | `unitsite-seen` | check | declarations of a package `kit`, those of one that imports it, and what is said of the second, or "accepted" | `glossc` |
 | `unitsite-slots` | check | declarations, the first enum's slots, and the notes of its variants | the pseudocode of 3.2, whose export data has the compiler's bytes |
+| `unitsite-types` | check | declarations, and the elements of the section `Type` in order: the code, or the kind of a basic type | the pseudocode of 3.3, whose export data has the compiler's bytes |
 | `unitsite-words` | check | the words that the pseudocode of 3.2 to 3.4 takes from elsewhere | the pseudocode uses each, no page defines it, and the table has it once |
 | `unitsite` | stage | `unitsite laid NAME`: the fields a type is laid out as; `names`: the objects of the export data; `found WORD`: what the reader finds, the lines with this word; `config`: the program's `importcfg` | the pseudocode of 3.2 to 3.4, after its export data was compared with the compiler's |
 | `look` | link | `[[look:7]]`: a look-ahead rule | `grammar/lookahead.txt` |

@@ -57,16 +57,15 @@ The checker leaves a graph of records. These have all that is written, and the s
 
 Most fields say what they are. These do not:
 
-- `objects` of a package are those at the top of its files, sorted by name as bytes. A [[static function => 2.17]] `T.new` is among them, as a `Func` with the name `GlossStatic_T·New`, and so are extension methods and the functions that [default methods](../methods/defaults.md) become. [Which name each gets](../ref/carriers.md) was decided by the checker.
+- `objects` of a package are those at the top of its files, sorted by name as bytes. A [[static function => 2.17]] `T.new` is among them, as a `Func` with the name `GlossStatic_T_new`, or `glossStatic_T_new` if it is not `pub`, and so are extension methods and the functions that [default methods](../methods/defaults.md) become. [Which name each gets](../ref/carriers.md) was decided by the checker.
 - `imports` are the packages that the source imports, in the order in which its files name them first. `dir` is the folder of the source.
 - `sig.recv` is the parameter `self`. `sig.tparams` has the type parameters of the function itself, and those of its type are at the type.
 - `origin` of a `Named` is the generic type whose instance it is, and `targs` its arguments. The methods and `under` are those of `origin` then.
 - `constOf` is `int` or `bool` for a const parameter `N const int`, else `none`. A `ConstArg` is the argument for one: a number and its type. `lenOf` is the parameter in `Array<T, N>`.
 - `terms` are the types that a constraint lists, `~List<T> | string`. `embeddeds` are other interfaces in it. `predeclared` is `any` or `comparable` for these two.
 - `default` is that of a parameter or a field, `n: int = 4`, or a type's, `pos` the place of the expression. `zero` says that it is `T()`, the zero value of a type parameter; `value` is the constant if it is one, and `typ` the type of the expression. The `value` and the `typ` of an expression that is not constant are not needed by anybody but [the names](names.md#defaults).
+- `tag` of a field is its note. The checker has put the word [`gloss:"cap"`, `"private"` or `"pub"`](../relations/implements.md#names-of-fields-in-the-running-program) into it where the spelling does not tell what the program wrote. The writer copies the text.
 - `fixed` says that a variable is a computed constant, `const Limit = f();`, which nobody may assign to. `needsZero` says that a type parameter's [zero value is used](../relations/comparable.md#types-without-a-zero-value) in the body.
-
-Types that are identical count as one below: `types[t]` finds what was entered for another record of the same type.
 
 ## The order of the elements
 
@@ -106,6 +105,17 @@ open(section, owner):
 `uint`, `bool`, `string`, `ref` and `code` append a field. `ref(e, Obj, n)` enters the pair of section and number in the element's list of references, if it is not there yet, and writes its place in the list. `code` writes the number that [the table of codes](../ref/unit-codes.md#the-codes) has for the name.
 
 `addCarriers` comes first, since it [adds objects](names.md#what-has-no-place) to the package.
+
+These words are not defined in the chapter:
+
+{{check unitsite-words}}
+| Word | What it gives | Where |
+| --- | --- | --- |
+| `begin(k)`, `finish(e)` | begins an element, and ends it | [3.1](../pkgbits/writing.md#the-calls) |
+| `uint(e, n)`, `bool(e, b)`, `string(e, s)`, `code(e, c)`, `value(e, v)`, `ref(e, k, n)` | append a field; `value` a constant with its codes | [3.1](../pkgbits/container.md) |
+| `inDir(d, f)` | `f` in the folder `d`, with a `/` between them, unless `f` begins with `/` | |
+| `universe(n)` | the object of a predeclared name that is written as a declared type: `any`, `comparable` or `error` | [[2.2]] |
+| `placeOf(t, l)` | the place of a type parameter in the list, from 0 | |
 
 ## Packages and files
 
@@ -192,13 +202,35 @@ typeNumber(t, owner):
     return Ref(derived: true, number: n)
 ```
 
-A type without type parameters is one element for the whole file. It is entered in `types` when it is finished. That still ends for a type that contains itself: the circle passes a declared type, whose number is entered before its fields are written, [as chapter 3.1 has it](../pkgbits/writing.md#each-thing-once).
+A record without type parameters in it has one element for the whole file. It is entered in `types` when it is finished. That still ends for a type that contains itself: the circle passes a declared type, whose number is entered before its fields are written, [as chapter 3.1 has it](../pkgbits/writing.md#each-thing-once).
 
 A type with a type parameter in it, such as `List<T>`, is different. An element of the section `Type` cannot say whose `T` it means. It has only "the parameter 0", and in another object the parameter 0 is another one. So these types are entered at their object, the *owner*: `derived` lists the numbers of the elements, and a field names a type by its place in this list, with the bool 1 before it. The list becomes a part of the [object's dictionary](objects.md#the-dictionary). Such a type is called a **[[derived type]]**.
 
-Whether a type is derived is not asked beforehand. `writeType` sets `derived` when it comes to a type parameter, and every element that names a derived type becomes derived itself. The element of a type that has turned out to be the same as another one stays in the file, and nobody names it. That happens when a type contains itself through a declared type.
+Whether a type is derived is not asked beforehand. `writeType` sets `derived` when it comes to a type parameter, and every element that names a derived type becomes derived itself. If the writer comes back to a record before it is finished, it is written a second time, and the first element of the two stays in the file with nobody naming it. That happens when a type contains itself through a declared type.
 
 Note that `places` is filled at the end too. For `Map<T, List<T>>` the order in `derived` is `T`, `List<T>`, `Map<T, List<T>>`: what is inside comes first.
+
+### Which types share an element
+
+`t in types` asks for the *record*, and not whether an identical type was written. Two records with the same contents become two elements, which a reader takes for the same type. So the bytes depend on where the checker makes a new record:
+
+- **Every type that is written out in the source** is a new record: `*int`, `List<int>`, `?int`, `(int, string)`, `fn()`, `i64 | string`, `()`. So is every `Struct(...)` or `Array(...)` in the pseudocode.
+- **Putting in type arguments** makes new records for all that is around a parameter, each time that it is done. So each `?int` in a source is an instance of its own.
+- **A name leads to one record**: a basic type, `any`, `comparable`, `error`, `void`, a declared type that is not generic, an alias, a type parameter. `float` and `f64` are one, and so are `byte` and `u8`.
+- **What is declared together shares.** `<A, B int | string>` has one constraint for both. `const C = A;` has the record of `A`.
+
+{{check unitsite-types}}
+| Declared | Elements of the section `Type` |
+| --- | --- |
+| `fn f(a: *int, b: *int) {}` | `TypePointer` `Int` `TypePointer` |
+| `fn f(a: any, b: any) {}` | `TypeNamed` |
+| `pub struct P {} fn f(a: P, b: P) {}` | `TypeStruct` `TypeNamed` |
+| `fn f(a: void, b: void) {}` | `TypeStruct` |
+| `fn f(a: (), b: ()) {}` | `TypeStruct` `TypeStruct` |
+| `pub struct S<T> { a: T, b: T, c: *T, d: *T }` | `TypeStruct` `TypeTypeParam` `TypePointer` `TypePointer` `TypeNamed` |
+| `pub enum E { A, B }` | `TypeStruct` `TypeArray` `TypeStruct` `TypeStruct` `U8` |
+
+In the last row the two variants without values share the one `void()`. A compiler that need not give Gloss's bytes can use one element for all identical types. The file gets shorter, and every reader takes it.
 
 ## The types
 
@@ -330,7 +362,7 @@ writeParam(e, v):
     writeTyp(e, v.typ)
 ```
 
-A type `fn(x: int) int` has the names of its parameters too, and they do not count for the identity. The first record of the type that is written decides which names the file has. The receiver is not a part of the type.
+A type `fn(x: int) int` has the names of its parameters too, though they do not count for the identity. Each record is written with its own names. The receiver is not a part of the type.
 
 ```pseudo | An interface.
 writeInterface(e, t):
@@ -360,6 +392,8 @@ writeInterface(e, t):
 
 `any` and `comparable` are declared types of the package `builtin`, and are written as uses of them. For all others the numbers of methods and of embedded types come first. The methods are sorted by name. A list of types, `int | string`, is one embedded type more, the last one, with the code 10, whose fields are a list of types with a bool for `~`. If there is only this one and no method, there is a bool, always 0 here: it says whether the source had the constraint without the word `interface`, which matters to the texts of messages in Go.
 
+`interface { comparable; fn f(self); }` has `comparable` among its `embeddeds`, and its own field `comparable` is false. The field is true only in the predeclared one.
+
 ## The size of it
 
 This is the struct that `Shape` stands for, as an element. It is the same in the unit and in the export data:
@@ -374,6 +408,6 @@ The last lines are read like this. `08` is `TypeStruct`, and `04` the number of 
 | export data of the front end, on average | {{m unitsite.average}} bytes |
 | the same in the archives, with bodies | {{m unitsite.archived}} bytes |
 
-A type costs one look into a map with the *identity* of types as its key. Take a hash of the structure, or give each type one record when it is made. Comparing with all types before is quadratic, and the largest package has {{m unitsite.types}} types.
+A type costs one look into a map with the address of its record as the key. Nothing is compared. The largest package has {{m unitsite.types}} types.
 
 What to leave out first: `Chan`, `TypeUnion` as long as there are no constraints, and `ConstArg` with `TypeGlossArrayOf` as long as there are no const parameters. Places can be `none` everywhere, and only messages suffer.

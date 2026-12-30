@@ -1,6 +1,6 @@
 title: Turning export data back into types
 tab: Turning types back
-search: How the importer of the Gloss compiler reads types and objects from export data, turns the structs of enums, unions and tuples back, restores names, defaults and private marks, and why a type is registered before its fields are read; with the words that the pseudocode takes from other chapters.
+search: How the importer of the Gloss compiler reads types and objects from export data, turns the structs of enums, unions and tuples back, restores names, defaults and private marks, and why a type is registered before its fields are read.
 need: Required, with the page before.
 chapter: 3.4
 place: 2
@@ -114,6 +114,16 @@ A type is asked for by a use, a bool and a number. For a derived type the number
 **A use of a generic type** gives an [[instance]], which `instantiate` makes [[as it does in the checker => 2.4]]. The arguments for const parameters come as arrays, `Array<M, 4>`, and `constants` makes numbers of them where the *declaration* has a const parameter. The compiler looks at the declaration and not at the mark, because a program can give an array as an ordinary argument.
 
 A constraint's list of types, the code 10, is read as an interface with `terms`, and [the interface around it](#fields-and-signatures) takes them over.
+
+These words come from elsewhere, beside those of the pages before:
+
+{{check unitsite-words}}
+| Word | What it gives | Where |
+| --- | --- | --- |
+| `wordsOf(s)`, `cutAtLast(s, t)`, `splitAt(s, t)` | cut at white space; a list of the two texts before and after the last `t`; all pieces | |
+| `keys(m)` | the keys of a map, sorted as bytes | |
+| `instantiate(t, l)` | the instance of a generic type | [[2.4]] |
+| `valueText(v)`, `wholeNumber(v)` | the text or the number that a constant is | [[2.9]] |
 
 ## Structs that are none
 
@@ -257,9 +267,11 @@ bare(name):
 
 A field with a capital letter is `pub`, and gets a small letter back. A name that ends in `_` keeps it, for `type_` is a common name of a field, and here the `_` is not the sign of a clash. The fields that hold a layout keep their names. The field's exported name is kept as `goName`, since the notes about names use it.
 
-In an interface the embedded types come last. Lists of types are taken over into `terms`.
+In an interface the embedded types come last. Lists of types are taken over into `terms`. An embedded `comparable` stays among the `embeddeds`. The compiler's importer sets the field `comparable` in its place, which means the same to the checker.
 
 `methodNamed` takes the `~` away. A method that had none, and has a capital, gets the small form.
+
+**Packages with [Go's names](../ref/path-rules.md)** are read like this too. Their fields keep the capital, but methods and functions get the small form, though the source has `Read`. And since they write no `GlossPrivate_`, all that has a capital is `pub`. The compiler's importer does the same.
 
 ## An object
 
@@ -556,31 +568,6 @@ A default only marks the parameter. The checker accepts a call without it. The v
 For a [static function](../ref/carriers.md#where-the-parts-end) or an extension method the last part is the parameter, and all before it is the name of a function.
 
 This loop reads every function with a default as soon as the package is imported. That breaks the rule of reading late, for a few functions. The compiler asks for the mark when it needs it.
-
-## Words from elsewhere
-
-{{check unitsite-words}}
-| Word | What it gives | Where |
-| --- | --- | --- |
-| `size(l)`, `upTo(n)`, `larger(a, b)` | how many; the numbers from 0 to `n - 1`; the larger number | |
-| `starts(s, t)`, `ends(s, t)`, `join(l, s)`, `upper(s)`, `lower(s)` | whether `s` begins or ends with `t`; the texts with `s` between them; in capitals; in small letters | |
-| `trim(s)`, `linesOf(s)`, `wordsOf(s)` | without white space at the ends; cut at line breaks; at white space | |
-| `cutAt(s, t)`, `cutAtLast(s, t)`, `splitAt(s, t)` | two texts, before and after the first `t`, and `s` and `none` if there is none; the same with the last `t`, as a list; all pieces | |
-| `wholeOf(s)`, `keys(m)`, `sorted(m)` | the number that the digits say; the keys of a map, sorted; its values, sorted by key as bytes | |
-| `begin(k)`, `finish(e)` | begins an element, and ends it | [3.1](../pkgbits/writing.md#the-calls) |
-| `uint(e, n)`, `bool(e, b)`, `string(e, s)`, `code(e, c)`, `value(e, v)`, `ref(e, k, n)` | append a field; `value` a constant with its codes | [3.1](../pkgbits/container.md) |
-| `openData(b)`, `read(d, k, n)` | the container; the element `n` of the section `k`, to be read from the front | [3.1](../pkgbits/container.md) |
-| `uintOf(r)`, `boolOf(r)`, `stringOf(r)`, `codeOf(r, T)`, `valueOf(r)`, `refOf(r)` | the next field; `T` is the table of the code, `refOf` gives the number without the section | [3.1](../pkgbits/container.md) |
-| `inDir(d, f)` | `f` in the folder `d`, unless it begins with `/` | |
-| `bytesFor(p)`, `canImport(p)` | the bytes of the file that `fileFor` finds for the path; whether there is one | [the page before](finding.md#which-file) |
-| `basic(K)`, `void()` | the one record of a basic type; the empty struct | [[2.1]] |
-| `universe(n)`, `builtins()`, `unsafe()`, `predeclared(p, n)` | the object of a predeclared name; the packages without a file; a type of one of them | [[2.2]] |
-| `under(t)`, `instantiate(t, l)`, `hasTypeParams(t)` | the type under `t`; the instance; whether a type parameter is in it | [[2.4]] |
-| `identical(a, b)`, `isComparable(t)`, `isUntyped(t)` | whether two types are one; whether `t` has `==`; whether it is that of an untyped constant | [[2.3]] |
-| `placeOf(t, l)` | the place of a type parameter in the list | |
-| `exact(f, s)`, `asKind(v, t)`, `memberFor(c, t, v)` | a constant from its text; the constant in the form of the type `t`; the type in the list of a constraint that a literal becomes, else `t` | [[2.9]] |
-| `valueText(v)`, `wholeNumber(v)` | the text or the number that a constant is | [[2.9]] |
-| `isBase(p)`, `isCore(p)`, `isGoNamed(p)`, `isLegacy(p)`, `isRuntime(p)` | what the path of a package says | [R.6](../ref/path-rules.md) |
 
 ## Cost, and what can wait
 
