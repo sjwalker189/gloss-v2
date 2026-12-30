@@ -1108,10 +1108,38 @@ A variable declared without a value holds its type's zero value:
 | an interface, a function | `nil` |
 | a union with `nil` | `nil` |
 
+(A struct's zero value has none of its fields' defaults: `T()` has them,
+[Structs](#structs).)
+
 A pointer `*T`, a `Result` and a union without `nil` have no zero
-value, and nor has a struct, array or tuple that holds one. A local
-variable of such a type must be given a value before it is read; the
-compiler follows every path to check.
+value, and nor has a struct, array or tuple that holds one, an enum
+whose first variant does, and an [opaque type](#opaque-types) outside
+its package. Wherever a program would come by a value of such a type
+that nothing gave it, it is refused:
+
+- a variable or a named result without a value. Only a local variable
+  that is itself a `Result` or a union may be declared without one, and
+  be given it before it is read; the compiler follows every path to check;
+- a field that a construction leaves out and that has no default, in
+  `T(f: v)`, `{f: v}`, `T(...v)`, a variant's payload or an element, and
+  `T()`;
+- `make(List<T>, n)`, `clear(xs)`, and a list or array literal with fewer
+  elements than it needs. `make(List<T>, 0, n)` makes a list to append to;
+- `m[k]`, which gives something for a missing key: `m.get(k)` is an
+  `Option`;
+- `v` of `val v, ok = x.(T)`, read where `ok` is not known to be `true`.
+  It is known in `if ok { }`, on the right of `ok &&` and `!ok ||`, and
+  after an `if !ok { }` that leaves the block; both must be `val`s.
+
+A generic function or type that makes a value of its type parameter `T`
+in one of these ways, `T()` or `var x: T;`, or by giving `T` to another
+that does, cannot be given such a type.
+
+What only the running program shows panics. `xs[i:j]` with `j` beyond
+`len(xs)`, for which the capacity may have room, does if `xs` has elements
+of such a type, or of a type parameter's; and a function whose result
+has such a type cannot return after a recovered panic
+([Panics](#panics)).
 
 ```gloss
 import std.fmt;
@@ -1143,6 +1171,45 @@ fn main() {
 
 ```output
 Node has no zero value (it holds a pointer)
+```
+
+```gloss-error
+import std.fmt;
+
+struct Link {
+	name: string,
+	to: *int,
+}
+
+enum Step {
+	Go(link: Link),
+	Stop,
+}
+
+var last: Result<int, string>;
+
+fn first<T>(xs: List<T>) T {
+	return if len(xs) > 0 { xs[0] } else { T() };
+}
+
+fn show(m: Map<string, *int>, x: any) {
+	val link: Link = {name: "a"};
+	val steps = make(List<Step>, 3);
+	val p, ok = x.(*int);
+	fmt.println(link.name, len(steps), *m["a"], *p, ok);
+	fmt.println(*first([p]));
+}
+
+fn main() {}
+```
+
+```output
+Result<int, string> has no zero value: give last a value
+missing field to: *int has no zero value
+Step has no zero value (its first variant, Go, holds a pointer); make it empty
+m["a"]: *int has no zero value, so a missing key has no value; use m.get("a"), an Option
+p may have no value here: *int has no zero value: read it where ok is known to be true
+*int has no zero value, and it is given as T to first, which makes a value of T from nothing
 ```
 
 ### Booleans
@@ -1243,8 +1310,10 @@ the elements of the list `xs`.
 
 `xs[i]` is the element at `i`, counting from 0, and can be assigned
 to; `xs[i:j]` is the list of elements `i` up to `j`, sharing storage
-with `xs`, and either bound may be left out. An index outside the list
-panics. `len(xs)` is the number of elements. `xs.push(v)` appends
+with `xs`, and either bound may be left out. `j` may be beyond the
+length, up to `cap(xs)`, if the elements have a zero value, which those
+hold that were never set ([Zero values](#zero-values)). An index outside
+the list panics. `len(xs)` is the number of elements. `xs.push(v)` appends
 through a variable, and `append(xs, v...)` returns the longer list.
 
 Lists are not compared with `==`, but for a list against `nil`;
@@ -1313,7 +1382,10 @@ its context.
 `m[k]` is the value at `k`, or `V`'s zero value when `k` is absent;
 `val v, ok = m[k]` also says whether it was present, and `m.get(k)`
 gives an `Option<V>`. `m[k] = v` sets an entry and `delete(m, k)`
-removes one. `len(m)` is the number of entries. The zero map is `nil`:
+removes one. `m[k]` is a value and no variable, since a map moves its
+entries: it has no address, `&m[k]`, a field or an element of it cannot be
+assigned to, and a `&self` method cannot be called on it or on a part of
+it. Change a copy, and store that. `len(m)` is the number of entries. The zero map is `nil`:
 it reads as empty, and the first write to a `nil` map held in a
 variable, a field or an element allocates it.
 
@@ -1351,6 +1423,30 @@ fn main() {
 
 ```output
 List<int> cannot be a map's key
+```
+
+```gloss-error
+struct Count {
+	n: int,
+}
+
+impl Count {
+	fn next(&self) int { self.n++; self.n }
+}
+
+fn main() {
+	val m: Map<string, Count> = {"a": Count(n: 1)};
+	val p = &m["a"];
+	m["a"].n = 2;
+	val n = m["a"].next();
+	_, _ = p, n;
+}
+```
+
+```output
+cannot take the address of m["a"]: m["a"] is a map's value, not a variable: change a copy of it, and store that in the map
+cannot assign to m["a"].n: m["a"] is a map's value, not a variable: change a copy of it, and store that in the map
+cannot call &self method next on m["a"]: m["a"] is a map's value, not a variable: change a copy of it, and store that in the map
 ```
 
 ### Tuples
@@ -1412,7 +1508,7 @@ out: `{f: a}` or `{a, b}`.
 
 `T(...v, f: a)` copies into the new value each field of the struct `v`
 that `T` has by the same name; later fields and spreads win over
-earlier ones. `v` may be a pointer to a struct; anything else is an
+earlier ones, and a field that nothing gives has its default. `v` may be a pointer to a struct; anything else is an
 error, and so is a field of another type that no later one sets.
 
 `v.f` reads a field and, for a variable, can be assigned to. A struct
@@ -1470,7 +1566,8 @@ enum Name {
 
 `Name.Variant` and `Name.Variant(...)` make a value; where the context
 expects the enum, the `Name.` may be left out. A payload with named
-fields is given by name or in order, and fields left out are zero.
+fields is given by name or in order, and fields left out are zero, if
+their types have a zero value.
 `Name()` is the variant marked `@default`, and is an error for an enum
 that marks none. A variant has no number or other value of its own.
 
@@ -1617,8 +1714,8 @@ nil is not a pointer
 
 `fn(A, B) R` is the type of a function taking an `A` and a `B` and
 returning an `R`; `fn(A)` returns nothing, and `fn() (R, S)` returns
-two results. Parameters may be named in the type, which changes
-nothing. The zero value is `nil`, and calling it panics. Function
+two results. Parameters may be named in the type, all of them, which
+changes nothing. The zero value is `nil`, and calling it panics. Function
 values are compared only with `nil`.
 
 ```gloss
@@ -1672,6 +1769,13 @@ interface Name {
 
 A method written with a body is a *default*: a type that declares
 `impl Name for T` gets it without writing it ([Methods](#methods)).
+A parameter of a method may have a default value, as a function's
+([Functions](#functions)): a call through the interface that leaves the
+argument out evaluates it, and so does one of a method that a type got
+from the interface. A type's own method has the defaults written there, or
+none. So the static type of what the method is called on decides, and not
+the type of the value in the interface. In a generic interface a default
+value is a constant or the type parameter's zero value, `T()`.
 Naming another interface includes its methods.
 
 `any` is the interface with no methods: every value can be assigned
@@ -1723,6 +1827,31 @@ fn main() {
 ```output
 4 2 true
 the number 42 a shape of area 4 something else
+```
+
+```gloss
+import std.fmt;
+
+interface Log {
+	fn line(self, text: string, level: int = 1) string;
+	fn blank(self, n: int = 2) string { self.line("", n) }
+}
+
+struct Plain {}
+
+impl Log for Plain {
+	fn line(self, text: string, level: int = 9) string { `[${level}]${text}` }
+}
+
+fn main() {
+	val p = Plain();
+	val l: Log = p;
+	fmt.println(p.line("a"), l.line("a"), p.blank(), l.blank(3));
+}
+```
+
+```output
+[9]a [1]a [2] [3]
 ```
 
 An interface may also list types, `~int | ~f64`, where `~T` means
@@ -1871,7 +2000,8 @@ A `var` with a type and no value holds the zero value
 ([Zero values](#zero-values)).
 
 Several names take several values, or the elements of one tuple, such
-as the results of a call.
+as the results of a call. Each `val` and `var` in a function is written by
+itself: a group, `var ( a = 1; b = 2; );`, is for package level.
 
 A `val` whose value is a constant expression is itself a constant: it
 may give an array its length. One whose address the function takes, by
@@ -2110,8 +2240,9 @@ fn name(param: Type, param: Type = default, rest: ...Type) Result {
 }
 ```
 
-A function has parameters, and a result type or none. The body's
-last expression, written without a `;`, is the result
+A function has parameters, and a result type or none. Each parameter
+has its type after its name, `a: int, b: int`: names don't share one. The
+body's last expression, written without a `;`, is the result
 ([Blocks as values](#blocks-as-values)); `return value;` returns from
 anywhere. A function with a result must give one on every path.
 
@@ -3262,7 +3393,13 @@ an integer by zero, a failed `v.(T)` and `expect` on a `None` or
 
 `recover()` in deferred work stops a panic in progress and returns
 its value, and the function returns normally to its caller with
-whatever its named results then hold; otherwise it returns `nil`. A
+whatever its named results then hold, and zero values for others;
+otherwise it returns `nil`. If a result's type has no zero value
+([Zero values](#zero-values)), there is nothing to return, and the function
+panics again: have a variable outside of it hold the result (`val run = ()
+=> { defer { ... } result = f(); }; run();`). So does a generic function
+whose result is of a type parameter's type, if the `recover()` is in a
+function that it defers and not in the `defer` itself. A
 panic is for a mistake in the program. A failure the program expects
 is a `Result` ([Errors and missing values](#errors-and-missing-values)).
 

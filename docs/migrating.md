@@ -826,3 +826,52 @@ names its line.
 **Both:** the constant of `DATA x+0(SB)/1, $300` has to fit the bytes
 that it is given, and a `TEXT` with a frame or arguments of more than 1 GB
 is refused.
+
+## 16. Values that nothing gave, and names that share a type (by hand)
+
+Safe code can no longer come by a pointer to nothing. A program that
+does not hold a pointer, a `Result` or a union without `nil` in a value
+that it leaves without one is not affected by the first three.
+
+- **No value where there is no zero value** (docs/reference.md, Zero
+  values). `var p: *T;`, `var r: Result<int, string>;` and `var s: S;` of
+  an `S` that holds such a field were accepted at package level, and
+  `{n: 1}`, `T(...v)`, a variant and an element could leave the field out:
+  `*p` then stopped the program, and a `Result` was an `Ok` that no one
+  made. Give a value, a default in the struct (`next: *T = &first`), or
+  make the field an `Option`. The same is so of a `Result` and a union in
+  `make(List<T>, n)` (`make(List<T>, 0, n)`, and `push`), in `m[k]`
+  (`m.get(k)`), in a named result (`(r: Result<int, string>)`: `return` the
+  value) and in an enum's first variant (put one without it first), and of
+  these forms for all of them: `clear(xs)` of a list (`xs = []`), an array
+  literal with fewer elements than the array, and a type nested deeper
+  than ten structs.
+- **`val v, ok = x.(*T)`** gives `v` nothing if `ok` is `false`, and `v` is
+  read only where `ok` is known to be `true`. After `if !ok { fail(); }`
+  the compiler does not know that `fail` never returns, `t.fatal` of a
+  test among them: add a `return;`. A function that gives back both, `return
+  v, ok;`, returns an `Option`: `if ok { Some(v) } else { None }`.
+- **A generic function or type that makes a `T` from nothing**, by `T()`,
+  `var x: T;`, `make(List<T>, n)` or `m[k]`, takes no type without a zero
+  value: `first<*int>` is an error if `first` returns `T()` for an empty
+  list. Return a `?T`. `val v, ok = m[k]` with `v` read where `ok` is true
+  makes nothing.
+- **These panic now.** `xs[:n]` with `n` beyond `len(xs)`, where the
+  elements have no zero value, and in a generic function where they are
+  of a type parameter's type: append instead of slicing up to the capacity.
+  A function that recovers a panic and whose result has no zero value: it
+  returned a pointer to nothing. Give the result to a variable around it
+  (docs/reference.md, Panics).
+- **A field's default** is used by `{f: v}` and `T(...v)` too, which left
+  the field zero: `{name: "api"}` of a struct with `retries: int = 3` had 0.
+- **`&m[k]`** and `&(m[k])` are errors, as `&m[k].x` was. For a missing
+  key they pointed to a zero that all maps share. A `&self` method on
+  `m[k]` or on a part of it is one also if it returns something: it changed
+  a copy. Copy the value to a `var`, change that, and store it.
+- **Default values of interfaces' methods work.** A call through the
+  interface had to give every argument. An implementation with other
+  defaults keeps them for calls on its own type.
+- **`fn f(a, b: int)`** is written `fn f(a: int, b: int)`, in every list of
+  names with types, and **`val ( a = 1; b: int = 2 );` in a function** as `val a = 1;
+  val b: int = 2;`. Both are errors that show what to write. Groups at
+  package level stay.
