@@ -41,7 +41,7 @@ The [front end](../tree/front.md) calls the checker once, with three things: the
 
 Three things come out:
 
-1. **the package**, a record with a [scope](../ref/carriers.md) of all that it declares, as [[2.2]] describes it;
+1. **the package**, a record with a scope of all that it declares, as [[2.2]] describes it;
 2. **the tables** of what was found out about each expression and each name, which [[2.18]] goes through. Later stages read these and never decide such a question again;
 3. **the diagnostics**, a sorted list.
 
@@ -111,8 +111,9 @@ check(path, files):
         add I's default methods to T, and
             test that T has all of I
     work out the signature of each
-        function and the written type of
-        each variable and constant,
+        function, the members of each set
+        of functions, and the written type
+        of each variable and constant,
         by names
     -- 13 to 18: what is inside of them
     look at the bodies; see below
@@ -231,7 +232,7 @@ In a program that people write, two messages hardly ever have one place. So why 
 
 **Names before types, types before bodies.** `area` may stand above `Shape`. When its signature is worked out, `Shape` must be known to be a type, and to be known it only has to be entered. When its body is looked at, `Circle` must be known to have an `r`, so the type has to be worked out. Each of the three walks needs what the one before it has done for all files.
 
-**Aliases before the other types.** `type Pair<T> = (T, T);` is only another way to write a tuple. A struct with a field of the type `Pair<int>` needs to know at once what is behind it, and how many parameters it has. The other types can be used while they are still empty, for they are records that are filled later, and nobody looks into them in these steps. An alias is looked into wherever it is used.
+**[[Aliases => alias]] before the other types.** `type Pair<T> = (T, T);` is only another way to write a tuple. A struct with a field of the type `Pair<int>` needs to know at once what is behind it, and how many parameters it has. The other types can be used while they are still empty, for they are records that are filled later, and nobody looks into them in these steps. An alias is looked into wherever it is used.
 
 **Constants after all other names.** The word `const` covers two things. `const Max = 8;` is a number for the compiler, and `const None = errors.new("none");` is a variable that is set at the start and never changed. Which of the two a declaration is depends on its value. `const A = f(1);` is the second if `f` is a function, and the first if `f` is a type: `const A = u8(1);`. So the checker has to know every other name before it can enter a constant as the one or the other. [[2.7]] has the rule.
 
@@ -256,7 +257,7 @@ Each question remembers the file that it was asked for, because a message needs 
 
 ### What waits for the bodies
 
-**Endless instances.** `fn f<T any>(x: T) { f([x]); }` would need an `f` for `int`, one for `List<int>`, one for `List<List<int>>`. While the bodies are looked at, the checker notes which type parameter is given to which other. Only when every body has been seen is the picture whole. [[2.8]] has the search.
+**Endless [[instances]].** `fn f<T any>(x: T) { f([x]); }` would need an `f` for `int`, one for `List<int>`, one for `List<List<int>>`. While the bodies are looked at, the checker notes which [[type parameter]] is given to which other. Only when every body has been seen is the picture whole. [[2.8]] has the search.
 
 **Cycles of values,** and only when all is well. Step 24 follows each variable's value through the functions that it calls, by the tables that the bodies have filled. If there was a mistake, the tables have holes, and the search could find a cycle that is none, or miss one. So the checker does not ask. The user mends the first mistakes, and is told of the cycle in the next run.
 
@@ -395,7 +396,7 @@ Two answers of the rules by path are in variables of the whole program and not i
 
 ## Cost
 
-Each step is a walk over the names or over the files, and looks at each tree once, so the time grows with the size of the package. Nearly all of it is spent in the bodies, step 18 and the ones before it. The steps through the names sort them each time. It would be enough to do that once, after step 5.
+Each step is a walk over the names or over the files. None goes back to the start, so the time grows with the size of the package, but for the search for cycles. The steps through the names sort them each time. It would be enough to do that once, after step 5.
 
 A large package could look at its bodies side by side. After step 12 nothing that several bodies need is changed any more, except by the values that [do not wait for their turn](#what-does-not-wait-for-its-turn). The compiler does not do it. It runs once for each package, and the [[build => B.4]] runs many compilers at once.
 

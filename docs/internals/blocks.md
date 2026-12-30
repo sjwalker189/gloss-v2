@@ -236,6 +236,17 @@ is held to is in the last column.
 | `nodes-titles` | check | the titles of `-W=2` | the compiler |
 | `nodes-typed` | check | the functions that make a node with its type | the source |
 | `nodes-written` | check | how an operation is written, and which are | the source |
+| `package-calls` | check | a file, and the functions `Gloss_...` of the prelude that the front end calls for it | the names in its unit |
+| `package-core` | check | the `pub` names of `internal/core`, all in the first column | the source |
+| `package-flags` | check | a file, a part of what is said of it, and the marks of that diagnostic | the checker, for a file outside of the tree |
+| `package-functions` | check | the attributes that only functions have, in one cell | the checker's list, and that of the pages' program |
+| `package-judges` | check | an attribute, a condition, and what is said | the messages of the pages' program, which is compared with the checker |
+| `package-lacks` | check | a prelude, a file, and what the compiler says of it with that prelude | `glossc`, run on both |
+| `package-late` | check | a question that the checker puts off, a file, and what is said of it | the checker, and the number of such places in its source |
+| `package-links` | check | the `#` forms that go to the linker, in one cell | as `package-functions` |
+| `package-older` | check | a kind of node, a condition, a place, and what is said | as `package-judges` |
+| `package-order` | check | a step of the checker, what it goes by, a file that is wrong there, and what is said | the checker: every two rows are put at one place of two files with one name, and the first message is that of the earlier step |
+| `package-says` | check | an import path, files with their names, and all that is said, or "accepted" | the checker, to the letter and in the order |
 | `nodes-source` | directive | `{{nodes-source FUNC STEP \| CAPTION}}`: the statements of a function after a step of `ir`, as source text | the second printer |
 | `nodes-walk` | directive | `{{nodes-walk FUNC STEP \| CAPTION}}`: the nodes of a function in the order of a walk | the tree that `-W=2` prints |
 | `ssaabi-numbers` | check | a constant, and its value | the constants of `internal/abi` |
