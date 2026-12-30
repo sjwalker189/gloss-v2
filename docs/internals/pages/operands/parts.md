@@ -396,7 +396,8 @@ chained(e, t, called):
                 "element after ?.", n)
         return error(e.field,
             "added method after ?.", t, n)
-    if s is Method and not called:
+    if not called and chosen(t, n,
+            false) is Method:
         return error(e.field,
             "method after ?.", n)
     if isOption(x.type):
@@ -691,8 +692,6 @@ asserted(e):
     x <- valued(e.value, none)
     t <- typeOf(e.typ)
     if x.mode = Invalid: return value(t)
-    if x.type = basic(Invalid):
-        return value(t)
     if param(x.type)
             or under(x.type)
             is not Interface:

@@ -724,7 +724,9 @@ it says; each is an error now, or does what docs/reference.md says.
   `struct S { a: ?*Z } type Z S;`; `struct S { e: E } enum E { Leaf,
   Node(S) }`; generic types that hold instances of each other; `impl<T>
   Box<T>` in a package that has a type `T`; `f32` constants just below the
-  limit; `if 2 == match n { ... } {}`; a `~Option<int>` constraint; and
+  limit; `if 2 == match n { ... } {}`; `x?.size()` of a type with a private
+  field `size` and a `pub` method `size()`, or a `pub` field and a private
+  method; a `~Option<int>` constraint; and
   `Some<int>` as a value.
 - `int | int` is `int`, and no type of its own.
 

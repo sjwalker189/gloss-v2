@@ -41,6 +41,10 @@ binary(e, hint):
         return invalid()
     if e.op in ["<<", ">>"]:
         return shift(e, x, y, hint)
+    if noFraction(x, y.type, e.lhs)
+            or noFraction(y, x.type,
+                e.rhs):
+        return invalid()
     if compares(e.op):
         return comparison(e, x, y)
     return arithmetic(e, x, y)
@@ -69,8 +73,6 @@ Both sides are always looked at, also when the first is invalid. Two mistakes on
 ```pseudo | The type that x and y have together, or Invalid after a message at the operator o.
 together(x, y, o):
     bad <- basic(Invalid)
-    if x.type = bad or y.type = bad:
-        return bad
     if untyped(x.type)
             and untyped(y.type):
         if sortOf(x.type)
@@ -455,6 +457,41 @@ If the 1 in `1 << n` is untyped and `n` no constant, the shift is done by the pr
 | `1 << n` | `u8` | `Value` | `u8` | |
 | `1 << n` | nothing | `Value` | `untyped int` | |
 | `b << n` | nothing | `Value` | `u8` | |
+
+Such a shift cannot become a fraction. The 1 in `1.5 * (1 << n)` would have to be an `f64`, and no machine shifts the bits of one. So wherever an untyped operand gets its type from outside, beside another operand or in [a place of a type](fitting.md), this is asked:
+
+```pseudo | Whether x, which stands at the node at, is a whole number of the running program that would have to become a t, and t is for fractions.
+noFraction(x, t, at):
+    u <- under(t)
+    if x.mode /= Value
+            or x.const /= none
+            or x.type /= basic(UntypedInt)
+            or u is not Basic
+            or u.kind not in [F32, F64,
+                UntypedFloat]:
+        return false
+    e <- inside(at)
+    write <- ""
+    if e is BinaryExpr:
+        write <- say("write the shift",
+            default(t), inside(e.lhs),
+            e.op, e.rhs)
+    error(at, "shifted fraction", e,
+        default(t), write)
+    return true
+
+inside(e):
+    if e is ParenExpr:
+        return inside(e.inner)
+    return e
+```
+
+{{check operands-says}}
+| In `ask` | What the checker says |
+| --- | --- |
+| `val z: f64 = 1 << n; _ = z;` | `1 << n can't have the type f64: only whole numbers are shifted: write f64(int(1) << n)` |
+| `_ = 1.5 * (1 << n);` | `1 << n can't have the type f64: only whole numbers are shifted: write f64(int(1) << n)` |
+| `_ = f64(int(1) << n) * 1.5;` | accepted |
 
 ## Before an operand
 

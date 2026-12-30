@@ -2277,6 +2277,10 @@ The address is taken by the call.
 A function without `self` is **static**, called on the type:
 `Type.static(a)`. In an `impl`, `Self` is the block's type.
 
+A private field and a `pub` method may have one name: `v.size` is the
+field and `v.size()` calls the method. A field and a method that are
+both `pub`, or both private, need two names.
+
 A method named `string`, taking `self` and returning a `string`, is
 how the `fmt` package prints the value.
 

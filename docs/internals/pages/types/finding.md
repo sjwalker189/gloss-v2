@@ -123,7 +123,7 @@ A second declaration of a name in one scope is allowed, and the new object takes
 
 Before its declaration a name is not known. The checker goes through the statements once, in their order, and what has not been entered is not found. If there is another of the same name further out, that is meant. In a package it is different: all names are entered before any body is looked at.
 
-Four sorts of names in a function are entered with `insert`, which keeps what is there: type parameters, `self` with the parameters and results, the parameters of an arrow function, and local types. Whoever calls `insert` has to look at its answer, for the second of two such names could not be used at all. It is an error in each case:
+Three sorts of names in a function are entered with `insert`, which keeps what is there: type parameters, `self` with the parameters and results, and the parameters of an arrow function. Whoever calls `insert` has to look at its answer, for the second of two such names could not be used at all. A local type takes the place of what has its name, but this is an error too:
 
 {{check types-finds}}
 | Program | Name | What the last use of the name is |
