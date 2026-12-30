@@ -560,6 +560,13 @@ pointed(e):
     if noOperand(x, e.operand)
             or x.type = basic(Invalid):
         return invalid()
+    v <- inOption(x.type)
+    if v /= none and isOption(x.type)
+            and under(v) is Pointer
+            and path(e.operand) /= none:
+        return error(e.op,
+            "not yet a pointer", x.type,
+            path(e.operand))
     return error(e.op, "not a pointer",
         x.type)
 
@@ -617,6 +624,7 @@ isTest(e):
 | `_ = clone xs;` | accepted |
 | `_ = ~r;` | `operator ~ needs an integer, not f64` |
 | `_ = *n;` | `cannot dereference int: not a pointer` |
+| `_ = *near;` | `cannot dereference Option<*Pen>: near may be None; test it first (if near != None { ... }), or unwrap it` |
 | `_ = n && true;` | `operator && needs bool operands, not int and untyped bool` |
 
 ## Why the left side leads

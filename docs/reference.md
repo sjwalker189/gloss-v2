@@ -543,7 +543,7 @@ fn main() {
 
 ```output
 0b12 is not a number: a binary number's digits are 0 and 1
-010 starts with a 0: write 10, or 0o10 for an octal number
+010 starts with a 0: write 0o10 for an octal number, or 10
 0x1.8 has no exponent: a hexadecimal number with a fraction needs one, 0x1.8p0
 1__000 has a _ that is not between two digits
 2i is not a number: Gloss has no imaginary numbers

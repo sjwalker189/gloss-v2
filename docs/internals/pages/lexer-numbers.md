@@ -232,7 +232,7 @@ A number has at most one error. It is at the start of the token, and covers all 
 | an imaginary number | `2i` | `2i` | `TEXT is not a number: Gloss has no imaginary numbers` |
 | a word that starts with a digit | `x = 12px` | `12px` | `TEXT is not a number, and a name does not start with a digit` |
 | a `_` that is not between two digits | `1__000` | `1__000` | `TEXT has a _ that is not between two digits` |
-| a whole number that starts with 0 | `0755` | `0755` | `TEXT starts with a 0: write DECIMAL, or 0oDECIMAL for an octal number` |
+| a whole number that starts with 0 | `0755` | `0755` | `TEXT starts with a 0: write 0oDECIMAL for an octal number, or DECIMAL` |
 | a whole number that starts with 0 and can be no octal one | `t.08` | `08` | `TEXT starts with a 0: write DECIMAL` |
 | a prefix in upper case | `0X1F` | `0X1F` | `TEXT is not a number: write LOWER` |
 | a prefix without digits | `0x_` | `0x_` | `TEXT is not a number: PREFIX has no digits after it` |
