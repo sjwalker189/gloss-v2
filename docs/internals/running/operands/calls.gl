@@ -22,7 +22,7 @@ const callArity: Map<string, int> = {
 	// The program, and what has been written down.
 	"peek": 2, "standFor": 2, "instanceAt": 2, "instanceOf": 1, "constAt": 1, "isVariant": 1, "isAdded": 1, "givesValue": 1, "inUnsafe": 1, "measured": 1, "mayGrow": 1, "respelled": 2, "foreign": 1, "isMethod": 1,
 	// Types.
-	"apply": 2, "satisfies": 2, "withoutDefaults": 1, "hasDefault": 2, "argsAt": 1, "functionAt": 1, "lengthFor": 1,
+	"apply": 2, "satisfies": 2, "withoutDefaults": 1, "defaulted": 2, "argsAt": 1, "functionAt": 1, "lengthFor": 1,
 	"sizeOf": 1, "alignOf": 1, "offsetOf": 2,
 	// Constants.
 	"asConst": 1, "textIn": 1, "letter": 1, "less": 2, "contents": 1,
@@ -353,7 +353,9 @@ impl Run {
 				// (What the compiler has is right, if it has the same parameters.)
 				if val Some(tm) = self.world.typ(n) {
 					if val have, isFn = tm.typ.(*types.Signature); isFn && len(have.params) >= len(want.params) {
-						var same = len(self.given_) == 0;
+						// (Nor is its result, if the body decides and more was
+						// expected when it was looked at last.)
+						var same = len(self.given_) == 0 && (len(self.under_) == 0 || !want.results.any(r => self.world.open(r.typ)));
 						for i, p in want.params {
 							if !types.identical(p.typ, have.params[i].typ) && !a.params().skip(i).any(q => typeRefIn(q.syntax()).isSome()) {
 								same = false;
@@ -370,25 +372,36 @@ impl Run {
 				// (What it leaves behind comes when its body is looked at.)
 				self.under_.push(self.found);
 				self.found = Found();
-				val s = self.arrowOfType(n, a, want);
+				val s = self.arrowOfType(n, a, want, false);
 				self.found = self.under_.pop() ?? Found();
 				return s;
 			}
 		}
-		if self.world.typ(n).isNone() {
-			return self.arrowOfType(n, a, &types.Signature());
-		}
-		if len(self.given_) > 0 {
-			for p in a.params() {
-				if val Some(name) = p.name().filter(_ => typeRefIn(p.syntax()).isNone()) {
-					self.retype(n, name.text(), types.Invalid);
+		// (Without one the compiler's record is right if it has looked at the
+		// function so.)
+		if len(self.given_) == 0 {
+			if val Some(tm) = self.world.typ(n) {
+				if val have, ok = tm.typ.(*types.Signature); ok {
+					var open = false;
+					for i, _ in a.params() {
+						if !a.params().skip(i).any(q => typeRefIn(q.syntax()).isSome()) && have.params[i].typ != types.Invalid {
+							open = true;
+						}
+					}
+					if !open {
+						return None;
+					}
 				}
 			}
 		}
-		return None;
+		self.under_.push(self.found);
+		self.found = Found();
+		val s = self.arrowOfType(n, a, &types.Signature(), true);
+		self.found = self.under_.pop() ?? Found();
+		return s;
 	}
 
-	fn arrowOfType(&self, n: cst.Node, a: ast.ArrowFn, want: *types.Signature) ?Val {
+	fn arrowOfType(&self, n: cst.Node, a: ast.ArrowFn, want: *types.Signature, free: bool) ?Val {
 		val w = self.world;
 		val aps = a.params();
 		var params: List<*types.Var> = [];
@@ -407,13 +420,13 @@ impl Run {
 		}
 		params.push(...want.params.skip(len(params)).map(p => &types.Var(name: "", typ: p.typ)).collect());
 		val sig = &types.Signature(params: params, variadic: want.variadic && len(params) == len(want.params));
-		val open = want.results.any(r => w.open(r.typ));
+		val open = free || want.results.any(r => w.open(r.typ));
 		if !open {
 			sig.results = want.results;
 			if val Some(e) = a.value() {
 				if len(want.results) == 1 {
 					if val Symbol(m) = self.field(self.call("expr", [Val.Node(e.syntax()), Val.Of(want.results[0].typ)]), "mode") {
-						if m == "Invalid" || m == "NoValue" && want.results[0].typ != types.VoidType {
+						if ["Invalid", "TypeExpr", "PkgMode", "BuiltinMode"].contains(m) || m == "NoValue" && want.results[0].typ != types.VoidType {
 							sig.results = [];
 						}
 					}
@@ -422,22 +435,34 @@ impl Run {
 			return Some(Val.Of(sig));
 		}
 		var tails: List<ast.Expr> = [];
+		var returns = 0;
 		if val Some(e) = a.value() {
 			tails.push(e);
 		} else if val Some(b) = a.block() {
 			tails.push(...returned(b.syntax()));
+			returns = len(tails);
 			if val Some(s) = ast.blockTail(b) {
 				tails.push(...tailsIn(s));
 			}
 		}
-		for e in tails {
-			val x = self.call("expr", [Val.Node(e.syntax()), Val.Absent]);
+		for i, e in tails {
+			val x = self.tailed(e.syntax(), a.block().isSome());
 			if val Symbol(m) = self.field(x, "mode") {
-				if m == "Invalid" {
+				if m == "Invalid" || m == "NoValue" && i < returns {
+					// (A return has a type even then.)
+					if a.block().isSome() {
+						sig.results = [&types.Var(name: "", typ: types.Invalid)];
+					}
 					return Some(Val.Of(sig));
 				}
 				if m != "NoValue" {
-					if val Of(t) = self.call("settled", [x, Val.Node(e.syntax())]) {
+					if val Of(t) = self.call("noNil", [self.call("settled", [x, Val.Node(e.syntax())]), Val.Node(e.syntax())]) {
+						// (The results of a call, if several may come.)
+						val isCall = if val Some(Call(_)) = a.value() { true } else { false };
+						if val several, ok = t.(*types.Tuple); ok && isCall && len(want.results) == 0 {
+							sig.results = several.elems.map(t => &types.Var(name: "", typ: t)).collect();
+							return Some(Val.Of(sig));
+						}
 						sig.results = [&types.Var(name: "", typ: t)];
 						return Some(Val.Of(sig));
 					}
@@ -448,6 +473,25 @@ impl Run {
 			sig.results = [&types.Var(name: "", typ: types.VoidType)];
 		}
 		return Some(Val.Of(sig));
+	}
+
+	// tailed is the operand of what an arrow function gives without a type
+	// that is expected: a value, or a call that has none (2.13). Only the return of a
+	// block refuses a generic function.
+	fn tailed(&self, n: cst.Node, block: bool) Val {
+		val x = self.call("expr", [Val.Node(n), Val.Absent]);
+		val alone = match self.field(x, "mode") {
+			Symbol(m) => !["Constant", "Variable", "Value", "NoValue", "Invalid"].contains(m),
+			_ => false,
+		};
+		val generic = match self.field(x, "type") {
+			Of(t) => match typeof(t) {
+				*types.Signature => len(t.tparams) > 0,
+				_ => false,
+			},
+			_ => false,
+		};
+		return if alone || generic && block { self.call("valued", [Val.Node(n), Val.Absent]) } else { x };
 	}
 
 	// retype gives a parameter another type wherever it is named.
@@ -575,7 +619,7 @@ impl Run {
 				}
 				return Some(Val.Of(&types.Signature(...*s, params: s.params.map(p => &types.Var(...*p, hasDefault: false)).collect())));
 			},
-			"hasDefault" => return Some(Val.Truth(w.hasDefaultValue(node(0), typ(1)))),
+			"defaulted" => return Some(Val.Truth(w.hasDefaultValue(node(0), typ(1)))),
 			"argsAt" => {
 				val n = node(0);
 				var refs: List<cst.Node> = [];

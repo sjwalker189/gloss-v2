@@ -39,7 +39,7 @@ construct(e, t):
             return conversion(e, t)
         return inFieldOrder(e, t, u)
     if u is Enum and n /= 1:
-        if n = 0 and hasDefault(e, t):
+        if n = 0 and defaulted(e, t):
             return value(t)
         if n = 0:
             error(e, "no default variant",
@@ -81,15 +81,9 @@ listed(t):
     return x
 ```
 
-| The type | The parentheses hold |
-| --- | --- |
-| a struct with a type argument missing | the fields. They [give the type arguments](#type-arguments-from-the-fields) |
-| a struct | its fields, or one value to convert |
-| an enum | nothing, for the variant that is marked `@default`; or a value to convert. A variant is made by its own name |
-| a channel type with a name, `sync.Channel<int>` | nothing, or how many values wait in it: a whole number, which may be called anything, as `buffer: 1` |
-| any other | one value to convert, or nothing for the zero value |
+A variant of an enum is made by [its own name](calls.md), and `Shape()` can only mean the variant that is marked `@default`. What stands in `sync.Channel<int>(1)` is how many values may wait in the channel. The number may be called anything, as `buffer: 1`.
 
-`List`, `Map` and `Array` alone are no types, and `List()` asks for the type arguments. `hasDefault(e, t)` is true for a type that is declared with `@default(value)`, and for an enum with a default variant.
+`List`, `Map` and `Array` alone are no types, and `List()` asks for the type arguments. `defaulted(e, t)` is true for a type that is declared with `@default(value)`, and for an enum with a default variant.
 
 {{check callsch-says}}
 | In a function | What the checker says |
@@ -163,11 +157,11 @@ leftOut(e, f):
     q <- holdsOpaque(f.typ)
     if q /= none:
         error(e, "missing, opaque",
-            f.name, closed(f.typ, q))
+            f.name,
+            closed(q, opaqueIn(q)))
 
 holdsOpaque(t):
-    p <- opaqueIn(t)
-    if p /= none: return p
+    if opaqueIn(t) /= none: return t
     u <- under(t)
     ts <- []
     if u is Struct:
@@ -175,14 +169,14 @@ holdsOpaque(t):
     if u is Array: ts <- [u.elem]
     if u is Tuple: ts <- u.elems
     for s in ts:
-        p <- holdsOpaque(s)
-        if p /= none: return p
+        q <- holdsOpaque(s)
+        if q /= none: return q
     return none
 ```
 
 [`spreadFields`](../operands/literals.md#a-struct), `ours` and `label` are those of the object literals `{x: 1}`, which follow the same rules. `ours` refuses a private field of another package. `fieldNamed` finds a field in [[another spelling => 2.5]] too, and `respelled` then says how it is written.
 
-A field may be left out. It gets the value of its declaration, `act: fn(int) int = x => x`, or [[its zero value => 2.3]]. The checker looks only for a field whose type has none, and the value itself is written by [[a later stage => 3.5]]. A field with an opaque type of another package is refused as well, for a zero value would be one that the package did not make. If there is a spread, nothing is asked: the fields that are not given come from it.
+A field may be left out. It gets the value of its declaration, `act: fn(int) int = x => x`, or [[its zero value => 2.3]]. The checker looks only for a field whose type has none, and the value itself is written by [[a later stage => 3.5]]. A field with an opaque type of another package is refused as well, for a zero value would be one that the package did not make. `holdsOpaque` finds such a type inside of the field's type too, and the message names the one that it has found. If there is a spread, nothing is asked: the fields that are not given come from it.
 
 {{check callsch-says}}
 | In a function | What the checker says |
@@ -225,7 +219,7 @@ alike(a, u):
 
 zeroOf(e, t):
     if param(t) or measured(e)
-            or hasDefault(e, t):
+            or defaulted(e, t):
         return value(t)
     u <- under(t)
     if u is Union and not u.hasNil:

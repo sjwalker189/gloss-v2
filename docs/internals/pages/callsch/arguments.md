@@ -376,6 +376,6 @@ Three things that would make sense are refused. The later stage that writes the 
 
 ## Why so
 
-Matching could be done in one pass over the arguments, with one list of places that all forms fill. The reference implementation has a branch for each form instead, and most of its [faults with arguments](testing.md#what-the-compiler-does-wrongly) are in what one branch knows and another does not: the count of a tuple's elements, or which parameter a name means. If you write your own, make the list of pairs of argument and parameter type first, for all forms, as [`placed`](inference.md#pairs-of-arguments-and-parameters) does it for inference, and then check each pair.
+Matching could be done in one pass over the arguments, with one list of places that all forms fill. The reference implementation has a branch for each form instead, and so has the pseudocode, for the messages of the forms differ. Most of the reference implementation's [faults with arguments](testing.md#what-the-compiler-does-wrongly) are in what one branch knows and another does not: the count of a tuple's elements, or which parameter a name means. If you write your own, make the list of pairs of argument and parameter type first, for all forms, as [`placed`](inference.md#pairs-of-arguments-and-parameters) does it for inference, and then check each pair.
 
 The arguments are checked from left to right, and each once. The cost is one step for each argument, and by name one for each pair of argument and parameter, which are few.

@@ -22,32 +22,34 @@ piping(e, hint):
         if n /= none:
             standFor(n, x)
             return expr(r, hint)
+    as <- withPiped(e.lhs, x, more)
     f <- check(to, hint, true)
     if x.mode = Invalid:
-        lookAll(more)
+        lookAll(as)
         return x
     if f.mode = TypeExpr:
-        return intoType(e, x, to, f.type,
-            more)
+        if more /= []:
+            lookAll(as)
+            return error(r,
+                "piped into a type", to)
+        return intoType(e, x, f.type)
     if f.mode = BuiltinMode:
-        lookAll(more)
+        lookAll(as)
         return error(r, "piped, builtin",
             to)
     if shrunk and isVariant(to):
-        lookAll(more)
+        lookAll(as)
         return error(to,
             "variant as function", to)
     bad <- first(a for a in more
         if a.label /= none
         or a.value is SpreadExpr)
     if bad /= none:
-        lookAll(more)
+        lookAll(as)
         return error(bad,
             "piped, in order")
     return calling(Call(node: e, at: r,
-        callee: to,
-        args: withPiped(e.lhs, x, more)),
-        f, hint)
+        callee: to, args: as), f, hint)
 
 placeholder(c):
     if c is InstantiateExpr:
@@ -81,7 +83,7 @@ There are three forms:
 | `_.map(f)`, `_.map<int>(f)`, `_?.left()` | `x.map(f)`, `x.map<int>(f)`, `x?.left()` | the right side is checked as the call that it is. `standFor` keeps the operand of `x` for this `_`, and `piped(e)` [finds it](../operands/modes.md#names) |
 | `f64`, `Meters` | `f64(x)` | `intoType` |
 
-**Into a function**, a pipeline is a call, and is checked by the same steps. `withPiped` makes the list of its arguments: those that are written, and `x` as an argument of its own, in front or in the place of the first `_`. A second `_` stays a name, and `_` alone is no value. `calling` then asks everything that it asks of a call: whether the function is opaque or foreign, whether it has defaults, what its type arguments are, and whether each argument fits.
+**Into a function**, a pipeline is a call, and is checked by the same steps. `withPiped` makes the list of its arguments: those that are written, and `x` as an argument of its own, in front or in the place of the first `_`. A second `_` stays a name, and `_` alone is no value. What is in the list as `x` is never looked at again, not even by `lookAll`. `calling` then asks everything that it asks of a call: whether the function is opaque or foreign, whether it has defaults, what its type arguments are, and whether each argument fits.
 
 Four things are different, and this list is complete:
 
@@ -135,12 +137,8 @@ miscounted(c, s):
 ## Into a type
 
 ```pseudo | x |> T, a conversion.
-intoType(e, x, c, t, more):
+intoType(e, x, t):
     r <- e.rhs
-    if more /= []:
-        lookAll(more)
-        return error(r,
-            "piped into a type", c)
     m <- []
     if t is Alias and t.tparams /= []:
         what <- everyOne(t)

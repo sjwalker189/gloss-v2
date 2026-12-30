@@ -109,6 +109,7 @@ The pseudocode of the two chapters uses these words besides [those of 2.10](../o
 | `inUnsafe(e)`, `importsUnsafe` | whether an `unsafe` block is around the node; whether the file imports `std.unsafe` |
 | `measured(e)` | whether the node is inside the argument of `unsafe.sizeof`, `alignof` or `offsetof` |
 | `argsAt(e)`, `functionAt(e)` | the types that are written between `<` and `>`; the generic function that a `TypeExpr` names |
+| `t.name` | the name of a declared type, an alias or a type parameter: `t.obj.name` in [the record](../types/model.md) |
 | `lengthFor(e)` | how many elements a list literal has |
 | `contents(p)` | the text of a file and `none`, or `none` and the reason |
 
@@ -120,7 +121,7 @@ And these other chapters teach:
 | `apply(s, t)` | the type `t` with the arguments of the substitution `s` for its parameters | [[2.4]] |
 | `satisfies(t, c)` | `ok`, or why the constraint `c` does not allow `t` | [[2.5]] |
 | `withoutDefaults(s)` | the signature with `hasDefault` false for each parameter | [the page on calls](../callsch/calls.md#a-function-in-a-variable) |
-| `hasDefault(e, t)` | whether the type that is called in `e` is declared with a default value or variant | [[2.7]] |
+| `defaulted(e, t)` | whether the type that is called in `e` is declared with a default value or variant | [[2.7]] |
 | `mayGrow(t)` | whether another package has marked the type `@open` | [[2.6]] |
 | `respelled(n, f)` | gives the message for a field `f` that is written `n` in another spelling | [[2.5]] |
 | `foreign(f)`, `isMethod(f)` | whether a function is foreign; whether it has a receiver | [[2.7]] |

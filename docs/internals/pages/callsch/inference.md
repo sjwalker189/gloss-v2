@@ -154,7 +154,7 @@ paramOf(c, s, a, k):
     return paramAt(s, k)
 ```
 
-The arguments can be named, spread, or the results of one call, as [the page on arguments](arguments.md) has them. Here each form becomes the same list. `k` is the place of the next value. A spread tuple gives one triple for each of its elements, and moves `k` by as many. The third part is there if nobody has to look: for the elements of a tuple, for `:n`, and for the value on the left of a pipeline. It is `Invalid` for a name that does not exist.
+The arguments can be named, spread, or the results of one call, as [the page on arguments](arguments.md) has them. Here each form becomes the same list. `k` is the place of the next value. A spread tuple gives one triple for each of its elements, and moves `k` by as many. The third part is there if nobody has to look: for the elements of a tuple, for `:n`, and for the value on the left of a pipeline. It is `Invalid` for a name that does not exist. Then the type parameter becomes `Invalid` too, and nothing more is said of it.
 
 ## Learning
 
@@ -193,9 +193,7 @@ learn(v, t, x, wanted, m, late):
                 is Interface:
             w <- none
         x <- peek(v, w)
-    if x = none
-            or sure and x = basic(Invalid)
-            or x is Signature
+    if x = none or x is Signature
             and x.tparams /= []:
         return none
     if untyped(x) or not sure

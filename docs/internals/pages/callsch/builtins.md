@@ -26,7 +26,7 @@ builtin(e, name, hint):
         if len(as) >= least:
             how <- "too many"
         return error(e, "arity", how,
-            called(name), len(as), want)
+            inFull(name), len(as), want)
     a <- first(a for a in as
         if a.label /= none)
     if a /= none:
@@ -108,7 +108,7 @@ arity(name):
         return 2, 2
     return 1, 1
 
-called(name):
+inFull(name):
     if name in unsafeNames():
         return "unsafe." + name
     return name
@@ -135,7 +135,7 @@ takes(name, as, xs):
         return true
     for i from 0 to len(xs) - 1:
         t <- xs[i].type
-        what <- wanted(name, i)
+        what <- toBe(name, i)
         good <- true
         if name in ["print", "println"]:
             t <- noNil(settled(xs[i],
@@ -204,7 +204,7 @@ ordered():
 ```
 
 ```pseudo | The words for a message, for argument i, and which forms are taken.
-wanted(name, i):
+toBe(name, i):
     if name in ["print", "println"]:
         return "numbers, strings, bools, "
             + "and what is written as a "

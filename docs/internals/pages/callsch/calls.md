@@ -9,7 +9,7 @@ search: How the Gloss checker finds out what a call means: a function, a functio
 
 `area(s)`, `Shape.Circle(1.0)`, `f64(n)`, `Point(1, 2)` and `len(xs)` look alike, and the [[syntax tree]] has a `CallExpr` for each. The first runs a function, the second makes a value of an enum, the third converts a number, the fourth fills a struct, and the last asks how long a list is. Only what stands before the parentheses tells them apart. So the checker looks there first.
 
-This chapter has five pages. This one says what is called. Then come [matching arguments with parameters](arguments.md), [making a value of a type](construct.md), [converting](converting.md), and [the functions of the language](builtins.md). Type arguments that a call leaves out are the subject of [the next chapter](inference.md).
+This chapter has five pages. This one says what is called. Then come [matching arguments with parameters](arguments.md), [making a value of a type](construct.md), [converting](converting.md), and [the functions of the language](builtins.md). Type arguments that a call leaves out are the subject of [the next chapter](inference.md). To read the pages in this order is easiest. To build, take the call without type parameters first, then inference and [instances](instances.md), and only then construction and conversion, for `Box(1)` and `Row(xs)` use its procedures `learnAll`, `unify`, `found` and `verify`.
 
 What comes in is the node of a call and [the type that is expected](../operands/modes.md#down-and-up) of it. What goes out is [an operand](../operands/modes.md#mode-type-and-constant), as for every expression, with the notes and messages of the arguments on the way.
 
@@ -27,7 +27,7 @@ ofCalls(e, hint, called):
     return piping(e, hint)
 ```
 
-`instantiated` is `id<int>` without a call, which has [its own section](instances.md#type-arguments-that-are-written). A `TypeExpr` gets there only if the name in it is a function's: `Ok<int, string>` has the form of a type because of its capital letter. `bits` is [`transmute`](converting.md#transmute), and `piping` is [`x |> f`](pipelines.md).
+`instantiated` is `id<int>` without a call, which has [its own section](instances.md#type-arguments-that-are-written). A `TypeExpr` gets there only if the name in it is a function's: `Ok<int, string>` has the form of a type because of its capital letter. One that names a type, such as `Rows<int>`, is [[a matter of written types => 2.7]], and its operand comes back with the mode `TypeExpr`. `bits` is [`transmute`](converting.md#transmute), and `piping` is [`x |> f`](pipelines.md).
 
 ## What stands before the parentheses
 
