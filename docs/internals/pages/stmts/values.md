@@ -4,7 +4,7 @@ chapter: 2.14
 need: Required. The running program returns the value of a match.
 search: How the last expression of a block gives its value to the function, the if, the match or the loop around it in the Gloss checker: the record that the value goes to, which branch fixes the type, which branches need no value because they leave, break with a value, and what is wrong when an arm gives nothing.
 
-```stmts-tails | The body of `area`. An arrow leads from each value to what it is given to.
+```stmts-tails | The body of `area`. The value of the `match` is that of the function, and the value of each arm is that of the `match`.
 fn area(s: Shape) f64 { match s { Circle(r) => 3.14 * r * r, Rect(w, h) => w * h, } }
 ```
 

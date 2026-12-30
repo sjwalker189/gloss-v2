@@ -26,7 +26,7 @@ The pseudocode is written like [that of expressions](../operands/modes.md#how-to
 | `names` | the `val`s and `var`s so far, each with its token | empty |
 | `unset` | the variables that [need a value before they are read](assigned.md) | empty |
 | `paths`, `guards`, `never` | what [tests have shown](narrowing.md) | empty |
-| `stored`, `only` | the left side of the assignment that is looked at, and whether it is a plain `=` | `none`, false |
+| `stored` | the left side of the assignment that is looked at | `none` |
 
 The function around is a record too, a `Function`:
 
@@ -379,6 +379,7 @@ localDecl(d):
     ns <- d.names
     vs <- d.values
     isVal <- hasToken(d, "val")
+        or hasToken(d, "const")
     if hasToken(d, "const")
             and shrunk:
         error(d, "constant inside")
@@ -493,10 +494,8 @@ leftSide(e, op):
     if op = "=" and code(e) = "_":
         return invalid()
     here.stored <- e
-    here.only <- op = "="
     x <- target(e)
     here.stored <- none
-    here.only <- false
     return x
 
 spreadOver(s, lhs):
