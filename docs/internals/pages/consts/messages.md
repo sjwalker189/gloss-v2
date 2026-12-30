@@ -104,7 +104,7 @@ beyond(v):
 | `0x1p-207000000` | `0.78987e-62313209` | `0.789871e-62313209` |
 | `1e2000` | `1e+2000` | `1e+2000` |
 
-Neither way is the more exact one: the first number is 2.1279548 * 10^602059991. That a compiler's output depends on its machine is a fault, though a harmless one. In your own, round the product on purpose: in Gloss `f64(e * c)` does that, for a product in a conversion is never joined with what follows.
+Neither way is the more exact one: the first number begins with 2.1279548. That a compiler's output depends on its machine is a fault, though a harmless one. In your own, round the product on purpose: in Gloss `f64(e * c)` does that, for a product in a conversion is never joined with what follows.
 
 ## How an operand is named
 
