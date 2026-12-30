@@ -41,6 +41,10 @@ binary(e, hint):
         return invalid()
     if e.op in ["<<", ">>"]:
         return shift(e, x, y, hint)
+    if noFraction(x, y.type, e.lhs)
+            or noFraction(y, x.type,
+                e.rhs):
+        return invalid()
     if compares(e.op):
         return comparison(e, x, y)
     return arithmetic(e, x, y)
@@ -69,8 +73,6 @@ Both sides are always looked at, also when the first is invalid. Two mistakes on
 ```pseudo | The type that x and y have together, or Invalid after a message at the operator o.
 together(x, y, o):
     bad <- basic(Invalid)
-    if x.type = bad or y.type = bad:
-        return bad
     if untyped(x.type)
             and untyped(y.type):
         if sortOf(x.type)
@@ -145,9 +147,17 @@ fitsBeside(c, t, o):
         if under(m) is Union:
             i <- member(under(m), c.type,
                 c.const)
+            own <- basicOf(
+                default(c.type))
             if i /= none:
                 b <- basicOf(
                     under(m).members[i])
+            else if fits(c.const, own)
+                    = ok:
+                error(o,
+                    "mismatch, no type",
+                    c.type, t, c.const)
+                return false
         b <- b
             ?? basicOf(default(c.type))
         why <- fits(c.const, b)
@@ -207,16 +217,14 @@ truths():
 
 Where one basic type is needed as an example, for a range or a machine type, there is `basicOf`:
 
-```pseudo | The basic type under t. For a type parameter those of its list, if all are basic. basicOf gives the first of them.
+```pseudo | The basic type under t. For a type parameter those of its list. basicOf gives the first of them.
 basicsOf(t):
     u <- under(t)
     if u is Basic: return [u]
     if not param(t): return []
     ms <- members(unalias(t).constraint)
-    if all(under(m) is Basic
-            for m in ms):
-        return [under(m) for m in ms]
-    return []
+    return [under(m) for m in ms
+        if under(m) is Basic]
 
 basicOf(t):
     bs <- basicsOf(t)
@@ -224,7 +232,7 @@ basicOf(t):
     return bs[0]
 ```
 
-The first is only right for a question that has the same answer for all. The compiler knows `basicOf` alone, and asks it in three places where the answers differ. [The table of its faults](messages.md#what-the-compiler-does-wrongly) shows what comes of it.
+The first is only right for a question that has the same answer for all. A checker that knows `basicOf` alone accepts `^x` for a `T ~int | ~f64`, and depends on the order in which the types are written.
 
 ```pseudo | Three small helpers. rank orders the untyped numbers.
 sortOf(t):
@@ -303,12 +311,12 @@ Only a division by a constant zero of a constant is an error of the checker. `n 
 
 ## Comparisons
 
-A comparison gives a truth value, which says nothing of what is compared. So the hint of the whole goes to neither side: the left one gets none, and the right one the type of the left, or none if that is untyped. The compiler does it wrongly for the right side. If the left one is an untyped constant, it hands down the hint of the whole after all. In `if 2 == match n { ... }` it then expects the arms of the match to be of type `bool`, and refuses a program that is right. Turned round the program is accepted:
+A comparison gives a truth value, which says nothing of what is compared. So the hint of the whole goes to neither side: the left one gets none, and the right one the type of the left, or none if that is untyped. If the left one is an untyped constant, it is easy to hand down the hint of the whole after all. In `if 2 == match n { ... }` the arms of the match would then be expected to be of type `bool`, and a program that is right would be refused, though it would be accepted when turned round.
 
 {{check operands-says}}
-| In `ask` | What the compiler says |
+| In `ask` | What the checker says |
 | --- | --- |
-| `if 2 == match n { 1 => 1, _ => 2 } {}` | `mismatched types untyped int and bool: cannot use untyped int constant as bool value` `cannot use 1 (untyped int constant) as bool value in match arm` `cannot use 2 (untyped int constant) as bool value in match arm` |
+| `if 2 == match n { 1 => 1, _ => 2 } {}` | accepted |
 | `if match n { 1 => 1, _ => 2 } == 2 {}` | accepted |
 
 If the left side is a variant that begins with a dot, or `None`, it waits for the type of the right side. The compiler tells this by the text: the first byte is a `.`, or the whole text is `None`. `(None) == near` does not wait and is refused.
@@ -455,6 +463,41 @@ If the 1 in `1 << n` is untyped and `n` no constant, the shift is done by the pr
 | `1 << n` | `u8` | `Value` | `u8` | |
 | `1 << n` | nothing | `Value` | `untyped int` | |
 | `b << n` | nothing | `Value` | `u8` | |
+
+Such a shift cannot become a fraction. The 1 in `1.5 * (1 << n)` would have to be an `f64`, and no machine shifts the bits of one. So wherever an untyped operand gets its type from outside, beside another operand or in [a place of a type](fitting.md), this is asked:
+
+```pseudo | Whether x, which stands at the node at, is a whole number of the running program that would have to become a t, and t is for fractions.
+noFraction(x, t, at):
+    u <- under(t)
+    if x.mode /= Value
+            or x.const /= none
+            or x.type /= basic(UntypedInt)
+            or u is not Basic
+            or u.kind not in [F32, F64,
+                UntypedFloat]:
+        return false
+    e <- inside(at)
+    write <- ""
+    if e is BinaryExpr:
+        write <- say("write the shift",
+            default(t), inside(e.lhs),
+            e.op, e.rhs)
+    error(at, "shifted fraction", e,
+        default(t), write)
+    return true
+
+inside(e):
+    if e is ParenExpr:
+        return inside(e.inner)
+    return e
+```
+
+{{check operands-says}}
+| In `ask` | What the checker says |
+| --- | --- |
+| `val z: f64 = 1 << n; _ = z;` | `1 << n can't have the type f64: only whole numbers are shifted: write f64(int(1) << n)` |
+| `_ = 1.5 * (1 << n);` | `1 << n can't have the type f64: only whole numbers are shifted: write f64(int(1) << n)` |
+| `_ = f64(int(1) << n) * 1.5;` | accepted |
 
 ## Before an operand
 

@@ -64,15 +64,12 @@ The object is known by its address. Two variables named `x` are two records, and
 
 At first a package's objects are nearly empty. The checker enters all of them before it looks into any declaration, so that functions can call each other and types can mention each other in any order. A `Func` gets its signature later, and a variable without a written type has the type `Invalid` until its value has been looked at. The chapter on [[declarations => 2.7]] has the order.
 
-`Invalid` has two meanings here, "not looked at yet" and "wrong", and they must be kept apart. The compiler does not do so for variables. It sees the type `Invalid` in a `Var` and looks for a variable of the package with this name, to work out its value. If the `Var` is a parameter whose type is wrong, it takes over the type of the variable, which has nothing to do with it:
+`Invalid` has two meanings here, "not looked at yet" and "wrong", and they must be kept apart. If the checker meets a variable of the package that has the type `Invalid`, it works out its value first. A parameter of the type `Invalid` is wrong, and stays so, even if the package has a variable of the same name. So ask whether the `Var` is the one that stands in the package's scope under its name, and not only whether the package has such a name:
 
 {{check diagnostics}}
 | Program | What the compiler says |
 | --- | --- |
 | `fn f(b: Missing) { val s: string = b; _ = s; } var b = 1;` | `undefined: Missing` |
-| `fn f(b: Missing) { val s: string = b; _ = s; } var b = 1;` | `cannot use b (variable of type int) as string value` |
-
-The second message is wrong. In `var b = f; fn f(b: Missing) { if b {} }` the parameter gets the type of `f`, a function type that then contains itself without a name in between, and the compiler ends with a stack overflow as it prints it. A mark in the object, "looked at", avoids all this.
 
 ### What is pub
 

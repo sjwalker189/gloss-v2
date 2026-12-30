@@ -68,9 +68,9 @@ textOf(x):
 
 The last row prints `97 2 2.5`: a character is an `i32`.
 
-**Two texts lose something.** The compiler cuts the signs of a template off the ends of its pieces, and cuts too much if a piece itself begins with a `}` or ends with a `\${`:
+**One sign at each end.** At the start of a piece stands a backquote, or a `}` for all but the first, and at its end a backquote, or a `${` for all but the last. Exactly that is taken off, and nothing behind it is looked at, for a piece may itself begin with a `}` or end with a `\${`. Only then is each `\${` replaced by `${`, and carriage returns are taken out as in [a string](../lexer-strings.md#the-value-of-a-string).
 
-```run | The first line should be }a1 and the second 1a${.
+```run | The first line has a } of its own, and the second a ${.
 cat >y.gl <<'END'
 import std.fmt;
 
@@ -84,11 +84,11 @@ gloss run y.gl
 ```
 
 ```output
-a1
-1a\
+}a1
+1a${
 ```
 
-A rebuild should take away one sign at each end and look at nothing behind it: at the start a backquote for the first piece and a `}` for all others, and at the end a backquote for the last piece and a `${` for all others. Only then is each `\${` replaced by `${`.
+{{code compiler/lib/syntax/literal.gl templateText}}
 
 What `Gloss_strFloat64` has to give is the shortest text of digits from which the same number is read again. [[P.2]] has the algorithm. A first prelude can do with less.
 
@@ -119,14 +119,14 @@ A first compiler can leave the replacement out, and keep the reflection. Or it c
 a use of context:
     *Gloss_current()
 
-an assignment whose one target is context
-        or a part of it:
+an assignment, a ++ or a --, of which a
+        target is context or a part of it:
     { c <- *Gloss_current()   -- a copy
-      the assignment, with c for context
+      the statement, with c for context
       Gloss_setContext(&c) }
 
-the body of a function that has such an
-        assignment in it, but not only in
+the body of a function that has such a
+        statement in it, but not only in
         functions inside of it:
     saved <- Gloss_current()
     defer Gloss_setContext(saved)
@@ -153,12 +153,12 @@ fn slow() {
 | `fn f() { context.deadline = Mono(5); }` | `Gloss_current` `Gloss_setContext` |
 | `fn f() { context.deadline += Mono(5); }` | `Gloss_current` `Gloss_setContext` |
 | `fn f(context: int) int { context }` | nothing |
-| `fn f() { context.deadline++; }` | `Gloss_current` |
-| `fn f() { var a = 1; context.deadline, a = Mono(5), 2; _ = a; }` | `Gloss_current` |
+| `fn f() { context.deadline++; }` | `Gloss_current` `Gloss_setContext` |
+| `fn f() { var a = 1; context.deadline, a = Mono(5), 2; _ = a; }` | `Gloss_current` `Gloss_setContext` |
 
-**The last two rows are mistakes of the compiler.** A `++` is another statement than an assignment, and an assignment to two targets is not looked into. Then the third form is not used, and neither is the second. `context` is a use, and the value is stored through the pointer, into the record that others share. This program should print 0:
+The last two rows are easily forgotten. A `++` is another statement than an assignment, and an assignment may have two targets. If one of them were taken for a use, the value would be stored through the pointer, into the record that others share:
 
-```run | The change is still there after change has returned.
+```run | Nothing is left of the change after change has returned.
 cat >x.gl <<'END'
 import std.fmt;
 
@@ -175,10 +175,10 @@ gloss run x.gl
 ```
 
 ```output
-1
+0
 ```
 
-The same goes for `&context.deadline`, whose pointer leads into the shared record. A rebuild should treat every way of storing into the context like an assignment, and refuse its address.
+A pointer `&context.deadline` would lead into the shared record too, so [the checker refuses it](../operands/changing.md#taking-an-address), and a method with `&self` on a part of the context as well.
 
 ## Lists as iterators, and loops
 

@@ -58,7 +58,7 @@ It does not matter that the inner declarations are judged first. The messages ar
 | `@linkname`, `@linknamestd` | `n` is neither an `FnDecl` nor a `VarDecl` | `@NAME names a function or a variable's symbol` |
 | | it is an `FnDecl` that is a member, see below, and the package is not in the [runtime layer](../ref/path-rules.md#kinds-of-packages) | `@NAME names the symbol of a function of the package, and this is a type's: declare a function, and call it from here` |
 | | there are two arguments or more | `@NAME takes the symbol's name, a string, or nothing (the package's own)` |
-| | there is one, and its text does not begin with a `"` | `@NAME takes the symbol's name as a string` |
+| | there is one, and `stringOf` gives none for it | `@NAME takes the symbol's name as a string` |
 | `@default` | `n` is a `Variant` with an argument | `@default on a variant takes no value: the variant is the enum's default` |
 | | it is a `TypeDecl`, and the arguments are not exactly one | `@default on a type takes its default value: @default(value)` |
 | | it is a `StructDecl` | `a struct's default, T(), is its fields' default values: write them field Type = value` |
@@ -81,14 +81,14 @@ NAME is the name as it was written. The thirteen are
 
 A **member** is a function whose parent in the tree is one of these: `StructDecl`, `EnumDecl`, `TypeDecl`, `InterfaceDecl`, `InterfaceType`, `ExtendDecl`. The last is an `impl` block. So a static function is a member too.
 
-Empty parentheses are no argument: `@nosplit()` is accepted. An argument is not worked out. `@linkname("a" + "b")` begins with a quote and passes, and `@default(f())` passes here, for the value of a `@default` is looked at with the bodies, in step 18.
+Empty parentheses are no argument: `@nosplit()` is accepted. An argument is not worked out. But `@linkname` and `@deprecated` want a string that stands there as such, so `@linkname("a" + "b")` is refused. `@default(f())` passes here, for the value of a `@default` is looked at with the bodies, in step 18.
 
-Only the string of a `@deprecated` is needed now. It is made from the text of the argument, without the white space and the comments around it:
+Only the string of a `@deprecated` is needed now. The argument has to be a literal with a single token. A template with a value in it has several, and so has a sum of two strings. From the text of the token comes the string:
 
-```pseudo | The string that a @deprecated keeps, or none. T is the text of its argument.
-stringOf(T):
-    if T has less than two bytes, or its
-            first is not its last:
+```pseudo | The string that the argument A is, or none. T is the text of its token.
+stringOf(A):
+    if A is no Literal with one token, a
+            String:
         return none
     S <- T without these two bytes
     if T begins with a backquote:
@@ -104,7 +104,7 @@ stringOf(T):
     return S with its escapes replaced
 ```
 
-[The page on strings](../lexer-strings.md) has the escapes. `stringOf` looks at a text and not at a token, and that is a small mistake of the compiler. The template `` `use ${x}` `` is taken for the string `use ${x}`, and `` `a` + `b` `` for the string `` a` + `b ``. With double quotes the same is refused. A rebuild should ask for a literal with a single token.
+[The page on strings](../lexer-strings.md) has the escapes. It is a mistake to look at the text of the argument alone. The template `` `use ${x}` `` would be taken for the string `use ${x}`, and `` `a` + `b` `` for the string `` a` + `b ``.
 
 An `OverloadDecl`, `fn show = { a, b };`, is no `FnDecl`. No attribute may stand on it.
 
@@ -121,8 +121,8 @@ linknames():
             not import std.unsafe:
         for each declaration d of f:
             for each attribute a of d, if
-                    its name begins with
-                    "linkname":
+                    its name is "linkname"
+                    or "linknamestd":
                 say at a: "@NAME is for a
                     file with import
                     std.unsafe;, since
@@ -131,8 +131,6 @@ linknames():
                     declaration says"
 ```
 
-The test is on the beginning of the name, so that it catches `@linknamestd`. It also catches `@linknames`, which is unknown and has been reported as that. Then two messages stand at one place.
-
 ## Where a deprecated name is kept
 
 `@deprecated("use parse")` does nothing to the package itself. Whoever uses the name in *another* package is warned. So the name has to be written down in a way that a use can look up. The package has a table for it, from a key to the text. For a method the key is the name of the type, a `·` and the name of the method, so that a method `size` and a function `size` are two things.
@@ -140,7 +138,8 @@ The test is on the beginning of the name, so that it catches `@linknamestd`. It 
 ```pseudo | The keys for the declaration n, none if it cannot be deprecated.
 nameOf(n):
     the first direct token of n that is an
-        Ident or a TypeIdent, or none
+        Ident or a TypeIdent, or in an
+        FnDecl any word, or none
 
 keys(n):
     if n is a ConstDecl or VarDecl:
@@ -171,7 +170,7 @@ keys(n):
 
 [The views](../ref/node-views.md#the-functions) give the names that a constant or a variable declares, `ValueDecl.names`, and the type that a block is for, `ExtendDecl.typ`. A word of a `NameType` is a token `Ident` or `TypeIdent`, so `kit.S` has two. The arguments in `Stack<T>` are nodes, and do not count.
 
-`nameOf` is not `FnDecl.name`. A function may be named by a word of the language, `fn default()`, and then its token is no `Ident`. So such a function has no key, and the compiler refuses its `@deprecated` as if it stood on something else. That is a mistake too: a rebuild should take [the name that the view gives](../tree/views.md#how-a-part-is-found).
+A function may be named by a word of the language, `fn default()`, and then its token is no `Ident`. So for a function `nameOf` is [the name that the view gives](../tree/views.md#how-a-part-is-found). With the first `Ident` alone such a function would have no key.
 
 If `keys` gives something, each key gets the text, and a later text for the same key takes the place of the older one. `const ( A = 1; B = 2; )` is a node that holds two `ConstDecl`s. It declares no name itself, so an attribute before it is refused, and one before each constant in it is not.
 
@@ -194,20 +193,10 @@ forms(src):
             if t is neither Whitespace nor
                     EOF:
                 code <- yes
-        else if T begins with
-                "//go:build", and t starts
-                at 0 or the byte before it
-                is a line feed:
-            E <- T behind these ten bytes,
-                without white space at
-                its two ends, by Unicode
-            say at t: "a build constraint
-                is written #build E, not
-                //go:build"
         else if T begins with "//go:" or
                 "//gloss:", and
                 startsLine(t):
-            directive(t)
+            directive(t, T)
         else if T has a '#' first and an
                 ASCII letter behind it:
             form(t)
@@ -226,13 +215,25 @@ form(t):
         say at t: "#build must start its
             line"
 
-directive(t):
+directive(t, T):
     v <- the letters a to z and '_'
         behind the first ':', as many as
         follow
-    if v is empty: return
-    say at t: "a //go:V directive is
-        written W"
+    P <- T up to the first ':', with it
+    if v is "build":
+        E <- T behind v, without white
+            space at its two ends, by
+            Unicode
+        say at t: "a build constraint is
+            written #build E, not Pbuild"
+    else if v is one of the names in the
+            two boxes, "linkname" or
+            "linknamestd":
+        say at t: "a PV directive is
+            written W"
+    else if v is not empty:
+        say at t: "Gloss has no PV
+            directive: take it out"
 
 startsLine(t):
     i <- the byte before t
@@ -252,7 +253,7 @@ The six forms are for packages that link with a library of the system. They are 
 | --- |
 | `cgo_import_dynamic` `cgo_import_static` `cgo_export_dynamic` `cgo_export_static` `cgo_ldflag` `cgo_dynamic_linker` |
 
-W, what should have been written, is `#V ...` if V is one of the six, `@V("sym") on the declaration` for `linkname` and `linknamestd`, and else `@V`. Nobody asks whether there is an attribute V.
+W, what should have been written, is `#V ...` if V is one of the six, `@V("sym") on the declaration` for `linkname` and `linknamestd`, and else `@V`. The other box is [that of the attributes of functions](#judging-one). P is `//go:` or `//gloss:`. An attribute that does not exist is not proposed: `//go:generate` has none.
 
 - `code` is set by every token but white space and comments, so a lone `;` counts.
 - A block comment is a comment, and its text begins with `/*`. So nothing in it is a form.
@@ -260,19 +261,20 @@ W, what should have been written, is `#V ...` if V is one of the six, `@V("sym")
 - White space of E is that of [the messages](messages.md#sorted-and-on-one-line), so a no-break space goes too. That of `startsLine` is the five bytes in the box.
 - The six may stand anywhere in the file. An `#embed(` is no comment, and never comes here. With a space before the parenthesis it is one, and gives `unknown #embed`.
 
-The test for `//go:build` is not `startsLine`. It wants the very first byte of the line. So an indented one falls to the next case, whose message proposes an attribute `@build`, which does not exist. A `//go:builder` is taken for a build constraint `er`. Both are small mistakes of the compiler. The better test is `startsLine`, and a white space or the end behind the word.
+The word is read to its end before it is compared, so `//go:builder` is no build constraint `er`.
 
 {{check package-says}}
 | Package | Files | All that is said |
 | --- | --- | --- |
 | `kit` | `#build linux\n@nosplit() fn f() {}\n#cgo_ldflag "-lm"\n` | accepted |
 | `kit` | `/* a */ #build linux\n;\n#build linux` | `a.gl:1:9: #build must start its line` `a.gl:3:1: #build must come before the file's code` |
-| `kit` | `  //go:build linux\n//go:builder\nfn f() {} //go:nosplit` | `a.gl:1:3: a //go:build directive is written @build` `a.gl:2:1: a build constraint is written #build er, not //go:build` |
+| `kit` | `  //go:build linux\n//go:builder\nfn f() {} //go:nosplit` | `a.gl:1:3: a build constraint is written #build linux, not //go:build` `a.gl:2:1: Gloss has no //go:builder directive: take it out` |
 | `kit` | `//go:linkname f g\n// go:nosplit\n//go:Up\nfn f() {} #odd one` | `a.gl:1:1: a //go:linkname directive is written @linkname("sym") on the declaration` `a.gl:4:11: unknown #odd` |
 | `kit` | `@noinline @noinline("a") @odd fn f() {}` | `a.gl:1:11: @noinline is written twice: take one out` `a.gl:1:26: unknown attribute @odd` |
 | `kit` | `@nosplit("a") struct S {}` | `a.gl:1:1: @nosplit is an attribute of a function` `a.gl:1:1: @nosplit takes no arguments` |
-| `kit` | `@linknames fn f() {}` | `a.gl:1:1: unknown attribute @linknames` `a.gl:1:1: @linknames is for a file with import std.unsafe;, since nothing checks that the symbol is what the declaration says` |
-| `kit` | `@deprecated("a") fn default() {}` | `a.gl:1:1: @deprecated goes on a function, a method, a type, a constant or a variable` |
+| `kit` | `@linknames fn f() {}` | `a.gl:1:1: unknown attribute @linknames` |
+| `kit` | `@deprecated("a") fn default() {}` | accepted |
+| `kit` | `` @deprecated(`a` + `b`) fn f() {} `` | `a.gl:1:1: @deprecated takes what to use instead, as a string: @deprecated("use parse")` |
 | `kit` | `@deprecated("a") const (\nA = 1;\n)` | `a.gl:1:1: @deprecated goes on a function, a method, a type, a constant or a variable` |
 | `runtime` | `package runtime; @nosplit @nosplit fn f() {}` | accepted |
 

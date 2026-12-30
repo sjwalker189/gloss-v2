@@ -94,6 +94,8 @@ The checker needs what a string says, and so do the build command, for the [file
 
 {{code compiler/lib/syntax/literal.gl stringValue}}
 
+{{code compiler/lib/syntax/literal.gl backquoted}}
+
 A string between backquotes has no escapes but [`\${`](lexer-templates.md#reading-the-text), and loses its carriage returns, so that a file saved with the line ends of Windows has the same value. A string between double quotes keeps them.
 
 ## What the errors say

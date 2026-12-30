@@ -103,9 +103,10 @@ check(path, files):
         that the package declares itself
     -- 6 to 12: what the declarations are
     work out each alias, by names
-    look for aliases that are made of
-        themselves, by names
-    work out each other type, by names
+    say which aliases are made of
+        themselves
+    work out each other type, by names,
+        and those called "_"
     look for types that contain
         themselves, by names
     look at the head of each impl block,
@@ -114,6 +115,8 @@ check(path, files):
     for each impl I for T, by files:
         add I's default methods to T, and
             test that T has all of I
+    test that no method that extends a
+        type has a name of the type's own
     work out the signature of each
         function, the members of each set
         of functions, and the written type
@@ -174,8 +177,8 @@ capital(d, N):
 
 enter(f, N):
     if N is "_":
-        if it is of a var or a const:
-            put it on the list for step 14
+        put it, with f, on the list of
+            nameless ones
         return
     if N is "init", and of an fn:
         put it on the list for step 13
@@ -196,7 +199,7 @@ enter(f, N):
 
 WHAT is `constant` or `variable`, and N2 is N with a capital. PLACE is that of the first declaration, `FILE:LINE:COLUMN`, with the last part of the file's name only. For [the linker](../ref/carriers.md#how-a-name-is-spelled) a `pub fn div` is called `Div`. So beside a function or a set K that is `pub` and begins with a small letter, there may be no M that is the same but for a capital, unless M is a type.
 
-So a constant that is `pub` and has a small letter is told of it in step 3, before it is entered in step 5. In the list for step 14 all variables `_` come before the constants `_`.
+So a constant that is `pub` and has a small letter is told of it in step 3, before it is entered in step 5. In the list of nameless declarations the constants `_` come last. Step 8 works out the types in it after all others, and step 14 looks at the rest.
 
 The bodies have an order of their own, and it is not the one a reader would guess:
 
@@ -206,9 +209,13 @@ bodies():
     for each fn init, by files:
         its signature, and its body
     -- 14
-    for each var _ = v, by files, and then
-            each const _ = v, by files:
-        its type, and the value v
+    for each var _ = v and fn _, by files,
+            and then each const _ = v, by
+            files:
+        its type, and the value v or the
+            body
+    for each struct _, by files:
+        the default values of its fields
     -- 15
     for each default method of an
             interface, in the order in
@@ -288,7 +295,7 @@ Each question remembers the file that it was asked for, because a message needs 
 
 One thing breaks the neat order. `var a = b; var b = 1;` needs the type of `b` to give one to `a`. The checker does not sort the variables first. When it meets the name of a variable or a constant of the package whose type is not known, it leaves what it is doing, works out that value, and comes back. It remembers for each one that this was done, so step 18 does not do it again. The place, the scope and the function that it was in are kept aside meanwhile, and put back. A variable that is met while its own value is being worked out gets no type there: that is a cycle, which step 24 may report.
 
-In the same way step 8 works out `B` first when it comes to `type A B;`. If both `B` and another type are interfaces with default methods, step 15 goes by this order too, and not by the names alone.
+In the same way step 8 works out `B` first when it comes to `type A B;`. If both `B` and another type are interfaces with default methods, step 15 goes by this order too, and not by the names alone. Of any other type that is named, only [what others have to know](../resolve/order.md#a-type-that-is-needed-early) is worked out before its turn, in step 6 as in step 8: its type parameters, and what an alias stands for. An alias that is made of itself is found, and cut, as soon as it has been read. Step 7 only says it.
 
 ## Cost
 

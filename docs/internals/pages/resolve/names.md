@@ -34,7 +34,7 @@ Four forms exist, and each gives the package's own name too:
 
 An import with a star brings names that the author of the file may not know of. If such a name were an error as soon as it met another, a new function in `std.json` could break a file that has never heard of it. So names from a star give way to all others, and two of them get in each other's way only where somebody uses the name.
 
-What follows `say` in the steps is a row of the [table of messages](../ref/declaration-messages.md). A comment such as `-- fault 1` marks a place where the compiler does otherwise, and is wrong: [the table of faults](../ref/declaration-faults.md) says how.
+What follows `say` in the steps is a row of the [table of messages](../ref/declaration-messages.md).
 
 The steps keep three things for each file, all empty at first:
 
@@ -88,7 +88,7 @@ package(f, name, p, last, path):
 star(f, p, path):
     for each pub object o of p, with the
             name n it is declared
-            with:               -- fault 4
+            with:
         if n is in f.star:
             if f.star[n] is not path:
                 f.two[n] <- f.star[n]
@@ -121,7 +121,7 @@ listed(f, p, n, path):
     if n is not in f.names:
         f.names[n] <- o
     else if f.names[n] is not o:
-        say nameTaken at n      -- fault 1
+        say listedTwice at n
 ```
 
 `last` and `n` are tokens, and the message stands at the first byte of the token.
@@ -129,6 +129,8 @@ listed(f, p, n, path):
 "Below the library" are [the base layer](../ref/path-rules.md#kinds-of-packages), `gloss/sys` and what is under it. The library has two packages of its own in `gloss/std/internal`, and no other uses the short names.
 
 The object is that of the other package itself, and not a copy. So `Value` and `toml.Value` are one type.
+
+**With the name it is declared with.** In the export data what is no type stands under both spellings, `E` and `e` for the constant `E` of `std.math`. A star enters the first alone. Otherwise the function `text` of `std.ui.html` would clash with the type `Text` of `std.ui.tui`. For a name that is not found the message says `otherCase` if one of the stars of the file would have it with the first letter in the other case: "write E, not e".
 
 `rawptr` is the type of an address of anything. It is no name of the language: a file has it only if it imports `std.unsafe`.
 
@@ -143,14 +145,13 @@ ownNames():
     for each file f, each n in f.star:
         if the package declares n:
             take n out of f.names
-                              -- fault 3
 ```
 
 A name that came by a star first and then by a list is no longer in `f.star`, and stays.
 
 ### Where the error is said
 
-When a name in this file is looked up, [[the scopes are asked from the inside to the outside => 2.2]]: those of the function, that of the file, that of the package. If the name was in none of them, and it is in `f.two`, the search ends there, before the prelude and the language are asked (fault 2). The name means nothing, and the message is `ofTwo`, with both paths, in the place of `undefined`.
+When a name in this file is looked up, [[the scopes are asked from the inside to the outside => 2.2]]: those of the function, that of the file, that of the package. If the name was in none of them, and it is in `f.two`, the search ends there, before the prelude and the language are asked. The name means nothing, and the message is `ofTwo`, with both paths, in the place of `undefined`.
 
 {{check resolvepage-gives}}
 | A file | What is said |
@@ -163,6 +164,10 @@ When a name in this file is looked up, [[the scopes are asked from the inside to
 | `import std.sync; import std.sync.{Atomic};` | accepted |
 | `import std.math.{max}; import std.text as max;` | `max imported twice` |
 | `import std.text as max; import std.math.*;` | accepted |
+| `import std.slices.{max}; import std.math.{max};` | `max imported twice: leave it out here, and write math.max` |
+| `import std.slices.*; import std.math.*; fn f(x: max) {}` | `max is exported by both std.slices and std.math: import it by name, as in import a.b.{max}` |
+| `import std.ui.tui.*; import std.ui.html.*; fn f(x: Text) {}` | accepted |
+| `import std.math.*; fn f(x: e) {}` | `write E, not e: a name is written as it is declared` |
 
 ## An import that hides a declaration
 

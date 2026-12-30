@@ -433,7 +433,8 @@ name the pub constant Limit: constants and package variables start with a capita
 ```
 
 `_` alone is the blank name. Assigning to it discards a value, and as a
-pattern it matches anything and binds nothing.
+pattern it matches anything and binds nothing. A declaration of that name
+is checked, and declares nothing.
 
 ### Keywords
 
@@ -765,7 +766,8 @@ last segment names one package per file, so importing `std.os` and
 imported in two forms. When names clash, a local beats a name imported
 by `.{ }`, which beats one imported by `.*` (a local that hides an
 imported package gets a warning), and a name that two `.*` imports
-both export is an error only where it is used.
+both export is an error only where it is used, also if the language has
+the name. Two things of one name in the lists of two `.{ }` are an error.
 
 `gloss fmt` leaves imports as they are; `glosstool imports` writes them
 one a line in three groups, a blank line between them: the standard
@@ -896,7 +898,8 @@ the making of its values to its own package. Other packages can name
 the type, hold, pass and compare its values, read its `pub` fields and
 call its `pub` methods, but they cannot:
 
-- construct it, `T(...)` or `T{...}`, or convert to or from it;
+- construct it, `T(...)`, `{...}` or a tuple where a `T` is expected, or
+  convert to or from it;
 - declare a variable of it without a value, or leave out a field of
   it when constructing a struct that holds one (its zero value is the
   package's to make);
@@ -1013,7 +1016,9 @@ block; package-level names are in scope everywhere in the package.
 
 A block may declare a name an outer block has, and the same block may
 declare a `val` or `var` name again: the new name hides the old one
-from there on, and may have another type.
+from there on, and may have another type. A type is declared once in a
+block, and a function's parameters, named results and type parameters
+have different names.
 
 ```gloss
 import std.fmt;
@@ -1102,14 +1107,16 @@ A variable declared without a value holds its type's zero value:
 | `bool` | `false` |
 | `string` | `""` |
 | `List<T>`, `Map<K, V>` | `nil`, which is empty |
-| `Array<T, N>`, a tuple, a struct | each element or field its zero value, or its default ([Structs](#structs)) |
+| `Array<T, N>`, a tuple, a struct | each element or field its zero value |
 | `Option<T>` | `None` |
 | an enum | its first variant, with a zero payload |
 | an interface, a function | `nil` |
 | a union with `nil` | `nil` |
 
-(A struct's zero value has none of its fields' defaults: `T()` has them,
-[Structs](#structs).)
+The default of a struct's field is no part of the struct's zero value:
+`var o: Options;`, a field of the type `Options` that is left out, an
+element of `make(List<Options>, 2)` and `m[k]` of a missing key all hold
+zeros. `Options()` has the defaults ([Structs](#structs)).
 
 A pointer `*T`, a `Result` and a union without `nil` have no zero
 value, and nor has a struct, array or tuple that holds one, an enum
@@ -1303,8 +1310,9 @@ which has no elements and can be appended to.
 
 A list literal `[a, b, c]` makes a new list. Its element type is the
 expected one if the context gives one, and otherwise comes from its
-elements: one typed element gives the others their type, and untyped
-constants together take their default (`[1, 2.5]` is a `List<f64>`).
+elements: the first typed element gives the others their type, which
+they must fit, and untyped constants together take their default (`[1,
+2.5]` is a `List<f64>`).
 `[]` needs a type from its context. `...xs` inside a literal puts in
 the elements of the list `xs`.
 
@@ -1503,7 +1511,8 @@ field in order, and `T(f: a, g: b)` gives fields by name, in any
 order, the rest taking their defaults. A field's default is the value
 written after `=` in its declaration, evaluated each time it is
 needed, and otherwise the zero value of its type. (In a generic struct
-it cannot depend on the type parameters.) The two forms do not mix. Where the context expects the struct type, the name may be left
+it cannot depend on the type parameters, and it cannot make a value that
+needs the same default again.) The two forms do not mix. Where the context expects the struct type, the name may be left
 out: `{f: a}` or `{a, b}`.
 
 `T(...v, f: a)` copies into the new value each field of the struct `v`
@@ -1866,7 +1875,9 @@ value of a member type goes wherever the union is expected. A constant
 is of its own type's member (an `int`, for `1`) if that is one that
 can hold it, and otherwise of the first member that can. An alias of a
 union stands for its members in another; a type declared from one
-(`type U A | B;`) is a member of its own.
+(`type U A | B;`) is a member of its own. A type that is named twice is one
+member, a union of one member is that type (`int | int` is `int`), and
+`nil` alone makes no union.
 
 `v is T` reports whether the union `v` holds a `T` (or, `v is nil`,
 holds nothing). Where a test of a variable is known to have passed
@@ -1953,7 +1964,9 @@ fn main() {
 - to an interface the value's type implements, and to a union the
   type is a member of.
 
-A constant converted to a type must fit it.
+A constant converted to a type must fit it. Where the type is a type
+parameter it must fit each type that may stand for it, and the result
+is no constant: `T(7) / T(2)` is 3 for an `int` and 3.5 for an `f64`.
 
 `transmute(T) x` is the bits of `x` read as a `T` of the same size;
 neither type may hold a pointer. (The size of an enum or a union is the
@@ -2103,7 +2116,9 @@ A constant declared without a type, like a literal, is *untyped*. An
 untyped numeric constant has no size: it is exact, however large, and
 takes the type its use needs, which must be able to hold it: beside a
 `u64` it is a `u64`, which `-1` and `^7` are not (`x &^ 7` clears
-bits). Where
+bits). In `1 << n` with a variable `n` the 1 takes the type of its place
+too, which must be one of whole numbers: `f64(int(1) << n)`, not
+`f64(1 << n)`. Where
 nothing gives a type, an integer constant is an `int`, a
 floating-point one an `f64`, a character a `rune`, a string a
 `string` and a boolean a `bool`.
@@ -2400,6 +2415,10 @@ The address is taken by the call.
 
 A function without `self` is **static**, called on the type:
 `Type.static(a)`. In an `impl`, `Self` is the block's type.
+
+A private field and a `pub` method may have one name: `v.size` is the
+field and `v.size()` calls the method. A field and a method that are
+both `pub`, or both private, need two names.
 
 A method named `string`, taking `self` and returning a `string`, is
 how the `fmt` package prints the value.
@@ -3682,7 +3701,9 @@ An interface may list types in its body, `interface Number { ~int |
 ~f64; }`, to name such a constraint, and may combine them with
 methods and with other interfaces. A type parameter is not a constraint,
 nor one of what an interface is made of: `<T U>` and `interface L<T> { T }`
-are errors. Package `cmp` declares `Ordered`,
+are errors. It may be one of several types that are listed, `<U int | T, T>`,
+but no parameter's list may lead back to the parameter itself, `<T int |
+T>`. `nil` is not a type, and `~int | nil` is an error. Package `cmp` declares `Ordered`,
 the types with `<`.
 
 ```gloss
@@ -4172,7 +4193,8 @@ deadline, a `done` channel and a map of values. A function reads it
 without it being passed. Assigning to one of its fields changes it
 for the rest of that function and for everything the function calls,
 and the change is undone when the function returns, however it
-returns. A task starts with the context of the task that spawned it.
+returns. Nothing points into the context: `&context.deadline`, and a
+`&self` method on a part of it, are errors. A task starts with the context of the task that spawned it.
 
 ```gloss
 import std.fmt;

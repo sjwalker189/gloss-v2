@@ -162,7 +162,7 @@ divide(x, y):             -- y is not 0
     return round(m, e, more: r is not 0)
 ```
 
-`x.e - bits(x.m)` is the exponent of `x` if its `m` is read as a whole number. The sum needs both numbers in the same unit, so the one with the larger unit is shifted left. The second `if` of `add` saves that shift where it cannot matter: the smaller number is less than a quarter of the last bit of the other. The source has no such line. It shifts by up to 2^32 bits, so that `1e600000000 + 1` takes a quarter of a gigabyte, and [goes wrong](messages.md#what-the-compiler-does-wrongly) with the largest and the smallest numbers.
+`x.e - bits(x.m)` is the exponent of `x` if its `m` is read as a whole number. The sum needs both numbers in the same unit, so the one with the larger unit is shifted left. The second `if` of `add` saves that shift where it cannot matter: the smaller number is less than a quarter of the last bit of the other. Without it `1e600000000 + 1` is a shift by two thousand million bits, a quarter of a gigabyte, and with the largest and the smallest numbers the count of the bits is more than 32 bits hold.
 
 The quotient gets at least 513 bits by the choice of `s`, so the bit that rounding looks at is there, and the remainder says whether there is more.
 
@@ -234,4 +234,4 @@ A Rounded number is `n/d` with `d` or `n` a power of two. If its `e` is above 11
 | `1e-45` | `3696d601ad376ab9` | `00000001` | the smallest `f32` is about 1.4e-45 |
 | `7e-46` | `368ff868bf4d956a` | `00000000` | |
 
-For an `f32` the rounding is from the exact value too, and not from the `f64`. There is one place where [the compiler does it the other way](taking.md#ranges).
+For an `f32` the rounding is from the exact value too, and [not from the `f64`](taking.md#ranges).

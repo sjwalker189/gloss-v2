@@ -19,8 +19,6 @@ struct Owner { name: string, first: ?*Drawing }
 
 It goes over them twice. First it only collects the names, and makes an object for each with nearly nothing in it. Then it works out what each one says, and when a name comes up, there is an object for it. The chapter on [[the steps of checking => 2.6]] has the place of both among the others. Here is what happens in them.
 
-A comment such as `-- fault 6` in the steps of this chapter marks a place where the compiler does otherwise, and is wrong. [The table of faults](../ref/declaration-faults.md) has the number, a program that shows it, and what the compiler says.
-
 ## Collecting the names
 
 What comes in is the [tree](../tree/tree.md) of each file. The declarations are the children of its root, and their parts are found by [the views](../ref/node-views.md).
@@ -131,9 +129,8 @@ resolve():
     ownNames()
     for each alias A, by names:
         need(A)
-    look for aliases made of themselves
     for each other type T, by names:
-        body(T)                 -- fault 6
+        body(T)
     look for types made of themselves
     for each impl block, by files:
         impl(block)
@@ -190,9 +187,8 @@ need(T):
         d, T)
     T.state <- begun
     if d is type T = u:
-        t <- typeOf(u, T.scope)
-        T.rhs <- t, or Invalid if
-            T.endless
+        T.rhs <- typeOf(u, T.scope)
+        aliasCircle(T)          -- in 2.8
     T.state <- done
     make the kept file current again
 ```
@@ -241,22 +237,30 @@ The type `A` in the field of the last row stays an `A`: an alias is replaced by 
 
 ### Why not all at once
 
-The compiler has one procedure in the place of the two. Whoever names a type has it worked out whole, down to its last field, and it calls this only when it has read the arguments. That looks simpler, and it goes wrong three times:
+It looks simpler to have one procedure in the place of the two: whoever names a type has it worked out whole, down to its last field. That goes wrong three times:
 
-- `struct A { v: Vec<3> }` is refused if `Vec` is new at this moment, for then it seems to have no constant parameters. With `Z` for `A` it is right (fault 5).
-- `struct S { a: ?*Z } type Z S;` is a sensible program. The body of `S` asks for all of `Z`, which asks what `S` is made of, and that is not there yet. So `Z` is `Invalid`, without a word, until somebody uses it (fault 6).
-- The same happens to a generic alias. In `type A<T> = ?*S<T>; struct S<T> { x: A<T> }` the field `x` is `Invalid` (fault 6).
+- In `struct A { v: Vec<3> } struct Vec<N const int> { x: Array<int, N> }` the 3 can only be read when it is known that `Vec` has a constant parameter. If the arguments are read first, and `Vec` is worked out after them, `A` is refused. With `Z` for `A` it would be right.
+- `struct S { a: ?*Z } type Z S;` is a sensible program. The body of `S` would ask for all of `Z`, which asks what `S` is made of, and that is not there yet. So `Z` would be `Invalid`, without a word, until somebody uses it.
+- The same happens to a generic alias, with the field `x` of `type A<T> = ?*S<T>; struct S<T> { x: A<T> }`.
 
 All three depend on the names of the types, since the turns go by names. With `need` and `body` apart, they cannot happen. A circle that is left is one in the program. There is one exception, and it is a strange program: `type A<T> = S<T>; struct S<T I<A<T>>> {}`, where the constraint of `S` mentions the alias that is being read. These steps take it for an alias that is made of itself, and refuse it.
 
-If you compare your version with the compiler on packages of your own, look out for these differences.
+{{check resolvepage-gives}}
+| A package | Some of its lines |
+| --- | --- |
+| `struct A { v: Vec<3> } struct Vec<N const int> { x: Array<int, N> }` | `field A.v Vec<3>` |
+| `type Z S; struct S { a: ?*Z }` | `type Z struct` `field S.a Option<*Z>` |
+| `type A<T> = ?*S<T>; struct S<T> { x: A<T> }` | `field S.x Option<*S<T>>` |
+| `type A<T> = S<T>; struct S<T I<A<T>>> {} interface I<T> {}` | `invalid recursive type A: an alias` |
+
+One question does need a type whole, with all that it holds. The length of an array may be `unsafe.sizeof(T())`, and the runtime has such arrays. While the value of a constant is worked out that a type needs, whoever names a type has its body worked out, and those of the types that it holds by value.
 
 ## Cost
 
-Each declaration is worked out once. Calls of `need` and `body` nest only along aliases, constraints and `type A B;`, which are short chains in all programs that were looked at. In the compiler's way they nest along the fields, too: with a thousand structs, each with a field of the next type, that is a thousand calls, each with those for the types in between. Gloss's stacks grow as they are needed. In a language with small fixed stacks this alone is a reason to keep the two apart.
+Each declaration is worked out once. Calls of `need` and `body` nest only along aliases, constraints and `type A B;`, which are short chains in all programs that were looked at. If a type were worked out whole as soon as it is named, they would nest along the fields, too: with a thousand structs, each with a field of the next type, that is a thousand calls, each with those for the types in between. Gloss's stacks grow as they are needed. In a language with small fixed stacks this alone is a reason to keep the two apart.
 
 ## How to test your own
 
-The order itself cannot be seen from outside, but its effects can. Exchange the names of your types, so that the turns come in another order. All results must stay the same but for [circles by value](circles.md), where the names decide which type is reported or boxed.
+The order itself cannot be seen from outside, but its effects can. Exchange the names of your types, so that the turns come in another order. All results must stay the same but for [circles by value](circles.md), where the names decide which of several types is reported or boxed.
 
-The site's check compares the steps with the compiler, for packages made at random with eight types that mention one another, over two files. Where the two differ, the steps are taken again with the faults of the table, and have to agree then. When this page was written, the steps were also taken for 6,000 such packages with the names exchanged. Each of the 1,955 that had no circle by value came out the same.
+The site's check compares the steps with the compiler, for packages made at random with eight types that mention one another, over two files.
