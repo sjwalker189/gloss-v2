@@ -117,6 +117,15 @@ is held to is in the last column.
 | `dwarf` | stage | `dwarf unit`, `dwarf lines`, `dwarf lines FUNC`, `dwarf frame`, `dwarf frame FUNC`: debug information with its bytes | an executable |
 | `function` | stage | `function FUNC`: the runtime's record of a function, and the offsets behind it | an executable for Linux |
 | `unitform` | stage | `unitform Obj NAME`, and `Body`, `ObjExt`, `ObjDict`, `Name`: an element of the unit with the fields that page R.7 gives it | the unit |
+| `unitsite-config` | check | the lines of an `importcfg` file, an import, and the file it is read from, or "refused" | `glossc`, and the pseudocode; the table shows every step of it |
+| `unitsite-fields` | check | a type, and the fields of the struct that it is laid out as | the pseudocode of 3.2, whose export data has the compiler's bytes |
+| `unitsite-names` | check | declarations, and the names (with the values of what is added) in their export data | the pseudocode of 3.3, whose export data has the compiler's bytes |
+| `unitsite-records` | check | the records that a checked package is given as, and their fields | what the pseudocode of 3.2 and 3.3 reads of the packages it is run on |
+| `unitsite-relies` | check | the files that know the layout of enums, unions and tuples | the files of the tree with one of its notes |
+| `unitsite-seen` | check | declarations of a package `kit`, those of one that imports it, and what is said of the second, or "accepted" | `glossc` |
+| `unitsite-slots` | check | declarations, the first enum's slots, and the notes of its variants | the pseudocode of 3.2, whose export data has the compiler's bytes |
+| `unitsite-words` | check | the words that the pseudocode of 3.2 to 3.4 takes from elsewhere | the pseudocode uses each, no page defines it, and the table has it once |
+| `unitsite` | stage | `unitsite laid NAME`: the fields a type is laid out as; `names`: the objects of the export data; `found WORD`: what the reader finds, the lines with this word; `config`: the program's `importcfg` | the pseudocode of 3.2 to 3.4, after its export data was compared with the compiler's |
 | `look` | link | `[[look:7]]`: a look-ahead rule | `grammar/lookahead.txt` |
 | `arm64enc-case` | link | `[[arm64enc-case:27]]`: the formula of a case | the page R.21 |
 | `rule` | link | `[[rule:FnDecl]]`: a rule or a set of the grammar | `grammar/gloss.ebnf` |
