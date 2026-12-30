@@ -769,9 +769,10 @@ it says; each is an error now, or does what docs/reference.md says.
   in an operand or below a label leaves its loop, and only the language's
   `panic` and `todo` and `std.os`'s `exit` and `fail` stop the program,
   not a function called `todos`, nor one of your own that calls them:
-  write `die(e); panic("unreachable")` in an arm that has no value. A function that reached its end so returned 0,
-  or a pointer to nothing. An `fn(x: int) int { ... }` without its last
-  `return` failed inside the compiler.
+  write `die(e); panic("unreachable")` in an arm that has no value. A
+  function that reached its end so returned 0, or a pointer to nothing. An
+  `fn(x: int) int { ... }` without its last `return` failed inside the
+  compiler.
 - **Every arm of a `match` that has a value gives one**, or leaves. `match n
   { 1 => 1, _ => { save(); } }` gave 0, or a pointer to nothing. What a
   `defer { ... }` runs has no result to give: `return 5;` and `yield 1;` in
@@ -783,9 +784,13 @@ it says; each is an error now, or does what docs/reference.md says.
 - **What a test against `None` shows** ends where other code may have
   changed the variable (docs/reference.md, Pointers): `&p`, an assignment
   in the condition, `|>`, templates, `echo`, `yield`, iterators, `defer`
-  blocks, functions made further down in a loop, and calls, for a variable
-  of the package. Test again, or give what was found a name: `if val
-  Some(q) = p`.
+  blocks, functions made further down, default values, and calls, for a
+  variable of the package. A test after an `else`, in an arm or below a
+  label, `if b { ... } else if p == None { return; }`, says nothing of what
+  follows, and `&(p)` is a `*?*T`, as `&p` is. Test again, or give what was
+  found a name: `if val Some(q) = p`. New: what every branch leaves holds
+  behind an `if` or a `match`, `!(p == None)` is a test, and so is one of a
+  variable that was tested before.
 - **The order of a package's variables** knows of default values, of
   methods of generic types, and of those a type has from an interface. A
   variable that was needed so was read as 0, and one that needs itself

@@ -457,7 +457,8 @@ givenAway(n, top):
         if c is ArrowFn or FnLit:
             os <- changesOf(c, c)
         if mayIterate(c):
-            os <- changesOf(c.body, c.body)
+            os <- changesOf(c.body,
+                c.body)
         out <- out + [o for o in os
             if top = none or not
                 ownIn(c, o.name, top)]

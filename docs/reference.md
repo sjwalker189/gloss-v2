@@ -1576,14 +1576,15 @@ without `Some`.
 A `?*T` variable that has been tested against `None` is a `*T` where
 the test says it is present: in the block of `if p != None`, after
 `if p == None { return; }`, in the body of `for p != None`, and on the
-right of `p != None &&`. Assigning to it ends that. So does, for a path
-such as `p.next` and for a variable of the package, whatever may run
-other code or store through a pointer: a call, a pipeline, a template or
-`echo` (which call `string` methods), an element, a `yield`, and a loop
-over an iterator. A local that a function in the body assigns to, or
-that `&` points to, is not narrowed from there on, nor in a loop around
-that. Within a function in the body, and the block of a `defer`, which
-run at another time, nothing is narrowed yet.
+right of `p != None &&`. Behind an `if` or a `match` it is one if every
+branch that gets there has left it so. Assigning to it ends that. A path
+such as `p.next` and a variable of the package are narrowed too, until
+something may run other code or store through a pointer: a call, a
+pipeline, a template or `echo` (which call `string` methods), an
+element, a `yield`, a loop over an iterator, a default value. So is a
+local that a function in the body assigns to, or that `&` points to.
+Within a function in the body, and the block of a `defer`, which run at
+another time, nothing is narrowed yet.
 
 ```gloss
 import std.fmt;

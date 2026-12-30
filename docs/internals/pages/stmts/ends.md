@@ -21,7 +21,7 @@ end : the end of the body
 | --- | --- |
 | the end of [a function with a result](functions.md#around-the-body) | "missing return" |
 | [a block that needs a value](values.md#a-branch) and has none | it may leave instead |
-| [a test](narrowing.md#after-the-if), `if p == None { return; }` | after it `p` is there |
+| [a test](narrowing.md#an-if), `if p == None { return; }` | after it `p` is there |
 | [definite assignment](assigned.md) | behind a `return` everything counts as assigned |
 
 A wrong "it is not reached" is dangerous in all four. The function returns a pointer that nobody has set, or a test counts that was never passed. A wrong "it is reached" only refuses a program. So the rule may be cautious, and must never guess.

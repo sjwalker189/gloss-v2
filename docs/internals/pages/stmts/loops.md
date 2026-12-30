@@ -109,7 +109,8 @@ over(s):
         ofIterator(s)
         if iterated(x.type) = none:
             here.open <- here.open
-                + changesOf(s.body, s.body)
+                + changesOf(s.body,
+                    s.body)
         changedByCall()
     for i from 0 to len(ns) - 1:
         t <- basic(Invalid)
