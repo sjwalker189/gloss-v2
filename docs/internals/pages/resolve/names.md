@@ -34,15 +34,14 @@ Four forms exist, and each gives the package's own name too:
 
 An import with a star brings names that the author of the file may not know of. If such a name were an error as soon as it met another, a new function in `std.json` could break a file that has never heard of it. So names from a star give way to all others, and two of them get in each other's way only where somebody uses the name.
 
-What follows `say` in the steps is a row of the [table of messages](messages.md).
+What follows `say` in the steps is a row of the [table of messages](../ref/declaration-messages.md). A comment such as `-- fault 1` marks a place where the compiler does otherwise, and is wrong: [the table of faults](../ref/declaration-faults.md) says how.
 
-The steps keep four things for each file, all empty at first:
+The steps keep three things for each file, all empty at first:
 
 | Kept for the file `f` | What it is |
 | --- | --- |
 | `f.names` | the scope of the file: for each name its object |
 | `f.star` | for each name that a star gave first, and no list and no package has taken since: the path of that star as it was written, `std.toml` |
-| `f.ever` | all names that a star has given at some time, even if they were taken out again |
 | `f.two` | for each name that two stars have, a text with both paths, `std.toml and std.json` |
 
 ```pseudo | The names of the imports of the file f.
@@ -87,8 +86,9 @@ package(f, name, p, last, path):
         say nameTaken at last
 
 star(f, p, path):
-    for each pub object o of p,
-            with its name n:
+    for each pub object o of p, with the
+            name n it is declared
+            with:               -- fault 4
         if n is in f.star:
             if f.star[n] is not path:
                 f.two[n] <- f.star[n]
@@ -100,13 +100,18 @@ star(f, p, path):
         else:
             f.names[n] <- o
             f.star[n] <- path
-            put n in f.ever
 
 listed(f, p, n, path):
     o <- the object n of p
     if there is none:
-        say noSuch at n
-        return
+        o <- the pub function, constant or
+            variable of p that is n but
+            for the case of the first
+            letter
+        if there is none:
+            say noSuch at n
+            return
+        say spelled at n
     if o is not pub:
         say privateName at n
     if n is in f.star:
@@ -115,7 +120,11 @@ listed(f, p, n, path):
     take n out of f.two
     if n is not in f.names:
         f.names[n] <- o
+    else if f.names[n] is not o:
+        say nameTaken at n      -- fault 1
 ```
+
+`last` and `n` are tokens, and the message stands at the first byte of the token.
 
 "Below the library" are [the base layer](../ref/path-rules.md#kinds-of-packages), `gloss/sys` and what is under it. The library has two packages of its own in `gloss/std/internal`, and no other uses the short names.
 
@@ -123,7 +132,7 @@ The object is that of the other package itself, and not a copy. So `Value` and `
 
 `rawptr` is the type of an address of anything. It is no name of the language: a file has it only if it imports `std.unsafe`.
 
-The importer finds a function, a constant or a variable by its name with a small first letter too, because of [how names are spelled in the export data](../ref/carriers.md#how-a-name-is-spelled). `import std.math.{pi}` therefore finds `Pi`, says `spelled`, and enters the object under `pi`, so that its uses bring no more messages. A star enters both spellings: after `import std.math.*` the name `e` leads to `E`, and the message is `otherCase`. The `Text` of `std.ui.tui` and the `text` of `std.ui.html` even count as one name of two stars, which is wrong. If your export data has each name once, as it is declared, you need none of this.
+`import std.math.{pi}` finds `Pi`, says `spelled`, and enters the object as `pi`, so that its uses bring no more messages. The compiler finds it because of [how names are spelled in the export data](../ref/carriers.md#how-a-name-is-spelled): what is no type is there under both spellings. If your export data has each name once, as it is declared, you may as well say `noSuch`.
 
 ### The package's own names win over a star
 
@@ -131,16 +140,17 @@ What the package declares is known only when all files have been read. After tha
 
 ```pseudo | When all declarations of the package are entered.
 ownNames():
-    for each file f, each n in f.ever:
+    for each file f, each n in f.star:
         if the package declares n:
             take n out of f.names
+                              -- fault 3
 ```
 
-`f.ever` is used here where `f.star` would be better. If a name has come by a star first and by a list later, the package's own wins over the list too, which it does not do otherwise.
+A name that came by a star first and then by a list is no longer in `f.star`, and stays.
 
 ### Where the error is said
 
-When a name in this file is looked up and nothing is found in any scope, the checker looks into `f.two` before it says `undefined`. If the name is there, it says `ofTwo`, with both paths.
+When a name in this file is looked up, [[the scopes are asked from the inside to the outside => 2.2]]: those of the function, that of the file, that of the package. If the name was in none of them, and it is in `f.two`, the search ends there, before the prelude and the language are asked (fault 2). The name means nothing, and the message is `ofTwo`, with both paths, in the place of `undefined`.
 
 {{check resolvepage-gives}}
 | A file | What is said |
@@ -154,18 +164,13 @@ When a name in this file is looked up and nothing is found in any scope, the che
 | `import std.math.{max}; import std.text as max;` | `max imported twice` |
 | `import std.text as max; import std.math.*;` | accepted |
 
-## What the compiler does wrong
+## An import that hides a declaration
 
-Three collisions are silent, and a rebuild should report them.
-
-- **Two lists with one name.** In `import std.slices.{max}; import std.math.{max};` the first wins. `listed` should ask whether `f.names` already has another object under the name that came from a list.
-- **A name of two stars that the language has as well.** `slices` and `math` both have a `max`. After `import std.slices.*; import std.math.*;` neither is in `f.names`, so the lookup goes on outwards and finds the function of the language. It is found, and `f.two` is never asked. The question to `f.two` belongs in the lookup, at the scope of the file.
-- **An import and a declaration of the package.** After `import std.math;` a function `math` of the package cannot be called in this file, for the scope of the file is asked first. Nothing says so.
+After `import std.math;` a function `math` of the package cannot be called in this file, for the scope of the file is asked first. Nothing says so, neither in these steps nor in the compiler, which has a warning only for a variable in a function that hides a package.
 
 {{check resolvepage-binds}}
 | Imports of a file | Name | Stands for |
 | --- | --- | --- |
-| `import std.slices.{max}; import std.math.{max};` | `max` | `slices.max` |
 | `import std.slices.*; import std.math.*;` | `max` | one of two, `std.slices` and `std.math` |
 | `import std.slices.*;` | `max` | `slices.max` |
 | `import std.math; fn math() {}` | `math` | the package `math` |
@@ -174,7 +179,7 @@ Three collisions are silent, and a rebuild should report them.
 
 Reading a package's names costs time, and `std.math` has nearly ninety. So [[its objects are made when they are asked for => 2.2]], and an import without a star asks for few. A star asks for all, which is one more reason to write few of them.
 
-A first version can do with `package` and `listed`. Then `f.star`, `f.ever` and `f.two` are not needed.
+A first version can do with `package` and `listed`. Then `f.star` and `f.two` are not needed.
 
 ## How to test your own
 

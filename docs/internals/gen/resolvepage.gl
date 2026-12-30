@@ -19,7 +19,8 @@ fn init() {
 		"resolvepage-gives": resolvepageGives,
 		"resolvepage-messages": resolvepageMessages,
 		"resolvepage-binds": resolvepageBinds,
-		"resolvepage-fails": resolvepageFails,
+		"resolvepage-faults": resolvepageFaults,
+		"resolvepage-held": resolvepageHeld,
 		"resolvepage-boxed": resolvepageBoxed,
 	}, dumps: {
 		"declared": resolvepageDeclared,
@@ -34,8 +35,10 @@ fn init() {
 const resolvepageImporter = keep<Result<*importer.Importer, string>>();
 
 // resolvepageTry works out one file, or several with a line of -- between
-// them, in both ways.
-fn resolvepageTry(lab: *Lab, path: string, src: string) Result<ResolveChecked, string> {
+// them, by the steps and by the compiler, which have to agree. With loose
+// they may differ as the page on faults says; faults are those that the
+// steps shall make.
+fn resolvepageTry(lab: *Lab, path: string, src: string, loose: bool = false, faults: List<int> = []) Result<ResolveChecked, string> {
 	val all = resolvePackages(lab)?;
 	val texts = src.split("\n--\n").collect();
 	return frontEnd.with(_ => {
@@ -61,21 +64,46 @@ fn resolvepageTry(lab: *Lab, path: string, src: string) Result<ResolveChecked, s
 		val pkg, info, said = check.checkPackage(path, files, imports);
 		// (Why a package cannot be had is the importer's word.)
 		val mine = (l: string) => !resolveOthers.any(o => l.contains(o)) && !l.contains(": could not import ");
-		val try_ = (late: bool) => {
+		val try_ = (faults: List<int>) => {
 			delete(world.made, path);
-			resolveBoth(resolvePages(&world, path, pkg.name, resolveoutlineOf(pkg, info), find, p => resolveimportsStandard(p, path, q => all.any(x => x.path == q)), late), pkg, info, said)
+			resolveBoth(resolvePages(&world, path, pkg.name, resolveoutlineOf(pkg, info), find, p => resolveimportsStandard(p, path, q => all.any(x => x.path == q)), faults), pkg, info, said)
 		};
 		val differs = (got: ResolveChecked) => resolveDiffer("lines", got.pages, got.real).concat(resolveDiffer("messages", got.pagesSay.filter(mine).collect(), got.realSay.filter(mine).collect()));
-		var got = try_(false);
+		val got = try_(faults);
 		var wrong = differs(got);
-		if len(wrong) > 0 {
-			got = try_(true); // (what the page says that the compiler does wrong)
-			wrong = differs(got);
+		if len(wrong) > 0 && loose {
+			wrong = differs(try_(resolvemodelFaults));
 		}
 		if len(wrong) > 0 {
 			return Err(`${text.quote(src)}: ${text.join(wrong, "; ")}`);
 		}
 		return Ok(got);
+	});
+}
+
+// resolvepageSteps are the steps alone, whatever the compiler does.
+fn resolvepageSteps(lab: *Lab, src: string) Result<ResolveChecked, string> {
+	val all = resolvePackages(lab)?;
+	return frontEnd.with(_ => {
+		val imports = importer.newImporterWith(resolveLook(all, []));
+		var world = resolveWorld();
+		val find = (p: string) => {
+			if val Some(m) = world.made.get(p) {
+				return Some(m);
+			}
+			return match imports.importPkg(p) {
+				Ok(p) => Some(world.given(p)),
+				Err(_) => None,
+			};
+		};
+		_ = find("gloss/prelude");
+		val files = [check.parseFile("a.gl", src)];
+		val m = resolvePages(&world, "kit", "kit", resolveoutlineMade(files, {}), find, p => resolveimportsStandard(p, "kit", q => all.any(x => x.path == q)));
+		val says = m.said.map(x => {
+			val p = files[x.file].pos(u32(x.at));
+			return `a.gl:${p.line}:${p.col}: ${x.text}`;
+		}).collect();
+		return Ok(ResolveChecked(model: m, pages: resolvetextPages(m), real: [], pagesSay: says, realSay: []));
 	});
 }
 
@@ -89,7 +117,8 @@ fn resolvepageGives(s: *Site, t: Checked) Result<List<string>, string> {
 	var out: List<string> = [];
 	for r in t.table.rows {
 		val src = inputOf(r[0]).replace(" -- ", "\n--\n");
-		val got = match resolvepageTry(s.lab, if t.args == "" { "kit" } else { t.args }, src) {
+		// (A row that names a fault may differ from the steps by it.)
+		val got = match resolvepageTry(s.lab, if t.args == "" { "kit" } else { t.args }, src, r[len(r) - 1].contains("fault")) {
 			Ok(g) => g,
 			Err(e) => {
 				out.push(e);
@@ -174,7 +203,7 @@ fn resolvepageQuoted(m: string) string {
 fn resolvepageRules(s: *Site) Result<List<string>, string> {
 	var out: List<string> = [];
 	for src in resolverulesAll {
-		if val Err(e) = resolvepageTry(s.lab, "kit", src.replace(" -- ", "\n--\n")) {
+		if val Err(e) = resolvepageTry(s.lab, "kit", src.replace(" -- ", "\n--\n"), true) {
 			out.push(e);
 		}
 	}
@@ -197,23 +226,79 @@ fn resolvepageBoxed(s: *Site, t: Checked) Result<List<string>, string> {
 	return Ok(differ("the boxed variants", t.table.rows.flatMap(r => codeOf(r[1]).map(v => `${codeOf(r[0]).first().unwrap("")} ${v}`).collect()).collect(), real));
 }
 
-// resolvepageFails: a package, and a part of what glossc prints before it
-// gives up, as a program of its own.
-fn resolvepageFails(s: *Site, t: Checked) Result<List<string>, string> {
+// resolvepageFaults: the number of a fault, a package, a part of what the
+// compiler says or has, and of what the steps say or have. With this fault
+// the steps have to agree with the compiler, if it comes back.
+fn resolvepageFaults(s: *Site, t: Checked) Result<List<string>, string> {
 	val cfg = s.lab.imports("running/main.gl", s.lab.host)?;
 	val dir = s.lab.place("running/main.gl")?;
 	var out: List<string> = [];
+	var seen: List<int> = [];
 	for i, r in t.table.rows {
+		val src = inputOf(r[1]);
+		val numbers = r[0].split(",").map(n => int.parse(n.trim()).unwrap(0)).collect();
+		seen.push(...numbers);
 		val name = `resolvepage${i}.gl`;
-		fs.write(fs.join(dir, name), inputOf(r[0])).mapErr(e => e.error())?;
-		// (What it prints goes to both outputs, and it fails.)
-		val ran = s.lab.command(dir, s.lab.host, "sh", "-c", "\"$0\" \"$@\" 2>&1 && echo accepted || true", fs.join(s.lab.tools, "glossc"), "-p", "kit", "-importcfg", cfg, "-o", `resolvepage${i}.a`, name).run().mapErr(e => failure(e))?;
-		val said = ran.stdout;
-		if !said.contains(codeOf(r[1]).first().unwrap("accepted")) {
-			out.push(`${r[0]}: glossc says ${text.quote(said[:min(len(said), 300)])}`);
+		fs.write(fs.join(dir, name), src).mapErr(e => e.error())?;
+		// (glossc prints to both outputs, and may fail or be out of memory.)
+		val ran = s.lab.command(dir, s.lab.host, "sh", "-c", "ulimit -t 20; \"$0\" \"$@\" 2>&1 && echo accepted || true", fs.join(s.lab.tools, "glossc"), "-p", "kit", "-importcfg", cfg, "-o", `resolvepage${i}.a`, name).run().mapErr(e => failure(e))?;
+		val dies = ["stack overflow", "internal compiler error"].find(w => ran.stdout.contains(w));
+		if dies != Some("stack overflow") {
+			if val Err(e) = resolvepageTry(s.lab, "kit", src, false, numbers) {
+				out.push(`${r[1]}: with the fault ${r[0]} the steps are not like the compiler: ${e}`);
+			}
+		}
+		val lines = (g: ResolveChecked) => g.pages.map(l => resolvepageBare(l)).collect().concat(g.pagesSay.map(l => l[l.indexOf(": ").unwrap(0) + 2:]).collect());
+		val steps = match resolvepageSteps(s.lab, src) {
+			Ok(g) => lines(g),
+			Err(e) => return Err(e),
+		};
+		val has = (cell: string, ls: List<string>) => {
+			val want = codeOf(cell);
+			return if len(want) == 0 { cell.contains("accepted") && !ls.any(l => !resolvepageLine(l)) } else { want.all(w => ls.any(l => l.startsWith(w) || w.contains(" error") && l.contains(w) || w == "stack overflow" && l.contains(w))) };
+		};
+		if !has(r[3], steps) {
+			out.push(`${r[1]}: the steps have ${text.join(steps, " / ")}`);
+		}
+		var real = ran.stdout.lines().map(l => if l.startsWith("resolvepage") { l[l.indexOf(": ").unwrap(-2) + 2:] } else { l }).filter(l => l != "accepted").collect();
+		if dies.isNone() {
+			if val Ok(g) = resolvepageTry(s.lab, "kit", src, false, numbers) {
+				real.push(...g.real.map(l => resolvepageBare(l)).collect());
+			}
+		}
+		if !has(r[2], real) {
+			out.push(`${r[1]}: the compiler has ${text.quote(text.join(real, " / ")[:min(900, len(text.join(real, " / ")))])}`);
+		}
+	}
+	for n in resolvemodelFaults {
+		if !seen.contains(n) {
+			out.push(`no row shows the fault ${n}`);
 		}
 	}
 	return Ok(out);
+}
+
+// resolvepageHeld: a package, a generic type, and which of its parameters
+// heldBy finds.
+fn resolvepageHeld(s: *Site, t: Checked) Result<List<string>, string> {
+	var out: List<string> = [];
+	for r in t.table.rows {
+		val got = resolvepageTry(s.lab, "kit", inputOf(r[0]))?;
+		val m = got.model;
+		val o = m.pkg.names.get(one(r[1])?).okOr(`${r[0]} has no ${r[1]}`)?;
+		var w = ResolvecyclesWalk(m: m);
+		val held = w.heldBy(o).map(i => o.tparams[i].name).collect();
+		if text.join(held, " ") != text.join(codeOf(r[2]), " ") || len(held) == 0 && r[2] != "nothing" {
+			out.push(`${r[1]} of ${r[0]} holds ${text.join(held, " ")}`);
+		}
+	}
+	return Ok(out);
+}
+
+// resolvepageLine says whether a line is one of a declaration, and no
+// message.
+fn resolvepageLine(l: string) bool {
+	return ["type ", "alias ", "field ", "variant ", "default ", "method ", "static ", "extension ", "fn ", "overload ", "import ", "const ", "var "].any(w => l.startsWith(w));
 }
 
 fn resolvepageProgram(lab: *Lab, a: Asked) Result<ResolveChecked, string> {

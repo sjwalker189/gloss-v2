@@ -1,13 +1,27 @@
 title: What is said about a wrong declaration
 tab: Messages of declarations
-chapter: 2.7
-place: 6
+chapter: R.5
+place: 4
 need: Required, as reference. The wording is yours to choose, unless you compare your messages with the compiler's.
 search: The table of the messages that the Gloss checker gives for a wrong import, a wrong type or a wrong declaration. Each has a short name, which the steps of the pages on declarations use, its wording, and a file that brings it.
 
-The steps on the [other](names.md) [pages](order.md) of this chapter say things such as "say `notGeneric` at the last name". The word stands for a row of these tables, and the wording is here and nowhere else. What stands in capitals is filled in. A file is a sample: the compiler says just this about it, and nothing else that this chapter has.
+The steps of [chapter 2.7](../resolve/order.md) and [chapter 2.8](../resolve/circles.md) say things such as "say `notGeneric` at the last name". The word stands for a row of these tables, and the wording is here. What stands in capitals is filled in. A file is a sample: the compiler says just this about it, and nothing else that these two chapters have.
 
-A type in a message is written by [[the rules for the text of a type => 2.1]]. In the samples the package has the name `kit`, so its type `A` is `kit.A`.
+[The list of all messages](diagnostics.md) has them too, with those of every other step. Where a message stands is told by the steps, and [the page on declarations](../resolve/heads.md) says what "at a method" means.
+
+## What is filled in
+
+| In a message | Which text it is |
+| --- | --- |
+| a type | [[the text of a type => 2.1]]. In the samples the package has the name `kit`, so its type `A` is `kit.A` |
+| `TYPE` in `sameField`'s neighbours `fieldCase`, `twoMethods`, `methodCase`, `memberCase`, `twoStatics` and `methodAndStatic` | the bare name, `A`: the type is one of this package, as it is declared |
+| `TYPE` in `cannotExtend` | the bare name, `I`, for an interface of this package. In every other case the type's text: `any`, `text.Reader` |
+| `TYPE` in `constantType`, `TYPE` and `OTHER` in `argumentOther` | the type as it is written, perhaps the name of an alias, `kit.Size` |
+| `TYPE` in `argumentKind` | `int` or `bool`, also if an alias is written |
+| `NAME` in the messages about a type's name | the last word as the program has it, `box` for a struct `Box`, and `now` for `time.now` |
+| `NAME` and `OTHER` of two declarations | the new one, and the one that was there |
+| `TEXT` | the source of the argument or the length |
+| `PLACE` | the file's name without its directory, the line and the column of the older declaration |
 
 ## Imports
 
@@ -23,7 +37,7 @@ A type in a message is written by [[the rules for the text of a type => 2.1]]. I
 | `spelled` | `write PACKAGE.NAME, not PACKAGE.WRITTEN` | `import std.math.{pi};` |
 | `ofTwo` | `NAME is exported by both FIRST and SECOND: import it by name, as in import a.b.{NAME}` | `import std.json.*; import std.toml.*; fn f(x: Value) {}` |
 
-The reason after `noPackage` is the importer's, such as `can't find export data for "gloss/std/nope"`. For a path without `std` it is: `NAME is not the project's own name, the owner of one of its dependencies, or a directory of the project (a standard package is std.NAME)`. A user of `gloss build` sees neither, because [the build has refused the import](paths.md#what-is-refused) before.
+The reason after `noPackage` is the importer's, such as `can't find export data for "gloss/std/nope"`. For a path without `std` it is: `NAME is not the project's own name, the owner of one of its dependencies, or a directory of the project (a standard package is std.NAME)`. A user of `gloss build` sees neither, because [the build has refused the import](../resolve/paths.md#what-is-refused) before.
 
 ## Names of a package
 
@@ -33,6 +47,7 @@ The reason after `noPackage` is the importer's, such as `can't find export data 
 | `declaredTwice` | `NAME redeclared in this package (other declaration at PLACE)` | `struct A {} fn A() {}` |
 | `twoCases` | `NAME and OTHER differ only in the case of the first letter, and SMALL is pub: name one of them otherwise (other declaration at PLACE)` | `pub fn div() {} fn Div() {}` |
 | `capitalize` | `name the pub WHAT BETTER: constants and package variables start with a capital letter` | `pub const max = 1;` |
+| `reserved` | `WORD is a reserved word, and names a function only after a dot, in another package: make the function pub, or give it another name` | `fn if() {}` |
 | `notOfPackage` | `NAME is not a function of this package` | `fn f() {} fn g = { f, h };` |
 
 ## Types
@@ -61,10 +76,14 @@ The reason after `noPackage` is the importer's, such as `can't find export data 
 | `argumentNegative` | `TEXT is negative: a constant int parameter is 0 or more` | `struct A<N const int> {} const K = -1; fn f(a: A<K>) {}` |
 | `argumentOther` | `NAME is TYPE, and PARAMETER is OTHER` | `struct A<N const int> {} struct C<B const bool> { a: A<B> }` |
 | `noDefault` | `only the parameters of a declared function can have default values` | `fn f(g: fn(a: int = 1)) {}` |
+| `noBody` | `only a declared interface's methods can have default bodies` | `fn f(a: interface { g() {} }) {}` |
+| `noChannel` | `Gloss has no channel types: use sync.Channel<T>` | `fn f(a: chan int) {}` |
 
-`WHAT` after `Gloss has no` is `uintptr`; `complex numbers` for `complex`, `complex64`, `complex128`, `real` and `imag`; and for `new` it is `new: use &T(...) for a pointer to a new value`. `FORM` is the name with its parameters: `Box<T>` for a declared type, and `List<T>`, `Map<K, V>` or `Array<T, N>`. `TEXT` is the source of the argument. `WHAT` is `parameter` or `result` in the next table, and `constant` or `variable` in the one above.
+`WHAT` after `Gloss has no` is `uintptr`; `complex numbers` for `complex`, `complex64`, `complex128`, `real` and `imag`; and for `new` it is `new: use &T(...) for a pointer to a new value`. `FORM` is the name with its parameters: `Box<T>` for a declared type, and `List<T>`, `Map<K, V>` or `Array<T, N>`. Only `wrongCount` has a form for one: `collectionCount` says `List takes 1 arguments`.
 
 ## Declarations
+
+`WHAT` in `needsType` is `parameter`, `result` or, in a variant, `field`.
 
 {{check resolvepage-messages}}
 | Name | Message | A file that brings it |
@@ -94,7 +113,7 @@ The reason after `noPackage` is the importer's, such as `can't find export data 
 
 ## Types made of themselves
 
-These belong to [chapter 2.8](circles.md).
+These belong to [chapter 2.8](../resolve/circles.md).
 
 {{check resolvepage-messages}}
 | Name | Message | A file that brings it |
@@ -113,5 +132,12 @@ A program that still has a form of older Gloss gets one of these. A first versio
 | --- | --- | --- |
 | `oldMap` | `write Map<KEY, VALUE>, not map<KEY, VALUE>` | `fn f(a: map<int, int>) {}` |
 | `oldList` | `write List<TYPE>, not []TYPE` | `fn f(a: []int) {}` |
+| `oldArray` | `write Array<TYPE, LENGTH>, not [LENGTH]TYPE` | `fn f(a: [3]int) {}` |
+| `oldArray`, without a length | `write Array<TYPE, _>, not [...]TYPE` | `fn f(a: [...]int) {}` |
+| `noEmbedding` | `Gloss has no struct embedding: name the field` | `struct A { x: int } struct B { A }` |
 | `oldPointer` | `Gloss writes unsafe.Pointer as rawptr` | `import std.unsafe; fn f(a: unsafe.Pointer) {}` |
 | `oldSeq` | `undefined: NAME: the iterator type is the prelude's Iterator<T>` | `fn f(a: Seq<int>) {}` |
+
+## Said by other steps
+
+Of a head the compiler says a few things more, and they belong to other chapters: that `init` has parameters and that a `...` parameter has a default value to [[the bodies => 2.13]], that a type is too large to [[layouts => 3.2]], that a key cannot be compared and that an argument does not satisfy its constraint to [[type sets => 2.5]], and that an extension method has the name of a method that the type has to [[2.17]].

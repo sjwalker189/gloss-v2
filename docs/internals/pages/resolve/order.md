@@ -3,18 +3,23 @@ tab: Order of declarations
 chapter: 2.7
 place: 3
 need: Required.
-search: How the Gloss checker enters the names of a package and works out its declarations. The page gives the object for each kind of declaration, when two names clash, the order of types, impl blocks, functions and values, how a type that is needed early is worked out on demand, and what is seen of a type that is not finished.
+search: How the Gloss checker enters the names of a package and works out its declarations. The page gives the object for each kind of declaration, when two names clash, the order of types, impl blocks, functions and values, what is worked out as soon as a type is named, and what has to wait.
 
 ```resolvepage-order | Below the declarations are the types in the order in which they are worked out. One that stands deeper was needed for the one above it, and was done in between.
 struct Drawing { by: Owner, shapes: List<Shape> }
-enum Shape { Dot(Point), Line(Point, Point) }
+enum Shape { Dot(Point), Line(Ends) }
+type Ends = Two<Point>;
+type Centre Point;
 struct Point { x: f64, y: f64 }
+type Two<T> = (T, T);
 struct Owner { name: string, first: ?*Drawing }
 ```
 
 `Drawing` mentions `Owner`, which is declared last, and `Owner` mentions `Drawing`. In Gloss that is no mistake: the declarations of a package may stand in any order, and in any of its files. So the checker cannot read them once from the top to the bottom.
 
 It goes over them twice. First it only collects the names, and makes an object for each with nearly nothing in it. Then it works out what each one says, and when a name comes up, there is an object for it. The chapter on [[the steps of checking => 2.6]] has the place of both among the others. Here is what happens in them.
+
+A comment such as `-- fault 6` in the steps of this chapter marks a place where the compiler does otherwise, and is wrong. [The table of faults](../ref/declaration-faults.md) has the number, a program that shows it, and what the compiler says.
 
 ## Collecting the names
 
@@ -50,12 +55,26 @@ declare(n, d):          -- n is a token
         append d to inits
         return
     o <- the object for d, see below
+    if d is a fn, and n is a reserved
+            word:
+        say reserved at n, unless
+            d is pub and this package
+            is not main
     if the package has the name n:
         say declaredTwice at n
         return
     enter o in the package's scope
     twoCases(o)
 ```
+
+The parser takes eight words of the language as the name of a function: `fn`, `if`, `interface`, `mut`, `pub`, `range`, `struct` and `switch`. In another package `gen.if` can be called, but `if` alone never means a function, so only a `pub` one is of use. No package imports `main`, and there the message ends in another way:
+
+{{check resolvepage-gives main}}
+| The package `main` | What is said |
+| --- | --- |
+| `pub fn if() {} fn main() {}` | `if is a reserved word, and names a function only after a dot, in another package, and none imports this one: give it another name` |
+
+A package that keeps [Go's names](../ref/path-rules.md#kinds-of-packages) is not asked about `twoCases`, and those of them that are not of the runtime layer are not asked about `capitals` either. The place in `declaredTwice` and in `twoCases` is that of the *other* name, the one that was there before.
 
 The object that was there first stays, and the second declaration is lost: no later step looks at it. `blanks` and `inits` are for [[the bodies => 2.13]]. There may be many of both.
 
@@ -114,7 +133,7 @@ resolve():
         need(A)
     look for aliases made of themselves
     for each other type T, by names:
-        need(T)
+        body(T)                 -- fault 6
     look for types made of themselves
     for each impl block, by files:
         impl(block)
@@ -151,75 +170,93 @@ value(n):
 
 ## A type that is needed early
 
-Struct `A` has a field of the type `B`. Is it enough to know that `B` is a type? For the record of `A` it is: the field points to the record of `B`, wherever that stands. But three things about `B` are asked while `A` is being worked out:
+Struct `A` has a field of the type `B`. Is it enough to know that `B` is a type? For the record of `A` it is: the field points to the record of `B`, wherever that stands. But some things about `B` are asked while `A` is being worked out:
 
-- how many type parameters it has, to know whether `B<int>` is right;
-- for an alias, what it stands for;
+- how many type parameters it has, and which of them are [constants](written.md#constants-among-the-arguments), to read `B<int>` or `B<3>`;
+- for an alias, what it stands for, because `B<int>` is at once replaced by that;
 - in `type A B;` what `B` is made of, because [[that is what `A` is made of => 2.1]].
 
-So the checker does not wait for the turn of `B`. It works it out as soon as its name comes up in a type, and goes on with `A` afterwards.
+The first two are asked by whoever names a type, and are worked out as soon as the name comes up. This is `need`. The third is asked by `type A B;` alone. What a struct, an enum or an interface has between its braces is asked by nobody at this time. It waits until the type has its turn in `resolve`, and this is `body`.
 
-```pseudo | Work out the type T, unless somebody has begun. Every type has a state, which is new at first.
+```pseudo | What others have to know of the type T. Every type has a state, which is new at first.
 need(T):
     if T is not of this package,
             or T.state is not new: return
-    T.state <- begun
+    d <- the declaration of T
     keep the current file, and make that
-        of T's declaration current
-    work(T, its declaration)
+        of d current
+    T.state <- constraints
+    T.scope <- generics(the file's scope,
+        d, T)
+    T.state <- begun
+    if d is type T = u:
+        t <- typeOf(u, T.scope)
+        T.rhs <- t, or Invalid if
+            T.endless
     T.state <- done
     make the kept file current again
 ```
 
-`begun` is set before `work`, and that ends every circle: when `Owner` asks for `Drawing`, which has begun, `need` returns at once. The types come out in the order of the figure. The walk is one in depth, and the loops over the names in `resolve` only see to it that nobody is forgotten.
+```pseudo | What the declared type T is made of. An alias has no body.
+body(T):
+    if T is not of this package,
+            or is an alias,
+            or its body has been begun:
+        return
+    note that its body has been begun
+    need(T)
+    d <- the declaration of T
+    keep the current file, and make that
+        of d current
+    made(T, d, T.scope)
+    make the kept file current again
+```
+
+`generics` and `made` are on [the page on declarations](heads.md), and `typeOf` is [the next page](written.md). `T.endless` is set there, if an alias comes up in its own text.
+
+`T.state` is set before anything is read, and that ends every circle: when `Two` comes up again while `Two` is being read, `need` returns at once. The same is true of `body`, which `type A B;` calls for `B`. In the figure, `Centre` is a `Point`, so the body of `Point` is done in between, although `Drawing`, `Owner` and `Point` have not had their turns. `Two` was needed for `Ends`.
 
 Whoever comes back to a type that has begun finds it half done:
 
-| Of the type | What is there while its state is `begun` |
+| Of the type | When it is there |
 | --- | --- |
 | the record itself | always. It can be put in a field, a list or an option |
-| type parameters of a `Named` | as soon as their names are read, before their constraints |
+| type parameters of a struct, an enum, an interface or a new type | as soon as their names are read, before their constraints |
 | type parameters of an alias | when their constraints are done too |
-| `under`, `rhs` | nothing, and `Invalid`, until `work` ends |
-| methods | nothing. `impl` blocks come later |
+| `rhs` of an alias | when `need` has come to its end. Until then it is `Invalid` |
+| `under` | when `body` has come to its end. Until then there is none |
+| methods | when the `impl` blocks have been read, after all types |
 
-Therefore nothing may ask for the underlying type of a type at this time, except `type A B`, which has asked for `B` before. If `B` had begun, the answer is `Invalid`, and that is right: then the two are [made of each other](circles.md#a-type-defined-as-itself). Questions that need finished types are put on [[a list for later => 2.6]].
+Therefore nothing may ask for the underlying type of a type at this time, except `type A B`, which has asked for the body of `B` before. If that has begun and not ended, the two are [made of each other](circles.md#a-type-defined-as-itself), and `under` is missing for a reason. Questions that need finished types are put on [[a list for later => 2.6]].
 
 {{check resolvepage-gives}}
 | A package | Some of its lines |
 | --- | --- |
 | `type A B; type B C; struct C { x: int }` | `type A struct` `type B struct` |
+| `struct Z { v: Vec<3> } struct Vec<N const int> { x: Array<int, N> }` | `field Z.v Vec<3>` |
 | `struct A { b: Both<A> } type Both<T> = (?*T, List<T>);` | `field A.b (Option<*A>, List<A>)` |
 | `type A = List<B>; struct B { a: A }` | `alias A = List<B>` `field B.a A` |
 
-The type `A` in the field of the third row stays an `A`: an alias is replaced by what it stands for only if it [has arguments](written.md#names).
+The type `A` in the field of the last row stays an `A`: an alias is replaced by what it stands for only if it [has arguments](written.md#names).
 
-## What the compiler does wrong
+### Why not all at once
 
-**The arguments are read too early.** Whether `3` in `Vec<3>` is a constant or a type depends on the parameters of `Vec`. The compiler asks for them first and calls `need` afterwards. If `Vec` is new at that moment, it seems to have no constant parameters, and a correct program is refused. It depends on the names of the types:
+The compiler has one procedure in the place of the two. Whoever names a type has it worked out whole, down to its last field, and it calls this only when it has read the arguments. That looks simpler, and it goes wrong three times:
 
-{{check resolvepage-gives}}
-| A package | What is said |
-| --- | --- |
-| `struct A { v: Vec<3> } struct Vec<N const int> { x: Array<int, N> }` | `Vec needs type arguments: Vec<N>` |
-| `struct Z { v: Vec<3> } struct Vec<N const int> { x: Array<int, N> }` | accepted |
+- `struct A { v: Vec<3> }` is refused if `Vec` is new at this moment, for then it seems to have no constant parameters. With `Z` for `A` it is right (fault 5).
+- `struct S { a: ?*Z } type Z S;` is a sensible program. The body of `S` asks for all of `Z`, which asks what `S` is made of, and that is not there yet. So `Z` is `Invalid`, without a word, until somebody uses it (fault 6).
+- The same happens to a generic alias. In `type A<T> = ?*S<T>; struct S<T> { x: A<T> }` the field `x` is `Invalid` (fault 6).
 
-A rebuild should call `need` as soon as the object is known. The steps on the next page do so. If you compare your version with the compiler on packages of your own, look out for this difference: of the packages that the site's check makes, about every fourth is refused by the compiler for it.
+All three depend on the names of the types, since the turns go by names. With `need` and `body` apart, they cannot happen. A circle that is left is one in the program. There is one exception, and it is a strange program: `type A<T> = S<T>; struct S<T I<A<T>>> {}`, where the constraint of `S` mentions the alias that is being read. These steps take it for an alias that is made of itself, and refuse it.
 
-**Aliases are looked into before the circles are broken.** The compiler asks whether a field is an array, as soon as a struct is finished. If the field's type is an alias that is made of itself and of nothing else, the question never ends:
-
-```text
-type A = *S;
-struct S { f: F }
-type F = F;
-```
-
-`A` needs `S`, and `S` needs `F`, long before the step that looks for such aliases. The compiler ends with a stack overflow. `unalias` and `underlying` should give up after as many steps as there are aliases, and return `Invalid`.
+If you compare your version with the compiler on packages of your own, look out for these differences.
 
 ## Cost
 
-Each declaration is worked out once. A chain of types that need each other makes the calls nest: with a thousand structs, each with a field of the next type, `need` is a thousand calls deep, and each has those of `work` and `typeOf` in between. Gloss's stacks grow as they are needed. In a language with small fixed stacks, keep a list of the types that have begun, and go on from its end.
+Each declaration is worked out once. Calls of `need` and `body` nest only along aliases, constraints and `type A B;`, which are short chains in all programs that were looked at. In the compiler's way they nest along the fields, too: with a thousand structs, each with a field of the next type, that is a thousand calls, each with those for the types in between. Gloss's stacks grow as they are needed. In a language with small fixed stacks this alone is a reason to keep the two apart.
 
 ## How to test your own
 
-The order itself cannot be seen from outside, but its effects can. Give your types names in the order of the alphabet, and then in the opposite one. All results must stay the same, and where the compiler's do not, this chapter says so. The site's check does it with packages made at random, with eight types that mention one another, over two files.
+The order itself cannot be seen from outside, but its effects can. Exchange the names of your types, so that the turns come in another order. All results must stay the same but for [circles by value](circles.md), where the names decide which type is reported or boxed.
+
+The site's check compares the steps with the compiler, for packages made at random with eight types that mention one another, over two files. Where the two differ, the steps are taken again with the faults of the table, and have to agree then. When this page was written, the steps were also taken for 6,000 such packages with the names exchanged. Each of the 1,955 that had no circle by value came out the same.

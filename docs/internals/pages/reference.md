@@ -16,6 +16,8 @@ A chapter teaches how a table is made and read, and a reference page has all of 
 | What is this name that no file declares? | [Predeclared names and functions](ref/predeclared.md) |
 | May a value of this type be converted to that one, and what happens to it? | [Conversions](ref/conversions.md) |
 | When is this message given, and for which program? | [Every diagnostic](ref/diagnostics.md) |
+| What is said of a wrong import, type or declaration, and under which name do the steps of 2.7 and 2.8 have it? | [Messages of declarations](ref/declaration-messages.md) |
+| Where does the compiler work out a declaration otherwise than these steps? | [Faults with declarations](ref/declaration-faults.md) |
 | What does this `@name` or `#name` do, and where may it stand? | [Attributes and # forms](ref/attributes.md) |
 | Why may one package do what another may not? | [Rules by path](ref/path-rules.md) |
 

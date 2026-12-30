@@ -268,7 +268,8 @@ is held to is in the last column.
 | `resolvepage-gives` | check | a package, with ` -- ` between its files, and what comes of it: lines as `{{dump declared}}` has them, and all that is said, or "accepted" | the checker, and the steps of chapters 2.7 and 2.8, which have to agree |
 | `resolvepage-messages` | check | the short name of a message, the message with its words in capitals to be filled in, and a sample | the checker; the packages made at random bring no message that is not there |
 | `resolvepage-binds` | check | a file, a name, and what the file's imports give it | the checker, and the steps of the page |
-| `resolvepage-fails` | check | a package, and a part of what `glossc` prints when it is run by itself, or "accepted" | `glossc` |
+| `resolvepage-faults` | check | the number of a fault, a package, and a part of what the compiler and what the steps say or have of it, or "accepted" | `glossc` run by itself, and the steps; with the one fault they have to give what the checker gives. Every number has a row |
+| `resolvepage-held` | check | a package, a generic type of it, and the type parameters that it holds by value | the steps |
 | `resolvepage-boxed` | check | a program or package of the tree, and its boxed variants | the checker, for the whole library and the programs that test the compiler |
 | `resolveplaces-table` | check | a directory of the page's example, an import written there, and the import path | `gloss list`, and the steps of the page |
 | `resolveplaces-written` | check | a dotted path, and what its words say alone | the compiler's view of an import |

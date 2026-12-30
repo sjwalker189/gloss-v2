@@ -9,16 +9,21 @@ package main;
 
 // resolvecyclesParts are the types that a type is written with: all that
 // one reads in its text. A declared type is only its name and arguments.
-fn resolvecyclesParts(t: *ResolvemodelType) List<*ResolvemodelType> {
+// Without within the types in the braces of a struct or an interface are
+// left out, as the compiler does.
+fn resolvecyclesParts(t: *ResolvemodelType, within: bool) List<*ResolvemodelType> {
+	val of = (s: *ResolvemodelSig) => s.params.concat(s.results).map(p => p.typ).collect();
 	return match t.kind {
-		"function" => t.sig.map(s => s.params.concat(s.results).map(p => p.typ).collect()).unwrap([]),
+		"function" => t.sig.map(s => of(s)).unwrap([]),
 		"pointer" | "list" | "array" | "channel" | "map" | "tuple" | "union" | "named" => t.parts,
+		"struct" if within => t.fields.map(f => f.typ).collect(),
+		"interface" if within => t.methods.flatMap(m => of(m.sig)).collect().concat(t.embeds).concat(t.terms.map(x => x.1).collect()),
 		_ => [],
 	};
 }
 
 // resolvecyclesReaches says whether writing t out comes to the alias a.
-fn resolvecyclesReaches(t: *ResolvemodelType, a: *ResolvemodelObject, seen: Map<*ResolvemodelObject, bool>) bool {
+fn resolvecyclesReaches(t: *ResolvemodelType, a: *ResolvemodelObject, seen: Map<*ResolvemodelObject, bool>, within: bool) bool {
 	if t.kind == "alias" {
 		val o = t.of.unwrap(a);
 		if o == a {
@@ -28,16 +33,16 @@ fn resolvecyclesReaches(t: *ResolvemodelType, a: *ResolvemodelObject, seen: Map<
 			return false;
 		}
 		seen[o] = true;
-		return resolvecyclesReaches(o.under.unwrap(resolvemodelInvalid), a, seen);
+		return resolvecyclesReaches(o.under.unwrap(resolvemodelInvalid), a, seen, within);
 	}
-	return resolvecyclesParts(t).any(p => resolvecyclesReaches(p, a, seen));
+	return resolvecyclesParts(t, within).any(p => resolvecyclesReaches(p, a, seen, within));
 }
 
 // resolvecyclesEndless says whether writing t out has no end. open has the
 // aliases met, true while one is being written.
-fn resolvecyclesEndless(t: *ResolvemodelType, open: Map<*ResolvemodelObject, bool>) bool {
+fn resolvecyclesEndless(t: *ResolvemodelType, open: Map<*ResolvemodelObject, bool>, within: bool) bool {
 	if t.kind != "alias" {
-		return resolvecyclesParts(t).any(p => resolvecyclesEndless(p, open));
+		return resolvecyclesParts(t, within).any(p => resolvecyclesEndless(p, open, within));
 	}
 	val o = match t.of {
 		Some(o) => o,
@@ -47,7 +52,7 @@ fn resolvecyclesEndless(t: *ResolvemodelType, open: Map<*ResolvemodelObject, boo
 		return now;
 	}
 	open[o] = true;
-	val out = resolvecyclesEndless(o.under.unwrap(resolvemodelInvalid), open);
+	val out = resolvecyclesEndless(o.under.unwrap(resolvemodelInvalid), open, within);
 	open[o] = false;
 	return out;
 }
@@ -60,11 +65,17 @@ impl Resolvemodel {
 
 	fn aliasCircles(&self, all: List<*ResolvemodelObject>) {
 		for o in all {
-			if resolvecyclesReaches(o.under.unwrap(resolvemodelInvalid), o, {}) {
-				self.sayOf(o, ": an alias can't be made of itself (a struct or an enum can hold its own type behind a pointer, a list or an option)");
+			if resolvecyclesReaches(o.under.unwrap(resolvemodelInvalid), o, {}, !self.does(14)) {
+				self.sayEndless(o);
 				o.under = Some(resolvemodelInvalid);
 			}
 		}
+	}
+
+	fn sayEndless(&self, o: *ResolvemodelObject) {
+		val before = self.file;
+		self.sayOf(o, ": an alias can't be made of itself (a struct or an enum can hold its own type behind a pointer, a list or an option)");
+		self.file = before;
 	}
 
 	fn circles(&self, all: List<*ResolvemodelObject>) {
@@ -98,8 +109,9 @@ struct ResolvecyclesWalk {
 	m: *Resolvemodel,
 	path: List<*ResolvemodelObject> = [],
 	done: Map<*ResolvemodelObject, bool> = {},
-	open: List<*ResolvemodelType> = [], // the instances that are being looked into with this path
-	again: bool = false, // whether one was met while it was open: the compiler does not come back then
+	// For the compiler's way, which looks into the instance itself:
+	open: List<*ResolvemodelType> = [], // the instances that it is looking into with this path
+	again: bool = false, // whether one was met while it was open, or too many are: it does not come back
 	steps: List<string> = [], // for a figure
 }
 
@@ -156,11 +168,17 @@ impl ResolvecyclesWalk {
 				for e in u.embeds {
 					if self.asks(o, "", e) {
 						self.m.sayOf(o, "");
+						if !self.m.does(16) {
+							u.embeds = u.embeds.filter(x => x != e).collect();
+						}
 					} else {
 						kept.push(e);
 					}
 				}
-				u.embeds = kept;
+				if self.m.does(16) {
+					// (Over what was cut meanwhile, if the list has two owners.)
+					u.embeds = kept;
+				}
 			}
 			_ => {},
 		}
@@ -170,7 +188,7 @@ impl ResolvecyclesWalk {
 	}
 
 	fn isOpen(&self, t: *ResolvemodelType) bool {
-		if len(self.open) == 100 || self.open.any(i => resolvemodelSame(i, t)) {
+		if len(self.open) == 12 || self.open.any(i => resolvemodelSame(i, t)) {
 			self.again = true;
 			return true;
 		}
@@ -188,7 +206,13 @@ impl ResolvecyclesWalk {
 					return true;
 				}
 				self.from(o);
-				if len(t.parts) == 0 || self.isOpen(t) {
+				if len(t.parts) == 0 {
+					return false;
+				}
+				if !self.m.does(15) {
+					return t.parts.any(a => self.holds(a)) && self.heldBy(o).any(i => self.holds(t.parts[i]));
+				}
+				if self.isOpen(t) {
 					return false;
 				}
 				self.open.push(t);
@@ -196,9 +220,58 @@ impl ResolvecyclesWalk {
 				self.open.pop();
 				return out;
 			}
+			"alias" => return !self.m.does(13) && self.holds(resolvemodelUnalias(t)),
 			"array" | "tuple" | "union" => return t.parts.any(p => self.holds(p)),
 			"struct" => return t.fields.any(f => self.holds(f.typ)),
 			_ => return false,
+		}
+	}
+
+	// heldBy are the numbers of the parameters of o whose arguments are
+	// among the bytes of an instance.
+	fn heldBy(&self, o: *ResolvemodelObject) List<int> {
+		if val Some(known) = o.held {
+			return known;
+		}
+		o.held = Some([]);
+		val u = o.under.unwrap(resolvemodelInvalid);
+		var out: List<int> = [];
+		if u.kind != "enum" {
+			self.heldIn(u, o, &out);
+		}
+		for v in u.variants {
+			for f in v.fields {
+				if !v.boxed {
+					self.heldIn(f.typ, o, &out);
+				}
+			}
+		}
+		o.held = Some(out);
+		return out;
+	}
+
+	fn heldIn(&self, t: *ResolvemodelType, o: *ResolvemodelObject, out: *List<int>) {
+		match t.kind {
+			"param" => if val Some(i) = o.tparams.findIndex(p => Some(p) == t.of) {
+				if !(*out).contains(i) {
+					out.push(i);
+				}
+			},
+			"named" => if val Some(x) = t.of {
+				if len(t.parts) > 0 {
+					for i in self.heldBy(x) {
+						self.heldIn(t.parts[i], o, out);
+					}
+				}
+			},
+			"alias" => self.heldIn(resolvemodelUnalias(t), o, out),
+			"array" | "tuple" | "union" => for p in t.parts {
+				self.heldIn(p, o, out);
+			},
+			"struct" => for f in t.fields {
+				self.heldIn(f.typ, o, out);
+			},
+			_ => {},
 		}
 	}
 
@@ -217,12 +290,12 @@ impl ResolvecyclesWalk {
 
 // resolvecyclesParams are the type parameters in a type, each once, in the
 // order in which one meets them. open has the aliases gone through.
-fn resolvecyclesParams(t: *ResolvemodelType, out: *List<*ResolvemodelObject>, open: Map<*ResolvemodelObject, bool>) {
+fn resolvecyclesParams(t: *ResolvemodelType, out: *List<*ResolvemodelObject>, open: Map<*ResolvemodelObject, bool>, within: bool) {
 	if t.kind == "alias" {
 		if val Some(o) = t.of {
 			if !resolvemodelHas(open, o) {
 				open[o] = true;
-				resolvecyclesParams(o.under.unwrap(resolvemodelInvalid), out, open);
+				resolvecyclesParams(o.under.unwrap(resolvemodelInvalid), out, open, within);
 			}
 		}
 		return;
@@ -235,8 +308,8 @@ fn resolvecyclesParams(t: *ResolvemodelType, out: *List<*ResolvemodelObject>, op
 		}
 		return;
 	}
-	for p in resolvecyclesParts(t) {
-		resolvecyclesParams(p, out, open);
+	for p in resolvecyclesParts(t, within) {
+		resolvecyclesParams(p, out, open, within);
 	}
 }
 
@@ -248,7 +321,7 @@ impl Resolvemodel {
 				continue;
 			}
 			var from: List<*ResolvemodelObject> = [];
-			resolvecyclesParams(a, &from, {});
+			resolvecyclesParams(a, &from, {}, !self.does(14));
 			val whole = resolvemodelUnalias(a);
 			for p in from {
 				self.edges.push(ResolvemodelEdge(from: p, to: params[i], grows: whole.kind != "param", arg: a, file: self.file, at: at));

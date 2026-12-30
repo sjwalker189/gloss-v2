@@ -11,6 +11,8 @@ A type is written with names, brackets and signs, and the tree has a node for ea
 
 The site's check works on outlines like the one above. They hold what the parser read and nothing that it did not.
 
+"Say `undefined` at `t`" means the [message of that name](../ref/declaration-messages.md) at the first byte of `t`. A comment such as `-- fault 7` marks a place where the compiler does otherwise, and is wrong: see [the table of faults](../ref/declaration-faults.md).
+
 ## Every kind but names
 
 ```pseudo | The record of the type that is written at t, whose names are looked up in the scope s. T and U are the parts of t.
@@ -21,7 +23,8 @@ typeOf(t, s):
     if t is ?T:
         o <- Option in the prelude
         return instance(o, [typeOf(T, s)])
-    if t is (T), without a comma:
+    if t is (T), without a comma of its
+            own:                -- fault 7
         return typeOf(T, s)
     if t is (T, U, ...):
         return a Tuple of the types of
@@ -38,11 +41,24 @@ typeOf(t, s):
         make each method of i pub
         return i
     if t is a channel:
+        say noChannel at t, but for the
+            packages that have them
         return a Chan of typeOf(T, s)
+    if t is []T:
+        say oldList at t
+        return a Slice of typeOf(T, s)
+    if t is [N]T or [...]T:
+        say oldArray at t
+        return an Array of typeOf(T, s),
+            with the length N, or -1
     return Invalid  -- the parser said why
 ```
 
-A part that is missing, as the `T` of `*` in a broken program, is `Invalid`. `union` is [[in the chapter on the type model => 2.1]], with all that it does to its members. The parts are worked out from left to right.
+A part that is missing, as the `T` of `*` in a broken program, is `Invalid`. The parts are worked out from left to right.
+
+`(Map<int, int>)` is a type in parentheses, and `(int,)` a tuple with one part: the comma has to stand between these parentheses and not in the type. `[]T` and the two after it are older forms, which the parser still reads so that the message can say what to write. The [packages with channels](../ref/path-rules.md#kinds-of-packages) are those of the runtime's side and of the library.
+
+`union(members)` is [[in the chapter on the type model => 2.1]], with all that it does to its members: a member that is itself a union gives its own members, one that is there already is not taken again, and with a `~T` among them the result is an `Interface`, the list of a constraint. A channel's direction and a union's `nil` are kept as they are written.
 
 `Option` here is the prelude's own, and not whatever the name `Option` means in the file. In the prelude itself it is the one of the package.
 
@@ -65,7 +81,7 @@ nameType(t, s):
             that is a type
         unknown(t)
         return Invalid
-    need(o)                    -- (1)
+    need(o)                     -- fault 5
     ps <- the type parameters of o
     n <- how many arguments t has
     if one of ps is a constant one, n > 0,
@@ -81,22 +97,28 @@ nameType(t, s):
         return Invalid
     if n = 0:
         if o is declared without type
-                parameters:
+                parameters:    -- fault 10
             return its type
         say needsArguments at last
         return Invalid
-    if o is an alias that has begun,
-            and is written with type
-            parameters:
+    if o is declared without type
+            parameters:         -- fault 9
+        say notGeneric at last
+        return Invalid
+    if o is an alias, and o.state is
+            constraints:
         say aliasOfItself at last
         return Invalid
-    if ps is empty:
-        say notGeneric at last
+    if o is an alias, and o.state is
+            begun:              -- fault 6
+        if not o.endless:
+            say endlessAlias at o's name
+        o.endless <- true
         return Invalid
     if n is not len(ps):
         say wrongCount at last
         return Invalid
-    gives(t, ps, args)         -- (2)
+    gives(t, ps, args)
     ask later: does each argument
         satisfy its constraint?
     return instance(o, args)
@@ -109,15 +131,17 @@ arguments(ps, t, s):
                 ps[i], s)
         else if a is a type:
             append typeOf(a, s)
-        else:
+        else:                   -- fault 8
             say notType at a
             append Invalid
     return them
 ```
 
-(1) is explained on [the page before](order.md#a-type-that-is-needed-early). (2) notes something for [the search for growing instances](growing.md). The question for later belongs to the chapter on [[constraints => 2.5]].
+`need` is explained on [the page before](order.md#a-type-that-is-needed-early), and so are the states of an alias. `gives` notes something for [the search for growing instances](growing.md). The question for later belongs to the chapter on [[constraints => 2.5]].
 
-A type parameter is a type without parameters of its own, so `T<int>` is `notGeneric`. An alias that has begun is one in whose constraints we are: `type A<T Cmp<A<T>>> = ...`. What it stands for is not known, and its arguments would be put into nothing. For a struct the same is allowed, because an [[instance]] needs only the record.
+A type parameter is a type without parameters of its own, so `T<int>` is `notGeneric`. That a type is *declared* with parameters is seen by the `<` after its name, whether they have been read or not. The names in these messages are the last word of `t` as it is written, also where it is a wrong one: `box<int, int>` for a struct `Box` gives `otherCase`, and then `box takes 1 type argument, not 2`.
+
+What an alias stands for is needed at once, and there are two times when it is not known. While its constraints are read, as in `type A<T Cmp<A<T>>> = ...`, its arguments would be put into nothing. For a struct the same is allowed, because an [[instance]] needs only the record. And while the alias itself is read, as in `type A<T> = List<A<T>>`, it is made of itself. The message about that stands [at the name of the alias](circles.md#aliases), and is given once.
 
 ```pseudo | An instance of the type o.
 instance(o, args):
@@ -145,6 +169,9 @@ findType(t, s):
             if o is the prelude's: o <- u
             if o = u: return u
         if nothing was found:
+            -- also if w is in f.two, and
+            -- only the prelude or the
+            -- language has it: fault 2
             o <- the name of the package
                 that is w but for the case
                 of the first letter
@@ -161,13 +188,14 @@ findType(t, s):
         return o
     -- two words, a.w
     p <- the package that a is in s
-    if there is none: return nothing
+    if a is no package: return nothing
     o <- the name w of p, or else the one
         that differs in the case of its
         first letter
     if there is none: return nothing
-    if t is unsafe.Pointer, and this
-            package has no nil pointers:
+    if t is written unsafe.Pointer, and
+            this package has no nil
+            pointers:
         say oldPointer at w
     if o is not pub:
         say notPubIn at w
@@ -189,7 +217,9 @@ unknown(t):
         say undefined at last
 ```
 
-`universeWins` is [[a procedure of the same chapter => 2.2]]: it says yes for a `pub fn` or an overloaded name of the package that is called like a type of the language, such as `pub fn int`. Which packages have `nil` pointers [follows from their paths](../ref/path-rules.md#kinds-of-packages); no program has. "Withheld" are `uintptr`, the names for complex numbers and `new`, but for the prelude and `gloss/sys`, and `uintptr` is not if a file of the package imports `std.unsafe`. "Not generic" asks for the declaration, if `o` has not been worked out: a type with a `<` after its name is generic. After `say notPubIn` the object is used all the same, so there is one message and not two.
+`universeWins` is [[a procedure of the same chapter => 2.2]]: it says yes for a `pub fn` or an overloaded name of the package that is called like a type of the language, such as `pub fn int`. Which packages have `nil` pointers [follows from their paths](../ref/path-rules.md#kinds-of-packages); no program has. `unsafe` has one type, `Pointer`, and what it gives is the record that `rawptr` has in the file. With `import std.unsafe as u;`, `u.Pointer` is taken without a word, and so is `unsafe.pointer`. "Withheld" are `uintptr`, the names for complex numbers and `new`, but for the prelude and `gloss/sys`, and `uintptr` is not if a file of the package imports `std.unsafe`. "Not generic" asks for the declaration, if `o` has not been worked out: a type with a `<` after its name is generic. After `say notPubIn` the object is used all the same, so there is one message and not two.
+
+The names of the language are [in a table](../ref/predeclared.md), and those that are no types, such as `len`, are found here like any other: `len is not a type`. A type of another package has one spelling only, but a function, a constant and a variable have two in the export data. So `math.pi` is found here, gives `spelled`, and then `pi is not a type`.
 
 {{check resolvepage-gives}}
 | A package | What comes of it |
@@ -198,6 +228,8 @@ unknown(t):
 | `type Id<T> = T; fn f(a: Id<Id<int>>) {}` | `fn f (a: int)` |
 | `type Err = Result; fn f(x: Err<int, string>) {}` | `Result needs type arguments: Result<T, E>` `Err is not a generic type: it takes no type arguments` |
 | `fn f(a: f, b: len, c: f<int>) {}` | `f is not a type` `len is not a type` `f is not a type` |
+| `struct Box<T> { x: T } fn f(a: box<int, int>) {}` | `write Box, not box: a name is written as it is declared` `box takes 1 type argument, not 2` |
+| `import std.math; fn f(a: math.pi) {}` | `write math.Pi, not math.pi` `pi is not a type` |
 | `fn List() {} fn f(a: List<int>) {}` | `fn f (a: List<int>)` |
 | `fn f(a: (int), b: (int,), c: ()) {}` | `fn f (a: int, b: (int,), c: ())` |
 
@@ -242,7 +274,8 @@ length(a, s):       -- gives len and lenOf
             what a call converts to
         return -1 and nothing
     v <- constant(a, s)
-    if v is wrong: return 0 and nothing
+    if a is wrong in itself:
+        return 0 and nothing
     if v is no whole number of 64 bits:
         say lengthNumber at a
         return 0 and nothing
@@ -259,7 +292,7 @@ An array is too large if it has 2^50 bytes or more. `Array<int, _>([1, 2])` is t
 
 A `3` in `Vec<3>` is an expression to the parser, and the `Limit` in `Vec<Limit>` is a type, for [it cannot know better](../decls/angles.md). So the checker asks what the parameter wants, and reads the argument as that.
 
-```pseudo | The argument a for the constant parameter p, which is an int or a bool.
+```pseudo | The argument a for the constant parameter p. "Is an int" looks through an alias, and p can be written N const Size.
 constArgument(a, p, s):
     if a is the name of a constant
             parameter q in s:
@@ -292,7 +325,9 @@ constant(a, s):
     return nothing
 ```
 
-The value of an expression, and of a `Const`, is [[the subject of constants => 2.9]]. `2.0` is a whole number there, and so is `1 + 2`. A constant that is worked out when the program starts is a `Var` and has no value here.
+The value of an expression, and of a `Const`, is [[the subject of constants => 2.9]]. `2.0` is a whole number there, and so is `1 + 2`. If the expression is wrong in itself, that has been said, and `length` says nothing more. A constant that is worked out when the program starts is a `Var` and has no value here.
+
+The type of a constant parameter is shown in two ways. `argumentOther` has it as it is written, perhaps the name of an alias. `argumentKind` has what is behind it, `int` or `bool`.
 
 {{check resolvepage-gives}}
 | A package | What comes of it |
@@ -313,7 +348,7 @@ functionType(t, s):
     g <- a new signature
     for each parameter p of t that has a
             default value:
-        say noDefault at p
+        say noDefault at p, its first byte
     for each thing p between the brackets,
             in order:
         if p is a type:
@@ -323,6 +358,9 @@ functionType(t, s):
                 it, has a type:
             u <- the first such type
             add(g, p, typeOf(u, s))
+            -- read again for each name,
+            -- so its mistakes are said
+            -- once for each
     noType(the parameters)
     g.results <- results(t, s)
     return g
@@ -348,8 +386,8 @@ results(t, s):
     -- a list in parentheses
     if its entries have no names:
         return one for each type
-    for each entry p: if it has a default
-            value, say noDefault at that
+    for each entry p with a default value:
+        say noDefault at the value
     noType(the entries)
     return one for each entry, with its
         name, and a type as above, or
@@ -359,24 +397,6 @@ results(t, s):
 A default value belongs to a declared function, because [[the call has to find it => 2.11]]. A function type is only a form that many functions have, and each would have another value.
 
 `(int, string)` after the parameters is a list of two results, and in any other place a tuple.
-
-## What the compiler does wrong
-
-**A comma inside.** A type in parentheses is a tuple if there is a comma in its *text*, wherever that is. So `(Map<int, int>)` is a tuple with one element. The steps above say "without a comma", and mean one that belongs to the parentheses.
-
-**Constants that nobody asks for.** If no parameter of the type is a constant one, an argument that is an expression is dropped without a word. `int<3>` is an `int`, and `Box<int, 3>` is right if `Box` has one parameter.
-
-**Names without parameters.** `any<int>` and `void<int>` are accepted, since only declared and basic types are asked whether they are generic.
-
-{{check resolvepage-fails}}
-| A package | What the compiler says |
-| --- | --- |
-| `fn f(a: (Map<int, int>)) { val b: Map<int, int> = a; _ = b; }` | `cannot use a (variable of type (Map<int, int>)) as Map<int, int> value` |
-| `fn f(a: int<3>) {}` | accepted |
-| `struct Box<T> { x: T } fn f(a: Box<int, 3>) {}` | accepted |
-| `fn f(a: any<int>) {}` | accepted |
-
-The `need` in `nameType` comes later in the compiler, behind the call of `arguments`. [The page before](order.md#what-the-compiler-does-wrong) shows which programs it refuses for that.
 
 ## How to test your own
 

@@ -1,6 +1,7 @@
 title: Every diagnostic
 tab: Every diagnostic
 chapter: R.5
+place: 1
 need: Reference. The messages are read from the compiler's source each time the site is made, and the samples are run; what a message holds the program to is written by hand.
 search: Every message of the parser and the checker of Gloss, with the errors for older forms of the language. For each it gives the text with its holes, the rule, a sample that the compiler was run on, the place and the full text of the message there, and the function that reports it.
 

@@ -7,11 +7,12 @@ search: How the Gloss checker works out structs, enums, interfaces, aliases, new
 
 {{dump declared Shape Pair Drawing draw Point in running/resolve.gl | boxed | What the declarations of the small program of this chapter come to. After the kind stand the name, the type parameters with their constraints, and what it is. The word `boxed` belongs to chapter 2.8.}}
 
-Each line comes from one object. This page has the steps from a declaration to such an object, for every kind. They use [`typeOf`](written.md) for each type that is written. "Say `sameField` at `n`" means [the message of that name](messages.md) at the first byte of the name `n`. The steps are called [when the type's turn has come](order.md#the-order).
+Each line comes from one object. This page has the steps from a declaration to such an object, for every kind. They use [`typeOf`](written.md) for each type that is written. The steps are called [when the type's turn has come](order.md#the-order).
 
-```pseudo | What need(T) does with the type T and its declaration d. f is the scope of the file that d is in.
-work(T, d):
-    s <- generics(f, d, T)
+"Say `sameField` at `n`" means [the message of that name](../ref/declaration-messages.md) at the first byte of `n`. If `n` is a declaration, such as a method `m`, a variant `v` or a parameter with a name, that is the first byte of its *name*, and not of the `pub`, the `fn` or the `@default` before it. If it is a type, it is the first byte of the type. Where a message has two names, the one that is being declared stands first, and the older one second. A comment such as `-- fault 11` marks a place where the compiler does otherwise, and is wrong: see [the table of faults](../ref/declaration-faults.md).
+
+```pseudo | What the declared type T is made of, by its declaration d. s is T.scope, the scope of its parameters.
+made(T, d, s):
     if d is a struct:
         T.under <- a Struct with
             fields(d, s)
@@ -21,16 +22,16 @@ work(T, d):
             variants(T, d, s)
     if d is an interface:
         T.under <- interface(d, s)
-    if d is type T = u:
-        T.rhs <- typeOf(u, s)
     if d is type T u:
         t <- typeOf(u, s)
         if unalias(t) is a Named:
-            T.definedAs <- its object
+            O <- its origin, or itself
+            T.definedAs <- O
+            body(O)
         T.under <- underlying(t)
 ```
 
-`definedAs` is for [the search for circles](circles.md#a-type-defined-as-itself), and is needed until that is done. After `type A B;`, `A` and `B` have one record for what they are made of. They are two types for all that, for the name makes the type.
+[`body(O)`](order.md#a-type-that-is-needed-early) sees to it that `O` is made of something when `underlying` asks. `definedAs` is for [the search for circles](circles.md#a-type-defined-as-itself), and is needed until that is done. After `type A B;`, `A` and `B` have one record for what they are made of. They are two types for all that, for the name makes the type.
 
 In a function a type is declared in the same way, with the scope of the place in the role of `f`, and the search for circles follows at once. There is no first round there, so [[two such types cannot mention each other => 2.1]].
 
@@ -63,8 +64,9 @@ generics(outer, d, T):
                 next <- any
             if p is written with const:
                 const <- next
-                if const is neither int
-                        nor bool:
+                if unalias(const) is
+                        neither int nor
+                        bool:
                     say constantType at c,
                         unless const is
                         Invalid
@@ -81,7 +83,7 @@ A parameter without a constraint has that of the next one that has one, so the l
 
 A constraint that is only the name of another parameter would send `underlying` from one to the next, and `<T U, U T>` in a circle. The compiler refuses every such constraint, although `<T U, U any>` would have an end.
 
-If two parameters have one name, the second cannot be found by it. Nobody says so. A rebuild should.
+"Insert" means that a name which is there already stays. So if two parameters have one name, the second cannot be found by it. Neither these steps nor the compiler say so, and they should. An alias, a function and an [`impl`](#methods) then have only the first of the two as a parameter, for they take them from the scope, by their numbers. A struct has both.
 
 {{check resolvepage-gives}}
 | A package | What comes of it |
@@ -97,6 +99,11 @@ In the third row `T` has the constraint of `N`, and is a constant as well. It is
 ```pseudo | The fields of the struct d, declared or written in place. group and the result are empty at first.
 fields(d, s):
     for each line of fields in d:
+        if it has a type and no name:
+            say noEmbedding at the line
+            append a Var of this type, its
+                name the last word of it
+            go on with the next line
         for each name n in it:
             v <- a Var with n's name, the
                 type Invalid, and pub if
@@ -106,7 +113,9 @@ fields(d, s):
                     has this name:
                 say sameField at n
             else if d is declared with a
-                    name, and a field g
+                    name, n is not "_",
+                              -- fault 11
+                    and a field g
                     differs from n only in
                     the case of the first
                     letter, and the small
@@ -120,7 +129,7 @@ fields(d, s):
     return the result
 ```
 
-A field that is refused still takes part in its group, and its type is still read. So a mistake in that type is reported too. The default value of a field belongs to [[the bodies => 2.13]].
+A line without a name, `struct A { Box<int> }`, is an older form, and the field gets the name `Box`. A field that is refused still takes part in its group, and its type is still read. So a mistake in that type is reported too. The default value of a field belongs to [[the bodies => 2.13]].
 
 A tag, the text after a field, is kept as it is. If your export data spells names in another way than the program, [a word is put in front of it](../ref/carriers.md#names-in-tags).
 
@@ -148,6 +157,8 @@ variants(T, d, s):
                 type typeOf(p's type, s)
             it is pub if it has a name,
                 and T is pub
+            if no type follows p:
+                say needsType at its name
         w's kind <- Unit if there is no
             part, StructVariant if the
             last has a name, or else
@@ -155,7 +166,7 @@ variants(T, d, s):
         append w
 ```
 
-The number of `v` counts the variants that were taken, so it is the place in the record and not in the text. In `Rect(w, h: f64)` the parts have one type, [as in a list of parameters](written.md#function-types).
+`sameVariant`, `defaultPayload` and `twoDefaults` stand at the variant's name. The number of `v` counts the variants that were taken, so it is the place in the record and not in the text. In `Rect(w, h: f64)` the parts have one type, [as in a list of parameters](written.md#function-types).
 
 ## Interfaces
 
@@ -184,7 +195,7 @@ interface(d, s):
     return i
 ```
 
-If the interface is written in place, a default value is `noDefault`, and all methods are `pub`. A method of the interface with a body is [[a default method => 2.17]], and its head is read in the same way. In an interface the name `Self` is not known.
+If the interface is written in place, a default value of a parameter is `noDefault`, said at the first byte of the *value*, a method with a body is `noBody`, said at its `{`, and all methods are `pub`. A method of the interface with a body is [[a default method => 2.17]], and its head is read in the same way. In an interface the name `Self` is not known.
 
 Whether an `e` is a constraint such as `int | string` or another interface is not asked here. It is an `embedded` type in both cases, and the chapter on [[type sets => 2.5]] takes it apart.
 
@@ -252,13 +263,15 @@ impl(d):
     A <- the arguments of H
     base <- the declared type that H's
         name has in f, if it is one
+                              -- fault 12
     if W has as many parameters as A, each
             without a constraint, and A is
             just their names, in order:
         W <- nothing
     s <- generics(f, W, nothing), or a new
         scope in f if W is empty
-    ps <- the parameters of W
+    ps <- the parameters in s, by their
+        numbers
     fresh <- each argument a of A that is
         one word, and that lookupParent(
         s, a) does not find
@@ -272,7 +285,7 @@ impl(d):
         extend(base, d, H, fresh, ps, s)
 ```
 
-`impl<T> Box<T>` and `impl Box<T>` are the same by the first test. That an argument is "fresh" if no scope knows it is the compiler's way to tell a new name from a type. It goes wrong if the package has a type `T`: [[then `impl<T> Box<T>` is about the `Box` of this one type => 2.2]].
+`impl<T> Box<T>` and `impl Box<T>` are the same by the first test. An argument that is an expression, as in `impl Vec<3>`, is not fresh, so that block is about the `Vec` of this one number. That an argument is "fresh" if no scope knows it is the compiler's way to tell a new name from a type. It goes wrong if the package has a type `T`: [[then `impl<T> Box<T>` is about the `Box` of this one type => 2.2]].
 
 ```pseudo | A block for a type of this package. Self and the parameters go into s.
 own(T, d, H, A, s):
@@ -284,7 +297,7 @@ own(T, d, H, A, s):
         is empty
     self <- T, or the instance of T with
         its own parameters as arguments
-    enter Self in s, for self
+    insert Self in s, for self
     typeOf(H, s)
     for each function m of d, in order:
         if m has self:
@@ -314,6 +327,8 @@ method(T, m, s, self):
         it has &self
 ```
 
+`typeOf(H, s)` is called for what it says and for the note that it leaves for the later stages. For `impl Two {}` and a `struct Two<A, B>` it says `needsArguments`, and the methods are entered all the same. `Self` is inserted, so in `impl Two<Self, U>` the name means the first parameter.
+
 The names in `A` stand for the parameters of `T` themselves. In `impl<P> Box<P>` the `P` is the `T` of `struct Box<T>`, and no second parameter. So the signature of a method fits the fields without any substitution, and an instance has its methods from [[one replacement => 2.4]].
 
 ```pseudo | A function without self, and a block for any other type.
@@ -323,7 +338,7 @@ static(T, m, s):
         is replaced by its copy
     s2 <- a new scope in s, with the
         copies by the names that s has
-    enter Self in s2: T with the copies
+    insert Self in s2: T with the copies
     g <- signature(m, s2, no self)
     if T has a static function of this
             name:
@@ -353,8 +368,8 @@ extend(base, d, H, fresh, ps, s):
         say cannotExtend at H
         return
     if d is an impl I for H:
-        say notOurs at I
-    enter Self in s, for x
+        say notOurs at the first I
+    insert Self in s, for x
     for each function m of d, in order:
         if m has no self:
             say needsSelf at m
@@ -403,4 +418,4 @@ Without constant parameters `generics` loses its middle, and [`constArgument`](w
 
 Write out what your version has for each name of a package, in lines like those at the top of this page, and compare it with what the released compiler has for the same package. For `pub` names that is in the [[export data]].
 
-The site's check does so with every package of the library, of the user interface and of the compiler's front end: about 5,000 fields, 3,000 functions and 3,000 methods. Correct programs do not test the messages. So it also makes 1,500 packages at random, in which eight types, a few functions and their methods are declared with every mistake of the [table](messages.md), and compares the lines and all that is said.
+The site's check does so with every package of the library, of the user interface and of the compiler's front end: about 5,000 fields, 3,000 functions and 3,000 methods. Correct programs do not test the messages. So it also makes 1,500 packages at random, in which eight types, a few functions and their methods are declared with every mistake of the [table](../ref/declaration-messages.md), and compares the lines and all that is said.

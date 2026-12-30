@@ -67,18 +67,19 @@ gives(place, ps, args):
             TypeParam
         for each type parameter p in a,
                 each once, as one reads:
+                              -- fault 14
             append to edges: from
                 node(p) to q, grows,
                 a, and the place
 ```
 
-The parameters in `a` are found by going through all that is [written in it](circles.md#aliases), and through what an alias stands for. If there is none, as in `Nest<int>`, there is no edge: `Nest<int>` needs what `int` leads to, and that is seen where `Nest` is declared.
+The parameters in `a` are found by going through all that is [written in it](circles.md#aliases), a struct in braces included, and through what an alias stands for. If there is none, as in `Nest<int>`, there is no edge: `Nest<int>` needs what `int` leads to, and that is seen where `Nest` is declared.
 
 A constant parameter gets no edges. Its argument is a number, or the parameter of the code around it, and [nothing can be added to it](written.md#constants-among-the-arguments).
 
 Another package cannot give a parameter back. It was checked before this one, and does not know of its types. So the edges to its parameters can be left out.
 
-`node(p)` is `p` itself, but for one case.
+The place is that of the name with the arguments, `t` in `nameType`, and so the first byte of `text.Box<T>` and not that of `Box`. `node(p)` is `p` itself, but for one case.
 
 ### Methods with parameters of their own
 
@@ -150,7 +151,7 @@ leads(p, q, seen):
         one n of next[p]
 ```
 
-There is a circle through `e` if a way leads from its end back to its beginning. Edges that do not grow are never reported themselves, and one place gets one message, though two parameters may grow there. The edges of a type are noted when it is worked out, so [on demand](order.md#a-type-that-is-needed-early) comes before the order of the names. This decides which of two edges *at one place* is reported, and nothing else, for the messages are sorted.
+There is a circle through `e` if a way leads from its end back to its beginning. Edges that do not grow are never reported themselves, and one place gets one message, though two parameters may grow there. The edges are noted as [the types are worked out](order.md#a-type-that-is-needed-early). This decides which of two edges *at one place* is reported, and nothing else, for the messages are sorted.
 
 {{check resolvepage-gives}}
 | A package | What is said |
@@ -160,9 +161,10 @@ There is a circle through `e` if a way leads from its end back to its beginning.
 | `struct A<T> { b: ?*A<int> }` | accepted |
 | `struct A<T> { b: ?*A<List<int>> }` | accepted |
 | `struct Turn<A, B> { x: ?*Turn<B, ?A> }` | `instances without end: B is Option<A> here` |
-| `type P<X> = ?*S<List<X>>; struct S<X> { a: P<X> }` | `instances without end: X is List<X> here` |
+| `type P<X> = ?*S<List<X>>; struct S<X> { a: P<X> }` | `instances without end: X is List<X> here`, and the field is lost by [fault 6](../ref/declaration-faults.md) |
 | `interface I<T> { next() I<List<T>>; }` | `instances without end: T is List<T> here` |
 | `struct A<T, N const int> { x: ?*A<T, N> }` | accepted |
+| `struct A<T> { b: ?*A<fn(T) int> }` | `instances without end: T is fn(T) int here` |
 
 In the sixth row the generic alias has a parameter, and is a node like a type. The edges are noted when the alias is read, and before it is replaced. That is why `gives` is called with the alias's own parameters.
 

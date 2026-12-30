@@ -18,7 +18,7 @@ All five are written alike: words with dots between them. The first is a package
 
 What comes out is an [[import path]], a text such as `gloss/std/fmt` that names one package and no other. Everything after this page uses it: the names of symbols begin with it, and two types of the name `Shape` are different if their packages have different paths.
 
-This chapter goes from the text of a file to its declarations. This page is about paths, [the next](names.md) about the names that an import gives. Then come [the names that a package declares](order.md), [types as they are written](written.md) and [what each declaration makes](heads.md). [All messages](messages.md) are in one table at the end.
+This chapter goes from the text of a file to its declarations. This page is about paths, [the next](names.md) about the names that an import gives. Then come [the names that a package declares](order.md), [types as they are written](written.md) and [what each declaration makes](heads.md). [All messages](../ref/declaration-messages.md) are in tables of their own, and so are [the places where the compiler is wrong](../ref/declaration-faults.md).
 
 ## The directories of the example
 
