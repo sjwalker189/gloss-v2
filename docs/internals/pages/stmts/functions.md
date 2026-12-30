@@ -27,7 +27,7 @@ The pseudocode is written like [that of expressions](../operands/modes.md#how-to
 | `unset` | the variables that [need a value before they are read](assigned.md) | empty |
 | `paths`, `ways`, `jumps` | what [tests have shown](narrowing.md#a-list-that-walks): what is known here, what the last `&&` or `\|\|` has shown, and what `break` and `continue` take along | empty, `none`, empty |
 | `top`, `body` | the declared function, or the arrow function that stands outside of all; the arrow function or the block of a `defer` that the walk is in | the node, `none` |
-| `open` | the variables that [other code can change](narrowing.md#functions-and-defer) from this place on | those on which a method is called that might |
+| `open` | the variables that [other code can change](losing.md#functions-and-defer) from this place on | those on which a method is called that might |
 | `stored` | the left side of the assignment that is looked at | `none` |
 
 The function around is a record too, a `Function`:
@@ -202,6 +202,7 @@ statement(s, t):
         error(s, "function inside",
             s.name)
     refused(s)
+    if s is SendStmt: changedByCall()
 ```
 
 `carried` takes [what is known](narrowing.md#arms-blocks-and-labels) to the place where the jump goes. `refused` has a message for each form that is no longer in the language: `goto`, `fallthrough`, and outside of [the packages that make tasks](../ref/path-rules.md) `go`, `select` and `ch <- v`. In these packages [`ofSelect`](loops.md#break-and-continue) looks at a `select`. A type that is declared inside a function is [[resolved => 2.7]] in the scope where it stands, and its name holds from there on.
@@ -544,7 +545,7 @@ store(s, lhs, i):
             "assignment")
 ```
 
-[`target`](../operands/changing.md#assigning) says whether the left side may be assigned to. All left sides are looked at first, then the values. `changedBy` ends [what was known](narrowing.md#what-ends-it) of the variable, and it comes last: in `p.next, n = None, p.next.v` the value on the right is read while the test before still holds.
+[`target`](../operands/changing.md#assigning) says whether the left side may be assigned to. All left sides are looked at first, then the values. `changedBy` ends [what was known](losing.md) of the variable, and it comes last: in `p.next, n = None, p.next.v` the value on the right is read while the test before still holds.
 
 A value for `_`, or for a left side that was wrong, has nothing to meet. It is looked at alone.
 

@@ -1,7 +1,7 @@
 title: The order in which package variables are set
 tab: Initialization order
 chapter: 2.16
-place: 3
+place: 4
 need: Required. Two stages use it, the checker for cycles and the writer of the unit for the order.
 search: In which order a Gloss program sets the variables and computed constants of a package before main, each after those that its value needs: how the needs are found through functions, methods and default values, the depth-first walk that gives the order, how a cycle is found and which message it gets.
 

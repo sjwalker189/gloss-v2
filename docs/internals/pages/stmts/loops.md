@@ -75,7 +75,7 @@ truth(c, what):
             x.type)
 ```
 
-The parts are looked at in the order in which they run: the last part of `for a; c; p` after the body. In between is what [is known of paths](narrowing.md#loops). `changedIn` takes away what a turn may change. `ways(c)` has two lists, for a condition that is true and one that is false. The first goes into the body. The second leads out of the loop, and `turn.out` has what it shares with every `break`. `turn.again` is the same for the end of the body and every `continue`, and with it the last part begins. The names of the head live in a scope around the body, so the body may declare another `i`.
+The parts are looked at in the order in which they run: the last part of `for a; c; p` after the body. In between is what [is known of paths](losing.md#loops). `changedIn` takes away what a turn may change. `ways(c)` has two lists, for a condition that is true and one that is false. The first goes into the body. The second leads out of the loop, and `turn.out` has what it shares with every `break`. `turn.again` is the same for the end of the body and every `continue`, and with it the last part begins. The names of the head live in a scope around the body, so the body may declare another `i`.
 
 For `for val P = e` the pattern is tested before each turn, and [[the page of patterns => 2.15]] says which names it binds.
 
@@ -103,6 +103,7 @@ over(s):
                 in integers():
             error(ns[1], "one name",
                 x.type)
+    if u is Chan: changedByCall()
     if u is Signature:
         ofIterator(s)
         if iterated(x.type) = none:
@@ -154,7 +155,7 @@ ofYield(y, x, n, e):
     return [ts[0], ts[0]]
 ```
 
-An iterator is [a function that takes the loop's body](../package/prelude.md): `Iterator<T>` is a type for `fn(yield: fn(T) bool)`. So any function of this form can be gone through, and two parameters of `yield` give two names. A function that is no `Iterator<T>` can do more with the body than a generator can: keep it, and call it when the loop is over. So what the body assigns to is then [given away](narrowing.md#functions-and-defer), as with an arrow function.
+An iterator is [a function that takes the loop's body](../package/prelude.md): `Iterator<T>` is a type for `fn(yield: fn(T) bool)`. So any function of this form can be gone through, and two parameters of `yield` give two names. A function that is no `Iterator<T>` can do more with the body than a generator can: keep it, and call it when the loop is over. So what the body assigns to is then [given away](losing.md#functions-and-defer), as with an arrow function.
 
 {{check stmts-names}}
 | In a function | Names and types |
@@ -254,6 +255,7 @@ labelled(s):
 
 ofSelect(s):
     out <- wayOut(s, none)
+    changedByCall()
     from <- here.paths
     for c in s.cases:
         here.paths <- from
@@ -392,7 +394,7 @@ throughOption(n):
             or ArrowFn)
 ```
 
-The block of a `defer` is like the body of a function without a result. `return;` ends the block and nothing else, `return 5;` in it has nobody to give the 5 to, and a `yield` comes too late for whoever goes through the values. So `here.fn` is another record while the block is looked at. The block runs when everything else is done. So [nothing that a test has shown](narrowing.md#functions-and-defer) holds in it, and `setAside` and `takeBack` see to that.
+The block of a `defer` is like the body of a function without a result. `return;` ends the block and nothing else, `return 5;` in it has nobody to give the 5 to, and a `yield` comes too late for whoever goes through the values. So `here.fn` is another record while the block is looked at. The block runs when everything else is done. So [nothing that a test has shown](losing.md#functions-and-defer) holds in it, and `setAside` and `takeBack` see to that.
 
 {{check stmts-says}}
 | In a function | What the checker says |

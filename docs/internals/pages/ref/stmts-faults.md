@@ -121,6 +121,7 @@ The compiler of today ends narrowing in fewer places. Each of these programs is 
 | `fn main() { val a = &N(v: 1, next: Some(&N(v: 2))); if a.next != None { a \|> cut; _ = a.next.v; } }` | a call by `\|>` |
 | `` fn main() { val a = &N(v: 1, next: Some(&N(v: 2))); val w = W(n: a); if a.next != None { val s = `${w}`; _ = (s, a.next.v); } } `` | the method `string` in a template |
 | `fn main() { val a = &N(v: 1, next: Some(&N(v: 2))); val w = W(n: a); if a.next != None { echo w; _ = a.next.v; } }` | the same in `echo` |
+| `fn main() { val a = &N(v: 1, next: Some(&N(v: 2))); val w = W(n: a); if a.next != None { val z = echo w; _ = (z, a.next.v); } }` | and in an `echo` that is a value |
 | `fn main() { val a = &N(v: 1, next: Some(&N(v: 2))); for x in gives(a) { a.next = None; _ = x; } }` | what runs at a `yield` in `gives` |
 | `fn main() { val a = &N(v: 1, next: Some(&N(v: 2))); val it = cuts(a); var t = 0; if a.next != None { for x in it { t += x + a.next.v; } } }` | what an iterator does |
 | `fn main() { G = Some(&N(v: 1)); if G != None { drop(); _ = G.v; } }` | that every function reaches `G` |
@@ -140,6 +141,7 @@ The compiler of today ends narrowing in fewer places. Each of these programs is 
 | `fn main() { var p: ?*N = Some(&N(v: 1)); val g = () => { p.wipe(); }; if p != None { g(); _ = p.v; } }` | a method with `&self` on an `Option` |
 | `fn main() { var u: *N \| string = &N(v: 1); val g = () => { u = "s"; true }; if u is *N && g() { val q: *N = u; _ = q.v; } }` | that a union can change between the test and the copy |
 | `fn make() { var p: ?*N = Some(&N(v: 1)); work.send(() => { if p != None { ready.send(1); _ = go.receive(); _ = p.v; } }); _ = ready.receive(); p = None; go.send(1); } fn main() { _ = sync.spawnVoid(make); if val Some(f) = work.receive() { f(); } }` | that a function can wait in another task |
+| `fn main() { G = Some(&N(v: 1)); _ = sync.spawnVoid(() => { ready.send(0); drop(); ready.send(1); }); if G != None { for v in ready { if v == 1 { _ = G.v; } } } }` | that another task runs while a loop waits for a channel |
 
 `N` has the fields `v: int` and `next: ?*N`, and `G` is a variable of the package. `ready`, `go` and `work` are channels. The others do harm, as their names say:
 
@@ -226,7 +228,7 @@ gloss run x.gl
 - `match n { 1 if { save(); c } => … }`, a guard with a block, stops the compiler with an internal error, "an expression not written yet". So does `if true && { save(); p == None } && q != None { }`, with "bad conversion to untyped".
 - `L: if c { break L; }` stops it too. In front of a block, a loop or a `match` the label works.
 - `var a, b = same((1, 2));` of a package, with a generic `same`, is refused by the back end: "assignment mismatch: 2 variables but same returns 1 value".
-- The body of a loop over a function runs again if that function calls it once more, also while it is running, and when the loop is over. Go stops such a program with a panic. The rules of these pages [allow for it](../stmts/narrowing.md#functions-and-defer).
+- The body of a loop over a function runs again if that function calls it once more, also while it is running, and when the loop is over. Go stops such a program with a panic. The rules of these pages [allow for it](../stmts/losing.md#functions-and-defer).
 - `if u is int { u = 5; }` changes only [the copy](../stmts/narrowing.md#a-member-of-a-union), which is no fault of the checker's steps, and still hardly what the author wants.
 
 ```run | A panic is recovered, and the function has no result to return. It should panic again.
