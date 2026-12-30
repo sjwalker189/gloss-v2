@@ -48,6 +48,9 @@ pub struct Unit {
 	// (GlossDefault_f_p), for other packages to call: each one's
 	// expression and its file's index.
 	defaultFuncs: Map<*types.Func, (ast.Expr, int)>,
+	// Those that return another package's: the default of a method got from
+	// an interface there.
+	defaultCalls: Map<*types.Func, (*types.Func, check.DefaultStub)>,
 	// Each file's hoisting sites, by position (hoistSites).
 	hoistAt: List<List<u32>>,
 	// The uses of each file, by position (refs).
@@ -73,7 +76,7 @@ pub fn writeUnitTo(pkg: *types.Package, info: check.Info, dir: string, w: io.Wri
 	defer {
 		types.CurrentPkg = savedCur;
 	}
-	val u = &Unit(info: info, tails: {}, decls: {}, inits: [], fieldDefaults: {}, defaultFuncs: {}, paths: {}, dirs: Directives(flags: {}, linknames: {}, cgo: []));
+	val u = &Unit(info: info, tails: {}, decls: {}, inits: [], fieldDefaults: {}, defaultFuncs: {}, defaultCalls: {}, paths: {}, dirs: Directives(flags: {}, linknames: {}, cgo: []));
 	for i, f in info.files {
 		for d in f.root.decls() {
 			u.collect(pkg, d, i);
@@ -397,6 +400,10 @@ fn declareDefaults(pkg: *types.Package, u: *Unit) {
 // another package makes each time it leaves the parameter out.
 fn defaultConsts(pkg: *types.Package, u: *Unit) {
 	for f, d in u.decls {
+		// (An interface's method's are below: its function is given all.)
+		if strings.hasPrefix(f.name, "GlossIfaceDefault_") {
+			continue;
+		}
 		val fd, file = d;
 		val ps = fd.params();
 		// (The function of an extension method, or of an interface's method
@@ -412,31 +419,68 @@ fn defaultConsts(pkg: *types.Package, u: *Unit) {
 				if val Some(r) = f.sig.recv {
 					name = "GlossDefault_" + types.joinNames(recvTypeName(r.typ), goName(f.name, f.pub_), pv.name);
 				}
-				// A(), a type parameter's zero value: a constant
-				// GlossDefaultZero_..., which a call from another package reads
-				// as the zero value of its type argument.
-				if val Some(callee) = check.zeroDefaultCallee(dv) {
-					if check.isZeroDefault(u.info.types.get(check.nodeKey(file, callee.syntax()))) {
-						pkg.scope.insert(&types.Const(name: zeroDefaultName(name), typ: types.Bool, pkg: Some(pkg), pos: f.pos, value: constant.makeBool(true), pub_: true));
-						continue;
-					}
+				carryDefault(pkg, u, name, dv, file, pv.typ, f.pos);
+			}
+		}
+	}
+	// Those of interfaces' methods, and of the methods types got from them.
+	for name, d in u.info.ifaceDefaults {
+		if !strings.contains(name, "·") {
+			carryDefault(pkg, u, name, d.value, d.file, d.param.typ, u.info.files[d.file].pos(d.value.syntax().start()));
+		}
+	}
+	for f, stub in u.info.defaultStubs {
+		val r = must(f.sig.recv);
+		for p in f.sig.params {
+			val from = match p.defaultPkg {
+				Some(k) => k,
+				None => continue,
+			};
+			val name = "GlossDefault_" + types.joinNames(recvTypeName(r.typ), goName(f.name, f.pub_), p.name);
+			if from == pkg {
+				if val Some(d) = u.info.ifaceDefaults.get(p.defaultOf) {
+					carryDefault(pkg, u, name, d.value, d.file, p.typ, f.pos);
 				}
-				if val Some(tv) = u.info.types.get(check.nodeKey(file, dv.syntax())) {
-					val typ = match carriedType(tv, pv.typ) {
-						Some(t) => t,
-						None => continue,
-					};
-					match basicConst(tv.val, typ) {
-						Some(v) => pkg.scope.insert(&types.Const(name: name, typ: typ, pkg: Some(pkg), pos: f.pos, value: constOfType(v, typ), pub_: true)),
-						None => {
-							val sig = &types.Signature(tparams: [], params: [], results: [&types.Var(name: "", typ: typ, pkg: Some(pkg), pos: f.pos)], variadic: false, recv: None);
-							val df = &types.Func(name: name, sig: sig, pkg: Some(pkg), pos: f.pos, pub_: true);
-							pkg.scope.insert(df);
-							u.defaultFuncs[df] = (dv, file);
-						},
-					}
+			} else if p.zeroDefault {
+				pkg.scope.insert(&types.Const(name: zeroDefaultName(name), typ: types.Bool, pkg: Some(pkg), pos: f.pos, value: constant.makeBool(true), pub_: true));
+			} else if val Some(o) = from.scope.lookup(p.defaultOf) {
+				if val k, ok = o.(*types.Const); ok {
+					pkg.scope.insert(&types.Const(name: name, typ: k.typ, pkg: Some(pkg), pos: f.pos, value: k.value, pub_: true));
+				} else if val g, ok = o.(*types.Func); ok {
+					val df = &types.Func(name: name, sig: &types.Signature(tparams: [], params: [], results: g.sig.results, variadic: false, recv: None), pkg: Some(pkg), pos: f.pos, pub_: true);
+					pkg.scope.insert(df);
+					u.defaultCalls[df] = (g, stub);
 				}
 			}
+		}
+	}
+}
+
+// carryDefault declares name, for the default dv, in the file file, of a
+// parameter of the type t.
+fn carryDefault(pkg: *types.Package, u: *Unit, name: string, dv: ast.Expr, file: int, t: types.Type, pos: types.Pos) {
+	// A(), a type parameter's zero value: a constant
+	// GlossDefaultZero_..., which a call from another package reads as the
+	// zero value of its type argument.
+	if val Some(callee) = check.zeroDefaultCallee(dv) {
+		if check.isZeroDefault(u.info.types.get(check.nodeKey(file, callee.syntax()))) {
+			pkg.scope.insert(&types.Const(name: zeroDefaultName(name), typ: types.Bool, pkg: Some(pkg), pos: pos, value: constant.makeBool(true), pub_: true));
+			return;
+		}
+	}
+	if val Some(tv) = u.info.types.get(check.nodeKey(file, dv.syntax())) {
+		val typ = match carriedType(tv, t) {
+			Some(t) => t,
+			None => return,
+		};
+		match basicConst(tv.val, typ) {
+			Some(v) => pkg.scope.insert(&types.Const(name: name, typ: typ, pkg: Some(pkg), pos: pos, value: constOfType(v, typ), pub_: true)),
+			None => {
+				val sig = &types.Signature(tparams: [], params: [], results: [&types.Var(name: "", typ: typ, pkg: Some(pkg), pos: pos)], variadic: false, recv: None);
+				val df = &types.Func(name: name, sig: sig, pkg: Some(pkg), pos: pos, pub_: true);
+				pkg.scope.insert(df);
+				u.defaultFuncs[df] = (dv, file);
+			},
 		}
 	}
 }
@@ -785,6 +829,21 @@ impl Exporter {
 			w.e.code(stmtEnd);
 			w.e.sync(pkgbits.syncStmtsEnd);
 			b.pos(dv.syntax().end() - 1);
+			return w.e.flush();
+		}
+		if val Some((g, stub)) = u.defaultCalls.get(f) {
+			b.file = stub.file;
+			w.e.bool(true);
+			w.e.sync(pkgbits.syncStmts);
+			w.e.code(stmtReturn);
+			b.posOf(stub.at);
+			w.e.sync(pkgbits.syncMultiExpr);
+			w.e.bool(false);
+			w.e.len(1);
+			b.callFunc0(g, stub.at);
+			w.e.code(stmtEnd);
+			w.e.sync(pkgbits.syncStmtsEnd);
+			b.pos(stub.at.end() - 1);
 			return w.e.flush();
 		}
 		if val Some(stub) = u.info.defaultStubs.get(f) {
