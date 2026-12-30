@@ -4225,7 +4225,7 @@ operators:
 | `x?` | an `Option` | the `Some`'s value; on `None`, the function returns `None` |
 | `x?` | a `Result` | the `Ok`'s value; on `Err(e)`, the function returns `Err(e)` |
 | `x?.f`, `x?.m()` | an `Option` | `None` when `x` is, else `Some` of the field or call; an Option inside is not wrapped again |
-| `x ?? d` | an `Option` | the `Some`'s value, else `d`, which is evaluated only then; `d` may itself be an Option |
+| `x ?? d` | an `Option` | the `Some`'s value, else `d`, which is evaluated only then; `d` may itself be an Option, and then so is the whole |
 
 `x?` may be used only in a function that can return the failure (so not
 in the value of a package variable, or a default value):

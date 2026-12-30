@@ -245,6 +245,7 @@ The second has those that other chapters teach:
 | `find(e, called)`, `findName(n)`, `exported(p, n)`, `universe(n)` | the object of a name here, or `none`; the same for a token; the object of a package; the object of the universe | [[2.2]] |
 | `piped(e)`, `elsewhere(e, hint, called)` | the value that `_` stands for behind a `\|>`, or `none`; the operand of a node of another chapter | [[2.11]], [the first page](modes.md#down-and-up) |
 | `typeOf(e)` | the type that is written at the node | [[2.7]] |
+| `firstGives(e, t, whole)` | `whole` if the first value that the `if`, block, `loop` or `match` gives is an Option like it, and `t` if not | [[2.14]] |
 | `narrowed(e)`, `armType(e)` | the `*T` that a test has made of a `?*T`, or the type that a path of a union has in an arm of `match typeof(...)`; the same for a path of an interface or a type parameter's value; or `none` | [[2.16]] |
 | `open(t)`, `ofGeneric(x, t, at, place)` | whether `t` has a type parameter that is still to be found; the instance of a generic function | [[2.12]] |
 | `isParam(o)`, `isLocal(o)`, `constParam(o)` | whether `o` is a parameter or `self`; whether it is the `val` of a function; the type of a constant parameter, or `none` | [[2.2]] |

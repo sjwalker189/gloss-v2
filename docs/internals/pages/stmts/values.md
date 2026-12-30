@@ -166,6 +166,19 @@ In a function the type is the result, and every tail is compared with it alone. 
 | `fn f(c: bool) int { save() } fn save() {}` | `save() (no value) used as the function's result: it …` |
 | `fn f() { 1 }` | `1 is not used` |
 
+## Two types to choose from
+
+In `x ?? d` the value of `d` may be of two types: with an `x` of the type `?int` an `int`, or a `?int`. For most `d` [the operator](../operands/parts.md) can wait for the type that comes up. But `if c { None } else { Some(3) }` needs to be told a type, for `None` alone has none.
+
+So the record of such a `d` holds both types, until a value is given. The first tail that gives one is looked at with the type that it is written for: the Option for `None` and `Some(…)`, and otherwise the `int`. If an Option comes up, `type` becomes `?int`. From then on the record is like any other, and the next tail is compared with that one type. A tail that is an `if` or a `match` itself gets both types in turn. No tail is looked at twice, however deep they are.
+
+{{check stmts-gives}}
+| Expression | Expected | Type |
+| --- | --- | --- |
+| `near ?? if c { None } else { near }` | nothing | `Option<*Pen>` |
+| `near ?? match n { 1 => near, _ => None }` | nothing | `Option<*Pen>` |
+| `Some(1) ?? if c { 1 } else { 2 }` | nothing | `int` |
+
 ## An if, a block or a loop in an expression
 
 ```pseudo | A StmtExpr, that is a statement where a value belongs.
