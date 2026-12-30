@@ -148,7 +148,7 @@ typeEntries(dots):
 
 The entries are types, or parameters as in the head of a function. [`paramsNamed`](functions.md#names-or-only-types) decides it for the whole list. `...T` without a name is a `Param` too, since only a parameter can have the `...`. The parentheses belong to the `FnType` or the `TupleType`. There is no `ParamList` in a type.
 
-The parser takes names in a tuple, `(a: int, b: T)`, though a tuple has none. The checker takes them too, and does nothing with them.
+The parser takes names in a tuple, `(a: int, b: T)`, though a tuple has none. The checker refuses them, but in the results of a function and of a function type.
 
 A function type without a result ends at its `)`. In a list such as `fn(fn(), int)` the `,` after the inner `)` is no start of a type, so nothing goes wrong.
 

@@ -1355,7 +1355,8 @@ List<int> cannot be a map's key
 
 ### Tuples
 
-A tuple type `(A, B)` holds one value of each of its types, in order.
+A tuple type `(A, B)` holds one value of each of its types, in order. Its
+elements have no names; a struct's fields do.
 `(a, b)` makes one, `t.0` and `t.1` are its elements (`t.0.1` is an
 element of the tuple `t.0`), and `(a,)` is a tuple of one. A tuple is a value: assigning copies it. Tuples of
 comparable types are compared with `==`.

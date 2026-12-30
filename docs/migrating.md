@@ -662,6 +662,17 @@ it says; each is an error now, or does what docs/reference.md says.
 - **An arm of a `match`** on a union is one of its types, and `Some(x) =>` or
   `Colour.Red =>` there is an error, as a pattern `(a, b)` is where the
   value is no tuple. They failed inside the compiler.
+- **`self` outside of an `impl` block**, `fn f(self) {}`, was a function
+  without parameters. **Names in a tuple type**, `(x: int, y: int)`, were
+  forgotten: write `(int, int)`, or a struct. Both are errors.
+- **A group of declarations at the end of a body**, `if a { 1 } else { 2 }
+  var (_ = f();)`, was left out, and the value before it returned. The
+  group is the last statement: such a body has no value.
+- New: right programs that were refused. `[10, 20][i] * 2`;
+  `transmute(struct { a: i32; b: i32 }) x`; `>` and `>>` in the brackets of
+  a constant argument, `Array<int, min(n >> 1, 8)>`; `if f(loop { break 1;
+  }) {}`; variables named `map` and `chan` in parentheses; and a string with
+  a line that starts with `#cgo_`.
 - New: an enum's static functions can be called, `Colour.parse(s)`. A
   default value of a generic struct's field may be `Some(3)`, which has
   nothing of the struct's `T`. `*A | *B => ...` is an arm for two types.
