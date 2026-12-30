@@ -2802,12 +2802,17 @@ conversion `T(x)`.
 
 A pipeline into a function is that call in everything: its defaults, its
 variadic parameter, what is inferred and converted, and what must stand in
-an `unsafe` block. Only, `x` is one value, a tuple if it is a call of
-several results; its type is known before `f`'s, so that an empty list has
-none; it is evaluated first, as it is written first, also where `_` puts
-it behind other arguments, and where the `v` of `x |> v?.m(a)` is `None`;
-and the other arguments are written in order, without names and without
-`...`.
+an `unsafe` block. It differs in this:
+
+- What is piped is one value. If `pair()` has two results, `f(pair())`
+  gives `f` two arguments ([Functions](#functions)), and `pair() |> f` gives
+  it one, a tuple.
+- What is piped is evaluated first, as it is written first, also where `_`
+  puts it behind other arguments, and where the `v` of `x |> v?.m(a)` is
+  `None`.
+- Its type is known before `f`'s, so an empty list, `[] |> f`, has none.
+- The other arguments are written in order, without names and without
+  `...`.
 
 ```gloss
 import std.fmt;
@@ -2817,11 +2822,17 @@ fn clamp(lo: int, x: int, hi: int) int { min(max(x, lo), hi) }
 
 fn main() {
 	fmt.println(3 |> double |> clamp(0, _, 5), [1, 2] |> _.map(double) |> _.collect());
+	fmt.println(pair());
+	pair() |> fmt.println;
 }
+
+fn pair() (int, int) { (1, 2) }
 ```
 
 ```output
 5 [2 4]
+1 2
+(1, 2)
 ```
 
 ### Tracing and placeholders
@@ -3521,8 +3532,8 @@ its value, and the function returns normally to its caller with
 whatever its named results then hold, and zero values for others;
 otherwise it returns `nil`. If a result's type has no zero value
 ([Zero values](#zero-values)), there is nothing to return, and the function
-panics again: have a variable outside of it hold the result (`val run = ()
-=> { defer { ... } result = f(); }; run();`). So does a generic function
+panics again: have a variable outside of it hold the result, as the second
+example does. So does a generic function
 whose result is of a type parameter's type, if the `recover()` is in a
 function that it defers and not in the `defer` itself. A
 panic is for a mistake in the program. A failure the program expects
@@ -3554,6 +3565,36 @@ leaving
 fine
 leaving
 recovered: runtime error: integer divide by zero
+```
+
+A panic made into a `Result`. The function that recovers is the inner one,
+which has no result:
+
+```gloss
+import std.fmt;
+
+fn guarded(f: fn() int) Result<int, string> {
+	var result: Result<int, string> = Err("did not end");
+	val run = () => {
+		defer {
+			if val problem = recover(); problem != nil {
+				result = Err(fmt.sprint(problem));
+			}
+		}
+		result = Ok(f());
+	};
+	run();
+	return result;
+}
+
+fn main() {
+	var zero = 0;
+	fmt.println(guarded(() => 7), guarded(() => 1 / zero));
+}
+```
+
+```output
+Ok(7) Err(runtime error: integer divide by zero)
 ```
 
 ## Patterns

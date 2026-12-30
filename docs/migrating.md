@@ -641,17 +641,44 @@ follows is a program that rc.3 accepted, and that then did something
 other than it says, followed a pointer to nothing, or stopped the compiler.
 No tool rewrites these: the message of each error says what to write.
 
-Compile first, and mend what is refused. Then four changes are left that a
-program may have relied on and no message tells of, for it compiles as
-before and may give other results:
+Compile first, and mend what is refused. What needs an edit most often:
+
+- `fn f(a, b: int)` is `fn f(a: int, b: int)`
+  ([The source text](#the-source-text));
+- a variable, a field or a `T()` of a type without a zero value, among
+  them `sync.Guarded`, `regex.Regex` and the other types that only the
+  library makes, needs [a value](#values-that-nothing-gave);
+- a generic container that makes a `T` from nothing does not take a `*T`:
+  let it hold and return a `?T`;
+- an arm of a `match` that ends in a function of your own that never
+  returns, `Err(e) => die(e)`, needs a
+  [value or a type](#where-a-function-ends-and-what-a-test-shows).
+
+Then these changes are left, which no message tells of. The program
+compiles as before and may give other results:
 
 - operands and arguments run [from left to right](#operands-and-calls);
 - `pair() |> fmt.println` writes one value, and `xs.push(pair())` of a
   `List<any>` pushes two;
 - a field that a struct value leaves out has
-  [its default](#values-that-nothing-gave), however the value is written;
+  [its default](#values-that-nothing-gave), however the value is written:
+  with `retries: int = 3`, `{url: u}` had 0 retries, and has 3;
 - the variables of a package are set in
-  [an order](#declarations) that knows more of what each needs.
+  [an order](#declarations) that knows more of what each needs;
+- a [union](#the-standard-library-and-what-a-program-does-as-it-runs) in
+  JSON, and in the other formats, is the value that it holds: the 1 of an
+  `int | string` was `"1"`, and is `1`;
+- and smaller ones, each of which was a fault: a
+  [constant](#types-constants-and-conversions) that a conversion cut off,
+  `&xs[1:]`, a [`Box<int>` in an arm](#patterns-and-match) for a
+  `Box<string>`, and the braces at the ends of a
+  [template](#the-standard-library-and-what-a-program-does-as-it-runs).
+
+And some programs compile, and
+[panic or return an error](#the-standard-library-and-what-a-program-does-as-it-runs)
+where they went on: `xs[:n]` with `n` beyond `len(xs)`, a function that
+recovers and has no result to give, and `json.decode` and its like of a type
+with a field that nothing can give.
 
 ### The source text
 
@@ -689,7 +716,7 @@ before and may give other results:
   `nil int`, the last of the older fields without a colon.
 - **Words written twice**, `pub pub fn` and `@open @open`, and **names of
   arguments** where they mean nothing, `int(x: 1)` and `len(s: "a")`,
-  are errors. So is `_ = nil;`, since nothing says of what type it is.
+  are errors.
 - **`fn f(a, b: int)`** is written `fn f(a: int, b: int)`, in every list of
   names with types, and **`val ( a = 1; b: int = 2 );` in a function** as `val a = 1;
   val b: int = 2;`. Both are errors that show what to write. Groups at
@@ -808,9 +835,13 @@ before and may give other results:
   `sql.Db`, `sql.Tx`, `log.Memory`, `compress.Writer`, `time.Zone`,
   `time.ZonedDateTime`, `testing.F`, `testing.B` and the prelude's `Stream`;
   and the keys, ciphers, hashes and connections of `crypto`. In `std.ui`:
-  `Signal`, `Memo`, `Key`, `Runtime` and `Owner`, and the `App`s, elements and
-  nodes. A `sync.Channel<T>` has no zero value either: `sync.Channel<T>()`
-  makes one.
+  `Signal`, `Memo`, `Key`, `Runtime` and `Owner`, `gui.Toaster`, and the
+  `App`s, elements and nodes. What holds one has no zero value either, such
+  as `x509.Certificate`, `x509.PublicKey` and `x509.PrivateKey`. A
+  `sync.Channel<T>` has none: `sync.Channel<T>()` makes one. The `pub`
+  fields of such a type are read, and set in a copy of it, as before. A test
+  that made an `http.Request` of its own to call a handler with starts an
+  `http.testServer(handler)` and asks that.
 - **`json.decode` and the other decoders** (`toml`, `csv`, `config`, `cli`)
   give an error for a type with a field that no document gives, since it is
   private or has the tag `"-"`, and that has no zero value: `at: *T`. It
@@ -823,7 +854,8 @@ before and may give other results:
   65th such variable of a function. It read as `Ok(0)`.
 - **A field left out of a struct value has its default value**, however the
   value is written. `{f: 1}`, `T(...v)` and a struct declared in a function
-  gave it the zero value of its type. A field without a zero value, `at:
+  gave it the zero value of its type. (`json.decode` still says of such a
+  field that it is missing, unless it is a `?T`.) A field without a zero value, `at:
   *int`, has to be given in `{...}` too, as in `T(...)`.
 
 ### Types, constants and conversions
@@ -882,9 +914,8 @@ before and may give other results:
   called before `f`.
 - **`a, b++`** took 1 from `a` and left `b` as it was, and is an error:
   write a statement for each. A label needs a statement after it.
-- **Assignments are counted and compared.** `a, b = 5`, `v, ok = m[k]`
-  into variables of other types, `var a, b: int = 1`, `var a, b: *int;`
-  and `yield "a", 1` where an `int` and a `string` are wanted are errors.
+- **Assignments are counted and compared.** `v, ok = m[k]` into variables of
+  other types and `var a, b: *int;` are errors.
 - **`...xs`** stands in a call, a list, a struct value or a `yield`. Elsewhere
   it failed inside the compiler, or was taken as `xs`; a conversion,
   `List<int>(...xs)`, is no such call, and takes one value. In an element, `<Div {x}>` and `<Div
@@ -913,8 +944,10 @@ before and may give other results:
 - **`Wrap(q)`**, for a struct `Wrap` of one field, is a `Wrap` with `q` in the
   field if `q` fits it, and converts a `q` with the same field otherwise. It
   was refused, or the compiler converted what it had checked as a field.
-- **An `Option` of a function** is called with `?.` only: `maybe(1)` stopped
-  the compiler. A function out of a list or a tuple has no defaults.
+- **An `Option` of a function** is no function: `maybe(1)` stopped the
+  compiler. Take the function out, `if val Some(f) = maybe { f(1) }`, or
+  write `maybe.map(f => f(1))`. A field or method that is one is called as
+  before, `x?.done(1)`. A function out of a list or a tuple has no defaults.
 - **`xs.push(g())`** of a `List<any>`, for a `g` with several results, pushes
   each of them, as every variadic function takes them. It pushed one tuple.
 - **`pair() |> fmt.println`** writes one value, `(1, 2)`: what is piped is one.
@@ -956,8 +989,11 @@ before and may give other results:
   values). `for val P = v { ... }` ends when `v` doesn't match, a `break`
   in an operand or below a label leaves its loop, and only the language's
   `panic` and `todo` and `std.os`'s `exit` and `fail` stop the program,
-  not a function called `todos`, nor one of your own that calls them:
-  write `die(e); panic("unreachable")` in an arm that has no value. A
+  not a function called `todos`, nor one of your own that calls them.
+  Write `die(e); panic("unreachable")` in an arm that has no value, or
+  `return die(e);`, and let such a function be of any type, so that it can
+  stand wherever a value is wanted: `fn die<T>(e: string) T {
+  log.error(e); os.exit(1) }` (a statement is `die<void>(e);` then). A
   function that reached its end so returned 0, or a pointer to nothing. An
   `fn(x: int) int { ... }` without its last `return` failed inside the
   compiler.
@@ -985,10 +1021,16 @@ before and may give other results:
 - **These panic now.** `xs[:n]` with `n` beyond `len(xs)`, where the
   elements have no zero value, and in a generic function where they are
   of a type parameter's type: append instead of slicing up to the capacity.
-  A function that recovers a panic and whose result has no zero value: it
-  returned a pointer to nothing. Give the result to a variable around it
-  (docs/reference.md, Panics).
-- **`cmp.or`** takes one argument at least.
+  A function that recovers a panic and whose result has no zero value, a
+  `Result` among them: it returned a pointer to nothing, or an `Ok` that no
+  one made. Give the result to a variable around it, as the second example
+  of docs/reference.md, Panics, does.
+- **`cmp.or`** takes one argument at least: `cmp.or(...xs)` of a list is
+  `cmp.or(first, ...xs)`.
+- **A union is written as the value it holds** by `json.encode` and the
+  other formats. It was the text of that value: the 1 of an `int | string`
+  was `"1"`, a struct `"{4}"` and `nil` `"nil"`. They are `1`, an object and
+  `null`. No decoder reads a union, now as before.
 - **`sync.mapAll`** in a cancelled context calls its function for the
   elements that are left, too. It returned a list with zero values for them.
 - **A template** keeps a `}` at the start of a piece, and a `\${` at the end:
