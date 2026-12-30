@@ -212,7 +212,8 @@ bitwise(op, a, b):
 
 invert(a, type):          -- ^a and ~a
     if type has a size and no sign:
-        return (greatest of type) - a
+        return bitwise(&, -a - 1,
+                       greatest of type)
     return -a - 1
 
 shift(a, left, n):
@@ -222,7 +223,7 @@ shift(a, left, n):
     return -(((a.n - 1) >> n) + 1)
 ```
 
-A digit that `ta` or `tb` does not have counts as 0. For the two bools of `neg <- na op nb` the operators mean the same as for one bit: `x &^ y` is `x and not y`. The operator `^` before one operand and `~` are the same.
+A digit that `ta` or `tb` does not have counts as 0. For the two bools of `neg <- na op nb` the operators mean the same as for one bit: `x &^ y` is `x and not y`. The operator `^` before one operand and `~` are the same. In a type without a sign `^x` is the greatest number less `x`. The box says it with `&` for the sake of an `x` that is too large for its type, which there is after an error in a declaration.
 
 A shift to the right rounds down, and a division rounds towards 0. So `-7 >> 1` is -4 and `-7 / 2` is -3.
 

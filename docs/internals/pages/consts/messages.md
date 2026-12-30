@@ -117,7 +117,7 @@ Neither way is the more exact one: the first number is 2.1279548 * 10^602059991.
 | `variable of type int` | typed, without a value, and with a place in memory: a variable, a computed constant, an element, a field. Parentheses change nothing |
 | `value of type u8` | every other one |
 
-`X` and `Y` are types by the name they have in the program, so `Small` and not `u8`; for `rune`, `byte` and the others the text is that of [[2.1]]. `T` is the basic type *under* a type. `mismatched types X and Y` has the types in the order of the source, unless a value does not fit: then the untyped one comes first.
+`X` and `Y` are types by the name they have in the program, so `Small` and not `u8`; `rune` is written `i32`, `byte` `u8` and `float` `f64`, by [[2.1]]. `T` is the basic type *under* a type. `mismatched types X and Y` has the types in the order of the source, unless a value does not fit: then the untyped one comes first.
 
 ## Every message
 
