@@ -118,7 +118,7 @@ a use of context:
     *Gloss_current()
 
 an assignment, a ++ or a --, one of whose
-        targets is context or a part of it:
+        targets is context or part of it:
     { c <- *Gloss_current()   -- a copy
       the statement, with c for context
       Gloss_setContext(&c) }

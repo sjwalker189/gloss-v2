@@ -292,7 +292,7 @@ In a program the caller does not accept the result of the second search as it is
 | --- | --- |
 | `struct C { x: int } impl C { fn area(self) int { 7 } } fn f(c: C) int { return c.Area(); }` | `write area, not Area: a method is called by the name it is declared with` |
 | `struct C { x: int } fn f(c: C) int { return c.X; }` | `write x, not X: a field is written as it is declared` |
-| `struct C { é: int } fn f(c: C) int { return c.ĩ; }` | `write é, not ĩ: a field is written as it is declared` |
+| `struct C { é: int } fn f(c: C) int { return c.ĩ; }` | `c.ĩ undefined (type sample.C has no field or method ĩ)` |
 
 The second search makes these messages possible. A first version can report that there is no such field, and leave out this section.
 

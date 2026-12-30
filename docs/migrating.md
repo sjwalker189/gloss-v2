@@ -683,6 +683,50 @@ it says; each is an error now, or does what docs/reference.md says.
   An arrow function that ends in a call of several results is one that
   gives a tuple, where one value is expected: `xs.map(s => s.cut("=")
   .unwrap(("", "")))` was a list of the first result alone.
+- **Names that clash.** Two lists that name two things, `import
+  std.math.{max}; import std.slices.{max};`, took the first. A name that
+  two `.*` imports export was the language's or the prelude's of that name,
+  if there is one. `import std.ui.gui.*` brought `Blue` as `blue` too, which
+  `gui.blue` never was: write `Blue`. The prelude's private types (`IntType`,
+  `Text`) could be named. Two type parameters, two types of one block, a
+  result and a parameter, `self` and a parameter, a parameter and a type
+  parameter, and a field and a method that are both `pub`, or both not, can
+  no longer have one name: one of them was lost without a word.
+- **`fn main` has no parameters and no result.** `fn main(a: int) int`
+  was compiled, and `a` was whatever was there.
+- **Constraints are compared by the types they list.** A function whose `N`
+  may be an `int` or an `f64` could call one that wants a string or a
+  bool. `nil` was a value of a type parameter that may be an `int` (0).
+  `interface I { Point; }` allowed every type as a constraint. A constraint
+  that lists its own parameter, `<T int | T>`, stopped the compiler.
+- **Type arguments and unions.** `int<3>`, `Box<int, 3>` for a `Box` of one
+  parameter, `any<int>`, `nil | nil` and `~int | nil` are errors; the part
+  that means nothing was dropped.
+- **Declarations with too many values,** `const A = 1, 2;`, or with too few
+  for several names, are errors, and what is declared as `_`, `fn _() {
+  ... }`, is checked.
+- **Constants.** `-9223372036854775808 / -1` was the negative number again,
+  `string(4294967361)` was `"A"`, and `-(-u16(255.0))` was 255. The first is
+  9223372036854775808, which no `int` holds, the second `"\uFFFD"` and the
+  third an error. A result beyond 2^(2^31) was no error. `1.5 * (1 << n)`
+  is an error of the checker: write `1.5 * f64(int(1) << n)`.
+- **`impl Vec<3>`** of a `Vec<N const int>` of the package gave its methods
+  to every `Vec`.
+- **A template** that begins with `}` or ends with `\${` lost that: `` `}a${x}`
+  `` was `a1`.
+- **The context.** `context.deadline++` and `context.deadline, y = a, b`
+  changed it for the callers too. They are undone when the function
+  returns, as every assignment to it is. `&context.deadline` is an error.
+- **A cycle of package variables** was not reported if the package had a
+  warning, and one of them was read before it was set.
+- New: right programs that were refused, some only with certain names of
+  types. `struct A { v: Vec<3> }` before a `struct Vec<N const int>`;
+  `struct S { a: ?*Z } type Z S;`; `struct S { e: E } enum E { Leaf,
+  Node(S) }`; generic types that hold instances of each other; `impl<T>
+  Box<T>` in a package that has a type `T`; `f32` constants just below the
+  limit; `if 2 == match n { ... } {}`; a `~Option<int>` constraint; and
+  `Some<int>` as a value.
+- `int | int` is `int`, and no type of its own.
 
 ## 14. A field's name in JSON is the name it is declared with (by hand)
 

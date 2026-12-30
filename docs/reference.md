@@ -765,7 +765,8 @@ last segment names one package per file, so importing `std.os` and
 imported in two forms. When names clash, a local beats a name imported
 by `.{ }`, which beats one imported by `.*` (a local that hides an
 imported package gets a warning), and a name that two `.*` imports
-both export is an error only where it is used.
+both export is an error only where it is used, also if the language has
+the name. Two things of one name in the lists of two `.{ }` are an error.
 
 `gloss fmt` leaves imports as they are; `glosstool imports` writes them
 one a line in three groups, a blank line between them: the standard
@@ -1013,7 +1014,9 @@ block; package-level names are in scope everywhere in the package.
 
 A block may declare a name an outer block has, and the same block may
 declare a `val` or `var` name again: the new name hides the old one
-from there on, and may have another type.
+from there on, and may have another type. A type is declared once in a
+block, and a function's parameters, named results and type parameters
+have different names.
 
 ```gloss
 import std.fmt;
@@ -1737,7 +1740,9 @@ value of a member type goes wherever the union is expected. A constant
 is of its own type's member (an `int`, for `1`) if that is one that
 can hold it, and otherwise of the first member that can. An alias of a
 union stands for its members in another; a type declared from one
-(`type U A | B;`) is a member of its own.
+(`type U A | B;`) is a member of its own. A type that is named twice is one
+member, a union of one member is that type (`int | int` is `int`), and
+`nil` alone makes no union.
 
 `v is T` reports whether the union `v` holds a `T` (or, `v is nil`,
 holds nothing). Where a test of a variable is known to have passed
@@ -1973,7 +1978,9 @@ A constant declared without a type, like a literal, is *untyped*. An
 untyped numeric constant has no size: it is exact, however large, and
 takes the type its use needs, which must be able to hold it: beside a
 `u64` it is a `u64`, which `-1` and `^7` are not (`x &^ 7` clears
-bits). Where
+bits). In `1 << n` with a variable `n` the 1 takes the type of its place
+too, which must be one of whole numbers: `f64(int(1) << n)`, not
+`f64(1 << n)`. Where
 nothing gives a type, an integer constant is an `int`, a
 floating-point one an `f64`, a character a `rune`, a string a
 `string` and a boolean a `bool`.
@@ -3545,7 +3552,9 @@ An interface may list types in its body, `interface Number { ~int |
 ~f64; }`, to name such a constraint, and may combine them with
 methods and with other interfaces. A type parameter is not a constraint,
 nor one of what an interface is made of: `<T U>` and `interface L<T> { T }`
-are errors. Package `cmp` declares `Ordered`,
+are errors. It may be one of several types that are listed, `<U int | T, T>`,
+but no parameter's list may lead back to the parameter itself, `<T int |
+T>`. `nil` is not a type, and `~int | nil` is an error. Package `cmp` declares `Ordered`,
 the types with `<`.
 
 ```gloss
@@ -4036,6 +4045,8 @@ without it being passed. Assigning to one of its fields changes it
 for the rest of that function and for everything the function calls,
 and the change is undone when the function returns, however it
 returns. A task starts with the context of the task that spawned it.
+Neither the context nor a field of it has an address: a pointer to it
+could change it for everyone.
 
 ```gloss
 import std.fmt;

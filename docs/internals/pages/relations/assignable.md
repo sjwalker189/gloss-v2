@@ -161,8 +161,9 @@ constant(v, t):
     if v.kind = UntypedNil and ms /= []:
         for m in ms:
             if assignable(v, m) /= ok:
-                return "nil is not a value"
-                    + " of " + text(t)
+                return "nil is not "
+                    + "a value of "
+                    + text(t)
                     + ", which may be "
                     + text(m)
         return ok

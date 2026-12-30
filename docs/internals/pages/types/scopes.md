@@ -106,7 +106,7 @@ The scope of a file is **inside** that of the package, and not around it. So the
 {{check types-finds}}
 | Program | Name | What the last use of the name is |
 | --- | --- | --- |
-| `import std.fmt; fn fmt() {} fn main() { fmt(); }` | `fmt` | refused: `cannot call invalid type: not a function` |
+| `import std.fmt; fn fmt() {} fn main() { fmt(); }` | `fmt` | refused: `fmt is an imported package here, and not a function: the import hides this package's own fmt in this file` |
 | `import std.text.*; fn join() int { 1 } fn main() { val x = join(); _ = x; }` | `x` | `int` |
 
 In the first program the function `fmt` cannot be called from this file. The second shows the exception. `import std.text.*` brings all names of a package, and nobody can know them all, so a name that the package declares itself goes before them. The checker reaches this by taking such names out of the file's scope again, once all files have entered their declarations. Within the imports of a file, the name of a package and a name in `.{ }` go before one of a `.*`, in whatever order they stand. A name that two `.*` bring is entered for neither, and is [an error where it is used](finding.md#if-the-name-is-not-found), also if the prelude or the language has the name: `max` of `std.slices` and of `std.math` is not the `max` of the language. If two lists `.{max}` bring two objects, the second is an error at once, "max imported twice". The same object may come twice.

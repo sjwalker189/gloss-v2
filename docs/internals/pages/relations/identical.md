@@ -266,10 +266,10 @@ sameMethods(a, b):
     us <- terms(b, 0)
     if ts = none or us = none:
         return ts = none and us = none
-    return listed(ts, us)
-        and listed(us, ts)
+    return allIn(ts, us)
+        and allIn(us, ts)
 
-listed(ts, us):
+allIn(ts, us):
     return all(listedIn(x, us)
         for x in ts)
 ```
