@@ -85,7 +85,7 @@ A term is explained in full where it first appears. This page has a short defini
 | untyped constant | | 2.9 | A constant that has a value and no type yet, and takes the type its use needs. |
 | constant folding | | 2.9 | Computing an expression of constants while the program is compiled. |
 | operand mode | mode | 2.10 | What the checker knows of an expression beside its type: a constant, a variable, a value, a type. |
-| implicit conversion | | 2.10 | A conversion that the program does not write, such as from `T` to `Option<T>`. |
+| implicit conversion | | 2.10 | A conversion that the program does not write, such as from `Shape` to `any`, or from `*T` to `?*T`. |
 | pattern | | 2.15 | What stands before the `=>` of a match arm. It says which values fit, and names their parts. |
 | exhaustive | | 2.15 | Said of a match whose arms leave no value out. |
 | narrowing | | 2.16 | Treating a variable as a smaller type after a test has shown that it is one. |

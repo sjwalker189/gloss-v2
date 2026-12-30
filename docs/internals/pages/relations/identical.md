@@ -70,6 +70,7 @@ The pseudocode of these pages is a program, and the site's check runs it: on typ
 | Written | Meaning |
 | --- | --- |
 | `a = b`, for two types | they are one record, at one address. For names, numbers and kinds it is the usual equality |
+| `a /= b`, `x <- E` | not `a = b`; the variable `x` gets the value `E` |
 | `x in xs` | one item of the list is `x`, in the same sense |
 | `t is Slice or Array` | the kind of the record. An alias is of the kind `Alias` here |
 | `none` | nothing: a field that is not set, a search without a result |
@@ -80,7 +81,7 @@ The pseudocode of these pages is a program, and the site's check runs it: on typ
 | `Slice(elem: e)` | a new record |
 | `m with sig: s` | a new record, like `m` but for the field `sig` |
 | `append x to xs` | changes the list `xs`, also for the caller who passed it on |
-| `copy(xs)` | a new list with the same items |
+| `copy(xs)`, `join(xs, s)` | a new list with the same items; the texts of a list with `s` between two |
 | `s[a:b]` | a piece of a list or a text, from `a` up to and without `b`. Without a number it goes to the end. `len` and the places in a text count bytes |
 | `lower(s)` | the text with `a` to `z` in place of `A` to `Z`. A byte that is no character of UTF-8 by itself becomes U+FFFD. That happens to a byte that was cut out of `é`, and it is a [fault](lookup.md#other-spellings) |
 | `basic(Int)` | the one record of `int`. `basic(Invalid)` is the type of what is in error. There has to be exactly one record of it, for `c = basic(Invalid)` compares addresses. If your program can have several, ask for the kind |

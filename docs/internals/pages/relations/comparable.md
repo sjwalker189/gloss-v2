@@ -200,6 +200,8 @@ noZeroIn(t, depth):
 
 `legacy` and `legacyPath` are about [the packages where a pointer may be `nil`](../ref/path-rules.md): the library, the base layer without the runtime, the back end. While one of them is checked, every type has its zero value, and types that such a package declares have it everywhere. `gloss` of a package is false if it was read from its [[export data]] and belongs to the [[base layer]]. That adds the packages of the runtime to those that `legacyPath` knows.
 
+For a union and a `Result` the answer is no: all bits zero is a value of the first member, or of the first variant. The checker does not want a program to come by it unseen, so a local variable of a union without `nil`, or of a `Result`, has to be assigned before it is read. That is a rule about the paths through a function, and [[2.16]] has it.
+
 Interfaces, functions, lists and maps are not entered. They have a zero value of their own, `nil`, whatever they may hold later.
 
 ### What the search misses
