@@ -33,9 +33,11 @@ search: What a constraint of a type parameter allows in Gloss: methods, listed t
 | `int \| string` | a `Union` | these two |
 | `*Point`, `List<T>` | the type itself | this one |
 
-Without a `~` a list of types looks like a union, and is read as one. The parser cannot know that a constraint is meant. With a `~` it can be nothing else, and all its types become terms. An interface may have a list among its methods, `interface Number { ~int | ~f64; }`, and may embed other interfaces. Then all that is written has to hold at once.
+Without a `~` a list of types looks like a union, and is read as one. The parser cannot know that a constraint is meant. With a `~` it can be nothing else, and all its types become terms. An interface may have a list among its methods, `interface Number { ~int | ~f64 }`, and may embed other interfaces. Then all that is written has to hold at once.
 
-A type parameter cannot be a constraint. `fn f<A, B A>` is refused where it is read, and the record has `any` or `Invalid` in this place.
+The list inside of an interface does not go into the `terms` of that interface. It is read as a type of its own and becomes one of the `embeddeds`. So `Number` has no terms, and one embedded `Interface` that has two. A list without `~` inside of an interface is an embedded `Union`.
+
+A type parameter cannot be a constraint. `fn f<A, B A>` is refused where it is read, and the record has `any` in this place.
 
 ## The types a constraint lists
 
@@ -123,7 +125,7 @@ needsEq(i, depth):
 
 An embedded type that is neither an interface nor a union is passed over: `interface Odd { Point; }` allows everything. Such a thing is of no use, and the checker does not refuse it.
 
-The limit of 16 is for interfaces that embed themselves, which [[2.8]] refuses. Deeper ones are taken for good, and that is wrong for a sound program with 18 interfaces in a row. Nobody writes one.
+The limit of 16 is for interfaces that embed themselves, which [[2.8]] refuses. Deeper ones are taken for good, and that is wrong for a sound program with 17 interfaces in a row, each embedding the next, and a list in the last. That list is at the depth 17. Nobody writes such a program.
 
 For `~T` with an enum in place of `T` the answer is yes only if both sides are the same declaration without arguments. The underlying types of two instances are [two records of the kind `Enum`](identical.md#the-rule), and never identical. So `Option<int>` does not satisfy `~Option<int>`. This is a fault, and harmless: the program can leave out the `~`.
 

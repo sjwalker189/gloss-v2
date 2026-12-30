@@ -101,6 +101,7 @@ Some of it is not obvious:
 - **An instance gets new arguments and nothing more.** What `Pair<A, List<A>>` is made of is not touched. That is the subject of the next section.
 - **An alias comes back unchanged.** One in whose type a parameter stands is local to a generic function as well.
 - **Whatever has parts is made anew**, even if nothing in it was replaced. So `apply` may return another record for the same type. [`identical`](identical.md) does not mind, and a comparison of addresses would.
+- **An interface comes back as another record**, `any` too. A substituted `any` allows as much as before, but it is no longer the one record of the predeclared `any`, and [`after`](#methods-with-parameters-of-their-own) sees the difference.
 - **There may be fewer arguments than parameters**, while a call is being worked out. A parameter without an argument stays.
 
 A field and a parameter keep their names, and whether they are `pub` or embedded. Of a parameter's default value only the fact is kept that there is one.
@@ -233,7 +234,7 @@ after(s, g):
     return none
 ```
 
-If the type is substituted a second time, `T := U` first and `U := int` later, the arguments that are remembered are substituted too, and the new pairs are put behind the old ones. Whoever checks the constraint of `L` applies `given` to it first, together with the arguments of the call. [[2.12]] does this. `any` in the procedure is the one record of the predeclared `any`. If all constraints are that, there is nothing to remember.
+If the type is substituted a second time, `T := U` first and `U := int` later, the arguments that are remembered are substituted too, and the new pairs are put behind the old ones. Whoever checks the constraint of `L` applies `given` to it first, together with the arguments of the call. [[2.12]] does this. `any` in the procedure is the one record of the predeclared `any`. If all constraints are that, there is nothing to remember. An empty interface with another address is remembered, which costs a record and changes no answer.
 
 The parameters of a signature, `tparams`, are kept as they are. If the substitution is one for these very parameters, as when a function is called with its arguments, the caller takes them off the result.
 
@@ -271,7 +272,15 @@ anyMentions(ts):
     return any(mentions(t) for t in ts)
 ```
 
-`Struct`, `Enum` and `Interface` give false. A struct without a name whose field has the type `T` is open in truth. It is a gap, and no program is known that suffers from it: a function that returns `struct { a: T }` as an `any` works for each `T`.
+`Struct`, `Enum` and `Interface` give false. A struct without a name whose field has the type `T` is open in truth. This is a fault. The search for instances without end leaves such a type out, and then the compiler itself has no end:
+
+```gloss-part
+fn f<T>(x: T, n: int) {
+	if n > 0 { f(struct { a: T }(a: x), n - 1); }
+}
+```
+
+With `f([x], n - 1)` in its place the checker says "instances without end". With the struct the back end makes one instance after the other and does not end. So go into the fields of a struct, and into the methods, the terms and the embedded types of an interface. An enum has always a name, and never gets here.
 
 {{check relations-answers mentions}}
 | The type | Answer |

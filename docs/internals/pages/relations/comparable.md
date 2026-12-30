@@ -107,7 +107,7 @@ The compiler [[stores such a variant behind a pointer => 2.8]], and here it is a
 
 For structs and tuples it is enough to look for the same record. For an enum the question is whether an *identical* type is in `seen`. In `enum Tree<A> { Leaf(A), Two(Tree<A>) }`, each time the fields of `Tree<int>` are worked out, a new record of `Tree<int>` is made for the field.
 
-The limit of 400 is for types that grow: `struct Grow<A> { next: ?Grow<List<A>> }` contains a larger one of its kind, and that a larger one still. This is an error, and [[2.8]] finds it. But the search can come here first, and has to end. The number is a guess. A sound type with more than 400 structs, tuples and enums in it is cut off there as well: the search calls it comparable whatever comes after them.
+The limit of 400 is for types that grow: `struct Grow<A> { next: ?Grow<List<A>> }` contains a larger one of its kind, and that a larger one still. This is an error, and [[2.8]] finds it. But the search can come here first, and has to end. The number is a guess. A sound type with more than 400 structs, tuples and enums in it is cut off there as well: every struct, array, tuple and enum that comes after them counts as comparable, whatever is in it. Other parts are still looked at, so a list that stands directly after them is found.
 
 ### Type parameters
 
@@ -198,7 +198,7 @@ noZeroIn(t, depth):
     return false
 ```
 
-`legacy` and `legacyPath` are about [packages that came from Go](../ref/path-rules.md). While one of them is checked, every type has its zero value, and types that such a package declares have it everywhere. `gloss` of a package is false if it was read from its [[export data]] and belongs to the [[base layer]]. That adds the packages of the runtime to those that `legacyPath` knows.
+`legacy` and `legacyPath` are about [the packages where a pointer may be `nil`](../ref/path-rules.md): the library, the base layer without the runtime, the back end. While one of them is checked, every type has its zero value, and types that such a package declares have it everywhere. `gloss` of a package is false if it was read from its [[export data]] and belongs to the [[base layer]]. That adds the packages of the runtime to those that `legacyPath` knows.
 
 Interfaces, functions, lists and maps are not entered. They have a zero value of their own, `nil`, whatever they may hold later.
 
@@ -210,7 +210,7 @@ Interfaces, functions, lists and maps are not entered. They have a zero value of
 | `enum E { A(p: *int), B } fn main() { var e: E; match e { A(p) => println(*p), B => {} } }` | runtime error: invalid memory address or nil pointer dereference |
 | `struct A { p: *int } struct B { a: A } struct C { b: B } struct D { c: C } struct E { d: D } struct F { e: E } struct G { f: F } struct H { g: G } struct I { h: H } struct J { i: I } struct K { j: J } fn main() { var k: K; println(*k.j.i.h.g.f.e.d.c.b.a.p); }` | runtime error: invalid memory address or nil pointer dereference |
 
-Both programs are accepted, and both should be refused. The first is an enum whose first variant holds a pointer: its zero value is that variant with an address 0 in it. The second has a pointer inside of eleven structs. The depth 10 is there to end the search in a struct that contains itself, which is an error that may not be reported yet. An implementation that keeps a list of the types it is in, as the search for `==` does, needs no such number. For an enum it should look into the first variant, or into the one that is marked `@default`.
+Both programs are accepted, and both should be refused. The first is an enum whose first variant holds a pointer: its zero value is that variant with an address 0 in it. The second has a pointer inside of eleven structs. The depth 10 is there to end the search in a struct that contains itself, which is an error that may not be reported yet. An implementation that keeps a list of the types it is in, as the search for `==` does, needs no such number. For an enum it should look into the first variant. The mark `@default` changes nothing here: it names the variant that `E()` makes, and `var e: E;` is the first variant all the same.
 
 ## What it costs, and what can wait
 
@@ -220,4 +220,4 @@ A first version can do without `strict` until it has generic functions. It canno
 
 ## How to test your own
 
-For `withoutEq` a program with `a == b` for two parameters of the type shows the part in the message, and a program with `var x: T;` in a function decides about the zero value. Test types that contain themselves by way of a pointer, of an enum, of a generic enum, and a tuple of more than 400 different structs with a list at the end.
+For `withoutEq` a program with `a == b` for two parameters of the type shows the part in the message, and a program with `var x: T;` in a function decides about the zero value. Test types that contain themselves by way of a pointer, of an enum, of a generic enum, and a tuple of more than 400 different structs with one at the end that holds a list.

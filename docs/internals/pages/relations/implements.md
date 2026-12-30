@@ -28,7 +28,7 @@ What comes in is a type `v` and an interface `t`. What goes out is `ok` or the r
 
 An interface may be a [[constraint]] too, with a list of types or the word `comparable`. `implements` asks about those first, and [the next page](typesets.md#one-type-among-the-listed) has that part. What is left is to look at the methods, in the order of [`allOf`](lookup.md#the-search):
 
-```pseudo | Whether v has all methods of the interface t, whose underlying type is i. hasMethod is about one of them.
+```pseudo | Whether v has all methods of the interface t, whose underlying type is i. hasMethod is about one of them. The questions that it asks about names, sameName, shown, own and upper, stand further below.
 hasMethods(v, t, i):
     for m in allOf(i):
         r <- hasMethod(v, t, m)
@@ -84,7 +84,7 @@ Each condition stands for a mistake that a program can make:
 | the method is there | a call through the interface would have no function to go to |
 | it has the name that was declared | see [below](#which-names-are-the-same) |
 | the types of the parameters are [identical](identical.md), and those of the results | the caller would put the arguments where the function does not look for them. Assignable is not enough, for nobody converts anything on the way |
-| both are `pub`, or neither is | the program and the runtime would not find the method: a `pub` method is stored under another name |
+| both are `pub`, or neither is | the program and the runtime would not find the method: a `pub` method is stored under another name. [Below](#whether-the-method-of-an-interface-is-pub) is when that of an interface is |
 | a method with `&self` is there only for a pointer | the interface holds a copy of the value, and the method would change the copy |
 
 The last condition has three exceptions. `v` may be a pointer. It may be an interface, whose methods are called through what it holds. Or the method may be that of an embedded field, and a pointer was on the way to it. If the *interface* has written `&self` in a method, that asks for nothing: a type whose method takes `self` implements it too.
@@ -104,6 +104,26 @@ static(v):
 ```
 
 The methods of `List<int>` or `Option<int>` are functions that the compiler calls by their names. They have no entry in the type's [[descriptor => 3.39]], so a call through an interface could not find them. The checker says that the method is missing. The types of the prelude without parameters, and all types of other packages, have such entries.
+
+### Whether the method of an interface is `pub`
+
+The record of an interface's method has a `pub` like any other, and it does not always say what stands before the method:
+
+| Where the method stands | `pub` of the record |
+| --- | --- |
+| in `interface I { ... }` | whether `pub` stands before the method |
+| in `pub interface I { ... }` | true |
+| in an interface without a name, `interface { fn area(self) f64; }` as a type | true |
+
+So a private method never fits an interface without a name, though nothing in it says `pub`:
+
+{{check diagnostics}}
+| The program | What the checker says |
+| --- | --- |
+| `struct C { x: int } impl C { fn a(self) int { 1 } } fn f(x: interface { fn a(self) int; }) {} fn g(c: C) { f(c); }` | `method a must be pub, as interface { a() int }'s is` |
+| `struct C { x: int } impl C { fn a(self) int { 1 } } pub interface I { fn a(self) int; } fn g(c: C) I { return c; }` | `method a must be pub, as` |
+| `struct C { x: int } impl C { pub fn a(self) int { 1 } } interface I { fn a(self) int; } fn g(c: C) I { return c; }` | `make both pub, or neither` |
+| `struct C { x: int } impl C { pub fn a(self) int { 1 } } interface I { pub fn a(self) int; } fn g(c: C) I { return c; }` | accepted |
 
 ## Finding the method
 
@@ -125,7 +145,7 @@ exactMethod(v, name, depth):
         ?? first(m for m in ms
             if m.name = name)
     if m /= none:
-        return Found(method: m,
+        return Method(method: m,
             pointer: via)
     u <- under(b)
     if u is not Struct: return none
@@ -134,7 +154,7 @@ exactMethod(v, name, depth):
             r <- exactMethod(f.typ, name,
                 depth + 1)
             if r /= none:
-                return Found(
+                return Method(
                     method: r.method,
                     pointer: r.pointer
                         or via)
@@ -154,13 +174,13 @@ If there is no such method, the search goes on with other spellings, as that for
 ```pseudo | The method of v that the method m of an interface asks for. The result may have another name than m: sameName, below, decides whether it is the one.
 methodFor(v, m):
     if m.goName /= "":
-        r <- method(v, m.goName)
+        r <- findMethod(v, m.goName)
         if r /= none
                 and sameName(r.method, m):
             return r
-    return method(v, m.name)
+    return findMethod(v, m.name)
 
-method(v, name):
+findMethod(v, name):
     return exactMethod(v, name, 0)
         ?? otherMethod(v, name, 0)
 
@@ -177,7 +197,7 @@ otherMethod(v, name, depth):
             if fold(m.name, name) or
             norm(m.name) = norm(name))
     if m /= none:
-        return Found(method: m,
+        return Method(method: m,
             pointer: via)
     u <- under(b)
     if u is not Struct: return none
@@ -186,7 +206,7 @@ otherMethod(v, name, depth):
             r <- otherMethod(f.typ, name,
                 depth + 1)
             if r /= none:
-                return Found(
+                return Method(
                     method: r.method,
                     pointer: r.pointer
                         or via)
@@ -251,7 +271,7 @@ shown(m):
     return lower(m.name[:1]) + m.name[1:]
 ```
 
-`goNamedPath`, `shrunkPath` and `basePath` ask about [the path of a package](../ref/path-rules.md), and that page has the functions. `asDeclared` is true for the methods of ordinary code, which are called as they were declared. The two prefixes belong to helpers of the prelude that the compiler calls by name. `upper` says whether the method is stored with a capital letter, and `own` leaves out the packages from Go, where a capital letter may stand for either.
+`goNamedPath`, `shrunkPath` and `basePath` ask about [the path of a package](../ref/path-rules.md), and that page has the functions. `asDeclared` is true for the methods of ordinary code, which are called as they were declared. The two prefixes belong to helpers of the prelude that the compiler calls by name. `upper` says whether the method is stored with a capital letter, and `own` leaves out the packages from Go, where a capital letter may stand for either. `shown` changes the first byte alone, as [`fold`](lookup.md#other-spellings) does, which would spoil a name like `É`. It does so only for packages with Go's names, and none of them has such a method.
 
 {{check relations-answers implements}}
 | The type | The interface | Answer |

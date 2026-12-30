@@ -80,12 +80,36 @@ The pseudocode of these pages is a program, and the site's check runs it: on typ
 | `Slice(elem: e)` | a new record |
 | `m with sig: s` | a new record, like `m` but for the field `sig` |
 | `append x to xs` | changes the list `xs`, also for the caller who passed it on |
-| `s[a:b]` | a piece of a list or a text, from `a` up to and without `b`. Without a number it goes to the end |
-| `basic(Int)` | the one record of `int`. `basic(Invalid)` is the type of what is in error |
+| `copy(xs)` | a new list with the same items |
+| `s[a:b]` | a piece of a list or a text, from `a` up to and without `b`. Without a number it goes to the end. `len` and the places in a text count bytes |
+| `lower(s)` | the text with `a` to `z` in place of `A` to `Z`. A byte that is no character of UTF-8 by itself becomes U+FFFD. That happens to a byte that was cut out of `é`, and it is a [fault](lookup.md#other-spellings) |
+| `basic(Int)` | the one record of `int`. `basic(Invalid)` is the type of what is in error. There has to be exactly one record of it, for `c = basic(Invalid)` compares addresses. If your program can have several, ask for the kind |
+| `any`, for a type | the one record of the predeclared `any`. Another interface with nothing in it is not that record |
 | `text(t)` | the type as messages write it: [[2.1]] |
 | `return a, b` | gives two values, and `x, y <- f()` takes them |
+| `legacyPath(p)`, `goNamedPath(p)`, `shrunkPath(p)`, `basePath(p)` | the questions about the path of a package that [the page on paths](../ref/path-rules.md#kinds-of-packages) calls `isLegacyPkg`, `isGoNamedPkg`, `isShrunkPkg` and `isBasePkg` |
+| `legacy`, `current` | what is true while a package is checked: `legacyPath` of its path, and the package itself |
 
 `and` and `or` stop as soon as the answer is clear, and so do `any`, `all` and `first`. Texts are compared byte by byte.
+
+## The order to write them in
+
+The seven pages follow the questions, and each question needs answers from pages after it: `assignable` cannot be finished without `implements`. A program is written in this order. Each step calls only what it has itself and what the steps before it have. The small procedures beside those that are named belong to the first step that calls them.
+
+{{check relations-order}}
+| Step | Procedures | Page |
+| --- | --- | --- |
+| 1 | `identical`, `norm`, `default` | this one |
+| 2 | `apply`, `instance`, `under`, `methods`, `mentions` | [Substitution and instances](instances.md) |
+| 3 | `named`, `param`, `isMember`, `optionPointer` | [Whether a value fits](assignable.md#the-rules-in-their-order) |
+| 4 | `members` | [Constraints](typesets.md#the-types-a-constraint-lists) |
+| 5 | `allOf`, `lookup` | [What a name after a dot means](lookup.md) |
+| 6 | `methodFor`, `hasMethods` | [Implementing an interface](implements.md) |
+| 7 | `withoutEq`, `hasEq`, `comparable`, `noZero` | [`==` and the zero value](comparable.md) |
+| 8 | `implements` | [Constraints](typesets.md#one-type-among-the-listed) |
+| 9 | `assignable` | [Whether a value fits](assignable.md) |
+| 10 | `satisfies` | [Constraints](typesets.md) |
+| 11 | `withTag`, which no other needs | [Names of fields](implements.md#names-of-fields-in-the-running-program) |
 
 ## The rule
 
@@ -242,7 +266,7 @@ Compare the last two procedures with what a struct and an interface consist of. 
 | `struct { url: int }` | `struct { URL: int }` | yes |
 | `struct { x: int }` | `struct { pub x: int }` | yes |
 
-The first two are faults. The embedded interfaces are not compared, and of the types that a constraint lists only the number is. The back end has [a rule of its own](../backtypes/identity.md) which has no such gaps. A program that makes use of the first or the second row passes the checker and is refused by the back end, with a message about types that the program does not name. No harm comes of that but a bad message. For [constraints](typesets.md#what-a-parameter-may-be) there is no second look, and there it does harm. An implementation that compares the embedded interfaces and the terms too, each in order, refuses only programs that are wrong.
+All three are faults. The embedded interfaces are not compared, and of the types that a constraint lists only the number is. A name counts in its normal form, and `pub` not at all. The back end has [a rule of its own](../backtypes/identity.md) which has no such gaps. A program that gives a list of the one type where a list of the other is expected passes the checker and is refused by the back end, with a message about types that the program does not name. No harm comes of that but a bad message. For [constraints](typesets.md#what-a-parameter-may-be) there is no second look, and there it does harm. An implementation that compares the embedded interfaces and the terms too, each in order, and the `pub` of fields, refuses only programs that are wrong.
 
 The normal form of names is needed for the packages from Go. In a program it can only do harm.
 
@@ -293,6 +317,6 @@ To ask the compiler, let a program decide. This one is accepted if and only if `
 fn same(x: List<A>) List<B> { return x; }
 ```
 
-For the first two rows of the last table, only the front end accepts it. `gloss build` shows the messages of both ends, and those of the front end begin with "cannot use x (variable of type".
+For the rows of the [table of faults](#where-the-rule-says-yes-too-often), only the front end accepts it. `gloss build` shows the messages of both ends, and those of the front end begin with "cannot use x (variable of type".
 
 The site's check asks the pseudocode of the pages in this chapter and the next two, and the compiler's functions, the same questions. It does so for all pairs of types in some fifty sets that are made at random, in one set where the types differ in one respect each, and in some packages of the library.

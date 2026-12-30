@@ -41,7 +41,14 @@ A method is a record of its own, called `Func` in the source:
 | --- | --- | --- |
 | `Func` | `scale` of `Point` | `name`, `sig`, `pkg`, `pub`, `mut`, `goName` |
 
-`sig` is its type, without the receiver. `mut` says that it was declared with `&self`. `pkg` is the package that it was declared in. `goName` is a text only for a method that was read from the [[export data]] of another package: the name that it has there. In export data `pub fn next` is called `Next`, a private `next` is `next`, and a method that was declared as `Next` is `Next~`. [The next page](implements.md#which-names-are-the-same) comes back to that.
+Lookup gives one of two records that the pseudocode makes for itself, or `none`:
+
+| Record | Fields |
+| --- | --- |
+| `Field` | `field`: the record of the field; `pointer`: whether a pointer was taken off on the way |
+| `Method` | `method`: the `Func`; `pointer`: the same |
+
+Of a `Func`, `sig` is its type, without the receiver. `mut` says that it was declared with `&self`. `pkg` is the package that it was declared in. `goName` is a text only for a method that was read from the [[export data]] of another package: the name that it has there. In export data `pub fn next` is called `Next`, a private `next` is `next`, and a method that was declared as `Next` is `Next~`. [The next page](implements.md#which-names-are-the-same) comes back to that.
 
 Lookup does not ask whether the name may be used. A private field of another package is found, and [[the caller => 2.10]] refuses it with a message that says so. It would be a poor message that there is no such field.
 
@@ -56,15 +63,15 @@ lookup(t, name):
 
 base(t):
     b <- unalias(t)
-    p <- under(b)
-    if p is Pointer and b is not Named:
-        return unalias(p.elem), true
+    u <- under(b)
+    if u is Pointer and b is not Named:
+        return unalias(u.elem), true
     return b, false
 ```
 
 Only one is taken off: `**Point` has no field `x`. And only a pointer *without a name* is. In `type Ref *Point` the program has made a new type, with methods of its own or none, and `Ref` has no `x`. A type parameter that stands for a pointer has one taken off as well, for its underlying type is the pointer.
 
-Methods with `self` and those with `&self` are found alike, whether `x` is a pointer or not. If `x` is a `Point` and the method needs `&self`, the compiler takes the address of `x`, and `x` has to be a variable that may change. That too is for the caller to decide: "cannot call &self method set on S(a: 1): it isn't a variable".
+Methods with `self` and those with `&self` are found alike, whether `x` is a pointer or not. If `x` is a `Point` and the method needs `&self`, the compiler takes the address of `x`. What happens if `x` is no variable is for the caller to decide too. For a method without a result it says "cannot call &self method set on S(a: 1): it isn't a variable", for such a call would do nothing. One with a result is called, on a copy.
 
 ## The search
 
@@ -182,7 +189,7 @@ privateField(t, name, depth):
 | --- | --- | --- |
 | `Counter` | `count` | field count: int |
 
-This answer is not yet the last word. The caller knows more: whether the name is called. In `x.count()` it asks once more, for a method alone, with [`method`](implements.md#finding-the-method), and takes it if the method is `pub` and the field is not, or if the field is no function. Without a call it prefers the field, whatever lookup said. So a program sees one simple rule: **`x.count` is the field, and `x.count()` the method.** Only a field that is a function is called itself, if the method is not `pub` or both are. [[2.10]] has the lines.
+This answer is not yet the last word. The caller knows more: whether the name is called. In `x.count()` it asks once more, for a method alone, with [`findMethod`](implements.md#finding-the-method), and takes it if the method is `pub` and the field is not, or if the field is no function. Without a call it prefers the field, whatever lookup said. So a program sees one simple rule: **`x.count` is the field, and `x.count()` the method**, also if the field is a function. [[2.10]] has the lines.
 
 With the field and the method both private, or both `pub`, there is a clash that only the back end finds. It says "ambiguous selector self.count", and names no line of the program. A front end should refuse the declaration.
 
@@ -196,7 +203,7 @@ The part of the procedure about `basePath` is for packages that keep Go's names.
 
 The code that was translated from Go is one half in Go's spelling and the other half in Gloss's. A struct has a field `Name` that a package written later calls `name`. So if no name fits exactly, the search is made again, for a name that is *like* the one that is written:
 
-- `fold` allows the first letter to be a capital or not: `Next` for `next`.
+- `fold` allows the first letter to be a capital or not: `Next` for `next`. It compares the first *byte*, and that is a fault: `é` and `ĩ` have two bytes each, and differ in the first only. Neither of these bytes is a character, `lower` makes U+FFFD of both, and so the one name is found for the other. A program sees that in a message, "write é, not ĩ". Compare the first byte in both cases only if it is a letter of ASCII.
 - [`norm`](identical.md#fields-and-methods) allows more: `URLPath` for `urlPath`, `pub_` for `pub`.
 
 ```pseudo | The second search. It has the same steps, and other preferences.
@@ -276,7 +283,16 @@ pubField(t, name, depth):
 
 The order in which things are preferred differs from the first search. A `pub` method comes first, then a `pub` field, then any method, and then the fields of the struct in three passes: exactly, by the first letter, by the normal form. A method that is only like the name by its normal form comes last of all. Each of these preferences is there because of a type in which two members differ only in their spelling, such as the field `ResolveMissingImports` beside a method `resolveMissingImports`. No principle is behind them.
 
-In a program the caller does not accept the result of the second search as it is. If the name found is not the one written, it reports "write area, not Area: a name is written as it is declared". The second search makes this message possible. A first version can report that there is no such field, and leave out this section.
+In a program the caller does not accept the result of the second search as it is. If the name found is not the one written, it reports that:
+
+{{check diagnostics}}
+| The program | What the checker says |
+| --- | --- |
+| `struct C { x: int } impl C { fn area(self) int { 7 } } fn f(c: C) int { return c.Area(); }` | `write area, not Area: a method is called by the name it is declared with` |
+| `struct C { x: int } fn f(c: C) int { return c.X; }` | `write x, not X: a field is written as it is declared` |
+| `struct C { é: int } fn f(c: C) int { return c.ĩ; }` | `write é, not ĩ: a field is written as it is declared` |
+
+The second search makes these messages possible. A first version can report that there is no such field, and leave out this section.
 
 ## What it costs
 

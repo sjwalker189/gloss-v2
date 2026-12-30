@@ -215,7 +215,7 @@ fits(from, to):
 
 For a union it is the other way round. A union is one type that holds any of its members, so one that takes the constant is enough. Which of them it becomes, if several do, is a question of the value and belongs to [[2.9]].
 
-The `legacy` in the procedure is true while a package is checked whose code came from Go: [the page on paths](../ref/path-rules.md) has the function that decides it, by the package's path. There a pointer may be `nil`, and constants are given to type parameters that may be any type. In a program it is false.
+The `legacy` in the procedure is true while a package of the library or of the back end is checked, for much of their code came from Go: [the page on paths](../ref/path-rules.md) has `isLegacyPkg`, which decides it. There a pointer may be `nil`, and constants are given to type parameters that may be any type. In a program it is false.
 
 ```pseudo | nil, where t is expected.
 nilTo(t):

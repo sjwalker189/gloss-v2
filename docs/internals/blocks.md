@@ -112,6 +112,7 @@ is held to is in the last column.
 | `relations-kinds` | check | the kinds of the checker's records, and their fields | the source; the pseudocode reads no others |
 | `relations-misses` | check | a program that the compiler accepts and should not, and how it ends | the program is run |
 | `relations-tags` | check | a field as it is declared, and its notes | the compiler's function, and the pseudocode |
+| `relations-order` | check | the steps in which the procedures of 2.3 to 2.5 can be written: none calls one of a later step, and each belongs to one | the pseudocode |
 | `relations-declared` | directive | `{{relations-declared NAME... \| CAPTION}}`: declarations of `running/relations.gl` | the file |
 | `relations-steps` | fence | `relations-steps QUESTION PROCEDURE...`: the calls of these procedures while the question about the types in the body is answered | the pseudocode, run |
 | `regalloc` | directive | the steps of the second allocator for a function: see `gen/regallocshow.gl` | the second allocator, which is held to the compiler's |
