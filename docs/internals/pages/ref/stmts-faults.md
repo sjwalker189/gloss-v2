@@ -195,7 +195,7 @@ In all five `a` becomes 0. With a pointer in the place of the `int` the program 
 
 ## Behind the checker
 
-Four faults showed up beside these, in later stages. The checker is right to accept the programs.
+Six faults showed up beside these, in later stages. The checker is right to accept the programs.
 
 ```run | Operands are evaluated from left to right, says the language. `p.v` is 1 when its turn comes, so the program should print 2.
 cat >x.gl <<'END'
@@ -223,6 +223,37 @@ gloss run x.gl
 ```
 
 - `a.next.v + grow(a)` follows a pointer to nothing for this reason, if `grow` cuts the list.
-- `L: if c { break L; }` stops the compiler with an internal error. In front of a block, a loop or a `match` the label works.
+- `match n { 1 if { save(); c } => … }`, a guard with a block, stops the compiler with an internal error, "an expression not written yet". So does `if true && { save(); p == None } && q != None { }`, with "bad conversion to untyped".
+- `L: if c { break L; }` stops it too. In front of a block, a loop or a `match` the label works.
 - `var a, b = same((1, 2));` of a package, with a generic `same`, is refused by the back end: "assignment mismatch: 2 variables but same returns 1 value".
+- The body of a loop over a function runs again if that function calls it once more, also while it is running, and when the loop is over. Go stops such a program with a panic. The rules of these pages [allow for it](../stmts/narrowing.md#functions-and-defer).
 - `if u is int { u = 5; }` changes only [the copy](../stmts/narrowing.md#a-member-of-a-union), which is no fault of the checker's steps, and still hardly what the author wants.
+
+```run | A panic is recovered, and the function has no result to return. It should panic again.
+cat >y.gl <<'END'
+import std.fmt;
+
+struct N {
+	v: int,
+}
+
+fn made() *N {
+	defer {
+		_ = recover();
+	}
+	panic("no");
+}
+
+fn main() {
+	defer {
+		fmt.println(recover());
+	}
+	fmt.println(made().v);
+}
+END
+gloss run y.gl
+```
+
+```output
+runtime error: invalid memory address or nil pointer dereference
+```

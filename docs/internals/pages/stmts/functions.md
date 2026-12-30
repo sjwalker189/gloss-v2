@@ -127,15 +127,15 @@ finish(b):
                 n[1])
 ```
 
-The parameters stand in the same scope as the names of the body. So `val r = 1;` in the body of `fn area(r: f64)` puts another `r` in the place of the parameter, without a message. `sig.recv` is the `self` of a method. The default values are looked at before the parameters are there, since a default cannot use one.
+The parameters stand in the same scope as the names of the body. So `val r = 1;` in the body of `fn area(r: f64)` puts another `r` in the place of the parameter, without a message. `sig.recv` is the `self` of a method. The default values are looked at before the parameters are there, since a default cannot use one. A result with a name begins with the zero value of its type. So the type has to have one, and [`needsValue`](assigned.md#which-variables) adds those of which a value of zeros would be a lie.
 
 `Tail` is the record of [the next chapter](values.md): it says where a value goes that ends a block. `tailOf(b)` is [the statement that gives a block its value](../tree/answers.md#the-tail), or `none`, and `closing(b)` its `}`. `ends(b)` says that [the end of the body is not reached](ends.md).
 
-`finish` comes when all is known. It is called for the outermost function only, and for an arrow function that stands outside of every function. An inner function shares `here.names` with the outer one. If the parser has reported something inside the body, then "missing return" and `assignedFirst` are left out: a body that was cut short says nothing about its end.
+`finish` comes when all is known. It is called for the outermost function only, and for an arrow function that stands outside of every function. An inner function shares `here.names` with the outer one. If the body has no `}`, or the parser has reported a syntax error at a place between the `{` and the `}`, then "missing return" and `assignedFirst` are left out: a body that was cut short says nothing about its end.
 
 `used(o)` says whether [the search for a name](../operands/modes.md#names) has found this object anywhere but as [the whole left side of a plain `=`](#assignment). A name `_` is never entered, and so never reported.
 
-```pseudo | The default value of the parameter p, which is number i. zeroOf(v) is true for T(), the zero value of a type parameter.
+```pseudo | The default value of the parameter p, which is number i. isZeroOf(v) is true for T(), the zero value of a type parameter.
 preset(p, sig, i):
     v <- p.defaultValue
     if p.isVariadic:
@@ -412,16 +412,16 @@ localDecl(d):
         return none
     for i from 0 to len(ns) - 1:
         if i < len(vs):
-            typed1(d, ns[i], vs[i], t,
+            typedName(d, ns[i], vs[i], t,
                 isVal)
         else:
-            empty1(d, ns[i], t, vs)
+            emptyName(d, ns[i], t, vs)
     if len(vs) not in [0, len(ns)]:
         error(ns[0], "count",
             text(len(ns)),
             text(len(vs)))
 
-typed1(d, n, v, t, isVal):
+typedName(d, n, v, t, isVal):
     if d.typ = none:
         x <- valued(v, none)
         hold(n, settled(x, v), false,
@@ -437,7 +437,7 @@ typed1(d, n, v, t, isVal):
         and staysConstant(d, code(n), t)
     hold(n, t, keep, not isVal)
 
-empty1(d, n, t, vs):
+emptyName(d, n, t, vs):
     if vs = [] and d.typ /= none:
         if noZero(t):
             if under(t) is Pointer:
@@ -634,7 +634,7 @@ An unused name is an error and no warning. The language could have it otherwise.
 
 ## Cost
 
-Each statement is entered once. The bodies of arrow functions in a [[generic call => 2.12]] are entered twice or more. The first times nothing may stay behind: names, uses, messages and `here.fn.found` are those of the last time.
+Each statement is entered once. The bodies of arrow functions in a [[generic call => 2.12]] are entered twice or more: the call has to know their types before it knows what it wants of them. Whoever only peeks takes back afterwards what the look has left. The messages, `here.names` and `here.unset` go back to the length that they had, and nothing is written into the tables of types and uses. The last look is the one with the wanted type complete, after the type arguments are found, and it leaves everything.
 
 ## What can wait
 

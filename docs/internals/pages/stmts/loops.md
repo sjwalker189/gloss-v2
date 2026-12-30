@@ -107,7 +107,8 @@ over(s):
         ofIterator(s)
         if iterated(x.type) = none:
             here.open <- here.open
-                + changesOf(s.body, s.body)
+                + changesOf(s.body,
+                    s.body)
         changedByCall()
     for i from 0 to len(ns) - 1:
         t <- basic(Invalid)
@@ -345,7 +346,7 @@ wordOf(c):
 
 `defer f(x)` calls `f` at the end of the function, with the `x` of now. `defer { ... }` runs a block then. What only makes a value runs nothing, and is refused.
 
-```pseudo | defer. inOption(f) says that the call is reached through ?.
+```pseudo | defer. throughOption(f) says that the call is reached through ?., and functionWith(ts) makes the record of a function with the results ts.
 deferred(s):
     for v in s.values: expr(v, none)
     if s.block /= none:
