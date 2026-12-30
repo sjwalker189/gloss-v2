@@ -28,7 +28,7 @@ The checker has [matched arguments and parameters](../callsch/arguments.md) and 
 | `pushes` | a call | whether it is `push` of a list, and [a statement](hoisting.md#what-has-to-go) |
 | `apart` | a method | whether it is generic itself, and so a function of its own for the back end |
 
-An argument that is only a name, `:x`, has no `value` but the `object`, and what a name has otherwise.
+An argument that is only a name, `:x`, has no `value` but the `object`, and what a name has otherwise. The name before the colon is its `label`, and `to` is then the number of the parameter or field that it goes to.
 
 ## Which kind of call
 
