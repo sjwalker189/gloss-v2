@@ -7,8 +7,10 @@ package main;
 // Chapter 2.18: the tables that the checker leaves behind, as text. The
 // site shows them, and a test of a second checker compares them.
 
+import std.cmd.glossc.ast;
 import std.cmd.glossc.check;
 import std.cmd.glossc.cst;
+import std.cmd.glossc.syntax;
 import std.cmd.glossc.types;
 import std.fmt;
 import std.text;
@@ -113,6 +115,138 @@ impl MethodsinfoWriter {
 			}
 		};
 	}
+}
+
+// methodsinfoSkipped says whether the node n of a file, an expression or a
+// type, has no entry in types: the table of the page.
+fn methodsinfoSkipped(info: *check.Info, file: int, n: cst.Node) bool {
+	val p = match n.parent() {
+		Some(p) => p,
+		None => return true,
+	};
+	val words = n.text().trim();
+	// What the last name directly in n was found to be.
+	val used = n.tokens().filter(t => t.kind() == Ident || t.kind() == TypeIdent).collect().last().andThen(t => info.uses.get(check.tokenKey(file, t)));
+	return methodsinfoUnread(n) || match n.kind() {
+		RangeExpr => true,
+		NameExpr if p.kind() == cst.NodeKind.OverloadDecl => true,
+		NameExpr if words == "_" => p.kind() != cst.NodeKind.FieldExpr,
+		NameExpr if p.kind() == cst.NodeKind.DeclareStmt => used.isNone() && p.tokens().any(t => (t.kind() == Assign || t.kind() == In) && n.start() < t.start()),
+		SpreadExpr => p.kind() == cst.NodeKind.ListExpr || p.kind() == cst.NodeKind.YieldStmt,
+		// (x |> _.f(1) is a call of its own; x |> f(1) is one of f(x, 1).)
+		CallExpr if p.kind() == cst.NodeKind.BinaryExpr => p.token(Pipe).map(t => t.start() < n.start()).unwrap(false) && !methodsinfoHole(n),
+		FnType => p.kind() == cst.NodeKind.FnLit,
+		TupleType => p.kind() == cst.NodeKind.FnDecl || p.kind() == cst.NodeKind.FnType && p.tokens().filter(t => t.kind() == RParen).any(t => t.start() < n.start()),
+		TildeType => p.kind() == cst.NodeKind.UnionType,
+		Literal if p.kind() == cst.NodeKind.GenericArgList => words == "true" || words == "false" || p.parent().map(q => q.text().trimStart().startsWith("Array")).unwrap(false),
+		NameType if words == "nil" => true,
+		NameType if words == "self" => p.kind() == cst.NodeKind.FnDecl,
+		NameType if p.kind() == cst.NodeKind.GenericArgList && used.map(o => methodsinfoConstant(o)).unwrap(false) => true,
+		NameType if p.kind() == cst.NodeKind.TypeExpr => info.types.get(check.nodeKey(file, p)).map(t => t.mode == check.Mode.Value).unwrap(false),
+		// (matches<T>: a function of the language takes the text.)
+		_ if p.kind() == cst.NodeKind.GenericArgList => p.parent().andThen(q => info.types.get(check.nodeKey(file, q))).map(t => t.mode == check.Mode.BuiltinMode).unwrap(false),
+		_ => false,
+	};
+}
+
+fn methodsinfoConstant(o: types.Object) bool {
+	return match typeof(o) {
+		*types.Const => true,
+		*types.TypeName => match typeof(o.objType()) {
+			*types.TypeParam => o.objType().(*types.TypeParam).constOf.isSome(),
+			_ => false,
+		},
+		_ => false,
+	};
+}
+
+// methodsinfoHole says whether there is a _ before the first dot of n.
+fn methodsinfoHole(n: cst.Node) bool {
+	if n.kind() == cst.NodeKind.NameExpr {
+		return n.text().trim() == "_";
+	}
+	return n.kind() != cst.NodeKind.ArgList && n.children().first().map(c => methodsinfoHole(c)).unwrap(false);
+}
+
+// methodsinfoUnread says whether n is in code that is not checked: an
+// attribute but @default, or a function with the name _.
+fn methodsinfoUnread(n: cst.Node) bool {
+	return match n.kind() {
+		DeclAttribute => !n.text().startsWith("@default"),
+		FnDecl if ast.declName(n).map(t => t.text() == "_").unwrap(false) => true,
+		_ => n.parent().map(p => methodsinfoUnread(p)).unwrap(false),
+	};
+}
+
+// methodsinfoBroken goes through the tables of a correct package and says
+// where one of the nine sentences of the page is not true.
+fn methodsinfoBroken(info: *check.Info) List<string> {
+	var out: List<string> = [];
+	val at = (k: check.NodeKey, why: string) => {
+		val f = info.files[k.file];
+		out.push(`${f.name}:${f.pos(k.start).line} ${text.quote(f.src[int(k.start):int(k.end)])}: ${why}`);
+	};
+	val invalid = (t: types.Type) => types.identical(t, types.Invalid) || t == types.Invalid;
+	for e in info.types.entries() {
+		val k, tm = e;
+		if (tm.mode == check.Mode.Constant) != tm.val.isSome() {
+			at(k, "1: a constant has a value, and nothing else has");
+		}
+		val none = tm.mode == check.Mode.BuiltinMode || tm.mode == check.Mode.PkgMode || tm.mode == check.Mode.NoValue;
+		if none != invalid(tm.typ) {
+			at(k, "2: a type is invalid for these three modes, and no other");
+		}
+		if tm.mode == check.Mode.Invalid {
+			at(k, "3: no mode is Invalid");
+		}
+		if k.kind == cst.NodeKind.NameExpr {
+			val f = info.files[k.file];
+			val t = f.tree.node(k.index).tokens()[0];
+			val used = info.uses.get(check.tokenKey(k.file, t)).isSome();
+			val variant = info.variants.get(k).isSome();
+			if used == variant && t.text() != "_" {
+				at(k, `4: a name with a type is in uses (${used}) or in variants (${variant})`);
+			}
+		}
+	}
+	for e in info.uses.entries() {
+		if info.defs.get(e.0).isSome() {
+			at(e.0, "5: a token is in uses or in defs");
+		}
+	}
+	for e in info.implicit.entries() {
+		val k, c = e;
+		val tm = match info.types.get(k) {
+			Some(tm) => tm,
+			None => {
+				at(k, "6: a node with a conversion has a type");
+				continue;
+			}
+		};
+		if !types.identical(tm.typ, c.from) {
+			at(k, `6: the conversion is from ${c.from.string()}, and the type ${tm.typ.string()}`);
+		}
+	}
+	for e in info.variants.entries() {
+		val en, ok = e.1.typ.underlying().(*types.Enum);
+		if !ok || e.1.index < 0 || e.1.index >= len(en.variants) {
+			at(e.0, "7: a variant is one of an enum");
+		}
+	}
+	for e in info.narrowed.entries() {
+		val o, ok = types.unalias(e.1).(*types.Named);
+		val t = info.types.get(e.0).map(tm => tm.typ).unwrap(types.Invalid);
+		if !ok || len(o.targs) != 1 || !types.identical(o.targs[0], t) || !types.isPointer(t) {
+			at(e.0, "8: a narrowed name has the type in the Option");
+		}
+	}
+	for e in info.extSels.entries() {
+		val name = info.files[e.0.file].tree.node(e.0.index).tokens().last();
+		if name.andThen(t => info.uses.get(check.tokenKey(e.0.file, t))).isNone() {
+			at(e.0, "9: the name of an extension method that is called is in uses");
+		}
+	}
+	return out;
 }
 
 // methodsinfoDump is {{dump info TABLE}}.
