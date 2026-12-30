@@ -12,7 +12,7 @@ conversion(e, t):
         return error(a,
             "conversion with a name",
             a.label)
-    if spreads(v):
+    if v is SpreadExpr:
         valued(v.value, none)
         return error(v,
             "conversion of a spread",

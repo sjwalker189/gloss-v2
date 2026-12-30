@@ -180,13 +180,10 @@ structOfArgs(e, t, u):
         if f = none
                 or spreads(a.value):
             whole <- false
-        else if a.value /= none:
-            append [a.value, f.typ] to ps
         else:
-            o <- findName(a.label)
-            if o /= none:
-                unify(f.typ, meant(o).type,
-                    m)
+            q <- [a.value, f.typ,
+                typeOfName(a)]
+            append q to ps
     if whole:
         learnAll(Signature(
             tparams: t.tparams,

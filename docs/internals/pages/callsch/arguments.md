@@ -191,7 +191,6 @@ ofSeveral(e, s, ts):
 ```pseudo
 spreadOut(e, s):
     n <- len(s.params)
-    last <- s.params[n - 1].typ
     k <- 0
     tuples <- false
     lists <- false
@@ -209,7 +208,8 @@ spreadOut(e, s):
                 if s.variadic
                         and k >= n - 1:
                     lists <- true
-                    fit(x, last, v,
+                    last <- s.params[n - 1]
+                    fit(x, last.typ, v,
                         "argument")
                 else if x.mode /= Invalid:
                     error(v,

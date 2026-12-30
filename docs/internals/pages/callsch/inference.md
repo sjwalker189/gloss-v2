@@ -1,7 +1,7 @@
 ```pseudo
 inferred(e, s, hint):
     m <- []
-    ps <- placed(e, s, m)
+    ps <- placed(e, s)
     learnAll(s, ps, m, hint)
     done <- arrows(s, ps, m)
     p <- first(p for p in s.tparams
@@ -43,13 +43,13 @@ found(m, p):
 ```
 
 ```pseudo
-placed(e, s, m):
+placed(e, s):
     ps <- []
     k <- 0
     ts <- resultsOf(e, s)
     if ts /= none:
-        fromTuple(ts, s, k, m)
-        return []
+        fromTuple(ts, s, k, ps)
+        return ps
     for a in e.args:
         t <- paramOf(e, s, a, k)
         v <- a.value
@@ -59,27 +59,33 @@ placed(e, s, m):
             if u /= none
                     and under(u) is Tuple:
                 ts <- under(u).elems
-                fromTuple(ts, s, k - 1, m)
+                fromTuple(ts, s, k - 1,
+                    ps)
                 k <- k - 1 + len(ts)
             else if u /= none
                     and s.variadic:
-                unify(s.params[
-                    len(s.params) - 1].typ,
-                    u, m)
+                n <- len(s.params)
+                q <- [none,
+                    s.params[n - 1].typ,
+                    u]
+                append q to ps
         else if t /= none:
-            if v /= none:
-                append [v, t] to ps
-            else:
-                o <- findName(a.label)
-                if o /= none:
-                    unify(t, meant(o).type,
-                        m)
+            q <- [v, t, typeOfName(a)]
+            append q to ps
     return ps
 
-fromTuple(ts, s, k, m):
+typeOfName(a):
+    if a.value /= none: return none
+    o <- findName(a.label)
+    if o = none: return none
+    return meant(o).type
+
+fromTuple(ts, s, k, ps):
     for t in ts:
         p <- paramAt(s, k)
-        if p /= none: unify(p, t, m)
+        if p /= none:
+            q <- [none, p, t]
+            append q to ps
         k <- k + 1
 
 paramOf(e, s, a, k):
@@ -107,7 +113,10 @@ learnAll(s, ps, m, hint):
         r <- s.results[0].typ
         unify(r, hint, wanted)
     for q in ps:
-        if q[0] is not ArrowFn:
+        if q[2] /= none:
+            unify(q[1], q[2], m)
+        else if q[0] /= none
+                and q[0] is not ArrowFn:
             learn(q[0], q[1], wanted, m,
                 late)
     fromConstraints(s.tparams, s.given, m)

@@ -286,7 +286,6 @@ onCollection(e, name, hint):
     x <- valued(as[0].value, h)
     u <- coreOf(x.type)
     good <- takes(name, as[:1], [x])
-        and x.mode /= Invalid
     for i from 1 to len(as) - 1:
         v <- as[i].value
         if name = "delete":
@@ -369,7 +368,9 @@ matches(e):
     x <- valued(e.args[0].value, none)
     t <- default(x.type)
     v <- e.args[1].value
-    y <- valued(v, t)
+    h <- none
+    if t /= basic(Invalid): h <- t
+    y <- valued(v, h)
     if contains(code(e.callee), "<any>")
             or y.mode = Invalid
             or y.type = basic(Invalid)

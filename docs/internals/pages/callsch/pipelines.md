@@ -67,7 +67,8 @@ intoFunction(e, x, s, c, more, hint):
         else:
             append a.value to vs
     if not hole: vs <- [e.lhs] + vs
-    if s.tparams /= []:
+    if s.tparams /= []
+            and s.params /= []:
         s <- pipedInstance(e, s, vs, hint)
         if s = none: return invalid()
     n <- len(s.params)
@@ -130,7 +131,8 @@ pipedInstance(e, s, vs, hint):
     for k from 0 to len(vs) - 1:
         t <- paramAt(s, k)
         if t /= none:
-            append [vs[k], t] to ps
+            q <- [vs[k], t, none]
+            append q to ps
     learnAll(s, ps, m, hint)
     done <- arrows(s, ps, m)
     p <- first(p for p in s.tparams
