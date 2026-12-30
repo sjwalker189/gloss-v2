@@ -84,18 +84,19 @@ markOn(x, n):
     later <- false
     for each v of n.values, in order:
         if v.pos is "not": go on
-        if v has the line number of x.pos:
+        if v is on the line of x.pos:
             v.pos <- v.pos, marked
             return
-        if the line number of v is larger:
+        if v is in the file of x.pos, on a
+                line with a larger number:
             later <- true
     if later: return
-    if n.pos has the line number of x.pos,
+    if n.pos is on the line of x.pos,
     or n.pos is not marked:
         n.pos <- x.pos
 ```
 
-Here only the numbers of the lines are compared, not the files. This is inexact, since x may be from a function that was copied in, and a value of another file can get the mark. It does no harm but to a debugger.
+"On the line" asks for [file, copy and line](lines.md#the-rule), as everywhere. A line of another file may have the same number, for x can be from a function that was copied in.
 
 ## A branch that makes no difference
 
@@ -170,6 +171,8 @@ v may go:
     neither nilCheck nor hasSideEffects
 ```
 
+`OpInvalid` is the first of the table of operations, and stands for no operation at all. It has no arguments, and a [dump](../ssa/dump.md) writes its name in full. The value stays in its list until [dead code](copies.md#dead-code) is removed.
+
 A type is memory here if it is `mem`, or a pair or a list of results with `mem` as its last part. The sweep is there so that a value that only the branch has used does not keep the next block from being hollow. It would not be needed if dead code were removed in between.
 
 ## Two tests that become one
@@ -184,7 +187,9 @@ A type is memory here if it is `mem`, or a pair or a list of results with `mem` 
 
 {{dump ssa even late opt in running/phis.gl :: v24 = :: If | Or64, Eq64 | The function `even`, which asks `n == 4 \|\| n == 6`, after the rules. The bit in which 4 and 6 differ is set, and there is one comparison.}}
 
-```pseudo | The changes `range`, `one bit` and `not a number`. They differ in the test `fits` alone.
+So the three changes of this kind differ only in the question whether two comparisons go together. That is `fits(c, d, op)`: c is the condition of the second branch, d that of the first, and `op` is `AndB` or `OrB`. For the change `range` it is the function `range` further down, for `one bit` it is `oneBit`, and for `not a number` it is `notANumber`. All else is the same:
+
+```pseudo | The changes `range`, `one bit` and `not a number`.
 both(b, fits):
     if b.kind is not If, or b has not
     exactly one way in: return no
@@ -203,7 +208,7 @@ both(b, fits):
         if not fits(c, d, op): return no
         if not harmless(b): return no
         (s, j) <- b.succs[i]
-        for each phi v of s:  -- see below
+        for each phi v of s with uses:
             if v.args[j]
             is not v.args[p.succs[i].i]:
                 return no
@@ -234,11 +239,15 @@ The way that both blocks have in common says what the program means. If it is th
 
 After this p leads only to b, and `plain` makes one block of them. Of three tests in a row only two are joined: the control is an `AndB` or `OrB` then, and `fits` knows only comparisons.
 
-**The phis behind both tests** must bring the same value for both ways, for only one way is left. The compiler does not ask this. It is a mistake, and it makes wrong code:
+**The phis behind both tests** must bring the same value for both ways, for only one way is left. An operand can set a variable, since it may be a block:
 
-{{code docs/internals/running/phiswrong.gl last}}
+{{code docs/internals/running/phis.gl last}}
 
-The assignment in the second operand is in the block b, where it needs no instruction. The phi of `q` behind both tests has 0 for the way from p and 5 for that from b, and the change drops the way from p. So `last(1)` gives 5. With `-N` it gives 0, as it should. The loop marked "see below" is not in the source. For all functions of the library that were compared the result is the same with them, for an operand rarely sets a variable.
+The assignment is in the block b, where it needs no instruction. So b is harmless, and `a > 3` and `a < 10` are a range. But the phi of `q` behind both tests has 0 for the way from p and 5 for that from b:
+
+{{dump ssa last early fuse in running/phis.gl | Phi | The function `last` after the pass. Both branches are still there, for the phi has another value on each way.}}
+
+Without the question the change would drop the way from p, and `last(1)` would give 5 and not 0. The compiler comes from Go's, where an operand cannot set a variable that is not in memory, and the question is not needed there. It was missing here until this page was written. Whenever you take over an optimization, ask what the other language cannot express. A phi without uses does not count.
 
 What must not be made for nothing: a load, since the address may be wrong if the first test says no; a division, which can fail; and the address of a field or an element, since a pointer that points nowhere [[must not exist => 8.16]]. The divisions are these:
 

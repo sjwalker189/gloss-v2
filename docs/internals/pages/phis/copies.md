@@ -72,7 +72,7 @@ The names' lists may get the same value twice this way. Removing dead code takes
 
 In code that is reached, a copy leads to a value that is none. In code that nothing reaches, copies may name each other in a ring, as [on the last page](frontier.md#code-that-is-never-reached), and a loop that follows them would never end. So `source` follows the chain a second time at half the speed. If the fast one meets the slow one, the chain is a ring. One value of it becomes `Unknown`, and the others are copies of that.
 
-If v itself is in the ring, it can be the one that has become `Unknown`, and then it has no arguments any more. The compiler does not look at that, and stops with an index out of range. This is a mistake in it. It has been seen only with functions made for the purpose: reads in unreached blocks, placed by the algorithm for large functions. No program was found that brings it about. The line "if v has no arguments" is what is missing there.
+If v itself is in the ring, it can be the one that has become `Unknown`, and then it has no arguments any more. The line "if v has no arguments" is for that. Without it the pass goes on to set an argument that is not there. The smallest case is a copy of itself, `v7 = Copy v7`. The compiler lacked the line until a function made for this page stopped it.
 
 ## Dead code
 
@@ -129,6 +129,8 @@ dead(f):
 ```
 
 "For each block" means in the order of `f.blocks`, and what stays keeps its order.
+
+Step 5, `moveMarks` and the lists `lost` and `found` are for a debugger only. They hand the mark at which it stops on to another value, and [the next page](lines.md#when-a-marked-value-goes) has them. Leave them out until then: the program is the same.
 
 `removeEdge` [also takes the arguments of the phis](../ssa/values.md#changing-a-function) at the other end, and makes a copy of a phi that has one value left. That is why `copies` comes after it, and before the count.
 

@@ -54,6 +54,7 @@ share(b, i, d):  -- lead the way i of b
     take argument i out of the phi, as
         removeEdge does
     simplifyPhi(the phi)
+    if it is a Copy now: phi <- none
 ```
 
 Only a `Plain` block counts as one with a single way out. All other kinds that lead somewhere have two or more. A new block goes to the end of `f.blocks`, and gets a number that [was given back](copies.md#numbers-come-back), if there is one.
@@ -62,7 +63,7 @@ Only a `Plain` block counts as one with a single way out. All other kinds that l
 
 The shared block has several ways in, and they come from blocks with several ways out. So these edges are critical too. This is why the loop looks at the new blocks: when it comes to d, it puts a block on each of them, and since d has no phi, each has its own.
 
-**What must be true before.** No phi may join one value only. If one does, and three ways bring it, `share` makes a copy of it, and the next round of the loop asks for an argument that is not there. The compiler stops then with an index out of range. In the list of passes this cannot happen, for the last removal of copies comes before, and nothing in between makes such a phi.
+**A phi of one value.** The last removal of copies comes before this pass, so a phi has two different arguments here, and nothing in between changes that at present. The last line of `share` is for the day on which it does. If three ways bring one value, the phi has two arguments after the first `share` and one after the second, and `simplifyPhi` makes a copy of it. A copy has no argument for the third way. So from then on the block counts as one without a phi, and each edge that is left gets a block of its own.
 
 ## An example with three ways
 
@@ -161,9 +162,9 @@ A block that holds instructions can go too, if the next has no other way in: the
 
 Every phi that is merged here has [the same place](../regalloc/edges.md) as its arguments: that is what the allocator has made sure of. So no move is lost.
 
-The values of b come before those of s, since the values have their final order now. The order of blocks does not change otherwise.
+The values of b come before those of s, since the values have their final order now. The order of blocks does not change otherwise. What is taken out here, block or phi, is only taken off its list: no number is given back for new values or blocks, as `deadcode` does it.
 
-```pseudo | The mark of a block that goes, see the page before.
+```pseudo | The mark of a block that goes. The page before has the poor operations.
 handOver(b, s):
     v <- the first of s.values whose
          operation is not poor

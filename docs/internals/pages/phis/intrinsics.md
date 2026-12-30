@@ -120,9 +120,11 @@ tested(yes, op, other, args):
     return the phi of x1 and x2
 ```
 
-The builder does not make the phi itself. It treats the call as [a variable](simple.md#what-the-builder-leaves) that both blocks set, and reads it in the last. Memory is such a variable anyway. So the phis come out of [the chapter before](simple.md).
+The builder does not make the phi itself. It treats the call as [a variable](simple.md#what-the-builder-leaves) that both blocks set, and reads it in the last. The type of this variable, and so of the phi, is that of the operation in the table above, and not that of the function: for `atomic.Xaddint32` on arm64 it is `<uint32>`. Memory is a variable anyway. So the phis come out of [the chapter before](simple.md), that of the result and that of the memory.
 
-{{dump ssa down start on linux/amd64 in running/phis.gl :: b1: :: v17 | HasCPUFeature, Floor, StaticLECall, Phi | The function `down` returns `math.floor(x)`. Without SSE4.1 it is called as if it were no intrinsic, and its body does the work.}}
+b1, b2 and b3 are made in this order, before anything is built in them, and b1 is the first way out of b.
+
+{{dump ssa down start on linux/amd64 in running/phis.gl :: b1: :: v17 | HasCPUFeature, Floor, StaticLECall, Phi | The function `down` returns `math.floor(x)`. Without SSE4.1 it is called as if it were no intrinsic, and its body does the work. The `[8]` behind the call says how many bytes it needs on the stack: here [the spill area](../ssa/calls.md#the-spill-area) of one argument in a register, so `FMA` with three has `[24]`.}}
 
 **On amd64** the switch is a value `HasCPUFeature <bool>` in the entry, with the switch's symbol as `aux`. The other way is an ordinary call of the function that the program named.
 
@@ -152,7 +154,7 @@ check(Less64U <bool> hi y,
 return Div128u <uint64,uint64> hi lo y
 ```
 
-[[`check` => 4.9]] ends the block with a likely branch to the rest, and to a block that calls the function given and does not come back.
+[[`check` => 4.9]] ends the block with a likely branch on its first argument. It makes two blocks: first the one for the rest, the way for yes, then the one that stops the program. That one has a `StaticLECall <mem>` of the function given, with the present memory as its only argument, and ends in `Exit` with this call as its control. A function has one such block for each function called and each line of the source: a second `check` for the same leads into the block that is there. Here the two functions differ, so there are two blocks.
 
 The other functions with a recipe of more than one step belong to the runtime. The table has the last part of each package's path. a, b and c are the arguments, m is the memory, and each line is a value. The first seven are on amd64 only, and are how [a map looks at eight control bytes at once](../maps/groups.md). The last six are on both machines, but for `memequal` and `publicationBarrier`, which are on arm64 only.
 

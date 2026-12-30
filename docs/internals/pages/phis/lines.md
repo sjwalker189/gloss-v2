@@ -2,7 +2,7 @@ title: Where a debugger can stop
 tab: Marks of statements
 chapter: 4.12
 place: 2
-need: Optional for a compiler. Without it a program runs the same, and a debugger stops too often or not at all.
+need: Optional for a compiler. Without it a program gives the same results, and a debugger stops too often or not at all.
 search: How the Gloss compiler chooses for each source line one value at which a debugger stops. The pass goes over the blocks in reverse postorder and marks a value when its line differs from what comes before it on some way. The page also says how the mark is handed on when its value or its block goes away.
 
 {{dump ssa digits number lines in running/phis.gl :: b2: :: v16 = | +20, +21, +22 | The loop of `digits` with its marks. A `+` before the line says that the value begins a statement. The values without a sign belong to a statement that has begun before them, and `-` says that no statement can begin there.}}

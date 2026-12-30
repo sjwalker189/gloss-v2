@@ -116,7 +116,7 @@ A phi that joins one value and itself is made a copy at once, if this is known w
 
 {{phis-steps largest | The reads of `largest`, which sets `m` on two of its ways. `v15` and `v18` are its two phis.}}
 
-What is left then is what is needed, with one exception. If two blocks of a loop can both be entered from outside, a pair of phis may name only each other and one value: `v11 = Phi v3 v2` and `v2 = Phi v3 v11 v2`. Neither sees that both are `v3`. No loop that can be written in Gloss is entered at two places, so this is not looked for. In 3,000 functions made at random, with branches to any block, 22 had such a pair. [The other algorithm](frontier.md) makes no phi there.
+What is left then is what is needed, with one exception. If two blocks of a loop can both be entered from outside, a pair of phis may name only each other and one value: `v11 = Phi v3 v2` and `v2 = Phi v3 v11 v2`. Neither sees that both are `v3`. The builder makes no loop that is entered at two places, whatever the program, so this is not looked for. (Later passes can make one, when they [lead a way past a branch](short.md), and whoever relies on the shape of loops has to ask.) In 3,000 functions made at random, with branches to any block, 22 had such a pair. [The other algorithm](frontier.md) makes no phi there.
 
 ## Blocks that nothing reaches
 

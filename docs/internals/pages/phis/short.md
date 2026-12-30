@@ -28,7 +28,7 @@ shortCircuit(f):
     join(f, [plain, known])
 ```
 
-Way 0 of an `If` is the one for true. A type is a bool here also if it has a name of its own; the constant has the type `bool` all the same, and comes from [the table of constants](../ssa/values.md#numbers-and-constants).
+Way 0 of an `If` is the one for true. A type is a bool here also if it has a name of its own; the constant has the type `bool` all the same. It comes from [the table of constants](../ssa/values.md#numbers-and-constants), so it stands in the entry and has no position.
 
 `join` is [the loop over the blocks](joins.md), and `plain` joins runs. The change `known` is this page.
 
@@ -95,7 +95,7 @@ known(b):
     if others is not empty:
         repair(b, c, k, s)
     if b has no way in:
-        b.kind <- BlockInvalid
+        b.kind <- BlockInvalid -- no more
     simplifyPhi(c)
     return yes
 ```
@@ -103,6 +103,8 @@ known(b):
 `auxInt` is 1 for true. So `way` is 0 for true and 1 for false, and each `Not` turns it round.
 
 **What the phis of t get.** Whatever came to t from b comes from p now too, so the new argument is the one for b. If that was a phi of b, it is wrong for a moment, and step 4 puts it right.
+
+**A block without a way in** gets the kind `BlockInvalid`, and here nothing else about it changes: it keeps its values, its control and its ways out. The next removal of dead code finds it like any block that is not reached, and takes its ways out then.
 
 **A loop that never ends** has p or t equal to b, and is left alone.
 
@@ -147,7 +149,7 @@ go(x):
         if not fine: return
 ```
 
-So all blocks of the result can be entered only through u. A way that ends, in a return, does no harm. Six blocks are allowed at most: the limit is there to bound the time, and any other would do. The source also means to refuse a loop among these blocks, but asks for it in a place that is never reached. It does no harm, since a loop inside does not change that u stands on every way in.
+So all blocks of the result can be entered only through u. A way that ends, in a return, does no harm. Six blocks are allowed at most: the limit is there to bound the time, and any other would do. A loop among these blocks is no hindrance: its way back comes from inside, so u stands on every way in all the same.
 
 ```pseudo | Taking the other phis out of b.
 repair(b, c, k, s):
@@ -205,7 +207,7 @@ move(v, k, s):
         moveTo(v, u)
         if t is the second way into u:
             setArgs(v, [other, n])
-        else:           -- see below
+        else:
             setArgs(v, [n, other])
     "t ends":
         moveTo(v, u)
@@ -215,11 +217,11 @@ move(v, k, s):
         setArgs(v, [other, known])
 ```
 
-[`moveTo`](copies.md#one-value-for-each-constant) puts the last value of b in the place of v.
+[`moveTo`](copies.md#one-value-for-each-constant) takes v out of the list of b, puts the last value of that list in its place, and adds v at the end of the other block's list.
 
 The orders are right because of where the edges are: t had one way in, from b, and got the one from p behind it, so its phis are `[other, known]`. In `below`, t had two ways in, from b and from u in some order, and both now bring `other`; the third is p.
 
-In `through` the source takes it for granted that b is the first way into u and t the second, and does not look. If u has them the other way round, v gets its arguments exchanged, and the program computes something else. The builder makes the edge from b first, and nothing before this pass was found to change that, so no program is known that comes out wrong. In functions made by hand it happens. The steps above ask.
+In `both` and `through` the two ways into the block where they meet may stand in either order, so the steps ask. The builder makes the edge from b to u first, and no program was found that brings the other order to this pass. But a pass in between may exchange them one day. If the order were taken for granted, v would get its arguments exchanged, and the program would compute something else.
 
 A phi for t is made even if t does not use it, and dead code takes it away.
 

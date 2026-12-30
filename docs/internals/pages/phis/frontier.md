@@ -88,7 +88,7 @@ place(x):
                 put c into phiIn
                 v <- newValue(c, Phi,
                         type of x, [])
-                v.pos <- starts(b), not a
+                v.pos <- starts(c), not a
                          statement
                 variable[v] <- x
                 note v as a value of x in
@@ -106,7 +106,7 @@ place(x):
                 c <- sibling[c]
 ```
 
-The position is that of the block b which the edge comes from, and not of c, which the simple algorithm takes. Nothing in the source gives a reason, and it looks like a slip. It changes only which line a debugger names for the phi.
+The position is the start of c, the block that the phi stands in, as in the simple algorithm. Only the mark differs: here it is always "not a statement", for `newValue` gives it to every phi, and nothing sets it again. The value `none` has no position.
 
 A block can be added to the heap while a deeper part is still walked over, for c is never deeper than the present root.
 
