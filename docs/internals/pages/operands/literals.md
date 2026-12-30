@@ -117,10 +117,10 @@ listOf(e, t, elem):
         else:
             fit(valued(v, elem), elem, v,
                 "list element")
-    filled(e, t)
+    fullArray(e, t)
     return value(t)
 
-filled(e, t):
+fullArray(e, t):
     u <- under(t)
     n <- len(e.elements)
     if u is not Array: return none

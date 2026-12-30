@@ -1,0 +1,294 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Each match, if val and for val of a checked file is given to the pages'
+// program, and what it finds is held to the compiler: the messages in the
+// patterns and about the match, the new names with their types, the types of
+// a name in an arm, and the notes at the patterns.
+
+import std.cmd.glossc.ast;
+import std.cmd.glossc.check;
+import std.cmd.glossc.cst;
+import std.cmd.glossc.types;
+import std.fmt;
+import std.text;
+
+struct Said { at: int, msg: string }
+
+struct Looker {
+	run: *Run,
+	pats: *Patterns,
+	matches: int = 0,
+	tests: int = 0, // if val and for val
+	patterns: int = 0,
+	names: int = 0,
+	wrong: List<string> = [],
+	ours: List<Said> = [],
+	theirs: List<Said> = [],
+	names_: List<string> = [], // the names of the messages
+	steps: List<List<string>> = [],
+	binds: List<string> = [],
+	early: int = 0, // constants that are noted without their value
+	diags: Map<int, List<Said>> = {}, // the compiler's messages, by the file
+	joined: int = 0, // messages that the compiler says twice at one place
+	calls: int = 0, // of unmatched, for one match at most
+}
+
+fn lookerOf(p: *PageProgram, messages: Map<string, string>, w: *World) *Looker {
+	val run = newRun(p, messages, w);
+	val pats = &Patterns(run: run);
+	run.more = Some((name: string, args: List<Val>) => pats.ask(name, args));
+	return &Looker(run: run, pats: pats);
+}
+
+fn typeWord(t: types.Type) string { return t.string().replace("main.", ""); }
+
+impl Looker {
+	fn place(&self, n: cst.Node) string {
+		val p = self.run.world.files[self.run.world.file].pos(n.start());
+		return `${p.file}:${p.line}:${p.col}: ${text.join(n.text().words(), " ").trim()}`;
+	}
+
+	fn file(&self, i: int) {
+		self.run.world.file = i;
+		self.under(self.run.world.files[i].root.syntax());
+	}
+
+	fn under(&self, n: cst.Node) {
+		if n.kind() == cst.NodeKind.MatchExpr {
+			if val Some(Match(m)) = ast.expr(n) {
+				self.match_(m);
+			}
+		} else if val Some(Declare(d)) = ast.stmt(n) {
+			self.declare(d);
+		}
+		for c in n.children() {
+			self.under(c);
+		}
+	}
+
+	fn begin(&self, at: cst.Node) {
+		val w = self.run.world;
+		w.results = None;
+		w.scope = Some(self.pats.typeScope(int(at.start())));
+		types.NilPointers = types.isLegacyPkg(w.path);
+		types.CurrentPkg = Some(w.pkg);
+		self.run.found = Found();
+		self.run.said = [];
+		self.pats.marked = [];
+		self.pats.narrowed = [];
+	}
+
+	// searched is how often unmatched has been called.
+	fn searched(&self) int {
+		return self.run.program.procs.get("unmatched").map(p => match p.body[0] {
+			If(_, _, id) => self.run.yes[id] + self.run.no[id],
+			_ => 0,
+		}).unwrap(0);
+	}
+
+	fn match_(&self, m: ast.MatchExpr) {
+		val n = m.syntax();
+		if m.arms().any(a => a.pattern().isNone()) || m.subject().isNone() {
+			return;
+		}
+		self.matches++;
+		self.begin(n);
+		val before = self.searched();
+		self.asked("match", [Val.Node(n)], n);
+		self.calls = max(self.calls, self.searched() - before);
+		var parts = m.arms().map(a => a.pattern().expect("a pattern").syntax()).collect();
+		val guards = m.arms().flatMap(a => match a.guard() {
+			Some(g) => [g.syntax()],
+			None => [],
+		}).collect();
+		val subject = m.subject().expect("a subject").syntax();
+		val belongs = (s: Said) => parts.any(p => s.at >= int(p.start()) && s.at < int(p.end())) || s.at == int(n.start()) && s.msg.startsWith("match ") || s.at == int(subject.start()) && s.msg.startsWith("typeof(") || guards.any(g => s.at == int(g.start()) && (s.msg.startsWith("non-bool ") || s.msg.startsWith("an arm of ")));
+		self.compare(n, parts, belongs);
+		for a in m.arms() {
+			val k = self.run.world.key(a.syntax());
+			val ours = self.pats.narrowed.filter(x => x.arm == k).map(x => `${x.name} ${typeWord(x.typ)}`).last().unwrap("");
+			val theirs = self.run.world.info.implicits.get(k).andThen(vs => vs.last()).map(v => `${v.name} ${typeWord(v.typ)}`).unwrap("");
+			if ours != "" {
+				self.binds.push(ours);
+			}
+			// (After an error in the pattern the type is no longer of interest.)
+			val at = a.pattern().expect("a pattern").syntax();
+			if ours != theirs && !theirs.contains("invalid type") && !ours.contains("invalid type") && !self.theirs.any(s => s.at >= int(at.start()) && s.at < int(at.end())) {
+				self.wrong.push(`${self.place(a.syntax())}: the name in the arm: the compiler has ${theirs}, the pages ${ours}`);
+			}
+		}
+	}
+
+	fn declare(&self, d: ast.DeclareStmt) {
+		val n = d.syntax();
+		val up = match n.parent() {
+			Some(u) => u.kind(),
+			None => return,
+		};
+		if up != cst.NodeKind.IfStmt && up != cst.NodeKind.ForStmt || d.isVar() || len(d.values()) != 1 {
+			return;
+		}
+		// (if val [a] = xs is a list taken apart, whose length is tested:
+		// what else is asked of it belongs to declarations.)
+		val p = match d.pattern() {
+			Some(List(_)) => return,
+			Some(p) => p.syntax(),
+			None => return,
+		};
+		val v = d.values()[0].syntax();
+		self.tests++;
+		self.begin(n);
+		val x = match self.run.world.typ(v) {
+			Some(tm) => tm.typ,
+			None => return,
+		};
+		if x == types.Invalid {
+			return;
+		}
+		self.asked("tested", [Val.Node(p), Val.Of(types.defaultType(x))], n);
+		self.compare(n, [p], s => s.at >= int(p.start()) && s.at < int(p.end()));
+	}
+
+	fn asked(&self, name: string, args: List<Val>, at: cst.Node) {
+		if val Err(e) = self.run.ask(name, args) {
+			self.wrong.push(`${self.place(at)}: ${e}`);
+		}
+		for c in self.run.calls {
+			val shown = c.args.map(a => self.run.shown(a).replace("main.", "")).collect();
+			val what = match c.args[0] {
+				Node(n) if c.name == "pattern" => self.came(n),
+				_ => self.run.shown(c.result),
+			};
+			self.steps.push([fmt.sprint(c.deep), c.name].concat(shown).concat([what]));
+		}
+	}
+
+	// came says what the pages' program has found out about a pattern.
+	fn came(&self, n: cst.Node) string {
+		val k = self.run.world.key(n);
+		if val Some(m) = self.pats.marked.find(m => m.name != "" && m.at == int(n.start()) && match ast.pattern(n) {
+			Some(Bind(_)) => true,
+			_ => false,
+		}) {
+			return `a new name, of the type ${typeWord(m.typ)}`;
+		}
+		if val Some(v) = self.run.found.variants.get(k) {
+			return `the variant ${v.1}`;
+		}
+		if val Some(v) = self.run.found.types.get(k) {
+			val c = if val Known(c) = self.run.field(v, "const") { c.string() } else { "nil" };
+			return `is compared with ${c}, a constant of the type ${if val Of(t) = self.run.field(v, "type") { typeWord(t) } else { "" }}`;
+		}
+		return match ast.pattern(n) {
+			Some(Wildcard(_)) => "takes everything",
+			Some(Tuple(_)) | Some(List(_)) | Some(Or(_)) => "is taken apart",
+			Some(Bind(_)) | Some(Variant(_)) | Some(Type(_)) => "a type, or a value that is known when the program starts",
+			_ => "",
+		};
+	}
+
+	fn compare(&self, at: cst.Node, parts: List<cst.Node>, belongs: fn(Said) bool) {
+		val w = self.run.world;
+		val one = (l: List<Said>) => {
+			var out: List<Said> = [];
+			for s in l {
+				if !out.any(o => o.at == s.at && o.msg == s.msg) {
+					out.push(s);
+				}
+			}
+			out.sortBy((a, b) => if a.at != b.at { a.at - b.at } else if a.msg < b.msg { -1 } else if a.msg > b.msg { 1 } else { 0 });
+			return out;
+		};
+		val file = w.files[w.file];
+		val theirs0 = self.said(w.file).filter(s => belongs(s)).collect();
+		val ours0 = self.run.found.messages.map(m => Said(at: m.at, msg: m.msg)).filter(s => belongs(s)).collect();
+		val ours, theirs = one(ours0), one(theirs0);
+		self.joined += len(theirs0) - len(theirs);
+		self.ours.push(...ours);
+		self.theirs.push(...theirs);
+		self.names_.push(...self.run.found.messages.map(m => m.name).collect().concat(self.run.said));
+		val show = (l: List<Said>) => if len(l) == 0 { "nothing" } else { text.join(l.map(s => `${file.pos(u32(s.at)).col}: ${s.msg}`), "; ") };
+		if show(ours) != show(theirs) {
+			self.wrong.push(`${self.place(at)}: the compiler says ${show(theirs)}, the pages ${show(ours)}`);
+		}
+		// The new names, and the notes at each node of the patterns.
+		for p in parts {
+			patternWalk(p, n => {
+				if ast.pattern(n).isNone() {
+					return;
+				}
+				self.patterns++;
+				val tok = match ast.pattern(n) {
+					Some(Bind(b)) => b.name(),
+					Some(Rest(r)) => r.name(),
+					_ => None,
+				};
+				if val Some(t) = tok {
+					val o = self.pats.marked.filter(m => m.at == int(t.start())).last().map(m => typeWord(m.typ)).unwrap("no name");
+					val c = w.info.defs.get(check.tokenKey(w.file, t)).map(o => typeWord(o.objType())).unwrap("no name");
+					if o != "no name" {
+						self.names++;
+						self.binds.push(`${t.text()} ${o}`);
+					}
+					if o != c {
+						self.wrong.push(`${self.place(n)}: the name: the compiler has ${c}, the pages ${o}`);
+					}
+				}
+				val k = w.key(n);
+				val o = self.run.found.types.get(k).map(v => self.operand(v)).unwrap("nothing");
+				val c = match w.info.types.get(k) {
+					Some(tm) if tm.mode != check.Mode.TypeExpr => `${fmt.sprint(tm.mode).trimPrefix("Mode.")} ${tm.typ.string()}${tm.val.map(v => " " + v.exactString()).unwrap("")}`,
+					_ => "nothing",
+				};
+				if o != c && o.startsWith("Constant ") && o.replace("Constant ", "Value ").startsWith(c + " ") {
+					// (A constant with a type, whose value the compiler had not
+					// worked out yet when it came by.)
+					self.early++;
+				} else if o != c && !c.contains("invalid type") {
+					self.wrong.push(`${self.place(n)}: the note: the compiler has ${c}, the pages ${o}`);
+				}
+				val ov = self.run.found.variants.get(k).map(v => `${v.0.string()} ${v.1}`).unwrap("none");
+				val cv = w.info.variants.get(k).map(v => `${v.typ.string()} ${match typeof(v.typ.underlying()) {
+					*types.Enum => v.typ.underlying().(*types.Enum).variants[v.index].name,
+					_ => "?",
+				}}`).unwrap("none");
+				if ov != cv {
+					self.wrong.push(`${self.place(n)}: the variant: the compiler has ${cv}, the pages ${ov}`);
+				}
+				val oc = self.run.found.conversions.get(k).map(c => `${c.kind} from ${c.from.string()} to ${c.to.string()}`).unwrap("none");
+				val cc = w.info.implicit.get(k).map(c => `${fmt.sprint(c.kind).trimPrefix("ConversionKind.")} from ${c.from.string()} to ${c.to.string()}`).unwrap("none");
+				if oc != cc {
+					self.wrong.push(`${self.place(n)}: the conversion: the compiler has ${cc}, the pages ${oc}`);
+				}
+			});
+		}
+	}
+
+	fn operand(&self, v: Val) string {
+		val get = (n: string) => self.run.shown(self.run.field(v, n));
+		val c = if val Known(k) = self.run.field(v, "const") { " " + k.exactString() } else { "" };
+		val t = if val Of(t) = self.run.field(v, "type") { t.string() } else { "?" };
+		return `${get("mode")} ${t}${c}`;
+	}
+
+	// said are the errors of a file, with their places as offsets.
+	fn said(&self, i: int) List<Said> {
+		if val Some(l) = self.diags.get(i) {
+			return l;
+		}
+		val f = self.run.world.files[i];
+		var lines = [0];
+		for j, c in List<u8>(f.src) {
+			if c == '\n' {
+				lines.push(j + 1);
+			}
+		}
+		val l = self.run.world.diags.filter(d => !d.warning && d.pos.file == f.name && d.pos.line <= len(lines)).map(d => Said(at: lines[max(d.pos.line, 1) - 1] + d.pos.col - 1, msg: d.msg)).collect();
+		self.diags[i] = l;
+		return l;
+	}
+}

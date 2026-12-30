@@ -1,0 +1,633 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package check;
+
+// Whether the arms of a match take every value, and which they leave out.
+//
+// The arms are the rows of a table of patterns, with one column at the
+// start, for the whole value. The first column is taken away case by case:
+// for each case of its type (true and false, an enum's variants, a list's
+// lengths) the rows that take it stay, with the patterns for its parts in
+// front of the others. When no column is left and no row either, the cases
+// on the way are a value that no arm takes. The answer is exact, and always
+// the first such value in the order of the cases.
+//
+// To say whether there is one is as hard as any problem in which all
+// combinations count, so a search that takes long is begun again in another
+// way (Cover.careful), and there is a limit to that one too.
+
+import std.internal.strings;
+
+import compiler.ast;
+import compiler.types;
+
+// A Pat is a pattern as the search sees it, its names looked up.
+enum PatKind {
+	Any,   // takes every value
+	Const, // a constant: takes a value the search knows nothing of
+	Case,  // a case of the type (n), with patterns for its parts
+	List,  // elements from the front, and after a ... from the back
+	Or,    // one of parts
+}
+
+struct Pat {
+	kind: PatKind,
+	n: int = 0,      // Case: 0 is true, 1 false; an enum's variant; 0 of a tuple
+	rest: int = -1,  // List: the elements before the ..., or -1
+	parts: List<*Pat> = [],
+	id: int = 0,     // the same for patterns that are the same (Cover.idOf)
+}
+
+// A CoverCase is a case of a column's type.
+struct CoverCase {
+	n: int,
+	parts: List<types.Type> = [],
+	more: bool = false, // List: this length and all longer ones
+}
+
+// quickWork and carefulWork limit the two searches, in rows looked at.
+var quickWork = 20_000; // (a test's to change)
+const carefulWork = 2_000_000;
+
+// A Missing is a value that no arm takes, written as a pattern.
+struct Missing {
+	text: string,
+	// open is an @open enum of another package of which only a variant it
+	// may gain is left out.
+	open: ?types.Type = None,
+}
+
+// Covering is the answer of the search.
+enum Covering {
+	Complete,
+	Lacks(Missing),
+	TooLong,
+}
+
+struct Cover {
+	c: *Checker,
+	careful: bool = false,
+	work: int = 0,
+	limit: int = quickWork,
+	out: bool = false, // the limit is reached: the answer means nothing
+	open: ?types.Type = None,
+	// (The careful search's.) The numbers of patterns and types, and the
+	// tables found to leave nothing out.
+	ids: Map<string, int> = {},
+	typs: List<types.Type> = [],
+	done: Map<string, bool> = {},
+}
+
+const anyPat = &Pat(kind: PatKind.Any);
+const constPat = &Pat(kind: PatKind.Const);
+
+impl Checker {
+	// covers reports a value of type t that the match m leaves out.
+	fn covers(&self, m: ast.MatchExpr, t: types.Type) {
+		val text = t.string();
+		match self.uncovered(t, m.arms()) {
+			Complete => {},
+			TooLong => self.error(m.syntax(), `match on ${text} needs a _ arm: its arms combine in too many ways to see whether one is missing`),
+			Lacks(w) => self.error(m.syntax(), match w.open {
+				None => `match on ${text} is not exhaustive: missing case ${w.text}`,
+				Some(o) => if w.text == "_" {
+					`match on ${text} needs a _ arm: ${o.string()} is @open, and may gain variants`
+				} else {
+					`match on ${text} needs an arm for ${w.text}: ${o.string()} is @open, and may gain variants`
+				},
+			}),
+		}
+	}
+
+	// uncovered looks for a value of type t that none of the arms takes.
+	// (An arm with a guard may not: it counts for nothing.)
+	fn uncovered(&self, t: types.Type, arms: List<ast.MatchArm>) Covering {
+		if t == types.Invalid {
+			return Covering.Complete;
+		}
+		var rows: List<List<*Pat>> = [];
+		for arm in arms {
+			if arm.guard().isSome() {
+				continue;
+			}
+			if val Some(p) = arm.pattern() {
+				val q = self.coverPat(p, t);
+				if q.kind == PatKind.Any {
+					return Covering.Complete;
+				}
+				rows.push([q]);
+			}
+		}
+		for careful in [false, true] {
+			val s = &Cover(c: self, careful: careful, limit: if careful { carefulWork } else { quickWork });
+			val w = s.search([t], rows);
+			if !s.out {
+				return match w {
+					Some(w) => Covering.Lacks(Missing(text: w[0], open: s.open)),
+					None => Covering.Complete,
+				};
+			}
+		}
+		return Covering.TooLong;
+	}
+
+	// coverPat is p, against a value of type t, as the search sees it. What
+	// is wrong in p has its own error: here it takes nothing.
+	fn coverPat(&self, p: ast.Pattern, t: types.Type) *Pat {
+		match p {
+			Wildcard(_) => return anyPat,
+			Bind(b) => {
+				val name = match b.name() {
+					Some(n) => n.text(),
+					None => return anyPat,
+				};
+				if self.isUnitVariant(name, t) {
+					return &Pat(kind: PatKind.Case, n: variantAt(t, name) ?? 0);
+				}
+				if types.isTypeParam(t) && self.namesTypeHere(name) {
+					return anyPat; // (reported)
+				}
+				return if self.bindsName(name, t) { anyPat } else { constPat };
+			},
+			Literal(_) => {
+				if isBoolean(t) && !types.isTypeParam(t) {
+					if isLiteral(p, "true") {
+						return &Pat(kind: PatKind.Case, n: 0);
+					}
+					if isLiteral(p, "false") {
+						return &Pat(kind: PatKind.Case, n: 1);
+					}
+				}
+				return constPat;
+			},
+			Tuple(tp) => {
+				val els = tp.elements();
+				if len(els) == 0 && isVoidType(t) {
+					return anyPat; // Ok(()): void's one value
+				}
+				if val tt, ok = t.underlying().(*types.Tuple); ok && len(tt.elems) == len(els) {
+					var parts: List<*Pat> = [];
+					for i, e in els {
+						parts.push(self.coverPat(e, tt.elems[i]));
+					}
+					return casePat(0, parts, true);
+				}
+				return constPat;
+			},
+			Variant(vp) => return self.coverVariant(vp, t),
+			List(lp) => {
+				if val sl, ok = coreType(t).(*types.Slice); ok {
+					var parts: List<*Pat> = [];
+					var rest = -1;
+					for e in lp.elements() {
+						if isRestPat(e) {
+							rest = len(parts);
+						} else {
+							parts.push(self.coverPat(e, sl.elem));
+						}
+					}
+					return &Pat(kind: PatKind.List, rest: rest, parts: parts);
+				}
+				return constPat;
+			},
+			Or(op) => {
+				var parts: List<*Pat> = [];
+				for alt in op.alternatives() {
+					val q = self.coverPat(alt, t);
+					if q.kind == PatKind.Any {
+						return anyPat;
+					}
+					parts.push(q);
+				}
+				return &Pat(kind: PatKind.Or, parts: parts);
+			},
+			_ => return constPat, // (a type: only a whole arm of a union's match)
+		}
+	}
+
+	fn coverVariant(&self, vp: ast.VariantPat, t: types.Type) *Pat {
+		val path = vp.path();
+		val et = derefEnum(t);
+		val e, ok = et.underlying().(*types.Enum);
+		if !ok || len(path) == 0 {
+			return constPat;
+		}
+		if self.opaqueOf(et).isSome() {
+			return anyPat; // (reported, and a value left out is no more to say)
+		}
+		val i = match variantAt(t, path[len(path) - 1].text()) {
+			Some(i) => i,
+			None => return constPat,
+		};
+		if self.packageConst(vp) {
+			return constPat;
+		}
+		// Its parts in the order of the declaration: those not written
+		// take anything.
+		val fields = e.variants[i].fields;
+		var parts: List<*Pat> = [];
+		for j, a in vp.args() {
+			if j < len(fields) {
+				parts.push(self.coverPat(a, fields[j].typ));
+			}
+		}
+		for len(parts) < len(fields) {
+			parts.push(anyPat);
+		}
+		for fp in vp.fields() {
+			if val (Some(n), Some(sub)) = (fp.name(), fp.pattern()) {
+				if val Some(j) = fields.findIndex(f => f.name == n.text()) {
+					parts[j] = self.coverPat(sub, fields[j].typ);
+				}
+			}
+		}
+		return casePat(i, parts, false);
+	}
+
+	// packageConst reports whether vp is pkg.C, a constant of the package
+	// (which may have the name of a variant).
+	fn packageConst(&self, vp: ast.VariantPat) bool {
+		val path = vp.path();
+		if len(path) != 2 || len(vp.args()) > 0 || len(vp.fields()) > 0 {
+			return false;
+		}
+		if val Some((_, o)) = self.scope.lookupParent(path[0].text()) {
+			val _, isPkg = o.(*types.PkgName);
+			return isPkg && self.namesConst(path);
+		}
+		return false;
+	}
+
+	// bindsName reports whether name, a pattern alone where there is a
+	// value of type t, declares a name there: it is no variant, constant
+	// or (of a union's value, or a T's) type.
+	fn bindsName(&self, name: string, t: types.Type) bool {
+		if self.isUnitVariant(name, t) || self.constNamed(name).isSome() || self.fixedNamed(name).isSome() {
+			return false;
+		}
+		return !((isUnionValue(t) || types.isTypeParam(t)) && self.namesTypeHere(name));
+	}
+
+	fn namesTypeHere(&self, name: string) bool {
+		if val Some(o) = self.nameHere(name) {
+			val _, ok = o.(*types.TypeName);
+			return ok;
+		}
+		return false;
+	}
+
+	// matchesAll reports whether p, an arm of a match on a value of type
+	// t, takes every value because it asks nothing: _ or a new name.
+	fn matchesAll(&self, p: ast.Pattern, t: types.Type) bool {
+		return match p {
+			Wildcard(_) => true,
+			Bind(b) => b.name().map(n => self.bindsName(n.text(), t)).unwrap(true),
+			Or(op) => op.alternatives().any(a => self.matchesAll(a, t)),
+			_ => false,
+		};
+	}
+}
+
+// casePat is the pattern for the case n. Of a type's only case (a tuple)
+// it takes anything if its parts do.
+fn casePat(n: int, parts: List<*Pat>, only: bool) *Pat {
+	if only && parts.all(p => p.kind == PatKind.Any) {
+		return anyPat;
+	}
+	return &Pat(kind: PatKind.Case, n: n, parts: parts);
+}
+
+// variantAt returns the place of the variant name in the enum t, or the
+// enum t points to.
+fn variantAt(t: types.Type, name: string) ?int {
+	if val e, ok = derefEnum(t).underlying().(*types.Enum); ok {
+		return e.variants.findIndex(v => v.name == name);
+	}
+	return None;
+}
+
+impl Cover {
+	// search returns a value for each of the types ts, written as patterns,
+	// that none of the rows takes, if there are such values.
+	fn search(&self, ts: List<types.Type>, rows: List<List<*Pat>>) ?List<string> {
+		self.work += 1 + len(rows);
+		if self.work > self.limit {
+			self.out = true;
+			return None;
+		}
+		if rows.any(r => r.all(p => p.kind == PatKind.Any)) {
+			return None;
+		}
+		if len(ts) == 0 {
+			return Some([]);
+		}
+		if self.careful {
+			return self.choose(ts, rows);
+		}
+		return self.split(ts, rows);
+	}
+
+	// split goes through the cases of the first column.
+	fn split(&self, ts: List<types.Type>, rows0: List<List<*Pat>>) ?List<string> {
+		val t = ts[0];
+		// An alternative is a row of its own.
+		var rows = rows0;
+		if rows.any(r => r[0].kind == PatKind.Or) {
+			rows = [];
+			for r in rows0 {
+				alternatives(r[0], q => rows.push([q].concat(r[1:])));
+			}
+		}
+		val asked = rows.any(r => r[0].kind != PatKind.Any);
+		if t == types.Invalid {
+			return None; // (an error has said why)
+		}
+		if isBoolean(t) && !types.isTypeParam(t) {
+			for n, name in ["true", "false"] {
+				if val Some(w) = self.into(CoverCase(n: n), ts, rows) {
+					return Some([name].concat(w));
+				}
+				if self.out || !asked {
+					return None;
+				}
+			}
+			return None;
+		}
+		val et = derefEnum(t);
+		if val e, ok = et.underlying().(*types.Enum); ok && self.c.opaqueOf(et).isNone() {
+			return self.variants(et, e, ts, rows, asked);
+		}
+		if val tt, ok = t.underlying().(*types.Tuple); ok {
+			val w = self.into(CoverCase(n: 0, parts: tt.elems), ts, rows)?;
+			val k = len(tt.elems);
+			return Some(["(" + strings.join(w[:k], ", ") + ")"].concat(w[k:]));
+		}
+		if val sl, ok = coreType(t).(*types.Slice); ok && rows.any(r => r[0].kind == PatKind.List) {
+			return self.lengths(sl.elem, ts, rows);
+		}
+		// Anything else: only a pattern that takes everything takes what no
+		// pattern has thought of. (Code translated from Go has matches
+		// that leave some out.)
+		val u = t.underlying();
+		match typeof(u) {
+			*types.Interface | *types.Pointer | *types.Signature | *types.MapType | *types.Chan => if translatedPkg(self.c.pkg.path) {
+				return None;
+			}
+			_ => {},
+		}
+		val w = self.into(CoverCase(n: 0), ts, rows)?;
+		return Some(["_"].concat(w));
+	}
+
+	// variants goes through those of the enum e, the type et of the first
+	// column.
+	fn variants(&self, et: types.Type, e: *types.Enum, ts: List<types.Type>, rows: List<List<*Pat>>, asked: bool) ?List<string> {
+		var named: List<bool> = [];
+		for _ in e.variants {
+			named.push(false);
+		}
+		for r in rows {
+			if r[0].kind == PatKind.Case {
+				named[r[0].n] = true;
+			}
+		}
+		// Those that no pattern names are one case: the rows for it are
+		// the same.
+		var others = false;
+		for i, v in e.variants {
+			if !named[i] {
+				if others {
+					continue;
+				}
+				others = true;
+				if val Some(w) = self.into(CoverCase(n: i), ts, rows) {
+					return Some([v.name].concat(w));
+				}
+			} else {
+				val k = len(v.fields);
+				if val Some(w) = self.into(CoverCase(n: i, parts: v.fields.map(f => f.typ).collect()), ts, rows) {
+					val text = if k == 0 { v.name } else { v.name + "(" + strings.join(w[:k], ", ") + ")" };
+					return Some([text].concat(w[k:]));
+				}
+			}
+			if self.out || !asked {
+				return None;
+			}
+		}
+		if !others && self.c.openType(et) {
+			// A variant that the other package adds.
+			if val Some(w) = self.into(CoverCase(n: -1), ts, rows) {
+				self.open = Some(et);
+				return Some(["_"].concat(w));
+			}
+		}
+		return None;
+	}
+
+	// lengths goes through a list's: each up to the longest that a pattern
+	// tells from the others, which stands for all longer ones. That is so
+	// if no pattern of a fixed length has as many elements, and no element
+	// is looked at both from the front and from the back.
+	fn lengths(&self, elem: types.Type, ts: List<types.Type>, rows: List<List<*Pat>>) ?List<string> {
+		var fixed, front, back = 0, 0, 0;
+		for r in rows {
+			val p = r[0];
+			if p.kind == PatKind.List {
+				if p.rest < 0 {
+					fixed = larger(fixed, len(p.parts));
+				} else {
+					front = larger(front, p.rest);
+					back = larger(back, len(p.parts) - p.rest);
+				}
+			}
+		}
+		val most = larger(fixed + 1, front + back);
+		var parts: List<types.Type> = [];
+		for n in most + 1 {
+			if val Some(w) = self.into(CoverCase(n: n, parts: parts, more: n == most), ts, rows) {
+				var els = w[:n].concat();
+				if n == most {
+					// (Between those looked at from the front and those
+					// from the back.)
+					els = w[:n - back].concat(["..."], w[n - back:n]);
+				}
+				return Some(["[" + strings.join(els, ", ") + "]"].concat(w[n:]));
+			}
+			if self.out {
+				return None;
+			}
+			parts.push(elem);
+		}
+		return None;
+	}
+
+	// into searches on with the first column's value taken to be the case
+	// c, whose parts are columns in its place.
+	fn into(&self, c: CoverCase, ts: List<types.Type>, rows: List<List<*Pat>>) ?List<string> {
+		val k = len(c.parts);
+		var left: List<List<*Pat>> = [];
+		for r in rows {
+			val p = r[0];
+			match p.kind {
+				Any => left.push(if k == 0 { r[1:] } else { blanks(k).concat(r[1:]) }),
+				Case => if p.n == c.n {
+					left.push(if k == 0 { r[1:] } else { p.parts.concat(r[1:]) });
+				},
+				List => {
+					val n = len(p.parts);
+					if p.rest < 0 && n == k && !c.more {
+						left.push(p.parts.concat(r[1:]));
+					} else if p.rest >= 0 && n <= k {
+						left.push(p.parts[:p.rest].concat(blanks(k - n), p.parts[p.rest:], r[1:]));
+					}
+				},
+				Const | Or => {},
+			}
+		}
+		return self.search(if k == 0 { ts[1:] } else { c.parts.concat(ts[1:]) }, left);
+	}
+
+	// choose is a step of the careful search: the rows that say no more
+	// than others are left out, a table seen before isn't searched again,
+	// and the column is taken first that decides most.
+	fn choose(&self, ts: List<types.Type>, rows0: List<List<*Pat>>) ?List<string> {
+		var rows: List<List<*Pat>> = [];
+		for r in rows0 {
+			self.work += len(rows);
+			if rows.any(o => takesRow(o, r)) {
+				continue;
+			}
+			rows = rows.filter(o => !takesRow(r, o)).collect();
+			rows.push(r);
+		}
+		val key = self.key(ts, rows);
+		if self.done[key] {
+			return None;
+		}
+		// Of the row that asks least, the column that most rows ask of.
+		var least = len(ts) + 1;
+		var col = 0;
+		for r in rows {
+			val n = r.count(p => p.kind != PatKind.Any);
+			if n < least {
+				least = n;
+				var most = 0;
+				for i, p in r {
+					if p.kind != PatKind.Any {
+						val by = rows.count(o => o[i].kind != PatKind.Any);
+						if by > most {
+							most = by;
+							col = i;
+						}
+					}
+				}
+			}
+		}
+		val found = self.split(toFront(ts, col), rows.map(r => toFront(r, col)).collect());
+		if self.out {
+			return None;
+		}
+		match found {
+			Some(w) => return Some(w[1:col + 1].concat(w[:1], w[col + 1:])),
+			None => {
+				self.done[key] = true;
+				return None;
+			},
+		}
+	}
+
+	// key is a text that is the same for tables that are.
+	fn key(&self, ts: List<types.Type>, rows: List<List<*Pat>>) string {
+		var lines = rows.map(r => strings.join(r.map(p => `${self.idOf(p)}`).collect(), ",")).collect();
+		lines.sort();
+		val head = ts.map(t => `${self.typeId(t)}`).collect();
+		return strings.join(head, ",") + ";" + strings.join(lines, ";");
+	}
+
+	fn typeId(&self, t: types.Type) int {
+		if val Some(i) = self.typs.findIndex(x => types.identical(x, t)) {
+			return i;
+		}
+		self.typs.push(t);
+		return len(self.typs) - 1;
+	}
+
+	// idOf returns p's number: that of every pattern that asks the same.
+	fn idOf(&self, p: *Pat) int {
+		if p.kind == PatKind.Any || p.kind == PatKind.Const {
+			return if p.kind == PatKind.Any { 0 } else { -1 }; // (each match's are the same two)
+		}
+		if p.id == 0 {
+			val kind = match p.kind {
+				Case => "c",
+				List => "l",
+				_ => "o",
+			};
+			val k = `${kind}${p.n}.${p.rest}(` + strings.join(p.parts.map(q => `${self.idOf(q)}`).collect(), ",") + ")";
+			p.id = match self.ids.get(k) {
+				Some(i) => i,
+				None => {
+					val i = len(self.ids) + 1;
+					self.ids[k] = i;
+					i
+				},
+			};
+		}
+		return p.id;
+	}
+}
+
+fn larger(a: int, b: int) int {
+	return if a > b { a } else { b };
+}
+
+fn blanks(n: int) List<*Pat> {
+	var out: List<*Pat> = [];
+	for _ in n {
+		out.push(anyPat);
+	}
+	return out;
+}
+
+// alternatives calls f with p, or with each of its alternatives.
+fn alternatives(p: *Pat, f: fn(*Pat)) {
+	if p.kind != PatKind.Or {
+		f(p);
+		return;
+	}
+	for q in p.parts {
+		alternatives(q, f);
+	}
+}
+
+// toFront returns xs with the element at i before the others.
+fn toFront<T>(xs: List<T>, i: int) List<T> {
+	return if i == 0 { xs } else { xs[i:i + 1].concat(xs[:i], xs[i + 1:]) };
+}
+
+// takesRow reports whether a takes all that b takes.
+fn takesRow(a: List<*Pat>, b: List<*Pat>) bool {
+	for i, p in a {
+		if !takes(p, b[i]) {
+			return false;
+		}
+	}
+	return true;
+}
+
+fn takes(a: *Pat, b: *Pat) bool {
+	if a.kind == PatKind.Any || b.kind == PatKind.Const || a == b {
+		return true;
+	}
+	if b.kind == PatKind.Or {
+		return b.parts.all(q => takes(a, q));
+	}
+	return match a.kind {
+		Case => b.kind == PatKind.Case && a.n == b.n && takesRow(a.parts, b.parts),
+		List => b.kind == PatKind.List && a.rest == b.rest && len(a.parts) == len(b.parts) && takesRow(a.parts, b.parts),
+		Or => a.parts.any(q => takes(q, b)),
+		Any | Const => false,
+	};
+}

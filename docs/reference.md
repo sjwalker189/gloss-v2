@@ -3165,9 +3165,13 @@ A match must be **exhaustive**: for every possible value some arm
 without a condition must match. The compiler checks this for an enum
 (every variant), a union (every member type), a `bool` (both values),
 an `Option` and `Result`, a list (every length) and tuples of those,
-and names a case that is missing. Any other type (a number, a
-string, an interface such as `error`, a pointer) needs a `_` arm or
-an arm that is a bare name.
+and names a case that is missing. It looks into their parts, however
+deep, so `(Some(true), _)` and `(None, _)` leave `(Some(false), true)`
+out. Any other type (a number, a string, a struct, an interface such as
+`error`, a pointer) needs a `_` arm or an arm that is a bare name, and a
+constant's name counts for no case, whatever its value is. Where the arms
+test so many parts in so many combinations that the compiler can't tell in
+time whether one is missing, it says so, and asks for a `_` arm.
 
 An arm that no value can get to is an error where the compiler sees
 it: an arm after one that matches every value, and an arm whose
@@ -3255,7 +3259,8 @@ fn main() {}
 match on Light is not exhaustive: missing case Green
 ```
 
-**Matching on a type.** A match on a union names its member types,
+**Matching on a type.** A match on a union names its member types, or
+the name of another union for all of its types,
 and `match typeof(v)` names the types an interface value `v` may
 hold, with `_` for the rest. In an arm that names one type, the value
 matched has that type.
@@ -3480,7 +3485,7 @@ a value of that type, as with `==`: `Y` of a `const Y: i32` is an error
 where the value is an `int`. A name that starts with a capital letter is never
 a new `val`: it is a variant or a constant, or an error. A variable
 is not tested by a pattern; a condition does that, `x if x == limit`.
-Patterns nest to any depth. An enum's variants are written without
+Patterns nest to any depth, and give each name once. An enum's variants are written without
 the enum's name, or after it: `Tree.Leaf`, `Tree<int>.Leaf`. The name,
 and the type arguments if there are any, must be those of the value's
 type.
@@ -4304,7 +4309,8 @@ An attribute is `@name` or `@name(arguments)` before a declaration:
 
 A package that others import marks with `@open` the structs and enums
 it means to add to. Another package's match on an `@open` enum needs
-a `_` arm, and it constructs an `@open` struct with its fields named,
+a `_` arm (and a pattern `Some(_)` where it is within an option), and it
+constructs an `@open` struct with its fields named,
 so neither stops compiling when the variant or the field arrives. The
 package that declares the type is held to neither.
 
