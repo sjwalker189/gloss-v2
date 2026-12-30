@@ -108,11 +108,13 @@ within(p):
 single(p, t):
     n <- p.name
     o <- named(n, p)
-    if isUnion(t)
-            and o is TypeName:
+    if o is TypeName and isUnion(t):
         typeWithin(p)
-        return none
-    if not constantAt(p, n, t):
+    else if o is TypeName and param(t)
+            and not within(p):
+        error(p, "type for a value", n,
+            local(t), n)
+    else if not constantAt(p, n, t):
         bind(n, t)
 
 variantOf(t, n):
@@ -130,6 +132,8 @@ enumOf(t):
         return u.elem
     return none
 ```
+
+The name of a type can be a new name as well: `int` in `Some(int)` against a `?int` declares an `int`. It would be a trap where the reader expects types, so it is refused in a union, and as an arm where the value has the type of a parameter `T`.
 
 `enumOf` looks through one pointer. A `*Light` is matched like a `Light`, without a mark in the pattern. An enum that [[holds itself => 2.8]] needs no such step here: in `enum Nat { Zero, Next(Nat) }` the part has the type `Nat`, and that it lies elsewhere in memory is the later stage's affair.
 
@@ -152,15 +156,15 @@ typeIn2(p, t):
         outside(p, t)
 
 outside(p, t):
-    ms <- under(t).members
-    x <- first(a for a in written(p)
-        if a /= none
-        and a /= basic(Invalid)
-        and not any(identical(m, a)
-            for m in ms))
-    if x /= none:
-        errorOnce(p, "not one of them",
-            local(x), local(t))
+    for a in written(p):
+        if a /= basic(Invalid)
+                and not has(t, a):
+            n <- "nil"
+            if a /= none: n <- local(a)
+            errorOnce(p,
+                "not one of them", n,
+                local(t))
+            return none
 
 namesUnion(p):
     if p is VariantPat
@@ -243,7 +247,12 @@ parts(p, n, v):
         a <- basic(Invalid)
         if i < len(fs): a <- fs[i].typ
         pattern(p.args[i], a)
+    seen <- []
     for q in p.fields:
+        if code(q.name) in seen:
+            error(q.name, "given twice",
+                q.name)
+        append code(q.name) to seen
         f <- first(f for f in fs
             if f.name = q.name)
         if f = none and fs /= []:
@@ -278,7 +287,9 @@ partsOfNothing(p):
             basic(Invalid))
 ```
 
-Fewer parts than the variant has are no error: `Rect(w)` takes every rectangle, and `Rect` alone too. What is not named is not asked.
+Fewer parts than the variant has are no error: `Rect(w)` takes every rectangle, and `Rect` alone too. What is not named is not asked. But a part that is named twice is refused. `A(a: true, a: false)` would ask for both, and take nothing.
+
+The same name twice, as in `(b, b)`, is no error today. Both are declared, one after the other, and the body sees the last.
 
 Where the value is of no enum, a variant has nothing to mean. The message says what the writer may have wanted:
 
@@ -508,17 +519,13 @@ memberOf(p, t):
         errorOnce(p, "name in a union",
             local(t), p.name)
         return none
-    if p is VariantPat
-            and not namesType(p):
+    if p is VariantPat and (p.hasDot
+            or not alone(p)
+            or not namesType(p)):
         return none
+    b <- builtIn(p, t)
+    if b /= none: return b
     ms <- under(t).members
-    if p is VariantPat
-            and p.targs = none
-            and len(p.path) = 1 and
-            collection(named(
-                p.path[0], p)):
-        return first(m for m in ms
-            if builtAs(m, p.path[0]))
     a <- typeIn(p)
     if a = none or unalias(a) is Union:
         return none
@@ -531,6 +538,27 @@ memberOf(p, t):
         errorOnce(p, "not one of them",
             local(a), local(t))
     return m ?? a
+
+builtIn(p, t):
+    if not isUnion(t)
+            or p is not VariantPat
+            or p.targs /= none
+            or len(p.path) /= 1
+            or not collection(named(
+                p.path[0], p)):
+        return none
+    n <- p.path[0]
+    m <- first(m
+        for m in under(t).members
+        if builtAs(m, n))
+    if m = none:
+        errorOnce(p, "none built so",
+            local(t), article(n))
+    return m ?? basic(Invalid)
+
+article(n):
+    if n = "Array": return "an Array"
+    return "a " + code(n)
 
 builtAs(m, n):
     u <- unalias(m)
@@ -549,7 +577,7 @@ namesType(p):
     return o is TypeName
 ```
 
-`typeIn` finds [[the type that is written => 2.7]] at a pattern: `int`, `List<int>`, `time.Duration`. The bare names `List`, `Map` and `Array` stand for the first type of the union that is one. A generic type without arguments stands for the first of its instances in the union, and `List<int>` for this one alone.
+`typeIn` finds [[the type that is written => 2.7]] at a pattern: `int`, `List<int>`, `time.Duration`. `collection(o)` is true for [the three names](../operands/modes.md#names) `List`, `Map` and `Array` of the language, unless the program has given them another meaning. Alone, without arguments, they stand for the first type of the union that is one, and it is an error if there is none. A generic type without arguments stands for the first of its instances in the union, and `List<int>` for this one alone.
 
 {{check patterns-says}}
 | In `ask` | What the checker says |

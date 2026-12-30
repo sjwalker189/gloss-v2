@@ -46,7 +46,10 @@ unmatched(ts, rows):
     t <- ts[0]
     flat <- []
     for r in rows:
-        for q in alternatives([r[0]]):
+        qs <- [none]
+        if not takesAll(r[0], t):
+            qs <- alternatives([r[0]])
+        for q in qs:
             append [q] + r[1:] to flat
     tried <- false
     for c in cases(t,
@@ -79,7 +82,7 @@ alternatives(ps):
     return out
 ```
 
-An alternative is a row of its own. Two lines are there for speed, and without them the answers are the same:
+An alternative is a row of its own, unless one of them takes everything. Two lines are there for speed, and without them the answers are the same:
 
 - **A row that takes everything ends the search.** This is the first question. A row that is left when there are no columns is such a row too, so the case of no columns needs no other.
 - **Of the cases that no row names, only the first is tried.** They are the variants, the constants and the lengths for which every row that is left takes the whole column. For all of them the same rows are left, so what is no hole behind the first is none behind the others.
@@ -94,7 +97,7 @@ takesAll(p, t):
         return any(takesAll(q, t)
             for q in p.alternatives)
     if p is not BindPat: return false
-    if isUnion(t)
+    if (isUnion(t) or param(t))
             and named(p.name, p)
                 is TypeName:
         return false
@@ -192,6 +195,11 @@ partsFor(p, c, t):
     if c.kind = Rest and p is VariantPat
             and enumOf(t) /= none:
         return []
+    if c.kind = Rest and p is BindPat
+            and param(t)
+            and named(p.name, p)
+                is TypeName:
+        return []
     return none
 
 blanks(n):
@@ -211,7 +219,7 @@ inOrder(p, c, t):
     return out
 ```
 
-The last two questions are for odd cases. `()` is the one value of `void`, as in `Ok(())`. And a variant of an opaque enum has been [reported already](names.md#a-variant), so it counts as taking everything, and no hole is reported at the same place.
+The last three questions are for odd cases. `()` is the one value of `void`, as in `Ok(())`. A variant of an opaque enum and a type against a `T` are [errors already](names.md#a-variant). They count as taking everything, so that no hole is reported beside them.
 
 ## An enum that may grow
 
@@ -332,13 +340,18 @@ untaken(t, ps):
         return none
     got <- []
     for p in alternatives(ps):
-        a <- none
-        if p is TypePat or namesUnion(p):
-            got <- got + written(p)
-        else if code(p) = "nil":
-            append none to got
-        else: a <- memberOf(p, t)
-        if a /= none: append a to got
+        ts <- []
+        if p is TypePat or namesUnion(p)
+                or code(p) = "nil":
+            ts <- written(p)
+        else:
+            a <- memberOf(p, t)
+            if a /= none: ts <- [a]
+        if any(a /= none
+                and not has(t, a)
+                for a in ts):
+            return none
+        got <- got + ts
     for m in under(t).members:
         if not any(g /= none
                 and identical(g, m)
@@ -353,7 +366,7 @@ untaken(t, ps):
     return none
 ```
 
-In `got`, `none` stands for `nil`. [`memberOf`](names.md#where-the-value-is-a-union) and [`written`](match.md#a-match-on-the-type) are the procedures of the pages before.
+In `got`, `none` stands for `nil`. An arm with a type that the union does not have is an error of its own, and perhaps it is meant for the one that would be missing. So nothing more is said then. [`memberOf`](names.md#where-the-value-is-a-union) and [`written`](match.md#a-match-on-the-type) are the procedures of the pages before.
 
 ## By hand
 

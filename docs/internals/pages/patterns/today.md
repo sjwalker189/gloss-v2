@@ -256,6 +256,13 @@ Two faults let an arm take a value that is not its own:
 | `import std.time; fn f(x: time.Duration \| int) { match x { time.Duration => {}, int => {} } }` | `match on time.Duration \| int is not exhaustive: missing case time.Duration` | accepted |
 | `import std.post.{Card}; import std.more.post as other; fn f(x: Card \| other.Card) { match x { Card => {} } }` | accepted | `match on post.Card \| post.Card is not exhaustive: missing case post.Card` |
 | `type Few = int \| string; fn f(x: int \| string \| nil) { match x { Few => {}, nil => {} } }` | `match on int \| string \| nil is not exhaustive: missing case int` | accepted |
+| `type Few = int \| string; fn f(x: int \| string) { match typeof(x) { Few => {} } }` | `match typeof(x) is not exhaustive: missing case int` `Few is not one of the types of int \| string` | accepted |
+| `fn f(x: int \| string) { match typeof(x) { nil => {}, _ => {} } }` | accepted | `nil is not one of the types of int \| string` |
+| `fn f(x: int \| string) { match x { List => {}, _ => {} } }` | accepted | `int \| string has no type that is a List` |
+| `fn f(x: List<int> \| string) { match typeof(x) { List => {}, string => {} } }` | `match typeof(x) is not exhaustive: missing case List<int>` `List<T> is not one of the types of List<int> \| string` | accepted |
+| `fn f(x: int \| string) { match x { f64 => {} } }` | `match on int \| string is not exhaustive: missing case int` `f64 is not one of the types of int \| string` | `f64 is not one of the types of int \| string` |
+| `fn f<T any>(x: T) { match x { int => {} } }` | accepted | `int can't match a value of type T: int is a type, and a pattern tests the value: to match on its type, write match typeof(v) { int => ... }` |
+| `enum E { A(a: bool, b: bool) } fn f(x: E) { match x { A(a: true, a: false) => {}, A(a: false) => {} } }` | accepted | `duplicate argument a` |
 | `fn f(x: int \| string, y: bool) { match x { int \| f64 if y => {}, _ => {} } }` | accepted | `f64 is not one of the types of int \| string` |
 | `fn f<T int \| u8>(x: T) { match x { 3 => {}, _ => {} } }` | `a match on T has type arms, and 3 is a value: match the type, and test the value in its arm` | accepted |
 | `fn f(xs: List<int>) { match xs { [a, ...b, ...c] => {}, _ => {} } }` | accepted | `a list pattern can have only one ...` |
@@ -265,8 +272,11 @@ Two faults let an arm take a value that is not its own:
 | `import std.post; const same = post.Colour.Red; fn f(x: post.Colour) { match x { Red => {}, Green => {}, same => {} } }` | accepted | `match on post.Colour needs a _ arm: post.Colour is @open, and may gain variants` |
 | `enum E { A, B } fn f(x: E) { match x { E.no.A => {}, _ => {} } }` | accepted | `E.no.A can't match a value of type E: a pattern tests for a literal, a constant or an enum's variant` |
 
-Three more have no place in the table:
+Two of these let values go wrong when the program runs. `int => ...` against a `T` takes every value, a text too. And `A(a: true, a: false)` counts as an arm for `a: true`, but takes nothing.
+
+Four more have no place in the table:
 
 - **Four forms stop the compiler** with "internal compiler error", in the stage after the checker: two `...` in one list pattern; `Few` as an arm, for a `type Few = int | string`; an arm with a guard and a type that the union does not have; and a constant with a small letter whose value is a variant, `const same = Light.Red`, as the first arm of a match.
 - **The search has no limit.** For a tuple `seekRow` asks for every case of every column, tested or not. A match on six values of an enum with 20 variants took four seconds, and one on seven took a minute, each with two arms that name one variant.
-- **A message can come twice** at one place, since the search looks for the types of arms too, and reports what it finds on the way. For the same reason nothing is said of a wrong type where the search does not come by, in an arm with a guard.
+- **A message can come twice** at one place, since the search looks for the types of arms too, and reports what it finds on the way. For the same reason nothing is said of a wrong type where the search does not come by, in an arm with a guard. A type in an alternative of a `match typeof` is reported at the beginning of the arm.
+- **After `match typeof(x)` with an `x` that has an error** the compiler takes `x` for an `any`, and asks for a `_` arm as well.

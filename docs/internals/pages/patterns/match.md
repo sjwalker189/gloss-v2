@@ -59,6 +59,11 @@ isUnion(t):
     return under(t) is Union
         and not param(t)
 
+has(t, a):
+    if a = none: return under(t).hasNil
+    return any(identical(m, a)
+        for m in under(t).members)
+
 guard(g):
     x <- valued(g, basic(Bool))
     if x.mode /= Invalid and
@@ -73,7 +78,7 @@ guard(g):
 4. **Arms that nothing reaches** are reported next.
 5. **Each arm** gets a scope of its own, in the scope around the match. The names of its pattern are entered there, and its guard and its body see them. The next arm does not.
 
-The type of `s` can be a [[union => 2.1]]. Then an arm names one of its types, and `narrow` enters the name `s` again in the scope of the arm, as a `val` of this type. [[2.16]] tells more about names whose type changes. It works for a name only: in `match p.x { int => ... }` the field `p.x` keeps its type.
+`has(t, a)` asks whether the union `t` has the type `a` in it, where `none` stands for `nil`. The type of `s` can be a [[union => 2.1]]. Then an arm names one of its types, and `narrow` enters the name `s` again in the scope of the arm, as a `val` of this type. [[2.16]] tells more about names whose type changes. It works for a name only: in `match p.x { int => ... }` the field `p.x` keeps its type.
 
 The body is a statement or a value, as [the parser has decided](../exprs/match.md#the-arms). A statement is looked at [[like any other => 2.13]]. If the match is a value, the types of its arms are joined to one, which is told in [[2.14]].
 
@@ -126,8 +131,14 @@ typeMatch(m, x):
     null <- false
     for a in m.arms:
         p <- a.pattern
-        ts <- [meantBy(u, p, ms, t)
-            for u in written(p)]
+        ts <- []
+        for q in alternatives([p]):
+            b <- builtIn(q, t)
+            if b /= none: append b to ts
+            else:
+                ts <- ts + [meantBy(u,
+                        q, ms, t)
+                    for u in written(q)]
         if len(ts) = 1 and ts[0] /= none:
             if x is NameExpr:
                 narrow(a, x.name, ts[0])
@@ -159,8 +170,8 @@ typeMatch(m, x):
     if left /= none:
         error(m, "type missing", code(
             m.subject), local(left))
-    else if under(t) is Union
-            and under(t).hasNil
+    else if isUnion(t)
+            and has(t, none)
             and not null:
         error(m, "type missing", code(
             m.subject), "nil")
@@ -192,11 +203,6 @@ anyDeclared(c):
 ```pseudo | The types that an arm names, with none for nil. typeIn(p) is the type that is written at p, or none if it is no type.
 written(p):
     if p is WildcardPat: return []
-    if p is OrPat:
-        ts <- []
-        for q in p.alternatives:
-            ts <- ts + written(q)
-        return ts
     if code(p) = "nil": return [none]
     a <- none
     if p is not LiteralPat:
@@ -213,7 +219,12 @@ written(p):
 
 ```pseudo | What a type that is written in the arm p stands for.
 meantBy(a, p, ms, t):
-    if a = none: return none
+    if a = none:
+        if isUnion(t)
+                and not has(t, none):
+            error(p, "not one of them",
+                "nil", local(t))
+        return none
     if ms /= none:
         u <- first(u for u in ms
             if identical(u, a)
@@ -245,8 +256,8 @@ meantBy(a, p, ms, t):
 - **An interface can hold any number of types**, so an arm `_` has to be there. A constraint with `~int` allows every type that is declared from `int`, and an arm `int` takes the `int` alone.
 - **A name is not enough for the rest.** `other => ...` is no type, and only `_` stands for all others.
 - **A guard** is allowed on a union. Of an interface or a type parameter the later stage makes one single choice by the type, which cannot go on to the next arm when a guard fails.
-- **`nil`** is an arm of its own where the union has it.
-- **A generic type without arguments**, `Tree`, stands for the first type of the union that is a `Tree`. `unfilled(a)` are the type parameters of a generic type that has got no arguments, and `origin(a)` is the generic type of an instance.
+- **`nil`** is an arm of its own where the union has it, and an error where it has not.
+- **A generic type without arguments**, `Tree`, stands for the first type of the union that is a `Tree`. `unfilled(a)` are the type parameters of a generic type that has got no arguments, and `origin(a)` is the generic type of an instance. `List`, `Map` and `Array` have [their own rule](names.md#where-the-value-is-a-union), `builtIn`.
 - **A path** like `p.x` in `typeof(p.x)` gets the arm's type too: [[2.16]].
 
 {{check patterns-says}}
