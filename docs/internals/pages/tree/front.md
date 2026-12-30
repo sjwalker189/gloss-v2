@@ -353,13 +353,13 @@ The back end reads the unit into memory, and the front end's own file is removed
 
 ### The names of files in the unit
 
-The program that is built says in a traceback which file a function is from, and that name comes from the unit. The writer puts the directory of the first file in front of each name that does not begin with `/`, and then applies `-trimpath`. For `ok.gl` that directory is `.`, and nothing changes. For `sub/ok.gl` it is `sub`, and the name in the unit is `sub/sub/ok.gl`. This is wrong. It does no harm in a build, for the build command gives every name from the root on. Your own version can write the name as it was given.
+The program that is built says in a traceback which file a function is from, and that name comes from the unit. The writer takes each name as it was given on the command line, without a `./` in front, and applies `-trimpath`.
 
-```run | The wrong name can be seen in the compiled package.
+```run | The name can be seen in the compiled package.
 mkdir sub
 cp ok.gl sub/ok.gl
 "$T/glossc" -p p -importcfg importcfg -pack -o p.a sub/ok.gl
-grep -aqF sub/sub/ok.gl p.a
+grep -aqF sub/ok.gl p.a
 ```
 
 The value of `-trimpath` is a list of `FROM=>TO`, with a `;` between two. The first entry that fits is applied, and only that one.
