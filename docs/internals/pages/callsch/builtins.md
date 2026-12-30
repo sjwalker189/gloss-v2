@@ -510,6 +510,12 @@ ofUnsafe(e, name):
     as <- e.args
     xs <- operands(as, none)
     if name in ["sizeof", "alignof"]:
+        x <- xs[0]
+        v <- as[0].value
+        if x.mode /= Invalid
+                and noNil(settled(x, v),
+                    v) = basic(Invalid):
+            return invalid()
         n <- sizeOf(xs[0].type)
         if name = "alignof":
             n <- alignOf(xs[0].type)
@@ -600,6 +606,7 @@ offsetIn(e, v):
 | In a function | What the checker says |
 | --- | --- |
 | `_ = unsafe.sizeof(p);` | accepted |
+| `_ = unsafe.sizeof(nil);` | `nothing here says what type this nil is of: write the type` |
 | `_ = unsafe.offsetof(n);` | `unsafe.offsetof takes a field of a struct value, x.f, and n is not one` |
 | `unsafe { _ = unsafe.slice(n, 1); }` | `unsafe.slice takes a pointer to the first element, *T: n (variable of type int) is not one` |
 | `_ = unsafe.add(rawptr(q), 1);` | `pointer arithmetic, unsafe.add, must be inside an unsafe { } block` |

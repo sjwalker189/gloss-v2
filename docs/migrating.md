@@ -1212,3 +1212,5 @@ is refused.
   `b << (1 << n)` of a `u8` `b` the 1 was a `u8`, and for an `n` of 8 the
   count 0. A program that relied on this has to convert the count,
   `b << u8(1 << n)`.
+- **`xs...` in a struct value** is an error: `Size(n...)` was `Size(n)`. The
+  dots are for a function's variadic parameter: take them out.

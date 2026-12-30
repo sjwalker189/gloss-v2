@@ -92,9 +92,7 @@ inOrder(c, s, done):
         if t /= none and not rest
                 and as[k].value
                 is SpreadExpr:
-            look(as[k], none)
-            error(as[k],
-                "dots nowhere", as[k])
+            noDots(as[k])
         else if t /= none:
             give(as[k], t,
                 "argument to " + to, done)
