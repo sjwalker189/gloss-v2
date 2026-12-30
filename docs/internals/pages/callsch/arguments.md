@@ -250,7 +250,7 @@ A name is compared to the letter. A variadic parameter cannot be named, for `res
 
 ## The results of a call
 
-`add(pair())` is allowed, where `pair` returns `(int, int)`. The two results are the two arguments. It is so only if the call is the one argument and the function takes several: it has more than one parameter, or a variadic one. So `fmt.println(pair())` writes two values.
+`add(pair())` is allowed, where `pair` returns `(int, int)`. The two results are the two arguments. `add(1 |> twice)` is the same, for [a pipeline](pipelines.md) is a call. It is so only if the call is the one argument and the function takes several: it has more than one parameter, or a variadic one. So `fmt.println(pair())` writes two values.
 
 A function with a variadic parameter alone could also take the tuple as one argument. It does so if its elements are tuples, so that `pairs.push(pair())` adds one, and if the tuple is the one result of a generic function. `fmt.println(best.unwrap((0, 0)))` writes a pair in parentheses, for the `T` of `unwrap` is a pair here. `givesSeveral(v)` tells the two sorts of call apart.
 
@@ -262,6 +262,7 @@ resultsOf(c, s):
         return none
     v <- c.args[0].value
     if v is not CallExpr
+            and not isPipe(v)
             or c.args[0].known /= none:
         return none
     t <- peek(v, none)
@@ -272,6 +273,10 @@ resultsOf(c, s):
             or not givesSeveral(v)):
         return none
     return t.elems
+
+isPipe(v):
+    return v is BinaryExpr
+        and v.op = "|>"
 
 ofSeveral(c, s, ts):
     v <- c.args[0].value

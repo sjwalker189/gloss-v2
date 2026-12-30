@@ -2148,11 +2148,11 @@ gives the elements of the tuple `t` as arguments.
 
 A function with several **results** has a tuple as its result type,
 and `return a, b;` returns one. The call is used as a tuple, or its
-results are named apart: `val q, r = divmod(7, 2);`. A call that is the
-one argument of a function that takes several gives it each of its
-results: `f(divmod(7, 2))` is `f(3, 1)`. So it is with a function whose
-one parameter is variadic, unless that takes tuples. No default is used
-beside them.
+results are named apart: `val q, r = divmod(7, 2);`. A call, or a
+pipeline into a function, that is the one argument of a function that
+takes several gives it each of its results: `f(divmod(7, 2))` is
+`f(3, 1)`. So it is with a function whose one parameter is variadic,
+unless that takes tuples. No default is used beside them.
 
 ```gloss
 import std.fmt;
