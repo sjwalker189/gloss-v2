@@ -112,9 +112,6 @@ single(p, t):
             and o is TypeName:
         typeWithin(p)
         return none
-    v <- variantOf(t, n)
-    if v /= none and v.fields = []:
-        return none
     if not constantAt(p, n, t):
         bind(n, t)
 
@@ -136,7 +133,7 @@ enumOf(t):
 
 `enumOf` looks through one pointer. A `*Light` is matched like a `Light`, without a mark in the pattern. An enum that [[holds itself => 2.8]] needs no such step here: in `enum Nat { Zero, Next(Nat) }` the part has the type `Nat`, and that it lies elsewhere in memory is the later stage's affair.
 
-A type in a pattern is a whole arm, or one of its alternatives, and nothing else. Deeper inside, [the later stage](today.md) would have to test a tag in the middle of other tests:
+A type in a pattern is a whole arm, or one of its alternatives, and nothing else. Deeper inside, the later stage would have to test a tag in the middle of other tests:
 
 ```pseudo | errorOnce is error, but silent if the message before it was the same at the same place.
 typeWithin(p):
@@ -224,7 +221,7 @@ alone(p):
     return p.args = [] and p.fields = []
 ```
 
-`chosenVariant` notes the variant at the node of the pattern. From this note the later stage knows [[which tag to compare => 3.10]].
+`chosenVariant` notes the variant at the node of the pattern. From this note the later stage knows [[which tag to compare => 3.5]].
 
 `Some(x)` against an interface asks whether there is a value in it. `recover()` gives an `any`, which holds nothing if nobody has panicked. `x` is the same value again.
 

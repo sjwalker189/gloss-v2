@@ -30,18 +30,18 @@ unmatched(ts, rows):
         if rows = []: return []
         return none
     t <- ts[0]
-    all_ <- []
+    flat <- []
     for r in rows:
         for q in alternatives([r[0]]):
-            append [q] + r[1:] to all_
-    cs <- cases(t, [r[0] for r in all_])
+            append [q] + r[1:] to flat
+    cs <- cases(t, [r[0] for r in flat])
     if cs /= [] and all(
             takesAll(r[0], t)
-            for r in all_):
+            for r in flat):
         cs <- cs[:1]
     for c in cs:
         left <- []
-        for r in all_:
+        for r in flat:
             ps <- partsFor(r[0], c, t)
             if ps /= none:
                 left <- left
@@ -120,9 +120,11 @@ partsAsked(v, ps):
 | a list, if there is a list pattern | the lengths that matter, see below | the elements |
 | all others: numbers, strings, structs, interfaces, pointers, functions, maps, arrays, a part that is a union | one, "anything" | none |
 
+`translated` is true for a few packages of the toolchain and the runtime that were translated from Go, whose matches need no `_` on such types. They are those with "`nil` pointers" on [the page on paths](../ref/path-rules.md), but for the ones under `gloss/`.
+
 The parts of a variant are looked at only where a pattern has named it. This keeps the text of the answer short, `Rect` and not `Rect(_, _)`. It is also what makes the search end. A `Nat` has a part that is a `Nat` again. Only a pattern that goes deeper makes the search go deeper, and a pattern ends somewhere.
 
-The last line has the numbers. They have far too many cases, but an `int` that no arm mentions always exists. So only a pattern that takes everything takes this one case. It is so for `u8` as well, though 256 arms could cover it: [[2.15]] asks for `_` there. A tag of a union inside a tuple is not asked for either, since a pattern [cannot name a type there](names.md#a-name-with-a-small-letter).
+The last line has the numbers. They have far too many cases, but an `int` that no arm mentions always exists. So only a pattern that takes everything takes this one case. It is so for `u8` as well, though 256 arms could cover it: the language asks for `_` there. A tag of a union inside another pattern is not asked for either, since a pattern [cannot name a type there](names.md#a-name-with-a-small-letter).
 
 ```pseudo | The patterns for the parts of the case c if p takes it, or none. The second makes n of them that take everything.
 partsFor(p, c, t):
@@ -176,11 +178,10 @@ takesAll(p, t):
             and named(p.name, p)
                 is TypeName:
         return false
-    return variantOf(t, p.name) = none
-        and constantOf(p, p.name) = none
+    return constantOf(p, p.name) = none
 ```
 
-A name takes everything if it declares, so the four meanings [of the second page](names.md) return here. `(a, b)` takes every pair and yet is no such pattern. It need not be: the case of the tuple takes it apart, and then `a` and `b` are asked.
+A name takes everything if it declares, so the question [of the second page](names.md), what a name means here, returns. `(a, b)` takes every pair and yet is no such pattern. It need not be: the case of the tuple takes it apart, and then `a` and `b` are asked.
 
 ## How many lengths a list has
 
@@ -248,7 +249,7 @@ elementsFor(p, c):
 
 `most` elements or more are one case, because then no pattern of a fixed length fits, and the elements that are looked at from the front and from the back do not overlap. The case has `most` columns, and the ones in the middle stand for all others.
 
-If `front + back` is the smaller number, `fixed + 1` alone would do. A search with `front + back` cases too many is still right, and only slower. One case too few is a hole.
+A search that tries more lengths than these is still right, and only slower. One length too few is a hole.
 
 ## The answer as a text
 
@@ -321,7 +322,7 @@ In `got`, `none` stands for `nil`. [`memberOf`](names.md#where-the-value-is-a-un
 | `Value` | `int`, `string` | `List<int>` |
 | `Value` | `int \| string`, `List` | `nil` |
 
-For the last line but three, look at the length 1. `[true, ...]` takes `[true]`, and `[_, ..., true]` needs two elements. The table for this length has one row, `true`, and a column of type `bool`. The case `false` has no row left, and the way back puts `false` between brackets.
+Take the last list, and the length 1. `[true, ...]` takes `[true]`, and `[_, ..., true]` needs two elements. The table for this length has one row, `true`, and a column of type `bool`. The case `false` has no row left, and the way back puts `false` between brackets.
 
 ## Cost
 

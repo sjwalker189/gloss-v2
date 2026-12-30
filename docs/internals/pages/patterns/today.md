@@ -5,13 +5,13 @@ place: 5
 need: Optional for a rebuild that uses the exact search. Required to give the same messages as today's compiler.
 search: The search that today's Gloss compiler has instead of the exact one, the matches it accepts although some value has no arm, the right matches it refuses, its other faults with patterns, and how to test your own checker of patterns.
 
-```patterns-search now | The same match as on the page before, and today's compiler. It counts the variants of the first column, and does not go into their parts.
+```patterns-search now | Today's search, for a match on a `(?bool, bool)`. It counts the variants of the first column, and does not go into their parts.
 (?bool, bool)
 (Some(true), _)
 (None, _)
 ```
 
-`(Some(false), true)` has no arm, and the compiler accepts this match. The program that comes out does not stop there. No arm runs, and the match as a value gives [[the zero value => 2.3]] of its type: 0, an empty text, or a pointer that points to nothing. The language promises that [some arm matches every value](../reference.md#the-language), so this is a fault. You need this page only to give the same answers.
+`(Some(false), true)` has no arm, and the compiler accepts this match. The program that comes out does not stop there. No arm runs, and the match as a value gives [[the zero value => 2.3]] of its type: 0, an empty text, or a pointer that points to nothing. The language promises that some arm matches every value, so this is a fault. You need this page only to give the same answers.
 
 ## Three searches
 
@@ -65,15 +65,14 @@ seekVariant(e, qs):
         if len(v.fields) = 1:
             subs <- []
             for p in ps:
+                parts <- p.args
+                    + [f.pattern
+                        for f in p.fields]
                 if len(p.args) = 1:
                     subs <- subs
                         + p.args
                 else if all(loose(q)
-                        for q in p.args)
-                        and all(loose(
-                            f.pattern)
-                        for f
-                        in p.fields):
+                        for q in parts):
                     append none to subs
             if subs = []:
                 return v.name + "(_)"

@@ -15,7 +15,7 @@ Then there is a question that no single arm can answer. The function returns an 
 
 This chapter has both parts. This page goes through a match from the outside. [The next](names.md) says what a pattern means against a type, and [the third](values.md) what a constant does in it. [The fourth](search.md) has the search for a value without an arm. [The last](today.md) shows where the search of today's compiler is wrong, and how to test your own.
 
-What comes in is [the tree of the match](../exprs/match.md) and the scope around it. What goes out are the types of the new names, a note at each pattern that means a variant or a constant, and messages. The later stage that [[writes the tests => 3.10]] reads the notes and asks nothing again. The pseudocode is written like that of [the chapter before](../operands/modes.md#how-to-read-the-pseudocode), and is run beside the compiler in the same way. Its messages stand there as names. Their texts, and all words that no page of the chapter defines, are on [a page for looking up](../ref/patterns-messages.md).
+What comes in is [the tree of the match](../exprs/match.md) and the scope around it. What goes out are the types of the new names, a note at each pattern that means a variant or a constant, and messages. The later stage that [[writes the tests => 3.5]] reads the notes and asks nothing again. The pseudocode is written like that of [the chapter on expressions](../operands/modes.md#how-to-read-the-pseudocode), and is run beside the compiler in the same way. Its messages stand there as names. Their texts, and all words that no page of the chapter defines, are on [a page for looking up](../ref/patterns-messages.md).
 
 ## The whole match
 
@@ -218,10 +218,11 @@ meantBy(a, p, ms, t):
             error(p, "not one of them",
                 local(a), local(t))
         return u ?? a
-    if unfilled(a) /= []:
+    qs <- unfilled(a)
+    if qs /= []:
         error(p, "needs arguments",
             a.name, joined(
-            [q.name for q in unfilled(a)]))
+                [q.name for q in qs]))
         return basic(Invalid)
     why <- ok
     if a /= basic(Invalid)
