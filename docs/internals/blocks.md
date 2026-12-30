@@ -47,6 +47,17 @@ is held to is in the last column.
 | `exprs-patterns` | check | a pattern, and its nodes from the outside in | the parser |
 | `exprs-shapes` | check | an expression, and the same with parentheses that show how it is read | the parser |
 | `exprs-switches` | check | a switch of the parser, and which procedures turn it on, off, and ask it | the pages' pseudocode, which is run |
+| `typesunion-universe` | check | names of the universe, the sort of their object, the record of a type, and the text of the underlying type | the compiler's outermost scope: each name once |
+| `types-basics` | check | the basic types by their texts, with their kinds, and which are whole numbers, numbers and untyped | the checker's records, and the source for the kinds |
+| `types-carriers` | check | the basic types, and the private types of the prelude with their methods | the function that knows them, and the prelude |
+| `types-finds` | check | a program, a name, and the type of what the name stands for at its last use, or "refused" and a part of the first message | the checker, and the page's steps, which must find the same declarations |
+| `types-prints` | check | a type as it is written, and as it is printed in a program; a third column is for the package `acme/kit` | the checker, with the declarations of `running/types.gl` |
+| `types-records` | check | the records of some files that have a method, and their fields; the files, split by `,`, and the method follow the name | the source |
+| `types-under` | check | a type, and its underlying type | the checker |
+| `types-graph` | directive | `{{types-graph NAME... in FILE \| CAPTION}}`: the checker's records of types as a drawing | the checker |
+| `typedata` | stage | `typedata NAME...`: the same as lines of data | the checker |
+| `scopes` | stage | `scopes FUNC`: the scopes around the body of a function, with their names | the checker |
+| `names` | stage | `names FUNC` or `names Type.name`: the names in a function, and what each use stands for | the page's steps, which are held to the checker |
 | `funcnum-bounds` | check | the bits of the number of a failed bounds check | the function that makes it |
 | `funcnum-limits` | check | names and values | the constants of `internal/abi` |
 | `grammar-parses` | check | a sample, and "taken" or "refused" | the parser |
@@ -108,6 +119,13 @@ is held to is in the last column.
 | `exprs-tree` | fence | an expression on each line, and its tree as boxes | the parser |
 | `maps` | fence | a figure of a map in memory: see `gen/mapsshow.gl` | a map that the runtime made |
 | `maps-loop` | fence | a loop over a map, step by step | the same |
+| `relations-answers` | check | `relations-answers QUESTION`: types of `running/relations.gl`, and the answer to `identical`, `assignable`, `lookup` and the other questions of `gen/relationsask.gl` | the compiler's functions, and the pages' pseudocode, which is run |
+| `relations-kinds` | check | the kinds of the checker's records, and their fields | the source; the pseudocode reads no others |
+| `relations-misses` | check | a program that the compiler accepts and should not, and how it ends | the program is run |
+| `relations-tags` | check | a field as it is declared, and its notes | the compiler's function, and the pseudocode |
+| `relations-order` | check | the steps in which the procedures of 2.3 to 2.5 can be written: none calls one of a later step, and each belongs to one | the pseudocode |
+| `relations-declared` | directive | `{{relations-declared NAME... \| CAPTION}}`: declarations of `running/relations.gl` | the file |
+| `relations-steps` | fence | `relations-steps QUESTION PROCEDURE...`: the calls of these procedures while the question about the types in the body is answered | the pseudocode, run |
 | `regalloc` | directive | the steps of the second allocator for a function: see `gen/regallocshow.gl` | the second allocator, which is held to the compiler's |
 | `regalloc-edges` | directive | the moves on an edge | the same |
 | `regalloc-live` | directive | the values that live at the end of a block | the same, and the compiler's |
@@ -236,6 +254,18 @@ is held to is in the last column.
 | `nodes-titles` | check | the titles of `-W=2` | the compiler |
 | `nodes-typed` | check | the functions that make a node with its type | the source |
 | `nodes-written` | check | how an operation is written, and which are | the source |
+| `package-calls` | check | a file, and the functions `Gloss_...` of the prelude that the front end calls for it | the names in its unit |
+| `package-core` | check | the `pub` names of `internal/core`, all in the first column | the source |
+| `package-flags` | check | a file, a part of what is said of it, and the marks of that diagnostic | the checker, for a file outside of the tree |
+| `package-functions` | check | the attributes that only functions have, in one cell | the checker's list, and that of the pages' program |
+| `package-judges` | check | an attribute, a condition, and what is said | the messages of the pages' program, which is compared with the checker |
+| `package-lacks` | check | a prelude, a file, and what the compiler says of it with that prelude | `glossc`, run on both |
+| `package-late` | check | a question that the checker puts off, a file, and what is said of it | the checker, the number of such places in its source, and the order of the answers |
+| `package-links` | check | the `#` forms that go to the linker, in one cell | as `package-functions` |
+| `package-older` | check | a kind of node, a condition, a place, and what is said | as `package-judges` |
+| `package-order` | check | a step of the checker, what it goes by, a file that is wrong there, and what is said | the checker: every two rows are put at one place of two files with one name, and the first message is that of the earlier step |
+| `package-push` | check | a statement that calls `push`, and whether an `append` or a call is written for it | the names in the unit |
+| `package-says` | check | an import path, files with their names, and all that is said, or "accepted" | the checker, to the letter and in the order |
 | `nodes-source` | directive | `{{nodes-source FUNC STEP \| CAPTION}}`: the statements of a function after a step of `ir`, as source text | the second printer |
 | `nodes-walk` | directive | `{{nodes-walk FUNC STEP \| CAPTION}}`: the nodes of a function in the order of a walk | the tree that `-W=2` prints |
 | `ssaabi-numbers` | check | a constant, and its value | the constants of `internal/abi` |
@@ -273,3 +303,24 @@ is held to is in the last column.
 | `info-read` | check | a table of `Info`, and the directories of `compiler/lib` that read it | the source |
 | `info-skipped` | check | why, a file, and nodes that have no entry in `types`; after "but" those that have one | the checker, and the rules of the page, which are held to all packages |
 | `info` | stage | `info TABLE`: a table of `Info`, a line for each entry | the checker |
+| `consts-gives` | check | a constant expression, its type, and its value in full, "none", or "refused" and a part of the message | the checker, and the pages' evaluator |
+| `consts-near` | check | a value, and the bits of its nearest `f64` and `f32` | the same, and a program that prints them |
+| `consts-says` | check | a value, and how a message has it | the same |
+| `consts-machine` | check | a value, and how a message has it on a machine that rounds a product and a sum once, and on one that rounds twice | the pages' evaluator for both, and the checker for the machine that it runs on |
+| `consts-default` | check | the untyped types, a constant of each, and its default | the checker's types |
+| `consts-operators` | check | operators, and the kinds of constants on which they are defined | the checker, and the pages' evaluator |
+| `consts-becomes` | check | an untyped type, and the types that its constants can be stored as | the same |
+| `consts-ranges` | check | integer types, and the least and the greatest number of each | the same |
+| `consts-takes` | check | a type or `default`, a constant, and "taken" or the whole message | the same |
+| `consts-unions` | check | a union, a constant, and the member that it becomes | the same |
+| `consts-computed` | check | declarations, and whether `A` is a constant or computed | the checker |
+| `consts-values` | check | declarations, and the type and the value of `A`, or a message | the checker |
+| `consts-messages` | check | a sample, the message with words in capitals, one text for a word that is there twice, and its place | the checker, with every message about 12,000 made expressions |
+| `consts-faults` | check | an expression, its value by the pages, and what the compiler does wrongly | a program that is compiled and run: it fails when the compiler is corrected |
+| `consts-steps` | fence | constant expressions, one on a line, and the operand of each of their parts | the pages' evaluator, which is held to the checker |
+| `operands-faults` | check | a program, what the compiler says of it, and what is right | the compiler's checker; and the pages' pseudocode, with the changes of `running/operands/faults.txt` for the second column and without them for the third |
+| `operands-gives` | check | an expression in the function `ask` of `running/operands.gl`, the type that is expected or nothing, and what the record has: the columns Mode, Type, Value and Conversion | the compiler's checker, and the pages' pseudocode, which is run |
+| `operands-messages` | check | the names that the pseudocode of 2.10 has for messages, and their texts | the pseudocode uses each, and no other; the texts are compared with the compiler's when it is run |
+| `operands-says` | check | statements in that function, or a whole program, and all messages, or "accepted" | the compiler's checker, and the pseudocode |
+| `operands-steps` | fence | an expression in that function, a line each, with `TYPE <- ` before it if a type is expected | the pseudocode, run: the calls of `check` |
+| `operands-words` | check | words that the pseudocode of 2.10 takes from elsewhere | the pseudocode uses each, no page defines it, and all tables together have every such word once |

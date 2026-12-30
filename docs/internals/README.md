@@ -105,7 +105,9 @@ A page starts with `name: value` lines, up to the first blank one:
 The text is Markdown: `##` and `###` headings, paragraphs, lists, tables,
 `code` (`` ` `` for a backquote), **strong**, *stress*. A paragraph or an
 item is one line, however long. `{{m name}}` in the text is a value of
-`measured/`.
+`measured/`. A type like `*T` stands in backquotes, in a message and in a
+cell too: two of them in plain text would be a mark of stress, and the
+check refuses what looks like that.
 
 | Link | To |
 | --- | --- |
@@ -446,6 +448,11 @@ fn livenessOf(s: *Site) Result<Liveness, string> {
 
 - `regexOf(PATTERN)` is `regex.must`, which reads its pattern again at
   each call: in a loop that took more time than the work.
+- `runnerCommand(PROGRAM, ARGS...)` is `process.command` for the generator,
+  with `within(TIME)` for a limit, and `s.lab.command` gives one for a tool.
+  A small process of its own starts the program (`runner.gl`). With
+  `process.command` macOS copies the table of all the generator's memory for
+  each program, which once took more time than the checks.
 - `checkAlone(PATH, FILES, IMPORTER, USE)` is the compiler's checker. It
   keeps state in variables, and one runs at a time. `USE` gets the result,
   and returns plain data of it.
@@ -684,6 +691,32 @@ The second round, 27 chapters in twelve parts, added these.
     source. A helper of fewer than ten lines is printed, not described.
 29. A rule stands in one place. When a page is corrected, look for the same
     sentence on the reference pages.
+
+The chapters on types and checking added these.
+
+30. The pseudocode says what is *right*. What the compiler does wrongly is a
+    list of line changes, which the check applies before it compares, as
+    `running/operands/faults.txt` does. Then no reader copies a fault, and
+    every other difference shows. Run the right version over the tree too:
+    it has to refuse no real program.
+31. The input of a test holds no answer. If an outline marks what a name is,
+    the rule for it is untested. The answer comes from the end of the claim:
+    "the bits that a program gets" needs a program that prints them.
+32. A whole decision is one procedure. Rules that are spread over headings
+    are each right and together incomplete. All wording of messages stands
+    in one place, copied from runs.
+33. "No program suffers from it", "it has no influence" and "harmless" are
+    claims. Spend ten minutes on the program that would show the contrary,
+    with a limit of time and memory.
+34. For a limit run the last case that works and the first that fails. For
+    a flag, a passage "while X is looked at" and every form of a statement,
+    say for which node it holds: itself, inside it, through parentheses.
+35. A result that rests on a "no" given meanwhile is not kept. What is
+    emptied on entry is put back on leaving. Both mistakes were made.
+36. Try names in another order, a keyword as a name, a name that begins with
+    a letter outside ASCII, `_`, and a type called `T`.
+37. No check depends on the machine that runs it. A product and a sum in
+    floating point are rounded once on arm64 and twice on amd64.
 
 Start the site's check in the foreground: started with `&` or `nohup` it
 inherits ignored signals. Headless Chrome follows the system's theme, so

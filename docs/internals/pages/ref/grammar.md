@@ -93,13 +93,15 @@ Some forms mean something else inside others. The parser keeps a few flags for t
 
 | Switch | On in | Effect |
 |---|---|---|
-| `header` | what stands between `if` or `for` and its block | `loop {` is the name `loop` and the block. Off again in a block |
-| `head` | the same, but not in brackets there | `Debug {` is a name and the block, also before a label, `if Debug { rows: for ... }`. Elsewhere `T{a: 1}` is an error with a message of its own. Off again in a block, in a match and a switch, in parentheses, arguments, lists, objects, an index, a template and the `{ }` of an element |
-| `guard` | the condition after an arm's pattern | the `=>` ends the condition: `x => e` is no arrow function there. Off again in parentheses, arguments, lists and objects |
-| `args` | a constant among type arguments | `>` ends the arguments. Only the operators `+ - * / % << & &^ ^` are read. Off again in parentheses |
+| `header` | what stands between `if` or `for` and its block | `loop {` is the name `loop` and the block. Off again in a block and in brackets |
+| `head` | the same | `Debug {` is a name and the block, also before a label, `if Debug { rows: for ... }`. Elsewhere `T{a: 1}` is an error with a message of its own. Off again in a block, in a match and a switch, in parentheses, arguments, lists, objects, an index, a template and the `{ }` of an element |
+| `guard` | the condition after an arm's pattern | the `=>` ends the condition: `x => e` is no arrow function there. Off again in brackets |
+| `args` | a constant among type arguments | `>` ends the arguments. Only the operators `+ - * / % << & &^ ^` are read. Off again in brackets and in a block |
 | `arm` | the statement or value of a match's arm | a `,` ends the arm and does not go on with a list. Off again in a block and in a match inside |
 | `clause` | the statements of a `case` | the next `case` or `default` ends them |
 | `body` | the body of a named function | a function at the start of a line is a mistake |
+
+*In brackets* means in parentheses, arguments, lists, objects, an index, a template's `${ }` and the `{ }` of an element.
 
 Two more hold a name while they are on: `label` the label of a statement, and `tag` the name of an element. The name is the text of the token where the switch goes on. They may be nested, so a parser keeps two stacks.
 

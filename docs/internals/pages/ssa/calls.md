@@ -169,7 +169,7 @@ Three limits keep the row short: ten words, a depth of five, and offsets below 2
 | `TraceArgsOffsetTooLarge` | `0xfb` |
 | `TraceArgsSpecial` | `0xf0` |
 
-A compiled function without parameters has no such symbol. One in assembly with the older convention always has it, `NAME.arginfo0`, with nothing but `ff` if there are no parameters: the package that declares the function writes it. A function whose name contains a `[` was made from a generic one, and its first parameter is skipped. This is meant for the [[dictionary]], which no program knows of. It is wrong in two cases: a method has its receiver before the dictionary, so a trace shows the dictionary and leaves the receiver out; and a function that was compiled for a single set of types has no dictionary, and loses its first argument.
+A compiled function without parameters has no such symbol. One in assembly with the older convention always has it, `NAME.arginfo0`, with nothing but `ff` if there are no parameters: the package that declares the function writes it. The [[dictionary]] of a function that serves several sets of types is skipped, for no program knows of it. It is found by its name, `.dict`, and not by its place: it is the first parameter of a function, but in a method it stands behind the receiver, and a function that was compiled for a single set of types has none.
 
 ## Testing your own
 

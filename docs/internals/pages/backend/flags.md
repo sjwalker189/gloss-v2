@@ -31,7 +31,7 @@ The name of a setting is always that of its field in small letters. The type of 
 | Type | Kind | How it takes a value |
 | --- | --- | --- |
 | `bool` | a switch | `-pack`, or `-pack=false`. The value is one of `1 t T true TRUE True` or `0 f F false FALSE False` |
-| `CountFlag` | a count | `-m` adds 1, and so does `-m=true`. `-m=3` sets it, `-m=false` sets it to 0. The value has decimal digits, with a `+` or `-` before them or none |
+| `CountFlag` | a count | `-m` adds 1, and so does `-m=true`. `-m=3` sets it, `-m=false` sets it to 0. The value has decimal digits, with a `+` before them or none, and is not below 0 |
 | `int` | a number | `-c=4` or `-c 4`. The value is written as in Gloss: `0x1f`, `0b11`, `0o17`, `1_000`; and `017` is 15. It may have a `+` or `-` before it |
 | `string` | a text | `-o x.a` or `-o=x.a` |
 | `fn(string)` | an action | as a text. The function is called at once with the value |
@@ -46,7 +46,7 @@ The arguments are read twice. The front end comes first, with a loop of its own 
 
 ## Arguments from a file
 
-An argument `@FILE` stands for the words in that file, and among these may be another `@FILE`. This is done before all else, for a system does not take command lines of any length. A file that cannot be read ends the compiler.
+An argument `@FILE` stands for the words in that file, and among these may be another `@FILE`. This is done before all else, for a system does not take command lines of any length. A file that cannot be read ends the compiler, and so does one that names itself, or names another that names it.
 
 The words are split as a shell would, with fewer rules. A **space** here is a blank, a tab, a line feed or a carriage return. A line break is a line feed, or a carriage return with a line feed behind it.
 
@@ -132,18 +132,19 @@ A command line that cannot be read ends with the status 2: the line about it, an
 | `-pack=yes x` | `invalid boolean value "yes" for -pack: parse error` | 2 |
 | `-m=x x` | `invalid boolean value "x" for -m: invalid count "x"` | 2 |
 | `-m=0x2 x` | `invalid boolean value "0x2" for -m: invalid count "0x2"` | 2 |
+| `-l=-1 x` | `invalid boolean value "-1" for -l: invalid count "-1"` | 2 |
 | `-c=four x` | `invalid value "four" for flag -c: parse error` | 2 |
 | `-c=08 x` | `invalid value "08" for flag -c: parse error` | 2 |
 | `-c=99999999999999999999 x` | `invalid value "99999999999999999999" for flag -c: value out of range` | 2 |
 | `-d=nosuch=1 x` | `invalid value "nosuch=1" for flag -d: unknown debug key nosuch` | 2 |
-| `-pack` | `usage: compile [options] file.go...` | 2 |
+| `-pack` | `usage: glossc [options] file.gl...` | 2 |
 | `@nosuch x` | `open nosuch: no such file or directory` | 1 |
 | `-d=nil= x` | `compile: invalid debug value nil` | 1 |
 | `-env=X x` | `compile: -env argument must be of the form key=value` | 1 |
 | `-importcfg=nosuch x` | `compile: -importcfg: open nosuch: no such file or directory` | 1 |
 | `-c=0 x` | `compile: -c must be at least 1, got 0` | 1 |
 | `-race -msan x` | `compile: cannot use both -race and -msan` | 1 |
-| `-spectre=index x` | `compile: GOARCH=arm64 does not support -spectre=index` | 1 |
+| `-spectre=index x` | `compile: GLOSS_ARCH=arm64 does not support -spectre=index` | 1 |
 | `-spectre=index,foo x` | `compile: unknown setting -spectre=foo` | 1 |
 | `-d=fmahash=zz x` | `<unknown line number>: internal compiler error: fmahash: invalid pattern syntax: zz (please report)` | 3 |
 
@@ -183,7 +184,7 @@ for one in the value, split at each ",":
 
 The settings [of a pass](../ref/flags.md#the-settings-of-the-passes) are handed to the SSA passes, which know their own names: `ssa/PASS/FLAG=VALUE`. One that they do not know ends the compiler with the status 1: `compile: Did not find a phase matching PASS in -d=ssa/... debug option`, or, for a flag, `compile: Did not find a flag matching FLAG in -d=ssa/PASS debug option`.
 
-The variable is read after all flags, by the same rules, and so has the last word. There is one difference: a setting that does not exist ends the reading of the variable there, and nobody hears of it.
+The variable is read after all flags, by the same rules, and so has the last word. Only the message for a setting that does not exist is another one, "compile: GLOSS_COMPILEDEBUG: unknown debug key NAME", with the status 1 and without the help.
 
 Most settings are 0 or empty if they are not given. These begin with something else:
 
@@ -226,7 +227,7 @@ compile: FILE:LINE: invalid packagefile: syntax is "packagefile path=filename"
 
 The last two are for a line without a `=`, or with nothing on the left or the right of it.
 
-The file is read at the moment the flag is met. If the flag is there twice, the second file takes the place of the first for `packagefile`, and is added to it for `importmap`. The front end reads the file by the same form, but passes over what it does not understand.
+The file is read at the moment the flag is met. If the flag is there twice, the second file takes the place of the first for `packagefile`, and is added to it for `importmap`. The front end has read it before, with the same procedure, so the back end meets a wrong line only if there is no source file.
 
 Two more flags name a file with a form of its own. `-embedcfg` is JSON, an object with two members: `Patterns` has a list of files for each pattern of [[`#embed` => 3.40]], and `Files` the place of each file. Both have to be there. `-symabis` has the functions in assembly, and belongs to [[3.17]].
 
@@ -249,7 +250,7 @@ When all is read, the compiler goes through these points in this order, and stop
 
 1. The settings of `GLOSS_COMPILEDEBUG`.
 2. If `-std` is given and the path of the package is [one of the runtime's](../ref/path-rules.md), `-+` is switched on.
-3. The settings that end in `hash` [are read](search.md#the-pattern), but for those that are empty. If `loopvarhash` is given and `loopvar` is less than 11, `loopvar` is 1. An `IL` at the beginning of the value of `loopvarhash` is taken off, before the pattern is read: it says that the hash is of all places that a loop was inlined through, and not of the innermost.
+3. The settings that end in `hash` [are read](search.md#the-pattern), but for those that are empty. If `loopvarhash` is given and `loopvar` is less than 11, `loopvar` is 1. An `IL` at the beginning of the value of `loopvarhash` is taken off, before the pattern is read: it says that the hash is of all places that a loop was inlined through, and not of the innermost. Nothing behind it is an error, "compile: invalid debug value loopvarhash: no pattern follows IL".
 4. `-msan`, `-asan` and `-race`, in this order, are refused on a system that has none: "darwin/arm64 does not support -msan", with 1. Of the systems of Gloss, macOS has only `-race`, and Linux all three.
 5. `-spectre` is split at each comma, and blanks around a word are left out, and empty words. The words are `all`, `index` and `ret`, and `all` means both. First each word is looked at, and one that is none of these is an error. Then `index` is refused on any machine but amd64. `ret` is for amd64 only too, but on arm64 it is refused much later, by the assembler: "-spectre=ret not supported on arm64", with the status 2.
 6. `-dynlink` switches `-shared` on.
@@ -267,7 +268,7 @@ The numbers of the list matter only where two points touch one flag. `-c=0 -m` i
 
 ### `-l` is turned round
 
-The field for `-l` counts how often inlining was switched off. The inliner wants to know how eagerly it should work. So after the flags have been [noted](#what-is-noted-for-a-debugger), a value of 1 or less is replaced by 1 less that value:
+The field for `-l` counts how often inlining was switched off. The inliner wants to know how eagerly it should work. So after the flags have been [noted](#what-is-noted-for-a-debugger), the values 0 and 1 are exchanged:
 
 | Given | The field, from then on | It means |
 | --- | --- | --- |
@@ -294,13 +295,6 @@ A debugger wants to know if the code was optimized. The compiler writes a symbol
 
 It is made before `-l` is turned round, and only of flags that change the code: two compilations that differ in `-m` shall give the same object.
 
-## What is wrong here
-
-- `-l=-1` becomes 2, by the rule for 0 and 1. Nobody checks for less than 0, in any count.
-- `-d=loopvarhash=IL`, with nothing behind it, makes the compiler use a pattern that it has not made: "internal compiler error: panic: runtime error: invalid memory address or nil pointer dereference", with the status 3.
-- A setting that does not exist is an error in `-d` and silence in the variable.
-- The help calls the compiler `compile` and its files `file.go`.
-
 ## How to test your own
 
 `-goversion=X` prints X back in a message, quoted, behind the compiler's own version, which is a V here. In a response file it shows how a word was split:
@@ -312,7 +306,7 @@ exit 1
 ```
 
 ```output
-compile: version "V" does not match go tool version "a \"b"
+compile: version "V" does not match the version "a \"b" of -goversion
 ```
 
 The rows of the table above are run by the check of this site, and so are a hundred and fifty command lines made by chance. For each, the steps of this page and the compiler have to say the same, word for word. The number of a flag that is taken cannot be seen from outside, but its effect can: `-S` of any package prints the note for the debugger, and the listing of a package is the same with `-c=1` and without.

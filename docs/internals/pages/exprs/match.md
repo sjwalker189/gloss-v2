@@ -20,14 +20,18 @@ matchExpr(statements):
     with arm off, clause off:
         expr()
         need "{"
+        arms(statements)
+    take
+    wrap(m, MatchExpr)
+
+arms(statements):
+    with args off, guard off, header off:
         while here is not "}":
             if here is ";":
                 take
             else:
                 matchArm(statements)
                 comma()
-    take
-    wrap(m, MatchExpr)
 
 comma():
     if here is ",":
@@ -84,7 +88,7 @@ The brace makes the greatest difference. `x => { a }` has a block in a statement
 
 The arms of a match inside an arm are of the kind of the inner match. In the last line but one the inner `match` is a statement in the first column, and a value in the second, and so are its arms.
 
-**The switches.** `arm` is on while the body is read, so that a comma ends it. A body like `f(a, b)` is no exception: `arguments` has a loop of its own for its commas, and never asks. A `match` turns `arm` off for its subject and its patterns, and each of its arms turns it on again. `guard` is on between `if` and `=>`. The guard has no parentheses, so nothing but the `=>` ends it, and `x if x > limit => 1` must not find an arrow function there.
+**The switches.** `arm` is on while the body is read, so that a comma ends it. A body like `f(a, b)` is no exception: `arguments` has a loop of its own for its commas, and never asks. A `match` turns `arm` off for its subject and its patterns, and each of its arms turns it on again. In its braces `args`, `guard` and `header` are off, as in [all brackets](ahead.md#six-switches). `guard` is on between `if` and `=>`. The guard has no parentheses, so nothing but the `=>` ends it, and `x if x > limit => 1` must not find an arrow function there.
 
 ## Patterns
 
