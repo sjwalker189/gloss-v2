@@ -175,24 +175,7 @@ aim(b, at):
 
 ## What the compiler does wrongly
 
-In seven of these rows the compiler of today says "not reached", and the end is reached:
-
-{{check stmts-faults}}
-| Program | What the compiler says | What is right |
-| --- | --- | --- |
-| `fn next() ?int { None } fn f() int { for val Some(x) = next() { return x; } }` | accepted | `missing return` |
-| `fn f(c: bool) int { for { val y = if c { break; } else { 3 }; _ = y; } }` | accepted | `missing return` |
-| `fn f(n: int) int { for { val y = match n { 9 => break, _ => 3 }; _ = y; } }` | accepted | `missing return` |
-| `fn f(c: bool) int { for { L: { if c { break; } } } }` | accepted | `missing return` |
-| `fn todos(n: int) {} fn f(n: int) int { todos(n); }` | accepted | `missing return` |
-| `fn f() int { val panic = (s: string) => {}; panic("x"); }` | accepted | `missing return` |
-| `struct O { n: int } impl O { fn exit(self, n: int) {} } fn f() int { val os = O(n: 1); os.exit(1); }` | accepted | `missing return` |
-
-- **`for val` counts as a loop without a condition.** Such a function returns 0, or a pointer that is `nil`, as soon as the pattern does not match.
-- **The compiler looks for the `break` in the statements of the loop only**, and not in operands or below a label.
-- **It compares the text of a statement with `panic(`, `todo` and `os.exit(`.** Behind such a call the back end stops the program with "unreachable", so here nothing false is returned.
-
-The other way round it is too strict in one case. An arm that ends in `return` and has a `break` of an outer loop before it does not count as left.
+The compiler of today says "not reached" in seven cases where the end is reached. `for val` counts as a loop without a condition, a `break` in an operand or below a label is not seen, and a call is recognized by its text, so that `todos(n)` passes for `todo`. [The programs](../ref/stmts-faults.md#the-end-of-a-body) are on a page of their own.
 
 ## Why so
 

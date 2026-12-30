@@ -165,7 +165,7 @@ The checker does this for each name by itself. In `var a, b = f();` both `a` and
 | `const K = f(); fn f() List<int> { [len(K)] }` | `initialization cycle: the value of K uses K itself, which is not set until it has its value` |
 | `var a: int = b; var b: int = f(); fn f() int { a }` | `initialization cycle: a needs b, which needs a` |
 | `var a: int = b; var b: int = c; var c: int = b;` | `initialization cycle: b needs c, which needs b` |
-| `var h: Map<string, fn() int> = {"n": () => len(h)};` | `initialization cycle: the value of h uses h itself, which is not set until it has its value: give it that value in fn init()` |
+| `var h: Map<string, fn() int> = {"n": () => len(h)};` | `initialization cycle: the value of h uses h itself, …` |
 | `var a: Map<string, fn() int>; fn init() { a = {"n": () => len(a)}; }` | accepted |
 
 The fifth would work, if the function were called later only. But the checker does not ask when. In `init` the same is allowed, since all variables are set by then.
@@ -176,19 +176,7 @@ A call through an interface goes to a method that no name says, and so does a te
 
 ## What the compiler does wrongly
 
-There is more that the compiler of today does not see, and could:
-
-{{check stmts-unset}}
-| Program | What is read as 0 |
-| --- | --- |
-| `var a = f(); var b = say(10); fn f(n: int = b) int { n }` | `b` in a default value |
-| `struct S { n: int = b } var a = S().n; var b = say(10);` | `b` in the default value of a field |
-| `struct G<T> { x: T } impl G<T> { fn m(self) int { b } } var a = G<int>(x: 1).m(); var b = say(10);` | `b` in a method of a generic type |
-| `interface I { fn k(self) int { b } } struct S { n: int } impl I for S {} var a = S(n: 1).k(); var b = say(10);` | `b` in a method that a type got from an interface |
-
-In all four `a` becomes 0. With a pointer in the place of the `int` the program stops. `say` prints its argument and returns it, for a reason: if the value of `b` were a plain 10, the back end would [[put it into the file => 3.27]], and `b` would have it before anything runs. So the same mistake shows or hides by the form of another line.
-
-A cycle by such a way is not reported either: `fn f(n: int = a) int { n } var a: int = f();` is accepted. And [a warning anywhere hides every cycle](../package/passes.md), for they are looked for only if nothing else was said.
+The compiler of today looks into the bodies of functions, but not into default values, nor into a method of an instance, nor into one that a type has got from an interface. [Four programs](../ref/stmts-faults.md#variables-that-are-set-too-late) read a 0 so. A cycle by such a way is not reported either. And [a warning anywhere hides every cycle](../package/passes.md), for they are looked for only if nothing else was said.
 
 ## Two stages, one rule
 

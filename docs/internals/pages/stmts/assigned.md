@@ -238,11 +238,11 @@ The rows are in the order of the text, with the inner statements below the one t
 {{check stmts-says}}
 | In a function | What the checker says |
 | --- | --- |
-| `var r: Result<int, string>; if c { r = Ok(1); } show(r);` | `r may be read before it is assigned: a Result variable declared without a value has no zero value to read; assign it on every path before this, or give it a value where it is declared` |
+| `var r: Result<int, string>; if c { r = Ok(1); } show(r);` | `r may be read before it is assigned: a …` |
 | `var r: Result<int, string>; if c { r = Ok(1); } else { return absent(); } show(r);` | accepted |
-| `var r: Result<int, string>; for x in xs { r = Ok(x); } show(r);` | `r may be read before it is assigned: a Result variable declared without a value has no zero value to read; assign it on every path before this, or give it a value where it is declared` |
-| `var u: int \| string; val f = () => { u = 1; }; f(); _ = u;` | `u may be read before it is assigned: a union variable without nil declared without a value has no zero value to read; assign it on every path before this, or give it a value where it is declared` |
-| `var u: int \| string; val p = &u; _ = p;` | `u may be read before it is assigned: a union variable without nil declared without a value has no zero value to read; assign it on every path before this, or give it a value where it is declared` |
+| `var r: Result<int, string>; for x in xs { r = Ok(x); } show(r);` | `r may be read before it is assigned: …` |
+| `var u: int \| string; val f = () => { u = 1; }; f(); _ = u;` | `u may be read before it is assigned: a union variable without nil declared without a value …` |
+| `var u: int \| string; val p = &u; _ = p;` | `u may be read before it is assigned: a union variable without nil declared without a value …` |
 | `var u: int \| nil; _ = u;` | accepted |
 | `var r: Result<int, string>; r = Ok(1); r = r; show(r);` | accepted |
 
@@ -252,26 +252,7 @@ The compiler has a number of 64 bits for the set. Each variable of the list has 
 
 ## What the compiler does wrongly
 
-In each of these programs `r` is read without a value, and it reads as `Ok(0)`:
-
-{{check stmts-faults}}
-| Program | What the compiler says | What is right |
-| --- | --- | --- |
-| `fn next() ?int { None } fn f() Result<int, string> { var r: Result<int, string>; for val Some(x) = next() { _ = x; } r }` | accepted | `r may be read before it is assigned: a Result variable declared without a value has no zero value to read; assign it on every path before this, or give it a value where it is declared` |
-| `fn f(c: bool) Result<int, string> { var r: Result<int, string>; for { L: { if c { break; } } r = Ok(1); break; } r }` | accepted | `r may be read before it is assigned: a Result variable declared without a value has no zero value to read; assign it on every path before this, or give it a value where it is declared` |
-| `fn f(n: int) Result<int, string> { var r: Result<int, string>; for { val y = match n { 9 => break, _ => 3 }; _ = y; r = Ok(1); break; } r }` | accepted | `r may be read before it is assigned: a Result variable declared without a value has no zero value to read; assign it on every path before this, or give it a value where it is declared` |
-| `fn f(n: int) Result<int, string> { var r: Result<int, string>; L: match n { 1 => { break L; }, _ => { r = Ok(1); } } r }` | accepted | `r may be read before it is assigned: a Result variable declared without a value has no zero value to read; assign it on every path before this, or give it a value where it is declared` |
-| `fn f() Result<int, string> { var r: Result<int, string>; val x = loop { break r; }; x }` | accepted | `r may be read before it is assigned: a Result variable declared without a value has no zero value to read; assign it on every path before this, or give it a value where it is declared` |
-| `var f = () => { var r: Result<int, string>; r };` | accepted | `r may be read before it is assigned: a Result variable declared without a value has no zero value to read; assign it on every path before this, or give it a value where it is declared` |
-
-1. `for val` is taken for [a loop without a condition](ends.md#what-the-compiler-does-wrongly), left by `break` only.
-2. A `break` without a label is counted for the innermost record. Below a label that is the label's, and the loop never hears of it.
-3. A `break` that is the arm of a `match` in an operand is not seen as a statement.
-4. A label is followed only if a block stands behind it.
-5. The value of `break r` is not looked at.
-6. Nobody goes through an arrow function that stands outside of every function.
-
-The seventh is the count of 64.
+The compiler of today misses a way in seven cases, and then `r` is read as `Ok(0)`: behind a `for val`, a `break` below a label, a `break` that is an arm in an operand, a label before a `match`, the value of `break r`, an arrow function outside of all functions, and the 65th variable. [The programs](../ref/stmts-faults.md#variables-without-a-value) are on a page of their own.
 
 ## Cost
 

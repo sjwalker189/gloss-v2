@@ -271,11 +271,11 @@ A `match` that stands alone is looked at with false for its last argument: [no v
 | `if c { 1 }` | `1 is not used` |
 | `n \|> double;` | accepted |
 | `n \|> f64;` | `n \|> f64 is not used: it makes a value, and runs nothing` |
-| `inspect(n);` | `inspect(n) returns n formatted as a string and prints nothing: print it with echo n or fmt.println(inspect(n))` |
+| `inspect(n);` | `inspect(n) returns n formatted as a string and prints …` |
 | `echo n, r;` | `echo prints one value: write an echo for each, or echo (a, b)` |
-| `fn inner() {}` | `a function is declared at package level or in an impl: inside a function, write val inner = (x: T) => ...` |
+| `fn inner() {}` | `a function is declared at package level or in …` |
 
-The examples of the chapter stand in this function, and `Pen`, `double` and the others are beside it in the same file:
+A message that is cut short here ends with …, and [the reference page](../ref/stmts-messages.md) has it whole. The examples of the chapter stand in this function, and `Pen`, `double` and the others are beside it in the same file:
 
 {{code docs/internals/running/stmts.gl ask}}
 

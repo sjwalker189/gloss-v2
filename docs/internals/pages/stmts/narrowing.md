@@ -395,14 +395,14 @@ ownIn(n, name, f):
 | `if near != None { near.ink = 1; }` | accepted |
 | `near.ink = 1;` | `near.ink undefined (type Option<*Pen> has no field or method ink): near may be None; test it first (if near != None { ... }), or unwrap it` |
 | `if near == None { return absent(); } near.ink = 1;` | accepted |
-| `if near == None { save(); } near.ink = 1;` | `near.ink undefined (type Option<*Pen> has no field or method ink): near may be None; test it first (if near != None { ... }), or unwrap it` |
+| `if near == None { save(); } near.ink = 1;` | `near.ink undefined …` |
 | `if near == None \|\| c { return absent(); } near.ink = 1;` | accepted |
 | `if near != None && near.ink > 1 { save(); }` | accepted |
-| `val f = () => near.ink; if near != None { _ = f; }` | `near.ink undefined (type Option<*Pen> has no field or method ink): near may be None; test it first (if near != None { ... }), or unwrap it` |
+| `val f = () => near.ink; if near != None { _ = f; }` | `near.ink undefined …` |
 | `if near != None && near.next != None { near.next.ink = 1; }` | accepted |
-| `if near != None && near.next != None { save(); near.next.ink = 1; }` | `near.next.ink undefined (type Option<*Pen> has no field or method ink): near.next may be None; test it first (if near.next != None { ... }), or unwrap it` |
+| `if near != None && near.next != None { save(); near.next.ink = 1; }` | `near.next.ink undefined …` |
 | `var p = near; if p != None { save(); p.ink = 1; p = p.next; }` | accepted |
-| `var p = near; if p == None { return absent(); } for c { p.ink = 1; p = None; }` | `p.ink undefined (type Option<*Pen> has no field or method ink): p may be None; test it first (if p != None { ... }), or unwrap it` |
+| `var p = near; if p == None { return absent(); } for c { p.ink = 1; p = None; }` | `p.ink undefined …` |
 | `for var p = near; p != None; p = p.next { save(); }` | accepted |
 | `for c { if near == None { continue; } near.ink = 1; }` | accepted |
 
@@ -446,35 +446,9 @@ Only names are narrowed by `is`. In an arm of `match typeof(self.state)` that na
 
 ## What the compiler does wrongly
 
-The compiler of today ends narrowing in fewer places. Each of these programs is accepted, and follows a pointer that is `nil`:
+The compiler of today ends narrowing in fewer places than the pseudocode does, and [twelve small programs](../ref/stmts-faults.md#pointers-to-nothing) that it accepts follow a pointer to nothing. It does not know of `&p`, of an assignment in the condition, of `\|>`, templates, `echo`, `yield` and iterators, of variables of the package, of functions that are made further down, and of `defer`.
 
-{{check stmts-crashes}}
-| Program | What it misses |
-| --- | --- |
-| `fn main() { var p: ?*N = Some(&N(v: 1)); val q = &p; if p != None { *q = None; _ = p.v; } }` | the address of `p` |
-| `fn main() { var p: ?*N = Some(&N(v: 1)); if p != None && { p = None; true } { _ = p.v; } }` | an assignment in the condition |
-| `fn main() { val a = &N(v: 1, next: Some(&N(v: 2))); if a.next != None { a \|> cut; _ = a.next.v; } }` | a call by `\|>` |
-| `` fn main() { val a = &N(v: 1, next: Some(&N(v: 2))); val w = W(n: a); if a.next != None { val s = `${w}`; _ = (s, a.next.v); } } `` | the method `string` in a template |
-| `fn main() { val a = &N(v: 1, next: Some(&N(v: 2))); val w = W(n: a); if a.next != None { echo w; _ = a.next.v; } }` | the same in `echo` |
-| `fn main() { val a = &N(v: 1, next: Some(&N(v: 2))); for x in gives(a) { a.next = None; _ = x; } }` | what runs at a `yield` in `gives` |
-| `fn main() { val a = &N(v: 1, next: Some(&N(v: 2))); val it = cuts(a); var t = 0; if a.next != None { for x in it { t += x + a.next.v; } } }` | what an iterator does |
-| `fn main() { G = Some(&N(v: 1)); if G != None { drop(); _ = G.v; } }` | that every function reaches `G` |
-| `fn main() { var p: ?*N = Some(&N(v: 1)); var g = () => {}; for i in 2 { if p != None { g(); _ = p.v; } g = () => { p = None; }; } }` | a function further down in the loop |
-| `fn main() { var p: ?*N = Some(&N(v: 1)); val f = () => { if p != None { val g = () => { p = None; }; g(); _ = p.v; } }; f(); }` | a function inside a function |
-| `fn main() { var p: ?*N = Some(&N(v: 1)); if p != None { defer { _ = p.v; } p = None; } }` | that a `defer` runs later |
-| `fn at(p: ?*N) int { if p == None { for { L: { break; } } } return p.v; } fn main() { _ = at(None); }` | [the `break` below a label](ends.md#what-the-compiler-does-wrongly) |
-
-`N` has the fields `v: int` and `next: ?*N`, and `G` is a variable of the package. The others do harm, as their names say:
-
-{{code docs/internals/running/stmtscrash.gl cut}}
-
-{{code docs/internals/running/stmtscrash.gl cuts}}
-
-{{code docs/internals/running/stmtscrash.gl gives}}
-
-`W` holds the node `n`, and its method `string` calls `cut(self.n)`. `drop()` sets `G` to `None`.
-
-One more has nothing to do with the rule: `a.next.v + cutting(a)` crashes too, because the back end reads `a.next` after the call. The language says that operands are evaluated from left to right. With numbers the same fault gives a wrong sum: [[3.16]] has the order.
+One more has nothing to do with the rule: `a.next.v + cutting(a)` crashes too, because the back end reads `a.next` after the call. The language says that operands are evaluated from left to right. With numbers the same fault gives a wrong sum. [[3.16]] has the order.
 
 ## What stays open
 

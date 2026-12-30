@@ -165,8 +165,8 @@ A name of such a loop may be assigned to, as if it had been declared with `var`.
 | --- | --- |
 | `for x in r { }` | `cannot range over f64` |
 | `for i, x in n { }` | `range over int permits only one iteration variable: the numbers from 0` |
-| `for a, b, c in m { }` | `range over Map<string, int> permits at most two iteration variables, and this has 3` |
-| `for a, b in evens(n) { }` | `range over Iterator<int> permits only one iteration variable (two for an Iterator of pairs)` |
+| `for a, b, c in m { }` | `range over Map<string, int> permits at most two iteration …` |
+| `for a, b in evens(n) { }` | `range over Iterator<int> permits only one iteration variable (two …` |
 | `for n { }` | `non-bool n used as condition` |
 | `for x in xs { x = 1; }` | accepted |
 
@@ -263,10 +263,10 @@ withLabel(n, l):
 | `for i in (match n { 1 => break, _ => 3 }) { }` | `break is in the loop's header, not its body` |
 | `L: { continue L; }` | `continue L: L labels a statement that isn't a loop` |
 | `L: { if c { break L; } save(); }` | accepted |
-| `for c { break M; }` | `undefined: M` `break with a value is only allowed in a loop used as a value (val x = loop { ... })` |
+| `for c { break M; }` | `undefined: M` `break with a value is only allowed in a …` |
 | `for c { continue M; }` | `continue M: no statement labeled M is around it in this function` |
 | `L: for c { break L; } L: for c { break L; }` | `label L is already defined in this function` |
-| `for c { break n; }` | `break with a value is only allowed in a loop used as a value (val x = loop { ... })` |
+| `for c { break n; }` | `break with a value is only allowed in a …` |
 
 In the seventh row the parser has decided. `M` is no label that it has seen around, so it is a value.
 
@@ -308,8 +308,8 @@ wordOf(c):
 | In a function | What the checker says |
 | --- | --- |
 | `for x in evens(n) { if x > 2 { return absent(); } }` | accepted |
-| `for x in evens(n) { defer save(); }` | `defer is not allowed in the body of a loop over an iterator, which is run as a function of its own: defer before the loop, or call a function that defers` |
-| `L: for c { for x in evens(n) { break L; } }` | `break L would leave a loop over an iterator for a statement around it: only the loop's own break and continue, and return, leave its body (set a variable and break)` |
+| `for x in evens(n) { defer save(); }` | `defer is not allowed in the body of a …` |
+| `L: for c { for x in evens(n) { break L; } }` | `break L would leave a loop over an iterator …` |
 | `L: for x in evens(n) { for c { continue L; } }` | accepted |
 
 ## defer
@@ -366,10 +366,10 @@ The block of a `defer` runs when everything else is done. So [nothing that a tes
 | --- | --- |
 | `defer save();` | accepted |
 | `defer { save(); }` | accepted |
-| `defer n;` | `defer needs a call to run when the function returns, and n is not one: write defer f(x), or defer { ... }` |
-| `defer int(r);` | `defer needs a call of a function, and int(r) makes a value: nothing would run` |
+| `defer n;` | `defer needs a call to run when the function …` |
+| `defer int(r);` | `defer needs a call of a function, and int(r) …` |
 | `defer len(xs);` | `defer discards the result of len(xs): nothing would run` |
-| `defer near?.fill();` | `defer needs a call to run when the function returns, and near?.fill() may call nothing: test the Option, and defer in the branch that has a value` |
+| `defer near?.fill();` | `defer needs a call to run when the function …` |
 
 ## yield
 
@@ -454,25 +454,18 @@ A generator has no tail, and [its `return` has no value](arrows.md#return). `cha
 | Program | What the checker says |
 | --- | --- |
 | `fn g() Iterator<int> { yield 1; yield ...[2, 3]; }` | accepted |
-| `fn g() Iterator<int> { yield 1, 2; }` | `yield gives one value at a time, and this gives 2: write a yield for each, or yield (a, b) for a tuple` |
+| `fn g() Iterator<int> { yield 1, 2; }` | `yield gives one value at a time, and this …` |
 | `fn g() Iterator<int> { yield "a"; }` | `cannot use "a" (untyped string constant) as int value in yield` |
 | `fn g() Iterator<int> { yield ...["a"]; }` | `yield ...["a"] gives string values, and the generator's are int` |
 | `fn g() Iterator<int> { yield ...3; }` | `yield ... takes an Iterator or a List, not untyped int` |
-| `fn g() Iterator<int> { yield 1, ...[2]; }` | `yield ...xs gives each value of xs, and is written alone: write a yield for each of the others` |
-| `fn g() int { yield 1; }` | `yield gives the next value of an iterator: it belongs to a generator, a function that returns an Iterator<T>` |
+| `fn g() Iterator<int> { yield 1, ...[2]; }` | `yield ...xs gives each value of xs, and is …` |
+| `fn g() int { yield 1; }` | `yield gives the next value of an iterator: it …` |
 | `fn g() Iterator<int> { yield 1; return 2; }` | `a generator's values are yielded: return ends it, and has no value` |
-| `fn g() { val f = () => { yield 1; }; _ = f; }` | `yield needs to know the iterator it gives values to: give the arrow function's type (val f: fn() Iterator<int> = () => { ... }), or declare a function` |
+| `fn g() { val f = () => { yield 1; }; _ = f; }` | `yield needs to know the iterator it gives values …` |
 
 ## What the compiler does wrongly
 
-{{check stmts-faults}}
-| Program | What the compiler says | What is right |
-| --- | --- | --- |
-| `fn g() fn(fn(int, string) bool) { yield "a", 1; }` | accepted | `cannot use "a" (untyped string constant) as int value in yield` `cannot use 1 (untyped int constant) as string value in yield` |
-| `fn main() { val z = loop { defer { break 4; } break 3; }; _ = z; }` | accepted | `break with a value is only allowed in a loop used as a value (val x = loop { ... })` |
-| `fn main() { val z = loop { defer { break; } break 3; }; _ = z; }` | `break without a value from a loop with one: break value` `break is not in a loop` | `break is not in a loop` |
-
-The first is refused by the back end only, with the older words "cannot convert". Behind the second the front end stops with an internal error. The cause of the second and the third is that `here.loops` is not emptied for the block of a `defer`.
+The block of a `defer` has the loops around it in the compiler of today, and the values of `yield a, b` are not compared: [three programs](../ref/stmts-faults.md#loops-yield-and-functions-without-a-name).
 
 ## What can wait
 

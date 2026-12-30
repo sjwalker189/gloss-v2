@@ -316,13 +316,13 @@ A type is printed with the names of the parameters, and `void` as [`struct {}`](
 | `val f = () => { if c { return 1; } }; _ = f;` | `missing return` |
 | `val f = () => { if c { return; } return 5; }; _ = f;` | `too many return values: a return before this one has none` |
 | `val f = () => { if c { return 5; } return; }; _ = f;` | `not enough return values: want 1` |
-| `val f = () => { if c { return; } 5 }; _ = f;` | `too many return values: 5 ends the body without a ;, and a return before it has no value` |
-| `val f = () => { return 1, 2; }; _ = f;` | `too many return values: want 1 (a function of several results says so: fn(...) (A, B) { ... })` |
+| `val f = () => { if c { return; } 5 }; _ = f;` | `too many return values: 5 ends the body without …` |
+| `val f = () => { return 1, 2; }; _ = f;` | `too many return values: want 1 (a function of …` |
 | `val f: fn() int = () => "a"; _ = f;` | `cannot use "a" (untyped string constant) as int value in arrow function result` |
 | `val f: fn() int = () => { save(); }; _ = f;` | `missing return` |
 | `val f = (x: int = 1) => x; _ = f;` | `only the parameters of a declared function can have default values` |
 | `fn f() (int, string) { return 1; }` | `not enough return values: have 1, want 2` |
-| `fn f() (int, string) { return pair(); } fn pair() (int, int) { (1, 2) }` | `cannot use pair() (value of type (int, int)) as (int, string) value in return statement: result 2: cannot use value of type int as string value` |
+| `fn f() (int, string) { return pair(); } fn pair() (int, int) { (1, 2) }` | `cannot use pair() (value of type (int, int)) as …` |
 | `fn f() int { return; }` | `not enough return values: want 1` |
 | `fn f() { return 1; }` | `too many return values: want 0` |
 | `fn f() (n: int) { n = 3; return; }` | accepted |
@@ -359,14 +359,7 @@ older(e):
 
 ## What the compiler does wrongly
 
-{{check stmts-faults}}
-| Program | What the compiler says | What is right |
-| --- | --- | --- |
-| `fn main() { val f = fn(x: int) int { if x > 0 { return 1; } }; _ = f; }` | accepted | `missing return` |
-| `fn main() { val f: fn() Iterator<int> = () => { yield 1; }; _ = f; }` | `missing return` | accepted |
-| `var f = () => { val z = 1; };` | accepted | `declared and not used: z` |
-
-The first is accepted by the checker only: the back end stops with an internal error. In the second the message for a `yield` in an arrow function gives an advice that does not help, for the compiler does not see that the function is a generator. And of an arrow function that stands outside of every function, the names are never asked about at the end, and [neither are the variables without a value](assigned.md#what-the-compiler-does-wrongly).
+In the older form a missing `return` is not noticed, an arrow function is never a generator, and one that stands outside of every function is not asked about its names: [three programs](../ref/stmts-faults.md#loops-yield-and-functions-without-a-name).
 
 ## What can wait
 

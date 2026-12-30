@@ -101,13 +101,12 @@ joined1(x, e, t, place):
 
 lastValue(e, t):
     fn <- here.fn
-    if not fn.infer
-            and len(fn.results) > 1
+    if len(fn.results) > 1
             and e is not MatchExpr:
         returned([e], e)
         return none
     h <- fn.found
-    if not fn.infer and fn.results /= []:
+    if fn.results /= []:
         h <- fn.results[0]
         if len(fn.results) > 1:
             h <- Tuple(elems:
@@ -154,13 +153,13 @@ In a function the type is the result, and every tail is compared with it alone. 
 | In a function, or a program | What the checker says |
 | --- | --- |
 | `val z = if c { 1 } else { 2.5 }; _ = z;` | `cannot use 2.5 (untyped float constant) as int value in if value` |
-| `val z = if c { 1 } else { save(); }; _ = z;` | `this block has no value: the if's value is the last expression of each of its blocks, without a ;` |
+| `val z = if c { 1 } else { save(); }; _ = z;` | `this block has no value: the if's value is …` |
 | `val z = if c { 1 } else { save() }; _ = z;` | `save() (no value) used as the if's value` |
 | `val z = if c { 1 }; _ = z;` | `an if without an else has no value: add an else` |
 | `val z = if c { 1 } else { return absent(); }; _ = z;` | accepted |
-| `val z = { val a = 1; _ = a; }; _ = z;` | `this block has no value: the block's value is the last expression of each of its blocks, without a ;` `{ val a = 1; _ = a; } has no value` |
+| `val z = { val a = 1; _ = a; }; _ = z;` | `this block has no value: the block's value is …` `{ val a = 1; _ = a; } has no value` |
 | `fn f(c: bool) int { if c { 1 } else { save(); } } fn save() {}` | `missing return` |
-| `fn f(c: bool) int { save() } fn save() {}` | `save() (no value) used as the function's result: it ends its body without a ;` |
+| `fn f(c: bool) int { save() } fn save() {}` | `save() (no value) used as the function's result: it …` |
 | `fn f() { 1 }` | `1 is not used` |
 
 ## An if, a block or a loop in an expression
@@ -266,18 +265,7 @@ Whether a `match` has a value is known only at its end. `match n { 1 => save(), 
 
 ## What the compiler does wrongly
 
-It puts nothing aside. If one arm gives a value, the arms that give none pass in silence:
-
-{{check stmts-faults}}
-| Program | What the compiler says | What is right |
-| --- | --- | --- |
-| `struct P { n: int } fn save() {} fn f(n: int) *P { match n { 1 => &P(n: 1), _ => { save(); } } }` | accepted | `this block has no value: the match arm's value is the last expression of each of its blocks, without a ;` |
-| `fn save() {} fn f(n: int) int { val z = match n { 1 => 1, _ => save() }; z }` | accepted | `save() (no value) used as the match arm's value` |
-| `fn save() {} fn f(n: int) *int { match n { 1 => &n, _ => if n > 3 { save(); } } }` | accepted | `if n > 3 { save(); } (no value) used as the match arm's value` |
-| `fn save() {} fn main() { val f = (c: bool) => { if c { 1 } else { save(); } }; _ = f; }` | accepted | `missing return` |
-| `fn main() { val c = true; L: for c { val z = loop { if c { break L; } break 3; }; _ = z; } }` | `break without a value from a loop with one: break value` | accepted |
-
-The first three are holes. The function in the first row returns a pointer that nobody has set, and its caller crashes. Run it with `f(2).n`.
+It puts nothing aside. If one arm gives a value, the arms that give none pass in silence, and [the function returns a pointer that nobody has set](../ref/stmts-faults.md#arms-without-a-value).
 
 ## Why so
 
