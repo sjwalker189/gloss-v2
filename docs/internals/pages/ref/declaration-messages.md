@@ -14,13 +14,13 @@ The steps of [chapter 2.7](../resolve/order.md) and [chapter 2.8](../resolve/cir
 | In a message | Which text it is |
 | --- | --- |
 | a type | [[the text of a type => 2.1]]. In the samples the package has the name `kit`, so its type `A` is `kit.A` |
-| `TYPE` in `sameField`'s neighbours `fieldCase`, `twoMethods`, `methodCase`, `memberCase`, `twoStatics` and `methodAndStatic` | the bare name, `A`: the type is one of this package, as it is declared |
+| `TYPE` in `fieldCase`, `twoMethods`, `methodCase`, `memberCase`, `twoStatics` and `methodAndStatic` | the bare name, `A`: the type is one of this package, as it is declared |
 | `TYPE` in `cannotExtend` | the bare name, `I`, for an interface of this package. In every other case the type's text: `any`, `text.Reader` |
 | `TYPE` in `constantType`, `TYPE` and `OTHER` in `argumentOther` | the type as it is written, perhaps the name of an alias, `kit.Size` |
 | `TYPE` in `argumentKind` | `int` or `bool`, also if an alias is written |
 | `NAME` in the messages about a type's name | the last word as the program has it, `box` for a struct `Box`, and `now` for `time.now` |
 | `NAME` and `OTHER` of two declarations | the new one, and the one that was there |
-| `TEXT` | the source of the argument or the length |
+| `TEXT`, and `TYPE`, `KEY`, `VALUE` and `LENGTH` in `lengthOfList` and the older forms | the source, as it is written: `Array<Missing, _>` also where there is no `Missing` |
 | `PLACE` | the file's name without its directory, the line and the column of the older declaration |
 
 ## Imports

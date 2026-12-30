@@ -79,7 +79,7 @@ A constant parameter gets no edges. Its argument is a number, or the parameter o
 
 Another package cannot give a parameter back. It was checked before this one, and does not know of its types. So the edges to its parameters can be left out.
 
-The place is that of the name with the arguments, `t` in `nameType`, and so the first byte of `text.Box<T>` and not that of `Box`. `node(p)` is `p` itself, but for one case.
+The place is that of the name. `node(p)` is `p` itself, but for one case.
 
 ### Methods with parameters of their own
 
