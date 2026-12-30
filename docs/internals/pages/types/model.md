@@ -9,7 +9,7 @@ search: The records that the Gloss checker keeps for types. The page gives all s
 
 `area(s)` is right if `s` is a `Shape`, and `w * h` is right if both are numbers of one type. The [tree](../tree/tree.md) cannot answer such questions. It has the word `Shape` in two places, and does not know that they mean one thing, nor that this thing has two [[variants => 2.15]].
 
-So the **checker**, the stage after the parser, makes a second description. It has one record for each type: what kind of type it is, and which other types it is made of. The records point to each other. That is the **type model**, and this page has all of its records. [The next page](named.md) is about the types that have a name, and [the one after it](text.md) about the text of a type in messages.
+So the [[checker]], the stage after the parser, makes a second description. It has one record for each type: what kind of type it is, and which other types it is made of. The records point to each other. That is the **type model**, and this page has all of its records. [The next page](named.md) is about the types that have a name, and [the one after it](text.md) about the text of a type in messages.
 
 The model knows Gloss as the programmer does. An enum is an enum here, and a union is a union. Later, when the program goes to the back end, [[both become structs => 3.2]], and the back end has [other records](../backtypes/types.md).
 
@@ -49,6 +49,8 @@ Every type answers two questions, and the rest of the checker asks them all the 
 
 ## The basic types
 
+A **basic type** is made of no others. This list is complete.
+
 {{check types-basics}}
 | Text | Kind | Whole number | Number | Untyped |
 | --- | --- | --- | --- | --- |
@@ -82,7 +84,7 @@ Each line is one record, but for `rawptr`, which has two: a program writes the f
 
 An **untyped** type is that of a constant that nothing has given a type yet. In `total += 1` the `1` is an `untyped int`, and becomes an `f64` because `total` is one. [[2.9]] is about them.
 
-`Invalid` is the type of whatever is wrong. When `Shap` is not declared, the checker says so once, and the type of `s` is `Invalid`. Every later stage that meets it is silent, since the mistake has been reported. Without such a type each use of `s` would bring another message.
+`Invalid`, the **invalid type**, is the type of whatever is wrong. When `Shap` is not declared, the checker says so once, and the type of `s` is `Invalid`. Every later stage that meets it is silent, since the mistake has been reported. Without such a type each use of `s` would bring another message.
 
 `byte`, `rune` and `float` are no types. They are [other names](finding.md#the-universe) of `u8`, `i32` and `f64`, and lead to the same records.
 
@@ -140,7 +142,14 @@ add t:
 
 The members stay in the order in which they are written, and it matters: it is the order of the tags in a value of the union. Where `nil` stands does not matter.
 
-A union can end with one member. `int | int` is a `Union` of `int` alone, which is another type than `int`, and the message for a wrong use of it makes no sense: "cannot use x (variable of type int) as int value". That is a mistake of the compiler. A rebuild should return the member, or refuse the union.
+A union can end with one member. `int | int` is a `Union` of `int` alone, which is another type than `int`, and the message for a wrong use of it makes no sense:
+
+{{check diagnostics}}
+| Program | What the compiler says |
+| --- | --- |
+| `fn f(x: int \| int) int { x }` | `cannot use x (variable of type int) as int value` |
+
+That is a mistake of the compiler. A rebuild should return the member, or refuse the union.
 
 If the type `Invalid` is a member, it is added each time. A union may also stand in an alias that is made of itself, `type A = A | int`, before [[the check for such circles => 2.8]] has refused it. Then nothing may be compared, for the comparison would not end. The compiler looks whether the member's alias comes back to itself, and from the first such member on it only appends.
 

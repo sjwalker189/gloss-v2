@@ -135,6 +135,14 @@ A generic alias, `type Both<T> = (T, T)`, has parameters, and it is not kept in 
 
 That a type mentions an alias before the alias is read must be possible too. The empty record is entered first, with `Invalid` in `rhs`, and filled in later. The aliases of a package are read before its other types.
 
+A program can also say `type A = A`. Then `rhs` leads back to the record itself, and `unalias` never ends. [[2.8]] finds such circles and puts `Invalid` in the place of `rhs`. Until then, while the aliases are read, nothing may follow them. The compiler does not keep to this everywhere. It hangs on a program with these three lines:
+
+```text
+type A = A;
+struct Box<T> { x: T }
+type B = Box<A>;
+```
+
 ## What goes wrong otherwise
 
 - **Fields filled in when the instance is made.** The checker does not come back from `struct Tree<T>` above.

@@ -51,6 +51,10 @@ A term is explained in full where it first appears. This page has a short defini
 | pass | | 4.3 | One walk over a whole program or function that changes or examines one thing. |
 | checker | type checker | 2.6 | The stage that finds what each name means and what type each expression has, and refuses programs that do not fit. |
 | type | | 2.1 | What a value can be and what can be done with it. |
+| type model | | 2.1 | The records that the checker keeps for the types of a program. |
+| basic type | | 2.1 | A type that is made of no others: a number, a string, a bool. |
+| invalid type | | 2.1 | The type of an expression or a declaration that is wrong. It keeps one mistake from being reported many times. |
+| constant parameter | | 2.1 | A type parameter whose argument is a number or a bool: the `N` of `Vec<N const int>`. |
 | underlying type | | 2.1 | The type that a named type is made from: the struct behind the name `Point`. |
 | named type | | 2.1 | A type that a declaration gave a name. Two of them are different even if made alike. |
 | alias | | 2.1 | A second name for a type, which is the same type. |

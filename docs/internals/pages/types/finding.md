@@ -32,7 +32,7 @@ A name after a dot is no question for a scope. It is a field, a method or someth
 
 Three things in this table are easily missed.
 
-**The body of a function is no scope of its own.** Its variables are in one table with the parameters. So `val x = f(x)` in a function with a parameter `x` replaces the parameter, and what follows sees the new `x`.
+**The body of a function is no scope of its own.** Its variables are in one table with the parameters. So `val x = f(x)` in a function with a parameter `x` replaces the parameter. With a scope for the body what follows would see the same `x`. The difference shows only where a name is entered [with `insert`](#when-a-name-begins): a type declared in the body does not hide a parameter of its name.
 
 **The names of `if val P = v` are not known after `else`.** Where the value does not fit the pattern, they stand for nothing.
 
@@ -74,6 +74,7 @@ Four sorts of names in a function are entered with `insert`, which keeps what is
 | `fn f() { val x = 1; _ = x; val x = "a"; _ = x; }` | `x` | `untyped string` |
 | `fn f(x: int) { val x = [x]; _ = x; }` | `x` | `List<int>` |
 | `fn f() { struct T { a: int } struct T { b: int } _ = T(b: 1); }` | `T` | refused: `T has no field b` |
+| `fn f(T: int) { struct T { a: string } _ = T; }` | `T` | `int` |
 | `fn f<T any>(T: int) { _ = T; }` | `T` | refused: `T is a type, not a value` |
 
 The third program declares two types with one name in one scope, and the second does not exist for the rest of the function. A rebuild should report it, as it is reported in a package.
@@ -153,6 +154,8 @@ A package may declare what it likes. A private function `len` hides the `len` of
 | --- | --- | --- |
 | `fn max(a: int, b: int) string { "" } fn f() { val x = max(1, 2); _ = x; }` | `x` | `string` |
 | `pub fn max(a: int, b: int) string { "" } fn f() { val x = max(1, 2); _ = x; }` | `x` | `untyped int` |
+| `pub fn close() string { "" } fn f() { val x = close(); _ = x; }` | `x` | `string` |
+| `pub fn new() string { "" } fn f() { val x = new(); _ = x; }` | `x` | `string` |
 | `pub struct int { a: string } fn f(x: int) { val y = x.a; _ = y; }` | `y` | `string` |
 | `fn List() {} fn f(x: List<int>) { _ = x; }` | `x` | `List<int>` |
 
@@ -231,4 +234,4 @@ Ask for each name in a program where it is declared, and compare. The compiler h
 
 The rules of this page are in the site's check as a program. It makes an outline like the ones above of each file of thirteen packages, among them the prelude, `std.http`, `std.c` and the checker itself, finds the declaration of each name by the steps given here, and compares it with the checker's tables. That is more than fifty thousand names.
 
-Real programs avoid the hard cases, because their authors avoid confusion. So make programs with three or four names for everything: a type, a function, a parameter and a variable all called `a`. The tables of this page are a beginning.
+Real programs avoid the hard cases, because their authors avoid confusion. So it makes programs too, by the hundred, with ten names for everything: a type, a function, a parameter and a variable are all called `a`, and one is inside the other. Most of these programs are wrong, because a type stands where a value should. That does no harm, for the names are looked up all the same. The steps of this page were changed in the check, one at a time, and it noticed each of them.

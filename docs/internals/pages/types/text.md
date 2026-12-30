@@ -162,6 +162,13 @@ That is wrong. The deletion does not look at where a name begins. If a program, 
 match typeof(u) is not exhaustive: missing case doX
 ```
 
+The same can be seen in a package with the name `e`, for the text `time.Duration` has an `e.` in it:
+
+{{check types-finds}}
+| Program | Name | What the compiler says |
+| --- | --- | --- |
+| `package e; import std.time; fn f(u: int \| time.Duration) { match typeof(u) { int => {} } }` | `u` | refused: `missing case timDuration` |
+
 A rebuild should pass the package to `text`, and leave out the prefix there, where the name is known. The texts are otherwise the same.
 
 ## Two types with one text
@@ -196,7 +203,7 @@ Compare texts. The compiler prints any type if you make it complain. Declare a p
 2. **The library.** Read the declarations of std, make their types, and print each with its name. A test of the compiler does this with a package checked from its source and with the same package as an importer sees it, and the two lists have to be equal. Once you have [[an importer => 3.4]], do the same.
 3. **Made types.** The declarations of std have no arrays with a length of -1 and few channels, and their unions are short. Make types at random from the records, some with a name and in circles, and compare the texts, the underlying types and the methods.
 
-The site's check has the rules of this chapter a second time, over types as lines of data like those of the figures. It compares each type of std, and twelve thousand made ones, with what the compiler's records answer.
+The site's check has the rules of this chapter a second time, over types as lines of data like those of the figures. It compares each type of std, and twenty thousand made ones, with what the compiler's records answer.
 
 {{check tests}}
 | Test | What it holds |

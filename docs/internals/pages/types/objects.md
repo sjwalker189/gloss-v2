@@ -64,6 +64,16 @@ The object is known by its address. Two variables named `x` are two records, and
 
 At first a package's objects are nearly empty. The checker enters all of them before it looks into any declaration, so that functions can call each other and types can mention each other in any order. A `Func` gets its signature later, and a variable without a written type has the type `Invalid` until its value has been looked at. [[2.7]] has the order.
 
+`Invalid` has two meanings here, "not looked at yet" and "wrong", and they must be kept apart. The compiler does not do so for variables. It sees the type `Invalid` in a `Var` and looks for a variable of the package with this name, to work out its value. If the `Var` is a parameter whose type is wrong, it takes over the type of the variable, which has nothing to do with it:
+
+{{check diagnostics}}
+| Program | What the compiler says |
+| --- | --- |
+| `fn f(b: Missing) { val s: string = b; _ = s; } var b = 1;` | `undefined: Missing` |
+| `fn f(b: Missing) { val s: string = b; _ = s; } var b = 1;` | `cannot use b (variable of type int) as string value` |
+
+The second message is wrong. In `var b = f; fn f(b: Missing) { if b {} }` the parameter gets the type of `f`, a function type that then contains itself without a name in between, and the compiler ends with a stack overflow as it prints it. A mark in the object, "looked at", avoids all this.
+
 ### What is pub
 
 `pub` before a declaration sets `pub_`. Three objects have it from elsewhere. The fields of an enum's variants are `pub` if the enum is. A method of an interface is `pub` if the interface is. The names of the universe all are.
@@ -80,7 +90,7 @@ A `Pos` is the name of a file, a line and a column. The first line is 1, and the
 
 The checker works with offsets into the text and turns one into a line only for a message or an object. It has a list of the offsets at which the lines of a file begin, and finds the last that is not greater than the offset, by halving. The column is the difference plus 1.
 
-The parameters of a function, `self` and the results have no position in their records, although they have a place in the text. The table of [definitions](finding.md#what-is-written-down) has the token for those of declared functions.
+The parameters of a function, `self` and the results have no position in their records, although they have a place in the text. The table of [definitions](finding.md#what-is-written-down) has the token for those of declared functions. For those of an arrow function there is nothing.
 
 ## Packages
 
