@@ -82,6 +82,8 @@ A term is explained in full where it first appears. This page has a short defini
 | untyped constant | | 2.9 | A constant that has a value and no type yet, and takes the type its use needs. |
 | constant folding | | 2.9 | Computing an expression of constants while the program is compiled. |
 | operand mode | mode | 2.10 | What the checker knows of an expression beside its type: a constant, a variable, a value, a type. |
+| expected type | hint | 2.10 | The type that the place of an expression asks for. The checker hands it down to the expression, which may take it or not. |
+| opaque type | | 2.10 | A type whose values only its own package can make. Others can use and pass them. |
 | implicit conversion | | 2.10 | A conversion that the program does not write, such as from `T` to `Option<T>`. |
 | pattern | | 2.15 | What stands before the `=>` of a match arm. It says which values fit, and names their parts. |
 | exhaustive | | 2.15 | Said of a match whose arms leave no value out. |

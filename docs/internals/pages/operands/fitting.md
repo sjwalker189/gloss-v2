@@ -220,7 +220,7 @@ For a type parameter `basicOf` gives the first type of its list, and the number 
 
 ## Opaque types
 
-A type that is declared with `opaque` can be used everywhere, but made in its own package only. `Iterator` is one: underneath it is a function, but a program must not call it, nor pass a function of its own for one. Three things could break this, and each is refused outside of the package:
+A type that is declared with `opaque` is an **[[opaque type]]**. It can be used everywhere, but made in its own package only. `Iterator` is one: underneath it is a function, but a program must not call it, nor pass a function of its own for one. Three things could break this, and each is refused outside of the package:
 
 - a value of another type where the opaque one is expected, be it one with the same type underneath,
 - an opaque value where another type is expected, except an interface, which hides nothing new,

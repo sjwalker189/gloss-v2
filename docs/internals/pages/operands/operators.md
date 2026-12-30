@@ -5,7 +5,7 @@ place: 2
 need: Required.
 search: How the Gloss checker finds the type of an expression with an operator: which operand is looked at first and what it hands to the other, how an untyped constant takes the type of its neighbour, comparisons with nil and unions, operators on type parameters, shifts, prefix operators and is, with all messages.
 
-```operands-steps | Two operands are looked at from left to right, and what is known of the first is expected of the second. In the last expression the left side waits for the right one.
+```operands-steps | Two operands are looked at from left to right, and what is known of the first is expected of the second. In the last expression the left side waits for the right one. The parts of the call belong to another chapter, and follow at the margin.
 n + 1
 1 + b
 .Circle(1.0) == s

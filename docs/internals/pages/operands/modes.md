@@ -54,11 +54,11 @@ The record of an expression is its **operand**:
 
 In the source the type is `typ` and the constant `val`, since both words are taken. What `readonly` and `inParam` are for is told [on the page about changing](changing.md).
 
-`Invalid` is there so that one mistake gives one message. In `unknown + 1` the name is reported, and the sum becomes `Invalid` in silence. A type can be `Invalid` as well, with a mode that is not: `x` has it after `val x: Missing = 1`. Most procedures look at the mode, and those that compare types at the type.
+`Invalid` is there so that one mistake gives one message. In `unknown + 1` the name is reported, and the sum becomes `Invalid` in silence. A type can be `Invalid` as well, with a mode that is not: in `fn f(x: Missing)` the parameter `x` is a `Variable` of this type. Most procedures look at the mode, and those that compare types at the type.
 
 ## Down and up
 
-`None` alone says nothing. In `val best: ?int = None` it is a value of `Option<int>`, for the declaration says so. So the type that is expected of an expression goes down the tree with the question. It is a hint and no order. `val z: u8 = "a"` looks at `"a"` with `u8` expected, gets an untyped string back, and only then compares the two. That comparison is a step of its own, [`fit`](fitting.md), and belongs to whoever knows the place.
+`None` alone says nothing. In `val best: ?int = None` it is a value of `Option<int>`, for the declaration says so. So the type that is expected of an expression goes down the tree with the question. This **[[expected type]]** is a hint and no order. `val z: u8 = "a"` looks at `"a"` with `u8` expected, gets an untyped string back, and only then compares the two. That comparison is a step of its own, [`fit`](fitting.md), and belongs to whoever knows the place.
 
 ```pseudo | The one way in: the operand of the expression e, where the type hint is expected, or none. called says that e is what a call calls.
 expr(e, hint):

@@ -5,7 +5,7 @@ place: 4
 need: Required. Objects are needed only for programs that have them.
 search: How the Gloss checker types a tuple, a list literal and an object in braces, with an expected type and without one. It has the rules for spreads, for which element decides the type of a list, for structs, maps and indexed lists written in braces, and all messages.
 
-```operands-steps | Two lists. In the first the elements agree on a type among themselves. In the second each is told what is expected of it.
+```operands-steps | Two lists. In the first the elements agree on a type among themselves. In the second each is told what is expected of it. The parts of the call belong to another chapter, and follow at the margin.
 [1, 2.5]
 List<Shape> <- [.Circle(1.0), s]
 ```
