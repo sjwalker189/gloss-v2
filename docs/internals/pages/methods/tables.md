@@ -46,7 +46,7 @@ The tree is not changed. An entry is found by the node or the token that it is a
 | `scopes` | `Block` |
 | `extSels` | `FieldExpr` |
 
-`types` has one for [nearly every expression and type](#nodes-without-a-type) and for [some patterns](entries.md#patterns), and `implicit` for expressions that are converted. [Which names](entries.md#names) are in `uses` and `defs` is on the next page. `defaultBodies` and `defaultStubs` have functions as their keys, and `predeclared` has names.
+`types` has one for [nearly every expression and type](#nodes-without-a-type) and for [some patterns](entries.md#patterns), and `implicit` for expressions, and constants in patterns, that are converted. [Which names](entries.md#names) are in `uses` and `defs` is on the next page. `defaultBodies` and `defaultStubs` have functions as their keys, and `predeclared` has names.
 
 What they say, and who asks:
 
