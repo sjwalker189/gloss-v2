@@ -111,7 +111,7 @@ A type is asked for by a use, a bool and a number. For a derived type the number
 
 **Each code is the reverse of its writer**, and the fields are read in the order in which they stand. In a language that does not say in which order arguments are computed, take each into a variable: `Map` has the key first, then the element.
 
-**A use of a generic type** gives an [[instance]], which `instantiate` makes [as it does in the checker => 2.4]. The arguments for const parameters come as arrays, `Array<M, 4>`, and `constants` makes numbers of them where the *declaration* has a const parameter. The compiler looks at the declaration and not at the mark, because a program can give an array as an ordinary argument.
+**A use of a generic type** gives an [[instance]], which `instantiate` makes [[as it does in the checker => 2.4]]. The arguments for const parameters come as arrays, `Array<M, 4>`, and `constants` makes numbers of them where the *declaration* has a const parameter. The compiler looks at the declaration and not at the mark, because a program can give an array as an ordinary argument.
 
 A constraint's list of types, the code 10, is read as an interface with `terms`, and [the interface around it](#fields-and-signatures) takes them over.
 
@@ -551,7 +551,7 @@ markZero(p, words):
     ps[i].needsZero <- true
 ```
 
-A default only marks the parameter. The checker accepts a call without it. The value is taken by the [writer of bodies => 3.5], which puts a use of the constant or a call of the function there. The mark on `name` is made for one spelling of the type and the method, as the writer has it. `·` as the separator is tried first, because then a `_` belongs to a name.
+A default only marks the parameter. The checker accepts a call without it. The value is taken by the [[writer of bodies => 3.5]], which puts a use of the constant or a call of the function there. The mark on `name` is made for one spelling of the type and the method, as the writer has it. `·` as the separator is tried first, because then a `_` belongs to a name.
 
 For a [static function](../ref/carriers.md#where-the-parts-end) or an extension method the last part is the parameter, and all before it is the name of a function.
 
@@ -593,5 +593,5 @@ A first version needs neither `ObjOverload`, `TypeChan` and const parameters nor
 1. **Against yourself.** Write each package of the library, read it, and compare what you read with the records from the source. This is the most useful test, and it needs no other compiler. Compare by a text that has one line for each object, field, method and mark, with names of other packages in full. Not equal, and rightly so: places in other packages' files, the order of methods, names of the parameters in function types, and `()`.
 2. **Against the compiler, by bytes.** `glossc -p P -importcfg c -o x.a files` with a front end alone gives the bytes that [the last chapter](export.md) describes. The site's check does it for all {{m unitsite.packages}} packages of the library and the compiler, for packages written for the hard cases, and for {{m unitsite.random}} made at random. The package at random is short and about *one* thing: slots, generics, names or defaults. That found more than long ones about everything.
 3. **Against the archives.** Read the export data that the *back end* has written. It has stubs in few places, objects of other packages, and elements in another order. Your reader has to give the same as for its own files.
-4. **The compiler as the reader.** Put your export data in place of the one in an archive, and compile a program that uses the package. The size in the header of the member has to be corrected, and nothing else.
+4. **The compiler as the reader.** Put your export data into an archive, with the header that [the page before](finding.md#which-part-of-the-file) shows, and have a package checked that imports it. The site's check gives the compiler's importer such archives, and compares what it finds with what the pseudocode finds. Choose packages that name no type of another package: [the compiler follows no stubs](finding.md#one-object-for-a-name). To go on and *compile* the importing package takes the bodies and the `ObjExt` of [[3.42]].
 5. **Is every line needed?** Leave out one step of your reader at a time, or turn a condition round, and run the tests. If they pass, either the step is not needed or a test is missing. This is how the pseudocode on these pages was made short: {{m unitsite.steps}} steps and questions, and each shows in at least one package.

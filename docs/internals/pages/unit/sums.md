@@ -57,13 +57,13 @@ unionFields(t):
 | `i64 \| string` | `_tag: u8` `V1: i64` `V2: string` |
 | `int \| i64 \| *int` | `_tag: u8` `V1: int` `V2: i64` `V3: *int` |
 
-`nil` as a member exists only in packages of the toolchain itself. It comes first, whatever its place in the source, and the tag 0 means it.
+If `nil` is written among the members, `int | nil`, its field comes first, whatever its place in the source, and the tag 0 means it.
 
 The tag is the number of the field, counted from 0 after the tag. If the value is a string, the tag of the first union in the table is 1, and `V1` holds zeros. Nothing is shared, so an `i64 | string` has 32 bytes where the enum would have 32 as well, but one with ten members has the sum of ten. This is the older of the two layouts, and unions are short. If you design your own, one layout for both is less work.
 
 The names are the same in every package, and so are the fields' packages: they belong to `builtin`. Two packages that each write `i64 | string` mean one type, and a struct type is identical to another only if the names that are not exported come from the same package.
 
-The order of the members is part of the type's layout, and the checker keeps them as they were written. `string | i64` is [the same type](../relations/identical.md) as `i64 | string` to the checker, and a value that goes from one to the other has to be converted, by a test of the tag.
+The members keep the order in which they were written, and that is why `string | i64` and `i64 | string` are [two types](../relations/identical.md). The checker lets a value of one be assigned to the other, and the back end then gets a conversion that tests the tag and builds the value anew.
 
 ## Tuples
 
@@ -97,7 +97,7 @@ An expression such as `Shape.Rect(w: 1, h: 2)` becomes a composite value of the 
 
 The fifth step is not for beauty. A slot of the type `rawptr` with an old number in it would be followed by the collector.
 
-If the values have effects, they have to happen in the order of the call, which can differ from that of the fields: `Rect(h: f(), w: g())` calls `f` first. The writer of bodies [hoists them => 3.6] before.
+If the values have effects, they have to happen in the order of the call, which can differ from that of the fields: `Rect(h: f(), w: g())` calls `f` first. The writer of bodies [[hoists them => 3.6]] before.
 
 For a union, `_tag` gets the member's number and one field gets the value.
 
@@ -138,7 +138,7 @@ A first version can do without strings in two slots (`split` always false), with
 
 ## Testing your own
 
-1. **The tables.** `gloss build -a -gcflags=-S` shows the descriptor of a type, but the notes are easier to see in the [export data](export.md): the struct is there with all names and texts. `glossc -p main -importcfg c -o x.a x.gl` writes it.
+1. **The tables.** `gloss build -a -o prog -gcflags=-S main.gl` shows the descriptor of a type, but the notes are easier to see in the [export data](export.md): the struct is there with all names and texts. `glossc -p main -importcfg c -o x.a x.gl` writes it.
 2. **Every enum there is.** Lay out each enum of the library from its source, and compare with the struct in the package's export data. There are {{m unitsite.enums}} at the top of the {{m unitsite.packages}} packages that make up the library and the compiler. Not one of them has a string in two slots, so this is not enough.
 3. **Enums made at random.** Take variants of one to four values out of `string`, `*int`, `int`, `u64`, `u8` and a list, and leave everything else simple. Mistakes in the counting, such as using `<=` for `<`, show only with several strings beside pointers and words.
 4. **A program.** Build every variant, match it, print it, put it into an `any` and take it out, compare it, and use it as the key of a map. Do it for a generic enum once through a generic function and once directly.

@@ -5,7 +5,7 @@ need: Required. The rule may be another one, as long as all who read an enum's m
 chapter: 3.2
 place: 1
 
-{{dump unitsite laid Shape | f64 | The struct that takes the place of `Shape`: its fields, their types, and the notes on them.}}
+{{dump unitsite laid Shape | _tag | The struct that takes the place of `Shape`: its fields, their types, and the notes on them.}}
 
 `Shape` is either a `Circle` with one number or a `Rect` with two. No machine has such a type, and the [[back end]] of the compiler has none either. It knows structs, arrays, pointers and numbers. So before the checked program is handed on, each enum is replaced by a struct that can hold any of its variants.
 

@@ -59,11 +59,11 @@ Blank lines are passed over, and lines that begin with `#`. `importmap a=b` says
 | `packagefile =kit.a` | `gloss/std/kit` | refused |
 | `packageshlib gloss/std/kit=k.a` | `gloss/std/kit` | refused |
 
-The path of a [dotted import => 2.2] is made into one with `/` before: `std.fmt` is `gloss/std/fmt`.
+The path of a [[dotted import => 2.2]] is made into one with `/` before: `std.fmt` is `gloss/std/fmt`.
 
 ## Which part of the file
 
-The file is an [[archive]], and its first member has the export data. The linker never reads it.
+The file is an [[archive]], and its first member has the export data. The linker does without it.
 
 ```layout | The start of an archive. The header of the member has 60 bytes, all text.
 8 signature : `!<arch>` and a line break
@@ -77,7 +77,7 @@ The file is an [[archive]], and its first member has the export data. The linker
 ? *text : `go object`, the system, the machine and the version, and a line break
 ? *text : lines such as `build id "..."`, then an empty line
 5 mark : `$$B` and a line break, then the letter `u`
-? *export data* : the container
+? *export data : the container
 4 mark : a line break, `$$`, a line break
 ```
 
@@ -110,7 +110,7 @@ exportPart(b):
 
 The mark `$$` has to stand at the beginning of a line, and the search looks at whole lines. The `B` says that the data are bytes and not text, and `u` that they have the [container's](../pkgbits/container.md) form. The end is found by the size of the member, not by a search for `$$`, which may well occur in the data.
 
-The first line has the version of the compiler. The [version of the format](../pkgbits/writing.md#versions) inside is what counts for reading, but the linker compares the line too.
+The first line has the version of the compiler. The [version of the format](../pkgbits/writing.md#versions) inside is what counts for reading.
 
 ## The package
 
@@ -235,7 +235,7 @@ objectAt(f, n):
 This is the heart of the importer. Step by step:
 
 1. Package and name are read, not the object.
-2. A stub leads to the package that has the object. It is imported now, if it was not.
+2. A stub leads to the package that has the object. It is imported now, if it was not. The compiler's own importer does not do this, and has the type `Invalid` there: it only reads files that the back end has gone over, and those have no stubs of other packages.
 3. A *type* of another package is also looked for in its own package first, if there is a file for it. Then the record has the methods that are not exported and the notes about names, which the copy in this file does not have.
 4. If the package has an object of the name already, that is the one, wherever it was read. If not, it is read from this file, and entered.
 
@@ -253,4 +253,4 @@ A first version can read a whole package at once, and still needs `objectAt` as 
 
 ## Testing your own
 
-Damage an archive and see that it is refused with a message: cut it off after each of its first bytes and in the middle, change the signature, the name of the member, the letter `u`, take away the last mark. The site's check gives {{m unitsite.damaged}} such files to the pseudocode and the compiler. For the names, ask each package for each name that it has, in the order of the file and in the opposite one: the answers have to be the same.
+Damage an archive and see that it is refused with a message: cut it off after each of its first bytes and in the middle, change the signature, the name of the member, the letter `u`, take away the last mark. The site's check gives {{m unitsite.damaged}} files, a few of them whole, to the pseudocode and the compiler. For the names, ask each package for each name that it has, in the order of the file and in the opposite one: the answers have to be the same.

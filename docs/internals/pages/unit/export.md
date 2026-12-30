@@ -57,8 +57,8 @@ The checker leaves a graph of records. These have all that is written, and the s
 
 Most fields say what they are. These do not:
 
-- `objects` of a package are those at the top of its files, sorted by name as bytes. A [static function => 2.17] `T.new` is among them, as a `Func` with the name `GlossStatic_T·New`, and so are extension methods and the functions that [default methods](../methods/defaults.md) become. [Which name each gets](../ref/carriers.md) was decided by the checker.
-- `imports` are the packages that the source imports, sorted by path. `dir` is the folder of the source.
+- `objects` of a package are those at the top of its files, sorted by name as bytes. A [[static function => 2.17]] `T.new` is among them, as a `Func` with the name `GlossStatic_T·New`, and so are extension methods and the functions that [default methods](../methods/defaults.md) become. [Which name each gets](../ref/carriers.md) was decided by the checker.
+- `imports` are the packages that the source imports, in the order in which its files name them first. `dir` is the folder of the source.
 - `sig.recv` is the parameter `self`. `sig.tparams` has the type parameters of the function itself, and those of its type are at the type.
 - `origin` of a `Named` is the generic type whose instance it is, and `targs` its arguments. The methods and `under` are those of `origin` then.
 - `constOf` is `int` or `bool` for a const parameter `N const int`, else `none`. A `ConstArg` is the argument for one: a number and its type. `lenOf` is the parameter in `Array<T, N>`.

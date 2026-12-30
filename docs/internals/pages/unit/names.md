@@ -85,7 +85,7 @@ A type and a function can have the same name but for the first letter, `Shape` a
 
 A type declared inside a function gets a number, `Node·1`, in the order in which these names are first needed. The `·` is a letter that no name of a program can contain.
 
-**In the linker** the symbol of an object is the path of the package, a dot and this name: `main.Area`. For a method it is `main.Shape.Area`, or `main.(*Shape).Grow`. The [back end => 3.19] puts them together.
+**In the linker** the symbol of an object is the path of the package, a dot and this name: `main.Area`. For a method it is `main.Shape.Area`, or `main.(*Shape).Grow`. The [[back end => 3.19]] puts them together.
 
 ```pseudo | Back again: what a name becomes if nothing else is said, and names of several parts.
 small(name):
@@ -429,8 +429,9 @@ Here is what a program sees of them, and of three more. Each row is a package `k
 | `pub fn type_() int { 4 }` | `fn f() int { kit.type_() }` | `undefined: kit.type_` |
 | `fn one(n: int) int { n } fn two(s: string) int { 2 } fn Area = { one, two };` | `fn f() int { kit.area(3) }` | accepted |
 | `pub struct T {}` | `fn f() { var l = [1, 2]; l.deleteAt(0); }` | accepted |
+| `pub struct Id { URL: string }` | `fn f() { _ = kit.Id(url: "x"); }` | accepted |
 | `pub fn _id() int { 4 }` | `fn f() int { kit._id() }` | `undefined: kit._id` |
 | `pub fn unit() Result<int, ()> { Err(()) }` | `fn f() { val r: Result<int, ()> = kit.unit(); _ = r; }` | `cannot use kit.unit() (value of type Result<int, struct {}>) as Result<int, ()> value in declaration` |
 | `pub enum E { V0 ... V256 }` | `fn f() bool { kit.E.V256 == kit.E.V0 }` | accepted |
 
-The fourth and the fifth should be refused, since `Area` and `deleteAt` are not `pub`. The last three are not in the table before, for the pseudocode does as the compiler does: a name that has no capital letter cannot be exported in this format; `()` is not told from the empty struct; and the last program is accepted and gives `true`, because the tag of `V256` is written into one byte and becomes 0. A checker has to refuse an enum with more than 256 variants, or the layout needs a larger tag.
+The fourth, the fifth and the sixth should be refused, since `Area`, `deleteAt` and `URL` are not `pub`. The last three are not in the table before, for the pseudocode does as the compiler does: a name that has no capital letter cannot be exported in this format; `()` is not told from the empty struct; and the last program is accepted and gives `true`, because the tag of `V256` is written into one byte and becomes 0. A checker has to refuse an enum with more than 256 variants, or the layout needs a larger tag.
