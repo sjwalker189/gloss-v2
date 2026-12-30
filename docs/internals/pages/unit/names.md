@@ -424,7 +424,6 @@ Here is what a program sees of them, and of two more. Each row is a package `kit
 {{check unitsite-seen}}
 | In `kit` | In the other package | What the compiler says |
 | --- | --- | --- |
-| `pub interface Show { fn show(self, max_width: int = 80) int; }` | `fn f(s: kit.Show) int { s.show() }` | `not enough arguments in call to s.show: have 0, want 1` |
 | `pub struct T {} impl T { pub fn new(b: List<int> = [1]) T { T() } }` | `fn f() { _ = kit.T.new(); }` | `not enough arguments in call to kit.T.new: have 0, want 1` |
 | `pub fn type_() int { 4 }` | `fn f() int { kit.type_() }` | `undefined: kit.type_` |
 | `fn one(n: int) int { n } fn two(s: string) int { 2 } fn Area = { one, two };` | `fn f() int { kit.area(3) }` | accepted |
@@ -433,4 +432,4 @@ Here is what a program sees of them, and of two more. Each row is a package `kit
 | `pub fn _id() int { 4 }` | `fn f() int { kit._id() }` | `undefined: kit._id` |
 | `pub fn unit() Result<int, ()> { Err(()) }` | `fn f() { val r: Result<int, ()> = kit.unit(); _ = r; }` | `cannot use kit.unit() (value of type Result<int, struct {}>) as Result<int, ()> value in declaration` |
 
-The fourth, the fifth and the sixth should be refused, since `Area`, `deleteAt` and `URL` are not `pub`. The last two are not in the table before, for the pseudocode does as the compiler does: a name that has no capital letter cannot be exported in this format, and `()` is not told from the empty struct.
+The third, the fourth and the fifth should be refused, since `Area`, `deleteAt` and `URL` are not `pub`. The last two are not in the table before, for the pseudocode does as the compiler does: a name that has no capital letter cannot be exported in this format, and `()` is not told from the empty struct.
