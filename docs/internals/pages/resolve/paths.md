@@ -219,21 +219,21 @@ The compiler of Gloss does more than it must. It takes step 3 itself for a path 
 
 ## The tree's directories
 
-The packages of Gloss itself are in a few projects, whose owner is `gloss`. Their import paths are older than these directories, so they do not follow `pathOf`. `treePath` is this table:
+The packages of Gloss itself are in a few projects, whose owner is `gloss`. Their import paths are older than these directories, so they do not follow `pathOf`. `treePath` is this table. A row with `fmt`, `os`, `html`, `types`, `gloss` or `sync` stands for whatever is at this place in both columns, with all that follows:
 
 {{check resolveplaces-tree}}
 | Directory in the tree | Import path |
 | --- | --- |
-| `std/lib/x` | `gloss/std/x` |
+| `std/lib/fmt` | `gloss/std/fmt` |
 | `prelude/lib` | `gloss/prelude` |
-| `sys/lib/x` | `gloss/sys/x` |
-| `ui/lib/x` | `gloss/ui/x` |
-| `compiler/lib/x` | `cmd/glossc/x` |
+| `sys/lib/os` | `gloss/sys/os` |
+| `ui/lib/html` | `gloss/ui/html` |
+| `compiler/lib/types` | `cmd/glossc/types` |
 | `compiler/bin/glossc` | `cmd/glossc` |
-| `compiler/bin/x` | `cmd/glossc/x` |
+| `compiler/bin/gloss` | `cmd/glossc/gloss` |
 | `runtime/lib` | `runtime` |
 | `runtime/lib/cgo`, `runtime/lib/secret` | `runtime/cgo`, `runtime/secret` |
-| `runtime/lib/x` | `x` |
+| `runtime/lib/sync` | `sync` |
 
 `import compiler.types;` in a file under `compiler/` is the project's own library. `place` returns `cmd/glossc/types`, and `standard` leaves it as it is.
 
