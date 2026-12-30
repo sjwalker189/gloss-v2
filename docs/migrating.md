@@ -633,6 +633,12 @@ it says; each is an error now, or does what docs/reference.md says.
   ends, `xs[1:2:3]`.
 - **A variant has no value of its own.** `Red = 1`, and whatever else stood
   there, was read and ignored: take it out.
+- **`int | string` is one type in all packages.** A union without a name of
+  its own was another type in each package that wrote it: a value of the one
+  did not go where the other was wanted, or, held in an `any`, was not equal
+  to it and was in no arm for it. `v is T` of a union that another package
+  declares, and a pattern with the names of the fields of a `pub` enum that
+  holds itself, failed inside the compiler. All of these work now.
 - **A name stands for one value.** `for i, i in xs` named the value only,
   and the second field of `Move(x: int, x: int)`, a variant, could not be
   given or matched by its name. Both are errors: give each its own name, or
