@@ -47,6 +47,17 @@ is held to is in the last column.
 | `exprs-patterns` | check | a pattern, and its nodes from the outside in | the parser |
 | `exprs-shapes` | check | an expression, and the same with parentheses that show how it is read | the parser |
 | `exprs-switches` | check | a switch of the parser, and which procedures turn it on, off, and ask it | the pages' pseudocode, which is run |
+| `typesunion-universe` | check | names of the universe, the sort of their object, the record of a type, and the text of the underlying type | the compiler's outermost scope: each name once |
+| `types-basics` | check | the basic types by their texts, with their kinds, and which are whole numbers, numbers and untyped | the checker's records, and the source for the kinds |
+| `types-carriers` | check | the basic types, and the private types of the prelude with their methods | the function that knows them, and the prelude |
+| `types-finds` | check | a program, a name, and the type of what the name stands for at its last use, or "refused" and a part of the first message | the checker, and the page's steps, which must find the same declarations |
+| `types-prints` | check | a type as it is written, and as it is printed in a program; a third column is for the package `acme/kit` | the checker, with the declarations of `running/types.gl` |
+| `types-records` | check | the records of some files that have a method, and their fields; the files, split by `,`, and the method follow the name | the source |
+| `types-under` | check | a type, and its underlying type | the checker |
+| `types-graph` | directive | `{{types-graph NAME... in FILE \| CAPTION}}`: the checker's records of types as a drawing | the checker |
+| `typedata` | stage | `typedata NAME...`: the same as lines of data | the checker |
+| `scopes` | stage | `scopes FUNC`: the scopes around the body of a function, with their names | the checker |
+| `names` | stage | `names FUNC` or `names Type.name`: the names in a function, and what each use stands for | the page's steps, which are held to the checker |
 | `funcnum-bounds` | check | the bits of the number of a failed bounds check | the function that makes it |
 | `funcnum-limits` | check | names and values | the constants of `internal/abi` |
 | `grammar-parses` | check | a sample, and "taken" or "refused" | the parser |
