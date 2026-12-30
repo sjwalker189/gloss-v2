@@ -1208,3 +1208,7 @@ is refused.
   takes there, as every other constant: `val x: u8 = 300 << n` compiled, and
   shifted what is left of 300 in a `u8`. Write that number, or shift an
   `int` and convert the result: `u8(int(300) << n)`.
+- **How far a shift goes** is an `int` where nothing else gives its type. In
+  `b << (1 << n)` of a `u8` `b` the 1 was a `u8`, and for an `n` of 8 the
+  count 0. A program that relied on this has to convert the count,
+  `b << u8(1 << n)`.

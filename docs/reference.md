@@ -2692,7 +2692,8 @@ mismatched types int and i64
 complement. `/` drops the fraction, rounding toward zero, and `%` is
 the remainder of that division, with the sign of the left operand;
 dividing by zero panics. `x << n` and `x >> n` shift by `n` bits,
-where `n` is any integer; a shift by the type's width or more gives 0
+where `n` is any integer, of any type (in `b << (1 << m)` the 1 is an
+`int`, whatever `b` is); a shift by the type's width or more gives 0
 (or -1, shifting a negative number right, which keeps the sign), and
 a negative count panics.
 

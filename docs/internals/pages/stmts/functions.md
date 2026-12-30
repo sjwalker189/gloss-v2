@@ -554,7 +554,10 @@ store(s, lhs, i):
                 [Variable, Invalid]:
             noNil(t, v)
         return none
-    x <- valued(v, lhs[i].type)
+    h <- lhs[i].type
+    if code(s.op) in ["<<=", ">>="]:
+        h <- none
+    x <- valued(v, h)
     if s.op /= "=":
         compound(lhs[i], x, s.op, v)
     else if len(lhs) > 1:

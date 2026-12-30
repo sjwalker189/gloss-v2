@@ -99,7 +99,9 @@ binary(op, x, y, hint):
         return x's type, no value
     if op is a comparison: hint <- none
     x <- check(x, hint)
-    if x is valid and typed:
+    if op is << or >>:
+        y <- check(y, none)
+    else if x is valid and typed:
         y <- check(y, x's type)
     else: y <- check(y, hint)
     if one is invalid: return invalid

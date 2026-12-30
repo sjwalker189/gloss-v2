@@ -35,8 +35,10 @@ binary(e, hint):
     else:
         h <- ofOperands(hint)
         x <- valued(e.lhs, h)
-        y <- valued(e.rhs,
-            beside(x, h))
+        h <- beside(x, h)
+        if e.op in ["<<", ">>"]:
+            h <- none
+        y <- valued(e.rhs, h)
     if x.mode = Invalid
             or y.mode = Invalid:
         return invalid()
@@ -74,7 +76,7 @@ waits(e):
         or code(e) = "None"
 ```
 
-The first operand is looked at with the hint of the whole, and the second with the type of the first. If the first is an untyped constant, it says nothing, and the second gets the hint of the whole as well. So the hint of `val z: u8 = 1 << n` reaches the shift, and the type of `r` reaches a `.5` on its right.
+The first operand is looked at with the hint of the whole, and the second with the type of the first. If the first is an untyped constant, it says nothing, and the second gets the hint of the whole as well. So the hint of `val z: u8 = 1 << n` reaches the shift, and the type of `r` reaches a `.5` on its right. How far a shift goes is any whole number, and no hint is given for it: in `b << (1 << n)` the inner 1 is an `int`, though `b` is a `u8`. If `n` is 8 the count is 256, which no `u8` is.
 
 Only a hint that is an interface or a union stays behind. No operator gives such a value, for it is made by a conversion of the result. In `val x: any = 1 + (if b { 1 } else { 2 })` the branches would be converted to `any` one by one, and `+` has nothing to do with an `any`.
 
@@ -530,6 +532,7 @@ inside(e):
 | `val z: u8 = 300 << n; _ = z;` | `cannot use 300 as u8, the type it takes in this shift: 300 overflows u8` |
 | `_ = b + (-1 << n);` | `cannot use -1 as u8, the type it takes in this shift: -1 overflows u8` |
 | `_ = b == 2 * (-1 << n);` | `cannot use -1 as u8, the type it takes in this shift: -1 overflows u8` |
+| `_ = b << (300 << n);` | accepted |
 | `_ = (1 << 63) << n;` | `cannot use (1 << 63) as int, the type it takes in this shift: 9223372036854775808 overflows int` |
 
 A shift takes `int` where the place says nothing of numbers, as an `any` does, and `untyped(t)` is a place beside another shift, where nothing is known yet. The constants that a shift is made of take its type, and each of them has to be a value of it:
