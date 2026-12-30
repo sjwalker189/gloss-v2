@@ -100,7 +100,7 @@ Now to values. A struct holds its fields, an array its elements, a tuple its par
 
 The question is whether somebody who goes from type to type along "holds" comes back. This is a walk in depth. It keeps the types on the way from the start to here, the **path**. Whoever meets a type of the path has found a circle.
 
-```pseudo | The walk. path, done and inside are empty at first. T is a declared type, the generic one and never an instance.
+```pseudo | The walk. path and done are empty at first. inside has the instances that are being asked, for the path as it is now. T is a declared type, the generic one and never an instance.
 holdCircles():
     for each declared type T of the
             package, by names: from(T)
@@ -109,6 +109,8 @@ from(T):
     if T is in done or in path, or is of
             another package: return
     append T to path
+    kept <- inside
+    inside <- nothing
     u <- T.under
     if u is a Struct:
         for each field v of u:
@@ -134,6 +136,7 @@ from(T):
             if holds(e):
                 say endlessType at T
                 take e out of u
+    inside <- kept
     take T from the end of path
     put T in done
 
@@ -225,6 +228,7 @@ enum Graph { Empty, Start(Node<Graph>) }
 | `enum Tree<T> { Leaf, Node(T, Tree<T>) } struct R { a: Tree<R> }` | accepted |
 | `enum E { Leaf, Some(?E) }` | `variant E.Some boxed (Option<E>)` |
 | `struct R { a: ?R }` | `invalid recursive type R` |
+| `enum C<T any> { X, Z(?C<int>), W } type A C<int>;` | `variant C.Z boxed (Option<C<int>>)` |
 
 In the third row the only place for an `R` is the payload of `Node`, which is boxed. So an `R` is a tag and an address.
 
