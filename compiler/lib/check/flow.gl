@@ -1,0 +1,194 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package check;
+
+// Whether what follows a statement is reached. The answer comes from the
+// form of the statements, after they are checked: no condition is worked
+// out (for true { } may end), and of a list only the last statement
+// counts. It is asked at the end of a function with a result, for a
+// block that needs a value and has none, after if p == None { return; },
+// and by definite assignment. A wrong "not reached" lets a program use
+// what nobody has set, so whatever isn't known to leave is reached.
+
+import compiler.ast;
+import compiler.cst;
+import compiler.types;
+
+impl Checker {
+	// ends reports whether what follows list, a block's statements, is
+	// not reached; leaves reports that too if list ends in a break or a
+	// continue.
+	fn ends(&self, list: List<ast.Stmt>) bool {
+		return self.goes(list, false);
+	}
+
+	fn leaves(&self, list: List<ast.Stmt>) bool {
+		return self.goes(list, true);
+	}
+
+	fn goes(&self, list: List<ast.Stmt>, jumps: bool) bool {
+		if len(list) == 0 {
+			return false;
+		}
+		return self.goesStmt(list[len(list) - 1], jumps);
+	}
+
+	fn goesStmt(&self, s: ast.Stmt, jumps: bool) bool {
+		return match s {
+			Return(_) => true,
+			Break(_) | Continue(_) => jumps,
+			Block(b) => self.goes(b.stmts(), jumps),
+			Unsafe(u) => u.body().map(b => self.goes(b.stmts(), jumps)).unwrap(false),
+			If(i) => self.goesIf(i, jumps),
+			// loop { } and for a; ; p { }, with no break out of it.
+			For(f) => endless(f) && !leftBy(f.syntax(), None, true),
+			Labeled(l) => match l.stmt() {
+				Some(inner) => self.goesStmt(inner, jumps) && !leftBy(l.syntax(), l.label().map(t => t.text()), false),
+				None => false,
+			},
+			Expr(e) => e.expr().map(x => self.goesExpr(x, jumps)).unwrap(false),
+			// (A switch is refused, and what follows from it isn't said.)
+			Switch(sw) => self.switchEnds(sw),
+			Select(sel) => {
+				val cases = sel.cases();
+				len(cases) > 0 && cases.all(c => self.goes(c.body(), jumps)) && !leftBy(sel.syntax(), None, true)
+			},
+			_ => false,
+		};
+	}
+
+	fn goesIf(&self, i: ast.IfStmt, jumps: bool) bool {
+		if !i.then().map(t => self.goes(t.stmts(), jumps)).unwrap(false) {
+			return false;
+		}
+		if val Some(e) = i.elseIf() {
+			return self.goesIf(e, jumps);
+		}
+		return i.elseBlock().map(b => self.goes(b.stmts(), jumps)).unwrap(false);
+	}
+
+	fn goesExpr(&self, e: ast.Expr, jumps: bool) bool {
+		return match e {
+			Todo(_) => true,
+			Stmt(se) => se.stmt().map(s => self.goesStmt(s, jumps)).unwrap(false),
+			// (It is exhaustive, or an error says so.)
+			Match(m) => len(m.arms()) > 0 && m.arms().all(a => self.goesArm(a, jumps)),
+			Call(_) => self.stops.get(self.keyOf(e.syntax())).unwrap(false),
+			_ => false,
+		};
+	}
+
+	fn goesArm(&self, a: ast.MatchArm, jumps: bool) bool {
+		return match a.body() {
+			Some(.Statement(s)) => self.goesStmt(s, jumps),
+			Some(.Value(v)) => self.goesExpr(v, jumps),
+			None => false,
+		};
+	}
+
+	// switchEnds reports whether a switch statement ends its function: it
+	// has a default case or its cases are every value's, and each ends.
+	fn switchEnds(&self, sw: ast.SwitchStmt) bool {
+		val cases = sw.cases();
+		var hasDefault = false;
+		for c in cases {
+			// case: (an error) stands for default:.
+			if c.isDefault() || len(c.values()) == 0 {
+				hasDefault = true;
+			}
+			// A case that falls through ends as the next one does.
+			val falls = match c.body().last() {
+				Some(.Fallthrough(_)) => true,
+				_ => false,
+			};
+			if !falls && !self.ends(c.body()) {
+				return false;
+			}
+		}
+		return (hasDefault || exhaustiveSwitches[switchKey(sw)]) && !leftBy(sw.syntax(), None, true);
+	}
+
+	// noteStop records the call c, of f, if it never comes back: a call of
+	// panic or os.exit, and in the runtime of its throw or fatal. What the
+	// name denotes counts, not its text: a program may have a panic of its
+	// own.
+	fn noteStop(&self, c: ast.CallExpr, f: Operand) {
+		val o = match f.obj {
+			Some(o) => o,
+			None => return,
+		};
+		val stops = if f.mode == Mode.BuiltinMode {
+			o.objName() == "panic"
+		} else if val fo, ok = o.(*types.Func); ok {
+			match fo.name {
+				"exit" => fo.sig.recv.isNone() && fo.pkg.map(p => p.path == "gloss/std/os").unwrap(false) && c.callee().map(e => match ast.unparen(e) {
+					Field(_) => true,
+					_ => false,
+				}).unwrap(false),
+				"throw" | "fatal" => self.pkg.path == "runtime" && fo.sig.recv.isNone() && fo.pkg.map(p => p == self.pkg).unwrap(false),
+				_ => false,
+			}
+		} else {
+			false
+		};
+		if stops {
+			self.stops[self.keyOf(c.syntax())] = true;
+		}
+	}
+}
+
+// endless reports whether f goes on until something leaves it: it has no
+// condition, no values to go through, and no pattern to match.
+fn endless(f: ast.ForStmt) bool {
+	return !f.isRange() && !ast.isForVal(f) && f.condition().isNone();
+}
+
+// leftBy reports whether a break in n leaves the statement the search
+// began at: one that names label, or, with bare, one without a label that
+// no loop in n catches. It may stand anywhere, an operand included.
+fn leftBy(n: cst.Node, label: ?string, bare: bool) bool {
+	for i in n.rawCount() {
+		val c = match n.rawNode(i) {
+			Some(c) => c,
+			None => continue,
+		};
+		val left = match c.kind() {
+			ArrowFn | FnLit | FnDecl | DeferStmt => false,
+			BreakStmt => match breakLabel(c) {
+				Some(l) => label == Some(l),
+				None => bare || leftBy(c, label, bare),
+			},
+			ForStmt | SelectStmt | SwitchStmt | SwitchExpr => label.isSome() && leftBy(c, label, false),
+			_ => leftBy(c, label, bare),
+		};
+		if left {
+			return true;
+		}
+	}
+	return false;
+}
+
+// breakLabel returns the label a break statement names, if it does.
+fn breakLabel(n: cst.Node) ?string {
+	if val Some(ast.Stmt.Break(j)) = ast.stmt(n) {
+		if j.value().isNone() {
+			return j.label().map(t => t.text());
+		}
+	}
+	return None;
+}
+
+// jumpsAway reports whether list ends in a break or continue: what
+// follows the statement it ends is not reached through it.
+fn jumpsAway(list: List<ast.Stmt>) bool {
+	if len(list) == 0 {
+		return false;
+	}
+	return match list[len(list) - 1] {
+		Break(_) | Continue(_) => true,
+		Block(b) => jumpsAway(b.stmts()),
+		_ => false,
+	};
+}

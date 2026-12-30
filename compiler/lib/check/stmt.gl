@@ -31,6 +31,14 @@ struct FuncCtx {
 	supplied: bool = false,
 }
 
+// NamesSaved is what namesStart puts aside.
+struct NamesSaved {
+	own: bool,
+	locals: List<(*types.Var, cst.SyntaxToken)>,
+	consts: List<(*types.Const, cst.SyntaxToken)>,
+	unassigned: List<*types.Var>,
+}
+
 impl Checker {
 	// bodies checks the bodies of the package's functions and methods.
 	fn bodies(&self) {
@@ -54,7 +62,7 @@ impl Checker {
 					t = self.typeOf(tr, f.scope);
 				}
 				for v in d.values() {
-					val x = self.valueExpr(v, optType(t));
+					val x = self.topValue(v, optType(t));
 					if t != types.Invalid {
 						self.assign(x, t, v.syntax(), "variable declaration");
 					}
@@ -187,7 +195,7 @@ impl Checker {
 							if val Some(dv) = fd.defaultValue() {
 								for n in fd.names() {
 									if val Some(fv) = st.field(n.text()) {
-										val x = self.valueExpr(dv, Some(fv.typ));
+										val x = self.topValue(dv, Some(fv.typ));
 										self.assign(x, fv.typ, dv.syntax(), "field default value");
 										// (It is written into each construction that
 										// leaves the field out, which has types of
@@ -234,7 +242,7 @@ impl Checker {
 				for i, p in m.params() {
 					if val Some(dv) = p.defaultValue() {
 						if i < len(fn_.sig.params) {
-							self.assign(self.valueExpr(dv, Some(fn_.sig.params[i].typ)), fn_.sig.params[i].typ, dv.syntax(), "default value");
+							self.assign(self.topValue(dv, Some(fn_.sig.params[i].typ)), fn_.sig.params[i].typ, dv.syntax(), "default value");
 						}
 					}
 				}
@@ -260,7 +268,7 @@ impl Checker {
 				self.scope = f.scope;
 				val t = obj.objType();
 				val dv = a.args()[0];
-				val x = self.valueExpr(dv, Some(t));
+				val x = self.topValue(dv, Some(t));
 				self.assign(x, t, dv.syntax(), "default value");
 				self.scope = saved;
 			}
@@ -297,7 +305,7 @@ impl Checker {
 		val key = `${self.fileIndex()}:${e.syntax().start()}`;
 		var t = self.multiTypes.get(key);
 		if val None = t {
-			val x = self.valueExpr(e, None);
+			val x = self.topValue(e, None);
 			var tt = x.typ;
 			if val _, isTuple = x.typ.(*types.Tuple); !isTuple && commaOk(e) && x.isValid() {
 				tt = &types.Tuple(elems: [x.typ, types.Bool]);
@@ -317,7 +325,7 @@ impl Checker {
 		match typeof(o) {
 			*types.Var => {
 				val hint = optType(o.typ);
-				val x = self.valueExpr(e, hint);
+				val x = self.topValue(e, hint);
 				if o.typ == types.Invalid {
 					o.typ = types.defaultType(x.typ);
 				} else {
@@ -326,7 +334,7 @@ impl Checker {
 			}
 			*types.Const => {
 				val hint = optType(o.typ);
-				val x = self.valueExpr(e, hint);
+				val x = self.topValue(e, hint);
 				if x.isValid() && x.mode != Mode.Constant {
 					self.error(e.syntax(), `${e.syntax().text()} is not constant`);
 					return;
@@ -348,7 +356,7 @@ impl Checker {
 	// funcBody checks a function's body in a scope of its own, holding
 	// its parameters (and self).
 	fn funcBody(&self, sig: *types.Signature, d: ast.FnDecl, outer: *types.Scope) {
-		val saved = self.funcStart();
+		val saved = self.funcStart(d.body().map(b => b.syntax()));
 		if len(sig.tparams) > 0 {
 			self.genericMethod = sig.recv.map(r => GenericMethod(tparams: typeParamsOf(r.typ, []), own: sig.tparams[0]));
 		}
@@ -408,7 +416,7 @@ impl Checker {
 				if p.isVariadic() {
 					self.error(dv.syntax(), "a variadic parameter can't have a default value");
 				} else if i < len(sig.params) {
-					val x = self.valueExpr(dv, Some(sig.params[i].typ));
+					val x = self.topValue(dv, Some(sig.params[i].typ));
 					// A default that isn't a constant is evaluated by each call
 					// that leaves it out; other packages call a function the
 					// package exports for it (unified), which a generic
@@ -447,15 +455,8 @@ impl Checker {
 			}
 		}
 		val saved = self.fctx;
-		val savedLocals = self.locals;
-		val savedConsts = self.localConsts;
-		val savedUnassigned = self.unassigned;
 		val topLevel = isNone(saved);
-		if topLevel {
-			self.locals = nil;
-			self.localConsts = nil;
-			self.unassigned = nil;
-		}
+		val names = self.namesStart(topLevel);
 		val generator = bodyYields(body);
 		self.fctx = Some(&FuncCtx(results: sig.results, infer: false, inferred: None, bare: false, generator: generator));
 		self.scope = sc;
@@ -475,32 +476,96 @@ impl Checker {
 			// missing return on top of that error.
 			val f0 = self.file.unwrap(self.files[0]);
 			val broken = !b.syntax().hasToken(syntax.TokenKind.RBrace) || f0.tree.errors().any(e => e.start >= b.syntax().start() && e.start <= b.syntax().end());
-			if len(sig.results) > 0 && !broken && !tail && !self.terminates(b.stmts()) && !generator {
+			if len(sig.results) > 0 && !broken && !tail && !self.ends(b.stmts()) && !generator {
 				self.errorAt(self.file.unwrap(self.files[0]), b.syntax().end() - 1, "missing return");
 			}
-			if topLevel && len(self.unassigned) > 0 && self.recording && !broken {
-				self.checkAssigned(b);
+			if topLevel {
+				self.finish(b.syntax());
 			}
 		}
-		if topLevel {
-			for l in self.locals {
-				val v, tok = l;
-				if !self.used[v] && v.name != "_" {
-					self.errorTok(tok, `declared and not used: ${v.name}`);
-				}
-			}
-			for l in self.localConsts {
-				val k, tok = l;
-				if !self.uses[k] && k.name != "_" {
-					self.errorTok(tok, `declared and not used: ${k.name}`);
-				}
-			}
-			self.locals = savedLocals;
-			self.localConsts = savedConsts;
-			self.unassigned = savedUnassigned;
-		}
+		self.namesEnd(names);
 		self.fctx = saved;
 		self.scope = outer;
+	}
+
+	// namesStart begins the lists of what a function declares, if own: it is
+	// in no other function (one that is shares the other's). namesEnd ends
+	// them.
+	fn namesStart(&self, own: bool) NamesSaved {
+		val saved = NamesSaved(own: own, locals: self.locals, consts: self.localConsts, unassigned: self.unassigned);
+		if own {
+			self.locals = nil;
+			self.localConsts = nil;
+			self.unassigned = nil;
+		}
+		return saved;
+	}
+
+	fn namesEnd(&self, saved: NamesSaved) {
+		if saved.own {
+			self.locals = saved.locals;
+			self.localConsts = saved.consts;
+			self.unassigned = saved.unassigned;
+		}
+	}
+
+	// topValue is valueExpr of e, a value written outside of every function:
+	// a package variable's, or a default. A variable's is checked when its
+	// type is first asked for, which may be anywhere in another function,
+	// so what holds there is put aside.
+	fn topValue(&self, e: ast.Expr, hint: ?types.Type) Operand {
+		if self.fctx.isSome() {
+			return self.valueExpr(e, hint);
+		}
+		val fs = self.funcStart(Some(e.syntax()));
+		val names = self.namesStart(true);
+		val loops, assigning, storeEnd, addrEnd, inCallee, unsafeDepth, unsafeUsed, unevaluated = self.loops, self.assigning, self.storeEnd, self.addrEnd, self.inCallee, self.unsafeDepth, self.unsafeUsed, self.unevaluated;
+		self.loops = nil;
+		self.assigning = false;
+		self.storeEnd = 0;
+		self.addrEnd = 0;
+		self.inCallee = false;
+		self.unsafeDepth = 0;
+		self.unevaluated = 0;
+		val x = self.valueExpr(e, hint);
+		self.finish(e.syntax());
+		self.loops = loops;
+		self.assigning = assigning;
+		self.storeEnd = storeEnd;
+		self.addrEnd = addrEnd;
+		self.inCallee = inCallee;
+		self.unsafeDepth = unsafeDepth;
+		self.unsafeUsed = unsafeUsed;
+		self.unevaluated = unevaluated;
+		self.namesEnd(names);
+		self.funcEnd(fs);
+		return x;
+	}
+
+	// finish reports, at the end of a function that is in no other (n is
+	// its body, or itself), the variables that may be read before they have
+	// a value and the names never used.
+	fn finish(&self, n: cst.Node) {
+		if len(self.unassigned) > 0 && self.recording {
+			// (A body with a syntax error in it may have lost what
+			// assigns them.)
+			val f = self.file.unwrap(self.files[0]);
+			if !f.tree.errors().any(e => e.start >= n.start() && e.start <= n.end()) {
+				self.checkAssigned(n);
+			}
+		}
+		for l in self.locals {
+			val v, tok = l;
+			if !self.used[v] && v.name != "_" {
+				self.errorTok(tok, `declared and not used: ${v.name}`);
+			}
+		}
+		for l in self.localConsts {
+			val k, tok = l;
+			if !self.uses[k] && k.name != "_" {
+				self.errorTok(tok, `declared and not used: ${k.name}`);
+			}
+		}
 	}
 
 	fn block(&self, b: ast.Block) {
@@ -578,10 +643,7 @@ impl Checker {
 			Defer(k) => self.deferStmt(k),
 			Yield(k) => {
 				// yield v: in a function that returns a sequence.
-				var elem = Option<types.Type>.None;
-				// arity is how many values the generator's yields give
-				// (-1: not known).
-				var arity = -1;
+				var elems = Option<List<types.Type>>.None;
 				if val Some(c) = self.fctx {
 					var seq = false;
 					if len(c.results) == 1 {
@@ -589,10 +651,7 @@ impl Checker {
 							seq = len(sig.params) == 1;
 							if seq {
 								if val ys, ok2 = sig.params[0].typ.underlying().(*types.Signature); ok2 {
-									arity = len(ys.params);
-									if len(ys.params) == 1 {
-										elem = Some(ys.params[0].typ);
-									}
+									elems = Some(ys.params.map(p => p.typ).collect());
 								}
 							}
 						}
@@ -603,9 +662,14 @@ impl Checker {
 						self.error(k.syntax(), "yield gives the next value of an iterator: it belongs to a generator, a function that returns an Iterator<T>");
 					}
 				}
-				self.yieldStmt(k, elem, arity);
+				self.yieldStmt(k, elems);
+				// (What takes the value runs in between.)
+				self.killNilFar();
 			},
-			Echo(k) => self.echoStmt(k),
+			Echo(k) => {
+				self.echoStmt(k);
+				self.killNilFar();
+			},
 			Unsafe(u) => {
 				if self.shrunk && !self.fileImportsUnsafe() {
 					self.error(u.syntax(), "an unsafe block is only allowed in a file that imports std.unsafe");
@@ -628,10 +692,12 @@ impl Checker {
 	}
 
 	// yieldStmt checks yield v, whose value is the generator's next (of
-	// type elem, when that is known), or yield ...xs, which gives each
-	// value of the Iterator or List xs in turn.
-	fn yieldStmt(&self, k: ast.KeywordStmt, elem: ?types.Type, arity: int) {
+	// the types elems, when those are known), or yield ...xs, which gives
+	// each value of the Iterator or List xs in turn.
+	fn yieldStmt(&self, k: ast.KeywordStmt, elems: ?List<types.Type>) {
 		val vs = k.values();
+		val arity = if val Some(ts) = elems { len(ts) } else { -1 };
+		val elem = if val Some([t]) = elems { Some(t) } else { None };
 		if arity >= 0 && self.shrunk {
 			val spread = vs.any(v => match v {
 				ast.Expr.Spread(_) => true,
@@ -677,9 +743,12 @@ impl Checker {
 				}
 				return;
 			}
-			if val Some(t) = elem {
-				val x = self.valueExpr(vs[0], Some(t));
-				self.assign(x, t, vs[0].syntax(), "yield");
+		}
+		if val Some(ts) = elems {
+			if len(vs) == len(ts) {
+				for i, t in ts {
+					self.assign(self.valueExpr(vs[i], Some(t)), t, vs[i].syntax(), "yield");
+				}
 				return;
 			}
 		}
@@ -690,8 +759,15 @@ impl Checker {
 		for v in k.values() {
 			self.expr(v, None);
 		}
+		// (defer { ... }: the block runs at another time, and out of the
+		// loops around it.)
 		if val Some(b) = k.block() {
+			val saved = self.apartStart(b.syntax());
+			val loops = self.loops;
+			self.loops = nil;
 			self.block(b);
+			self.loops = loops;
+			self.apartEnd(saved);
 		}
 	}
 
@@ -785,7 +861,12 @@ impl Checker {
 				self.locals.push((lv, n));
 				if len(values) == 0 && needsAssignment(vt) {
 					self.unassigned.push(lv);
+				} else if len(values) == 0 && isSome(vd.typ()) {
+					self.needsValue(n, vt);
 				}
+			}
+			if len(values) > 0 && len(values) != len(names) && (len(values) > 1 || t != types.Invalid) {
+				self.errorTok(names[0], `assignment mismatch: ${len(names)} variables but ${len(values)} values`);
 			}
 			return;
 		}
@@ -806,10 +887,8 @@ impl Checker {
 				}
 			} else if isNone(vd.typ()) {
 				self.errorTok(n, `${n.text()} needs a type or a value`);
-			} else if types.hasNoZero(t) {
-				self.errorTok(n, self.noZeroMsg(t, `give ${n.text()} a value`));
-			} else if val Some(p) = self.holdsOpaque(t) {
-				self.errorTok(n, `${n.text()} needs a value: ` + self.opaqueMsg(t, p, "it has no zero value here"));
+			} else {
+				self.needsValue(n, t);
 			}
 			val lv = &types.Var(name: n.text(), typ: t, pkg: Some(self.pkg), pos: self.posOf(n), isVal: isConst);
 			self.hidesPackage(n);
@@ -819,6 +898,16 @@ impl Checker {
 			if isNone(vd.value()) && needsAssignment(t) {
 				self.unassigned.push(lv);
 			}
+		}
+	}
+
+	// needsValue reports the local n, declared without a value, if its type
+	// t has no zero value.
+	fn needsValue(&self, n: cst.SyntaxToken, t: types.Type) {
+		if types.hasNoZero(t) {
+			self.errorTok(n, self.noZeroMsg(t, `give ${n.text()} a value`));
+		} else if val Some(p) = self.holdsOpaque(t) {
+			self.errorTok(n, `${n.text()} needs a value: ` + self.opaqueMsg(t, p, "it has no zero value here"));
 		}
 	}
 
@@ -1079,10 +1168,18 @@ impl Checker {
 		}
 		if len(values) == 1 && len(targets) > 1 {
 			val x = self.valueExpr(values[0], None);
+			var have: List<types.Type>;
 			if val t, ok = x.typ.(*types.Tuple); ok && len(t.elems) == len(targets) {
-				for i, l in lhs {
-					if l.isValid() {
-						if val Err(msg) = types.assignable(t.elems[i], l.typ) {
+				have = t.elems;
+			} else if len(targets) == 2 && commaOk(values[0]) {
+				have = [x.typ, types.Bool];
+			} else if x.isValid() {
+				self.error(a.syntax(), `assignment mismatch: ${len(targets)} variables but 1 values`);
+			}
+			if x.isValid() {
+				for i, t in have {
+					if lhs[i].isValid() {
+						if val Err(msg) = types.assignable(t, lhs[i].typ) {
 							self.error(values[0].syntax(), msg + " in assignment");
 						}
 					}
@@ -1346,7 +1443,7 @@ impl Checker {
 			// if p == None { return }: p is there for the rest of the
 			// statements (as after a then block ending in break or
 			// continue, which never reaches them either).
-			if self.terminates(t.stmts()) || jumpsAway(t.stmts()) {
+			if self.ends(t.stmts()) || jumpsAway(t.stmts()) {
 				self.scope = outer;
 				self.nilGuards.push(...self.narrowNil(someElse));
 			}
@@ -1496,6 +1593,10 @@ impl Checker {
 			}
 			if val _, ok = rt.(*types.Signature); ok && self.shrunk {
 				self.rangeFuncBody(f);
+			}
+			// (The iterator runs, before the body and after each turn.)
+			if val _, ok = rt.(*types.Signature); ok {
+				self.killNilFar();
 			}
 			val one = len(targets) == 1;
 			for i, t in targets {
@@ -2216,9 +2317,9 @@ impl Checker {
 	// arrow checks an arrow function: its parameters' types come from the
 	// function type expected of it, and its result type from its body.
 	fn arrow(&self, a: ast.ArrowFn, hint: ?types.Type) Operand {
-		val saved = self.closureStart();
+		val saved = self.apartStart(a.syntax());
 		val r = self.arrow0(a, hint);
-		self.closureEnd(saved);
+		self.apartEnd(saved);
 		return r;
 	}
 
@@ -2290,6 +2391,8 @@ impl Checker {
 			sig.variadic = sig.variadic || w.variadic && len(sig.params) == len(w.params);
 		}
 		val saved = self.fctx;
+		val alone = saved.isNone();
+		val names = self.namesStart(alone);
 		val outer = self.scope;
 		self.scope = sc;
 		var wantResult = Option<types.Type>.None;
@@ -2325,7 +2428,10 @@ impl Checker {
 					eh = Some<types.Type>(&types.Tuple(elems: w.results.map(r => r.typ).collect()));
 				}
 			}
+			// (xs.forEach(x => match x { ... }): nobody wants a value.)
+			self.unwanted = noResult && isMatch(e);
 			val x = self.tailExpr(e, eh);
+			self.unwanted = false;
 			self.fctx = saved;
 			val isCall = match e {
 				ast.Expr.Call(_) => true,
@@ -2378,10 +2484,13 @@ impl Checker {
 			}
 			// (fn(...) void, written or by now known.)
 			ctx.supplied = !ctx.infer && len(ctx.results) == 1 && isVoidType(ctx.results[0].typ);
+			// () => { yield 1; } where an iterator is wanted: a generator.
+			ctx.generator = !ctx.infer && bodyYields(Some(b));
 			self.fctx = Some(ctx);
 			var tail = false;
-			if ctx.infer || len(ctx.results) > 0 {
-				tail = self.routeTail(b.syntax(), &TailCtx(ret: true, result: None, any: false, need: !ctx.infer && !ctx.supplied, what: "function"));
+			val tctx = &TailCtx(ret: true, result: None, any: false, need: !ctx.infer && !ctx.supplied, what: "function");
+			if ctx.infer || len(ctx.results) > 0 && !ctx.generator {
+				tail = self.routeTail(b.syntax(), tctx);
 			}
 			val savedLoops = self.loops;
 			self.loops = nil;
@@ -2392,13 +2501,16 @@ impl Checker {
 			// on top of that error.)
 			val f0 = self.file.unwrap(self.files[0]);
 			val broken = !b.syntax().hasToken(syntax.TokenKind.RBrace) || f0.tree.errors().any(e => e.start >= b.syntax().start() && e.start <= b.syntax().end());
-			val ends = !tail && !broken && !self.terminates(b.stmts());
+			val ends = !tail && !broken && !ctx.generator && !self.ends(b.stmts());
 			if ctx.infer {
 				match ctx.inferred {
 					Some(t) => {
 						sig.results.push(&types.Var(name: "", typ: t));
-						if ends && !isVoidType(t) {
-							self.errorAt(f0, b.syntax().end() - 1, "missing return");
+						if !isVoidType(t) {
+							self.report(tctx);
+							if ends {
+								self.errorAt(f0, b.syntax().end() - 1, "missing return");
+							}
 						}
 					},
 					None => if voidWanted {
@@ -2412,6 +2524,10 @@ impl Checker {
 				}
 			}
 		}
+		if alone {
+			self.finish(a.syntax());
+		}
+		self.namesEnd(names);
 		self.fctx = saved;
 		self.scope = outer;
 		return value(sig);
@@ -2429,6 +2545,8 @@ impl Checker {
 		};
 		val asValue = !isStmt || self.valueMatch;
 		self.valueMatch = false;
+		val unwanted = self.unwanted;
+		self.unwanted = false;
 		var subject = types.Invalid;
 		var typeofMatch = false;
 		if val Some(s) = m.subject() {
@@ -2461,8 +2579,9 @@ impl Checker {
 			self.unreachedArms(subject, m.arms());
 		}
 		var covered: List<types.Type>;
-		var result = hint;
-		var any = false;
+		// What the arms give: whether the match has a value is known
+		// once they are all checked.
+		val ctx = &TailCtx(ret: false, result: hint, any: false, need: false, what: "match arm");
 		for arm in m.arms() {
 			val outer = self.scope;
 			self.scope = types.newScope(Some(outer));
@@ -2539,46 +2658,37 @@ impl Checker {
 					Value(e) => {
 						// (Some(v) => match v { ... }: its value is the arm's.)
 						self.valueMatch = isMatch(e);
-						val x = self.tailExpr(e, result);
+						val x = self.tailExpr(e, ctx.result);
 						if x.isValid() && x.mode != Mode.NoValue {
-							any = true;
-							if val Some(t) = result {
+							ctx.any = true;
+							if val Some(t) = ctx.result {
 								// nil, then a value of a type nil is one of.
 								if t == types.UntypedNil && x.typ != types.UntypedNil {
-									result = Some(self.defaultOf(x, e.syntax()));
+									ctx.result = Some(self.defaultOf(x, e.syntax()));
 								} else {
 									self.assign(x, t, e.syntax(), "match arm");
 								}
 							} else {
-								result = Some(self.defaultOf(x, e.syntax()));
+								ctx.result = Some(self.defaultOf(x, e.syntax()));
 							}
+						} else if x.mode == Mode.NoValue {
+							self.lackValue(e.syntax(), self.goesExpr(e, true), ctx);
 						}
 					},
 					Statement(s) => {
-						// A block's last expression: the arm's value.
-						var tctx = Option<*TailCtx>.None;
-						if val ast.Stmt.Block(b) = s {
-							if asValue {
-								val c = &TailCtx(ret: false, result: result, any: false, need: false, what: "match arm");
-								if self.routeTail(b.syntax(), c) {
-									tctx = Some(c);
-								}
-							}
-						}
-						// => if c { a } else { b }: the if's value.
-						if val ast.Stmt.If(i) = s {
-							if asValue && ast.hasElse(i) {
-								val c = &TailCtx(ret: false, result: result, any: false, need: false, what: "match arm");
-								self.tails[self.keyOf(s.syntax())] = c;
-								tctx = Some(c);
-							}
+						// A block's last expression, or => if c { a } else
+						// { b }: the arm's value.
+						val gives = asValue && match s {
+							Block(_) => true,
+							If(i) => ast.hasElse(i),
+							_ => false,
+						};
+						if gives {
+							self.tails[self.keyOf(s.syntax())] = ctx;
 						}
 						self.stmt(s);
-						if val Some(c) = tctx {
-							if c.any {
-								any = true;
-								result = c.result;
-							}
+						if !gives {
+							self.lackValue(s.syntax(), self.goesStmt(s, true), ctx);
 						}
 					},
 				}
@@ -2599,8 +2709,11 @@ impl Checker {
 				},
 			}
 		}
-		if any {
-			return value(result ?? types.Invalid);
+		if ctx.any {
+			if asValue && !unwanted {
+				self.report(ctx);
+			}
+			return value(ctx.result ?? types.Invalid);
 		}
 		return noValue();
 	}
@@ -4104,106 +4217,11 @@ fn isPatternSyntax(v: ast.Expr, t: types.Type) bool {
 	return false;
 }
 
-// throwTerminates says a call of throw or fatal ends its function, as
-// the runtime's do: it is set while checking the runtime package.
-var throwTerminates = false;
-
-impl Checker {
-	// terminates is terminates of list in this package: in the runtime,
-	// throw and fatal end their function.
-	fn terminates(&self, list: List<ast.Stmt>) bool {
-		val saved = throwTerminates;
-		throwTerminates = self.pkg.path == "runtime";
-		val r = terminates(list);
-		throwTerminates = saved;
-		return r;
-	}
-}
-
 // isVoidType reports whether t is void itself (not a struct of no fields
 // with a name of its own).
 fn isVoidType(t: types.Type) bool {
 	if val s, ok = types.unalias(t).(*types.Struct); ok {
 		return len(s.fields) == 0;
-	}
-	return false;
-}
-
-// terminates reports whether a statement list ends in a statement that
-// doesn't fall through: a return, a panic, an infinite for, an if whose
-// branches all terminate, a todo.
-fn terminates(list: List<ast.Stmt>) bool {
-	if len(list) == 0 {
-		return false;
-	}
-	{
-		val last = list[len(list) - 1];
-		match last {
-			.Return(_) => {
-				return true;
-			}
-			.Block(b) => {
-				return terminates(b.stmts());
-			}
-			.Unsafe(u) => {
-				if val Some(b) = u.body() {
-					return terminates(b.stmts());
-				}
-				return false;
-			}
-			.If(i) => {
-				return ifTerminates(i);
-			}
-			.For(f) => {
-				// for { } and for init; ; post { }, with no break out of it.
-				if f.isRange() || isSome(f.condition()) {
-					return false;
-				}
-				if val Some(b) = f.body() {
-					return !breaksOut(b.stmts());
-				}
-				return true;
-			}
-			.Switch(sw) => {
-				return switchTerminates(sw);
-			}
-			.Labeled(l) => {
-				if val Some(inner) = l.stmt() {
-					// L: { ... break L ... } goes on after the block, and
-					// a loop with a break L in one inside it after the loop.
-					if val Some(lt) = l.label() {
-						if breaksTo(inner.syntax(), lt.text()) {
-							return false;
-						}
-					}
-					return terminates([inner]);
-				}
-				return false;
-			}
-			.Select(sel) => {
-				// Every case ends its function, and none breaks out.
-				val cases = sel.cases();
-				return len(cases) > 0 && cases.all(c => terminates(c.body()) && !breaksOut(c.body()));
-			}
-			.Expr(e) => {
-				// A match statement whose arms all end the function (it is
-				// exhaustive, or an error says so).
-				if val Some(ast.Expr.Match(m)) = e.expr() {
-					val arms = m.arms();
-					return len(arms) > 0 && arms.all(a => {
-						val b = a.body();
-						match b {
-							Some(.Statement(st)) => terminates([st]) && !breaksOut([st]),
-							Some(.Value(v)) => isPanicCall(v),
-							_ => false,
-						}
-					});
-				}
-				val text = e.syntax().text();
-				return strings.hasPrefix(text, "panic(") || strings.hasPrefix(text, "todo") || strings.hasPrefix(text, "os.exit(") || throwTerminates && (strings.hasPrefix(text, "throw(") || strings.hasPrefix(text, "fatal("));
-			}
-			_ => {}
-		}
 	}
 	return false;
 }
@@ -4215,32 +4233,6 @@ fn isNone<T any>(o: ?T) bool {
 	return true;
 }
 
-// switchTerminates reports whether a switch statement ends its
-// function: it has a default case or switches on an enum's variants, each
-// case ends in a terminating statement, and nothing breaks out of it.
-fn switchTerminates(sw: ast.SwitchStmt) bool {
-	val cases = sw.cases();
-	var hasDefault = false;
-	for c in cases {
-		// case: (an error) stands for default:.
-		if c.isDefault() || len(c.values()) == 0 {
-			hasDefault = true;
-		}
-		// A case that falls through ends as the next one does.
-		val ft = len(c.body()) > 0 && {
-			val last = c.body()[len(c.body()) - 1];
-			match last {
-				.Fallthrough(_) => true,
-				_ => false,
-			}
-		};
-		if !ft && (!terminates(c.body()) || breaksOut(c.body())) {
-			return false;
-		}
-	}
-	return hasDefault || exhaustiveSwitches[switchKey(sw)];
-}
-
 // exhaustiveSwitches holds the switch statements (by switchKey) whose
 // cases cover every value of their subject, found while checking. It is
 // only read while the function holding them is checked.
@@ -4249,86 +4241,6 @@ var exhaustiveSwitches = Map<string, bool>({});
 fn switchKey(sw: ast.SwitchStmt) string {
 	val n = sw.syntax();
 	return `${n.start()}:${n.end()}:${len(n.text())}`;
-}
-
-// breaksOut reports whether a statement list has an unlabeled break
-// that leaves the enclosing switch (not one inside a nested for or
-// switch).
-// jumpsAway reports whether list ends in a break or continue: what
-// follows the statement it ends is not reached through it.
-fn jumpsAway(list: List<ast.Stmt>) bool {
-	if len(list) == 0 {
-		return false;
-	}
-	return match list[len(list) - 1] {
-		Break(_) | Continue(_) => true,
-		Block(b) => jumpsAway(b.stmts()),
-		_ => false,
-	};
-}
-
-fn breaksOut(list: List<ast.Stmt>) bool {
-	for s in list {
-		match s {
-			Break(j) => if isNone(j.label()) {
-				return true;
-			},
-			// In a file of `;`s a break in a match arm ends the loop.
-			Expr(e) => if e.syntax().semis() {
-				if val Some(ast.Expr.Match(m)) = e.expr() {
-					for a in m.arms() {
-						if val Some(.Statement(st)) = a.body() {
-							if breaksOut([st]) {
-								return true;
-							}
-						}
-					}
-				}
-			},
-			Block(b) => if breaksOut(b.stmts()) {
-				return true;
-			},
-			Unsafe(u) => if val Some(b) = u.body() {
-				if breaksOut(b.stmts()) {
-					return true;
-				}
-			},
-			If(i) => if ifBreaks(i) {
-				return true;
-			},
-			_ => {},
-		}
-	}
-	return false;
-}
-
-fn ifBreaks(i: ast.IfStmt) bool {
-	if val Some(t) = i.then() {
-		if breaksOut(t.stmts()) {
-			return true;
-		}
-	}
-	if val Some(e) = i.elseIf() {
-		return ifBreaks(e);
-	}
-	if val Some(e) = i.elseBlock() {
-		return breaksOut(e.stmts());
-	}
-	return false;
-}
-
-fn ifTerminates(i: ast.IfStmt) bool {
-	var thenOk = false;
-	if val Some(t) = i.then() {
-		thenOk = terminates(t.stmts());
-	}
-	if val Some(e) = i.elseIf() {
-		return thenOk && ifTerminates(e);
-	}
-	if val Some(e) = i.elseBlock() {
-		return thenOk && terminates(e.stmts());
-	}
-	return false;
 }
 
 var _: syntax.TokenKind;
@@ -4393,13 +4305,6 @@ fn isRestPat(p: ast.Pattern) bool {
 		return true;
 	}
 	return false;
-}
-
-// isPanicCall reports a panic(...) or todo expression, which ends its
-// function.
-fn isPanicCall(e: ast.Expr) bool {
-	val text = strings.trimSpace(e.syntax().text());
-	return strings.hasPrefix(text, "panic(") || strings.hasPrefix(text, "todo");
 }
 
 impl Checker {
@@ -4878,22 +4783,6 @@ fn sameArmType(m: types.Type, t: types.Type) bool {
 fn isWildcardArm(a: ast.MatchArm) bool {
 	if val Some(ast.Pattern.Wildcard(_)) = a.pattern() {
 		return isNone(a.guard());
-	}
-	return false;
-}
-
-// breaksTo reports whether n holds break label.
-fn breaksTo(n: cst.Node, label: string) bool {
-	for c in n.children() {
-		if c.kind() == cst.NodeKind.BreakStmt {
-			val ts = c.tokens();
-			if len(ts) >= 2 && ts[1].text() == label {
-				return true;
-			}
-		}
-		if breaksTo(c, label) {
-			return true;
-		}
 	}
 	return false;
 }

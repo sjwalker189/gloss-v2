@@ -19,6 +19,8 @@ package check;
 // Checking marks each tail with what it gives its value to (a TailCtx),
 // and checks it when it gets to it.
 
+import std.internal.strings;
+
 import compiler.ast;
 import compiler.cst;
 import compiler.types;
@@ -33,42 +35,12 @@ struct TailCtx {
 	any: bool,
 	// need: every branch must give a value (or end its function).
 	need: bool,
-	// What the value is of, for messages: "if", "block", "loop".
+	// What the value is of, for messages: "if", "block", "loop", "match
+	// arm".
 	what: string,
-}
-
-// leaves reports whether list, the statements of a block that should
-// give a value, ends in one that goes elsewhere: a return or a panic, as
-// terminates, or a break or continue of a loop around the block.
-fn leaves(list: List<ast.Stmt>) bool {
-	if len(list) == 0 {
-		return false;
-	}
-	return match list[len(list) - 1] {
-		Break(_) | Continue(_) => true,
-		Block(b) => leaves(b.stmts()),
-		Unsafe(u) => u.body().map(b => leaves(b.stmts())).unwrap(false),
-		If(i) => ifLeaves(i),
-		Expr(e) => match e.expr() {
-			Some(.Match(m)) => len(m.arms()) > 0 && m.arms().all(a => match a.body() {
-				Some(.Statement(st)) => leaves([st]),
-				Some(.Value(v)) => isPanicCall(v),
-				_ => false,
-			}),
-			_ => terminates(list),
-		},
-		_ => terminates(list),
-	};
-}
-
-fn ifLeaves(i: ast.IfStmt) bool {
-	if !i.then().map(t => leaves(t.stmts())).unwrap(false) {
-		return false;
-	}
-	if val Some(e) = i.elseIf() {
-		return ifLeaves(e);
-	}
-	return i.elseBlock().map(b => leaves(b.stmts())).unwrap(false);
+	// lacks holds the places that gave none, with what to say of each,
+	// while it isn't known whether a value is needed (need is false).
+	lacks: List<(u32, string)> = [],
 }
 
 impl Checker {
@@ -82,17 +54,48 @@ impl Checker {
 		return false;
 	}
 
-	// routeBranch marks a branch's tail, or reports the branch that
-	// gives no value though one is needed.
-	fn routeBranch(&self, b: ast.Block, ctx: *TailCtx) {
-		if self.routeTail(b.syntax(), ctx) || !ctx.need || self.terminates(b.stmts()) || leaves(b.stmts()) {
+	// lack is told of a place that gives ctx no value: an error if one is
+	// needed, and kept for report if nobody knows yet.
+	fn lack(&self, ctx: *TailCtx, at: u32, msg: string) {
+		if ctx.need {
+			self.errorAt(self.file.unwrap(self.files[0]), at, msg);
+		} else {
+			ctx.lacks.push((at, msg));
+		}
+	}
+
+	// report reports what lack has kept: another place gave a value.
+	fn report(&self, ctx: *TailCtx) {
+		for l in ctx.lacks {
+			self.errorAt(self.file.unwrap(self.files[0]), l.0, l.1);
+		}
+	}
+
+	// lackBranch tells ctx of a branch, checked by now, that gives no
+	// value and doesn't leave.
+	fn lackBranch(&self, b: ast.Block, ctx: *TailCtx) {
+		if ast.tailOf(b.syntax()).isSome() || self.leaves(b.stmts()) {
 			return;
 		}
 		val end = b.syntax().end() - 1;
 		if ctx.ret {
-			self.errorAt(self.file.unwrap(self.files[0]), end, "missing return");
+			self.lack(ctx, end, "missing return");
 		} else {
-			self.errorAt(self.file.unwrap(self.files[0]), end, `this block has no value: the ${ctx.what}'s value is the last expression of each of its blocks, without a ;`);
+			self.lack(ctx, end, `this block has no value: the ${ctx.what}'s value is the last expression of each of its blocks, without a ;`);
+		}
+	}
+
+	// lackIf is lackBranch for the branches of an if.
+	fn lackIf(&self, i: ast.IfStmt, ctx: *TailCtx) {
+		if val Some(t) = i.then() {
+			self.lackBranch(t, ctx);
+		}
+		if val Some(ei) = i.elseIf() {
+			self.lackIf(ei, ctx);
+		} else if val Some(eb) = i.elseBlock() {
+			self.lackBranch(eb, ctx);
+		} else {
+			self.lack(ctx, i.syntax().start(), `an if without an else has no value: add an else`);
 		}
 	}
 
@@ -101,31 +104,36 @@ impl Checker {
 		match s {
 			Expr(es) => if val Some(e) = es.expr() {
 				self.tailValue(e, ctx);
-				return;
 			},
 			If(i) => {
 				self.routeIf(i, ctx);
+				self.stmt0(s);
+				self.lackIf(i, ctx);
 			},
-			Block(b) => self.routeBranch(b, ctx),
-			For(f) => if f.isLoop() {
-				self.nextLoop = Some(ctx);
+			Block(b) => {
+				self.routeTail(b.syntax(), ctx);
+				self.stmt0(s);
+				self.lackBranch(b, ctx);
 			},
-			_ => {},
+			For(f) => {
+				if f.isLoop() {
+					self.nextLoop = Some(ctx);
+				}
+				self.stmt0(s);
+			},
+			_ => self.stmt0(s),
 		}
-		self.stmt0(s);
 	}
 
 	// routeIf marks the tails of an if's branches.
 	fn routeIf(&self, i: ast.IfStmt, ctx: *TailCtx) {
 		if val Some(t) = i.then() {
-			self.routeBranch(t, ctx);
+			self.routeTail(t.syntax(), ctx);
 		}
 		if val Some(ei) = i.elseIf() {
 			self.routeIf(ei, ctx);
 		} else if val Some(eb) = i.elseBlock() {
-			self.routeBranch(eb, ctx);
-		} else if ctx.need {
-			self.error(i.syntax(), `an if without an else has no value: add an else`);
+			self.routeTail(eb.syntax(), ctx);
 		}
 	}
 
@@ -156,17 +164,18 @@ impl Checker {
 				return;
 			}
 			if x.mode == Mode.NoValue {
-				if ctx.need && !leaves([ast.Stmt.Expr(ast.exprStmt(must(e.syntax().parent())))]) {
-					// A match statement whose arms return: one that
-					// doesn't is a missing return.
-					if isMatch(e) {
-						if val Some(body) = must(e.syntax().parent()).parent() {
-							self.errorAt(self.file.unwrap(self.files[0]), body.end() - 1, "missing return");
-							return;
-						}
-					}
-					self.error(e.syntax(), `${e.syntax().text()} (no value) used as the function's result: it ends its body without a ;`);
+				if self.goesExpr(e, true) {
+					return;
 				}
+				// A match statement whose arms return: one that doesn't
+				// is a missing return.
+				if isMatch(e) {
+					if val Some(body) = must(e.syntax().parent()).parent() {
+						self.lack(ctx, body.end() - 1, "missing return");
+						return;
+					}
+				}
+				self.lack(ctx, e.syntax().start(), `${e.syntax().text()} (no value) used as the function's result: it ends its body without a ;`);
 				return;
 			}
 			if val Some(wt) = several {
@@ -197,9 +206,7 @@ impl Checker {
 			return;
 		}
 		if x.mode == Mode.NoValue {
-			if ctx.need && !leaves([ast.Stmt.Expr(ast.exprStmt(must(e.syntax().parent())))]) {
-				self.error(e.syntax(), `${e.syntax().text()} (no value) used as the ${ctx.what}'s value`);
-			}
+			self.lackValue(e.syntax(), self.goesExpr(e, true), ctx);
 			return;
 		}
 		ctx.any = true;
@@ -214,6 +221,14 @@ impl Checker {
 		}
 	}
 
+	// lackValue tells ctx of n, what should give it a value and has none,
+	// unless it leaves.
+	fn lackValue(&self, n: cst.Node, leaves: bool, ctx: *TailCtx) {
+		if !leaves {
+			self.lack(ctx, n.start(), `${strings.trimSpace(n.text())} (no value) used as the ${ctx.what}'s value`);
+		}
+	}
+
 	// stmtExpr checks an if, a block or a loop used as a value.
 	fn stmtExpr(&self, se: ast.StmtExpr, hint: ?types.Type) Operand {
 		val s = se.stmt();
@@ -225,13 +240,9 @@ impl Checker {
 		match st {
 			If(i) => {
 				ctx.what = "if";
-				self.routeIf(i, ctx);
-				self.stmt0(st);
+				self.tailStmt(st, ctx);
 			},
-			Block(b) => {
-				self.routeBranch(b, ctx);
-				self.stmt0(st);
-			},
+			Block(_) => self.tailStmt(st, ctx),
 			For(_) => {
 				ctx.what = "loop";
 				self.nextLoop = Some(ctx);
@@ -254,6 +265,10 @@ impl Checker {
 	// breakValue checks break v: the value of the loop it ends.
 	fn breakValue(&self, j: ast.JumpStmt) {
 		val v = j.value();
+		// (break L ends the statement L names, which gives no value.)
+		if v.isNone() && j.label().isSome() {
+			return;
+		}
 		if val None = v {
 			// break in a loop that has a value: one with a value too.
 			if val Some(Some(ctx)) = self.loops.last() {

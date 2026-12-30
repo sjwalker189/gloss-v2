@@ -271,6 +271,8 @@ changesIn(n):
 runs(c):
     return c is CallExpr, Element,
             YieldStmt or EchoStmt
+        or c is PrefixExpr
+            and c.op = "echo"
         or c is TemplateExpr
             and c.values /= []
         or c is BinaryExpr
