@@ -1,7 +1,7 @@
 title: Variables that need a value first
 tab: Definite assignment
 chapter: 2.16
-place: 2
+place: 3
 need: Optional as a message. Without it a program can read a Result that nobody has made.
 search: How Gloss makes sure that a Result or a union without nil is assigned on every path before it is read: the set of assigned variables that walks through a body, how branches are joined, loops, break, closures, defer and blocks in expressions, with pseudocode, a worked example and a test by brute force.
 
@@ -278,4 +278,4 @@ Each statement is gone through once, and `ends` looks into the last statements a
 
 ## How to test your own
 
-The set is a claim about all ways through a program, so try the ways. Make bodies at random, with one or two such variables, with loops, labels, `match`, `defer`, blocks as operands and conditions that assign. Assign only `Ok(1)` and more, never `Ok(0)`. Run what your rule accepts with random answers for the conditions. If `Ok(0)` is ever printed, a way was missed. [The test of the page before](narrowing.md#how-to-test-your-own) follows its bodies for this question too.
+The set is a claim about all ways through a program, so try the ways. Make bodies at random, with one or two such variables, with loops, labels, `match`, `defer`, blocks as operands and conditions that assign. Assign only `Ok(1)` and more, never `Ok(0)`. Run what your rule accepts with random answers for the conditions. If `Ok(0)` is ever printed, a way was missed. [The test of the page before](losing.md#how-to-test-your-own) follows its bodies for this question too.

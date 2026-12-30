@@ -321,8 +321,8 @@ A name's three meanings; every pattern against every type; the search for a valu
 *After:* 2.13  
 *Sources:* `compiler/lib/check/stmt.gl`
 
-**2.16 Flow: narrowing, assignment, initialization order** (required, L, 3 pages)  
-Three pages. Narrowing by tests of paths and what ends it. Definite assignment with 64-bit states joined by AND. The order in which package variables are set, and cycles.  
+**2.16 Flow: narrowing, assignment, initialization order** (required, L, 4 pages)  
+Four pages. Narrowing by tests of paths, as a list that goes with the walk. What ends it. Definite assignment with 64-bit states joined by AND. The order in which package variables are set, and cycles.  
 *Required or optional:* Definite assignment is optional as a diagnostic; narrowing and the order are not.  
 *Test:* Narrowings recorded; assigned_err and initcycle tests.  
 *After:* 2.15  
