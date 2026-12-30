@@ -131,6 +131,8 @@ A term is explained in full where it first appears. This page has a short defini
 | padding | | 3.14 | Bytes between two fields, or after the last one, that belong to none. |
 | text for symbols | link string | 3.13 | The way to write a type in which two types have one text exactly if they are identical. Symbols and hashes are made from it. |
 | inlining index | inline tree | 5.16 | The record that lets one instruction say which functions it was copied through. |
+| public root | | 3.19 | The first element of a unit or of export data: which objects it has, and where they are. |
+| private root | | 3.19 | The second element of a unit: what the compiler has to compile. |
 | shape | | 3.21 | A stand-in for all types that look the same to compiled code, so that one body can serve several instances. |
 | dictionary | | 3.21 | A table given to a shared body of a generic function, with what differs between its instances. |
 | method wrapper | wrapper | 3.22 | A small function the compiler makes to call a method with another form of receiver. |
