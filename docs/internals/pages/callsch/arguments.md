@@ -159,6 +159,7 @@ give(a, t, place, done):
     fit(x, t, v, place)
 
 saidAlready(v, x, t):
+    if tooMany(v, t): return false
     if under(t) is Signature:
         return x.type.results = []
             and under(t).results /= []
@@ -167,7 +168,7 @@ saidAlready(v, x, t):
         for p in x.type.params)
 ```
 
-`:n` is short for `n: n`. The parser gives such an argument a label and no value, and [the name's object](../operands/modes.md#names) is what is given. A generic function as an argument becomes [an instance](instances.md#a-generic-function-as-a-value). A value that has been looked at already is taken as it is: what a pipeline has on its left, and an arrow function in `done`. `saidAlready` keeps the comparison from giving a second message about such an arrow function. If its body was wrong, its type has no result though one is expected. That is so for `x => home()` too, whose body is right and gives no value. `valueless` tells the two apart, and here the comparison speaks. If no function was expected, it has a parameter without a type, and [that has been reported](inference.md#arrow-functions).
+`:n` is short for `n: n`. The parser gives such an argument a label and no value, and [the name's object](../operands/modes.md#names) is what is given. A generic function as an argument becomes [an instance](instances.md#a-generic-function-as-a-value). A value that has been looked at already is taken as it is: what a pipeline has on its left, and an arrow function in `done`. `saidAlready` keeps the comparison from giving a second message about such an arrow function. If its body was wrong, its type has no result though one is expected. That is so for `x => home()` too, whose body is right and gives no value. `valueless` tells the two apart, and here the comparison speaks. It speaks too if the arrow function [has more parameters](../operands/fitting.md) than it is passed values: the `x` of `x => x` is of no type then, and nothing has said why. If no function was expected, it has a parameter without a type, and [that has been reported](inference.md#arrow-functions).
 
 {{check callsch-says}}
 | In a function | What the checker says |
