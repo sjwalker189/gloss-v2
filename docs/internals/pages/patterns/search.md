@@ -291,7 +291,7 @@ elementsFor(p, c):
 
 `most` elements or more are one case, because then no pattern of a fixed length fits, and the elements that are looked at from the front and from the back do not overlap. The case has `most` columns, the ones that are looked at from the back last. What is between the two groups is `_` in every row, and so are the elements that a longer list has more.
 
-A search that tries more lengths than these is still right, and only slower. With `front + back - 1` it accepts matches that leave a list out. With `fixed` in place of `fixed + 1` it finds the same matches wrong, but may name another list.
+A search that tries more lengths than these is still right, and only slower. With `front + back - 1` it accepts matches that leave a list out. With `fixed` in place of `fixed + 1` it finds the same matches wrong, but its text takes too much: for the arms `[]` and `[_]` it says `[true, ...]`, and that takes `[true]`.
 
 ## The answer as a text
 
@@ -318,7 +318,7 @@ caseText(c, ws):
         + ")"
 ```
 
-`joined` puts `, ` between the texts. The text is a pattern again, and every value that it takes is without an arm. This is why the `...` of a list stands before the elements that are looked at from the back, and not at the end. With the arms `[]` and `[..., true]` the hole is `[..., false]`. `[false, ...]` would be wrong, for it takes `[false, true]` too.
+`joined` puts `, ` between the texts. The text is a pattern again, and no value that it takes has an arm. Only a `_` in the place of a number, a text or another type without cases says less: it stands for the values that no pattern names. This is why the `...` of a list stands before the elements that are looked at from the back, and not at the end. With the arms `[]` and `[..., true]` the hole is `[..., false]`. `[false, ...]` would be wrong, for it takes `[false, true]` too.
 
 The answer is the first that is found, in the order of the cases. It is often not the only one.
 
@@ -402,14 +402,14 @@ The table is a well-known method, and there are two others. One can turn the arm
 
 Four oracles are at hand, and each knows something else.
 
-1. **All values.** Take types with few values: `bool`, small enums, pairs, options, lists of up to six elements, and `int` with the numbers that your patterns name and one more. Make patterns at random that fit the type. Write a function that says whether a pattern takes a value: it has five lines, and needs nothing of the checker. Then try every value against every arm. If none is left, your search has to find nothing, and otherwise it has to find something. Read its answer as a pattern again: every value that it takes must be without an arm.
+1. **All values.** Take types with few values: `bool`, small enums, pairs, options, lists of up to six elements, and `int` with the numbers that your patterns name and one more. Make patterns at random that fit the type. Write a function that says whether a pattern takes a value: it has five lines, and needs nothing of the checker. Then try every value against every arm. If none is left, your search has to find nothing, and otherwise it has to find something. Read its answer as a pattern again: no value that it takes may have an arm, if you leave out the numbers that a pattern names.
 2. **The compiler,** for the types of names and for messages. Hold a list of a hundred patterns against forty types: alone, with a guard, in `Some(...)`, in a tuple, in `match typeof`, and in an `if val`. Most do not fit, and each says which rule has refused it. `gloss build` prints all messages of a package, with their places.
 3. **A program that runs.** Let each arm give its number, and compare it with the first arm that takes the value.
 4. **The tree.** A right search refuses no match in the packages of the library, of the runtime and of the compiler.
 
 Random arms leave a value out nearly always, and then nothing is learnt about complete matches. So go on adding arms for the values that are left, and then take one away again. **Lists need a generator of their own**, with arms like `[_, true, ...]` and `[..., false, _]` that look from both ends, and arms of a fixed length for the short lists. A search with `front + back - 1` has passed thousands of other matches.
 
-The site's check does all four with the pseudocode of these pages: on more than 1,000 matches of the tree, on more than 25,000 made ones against the compiler, and on more than 7,000 with all values, of which some 2,000 are lists that are looked at from both ends.
+The site's check does all four with the pseudocode of these pages: on more than 1,000 matches of the tree, on more than 25,000 made ones against the compiler, and on more than 7,000 with all values, of which more than 800 are complete matches that look at a list from both ends.
 
 These are easily wrong too, and random matches seldom show them:
 
