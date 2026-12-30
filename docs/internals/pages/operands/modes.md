@@ -91,8 +91,9 @@ check(e, hint, called):
     p <- narrowed(e)
     if p /= none: x <- x with type: p
     if x.type = basic(Invalid)
-            and x.mode in [Variable,
-                Value]:
+            and (x.mode = Variable
+                or x.mode = Value
+                and x.object = none):
         return invalid()
     note(e, x)
     return x

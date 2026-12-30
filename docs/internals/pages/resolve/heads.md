@@ -336,6 +336,9 @@ method(T, m, s, self):
     if T has a method of this name:
         say twoMethods at m
         return
+    if T has a static function of this
+            name:
+        say methodAndStatic at m
     if T has a method that differs in the
             case of the first letter, and
             the small one is pub:
