@@ -50,45 +50,45 @@ The compiler keeps the list of an imported package after the first question, as 
 The record of `ends` has the receiver `List<T>`, and the value is a `List<int>`. They fit if there is a type for `T` that makes the first the same as the second. The search for it goes through both types side by side:
 
 ```pseudo | What stands in a where p has a type parameter goes into m. m is a map from the parameter's record to a type.
-fit(p, a, m):
+pair(p, a, m):
     if p is TypeParam:
         if m has nothing for p: m[p] <- a
         return
     a <- unalias(a)
     if p is Named and a is Named, and the
             origin of both is the same:
-        fitAll(p.targs, a.targs, m)
+        pairAll(p.targs, a.targs, m)
     if p and a are both Pointer or Slice:
-        fit(p.elem, a.elem, m)
+        pair(p.elem, a.elem, m)
     if p and a are both MapType:
-        fit(p.key, a.key, m)
-        fit(p.elem, a.elem, m)
+        pair(p.key, a.key, m)
+        pair(p.elem, a.elem, m)
     if p and a are both Tuple:
-        fitAll(p.elems, a.elems, m)
+        pairAll(p.elems, a.elems, m)
     if p and a are both Signature:
-        fitAll(types of p.params,
+        pairAll(types of p.params,
             types of a.params, m)
-        fitAll(types of p.results,
+        pairAll(types of p.results,
             types of a.results, m)
     if p and a are both Array:
-        fit(p.elem, a.elem, m)
+        pair(p.elem, a.elem, m)
         n <- p.lenOf
         if n /= none and m has nothing
                 for n:
             m[n] <- a.lenOf ?? ConstArg(
                 value: a.len, typ: int)
 
-fitAll(ps, as, m):
+pairAll(ps, as, m):
     for i from 0 while both have an i:
-        fit(ps[i], as[i], m)
+        pair(ps[i], as[i], m)
 ```
 
-The origin of a type that is no instance is the type itself. If two different kinds meet, `fit` does nothing, and does not say so. It also does not look into unions, structs and interfaces. It need not be careful, because its answer is tried out:
+The origin of a type that is no instance is the type itself. If two different kinds meet, `pair` does nothing, and does not say so. It also does not look into unions, structs and interfaces. It need not be careful, because its answer is tried out:
 
 ```pseudo | The types for the parameters ps with which recv is v, or none.
 solve(recv, v, ps):
     m <- an empty map
-    fit(recv, v, m)
+    pair(recv, v, m)
     if m has nothing for one of ps:
         return none
     A <- [m[p] for p in ps]
@@ -102,13 +102,13 @@ solve(recv, v, ps):
     return A
 ```
 
-[[`apply` => 2.4]], [[`identical` => 2.3]] and [[`satisfies` => 2.5]] are the procedures of the chapters before. The two tests do what `fit` leaves out:
+[[`apply` => 2.4]], [[`identical` => 2.3]] and [[`satisfies` => 2.5]] are the procedures of the chapters before. The two tests do what `pair` leaves out:
 
 - With `Pair<X, X>` and a `Pair<int, string>` the first `X` is `int`, and the second time there is an entry already. `apply` gives `Pair<int, int>`, which is not the type of the value.
 - With `T Number` and a list of texts, `T` is `string`, and `string` does not satisfy `Number`.
 - `A <- [...]` is in the order of the parameters and not in that in which they were found. Constraints are asked with all parameters replaced, for one may name another.
 
-This is a small part of [[inference => 2.12]], which has to find type arguments for calls. The compiler uses its large `fit` here. That one takes a list for an iterator and a pointer for an `Option`, and here `identical` undoes it.
+This is a small part of [[inference => 2.12]], which has to find type arguments for calls. The compiler uses the large procedure of that chapter here. That one takes a list for an iterator and a pointer for an `Option`, and here `identical` undoes it.
 
 ### With an address, or without
 
@@ -236,7 +236,7 @@ addedChanges(t, n):
 
 1. The [[lookup => 2.5]] finds nothing on `List<int>`, and nothing on the prelude's `List`.
 2. `extensions` goes through the scope of `main` and of `fmt`. `glossExt_ends_0_1` has the method `ends`, and k is 1. `glossExt_dropFirst_1_1` has another name.
-3. `solve(List<T>, List<int>, [T])`: `fit` meets two lists, and then `T` and `int`. `apply` gives `List<int>`, which is identical. `any` is satisfied.
+3. `solve(List<T>, List<int>, [T])`: `pair` meets two lists, and then `T` and `int`. `apply` gives `List<int>`, which is identical. `any` is satisfied.
 4. One was found, and it is called. `ends` has `self`, so nothing is done to the value.
 5. `(self: List<T>) (T, T)` becomes `fn() (int, int)`.
 
@@ -326,6 +326,6 @@ A call of an extension method, and each name that does not exist, goes through a
 
 ## How to test your own
 
-Make packages in which many calls fit none or two methods. Few names and few types will do: `a` to `e`, and `int`, `string`, `List`, `Map`, a tuple, a generic struct, each with parameters in it and without. Compare the function, its types, and whether the address was taken. A wrong answer of `fit` is mostly hidden by `identical`, so test receivers in which a parameter stands twice, at different depths. The site's check makes 1,500 such packages with some 30,000 calls that find a method. In addition the packages import three others.
+Make packages in which many calls fit none or two methods. Few names and few types will do: `a` to `e`, and `int`, `string`, `List`, `Map`, a tuple, a generic struct, each with parameters in it and without. Compare the function, its types, and whether the address was taken. A wrong answer of `pair` is mostly hidden by `identical`, so test receivers in which a parameter stands twice, at different depths. The site's check makes 1,500 such packages with some 30,000 calls that find a method. In addition the packages import three others.
 
 `compiler/tests/extension.gl` prints what its calls give, and `extension_err.gl` has the mistakes.

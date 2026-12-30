@@ -66,11 +66,11 @@ conform(T, i, at):
         own parameters
     ms <- allOf(under(i))
     ptr <- any(h /= none and h.mut
-        for m in ms, h = own(t, m))
+        for m in ms, h = declared(t, m))
     self <- t
     if ptr: self <- Pointer(elem: t)
     for m in ms:
-        if own(t, m) /= none:
+        if declared(t, m) /= none:
             go on with the next
         d <- declaring(i, m.name, 0)
         if d = none: go on with the next
@@ -91,7 +91,7 @@ conform(T, i, at):
     r <- implements(self, i)
     if r /= ok: say r at at
 
-own(t, m):
+declared(t, m):
     r <- methodFor(t, m)
     if r = none
             or not sameName(r.method, m):
