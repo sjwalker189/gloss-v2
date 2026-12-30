@@ -45,8 +45,7 @@ impl Checker {
 			}
 		}
 		// Types first, then what refers to them; aliases before the rest,
-		// so a type naming an alias declared after it sees its type
-		// parameters.
+		// as whoever names one wants what it stands for.
 		for name in self.pkg.scope.names() {
 			if val Some(info) = self.decls.get(name) {
 				if val .TypeInfo(_, d) = info {
@@ -56,7 +55,8 @@ impl Checker {
 				}
 			}
 		}
-		self.aliasCycles();
+		self.diags.push(...self.endless);
+		self.endless = [];
 		for name in self.pkg.scope.names() {
 			if val Some(info) = self.decls.get(name) {
 				if val .TypeInfo(_, d) = info {
@@ -67,7 +67,13 @@ impl Checker {
 				self.resolveType(name, info);
 			}
 		}
+		self.blankTypes();
+		self.settleDefined();
 		self.cycles();
+		self.typed_ = true;
+		for f in self.whenTyped {
+			f();
+		}
 		for ext in self.extends {
 			val f, ed = ext;
 			self.file = Some(f);
@@ -89,6 +95,9 @@ impl Checker {
 		}
 		// extend T: I, once every method of T is declared.
 		self.conformances();
+		for f in self.extOwn {
+			f();
+		}
 		for name in self.pkg.scope.names() {
 			if val Some(info) = self.decls.get(name) {
 				self.resolveValue(name, info);
@@ -211,6 +220,7 @@ impl Checker {
 					why = `: ${segs[0].text()} is not the project's own name, the owner of one of its dependencies, or a directory of the project (a standard package is std.${segs[0].text()})`;
 				}
 				self.errorTok(pathTok, `could not import ${shown}${why}`);
+				f.unresolved(d, path);
 				continue;
 			}
 			val p = pkg.unwrap(self.pkg);
@@ -266,6 +276,14 @@ impl Checker {
 						if !o.isPub() {
 							continue;
 						}
+						// (Export data has what is no type by either case of its
+						// first letter: E is not e besides. The packages that
+						// keep Go's names are read by both, and c's types have
+						// C's.)
+						if d.isDotted() && n != o.objName() && p.gloss && !goNamedPkg(p.path) && p.path != "gloss/std/c" {
+							f.otherCase[n] = o.objName();
+							continue;
+						}
 						if val Some(from) = wildFrom.get(n) {
 							if d.isDotted() && from != shown {
 								// Two globs: an error only where it's used.
@@ -277,7 +295,6 @@ impl Checker {
 						if f.ambiguous.get(n).isSome() || named.get(n).isSome() {
 							continue;
 						}
-						// By each name the package has it under.
 						if val None = f.scope.lookup(n) {
 							f.scope.elems[n] = o;
 							wild.push(n);
@@ -311,8 +328,12 @@ impl Checker {
 							// that the error is that one and not
 							// "undefined" at each use.
 							self.spelledAsDeclared(n, p, o);
-							if val None = f.scope.lookup(n.text()) {
-								f.scope.elems[n.text()] = o;
+							match f.scope.lookup(n.text()) {
+								None => f.scope.elems[n.text()] = o,
+								// (The same name twice, from one package, is fine.)
+								Some(old) => if d.isDotted() && old != o {
+									self.errorTok(n, `${n.text()} imported twice: leave it out here, and write ${p.name}.${n.text()}`);
+								},
 							}
 						},
 						None => self.errorTok(n, `${shown} has no ${n.text()}`),
@@ -337,7 +358,8 @@ impl Checker {
 				self.errorTok(pathTok, `${name} imported twice`);
 			}
 		}
-		return wild;
+		// (Those that no other import has given since.)
+		return wild.filter(n => wildFrom.get(n).isSome()).collect();
 	}
 
 	// hidesPackage warns of a local that hides a package a dotted import
@@ -361,15 +383,44 @@ impl Checker {
 		return None;
 	}
 
+	// twoGlobs reports the name at t, which the scope sc outside of the
+	// package has (the prelude's, or the universe), if two of the file's
+	// glob imports export it: either would hide that one.
+	fn twoGlobs(&self, t: cst.SyntaxToken, sc: *types.Scope) bool {
+		if val Some(e) = self.ambiguity(t.text()) {
+			if self.isPreludeScope(sc) || sc.parent.isNone() || sc == self.pkg.scope.parent.unwrap(sc) {
+				self.errorTok(t, e);
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// visible returns what name denotes in the scope at, and the scope it
+	// is declared in: not a private name of the prelude.
+	fn visible(&self, at: *types.Scope, name: string) ?(*types.Scope, types.Object) {
+		val found = at.lookupParent(name);
+		if val Some((sc, o)) = found {
+			if !o.isPub() && self.isPreludeScope(sc) && sc != self.pkg.scope {
+				return None;
+			}
+		}
+		return found;
+	}
+
 	// undefined reports that name, at t, is declared nowhere: unless it
-	// is one a string import of the current file would have bound, had
-	// its package been found. That import is an error already, and this
+	// is one an import of the current file would have bound, had its
+	// package been found. That import is an error already, and this
 	// would be a second for the one mistake.
 	fn undefined(&self, t: cst.SyntaxToken, name: string) {
 		if val Some(f) = self.file {
 			if f.lost.get(strings.cut(name, ".").map(c => c.0).unwrap(name)).isSome() {
 				return;
 			}
+		}
+		if val Some(declared) = self.file.andThen(f => f.otherCase.get(name)) {
+			self.errorTok(t, `write ${declared}, not ${name}: a name is written as it is declared`);
+			return;
 		}
 		if syntax.isName(name) { // (or the lexer has said why it is none)
 			// chan[int](1) and (map[string]int)(m), as Gloss was once written.
@@ -460,20 +511,36 @@ impl Checker {
 				Interface(id) => self.declare(id.name(), DeclInfo.InterfaceInfo(f, id)),
 				Type(td) => self.declare(td.name(), DeclInfo.TypeInfo(f, td)),
 				Const(vd) => {
+					self.valueCount(vd, true);
 					for n in vd.names() {
 						self.capitalized(n, vd.isPub(), "constant");
 					}
 					self.laterConsts.push((f, vd));
 				},
-				Var(vd) => for n in vd.names() {
-					self.capitalized(n, vd.isPub(), "variable");
-					self.declare(Some(n), DeclInfo.ValueInfo(f, vd, false));
+				Var(vd) => {
+					self.valueCount(vd, false);
+					for n in vd.names() {
+						self.capitalized(n, vd.isPub(), "variable");
+						self.declare(Some(n), DeclInfo.ValueInfo(f, vd, false));
+					}
 				},
 				Extend(ed) => self.extends.push((f, ed)),
 				Overload(od) => self.declare(od.name(), DeclInfo.OverloadInfo(f, od)),
 				_ => {},
 			}
 		}
+	}
+
+	// valueCount reports a declaration of the package with more values
+	// than names, const A = 1, 2, or a var with fewer: only one value,
+	// a call's several results, is for more names than one. (A constant
+	// without a value is reported by itself.)
+	fn valueCount(&self, vd: ast.ValueDecl, isConst: bool) {
+		val n, m = len(vd.names()), len(vd.values());
+		if n == 0 || m <= n && (isConst || m <= 1 || m == n) {
+			return;
+		}
+		self.error(vd.syntax(), `assignment mismatch: ${n} ${if isConst { "constant" } else { "variable" }}${if n == 1 { "" } else { "s" }} but ${m} values`);
 	}
 
 	fn declare(&self, nameTok: ?cst.SyntaxToken, info: DeclInfo) {
@@ -486,10 +553,8 @@ impl Checker {
 			return;
 		}
 		if name == "_" {
-			// var _ I = x: checked, declaring nothing.
-			if val ValueInfo(_, _, _) = info {
-				self.blanks.push(info);
-			}
+			// var _ I = x, fn _() { ... }: checked, declaring nothing.
+			self.blanks.push(info);
 			return;
 		}
 		val pos = self.posOf(tok);
@@ -519,7 +584,7 @@ impl Checker {
 		// pub fn div beside another Div (not a type) is two of one name.
 		val first = name[0];
 		if 'a' <= first && first <= 'z' && o.isPub() || 'A' <= first && first <= 'Z' {
-			if val Some(other) = self.pkg.scope.lookup(flipCase(name)) {
+			if val Some(other) = self.pkg.scope.lookup(types.flipCase(name)) {
 				if other.objName() != name && !goNamedPkg(self.pkg.path) {
 					self.caseClash(tok, o, other);
 				}
@@ -607,17 +672,194 @@ impl Checker {
 		self.resolveTypeObj(tn, info);
 	}
 
+	// The type a declaration declares is worked out in two steps. What
+	// others ask of it when they name it comes first (needType): its type
+	// parameters, and what an alias stands for. What a struct, an enum or
+	// an interface has between its braces waits until the type has its
+	// turn (resolveTypeObj). To work a type out whole as soon as it is
+	// named would go through its fields to the types they name, and come
+	// back to one that isn't ready yet: which one, and so whether the
+	// program is right, would depend on the names of the types.
+
+	// ownTypeDecl returns the declaration of the type tn names, if it is
+	// one of the package's.
+	fn ownTypeDecl(&self, tn: *types.TypeName) ?DeclInfo {
+		if self.pkg.scope.elems.get(tn.name).map(x => x == types.Object(tn)).unwrap(false) {
+			return self.decls.get(tn.name);
+		}
+		return None;
+	}
+
+	// needOwn works out what others have to know of the type o, if it is
+	// one of the package that hasn't been: all of it, while the value of
+	// a constant that a type needs is worked out.
+	fn needOwn(&self, o: types.Object) {
+		if self.resolved {
+			return;
+		}
+		if val tn, ok = o.(*types.TypeName); ok {
+			if self.wantWhole {
+				self.needWhole(tn.objType(), &{});
+			} else if val Some(info) = self.ownTypeDecl(tn) {
+				self.needType(tn, info);
+			}
+		}
+	}
+
+	// needWhole works out the type t with all it holds by value, for
+	// whoever asks for its size.
+	fn needWhole(&self, t: types.Type, seen: *Map<*types.TypeName, bool>) {
+		match typeof(t) {
+			*types.Named => {
+				val obj = (t.origin ?? t).obj;
+				for a in t.targs {
+					self.needWhole(a, seen);
+				}
+				if (*seen)[obj] {
+					return;
+				}
+				(*seen)[obj] = true;
+				if val Some(info) = self.ownTypeDecl(obj) {
+					self.resolveTypeObj(obj, info);
+					if val Some(u) = (t.origin ?? t).under {
+						self.needWhole(u, seen);
+					}
+				}
+			}
+			*types.Alias => {
+				if val Some(info) = self.ownTypeDecl(t.obj) {
+					self.needType(t.obj, info);
+				}
+				self.needWhole(t.rhs, seen);
+			}
+			*types.Array => self.needWhole(t.elem, seen),
+			*types.Tuple => for e in t.elems { self.needWhole(e, seen); },
+			*types.Union => for m in t.members { self.needWhole(m, seen); },
+			*types.Struct => for f in t.fields { self.needWhole(f.typ, seen); },
+			*types.Enum => for v in t.variants {
+				for f in v.fields { self.needWhole(f.typ, seen); }
+			},
+			_ => {},
+		}
+	}
+
+	// needType works out the type parameters of the type that tn names
+	// and info declares, and what an alias stands for. It returns the
+	// scope of the declaration, which names the parameters.
+	fn needType(&self, tn: *types.TypeName, info: DeclInfo) *types.Scope {
+		if val Some(sc) = self.typeScopes.get(tn) {
+			return sc;
+		}
+		val f, params = match info {
+			StructInfo(f, d) => (f, d.genericParams()),
+			EnumInfo(f, d) => (f, d.genericParams()),
+			InterfaceInfo(f, d) => (f, d.genericParams()),
+			TypeInfo(f, d) => (f, d.genericParams()),
+			_ => return self.pkg.scope,
+		};
+		val savedFile = self.file;
+		self.file = Some(f);
+		self.typeScopes[tn] = f.scope; // (come back to while its constraints are read)
+		if val TypeInfo(_, d) = info {
+			// (A function's own type comes here without its record.)
+			if val _, isAlias = tn.objType().(*types.Alias); d.isAlias() && !isAlias {
+				tn.typ = Some<types.Type>(&types.Alias(obj: tn, rhs: types.Invalid));
+			}
+		}
+		val named = tn.objType();
+		if val a, isAlias = named.(*types.Alias); isAlias {
+			self.aliasesOpen[a] = AliasState.InParams;
+		}
+		val sc = self.genericScope(f.scope, params, if val n, ok = named.(*types.Named); ok { Some(n) } else { None });
+		self.typeScopes[tn] = sc;
+		if val a, isAlias = named.(*types.Alias); isAlias {
+			if val TypeInfo(_, d) = info {
+				if sc != f.scope {
+					for name in sc.names() {
+						if val Some(o) = sc.lookup(name) {
+							if val tp, ok = o.objType().(*types.TypeParam); ok {
+								a.tparams.push(tp);
+							}
+						}
+					}
+				}
+				a.tparams.sortBy((x, y) => x.index - y.index);
+				self.aliasesOpen[a] = AliasState.InText;
+				a.rhs = self.typeOrInvalid(d.typ(), sc);
+				val state = self.aliasesOpen.get(a);
+				delete(self.aliasesOpen, a);
+				self.aliasCycle(tn, state == Some(AliasState.Endless));
+			}
+		}
+		self.file = savedFile;
+		return sc;
+	}
+
+	// blankTypes checks the types declared as _, which nothing names.
+	fn blankTypes(&self) {
+		for b in self.blanks {
+			val f = match b {
+				StructInfo(f, _) => f,
+				EnumInfo(f, _) => f,
+				InterfaceInfo(f, _) => f,
+				TypeInfo(f, _) => f,
+				_ => continue,
+			};
+			self.file = Some(f);
+			val tn = self.newTypeName("_", types.Pos(), false).(*types.TypeName);
+			self.resolveTypeObj(tn, b);
+			if val StructInfo(_, d) = b {
+				self.blankStructs.push((f, d, tn));
+			}
+		}
+	}
+
+	// settleDefined gives the types defined as another what that is made
+	// of, where it wasn't known when they had their turn: one of those
+	// asked for the size of a type that comes back to it. (Two that are
+	// defined as each other are made of nothing: definedCycle.)
+	fn settleDefined(&self) {
+		// (One of them may be defined as another: as long as any is known
+		// that wasn't.)
+		for len(self.definedLate) > 0 {
+			var left: Map<*types.TypeName, types.Type> = {};
+			for tn, rhs in self.definedLate {
+				val from = types.unalias(rhs).(*types.Named);
+				if isNone((from.origin ?? from).under) {
+					left[tn] = rhs;
+				} else if val n, ok = tn.objType().(*types.Named); ok {
+					n.under = Some(madeOf(rhs));
+				}
+			}
+			if len(left) == len(self.definedLate) {
+				for tn in left.keys() {
+					tn.objType().(*types.Named).under = Some(types.Invalid);
+				}
+				left = {};
+			}
+			self.definedLate = left;
+		}
+	}
+
 	// resolveTypeObj resolves the type the declaration of tn declares.
 	fn resolveTypeObj(&self, tn: *types.TypeName, info: DeclInfo) {
 		if self.typesDone[tn] {
 			return;
 		}
 		self.typesDone[tn] = true;
+		val savedFile = self.file;
+		val sc = self.needType(tn, info);
+		self.typeBody(tn, info, sc);
+		self.file = savedFile;
+	}
+
+	// typeBody works out what the type that tn names is made of. sc names
+	// its type parameters.
+	fn typeBody(&self, tn: *types.TypeName, info: DeclInfo, sc: *types.Scope) {
 		match info {
 			StructInfo(f, d) => {
 				self.file = Some(f);
 				val named = tn.objType().(*types.Named);
-				val sc = self.genericScope(f.scope, d.genericParams(), Some(named));
 				val s = &types.Struct();
 				// In a group x, y int the type is the last name's.
 				var pending: List<*types.Var>;
@@ -641,7 +883,7 @@ impl Checker {
 						continue;
 					}
 					for n in fd.names() {
-						val v = &types.Var(name: n.text(), typ: types.Invalid, pkg: Some(self.pkg), pos: self.posOf(n), pub_: fd.isPub() || self.goExported(n.text()), isField: true, tag: types.withNameTag(n.text(), fd.isPub() || self.goExported(n.text()), fieldTag(fd)));
+						val v = &types.Var(name: n.text(), typ: types.Invalid, pkg: Some(self.pkg), pos: self.posOf(n), pub_: fd.isPub() || self.goExported(n.text()), isField: true, hasDefault: fd.defaultValue().isSome(), tag: types.withNameTag(n.text(), fd.isPub() || self.goExported(n.text()), fieldTag(fd)));
 						if n.text() != "_" && s.fields.any(f => f.name == n.text()) {
 							self.errorTok(n, `duplicate field ${n.text()}`);
 							pending.push(v); // (typed, and dropped)
@@ -649,7 +891,7 @@ impl Checker {
 						}
 						// (A pub field is linked under its name with a capital
 						// letter: pub name beside Name is two of one name.)
-						if val Some(other) = s.fields.find(f => f.name == flipCase(n.text())) {
+						if val Some(other) = s.fields.find(f => f.name == types.flipCase(n.text()) && f.name != n.text()) {
 							val lower = if 'a' <= v.name[0] && v.name[0] <= 'z' { v } else { other };
 							if lower.pub_ && !goNamedPkg(self.pkg.path) {
 								self.errorTok(n, `${tn.name}'s fields ${v.name} and ${other.name} differ only in the case of the first letter, and ${lower.name} is pub: name one of them otherwise`);
@@ -687,7 +929,6 @@ impl Checker {
 			EnumInfo(f, d) => {
 				self.file = Some(f);
 				val named = tn.objType().(*types.Named);
-				val sc = self.genericScope(f.scope, d.genericParams(), Some(named));
 				val e = &types.Enum();
 				for v in d.variants() {
 					val vn = v.name();
@@ -738,7 +979,6 @@ impl Checker {
 			InterfaceInfo(f, d) => {
 				self.file = Some(f);
 				val named = tn.objType().(*types.Named);
-				val sc = self.genericScope(f.scope, d.genericParams(), Some(named));
 				val iface = &types.Interface();
 				for m in d.methods() {
 					if val Some(n) = m.name() {
@@ -771,42 +1011,33 @@ impl Checker {
 			TypeInfo(f, d) => {
 				self.file = Some(f);
 				if d.isAlias() {
-					var a = &types.Alias(obj: tn, rhs: types.Invalid);
-					if val existing, ok = tn.objType().(*types.Alias); ok {
-						a = existing;
-					}
-					tn.typ = Some<types.Type>(a);
-					val sc = self.genericScope(f.scope, d.genericParams(), None);
-					for name in sc.names() {
-						if sc != f.scope {
-							if val Some(o) = sc.lookup(name) {
-								if val tp, ok = o.objType().(*types.TypeParam); ok {
-									a.tparams.push(tp);
-								}
-							}
-						}
-					}
-					a.tparams.sortBy((x, y) => x.index - y.index);
-					a.rhs = self.typeOrInvalid(d.typ(), sc);
-					return;
+					return; // (needType's)
 				}
 				val named = tn.objType().(*types.Named);
-				val sc = self.genericScope(f.scope, d.genericParams(), Some(named));
 				val rhs = self.typeOrInvalid(d.typ(), sc);
-				// type KindError NumErrorKind: NumErrorKind resolved first,
-				// whatever the order of their names.
-				if val rn, ok = types.unalias(rhs).(*types.Named); ok && len(rn.targs) == 0 && isNone(rn.under) && rn != named && !self.typesResolving[tn] {
-					if val Some(info2) = self.decls.get(rn.obj.name) {
-						self.typesResolving[tn] = true;
-						val savedFile = self.file;
-						self.resolveTypeObj(rn.obj, info2);
-						self.file = savedFile;
-					}
-				}
+				// type KindError NumErrorKind: what NumErrorKind is made of
+				// first, whatever the order of their names.
 				if val rn, ok = types.unalias(rhs).(*types.Named); ok {
-					self.definedAs[tn] = (rn.origin ?? rn).obj;
+					val from = rn.origin ?? rn;
+					if val Some(info2) = self.ownTypeDecl(from.obj) {
+						self.resolveTypeObj(from.obj, info2);
+					}
+					self.definedAs[tn] = from.obj;
+					if isNone(from.under) {
+						self.definedLate[tn] = rhs;
+					} else {
+						named.under = Some(madeOf(rhs));
+					}
+				} else {
+					named.under = Some(madeOf(rhs));
 				}
-				named.under = Some(rhs.underlying());
+				// (Once all types are done: only then are the methods known of
+				// an interface that rhs embeds.)
+				self.onceTyped(() => {
+					if types.isInterface(named) && !types.isTypeParam(rhs) {
+						self.ifaceOf(named, rhs);
+					}
+				});
 				for m in d.methods() {
 					self.method(named, m, sc);
 				}
@@ -828,6 +1059,11 @@ impl Checker {
 				self.file = Some(f);
 				if val fn_, ok = o.(*types.Func); ok {
 					fn_.sig = self.signature(d, f.scope, None);
+					if name == "main" && self.pkg.path == "main" && (len(fn_.sig.params) > 0 || len(fn_.sig.results) > 0 || len(fn_.sig.tparams) > 0) {
+						if val Some(n) = d.name() {
+							self.errorTok(n, "fn main is where the program starts, with nothing to give it and nothing to take from it: it has no parameters and no result (os.args of std.os has the command line, and os.exit ends the program with a status)");
+						}
+					}
 				}
 			},
 			OverloadInfo(f, d) => {
@@ -873,7 +1109,9 @@ impl Checker {
 				val tn = &types.TypeName(name: n.text(), pkg: Some(self.pkg), pos: self.posOf(n));
 				val tp = &types.TypeParam(obj: tn, index: i, constraint: types.AnyType);
 				tn.typ = Some<types.Type>(tp);
-				sc.insert(tn);
+				if sc.insert(tn).isSome() {
+					self.errorTok(n, `duplicate type parameter ${n.text()}`);
+				}
 				tps.push(tp);
 			}
 		}
@@ -919,7 +1157,56 @@ impl Checker {
 				tps[i].constOf = nextConst;
 			}
 		}
+		// (Once the types are done: a constraint's list is known then.)
+		if tps.all(tp => tp.constraint == types.AnyType) {
+			return sc;
+		}
+		val file = self.file;
+		self.onceTyped(() => {
+			val saved = self.file;
+			self.file = file;
+			for i, tp in tps {
+				if self.boundByItself(tp) {
+					if val Some(n) = params[i].name() {
+						self.errorTok(n, `${tp.obj.name}'s constraint lists ${tp.obj.name}: a constraint says which types a parameter may be, and a parameter is none yet`);
+					}
+					tp.constraint = types.AnyType;
+				}
+			}
+			self.file = saved;
+		});
 		return sc;
+	}
+
+	// onceTyped does what waits until the package's types are worked out:
+	// now, if they are.
+	fn onceTyped(&self, f: fn()) {
+		if self.typed_ {
+			f();
+		} else {
+			self.whenTyped.push(f);
+		}
+	}
+
+	// boundByItself reports whether the type parameter tp is one of the
+	// types its own constraint lists, <T int | T>, or that of another it
+	// lists does, <T int | U, U int | T>: there is no end to going through
+	// the types it may be. (<T string | List<T>> has one.)
+	fn boundByItself(self, tp: *types.TypeParam) bool {
+		var next = [tp];
+		for var i = 0; i < len(next); i++ {
+			for m in types.typeSetMembers(next[i].constraint) {
+				if val p, ok = types.unalias(m).(*types.TypeParam); ok {
+					if p == tp {
+						return true;
+					}
+					if !next.any(q => q == p) {
+						next.push(p);
+					}
+				}
+			}
+		}
+		return false;
 	}
 
 	// methods declares the methods written in a type's braces.
@@ -957,19 +1244,28 @@ impl Checker {
 					self.errorTok(n, `${named.obj.name} has two methods named ${f.name}`);
 					return;
 				}
+				if self.pkg.scope.lookup(staticFuncName(named.obj.name, f.name, true)).isSome() || self.pkg.scope.lookup(staticFuncName(named.obj.name, f.name, false)).isSome() {
+					self.errorTok(n, `${named.obj.name} has a method and a static function named ${f.name}`);
+				}
 				// (A pub method is linked under its name with a capital
 				// letter: pub fn get beside Get is two of one name.)
-				if val Some(other) = named.method(flipCase(f.name)) {
+				if val Some(other) = named.method(types.flipCase(f.name)) {
 					val lower = if 'a' <= f.name[0] && f.name[0] <= 'z' { f } else { other };
 					if lower.pub_ && other.name != f.name && !goNamedPkg(self.pkg.path) {
 						self.errorTok(n, `${named.obj.name}'s methods ${f.name} and ${other.name} differ only in the case of the first letter, and ${lower.name} is pub: name one of them otherwise`);
 						return;
 					}
 				}
-				// (And a pub field likewise: pub side beside a method Side.)
+				// (And a pub field likewise: pub side beside a method Side. A
+				// field and a method that are both pub, or both not, are two
+				// of one name as they are.)
 				if val Some(u) = named.under {
+					if val st, ok = u.(*types.Struct); ok && !goNamedPkg(self.pkg.path) && st.fields.any(g => g.name == f.name && g.pub_ == f.pub_) {
+						self.errorTok(n, `${named.obj.name} has a field and a method named ${f.name}: name one of them otherwise`);
+						return;
+					}
 					if val st, ok = u.(*types.Struct); ok && !goNamedPkg(self.pkg.path) {
-						if val Some(g) = st.fields.find(g => g.name == flipCase(f.name)) {
+						if val Some(g) = st.fields.find(g => g.name == types.flipCase(f.name)) {
 							val lowerPub = if 'a' <= f.name[0] && f.name[0] <= 'z' { f.pub_ } else { g.pub_ };
 							if lowerPub {
 								self.errorTok(n, `${named.obj.name}'s field ${g.name} and method ${f.name} differ only in the case of the first letter, and ${if 'a' <= f.name[0] && f.name[0] <= 'z' { f.name } else { g.name }} is pub: name one of them otherwise`);
@@ -999,7 +1295,7 @@ impl Checker {
 		val file = self.file;
 		// (After the types: the other method may be declared below.)
 		self.afterTypes.push(() => {
-			val lower = flipCase(f.name);
+			val lower = types.flipCase(f.name);
 			if val Some(_) = named.method(lower) {
 				return;
 			}
@@ -1044,8 +1340,10 @@ impl Checker {
 			}
 			val v = &types.Var(name: name, typ: types.Invalid, pkg: Some(self.pkg));
 			if val Some(n) = p.name() {
-				if name != "_" && seen.contains(name) {
+				if name != "_" && (seen.contains(name) || name == "self" && recv.isSome()) {
 					self.errorTok(n, `duplicate parameter ${name}`);
+				} else if sig.tparams.any(tp => tp.obj.name == name) {
+					self.errorTok(n, `parameter ${name} has the name of a type parameter of the function: give one of them another`);
 				}
 				seen.push(name);
 				self.recordDef(n, v);
@@ -1083,6 +1381,19 @@ impl Checker {
 				}
 			}
 			sig.results.push(...self.resultVars(r, sc));
+			if val Tuple(t) = r {
+				for i, p in t.params() {
+					val n = match p.name() {
+						Some(n) => n,
+						None => continue,
+					};
+					val name = n.text();
+					val twice = t.params()[:i].any(q => q.name().map(m => m.text() == name).unwrap(false));
+					if name != "_" && (twice || seen.contains(name) || name == "self" && recv.isSome() || sig.tparams.any(tp => tp.obj.name == name)) {
+						self.errorTok(n, `result ${name} has the name of ${if twice { "another result" } else { "a parameter" }}: give one of them another`);
+					}
+				}
+			}
 		}
 		return sig;
 	}
@@ -1238,7 +1549,7 @@ impl Checker {
 			Tuple(tt) => {
 				val elems = tt.elements();
 				// (T): a parenthesized type, not a tuple.
-				if len(elems) == 1 && !strings.contains(tt.syntax().text(), ",") {
+				if len(elems) == 1 && !tt.syntax().hasToken(syntax.TokenKind.Comma) {
 					return self.typeOf(elems[0], scope);
 				}
 				return &types.Tuple(elems: elems.map(e => self.typeOf(e, scope)).collect());
@@ -1251,7 +1562,10 @@ impl Checker {
 	fn namedType(&self, n: ast.NameType, scope: *types.Scope) types.Type {
 		val path = n.path();
 		if len(path) == 1 {
-			if val Some((_, found)) = scope.lookupParent(path[0].text()) {
+			if val Some((sc, found)) = scope.lookupParent(path[0].text()) {
+				if self.twoGlobs(path[0], sc) {
+					return types.Invalid;
+				}
 				// What isn't a generic type doesn't hide the collection type
 				// of its name when it has type arguments: abi's constant
 				// Array, sync's struct Map, a type parameter Map.
@@ -1283,7 +1597,7 @@ impl Checker {
 				self.error(n.syntax(), `write Map<${texts[0]}, ${texts[1]}>, not map<${texts[0]}, ${texts[1]}>`);
 				return &types.MapType(key: args[0], elem: args[1]);
 			}
-			if val Some((sc, o)) = scope.lookupParent(name) {
+			if val Some((sc, o)) = self.visible(scope, name) {
 				if sc == types.universeScope() && !self.removedOk(path[0]) {
 					return types.Invalid;
 				}
@@ -1306,7 +1620,7 @@ impl Checker {
 						}
 					}
 				}
-			} else if val Some(o) = self.pkg.scope.lookup(flipCase(name)) {
+			} else if val Some(o) = self.pkg.scope.lookup(types.flipCase(name)) {
 				// pp for struct Pp, as the packages that keep Go's names
 				// look theirs up either way: an error in the others.
 				self.nameSpelled(path[0], o);
@@ -1318,7 +1632,7 @@ impl Checker {
 					pn.used = true;
 					obj = pn.imported.scope.lookup(path[1].text());
 					if val None = obj {
-						obj = pn.imported.scope.lookup(flipCase(path[1].text()));
+						obj = pn.imported.scope.lookup(types.flipCase(path[1].text()));
 					}
 					if val Some(found) = obj {
 						if !found.isPub() && pn.imported.gloss {
@@ -1339,6 +1653,7 @@ impl Checker {
 		var constParams: List<*types.TypeParam>;
 		if val Some(found) = obj {
 			if val tn, ok = found.(*types.TypeName); ok {
+				self.needOwn(found);
 				constParams = constParamsOf(tn.objType());
 			}
 		}
@@ -1359,7 +1674,16 @@ impl Checker {
 				}
 			}
 		} else {
-			args = n.args().map(a => self.typeOf(a, scope)).collect();
+			for c in n.argNodes() {
+				if val Some(t) = ast.typeRef(c) {
+					args.push(self.typeOf(t, scope));
+				} else {
+					if obj.isSome() {
+						self.error(c, `${strings.trimSpace(c.text())} is not a type`);
+					}
+					args.push(types.Invalid);
+				}
+			}
 		}
 		if val None = obj {
 			if len(path) == 1 && path[0].text() == "rawptr" && self.shrunk && !types.NilPointers {
@@ -1385,28 +1709,35 @@ impl Checker {
 		}
 		val o = obj.unwrap(nil);
 		if val tn, ok = o.(*types.TypeName); ok {
-			// A type of the package not resolved yet (lfstack(0) in an
-			// array length of a struct resolved before it): now.
-			if val n, isNamed = tn.objType().(*types.Named); isNamed && isNone(n.under) && !self.typesDone[tn] {
-				if val Some(info) = self.decls.get(tn.name) {
-					val savedFile = self.file;
-					self.resolveTypeObj(tn, info);
-					self.file = savedFile;
-				}
-			}
-			// (And an alias declared after the one being resolved: what
-			// it is made of says what the union or instance it is in is.)
-			if val al, isAlias = tn.objType().(*types.Alias); isAlias && al.rhs == types.Invalid && !self.typesDone[tn] && self.pkg.scope.elems.get(tn.name).map(x => x == o).unwrap(false) {
-				if val Some(info) = self.decls.get(tn.name) {
-					val savedFile = self.file;
-					self.resolveTypeObj(tn, info);
-					self.file = savedFile;
-				}
-			}
 			val t = tn.objType();
 			if val tp, isParam = t.(*types.TypeParam); isParam && tp.constOf.isSome() {
 				self.errorTok(last, `${last.text()} is a constant parameter, not a type`);
 				return types.Invalid;
+			}
+			if val al, isAlias = t.(*types.Alias); isAlias {
+				match self.aliasesOpen.get(al) {
+					// type A<T Cmp<A<T>>> = ...: an alias is what it stands for,
+					// which isn't known before its parameters are.
+					Some(InParams) => {
+						if len(args) == 0 {
+							val names = match self.ownTypeDecl(tn) {
+								Some(TypeInfo(_, d)) => d.genericParams().map(p => p.name().map(n => n.text()).unwrap("")).collect(),
+								_ => [],
+							};
+							self.errorTok(last, `${last.text()} needs type arguments: ${last.text()}<${strings.join(names, ", ")}>`);
+							return types.Invalid;
+						}
+						self.errorTok(last, `${last.text()} is an alias, and a constraint of its own parameters can't name it: declare a type, type ${last.text()}<...> T, without the =`);
+						return types.Invalid;
+					}
+					// type A<T> = List<A<T>>: an instance is written as what the
+					// alias stands for, and there is no end to that.
+					Some(_) => if len(args) > 0 && len(args) == len(al.tparams) {
+						self.aliasesOpen[al] = AliasState.Endless;
+						return types.Invalid;
+					},
+					None => {},
+				}
 			}
 			if len(args) > 0 {
 				// int<string>, T<int> of a struct T: no generic type.
@@ -1414,14 +1745,8 @@ impl Checker {
 				match typeof(t) {
 					*types.Named => generic = len(t.tparams) > 0 || len(t.targs) > 0,
 					*types.Alias => generic = len(t.tparams) > 0,
-					*types.Basic | *types.TypeParam => generic = false,
-					_ => {},
-				}
-				// type A<T Cmp<A<T>>> = ...: an alias is what it stands for,
-				// which isn't known before its parameters are.
-				if val al, isAlias = t.(*types.Alias); isAlias && !generic && al.rhs == types.Invalid && self.isGenericType(o) {
-					self.errorTok(last, `${last.text()} is an alias, and a constraint of its own parameters can't name it: declare a type, type ${last.text()}<...> T, without the =`);
-					return types.Invalid;
+					// (int, any, void, a type parameter.)
+					_ => generic = false,
 				}
 				if !generic && self.shrunk {
 					self.errorTok(last, `${last.text()} is not a generic type: it takes no type arguments`);
@@ -1551,6 +1876,9 @@ impl Checker {
 			},
 			_ => {},
 		}
+		val whole = self.wantWhole;
+		self.wantWhole = true;
+		defer { self.wantWhole = whole; }
 		if val Some(tp) = self.constParamNamed(nodes[1], scope) {
 			if !types.identical(tp.constOf.unwrap(types.Int), types.Int) {
 				self.error(nodes[1], `array length ${tp.obj.name} is a bool: a length is an int`);
@@ -1613,6 +1941,9 @@ impl Checker {
 	// constant expression of p's type, or a constant parameter of the
 	// code c is in (the N of Vec<N> in fn dot<N const int>).
 	fn constArg(&self, c: cst.Node, scope: *types.Scope, p: *types.TypeParam) types.Type {
+		val whole = self.wantWhole;
+		self.wantWhole = true;
+		defer { self.wantWhole = whole; }
 		val want = p.constOf.unwrap(types.Int);
 		if val Some(tp) = self.constParamNamed(c, scope) {
 			if !types.identical(tp.constOf.unwrap(types.Int), want) {
@@ -1829,18 +2160,6 @@ fn hookCaller(f: *types.Func) string {
 	return "";
 }
 
-// flipCase returns name with the case of its first letter changed.
-fn flipCase(name: string) string {
-	if len(name) == 0 {
-		return name;
-	}
-	val first = name[:1];
-	if strings.toUpper(first) == first {
-		return strings.toLower(first) + name[1:];
-	}
-	return strings.toUpper(first) + name[1:];
-}
-
 impl Checker {
 	// removedOk reports whether the predeclared name at t is available:
 	// one Gloss removes (uintptr, complex numbers, new) is an error
@@ -1870,7 +2189,7 @@ impl Checker {
 			return;
 		}
 		if 'a' <= name[0] && name[0] <= 'z' {
-			self.errorTok(t, `name the pub ${what} ${flipCase(name)}: constants and package variables start with a capital letter`);
+			self.errorTok(t, `name the pub ${what} ${types.flipCase(name)}: constants and package variables start with a capital letter`);
 		}
 	}
 
@@ -1897,7 +2216,7 @@ impl Checker {
 		// (its one type is Pointer).
 		if p.path == "unsafe" {
 			if val b, ok = o.(*types.Builtin); ok && written == b.name {
-				return `write ${p.name}.${flipCase(written)}, not ${p.name}.${written}`;
+				return `write ${p.name}.${types.flipCase(written)}, not ${p.name}.${written}`;
 			}
 			return "";
 		}
@@ -1909,7 +2228,7 @@ impl Checker {
 		if p.path == "gloss/std/c" {
 			if val _, ok = o.(*types.TypeName); ok {
 				if 'A' <= written[0] && written[0] <= 'Z' && written == o.objName() {
-					return `write ${p.name}.${flipCase(written)}, not ${p.name}.${written}`;
+					return `write ${p.name}.${types.flipCase(written)}, not ${p.name}.${written}`;
 				}
 				return "";
 			}
@@ -1974,7 +2293,7 @@ impl Checker {
 	// prelude's names either way, as the packages that keep Go's names
 	// write them.
 	fn preludeSpelled(&self, t: cst.SyntaxToken, sc: *types.Scope, o: types.Object) {
-		if self.goNamed || !self.isPreludeScope(sc) || o.objName() == t.text() || o.objName() != flipCase(t.text()) || strings.hasPrefix(t.text(), "Gloss_") {
+		if self.goNamed || !self.isPreludeScope(sc) || o.objName() == t.text() || o.objName() != types.flipCase(t.text()) || strings.hasPrefix(t.text(), "Gloss_") {
 			return;
 		}
 		self.errorTok(t, `write ${o.objName()}, not ${t.text()}: a name is written as it is declared`);
@@ -2107,7 +2426,7 @@ impl Checker {
 					if val Some(o) = f.scope.lookup(base) {
 						if val pn, ok = o.(*types.PkgName); ok {
 							val member = fe.field().map(t => t.text()).unwrap("");
-							match pn.imported.scope.lookup(member) ?? pn.imported.scope.lookup(flipCase(member)) {
+							match pn.imported.scope.lookup(member) ?? pn.imported.scope.lookup(types.flipCase(member)) {
 								Some(m) => {
 									match typeof(m) {
 										*types.Var | *types.Func | *types.OverloadSet => return true,
@@ -2289,4 +2608,16 @@ impl Checker {
 			}
 		}
 	}
+}
+
+// madeOf returns what a type defined as rhs, type Ints Tree<int>, is made
+// of. An enum's instance has the layout of its generic enum (the unit's
+// writer and layoutOf), and a type defined as one a layout of its own: the
+// two are not made of the same, and neither can be converted to the other.
+fn madeOf(rhs: types.Type) types.Type {
+	val u = rhs.underlying();
+	if val e, ok = u.(*types.Enum); ok && e.decl.isSome() {
+		return &types.Enum(variants: e.variants);
+	}
+	return u;
 }

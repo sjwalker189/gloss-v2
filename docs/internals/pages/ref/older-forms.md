@@ -179,10 +179,6 @@ typedName(n):
             return
         if c is an Assign:
             stop the loop
-    if n is a VarDecl, and its first
-            direct token is an Ident with
-            the text "val":
-        names <- names - 1
     if not typed, or names = 0:
         return
     if not colon:
@@ -200,8 +196,6 @@ typedName(n):
 
 A node *of a type* is one whose kind is in [the sum](node-kinds.md) `TypeRef`. A child that is another node, such as an attribute, is passed over. The loop ends at the type, so what stands behind it does not count. `var a, b: int;` is right, for a `var` may give several names one type.
 
-The step with `"val"` is meant for a `val` that begins a declaration. But the parser gives that word [a kind of its own](../tree/views.md#constants-and-variables), and `names` never counts it. What is left is a variable of the name `val` that stands first in a group, `var ( val int; )`. It has one name less than it should, and its missing colon is not reported. A rebuild can leave the step out.
-
 A parameter without a name, as in `fn(int) int`, has a type and no name. That is the reason for the test of `names`.
 
 {{check package-says}}
@@ -209,7 +203,7 @@ A parameter without a name, as in `fn(int) int`, has a type and no name. That is
 | --- | --- | --- |
 | `kit` | `struct S { a, b: int, c, d int }` | `a.gl:1:12: each name has its own type: a: int, b: int (glosstool colons -w rewrites a, b int)` `a.gl:1:23: write a name's type after a colon, name: Type (glosstool colons -w rewrites the older name Type)` |
 | `kit` | `fn f(g: fn(int) int, var_: int) { val x, y: int = 1, 2; _ = x + y; }` | accepted |
-| `kit` | `var (\nval int;\nx int;\n)` | `a.gl:3:1: write a name's type after a colon, name: Type (glosstool colons -w rewrites the older name Type)` |
+| `kit` | `var (\nval int;\nx int;\n)` | `a.gl:2:1: write a name's type after a colon, name: Type (glosstool colons -w rewrites the older name Type)` `a.gl:3:1: write a name's type after a colon, name: Type (glosstool colons -w rewrites the older name Type)` |
 | `kit` | `struct S { nil: int }` | `a.gl:1:12: nil, true and false are literals, and cannot name a field` |
 | `kit` | `struct S {} impl S { mut fn grow(self, n: int) {} fn f(mut self) {} fn g(self, mut n: int) {} }` | `a.gl:1:22: mut fn grow(self, ...) is written fn grow(&self, ...): self is a pointer to the value there, so grow can change it` `a.gl:1:56: mut self is written &self: self is a pointer to the value there, so the method can change it` `a.gl:1:80: Gloss has no mut: take it out (a var can be assigned, and a method with &self changes its value)` |
 | `kit` | `struct S { pub pub fn f(self) {} }` | `a.gl:1:12: pub is written twice: take one out` `a.gl:1:12: a method goes in an impl block after its type: impl T { ... } (glosstool impl -w moves it)` |

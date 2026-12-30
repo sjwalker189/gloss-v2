@@ -193,7 +193,7 @@ privateField(t, name, depth):
 
 This answer is not yet the last word. The caller knows more: whether the name is called. In `x.count()` it asks once more, for a method alone, with [`findMethod`](implements.md#finding-the-method), and takes it if the method is `pub` and the field is not, or if the field is no function. Without a call it prefers the field, whatever lookup said. So a program sees one simple rule: **`x.count` is the field, and `x.count()` the method**, also if the field is a function. [[2.10]] has the lines.
 
-With the field and the method both private, or both `pub`, there is a clash that only the back end finds. It says "ambiguous selector self.count", and names no line of the program. A front end should refuse the declaration.
+A field and a method of one name that are both private, or both `pub`, would be two things with one name in the compiled program too. The checker refuses the method where [it is declared](../ref/check-steps.md).
 
 The part of the procedure about `basePath` is for packages that keep Go's names. `current` is the package being checked. If a method that is private to one of those is found from outside, a `pub` field with the same name in another spelling is meant. [`pubField`](#other-spellings) finds it.
 
@@ -205,7 +205,7 @@ The part of the procedure about `basePath` is for packages that keep Go's names.
 
 The code that was translated from Go is one half in Go's spelling and the other half in Gloss's. A struct has a field `Name` that a package written later calls `name`. So if no name fits exactly, the search is made again, for a name that is *like* the one that is written:
 
-- `fold` allows the first letter to be a capital or not: `Next` for `next`. It compares the first *byte*, and that is a fault: `é` and `ĩ` have two bytes each, and differ in the first only. Neither of these bytes is a character, `lower` makes U+FFFD of both, and so the one name is found for the other. A program sees that in a message, "write é, not ĩ". In your own program let `A` to `Z` be like `a` to `z`, and compare all other bytes as they are.
+- `fold` allows the first letter to be a capital or not: `Next` for `next`. Only `A` to `Z` are like `a` to `z`, and all other bytes are compared as they are. `é` and `ĩ` have two bytes each, and differ in the first only: a comparison that asks a library whether these two bytes are the same letter may say yes, for neither of them is a character.
 - [`norm`](identical.md#fields-and-methods) allows more: `URLPath` for `urlPath`, `pub_` for `pub`.
 
 ```pseudo | The second search. It has the same steps, and other preferences.
@@ -292,7 +292,7 @@ In a program the caller does not accept the result of the second search as it is
 | --- | --- |
 | `struct C { x: int } impl C { fn area(self) int { 7 } } fn f(c: C) int { return c.Area(); }` | `write area, not Area: a method is called by the name it is declared with` |
 | `struct C { x: int } fn f(c: C) int { return c.X; }` | `write x, not X: a field is written as it is declared` |
-| `struct C { é: int } fn f(c: C) int { return c.ĩ; }` | `write é, not ĩ: a field is written as it is declared` |
+| `struct C { é: int } fn f(c: C) int { return c.ĩ; }` | `c.ĩ undefined (type sample.C has no field or method ĩ)` |
 
 The second search makes these messages possible. A first version can report that there is no such field, and leave out this section.
 

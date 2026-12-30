@@ -552,7 +552,7 @@ Renderers use keys to offer services, such as `html.Location` and
     - overlays: `menu`, `contextMenu`, `tooltip`;
     - accessibility: `label`, `disabled`.
 
-    The controls are drawn in a `Theme` (`light`, `dark`), set through
+    The controls are drawn in a `Theme` (`Light`, `Dark`), set through
     `useTheme()`, and changing it animates every color.
   - **Animation.** A `transition` animates changes of an element's looks
     with an easing (ease, spring, bounce). `enter` and `exit` looks
@@ -751,9 +751,9 @@ fn app() Node {
 	val count = ui.signal(0);
 	return <Box grow={1} padding={24} gap={12} align={Align.Center} justify={Justify.Center} bg={th.get().bg}>
 		<Text heading={1} size={28} weight={Weight.Bold}>Clicked {count.get()} times</Text>
-		<Button onPress={() => count.update(n => n + 1)} fill={linear(135, blue, violet)} color={white}
+		<Button onPress={() => count.update(n => n + 1)} fill={linear(135, Blue, Violet)} color={White}
 			hover={Sheet(scale: Some(1.05))} transition={transition(0.15)}>Click me</Button>
-		<Switch checked={th.get().dark} onToggle={d => th.set(if d { dark } else { light })}>Dark</Switch>
+		<Switch checked={th.get().dark} onToggle={d => th.set(if d { Dark } else { Light })}>Dark</Switch>
 	</Box>;
 }
 

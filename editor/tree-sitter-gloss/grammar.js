@@ -702,7 +702,9 @@ module.exports = grammar(Go, {
     match_arm: ($) =>
       seq(
         field("pattern", sep1(choice($._expression, $._type), "|")),
-        optional(seq("if", field("guard", $._expression))),
+        optional(
+          seq("if", field("guard", choice($._expression, prec.dynamic(-1, alias($.block, $.block_expression))))),
+        ),
         "=>",
         field(
           "body",
@@ -838,6 +840,16 @@ module.exports = grammar(Go, {
       ),
 
     // clone x
+    // ~x is ^x.
+    unary_expression: ($) =>
+      prec(
+        PREC.unary,
+        seq(
+          field("operator", choice("+", "-", "!", "^", "~", "*", "&", "<-")),
+          field("operand", $._expression),
+        ),
+      ),
+
     clone_expression: ($) => prec.right(PREC.unary, seq("clone", field("operand", $._expression))),
 
     // go f(x), go { ... }

@@ -181,6 +181,9 @@ added(e, x, called):
         else if x.inParam:
             error(e.field, "parameter",
                 n, e.base)
+        else if ofContext(e.base):
+            error(e.field, "shared", n,
+                e.base)
     extSels[e] <- s
     uses[the token of e.field] <- s.fn
     g <- s.fn.sig
@@ -193,7 +196,7 @@ added(e, x, called):
         signature(r, t)
 ```
 
-`default` turns an untyped constant into its [[default type => 2.9]], so `1.half()` is about an `int`. `error` reports, and gives an invalid operand, which only the first two calls of it return. `inConstant` and `unnamed` are [[of the chapter on expressions => 2.10]], which asks them of the type's own methods with `&self` too. There, `unnamed` is a mistake only if the method has no result. Here it always is one.
+`default` turns an untyped constant into its [[default type => 2.9]], so `1.half()` is about an `int`. `error` reports, and gives an invalid operand, which only the first two calls of it return. `inConstant`, `unnamed` and `ofContext` are [[of the chapter on expressions => 2.10]], which asks them of the type's own methods with `&self` too. There, `unnamed` is a mistake only if the method has no result. Here it always is one.
 
 The operand is a function without the receiver, and whoever checks the call sees nothing special. It gives the method's own type parameters, the default values of parameters and the names of arguments their usual treatment. That the receiver is still to be put in front stands in the table [`extSels`](tables.md#the-tables), and the stage that writes the call reads it there.
 
@@ -206,6 +209,7 @@ The messages. The words in capitals are filled in with what `error` is given, in
 | "constant" | `cannot call &self method N on CODE: WHY` |
 | "no place" | `cannot call &self method N on CODE: it isn't a variable` |
 | "parameter" | `cannot call &self method N on CODE: a parameter can't change` |
+| "shared" | `cannot call &self method N on CODE: tasks and callers share the context, and a function's change of it is undone when it returns: change it by assigning to it` |
 
 `CODE` is the text of a node, as it stands in the source.
 
@@ -217,6 +221,7 @@ The messages. The words in capitals are filled in with what `error` is given, in
 | `const K = 1; impl int { fn a(&self) {} }` | `K.a()` | `cannot call &self method a on K: K is a constant` |
 | `impl int { fn a(&self) int { 1 } }` | `_ = 1.a()` | `cannot call &self method a on 1: it isn't a variable` |
 | `impl int { fn a(&self) {} } fn f(p: int) { p.a(); }` | `f(1)` | `cannot call &self method a on p: a parameter can't change` |
+| `impl Mono { fn a(&self) {} }` | `context.deadline.a()` | `cannot call &self method a on context.deadline: tasks and callers share the context, and a function's change of it is undone when it returns: change it by assigning to it` |
 | `impl int { fn a(self) {} }` | `_ = Some(1)?.a()` | `?. reaches a field, or a method int declares, and a is a method added to it: write .map(v => v.a(...))` |
 | `impl int { fn a(self) {} } impl u8 { fn a(self) {} }` | `"x".a()` | `"x".a undefined (type untyped string has no field or method a): a is an extension method of int and u8` |
 
@@ -253,6 +258,7 @@ A method that nobody can ever reach is a mistake. After an extension method has 
 | --- | --- |
 | `struct S {} impl List<int> { fn first(self) {} }` | `List<int> has a field or method first of its own, which x.first would find first: give this extension method another name` |
 | `struct S {} type R = S; impl S { fn a(self) {} } impl R { fn a(self) {} }` | `R has a field or method a of its own` |
+| `struct S {} type R = S; impl R { fn a(self) {} } impl S { fn a(self) {} }` | `R has a field or method a of its own` |
 
 The method is declared all the same, and its body is checked. If a new version of the prelude gives lists a method `ends`, this program is refused, and does not silently do something else.
 

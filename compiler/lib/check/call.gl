@@ -6,6 +6,7 @@ package check;
 
 import std.fs;
 import std.internal.strings;
+import std.unicode.utf8;
 
 import compiler.ast;
 import compiler.cst;
@@ -154,6 +155,20 @@ impl Checker {
 				}
 				return r;
 			}
+		}
+		// import std.fmt; fn fmt() {}: the import hides the function.
+		if val pn, isPkg = f.obj.unwrap(nil).(*types.PkgName); isPkg && f.mode == Mode.PkgMode {
+			val hides = self.pkg.scope.lookup(pn.name).isSome();
+			self.error(c.syntax(), `${pn.name} is an imported package here, and not a function${if hides { ": the import hides this package's own " + pn.name + " in this file (give the package another name with as)" } else { "" }}`);
+			return invalid();
+		}
+		if f.typ == types.Invalid && f.mode != Mode.NoValue && f.mode != Mode.PkgMode {
+			for a in args { // (An error has said why.)
+				if val Some(v) = a.value() {
+					self.expr(v, None);
+				}
+			}
+			return invalid();
 		}
 		self.error(c.syntax(), `cannot call ${f.typ.string()}: not a function`);
 		return invalid();
@@ -310,6 +325,9 @@ impl Checker {
 			}
 			// (A misspelt label is the error, not the argument it misses.)
 			for i, p in params {
+				if !seen[p.name] && p.hasDefault {
+					self.needsDefault(p);
+				}
 				if !unknown && !seen[p.name] && !p.hasDefault && !(sig.variadic && i == n - 1) && p.name != "" {
 					self.error(c.syntax(), `missing argument ${p.name} in call to ${fname}`);
 				}
@@ -418,6 +436,11 @@ impl Checker {
 		var needed = if sig.variadic { n - 1 } else { n };
 		for needed > 0 && (params[needed - 1].hasDefault || isVoid(params[needed - 1].typ)) {
 			needed--;
+		}
+		for p in params.skip(len(args)) {
+			if p.hasDefault {
+				self.needsDefault(p);
+			}
 		}
 		if len(args) < needed {
 			var callee = "";
@@ -857,6 +880,16 @@ impl Checker {
 	// construct checks T(...): a construction of a struct, or a
 	// conversion to T.
 	fn construct(&self, c: ast.CallExpr, t: types.Type, args: List<ast.Arg>) Operand {
+		if val Some(callee) = c.callee() {
+			if self.aliasArgs(callee.syntax(), t) {
+				for a in args {
+					if val Some(v) = a.value() {
+						self.expr(v, None);
+					}
+				}
+				return invalid();
+			}
+		}
 		if val Some(p) = self.opaqueOf(t) {
 			self.error(c.syntax(), self.opaqueMsg(t, p, "it can't be constructed here"));
 			for a in args {
@@ -905,21 +938,16 @@ impl Checker {
 						},
 					}
 				}
-				// Fields left out take their zero values.
-				for f in s.fields {
-					if !args.any(a => isSome(a.label()) && strings.equalFold(must(a.label()).text(), f.name)) && types.hasNoZero(f.typ) && !args.any(a => isSpreadArg(a)) {
-						self.error(c.syntax(), `missing field ${f.name}: ${f.typ.string()} has no zero value`);
-					} else if !args.any(a => isSome(a.label()) && strings.equalFold(must(a.label()).text(), f.name)) && !args.any(a => isSpreadArg(a)) {
-						if val Some(p) = self.holdsOpaque(f.typ) {
-							self.error(c.syntax(), `missing field ${f.name}: ` + self.opaqueMsg(f.typ, p, "it has no zero value here"));
-						}
-					}
+				if !args.any(a => isSpreadArg(a)) {
+					self.leftOut(c.syntax(), t, s, f => args.any(a => isSome(a.label()) && strings.equalFold(must(a.label()).text(), f.name)));
 				}
 				return value(t);
 			}
 			if len(args) == 0 {
-				if types.hasNoZero(t) && self.unevaluated == 0 {
+				if types.hasNoZero(t) && self.unevaluated == 0 && s.fields.any(f => types.hasNoZero(f.typ) && !fieldDefault(t, f)) {
 					self.error(c.syntax(), self.noZeroMsg(t, "construct it with its fields' values"));
+				} else if self.unevaluated == 0 {
+					self.leftOut(c.syntax(), t, s, f => false);
 				}
 				return value(t);
 			}
@@ -974,8 +1002,7 @@ impl Checker {
 		if len(args) != 1 {
 			// List(), Map(1, 2): the collection's name alone is no type.
 			if val al, ok = t.(*types.Alias); ok && len(al.tparams) > 0 {
-				val params = if al.obj.name == "Array" { "T, N" } else { strings.join(al.tparams.map(tp => tp.obj.name).collect(), ", ") };
-				self.error(c.syntax(), `${al.obj.name} needs type arguments: ${al.obj.name}<${params}>`);
+				self.needsArgs(c.syntax(), al.obj.name, al);
 				for a in args {
 					if val Some(v) = a.value() {
 						self.expr(v, None);
@@ -996,6 +1023,28 @@ impl Checker {
 			return invalid();
 		}
 		return self.conversion(c, t, args[0]);
+	}
+
+	// leftOut reports the fields of a value at at of the struct type t
+	// that are not given and have to be: the others take their defaults,
+	// or their zero values.
+	fn leftOut(&self, at: cst.Node, t: types.Type, s: *types.Struct, given: fn(*types.Var) bool) {
+		// (A type of a package that keeps nil pointers has its zero value.)
+		val noZero = types.hasNoZero(t);
+		for f in s.fields {
+			if given(f) {
+				continue;
+			}
+			if fieldDefault(t, f) {
+				self.needsDefault(declaredField(t, f));
+				continue;
+			}
+			if noZero && types.hasNoZero(f.typ) {
+				self.error(at, `missing field ${f.name}: ${f.typ.string()} has no zero value`);
+			} else if val Some((o, p)) = self.holdsOpaque(f.typ) {
+				self.error(at, `missing field ${f.name}: ` + self.opaqueMsg(o, p, "it has no zero value here"));
+			}
+		}
 	}
 
 	// hasDefault reports whether T(), a call c of the type t, is a value
@@ -1138,6 +1187,8 @@ impl Checker {
 		} else if !convertible(x.typ, t) {
 			self.error(c.syntax(), `cannot convert ${x.typ.string()} to ${t.string()}`);
 			return value(t);
+		} else if self.shiftedFraction(x, t, must(v).syntax()) {
+			return value(t);
 		} else if isUnsafePointer(x.typ) && types.isPointer(t) && !isUnsafePointer(t) {
 			self.needUnsafe(c.syntax(), "converting a rawptr to a pointer");
 		} else if isUintptr(x.typ) && isUnsafePointer(t) {
@@ -1152,12 +1203,19 @@ impl Checker {
 	// is one and t a basic type that holds it.
 	fn convertedConst(&self, x: Operand, t: types.Type, at: cst.Node) Operand {
 		if val Some(cv) = x.val {
+			if types.isTypeParam(t) {
+				// Each instance has its own value, so it is no constant.
+				self.convertedToParam(cv, t, at);
+				return value(t);
+			}
 			if val Some(b) = basicOf(t) {
 				// string(r) of an integer constant: the rune's UTF-8.
 				if b.kind == types.BasicKind.String && cv.kind() == constant.Int {
-					if val (i, true) = constant.int64Val(cv) {
-						return constantOf(t, constant.makeString(string(rune(i))));
-					}
+					// (Of a number that is no rune's, U+FFFD's: the number is
+					// not cut to a rune's 32 bits first.)
+					val i, exact = constant.int64Val(cv);
+					val r = if exact && 0 <= i && i <= i64(utf8.MaxRune) { rune(i) } else { utf8.RuneError };
+					return constantOf(t, constant.makeString(string(r)));
 				}
 				// A constant converted to an integer type must be an
 				// integer in its range: i8(300) and i32(2.5) are errors,
@@ -1181,6 +1239,23 @@ impl Checker {
 			}
 		}
 		return value(t);
+	}
+
+	// convertedToParam reports a number v converted to the type parameter t
+	// that isn't a value of one of the types t may be.
+	fn convertedToParam(&self, v: constant.Value, t: types.Type, at: cst.Node) {
+		if v.kind() != constant.Int && v.kind() != constant.Float {
+			return;
+		}
+		for b in basicsOf(t) {
+			if b.isInteger() || b.isFloat() {
+				if val Err(msg) = fits(v, b) {
+					val why = if msg == "truncated" { "is no whole number" } else { `overflows ${b.name}` };
+					self.error(at, `cannot convert ${v.string()} to ${t.string()}: ${t.string()} may be ${b.name}, and ${v.string()} ${why}`);
+					return;
+				}
+			}
+		}
 	}
 
 	// builtinArgs reports whether the arguments of a predeclared function
@@ -1582,7 +1657,7 @@ impl Checker {
 			}
 			"min" | "max" => {
 				val xs = vals(hint);
-				if len(xs) == 0 || !self.builtinArgs(name, args, xs) {
+				if len(xs) == 0 || !self.builtinArgs(name, args, xs) || xs.any(x => !x.isValid()) {
 					return invalid();
 				}
 				// The typed operand's type: max(1, n) is n's.
@@ -1677,7 +1752,7 @@ impl Checker {
 					if val Some(ast.Expr.Field(fe)) = args[0].value() {
 						if val Some(b) = fe.base() {
 							if val Some(bt) = self.typeOf_(b) {
-								if val FieldSel(_, _) = types.lookup(bt, must(fe.field()).text()) {
+								if val FieldSel(_, _) = types.chosen(bt, must(fe.field()).text(), false) {
 									isField = true;
 								}
 								if val Some(off) = fieldOffset(bt, must(fe.field()).text()) {
@@ -2650,6 +2725,96 @@ impl Checker {
 			}
 		}
 	}
+}
+
+impl Checker {
+	// needsDefault notes that the default value being checked, if one is,
+	// needs that of v, a field or a parameter, which it leaves out.
+	fn needsDefault(&self, v: *types.Var) {
+		if val Some(d) = self.defaultField.andThen(of => self.defaultNeeds.get(of)) {
+			d.needs.push(v);
+		}
+	}
+
+	// endlessDefaults reports the default values of fields and parameters
+	// that need themselves: struct N { kids: List<N> = [N()] }.
+	fn endlessDefaults(&self) {
+		var done: Map<*types.Var, bool> = {};
+		val before = (a: *DefaultNeeds, b: *DefaultNeeds) => if a.file == b.file { int(a.at.start()) - int(b.at.start()) } else { strings.compare(a.file.name, b.file.name) };
+		// (In the order of the files, and each circle at the first of its
+		// values.)
+		var all = self.defaultNeeds.entries().collect();
+		all.sortBy((a, b) => before(a.1, b.1));
+		for kv in all {
+			val of, d = kv;
+			val circle = self.defaultCircle(of, of, [], {});
+			if len(circle) == 0 || circle.any(f => done[f]) {
+				continue;
+			}
+			for f in circle {
+				done[f] = true;
+			}
+			var first = d;
+			for f in circle {
+				val o = must(self.defaultNeeds.get(f));
+				if before(o, first) < 0 {
+					first = o;
+				}
+			}
+			val what = if len(circle) == 1 { "itself" } else { "others that need it" };
+			self.errorAt(first.file, first.at.start(), `the default value of ${first.name} needs ${what}, without end: it makes a value or a call that leaves out what has the default; give it there`);
+		}
+	}
+
+	// defaultCircle returns the fields or parameters of a way from the field at back to
+	// of, through what their defaults need.
+	fn defaultCircle(&self, of: *types.Var, at: *types.Var, way: List<*types.Var>, seen: Map<*types.Var, bool>) List<*types.Var> {
+		val d = match self.defaultNeeds.get(at) {
+			Some(d) => d,
+			None => return [],
+		};
+		val here = way.concat([at]);
+		for n in d.needs {
+			if n == of {
+				return here;
+			}
+			if !seen[n] {
+				seen[n] = true;
+				val c = self.defaultCircle(of, n, here, seen);
+				if len(c) > 0 {
+					return c;
+				}
+			}
+		}
+		return [];
+	}
+}
+
+// declaredField is the field of the declared struct type that f, of the
+// type t, is: t may be an instance.
+fn declaredField(t: types.Type, f: *types.Var) *types.Var {
+	if val n, ok = types.unalias(t).(*types.Named); ok {
+		if val st, ok = n.origin.map(o => o.underlying()).unwrap(n.underlying()).(*types.Struct); ok {
+			return st.field(f.name).unwrap(f);
+		}
+	}
+	return f;
+}
+
+// fieldDefault reports whether the field f of the struct type t is
+// declared with a default value (f: T = v).
+fn fieldDefault(t: types.Type, f: *types.Var) bool {
+	if f.hasDefault {
+		return true;
+	}
+	// (Another package's struct: unified declares a constant or a function.)
+	if val n, ok = types.unalias(t).(*types.Named); ok {
+		val obj = (n.origin ?? n).obj;
+		if val Some(p) = obj.pkg {
+			return p.scope.lookup("GlossFieldDefault_" + types.joinNames(obj.name, f.name)).isSome();
+		}
+	}
+	return false;
 }
 
 // withoutDefaults returns sig with every argument required: the

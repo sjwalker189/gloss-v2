@@ -27,37 +27,52 @@ impl Checker {
 				}
 			}
 		}
-		var cf = CycleFinder(c: self, path: [], done: {});
+		var roots: List<*types.Named>;
 		for name in self.pkg.scope.names() {
 			if val Some(o) = self.pkg.scope.elems.get(name) {
 				if val tn, ok = o.(*types.TypeName); ok {
 					if val n, ok = tn.objType().(*types.Named); ok {
-						cf.from(n);
+						roots.push(n);
 					}
 				}
 			}
 		}
+		self.holdCycles(roots);
+	}
+
+	// holdCycles reports and breaks the cycles of the types that hold each
+	// other by value.
+	fn holdCycles(&self, roots: List<*types.Named>) {
+		var cf = CycleFinder(c: self, path: [], done: {}, again: false, passed: {}, cut: false);
+		cf.run(roots);
 	}
 }
 
 impl Checker {
 	// localCycle does for tn, a type a function declares, what cycles
-	// and aliasCycles do for the package's.
+	// does for the package's.
 	fn localCycle(&self, tn: *types.TypeName) {
-		self.aliasCycle(tn);
+		self.diags.push(...self.endless);
+		self.endless = [];
+		self.settleDefined();
 		self.definedCycle(tn);
 		if val n, ok = tn.objType().(*types.Named); ok {
-			var cf = CycleFinder(c: self, path: [], done: {});
-			cf.from(n);
+			self.holdCycles([n]);
 		}
 	}
 
-	// aliasCycle reports tn if it is an alias made of itself.
-	fn aliasCycle(&self, tn: *types.TypeName) {
+	// aliasCycle reports the alias tn if it is made of itself (type U =
+	// U | f64, type F = fn(F) F, type A = B with type B = ?A), as it is
+	// known to be if endless is set: an alias is only another way to write
+	// its type, and such a type has no end to write. It becomes invalid,
+	// as soon as what it stands for is known: whatever walks the types
+	// comes to an end. (The errors are kept in endless, and reported
+	// once the aliases are read.)
+	fn aliasCycle(&self, tn: *types.TypeName, endless: bool) {
 		if val a, isAlias = tn.objType().(*types.Alias); isAlias {
 			var seen: Map<*types.Alias, bool> = {};
-			if aliasReaches(a.rhs, a, seen) {
-				self.diags.push(Diagnostic(pos: tn.pos, msg: `invalid recursive type ${tn.name}: an alias can't be made of itself (a struct or an enum can hold its own type behind a pointer, a list or an option)`, warning: false));
+			if endless || aliasReaches(a.rhs, a, seen) {
+				self.endless.push(Diagnostic(pos: tn.pos, msg: `invalid recursive type ${tn.name}: an alias can't be made of itself (a struct or an enum can hold its own type behind a pointer, a list or an option)`, warning: false));
 				a.rhs = types.Invalid;
 			}
 		}
@@ -92,53 +107,6 @@ impl Checker {
 	}
 }
 
-impl Checker {
-	// aliasCycles reports the aliases that are made of themselves
-	// (type U = U | f64, type F = fn(F) F, type A = B with type B = ?A):
-	// an alias is only another way to write its type, and such a type
-	// has no end to write. Each becomes invalid, which breaks the cycle
-	// for whatever walks the types afterwards.
-	fn aliasCycles(&self) {
-		for name in self.pkg.scope.names() {
-			if val Some(o) = self.pkg.scope.elems.get(name) {
-				if val tn, ok = o.(*types.TypeName); ok {
-					self.aliasCycle(tn);
-				}
-			}
-		}
-	}
-}
-
-// aliasLoops reports whether writing the type t out comes to an alias
-// while that one is being written: it has no end. on holds the aliases
-// come to, true while they are being written.
-fn aliasLoops(t: types.Type, on: Map<*types.Alias, bool>) bool {
-	match typeof(t) {
-		*types.Alias => {
-			if val Some(writing) = on.get(t) {
-				return writing;
-			}
-			on[t] = true;
-			if aliasLoops(t.rhs, on) {
-				return true;
-			}
-			on[t] = false;
-			return false;
-		}
-		*types.Pointer => return aliasLoops(t.elem, on),
-		*types.Slice => return aliasLoops(t.elem, on),
-		*types.Array => return aliasLoops(t.elem, on),
-		*types.Chan => return aliasLoops(t.elem, on),
-		*types.MapType => return aliasLoops(t.key, on) || aliasLoops(t.elem, on),
-		*types.Tuple => return t.elems.any(e => aliasLoops(e, on)),
-		*types.Union => return t.members.any(m => aliasLoops(m, on)),
-		*types.Signature => return t.params.any(v => aliasLoops(v.typ, on)) || t.results.any(v => aliasLoops(v.typ, on)),
-		*types.Named => return t.targs.any(x => aliasLoops(x, on)),
-		_ => {},
-	}
-	return false;
-}
-
 // aliasReaches reports whether writing the type t out comes to the
 // alias target. (A defined type is written by its name, with its type
 // arguments.)
@@ -162,88 +130,109 @@ fn aliasReaches(t: types.Type, target: *types.Alias, seen: Map<*types.Alias, boo
 		*types.Tuple => return t.elems.any(e => aliasReaches(e, target, seen)),
 		*types.Union => return t.members.any(m => aliasReaches(m, target, seen)),
 		*types.Signature => return t.params.any(v => aliasReaches(v.typ, target, seen)) || t.results.any(v => aliasReaches(v.typ, target, seen)),
+		*types.Struct => return t.fields.any(f => aliasReaches(f.typ, target, seen)),
+		*types.Interface => return t.methods.any(m => aliasReaches(m.sig, target, seen)) || t.embeddeds.any(e => aliasReaches(e, target, seen)) || t.terms.any(x => aliasReaches(x.typ, target, seen)),
 		*types.Named => return t.targs.any(x => aliasReaches(x, target, seen)),
 		_ => {},
 	}
 	return false;
 }
 
-// A CycleFinder walks the types a type holds by value, depth first.
+// A CycleStep is a type on the way of a CycleFinder, and the part of it
+// that the way goes on through.
+struct CycleStep {
+	obj: *types.TypeName,
+	variant: ?*types.Variant, // of an enum
+	first: bool,              // it is the enum's first
+	field: ?*types.Var,       // the variant's
+}
+
+// A CycleFinder walks the types a type holds by value, depth first, and
+// breaks the cycles it finds. A cycle that goes through a variant of an
+// enum, but its first, is broken without a word: the variant is stored
+// apart, behind a pointer (Add(Expr, Expr)). It is no matter whether the
+// variant holds the enum itself or a struct that holds it, nor at which
+// type of the cycle the walk begins.
 struct CycleFinder {
 	c: *Checker,
-	path: List<*types.TypeName>,
+	path: List<CycleStep>,
 	done: Map<*types.TypeName, bool>,
+	// again is set when a variant was stored apart that isn't where the
+	// cycle closed: another way round may still be there.
+	again: bool,
+	// passed says which type parameters are held by value by the type
+	// they are a parameter of; cut is set when the answer to that was
+	// asked for while it was looked for.
+	passed: Map<*types.TypeParam, bool>,
+	cut: bool,
 }
 
 impl CycleFinder {
+	// run breaks the cycles that types are in.
+	fn run(&self, roots: List<*types.Named>) {
+		for {
+			self.again = false;
+			self.done = {};
+			for n in roots {
+				self.from(n);
+			}
+			if !self.again {
+				return;
+			}
+		}
+	}
+
 	// from walks the types the defined type n holds, breaking the cycles
 	// back to the types on the path.
 	fn from(&self, n: *types.Named) {
 		val origin = n.origin ?? n;
 		val obj = origin.obj;
-		if self.done.get(obj).unwrap(false) || self.path.any(p => p == obj) || !self.own(obj) {
+		if self.done.get(obj).unwrap(false) || self.path.any(p => p.obj == obj) || !self.own(obj) {
 			return;
 		}
-		self.path.push(obj);
+		val at = len(self.path);
+		self.path.push(CycleStep(obj: obj, variant: None, first: false, field: None));
 		if val Some(u) = origin.under {
+			// (Two types may have one record here, type A B: what is wrong
+			// is taken out of it where it is, and not written back.)
 			match typeof(u) {
 				*types.Struct => {
 					for f in u.fields {
-						if self.holds(f.typ) {
+						if self.closes(f.typ) {
 							self.report(obj);
 							f.typ = types.Invalid;
 						}
 					}
 				}
 				*types.Array => {
-					if self.holds(u.elem) {
+					if self.closes(u.elem) {
 						self.report(obj);
 						u.elem = types.Invalid;
 					}
 				}
-				*types.Tuple => {
-					if u.elems.any(e => self.holds(e)) {
-						self.report(obj);
-						u.elems = u.elems.map(e => if self.holds(e) { types.Invalid } else { e }).collect();
-					}
-				}
-				*types.Union => {
-					// (Each member is stored in the union itself.)
-					if u.members.any(m => self.holds(m)) {
-						self.report(obj);
-						u.members = u.members.map(m => if self.holds(m) { types.Invalid } else { m }).collect();
-					}
-				}
+				*types.Tuple => self.parts(obj, u.elems),
+				// (Each member is stored in the union itself.)
+				*types.Union => self.parts(obj, u.members),
 				*types.Enum => {
-					// A variant that holds its enum is stored apart, behind a
-					// pointer (Add(Expr, Expr)), unless it is the first: the
-					// zero value, the first variant with a zero payload, would
-					// never end.
 					for i, v in u.variants {
-						if v.fields.any(f => self.holds(f.typ)) {
-							if i == 0 {
-								self.c.diags.push(Diagnostic(pos: obj.pos, msg: `invalid recursive type ${obj.name}: its first variant, ${v.name}, holds a ${obj.name}, so its zero value would never end; put a variant without one first`, warning: false));
-								for f in v.fields {
-									if self.holds(f.typ) {
-										f.typ = types.Invalid;
-									}
-								}
-							} else {
-								v.boxed = true;
+						for f in v.fields {
+							if v.boxed {
+								break;
+							}
+							self.path[at] = CycleStep(obj: obj, variant: Some(v), first: i == 0, field: Some(f));
+							if self.closes(f.typ) {
+								self.firstVariant(at);
 							}
 						}
 					}
 				}
 				*types.Interface => {
-					var kept: List<types.Type>;
-					for e in u.embeddeds {
-						if self.holds(e) {
+					for e in u.embeddeds.concat() {
+						if self.back(e) >= 0 {
 							self.report(obj);
-						} else {
-							kept.push(e);
+							u.embeddeds = u.embeddeds.filter(x => x != e).collect();
 						}
 					}
-					u.embeddeds = kept;
 				}
 				_ => {},
 			}
@@ -252,68 +241,160 @@ impl CycleFinder {
 		self.done[obj] = true;
 	}
 
-	// holds reports whether a value of type t holds (or, an interface,
-	// embeds) a type on the path, walking on from the defined types it
-	// holds.
-	fn holds(&self, t: types.Type) bool {
+	// parts walks the parts of the tuple or union obj is.
+	fn parts(&self, obj: *types.TypeName, ts: List<types.Type>) {
+		var said = false;
+		for i, t in ts {
+			if self.closes(t) {
+				if !said {
+					self.report(obj);
+				}
+				said = true;
+				ts[i] = types.Invalid;
+			}
+		}
+	}
+
+	// closes reports whether a value of type t, which the last type of the
+	// path holds, holds one of a type on the path, and nothing on the way
+	// from that to here could be stored apart.
+	fn closes(&self, t: types.Type) bool {
+		val k = self.back(t);
+		if k < 0 {
+			return false;
+		}
+		for var j = len(self.path) - 1; j >= k; j-- {
+			if val Some(v) = self.path[j].variant {
+				if !self.path[j].first {
+					v.boxed = true;
+					self.passed = {};
+					if j < len(self.path) - 1 {
+						self.again = true;
+					}
+					return false;
+				}
+			}
+		}
+		// An enum whose first variant holds it: said of the enum, and
+		// broken there. (The caller does it for the last type.)
+		if self.path[len(self.path) - 1].variant.isSome() {
+			return true;
+		}
+		for var j = len(self.path) - 2; j >= k; j-- {
+			if self.path[j].variant.isSome() {
+				self.firstVariant(j);
+				return false;
+			}
+		}
+		return true;
+	}
+
+	// firstVariant reports the enum at the place at of the path, whose
+	// first variant holds it: the enum's zero value, the first variant
+	// with a zero payload, would never end.
+	fn firstVariant(&self, at: int) {
+		val s = self.path[at];
+		val v = must(s.variant);
+		self.c.diags.push(Diagnostic(pos: s.obj.pos, msg: `invalid recursive type ${s.obj.name}: its first variant, ${v.name}, holds a ${s.obj.name}, so its zero value would never end; put a variant without one first`, warning: false));
+		if val Some(f) = s.field {
+			f.typ = types.Invalid;
+		}
+	}
+
+	// back returns the place in the path of a type that a value of type t
+	// holds (or t, an interface, embeds), and -1 if it holds none: walking
+	// on from the defined types it holds.
+	fn back(&self, t: types.Type) int {
 		match typeof(t) {
 			*types.Named => {
-				val obj = (t.origin ?? t).obj;
-				if self.path.any(p => p == obj) {
-					return true;
+				val origin = t.origin ?? t;
+				if val Some(i) = self.path.findIndex(p => p.obj == origin.obj) {
+					return i;
 				}
 				self.from(t);
 				// An instance holds what its type arguments put in it by value
 				// (Option<Expr> holds an Expr).
-				if val Some(o) = t.origin {
-					if len(t.targs) > 0 && t.targs.any(a => self.holds(a)) {
-						return self.holdsIn(t.underlying(), o.underlying());
+				for i, a in t.targs {
+					val k = self.back(a);
+					if k >= 0 && i < len(origin.tparams) && self.passes(origin, origin.tparams[i], []) {
+						return k;
+					}
+				}
+				return -1;
+			}
+			*types.Alias => return self.back(t.rhs),
+			*types.Array => return self.back(t.elem),
+			*types.Tuple => return self.backOf(t.elems),
+			*types.Union => return self.backOf(t.members),
+			*types.Struct => return self.backOf(t.fields.map(f => f.typ).collect()),
+			_ => {},
+		}
+		return -1;
+	}
+
+	fn backOf(&self, ts: List<types.Type>) int {
+		for t in ts {
+			val k = self.back(t);
+			if k >= 0 {
+				return k;
+			}
+		}
+		return -1;
+	}
+
+	// passes reports whether the generic type n holds a value of its type
+	// parameter p: by its declaration, as the fields of one instance may
+	// be of a larger one, and so on. open holds the parameters this is
+	// being asked of.
+	fn passes(&self, n: *types.Named, p: *types.TypeParam, open: List<*types.TypeParam>) bool {
+		if val Some(known) = self.passed.get(p) {
+			return known;
+		}
+		if open.any(q => q == p) {
+			self.cut = true;
+			return false;
+		}
+		val u = match n.under {
+			Some(u) => u,
+			None => return false,
+		};
+		val within = append(open.concat(), p);
+		val outer = self.cut;
+		self.cut = false;
+		// (A variant that is stored apart holds nothing.)
+		val r = if val e, ok = u.(*types.Enum); ok {
+			e.variants.any(v => !v.boxed && v.fields.any(f => self.puts(f.typ, p, within)))
+		} else {
+			self.puts(u, p, within)
+		};
+		if r || !self.cut {
+			self.passed[p] = r;
+		}
+		self.cut = self.cut || outer;
+		return r;
+	}
+
+	// puts reports whether a value of type t, a part of a generic type,
+	// holds one of its type parameter p.
+	fn puts(&self, t: types.Type, p: *types.TypeParam, open: List<*types.TypeParam>) bool {
+		match typeof(t) {
+			*types.TypeParam => return t == p,
+			*types.Alias => return self.puts(t.rhs, p, open),
+			*types.Array => return self.puts(t.elem, p, open),
+			*types.Tuple => return t.elems.any(e => self.puts(e, p, open)),
+			*types.Union => return t.members.any(m => self.puts(m, p, open)),
+			*types.Struct => return t.fields.any(f => self.puts(f.typ, p, open)),
+			*types.Named => {
+				val origin = t.origin ?? t;
+				for i, a in t.targs {
+					if i < len(origin.tparams) && self.puts(a, p, open) && self.passes(origin, origin.tparams[i], open) {
+						return true;
 					}
 				}
 				return false;
 			}
-			*types.Array => {
-				return self.holds(t.elem);
-			}
-			*types.Tuple => {
-				return t.elems.any(e => self.holds(e));
-			}
-			*types.Union => {
-				return t.members.any(m => self.holds(m));
-			}
-			*types.Struct => {
-				return t.fields.any(f => self.holds(f.typ));
-			}
-			_ => {},
+			_ => return false,
 		}
-		return false;
-	}
-
-	// holdsIn reports whether u, an instance's underlying type, holds a
-	// type on the path by value; gu is its generic type's (whose variants
-	// say which are stored apart).
-	fn holdsIn(&self, u: types.Type, gu: types.Type) bool {
-		match typeof(u) {
-			*types.Struct => {
-				return u.fields.any(f => self.holds(f.typ));
-			}
-			*types.Array => {
-				return self.holds(u.elem);
-			}
-			*types.Enum => {
-				for i, v in u.variants {
-					var boxed = false;
-					if val ge, ok = gu.(*types.Enum); ok && i < len(ge.variants) {
-						boxed = ge.variants[i].boxed;
-					}
-					if !boxed && v.fields.any(f => self.holds(f.typ)) {
-						return true;
-					}
-				}
-			}
-			_ => {},
-		}
-		return false;
 	}
 
 	// own reports whether the type is the package's.

@@ -14,6 +14,7 @@ import compiler.check;
 import compiler.cst;
 import compiler.internal.go.constant;
 import compiler.internal.pkgbits;
+import compiler.syntax;
 import compiler.types;
 
 impl B {
@@ -44,7 +45,12 @@ impl B {
 			},
 			Const(_) => {}, // constants: nothing to run
 			// Types: nothing to run (written where used, by name).
-			Type(_) | Struct(_) | Enum(_) | Interface(_) => {},
+			Struct(sd) => if val Some(tn) = sd.name().andThen(n => self.def(n)) {
+				if val st, ok = tn.objType().underlying().(*types.Struct); ok {
+					self.u.noteDefaults(st, sd, self.file);
+				}
+			},
+			Type(_) | Enum(_) | Interface(_) => {},
 			_ => self.fail(d.syntax(), "a local declaration"),
 		}
 	}
@@ -186,7 +192,7 @@ impl B {
 		var n = len(given);
 		for f in st.fields {
 			if val None = given.get(f.name) {
-				if self.u.fieldDefaults.get(origField(t, f)).isSome() || importedFieldDefault(t, f, self.w.x.cur).isSome() {
+				if self.fieldDefault(c.syntax(), t, f).isSome() {
 					n++;
 				}
 			}
@@ -202,21 +208,92 @@ impl B {
 						None => self.shorthandArg(a.syntax(), must(a.label()), f.typ),
 					}
 				},
-				None => if val Some((dv, file)) = self.u.fieldDefaults.get(origField(t, f)) {
+				None => if val Some(write) = self.fieldDefault(c.syntax(), t, f) {
 					self.posOf(c.syntax());
 					self.w.e.int(i);
-					val saved = self.file;
-					self.file = file;
-					self.convExpr(Some(f.typ), dv, true);
-					self.file = saved;
-				} else if val Some(o) = importedFieldDefault(t, f, self.w.x.cur) {
-					// Another package's struct: its GlossFieldDefault_T_f.
-					self.posOf(c.syntax());
-					self.w.e.int(i);
-					self.importedDefault(o, f.typ, c.syntax());
+					write();
 				},
 			}
 		}
+	}
+
+	// fieldDefault returns what writes the default value of the field f of
+	// the struct type t, for a value of t at at that leaves f out, if f is
+	// declared with one.
+	fn fieldDefault(&self, at: cst.Node, t: types.Type, f: *types.Var) ?fn() {
+		if val Some((dv, file)) = self.u.fieldDefaults.get(origField(t, f)) {
+			return Some(() => self.defaultValue(f.typ, dv, file));
+		}
+		// Another package's struct: its GlossFieldDefault_T_f.
+		if val Some(o) = importedFieldDefault(t, f, self.w.x.cur) {
+			return Some(() => self.importedDefault(o, f.typ, at));
+		}
+		return None;
+	}
+
+	// defaultValue writes dv, the default value written in the given file
+	// for a field or a parameter of type t. One that takes statements (a
+	// match) is the body of a function, which is called: they can't go
+	// before the statement of the construction or call, whose they aren't.
+	fn defaultValue(&self, t: types.Type, dv: ast.Expr, file: int) {
+		val savedFile = self.file;
+		val savedMemo = self.hoistMemo;
+		self.file = file;
+		self.hoistMemo = {};
+		if self.needsHoist(dv.syntax()) {
+			self.w.e.code(exprCall);
+			self.w.e.bool(false); // not a method
+			self.w.e.bool(false); // not an instance
+			self.valueFuncLit(t, dv);
+			self.posOf(dv.syntax());
+			self.w.e.sync(pkgbits.syncMultiExpr);
+			self.w.e.bool(false);
+			self.w.e.len(0);
+			self.w.e.bool(false); // no ...
+		} else {
+			self.convExpr(Some(t), dv, true);
+		}
+		self.hoistMemo = savedMemo;
+		self.file = savedFile;
+	}
+
+	// valueFuncLit writes fn() t { return v }.
+	fn valueFuncLit(&self, t: types.Type, v: ast.Expr) {
+		val at = v.syntax();
+		val sig = &types.Signature(results: [&types.Var(name: "", typ: t, pkg: Some(self.w.x.cur))]);
+		val w = self.w.x.w(pkgbits.sectionBody, pkgbits.syncFuncBody, self.w.dict);
+		w.fallback = self.u.info.files[self.file].pos(at.start());
+		val b = &B(over: {}, hoistMemo: {}, w: w, u: self.u, file: self.file, sig: sig, locals: {}, closureVars: nil, temps: self.temps, subst: {}, lowered: {}, packing: None, pipe: None);
+		b.declareParams(sig);
+		w.e.bool(true);
+		b.returnValue(t, v);
+		val body = w.e.flush();
+		self.w.e.code(exprFuncLit);
+		self.w.e.sync(pkgbits.syncFuncLit);
+		self.posOf(at);
+		self.w.signature(sig);
+		self.w.e.bool(false);
+		self.w.e.len(len(b.closureVars));
+		for cv in b.closureVars {
+			self.pos(at.start());
+			self.useLocal(cv);
+		}
+		self.w.e.reloc(pkgbits.sectionBody, body);
+	}
+
+	// returnValue writes a function's statements: return v, as a t.
+	fn returnValue(&self, t: types.Type, v: ast.Expr) {
+		self.w.e.sync(pkgbits.syncStmts);
+		self.hoistIn(v);
+		self.w.e.code(stmtReturn);
+		self.posOf(v.syntax());
+		self.w.e.sync(pkgbits.syncMultiExpr);
+		self.w.e.bool(false);
+		self.w.e.len(1);
+		self.convExpr(Some(t), v, true);
+		self.w.e.code(stmtEnd);
+		self.w.e.sync(pkgbits.syncStmtsEnd);
+		self.pos(v.syntax().end() - 1);
 	}
 
 	// preludeVariant returns the variant that Some(x), Ok(x) or Err(e)
@@ -340,17 +417,7 @@ impl B {
 			val base = must(f.base());
 			// (T.m(x): a method expression called, not a method call.)
 			if !self.isPkgName(base) && (self.placeholder(base).isSome() || self.tv(base).mode != check.Mode.TypeExpr) {
-				var sel = types.lookup(self.recvType(base), must(f.field()).text());
-				// x.next() calls the method next beside a field next, as
-				// checking resolved it.
-				if inParens {
-				} else if val FieldSel(fld, vp) = sel {
-					if val Some(mo) = types.methodOf(self.recvType(base), must(f.field()).text()) {
-						if mo.pub_ && !fld.pub_ || !isFuncType(fld.typ) {
-							sel = types.Selection.MethodSel(mo, vp);
-						}
-					}
-				}
+				val sel = types.chosen(self.recvType(base), must(f.field()).text(), !inParens);
 				if val MethodSel(m, _) = sel {
 					self.w.e.bool(true); // a method call
 					self.methodCallee(f, base, m, self.ownArgs(m, callee.syntax(), c.syntax()));
@@ -370,7 +437,7 @@ impl B {
 				if val Some(base) = bf.base() {
 					// (T.m<A>(x): a method expression called.)
 					if !self.isPkgName(base) && (self.placeholder(base).isSome() || self.tv(base).mode != check.Mode.TypeExpr) {
-						if val MethodSel(m, _) = types.lookup(self.recvType(base), must(bf.field()).text()) {
+						if val MethodSel(m, _) = types.chosen(self.recvType(base), must(bf.field()).text(), true) {
 							self.w.e.bool(true); // a method call
 							self.methodCallee(bf, base, m, self.ownArgs(m, inst.syntax(), c.syntax()));
 							decl = Some(Callee(f: m, decl: self.declOf(m)));
@@ -406,34 +473,17 @@ impl B {
 		}
 		// f<T>(...): a generic function instantiated explicitly (zero<int>()).
 		if val TypeValue(te) = callee {
-			if val Some(ast.TypeRef.Name(nt)) = te.typ() {
-				val path = nt.path();
-				var found = self.use(path[0]);
-				// pkg.f<T>(...): the package's function.
-				if len(path) == 2 {
-					if val None = found {
-						found = self.u.info.files[self.file].scope.lookup(path[0].text());
-					}
-					if val Some(pn) = found {
-						if val p, isPkg = pn.(*types.PkgName); isPkg {
-							found = self.use(path[1]) ?? p.imported.scope.lookup(path[1].text());
-						}
-					}
+			if val Some(g) = self.namedFunc(te) {
+				var targs = self.u.info.instances.get(self.key(te.syntax())).unwrap(nil);
+				if len(targs) < len(g.sig.tparams) {
+					targs = targs.concat(self.u.info.instances.get(self.key(c.syntax())).unwrap(nil));
 				}
-				if val Some(o) = found {
-					if val g, ok = o.(*types.Func); ok && len(g.sig.tparams) > 0 {
-						var targs = self.u.info.instances.get(self.key(te.syntax())).unwrap(nil);
-						if len(targs) < len(g.sig.tparams) {
-							targs = targs.concat(self.u.info.instances.get(self.key(c.syntax())).unwrap(nil));
-						}
-						self.w.e.bool(false); // not a method call
-						self.w.e.bool(true); // an instance
-						self.posOf(callee.syntax());
-						self.funcInst(g, targs);
-						decl = Some(Callee(f: g, decl: self.declOf(g)));
-						written = true;
-					}
-				}
+				self.w.e.bool(false); // not a method call
+				self.w.e.bool(true); // an instance
+				self.posOf(callee.syntax());
+				self.funcInst(g, targs);
+				decl = Some(Callee(f: g, decl: self.declOf(g)));
+				written = true;
 			}
 		}
 		if !written {
@@ -480,6 +530,35 @@ impl B {
 			callSig = types.Subst(params: sig.tparams, args: self.instanceOf(c.syntax())).signature(sig);
 		}
 		self.args(c, callSig, decl);
+	}
+
+	// namedFunc returns the generic function that f<T> or pkg.f<T>, read as
+	// a type, names.
+	fn namedFunc(&self, te: ast.TypeExpr) ?*types.Func {
+		if val Some(ast.TypeRef.Name(nt)) = te.typ() {
+			val path = nt.path();
+			if len(path) == 0 {
+				return None;
+			}
+			var found = self.use(path[0]);
+			// pkg.f<T>: the package's function.
+			if len(path) == 2 {
+				if val None = found {
+					found = self.u.info.files[self.file].scope.lookup(path[0].text());
+				}
+				if val Some(pn) = found {
+					if val p, isPkg = pn.(*types.PkgName); isPkg {
+						found = self.use(path[1]) ?? p.imported.scope.lookup(path[1].text());
+					}
+				}
+			}
+			if val Some(o) = found {
+				if val g, ok = o.(*types.Func); ok && len(g.sig.tparams) > 0 {
+					return Some(g);
+				}
+			}
+		}
+		return None;
 	}
 
 	// instanceOf returns the type arguments checking inferred at n.
@@ -704,10 +783,7 @@ impl B {
 								return;
 							}
 						}
-						val saved = self.file;
-						self.file = file;
-						self.convExpr(Some(p.typ), dv, true);
-						self.file = saved;
+						self.defaultValue(p.typ, dv, file);
 						return;
 					}
 				}
@@ -1592,16 +1668,34 @@ impl B {
 				}
 				*types.Struct => {
 					var labeled = entries.any(en => en.label().isSome());
+					// The fields left out that have a default value.
+					var left: List<(int, fn())> = [];
+					for i, f in u.fields {
+						val given = if labeled { entries.any(en => u.field(must(en.label()).text()) == Some(f)) } else { i < len(entries) };
+						if !given {
+							if val Some(write) = self.fieldDefault(o.syntax(), lt, f) {
+								left.push((i, write));
+							}
+						}
+					}
 					if !labeled {
-						self.w.e.int(len(entries));
+						self.w.e.int(if len(left) > 0 { -(len(entries) + len(left)) } else { len(entries) });
 						for i, en in entries {
 							val v = must(en.value());
 							self.posOf(v.syntax());
+							if len(left) > 0 {
+								self.w.e.int(i);
+							}
 							self.convExpr(Some(u.fields[i].typ), v, true);
+						}
+						for l in left {
+							self.posOf(o.syntax());
+							self.w.e.int(l.0);
+							l.1();
 						}
 						return;
 					}
-					self.w.e.int(-len(entries));
+					self.w.e.int(-(len(entries) + len(left)));
 					for en in entries {
 						val name = must(en.label()).text();
 						var idx = -1;
@@ -1626,6 +1720,11 @@ impl B {
 						self.posOf(en.syntax());
 						self.w.e.int(idx);
 						self.convExpr(Some(u.fields[idx].typ), must(en.value()), true);
+					}
+					for l in left {
+						self.posOf(o.syntax());
+						self.w.e.int(l.0);
+						l.1();
 					}
 				}
 				*types.Slice => self.keyedElems(entries, u.elem),
@@ -1725,6 +1824,9 @@ impl B {
 			None => {
 				val v = must(value);
 				w.e.sync(pkgbits.syncStmts);
+				if strings.contains(v.syntax().text(), "context") && b.assignsContext(v.syntax()) {
+					b.saveContext(v.syntax());
+				}
 				if b.voidArrow && b.tv(v).mode == check.Mode.NoValue {
 					// v => work(v) as a fn(T) void: work(v); return void().
 					b.exprStatement(v);
@@ -1961,12 +2063,7 @@ impl B {
 	fn templateLit(&self, t: cst.Node, parts: List<cst.SyntaxToken>, values: List<ast.Expr>) {
 		var pieces: List<fn()> = nil;
 		for i, p in parts {
-			var text = p.text();
-			text = strings.trimPrefix(text, "`");
-			text = strings.trimPrefix(text, "}");
-			text = strings.trimSuffix(text, "`");
-			text = strings.trimSuffix(text, "${");
-			text = strings.replaceAll(text, "\\${", "${"); // \${: a $ written as such
+			val text = syntax.templateText(p.kind(), p.text());
 			if text != "" || len(values) == 0 {
 				val s = text;
 				pieces.push(() => {
@@ -2173,6 +2270,8 @@ impl B {
 			callee = must(c.callee());
 			extra = c.args();
 		}
+		// (x |> (b.f) calls the function in the field f, not the method f.)
+		val inParens = callee.syntax().kind() == cst.NodeKind.ParenExpr;
 		callee = ast.unparen(callee);
 		val ctv = self.tv(callee);
 		if ctv.mode == check.Mode.TypeExpr {
@@ -2214,7 +2313,7 @@ impl B {
 			if cobj.isNone() && ext.isNone() {
 				if val Some(base) = f.base() {
 					if !self.isPkgName(base) && self.tv(base).mode != check.Mode.TypeExpr {
-						if val MethodSel(m, _) = types.lookup(self.recvType(base), must(f.field()).text()) {
+						if val MethodSel(m, _) = types.chosen(self.recvType(base), must(f.field()).text(), !inParens) {
 							calleeFn = Some(m);
 							method = Some((f, base));
 						}
@@ -2323,7 +2422,7 @@ impl B {
 			val base = must(f.base());
 			if val Some(_) = self.placeholder(base) {
 				val rt = self.recvType(base);
-				if val MethodSel(m, _) = types.lookup(rt, must(f.field()).text()) {
+				if val MethodSel(m, _) = types.chosen(rt, must(f.field()).text(), true) {
 					var sig = m.sig;
 					var t = rt;
 					if val p, ok = t.(*types.Pointer); ok {
@@ -2348,6 +2447,19 @@ struct SpreadElem {
 	value: ast.Expr,
 }
 
+// spreadStruct is the struct whose fields ...v gives, v of type t: a
+// struct, or a pointer to one.
+fn spreadStruct(t: types.Type) ?*types.Struct {
+	var vt = t;
+	if val p, ok = vt.underlying().(*types.Pointer); ok {
+		vt = p.elem;
+	}
+	if val s, ok = vt.underlying().(*types.Struct); ok {
+		return Some(s);
+	}
+	return None;
+}
+
 impl B {
 	// spreadLit writes T(...s, f: v) or {...s, f: v}: each field from the
 	// last element providing it (a spread source with a field of its name,
@@ -2357,26 +2469,30 @@ impl B {
 		self.w.e.sync(pkgbits.syncCompLit);
 		self.posOf(at);
 		self.w.typ(t);
-		self.w.e.len(len(elems));
+		// The fields that no element provides have their default values.
+		val left = st.fields.filter(f => !elems.any(e => e.name == f.name || e.spread && spreadStruct(self.typeOf(e.value)).andThen(s => s.field(f.name)).isSome())).collect();
+		var defaults: List<(*types.Var, fn())> = [];
+		for f in left {
+			if val Some(write) = self.fieldDefault(at, t, f) {
+				defaults.push((f, write));
+			}
+		}
+		self.w.e.len(len(elems) + len(defaults));
 		var srcStructs: List<?*types.Struct>;
 		for e in elems {
 			self.posOf(e.value.syntax());
 			if e.spread {
 				self.expr(e.value);
-				var ss = Option<*types.Struct>.None;
-				var vt = self.typeOf(e.value);
-				if val p, ok = vt.underlying().(*types.Pointer); ok {
-					vt = p.elem;
-				}
-				if val s, ok = vt.underlying().(*types.Struct); ok {
-					ss = Some(s);
-				}
-				srcStructs.push(ss);
+				srcStructs.push(spreadStruct(self.typeOf(e.value)));
 			} else {
 				val f = must(st.field(e.name));
 				self.convExpr(Some(f.typ), e.value, true);
 				srcStructs.push(None);
 			}
+		}
+		for d in defaults {
+			self.posOf(at);
+			d.1();
 		}
 		struct Pick {
 			index: int,
@@ -2395,6 +2511,11 @@ impl B {
 					}
 				} else if e.name == f.name {
 					pick = Some(Pick(index: i, elem: j, src: None));
+				}
+			}
+			for j, d in defaults {
+				if d.0 == f {
+					pick = Some(Pick(index: i, elem: len(elems) + j, src: None));
 				}
 			}
 			if val Some(p) = pick {
@@ -2470,13 +2591,6 @@ impl B {
 	}
 }
 
-fn isFuncType(t: types.Type) bool {
-	if val _, ok = t.underlying().(*types.Signature); ok {
-		return true;
-	}
-	return false;
-}
-
 // isSpreadValue reports whether a is ...v.
 fn isSpreadValue(a: ast.Arg) bool {
 	if val Some(ast.Expr.Spread(_)) = a.value() {
@@ -2512,7 +2626,7 @@ fn isLocalGeneric(m: *types.Func) bool {
 // sameFirstFold reports whether a and b differ at most in the case of
 // their first letters (a Go field New, labeled new).
 fn sameFirstFold(a: string, b: string) bool {
-	return len(a) == len(b) && len(a) > 0 && strings.equalFold(a[:1], b[:1]) && a[1:] == b[1:];
+	return len(a) == len(b) && len(a) > 0 && (a == b || types.flipCase(a) == b);
 }
 
 // embedPath returns the indices of the embedded fields through which t

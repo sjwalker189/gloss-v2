@@ -153,13 +153,6 @@ The pages of this chapter say where an entry stands and what it is made of. Whic
 
 The names and parameters of `map`, `push` and the others are in the source of the prelude, `prelude/lib`. It is a package like any other and has to be read first, by [[3.4]] or from its source.
 
-## A fault
-
-{{check methods-faults}}
-| What is right | A program | What the compiler does |
-| --- | --- | --- |
-| The name of a constant in a pattern has the mode `Constant` and the value, in the body of a method too. The compiler has not worked the constant out yet when it checks the methods. So it does not see that the number is too large either: this `match` gives 1 for the `u8` 44 | `struct S {} impl S { fn m(self, n: u8) int { match n { K => 1, _ => 0 } } } const K = 300;` | `types VariantPat K -> Value u8` |
-
 ## How to test your own
 
 Write a line for each entry in the form above, for a program that you have, and compare with these pages. The order of work is: `defs` and `uses` first, since a wrong object makes everything after it wrong; then `types`; then the small tables. For a name that you have in the wrong table, look for its row above.

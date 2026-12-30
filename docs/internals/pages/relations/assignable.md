@@ -158,6 +158,15 @@ constant(v, t):
         if ms = [] and not legacy:
             return no + ": " + text(t)
                 + " may be any type"
+    if v.kind = UntypedNil and ms /= []:
+        for m in ms:
+            if assignable(v, m) /= ok:
+                return "nil is not "
+                    + "a value of "
+                    + text(t)
+                    + ", which may be "
+                    + text(m)
+        return ok
     if v.kind = UntypedNil:
         return nilTo(t)
     if tu is Basic:
@@ -247,10 +256,10 @@ nilTo(t):
 | `untyped nil` | `int \| nil` | yes |
 | `untyped nil` | `int \| string` | nil is not a value of int \| string |
 | `untyped nil` | `*Point` | nil is not a value of `*Point`: pointers are never nil; an absent one is `?*Point` |
-| `untyped nil` | `U` | nil is not a value of U |
-| `untyped nil` | `N` | yes |
+| `untyped nil` | `U` | nil is not a value of U, which may be string |
+| `untyped nil` | `N` | nil is not a value of N, which may be int |
 
-A `nil` is the empty list, the empty map, the interface with nothing in it, the function that is not there. It is `None` for an `Option`. For a type parameter the answer comes from the underlying type of its constraint, and the last row shows what is wrong with that. The constraint `~int | ~f64` is a record of the kind `Interface`, so `nil` is taken for a value of `N`, which is an `int` or an `f64`. This is a fault. The program compiles, and the `nil` is a 0. An implementation should ask each type of `members`, as it does for the other constants.
+A `nil` is the empty list, the empty map, the interface with nothing in it, the function that is not there. It is `None` for an `Option`. For a type parameter each type that its constraint lists is asked, as for the other constants. To ask the underlying type of the constraint would be wrong: `~int | ~f64` is a record of the kind `Interface`, and `nil` would be a value of `N`, which is an `int` or an `f64`.
 
 ## What happens before and after
 
