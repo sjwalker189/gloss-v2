@@ -107,8 +107,12 @@ impl B {
 	}
 
 	// appendRuns writes runs[0..=k] of spreadList: runs[0] as a slice
-	// literal, and each later one appended.
-	fn appendRuns(&self, at: cst.Node, t: types.Type, elem: types.Type, runs: List<List<ast.Expr>>, spreads: List<bool>, k: int) {
+	// literal (or base, if there is one), and each later one appended.
+	fn appendRuns(&self, at: cst.Node, t: types.Type, elem: types.Type, runs: List<List<ast.Expr>>, spreads: List<bool>, k: int, base: ?ast.Expr = None) {
+		if k == 0 && base.isSome() {
+			self.convExpr(Some(t), must(base), true);
+			return;
+		}
 		if k == 0 {
 			self.w.e.code(exprCompLit);
 			self.w.e.sync(pkgbits.syncCompLit);
@@ -129,7 +133,7 @@ impl B {
 		self.w.e.sync(pkgbits.syncMultiExpr);
 		self.w.e.bool(false); // N:N
 		self.w.e.len(1 + len(runs[k]));
-		self.appendRuns(at, t, elem, runs, spreads, k - 1);
+		self.appendRuns(at, t, elem, runs, spreads, k - 1, base);
 		for e in runs[k] {
 			if spreads[k] {
 				self.convExpr(None, e, true);
@@ -154,9 +158,10 @@ impl B {
 				var elems: List<SpreadElem>;
 				for b in args {
 					match b.value() {
-						Some(Spread(sp)) => elems.push(SpreadElem(spread: true, name: "", value: must(sp.value()))),
-						Some(v) => elems.push(SpreadElem(spread: false, name: must(b.label()).text(), value: v)),
-						None => {},
+						Some(Spread(sp)) => elems.push(SpreadElem(spread: true, name: "", value: sp.value())),
+						Some(v) => elems.push(SpreadElem(spread: false, name: givenField(st, must(b.label()).text()), value: Some(v))),
+						// (:x: no expression, but the name's token.)
+						None => elems.push(SpreadElem(spread: false, name: givenField(st, must(b.label()).text()), short: b.label())),
 					}
 				}
 				self.spreadLit(c.syntax(), t, st, elems);
@@ -179,14 +184,7 @@ impl B {
 		var given: Map<string, ast.Arg> = {};
 		for a in args {
 			if val Some(l) = a.label() {
-				// new: sets a Go struct's New; type: a field type_.
-				var name = l.text();
-				if val Some(f) = st.fields.find(f => f.name == name) ?? st.fields.find(f => sameFirstFold(f.name, name) || f.name == name + "_") ?? st.field(name) {
-					name = f.name;
-				} else {
-					self.fail(a.syntax(), "a construction's field checking didn't resolve");
-				}
-				given[name] = a;
+				given[givenField(st, l.text())] = a;
 			}
 		}
 		var n = len(given);
@@ -387,11 +385,11 @@ impl B {
 		if val Some(vu) = self.variantOf(callee) {
 			// The variant's type is the call's: its type arguments are
 			// inferred.
-			self.variantLit(c.at, VariantUse(enumType: c.typ, index: vu.index), c.args);
+			self.variantLit(c.at, VariantUse(enumType: c.typ, index: vu.index), c.args, c.piped);
 			return;
 		}
 		if val Some(vu) = self.preludeVariant(c, callee) {
-			self.variantLit(c.at, vu, c.args);
+			self.variantLit(c.at, vu, c.args, c.piped);
 			return;
 		}
 		val sig, isSig = ctv.typ.underlying().(*types.Signature);
@@ -642,9 +640,6 @@ impl B {
 		if tailList && anySpread {
 			self.fail(c.at, "a spread tuple with a spread list");
 		}
-		if anySpread && recv.isSome() {
-			self.fail(c.at, "a spread tuple in a call of an extension method");
-		}
 		if anySpread {
 			if len(labeled) > 0 || len(shorthand) > 0 {
 				self.fail(c.at, "a spread tuple with labeled arguments");
@@ -655,25 +650,33 @@ impl B {
 					return Some(must(sliceElemOf(params[len(params) - 1].typ)));
 				}
 				return Some(params[i].typ);
-			}, positional, spreads);
+			}, positional, spreads, recv);
 			self.w.e.bool(hasDots);
 			return;
 		}
 		val missingVoid = !sig.variadic && len(positional) < len(params) && params[len(positional):].concat().all(p => isVoid(p.typ));
-		if !tailList && len(labeled) == 0 && len(shorthand) == 0 && !params.any(p => p.hasDefault) && !missingVoid && recv.isNone() {
-			val dst = (i: int) => {
-				if sig.variadic && !hasDots && i >= len(params) - 1 {
-					return Some(must(sliceElemOf(params[len(params) - 1].typ)));
-				}
-				return Some(params[i].typ);
-			};
-			if c.piped {
-				// (What is piped is one value, whatever gives it.)
-				self.w.e.sync(pkgbits.syncMultiExpr);
-				self.oneByOne(dst, positional);
-			} else {
-				self.multiExpr(c.at, dst, positional, if sig.variadic { -1 } else { len(params) });
+		val dst = (i: int) => {
+			if sig.variadic && !hasDots && i >= len(params) - 1 {
+				return Some(must(sliceElemOf(params[len(params) - 1].typ)));
 			}
+			return Some(params[i].typ);
+		};
+		// f(g()): g's results are all the arguments, and no default is
+		// used beside them.
+		if len(params) > 1 && len(positional) == 1 && !c.piped && self.givesSeveral(positional[0]) {
+			if recv.isSome() {
+				self.w.e.sync(pkgbits.syncMultiExpr);
+				self.spreadExprs(c.at, dst, positional, [true], recv);
+			} else {
+				self.multiExpr(c.at, dst, positional, len(params));
+			}
+			self.w.e.bool(false);
+			return;
+		}
+		if !tailList && len(labeled) == 0 && len(shorthand) == 0 && !params.any(p => p.hasDefault) && !missingVoid && recv.isNone() {
+			// (Any other call of several results is one value, a tuple.)
+			self.w.e.sync(pkgbits.syncMultiExpr);
+			self.oneByOne(dst, positional);
 			self.w.e.bool(hasDots);
 			return;
 		}
@@ -1137,6 +1140,25 @@ impl B {
 			self.zeroValue(self.typeOf(ast.Expr.Call(c)), c.syntax());
 			return;
 		}
+		// append(xs, a, ...ys, b): as a list with spreads in it, added to xs.
+		if name == "append" && hasDots && len(values) > 2 {
+			var runs: List<List<ast.Expr>> = [[]];
+			var spreads: List<bool> = [false];
+			for a in c.args().skip(1) {
+				if val Some(Spread(sp)) = a.value() {
+					runs.push([must(sp.value())]);
+					spreads.push(true);
+				} else if len(runs) == 1 || spreads[len(spreads) - 1] {
+					runs.push([must(a.value())]);
+					spreads.push(false);
+				} else {
+					runs[len(runs) - 1].push(must(a.value()));
+				}
+			}
+			val t = self.typeOf(ast.Expr.Call(c));
+			self.appendRuns(c.syntax(), t, must(sliceElemOf(t)), runs, spreads, len(runs) - 1, Some(values[0]));
+			return;
+		}
 		// unsafe.Slice, String, StringData, SliceData, Add: unsafe's.
 		var unsafeObj = Option<types.Object>.None;
 		val calleeTok = match callee {
@@ -1428,6 +1450,16 @@ fn convertibleStruct(t: types.Type, st: *types.Struct) bool {
 }
 
 impl B {
+	// givesSeveral reports whether e is a call of which each result is an
+	// argument in f(e), as checking says (resultsAsArgs).
+	fn givesSeveral(&self, e: ast.Expr) bool {
+		if val Call(_) = e {
+			val _, ok = self.typeOf(e).(*types.Tuple);
+			return ok;
+		}
+		return false;
+	}
+
 	// convertsTo reports whether T(x), for a struct type t of the fields st,
 	// converts x, as checking decided: x is no value of T's one field.
 	fn convertsTo(&self, x: ast.Expr, t: types.Type, st: *types.Struct) bool {
@@ -1670,9 +1702,9 @@ impl B {
 				var elems: List<SpreadElem>;
 				for en in entries {
 					if en.isSpread() {
-						elems.push(SpreadElem(spread: true, name: "", value: must(en.value())));
+						elems.push(SpreadElem(spread: true, name: "", value: en.value()));
 					} else {
-						elems.push(SpreadElem(spread: false, name: must(en.label()).text(), value: must(en.value())));
+						elems.push(SpreadElem(spread: false, name: givenField(st, must(en.label()).text()), value: en.value()));
 					}
 				}
 				self.spreadLit(o.syntax(), lt, st, elems);
@@ -2359,7 +2391,14 @@ impl B {
 struct SpreadElem {
 	spread: bool,
 	name: string,
-	value: ast.Expr,
+	value: ?ast.Expr,
+	short: ?cst.SyntaxToken, // of :f
+}
+
+// givenField returns the name of st's field that the label name gives a
+// value to: new: sets a Go struct's New, type: a field type_.
+fn givenField(st: *types.Struct, name: string) string {
+	return (st.fields.find(f => f.name == name) ?? st.fields.find(f => sameFirstFold(f.name, name) || f.name == name + "_") ?? st.field(name)).expect("a construction's field").name;
 }
 
 // spreadStruct is the struct whose fields ...v gives, v of type t: a
@@ -2385,7 +2424,7 @@ impl B {
 		self.posOf(at);
 		self.w.typ(t);
 		// The fields that no element provides have their default values.
-		val left = st.fields.filter(f => !elems.any(e => e.name == f.name || e.spread && spreadStruct(self.typeOf(e.value)).andThen(s => s.field(f.name)).isSome())).collect();
+		val left = st.fields.filter(f => !elems.any(e => e.name == f.name || e.spread && spreadStruct(self.typeOf(must(e.value))).andThen(s => s.field(f.name)).isSome())).collect();
 		var defaults: List<(*types.Var, fn())> = [];
 		for f in left {
 			if val Some(write) = self.fieldDefault(at, t, f) {
@@ -2395,13 +2434,16 @@ impl B {
 		self.w.e.len(len(elems) + len(defaults));
 		var srcStructs: List<?*types.Struct>;
 		for e in elems {
-			self.posOf(e.value.syntax());
+			self.posOf(e.value.map(v => v.syntax()).unwrap(at));
 			if e.spread {
-				self.expr(e.value);
-				srcStructs.push(spreadStruct(self.typeOf(e.value)));
+				self.expr(must(e.value));
+				srcStructs.push(spreadStruct(self.typeOf(must(e.value))));
 			} else {
 				val f = must(st.field(e.name));
-				self.convExpr(Some(f.typ), e.value, true);
+				match e.value {
+					Some(v) => self.convExpr(Some(f.typ), v, true),
+					None => self.shorthandArg(at, must(e.short), f.typ),
+				}
 				srcStructs.push(None);
 			}
 		}

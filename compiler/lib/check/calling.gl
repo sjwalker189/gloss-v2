@@ -116,10 +116,9 @@ impl Checker {
 					self.error(c.at, self.opaqueMsg(x.typ, p, "it can't be called here: a for loop runs it"));
 					for a in c.args {
 						// (Nothing says what an arrow function's parameters are.)
-						if val Some(ast.Expr.Arrow(_)) = a.value.map(v => ast.unparen(v)) {
-							continue;
+						if !isArrowArg(a) {
+							self.look(a, None);
 						}
-						self.look(a, None);
 					}
 					return invalid();
 				}
@@ -275,7 +274,12 @@ impl Checker {
 		val place = "argument to " + c.name();
 		for k, a in c.args {
 			match argParam(c, sig, k) {
-				Some(t) => self.give(a, t, place, lookedAt(arrows, k)),
+				Some(t) => if a.behind && !(k == len(c.args) - 1 && sig.variadic && k >= n - 1) {
+					self.look(a, None);
+					self.error(a.at, dotsNowhere(a.at));
+				} else {
+					self.give(a, t, place, lookedAt(arrows, k));
+				},
 				None => {
 					self.error(a.at, `too many arguments in call: want ${n}`);
 					self.look(a, None);
@@ -568,12 +572,6 @@ impl Checker {
 			self.error(c.at, "a call spreads a tuple's elements or a list's, and this spreads both: take the tuple apart first (val a, b = t)");
 			return;
 		}
-		if val Some(f) = calledField(ast.unparen(c.callee)) {
-			if self.info.extSels.get(self.keyOf(f.syntax())).isSome() {
-				self.error(c.at, "a tuple isn't spread into the call of a method added to a type by an impl elsewhere: take the tuple apart first (val a, b = t)");
-				return;
-			}
-		}
 		val needed = if sig.variadic { len(sig.params) - 1 } else { len(sig.params) };
 		if k < needed {
 			var why = "";
@@ -611,7 +609,17 @@ impl Checker {
 		var at: List<int> = [];
 		val ps = self.pieces(c, sig, &at);
 		self.learnAll(sig, ps, m, hint);
-		val arrows = self.learnArrows(sig, ps, at, m);
+		val arrows = match self.learnArrows(c, sig, ps, at, m) {
+			Some(done) => done,
+			None => {
+				for a in c.args { // (reported)
+					if !isArrowArg(a) {
+						self.look(a, None);
+					}
+				}
+				return None;
+			},
+		};
 		// A type parameter of a parameter's type that no argument fixed.
 		var missing = sig.tparams.find(tp => m.get(tp).isNone() && sig.params.any(p => mentions(p.typ, tp)));
 		var why = " from the arguments: write the type arguments";
@@ -627,7 +635,7 @@ impl Checker {
 				if a.known.isSome() || a.value.isNone() {
 					self.look(a, None);
 				} else if lookedAt(arrows, k).isNone() {
-					if val ast.Expr.Arrow(_) = ast.unparen(must(a.value)) {
+					if isArrowArg(a) {
 						continue; // (Nothing says what its parameters are.)
 					}
 					val i = at.findIndex(j => j == k);
@@ -637,6 +645,16 @@ impl Checker {
 			return None;
 		}
 		val targs = knownArgs(sig.tparams, m);
+		if targs.any(t => holdsInvalid(t)) {
+			// (An argument is wrong, as [unknown] is, and nobody else can
+			// say what is meant.)
+			for k, a in c.args {
+				if lookedAt(arrows, k).isNone() {
+					self.look(a, None);
+				}
+			}
+			return None;
+		}
 		self.recordInstance(c.node, targs);
 		self.gives(c.node, sig.tparams, targs);
 		self.verifySig(c.node, sig, targs);
@@ -768,8 +786,9 @@ impl Checker {
 
 	// learnArrows checks the arrow functions among the pieces, with what m
 	// says of their parameters, and adds what their results say. It stops
-	// at one of which a parameter has no type yet.
-	fn learnArrows(&self, sig: *types.Signature, ps: List<Piece>, at: List<int>, m: Map<*types.TypeParam, types.Type>) List<(int, Operand)> {
+	// at one of which a parameter has no type yet. None: one has more
+	// parameters than it is passed values, which it has reported.
+	fn learnArrows(&self, c: Calling, sig: *types.Signature, ps: List<Piece>, at: List<int>, m: Map<*types.TypeParam, types.Type>) ?List<(int, Operand)> {
 		var done: List<(int, Operand)>;
 		for i, p in ps {
 			if p.known.isSome() || p.value.isNone() {
@@ -784,11 +803,19 @@ impl Checker {
 				val x = self.valueExpr(v, Some(partial));
 				done.push((at[i], x));
 				if x.isValid() {
+					if val f, ok = p.param.underlying().(*types.Signature); ok && len(a.params()) > len(f.params) {
+						if len(x.typ.(*types.Signature).results) > 0 {
+							unify(p.param, x.typ, m);
+						}
+						val want = types.Subst(params: sig.tparams, args: knownArgs(sig.tparams, m)).apply(p.param);
+						self.error(v.syntax(), self.cannotUse(x, want, v.syntax(), "cannot use", "argument to " + c.name()));
+						return None;
+					}
 					unify(p.param, x.typ, m);
 				}
 			}
 		}
-		return done;
+		return Some(done);
 	}
 
 	// peek returns the type of the value e, with the type hint expected of
@@ -895,6 +922,28 @@ fn lookedAt(arrows: List<(int, Operand)>, k: int) ?Operand {
 	return None;
 }
 
+// dotsNowhere is the error for the argument xs... or ...xs at n, where no
+// variadic parameter takes the list.
+fn dotsNowhere(n: cst.Node) string {
+	return `${strings.trimSpace(n.text())} is for a variadic parameter, whose values the list has: here it has no meaning`;
+}
+
+// holdsInvalid reports whether t is made of a type that is in error.
+fn holdsInvalid(t: types.Type) bool {
+	return t == types.Invalid || match typeof(t) {
+		*types.Pointer => holdsInvalid(t.elem),
+		*types.Slice => holdsInvalid(t.elem),
+		*types.Array => holdsInvalid(t.elem),
+		*types.Chan => holdsInvalid(t.elem),
+		*types.MapType => holdsInvalid(t.key) || holdsInvalid(t.elem),
+		*types.Tuple => t.elems.any(e => holdsInvalid(e)),
+		*types.Union => t.members.any(m => holdsInvalid(m)),
+		*types.Signature => t.params.any(p => holdsInvalid(p.typ)) || t.results.any(r => holdsInvalid(r.typ)),
+		*types.Named => t.targs.any(a => holdsInvalid(a)),
+		_ => false,
+	};
+}
+
 // saidAlready reports whether the errors in the arrow function x are why it
 // is not of its parameter's type t: its body, so that it has no result, or
 // no function was expected, and nothing said what its parameters are.
@@ -906,6 +955,14 @@ fn saidAlready(x: Operand, t: types.Type) bool {
 		return s.params.any(p => p.typ == types.Invalid);
 	}
 	return true;
+}
+
+// isArrowArg reports whether the argument a is an arrow function.
+fn isArrowArg(a: CallArg) bool {
+	if val Some(ast.Expr.Arrow(_)) = a.value.map(v => ast.unparen(v)) {
+		return true;
+	}
+	return false;
 }
 
 // isBlind reports whether the arrow function a, for a parameter of type t of
