@@ -636,7 +636,8 @@ module.exports = grammar(Go, {
         ),
       ),
     attribute_name: (_) => /[A-Za-z_][A-Za-z0-9_]*(-[A-Za-z0-9_]+)*/,
-    element_expression: ($) => seq("{", optional($._expression), "}"),
+    element_expression: ($) =>
+      seq("{", optional(choice($._expression, prec.dynamic(-1, alias($.block, $.block_expression)))), "}"),
     element_text: (_) => token(prec(-1, /[^{}<>]+/)),
     _element_child: ($) => choice($.element_text, $.element_expression, $.element, $.fragment),
 
@@ -761,7 +762,14 @@ module.exports = grammar(Go, {
         seq("(", optional(seq($._argument, repeat(seq(",", $._argument)), optional(","))), ")"),
       ),
 
-    _argument: ($) => choice($._expression, $.variadic_argument, $.spread_element, $.keyed_argument),
+    _argument: ($) =>
+      choice(
+        $._expression,
+        prec.dynamic(-1, alias($.block, $.block_expression)),
+        $.variadic_argument,
+        $.spread_element,
+        $.keyed_argument,
+      ),
 
     // chan T(n), chan T(), struct{ ... }(a, b): a type is its own
     // constructor. default(2), case(1): the words are names before a ( or
@@ -1042,7 +1050,7 @@ module.exports = grammar(Go, {
 
     // name ?? "anon": the Option's value, or else the default
     coalesce_expression: ($) =>
-      prec.left(1, seq(field("left", $._expression), "??", field("right", $._expression))),
+      prec.left(1, seq(field("left", $._expression), "??", field("right", choice($._expression, prec.dynamic(-1, alias($.block, $.block_expression)))))),
 
     // x is string
     is_expression: ($) =>
