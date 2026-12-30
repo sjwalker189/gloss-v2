@@ -274,9 +274,10 @@ Two faults let an arm take a value that is not its own:
 
 Two of these let values go wrong when the program runs. `int => ...` against a `T` takes every value, a text too. And `A(a: true, a: false)` counts as an arm for `a: true`, but takes nothing.
 
-Four more have no place in the table:
+Five more have no place in the table:
 
 - **Four forms stop the compiler** with "internal compiler error", in the stage after the checker: two `...` in one list pattern; `Few` as an arm, for a `type Few = int | string`; an arm with a guard and a type that the union does not have; and a constant with a small letter whose value is a variant, `const same = Light.Red`, as the first arm of a match.
 - **The search has no limit.** For a tuple `seekRow` asks for every case of every column, tested or not. A match on six values of an enum with 20 variants took four seconds, and one on seven took a minute, each with two arms that name one variant.
 - **A message can come twice** at one place, since the search looks for the types of arms too, and reports what it finds on the way. For the same reason nothing is said of a wrong type where the search does not come by, in an arm with a guard. A type in an alternative of a `match typeof` is reported at the beginning of the arm.
 - **After `match typeof(x)` with an `x` that has an error** the compiler takes `x` for an `any`, and asks for a `_` arm as well.
+- **A note is missing** for a constant with a small letter inside a pattern whose part is a union, `Some(one)` against a `?(Light | int)`. The checker should note that `one` becomes a value of the union, as it does for `One`. The later stage finds the member without it, and the right arm runs.
