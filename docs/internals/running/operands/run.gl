@@ -8,6 +8,7 @@ package main;
 // compiler's trees and types. What the pages take from other chapters is in
 // host.gl.
 
+import std.cmd.glossc.check;
 import std.cmd.glossc.cst;
 import std.cmd.glossc.internal.go.constant;
 import std.cmd.glossc.types;
@@ -69,10 +70,18 @@ struct Run {
 	frames: int = 0,
 	found: Found = Found(),
 	said: List<string> = [], // the texts that say has given
+	under_: List<Found> = [], // what is put aside while something is peeked at
+	into: ?*ValList = None, // the list that the first call's type arguments are found in
+	learned: List<List<string>> = [],
+	stands: Map<check.NodeKey, Val> = {}, // what a _ stands for (2.12)
+	given_: Map<*types.Var, types.Type> = {}, // the types of parameters of arrow functions that the compiler has given others
+	arrowParams: Map<(check.NodeKey, string), *types.Var> = {}, // and those that it has never looked at so
+	remote: ?fn(string, List<Val>) Val = None, // who looks at calls, if these pages do not
+	at: ?cst.Node = None, // the node of the last word that was given one
 }
 
 // So many steps are the end of a question: no real one takes a tenth.
-const mostSteps = 3000000;
+const mostSteps = 60000000;
 
 fn newRun(p: *PageProgram, messages: Map<string, string>, w: *World) *Run {
 	return &Run(program: p, messages: messages, world: w, no: p.ids.map(_ => 0).collect(), yes: p.ids.map(_ => 0).collect());
@@ -256,6 +265,10 @@ fn typeField(t: types.Type, name: string) ?Val {
 		*types.TypeParam => match name {
 			"name" => return Some(Val.Text(t.obj.name)),
 			"constraint" => return Some(Val.Of(t.constraint)),
+			"constOf" => return Some(match t.constOf {
+				Some(c) => Val.Of(c),
+				None => Val.Absent,
+			}),
 			_ => {},
 		},
 		*types.ConstArg => match name {
@@ -266,6 +279,7 @@ fn typeField(t: types.Type, name: string) ?Val {
 		*types.Alias => match name {
 			"obj" => return Some(Val.Object(t.obj)),
 			"rhs" => return Some(Val.Of(t.rhs)),
+			"name" => return Some(Val.Text(t.obj.name)),
 			"tparams" => return Some(paramItems(t.tparams)),
 			_ => {},
 		},
@@ -306,6 +320,9 @@ fn recField(r: Rec, name: string) ?Val {
 }
 
 impl Run {
+	// withCalls tells whether the pages on calls take part.
+	fn withCalls(self) bool { return self.remote.isSome() || self.program.procs.get("ofCalls").isSome(); }
+
 	fn fail(&self, why: string) Val {
 		if self.wrong == "" {
 			self.wrong = why;
@@ -330,12 +347,16 @@ impl Run {
 		}
 		val p = match self.program.procs.get(name) {
 			Some(p) => p,
-			None => return self.builtin(name, args),
+			None => return match self.remote {
+				Some(ask) if name == "ofCalls" || name == "ofGeneric" => ask(name, args),
+				_ => self.builtin(name, args),
+			},
 		};
 		if self.frames > 3000 {
 			return self.fail(`the calls of ${name} never end`);
 		}
 		self.frames++;
+		self.learning(name, args);
 		val shown = self.traced.contains(name);
 		val at = len(self.calls);
 		if shown {
@@ -353,6 +374,26 @@ impl Run {
 		}
 		self.frames--;
 		return out;
+	}
+
+	// learning keeps what the first call that is looked at finds of its type
+	// arguments, for the tables that work one through.
+	fn learning(&self, name: string, args: List<Val>) {
+		if name == "learnAll" && self.into.isNone() {
+			if val Items(l) = args[2] {
+				self.into = Some(l);
+			}
+		}
+		if name == "unify" {
+			if val (Of(p), Items(l)) = (args[0], args[2]) {
+				if types.isTypeParam(p) && self.into == Some(l) && !l.items.any(q => match q {
+					Items(q) => same(q.items[0], args[0]),
+					_ => false,
+				}) {
+					self.learned.push([p.string(), self.shown(args[1])]);
+				}
+			}
+		}
 	}
 
 	fn met(&self, id: int, yes: bool) {
@@ -517,6 +558,7 @@ impl Run {
 				"current" => Val.Package(self.world.pkg),
 				"void" => Val.Of(types.VoidType),
 				"errorType" => Val.Of(types.ErrorType),
+				"importsUnsafe" => Val.Truth(self.world.files[self.world.file].importsUnsafe),
 				"results" => match self.world.results {
 					Some(rs) => typeItems(rs.map(r => r.typ).collect()),
 					None => Val.Absent,
@@ -708,12 +750,13 @@ impl Run {
 			Object(o) => objectField(o, name),
 			Var(x) => match name {
 				"name" => Some(Val.Text(x.name)),
-				"typ" => Some(Val.Of(x.typ)),
+				"typ" => Some(Val.Of(self.given_.get(x) ?? x.typ)),
 				"pub" => Some(Val.Truth(x.pub_)),
 				"pkg" => Some(packageVal(x.pkg)),
 				"isVal" => Some(Val.Truth(x.isVal)),
 				"fixed" => Some(Val.Truth(x.fixed)),
 				"embedded" => Some(Val.Truth(x.embedded)),
+				"hasDefault" => Some(Val.Truth(x.hasDefault)),
 				_ => None,
 			},
 			Func(f) => match name {
@@ -739,6 +782,7 @@ impl Run {
 			Variant(w) => match name {
 				"name" => Some(Val.Text(w.name)),
 				"fields" => Some(varItems(w.fields)),
+				"boxed" => Some(Val.Truth(w.boxed)),
 				"unit" => Some(Val.Truth(w.kind == types.VariantKind.Unit)),
 				_ => None,
 			},
@@ -772,6 +816,18 @@ impl Run {
 		return out;
 	}
 
+	fn paramsOf(&self, v: Val) List<*types.TypeParam> {
+		var out: List<*types.TypeParam> = [];
+		for t in self.typesOf(v) {
+			if val p, ok = t.(*types.TypeParam); ok {
+				out.push(p);
+			} else {
+				_ = self.fail("a list of type parameters has something else in it");
+			}
+		}
+		return out;
+	}
+
 	// make makes a record. For a type, all its fields have to be given.
 	fn make(&self, kind: string, fs: List<(string, Val)>) Val {
 		var used = 0;
@@ -794,7 +850,27 @@ impl Run {
 			"Slice" => Val.Of(&types.Slice(elem: typ("elem"))),
 			"MapType" => Val.Of(&types.MapType(key: typ("key"), elem: typ("elem"))),
 			"Tuple" => Val.Of(&types.Tuple(elems: self.typesOf(get("elems")))),
-			"Operand" | "Field" | "Method" => {
+			"Array" => {
+				if val Num(n) = get("len") {
+					Val.Of(&types.Array(len: i64(n), elem: typ("elem")))
+				} else {
+					self.fail("an array is made without a number")
+				}
+			},
+			"ConstArg" => {
+				_ = typ("typ");
+				if val Num(n) = get("value") {
+					Val.Of(&types.ConstArg(value: i64(n), typ: types.Int))
+				} else {
+					self.fail("a constant argument is made without a number")
+				}
+			},
+			"Signature" => {
+				used += 4;
+				Val.Of(&types.Signature(tparams: self.paramsOf(get("tparams"))))
+			},
+			"Subst" => Val.Subst(&types.Subst(params: self.paramsOf(get("params")), args: self.typesOf(get("args")))),
+			"Operand" | "Field" | "Method" | "Call" | "Arg" => {
 				used = len(fs);
 				Val.Rec(&Rec(kind: kind, fields: fs))
 			},

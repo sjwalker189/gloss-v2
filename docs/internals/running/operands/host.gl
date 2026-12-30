@@ -120,6 +120,7 @@ struct Found {
 	variants: Map<check.NodeKey, (types.Type, string)> = {},
 	messages: List<Message> = [],
 	outside: List<Outside> = [],
+	instances: Map<check.NodeKey, List<types.Type>> = {}, // the type arguments that a node stands for
 	foreign: string = "", // why the compiler's answer cannot be compared
 }
 
@@ -181,6 +182,10 @@ fn objectVal(o: ?types.Object) Val {
 
 fn objectField(o: types.Object, name: string) ?Val {
 	if name == "name" {
+		// (Go's names for the functions of unsafe are not Gloss's.)
+		if val b, ok = o.(*types.Builtin); ok {
+			return Some(Val.Text(b.name[:1].toLower() + b.name[1:]));
+		}
 		return Some(Val.Text(o.objName()));
 	}
 	if name == "pub" {
@@ -285,6 +290,9 @@ fn nodeField(n: cst.Node, name: string) ?Val {
 			_ => None,
 		};
 	}
+	if val Some(v) = callField(n, name) {
+		return Some(v);
+	}
 	val e = match ast.expr(n) {
 		Some(e) => e,
 		None => return None,
@@ -361,6 +369,7 @@ impl Run {
 
 	fn nodeAt(&self, name: string, args: List<Val>, i: int) cst.Node {
 		if val Node(n) = args[i] {
+			self.at = Some(n);
 			return n;
 		}
 		_ = self.fail(`${name}: argument ${i + 1} is no node, but ${self.shown(args[i])}`);
@@ -389,7 +398,7 @@ impl Run {
 
 	// filled is the message or the text NAME with its holes filled.
 	fn filled(&self, name: string, args: List<Val>) string {
-		var out = match self.messages.get(name) {
+		var out = match self.messages.get(name) ?? name.cutPrefix("= ") {
 			Some(m) => m,
 			None => {
 				_ = self.fail(`the page on messages has no "${name}"`);
@@ -438,7 +447,7 @@ impl Run {
 		// (A message is one line.)
 		val msg = if full.contains("\n") { text.join(full.words(), " ") } else { full };
 		// (This one is not said twice of one place.)
-		if name == "nil of no type" && self.found.messages.last().map(m => m.at == off && m.msg == msg).unwrap(false) {
+		if ["nil of no type", "constraint"].contains(name) && self.found.messages.last().map(m => m.at == off && m.msg == msg).unwrap(false) {
 			return invalidVal();
 		}
 		self.found.messages.push(Message(at: off, name: name, msg: msg));
@@ -632,12 +641,14 @@ impl Run {
 				_ => Val.Absent,
 			},
 			"instance" => {
-				if val s, ok = typ(0).(*types.Signature); ok {
+				val t = typ(0);
+				if val s, ok = t.(*types.Signature); ok {
 					val targs = self.typesOf(args[1]);
 					val out = types.Subst(params: s.tparams.take(len(targs)).collect(), args: targs).signature(s);
 					out.tparams = s.tparams.skip(len(targs)).collect();
 					return Val.Of(out);
 				}
+				return Val.Of(types.instantiate(t, self.typesOf(args[1])));
 			},
 			"byPointer" => if val Func(m) = args[1] {
 				return Val.Truth(methodReach(typ(0), m, 0) != 0);
@@ -721,8 +732,19 @@ impl Run {
 			},
 			// Names, and other chapters.
 			"find" | "findName" => {
+				if val Node(n) = args[0] {
+					self.at = Some(n);
+				}
 				val t = self.tokenOf(args[0]);
-				val o = t.andThen(t => self.world.use(t));
+				var o = t.andThen(t => self.world.use(t));
+				if self.withCalls() {
+					// (The compiler has no use of a name that it has not looked at,
+					// and another one where it takes spawnVoid for spawn.)
+					val variant = if val Node(n) = args[0] { self.world.info.variants.get(self.world.key(n)).isSome() } else { false };
+					if o.isNone() && !variant || o.map(o => o.objName() == "spawnVoid").unwrap(false) && t.map(t => t.text() == "spawn").unwrap(false) {
+						o = t.andThen(t => self.unused(t)) ?? o;
+					}
+				}
 				if o.isNone() && t.map(t => ["List", "Map", "Array"].contains(t.text())).unwrap(false) {
 					// (Where a variant was taken, the compiler has no use.)
 					return objectVal(t.andThen(t => types.universeScope().lookup(t.text())));
@@ -752,9 +774,26 @@ impl Run {
 			"typeOf" => return maybe(self.world.typ(node(0)).map(tm => tm.typ) ?? Some(types.Invalid)),
 			"narrowed" => return maybe(self.world.info.narrowed.get(self.world.key(node(0))).andThen(t => types.optionPointerElem(t))),
 			"armType" => return maybe(self.world.armType(node(0))),
-			"piped" => return if self.world.typ(node(0)).isSome() { self.given(node(0)) } else { Val.Absent },
+			"piped" => return if val Some(v) = self.stands.get(self.world.key(node(0))) { v } else if self.world.typ(node(0)).isSome() { self.given(node(0)) } else { Val.Absent },
 			"elsewhere" => {
-				if val Some(e) = ast.expr(node(0)) {
+				val n = node(0);
+				if self.withCalls() {
+					if callNode(n.kind()) || n.kind() == cst.NodeKind.TypeExpr && self.named(n).isSome() {
+						return self.call("ofCalls", args);
+					}
+					if n.kind() == cst.NodeKind.ArrowFn {
+						if val Some(Of(s)) = self.arrow(n, args[1]) {
+							self.found.outside.push(Outside(e: ast.expr(n).expect("an arrow function"), hint: self.hintAt(args[1]), called: false));
+							return self.call("value", [Val.Of(s)]);
+						}
+					}
+					if len(self.under_) > 0 && [cst.NodeKind.MatchExpr, cst.NodeKind.StmtExpr].contains(n.kind()) {
+						if val Some(v) = self.chosenTail(n, args[1]) {
+							return v;
+						}
+					}
+				}
+				if val Some(e) = ast.expr(n) {
 					self.found.outside.push(Outside(e: e, hint: self.hintAt(args[1]), called: if val Truth(b) = args[2] { b } else { false }));
 					return self.given(node(0));
 				}
@@ -777,12 +816,20 @@ impl Run {
 			},
 			_ => {},
 		}
+		if val Some(v) = self.callWord(name, args) {
+			return v;
+		}
 		return self.fail(`${name}(${text.join(args.map(a => self.shown(a)), ", ")}) means nothing`);
 	}
 
 	// noted is what note has written for a node. The pages say that nobody
 	// asks for one without an entry.
 	fn noted(&self, name: string, n: cst.Node) Val {
+		for f in self.stack() {
+			if val Some(v) = f.types.get(self.world.key(n)) {
+				return v;
+			}
+		}
 		return match self.found.types.get(self.world.key(n)) {
 			Some(v) => v,
 			None => self.fail(`${name} of a node without an entry: ${n.text().trim()}`),

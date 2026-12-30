@@ -326,3 +326,25 @@ is held to is in the last column.
 | `operands-says` | check | statements in that function, or a whole program, and all messages, or "accepted" | the compiler's checker, and the pseudocode |
 | `operands-steps` | fence | an expression in that function, a line each, with `TYPE <- ` before it if a type is expected | the pseudocode, run: the calls of `check` |
 | `operands-words` | check | words that the pseudocode of 2.10 takes from elsewhere | the pseudocode uses each, no page defines it, and all tables together have every such word once |
+| `callsch-says` | check | a statement of the function `ask` in `running/callsch.gl`, or a program, and the messages, or "accepted" | the checker, and the pseudocode of the pages, which `running/operands` runs, with the compiler's faults and without them |
+| `callsch-gives` | check | an expression, the type expected of it, and its mode, type, value and conversion | the same two |
+| `callsch-infers` | check | a call, the type expected of it, and its type arguments | the same two |
+| `callsch-learned` | check | the steps of the inference of the call in the first column's title, and what each finds. `expected=T`: the type expected of the call | the pseudocode, step by step, and the checker's result |
+| `callsch-messages` | check | the names and texts of messages on calls | the pseudocode uses each; an example gives each, with the checker's text |
+| `callsch-faults` | check | a program, what the checker says of it, and what is right | the checker; the pseudocode |
+| `callsch-words` | check | the words that the pseudocode on calls takes from elsewhere | `running/operands/calls.gl`, each once, and the pseudocode |
+| `resolvepage-gives` | check | a package, with ` -- ` between its files, and what comes of it: lines as `{{dump declared}}` has them, and all that is said, or "accepted" | the checker, and the steps of chapters 2.7 and 2.8, which have to agree |
+| `resolvepage-messages` | check | the short name of a message, the message with its words in capitals to be filled in, and a sample | the checker; the packages made at random bring no message that is not there |
+| `resolvepage-binds` | check | a file, a name, and what the file's imports give it | the checker, and the steps of the page |
+| `resolvepage-faults` | check | the number of a fault, a package, and a part of what the compiler and what the steps say or have of it, or "accepted" | `glossc` run by itself, and the steps; with the one fault they have to give what the checker gives. Every number has a row |
+| `resolvepage-ends` | check | a package on which the compiler does not come back, and a part of what the steps say or have | the steps |
+| `resolvepage-held` | check | a package, a generic type of it, and the type parameters that it holds by value | the steps |
+| `resolvepage-boxed` | check | a program or package of the tree, and its boxed variants | the checker, for the whole library and the programs that test the compiler |
+| `resolveplaces-table` | check | a directory of the page's example, an import written there, and the import path | `gloss list`, and the steps of the page |
+| `resolveplaces-written` | check | a dotted path, and what its words say alone | the compiler's view of an import |
+| `resolveplaces-tree` | check | directories of the tree, and their import paths | `gloss list`, by way of all imports of the tree |
+| `declared` | stage | `{{dump declared [NAME ...]}}`: what a program declares, a line for each thing | the checker, and the steps of chapters 2.7 and 2.8 |
+| `outline` | stage | `{{dump outline [NAME ...]}}`: the declarations of a program as those steps see them | the parser |
+| `resolvepage-order` | fence | a package, and the order in which its types are worked out | the steps, whose result has to be the checker's |
+| `resolvepage-walk` | fence | a package, and the questions of the walk over what types hold | the steps, whose result has to be the checker's |
+| `resolvepage-given` | fence | a package, and the graph of its type parameters | the steps, whose result has to be the checker's |
