@@ -45,8 +45,10 @@ Lookup gives one of two records that the pseudocode makes for itself, or `none`:
 
 | Record | Fields |
 | --- | --- |
-| `Field` | `field`: the record of the field; `pointer`: whether a pointer was taken off on the way |
+| `Field` | `field`: the record of the field; `pointer`: whether a pointer was taken off |
 | `Method` | `method`: the `Func`; `pointer`: the same |
+
+If the way leads through embedded fields, `pointer` is about the last of them alone. [The search for methods](implements.md#finding-the-method) on the next page gives the same record, and there it is about the whole way.
 
 Of a `Func`, `sig` is its type, without the receiver. `mut` says that it was declared with `&self`. `pkg` is the package that it was declared in. `goName` is a text only for a method that was read from the [[export data]] of another package: the name that it has there. In export data `pub fn next` is called `Next`, a private `next` is `next`, and a method that was declared as `Next` is `Next~`. [The next page](implements.md#which-names-are-the-same) comes back to that.
 
@@ -203,7 +205,7 @@ The part of the procedure about `basePath` is for packages that keep Go's names.
 
 The code that was translated from Go is one half in Go's spelling and the other half in Gloss's. A struct has a field `Name` that a package written later calls `name`. So if no name fits exactly, the search is made again, for a name that is *like* the one that is written:
 
-- `fold` allows the first letter to be a capital or not: `Next` for `next`. It compares the first *byte*, and that is a fault: `é` and `ĩ` have two bytes each, and differ in the first only. Neither of these bytes is a character, `lower` makes U+FFFD of both, and so the one name is found for the other. A program sees that in a message, "write é, not ĩ". Compare the first byte in both cases only if it is a letter of ASCII.
+- `fold` allows the first letter to be a capital or not: `Next` for `next`. It compares the first *byte*, and that is a fault: `é` and `ĩ` have two bytes each, and differ in the first only. Neither of these bytes is a character, `lower` makes U+FFFD of both, and so the one name is found for the other. A program sees that in a message, "write é, not ĩ". In your own program let `A` to `Z` be like `a` to `z`, and compare all other bytes as they are.
 - [`norm`](identical.md#fields-and-methods) allows more: `URLPath` for `urlPath`, `pub_` for `pub`.
 
 ```pseudo | The second search. It has the same steps, and other preferences.

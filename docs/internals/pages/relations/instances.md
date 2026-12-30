@@ -280,7 +280,7 @@ fn f<T>(x: T, n: int) {
 }
 ```
 
-With `f([x], n - 1)` in its place the checker says "instances without end". With the struct the back end makes one instance after the other and does not end. So go into the fields of a struct, and into the methods, the terms and the embedded types of an interface. An enum has always a name, and never gets here.
+With `f([x], n - 1)` in its place the checker says "instances without end". With the struct the back end makes one instance after the other and does not end. So go into the fields of a struct, and into the methods, the terms and the embedded types of an interface. An enum always has a name, and never gets here.
 
 {{check relations-answers mentions}}
 | The type | Answer |
