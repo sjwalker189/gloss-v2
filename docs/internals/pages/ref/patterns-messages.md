@@ -15,7 +15,8 @@ A type from a package `p` is written `p.Shape` where the pseudocode gives `t`, a
 | Name | Text |
 | --- | --- |
 | not exhaustive | `match on ‹1› is not exhaustive: missing case ‹2›` |
-| open enum | `match on ‹1› needs a _ arm: ‹1› is @open, and may gain variants` |
+| open enum | `match on ‹1› needs a _ arm: ‹2› is @open, and may gain variants` |
+| open enum within | `match on ‹1› needs an arm for ‹2›: ‹3› is @open, and may gain variants` |
 | after all | `this arm is never reached: the arm ‹1› before it matches every value` |
 | again | `this arm is never reached: an arm before it matches ‹1›` |
 | no condition | `non-bool ‹1› (type ‹2›) used as an arm's guard` |

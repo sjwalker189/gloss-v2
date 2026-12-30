@@ -13,7 +13,7 @@ match s { Circle(r) => {}, Rect(w, h) => {}, }
 
 Then there is a question that no single arm can answer. The function returns an `f64`, whatever `s` is. If a third variant is added to `Shape`, no arm runs for it, and there is nothing to return. So the checker looks for a value that no arm takes, and refuses the match if it finds one.
 
-This chapter has both parts. This page goes through a match from the outside. [The next](names.md) says what a pattern means against a type, and [the third](values.md) what a constant does in it. [The fourth](search.md) has the search for a value without an arm. [The last](today.md) shows where the search of today's compiler is wrong, and how to test your own.
+This chapter has both parts. This page goes through a match from the outside. [The next](names.md) says what a pattern means against a type, and [the third](values.md) what a constant does in it. [The fourth](search.md) has the search for a value without an arm, and how to test your own. [The last](today.md) shows where today's compiler is wrong.
 
 What comes in is [the tree of the match](../exprs/match.md) and the scope around it. What goes out are the types of the new names, a note at each pattern that means a variant or a constant, and messages. The later stage that [[writes the tests => 3.5]] reads the notes and asks nothing again. The pseudocode is written like that of [the chapter on expressions](../operands/modes.md#how-to-read-the-pseudocode), and is run beside the compiler in the same way. Its messages stand there as names. Their texts, and all words that no page of the chapter defines, are on [a page for looking up](../ref/patterns-messages.md).
 
@@ -30,11 +30,16 @@ match(m):
         if a.guard = none]
     w <- uncovered(t, ps)
     if w /= none:
-        error(m, "not exhaustive", t, w)
-    else if openIn(t)
-            and not any(takesAll(p, t)
-                for p in ps):
-        error(m, "open enum", t)
+        n <- w.texts[0]
+        if w.open = none:
+            error(m, "not exhaustive",
+                t, n)
+        else if n = "_":
+            error(m, "open enum", t,
+                w.open)
+        else:
+            error(m, "open enum within",
+                t, n, w.open)
     unreached(t, m.arms)
     for a in m.arms:
         arm(a, s, t)
@@ -63,8 +68,8 @@ guard(g):
 ```
 
 1. **The subject** is looked at with no expected type. It is a value that is kept, so a constant gets [its default type](../operands/modes.md#literals): in `match 1 { n => ... }` the name `n` is an `int`.
-2. **All arms together.** `uncovered` gives a value that no arm takes, written as a pattern, or `none`. An arm with a guard is left out, for the guard may be false. `takesAll` says whether a pattern takes every value. Both are on [the page about the search](search.md).
-3. **An enum that is `@open`** in another package may get more variants there. `openIn(t)` is true for such a type. A match on it needs an arm for all others, even if today no value would come to it.
+2. **All arms together.** `uncovered` gives a value that no arm takes, or `none`. An arm with a guard is left out, for the guard may be false. `w.texts[0]` is the value, written as a pattern. Everything about it is on [the page about the search](search.md).
+3. **An enum that is `@open`** in another package may get more variants there. A match on it needs an arm for all others, even if today no value would come to it. If only this arm is missing, `w.open` is the enum, and the message says why.
 4. **Arms that nothing reaches** are reported next.
 5. **Each arm** gets a scope of its own, in the scope around the match. The names of its pattern are entered there, and its guard and its body see them. The next arm does not.
 
