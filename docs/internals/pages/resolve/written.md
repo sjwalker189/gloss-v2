@@ -89,10 +89,6 @@ nameType(t, s):
             parameters:
         say aliasOfItself at last
         return Invalid
-    if o is an alias without parameters,
-            for a generic type without
-            arguments:
-        o <- that type, and ps <- its own
     if ps is empty:
         say notGeneric at last
         return Invalid
@@ -169,6 +165,9 @@ findType(t, s):
         that differs in the case of its
         first letter
     if there is none: return nothing
+    if t is unsafe.Pointer, and this
+            package has no nil pointers:
+        say oldPointer at w
     if o is not pub:
         say notPubIn at w
     else if o's name is not w:
@@ -189,7 +188,7 @@ unknown(t):
         say undefined at last
 ```
 
-`universeWins` is [[a procedure of the same chapter => 2.2]]: it says yes for a `pub fn` or an overloaded name of the package that is called like a type of the language, such as `pub fn int`. "Withheld" are `uintptr`, the names for complex numbers and `new`, but for the prelude and `gloss/sys`, and `uintptr` is not if a file of the package imports `std.unsafe`. "Not generic" asks for the declaration, if `o` has not been worked out: a type with a `<` after its name is generic. After `say notPubIn` the object is used all the same, so there is one message and not two.
+`universeWins` is [[a procedure of the same chapter => 2.2]]: it says yes for a `pub fn` or an overloaded name of the package that is called like a type of the language, such as `pub fn int`. Which packages have `nil` pointers [follows from their paths](../ref/path-rules.md#kinds-of-packages); no program has. "Withheld" are `uintptr`, the names for complex numbers and `new`, but for the prelude and `gloss/sys`, and `uintptr` is not if a file of the package imports `std.unsafe`. "Not generic" asks for the declaration, if `o` has not been worked out: a type with a `<` after its name is generic. After `say notPubIn` the object is used all the same, so there is one message and not two.
 
 {{check resolvepage-gives}}
 | A package | What comes of it |
@@ -201,7 +200,7 @@ unknown(t):
 | `fn List() {} fn f(a: List<int>) {}` | `fn f (a: List<int>)` |
 | `fn f(a: (int), b: (int,), c: ()) {}` | `fn f (a: int, b: (int,), c: ())` |
 
-The prelude says `type Option = core.Option;`, without parameters on either side, and this is the case of "an alias without parameters for a generic type". Only the prelude may write it. Elsewhere the right side is `needsArguments`, as the third row shows.
+A second name for a generic type has to have parameters of its own, as in the prelude's `type Option<T any> = core.Option<T>`. Without them both sides are wrong, as the third row shows.
 
 ## Collections
 
@@ -306,7 +305,7 @@ A parameter can be a length by itself and nothing more. `N + 1` would be another
 
 ## Function types
 
-`fn(int, string) bool` has types between the brackets, and `fn(n: int, name: string) bool` has names too. In the second form a type may serve several names, as in `fn(x, y: int)`.
+`fn(int, string) bool` has types between the brackets, and `fn(n: int, name: string) bool` has parameters with names. There a type may serve several names, as in `fn(x, y: int)`. In `fn(string, ...int)` the first is a type, and the second a parameter without a name.
 
 ```pseudo | A function type. A parameter without a type of its own has that of the next one that has a type.
 functionType(t, s):
@@ -314,22 +313,16 @@ functionType(t, s):
     for each parameter p of t that has a
             default value:
         say noDefault at p
-    if each parameter of t has a name
-            or "...":
-        for each parameter p, in order:
-            u <- the type of the first
-                of p and those after it
-                that has one
-            if there is none: leave p out
-            add(g, p, typeOf(u, s))
-        noType(the parameters)
-    else:
-        for each type u in t:
+    for each thing p between the brackets,
+            in order:
+        if p is a type:
             append a parameter without a
-                name, of typeOf(u, s)
-        if the last one has "...":
-            its type <- a Slice of it
-            g.variadic <- true
+                name, of typeOf(p, s)
+        else if p, or a parameter after
+                it, has a type:
+            u <- the first such type
+            add(g, p, typeOf(u, s))
+    noType(the parameters)
     g.results <- results(t, s)
     return g
 

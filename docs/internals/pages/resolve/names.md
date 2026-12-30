@@ -36,14 +36,13 @@ An import with a star brings names that the author of the file may not know of. 
 
 What follows `say` in the steps is a row of the [table of messages](messages.md).
 
-The steps keep five things for each file, all empty at first:
+The steps keep four things for each file, all empty at first:
 
 | Kept for the file `f` | What it is |
 | --- | --- |
 | `f.names` | the scope of the file: for each name its object |
 | `f.star` | for each name that is in `f.names` because of a star, the path as it was written, `std.toml` |
 | `f.ever` | all names that a star has given at some time, even if they were taken out again |
-| `f.listed` | the names that stood in a list `.{ }` |
 | `f.two` | for each name that two stars have, a text with both paths, `std.toml and std.json` |
 
 ```pseudo | The names of the imports of the file f.
@@ -96,8 +95,7 @@ star(f, p, path):
                     " and " path
                 take n out of f.names
             -- n stays in f.star
-        else if n is in f.two, f.listed
-                or f.names:
+        else if n is in f.names:
             do nothing
         else:
             f.names[n] <- o
@@ -115,7 +113,6 @@ listed(f, p, n, path):
         take n out of f.star
             and out of f.names
     take n out of f.two
-    put n in f.listed
     if n is not in f.names:
         f.names[n] <- o
 ```
@@ -161,7 +158,7 @@ When a name in this file is looked up and nothing is found in any scope, the che
 
 Three collisions are silent, and a rebuild should report them.
 
-- **Two lists with one name.** In `import std.slices.{max}; import std.math.{max};` the first wins. `listed` should ask whether the name is in `f.listed` with another object.
+- **Two lists with one name.** In `import std.slices.{max}; import std.math.{max};` the first wins. `listed` should ask whether `f.names` already has another object under the name that came from a list.
 - **A name of two stars that the language has as well.** `slices` and `math` both have a `max`. After `import std.slices.*; import std.math.*;` neither is in `f.names`, so the lookup goes on outwards and finds the function of the language. It is found, and `f.two` is never asked. The question to `f.two` belongs in the lookup, at the scope of the file.
 - **An import and a declaration of the package.** After `import std.math;` a function `math` of the package cannot be called in this file, for the scope of the file is asked first. Nothing says so.
 
@@ -177,7 +174,7 @@ Three collisions are silent, and a rebuild should report them.
 
 Reading a package's names costs time, and `std.math` has hundreds. So [[its objects are made when they are asked for => 2.2]], and an import without a star asks for few. A star asks for all, which is one more reason to write few of them.
 
-A first version can do with `package` and `listed`. Then `f.star`, `f.ever` and `f.two` are not needed, and `f.listed` neither.
+A first version can do with `package` and `listed`. Then `f.star`, `f.ever` and `f.two` are not needed.
 
 ## How to test your own
 

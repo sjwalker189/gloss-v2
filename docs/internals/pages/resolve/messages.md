@@ -111,4 +111,5 @@ A program that still has a form of older Gloss gets one of these. A first versio
 | --- | --- | --- |
 | `oldMap` | `write Map<KEY, VALUE>, not map<KEY, VALUE>` | `fn f(a: map<int, int>) {}` |
 | `oldList` | `write List<TYPE>, not []TYPE` | `fn f(a: []int) {}` |
+| `oldPointer` | `Gloss writes unsafe.Pointer as rawptr` | `import std.unsafe; fn f(a: unsafe.Pointer) {}` |
 | `oldSeq` | `undefined: NAME: the iterator type is the prelude's Iterator<T>` | `fn f(a: Seq<int>) {}` |
