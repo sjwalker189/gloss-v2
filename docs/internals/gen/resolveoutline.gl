@@ -1,0 +1,333 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Chapters 2.7 and 2.8: a file's imports and declarations as an outline,
+// which is what the steps of the pages work on. It says what is written,
+// and nothing of what it means. Bodies are left out.
+
+import std.cmd.glossc.ast;
+import std.cmd.glossc.check;
+import std.cmd.glossc.cst;
+import std.cmd.glossc.types;
+import std.fmt;
+import std.text;
+
+// A ResolveoutlineNode is a line of an outline with the lines under it.
+struct ResolveoutlineNode {
+	word: string,
+	at: int, // the offset of its first token
+	names: List<(int, string)> = [], // the names in it, each with its offset
+	marks: List<string> = [],
+	text: string = "", // the source, of a type and of an expression
+	kids: List<ResolveoutlineNode> = [],
+}
+
+impl ResolveoutlineNode {
+	fn has(self, mark: string) bool {
+		return self.marks.contains(mark);
+	}
+
+	fn value(self, key: string) string {
+		return self.marks.find(m => m.startsWith(key + "=")).map(m => m[len(key) + 1:]).unwrap("");
+	}
+
+	fn all(self, word: string) List<ResolveoutlineNode> {
+		return self.kids.filter(k => k.word == word).collect();
+	}
+
+	fn one(self, word: string) ?ResolveoutlineNode {
+		return self.kids.find(k => k.word == word);
+	}
+}
+
+// A ResolveoutlineForm makes the outline of one file. says gives the
+// value of an expression, as chapter 2.9 finds it.
+struct ResolveoutlineForm {
+	says: fn(cst.Node) string,
+	constant: fn(string) string,
+}
+
+fn resolveoutlineNames(ts: List<cst.SyntaxToken>) List<(int, string)> {
+	return ts.map(t => (int(t.start()), t.text())).collect();
+}
+
+fn resolveoutlineName(t: ?cst.SyntaxToken) List<(int, string)> {
+	return match t {
+		Some(t) => [(int(t.start()), t.text())],
+		None => [],
+	};
+}
+
+fn resolveoutlineIf(marks: List<(bool, string)>) List<string> {
+	return marks.filter(m => m.0).map(m => m.1).collect();
+}
+
+impl ResolveoutlineForm {
+	fn node(&self, word: string, n: cst.Node, names: List<(int, string)>, marks: List<(bool, string)>, kids: List<ResolveoutlineNode>) ResolveoutlineNode {
+		return ResolveoutlineNode(word: word, at: int(n.start()), names: names, marks: resolveoutlineIf(marks), kids: kids);
+	}
+
+	fn maybe(&self, t: ?ast.TypeRef) List<ResolveoutlineNode> {
+		return match t {
+			Some(t) => [self.typ(t)],
+			None => [],
+		};
+	}
+
+	fn types(&self, ts: List<ast.TypeRef>) List<ResolveoutlineNode> {
+		return ts.map(t => self.typ(t)).collect();
+	}
+
+	fn argument(&self, n: cst.Node) ResolveoutlineNode {
+		return match ast.typeRef(n) {
+			Some(t) => self.typ(t),
+			None => ResolveoutlineNode(word: "expression", at: int(n.start()), marks: ["value=" + self.says(n)], text: n.text().trim()),
+		};
+	}
+
+	fn params(&self, word: string, ps: List<ast.Param>) List<ResolveoutlineNode> {
+		return ps.map(p => {
+			var out = self.node(word, p.syntax(), resolveoutlineName(p.name()), [(p.isVariadic(), "variadic"), (p.syntax().hasToken(Colon), "colon")], self.maybe(p.typ()));
+			if val Some(v) = p.defaultValue() {
+				out.marks.push("default", `value=${v.syntax().start()}`);
+			}
+			out
+		}).collect();
+	}
+
+	// result is what stands after the parameters: a type, or a list.
+	fn result(&self, r: ?ast.TypeRef) List<ResolveoutlineNode> {
+		return match r {
+			Some(ast.TypeRef.Tuple(t)) => [self.node("results", t.syntax(), [], [(true, "list")], if len(t.params()) > 0 { self.params("result", t.params()) } else { self.types(t.elements()) })],
+			Some(t) => [self.node("results", t.syntax(), [], [], [self.typ(t)])],
+			None => [],
+		};
+	}
+
+	fn typ(&self, t: ast.TypeRef) ResolveoutlineNode {
+		val n = t.syntax();
+		var out = match t {
+			Name(x) => self.node("name", n, resolveoutlineNames(x.path()), [], x.argNodes().map(a => self.argument(a)).collect()),
+			Slice(x) => self.node(if n.text().trim().startsWith("[...]") || x.length().isSome() { "oldarray" } else { "oldlist" }, n, [], [], self.maybe(x.elem()).concat(x.length().map(e => [self.argument(e.syntax())]).unwrap([]))),
+			Pointer(x) => self.node("pointer", n, [], [], self.maybe(x.elem())),
+			Fn(x) => {
+				// What stands between the parentheses, in order: types, and
+				// parameters with a name or with "...".
+				var kids: List<ResolveoutlineNode> = [];
+				for c in n.children() {
+					if n.tokens().any(t => t.kind() == RParen && t.start() < c.start()) {
+						break;
+					}
+					if val Some(t) = ast.typeRef(c) {
+						kids.push(self.typ(t));
+					}
+					for p in x.namedParams() {
+						if p.syntax() == c {
+							kids.push(...self.params("param", [p]));
+						}
+					}
+				}
+				kids.push(...self.result(x.result()));
+				self.node("function", n, [], [], kids)
+			}
+			Tuple(x) => self.node("tuple", n, [], [(n.tokens().any(t => t.kind() == Comma), "comma")], self.types(x.elements())),
+			Union(x) => self.node("union", n, [], [], self.types(x.members())),
+			Option(x) => self.node("option", n, [], [], self.maybe(x.elem())),
+			Tilde(x) => self.node("tilde", n, [], [], self.maybe(x.elem())),
+			Chan(x) => self.node("channel", n, [], [(x.isSendOnly(), "send"), (x.isReceiveOnly(), "receive")], self.maybe(x.elem())),
+			Interface(x) => self.node("interface", n, [], [], x.methods().map(m => {
+				var out = self.function("method", m);
+				if val Some(b) = m.body() {
+					out.marks.push(`braces=${b.syntax().start()}`);
+				}
+				out
+			}).collect().concat(self.embeds(x.embeds()))),
+			Struct(x) => self.node("struct", n, [], [], self.fields(x.fields())),
+		};
+		out.text = n.text().trim();
+		return out;
+	}
+
+	fn embeds(&self, ts: List<ast.TypeRef>) List<ResolveoutlineNode> {
+		return ts.map(t => self.node("embeds", t.syntax(), [], [], [self.typ(t)])).collect();
+	}
+
+	fn generics(&self, ps: List<ast.GenericParam>) List<ResolveoutlineNode> {
+		return ps.map(p => self.node("typeparam", p.syntax(), resolveoutlineName(p.name()), [(p.isConst(), "const")], self.maybe(p.constraint()))).collect();
+	}
+
+	fn fields(&self, fs: List<ast.FieldDecl>) List<ResolveoutlineNode> {
+		return fs.map(f => self.node("field", f.syntax(), resolveoutlineNames(f.names()), [(f.isPub(), "pub"), (f.defaultValue().isSome(), "default")], self.maybe(f.typ()))).collect();
+	}
+
+	fn function(&self, word: string, d: ast.FnDecl) ResolveoutlineNode {
+		var self_ = "";
+		if val Some(p) = d.selfParam() {
+			self_ = if d.isMut() { "&self" } else { "self" };
+		}
+		return self.node(word, d.syntax(), resolveoutlineName(d.name()), [(d.isPub(), "pub"), (self_ != "", self_), (d.body().isSome(), "body")],
+			self.generics(d.genericParams()).concat(self.params("param", d.params())).concat(self.result(d.returnType())));
+	}
+
+	fn methods(&self, ms: List<ast.FnDecl>) List<ResolveoutlineNode> {
+		return ms.map(m => self.function("method", m)).collect();
+	}
+
+	fn values(&self, word: string, d: ast.ValueDecl) ResolveoutlineNode {
+		var out = self.node(word, d.syntax(), resolveoutlineNames(d.names()), [(d.isPub(), "pub")], self.maybe(d.typ()));
+		if word == "const" {
+			// (For each name what chapter 2.9 says: a number, true, other, or
+			// that it is computed when the program starts.)
+			out.marks.push("is=" + text.join(d.names().map(t => self.constant(t.text())), ","));
+		}
+		return out;
+	}
+
+	fn declaration(&self, d: ast.Decl) List<ResolveoutlineNode> {
+		val n = d.syntax();
+		return match d {
+			Fn(x) => [self.function("fn", x)],
+			Struct(x) => [self.node("struct", n, resolveoutlineName(x.name()), [(x.isPub(), "pub")], self.generics(x.genericParams()).concat(self.fields(x.fields())).concat(self.methods(x.methods())))],
+			Enum(x) => [self.node("enum", n, resolveoutlineName(x.name()), [(x.isPub(), "pub")], self.generics(x.genericParams()).concat(x.variants().map(v => {
+				val marks = [(ast.attributes(v.syntax()).any(a => a.name() == "default"), "default"), (v.value().isSome(), "value")];
+				val payload = v.payload().map(p => ResolveoutlineNode(word: "payload", at: p.name.map(t => int(t.start())).unwrap(p.typ.map(t => int(t.syntax().start())).unwrap(0)), names: resolveoutlineName(p.name), kids: self.maybe(p.typ))).collect();
+				self.node("variant", v.syntax(), resolveoutlineName(v.name()), marks, payload)
+			}).collect()).concat(self.methods(x.methods())))],
+			Interface(x) => [self.node("interface", n, resolveoutlineName(x.name()), [(x.isPub(), "pub")], self.generics(x.genericParams()).concat(self.methods(x.methods())).concat(self.embeds(x.embeds())))],
+			Type(x) => [self.node(if x.isAlias() { "alias" } else { "type" }, n, resolveoutlineName(x.name()), [(x.isPub(), "pub")], self.generics(x.genericParams()).concat(self.maybe(x.typ())).concat(self.methods(x.methods())))],
+			Const(x) => [self.values("const", x)],
+			Var(x) => [self.values("var", x)],
+			Extend(x) => [self.node("impl", n, [], [], self.generics(x.genericParams()).concat(self.maybe(x.typ()).map(t => ResolveoutlineNode(word: "for", at: t.at, kids: [t])).collect()).concat(x.conformances().map(t => self.node("interface", t.syntax(), [], [], [self.typ(t)])).collect()).concat(self.methods(x.methods())))],
+			Overload(x) => [self.node("overload", n, resolveoutlineName(x.name()), [(x.isPub(), "pub")], x.members().map(m => ResolveoutlineNode(word: "member", at: int(m.syntax().start()), names: [(int(m.syntax().start()), m.syntax().text().trim())])).collect())],
+			_ => [],
+		};
+	}
+
+	fn file(&self, f: *check.File) ResolveoutlineNode {
+		var kids: List<ResolveoutlineNode> = [];
+		for d in f.root.imports() {
+			if !d.isDotted() {
+				continue;
+			}
+			kids.push(self.node("import", d.syntax(), resolveoutlineNames(d.segments()), [(d.wildcard(), "all")], d.names().map(t => ResolveoutlineNode(word: "take", at: int(t.start()), names: [(int(t.start()), t.text())])).collect().concat(d.alias().map(t => ResolveoutlineNode(word: "as", at: int(t.start()), names: [(int(t.start()), t.text())])).map(x => [x]).unwrap([]))));
+		}
+		for d in f.root.decls() {
+			kids.push(...self.declaration(d));
+		}
+		return ResolveoutlineNode(word: "file", at: 0, names: [(0, f.name)], kids: kids);
+	}
+}
+
+// resolveoutlineOf are the outlines of the files of a package that has
+// been checked.
+fn resolveoutlineOf(pkg: *types.Package, info: check.Info) List<ResolveoutlineNode> {
+	return resolvemodelNumbered(info.files).map(e => {
+		val i, f = e;
+		var form = ResolveoutlineForm(
+			says: n => {
+				val src = n.text().trim();
+				if val Ok(v) = int.parse(src, 0) {
+					return fmt.sprint(v);
+				}
+				var table = info;
+				return match table.types.get(check.nodeKey(i, n)) {
+					Some(tm) => tm.val.map(v => resolveoutlineValue(v.ExactString())).unwrap("other"),
+					None => if src == "true" || src == "false" { src } else { "wrong" },
+				};
+			},
+			constant: name => match pkg.scope.lookup(name) {
+				Some(o) => match typeof(o) {
+					*types.Const => resolveoutlineValue(if o.value == nil { "" } else { o.value.ExactString() }),
+					_ => "computed",
+				},
+				None => "other",
+			},
+		);
+		return form.file(f);
+	}).collect();
+}
+
+// resolveoutlineMade are the outlines of files that nobody has checked,
+// whose constants are given.
+fn resolveoutlineMade(files: List<*check.File>, consts: Map<string, string>) List<ResolveoutlineNode> {
+	return files.map(f => {
+		var form = ResolveoutlineForm(
+			says: n => match n.text().trim() {
+				"2 + 3" => "5",
+				"1.0" => "1",
+				src => match int.parse(src, 0) {
+					Ok(v) => fmt.sprint(v),
+					Err(_) => if src == "true" || src == "false" { src } else { "other" },
+				},
+			},
+			constant: name => consts.get(name).unwrap("other"),
+		);
+		return form.file(f);
+	}).collect();
+}
+
+// resolveoutlineValue is a value that a type can have in it, or other.
+fn resolveoutlineValue(s: string) string {
+	return if int.parse(s).isOk() || s == "true" || s == "false" { s } else { "other" };
+}
+
+// The text form: a line for each node, its first token's offset after the
+// word, then the names with their offsets, the marks, and after a bar the
+// source.
+fn resolveoutlineLines(n: ResolveoutlineNode, depth: int, out: *List<string>) {
+	var l = "  ".repeat(depth) + `${n.word} ${n.at}`;
+	for a in n.names {
+		l += ` ${a.0}:${a.1}`;
+	}
+	for m in n.marks {
+		l += " " + m;
+	}
+	if n.text != "" {
+		l += " | " + if n.text.contains("\n") { text.join(n.text.words(), " ") } else { n.text };
+	}
+	out.push(l);
+	for k in n.kids {
+		resolveoutlineLines(k, depth + 1, out);
+	}
+}
+
+// resolveoutlineRead is the way back.
+fn resolveoutlineRead(src: string) Result<List<ResolveoutlineNode>, string> {
+	val lines = src.lines().filter(l => l.trim() != "" && !l.startsWith("#")).collect();
+	var i = 0;
+	return resolveoutlineUnder(lines, 0, &i);
+}
+
+fn resolveoutlineUnder(lines: List<string>, depth: int, i: *int) Result<List<ResolveoutlineNode>, string> {
+	var out: List<ResolveoutlineNode> = [];
+	for *i < len(lines) {
+		val l = lines[*i];
+		val rest = l.trimStart();
+		val d = (len(l) - len(rest)) / 2;
+		if d < depth {
+			break;
+		}
+		if d > depth {
+			return Err(`the line ${text.quote(l)} is too deep`);
+		}
+		*i = *i + 1;
+		val head, src = rest.cut(" | ").unwrap((rest, ""));
+		val ws = head.words().collect();
+		if len(ws) < 2 {
+			return Err(`the line ${text.quote(l)} is too short`);
+		}
+		var n = ResolveoutlineNode(word: ws[0], at: int.parse(ws[1]).mapErr(_ => `the line ${text.quote(l)} has no offset`)?, text: src.trim());
+		for w in ws[2:] {
+			match w.cut(":") {
+				Some((a, b)) if int.parse(a).isOk() => n.names.push((int.parse(a).unwrap(0), b)),
+				_ => n.marks.push(w),
+			}
+		}
+		n.kids = resolveoutlineUnder(lines, depth + 1, i)?;
+		out.push(n);
+	}
+	return Ok(out);
+}
