@@ -666,6 +666,27 @@ it says; each is an error now, or does what docs/reference.md says.
 - **An arm of a `match`** on a union is one of its types, and `Some(x) =>` or
   `Colour.Red =>` there is an error, as a pattern `(a, b)` is where the
   value is no tuple. They failed inside the compiler.
+- **A match that leaves a value out** (docs/reference.md, Match) is an
+  error wherever the value differs from the others. `Circle(_)` and
+  `Rect(0, _)` were taken for all shapes, `(Some(true), _)` and `(None, _)`
+  for all pairs, and so were lists of which two elements are tested, arms
+  that all have a condition where the value is a list, an array or a
+  struct, and `match typeof(x)` with a condition, without `nil`, or with
+  `int` for a `~int`. For such a value no arm ran, and the match gave a
+  zero value or a pointer to nothing. Add the arm that the message names.
+  An `@open` enum of another package needs `_` within an option or a tuple
+  too.
+- **An arm took a value that is not its own**: `Box<string>` a `Box<int>`,
+  one of two types with the same name in two packages the other, a constant
+  300 the `u8` 44, and `nil` in a `match typeof(x)`, where the union has no
+  nil, its first type. The first two are right now, the others errors. So
+  are `int => ...` where the value is of a type parameter's type, which
+  named the value `int`; a field given twice in a pattern; two `...` in a
+  list's; and a constant that another package keeps for itself.
+- New: `(_, (a, b))` and lists within a tuple's pattern;
+  `Box<int>` and `Box<string>` as arms of one match; `time.Duration`, and
+  the name of a union, as an arm; `3 => ...` where the value is a
+  `T int | u8`.
 - **`self` outside of an `impl` block**, `fn f(self) {}`, was a function
   without parameters. **Names in a tuple type**, `(x: int, y: int)`, were
   forgotten: write `(int, int)`, or a struct. Both are errors.
