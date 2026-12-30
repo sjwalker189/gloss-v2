@@ -1,0 +1,532 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// What the pseudocode of chapters 3.2 to 3.4 takes from other chapters: the
+// calls of the container (3.1), the questions about types (2.1 to 2.4) and
+// about paths (R.6), and the predeclared types.
+
+import std.cmd.glossc.types;
+import std.crypto.sha256;
+import std.fs;
+import std.text;
+
+const unitboxSections = ["String", "Meta", "PosBase", "Pkg", "Name", "Type", "Obj", "ObjExt", "ObjDict", "Body"];
+
+struct UnitboxOpen {
+	section: int,
+	index: int,
+	refs: List<(int, int)>,
+	places: Map<(int, int), int>,
+	rest: Bytes,
+}
+
+struct Unitbox {
+	sections: List<List<Bytes>> = [],
+	texts: Map<string, int> = {},
+	open: Map<int, *UnitboxOpen> = {}, // by the number of the element's record
+	codes: Map<string, int>, // the numbers of TypeBasic and the others
+	made: Map<string, UnitrunVal> = {}, // the predeclared types and names
+}
+
+fn unitboxUint(n: u64) Bytes {
+	var out: Bytes = [];
+	var x = n;
+	for x >= 0x80 {
+		out.push(u8(x & 0x7f) | 0x80);
+		x >>= 7;
+	}
+	out.push(u8(x));
+	return out;
+}
+
+impl UnitboxOpen {
+	fn uint(&self, n: u64) {
+		self.rest.push(...unitboxUint(n));
+	}
+
+	fn ref(&self, section: int, index: int) {
+		val r = (section, index);
+		if self.places.get(r).isNone() {
+			self.places[r] = len(self.refs);
+			self.refs.push(r);
+		}
+		self.uint(u64(self.places[r]));
+	}
+}
+
+impl Unitbox {
+	fn text(&self, s: string) int {
+		if val Some(i) = self.texts.get(s) {
+			return i;
+		}
+		val i = len(self.sections[0]);
+		self.sections[0].push(Bytes(s));
+		self.texts[s] = i;
+		return i;
+	}
+
+	// file is the whole file, or what is wrong with the calls.
+	fn file(self) Result<Bytes, string> {
+		if len(self.open) > 0 {
+			return Err(`${len(self.open)} elements were begun and never finished`);
+		}
+		var out: Bytes = [];
+		var ends: List<int> = [];
+		var data: Bytes = [];
+		val four = (n: int) => {
+			out.push(u8(n), u8(n >> 8), u8(n >> 16), u8(n >> 24));
+		};
+		four(4);
+		four(0);
+		for es in self.sections {
+			for e in es {
+				data.push(...e);
+				ends.push(len(data));
+			}
+			four(len(ends));
+		}
+		for e in ends {
+			four(e);
+		}
+		out.push(...data);
+		out.push(...sha256.sum(out)[:8]);
+		return Ok(out);
+	}
+
+	// value writes a constant (3.1).
+	fn value(&self, e: *UnitboxOpen, form: string, x: string) string {
+		val code = (n: string) => e.uint(u64(self.codes.get(n).unwrap(99)));
+		val whole = (s: string) => {
+			e.ref(0, self.text(string(unitboxWhole(s.trimPrefix("-")))));
+			e.uint(if s.startsWith("-") { 1 } else { 0 });
+		};
+		e.uint(0);
+		match form {
+			"bool" => {
+				code("ValBool");
+				e.uint(if x == "true" { 1 } else { 0 });
+			}
+			"text" => {
+				code("ValString");
+				e.ref(0, self.text(x));
+			}
+			"whole" => match int.parse(x) {
+				Ok(n) => {
+					code("ValInt64");
+					e.uint(if n < 0 { ^(u64(n) << 1) } else { u64(n) << 1 });
+				}
+				Err(_) => {
+					code("ValBigInt");
+					whole(x);
+				}
+			},
+			"fraction" => {
+				code("ValBigRat");
+				val a, b = x.cut("/").unwrap((x, "1"));
+				whole(a);
+				whole(b);
+			}
+			"float" => {
+				code("ValBigFloat");
+				e.ref(0, self.text(x));
+			}
+			_ => return `a value of the form ${form}`,
+		}
+		return "";
+	}
+}
+
+// unitboxWhole is a number, given in decimal, as bytes, the highest first.
+fn unitboxWhole(s: string) Bytes {
+	var out: Bytes = []; // the lowest first
+	for c in Bytes(s) {
+		var carry = int(c - '0');
+		for i, b in out {
+			carry += int(b) * 10;
+			out[i] = u8(carry);
+			carry >>= 8;
+		}
+		for carry > 0 {
+			out.push(u8(carry));
+			carry >>= 8;
+		}
+	}
+	return out.reverse().collect();
+}
+
+fn unitboxText(v: UnitrunVal) string {
+	return match v {
+		Text(s) => s,
+		_ => "",
+	};
+}
+
+fn unitboxItems(v: UnitrunVal) List<UnitrunVal> {
+	return match v {
+		Items(l) => l.items,
+		_ => [],
+	};
+}
+
+fn unitboxUnder(m: *Unitrun, v: UnitrunVal) UnitrunVal {
+	var x = v;
+	for {
+		val r = match x {
+			Rec(r) => r,
+			_ => return m.fail(`${unitrunShow(x)} is no type`),
+		};
+		val next = match r.kind {
+			"Alias" => "rhs",
+			"TypeParam" => "constraint",
+			"Named" => "under",
+			_ => return x,
+		};
+		if r.fields.get(next).isNone() {
+			return m.fail(`the description does not say what ${unitrunShow(x)} stands for`);
+		}
+		x = r.fields[next];
+	}
+}
+
+fn unitboxUnalias(v: UnitrunVal) UnitrunVal {
+	var x = v;
+	for {
+		match x {
+			Rec(r) if r.kind == "Alias" => x = r.fields["rhs"],
+			_ => return x,
+		}
+	}
+}
+
+// unitboxIdentical is chapter 2.3's question, for the types that a slot of
+// an enum may have.
+fn unitboxIdentical(m: *Unitrun, x: UnitrunVal, y: UnitrunVal) bool {
+	val a, b = match (unitboxUnalias(x), unitboxUnalias(y)) {
+		(Rec(a), Rec(b)) => (a, b),
+		_ => return false,
+	};
+	if a == b {
+		return true;
+	}
+	if a.kind != b.kind {
+		return false;
+	}
+	val f = (r: *UnitrunRec, n: string) => m.field(UnitrunVal.Rec(r), n);
+	val same = (n: string) => unitrunSame(f(a, n), f(b, n));
+	val typ = (n: string) => unitboxIdentical(m, f(a, n), f(b, n));
+	val all = (n: string, eq: fn(UnitrunVal, UnitrunVal) bool) => {
+		val p, q = unitboxItems(f(a, n)), unitboxItems(f(b, n));
+		return unitrunPairs(p, q, eq);
+	};
+	val types_ = (n: string) => all(n, (p, q) => unitboxIdentical(m, p, q));
+	val vars_ = (n: string) => all(n, (p, q) => unitboxIdentical(m, m.field(p, "typ"), m.field(q, "typ")));
+	return match a.kind {
+		"Basic" => same("kind"),
+		"Pointer" | "Slice" => typ("elem"),
+		"Array" => same("len") && same("lenOf") && typ("elem"),
+		"ConstArg" => same("value") && typ("typ"),
+		"MapType" => typ("key") && typ("elem"),
+		"Chan" => same("dir_") && typ("elem"),
+		"Tuple" => types_("elems"),
+		"Signature" => same("variadic") && vars_("params") && vars_("results"),
+		"Struct" => vars_("fields") && all("fields", (p, q) => unitrunSame(m.field(p, "name"), m.field(q, "name")) && unitrunSame(m.field(p, "pub"), m.field(q, "pub"))),
+		"Union" => same("hasNil") && types_("members"),
+		"Interface" => all("methods", (p, q) => unitrunSame(m.field(p, "name"), m.field(q, "name")) && unitboxIdentical(m, m.field(p, "sig"), m.field(q, "sig"))) && types_("embeddeds") && len(unitboxItems(f(a, "terms"))) == 0 && len(unitboxItems(f(b, "terms"))) == 0,
+		"Named" => {
+			val o, p = f(a, "origin"), f(b, "origin");
+			o != UnitrunVal.Absent && unitrunSame(o, p) && types_("targs")
+		}
+		_ => false,
+	};
+}
+
+// unitboxComparable is chapter 2.4's question.
+fn unitboxComparable(m: *Unitrun, t: UnitrunVal, seen: *List<UnitrunVal>) bool {
+	val u = unitboxUnder(m, t);
+	val r = match (u, unitboxUnalias(t)) {
+		(_, Rec(p)) if p.kind == "TypeParam" => return match u {
+			Rec(i) if i.kind == "Interface" => true,
+			_ => unitboxComparable(m, u, seen),
+		},
+		(Rec(r), _) => r,
+		_ => return false,
+	};
+	val all = (list: UnitrunVal, typ: bool) => unitboxItems(list).all(x => unitboxComparable(m, if typ { m.field(x, "typ") } else { x }, seen));
+	if ["Struct", "Tuple", "Enum"].contains(r.kind) {
+		if seen.any(x => unitboxIdentical(m, x, t)) {
+			return true;
+		}
+		seen.push(t);
+	}
+	return match r.kind {
+		"Basic" => r.fields["kind"] != UnitrunVal.Text("UntypedNil"),
+		"Pointer" | "Chan" | "Interface" => true,
+		"Struct" => all(m.field(u, "fields"), true),
+		"Array" => unitboxComparable(m, r.fields["elem"], seen),
+		"Tuple" => all(m.field(u, "elems"), false),
+		"Union" => all(m.field(u, "members"), false),
+		"Enum" => unitboxItems(m.field(u, "variants")).all(v => all(m.field(v, "fields"), true)),
+		_ => false,
+	};
+}
+
+// unitboxAsKind is a value as one of the basic type that t stands for: a
+// whole number for a floating-point type is a fraction (2.9).
+fn unitboxAsKind(m: *Unitrun, v: UnitrunVal, t: UnitrunVal) UnitrunVal {
+	val kind = unitboxText(m.field(unitboxUnder(m, t), "kind"));
+	return match v {
+		Exact(f, x) => if kind.startsWith("F") && f == "whole" {
+			UnitrunVal.Exact("fraction", x + "/1")
+		} else if !kind.startsWith("F") && f == "fraction" && x.endsWith("/1") {
+			UnitrunVal.Exact("whole", x.trimSuffix("/1"))
+		} else {
+			v
+		},
+		_ => m.fail(`${unitrunShow(v)} is no constant`),
+	};
+}
+
+// unitboxMember is the member of a union that a constant of the type t
+// becomes (2.4), for the types that a default has: its own, or else the
+// first that has it.
+fn unitboxMember(m: *Unitrun, u: UnitrunVal, t: UnitrunVal) UnitrunVal {
+	val kind = unitboxText(m.field(t, "kind"));
+	val own = match kind {
+		"UntypedBool" => "Bool",
+		"UntypedInt" => "Int",
+		"UntypedRune" => "I32",
+		"UntypedFloat" => "F64",
+		"UntypedString" => "String",
+		_ => kind,
+	};
+	val all = unitboxItems(m.field(u, "members"));
+	val kindOf_ = (x: UnitrunVal) => match unitboxUnder(m, x) {
+		Rec(r) if r.kind == "Basic" => unitboxText(r.fields["kind"]),
+		_ => "",
+	};
+	return all.find(x => match unitboxUnalias(x) {
+		Rec(r) => r.kind == "Basic" && kindOf_(x) == own,
+		_ => false,
+	}) ?? all.find(x => match own {
+		"Int" | "I32" => ["Int", "I8", "I16", "I32", "I64", "Uint", "U8", "U16", "U32", "U64", "F32", "F64"].contains(kindOf_(x)),
+		"F64" => ["F32", "F64"].contains(kindOf_(x)),
+		_ => kindOf_(x) == own,
+	}) ?? UnitrunVal.Absent;
+}
+
+// unitboxOpenType reports whether a type has a type parameter in it.
+fn unitboxOpenType(m: *Unitrun, t: UnitrunVal) bool {
+	val r = match unitboxUnalias(t) {
+		Rec(r) => r,
+		_ => return false,
+	};
+	val any_ = (n: string) => unitboxItems(m.field(t, n)).any(x => unitboxOpenType(m, x));
+	val vars_ = (x: UnitrunVal, n: string) => unitboxItems(m.field(x, n)).any(v => unitboxOpenType(m, m.field(v, "typ")));
+	val self_ = UnitrunVal.Rec(r);
+	return match r.kind {
+		"TypeParam" => true,
+		"Pointer" | "Slice" | "Chan" => unitboxOpenType(m, r.fields["elem"]),
+		"Array" => r.fields.get("lenOf").isSome() || unitboxOpenType(m, r.fields["elem"]),
+		"MapType" => unitboxOpenType(m, r.fields["key"]) || unitboxOpenType(m, r.fields["elem"]),
+		"Tuple" => any_("elems"),
+		"Union" => any_("members"),
+		"Named" => any_("targs"),
+		"Signature" => vars_(self_, "params") || vars_(self_, "results"),
+		"Struct" => vars_(self_, "fields"),
+		"Interface" => unitboxItems(m.field(self_, "methods")).any(f => unitboxOpenType(m, m.field(f, "sig"))) || any_("embeddeds"),
+		_ => false,
+	};
+}
+
+// unitboxHosts are the functions, for a file that is written into box, of
+// the package whose records are all.
+fn unitboxHosts(box: *Unitbox, all: List<*UnitrunRec>) Map<string, UnitrunHost> {
+	if len(box.sections) == 0 {
+		for _ in unitboxSections {
+			box.sections.push([]);
+		}
+	}
+	for r in all {
+		if val Some(Text(n)) = r.fields.get("predeclared") {
+			box.made[n] = UnitrunVal.Rec(r);
+		}
+		if r.kind == "TypeName" && r.fields.get("pkg").isNone() {
+			if val Some(Text(n)) = r.fields.get("name") {
+				box.made["the name " + n] = UnitrunVal.Rec(r);
+			}
+		}
+	}
+	val make_ = (m: *Unitrun, key: string, kind: string, fields: Map<string, UnitrunVal>) => {
+		if val Some(v) = box.made.get(key) {
+			return v;
+		}
+		m.ids++;
+		val v = UnitrunVal.Rec(&UnitrunRec(kind: kind, id: m.ids, fields: fields));
+		box.made[key] = v;
+		return v;
+	};
+	val element = (m: *Unitrun, v: UnitrunVal) => match v {
+		Rec(r) => match box.open.get(r.id) {
+			Some(e) => e,
+			None => {
+				m.fail("an element that is finished is written on");
+				&UnitboxOpen(section: 0, index: 0, refs: [], places: {}, rest: [])
+			}
+		},
+		_ => {
+			m.fail("no element to write on");
+			&UnitboxOpen(section: 0, index: 0, refs: [], places: {}, rest: [])
+		}
+	};
+	val number = (m: *Unitrun, v: UnitrunVal) => match v {
+		Num(n) => n,
+		_ => {
+			m.fail(`${unitrunShow(v)} is written as a number`);
+			0
+		}
+	};
+	val section = (m: *Unitrun, v: UnitrunVal) => unitboxSections.indexOf(unitboxText(v)) ?? {
+		m.fail(`${unitrunShow(v)} is no section`);
+		0
+	};
+	val truth = (b: bool) => UnitrunVal.Truth(b);
+	val path = (f: fn(string) bool) => UnitrunHost(1, (_: *Unitrun, a: List<UnitrunVal>) => UnitrunVal.Truth(f(unitboxText(a[0]))));
+	return {
+		"begin": UnitrunHost(1, (m, a) => {
+			val s = section(m, a[0]);
+			val i = len(box.sections[s]);
+			box.sections[s].push([]);
+			m.ids++;
+			box.open[m.ids] = &UnitboxOpen(section: s, index: i, refs: [], places: {}, rest: []);
+			return UnitrunVal.Rec(&UnitrunRec(kind: "Element", id: m.ids, fields: {"number": UnitrunVal.Num(i)}));
+		}),
+		"finish": UnitrunHost(1, (m, a) => {
+			val e = element(m, a[0]);
+			if !m.over() {
+				var b = unitboxUint(u64(len(e.refs)));
+				for r in e.refs {
+					b.push(...unitboxUint(u64(r.0)));
+					b.push(...unitboxUint(u64(r.1)));
+				}
+				b.push(...e.rest);
+				box.sections[e.section][e.index] = b;
+				if val Rec(r) = a[0] {
+					delete(box.open, r.id);
+				}
+			}
+			return UnitrunVal.Absent;
+		}),
+		"uint": UnitrunHost(2, (m, a) => {
+			element(m, a[0]).uint(u64(number(m, a[1])));
+			return UnitrunVal.Absent;
+		}),
+		"code": UnitrunHost(2, (m, a) => {
+			match box.codes.get(unitboxText(a[1])) {
+				Some(n) => element(m, a[0]).uint(u64(n)),
+				None => _ = m.fail(`${unitrunShow(a[1])} is no code`),
+			}
+			return UnitrunVal.Absent;
+		}),
+		"bool": UnitrunHost(2, (m, a) => {
+			match a[1] {
+				Truth(b) => element(m, a[0]).uint(if b { 1 } else { 0 }),
+				_ => _ = m.fail(`${unitrunShow(a[1])} is written as a bool`),
+			}
+			return UnitrunVal.Absent;
+		}),
+		"string": UnitrunHost(2, (m, a) => {
+			match a[1] {
+				Text(s) => element(m, a[0]).ref(0, box.text(s)),
+				_ => _ = m.fail(`${unitrunShow(a[1])} is written as a string`),
+			}
+			return UnitrunVal.Absent;
+		}),
+		"ref": UnitrunHost(3, (m, a) => {
+			element(m, a[0]).ref(section(m, a[1]), number(m, a[2]));
+			return UnitrunVal.Absent;
+		}),
+		"value": UnitrunHost(2, (m, a) => {
+			match a[1] {
+				Exact(f, x) => {
+					val wrong = box.value(element(m, a[0]), f, x);
+					if wrong != "" {
+						m.fail(wrong);
+					}
+				}
+				_ => _ = m.fail(`${unitrunShow(a[1])} is written as a constant`),
+			}
+			return UnitrunVal.Absent;
+		}),
+		"size": UnitrunHost(1, (m, a) => match a[0] {
+			Items(l) => UnitrunVal.Num(len(l.items)),
+			Text(s) => UnitrunVal.Num(len(s)),
+			Dict(d) => UnitrunVal.Num(len(d.have)),
+			_ => m.fail(`the size of ${unitrunShow(a[0])}`),
+		}),
+		"larger": UnitrunHost(2, (m, a) => UnitrunVal.Num(max(number(m, a[0]), number(m, a[1])))),
+		"upTo": UnitrunHost(1, (m, a) => {
+			var out: List<UnitrunVal> = [];
+			for i in number(m, a[0]) {
+				out.push(UnitrunVal.Num(i));
+			}
+			return unitrunItems(out);
+		}),
+		"placeOf": UnitrunHost(2, (m, a) => match unitboxItems(a[1]).findIndex(x => unitrunSame(x, a[0])) {
+			Some(i) => UnitrunVal.Num(i),
+			None => m.fail(`${unitrunShow(a[0])} is not in ${unitrunShow(a[1])}`),
+		}),
+		"starts": UnitrunHost(2, (_, a) => truth(unitboxText(a[0]).startsWith(unitboxText(a[1])))),
+		"inDir": UnitrunHost(2, (_, a) => {
+			val dir, name = unitboxText(a[0]), unitboxText(a[1]);
+			return UnitrunVal.Text(if dir == "" || name.startsWith("/") { name } else { fs.join(dir, name) });
+		}),
+		"upper": UnitrunHost(1, (_, a) => UnitrunVal.Text(unitboxText(a[0]).toUpper())),
+		"lower": UnitrunHost(1, (_, a) => UnitrunVal.Text(unitboxText(a[0]).toLower())),
+		"under": UnitrunHost(1, (m, a) => unitboxUnder(m, a[0])),
+		"identical": UnitrunHost(2, (m, a) => truth(unitboxIdentical(m, a[0], a[1]))),
+		"isComparable": UnitrunHost(1, (m, a) => {
+			var seen: List<UnitrunVal> = [];
+			return truth(unitboxComparable(m, a[0], &seen));
+		}),
+		"basic": UnitrunHost(1, (m, a) => {
+			val k = unitboxText(a[0]);
+			return make_(m, k, "Basic", {"kind": a[0], "name": UnitrunVal.Text(k.toLower())});
+		}),
+		"void": UnitrunHost(0, (m, _) => make_(m, "void", "Struct", {"predeclared": UnitrunVal.Text("void")})),
+		"comparable": UnitrunHost(0, (m, _) => make_(m, "comparable", "Interface", {"predeclared": UnitrunVal.Text("comparable")})),
+		"universe": UnitrunHost(1, (m, a) => make_(m, "the name " + unitboxText(a[0]), "TypeName", {"name": a[0]})),
+		"join": UnitrunHost(2, (_, a) => UnitrunVal.Text(text.join(unitboxItems(a[0]).map(x => unitboxText(x)), unitboxText(a[1])))),
+		"sorted": UnitrunHost(1, (m, a) => match a[0] {
+			Dict(d) => unitrunItems(d.have.entries().collect().sortedBy((x, y) => text.compare(x.0.s, y.0.s)).map(e => e.1).collect()),
+			_ => m.fail("no map to sort"),
+		}),
+		"exact": UnitrunHost(2, (_, a) => UnitrunVal.Exact(unitboxText(a[0]), unitboxText(a[1]))),
+		"asKind": UnitrunHost(2, (m, a) => unitboxAsKind(m, a[0], a[1])),
+		"typeOfValue": UnitrunHost(1, (m, a) => match a[0] {
+			Exact(f, x) => m.call("basic", [UnitrunVal.Text(match f {
+				"bool" => "Bool",
+				"text" => "String",
+				"whole" => if x.startsWith("-") { "Int" } else { "Uint" },
+				_ => "F64",
+			})]),
+			_ => m.fail("no value"),
+		}),
+		"memberFor": UnitrunHost(3, (m, a) => unitboxMember(m, a[0], a[1])),
+		"hasTypeParams": UnitrunHost(1, (m, a) => truth(unitboxOpenType(m, a[0]))),
+		"isUntyped": UnitrunHost(1, (_, a) => truth(match a[0] {
+			Rec(r) => match r.fields.get("kind") {
+				Some(Text(k)) => k.startsWith("Untyped"),
+				_ => false,
+			},
+			_ => false,
+		})),
+		"isBase": path(types.isBasePkg),
+		"isCore": path(types.isCorePkg),
+		"isGoNamed": path(types.isGoNamedPkg),
+		"isRuntime": path(types.isRuntimeLayer),
+		"isLegacy": path(types.isLegacyPkg),
+	};
+}

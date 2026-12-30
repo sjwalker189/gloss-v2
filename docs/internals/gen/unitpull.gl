@@ -1,0 +1,321 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// What the pseudocode of chapter 3.4 takes from other chapters: the calls
+// that read the container (3.1), texts, and the predeclared types.
+
+import std.cmd.glossc.importer;
+import std.fmt;
+import std.text;
+
+struct UnitpullData {
+	sections: List<List<Bytes>>,
+}
+
+struct UnitpullElement {
+	data: *UnitpullData,
+	refs: List<(int, int)>,
+	rest: Bytes,
+	at: int = 0,
+}
+
+struct Unitpull {
+	files: fn(string) Result<Bytes, string>, // the export file of a path
+	can: fn(string) bool, // whether there is one
+	codes: Map<string, int>,
+	data: Map<int, *UnitpullData> = {},
+	open: Map<int, *UnitpullElement> = {},
+	made: Map<string, UnitrunVal> = {},
+}
+
+// unitpullUint reads a number at a place, which it moves; -1 if the bytes
+// end in it.
+fn unitpullUint(b: Bytes, at: *int) u64 {
+	var x: u64 = 0;
+	for i in 10 {
+		if *at >= len(b) {
+			break;
+		}
+		val c = b[*at];
+		*at += 1;
+		x |= u64(c & 0x7f) << (7 * i);
+		if c < 0x80 {
+			return x;
+		}
+	}
+	return ^u64(0);
+}
+
+fn unitpullFour(b: Bytes, at: int) int {
+	return int(b[at]) | int(b[at + 1]) << 8 | int(b[at + 2]) << 16 | int(b[at + 3]) << 24;
+}
+
+fn unitpullData(b: Bytes) Result<*UnitpullData, string> {
+	if len(b) < 56 || unitpullFour(b, 0) != 4 || unitpullFour(b, 4) != 0 {
+		return Err("no export data of the version 4 without markers");
+	}
+	val d = &UnitpullData(sections: []);
+	val base = 48 + 4 * unitpullFour(b, 44);
+	var i, start = 0, base;
+	for s in 10 {
+		var es: List<Bytes> = [];
+		for i < unitpullFour(b, 8 + 4 * s) {
+			val end = base + unitpullFour(b, 48 + 4 * i);
+			if start > end || end + 8 > len(b) {
+				return Err(`the element ${i} goes on after the file`);
+			}
+			es.push(b[start:end]);
+			start = end;
+			i++;
+		}
+		d.sections.push(es);
+	}
+	return Ok(d);
+}
+
+// unitpullDecimal is a number of bytes, the highest first, in decimal.
+fn unitpullDecimal(b: Bytes) string {
+	var digits: Bytes = []; // the lowest first
+	for x in b {
+		var carry = int(x);
+		for i, d in digits {
+			carry += int(d) * 256;
+			digits[i] = u8(carry % 10);
+			carry /= 10;
+		}
+		for carry > 0 {
+			digits.push(u8(carry % 10));
+			carry /= 10;
+		}
+	}
+	if len(digits) == 0 {
+		return "0";
+	}
+	return string(Bytes(digits.reverse().map(d => d + '0').collect()));
+}
+
+impl Unitpull {
+	fn value(self, m: *Unitrun, e: *UnitpullElement) UnitrunVal {
+		val code = (n: string) => u64(self.codes.get(n).unwrap(99));
+		val uint = () => unitpullUint(e.rest, &e.at);
+		val string_ = () => {
+			val i = int(uint());
+			return if i >= 0 && i < len(e.refs) { e.data.sections[0][e.refs[i].1] } else { Bytes("") };
+		};
+		val whole = () => {
+			val x = unitpullDecimal(string_());
+			return if uint() == 1 { "-" + x } else { x };
+		};
+		if uint() != 0 {
+			return m.fail("a complex number");
+		}
+		val c = uint();
+		if c == code("ValBool") {
+			return UnitrunVal.Exact("bool", if uint() == 1 { "true" } else { "false" });
+		} else if c == code("ValString") {
+			return UnitrunVal.Exact("text", string(string_()));
+		} else if c == code("ValInt64") {
+			val u = uint();
+			return UnitrunVal.Exact("whole", fmt.sprint(if u & 1 != 0 { ^int(u >> 1) } else { int(u >> 1) }));
+		} else if c == code("ValBigInt") {
+			return UnitrunVal.Exact("whole", whole());
+		} else if c == code("ValBigRat") {
+			val a = whole();
+			return UnitrunVal.Exact("fraction", a + "/" + whole());
+		} else if c == code("ValBigFloat") {
+			return UnitrunVal.Exact("float", string(string_()));
+		}
+		return m.fail(`${c} is the code of no value`);
+	}
+}
+
+// unitpullHosts are the functions with which the pages read what p finds.
+fn unitpullHosts(p: *Unitpull) Map<string, UnitrunHost> {
+	val none_ = &UnitpullElement(data: &UnitpullData(sections: []), refs: [], rest: []);
+	val element = (m: *Unitrun, v: UnitrunVal) => match v {
+		Rec(r) => p.open.get(r.id) ?? {
+			m.fail("no element to read");
+			none_
+		},
+		_ => {
+			m.fail("no element to read");
+			none_
+		}
+	};
+	val record = (m: *Unitrun, kind: string, fields: Map<string, UnitrunVal>) => {
+		m.ids++;
+		return UnitrunVal.Rec(&UnitrunRec(kind: kind, id: m.ids, fields: fields));
+	};
+	val once = (m: *Unitrun, key: string, kind: string, fields: Map<string, UnitrunVal>) => {
+		if val Some(v) = p.made.get(key) {
+			return v;
+		}
+		val v = record(m, kind, fields);
+		p.made[key] = v;
+		return v;
+	};
+	val uint = (m: *Unitrun, v: UnitrunVal) => {
+		val e = element(m, v);
+		val x = unitpullUint(e.rest, &e.at);
+		if x > u64(1) << 62 {
+			m.fail("an element ends too early");
+			return 0;
+		}
+		return int(x);
+	};
+	val ref = (m: *Unitrun, v: UnitrunVal) => {
+		val e = element(m, v);
+		val i = uint(m, v);
+		if i >= len(e.refs) {
+			m.fail(`an element has no reference ${i}`);
+			return (0, 0);
+		}
+		return e.refs[i];
+	};
+	val text_ = (s: string) => UnitrunVal.Text(s);
+	val pair = (a: UnitrunVal, b: UnitrunVal) => unitrunItems([a, b]);
+	val number = (m: *Unitrun, s: string) => match int.parse(s) {
+		Ok(n) => UnitrunVal.Num(n),
+		Err(_) => m.fail(`${text.quote(s)} is no number`),
+	};
+	return {
+		"bytesFor": UnitrunHost(1, (m, a) => match (p.files)(unitboxText(a[0])) {
+			Ok(b) => text_(string(b)),
+			Err(e) => m.stop(e),
+		}),
+		"canImport": UnitrunHost(1, (_, a) => UnitrunVal.Truth((p.can)(unitboxText(a[0])))),
+		"openData": UnitrunHost(1, (m, a) => match unitpullData(Bytes(unitboxText(a[0]))) {
+			Ok(d) => {
+				val r = record(m, "Data", {});
+				p.data[m.ids] = d;
+				r
+			}
+			Err(e) => m.stop(e),
+		}),
+		"read": UnitrunHost(3, (m, a) => {
+			val data = match a[0] {
+				Rec(r) => p.data.get(r.id) ?? none_.data,
+				_ => none_.data,
+			};
+			val s = unitboxSections.indexOf(unitboxText(a[1])).unwrap(-1);
+			val n = match a[2] {
+				Num(n) => n,
+				_ => -1,
+			};
+			if s < 0 || n < 0 || len(data.sections) == 0 {
+				return m.fail(`there is no element ${unitrunShow(a[1])} ${unitrunShow(a[2])}`);
+			}
+			if n >= len(data.sections[s]) {
+				return m.fail(`the section ${unitrunShow(a[1])} has no element ${n}`);
+			}
+			val e = &UnitpullElement(data: data, refs: [], rest: data.sections[s][n]);
+			for _ in int(unitpullUint(e.rest, &e.at)) {
+				val x = int(unitpullUint(e.rest, &e.at));
+				e.refs.push((x, int(unitpullUint(e.rest, &e.at))));
+			}
+			val r = record(m, "Element", {});
+			p.open[m.ids] = e;
+			return r;
+		}),
+		"uintOf": UnitrunHost(1, (m, a) => UnitrunVal.Num(uint(m, a[0]))),
+		"boolOf": UnitrunHost(1, (m, a) => UnitrunVal.Truth(uint(m, a[0]) == 1)),
+		"refOf": UnitrunHost(1, (m, a) => UnitrunVal.Num(ref(m, a[0]).1)),
+		"stringOf": UnitrunHost(1, (m, a) => {
+			val e = element(m, a[0]);
+			val s, i = ref(m, a[0]);
+			return if m.over() { UnitrunVal.Absent } else if s != 0 { m.fail("a reference to a string leads elsewhere") } else { text_(string(e.data.sections[0][i])) };
+		}),
+		"codeOf": UnitrunHost(2, (m, a) => {
+			val n = uint(m, a[0]);
+			val start = match unitboxText(a[1]) {
+				"Objects" => "Obj",
+				"Types" => "Type",
+				_ => "",
+			};
+			for name, k in p.codes {
+				val basic = !["Obj", "Type", "Val"].any(s => name.startsWith(s));
+				if k == n && (if start == "" { basic } else { name.startsWith(start) }) {
+					return text_(name);
+				}
+			}
+			return m.fail(`${n} is no code of ${unitboxText(a[1])}`);
+		}),
+		"valueOf": UnitrunHost(1, (m, a) => p.value(m, element(m, a[0]))),
+		"valueText": UnitrunHost(1, (m, a) => match a[0] {
+			Exact(_, x) => text_(x),
+			_ => m.fail("no constant"),
+		}),
+		"wholeNumber": UnitrunHost(1, (m, a) => match a[0] {
+			Exact(_, x) => number(m, x),
+			_ => m.fail("no constant"),
+		}),
+		"wholeOf": UnitrunHost(1, (m, a) => number(m, unitboxText(a[0]))),
+		"trim": UnitrunHost(1, (_, a) => text_(unitboxText(a[0]).trim())),
+		"ends": UnitrunHost(2, (_, a) => UnitrunVal.Truth(unitboxText(a[0]).endsWith(unitboxText(a[1])))),
+		"linesOf": UnitrunHost(1, (_, a) => unitrunItems(unitboxText(a[0]).split("\n").map(l => text_(l)).collect())),
+		"wordsOf": UnitrunHost(1, (_, a) => unitrunItems(unitboxText(a[0]).words().map(l => text_(l)).collect())),
+		"splitAt": UnitrunHost(2, (_, a) => unitrunItems(unitboxText(a[0]).split(unitboxText(a[1])).map(l => text_(l)).collect())),
+		"cutAt": UnitrunHost(2, (_, a) => match unitboxText(a[0]).cut(unitboxText(a[1])) {
+			Some((x, y)) => pair(text_(x), text_(y)),
+			None => pair(a[0], UnitrunVal.Absent),
+		}),
+		"cutAtLast": UnitrunHost(2, (_, a) => {
+			val s, by = unitboxText(a[0]), unitboxText(a[1]);
+			val parts = s.split(by).collect();
+			val last = parts[len(parts) - 1];
+			return if len(parts) < 2 { pair(a[0], UnitrunVal.Absent) } else { pair(text_(s[:len(s) - len(last) - len(by)]), text_(last)) };
+		}),
+		"keys": UnitrunHost(1, (m, a) => match a[0] {
+			Dict(d) => unitrunItems(d.have.keys().map(k => k.s).collect().sortedBy(text.compare).map(s => text_(s)).collect()),
+			_ => m.fail("no map"),
+		}),
+		"builtins": UnitrunHost(0, (m, _) => once(m, "builtin", "Package", {})),
+		"unsafe": UnitrunHost(0, (m, _) => once(m, "unsafe", "Package", {"path": text_("unsafe"), "name": text_("unsafe")})),
+		"isBasePath": UnitrunHost(1, (_, a) => UnitrunVal.Truth(importer.isBasePath(unitboxText(a[0])))),
+		"predeclared": UnitrunHost(2, (m, a) => {
+			val name = unitboxText(a[1]);
+			val o = once(m, "name " + name, "TypeName", {"name": a[1], "pkg": a[0]});
+			if val Rec(r) = o {
+				if r.fields.get("typ").isNone() {
+					r.fields["typ"] = match name {
+						"any" | "comparable" => m.call("comparableOrAny", [a[1]]),
+						"Pointer" => m.call("basic", [text_("UnsafePointer")]),
+						_ => record(m, "Named", {"obj": o}),
+					};
+				}
+			}
+			return o;
+		}),
+		"comparableOrAny": UnitrunHost(1, (m, a) => once(m, "type " + unitboxText(a[0]), "Interface", {"predeclared": a[0]})),
+		"instantiate": UnitrunHost(2, (m, a) => record(m, "Named", {"obj": m.field(a[0], "obj"), "origin": a[0], "targs": a[1]})),
+	};
+}
+
+// unitpullRecord is a package that the pages read, as the others are
+// described: what it declares, sorted by name.
+fn unitpullRecord(m: *Unitrun, p: UnitrunVal) UnitrunVal {
+	var out: List<UnitrunVal> = [];
+	// (Reading an object may bring others.)
+	for _ in 2 {
+		out = [];
+		val names = match m.field(p, "called") {
+			Dict(d) => d.have.keys().map(k => k.s).collect().sortedBy(text.compare),
+			_ => return p,
+		};
+		for k in names {
+			val o = m.call("lookup", [p, UnitrunVal.Text(k)]);
+			if val Rec(r) = o {
+				if r.fields.get("name") == Some(UnitrunVal.Text(k)) {
+					out.push(o);
+				}
+			}
+		}
+	}
+	if val Rec(r) = p {
+		r.fields["declares"] = unitrunItems(out);
+	}
+	return p;
+}
