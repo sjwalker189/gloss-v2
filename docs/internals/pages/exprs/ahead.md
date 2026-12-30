@@ -94,9 +94,16 @@ channel():
         return next is 'chan'
     return here is 'chan'
         and next in TypeStart
+
+channelHere():  -- where a value stands
+    if here is 'chan':
+        return next in ChanStart
+    return channel()
 ```
 
 `chan`, `send` and `recv` are names to the lexer, so `chan` alone is a variable. A channel's type may also begin with a `<-`. Only `type` looks for that. In an expression `prefix` has taken the `<-` before anybody asks, and a pattern cannot start with one.
+
+Where a value stands, a variable may be called `chan`, and `chan * 2`, `chan[0]` and `chan(x)` go on with it. So `channelHere`, which the start of an operand asks, wants a token behind the word that no operand can be followed by. [[rule:ChanStart]] has them.
 
 ## Words that are also names
 
@@ -133,6 +140,9 @@ casts():
     depth <- 0
     i <- next
     while true:
+        if i is "{" and i - 1 is "struct"
+                or "interface":
+            i <- fieldsEnd(i) + 1
         if i is "(" or "[" or "{":
             depth <- depth + 1
         if i is ")" or "]" or "}":
@@ -141,9 +151,17 @@ casts():
             return i + 1 in OperandStart
         if i is ";" or EOF: return false
         i <- i + 1
+
+fieldsEnd(i):  -- the } for the { at i
+    depth <- 0
+    while true:
+        if i is "{": depth <- depth + 1
+        if i is "}": depth <- depth - 1
+        if depth = 0 or i is EOF: return i
+        i <- i + 1
 ```
 
-`transmute(u64) x` takes the bits of `x` as another type. `transmute(x)` alone calls a function of that name. The parser finds the `)` and looks at what is behind. `OperandStart` has `-` and `(` in it, so `transmute(a) - b` is read as a cast of `-b`, whatever was meant. A `;` ends the search even inside the type: `transmute(struct { a: int; b: int }) x` is refused, and with a comma between the fields it is read.
+`transmute(u64) x` takes the bits of `x` as another type. `transmute(x)` alone calls a function of that name. The parser finds the `)` and looks at what is behind. `OperandStart` has `-` and `(` in it, so `transmute(a) - b` is read as a cast of `-b`, whatever was meant. A `;` ends the search, for no type has one, but in the braces of a struct or an interface. These are stepped over as a whole.
 
 {{check exprs-shapes}}
 | Input | Read as |
@@ -160,7 +178,7 @@ casts():
 | `transmute(a) - b` | `transmute(a) (-b)` |
 | `transmute(a) * b` | `transmute(a) (*b)` |
 | `transmute(a) / b` | `transmute(a) / b` |
-| `transmute(struct { a: int; b: int }) c` | refused |
+| `transmute(struct { a: int; b: int }) c` | `transmute(struct{a:int;b:int}) c` |
 | `todo + a` | `todo + a` |
 
 ## Six switches
@@ -170,9 +188,9 @@ Some tokens mean something else inside others. In the [[guard]] of a match's arm
 {{check exprs-switches}}
 | Switch | Turned on by | Turned off by | Who asks |
 |---|---|---|---|
-| `args` | `typeArgs`, for a constant | `parens` | `level` |
-| `guard` | `matchArm` | `parens` `arguments` `list` `object` | `arrows` |
-| `header` | `ifStmt` `forStmt` | `block` | `atom` |
+| `args` | `typeArgs`, for a constant | `arguments` `index` `parens` `list` `object` `template` `embedded` `block` | `level` |
+| `guard` | `matchArm` | `arguments` `index` `parens` `list` `object` `template` `embedded` | `arrows` |
+| `header` | `ifStmt` `forStmt` | `arguments` `index` `parens` `list` `object` `template` `embedded` `block` | `atom` |
 | `body` | `function`, the body of a function with a name: [[1.5]] | nothing | `strayFn` |
 | `arm` | `matchArm` | `block` `matchExpr` | `exprs` `simple` `statement` `armEnds` |
 | `clause` | `selectStmt` | `block` `matchExpr` | `nextClause` |
@@ -183,18 +201,18 @@ A switch must have its old state back when the procedure that changed it is done
 
 The table is complete. Whatever is not in it leaves the switches as they are, the procedures for types and declarations too. In `x if fn(n: int = a => b) {} => ...` the guard is still on when the parameter's value is read, so its first `=>` is refused, and in parentheses the same function is taken.
 
-The table is not quite even. An index, a template's `${ }` and a block leave the guard on, so `x if a[(y => y)(0)] => ...` is right and without the inner parentheses it is not. `header` stays on in brackets: `if f(loop { break 1; }) { }` is refused, since `loop` before a brace is a name there. Two parsers agree on every file only if they agree on these.
+All brackets of an expression turn off the same three. In them a `>` closes nothing outside, a `=>` ends no guard, and the brace of `if f(loop { break 1; }) { }` cannot be that of the `if`. A block leaves the guard on, as the last two lines but two show. Two parsers agree on every file only if they agree on these.
 
 {{check grammar-parses}}
 | Input | |
 |---|---|
 | `match a { b if b => c, _ => d }` | taken: the first `=>` ends the guard |
 | `match a { b if f(b => c) => d, _ => e }` | taken |
-| `match a { b if x[b => c] => d, _ => e }` | refused |
+| `match a { b if x[b => c] => d, _ => e }` | taken |
 | `match a { b if fn(n: int = c => d) {} => 1, _ => 2 }` | refused |
 | `match a { b if (fn(n: int = c => d) {}) => 1, _ => 2 }` | taken |
 | `x = f(loop { break 1; });` | taken |
-| `if f(loop { break 1; }) {}` | refused |
+| `if f(loop { break 1; }) {}` | taken |
 
 `header` and `arm` belong to [statements](statements.md) and to [the match](match.md), and `clause` to the [[base layer]]. `body` is for [one mistake](statements.md#blocks). If you read a function's body by itself, for a test, turn it on first. The grammar has one more, `head`, which is needed for a message only: to a programmer who writes `Circle{r: 1.0}`, as in Go, the compiler says that Gloss writes `Circle(r: 1.0)`. In Go such a brace makes the head of an `if` hard to read, since `if x == T { ... }` could start a value of the type `T`. In Gloss a `{` never goes on with an expression, and the difficulty does not exist.
 

@@ -217,9 +217,7 @@ level(t):
     return table(t)
 ```
 
-`ArgOperator` is `+`, `-`, `*`, `/`, `%`, `<<`, `&`, `&^` and `^`. All comparisons are missing, `>>` because it closes two lists of arguments at once, and `|` because it stands between types there. Round brackets turn the switch off, so `Array<int, (N >> 1) + 1>` is right.
-
-Only `parens`, on the next page, does that. The brackets of a call's arguments, of a list and of an index leave the switch on. `Array<int, len(a >> 1)>` is therefore refused, though its `>>` could mean only one thing. It is a gap in the compiler's parser, and it costs a pair of parentheses.
+`ArgOperator` is `+`, `-`, `*`, `/`, `%`, `<<`, `&`, `&^` and `^`. All comparisons are missing, `>>` because it closes two lists of arguments at once, and `|` because it stands between types there. In brackets of any sort a `>` cannot end the arguments, so they turn the switch off: `Array<int, (N >> 1) + 1>` and `Array<int, len(a >> 1)>` are right. The procedures on the next page do that.
 
 {{check grammar-parses}}
 | Input | |
@@ -227,7 +225,8 @@ Only `parens`, on the next page, does that. The brackets of a call's arguments, 
 | `var a: Array<int, N * 2>;` | taken |
 | `var a: Array<int, (N >> 1) + 1>;` | taken |
 | `var a: Array<int, len((N >> 1))>;` | taken |
-| `var a: Array<int, len(N >> 1)>;` | refused |
+| `var a: Array<int, len(N >> 1)>;` | taken |
+| `var a: Array<int, 2 * N >> 1>;` | refused |
 
 ## Why it is made this way
 

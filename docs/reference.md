@@ -3687,7 +3687,11 @@ one of that type.
 as types up to a `>` and the token after that can follow a value: `(`,
 `)`, `]`, `{`, `}`, `.`, `?.`, `,`, `;`, `:`, `=>` or `|>`. Otherwise it
 is less-than. So `f(a < b, c > (d))` calls `f` with one argument, and
-`f(a < b, c > d)` with two.
+`f(a < b, c > d)` with two. In brackets a `>` or a `>>` with no `<` of
+its own there is an operator, if the name before the first `<` starts
+with a capital letter, as a type's does: `Array<int, min(N >> 1, 8)>(xs)`
+has a computed length, and `f(a < min(b >> 1, 8), c > (d))` two
+comparisons.
 
 ```gloss
 import std.fmt;
