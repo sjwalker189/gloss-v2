@@ -144,8 +144,6 @@ give(a, t, place, done):
     fit(x, t, v, place)
 
 saidAlready(x, t):
-    if x.type is not Signature:
-        return false
     if under(t) is Signature:
         return x.type.results = []
             and under(t).results /= []
@@ -210,7 +208,8 @@ byName(c, s, done):
                 and p.name /= ""
                 and not (s.variadic
                     and i = last):
-            error(c.at, "missing argument",
+            error(c.at,
+                "missing argument",
                 p.name, f)
     return resultOf(s)
 

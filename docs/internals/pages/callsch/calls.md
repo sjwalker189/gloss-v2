@@ -196,7 +196,8 @@ special(c, x):
                 "foreign, no import",
                 f.name)
         else:
-            unsafely(c.at, "calling foreign "
+            unsafely(c.at,
+                "calling foreign "
                 + "function " + f.name)
     if f.name /= "spawn" or f.pkg = none
             or f.pkg.path

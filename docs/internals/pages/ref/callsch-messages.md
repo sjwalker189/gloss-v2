@@ -94,7 +94,7 @@ The pages on [calls](../callsch/calls.md) and on [inference](../callsch/inferenc
 
 ## Words from elsewhere
 
-The pseudocode of the two chapters uses these words besides [those of 2.10](../operands/messages.md#words-from-elsewhere). These read the program, or what your checker has written down:
+The pseudocode of the two chapters uses these words besides [those of 2.10](../operands/messages.md#words-from-elsewhere). `t.name` is short for the name of a declared type, an alias or a type parameter, `t.obj.name` in [its record](../types/model.md). These read the program, or what your checker has written down:
 
 {{check callsch-words}}
 | Word | What it gives |
@@ -109,7 +109,6 @@ The pseudocode of the two chapters uses these words besides [those of 2.10](../o
 | `inUnsafe(e)`, `importsUnsafe` | whether an `unsafe` block is around the node; whether the file imports `std.unsafe` |
 | `measured(e)` | whether the node is inside the argument of `unsafe.sizeof`, `alignof` or `offsetof` |
 | `argsAt(e)`, `functionAt(e)` | the types that are written between `<` and `>`; the generic function that a `TypeExpr` names |
-| `t.name` | the name of a declared type, an alias or a type parameter: `t.obj.name` in [the record](../types/model.md) |
 | `lengthFor(e)` | how many elements a list literal has |
 | `contents(p)` | the text of a file and `none`, or `none` and the reason |
 

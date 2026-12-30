@@ -120,7 +120,7 @@ miscounted(c, s):
 | `_ = 3 \|> add;` | `not enough arguments in pipeline into add: have 1 with the value piped, want 2` |
 | `_ = pair() \|> add;` | `not enough arguments in pipeline into add: have 1 with the value piped, want 2` |
 | `_ = 3 \|> add(b: 1);` | `a pipeline's other arguments are written in order, without labels or spreads: write the call out, f(x, ...)` |
-| `_ = 3 \|> add(...[1]);` | `a pipeline's other arguments are written in order, without labels or spreads: write the call out, f(x, ...)` |
+| `_ = 3 \|> sum(...xs);` | `a pipeline's other arguments are written in order, without labels or spreads: write the call out, f(x, ...)` |
 | `_ = xs \|> each(x => fmt.sprint(x));` | accepted |
 | `_ = [] \|> size;` | `cannot infer type of empty list` |
 | `_ = 3 \|> len;` | `cannot pipe into len, which is no function value: write len(...) out` |
