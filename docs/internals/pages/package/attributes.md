@@ -233,7 +233,7 @@ directive(t):
             written W"
     else if v is not empty:
         say at t: "Gloss has no PV
-            directive"
+            directive: take it out"
 
 startsLine(t):
     i <- the byte before t
@@ -268,7 +268,7 @@ The word is read to its end before it is compared, so `//go:builder` is no build
 | --- | --- | --- |
 | `kit` | `#build linux\n@nosplit() fn f() {}\n#cgo_ldflag "-lm"\n` | accepted |
 | `kit` | `/* a */ #build linux\n;\n#build linux` | `a.gl:1:9: #build must start its line` `a.gl:3:1: #build must come before the file's code` |
-| `kit` | `  //go:build linux\n//go:builder\nfn f() {} //go:nosplit` | `a.gl:1:3: a build constraint is written #build linux, not //go:build` `a.gl:2:1: Gloss has no //go:builder directive` |
+| `kit` | `  //go:build linux\n//go:builder\nfn f() {} //go:nosplit` | `a.gl:1:3: a build constraint is written #build linux, not //go:build` `a.gl:2:1: Gloss has no //go:builder directive: take it out` |
 | `kit` | `//go:linkname f g\n// go:nosplit\n//go:Up\nfn f() {} #odd one` | `a.gl:1:1: a //go:linkname directive is written @linkname("sym") on the declaration` `a.gl:4:11: unknown #odd` |
 | `kit` | `@noinline @noinline("a") @odd fn f() {}` | `a.gl:1:11: @noinline is written twice: take one out` `a.gl:1:26: unknown attribute @odd` |
 | `kit` | `@nosplit("a") struct S {}` | `a.gl:1:1: @nosplit is an attribute of a function` `a.gl:1:1: @nosplit takes no arguments` |

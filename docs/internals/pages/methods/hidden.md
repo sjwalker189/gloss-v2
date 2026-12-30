@@ -15,7 +15,7 @@ The [[checker]]'s [[records => 2.1]] have no place for the three. A declared typ
 
 So the checker makes a plain function of each. It is put into the scope of the package under a **[[hidden name]]**, one that the program did not write. From then on it is a function like `main`. It can be [[generic]], it stands in the [[export data]], and the later stages compile it without knowing where it came from. Only two things are special: how it is declared, and how a name after a dot leads to it.
 
-The three are the **[[static functions]]**, the **[[extension methods]]** and the **[[default methods]]**. This page is about their names and the first sort. [The next](extension.md) is about the second, and [the last](defaults.md) about the third. It also has the list of [what the compiler does wrongly](defaults.md#what-the-compiler-does-wrongly) with all three. The rules in the text and the pseudocode are the right ones.
+The three are the **[[static functions]]**, the **[[extension methods]]** and the **[[default methods]]**. This page is about their names and the first sort. [The next](extension.md) is about the second, and [the last](defaults.md) about the third. The rules in the text and the pseudocode are the right ones.
 
 The pseudocode of the three pages is [read like that of the chapter on expressions](../operands/modes.md#how-to-read-the-pseudocode). It uses these procedures of other chapters, and defines all others itself:
 
@@ -167,7 +167,7 @@ If the type before the dot has arguments, they are given to the function's first
 
 With `Box` alone all parameters are [[found from the arguments => 2.12]] of the call. With `Box<int>` the operand of the dot is already a function with one parameter less, `fn<U>(v: int, u: U) (int, U)`. The table keeps what was given at the dot and what was found at the call in two entries. [How a later stage puts them together](tables.md#type-arguments) is told with the tables.
 
-An alias with parameters of its own, `type Same<T> = Box<T>;`, stands for no type until it has its arguments. `Same<int>.of(1)` is right, and `Same.of(1)` is refused.
+An alias with parameters of its own needs its arguments: after `type Pairs<T> = Pair<T, T>;` the program writes `Pairs<int>.of(1, 2)`, and `Pairs.of(1, 2)` is refused. One that only gives the type a second name, `type Same<T> = Box<T>;`, [is the type itself](../operands/modes.md#names), and `Same.of(1)` is right.
 
 ### Two things with one name
 
@@ -176,10 +176,13 @@ An alias with parameters of its own, `type Same<T> = Box<T>;`, stands for no typ
 | --- | --- |
 | `struct S {} impl S { fn a() {} pub fn a() {} }` | `S has two static functions named a` |
 | `struct S {} impl S { fn a(self) {} fn a() {} }` | `S has a method and a static function named a` |
+| `struct S {} impl S { fn a() {} fn a(self) {} }` | `S has a method and a static function named a` |
+| `struct Box<T> { v: T } impl<T> Box<T> { fn of(v: T) Self { Self(v: v) } } type Same<T> = Box<T>; fn f() { _ = Same.of(1); }` | accepted |
+| `struct Pair<K, V> { k: K, v: V } impl<K, V> Pair<K, V> { fn of(k: K, v: V) Self { Self(k: k, v: v) } } type Pairs<T> = Pair<T, T>; fn f() { _ = Pairs.of(1, 2); }` | `Pairs needs type arguments: Pairs<T>` |
 | `struct S { a: int } impl S { fn a() {} }` | accepted |
 | `struct S {} impl S { fn a() {} } fn f(s: S) { s.a(); }` | `has no field or method a` |
 
-The second row holds for either order of the two. Ask when a static function is declared whether the type has such a method, and when a method is declared whether there is such a static function. A field may have the name, since `S.a` never means a field. A method that `S` gets of an interface comes later and is not asked.
+The second and the third row are one rule, in either order. Ask when a static function is declared whether the type has such a method, and when a method is declared whether there is such a static function. A field may have the name, since `S.a` never means a field. A method that `S` gets of an interface comes later and is not asked.
 
 A static function that is refused is not declared, and its body is not looked at.
 

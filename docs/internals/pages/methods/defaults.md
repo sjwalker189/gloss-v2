@@ -74,9 +74,7 @@ conform(T, i, at):
             go on with the next
         d <- declaring(i, m.name, 0)
         if d = none: go on with the next
-        o <- d.origin ?? d
-        h <- the function defaultName(o,
-            m) in the scope of o.pkg
+        h <- defaultOf(d, m)
         if h = none: go on with the next
         f <- Func(name: m.name,
             pkg: current, pub: m.pub,
@@ -108,12 +106,31 @@ declaring(t, name, depth):
     if u is not Interface: return none
     if any(m.name = name
             for m in u.methods):
+        j <- declaredAs(n)
+        if j /= none:
+            return declaring(j, name,
+                depth + 1)
         return n
     for e in u.embeddeds:
         d <- declaring(e, name, depth + 1)
         if d /= none: return d
     return none
+
+defaultOf(n, m):
+    o <- n.origin ?? n
+    return the function defaultName(o, m)
+        in the scope of o.pkg, or none
+
+declaredAs(n):
+    o <- n.origin ?? n
+    a <- the alias "GlossIfaceOf_" +
+        o.name in the scope of o.pkg
+    if a = none: return none
+    return a.rhs with n.targs for
+        a.tparams
 ```
+
+`type J I;` makes a new interface with the methods of `I`, and the defaults are methods too. But their functions have `I` in their names, and `J` has only the record of the methods. So where `J` is declared, and `I` has a default for one of its methods, an alias `GlossIfaceOf_J = I` is put into the scope of the package, and goes [into the export data](../ref/carriers.md). `J` may be generic, `type J<T> I<T>`, and the alias is then as well.
 
 `allOf`, `methodFor`, `sameName` and `implements` are those of [[the chapter on methods => 2.5]]. `conform` is called when [[all impl blocks have been read => 2.6]], for each interface after `impl`, in the order of the files. What it needs is known by then. The methods of `T` may stand in several blocks, and which of them `T` lacks can only be said after the last.
 
@@ -171,11 +188,10 @@ A type's own method is its own if it has the name, and nothing else is asked. If
 | `struct S { a: int } interface I { fn a(self) int { 1 } } impl I for S {}` | `S.a calls GlossIfaceDefault_I_a<S>` |
 | `struct S {} interface I { fn a(self) int { 1 } } impl I for S { fn a() int { 2 } }` | `S.a calls GlossIfaceDefault_I_a<S>` |
 | `struct S {} interface I { fn a(self) int { 1 } } type J = I; impl J for S {}` | `S.a calls GlossIfaceDefault_I_a<S>` |
+| `struct S {} interface I<V> { fn n(self) V; fn a(self) V { self.n() } } type J<T> I<T>; impl J<int> for S { fn n(self) int { 1 } }` | `S.a calls GlossIfaceDefault_I_a<int, S>` |
 | `interface I { fn a(self) int { 1 } } impl I for int {}` | `only extend of a type of this package, as it is declared, can declare the interfaces it implements` |
 
 `A`, a field `a` and a static function `a` are none of them the method `a`.
-
-`type J I;` makes a new interface with the methods of `I`, and their bodies come along. The functions are named after `I`. So the record of `J` needs a note of the interface that it was made from, and where `conform` finds no function under the name of `o`, it goes on with that one.
 
 ## With default values
 
@@ -186,21 +202,6 @@ A default method may have a parameter with a default value, `fn show(self, n: in
 `Point` in the third row of this page has a method `name`, and with a default it would have all of `Drawn`. It gets nothing, since nobody has asked. If a type got the methods of every interface that it nearly implements, then each new interface with a default would add methods to types all over the program, and to those of other packages. So a type has to ask for them, and only its own package may do so. The table of a type's methods [[is made with the type => 3.39]], once.
 
 The checks of `impl I for T` are useful without any default, too. A misspelt method is reported in the package of the type, and not where somebody passes a value for the interface.
-
-## What the compiler does wrongly
-
-These are the places where the compiler of today does otherwise than the three pages say. Each was run, and the check of the site fails when one is put right, so that its row can go:
-
-{{check methods-faults}}
-| What is right | A program | What the compiler does |
-| --- | --- | --- |
-| An alias that lacks its arguments [is refused](hidden.md#static-functions) | `struct Box<T> { v: T } impl<T> Box<T> { fn of(v: T) Self { Self(v: v) } } type Same<T> = Box<T>; fn f() { _ = Same.of(1); }` | accepted. A later stage then stops with "internal compiler error" |
-| A static function and a method of one name [are refused](hidden.md#two-things-with-one-name) in either order | `struct S {} impl S { fn a() {} fn a(self) {} }` | accepted |
-| An extension method that an own method below it hides [is refused](extension.md#what-is-refused-when-it-is-declared) | `struct S {} type R = S; impl R { fn a(self) {} } impl S { fn a(self) {} }` | accepted. It is never called |
-| A package that is imported by two names [counts once](extension.md#which-methods-are-asked) | `import kits.red; import kits.red as r; fn f(b: red.Box<int>) { b.c(); }` | `c is ambiguous: acme/kits/red and acme/kits/red both extend red.Box<int> with c` |
-| `type J I;` [has the defaults](#interfaces-inside-interfaces) of `I` | `struct S {} interface I { fn a(self) int { 1 } } type J I; impl J for S {}` | `S does not implement J: missing method a` |
-
-One more cannot be shown by a program: in the message "is an extension method of A and B" the types that come from imported packages stand in the order of a map, and two runs of the compiler may name them in different orders.
 
 ## What to leave out at first
 

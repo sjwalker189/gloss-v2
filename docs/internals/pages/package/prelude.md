@@ -119,7 +119,7 @@ The checker does not test the prelude. Each name is asked for when it is needed.
 | nothing in it | `fn f(xs: List<int>) int { var n = 0; for x in xs { n += x; } n + len(xs[1:]) }` | nothing |
 | nothing in it | `enum E { A, B(int) } fn f(e: E, m: Map<int, string>) string { match e { A => "a", B(x) => m[x] } }` | nothing |
 | nothing in it | `fn f(xs: List<int>) { xs.first(); }` | `1:26: xs.first undefined (type List<int> has no field or method first)` |
-| nothing in it | `fn f() ?int { None }` | `1:8: ?int is an Option<int>, and this prelude declares no Option` `1:15: undefined: None` |
+| nothing in it | `fn f() { val x = None; _ = x; }` | `1:18: undefined: None` |
 | nothing in it | `fn f(x: ?int) {}` | `1:9: ?int is an Option<int>, and this prelude declares no Option` |
 | `pub enum Option<T any> { None, Some(T) }` | `fn f() ?int { None }` | nothing |
 | `pub enum Option<T any> { None, Some(T) }` | `fn f() ?int { Some(1) }` | nothing |

@@ -215,16 +215,14 @@ truths():
 
 Where one basic type is needed as an example, for a range or a machine type, there is `basicOf`:
 
-```pseudo | The basic type under t. For a type parameter those of its list, if all are basic. basicOf gives the first of them.
+```pseudo | The basic type under t. For a type parameter those of its list. basicOf gives the first of them.
 basicsOf(t):
     u <- under(t)
     if u is Basic: return [u]
     if not param(t): return []
     ms <- members(unalias(t).constraint)
-    if all(under(m) is Basic
-            for m in ms):
-        return [under(m) for m in ms]
-    return []
+    return [under(m) for m in ms
+        if under(m) is Basic]
 
 basicOf(t):
     bs <- basicsOf(t)

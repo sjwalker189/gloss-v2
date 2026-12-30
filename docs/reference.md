@@ -433,7 +433,8 @@ name the pub constant Limit: constants and package variables start with a capita
 ```
 
 `_` alone is the blank name. Assigning to it discards a value, and as a
-pattern it matches anything and binds nothing.
+pattern it matches anything and binds nothing. A declaration of that name
+is checked, and declares nothing.
 
 ### Keywords
 
@@ -896,7 +897,8 @@ the making of its values to its own package. Other packages can name
 the type, hold, pass and compare its values, read its `pub` fields and
 call its `pub` methods, but they cannot:
 
-- construct it, `T(...)` or `T{...}`, or convert to or from it;
+- construct it, `T(...)`, `{...}` or a tuple where a `T` is expected, or
+  convert to or from it;
 - declare a variable of it without a value, or leave out a field of
   it when constructing a struct that holds one (its zero value is the
   package's to make);
@@ -1236,8 +1238,9 @@ which has no elements and can be appended to.
 
 A list literal `[a, b, c]` makes a new list. Its element type is the
 expected one if the context gives one, and otherwise comes from its
-elements: one typed element gives the others their type, and untyped
-constants together take their default (`[1, 2.5]` is a `List<f64>`).
+elements: the first typed element gives the others their type, which
+they must fit, and untyped constants together take their default (`[1,
+2.5]` is a `List<f64>`).
 `[]` needs a type from its context. `...xs` inside a literal puts in
 the elements of the list `xs`.
 
@@ -1407,7 +1410,8 @@ field in order, and `T(f: a, g: b)` gives fields by name, in any
 order, the rest taking their defaults. A field's default is the value
 written after `=` in its declaration, evaluated each time it is
 needed, and otherwise the zero value of its type. (In a generic struct
-it cannot depend on the type parameters.) The two forms do not mix. Where the context expects the struct type, the name may be left
+it cannot depend on the type parameters, and it cannot make a value that
+needs the same default again.) The two forms do not mix. Where the context expects the struct type, the name may be left
 out: `{f: a}` or `{a, b}`.
 
 `T(...v, f: a)` copies into the new value each field of the struct `v`
@@ -1824,7 +1828,9 @@ fn main() {
 - to an interface the value's type implements, and to a union the
   type is a member of.
 
-A constant converted to a type must fit it.
+A constant converted to a type must fit it. Where the type is a type
+parameter it must fit each type that may stand for it, and the result
+is no constant: `T(7) / T(2)` is 3 for an `int` and 3.5 for an `f64`.
 
 `transmute(T) x` is the bits of `x` read as a `T` of the same size;
 neither type may hold a pointer. (The size of an enum or a union is the
@@ -4035,7 +4041,8 @@ deadline, a `done` channel and a map of values. A function reads it
 without it being passed. Assigning to one of its fields changes it
 for the rest of that function and for everything the function calls,
 and the change is undone when the function returns, however it
-returns. A task starts with the context of the task that spawned it.
+returns. Nothing points into the context: `&context.deadline`, and a
+`&self` method on a part of it, are errors. A task starts with the context of the task that spawned it.
 
 ```gloss
 import std.fmt;

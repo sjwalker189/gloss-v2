@@ -159,7 +159,6 @@ If a message has a line break in it after that, each run of white space in the w
 | into a constant | `cannot take the address of ‹1›: ‹2› is a constant, and a pointer to it could change it` |
 | constant has none | `cannot take the address of ‹1›: ‹2› is a constant: point to a variable that has its value (var v = ‹2›; then &v)` |
 | method of a value | `cannot call &self method ‹1› on ‹2›: it isn't a variable` |
-| method on the context | `cannot call &self method ‹1› on ‹2›: tasks and callers share the context, and a function's change of it is undone when it returns: change it by assigning to it` |
 | method of the prelude | `cannot call &self method ‹1› on ‹2›: ‹3›` |
 | method that changes | `cannot call ‹1› (an &self method) on ‹2›: ‹3›` |
 
@@ -266,7 +265,6 @@ The compiler had more of these when the pages were written, and each is easily m
 | `import std.crypto.tls; fn f() { val s: tls.SessionStore = {}; _ = s; }` | `tls.SessionStore is opaque: only package tls can make one, so it can't be constructed here` |
 | `fn save() {} fn f() { _ = save().x; }` | `save() has no value` |
 | `fn save() {} fn f() { _ = save()[1]; }` | `save() has no value` |
-| `fn f(a: NoSuch) { a.b; a[1]; a[1:]; }` | `undefined: NoSuch` |
 | `fn f(u: u8 \| u16) bool { u == 70000 }` | `mismatched types untyped int and u8 \| u16: none of its types can hold 70000` |
 | `enum E<T> { A, B(T) } fn f() { _ = E.A; }` | `nothing here says what T is: write the type arguments, E<...>.A` |
 | `struct P<K, V> { k: K, v: V } type Q<T> = P<T, int>; fn f() { _ = Q.of(1); }` | `Q needs type arguments: Q<T>` |

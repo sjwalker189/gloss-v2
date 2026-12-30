@@ -263,7 +263,7 @@ ofContext(e):
     return false
 ```
 
-`context` looks like a variable, and [is none](../package/hooks.md#the-context): the record behind it belongs to the callers too, and to other tasks. An assignment makes a new one. A pointer into it would get around that.
+`context` looks like a variable, and [is none](../package/hooks.md#the-context): the record behind it belongs to the callers too, and to other tasks. An assignment makes a new one. A pointer into it would get around that. No type of its parts has a method with `&self`. A program can [add one](../methods/extension.md#the-call), and then a call of it is refused for the same reason.
 
 What stands after `&` need not be in memory yet. `&Point(x: 1, y: 2)` puts a new struct there, and so do `&5` and `&double(1)`. Only a field or an element has to be in a place that lasts, for a copy of it would be surprising. The type is the default one, `*int` for `&5`.
 
@@ -379,12 +379,7 @@ changing(e, x, m):
                 "method of a value", n,
                 e.base)
             return none
-        if not x.inParam:
-            if ofContext(e.base):
-                error(e.field,
-                    "method on the context",
-                    n, e.base)
-            return none
+        if not x.inParam: return none
     if m.pkg /= none
             and corePath(m.pkg.path):
         error(e.field,

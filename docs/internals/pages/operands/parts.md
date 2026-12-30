@@ -676,7 +676,8 @@ slice(e):
             and e.max /= none:
         return error(e,
             "slice without an end", e)
-    if x.mode = Invalid: return x
+    if x.type = basic(Invalid):
+        return invalid()
     if e.max /= none
             and kindIn(x.type, texts()):
         return error(e.max,
