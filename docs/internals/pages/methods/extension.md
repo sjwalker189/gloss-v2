@@ -142,6 +142,7 @@ A method with `&self` has a pointer as its first parameter. Called on a variable
 | `impl int { fn half(self) {} }` | `var n = 1; (&n).half()` | `glossExt_half_0_0<>, what it points to` |
 | `impl<T> *T { fn at(self) {} }` | `var n = 1; n.at()` | `glossExt_at_0_1<int>, the address` |
 | `impl<P, Q> (P, Q) { fn swap(self) {} }` | `(1, "a").swap()` | `glossExt_swap_0_2<int, string>` |
+| `struct Two<A, B> { a: A, b: B } impl<P any, Q List<P>> Two<P, Q> { fn all(self) {} }` | `Two(a: 1, b: [2]).all()` | `glossExt_all_0_2<int, List<int>>` |
 | `impl<P any, N const int> Array<P, N> { fn n(self) {} }` | `Array<bool, 3>().n()` | `glossExt_n_0_2<bool, 3>` |
 | `type Ids List<int>; impl<T> List<T> { fn ends(self) {} }` | `Ids([1]).ends()` | `Ids([1]).ends undefined (type Ids has no field or method ends)` |
 | `type Same = List<int>; impl Same { fn ends(self) {} }` | `[1].ends()` | `glossExt_ends_0_0<>` |

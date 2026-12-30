@@ -15,7 +15,7 @@ A line is an entry: the line and the column, the kind of the node or `token`, it
 
 - **Lines 4 to 9** have the types as they are written. That `Circle` has a field `r` is not in a table. It is in the type `Shape`.
 - **`3.14` is `untyped float`** although it is multiplied by an `f64`, and so are the arguments `1.0` and `3.0`. None of them has a conversion, for each comes to a place with the type `f64`. `0.0` is shown as `0`: the entry has the value and not the text.
-- **`match` has the type `f64`** because it is what `area` returns. Its arms have no entry.
+- **`match` has the type `f64`** and the mode `Value`, for it is the result of `area`. Its arms have no entry.
 - **`Shape.Circle` is a function** from its fields to `Shape`, and `Shape` before the dot a type. The call has the type `Shape`.
 - **The list** is a `List<Shape>`. The loop has no entry, and neither has the `s` that it declares.
 - **`fmt.println(...)` has the mode `NoValue`** and therefore no type, and `fmt` no type either.

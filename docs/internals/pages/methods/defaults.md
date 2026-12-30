@@ -156,7 +156,7 @@ In the same way `implements` is asked about `*T` if `ptr` is true. The declarati
 - The first `impl` that gives a method wins. For the second the type has the method already.
 - For an instance `d.targs` are the arguments of the interface where it stands inside, after substitution.
 
-The limit of 16 ends the search in an interface that contains itself, which [[is an error => 2.8]] that has been reported. A default that lies 17 interfaces deep is not found.
+The limit of 16 ends the search in an interface that contains itself, which [[is an error => 2.8]] that has been reported. A default in an interface that lies inside 17 others is not found.
 
 A type's own method is its own if it has the name, and nothing else is asked. If its type is wrong, no default takes its place, and `implements` says what is wrong with it:
 

@@ -19,16 +19,22 @@ The three are the **[[static functions]]**, the **[[extension methods]]** and th
 
 ## The three sorts
 
-```graph right | How a part of the source becomes a function, and what leads to it.
-src : impl Point { fn origin() } / impl List { fn ends(self) } / interface { fn label(self) {..} }
-fns : glossStatic_Point_origin / glossExt_ends_0_1 / GlossIfaceDefault_Drawn_label
-use : Point.origin() / xs.ends() / p.label()
-src.1 -> fns.1
-src.2 -> fns.2
-src.3 -> fns.3
-use.1 -> fns.1
-use.2 -> fns.2
-use.3 -> fns.3
+```graph right | From the source on the left to the function, and to the expression that calls it.
+a : impl Point { fn origin() }
+b : impl List { fn ends(self) }
+c : interface { fn label(self) {..} }
+f : glossStatic_Point_origin
+g : glossExt_ends_0_1
+h : GlossIfaceDefault_Drawn_label
+x : Point.origin()
+y : xs.ends()
+z : p.label()
+a -> f
+b -> g
+c -> h
+f -> x
+g -> y
+h -> z
 ```
 
 What a function of each sort has, in this order:
@@ -89,7 +95,7 @@ extensionParts(N):
     return m, k
 ```
 
-A program can use these names by writing them, for nothing forbids a name that begins with `gloss`. No program does. In your own compiler choose names that the lexer cannot read, such as one with a `·`, and the question does not arise.
+A program can use these names by writing them, for nothing forbids a name that begins with `gloss`. No package of the tree does. In your own compiler choose names that the lexer cannot read, such as one with a `·`, and the question does not arise.
 
 ## What is made
 
@@ -108,7 +114,7 @@ The signature for the body is not always the one of the function:
 | extension | its own parameters, and `self` as the receiver, of the type `X`, or `*X` for `&self` |
 | default | its own parameters, and `self` as the receiver, of the type `Self` |
 
-A receiver and a parameter are entered in the body's scope alike, so the difference is small: a message about `self` calls it the receiver. When the function is written out for the back end, `self` is a parameter.
+A receiver and a parameter are entered in the body's scope alike, so nothing in the body sees a difference. When the function is written out for the back end, `self` is a parameter.
 
 The bodies are checked in the order of the list: the defaults of all interfaces first, by the order in which the interfaces were worked out, and then the functions of the `impl` blocks, by files.
 

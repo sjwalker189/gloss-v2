@@ -26,7 +26,7 @@ The tree is not changed. An entry is found by the node or the token that it is a
 | `kind` | the [kind of the node](../ref/node-kinds.md), or `Error` for a token |
 | `index` | the [number of the node or the token](../tree/tree.md#three-lists) in its tree |
 
-`file`, `index` and whether it is a token would be enough. Two different nodes never have the same three. Offsets alone are not enough: in `(a, b).0` the tuple and the whole expression begin at one byte, and in the pattern `Circle` there may be two nodes with the same bytes. The offsets and the kind are there for whoever has a key and no tree, such as a message.
+`file`, `index` and whether it is a token would be enough. Two different nodes never have the same three. Offsets alone are not enough: in `(a, b).0` the tuple and the whole expression begin at one byte, and in `List<int>()` a `TypeExpr` and the `NameType` in it have all their bytes in common. The offsets and the kind are there for whoever has a key and no tree, such as a message.
 
 `types` and `uses` have an entry for more than half of all nodes and for most names. They are lists: for each file one with a place for each node, and one for each token, and `index` is the place. An empty place says that there is no entry. All other tables have few entries, and are maps from the whole key.
 
@@ -78,10 +78,12 @@ What they say, and who asks:
 | `struct P { x: int } impl P { fn get(self) int { self.x } } fn f(p: P) int { p.get() + p.x }` | `defs` | `token P -> type P` `token f -> fn f: fn(p: P) int` `token p -> var p: P` |
 | `enum E { A, B(int) } fn f() (E, E) { (E.A, E.B(1)) }` | `variants` | `FieldExpr E.A -> E 0` `FieldExpr E.B -> E 1` |
 | `enum E { A, B(int) } fn f() (E, E) { (E.A, E.B(1)) }` | `uses` | `token E -> type E` |
+| `fn f(o: ?int) ?int { if o == None { return None; } Some(1) }` | `variants` | `NameExpr None -> Option<int> 0` |
+| `fn f(o: ?int) ?int { if o == None { return None; } Some(1) }` | `uses` | `token Some -> fn Some: fn<T>(v: T) Option<T> of gloss/prelude` `token o -> var o: Option<int>` |
 | `enum E { A, B(int) } fn f(e: E) int { match e { A => 0, B(n) => n } }` | `variants` | `VariantPat A -> E 0` `VariantPat B(n) -> E 1` |
 
 - **A field is in no table.** Its name after a dot has no entry in `uses`. The type of the base is on record, and with the name it gives the field. The same goes for a name before a `:`.
-- **A variant is in `variants` and not in `uses`.** `Some`, `Ok` and `Err` are functions of the prelude as well. In `Some(1)` the name is in `uses`, and in `variants` where an `Option` is [[expected => 2.10]].
+- **A variant is in `variants` and not in `uses`.** `Some`, `Ok` and `Err` are an exception outside of the prelude: they are functions there, and in `Some(1)` the name is in `uses`. `None` is in `variants`, and so is `Some(x)` as a pattern.
 - **Where a type is written**, its name is not in `uses`, except for `List`, `Map` and `Array`. The node's entry in `types` has the type.
 - **`defs` has no entry** for a method in the `impl` of its type, for a field, a variant, a type parameter, `self`, or a method of an interface. These are found through the type. It has one for static functions and extension methods.
 
@@ -111,7 +113,7 @@ A later stage that finds no entry stops with an error of the compiler. So it mat
 | `self` as a result, and `nil` as a type | `struct S {} impl S { fn a(self) self { self } } fn f(x: int \| nil) {}` | `nil` but `int \| nil` |
 | `~T` as one of several terms. The whole has one | `interface N { ~int \| ~f64; } fn f<T ~int \| ~f64>(x: T) {}` | `~int` `~f64` but `~int \| ~f64` |
 | a constant in `<>` that is a name alone, or `true` or `false`; and the number of an `Array`. Other numbers and sums have one | `const L = 3; struct V<N const int> {} fn f(a: Array<int, 4>, b: V<L>, c: V<5>, d: V<L + 1>) {}` | `4` but `5` `L + 1` `V<L>` |
-| type arguments of a function where the parser saw a type | `fn Make<T any>(x: T) T { x } fn f() { _ = Make<int>(1); }` | `int` but `Make<int>` `Make<int>(1)` |
+| the `NameType` directly under a `TypeExpr` that is a function after all. A name with a capital letter and `<` [looks like a type](../exprs/ahead.md) to the parser. The `TypeExpr` has one | `fn Make<T any>(x: T) T { x } fn f() { _ = Make<int>(1); }` | the inner node, but `Make<int>` `int` |
 | all of an attribute but `@default(value)`, and all of a function with the name `_` | `fn _() int { 7 }` | `7` |
 
 The head of a `for` has a node `RangeExpr` around what comes after `in`. It has no entry either, and its child has one.
