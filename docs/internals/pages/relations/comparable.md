@@ -149,7 +149,7 @@ The other question, `comparable(t)`, takes a type parameter for good if *some* t
 
 ## Types without a zero value
 
-`var total: f64;` is 0 at the start, a list is empty, an `Option` is `None`, and an enum is its first variant. All bits are zero in each case. For a pointer all bits zero would be the address 0, where nothing is, and a pointer in Gloss always points to something. For a `Result` they would be an `Ok` that nobody made, and for a union without `nil` its first member. So these three have **no zero value**, and neither has a type that holds one of them directly.
+`var total: f64;` is 0 at the start, a list is empty, an `Option` is `None`, and an enum is its first variant. All bits are zero in each case. For a pointer all bits zero would be the address 0, where nothing is, and a pointer in Gloss always points to something. For a `Result` they would be an `Ok` that nobody made, and for a union without `nil` its first member. A `Channel` of `std.sync` would be one that nobody made, on which every task waits for ever. So these four have **no zero value**, and neither has a type that holds one of them directly.
 
 {{check relations-answers noZero}}
 | The type | Answer |
@@ -183,6 +183,8 @@ lacksZero(t, seen):
         return u is Pointer
     if core(n, "Result"): return true
     if u is Union: return not u.hasNil
+    if n is Named and u is Chan:
+        return true
     if n is Named:
         if len(seen) > 2000
                 or any(identical(s, n)
@@ -230,6 +232,8 @@ givenZero(n, u, seen):
 ```
 
 `legacy` and `legacyPath` are about [the packages where a pointer may be `nil`](../ref/path-rules.md): the library, the base layer without the runtime, the back end. While one of them is checked, every type has its zero value, and types that such a package declares have it everywhere, but for what a type argument puts into them. `gloss` of a package is false if it was read from its [[export data]] and belongs to the [[base layer]]. That adds the packages of the runtime to those that `legacyPath` knows.
+
+A `Channel` is a declared type over the channel of the runtime's own code. A plain channel type is written only there and may be `nil`, so `lacksZero` asks for a declared one.
 
 A type of another package that is [[opaque => 2.10]] has no zero value either. The record of a type does not say so, and the procedure leaves it out: the checker asks for it first, at `if n is Named`.
 
