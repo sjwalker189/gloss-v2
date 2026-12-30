@@ -156,7 +156,8 @@ bootcross() {
 }
 
 # A v<x.y.z> tag releases the tree whose version is gloss<x.y.z>, in the
-# toolchain and in the workspace's manifest (docs/releases.md). Any other
+# toolchain and in the workspace's manifest, and whose notes are written
+# (docs/release-notes; release-notes.sh, docs/releases.md). Any other
 # tag (a bootstrap release's) is of whatever version the tree has.
 version() {
 	local v w
@@ -176,6 +177,7 @@ version() {
 			echo "ci.sh: gloss.toml's version is $w; tag $tag needs ${tag#v}" >&2
 			return 1
 		fi
+		"$here/release-notes.sh" "$tag" >/dev/null || return 1
 		;;
 	esac
 }

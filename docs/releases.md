@@ -49,20 +49,33 @@ with `publish` off does everything but publish. There are two kinds:
   version `gloss1.0.0-rc.2`), and that `gloss.toml`'s
   `[workspace.package]` version is the tag without its `v`.
 
-To make a versioned release:
+To make a versioned release, `x.y.z` being all of its version
+(`1.0.0`, or `1.0.0-rc.4` for a candidate):
 
-1. Set `version` to `gloss<x.y.z>` and `gloss.toml`'s
+1. Write its notes, `docs/release-notes/v<x.y.z>.md`, from what
+   docs/migrating.md says of it. Links in them are whole addresses
+   (`https://...`, with the tag in place of a branch): they are read on
+   the release's page. `scripts/release-notes.sh v<x.y.z>` prints what
+   that page will say.
+2. Set `version` to `gloss<x.y.z>` and `gloss.toml`'s
    `[workspace.package]` version to `<x.y.z>`, and commit.
-   `scripts/ci.sh -tag v<x.y.z>` checks on your machine what the
-   workflow will.
-2. Push the tag `v<x.y.z>` for that commit.
-3. Set `version` to the next `gloss<x.y+1>-devel` (and `gloss.toml`'s to
-   match) and commit.
-4. The workflow gives the release a text that says what its archives are.
-   Put the release's notes in its place:
-   `gh release edit v<x.y.z> --notes-file docs/release-notes/v<x.y.z>.md`.
-   Write the file before the tag, from what docs/migrating.md says of the
-   release.
+3. Run `scripts/ci.sh -tag v<x.y.z>`, which checks on your machine what
+   the workflow will check, the notes among it.
+4. Push the commit to `v1`, wait until its checks have passed, and push
+   the tag `v<x.y.z>` for that commit. The workflow does the rest:
+   nothing is published unless every platform passed.
+5. Set `version` back to `gloss<x.y>-devel` after a candidate, or to the
+   next `gloss<x.y+1>-devel` after a release (and `gloss.toml`'s to
+   `<x.y.0>-devel`), and commit.
+
+If a check fails after the tag was pushed, nothing has been published.
+When it failed by chance, run the failed jobs again on the run's page.
+When the commit has to change, delete the tag here and on GitHub, and
+begin again at 3.
+
+The notes of a release that is out are changed with
+`scripts/release-notes.sh v<x.y.z> <its commit> >notes.md` and
+`gh release edit v<x.y.z> --notes-file notes.md`.
 
 Both kinds publish `gloss-<version>-<os>-<arch>.tar.gz` (the version is
 the tag without `bootstrap-`), `gloss-bootstrap-<os>-<arch>.tar.gz` and
