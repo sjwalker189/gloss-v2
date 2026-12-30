@@ -87,7 +87,7 @@ An alternative is a row of its own, unless one of them takes everything. Two lin
 - **A row that takes everything ends the search.** This is the first question. A row that is left when there are no columns is such a row too, so the case of no columns needs no other.
 - **Of the cases that no row names, only the first is tried.** They are the variants, the constants and the lengths for which every row that is left takes the whole column. For all of them the same rows are left, so what is no hole behind the first is none behind the others.
 
-With an arm `_` at the end, the first line answers after one step wherever the arms above have not decided already. [Below](#cost) are numbers.
+With an arm `_` at the end the search is over at its first question, whatever the other arms are. [Below](#cost) are numbers.
 
 ```pseudo | Whether p takes every value of the type t.
 takesAll(p, t):
@@ -165,7 +165,7 @@ partsAsked(v, ps):
 | a list, if there is a list pattern | the lengths that matter, see below | the elements |
 | all others: numbers, strings, structs, interfaces, pointers, functions, maps, arrays, opaque enums of another package, a part that is a union | one, "anything" | none |
 
-`translated` is true for a few packages of the toolchain and the runtime that were translated from Go, whose matches need no `_` on such types. They are those with "`nil` pointers" on [the page on paths](../ref/path-rules.md), but for the ones under `gloss/`.
+`translated` is for old code. Some packages of the toolchain and the runtime were translated from Go, and there a match on an interface, a pointer, a function or a map needs no `_`. `legacy` is true for a package that has "`nil` pointers" on [the page on paths](../ref/path-rules.md). `current.path` is its path, and those that begin with `gloss/` are held to the rule all the same. If you compile only your own programs, `translated` is always false.
 
 The parts of a variant are looked at only where a pattern has named it. This keeps the text of the answer short, `Rect` and not `Rect(_, _)`. It is also what makes the search end. A `Nat` has a part that is a `Nat` again. Only a pattern that goes deeper makes the search go deeper, and a pattern ends somewhere.
 
@@ -326,7 +326,7 @@ caseText(c, ws):
         + ")"
 ```
 
-`joined` puts `, ` between the texts. The text is a pattern again, and no value that it takes has an arm. Only a `_` in the place of a number, a text or another type without cases says less: it stands for the values that no pattern names. This is why the `...` of a list stands before the elements that are looked at from the back, and not at the end. With the arms `[]` and `[..., true]` the hole is `[..., false]`. `[false, ...]` would be wrong, for it takes `[false, true]` too.
+`joined` puts `, ` between the texts. The text is a pattern again, and no value that it takes has an arm. This is why the `...` of a list stands before the elements that are looked at from the back, and not at the end. With the arms `[]` and `[..., true]` the hole is `[..., false]`. `[false, ...]` would be wrong, for it takes `[false, true]` too. Only a `_` in the place of a number, a text or another type without cases says less: it stands for the values that no pattern names.
 
 The answer is the first that is found, in the order of the cases. It is often not the only one.
 
@@ -392,7 +392,7 @@ Take the arms `[]`, `[true, ...]` and `[_, ..., true]`, and the length 1. `[true
 
 ## Cost
 
-Each step removes a column or takes a pattern apart, so the depth is that of the patterns. The breadth is the danger. A type with `c` cases asks `c` questions, and with `k` columns this can be `c` to the power `k`. Here is how often `unmatched` is called for some tuples, by the lines above and without the two short cuts:
+Each step removes a column or takes a pattern apart, so the depth is that of the patterns. The breadth is the danger. A type with `c` cases asks `c` questions, and with `k` columns this can be `c` to the power `k`. Here is how often `unmatched` is called for some tuples, by the lines above and without the two short cuts (`-` is a search too long for the check of the site):
 
 {{check patterns-calls}}
 | The parts of the tuple | The arms | Calls | Without |
@@ -401,7 +401,7 @@ Each step removes a column or takes a pattern apart, so the depth is that of the
 | 10 of `bool` | `true` in one place, for each place, then `false` in all | 22 | 2,048 |
 | 4 enums of 3 variants | the same variant in two places, for each two places and each variant | 50 | 122 |
 | 5 enums of 4 variants | the same | 262 | 1,366 |
-| 6 enums of 5 variants | the same | 1,632 | 14,598 |
+| 6 enums of 5 variants | the same | 1,632 | - |
 
 The last three are hard for a reason. A value without an arm would have a different variant in each place, and there is one variant too few. Nothing in the table says so, and the search tries nearly all combinations. The question is one of those for which nobody knows a method that is quick for every table. So a compiler counts its steps, and gives up at a limit with a message that asks for an arm `_`. It must not accept the match in silence. The limit is a choice: below it the answers are the same whatever it is.
 
@@ -417,7 +417,7 @@ The table is a well-known method, and there are two others. One can turn the arm
 
 Four oracles are at hand, and each knows something else.
 
-1. **All values.** Take types with few values: `bool`, small enums, pairs, options, lists of up to six elements, and `int` with the numbers that your patterns name and one more. Make patterns at random that fit the type. Write a function that says whether a pattern takes a value: it has five lines, and needs nothing of the checker. Then try every value against every arm. If none is left, your search has to find nothing, and otherwise it has to find something. Read its answer as a pattern again: no value that it takes may have an arm, if you leave out the numbers that a pattern names.
+1. **All values.** Take types with few values: `bool`, small enums, pairs, options, lists with up to two elements more than your patterns look at, and `int` with the numbers that your patterns name and one more. Make patterns at random that fit the type. Write a function that says whether a pattern takes a value: it has five lines, and needs nothing of the checker. Then try every value against every arm. If none is left, your search has to find nothing, and otherwise it has to find something. Read its answer as a pattern again: no value that it takes may have an arm, if you leave out the numbers that a pattern names.
 2. **The compiler,** for the types of names and for messages. Hold a list of a hundred patterns against forty types: alone, with a guard, in `Some(...)`, in a tuple, in `match typeof`, and in an `if val`. Most do not fit, and each says which rule has refused it. `gloss build` prints all messages of a package, with their places.
 3. **A program that runs.** Let each arm give its number, and compare it with the first arm that takes the value.
 4. **The tree.** A right search refuses no match in the packages of the library, of the runtime and of the compiler.

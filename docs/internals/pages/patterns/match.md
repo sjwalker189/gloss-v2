@@ -304,3 +304,14 @@ The checker enters the names in a scope for the block. A single name declares, `
 ## What can be left out at first
 
 The running program needs variants with names in them, and a search over enums. `typeof`, unions, `if val` and `unreached` can each come later. Without the search a first compiler accepts wrong programs and no right one is lost, if its later stage stops the program where no arm fits.
+
+The procedures call each other across the pages. In this order each step can be tried before the next:
+
+| Step | Write | From |
+| --- | --- | --- |
+| 1 | `variantOf`, `enumOf`, `constantOf`, `takesAll` | [names](names.md), [constants](values.md), [the search](search.md) |
+| 2 | `pattern` with `single`, `variantIn`, `parts`, `tupleIn`, `listIn`, `literalIn`, for values that are no union | [names](names.md), [constants](values.md) |
+| 3 | `match`, `arm` and `unreached`, with an `uncovered` that finds nothing | this page |
+| 4 | `uncovered` with `unmatched` and what it calls | [the search](search.md) |
+| 5 | `written`, `builtIn`, `memberOf`, `inUnion`, `untaken` | this page, [names](names.md), [the search](search.md) |
+| 6 | `typeMatch`, `tested` | this page |
