@@ -149,7 +149,7 @@ converts(f, t):
         return true
     if kindIn(t, texts()):
         return kindIn(f, integers())
-            or letters(u) or raws(f, t)
+            or letters(u)
     if kindIn(f, texts()):
         return letters(w)
     if u is Pointer and w is Pointer:
