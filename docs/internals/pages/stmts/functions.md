@@ -28,7 +28,7 @@ The pseudocode is written like [that of expressions](../operands/modes.md#how-to
 | `paths`, `ways`, `jumps` | what [tests have shown](narrowing.md#a-list-that-walks): what is known here, what the last `&&` or `\|\|` has shown, and what `break` and `continue` take along | empty, `none`, empty |
 | `top`, `body` | the declared function, or the arrow function that stands outside of all; the arrow function or the block of a `defer` that the walk is in | the node, `none` |
 | `open` | the variables that [other code can change](losing.md#functions-and-defer) from this place on | those on which a method is called that might |
-| `stored` | the left side of the assignment that is looked at | `none` |
+| `stored` | the left side of the assignment that is looked at, or the `x` of `x++` | `none` |
 
 The function around is a record too, a `Function`:
 
@@ -596,7 +596,9 @@ shiftBy(y, at):
 
 step(s):
     e <- s.target
+    here.stored <- unparen(e)
     x <- expr(e, none)
+    here.stored <- none
     if x.mode = Invalid: return none
     k <- inConstant(e)
     if x.mode /= Variable

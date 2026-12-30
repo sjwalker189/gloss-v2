@@ -209,7 +209,7 @@ The pseudocode uses these words, and no page of the chapter defines them. The fi
 | `path(e)` | the text of a name, or of names with dots: `p.next` for `(p).next`, and `none` for all else |
 | `note(e, x)`, `typed(e)`, `modeOf(e)` | writes the operand of a node down; reads its type and its mode again. All three are the same table. The last two are only asked for a node that has an entry |
 | `convert(e, K, from, to)`, `chosenVariant(e, t, v)` | writes [a conversion](fitting.md#the-conversions) down, and the [variant](parts.md#variants) that a node means |
-| `stored(e)` | whether the node is the left side of the assignment that is looked at |
+| `stored(e)` | whether the node is the left side of the assignment that is looked at, or the `x` of `x++` |
 | `results` | the types of the results of the function around, or `none` |
 | `error(at, m, ...)`, `say(m, ...)`, `operand(x)`, `local(t)` | above, and [on the first page](modes.md#how-to-read-the-pseudocode) |
 
