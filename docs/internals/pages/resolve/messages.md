@@ -15,6 +15,7 @@ A type in a message is written by [the rules for the text of a type](../decls/ty
 | Name | Message | A file that brings it |
 | --- | --- | --- |
 | `boundTwice` | `NAME imported twice: PATH has the last segment of another import; give one of them as name` | `import std.math as x; import std.text as x;` |
+| `nameTaken` | `NAME imported twice` | `import std.math.{max}; import std.text as max;` |
 | `noSuch` | `PATH has no NAME` | `import std.math.{Nope};` |
 | `privateName` | `NAME is not pub in PATH` | `import std.json.{Parser};` |
 | `spelled` | `write PACKAGE.NAME, not PACKAGE.WRITTEN` | `import std.math.{pi};` |
