@@ -275,8 +275,9 @@ structOfArgs(e, t, u):
     if whole:
         learnAll(Signature(
             tparams: t.tparams,
-            params: [], results: []), ps,
-            m, none)
+            params: [], results: [],
+            variadic: false,
+            given: none), ps, m, none)
         if all(found(m, p) /= none
                 for p in t.tparams):
             args <- [found(m, p)

@@ -171,7 +171,7 @@ learnAll(s, ps, m, hint):
     fromConstraints(s.tparams, s.given, m)
     if r /= none: unify(r, hint, m)
     for q in late:
-        unify(q[0], ownType(q[1]), m)
+        unify(q[0], default(q[1]), m)
     if late /= []:
         fromConstraints(s.tparams,
             s.given, m)
@@ -186,10 +186,7 @@ learn(v, t, wanted, m, late):
     if x = none or x is Signature
             and x.tparams /= []:
         return none
-    if untyped(x) or x is Tuple
-            and any(untyped(u)
-                for u in x.elems)
-            or v is ObjectExpr
+    if untyped(x) or v is ObjectExpr
             or onlyLiterals(v):
         append [t, x] to late
     else:
@@ -206,18 +203,13 @@ onlyLiterals(e):
         return all(onlyLiterals(v)
             for v in e.elements)
     return false
-
-ownType(t):
-    if t is not Tuple: return default(t)
-    return Tuple(elems: [default(u)
-        for u in t.elems])
 ```
 
 An argument is **peeked** at to know its type. Mostly nothing is expected of it then, since the parameter's type still has holes. There is one exception. If the parameter's type is a type parameter alone, and the expected result says what it is, then the argument is peeked at with this type. In `val z: Result<?int, string> = Ok(None)` the expected type gives `T` as `?int`, and only so does `None` have a type. `wanted` holds what the expected type says. It serves this purpose only, since an argument that has its own type goes before it.
 
 An interface that is expected says nothing. `fmt.println(same(n))` expects an `any` from `same`, and an `any` made of an `int` would be of no use to anyone.
 
-`late` has the literals. In `most(1, w)` the 1 could be any number, and must not make `T` an `int` before `w` is heard. A list literal such as `[1]` is late too, for `Some([1])` may be wanted as an `Option<List<any>>`. `ownType` gives each its default type in the end.
+`late` has the literals. In `most(1, w)` the 1 could be any number, and must not make `T` an `int` before `w` is heard. A list literal such as `[1]` is late too, for `Some([1])` may be wanted as an `Option<List<any>>`. `default` gives an untyped one its type in the end; a list has its type already.
 
 ## Peeking
 
