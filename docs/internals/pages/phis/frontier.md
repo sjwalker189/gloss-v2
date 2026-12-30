@@ -180,7 +180,7 @@ set(x, w):
 
 This is a walk down the dominator tree. What a block sets holds in all that is below it, and is taken back when the walk leaves the block. The entries "x was w" do that: they lie under those of the children, so they come up when all children are done.
 
-**The arguments of a phi are filled in from the other end.** When the walk is in b, it knows what x is at the end of b, and so it writes the argument into the phis of all blocks that b leads to, whether it has been there or not.
+**The arguments of a phi are filled in from the other end.** When the walk is in b, it knows what x is at the end of b, and so it writes the argument into the phis of all blocks that b leads to, whether it has been there or not. The test for `Unknown` only saves time: such an argument is `none` from the start.
 
 {{phis-roots area .t1 | The value of the `match` in `area`. The entry sets it to 0, and dominates everything, so all blocks that are left are walked over from there, and no edge leaves.}}
 

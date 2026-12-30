@@ -94,8 +94,9 @@ b2 -> b9, b4
 b4 -> b7, b5
 b8 -> b6
 b9 -> b6
-*b6 -> b3 : v3
+b6 -> b3 : v3
 b7 -> b3 : v4
+*b6 : b6
 ```
 
 The four new blocks are there at once, and the move for `v3` stands in `b6` alone.

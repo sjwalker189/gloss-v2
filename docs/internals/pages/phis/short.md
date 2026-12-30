@@ -7,7 +7,7 @@ search: How the Gloss compiler leads a way past a branch on a phi of constants, 
 
 {{dump ssa both start in running/phis.gl :: b2: :: b3: | v13 = Phi, v10 | The function `both` tests `n > 0 && a > 0`. The operator has made a phi of its own, `v13`: false if the first test, `v10`, said no, else the answer of the second. Then `b2` branches on it.}}
 
-`a && b` is a value, so [the builder](../ssa/values.md) makes a branch on a, a block for b, and a phi of the two. If the value is then the condition of an `if`, there is a second branch. On the way that came from "a is false" its answer is known: it goes where false goes. So that way can be led there at once, past the block with the phi. The pass `short circuit` does this, and `both` has two branches after it and not three.
+`a && b` is a value, so [the builder](../ssa/values.md) makes a branch on a, a block for b, and a phi of the two. If the value is then the condition of an `if`, there is a second branch. On the way that came from "a is false" its answer is known: it goes where false goes. So that way can be led there at once, past the block with the phi. The pass `short circuit` does this. In `both` the way for a no then passes one branch and not two.
 
 {{dump ssa both short circuit in running/phis.gl :: v10 = :: b3: | b2 b4 | The start of `both` after the pass. The first branch goes to `b4` for a no, where the function returns.}}
 
@@ -40,9 +40,10 @@ Let b be a block that branches on a phi of its own, and let the phi have a const
 p -> b : knows
 q -> b
 b -> t, u
-*p' -> t'
+p' -> t'
 q' -> b'
 b' -> t', u'
+*p' : p'
 ```
 
 Between the phi and the branch there may be copies and nots, and nothing else may be in b, for it would be skipped. But b may have other phis, and they are the difficulty: t and what comes after it may use them, and b no longer stands on every way there.

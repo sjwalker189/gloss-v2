@@ -15,7 +15,7 @@ A mark has [three states](../backtypes/positions.md#the-marks): **marked**, a st
 
 A line begins where the line before it, on some way, is another. Take the first value of a block that is not **not**. If the block can be entered from a block that ended in another line, a statement begins at this value. If all ways come from the same line, the block goes on with it. Within a block a statement begins where the line changes.
 
-*The same line* is asked of the file and the line, and for code that was copied in, [of the copy as well](../backtypes/positions.md#code-that-was-copied). The column and the mark do not count.
+*The same line* is asked of the file and the line, and for code that was copied in, [of the copy as well](../backtypes/positions.md#code-that-was-copied). The column and the mark do not count. The unknown position is on another line than any known one, and two unknown ones are the same.
 
 ```pseudo | The pass `number lines`. `ends(b)` is the position with which b ends. It is the unknown position until b is done.
 lines(f):

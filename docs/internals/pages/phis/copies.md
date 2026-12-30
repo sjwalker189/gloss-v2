@@ -62,9 +62,9 @@ source(v):       -- v is a Copy
     return w
 ```
 
-The last loop of `source` makes every copy on the way point to the end. Without it a chain of n copies would be walked n times. It is also why the controls and the names need one step only: every argument has been looked at, those of the copies too, so no copy has a copy as its argument any more.
+The last loop of `source` makes every copy on the way point to the end. It changes no result, for every copy has its own argument replaced in the end. Without it a chain of n copies would be walked n times. It is also why the controls and the names need one step only: every argument has been looked at, those of the copies too, so no copy has a copy as its argument any more.
 
-The names' lists may get the same value twice this way. Removing dead code takes out the second.
+The names' lists may get the same value twice this way. Removing dead code takes out the second. They may also have a value that some pass has removed already, whose number nobody has at present. `copies` passes over it, and `dead` drops it, since it is not in `live`.
 
 **A value of no size** is the first thing in the loop because this is the first pass that sees every value. A struct without fields, or an array of length 0, needs no register and no load. All such values become `Empty`, an operation without arguments.
 
@@ -169,6 +169,8 @@ find(v):
     if v.pos is not "no statement":
         add v at the end of found
 ```
+
+The question about a phi's ways never matters inside `dead`, for step 1 has removed the ways from dead blocks. It is there because a [dump](../ssa/dump.md#dead) uses `alive` too, before anything is removed.
 
 The three flags are those of [the table of operations](../ref/ops-general.md). A store has none of them. It is alive because the control of the block that returns is a memory, and that memory comes from the store. A store that is made again before anybody reads it stays alive, for memory is a chain, and is the business of [[another pass => 4.26]].
 

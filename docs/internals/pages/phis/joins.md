@@ -29,7 +29,7 @@ join(f, changes):
     until not again
 ```
 
-`plain` and `known` are always the last two, in this order. `known` [has a page of its own](short.md). `early fuse` does something else first, and `late fuse` has one more step in each round. Both follow branches [whose answer is known from an earlier one => 4.25], and can wait.
+`plain` and `known` are always the last two, in this order. `known` [has a page of its own](short.md). `early fuse` does something else first, and `late fuse` has one more step in each round. Both follow branches [[whose answer is known from an earlier one => 4.25]], and can wait.
 
 A block that has been joined to another stays in `f.blocks` with the kind `BlockInvalid`, no values and no edges, until [dead code](copies.md#dead-code) is removed. Each change begins with a test of the kind, so it passes over such blocks.
 
@@ -148,7 +148,7 @@ hollow(s):
             call, hasSideEffects, nilCheck
 ```
 
-The four shapes for which this works are drawn in a comment of the source: both ways through a hollow block, one of them, and none.
+So there are four shapes: both ways go through a hollow block, only the first, only the second, or none.
 
 The second test is for two hollow blocks of which the first leads to the second. Then the second is itself the place where the ways meet.
 
@@ -174,7 +174,7 @@ A type is memory here if it is `mem`, or a pair or a list of results with `mem` 
 
 ## Two tests that become one
 
-`if a && b` makes two branches. If the second test costs next to nothing and cannot fail, both may be made at once, and one branch is saved. That alone would seldom be worth it. It is done where the [general rules => 4.14] can then make one comparison of the two:
+`if a && b` makes two branches. If the second test costs next to nothing and cannot fail, both may be made at once, and one branch is saved. That alone would seldom be worth it. It is done where the [[general rules => 4.14]] can then make one comparison of the two:
 
 | In the program | After this change | After the rules |
 | --- | --- | --- |

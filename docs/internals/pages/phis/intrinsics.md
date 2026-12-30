@@ -154,24 +154,24 @@ return Div128u <uint64,uint64> hi lo y
 
 [[`check` => 4.9]] ends the block with a likely branch to the rest, and to a block that calls the function given and does not come back.
 
-The other functions with a recipe of more than one step belong to the runtime. a, b and c are the arguments, m is the memory, and each line is a value. The first seven are on amd64 only, and are how [a map looks at eight control bytes at once](../maps/groups.md). The last six are on both machines, but for `memequal`, which is on arm64.
+The other functions with a recipe of more than one step belong to the runtime. The table has the last part of each package's path. a, b and c are the arguments, m is the memory, and each line is a value. The first seven are on amd64 only, and are how [a map looks at eight control bytes at once](../maps/groups.md). The last six are on both machines, but for `memequal`, which is on arm64.
 
 {{check phiscalls-steps}}
 | Function | Values |
 | --- | --- |
-| `internal/runtime/maps.ctrlGroupMatchH2` | `v1 = MOVQi2f <int128> a`; `v2 = MOVQi2f <int128> b`; `v3 = PUNPCKLBW <int128> v2 v2`; `v4 = PSHUFLW <int128> [0] v3`; `v5 = PCMPEQB <int128> v4 v1`; `v6 = PMOVMSKB <uint8> v5`; `v7 = ZeroExt8to64 <uint64> v6` |
-| `internal/runtime/maps.ctrlGroupMatchEmpty` | `v1 = MOVQi2f <int128> a`; `v2 = Const64 <uint64> [-9187201950435737472]`; `v3 = MOVQi2f <int128> v2`; `v4 = PCMPEQB <int128> v3 v1`; `v5 = PMOVMSKB <uint8> v4`; `v6 = ZeroExt8to64 <uint64> v5` |
-| `internal/runtime/maps.ctrlGroupMatchFull` | `v1 = MOVQi2f <int128> a`; `v2 = PMOVMSKB <uint8> v1`; `v3 = Com8 <uint8> v2`; `v4 = ZeroExt8to64 <uint64> v3` |
-| `internal/runtime/maps.ctrlGroupMatchEmptyOrDeleted` | `v1 = MOVQi2f <int128> a`; `v2 = PMOVMSKB <uint64> v1` |
-| `internal/runtime/maps.bitsetRemoveBelow` | `v1 = Const64 <uint64> [1]`; `v2 = Lsh8x8 <uint64> [false] v1 b`; `v3 = Sub64 <uint64> v2 v1`; `v4 = Com64 <uint64> v3`; `v5 = And64 <uint64> a v4` |
-| `internal/runtime/maps.bitsetLowestSet` | `v1 = Const64 <uint64> [1]`; `v2 = And64 <uint64> a v1`; `v3 = Eq64 <bool> v2 v1` |
-| `internal/runtime/maps.bitsetShiftOutLowest` | `v1 = Const64 <uint64> [1]`; `v2 = Rsh64Ux64 <uint64> [false] a v1` |
+| `maps.ctrlGroupMatchH2` | `v1 = MOVQi2f <int128> a`; `v2 = MOVQi2f <int128> b`; `v3 = PUNPCKLBW <int128> v2 v2`; `v4 = PSHUFLW <int128> [0] v3`; `v5 = PCMPEQB <int128> v4 v1`; `v6 = PMOVMSKB <uint8> v5`; `v7 = ZeroExt8to64 <uint64> v6` |
+| `maps.ctrlGroupMatchEmpty` | `v1 = MOVQi2f <int128> a`; `v2 = Const64 <uint64> [-9187201950435737472]`; `v3 = MOVQi2f <int128> v2`; `v4 = PCMPEQB <int128> v3 v1`; `v5 = PMOVMSKB <uint8> v4`; `v6 = ZeroExt8to64 <uint64> v5` |
+| `maps.ctrlGroupMatchFull` | `v1 = MOVQi2f <int128> a`; `v2 = PMOVMSKB <uint8> v1`; `v3 = Com8 <uint8> v2`; `v4 = ZeroExt8to64 <uint64> v3` |
+| `maps.ctrlGroupMatchEmptyOrDeleted` | `v1 = MOVQi2f <int128> a`; `v2 = PMOVMSKB <uint64> v1` |
+| `maps.bitsetRemoveBelow` | `v1 = Const64 <uint64> [1]`; `v2 = Lsh8x8 <uint64> [false] v1 b`; `v3 = Sub64 <uint64> v2 v1`; `v4 = Com64 <uint64> v3`; `v5 = And64 <uint64> a v4` |
+| `maps.bitsetLowestSet` | `v1 = Const64 <uint64> [1]`; `v2 = And64 <uint64> a v1`; `v3 = Eq64 <bool> v2 v1` |
+| `maps.bitsetShiftOutLowest` | `v1 = Const64 <uint64> [1]`; `v2 = Rsh64Ux64 <uint64> [false] a v1` |
 | `runtime.KeepAlive` | `v1 = IData <*uint8> a`; `v2 = KeepAlive <mem> v1 m`: the memory from then on |
 | `runtime.publicationBarrier` | `v1 = PubBarrier <mem> m`: the memory from then on |
 | `runtime.memequal` | `v1 = MemEq <bool> a b c m` |
 | `runtime.slicebytetostringtmp` | `v1 = StringMake <string> a b` |
-| `cmd/glossc/internal/golang/crypto/internal/constanttime.Select` | `v1 = Const64 <int> [0]`; `v2 = Neq64 <bool> v1 a`; `v3 = CondSelect <int> b c v2` |
-| `cmd/glossc/internal/golang/crypto/internal/constanttime.boolToUint8` | `v1 = CvtBoolToUint8 <uint8> a` |
+| `constanttime.Select` | `v1 = Const64 <int> [0]`; `v2 = Neq64 <bool> v1 a`; `v3 = CondSelect <int> b c v2` |
+| `constanttime.boolToUint8` | `v1 = CvtBoolToUint8 <uint8> a` |
 
 The constant in `ctrlGroupMatchEmpty` is `0x80` in each byte. `Lsh8x8` with 64 bits is odd but works: the shift is by less than 64, and the instruction for it has the size of the type. `ctrlGroupMatchH2` has fewer steps in a build for v2 or v4, [as the reference page says](../ref/intrinsics.md#the-functions).
 
