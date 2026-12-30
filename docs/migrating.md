@@ -870,13 +870,13 @@ before and may give other results:
 ### Operands and calls
 
 - **Operands are read from left to right** (docs/reference.md, Operators,
-  Order). A program that
-  counted on another order gives other results now. In `n + f()`, `f(n, g())`, `(n, g())` and `n += f()` a call that
-  changes `n` came first, and so did a block, `n + { n = 5; 0 }`; in
-  `a().m({ ... })` and `xs[a()] = { ... }` the block ran before `a`; and
-  arguments given by name were evaluated in the order of the parameters. The
-  `x` of `x |> f(a, _)` and of `x |> v?.m(a)` came after `a` and after the
-  test of `v`, or, if there is no `v`, not at all. An operand before a block was
+  Order). A program that counted on another order gives other results now.
+  In `n + f()`, `f(n, g())`, `(n, g())` and `n += f()` a call that changes
+  `n` came first, and so did a block, `n + { n = 5; 0 }`; in `a().m({ ...
+  })` and `xs[a()] = { ... }` the block ran before `a`; and arguments given
+  by name were evaluated in the order of the parameters. The `x` of `x |>
+  f(a, _)` and of `x |> v?.m(a)` came after `a` and after the test of `v`,
+  or, if there is no `v`, not at all. An operand before a block was
   evaluated after it, or twice: in `(f() + 1) + (if c { 10 } else { 20 })`
   `f` was called two times, and in `two(f(), match g() { ... })` `g` was
   called before `f`.
@@ -996,6 +996,9 @@ before and may give other results:
 
 ### The compiler's flags
 
+- **`-gcflags`** takes no `-E`, `-j`, `-complete` and `-errorurl` any more, and
+  its `-d` no `gccheck`, `gcprog`, `interfacecycles` and `simd`. They showed
+  nothing and checked nothing, and are errors now: take them out.
 
 ### New: what was refused, or stopped the compiler
 
@@ -1057,6 +1060,10 @@ before and may give other results:
   is wanted; `var a, b = v;` of a package, `v` any tuple.
 - A value of an opaque type may go into a union that has the type, and
   be converted to an interface.
+- `match typeof(s.state)` of a field that holds a union: in an arm that names
+  one type `s.state` has it, and stopped the compiler where it was used.
+- `1 + (if c { 1 } else { 2 })` where an `any` or a union is wanted, and `x?.m()
+  ?? y` in a `break` or in what is piped.
 
 ### Assembly
 
