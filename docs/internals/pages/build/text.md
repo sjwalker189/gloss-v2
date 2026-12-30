@@ -65,7 +65,7 @@ Under `body` stands a node on each line, two spaces deeper than the node it belo
 
 {{dump buildtree area :: - IF :: - LABEL | cond EQ | The tests of the `match`, from the body of `area`.}}
 
-At the end stand the types: a number, a kind, `size` and `align` with the bytes that a value takes and is aligned to, then words, then the text that a dump shows. `link` has the name in the whole program, if that is another.
+At the end stand the types: a number, a kind, `size` and `align` with the bytes that a value takes and is aligned to, then words, then the text that a dump shows. `link` has the name in the whole program, if that is another. The kinds are `BOOL`, `INT` and `UINT` with or without a size in bits, `UINTPTR`, `FLOAT32`, `FLOAT64`, `STRING`, `SLICE`, `ARRAY`, `STRUCT`, `INTER`, `PTR`, `FUNC`, `MAP`, `CHAN`, `RAWPTR` for a pointer without a type, and `BLANK` for what `_` has.
 
 {{check build-words}}
 | Word | Meaning |
@@ -82,7 +82,7 @@ At the end stand the types: a number, a kind, `size` and `align` with the bytes 
 
 Only types that a node or a variable has are described with all words.
 
-The pages use the words as fields: `n.bounded`, `t.elem`. A few more follow from the kind: `t.bits`, `t.signed`, `t.integer`, `t.float`, and `t.pointer` for pointers, functions, maps and channels.
+The pages use the words as fields: `n.bounded`, `t.elem`. A few more follow from the kind: `t.bits`, `t.signed`, `t.integer`, `t.float`, and `t.pointer` for `PTR`, `RAWPTR`, `FUNC`, `MAP` and `CHAN`.
 
 ## The SSA
 

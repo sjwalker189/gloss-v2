@@ -13,7 +13,7 @@ Two questions come up at every step. Where is a variable now: in a value, or in 
 
 ## The steps are a program
 
-The pseudocode of the two chapters is complete. The check of this site reads it from the pages, runs it on the trees of some 290 functions for each of two machines, and compares every value with the compiler's. Each step is taken by one of them at least. So it has a fixed notation:
+The pseudocode of the two chapters is complete. The check of this site reads it from the pages, runs it on the trees of some 480 functions for each of two machines, and compares every value with the compiler's. Each step is taken by one of them at least. So it has a fixed notation:
 
 - `x <- e` sets a variable, a field or an entry of a table, and `a, b <- b, a` sets two at once. A line that begins further to the right than it should, or with `and`, `or`, `+` or `<-`, continues the line above.
 - `=` compares, and `/=` is unequal. Two nodes, names, types, blocks or values are equal if they are the same one.
