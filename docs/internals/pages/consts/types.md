@@ -105,6 +105,9 @@ binary(op, x, y, hint):
     if one is invalid: return invalid
     if op is << or >>:
         return shift(op, x, y, hint)
+    if one is an untyped int without a
+            value, and the other one is
+            of a type of fractions: error
     t <- common(x, y)
     if there is none: return invalid
     if op is a comparison:
@@ -228,7 +231,7 @@ The limit of 2^17 bits keeps the compiler from filling the memory for `1 << 1000
 
 The last lines are for `1 << n`. The value of `1` is known, and that of `n` is not, so the program has to shift, in some integer type. It is the one that `1` would have in the place of the whole: in `var x: u8 = 1 << n` the shift is one of 8 bits. This is the only use of `hint` for constants, and the reason why it is handed down. With no hint, the shift is of an untyped int that has no value, and gets the default type, `int`, where it is used.
 
-A fraction has no bits to shift. In `var x: f64 = 1 << n` and `1.5 * (1 << n)` the 1 would have to be an `f64`, and there is no such shift. In the terms of this chapter: an untyped int without a value cannot become a fraction, typed or not. The checker of today lets it pass, and [the back end refuses it](messages.md#what-the-compiler-does-wrongly).
+A fraction has no bits to shift. In `var x: f64 = 1 << n` and `1.5 * (1 << n)` the 1 would have to be an `f64`, and there is no such shift. In the terms of this chapter: an untyped int without a value cannot become a fraction, typed or not. So each place where a fraction is wanted asks for such an operand first: `binary` before `common`, and `give` and `convert` after they have found that an untyped int could be stored there.
 
 {{check consts-gives}}
 | Expression | Type | Value |

@@ -110,7 +110,7 @@ float(text):
 
 `r` is worked out for every literal, but for most it only decides the form: the Fraction is made from `m` again, exactly. `five(n)` is 5^n [with 576 bits](numbers.md#powers-of-five).
 
-A Lost literal is an error at the literal: `1e700000000 is a larger number than the compiler keeps`. The message says "larger" for `1e-3000000000` too, where it is wrong. `1e-700000000` is no error: `e` is in range, the division gives a number below 2^(-2^31), and that is 0.
+A Lost literal is an error at the literal: `1e700000000 is a larger number than the compiler keeps`. For `1e-3000000000` it says `nearer to 0` in place of `a larger number`. `1e-700000000` is no error: `e` is in range, the division gives a number below 2^(-2^31), and that is 0.
 
 {{check consts-gives}}
 | Expression | Type | Value | Why |
@@ -186,7 +186,7 @@ The test for 4096 bits is made after each operation, and only there. A literal m
 
 ### A Lost number
 
-The exponent of a Rounded number has 32 bits. A result below that range is 0, and one above it is Lost. A Lost number is never an operand: the literal is an error, and so is the operator whose result is Lost, by [the procedure](types.md#the-procedure) of the third page. The compiler of today has the error for literals only, and goes on with a Lost result. What comes of that is among [its faults](messages.md#what-the-compiler-does-wrongly).
+The exponent of a Rounded number has 32 bits. A result below that range is 0, and one above it is Lost. A Lost number is never an operand: the literal is an error, and so is the operator whose result is Lost, by [the procedure](types.md#the-procedure) of the third page.
 
 ## The bits of whole numbers
 

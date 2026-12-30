@@ -109,7 +109,7 @@ The scope of a file is **inside** that of the package, and not around it. So the
 | `import std.fmt; fn fmt() {} fn main() { fmt(); }` | `fmt` | refused: `cannot call invalid type: not a function` |
 | `import std.text.*; fn join() int { 1 } fn main() { val x = join(); _ = x; }` | `x` | `int` |
 
-In the first program nothing says that the function `fmt` cannot be called from this file. The second shows the exception. `import std.text.*` brings all names of a package, and nobody can know them all, so a name that the package declares itself goes before them. The checker reaches this by taking such names out of the file's scope again, once all files have entered their declarations. Within the imports of a file, the name of a package and a name in `.{ }` go before one of a `.*`, in whatever order they stand. A name that two `.*` bring is entered for neither, and is [an error where it is used](finding.md#if-the-name-is-not-found).
+In the first program the function `fmt` cannot be called from this file. The second shows the exception. `import std.text.*` brings all names of a package, and nobody can know them all, so a name that the package declares itself goes before them. The checker reaches this by taking such names out of the file's scope again, once all files have entered their declarations. Within the imports of a file, the name of a package and a name in `.{ }` go before one of a `.*`, in whatever order they stand. A name that two `.*` bring is entered for neither, and is [an error where it is used](finding.md#if-the-name-is-not-found), also if the prelude or the language has the name: `max` of `std.slices` and of `std.math` is not the `max` of the language. If two lists `.{max}` bring two objects, the second is an error at once, "max imported twice". The same object may come twice.
 
 `context` has a scope of its own because it is no declaration of any package. A package may declare another `context`, and then has that.
 
@@ -121,15 +121,13 @@ In the first program nothing says that the function `fmt` cannot be called from 
 - **A package that is read as an import** has the universe as its parent. Nothing looks further than its own table.
 - If the prelude cannot be read, the message is "can't import the prelude", and the parent is the scope with `float`, so that not every `int` brings one more.
 
-The prelude's scope is not cut to what is `pub`. A program that writes `IntType`, [a private type of the prelude](finding.md#where-the-methods-of-a-number-are), gets it, and nothing is reported:
+The prelude's scope has private names too, those that a `pub` declaration mentions, and [the types that hold the methods of numbers](finding.md#where-the-methods-of-a-number-are). A name that is found there and is not `pub` counts as not found:
 
 {{check types-finds}}
 | Program | Name | What the last use of the name is |
 | --- | --- | --- |
-| `fn f(x: IntType) { _ = x; }` | `x` | `IntType` |
+| `fn f(x: IntType) { _ = x; }` | `x` | refused: `undefined: IntType` |
 | `fn f(x: Recorder) { _ = x; }` | `x` | refused: `undefined: Recorder` |
-
-That is a mistake of the compiler. The second name is private in the same way, but no `pub` declaration mentions it, so it is not in the export data. A rebuild should skip what is not `pub` here, as it is done for the base layer.
 
 ## Cost
 

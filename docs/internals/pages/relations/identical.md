@@ -3,7 +3,7 @@ tab: Identical types
 chapter: 2.3
 place: 1
 need: Required. Every check of an assignment, a call or a pattern begins with this question.
-search: How the Gloss checker decides that two types are identical: aliases are looked through, declared types are compared by their declaration and their arguments, and all others part by part. With the pseudocode that the site's check runs against the compiler, the default types of constants, and the places where the rule says yes too often.
+search: How the Gloss checker decides that two types are identical: aliases are looked through, declared types are compared by their declaration and their arguments, and all others part by part. With the pseudocode that the site's check runs against the compiler, the default types of constants.
 
 {{check relations-answers identical}}
 | One type | Another | Answer |
@@ -45,7 +45,7 @@ The records are the subject of [[2.1]]. These are the kinds, with the fields tha
 | `Tuple` | `(int, string)` | `elems` |
 | `Signature` | `fn(Shape) f64` | `tparams`, `params`, `results`, `variadic`, `given` |
 | `Struct` | what `Point` is made of | `fields` |
-| `Enum` | what `Shape` is made of | `variants` |
+| `Enum` | what `Shape` is made of | `variants`, `decl` |
 | `Union` | `int \| string` | `members`, `hasNil` |
 | `Interface` | what `HasArea` is made of, and `any` | `methods`, `embeddeds`, `terms`, `comparable` |
 | `Named` | `Shape`, `Pair<int, Shape>` | `name`, `pkg`, `under`, `methods`, `tparams`, `targs`, `origin` |
@@ -58,6 +58,7 @@ The records are the subject of [[2.1]]. These are the kinds, with the fields tha
 - `terms` are the types that a [[constraint]] lists, each with `typ` and `tilde`, which is true for `~int`. `embeddeds` are the interfaces inside the interface, and `comparable` says that the word stands in it.
 - A declared type has the kind `Named`. `under` is its [[underlying type]], a type of any other kind. For a generic type `tparams` are its parameters. `Pair<int, Shape>` has a record of its own, with `targs`, the arguments, and `origin`, the record of `Pair`. Its name and package are those of `Pair`. Its `under` is `none` until somebody asks for it.
 - A field of a struct, a parameter and a result are records too, with `name` and `typ`. A field also has `pub` and `embedded`.
+- `decl` is `none` in an enum as it is declared. What an instance of a generic enum is made of is another record, and its `decl` is the one of the declaration.
 - A variant of an enum has a `name`, and `fields` like those of a struct. If they have no names, as in `Leaf(A)`, the names are empty.
 - `dir` of a channel is `Both`, `SendOnly` or `RecvOnly`. A package has its `path`, which is the [compiler's own](../ref/path-rules.md).
 
@@ -83,7 +84,7 @@ The pseudocode of these pages is a program, and the site's check runs it: on typ
 | `append x to xs` | changes the list `xs`, also for the caller who passed it on |
 | `copy(xs)`, `join(xs, s)` | a new list with the same items; the texts of a list with `s` between two |
 | `s[a:b]` | a piece of a list or a text, from `a` up to and without `b`. Without a number it goes to the end. `len` and the places in a text count bytes |
-| `lower(s)` | the text with `a` to `z` in place of `A` to `Z`. A byte that is no character of UTF-8 by itself becomes U+FFFD. That happens to a byte that was cut out of `é`, and it is a [fault](lookup.md#other-spellings) |
+| `lower(s)` | the text with `a` to `z` in place of `A` to `Z`. All other bytes stay as they are, those of `É` too |
 | `basic(Int)` | the one record of `int`. `basic(Invalid)` is the type of what is in error. There has to be exactly one record of it, for `c = basic(Invalid)` compares addresses. If your program can have several, ask for the kind |
 | `any`, for a type | the one record of the predeclared `any`. Another interface with nothing in it is not that record |
 | `text(t)` | the type as messages write it: [[2.1]] |
@@ -100,17 +101,18 @@ The seven pages follow the questions, and each question needs answers from pages
 {{check relations-order}}
 | Step | Procedures | Page |
 | --- | --- | --- |
-| 1 | `identical`, `norm`, `default` | this one |
-| 2 | `apply`, `instance`, `under`, `methods`, `mentions` | [Substitution and instances](instances.md) |
-| 3 | `named`, `param`, `isMember`, `optionPointer` | [Whether a value fits](assignable.md#the-rules-in-their-order) |
-| 4 | `members` | [Constraints](typesets.md#the-types-a-constraint-lists) |
-| 5 | `allOf`, `lookup` | [What a name after a dot means](lookup.md) |
-| 6 | `methodFor`, `hasMethods` | [Implementing an interface](implements.md) |
-| 7 | `withoutEq`, `hasEq`, `comparable`, `noZero` | [`==` and the zero value](comparable.md) |
-| 8 | `implements` | [Constraints](typesets.md#one-type-among-the-listed) |
-| 9 | `assignable` | [Whether a value fits](assignable.md) |
-| 10 | `satisfies` | [Constraints](typesets.md) |
-| 11 | `withTag`, which no other needs | [Names of fields](implements.md#names-of-fields-in-the-running-program) |
+| 1 | `apply`, `instance`, `under`, `methods`, `mentions` | [Substitution and instances](instances.md) |
+| 2 | `allOf` | [What a name after a dot means](lookup.md) |
+| 3 | `identical`, `default` | this one |
+| 4 | `named`, `param`, `isMember`, `optionPointer` | [Whether a value fits](assignable.md#the-rules-in-their-order) |
+| 5 | `members` | [Constraints](typesets.md#the-types-a-constraint-lists) |
+| 6 | `lookup` | [What a name after a dot means](lookup.md) |
+| 7 | `methodFor`, `hasMethods` | [Implementing an interface](implements.md) |
+| 8 | `withoutEq`, `hasEq`, `comparable`, `noZero` | [`==` and the zero value](comparable.md) |
+| 9 | `implements` | [Constraints](typesets.md#one-type-among-the-listed) |
+| 10 | `assignable` | [Whether a value fits](assignable.md) |
+| 11 | `satisfies` | [Constraints](typesets.md) |
+| 12 | `withTag`, which no other needs | [Names of fields](implements.md#names-of-fields-in-the-running-program) |
 
 ## The rule
 
@@ -168,6 +170,11 @@ identical(x, y):
         return a.origin /= none
             and a.origin = b.origin
             and same(a.targs, b.targs)
+    if a is Enum and b is Enum:
+        return (a.decl ?? a)
+                = (b.decl ?? b)
+            and same(payloads(a),
+                payloads(b))
     return false
 ```
 
@@ -182,6 +189,12 @@ same(as, bs):
 
 typesOf(vars):
     return [v.typ for v in vars]
+
+payloads(e):
+    out <- []
+    for w in e.variants:
+        out <- out + typesOf(w.fields)
+    return out
 ```
 
 What each kind consists of has its reason:
@@ -192,7 +205,7 @@ What each kind consists of has its reason:
 - **Names of parameters and results do not count**, in a function's type. They are there for the reader. Whether the last parameter takes any number of values does count, for the call is made another way.
 - **The members of a union count in their order.** The [[tag => 3.2]] of a union is the number of the member, so a value of `int | string` says 1 where one of `string | int` says 0. Such a value can still be *assigned* from the one to the other, and is converted then. A `List<int | string>` cannot.
 
-`Enum` does not occur in the procedure. The record of an enum is reached only through the name of its declaration, and the names have been compared already. Two records of the kind `Enum` are therefore never identical, not even the ones of `Option<int>` and `Option<int>` after both have been worked out. That is seen in one place only, and [the page on constraints](typesets.md#one-type-among-the-listed) has it.
+An enum is reached through the name of its declaration, and the names have been compared already. So the question about two records of the kind `Enum` comes up in one place only, for a `~` before an enum in a [constraint](typesets.md#one-type-among-the-listed). Two enums with the same variants are still two enums. What `Option<int>` is made of is made anew each time it is written, though, and there the declaration and the types of the payloads decide.
 
 ```relations-steps identical | The calls for two records of one type. Of `Pair` only the address of the declaration is compared.
 Map<string, Pair<int, Shape>> ; Map<string, Pair<int, Shape>>
@@ -207,8 +220,8 @@ sameFields(fs, gs):
     if len(fs) /= len(gs):
         return false
     for i from 0 to len(fs) - 1:
-        if norm(fs[i].name)
-                /= norm(gs[i].name):
+        if fs[i].name /= gs[i].name
+                or fs[i].pub /= gs[i].pub:
             return false
         if not identical(fs[i].typ,
                 gs[i].typ):
@@ -216,7 +229,7 @@ sameFields(fs, gs):
     return true
 ```
 
-The names of fields are compared in a normal form. The pages of the standard library that were translated from Go write a name with a capital letter where Gloss does not. For the checker `urlPath`, `URLPath` and `urlPath_` are three spellings of one name:
+The names have to be equal letter by letter, and a `pub` field is another than one that is not. For whoever [looks up a name](lookup.md#other-spellings) there is besides a normal form. The packages that were translated from Go write a name with a capital letter where Gloss does not, and `urlPath`, `URLPath` and `urlPath_` are three spellings of one name there:
 
 ```pseudo | The normal form of a name. upper and lower case are those of ASCII.
 norm(name):
@@ -237,39 +250,41 @@ norm(name):
 
 A `_` at the end goes. Capitals at the start become small ones, but if a small letter follows them, the last capital is the first letter of the next word and stays: `URLPath` is `urlPath`, and `ID` is `id`.
 
-```pseudo | Two interfaces: the same methods in any order.
+```pseudo | Two interfaces: the same methods in any order, and the same types allowed, both with what the embedded interfaces have.
 sameMethods(a, b):
-    if a.comparable /= b.comparable
-            or len(a.terms)
-                /= len(b.terms)
-            or len(a.methods)
-                /= len(b.methods):
+    if needsEq(a, 0) /= needsEq(b, 0):
         return false
-    for m in a.methods:
-        n <- first(x for x in b.methods
-            if x.name = m.name)
-        if n = none: return false
-        if not identical(m.sig, n.sig):
+    ms <- allOf(a)
+    ns <- allOf(b)
+    if len(ms) /= len(ns): return false
+    for m in ms:
+        if not any(n.name = m.name and
+                identical(m.sig, n.sig)
+                for n in ns):
             return false
-    return true
+    ts <- terms(a, 0)
+    us <- terms(b, 0)
+    if ts = none or us = none:
+        return ts = none and us = none
+    return listed(ts, us)
+        and listed(us, ts)
+
+listed(ts, us):
+    return all(listedIn(x, us)
+        for x in ts)
 ```
 
-The order of methods does not count, since no value depends on it: the [[interface table]] is sorted. Their names have to be equal letter by letter.
-
-## Where the rule says yes too often
-
-Compare the last two procedures with what a struct and an interface consist of. Some of it is not asked about. In these cases the checker calls two types identical that are not:
+The order of methods does not count, since no value depends on it: the [[interface table]] is sorted. Neither does the order of the types that a constraint lists, or in which interface inside the interface something stands. [`allOf`](lookup.md#the-search) gives all methods, [`terms`](typesets.md#lists-that-are-cut-with-one-another) the types that are allowed, and [`needsEq`](typesets.md#one-type-among-the-listed) says whether `==` is asked for.
 
 {{check relations-answers identical}}
 | One type | Another | Answer |
 | --- | --- | --- |
-| `interface { HasArea; }` | `interface { HasName; }` | yes |
-| `struct { url: int }` | `struct { URL: int }` | yes |
-| `struct { x: int }` | `struct { pub x: int }` | yes |
+| `interface { HasArea; }` | `interface { HasName; }` | no |
+| `interface { HasArea; }` | `interface { fn area(self) f64; }` | yes |
+| `struct { url: int }` | `struct { URL: int }` | no |
+| `struct { x: int }` | `struct { pub x: int }` | no |
 
-All three are faults. The embedded interfaces are not compared, and of the types that a constraint lists only the number is. A name counts in its normal form, and `pub` not at all. The back end has [a rule of its own](../backtypes/identity.md) which has no such gaps. A program that gives a list of the one type where a list of the other is expected passes the checker and is refused by the back end, with a message about types that the program does not name. No harm comes of that but a bad message. For [constraints](typesets.md#what-a-parameter-may-be) there is no second look, and there it does harm. An implementation that compares the embedded interfaces and the terms too, each in order, and the `pub` of fields, refuses only programs that are wrong.
-
-The normal form of names is needed for the packages from Go. In a program it can only do harm.
+It is tempting to compare only what stands in the two records themselves, and to count the terms. Then a function whose parameter may be an `int` or an `f64` may call one that wants a string or a bool, since both lists have two entries: for [constraints](typesets.md#what-a-parameter-may-be) nobody looks a second time. The back end has [a rule of its own](../backtypes/identity.md) for types, and refuses the rest with a message about types that the program does not name.
 
 ## The type of a constant
 
@@ -317,7 +332,5 @@ To ask the compiler, let a program decide. This one is accepted if and only if `
 ```gloss-part
 fn same(x: List<A>) List<B> { return x; }
 ```
-
-For the rows of the [table of faults](#where-the-rule-says-yes-too-often), only the front end accepts it. `gloss build` shows the messages of both ends, and those of the front end begin with "cannot use x (variable of type".
 
 The site's check asks the pseudocode of the pages in this chapter and the next two, and the compiler's functions, the same questions. It does so for all pairs of types in some fifty sets that are made at random, in one set where the types differ in one respect each, and in some packages of the library.

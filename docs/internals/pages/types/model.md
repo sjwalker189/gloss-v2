@@ -132,7 +132,11 @@ union(written members):
             else:
                 add t
     if terms is longer than u.members:
+        if u.hasNil: error
         return an Interface with terms
+    if u.members is empty: error
+    if u has one member, and no nil:
+        return this member
     return u
 
 add t:
@@ -145,18 +149,17 @@ add t:
 
 The members stay in the order in which they are written, and it matters: it is the order of the tags in a value of the union. Where `nil` stands does not matter.
 
-An `Interface` has no place for `nil`. `~int | nil` is the interface with the one term `~int`, and the `nil` is lost without a message.
-
-A union can end with one member. `int | int` is a `Union` of `int` alone, which is another type than `int`, and the message for a wrong use of it makes no sense:
+An `Interface` has no place for `nil`. A list with a `~` is a [[constraint]], which says what a type parameter may be, and `nil` is no type. So `~int | nil` is refused. A union that would have one member is this member: `int | int` is an `int`, and so is `A | int` if `A` is an alias of `int`. One that would have none, `nil | nil`, is refused too:
 
 {{check diagnostics}}
 | Program | What the compiler says |
 | --- | --- |
-| `fn f(x: int \| int) int { x }` | `cannot use x (variable of type int) as int value` |
+| `fn f<T ~int \| nil>(x: T) {}` | `a constraint with ~ lists types, and nil is none: take out nil` |
+| `type B = nil \| nil;` | `a union of nil alone holds nothing: name a type` |
 
-That is a mistake of the compiler, and so is `nil | nil`, a union without any member that is accepted. A rebuild should return the member, or refuse the union.
+If the type `Invalid` is a member, it is added each time.
 
-If the type `Invalid` is a member, it is added each time. And if the type of a member is an alias that is [made of itself](named.md#aliases), this member and all after it are only appended to both lists: `unalias` and `identical` would not come back from it.
+[`replace`](named.md#generic-types-and-instances) does not come here. With `int` for `T` it makes a union of `T | int` that has the member `int` twice, and with an alias of `int | string` for `T` one that has a union inside. That is what a value of such a type is made of, for the generic function was compiled for a union of two, and its values have two [[tags => 3.2]].
 
 ## What is true of every type
 

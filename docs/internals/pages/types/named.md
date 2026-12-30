@@ -148,13 +148,15 @@ A generic alias, `type Both<T> = (T, T)`, has parameters, and it is not kept in 
 
 That a type mentions an alias before the alias is read must be possible too. The empty record is entered first, with `Invalid` in `rhs`, and filled in later. The aliases of a package are read before its other types.
 
-A program can also say `type A = A`. Then `rhs` leads back to the record itself, and `unalias` never ends. The search for [[types made of themselves => 2.8]] finds such circles and puts `Invalid` in the place of `rhs`. Until then, while the aliases are read, nothing may follow them. The compiler does not keep to this everywhere. It hangs on a program with these three lines:
+A program can also say `type A = A`. Then `rhs` would lead back to the record itself, and `unalias` would never end. So as soon as the type behind an alias has been read, and before it is used, the checker asks whether it leads back to the alias. If it does, that is reported, `rhs` stays `Invalid`, and nobody meets the circle. To look for such circles only when all aliases have been read is too late:
 
 ```text
 type A = A;
 struct Box<T> { x: T }
 type B = Box<A>;
 ```
+
+Here the arguments of `Box` are looked at while `B` is read, and that would not come back. [[2.8]] has the search.
 
 ## What goes wrong otherwise
 
