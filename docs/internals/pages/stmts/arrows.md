@@ -357,9 +357,12 @@ older(e):
 
 `headOf` makes the signature from [[the types that are written => 2.7]].
 
-## What the compiler does wrongly
-
-In the older form a missing `return` is not noticed, an arrow function is never a generator, and one that stands outside of every function is not asked about its names: [three programs](../ref/stmts-faults.md#loops-yield-and-functions-without-a-name).
+{{check stmts-says}}
+| Program | What the checker says |
+| --- | --- |
+| `fn main() { val f = fn(x: int) int { if x > 0 { return 1; } }; _ = f; }` | `missing return` |
+| `fn main() { val f: fn() Iterator<int> = () => { yield 1; }; _ = f; }` | accepted |
+| `var f = () => { val z = 1; };` | `declared and not used: z` |
 
 ## What can wait
 

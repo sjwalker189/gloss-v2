@@ -249,23 +249,24 @@ armValue(b, t):
                 "match arm")
 ```
 
-Whether a `match` has a value is known only at its end. `match n { 1 => save(), _ => stop() }` may stand after `=>` in an arrow function, and gives nothing in any arm, which is right. So `need` is false while the arms are looked at. What gives nothing is put aside by `lack`, and if one arm did give a value, all the others are reported. An arm may [leave](ends.md) instead of giving a value.
+Whether a `match` has a value is known only at its end. `match n { 1 => save(), _ => stop() }` may stand after `=>` in an arrow function, and gives nothing in any arm, which is right. So `need` is false while the arms are looked at. What gives nothing is put aside by `lack`, and if one arm did give a value, all the others are reported. If they were not, a function could return a pointer that nobody has set. An arm may [leave](ends.md) instead of giving a value.
 
 `isStatement(b)` says that the node is one of [the statements](../ref/node-kinds.md) and no expression. A `match` in an arm is an expression, and gets the type of the arms so far.
 
 {{check stmts-says}}
-| In a function | What the checker says |
+| In a function, or a program | What the checker says |
 | --- | --- |
 | `val z = match n { 1 => 1, _ => "a" }; _ = z;` | `cannot use "a" (untyped string constant) as int value in match arm` |
 | `val z = match n { 1 => 1, _ => { save(); "a" } }; _ = z;` | `cannot use "a" (untyped string constant) as int value in block value` |
 | `val z = match n { 1 => save(), _ => save() }; _ = z;` | `match n { 1 => save(), _ => save() } has no value` |
 | `match n { 1 => 1, _ => save() }` | `1 is not used` |
+| `val z = match n { 1 => 1, _ => save() }; _ = z;` | `save() (no value) used as the match arm's value` |
+| `L: for c { val z = loop { if c { break L; } break 3; }; _ = z; }` | accepted |
+| `val f = (c: bool) => { if c { 1 } else { save(); } }; _ = f;` | `missing return` |
+| `fn f(n: int) *int { match n { 1 => &n, _ => { save(); } } } fn save() {}` | `this block has no value: the match arm's value is …` |
+| `fn f(n: int) *int { match n { 1 => &n, _ => if n > 3 { save(); } } } fn save() {}` | `if n > 3 { save(); } (no value) used as the match arm's value` |
 | `for c { val z = match n { 1 => 1, _ => break }; _ = z; }` | accepted |
 | `for c { val z = match n { 1 => 1, _ => { if c { break; } else { return absent(); } } }; _ = z; }` | accepted |
-
-## What the compiler does wrongly
-
-It puts nothing aside. If one arm gives a value, the arms that give none pass in silence, and [the function returns a pointer that nobody has set](../ref/stmts-faults.md#arms-without-a-value).
 
 ## Why so
 

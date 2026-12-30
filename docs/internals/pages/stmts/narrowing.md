@@ -30,8 +30,7 @@ narrowed(e):
     if e is not NameExpr
             and e is not FieldExpr
             or stored(e)
-            or e.parent is PrefixExpr
-            and e.parent.op = "&":
+            or pointedTo(e.parent):
         return none
     p <- first(q for q in here.paths
         if q.key = path(e))
@@ -39,9 +38,15 @@ narrowed(e):
             /= p.root:
         return none
     return p.type
+
+pointedTo(a):
+    if a is ParenExpr:
+        return pointedTo(a.parent)
+    return a is PrefixExpr
+        and a.op = "&"
 ```
 
-[Every expression](../operands/modes.md#down-and-up) asks this. `stored(e)` is true for the left side of the assignment that is looked at: in `p = None` the variable itself is meant, with its own type. So it is behind `&`.
+[Every expression](../operands/modes.md#down-and-up) asks this. `stored(e)` is true for the left side of the assignment that is looked at: in `p = None` the variable itself is meant, with its own type. So it is behind `&`, and in `&(p)` as well: a pointer to a `*T` there would still lead to it when `p` is `None` again.
 
 A narrowed name is not only for the reader. The back end needs no test for a `*T`, and a `?*T` is [[a pointer that may be 0 => 3.13]], so nothing has to be copied. The checker writes down the node with its older type, and [[the writer of the unit => 3.5]] reads the variable and changes the type.
 
@@ -195,13 +200,13 @@ Three things can change what a path holds: an assignment to a part of it, a stor
 
 ```pseudo | After an assignment to the node t. After anything that runs code of which nothing is known here. After the call e, and after a pipeline or an element.
 changedBy(t):
-    if t is NameExpr:
+    if bare(t) /= none:
         here.paths <- [p
             for p in here.paths
-            if p.key /= code(t)
+            if p.key /= bare(t)
                 and not startsWith(
                     p.key,
-                    code(t) + ".")]
+                    bare(t) + ".")]
     else: changedByCall()
 
 changedByCall():
@@ -259,9 +264,9 @@ changesIn(n):
     for c in n.children:
         if c is AssignStmt:
             for t in c.targets:
-                if t is NameExpr:
+                if bare(t) /= none:
                     out <- out
-                        + [code(t)]
+                        + [bare(t)]
                 else:
                     append "." to out
         if runs(c): append "." to out
@@ -367,7 +372,7 @@ shared(n, f):
         ns <- []
         if c is AssignStmt:
             ns <- [t for t in c.targets
-                if t is NameExpr]
+                if bare(t) /= none]
         if c is PrefixExpr and c.op = "&"
                 and bare(c.operand)
                     /= none:
@@ -446,11 +451,37 @@ fn main() {
 
 Only names are narrowed by `is`. In an arm of `match typeof(self.state)` that names one type, the path `self.state` has it where a field or a method follows, and there may be no assignment to it or to a part of it.
 
-## What the compiler does wrongly
+## Twelve ways to nothing
 
-The compiler of today ends narrowing in fewer places than the pseudocode does, and [twelve small programs](../ref/stmts-faults.md#pointers-to-nothing) that it accepts follow a pointer to nothing. It does not know of `&p`, of an assignment in the condition, of `\|>`, templates, `echo`, `yield` and iterators, of variables of the package, of functions that are made further down, and of `defer`.
+Each of these programs would follow a pointer that is `nil` if the checker let it. The compiler once accepted every one, so try them all:
 
-One more has nothing to do with the rule: `a.next.v + cutting(a)` crashes too, because the back end reads `a.next` after the call. The language says that operands are evaluated from left to right. With numbers the same fault gives a wrong sum. [[3.16]] has the order.
+{{check stmts-crashes}}
+| Program | What a checker has to know |
+| --- | --- |
+| `fn main() { var p: ?*N = Some(&N(v: 1)); val q = &p; if p != None { *q = None; _ = p.v; } }` | the address of `p` |
+| `fn main() { var p: ?*N = Some(&N(v: 1)); if p != None && { p = None; true } { _ = p.v; } }` | an assignment in the condition |
+| `fn main() { val a = &N(v: 1, next: Some(&N(v: 2))); if a.next != None { a \|> cut; _ = a.next.v; } }` | a call by `\|>` |
+| `` fn main() { val a = &N(v: 1, next: Some(&N(v: 2))); val w = W(n: a); if a.next != None { val s = `${w}`; _ = (s, a.next.v); } } `` | the method `string` in a template |
+| `fn main() { val a = &N(v: 1, next: Some(&N(v: 2))); val w = W(n: a); if a.next != None { echo w; _ = a.next.v; } }` | the same in `echo` |
+| `fn main() { val a = &N(v: 1, next: Some(&N(v: 2))); for x in gives(a) { a.next = None; _ = x; } }` | what runs at a `yield` in `gives` |
+| `fn main() { val a = &N(v: 1, next: Some(&N(v: 2))); val it = cuts(a); var t = 0; if a.next != None { for x in it { t += x + a.next.v; } } }` | what an iterator does |
+| `fn main() { G = Some(&N(v: 1)); if G != None { drop(); _ = G.v; } }` | that every function reaches `G` |
+| `fn main() { var p: ?*N = Some(&N(v: 1)); var g = () => {}; for i in 2 { if p != None { g(); _ = p.v; } g = () => { p = None; }; } }` | a function further down in the loop |
+| `fn main() { var p: ?*N = Some(&N(v: 1)); val f = () => { if p != None { val g = () => { p = None; }; g(); _ = p.v; } }; f(); }` | a function inside a function |
+| `fn main() { var p: ?*N = Some(&N(v: 1)); if p != None { defer { _ = p.v; } p = None; } }` | that a `defer` runs later |
+| `fn at(p: ?*N) int { if p == None { for { L: { break; } } } return p.v; } fn main() { _ = at(None); }` | [a `break` below a label](ends.md#out-of-a-loop) |
+
+`N` has the fields `v: int` and `next: ?*N`, and `G` is a variable of the package. The others do harm, as their names say:
+
+{{code docs/internals/running/stmtscrash.gl cut}}
+
+{{code docs/internals/running/stmtscrash.gl cuts}}
+
+{{code docs/internals/running/stmtscrash.gl gives}}
+
+`W` holds the node `n`, and its method `string` calls `cut(self.n)`. `drop()` sets `G` to `None`.
+
+One more has nothing to do with the rule. In `a.next.v + cutting(a)` the narrowed path is read before the call, for operands are evaluated from left to right. A back end that reads `a.next` after the call follows a pointer to nothing, though the checker was right. [[3.16]] has the order.
 
 ## What stays open
 
@@ -472,4 +503,4 @@ A name for each path is less than what compilers can do. A finer analysis would 
 
 ## How to test your own
 
-Make programs that walk through lists with `if`, loops, calls that cut the list, arrow functions, `defer`, `&` and blocks in conditions. Compare what your checker accepts with the compiler's, and expect the differences of the table above. Then run what yours accepts, with random answers for the other conditions. Not one may stop at a pointer that is `nil`. The site's check makes 1,500 functions and runs the 400 or so that are accepted. Chance finds few of the mistakes that are possible here, so the rest is held by the examples on [the page of faults](../ref/stmts-faults.md#pointers-to-nothing).
+Make programs that walk through lists with `if`, loops, calls that cut the list, arrow functions, `defer`, `&` and blocks in conditions. Compare what your checker accepts with the compiler's. Then run what yours accepts, with random answers for the other conditions. Not one may stop at a pointer that is `nil`. The site's check makes 1,500 functions and runs the 400 or so that are accepted. Chance finds few of the mistakes that are possible here, so the rest is held by [the twelve programs](#twelve-ways-to-nothing).

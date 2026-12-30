@@ -465,6 +465,8 @@ empty1(d, n, t, vs):
 | `val a: u8 = 300; _ = a;` | `cannot use 300 (300 overflows u8) as u8 value in declaration` |
 | `val k: int = 3; val z: Array<int, k> = [1, 2, 3]; _ = z;` | accepted |
 | `const k = 3; _ = k;` | `constants are declared at package level: write val in a function` |
+| `var a, b: *int; _ = (a, b);` | `*int has no zero value: give a a value` `*int has no zero value: give b a value` |
+| `var a, b: *int = &n; _ = (a, b);` | `assignment mismatch: 2 variables but 1 values` |
 
 ## Assignment
 

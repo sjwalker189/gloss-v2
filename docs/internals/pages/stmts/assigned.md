@@ -246,13 +246,28 @@ The rows are in the order of the text, with the inner statements below the one t
 | `var u: int \| nil; _ = u;` | accepted |
 | `var r: Result<int, string>; r = Ok(1); r = r; show(r);` | accepted |
 
+Seven more ways past an assignment are easy to miss. The compiler missed each of them once, and there `r` was `Ok(0)`. Six are in this table. The seventh is a variable more than the set has room for.
+
+{{check stmts-says}}
+| Program | What the checker says |
+| --- | --- |
+| `fn next() ?int { None } fn f() Result<int, string> { var r: Result<int, string>; for val Some(x) = next() { _ = x; } r }` | `r may be read before it is assigned: …` |
+| `fn f(c: bool) Result<int, string> { var r: Result<int, string>; for { L: { if c { break; } } r = Ok(1); break; } r }` | `r may be read before it is assigned: …` |
+| `fn f(n: int) Result<int, string> { var r: Result<int, string>; for { val y = match n { 9 => break, _ => 3 }; _ = y; r = Ok(1); break; } r }` | `r may be read before it is assigned: …` |
+| `fn f(n: int) Result<int, string> { var r: Result<int, string>; L: match n { 1 => { break L; }, _ => { r = Ok(1); } } r }` | `r may be read before it is assigned: …` |
+| `fn f() Result<int, string> { var r: Result<int, string>; val x = loop { break r; }; x }` | `r may be read before it is assigned: …` |
+| `var f = () => { var r: Result<int, string>; r };` | `r may be read before it is assigned: …` |
+
+1. A `for val` ends when its pattern does not match, so it is no loop without a condition.
+2. The `break` belongs to the loop, though a label stands between.
+3. A `break` that is an arm in an operand is a statement all the same.
+4. A label may stand before any statement.
+5. `break r` reads `r`.
+6. An arrow function outside of every function has to be gone through by itself.
+
 ## In 64 bits
 
-The compiler has a number of 64 bits for the set. Each variable of the list has a bit, the empty set is 0, "all" has every bit, and `both` is one `and`. It is as short in the code as it sounds. But a function with more than 64 such variables has some without a bit, and the compiler gives up on them in silence. A list of words, or a check that the count fits, avoids it.
-
-## What the compiler does wrongly
-
-The compiler of today misses a way in seven cases, and then `r` is read as `Ok(0)`: behind a `for val`, a `break` below a label, a `break` that is an arm in an operand, a label before a `match`, the value of `break r`, an arrow function outside of all functions, and the 65th variable. [The programs](../ref/stmts-faults.md#variables-without-a-value) are on a page of their own.
+The compiler has a number of 64 bits for the set. Each variable of the list has a bit, the empty set is 0, "all" has every bit, and `both` is one `and`. It is as short in the code as it sounds. A function with more than 64 such variables is gone through once for each 64 of them. Nobody writes one, and whoever only drops the others in silence has a hole.
 
 ## Cost
 

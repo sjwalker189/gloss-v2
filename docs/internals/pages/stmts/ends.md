@@ -173,10 +173,6 @@ aim(b, at):
 | `return 1; save();` | reached | only the last statement counts |
 | `if c { return 1; } else { return 2; } save();` | reached | |
 
-## What the compiler does wrongly
-
-The compiler of today says "not reached" in seven cases where the end is reached. `for val` counts as a loop without a condition, a `break` in an operand or below a label is not seen, and a call is recognized by its text, so that `todos(n)` passes for `todo`. [The programs](../ref/stmts-faults.md#the-end-of-a-body) are on a page of their own.
-
 ## Why so
 
 One could follow the conditions. Then `for true` would be endless, and `if n > 0 { … } else if n <= 0 { … }` would need no else. But whoever reads the program would have to follow them too, and a change of a constant far away would make a function wrong. The rule here can be applied by eye.
@@ -189,4 +185,17 @@ The answer could also come from the back end, which has [[a graph of blocks => 4
 
 ## How to test your own
 
-Compare the table first. Then make bodies at random, out of `if`, `match`, `for`, labels, `break` and `return`, with blocks as operands, and with conditions that are taken from a list of random bits. Give each function a result that cannot be there by accident, and run what your rule accepts with many lists. The site's check makes 1,500 functions so and runs the 400 or so that are accepted, and with the compiler's own rule it finds functions that return nothing. Run without the condition `for val` first: this one mistake would hide all others.
+Compare the table first. Then make bodies at random, out of `if`, `match`, `for`, labels, `break` and `return`, with blocks as operands, and with conditions that are taken from a list of random bits. Give each function a result that cannot be there by accident, and run what your rule accepts with many lists. The site's check makes 1,500 functions so and runs the 400 or so that are accepted. Then leave out one line of your rule at a time, the condition `isForVal` first: functions that return nothing have to appear, or the bodies are too simple.
+
+These are the programs with which the compiler itself was caught once, each by one line of the rule that it did not have. The first three returned a 0 that nobody had written:
+
+{{check stmts-says}}
+| Program | What the checker says |
+| --- | --- |
+| `fn next() ?int { None } fn f() int { for val Some(x) = next() { return x; } }` | `missing return` |
+| `fn f(c: bool) int { for { val y = if c { break; } else { 3 }; _ = y; } }` | `missing return` |
+| `fn f(n: int) int { for { val y = match n { 9 => break, _ => 3 }; _ = y; } }` | `missing return` |
+| `fn f(c: bool) int { for { L: { if c { break; } } } }` | `missing return` |
+| `fn todos(n: int) {} fn f(n: int) int { todos(n); }` | `missing return` |
+| `fn f() int { val panic = (s: string) => {}; panic("x"); }` | `missing return` |
+| `struct O { n: int } impl O { fn exit(self, n: int) {} } fn f() int { val os = O(n: 1); os.exit(1); }` | `missing return` |

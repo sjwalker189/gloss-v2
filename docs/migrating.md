@@ -687,6 +687,41 @@ it says; each is an error now, or does what docs/reference.md says.
   An arrow function that ends in a call of several results is one that
   gives a tuple, where one value is expected: `xs.map(s => s.cut("=")
   .unwrap(("", "")))` was a list of the first result alone.
+- **Operands are read from left to right** (docs/reference.md, Operators,
+  Order). In `n + f()`, `f(n, g())`, `(n, g())` and `n += f()` a call that
+  changes `n` came first, and so did a block, `n + { n = 5; 0 }`; in
+  `a().m({ ... })` and `xs[a()] = { ... }` the block ran before `a`; and
+  arguments given by name were evaluated in the order of the parameters. A
+  program that counted on it gives other results now.
+- **The end of a function with a result** (docs/reference.md, Blocks as
+  values). `for val P = v { ... }` ends when `v` doesn't match, a `break`
+  in an operand or below a label leaves its loop, and only the language's
+  `panic` and `todo` and `std.os`'s `exit` stop the program, not a
+  function called `todos`. A function that reached its end so returned 0,
+  or a pointer to nothing. An `fn(x: int) int { ... }` without its last
+  `return` failed inside the compiler.
+- **Every arm of a `match` that has a value gives one**, or leaves. `match n
+  { 1 => 1, _ => { save(); } }` gave 0, or a pointer to nothing.
+- **A `Result` is assigned before it is read** also after a `for val`, a
+  `break` out of an operand, below a label or with a value, a label before
+  a `match`, in an arrow function outside of all functions, and as the
+  65th such variable of a function. It read as `Ok(0)`.
+- **What a test against `None` shows** ends where other code may have
+  changed the variable (docs/reference.md, Pointers): `&p`, an assignment
+  in the condition, `|>`, templates, `echo`, `yield`, iterators, `defer`
+  blocks, functions made further down in a loop, and calls, for a variable
+  of the package. Test again, or give what was found a name: `if val
+  Some(q) = p`.
+- **The order of a package's variables** knows of default values, of
+  methods of generic types, and of those a type has from an interface. A
+  variable that was needed so was read as 0, and one that needs itself
+  so is an error.
+- **Assignments are counted and compared.** `a, b = 5`, `v, ok = m[k]`
+  into variables of other types, `var a, b: int = 1`, `var a, b: *int;`
+  and `yield "a", 1` where an `int` and a `string` are wanted are errors.
+- New: a label before any statement, `L: if c { break L; }`; `break L` out
+  of a loop with a value; an arrow function that yields, where an iterator
+  is wanted; `var a, b = v;` of a package, `v` any tuple.
 
 ## 14. A field's name in JSON is the name it is declared with (by hand)
 

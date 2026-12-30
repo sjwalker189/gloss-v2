@@ -66,6 +66,18 @@ needsOf(n, seen, out):
 
 A package that is imported is finished before this one begins, so nothing in it can wait for anything here.
 
+Four of the ways are easy to forget. In each of these programs `a` needs `b`, and would be 0 if nobody saw it. `say` prints its argument and returns it:
+
+{{check stmts-unset}}
+| Program | `a` needs `b` through |
+| --- | --- |
+| `var a = f(); var b = say(10); fn f(n: int = b) int { n }` | a default value |
+| `struct S { n: int = b } var a = S().n; var b = say(10);` | the default value of a field |
+| `struct G<T> { x: T } impl G<T> { fn m(self) int { b } } var a = G<int>(x: 1).m(); var b = say(10);` | a method of a generic type |
+| `interface I { fn k(self) int { b } } struct S { n: int } impl I for S {} var a = S(n: 1).k(); var b = say(10);` | a method that a type got from an interface |
+
+`say` is there for a reason. If the value of `b` were a plain 10, the back end would [[put it into the file => 3.27]], and `b` would have it before anything runs. So the same mistake shows or hides by the form of another line.
+
 Each object is looked into once for each initialization, so functions that call each other do no harm: `even` and `odd` are no cycle, for only variables can be in one.
 
 ## The order
@@ -162,6 +174,7 @@ The checker does this for each name by itself. In `var a, b = f();` both `a` and
 | Program | What the checker says |
 | --- | --- |
 | `var a: int = f(); fn f() int { a }` | `initialization cycle: the value of a uses a itself, which is not set until it has its value: give it that value in fn init()` |
+| `var a: int = f(); fn f(n: int = a) int { n }` | `initialization cycle: the value of a uses a itself, …` |
 | `const K = f(); fn f() List<int> { [len(K)] }` | `initialization cycle: the value of K uses K itself, which is not set until it has its value` |
 | `var a: int = b; var b: int = f(); fn f() int { a }` | `initialization cycle: a needs b, which needs a` |
 | `var a: int = b; var b: int = c; var c: int = b;` | `initialization cycle: b needs c, which needs b` |
@@ -176,11 +189,11 @@ A call through an interface goes to a method that no name says, and so does a te
 
 ## What the compiler does wrongly
 
-The compiler of today looks into the bodies of functions, but not into default values, nor into a method of an instance, nor into one that a type has got from an interface. [Four programs](../ref/stmts-faults.md#variables-that-are-set-too-late) read a 0 so. A cycle by such a way is not reported either. And [a warning anywhere hides every cycle](../package/passes.md), for they are looked for only if nothing else was said.
+[A warning anywhere hides every cycle](../package/passes.md), for they are looked for only if nothing else was said.
 
 ## Two stages, one rule
 
-The checker looks for cycles, and [[the writer of the unit => 3.4]] works out the order. Each has its own walk over the names in the compiler of today. If the two disagree about what a value needs, a cycle that one of them does not see becomes an order that cannot be right. Use one procedure for both.
+The checker looks for cycles, and [[the writer of the unit => 3.4]] works out the order. If the two disagreed about what a value needs, a cycle that one of them does not see would become an order that cannot be right. So they share one walk over the names, and the writer takes the lists that the checker has made.
 
 ## Cost
 

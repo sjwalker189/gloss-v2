@@ -370,6 +370,8 @@ The block of a `defer` runs when everything else is done. So [nothing that a tes
 | `defer int(r);` | `defer needs a call of a function, and int(r) …` |
 | `defer len(xs);` | `defer discards the result of len(xs): nothing would run` |
 | `defer near?.fill();` | `defer needs a call to run when the function …` |
+| `val z = loop { defer { break 4; } break 3; }; _ = z;` | `break with a value is only allowed in a …` |
+| `val z = loop { defer { break; } break 3; }; _ = z;` | `break is not in a loop` |
 
 ## yield
 
@@ -455,6 +457,7 @@ A generator has no tail, and [its `return` has no value](arrows.md#return). `cha
 | --- | --- |
 | `fn g() Iterator<int> { yield 1; yield ...[2, 3]; }` | accepted |
 | `fn g() Iterator<int> { yield 1, 2; }` | `yield gives one value at a time, and this …` |
+| `fn g() fn(fn(int, string) bool) { yield "a", 1; }` | `cannot use "a" (untyped string constant) as int value in yield` `cannot use 1 (untyped int constant) as string value in yield` |
 | `fn g() Iterator<int> { yield "a"; }` | `cannot use "a" (untyped string constant) as int value in yield` |
 | `fn g() Iterator<int> { yield ...["a"]; }` | `yield ...["a"] gives string values, and the generator's are int` |
 | `fn g() Iterator<int> { yield ...3; }` | `yield ... takes an Iterator or a List, not untyped int` |
@@ -462,10 +465,6 @@ A generator has no tail, and [its `return` has no value](arrows.md#return). `cha
 | `fn g() int { yield 1; }` | `yield gives the next value of an iterator: it …` |
 | `fn g() Iterator<int> { yield 1; return 2; }` | `a generator's values are yielded: return ends it, and has no value` |
 | `fn g() { val f = () => { yield 1; }; _ = f; }` | `yield needs to know the iterator it gives values …` |
-
-## What the compiler does wrongly
-
-The block of a `defer` has the loops around it in the compiler of today, and the values of `yield a, b` are not compared: [three programs](../ref/stmts-faults.md#loops-yield-and-functions-without-a-name).
 
 ## What can wait
 
