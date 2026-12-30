@@ -35,8 +35,11 @@ An `i64 | string` is one of its members, too. But the union is laid out differen
 
 ```pseudo | The fields of a union. Its members are in the order in which the checker keeps them.
 unionFields(t):
+    n <- size(t.members)
+    if t.hasNil:
+        n <- n + 1
     out <- [Var(name: "_tag",
-            typ: basic(U8), pkg: builtin,
+            typ: tagType(n), pkg: builtin,
             tag: 'gloss:"union"')]
     mark <- 'gloss:"variant'
     if t.hasNil:
@@ -59,7 +62,7 @@ unionFields(t):
 
 If `nil` is written among the members, `int | nil`, its field comes first, whatever its place in the source, and the tag 0 means it.
 
-The tag is the number of the field, counted from 0 after the tag. If the value is a string, the tag of the first union in the table is 1, and `V1` holds zeros. Nothing is shared, so an `i64 | string` has 32 bytes where the enum would have 32 as well, but one with ten members has the sum of ten. This is the older of the two layouts, and unions are short. If you design your own, one layout for both is less work.
+The tag is the number of the field, counted from 0 after the tag. It has the [size of an enum's](enums.md), one byte up to 256 fields. If the value is a string, the tag of the first union in the table is 1, and `V1` holds zeros. Nothing is shared, so an `i64 | string` has 32 bytes where the enum would have 32 as well, but one with ten members has the sum of ten. This is the older of the two layouts, and unions are short. If you design your own, one layout for both is less work.
 
 The names are the same in every package, and so are the fields' packages: they belong to `builtin`. Two packages that each write `i64 | string` mean one type, and a struct type is identical to another only if the names that are not exported come from the same package.
 

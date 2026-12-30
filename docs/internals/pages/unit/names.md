@@ -419,7 +419,7 @@ The pseudocode of the three chapters does what is right. The compiler does somet
 
 {{table unitsite-faults}}
 
-Here is what a program sees of them, and of three more. Each row is a package `kit` and a package that imports it:
+Here is what a program sees of them, and of two more. Each row is a package `kit` and a package that imports it:
 
 {{check unitsite-seen}}
 | In `kit` | In the other package | What the compiler says |
@@ -432,6 +432,5 @@ Here is what a program sees of them, and of three more. Each row is a package `k
 | `pub struct Id { URL: string }` | `fn f() { _ = kit.Id(url: "x"); }` | accepted |
 | `pub fn _id() int { 4 }` | `fn f() int { kit._id() }` | `undefined: kit._id` |
 | `pub fn unit() Result<int, ()> { Err(()) }` | `fn f() { val r: Result<int, ()> = kit.unit(); _ = r; }` | `cannot use kit.unit() (value of type Result<int, struct {}>) as Result<int, ()> value in declaration` |
-| `pub enum E { V0 ... V256 }` | `fn f() bool { kit.E.V256 == kit.E.V0 }` | accepted |
 
-The fourth, the fifth and the sixth should be refused, since `Area`, `deleteAt` and `URL` are not `pub`. The last three are not in the table before, for the pseudocode does as the compiler does: a name that has no capital letter cannot be exported in this format; `()` is not told from the empty struct; and the last program is accepted and gives `true`, because the tag of `V256` is written into one byte and becomes 0. A checker has to refuse an enum with more than 256 variants, or the layout needs a larger tag.
+The fourth, the fifth and the sixth should be refused, since `Area`, `deleteAt` and `URL` are not `pub`. The last two are not in the table before, for the pseudocode does as the compiler does: a name that has no capital letter cannot be exported in this format, and `()` is not told from the empty struct.

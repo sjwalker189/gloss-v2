@@ -11,7 +11,7 @@ place: 1
 
 The simplest such struct has a field for every value of every variant, and a number that says which variant is meant. A `Shape` would then have three `f64` and the number, though never more than two of them are used at a time. An enum with thirty variants would be mostly empty. Languages such as C let the variants lie on top of each other instead, and the same eight bytes are once a number and once an address. Gloss cannot do that: its [[garbage collector]] has to know from the type alone which words of memory are addresses, whatever variant is there.
 
-So variants share memory, but only where the kind of value is the same. A shared place is a **[[slot]]**. The number that says which variant it is, the **[[tag]]**, is one byte behind the slots.
+So variants share memory, but only where the kind of value is the same. A shared place is a **[[slot]]**. The number that says which variant it is, the **[[tag]]**, is behind the slots. It is one byte, unless there are more than 256 variants.
 
 ```layout 24 | A `Shape` in memory. A `Circle` uses the first slot only.
 8 _0 : `r` of a `Circle`, `w` of a `Rect`
@@ -215,10 +215,15 @@ enumFields(t):
                 elem: Signature())
         append Var(name: "_noeq",
                 typ: never) to out
-    append Var(name: "_tag",
-            typ: basic(U8),
+    append Var(name: "_tag", typ: tagType(
+            size(t.variants)),
             tag: 'gloss:"enum"') to out
     return out
+
+tagType(n):
+    if n > 256:
+        return basic(U32)
+    return basic(U8)
 
 payload(v):
     if v.kind = Unit:
@@ -249,7 +254,7 @@ The names `_0` and `_tag` are not `pub`, and no program can write them: the chec
 ## Why like this
 
 - **Why not the smallest struct?** All who look into memory have to find the same slots: the code that builds a value, `match`, the functions that [[compare => 3.28]] and [[hash => 3.38]], reflection, the debugger, assembly that is called with an enum. A rule that is one pass over the variants is easily the same everywhere, and most of these places do not even apply it: they read the notes.
-- **Why a tag of one byte?** Hardly any enum has more than 256 variants, and with a larger tag the structs around an enum would grow. But somebody has to *refuse* the enum with 257. In your compiler that should be the checker. In Gloss nobody does: [a fault](names.md#what-the-compiler-does-wrongly).
+- **Why a tag of one byte?** Hardly any enum has more than 256 variants, and with a larger tag the structs around an enum would grow. But an enum with 257 has to be right too, or be *refused*: in one byte the number 256 is 0, and the last variant is taken for the first. Gloss gives such an enum a tag of four bytes. All who read a tag take its size from the type of the field, so nobody else needs to know the rule.
 - **Why the tag last?** The slots then begin at offset 0, and an enum of one pointer can [become this pointer](sums.md#when-an-enum-is-one-pointer) by losing the tag, with nothing moved.
 
 If two parts of a compiler disagree on a slot, the error is seldom a crash at the place. A `Rect` is printed with `h` as its width, or the collector follows a number.
