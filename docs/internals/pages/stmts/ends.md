@@ -21,7 +21,7 @@ end : the end of the body
 | --- | --- |
 | the end of [a function with a result](functions.md#around-the-body) | "missing return" |
 | [a block that needs a value](values.md#a-branch) and has none | it may leave instead |
-| [a test](narrowing.md#after-the-if), `if p == None { return; }` | after it `p` is there |
+| [a test](narrowing.md#an-if), `if p == None { return; }` | after it `p` is there |
 | [definite assignment](assigned.md) | behind a `return` everything counts as assigned |
 
 A wrong "it is not reached" is dangerous in all four. The function returns a pointer that nobody has set, or a test counts that was never passed. A wrong "it is reached" only refuses a program. So the rule may be cautious, and must never guess.
@@ -189,4 +189,4 @@ The answer could also come from the back end, which has [[a graph of blocks => 4
 
 ## How to test your own
 
-Compare the table first. Then make bodies at random, out of `if`, `match`, `for`, labels, `break` and `return`, with blocks as operands, and with conditions that are taken from a list of random bits. Give each function a result that cannot be there by accident, and run what your rule accepts with many lists. The site's check makes 1,500 functions so and runs the 400 or so that are accepted, and with the compiler's own rule it finds functions that return nothing. Run without the condition `for val` first: this one mistake would hide all others.
+Compare the table first. Then make bodies at random, out of `if`, `match`, `for`, labels, `break` and `return`, with blocks as operands, and with conditions that are taken from a list of random bits. Give each function a result that cannot be there by accident, and run what your rule accepts with many lists. The page on narrowing says [how to make such a test strong](narrowing.md#how-to-test-your-own), and the site's check follows its bodies for this question too. Run without the condition `for val` first: this one mistake would hide all others.

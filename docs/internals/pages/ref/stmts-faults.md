@@ -1,7 +1,7 @@
 title: What the compiler does wrongly in statements
 tab: Faults in statements
 chapter: R.5
-place: 5
+place: 8
 need: Reference. Whoever compares a checker with the compiler of today needs the list, since the pseudocode of these chapters does what is right.
 search: Programs that the Gloss compiler of today accepts and should not, or refuses and should not, in functions, loops, blocks as values, definite assignment, narrowing and the order of initialization. Some return what nobody has set, some follow a pointer to nothing.
 
@@ -38,8 +38,12 @@ The other way round it is too strict in one case. An arm that ends in `return` a
 | `fn g() fn(fn(int, string) bool) { yield "a", 1; }` | accepted | `cannot use "a" (untyped string constant) as int value in yield` `cannot use 1 (untyped int constant) as string value in yield` |
 | `fn main() { val z = loop { defer { break 4; } break 3; }; _ = z; }` | accepted | `break with a value is only allowed in a loop used as a value (val x = loop { ... })` |
 | `fn main() { val z = loop { defer { break; } break 3; }; _ = z; }` | `break without a value from a loop with one: break value` `break is not in a loop` | `break is not in a loop` |
+| `fn f() int { defer { return 5; } return 1; }` | accepted | `too many return values: want 0` |
+| `fn f() int { defer { return; } return 1; }` | `not enough return values: want 1` | accepted |
+| `fn g() Iterator<int> { defer { yield 7; } yield 1; }` | accepted | `yield gives the next value of an iterator: it …` |
+| `fn main() { val z = loop { val f = (x: int) => if x > 1 { break 1; } else { 2 }; _ = f; break 3; }; _ = z; }` | accepted | `break with a value is only allowed in a …` |
 
-The first is refused by the back end only, with the older words "cannot convert". Behind the second the front end stops with an internal error. The cause of the second and the third is that `here.loops` is not emptied for the block of a `defer`.
+The first is refused by the back end only, with the older words "cannot convert". Behind the second, the fourth, the sixth and the last the front end stops with an internal error. The cause of the second and the third is that `here.loops` is not emptied for the block of a `defer`, and that of the last is the same for an arrow function without a block.
 
 {{check stmts-faults}}
 | Program | What the compiler says | What is right |
@@ -88,6 +92,10 @@ In each of these programs `r` is read without a value, and it reads as `Ok(0)`:
 | `fn f(n: int) Result<int, string> { var r: Result<int, string>; L: match n { 1 => { break L; }, _ => { r = Ok(1); } } r }` | accepted | `r may be read before it is assigned: …` |
 | `fn f() Result<int, string> { var r: Result<int, string>; val x = loop { break r; }; x }` | accepted | `r may be read before it is assigned: …` |
 | `var f = () => { var r: Result<int, string>; r };` | accepted | `r may be read before it is assigned: …` |
+| `fn show(r: Result<int, string>) {} fn f(c: bool) { var r: Result<int, string>; if show(r); c { } }` | accepted | `r may be read before it is assigned: …` |
+| `fn show(r: Result<int, string>) {} fn f(c: bool) { var r: Result<int, string>; for show(r); c; { } }` | accepted | `r may be read before it is assigned: …` |
+| `fn f() (r: Result<int, string>) { return; }` | accepted | `named result r: Result<int, string> has no zero value` |
+| `fn main() { val f: fn() (p: *int) = () => { return; }; _ = f; }` | accepted | `not enough return values: want 1` |
 
 1. `for val` is taken for [a loop without a condition](#the-end-of-a-body), left by `break` only.
 2. A `break` without a label is counted for the innermost record. Below a label that is the label's, and the loop never hears of it.
@@ -95,8 +103,11 @@ In each of these programs `r` is read without a value, and it reads as `Ok(0)`:
 4. A label is followed only if a block stands behind it.
 5. The value of `break r` is not looked at.
 6. Nobody goes through an arrow function that stands outside of every function.
+7. (And 8.) What stands before the first `;` of a head is not looked at, if it is an expression.
+9. A result with a name counts as set from the start.
+10. The names that a function type gives its results let an arrow function say `return` alone. It has no variables of these names, and gives a pointer to nothing.
 
-A seventh needs more room than a row has: of 65 variables like `r` in one function, the last is not followed.
+One more needs more room than a row has: of 65 variables like `r` in one function, the last is not followed.
 
 ## Pointers to nothing
 
@@ -117,8 +128,20 @@ The compiler of today ends narrowing in fewer places. Each of these programs is 
 | `fn main() { var p: ?*N = Some(&N(v: 1)); val f = () => { if p != None { val g = () => { p = None; }; g(); _ = p.v; } }; f(); }` | a function inside a function |
 | `fn main() { var p: ?*N = Some(&N(v: 1)); if p != None { defer { _ = p.v; } p = None; } }` | that a `defer` runs later |
 | `fn at(p: ?*N) int { if p == None { for { L: { break; } } } return p.v; } fn main() { _ = at(None); }` | [the `break` below a label](#the-end-of-a-body) |
+| `fn past(p: ?*N, c: bool) int { if c { } else if p == None { return 0; } return p.v; } fn main() { _ = past(None, true); }` | that `c` goes around the guard |
+| `fn arm(p: ?*N, n: int) int { match n { 1 => if p == None { return 0; }, _ => {} } return p.v; } fn main() { _ = arm(None, 2); }` | that another arm does |
+| `fn main() { var p: ?*N = Some(&N(v: 1)); val g = () => { (p) = None; }; if p != None { g(); _ = p.v; } }` | parentheses around a target |
+| `fn main() { var p: ?*N = Some(&N(v: 1)); if p != None { val z: **N = &(p); p = None; _ = (*z).v; } }` | parentheses behind `&` |
+| `fn main() { var p: ?*N = Some(&N(v: 1)); var g = () => {}; val f = () => { if p != None { g(); _ = p.v; } }; g = () => { p = None; }; f(); }` | that `g` is another function by the time `f` runs |
+| `fn main() { var p: ?*N = Some(&N(v: 1)); var g = () => {}; defer { if p != None { g(); _ = p.v; } } g = () => { p = None; }; }` | the same for a `defer` |
+| `fn main() { var p: ?*N = Some(&N(v: 1)); val it = (y: fn(int) bool) => { if p != None { _ = y(1); _ = p.v; } }; for x in it { p = None; _ = x; } }` | that the body of a loop is a function |
+| `fn main() { var p: ?*N = Some(&N(v: 1)); var keep = (n: int) => true; val it = (y: fn(int) bool) => { keep = y; }; for x in it { p = None; _ = x; } if p != None { _ = keep(1); _ = p.v; } }` | that it can be kept, and run when the loop is over |
+| `fn main() { G = Some(&N(v: 1)); if G != None { _ = D(); _ = G.v; } }` | the default value of a field |
+| `fn main() { var p: ?*N = Some(&N(v: 1)); val g = () => { p.wipe(); }; if p != None { g(); _ = p.v; } }` | a method with `&self` on an `Option` |
+| `fn main() { var u: *N \| string = &N(v: 1); val g = () => { u = "s"; true }; if u is *N && g() { val q: *N = u; _ = q.v; } }` | that a union can change between the test and the copy |
+| `fn make() { var p: ?*N = Some(&N(v: 1)); work.send(() => { if p != None { ready.send(1); _ = go.receive(); _ = p.v; } }); _ = ready.receive(); p = None; go.send(1); } fn main() { _ = sync.spawnVoid(make); if val Some(f) = work.receive() { f(); } }` | that a function can wait in another task |
 
-`N` has the fields `v: int` and `next: ?*N`, and `G` is a variable of the package. The others do harm, as their names say:
+`N` has the fields `v: int` and `next: ?*N`, and `G` is a variable of the package. `ready`, `go` and `work` are channels. The others do harm, as their names say:
 
 {{code docs/internals/running/stmtscrash.gl cut}}
 
@@ -126,7 +149,34 @@ The compiler of today ends narrowing in fewer places. Each of these programs is 
 
 {{code docs/internals/running/stmtscrash.gl gives}}
 
-`W` holds the node `n`, and its method `string` calls `cut(self.n)`. `drop()` sets `G` to `None`.
+`W` holds the node `n`, and its method `string` calls `cut(self.n)`. `drop()` sets `G` to `None`, and so does making a `D`.
+
+One more is accepted by the checker only, for behind it the compiler stops with an internal error:
+
+{{check stmts-faults}}
+| Program | What the compiler says | What is right |
+| --- | --- | --- |
+| `struct N { v: int } fn f(p: ?*N) int { L: if p == None { break L; } return p.v; }` | accepted | `p.v undefined …` |
+
+## Refused though right
+
+The other side of the same rule. What one branch ends stays ended in the next, a guard has to be an `if` without an else, and a test that is needless is an error:
+
+{{check stmts-faults}}
+| Program | What the compiler says | What is right |
+| --- | --- | --- |
+| `struct N { v: int, next: ?*N } fn save() {} fn f(a: *N) int { if a.next == None { return 0; } if a.v > 1 { save(); return 1; } return a.next.v; }` | `a.next.v undefined …` | accepted |
+| `struct N { v: int, next: ?*N } fn save() {} fn f(a: *N, c: bool) int { if a.next != None { if c { save(); } else { return a.next.v; } } return 0; }` | `a.next.v undefined …` | accepted |
+| `struct N { v: int } fn c() bool { true } fn f(p: ?*N) int { if p != None { _ = c(); } else { return 0; } return p.v; }` | `p.v undefined …` | accepted |
+| `struct N { v: int } fn f(p: ?*N) int { if !(p == None) { return p.v; } return 0; }` | `p.v undefined …` | accepted |
+| `struct N { v: int, next: ?*N } fn c() bool { true } fn f(a: *N) int { if c() && a.next != None { return a.next.v; } return 0; }` | `a.next.v undefined …` | accepted |
+| `struct N { v: int } fn mk() ?*N { None } fn f(q: ?*N) int { var p = q; for p == None { p = mk(); } return p.v; }` | `p.v undefined …` | accepted |
+| `struct N { v: int } fn f(p: ?*N, n: int) int { match n { 1 if p != None => p.v, _ => 0 } }` | `p.v undefined …` | accepted |
+| `struct N { v: int } fn f(p: ?*N) int { if p != None { if p != None { return p.v; } } return 0; }` | `undefined: None` | accepted |
+| `struct N { v: int } fn f(q: ?*N) int { var p = q; if p != None { (p) = None; } return 0; }` | `undefined: None` | accepted |
+| `fn c() bool { true } fn save() {} fn f() Result<int, string> { var r: Result<int, string>; for { L: { if c() { break L; } save(); } r = Ok(1); break; } r }` | `r may be read before it is assigned: …` | accepted |
+
+In the last row `break L` was counted for the loop around `L` as well.
 
 ## Variables that are set too late
 
@@ -139,8 +189,9 @@ There is more that the compiler of today does not see, and could:
 | `struct S { n: int = b } var a = S().n; var b = say(10);` | `b` in the default value of a field |
 | `struct G<T> { x: T } impl G<T> { fn m(self) int { b } } var a = G<int>(x: 1).m(); var b = say(10);` | `b` in a method of a generic type |
 | `interface I { fn k(self) int { b } } struct S { n: int } impl I for S {} var a = S(n: 1).k(); var b = say(10);` | `b` in a method that a type got from an interface |
+| `interface I { fn k(self) int; } struct S { n: int } impl I for S { fn k(self) int { b } } fn g<T I>(t: T) int { t.k() } var a = g(S(n: 1)); var b = say(10);` | `b` in a method of a type argument |
 
-In all four `a` becomes 0. With a pointer in the place of the `int` the program stops. `say` prints its argument and returns it, for a reason: if the value of `b` were a plain 10, the back end would [[put it into the file => 3.27]], and `b` would have it before anything runs. So the same mistake shows or hides by the form of another line.
+In all five `a` becomes 0. With a pointer in the place of the `int` the program stops. `say` prints its argument and returns it, for a reason: if the value of `b` were a plain 10, the back end would [[put it into the file => 3.27]], and `b` would have it before anything runs. So the same mistake shows or hides by the form of another line.
 
 ## Behind the checker
 

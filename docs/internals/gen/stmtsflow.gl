@@ -15,9 +15,10 @@ import std.text;
 fn init() {
 	areas.push(Area(
 		name: "stmtsflow",
-		checks: {"stmts-crashes": stmtsflowCrashes, "stmts-unset": stmtsflowUnset, "stmts-order": stmtsflowOrder},
+		checks: {"stmts-crashes": stmtsflowCrashes, "stmts-unset": stmtsflowUnset, "stmts-order": stmtsflowOrder, "stmts-planted": stmtsflowPlanted},
 		whole: [
 			Whole(name: "bodies made at random, which are run, and variables that are set in the order of the page", slow: true, covers: ["stmts-ends", "stmts-faults", "stmts-crashes", "stmts-order"], run: stmtsflowMade),
+			Whole(name: "bodies made at random, which are followed without the compiler and beside it", slow: true, covers: ["stmts-crashes", "stmts-planted"], run: stmtsflowFollowed),
 		],
 	));
 }
@@ -110,16 +111,109 @@ fn stmtsflowMade(s: *Site) Result<List<string>, string> {
 		}
 	}
 	wrong.push(...stmtsflowShuffled(s)?);
-	for f in ["stmts/ends", "stmts/narrowing", "stmts/assigned"] {
-		if !s.pages.any(p => p.file == f && p.blocks.any(b => match b {
-			Para(t) => t.contains(`${grouped(stmtsflowBodies)} functions`),
-			_ => false,
-		})) {
-			wrong.push(`pages/${f}.md does not say how many functions are made: ${grouped(stmtsflowBodies)}`);
-		}
-	}
 	s.notes.push(`${len(m.kept)} made bodies that the pages accept were run and none failed; of ${len(m.only)} that only the compiler accepts ${len(holes)} did`);
 	return Ok(wrong[:min(len(wrong), 20)].concat());
+}
+
+// So many bodies are followed (running/stmts/follow.gl), half of them from each
+// seed. From an odd one, an operand may change what one before it reads: the
+// back end does not always read in order, so these are not compiled.
+const stmtsflowPaths = 1000;
+const stmtsflowSeeds = [2, 3];
+
+fn stmtsflowRun(s: *Site, which: string, seed: int, n: int, out: string, more: ...string) Result<List<string>, string> {
+	val dir = stmtsDir(s)?;
+	val said = stmtsRun(s, which, "paths", fmt.sprint(seed), fmt.sprint(n), fs.join(dir, out), fs.join(s.root, "docs/internals/running/stmtspaths.gl"), ...more)?;
+	return Ok(said.lines().filter(l => !l.startsWith("step\t")).collect());
+}
+
+// stmtsflowFollowed holds the rules of the pages to what bodies do: none that
+// they accept may fail on any way. With the compiler's faults they say what it
+// says. A sample is compiled, and has to use the same values as the follower.
+fn stmtsflowFollowed(s: *Site) Result<List<string>, string> {
+	var wrong: List<string> = [];
+	val count = (l: string, what: string) => l.cut(what + ": ").map(c => int.parse(c.1.cut(";").unwrap((c.1, "")).0).unwrap(0)).unwrap(0);
+	var good, holes, same = 0, 0, 0;
+	for seed in stmtsflowSeeds {
+		val half = stmtsflowPaths / len(stmtsflowSeeds);
+		val right = stmtsflowRun(s, "right", seed, half, "followed")?;
+		wrong.push(...right.filter(l => l.startsWith("  hole: ") || l.startsWith("  not meant: ")).take(8).collect());
+		val now = stmtsflowRun(s, "pages", seed, half, "followed-1")?;
+		wrong.push(...now.filter(l => l.startsWith("  differs: ")).take(8).collect());
+		val r, n = right.last().unwrap(""), now.last().unwrap("");
+		if !r.startsWith(`paths ${seed}: ${half} bodies`) || !n.startsWith(`paths ${seed}: ${half} bodies`) {
+			return Err(`running/stmts: ${r}; ${n}`);
+		}
+		good += count(r, "the pages accept what never fails");
+		holes += count(n, "the compiler's rules accept what fails");
+		if count(r, "the pages refuse what fails") < half / 3 {
+			wrong.push(`too few of the bodies from seed ${seed} fail: ${r}`);
+		}
+		if seed % 2 == 0 {
+			same = stmtsflowCompiled(s, "followed", &wrong)?;
+		}
+	}
+	if good < stmtsflowPaths / 6 {
+		wrong.push(`only ${good} of the bodies that are followed are accepted`);
+	}
+	for c in stmtsChanges(s, "running/stmts/planted.txt", 3)? {
+		val seed = int.parse(c.seed).unwrap(0);
+		val all = stmtsPlanted(s, c)?;
+		fs.write(fs.join(stmtsDir(s)?, "planted"), all).mapErr(e => e.error())?;
+		val said = stmtsflowRun(s, "planted", seed, 100, "planted-1", "first")?;
+		if !said.any(l => l.startsWith("  hole: ")) {
+			wrong.push(`${c.head}: none of 100 bodies from seed ${seed} is accepted and fails: try other seeds, or let running/stmts/paths.gl make a form for it`);
+		}
+	}
+	if !s.pages.any(p => p.file == "stmts/narrowing" && p.blocks.any(b => match b {
+		Para(t) => t.contains(`${grouped(stmtsflowPaths)} bodies`),
+		_ => false,
+	})) {
+		wrong.push(`pages/stmts/narrowing.md does not say how many bodies are followed: ${grouped(stmtsflowPaths)}`);
+	}
+	s.notes.push(`${good} of ${stmtsflowPaths} made bodies are accepted by the pages, and none fails on any of 250 ways; the compiler accepts ${holes} that fail; ${same} do the same when compiled`);
+	return Ok(wrong[:min(len(wrong), 20)].concat());
+}
+
+// stmtsflowCompiled compiles the bodies that both accept, and compares the
+// hashes of what they use with the follower's.
+fn stmtsflowCompiled(s: *Site, file: string, wrong: *List<string>) Result<int, string> {
+	val pre = fs.readText(fs.join(s.root, "docs/internals/running/stmtspaths.gl")).mapErr(e => e.error())?;
+	var src, calls = text.Builder(), text.Builder();
+	var n = 0;
+	val kept = fs.readText(fs.join(stmtsDir(s)?, file)).mapErr(e => e.error())?;
+	for l in kept.lines().filter(l => l != "") {
+		val hash, rest = l.cut(" ").okOr(l)?;
+		val who, body = rest.cut(" ").okOr(l)?;
+		// (A label before an if with its break stops the compiler of today.)
+		if who == "both" && !regexOf(`L\d+: if `).matches(body) {
+			val name = body.trimPrefix("fn ").cut("(").unwrap(("", "")).0;
+			src.add(body + "\n");
+			calls.add(`each("${name}", ${name}, ${hash});` + "\n");
+			n++;
+		}
+	}
+	val each = "fn each(k: string, f: fn(*N, ?*N, ?*N) int, want: u64) { var all: u64 = 0; for seed in 250 { hash = 0; once(f, u64(seed)); all = all * 31 + hash; } if all != want { fmt.println(k); } }";
+	val printed = stmtsflowProgram(s, "followed-2", pre + src.string() + each + "\nfn main() {\n" + calls.string() + "fmt.println(\"done\");\n}\n")?;
+	val said = printed.lines().collect();
+	if said.last() != Some("done") {
+		return Err("the bodies that are followed do not come to their end");
+	}
+	for k in said[:len(said) - 1].take(6) {
+		(*wrong).push(`compiled, a body does something else than when it is followed: ${src.string().lines().find(l => l.startsWith(`fn ${k}(`)).unwrap(k)}`);
+	}
+	if n < 40 {
+		(*wrong).push(`only ${n} of the bodies that are followed were compiled`);
+	}
+	return Ok(n);
+}
+
+// stmtsflowPlanted holds {{check stmts-planted}}: the mistakes of planted.txt.
+fn stmtsflowPlanted(s: *Site, t: Checked) Result<List<string>, string> {
+	val all = stmtsChanges(s, "running/stmts/planted.txt", 3)?;
+	val have = all.map(c => c.why).collect();
+	val says = t.table.rows.map(r => operandsBar(r[0]).replace("`", "")).collect();
+	return Ok(have.filter(w => !says.contains(w)).map(w => `the table lacks: ${w}`).collect().concat(says.filter(w => !have.contains(w)).map(w => `running/stmts/planted.txt has no such mistake: ${w}`).collect()));
 }
 
 // stmtsflowShuffled makes variables that need each other, mixes their

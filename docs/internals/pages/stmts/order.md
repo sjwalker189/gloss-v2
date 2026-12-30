@@ -48,13 +48,20 @@ needsOf(n, seen, out):
     for o in namesIn(n):
         if o not in seen:
             append o to seen
-            if o is Var:
+            if o is Var
+                    and not inFunction(o):
                 append o to out
             for m in textsOf(o):
                 needsOf(m, seen, out)
 ```
 
-`namesIn(n)` are the objects of all names in the node `n`, in the order of the text, with those that are used without being written there: [[an inherited or added method => 2.17]] that a call goes to. `textsOf(o)` is what belongs to an object of this package:
+`namesIn(n)` are the objects of all names in the node `n`, in the order of the text. Three kinds are used without being written there, and belong to them:
+
+- [[an inherited or added method => 2.17]] that a call goes to;
+- the struct that a `{ … }` makes, since [its default values](../operands/literals.md) are worked out;
+- where a generic function or type gets its [[type arguments => 2.12]], those of their methods that the constraints name. After `fn g<T I>(t: T) int { t.k() }` the call `g(s)` can run the `k` of the type of `s`.
+
+`textsOf(o)` is what belongs to an object of this package:
 
 | Object | Its texts |
 | --- | --- |
