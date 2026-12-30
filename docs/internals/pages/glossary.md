@@ -422,3 +422,5 @@ A term is explained in full where it first appears. This page has a short defini
 | foreign block | foreign import | 1.11 | The functions of a C library that a file declares, `foreign libc { ... }`, for a library that a foreign import names. |
 | export fn | exported function | 1.11 | A function of a Gloss program that C can call under its name. |
 | syntax error | | 1.9 | What the parser says of a file that is not of the grammar: a place and a message. |
+| computed constant | | 2.9 | A `const` whose value is worked out when the program starts, such as a list. It is a variable that nothing may change. |
+| subnormal number | denormal | 2.9 | A floating-point number near zero with fewer significant bits than the others of its type. |

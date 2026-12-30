@@ -1,0 +1,563 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Chapter 2.9, constants. The compiler's checker is asked for the type,
+// the value and the errors of expressions, and the pages' evaluator
+// (consts.gl) has to give the same.
+
+import std.cmd.glossc.check;
+import std.cmd.glossc.cst;
+import std.cmd.glossc.importer;
+import std.cmd.glossc.syntax;
+import std.cmd.glossc.types;
+import std.fmt;
+import std.fs;
+import std.io;
+import std.math;
+import std.process;
+import std.text;
+
+fn init() {
+	areas.push(Area(
+		name: "constsarea",
+		whole: [Whole(name: "the pages' evaluator of constants against the compiler's", holds: ["consts-messages"], covers: ["consts-gives"], slow: true, run: constsareaSame)],
+		measure: Some(constsareaMeasure),
+	));
+}
+
+// A ConstsareaAnswer is what comes of a line: the type, the value, the
+// place in a union, and the errors, each with its place in the expression.
+struct ConstsareaAnswer {
+	typ: string = "nothing",
+	value: string = "",
+	near: string = "", // the bits of the f64 or f32 that a program gets
+	member: int = -1,
+	errors: List<string> = [],
+}
+
+impl ConstsareaAnswer {
+	fn string(self) string {
+		return text.join([`${self.typ} | ${self.value} | ${self.near} | ${self.member}`, ...self.errors], " | ");
+	}
+}
+
+const constsareaKept = keep<Result<string, string>>();
+
+// constsareaProbe is the file of running/constsprobe.gl, compiled for this
+// machine: a program that asks the compiler's checker. The command gloss
+// does not let a program import the compiler's internal packages, so the
+// compiler and the linker are called by hand.
+fn constsareaProbe(lab: *Lab) Result<string, string> {
+	return constsareaKept.get("", () => {
+		val list = lab.command(lab.root, lab.host, "gloss", "list", "-deps", "-export", "-f", "{{if .Export}}packagefile {{.ImportPath}}={{.Export}}{{end}}", "gloss/std/fmt", "gloss/std/io", "gloss/std/math", "gloss/std/os", "gloss/std/process", "gloss/std/text", "cmd/glossc/check", "cmd/glossc/importer").run().mapErr(e => "the checker's packages: " + failure(e))?;
+		val dir = fs.join(lab.dir, "consts");
+		fs.mkdir(dir).mapErr(e => e.error())?;
+		fs.write(fs.join(dir, "importcfg"), list.stdout).mapErr(e => e.error())?;
+		val shared = if lab.host.startsWith("darwin") { ["-shared"] } else { [] };
+		val pie = if lab.host.startsWith("darwin") { ["-buildmode=pie"] } else { [] };
+		lab.command(dir, lab.host, fs.join(lab.tools, "glossc"), "-p", "main", ...shared, "-importcfg", "importcfg", "-pack", "-o", "probe.a", fs.join(lab.root, "docs/internals/running/constsprobe.gl")).mergeOutput().run().mapErr(e => "compiling the probe: " + failure(e))?;
+		lab.command(dir, lab.host, fs.join(lab.tools, "glosslink"), ...pie, "-importcfg", "importcfg", "-o", "probe", "probe.a").mergeOutput().run().mapErr(e => "linking the probe: " + failure(e))?;
+		return Ok(fs.join(dir, "probe"));
+	});
+}
+
+// constsareaSay is what the probe prints for lines.
+fn constsareaSay(lab: *Lab, lines: List<string>) Result<List<string>, string> {
+	val cfg = fs.join(lab.place(programFile)?, lab.imports(programFile, lab.host)?);
+	val out = process.command(constsareaProbe(lab)?, "-importcfg", cfg).dir(lab.dir).unsetEnv(...settings).input(text.join(lines, "\n") + "\n").run().mapErr(e => "the probe: " + failure(e))?;
+	return Ok(out.stdout.lines().collect());
+}
+
+// constsareaRun compiles and runs a program that prints constants, each
+// with the basic type under its type: a f64 and a f32 by their bits, a
+// string in quotes.
+fn constsareaRun(lab: *Lab, name: string, es: List<(string, string)>) Result<List<string>, string> {
+	var src = text.Builder();
+	src.add("import std.fmt; import std.math; import std.text;\n" + constsmakeDecls + "\n");
+	for i, e in es {
+		if i % 50 == 0 {
+			src.add(`${if i > 0 { "}\n" } else { "" }}fn part${i / 50}() {` + "\n");
+		}
+		val typ, code = e;
+		src.add(match typ {
+			"f64" | "untyped float" => `	fmt.printf("%016x\n", math.f64Bits(f64(${code})));`,
+			"f32" => `	fmt.printf("%08x\n", math.f32Bits(f32(${code})));`,
+			"string" | "untyped string" => `	fmt.println(text.quote(string(${code})));`,
+			"bool" | "untyped bool" => `	fmt.println(bool(${code}));`,
+			_ => `	fmt.printf("%d\n", ${code});`,
+		} + "\n");
+	}
+	src.add("}\nfn main() {\n\t_, _, _ = n, u, f;\n");
+	for i in (len(es) + 49) / 50 {
+		src.add(`	part${i}();` + "\n");
+	}
+	src.add("}\n");
+	val dir = fs.join(lab.dir, "consts-run-" + name);
+	fs.mkdir(dir).mapErr(e => e.error())?;
+	fs.write(fs.join(dir, "main.gl"), src.string()).mapErr(e => e.error())?;
+	val out = lab.command(dir, lab.host, "gloss", "run", "main.gl").run().mapErr(e => "a program with constants: " + failure(e))?;
+	val said = out.stdout.lines().collect();
+	return if len(said) == len(es) { Ok(said) } else { Err(`a program prints ${len(said)} of ${len(es)} constants`) };
+}
+
+// constsareaPrinted compares made constants with what a program prints: the
+// checker says nothing of how the back end rounds.
+fn constsareaPrinted(lab: *Lab, scope: Constsmodel, lines: List<string>, ours: List<ConstsareaAnswer>) Result<(int, List<string>), string> {
+	var es: List<(string, string)> = [];
+	var want: List<string> = [];
+	for i, l in lines {
+		val e = l.cutPrefix("expr\t").unwrap("");
+		val a = ours[i];
+		var m = scope;
+		if e == "" || len(a.errors) > 0 || a.value == "" || len(es) == constsareaShown {
+			continue;
+		}
+		val x = constsareaEval(&m, e);
+		// (What no variable can have is no value for a program.)
+		if constsFits(x.value, constsDefault(ConstsType(x.typ.under, x.typ.under)).under) != "" || m.known != "" {
+			continue;
+		}
+		es.push((x.typ.under, e));
+		want.push(if a.near != "" { a.near } else { a.value });
+	}
+	var wrong: List<string> = [];
+	for i, got in constsareaRun(lab, "made", es)? {
+		if got != want[i] {
+			wrong.push(`${es[i].1}: a program gets ${got}, and the pages say ${want[i]}`);
+		}
+	}
+	return Ok((len(es), wrong));
+}
+
+// Packages for what those made at random do not decide: a value too large
+// for its type under ^, whether naming a computed constant works out its
+// value, which with a type it does not, and a no that must not be kept.
+const constsareaChosen = [
+	"const B: u8 = 1 << 40; const A = ^B; const C: u16 = -1; const D = ~C;",
+	"fn f(x: any) int { return 1; } const A = f(M); const M: int = f(D); const C = D; const D = C;",
+	"fn f(x: any) int { return 1; } const A = f(M); const M = f(D); const C = D; const D = C;",
+	"fn f(x: any) int { return 1; } const A = B + C; const B = A; const C = f(1);",
+	"fn f(x: any) int { return 1; } const C = A; const B = C; const A = B + D; const D = f(1);",
+];
+
+// constsareaDeclared compares packages of constants, those above and others
+// made at random.
+fn constsareaDeclared(lab: *Lab) Result<List<string>, string> {
+	var m = Constsmake(seed: 20261230);
+	var made = constsareaChosen.map(p => "package\t" + p).collect();
+	for len(made) < 1500 + len(constsareaChosen) {
+		val src = constsdeclMade(&m);
+		var p = constsdeclRead(src);
+		_ = p.all();
+		if p.fault == "" {
+			made.push("package\t" + src);
+		}
+	}
+	val said = constsareaSay(lab, made)?;
+	var wrong: List<string> = [];
+	var seen: Map<string, int> = {};
+	for i, l in made {
+		var p = constsdeclRead(l.cutPrefix("package\t").unwrap(""));
+		val ours = p.all();
+		for w in ["computed", "constant,", "defined by itself", "is not constant", "needs a value", "value in constant declaration"] {
+			seen[w] = (seen.get(w) ?? 0) + (if ours.contains(w) { 1 } else { 0 });
+		}
+		val theirs = text.join(said[i].split("\t").filter(e => match int.parse(e.cut(" ").unwrap(("", "")).0) {
+			Ok(at) => !p.inComputed(at) && !e.contains("initialization cycle"),
+			Err(_) => true,
+		}), "\t");
+		if theirs != ours {
+			wrong.push(`${l}: the compiler says ${said[i]}, and the pages ${ours}`);
+		}
+	}
+	for w, n in seen {
+		if n < 20 {
+			wrong.push(`only ${n} of the made packages have "${w}"`);
+		}
+	}
+	return Ok(wrong[:min(len(wrong), 20)]);
+}
+
+// constsareaAsk gives the compiler lines, and returns its answers.
+fn constsareaAsk(lab: *Lab, decls: string, lines: List<string>) Result<List<ConstsareaAnswer>, string> {
+	val said = constsareaSay(lab, ["decl\t" + decls, ...lines])?;
+	val got = said.map(l => {
+		val ws = l.split("\t").collect();
+		return ConstsareaAnswer(typ: ws[0], value: ws[1], near: ws[2], member: int.parse(ws[3]).unwrap(-9), errors: ws[4:]);
+	}).collect();
+	return if len(got) == len(lines) { Ok(got) } else { Err(`the probe answers ${len(got)} of ${len(lines)} lines`) };
+}
+
+// constsareaTree is an expression of the compiler's tree as the pages'
+// evaluator wants it. Names of types are told by types.
+fn constsareaTree(n: cst.Node, isType: fn(cst.Node) ?string) ConstsTree {
+	val at, end = int(n.start()), int(n.end());
+	val args = () => n.children().map(c => constsareaTree(c, isType)).collect();
+	val tok = n.tokens().first();
+	val word = tok.map(t => t.text()).unwrap("");
+	val opAt = tok.map(t => int(t.start())).unwrap(at);
+	val other = ConstsTree(what: "other", word: n.text().trim(), at: at, end: end);
+	match n.kind() {
+		cst.NodeKind.Literal => {
+			val what = match tok.map(t => t.kind()) {
+				Some(Int) | Some(Float) => "number",
+				Some(Char) => "char",
+				Some(String) => if len(n.children()) == 0 { "string" } else { "other" },
+				Some(True) | Some(False) => "bool",
+				_ => "other",
+			};
+			return ConstsTree(what: what, word: word, at: at, end: end);
+		},
+		cst.NodeKind.NameExpr | cst.NodeKind.FieldExpr => return ConstsTree(what: "name", word: n.text().trim(), at: at, end: end),
+		cst.NodeKind.ParenExpr => return ConstsTree(what: "group", word: "", at: at, end: end, args: args()),
+		cst.NodeKind.PrefixExpr if ["-", "+", "^", "~", "!"].contains(word) => return ConstsTree(what: "prefix", word: word, at: at, opAt: opAt, end: end, args: args()),
+		cst.NodeKind.BinaryExpr if !["|>", "??"].contains(word) => return ConstsTree(what: "binary", word: word, at: at, opAt: opAt, end: end, args: args()),
+		cst.NodeKind.CallExpr => {
+			val cs = n.children();
+			val callee = cs[0].text().trim();
+			val rest = constsareaArgs(n);
+			if val Some(t) = isType(cs[0]) {
+				if len(rest) == 1 {
+					return ConstsTree(what: "convert", word: t, at: at, end: end, args: rest.map(c => constsareaTree(c, isType)).collect());
+				}
+			}
+			if (callee == "len" || callee == "cap") && len(rest) == 1 || (callee == "min" || callee == "max") && len(rest) > 0 {
+				return ConstsTree(what: "call", word: callee, at: at, end: end, args: rest.map(c => constsareaTree(c, isType)).collect());
+			}
+			return other;
+		},
+		_ => return other,
+	}
+}
+
+// constsareaArgs is the arguments of a call that have no names.
+fn constsareaArgs(n: cst.Node) List<cst.Node> {
+	var out: List<cst.Node> = [];
+	if val Some(list) = n.firstChild(cst.NodeKind.ArgList) {
+		for a in list.childrenOf(cst.NodeKind.Arg) {
+			out.push(...a.children());
+		}
+	}
+	return out;
+}
+
+// constsareaScope is the pages' evaluator with the declarations of the made
+// expressions, which it works out itself.
+fn constsareaScope() Constsmodel {
+	var m = Constsmodel();
+	for t in constsUnits.concat(["f32", "f64", "string", "bool"]) {
+		m.types[t] = ConstsType(t, t);
+	}
+	m.types["rune"] = ConstsType("i32", "i32");
+	m.types["byte"] = ConstsType("u8", "u8");
+	m.types["float"] = ConstsType("f64", "f64");
+	for d in constsmakeDecls.split("; ").map(d => d.trimSuffix(";")) {
+		val word, rest = d.cut(" ").unwrap((d, ""));
+		if word == "type" {
+			val name, under = rest.cut(" ").unwrap((rest, ""));
+			m.types[name] = ConstsType(name, under);
+			continue;
+		}
+		val left, code = rest.cut(" = ").unwrap((rest, ""));
+		val name, typ = left.cut(": ").unwrap((left, ""));
+		val x = constsareaEval(&m, code);
+		if word == "var" {
+			val t = if typ == "" { constsDefault(x.typ) } else { ConstsType(typ, typ) };
+			m.names[name] = ConstsOperand(typ: t, value: ConstsValue.None, variable: true);
+		} else {
+			m.names[name] = constsAs(if typ == "" { x.typ } else { m.types[typ] }, x.value);
+		}
+	}
+	return m;
+}
+
+fn constsareaEval(m: *Constsmodel, code: string, hint: ?ConstsType = None) ConstsOperand {
+	val src = `const x = ${code};`;
+	val n = cst.parse(src).root().firstChild(cst.NodeKind.ConstDecl).andThen(d => d.children().last()).expect(code);
+	m.src = src;
+	m.errors = [];
+	m.fault = "";
+	return m.eval(constsareaTree(n, c => if m.types.get(c.text().trim()).isSome() { Some(c.text().trim()) } else { None }), hint);
+}
+
+// constsareaPicked is an answer with the numbers of one kind of machine: of
+// those that round a product and a sum once, or twice.
+fn constsareaPicked(a: ConstsareaAnswer, once: bool) ConstsareaAnswer {
+	var out = a;
+	out.errors = a.errors.map(e => constsPick(e, once)).collect().sortedBy(text.compare);
+	return out;
+}
+
+// constsareaOurs is the answer of the pages to a line, and the fault of the
+// compiler that it runs into, if any.
+fn constsareaOurs(scope: Constsmodel, line: string) (ConstsareaAnswer, string) {
+	var m = scope;
+	val what, code = line.cut("\t").unwrap(("expr", line));
+	val x = constsareaEval(&m, code, m.types.get(what));
+	val at = len("const x = ");
+	var out = ConstsareaAnswer();
+	if x.typ.name != "" {
+		out.typ = x.typ.name;
+		out.value = constsFull(x.value);
+		out.near = constsareaNear(x);
+		if what == "default" {
+			_ = m.given(x, at, code);
+		} else if what.contains(" | ") {
+			val members = what.split(" | ").map(t => m.types[t]).collect();
+			out.member = m.giveUnion(x, members, at, code, "declaration");
+			if constsNone(x.value) {
+				out.member = -1;
+			}
+		} else if what == "any" {
+			m.giveAny(x, at, code, "declaration");
+		} else if what != "expr" {
+			m.give(x, m.types[what], at, code, "declaration");
+		}
+	}
+	out.errors = m.errors.map(e => `${e.at - at} ${e.say}`).collect().sortedBy(text.compare);
+	return out, m.fault;
+}
+
+fn constsareaNear(x: ConstsOperand) string {
+	if !constsIsNumber(x.typ) || constsIsWhole(x.typ) || constsNone(x.value) || constsLost(x.value) {
+		return "";
+	}
+	val near = if x.typ.under == "f32" { constsNear32(x.value) } else { constsNear64(x.value) };
+	val f = constsbigPlain(near.x) * (if near.neg && near.x.m != 0 { -1.0 } else { 1.0 });
+	return if x.typ.under == "f32" { fmt.sprintf("%08x", math.f32Bits(f32(f))) } else { fmt.sprintf("%016x", math.f64Bits(f)) };
+}
+
+// The packages of the tree whose constants are compared: with much
+// arithmetic, with large numbers, and ordinary ones.
+const constsareaPackages = ["gloss/std/math", "gloss/std/time", "gloss/std/unicode/utf8", "gloss/std/text", "gloss/std/crypto/sha256", "gloss/std/fmt", "gloss/std/io", "gloss/std/json", "internal/abi", "internal/runtime/maps", "internal/runtime/math", "runtime", "cmd/glossc/syntax", "cmd/glossc/check", "cmd/glossc/internal/big", "cmd/glossc/backend/ssa"];
+
+// A ConstsareaTree counts the constants of packages.
+struct ConstsareaTree {
+	packages: int = 0,
+	all: int = 0, // expressions that are constants
+	folded: int = 0, // made by an operator, a conversion or a call
+	wide: int = 0, // no i64
+	rounded: int = 0,
+	calls: int = 0, // len, min, max
+	passed: int = 0, // what the pages leave to other chapters
+	wrong: List<string> = [],
+}
+
+// constsareaSource reads a package of the tree and checks it.
+fn constsareaSource(lab: *Lab, path: string) Result<(List<*check.File>, check.Info), string> {
+	val _, dir, names, _ = lab.packageOf(path, lab.host)?;
+	val list = lab.command(lab.root, lab.host, "gloss", "list", "-deps", "-export", "-f", "{{if .Export}}{{.ImportPath}}={{.Export}}{{end}}", path).run().mapErr(e => `the packages that ${path} imports: ${failure(e)}`)?;
+	var exports: Map<string, string> = {};
+	for l in list.stdout.lines() {
+		if val Some((p, file)) = l.cut("=") {
+			exports[p] = file;
+		}
+	}
+	val imp = importer.newImporterWith((p: string) => match exports.get(p) {
+		Some(file) => match fs.open(file) {
+			Ok(f) => Ok<io.Reader, error>(f),
+			Err(e) => Err<io.Reader, error>(e),
+		},
+		None => Err<io.Reader, error>(fmt.errorf("no export data for %q", p)),
+	});
+	var files: List<*check.File> = [];
+	for n in names {
+		files.push(check.parseFile(fs.join(dir, n), fs.readText(fs.join(dir, n)).mapErr(e => e.error())?));
+	}
+	val info, diags = checkAlone(path, files, imp, (_, i, d) => (i, d));
+	if val Some(d) = diags.find(d => !d.warning) {
+		return Err(`${path}: ${d.string()}`);
+	}
+	return Ok((files, info));
+}
+
+// constsareaReal works out every constant expression of a package from the
+// values that the checker has for its names, and compares what comes out.
+fn constsareaReal(lab: *Lab, path: string, c: *ConstsareaTree) Result<void, string> {
+	val files, info = constsareaSource(lab, path)?;
+	c.packages++;
+	var table = info;
+	for i, f in files {
+		val whole = f.root.syntax().text();
+		eachNode(f.root.syntax(), n => {
+			val tm = match table.types.get(check.nodeKey(i, n)) {
+				Some(tm) if tm.val.isSome() => tm,
+				_ => return,
+			};
+			val v = tm.val.unwrap(nil);
+			c.all++;
+			val exact = v.exactString();
+			val kind = fmt.sprint(v.kind());
+			c.rounded += if exact.contains("0x.") && kind == "Float" { 1 } else { 0 };
+			c.wide += if kind == "Float" && exact.contains("/") || kind == "Int" && i64.parse(exact).isErr() { 1 } else { 0 };
+			if ![cst.NodeKind.BinaryExpr, cst.NodeKind.PrefixExpr, cst.NodeKind.CallExpr, cst.NodeKind.Literal].contains(n.kind()) {
+				return;
+			}
+			c.folded += if n.kind() == cst.NodeKind.Literal { 0 } else { 1 };
+			var m = Constsmodel(src: whole);
+			val typeOf = (t: types.Type) => ConstsType(t.string(), constsareaUnder(t));
+			eachNode(n, x => {
+				if x.kind() == cst.NodeKind.NameExpr || x.kind() == cst.NodeKind.FieldExpr {
+					if val Some(tm) = table.types.get(check.nodeKey(i, x)) {
+						m.names[x.text().trim()] = ConstsOperand(typ: typeOf(tm.typ), value: tm.val.map(v => constsareaValue(fmt.sprint(v.kind()), v.exactString())).unwrap(ConstsValue.None));
+						if tm.mode == check.Mode.TypeExpr {
+							m.types[x.text().trim()] = typeOf(tm.typ);
+						}
+					}
+				}
+			});
+			val tree = constsareaTree(n, x => match table.types.get(check.nodeKey(i, x)) {
+				Some(tm) if tm.mode == check.Mode.TypeExpr => Some(x.text().trim()),
+				_ => None,
+			});
+			if constsareaOther(tree) {
+				c.passed++;
+				return;
+			}
+			c.calls += if tree.what == "call" { 1 } else { 0 };
+			val got = m.eval(tree, None);
+			// (An int that is kept as a fraction prints alike.)
+			if got.typ.name != tm.typ.string() || constsFull(got.value) != exact || len(m.errors) > 0 {
+				c.wrong.push(`${path}, ${fs.base(f.name)}: ${n.text().trim()} is ${tm.typ.string()} ${exact}, and the pages say ${got.typ.name} ${constsFull(got.value)} ${m.errors.map(e => e.say).collect()}`);
+			}
+		});
+	}
+	return Ok();
+}
+
+// constsareaUnder is the type under a type, by its name: of a pointer to
+// an array, with the array.
+fn constsareaUnder(t: types.Type) string {
+	if val p, ok = t.underlying().(*types.Pointer); ok {
+		return "*" + p.elem.underlying().string();
+	}
+	return t.underlying().string();
+}
+
+// constsareaOther reports whether an expression has a part that is taught
+// elsewhere: the size of a type, the length of an array.
+fn constsareaOther(t: ConstsTree) bool {
+	return t.what == "other" || t.args.any(a => constsareaOther(a));
+}
+
+// constsareaValue reads a value back from its text in full.
+fn constsareaValue(kind: string, s: string) ConstsValue {
+	val neg = s.startsWith("-");
+	val size = s.trimPrefix("-");
+	match kind {
+		"Bool" => return ConstsValue.Truth(s == "true"),
+		"String" => return ConstsValue.Text(syntax.stringValue(s).unwrap("")),
+		"Int" => return constsWhole(neg, constsbigRead(size, 10)),
+		"Float" => {
+			if val Some((m, e)) = size.trimPrefix("0x.").cut("p") {
+				val n = constsbigRead(m, 16);
+				// (0.M has four bits for each digit of M.)
+				return ConstsValue.Real(constsbigRound(neg, n, int.parse(e.trimPrefix("+")).unwrap(0) - 4 * len(m) + constsbigBits(n), false, 512, 0));
+			}
+			val n, d = size.cut("/").unwrap((size, "1"));
+			return constsReduced(neg, constsbigRead(n, 10), constsbigRead(d, 10));
+		},
+		_ => return ConstsValue.Lost,
+	}
+}
+
+const constsareaMade = 12000;
+const constsareaShown = 1500; // of them, those that a program prints
+
+fn constsareaMeasure(root: string) Result<List<(string, string)>, string> {
+	val lab = newLab(root)?;
+	var c = ConstsareaTree();
+	for p in constsareaPackages {
+		constsareaReal(&lab, p, &c)?;
+	}
+	if len(c.wrong) > 0 {
+		return Err(c.wrong[0]);
+	}
+	return Ok([
+		("constsarea.packages", grouped(c.packages)), ("constsarea.all", grouped(c.all)), ("constsarea.folded", grouped(c.folded)), ("constsarea.wide", grouped(c.wide)),
+		("constsarea.rounded", grouped(c.rounded)), ("constsarea.calls", grouped(c.calls)), ("constsarea.made", grouped(constsareaMade)),
+	]);
+}
+
+// constsareaWrong is where the answers differ, by the numbers of one kind
+// of machine.
+fn constsareaWrong(lines: List<string>, theirs: List<ConstsareaAnswer>, ours: List<ConstsareaAnswer>, once: bool) List<string> {
+	var wrong: List<string> = [];
+	for i, a in theirs {
+		val b = constsareaPicked(ours[i], once);
+		if a.string() != b.string() {
+			wrong.push(`${lines[i]}: the compiler says ${a.string()}, and the pages ${b.string()}`);
+		}
+	}
+	return wrong;
+}
+
+// constsareaSame compares both on lines made at random.
+fn constsareaSame(s: *Site) Result<List<string>, string> {
+	var wrong: List<string> = [];
+	val scope = constsareaScope();
+	var make_ = Constsmake(seed: 777);
+	var lines: List<string> = [];
+	var ours: List<ConstsareaAnswer> = [];
+	var values, refused, faults = 0, 0, 0;
+	var said: Map<string, string> = {}; // the messages, each with an expression that has it
+	for len(lines) < constsareaMade {
+		val l = if len(lines) % 4 == 0 { make_.limit() } else { make_.line() };
+		val a, fault = constsareaOurs(scope, l);
+		if fault != "" {
+			faults++;
+			continue;
+		}
+		lines.push(l);
+		ours.push(a);
+		for e in a.errors {
+			said[constsPick(e.cut(" ").unwrap((e, "")).1, true)] = l;
+		}
+		values += if len(a.errors) == 0 { 1 } else { 0 };
+		refused += if len(a.errors) == 0 { 0 } else { 1 };
+	}
+	// Numbers whose text depends on the machine, which are one in a hundred
+	// of those with large exponents. All answers have to be those of one kind
+	// of machine, whichever this is.
+	var tried = 0;
+	for len(lines) < constsareaMade + 20 && tried < 20000 {
+		tried++;
+		val l = make_.far();
+		val a = constsareaOurs(scope, l).0;
+		if constsareaPicked(a, true).string() != constsareaPicked(a, false).string() {
+			lines.push(l);
+			ours.push(a);
+		}
+	}
+	val theirs = constsareaAsk(s.lab, constsmakeDecls, lines)?;
+	val once = constsareaWrong(lines, theirs, ours, true);
+	val twice = constsareaWrong(lines, theirs, ours, false);
+	wrong.push(...if len(once) <= len(twice) { once } else { twice });
+	if len(lines) < constsareaMade + 20 || len(once) == len(twice) {
+		return Err(`${len(lines) - constsareaMade} made expressions have a message that depends on the machine: too few`);
+	}
+	val shown, unlike = constsareaPrinted(s.lab, scope, lines, ours)?;
+	wrong.push(...unlike);
+	if shown < constsareaShown {
+		return Err(`a program prints ${shown} of the made constants: too few`);
+	}
+	if values < 2000 || refused < 1000 {
+		return Err(`${values} made expressions without an error, and ${refused} with one: too few`);
+	}
+	wrong.push(...constsareaDeclared(s.lab)?);
+	var c = ConstsareaTree();
+	for p in constsareaPackages {
+		constsareaReal(s.lab, p, &c)?;
+	}
+	wrong.push(...c.wrong[:min(len(c.wrong), 20)]);
+	if c.folded < 3000 {
+		return Err(`${c.folded} constants of the tree are made by an operator: too few`);
+	}
+	if len(wrong) == 0 {
+		s.notes.push(`the pages' evaluator of constants says what the compiler's checker says of ${values + refused} made expressions, ${refused} with an error, what a program prints of ${shown} of them, 1500 made packages, and ${c.folded} constants of ${c.packages} packages of the tree (${faults} more made expressions run into a fault that the page on messages names)`);
+	}
+	return Ok(wrong[:min(len(wrong), 40)].concat(constscheckMessages(s, said)?));
+}

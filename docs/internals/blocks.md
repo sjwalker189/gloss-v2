@@ -295,3 +295,18 @@ is held to is in the last column.
 | `rulesch-trace` | directive | `{{rulesch-trace FUNC PASS :: FIRST :: LAST \| CAPTION}}`: the rules that a pass applies, in their order | the second engine, whose result must be the compiler's |
 | `rulesch-tree` | directive | `{{rulesch-tree FUNC PASS \| CAPTION}}`: postorder, dominators and loops of each block | `gen/ruleschgraph.gl`, on the compiler's blocks |
 | `rulesch-set` | fence | a sparse set, changed line by line | the steps of the page |
+| `consts-gives` | check | a constant expression, its type, and its value in full, "none", or "refused" and a part of the message | the checker, and the pages' evaluator |
+| `consts-near` | check | a value, and the bits of its nearest `f64` and `f32` | the same, and a program that prints them |
+| `consts-says` | check | a value, and how a message has it | the same |
+| `consts-machine` | check | a value, and how a message has it on a machine that rounds a product and a sum once, and on one that rounds twice | the pages' evaluator for both, and the checker for the machine that it runs on |
+| `consts-default` | check | the untyped types, a constant of each, and its default | the checker's types |
+| `consts-operators` | check | operators, and the kinds of constants on which they are defined | the checker, and the pages' evaluator |
+| `consts-becomes` | check | an untyped type, and the types that its constants can be stored as | the same |
+| `consts-ranges` | check | integer types, and the least and the greatest number of each | the same |
+| `consts-takes` | check | a type or `default`, a constant, and "taken" or the whole message | the same |
+| `consts-unions` | check | a union, a constant, and the member that it becomes | the same |
+| `consts-computed` | check | declarations, and whether `A` is a constant or computed | the checker |
+| `consts-values` | check | declarations, and the type and the value of `A`, or a message | the checker |
+| `consts-messages` | check | a sample, the message with words in capitals, one text for a word that is there twice, and its place | the checker, with every message about 12,000 made expressions |
+| `consts-faults` | check | an expression, its value by the pages, and what the compiler does wrongly | a program that is compiled and run: it fails when the compiler is corrected |
+| `consts-steps` | fence | constant expressions, one on a line, and the operand of each of their parts | the pages' evaluator, which is held to the checker |
