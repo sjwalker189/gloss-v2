@@ -119,6 +119,13 @@ is held to is in the last column.
 | `exprs-tree` | fence | an expression on each line, and its tree as boxes | the parser |
 | `maps` | fence | a figure of a map in memory: see `gen/mapsshow.gl` | a map that the runtime made |
 | `maps-loop` | fence | a loop over a map, step by step | the same |
+| `relations-answers` | check | `relations-answers QUESTION`: types of `running/relations.gl`, and the answer to `identical`, `assignable`, `lookup` and the other questions of `gen/relationsask.gl` | the compiler's functions, and the pages' pseudocode, which is run |
+| `relations-kinds` | check | the kinds of the checker's records, and their fields | the source; the pseudocode reads no others |
+| `relations-misses` | check | a program that the compiler accepts and should not, and how it ends | the program is run |
+| `relations-tags` | check | a field as it is declared, and its notes | the compiler's function, and the pseudocode |
+| `relations-order` | check | the steps in which the procedures of 2.3 to 2.5 can be written: none calls one of a later step, and each belongs to one | the pseudocode |
+| `relations-declared` | directive | `{{relations-declared NAME... \| CAPTION}}`: declarations of `running/relations.gl` | the file |
+| `relations-steps` | fence | `relations-steps QUESTION PROCEDURE...`: the calls of these procedures while the question about the types in the body is answered | the pseudocode, run |
 | `regalloc` | directive | the steps of the second allocator for a function: see `gen/regallocshow.gl` | the second allocator, which is held to the compiler's |
 | `regalloc-edges` | directive | the moves on an edge | the same |
 | `regalloc-live` | directive | the values that live at the end of a block | the same, and the compiler's |

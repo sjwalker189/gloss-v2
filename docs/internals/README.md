@@ -105,7 +105,9 @@ A page starts with `name: value` lines, up to the first blank one:
 The text is Markdown: `##` and `###` headings, paragraphs, lists, tables,
 `code` (`` ` `` for a backquote), **strong**, *stress*. A paragraph or an
 item is one line, however long. `{{m name}}` in the text is a value of
-`measured/`.
+`measured/`. A type like `*T` stands in backquotes, in a message and in a
+cell too: two of them in plain text would be a mark of stress, and the
+check refuses what looks like that.
 
 | Link | To |
 | --- | --- |
