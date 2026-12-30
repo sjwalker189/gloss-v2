@@ -73,17 +73,20 @@ pub struct File {
 	// dottedPkgs holds the package names the file's dotted imports bind,
 	// with the path: a local of the same name hides one, with a warning.
 	pub dottedPkgs: Map<string, string>,
-	// lost holds the names the file's string imports would have bound,
+	// lost holds the names the file's imports would have bound,
 	// of those whose package isn't found: a use of one is no error
 	// besides the import's.
 	pub lost: Map<string, bool>,
 }
 
 impl File {
-	// unresolved records the names that d, a string import of path whose
-	// package isn't found, would have bound. (Those of an as * are not
+	// unresolved records the names that d, an import of path whose
+	// package isn't found, would have bound. (Those of a .* are not
 	// known.)
 	fn unresolved(&self, d: ast.ImportDecl, path: string) {
+		if d.isDotted() {
+			self.lost[d.dottedName()] = true;
+		}
 		if len(d.names()) > 0 {
 			for n in d.names() {
 				self.lost[n.text()] = true;
@@ -246,10 +249,23 @@ pub struct Checker {
 	// tasks is set for the packages that implement tasks and channels
 	// (types.isTaskPkg): go, chan, send, receive and select are theirs.
 	tasks: bool,
-	// typesResolving holds the defined types whose right sides are being
-	// resolved ahead of their turn.
-	typesResolving: Map<*types.TypeName, bool>,
+	// typesDone holds the types whose declarations are worked out, or
+	// being so. typeScopes holds the scopes of those of which others may
+	// have the parameters (needType); aliasesOpen the aliases being read;
+	// definedLate, for a type defined as another
+	// that wasn't ready, that type (settleDefined).
 	typesDone: Map<*types.TypeName, bool>,
+	typeScopes: Map<*types.TypeName, *types.Scope>,
+	aliasesOpen: Map<*types.Alias, AliasState>,
+	definedLate: Map<*types.TypeName, types.Type>,
+	// typed_ is set once the package's types are worked out, and whenTyped
+	// holds what waits for that (onceTyped).
+	typed_: bool,
+	whenTyped: List<fn()>,
+	// wantWhole is set while the value of a constant is worked out that a
+	// type needs (an array's length): it may ask for the size of a type,
+	// or make a value of it.
+	wantWhole: bool,
 	// instanceEdges holds the types given to the package's type
 	// parameters that are made of others (instances.gl); genericMethod,
 	// the method with type parameters of its own that is being checked,
@@ -328,6 +344,13 @@ pub struct Checker {
 	extendStatic: List<bool>,
 	exts: List<ExtRef>,
 	extsOf: Map<*types.Package, Map<string, List<ExtRef>>>,
+}
+
+// An AliasState says how far the declaration of an alias is read.
+enum AliasState {
+	InParams, // its type parameters and their constraints
+	InText,   // what it stands for
+	Endless,  // and that has an instance of the alias in it
 }
 
 impl Checker {
@@ -432,7 +455,7 @@ pub fn checkPackage(path: string, files: List<*File>, imp: *importer.Importer) (
 		types.NilPointers = savedNil;
 		types.CurrentPkg = savedCur;
 	}
-	val c = &Checker(pkg: pkg, imp: imp, prelude: None, files: files, decls: {}, tails: {}, scope: pkg.scope, uses: {}, params: {}, fctx: None, types: {}, recording: true, hintOf: None, pathNarrow: {}, nilNarrow: {}, unnarrowable: {}, closureAssigns: {}, resolving: {}, constsDone: {}, typesResolving: {}, typesDone: {}, definedAs: {}, hasAssembly: None, multiTypes: {}, shrunk: types.isShrunkPkg(path), goNamed: goNamedPkg(path), predecls: {}, ownCalls: {}, tasks: types.isTaskPkg(path), info: newInfo(files), locals: nil, used: {}, argContext: "argument", blanks: nil);
+	val c = &Checker(pkg: pkg, imp: imp, prelude: None, files: files, decls: {}, tails: {}, scope: pkg.scope, uses: {}, params: {}, fctx: None, types: {}, recording: true, hintOf: None, pathNarrow: {}, nilNarrow: {}, unnarrowable: {}, closureAssigns: {}, resolving: {}, constsDone: {}, typesDone: {}, typeScopes: {}, aliasesOpen: {}, definedLate: {}, definedAs: {}, hasAssembly: None, multiTypes: {}, shrunk: types.isShrunkPkg(path), goNamed: goNamedPkg(path), predecls: {}, ownCalls: {}, tasks: types.isTaskPkg(path), info: newInfo(files), locals: nil, used: {}, argContext: "argument", blanks: nil);
 	for f in files {
 		for e in f.tree.errors() {
 			c.errorAt(f, e.start, e.message);
@@ -501,7 +524,8 @@ pub fn checkPackage(path: string, files: List<*File>, imp: *importer.Importer) (
 	}
 	c.checkForeign();
 	c.checkLinknames();
-	if len(c.diags) == 0 {
+	// (Not after an error, which may leave a value without what it needs.)
+	if c.diags.all(d => d.warning) {
 		c.initCycles();
 	}
 	// A command needs its main function (or the linker says so, without
@@ -557,7 +581,7 @@ impl Checker {
 				continue;
 			}
 			val text = f.src[t.start:t.start + t.len];
-			if strings.hasPrefix(text, "//go:build") && (t.start == 0 || f.src[t.start - 1] == '\n') {
+			if (text == "//go:build" || strings.hasPrefix(text, "//go:build ") || strings.hasPrefix(text, "//go:build\t")) && startsLine(f.src, t.start) {
 				val expr = strings.trimSpace(strings.trimPrefix(text, "//go:build"));
 				self.errorAt(f, t.start, `a build constraint is written #build ${expr}, not //go:build`);
 				continue;
@@ -576,9 +600,15 @@ impl Checker {
 						`#${verb} ...`
 					} else if verb == "linkname" || verb == "linknamestd" {
 						`@${verb}("sym") on the declaration`
-					} else {
+					} else if fnAttributes[verb] {
 						`@${verb}`
+					} else {
+						""
 					};
+					if want == "" {
+						self.errorAt(f, t.start, `Gloss has no //go:${verb} directive: take it out`);
+						continue;
+					}
 					self.errorAt(f, t.start, `a //go:${verb} directive is written ${want}`);
 				}
 				continue;
@@ -625,10 +655,14 @@ var fnAttributes: Map<string, bool> = {"noinline": true, "nosplit": true, "noesc
 fn deprecatedKeys(node: cst.Node) List<string> {
 	match node.kind() {
 		cst.NodeKind.FnDecl => {
-			val name = match ast.declName(node) {
-				Some(n) => n.text(),
-				None => return [],
-			};
+			// (Its name may be a word of the language: fn default.)
+			var name = "";
+			if val Some(ast.Decl.Fn(fd)) = ast.decl(node) {
+				name = fd.name().map(n => n.text()).unwrap("");
+			}
+			if name == "" {
+				return [];
+			}
 			// A method: in its type's declaration or an impl block.
 			var p = node.parent();
 			for {
@@ -700,7 +734,7 @@ impl Checker {
 			}
 			for d in f.root.decls() {
 				for a in ast.attributes(d.syntax()) {
-					if strings.hasPrefix(a.name(), "linkname") {
+					if a.name() == "linkname" || a.name() == "linknamestd" {
 						self.errorAt(f, a.syntax().start(), `@${a.name()} is for a file with import std.unsafe;, since nothing checks that the symbol is what the declaration says`);
 					}
 				}
@@ -766,7 +800,13 @@ impl Checker {
 				// other packages are warned of.
 				var msg = Option<string>.None;
 				if len(a.args()) == 1 {
-					msg = syntax.stringValue(strings.trimSpace(a.args()[0].syntax().text()));
+					// (One string as it stands: no template, and no sum.)
+					val arg = a.args()[0].syntax();
+					if val Some(ast.Expr.Literal(_)) = ast.expr(arg) {
+						if len(arg.tokens()) == 1 && arg.children().isEmpty() {
+							msg = syntax.stringValue(strings.trimSpace(arg.text()));
+						}
+					}
 				}
 				val keys = deprecatedKeys(node);
 				match msg {
