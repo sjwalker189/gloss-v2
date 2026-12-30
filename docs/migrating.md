@@ -838,8 +838,9 @@ it says; each is an error now, or does what docs/reference.md says.
   Order). In `n + f()`, `f(n, g())`, `(n, g())` and `n += f()` a call that
   changes `n` came first, and so did a block, `n + { n = 5; 0 }`; in
   `a().m({ ... })` and `xs[a()] = { ... }` the block ran before `a`; and
-  arguments given by name were evaluated in the order of the parameters. A
-  program that counted on it gives other results now.
+  arguments given by name were evaluated in the order of the parameters. The
+  `x` of `x |> f(a, _)` and of `x |> v?.m(a)` came after `a` and after the
+  test of `v`, or, if there is no `v`, not at all. A program that counted on it gives other results now.
 - **The end of a function with a result** (docs/reference.md, Blocks as
   values). `for val P = v { ... }` ends when `v` doesn't match, a `break`
   in an operand or below a label leaves its loop, and only the language's

@@ -80,11 +80,16 @@ endless(s):
 
 `n.stmts` are the statements of a block, and of a case of a `select` too. An arm's `body` is an expression or a statement. A `match` always runs one of its arms, for [[it must have one for each value => 2.15]], so it needs no arm `_` here.
 
-```pseudo | Whether the expression e is a call that never comes back.
+```pseudo | Whether the expression e is a call, or a pipeline, that never comes back.
 stops(e):
     if e is TodoExpr: return true
-    if e is not CallExpr: return false
-    f <- unparen(e.callee)
+    f <- e
+    if e is BinaryExpr
+            and code(e.op) = "|>":
+        f <- e.rhs
+    if f is CallExpr: f <- f.callee
+    else if f = e: return false
+    f <- unparen(f)
     if f is FieldExpr
             and f.base is NameExpr:
         p <- findName(f.base)

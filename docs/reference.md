@@ -2798,11 +2798,13 @@ arguments: `x |> f<int>(a)`, `x |> v.m<int>(a)`. `x |> T` is the
 conversion `T(x)`.
 
 A pipeline into a function is that call in everything: its defaults, its
-variadic parameter, what is inferred and converted, what must stand in an
-`unsafe` block, and the order in which the arguments are evaluated. Only,
-`x` is one value, a tuple if it is a call of several results; its type is
-known before `f`'s, so that an empty list has none; and the other
-arguments are written in order, without names and without `...`.
+variadic parameter, what is inferred and converted, and what must stand in
+an `unsafe` block. Only, `x` is one value, a tuple if it is a call of
+several results; its type is known before `f`'s, so that an empty list has
+none; it is evaluated first, as it is written first, also where `_` puts
+it behind other arguments, and where the `v` of `x |> v?.m(a)` is `None`;
+and the other arguments are written in order, without names and without
+`...`.
 
 ```gloss
 import std.fmt;
