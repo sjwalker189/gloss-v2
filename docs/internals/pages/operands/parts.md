@@ -270,7 +270,7 @@ chosen(t, n, called):
     return s
 ```
 
-`lookup` answers with one of the two. Here the call decides: `b.count` is the field and `b.count()` the method, also if the field is a function. To call the function in the field a program writes `(b.act)()`. For a program the second half of the first condition would be enough. `lookup` gives the method itself, except where the field is private and the method `pub`. The question whether the field is a function matters only for names found [[in another spelling => 2.5]] and in packages that keep Go's names, for which `findMethod` and `fieldNamed` look too.
+`lookup` answers with one of the two. Here the call decides: `b.count` is the field and `b.count()` the method, also if the field is a function. To call the function in the field a program writes `(b.act)()`. For a program the second half of the first condition would be enough. `lookup` gives the method itself, except where the field is private and the method `pub`. The question whether the field is a function can only matter for a name found [[in another spelling => 2.5]], for which `findMethod` and `fieldNamed` look too. No package of the tree needs it.
 
 {{check operands-says}}
 | The program | What the checker says |
