@@ -98,8 +98,8 @@ computedName(name):
 
 Three cases are easy to miss:
 
-- A const that names itself, by way of others or not, is met again while it is being decided. The answer is no then, but only on this way round: in `const A = B; const B = A + f(1);` both are computed, because of `f`. So an answer that rests on such a no must not be kept. The simplest right way needs no recursion: begin with "no" for every const, and go over all of them until nothing changes, making a "yes" of each that has a reason. A cycle with no other reason stays "no", and [the next step](#in-which-order) reports it. One of computed constants is reported with [[the order of variables => 2.16]].
-- If a declaration has more names than values, or fewer, none of its constants is computed. A name without a value is an error later. A value without a name, as in `const A = 1, 2`, is ignored by the compiler, without a message.
+- A const that names itself, by way of others or not, is met again while it is being decided. The answer is no then, but only on this way round: in `const A = B; const B = A + f(1);` both are computed, because of `f`. So an answer that rests on such a no must not be kept, and every other one must: 40 constants that each name the next one twice ask 2^40 questions otherwise. The simplest right way needs no recursion: begin with "no" for every const, and go over all of them until nothing changes, making a "yes" of each that has a reason. A cycle with no other reason stays "no", and [the next step](#in-which-order) reports it. One of computed constants is reported with [[the order of variables => 2.16]].
+- If a declaration has more names than values, or fewer, none of its constants is computed. A name without a value is an error later, and so is a value without a name, as in `const A = 1, 2`.
 - `const A = u8.Max` is computed, by the line `a.b`: `u8` is no package. It works, but `A` can be no length of an array.
 
 {{check consts-computed}}
