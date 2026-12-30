@@ -384,7 +384,7 @@ impl Checker {
 	// funcBody checks a function's body in a scope of its own, holding
 	// its parameters (and self).
 	fn funcBody(&self, sig: *types.Signature, d: ast.FnDecl, outer: *types.Scope) {
-		val saved = self.funcStart(d.body().map(b => b.syntax()));
+		val saved = self.funcStart(d.syntax());
 		if len(sig.tparams) > 0 {
 			self.genericMethod = sig.recv.map(r => GenericMethod(tparams: typeParamsOf(r.typ, []), own: sig.tparams[0]));
 		}
@@ -548,7 +548,7 @@ impl Checker {
 		if self.fctx.isSome() {
 			return self.valueExpr(e, hint);
 		}
-		val fs = self.funcStart(Some(e.syntax()));
+		val fs = self.funcStart(e.syntax());
 		val names = self.namesStart(true);
 		val loops, assigning, storeEnd, addrEnd, inCallee, unsafeDepth, unsafeUsed, unevaluated = self.loops, self.assigning, self.storeEnd, self.addrEnd, self.inCallee, self.unsafeDepth, self.unsafeUsed, self.unevaluated;
 		self.loops = nil;
@@ -607,13 +607,9 @@ impl Checker {
 	}
 
 	fn stmts(&self, list: List<ast.Stmt>) {
-		val savedGuards = self.nilGuards;
-		self.nilGuards = nil;
 		for s in list {
 			self.stmt(s);
 		}
-		self.unnarrowNil(self.nilGuards);
-		self.nilGuards = savedGuards;
 	}
 
 	fn stmt(&self, s: ast.Stmt) {
@@ -663,6 +659,7 @@ impl Checker {
 			Return(r) => self.returnStmt(r),
 			Break(j) => if self.file.isSome() && j.syntax().semis() {
 				self.breakValue(j);
+				self.carried(j, true);
 				// (A match arm doesn't catch it: it ends a loop.)
 				if isNone(j.value()) {
 					self.jumpStmt(j, "break");
@@ -670,6 +667,7 @@ impl Checker {
 			},
 			Continue(j) => if self.file.isSome() && j.syntax().semis() {
 				self.jumpStmt(j, "continue");
+				self.carried(j, false);
 			},
 			Defer(k) => self.deferStmt(k),
 			Yield(k) => {
@@ -1455,8 +1453,8 @@ impl Checker {
 			self.testing = false;
 		}
 		var narrowed: List<(string, types.Type)>;
-		var someThen: List<(string, NilNarrowing)>;
-		var someElse: List<(string, NilNarrowing)>;
+		// What is known in the block, and past it (narrow.gl).
+		var w = Ways(yes: self.known, no: self.known);
 		if i.condition().isNone() && i.binding().isNone() {
 			// if a = b { }: a statement, and nothing tested.
 			self.error(i.syntax(), "this if has no condition: it has a statement where the value it tests goes (== compares)");
@@ -1466,13 +1464,10 @@ impl Checker {
 			if x.isValid() && !isBoolean(x.typ) {
 				self.error(c.syntax(), `non-bool ${c.syntax().text()} (type ${x.typ.string()}) used as condition`);
 			}
-			narrowed = self.isNarrowings(c);
-			someThen = self.nilTests(c, true);
-			someElse = self.nilTests(c, false);
+			w = self.waysOf(c);
+			narrowed = self.lasting(self.isNarrowings(c), w.yes);
 		}
-		// Each branch starts with what holds here (narrow.gl).
-		val bs = &self.branchStart();
-		var thenLeaves = false;
+		var out = Option<List<Known>>.None;
 		if val Some(t) = i.then() {
 			val outerThen = self.scope;
 			self.scope = types.newScope(Some(outerThen));
@@ -1480,37 +1475,24 @@ impl Checker {
 				val name, typ = nt;
 				self.narrow(name, typ, i.syntax());
 			}
-			val added = self.narrowNil(someThen);
+			self.known = w.yes;
 			self.block(t);
-			self.unnarrowNil(added);
 			self.scope = outerThen;
-			thenLeaves = self.ends(t.stmts()) || jumpsAway(t.stmts());
+			out = self.behind(self.leaves(t.stmts()));
 		}
-		self.branchNext(bs, thenLeaves);
 		// The header's names are in scope in the else branches too.
 		self.scope = header;
+		self.known = w.no;
 		if val Some(e) = i.elseIf() {
-			val added = self.narrowNil(someElse);
 			self.ifStmt(e);
-			self.unnarrowNil(added);
-			self.branchNext(bs, self.goesIf(e, false));
+			out = common(out, self.behind(self.goesIf(e, true)));
 		} else if val Some(e) = i.elseBlock() {
-			val added = self.narrowNil(someElse);
 			self.block(e);
-			self.unnarrowNil(added);
-			self.branchNext(bs, self.ends(e.stmts()) || jumpsAway(e.stmts()));
+			out = common(out, self.behind(self.leaves(e.stmts())));
 		} else {
-			self.branchNext(bs, false);
+			out = common(out, Some(self.known));
 		}
-		self.branchEnd(bs);
-		// if p == None { return }: p is there for the rest of the
-		// statements the if is one of (as after a then block ending in
-		// break or continue, which never reaches them either). One after an
-		// else, an arm's or a label's is passed by other ways.
-		if thenLeaves && !ast.hasElse(i) && i.syntax().parent().map(p => p.kind() == cst.NodeKind.Block || p.kind() == cst.NodeKind.CaseClause).unwrap(false) {
-			self.scope = outer;
-			self.nilGuards.push(...self.narrowNil(someElse));
-		}
+		self.known = out ?? self.known;
 		self.scope = outer;
 	}
 
@@ -1525,49 +1507,66 @@ impl Checker {
 	fn forStmt0(&self, f: ast.ForStmt) {
 		val outer = self.scope;
 		self.scope = types.newScope(Some(outer));
-		self.loopEffects(f.syntax());
-		var someBody: List<(string, NilNarrowing)>;
+		val isForVal = ast.isForVal(f);
+		// What runs once, then what each turn starts with (narrow.gl).
+		var iterates = false;
 		if f.isRange() {
-			self.rangeClause(f);
-		} else {
+			iterates = self.rangeClause(f);
+		} else if !isForVal {
 			if val Some(init) = ast.forInit(f) {
-				// for val P = v: a pattern, tested before each iteration.
-				self.testing = ast.isForVal(f);
 				self.stmt(init);
-				self.testing = false;
 			} else if val Some(e) = f.clauseExpr(0) {
 				self.expr(e, None);
 			}
-			if val Some(c) = f.condition() {
-				val x = self.valueExpr(c, Some<types.Type>(types.Bool));
-				if x.isValid() && !isBoolean(x.typ) {
-					self.error(c.syntax(), `non-bool ${c.syntax().text()} used as condition`);
-				}
-				someBody = self.nilTests(c, true);
-			}
-			if val Some(p) = f.post() {
-				val added = self.narrowNil(self.postNarrowing(f, someBody));
-				self.stmt(p);
-				self.unnarrowNil(added);
-			} else if val Some(e) = f.clauseExpr(2) {
-				self.expr(e, None);
-			}
 		}
+		self.loopEffects(f);
+		if isForVal {
+			// for val P = v: a pattern, tested before each iteration.
+			self.testing = true;
+			self.stmt(must(ast.forInit(f)));
+			self.testing = false;
+		}
+		var body = self.known;
+		var out = self.behind(endless(f));
+		if val Some(c) = f.condition() {
+			val x = self.valueExpr(c, Some<types.Type>(types.Bool));
+			if x.isValid() && !isBoolean(x.typ) {
+				self.error(c.syntax(), `non-bool ${c.syntax().text()} used as condition`);
+			}
+			val w = self.waysOf(c);
+			body = w.yes;
+			out = Some(w.no);
+		}
+		val turn = self.wayOut(f.syntax(), out);
+		self.known = body;
 		if val Some(b) = f.body() {
-			val added = self.narrowNil(someBody);
 			self.block(b);
-			self.unnarrowNil(added);
+			turn.again = common(turn.again, self.behind(self.leaves(b.stmts())));
+		}
+		// The third part runs behind the body.
+		self.known = turn.again ?? self.known;
+		if val Some(p) = f.post() {
+			self.stmt(p);
+		} else if val Some(e) = f.clauseExpr(2) {
+			self.expr(e, None);
+		}
+		self.wayEnds();
+		self.known = turn.out ?? self.known;
+		// (A break lets the iterator go on to its end.)
+		if iterates {
+			self.killNilFar();
 		}
 		self.scope = outer;
 	}
 
-	// rangeClause declares the variables of for x in xs, for i, x in xs.
-	fn rangeClause(&self, f: ast.ForStmt) {
+	// rangeClause declares the variables of for x in xs, for i, x in xs. It
+	// reports whether xs is an iterator.
+	fn rangeClause(&self, f: ast.ForStmt) bool {
 		if val Some(ast.Stmt.Declare(d)) = ast.forInit(f) {
 			val targets = d.targets();
 			val values = d.values();
 			if len(values) != 1 {
-				return;
+				return false;
 			}
 			// The value is `in e`.
 			var over = values[0];
@@ -1658,7 +1657,15 @@ impl Checker {
 				self.rangeFuncBody(f);
 			}
 			// (The iterator runs, before the body and after each turn.)
-			if val _, ok = rt.(*types.Signature); ok {
+			val _, iterates = rt.(*types.Signature);
+			if iterates {
+				// (One that is no Iterator may keep the body, and run it when
+				// the loop is over.)
+				if types.iteratorElem(x.typ).isNone() {
+					if val Some(fb) = f.body() {
+						self.open.push(Giver.Later(fb.syntax()));
+					}
+				}
 				self.killNilFar();
 			}
 			val one = len(targets) == 1;
@@ -1674,7 +1681,9 @@ impl Checker {
 					}
 				}
 			}
+			return iterates;
 		}
+		return false;
 	}
 
 	fn switchStmt(&self, sw: ast.SwitchStmt) {
@@ -2664,11 +2673,16 @@ impl Checker {
 		// What the arms give: whether the match has a value is known
 		// once they are all checked.
 		val ctx = &TailCtx(ret: false, result: hint, any: false, need: false, what: "match arm");
-		val bs = &self.branchStart();
+		// Each arm starts with what is known where its turn comes: the
+		// guards before it have run, and were false (narrow.gl).
+		val before = self.known;
+		var from = before;
+		var out = Option<List<Known>>.None;
 		for arm in m.arms() {
 			val outer = self.scope;
 			self.scope = types.newScope(Some(outer));
 			val savedPaths = self.pathNarrow;
+			self.known = from;
 			if typeofMatch && arm.pattern().isSome() {
 				// match typeof(x): the arms are types; with one, x (or the
 				// path x.f) has it in the arm.
@@ -2726,8 +2740,9 @@ impl Checker {
 			}
 			if val Some(g) = arm.guard() {
 				self.guardExpr(g);
-				// (If it is false the arms behind are tried.)
-				bs.before = copied(self.nilNarrow);
+				val w = self.waysOf(g);
+				from = must(common(Some(from), Some(w.no)));
+				self.known = w.yes;
 				// match typeof(x) of an interface or a type parameter is
 				// one test of x's type, with no arm to go on to when a
 				// guard fails (of a union it is a test for each arm).
@@ -2758,6 +2773,8 @@ impl Checker {
 							}
 						} else if x.mode == Mode.NoValue {
 							self.lackValue(e.syntax(), self.goesExpr(e, true), ctx);
+						} else {
+							ctx.bad = true;
 						}
 					},
 					Statement(s) => {
@@ -2780,9 +2797,13 @@ impl Checker {
 			}
 			self.pathNarrow = savedPaths;
 			self.scope = outer;
-			self.branchNext(bs, self.goesArm(arm, false));
+			out = common(out, self.behind(self.goesArm(arm, true)));
 		}
-		self.branchEnd(bs);
+		self.known = out ?? self.known;
+		if asValue {
+			// (As an operand it may be skipped.)
+			self.known = must(common(Some(before), Some(self.known)));
+		}
 		if typeofMatch && !m.arms().any(a => isWildcardArm(a)) {
 			match members {
 				Some(ms) => for mt in ms {
@@ -2801,6 +2822,9 @@ impl Checker {
 				self.report(ctx);
 			}
 			return value(ctx.result ?? types.Invalid);
+		}
+		if ctx.bad {
+			return invalid();
 		}
 		return noValue();
 	}
