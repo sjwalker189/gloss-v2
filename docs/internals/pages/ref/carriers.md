@@ -42,7 +42,7 @@ The other ten depend on the [path of the package](path-rules.md). The samples of
 | any other of the tree, such as `gloss/std/*` | `GlossPrivate_`, `GlossPrivateMember_`, `GlossFixed_`, `GlossDeclared_`, `GlossDeclaredMember_`, `GlossDeclaredField_`, `GlossOpen_`, `GlossOpaque_`, `GlossDeprecated_` |
 | of a project, such as `acme/kit` | all |
 
-Only a package without `nil` pointers has a `GlossNeedsZero_`. In the others every type has a zero value.
+Only a package without `nil` pointers that is not of the runtime has a `GlossNeedsZero_`. In the others every type has a zero value, or they answer for what they make.
 
 A function gets no `GlossPrivate_` if its name begins with `Test`, `Benchmark`, `Fuzz` or `Example`, because `gloss test` calls it by that name.
 
