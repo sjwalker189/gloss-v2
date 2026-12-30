@@ -194,7 +194,7 @@ Whoever compares messages has to know where each comes from:
 - **Row 11.** The sum of two numbers that are nearly 2^32 bits apart is a number of so many bits. The rounding counts them in 32 bits, finds few, and leaves all of them.
 - **Row 12.** The quotient of the least `i64` by -1 is worked out in 64 bits. In a type with a size it is wrong in the same way.
 - **Row 13.** It is refused, but late and in the words of the back end.
-- **Row 14.** In `x op y` with a comparison only the left operand is without the hint. The right one gets the hint of the whole, unless the left one is typed. It takes a program that is wrong anyway to see it.
+- **Row 14.** In `x op y` with a comparison only the left operand is without the hint. The right one gets the hint of the whole, unless the left one is typed. Among constants it takes a program that is wrong anyway to see it. With a `match` on the right a program that is right is refused: [[2.10]].
 - **The last two rows** have the right message and then a second one. If an argument of `min` or `max` is invalid, the result takes the type of the first argument that is typed or invalid: here "invalid type", which the next operator does not know, and there `u8`.
 
 Two more faults are only of wording. A literal that is too small, `1e-3000000000`, is called "a larger number", and the last digit of a number can depend on the machine, as [above](#how-a-value-is-written).

@@ -692,6 +692,32 @@ The second round, 27 chapters in twelve parts, added these.
 29. A rule stands in one place. When a page is corrected, look for the same
     sentence on the reference pages.
 
+The chapters on types and checking added these.
+
+30. The pseudocode says what is *right*. What the compiler does wrongly is a
+    list of line changes, which the check applies before it compares, as
+    `running/operands/faults.txt` does. Then no reader copies a fault, and
+    every other difference shows. Run the right version over the tree too:
+    it has to refuse no real program.
+31. The input of a test holds no answer. If an outline marks what a name is,
+    the rule for it is untested. The answer comes from the end of the claim:
+    "the bits that a program gets" needs a program that prints them.
+32. A whole decision is one procedure. Rules that are spread over headings
+    are each right and together incomplete. All wording of messages stands
+    in one place, copied from runs.
+33. "No program suffers from it", "it has no influence" and "harmless" are
+    claims. Spend ten minutes on the program that would show the contrary,
+    with a limit of time and memory.
+34. For a limit run the last case that works and the first that fails. For
+    a flag, a passage "while X is looked at" and every form of a statement,
+    say for which node it holds: itself, inside it, through parentheses.
+35. A result that rests on a "no" given meanwhile is not kept. What is
+    emptied on entry is put back on leaving. Both mistakes were made.
+36. Try names in another order, a keyword as a name, a name that begins with
+    a letter outside ASCII, `_`, and a type called `T`.
+37. No check depends on the machine that runs it. A product and a sum in
+    floating point are rounded once on arm64 and twice on amd64.
+
 Start the site's check in the foreground: started with `&` or `nohup` it
 inherits ignored signals. Headless Chrome follows the system's theme, so
 force light and dark, and look at 390 pixels in an iframe.
