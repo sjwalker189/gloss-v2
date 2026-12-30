@@ -378,7 +378,7 @@ Each of these programs would follow a pointer that is `nil` if the checker let i
 | `fn main() { G = Some(&N(v: 1)); if G != None { _ = D(); _ = G.v; } }` | the default value of a field |
 | `fn main() { var p: ?*N = Some(&N(v: 1)); val g = () => { p.wipe(); }; if p != None { g(); _ = p.v; } }` | a method with `&self` on an `Option` |
 | `fn main() { var u: *N \| string = &N(v: 1); val g = () => { u = "s"; true }; if u is *N && g() { val q: *N = u; _ = q.v; } }` | that a union can change between the test and the copy |
-| `fn make() { var p: ?*N = Some(&N(v: 1)); work.send(() => { if p != None { ready.send(1); _ = go.receive(); _ = p.v; } }); _ = ready.receive(); p = None; go.send(1); } fn main() { _ = sync.spawnVoid(make); if val Some(f) = work.receive() { f(); } }` | that a function can wait in another task |
+| `fn make() { var p: ?*N = Some(&N(v: 1)); work.send(() => { if p != None { ready.send(1); _ = pass.receive(); _ = p.v; } }); _ = ready.receive(); p = None; pass.send(1); } fn main() { _ = sync.spawnVoid(make); if val Some(f) = work.receive() { f(); } }` | that a function can wait in another task |
 
 `N` has the fields `v: int` and `next: ?*N`, and `G` is a variable of the package. The others do harm, as their names say:
 
@@ -388,7 +388,7 @@ Each of these programs would follow a pointer that is `nil` if the checker let i
 
 {{code docs/internals/running/stmtscrash.gl gives}}
 
-`W` holds the node `n`, and its method `string` calls `cut(self.n)`. `drop()` sets `G` to `None`, and so does making a `D`. `p.wipe()` empties an `Option`. `ready`, `go` and `work` are channels.
+`W` holds the node `n`, and its method `string` calls `cut(self.n)`. `drop()` sets `G` to `None`, and so does making a `D`. `p.wipe()` empties an `Option`. `ready`, `pass` and `work` are channels.
 
 One more has nothing to do with the rule. In `a.next.v + cutting(a)` the narrowed path is read before the call, for operands are evaluated from left to right. A back end that reads `a.next` after the call follows a pointer to nothing, though the checker was right. [[3.16]] has the order.
 

@@ -191,6 +191,8 @@ unvalued():
         type: basic(Invalid))
 ```
 
+A value that was wrong has been reported. `bad` remembers it, so that the missing value does not get a message of its own.
+
 If all branches leave, nothing was given, and the expression has no value. `val x = if c { return 1; } else { return 2; };` is refused for this reason, though the `x` would never be reached.
 
 Only a `loop` can have a value. A `for` with a condition may run no times, and then nobody has said what its value is.
@@ -274,6 +276,8 @@ armValue(b, t):
             agrees(x, b, t,
                 "match arm")
 ```
+
+The lines with `here.paths` keep [what tests have shown](narrowing.md#arms-blocks-and-labels). `from` is the list with which the next arm begins: it goes along through the guards that were false. `out` is what all arms have in common that come to their end. In an operand nothing may be added, so `before` limits it, as in `ofBlock`.
 
 Whether a `match` has a value is known only at its end. `match n { 1 => save(), _ => stop() }` may stand after `=>` in an arrow function, and gives nothing in any arm, which is right. So `need` is false while the arms are looked at. What gives nothing is put aside by `lack`, and if one arm did give a value, all the others are reported. If they were not, a function could return a pointer that nobody has set. An arm may [leave](ends.md) instead of giving a value.
 
