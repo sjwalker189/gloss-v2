@@ -430,8 +430,7 @@ Here is what a program sees of them, and of two more. Each row is a package `kit
 | --- | --- | --- |
 | `pub fn type_() int { 4 }` | `fn f() int { kit.type_() }` | `undefined: kit.type_` |
 | `fn one(n: int) int { n } fn two(s: string) int { 2 } fn Area = { one, two };` | `fn f() int { kit.area(3) }` | accepted |
-| `pub struct Id { URL: string }` | `fn f() { _ = kit.Id(url: "x"); }` | accepted |
 | `pub fn _id() int { 4 }` | `fn f() int { kit._id() }` | `undefined: kit._id` |
 | `pub fn unit() Result<int, ()> { Err(()) }` | `fn f() { val r: Result<int, ()> = kit.unit(); _ = r; }` | `cannot use kit.unit() (value of type Result<int, struct {}>) as Result<int, ()> value in declaration` |
 
-The second and the third should be refused, since `Area` and `URL` are not `pub`. The last two are not in the table before, for the pseudocode does as the compiler does: a name that has no capital letter cannot be exported in this format, and `()` is not told from the empty struct.
+The second should be refused, since `Area` is not `pub`. The last two are not in the table before, for the pseudocode does as the compiler does: a name that has no capital letter cannot be exported in this format, and `()` is not told from the empty struct.
