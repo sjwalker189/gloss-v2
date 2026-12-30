@@ -509,6 +509,20 @@ impl Unit {
 		}
 	}
 
+	// noteDefaults notes the default values of the fields of st, which sd
+	// declares.
+	fn noteDefaults(&self, st: *types.Struct, sd: ast.StructDecl, file: int) {
+		for fd in sd.fields() {
+			if val Some(dv) = fd.defaultValue() {
+				for name in fd.names() {
+					if val Some(f) = st.field(name.text()) {
+						self.fieldDefaults[f] = (dv, file);
+					}
+				}
+			}
+		}
+	}
+
 	// defaults notes the default values of a struct's fields, and
 	// declares each as a constant or function GlossFieldDefault_T_f for
 	// other packages' constructions of the struct.
@@ -516,11 +530,11 @@ impl Unit {
 		if val Some(n) = sd.name() {
 			if val Some(o) = pkg.scope.lookup(n.text()) {
 				if val st, ok = o.objType().underlying().(*types.Struct); ok {
+					self.noteDefaults(st, sd, file);
 					for fd in sd.fields() {
 						if val Some(dv) = fd.defaultValue() {
 							for name in fd.names() {
 								if val Some(f) = st.field(name.text()) {
-									self.fieldDefaults[f] = (dv, file);
 									val dn = "GlossFieldDefault_" + types.joinNames(n.text(), f.name);
 									if pkg.scope.lookup(dn).isSome() {
 										continue;
@@ -737,16 +751,7 @@ impl Exporter {
 			// A default value's function: return dv.
 			b.file = file;
 			w.e.bool(true);
-			w.e.sync(pkgbits.syncStmts);
-			w.e.code(stmtReturn);
-			b.posOf(dv.syntax());
-			w.e.sync(pkgbits.syncMultiExpr);
-			w.e.bool(false);
-			w.e.len(1);
-			b.convExpr(Some(f.sig.results[0].typ), dv, true);
-			w.e.code(stmtEnd);
-			w.e.sync(pkgbits.syncStmtsEnd);
-			b.pos(dv.syntax().end() - 1);
+			b.returnValue(f.sig.results[0].typ, dv);
 			return w.e.flush();
 		}
 		if val Some(stub) = u.info.defaultStubs.get(f) {
@@ -1090,6 +1095,12 @@ impl B {
 			Declare(d) => self.declare(d),
 			Assign(a) => self.assignStmt(a),
 			IncDec(st) => {
+				if self.ctxCopy.isNone() {
+					if val Some(cv) = self.contextRootVar(must(st.target())) {
+						self.contextAssign(s, cv);
+						return;
+					}
+				}
 				self.w.e.code(stmtIncDec);
 				self.op(if must(st.op()).text() == "++" { opAdd } else { opSub });
 				self.expr(must(st.target()));
@@ -1482,10 +1493,12 @@ impl B {
 
 	fn assignStmt(&self, a: ast.AssignStmt) {
 		// context.f = v: { c := *current(); c.f = v; setContext(&c) }.
-		if self.ctxCopy.isNone() && len(a.targets()) == 1 {
-			if val Some(cv) = self.contextRootVar(a.targets()[0]) {
-				self.contextAssign(a, cv);
-				return;
+		if self.ctxCopy.isNone() {
+			for t in a.targets() {
+				if val Some(cv) = self.contextRootVar(t) {
+					self.contextAssign(ast.Stmt.Assign(a), cv);
+					return;
+				}
 			}
 		}
 		val opTok = must(a.op());
@@ -2846,9 +2859,9 @@ impl B {
 		}
 	}
 
-	// contextAssign writes the assignment a to the context (cv) or a part
-	// of it on a copy, then makes the copy the context.
-	fn contextAssign(&self, a: ast.AssignStmt, cv: *types.Var) {
+	// contextAssign writes a, x = v or x++ of the context (cv) or a part
+	// of it, on a copy, then makes the copy the context.
+	fn contextAssign(&self, a: ast.Stmt, cv: *types.Var) {
 		val at = a.syntax();
 		self.w.e.code(stmtBlock);
 		self.w.e.sync(pkgbits.syncBlockStmt);
@@ -2857,7 +2870,7 @@ impl B {
 		val c = self.newTemp(cv.typ, at);
 		self.defineStmt(c, () => self.currentContext(at));
 		self.ctxCopy = Some(c);
-		self.stmtHoisted(ast.Stmt.Assign(a));
+		self.stmtHoisted(a);
 		self.ctxCopy = None;
 		// Gloss_setContext(&c)
 		val set = must(self.preludeObj("Gloss_setContext")).(*types.Func);
@@ -2921,6 +2934,18 @@ impl B {
 			return;
 		}
 		self.w.e.sync(pkgbits.syncStmts);
+		self.saveContext(at);
+		for s in body.stmts() {
+			self.stmtHoisted(s);
+		}
+		self.unreachableEnd(body);
+		self.w.e.code(stmtEnd);
+		self.w.e.sync(pkgbits.syncStmtsEnd);
+	}
+
+	// saveContext writes the statements that save the context and restore
+	// it when the function returns.
+	fn saveContext(&self, at: cst.Node) {
 		val cur = must(self.preludeObj("Gloss_current")).(*types.Func);
 		val set = must(self.preludeObj("Gloss_setContext")).(*types.Func);
 		val saved = self.newTemp(cur.sig.results[0].typ, at);
@@ -2933,12 +2958,6 @@ impl B {
 			self.useLocal(saved);
 		});
 		self.w.e.bool(false); // no deferAt
-		for s in body.stmts() {
-			self.stmtHoisted(s);
-		}
-		self.unreachableEnd(body);
-		self.w.e.code(stmtEnd);
-		self.w.e.sync(pkgbits.syncStmtsEnd);
 	}
 
 	// unreachableEnd writes panic("unreachable") at the end of a body
@@ -3003,7 +3022,13 @@ impl B {
 	fn assignsContext(&self, n: cst.Node) bool {
 		if n.kind() == cst.NodeKind.AssignStmt {
 			if val Some(ast.Stmt.Assign(a)) = ast.stmt(n) {
-				if len(a.targets()) == 1 && self.contextRootVar(a.targets()[0]).isSome() {
+				if a.targets().any(t => self.contextRootVar(t).isSome()) {
+					return true;
+				}
+			}
+		} else if n.kind() == cst.NodeKind.IncDecStmt {
+			if val Some(ast.Stmt.IncDec(s)) = ast.stmt(n) {
+				if self.contextRootVar(must(s.target())).isSome() {
 					return true;
 				}
 			}
