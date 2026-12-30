@@ -291,6 +291,7 @@ No package of the library, of the user interface or of the compiler has a boxed 
 {{check resolvepage-boxed}}
 | Program | Boxed variants |
 | --- | --- |
+| `callmatch.gl` | `Shape.Both` |
 | `enumrecursive.gl` | `Cond.Not` `Expr.Add` `Expr.Neg` `Prog.Seq` `Stmt.If` `Tree.Node` |
 | `genericvariant.gl` | `Exp.Add` `Exp.Named` |
 | `genericvariant_err.gl` | `Exp.Add` |

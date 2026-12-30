@@ -161,7 +161,7 @@ impl B {
 						Some(Spread(sp)) => elems.push(SpreadElem(spread: true, name: "", value: sp.value())),
 						Some(v) => elems.push(SpreadElem(spread: false, name: givenField(st, must(b.label()).text()), value: Some(v))),
 						// (:x: no expression, but the name's token.)
-						None => elems.push(SpreadElem(spread: false, name: givenField(st, must(b.label()).text()), short: b.label())),
+						None => elems.push(SpreadElem(spread: false, name: givenField(st, must(b.label()).text()), short: b.label(), arg: Some(b.syntax()))),
 					}
 				}
 				self.spreadLit(c.syntax(), t, st, elems);
@@ -203,7 +203,7 @@ impl B {
 					self.w.e.int(i);
 					match a.value() {
 						Some(v) => self.convExpr(Some(f.typ), v, true),
-						None => self.shorthandArg(a.syntax(), must(a.label()), f.typ),
+						None => self.shorthandArg(a.syntax(), a.syntax(), must(a.label()), f.typ),
 					}
 				},
 				None => if val Some(write) = self.fieldDefault(c.syntax(), t, f) {
@@ -601,7 +601,7 @@ impl B {
 		var lists: List<bool>; // positional's lists spread
 		var anySpread = false;
 		var labeled: Map<string, ast.Expr> = {};
-		var shorthand: Map<string, cst.SyntaxToken> = {}; // :a
+		var shorthand: Map<string, Passed> = {}; // :a
 		for a in c.args {
 			match a.value {
 				Some(Spread(s)) => {
@@ -629,7 +629,7 @@ impl B {
 					},
 				},
 				None => if val Some(l) = a.label {
-					shorthand[l.text()] = l;
+					shorthand[l.text()] = a;
 				},
 			}
 		}
@@ -737,8 +737,8 @@ impl B {
 				self.convExpr(Some(p.typ), v, true);
 				continue;
 			}
-			if val Some(t) = shorthand.get(label) ?? shorthand.get(p.name) {
-				self.shorthandArg(c.at, t, p.typ);
+			if val Some(a) = shorthand.get(label) ?? shorthand.get(p.name) {
+				self.shorthandArg(c.at, a.at, must(a.label), p.typ);
 				continue;
 			}
 			if isVoid(p.typ) {
@@ -751,23 +751,70 @@ impl B {
 		self.w.e.bool(hasDots);
 	}
 
-	// shorthandArg writes :a, the variable a, as a value of dst.
-	fn shorthandArg(&self, at: cst.Node, t: cst.SyntaxToken, dst: types.Type) {
+	// shorthandArg writes :a, the variable a, as a value of dst. arg is its
+	// node, and at the one whose place it has.
+	fn shorthandArg(&self, at: cst.Node, arg: cst.Node, t: cst.SyntaxToken, dst: types.Type) {
 		if self.use(t).isNone() {
 			self.fail(at, `the shorthand :${t.text()}, which checking didn't resolve,`);
 		}
-		val o = must(self.use(t));
-		val src = o.objType();
-		if !types.identical(src, dst) {
-			self.convHeader(at, src, dst);
-		}
-		if val v, ok = o.(*types.Var); ok && !isGlobal(v) {
+		if val Some(r) = self.lowered.get(self.tokKey(t)) {
+			if !types.identical(r.typ, dst) {
+				self.convHeader(at, r.typ, dst);
+			}
 			self.w.e.code(exprLocal);
-			self.useLocal(v);
+			self.useLocal(r);
 			return;
 		}
-		self.w.e.code(exprGlobal);
-		self.w.obj(o, nil);
+		val o = must(self.use(t));
+		if val k, ok = o.(*types.Const); ok {
+			// (An untyped one is of the type that it becomes.)
+			var typ = k.typ;
+			if types.isUntyped(typ) {
+				typ = defaultType(typ);
+				if val b, ok = dst.underlying().(*types.Basic); ok && !isTypeParam(dst) && !types.isUntyped(b) {
+					typ = dst;
+				} else if val u, ok = dst.underlying().(*types.Union); ok && !isTypeParam(dst) {
+					typ = u.members[check.constMember(u, k.typ, k.value).expect("a member for the constant")];
+				} else if isTypeParam(dst) {
+					typ = dst;
+				}
+			}
+			self.valueAs(at, Access(typ: typ, write: () => {
+				self.w.e.code(exprConst);
+				self.posOf(at);
+				self.w.typ(typ);
+				self.w.e.value(constantAs(k.value, typ));
+			}), dst);
+			return;
+		}
+		// A generic function: the instance that dst says.
+		if val f, ok = o.(*types.Func); ok && len(f.sig.tparams) > 0 {
+			var targs = self.u.info.instances.get(self.key(arg)).unwrap([]);
+			if len(targs) != len(f.sig.tparams) {
+				self.fail(at, "a generic function's type arguments");
+			}
+			self.w.e.code(exprFuncInst);
+			self.posOf(at);
+			self.funcInst(f, targs);
+			return;
+		}
+		val a = Access(typ: o.objType(), write: () => {
+			if val v, ok = o.(*types.Var); ok && !isGlobal(v) {
+				self.w.e.code(exprLocal);
+				self.useLocal(v);
+				return;
+			}
+			self.w.e.code(exprGlobal);
+			self.w.obj(o, nil);
+		});
+		// A list where an Iterator is expected: Gloss_seqOf(list).
+		if val (Some(el), Some(_)) = (types.iteratorElem(dst), types.listElem(a.typ)) {
+			val f = must(self.preludeObj("Gloss_seqOf")).(*types.Func);
+			val pt = types.Subst(params: f.sig.tparams, args: [el]).apply(f.sig.params[0].typ);
+			self.callGeneric(f, [el], at, [() => self.valueAs(at, a, pt)]);
+			return;
+		}
+		self.valueAs(at, a, dst);
 	}
 
 	// defaultArg writes the default value of parameter i.
@@ -1422,6 +1469,7 @@ struct Called {
 
 // A Passed is an argument of a call: with a name, and no value for :a.
 struct Passed {
+	at: cst.Node,
 	value: ?ast.Expr,
 	label: ?cst.SyntaxToken,
 }
@@ -1437,7 +1485,7 @@ impl Passed {
 }
 
 fn passedArgs(args: List<ast.Arg>) List<Passed> {
-	return args.map(a => Passed(value: a.value(), label: a.label())).collect();
+	return args.map(a => Passed(at: a.syntax(), value: a.value(), label: a.label())).collect();
 }
 
 // convertibleStruct reports whether a struct value of type t converts
@@ -2321,7 +2369,7 @@ impl B {
 		val rhs = must(b.rhs());
 		val result = self.typeOf(ast.Expr.Binary(b));
 		var callee = rhs;
-		var args = [Passed(value: Some(x), label: None)];
+		var args = [Passed(at: x.syntax(), value: Some(x), label: None)];
 		if val Call(c) = rhs {
 			if check.pipedName(c).isSome() {
 				// Checking typed the pipeline, not its call: the call's type
@@ -2389,6 +2437,21 @@ struct SpreadElem {
 	name: string,
 	value: ?ast.Expr,
 	short: ?cst.SyntaxToken, // of :f
+	arg: ?cst.Node,          // :f
+}
+
+// constantAs returns the constant v as one of the type t: 2 as an f64 is a
+// fraction's constant.
+fn constantAs(v: constant.Value, t: types.Type) constant.Value {
+	if val b, ok = t.underlying().(*types.Basic); ok {
+		if b.isFloat() {
+			return constant.toFloat(v);
+		}
+		if b.isInteger() {
+			return constant.toInt(v);
+		}
+	}
+	return v;
 }
 
 // givenField returns the name of st's field that the label name gives a
@@ -2438,7 +2501,7 @@ impl B {
 				val f = must(st.field(e.name));
 				match e.value {
 					Some(v) => self.convExpr(Some(f.typ), v, true),
-					None => self.shorthandArg(at, must(e.short), f.typ),
+					None => self.shorthandArg(at, must(e.arg), must(e.short), f.typ),
 				}
 				srcStructs.push(None);
 			}

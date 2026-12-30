@@ -45,6 +45,7 @@ The tree is not changed. An entry is found by the node or the token that it is a
 | `narrowed` | `NameExpr` `FieldExpr` |
 | `scopes` | `Block` |
 | `extSels` | `FieldExpr` |
+| `several` | `CallExpr` |
 
 `types` has one for [nearly every expression and type](#nodes-without-a-type) and for [some patterns](names.md#patterns), and `implicit` for expressions, and constants in patterns, that are converted. [The next page](names.md) says which names are in `uses` and `defs`. `defaultBodies` and `defaultStubs` have functions as their keys, and `predeclared` has names.
 
@@ -62,7 +63,8 @@ What they say, and who asks:
 | `implicits` | `unified` | the variables that a test makes: in `if v is string` a second `v`, of the type `string`, for the block. [[2.16]] has them |
 | `narrowed` | `unified` | the `?*T` that a name has, where a test has shown that it is not `None`. `types` has `*T` there |
 | `scopes` | | the [scope of a function's body](entries.md#the-scope-of-a-body), by its block |
-| `extSels` | `check` `unified` | the [extension method](extension.md#the-call) that is called, the types for the parameters of its block, and what is done to the receiver |
+| `extSels` | `unified` | the [extension method](extension.md#the-call) that is called, the types for the parameters of its block, and what is done to the receiver |
+| `several` | `unified` | that the results of `g` in this call `f(g())` [are the arguments](../callsch/arguments.md#the-results-of-a-call) of `f` |
 | `defaultBodies` | `check` `unified` | for a [function with a hidden name](hidden.md#what-is-made) its declaration, and the number of its file |
 | `defaultStubs` | `unified` | for a method that [an interface has given](defaults.md#what-impl-i-for-t-adds) the function that it calls, its types, the node of the interface and the file |
 | `predeclared` | `lsp` | the `pub` functions of the package that have the name of [[one of the language => 2.2]], where the name means the latter |
