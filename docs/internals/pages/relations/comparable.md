@@ -23,8 +23,6 @@ part(t, seen, strict):
             if hasEq(p.constraint, seen):
                 return none
             return t
-        if under(p) is Interface:
-            return none
         return part(p.constraint, seen,
             strict)
     u <- under(t)
@@ -69,7 +67,6 @@ firstPart(ts, seen, strict):
 
 ```pseudo | x
 hasEq(c, seen):
-    if c = basic(Invalid): return true
     if param(c): return false
     u <- under(c)
     if u is not Interface:

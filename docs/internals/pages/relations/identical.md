@@ -52,8 +52,8 @@ identical(x, y):
         return a.value = b.value
             and identical(a.typ, b.typ)
     if a is Named and b is Named:
-        return (a.origin ?? a)
-                = (b.origin ?? b)
+        return a.origin /= none
+            and a.origin = b.origin
             and same(a.targs, b.targs)
     return false
 ```
@@ -95,7 +95,6 @@ norm(name):
     while r < len(n) and n[r] >= "A"
             and n[r] <= "Z":
         r <- r + 1
-    if r = 0: return n
     if r > 1 and r < len(n)
             and n[r] >= "a"
             and n[r] <= "z":

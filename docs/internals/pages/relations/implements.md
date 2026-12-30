@@ -106,8 +106,7 @@ ownMethods(b):
 
 ```pseudo | x
 methodFor(v, m):
-    if m.goName /= ""
-            and m.goName /= m.name:
+    if m.goName /= "":
         r <- method(v, m.goName)
         if r /= none
                 and sameName(r.method, m):
@@ -159,7 +158,7 @@ sameName(h, m):
     return marked(h) = marked(m)
 
 asDeclared(m):
-    return m.pkg /= none and m.pkg.gloss
+    return m.pkg /= none
         and not goNamedPath(m.pkg.path)
         and not startsWith(m.name,
             "Gloss_")

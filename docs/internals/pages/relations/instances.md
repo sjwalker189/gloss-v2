@@ -11,7 +11,7 @@ apply(s, t):
         return argument(s, t) ?? t
     if t is Named:
         if t.targs = []: return t
-        return instance(t.origin ?? t,
+        return instance(t.origin,
             applyAll(s, t.targs))
     if t is Pointer:
         return Pointer(

@@ -39,8 +39,7 @@ assignable(v, t):
             return ok
     -- 7
     p <- optionPointer(t)
-    if p /= none and vu is Pointer
-            and not param(v)
+    if p /= none and not param(v)
             and assignable(v, p) = ok:
         return ok
     -- 8
@@ -79,22 +78,15 @@ allUnder(p, u):
 optionPointer(t):
     if not core(t, "Option"):
         return none
-    u <- under(t)
-    if u is not Enum: return none
-    s <- first(w for w in u.variants
-        if w.name = "Some")
-    if s = none or len(s.fields) /= 1:
+    n <- unalias(t)
+    if n.targs = []: return none
+    if under(n.targs[0]) is not Pointer:
         return none
-    p <- s.fields[0].typ
-    if under(p) is not Pointer:
-        return none
-    return p
+    return n.targs[0]
 
 core(t, name):
     n <- unalias(t)
-    if n is not Named: return false
-    n <- n.origin ?? n
-    return n.name = name
+    return n is Named and n.name = name
         and n.pkg /= none
         and n.pkg.path in
             ["gloss/prelude",

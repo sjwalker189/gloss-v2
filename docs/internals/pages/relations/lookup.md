@@ -65,8 +65,7 @@ exactOf(n, name, via):
         m <- ms[0]
         if m.pkg /= current
                 and m.pkg /= none
-                and (not m.pkg.gloss
-                or basePath(m.pkg.path)):
+                and basePath(m.pkg.path):
             f <- pubField(under(n), name,
                 0)
             if f /= none:
