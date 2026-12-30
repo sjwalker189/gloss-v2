@@ -1,0 +1,908 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// What the pseudocode of the pages on expressions takes from elsewhere: the
+// parts of a node, the relations between types (chapters 2.3 to 2.5), the
+// arithmetic of constants (2.9), what a name means (2.2), and what an
+// expression is that another chapter is about. For the last two the
+// compiler's own record is asked, and for nothing else.
+
+import std.cmd.glossc.ast;
+import std.cmd.glossc.check;
+import std.cmd.glossc.cst;
+import std.cmd.glossc.internal.go.constant;
+import std.cmd.glossc.internal.go.token;
+import std.cmd.glossc.syntax;
+import std.cmd.glossc.types;
+import std.fmt;
+import std.text;
+
+// A World is a package as the compiler has checked it.
+struct World {
+	path: string,
+	pkg: *types.Package,
+	files: List<*check.File>,
+	info: check.Info,
+	diags: List<check.Diagnostic>,
+	prelude: ?*types.Package,
+	params: Map<*types.Var, bool>,
+	file: int = 0, // the file that is looked at
+	results: ?List<*types.Var> = None, // of the function around, if they are known
+	storing: ?cst.Node = None, // the target of the assignment that is looked at
+}
+
+impl World {
+	fn key(&self, n: cst.Node) check.NodeKey {
+		return check.nodeKey(self.file, n);
+	}
+
+	fn use(&self, t: cst.SyntaxToken) ?types.Object {
+		return self.info.uses.get(check.tokenKey(self.file, t));
+	}
+
+	fn typ(&self, n: cst.Node) ?check.TypeAndMode {
+		return self.info.types.get(self.key(n));
+	}
+
+	// armType is the type that a path of fields has in an arm of match
+	// typeof(PATH) that names one type (2.16).
+	fn armType(&self, n: cst.Node) ?types.Type {
+		val path = n.text().trim();
+		if !path.contains(".") {
+			return None;
+		}
+		var at = n;
+		for val Some(up) = at.parent() {
+			if up.kind() == cst.NodeKind.MatchArm {
+				if val Some(Match(m)) = up.parent().andThen(p => ast.expr(p)) {
+					if m.subject().map(s => s.syntax().text().trim() == `typeof(${path})`).unwrap(false) {
+						val arm = m.arms().find(a => a.syntax().id() == up.id())?;
+						val pt = arm.pattern()?;
+						val tm = self.typ(pt.syntax())?;
+						return if tm.mode == check.Mode.TypeExpr { Some(tm.typ) } else { None };
+					}
+				}
+			}
+			at = up;
+		}
+		return None;
+	}
+}
+
+struct Converted {
+	kind: string,
+	from: types.Type,
+	to: types.Type,
+}
+
+struct Message {
+	at: int,
+	name: string,
+	msg: string,
+}
+
+// An Outside is an expression that another chapter is about, met with what
+// was expected of it.
+struct Outside {
+	e: ast.Expr,
+	hint: ?types.Type,
+	called: bool,
+}
+
+// Found is what the pages' program leaves behind.
+struct Found {
+	types: Map<check.NodeKey, Val> = {},
+	order: List<(check.NodeKey, cst.Node)> = [],
+	conversions: Map<check.NodeKey, Converted> = {},
+	variants: Map<check.NodeKey, (types.Type, string)> = {},
+	messages: List<Message> = [],
+	outside: List<Outside> = [],
+	foreign: string = "", // why the compiler's answer cannot be compared
+}
+
+// hostArity are the functions that the pages take from elsewhere, and how
+// many arguments each takes; -1 is any number.
+const hostArity: Map<string, int> = {
+	// The notation.
+	"len": 1, "text": 1, "startsWith": 2, "contains": 2, "digits": 1, "code": 1, "say": -1, "error": -1, "note": 2, "convert": 4, "chosenVariant": 3,
+	"typed": 1, "modeOf": 1, "stored": 1, "braceAfter": 1, "path": 1, "operand": 1, "local": 1, "basic": 1,
+	// Types.
+	"identical": 2, "assignable": 2, "default": 1, "untyped": 1, "under": 1, "unalias": 1, "param": 1, "members": 1, "isMember": 2, "withoutEq": 1, "noZero": 1, "lookup": 2, "findMethod": 2, "fieldNamed": 2,
+	"optionPointer": 1, "isOption": 1, "isResult": 1, "optionOf": 1, "iterated": 1, "carrier": 1, "static": 2, "instance": 2, "byPointer": 2, "withReceiver": 2, "ofParams": 1, "constructor": 2, "opaqueIn": 1, "empty": 1, "open": 1,
+	"corePath": 1, "basePath": 1, "goNamedPath": 1,
+	// Constants.
+	"valueOf": 1, "formOf": 1, "fits": 2, "member": 3, "calc": 4, "turned": 3, "inverted": 1, "whole": 1, "zero": 1, "negative": 1, "count": 1, "limit": 2,
+	// Names, and other chapters.
+	"find": 2, "findName": 1, "exported": 2, "isParam": 1, "isLocal": 1, "constParam": 1, "collection": 1, "builtIn": 1, "typeOf": 1, "narrowed": 1, "armType": 1, "piped": 1, "elsewhere": 3, "added": 3, "addedChanges": 2, "ofGeneric": 4,
+};
+
+fn kindOf(v: Val) string {
+	return match v {
+		Of(t) => kindName(t),
+		Var(_) => "Var",
+		Func(_) => "Func",
+		Rec(r) => r.kind,
+		Node(n) => fmt.sprint(n.kind()).trimPrefix("NodeKind."),
+		Object(o) => match typeof(o) {
+			*types.Const => "Const",
+			*types.TypeName => "TypeName",
+			*types.Builtin => "Builtin",
+			*types.PkgName => "PkgName",
+			*types.OverloadSet => "OverloadSet",
+			_ => "?",
+		},
+		_ => "?",
+	};
+}
+
+fn objectVal(o: ?types.Object) Val {
+	return match o {
+		Some(o) => match typeof(o) {
+			*types.Var => Val.Var(o),
+			*types.Func => Val.Func(o),
+			_ => Val.Object(o),
+		},
+		None => Val.Absent,
+	};
+}
+
+fn objectField(o: types.Object, name: string) ?Val {
+	if name == "name" {
+		return Some(Val.Text(o.objName()));
+	}
+	if name == "pub" {
+		return Some(Val.Truth(o.isPub()));
+	}
+	if name == "pkg" {
+		return Some(packageVal(o.objPkg()));
+	}
+	return match typeof(o) {
+		*types.Const => match name {
+			"typ" => Some(Val.Of(o.typ)),
+			"value" => Some(knownVal(o.value)),
+			_ => None,
+		},
+		*types.TypeName => if name == "typ" { Some(Val.Of(o.objType())) } else { None },
+		*types.PkgName => if name == "imported" { Some(Val.Package(o.imported)) } else { None },
+		_ => None,
+	};
+}
+
+fn knownVal(v: constant.Value) Val {
+	return if v == nil { Val.Absent } else { Val.Known(v) };
+}
+
+fn operandField(name: string) ?Val {
+	return match name {
+		"type" => Some(Val.Of(types.Invalid)),
+		"const" | "object" => Some(Val.Absent),
+		"readonly" | "inParam" => Some(Val.Truth(false)),
+		_ => None,
+	};
+}
+
+fn exprVal(e: ?ast.Expr) Val {
+	return match e {
+		Some(e) => Val.Node(e.syntax()),
+		None => Val.Absent,
+	};
+}
+
+fn exprVals(es: List<ast.Expr>) Val {
+	return items(es.map(e => Val.Node(e.syntax())).collect());
+}
+
+fn tokenVal(t: ?cst.SyntaxToken) Val {
+	return match t {
+		Some(t) => Val.Token(t),
+		None => Val.Absent,
+	};
+}
+
+fn typeRefVal(t: ?ast.TypeRef) Val {
+	return match t {
+		Some(t) => Val.Node(t.syntax()),
+		None => Val.Absent,
+	};
+}
+
+// nodeField is a part of a node, by the name of the view's function (R.2).
+fn nodeField(n: cst.Node, name: string) ?Val {
+	if name == "parent" {
+		return Some(match n.parent() {
+			Some(p) => Val.Node(p),
+			None => Val.Absent,
+		});
+	}
+	if name == "hasColon" {
+		return Some(Val.Truth(n.hasToken(syntax.TokenKind.Colon)));
+	}
+	if n.kind() == cst.NodeKind.ObjectEntry {
+		val en = match n.parent().andThen(p => ast.expr(p)) {
+			Some(Object(o)) => o.entries().find(en => en.syntax().id() == n.id())?,
+			_ => return None,
+		};
+		return match name {
+			"label" => Some(tokenVal(en.label())),
+			"key" => Some(exprVal(en.key())),
+			"value" => Some(exprVal(en.value())),
+			"isSpread" => Some(Val.Truth(en.isSpread())),
+			_ => None,
+		};
+	}
+	val e = match ast.expr(n) {
+		Some(e) => e,
+		None => return None,
+	};
+	return match (e, name) {
+		(Literal(l), "kind") => Some(Val.Symbol(fmt.sprint(l.kind()).trimPrefix("TokenKind."))),
+		(Name(x), "name") => Some(tokenVal(x.name())),
+		(Paren(p), "inner") => Some(exprVal(p.inner())),
+		(Tuple(t), "elements") => Some(exprVals(t.elements())),
+		(List(l), "elements") => Some(exprVals(l.elements())),
+		(Template(t), "values") => Some(exprVals(t.values())),
+		(Prefix(p), "op") => Some(tokenVal(p.op())),
+		(Prefix(p), "operand") => Some(exprVal(p.operand())),
+		(Binary(b), "op") => Some(tokenVal(b.op())),
+		(Binary(b), "lhs") => Some(exprVal(b.lhs())),
+		(Binary(b), "rhs") => Some(exprVal(b.rhs())),
+		(Is(i), "value") => Some(exprVal(i.value())),
+		(Is(i), "typ") => Some(typeRefVal(i.typ())),
+		(Assert(a), "value") => Some(exprVal(a.value())),
+		(Assert(a), "typ") => Some(typeRefVal(a.typ())),
+		(Try(t), "value") => Some(exprVal(t.value())),
+		(Spread(s), "value") => Some(exprVal(s.value())),
+		(Todo(t), "message") => Some(exprVal(t.message())),
+		(Index(i), "base") => Some(exprVal(i.base())),
+		(Index(i), "index") => Some(exprVal(i.index())),
+		(Slice(s), "base") => Some(exprVal(s.base())),
+		(Slice(s), "low") => Some(exprVal(s.low())),
+		(Slice(s), "high") => Some(exprVal(s.high())),
+		(Slice(s), "max") => Some(exprVal(s.max())),
+		(Slice(s), "isFull") => Some(Val.Truth(s.isFull())),
+		(Field(f), "base") => Some(exprVal(f.base())),
+		(Field(f), "field") => Some(tokenVal(f.field())),
+		(Field(f), "isOptional") => Some(Val.Truth(f.isOptional())),
+		(Object(o), "entries") => Some(items(o.entries().map(en => Val.Node(en.syntax())).collect())),
+		_ => None,
+	};
+}
+
+fn selectionVal(s: types.Selection) Val {
+	return match s {
+		FieldSel(f, via) => Val.Rec(&Rec(kind: "Field", fields: [("field", Val.Var(f)), ("pointer", Val.Truth(via))])),
+		MethodSel(m, via) => Val.Rec(&Rec(kind: "Method", fields: [("method", Val.Func(m)), ("pointer", Val.Truth(via))])),
+		NoSel => Val.Absent,
+	};
+}
+
+fn said(r: Result<void, string>) Val {
+	return match r {
+		Ok(_) => Val.Fine,
+		Err(e) => Val.Text(e),
+	};
+}
+
+impl Run {
+	fn typeAt(&self, name: string, args: List<Val>, i: int) types.Type {
+		if val Of(t) = args[i] {
+			return t;
+		}
+		_ = self.fail(`${name}(${text.join(args.map(a => self.shown(a)), ", ")}): argument ${i + 1} is no type`);
+		return types.Invalid;
+	}
+
+	fn textAt(&self, name: string, args: List<Val>, i: int) string {
+		return match args[i] {
+			Text(s) => s,
+			Token(t) => t.text(),
+			_ => {
+				_ = self.fail(`${name}: argument ${i + 1} is no text`);
+				""
+			},
+		};
+	}
+
+	fn nodeAt(&self, name: string, args: List<Val>, i: int) cst.Node {
+		if val Node(n) = args[i] {
+			return n;
+		}
+		_ = self.fail(`${name}: argument ${i + 1} is no node, but ${self.shown(args[i])}`);
+		return self.world.files[0].root.syntax();
+	}
+
+	fn knownAt(&self, name: string, args: List<Val>, i: int) constant.Value {
+		if val Known(v) = args[i] {
+			return v;
+		}
+		_ = self.fail(`${name}: argument ${i + 1} is no constant's value`);
+		return constant.makeInt64(0);
+	}
+
+	// tokenOf is the name that a node or a token is.
+	fn tokenOf(&self, v: Val) ?cst.SyntaxToken {
+		return match v {
+			Token(t) => Some(t),
+			Node(n) => match ast.expr(n) {
+				Some(Name(x)) => x.name(),
+				_ => None,
+			},
+			_ => None,
+		};
+	}
+
+	// filled is the message or the text NAME with its holes filled.
+	fn filled(&self, name: string, args: List<Val>) string {
+		var out = match self.messages.get(name) {
+			Some(m) => m,
+			None => {
+				_ = self.fail(`the page on messages has no "${name}"`);
+				return "";
+			},
+		};
+		for i, a in args {
+			val hole = `‹${i + 1}›`;
+			if !out.contains(hole) && name != "nil as a pointer" && name != "cannot use" {
+				_ = self.fail(`"${name}" has no ${hole}`);
+			}
+			out = out.replace(hole, match a {
+				Node(n) => n.text().trim(),
+				Token(t) => t.text(),
+				Of(t) => t.string(),
+				Text(s) => s,
+				Num(n) => fmt.sprint(n),
+				Known(v) => v.string(),
+				Package(p) => p.name,
+				_ => {
+					_ = self.fail(`"${name}" is given ${self.shown(a)}`);
+					""
+				},
+			});
+		}
+		if out.contains("‹") {
+			_ = self.fail(`"${name}" has holes left: ${out}`);
+		}
+		return text.join(out.words(), " ");
+	}
+
+	fn error(&self, at: Val, name: string, args: List<Val>) Val {
+		val off = match at {
+			Node(n) => int(n.start()),
+			Token(t) => int(t.start()),
+			_ => {
+				_ = self.fail(`"${name}" has no place`);
+				0
+			},
+		};
+		val msg = self.filled(name, args);
+		// (This one is not said twice of one place.)
+		if name == "nil of no type" && self.found.messages.last().map(m => m.at == off && m.msg == msg).unwrap(false) {
+			return self.call("invalid", []);
+		}
+		self.found.messages.push(Message(at: off, name: name, msg: msg));
+		return self.call("invalid", []);
+	}
+
+	fn describe(&self, x: Rec) string {
+		val get = (n: string) => x.fields.find(f => f.0 == n).map(f => f.1) ?? operandField(n) ?? Val.Absent;
+		val t = if val Of(t) = get("type") { t } else { types.Invalid };
+		val mode = if val Symbol(m) = get("mode") { m } else { "" };
+		if types.isUntyped(t) {
+			return t.string() + " constant";
+		}
+		return (if mode == "Constant" { "constant" } else if mode == "Variable" { "variable" } else { "value" }) + " of type " + t.string();
+	}
+
+	// given is what the compiler has on record for an expression that these
+	// pages are not about.
+	fn given(&self, n: cst.Node) Val {
+		return match self.world.typ(n) {
+			Some(tm) => Val.Rec(&Rec(kind: "Operand", fields: [("mode", Val.Symbol(fmt.sprint(tm.mode).trimPrefix("Mode."))), ("type", Val.Of(tm.typ)), ("const", match tm.val {
+				Some(v) => knownVal(v),
+				None => Val.Absent,
+			})])),
+			None => self.call("invalid", []),
+		};
+	}
+
+	fn hintAt(&self, v: Val) ?types.Type {
+		return if val Of(t) = v { Some(t) } else { None };
+	}
+
+	fn carrierOf(&self, t: types.Type) ?types.Type {
+		if val pt, ok = t.(*types.Pointer); ok {
+			return match typeof(pt.elem.underlying()) {
+				*types.Slice | *types.MapType => self.carrierOf(pt.elem).map(c => {
+					val p: types.Type = &types.Pointer(elem: c);
+					return p;
+				}),
+				_ => None,
+			};
+		}
+		val p = self.world.prelude?;
+		val u = t.underlying();
+		return match typeof(u) {
+			*types.Slice => p.scope.lookup("List").map(o => types.instantiate(o.objType(), [u.elem])),
+			*types.MapType => p.scope.lookup("Map").map(o => types.instantiate(o.objType(), [u.key, u.elem])),
+			*types.Basic => p.scope.lookup(types.preludeTypeName(u)?).map(o => o.objType()),
+			_ => None,
+		};
+	}
+
+	fn staticOf(&self, t: types.Type, name: string) ?*types.Func {
+		val n = match typeof(types.unalias(t)) {
+			*types.Named => types.unalias(t).(*types.Named),
+			_ => return None,
+		};
+		val at = (n.origin ?? n).obj;
+		val p = at.pkg?;
+		val here = p == self.world.pkg;
+		var o = p.scope.lookup(check.staticFuncName(at.name, name, true));
+		if o.isNone() && here {
+			o = p.scope.lookup(check.staticFuncName(at.name, name, false));
+		}
+		if val Some(f) = o {
+			if val f, ok = f.(*types.Func); ok {
+				return Some(f);
+			}
+		}
+		return None;
+	}
+
+	fn builtin(&self, name: string, args: List<Val>) Val {
+		val typ = (i: int) => self.typeAt(name, args, i);
+		val txt = (i: int) => self.textAt(name, args, i);
+		val node = (i: int) => self.nodeAt(name, args, i);
+		val known = (i: int) => self.knownAt(name, args, i);
+		val maybe = (t: ?types.Type) => match t {
+			Some(t) => Val.Of(t),
+			None => Val.Absent,
+		};
+		match name {
+			// The notation.
+			"len" => match args[0] {
+				Items(l) => return Val.Num(len(l.items)),
+				Text(s) => return Val.Num(len(s)),
+				_ => {},
+			},
+			"text" => match args[0] {
+				Of(x) => return Val.Text(x.string()),
+				Num(n) => return Val.Text(fmt.sprint(n)),
+				_ => {},
+			},
+			"startsWith" => return Val.Truth(txt(0).startsWith(txt(1))),
+			"contains" => return Val.Truth(txt(0).contains(txt(1))),
+			"digits" => {
+				val s = txt(0);
+				return if s != "" && s.trimStartChars("0123456789") == "" { Val.Num(int.parse(s).unwrap(1 << 40)) } else { Val.Absent };
+			},
+			"code" => match args[0] {
+				Node(n) => return Val.Text(n.text().trim()),
+				Token(t) => return Val.Text(t.text()),
+				_ => {},
+			},
+			"say" => return Val.Text(self.filled(txt(0), args[1:])),
+			"error" => return self.error(args[0], txt(1), args[2:]),
+			"note" => {
+				val n = node(0);
+				val k = self.world.key(n);
+				if self.found.types.get(k).isNone() {
+					self.found.order.push((k, n));
+				}
+				self.found.types[k] = args[1];
+				return Val.Absent;
+			},
+			"convert" => if val Symbol(kind) = args[1] {
+				self.found.conversions[self.world.key(node(0))] = Converted(kind: kind, from: typ(2), to: typ(3));
+				return Val.Absent;
+			},
+			"chosenVariant" => if val Variant(v) = args[2] {
+				self.found.variants[self.world.key(node(0))] = (typ(1), v.name);
+				return Val.Absent;
+			},
+			"typed" => return self.field(self.noted(node(0)), "type"),
+			"modeOf" => return self.field(self.noted(node(0)), "mode"),
+			"stored" => return Val.Truth(match self.world.storing {
+				Some(n) => n.id() == node(0).id(),
+				None => false,
+			}),
+			"braceAfter" => return Val.Truth(self.world.files[self.world.file].src[int(node(0).end()):].trimStart().startsWith("{")),
+			"path" => return match pathOf(ast.expr(node(0))) {
+				Some(p) => Val.Text(p),
+				None => Val.Absent,
+			},
+			"operand" => if val Rec(r) = args[0] {
+				return Val.Text(self.describe(*r));
+			},
+			"local" => return Val.Text(typ(0).string().replace(self.world.pkg.name + ".", "")),
+			"basic" => if val Symbol(s) = args[0] {
+				if s == "Invalid" {
+					return Val.Of(types.Invalid);
+				}
+				if val Some(b) = basics.find(b => basicName(b.kind) == s) {
+					return Val.Of(b);
+				}
+			},
+			// Types.
+			"identical" => return Val.Truth(types.identical(typ(0), typ(1))),
+			"assignable" => return said(types.assignable(typ(0), typ(1))),
+			"default" => return Val.Of(types.defaultType(typ(0))),
+			"untyped" => return Val.Truth(types.isUntyped(typ(0))),
+			"under" => return Val.Of(typ(0).underlying()),
+			"unalias" => return Val.Of(types.unalias(typ(0))),
+			"param" => return Val.Truth(types.isTypeParam(typ(0))),
+			"members" => return typeItems(setMembers(typ(0))),
+			"isMember" => {
+				if val u, ok = typ(1).(*types.Union); ok {
+					return Val.Truth(u.members.any(m => types.identical(m, typ(0))));
+				}
+			},
+			"withoutEq" => return maybe(types.withoutEq(typ(0))),
+			"noZero" => return Val.Truth(types.hasNoZero(typ(0))),
+			"lookup" => return selectionVal(types.lookup(typ(0), txt(1))),
+			"findMethod" => return match types.methodOf(typ(0), txt(1)) {
+				Some(m) => selectionVal(types.Selection.MethodSel(m, false)),
+				None => Val.Absent,
+			},
+			"fieldNamed" => {
+				if val s, ok = typ(0).(*types.Struct); ok {
+					return match s.field(txt(1)) {
+						Some(f) => Val.Var(f),
+						None => Val.Absent,
+					};
+				}
+			},
+			"optionPointer" => return maybe(types.optionPointerElem(typ(0))),
+			"isOption" => return Val.Truth(types.isOption(typ(0))),
+			"isResult" => return Val.Truth(types.isResult(typ(0))),
+			"optionOf" => return maybe(self.world.prelude.andThen(p => p.scope.lookup("Option")).map(o => types.instantiate(o.objType(), [typ(0)])) ?? Some(types.Invalid)),
+			"iterated" => return maybe(types.iteratorElem(typ(0))),
+			"carrier" => return maybe(self.carrierOf(typ(0))),
+			"static" => return match args[0] {
+				Of(t) => match self.staticOf(t, txt(1)) {
+					Some(f) => Val.Func(f),
+					None => Val.Absent,
+				},
+				_ => Val.Absent,
+			},
+			"instance" => {
+				if val s, ok = typ(0).(*types.Signature); ok {
+					val targs = self.typesOf(args[1]);
+					val out = types.Subst(params: s.tparams.take(len(targs)).collect(), args: targs).signature(s);
+					out.tparams = s.tparams.skip(len(targs)).collect();
+					return Val.Of(out);
+				}
+			},
+			"byPointer" => if val Func(m) = args[1] {
+				return Val.Truth(methodReach(typ(0), m, 0) != 0);
+			},
+			"withReceiver" => if val Func(m) = args[1] {
+				return Val.Of(&types.Signature(tparams: m.sig.tparams, params: [&types.Var(name: "", typ: typ(0))].concat(m.sig.params), results: m.sig.results, variadic: m.sig.variadic, given: m.sig.given));
+			},
+			"ofParams" => return Val.Of(ofParams(typ(0)).0),
+			"constructor" => if val Variant(v) = args[1] {
+				val t, tps = ofParams(typ(0));
+				return Val.Of(&types.Signature(tparams: tps, params: v.fields.map(f => &types.Var(name: f.name, typ: f.typ, pkg: f.pkg, hasDefault: true)).collect(), results: [&types.Var(name: "", typ: t)]));
+			},
+			"opaqueIn" => {
+				if val n, ok = types.unalias(typ(0)).(*types.Named); ok {
+					if val Some(p) = n.obj.pkg {
+						if p != self.world.pkg && p.opaque[n.obj.name] {
+							return Val.Package(p);
+						}
+					}
+				}
+				return Val.Absent;
+			},
+			"empty" => return Val.Truth(isEmpty(typ(0))),
+			"open" => return Val.Truth(false),
+			"corePath" => return Val.Truth(types.isCorePkg(txt(0))),
+			"basePath" => return Val.Truth(types.isBasePkg(txt(0))),
+			"goNamedPath" => return Val.Truth(types.isGoNamedPkg(txt(0)) || types.isRuntimeLayer(txt(0))),
+			// Constants.
+			"valueOf" => return literalValue(node(0)),
+			"formOf" => return Val.Symbol(match known(0).kind() {
+				constant.Bool => "Truth",
+				constant.String => "Text",
+				constant.Int => "Whole",
+				constant.Float => "Fraction",
+				_ => "Lost",
+			}),
+			"fits" => {
+				if val b, ok = typ(1).(*types.Basic); ok {
+					return said(fits(known(0), b));
+				}
+			},
+			"member" => {
+				if val u, ok = typ(0).(*types.Union); ok {
+					return match check.constMember(u, typ(1), known(2)) {
+						Some(i) => Val.Num(i),
+						None => Val.Absent,
+					};
+				}
+			},
+			"calc" => if val Truth(whole) = args[3] {
+				return knownVal(calculated(txt(0), known(1), known(2), whole));
+			},
+			"turned" => {
+				val op = match txt(0) {
+					"-" => token.SUB,
+					"+" => token.ADD,
+					"!" => token.NOT,
+					_ => token.XOR,
+				};
+				return knownVal(constant.unaryOp(op, known(1), if op == token.NOT { 0 } else { unsignedBits(typ(2)) }));
+			},
+			"inverted" => return knownVal(constant.unaryOp(token.XOR, constant.toInt(known(0)), 0)),
+			"whole" => return Val.Truth(constant.toInt(known(0)).kind() == constant.Int),
+			"zero" => return Val.Truth(constant.sign(known(0)) == 0),
+			"negative" => return Val.Truth(constant.sign(known(0)) < 0),
+			"count" => {
+				val n, exact = constant.uint64Val(constant.toInt(known(0)));
+				return if exact { Val.Num(int(min(n, 1 << 40))) } else { Val.Absent };
+			},
+			"limit" => {
+				if val b, ok = typ(0).(*types.Basic); ok {
+					return match limitOf(b, txt(1)) {
+						Some(v) => knownVal(v),
+						None => Val.Absent,
+					};
+				}
+			},
+			// Names, and other chapters.
+			"find" | "findName" => return objectVal(self.tokenOf(args[0]).andThen(t => self.world.use(t))),
+			"exported" => if val Package(p) = args[0] {
+				return objectVal(p.scope.lookup(txt(1)));
+			},
+			"isParam" => if val Var(v) = args[0] {
+				return Val.Truth(self.world.params[v]);
+			},
+			"isLocal" => if val Object(o) = args[0] {
+				return Val.Truth(o.objPkg().map(p => p == self.world.pkg && !same(objectVal(p.scope.lookup(o.objName())), args[0])).unwrap(false));
+			},
+			"constParam" => {
+				if val Object(o) = args[0] {
+					if val tn, ok = o.(*types.TypeName); ok {
+						if val tp, isParam = tn.objType().(*types.TypeParam); isParam {
+							return maybe(tp.constOf);
+						}
+					}
+				}
+				return Val.Absent;
+			},
+			"collection" => return Val.Truth(if val Object(o) = args[0] { types.isCollectionName(o) } else { false }),
+			"builtIn" => return maybe(types.universeScope().lookup(txt(0)).map(o => o.objType())),
+			"typeOf" => return maybe(self.world.typ(node(0)).map(tm => tm.typ) ?? Some(types.Invalid)),
+			"narrowed" => return maybe(self.world.info.narrowed.get(self.world.key(node(0))).andThen(t => types.optionPointerElem(t))),
+			"armType" => return maybe(self.world.armType(node(0))),
+			"piped" => return self.given(node(0)),
+			"elsewhere" => {
+				self.found.outside.push(Outside(e: ast.expr(node(0)).expect("an expression"), hint: self.hintAt(args[1]), called: if val Truth(b) = args[2] { b } else { false }));
+				return self.given(node(0));
+			},
+			"added" => return if self.world.info.extSels.get(self.world.key(node(0))).isSome() { self.given(node(0)) } else { Val.Absent },
+			"addedChanges" => return Val.Truth(false),
+			"ofGeneric" => {
+				var n = node(2);
+				self.found.types[self.world.key(n)] = self.given(n);
+				for n.kind() == cst.NodeKind.ParenExpr {
+					match n.children().first() {
+						Some(c) => n = c,
+						None => break,
+					}
+				}
+				self.found.types[self.world.key(n)] = self.given(n);
+				return Val.Absent;
+			},
+			_ => {},
+		}
+		return self.fail(`${name}(${text.join(args.map(a => self.shown(a)), ", ")}) means nothing`);
+	}
+
+	fn noted(&self, n: cst.Node) Val {
+		return self.found.types.get(self.world.key(n)) ?? self.call("invalid", []);
+	}
+}
+
+// pathOf is the text of a name, or of fields of one.
+fn pathOf(e: ?ast.Expr) ?string {
+	return match e? {
+		Name(n) => n.name().map(t => t.text()),
+		Field(f) => if f.isOptional() { None } else { pathOf(f.base()).andThen(b => f.field().map(t => b + "." + t.text())) },
+		Paren(p) => pathOf(p.inner()),
+		_ => None,
+	};
+}
+
+fn setMembers(c: types.Type) List<types.Type> {
+	val u = c.underlying();
+	match typeof(u) {
+		*types.Union => return u.members,
+		*types.Interface => return u.terms.map(t => t.typ).collect().concat(u.embeddeds.flatMap(e => setMembers(e)).collect()),
+		_ => {},
+	}
+	return if c != types.Invalid && !types.isTypeParam(c) { [c] } else { [] };
+}
+
+// ofParams is an enum with its own type parameters for arguments, if it is
+// generic and has none.
+fn ofParams(t: types.Type) (types.Type, List<*types.TypeParam>) {
+	if val n, ok = types.unalias(t).(*types.Named); ok && len(n.tparams) > 0 && len(n.targs) == 0 {
+		return (types.instantiate(n, n.tparams.map(p => {
+			val a: types.Type = p;
+			return a;
+		}).collect()), n.tparams);
+	}
+	return (t, []);
+}
+
+fn isEmpty(t: types.Type) bool {
+	if types.isTypeParam(t) {
+		return false;
+	}
+	val u = t.underlying();
+	return match typeof(u) {
+		*types.Struct => u.fields.all(f => isEmpty(f.typ)),
+		*types.Array => u.lenOf.isNone() && u.len == 0 || isEmpty(u.elem),
+		_ => false,
+	};
+}
+
+fn methodReach(t: types.Type, m: *types.Func, depth: int) int {
+	if depth > 8 {
+		return -1;
+	}
+	val base = types.unalias(t);
+	if val p, ok = base.underlying().(*types.Pointer); ok {
+		if val _, isNamed = base.(*types.Named); !isNamed {
+			return if methodReach(p.elem, m, depth + 1) >= 0 { 1 } else { -1 };
+		}
+	}
+	if val n, ok = base.(*types.Named); ok {
+		if n.allMethods().any(o => o.name == m.name) {
+			return 0;
+		}
+	}
+	if val st, ok = base.underlying().(*types.Struct); ok {
+		for f in st.fields.filter(f => f.embedded) {
+			val r = methodReach(f.typ, m, depth + 1);
+			if r >= 0 {
+				return r;
+			}
+		}
+	}
+	return -1;
+}
+
+// What follows is the arithmetic of chapter 2.9.
+
+fn literalValue(n: cst.Node) Val {
+	val l = match ast.expr(n) {
+		Some(Literal(l)) => l,
+		_ => return Val.Absent,
+	};
+	val t = match l.token() {
+		Some(t) => t,
+		None => return Val.Absent,
+	};
+	val s = t.text();
+	return match t.kind() {
+		syntax.TokenKind.True => Val.Known(constant.makeBool(true)),
+		syntax.TokenKind.False => Val.Known(constant.makeBool(false)),
+		syntax.TokenKind.String => match syntax.stringValue(s) {
+			Some(s) => Val.Known(constant.makeString(s)),
+			None => Val.Absent,
+		},
+		syntax.TokenKind.Char => match syntax.charValue(s) {
+			Some(r) => Val.Known(constant.makeInt64(i64(r))),
+			None => Val.Absent,
+		},
+		syntax.TokenKind.Int => Val.Known(constant.makeFromLiteral(s.replace("_", ""), token.INT, 0)),
+		syntax.TokenKind.Float => Val.Known(constant.makeFromLiteral(s.replace("_", ""), token.FLOAT, 0)),
+		_ => Val.Absent,
+	};
+}
+
+fn calculated(op: string, a: constant.Value, b: constant.Value, whole: bool) constant.Value {
+	val x, y = if whole { constant.toInt(a) } else { a }, if whole { constant.toInt(b) } else { b };
+	if op == "<<" || op == ">>" {
+		val n, exact = constant.uint64Val(constant.toInt(b));
+		val most: u64 = 1 << 17;
+		return constant.shift(a, if op == "<<" { token.SHL } else { token.SHR }, uint(if exact { min(n, most) } else { most }));
+	}
+	val cmp = match op {
+		"==" => Some(token.EQL),
+		"!=" => Some(token.NEQ),
+		"<" => Some(token.LSS),
+		"<=" => Some(token.LEQ),
+		">" => Some(token.GTR),
+		">=" => Some(token.GEQ),
+		_ => None,
+	};
+	if val Some(t) = cmp {
+		return constant.makeBool(constant.compare(a, t, b));
+	}
+	return constant.binaryOp(x, match op {
+		"&&" => token.LAND,
+		"||" => token.LOR,
+		"+" => token.ADD,
+		"-" => token.SUB,
+		"*" => token.MUL,
+		"/" => if whole { token.QUO_ASSIGN } else { token.QUO },
+		"%" => token.REM,
+		"&" => token.AND,
+		"|" => token.OR,
+		"^" => token.XOR,
+		_ => token.AND_NOT,
+	}, y);
+}
+
+fn unsignedBits(t: types.Type) uint {
+	if val b, ok = t.underlying().(*types.Basic); ok {
+		return match b.kind {
+			types.BasicKind.U8 => 8,
+			types.BasicKind.U16 => 16,
+			types.BasicKind.U32 => 32,
+			types.BasicKind.U64 | types.BasicKind.Uint | types.BasicKind.Uintptr => 64,
+			_ => 0,
+		};
+	}
+	return 0;
+}
+
+fn limits(b: *types.Basic) (constant.Value, constant.Value) {
+	val i = (x: i64) => constant.makeInt64(x);
+	return match b.kind {
+		I8 => (i(-128), i(127)),
+		I16 => (i(-32768), i(32767)),
+		I32 => (i(-1 << 31), i(1 << 31 - 1)),
+		I64 | Int => (i(-1 << 63), i(1 << 63 - 1)),
+		U8 => (i(0), i(255)),
+		U16 => (i(0), i(65535)),
+		U32 => (i(0), i(1 << 32 - 1)),
+		_ => (i(0), constant.makeUint64(1 << 64 - 1)),
+	};
+}
+
+fn limitOf(b: *types.Basic, name: string) ?constant.Value {
+	if b.isInteger() {
+		return if name == "Min" { Some(limits(b).0) } else if name == "Max" { Some(limits(b).1) } else { None };
+	}
+	return match (b.kind, name) {
+		(F32, "Max") => Some(constant.makeFloat64(f64(f32.Max))),
+		(F32, "SmallestNonzero") => Some(constant.makeFloat64(f64(f32.SmallestNonzero))),
+		(F64, "Max") => Some(constant.makeFloat64(f64.Max)),
+		(F64, "SmallestNonzero") => Some(constant.makeFloat64(f64.SmallestNonzero)),
+		_ => None,
+	};
+}
+
+fn fits(v: constant.Value, b: *types.Basic) Result<void, string> {
+	val k = v.kind();
+	if k == constant.Bool {
+		return if b.kind == types.BasicKind.Bool { Ok() } else { Err("a bool") };
+	}
+	if k == constant.String {
+		return if b.kind == types.BasicKind.String { Ok() } else { Err("a string") };
+	}
+	if k != constant.Int && k != constant.Float {
+		return Ok();
+	}
+	if b.isInteger() {
+		val i = constant.toInt(v);
+		if i.kind() != constant.Int {
+			return Err("truncated");
+		}
+		val lo, hi = limits(b);
+		return if constant.compare(i, token.LSS, lo) || constant.compare(i, token.GTR, hi) { Err(`${v.exactString()} overflows ${b.name}`) } else { Ok() };
+	}
+	if b.isFloat() {
+		val f, _ = constant.float64Val(v);
+		val out = if b.kind == types.BasicKind.F32 { f64(f32(f)) } else { f };
+		return if out > f64.Max || out < -f64.Max { Err(`${v.string()} overflows ${b.name}`) } else { Ok() };
+	}
+	return if b.kind == types.BasicKind.Complex64 || b.kind == types.BasicKind.Complex128 { Ok() } else { Err("a number") };
+}

@@ -1,0 +1,837 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Running the pseudocode of the pages on expressions (read.gl), on the
+// compiler's trees and types. What the pages take from other chapters is in
+// host.gl.
+
+import std.cmd.glossc.cst;
+import std.cmd.glossc.internal.go.constant;
+import std.cmd.glossc.types;
+import std.fmt;
+import std.text;
+
+struct ValList {
+	items: List<Val>,
+}
+
+struct Rec {
+	kind: string,
+	fields: List<(string, Val)>,
+}
+
+enum Val {
+	Absent,
+	Fine, // ok
+	Truth(b: bool),
+	Num(n: int),
+	Text(s: string),
+	Symbol(s: string),
+	Items(l: *ValList),
+	Of(t: types.Type),
+	Var(v: *types.Var),
+	Func(f: *types.Func),
+	Package(p: *types.Package),
+	Term(t: types.Term),
+	Variant(v: *types.Variant),
+	Subst(s: *types.Subst),
+	Rec(r: *Rec),
+	Node(n: cst.Node),
+	Token(t: cst.SyntaxToken),
+	Known(v: constant.Value), // the value of a constant
+	Object(o: types.Object), // any but a variable and a function
+}
+
+// A Call is a call that a figure shows.
+struct Call {
+	deep: int,
+	name: string,
+	args: List<Val>,
+	result: Val,
+}
+
+struct Run {
+	program: *PageProgram,
+	messages: Map<string, string>,
+	world: *World,
+	wrong: string = "",
+	steps: int = 0,
+	// For each step, and each and, or and if: how often it was no, and how
+	// often it was yes.
+	no: List<int>,
+	yes: List<int>,
+	traced: List<string> = [], // the procedures that a figure shows
+	calls: List<Call> = [],
+	deep: int = 0,
+	frames: int = 0,
+	found: Found = Found(),
+}
+
+// So many steps are the end of a question: no real one takes a tenth.
+const mostSteps = 3000000;
+
+fn newRun(p: *PageProgram, messages: Map<string, string>, w: *World) *Run {
+	return &Run(program: p, messages: messages, world: w, no: p.ids.map(_ => 0).collect(), yes: p.ids.map(_ => 0).collect());
+}
+
+const basics = [
+	types.Bool, types.Int, types.I8, types.I16, types.I32, types.I64, types.Uint, types.U8, types.U16, types.U32, types.U64, types.Uintptr, types.F32, types.F64, types.Complex64, types.Complex128, types.String, types.UnsafePointer,
+	types.UntypedBool, types.UntypedInt, types.UntypedRune, types.UntypedFloat, types.UntypedString, types.UntypedNil,
+];
+
+fn basicName(k: types.BasicKind) string {
+	return match k {
+		Invalid => "Invalid",
+		Bool => "Bool",
+		Int => "Int",
+		I8 => "I8",
+		I16 => "I16",
+		I32 => "I32",
+		I64 => "I64",
+		Uint => "Uint",
+		U8 => "U8",
+		U16 => "U16",
+		U32 => "U32",
+		U64 => "U64",
+		Uintptr => "Uintptr",
+		F32 => "F32",
+		F64 => "F64",
+		Complex64 => "Complex64",
+		Complex128 => "Complex128",
+		String => "String",
+		UnsafePointer => "UnsafePointer",
+		UntypedBool => "UntypedBool",
+		UntypedInt => "UntypedInt",
+		UntypedRune => "UntypedRune",
+		UntypedFloat => "UntypedFloat",
+		UntypedString => "UntypedString",
+		UntypedNil => "UntypedNil",
+	};
+}
+
+fn dirName(d: types.ChanDir) string {
+	return match d {
+		Both => "Both",
+		SendOnly => "SendOnly",
+		RecvOnly => "RecvOnly",
+	};
+}
+
+fn kindName(t: types.Type) string {
+	return match typeof(t) {
+		*types.Basic => "Basic",
+		*types.Pointer => "Pointer",
+		*types.Slice => "Slice",
+		*types.Array => "Array",
+		*types.MapType => "MapType",
+		*types.Chan => "Chan",
+		*types.Signature => "Signature",
+		*types.Tuple => "Tuple",
+		*types.Struct => "Struct",
+		*types.Enum => "Enum",
+		*types.Union => "Union",
+		*types.Interface => "Interface",
+		*types.Named => "Named",
+		*types.TypeParam => "TypeParam",
+		*types.ConstArg => "ConstArg",
+		*types.Alias => "Alias",
+		_ => "?",
+	};
+}
+
+fn items(l: List<Val>) Val {
+	return Val.Items(&ValList(items: l));
+}
+
+fn typeItems(l: List<types.Type>) Val {
+	return items(l.map(t => Val.Of(t)).collect());
+}
+
+fn varItems(l: List<*types.Var>) Val {
+	return items(l.map(v => Val.Var(v)).collect());
+}
+
+fn funcItems(l: List<*types.Func>) Val {
+	return items(l.map(f => Val.Func(f)).collect());
+}
+
+fn paramItems(l: List<*types.TypeParam>) Val {
+	return items(l.map(p => Val.Of(p)).collect());
+}
+
+fn packageVal(p: ?*types.Package) Val {
+	return match p {
+		Some(p) => Val.Package(p),
+		None => Val.Absent,
+	};
+}
+
+// typeField is a field of a type, by the name that it has in the
+// source; the name and the package of a declared type are its object's.
+fn typeField(t: types.Type, name: string) ?Val {
+	match typeof(t) {
+		*types.Basic => match name {
+			"kind" => return Some(Val.Symbol(basicName(t.kind))),
+			"name" => return Some(Val.Text(t.name)),
+			_ => {},
+		},
+		*types.Pointer => if name == "elem" {
+			return Some(Val.Of(t.elem));
+		},
+		*types.Slice => if name == "elem" {
+			return Some(Val.Of(t.elem));
+		},
+		*types.Array => match name {
+			"elem" => return Some(Val.Of(t.elem)),
+			"len" => return Some(Val.Num(int(t.len))),
+			"lenOf" => return Some(match t.lenOf {
+				Some(p) => Val.Of(p),
+				None => Val.Absent,
+			}),
+			_ => {},
+		},
+		*types.MapType => match name {
+			"key" => return Some(Val.Of(t.key)),
+			"elem" => return Some(Val.Of(t.elem)),
+			_ => {},
+		},
+		*types.Chan => match name {
+			"dir" => return Some(Val.Symbol(dirName(t.dir))),
+			"elem" => return Some(Val.Of(t.elem)),
+			_ => {},
+		},
+		*types.Signature => match name {
+			"tparams" => return Some(paramItems(t.tparams)),
+			"params" => return Some(varItems(t.params)),
+			"results" => return Some(varItems(t.results)),
+			"variadic" => return Some(Val.Truth(t.variadic)),
+			"given" => return Some(match t.given {
+				Some(g) => Val.Subst(g),
+				None => Val.Absent,
+			}),
+			_ => {},
+		},
+		*types.Tuple => if name == "elems" {
+			return Some(typeItems(t.elems));
+		},
+		*types.Struct => if name == "fields" {
+			return Some(varItems(t.fields));
+		},
+		*types.Enum => if name == "variants" {
+			return Some(items(t.variants.map(v => Val.Variant(v)).collect()));
+		},
+		*types.Union => match name {
+			"members" => return Some(typeItems(t.members)),
+			"hasNil" => return Some(Val.Truth(t.hasNil)),
+			_ => {},
+		},
+		*types.Interface => match name {
+			"methods" => return Some(funcItems(t.methods)),
+			"embeddeds" => return Some(typeItems(t.embeddeds)),
+			"terms" => return Some(items(t.terms.map(x => Val.Term(x)).collect())),
+			"comparable" => return Some(Val.Truth(t.comparable)),
+			_ => {},
+		},
+		*types.Named => match name {
+			"name" => return Some(Val.Text(t.obj.name)),
+			"pkg" => return Some(packageVal(t.obj.pkg)),
+			"under" => return Some(match t.under {
+				Some(u) => Val.Of(u),
+				None => Val.Absent,
+			}),
+			"methods" => return Some(funcItems(t.methods)),
+			"tparams" => return Some(paramItems(t.tparams)),
+			"targs" => return Some(typeItems(t.targs)),
+			"origin" => return Some(match t.origin {
+				Some(o) => Val.Of(o),
+				None => Val.Absent,
+			}),
+			_ => {},
+		},
+		*types.TypeParam => match name {
+			"name" => return Some(Val.Text(t.obj.name)),
+			"constraint" => return Some(Val.Of(t.constraint)),
+			_ => {},
+		},
+		*types.ConstArg => match name {
+			"value" => return Some(Val.Num(int(t.value))),
+			"typ" => return Some(Val.Of(t.typ)),
+			_ => {},
+		},
+		*types.Alias => match name {
+			"rhs" => return Some(Val.Of(t.rhs)),
+			"tparams" => return Some(paramItems(t.tparams)),
+			_ => {},
+		},
+		_ => {},
+	}
+	return None;
+}
+
+fn same(a: Val, b: Val) bool {
+	return match (a, b) {
+		(Absent, Absent) => true,
+		(Fine, Fine) => true,
+		(Truth(x), Truth(y)) => x == y,
+		(Num(x), Num(y)) => x == y,
+		(Text(x), Text(y)) => x == y,
+		(Symbol(x), Symbol(y)) => x == y,
+		(Of(x), Of(y)) => x == y,
+		(Package(x), Package(y)) => x == y,
+		(Var(x), Var(y)) => x == y,
+		(Func(x), Func(y)) => x == y,
+		(Object(x), Object(y)) => x == y,
+		(Variant(x), Variant(y)) => x == y,
+		(Token(x), Text(y)) => x.text() == y,
+		(Text(x), Token(y)) => x == y.text(),
+		(Token(x), Token(y)) => x.text() == y.text(),
+		// (A list is only ever compared with an empty one.)
+		(Items(x), Items(y)) => len(x.items) == 0 && len(y.items) == 0,
+		_ => false,
+	};
+}
+
+fn recField(r: Rec, name: string) ?Val {
+	if val Some(f) = r.fields.find(f => f.0 == name) {
+		return Some(f.1);
+	}
+	return if r.kind == "Operand" { operandField(name) } else { None };
+}
+
+impl Run {
+	fn fail(&self, why: string) Val {
+		if self.wrong == "" {
+			self.wrong = why;
+		}
+		return Val.Absent;
+	}
+
+	// ask runs a procedure for a question.
+	fn ask(&self, name: string, args: List<Val>) Result<Val, string> {
+		self.wrong = "";
+		self.steps = 0;
+		self.calls = [];
+		self.deep = 0;
+		self.frames = 0;
+		val v = self.call(name, args);
+		return if self.wrong != "" { Err(`${name}: ${self.wrong}`) } else { Ok(v) };
+	}
+
+	fn call(&self, name: string, args: List<Val>) Val {
+		if self.wrong != "" {
+			return Val.Absent;
+		}
+		val p = match self.program.procs.get(name) {
+			Some(p) => p,
+			None => return self.builtin(name, args),
+		};
+		if self.frames > 3000 {
+			return self.fail(`the calls of ${name} never end`);
+		}
+		self.frames++;
+		val shown = self.traced.contains(name);
+		val at = len(self.calls);
+		if shown {
+			self.calls.push(Call(deep: self.deep, name: name, args: args, result: Val.Absent));
+			self.deep++;
+		}
+		var vars = args.concat();
+		for len(vars) < len(p.slots) {
+			vars.push(Val.Absent);
+		}
+		val out = self.block(p.body, &vars) ?? Val.Symbol("nothing");
+		if shown {
+			self.deep--;
+			self.calls[at].result = out;
+		}
+		self.frames--;
+		return out;
+	}
+
+	fn met(&self, id: int, yes: bool) {
+		self.steps++;
+		if self.steps > mostSteps {
+			_ = self.fail(`it takes more than ${mostSteps} steps`);
+		}
+		if yes {
+			self.yes[id]++;
+		} else {
+			self.no[id]++;
+		}
+	}
+
+	// block runs steps, and gives what was returned, if anything.
+	fn block(&self, steps: List<PageStep>, vars: *List<Val>) ?Val {
+		for s in steps {
+			if self.wrong != "" {
+				return Some(Val.Absent);
+			}
+			match s {
+				Set(slots, e, id) => {
+					self.met(id, true);
+					val v = self.value(e, vars);
+					if len(slots) == 1 {
+						(*vars)[slots[0]] = v;
+					} else if val Items(l) = v {
+						if len(l.items) != len(slots) {
+							_ = self.fail(`${len(l.items)} values for ${len(slots)} variables`);
+							continue;
+						}
+						for i, x in slots {
+							(*vars)[x] = l.items[i];
+						}
+					} else {
+						_ = self.fail("one value for several variables");
+					}
+				},
+				SetField(of, name, e, id) => {
+					self.met(id, true);
+					val v = self.value(e, vars);
+					val o = self.value(of, vars);
+					if val Of(t) = o {
+						if val n, ok = t.(*types.Named); ok && name == "under" {
+							if val Of(u) = v {
+								n.under = Some(u);
+								continue;
+							}
+						}
+					}
+					_ = self.fail(`the field ${name} cannot be set`);
+				},
+				Append(e, to, id) => {
+					self.met(id, true);
+					val v = self.value(e, vars);
+					if val Items(l) = self.value(to, vars) {
+						l.items.push(v);
+					} else {
+						_ = self.fail("append to what is no list");
+					}
+				},
+				If(conds, blocks, id) => {
+					var done = false;
+					for i, c in conds {
+						val yes = self.truth(c, vars);
+						if i == 0 {
+							self.met(id, yes);
+						}
+						if yes {
+							done = true;
+							if val Some(v) = self.block(blocks[i], vars) {
+								return Some(v);
+							}
+							break;
+						}
+					}
+					if !done && len(blocks) > len(conds) {
+						if val Some(v) = self.block(blocks[len(conds)], vars) {
+							return Some(v);
+						}
+					}
+				},
+				For(slot, over, body, id) => {
+					val l = self.items(over, vars);
+					self.met(id, len(l) > 0);
+					for x in l {
+						(*vars)[slot] = x;
+						if val Some(v) = self.block(body, vars) {
+							return Some(v);
+						}
+					}
+				},
+				Count(slot, from, to, body, id) => {
+					val a, b = self.number(from, vars), self.number(to, vars);
+					self.met(id, a <= b);
+					for var i = a; i <= b; i++ {
+						(*vars)[slot] = Val.Num(i);
+						if val Some(v) = self.block(body, vars) {
+							return Some(v);
+						}
+					}
+				},
+				While(cond, body, id) => {
+					for self.wrong == "" && self.truth(cond, vars) {
+						self.met(id, true);
+						if val Some(v) = self.block(body, vars) {
+							return Some(v);
+						}
+					}
+					self.met(id, false);
+				},
+				Do(e, id) => {
+					self.met(id, true);
+					_ = self.value(e, vars);
+				},
+				Return(es, id) => {
+					self.met(id, true);
+					if len(es) == 1 {
+						return Some(self.value(es[0], vars));
+					}
+					return Some(items(es.map(e => self.value(e, vars)).collect()));
+				},
+			}
+		}
+		return None;
+	}
+
+	fn truth(&self, e: PageExpr, vars: *List<Val>) bool {
+		if val Truth(b) = self.value(e, vars) {
+			return b;
+		}
+		_ = self.fail("a condition is neither true nor false");
+		return false;
+	}
+
+	fn number(&self, e: PageExpr, vars: *List<Val>) int {
+		if val Num(n) = self.value(e, vars) {
+			return n;
+		}
+		_ = self.fail("a number is expected");
+		return 0;
+	}
+
+	fn items(&self, e: PageExpr, vars: *List<Val>) List<Val> {
+		if val Items(l) = self.value(e, vars) {
+			return l.items;
+		}
+		_ = self.fail("a list is expected");
+		return [];
+	}
+
+	fn value(&self, e: PageExpr, vars: *List<Val>) Val {
+		if self.wrong != "" {
+			return Val.Absent;
+		}
+		match e {
+			Local(i) => return (*vars)[i],
+			Given(name) => return match name {
+				"legacy" => Val.Truth(types.isLegacyPkg(self.world.path)),
+				"shrunk" => Val.Truth(types.isShrunkPkg(self.world.path)),
+				"tasks" => Val.Truth(types.isTaskPkg(self.world.path)),
+				"current" => Val.Package(self.world.pkg),
+				"void" => Val.Of(types.VoidType),
+				"errorType" => Val.Of(types.ErrorType),
+				"results" => match self.world.results {
+					Some(rs) => varItems(rs),
+					None => Val.Absent,
+				},
+				_ => Val.Fine,
+			},
+			Symbol(name) => return Val.Symbol(name),
+			Num(n) => return Val.Num(n),
+			Text(s) => return Val.Text(s),
+			Truth(b) => return Val.Truth(b),
+			Absent => return Val.Absent,
+			Field(of, name) => return self.field(self.value(of, vars), name),
+			Index(of, at) => {
+				val v = self.value(of, vars);
+				val i = self.number(at, vars);
+				return match v {
+					Items(l) => if i >= 0 && i < len(l.items) { l.items[i] } else { self.fail(`there is no item ${i}`) },
+					Text(s) => if i >= 0 && i < len(s) { Val.Text(s[i:i + 1]) } else { self.fail(`there is no character ${i}`) },
+					_ => self.fail("an index of what is no list and no text"),
+				};
+			},
+			Cut(of, parts) => {
+				val v = self.value(of, vars);
+				val from = if val Absent = parts[0] { 0 } else { self.number(parts[0], vars) };
+				val open = if val Absent = parts[1] { true } else { false };
+				val to = if open { 0 } else { self.number(parts[1], vars) };
+				match v {
+					Items(l) => {
+						val end = if open { len(l.items) } else { to };
+						return if from <= end && end <= len(l.items) { items(l.items[from:end].concat()) } else { self.fail("a piece that is not there") };
+					},
+					Text(s) => {
+						val end = if open { len(s) } else { to };
+						return if from <= end && end <= len(s) { Val.Text(s[from:end]) } else { self.fail("a piece that is not there") };
+					},
+					_ => return self.fail("a piece of what is no list and no text"),
+				}
+			},
+			Call(name, args) => {
+				var vs: List<Val> = [];
+				for a in args {
+					vs.push(self.value(a, vars));
+				}
+				return self.call(name, vs);
+			},
+			Make(kind, fields) => {
+				var fs: List<(string, Val)> = [];
+				for f in fields {
+					fs.push((f.name, self.value(f.value, vars)));
+				}
+				return self.make(kind, fs);
+			},
+			With(of, fields) => {
+				var v = self.value(of, vars);
+				var fs: List<(string, Val)> = [];
+				for f in fields {
+					fs.push((f.name, self.value(f.value, vars)));
+				}
+				return self.changed(v, fs);
+			},
+			Items(es) => {
+				var out: List<Val> = [];
+				for x in es {
+					out.push(self.value(x, vars));
+				}
+				return items(out);
+			},
+			Each(how, body, slot, over, cond, id) => return self.each(how, body[0], slot, over[0], cond[0], id, vars),
+			Not(x) => return Val.Truth(!self.truth(x[0], vars)),
+			Both(op, a, b, id) => return self.both(op, a[0], b[0], id, vars),
+			Is(x, no, kinds) => {
+				val v = self.value(x[0], vars);
+				val is_ = kinds.contains(kindOf(v));
+				return Val.Truth(is_ != no);
+			},
+		}
+	}
+
+	fn both(&self, op: string, a: PageExpr, b: PageExpr, id: int, vars: *List<Val>) Val {
+		match op {
+			"and" => {
+				if !self.truth(a, vars) {
+					return Val.Truth(false);
+				}
+				val y = self.truth(b, vars);
+				self.met(id, y);
+				return Val.Truth(y);
+			},
+			"or" => {
+				if self.truth(a, vars) {
+					return Val.Truth(true);
+				}
+				val y = self.truth(b, vars);
+				self.met(id, y);
+				return Val.Truth(y);
+			},
+			"??" => {
+				val x = self.value(a, vars);
+				if val Absent = x {
+					return self.value(b, vars);
+				}
+				return x;
+			},
+			_ => {},
+		}
+		val x = self.value(a, vars);
+		val y = self.value(b, vars);
+		match op {
+			"=" => return Val.Truth(same(x, y)),
+			"/=" => return Val.Truth(!same(x, y)),
+			"in" => if val Items(l) = y {
+				return Val.Truth(l.items.any(i => same(i, x)));
+			},
+			_ => {},
+		}
+		match (x, y) {
+			(Num(m), Num(n)) => return match op {
+				"<" => Val.Truth(m < n),
+				">" => Val.Truth(m > n),
+				"<=" => Val.Truth(m <= n),
+				">=" => Val.Truth(m >= n),
+				"+" => Val.Num(m + n),
+				"-" => Val.Num(m - n),
+				_ => self.fail(op),
+			},
+			(Text(m), Text(n)) => return match op {
+				"<" => Val.Truth(m < n),
+				">" => Val.Truth(m > n),
+				"<=" => Val.Truth(m <= n),
+				">=" => Val.Truth(m >= n),
+				"+" => Val.Text(m + n),
+				_ => self.fail(op),
+			},
+			(Items(m), Items(n)) => if op == "+" {
+				return items(m.items.concat(n.items));
+			},
+			_ => {},
+		}
+		return self.fail(`${op} of what it is not for`);
+	}
+
+	fn each(&self, how: string, body: PageExpr, slot: int, over: PageExpr, cond: PageExpr, id: int, vars: *List<Val>) Val {
+		var out: List<Val> = [];
+		for x in self.items(over, vars) {
+			(*vars)[slot] = x;
+			if !self.truth(cond, vars) {
+				continue;
+			}
+			match how {
+				"any" => if self.truth(body, vars) {
+					self.met(id, true);
+					return Val.Truth(true);
+				},
+				"all" => if !self.truth(body, vars) {
+					self.met(id, false);
+					return Val.Truth(false);
+				},
+				"first" => {
+					self.met(id, true);
+					return self.value(body, vars);
+				},
+				_ => out.push(self.value(body, vars)),
+			}
+		}
+		match how {
+			"any" => {
+				self.met(id, false);
+				return Val.Truth(false);
+			},
+			"all" => {
+				self.met(id, true);
+				return Val.Truth(true);
+			},
+			"first" => {
+				self.met(id, false);
+				return Val.Absent;
+			},
+			_ => {
+				self.met(id, len(out) > 0);
+				return items(out);
+			},
+		}
+	}
+
+	fn field(&self, v: Val, name: string) Val {
+		val found: ?Val = match v {
+			Of(t) => typeField(t, name),
+			Node(n) => nodeField(n, name),
+			Object(o) => objectField(o, name),
+			Var(x) => match name {
+				"name" => Some(Val.Text(x.name)),
+				"typ" => Some(Val.Of(x.typ)),
+				"pub" => Some(Val.Truth(x.pub_)),
+				"pkg" => Some(packageVal(x.pkg)),
+				"isVal" => Some(Val.Truth(x.isVal)),
+				"fixed" => Some(Val.Truth(x.fixed)),
+				"embedded" => Some(Val.Truth(x.embedded)),
+				_ => None,
+			},
+			Func(f) => match name {
+				"name" => Some(Val.Text(f.name)),
+				"sig" => Some(Val.Of(f.sig)),
+				"pkg" => Some(packageVal(f.pkg)),
+				"pub" => Some(Val.Truth(f.pub_)),
+				"mut" => Some(Val.Truth(f.mut_)),
+				"goName" => Some(Val.Text(f.goName)),
+				_ => None,
+			},
+			Package(p) => match name {
+				"path" => Some(Val.Text(p.path)),
+				"name" => Some(Val.Text(p.name)),
+				"gloss" => Some(Val.Truth(p.gloss)),
+				_ => None,
+			},
+			Term(t) => match name {
+				"tilde" => Some(Val.Truth(t.tilde)),
+				"typ" => Some(Val.Of(t.typ)),
+				_ => None,
+			},
+			Variant(w) => match name {
+				"name" => Some(Val.Text(w.name)),
+				"fields" => Some(varItems(w.fields)),
+				"unit" => Some(Val.Truth(w.kind == types.VariantKind.Unit)),
+				_ => None,
+			},
+			Subst(s) => match name {
+				"params" => Some(paramItems(s.params)),
+				"args" => Some(typeItems(s.args)),
+				_ => None,
+			},
+			Rec(r) => recField(*r, name),
+			_ => None,
+		};
+		return match found {
+			Some(f) => f,
+			None => self.fail(`${self.shown(v)} has no field ${name}`),
+		};
+	}
+
+	fn typesOf(&self, v: Val) List<types.Type> {
+		var out: List<types.Type> = [];
+		if val Items(l) = v {
+			for x in l.items {
+				if val Of(t) = x {
+					out.push(t);
+				} else {
+					_ = self.fail("a list of types has something else in it");
+				}
+			}
+			return out;
+		}
+		_ = self.fail("a list of types is expected");
+		return out;
+	}
+
+	// make makes a record. For a type, all its fields have to be given.
+	fn make(&self, kind: string, fs: List<(string, Val)>) Val {
+		var used = 0;
+		val get = (n: string) => {
+			used++;
+			return match fs.find(f => f.0 == n) {
+				Some(f) => f.1,
+				None => self.fail(`${kind} is made without ${n}`),
+			};
+		};
+		val typ = (n: string) => {
+			val v = get(n);
+			return if val Of(t) = v { t } else {
+				_ = self.fail(`${kind} is made with a ${n} that is no type`);
+				types.Invalid
+			};
+		};
+		val made: Val = match kind {
+			"Pointer" => Val.Of(&types.Pointer(elem: typ("elem"))),
+			"Slice" => Val.Of(&types.Slice(elem: typ("elem"))),
+			"MapType" => Val.Of(&types.MapType(key: typ("key"), elem: typ("elem"))),
+			"Tuple" => Val.Of(&types.Tuple(elems: self.typesOf(get("elems")))),
+			"Operand" | "Field" | "Method" => {
+				used = len(fs);
+				Val.Rec(&Rec(kind: kind, fields: fs))
+			},
+			_ => self.fail(`the notation makes no ${kind}`),
+		};
+		if used != len(fs) {
+			return self.fail(`${kind} is made with ${len(fs)} fields, and it has ${used}`);
+		}
+		return made;
+	}
+
+	// changed is a copy of a record, with other values in some fields.
+	fn changed(&self, v: Val, fs: List<(string, Val)>) Val {
+		return match v {
+			Rec(r) => Val.Rec(&Rec(kind: r.kind, fields: r.fields.filter(f => !fs.any(g => g.0 == f.0)).collect().concat(fs))),
+			_ => self.fail(`${self.shown(v)} is not changed so`),
+		};
+	}
+
+	// shown writes a value for a figure or a message.
+	fn shown(self, v: Val) string {
+		return match v {
+			Absent => "none",
+			Fine => "ok",
+			Truth(b) => fmt.sprint(b),
+			Num(n) => fmt.sprint(n),
+			Text(s) => text.quote(s),
+			Symbol(s) => s,
+			Items(l) => `[${text.join(l.items.map(x => self.shown(x)), ", ")}]`,
+			Of(t) => t.string().replace("main.", ""),
+			Var(x) => x.name,
+			Func(f) => f.name,
+			Package(p) => p.path,
+			Term(t) => (if t.tilde { "~" } else { "" }) + t.typ.string(),
+			Variant(w) => w.name,
+			Subst(s) => text.join(s.params.map(p => `${p.string()} := ${s.lookup(p).map(a => a.string()).unwrap("")}`), ", "),
+			Node(n) => n.text(),
+			Token(t) => t.text(),
+			Known(v) => v.string(),
+			Object(o) => o.objName(),
+			Rec(r) => `${r.kind}(${text.join(r.fields.map(f => `${f.0}: ${self.shown(f.1)}`), ", ")})`,
+		};
+	}
+}

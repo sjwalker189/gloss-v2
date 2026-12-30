@@ -1,0 +1,622 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The pseudocode of the pages on expressions (chapter 2.10) is a program.
+// This file reads it, and run.gl runs it on the compiler's own trees and
+// types, so what is compared with the compiler is what a reader copies,
+// line for line. The page operands/modes explains the notation to its
+// reader. The pages of 2.3 to 2.5 are read in the same way, by
+// gen/relationsread.gl.
+
+import std.text;
+
+// What may stand after "is".
+const pageKinds = [
+	"Basic", "Pointer", "Slice", "Array", "MapType", "Chan", "Signature", "Tuple", "Struct", "Enum", "Union", "Interface", "Named", "TypeParam", "ConstArg", "Alias",
+	// Objects, and what a selector finds.
+	"Var", "Const", "TypeName", "Func", "Builtin", "PkgName", "OverloadSet", "Field", "Method",
+	// Nodes of the tree.
+	"Literal", "NameExpr", "ParenExpr", "TupleExpr", "ListExpr", "PrefixExpr", "BinaryExpr", "IsExpr", "CallExpr", "IndexExpr", "SliceExpr", "FieldExpr", "SpreadExpr", "TodoExpr", "AssertExpr", "TryExpr", "ObjectExpr", "TemplateExpr", "Arg", "YieldStmt", "EmbeddedExpr", "Element",
+];
+
+enum PageExpr {
+	Local(slot: int),
+	Given(name: string), // legacy, current, ok
+	Symbol(name: string), // UntypedInt, Both
+	Num(n: int),
+	Text(s: string),
+	Truth(b: bool),
+	Absent,
+	Field(of: PageExpr, name: string),
+	Index(of: PageExpr, at: PageExpr),
+	Cut(of: PageExpr, parts: List<PageExpr>), // from and to; Absent for an open end
+	Call(name: string, args: List<PageExpr>),
+	Make(kind: string, fields: List<PageField>),
+	With(of: PageExpr, fields: List<PageField>),
+	Items(es: List<PageExpr>),
+	// how is list, first, any or all; cond is Truth(true) if there is none.
+	Each(how: string, body: List<PageExpr>, slot: int, over: List<PageExpr>, cond: List<PageExpr>, id: int),
+	Not(e: List<PageExpr>),
+	Both(op: string, a: List<PageExpr>, b: List<PageExpr>, id: int),
+	Is(e: List<PageExpr>, no: bool, kinds: List<string>),
+}
+
+struct PageField {
+	name: string,
+	value: PageExpr,
+}
+
+enum PageStep {
+	Set(slots: List<int>, e: PageExpr, id: int),
+	SetField(of: PageExpr, name: string, e: PageExpr, id: int),
+	Append(e: PageExpr, to: PageExpr, id: int),
+	// The conditions, and a block for each; one more block is the else.
+	If(conds: List<PageExpr>, blocks: List<List<PageStep>>, id: int),
+	For(slot: int, over: PageExpr, body: List<PageStep>, id: int),
+	Count(slot: int, from: PageExpr, to: PageExpr, body: List<PageStep>, id: int),
+	While(cond: PageExpr, body: List<PageStep>, id: int),
+	Return(es: List<PageExpr>, id: int),
+	Do(e: PageExpr, id: int), // a call, for what it does
+}
+
+struct PageProc {
+	name: string,
+	page: string,
+	params: int,
+	slots: List<string>, // the names of its variables, parameters first
+	body: List<PageStep>,
+	calls: List<string>, // what it calls, of the pages and of the notation
+}
+
+struct PageProgram {
+	procs: Map<string, PageProc>,
+	ids: List<string>, // each step and each and, or, by its number: where it stands
+}
+
+struct PageLine {
+	deep: int,
+	words: List<string>,
+	text: string,
+}
+
+struct PagePiece {
+	page: string,
+	body: string,
+}
+
+const pageGiven = ["legacy", "current", "ok", "shrunk", "tasks", "results", "void", "errorType"];
+
+fn pageNameByte(c: u8) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_';
+}
+
+fn pageWords(l: string) Result<List<string>, string> {
+	var out: List<string> = [];
+	var i = 0;
+	for i < len(l) {
+		val c = l[i];
+		if c == ' ' {
+			i++;
+		} else if l[i:].startsWith("-- ") {
+			break;
+		} else if c == '"' || c == '\'' {
+			// (A string in single quotes is one with double quotes in it.)
+			val n = l[i + 1:].indexOf(l[i:i + 1]).okOr("a string without its end")?;
+			out.push(l[i:i + n + 2]);
+			i += n + 2;
+		} else if pageNameByte(c) {
+			var j = i;
+			for j < len(l) && pageNameByte(l[j]) {
+				j++;
+			}
+			out.push(l[i:j]);
+			i = j;
+		} else if val Some(op) = ["<-", "/=", "<=", ">=", "??"].find(o => l[i:].startsWith(o)) {
+			out.push(op);
+			i += len(op);
+		} else if "=<>+-()[],:.".contains(l[i:i + 1]) {
+			out.push(l[i:i + 1]);
+			i++;
+		} else {
+			return Err(`no word of the notation begins with ${l[i:]}`);
+		}
+	}
+	return Ok(out);
+}
+
+// pageLines puts the lines together that are one step: a line goes
+// on while a bracket is open, after an operator, and before one.
+fn pageLines(p: PagePiece) Result<List<PageLine>, string> {
+	var out: List<PageLine> = [];
+	var open = 0;
+	for l in p.body.lines() {
+		val words = pageWords(l).mapErr(e => `pages/${p.page}.md: ${l}: ${e}`)?;
+		if len(words) == 0 {
+			continue;
+		}
+		val deep = len(l) - len(l.trimStart());
+		var more = open > 0;
+		if len(out) > 0 {
+			val last = out[len(out) - 1];
+			val end = last.words[len(last.words) - 1];
+			more = more || end == ":" && last.words.contains("with") || ["and", "or", "not", "in", "is", "if", "return", "with", "<-", "+", ",", "=", "/=", "<", ">", "<=", ">=", "??"].contains(end) || ["and", "or", "+", "??", "=", "/=", "<", ">", "<=", ">=", "in", "is"].contains(words[0]) || words[0] == "not" && len(words) > 1 && words[1] == "in";
+			if more {
+				if deep <= last.deep {
+					return Err(`pages/${p.page}.md: the line "${l.trim()}" goes on with the one above and is not deeper`);
+				}
+				out[len(out) - 1].words.push(...words);
+				out[len(out) - 1].text += " " + l.trim();
+			}
+		}
+		if !more {
+			if deep % 4 != 0 {
+				return Err(`pages/${p.page}.md: the line "${l.trim()}" is ${deep} spaces deep`);
+			}
+			out.push(PageLine(deep: deep / 4, words: words, text: l.trim()));
+		}
+		open += words.count(w => w == "(" || w == "[") - words.count(w => w == ")" || w == "]");
+	}
+	return Ok(out);
+}
+
+struct PageReader {
+	page: string,
+	lines: List<PageLine>,
+	at: int = 0,
+	words: List<string> = [],
+	w: int = 0,
+	slots: List<string> = [],
+	program: *PageProgram,
+	calls: List<(string, int, string)> = [],
+	wrong: string = "",
+}
+
+// readPages reads the pieces. What is wrong in them is said with the
+// line.
+fn readPages(pieces: List<PagePiece>) Result<*PageProgram, string> {
+	val program = &PageProgram(procs: {}, ids: []);
+	var calls: List<(string, int, string)> = [];
+	for p in pieces {
+		val r = &PageReader(page: p.page, lines: pageLines(p)?, program: program);
+		for r.at < len(r.lines) {
+			r.proc();
+			if r.wrong != "" {
+				return Err(`pages/${p.page}.md: ${r.wrong}, in the line "${r.lines[min(r.at, len(r.lines) - 1)].text}"`);
+			}
+		}
+		calls.push(...r.calls);
+	}
+	for c in calls {
+		val name, args, page = c;
+		val takes = program.procs.get(name).map(p => p.params) ?? hostArity.get(name);
+		if takes.isNone() {
+			return Err(`pages/${page}.md calls ${name}, which no page of the chapter has`);
+		}
+		if takes.unwrap(0) != args && takes.unwrap(0) >= 0 {
+			return Err(`pages/${page}.md calls ${name} with ${args} arguments, and it takes ${takes.unwrap(0)}`);
+		}
+	}
+	return Ok(program);
+}
+
+impl PageReader {
+	fn fail(&self, why: string) {
+		if self.wrong == "" {
+			self.wrong = why;
+		}
+		self.w = len(self.words);
+	}
+
+	fn word(self, n: int = 0) string {
+		return if self.w + n < len(self.words) { self.words[self.w + n] } else { "" };
+	}
+
+	fn has(&self, w: string) bool {
+		if self.word() == w {
+			self.w++;
+			return true;
+		}
+		return false;
+	}
+
+	fn need(&self, w: string) {
+		if !self.has(w) {
+			self.fail(`"${w}" is expected before "${self.word()}"`);
+		}
+	}
+
+	fn name(&self) string {
+		val n = self.word();
+		if n == "" || !pageNameByte(n[0]) || n[0] >= '0' && n[0] <= '9' {
+			self.fail(`a name is expected before "${n}"`);
+			return "";
+		}
+		self.w++;
+		return n;
+	}
+
+	fn id(&self) int {
+		self.program.ids.push(`pages/${self.page}.md: ${self.lines[self.at].text}`);
+		return len(self.program.ids) - 1;
+	}
+
+	fn slot(&self, name: string) int {
+		if val Some(i) = self.slots.indexOf(name) {
+			return i;
+		}
+		self.slots.push(name);
+		return len(self.slots) - 1;
+	}
+
+	fn proc(&self) {
+		val l = self.lines[self.at];
+		if l.deep != 0 {
+			self.fail("a procedure begins at the margin");
+			return;
+		}
+		self.words = l.words;
+		self.w = 0;
+		self.slots = [];
+		val name = self.name();
+		self.need("(");
+		for self.wrong == "" && !self.has(")") {
+			_ = self.slot(self.name());
+			if self.word() != ")" {
+				self.need(",");
+			}
+		}
+		val params = len(self.slots);
+		self.need(":");
+		if self.program.procs.get(name).isSome() {
+			self.fail(`there are two procedures ${name}`);
+		}
+		if self.wrong != "" {
+			return;
+		}
+		val before = len(self.calls);
+		val body = self.after(0);
+		self.program.procs[name] = PageProc(name: name, page: self.page, params: params, slots: self.slots, body: body, calls: self.calls[before:].map(c => c.0).collect());
+	}
+
+	// after reads what stands after a colon: the rest of the line, or a block
+	// that is deeper than deep.
+	fn after(&self, deep: int) List<PageStep> {
+		if self.wrong != "" {
+			return [];
+		}
+		if self.w < len(self.words) {
+			val s = self.step(deep);
+			return [s];
+		}
+		self.at++;
+		var out: List<PageStep> = [];
+		for self.wrong == "" && self.at < len(self.lines) && self.lines[self.at].deep > deep {
+			if self.lines[self.at].deep != deep + 1 {
+				self.fail("the block is too deep");
+				break;
+			}
+			self.words = self.lines[self.at].words;
+			self.w = 0;
+			out.push(self.step(deep + 1));
+		}
+		if len(out) == 0 {
+			self.fail("a block is expected");
+		}
+		return out;
+	}
+
+	fn ends(&self) {
+		if self.w < len(self.words) {
+			self.fail(`nothing is expected at "${self.word()}"`);
+		}
+		if self.wrong == "" {
+			self.at++;
+		}
+	}
+
+	fn step(&self, deep: int) PageStep {
+		val id = self.id();
+		if self.has("if") {
+			var conds: List<PageExpr> = [];
+			var blocks: List<List<PageStep>> = [];
+			for self.wrong == "" {
+				conds.push(self.expr());
+				self.need(":");
+				blocks.push(self.after(deep));
+				if self.wrong != "" || self.at >= len(self.lines) || self.lines[self.at].deep != deep || self.lines[self.at].words[0] != "else" {
+					break;
+				}
+				self.words = self.lines[self.at].words;
+				self.w = 1;
+				if self.has("if") {
+					continue;
+				}
+				self.need(":");
+				blocks.push(self.after(deep));
+				break;
+			}
+			return PageStep.If(conds, blocks, id);
+		}
+		if self.has("for") {
+			val s = self.slot(self.name());
+			if self.has("from") {
+				val from = self.expr();
+				self.need("to");
+				val to = self.expr();
+				self.need(":");
+				return PageStep.Count(s, from, to, self.after(deep), id);
+			}
+			self.need("in");
+			val over = self.expr();
+			self.need(":");
+			return PageStep.For(s, over, self.after(deep), id);
+		}
+		if self.has("while") {
+			val c = self.expr();
+			self.need(":");
+			return PageStep.While(c, self.after(deep), id);
+		}
+		if self.has("return") {
+			var es = [self.expr()];
+			for self.has(",") {
+				es.push(self.expr());
+			}
+			self.ends();
+			return PageStep.Return(es, id);
+		}
+		if self.has("append") {
+			val e = self.expr();
+			self.need("to");
+			val to = self.expr();
+			self.ends();
+			return PageStep.Append(e, to, id);
+		}
+		if self.word(1) == "." {
+			var of = self.primary();
+			self.need("<-");
+			val e = self.expr();
+			self.ends();
+			match of {
+				Field(o, n) => return PageStep.SetField(o, n, e, id),
+				_ => self.fail("a field is expected before <-"),
+			}
+			return PageStep.Return([], id);
+		}
+		if self.word(1) == "(" {
+			val e = self.primary();
+			self.ends();
+			if val Call(name, _) = e {
+				return PageStep.Do(e, id);
+			}
+			self.fail("a call is expected");
+			return PageStep.Return([], id);
+		}
+		var names = [self.name()];
+		for self.has(",") {
+			names.push(self.name());
+		}
+		self.need("<-");
+		val e = self.expr();
+		self.ends();
+		// (Only now: the value may not use a variable that has none yet.)
+		return PageStep.Set(names.map(n => self.slot(n)).collect(), e, id);
+	}
+
+	fn expr(&self) PageExpr {
+		var a = self.conjunction();
+		for self.has("or") {
+			val id = self.id();
+			val b = self.conjunction();
+			a = PageExpr.Both("or", [a], [b], id);
+		}
+		return a;
+	}
+
+	fn conjunction(&self) PageExpr {
+		var a = self.negation();
+		for self.has("and") {
+			val id = self.id();
+			val b = self.negation();
+			a = PageExpr.Both("and", [a], [b], id);
+		}
+		return a;
+	}
+
+	fn negation(&self) PageExpr {
+		if self.has("not") {
+			return PageExpr.Not([self.negation()]);
+		}
+		val a = self.other();
+		if self.has("is") {
+			val no = self.has("not");
+			var kinds = [self.kind()];
+			for (self.word() == "," || self.word() == "or") && pageKinds.contains(self.word(1)) {
+				self.w++;
+				kinds.push(self.kind());
+			}
+			return PageExpr.Is([a], no, kinds);
+		}
+		if self.word() == "not" && self.word(1) == "in" {
+			self.w += 2;
+			return PageExpr.Not([PageExpr.Both("in", [a], [self.other()], -1)]);
+		}
+		for op in ["=", "/=", "<", ">", "<=", ">=", "in"] {
+			if self.has(op) {
+				return PageExpr.Both(op, [a], [self.other()], -1);
+			}
+		}
+		return a;
+	}
+
+	fn kind(&self) string {
+		val k = self.name();
+		if !pageKinds.contains(k) {
+			self.fail(`${k} is no kind of type`);
+		}
+		return k;
+	}
+
+	fn other(&self) PageExpr {
+		var a = self.sum();
+		for self.has("??") {
+			a = PageExpr.Both("??", [a], [self.sum()], -1);
+		}
+		return a;
+	}
+
+	fn sum(&self) PageExpr {
+		var a = self.primary();
+		for self.word() == "+" || self.word() == "-" {
+			val op = self.word();
+			self.w++;
+			a = PageExpr.Both(op, [a], [self.primary()], -1);
+		}
+		if self.has("with") {
+			return PageExpr.With(a, self.fields());
+		}
+		return a;
+	}
+
+	fn fields(&self) List<PageField> {
+		var out: List<PageField> = [];
+		for self.wrong == "" {
+			val n = self.name();
+			self.need(":");
+			out.push(PageField(name: n, value: self.expr()));
+			if self.word() != "," || self.word(2) != ":" {
+				break;
+			}
+			self.w++;
+		}
+		return out;
+	}
+
+	// each reads what follows the first expression in brackets, if it is a
+	// for, up to the bracket.
+	fn each(&self, how: string, from: int, close: string) ?PageExpr {
+		// The variable is found first, since the expression uses it.
+		var depth = 0;
+		var i = self.w;
+		for i < len(self.words) && (depth > 0 || self.words[i] != "for" && self.words[i] != close) {
+			depth += if ["(", "["].contains(self.words[i]) { 1 } else if [")", "]"].contains(self.words[i]) { -1 } else { 0 };
+			i++;
+		}
+		if i >= len(self.words) || self.words[i] != "for" {
+			return None;
+		}
+		val s = self.slot(if i + 1 < len(self.words) { self.words[i + 1] } else { "" });
+		val id = self.id();
+		val body = self.expr();
+		self.need("for");
+		_ = self.name();
+		self.need("in");
+		val over = self.expr();
+		val cond = if self.has("if") { self.expr() } else { PageExpr.Truth(true) };
+		self.need(close);
+		return Some(PageExpr.Each(how, [body], s, [over], [cond], id));
+	}
+
+	fn primary(&self) PageExpr {
+		var e = self.first();
+		for self.wrong == "" {
+			if self.has(".") {
+				e = PageExpr.Field(e, self.name());
+			} else if self.has("[") {
+				if self.has(":") {
+					e = PageExpr.Cut(e, [PageExpr.Absent, self.expr()]);
+				} else {
+					val i = self.expr();
+					if self.has(":") {
+						e = PageExpr.Cut(e, [i, PageExpr.Absent]);
+					} else {
+						e = PageExpr.Index(e, i);
+					}
+				}
+				self.need("]");
+			} else {
+				break;
+			}
+		}
+		return e;
+	}
+
+	fn first(&self) PageExpr {
+		val w = self.word();
+		if w == "" {
+			self.fail("something is expected at the end");
+			return PageExpr.Absent;
+		}
+		if self.has("(") {
+			val e = self.expr();
+			self.need(")");
+			return e;
+		}
+		if self.has("[") {
+			if val Some(e) = self.each("list", self.w, "]") {
+				return e;
+			}
+			return PageExpr.Items(self.items("]"));
+		}
+		if w[0] == '"' || w[0] == '\'' {
+			self.w++;
+			return PageExpr.Text(w[1:len(w) - 1]);
+		}
+		if val Ok(n) = int.parse(w) {
+			self.w++;
+			return PageExpr.Num(n);
+		}
+		val n = self.name();
+		if self.word() == "(" {
+			self.w++;
+			if ["any", "all", "first"].contains(n) {
+				if val Some(e) = self.each(n, self.w, ")") {
+					return e;
+				}
+				self.fail(`${n} needs a for`);
+				return PageExpr.Absent;
+			}
+			if n[0] >= 'A' && n[0] <= 'Z' {
+				if self.has(")") {
+					return PageExpr.Make(n, []);
+				}
+				val fs = self.fields();
+				self.need(")");
+				return PageExpr.Make(n, fs);
+			}
+			val args = self.items(")");
+			self.calls.push((n, len(args), self.page));
+			return PageExpr.Call(n, args);
+		}
+		if n == "true" || n == "false" {
+			return PageExpr.Truth(n == "true");
+		}
+		if n == "none" {
+			return PageExpr.Absent;
+		}
+		if n != "" && n[0] >= 'A' && n[0] <= 'Z' {
+			return PageExpr.Symbol(n);
+		}
+		if val Some(i) = self.slots.indexOf(n) {
+			return PageExpr.Local(i);
+		}
+		if pageGiven.contains(n) {
+			return PageExpr.Given(n);
+		}
+		self.fail(`${n} has no value yet`);
+		return PageExpr.Absent;
+	}
+
+	fn items(&self, close: string) List<PageExpr> {
+		var out: List<PageExpr> = [];
+		for self.wrong == "" && !self.has(close) {
+			out.push(self.expr());
+			if self.word() != close {
+				self.need(",");
+			}
+		}
+		return out;
+	}
+}
