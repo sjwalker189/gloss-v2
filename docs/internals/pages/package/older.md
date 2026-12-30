@@ -61,11 +61,9 @@ mutWord(n):
                 method can change it"
         return
     if n is neither a declaration nor a
-            Param, FieldDecl or
-            ExtendDecl:
+            Param nor a FieldDecl:
         return
     for each direct token t of n:
-        if t is an Fn: return
         if t is a Mut:
             sayMut(n, t)
             return
@@ -89,7 +87,7 @@ sayMut(n, t):
             changes its value)"
 ```
 
-TEXT is the text of the `SelfParam` as it stands. The capital letters F, S and R in the message are to be filled in, so that for `mut fn grow(self, n: int)` it says `mut fn grow(self, ...) is written fn grow(&self, ...)`. Behind the `fn` no `mut` is looked for: one that stands there belongs to a parameter, which is a node of its own.
+TEXT is the text of the `SelfParam` as it stands. The capital letters F, S and R in the message are to be filled in, so that for `mut fn grow(self, n: int)` it says `mut fn grow(self, ...) is written fn grow(&self, ...)`. A `mut` before a parameter belongs to the `Param`, which is a node of its own.
 
 ## extern and foreign
 
@@ -154,6 +152,8 @@ The rest depends on the kind of the node alone:
 | `Param`, `FieldDecl`, `VarDecl`, `ConstDecl` | see below | the node | |
 
 F is the text of the node's first token `Ident`, or `f` without one. The first token of an import is its first that is no white space and no comment, and WORD is its text.
+
+The compiler asks two things more that decide nothing, since the parser makes no such tree: whether a `mut` stands before an `impl`, or behind an `fn`.
 
 An interface's methods stand in its braces, and those of a `type T int { ... }` are passed over too, though such a type is written with an `impl` block today.
 
