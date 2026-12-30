@@ -17,8 +17,9 @@ A block is a row of statements. For most of them the first token says what comes
 block():
     m <- mark()
     need "{"
-    with arm off, header off, clause off:
-        statements()
+    with args off, guard off, header off:
+        with arm off, clause off:
+            statements()
     need "}"
     wrap(m, Block)
 
@@ -459,25 +460,27 @@ The table has the forms that the pseudocode reads otherwise. It refuses most. In
 
 Other forms are read by both and refused by the checker, `const a = 1;` in a function or `a[0::1]`.
 
-**A list that is taken for a type.** One of the forms has a cost for programs that are right. The compiler tests for the types `[]T` and `[4]T` before it reads a list, by [[rule 19 => look:19]]. If a token of the set [[rule:ElementType]] stands behind the list, or behind an index of it, the list is taken for the length of an array. A `*` is in the set, for a pointer's type begins with it. So `[10, 20][i] * 2` is refused, though it could mean only a product. With parentheses, `([10, 20])[i] * 2`, it is read. The pseudocode has no such test and reads both.
+**A list that is taken for a type.** The compiler tests for the types `[]T` and `[4]T` before it reads a list, by [[rule 19 => look:19]]. If a token of the set [[rule:ElementType]] stands behind the list, the list is taken for the length of an array. A `*` is in the set, for a pointer's type begins with it. No right program is lost by that, since a list cannot be multiplied, and the message speaks of the type. Behind an index the smaller set [[rule:InnerElementType]] holds, which has no `*`: `[10, 20][i] * 2` is a product. The pseudocode has no such test.
 
 {{check diagnostics}}
 | Statement | The compiler says |
 |---|---|
 | `val a = [10, 20][1] + 2; _ = a;` | accepted |
 | `val a = ([10, 20])[1] * 2; _ = a;` | accepted |
-| `val a = [10, 20][1] * 2; _ = a;` | ``expected `]` `` |
+| `val a = [10, 20][1] * 2; _ = a;` | accepted |
 | `val a = 1; _ = [a] * a;` | `is a type, not a value` |
 
-**`map` and `chan`.** Both are words of older Gloss, and good names for a variable today. But after a `(` the compiler takes either for a type, and so it does `map` before a `<`. These are faults, and the pseudocode reads all of these lines.
+**`map` and `chan`.** Both are words of older Gloss, and good names for a variable today. The compiler still reads the types for their messages, so `map` before a `<` asks [[rule 7 => look:7]], and `chan` starts a type only before a token that cannot go on with a variable, one of the set [[rule:ChanStart]].
 
 {{check diagnostics}}
 | Statement | The compiler says |
 |---|---|
 | `val map = 1; _ = map + 1;` | accepted |
-| `val map = 1; _ = (map + 1);` | ``expected `)` `` |
-| `val chan = 1; _ = (chan + 1);` | ``expected `)` `` |
-| `val map = 1; _ = map < 2;` | ``expected `>` `` |
+| `val map = 1; _ = (map + 1);` | accepted |
+| `val chan = 1; _ = (chan + 1) * chan;` | accepted |
+| `val map = 1; _ = map < 2;` | accepted |
+| `_ = map<string, int>();` | `write Map<string, int>, not map<string, int>` |
+| `_ = (chan int)(nil);` | `Gloss has no channel types` |
 
 ## The base layer
 

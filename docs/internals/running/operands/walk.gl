@@ -1,0 +1,867 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The way through a checked package: every place where an expression stands,
+// with the type that is expected there. The pages' program looks at the
+// expression, and what it notes is compared with the compiler's record.
+//
+// What is expected of an argument whose type has to be inferred, and in a few
+// rare statements, is not known here. Such an expression is not looked at,
+// but the functions and calls inside it are.
+
+import std.cmd.glossc.ast;
+import std.cmd.glossc.check;
+import std.cmd.glossc.cst;
+import std.cmd.glossc.types;
+import std.fmt;
+import std.text;
+
+// A Tail is what a block's last expression gives its value to.
+struct Tail {
+	ret: bool = false, // the function's result
+	result: ?types.Type = None,
+	what: string = "",
+}
+
+// Around is what is known of the function around: its results, or that they
+// come from what it returns.
+struct Around {
+	results: ?List<*types.Var> = None,
+	infer: bool = false,
+	inferred: ?types.Type = None,
+}
+
+struct Walk {
+	run: *Run,
+	world: *World,
+	around: *Around,
+	loops: List<?*Tail> = [],
+	funcs: Map<string, *types.Func> = {},
+	done: Map<check.NodeKey, bool> = {}, // what has been compared
+	wrong: List<string> = [],
+	compared: int = 0,
+	skipped: int = 0,
+	vals: int = 0, // the vals of constants
+	byKind: Map<string, int> = {},
+	conversions: Map<string, int> = {},
+	steps: List<List<string>> = [], // the calls of the traced procedures
+	other: ?fn(string, List<Val>) Val = None, // what is asked in place of the pages' program
+}
+
+fn posKey(p: types.Pos) string {
+	return `${p.file}:${p.line}:${p.col}`;
+}
+
+impl Walk {
+	fn here(self) *check.File {
+		return self.world.files[self.world.file];
+	}
+
+	fn place(&self, n: cst.Node) string {
+		val p = self.here().pos(n.start());
+		return `${p.file}:${p.line}:${p.col}: ${text.join(n.text().words(), " ")}`;
+	}
+
+	// ask runs a procedure of the pages, and then goes on with what they
+	// left to other chapters.
+	fn ask(&self, name: string, args: List<Val>, at: cst.Node) Val {
+		self.world.results = if self.around.infer { None } else { self.around.results };
+		types.NilPointers = types.isLegacyPkg(self.world.path);
+		types.CurrentPkg = Some(self.world.pkg);
+		self.run.found.outside = [];
+		val v = match self.other {
+			Some(other) => other(name, args),
+			None => match self.run.ask(name, args) {
+				Ok(v) => v,
+				Err(e) => {
+					self.wrong.push(`${self.place(at)}: ${e}`);
+					Val.Absent
+				},
+			},
+		};
+		for c in self.run.calls {
+			self.steps.push([fmt.sprint(c.deep), self.run.shown(c.args[0]), self.run.shown(c.args[1]).replace("main.", ""), self.shown(c.result).replace("main.", "")]);
+		}
+		val todo = self.run.found.outside;
+		self.run.found.outside = [];
+		for o in todo {
+			self.outside(o);
+		}
+		return v;
+	}
+
+	fn typeVal(self, t: ?types.Type) Val {
+		return match t {
+			Some(t) => Val.Of(t),
+			None => Val.Absent,
+		};
+	}
+
+	fn valued(&self, e: ast.Expr, hint: ?types.Type) Val {
+		return self.ask("valued", [Val.Node(e.syntax()), self.typeVal(hint)], e.syntax());
+	}
+
+	fn expr(&self, e: ast.Expr, hint: ?types.Type) Val {
+		return self.ask("expr", [Val.Node(e.syntax()), self.typeVal(hint)], e.syntax());
+	}
+
+	fn fit(&self, x: Val, t: types.Type, e: ast.Expr, place: string) {
+		if val Rec(_) = x {
+			_ = self.ask("fit", [x, Val.Of(t), Val.Node(e.syntax()), Val.Text(place)], e.syntax());
+		}
+	}
+
+	fn settled(&self, x: Val, e: ast.Expr) types.Type {
+		if val Rec(_) = x {
+			if val Of(t) = self.ask("settled", [x, Val.Node(e.syntax())], e.syntax()) {
+				return t;
+			}
+		}
+		return types.Invalid;
+	}
+
+	fn modeOf(self, x: Val) string {
+		if val Rec(r) = x {
+			if val Some((_, Symbol(m))) = r.fields.find(f => f.0 == "mode") {
+				return m;
+			}
+		}
+		return "Invalid";
+	}
+
+	fn typeOf(&self, x: Val) types.Type {
+		if val Rec(_) = x {
+			if val Of(t) = self.run.field(x, "type") {
+				return t;
+			}
+		}
+		return types.Invalid;
+	}
+
+	fn written(&self, t: ?ast.TypeRef) ?types.Type {
+		return self.world.typ((t?).syntax()).map(tm => tm.typ);
+	}
+
+	// unknown goes into an expression without knowing what is expected of
+	// it.
+	fn unknown(&self, n: cst.Node) {
+		if val Some(e) = ast.expr(n) {
+			self.skipped++;
+			match e {
+				Arrow(a) => {
+					self.function(a.block(), a.value(), &Around());
+					return;
+				},
+				FnLit(f) => {
+					self.literal(f);
+					return;
+				},
+				Call(c) => {
+					self.args(c);
+					if val Some(f) = c.callee() {
+						self.unknown(f.syntax());
+					}
+					return;
+				},
+				Match(m) => {
+					if val Some(s) = m.subject() {
+						_ = self.valued(s, None);
+					}
+				},
+				_ => {},
+			}
+		} else if val Some(s) = ast.stmt(n) {
+			self.stmt(s, None);
+			return;
+		}
+		for c in n.children() {
+			self.unknown(c);
+		}
+	}
+
+	// outside goes on with an expression that is about another chapter. What
+	// is expected of it is known.
+	fn outside(&self, o: Outside) {
+		match o.e {
+			Call(c) => {
+				// (sync.spawn may become another function: 2.11.)
+				if val Some(f) = c.callee().filter(f => !f.syntax().text().endsWith("spawn")) {
+					_ = self.ask("check", [Val.Node(f.syntax()), self.typeVal(o.hint), Val.Truth(true)], f.syntax());
+				}
+				self.args(c);
+			},
+			Arrow(a) => {
+				var around = &Around(infer: true);
+				if val Some(h) = o.hint {
+					if val s, ok = h.underlying().(*types.Signature); ok {
+						if !s.results.any(r => types.hasTypeParams(r.typ)) {
+							around = &Around(results: Some(s.results), infer: len(s.results) == 0 && a.value().isSome());
+						} else {
+							around = &Around();
+						}
+					}
+				}
+				self.function(a.block(), a.value(), around);
+			},
+			FnLit(f) => self.literal(f),
+			Match(m) => self.matched(m, &Tail(result: o.hint, what: "match arm")),
+			Stmt(s) => if val Some(st) = s.stmt() {
+				self.stmt(st, Some(&Tail(result: o.hint, what: match st {
+					If(_) => "if",
+					For(_) => "loop",
+					_ => "block",
+				})));
+			},
+			Element(e) => {
+				for a in e.attributes() {
+					match a.value() {
+						// (The parameter or the field says what is expected of
+						// another value: 3.9.)
+						Some(Embedded(x)) => match x {
+							Spread(_) => _ = self.valued(x, None),
+							_ => self.unknown(x.syntax()),
+						},
+						_ => {},
+					}
+				}
+				for c in e.children() {
+					match c {
+						Embedded(x) => _ = self.valued(x, None),
+						Child(c) => self.outside(Outside(e: ast.Expr.Element(c), hint: None, called: false)),
+						Text(_) => {},
+					}
+				}
+			},
+			Instantiate(i) => if val Some(b) = i.base() {
+				val isField = if val Field(_) = b { true } else { false };
+				_ = self.ask("check", [Val.Node(b.syntax()), Val.Absent, Val.Truth(o.called && isField)], b.syntax());
+			},
+			Cast(c) => if val Some(v) = c.value() {
+				_ = self.valued(v, None);
+			},
+			Binary(b) => {
+				if val Some(l) = b.lhs() {
+					_ = self.valued(l, None);
+				}
+				if val Some(r) = b.rhs() {
+					self.unknown(r.syntax());
+				}
+			},
+			_ => for c in o.e.syntax().children() {
+				self.unknown(c);
+			},
+		}
+	}
+
+	fn matched(&self, m: ast.MatchExpr, t: *Tail) {
+		if val Some(s) = m.subject() {
+			_ = self.valued(s, None);
+		}
+		for a in m.arms() {
+			if val Some(g) = a.guard() {
+				_ = self.expr(g, Some<types.Type>(types.Bool));
+			}
+			match a.body() {
+				Some(Value(e)) => self.tailValue(e, t),
+				Some(Statement(s)) => self.stmt(s, match s {
+					Block(b) => if ast.blockTail(b).isSome() { Some(t) } else { None },
+					If(i) => if ast.hasElse(i) { Some(t) } else { None },
+					_ => None,
+				}),
+				None => {},
+			}
+		}
+	}
+
+	// args goes on with the arguments of a call.
+	fn args(&self, c: ast.CallExpr) {
+		val args = c.args();
+		val all = () => {
+			for a in args {
+				if val Some(v) = a.value() {
+					self.unknown(v.syntax());
+				}
+			}
+		};
+		val tm = match c.callee().andThen(f => self.world.typ(f.syntax())) {
+			Some(tm) => tm,
+			None => {
+				all();
+				return;
+			},
+		};
+		val spread = args.any(a => a.label().isNone() && match a.value() {
+			Some(Spread(_)) => true,
+			_ => false,
+		});
+		if spread || args.any(a => a.isShorthand()) {
+			for a in args {
+				if val Some(v) = a.value() {
+					match v {
+						Spread(_) if tm.mode == check.Mode.Value && a.label().isNone() => _ = self.valued(v, None),
+						_ => self.unknown(v.syntax()),
+					}
+				}
+			}
+			return;
+		}
+		val context = "argument to " + c.callee().map(f => f.syntax().text().trim()).unwrap("");
+		if tm.mode == check.Mode.TypeExpr {
+			if types.hasTypeParams(tm.typ) && types.unalias(tm.typ) != tm.typ {
+				all();
+				return;
+			}
+			if val s, ok = tm.typ.underlying().(*types.Struct); ok {
+				if val n, named = types.unalias(tm.typ).(*types.Named); named && len(n.tparams) > 0 && len(n.targs) == 0 {
+					all();
+					return;
+				}
+				val labeled = args.any(a => a.label().isSome());
+				if labeled || len(args) == len(s.fields) {
+					for i, a in args {
+						val f = match a.label() {
+							Some(l) => s.field(l.text()),
+							None => if labeled { None } else { Some(s.fields[i]) },
+						};
+						match (a.value(), f) {
+							(Some(v), Some(f)) => self.fit(self.valued(v, Some(f.typ)), f.typ, v, self.around0()),
+							(Some(v), None) => self.unknown(v.syntax()),
+							_ => {},
+						}
+					}
+					return;
+				}
+			}
+			val plain = match typeof(tm.typ) {
+				*types.Named => len(tm.typ.tparams) == 0 || len(tm.typ.targs) > 0,
+				*types.Alias => len(tm.typ.tparams) == 0,
+				*types.Array => tm.typ.len >= 0,
+				_ => true,
+			};
+			val isChan = if val _, ok = tm.typ.underlying().(*types.Chan); ok { true } else { false };
+			if len(args) == 1 && plain && !isChan {
+				if val Some(v) = args[0].value() {
+					val arms = match v {
+						Match(_) | Switch(_) | Stmt(_) => true,
+						_ => false,
+					};
+					_ = self.valued(v, if arms { None } else { Some(tm.typ) });
+				}
+				return;
+			}
+			all();
+			return;
+		}
+		if tm.mode == check.Mode.BuiltinMode {
+			val name = c.callee().map(f => f.syntax().text().trim()).unwrap("");
+			if (name == "len" || name == "cap") && len(args) == 1 {
+				if val Some(v) = args[0].value() {
+					_ = self.valued(v, None);
+				}
+				return;
+			}
+			all();
+			return;
+		}
+		var ft = tm.typ;
+		if types.isOption(ft) {
+			if val e, ok = ft.underlying().(*types.Enum); ok {
+				ft = e.variant("Some").map(v => v.fields[0].typ).unwrap(ft);
+			}
+		}
+		if val sig, ok = ft.underlying().(*types.Signature); ok && len(sig.tparams) == 0 && self.world.info.instances.get(self.world.key(c.syntax())).isNone() {
+			if len(args) == 1 && len(sig.params) > 1 {
+				if val Some(Call(_)) = args[0].value() {
+					// f(g()), where g may have several results.
+					all();
+					return;
+				}
+			}
+			for i, a in args {
+				var t: ?types.Type = None;
+				if val Some(l) = a.label() {
+					t = sig.params.find(p => p.name == l.text()).map(p => p.typ);
+				} else if i < len(sig.params) - 1 || i < len(sig.params) && !sig.variadic {
+					t = Some(sig.params[i].typ);
+				} else if sig.variadic {
+					if val s, ok2 = sig.params[len(sig.params) - 1].typ.underlying().(*types.Slice); ok2 {
+						t = Some(s.elem);
+					}
+				}
+				match (a.value(), t) {
+					(Some(v), Some(t)) => self.fit(self.valued(v, Some(t)), t, v, context),
+					(Some(v), None) => self.unknown(v.syntax()),
+					_ => {},
+				}
+			}
+			return;
+		}
+		all();
+	}
+
+	// (A struct's fields are given in the words of the call around it.)
+	fn around0(self) string { return "argument"; }
+
+	fn literal(&self, f: ast.FnLit) {
+		if val Some(tm) = self.world.typ(f.syntax()) {
+			if val s, ok = tm.typ.underlying().(*types.Signature); ok {
+				self.function(f.body(), None, &Around(results: Some(s.results)));
+				return;
+			}
+		}
+		self.function(f.body(), None, &Around());
+	}
+
+	// function goes through a body.
+	fn function(&self, b: ?ast.Block, e: ?ast.Expr, a: *Around) {
+		val before = self.around;
+		val loops = self.loops;
+		val scope = self.world.scope;
+		if val Some(b) = b {
+			self.world.scope = self.world.info.scopes.get(self.world.key(b.syntax())) ?? scope;
+		}
+		self.around = a;
+		self.loops = [];
+		if val Some(e) = e {
+			if a.infer && a.results.isNone() {
+				_ = self.expr(e, None);
+			} else {
+				match a.results {
+					Some(rs) => if len(rs) == 1 {
+						val x = self.expr(e, Some(rs[0].typ));
+						if self.modeOf(x) != "NoValue" {
+							self.fit(x, rs[0].typ, e, "arrow function result");
+						}
+					} else {
+						val h: ?types.Type = if len(rs) > 1 { Some<types.Type>(&types.Tuple(elems: rs.map(r => r.typ).collect())) } else { None };
+						_ = self.expr(e, h);
+					},
+					None => self.unknown(e.syntax()),
+				}
+			}
+		}
+		if val Some(b) = b {
+			val some = a.infer || a.results.map(r => len(r) > 0).unwrap(true);
+			self.block(b, if some && !yields(b.syntax()) { Some(&Tail(ret: true, what: "function")) } else { None });
+		}
+		self.world.scope = scope;
+		self.around = before;
+		self.loops = loops;
+	}
+
+	fn block(&self, b: ast.Block, t: ?*Tail) {
+		val list = b.stmts();
+		val last = t.isSome() && ast.blockTail(b).isSome();
+		for i, s in list {
+			self.stmt(s, if last && i == len(list) - 1 { t } else { None });
+		}
+	}
+
+	// tailValue is the value of a block, an arm or a loop.
+	fn tailValue(&self, e: ast.Expr, t: *Tail) {
+		if t.ret {
+			self.returned([e], true);
+			return;
+		}
+		val x = self.expr(e, t.result);
+		if self.modeOf(x) == "Invalid" || self.modeOf(x) == "NoValue" {
+			return;
+		}
+		match t.result {
+			Some(r) => if r == types.UntypedNil && self.typeOf(x) != types.UntypedNil {
+				t.result = Some(self.settled(x, e));
+			} else {
+				self.fit(x, r, e, if t.what == "match arm" { t.what } else { t.what + " value" });
+			},
+			None => t.result = Some(self.settled(x, e)),
+		}
+	}
+
+	fn returned(&self, values: List<ast.Expr>, tail: bool) {
+		val a = self.around;
+		if a.infer {
+			for v in values {
+				val x = self.expr(v, a.inferred);
+				if self.modeOf(x) == "NoValue" {
+					continue;
+				}
+				match a.inferred {
+					Some(t) => self.fit(x, t, v, "return statement"),
+					None => a.inferred = Some(self.settled(x, v)),
+				}
+			}
+			return;
+		}
+		val want = match a.results {
+			Some(rs) => rs,
+			None => {
+				for v in values {
+					self.unknown(v.syntax());
+				}
+				return;
+			},
+		};
+		if len(values) == 1 && len(want) > 1 {
+			val wt = &types.Tuple(elems: want.map(r => r.typ).collect());
+			if val Tuple(tl) = values[0] {
+				val els = tl.elements();
+				if len(els) == len(want) {
+					for i, e in els {
+						self.fit(self.valued(e, Some(want[i].typ)), want[i].typ, e, "return statement");
+					}
+					return;
+				}
+			}
+			val x = self.expr(values[0], Some<types.Type>(wt));
+			if val Match(_) = values[0] {
+				if tail && self.modeOf(x) != "NoValue" {
+					self.fit(x, wt, values[0], "return statement");
+				}
+			}
+			return;
+		}
+		for i, v in values {
+			if i >= len(want) {
+				_ = self.expr(v, None);
+				continue;
+			}
+			val x = self.ask(if tail { "expr" } else { "valued" }, [Val.Node(v.syntax()), self.typeVal(Some(want[i].typ))], v.syntax());
+			if self.modeOf(x) != "NoValue" {
+				self.fit(x, want[i].typ, v, "return statement");
+			}
+		}
+	}
+
+	// stays compares whether the val that tok declares, of a constant of the
+	// type t, is one itself.
+	fn stays(&self, d: cst.Node, tok: ?cst.SyntaxToken, x: Val, t: types.Type) {
+		val name = match tok {
+			Some(t) => t,
+			None => return,
+		};
+		if name.text() == "_" || self.modeOf(x) != "Constant" {
+			return;
+		}
+		if val Truth(ours) = self.ask("staysConstant", [Val.Node(d), Val.Text(name.text()), Val.Of(t)], d) {
+			val theirs = match self.world.info.defs.get(check.tokenKey(self.world.file, name)) {
+				Some(o) => match typeof(o) {
+					*types.Const => true,
+					_ => false,
+				},
+				None => return,
+			};
+			self.vals++;
+			if ours != theirs {
+				self.wrong.push(`${self.place(d)}: the val of a constant: the pages say ${ours}, the compiler ${theirs}`);
+			}
+		}
+	}
+
+	// tested says that the names of an if val or for val are looked at.
+	fn declared(&self, d: ast.DeclareStmt, tested: bool = false) {
+		for v in d.values() {
+			if val Range(r) = v {
+				if val Some(over) = r.value() {
+					_ = self.valued(over, None);
+				}
+				continue;
+			}
+			val x = self.valued(v, None);
+			if !d.isVar() && !tested && len(d.values()) == len(d.targets()) && d.pattern().isNone() {
+				if val Name(n) = d.targets()[d.values().findIndex(w => w.syntax().id() == v.syntax().id()).unwrap(0)] {
+					self.stays(d.syntax(), n.name(), x, self.typeOf(x));
+				}
+			}
+			if d.isVar() && len(d.values()) == len(d.targets()) && self.modeOf(x) != "Invalid" {
+				_ = self.settled(x, v);
+			}
+		}
+	}
+
+	fn valueDecl(&self, d: ast.ValueDecl, place: string) {
+		val t = self.written(d.typ());
+		if len(d.values()) != len(d.names()) && len(d.values()) == 1 && t.isNone() {
+			_ = self.valued(d.values()[0], None);
+			return;
+		}
+		for v in d.values() {
+			val x = self.valued(v, t.filter(t => t != types.Invalid));
+			match t {
+				Some(t) => {
+					self.fit(x, t, v, place);
+					val basic = match typeof(t.underlying()) {
+						*types.Basic => true,
+						_ => false,
+					};
+					if d.syntax().tokens().first().map(k => k.text() == "val").unwrap(false) && basic && len(d.names()) == 1 && types.assignable(self.typeOf(x), t).isOk() {
+						self.stays(d.syntax(), d.name(), x, t);
+					}
+				},
+				None => if !d.isConst() {
+					_ = self.settled(x, v);
+				},
+			}
+		}
+	}
+
+	fn assigned(&self, a: ast.AssignStmt) {
+		val op = a.op().map(o => o.text()).unwrap("");
+		val targets, values = a.targets(), a.values();
+		var lhs: List<Val> = [];
+		for t in targets {
+			if op == "=" && t.syntax().text().trim() == "_" {
+				lhs.push(Val.Absent);
+				continue;
+			}
+			self.world.storing = Some(t.syntax());
+			lhs.push(self.ask("target", [Val.Node(t.syntax())], t.syntax()));
+			self.world.storing = None;
+		}
+		if len(values) == 1 && len(targets) > 1 {
+			_ = self.valued(values[0], None);
+			return;
+		}
+		for i, v in values {
+			val known = i < len(lhs) && self.modeOf(lhs[i]) != "Invalid";
+			val x = self.ask("valued", [Val.Node(v.syntax()), if known { Val.Of(self.typeOf(lhs[i])) } else { Val.Absent }], v.syntax());
+			if known && op == "=" {
+				self.fit(x, self.typeOf(lhs[i]), v, if len(targets) > 1 { "multiple assignment" } else { "assignment" });
+			} else if !known {
+				val t = self.settled(x, v);
+				if self.modeOf(x) != "Variable" && self.modeOf(x) != "Invalid" {
+					_ = self.ask("noNil", [Val.Of(t), Val.Node(v.syntax())], v.syntax());
+				}
+			}
+		}
+	}
+
+	fn stmt(&self, s: ast.Stmt, t: ?*Tail) {
+		match s {
+			Block(b) => self.block(b, t),
+			Expr(es) => if val Some(e) = es.expr() {
+				match t {
+					Some(t) => self.tailValue(e, t),
+					None => _ = self.expr(e, None),
+				}
+			},
+			Declare(d) => self.declared(d),
+			Assign(a) => self.assigned(a),
+			If(i) => {
+				if val Some(init) = ast.ifInit(i) {
+					self.stmt(init, None);
+				} else if val Some(e) = ast.ifInitExpr(i) {
+					_ = self.expr(e, None);
+				}
+				if val Some(b) = i.binding() {
+					self.declared(b, i.condition().isNone());
+				}
+				if val Some(c) = i.condition() {
+					_ = self.valued(c, Some<types.Type>(types.Bool));
+				}
+				if val Some(b) = i.then() {
+					self.block(b, t);
+				}
+				if val Some(e) = i.elseIf() {
+					self.stmt(ast.Stmt.If(e), t);
+				} else if val Some(b) = i.elseBlock() {
+					self.block(b, t);
+				}
+			},
+			For(f) => {
+				if val Some(init) = ast.forInit(f) {
+					match init {
+						Declare(d) => self.declared(d, ast.isForVal(f)),
+						_ => self.stmt(init, None),
+					}
+				} else if !f.isRange() {
+					if val Some(e) = f.clauseExpr(0) {
+						_ = self.expr(e, None);
+					}
+				}
+				if !f.isRange() {
+					if val Some(c) = f.condition() {
+						_ = self.valued(c, Some<types.Type>(types.Bool));
+					}
+					if val Some(p) = f.post() {
+						self.stmt(p, None);
+					} else if val Some(e) = f.clauseExpr(2) {
+						_ = self.expr(e, None);
+					}
+				}
+				self.loops.push(if f.isLoop() { t } else { None });
+				if val Some(b) = f.body() {
+					self.block(b, None);
+				}
+				self.loops.pop();
+			},
+			Return(r) => self.returned(r.values(), false),
+			Break(j) => if val Some(v) = j.value() {
+				match self.loops.last() {
+					Some(Some(t)) => self.tailValue(v, t),
+					_ => self.unknown(v.syntax()),
+				}
+			},
+			Unsafe(u) => if val Some(b) = u.body() {
+				self.block(b, None);
+			},
+			Labeled(l) => if val Some(s) = l.stmt() {
+				self.stmt(s, None);
+			},
+			Decl(d) => match d {
+				Const(v) => self.valueDecl(v, "declaration"),
+				Var(v) => self.valueDecl(v, "declaration"),
+				// (A function in a function is refused, and nothing in it is looked at.)
+				Fn(_) => self.skipped++,
+				_ => {},
+			},
+			_ => for c in s.syntax().children() {
+				self.unknown(c);
+			},
+		}
+	}
+
+	fn fnDecl(&self, d: ast.FnDecl) {
+		val f = match d.name().andThen(t => self.funcs.get(posKey(self.here().pos(t.start())))) {
+			Some(f) => f,
+			None => {
+				self.skipped++;
+				return;
+			},
+		};
+		for i, p in d.params() {
+			if val Some(v) = p.defaultValue() {
+				if i < len(f.sig.params) {
+					self.fit(self.valued(v, Some(f.sig.params[i].typ)), f.sig.params[i].typ, v, "default value");
+				}
+			}
+		}
+		self.function(d.body(), None, &Around(results: Some(f.sig.results)));
+	}
+
+	// file goes through a file, and compares.
+	fn file(&self, i: int) {
+		self.world.file = i;
+		self.run.found = Found();
+		self.through();
+		self.compare();
+	}
+
+	fn through(&self) {
+		for d in self.here().root.decls() {
+			match d {
+				Fn(f) => self.fnDecl(f),
+				Extend(e) => for m in e.methods() {
+					self.fnDecl(m);
+				},
+				Struct(s) => for m in s.methods() {
+					self.fnDecl(m);
+				},
+				Enum(s) => for m in s.methods() {
+					self.fnDecl(m);
+				},
+				Const(v) => self.valueDecl(v, "constant declaration"),
+				Var(v) => self.valueDecl(v, "variable declaration"),
+				_ => {},
+			}
+		}
+	}
+
+	fn compare(&self) {
+		val say = (n: cst.Node, what: string, ours: string, theirs: string) => {
+			self.wrong.push(`${self.place(n)}: ${what}: the compiler has ${theirs}, the pages ${ours}`);
+		};
+		for kn in self.run.found.order {
+			val k, n = kn;
+			self.compared++;
+			val kind = kindOf(Val.Node(n));
+			self.byKind[kind] = self.byKind[kind] + 1;
+			val ours = self.shown(self.run.found.types[k]);
+			val theirs = match self.world.info.types.get(k) {
+				Some(tm) => `${fmt.sprint(tm.mode).trimPrefix("Mode.")} ${tm.typ.string()}${tm.val.map(v => " " + v.exactString()).unwrap("")}`,
+				None => "nothing",
+			};
+			if ours != theirs {
+				say(n, "the operand", ours, theirs);
+			}
+			val cv = self.run.found.conversions.get(k).map(c => `${c.kind} from ${c.from.string()} to ${c.to.string()}`).unwrap("none");
+			val tcv = self.world.info.implicit.get(k).map(c => `${fmt.sprint(c.kind).trimPrefix("ConversionKind.")} from ${c.from.string()} to ${c.to.string()}`).unwrap("none");
+			if cv != tcv {
+				say(n, "the conversion", cv, tcv);
+			}
+			self.conversions[cv.words().first().unwrap("")] = self.conversions[cv.words().first().unwrap("")] + 1;
+			val v = self.run.found.variants.get(k).map(v => `${v.0.string()} ${v.1}`).unwrap("none");
+			val tv = self.world.info.variants.get(k).map(v => `${v.typ.string()} ${match typeof(v.typ.underlying()) {
+				*types.Enum => v.typ.underlying().(*types.Enum).variants[v.index].name,
+				_ => "?",
+			}}`).unwrap("none");
+			if v != tv {
+				say(n, "the variant", v, tv);
+			}
+		}
+	}
+
+	fn shown(&self, x: Val) string {
+		val c = if val Known(v) = self.run.field(x, "const") { " " + v.exactString() } else { "" };
+		return `${self.modeOf(x)} ${self.typeOf(x).string()}${c}`;
+	}
+}
+
+// yields tells whether a body yields, outside of the functions in it.
+fn yields(n: cst.Node) bool {
+	return n.children().any(c => c.kind() == cst.NodeKind.YieldStmt || c.kind() != cst.NodeKind.ArrowFn && c.kind() != cst.NodeKind.FnLit && yields(c));
+}
+
+fn walkOf(run: *Run) *Walk {
+	val w = &Walk(run: run, world: run.world, around: &Around());
+	val add = (f: *types.Func) => {
+		w.funcs[posKey(f.pos)] = f;
+		if val Some(r) = f.sig.recv {
+			w.world.params[r] = true;
+		}
+		for p in f.sig.params {
+			w.world.params[p] = true;
+		}
+	};
+	val object = (o: types.Object) => {
+		match typeof(o) {
+			*types.Func => add(o),
+			*types.TypeName => {
+				if val n, ok = types.unalias(o.objType()).(*types.Named); ok {
+					for m in n.allMethods() {
+						add(m);
+					}
+					if val i, isI = n.underlying().(*types.Interface); isI {
+						for m in i.methods {
+							add(m);
+						}
+					}
+				}
+			},
+			_ => {},
+		}
+	};
+	for name in w.world.pkg.scope.names() {
+		if val Some(o) = w.world.pkg.scope.lookup(name) {
+			object(o);
+		}
+	}
+	for d in w.world.info.defs.entries() {
+		object(d.1);
+	}
+	for f, _ in w.world.info.defaultBodies {
+		add(f);
+	}
+	for e in w.world.info.types.entries() {
+		if e.0.kind == cst.NodeKind.ArrowFn || e.0.kind == cst.NodeKind.FnLit {
+			if val s, ok = e.1.typ.(*types.Signature); ok {
+				for p in s.params {
+					w.world.params[p] = true;
+				}
+			}
+		}
+	}
+	return w;
+}

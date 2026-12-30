@@ -5,7 +5,7 @@ place: 2
 need: Required.
 search: How the Gloss parser decides whether a < after a name in an expression compares two values or starts type arguments. It looks ahead to the matching > and at the token behind it. The page has the procedure, the two lists of tokens it uses, traces of it, the cases it decides wrongly, and how to test it.
 
-```decls-scan typeArgsAhead angles nested | The parser at the `<` behind `a`, marked by the §. It goes through the tokens up to the matching `>`, and then asks what follows. Here a `(` does, so these are type arguments.
+```decls-scan typeArgsAhead angles | The parser at the `<` behind `a`, marked by the §. It goes through the tokens up to the matching `>`, and then asks what follows. Here a `(` does, so these are type arguments.
 f(a §< b, c > (d));
 ```
 
@@ -30,22 +30,14 @@ These are the steps of [[look-ahead rule 7 => look:7]].
 
 ```pseudo | Whether the < at the place lt starts type arguments.
 typeArgsAhead(lt):
+    typed <- before(lt) is TYPEIDENT
     i <- lt
     angles <- 1
-    nested <- 0
     repeat:
-        if i is ( "struct" | "interface" )
-                "{":
-            i <- closing(after(i))
         i <- after(i)
         if i is ( "(" | "[" | "{" ):
-            nested <- nested + 1
-        else if i is ( ")" | "]" | "}" ):
-            if nested = 0:
-                return no
-            nested <- nested - 1
-        else if i is ( ";" | ":" ):
-            if nested = 0:
+            i <- closer(i, typed)
+            if i = 0:
                 return no
         else if i is "<":
             angles <- angles + 1
@@ -56,17 +48,44 @@ typeArgsAhead(lt):
             if angles < 0:
                 return no
             if angles = 0:
-                return nested = 0
-                        and after(i) is
+                return after(i) is
                         AfterTypeArgs
         else if not i is InTypeArgs:
             return no
+
+closer(i, typed):  -- its end, or 0
+    if i is "{" and before(i) is
+            ( "struct" | "interface" ):
+        return closing(i)
+    angles <- 0
+    repeat:
+        i <- after(i)
+        if i is ( ")" | "]" | "}" ):
+            return i
+        if i is ( "(" | "[" | "{" ):
+            i <- closer(i, typed)
+            if i = 0:
+                return 0
+        else if i is ( ";" | ":" ):
+            angles <- 0
+        else if i is "<":
+            angles <- angles + 1
+        else if i is ( ">" | ">>" ):
+            angles <- angles - 1
+            if i is ">>":
+                angles <- angles - 1
+            if angles < 0:
+                if not typed:
+                    return 0
+                angles <- 0
+        else if not i is InTypeArgs:
+            return 0
 
 closing(i):              -- } for { at i
     depth <- 0
     repeat:
         if i is EOF:
-            return i
+            return 0
         if i is "{":
             depth <- depth + 1
         if i is "}":
@@ -74,9 +93,17 @@ closing(i):              -- } for { at i
         if depth = 0:
             return i
         i <- after(i)
+
+before(i):  -- the token before
+    repeat:
+        i <- i - 1
+        if not isTrivia(i):
+            return i
 ```
 
-`angles` counts the angles that are open, the first one included. `nested` counts the open round, square and curly brackets. They are two numbers, because a `>` inside of brackets must not end the search. If the last angle closes while a bracket is open, as in `a < (b > c)`, the answer is no.
+`angles` counts the angles that are open, the first one included. What stands in round, square or curly brackets is stepped over by `closer`, which has a count of its own: a `>` in there does not end the search. If the first closing bracket comes at the wrong place, as in `(a < b)`, the answer is no.
+
+A `>` inside of brackets for which no `<` is open there is an operator. `Array<int, min(N >> 1, 8)>(xs)` has one, in a constant. But `f(a < g(b >> 1), c > (d))` has one too, and is meant as two comparisons. Here the name before the first `<` decides: with a capital letter it is a type's.
 
 The two lists are sets of the grammar.
 
@@ -88,17 +115,17 @@ What is *not* in it decides most cases. `&&`, `||`, `==` and `=` are in no type,
 
 Three details:
 
-- **`;` and `:`** occur in types only inside of brackets, as in `f<fn(a: int) int>(x)`. Outside of any, they end the search with a no.
-- **The braces of a struct or an interface** may hold a whole declaration, with words such as `pub` in it. So they are stepped over as a whole. `closing` finds the `}`, counting curly brackets only. Without one it gives the end of the file, and the answer is no.
+- **`;` and `:`** occur in types only inside of brackets, as in `f<fn(a: int) int>(x)`. Outside of any, they end the search with a no, for they are not in the list.
+- **The braces of a struct or an interface** may hold a whole declaration, with words such as `pub` in it. So they are stepped over as a whole. `closing` finds the `}`, counting curly brackets only. Without one the answer is no.
 - **`>>` closes two.** If only one is open, `angles` falls below 0, and the answer is no. `>=` and `>>=` are not in the list at all. In a type they can end the arguments, `var x: List<int>= y;`, but in an expression `x = List<int>=y` is read as comparisons.
 
 The procedure only looks. If the answer is yes, [`genericArgs`](types.md#type-arguments) reads the same tokens again from the `<`, and it may still find an error, for the look is not exact: `f<a b>(c)` passes it.
 
-```decls-scan typeArgsAhead angles nested | The brackets are open at the first `>` and closed again when the last one comes.
+```decls-scan typeArgsAhead angles | The round brackets are stepped over with the `>` in them.
 x = f§<fn(a: List<int>) int>(d);
 ```
 
-```decls-scan typeArgsAhead angles nested | A comparison. The search ends at the first token that no type has.
+```decls-scan typeArgsAhead angles | A comparison. The search ends at the first token that no type has.
 x = a §< b && c > (d);
 ```
 
@@ -127,7 +154,7 @@ g(a < b, c > (d + 1))     // read as a<b, c>(d + 1)
 g((a < b), c > (d + 1))   // two comparisons
 ```
 
-The parentheses around the first comparison put a `)` in front of the `,`. That `)` has no opening after the `<`, so `nested` is 0 when it comes, and the answer is no.
+The parentheses around the first comparison put a `)` in front of the `,`. That `)` has no opening after the `<`, and it is not in the list, so the answer is no.
 
 A program that means this by accident does not compile to something else in silence. `a` would have to be generic, and `b` and `c` types. The checker reports that they are not.
 
@@ -144,7 +171,10 @@ In the Gloss tree the question is asked {{m decls.angles}} times. In {{m decls.o
 | `x = a §< b \|\| c > (d);` | no | no type has a `\|\|` |
 | `x = f§<Array<u8, N * 2>>(d);` | yes | a constant among them |
 | `x = f§<int>>(d);` | no | a `>>` with one angle open |
-| `x = f§<(int>)(d);` | no | the `>` in open parentheses |
+| `x = f§<(int>)(d);` | no | the `>` is in parentheses, and no `<` is |
+| `x = A§<g(a >> 1)>(d);` | yes | the same with a capital letter: an operator |
+| `f(a §< g(b >> 1), c > (d));` | no | without one: two comparisons |
+| `f(a §< g(List<int>), c > (d));` | yes | the `<` in the brackets has its `>` |
 | `x = f§<struct { pub a: int; b: T }>(d);` | yes | the braces are stepped over, with the `pub` |
 | `x = f§<{ pub }>(d);` | no | these are no struct's |
 | `x = f§<fn(a: int) int>(d);` | yes | the `:` is in brackets |
@@ -159,7 +189,7 @@ In the Gloss tree the question is asked {{m decls.angles}} times. In {{m decls.o
 
 The look goes through each token once. In the Gloss tree it takes {{m decls.walk}} turns of the loop on average, and {{m decls.longest}} in the longest case. For a comparison it is {{m decls.less}} on average. It ends at a `;` in {{m decls.atsemi}} of 100 cases, and in nearly all others at a token that no type has, such as `=`, `&&`, `||` or `return`.
 
-In the worst case the time grows with the square of the length. In a call with many comparisons as its arguments, `f(a < b, a < b, a < b)` and so on, every `<` looks to the end of the list. With 40,000 of them the compiler's parser took 7.5 seconds of a processor's time, and 0.02 seconds for the same text with `+` in place of `<`. Nobody writes such a call. If you read source from people that you do not trust, put a limit on the number of turns.
+In the worst case the time grows with the square of the length. In a call with many comparisons as its arguments, `f(a < b, a < b, a < b)` and so on, every `<` looks to the end of the list. Nobody writes such a call by hand, but a program may, and somebody who wants to stop your compiler will. The compiler has a remedy. One look passes every `<` that a later look would begin at, and can answer for them all: it keeps a stack of the `<` and the brackets that are open. A `>` gives the answer for the `<` on top, and a closing bracket, a `;` or the end of the search says no for those that are still open. If a look was longer than 200 tokens, the parser keeps these answers and does not look again. A call with 40,000 comparisons, which once took 7.5 seconds, is parsed in 0.02.
 
 ## Other ways
 

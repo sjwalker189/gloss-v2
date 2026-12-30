@@ -21,7 +21,7 @@ if the file is of older Gloss:
 last <- nothing
 ended <- no
 for each child c of n, in order:
-    if c is a node that is a Stmt:
+    if c is a Stmt or a DeclGroup:
         last <- c
         ended <- no
     else if c is a token ';':
@@ -40,7 +40,7 @@ else:
 
 *Has an else* means that there is an `elseIf` or an `elseBlock` in [the parts of the `if`](views.md#the-head-of-an-if). The function `hasElse` tells it. It asks for this one `if` and not for the chain: whether the last `if` of a chain has an else is looked at when the value is needed, and then the checker says what is missing.
 
-A declaration is a `Stmt` too, so it replaces what stood before it as the last one. A group of them, `var ( … )`, is a `DeclGroup`, which is in no sum, and the steps pass over it. That is an oversight of the compiler: in the body `if a { 1 } else { 2 } var (_ = two();)` the `if` is the tail, the function returns its value, and `two` is never called. Without the parentheses there is no tail, and the checker says "missing return". In your own version let a `DeclGroup` replace what stood before it.
+A declaration is a `Stmt` too, so it replaces what stood before it as the last one. A group of them, `var ( … )`, is a `DeclGroup`, which is in no sum, and still it replaces what stood before it. If it did not, the body `if a { 1 } else { 2 } var (_ = two();)` would return the value of the `if` and never call `two`. As it is, the body has no tail, and the checker says "missing return".
 
 A comment or a line break changes nothing. A file of older Gloss ends its statements with line breaks, and there no block has a value.
 
@@ -55,7 +55,7 @@ A comment or a line break changes nothing. A file of older Gloss ends its statem
 | `if a { b } else if c { d }` | `if a { b } else if c { d }` | there is an else. The second `if` has none, and the checker refuses it if a value is needed |
 | `if a { b } else { c } g();` | none | a statement follows, and it has its `;` |
 | `if a { b } else { c };` | none | the `;` |
-| `if a { b } else { c } var (x = a;)` | `if a { b } else { c }` | the group is passed over, which is the oversight |
+| `if a { b } else { c } var (x = a;)` | none | the group is the last statement |
 | `{ g(); a }` | `{ g(); a }` | a block in a block. Its value is that of its own tail |
 | `loop { break a; }` | `loop { break a; }` | its value is what `break` gives |
 | `for a { break; }` | none | a `for` may run no times |

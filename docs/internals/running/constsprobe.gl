@@ -1,0 +1,236 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// The compiler's checker, asked about constants. It reads lines from the
+// standard input, and prints one for each but the first:
+//
+//	decl TAB declarations of a package, on one line
+//	WHAT TAB EXPRESSION
+//
+// The declarations may be left out. An EXPRESSION after "package" is all
+// the declarations of a package of its own: the answer has a field for each
+// constant, "NAME computed" or "NAME constant, TYPE, VALUE", and then the
+// errors with their places in the line.
+//
+// WHAT is "expr" for the constant alone, "default" for a variable without
+// a type that gets it, or the type of that variable, which may be a union
+// such as "int | string". The answer's fields have tabs between them: the
+// type, the value, the bits of the f64 or f32 that a program gets, the
+// place of the union's type (-1: none), and the errors, each with its place
+// in the expression. If the checker ends with a panic, the answer is
+// "crash".
+
+package main;
+
+import std.fmt;
+import std.fs;
+import std.io;
+import std.math;
+import std.os;
+import std.process;
+import std.text;
+
+import std.cmd.glossc.check;
+import std.cmd.glossc.cst;
+import std.cmd.glossc.importer;
+import std.cmd.glossc.internal.go.constant;
+import std.cmd.glossc.types;
+
+struct Answer {
+	typ: string = "nothing",
+	value: string = "",
+	near: string = "",
+	member: int = -1,
+	errors: List<string> = [],
+}
+
+fn main() {
+	val args = os.args();
+	val dir = fs.dir(args[1]);
+	val cfg = text.join(fs.readText(args[1]).expect("the import configuration").lines().map(l => match l.cut("=") {
+		Some((name, file)) => name + "=" + (if file.startsWith("/") { file } else { fs.join(dir, file) }),
+		None => l,
+	}), "\n");
+	val lines = io.readText(io.stdin()).expect("the standard input").lines().collect();
+	val decls = lines.first().andThen(l => l.cutPrefix("decl\t"));
+	val rest = if decls.isSome() { lines[1:] } else { lines };
+	if len(args) > 2 {
+		if rest.any(l => l.startsWith("package\t")) {
+			for l in rest {
+				if val Some(src) = l.cutPrefix("package\t") {
+					fmt.println(package_(cfg, src));
+				} else {
+					for a in ask(cfg, decls.unwrap(""), [l]) {
+						fmt.println(shownAnswer(a));
+					}
+				}
+			}
+			return;
+		}
+		for a in ask(cfg, decls.unwrap(""), rest) {
+			fmt.println(shownAnswer(a));
+		}
+		return;
+	}
+	answer(args, "decl\t" + decls.unwrap(""), rest);
+}
+
+fn shownAnswer(a: Answer) string {
+	return text.join([a.typ, a.value, a.near, fmt.sprint(a.member), ...a.errors], "\t");
+}
+
+// package_ is the answer for a package's declarations.
+fn package_(cfg: string, src: string) string {
+	val file = check.parseFile("main.gl", src + "\nfn main() {}\n");
+	val pkg, _, diags = check.checkPackage("main", [file], imports(cfg));
+	var out: List<string> = [];
+	for n in file.root.decls().flatMap(d => match d { Const(vd) => vd.names(), _ => [] }) {
+		val name = n.text();
+		if val Some(o) = pkg.scope.lookup(name) {
+			out.push(match typeof(o) {
+				*types.Const => `${name} constant, ${o.typ.string().replace("main.", "")}, ${if o.value == nil { "" } else { shown(o.typ, o.value) }}`,
+				_ => `${name} computed`,
+			});
+		}
+	}
+	return text.join(out.concat(diags.filter(d => !d.warning && d.pos.line == 1).map(d => `${d.pos.col - 1} ${d.msg}`).collect().sortedBy(text.compare)), "\t");
+}
+
+// answer runs this program again for the lines, and for each half of them
+// if that ends with a panic.
+fn answer(args: List<string>, decls: string, lines: List<string>) {
+	if len(lines) == 0 {
+		return;
+	}
+	val out = process.command(os.executable().expect("this program"), args[0], args[1], "once").input(text.join([decls, ...lines], "\n") + "\n").allowFailure().run().expect("this program");
+	if out.code == 0 {
+		fmt.print(out.stdout);
+	} else if len(lines) == 1 {
+		fmt.println("crash\t\t\t-1");
+	} else {
+		answer(args, decls, lines[:len(lines) / 2]);
+		answer(args, decls, lines[len(lines) / 2:]);
+	}
+}
+
+// imports reads the packages of an import configuration. A place in it that
+// begins with no / is beside the file.
+fn imports(cfg: string) *importer.Importer {
+	return importer.newImporterWith((path: string) => {
+		val line = cfg.lines().find(l => l.startsWith("packagefile " + path + "=")).okOr(fmt.errorf("no export data for %s", path))?;
+		return fs.open(line.cut("=").unwrap(("", "")).1).map(f => {
+			val r: io.Reader = f;
+			return r;
+		}).mapErr(e => {
+			val err: error = e;
+			return err;
+		});
+	});
+}
+
+// before is what stands before the expression in the function
+// that a line becomes.
+fn before(what: string) string {
+	return match what {
+		"expr" => "val k = ",
+		"default" => "var k = ",
+		_ => `var k: ${what} = `,
+	};
+}
+
+// Ask asks the compiler for lines: what is wanted of a constant
+// (a type, a union, "expr" for its value alone, "default" for a variable
+// without a type), a tab, and the expression.
+fn ask(cfg: string, decls: string, lines: List<string>) List<Answer> {
+	var src = decls + "\n";
+	var starts: List<int> = [];
+	var from: List<int> = [];
+	for i, l in lines {
+		val what, e = l.cut("\t").unwrap(("expr", l));
+		starts.push(len(src));
+		src += `fn try${i}() { ` + before(what);
+		from.push(len(src));
+		src += e + "; _ = k; }\n";
+	}
+	src += "fn main() {}\n";
+	val file = check.parseFile("main.gl", src);
+	val pkg, info, diags = check.checkPackage("main", [file], imports(cfg));
+	var table = info;
+	var of: Map<int, int> = {};
+	for i, f in from {
+		of[f] = i;
+	}
+	val out = lines.map(_ => Answer()).collect();
+	eachNode(file.root.syntax(), n => {
+		if val Some(i) = of.get(int(n.start())) {
+			val what, e = lines[i].cut("\t").unwrap(("expr", lines[i]));
+			if int(n.end()) != from[i] + len(e) {
+				return;
+			}
+			if val Some(tm) = table.types.get(check.nodeKey(0, n)) {
+				out[i].typ = name(tm.typ);
+				if val Some(v) = tm.val {
+					out[i].value = shown(tm.typ, v);
+					out[i].near = bits(tm.typ, v);
+					if what.contains(" | ") {
+						val members = what.split(" | ").map(m => types.universeScope().lookup(m).orElse(() => pkg.scope.lookup(m)).expect("a type").objType()).collect();
+						out[i].member = check.constMember(&types.Union(members: members), tm.typ, v).unwrap(-1);
+					}
+				}
+			}
+		}
+	});
+	for d in diags {
+		// Each expression has a line of its own, after the declarations.
+		val i = d.pos.line - 2;
+		if i >= 0 && i < len(lines) && !d.warning {
+			val at = d.pos.col - 1 - (from[i] - starts[i]);
+			if at >= 0 && at < len(lines[i].cut("\t").unwrap(("", lines[i])).1) {
+				out[i].errors.push(`${at} ${d.msg}`);
+			}
+		}
+	}
+	for i in len(out) {
+		out[i].errors.sortBy(text.compare);
+	}
+	return out;
+}
+
+fn name(t: types.Type) string {
+	return t.string().replace("main.", "");
+}
+
+fn basic(t: types.Type) ?*types.Basic {
+	if val b, ok = t.underlying().(*types.Basic); ok {
+		return Some(b);
+	}
+	return None;
+}
+
+// shown is a value in full: a fraction n/d, or 0x.Mp+E with the
+// binary exponent of a number with 512 bits. (An int kept as a fraction is
+// shown as an int.)
+fn shown(t: types.Type, v: constant.Value) string {
+	val whole = basic(t).map(b => b.isInteger()).unwrap(false);
+	return if whole { constant.toInt(v).exactString() } else { v.exactString() };
+}
+
+// bits is the f64 or f32 that a program gets, as the back end makes it
+// (roundFloat of compiler/lib/backend/typecheck/const.gl): the nearest one, and
+// + 0, which makes 0 of -0. Too large is infinity here, and refused there.
+fn bits(t: types.Type, v: constant.Value) string {
+	if val Some(b) = basic(t) {
+		if b.isFloat() && v.kind() != constant.Unknown {
+			return if b.kind == types.BasicKind.F32 { fmt.sprintf("%08x", math.f32Bits(constant.float32Val(v).0 + 0)) } else { fmt.sprintf("%016x", math.f64Bits(constant.float64Val(v).0 + 0)) };
+		}
+	}
+	return "";
+}
+
+fn eachNode(n: cst.Node, f: fn(cst.Node)) {
+	f(n);
+	for c in n.children() {
+		eachNode(c, f);
+	}
+}
