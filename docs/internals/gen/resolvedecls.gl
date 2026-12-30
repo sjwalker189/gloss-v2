@@ -1,0 +1,623 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Chapter 2.7: the names of a package, and what each declares. The steps
+// of the page; no compiler.
+
+import std.text;
+
+impl Resolvemodel {
+	// resolve does all of it. found has for each file its imports.
+	fn resolve(&self, found: List<List<ResolveimportsImport>>) {
+		var consts: List<(int, ResolveoutlineNode)> = [];
+		for f in self.files {
+			self.imports(f, found[f.index]);
+			for d in f.outline.kids {
+				match d.word {
+					"import" => {},
+					"impl" => self.impls.push((f.index, d)),
+					"const" => {
+						self.capitals(d, "constant");
+						consts.push((f.index, d));
+					}
+					_ => {
+						if d.word == "var" {
+							self.capitals(d, "variable");
+						}
+						for i in len(d.names) {
+							self.declare(d, i);
+						}
+					}
+				}
+			}
+		}
+		self.findUniversal();
+		for c in consts {
+			self.file = c.0;
+			for i in len(c.1.names) {
+				self.declare(c.1, i);
+			}
+		}
+		for f in self.files {
+			for n in f.globs.keys().collect() {
+				if resolvemodelHas(self.pkg.names, n) {
+					delete(f.scope.names, n);
+				}
+			}
+		}
+		val names = self.pkg.names.keys().collect();
+		names.sort();
+		val own = (kinds: List<string>) => names.flatMap(n => self.pkg.names.entries().filter(e => e.0 == n && kinds.contains(e.1.kind)).map(e => e.1).collect()).collect();
+		for o in own(["alias"]) {
+			self.need(o);
+		}
+		self.aliasCircles(own(["alias"]));
+		for o in own(["type"]) {
+			self.need(o);
+		}
+		self.circles(own(["type"]));
+		for i in self.impls {
+			self.file = i.0;
+			self.impl_(i.1);
+		}
+		for c in self.conformances {
+			self.file = c.0;
+			self.conforms(c.1, c.2);
+		}
+		for o in own(["fn", "overload", "var", "const"]) {
+			self.value(o);
+		}
+	}
+
+	fn capitals(&self, d: ResolveoutlineNode, what: string) {
+		for n in d.names {
+			val c = n.1[0];
+			if d.has("pub") && 'a' <= c && c <= 'z' {
+				self.say(n.0, `name the pub ${what} ${resolveimportsFlip(n.1)}: constants and package variables start with a capital letter`);
+			}
+		}
+	}
+
+	// declare enters the name i of the declaration d in the package.
+	fn declare(&self, d: ResolveoutlineNode, i: int) {
+		val at, name = d.names[i];
+		if name == "_" || name == "init" && d.word == "fn" {
+			return;
+		}
+		var kind = match d.word {
+			"struct" | "enum" | "interface" | "type" => "type",
+			w => w,
+		};
+		var value = "";
+		if kind == "const" {
+			value = d.value("is").split(",").collect()[i];
+			if value == "computed" {
+				kind = "var";
+				value = "";
+			}
+		}
+		val o = &ResolvemodelObject(name: name, kind: kind, pkg: Some(self.pkg), pub_: d.has("pub"), file: self.file, at: at, decl: Some(d), value: value);
+		if kind == "fn" && ["fn", "if", "interface", "mut", "pub", "range", "struct", "switch"].contains(name) && !o.pub_ {
+			self.say(at, `${name} is a reserved word, and names a function only after a dot, in another package: make the function pub, or give it another name`);
+		}
+		if val Some(old) = self.pkg.names.get(name) {
+			self.say(at, `${name} redeclared in this package (other declaration at ${self.place(old)})`);
+			return;
+		}
+		self.pkg.names[name] = o;
+		val other = match self.pkg.names.get(resolveimportsFlip(name)) {
+			Some(x) if x != o => x,
+			_ => return,
+		};
+		val lower, upper = if name[0] >= 'a' { (o, other) } else { (other, o) };
+		if lower.pub_ && (lower.kind == "fn" || lower.kind == "overload") && upper.kind != "type" && upper.kind != "alias" {
+			self.say(at, `${name} and ${other.name} differ only in the case of the first letter, and ${lower.name} is pub: name one of them otherwise (other declaration at ${self.place(other)})`);
+		}
+	}
+
+	// place is filled in by whoever has the text of the files.
+	fn place(&self, o: *ResolvemodelObject) string {
+		return `{${o.file}:${o.at}}`;
+	}
+
+	// findUniversal finds the pub names that mean the universe's here.
+	fn findUniversal(&self) {
+		for name, o in self.pkg.names {
+			val u = match self.universe.names.get(name) {
+				Some(u) => u,
+				None => continue,
+			};
+			val typ = o.kind == "type" || o.kind == "alias";
+			val utyp = u.kind == "type" || u.kind == "collection";
+			if !o.pub_ || o.kind == "var" || o.kind == "const" || u.kind != "builtin" && !utyp || ["inspect", "echo", "matches", "todo"].contains(name) || name == "close" && self.pkg.path != "gloss/std/sync" || self.withheld(name) || typ && utyp && self.pkg.path != "gloss/std/c" {
+				continue;
+			}
+			self.universal[name] = u;
+		}
+	}
+
+	// writtenGeneric says whether the declaration of o has type parameters.
+	fn writtenGeneric(&self, o: *ResolvemodelObject) bool {
+		return o.decl.map(d => len(d.all("typeparam")) > 0).unwrap(false);
+	}
+
+	// need works out the type o, unless that has been begun.
+	fn need(&self, o: *ResolvemodelObject) {
+		val d = match o.decl {
+			Some(d) if o.state == "" && (o.kind == "type" || o.kind == "alias") => d,
+			_ => return,
+		};
+		val before = self.file;
+		self.file = o.file;
+		o.state = "begun";
+		self.steps.push(o.name);
+		self.work(o, d);
+		o.state = "done";
+		self.file = before;
+	}
+
+	fn work(&self, o: *ResolvemodelObject, d: ResolveoutlineNode) {
+		val s = self.generics(self.files[o.file].scope, d, Some(o));
+		match d.word {
+			"struct" => o.under = Some(&ResolvemodelType(kind: "struct", fields: self.fields(d, s, o.name))),
+			"enum" => o.under = Some(self.enum_(o, d, s)),
+			"interface" => o.under = Some(self.interface_(o, d, s)),
+			"alias" => o.under = Some(self.maybe(d.kids.find(k => k.word != "typeparam"), s)),
+			_ => {
+				val t = self.maybe(d.kids.find(k => k.word != "typeparam"), s);
+				val u = resolvemodelUnalias(t);
+				if u.kind == "named" {
+					o.definedAs = u.of;
+				}
+				o.under = Some(resolvemodelUnderlying(t));
+			}
+		}
+	}
+
+	fn fields(&self, d: ResolveoutlineNode, s: *ResolvemodelScope, of: string) List<*ResolvemodelField> {
+		var out: List<*ResolvemodelField> = [];
+		var group: List<*ResolvemodelField> = [];
+		for f in d.all("field") {
+			for n in f.names {
+				val v = &ResolvemodelField(name: n.1, typ: resolvemodelInvalid, pub_: f.has("pub"), optional: f.has("default"));
+				group.push(v);
+				if n.1 != "_" && out.any(g => g.name == n.1) {
+					self.say(n.0, `duplicate field ${n.1}`);
+					continue;
+				}
+				if of != "" {
+					if val Some(g) = out.find(g => g.name == resolveimportsFlip(n.1)) {
+						val lower = if n.1[0] >= 'a' && n.1[0] <= 'z' { v } else { g };
+						if lower.pub_ {
+							self.say(n.0, `${of}'s fields ${v.name} and ${g.name} differ only in the case of the first letter, and ${lower.name} is pub: name one of them otherwise`);
+							continue;
+						}
+					}
+				}
+				out.push(v);
+			}
+			if val Some(k) = f.kids.first() {
+				val t = self.typ(k, s);
+				for v in group {
+					v.typ = t;
+				}
+				group = [];
+			}
+		}
+		return out;
+	}
+
+	fn enum_(&self, o: *ResolvemodelObject, d: ResolveoutlineNode, s: *ResolvemodelScope) *ResolvemodelType {
+		val e = &ResolvemodelType(kind: "enum");
+		for v in d.all("variant") {
+			val name = v.names[0].1;
+			if e.variants.any(w => w.name == name) {
+				self.say(v.names[0].0, `duplicate variant ${name}`);
+				continue;
+			}
+			val w = &ResolvemodelVariant(name: name, kind: "unit");
+			if v.has("default") {
+				if len(v.kids) > 0 {
+					self.say(v.names[0].0, `the default variant ${name} has a payload: @default goes on a variant without one`);
+				} else if o.optional != 0 {
+					self.say(v.names[0].0, `${name} and ${e.variants[o.optional - 1].name} are both @default: an enum has one default variant`);
+				} else {
+					o.optional = len(e.variants) + 1;
+				}
+			}
+			for p in v.kids {
+				w.kind = if len(p.names) > 0 { "struct" } else { "tuple" };
+				w.fields.push(&ResolvemodelField(name: if len(p.names) > 0 { p.names[0].1 } else { "" }, typ: self.maybe(p.kids.first(), s), pub_: o.pub_ && len(p.names) > 0));
+				if len(p.kids) == 0 && len(p.names) > 0 {
+					self.say(p.at, `field ${p.names[0].1} needs a type: ${p.names[0].1}: T`);
+				}
+			}
+			e.variants.push(w);
+		}
+		return e;
+	}
+
+	fn interface_(&self, o: *ResolvemodelObject, d: ResolveoutlineNode, s: *ResolvemodelScope) *ResolvemodelType {
+		val t = &ResolvemodelType(kind: "interface");
+		for m in d.all("method") {
+			if len(m.names) == 0 {
+				continue;
+			}
+			val at, name = m.names[0];
+			val sig = self.signature(m, s, None);
+			for p in sig.params {
+				p.optional = false;
+			}
+			if len(sig.tparams) > 0 && self.pkg.path != "gloss/prelude" {
+				self.say(at, `an interface's method has no type parameters of its own: give them to the interface (interface ${o.name}<${sig.tparams[0].name}>), or write ${name} as a function`);
+				sig.tparams = [];
+			}
+			if t.methods.any(x => x.name == name) {
+				self.say(at, `duplicate method ${name}`);
+				continue;
+			}
+			t.methods.push(&ResolvemodelMethod(name: name, sig: sig, pub_: o.pub_ || m.has("pub")));
+		}
+		self.embeds(t, d, s);
+		return t;
+	}
+
+	// generics makes the scope of the type parameters of d.
+	fn generics(&self, parent: *ResolvemodelScope, d: ResolveoutlineNode, of: ?*ResolvemodelObject) *ResolvemodelScope {
+		val ps = d.all("typeparam");
+		if len(ps) == 0 {
+			return parent;
+		}
+		val s = &ResolvemodelScope(parent: Some(parent));
+		var made: List<*ResolvemodelObject> = [];
+		for i, p in ps {
+			val at, name = p.names[0];
+			val o = &ResolvemodelObject(name: name, kind: "param", pkg: Some(self.pkg), at: at, index: i, constraint: Some(resolvedeclsAny()));
+			if !resolvemodelHas(s.names, name) {
+				s.names[name] = o;
+			}
+			made.push(o);
+		}
+		// (An alias has none until its constraints are known.)
+		if val Some(o) = of {
+			if o.kind == "type" {
+				o.tparams = made;
+			}
+		}
+		var next = resolvedeclsAny();
+		var constOf = "";
+		for var i = len(ps) - 1; i >= 0; i-- {
+			if val Some(c) = ps[i].kids.first() {
+				constOf = "";
+				next = self.typ(c, s);
+				if self.isParam(next, c.at) {
+					next = resolvedeclsAny();
+				}
+				if ps[i].has("const") {
+					val t = resolvemodelUnalias(next);
+					if t.kind != "basic" || t.name != "int" && t.name != "bool" {
+						if t.kind != "invalid" {
+							self.say(c.at, `a constant parameter is an int or a bool, not ${resolvemodelText(next)}`);
+						}
+						constOf = "int";
+					} else {
+						constOf = t.name;
+					}
+					next = resolvedeclsAny();
+				}
+			}
+			made[i].constraint = Some(next);
+			made[i].constOf = constOf;
+		}
+		if val Some(o) = of {
+			if o.kind == "alias" {
+				o.tparams = made.filter(p => s.names.get(p.name) == Some(p)).collect();
+			}
+		}
+		return s;
+	}
+
+	// signature reads the head of a function, in the scope s.
+	fn signature(&self, d: ResolveoutlineNode, s0: *ResolvemodelScope, self_: ?*ResolvemodelType) *ResolvemodelSig {
+		val s = self.generics(s0, d, None);
+		val sig = &ResolvemodelSig();
+		if s != s0 {
+			sig.tparams = s.names.values().collect();
+			sig.tparams.sortBy((a, b) => a.index - b.index);
+		}
+		var group: List<*ResolvemodelField> = [];
+		var optional = false;
+		val ps = d.all("param");
+		for p in ps {
+			val at, name = if len(p.names) > 0 { p.names[0] } else { (p.at, "") };
+			if p.has("default") {
+				optional = true;
+			} else if optional && !p.has("variadic") && name != "" {
+				self.say(at, `parameter ${name} needs a default value: it follows a parameter with one`);
+			}
+			if name != "" && name != "_" && sig.params.concat(group).any(q => q.name == name) {
+				self.say(at, `duplicate parameter ${name}`);
+			}
+			group.push(&ResolvemodelField(name: name, typ: resolvemodelInvalid, optional: p.has("default")));
+			if val Some(k) = p.kids.first() {
+				var t = self.typ(k, s);
+				if sig.variadic {
+					self.say(p.at, "only the last parameter takes any number of arguments: a parameter after a ...T has nothing left to take");
+				}
+				if p.has("variadic") {
+					t = &ResolvemodelType(kind: "list", parts: [t]);
+					sig.variadic = true;
+				}
+				for q in group {
+					q.typ = t;
+				}
+				sig.params.push(...group);
+				group = [];
+			}
+		}
+		sig.params.push(...group);
+		self.noType(ps, "parameter");
+		if val (Some(t), Some(r)) = (self_, d.one("results")) {
+			if len(r.kids) == 1 && r.kids[0].text == "self" {
+				sig.results = [&ResolvemodelField(name: "", typ: t)];
+				return sig;
+			}
+		}
+		sig.results = self.results(d, s);
+		return sig;
+	}
+
+	// value works out the type of a function, or the written type of a
+	// variable or constant.
+	fn value(&self, o: *ResolvemodelObject) {
+		self.file = o.file;
+		val d = match o.decl {
+			Some(d) => d,
+			None => return,
+		};
+		val s = self.files[o.file].scope;
+		match o.kind {
+			"fn" => o.sig = Some(self.signature(d, s, None)),
+			"overload" => for m in d.kids {
+				match self.pkg.names.get(m.names[0].1) {
+					Some(f) if f.kind == "fn" => o.funcs.push(f),
+					_ => self.say(m.at, `${m.names[0].1} is not a function of this package`),
+				}
+			},
+			_ => if val Some(k) = d.kids.first() {
+				o.typ = Some(self.typ(k, s));
+			},
+		}
+	}
+
+	// self_ is the type that self has in the methods of the type o.
+	fn self_(&self, o: *ResolvemodelObject) *ResolvemodelType {
+		return resolvemodelNamed(o, o.tparams.map(p => resolvemodelNamed(p, [])).collect());
+	}
+
+	// implBase is the declared type whose name stands in the head of an
+	// impl block.
+	fn implBase(&self, t: ResolveoutlineNode, s: *ResolvemodelScope) ?*ResolvemodelObject {
+		if t.word != "name" || len(t.names) == 0 {
+			return None;
+		}
+		var o = self.lookupParent(s, t.names[0].1).map(f => f.1);
+		if len(t.names) == 2 {
+			o = o.andThen(o => o.imported).andThen(p => p.names.get(t.names[1].1));
+		}
+		return o.filter(o => o.kind == "type" && (o.pkg.isSome() || o.name == "error"));
+	}
+
+	// impl_ reads an impl block.
+	fn impl_(&self, d: ResolveoutlineNode) {
+		val t = match d.one("for") {
+			Some(f) => f.kids[0],
+			None => return,
+		};
+		val file = self.files[self.file].scope;
+		var written = d.all("typeparam");
+		// impl<T> Box<T> says nothing more than impl Box<T>.
+		if len(written) == len(t.kids) && resolvemodelNumbered(written).all(e => {
+			val a = t.kids[e.0];
+			len(e.1.kids) == 0 && a.word == "name" && len(a.kids) == 0 && len(a.names) == 1 && a.names[0].1 == e.1.names[0].1
+		}) {
+			written = [];
+		}
+		var s = self.generics(file, ResolveoutlineNode(word: "impl", at: d.at, kids: written), None);
+		var params: List<*ResolvemodelObject> = [];
+		if s == file {
+			s = &ResolvemodelScope(parent: Some(file));
+		} else {
+			params = s.names.values().collect();
+			params.sortBy((a, b) => a.index - b.index);
+		}
+		var fresh: List<(int, int, string)> = [];
+		for i, a in t.kids.filter(k => k.word != "expression").collect() {
+			if a.word == "name" && len(a.kids) == 0 && len(a.names) == 1 && self.lookupParent(s, a.names[0].1).isNone() {
+				fresh.push((i, a.names[0].0, a.names[0].1));
+			}
+		}
+		val base = self.implBase(t, file);
+		if val Some(o) = base {
+			val n = t.kids.count(k => k.word != "expression");
+			if o.pkg.map(p => p == self.pkg).unwrap(false) && len(written) == 0 && (n == 0 || n == len(o.tparams) && len(fresh) == n) {
+				self.ownImpl(o, d, t, fresh, s);
+				return;
+			}
+		}
+		for f in fresh {
+			val p = &ResolvemodelObject(name: f.2, kind: "param", pkg: Some(self.pkg), at: f.1, index: len(params), constraint: Some(resolvedeclsAny()));
+			if val Some(o) = base {
+				if f.0 < len(o.tparams) {
+					p.constraint = o.tparams[f.0].constraint;
+					p.constOf = o.tparams[f.0].constOf;
+				}
+			}
+			if !resolvemodelHas(s.names, f.2) {
+				s.names[f.2] = p;
+			}
+			params.push(p);
+		}
+		if val Some(o) = base {
+			val args = o.tparams.map(p => resolvemodelNamed(p, [])).collect();
+			for k, f in fresh {
+				if f.0 < len(args) {
+					args[f.0] = resolvemodelNamed(params[len(params) - len(fresh) + k], []);
+				}
+			}
+			for p in params {
+				p.constraint = p.constraint.map(c => resolvemodelReplace(c, o.tparams, args));
+			}
+		}
+		val x = self.typ(t, s);
+		if x.kind == "invalid" {
+			return;
+		}
+		if resolvemodelUnderlying(x).kind == "interface" || resolvemodelUnalias(x).kind == "param" {
+			self.say(t.at, `cannot extend ${resolvemodelText(x)}: an interface's methods are declared in it`);
+			return;
+		}
+		if val Some(c) = d.one("interface") {
+			self.say(c.at, "only extend of a type of this package, as it is declared, can declare the interfaces it implements");
+		}
+		if !resolvemodelHas(s.names, "Self") {
+			s.names["Self"] = &ResolvemodelObject(name: "Self", kind: "alias", state: "done", under: Some(x));
+		}
+		for m in d.all("method") {
+			if len(m.names) == 0 {
+				continue;
+			}
+			val at, name = m.names[0];
+			val by = resolvedeclsSelf(m);
+			if by == "" {
+				self.say(at, `${name} needs a self or &self parameter: only a type of this package, as it is declared, can have static functions`);
+				continue;
+			}
+			val sig = self.signature(m, s, Some(x));
+			sig.tparams = params.concat(sig.tparams);
+			sig.params = [&ResolvemodelField(name: "self", typ: if by == "&self" { &ResolvemodelType(kind: "pointer", parts: [x]) } else { x })].concat(sig.params);
+			self.others.push((name, sig, m.has("pub")));
+		}
+	}
+
+	// ownImpl reads the block of a type of this package.
+	fn ownImpl(&self, o: *ResolvemodelObject, d: ResolveoutlineNode, t: ResolveoutlineNode, fresh: List<(int, int, string)>, s: *ResolvemodelScope) {
+		if resolvemodelUnderlying(resolvemodelNamed(o, [])).kind == "interface" {
+			self.say(t.at, `cannot extend ${o.name}: an interface's methods are declared in it`);
+			return;
+		}
+		for f in fresh {
+			if !resolvemodelHas(s.names, f.2) {
+				s.names[f.2] = o.tparams[f.0];
+			}
+		}
+		if len(t.kids) == 0 {
+			for p in o.tparams {
+				s.names[p.name] = p;
+			}
+		}
+		s.names["Self"] = &ResolvemodelObject(name: "Self", kind: "alias", state: "done", under: Some(self.self_(o)));
+		self.typ(t, s);
+		for c in d.all("interface") {
+			self.conformances.push((self.file, c, s));
+		}
+		for m in d.all("method") {
+			if len(m.names) == 0 {
+				continue;
+			}
+			if resolvedeclsSelf(m) == "" {
+				self.static(o, m, s);
+			} else {
+				self.method(o, m, s);
+			}
+		}
+	}
+
+	// static declares a function of the type o without self. The type's
+	// parameters are its first ones, as copies.
+	fn static(&self, o: *ResolvemodelObject, m: ResolveoutlineNode, s: *ResolvemodelScope) {
+		val at, name = m.names[0];
+		val own = &ResolvemodelScope(parent: Some(s));
+		var params = o.tparams.map(p => &ResolvemodelObject(...*p)).collect();
+		for n, x in s.names {
+			if val Some(i) = o.tparams.findIndex(p => p == x) {
+				params[i].name = n;
+				own.names[n] = params[i];
+			}
+		}
+		val args = params.map(p => resolvemodelNamed(p, [])).collect();
+		for p in params {
+			p.constraint = p.constraint.map(c => resolvemodelReplace(c, o.tparams, args));
+		}
+		own.names["Self"] = &ResolvemodelObject(name: "Self", kind: "alias", state: "done", under: Some(resolvemodelNamed(o, args)));
+		val sig = self.signature(m, own, None);
+		sig.tparams = params.concat(sig.tparams);
+		if self.others.any(x => x.0 == `${o.name}.${name}`) {
+			self.say(at, `${o.name} has two static functions named ${name}`);
+		} else if o.methods.any(x => x.name == name) {
+			self.say(at, `${o.name} has a method and a static function named ${name}`);
+		} else {
+			self.others.push((`${o.name}.${name}`, sig, m.has("pub")));
+		}
+	}
+
+	// method adds a method to the type o.
+	fn method(&self, o: *ResolvemodelObject, m: ResolveoutlineNode, s: *ResolvemodelScope) {
+		val at, name = m.names[0];
+		var t = self.self_(o);
+		if resolvedeclsSelf(m) == "&self" {
+			t = &ResolvemodelType(kind: "pointer", parts: [t]);
+		}
+		val before = len(self.edges);
+		val sig = self.signature(m, s, Some(t));
+		self.ownNodes(before, o, sig);
+		val pub_ = m.has("pub");
+		if o.methods.any(x => x.name == name) {
+			self.say(at, `${o.name} has two methods named ${name}`);
+			return;
+		}
+		val small = name[0] >= 'a' && name[0] <= 'z';
+		val other = resolveimportsFlip(name);
+		if val Some(x) = o.methods.find(x => x.name == other && other != name) {
+			if if small { pub_ } else { x.pub_ } {
+				self.say(at, `${o.name}'s methods ${name} and ${other} differ only in the case of the first letter, and ${if small { name } else { other }} is pub: name one of them otherwise`);
+				return;
+			}
+		}
+		if val Some(f) = o.under.andThen(u => u.fields.find(f => f.name == other)) {
+			if o.under.unwrap(resolvemodelInvalid).kind == "struct" && if small { pub_ } else { f.pub_ } {
+				self.say(at, `${o.name}'s field ${other} and method ${name} differ only in the case of the first letter, and ${if small { name } else { other }} is pub: name one of them otherwise`);
+				return;
+			}
+		}
+		o.methods.push(&ResolvemodelMethod(name: name, sig: sig, pub_: pub_, self_: resolvedeclsSelf(m)));
+	}
+
+	// conforms looks at the I of impl I for T. Whether T has what I asks
+	// for is chapter 2.17.
+	fn conforms(&self, c: ResolveoutlineNode, s: *ResolvemodelScope) {
+		val t = self.typ(c.kids[0], s);
+		if t.kind != "invalid" && (resolvemodelUnderlying(t).kind != "interface" || resolvemodelUnalias(t).kind == "param") {
+			self.say(c.at, `${resolvemodelText(t)} is not an interface`);
+		}
+	}
+}
+
+fn resolvedeclsSelf(m: ResolveoutlineNode) string {
+	return if m.has("&self") { "&self" } else if m.has("self") { "self" } else { "" };
+}
+
+fn resolvedeclsAny() *ResolvemodelType {
+	return &ResolvemodelType(kind: "interface");
+}
+
+// resolvedeclsNames puts the names of a package's source in a text, for a
+// figure.
+fn resolvedeclsNames(p: *ResolvemodelPackage) string {
+	val names = p.names.keys().collect();
+	names.sort();
+	return text.join(names, " ");
+}

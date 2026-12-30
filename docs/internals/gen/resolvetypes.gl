@@ -1,0 +1,549 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Chapter 2.7: from a written type to its record. The steps of the page;
+// no compiler.
+
+import std.text;
+
+impl Resolvemodel {
+	fn maybe(&self, n: ?ResolveoutlineNode, s: *ResolvemodelScope) *ResolvemodelType {
+		return match n {
+			Some(n) => self.typ(n, s),
+			None => resolvemodelInvalid,
+		};
+	}
+
+	fn typ(&self, n: ResolveoutlineNode, s: *ResolvemodelScope) *ResolvemodelType {
+		val inner = () => self.maybe(n.kids.first(), s);
+		match n.word {
+			"name" => return self.nameType(n, s),
+			"pointer" => return &ResolvemodelType(kind: "pointer", parts: [inner()]),
+			"option" => return self.optionOf(inner()),
+			"group" => return inner(),
+			"tuple" => return &ResolvemodelType(kind: "tuple", parts: n.kids.map(k => self.typ(k, s)).collect()),
+			"channel" => return &ResolvemodelType(kind: "channel", mark: if n.has("send") { "send" } else if n.has("receive") { "receive" } else { "" }, parts: [inner()]),
+			"tilde" => return &ResolvemodelType(kind: "interface", terms: [(true, inner())]),
+			"function" => return self.functionType(n, s),
+			"union" => return self.union(n, s),
+			"struct" => return &ResolvemodelType(kind: "struct", fields: self.fields(n, s, "")),
+			"interface" => {
+				val t = &ResolvemodelType(kind: "interface");
+				for m in n.all("method") {
+					val sig = self.signature(m, s, None);
+					for p in sig.params {
+						p.optional = false;
+					}
+					t.methods.push(&ResolvemodelMethod(name: m.names[0].1, sig: sig, pub_: true));
+				}
+				self.embeds(t, n, s);
+				return t;
+			}
+			"oldlist" => {
+				val e = inner();
+				self.say(n.at, `write List<${n.kids[0].text}>, not []${n.kids[0].text}`);
+				return &ResolvemodelType(kind: "list", parts: [e]);
+			}
+			_ => return resolvemodelInvalid,
+		}
+	}
+
+	fn optionOf(&self, t: *ResolvemodelType) *ResolvemodelType {
+		val names = match self.prelude {
+			Some(p) => p.names,
+			None => self.pkg.names,
+		};
+		return match names.get("Option") {
+			Some(o) => self.instance(o, [t]),
+			None => resolvemodelInvalid,
+		};
+	}
+
+	// instance is the type o with arguments.
+	fn instance(&self, o: *ResolvemodelObject, args: List<*ResolvemodelType>) *ResolvemodelType {
+		if o.kind != "alias" {
+			return resolvemodelNamed(o, args);
+		}
+		val rhs = o.under.unwrap(resolvemodelInvalid);
+		if len(o.tparams) > 0 {
+			return resolvemodelReplace(rhs, o.tparams, args);
+		}
+		// (type Option = core.Option: the alias of a generic type.)
+		return match rhs.of {
+			Some(g) if len(rhs.parts) == 0 => self.instance(g, args),
+			_ => rhs,
+		};
+	}
+
+	fn embeds(&self, t: *ResolvemodelType, n: ResolveoutlineNode, s: *ResolvemodelScope) {
+		for e in n.all("embeds") {
+			val x = self.typ(e.kids[0], s);
+			if !self.isParam(x, e.at) {
+				t.embeds.push(x);
+			}
+		}
+	}
+
+	// isParam refuses a type parameter where a constraint is wanted.
+	fn isParam(&self, t: *ResolvemodelType, at: int) bool {
+		val u = resolvemodelUnalias(t);
+		if u.kind != "param" {
+			return false;
+		}
+		self.say(at, `${resolvemodelText(u)} is a type parameter, and can't be a constraint: write the constraint it has`);
+		return true;
+	}
+
+	fn union(&self, n: ResolveoutlineNode, s: *ResolvemodelScope) *ResolvemodelType {
+		val u = &ResolvemodelType(kind: "union");
+		var terms: List<(bool, *ResolvemodelType)> = [];
+		var endless = false;
+		val add = (t: *ResolvemodelType) => {
+			if endless || t.kind == "invalid" || !u.parts.any(m => resolvemodelSame(m, t)) {
+				u.parts.push(t);
+				terms.push((false, t));
+			}
+		};
+		for m in n.kids {
+			if m.word == "tilde" {
+				terms.push((true, self.maybe(m.kids.first(), s)));
+				continue;
+			}
+			if m.text == "nil" {
+				u.hasNil = true;
+				continue;
+			}
+			val t = self.typ(m, s);
+			endless = endless || resolvecyclesEndless(t, {});
+			if !endless {
+				val a = resolvemodelUnalias(t);
+				if a.kind == "union" {
+					for x in a.parts {
+						add(x);
+					}
+					u.hasNil = u.hasNil || a.hasNil;
+					continue;
+				}
+			}
+			add(t);
+		}
+		return if len(terms) > len(u.parts) { &ResolvemodelType(kind: "interface", terms: terms) } else { u };
+	}
+
+	// functionType is a type that begins with fn.
+	fn functionType(&self, n: ResolveoutlineNode, s: *ResolvemodelScope) *ResolvemodelType {
+		val named = n.all("param");
+		for p in named {
+			if p.has("default") {
+				self.say(p.at, "only the parameters of a declared function can have default values");
+			}
+		}
+		val sig = &ResolvemodelSig();
+		if len(named) > 0 {
+			// (Each type is looked at once for each name of its group.)
+			var typed: List<(ResolveoutlineNode, ResolveoutlineNode)> = [];
+			var next: ?ResolveoutlineNode = None;
+			for var i = len(named) - 1; i >= 0; i-- {
+				if val Some(t) = named[i].kids.first() {
+					next = Some(t);
+				}
+				if val Some(t) = next {
+					typed.push((named[i], t));
+				}
+			}
+			for var i = len(typed) - 1; i >= 0; i-- {
+				val p, t = typed[i];
+				sig.params.push(self.param(sig, p, self.typ(t, s)));
+			}
+			self.noType(named, "parameter");
+		} else {
+			for k in n.kids {
+				if k.word != "results" {
+					sig.params.push(&ResolvemodelField(name: "", typ: self.typ(k, s)));
+				}
+			}
+			if n.has("variadic") {
+				val last = sig.params[len(sig.params) - 1];
+				last.typ = &ResolvemodelType(kind: "list", parts: [last.typ]);
+				sig.variadic = true;
+			}
+		}
+		sig.results = self.results(n, s);
+		return &ResolvemodelType(kind: "function", sig: Some(sig));
+	}
+
+	fn param(&self, sig: *ResolvemodelSig, p: ResolveoutlineNode, t: *ResolvemodelType) *ResolvemodelField {
+		if p.has("variadic") {
+			sig.variadic = true;
+			return &ResolvemodelField(name: if len(p.names) > 0 { p.names[0].1 } else { "" }, typ: &ResolvemodelType(kind: "list", parts: [t]));
+		}
+		return &ResolvemodelField(name: if len(p.names) > 0 { p.names[0].1 } else { "" }, typ: t, optional: p.has("default"));
+	}
+
+	// noType refuses a list whose last member has no type.
+	fn noType(&self, ps: List<ResolveoutlineNode>, what: string) {
+		if val Some(p) = ps.last() {
+			if len(p.kids) == 0 && len(p.names) > 0 && !p.has("colon") {
+				self.say(p.names[0].0, `${what} ${p.names[0].1} needs a type: ${p.names[0].1}: T`);
+			}
+		}
+	}
+
+	// results are the results of a function, or of a function type.
+	fn results(&self, n: ResolveoutlineNode, s: *ResolvemodelScope) List<*ResolvemodelField> {
+		val r = match n.one("results") {
+			Some(r) => r,
+			None => return [],
+		};
+		val named = r.all("result");
+		if len(named) == 0 {
+			return r.kids.map(k => &ResolvemodelField(name: "", typ: self.typ(k, s))).collect();
+		}
+		var out: List<*ResolvemodelField> = [];
+		var group: List<*ResolvemodelField> = [];
+		for p in named {
+			if p.has("default") {
+				self.say(p.at, "only the parameters of a declared function can have default values");
+			}
+			group.push(&ResolvemodelField(name: if len(p.names) > 0 { p.names[0].1 } else { "" }, typ: resolvemodelInvalid));
+			if val Some(k) = p.kids.first() {
+				val t = self.typ(k, s);
+				for q in group {
+					q.typ = t;
+				}
+				out.push(...group);
+				group = [];
+			}
+		}
+		out.push(...group);
+		self.noType(named, "result");
+		return out;
+	}
+
+	// nameType is the type that a name stands for, with its arguments.
+	fn nameType(&self, n: ResolveoutlineNode, s: *ResolvemodelScope) *ResolvemodelType {
+		if len(n.names) == 0 {
+			for a in n.kids {
+				if a.word != "expression" {
+					self.typ(a, s);
+				}
+			}
+			self.say(n.at, "missing type name");
+			return resolvemodelInvalid;
+		}
+		val at, last = n.names[len(n.names) - 1];
+		val found = match self.findType(n, s) {
+			Found(o) => o,
+			Collection => return self.collection(n, s),
+			Refused => return resolvemodelInvalid,
+			Nothing => {
+				self.arguments([], n, s);
+				self.undefined(n, at);
+				return resolvemodelInvalid;
+			}
+		};
+		val o = found;
+		// (The compiler asks this before the type is worked out: see the page.)
+		val params = if o.tparams.any(p => p.constOf != "") { o.tparams } else { [] };
+		if len(params) > 0 && len(n.kids) > 0 && len(n.kids) != len(params) {
+			self.say(n.at, `${last} takes ${len(params)} type ${if len(params) == 1 { "argument" } else { "arguments" }}, not ${len(n.kids)}`);
+			return resolvemodelInvalid;
+		}
+		val args = self.arguments(params, n, s);
+		if !["type", "alias", "param"].contains(o.kind) {
+			self.say(at, `${last} is not a type`);
+			return resolvemodelInvalid;
+		}
+		self.need(o);
+		if o.constOf != "" {
+			self.say(at, `${last} is a constant parameter, not a type`);
+			return resolvemodelInvalid;
+		}
+		if len(args) > 0 {
+			if len(o.tparams) == 0 {
+				if o.kind == "alias" && o.state == "begun" && self.writtenGeneric(o) {
+					self.say(at, `${last} is an alias, and a constraint of its own parameters can't name it: declare a type, type ${last}<...> T, without the =`);
+					return resolvemodelInvalid;
+				}
+				// (The prelude's Option is an alias of a generic type.)
+				if !(o.kind == "alias" && self.aliasOfGeneric(o)) {
+					self.say(at, `${last} is not a generic type: it takes no type arguments`);
+					return resolvemodelInvalid;
+				}
+			} else if len(args) != len(o.tparams) {
+				self.say(at, `${last} takes ${len(o.tparams)} type ${if len(o.tparams) == 1 { "argument" } else { "arguments" }}, not ${len(args)}`);
+				return resolvemodelInvalid;
+			}
+			self.gives(n.at, o.tparams, args);
+			return self.instance(o, args);
+		}
+		if len(o.tparams) > 0 {
+			self.say(at, `${last} needs type arguments: ${last}<${text.join(o.tparams.map(p => p.name).collect(), ", ")}>`);
+			return resolvemodelInvalid;
+		}
+		return self.typeOf(o);
+	}
+
+	// typeOf is the type that the object o declares.
+	fn typeOf(&self, o: *ResolvemodelObject) *ResolvemodelType {
+		if o.pkg.isNone() && o.kind == "type" && o.name != "error" {
+			return o.under.unwrap(resolvemodelInvalid);
+		}
+		return resolvemodelNamed(o, []);
+	}
+
+	fn aliasOfGeneric(&self, o: *ResolvemodelObject) bool {
+		return match o.under.andThen(u => u.of) {
+			Some(g) => o.under.unwrap(resolvemodelInvalid).kind != "param" && len(o.under.unwrap(resolvemodelInvalid).parts) == 0 && (len(g.tparams) > 0 || g.kind == "alias" && self.aliasOfGeneric(g)),
+			None => false,
+		};
+	}
+
+	fn arguments(&self, params: List<*ResolvemodelObject>, n: ResolveoutlineNode, s: *ResolvemodelScope) List<*ResolvemodelType> {
+		var out: List<*ResolvemodelType> = [];
+		for i, a in n.kids {
+			if i < len(params) && params[i].constOf != "" {
+				out.push(self.constArgument(a, params[i], s));
+			} else if a.word != "expression" {
+				out.push(self.typ(a, s));
+			} else if len(params) > 0 {
+				self.say(a.at, `${a.text} is not a type`);
+				out.push(resolvemodelInvalid);
+			}
+		}
+		return out;
+	}
+
+	// findType is the object that the name of a type means.
+	fn findType(&self, n: ResolveoutlineNode, s: *ResolvemodelScope) ResolvetypesFound {
+		val at, first = n.names[0];
+		if len(n.names) == 1 {
+			val u = self.universe.names.get(first);
+			match self.lookupParent(s, first) {
+				Some((where, o)) => {
+					if ["List", "Map", "Array"].contains(first) {
+						val generic = ["type", "alias", "collection"].contains(o.kind) && (o.kind == "collection" || len(o.tparams) > 0 || self.writtenGeneric(o));
+						if o.kind == "collection" || !generic && len(n.kids) > 0 || o.pkg.map(p => p.path == "gloss/prelude").unwrap(false) {
+							return Collection;
+						}
+					}
+					if where == self.universe && self.withheld(first) {
+						self.say(at, if first == "uintptr" { "Gloss has no uintptr" } else if first == "new" { "Gloss has no new: use &T(...) for a pointer to a new value" } else { "Gloss has no complex numbers" });
+						return Refused;
+					}
+					if where == self.scope && resolvemodelHas(self.universal, first) {
+						if val Some(b) = u {
+							if b.kind == "type" {
+								return Found(b);
+							}
+						}
+					}
+					return Found(o);
+				}
+				None => {
+					if first == "map" && len(n.kids) == 2 {
+						for a in n.kids {
+							self.typ(a, s);
+						}
+						self.say(n.at, `write Map<${n.kids[0].text}, ${n.kids[1].text}>, not map<${n.kids[0].text}, ${n.kids[1].text}>`);
+						return Refused;
+					}
+					return match self.pkg.names.get(resolveimportsFlip(first)) {
+						Some(o) => {
+							self.say(at, `write ${o.name}, not ${first}: a name is written as it is declared`);
+							Found(o)
+						}
+						None => Nothing,
+					};
+				}
+			}
+		}
+		val at2, second = n.names[1];
+		val p = match self.lookupParent(s, first).andThen(f => f.1.imported) {
+			Some(p) => p,
+			None => return Nothing,
+		};
+		if val Some(o) = p.names.get(second) {
+			if !o.pub_ {
+				self.say(at2, `${second} is not pub in package ${p.name}`);
+			}
+			return Found(o);
+		}
+		if val Some(o) = p.names.get(resolveimportsFlip(second)) {
+			self.say(at2, if o.pub_ { `write ${p.name}.${o.name}, not ${p.name}.${second}` } else { `${second} is not pub in package ${p.name}` });
+			return Found(o);
+		}
+		return Nothing;
+	}
+
+	fn undefined(&self, n: ResolveoutlineNode, at: int) {
+		val written = text.join(n.names.map(a => a.1).collect(), ".");
+		if written == "rawptr" {
+			self.say(at, "rawptr needs import std.unsafe in its file");
+			return;
+		}
+		if len(n.names) == 1 {
+			if val Some(two) = self.files[self.file].ambiguous.get(written) {
+				self.say(at, `${written} is exported by both ${two}: import it by name, as in import a.b.{${written}}`);
+				return;
+			}
+		}
+		if written == "Seq" || written == "iter.Seq" {
+			self.say(at, `undefined: ${written}: the iterator type is the prelude's Iterator<T>`);
+			return;
+		}
+		if written == "nil" {
+			self.say(at, "nil is not a type");
+			return;
+		}
+		self.say(at, `undefined: ${written}`);
+	}
+
+	// withheld are the names that only packages below the prelude have.
+	fn withheld(&self, name: string) bool {
+		if !["uintptr", "complex64", "complex128", "complex", "real", "imag", "new"].contains(name) {
+			return false;
+		}
+		if self.pkg.path == "gloss/prelude" || self.pkg.path == "gloss/sys" || self.pkg.path.startsWith("gloss/sys/") {
+			return false;
+		}
+		return !(name == "uintptr" && self.files.any(f => f.importsUnsafe));
+	}
+
+	// collection is List<T>, Map<K, V> or Array<T, N>.
+	fn collection(&self, n: ResolveoutlineNode, s: *ResolvemodelScope) *ResolvemodelType {
+		val at, name = n.names[0];
+		val form = match name {
+			"Map" => "Map<K, V>",
+			"Array" => "Array<T, N>",
+			_ => "List<T>",
+		};
+		val want = if name == "List" { 1 } else { 2 };
+		if len(n.kids) != want {
+			if len(n.kids) == 0 {
+				self.say(at, `${name} needs type arguments: ${form}`);
+			} else {
+				self.say(n.at, `${name} takes ${want} arguments, not ${len(n.kids)}: ${form}`);
+			}
+			for a in n.kids {
+				if a.word != "expression" {
+					self.typ(a, s);
+				}
+			}
+			return resolvemodelInvalid;
+		}
+		var parts: List<*ResolvemodelType> = [];
+		for a in if name == "Array" { n.kids[:1] } else { n.kids } {
+			if a.word == "expression" {
+				self.say(a.at, `${a.text} is not a type`);
+				parts.push(resolvemodelInvalid);
+			} else {
+				parts.push(self.typ(a, s));
+			}
+		}
+		if name != "Array" {
+			return &ResolvemodelType(kind: name.toLower(), parts: parts);
+		}
+		val a = n.kids[1];
+		if val Some(p) = self.constParameter(a, s) {
+			if p.constOf != "int" {
+				self.say(a.at, `array length ${p.name} is a bool: a length is an int`);
+			}
+			return &ResolvemodelType(kind: "array", parts: parts, lenOf: Some(p));
+		}
+		if a.text == "_" {
+			self.say(a.at, `Array<${n.kids[0].text}, _> takes its length from the list it converts, Array<${n.kids[0].text}, _>([...]): a type written anywhere else says its length`);
+			return &ResolvemodelType(kind: "array", parts: parts, len: -1);
+		}
+		val len = match self.constant(a, s) {
+			Whole(n) => n,
+			Wrong => 0,
+			_ => {
+				self.say(a.at, `array length ${a.text} is not a constant integer`);
+				0
+			}
+		};
+		if len < 0 {
+			self.say(a.at, `array length ${a.text} is negative`);
+		}
+		return &ResolvemodelType(kind: "array", parts: parts, len: max(len, 0));
+	}
+
+	// constParameter is the constant parameter that a is the name of.
+	fn constParameter(&self, a: ResolveoutlineNode, s: *ResolvemodelScope) ?*ResolvemodelObject {
+		if a.word != "name" || len(a.names) != 1 || len(a.kids) > 0 {
+			return None;
+		}
+		return self.lookupParent(s, a.names[0].1).map(f => f.1).filter(o => o.constOf != "");
+	}
+
+	// constant is the value of a, an expression or the name of a constant.
+	fn constant(&self, a: ResolveoutlineNode, s: *ResolvemodelScope) ResolvetypesValue {
+		var v = a.value("value");
+		if a.word == "name" {
+			if len(a.kids) > 0 || len(a.names) > 2 {
+				return None;
+			}
+			var o = self.lookupParent(s, a.names[0].1).map(f => f.1);
+			if len(a.names) == 2 {
+				o = o.andThen(o => o.imported).andThen(p => p.names.get(a.names[1].1) ?? p.names.get(resolveimportsFlip(a.names[1].1)));
+			}
+			v = match o {
+				Some(o) if o.kind == "const" => o.value,
+				_ => "",
+			};
+		} else if a.word != "expression" {
+			return None;
+		}
+		return match v {
+			"true" => Truth(true),
+			"false" => Truth(false),
+			"wrong" => Wrong,
+			_ => match i64.parse(v) {
+				Ok(n) => ResolvetypesValue.Whole(n),
+				Err(_) => None,
+			},
+		};
+	}
+
+	// constArgument is the argument a for the constant parameter p.
+	fn constArgument(&self, a: ResolveoutlineNode, p: *ResolvemodelObject, s: *ResolvemodelScope) *ResolvemodelType {
+		if val Some(q) = self.constParameter(a, s) {
+			if q.constOf != p.constOf {
+				self.say(a.at, `${q.name} is ${q.constOf}, and ${p.name} is ${p.constOf}`);
+				return resolvemodelInvalid;
+			}
+			return resolvemodelNamed(q, []);
+		}
+		match (p.constOf, self.constant(a, s)) {
+			("bool", Truth(v)) => return &ResolvemodelType(kind: "constant", name: "bool", len: if v { 1 } else { 0 }),
+			("int", Whole(n)) => {
+				if n < 0 {
+					self.say(a.at, `${a.text} is negative: a constant int parameter is 0 or more`);
+					return resolvemodelInvalid;
+				}
+				return &ResolvemodelType(kind: "constant", name: "int", len: n);
+			}
+			_ => {},
+		}
+		self.say(a.at, `${a.text} is not a constant ${p.constOf}, which ${p.name} is`);
+		return resolvemodelInvalid;
+	}
+}
+
+enum ResolvetypesFound {
+	Nothing, // no name of this kind is known
+	Found(*ResolvemodelObject),
+	Collection, // List, Map or Array of the language
+	Refused, // and said
+}
+
+enum ResolvetypesValue {
+	None, // no constant, or one that is neither
+	Whole(i64),
+	Truth(bool),
+	Wrong, // an error in the expression, said already
+}
