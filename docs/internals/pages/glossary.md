@@ -426,3 +426,5 @@ A term is explained in full where it first appears. This page has a short defini
 | syntax error | | 1.9 | What the parser says of a file that is not of the grammar: a place and a message. |
 | computed constant | | 2.9 | A `const` whose value is worked out when the program starts, such as a list. It is a variable that nothing may change. |
 | subnormal number | denormal | 2.9 | A floating-point number near zero with fewer significant bits than the others of its type. |
+| project | | 2.7 | A directory with a `gloss.toml`, which gives it a name, `owner/name`, and lists the projects that it uses. |
+| dependency | | 2.7 | A project that another one lists in its `gloss.toml`, and whose library it may import. |
