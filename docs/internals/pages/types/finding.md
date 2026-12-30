@@ -39,7 +39,8 @@ if(outer):
         in H: look at v, then enter the
             names of P
         in H: look at the condition
-    else if it has the form "if val P = v":
+    else if it has the form
+            "if val P = v":
         T <- a new scope in H
         in T: look at v, then enter the
             names of P
@@ -154,16 +155,17 @@ For an arrow function the types of the parameters are looked at in the scope aro
 
 ## Names in patterns
 
-In `match n { Limit => 1, other => 2 }` the word `Limit` is compared if it is a constant, and `other` is a new variable. The parser cannot tell. The checker asks, in this order:
+In `match n { limit => 1, other => 2 }` the word `limit` is compared if it is a constant, and `other` is a new variable. The parser cannot tell. For a name that does not begin with a capital letter the checker asks, in this order:
 
-1. If the value is of a union, and the name is that of a type, the arm is for this type.
-2. If the value is of an enum with a variant of this name that has no fields, it is that variant.
-3. If the name is found in the scopes and is a constant, it is compared.
-4. Otherwise a variable is declared, with **set**, in the scope of the arm.
+1. If the value is of a union, and the name is found in the scopes and is a type, the arm is for this type.
+2. If the name is found in the scopes and is a constant, it is compared.
+3. Otherwise a variable is declared, with **set**, in the scope of the arm.
 
-A constant is a `Const` or a `Var` that is [`fixed`](objects.md#the-records), and it may be one of the function: after `val k = 3` the `k` in `match n { k => 1, _ => 0 }` is compared. The pattern is gone through from left to right, and each new name is entered at once. So `(a, a)` declares two variables, and the arm sees the second.
+A name with a capital letter is [a node of another kind](../exprs/match.md), `VariantPat`, and never declares anything. It is a type of the union, a variant of the enum, with fields or without, or a constant, asked in this order. If it is none of them, the pattern is refused.
 
-After `val`, `if val` and `for val` the same is asked with two differences. In step 2 a variant with fields will do too, and step 1 is missing. A pattern that is nothing but a name, `val k = v`, skips step 3 as well, and always declares `k` unless it is a variant.
+A constant is a `Const` or a `Var` that is [`fixed`](objects.md#the-records), and it may be one of the function: after `val k = 3` the `k` in `match n { k => 1, _ => 0 }` is compared. A pattern is gone through from left to right, and each new name is entered at once. So `(a, a)` declares two variables, and the arm sees the second.
+
+Where names alone stand after `val` or `var`, as in `val limit = v` and `val a, b = v`, or before `in`, nothing is compared: each is declared, except that `val None = v` does not declare a variant of the value's enum. In `if val limit = v` and `for val limit = v` a constant is compared.
 
 The chapter on [[patterns => 2.15]] has the rest.
 
@@ -191,7 +193,7 @@ The outermost scope is filled when the compiler starts. [The table of predeclare
 
 An alias cannot say that `Array` takes a length. So the checker does not use these three aliases when it meets the names, but [makes the record itself](model.md#from-the-text-to-the-records).
 
-Seven of the names are there for packages below the prelude only: `uintptr`, `complex64`, `complex128`, `complex`, `real`, `imag` and `new`. In this chapter they are the **withheld** names. When a name leads to one of them in the universe, the checker refuses it, "Gloss has no complex numbers". There are two exceptions: the prelude and `gloss/sys` may use all of them, and `uintptr` is allowed in all files of a package if one of them imports `std.unsafe`.
+Seven of the names are there for packages below the prelude only: `uintptr`, `complex64`, `complex128`, `complex`, `real`, `imag` and `new`. In this chapter they are the **withheld** names. When a name leads to one of them in the universe, the checker refuses it, "Gloss has no complex numbers". There are two exceptions: the prelude, `gloss/sys` and the packages under them may use all, and `uintptr` is allowed in all files of a package if one of them imports `std.unsafe`.
 
 ### Names of the universe that a package has too
 
