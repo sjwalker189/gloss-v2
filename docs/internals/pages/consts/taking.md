@@ -61,7 +61,7 @@ In the message for a whole type `V` is [the value in full](values.md#from-a-lite
 
 A value that is not exact in an `f64` fits it. `0.1` fits, and so does `1e-400`, which becomes 0. Only what is too large is refused.
 
-**The f32 is asked by way of the f64.** The value is rounded twice, and that can go wrong. The limit is 340282356779733661637539395458142568448, half a step above `f32.Max`, and one less than it is still nearer to `f32.Max`. But the `f64` nearest to that number is the limit itself, and the limit is refused. So numbers in a small range just below it are refused too, though they could be rounded to `f32.Max`. The compiler does this, and whoever compares messages has to do it also. The number that a program gets is [rounded once](declared.md#where-the-rounding-happens).
+**The f32 is asked by way of the f64.** The value is rounded twice, and that can go wrong. The limit is 2^128 - 2^103, half a step above `f32.Max`, and one less than it is still nearer to `f32.Max`. But the `f64` nearest to that number is the limit itself, and the limit is refused. So numbers in a small range just below it are refused too, though they could be rounded to `f32.Max`. The compiler does this, and whoever compares messages has to do it also. The number that a program gets is [rounded once](declared.md#where-the-rounding-happens).
 
 {{check consts-gives}}
 | Expression | Type | Value |
@@ -125,7 +125,7 @@ A conversion always leaves the type `T`, also when it fails. So `u8("a") + 1` ha
 
 In `var x: u8 = 300`, `f(300)`, `return 300` and `[300]` for a list of `u8`, the place has a type and the constant has none. How the checker finds the type of the place is told where these forms are: [[2.10]], [[2.11]] and [[2.13]]. Here is what it does with the constant.
 
-```pseudo | Whether the operand x can be stored as a T that has a basic type under it. place is the text of the last column.
+```pseudo | Whether the operand x can be stored as a T that has a basic type under it. place says where that is, such as "declaration".
 give(x, T, place):
     if x is typed:
         if x's type is not T:
