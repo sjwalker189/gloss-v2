@@ -61,6 +61,8 @@ A term is explained in full where it first appears. This page has a short defini
 | builtin | | 2.11 | A function that the compiler handles itself, such as `len`. |
 | identical | | 2.3 | Said of two types that are the same type, however they were written. |
 | assignable | | 2.3 | Said of a value that may stand where another type is expected, by the rules of the language. |
+| default type | | 2.3 | The type that an untyped constant gets where nothing asks for one: `int` for `1`. |
+| zero value | | 2.3 | What a variable holds that was declared without a value: 0, an empty list, `None`. A pointer has none. |
 | generic | | 2.4 | Said of a function or a type with parameters that are types. |
 | type parameter | | 2.4 | A name that stands for a type in a generic declaration. |
 | type argument | | 2.4 | The type given for a type parameter: the `int` of `List<int>`. |
@@ -71,6 +73,7 @@ A term is explained in full where it first appears. This page has a short defini
 | type inference | inference | 2.12 | Finding type arguments that a call leaves out, from its arguments and the result it is used as. |
 | unification | | 2.12 | Comparing two types part by part, and noting what each type parameter has to be for them to fit. |
 | selector | | 2.5 | What stands after a dot: a field, a method, a name of a package. |
+| lookup | | 2.5 | Finding the field or the method that a name after a dot means for a value of a type. |
 | method set | | 2.5 | The methods that can be called on a value of a type. |
 | receiver | | 2.5 | The value that a method is called on, `self` in its body. |
 | embedding | embedded field | 2.5 | A field without a name of its own, whose fields and methods can be used as if they were those of the struct around it. |

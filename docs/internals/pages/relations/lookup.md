@@ -20,6 +20,14 @@ search: How the Gloss checker finds the field or the method that x.name means, t
 | `P` | `y` | field y: f64, through a pointer |
 | `Point` | `z` | none |
 
+{{relations-declared HasArea HasName Drawn Scaled Number Key | The interfaces of `running/relations.gl`.}}
+
+{{code docs/internals/running/relations.gl Point.name}}
+
+{{code docs/internals/running/relations.gl Point.scale}}
+
+`Shape` has a method `area` that gives an `f64`, and so has `Point`. The one of `Vector` gives an `int`, which is a mistake that [the next page](implements.md) needs.
+
 After the dot in `p.scale(2.0)` stands a name, and there is no declaration that the scopes could find for it. What it means depends on the type of `p`. It may be a field of the struct, a method that was declared for the type, a method of an interface, or one of a constraint. The name after a dot is a [[selector]], and finding what it means is called **lookup**.
 
 What comes in is a type and a name. What goes out is a field or a method, and whether the way to it led through a pointer. In the table a method is written with its marks, `mut` for `&self`, and its type.

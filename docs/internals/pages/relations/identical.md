@@ -25,7 +25,7 @@ Two types that are the same are called **identical**. This page has the rule. [T
 
 The table is about the declarations of this file. The pages of this chapter and the next two use them all the time:
 
-{{relations-declared Point Vector Meters Length Grid Pair | A part of `running/relations.gl`. The interfaces come later.}}
+{{relations-declared Point Vector Meters Length Grid Pair | A part of `running/relations.gl`. The interfaces and the methods [come later](lookup.md).}}
 
 `Shape` is the enum of the running program, and `Vector` is made exactly like `Point`.
 
@@ -58,6 +58,8 @@ The records are the subject of [[2.1]]. These are the kinds, with the fields tha
 - `terms` are the types that a [[constraint]] lists, each with `typ` and `tilde`, which is true for `~int`. `embeddeds` are the interfaces inside the interface, and `comparable` says that the word stands in it.
 - A declared type has the kind `Named`. `under` is its [[underlying type]], a type of any other kind. For a generic type `tparams` are its parameters. `Pair<int, Shape>` has a record of its own, with `targs`, the arguments, and `origin`, the record of `Pair`. Its name and package are those of `Pair`. Its `under` is `none` until somebody asks for it.
 - A field of a struct, a parameter and a result are records too, with `name` and `typ`. A field also has `pub` and `embedded`.
+- A variant of an enum has a `name`, and `fields` like those of a struct. If they have no names, as in `Leaf(A)`, the names are empty.
+- `dir` of a channel is `Both`, `SendOnly` or `RecvOnly`. A package has its `path`, which is the [compiler's own](../ref/path-rules.md).
 
 Some fields that the compiler has are left out, because no answer depends on them. The name and the package of a declared type are in its [[object]], which these pages skip. `pub` and `mut` are `pub_` and `mut_` in the source, since both are keywords.
 
@@ -161,7 +163,7 @@ What each kind consists of has its reason:
 
 - **A declared type is its declaration.** `Point` and `Vector` have the same fields, and somebody gave them different names in order to keep them apart. So nothing is asked about what they are made of. `Meters` and `f64` differ for the same reason.
 - **An instance is its generic type and its arguments.** Each time `Pair<int, Shape>` is written, a new record is made. The two have one `origin` and the same `targs`.
-- **A type parameter is itself.** Inside of `fn f<T, U>` nobody knows whether `T` and `U` are one type, so they are two.
+- **A [[type parameter]] is itself.** Inside of `fn f<T, U>` nobody knows whether `T` and `U` are one type, so they are two.
 - **Names of parameters and results do not count**, in a function's type. They are there for the reader. Whether the last parameter takes any number of values does count, for the call is made another way.
 - **The members of a union count in their order.** The [[tag => 3.2]] of a union is the number of the member, so a value of `int | string` says 1 where one of `string | int` says 0. Such a value can still be *assigned* from the one to the other, and is converted then. A `List<int | string>` cannot.
 

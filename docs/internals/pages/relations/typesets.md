@@ -147,7 +147,13 @@ satisfies(v, c):
     return text(v) + " is not " + text(c)
 ```
 
-Unlike an assignment this has no conversion. An `int` does not satisfy `any | nil`, though it could be assigned to it.
+Unlike an assignment this has no conversion. A `*Point` can be assigned to a `?*Point`, and does not satisfy it:
+
+{{check relations-answers satisfies}}
+| The argument | The constraint | Answer |
+| --- | --- | --- |
+| `*Point` | `?*Point` | *Point is not Option<*Point> |
+| `List<int>` | `~List<int>` | yes |
 
 If the argument is an untyped constant's type, the caller takes its [default type](identical.md#the-type-of-a-constant) first. For a constant parameter, `N const int`, nothing is asked here. Its argument is a constant of that type, and [[2.7]] sees to it. If the constraint mentions other parameters, as in `fn f<E any, S ~List<E>>`, the caller has [put their arguments in](instances.md#methods-with-parameters-of-their-own).
 
@@ -304,9 +310,7 @@ within(may, i, depth):
         if u is Interface and not
                 within(may, u, depth + 1):
             return false
-        if u is Union and not covered(may,
-                terms(u, 0)):
-            return false
+        if u is Union: return false
     return true
 
 covered(may, ts):
@@ -321,6 +325,8 @@ admits(b, a):
     return not a.tilde
         and identical(a.typ, b.typ)
 ```
+
+`within` is asked in step 4 only, where the list is empty or has a term with `~`. A union lists single types, so it never covers such a list, and the answer is no without a look.
 
 {{check relations-answers satisfies}}
 | The argument | The constraint | Answer |
@@ -339,4 +345,4 @@ A first version needs `implements` with `comparable`, unions without `~`, and si
 
 Ask for all pairs of a set of arguments and a set of constraints. Among the arguments must be type parameters with every sort of constraint in the table above, for `paramSatisfies` has the most steps and real programs reach few of them. Among the constraints there should be two that differ in a `~` alone, and one that nothing satisfies.
 
-A program can ask with `fn want<Q CONSTRAINT>() {}` and `fn ask<P OTHER>() { want<P>(); }`. The site's check asks some ten thousand such questions of made types, and compares the reasons word by word.
+A program can ask with `fn want<Q CONSTRAINT>() {}` and `fn ask<P OTHER>() { want<P>(); }`. The site's check asks more than a hundred thousand such questions of made types, and compares the reasons word by word.

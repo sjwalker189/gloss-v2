@@ -209,7 +209,9 @@ fits(from, to):
 | `untyped float` | `N` | cannot use untyped float constant as N value |
 | `untyped string` | `U` | cannot use untyped string constant as U value |
 
-`T`, `N` and `U` are type parameters, with the constraints `any`, `~int | ~f64` and `string | List<u8>`. Nothing is known of `T`, so no constant is one of its values. `N` may be either of two types, and a constant has to fit both: `1` does, and `1.5` does not. For `U` even a string will not do, since one of its types is a list.
+{{code docs/internals/running/relations.gl ask}}
+
+`T`, `N` and `U` are [[type parameters]] of this function, with the constraints `any`, `~int | ~f64` and `string | List<u8>`. Nothing is known of `T`, so no constant is one of its values. `N` may be either of two types, and a constant has to fit both: `1` does, and `1.5` does not. For `U` even a string will not do, since one of its types is a list.
 
 For a union it is the other way round. A union is one type that holds any of its members, so one that takes the constant is enough. Which of them it becomes, if several do, is a question of the value and belongs to [[2.9]].
 

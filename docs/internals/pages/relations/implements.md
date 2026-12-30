@@ -172,11 +172,7 @@ otherMethod(v, name, depth):
             name, depth + 1)
     ms <- ownMethods(b)
     m <- first(m for m in ms if m.pub
-            and m.name = name)
-        ?? first(m for m in ms if m.pub
             and fold(m.name, name))
-        ?? first(m for m in ms
-            if m.name = name)
         ?? first(m for m in ms
             if fold(m.name, name) or
             norm(m.name) = norm(name))

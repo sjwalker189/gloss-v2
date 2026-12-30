@@ -111,7 +111,7 @@ The limit of 400 is for types that grow: `struct Grow<A> { next: ?Grow<List<A>> 
 
 ### Type parameters
 
-`T == T` in the body of a generic function has to be right for every type that `T` may be. That is the strict question, and `hasEq` answers it from the constraint:
+`T == T` in the body of a [[generic]] function has to be right for every type that `T` may be. That is the strict question, and `hasEq` answers it from the constraint:
 
 ```pseudo | Whether every type that satisfies the constraint c has ==.
 hasEq(c, seen):
@@ -169,7 +169,7 @@ The other question, `comparable(t)`, takes a type parameter for good if *some* t
 
 {{relations-declared Segment Path}}
 
-`P` is the parameter of `P *Point`, whose underlying type is that pointer. An answer yes means that there is no zero value, and the checker asks wherever one would come into being: `var p: Path;`, `Path(name: "a")` without the other field, `make(List<Path>, 3)`, a function that has the result `Path` and a name for it, but no value.
+`P` is the parameter of `P *Point`, whose [[underlying type]] is that pointer. An answer yes means that there is no zero value, and the checker asks wherever one would come into being: `var p: Path;`, `Path(name: "a")` without the other field, `make(List<Path>, 3)`, a function that has the result `Path` and a name for it, but no value.
 
 ```pseudo | Whether t has no zero value.
 noZero(t):
@@ -198,7 +198,7 @@ noZeroIn(t, depth):
     return false
 ```
 
-`legacy` and `legacyPath` are about [packages that came from Go](../ref/path-rules.md). While one of them is checked, every type has its zero value, and types that such a package declares have it everywhere. `gloss` of a package is false if it was read from its export data and belongs to the [[base layer]]. That adds the packages of the runtime to those that `legacyPath` knows.
+`legacy` and `legacyPath` are about [packages that came from Go](../ref/path-rules.md). While one of them is checked, every type has its zero value, and types that such a package declares have it everywhere. `gloss` of a package is false if it was read from its [[export data]] and belongs to the [[base layer]]. That adds the packages of the runtime to those that `legacyPath` knows.
 
 Interfaces, functions, lists and maps are not entered. They have a zero value of their own, `nil`, whatever they may hold later.
 
