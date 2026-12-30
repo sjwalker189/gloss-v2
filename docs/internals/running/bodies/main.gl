@@ -35,14 +35,25 @@ fn main() {
 		},
 	};
 	val program = pagesOf(flag("-pages"));
-	val p = &Probe(program: program, cfg: fs.readText(flag("-importcfg")).expect("the import configuration"), whole: args.contains("-whole"), yes: program.ids.map(_ => 0).collect(), no: program.ids.map(_ => 0).collect());
+	val p = &Probe(program: program, cfg: fs.readText(flag("-importcfg")).expect("the import configuration"), whole: args.contains("-whole"), first: args.contains("-first"), yes: program.ids.map(_ => 0).collect(), no: program.ids.map(_ => 0).collect());
 	match args[4] {
 		"packages" => p.packages(args[5]),
+		"alone" => p.alone(args[5]),
 		"ask" => p.programs(args[5]),
+		"written" => p.written(args[5]),
 		"show" => p.show(args[5], args[6]),
 		_ => fmt.println("no mode " + args[4]),
 	}
 	p.covered();
+}
+
+// dirOf is where made programs are said to stand: the next argument, for
+// #embed, or the directory of their list.
+fn dirOf(file: string) string {
+	return match os.args().get(6) {
+		Some(d) if !d.startsWith("-") => d,
+		_ => fs.dir(file),
+	};
 }
 
 fn pagesOf(file: string) *PageProgram {
@@ -64,6 +75,7 @@ struct Probe {
 	program: *PageProgram,
 	cfg: string,
 	whole: bool, // the values of var a, b = x, y wait for one another's needs
+	first: bool, // stop at the first program that differs
 	yes: List<int>,
 	no: List<int>,
 }
@@ -75,6 +87,7 @@ struct Looked {
 	theirs: Val,
 	apart: string,
 	differ: ?string,
+	names: List<string> = [], // of its receiver, parameters and results
 }
 
 struct Unit {
@@ -169,7 +182,7 @@ impl Probe {
 			if val Ok(v) = ours {
 				c.both(v, body, "");
 			}
-			out.looked.push(Looked(symbol: f.symbol, ours: ours, theirs: body, apart: run.apart, differ: c.differ));
+			out.looked.push(Looked(symbol: f.symbol, ours: ours, theirs: body, apart: run.apart, differ: c.differ, names: namesOf(t.root)));
 		}
 		for n, x in theirs {
 			if !asked[n] && d.body(x).isSome() {
@@ -275,6 +288,40 @@ impl Probe {
 	// its own ("file at PATH": as that package). A line that starts with a
 	// tab goes on with the one before.
 	fn programs(&self, file: string) {
+		self.each(file, (l, u) => {
+			self.report(l, u);
+			if self.first && (u.root != "" || len(u.diags) + len(u.missing) + len(u.unasked) > 0 || u.looked.any(f => f.differ.isSome() || f.apart == "" && f.ours.isErr())) {
+				os.exit(0);
+			}
+		});
+	}
+
+	fn each(&self, file: string, use: fn(string, *Unit)) {
+		self.sources(file, (l, path, src, dir) => use(l, self.look(path, [(fs.join(dir, "ask.gl"), src)], dir)));
+	}
+
+	// alone runs the pages for programs that the compiler does not compile.
+	fn alone(&self, file: string) {
+		self.sources(file, (l, path, src, dir) => {
+			fmt.println("package " + l);
+			val pkg, info, diags = check.checkPackage(path, [check.parseFile(fs.join(dir, "ask.gl"), src)], self.imports());
+			for d in diags.filter(d => !d.warning) {
+				fmt.println("  wrong: " + d.msg);
+			}
+			val tp = unified.treePackage(pkg, info, dir);
+			for f in tp.bodies() {
+				types.CurrentPkg = Some(pkg);
+				val t = f.open();
+				val run = newRun(self.program, t.legacy, s => Some(t.basic(s)));
+				if val Err(e) = run.ask("body", [Val.Rec(t.root.expect("a function"))]) {
+					fmt.println(`  wrong: ${f.symbol}: ${e}`);
+				}
+				self.add(run);
+			}
+		});
+	}
+
+	fn sources(&self, file: string, use: fn(string, string, string, string)) {
 		val all = fs.readText(file).expect(file);
 		val world, rest = all.cut("\n===\n").unwrap(("package main;", all));
 		for l in rest.replace("\n\t", "\t").lines().filter(l => l.trim() != "") {
@@ -288,7 +335,8 @@ impl Probe {
 					src = s;
 				}
 			}
-			self.report(l, self.look(path, [("ask.gl", src.replace("\\n", "\n"))], "/work"));
+			val dir = dirOf(file);
+			use(l, path, src.replace("\\n", "\n"), dir);
 		}
 	}
 
@@ -356,6 +404,28 @@ impl Probe {
 		}
 	}
 
+	// written prints the functions of made programs whose names begin with f
+	// or that are main, each as the text of written.gl: program by program.
+	fn written(&self, file: string) {
+		self.each(file, (l, u) => {
+			fmt.println("program " + l);
+			for d in u.diags {
+				fmt.println("wrong " + d);
+			}
+			for f in u.looked {
+				val name = f.symbol.trimPrefix("main.");
+				if name != "f" && name != "main" && !name.startsWith("f_") {
+					continue;
+				}
+				if f.differ.isSome() || f.apart != "" || f.ours.isErr() {
+					fmt.println(`wrong ${name}: ${f.apart} ${f.differ ?? ""}`);
+				}
+				fmt.println("function " + name);
+				fmt.println(writtenBody(f.theirs, f.names.concat()));
+			}
+		});
+	}
+
 	fn covered(&self) {
 		for i, at in self.program.ids {
 			fmt.println(text.join(["step", fmt.sprint(i), fmt.sprint(self.yes[i]), fmt.sprint(self.no[i]), fmt.sprint(self.program.asks[i]), at], "\t"));
@@ -366,3 +436,14 @@ impl Probe {
 // lookType finds a type by its text among those of a function, and what
 // they are made of.
 fn lookType(t: *Tree, want: string) ?*Rec { return t.typeNamed(plain(want), plain); }
+
+fn namesOf(root: ?*Rec) List<string> {
+	val r = match root {
+		Some(r) => r,
+		None => return [],
+	};
+	return listed(r.get("vars").unwrap(Val.Absent)).map(v => match v {
+		Rec(x) => shown(x.get("name").unwrap(Val.Absent)),
+		_ => "",
+	}).collect();
+}
