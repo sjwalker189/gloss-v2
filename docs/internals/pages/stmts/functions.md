@@ -61,13 +61,7 @@ declaredFn(d, sig):
         for v in sig.params
                 + sig.results:
             bring(v)
-        for v in sig.results:
-            if v.name not in ["", "_"]
-                    and (noZero(v.typ)
-                    or needsValue(
-                        v.typ)):
-                error(d, "named result",
-                    v.name, v.typ)
+        unsetIn(sig.results, d)
         filled(d, sig)
         finish(d.body)
     leave()
@@ -85,6 +79,14 @@ begin(d):
     here.open <- [o
         for o in givenAway(d, none)
         if o.by /= none]
+
+unsetIn(vs, at):
+    for v in vs:
+        if v.name not in ["", "_"]
+                and (noZero(v.typ)
+                or needsValue(v.typ)):
+            error(at, "named result",
+                v.name, v.typ)
 
 filled(d, sig):
     b <- d.body

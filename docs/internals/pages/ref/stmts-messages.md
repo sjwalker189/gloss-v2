@@ -132,4 +132,4 @@ The second has those that other chapters teach:
 | `selectCase(c)` | looks at the channel of a case of a `select`, and at the statements | [the page on paths](path-rules.md) |
 | `mayBeUnsafe()` | whether the file imports `std.unsafe` | [[2.7]] |
 | `refused(s)` | looks at a statement that only the packages that make tasks may have, and reports the older forms | [the page on paths](path-rules.md) |
-| `namesIn(n)`, `textsOf(o)` | the objects of the names in a node, in the order of the text; [what belongs to an object](../stmts/order.md#what-a-value-needs) | [[2.18]], [[2.17]] |
+| `namesIn(n)`, `givenIn(n)`, `textsOf(o)` | the objects of the names in a node, in the order of the text; the methods that a value in it gives an interface; [what belongs to an object](../stmts/order.md#what-a-value-needs) | [[2.18]], [[2.17]] |

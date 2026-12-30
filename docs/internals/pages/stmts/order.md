@@ -38,21 +38,24 @@ They are numbered in the order of the files as the command line has them, and of
 
 A value needs a variable if it names it. It needs one as well if it names a function of the package whose text needs it. It does not matter whether the function is called: `var f = later;` may call it, or hand it to somebody who does.
 
-```pseudo | What the value of an initialization needs: the variables of the package, in the order in which they are met. seen are the objects that have been met.
-needs(i):
+```pseudo | What the value of an initialization needs: the variables of the package, in the order in which they are met. all is for what it only may need. seen are the objects that have been met.
+needs(i, all):
     out <- []
-    needsOf(i.value, [], out)
+    needsOf(i.value, [], out, all)
     return out
 
-needsOf(n, seen, out):
-    for o in namesIn(n):
+needsOf(n, seen, out, all):
+    os <- namesIn(n)
+    if all: os <- os + givenIn(n)
+    for o in os:
         if o not in seen:
             append o to seen
             if o is Var
                     and not inFunction(o):
                 append o to out
             for m in textsOf(o):
-                needsOf(m, seen, out)
+                needsOf(m, seen, out,
+                    all)
 ```
 
 `namesIn(n)` are the objects of all names in the node `n`, in the order of the text. Three kinds are used without being written there, and belong to them:
@@ -70,6 +73,8 @@ needsOf(n, seen, out):
 | [[a default method => 2.17]] that a type got from an interface | those of the method in the interface |
 | a type with fields | the default values of the fields |
 | anything else, and everything of other packages | none |
+
+`givenIn(n)` are the methods that a value in `n` gives an interface, where it becomes a value of that interface type. Whoever gets it may call them. That is less than a need, and [the order](#the-order) treats it so.
 
 A package that is imported is finished before this one begins, so nothing in it can wait for anything here.
 
@@ -90,20 +95,44 @@ Each object is looked into once for each initialization, so functions that call 
 
 ## The order
 
-```pseudo | The initializations is, each after those that it needs. setBy(o) finds the one that sets the variable o.
+```pseudo | The initializations is, each after those that it needs. more has pairs: the second should come before the first. setBy(o) finds the initialization that sets the variable o.
 order(is):
+    more <- []
+    for i in is:
+        for o in needs(i, true):
+            j <- setBy(o, is)
+            if j /= none
+                    and j not in before(i,
+                        is, more)
+                    and not leads(j, i,
+                        is, more, []):
+                append [i, j] to more
     done <- []
     out <- []
-    for i in is: place(i, is, done, out)
+    for i in is:
+        place(i, is, more, done, out)
     return out
 
-place(i, is, done, out):
+before(i, is, more):
+    ns <- [setBy(o, is)
+        for o in needs(i, false)]
+    return [j for j in ns if j /= none]
+        + [m[1] for m in more
+            if m[0] = i]
+
+leads(j, i, is, more, seen):
+    if j = i: return true
+    if j in seen: return false
+    append j to seen
+    return any(leads(k, i, is, more,
+            seen)
+        for k in before(j, is, more))
+
+place(i, is, more, done, out):
     if i in done: return none
     append i to done
-    for o in needs(i):
-        j <- setBy(o, is)
-        if j /= none:
-            place(j, is, done, out)
+    for j in before(i, is, more):
+        place(j, is, more, done, out)
     append i to out
 
 setBy(o, is):
@@ -125,6 +154,15 @@ It is a walk in depth. An initialization is put on the list when all that it nee
 | `var f = later; var n = 1; fn later() int { n }` | `n` `f` |
 
 In the second row `c` comes before `b`, because `c` is named first in the value of `a`. Go would set `b` first: it goes through the text again and again and takes the first one that is ready. A program can see the difference only if setting a variable does something else besides, prints a line for example. Whoever wants to compile Gloss programs that rely on it has to take the walk above.
+
+The pairs in `more` are for interfaces. In `var a = f(S(n: 1))`, where `f` takes an interface, no name says that `f` calls the method `k` of `S`. If `k` reads `b`, then `a` should wait for `b`, and it does so unless `b` needs `a`. No program is refused for it, since perhaps nobody calls `k` before `main`. A table of commands, one of which prints the table, is such a case:
+
+{{check stmts-order}}
+| Program | Set in this order |
+| --- | --- |
+| `interface I { fn k(self) int; } struct S { n: int } impl I for S { fn k(self) int { b } } fn f(i: I) int { i.k() } var a = f(S(n: 1)); var b = 1;` | `b` `a` |
+| `interface I { fn k(self) int; } struct S { n: int } impl I for S { fn k(self) int { len(all) + b } } var all = list(S(n: 1)); var b = 1; fn list(i: I) List<I> { [i] }` | `b` `all` |
+| `interface I { fn k(self) int; } struct S { n: int } impl I for S { fn k(self) int { b } } var a = f(I(S(n: 1))); var b = g(); fn f(i: I) int { 1 } fn g() int { a }` | `a` `b` |
 
 The functions `init` run after all variables, in the order of the files and of the text.
 
@@ -148,7 +186,7 @@ follow(i, is, way, done, told):
         for j in c: append j to told
         circle(c)
         return none
-    for o in needs(i):
+    for o in needs(i, false):
         j <- setBy(o, is)
         if j /= none:
             follow(j, is, way + [i],
@@ -193,7 +231,7 @@ The fifth would work, if the function were called later only. But the checker do
 
 ## What it cannot see
 
-A call through an interface goes to a method that no name says, and so does a template, which calls the method `string` of its values. If that method reads a variable of the package, the order does not know of it. The variable may still be 0 then, or a pointer that is `nil`. No rule by names can find this. Go has the same gap.
+A template calls the method `string` of its values, and `fmt.println` does so too. No name says it, and no interface with that method either, for the value is an `any` to them. If the method reads a variable of the package, the order does not know of it. The variable may still be 0 then, or a pointer that is `nil`. The same can happen where a method of an interface cannot be counted, since the two need each other. Go has a wider gap: it does not count what a value gives an interface at all.
 
 ## Two stages, one rule
 

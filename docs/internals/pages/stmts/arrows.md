@@ -346,6 +346,7 @@ older(e):
     enter()
     for v in s.params + s.results:
         bring(v)
+    unsetIn(s.results, e)
     within(e.body, fn, none)
     if s.results /= []
             and not fn.generator
@@ -364,6 +365,7 @@ older(e):
 | Program | What the checker says |
 | --- | --- |
 | `fn main() { val f = fn(x: int) int { if x > 0 { return 1; } }; _ = f; }` | `missing return` |
+| `fn main() { val f = fn() (p: *int) { return; }; _ = f; }` | `named result p: *int has no zero value` |
 | `fn main() { val f: fn() Iterator<int> = () => { yield 1; }; _ = f; }` | accepted |
 | `var f = () => { val z = 1; };` | `declared and not used: z` |
 
