@@ -164,6 +164,9 @@ universeWins(name, o):
     if u is nothing or a value:
         return false
     if o is not pub: return false
+    if the name stands where a type is
+            expected, and u is no type:
+        return false
     if name is inspect, echo, matches
             or todo: return false
     if name is close, and the package is
