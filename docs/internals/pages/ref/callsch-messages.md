@@ -125,7 +125,7 @@ And these other chapters teach:
 | `mayGrow(t)` | whether another package has marked the type `@open` | [[2.6]] |
 | `respelled(n, f)` | gives the message for a field `f` that is written `n` in another spelling | [[2.5]] |
 | `foreign(f)`, `isMethod(f)` | whether a function is foreign; whether it has a receiver | [[2.7]] |
-| `sizeOf(t)`, `alignOf(t)`, `offsetOf(t, f)` | the bytes of a value, its alignment, the place of a field; `none` if the checker does not know it | [[R.32]] |
+| `sizeOf(t)`, `alignOf(t)`, `offsetOf(t, f)` | the bytes of a value, its alignment, the place of a field; `none` if the checker does not know it | [[3.14]] |
 | `asConst(n)`, `textIn(v)`, `letter(v)`, `less(v, w)` | the constant of a whole number; the string that a constant is; the string of one character; whether `v` comes before `w` | [[2.9]] |
 
 `instance(t, args)` is used for a declared generic type here as well, and is then its [[instance]].

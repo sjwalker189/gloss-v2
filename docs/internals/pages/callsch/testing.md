@@ -15,15 +15,14 @@ The pseudocode of these two chapters does what is right. The compiler of today d
 | `val hs = [greet]; _ = hs[0]("a");` | accepted | `not enough arguments in call to hs[0]: have 1, want 3` |
 | `_ = maybe(1);` | accepted | `cannot call Option<fn(int) int>: not a function` |
 | `home()();` | `cannot call invalid type: not a function` | `home() has no value` |
-| `import std.sync; fn g(c: bool) { val t = sync.spawn(() => { if c { return 1; } 2 }); _ = t; }` | `cannot use 2 (untyped int constant) as void value in return statement` | accepted |
 | `_ = sum(1, xs... );` | `cannot use xs... (variable of type List<int>) as int value in argument to sum` | accepted |
 | `_ = add(...t, 3);` | accepted | `too many arguments in call: want 2` |
 | `_ = add(triple());` | `not enough arguments in call: have 3, want 2` | `too many arguments in call: want 2` |
 | `_ = both(b: 1, a: "a");` | `cannot use 1 (untyped int constant) as string value in argument to both` `cannot use "a" (untyped string constant) as int value in argument to both` | accepted |
 | `_ = each(f: x => x + 1, xs: xs);` | `cannot infer T from the arguments: write the type arguments` | accepted |
-| `_ = same(:x); val x = 1;` | `undefined: x` | `undefined: x` |
+| `_ = each(:xs, :f);` | `cannot infer T from the arguments: write the type arguments` | accepted |
 | `_ = all(1, w);` | `cannot use w (variable of type i64) as int value in argument to all` | accepted |
-| `_ = far<int, int, int>(...t);` | accepted | accepted |
+| `fn three<A, B, C any>(a: A, b: B, c: C) C { c } fn g(t: (int, int)) { _ = three(...t, "a"); }` | `cannot infer C from the arguments: write the type arguments` | accepted |
 | `_ = size(1);` | accepted | `cannot infer E: nothing here says what it is; write the type arguments` |
 | `_ = back<int>(1);` | accepted | `cannot infer B: nothing here says what it is; write the type arguments` |
 | `blank(x => 1);` | accepted | `cannot infer T from the arguments: write the type arguments` |
@@ -34,7 +33,7 @@ The pseudocode of these two chapters does what is right. The compiler of today d
 | `_ = Point(x: 1, x: 2);` | accepted | `duplicate field x` |
 | `_ = Box(nil);` | accepted | `nil doesn't say what T is: write the type arguments` |
 | `import std.crypto.tls; struct P { s: tls.SessionStore } fn g() { _ = P(); }` | accepted | `missing field s: tls.SessionStore is opaque: only package tls can make one, so it has no zero value here` |
-| `_ = add(Point("a", 1).x, 2);` | `cannot use "a" (untyped string constant) as f64 value in argument to add` `cannot use Point("a", 1).x (value of type f64) as int value in argument to add` | `cannot use "a" (untyped string constant) as f64 value in argument` `cannot use Point("a", 1).x (value of type f64) as int value in argument to add` |
+| `_ = same(Point("a", 1));` | `cannot use "a" (untyped string constant) as f64 value in argument to same` | `cannot use "a" (untyped string constant) as f64 value in argument` |
 | `_ = sync.Channel<int>(1, 2);` | accepted | `too many arguments in call: have 2, want 1` |
 | `_ = Array(xs);` | `Array needs type arguments: Array<T, N>` `cannot convert List<int> to Array<T, _>` | `Array needs type arguments: Array<T, N>` |
 | `fn f<T ~u16 \| ~u8>() T { T(300) }` | accepted | `cannot convert 300 to T: overflows T` |
@@ -43,7 +42,7 @@ The pseudocode of these two chapters does what is right. The compiler of today d
 | `_ = make(xs, 3);` | accepted | `make takes the type of a list or a map, and xs is not one` |
 | `_ = make(L, 3);` | accepted | `make takes the type of a list or a map, and L is not one` |
 | `_ = matches(b, 300);` | accepted | `cannot use 300 (300 overflows u8) as u8 value in argument to matches` |
-| `val z: int = max(1 << n, 2.5); _ = z;` | accepted | `cannot use max(1 << n, 2.5) (value of type f64) as int value in declaration` |
+| `val z: string = max(1 << n, 2.5); _ = z;` | `cannot use max(1 << n, 2.5) (value of type int) as string value in declaration` | `cannot use max(1 << n, 2.5) (value of type f64) as string value in declaration` |
 | `_ = 300 \|> small;` | accepted | `cannot use 300 (300 overflows u8) as u8 value in pipeline` |
 | `_ = xs \|> run;` | `cannot use value of type List<int> as Iterator<int> value in pipeline` | accepted |
 | `_ = 3 \|> add(_, _);` | accepted | `cannot use _ as a value` |
@@ -57,7 +56,11 @@ What becomes of those that are accepted:
 - **The compiler stops** with "internal compiler error" or with a message of the back end: for a default of a function in a list, a call of an `Option`, one argument too many after a tuple, a type parameter that is left over, `Box(nil)`, a string spread into an `int` list, a second size of a channel, and the wrong `make` and `copy`. The program is refused in the end, with words that do not help.
 - **The rest runs**, and does something. `Point(x: 1, x: 2)` takes the last. `P()` makes the opaque value that its package wanted to make alone.
 
-Two faults have no row, for a message cannot show them. In `add(1, "a")` within the arguments of another call the place is named rightly, but a field's message names the call around it, as the row with `Point("a", 1)` shows; the same is so for arguments in a pipeline. And after a mistake in the type arguments, the arguments are looked at once more with types of other parameters, which can add a second message.
+Three faults have no row:
+
+- `sync.spawn(() => { if c { return 1; } return 2; })` is refused. Whether the block gives a value is asked of its text: the compiler looks for a line that begins with `return `. Neither a `return` behind an `if` on one line nor a last expression counts. The same exchange is made for the method `spawn` of a `Scope` and for `sync.spawn<int>`.
+- After a mistake in the type arguments, the arguments are looked at once more with the types of other parameters. That can add a second message.
+- While a call is peeked at, `x |> Shape.Circle` is taken for right.
 
 ## How to test your own
 

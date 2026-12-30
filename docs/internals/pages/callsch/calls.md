@@ -1,11 +1,11 @@
 title: What a call calls
-tab: Calls
+tab: What is called
 chapter: 2.11
 place: 1
 need: Required. A first version can leave out foreign functions, `#embed` and the exchange of `sync.spawn`.
 search: How the Gloss checker finds out what a call means: a function, a function in a variable, a type, a builtin, a function in an Option behind ?., an opaque function, a foreign one. With the pseudocode, the result of a call, sync.spawn and #embed.
 
-{{dump types :: 340     Shape.Circle(1.0) :: 354 | Shape.Circle(1.0) | In the loop of `main` two calls stand between the brackets. Neither runs a function of the program: both make a `Shape`.}}
+{{dump types :: 237     [Shape.Circle :: $ | Shape.Circle, area | The expressions of `main` from its list on. Three calls are among them. `area(s)` runs a function of the program, and the two between the brackets make a `Shape`.}}
 
 `area(s)`, `Shape.Circle(1.0)`, `f64(n)`, `Point(1, 2)` and `len(xs)` look alike, and the [[syntax tree]] has a `CallExpr` for each. The first runs a function, the second makes a value of an enum, the third converts a number, the fourth fills a struct, and the last asks how long a list is. Only what stands before the parentheses tells them apart. So the checker looks there first.
 
@@ -114,7 +114,7 @@ The last row shows why `lookAll` is there. Even if the callee is wrong, the argu
 
 **An [[opaque type]] that is a function** cannot be called outside of its package. `Iterator` is one. In this case arrow functions among the arguments are left out. Without a type for their parameters they would only add a message.
 
-**An Option.** `near?.left` gives [the method's type in an `Option`](../operands/parts.md#optional-chains), so a call with `?.` finds an `Option` where a function should be. The call is checked as one of the function in it, and what comes out is put into an `Option`, unless it is one already or there is no value. `chainedIn` asks for the `?.` itself: a variable that holds an `Option<fn(int) int>` cannot be called, for it may be `None`.
+**An Option.** `near?.left` gives [the method's type in an `Option`](../operands/parts.md#what-may-be-absent), so a call with `?.` finds an `Option` where a function should be. The call is checked as one of the function in it, and what comes out is put into an `Option`, unless it is one already or there is no value. `chainedIn` asks for the `?.` itself: a variable that holds an `Option<fn(int) int>` cannot be called, for it may be `None`.
 
 The examples stand in one function with a parameter for each kind of type, as those of 2.10:
 
@@ -128,7 +128,7 @@ Before it are `Shape` and these declarations. `Pen` has the methods `dip(&self, 
 
 ## A function in a variable
 
-`greet(name: string, greeting: string = "hello", times: int = 1)` can be called as `greet("a")`. After `val h = greet` the call `h("a")` is refused. Which function a variable holds is known only when the program runs, and the defaults belong to the declaration and not to the type `fn(string, string, int) string`. The code for a default is written [[at the call => 3.7]], so the compiler has to know the declaration.
+`greet(name: string, greeting: string = "hello", times: int = 1)` can be called as `greet("a")`. After `val h = greet` the call `h("a")` is refused. Which function a variable holds is known only when the program runs, and the defaults belong to the declaration and not to the type `fn(string, string, int) string`. The code for a default is written [[at the call => 3.5]], so the compiler has to know the declaration.
 
 The record of a signature in the checker has the mark `hasDefault` at its parameters all the same, and `val h = greet` hands the very same record on. So the callee decides. `declared` says yes if it is a name or a selection that is a `Value`: a function, a method, a variant. A `Variable` is no function's name, and neither is what `fs[0]` or a call gives. For all of these `withoutDefaults` makes a copy of the signature in which every parameter has to be given.
 
@@ -190,9 +190,9 @@ unsafely(at, what):
             what)
 ```
 
-A [[foreign function => 9.4]] can do anything to the memory, so its call has to be in an `unsafe` block. `unsafely` is asked in the same way by [some conversions](converting.md) and [the functions of `unsafe`](builtins.md#the-functions-of-unsafe). In a file that does not import `std.unsafe` it says nothing, for without the import none of them can be named.
+A [[foreign function => 1.11]] can do anything to the memory, so its call has to be in an `unsafe` block. `unsafely` is asked in the same way by [some conversions](converting.md) and [the functions of `unsafe`](builtins.md#the-functions-of-unsafe). In a file that does not import `std.unsafe` it says nothing, for without the import none of them can be named.
 
-`sync.spawn(f)` starts a [[task => 8.12]] and wants an `fn() T`. For a block that gives no value, `() => { work(); }`, the checker takes `spawnVoid` instead, whose parameter is an `fn()`. From there on it is as if the program had named that function. `givesValue` is true for everything but an arrow function with a block in which no `return` has a value and whose last expression, if there is one, gives none.
+`sync.spawn(f)` starts a [[task => 8.11]] and wants an `fn() T`. For a block that gives no value, `() => { work(); }`, the checker takes `spawnVoid` instead, whose parameter is an `fn()`. From there on it is as if the program had named that function. `givesValue` is true for everything but an arrow function with a block in which no `return` has a value and whose last expression, if there is one, gives none.
 
 ## Embedded files
 

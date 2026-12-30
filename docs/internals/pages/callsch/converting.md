@@ -1,5 +1,5 @@
 title: Conversions
-tab: Conversions
+tab: Checking conversions
 chapter: 2.11
 place: 4
 need: Required are numbers, names of the same type and strings. The rest can come later.
@@ -304,7 +304,7 @@ holdsPointer(t):
     return true
 ```
 
-It is a node of its own, a `CastExpr`. Both types have to have one size, and neither may hold a pointer, since the [[garbage collector => 8.8]] finds pointers by their types. An untyped constant gets its default type first. `sizeOf(t)` is [[the size of a value => R.32]], and `none` where the checker does not know it: for an enum, a union, and a type parameter. For a parameter whose types all have one size `bitSize` knows better.
+It is a node of its own, a `CastExpr`. Both types have to have one size, and neither may hold a pointer, since the [[garbage collector => 8.18]] finds pointers by their types. An untyped constant gets its default type first. `sizeOf(t)` is [[the size of a value => 3.14]], and `none` where the checker does not know it: for an enum, a union, and a type parameter. For a parameter whose types all have one size `bitSize` knows better.
 
 {{check callsch-says}}
 | In a function | What the checker says |

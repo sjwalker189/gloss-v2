@@ -15,7 +15,7 @@ search: How the Gloss checker finds the type arguments that a generic call leave
 
 So **[[type inference]]** is a matter of order. Each piece of a call can say something about the [[type parameters => 2.4]], and the first that speaks is believed. This page has the order and the matching. [The next](instances.md) has what comes after: the constraints, and generic functions that are not called.
 
-What comes in is a call and a signature with type parameters. What goes out is the signature with types in their place, and a note at the call of the [[instance]] that is meant. The later stages [[make the code of the instance => 3.15]] from this note.
+What comes in is a call and a signature with type parameters. What goes out is the signature with types in their place, and a note at the call of the [[instance]] that is meant. The later stages [[make the code of the instance => 3.21]] from this note.
 
 ## The order
 
@@ -257,8 +257,8 @@ blind(v, t, s, m):
         if i < len(f.params)
                 and not written(v, i)
                 and any(found(m, p) = none
-                    and names(
-                        f.params[i].typ, p)
+                    and names(f.params[i]
+                    .typ, p)
                     for p in s.tparams):
             return true
     return false
@@ -298,7 +298,8 @@ unify(p, a, m):
         if p.lenOf /= none:
             n <- q.lenOf
             if n = none:
-                n <- ConstArg(value: q.len,
+                n <- ConstArg(
+                    value: q.len,
                     typ: basic(Int))
             unify(p.lenOf, n, m)
     if p is MapType and q is MapType:
@@ -350,7 +351,7 @@ ofNamed(p, a, m):
 | An `Iterator<T>` takes a list | `Iterator<T>` with `List<int>` |
 | Another instance is matched by what is under it | a `Row<T>` that is a `List<T>` with `List<int>` |
 | A function without a result gives `void` | `fn() T` with `fn()` |
-| The other side is itself a type parameter with one type | `List<T>` with an `L ~List<int>`, by [`coreOf`](../operands/parts.md#elements) |
+| The other side is itself a type parameter with one type | `List<T>` with an `L ~List<int>`, by [`coreOf`](../operands/parts.md#an-element) |
 
 Not all forms are there. Nothing is found in a union, an anonymous struct or a channel: for `fn f(x: T | string)` the type argument has to be written.
 
@@ -363,7 +364,8 @@ fromConstraints(ps, g, m):
             c <- g.params[i].constraint
             if any(limits(c, p)
                     for p in ps):
-                fromMember(c, g.args[i], m)
+                fromMember(c, g.args[i],
+                    m)
     for p in ps:
         t <- found(m, p)
         if t /= none:

@@ -1,5 +1,5 @@
 title: Matching arguments with parameters
-tab: Arguments
+tab: Matching arguments
 chapter: 2.11
 place: 2
 need: Required. A first version needs arguments in order. Names, defaults and `...` can come later, one by one.
@@ -58,7 +58,6 @@ spreads(v):
         and not v.isBehind
 
 dots(e):
-    if e.args = []: return false
     v <- e.args[len(e.args) - 1].value
     return v is SpreadExpr
         and v.isBehind
@@ -103,15 +102,14 @@ needed(s):
     n <- len(s.params)
     if s.variadic: n <- n - 1
     while n > 0
-            and (s.params[n - 1].hasDefault
-            or nothing(
-                s.params[n - 1].typ)):
+            and mayMiss(s.params[n - 1]):
         n <- n - 1
     return n
 
-nothing(t):
-    u <- under(t)
-    return u is Struct and u.fields = []
+mayMiss(p):
+    u <- under(p.typ)
+    return p.hasDefault or u is Struct
+        and u.fields = []
 ```
 
 For `sum`, `paramAt` gives `int` for `k` = 0 by the first parameter, and `int` for every other `k` as the element of the list `rest`. `xs...` is for the list itself.
@@ -178,7 +176,8 @@ byName(e, s):
             unknown <- true
             look(a)
         else if s.variadic and i = last:
-            error(a, "variadic by name", n)
+            error(a, "variadic by name",
+                n)
             look(a)
         else:
             give(a, s.params[i].typ,
@@ -285,13 +284,12 @@ spreadOut(e, s):
                 if s.variadic
                         and k >= n - 1:
                     lists <- true
-                    last <- s.params[n - 1]
-                    fit(x, last.typ, v,
+                    p <- s.params[n - 1]
+                    fit(x, p.typ, v,
                         "argument")
                 else if x.mode /= Invalid:
-                    error(v,
-                        "spread too early",
-                        v)
+                    error(v, "spread too "
+                        + "early", v)
                 k <- k + 1
         else:
             t <- paramAt(s, k)

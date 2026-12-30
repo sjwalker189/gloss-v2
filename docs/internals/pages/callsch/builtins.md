@@ -1,5 +1,5 @@
 title: The functions of the language
-tab: Builtins
+tab: Checking builtins
 chapter: 2.11
 place: 5
 need: Required are len, append, make, panic, min and max. The functions of unsafe are needed by the runtime and by std.
@@ -67,7 +67,8 @@ builtin(e, name, hint):
     if name in ["complex", "real",
             "imag"]:
         return ofComplex(name, xs[0].type)
-    if xs = []: return nothingBack()
+    if len(xs) /= 1:
+        return nothingBack()
     return value(xs[0].type)
 
 operands(as, h):
@@ -119,7 +120,7 @@ unsafeNames():
         "sliceData"]
 ```
 
-`clone x` and `echo x` have [forms of their own](../operands/operators.md), and come here only with parentheses. `echo` takes any number and gives its first.
+`clone x` and `echo x` have [forms of their own](../operands/operators.md), and come here only with parentheses. `echo` gives the value of one argument, and with none or several no value.
 
 ## What each takes
 
@@ -135,30 +136,30 @@ takes(name, as, xs):
     for i from 0 to len(xs) - 1:
         t <- xs[i].type
         what <- wanted(name, i)
-        fitting <- true
+        good <- true
         if name in ["print", "println"]:
             t <- noNil(settled(xs[i],
                 as[i]), as[i])
             if t = basic(Invalid):
                 return false
-            fitting <- printable(xs[i].type)
+            good <- printable(xs[i].type)
         else if name in ["min", "max"]:
-            fitting <- kindIn(t, ordered())
+            good <- kindIn(t, ordered())
         else if name = "copy" and i = 1:
             d <- coreOf(xs[0].type)
-            fitting <- copies(t, d.elem)
+            good <- copies(t, d.elem)
             what <- "a list of "
                 + local(d.elem)
                 + " to copy from"
         else if what /= none:
-            fitting <- all(form(m)
+            good <- all(form(m)
                 in forms(name)
                 for m in oneOf(t))
                 and oneOf(t) /= []
-        if not fitting:
-            error(as[i], "not taken", name,
-                what, as[i], operand(xs[i]
-                ))
+        if not good:
+            error(as[i], "not taken",
+                name, what, as[i],
+                operand(xs[i]))
             return false
     if name in ["min", "max"]:
         return oneType(name, as, xs)
@@ -281,8 +282,8 @@ oneType(name, as, xs):
                 "argument to " + name)
         else if t /= none:
             if not identical(x.type, t):
-                error(as[i],
-                    "mismatched in a call",
+                error(as[i], "mismatched "
+                    + "in a call",
                     local(t),
                     local(x.type), name)
                 return false
@@ -305,12 +306,12 @@ extreme(name, xs):
         t <- later(t, x.type)
         if best /= none
                 and x.const /= none:
+            c <- x.const
             if name = "min"
-                    and less(x.const, best)
+                    and less(c, best)
                     or name = "max"
-                    and less(best,
-                        x.const):
-                best <- x.const
+                    and less(best, c):
+                best <- c
         else:
             best <- none
     if best = none:
@@ -406,8 +407,9 @@ made(e):
         if i = 1 and u is Slice
                 and noZero(u.elem)
                 and code(v) /= "0":
-            error(e, "elements of nothing",
-                e, u.elem, t)
+            error(e,
+                "elements of nothing", e,
+                u.elem, t)
     if not shrunk
             or t = basic(Invalid):
         return value(t)
@@ -470,7 +472,7 @@ matches(e):
 
 ## The functions of unsafe
 
-`unsafe.sizeof(x)` and its two relatives look at the type of `x` and at nothing else. They are constants of the type `uintptr` where the checker knows the layout: `sizeOf`, `alignOf` and `offsetOf` are [[2.1's types => R.32]] measured, and `none` for an enum or a union, whose layout is settled later, and for a type parameter. The others have to be in an [[`unsafe` block => 2.13]].
+`unsafe.sizeof(x)` and its two relatives look at the type of `x` and at nothing else. They are constants of the type `uintptr` where the checker knows the layout: `sizeOf`, `alignOf` and `offsetOf` are [[the sizes of the types => 3.14]] measured, and `none` for an enum or a union, whose layout is settled later, and for a type parameter. The others have to be in an [[`unsafe` block => 2.13]].
 
 ```pseudo | A function of std.unsafe. raw says whether a type is rawptr.
 ofUnsafe(e, name):

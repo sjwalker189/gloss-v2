@@ -1,5 +1,5 @@
 title: Making a value of a type
-tab: Construction
+tab: Making a value
 chapter: 2.11
 place: 3
 need: Required. Spreads and what is said of open and opaque types can come later.
@@ -109,8 +109,7 @@ byFields(e, t, u):
             f <- fieldNamed(u, ns[i])
         if spreads(a.value)
                 and a.label = none:
-            spreadFields(a, t, u, ns,
-                i)
+            spreadArg(a, t, u, ns, i)
         else if f /= none:
             if ns[i] in ns[:i]:
                 error(a, "field twice",
@@ -134,6 +133,22 @@ byFields(e, t, u):
                     for n in ns):
                 leftOut(e, f)
     return value(t)
+
+spreadArg(a, t, u, ns, i):
+    v <- a.value
+    x <- peek(v, t)
+    if x = none or x = basic(Invalid)
+            or fieldsIn(x):
+        spreadFields(a, t, u, ns, i)
+    else:
+        error(v, "spread no struct",
+            v.value, operand(valued(v,
+            t)), local(t))
+
+fieldsIn(t):
+    u <- under(t)
+    if u is Pointer: u <- under(u.elem)
+    return u is Struct
 
 leftOut(e, f):
     if noZero(f.typ):
@@ -160,9 +175,9 @@ holdsOpaque(t):
     return none
 ```
 
-[`spreadFields`](../operands/literals.md#spreads-in-a-struct), `ours` and `label` are those of the object literals `{x: 1}`, which follow the same rules. `ours` refuses a private field of another package. `fieldNamed` finds a field in [[another spelling => 2.5]] too, and `respelled` then says how it is written.
+[`spreadFields`](../operands/literals.md#a-struct), `ours` and `label` are those of the object literals `{x: 1}`, which follow the same rules. `ours` refuses a private field of another package. `fieldNamed` finds a field in [[another spelling => 2.5]] too, and `respelled` then says how it is written.
 
-A field may be left out. It gets the value of its declaration, `act: fn(int) int = x => x`, or [[its zero value => 2.3]]. The checker looks only for a field whose type has none, and the value itself is written by [[a later stage => 3.7]]. A field with an opaque type of another package is refused as well, for a zero value would be one that the package did not make. If there is a spread, nothing is asked: the fields that are not given come from it.
+A field may be left out. It gets the value of its declaration, `act: fn(int) int = x => x`, or [[its zero value => 2.3]]. The checker looks only for a field whose type has none, and the value itself is written by [[a later stage => 3.5]]. A field with an opaque type of another package is refused as well, for a zero value would be one that the package did not make. If there is a spread, nothing is asked: the fields that are not given come from it.
 
 {{check callsch-says}}
 | In a function | What the checker says |

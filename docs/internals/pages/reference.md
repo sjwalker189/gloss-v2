@@ -16,6 +16,7 @@ A chapter teaches how a table is made and read, and a reference page has all of 
 | What is this name that no file declares? | [Predeclared names and functions](ref/predeclared.md) |
 | May a value of this type be converted to that one, and what happens to it? | [Conversions](ref/conversions.md) |
 | When is this message given, and for which program? | [Every diagnostic](ref/diagnostics.md) |
+| Which text has this message about a call, and what does this word of the pseudocode on calls give? | [Messages and words of calls](ref/callsch-messages.md) |
 | What does this `@name` or `#name` do, and where may it stand? | [Attributes and # forms](ref/attributes.md) |
 | Why may one package do what another may not? | [Rules by path](ref/path-rules.md) |
 

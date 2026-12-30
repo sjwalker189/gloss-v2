@@ -1,5 +1,5 @@
 title: Pipelines
-tab: Pipelines
+tab: Checking pipelines
 chapter: 2.12
 place: 3
 need: Optional. No part of the compiler or of std needs a pipeline.
@@ -121,8 +121,9 @@ intoFunction(e, x, s, c, more, hint):
 leastPiped(s):
     n <- len(s.params)
     if s.variadic: return n - 1
+    ps <- s.params
     while n > 0
-            and s.params[n - 1].hasDefault:
+            and ps[n - 1].hasDefault:
         n <- n - 1
     return n
 
@@ -192,7 +193,7 @@ The instance is noted at the node of the pipeline, not at the call on its right 
 ```pseudo | x |> T, a conversion.
 intoType(e, x, c, t, more):
     r <- e.rhs
-    if more /= [] and shrunk:
+    if more /= []:
         for a in more: look(a)
         return error(r,
             "piped into a type", c)
@@ -219,7 +220,6 @@ intoType(e, x, c, t, more):
         return value(instance(t,
             known(t, m)))
     y <- default(x.type)
-    if not shrunk: return value(t)
     if not identical(y, t):
         p <- opaqueIn(y)
         if p /= none:

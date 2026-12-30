@@ -202,7 +202,8 @@ ofNamedType(e, t, args):
     n <- len(t.tparams)
     if len(args) /= n:
         return error(e,
-            "other type arguments", t.name,
+            "other type arguments",
+            t.name,
             several(n, "type argument"),
             len(args))
     return typeOperand(instance(t, args))

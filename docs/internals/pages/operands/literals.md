@@ -406,10 +406,8 @@ spreadFields(n, t, u, names, i):
     if from is Pointer:
         from <- under(from.elem)
     if from is not Struct:
-        v <- n.value
-        if v is SpreadExpr: v <- v.value
         error(n.value, "spread no struct",
-            v, operand(x), local(t))
+            n.value, operand(x), local(t))
         return none
     for f in u.fields:
         g <- fieldNamed(from, f.name)
