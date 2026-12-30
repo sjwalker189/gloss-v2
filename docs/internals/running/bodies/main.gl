@@ -35,7 +35,7 @@ fn main() {
 		},
 	};
 	val program = pagesOf(flag("-pages"));
-	val p = &Probe(program: program, cfg: fs.readText(flag("-importcfg")).expect("the import configuration"), yes: program.ids.map(_ => 0).collect(), no: program.ids.map(_ => 0).collect());
+	val p = &Probe(program: program, cfg: fs.readText(flag("-importcfg")).expect("the import configuration"), whole: args.contains("-whole"), yes: program.ids.map(_ => 0).collect(), no: program.ids.map(_ => 0).collect());
 	match args[4] {
 		"packages" => p.packages(args[5]),
 		"ask" => p.programs(args[5]),
@@ -63,6 +63,7 @@ fn pagesOf(file: string) *PageProgram {
 struct Probe {
 	program: *PageProgram,
 	cfg: string,
+	whole: bool, // the values of var a, b = x, y wait for one another's needs
 	yes: List<int>,
 	no: List<int>,
 }
@@ -81,6 +82,10 @@ struct Unit {
 	diags: List<string> = [],
 	missing: List<string> = [],
 	met: Map<string, int> = {},
+	root: string = "", // how the private root differs, if it does
+	apartInits: int = 0, // values of other chapters
+	objects: int = 0, // functions and variables whose attributes were compared
+	unasked: List<string> = [], // functions of the unit that nothing asked about
 }
 
 impl Probe {
@@ -130,7 +135,12 @@ impl Probe {
 			theirs[plain(name)] = x;
 		}
 		val tp = unified.treePackage(pkg, info, dir);
-		for f in tp.bodies() {
+		self.root(tp, d, out);
+		var asked: Map<string, bool> = {};
+		val made = tp.forwards();
+		for n, f in tp.bodies().concat(made) {
+			val how = if n < len(tp.bodies()) { "body" } else { "forwards" };
+			asked[plain(f.symbol)] = true;
 			val x = match theirs.get(plain(f.symbol)) {
 				Some(x) => x,
 				None => {
@@ -142,11 +152,8 @@ impl Probe {
 			val t = f.open();
 			d.look = s => lookType(t, s);
 			val run = newRun(self.program, t.legacy, s => Some(t.basic(s)));
-			val ours = run.ask("body", [Val.Rec(t.root.expect("a function"))]);
-			for i, n in run.yes {
-				self.yes[i] += n;
-				self.no[i] += run.no[i];
-			}
+			val ours = run.ask(how, [Val.Rec(t.root.expect("a function"))]);
+			self.add(run);
 			if run.apart != "" {
 				out.looked.push(Looked(symbol: f.symbol, ours: ours, theirs: Val.Absent, apart: run.apart, differ: None));
 				continue;
@@ -164,8 +171,95 @@ impl Probe {
 			}
 			out.looked.push(Looked(symbol: f.symbol, ours: ours, theirs: body, apart: run.apart, differ: c.differ));
 		}
+		for n, x in theirs {
+			if !asked[n] && d.body(x).isSome() {
+				out.unasked.push(n);
+			}
+		}
 		out.met = d.met;
 		return out;
+	}
+
+	fn add(&self, run: *Run) {
+		for i, n in run.yes {
+			self.yes[i] += n;
+			self.no[i] += run.no[i];
+		}
+	}
+
+	fn parts(&self, run: *Run, p: *Rec, theirs: Val, c: *Compare, out: *Unit) {
+		val rest = match theirs {
+			Rec(r) => r,
+			_ => return,
+		};
+		val its = (r: *Rec, name: string) => match r.get(name) {
+			Some(Items(l)) => l.items,
+			_ => [],
+		};
+		c.both(run.ask("pragmas", [Val.Rec(p)]).unwrap(Val.Absent), rest.get("pragmas").unwrap(Val.Absent), "");
+		c.both(run.ask("decls", [Val.Rec(p)]).unwrap(Val.Absent), rest.get("decls").unwrap(Val.Absent), "");
+		val inits = its(rest, "inits");
+		for i, o in its(p, "order") {
+			match run.ask("settings", [list([o])]) {
+				Ok(v) => c.both(v, list(inits[i:i + 1]), `/inits ${i}`),
+				Err(e) => if run.apart == "" {
+					out.root = e;
+				} else {
+					out.apartInits++;
+				},
+			}
+		}
+	}
+
+	// root has the pages write the private root, and what the unit says to
+	// the linker of each object.
+	fn root(&self, tp: *unified.TreePackage, d: *Decoder, out: *Unit) {
+		val t = tp.root(!self.whole);
+		d.look = s => lookType(t, s);
+		val run = newRun(self.program, t.legacy, s => Some(t.basic(s)));
+		val p = t.root.expect("a package");
+		val c = &Compare();
+		val theirs = d.root();
+		val ours = run.ask("root", [Val.Rec(p)]);
+		self.add(run);
+		match ours {
+			Ok(v) => c.both(v, theirs, ""),
+			Err(e) => if run.apart == "" {
+				out.root = e;
+			} else {
+				// (A value of another chapter: each by itself, and the rest.)
+				self.parts(run, p, theirs, c, out);
+			},
+		}
+		out.root = c.differ ?? out.root;
+		val one = (o: Val) => {
+			val r = match o {
+				Rec(r) => r,
+				_ => return,
+			};
+			if val Some(theirs) = d.said.get(shown(r.get("symbol").unwrap(Val.Absent))) {
+				val said = newRun(self.program, t.legacy, s => Some(t.basic(s)));
+				val c = &Compare();
+				c.both(said.ask("said", [Val.Rec(p), o]).unwrap(Val.Absent), theirs, `of ${shown(r.get("symbol").unwrap(Val.Absent))}`);
+				self.add(said);
+				out.objects++;
+				if out.root == "" {
+					out.root = c.differ ?? "";
+				}
+			}
+		};
+		if val Some(Val.Items(l)) = p.get("names") {
+			for o in l.items {
+				one(o);
+				if val Rec(r) = o {
+					if val Some(Val.Items(ms)) = r.get("methods") {
+						for m in ms.items {
+							one(m);
+						}
+					}
+				}
+			}
+		}
 	}
 
 	fn packages(&self, file: string) {
@@ -203,6 +297,15 @@ impl Probe {
 		val wrong = u.looked.filter(f => f.apart == "" && f.ours.isErr()).collect();
 		val differ = u.looked.filter(f => f.differ.isSome()).collect();
 		fmt.println(`package ${name}: ${len(u.looked)} functions, ${len(apart)} of other chapters, ${len(wrong) + len(differ)} differ, ${len(u.missing)} missing`);
+		if len(u.diags) == 0 {
+			fmt.println(`  root: ${u.objects} objects, ${u.apartInits} values of other chapters`);
+		}
+		if u.root != "" {
+			fmt.println("  differ: the private root: " + u.root);
+		}
+		for f in u.unasked {
+			fmt.println("  missing: nobody asked for " + f);
+		}
 		for d in u.diags {
 			fmt.println("  checked: " + d);
 		}
