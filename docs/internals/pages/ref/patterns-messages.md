@@ -7,7 +7,7 @@ search: The texts of all messages that the Gloss checker gives about a match and
 
 The pseudocode of [the pages on patterns](../patterns/match.md) names a message and does not write it out. ‹1› is the first thing that follows the name in `error` or `say`. What is put into a hole is told [with the messages on expressions](../operands/messages.md). Six names stand there and not here: "cannot use", "cannot use, why", "undefined", "no variant", "no field" and "holds no such", with "not in package" and "not pub".
 
-A type that is given as it is, `t`, is written with the name of its package, `main.Shape`, and `local(t)` without it. A program sees no difference in the package `main` that `gloss run` builds, for the command takes `main.` out of every message.
+A type from a package `p` is written `p.Shape` where the pseudocode gives `t`, and `Shape` where it gives `local(t)`. In the package `main` there is no difference, since [[the name of a type => 2.1]] is written without `main`.
 
 ## Messages
 
@@ -68,3 +68,26 @@ These are parts of others, for the hole ‹5› of "cannot use, why":
 | only one type | `‹1› may be ‹2›` |
 
 ## Words from elsewhere
+
+The pages on patterns use the words of [the pages on expressions](../operands/messages.md#words-from-elsewhere), and these:
+
+{{check patterns-words}}
+| Word | What it gives | Where |
+| --- | --- | --- |
+| `named(n, p)` | the object that the name `n` has at the place of `p`, or `none` | [[2.2]] |
+| `constantNamed(n, p)` | the same. In a package that keeps [Go's names](path-rules.md), if nothing is found, the object whose name has a first letter of the other case | [[2.2]] |
+| `typeIn(p)` | the type that is written at the pattern `p`: `int`, `List<int>`, `time.Duration`; or `none` if its name is no type's. If the name is that of something else and a type of the universe has it too, it is that type | [[2.7]] |
+| `unfilled(t)` | the type parameters of a generic type that has no arguments, and `[]` for all other types | [[2.4]] |
+| `origin(t)` | the declared type `t`, and for an instance the generic type. Aliases are looked through. `none` for a type without a declaration | [[2.4]] |
+| `filled(t, l)` | the instance of `t` with the type arguments that are written in the node `l` | [[2.4]] |
+| `openIn(t)` | whether `t` is a declared type of another package than the one that is checked, and is `@open` there | [Attributes](attributes.md) |
+| `uncertain(t)` | whether `==` is not defined on `t`, or `t` has a type parameter in it that may stand for such a type | [[2.3]] |
+| `valueIn(p)` | the value of a literal pattern, with its sign, or `none` | [[2.9]] |
+| `insideTypeof(e)` | the `x` of `typeof(x)`, or `none` for every other expression | [the page on a match](../patterns/match.md#a-match-on-the-type) |
+| `bind(n, t)` | enters the name of the token `n` in the current scope, as a `val` of the type `t` | [[2.2]] |
+| `namesIn(p)` | the names that `bind` has got for tokens inside `p`, each once, sorted by their bytes | [the page on names](../patterns/names.md#one-procedure-for-each-form) |
+| `narrow(a, n, t)` | enters the name `n` in the scope of the arm `a`, as a `val` of the type `t` | [[2.16]] |
+| `errorOnce(at, m, ...)` | `error`, but nothing if the message before it was the same at the same place | |
+| `joined(l)` | the texts of the list, with `, ` between them | |
+| `sameLetters(a, b)` | whether two names are the same but for capital and small letters | |
+| `upTo(n)` | the list of the numbers from 0 to `n - 1` | |

@@ -68,7 +68,7 @@ guard(g):
 4. **Arms that nothing reaches** are reported next.
 5. **Each arm** gets a scope of its own, in the scope around the match. The names of its pattern are entered there, and its guard and its body see them. The next arm does not.
 
-The type of `s` can be a [[union]]. Then an arm names one of its types, and `narrow` enters the name `s` again in the scope of the arm, as a `val` of this type. [[2.16]] tells more about names whose type changes. It works for a name only: in `match p.x { int => ... }` the field `p.x` keeps its type.
+The type of `s` can be a [[union => 2.1]]. Then an arm names one of its types, and `narrow` enters the name `s` again in the scope of the arm, as a `val` of this type. [[2.16]] tells more about names whose type changes. It works for a name only: in `match p.x { int => ... }` the field `p.x` keeps its type.
 
 The body is a statement or a value, as [the parser has decided](../exprs/match.md#the-arms). A statement is looked at [[like any other => 2.13]]. If the match is a value, the types of its arms are joined to one, which is told in [[2.14]].
 
@@ -206,7 +206,7 @@ written(p):
     return u.members
 ```
 
-```pseudo | The type of the value that a, a type in the arm p, stands for.
+```pseudo | What a type that is written in the arm p stands for.
 meantBy(a, p, ms, t):
     if a = none: return none
     if ms /= none:

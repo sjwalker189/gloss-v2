@@ -164,8 +164,6 @@ inOrder(p, c, t):
     return out
 ```
 
-`upTo(n)` is the list of the numbers from 0 to `n - 1`.
-
 ```pseudo | Whether p takes every value of the type t.
 takesAll(p, t):
     if p = none or p is WildcardPat:
@@ -317,7 +315,7 @@ In `got`, `none` stands for `nil`. [`memberOf`](names.md#where-the-value-is-a-un
 | `(bool, bool)` | `(true, _)`, `(_, true)` | `(false, false)` |
 | `Nat` | `Zero`, `Next(Zero)`, `Next(Next(Zero))` | `Next(Next(Next))` |
 | `Nat` | `Zero`, `Next(Zero)`, `Next(Next(k))` | |
-| `List<bool>` | `[]`, `[_]`, `[_, _]`, `[_, true, ...]`, `[..., false, _]` | `[_, false, true, _, ...]` |
+| `List<bool>` | `[]`, `[_]`, `[_, _]`, `[_, true, ...]`, `[..., false, _]` | `[true, false, true, true, ...]` |
 | `List<bool>` | `[]`, `[true, ...]`, `[_, ..., true]` | `[false]` |
 | `u8` | `0`, `1` | `_` |
 | `Value` | `int`, `string` | `List<int>` |
