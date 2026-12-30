@@ -200,7 +200,7 @@ The parser reads up to two colons, `a[1::3]`, and [the checker refuses the secon
 
 A function's parameters are the `Param`s of its `ParamList`. The receiver has a kind of its own, `SelfParam`, and is not among them. In the type of a function, `fn(int, string) bool`, the parameters are the nodes *before the* `)` and the result is the first one after it. They are types, or `Param`s if they have names or a `...`. The type of a tuple is a list of the same sort, and so is what a variant of an enum holds. The answer is a list of types in the order of the nodes: a node that is a type gives itself, and a `Param` its type. A `Param` that has none is left out here. In the lists of a function's parameters and of a variant it keeps its place, without a type.
 
-In older Gloss one type could serve several names, `fn f(a, b int)`. The parser reads it still, for structs, enums, functions and their types, and the checker says "each name has its own type". For this message, and so that the function's body is not full of errors that follow from it, a name without a type gets that of the next `Param` that has one. A type that stands between them without a name is not looked at:
+In older Gloss one type could serve several names, `fn f(a, b: int)`. The parser reads it still, for structs, enums, functions and their types, and the checker says "each name has its own type". For this message, and so that the function's body is not full of errors that follow from it, a name without a type gets that of the next `Param` that has one. A type that stands between them without a name is not looked at:
 
 ```pseudo | The types of a list of `Param`s. You need this only for older forms. Without them each has its own type.
 next <- nothing

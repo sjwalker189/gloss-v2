@@ -3,7 +3,7 @@ tab: Older forms
 chapter: R.5
 place: 3
 need: Optional. No program needs it. Without it, a mut, a type without its colon or a method in the braces of a struct is accepted in silence, or refused by the parser.
-search: The part of the Gloss checker that refuses what the parser still reads - statements that end with a line break, mut, a type without a colon, methods in a struct's braces, extend, and modifiers in the wrong place. For each it gives the rule as pseudocode, the message to the letter and the place, with the order of the messages of one place.
+search: The part of the Gloss checker that refuses what the parser still reads - statements that end with a line break, mut, a type without a colon, names that share a type, groups of declarations in a function, methods in a struct's braces, extend, and modifiers in the wrong place. For each it gives the rule as pseudocode, the message to the letter and the place, with the order of the messages of one place.
 
 {{check package-says}}
 | Package | Files | All that is said |
@@ -150,8 +150,12 @@ The rest depends on the kind of the node alone:
 | `OverloadDecl` | its parent is a `StructDecl`, `StructType`, `EnumDecl`, `InterfaceDecl`, `InterfaceType`, `ExtendDecl` or `TypeDecl` | the node | `fn F = { ... } names a set of functions at package level: a type has no such member` |
 | `ImportDecl` | its first token is `Extern`, `Foreign`, `Pub`, `Mut` or `Opaque` | the token | `WORD means nothing before an import: take it out` |
 | `Param`, `FieldDecl`, `VarDecl`, `ConstDecl` | see below | the node | |
+| `ParamList`, `FnType`, `TupleType` | names share a type: see below | the first of these names | |
+| `DeclGroup` | its parent is a `Block` | the node | `a group of declarations is for package level: in a function write each by itself, SPECS` |
 
 F is the text of the node's first token `Ident`, or `f` without one. The first token of an import is its first direct token that is no white space and no comment, so an attribute before it does not count. WORD is its text.
+
+SPECS is what to write: for each child of the group, the group's first word, a space, the child's text and a `;`, with a blank between two of them. For the word `const` it is `val`, since a function has no constants. Of a text with several lines it is the first line and ` ...`. After two children comes ` ...` if there are more, and a group without any gives `WORD a = 1;`.
 
 An interface's methods stand in its braces, and those of a `type T int { ... }` are passed over too, though such a type is written with an `impl` block today.
 
@@ -204,9 +208,35 @@ The step with `"val"` is meant for a `val` that begins a declaration. But the pa
 
 A parameter without a name, as in `fn(int) int`, has a type and no name. That is the reason for the test of `names`.
 
+## Names that share a type
+
+In a list of a function's parameters each name was allowed to stand without a type if one after it had one: in `fn f(a, b: int)` both were an `int`. A list is a node with `Param`s as children. The same list stands in the type of a function, in an arrow function, and in the results if they have names.
+
+```pseudo | n is a ParamList, an FnType, or a TupleType whose parent is an FnDecl or an FnType.
+sharedType(n):
+    bare <- an empty list
+    for each child p of n that is a Param:
+        if p has no direct token Colon:
+            append p to bare
+        else if bare is not empty:
+            T <- the text of p's type
+            EACH <- for each b in bare the
+                text of b, ": " and T,
+                with ", " between them
+            say at the first of bare:
+                "each name has its own
+                type: write EACH, P"
+            return
+```
+
+P is the text of `p`, with its default value if it has one. A list in which no entry has a colon is right: there the entries are types, or the names of an arrow function whose types are known from where it stands. So is one with bare entries behind the last colon, for this function. Of a declared function the later steps want a type for them.
+
 {{check package-says}}
 | Package | Files | All that is said |
 | --- | --- | --- |
+| `kit` | `fn f(a, b: int) {} type F fn(int, string); fn g(x: int, y, z: List<int> = []) {}` | `a.gl:1:6: each name has its own type: write a: int, b: int` `a.gl:1:61: each name has its own type: write y: List<int>, z: List<int> = []` |
+| `kit` | `fn f() { val ( a = 1; b: int = 2 ); _ = a + b; }` | `a.gl:1:10: a group of declarations is for package level: in a function write each by itself, val a = 1; val b: int = 2;` |
+| `kit` | `fn f() { val g: fn(int, int) int = (a, b) => a + b; _ = g; }` | accepted |
 | `kit` | `struct S { a, b: int, c, d int }` | `a.gl:1:12: each name has its own type: a: int, b: int (glosstool colons -w rewrites a, b int)` `a.gl:1:23: write a name's type after a colon, name: Type (glosstool colons -w rewrites the older name Type)` |
 | `kit` | `fn f(g: fn(int) int, var_: int) { val x, y: int = 1, 2; _ = x + y; }` | accepted |
 | `kit` | `var (\nval int;\nx int;\n)` | `a.gl:3:1: write a name's type after a colon, name: Type (glosstool colons -w rewrites the older name Type)` |

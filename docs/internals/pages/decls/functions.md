@@ -142,7 +142,7 @@ The parser does not ask whether the function is a method. `fn f(self) {}` outsid
 
 The parameters of a function nearly always have names. Those of a function type need none: in `fn(int, string) bool` both entries are types, and in `fn(a: int, b: string) bool` both have names. The two look alike up to the second token of an entry, and the nodes differ: an entry without a name is read as a type, and may start with `*` or `(`.
 
-Several names may also share a type, that of the next entry that has one: in `(a, b: int)` both are of type `int`. (Older Gloss had no colon, and wrote `(a int, c, d string)`.) So `(a, b` can be the start of two types, or of two names whose type is still to come. That is why one answer is found for the whole list, before its first entry is read, and `paramsNamed` looks through the list for an entry that shows a name. ([[Look-ahead rule 3 => look:3]] says the same in words.)
+Several names could also share a type in older Gloss, that of the next entry that has one: in `(a, b: int)` both are of type `int`. (Still older code has no colon, and wrote `(a int, c, d string)`.) The parser reads both, and [the checker refuses them](../ref/older-forms.md#names-that-share-a-type). So `(a, b` can be the start of two types, or of two names whose type is still to come. That is why one answer is found for the whole list, before its first entry is read, and `paramsNamed` looks through the list for an entry that shows a name. ([[Look-ahead rule 3 => look:3]] says the same in words.)
 
 ```pseudo | Whether some entry of the list has a name. open is the place of the ( or, after a receiver, of the , behind it.
 paramsNamed(open):
