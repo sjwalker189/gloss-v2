@@ -18,7 +18,7 @@ A hole is filled in by what is given:
 | a reason | what `assignable` or `fits` has returned |
 | a package | its name |
 
-If a message has a line break in it after that, each run of white space in the whole message becomes one space, and at its ends nothing is left. Without one, the text stays as it is: `(n   + 1)` keeps its three spaces.
+If a message has a line break in it after that, each run of white space in the whole message becomes one space, and at its ends nothing is left. Without a line break nothing is joined, and several spaces in the program are as many in the message.
 
 `operand(x)` is a description, for "cannot use n (variable of type int)":
 
@@ -278,4 +278,4 @@ Four sorts of input find most mistakes:
 
 If two messages differ only in their place, the operand was right and the node was not: an error in an operator stands at the operator, one in a value at the value's first byte.
 
-The pages of this chapter are tested in the same way. The check of the site runs their pseudocode on nine packages of the tree, some 80,000 expressions, and on 12,000 statements that are made at random, most of them wrong, and compares operands, constants, conversions, variants and messages with the compiler's. What it leaves out are the arguments of generic calls, whose expected types belong to [[2.12]].
+The pages of this chapter are tested in the same way. The check of the site runs their pseudocode on eleven packages of the tree, some 88,000 expressions, and on 12,000 statements that are made at random, most of them wrong, and compares operands, constants, conversions, variants and messages with the compiler's. For this the pseudocode is changed at the places where the compiler has a fault. Unchanged it finds nothing wrong in the eleven packages either. What the check leaves out are the arguments of generic calls, whose expected types belong to [[2.12]].

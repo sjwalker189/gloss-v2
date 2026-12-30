@@ -126,7 +126,6 @@ In words, and in this order:
 | `_ = (*Pen).take(q);` | accepted |
 | `_ = Shape.Square;` | `Shape has no variant Square` |
 | `_ = Point.area;` | `Point has no variant, method or static function area` |
-| `_ = save().x;` | `save() has no value` |
 | `_ = f64.Min;` | `f64 has no constant or static function Min: it has Max and SmallestNonzero` |
 | `_ = errors.fresh;` | `undefined: errors.fresh` |
 
