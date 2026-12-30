@@ -208,7 +208,7 @@ In a program `run` and `Run` are two methods, and a type with the one does not i
 | a program, `std` | `pub fn Next` | `Next~` | `Next` |
 | with Go's names | `fn Next` | `Next` | `next` |
 
-The [linker's symbols and the tables of methods => 3.39] use the names of the third column. A method without `~` and one with it are never the same: the program that runs compares these texts and nothing else.
+The [[linker's symbols and the tables of methods => 3.39]] use the names of the third column. A method without `~` and one with it are never the same: the program that runs compares these texts and nothing else.
 
 ```pseudo | Whether h, found for the method m of an interface, has its name. The others are the questions about names on this page.
 sameName(h, m):
