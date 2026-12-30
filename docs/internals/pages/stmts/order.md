@@ -48,13 +48,20 @@ needsOf(n, seen, out):
     for o in namesIn(n):
         if o not in seen:
             append o to seen
-            if o is Var:
+            if o is Var
+                    and not inFunction(o):
                 append o to out
             for m in textsOf(o):
                 needsOf(m, seen, out)
 ```
 
-`namesIn(n)` are the objects of all names in the node `n`, in the order of the text, with those that are used without being written there: [[an inherited or added method => 2.17]] that a call goes to. `textsOf(o)` is what belongs to an object of this package:
+`namesIn(n)` are the objects of all names in the node `n`, in the order of the text. Three kinds are used without being written there, and belong to them:
+
+- [[an inherited or added method => 2.17]] that a call goes to;
+- the struct that a `{ … }` makes, since [its default values](../operands/literals.md) are worked out;
+- where a generic function or type gets its [[type arguments => 2.12]], those of their methods that the constraints name. After `fn g<T I>(t: T) int { t.k() }` the call `g(s)` can run the `k` of the type of `s`.
+
+`textsOf(o)` is what belongs to an object of this package:
 
 | Object | Its texts |
 | --- | --- |
@@ -75,6 +82,7 @@ Four of the ways are easy to forget. In each of these programs `a` needs `b`, an
 | `struct S { n: int = b } var a = S().n; var b = say(10);` | the default value of a field |
 | `struct G<T> { x: T } impl G<T> { fn m(self) int { b } } var a = G<int>(x: 1).m(); var b = say(10);` | a method of a generic type |
 | `interface I { fn k(self) int { b } } struct S { n: int } impl I for S {} var a = S(n: 1).k(); var b = say(10);` | a method that a type got from an interface |
+| `interface I { fn k(self) int; } struct S { n: int } impl I for S { fn k(self) int { b } } fn g<T I>(t: T) int { t.k() } var a = g(S(n: 1)); var b = say(10);` | a method of a type argument |
 
 `say` is there for a reason. If the value of `b` were a plain 10, the back end would [[put it into the file => 3.27]], and `b` would have it before anything runs. So the same mistake shows or hides by the form of another line.
 

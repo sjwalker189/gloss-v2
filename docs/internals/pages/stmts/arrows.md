@@ -164,7 +164,22 @@ paramsOf(e, w):
 
 `parameter(e, i, t)` is the variable for number `i`, with the type `t`. `unnamed1(v)` is one without a name and with the type of `v`: an arrow function may leave out parameters at the end, and has them all the same, so that its type is the one that is wanted. `signature` puts all together. The result takes any number of arguments if the last parameter is `...T`, or if the wanted function does and has as many parameters.
 
-```pseudo | The results of x => v. known(w) are the results that are wanted, or none if they are not all known yet.
+The value of an arrow function may be a call that gives nothing. So it is not looked at with `valued`, but with `worth`, whose message "type as value" is [one of the pages on expressions](../operands/messages.md):
+
+```pseudo | Like valued, but a call without a value is no mistake here.
+worth(e, hint):
+    x <- expr(e, hint)
+    if x.mode = TypeExpr:
+        return error(e, "type as value",
+            x.type)
+    if x.mode in
+            [PkgMode, BuiltinMode]:
+        noOperand(x, e)
+        return invalid()
+    return x
+```
+
+```pseudo | The results of x => v. known(w) are the results that are wanted, or none if they are not all known yet. functionWith(ts) is the record of a function with the results ts, which are to be found if ts is none.
 ofExpression(e, w):
     v <- e.value
     ts <- known(w)
@@ -271,24 +286,11 @@ ofBody(e, w):
 
 In `xs.forEach(x => match x { ... })` nobody wants a result. Such a `match` is looked at like one that [stands alone](values.md#a-match), and its arms may give a value or none.
 
-`worth` looks at a value of which it is not yet known whether it is one:
-
-```pseudo | Like valued, but a call without a value is no mistake here.
-worth(e, hint):
-    x <- expr(e, hint)
-    if x.mode = TypeExpr:
-        return error(e, "type as value",
-            x.type)
-    if x.mode in
-            [PkgMode, BuiltinMode]:
-        noOperand(x, e)
-        return invalid()
-    return x
-```
-
 `open(t)` says that a type parameter in `t` is [[still to be found => 2.12]]. In `xs.map(x => x > 1)` the wanted function is `fn(int) U`, and `U` is open: so `known` gives `none`, the result comes from the body, and the inference learns that `U` is `bool`.
 
 `isVoid` is true for `void` and for every struct without fields that has no name. `void` is a type with one value, which takes no room. So `fn() void` has a result, and still nobody has to write it. An arrow function that ends without a value is one of `void` where a `void` is wanted, or where nothing is known: `sync.spawn(() => work())` makes a `Task<void>`.
+
+The names that a function type gives its results, `fn() (p: *T)`, do nothing for an arrow function. It has no variables of these names, so a `return` without a value would give what nobody has set. That is why `named` is false.
 
 A type is printed with the names of the parameters, and `void` as [`struct {}`](../types/text.md).
 

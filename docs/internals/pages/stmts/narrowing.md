@@ -350,7 +350,7 @@ Code can run without a call being seen, too, and `changedByCall` is called there
 | `<Name ... />`, after it | the function `Name` |
 | `{id: 1}` for a struct with [default values](../operands/literals.md), after it | what the defaults call |
 | [`yield v`](loops.md#yield), after it | the loop that takes the value |
-| [`for x in it`](loops.md#what-is-gone-through) over an iterator, before the body and behind the loop | the iterator. A `break` lets it run once more, to its own end |
+| [`for x in it`](loops.md#what-is-gone-through) over an iterator, before the body | the iterator, until it gives its first value |
 
 ### Loops
 
@@ -401,6 +401,8 @@ changedIn(s):
 The first part of `for a; c; p`, and the `e` of `for x in e`, run once and before the first turn. They are no part of a turn, and the list has gone through them already when `changedIn` is called. The value of a `for val P = e` belongs to each turn.
 
 In a loop over `x in e` inside of the loop, the type of `e` is not known yet when this is asked, and it might be an iterator. It counts as one, unless a number or another literal is written there.
+
+An iterator runs between two turns too, and after a `break` to its own end. This needs no line here. What is far is gone at the start of the body, and [behind the loop](loops.md#the-forms) only that is left which was known at its start.
 
 [The loop itself](loops.md#the-forms) then does what an `if` does: the condition shows something for the body if it is true, and for what comes behind the loop if it is false.
 
@@ -650,9 +652,9 @@ fn main() {
 
 Only names are narrowed by `is`. In an arm of `match typeof(self.state)` that names one type, the path `self.state` has it where a field or a method follows, and there may be no assignment to it or to a part of it.
 
-## Twelve ways to nothing
+## Twenty-four ways to nothing
 
-Each of these programs would follow a pointer that is `nil` if the checker let it. The compiler once accepted every one, so try them all:
+Each of these programs would follow a pointer that is `nil` if the checker let it. The compiler once accepted every one, by a rule with one list for all branches, from which each took away. So try them all:
 
 {{check stmts-crashes}}
 | Program | What a checker has to know |
@@ -669,6 +671,18 @@ Each of these programs would follow a pointer that is `nil` if the checker let i
 | `fn main() { var p: ?*N = Some(&N(v: 1)); val f = () => { if p != None { val g = () => { p = None; }; g(); _ = p.v; } }; f(); }` | a function inside a function |
 | `fn main() { var p: ?*N = Some(&N(v: 1)); if p != None { defer { _ = p.v; } p = None; } }` | that a `defer` runs later |
 | `fn at(p: ?*N) int { if p == None { for { L: { break; } } } return p.v; } fn main() { _ = at(None); }` | [a `break` below a label](ends.md#out-of-a-loop) |
+| `fn past(p: ?*N, c: bool) int { if c { } else if p == None { return 0; } return p.v; } fn main() { _ = past(None, true); }` | that `c` goes around the guard |
+| `fn arm(p: ?*N, n: int) int { match n { 1 => if p == None { return 0; }, _ => {} } return p.v; } fn main() { _ = arm(None, 2); }` | that another arm does |
+| `fn main() { var p: ?*N = Some(&N(v: 1)); val g = () => { (p) = None; }; if p != None { g(); _ = p.v; } }` | parentheses around a target |
+| `fn main() { var p: ?*N = Some(&N(v: 1)); if p != None { val z: **N = &(p); p = None; _ = (*z).v; } }` | parentheses behind `&` |
+| `fn main() { var p: ?*N = Some(&N(v: 1)); var g = () => {}; val f = () => { if p != None { g(); _ = p.v; } }; g = () => { p = None; }; f(); }` | that `g` is another function by the time `f` runs |
+| `fn main() { var p: ?*N = Some(&N(v: 1)); var g = () => {}; defer { if p != None { g(); _ = p.v; } } g = () => { p = None; }; }` | the same for a `defer` |
+| `fn main() { var p: ?*N = Some(&N(v: 1)); val it = (y: fn(int) bool) => { if p != None { _ = y(1); _ = p.v; } }; for x in it { p = None; _ = x; } }` | that the body of a loop is a function |
+| `fn main() { var p: ?*N = Some(&N(v: 1)); var keep = (n: int) => true; val it = (y: fn(int) bool) => { keep = y; }; for x in it { p = None; _ = x; } if p != None { _ = keep(1); _ = p.v; } }` | that it can be kept, and run when the loop is over |
+| `fn main() { G = Some(&N(v: 1)); if G != None { _ = D(); _ = G.v; } }` | the default value of a field |
+| `fn main() { var p: ?*N = Some(&N(v: 1)); val g = () => { p.wipe(); }; if p != None { g(); _ = p.v; } }` | a method with `&self` on an `Option` |
+| `fn main() { var u: *N \| string = &N(v: 1); val g = () => { u = "s"; true }; if u is *N && g() { val q: *N = u; _ = q.v; } }` | that a union can change between the test and the copy |
+| `fn make() { var p: ?*N = Some(&N(v: 1)); work.send(() => { if p != None { ready.send(1); _ = go.receive(); _ = p.v; } }); _ = ready.receive(); p = None; go.send(1); } fn main() { _ = sync.spawnVoid(make); if val Some(f) = work.receive() { f(); } }` | that a function can wait in another task |
 
 `N` has the fields `v: int` and `next: ?*N`, and `G` is a variable of the package. The others do harm, as their names say:
 
@@ -678,28 +692,78 @@ Each of these programs would follow a pointer that is `nil` if the checker let i
 
 {{code docs/internals/running/stmtscrash.gl gives}}
 
-`W` holds the node `n`, and its method `string` calls `cut(self.n)`. `drop()` sets `G` to `None`.
+`W` holds the node `n`, and its method `string` calls `cut(self.n)`. `drop()` sets `G` to `None`, and so does making a `D`. `p.wipe()` empties an `Option`. `ready`, `go` and `work` are channels.
 
 One more has nothing to do with the rule. In `a.next.v + cutting(a)` the narrowed path is read before the call, for operands are evaluated from left to right. A back end that reads `a.next` after the call follows a pointer to nothing, though the checker was right. [[3.16]] has the order.
 
+## What stays refused
+
+The list knows only what a test has shown at its place. These programs never fail, and are refused:
+
+- `val there = p != None; if there { p.v }`. A `bool` does not remember what it was made of.
+- `for i in 3 { if p != None { save(); p.v } }`, if a function that is made anywhere assigns to `p`.
+- `if u is S && u.next != None { u.next.v }`. The `u` in the condition is [another copy](#a-member-of-a-union) than the one in the block, and what was shown of the first is not carried over.
+
+A test of a path that is known already is accepted. A method of `Option` is not: after `if p == None { return; }` there is no `p.isSome()`, for `p` is a pointer.
+
 ## What stays open
 
-A second task can store into `a.next` between the test and the use. No rule about one function can see that, and a program that lets two tasks change one variable [[without a lock => 8.20]] is wrong already.
+A second task can store into `a.next` between the test and the use. No rule about one function can see that, and a program that lets two tasks change one variable [[without a lock => 8.20]] is wrong already. Variables that an arrow function shares with others are safe also if the tasks wait for each other, as shown [above](#functions-and-defer).
+
+`goto`, which only the runtime still has, jumps past everything that is said here.
 
 ## Why so
 
 One could have left it at `match` and `if val Some(p) = near`, which bind a new name to what was found. They need no rule for its end. But in a list or a tree every step would need a name of its own, and a loop like that in `sum` a second variable.
 
+One could do with less than a list that walks: a set of names that an `if` adds to for its block, and that every assignment takes from. The compiler began so. Then each way around a test needs a rule of its own, for the else, the arm, the label, the loop, and each rule that is forgotten is a hole. Here a new statement has to answer one question only: which ways meet behind it.
+
 A name for each path is less than what compilers can do. A finer analysis would know which calls store into which types. It would make the acceptance of a program depend on the body of a function that it calls. Here a call ends it, always, and the message says what to do.
 
 ## Cost
 
-`changesIn` walks over each loop once, and over a loop inside of a loop once more for each level. `here.paths` seldom has more than three entries, so a list is as good as a map.
+`here.paths` seldom has more than three entries, so a list is as good as a map, and most functions never have one. `changesIn` walks over each loop once, and over a loop inside of a loop once more for each level. The searches for what is given away go through the whole function. Do them only when a path is known and something could end it: then nearly no function pays for them. `givenAway` in `begin` is needed only if some `impl` adds a method with `&self` to an `Option`.
 
 ## What can wait
 
-[The first subset](../plan/first.md) has no pointers that may be absent. A second version can begin with names alone and add paths with fields later: std and the compiler use both. `is` can wait until there are unions.
+[The first subset](../plan/first.md) has no pointers that may be absent. A second version can begin with names alone and add paths with fields later: std and the compiler use both. Whoever leaves out arrow functions has no need of `Open`. `is` can wait until there are unions.
 
 ## How to test your own
 
-Make programs that walk through lists with `if`, loops, calls that cut the list, arrow functions, `defer`, `&` and blocks in conditions. Compare what your checker accepts with the compiler's. Then run what yours accepts, with random answers for the other conditions. Not one may stop at a pointer that is `nil`. The site's check makes 1,500 functions and runs the 400 or so that are accepted. Chance finds few of the mistakes that are possible here, so the rest is held by [the twelve programs](#twelve-ways-to-nothing).
+Examples are not enough. The rules that were here before passed five hundred of them and had twelve holes. They were found by a program that has no rule at all: it makes a body, follows it as a machine would, with a list of random bits for the answers of the conditions, and tells when a pointer is not there, a variable has no value, or the end is reached without a result. Where a rule accepts a body, and the follower fails on one of 250 lists, there is a hole.
+
+1. **Make trees, not text**, so that the follower can run them without a parser or a checker, also those that are refused.
+2. **Make most of them short and about one thing.** Take a path. Something tests it, perhaps in an else, an arm, below a label or in an operand. Something may end it, at once or by a function that was made before. Then it is used. Bodies about everything at once are refused for reasons that have nothing to do with the rule.
+3. **Hold the follower to compiled programs.** Let both take their answers from the same bits, and compare a hash of all values that were used. If they differ, one of them does not know the language.
+4. **Plant mistakes.** Leave out one line of your rule, and see that a body is found. If none is, the bodies lack the form that this line is for. As long as they were all about everything, 1,500 of them found seven mistakes out of twenty-seven.
+
+The site's check does all four with the pseudocode of these pages. It makes 1,000 bodies and follows each on 250 ways. It plants these mistakes, one at a time:
+
+{{check stmts-planted}}
+| Mistake | In |
+| --- | --- |
+| a guard after an else counts for all ways | this page |
+| what the last arm knows counts for all | [values of blocks](values.md) |
+| a guard that is false was reached for sure | [values of blocks](values.md) |
+| what a block in an operand has shown stays | [values of blocks](values.md) |
+| a break to a label is no way to what is behind it | [loops](loops.md) |
+| a loop is left by its condition only | [loops](loops.md) |
+| a loop takes nothing away | this page |
+| a function that is made in a loop is made too late | this page |
+| the operand of & in parentheses is the pointer | this page |
+| an address gives nothing away | this page |
+| only a bare name is a target | this page |
+| no method changes an Option | this page |
+| a body that runs later knows only what stands before it | this page |
+| the body of a loop over an iterator is no function | this page |
+| the names of an if val hold in its else | this page |
+| S() runs nothing | this page |
+| a store changes only the path that is written | this page |
+| a union stays what it was | this page |
+| if a && b is false, b was looked at | [`logic`](#what-a-test-shows) |
+| for val is a loop without a condition | [the end of a body](ends.md) |
+| a break in an operand is not seen | [the end of a body](ends.md) |
+| the first place of an if is not read | [definite assignment](assigned.md) |
+| the first place of a loop is not read | [definite assignment](assigned.md) |
+| a break takes nothing along | [definite assignment](assigned.md) |
+| the body of a loop runs at least once | [definite assignment](assigned.md) |

@@ -91,10 +91,10 @@ tailValue(e, t):
         else if x.mode = Invalid:
             t.bad <- true
         else:
-            joined1(x, e, t,
+            agrees(x, e, t,
                 t.what + " value")
 
-joined1(x, e, t, place):
+agrees(x, e, t, place):
     t.any <- true
     if t.type = none
             or t.type
@@ -271,7 +271,7 @@ armValue(b, t):
         else if x.mode = Invalid:
             t.bad <- true
         else:
-            joined1(x, b, t,
+            agrees(x, b, t,
                 "match arm")
 ```
 

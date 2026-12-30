@@ -1,7 +1,7 @@
 title: Messages and words of statements
 tab: Messages of statements
 chapter: R.5
-place: 5
+place: 7
 need: Reference. A rebuild that is to give the compiler's messages needs the first table. The words are for looking up beside the pseudocode.
 search: All messages of the Gloss checker on functions, statements, loops, return, arrow functions, blocks as values, definite assignment and the order of initialization, by the names that the pseudocode uses, and the words that its pages take from other chapters.
 
@@ -128,7 +128,7 @@ The second has those that other chapters teach:
 | `subject(e)`, `inArm(e, a, t)` | the type of the value behind `match`, which is looked at; binds the names of an arm, and looks at its guard | [[2.15]] |
 | `isVariant(e)`, `isZeroOf(e)`, `isVoid(t)` | whether the node was noted as a variant; whether it is `T()` for a type parameter `T`; whether the type is a struct without fields and without a name | [[2.10]], [[2.11]], [[2.1]] |
 | `holdsOpaque(t)` | the package of an opaque type of another package that `t` is, or that a field, an element or a part of `t` is; or `none` | [[2.10]] |
-| `defaultRuns(t, f)` | whether the field `f` of the struct `t` has a default value, and one that is no constant: a call in it runs when a `t` is made. For a struct of another package the export data has a constant or a function | [[2.10]] |
+| `defaultRuns(t, f)` | whether the field `f` of the struct `t` has a default value, and one that is no constant: a call in it runs when a `t` is made. For a struct of another package [[the export data => 3.3]] has a constant or a function | [[2.10]] |
 | `selectCase(c)` | looks at the channel of a case of a `select`, and at the statements | [the page on paths](path-rules.md) |
 | `mayBeUnsafe()` | whether the file imports `std.unsafe` | [[2.7]] |
 | `refused(s)` | looks at a statement that only the packages that make tasks may have, and reports the older forms | [the page on paths](path-rules.md) |

@@ -78,7 +78,7 @@ endless(s):
         and s.condition = none
 ```
 
-An arm's `body` is an expression or a statement. A `match` always runs one of its arms, for [[it must have one for each value => 2.15]], so it needs no arm `_` here.
+`n.stmts` are the statements of a block, and of a case of a `select` too. An arm's `body` is an expression or a statement. A `match` always runs one of its arms, for [[it must have one for each value => 2.15]], so it needs no arm `_` here.
 
 ```pseudo | Whether the expression e is a call that never comes back.
 stops(e):
@@ -105,6 +105,8 @@ stops(e):
 ```
 
 It is the object that counts and not the text. A program may have a `panic` of its own, or a function `todos`. A function of the program that ends in a `panic` itself is not known to do so: that is no part of its type.
+
+One way out goes past every rule. A `defer` with a `recover()` ends a panic, and then the function returns, though its end was not reached and nobody gave a result: `fn f() *N { defer { _ = recover(); } panic("x"); }`. Which calls can panic nobody can say, so this is no question for the checker. The function that was generated has to panic again at that place if its result has no zero value. The compiler of today does not do so yet.
 
 ## Out of a loop
 

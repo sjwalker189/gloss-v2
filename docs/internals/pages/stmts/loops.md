@@ -28,8 +28,7 @@ loop(s, t):
     if s.isLoop:
         here.loops <- before + [t]
     enter()
-    code <- false
-    if s.isRange: code <- over(s)
+    if s.isRange: over(s)
     else if not isForVal(s):
         firstPart(s)
     changedIn(s)
@@ -55,7 +54,6 @@ loop(s, t):
     wayEnds()
     if turn.out /= none:
         here.paths <- turn.out
-    if code: changedByCall()
     leave()
     here.loops <- before
 
@@ -121,7 +119,6 @@ over(s):
         if code(ns[i]) /= "_":
             makeName(ns[i].name, t, false,
                 true)
-    return u is Signature
 
 parts(u, x, n, e):
     int <- basic(Int)
@@ -349,7 +346,7 @@ wordOf(c):
 
 `defer f(x)` calls `f` at the end of the function, with the `x` of now. `defer { ... }` runs a block then. What only makes a value runs nothing, and is refused.
 
-```pseudo | defer. inOption(f) says that the call is reached through ?.
+```pseudo | defer. throughOption(f) says that the call is reached through ?., and functionWith(ts) makes the record of a function with the results ts.
 deferred(s):
     for v in s.values: expr(v, none)
     if s.block /= none:

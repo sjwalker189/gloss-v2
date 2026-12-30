@@ -278,4 +278,4 @@ Each statement is gone through once, and `ends` looks into the last statements a
 
 ## How to test your own
 
-The set is a claim about all ways through a program, so try the ways. Make bodies at random, with one or two such variables, with loops, labels, `match`, `defer`, blocks as operands and conditions that assign. Assign only `Ok(1)` and more, never `Ok(0)`. Run what your rule accepts with random answers for the conditions. If `Ok(0)` is ever printed, a way was missed. The site's check makes 1,500 functions so, and runs the 400 or so that are accepted.
+The set is a claim about all ways through a program, so try the ways. Make bodies at random, with one or two such variables, with loops, labels, `match`, `defer`, blocks as operands and conditions that assign. Assign only `Ok(1)` and more, never `Ok(0)`. Run what your rule accepts with random answers for the conditions. If `Ok(0)` is ever printed, a way was missed. [The test of the page before](narrowing.md#how-to-test-your-own) follows its bodies for this question too.

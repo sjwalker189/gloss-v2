@@ -62,6 +62,8 @@ is held to is in the last column.
 | `stmts-messages` | check | the names and texts of messages on statements | the pseudocode uses each; an example gives each, with the checker's text |
 | `stmts-words` | check | the words that the pseudocode on statements takes from elsewhere | `running/stmts/host.gl`, each once, and the pseudocode |
 | `stmts-crashes` | check | programs that would follow a pointer to nothing, and what a checker has to know to refuse them | the checker, and the pseudocode, with `running/stmtscrash.gl` |
+| `stmts-crashes` | check | programs that the checker accepts and that follow a pointer to nothing | each is run with `running/stmtscrash.gl`; the pseudocode refuses it |
+| `stmts-planted` | check | a mistake in a rule of flow, and the page with the rule | `running/stmts/planted.txt`: one of 100 made bodies shows each |
 | `stmts-order` | check | variables of a package, and the order in which they are set | the pseudocode, and the program, whose values print their names |
 | `stmts-unset` | check | programs whose variable `a` needs `b`, and by what way | each is run: `a` has the value of `b` |
 | `stmts-steps` | fence | `main`, or statements: each statement of the walk with the names that it declares | the pseudocode, run |
