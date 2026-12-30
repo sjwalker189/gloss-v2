@@ -120,7 +120,7 @@ A later stage that finds no entry stops with an error of the compiler. So it mat
 | a constant in `<>` that is a name alone, or `true` or `false`; and the number of an `Array`. Other numbers and sums have one | `const L = 3; struct V<N const int> {} fn f(a: Array<int, 4>, b: V<L>, c: V<5>, d: V<L + 1>) {}` | `4` but `5`, `L + 1`, `V<L>` |
 | the `NameType` directly under a `TypeExpr` that is a function after all. A name with a capital letter and `<` [looks like a type](../exprs/ahead.md) to the parser. The `TypeExpr` has one | `fn Make<T any>(x: T) T { x } fn f() { _ = Make<int>(1); }` | the inner node, but `Make<int>`, `int` |
 | type arguments of a function of the language, which nobody looks at | `fn f() { _ = max<int>(1, 2); }` | `int` but `max<int>` |
-| all of an attribute but `@default(value)`, and all of a function with the name `_` | `fn _() int { 7 }` | `7` |
+| all of an attribute but `@default(value)` | `@deprecated("no") fn f() {}` | `"no"` |
 
 The head of a `for` has a node `RangeExpr` around what comes after `in`. It has no entry either, and its child has one.
 

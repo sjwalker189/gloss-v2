@@ -219,7 +219,7 @@ A place with an interface gives the constant its default type, which has to hold
 | `val z: u8 \| string = 300; _ = z;` | `cannot use 300 as u8 \| string value in declaration: none of its types can hold it` |
 | `val z: int \| string = 1 << 70; _ = z;` | `cannot use 1 << 70 (1180591620717411303424 overflows int) as int \| string value in declaration: the constant has type int there` |
 
-A constant that becomes a `T` has to fit every type that the parameter `T` may be, as [beside an operator](operators.md#one-type-for-two-operands). The compiler looks at the first type of the list alone. With `T ~u16 | ~u8` it accepts 300 as a `T`, which is 44 where `T` is a `u8`, and it accepts 2.0 for `~int | ~f64` and refuses it for `~f64 | ~int`.
+A constant that becomes a `T` has to fit every type that the parameter `T` may be, as [beside an operator](operators.md#one-type-for-two-operands). To look at the first type of the list alone would be wrong: with `T ~u16 | ~u8` it would accept 300 as a `T`, which is 44 where `T` is a `u8`, and it would accept 2.0 for `~int | ~f64` and refuse it for `~f64 | ~int`.
 
 ## Opaque types
 

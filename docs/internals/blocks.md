@@ -298,7 +298,6 @@ is held to is in the last column.
 | `methods-names` | check | a package, and all its functions with hidden names, each with its type | the checker, and the steps of 2.17 |
 | `methods-calls` | check | declarations, an expression with a call, and the extension method that is called with its types, or a part of the message | the same |
 | `methods-gets` | check | a package, and the methods that its types get of interfaces, or a part of a message | the same |
-| `methods-faults` | check | what is right, a program, and what the compiler does: a part of a message, "accepted", or an entry of a table of `Info` with the table before it | the checker: it fails when the compiler is corrected |
 | `info-names` | check | a file, and all names in it: those in `defs`, those in `uses`, those in neither | the checker, and the rules of the page, which are held to every name of all packages |
 | `info-patterns` | check | a file, a pattern in it, and its entries in the tables of `Info` | the checker |
 | `info-gives` | check | a file, a table of `Info`, and some of its entries, as the stage `info` writes them without the places. No entries: the table is empty | the checker |

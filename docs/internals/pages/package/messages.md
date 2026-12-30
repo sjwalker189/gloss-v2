@@ -100,7 +100,7 @@ An entry without a place has the empty name and the line 0, and so comes first. 
 | `main` | `var main = 1;` | `a.gl:1:1: function main is undeclared in the main package` |
 | `main` | `fn main(a: int) int { a }` | `a.gl:1:4: fn main is where the program starts, with nothing to give it and nothing to take from it: it has no parameters and no result (os.args of std.os has the command line, and os.exit ends the program with a status)` |
 
-**What is declared as `_`?** Nothing, but it has to be right. `enter` puts such a declaration on a list. A type of this name is worked out in step 8, after the others, and a function or a value is looked at in step 14:
+**What is called `_` is looked at too.** `_` declares nothing, so no scope has it, and a checker that goes through the names of the package would pass over a function, a struct or an alias of this name. `enter` keeps [a list of them](passes.md):
 
 {{check package-says}}
 | Package | Files | All that is said |
@@ -108,4 +108,4 @@ An entry without a place has the empty name and the line 0, and so comes first. 
 | `kit` | `fn _() { noSuch; } struct _ { a: NoSuch }` | `a.gl:1:10: undefined: noSuch` `a.gl:1:34: undefined: NoSuch` |
 | `kit` | `var _: NoSuch = 1;` | `a.gl:1:8: undefined: NoSuch` |
 
-Code that was made by a program has functions `_` whose body is right only as long as some constants keep their values.
+Nothing is made of a function or a type called `_`: the back end does not get it.

@@ -330,8 +330,16 @@ pub struct Checker {
 	// offsetof around the expression being checked: they are only
 	// measured, so T() there may be of a type with no zero value.
 	unevaluated: int,
-	// blanks holds package-level var _ = x declarations, to check.
+	// defaultField is the field or parameter whose default value is being
+	// checked, and defaultNeeds holds, for each, those whose defaults its
+	// value needs: it leaves them out in a struct value or a call
+	// (endlessDefaults).
+	defaultField: ?*types.Var,
+	defaultNeeds: Map<*types.Var, *DefaultNeeds>,
+	// blanks holds package-level declarations of _, to check: var _ = x,
+	// and fn _, whose type is resolved, and types.
 	blanks: List<DeclInfo>,
+	blankStructs: List<(*File, ast.StructDecl, *types.TypeName)>,
 	// argContext names the call whose arguments are checked: argument to
 	// f.
 	argContext: string,
@@ -350,6 +358,9 @@ pub struct Checker {
 	// extension methods of imported packages, by name.
 	extendStatic: List<bool>,
 	exts: List<ExtRef>,
+	// extOwn holds what to check of each extension method once every
+	// method is declared (ownWins).
+	extOwn: List<fn()>,
 	extsOf: Map<*types.Package, Map<string, List<ExtRef>>>,
 }
 
@@ -358,6 +369,14 @@ enum AliasState {
 	InParams, // its type parameters and their constraints
 	InText,   // what it stands for
 	Endless,  // and that has an instance of the alias in it
+}
+
+// DefaultNeeds is what the default value of a field needs.
+struct DefaultNeeds {
+	file: *File,
+	at: cst.Node, // the value
+	name: string, // the field, T.f, or the parameter
+	needs: List<*types.Var> = [],
 }
 
 impl Checker {
@@ -462,7 +481,7 @@ pub fn checkPackage(path: string, files: List<*File>, imp: *importer.Importer) (
 		types.NilPointers = savedNil;
 		types.CurrentPkg = savedCur;
 	}
-	val c = &Checker(pkg: pkg, imp: imp, prelude: None, files: files, decls: {}, tails: {}, scope: pkg.scope, uses: {}, params: {}, fctx: None, types: {}, recording: true, hintOf: None, pathNarrow: {}, nilNarrow: {}, unnarrowable: {}, closureAssigns: {}, resolving: {}, constsDone: {}, typesDone: {}, typeScopes: {}, aliasesOpen: {}, definedLate: {}, definedAs: {}, hasAssembly: None, multiTypes: {}, shrunk: types.isShrunkPkg(path), goNamed: goNamedPkg(path), predecls: {}, ownCalls: {}, tasks: types.isTaskPkg(path), info: newInfo(files), locals: nil, used: {}, argContext: "argument", blanks: nil);
+	val c = &Checker(pkg: pkg, imp: imp, prelude: None, files: files, decls: {}, tails: {}, scope: pkg.scope, uses: {}, params: {}, fctx: None, types: {}, recording: true, hintOf: None, pathNarrow: {}, nilNarrow: {}, unnarrowable: {}, closureAssigns: {}, resolving: {}, constsDone: {}, typesDone: {}, typeScopes: {}, aliasesOpen: {}, definedLate: {}, definedAs: {}, hasAssembly: None, multiTypes: {}, shrunk: types.isShrunkPkg(path), goNamed: goNamedPkg(path), predecls: {}, ownCalls: {}, tasks: types.isTaskPkg(path), info: newInfo(files), locals: nil, used: {}, argContext: "argument", defaultNeeds: {}, blanks: nil);
 	for f in files {
 		for e in f.tree.errors() {
 			c.errorAt(f, e.start, e.message);
@@ -526,6 +545,7 @@ pub fn checkPackage(path: string, files: List<*File>, imp: *importer.Importer) (
 	c.resolved = true;
 	c.bodies();
 	c.endlessInstances();
+	c.endlessDefaults();
 	for f in c.afterTypes {
 		f();
 	}
@@ -597,24 +617,20 @@ impl Checker {
 					n++;
 				}
 				val verb = rest[:n];
-				if verb == "build" && strings.hasPrefix(text, "//go:") {
-					val expr = strings.trimSpace(strings.trimPrefix(text, "//go:build"));
-					self.errorAt(f, t.start, `a build constraint is written #build ${expr}, not //go:build`);
+				val prefix = text[:strings.index(text, ":").unwrap(0) + 1];
+				if verb == "build" {
+					self.errorAt(f, t.start, `a build constraint is written #build ${strings.trimSpace(rest[n:])}, not ${prefix}build`);
+				} else if verb != "" && !fnAttributes[verb] && !cgoForms[verb] && verb != "linkname" && verb != "linknamestd" {
+					self.errorAt(f, t.start, `Gloss has no ${prefix}${verb} directive: take it out`);
 				} else if verb != "" {
 					val want = if strings.hasPrefix(verb, "cgo_") && cgoForms[verb] {
 						`#${verb} ...`
 					} else if verb == "linkname" || verb == "linknamestd" {
 						`@${verb}("sym") on the declaration`
-					} else if fnAttributes[verb] {
-						`@${verb}`
 					} else {
-						""
+						`@${verb}`
 					};
-					if want == "" {
-						self.errorAt(f, t.start, `Gloss has no //go:${verb} directive: take it out`);
-						continue;
-					}
-					self.errorAt(f, t.start, `a //go:${verb} directive is written ${want}`);
+					self.errorAt(f, t.start, `a ${prefix}${verb} directive is written ${want}`);
 				}
 				continue;
 			}
@@ -775,7 +791,7 @@ impl Checker {
 				} else if len(a.args()) > 1 {
 					self.errorAt(f, c.start(), `@${name} takes the symbol's name, a string, or nothing (the package's own)`);
 				} else if val Some(arg) = a.args().first() {
-					if !strings.hasPrefix(strings.trimSpace(arg.syntax().text()), "\"") {
+					if ast.stringLiteral(arg).isNone() {
 						self.errorAt(f, c.start(), `@${name} takes the symbol's name as a string`);
 					}
 				}
@@ -805,13 +821,7 @@ impl Checker {
 				// other packages are warned of.
 				var msg = Option<string>.None;
 				if len(a.args()) == 1 {
-					// (One string as it stands: no template, and no sum.)
-					val arg = a.args()[0].syntax();
-					if val Some(ast.Expr.Literal(_)) = ast.expr(arg) {
-						if len(arg.tokens()) == 1 && arg.children().isEmpty() {
-							msg = syntax.stringValue(strings.trimSpace(arg.text()));
-						}
-					}
+					msg = ast.stringLiteral(a.args()[0]);
 				}
 				val keys = deprecatedKeys(node);
 				match msg {

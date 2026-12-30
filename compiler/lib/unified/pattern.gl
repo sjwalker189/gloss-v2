@@ -49,6 +49,7 @@ struct Case {
 	binds: List<Bind>,
 	body: fn(),       // writes the case's statements
 	keys: List<fn()> = [], // in a switch with a tag: the constants it's compared with
+	guard: ?ast.Expr = None, // a guard that needs statements: lowGuarded
 }
 
 // A KeyedArm is an arm of a match lowered to a switch with a tag: the
@@ -720,6 +721,80 @@ impl B {
 		};
 	}
 
+	// needsNames reports whether the guard g can't be written as a
+	// condition among its arm's: something in it is written as statements
+	// (g?, a match, an if), or a function in it uses a name of the
+	// pattern, which has to be a variable for that.
+	fn needsNames(&self, g: ast.Expr, binds: List<Bind>) bool {
+		self.hoistMemo = {};
+		return self.needsHoist(g.syntax()) || len(binds) > 0 && inFunction(g.syntax(), binds);
+	}
+
+	// lowGuarded is lowSwitch for cases of which some have a guard to be
+	// written as statements. The cases up to the first of those are a
+	// switch; its default is
+	//
+	//	ok := false
+	//	switch { case P: names := ...; ok = guard }
+	//	switch { case ok: names := ...; body; default: the other cases }
+	fn lowGuarded(&self, at: cst.Node, init: fn(), cases: List<Case>) {
+		if !cases.any(c => c.guard.isSome()) {
+			self.lowSwitch(at, init, cases);
+			return;
+		}
+		self.w.e.code(stmtBlock);
+		self.w.e.sync(pkgbits.syncBlockStmt);
+		self.openScope(at.start());
+		self.w.e.sync(pkgbits.syncStmts);
+		init();
+		self.guardedCases(at, cases);
+		self.w.e.code(stmtEnd);
+		self.w.e.sync(pkgbits.syncStmtsEnd);
+		self.closeScope(at.end() - 1);
+	}
+
+	fn guardedCases(&self, at: cst.Node, cases: List<Case>) {
+		val first = match cases.findIndex(c => c.guard.isSome()) {
+			Some(i) => i,
+			None => {
+				self.lowSwitch(at, () => {}, cases);
+				return;
+			},
+		};
+		val c = cases[first];
+		if first > 0 {
+			var head = cases[:first].concat();
+			head.push(Case(at: c.at, body: () => self.guardedCases(at, cases[first:])));
+			self.lowSwitch(at, () => {}, head);
+			return;
+		}
+		val g = must(c.guard);
+		val ok = self.newTemp(types.Bool, g.syntax());
+		self.defineStmt(ok, () => {
+			self.w.e.code(exprConst);
+			self.posOf(g.syntax());
+			self.w.typ(types.Bool);
+			self.w.e.value(constant.makeBool(false));
+		});
+		self.lowSwitch(c.at, () => {}, [Case(at: c.at, conds: c.conds, binds: c.binds, body: () => {
+			self.hoistIn(g);
+			self.assignLocal(ok, g.syntax(), () => self.convExpr(Some<types.Type>(types.Bool), g, true));
+		})]);
+		// The names are declared again for the body: other variables, each
+		// with an index of its own.
+		for b in c.binds {
+			if val Some(i) = self.locals.get(b.v) {
+				delete(self.locals, b.v);
+				self.locals[&types.Var(name: b.v.name, typ: b.v.typ)] = i;
+			}
+		}
+		var rest = [Case(at: c.at, conds: [self.localAccess(ok).write], binds: c.binds, body: c.body)];
+		if len(cases) > 1 {
+			rest.push(Case(at: cases[1].at, body: () => self.guardedCases(at, cases[1:])));
+		}
+		self.lowSwitch(c.at, () => {}, rest);
+	}
+
 	// lowSwitch writes a switch of conditions: init declares the
 	// subject's temporary.
 	fn lowSwitch(&self, at: cst.Node, init: fn(), cases: List<Case>) {
@@ -918,7 +993,10 @@ impl B {
 			self.pattern(must(arm.pattern()), subject, &pm);
 			val pc = pm.conds;
 			var conds: List<fn()> = [() => self.writeAnd(pc, arm.syntax())];
-			if val Some(g) = arm.guard() {
+			var late: ?ast.Expr = None;
+			if arm.guard().map(g => self.needsNames(g, pm.binds)).unwrap(false) {
+				late = arm.guard();
+			} else if val Some(g) = arm.guard() {
 				val gc = self.guardCond(g, pm.binds);
 				conds = [() => {
 					self.w.e.code(exprBinaryOp);
@@ -929,9 +1007,9 @@ impl B {
 				}];
 			}
 			val body = must(arm.body());
-			cases.push(Case(at: arm.syntax(), conds: conds, binds: pm.binds, body: () => self.armBody(body, result)));
+			cases.push(Case(at: arm.syntax(), conds: conds, binds: pm.binds, body: () => self.armBody(body, result), guard: late));
 		}
-		self.lowSwitch(m.syntax(), () => self.defineStmt(tmp, () => self.convExpr(Some(t), s, true)), cases);
+		self.lowGuarded(m.syntax(), () => self.defineStmt(tmp, () => self.convExpr(Some(t), s, true)), cases);
 	}
 
 	// keyedArms returns the key of a match whose arms test one value
@@ -1189,7 +1267,10 @@ impl B {
 				val only = if len(ts) == 1 && ts[0].isSome() { must(ts[0]) } else { v.typ };
 				binds.push(Bind(v: v, a: self.narrowAccess(a, only, arm.syntax())));
 			}
-			if val Some(g) = arm.guard() {
+			var late: ?ast.Expr = None;
+			if arm.guard().map(g => self.needsNames(g, binds)).unwrap(false) {
+				late = arm.guard();
+			} else if val Some(g) = arm.guard() {
 				// int if x > 3 => ...: the arm's types, and the guard
 				// with the subject narrowed as the arm's body has it.
 				val pc = conds;
@@ -1207,9 +1288,9 @@ impl B {
 				}
 			}
 			val body = must(arm.body());
-			cases.push(Case(at: arm.syntax(), conds: conds, binds: binds, body: () => self.armBody(body, result)));
+			cases.push(Case(at: arm.syntax(), conds: conds, binds: binds, body: () => self.armBody(body, result), guard: late));
 		}
-		self.lowSwitch(m.syntax(), () => self.defineStmt(tmp, () => self.convExpr(Some(st), s, true)), cases);
+		self.lowGuarded(m.syntax(), () => self.defineStmt(tmp, () => self.convExpr(Some(st), s, true)), cases);
 	}
 
 	// armBody writes an arm's body: its value to result, or its
@@ -2485,4 +2566,17 @@ fn isTypeofSubject(s: ast.Expr) bool {
 		}
 	}
 	return false;
+}
+
+// inFunction reports whether a function literal in n mentions the name of
+// one of binds.
+fn inFunction(n: cst.Node, binds: List<Bind>) bool {
+	if n.kind() == cst.NodeKind.ArrowFn || n.kind() == cst.NodeKind.FnLit {
+		return mentions(n, binds);
+	}
+	return n.children().any(c => inFunction(c, binds));
+}
+
+fn mentions(n: cst.Node, binds: List<Bind>) bool {
+	return n.tokens().any(t => binds.any(b => b.v.name == t.text())) || n.children().any(c => mentions(c, binds));
 }

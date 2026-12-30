@@ -196,8 +196,6 @@ typedName(n):
 
 A node *of a type* is one whose kind is in [the sum](node-kinds.md) `TypeRef`. A child that is another node, such as an attribute, is passed over. The loop ends at the type, so what stands behind it does not count. `var a, b: int;` is right, for a `var` may give several names one type.
 
-The `val` that begins a declaration has [a kind of its own](../tree/views.md#constants-and-variables), and `names` does not count it. In a group `val` may be the name of a variable, `var ( val: int; )`.
-
 A parameter without a name, as in `fn(int) int`, has a type and no name. That is the reason for the test of `names`.
 
 {{check package-says}}

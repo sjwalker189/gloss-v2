@@ -46,6 +46,7 @@ If a message has a line break in it after that, each run of white space in the w
 | nil of no type | `nothing here says what type this nil is of: write the type` |
 | mismatched | `mismatched types ‹1› and ‹2›` |
 | mismatch, why | `mismatched types ‹1› and ‹2›: ‹3›` |
+| mismatch, no type | `mismatched types ‹1› and ‹2›: none of its types can hold ‹3›` |
 | clears bits | `mismatched types ‹1› and ‹2›: ‹3› (to clear bits, write &^ ‹4›)` |
 | not defined | `operator ‹1› not defined on ‹2›` |
 | T without == | `operator ‹1› not defined on ‹2›, which may be ‹3›: constrain it, ‹4› comparable` |
@@ -85,6 +86,8 @@ If a message has a line break in it after that, each run of white space in the w
 | nothing of a type | `‹1› has no variant, method or static function ‹2›` |
 | no enum expected | `.‹1›: no enum type is expected here` |
 | expected is no enum | `.‹1›: ‹2› is not an enum` |
+| no arguments | `‹1› needs type arguments: ‹1›<‹2›>` |
+| enum of what | `nothing here says what ‹1› is: write the type arguments, ‹2›<...>.‹3›` |
 | variant as function | `‹1› is a variant with values, not a function: write ‹1›(...), or x => ‹1›(x) for a function that makes one` |
 | element after ?. | `?. reaches a field or a method, and ‹1› is an element of a tuple: write .map(v => v.‹1›)` |
 | added method after ?. | `?. reaches a field, or a method ‹1› declares, and ‹2› is a method added to it: write .map(v => v.‹2›(...))` |
@@ -124,6 +127,7 @@ If a message has a line break in it after that, each run of white space in the w
 | struct as another | `cannot use struct value as ‹1› value` |
 | no field | `‹1› has no field ‹2›` |
 | missing field | `missing field ‹1›: ‹2› has no zero value` |
+| missing closed field | `missing field ‹1›: ‹2›, so it has no zero value here` |
 | field without a name | `‹1› names no field: a struct value's fields are all named (name: value) or all in the struct's order` |
 | too many fields | `too many values in struct value: ‹1› has ‹2›` |
 | field not ours | `‹1› is a private field of ‹2›: only package ‹3› can set it` |
@@ -152,6 +156,7 @@ If a message has a line break in it after that, each run of white space in the w
 | address of a type | `& of a type` |
 | address of a function | `cannot take the address of ‹1›: it is a function, not a variable` |
 | no address | `cannot take the address of ‹1›: ‹2›` |
+| shared | `cannot take the address of ‹1›: tasks and callers share the context, and a function's change of it is undone when it returns: change it by assigning to it` |
 | into a constant | `cannot take the address of ‹1›: ‹2› is a constant, and a pointer to it could change it` |
 | constant has none | `cannot take the address of ‹1›: ‹2› is a constant: point to a variable that has its value (var v = ‹2›; then &v)` |
 | method of a value | `cannot call &self method ‹1› on ‹2›: it isn't a variable` |
@@ -167,6 +172,7 @@ These texts are parts of others, which `say` puts into a hole:
 | only a generator | `‹1› is opaque: a generator makes one (a function returning ‹1› whose body yields)` |
 | a constant | `‹1› is a constant` |
 | self as it is | `receiver self is immutable: take &self to change it` |
+| self, a pointer | `receiver self is a pointer, and stays one to the same value: assign to *self to change that` |
 | a parameter | `parameter ‹1› is immutable` |
 | a val | `it is declared with val` |
 | no reason | `it can't change` |
@@ -217,6 +223,7 @@ The second has those that other chapters teach:
 | `empty(t)` | whether a value of the type has no bytes: a struct whose fields are all empty, an array of length 0 or of an empty type | [[2.4]] |
 | `opaqueIn(t)`, `current` | the package of an opaque type, if it is another one than the one that is checked, or `none`; the one that is checked | [the page on fitting](fitting.md#opaque-types) |
 | `instance(sig, args)` | the signature with these arguments for its first type parameters, which are taken away | [[2.4]] |
+| `hasDefault(t, f)` | whether the field `f` of the struct type `t` is declared with a value, `f: T = v` | [[2.7]] |
 | `withReceiver(t, m)`, `byPointer(t, m)` | the signature of the method with a first parameter of the type `t`; whether the method is reached through a pointer | [the page on fields](parts.md#after-a-type) |
 | `constructor(t, v)`, `ofParams(t)` | the signature of a variant; a generic type with its own parameters as arguments | [the page on fields](parts.md#variants) |
 | `static(t, n)`, `added(e, x, called)`, `addedChanges(t, n)` | the static function `n` of `t`; the operand of an added method; whether one of the name takes `&self` | [[2.17]] |
@@ -235,33 +242,34 @@ In the page on paths `legacy` is the column "`nil` pointers", `shrunk` the oppos
 
 ## What the compiler does wrongly
 
-These are faults of the compiler of today. The pseudocode does what is right, so a comparison with the compiler finds these differences:
+This is a fault of the compiler of today. The pseudocode does what is right, so a comparison with the compiler finds this difference:
 
 {{check operands-faults}}
 | Program | What the compiler says | What is right |
 | --- | --- | --- |
-| `fn f(n: int, r: f64) { val z = [n, r]; _ = z; }` | accepted | `cannot use r (variable of type f64) as int value in list element` |
 | `struct P { x: int } fn f(m: Map<string, P>) *P { &m["a"] }` | accepted | `cannot take the address of m["a"]: m["a"] is a map's value, not a variable: change a copy of it, and store that in the map` |
-| `struct P { at: *int, n: int } fn f() P { val p: P = {n: 1}; p }` | accepted | `missing field at: *int has no zero value` |
-| `fn f<T ~u16 \| ~u8>() T { 300 }` | accepted | `cannot use 300 (300 overflows u8) as T value in return statement` |
-| `fn f<T ~f64 \| ~int>() T { 2.0 }` | `cannot use 2.0 (untyped float constant) as T value in return statement` | accepted |
-| `fn f<T ~int \| ~string>() T { 2.0 }` | accepted | `cannot use 2.0 (untyped float constant) as T value in return statement` |
-| `fn f<T ~int \| ~f64>(x: T) T { ^x }` | accepted | `operator ^ needs an integer, not T` |
-| `struct B { items: List<fn() int> } impl B { pub fn items(self) int { 3 } } fn f(b: B) int { b.items[0]() }` | `cannot index fn() int` | accepted |
-| `import std.time; fn f() { val t: time.Instant = (1, 2); _ = t; }` | accepted | `wall is a private field of time.Instant: only package time can set it` `mono is a private field of time.Instant: only package time can set it` |
-| `import std.crypto.tls; fn f() { val s: tls.SessionStore = {}; _ = s; }` | accepted | `tls.SessionStore is opaque: only package tls can make one, so it can't be constructed here` |
-| `fn save() {} fn f() { _ = save().x; }` | `save().x undefined (type invalid type has no field or method x)` | `save() has no value` |
-| `fn save() {} fn f() { _ = save()[1]; }` | `cannot index invalid type` | `save() has no value` |
 
-What becomes of those that are accepted:
+`&m["a"]` points into the map, or to the zero value of all maps.
 
-- **`[n, r]`** turns 2.7 into 2.
-- **`&m["a"]`** points into the map, or to the zero value of all maps.
-- **The pointer `at`** has no address, and the program stops when it is used.
-- **300** is 44 as a `u8`.
-- **`^x`** is refused by the back end, for the instance with `f64`.
+The compiler had more of these when the pages were written, and each is easily made again. The site keeps them as programs, with the messages that are right:
 
-One fault is not in the table, for it is of a later stage. `~n` passes the checker, as it should, and then the compiler stops with "the unary operator ~ not written yet". `^n` works.
+{{check operands-says}}
+| The program | What the checker says |
+| --- | --- |
+| `struct P { at: *int, n: int } fn f() P { val p: P = {n: 1}; p }` | `missing field at: *int has no zero value` |
+| `var base = 1; struct P { at: *int = &base, n: int } fn f() P { val p: P = {n: 1}; p }` | accepted |
+| `fn f<T ~u16 \| ~u8>() T { 300 }` | `cannot use 300 (300 overflows u8) as T value in return statement` |
+| `fn f<T ~f64 \| ~int>() T { 2.0 }` | accepted |
+| `fn f<T ~int \| ~string>() T { 2.0 }` | `cannot use 2.0 (untyped float constant) as T value in return statement` |
+| `fn f<T ~int \| ~f64>(x: T) T { ^x }` | `operator ^ needs an integer, not T` |
+| `struct B { items: List<fn() int> } impl B { pub fn items(self) int { 3 } } fn f(b: B) int { b.items[0]() }` | accepted |
+| `import std.time; fn f() { val t: time.Instant = (1, 2); _ = t; }` | `wall is a private field of time.Instant: only package time can set it` `mono is a private field of time.Instant: only package time can set it` |
+| `import std.crypto.tls; fn f() { val s: tls.SessionStore = {}; _ = s; }` | `tls.SessionStore is opaque: only package tls can make one, so it can't be constructed here` |
+| `fn save() {} fn f() { _ = save().x; }` | `save() has no value` |
+| `fn save() {} fn f() { _ = save()[1]; }` | `save() has no value` |
+| `fn f(u: u8 \| u16) bool { u == 70000 }` | `mismatched types untyped int and u8 \| u16: none of its types can hold 70000` |
+| `enum E<T> { A, B(T) } fn f() { _ = E.A; }` | `nothing here says what T is: write the type arguments, E<...>.A` |
+| `struct P<K, V> { k: K, v: V } type Q<T> = P<T, int>; fn f() { _ = Q.of(1); }` | `Q needs type arguments: Q<T>` |
 
 ## How to test your own
 
@@ -280,4 +288,4 @@ Four sorts of input find most mistakes:
 
 If two messages differ only in their place, the operand was right and the node was not: an error in an operator stands at the operator, one in a value at the value's first byte.
 
-The pages of this chapter are tested in the same way. The check of the site runs their pseudocode on eleven packages of the tree, some 88,000 expressions, and on 12,000 statements that are made at random, most of them wrong, and compares operands, constants, conversions, variants and messages with the compiler's. For this the pseudocode is changed at the places where the compiler has a fault. Unchanged it finds nothing wrong in the eleven packages either. What the check leaves out are the arguments of generic calls, whose expected types belong to [[2.12]].
+The pages of this chapter are tested in the same way. The check of the site runs their pseudocode on eleven packages of the tree, some 88,000 expressions, and on 12,000 statements that are made at random, most of them wrong, and compares operands, constants, conversions, variants and messages with the compiler's. For this the pseudocode is changed at the place where the compiler has a fault. Unchanged it finds nothing wrong in the eleven packages either. What the check leaves out are the arguments of generic calls, whose expected types belong to [[2.12]].

@@ -46,10 +46,6 @@ impl Checker {
 			self.funcBody(fo.sig, d, f.scope);
 		}
 		for b in self.blanks {
-			if val FnInfo(f, d) = b {
-				self.file = Some(f);
-				self.funcBody(self.signature(d, f.scope, None), d, f.scope);
-			}
 			if val ValueInfo(f, d, _) = b {
 				self.file = Some(f);
 				self.scope = f.scope;
@@ -63,7 +59,13 @@ impl Checker {
 						self.assign(x, t, v.syntax(), "variable declaration");
 					}
 				}
+			} else if val FnInfo(f, d) = b {
+				self.file = Some(f);
+				self.funcBody(self.signature(d, f.scope, None), d, f.scope);
 			}
+		}
+		for b in self.blankStructs {
+			self.fieldDefaults(Some<types.Object>(b.2), b.0, b.1);
 		}
 		self.defaultBodies();
 		for i, ext in self.extends {
@@ -191,8 +193,11 @@ impl Checker {
 							if val Some(dv) = fd.defaultValue() {
 								for n in fd.names() {
 									if val Some(fv) = st.field(n.text()) {
+										self.defaultField = Some(fv);
+										self.defaultNeeds[fv] = &DefaultNeeds(file: f, at: dv.syntax(), name: tn.name + "." + fv.name);
 										val x = self.valueExpr(dv, Some(fv.typ));
 										self.assign(x, fv.typ, dv.syntax(), "field default value");
+										self.defaultField = None;
 										// (It is written into each construction that
 										// leaves the field out, which has types of
 										// its own for the struct's parameters.)
@@ -431,7 +436,10 @@ impl Checker {
 				if p.isVariadic() {
 					self.error(dv.syntax(), "a variadic parameter can't have a default value");
 				} else if i < len(sig.params) {
+					self.defaultField = Some(sig.params[i]);
+					self.defaultNeeds[sig.params[i]] = &DefaultNeeds(file: self.file.unwrap(self.files[0]), at: dv.syntax(), name: sig.params[i].name);
 					val x = self.valueExpr(dv, Some(sig.params[i].typ));
+					self.defaultField = None;
 					// A default that isn't a constant is evaluated by each call
 					// that leaves it out; other packages call a function the
 					// package exports for it (unified), which a generic
@@ -765,6 +773,9 @@ impl Checker {
 			f.scope = self.scope;
 			self.resolveTypeObj(tn, info);
 			self.localCycle(tn);
+			if val .StructInfo(_, sd) = info {
+				self.fieldDefaults(Some<types.Object>(tn), f, sd);
+			}
 			f.scope = savedScope;
 			self.file = savedFile;
 		}
@@ -842,7 +853,7 @@ impl Checker {
 			} else if types.hasNoZero(t) {
 				self.errorTok(n, self.noZeroMsg(t, `give ${n.text()} a value`));
 			} else if val Some(p) = self.holdsOpaque(t) {
-				self.errorTok(n, `${n.text()} needs a value: ` + self.opaqueMsg(t, p, "it has no zero value here"));
+				self.errorTok(n, `${n.text()} needs a value: ` + self.opaqueMsg(p.0, p.1, "it has no zero value here"));
 			}
 			val lv = &types.Var(name: n.text(), typ: t, pkg: Some(self.pkg), pos: self.posOf(n), isVal: isConst);
 			self.hidesPackage(n);
@@ -1296,6 +1307,9 @@ impl Checker {
 		if val Some((_, o)) = self.scope.lookupParent(root) {
 			if val v, ok = o.(*types.Var); ok {
 				if self.params[v] {
+					if root == "self" && types.isPointer(v.typ) {
+						return "receiver self is a pointer, and stays one to the same value: assign to *self to change that";
+					}
 					if root == "self" {
 						return "receiver self is immutable: take &self to change it";
 					}
@@ -2165,15 +2179,11 @@ impl Checker {
 			}
 		}
 		// An integral float constant is an integer: 2.0 as an int.
-		if val Some(v) = x.val {
-			if val Some(b) = basicOf(t) {
-				if b.isInteger() && types.isUntyped(x.typ) && isFloatConst(x.typ) {
-					if constant.toInt(v).kind() == constant.Int {
-						self.fitsWanted(x, t, at, context); // (1e3 is no u8)
-						return;
-					}
-				}
-			}
+		// (Of a type parameter, one of its types is enough, if they are
+		// all numbers: the others hold it as it is.)
+		if integralFloat(x) && isNumeric(t) && basicsOf(t).any(b => b.isInteger()) {
+			self.fitsWanted(x, t, at, context); // (1e3 is no u8)
+			return;
 		}
 		// A recursive enum's payload holds a pointer, which a value
 		// boxes: Add(Num(1), Num(2)) for Add(l, r *Expr).
@@ -2223,9 +2233,14 @@ impl Checker {
 	fn fitsWanted(&self, x: Operand, t: types.Type, at: cst.Node, context: string) {
 		if val Some(v) = x.val {
 			if types.isUntyped(x.typ) {
-				if val Some(b) = basicOf(t) {
-					if val Err(msg) = fits(v, b) {
-						self.error(at, `cannot use ${at.text()} (${msg}) as ${t.string()} value in ${context}`);
+				// (Of a type parameter, every type it may be.)
+				val bs = basicsOf(t);
+				if len(bs) > 0 {
+					for b in bs {
+						if val Err(msg) = fits(v, b) {
+							self.error(at, `cannot use ${at.text()} (${msg}) as ${t.string()} value in ${context}`);
+							return;
+						}
 					}
 				} else if val u, ok = t.underlying().(*types.Union); ok && !types.isTypeParam(t) {
 					if constMember(u, x.typ, v).isNone() {
@@ -4448,7 +4463,8 @@ fn isPanicCall(e: ast.Expr) bool {
 impl Checker {
 	// literalPattern records a literal pattern's value, as a constant of
 	// the matched part's type t: 0, -1, "a", 'x', true.
-	// constNamed returns the constant a pattern's name denotes, if any.
+	// constNamed returns the constant a pattern's name denotes, if any,
+	// worked out: methods are checked before the package's constants.
 	// patternNamed reports whether the variant pattern vp has something
 	// to test in a value of type t, or an error says it has not.
 	fn patternNamed(&self, vp: ast.VariantPat, t: types.Type) bool {
@@ -4521,7 +4537,6 @@ impl Checker {
 	fn constNamed(&self, name: string) ?*types.Const {
 		if val Some((_, o)) = self.scope.lookupParent(name) {
 			if val k, ok = o.(*types.Const); ok {
-				// (Methods are checked before the package's constants.)
 				self.resolvePackageConst(k);
 				return Some(k);
 			}

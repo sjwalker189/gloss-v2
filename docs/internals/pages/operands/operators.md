@@ -147,9 +147,17 @@ fitsBeside(c, t, o):
         if under(m) is Union:
             i <- member(under(m), c.type,
                 c.const)
+            own <- basicOf(
+                default(c.type))
             if i /= none:
                 b <- basicOf(
                     under(m).members[i])
+            else if fits(c.const, own)
+                    = ok:
+                error(o,
+                    "mismatch, no type",
+                    c.type, t, c.const)
+                return false
         b <- b
             ?? basicOf(default(c.type))
         why <- fits(c.const, b)
@@ -209,16 +217,14 @@ truths():
 
 Where one basic type is needed as an example, for a range or a machine type, there is `basicOf`:
 
-```pseudo | The basic type under t. For a type parameter those of its list, if all are basic. basicOf gives the first of them.
+```pseudo | The basic type under t. For a type parameter those of its list. basicOf gives the first of them.
 basicsOf(t):
     u <- under(t)
     if u is Basic: return [u]
     if not param(t): return []
     ms <- members(unalias(t).constraint)
-    if all(under(m) is Basic
-            for m in ms):
-        return [under(m) for m in ms]
-    return []
+    return [under(m) for m in ms
+        if under(m) is Basic]
 
 basicOf(t):
     bs <- basicsOf(t)
@@ -226,7 +232,7 @@ basicOf(t):
     return bs[0]
 ```
 
-The first is only right for a question that has the same answer for all. The compiler knows `basicOf` alone, and asks it in three places where the answers differ. [The table of its faults](messages.md#what-the-compiler-does-wrongly) shows what comes of it.
+The first is only right for a question that has the same answer for all. A checker that knows `basicOf` alone accepts `^x` for a `T ~int | ~f64`, and depends on the order in which the types are written.
 
 ```pseudo | Three small helpers. rank orders the untyped numbers.
 sortOf(t):
@@ -305,10 +311,10 @@ Only a division by a constant zero of a constant is an error of the checker. `n 
 
 ## Comparisons
 
-A comparison gives a truth value, which says nothing of what is compared. So the hint of the whole goes to neither side: the left one gets none, and the right one the type of the left, or none if that is untyped. If the hint of the whole went to the right side beside an untyped constant, the arms of the match in `if 2 == match n { ... }` would be expected to be of type `bool`:
+A comparison gives a truth value, which says nothing of what is compared. So the hint of the whole goes to neither side: the left one gets none, and the right one the type of the left, or none if that is untyped. If the left one is an untyped constant, it is easy to hand down the hint of the whole after all. In `if 2 == match n { ... }` the arms of the match would then be expected to be of type `bool`, and a program that is right would be refused, though it would be accepted when turned round.
 
 {{check operands-says}}
-| In `ask` | What the compiler says |
+| In `ask` | What the checker says |
 | --- | --- |
 | `if 2 == match n { 1 => 1, _ => 2 } {}` | accepted |
 | `if match n { 1 => 1, _ => 2 } == 2 {}` | accepted |

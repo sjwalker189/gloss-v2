@@ -68,9 +68,9 @@ textOf(x):
 
 The last row prints `97 2 2.5`: a character is an `i32`.
 
-**A piece may begin or end with a sign.** One sign is taken away at each end, and nothing behind it: at the start a backquote for the first piece and a `}` for all others, and at the end a backquote for the last piece and a `${` for all others. Only then is each `\${` replaced by `${`. To cut off each sign that happens to be there would lose a `}` or a `$` that is text:
+**One sign at each end.** At the start of a piece stands a backquote, or a `}` for all but the first, and at its end a backquote, or a `${` for all but the last. Exactly that is taken off, and nothing behind it is looked at, for a piece may itself begin with a `}` or end with a `\${`. Only then is each `\${` replaced by `${`, and carriage returns are taken out as in [a string](../lexer-strings.md#the-value-of-a-string).
 
-```run | A template that begins with a } and one that ends with a \${.
+```run | The first line has a } of its own, and the second a ${.
 cat >y.gl <<'END'
 import std.fmt;
 
@@ -87,6 +87,8 @@ gloss run y.gl
 }a1
 1a${
 ```
+
+{{code compiler/lib/syntax/literal.gl templateText}}
 
 What `Gloss_strFloat64` has to give is the shortest text of digits from which the same number is read again. [[P.2]] has the algorithm. A first prelude can do with less.
 
@@ -117,8 +119,8 @@ A first compiler can leave the replacement out, and keep the reflection. Or it c
 a use of context:
     *Gloss_current()
 
-an assignment, a ++ or a --, one of whose
-        targets is context or part of it:
+an assignment, a ++ or a --, of which a
+        target is context or a part of it:
     { c <- *Gloss_current()   -- a copy
       the statement, with c for context
       Gloss_setContext(&c) }
@@ -154,9 +156,9 @@ fn slow() {
 | `fn f() { context.deadline++; }` | `Gloss_current` `Gloss_setContext` |
 | `fn f() { var a = 1; context.deadline, a = Mono(5), 2; _ = a; }` | `Gloss_current` `Gloss_setContext` |
 
-**No store may be forgotten.** A `++` is another statement than an assignment, and an assignment can have several targets. If one of them were written as a mere use of `context`, the value would be stored through the pointer, into the record that others share, and would stay there when the function has returned:
+The last two rows are easily forgotten. A `++` is another statement than an assignment, and an assignment may have two targets. If one of them were taken for a use, the value would be stored through the pointer, into the record that others share:
 
-```run | Nothing is left of the change when change has returned.
+```run | Nothing is left of the change after change has returned.
 cat >x.gl <<'END'
 import std.fmt;
 
@@ -176,12 +178,7 @@ gloss run x.gl
 0
 ```
 
-A pointer into the shared record would be such a store that nobody sees. So the checker refuses the address of `context` and of its parts:
-
-{{check diagnostics}}
-| Program | What the compiler says |
-| --- | --- |
-| `fn f() { val p = &context.deadline; _ = p; }` | `cannot take the address of context.deadline: the context is the callers' too` |
+A pointer `&context.deadline` would lead into the shared record too, so [the checker refuses it](../operands/changing.md#taking-an-address), and a method with `&self` on a part of the context as well.
 
 ## Lists as iterators, and loops
 
