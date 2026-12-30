@@ -41,12 +41,14 @@ pub struct InitGraph {
 	info: Info,
 	uses: List<List<UseAt>>, // by file, in order
 	// may holds, in the same way, the methods that a value made one of an
-	// interface has for it: whoever gets it may call them, or nobody does.
+	// interface has, or what it holds: whoever gets it may call them, or
+	// nobody does.
 	may: List<List<UseAt>>,
 	// texts holds what belongs to an object of the package, each with its
 	// file: a function's body and its parameters' default values, a type's
 	// default value and those of its fields.
 	texts: Map<types.Object, List<(cst.Node, int)>>,
+	methodsIn: Map<types.Type, List<*types.Func>> = {}, // heldMethods, by type
 }
 
 impl Checker {
@@ -156,7 +158,74 @@ impl Checker {
 		for i, _ in inits {
 			visit(i);
 		}
+		// What a method that an interface is given may read: only a variable
+		// without a zero value has to be there, for no other is a pointer to
+		// nothing until it is set.
+		val held = inits.map(in => types.hasNoZero(in.v.typ)).collect();
+		if len(reported) > 0 || !g.givesInterfaces() || !held.any(h => h) || types.isRuntimeLayer(self.pkg.path) {
+			return;
+		}
+		val may = inits.map(in => {
+			var ds: List<int>;
+			g.refs(in.file, in.node, {}, o => {
+				if val v, ok = o.(*types.Var); ok {
+					if val Some(j) = initOf.get(v) {
+						ds.push(j);
+					}
+				}
+			}, true);
+			ds
+		}).collect();
+		var told: Map<int, bool> = {};
+		for left in mayFollow(deps, may, held) {
+			val i, j = left;
+			if !held[j] || told[j] {
+				continue;
+			}
+			told[j] = true;
+			val a, b = inits[i].v.name, inits[j].v.name;
+			val why = if i == j { `the value of ${a} may use ${a} itself` } else { `${b} needs ${a}, which may use ${b}` };
+			val saved = self.file;
+			self.file = Some(self.files[inits[j].file]);
+			self.errorTok(inits[j].name, `initialization cycle: ${why}, through a method of a value that becomes an interface's, and ${b} is nothing until it is set: make it a ?${self.localString(inits[j].v.typ)}, and set it in fn init()`);
+			self.file = saved;
+		}
 	}
+}
+
+// mayFollow adds to deps, what each variable needs, what it may need, may,
+// where that leaves an order, those that have no zero value (held) first. It
+// returns the pairs that it leaves out: the first may read the second, and is
+// set before it.
+pub fn mayFollow(deps: List<List<int>>, may: List<List<int>>, held: List<bool>) List<(int, int)> {
+	var left: List<(int, int)> = [];
+	for first in [true, false] {
+		for i, js in may {
+			for j in js {
+				if held[j] != first || deps[i].contains(j) {
+					continue;
+				}
+				if isNeeded(deps, j, i, {}) {
+					left.push((i, j));
+				} else {
+					deps[i].push(j);
+				}
+			}
+		}
+	}
+	return left;
+}
+
+// isNeeded reports whether i is j, or j needs it.
+fn isNeeded(deps: List<List<int>>, j: int, i: int, seen: Map<int, bool>) bool {
+	if j == i {
+		return true;
+	}
+	if seen[j] {
+		return false;
+	}
+	seen[j] = true;
+	return deps[j].any(k => isNeeded(deps, k, i, seen));
 }
 
 impl Checker {
@@ -198,11 +267,11 @@ pub fn initGraph(pkg: *types.Package, info: Info) *InitGraph {
 	}
 	for kv in g.info.implicit.entries() {
 		if kv.1.kind == ConversionKind.ToInterface {
-			g.interfaceUses(kv.0, kv.1.from, kv.1.to);
+			g.interfaceUses(kv.0, kv.1.from);
 		}
 	}
 	for x in info.given {
-		g.interfaceUses(x.0, x.1, x.2);
+		g.interfaceUses(x.0, x.1);
 	}
 	for us in g.uses {
 		slices.sortUnstableBy(us, (a, b) => cmp.compare(a.start, b.start));
@@ -211,7 +280,11 @@ pub fn initGraph(pkg: *types.Package, info: Info) *InitGraph {
 		// (One value gives several.)
 		slices.sortUnstableBy(us, (a, b) => {
 			val c = cmp.compare(a.start, b.start);
-			return if c != 0 { c } else { cmp.compare(a.obj.objName(), b.obj.objName()) };
+			if c != 0 {
+				return c;
+			}
+			val p, q = a.obj.objPos(), b.obj.objPos();
+			return cmp.or(cmp.compare(a.obj.objName(), b.obj.objName()), cmp.compare(p.file, q.file), cmp.compare(p.line, q.line), cmp.compare(p.col, q.col));
 		});
 	}
 	for i, f in info.files {
@@ -233,18 +306,67 @@ impl InitGraph {
 		}
 	}
 
-	// interfaceUses adds to may the methods of this package that a
-	// value of the type from, made one of the type to at k, has for it.
-	fn interfaceUses(&self, k: NodeKey, from: types.Type, to: types.Type) {
-		if namedOf(from).map(t => t.obj.pkg != Some(self.pkg)).unwrap(true) {
+	// interfaceUses adds to may the methods of this package that a value of
+	// the type from has, or one that it holds, where it becomes an
+	// interface's at k. Not only those of that interface: fmt.println(v) and
+	// match typeof(x) find the others.
+	fn interfaceUses(&self, k: NodeKey, from: types.Type) {
+		if val Some(fs) = self.methodsIn.get(from) {
+			for f in fs {
+				self.use(self.may, k, f);
+			}
 			return;
 		}
-		if val it, ok = to.underlying().(*types.Interface); ok {
-			for m in types.methodSet(it) {
-				if val MethodSel(f, _) = types.lookup(from, m.name) {
-					self.use(self.may, k, f);
+		var fs: List<*types.Func> = [];
+		self.heldMethods(from, {}, &fs);
+		self.methodsIn[from] = fs;
+		for f in fs {
+			self.use(self.may, k, f);
+		}
+	}
+
+	fn heldMethods(&self, t: types.Type, seen: Map<types.Type, bool>, fs: *List<*types.Func>) {
+		val u = types.unalias(t);
+		match typeof(u) {
+			*types.Basic | *types.Interface | *types.Signature | *types.TypeParam => return,
+			*types.Pointer => self.heldMethods(u.elem, seen, fs),
+			*types.Slice => self.heldMethods(u.elem, seen, fs),
+			*types.Array => self.heldMethods(u.elem, seen, fs),
+			*types.Chan => self.heldMethods(u.elem, seen, fs),
+			*types.MapType => {
+				self.heldMethods(u.key, seen, fs);
+				self.heldMethods(u.elem, seen, fs);
+			},
+			*types.Tuple => for e in u.elems {
+				self.heldMethods(e, seen, fs);
+			},
+			*types.Union => for m in u.members {
+				self.heldMethods(m, seen, fs);
+			},
+			*types.Struct => for f in u.fields {
+				self.heldMethods(f.typ, seen, fs);
+			},
+			*types.Enum => for v in u.variants {
+				for f in v.fields {
+					self.heldMethods(f.typ, seen, fs);
 				}
-			}
+			},
+			*types.Named => {
+				if seen[u] {
+					return;
+				}
+				seen[u] = true;
+				for a in u.targs {
+					self.heldMethods(a, seen, fs);
+				}
+				if u.obj.pkg == Some(self.pkg) {
+					for m in (u.origin ?? u).methods {
+						(*fs).push(m);
+					}
+					self.heldMethods(u.underlying(), seen, fs);
+				}
+			},
+			_ => {},
 		}
 	}
 
@@ -386,6 +508,18 @@ impl InitGraph {
 			}
 		}
 	}
+}
+
+// holdsNamed reports whether t is, or is made of, a type with a name that
+// is no interface: whether it may have methods that nothing names.
+fn holdsNamed(t: types.Type) bool {
+	val u = types.unalias(t);
+	return match typeof(u) {
+		*types.Basic | *types.Interface | *types.Signature | *types.TypeParam => false,
+		*types.Pointer => holdsNamed(u.elem),
+		*types.Slice => holdsNamed(u.elem),
+		_ => true,
+	};
 }
 
 // namedOf returns the type that t is, or points to, if it has a name.

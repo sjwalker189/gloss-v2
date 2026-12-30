@@ -74,7 +74,7 @@ needsOf(n, seen, out, all):
 | a type with fields | the default values of the fields |
 | anything else, and everything of other packages | none |
 
-`givenIn(n)` are the methods that a value in `n` gives an interface, where it becomes a value of that interface type. Whoever gets it may call them. That is less than a need, and [the order](#the-order) treats it so.
+`givenIn(n)` are the methods that a value in `n` gives away, where it becomes a value of an interface type. Whoever gets it may call them, also those that the interface does not name: `fmt.println(x)` takes an `any`, finds that `x` has a method `string`, and calls that. And it does so for what `x` holds. So these are all the methods of the types of this package that the value may be made of. The value of a `${x}` counts too, and so does a type that a generic function gets, for it may do the same with its `T`. All this is less than a need, and [the order](#the-order) treats it so.
 
 A package that is imported is finished before this one begins, so nothing in it can wait for anything here.
 
@@ -98,20 +98,35 @@ Each object is looked into once for each initialization, so functions that call 
 ```pseudo | The initializations is, each after those that it needs. more has pairs: the second should come before the first. setBy(o) finds the initialization that sets the variable o.
 order(is):
     more <- []
-    for i in is:
-        for o in needs(i, true):
-            j <- setBy(o, is)
-            if j /= none
-                    and j not in before(i,
-                        is, more)
-                    and not leads(j, i,
-                        is, more, []):
-                append [i, j] to more
+    mayFollow(is, more, [])
     done <- []
     out <- []
     for i in is:
         listed(i, is, more, done, out)
     return out
+
+mayFollow(is, more, left):
+    for h in [true, false]:
+        for i in is:
+            js <- [setBy(o, is)
+                for o in needs(i, true)]
+            for j in js:
+                if j /= none
+                        and hollow(j) = h:
+                    wait(i, j, is, more,
+                        left)
+
+wait(i, j, is, more, left):
+    if j in before(i, is, more):
+        return none
+    if leads(j, i, is, more, []):
+        append [i, j] to left
+    else:
+        append [i, j] to more
+
+hollow(i):
+    return any(noZero(v.typ)
+        for v in i.vars)
 
 before(i, is, more):
     ns <- [setBy(o, is)
@@ -155,7 +170,7 @@ It is a walk in depth. An initialization is put on the list when all that it nee
 
 In the second row `c` comes before `b`, because `c` is named first in the value of `a`. Go would set `b` first: it goes through the text again and again and takes the first one that is ready. A program can see the difference only if setting a variable does something else besides, prints a line for example. Whoever wants to compile Gloss programs that rely on it has to take the walk above.
 
-The pairs in `more` are for interfaces. In `var a = f(S(n: 1))`, where `f` takes an interface, no name says that `f` calls the method `k` of `S`. If `k` reads `b`, then `a` should wait for `b`, and it does so unless `b` needs `a`. No program is refused for it, since perhaps nobody calls `k` before `main`. A table of commands, one of which prints the table, is such a case:
+The pairs in `more` are for interfaces, and `mayFollow` finds them. It gives those the first turn that wait for a variable without a zero value, since reading such a one too early is not a 0 but a pointer to nothing. In `var a = f(S(n: 1))`, where `f` takes an interface, no name says that `f` calls the method `k` of `S`. If `k` reads `b`, then `a` should wait for `b`, and it does so unless `b` needs `a`. A program is not refused for that alone, since perhaps nobody calls `k` before `main`. A table of commands, one of which prints the table, is such a case:
 
 {{check stmts-order}}
 | Program | Set in this order |
@@ -176,6 +191,27 @@ cycles(is):
     told <- []
     for i in is:
         follow(i, is, [], done, told)
+    if told = []: early(is)
+
+early(is):
+    told <- []
+    left <- []
+    mayFollow(is, [], left)
+    for m in left:
+        i <- m[0]
+        j <- m[1]
+        if hollow(j) and j not in told:
+            append j to told
+            n <- code(j.name)
+            w <- n + " needs "
+                + code(i.name)
+                + ", which may use " + n
+            if i = j:
+                w <- "the value of " + n
+                    + " may use " + n
+                    + " itself"
+            error(j.name, "read early",
+                w, n, j.vars[0].typ)
 
 follow(i, is, way, done, told):
     if i in done: return none
@@ -229,9 +265,19 @@ The checker does this for each name by itself. In `var a, b = f();` both `a` and
 
 The fifth would work, if the function were called later only. But the checker does not ask when. In `init` the same is allowed, since all variables are set by then.
 
-## What it cannot see
+## A pointer that is not there yet
 
-A template calls the method `string` of its values, and `fmt.println` does so too. No name says it, and no interface with that method either, for the value is an `any` to them. If the method reads a variable of the package, the order does not know of it. The variable may still be 0 then, or a pointer that is `nil`. The same can happen where a method of an interface cannot be counted, since the two need each other. Go has a wider gap: it does not count what a value gives an interface at all.
+One pair that is left out is an error after all. If `a` may read `b` and has to be set before it, and `b` is a `*T`, or another type [without a zero value](../operands/literals.md), then the method would follow a pointer to nothing. No other variable of a package can do that. So `cycles` asks once more at its end, for these variables only:
+
+{{check stmts-says}}
+| Program | What the checker says |
+| --- | --- |
+| `struct N { v: int } interface I { fn k(self) int; } struct S { n: int } impl I for S { fn k(self) int { b.v } } var a = f(S(n: 1)); var b = g(a); fn f(i: I) int { i.k() } fn g(n: int) *N { &N(v: n) }` | `initialization cycle: b needs a, which may use b, through a method of a value that becomes an interface's, and b is nothing until it is set: make it a ?*N, and set it in fn init()` |
+| `struct N { v: int } struct S { n: int } impl S { fn m(self) int { b.v } } var b = g(S(n: 1)); fn g(x: any) *N { &N(v: 1) }` | `initialization cycle: the value of b may use b itself, …` |
+
+This may refuse a program that is right, if nobody calls the method before `main`. For [a function that is named](#what-a-value-needs) it has always been so.
+
+What is left is a variable that has a zero value. It may be read as a 0 where no order puts it first. Go has a wider gap: it does not count what a value gives an interface at all.
 
 ## Two stages, one rule
 

@@ -2067,9 +2067,12 @@ after the package's variables are set, can give such a variable its
 value. What belongs to a function or a type counts with it: the default
 values of its parameters or fields, and for a method that a type has
 from an interface the interface's. A value that becomes one of an
-interface may have the interface's methods called by whoever gets it, so
-the variables that these use are set before as well, unless they need
-the variable themselves.
+interface, an `any` or a `${v}` among them, may have its methods called by
+whoever gets it, so the variables that these use, and those of what the
+value holds, are set before as well. Where that is not possible, since they
+need the variable themselves, they may be read as their zero value; if one
+has none, a `*T` for instance, it is an error. Make such a variable a `?*T`
+that `init` sets.
 
 ```gloss
 import std.fmt;

@@ -754,9 +754,13 @@ before and may give other results:
   symbol of a function or variable of the package. On a method it did
   nothing.
 - **The order of a package's variables** knows of default values, of
-  methods of generic types, and of those a type has from an interface. A
-  variable that was needed so was read as 0, and one that needs itself
-  so is an error. A cycle was not reported if the package had a warning.
+  methods of generic types, of those a type has from an interface, and of the
+  methods of a value that becomes an interface's, that is printed or that
+  stands in a template. A variable that was needed so was read as 0, or as a
+  pointer to nothing. One that needs itself through a name is an error, and
+  so is one without a zero value that a method may read before it is set:
+  make it a `?*T`, and set it in `fn init()`. A cycle was not reported if the
+  package had a warning.
 
 ### Values that nothing gave
 

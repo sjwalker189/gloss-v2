@@ -81,6 +81,7 @@ The pages on [statements](../stmts/functions.md), [values of blocks](../stmts/va
 | sets itself | `initialization cycle: the value of ‹1› uses ‹1› itself, which is not set until it has its value` |
 | sets itself, var | `initialization cycle: the value of ‹1› uses ‹1› itself, which is not set until it has its value: give it that value in fn init()` |
 | in a circle | `initialization cycle: ‹1›` |
+| read early | `initialization cycle: ‹1›, through a method of a value that becomes an interface's, and ‹2› is nothing until it is set: make it a ?‹3›, and set it in fn init()` |
 
 These texts are parts of others, which `say` puts into a hole:
 
@@ -131,4 +132,4 @@ The second has those that other chapters teach:
 | `selectCase(c)` | looks at the channel of a case of a `select`, and at the statements | [the page on paths](path-rules.md) |
 | `mayBeUnsafe()` | whether the file imports `std.unsafe` | [[2.7]] |
 | `refused(s)` | looks at a statement that only the packages that make tasks may have, and reports the older forms | [the page on paths](path-rules.md) |
-| `namesIn(n)`, `givenIn(n)`, `textsOf(o)` | the objects of the names in a node, in the order of the text; the methods that a value in it gives an interface; [what belongs to an object](../stmts/order.md#what-a-value-needs) | [[2.18]], [[2.17]] |
+| `namesIn(n)`, `givenIn(n)`, `textsOf(o)` | the objects of the names in a node, in the order of the text; the methods of a value in it that becomes an interface's, and of what it holds, in the order of the text and then of their names; [what belongs to an object](../stmts/order.md#what-a-value-needs) | [[2.18]], [[2.17]] |
