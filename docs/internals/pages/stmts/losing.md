@@ -309,13 +309,13 @@ For a `defer` of the declared function these are the findings of the whole funct
 val t = sync.spawnVoid(() => {
 	if p != None {
 		ready.send(1);
-		_ = go.receive();
+		_ = pass.receive();
 		use(p.v);
 	}
 });
 _ = ready.receive();
 p = None;
-go.send(1);
+pass.send(1);
 ```
 
 No two tasks are at `p` at the same time here, so nothing is wrong with the program but the use of `p.v`. For an arrow function every assignment counts, therefore, that can run after it was made: those behind it, those in a loop around both, and all in other functions. An assignment before it does no harm, and that is the common case: `if client == None { client = Some(usual); }`, and then a function that uses `client`. For a similar reason the body of a loop is among the findings if the loop may go over an iterator. It is a function too, and the iterator can call it while something else is waiting.

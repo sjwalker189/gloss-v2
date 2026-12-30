@@ -140,10 +140,10 @@ The compiler of today ends narrowing in fewer places. Each of these programs is 
 | `fn main() { G = Some(&N(v: 1)); if G != None { _ = D(); _ = G.v; } }` | the default value of a field |
 | `fn main() { var p: ?*N = Some(&N(v: 1)); val g = () => { p.wipe(); }; if p != None { g(); _ = p.v; } }` | a method with `&self` on an `Option` |
 | `fn main() { var u: *N \| string = &N(v: 1); val g = () => { u = "s"; true }; if u is *N && g() { val q: *N = u; _ = q.v; } }` | that a union can change between the test and the copy |
-| `fn make() { var p: ?*N = Some(&N(v: 1)); work.send(() => { if p != None { ready.send(1); _ = go.receive(); _ = p.v; } }); _ = ready.receive(); p = None; go.send(1); } fn main() { _ = sync.spawnVoid(make); if val Some(f) = work.receive() { f(); } }` | that a function can wait in another task |
+| `fn make() { var p: ?*N = Some(&N(v: 1)); work.send(() => { if p != None { ready.send(1); _ = pass.receive(); _ = p.v; } }); _ = ready.receive(); p = None; pass.send(1); } fn main() { _ = sync.spawnVoid(make); if val Some(f) = work.receive() { f(); } }` | that a function can wait in another task |
 | `fn main() { G = Some(&N(v: 1)); _ = sync.spawnVoid(() => { ready.send(0); drop(); ready.send(1); }); if G != None { for v in ready { if v == 1 { _ = G.v; } } } }` | that another task runs while a loop waits for a channel |
 
-`N` has the fields `v: int` and `next: ?*N`, and `G` is a variable of the package. `ready`, `go` and `work` are channels. The others do harm, as their names say:
+`N` has the fields `v: int` and `next: ?*N`, and `G` is a variable of the package. `ready`, `pass` and `work` are channels. The others do harm, as their names say:
 
 {{code docs/internals/running/stmtscrash.gl cut}}
 
