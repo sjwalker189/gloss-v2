@@ -75,7 +75,7 @@ The pseudocode of this chapter is a program, and the site's check runs it beside
 
 `error(at, "name", ...)` gives a message at the beginning of the node or token `at`, and returns the invalid operand. The name in quotes is a row of [the table of messages](messages.md#the-messages), and what follows fills its holes. After `error` without `return` the checking goes on. `say("name", ...)` gives such a text back without reporting it.
 
-The pseudocode does what is right. In some places the compiler does something else, which the text says there, and [a table](messages.md#what-the-compiler-does-wrongly) has all of them.
+The pseudocode does what is right. In some places the compiler does something else. The text says so there, and [the last page](messages.md#what-the-compiler-does-wrongly) has them all together.
 
 ## Down and up
 
@@ -396,7 +396,7 @@ noNil(t, at):
 | `_ = (1, nil);` | `nothing here says what type this nil is of: write the type` |
 | `_ = unknown;` | `undefined: unknown` |
 
-In the third row `z` is a constant itself, and needs no type yet. `error` leaves out one message in one case: "nil of no type" is not given if the last message so far has the same text and the same place. In `{nil: nil}` both sides ask for a type at the `{`, and one message is enough. All others may come twice, if an expression is looked at twice.
+In the third row `z` is a constant itself, and needs no type yet. `error` leaves out one message in one case: "nil of no type" is not given if the last message so far has the same text and the same place. In `{nil: nil}` both sides ask for a type at the `{`, and one message is enough. No other message of this chapter is treated so.
 
 ## Where the expected type comes from
 
