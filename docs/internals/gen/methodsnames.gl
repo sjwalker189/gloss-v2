@@ -1,0 +1,521 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Chapter 2.18, the page on entries: which names are in defs and in uses,
+// which patterns have an entry, where an object has a place, and what is in
+// the scope of a body, by the rules of the page. methodssite.gl holds them
+// to every package.
+
+import std.cmd.glossc.ast;
+import std.cmd.glossc.check;
+import std.cmd.glossc.cst;
+import std.cmd.glossc.types;
+import std.fmt;
+import std.text;
+
+fn init() {
+	areas.push(Area(name: "methodsnames", checks: {
+		"info-names": methodsnamesTable,
+		"info-patterns": methodsnamesPatterns,
+		"methods-faults": methodsnamesFaults,
+	}));
+}
+
+fn methodsnamesKind(n: cst.Node) string {
+	return fmt.sprint(n.kind()).trimPrefix("NodeKind.");
+}
+
+// methodsnamesList are the names directly in n: words, and self.
+fn methodsnamesList(n: cst.Node) List<cst.SyntaxToken> {
+	return n.tokens().filter(t => t.kind() == Ident || t.kind() == TypeIdent).collect();
+}
+
+// methodsnamesOwn is the name that a declaration or a parameter gives. It
+// may be a keyword: pub fn is(...).
+fn methodsnamesOwn(n: cst.Node) ?cst.SyntaxToken {
+	val ts = n.tokens();
+	if val Some(i) = ts.findIndex(t => t.kind() == Fn) {
+		if n.kind() == cst.NodeKind.FnDecl {
+			return ts.get(i + 1);
+		}
+	}
+	return if n.kind() == cst.NodeKind.Param { ts.first() } else { methodsnamesList(n).first() };
+}
+
+impl MethodsWorld {
+	fn typeOfNode(&self, file: int, n: cst.Node) ?check.TypeAndMode {
+		return self.info.types.get(check.nodeKey(file, n));
+	}
+
+	// nameIn says in which table the name t, directly in the node n, is: the
+	// rule of the page. The empty text says in neither.
+	fn nameIn(&self, file: int, n: cst.Node, t: cst.SyntaxToken) string {
+		val name = t.text();
+		val up = match n.parent() {
+			Some(p) => p,
+			None => return "",
+		};
+		val names = methodsnamesList(n);
+		val first = methodsnamesOwn(n) == Some(t);
+		val packageLevel = up.kind() == cst.NodeKind.SourceFile || up.kind() == cst.NodeKind.DeclGroup;
+		return match n.kind() {
+			StructDecl | EnumDecl | InterfaceDecl | TypeDecl | OverloadDecl | ConstDecl => if name == "_" { "" } else { "defs" },
+			VarDecl => if name == "_" && packageLevel { "" } else { "defs" },
+			FnDecl => {
+				if !first {
+					""
+				} else if up.kind() == cst.NodeKind.ExtendDecl {
+					val own = match ast.decl(up) {
+						Some(Extend(d)) => self.block(file, d).0.isSome(),
+						_ => false,
+					};
+					val hasSelf = methodsnamesSelf(n);
+					if own && hasSelf { "" } else { "defs" }
+				} else if packageLevel {
+					"defs"
+				} else {
+					""
+				}
+			}
+			Param => if first && (up.kind() == cst.NodeKind.ParamList && !up.parent().map(p => p.kind() == cst.NodeKind.ArrowFn).unwrap(false) || up.kind() == cst.NodeKind.FnType && up.parent().map(p => p.kind() == cst.NodeKind.FnLit).unwrap(false)) { "defs" } else { "" },
+			NameExpr => {
+				if self.info.variants.get(check.nodeKey(file, n)).isSome() || up.kind() == cst.NodeKind.OverloadDecl || name == "_" {
+					""
+				} else if up.kind() == cst.NodeKind.DeclareStmt && up.tokens().any(x => (x.kind() == Assign || x.kind() == In) && n.start() < x.start()) {
+					if self.typeOfNode(file, n).isSome() { "uses" } else if self.testsVariant(file, up, name) { "" } else { "defs" }
+				} else {
+					"uses"
+				}
+			}
+			FieldExpr => self.fieldIn(file, n, name),
+			NameType => {
+				val c = n.firstChild(cst.NodeKind.GenericArgList).isSome();
+				if up.kind() == cst.NodeKind.TypeExpr && self.typeOfNode(file, up).map(x => x.mode != check.Mode.TypeExpr).unwrap(false) {
+					// (A generic function of another package: in neither.)
+					if len(names) == 1 { "uses" } else { "" }
+				} else if up.kind() == cst.NodeKind.GenericArgList && !c && self.typeOfNode(file, n).isNone() && !up.parent().andThen(q => self.typeOfNode(file, q)).map(q => q.mode == check.Mode.BuiltinMode).unwrap(false) {
+					"uses"
+				} else if len(names) == 1 && c && ["List", "Map", "Array"].contains(name) {
+					"uses"
+				} else {
+					""
+				}
+			}
+			ObjectEntry => match self.typeOfNode(file, up).map(x => x.typ.underlying()) {
+				Some(u) => match typeof(u) {
+					*types.Slice | *types.Array => "uses",
+					_ => "",
+				},
+				None => "",
+			},
+			Arg => if n.tokens().first() != Some(t) { "uses" } else { "" },
+			Element => if first { "uses" } else { "" },
+			RestPat => "defs",
+			BindPat | VariantPat => match self.patternIn(file, n) {
+				"a name" => if first { "defs" } else { "" },
+				"a variant" => if Some(t) != names.last() && !self.unionAt(file, n) { "uses" } else { "" },
+				"a constant" => if len(names) == 1 || first { "uses" } else { "" },
+				"a computed constant" => "uses",
+				"a type after typeof" => "uses",
+				_ => "",
+			},
+			_ => "",
+		};
+	}
+
+	// testsVariant says whether name, what a statement declares, is a
+	// variant of the value: if val None = v.
+	fn testsVariant(&self, file: int, d: cst.Node, name: string) bool {
+		val v = match d.children().last() {
+			Some(v) => if v.kind() == cst.NodeKind.RangeExpr { v.children()[0] } else { v },
+			None => return false,
+		};
+		val t = match self.typeOfNode(file, v) {
+			Some(x) => x.typ.underlying(),
+			None => return false,
+		};
+		val p, isPtr = t.(*types.Pointer);
+		val e, ok = (if isPtr { p.elem.underlying() } else { t }).(*types.Enum);
+		return ok && e.variant(name).isSome();
+	}
+
+	fn fieldIn(&self, file: int, n: cst.Node, name: string) string {
+		if self.info.variants.get(check.nodeKey(file, n)).isSome() {
+			return "";
+		}
+		val base = match n.children().first() {
+			Some(b) => b,
+			None => return "",
+		};
+		val x = match self.typeOfNode(file, base) {
+			Some(x) => x,
+			None => return "",
+		};
+		if x.mode == check.Mode.PkgMode {
+			return "uses";
+		}
+		if x.mode == check.Mode.TypeExpr {
+			// (int.Max is a number, and int.parse a function.)
+			val _, basic = x.typ.underlying().(*types.Basic);
+			if basic && self.typeOfNode(file, n).map(y => y.val.isSome()).unwrap(false) {
+				return "";
+			}
+			// (S.get, a method as a function, is in no table.)
+			return match types.lookup(x.typ, name) {
+				MethodSel(_, _) if self.static_(x.typ, name).isNone() => "",
+				_ => "uses",
+			};
+		}
+		if int.parse(name).isOk() {
+			return "";
+		}
+		var t = x.typ;
+		if n.hasToken(QDot) {
+			val o, ok = types.unalias(t).(*types.Named);
+			if ok && len(o.targs) > 0 {
+				t = o.targs[0];
+			}
+		}
+		return match types.lookup(t, name) {
+			FieldSel(_, _) => if self.called(n) && self.hasMethod(t, name) { "uses" } else { "" },
+			MethodSel(_, _) => "uses",
+			// (Not the type on record: match typeof(x.typ) has narrowed the
+			// path, which types does not say.)
+			NoSel => if self.owns(t, name) || self.info.extSels.get(check.nodeKey(file, n)).isSome() { "uses" } else { "narrowed" },
+		};
+	}
+
+	fn hasMethod(self, t: types.Type, name: string) bool {
+		val p, isPtr = types.unalias(t).(*types.Pointer);
+		val n, ok = types.unalias(if isPtr { p.elem } else { t }).(*types.Named);
+		return ok && n.methods.concat(n.origin.map(o => o.methods).unwrap([])).any(m => m.name == name);
+	}
+
+	// unionAt says whether the pattern n is held against a union.
+	fn unionAt(&self, file: int, n: cst.Node) bool {
+		val _, ok = (match self.matched(file, n) {
+			Some(t) => t.underlying(),
+			None => return false,
+		}).(*types.Union);
+		return ok;
+	}
+
+	// matched is the type of the value that the pattern n is held against.
+	fn matched(&self, file: int, n: cst.Node) ?types.Type {
+		val up = n.parent()?;
+		val at = up.children().findIndex(c => c == n).unwrap(0);
+		val outer = () => self.matched(file, up);
+		return match up.kind() {
+			MatchArm => self.typeOfNode(file, ((up.parent())?).children().first()?).map(x => x.typ),
+			DeclareStmt => {
+				val v = up.children().last()?;
+				self.typeOfNode(file, if v.kind() == cst.NodeKind.RangeExpr { v.children()[0] } else { v }).map(x => x.typ)
+			}
+			OrPat | FieldPat => outer(),
+			TuplePat => {
+				val t, ok = (outer()?).underlying().(*types.Tuple);
+				if ok { t.elems.get(at) } else { None }
+			}
+			VariantPat => {
+				val v = self.info.variants.get(check.nodeKey(file, up))?;
+				val e, _ = v.typ.underlying().(*types.Enum);
+				e.variants[v.index].fields.get(at).map(f => f.typ)
+			}
+			_ => None,
+		};
+	}
+
+	// patternIn says what a pattern is that is a name, or a name with
+	// something after it. What a name means is a question of chapter 2.15.
+	fn patternIn(&self, file: int, n: cst.Node) string {
+		if self.info.variants.get(check.nodeKey(file, n)).isSome() {
+			return "a variant";
+		}
+		val has = self.typeOfNode(file, n);
+		val used = methodsnamesList(n).last().andThen(t => self.info.uses.get(check.tokenKey(file, t)));
+		var arm = n;
+		for arm.kind() != cst.NodeKind.MatchArm && arm.parent().isSome() {
+			arm = arm.parent().unwrap(arm);
+		}
+		val typeofMatch = arm.parent().andThen(m => m.children().first()).map(s => s.text().trim().startsWith("typeof(")).unwrap(false);
+		if val Some(x) = has {
+			return if x.mode != check.Mode.TypeExpr { "a constant" } else if typeofMatch { "a type after typeof" } else { "a type" };
+		}
+		if val Some(o) = used {
+			if val v, ok = o.(*types.Var); ok && v.fixed {
+				return "a computed constant";
+			}
+		}
+		if n.kind() == cst.NodeKind.BindPat && self.info.defs.get(check.tokenKey(file, methodsnamesList(n)[0])).isSome() {
+			return "a name";
+		}
+		return "a type, or Some of recover";
+	}
+
+	// namesWrong compares the rules of the page with the tables of a
+	// correct package.
+	fn namesWrong(&self, count: *Map<string, int>) List<string> {
+		var out: List<string> = [];
+		for i, f in self.info.files {
+			var homes: Map<int, List<string>> = {};
+			for var k = 0; k < f.tree.nodeCount(); k++ {
+				val n = f.tree.node(k);
+				if n.kind() != cst.NodeKind.Param {
+					for t in n.tokens() {
+						if self.info.defs.get(check.tokenKey(i, t)).isSome() {
+							if val Some(h) = methodsnamesHome(n) {
+								homes[h.id()] = (homes.get(h.id()) ?? []).concat([t.text()]);
+							}
+						}
+					}
+				}
+			}
+			for var k = 0; k < f.tree.nodeCount(); k++ {
+				val n = f.tree.node(k);
+				if n.kind() == cst.NodeKind.Block {
+					val s = self.info.scopes.get(check.nodeKey(i, n));
+					if (s.isSome()) != n.parent().map(p => p.kind() == cst.NodeKind.FnDecl && !methodsinfoUnread(p)).unwrap(false) {
+						out.push(`${f.name}:${f.pos(n.start()).line}: this block has a scope on record: ${s.isSome()}`);
+					}
+					if val Some(s) = s {
+						(*count)["scopes"] = (*count)["scopes"] + 1;
+						out.push(...differ(`${f.name}:${f.pos(n.start()).line}: the scope of the body`, self.scopeOf(i, n, homes.get(n.id()) ?? []), s.names()));
+					}
+				}
+				if methodsinfoUnread(n) || n.kind() == cst.NodeKind.DeclAttribute {
+					continue;
+				}
+				for t in n.tokens() {
+					val key = check.tokenKey(i, t);
+					val o = self.info.defs.get(key);
+					val real = if o.isSome() { "defs" } else if self.info.uses.get(key).isSome() { "uses" } else { "" };
+					val rule = if t.kind() == Ident || t.kind() == TypeIdent || real != "" { self.nameIn(i, n, t) } else { "" };
+					if t.kind() == Ident || t.kind() == TypeIdent {
+						(*count)["names"] = (*count)["names"] + 1;
+					}
+					val at = f.pos(t.start());
+					if rule == "narrowed" {
+						(*count)["narrowed paths"] = (*count)["narrowed paths"] + 1;
+					} else if rule != real && !(real == "uses" && methodsnamesWord(n, t)) {
+						out.push(`${f.name}:${at.line}:${at.col}: the name ${t.text()} in the ${methodsnamesKind(n)} ${text.join(n.text().words().take(8), " ")} is in "${real}", and by the page in "${rule}"`);
+					}
+					// Its place, if it has one, is that of the name.
+					if val Some(o) = o {
+						val p = o.objPos();
+						val param = n.kind() == cst.NodeKind.Param;
+						if param != (p.line == 0) || !param && (p.line != at.line || p.col != at.col) {
+							out.push(`${f.name}:${at.line}:${at.col}: the object ${t.text()} has the place ${p.line}:${p.col}`);
+						}
+					}
+				}
+			}
+		}
+		return out;
+	}
+
+	// scopeOf are the names in the scope of the body b, by the page. here are
+	// those that are declared in it, and in no block or function inside it.
+	fn scopeOf(&self, file: int, b: cst.Node, here: List<string>) List<string> {
+		val d = match b.parent() {
+			Some(d) => d,
+			None => return [],
+		};
+		var out: Map<string, bool> = {};
+		val add = (n: cst.Node, kind: cst.NodeKind) => {
+			for c in n.children().filter(c => c.kind() == kind) {
+				for x in c.children() {
+					if val Some(t) = methodsnamesOwn(x) {
+						if t.text() != "_" && x.kind() != cst.NodeKind.SelfParam {
+							out[t.text()] = true;
+						}
+					}
+				}
+			}
+		};
+		add(d, cst.NodeKind.GenericParamList);
+		add(d, cst.NodeKind.ParamList);
+		// The results that have a name are a tuple of parameters.
+		for c in d.children().filter(c => c.kind() == cst.NodeKind.TupleType) {
+			for x in c.children().filter(x => x.kind() == cst.NodeKind.Param) {
+				if val Some(t) = methodsnamesOwn(x) {
+					if t.text() != "_" && x.hasToken(Colon) {
+						out[t.text()] = true;
+					}
+				}
+			}
+		}
+		val hasSelf = methodsnamesSelf(d);
+		if hasSelf {
+			out["self"] = true;
+		}
+		if val Some(p) = d.parent() {
+			if val Some(Extend(e)) = ast.decl(p) {
+				val own, _ = self.block(file, e);
+				if own.isNone() || !hasSelf {
+					// The block's parameters, by the names that it gives them.
+					add(p, cst.NodeKind.GenericParamList);
+					if val Some(Name(t)) = e.typ() {
+						for a in t.args() {
+							if val Name(a) = a {
+								if len(a.path()) == 1 && len(a.args()) == 0 && self.info.files[file].scope.lookupParent(a.path()[0].text()).isNone() {
+									out[a.path()[0].text()] = true;
+								}
+							}
+						}
+						if val Some(own) = own {
+							if len(t.args()) == 0 && len(e.genericParams()) == 0 {
+								for q in own.tparams {
+									out[q.obj.name] = true;
+								}
+							}
+						}
+					}
+				}
+			} else if p.kind() == cst.NodeKind.InterfaceDecl {
+				out["Self"] = true;
+			}
+		}
+		// What the body itself declares, and no block or function in it.
+		for t in here {
+			out[t] = true;
+		}
+		return out.keys().collect();
+	}
+}
+
+// methodsnamesWord says whether a token that is no name leads to an object:
+// self, and a keyword that names a method or a function.
+fn methodsnamesWord(n: cst.Node, t: cst.SyntaxToken) bool {
+	return n.kind() == cst.NodeKind.NameExpr || n.kind() == cst.NodeKind.FieldExpr;
+}
+
+// methodsnamesHome is the node whose scope has what is declared at n.
+fn methodsnamesHome(n: cst.Node) ?cst.Node {
+	var x = n;
+	for {
+		x = x.parent()?;
+		val home = match x.kind() {
+			Block | MatchArm | ArrowFn | FnLit | ForStmt | IfStmt | CaseClause | SwitchStmt | SelectStmt | SwitchExpr => true,
+			_ => false,
+		};
+		if home {
+			return Some(x);
+		}
+	}
+	return None;
+}
+
+fn methodsnamesSelf(d: cst.Node) bool {
+	return d.children().filter(c => c.kind() == cst.NodeKind.ParamList).flatMap(c => c.children()).any(c => c.kind() == cst.NodeKind.SelfParam);
+}
+
+// methodsnamesCells compares a cell with what there is, each once.
+fn methodsnamesCells(what: string, cell: string, real: List<string>) List<string> {
+	var once: List<string> = [];
+	for r in real {
+		if !once.contains(r) {
+			once.push(r);
+		}
+	}
+	return differ(what, codeOf(cell), once);
+}
+
+// methodsnamesTable holds {{check info-names}}: what, a file, and all names
+// in it: those in defs, those in uses, and those in neither.
+fn methodsnamesTable(s: *Site, t: Checked) Result<List<string>, string> {
+	var wrong: List<string> = [];
+	for r in t.table.rows {
+		val src = inputOf(r[1]);
+		val got, said = methodssiteAsk(s, src, (pkg, info, said, _) => {
+			var w = MethodsWorld(pkg: pkg, info: *info, prelude: None);
+			var got: Map<string, List<string>> = {};
+			var count: Map<string, int> = {};
+			val f = info.files[0];
+			for var k = 0; k < f.tree.nodeCount(); k++ {
+				val n = f.tree.node(k);
+				for x in n.tokens() {
+					val key = check.tokenKey(0, x);
+					val where = if info.defs.get(key).isSome() { "defs" } else if info.uses.get(key).isSome() { "uses" } else { "" };
+					if where != "" || x.kind() == Ident || x.kind() == TypeIdent {
+						got[where] = (got.get(where) ?? []).concat([x.text()]);
+					}
+				}
+			}
+			wrong.push(...w.namesWrong(&count).map(d => `${src}: ${d}`).collect());
+			return (got, said.filter(d => !d.warning).map(d => d.msg).collect());
+		})?;
+		wrong.push(...said.map(m => `${src}: ${m}`).collect());
+		for i, where in ["defs", "uses", ""] {
+			wrong.push(...methodsnamesCells(`the names of ${src} in ${if where == "" { "neither" } else { where }}`, r[2 + i], got.get(where) ?? []));
+		}
+	}
+	return Ok(wrong);
+}
+
+// methodsnamesPatterns holds {{check info-patterns}}: what, a file, a pattern
+// in it, and its entries: the table, and what it says.
+fn methodsnamesPatterns(s: *Site, t: Checked) Result<List<string>, string> {
+	var wrong: List<string> = [];
+	val at = regexOf(` at \d+:\d+$`);
+	for r in t.table.rows {
+		val src = inputOf(r[1]);
+		val words = one(r[2])?;
+		val got, said = methodssiteAsk(s, src, (pkg, info, said, _) => {
+			var w = MethodsinfoWriter(pkg: pkg, info: *info);
+			var got: List<string> = [];
+			var found = false;
+			eachNode(info.files[0].root.syntax(), n => {
+				if found || !methodsnamesKind(n).endsWith("Pat") || n.text().trim() != words {
+					return;
+				}
+				found = true;
+				val key = check.nodeKey(0, n);
+				if val Some(x) = info.types.get(key) {
+					got.push("types " + w.operand(x));
+				}
+				if val Some(v) = info.variants.get(key) {
+					got.push(`variants ${w.typ(v.typ)} ${v.index}`);
+				}
+				for x in n.tokens() {
+					if val Some(o) = info.defs.get(check.tokenKey(0, x)) {
+						got.push("defs " + at.replace(w.object(o), ""));
+					}
+					if val Some(o) = info.uses.get(check.tokenKey(0, x)) {
+						got.push("uses " + at.replace(w.object(o), ""));
+					}
+				}
+			});
+			if !found {
+				got.push("no such pattern");
+			}
+			return (got, said.filter(d => !d.warning).map(d => d.msg).collect());
+		})?;
+		wrong.push(...said.map(m => `${src}: ${m}`).collect());
+		wrong.push(...methodsnamesCells(`the entries of ${words} in ${src}`, r[3], got));
+	}
+	return Ok(wrong);
+}
+
+// methodsnamesFaults holds {{check methods-faults}}: what is right, a
+// program, and what the compiler does instead: a part of a message,
+// "accepted", or an entry of a table of Info with the table's name before
+// it. A row that is no longer true is to be taken out.
+fn methodsnamesFaults(s: *Site, t: Checked) Result<List<string>, string> {
+	var wrong: List<string> = [];
+	val place = regexOf(`^\d+:\d+ `);
+	for r in t.table.rows {
+		val src = inputOf(r[1]);
+		val lines, said = methodssiteAsk(s, src, (pkg, info, said, _) => {
+			var w = MethodsinfoWriter(pkg: pkg, info: *info);
+			return (methodsinfoNames.flatMap(t => w.table(t).map(l => t + " " + place.replace(l, "")).collect()).collect(), said.filter(d => !d.warning).map(d => d.msg).collect());
+		})?;
+		val holds = if r[2].startsWith("accepted") { len(said) == 0 } else { codeOf(r[2]).all(c => said.any(m => m.contains(c)) || lines.contains(c)) && len(codeOf(r[2])) > 0 };
+		if !holds {
+			wrong.push(`the fault "${r[0]}" is gone, or another: ${src} gives ${said}. If it has been put right, take the row out`);
+		}
+	}
+	return Ok(wrong);
+}
