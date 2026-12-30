@@ -46,6 +46,7 @@ The reason after `noPackage` is the importer's, such as `can't find export data 
 | Name | Message | A file that brings it |
 | --- | --- | --- |
 | `declaredTwice` | `NAME redeclared in this package (other declaration at PLACE)` | `struct A {} fn A() {}` |
+| `initVariable` | `init is what the functions are named that run when the program starts, and no variable: give this another name` | `var init = 1;` |
 | `twoCases` | `NAME and OTHER differ only in the case of the first letter, and SMALL is pub: name one of them otherwise (other declaration at PLACE)` | `pub fn div() {} fn Div() {}` |
 | `capitalize` | `name the pub WHAT BETTER: constants and package variables start with a capital letter` | `pub const max = 1;` |
 | `reserved` | `WORD is a reserved word, and names a function only after a dot, in another package: make the function pub, or give it another name` | `fn if() {}` |
@@ -103,6 +104,7 @@ The reason after `noPackage` is the importer's, such as `can't find export data 
 | `constraintParameter` | `NAME is a type parameter, and can't be a constraint: write the constraint it has` | `fn f<T U, U any>(a: T) {}` |
 | `constantType` | `a constant parameter is an int or a bool, not TYPE` | `struct A<N const string> {}` |
 | `sameField` | `duplicate field NAME` | `struct A { x: int, x: int }` |
+| `sameField`, in a variant | `duplicate field NAME` | `enum E { A(x: int, x: int) }` |
 | `fieldCase` | `TYPE's fields NAME and OTHER differ only in the case of the first letter, and SMALL is pub: name one of them otherwise` | `struct A { X: int, pub x: int }` |
 | `sameVariant` | `duplicate variant NAME` | `enum E { A, A }` |
 | `defaultPayload` | `the default variant NAME has a payload: @default goes on a variant without one` | `enum E { @default A(int) }` |

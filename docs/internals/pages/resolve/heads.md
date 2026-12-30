@@ -166,13 +166,17 @@ variants(T, d, s):
                 T.defaultVariant <- the
                     number of v from 1
         for each part p of the payload:
+            if no type follows p:
+                say needsType at its name
+            if w has a field of p's name,
+                    and that is not "_":
+                say sameField at p
+                go on with the next part
             append to w a field with p's
                 name, or none, and the
                 type typeOf(p's type, s)
             it is pub if it has a name,
                 and T is pub
-            if no type follows p:
-                say needsType at its name
         w's kind <- Unit if there is no
             part, StructVariant if the
             last has a name, or else

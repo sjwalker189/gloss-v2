@@ -125,6 +125,8 @@ noHomeIn(b):
     if b is ParenExpr:
         return noHomeIn(b.inner)
     if b is NameExpr: return none
+    if b is TypeExpr:   -- Tree<int>.Leaf
+        return none
     if b is PrefixExpr and b.op = "*":
         return none
     if b is FieldExpr: return noHome(b)

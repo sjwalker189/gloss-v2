@@ -295,6 +295,7 @@ No package of the library, of the user interface or of the compiler has a boxed 
 | `genericvariant.gl` | `Exp.Add` `Exp.Named` |
 | `genericvariant_err.gl` | `Exp.Add` |
 | `instances_err.gl` | `Twice.Both` `Twice.Opt` |
+| `pubrecursive.gl` | `Expr.Add` `Expr.Let` `Tree.Node` |
 | `typeorder.gl` | `En.Node` `Ep.Two` `Graph.Start` `X2.S` `Zn.Node` |
 | `typeorder_err.gl` | `E2.N` `Hidden.Some1` |
 | `an-expression-evaluator.gl` | `Expr.Binary` `Expr.Neg` |

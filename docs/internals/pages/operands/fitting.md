@@ -46,12 +46,6 @@ fit(x, t, at, place):
         holds(x, t, at, place)
         return none
     u <- under(t)
-    if u is Pointer
-            and under(u.elem) is Enum
-            and identical(u.elem,
-                x.type):
-        convert(at, Box, x.type, t)
-        return none
     i <- iterated(t)
     if i /= none and not param(x.type)
             and under(x.type) is Slice
@@ -158,7 +152,6 @@ changed(at, x, t):
 | `ToInterface` | a value where an interface is expected | the value with the number of its type |
 | `ToUnion` | a value where a union is expected. The value may itself be a union with fewer types | the value with its [[tag => 3.2]] |
 | `ToOption` | a `*T` where a `?*T` is expected | nothing: the two have the same bits |
-| `Box` | an enum where a pointer to it is expected | new memory, and a pointer to it |
 | `ToSeq` | a list where an iterator is expected | a call of `iter()` |
 | `ToCollection` | the base of `xs.first()`, and a type parameter with one type: [the page before](parts.md#fields-and-methods-of-a-value) | the same value under another type |
 
