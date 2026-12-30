@@ -9,7 +9,7 @@ search: How the Gloss checker handles a method of an interface that has a body. 
 | Package | What the types get |
 | --- | --- |
 | `struct Point {} interface Drawn { fn name(self) string; fn label(self) string { self.name() } } impl Drawn for Point { fn name(self) string { "p" } }` | `Point.label calls GlossIfaceDefault_Drawn_label<Point>` |
-| `struct Point {} interface Drawn { fn name(self) string; fn label(self) string { self.name() } } impl Drawn for Point {}` | `Point.label calls GlossIfaceDefault_Drawn_label<Point>` `Point does not implement Drawn: missing method name` |
+| `struct Point {} interface Drawn { fn name(self) string; fn label(self) string { self.name() } } impl Drawn for Point {}` | `Point.label calls GlossIfaceDefault_Drawn_label<Point>`, `Point does not implement Drawn: missing method name` |
 | `struct Point {} interface Drawn { fn name(self) string; fn label(self) string { self.name() } } impl Point { fn name(self) string { "p" } }` | |
 
 The interface asks for two methods and has a body for one of them. `Point` says in its `impl Drawn for Point` that it wants to have the interface. It declares `name` and gets `label`. In the last row `Point` has a method `name` and says nothing, and so it gets nothing.
@@ -144,7 +144,7 @@ In the same way `implements` is asked about `*T` if `ptr` is true. The declarati
 {{check methods-gets}}
 | Package | What the types get |
 | --- | --- |
-| `struct S {} interface A { fn a(self) int { 1 } } interface B { A; fn b(self) int { self.a() } } impl B for S {}` | `S.b calls GlossIfaceDefault_B_b<S>` `S.a calls GlossIfaceDefault_A_a<S>` |
+| `struct S {} interface A { fn a(self) int { 1 } } interface B { A; fn b(self) int { self.a() } } impl B for S {}` | `S.b calls GlossIfaceDefault_B_b<S>`, `S.a calls GlossIfaceDefault_A_a<S>` |
 | `struct S {} interface A { fn a(self) int { 1 } } interface B { A; fn a(self) int { 2 } } impl B for S {}` | `S.a calls GlossIfaceDefault_B_a<S>` |
 | `struct S {} interface A { fn a(self) int { 1 } } interface B { A; fn a(self) int; } impl B for S {}` | `S does not implement B: missing method a` |
 | `struct S {} interface A { fn a(self) int { 1 } } interface C { fn a(self) int { 3 } } interface B { A; C; } impl B for S {}` | `S.a calls GlossIfaceDefault_A_a<S>` |

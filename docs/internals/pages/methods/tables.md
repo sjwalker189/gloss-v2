@@ -74,13 +74,13 @@ What they say, and who asks:
 {{check info-gives}}
 | A file | Table | Entries |
 | --- | --- | --- |
-| `struct P { x: int } impl P { fn get(self) int { self.x } } fn f(p: P) int { p.get() + p.x }` | `uses` | `token self -> var self: P` `token p -> var p: P` `token get -> method get: fn() int` |
-| `struct P { x: int } impl P { fn get(self) int { self.x } } fn f(p: P) int { p.get() + p.x }` | `defs` | `token P -> type P` `token f -> fn f: fn(p: P) int` `token p -> var p: P` |
-| `enum E { A, B(int) } fn f() (E, E) { (E.A, E.B(1)) }` | `variants` | `FieldExpr E.A -> E 0` `FieldExpr E.B -> E 1` |
+| `struct P { x: int } impl P { fn get(self) int { self.x } } fn f(p: P) int { p.get() + p.x }` | `uses` | `token self -> var self: P`, `token p -> var p: P`, `token get -> method get: fn() int` |
+| `struct P { x: int } impl P { fn get(self) int { self.x } } fn f(p: P) int { p.get() + p.x }` | `defs` | `token P -> type P`, `token f -> fn f: fn(p: P) int`, `token p -> var p: P` |
+| `enum E { A, B(int) } fn f() (E, E) { (E.A, E.B(1)) }` | `variants` | `FieldExpr E.A -> E 0`, `FieldExpr E.B -> E 1` |
 | `enum E { A, B(int) } fn f() (E, E) { (E.A, E.B(1)) }` | `uses` | `token E -> type E` |
 | `fn f(o: ?int) ?int { if o == None { return None; } Some(1) }` | `variants` | `NameExpr None -> Option<int> 0` |
-| `fn f(o: ?int) ?int { if o == None { return None; } Some(1) }` | `uses` | `token Some -> fn Some: fn<T>(v: T) Option<T> of gloss/prelude` `token o -> var o: Option<int>` |
-| `enum E { A, B(int) } fn f(e: E) int { match e { A => 0, B(n) => n } }` | `variants` | `VariantPat A -> E 0` `VariantPat B(n) -> E 1` |
+| `fn f(o: ?int) ?int { if o == None { return None; } Some(1) }` | `uses` | `token Some -> fn Some: fn<T>(v: T) Option<T> of gloss/prelude`, `token o -> var o: Option<int>` |
+| `enum E { A, B(int) } fn f(e: E) int { match e { A => 0, B(n) => n } }` | `variants` | `VariantPat A -> E 0`, `VariantPat B(n) -> E 1` |
 
 - **A field is in no table.** Its name after a dot has no entry in `uses`. The type of the base is on record, and with the name it gives the field. The same goes for a name before a `:`.
 - **A variant is in `variants` and not in `uses`.** `Some`, `Ok` and `Err` are an exception outside of the prelude: they are functions there, and in `Some(1)` the name is in `uses`. `None` is in `variants`, and so is `Some(x)` as a pattern.
@@ -104,16 +104,17 @@ A later stage that finds no entry stops with an error of the compiler. So it mat
 {{check info-skipped}}
 | What | A file | The nodes without an entry |
 | --- | --- | --- |
-| a name that is declared, or that stands for nothing | `fn f() { val a = 1; for i in [2] { _ = i + a; } }` | `a` `i` but `i + a` `1` |
-| a call after `\|>`. Its function and its arguments have one. A call with a `_` in front of its first dot has one too | `fn g(x: int, y: int) int { x } fn f() { _ = 1 \|> g(2); }` | `g(2)` but `g` `2` `1 \|> g(2)` |
+| a name that is declared, or that stands for nothing | `fn f() { val a = 1; for i in [2] { _ = i + a; } }` | `a`, `i` but `i + a`, `1` |
+| a call after `\|>`. Its function and its arguments have one. A call with a `_` in front of its first dot has one too | `fn g(x: int, y: int) int { x } fn f() { _ = 1 \|> g(2); }` | `g(2)` but `g`, `2`, `1 \|> g(2)` |
 | `...x` in a list or after `yield`. In a call it has one | `fn g(xs: ...int) {} fn f(xs: List<int>) { _ = [...xs, 1]; }` | `...xs` but `[...xs, 1]` |
-| the members of a set of functions | `fn a(x: int) {} fn b(x: string) {} fn set = { a, b }` | `a` `b` |
-| the type of an `fn` with a body, but not its parameters | `fn f() { _ = fn(a: int) string { return ""; }; }` | `fn(a: int) string` but `int` `string` |
-| several results. Each has one | `fn f() (int, string) { (1, "") }` | `(int, string)` but `int` `string` |
+| the members of a set of functions | `fn a(x: int) {} fn b(x: string) {} fn set = { a, b }` | `a`, `b` |
+| the type of an `fn` with a body, but not its parameters | `fn f() { _ = fn(a: int) string { return ""; }; }` | `fn(a: int) string` but `int`, `string` |
+| several results. Each has one | `fn f() (int, string) { (1, "") }` | `(int, string)` but `int`, `string` |
 | `self` as a result, and `nil` as a type | `struct S {} impl S { fn a(self) self { self } } fn f(x: int \| nil) {}` | `nil` but `int \| nil` |
-| `~T` as one of several terms. The whole has one | `interface N { ~int \| ~f64; } fn f<T ~int \| ~f64>(x: T) {}` | `~int` `~f64` but `~int \| ~f64` |
-| a constant in `<>` that is a name alone, or `true` or `false`; and the number of an `Array`. Other numbers and sums have one | `const L = 3; struct V<N const int> {} fn f(a: Array<int, 4>, b: V<L>, c: V<5>, d: V<L + 1>) {}` | `4` but `5` `L + 1` `V<L>` |
-| the `NameType` directly under a `TypeExpr` that is a function after all. A name with a capital letter and `<` [looks like a type](../exprs/ahead.md) to the parser. The `TypeExpr` has one | `fn Make<T any>(x: T) T { x } fn f() { _ = Make<int>(1); }` | the inner node, but `Make<int>` `int` |
+| `~T` as one of several terms. The whole has one | `interface N { ~int \| ~f64; } fn f<T ~int \| ~f64>(x: T) {}` | `~int`, `~f64` but `~int \| ~f64` |
+| a constant in `<>` that is a name alone, or `true` or `false`; and the number of an `Array`. Other numbers and sums have one | `const L = 3; struct V<N const int> {} fn f(a: Array<int, 4>, b: V<L>, c: V<5>, d: V<L + 1>) {}` | `4` but `5`, `L + 1`, `V<L>` |
+| the `NameType` directly under a `TypeExpr` that is a function after all. A name with a capital letter and `<` [looks like a type](../exprs/ahead.md) to the parser. The `TypeExpr` has one | `fn Make<T any>(x: T) T { x } fn f() { _ = Make<int>(1); }` | the inner node, but `Make<int>`, `int` |
+| type arguments of a function of the language, which nobody looks at | `fn f() { _ = max<int>(1, 2); }` | `int` but `max<int>` |
 | all of an attribute but `@default(value)`, and all of a function with the name `_` | `fn _() int { 7 }` | `7` |
 
 The head of a `for` has a node `RangeExpr` around what comes after `in`. It has no entry either, and its child has one.
@@ -128,7 +129,7 @@ A call of a generic function needs a type for each of its parameters, in order. 
 | A file | Table | Entries |
 | --- | --- | --- |
 | `fn two<A, B>(a: A, b: B) {} fn f() { two(1, "x"); }` | `instances` | `CallExpr two(1, "x") -> int, string` |
-| `fn two<A any, B any>(a: A, b: B) {} fn f() { two<int>(1, "x"); }` | `instances` | `InstantiateExpr two<int> -> int` `CallExpr two<int>(1, "x") -> string` |
+| `fn two<A any, B any>(a: A, b: B) {} fn f() { two<int>(1, "x"); }` | `instances` | `InstantiateExpr two<int> -> int`, `CallExpr two<int>(1, "x") -> string` |
 | `fn one<A>(a: A) A { a } fn f() { val g: fn(int) int = one; _ = g; }` | `instances` | `NameExpr one -> int` |
 | `fn one<A>(a: A) A { a } fn f() { _ = 1 \|> one; }` | `instances` | `BinaryExpr 1 \|> one -> int` |
 | `fn f(xs: List<int>) { _ = xs.map(x => "a"); }` | `instances` | `CallExpr xs.map(x => "a") -> string` |

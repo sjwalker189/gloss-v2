@@ -11,7 +11,7 @@ A line is an entry: the line and the column, the kind of the node or `token`, it
 
 ## types
 
-{{dump info types in running/main.gl | Constant untyped float, PkgMode invalid type, NoValue invalid type | All 35 entries.}}
+{{dump info types in running/main.gl | 3.14 -> Constant untyped float, PkgMode invalid type | All 35 entries.}}
 
 - **Lines 4 to 9** have the types as they are written. That `Circle` has a field `r` is not in a table. It is in the type `Shape`.
 - **`3.14` is `untyped float`** although it is multiplied by an `f64`, and so are the arguments `1.0` and `3.0`. None of them has a conversion, for each comes to a place with the type `f64`. `0.0` is shown as `0`: the entry has the value and not the text.

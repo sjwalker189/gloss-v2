@@ -50,8 +50,8 @@ What a function of each sort has, in this order, as its [[type parameters]] and 
 {{check methods-names}}
 | Package | Its hidden functions |
 | --- | --- |
-| `struct Box<T> { v: T } impl<A> Box<A> { fn of(v: A) Self { Box(v: v) } pub fn pair<U>(v: A, u: U) (A, U) { (v, u) } }` | `glossStatic_Box_of: fn<A>(v: A) Box<A>` `GlossStatic_Box_pair: fn<A, U>(v: A, u: U) (A, U)` |
-| `impl string { fn shout(self) string { self } } impl<T> List<T> { pub fn to<U>(self, f: fn(T) U) {} fn cut(&self) {} }` | `glossExt_shout_0_0: fn(self: string) string` `GlossExt_to_1_1: fn<T, U>(self: List<T>, f: fn(T) U)` `glossExt_cut_2_1: fn<T>(self: *List<T>)` |
+| `struct Box<T> { v: T } impl<A> Box<A> { fn of(v: A) Self { Box(v: v) } pub fn pair<U>(v: A, u: U) (A, U) { (v, u) } }` | `glossStatic_Box_of: fn<A>(v: A) Box<A>`, `GlossStatic_Box_pair: fn<A, U>(v: A, u: U) (A, U)` |
+| `impl string { fn shout(self) string { self } } impl<T> List<T> { pub fn to<U>(self, f: fn(T) U) {} fn cut(&self) {} }` | `glossExt_shout_0_0: fn(self: string) string`, `GlossExt_to_1_1: fn<T, U>(self: List<T>, f: fn(T) U)`, `glossExt_cut_2_1: fn<T>(self: *List<T>)` |
 | `interface Source<T> { fn next(self) T; fn two(self, n: int) (T, T) { (self.next(), self.next()) } }` | `GlossIfaceDefault_Source_two: fn<T, Self>(self: Self, n: int) (T, T)` |
 | `struct my_box {} impl my_box { fn new() Self { Self() } }` | `glossStatic_my_box·new: fn() my_box` |
 
@@ -149,8 +149,8 @@ If the type before the dot has arguments, they are given to the function's first
 | A file | Table | Entries |
 | --- | --- | --- |
 | `struct Box<T> { v: T } impl<T> Box<T> { fn two<U>(v: T, u: U) (T, U) { (v, u) } } fn f() { _ = Box.two(1, "a"); }` | `instances` | `CallExpr Box.two(1, "a") -> int, string` |
-| `struct Box<T> { v: T } impl<T> Box<T> { fn two<U>(v: T, u: U) (T, U) { (v, u) } } fn f() { _ = Box<int>.two(1, "a"); }` | `instances` | `FieldExpr Box<int>.two -> int` `CallExpr Box<int>.two(1, "a") -> string` |
-| `struct Box<T> { v: T } impl<T> Box<T> { fn two<U>(v: T, u: U) (T, U) { (v, u) } } fn f() { _ = Box<int>.two<string>(1, "a"); }` | `instances` | `FieldExpr Box<int>.two -> int` `InstantiateExpr Box<int>.two<string> -> int, string` |
+| `struct Box<T> { v: T } impl<T> Box<T> { fn two<U>(v: T, u: U) (T, U) { (v, u) } } fn f() { _ = Box<int>.two(1, "a"); }` | `instances` | `FieldExpr Box<int>.two -> int`, `CallExpr Box<int>.two(1, "a") -> string` |
+| `struct Box<T> { v: T } impl<T> Box<T> { fn two<U>(v: T, u: U) (T, U) { (v, u) } } fn f() { _ = Box<int>.two<string>(1, "a"); }` | `instances` | `FieldExpr Box<int>.two -> int`, `InstantiateExpr Box<int>.two<string> -> int, string` |
 
 With `Box` alone all parameters are [[found from the arguments => 2.12]] of the call. With `Box<int>` the operand of the dot is already a function with one parameter less, `fn<U>(v: int, u: U) (int, U)`. The table keeps what was given at the dot and what was found at the call in two entries. [How a later stage puts them together](tables.md#type-arguments) is told with the tables.
 

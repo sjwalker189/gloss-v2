@@ -319,6 +319,6 @@ A call of an extension method, and each name that does not exist, goes through a
 
 ## How to test your own
 
-Make packages in which many calls fit none or two methods. Few names and few types will do: `a` to `e`, and `int`, `string`, `List`, `Map`, a tuple, a generic struct, each with parameters in it and without. Compare the function, its types, and whether the address was taken. A wrong answer of `fit` is mostly hidden by `identical`, so test receivers in which a parameter stands twice, at different depths. The site's check makes 1,500 such packages with some 35,000 calls that find a method. In addition the packages import three others.
+Make packages in which many calls fit none or two methods. Few names and few types will do: `a` to `e`, and `int`, `string`, `List`, `Map`, a tuple, a generic struct, each with parameters in it and without. Compare the function, its types, and whether the address was taken. A wrong answer of `fit` is mostly hidden by `identical`, so test receivers in which a parameter stands twice, at different depths. The site's check makes 1,500 such packages with some 30,000 calls that find a method. In addition the packages import three others.
 
 `compiler/tests/extension.gl` prints what its calls give, and `extension_err.gl` has the mistakes.
