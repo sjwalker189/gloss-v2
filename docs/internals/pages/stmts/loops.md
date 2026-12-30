@@ -242,7 +242,7 @@ A `match` does not catch a `break`, nor does a block with a label. The label may
 
 ```pseudo | A statement with a label.
 labelled(s):
-    w <- withLabel(functionOf(s),
+    w <- withLabel(bodyAround(s),
         s.label)
     if w /= s:
         error(s, "label twice",
@@ -268,11 +268,11 @@ ofSelect(s):
     if out.out /= none:
         here.paths <- out.out
 
-functionOf(n):
+bodyAround(n):
     p <- n.parent
     if p is ArrowFn, FnLit or FnDecl:
         return p
-    return functionOf(p)
+    return bodyAround(p)
 
 withLabel(n, l):
     for c in n.children:

@@ -26,7 +26,8 @@ The pseudocode is written like [that of expressions](../operands/modes.md#how-to
 | `names` | the `val`s and `var`s so far, each with its token | empty |
 | `unset` | the variables that [need a value before they are read](assigned.md) | empty |
 | `paths`, `ways`, `jumps` | what [tests have shown](narrowing.md#a-list-that-walks): what is known here, what the last `&&` or `\|\|` has shown, and what `break` and `continue` take along | empty, `none`, empty |
-| `all`, `open` | the variables that [other code can change](narrowing.md#functions-and-defer) in the whole function, and at this place | what the search finds |
+| `top`, `body` | the declared function, or the arrow function that stands outside of all; the arrow function or the block of a `defer` that the walk is in | the node, `none` |
+| `open` | the variables that [other code can change](narrowing.md#functions-and-defer) from this place on | those on which a method is called that might |
 | `stored` | the left side of the assignment that is looked at | `none` |
 
 The function around is a record too, a `Function`:
@@ -79,8 +80,10 @@ begin(d):
     here.paths <- []
     here.ways <- none
     here.jumps <- []
-    here.all <- givenAway(d, none)
-    here.open <- [o for o in here.all
+    here.top <- d
+    here.body <- none
+    here.open <- [o
+        for o in givenAway(d, none)
         if o.by /= none]
 
 filled(d, sig):
@@ -498,7 +501,7 @@ assign(s):
 leftSide(e, op):
     if op = "=" and code(e) = "_":
         return invalid()
-    here.stored <- e
+    here.stored <- unparen(e)
     x <- target(e)
     here.stored <- none
     return x

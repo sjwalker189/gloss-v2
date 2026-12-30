@@ -291,11 +291,18 @@ changedByCall():
 far(p):
     return contains(p.key, ".")
         or not inFunction(p.root)
-        or any(o.name = p.root.name
-                and (o.by = none
-                or gives(p.root.typ,
-                    o.by))
-            for o in here.open)
+        or among(p, here.open)
+        or here.body /= none
+            and not declaredIn(p.root,
+                here.body)
+            and among(p,
+                atLarge(here.body))
+
+among(p, os):
+    return any(o.name = p.root.name
+            and (o.by = none
+            or gives(p.root.typ, o.by))
+        for o in os)
 
 afterCall(e):
     f <- unparen(e.callee)
@@ -483,21 +490,23 @@ reigns(c, n, p):
 
 [`declares`](../operands/changing.md#a-constant-that-is-pointed-to) is that of the page on changing. `reigns` has two exceptions. In `val p = { p = None; 1 };` the inner `p` is still the older one. And the names of `if val Some(p) = v` are those of the first block only, not of the else and not of `v`.
 
-Three places use this. At the start of a function `begin` puts all findings with a `by` on `here.open`, and keeps everything in `here.all`. `changedIn` adds what the loop gives away anywhere, since a function that is made at the end of the body can be called at the beginning of the next turn. What is declared in the loop is left out, for the next turn has [a new variable](loops.md#what-is-gone-through). And arrow functions and `defer` have these two around them:
+Three places use this. At the start of a function `begin` puts the findings with a `by` on `here.open`. `changedIn` adds what the loop gives away anywhere, since a function that is made at the end of the body can be called at the beginning of the next turn. What is declared in the loop is left out, for the next turn has [a new variable](loops.md#what-is-gone-through). And these two stand around each body that runs at another time:
 
-```pseudo | Around a body that runs at another time: an arrow function, or the block of a defer. The last is called after &e has been looked at.
+```pseudo | Around an arrow function, or the block of a defer. exposed is called after &e has been looked at.
 setAside(e):
     if e is not Block:
         here.open <- here.open
             + changesOf(e, e)
-    before <- [here.paths, here.open]
+    before <- [here.paths, here.open,
+        here.body]
     here.paths <- []
-    here.open <- here.open + here.all
+    here.body <- e
     return before
 
 takeBack(before):
     here.paths <- before[0]
     here.open <- before[1]
+    here.body <- before[2]
 
 exposed(e):
     if bare(e) /= none
@@ -507,9 +516,37 @@ exposed(e):
                 by: none)]
 ```
 
-Inside such a body *everything* counts that the function gives away, even further down. For when it runs, all of it may have happened: a function `g` that is declared before this one can have been given a new value after it, and that changes `p`. The body of a loop over an iterator belongs to the findings for the same reason. It is a function too, and the iterator can call it while the arrow function is waiting for something.
-
 `exposed` is called in [`address`](../operands/changing.md#taking-an-address) after the line `x <- expr(v, h)`. A block of a `defer` gives nothing away for the statements around it, since they are done when it runs.
+
+Inside such a body the order of the text says nothing. When it runs, everything further down may have happened: a function `g` that is declared before this one can have been given a new value after it, and that changes `p`. So `far` asks `atLarge` about a variable that comes from outside of the body:
+
+```pseudo | What can change while the body e runs, of the variables around it.
+atLarge(e):
+    f <- e
+    out <- []
+    if e is Block:
+        f <- bodyAround(e)
+        out <- givenAway(here.top,
+            none)
+    if f is FnDecl or f = here.top:
+        return out
+    return out + around(here.top, f)
+
+around(n, f):
+    out <- []
+    for c in n.children:
+        if c is ArrowFn or FnLit
+                and (c.end < f.start
+                or c.start > f.end):
+            out <- out
+                + changesOf(c, c)
+        else if c /= f:
+            out <- out + gift(c, true)
+                + around(c, f)
+    return out
+```
+
+For a `defer` of the declared function these are the findings of the whole function. The rest of it is over by then. An arrow function is not so lucky. It may run in [[another task => 8.1]], and wait there for a channel while the function that made it goes on. So for it every assignment counts that stands anywhere outside of it, to a variable that it can know. For the same reason the body of a loop is among the findings if the loop may go over an iterator: it is a function too, and the iterator can call it while something else is waiting.
 
 Everything here goes by names and not by objects, for the search comes before the walk. So another variable of the same name is far as well. That is cautious, and hardly ever noticed.
 
