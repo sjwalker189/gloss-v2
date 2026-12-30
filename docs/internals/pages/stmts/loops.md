@@ -28,8 +28,7 @@ loop(s, t):
     if s.isLoop:
         here.loops <- before + [t]
     enter()
-    code <- false
-    if s.isRange: code <- over(s)
+    if s.isRange: over(s)
     else if not isForVal(s):
         firstPart(s)
     changedIn(s)
@@ -55,7 +54,6 @@ loop(s, t):
     wayEnds()
     if turn.out /= none:
         here.paths <- turn.out
-    if code: changedByCall()
     leave()
     here.loops <- before
 
@@ -120,7 +118,6 @@ over(s):
         if code(ns[i]) /= "_":
             makeName(ns[i].name, t, false,
                 true)
-    return u is Signature
 
 parts(u, x, n, e):
     int <- basic(Int)
