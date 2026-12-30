@@ -127,6 +127,8 @@ The second has those that other chapters teach:
 | `subject(e)`, `inArm(e, a, t)` | the type of the value behind `match`, which is looked at; binds the names of an arm, and looks at its guard | [[2.15]] |
 | `isVariant(e)`, `isZeroOf(e)`, `isVoid(t)` | whether the node was noted as a variant; whether it is `T()` for a type parameter `T`; whether the type is a struct without fields and without a name | [[2.10]], [[2.11]], [[2.1]] |
 | `holdsOpaque(t)` | the package of an opaque type of another package that `t` is, or that a field, an element or a part of `t` is; or `none` | [[2.10]] |
+| `defaultRuns(t, f)` | whether the field `f` of the struct `t` has a default value, and one that is no constant: a call in it runs when a `t` is made. For a struct of another package [the export data](../declared/export.md) has a constant or a function | [[2.10]] |
+| `selectCase(c)` | looks at the channel of a case of a `select`, and at the statements | [the page on paths](path-rules.md) |
 | `mayBeUnsafe()` | whether the file imports `std.unsafe` | [[2.7]] |
 | `refused(s)` | looks at a statement that only the packages that make tasks may have, and reports the older forms | [the page on paths](path-rules.md) |
 | `namesIn(n)`, `textsOf(o)` | the objects of the names in a node, in the order of the text; [what belongs to an object](../stmts/order.md#what-a-value-needs) | [[2.18]], [[2.17]] |

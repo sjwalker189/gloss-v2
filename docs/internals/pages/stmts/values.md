@@ -21,6 +21,7 @@ A tail is looked at with a record that says where its value goes. The record is 
 | `ret` | true if the value is returned by the function around |
 | `type` | the type that the value has to have, or `none` if nothing is known yet |
 | `any` | whether a value was given |
+| `bad` | whether one was given that is wrong, and has been reported |
 | `need` | whether it is known that every branch has to give a value, or leave |
 | `lacks` | if not: the places that gave none, with a message for each |
 | `what` | the word for messages: "function", "if", "block", "loop" or "match arm" |
@@ -41,8 +42,9 @@ The compiler hangs the record on the tail before it walks into the block: a map 
 ```pseudo | A new Tail, and what is done about a place that should give a value and does not. closing(b) is the } of a block.
 tail(what, type, need):
     return Tail(ret: false, need: need,
-        any: false, type: type,
-        what: what, lacks: [])
+        any: false, bad: false,
+        type: type, what: what,
+        lacks: [])
 
 lack(t, at, why):
     if t.need: error(at, "lack", why)
@@ -86,7 +88,9 @@ tailValue(e, t):
                 lack(t, e, say(
                     "gives nothing",
                     e, t.what))
-        else if x.mode /= Invalid:
+        else if x.mode = Invalid:
+            t.bad <- true
+        else:
             joined1(x, e, t,
                 t.what + " value")
 
@@ -166,13 +170,17 @@ In a function the type is the result, and every tail is compared with it alone. 
 
 ```pseudo | A StmtExpr, that is a statement where a value belongs.
 ofBlock(e, hint):
+    before <- here.paths
     t <- tail("block", hint, true)
     s <- e.stmt
     if s is IfStmt: t.what <- "if"
     if s is ForStmt: t.what <- "loop"
     if s is Block: valueBlock(s, t)
     else: statement(s, t)
+    here.paths <- common(before,
+        here.paths)
     if t.any: return value(t.type)
+    if t.bad: return invalid()
     if t.what = "loop":
         return error(e,
             "loop without a value")
@@ -211,14 +219,30 @@ A `match` gives the value of the arm that runs. What a pattern means, and whethe
 matched(e, hint, asValue):
     st <- subject(e)
     t <- tail("match arm", hint, false)
+    from <- here.paths
+    before <- from
+    out <- none
     for a in e.arms:
         enter()
+        here.paths <- from
         inArm(e, a, st)
+        if a.guard /= none:
+            w <- ways(a.guard)
+            from <- common(from, w[1])
+            here.paths <- w[0]
         if asValue or not
                 isStatement(a.body):
             armValue(a.body, t)
         else: statement(a.body, none)
+        out <- common(out,
+            behind(a.body))
         leave()
+    if out /= none: here.paths <- out
+    if asValue:
+        here.paths <- common(before,
+            here.paths)
+    if not t.any and t.bad:
+        return invalid()
     if not t.any: return nothing()
     if asValue: report(t)
     return value(t.type)
@@ -244,7 +268,9 @@ armValue(b, t):
                 lack(t, b, say(
                     "gives nothing",
                     b, t.what))
-        else if x.mode /= Invalid:
+        else if x.mode = Invalid:
+            t.bad <- true
+        else:
             joined1(x, b, t,
                 "match arm")
 ```

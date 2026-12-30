@@ -20,78 +20,158 @@ What is narrowed is a **path**: the name of a variable, or a variable and fields
 | Field of a `Path` | What it holds |
 | --- | --- |
 | `key` | the path as text, without parentheses: `self.next` |
-| `type` | the `*T` that the path has while it is narrowed |
 | `root` | the object of the first name |
+| `type` | the `*T` that the path has while it is narrowed |
+| `copy` | false. It is true for what `x is T` shows, which is [another matter](#a-member-of-a-union) |
 
-`root` is there for shadowing. If another `p` is declared further inside, then `p` there is another variable, and the entry does not fit.
+`root` is there for shadowing. If another `p` is declared further inside, then `p` there is another variable, and the entry does not fit. So `key` and `root` together say which path is meant.
 
-```pseudo | The narrowed type of the node e, or none. path(e) is the text of a name or of fields of one.
+```pseudo | The narrowed type of the node e, or none. path(e) is the text of a name or of fields of one, and root(e) the name in it.
 narrowed(e):
     if e is not NameExpr
             and e is not FieldExpr
             or stored(e)
-            or e.parent is PrefixExpr
-            and e.parent.op = "&":
+            or pointedTo(e)
+            or testedAgain(e):
         return none
+    o <- findName(root(e))
     p <- first(q for q in here.paths
-        if q.key = path(e))
-    if p = none or findName(root(e))
-            /= p.root:
-        return none
+        if q.key = path(e)
+            and q.root = o
+            and not q.copy)
+    if p = none: return none
     return p.type
+
+pointedTo(e):
+    up <- e.parent
+    if up is ParenExpr:
+        return pointedTo(up)
+    return up is PrefixExpr
+        and up.op = "&"
+
+testedAgain(e):
+    up <- e.parent
+    if up is ParenExpr:
+        return testedAgain(up)
+    return up is BinaryExpr
+        and up.op in ["==", "!="]
+        and (code(up.lhs) = "None"
+            or code(up.rhs) = "None")
 ```
 
-[Every expression](../operands/modes.md#down-and-up) asks this. `stored(e)` is true for the left side of the assignment that is looked at: in `p = None` the variable itself is meant, with its own type. So it is behind `&`.
+[Every expression](../operands/modes.md#down-and-up) asks this. `stored(e)` is true for the left side of the assignment that is looked at: in `p = None` the variable itself is meant, with its own type. So it is behind `&`, and parentheses change nothing there. If `&(p)` were a `**T`, a `None` stored in `p` later would make it a pointer to `nil`. The third exception is a second test. In `if p != None { if p != None { } }` a `*T` could not be compared with `None`, and a test that is needless is no mistake. `next` may be known here because of a line far above.
 
 A narrowed name is not only for the reader. The back end needs no test for a `*T`, and a `?*T` is [[a pointer that may be 0 => 3.13]], so nothing has to be copied. The checker writes down the node with its older type, and [[the writer of the unit => 3.5]] reads the variable and changes the type.
 
+## A list that walks
+
+`here.paths` is what is known at the place where the walk is. It goes through the function with the walk, statement by statement and operand by operand, in the order in which they run. A test adds to it. An assignment or a call takes away.
+
+Where a way forks, each branch begins with the list of the fork. Where ways meet, only what all of them have is left. And a way that never arrives, for it ends in a `return`, takes no part. That is the whole idea, and everything below only says where ways fork and meet.
+
+```pseudo | What two ways have in common, where none is a way that nobody comes along. behind gives the list behind the statement, the block or the arm n, which has just been looked at.
+common(a, b):
+    if a = none: return b
+    if b = none: return a
+    return [p for p in a if has(b, p)]
+
+has(ps, p):
+    return any(q.key = p.key
+            and q.root = p.root
+            and q.copy = p.copy
+            and identical(q.type,
+                p.type)
+        for q in ps)
+
+adding(ps, p):
+    if p = none or has(ps, p):
+        return ps
+    return ps + [p]
+
+behind(n):
+    if leaves(n): return none
+    return here.paths
+```
+
+`leaves` is [the question whether the end of `n` is reached](ends.md#the-rule), where a `break` counts as leaving. In code that nobody reaches the list may be anything, since nothing there runs.
+
+A list is never changed in place: `here.paths <- ...` always gives a new one, and a fork can keep the old one.
+
 ## What a test shows
 
-```pseudo | The paths that are there if the condition c is true, with some = true, or if it is false.
-tests(c, some):
-    ps <- shownBy(c, some)
-    ch <- changesIn(c)
-    return [p for p in ps
-        if not spoiled(p, ch)]
-
-shownBy(c, some):
+```pseudo | What is known if the condition c is true, and if it is false. c has just been looked at. here.ways is what logic, below, has left there for the last && or ||.
+ways(c):
+    now <- here.paths
     if c is ParenExpr:
-        return shownBy(c.inner, some)
-    if c is not BinaryExpr: return []
-    chain <- "||"
-    test <- "=="
-    if some:
-        chain <- "&&"
-        test <- "!="
-    if c.op = chain:
-        return shownBy(c.lhs, some)
-            + shownBy(c.rhs, some)
-    if c.op /= test: return []
+        return ways(c.inner)
+    if c is PrefixExpr and c.op = "!":
+        w <- ways(c.operand)
+        return [w[1], w[0]]
+    if here.ways /= none
+            and here.ways[0] = c:
+        return here.ways[1]
+    if c is IsExpr:
+        return [adding(now,
+            memberOf(c)), now]
+    if c is not BinaryExpr
+            or c.op not in
+                ["==", "!="]:
+        return [now, now]
+    there <- now
     if code(c.rhs) = "None":
-        return pathOf(c.lhs)
-    if code(c.lhs) = "None":
-        return pathOf(c.rhs)
-    return []
+        there <- adding(now,
+            pathOf(c.lhs))
+    else if code(c.lhs) = "None":
+        there <- adding(now,
+            pathOf(c.rhs))
+    if c.op = "!=": return [there, now]
+    return [now, there]
 
 pathOf(e):
     k <- path(e)
-    if k = none or code(root(e))
-            in here.never:
-        return []
+    if k = none: return none
     t <- optionPointer(typed(e))
     o <- findName(root(e))
-    if t = none or o = none: return []
-    return [Path(key: k, type: t,
-        root: o)]
+    if t = none or o = none:
+        return none
+    return Path(key: k, root: o,
+        type: t, copy: false)
 ```
 
-`a != None && b != None` shows both, if it is true. If it is false, one of the two is absent and nobody knows which. With `||` and `==` it is the other way round. `!(p == None)` shows nothing, and no other form does.
+No other form of a condition shows anything: a `bool` that was worked out before from the same test does not.
 
-A path that is narrowed already has the type `*T`, so `optionPointer` gives nothing for it, and the older entry stays.
+The right side of `a && b` runs only if `a` was true, and that of `a || b` only if it was false. So the right side begins with one of the two lists of the left one. After `a && b` is true, both have run. If it is false, either `a` was false, or `b` was: two ways that meet. In [`logic(e)`](../operands/operators.md#and) these lines stand in place of the one that looks at the right side:
+
+```stmts-part | In `logic(e)`, in place of `y <- valued(e.rhs, b)`.
+    w <- ways(e.lhs)
+    run <- w[0]
+    skip <- w[1]
+    if e.op = "||":
+        run <- w[1]
+        skip <- w[0]
+    enter()
+    if e.op = "&&":
+        members <- lasting(
+            membersOf(e.lhs), run)
+        for p in members:
+            smaller(p[0], p[1])
+    here.paths <- run
+    y <- valued(e.rhs, b)
+    v <- ways(e.rhs)
+    leave()
+    if e.op = "&&":
+        v <- [v[0], common(skip, v[1])]
+    else:
+        v <- [common(skip, v[0]), v[1]]
+    here.paths <- common(v[0], v[1])
+    here.ways <- [e, v]
+```
+
+`a != None && b != None` shows both, if it is true. If it is false, one of the two is absent and nobody knows which. With `||` and `==` it is the other way round. In `p != None && { p = None; true }` the right side takes away what the left one has shown, and in `c() && a.next != None` the call comes first and does no harm. No rule is needed for either: the list has gone through them in this order.
 
 ## An if
 
-```pseudo | if a; c { } else { }. ps are paths; show adds those that are not known yet and returns their keys, and forget takes keys away.
+```pseudo | if a; c { } else { }.
 branch(s, t):
     enter()
     if s.init /= none:
@@ -107,87 +187,89 @@ branch(s, t):
         declare(s.binding, c = none)
     else if c = none:
         error(s, "no condition")
-    yes <- []
-    no <- []
-    is1 <- []
+    w <- [here.paths, here.paths]
+    members <- []
     if c /= none:
         truth(c, "if")
-        is1 <- members1(c)
-        yes <- tests(c, true)
-        no <- tests(c, false)
+        w <- ways(c)
+        members <- lasting(
+            membersOf(c), w[0])
     enter()
-    for p in is1: smaller(p[0], p[1])
-    m <- show(yes)
+    for p in members:
+        smaller(p[0], p[1])
+    here.paths <- w[0]
     valueBlock(s.then, t)
-    forget(m)
+    out <- behind(s.then)
     leave()
     if s.binding /= none
             and c = none:
         leave()
         enter()
-    m <- show(no)
+    here.paths <- w[1]
     if s.elseIf /= none:
         branch(s.elseIf, t)
+        out <- common(out,
+            behind(s.elseIf))
     else if s.elseBlock /= none:
         valueBlock(s.elseBlock, t)
-    else: lastIf(s, t)
+        out <- common(out,
+            behind(s.elseBlock))
+    else:
+        lastIf(s, t)
+        out <- common(out, here.paths)
     leave()
     leave()
-    if s.elseIf = none
-            and s.elseBlock = none
-            and (ends(s.then)
-            or jumpsAway(s.then)):
-        here.guards <- here.guards + m
-    else: forget(m)
-
-show(ps):
-    new <- []
-    for p in ps:
-        if not any(q.key = p.key
-                for q in here.paths):
-            append p.key to new
-            here.paths <-
-                here.paths + [p]
-    return new
-
-forget(ks):
-    here.paths <- [p
-        for p in here.paths
-        if p.key not in ks]
+    if out /= none: here.paths <- out
 ```
 
 A name of the head is in scope in the condition and in all branches. The names of `if val P = v` hold in the first block only, for where the pattern does not match they are bound to nothing. `if val Some(x) = v; c { }` is refused: with a `;` the declaration comes first and is no test, so it cannot have [[a pattern that may fail => 2.15]].
 
-### After the if
+`if p == None { return; }` is a guard: whoever gets past it has a `p`. No rule says so here. The block ends in a `return`, so `behind` gives `none` for it. What is left is the other way, on which `p == None` was false. It is the same with `if p != None { … } else { return; }`, and with `if p == None { p = &spare; }`, if that is followed by one more test only.
 
-`if p == None { return; }` is a guard: whoever gets past it has a `p`. So if there is no else, and the block does not let anyone through, then what holds for the false condition holds for the rest of the statements around. `here.guards` keeps the keys, and [`statements`](functions.md#statement-by-statement) takes them away at the end of the list.
+A guard may stand where control can go around it: `if b { save(); } else if p == None { return; }`. Then the ways past `b` and past `p == None` meet behind the whole, and the first does not have `p`. The same holds for a guard in an arm of a `match`.
 
-```pseudo | Whether the block b ends with a break or a continue of its own.
-jumpsAway(b):
-    if b.stmts = []: return false
-    s <- b.stmts[len(b.stmts) - 1]
-    return s is BreakStmt
-        or s is ContinueStmt
-        or s is Block and jumpsAway(s)
+## Arms, blocks and labels
+
+The arms of a `match` are a fork with many ways. [`matched`](values.md#a-match) begins each with what is known where its turn comes: the guards of the arms before it have run, and were false. Behind the `match` all arms meet.
+
+What stands in an operand may be skipped, on the right of `??` for example. So a block, an `if`, a `match` or a `loop` in an expression may take away from the list and not add to it. [`ofBlock`](values.md#an-if-a-block-or-a-loop-in-an-expression) and `matched` see to that with a `common` of the lists before and behind.
+
+A `break` jumps, and takes the list along to where it goes. For this there is one more record, a `Way`, for each loop and each statement with a label that the walk is in, in the list `here.jumps`:
+
+| Field of a `Way` | What it holds |
+| --- | --- |
+| `at` | the node: a `ForStmt`, a `LabeledStmt` or a `SelectStmt` |
+| `out` | what all ways out have in common so far, or `none` if there was none yet |
+| `again` | the same for the ways that lead to the next turn |
+
+```pseudo | The record for the statement s, and the end of it. carried is called after a break or a continue has been looked at.
+wayOut(s, out):
+    w <- Way(at: s, out: out,
+        again: none)
+    here.jumps <- here.jumps + [w]
+    return w
+
+wayEnds():
+    here.jumps <- here.jumps[
+        :len(here.jumps) - 1]
+
+carried(b):
+    at <- aim(b, b)
+    if b is ContinueStmt
+            and at is LabeledStmt:
+        at <- at.stmt
+    w <- first(w for w in here.jumps
+        if w.at = at)
+    if w = none: return none
+    if b is BreakStmt:
+        w.out <- common(w.out,
+            here.paths)
+    else:
+        w.again <- common(w.again,
+            here.paths)
 ```
 
-This is less than [`leaves`](ends.md#the-rule), which would be right too: after `if p == None { if c { break; } else { continue; } }` the compiler knows nothing of `p`.
-
-## && and ||
-
-The right side of `a && b` runs only if `a` was true, and that of `a || b` only if it was false. [The operator](../operands/operators.md#and) shows it before it looks at the right side. In `logic(e)` these lines stand between those that look at the two sides:
-
-```stmts-part | In `logic(e)`, in place of `y <- valued(e.rhs, b)`.
-    enter()
-    if e.op = "&&":
-        for p in members1(e.lhs):
-            smaller(p[0], p[1])
-    m <- show(tests(e.lhs,
-        e.op = "&&"))
-    y <- valued(e.rhs, b)
-    forget(m)
-    leave()
-```
+[`aim`](ends.md#out-of-a-loop) gives the statement that a jump goes to. In `L: if p == None { break L; }` the `break` arrives behind the `if` as well, without a `p`, so this is no guard. [`labelled`](loops.md#break-and-continue) and [`loop`](loops.md#the-forms) make the records and use them.
 
 ## What ends it
 
@@ -195,14 +277,11 @@ Three things can change what a path holds: an assignment to a part of it, a stor
 
 ```pseudo | After an assignment to the node t. After anything that runs code of which nothing is known here. After the call e, and after a pipeline or an element.
 changedBy(t):
-    if t is NameExpr:
+    if bare(t) = none: changedByCall()
+    else:
         here.paths <- [p
             for p in here.paths
-            if p.key /= code(t)
-                and not startsWith(
-                    p.key,
-                    code(t) + ".")]
-    else: changedByCall()
+            if p.root.name /= bare(t)]
 
 changedByCall():
     here.paths <- [p
@@ -212,10 +291,16 @@ changedByCall():
 far(p):
     return contains(p.key, ".")
         or not inFunction(p.root)
+        or any(o.name = p.root.name
+                and (o.by = none
+                or gives(p.root.typ,
+                    o.by))
+            for o in here.open)
 
 afterCall(e):
     f <- unparen(e.callee)
-    if modeOf(f) = TypeExpr:
+    if modeOf(f) = TypeExpr
+            and not mayRun(typed(f)):
         return none
     if modeOf(f) = BuiltinMode
             and code(f) in quiet():
@@ -224,6 +309,12 @@ afterCall(e):
 
 afterRun(e):
     changedByCall()
+
+mayRun(t):
+    u <- under(t)
+    return u is Struct
+        and any(defaultRuns(t, f)
+            for f in u.fields)
 
 quiet():
     return ["len", "cap", "min", "max",
@@ -237,117 +328,104 @@ quiet():
         "unsafe.sliceData"]
 ```
 
-A variable of the function can be reached by its name alone. So an assignment to `p` ends `p` and all paths that begin with it, and no call can touch `p`. It is otherwise with `a.next`. The node behind `a` may be known elsewhere by another name, and a call, or a store `b.next = None`, may change it. So they end every path with a dot, whatever its name. A variable of the package is as open as a field: every function can assign to it. `inFunction(o)` says that `o` is declared in a function, its parameters included.
+[`bare(t)`](../operands/changing.md#a-constant-that-is-pointed-to) is the name that `t` is, parentheses taken away, or `none`.
 
-`afterCall` and `afterRun` belong to [[calls => 2.11]]: whoever has checked a call, its arguments included, calls them. A conversion runs nothing, and of the language's functions those in `quiet` change no memory that a path can go through. Code can run without a call being seen, too, and `changedByCall` is called there as well:
+A path is **far** if other code can reach what it goes through. A variable of the function can be reached by its name alone, as long as nothing has been done to give it away. So an assignment to `p` ends `p` and all paths that begin with it, and no call can touch `p`. It is otherwise with `a.next`. The node behind `a` may be known elsewhere by another name, and a call, or a store `b.next = None`, may change it. So they end every path with a dot, whatever its name. A variable of the package is as open as a field: every function can assign to it. `inFunction(o)` says that `o` is declared in a function, its parameters included. And `here.open` has the variables of the function that [have been given away](#functions-and-defer).
+
+`afterCall` and `afterRun` belong to [[calls => 2.11]]: whoever has checked a call, its arguments included, calls them. A conversion runs nothing, and of the language's functions those in `quiet` change no memory that a path can go through. But `S()` looks like a conversion and runs code, if a field of the struct `S` has a default value: `struct S { id: int = nextId() }`. `defaultRuns(t, f)` says that the field `f` of `t` has a default value that is more than a constant.
+
+Code can run without a call being seen, too, and `changedByCall` is called there as well:
 
 | Where | What runs |
 | --- | --- |
 | `x \|> f`, after it | `f` |
 | `` `${x}` ``, `echo x`, after it | the method `string` of `x` |
 | `<Name ... />`, after it | the function `Name` |
+| `{id: 1}` for a struct with [default values](../operands/literals.md), after it | what the defaults call |
 | [`yield v`](loops.md#yield), after it | the loop that takes the value |
-| [`for x in it`](loops.md#what-is-gone-through) over an iterator, before the body | the iterator |
+| [`for x in it`](loops.md#what-is-gone-through) over an iterator, before the body and behind the loop | the iterator. A `break` lets it run once more, to its own end |
 
 ### Loops
 
-At the start of a loop's body two ways meet: from above, and from its end. What a test above has shown must hold for both. So before the head is looked at, everything ends that the loop changes anywhere:
+At the start of a loop's body two ways meet: from above, and from its end. The walk comes to the body only once, and at that time nobody knows yet what the end will bring. So before it everything is taken away that the loop changes anywhere in a turn:
 
 ```pseudo | What the node n changes: the names that it assigns, and "." if it stores through memory or runs unknown code.
 changesIn(n):
     out <- []
+    if n is AssignStmt:
+        for t in n.targets:
+            append bare(t) ?? "." to out
+    if runs(n): append "." to out
     for c in n.children:
-        if c is AssignStmt:
-            for t in c.targets:
-                if t is NameExpr:
-                    out <- out
-                        + [code(t)]
-                else:
-                    append "." to out
-        if runs(c): append "." to out
         out <- out + changesIn(c)
     return out
 
-runs(c):
-    return c is CallExpr, Element,
-            YieldStmt or EchoStmt
-        or c is TemplateExpr
-            and c.values /= []
-        or c is BinaryExpr
-            and c.op = "|>"
-        or c is ForStmt and c.isRange
-            and c.init.values[0].value
-                is not Literal
+runs(n):
+    return n is CallExpr, Element,
+            YieldStmt, EchoStmt
+            or ObjectExpr
+        or n is TemplateExpr
+            and n.values /= []
+        or n is BinaryExpr
+            and n.op = "|>"
+        or mayIterate(n)
 
-spoiled(p, ch):
-    return p.root.name in ch
-        or far(p) and "." in ch
+mayIterate(n):
+    return n is ForStmt and n.isRange
+        and n.init.values[0].value
+            is not Literal
 
 changedIn(s):
-    expose(exposes(s))
-    ch <- changesIn(s)
+    here.open <- here.open
+        + givenAway(s, s)
+    ch <- []
+    for c in s.children:
+        if c /= s.init or isForVal(s):
+            ch <- ch + changesIn(c)
     here.paths <- [p
         for p in here.paths
-        if not spoiled(p, ch)]
-
-exposes(n):
-    out <- []
-    for c in n.children:
-        if c is ArrowFn or FnLit:
-            out <- out + shared(c, c)
-        else:
-            if c is PrefixExpr
-                    and c.op = "&"
-                    and bare(c.operand)
-                        /= none
-                    and not vouched(c):
-                out <- out
-                    + [bare(c.operand)]
-            out <- out + exposes(c)
-    return out
-
-lasting(ps, b):
-    ch <- changesIn(b)
-    return [p for p in ps
-        if not spoiled(p, ch)]
+        if p.root.name not in ch
+            and not (far(p)
+            and "." in ch)]
 ```
 
-The condition of a loop shows something for its body, [as in an `if`](loops.md#the-forms). The third part of `for a; c; p` runs behind the body, so for it only holds what the body leaves alone: `lasting`. In `for var p = first; p != None; p = p.next { }` the `p.next` is allowed, as long as the body does not assign to `p`.
+The first part of `for a; c; p`, and the `e` of `for x in e`, run once and before the first turn. They are no part of a turn, and the list has gone through them already when `changedIn` is called. The value of a `for val P = e` belongs to each turn.
 
 In a loop over `x in e` inside of the loop, the type of `e` is not known yet when this is asked, and it might be an iterator. It counts as one, unless a number or another literal is written there.
 
-`tests` uses `changesIn` as well. In `p != None && { p = None; true }` the right side undoes what the left one has shown.
+[The loop itself](loops.md#the-forms) then does what an `if` does: the condition shows something for the body if it is true, and for what comes behind the loop if it is false.
 
 ### Functions and defer
 
-The body of an arrow function runs at another time. So it begins with nothing narrowed, and what was known outside holds again behind it. The block of a `defer` is the same:
+The body of an arrow function runs at another time. So it begins with an empty list, and what was known outside holds again behind it. The block of a `defer` is the same.
 
-```pseudo | Around a body that runs at another time.
-setAside(e):
-    expose(shared(e, e))
-    before <- [here.paths, here.guards]
-    here.paths <- []
-    here.guards <- []
-    return before
+And such a body can assign to `p`: `val f = () => { p = None; };` and later `f()`. From where it is made on, every call may change `p`, although `p` is a name in the function. The same goes for `val q = &p;` and later `*q = None`. Such a variable is **given away**. It can still be narrowed, but it is far from then on: `if p != None { p.v }` is right, and `if p != None { save(); p.v }` is not.
 
-takeBack(before):
-    here.paths <- before[0]
-    here.guards <- before[1]
-```
+What gives a variable away is found in the tree, before anything inside is looked at. There are three ways, and a record `Open` for each finding, with the `name` and with `by`, the name of a method or `none`:
 
-And such a body can assign to `p`. From where it is made, every call may change `p`, although `p` is a name in the function: `val f = () => { p = None; };` and later `f()`. The same goes for `val q = &p;` and later `*q = None`. Such a name is **exposed**, and it is not narrowed again to the end of the declared function. `here.never` has these names.
+```pseudo | What the node n itself gives away. inside is true in a body that runs at another time.
+gift(n, inside):
+    if n is AssignStmt and inside:
+        return [Open(name: bare(t),
+                by: none)
+            for t in n.targets
+            if bare(t) /= none]
+    if n is PrefixExpr and n.op = "&"
+            and bare(n.operand) /= none
+            and not vouched(n):
+        return [Open(name:
+            bare(n.operand), by: none)]
+    if n is FieldExpr
+            and bare(n.base) /= none:
+        return [Open(name:
+            bare(n.base),
+            by: code(n.field))]
+    return []
 
-```pseudo | From here on the names ns can be changed from elsewhere. The second is called after &e has been looked at.
-expose(ns):
-    here.never <- here.never + ns
-    here.paths <- [p
-        for p in here.paths
-        if p.root.name not in ns]
-
-exposed(e):
-    if bare(e) /= none
-            and not vouched(e.parent):
-        expose([bare(e)])
+gives(t, name):
+    m <- lookup(t, name)
+    if m is Method: return m.method.mut
+    return addedChanges(t, name)
 
 vouched(a):
     c <- a.parent
@@ -358,36 +436,82 @@ vouched(a):
                 "unsafe.pointer"]
 ```
 
-```pseudo | The names of variables outside of f that the arrow function f assigns to, in it or in a function inside of it, or whose address it takes. ownIn says that f has declared the name before n.
-shared(n, f):
+The third way is a method with `&self`, which gets a pointer to what it is called on. An `impl` can [[add one to an Option => 2.17]], and `p.reset()` can then set `p` to `None`, or keep the pointer for later. Whether the method in `p.reset` is one of these depends on the type of `p`, which is not known when the tree is searched. So `by` keeps the name, and `far` asks `gives` once it matters. An address that goes into `unsafe.Pointer` does not count: whoever writes `unsafe` vouches for what happens there, and the runtime does this with variables that it goes on using.
+
+```pseudo | What the body f, which runs at another time, gives away of variables that it has not declared itself. n is f, or a node in it.
+changesOf(n, f):
     out <- []
     for c in n.children:
-        ns <- []
-        if c is AssignStmt:
-            ns <- [t for t in c.targets
-                if t is NameExpr]
-        if c is PrefixExpr and c.op = "&"
-                and bare(c.operand)
-                    /= none:
-            ns <- [c.operand]
-        out <- out + [bare(t)
-            for t in ns
-            if not ownIn(t, bare(t),
-                f)]
-        out <- out + shared(c, f)
+        out <- out + [o
+            for o in gift(c, true)
+            if not ownIn(c, o.name, f)]
+        out <- out + changesOf(c, f)
     return out
 
-ownIn(n, name, f):
-    if n = f: return false
-    return any(declares(c, name)
-            for c in n.parent.children
-            if c.start < n.start)
-        or ownIn(n.parent, name, f)
+givenAway(n, top):
+    out <- []
+    for c in n.children:
+        os <- gift(c, false)
+        if c is ArrowFn or FnLit:
+            os <- changesOf(c, c)
+        if mayIterate(c):
+            os <- changesOf(c.body, c.body)
+        out <- out + [o for o in os
+            if top = none or not
+                ownIn(c, o.name, top)]
+        out <- out + givenAway(c, top)
+    return out
 ```
 
-`setAside` calls `expose` before the body of the function is looked at, and `&e` calls `exposed`, in [`address`](../operands/changing.md#taking-an-address) after the line `x <- expr(v, h)`. A loop has to know it before: a function that is made at the end of the body can be called at the beginning of the next turn. So [`changedIn`](#loops) exposes what the loop exposes anywhere.
+```pseudo | Whether the name at the node n is one that f, a node around n, has declared before n.
+ownIn(n, name, f):
+    p <- n.parent
+    if n = f or p = none: return false
+    return any(c.start < n.start
+            and reigns(c, n, p)
+            and declares(c, name)
+        for c in p.children)
+        or ownIn(p, name, f)
 
-[`bare` and `declares`](../operands/changing.md#a-constant-that-is-pointed-to) are those of the page on changing. The names go by text, so another variable of the same name is not narrowed either. That is cautious, and hardly ever noticed. An address that goes into `unsafe.Pointer` does not count: whoever writes `unsafe` vouches for what happens there, and the runtime does this with variables that it goes on using.
+reigns(c, n, p):
+    if p is DeclareStmt: return false
+    if p is IfStmt and c = p.binding
+            and p.condition = none:
+        return n = p.then
+    return true
+```
+
+[`declares`](../operands/changing.md#a-constant-that-is-pointed-to) is that of the page on changing. `reigns` has two exceptions. In `val p = { p = None; 1 };` the inner `p` is still the older one. And the names of `if val Some(p) = v` are those of the first block only, not of the else and not of `v`.
+
+Three places use this. At the start of a function `begin` puts all findings with a `by` on `here.open`, and keeps everything in `here.all`. `changedIn` adds what the loop gives away anywhere, since a function that is made at the end of the body can be called at the beginning of the next turn. What is declared in the loop is left out, for the next turn has [a new variable](loops.md#what-is-gone-through). And arrow functions and `defer` have these two around them:
+
+```pseudo | Around a body that runs at another time: an arrow function, or the block of a defer. The last is called after &e has been looked at.
+setAside(e):
+    if e is not Block:
+        here.open <- here.open
+            + changesOf(e, e)
+    before <- [here.paths, here.open]
+    here.paths <- []
+    here.open <- here.open + here.all
+    return before
+
+takeBack(before):
+    here.paths <- before[0]
+    here.open <- before[1]
+
+exposed(e):
+    if bare(e) /= none
+            and not vouched(e.parent):
+        here.open <- here.open
+            + [Open(name: bare(e),
+                by: none)]
+```
+
+Inside such a body *everything* counts that the function gives away, even further down. For when it runs, all of it may have happened: a function `g` that is declared before this one can have been given a new value after it, and that changes `p`. The body of a loop over an iterator belongs to the findings for the same reason. It is a function too, and the iterator can call it while the arrow function is waiting for something.
+
+`exposed` is called in [`address`](../operands/changing.md#taking-an-address) after the line `x <- expr(v, h)`. A block of a `defer` gives nothing away for the statements around it, since they are done when it runs.
+
+Everything here goes by names and not by objects, for the search comes before the walk. So another variable of the same name is far as well. That is cautious, and hardly ever noticed.
 
 {{check stmts-says}}
 | In a function, `near` a parameter of the type `?*Pen` | What the checker says |
@@ -410,24 +534,42 @@ ownIn(n, name, f):
 
 `x is int` shows something else. `x` has the type `int | string`, and a value of it is larger than an `int`: it has [[a word that says which it is => 3.14]]. The same memory cannot be read with a smaller type. So the narrowed `x` is another variable. At the beginning of the block the `int` is taken out of the union and copied into it.
 
-```pseudo | The names that the condition c shows to be a member of their union, if it is true, each with the type.
-members1(c):
+```pseudo | The names that the condition c shows to be a member of their union, if it is true, each with the type. lasting leaves those of which the list ps still knows it.
+membersOf(c):
     if c is ParenExpr:
-        return members1(c.inner)
+        return membersOf(c.inner)
     if c is BinaryExpr and c.op = "&&":
-        return members1(c.lhs)
-            + members1(c.rhs)
-    if c is IsExpr
-            and c.value is NameExpr
-            and code(c.typ) /= "nil":
+        return membersOf(c.lhs)
+            + membersOf(c.rhs)
+    if memberOf(c) /= none:
         return [[code(c.value),
             typeOf(c.typ)]]
     return []
+
+memberOf(c):
+    if c is not IsExpr
+            or c.value is not NameExpr
+            or code(c.typ) = "nil":
+        return none
+    o <- findName(c.value)
+    if o = none: return none
+    return Path(key: code(c.value),
+        root: o, type: typeOf(c.typ),
+        copy: true)
+
+lasting(ms, ps):
+    return [m for m in ms
+        if any(p.copy and p.key = m[0]
+                and identical(p.type,
+                    m[1])
+            for p in ps)]
 ```
+
+Between the test and the copy something may still happen: `if u is int && change() { … }`, and `change` puts a `string` into `u`. The copy would be made of a value that is no `int` any more. So `ways` puts the test on [the list](#a-list-that-walks) as well, as a `Path` with `copy`, and what ends other paths ends it. The copy is made only if it is still there: that is `lasting`. Nothing else asks for these entries.
 
 `smaller(name, t)` enters a variable `name` with the type `t` into the innermost scope. It may be assigned to if the older one may. The checker writes the new object down with the node of the `if` or the `&&` that made it, in the table [[`implicits` => 2.18]]. In an arm of a `match` a type does the same for the name behind `match`: [[2.15]].
 
-Nothing has to end this kind of narrowing. What other code does to the older variable does not reach the copy. It goes the other way too: an assignment in the block changes the copy, and behind the block the older value is back. The program below prints 5 and then 1. Whoever has written `u = 5` will not expect it, and it is the price of the copy.
+Once the copy is made, nothing has to end this kind of narrowing. What other code does to the older variable does not reach the copy. It goes the other way too: an assignment in the block changes the copy, and behind the block the older value is back. The program below prints 5 and then 1. Whoever has written `u = 5` will not expect it, and it is the price of the copy.
 
 ```gloss
 import std.fmt;

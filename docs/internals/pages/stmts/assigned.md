@@ -90,7 +90,7 @@ after(s, set, f):
     if s is ReturnStmt or ContinueStmt:
         return f.all
     if s is BreakStmt:
-        leave1(s, set, f)
+        leaveWith(s, set, f)
         return f.all
     if s is VarDecl:
         return [v for v in set
@@ -149,6 +149,8 @@ A block that is an operand, an arm of a `match` in an expression, the body of an
 afterIf(s, set, f):
     if s.init /= none:
         set <- after(s.init, set, f)
+    else if clause(s, 0) /= none:
+        lookIn(clause(s, 0), set, f)
     if s.binding /= none:
         lookIn(s.binding, set, f)
     if s.condition /= none:
@@ -173,6 +175,8 @@ afterMatch(e, set, f):
 afterLoop(s, set, f):
     if s.init /= none:
         set <- after(s.init, set, f)
+    else if clause(s, 0) /= none:
+        lookIn(clause(s, 0), set, f)
     if s.condition /= none:
         lookIn(s.condition, set, f)
     x <- enterExit(s, f)
@@ -184,15 +188,13 @@ afterLoop(s, set, f):
     return set
 
 afterLabel(s, set, f):
-    if s.stmt is ForStmt:
-        return after(s.stmt, set, f)
     x <- enterExit(s, f)
     out <- after(s.stmt, set, f)
     drop(f)
     return both(out, x.set)
 
 enterExit(s, f):
-    x <- Flow(at: s, set: f.all)
+    x <- Exit(at: s, set: f.all)
     f.exits <- f.exits + [x]
     return x
 
@@ -200,18 +202,19 @@ drop(f):
     f.exits <- f.exits[
         :len(f.exits) - 1]
 
-leave1(b, set, f):
+leaveWith(b, set, f):
     for x in f.exits:
-        if b.label /= none
-                or aim(b, b) = x.at:
+        if x.at = aim(b, b):
             x.set <- both(x.set, set)
 ```
+
+What stands before the first `;` of a head may be an expression, `if show(r); c { }`, and is no part of `s.init` then. `clause(s, 0)` gives it.
 
 A loop with a condition may not run at all, so nothing that its body assigns counts behind it. The only way out of a loop without a condition is a `break`, and there every `break` brings its set along. They are collected in the record of the loop, which begins with all variables, for the case that there is no `break` at all.
 
 One round through the body is enough. A set only grows on the way through it, but for declarations inside, whose names are not seen at the top. So at the second round everything holds that held at the first.
 
-A `break` with a label is counted for every loop and label around it. That is more than needed and never wrong, since a smaller set refuses more.
+A `break` belongs to one record only, that of the statement that [`aim`](ends.md#out-of-a-loop) finds. For `break L` this is the statement with the label, also if a loop stands behind it. The loops inside are left as well, but nobody comes to what stands behind them on this way.
 
 `ends` in `afterAll` finds what no single case has: [a loop that is never left, `panic`, `todo`](ends.md).
 
