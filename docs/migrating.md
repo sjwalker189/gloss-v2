@@ -619,6 +619,10 @@ it says; each is an error now, or does what docs/reference.md says.
   `List<int>(...xs)`, is no such call, and takes one value. In an element, `<Div {x}>` and `<Div
   {...props}>` were ignored, whatever `x` was: write each attribute with
   its name; for a list of children write `{xs}`, not `{...xs}`.
+- **An operand before a block is evaluated once, and first.** In `(f() + 1) +
+  (if c { 10 } else { 20 })` `f` was called twice, and in `two(f(), match g()
+  { ... })` `g` was called before `f`. A program that counted on it, a random
+  number in each argument for instance, gives other results now.
 - New: a label may open the block of an `if Debug { rows: for ... }`, a
   variable may be named `spawn` before `in` and `is`, and the message of a
   `todo` may be a template with insertions.

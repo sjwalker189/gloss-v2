@@ -1,0 +1,521 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Chapters 4.10 and 4.12 against the compiler. The page that it writes of
+// a function has the function before the phis are placed and after every
+// pass, with the position of each block, which a dump leaves out. Here the
+// steps of the chapters are done with what was there before a pass, and
+// the result has to be what was there after it.
+
+import std.fmt;
+import std.fs;
+import std.sync;
+import std.text;
+
+fn init() {
+	areas.push(Area(
+		name: "phis",
+		directives: {"phis-steps": phisSteps, "phis-roots": phisRoots},
+		checks: {"phis-kinds": phisKinds, "phis-shapes": phisShapes, "phis-words": phisWords},
+		whole: [
+			Whole(name: "phis, placed twice", slow: true, run: phisPlaced),
+			Whole(name: "phis and passes on made functions", run: phisMade),
+			Whole(name: "copies, dead code and joined blocks", slow: true, run: phisCleaned),
+		],
+	));
+}
+
+// phisPhases is a function before the phis and after each pass, by name.
+// The last part says whether the places of the blocks are those: when a
+// pass changes nothing else, the compiler takes it for one that changes
+// nothing.
+fn phisPhases(s: *Site, program: string, name: string, machine: string) Result<List<(string, string, bool)>, string> {
+	val dir = fs.join(s.lab.dir, `phis-${name}-${machine.replace("/", "-")}`);
+	fs.mkdir(dir).mapErr(e => e.error())?;
+	_ = s.lab.compile(program, machine, [], [("GLOSS_SSAFUNC", name), ("GLOSS_SSADIR", dir)])?;
+	var out: List<(string, string, bool)> = [];
+	for e in fs.list(dir).collect().mapErr(e => e.error())? {
+		if !e.name.startsWith(`main.${name},`) {
+			continue;
+		}
+		val page = fs.readText(e.path).mapErr(e => e.error())?;
+		for l in page.split("\n") {
+			if !l.contains("ssa-start-block") {
+				continue;
+			}
+			// A column has the names of the passes before it that changed
+			// nothing, and last the one that it shows.
+			val names = regexOf(`<h2>([^<]*)`).findAll(l).map(m => m.groupAt(1).unwrap("").trim()).collect();
+			for i, t in names {
+				out.push((t, if i < len(names) - 1 { out[len(out) - 1].1 } else { phisPageText(name, l) }, len(names) == 1));
+			}
+		}
+	}
+	return if len(out) < 20 { Err(`${name}: the compiler wrote ${len(out)} passes of it`) } else { Ok(out) };
+}
+
+// phisPageText takes a function out of the page's HTML.
+fn phisPageText(name: string, html: string) string {
+	val out = &text.Builder();
+	out.add(name + " func()\n");
+	for piece in html.split(`<li class="ssa-`).skip(1) {
+		val sort, rest = piece.cut("\"").unwrap((piece, ""));
+		if !["start-block", "end-block"].contains(sort) && !sort.startsWith("long-value") {
+			continue;
+		}
+		// (Behind the last block stand the names.)
+		val s = regexOf(`<[^>]*>`).replace(rest.cut(if sort == "start-block" { "<button" } else { "</li>" }).map(c => c.0).unwrap(rest).replace("<s>", "-"), "").trimPrefix(">").replace("&lt;", "<").replace("&gt;", ">").replace("&#34;", "\"").replace("&#39;", "'").replace("&#8592;", "<-").replace("&#8594;", "->").replace("&amp;", "&");
+		if sort == "start-block" {
+			out.add("  " + s.trim() + "\n");
+		} else if sort == "end-block" {
+			// (The likely way is said before the position.)
+			val at = s.lastIndexOf(" (").unwrap(len(s));
+			val pos = s[at:].trim();
+			val known = regexOf(`^\([+-]?\d+\)$`).matches(pos);
+			out.add(`    ${if known { pos } else { "(?)" }} ${(if known { s[:at] } else { s }).trim()}` + "\n");
+		} else {
+			// v6 (13) = Arg <Shape> {s}
+			val v, more = s.trim().cut(" ").unwrap((s, ""));
+			val pos, what = more.cut(" ").unwrap((more, ""));
+			out.add(`    ${pos} ${v} ${what}${if sort.contains("dead-value") { " DEAD" } else { "" }}` + "\n");
+		}
+	}
+	return out.string();
+}
+
+// The variables. The page does not say what a block has set when it ends,
+// but which variables each value was. In the functions used here a value
+// is mostly given to one variable in the block where it is made, so the
+// last value of a block that was a variable is what the block leaves in
+// it. The others are given by hand: constants, which are all made in the
+// first block, a variable that gets the value of another, and the
+// temporaries of the compiler, which have no names.
+struct PhisSample {
+	program: string,
+	name: string,
+	hidden: List<(int, string, int)> = [], // a block, a variable, and the value that it has there
+}
+
+const phisSamples = List<PhisSample>([
+	PhisSample(program: "running/main.gl", name: "area", hidden: [(1, ".autotmp_7", 8)]),
+	PhisSample(program: "running/phis.gl", name: "size", hidden: [(1, "s", 8), (3, "s", 11)]),
+	PhisSample(program: "running/phis.gl", name: "digits"),
+	PhisSample(program: "running/phis.gl", name: "both", hidden: [(1, ".autotmp_3", 10), (3, ".autotmp_3", 12)]),
+	PhisSample(program: "running/phis.gl", name: "largest"),
+]);
+
+const phisArch = Map<string, string>({"linux/arm64": "ARM64", "linux/amd64": "AMD64"});
+
+fn phisOf(s: *Site, src: string, machine: string) Result<*PhistextFunc, string> {
+	val p = phistextRead(ssatextOps(s.root, phisArch[machine])?, src)?;
+	// (The entry may stand anywhere, and the memory of the start moves.)
+	val alone = p.f.order.filter(b => len(p.f.block(b).preds) == 0 && p.f.block(b).kind != "BlockInvalid").collect();
+	p.f.entry = alone.find(b => len(alone) == 1 || p.f.block(b).values.any(v => p.f.value(v).op == "InitMem")).okOr(`${p.f.name} has no entry`)?;
+	return Ok(p);
+}
+
+// phisBefore is a function before its phis are placed.
+fn phisBefore(s: *Site, x: PhisSample, machine: string) Result<(*PhistextFunc, *PhistextFunc), string> {
+	val all = phisPhases(s, x.program, x.name, machine)?;
+	val _, before, _ = all.find(p => p.0 == "before insert phis").okOr(`${x.name}: no function before the phis`)?;
+	val _, after, _ = all.find(p => p.0 == "start").okOr(`${x.name}: no function after the phis`)?;
+	val p = phisOf(s, before, machine)?;
+	val ops = p.f.ops;
+	val put = (b: int, x: string, v: int) => {
+		var m = p.defs.get(b).unwrap({});
+		if v > m.get(x).unwrap(0) {
+			m[x] = v;
+		}
+		p.defs[b] = m;
+	};
+	for l in before.split("\n") {
+		if !l.startsWith("    (") || !l.contains(") v") {
+			continue;
+		}
+		val v, names = ssatextValue(ops, l)?;
+		val b = p.f.value(v.id).block;
+		if v.op == "FwdRef" {
+			val own = v.aux.unwrap("").trimPrefix("{[] ").trimSuffix("}");
+			p.f.value(v.id).aux = Some(own);
+			for n in names {
+				val x = n.cut("[").map(c => c.0).unwrap(n);
+				if x != own {
+					put(b, x, v.id); // x = own
+				}
+			}
+			continue;
+		}
+		if p.memory(v.id) && v.typ.kind == "memory" {
+			put(b, "mem", v.id);
+		}
+		for n in names {
+			put(b, n.cut("[").map(c => c.0).unwrap(n), v.id);
+		}
+	}
+	for h in x.hidden {
+		var m = p.defs.get(h.0).unwrap({});
+		m[h.1] = h.2;
+		p.defs[h.0] = m;
+	}
+	return Ok((p, phisOf(s, after, machine)?));
+}
+
+// phisLinesOf is a function as lines that can be compared whatever the
+// order of its lists is, and whatever number a new value got: that number
+// is replaced by what the value is. old has the numbers from before.
+fn phisLinesOf(p: *PhistextFunc, old: *PhistextFunc, places: bool) List<string> {
+	val f = &p.f;
+	var named: fn(int, int) string = (v, deep) => "";
+	named = (v, deep) => {
+		if old.f.values.get(v).isSome() || deep > 4 {
+			return `v${v}`;
+		}
+		val x = f.value(v);
+		return `(${x.op} ${ssatextAux(f.ops, x)} ${text.join(x.args.map(a => named(a, deep + 1)), " ")})`;
+	};
+	var block: fn(int) string = b => {
+		if old.f.blocks.get(b).isSome() {
+			return `b${b}`;
+		}
+		return `(on ${text.join(f.block(b).preds.map(e => `b${e.b}.${e.i}`).collect().sortedBy(text.compare), " ")})`;
+	};
+	var out: List<string> = [];
+	for id in f.order {
+		val b = f.block(id);
+		out.push(`${block(id)} from ${text.join(b.preds.map(e => block(e.b)), " ")}`);
+		for v in b.values {
+			val x = f.value(v);
+			out.push(`${block(id)}: ${if places && x.op != "Phi" { p.place(v).string() } else { "" }} ${named(v, 0)} = ${x.op} <${x.typ.text}>${ssatextAux(f.ops, x)} ${text.join(x.args.map(a => named(a, 0)), " ")}${if x.home == "" { "" } else { " : " + x.home }}`);
+		}
+		out.push(`${block(id)}: ${if places { p.placeOf(id).string() } else { "" }} ${b.kind} ${text.join(b.controls.map(c => named(c, 0)), " ")} to ${text.join(b.succs.map(e => block(e.b)), " ")} ${b.likely}`);
+	}
+	return out.sortedBy(text.compare);
+}
+
+fn phisCompare(what: string, got: *PhistextFunc, want: *PhistextFunc, old: *PhistextFunc, places: bool) ?string { differ(what, phisLinesOf(got, old, places), phisLinesOf(want, old, places)).first() }
+
+// phisMany is a program with a function of more than 500 blocks, for
+// which the compiler takes the other algorithm.
+fn phisMany(s: *Site) Result<string, string> {
+	val out = &text.Builder();
+	out.add("import std.fmt;\n\n@noinline\nfn many(n: int) int {\n\tvar s = 0;\n\tvar t = n;\n");
+	for i in 90 {
+		out.add(fmt.sprintf("\tif n > %d {\n\t\ts = s + %d;\n\t\tfor t > %d {\n\t\t\tt = t - %d;\n\t\t}\n\t}\n", i, i + 3, i * 7, i + 1));
+	}
+	out.add("\ts + t\n}\n\nfn main() { fmt.println(many(5)); }\n");
+	val file = fs.join(s.lab.dir, "phismany.gl");
+	fs.write(file, out.string()).mapErr(e => e.error())?;
+	return Ok(file);
+}
+
+fn phisPlaced(s: *Site) Result<List<string>, string> {
+	var asked: List<(PhisSample, string)> = [];
+	for m in ["linux/arm64", "linux/amd64"] {
+		for x in phisSamples {
+			asked.push((x, m));
+		}
+	}
+	asked.push((PhisSample(program: phisMany(s)?, name: "many"), "linux/arm64"));
+	val out = sync.mapAll(asked, a => Ok<List<string>, string>(match phisPlacedOne(s, a.0, a.1) {
+		Ok(l) => l,
+		Err(e) => [`${a.0.name} for ${a.1}: ${e}`],
+	}))?;
+	return Ok(out.flatMap(l => l).collect());
+}
+
+fn phisPlacedOne(s: *Site, x: PhisSample, machine: string) Result<List<string>, string> {
+	val p, want = phisBefore(s, x, machine)?;
+	val large = len(p.f.order) > 500;
+	if large != (x.name == "many") {
+		return Err(`it has ${len(p.f.order)} blocks`);
+	}
+	// Both algorithms, and the compiler's answer is that of one.
+	val q, _ = phisBefore(s, x, machine)?;
+	val old, _ = phisBefore(s, x, machine)?;
+	phisplaceSimple(p)?;
+	phisplaceLarge(q)?;
+	var wrong = phisCompare(`the phis of ${x.name} for ${machine}`, if large { q } else { p }, want, old, false).map(d => [d]).unwrap([]);
+	// What is left of both, once it is cleaned, are the same phis.
+	phiscleanDead(p);
+	phiscleanDead(q);
+	val count = (p: *PhistextFunc) => text.join(p.f.order.map(b => `b${b}: ${len(p.f.block(b).values.filter(v => p.f.value(v).op == "Phi").collect())}`), ", ");
+	if count(p) != count(q) {
+		wrong.push(`${x.name} for ${machine}: the two algorithms leave different phis: ${count(p)}, and ${count(q)}`);
+	}
+	return Ok(wrong);
+}
+
+// The passes, and the steps that are theirs.
+const phisSteps_ = Map<string, string>({
+	"number lines": "number lines",
+	"early phielim and copyelim": "copyelim",
+	"early deadcode": "deadcode",
+	"short circuit": "short circuit",
+	"pre-opt deadcode": "deadcode",
+	"zero arg cse": "zero arg cse",
+	"opt deadcode": "deadcode",
+	"gcse deadcode": "deadcode",
+	"early fuse": "early fuse",
+	"generic deadcode": "deadcode",
+	"late fuse": "late fuse",
+	"lowered deadcode for cse": "deadcode",
+	"lowered deadcode": "deadcode",
+	"late phielim and copyelim": "copyelim",
+	"late deadcode": "deadcode",
+	"critical": "critical",
+	"trim": "trim",
+});
+
+fn phisCleaned(s: *Site) Result<List<string>, string> {
+	var asked: List<(string, string, string)> = [];
+	for m in ["linux/arm64", "linux/amd64"] {
+		for f in ["area", "main"] {
+			asked.push(("running/main.gl", f, m));
+		}
+		for f in ["size", "digits", "both", "digit", "even", "outside", "kind", "sure", "first", "largest", "down", "last"] {
+			asked.push(("running/phis.gl", f, m));
+		}
+	}
+	val all = sync.mapAll(asked, a => Ok<(List<string>, List<string>), string>(match phisCleanedOne(s, a) {
+		Ok(x) => x,
+		Err(e) => ([`${a.1} for ${a.2}: ${e}`], []),
+	}))?;
+	var wrong = all.flatMap(x => x.0).collect();
+	for pass in phisSteps_.keys().collect().sortedBy(text.compare) {
+		if !all.any(x => x.1.contains(pass)) && !["late phielim and copyelim", "late deadcode", "lowered deadcode"].contains(pass) {
+			wrong.push(`the pass ${pass} changes none of the functions: it is not tested`);
+		}
+	}
+	return Ok(wrong);
+}
+
+// phisCleanedOne gives what is wrong, and the passes that changed the
+// function.
+fn phisCleanedOne(s: *Site, a: (string, string, string)) Result<(List<string>, List<string>), string> {
+	val phases = phisPhases(s, a.0, a.1, a.2)?;
+	var wrong: List<string> = [];
+	var changed: List<string> = [];
+	for i in rangeOf(1, len(phases)) {
+		val how = match phisSteps_.get(phases[i].0) {
+			Some(h) => h,
+			None => continue,
+		};
+		val p, old, want = phisOf(s, phases[i - 1].1, a.2)?, phisOf(s, phases[i - 1].1, a.2)?, phisOf(s, phases[i].1, a.2)?;
+		// Where the text does not say whether an operation is in the
+		// table of constants, it is taken to be.
+		for v in p.f.block(p.f.entry).values {
+			if p.f.value(v).op == "ConstBool" && p.kindOf(v).text == "bool" && !p.constants.any(c => p.f.value(c).auxInt == p.f.value(v).auxInt) {
+				p.constants.push(v);
+			}
+		}
+		p.f.scheduled = how == "trim";
+		p.f.allocated = how == "trim";
+		p.asRead = true;
+		phisjoinPass(p, how)?;
+		// The page does not say from which file a line is, so with
+		// code of other functions the marks are not compared.
+		val alone = !old.f.values.values().any(v => v.op == "InlMark");
+		if val Some(d) = phisCompare(`${phases[i].0} of ${a.1} for ${a.2}`, p, want, old, alone && phases[i].2 && phases[i - 1].2) {
+			wrong.push(d);
+		}
+		if phases[i].1 != phases[i - 1].1 {
+			changed.push(phases[i].0);
+		}
+	}
+	return Ok((wrong, changed));
+}
+
+// {{phis-steps FUNC | CAPTION}}: what the simple algorithm does with each
+// read, in its order.
+fn phisSteps(s: *Site, args: string) Shown {
+	val name, caption = args.cut(" | ").unwrap((args, ""));
+	val x = match phisSamples.find(x => x.name == name.trim()) {
+		Some(x) => x,
+		None => return s.bad(`phis-steps: no sample ${name}`),
+	};
+	val p = match phisBefore(s, x, "linux/arm64") {
+		Ok(b) => b.0,
+		Err(e) => return s.bad(`phis-steps: ${e}`),
+	};
+	if val Err(e) = phisplaceSimple(p) {
+		return s.bad(`phis-steps: ${e}`);
+	}
+	return s.captioned("listing", [plainTable(["read", "in", "of", "at the end of the ways in", "becomes"], p.steps, [0, 1, 2, 3, 4], "tokens", "The reads, in the order in which they are resolved")], caption);
+}
+
+// {{phis-roots FUNC VARIABLE | CAPTION}}: what the other algorithm does
+// for one variable.
+fn phisRoots(s: *Site, args: string) Shown {
+	val what, caption = args.cut(" | ").unwrap((args, ""));
+	val name, variable = what.cut(" ").unwrap((what, ""));
+	val x = match phisSamples.find(x => x.name == name.trim()) {
+		Some(x) => x,
+		None => return s.bad(`phis-roots: no sample ${name}`),
+	};
+	val p = match phisBefore(s, x, "linux/arm64") {
+		Ok(b) => b.0,
+		Err(e) => return s.bad(`phis-roots: ${e}`),
+	};
+	if val Err(e) = phisplaceLarge(p) {
+		return s.bad(`phis-roots: ${e}`);
+	}
+	val rows = p.steps.filter(r => r[0] == variable.trim()).map(r => r[1:]).collect();
+	if len(rows) == 0 {
+		return s.bad(`phis-roots: ${name} has no phi of ${variable}`);
+	}
+	return s.captioned("listing", [plainTable(["taken", "depth", "blocks walked", "edges that leave", "phi in"], rows, [0, 2, 3, 4], "tokens", "The blocks that set the variable, the deepest first")], caption);
+}
+
+// {{check phis-poor}}: the operations of a table are those of a list in
+// the source.
+fn phisWords(s: *Site, t: Checked) Result<List<string>, string> {
+	val file, name, mine = match t.args.trim() {
+		"poor" => ("compiler/lib/backend/ssa/numberlines.gl", "isPoorStatementOp", phiscleanPoor),
+		"nomark" => ("compiler/lib/backend/ssa/numberlines.gl", "notStmtBoundary", phistextNoMark),
+		"divides" => ("compiler/lib/backend/ssa/branchelim.gl", "isDivMod", phisjoinDivides),
+		_ => return Err(`phis-words ${t.args}: no such list`),
+	};
+	val src = sourceOf(s.root, file)?;
+	val _, rest = src.cut(`fn ${name}(op: Op) bool {`).okOr(`${file} has no ${name}`)?;
+	val body, _ = rest.cut("=> {").okOr(name)?;
+	val want = regexOf(`op[A-Z]\w*`).findAll(body).map(m => m.groupAt(0).unwrap("").trimPrefix("op")).collect().sortedBy(text.compare);
+	var there: List<string> = [];
+	for r in t.table.rows {
+		for c in r {
+			there.push(...codeOf(c));
+		}
+	}
+	there = there.sortedBy(text.compare);
+	return Ok(differ(`the table of ${name}`, there, want).concat(differ(`the generator's list of ${name}`, mine.sortedBy(text.compare), want)));
+}
+
+// The changes of blocks, as the page calls them, and as the source does.
+const phisChanges = List<(string, string)>([
+	("empty if", "fuseTypeIf"),
+	("range", "fuseTypeIntInRange"),
+	("one bit", "fuseTypeSingleBitDifference"),
+	("not a number", "fuseTypeNanCheck"),
+	("plain", "fuseTypePlain"),
+	("known", "fuseTypeShortCircuit"),
+]);
+
+// {{check phis-kinds}}: what each pass asks the loop for, in the order in
+// which the loop tries it.
+fn phisKinds(s: *Site, t: Checked) Result<List<string>, string> {
+	val dir = "compiler/lib/backend/ssa/";
+	val fuse = sourceOf(s.root, dir + "fuse.gl")?;
+	val all = fuse + sourceOf(s.root, dir + "shortcircuit.gl")?;
+	val _, loop = fuse.cut("fn fuse(f: *Func, typ: FuseType) {").okOr("fuse.gl has no fuse")?;
+	val tried = regexOf(`if typ & (\w+) != 0`).findAll(loop).map(m => m.groupAt(1).unwrap("")).filter(n => n != "fuseTypeBranchRedirect").collect();
+	if len(differ("", tried, phisChanges.map(c => c.1).collect())) > 0 {
+		return Ok([`the loop of fuse tries ${text.join(tried, ", ")}`]);
+	}
+	var wrong: List<string> = [];
+	for name, f in Map<string, string>({"short circuit": "shortcircuit", "early fuse": "fuseEarly", "late fuse": "fuseLate"}) {
+		val _, body = all.cut(`fn ${f}(f: *Func) {`).okOr(`the source has no ${f}`)?;
+		val asked = regexOf(`fuse\(f, ([^)]*)\)`).find(body).andThen(m => m.groupAt(1)).okOr(f)?;
+		val want = phisChanges.filter(c => asked.split("|").any(w => w.trim() == c.1)).map(c => c.0).collect();
+		val got = t.table.rows.find(r => codeOf(r[0]).contains(name)).map(r => codeOf(r[1])).unwrap([]);
+		wrong.push(...differ(`the changes of ${name}`, got, want));
+	}
+	return Ok(wrong.sortedBy(text.compare));
+}
+
+// A PhisCase is a function made at random, with what the compiler's own
+// pass made of it.
+struct PhisCase {
+	machine: string,
+	pass: string,
+	name: string,
+	before: string,
+	after: string,
+}
+
+fn phisCases() Result<List<PhisCase>, string> {
+	val src = fs.readText("running/phis-cases.txt").mapErr(e => e.error())?;
+	var out: List<PhisCase> = [];
+	for c in src.split("\n=== ").skip(1) {
+		val head, rest = c.cut("\n").okOr("a case without a text")?;
+		val machine, more = head.cut(" ").okOr(head)?;
+		val pass, _ = more.cutLast(" ").okOr(head)?;
+		val before, after = rest.cut("--- after\n").okOr(head)?;
+		out.push(PhisCase(machine: machine.toUpper(), pass: pass, name: head, before: before, after: after));
+	}
+	return Ok(out);
+}
+
+fn phisMade(s: *Site) Result<List<string>, string> {
+	val cases = phisCases()?;
+	if len(cases) < 90 {
+		return Err(`only ${len(cases)} made functions`);
+	}
+	// (The lines about types have an order that means nothing.)
+	val clean = (t: string) => t.split("\n").filter(l => l != "" && !l.startsWith("type ")).collect();
+	var wrong: List<string> = [];
+	for c in cases {
+		val p = phistextRead(ssatextOps(s.root, c.machine)?, c.before)?;
+		phisjoinPass(p, c.pass)?;
+		val got, want = clean(phistextWrite(p)), clean(c.after);
+		for i in max(len(got), len(want)) {
+			val g, w = got.get(i).unwrap("nothing"), want.get(i).unwrap("nothing");
+			if g != w {
+				wrong.push(`the made function ${c.name}, line ${i + 1}: the compiler has ${w.trim()}, and the page ${g.trim()}`);
+				break;
+			}
+		}
+	}
+	return Ok(wrong);
+}
+
+// {{check phis-shapes}}: the shapes in which the other phis of a block can
+// be repaired. The words of the table are read as conditions, and give the
+// same shape as the steps of the page for every branch of the made
+// functions.
+fn phisShapes(s: *Site, t: Checked) Result<List<string>, string> {
+	val holds = (p: *PhistextFunc, words: string, x: int, t: int, u: int) => {
+		val b = p.f.block(x);
+		val next = b.succs.first().map(e => e.b).unwrap(0);
+		val behind = p.f.block(t).succs.first().map(e => e.b).unwrap(0);
+		return words.split(", ").all(w => match w.trim() {
+			"one way in" => len(b.preds) == 1,
+			"two ways in" => len(b.preds) == 2,
+			"one out" => len(b.succs) == 1,
+			"none out" => len(b.succs) == 0,
+			"to m" => len(p.f.block(next).preds) == 2,
+			"to u" => next == u,
+			"flows to m" => len(p.f.block(t).succs) == 1 && phisjoinFlows(p, u, behind).isSome(),
+			"flows to t" => phisjoinFlows(p, u, t).isSome(),
+			_ => false,
+		});
+	};
+	var met: Map<string, int> = {};
+	var wrong: List<string> = [];
+	for c in phisCases()? {
+		val p = phistextRead(ssatextOps(s.root, c.machine)?, c.before)?;
+		for b in p.f.order {
+			val x = p.f.block(b);
+			if x.kind != "If" || len(x.preds) != 2 {
+				continue;
+			}
+			for way in 2 {
+				val t_, u = x.succs[way].b, x.succs[1 - way].b;
+				val near = x.preds.any(e => e.b == t_ || e.b == u);
+				val name = if near { "none" } else { t.table.rows.find(r => holds(p, r[1].replace("`", ""), t_, t_, u) && holds(p, r[2].replace("`", ""), u, t_, u)).map(r => codeOf(r[0])[0]).unwrap("none") };
+				val steps = phisjoinPlan(p, b, way);
+				met[name] = met.get(name).unwrap(0) + 1;
+				if name != steps {
+					wrong.push(`${c.name}, b${b}: by the table the shape is ${name}, by the steps ${steps}`);
+				}
+			}
+		}
+	}
+	for r in t.table.rows {
+		if met.get(codeOf(r[0])[0]).unwrap(0) < 2 {
+			wrong.push(`the made functions have the shape ${codeOf(r[0])[0]} less than twice`);
+		}
+	}
+	return Ok(wrong);
+}

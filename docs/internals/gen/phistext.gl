@@ -1,0 +1,330 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The functions of chapters 4.10 and 4.12: those of gen/ssatext.gl, with
+// what these chapters need beside: the position of every value and block,
+// the variables that are not resolved yet, and the types that hold nothing.
+
+import std.fmt;
+import std.text;
+
+// A PhistextPos is a position: a line of a file. The copy of a function that
+// was put in the place of a call is a file of its own here: file is the
+// number of that copy, or -1. mark is 1 where a debugger may stop, -1
+// where it may not, 0 where nobody has decided.
+struct PhistextPos {
+	line: int = 0,
+	file: int = -1,
+	mark: int = -1,
+}
+
+const phistextNowhere = PhistextPos();
+
+impl PhistextPos {
+	fn sameLine(self, q: PhistextPos) bool { self.line == q.line && self.file == q.file }
+
+	fn marked(self, mark: int) PhistextPos { if self == phistextNowhere { self } else { PhistextPos(...self, mark: mark) } }
+
+	fn string(self) string {
+		val at = if self.file >= 0 { `@${self.file}` } else { "" };
+		return if self.line == 0 { `(?${at})` } else { `(${if self.mark > 0 { "+" } else if self.mark < 0 { "-" } else { "" }}${self.line}${at})` };
+	}
+}
+
+fn phistextPosOf(s: string) PhistextPos {
+	val line, at = s.cut("@").unwrap((s, ""));
+	val file = int.parse(at).unwrap(-1);
+	if line == "?" {
+		return if file < 0 { phistextNowhere } else { PhistextPos(line: 0, file: file, mark: 0) };
+	}
+	return PhistextPos(line: int.parse(line.trimPrefix("+").trimPrefix("-")).unwrap(0), file: file, mark: if line.startsWith("+") { 1 } else if line.startsWith("-") { -1 } else { 0 });
+}
+
+struct PhistextFunc {
+	f: SsatextFunc,
+	pos: Map<int, PhistextPos> = {}, // of each value
+	at: Map<int, PhistextPos> = {}, // of each block
+	empty: Map<string, bool> = {}, // structs and arrays that hold nothing
+	bools: Map<string, bool> = {"bool": true}, // types that are bools
+	constants: List<int> = [], // the bools in the table of constants
+	defs: Map<int, Map<string, int>> = {}, // for each block the variables that it sets, with the values at its end
+	starts: Map<int, PhistextPos> = {}, // the first position of a block
+	lastBlock: int = 0,
+	asRead: bool = false, // which marks of copied code count is what the text says
+	steps: List<List<string>> = [], // what the algorithms of 4.10 have done, for a figure
+	tail: List<string> = [], // lines that are written as they were read
+}
+
+// phistextRead reads a function in the form that the oracle has too: a dump
+// with the position of each block, and lines at the end for the rest.
+fn phistextRead(ops: *SsatextOps, src: string) Result<*PhistextFunc, string> {
+	val ls = src.split("\n").filter(l => l != "").collect();
+	val head = ssatextUntil(ls[0], 0, c => c == ' ');
+	val p = &PhistextFunc(f: SsatextFunc(name: ls[0][:head], typ: ls[0][min(head + 1, len(ls[0])):], ops: ops, loops: false));
+	val f = &p.f;
+	var from: Map<int, List<int>> = {};
+	var to: Map<int, List<int>> = {};
+	var crossed: List<List<int>> = [];
+	var b = &SsatextBlock(id: 0);
+	var entry = 0;
+	for s in ls[1:] {
+		var l = SsatextLine(s: s);
+		if l.take("  b") {
+			b = &SsatextBlock(id: l.number());
+			_ = l.take(":");
+			var ways: List<int> = [];
+			if l.take(" <-") {
+				for l.take(" b") {
+					ways.push(l.number());
+				}
+			}
+			from[b.id] = ways;
+			f.order.push(b.id);
+			f.blocks[b.id] = b;
+			p.lastBlock = max(p.lastBlock, b.id);
+		} else if s.startsWith("    (") {
+			val at = l.at + 5;
+			val end = ssatextUntil(s, at, c => c == ')');
+			val pos = phistextPosOf(s[at:end]);
+			if s[end:].startsWith(") v") {
+				val v, _ = ssatextValue(ops, s).mapErr(e => `${f.name}: ${s}: ${e}`)?;
+				v.block = b.id;
+				b.values.push(v.id);
+				f.values[v.id] = v;
+				f.lastValue = max(f.lastValue, v.id);
+				f.allocated = f.allocated || v.home != "";
+				p.pos[v.id] = pos;
+				continue;
+			}
+			p.at[b.id] = pos;
+			l.at = end + 2;
+			b.kind = l.upTo(" ");
+			if l.take(" {") {
+				b.aux = Some(l.upTo("}"));
+				_ = l.take("}");
+			}
+			if l.take(" [") {
+				b.auxInt = i64.parse(l.upTo("]")).unwrap(0);
+				_ = l.take("]");
+			}
+			for l.take(" v") {
+				b.controls.push(l.number());
+			}
+			var ways: List<int> = [];
+			if l.take(" ->") {
+				for l.take(" b") {
+					ways.push(l.number());
+				}
+			}
+			to[b.id] = ways;
+			b.likely = if l.take(" (likely)") { 1 } else if l.take(" (unlikely)") { -1 } else { 0 };
+		} else if l.take("name ") {
+			val slot = l.upTo(":");
+			_ = l.take(": [");
+			f.names.push(SsatextName(slot: slot, values: l.rest().trimSuffix("]").words().map(w => int.parse(w[1:]).unwrap(-1)).collect()));
+		} else if l.take("type ") {
+			val t = l.upTo(":");
+			if l.take(": empty") {
+				p.empty[t] = true;
+			} else {
+				p.bools[t] = true;
+			}
+			p.tail.push(s);
+		} else if l.take("entry b") {
+			entry = l.number();
+		} else if l.take("constants") {
+			for l.take(" v") {
+				p.constants.push(l.number());
+			}
+		} else if l.take("last v") {
+			f.lastValue = l.number();
+			_ = l.take(" b");
+			p.lastBlock = l.number();
+		} else if l.take("free") {
+			for w in l.rest().words() {
+				val n = int.parse(w[1:]).unwrap(0);
+				if w[0] == 'v' {
+					f.freeValues.push(n);
+				} else {
+					f.freeBlocks.push(n);
+				}
+			}
+		} else if s == "scheduled" {
+			f.scheduled = true;
+			f.allocated = true;
+		} else if l.take("edge b") {
+			var n = [l.number()];
+			for l.take(".") || l.take(" b") {
+				n.push(l.number());
+			}
+			crossed.push(n);
+		} else if l.take("def b") {
+			val b = l.number();
+			_ = l.take(" ");
+			val x = l.upTo(" ");
+			_ = l.take(" v");
+			var m = p.defs.get(b).unwrap({});
+			m[x] = l.number();
+			p.defs[b] = m;
+		} else if l.take("start b") {
+			val b = l.number();
+			_ = l.take(" (");
+			p.starts[b] = phistextPosOf(l.upTo(")"));
+		} else {
+			return Err(`${f.name}: ${s}: what is this?`);
+		}
+	}
+	f.entry = if entry == 0 { f.order[0] } else { entry };
+	// The edges: those with a line of their own, and the n-th way out from
+	// b to c is the n-th way in that c has from b.
+	for id in f.order {
+		f.block(id).preds = from.get(id).unwrap([]).map(_ => SsatextEdge(b: -1, i: -1)).collect();
+		f.block(id).succs = to.get(id).unwrap([]).map(_ => SsatextEdge(b: -1, i: -1)).collect();
+	}
+	for n in crossed {
+		f.block(n[0]).succs[n[1]] = SsatextEdge(b: n[2], i: n[3]);
+		f.block(n[2]).preds[n[3]] = SsatextEdge(b: n[0], i: n[1]);
+	}
+	for id in f.order {
+		for i, c in to.get(id).unwrap([]) {
+			if f.block(id).succs[i].b >= 0 {
+				continue;
+			}
+			val ways = from.get(c).okOr(`${f.name}: there is no b${c}`)?;
+			val j = rangeOf(0, len(ways)).find(j => ways[j] == id && f.block(c).preds[j].b < 0).okOr(`${f.name}: b${id} leads to b${c}, which does not say so`)?;
+			f.block(id).succs[i] = SsatextEdge(b: c, i: j);
+			f.block(c).preds[j] = SsatextEdge(b: id, i: i);
+		}
+	}
+	ssatextCount(f);
+	return Ok(p);
+}
+
+fn phistextWrite(p: *PhistextFunc) string {
+	val f = &p.f;
+	val out = &text.Builder();
+	out.add(`${f.name} ${f.typ}` + "\n");
+	var crossed: List<string> = [];
+	var typed: Map<string, bool> = {};
+	for id in f.order {
+		val b = f.block(id);
+		out.add(`  b${id}:` + if len(b.preds) > 0 { " <-" + text.join(b.preds.map(e => ` b${e.b}`), "") + "\n" } else { "\n" });
+		for v in b.values {
+			val x = f.value(v);
+			typed[x.typ.text] = true;
+			out.add(`    ${p.pos.get(v).unwrap(phistextNowhere).string()} ${ssatextLong(f, x, {})}` + "\n");
+		}
+		out.add(`    ${p.at.get(id).unwrap(phistextNowhere).string()} ${ssatextEnd(b)[4:]}` + "\n");
+		for i, e in b.succs {
+			val before = len(b.succs[:i].filter(o => o.b == e.b).collect());
+			val ways = rangeOf(0, len(f.block(e.b).preds)).filter(j => f.block(e.b).preds[j].b == id).collect();
+			if before >= len(ways) || ways[before] != e.i {
+				crossed.push(`edge b${id}.${i} b${e.b}.${e.i}`);
+			}
+		}
+	}
+	for n in f.names {
+		out.add(`name ${n.slot}: [${text.join(n.values.map(v => `v${v}`), " ")}]` + "\n");
+	}
+	for l in p.tail {
+		// (Only the types that some value still has.)
+		if typed.get(l[5:].cutLast(": ").map(c => c.0).unwrap("")).isSome() {
+			out.add(l + "\n");
+		}
+	}
+	for l in crossed {
+		out.add(l + "\n");
+	}
+	if f.order[0] != f.entry {
+		out.add(`entry b${f.entry}` + "\n");
+	}
+	val held = f.order.flatMap(b => f.block(b).values).filter(v => p.constants.contains(v)).collect();
+	if len(held) > 0 {
+		out.add("constants" + text.join(held.map(v => ` v${v}`), "") + "\n");
+	}
+	out.add(`last v${f.lastValue} b${p.lastBlock}` + "\n");
+	if len(f.freeValues) + len(f.freeBlocks) > 0 {
+		out.add("free" + text.join(f.freeValues.map(v => ` v${v}`), "") + text.join(f.freeBlocks.map(b => ` b${b}`), "") + "\n");
+	}
+	if f.scheduled {
+		out.add("scheduled\n");
+	}
+	return out.string();
+}
+
+// The operations of chapter 4.2, with a position.
+impl PhistextFunc {
+	fn place(self, v: int) PhistextPos { self.pos.get(v).unwrap(phistextNowhere) }
+
+	fn placeOf(self, b: int) PhistextPos { self.at.get(b).unwrap(phistextNowhere) }
+
+	fn newValue(&self, b: int, op: string, typ: SsatextType, pos: PhistextPos) int {
+		val v = self.f.newValue(b, op, typ, []);
+		self.pos[v] = if phistextNoMark.contains(op) { pos.marked(-1) } else { pos };
+		return v;
+	}
+
+	fn addArg(self, v: int, w: int) {
+		self.f.value(v).args.push(w);
+		self.f.use(w, 1);
+	}
+
+	fn newBlock(&self, pos: PhistextPos) int {
+		var id = 0;
+		if len(self.f.freeBlocks) > 0 {
+			id = self.f.freeBlocks[0];
+			self.f.freeBlocks = self.f.freeBlocks[1:];
+		} else {
+			self.lastBlock++;
+			id = self.lastBlock;
+		}
+		self.f.blocks[id] = &SsatextBlock(id: id, kind: "Plain");
+		self.at[id] = pos;
+		self.f.order.push(id);
+		return id;
+	}
+
+	// reset is chapter 4.2's, which takes a constant out of its table.
+	fn reset(&self, v: int, op: string) {
+		self.constants = self.constants.filter(c => c != v).collect();
+		self.f.reset(v, op);
+	}
+
+	fn constBool(&self, x: bool) int {
+		val n: i64 = if x { 1 } else { 0 };
+		for c in self.constants {
+			val v = self.f.value(c);
+			if v.auxInt == n && v.typ.text == "bool" {
+				return c;
+			}
+		}
+		val v = self.newValue(self.f.entry, "ConstBool", ssatextTyped("bool", ""), phistextNowhere);
+		self.f.value(v).auxInt = n;
+		self.constants.push(v);
+		return v;
+	}
+
+	// moveTo moves a value to the end of another block. The last value of
+	// its own block takes its place there.
+	fn moveTo(self, v: int, b: int) {
+		val from = self.f.block(self.f.value(v).block);
+		if from.id == b {
+			return;
+		}
+		val i = from.values.indexOf(v).unwrap(0);
+		self.f.value(v).block = b;
+		self.f.block(b).values.push(v);
+		from.values[i] = from.values[len(from.values) - 1];
+		from.values = from.values[:len(from.values) - 1];
+	}
+
+	fn kindOf(self, v: int) SsatextType { self.f.value(v).typ }
+
+	fn memory(self, v: int) bool { ssacheckMemory(self.kindOf(v)) }
+}
+
+// The operations that never begin a statement.
+const phistextNoMark = ["Copy", "Phi", "VarDef", "VarLive", "Unknown", "FwdRef", "Arg", "ArgIntReg", "ArgFloatReg"];

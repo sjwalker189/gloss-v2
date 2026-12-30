@@ -21,6 +21,8 @@ A chapter teaches how a table is made and read, and a reference page has all of 
 | Which text has this message about a statement, and what does this word of the pseudocode on statements give? | [Messages and words of statements](ref/stmts-messages.md) |
 | Which step of the checker says it, and what does the checker keep between two steps? | [Which step says what](ref/check-steps.md) |
 | How was this written before 2027, and what is said of it now? | [Older forms, and words out of place](ref/older-forms.md) |
+| What is said of a wrong import, type or declaration, and under which name do the steps of 2.7 and 2.8 have it? | [Messages of declarations](ref/declaration-messages.md) |
+| Where does the compiler work out a declaration otherwise than these steps? | [Faults with declarations](ref/declaration-faults.md) |
 | What does this `@name` or `#name` do, and where may it stand? | [Attributes and # forms](ref/attributes.md) |
 | Why may one package do what another may not? | [Rules by path](ref/path-rules.md) |
 

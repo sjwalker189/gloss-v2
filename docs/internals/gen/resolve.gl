@@ -1,0 +1,584 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+import std.cmd.glossc.check;
+import std.cmd.glossc.importer;
+import std.cmd.glossc.types;
+import std.fmt;
+import std.fs;
+import std.io;
+import std.os;
+import std.text;
+
+fn init() {
+	areas.push(Area(name: "resolve", whole: [
+		Whole(name: "the declarations of packages made at random, by the pages and by the compiler", slow: true, covers: ["resolvepage-gives", "resolvepage-messages"], run: resolveMade),
+		Whole(name: "the declarations of std, by the pages and by the compiler", slow: true, covers: ["resolvepage-gives"], run: resolveTree),
+	]));
+}
+
+// A ResolvePackage is what gloss list says of a package of the tree.
+struct ResolvePackage {
+	path: string,
+	export: string,
+	dir: string,
+	files: List<string>,
+	maps: List<string>,
+}
+
+// resolveBoxed are the boxed variants of the packages of the tree, by
+// package: known when resolveTree has run.
+const resolveTreeKept = keep<Result<(List<string>, List<string>), string>>();
+
+const resolveListed = keep<Result<List<ResolvePackage>, string>>();
+
+// resolvePackages are std's packages and the front end's, with all that
+// they import, each after those that it imports.
+fn resolvePackages(lab: *Lab) Result<List<ResolvePackage>, string> {
+	return resolveListed.get("", () => {
+		val format = "{{if .Export}}{{.ImportPath}}!{{.Export}}!{{.Dir}}!{{.GoFiles}}!{{.ImportMap}}{{end}}";
+		val out = lab.command(lab.root, lab.host, "gloss", "list", "-deps", "-export", "-f", format, "gloss/std/...", "gloss/prelude", "gloss/ui/...", "cmd/glossc/check").run().mapErr(e => "the packages of std: " + failure(e))?;
+		val words = (l: string) => l.trimPrefix("map").trimPrefix("[").trimSuffix("]").words().collect();
+		return Ok(out.stdout.lines().filter(l => l != "").map(l => {
+			val p = l.split("!").collect();
+			return ResolvePackage(path: p[0], export: p[1], dir: p[2], files: words(p[3]), maps: words(p[4]));
+		}).collect());
+	});
+}
+
+// resolveLook opens the export data of a package, as one whose imports
+// are written as in maps asks for it.
+fn resolveLook(all: List<ResolvePackage>, maps: List<string>) fn(string) Result<io.Reader, error> {
+	return path => {
+		val real = maps.find(m => m.startsWith(path + "=")).map(m => m[len(path) + 1:]).unwrap(path);
+		val file = all.find(q => q.path == real).map(q => q.export).okOr(fmt.errorf("no export data for %s", path))?;
+		return fs.open(file).map(f => {
+			val r: io.Reader = f;
+			return r;
+		}).mapErr(e => {
+			val err: error = e;
+			return err;
+		});
+	};
+}
+
+// A ResolveWorld has the packages that the pages' steps have worked out,
+// by import path, and makes those that they do not work out of the
+// compiler's records.
+struct ResolveWorld {
+	made: Map<string, *ResolvemodelPackage> = {},
+	universe: *ResolvemodelScope,
+	of: Map<*types.TypeParam, *ResolvemodelObject> = {},
+}
+
+fn resolveWorld() ResolveWorld {
+	// (std.unsafe is no package with files: its names are the compiler's.)
+	val unsafe_ = &ResolvemodelPackage(path: "unsafe", name: "unsafe", names: {"Pointer": &ResolvemodelObject(name: "Pointer", kind: "type", pub_: true, state: "done", under: Some(resolvemodelBasic("rawptr")))});
+	return ResolveWorld(made: {"unsafe": unsafe_}, universe: resolvemodelUniverse());
+}
+
+impl ResolveWorld {
+	// given makes a package of the pages' records of one that the compiler
+	// has read: the names, what kind of thing each is, its type parameters,
+	// and what an alias stands for.
+	fn given(&self, p: *types.Package) *ResolvemodelPackage {
+		if val Some(m) = self.made.get(p.path) {
+			return m;
+		}
+		val m = &ResolvemodelPackage(path: p.path, name: p.name);
+		self.made[p.path] = m;
+		for n in p.scope.names() {
+			val o = match p.scope.lookup(n) {
+				Some(o) if o.objName() == n && !n.startsWith("Gloss") && !n.startsWith("gloss") => o,
+				_ => continue,
+			};
+			val x = self.object(m, p, n);
+			x.pub_ = o.isPub();
+			match typeof(o) {
+				*types.TypeName => match typeof(o.objType()) {
+					*types.Alias => {
+						val a = o.objType().(*types.Alias);
+						x.kind = "alias";
+						x.tparams = self.params(m, a.tparams);
+						x.under = Some(self.typ(a.rhs));
+					}
+					*types.Named => {
+						val named = o.objType().(*types.Named);
+						x.tparams = self.params(m, named.tparams);
+						x.under = named.under.map(u => self.typ(u));
+					}
+					_ => x.under = Some(self.typ(o.objType())),
+				},
+				*types.Const => {
+					x.kind = "const";
+					x.value = resolveoutlineValue(if o.value == nil { "" } else { o.value.ExactString() });
+				}
+				*types.Func => x.kind = "fn",
+				*types.OverloadSet => x.kind = "overload",
+				_ => x.kind = "var",
+			}
+		}
+		return m;
+	}
+
+	fn object(&self, m: *ResolvemodelPackage, p: *types.Package, n: string) *ResolvemodelObject {
+		if val Some(o) = m.names.get(n) {
+			return o;
+		}
+		val o = &ResolvemodelObject(name: n, kind: "type", pkg: Some(m), state: "done");
+		m.names[n] = o;
+		return o;
+	}
+
+	fn params(&self, m: *ResolvemodelPackage, ps: List<*types.TypeParam>) List<*ResolvemodelObject> {
+		return resolvemodelNumbered(ps).map(e => {
+			val o = &ResolvemodelObject(name: e.1.obj.name, kind: "param", pkg: Some(m), index: e.0, constOf: e.1.constOf.map(t => t.underlying().string()).unwrap(""), constType: e.1.constOf.map(t => self.typ(t)), constraint: Some(resolvedeclsAny()));
+			self.of[e.1] = o;
+			o
+		}).collect();
+	}
+
+	// typ is the pages' record of a type of a package below std.
+	fn typ(&self, t: types.Type) *ResolvemodelType {
+		val one = (kind: string, e: types.Type) => &ResolvemodelType(kind: kind, parts: [self.typ(e)]);
+		val all = (kind: string, es: List<types.Type>) => &ResolvemodelType(kind: kind, parts: es.map(e => self.typ(e)).collect());
+		match typeof(t) {
+			*types.Basic => return resolvemodelBasic(if t.kind == types.BasicKind.UnsafePointer { "rawptr" } else { t.name }),
+			*types.Named => return match t.obj.pkg {
+				Some(p) => {
+					val m = self.given(p);
+					resolvemodelNamed(self.object(m, p, t.obj.name), t.targs.map(a => self.typ(a)).collect())
+				}
+				None => resolvemodelNamed(self.universe.names.get(t.obj.name).expect(t.obj.name), []),
+			},
+			*types.TypeParam => return match self.of.get(t) {
+				Some(o) => resolvemodelNamed(o, []),
+				None => resolvemodelInvalid,
+			},
+			*types.Alias => return self.typ(t.rhs),
+			*types.Pointer => return one("pointer", t.elem),
+			*types.Slice => return one("list", t.elem),
+			*types.MapType => return all("map", [t.key, t.elem]),
+			*types.Tuple => return all("tuple", t.elems),
+			*types.Chan => return one("channel", t.elem),
+			*types.Array => {
+				val a = one("array", t.elem);
+				a.len = t.len;
+				return a;
+			}
+			*types.Signature => return &ResolvemodelType(kind: "function", sig: Some(self.sig(t))),
+			*types.Struct => return &ResolvemodelType(kind: "struct", fields: self.vars(t.fields)),
+			*types.Interface => return &ResolvemodelType(kind: "interface", mark: if t.comparable { "comparable" } else { "" }, embeds: t.embeddeds.map(e => self.typ(e)).collect(), methods: t.methods.map(m => &ResolvemodelMethod(name: m.name, sig: self.sig(m.sig), pub_: m.pub_)).collect(), terms: t.terms.map(x => (x.tilde, self.typ(x.typ))).collect()),
+			*types.Enum => return &ResolvemodelType(kind: "enum", variants: t.variants.map(v => &ResolvemodelVariant(name: v.name, kind: "", fields: self.vars(v.fields), boxed: v.boxed)).collect()),
+			*types.Union => {
+				val u = all("union", t.members);
+				u.hasNil = t.hasNil;
+				return u;
+			}
+			_ => return &ResolvemodelType(kind: "unknown"),
+		}
+	}
+
+	fn vars(&self, vs: List<*types.Var>) List<*ResolvemodelField> {
+		return vs.map(v => &ResolvemodelField(name: v.name, typ: self.typ(v.typ), pub_: v.pub_, optional: v.hasDefault)).collect();
+	}
+
+	fn sig(&self, s: *types.Signature) *ResolvemodelSig {
+		return &ResolvemodelSig(params: self.vars(s.params), results: self.vars(s.results), variadic: s.variadic);
+	}
+}
+
+// A ResolveChecked is a package after both have gone through it.
+struct ResolveChecked {
+	model: *Resolvemodel,
+	pages: List<string>,
+	real: List<string>,
+	pagesSay: List<string>,
+	realSay: List<string>,
+}
+
+// resolveBoth resolves a package that the compiler has checked by the
+// steps of the pages.
+fn resolvePages(world: *ResolveWorld, path: string, name: string, outlines: List<ResolveoutlineNode>, find: fn(string) ?*ResolvemodelPackage, pathOf: fn(string) string, faults: List<int> = []) *Resolvemodel {
+	val own = &ResolvemodelPackage(path: path, name: name);
+	val prelude: ?*ResolvemodelPackage = if path == "gloss/prelude" || resolveimportsBase(path) { None } else { world.made.get("gloss/prelude") };
+	var over = world.universe;
+	if val Some(p) = prelude {
+		over = &ResolvemodelScope(parent: Some(over), names: p.names);
+		over = &ResolvemodelScope(parent: Some(over), names: {"context": &ResolvemodelObject(name: "context", kind: "var")});
+	}
+	val scope = &ResolvemodelScope(parent: Some(over), names: own.names);
+	val files = resolvemodelNumbered(outlines).map(e => &ResolvemodelFile(index: e.0, outline: e.1, scope: &ResolvemodelScope(parent: Some(scope)))).collect();
+	val m = &Resolvemodel(pkg: own, files: files, scope: scope, universe: world.universe, prelude: prelude, packages: find, faults: faults);
+	m.resolve(outlines.map(o => o.all("import").map(i => ResolveimportsImport(i, pathOf(resolveimportsWritten(i.names.map(n => n.1).collect())))).collect()).collect());
+	m.endless();
+	world.made[path] = own;
+	return m;
+}
+
+fn resolveBoth(m: *Resolvemodel, pkg: *types.Package, info: check.Info, said: List<check.Diagnostic>) ResolveChecked {
+	val place = (file: int, at: int) => {
+		val p = info.files[file].pos(u32(at));
+		return `${p.file}:${p.line}:${p.col}`;
+	};
+	val says = m.said.map(s => {
+		var t = s.text;
+		if val Some((a, b)) = t.cut("{") {
+			if val Some((f, at)) = b.cut("}").andThen(x => x.0.cut(":")) {
+				if val (Ok(f), Ok(at)) = (int.parse(f), int.parse(at)) {
+					t = a + place(f, at) + b.cut("}").unwrap(("", "")).1;
+				}
+			}
+		}
+		return `${place(s.file, s.at)}: ${t}`;
+	}).collect();
+	says.sort();
+	val real = said.map(d => d.string()).collect();
+	real.sort();
+	var pages = resolvetextPages(m).filter(l => !l.startsWith("const ") && !l.startsWith("var ")).collect();
+	var real_ = resolvetextReal(pkg, info);
+	resolveScopes(m, info, &pages, &real_);
+	return ResolveChecked(model: m, pages: pages, real: real_, pagesSay: says, realSay: real);
+}
+
+// resolveTreeOnce works out the packages of the tree in both ways: what
+// differs, and the boxed variants.
+fn resolveTreeOnce(s: *Site) Result<(List<string>, List<string>), string> {
+	return resolveTreeKept.get("", () => resolveTreeAll(s));
+}
+
+// resolvePrograms are the programs of one file in the tree.
+fn resolvePrograms(root: string) List<string> {
+	var out: List<string> = [];
+	for d in ["compiler/tests", "docs/byexample/examples"] {
+		out.push(...walked(fs.join(root, d)).map(e => e.path).filter(p => p.endsWith(".gl")).collect());
+	}
+	out.sort();
+	return out;
+}
+
+fn resolveTree(s: *Site) Result<List<string>, string> {
+	return resolveTreeOnce(s).map(p => p.0);
+}
+
+fn resolveTreeAll(s: *Site) Result<(List<string>, List<string>), string> {
+	val all = resolvePackages(s.lab)?;
+	return frontEnd.with(_ => {
+		var world = resolveWorld();
+		var wrong: List<string> = [];
+		var boxed: List<string> = [];
+		var count: Map<string, int> = {};
+		val imports = importer.newImporterWith(resolveLook(all, []));
+		for q in all {
+			val ours = q.path.startsWith("gloss/std/") || q.path.startsWith("gloss/ui/") || q.path == "gloss/prelude" || q.path.startsWith("cmd/glossc/") && !q.path.startsWith("cmd/glossc/internal/");
+			if !ours {
+				match imports.importPkg(q.path) {
+					Ok(p) => world.given(p),
+					Err(e) => return Err(`${q.path}: ${e.error()}`),
+				};
+				continue;
+			}
+			val files = q.files.map(f => {
+				var x = check.parseFile(f, fs.readText(fs.join(q.dir, f)).unwrap(""));
+				x.dir = q.dir;
+				return x;
+			}).collect();
+			val pkg, info, said = check.checkPackage(q.path, files, importer.newImporterWith(resolveLook(all, q.maps)));
+			val pathOf = (p: string) => q.maps.find(m => m.startsWith(p + "=")).map(m => m[len(p) + 1:]).unwrap(p);
+			val got = resolveBoth(resolvePages(&world, q.path, pkg.name, resolveoutlineOf(pkg, info), p => world.made.get(p), pathOf), pkg, info, said);
+			for l in got.real {
+				val k = l.words().first().unwrap("");
+				count[k] = count[k] + 1;
+				if k == "variant" && l.contains(" boxed ") {
+					boxed.push(q.path + " " + l.words().skip(1).first().unwrap(""));
+				}
+			}
+			wrong.push(...resolveDiffer(q.path, got.pages, got.real));
+			wrong.push(...resolveDiffer(q.path + " says", got.pagesSay, got.realSay));
+			if len(wrong) > 40 {
+				break;
+			}
+		}
+		// The programs that test the compiler, and the examples of the
+		// language's guide.
+		var programs = 0;
+		var faulty: List<string> = [];
+		val there = (p: string) => all.any(q => q.path == p);
+		val shared = importer.newImporterWith(resolveLook(all, []));
+		for f in resolvePrograms(s.root) {
+			val src = fs.readText(f).unwrap("");
+			val file = check.parseFile(fs.base(f), src);
+			// (oldforms_err.gl has methods in the braces of a struct.)
+			if f.endsWith("/oldforms_err.gl") || len(file.tree.errors()) > 0 || file.root.imports().any(d => !d.isDotted() || d.pathString().unwrap("").startsWith("@/")) {
+				continue;
+			}
+			val pkg, info, said = check.checkPackage("main", [file], shared);
+			val pagesOf = (faults: List<int>) => resolvePages(&world, "main", pkg.name, resolveoutlineOf(pkg, info), p => {
+				if val Some(m) = world.made.get(p) {
+					return Some(m);
+				}
+				return match shared.importPkg(p) {
+					Ok(p) => Some(world.given(p)),
+					Err(_) => None,
+				};
+			}, p => resolveimportsStandard(p, "main", there), faults);
+			// (Of the messages those that the pages give: the bodies have
+			// more.)
+			val differs = (got: ResolveChecked) => resolveDiffer(f, got.pages, got.real).concat(got.pagesSay.filter(l => !got.realSay.contains(l) && !l.contains(": could not import ")).map(l => `${f}: only the pages say ${l}`).collect());
+			var got = resolveBoth(pagesOf([]), pkg, info, said);
+			var bad = differs(got);
+			if len(bad) > 0 {
+				got = resolveBoth(pagesOf(resolvemodelFaults), pkg, info, said);
+				bad = differs(got);
+				faulty.push(fs.base(f));
+			}
+			delete(world.made, "main");
+			programs++;
+			wrong.push(...bad);
+			for l in got.real {
+				if l.startsWith("variant ") && l.contains(" boxed ") {
+					boxed.push(fs.base(f) + " " + l.words().skip(1).first().unwrap(""));
+				}
+			}
+		}
+		if resolveEnv() != "" {
+			fmt.eprintln(programs, "programs; as the compiler:", faulty);
+		}
+		if len(faulty) > 12 {
+			wrong.push(`${len(faulty)} programs come out only with the faults: ${text.join(faulty, " ")}`);
+		}
+		if programs < 300 {
+			wrong.push(`only ${programs} programs of compiler/tests and the examples were compared`);
+		}
+		for k, least in {"alias": 40, "field": 4000, "fn": 2000, "method": 2000, "static": 20, "type": 600, "variant": 700, "import": 500} {
+			if count[k] < least && len(wrong) == 0 {
+				wrong.push(`the packages of the tree have only ${count[k]} lines "${k}"`);
+			}
+		}
+		return Ok((wrong, boxed));
+	});
+}
+
+// resolveReal is the path of an import as the compiler's tree gives it.
+fn resolveReal(dotted: string) string {
+	val f = check.parseFile("a.gl", `import ${dotted};`);
+	return f.root.imports().first().andThen(d => d.pathString()).unwrap("");
+}
+
+// resolveOthers are the messages of steps that belong to other chapters.
+const resolveOthers = ["'s constraint)", "cannot be a map's key", "a map's key is compared", "larger than the address space", "is deprecated", "hides package", "does not implement", ": warning: ", " does not satisfy ", "of its own, which x.", "a generic function's default value", " has no value", "each name has its own type", "has no zero value"];
+
+const resolveMadeKept = keep<Result<(List<string>, List<string>), string>>();
+
+// resolveMadeOnce works out packages made at random in both ways: what
+// differs, and a message of each sort.
+fn resolveMadeOnce(s: *Site) Result<(List<string>, List<string>), string> {
+	return resolveMadeKept.get("", () => resolveMadeAll(s));
+}
+
+fn resolveMade(s: *Site) Result<List<string>, string> {
+	return resolveMadeOnce(s).map(p => p.0);
+}
+
+fn resolveMadeAll(s: *Site) Result<(List<string>, List<string>), string> {
+	val all = resolvePackages(s.lab)?;
+	return frontEnd.with(_ => {
+		val rounds = int.parse(resolveEnv()).unwrap(1500);
+		var r = DeclstryRandom(5);
+		var world = resolveWorld();
+		val look = resolveLook(all, []);
+		val shared = importer.newImporterWith(look);
+		for q in all {
+			if q.path.startsWith("gloss/") {
+				if val Ok(p) = shared.importPkg(q.path) {
+					world.given(p);
+				}
+			}
+		}
+		var kinds: Map<string, int> = {};
+		var samples: Map<string, string> = {};
+		for round in rounds {
+			val circles = round % 4 == 0;
+			val generic = round % 8 != 0;
+			var maker = ResolvemakeMaker(r: &r, circles: circles, generic: generic, wild: !circles && round % 4 != 1);
+			val texts = maker.program();
+			val files = resolvemodelNumbered(texts).map(e => check.parseFile(`${["a", "b"][e.0]}.gl`, e.1)).collect();
+			if files.any(f => len(f.tree.errors()) > 0) {
+				kinds["(not a file)"] = kinds["(not a file)"] + 1;
+				continue;
+			}
+			val there = (p: string) => all.any(q => q.path == p);
+			val pagesOf = (faults: List<int>) => resolvePages(&world, "kit", "kit", resolveoutlineMade(files, {"K": "2", "L": "true", "m": "1", "M": "7", "k": "3"}), p => world.made.get(p), p => resolveimportsStandard(p, "kit", there), faults);
+			val m = pagesOf([]);
+			val c = pagesOf(resolvemodelFaults);
+			delete(world.made, "kit");
+			// (The compiler does not come back from some of what an alias
+			// hides: see the faults.)
+			if c.again || resolveHidden(c) || generic && c.said.any(d => d.text.contains("an alias can't be made of itself")) {
+				kinds["(not compared)"] = kinds["(not compared)"] + 1;
+				continue;
+			}
+			val pkg, info, said = check.checkPackage("kit", files, shared);
+			val mine = (l: string) => !resolveOthers.any(o => l.contains(o));
+			val differs = (got: ResolveChecked) => resolveDiffer("lines", got.pages, got.real).concat(resolveDiffer("messages", got.pagesSay.filter(mine).collect(), got.realSay.filter(mine).collect()));
+			// Where the steps differ from the compiler, one of the faults that
+			// the page lists has to be why.
+			var got = resolveBoth(m, pkg, info, said);
+			var wrong = differs(got);
+			var how = "(as the steps)";
+			if len(wrong) > 0 {
+				got = resolveBoth(c, pkg, info, said);
+				wrong = differs(got);
+				how = "(with the faults)";
+			}
+			kinds[how] = kinds[how] + 1;
+			for l in got.realSay.filter(mine) {
+				val k = regexOf("[a-z.]+:[0-9]+:[0-9]+: ").replace(l, "");
+				val w = text.join(k.words().filter(w => regexOf("^[a-z,':]{3,}$").matches(w)).collect(), " ");
+				kinds[w] = kinds[w] + 1;
+				samples[w] = l;
+			}
+			if len(wrong) > 0 {
+				return Ok(([`round ${round}: ` + text.join(texts, "\n--\n")].concat(wrong), []));
+			}
+		}
+		if resolveEnv() != "" {
+			for e in kinds.entries().collect().sortedBy((a, b) => b.1 - a.1) {
+				fmt.eprintln(e.1, e.0);
+			}
+		}
+		var few: List<string> = [];
+		val whole = rounds - kinds.entries().filter(e => e.0.startsWith("(not")).map(e => e.1).collect().iter().reduce((a, b) => a + b, 0);
+		if whole * 2 < rounds {
+			few.push(`of ${rounds} made packages only ${whole} could be compared`);
+		}
+		for how in ["(as the steps)", "(with the faults)"] {
+			if kinds[how] * 5 < rounds {
+				few.push(`of ${rounds} made packages only ${kinds[how]} came out ${how}`);
+			}
+		}
+		for w in ["undefined:", "invalid recursive type", "exported both and import name, import", "instances without end: here, which needs one for larger type turn, and"] {
+			if kinds[w] < 5 {
+				few.push(`the made packages have ${kinds[w]} messages "${w}"`);
+			}
+		}
+		return Ok((few, samples.values().collect()));
+	});
+}
+
+fn resolveEnv() string {
+	return os.env("RESOLVE").unwrap("");
+}
+
+// resolveDiffer says what two lists do not share, each thing as often as
+// it is there.
+fn resolveDiffer(what: string, page: List<string>, source: List<string>) List<string> {
+	var left: Map<string, int> = {};
+	for l in source {
+		left[l] = left[l] + 1;
+	}
+	var out: List<string> = [];
+	for l in page {
+		if left[l] > 0 {
+			left[l] = left[l] - 1;
+		} else {
+			out.push(`${what}: only the pages have ${l}`);
+		}
+	}
+	for l in source {
+		if left[l] > 0 {
+			left[l] = left[l] - 1;
+			out.push(`${what}: only the compiler has ${l}`);
+		}
+	}
+	return out;
+}
+
+// resolveHidden says whether a type holds itself by value by way of an
+// alias, which the walk of chapter 2.8 does not see.
+fn resolveHidden(m: *Resolvemodel) bool {
+	// (Nor from a constraint that leads back to its own parameter.)
+	val odd = (ps: List<*ResolvemodelObject>) => ps.any(p => {
+		val u = resolvemodelUnderlying(p.constraint.unwrap(resolvemodelInvalid));
+		u.kind == "param" || u.parts.concat(u.terms.map(t => t.1).collect()).any(t => t.kind == "param")
+	});
+	if m.pkg.names.values().any(o => odd(o.tparams) || o.sig.map(s => odd(s.tparams)).unwrap(false) || o.methods.any(x => odd(x.sig.tparams))) || m.others.any(x => odd(x.1.tparams)) {
+		return true;
+	}
+	var left = 20000;
+	return m.pkg.names.values().any(o => (o.kind == "type" || o.kind == "alias") && resolveHolds(resolvemodelNamed(o, []), [], 0, &left));
+}
+
+// left is how many questions may still be asked: types can grow at each.
+fn resolveHolds(t: *ResolvemodelType, path: List<*ResolvemodelObject>, deep: int, left: *int) bool {
+	val a = t;
+	if a.kind == "param" {
+		return false;
+	}
+	*left = *left - 1;
+	if deep > 14 || *left < 0 {
+		return true;
+	}
+	var on = path;
+	if a.kind == "named" || a.kind == "alias" {
+		val o = match a.of {
+			Some(o) => o,
+			None => return false,
+		};
+		if path.count(p => p == o) > 1 {
+			return true;
+		}
+		on = path.concat([o]);
+	}
+	if a.kind == "alias" {
+		return resolveHolds(a.of.andThen(o => o.under).unwrap(resolvemodelInvalid), on, deep + 1, left);
+	}
+	val u = resolvemodelUnderlying(a);
+	return match u.kind {
+		"struct" => u.fields.any(f => resolveHolds(f.typ, on, deep + 1, left)),
+		"interface" => u.embeds.any(e => resolveHolds(e, on, deep + 1, left)),
+		"array" | "tuple" | "union" => u.parts.any(p => resolveHolds(p, on, deep + 1, left)),
+		"enum" => u.variants.any(v => !v.boxed && v.fields.any(f => resolveHolds(f.typ, on, deep + 1, left))),
+		_ => false,
+	};
+}
+
+// resolveScopes adds what each file's imports have bound.
+fn resolveScopes(m: *Resolvemodel, info: check.Info, pages: *List<string>, real: *List<string>) {
+	for i, f in info.files {
+		val mine = m.files[i];
+		for n, o in mine.scope.names {
+			if val Some(p) = o.imported {
+				pages.push(`import ${i} ${n} the package ${p.path}`);
+			} else if o.name == n {
+				pages.push(`import ${i} ${n} ${o.pkg.map(p => p.path).unwrap("")}`);
+			}
+		}
+		for n, both in mine.ambiguous {
+			pages.push(`import ${i} ${n} of ${both}`);
+		}
+		for n, o in f.scope.elems {
+			if val pn, ok = o.(*types.PkgName); ok {
+				real.push(`import ${i} ${n} the package ${pn.imported.path}`);
+			} else if n == "rawptr" {
+				real.push(`import ${i} ${n} `);
+			} else if o.objName() == n && !n.startsWith("Gloss") && !n.startsWith("gloss") {
+				real.push(`import ${i} ${n} ${o.objPkg().map(p => p.path).unwrap("")}`);
+			}
+		}
+		for n, both in f.ambiguous {
+			// (Export data has pi for Pi too.)
+			val a, b = both.cut(" and ").unwrap(("", ""));
+			if [a, b].all(p => f.root.imports().filter(d => d.segments().map(t => t.text()).collect() |> resolveJoined == p).any(d => m.packages(resolveimportsStandard(d.pathString().unwrap(""), "kit", _ => true)).map(p => resolvemodelHas(p.names, n) || m.does(4) && resolvemodelHas(p.names, resolveimportsFlip(n))).unwrap(false))) {
+				real.push(`import ${i} ${n} of ${both}`);
+			}
+		}
+	}
+}
+
+fn resolveJoined(ws: List<string>) string {
+	return text.join(ws, ".");
+}

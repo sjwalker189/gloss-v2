@@ -82,6 +82,7 @@ A term is explained in full where it first appears. This page has a short defini
 | receiver | | 2.5 | The value that a method is called on, `self` in its body. |
 | embedding | embedded field | 2.5 | A field without a name of its own, whose fields and methods can be used as if they were those of the struct around it. |
 | extension method | | 2.17 | A method declared for a type outside the type's own package. |
+| hidden name | | 2.17 | The name of a function that the compiler makes of a static function, an extension method or a default method, such as `glossStatic_Point_origin`. |
 | default method | | 2.17 | A method that an interface gives to the types that implement it and do not have their own. |
 | static function | | 2.17 | A function in an `impl` that is called on the type and not on a value. |
 | prelude | | P.1 | The package whose names every file has without importing it: `Option`, `Result`, the methods of lists. |
@@ -192,6 +193,7 @@ A term is explained in full where it first appears. This page has a short defini
 | modular inverse | | 4.7 | For an odd number the one whose product with it is 1, in arithmetic of a fixed number of bits. |
 | recipe | | 4.7 | One or two instructions that make a product by a constant from sums and shifts. |
 | intrinsic | | 4.11 | A function whose call the compiler replaces by an operation. |
+| dominance frontier | | 4.10 | The blocks at which the part of a function that a block dominates ends: an edge leads to them from that part, and the block does not dominate them. |
 | copy | | 4.12 | A value that is another value. Passes leave copies behind, and a later one removes them. |
 | dead code | | 4.12 | Values that nothing uses, and blocks that nothing reaches. |
 | critical edge | | 4.12 | An edge from a block with several ways out to one with several ways in. Nothing can be put on it without a block of its own. |
@@ -426,3 +428,5 @@ A term is explained in full where it first appears. This page has a short defini
 | syntax error | | 1.9 | What the parser says of a file that is not of the grammar: a place and a message. |
 | computed constant | | 2.9 | A `const` whose value is worked out when the program starts, such as a list. It is a variable that nothing may change. |
 | subnormal number | denormal | 2.9 | A floating-point number near zero with fewer significant bits than the others of its type. |
+| project | | 2.7 | A directory with a `gloss.toml`, which gives it a name, `owner/name`, and lists the projects that it uses. |
+| dependency | | 2.7 | A project that another one lists in its `gloss.toml`, and whose library it may import. |

@@ -1,0 +1,372 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+import std.fmt;
+import std.text;
+
+// Placing phis, chapter 4.10: the steps of its two pages, line for line.
+
+// phisplaceTracked tells whether a variable is one that the list of names has:
+// not memory, not a temporary of the compiler and not a result.
+fn phisplaceTracked(x: string) bool { !x.startsWith("!") }
+
+fn phisplaceRemember(p: *PhistextFunc, x: string, v: int) {
+	if !phisplaceTracked(x) {
+		return;
+	}
+	for i, n in p.f.names {
+		if n.slot == x {
+			p.f.names[i].values = n.values.concat([v]);
+			return;
+		}
+	}
+	p.f.names.push(SsatextName(slot: x, values: [v]));
+}
+
+fn phisplaceVariable(p: *PhistextFunc, v: int) string { p.f.value(v).aux.unwrap("") }
+
+fn phisplaceReached(f: *SsatextFunc) Map<int, bool> {
+	var reached: Map<int, bool> = {f.entry: true};
+	var work = [f.entry];
+	for len(work) > 0 {
+		val b = f.block(work.pop().unwrap(0));
+		for i, e in b.succs {
+			if (i == 0 || b.kind != "First") && reached.get(e.b).isNone() {
+				reached[e.b] = true;
+				work.push(e.b);
+			}
+		}
+	}
+	return reached;
+}
+
+// phisplaceSimple is the simple algorithm.
+fn phisplaceSimple(p: *PhistextFunc) Result<void, string> {
+	val f = &p.f;
+	val reached = phisplaceReached(f);
+	var work: List<int> = [];
+	for b in f.order {
+		if p.defs.get(b).isNone() {
+			p.defs[b] = {};
+		}
+	}
+	val defOf = (b: int, x: string) => p.defs.get(b).andThen(m => m.get(x));
+	val define = (b: int, x: string, v: int) => {
+		var m = p.defs.get(b).unwrap({});
+		m[x] = v;
+		p.defs[b] = m;
+	};
+	for b in f.order {
+		for v in f.block(b).values {
+			if f.value(v).op == "FwdRef" {
+				work.push(v);
+				if defOf(b, phisplaceVariable(p, v)).isNone() {
+					define(b, phisplaceVariable(p, v), v);
+				}
+			}
+		}
+	}
+	val atEnd = (at: int, x: string, typ: SsatextType, pos: PhistextPos) => {
+		var b = at;
+		for ;; {
+			if val Some(v) = defOf(b, x) {
+				return v;
+			}
+			if len(f.block(b).preds) != 1 {
+				break;
+			}
+			b = f.block(b).preds[0].b;
+			if reached.get(b).isNone() {
+				break;
+			}
+		}
+		val v = p.newValue(b, "FwdRef", typ, pos);
+		f.value(v).aux = Some(x);
+		define(b, x, v);
+		phisplaceRemember(p, x, v);
+		work.push(v);
+		return v;
+	};
+	for len(work) > 0 {
+		val v = work.pop().unwrap(0);
+		val b = f.value(v).block;
+		val x = phisplaceVariable(p, v);
+		if b == f.entry {
+			return Err(`v${v}: ${x} is read before it is set`);
+		}
+		if reached.get(b).isNone() {
+			f.value(v).op = "Unknown";
+			f.value(v).aux = None;
+			continue;
+		}
+		var args: List<int> = [];
+		for e in f.block(b).preds {
+			args.push(atEnd(e.b, x, p.kindOf(v), p.place(v)));
+		}
+		val others = args.filter(a => a != v).collect();
+		f.value(v).aux = None;
+		val step = [`v${v}`, `b${b}`, x, text.join(args.map(a => `v${a}`), " ")];
+		if len(others) == 0 {
+			return Err(`v${v}: nothing sets ${x}`);
+		} else if others.all(a => a == others[0]) {
+			f.value(v).op = "Copy";
+			f.setArgs(v, [others[0]]);
+			p.steps.push(step.concat([`Copy v${others[0]}`]));
+		} else {
+			f.value(v).op = "Phi";
+			f.setArgs(v, args);
+			p.pos[v] = p.starts.get(b).unwrap(phistextNowhere);
+			p.steps.push(step.concat(["Phi " + text.join(args.map(a => `v${a}`), " ")]));
+		}
+	}
+	return Ok();
+}
+
+// A PhisplaceHeap holds blocks, the deepest on top.
+struct PhisplaceHeap {
+	a: List<int> = [],
+	level: Map<int, int>,
+}
+
+impl PhisplaceHeap {
+	fn before(self, i: int, j: int) bool { self.level.get(self.a[i]).unwrap(0) > self.level.get(self.a[j]).unwrap(0) }
+
+	fn swap(&self, i: int, j: int) {
+		val t = self.a[i];
+		self.a[i] = self.a[j];
+		self.a[j] = t;
+	}
+
+	fn down(&self, at: int, n: int) {
+		var i = at;
+		for 2 * i + 1 < n {
+			var j = 2 * i + 1;
+			if j + 1 < n && self.before(j + 1, j) {
+				j++;
+			}
+			if !self.before(j, i) {
+				return;
+			}
+			self.swap(i, j);
+			i = j;
+		}
+	}
+
+	fn order(&self) {
+		for var i = len(self.a) / 2 - 1; i >= 0; i-- {
+			self.down(i, len(self.a));
+		}
+	}
+
+	fn add(&self, b: int) {
+		self.a.push(b);
+		var i = len(self.a) - 1;
+		for i > 0 && self.before(i, (i - 1) / 2) {
+			self.swap(i, (i - 1) / 2);
+			i = (i - 1) / 2;
+		}
+	}
+
+	fn take(&self) int {
+		val n = len(self.a) - 1;
+		self.swap(0, n);
+		self.down(0, n);
+		return self.a.pop().unwrap(0);
+	}
+}
+
+// phisplaceParents gives the parent of each block in the dominator tree, by
+// chapter 4.4's steps.
+fn phisplaceParents(f: *SsatextFunc) Map<int, int> {
+	val t = ssacheckDominators(f);
+	var blocks: Map<int, int> = {};
+	for b, n in t.number {
+		blocks[n] = b;
+	}
+	var out: Map<int, int> = {};
+	for b, n in t.number {
+		if b != f.entry {
+			out[b] = blocks[t.up[n]];
+		}
+	}
+	return out;
+}
+
+// phisplaceLarge is the algorithm for large functions.
+fn phisplaceLarge(p: *PhistextFunc) Result<void, string> {
+	val f = &p.f;
+	// 1. The variables that a block reads and no way in has set.
+	var number: Map<string, int> = {};
+	var vars: List<string> = [];
+	var types: List<SsatextType> = [];
+	for b in f.order {
+		for v in f.block(b).values {
+			if f.value(v).op != "FwdRef" {
+				continue;
+			}
+			val x = phisplaceVariable(p, v);
+			val preds = f.block(b).preds;
+			if len(preds) == 1 {
+				if val Some(w) = p.defs.get(preds[0].b).andThen(m => m.get(x)) {
+					f.value(v).op = "Copy";
+					f.value(v).aux = None;
+					f.setArgs(v, [w]);
+					continue;
+				}
+			}
+			if number.get(x).isNone() {
+				number[x] = len(vars);
+				vars.push(x);
+				types.push(p.kindOf(v));
+			}
+		}
+	}
+	if len(vars) == 0 {
+		return Ok();
+	}
+	var defs: List<List<int>> = vars.map(_ => List<int>([])).collect();
+	for b in f.order {
+		for n, x in vars {
+			if p.defs.get(b).andThen(m => m.get(x)).isSome() {
+				defs[n].push(b);
+			}
+		}
+	}
+	// 2. The tree, with the depth of each block.
+	val parent = phisplaceParents(f);
+	var child: Map<int, int> = {};
+	var sibling: Map<int, int> = {};
+	for b in f.order {
+		if val Some(q) = parent.get(b) {
+			if val Some(c) = child.get(q) {
+				sibling[b] = c;
+			}
+			child[q] = b;
+		}
+	}
+	val children = (b: int) => {
+		var out: List<int> = [];
+		for var c = child.get(b); c.isSome(); c = sibling.get(c.unwrap(0)) {
+			out.push(c.unwrap(0));
+		}
+		return out;
+	};
+	var level: Map<int, int> = {};
+	var walk = [f.entry];
+	for len(walk) > 0 {
+		val b = walk.pop().unwrap(0);
+		level[b] = parent.get(b).map(q => level[q] + 1).unwrap(0);
+		walk.push(...children(b));
+	}
+	val deep = (b: int) => level.get(b).unwrap(0);
+	val nothing = p.newValue(f.entry, "Unknown", SsatextType(text: "invalid"), phistextNowhere);
+	// 3. The phis of each variable.
+	var made: Map<int, int> = {}; // the variable of a phi
+	var heap = PhisplaceHeap(level: level);
+	for n, x in vars {
+		var has: Map<int, bool> = {};
+		var sets: Map<int, bool> = {};
+		var seen: Map<int, bool> = {};
+		for b in defs[n] {
+			heap.a.push(b);
+			sets[b] = true;
+		}
+		heap.order();
+		for len(heap.a) > 0 {
+			val root = heap.take();
+			seen[root] = true;
+			var work = [root];
+			var walked: List<string> = [];
+			var left: List<string> = [];
+			var placed: List<string> = [];
+			for len(work) > 0 {
+				val b = work.pop().unwrap(0);
+				walked.push(`b${b}`);
+				for e in f.block(b).succs {
+					if deep(e.b) <= deep(root) {
+						left.push(`b${b} to b${e.b}`);
+					}
+					if deep(e.b) > deep(root) || has.get(e.b).isSome() {
+						continue;
+					}
+					has[e.b] = true;
+					placed.push(`b${e.b}`);
+					val v = p.newValue(e.b, "Phi", types[n], p.starts.get(e.b).unwrap(phistextNowhere));
+					made[v] = n;
+					phisplaceRemember(p, x, v);
+					f.setArgs(v, f.block(e.b).preds.map(_ => nothing).collect());
+					if sets.get(e.b).isNone() {
+						sets[e.b] = true;
+						heap.add(e.b);
+					}
+				}
+				for c in children(b) {
+					if seen.get(c).isNone() {
+						seen[c] = true;
+						work.push(c);
+					}
+				}
+			}
+			p.steps.push([x, `b${root}`, fmt.sprint(deep(root)), text.join(walked, " "), text.join(left, ", "), text.join(placed, " ")]);
+		}
+	}
+	// 4. What each read gives.
+	var now = vars.map(_ => nothing).collect();
+	var stack: List<(int, int, int)> = [(f.entry, 0, 0)]; // a block, or 0 with a variable and its value
+	for len(stack) > 0 {
+		val b, n, v = stack.pop().unwrap((0, 0, 0));
+		if b == 0 {
+			now[n] = v;
+			continue;
+		}
+		val set = (n: int, v: int) => {
+			stack.push((0, n, now[n]));
+			now[n] = v;
+		};
+		for v in f.block(b).values {
+			if val Some(n) = made.get(v) {
+				set(n, v);
+			}
+		}
+		for v in f.block(b).values {
+			if f.value(v).op == "FwdRef" {
+				val n = number[phisplaceVariable(p, v)];
+				f.value(v).op = "Copy";
+				f.value(v).aux = None;
+				f.setArgs(v, [now[n]]);
+			}
+		}
+		for n, x in vars {
+			if val Some(v) = p.defs.get(b).andThen(m => m.get(x)) {
+				set(n, v);
+			}
+		}
+		for e in f.block(b).succs {
+			for v in f.block(e.b).values {
+				if val Some(n) = made.get(v) {
+					if f.value(now[n]).op != "Unknown" {
+						f.setArg(v, e.i, now[n]);
+					}
+				}
+			}
+		}
+		for c in children(b) {
+			stack.push((c, 0, 0));
+		}
+	}
+	// 5. What nothing reaches.
+	for b in f.order {
+		for v in f.block(b).values {
+			if f.value(v).op == "FwdRef" {
+				f.value(v).op = "Unknown";
+				f.value(v).aux = None;
+			}
+		}
+	}
+	return Ok();
+}
+
+fn phisplaceAll(p: *PhistextFunc) Result<void, string> { if len(p.f.order) <= 500 { phisplaceSimple(p) } else { phisplaceLarge(p) } }
