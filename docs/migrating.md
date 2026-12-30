@@ -1196,3 +1196,11 @@ names its line.
 **Both:** the constant of `DATA x+0(SB)/1, $300` has to fit the bytes
 that it is given, and a `TEXT` with a frame or arguments of more than 1 GB
 is refused.
+
+## 16. After 1.0.0-rc.4 (by hand)
+
+- **Braces around one expression in an arm** are a block, whether the
+  `match` is a statement or a value: `return match n { 1 => { 2 }, _ => 3 };`
+  was refused, since `{ 2 }` was the value of a struct. Only a struct of one
+  field written so in an arm needs an edit: for `_ => { size }` write
+  `_ => {size: size}` or `_ => Box(size)`.

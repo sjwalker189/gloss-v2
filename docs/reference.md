@@ -3282,7 +3282,9 @@ As a statement, an arm is an expression, a statement or a block. As
 a value ([Blocks as values](#blocks-as-values)), the arms' values
 have one type, or all go where the context's type is expected; an arm
 that leaves (`return`, `break`, `continue`, `panic`), or a block that
-ends so, needs no value.
+ends so, needs no value. Braces around one expression are a block there
+too: `1 => { 2 }` gives 2. With a `:`, a `,` or a `...`, or with nothing
+in them, they are a struct or a map as elsewhere.
 
 ```gloss
 import std.fmt;
