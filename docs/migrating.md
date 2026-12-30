@@ -677,8 +677,7 @@ it says; each is an error now, or does what docs/reference.md says.
   An `@open` enum of another package needs `_` within an option or a tuple
   too.
 - **An arm took a value that is not its own**: `Box<string>` a `Box<int>`,
-  one of two types with the same name in two packages the other, a constant
-  300 the `u8` 44, and `nil` in a `match typeof(x)`, where the union has no
+  one of two types with the same name in two packages the other, and `nil` in a `match typeof(x)`, where the union has no
   nil, its first type. The first two are right now, the others errors. So
   are `int => ...` where the value is of a type parameter's type, which
   named the value `int`; a field given twice in a pattern, or a name, as in
