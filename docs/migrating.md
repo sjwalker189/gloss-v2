@@ -696,12 +696,15 @@ it says; each is an error now, or does what docs/reference.md says.
 - **The end of a function with a result** (docs/reference.md, Blocks as
   values). `for val P = v { ... }` ends when `v` doesn't match, a `break`
   in an operand or below a label leaves its loop, and only the language's
-  `panic` and `todo` and `std.os`'s `exit` stop the program, not a
-  function called `todos`. A function that reached its end so returned 0,
+  `panic` and `todo` and `std.os`'s `exit` and `fail` stop the program,
+  not a function called `todos`, nor one of your own that calls them:
+  write `die(e); panic("unreachable")` in an arm that has no value. A function that reached its end so returned 0,
   or a pointer to nothing. An `fn(x: int) int { ... }` without its last
   `return` failed inside the compiler.
 - **Every arm of a `match` that has a value gives one**, or leaves. `match n
-  { 1 => 1, _ => { save(); } }` gave 0, or a pointer to nothing.
+  { 1 => 1, _ => { save(); } }` gave 0, or a pointer to nothing. What a
+  `defer { ... }` runs has no result to give: `return 5;` and `yield 1;` in
+  it are errors, and `return;` ends the block.
 - **A `Result` is assigned before it is read** also after a `for val`, a
   `break` out of an operand, below a label or with a value, a label before
   a `match`, in an arrow function outside of all functions, and as the
