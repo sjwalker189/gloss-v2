@@ -327,7 +327,7 @@ is held to is in the last column.
 | `operands-says` | check | statements in that function, or a whole program, and all messages, or "accepted" | the compiler's checker, and the pseudocode |
 | `operands-steps` | fence | an expression in that function, a line each, with `TYPE <- ` before it if a type is expected | the pseudocode, run: the calls of `check` |
 | `operands-words` | check | words that the pseudocode of 2.10 takes from elsewhere | the pseudocode uses each, no page defines it, and all tables together have every such word once |
-| `callsch-says` | check | a statement of the function `ask` in `running/callsch.gl`, or a program, and the messages, or "accepted" | the checker, and the pseudocode of the pages, which `running/operands` runs |
+| `callsch-says` | check | a statement of the function `ask` in `running/callsch.gl`, or a program, and the messages, or "accepted" | the checker, and the pseudocode of the pages, which `running/operands` runs, with the compiler's faults and without them |
 | `callsch-gives` | check | an expression, the type expected of it, and its mode, type, value and conversion | the same two |
 | `callsch-infers` | check | a call, the type expected of it, and its type arguments | the same two |
 | `callsch-learned` | check | the steps of the inference of the call in the first column's title, and what each finds. `expected=T`: the type expected of the call | the pseudocode, step by step, and the checker's result |
