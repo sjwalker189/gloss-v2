@@ -1,0 +1,283 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package walk;
+
+import compiler.backend.ir;
+import compiler.backend.typecheck;
+import compiler.backend.types;
+
+// Operands are evaluated from left to right. Ordering an operand moves the
+// calls in it to statements before the expression, and leaves in the
+// expression what only reads: n in n + f(), which would so be read after
+// f has run. That is the same thing, unless f changes n. So once the
+// operands after n are ordered, the statements they left are looked at,
+// and if one of them may write what n reads, n's value is taken before
+// them, in a temporary.
+//
+// Nothing is looked at if the later operands left no statement, which is
+// most of the time. The place that is assigned to, sliced or indexed, or
+// that a method takes the address of, is no operand: xs in xs[f()] and
+// xs[0].add(f()), and p in p.x = f(), are read when the element or the
+// field is, so what is stored isn't lost if f appends to xs.
+
+// Writes is what some statements may write.
+struct Writes {
+	memory: bool, // whatever a pointer, a list or a map leads to, and package variables
+	names: List<*ir.Name>, // these local variables
+}
+
+impl OrderState {
+	// mark returns the place in out where an operand just ordered has its
+	// value, for settle.
+	fn mark(&self) int { return len(self.out); }
+
+	// settle returns n, an operand ordered up to mark, or a copy of its
+	// value made there if a statement since may write what n reads. The
+	// result MUST be assigned back to n.
+	fn settle(&self, n: ir.Node, mark: int) ir.Node {
+		if len(self.out) == mark || n == nil {
+			return n;
+		}
+		var w: Writes;
+		w.add(self.out[mark:]);
+		return self.settleFrom(n, mark, &w);
+	}
+
+	fn settleFrom(&self, n: ir.Node, mark: int, w: *Writes) ir.Node {
+		if n == nil || !w.any() {
+			return n;
+		}
+		match n.op() {
+			// The parts of a value being made are operands themselves.
+			ir.ostructkey => {
+				val n = n.(*ir.StructKeyExpr);
+				n.value = self.settleFrom(n.value, mark, w);
+				return n;
+			}
+			ir.okey => {
+				val n = n.(*ir.KeyExpr);
+				n.value = self.settleFrom(n.value, mark, w);
+				return n;
+			}
+			// The method of an interface value: the value's.
+			ir.odotinter => {
+				val n = n.(*ir.SelectorExpr);
+				n.x = self.settleFrom(n.x, mark, w);
+				return n;
+			}
+			// x.m(), of a method that takes x's address: x is a place.
+			ir.oaddr => {
+				val a = n.(*ir.AddrExpr);
+				if a.implicit() {
+					self.settleIndexes(a.x, mark, w);
+					return n;
+				}
+			}
+			_ => {},
+		}
+		if !w.reads(n) {
+			return n;
+		}
+		return self.copyAt(n, mark);
+	}
+
+	// copyAt puts the value of n in a temporary where mark is.
+	fn copyAt(&self, n: ir.Node, mark: int) ir.Node {
+		// (Not one of the free ones, which the statements since may use.)
+		val v = typecheck.tempAt(n.pos(), ir.curFunc, n.Type());
+		self.temp = append(self.temp, v);
+		val as = typecheck.stmt(ir.newAssignStmt(n.pos(), v, n));
+		val rest = self.out[mark:].concat();
+		self.out = append(append(self.out[:mark], as), rest...);
+		return v;
+	}
+
+	// pair orders two operands.
+	fn pair(&self, x: ir.Node, y: ir.Node) (ir.Node, ir.Node) {
+		val l = self.expr(x, nil);
+		val at = self.mark();
+		val r = self.expr(y, nil);
+		return self.settle(l, at), r;
+	}
+
+	// settleList settles the operands l, each ordered up to its mark. From
+	// the last on: what is put in at one's mark is behind those before it.
+	fn settleList(&self, l: List<ir.Node>, marks: List<int>) {
+		if len(l) == 0 || marks[0] == len(self.out) {
+			return;
+		}
+		var w: Writes;
+		var end = len(self.out);
+		for var i = len(l) - 1; i >= 0; i-- {
+			w.add(self.out[marks[i]:end]);
+			end = marks[i];
+			l[i] = self.settleFrom(l[i], marks[i], &w);
+		}
+	}
+
+	// settlePlace settles the indexes in n, a place to assign to that was
+	// ordered up to mark. call says that a call follows which isn't in out
+	// yet.
+	fn settlePlace(&self, n: ir.Node, mark: int, call: bool) {
+		if n == nil || n.op() == ir.oname || len(self.out) == mark && !call {
+			return;
+		}
+		var w: Writes;
+		w.memory = call;
+		w.add(self.out[mark:]);
+		self.settleIndexes(n, mark, &w);
+	}
+
+	// places orders the places l that are assigned to and returns the mark
+	// of each, for settlePlaces.
+	fn places(&self, l: List<ir.Node>) List<int> {
+		val marks = make(List<int>, len(l));
+		for i, x in l {
+			l[i] = self.expr(x, nil);
+			marks[i] = self.mark();
+		}
+		return marks;
+	}
+
+	fn settlePlaces(&self, l: List<ir.Node>, marks: List<int>, call: bool) {
+		for var i = len(l) - 1; i >= 0; i-- {
+			self.settlePlace(l[i], marks[i], call);
+		}
+	}
+
+	// readNow returns the place n, ordered, as a value to read as well.
+	fn readNow(&self, n: ir.Node) ir.Node {
+		if n.op() == ir.oname {
+			return n;
+		}
+		val r = ir.deepCopy(n.pos(), n);
+		if r.op() == ir.oindexmap {
+			r.(*ir.IndexExpr).assigned = false;
+		}
+		return r;
+	}
+
+	fn settleIndexes(&self, n: ir.Node, mark: int, w: *Writes) {
+		match n.op() {
+			ir.oindex | ir.oindexmap => {
+				val n = n.(*ir.IndexExpr);
+				// (The index is put in first, so that the base's goes
+				// before it.)
+				n.index = self.settleFrom(n.index, mark, w);
+				self.settleIndexes(n.x, mark, w);
+			}
+			ir.odot | ir.odotptr => self.settleIndexes(n.(*ir.SelectorExpr).x, mark, w),
+			ir.oderef => self.settleIndexes(n.(*ir.StarExpr).x, mark, w),
+			ir.oconvnop => self.settleIndexes(n.(*ir.ConvExpr).x, mark, w),
+			ir.oparen => self.settleIndexes(n.(*ir.ParenExpr).x, mark, w),
+			_ => {},
+		}
+	}
+}
+
+impl Writes {
+	fn any(&self) bool { return self.memory || len(self.names) > 0; }
+
+	// add adds what the statements l may write.
+	fn add(&self, l: ir.Nodes) {
+		for n in l {
+			_ = ir.any(n, x => {
+				self.node(x);
+				return false;
+			});
+		}
+	}
+
+	fn node(&self, n: ir.Node) {
+		match n.op() {
+			ir.oas => self.target(n.(*ir.AssignStmt).x),
+			ir.oasop => self.target(n.(*ir.AssignOpStmt).x),
+			ir.oas2 | ir.oas2DOTTYPE | ir.oas2FUNC | ir.oas2MAPR | ir.oas2RECV | ir.oselrecv2 => for x in n.(*ir.AssignListStmt).lhs {
+				self.target(x);
+			},
+			ir.orange => {
+				val n = n.(*ir.RangeStmt);
+				self.target(n.key);
+				self.target(n.value);
+			}
+			ir.ocallfunc => {
+				// (An intrinsic is an instruction or a few. One that
+				// writes is given a pointer.)
+				val c = n.(*ir.CallExpr);
+				if !ir.isIntrinsicCall(c) || c.args.any(a => a.Type().hasPointers()) {
+					self.memory = true;
+				}
+			}
+			ir.ocallinter | ir.ocallmeth | ir.oappend | ir.ocopy | ir.oclear | ir.odelete | ir.osend | ir.orecv | ir.oselect | ir.odefer | ir.ogo | ir.orecover => self.memory = true,
+			_ => {},
+		}
+	}
+
+	fn target(&self, n: ir.Node) {
+		if n == nil || ir.isBlank(n) {
+			return;
+		}
+		if val x, ok = ir.outerValue(n).(*ir.Name); ok && x.op() == ir.oname {
+			if inMemory(x) {
+				self.memory = true;
+			}
+			self.names.push(x);
+			return;
+		}
+		self.memory = true;
+	}
+
+	// reads reports whether evaluating n reads what these write.
+	fn reads(&self, n: ir.Node) bool {
+		if n == nil {
+			return false;
+		}
+		match n.op() {
+			ir.oname => {
+				val x = n.(*ir.Name);
+				return x.class != ir.pfunc && (self.memory && inMemory(x) || self.names.any(m => m == x));
+			}
+			ir.oliteral | ir.onil | ir.otype | ir.omethexpr | ir.olinksymoffset | ir.oclosure => return false,
+			// &x and &x.f read nothing, and &p.f only p.
+			ir.oaddr => return self.addressReads(n.(*ir.AddrExpr).x),
+			ir.oderef | ir.odotptr | ir.oindexmap | ir.obytes2STR | ir.orunes2STR | ir.oslice2ARR => if self.memory {
+				return true;
+			},
+			ir.oindex => if self.memory && !n.(*ir.IndexExpr).x.Type().isArray() && !n.(*ir.IndexExpr).x.Type().isString() {
+				return true;
+			},
+			// (uintptr(unsafe.pointer(p)) belongs to the call it is an
+			// argument of, which keeps what it points to where it is.)
+			ir.oconvnop => if n.Type().isUintptr() && n.(*ir.ConvExpr).x.Type().isUnsafePtr() {
+				return false;
+			},
+			_ => {},
+		}
+		return ir.doChildren(n, x => self.reads(x));
+	}
+
+	fn addressReads(&self, n: ir.Node) bool {
+		return match n.op() {
+			ir.oname => false,
+			ir.odot => self.addressReads(n.(*ir.SelectorExpr).x),
+			ir.odotptr => self.reads(n.(*ir.SelectorExpr).x),
+			ir.oderef => self.reads(n.(*ir.StarExpr).x),
+			ir.oparen => self.addressReads(n.(*ir.ParenExpr).x),
+			ir.oindex => {
+				val n = n.(*ir.IndexExpr);
+				self.reads(n.index) || if n.x.Type().isArray() { self.addressReads(n.x) } else { self.reads(n.x) }
+			},
+			_ => ir.doChildren(n, x => self.reads(x)),
+		};
+	}
+}
+
+// inMemory reports whether a call may write x: it is no local variable, or
+// one that something points to or a closure changes.
+fn inMemory(x: *ir.Name) bool {
+	return x.addrtaken() || !x.onStack();
+}
+
+var _: *types.Type;

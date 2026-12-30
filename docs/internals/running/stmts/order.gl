@@ -1,0 +1,316 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// What the page on the order of initialization takes from elsewhere: the
+// objects of the names in a node, and what belongs to an object.
+
+import std.cmd.glossc.ast;
+import std.cmd.glossc.check;
+import std.cmd.glossc.cst;
+import std.cmd.glossc.types;
+import std.text;
+
+struct Texts {
+	world: *World,
+	funcs: Map<types.Object, List<cst.Node>> = {}, // the texts of a function
+	named: Map<string, List<cst.Node>> = {}, // those of a method, by "Type.method"
+	fields: Map<string, List<cst.Node>> = {}, // the default values of a type's fields
+	at: List<(cst.Node, int)> = [], // each of these nodes with its file
+}
+
+fn textsOfWorld(w: *World) *Texts {
+	val t = &Texts(world: w);
+	for i, f in w.files {
+		for d in f.root.decls() {
+			match d {
+				Fn(f) => t.add(i, f, ""),
+				Struct(s) => {
+					t.methods(i, s.name().map(n => n.text()).unwrap(""), s.methods());
+					var ds: List<cst.Node> = [];
+					for x in s.fields() {
+						if val Some(v) = x.defaultValue() {
+							t.at.push((v.syntax(), i));
+							ds.push(v.syntax());
+						}
+					}
+					t.fields[s.name().map(n => n.text()).unwrap("")] = ds;
+				},
+				Enum(s) => t.methods(i, s.name().map(n => n.text()).unwrap(""), s.methods()),
+				Type(s) => t.methods(i, s.name().map(n => n.text()).unwrap(""), s.methods()),
+				Interface(s) => t.methods(i, s.name().map(n => n.text()).unwrap(""), s.methods()),
+				Extend(e) => {
+					if val Some(Name(nt)) = e.typ() {
+						val path = nt.path();
+						if len(path) == 1 {
+							t.methods(i, path[0].text(), e.methods());
+						}
+					}
+				},
+				_ => {},
+			}
+		}
+	}
+	for f, df in w.info.defaultBodies {
+		t.funcs[f] = t.of(df.0, df.1);
+	}
+	return t;
+}
+
+impl Texts {
+	fn of(&self, d: ast.FnDecl, file: int) List<cst.Node> {
+		var out: List<cst.Node> = [];
+		if val Some(b) = d.body() {
+			self.at.push((b.syntax(), file));
+			out.push(b.syntax());
+		}
+		for p in d.params() {
+			if val Some(v) = p.defaultValue() {
+				self.at.push((v.syntax(), file));
+				out.push(v.syntax());
+			}
+		}
+		return out;
+	}
+
+	fn add(&self, file: int, d: ast.FnDecl, owner: string) {
+		if val Some(n) = d.name() {
+			if val Some(o) = self.world.info.defs.get(check.tokenKey(file, n)) {
+				self.funcs[o] = self.of(d, file);
+			}
+			if owner != "" {
+				self.named[owner + "." + n.text()] = self.of(d, file);
+			}
+		}
+	}
+
+	fn methods(&self, file: int, owner: string, ms: List<ast.FnDecl>) {
+		for m in ms {
+			self.add(file, m, owner);
+		}
+	}
+
+	fn file(&self, n: cst.Node) int {
+		return self.at.find(p => p.0 == n).map(p => p.1).unwrap(0);
+	}
+
+	fn namesIn(&self, n: cst.Node) Val {
+		var out: List<Val> = [];
+		self.names(self.file(n), n, &out);
+		return items(out);
+	}
+
+	// givenIn finds the values in n that become an interface's, where the
+	// checker has recorded it, and looks up the methods.
+	fn givenIn(&self, n: cst.Node) Val {
+		var out: List<Val> = [];
+		self.given(self.file(n), n, &out);
+		return items(out);
+	}
+
+	fn given(&self, file: int, n: cst.Node, out: *List<Val>) {
+		val key = check.nodeKey(file, n);
+		var pairs = self.world.info.given.filter(g => g.0 == key).map(g => (g.1, g.2)).collect();
+		if val Some(c) = self.world.info.implicit.get(key) {
+			if c.kind == check.ConversionKind.ToInterface {
+				pairs.push((c.from, c.to));
+			}
+		}
+		for p in pairs {
+			val it, ok = p.1.underlying().(*types.Interface);
+			if ok && receiverOf(p.0).map(r => r.obj.pkg == Some(self.world.pkg)).unwrap(false) {
+				var ms = types.methodSet(it).map(m => m.name).collect();
+				ms.sort();
+				for m in ms {
+					if val MethodSel(f, _) = types.lookup(p.0, m) {
+						(*out).push(Val.Func(f));
+					}
+				}
+			}
+		}
+		for c in n.children() {
+			self.given(file, c, out);
+		}
+	}
+
+	fn names(&self, file: int, n: cst.Node, out: *List<Val>) {
+		for el in n.elements() {
+			match el {
+				ChildToken(t) => if val Some(o) = self.world.info.uses.get(check.tokenKey(file, t)) {
+					(*out).push(objectVal(Some(o)));
+				},
+				ChildNode(c) => self.names(file, c, out),
+			}
+		}
+		val key = check.nodeKey(file, n);
+		if val Some(x) = self.world.info.extSels.get(key) {
+			(*out).push(Val.Func(x.fn_));
+		}
+		if n.kind() == cst.NodeKind.ObjectExpr {
+			if val Some(t) = self.world.info.types.get(key).andThen(tv => receiverOf(tv.typ)) {
+				val o: types.Object = t.obj;
+				(*out).push(objectVal(Some(o)));
+			}
+		}
+		if val Some(targs) = self.world.info.instances.get(key) {
+			self.wanted(targs, self.paramsAt(file, n), out);
+		} else if val Some(Call(c)) = ast.expr(n) {
+			// (G(x: s), whose arguments were found from x.)
+			if c.callee().andThen(f => self.world.info.types.get(check.nodeKey(file, f.syntax()))).map(tv => tv.mode == check.Mode.TypeExpr).unwrap(false) {
+				if val Some(t) = self.world.info.types.get(key).andThen(tv => receiverOf(tv.typ)) {
+					self.wanted(t.targs, (t.origin ?? t).tparams, out);
+				}
+			}
+		}
+	}
+
+	// paramsAt are the type parameters of the generic function or type that n
+	// names.
+	fn paramsAt(&self, file: int, n: cst.Node) List<*types.TypeParam> {
+		var tps: List<*types.TypeParam> = [];
+		var at = n;
+		for {
+			for t in at.tokens() {
+				if val Some(o) = self.world.info.uses.get(check.tokenKey(file, t)) {
+					if val f, ok = o.(*types.Func); ok {
+						tps = f.sig.tparams;
+					} else if val tn, ok = o.(*types.TypeName); ok {
+						if val Some(nt) = tn.typ.andThen(t => receiverOf(t)) {
+							tps = (nt.origin ?? nt).tparams;
+						}
+					}
+				}
+			}
+			at = match at.children().first() {
+				Some(c) if len(tps) == 0 => c,
+				_ => break,
+			};
+		}
+		return tps;
+	}
+
+	// wanted adds the methods of the type arguments that the constraints name:
+	// the generic code can call them.
+	fn wanted(&self, targs: List<types.Type>, tps: List<*types.TypeParam>, out: *List<Val>) {
+		for i, t in targs {
+			if i >= len(tps) {
+				break;
+			}
+			if val iface, ok = tps[i].constraint.underlying().(*types.Interface); ok {
+				for m in types.methodSet(iface) {
+					if val MethodSel(f, _) = types.lookup(t, m.name) {
+						(*out).push(Val.Func(f));
+					}
+				}
+			}
+		}
+	}
+
+	fn textsOf(&self, v: Val) Val {
+		var out: List<cst.Node> = [];
+		match v {
+			Func(f) => match self.funcs.get(f) {
+				Some(ts) => out = ts,
+				// A method, perhaps of an instance or from an interface.
+				None => if val Some(n) = f.sig.recv.andThen(r => receiverOf(r.typ)) {
+					if n.obj.pkg == Some(self.world.pkg) {
+						out = self.named.get(n.obj.name + "." + f.name) ?? self.inherited(f.name);
+					}
+				},
+			},
+			Object(o) => match typeof(o) {
+				*types.TypeName => if o.pkg == Some(self.world.pkg) {
+					out = self.fields.get(o.name) ?? [];
+				},
+				_ => {},
+			},
+			_ => {},
+		}
+		return items(out.map(n => Val.Node(n)).collect());
+	}
+
+	// inherited: a method that no impl has is the default of an interface.
+	fn inherited(&self, name: string) List<cst.Node> {
+		for k, ts in self.named {
+			if k.endsWith("." + name) && len(ts) > 0 {
+				return ts;
+			}
+		}
+		return [];
+	}
+}
+
+// An Init of the pages: its variables, its value, and the token for a
+// message.
+fn initsOf(w: *World, t: *Texts, alone: bool) List<Val> {
+	var out: List<Val> = [];
+	var file = 0;
+	val push = (vars: List<Val>, value: cst.Node, name: cst.SyntaxToken) => {
+		t.at.push((value, file));
+		out.push(Val.Rec(&Rec(kind: "Init", fields: [("vars", items(vars)), ("value", Val.Node(value)), ("name", Val.Token(name))])));
+	};
+	for i, f in w.files {
+		file = i;
+		for d in f.root.decls() {
+			val vd = match d {
+				Var(vd) => vd,
+				Const(vd) => vd,
+				_ => continue,
+			};
+			val vs = vd.values();
+			val ns = vd.names();
+			if len(vs) == 0 {
+				continue;
+			}
+			var objects: List<Val> = [];
+			var isVar: List<bool> = [];
+			for n in ns {
+				val o = w.pkg.scope.lookup(n.text());
+				val yes = match o {
+					Some(o) => match typeof(o) {
+						*types.Var => true,
+						_ => false,
+					},
+					None => false,
+				};
+				isVar.push(yes || n.text() == "_");
+				objects.push(if n.text() == "_" { Val.Text("_") } else { objectVal(o) });
+			}
+			if len(vs) == len(ns) || alone {
+				for j, n in ns {
+					if isVar[j] && !(alone && n.text() == "_") {
+						push([objects[j]], if len(vs) == len(ns) { vs[j].syntax() } else { vs[0].syntax() }, n);
+					}
+				}
+			} else if isVar[0] {
+				push(objects, vs[0].syntax(), ns[0]);
+			}
+		}
+	}
+	return out;
+}
+
+fn initName(v: Val) string {
+	if val Rec(r) = v {
+		if val Some((_, Items(l))) = r.fields.find(f => f.0 == "vars") {
+			return text.join(l.items.map(x => match x {
+				Var(v) => v.name,
+				_ => "_",
+			}), ", ");
+		}
+	}
+	return "?";
+}
+
+fn receiverOf(t: types.Type) ?*types.Named {
+	var u = types.unalias(t);
+	if val p, ok = u.(*types.Pointer); ok {
+		u = types.unalias(p.elem);
+	}
+	if val n, ok = u.(*types.Named); ok {
+		return Some(n);
+	}
+	return None;
+}

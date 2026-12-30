@@ -54,6 +54,21 @@ is held to is in the last column.
 | `types-prints` | check | a type as it is written, and as it is printed in a program; a third column is for the package `acme/kit` | the checker, with the declarations of `running/types.gl` |
 | `types-records` | check | the records of some files that have a method, and their fields; the files, split by `,`, and the method follow the name | the source |
 | `types-under` | check | a type, and its underlying type | the checker |
+| `stmts-says` | check | statements of the function `ask` in `running/stmts.gl`, or a program, and the messages, or "accepted" | the checker, and the pseudocode of the pages, which `running/stmts` runs |
+| `stmts-gives` | check | an expression, the type expected of it, and its type | the same two |
+| `stmts-names` | check | a statement, and the names that it declares with their types | the same two |
+| `stmts-ends` | check | the body of a function, and "reached" or "not reached": its end | the pseudocode, and the checker |
+| `stmts-sets` | check | the statements of `running/stmtsflow.gl`, with the assigned variables before and behind each | the pseudocode |
+| `stmts-messages` | check | the names and texts of messages on statements | the pseudocode uses each; an example gives each, with the checker's text |
+| `stmts-words` | check | the words that the pseudocode on statements takes from elsewhere | `running/stmts/host.gl`, each once, and the pseudocode |
+| `stmts-crashes` | check | programs that would follow a pointer to nothing, and what a checker has to know to refuse them | the checker, and the pseudocode, with `running/stmtscrash.gl` |
+| `stmts-planted` | check | a mistake in a rule of flow, and the page with the rule | `running/stmts/planted.txt`: one of 100 made bodies shows each |
+| `stmts-order` | check | variables of a package, and the order in which they are set | the pseudocode, and the program, whose values print their names |
+| `stmts-unset` | check | programs whose variable `a` needs `b`, and by what way | each is run: `a` has the value of `b` |
+| `stmts-steps` | fence | `main`, or statements: each statement of the walk with the names that it declares | the pseudocode, run |
+| `stmts-paths` | fence | a function: each statement with the paths that are narrowed before it | the same |
+| `stmts-tails` | fence | a function: each last expression, what it is the value of, and the type that is wanted | the same |
+| `stmts-part` | fence | lines that a page adds to the pseudocode of another one | `running/stmts/changes.txt`, whose changes are made before the pages are run |
 | `types-graph` | directive | `{{types-graph NAME... in FILE \| CAPTION}}`: the checker's records of types as a drawing | the checker |
 | `typedata` | stage | `typedata NAME...`: the same as lines of data | the checker |
 | `scopes` | stage | `scopes FUNC`: the scopes around the body of a function, with their names | the checker |

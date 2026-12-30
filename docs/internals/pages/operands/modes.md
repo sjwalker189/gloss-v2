@@ -99,15 +99,15 @@ check(e, hint, called):
     return x
 ```
 
-`narrowed(e)` is for a `?*T` that a test has shown not to be `None`. [[2.16]] keeps the list of such paths, and answers here with `*T` for a name or a field that is one of them. For two nodes it answers `none` all the same: the whole left side of an assignment, and the whole operand of `&`. There the variable is meant and not the pointer in it, so in `near = None` and `&near` the name is a `?*Pen`. Nothing inside such a node is excepted, and parentheses are a node of their own. So `near` is a `*Pen` in `near.ink = 1`, and in `(near) = None` too, which is therefore refused.
+`narrowed(e)` is for a `?*T` that a test has shown not to be `None`. [[2.16]] keeps the list of such paths, and answers here with `*T` for a name or a field that is one of them. For two nodes it answers `none` all the same: the whole left side of an assignment, and the whole operand of `&`. There the variable is meant and not the pointer in it, so in `near = None` and `&near` the name is a `?*Pen`. Nothing else inside such a node is excepted, so `near` is a `*Pen` in `near.ink = 1`. Parentheses change nothing: `(near) = None` and `&(near)` are the same. [A test that is needless](../stmts/narrowing.md#paths) is the third exception.
 
 {{check operands-says}}
 | In a function | What the checker says |
 | --- | --- |
 | `var h = near; if h != None { h = None; }` | accepted |
-| `var h = near; if h != None { (h) = None; }` | `undefined: None` |
+| `var h = near; if h != None { (h) = None; }` | accepted |
 | `if near != None { val z: *?*Pen = &near; _ = z; }` | accepted |
-| `if near != None { val z: **Pen = &(near); _ = z; }` | accepted |
+| `if near != None { val z: *?*Pen = &(near); _ = z; }` | accepted |
 | `if near != None { near.ink = 1; }` | accepted |
 
 `near` is a parameter of the type `?*Pen`, and [below](#where-a-value-is-needed) are the declarations of all examples.

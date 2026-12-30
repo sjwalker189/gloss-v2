@@ -10,35 +10,107 @@ package check;
 // a plain pointer).
 //
 //	if p != None { p.v }            // p is *T in the then block
-//	if p == None { return }; p.v    // and after the if, for the rest of the block
+//	if p == None { return }; p.v    // and after the if
 //	for p != None { p.v; p = p.next }
 //	p != None && p.v > 0            // and on the right of &&
 //
-// A path is a local (p) or a selector path from one (self.next, p.a.b).
-// Reads of a narrowed path are *T; writes to it end its narrowing, as a
-// call or any store through memory ends every selector path's (it may
-// change the field). A loop ends, as it starts, the narrowing of what it
-// assigns anywhere in it; a closure starts with nothing narrowed, and a
-// name a closure assigns is never narrowed.
+// What is narrowed is a path, a local (p) or a selector path from one
+// (self.next, p.a.b). Checker.known holds those known to be there at the
+// place where the check is. It goes with the check, statement by
+// statement and operand by operand, in the order in which they run: a
+// test adds to it, and an assignment to the variable, a store through
+// memory and code that isn't seen here take from it. Where a way forks
+// each branch begins with the list of the fork, and where ways meet, what
+// all of them have is left; one that doesn't get there, for it ends in a
+// return, takes no part. A break takes the list along to where it goes.
+// (A list is never changed in place, so a fork can keep it.)
+//
+// A path is far if other code can reach what it goes through: every
+// selector path, a variable of the package, and a local that something
+// has given away: a function in the body assigns to it, & points to it,
+// or a method takes its address. A call, or anything else that runs code
+// (a pipeline, a template or echo, which call string methods, an element,
+// a yield, an iterator, a default value), takes every far path from the
+// list.
+//
+// A function in the body, and a defer's block, run at another time: they
+// start with nothing known, and in them a variable from outside counts as
+// given away if anything outside may change it while they run (atLarge).
 
 import std.internal.strings;
 
 import compiler.ast;
 import compiler.cst;
+import compiler.syntax;
 import compiler.types;
 
-// A NilNarrowing is a narrowed path: the *T its reads have, and the
-// object it starts at (a variable shadowing it isn't narrowed).
-struct NilNarrowing {
-	typ: types.Type,
+// A Known is a path known to be there: the *T its reads have, and the
+// object it starts at (a variable shadowing it isn't narrowed). With copy
+// it is what x is T has shown, which is only asked for where the copy of
+// x is made (lasting).
+struct Known {
+	key: string,
 	root: types.Object,
+	typ: types.Type,
+	// inFn: root is a variable of the function.
+	inFn: bool,
+	// outer: it is declared outside of the body, which runs at another
+	// time, that it is known in.
+	outer: bool = false,
+	copy: bool = false,
 }
 
-// NilSaved is the narrowing state around a function's body.
+// Ways is what is known if a condition is true, and if it is false.
+struct Ways {
+	yes: List<Known>,
+	no: List<Known>,
+}
+
+// A Way is a statement around the one being checked that a break leaves:
+// a loop, or one with a label. out is what all ways out so far have in
+// common (None: there is none yet), and again that of the ways to the
+// next turn.
+struct Way {
+	at: cst.Node,
+	out: ?List<Known>,
+	again: ?List<Known>,
+}
+
+// An Open is a name that is given away: by the method by, if that takes
+// its address, which depends on its type, or for certain ("").
+struct Open {
+	name: string,
+	by: string,
+}
+
+// A Giver is where names are given away: the names are searched for once
+// it matters.
+enum Giver {
+	Methods,           // a method may, anywhere in the function
+	Loop(cst.Node),    // what the loop gives away anywhere in it
+	Later(cst.Node),   // what a body that runs at another time changes
+	AtLarge(cst.Node), // what may be changed while that body runs
+	Name(string),
+}
+
+// NilSaved is the narrowing state around a body that runs at another
+// time.
 struct NilSaved {
-	narrow: Map<string, NilNarrowing>,
-	unnarrowable: Map<string, bool>,
-	guards: List<string>,
+	known: List<Known>,
+	open: int,
+	apartAt: ?cst.Node,
+	apartIn: ?*types.Scope,
+}
+
+// FuncSaved is the state around a function that is in no other.
+struct FuncSaved {
+	known: List<Known>,
+	open: List<Giver>,
+	openIn: ?cst.Node,
+	apartAt: ?cst.Node,
+	apartIn: ?*types.Scope,
+	ways: ?(cst.Node, Ways),
+	jumps: List<*Way>,
 }
 
 // pathKey returns the text of a path, a name or a selector path from
@@ -76,38 +148,279 @@ fn isNoneExpr(e: ast.Expr) bool {
 	return strings.trimSpace(e.syntax().text()) == "None";
 }
 
-// effectsIn adds to names the names the subtree assigns, and reports
-// whether it calls anything or stores through memory (x.f = v, *p = v).
+// common returns what two ways that meet have both, where None is a way
+// that nobody comes along.
+fn common(a: ?List<Known>, b: ?List<Known>) ?List<Known> {
+	return match (a, b) {
+		(None, _) => b,
+		(_, None) => a,
+		(Some(x), Some(y)) => if len(x) == 0 { a } else if len(y) == 0 { b } else { Some(x.filter(p => holds(y, p)).collect()) },
+	};
+}
+
+fn holds(ps: List<Known>, p: Known) bool {
+	return ps.any(q => q.key == p.key && q.root == p.root && q.copy == p.copy && types.identical(q.typ, p.typ));
+}
+
+fn adding(ps: List<Known>, p: ?Known) List<Known> {
+	return match p {
+		Some(k) if !holds(ps, k) => ps.concat([k]),
+		_ => ps,
+	};
+}
+
+// effectsIn adds to names the names that n assigns to, and reports
+// whether it stores through memory (x.f = v, *p = v) or runs code not
+// seen here.
 fn effectsIn(n: cst.Node, names: Map<string, bool>) bool {
-	var mem = false;
-	for c in n.children() {
-		if c.kind() == cst.NodeKind.AssignStmt {
-			if val Some(ast.Stmt.Assign(a)) = ast.stmt(c) {
-				for t in a.targets() {
-					if val ast.Expr.Name(nm) = t {
-						if val Some(tok) = nm.name() {
-							names[tok.text()] = true;
-							continue;
-						}
-					}
+	var mem = runsCode(n);
+	if n.kind() == cst.NodeKind.AssignStmt {
+		if val Some(ast.Stmt.Assign(a)) = ast.stmt(n) {
+			for t in a.targets() {
+				if val Some(tok) = nameOf(t) {
+					names[tok.text()] = true;
+				} else {
 					mem = true;
 				}
 			}
-		} else if c.kind() == cst.NodeKind.CallExpr {
-			mem = true;
 		}
-		if effectsIn(c, names) {
-			mem = true;
+	}
+	for i in n.rawCount() {
+		if val Some(c) = n.rawNode(i) {
+			if effectsIn(c, names) {
+				mem = true;
+			}
 		}
 	}
 	return mem;
+}
+
+// runsCode reports whether n itself runs code not seen here.
+fn runsCode(n: cst.Node) bool {
+	return match n.kind() {
+		// ({} may be a struct whose fields' defaults call something.)
+		// (And others run while a task waits for a channel.)
+		CallExpr | ObjectExpr | Element | YieldStmt | EchoStmt | SendStmt | SelectStmt => true,
+		TemplateExpr => n.children().any(c => ast.expr(c).isSome()), // `${x}`
+		PrefixExpr => match ast.expr(n) {
+			Some(.Prefix(p)) => p.op().map(o => o.text() == "echo" || o.kind() == syntax.TokenKind.Arrow).unwrap(false),
+			_ => false,
+		},
+		BinaryExpr => match ast.expr(n) {
+			Some(.Binary(b)) => b.op().map(o => o.text() == "|>").unwrap(false),
+			_ => false,
+		},
+		ForStmt => mayIterate(n),
+		_ => false,
+	};
+}
+
+// mayIterate reports whether n is a loop that may go over an iterator,
+// whose type isn't known yet.
+fn mayIterate(n: cst.Node) bool {
+	return n.kind() == cst.NodeKind.ForStmt && match ast.stmt(n) {
+		Some(.For(f)) => f.isRange() && !match ast.forInit(f) {
+			Some(.Declare(d)) => match rangeOver(d) {
+				Some(.Literal(_)) => true,
+				_ => false,
+			},
+			_ => false,
+		},
+		_ => false,
+	};
+}
+
+// rangeOver returns what a loop with the clause d goes over: e of in e.
+fn rangeOver(d: ast.DeclareStmt) ?ast.Expr {
+	return match d.values().first() {
+		Some(.Range(r)) => r.value(),
+		v => v,
+	};
+}
+
+// addressedName returns the name x if n is &x, and not in the argument of
+// unsafe.Pointer: whoever writes unsafe vouches for what happens there.
+fn addressedName(n: cst.Node) ?string {
+	val p = match ast.expr(n) {
+		Some(.Prefix(p)) => p,
+		_ => return None,
+	};
+	if !p.op().map(o => o.kind() == syntax.TokenKind.BitwiseAnd).unwrap(false) {
+		return None;
+	}
+	val name = nameOf(p.operand()?)?;
+	var up = n.parent();
+	if up.map(u => u.kind() == cst.NodeKind.Arg).unwrap(false) {
+		up = up.andThen(u => u.parent()).andThen(u => u.parent());
+	}
+	if val Some(.Call(c)) = up.andThen(u => ast.expr(u)) {
+		if val Some(e) = c.callee() {
+			val text = strings.trimSpace(e.syntax().text());
+			if text == "unsafe.Pointer" || text == "unsafe.pointer" {
+				return None;
+			}
+		}
+	}
+	return Some(name.text());
+}
+
+// gift adds to out what n itself gives away. apart is set in a body that
+// runs at another time; f, if there is one, is a node around n whose own
+// variables don't count.
+fn gift(n: cst.Node, apart: bool, f: ?cst.Node, out: *List<Open>) {
+	val give = (at: cst.Node, name: string, by: string) => {
+		if !f.map(f => declaredWithin(at, name, f)).unwrap(false) {
+			out.push(Open(name: name, by: by));
+		}
+	};
+	match n.kind() {
+		AssignStmt => if apart {
+			if val Some(ast.Stmt.Assign(a)) = ast.stmt(n) {
+				for t in a.targets() {
+					if val Some(tok) = nameOf(t) {
+						give(n, tok.text(), "");
+					}
+				}
+			}
+		},
+		PrefixExpr => if val Some(name) = addressedName(n) {
+			give(n, name, "");
+		},
+		FieldExpr => if val Some(ast.Expr.Field(fe)) = ast.expr(n) {
+			if val (Some(b), Some(m)) = (fe.base().andThen(b => nameOf(b)), fe.field()) {
+				give(n, b.text(), m.text());
+			}
+		},
+		_ => {},
+	}
+}
+
+// changesOf adds to out what the body f, which runs at another time,
+// gives away of variables that it hasn't declared itself. n is f, or a
+// node in it.
+fn changesOf(n: cst.Node, f: cst.Node, out: *List<Open>) {
+	for i in n.rawCount() {
+		if val Some(c) = n.rawNode(i) {
+			gift(c, true, Some(f), out);
+			changesOf(c, f, out);
+		}
+	}
+}
+
+// givenAway adds to out what is given away in n: of variables that top,
+// if there is one, hasn't declared itself.
+fn givenAway(n: cst.Node, top: ?cst.Node, out: *List<Open>) {
+	for i in n.rawCount() {
+		val c = match n.rawNode(i) {
+			Some(c) => c,
+			None => continue,
+		};
+		var os: List<Open>;
+		gift(c, false, None, &os);
+		if c.kind() == cst.NodeKind.ArrowFn || c.kind() == cst.NodeKind.FnLit {
+			changesOf(c, c, &os);
+		} else if mayIterate(c) {
+			if val Some(.For(f)) = ast.stmt(c) {
+				if val Some(b) = f.body() {
+					changesOf(b.syntax(), b.syntax(), &os);
+				}
+			}
+		}
+		for o in os {
+			if !top.map(t => declaredWithin(c, o.name, t)).unwrap(false) {
+				out.push(o);
+			}
+		}
+		givenAway(c, top, out);
+	}
+}
+
+// atLarge adds to out what may be changed while the body e, which runs at
+// another time, runs: of the variables around it. top is the function it
+// is in, the outermost. A defer's block runs when the rest of its function
+// is over, and all of that may have happened. A function in the body may
+// run in another task, and wait there while the one that made it goes on:
+// what can run after it was made counts.
+fn atLarge(e: cst.Node, top: cst.Node, out: *List<Open>) {
+	var f = e;
+	if e.kind() == cst.NodeKind.Block {
+		givenAway(top, None, out);
+		for f != top && f.kind() != cst.NodeKind.ArrowFn && f.kind() != cst.NodeKind.FnLit {
+			f = match f.parent() {
+				Some(p) => p,
+				None => return,
+			};
+		}
+	}
+	if f != top {
+		changesAround(top, f, false, out);
+	}
+}
+
+// changesAround adds to out the changes in n outside of f that can run
+// after f was made: those behind it, those in a loop around both (again),
+// and all in other functions.
+fn changesAround(n: cst.Node, f: cst.Node, again: bool, out: *List<Open>) {
+	for i in n.rawCount() {
+		val c = match n.rawNode(i) {
+			Some(c) if c != f => c,
+			_ => continue,
+		};
+		val isFn = c.kind() == cst.NodeKind.ArrowFn || c.kind() == cst.NodeKind.FnLit;
+		val around = within(f, c);
+		if isFn && !around {
+			changesOf(c, c, out);
+			continue;
+		}
+		if again || c.start() > f.start() || c.kind() != cst.NodeKind.AssignStmt {
+			gift(c, true, None, out);
+		}
+		changesAround(c, f, again || around && (isFn || c.kind() == cst.NodeKind.ForStmt), out);
+	}
+}
+
+// declaredWithin reports whether name, at n, is declared before n and
+// within f.
+fn declaredWithin(n: cst.Node, name: string, f: cst.Node) bool {
+	var at = n;
+	for at != f {
+		val p = match at.parent() {
+			Some(p) => p,
+			None => return false,
+		};
+		// (A pattern's names hold behind its value, and those of an if val
+		// in the block that it guards.)
+		if p.kind() == cst.NodeKind.DeclareStmt {
+			at = p;
+			continue;
+		}
+		val binding = match p.kind() {
+			IfStmt => match ast.stmt(p) {
+				Some(.If(i)) if i.condition().isNone() && i.then().map(b => b.syntax() != at).unwrap(true) => i.binding().map(b => b.syntax()),
+				_ => None,
+			},
+			_ => None,
+		};
+		for i in p.rawCount() {
+			if val Some(c) = p.rawNode(i) {
+				if c.start() >= at.start() {
+					break;
+				}
+				if declares(c, name) && binding != Some(c) {
+					return true;
+				}
+			}
+		}
+		at = p;
+	}
+	return false;
 }
 
 impl Checker {
 	// nilNarrowed returns x, the value of e, as its narrowed type if e is
 	// a narrowed path read here.
 	fn nilNarrowed(&self, e: ast.Expr, x: Operand) Operand {
-		if len(self.nilNarrow) == 0 || !x.isValid() {
+		if len(self.known) == 0 || !x.isValid() {
 			return x;
 		}
 		match e {
@@ -117,28 +430,25 @@ impl Checker {
 		val start = e.syntax().start();
 		val end = e.syntax().end();
 		// The target of an assignment, and the operand of &, are the
-		// Option.
-		if self.storeEnd != 0 && start == self.storeAt && end == self.storeEnd || start == self.addrStart && end == self.addrEnd {
+		// Option; and so is one that is tested again.
+		if self.storeEnd != 0 && start == self.storeAt && end == self.storeEnd || start == self.addrStart && end == self.addrEnd || testedAgain(e.syntax()) {
 			return x;
 		}
-		val k = pathKey(e);
-		if val None = k {
-			return x;
+		val k = match pathKey(e) {
+			Some(k) => k,
+			None => return x,
+		};
+		for p in self.known {
+			if p.key == k && !p.copy && self.rootIs(e, p.root) {
+				if self.recording {
+					self.info.narrowed.set(self.keyOf(e.syntax()), x.typ);
+				}
+				var y = x;
+				y.typ = p.typ;
+				return y;
+			}
 		}
-		val n = self.nilNarrow.get(must(k));
-		if val None = n {
-			return x;
-		}
-		val nn = must(n);
-		if !self.rootIs(e, nn.root) {
-			return x;
-		}
-		if self.recording {
-			self.info.narrowed.set(self.keyOf(e.syntax()), x.typ);
-		}
-		var y = x;
-		y.typ = nn.typ;
-		return y;
+		return x;
 	}
 
 	// rootIs reports whether the path e starts at the object o.
@@ -149,164 +459,235 @@ impl Checker {
 		return false;
 	}
 
-	// nilTests returns the ?*T paths the condition c tests against None.
-	// With some: the X of each X != None in an && chain (c true says each
-	// is there). Without: the X of each X == None in an || chain (c
-	// false says each is there). A selector path counts only if c calls
-	// nothing, which could change it after the test.
-	fn nilTests(&self, c: ast.Expr, some: bool) List<(string, NilNarrowing)> {
-		val out = self.nilTests0(c, some);
-		if len(out) == 0 || !out.any(kn => strings.contains(kn.0, ".")) {
-			return out;
-		}
-		var names: Map<string, bool> = {};
-		if !effectsIn(c.syntax(), names) {
-			return out;
-		}
-		return out.filter(kn => !strings.contains(kn.0, ".")).collect();
-	}
-
-	fn nilTests0(&self, c: ast.Expr, some: bool) List<(string, NilNarrowing)> {
-		var out: List<(string, NilNarrowing)> = [];
+	// waysOf returns what is known behind the condition c, just checked,
+	// if it is true and if it is false.
+	fn waysOf(&self, c: ast.Expr) Ways {
+		val now = self.known;
 		match c {
-			Paren(p) => {
-				if val Some(x) = p.inner() {
-					out.push(...self.nilTests0(x, some));
+			Paren(p) => if val Some(x) = p.inner() {
+				return self.waysOf(x);
+			},
+			Prefix(p) => if p.op().map(o => o.text() == "!").unwrap(false) {
+				if val Some(x) = p.operand() {
+					val w = self.waysOf(x);
+					return Ways(yes: w.no, no: w.yes);
 				}
 			},
+			Is(ie) => return Ways(yes: adding(now, self.memberOf(ie)), no: now),
 			Binary(b) => {
-				var op = "";
-				if val Some(t) = b.op() {
-					op = t.text();
+				if val Some((n, w)) = self.ways {
+					if n == b.syntax() {
+						return w;
+					}
 				}
-				val chain = if some { "&&" } else { "||" };
-				val cmp = if some { "!=" } else { "==" };
-				if val Some(l) = b.lhs() {
-					if val Some(r) = b.rhs() {
-						if op == chain {
-							out.push(...self.nilTests0(l, some));
-							out.push(...self.nilTests0(r, some));
-						} else if op == cmp {
-							if isNoneExpr(r) {
-								if val Some(kn) = self.nilNarrowingOf(l) {
-									out.push(kn);
-								}
-							} else if isNoneExpr(l) {
-								if val Some(kn) = self.nilNarrowingOf(r) {
-									out.push(kn);
-								}
-							}
-						}
+				val op = b.op().map(o => o.text()).unwrap("");
+				if op == "==" || op == "!=" {
+					if val (Some(l), Some(r)) = (b.lhs(), b.rhs()) {
+						val there = if isNoneExpr(r) {
+							adding(now, self.pathOf(l))
+						} else if isNoneExpr(l) {
+							adding(now, self.pathOf(r))
+						} else {
+							now
+						};
+						return if op == "!=" { Ways(yes: there, no: now) } else { Ways(yes: now, no: there) };
 					}
 				}
 			},
 			_ => {},
 		}
-		return out;
+		return Ways(yes: now, no: now);
 	}
 
-	// nilNarrowingOf returns the narrowing of the path e if it is a ?*T.
-	fn nilNarrowingOf(&self, e: ast.Expr) ?(string, NilNarrowing) {
-		val k = pathKey(e);
-		if val None = k {
-			return None;
-		}
-		val root = rootName(e);
-		if self.unnarrowable[root] {
-			return None;
-		}
-		val tm = self.info.types.get(self.keyOf(e.syntax()));
-		if val None = tm {
-			return None;
-		}
-		val t = must(tm).typ;
+	// pathOf returns the path that e is, if it is a ?*T.
+	fn pathOf(&self, e: ast.Expr) ?Known {
+		val k = pathKey(e)?;
+		val tm = self.info.types.get(self.keyOf(e.syntax()))?;
+		val t = tm.typ;
 		if !types.isOption(t) {
 			return None;
 		}
-		val elem = self.optionElem(t);
-		if val None = elem {
+		val elem = self.optionElem(t)?;
+		if !types.isPointer(elem) {
 			return None;
 		}
-		if !types.isPointer(must(elem)) {
-			return None;
-		}
-		if val Some((_, o)) = self.scope.lookupParent(root) {
-			return Some((must(k), NilNarrowing(typ: must(elem), root: o)));
-		}
-		return None;
+		val sc, o = self.scope.lookupParent(rootName(e))?;
+		return Some(Known(key: k, root: o, typ: elem, inFn: self.inFunction(sc), outer: self.isOuter(sc)));
 	}
 
-	// narrowNil narrows the paths; it returns the ones it added (not
-	// those narrowed already), for unnarrowNil.
-	fn narrowNil(&self, ns: List<(string, NilNarrowing)>) List<string> {
-		var added: List<string> = [];
-		for kn in ns {
-			if val None = self.nilNarrow.get(kn.0) {
-				self.nilNarrow[kn.0] = kn.1;
-				added.push(kn.0);
+	// memberOf returns what the test x is T shows of the name x.
+	fn memberOf(&self, ie: ast.IsExpr) ?Known {
+		val tok = match ie.value()? {
+			Name(n) => n.name()?,
+			_ => return None,
+		};
+		val name = tok.text();
+		val tr = ie.typ()?;
+		if strings.trimSpace(tr.syntax().text()) == "nil" {
+			return None;
+		}
+		val sc, o = self.scope.lookupParent(name)?;
+		return Some(Known(key: name, root: o, typ: self.typeOf(tr, self.scope), inFn: self.inFunction(sc), outer: self.isOuter(sc), copy: true));
+	}
+
+	// lasting returns the members ns, which a condition showed, that the
+	// way ps still has: what ran behind the test hasn't changed them.
+	fn lasting(&self, ns: List<(string, types.Type)>, ps: List<Known>) List<(string, types.Type)> {
+		if len(ns) == 0 {
+			return ns;
+		}
+		return ns.filter(n => ps.any(p => p.copy && p.key == n.0 && types.identical(p.typ, n.1))).collect();
+	}
+
+	// inFunction reports whether sc is a scope within a function, or a
+	// block, and no file's or package's.
+	fn inFunction(&self, sc: *types.Scope) bool {
+		return sc != self.pkg.scope && !self.files.any(f => f.scope == sc) && self.isLocalScope(sc);
+	}
+
+	// isOuter reports whether sc is a scope around the body being checked
+	// that runs at another time.
+	fn isOuter(&self, sc: *types.Scope) bool {
+		var s = self.apartIn;
+		for val Some(c) = s {
+			if c == sc {
+				return true;
+			}
+			s = c.parent;
+		}
+		return false;
+	}
+
+	// behind returns what is known behind a branch just checked, which
+	// leaves or doesn't.
+	fn behind(&self, leaves: bool) ?List<Known> {
+		return if leaves { None } else { Some(self.known) };
+	}
+
+	// wayOut adds a record of the breaks out of the statement n, and
+	// wayEnds takes it away.
+	fn wayOut(&self, n: cst.Node, out: ?List<Known>) *Way {
+		val w = &Way(at: n, out: out, again: None);
+		self.jumps.push(w);
+		return w;
+	}
+
+	fn wayEnds(&self) { _ = self.jumps.pop(); }
+
+	// carried takes what is known at the break or continue j along to
+	// where it goes.
+	fn carried(&self, j: ast.JumpStmt, isBreak: bool) {
+		if len(self.jumps) == 0 {
+			return;
+		}
+		var at = match aim(j.syntax(), breakLabel(j)) {
+			Some(n) => n,
+			None => return,
+		};
+		if !isBreak {
+			if val Some(.Labeled(l)) = ast.stmt(at) {
+				at = l.stmt().map(s => s.syntax()).unwrap(at);
 			}
 		}
-		return added;
-	}
-
-	fn unnarrowNil(&self, added: List<string>) {
-		for k in added {
-			delete(self.nilNarrow, k);
+		if val Some(w) = self.jumps.find(w => w.at == at) {
+			if isBreak {
+				w.out = common(w.out, Some(self.known));
+			} else {
+				w.again = common(w.again, Some(self.known));
+			}
 		}
 	}
 
-	// killNilName ends the narrowing of the name and the paths from it.
+	// killNilName ends what is known of the name and the paths from it.
 	fn killNilName(&self, name: string) {
-		if self.closureDepth > 0 {
-			self.closureAssigns[name] = true;
+		if len(self.known) > 0 {
+			self.known = self.known.filter(p => p.root.objName() != name).collect();
 		}
-		if len(self.nilNarrow) == 0 {
-			return;
-		}
-		var dead: List<string> = [];
-		for k, _ in self.nilNarrow {
-			if k == name || strings.hasPrefix(k, name + ".") {
-				dead.push(k);
-			}
-		}
-		self.unnarrowNil(dead);
 	}
 
-	// killNilSelectors ends the narrowing of every selector path: a call,
-	// or a store through memory, may change any field.
-	fn killNilSelectors(&self) {
-		if len(self.nilNarrow) == 0 {
-			return;
+	// killNilFar ends what is known of every path that other code can
+	// reach: some has run, or something was stored through memory.
+	fn killNilFar(&self) {
+		if len(self.known) > 0 {
+			self.known = self.known.filter(p => !self.isFar(p)).collect();
 		}
-		var dead: List<string> = [];
-		for k, _ in self.nilNarrow {
-			if strings.contains(k, ".") {
-				dead.push(k);
-			}
-		}
-		self.unnarrowNil(dead);
 	}
 
-	// assignEffects ends the narrowings an assignment to t ends.
+	fn isFar(&self, p: Known) bool {
+		if !p.inFn || strings.contains(p.key, ".") {
+			return true;
+		}
+		return self.open.any(g => self.givesAway(g, p)) || p.outer && self.givesAway(Giver.AtLarge(must(self.apartAt)), p);
+	}
+
+	// givesAway reports whether p's variable is one that g gives away.
+	fn givesAway(&self, g: Giver, p: Known) bool {
+		val name = p.root.objName();
+		val n = match g {
+			Name(n) => return n == name,
+			Methods => must(self.openIn),
+			Loop(n) => n,
+			Later(n) => n,
+			AtLarge(n) => n,
+		};
+		val methods = match g {
+			Methods => true,
+			_ => false,
+		};
+		return self.opened(n, g).any(o => o.name == name && if o.by == "" { !methods } else { self.takesAddress(p.root.objType(), o.by) });
+	}
+
+	// opened returns what g, of the node n, gives away, searched once.
+	fn opened(&self, n: cst.Node, g: Giver) List<Open> {
+		val key = (self.keyOf(n), match g {
+			Later(_) => 1,
+			Loop(_) => 2,
+			AtLarge(_) => 3,
+			_ => 0,
+		});
+		if val Some(os) = self.openOf.get(key) {
+			return os;
+		}
+		var os: List<Open>;
+		match g {
+			Later(_) => changesOf(n, n, &os),
+			Loop(_) => givenAway(n, Some(n), &os),
+			AtLarge(_) => atLarge(n, must(self.openIn), &os),
+			_ => givenAway(n, None, &os),
+		}
+		self.openOf[key] = os;
+		return os;
+	}
+
+	// takesAddress reports whether x.name(), x a variable of type t, takes
+	// the address of x.
+	fn takesAddress(&self, t: types.Type, name: string) bool {
+		return match types.lookup(t, name) {
+			MethodSel(m, _) => m.mut_,
+			_ => self.extsNamed(name).any(e => extMatch(e, t).map(s => s.addr).unwrap(false)),
+		};
+	}
+
+	// assignEffects ends what an assignment to t ends.
 	fn assignEffects(&self, t: ast.Expr) {
-		if val ast.Expr.Name(n) = t {
-			if val Some(tok) = n.name() {
-				self.killNilName(tok.text());
-				return;
-			}
+		match nameOf(t) {
+			Some(tok) => self.killNilName(tok.text()),
+			None => self.killNilFar(),
 		}
-		self.killNilSelectors();
 	}
 
-	// callEffects ends the narrowings a call may end: a conversion, and a
-	// builtin that changes no memory, end none.
+	// callEffects ends what a call may end: a conversion, and a builtin
+	// that changes no memory, end nothing.
 	fn callEffects(&self, c: ast.CallExpr) {
-		if len(self.nilNarrow) == 0 {
+		if len(self.known) == 0 {
 			return;
 		}
 		if val Some(callee) = c.callee() {
 			if val Some(tm) = self.info.types.get(self.keyOf(callee.syntax())) {
 				if tm.mode == Mode.TypeExpr {
+					if self.runsDefaults(Some(c), tm.typ) {
+						self.killNilFar();
+					}
 					return;
 				}
 				if tm.mode == Mode.BuiltinMode {
@@ -319,84 +700,131 @@ impl Checker {
 				}
 			}
 		}
-		self.killNilSelectors();
+		self.killNilFar();
 	}
 
-	// loopEffects ends, as a loop starts, the narrowings of what it
-	// changes anywhere in it.
-	fn loopEffects(&self, loop: cst.Node) {
-		if len(self.nilNarrow) == 0 {
+	// runsDefaults reports whether making a value of the type t, with the
+	// call c or in {}, may run a default value: of a field, or t's own.
+	fn runsDefaults(&self, c: ?ast.CallExpr, t: types.Type) bool {
+		val runs = (v: ast.Expr) => effectsIn(v.syntax(), {});
+		val n = match namedOf(t) {
+			Some(n) => (n.origin ?? n).obj,
+			None => return false,
+		};
+		if n.pkg != Some(self.pkg) {
+			// (A package exports what its defaults are: constants, or
+			// functions.)
+			val sc = match n.pkg {
+				Some(p) => p.scope,
+				None => return false,
+			};
+			val isFunc = (name: string) => match sc.lookup(name) {
+				Some(o) => match typeof(o) {
+					*types.Const => false,
+					_ => true,
+				},
+				None => false,
+			};
+			if val st, ok = t.underlying().(*types.Struct); ok && st.fields.any(f => isFunc("GlossFieldDefault_" + types.joinNames(n.name, f.name))) {
+				return true;
+			}
+			return c.map(c => len(c.args()) == 0).unwrap(false) && isFunc("GlossTypeDefault_" + n.name);
+		}
+		return match self.decls.get(n.name) {
+			Some(StructInfo(_, d)) => d.fields().any(f => f.defaultValue().map(v => runs(v)).unwrap(false)),
+			Some(TypeInfo(_, d)) => ast.attributes(d.syntax()).any(a => a.name() == "default" && a.args().any(v => runs(v))),
+			_ => false,
+		};
+	}
+
+	// loopEffects ends, as the turns of the loop f start, what is known of
+	// what a turn changes anywhere: the check comes to the body once, and
+	// doesn't know yet what its end brings.
+	fn loopEffects(&self, f: ast.ForStmt) {
+		val loop = f.syntax();
+		self.open.push(Giver.Loop(loop));
+		if len(self.known) == 0 {
 			return;
 		}
+		// (The first part runs before them, but for a for val's.)
+		val first = f.init().filter(_ => !ast.isForVal(f)).map(s => s.syntax());
 		var names: Map<string, bool> = {};
-		val mem = effectsIn(loop, names);
+		var mem = false;
+		for c in loop.children() {
+			if first != Some(c) && effectsIn(c, names) {
+				mem = true;
+			}
+		}
+		if mem {
+			self.killNilFar();
+		}
 		for name, _ in names {
 			self.killNilName(name);
 		}
-		if mem {
-			self.killNilSelectors();
-		}
 	}
 
-	// closureStart starts checking a closure's body: nothing is narrowed
-	// in it. closureEnd ends it: the names it assigns are never narrowed
-	// again in the function.
-	fn closureStart(&self) NilSaved {
-		val saved = NilSaved(narrow: self.nilNarrow, unnarrowable: self.unnarrowable, guards: self.nilGuards);
-		self.nilNarrow = {};
-		self.nilGuards = nil;
-		self.closureDepth++;
+	// apartStart starts checking n, a function in the body or the block of
+	// a defer, which runs at another time, with nothing known. apartEnd
+	// ends it.
+	fn apartStart(&self, n: cst.Node) NilSaved {
+		if n.kind() != cst.NodeKind.Block {
+			self.open.push(Giver.Later(n));
+		}
+		val saved = NilSaved(known: self.known, open: len(self.open), apartAt: self.apartAt, apartIn: self.apartIn);
+		self.known = nil;
+		self.apartAt = Some(n);
+		self.apartIn = Some(self.scope);
 		return saved;
 	}
 
-	fn closureEnd(&self, saved: NilSaved) {
-		self.closureDepth--;
-		self.nilNarrow = saved.narrow;
-		self.nilGuards = saved.guards;
-		if self.closureDepth == 0 {
-			for name, _ in self.closureAssigns {
-				self.unnarrowable[name] = true;
-				self.killNilName(name);
-			}
-			self.closureAssigns = {};
-		}
+	fn apartEnd(&self, saved: NilSaved) {
+		self.known = saved.known;
+		self.open = self.open[:saved.open];
+		self.apartAt = saved.apartAt;
+		self.apartIn = saved.apartIn;
 	}
 
-	// funcStart starts checking a declared function's body, with nothing
-	// narrowed; funcEnd ends it.
-	fn funcStart(&self) NilSaved {
-		val saved = NilSaved(narrow: self.nilNarrow, unnarrowable: self.unnarrowable, guards: self.nilGuards);
-		self.nilNarrow = {};
-		self.unnarrowable = {};
-		self.nilGuards = nil;
+	// funcStart starts checking n, a declared function or what stands in
+	// no function, with nothing known; funcEnd ends it.
+	fn funcStart(&self, n: cst.Node) FuncSaved {
+		val saved = FuncSaved(known: self.known, open: self.open, openIn: self.openIn, apartAt: self.apartAt, apartIn: self.apartIn, ways: self.ways, jumps: self.jumps);
+		self.known = nil;
+		self.open = [Giver.Methods];
+		self.openIn = Some(n);
+		self.apartAt = None;
+		self.apartIn = None;
+		self.ways = None;
+		self.jumps = nil;
 		return saved;
 	}
 
-	fn funcEnd(&self, saved: NilSaved) {
-		self.nilNarrow = saved.narrow;
-		self.unnarrowable = saved.unnarrowable;
-		self.nilGuards = saved.guards;
+	fn funcEnd(&self, saved: FuncSaved) {
+		self.known = saved.known;
+		self.open = saved.open;
+		self.openIn = saved.openIn;
+		self.apartAt = saved.apartAt;
+		self.apartIn = saved.apartIn;
+		self.ways = saved.ways;
+		self.jumps = saved.jumps;
 	}
+}
 
-	// postNarrowing returns the narrowings of a loop's condition that
-	// hold in its post statement, which runs after the body: those of
-	// paths the body doesn't change.
-	fn postNarrowing(&self, f: ast.ForStmt, cond: List<(string, NilNarrowing)>) List<(string, NilNarrowing)> {
-		if len(cond) == 0 {
-			return cond;
-		}
-		var names: Map<string, bool> = {};
-		var mem = false;
-		if val Some(b) = f.body() {
-			mem = effectsIn(b.syntax(), names);
-		}
-		var out: List<(string, NilNarrowing)> = [];
-		for kn in cond {
-			val root = strings.split(kn.0, ".")[0];
-			if !names[root] && (!mem || !strings.contains(kn.0, ".")) {
-				out.push(kn);
-			}
-		}
-		return out;
+// within reports whether n is a, or in it.
+fn within(n: cst.Node, a: cst.Node) bool {
+	return n.start() >= a.start() && n.end() <= a.end();
+}
+
+// testedAgain reports whether n is compared with None.
+fn testedAgain(n: cst.Node) bool {
+	val up = match n.parent() {
+		Some(p) => p,
+		None => return false,
+	};
+	if up.kind() == cst.NodeKind.ParenExpr {
+		return testedAgain(up);
 	}
+	if val Some(.Binary(b)) = if up.kind() == cst.NodeKind.BinaryExpr { ast.expr(up) } else { None } {
+		return b.op().map(o => o.text() == "==" || o.text() == "!=").unwrap(false) && (b.lhs().map(e => isNoneExpr(e)).unwrap(false) || b.rhs().map(e => isNoneExpr(e)).unwrap(false));
+	}
+	return false;
 }

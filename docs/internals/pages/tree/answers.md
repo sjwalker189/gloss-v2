@@ -88,16 +88,15 @@ repeat:
         if the file is of older Gloss:
             up, passed; stop
         passed <- yes
-    if up is a LabeledStmt, and at is
-            a Block, and the file is not
-            of older Gloss:
+    if up is a LabeledStmt, and the file
+            is not of older Gloss:
         passed <- yes
     if up is an FnDecl, FnLit or ArrowFn:
         nothing; stop
     at <- up
 ```
 
-**Why something is passed.** To the reader of Gloss a `break` in an arm of a `match` ends the loop around the `match`. But the front end writes the `match` for the back end as [[a statement => 3.7]] that catches a `break` itself, as `switch` does in Go and in C. A plain `break` there would only end the `match`. So when something was passed, the writer gives the loop a label and writes a `break` with that label. The same is so for a block with a label. The answer *passed* is what tells it.
+**Why something is passed.** To the reader of Gloss a `break` in an arm of a `match` ends the loop around the `match`. But the front end writes the `match` for the back end as [[a statement => 3.7]] that catches a `break` itself, as `switch` does in Go and in C. A plain `break` there would only end the `match`. So when something was passed, the writer gives the loop a label and writes a `break` with that label. The same is so for every statement with a label that is no loop: a block, or an `if`. A loop with a label is found before its label is. The answer *passed* is what tells it.
 
 **Where the walk ends.** A function inside a loop runs when it is called, which may be after the loop. So a `break` cannot end what is around the function. The walk gives nothing, and the checker says "break is not in a loop".
 
@@ -111,7 +110,7 @@ repeat:
 | `loop { match a { _ => loop { break; } } }` | `loop { break; }` | no |
 | `loop { x: { break; } }` | `loop { x: { break; } }` | yes |
 | `loop { x: loop { break; } }` | `loop { break; }` | no |
-| `loop { x: if a { break; } }` | `loop { x: if a { break; } }` | no |
+| `loop { x: if a { break; } }` | `loop { x: if a { break; } }` | yes |
 | `loop { g(() => { break; }); }` | nothing | no |
 | `loop { val g = fn() { break; }; }` | nothing | no |
 | `match a { _ => break }` | nothing | yes |

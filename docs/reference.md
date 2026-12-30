@@ -1684,7 +1684,15 @@ without `Some`.
 A `?*T` variable that has been tested against `None` is a `*T` where
 the test says it is present: in the block of `if p != None`, after
 `if p == None { return; }`, in the body of `for p != None`, and on the
-right of `p != None &&`. Assigning to it ends that.
+right of `p != None &&`. Behind an `if` or a `match` it is one if every
+branch that gets there has left it so. Assigning to it ends that. A path
+such as `p.next` and a variable of the package are narrowed too, until
+something may run other code or store through a pointer: a call, a
+pipeline, a template or `echo` (which call `string` methods), an
+element, a `yield`, a loop over an iterator, a default value. So is a
+local that a function in the body assigns to, or that `&` points to.
+Within a function in the body, and the block of a `defer`, which run at
+another time, nothing is narrowed yet.
 
 ```gloss
 import std.fmt;
@@ -2056,7 +2064,12 @@ that does, whether or not the function is called then. A variable
 whose value uses the variable itself, or two that use each other,
 have no such order and are an error; a function `init`, which runs
 after the package's variables are set, can give such a variable its
-value.
+value. What belongs to a function or a type counts with it: the default
+values of its parameters or fields, and for a method that a type has
+from an interface the interface's. A value that becomes one of an
+interface may have the interface's methods called by whoever gets it, so
+the variables that these use are set before as well, unless they need
+the variable themselves.
 
 ```gloss
 import std.fmt;
@@ -2712,8 +2725,37 @@ fn main() {
 +Inf 7 3 true true
 ```
 
-Operands are evaluated from left to right, and the arguments of a
-call in order.
+**Order.** Operands are evaluated from left to right, and the arguments
+of a call in the order they are written in, given by name or not. Each
+has its value before the next is evaluated: in `n + f()` an `n` that `f`
+changes is the one from before, as it is in `f(n, { n = 5; n })` and in
+`n += f()`. The place that is assigned to, indexed or sliced is no
+operand, but its indexes are: `xs[i] = f()` works out `i`, calls `f`, and
+then stores into the `xs` there is by then.
+
+```gloss
+import std.fmt;
+
+var n = 1;
+
+fn next() int {
+	n += 1;
+	return n;
+}
+
+fn main() {
+	fmt.println(n + next(), n, [n, next(), n]);
+	var xs = [0, 0, 0, 0, 0];
+	xs[n] = next();
+	n += next();
+	fmt.println(xs, n);
+}
+```
+
+```output
+3 2 [2 3 3]
+[0 0 0 4 0] 9
+```
 
 ### Deep copies and comparison
 

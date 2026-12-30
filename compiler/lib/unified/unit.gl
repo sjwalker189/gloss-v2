@@ -53,8 +53,8 @@ pub struct Unit {
 	defaultCalls: Map<*types.Func, (*types.Func, check.DefaultStub)>,
 	// Each file's hoisting sites, by position (hoistSites).
 	hoistAt: List<List<u32>>,
-	// The uses of each file, by position (refs).
-	useIndex: List<List<UseAt>>,
+	// The names of the last declaration asked about (isShared).
+	shared: ?*Shared,
 	// Field paths (self.state) narrowed by the switch typeof(path) whose
 	// case is being written, and their types there.
 	paths: Map<string, types.Type>,
@@ -1327,6 +1327,11 @@ impl B {
 				}
 			},
 			Labeled(l) => {
+				// L: for x in v ?? w: v ?? w first, since the label's
+				// statement is the loop.
+				if val Some(For(st)) = l.stmt() {
+					self.hoistRange(st);
+				}
 				self.w.e.code(stmtLabel);
 				self.posOf(l.syntax());
 				self.w.e.sync(pkgbits.syncLabel);
@@ -1337,24 +1342,24 @@ impl B {
 				if val Some(rf) = inRange {
 					rf.inner.push(must(l.label()).text());
 				}
-				// L: { ... break L ... } (a file of `;`s): a switch of one
-				// default case, which break L ends.
-				if val Some(ast.Stmt.Block(bl)) = l.stmt() {
-					if l.syntax().semis() {
-						self.lowSwitch(l.syntax(), () => {}, [Case(at: bl.syntax(), conds: [], binds: [], body: () => {
-							self.w.e.code(stmtBlock);
-							self.block(bl);
-						})]);
-						if val Some(rf) = inRange {
-							_ = rf.inner.pop();
-						}
-						return;
+				// L: { ... break L ... }, L: if c { ... }, L: match ...: a
+				// switch of one default case, which break L ends.
+				val inner = must(l.stmt());
+				val loops = match inner {
+					For(_) => true,
+					_ => false,
+				};
+				if !loops {
+					self.lowSwitch(l.syntax(), () => {}, [Case(at: inner.syntax(), conds: [], binds: [], body: () => self.stmtHoisted(inner))]);
+					if val Some(rf) = inRange {
+						_ = rf.inner.pop();
 					}
+					return;
 				}
 				// A range over a function written as a closure: jumps to
 				// its label are its own (rangeJump).
 				self.rangeLabel = must(l.label()).text();
-				self.stmtHoisted(must(l.stmt()));
+				self.stmtHoisted(inner);
 				self.rangeLabel = "";
 				if val Some(rf) = inRange {
 					_ = rf.inner.pop();
@@ -1591,6 +1596,26 @@ impl B {
 		self.multiExpr(at, i => if vars[i].name == "_" { Option<types.Type>.None } else { Some(vars[i].typ) }, values, len(vars));
 	}
 
+	// assignOpOf writes x op= v as x = was op v.
+	fn assignOpOf(&self, a: ast.AssignStmt, was: *types.Var) {
+		val op = must(a.op()).text();
+		val x = a.targets()[0];
+		self.w.e.code(stmtAssign);
+		self.posOf(a.syntax());
+		self.w.e.len(1);
+		self.w.e.code(assignExpr);
+		self.expr(x);
+		self.w.e.sync(pkgbits.syncMultiExpr);
+		self.w.e.bool(false);
+		self.w.e.len(1);
+		self.w.e.code(exprBinaryOp);
+		self.op(binaryOp(strings.trimSuffix(op, "=")));
+		self.w.e.code(exprLocal);
+		self.useLocal(was);
+		self.posOf(a.syntax());
+		self.convExpr(if op == "<<=" || op == ">>=" { Option<types.Type>.None } else { Some(was.typ) }, a.values()[0], true);
+	}
+
 	fn assignStmt(&self, a: ast.AssignStmt) {
 		// context.f = v: { c := *current(); c.f = v; setContext(&c) }.
 		if self.ctxCopy.isNone() {
@@ -1604,6 +1629,14 @@ impl B {
 		val opTok = must(a.op());
 		val targets = a.targets();
 		val values = a.values();
+		// x op= v, v written before and changing x: x = was op v, was what
+		// x had before (wasFirst).
+		if len(self.lowered) > 0 {
+			if val Some(was) = self.lowered.get(self.key(a.syntax())) {
+				self.assignOpOf(a, was);
+				return;
+			}
+		}
 		if opTok.text() != "=" {
 			self.w.e.code(stmtAssignOp);
 			self.op(binaryOp(strings.trimSuffix(opTok.text(), "=")));
@@ -2065,6 +2098,11 @@ impl B {
 		var src = self.typeOf(e);
 		if val Some(v) = self.loweredOf(e) {
 			src = v.typ; // written to a temporary of another type (a Result)
+			// (An untyped bool, n > 0 && ..., is a bool there.)
+			if dst.map(d => types.isUntyped(d)).unwrap(false) {
+				self.expr(e);
+				return;
+			}
 		}
 		val d = dst ?? src;
 		// nil where a value of d is expected: d's zero value (no
@@ -2147,7 +2185,7 @@ impl B {
 		// A read of a ?*T path a test against None narrows: the Option's
 		// payload, a plain pointer.
 		if val Some(ot) = self.u.info.narrowed.get(self.key(e.syntax())) {
-			if !self.isRawNarrowed(e) {
+			if !self.isRawNarrowed(e) && self.loweredOf(e).isNone() {
 				val k = self.key(e.syntax());
 				val opt = Access(typ: ot, write: () => {
 					val saved = self.rawNarrowed;
@@ -2827,6 +2865,18 @@ struct VarInit {
 	node: cst.Node,
 }
 
+// leadsTo reports whether i is j, or is needed by it.
+fn leadsTo(deps: List<List<int>>, j: int, i: int, seen: Map<int, bool>) bool {
+	if j == i {
+		return true;
+	}
+	if seen[j] {
+		return false;
+	}
+	seen[j] = true;
+	return deps[j].any(k => leadsTo(deps, k, i, seen));
+}
+
 impl W {
 	// initOrder writes the package variables' initialization, each after
 	// the variables its value refers to (directly, or through the
@@ -2903,18 +2953,33 @@ impl W {
 				initOf[v] = i;
 			}
 		}
-		var deps: List<List<int>>;
-		for in in inits {
-			var seen: Map<types.Object, bool> = {};
+		val graph = () => {
+			val g = u.info.graph ?? check.initGraph(self.x.cur, u.info);
+			u.info.graph = Some(g);
+			return g;
+		};
+		val needs = (in: VarInit, may: bool) => {
 			var ds: List<int>;
-			u.refs(in.file, in.node, seen, o => {
+			graph().refs(in.file, in.node, {}, o => {
 				if val v, ok = o.(*types.Var); ok {
 					if val Some(j) = initOf.get(v) {
 						ds.push(j);
 					}
 				}
-			});
-			deps.push(ds);
+			}, may);
+			return ds;
+		};
+		val deps = inits.map(in => needs(in, false)).collect();
+		// A value that becomes an interface's may have its methods called:
+		// after what those need, unless that needs this one.
+		if len(inits) > 1 && graph().givesInterfaces() {
+			for i, in in inits {
+				for j in needs(in, true) {
+					if !deps[i].contains(j) && !leadsTo(deps, j, i, {}) {
+						deps[i].push(j);
+					}
+				}
+			}
 		}
 		// Depth first, in declaration order.
 		var done: Map<int, bool> = {};
@@ -2944,7 +3009,11 @@ impl W {
 			if len(in.values) != 1 {
 				b.fail(in.node, "a package variable of several values");
 			}
-			if len(in.vars) > 1 {
+			if val tt, ok = b.typeOf(in.values[0]).underlying().(*types.Tuple); ok && len(in.vars) > 1 && (b.multiResults(in.values[0]).isNone() || b.needsHoist(in.values[0].syntax())) {
+				// A tuple's elements: the results of a function that
+				// returns them.
+				b.calledTuple(in.values[0], tt.elems);
+			} else if len(in.vars) > 1 {
 				// The results of one call, assigned in order.
 				b.packing = Some(b.key(in.values[0].syntax()));
 				b.expr(in.values[0]);
@@ -2955,70 +3024,6 @@ impl W {
 			}
 		}
 	}
-}
-
-impl Unit {
-	// refs calls f with the objects the names within n refer to, and
-	// those the bodies of this package's functions they call refer to.
-	fn refs(&self, file: int, n: cst.Node, seen: Map<types.Object, bool>, f: fn(types.Object)) {
-		if len(self.useIndex) == 0 {
-			self.indexUses();
-		}
-		val us = self.useIndex[file];
-		// The first use at or after n's start, then those within n.
-		var lo = 0;
-		var hi = len(us);
-		for lo < hi {
-			val mid = (lo + hi) / 2;
-			if us[mid].start < n.start() {
-				lo = mid + 1;
-			} else {
-				hi = mid;
-			}
-		}
-		for var i = lo; i < len(us) && us[i].start < n.end(); i++ {
-			val o = us[i].obj;
-			if us[i].end > n.end() || seen[o] {
-				continue;
-			}
-			seen[o] = true;
-			f(o);
-			if val fn_, ok = o.(*types.Func); ok {
-				if val Some((d, dfile)) = self.decls.get(fn_) {
-					if val Some(body) = d.body() {
-						self.refs(dfile, body.syntax(), seen, f);
-					}
-				}
-			}
-		}
-	}
-}
-
-impl Unit {
-	// indexUses sorts the uses of each file by position, for refs.
-	fn indexUses(&self) {
-		var idx: List<List<UseAt>>;
-		for _ in self.info.files {
-			idx.push([]);
-		}
-		for kv in self.info.uses.entries() {
-			val k, o = kv;
-			if k.file >= 0 && k.file < len(idx) {
-				idx[k.file].push(UseAt(start: k.start, end: k.end, obj: o));
-			}
-		}
-		for i, _ in idx {
-			slices.sortUnstableBy(idx[i], (a, b) => cmp.compare(a.start, b.start));
-		}
-		self.useIndex = idx;
-	}
-}
-
-// A UseAt is a name's position and the object it denotes.
-struct UseAt {
-	start: u32,
-	end: u32,
-	obj: types.Object,
 }
 
 impl B {

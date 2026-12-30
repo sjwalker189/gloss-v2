@@ -58,20 +58,20 @@ What they say, and who asks:
 | `uses` | `check` `unified` `lsp` `idiom` | the [[object => 2.2]] that a name stands for |
 | `defs` | `check` `unified` `lsp` | the object that is declared at this name |
 | `instances` | `check` `unified` | the types for the type parameters of a function: [see below](#type-arguments) |
-| `implicit` | `unified` | the [[conversion => 2.10]] of the value to the type of its place: its kind, from, to |
+| `implicit` | `check` `unified` | the [[conversion => 2.10]] of the value to the type of its place: its kind, from, to |
 | `variants` | `check` `unified` `lsp` | the enum, and the place of the variant in it, counted from 0 |
 | `implicits` | `unified` | the variables that a test makes: in `if v is string` a second `v`, of the type `string`, for the block. [[2.16]] has them |
 | `narrowed` | `unified` | the `?*T` that a name has, where a test has shown that it is not `None`. `types` has `*T` there |
 | `scopes` | | the [scope of a function's body](entries.md#the-scope-of-a-body), by its block |
-| `extSels` | `unified` | the [extension method](extension.md#the-call) that is called, the types for the parameters of its block, and what is done to the receiver |
+| `extSels` | `check` `unified` | the [extension method](extension.md#the-call) that is called, the types for the parameters of its block, and what is done to the receiver |
 | `several` | `unified` | that the results of `g` in this call `f(g())` [are the arguments](../callsch/arguments.md#the-results-of-a-call) of `f` |
 | `defaultBodies` | `check` `unified` | for a [function with a hidden name](hidden.md#what-is-made) its declaration, and the number of its file |
-| `defaultStubs` | `unified` | for a method that [an interface has given](defaults.md#what-impl-i-for-t-adds) the function that it calls, its types, the node of the interface and the file |
+| `defaultStubs` | `check` `unified` | for a method that [an interface has given](defaults.md#what-impl-i-for-t-adds) the function that it calls, its types, the node of the interface and the file |
 | `predeclared` | `lsp` | the `pub` functions of the package that have the name of [[one of the language => 2.2]], where the name means the latter |
 
 `check` is the checker itself: the chapter on [[flow => 2.16]] follows the names through `uses` and `defs` when all bodies have been seen. `unified` writes the unit. `lsp` is the [[language server => X.2]], and `idiom` and `switches` are [[programs that rewrite source => X.3]]. Nobody reads `scopes`. Leave it out.
 
-`Info` has one field more, `files`, for the numbers in the keys.
+`Info` has more fields than these. `files` is for the numbers in the keys, and `made`, `given` and `graph` are for [[the order of the package's variables => 2.16]].
 
 ### What a name leads to
 

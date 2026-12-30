@@ -1529,18 +1529,10 @@ impl B {
 				self.hoistIn(c);
 			},
 			// for x in v: v is evaluated once, before the loop.
-			For(st) => if val Some(Declare(dd)) = ast.forInit(st) {
-				if len(dd.values()) == 1 {
-					if val Range(_) = dd.values()[0] {
-						self.hoistIn(rangeValue(dd));
-					}
-				}
-			},
+			For(st) => self.hoistRange(st),
 			Block(_) | Labeled(_) => {},
 			Decl(d) => if val Var(vd) = d {
-				for v in vd.values() {
-					self.hoistIn(v);
-				}
+				self.hoistChildren(vd.syntax(), vd.values().map(v => v.syntax()).collect());
 			},
 			Switch(sw) => if val Some(subj) = sw.subject() {
 				self.hoistIn(subj);
@@ -1548,6 +1540,17 @@ impl B {
 			_ => self.hoistNode(s.syntax()),
 		}
 		self.stmt1(s);
+	}
+
+	// hoistRange writes the statements of what a loop goes over.
+	fn hoistRange(&self, st: ast.ForStmt) {
+		if val Some(Declare(dd)) = ast.forInit(st) {
+			if len(dd.values()) == 1 {
+				if val Range(_) = dd.values()[0] {
+					self.hoistIn(rangeValue(dd));
+				}
+			}
+		}
 	}
 
 	// pushStatement writes xs.push(a, b) as xs = append(xs, a, b), when xs
@@ -1770,7 +1773,8 @@ impl B {
 		}
 		if n.kind() == cst.NodeKind.BinaryExpr {
 			if val Some(ast.Expr.Binary(b)) = ast.expr(n) {
-				if must(b.op()).text() == "??" {
+				val op = must(b.op()).text();
+				if op == "??" || op == "&&" && self.isLate(b) {
 					return true;
 				}
 			}
@@ -1778,6 +1782,9 @@ impl B {
 		match n.kind() {
 			TodoExpr | MatchExpr | SwitchExpr | TryExpr | StmtExpr => return true,
 			ArrowFn | FnLit | Block => return false,
+			ArgList => if self.outOfOrder(n) {
+				return true;
+			},
 			_ => {},
 		}
 		for c in n.children() {
@@ -1810,6 +1817,10 @@ impl B {
 				self.useLocal(r);
 			}
 		}, () => {
+			// (x is T && y: x narrowed in y.)
+			if and {
+				self.declareIs(self.implicitsOf(n), x);
+			}
 			self.hoistIn(y);
 			self.assignLocal(r, n, () => self.convExpr(Some(t), y, true));
 		});
@@ -1938,7 +1949,7 @@ impl B {
 			BinaryExpr => {
 				if val Some(ast.Expr.Binary(b)) = ast.expr(n) {
 					val opText = must(b.op()).text();
-					if (opText == "&&" || opText == "||") && self.lowered.get(self.key(n)).isNone() && self.needsHoist(must(b.rhs()).syntax()) {
+					if (opText == "&&" || opText == "||") && self.lowered.get(self.key(n)).isNone() && (self.needsHoist(must(b.rhs()).syntax()) || opText == "&&" && self.isLate(b)) {
 						self.shortCircuit(b, opText == "&&");
 						return;
 					}
@@ -2008,55 +2019,7 @@ impl B {
 		if kind == cst.NodeKind.ArrowFn || kind == cst.NodeKind.FnLit || kind == cst.NodeKind.Block {
 			return;
 		}
-		val cs = n.children();
-		// Operands before one hoisted are evaluated first: those with
-		// calls are written to temporaries, in order.
-		var last = -1;
-		for i, c in cs {
-			if self.needsHoist(c) {
-				last = i;
-			}
-		}
-		for i, c in cs {
-			if i < last && !(i == 0 && kind == cst.NodeKind.CallExpr) && hasCall(c) {
-				self.spill(c);
-			} else if i > 0 && blank.isSome() {
-				val saved = self.pipe;
-				self.pipe = blank;
-				self.hoistNode(c);
-				self.pipe = saved;
-			} else {
-				self.hoistNode(c);
-			}
-		}
-	}
-
-	// spill writes the value of the expression n to a temporary, which
-	// stands for it (when it is a value).
-	fn spill(&self, n: cst.Node) {
-		// (...xs has no value of its own: the list's is.)
-		if n.kind() == cst.NodeKind.SpreadExpr || n.kind() == cst.NodeKind.Arg || n.kind() == cst.NodeKind.ParenExpr {
-			for c in n.children() {
-				self.spill(c);
-			}
-			return;
-		}
-		val oe = ast.expr(n);
-		if oe.isNone() {
-			self.hoistNode(n);
-			return;
-		}
-		val e = must(oe);
-		val tv = self.tv(e);
-		if tv.mode != check.Mode.Value || self.multiResults(e).isSome() || self.lowered.get(self.key(n)).isSome() {
-			self.hoistNode(n);
-			return;
-		}
-		self.hoistNode(n);
-		val t = defaultType(tv.typ);
-		val r = self.newTemp(t, n);
-		self.defineStmt(r, () => self.convExpr(Some(t), e, true));
-		self.lowered[self.key(n)] = r;
+		self.hoistChildren(n, n.children(), blank);
 	}
 }
 
@@ -2131,7 +2094,11 @@ impl B {
 // hasCall reports whether n (not its functions) has a call.
 fn hasCall(n: cst.Node) bool {
 	val k = n.kind();
-	if k == cst.NodeKind.CallExpr {
+	if k == cst.NodeKind.CallExpr || k == cst.NodeKind.Element || k == cst.NodeKind.BinaryExpr && n.hasToken(syntax.TokenKind.Pipe) {
+		return true;
+	}
+	// (A value's string method.)
+	if k == cst.NodeKind.TemplateExpr && len(n.children()) > 0 {
 		return true;
 	}
 	if k == cst.NodeKind.ArrowFn || k == cst.NodeKind.FnLit || k == cst.NodeKind.Block {
@@ -2255,11 +2222,7 @@ impl B {
 			}
 			for x in path {
 				if val Call(c) = x {
-					for a in c.args() {
-						if val Some(v) = a.value() {
-							self.hoistIn(v);
-						}
-					}
+					self.hoistChildren(x.syntax(), c.args().map(a => a.syntax()).collect());
 				}
 				if val Binary(b) = x {
 					self.hoistIn(must(b.lhs()));
@@ -2547,6 +2510,13 @@ impl Unit {
 					all[k.file].push(k.start);
 				}
 			}
+			// (x is T && y: isLate.)
+			for kc in self.info.implicits.entries() {
+				val k, _ = kc;
+				if k.file >= 0 && k.file < len(all) {
+					all[k.file].push(k.start);
+				}
+			}
 			for i, _ in all {
 				slices.sort(all[i]);
 			}
@@ -2563,6 +2533,7 @@ fn collectHoistSites(n: cst.Node, out: *List<u32>) {
 		cst.NodeKind.FieldExpr => site = n.hasToken(syntax.TokenKind.QDot),
 		cst.NodeKind.BinaryExpr => site = n.hasToken(syntax.TokenKind.Coalesce),
 		cst.NodeKind.PrefixExpr => site = n.hasToken(syntax.TokenKind.Echo),
+		cst.NodeKind.ArgList => site = namesCalls(n),
 		cst.NodeKind.CallExpr => site = strings.hasPrefix(strings.trimLeft(n.text(), "( "), "echo"),
 		_ => {}
 	}

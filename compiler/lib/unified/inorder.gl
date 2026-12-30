@@ -1,0 +1,570 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package unified;
+
+// Operands are evaluated from left to right. An operand with a block in
+// it (a match, an if, x ?? y) is written as statements before the
+// statement it is in, so the operands before it are put in temporaries,
+// before them: those that call something, and those that read what the
+// statements may change. (What a call changes in an expression without
+// blocks is the back end's matter: compiler.backend.walk's inorder.gl.)
+//
+// The place that is assigned to, sliced or indexed is no operand: its
+// indexes are, and xs in xs[f()] and p in p.x = f() are read when the
+// element or the field is.
+
+import compiler.ast;
+import compiler.check;
+import compiler.cst;
+import compiler.syntax;
+import compiler.types;
+
+// Changes is what some expressions may change when they are evaluated.
+struct Changes {
+	calls: bool, // whatever a call can reach
+	vars: Map<*types.Var, bool>, // these variables
+}
+
+impl B {
+	// hoistChildren writes the statements of the operands cs, the children
+	// of n, in order. blank is what _ stands for in a pipeline's right side.
+	fn hoistChildren(&self, n: cst.Node, cs: List<cst.Node>, blank: ?ast.Expr = None) {
+		// The operands before the last with statements are evaluated
+		// first. (Those of arguments whose names are not in the order of
+		// the parameters all are.)
+		var last = -1;
+		for i, c in cs {
+			if self.needsHoist(c) {
+				last = i;
+			}
+		}
+		if n.kind() == cst.NodeKind.ArgList && self.outOfOrder(n) {
+			last = len(cs);
+		}
+		if last <= 0 {
+			for i, c in cs {
+				self.hoistPiped(c, if i > 0 { blank } else { None });
+			}
+			return;
+		}
+		val places = match ast.stmt(n) {
+			Some(.Assign(a)) => len(a.targets()),
+			_ => 0,
+		};
+		for i, c in cs {
+			if i >= last {
+				self.hoistPiped(c, if i > 0 { blank } else { None });
+				continue;
+			}
+			val ch = &Changes(vars: {});
+			for later in cs[i + 1:min(last + 1, len(cs))] {
+				self.changes(later, ch);
+			}
+			if i < places {
+				self.placeFirst(c, ch);
+				if val Some(.Assign(a)) = ast.stmt(n) {
+					if a.op().map(o => o.text() != "=").unwrap(false) {
+						self.wasFirst(a, ch);
+					}
+				}
+			} else if i == 0 && n.kind() == cst.NodeKind.CallExpr {
+				self.calleeFirst(c, ch);
+			} else if i == 0 && (n.kind() == cst.NodeKind.IndexExpr || n.kind() == cst.NodeKind.SliceExpr) {
+				self.placeFirst(c, ch);
+			} else {
+				self.valueFirst(c, ch);
+			}
+		}
+	}
+
+	// hoistPiped is hoistNode of n, where _ is blank, if there is one.
+	fn hoistPiped(&self, n: cst.Node, blank: ?ast.Expr) {
+		val saved = self.pipe;
+		if blank.isSome() {
+			self.pipe = blank;
+		}
+		self.hoistNode(n);
+		self.pipe = saved;
+	}
+
+	// valueFirst puts the value of the operand n in a temporary, which
+	// stands for it, if it calls something or reads what ch says is
+	// changed later.
+	fn valueFirst(&self, n: cst.Node, ch: *Changes) {
+		match n.kind() {
+			// (...xs has no value of its own: the list's is.)
+			SpreadExpr | Arg | ParenExpr | ArgList | ObjectEntry | Attribute | EmbeddedExpr => {
+				self.shorthandFirst(n, ch);
+				for c in n.children() {
+					self.valueFirst(c, ch);
+				}
+				return;
+			},
+			_ => {},
+		}
+		self.hoistNode(n);
+		val e = match ast.expr(n) {
+			Some(e) => e,
+			None => return,
+		};
+		val tv = match self.u.info.types.get(self.key(n)) {
+			Some(tv) => tv,
+			None => return,
+		};
+		if tv.mode != check.Mode.Value && tv.mode != check.Mode.Variable || tv.val.isSome() || self.multiResults(e).isSome() || self.loweredOf(e).isSome() || self.placeholder(e).isSome() {
+			return;
+		}
+		if !hasCall(n) && (types.isUntyped(tv.typ) && !isUntypedBool(tv.typ) || !self.reads(n, ch)) {
+			return;
+		}
+		val t = defaultType(tv.typ);
+		val r = self.newTemp(t, n);
+		// (As it is: a list where an Iterator is wanted is made one where
+		// it is used.)
+		self.defineStmt(r, () => self.convExprIn(Some(t), e, true));
+		self.lowered[self.key(n)] = r;
+	}
+
+	// shorthandFirst is valueFirst of the variable a that :a is.
+	fn shorthandFirst(&self, n: cst.Node, ch: *Changes) {
+		if n.kind() != cst.NodeKind.Arg || len(n.children()) > 0 {
+			return;
+		}
+		if val Some(t) = n.tokens().last() {
+			if val Some(o) = self.use(t) {
+				if val v, ok = o.(*types.Var); ok && self.changed(v, ch, n) {
+					val r = self.newTemp(v.typ, n);
+					self.defineStmt(r, () => self.shorthandArg(n, n, t, v.typ));
+					self.lowered[self.tokKey(t)] = r;
+				}
+			}
+		}
+	}
+
+	// calleeFirst is valueFirst for what a call calls: the function, or
+	// the value whose method it is.
+	fn calleeFirst(&self, n: cst.Node, ch: *Changes) {
+		val e = match ast.expr(n) {
+			Some(e) => e,
+			None => {
+				self.hoistNode(n);
+				return;
+			},
+		};
+		match e {
+			Paren(p) => if val Some(x) = p.inner() {
+				self.calleeFirst(x.syntax(), ch);
+			},
+			Instantiate(_) => if val Some(c) = n.children().first() {
+				self.calleeFirst(c, ch);
+			},
+			Name(nm) => if val Some(o) = nm.name().andThen(t => self.use(t)) {
+				if val _, ok = o.(*types.Var); ok {
+					self.valueFirst(n, ch);
+				}
+			},
+			Field(f) => {
+				val base = match f.base() {
+					Some(b) => b,
+					None => return,
+				};
+				if self.isPkgName(base) || self.placeholder(base).isSome() || self.staticFunc(f).isSome() {
+					return;
+				}
+				val bt = match self.u.info.types.get(self.key(base.syntax())) {
+					Some(tv) => tv,
+					None => return,
+				};
+				if bt.mode != check.Mode.Value && bt.mode != check.Mode.Variable {
+					return;
+				}
+				if !self.isMethod(f) {
+					self.valueFirst(n, ch); // a field that holds a function
+				} else if bt.mode == check.Mode.Variable && !isPointerType(self.recvType(base)) && self.changesReceiver(f) {
+					self.placeFirst(base.syntax(), ch);
+				} else {
+					self.valueFirst(base.syntax(), ch);
+				}
+			},
+			_ => if self.u.info.types.get(self.key(n)).map(tv => tv.mode == check.Mode.Value || tv.mode == check.Mode.Variable).unwrap(false) {
+				self.valueFirst(n, ch);
+			} else {
+				self.hoistNode(n);
+			},
+		}
+	}
+
+	// isMethod reports whether f, called, is a method and no field.
+	fn isMethod(&self, f: ast.FieldExpr) bool {
+		if self.u.info.extSels.get(self.key(f.syntax())).isSome() {
+			return true;
+		}
+		return match f.field().andThen(t => self.use(t)) {
+			Some(o) => match typeof(o) {
+				*types.Func => true,
+				_ => false,
+			},
+			None => match types.lookup(self.recvType(must(f.base())), must(f.field()).text()) {
+				MethodSel(_, _) => true,
+				_ => false,
+			},
+		};
+	}
+
+	// changesReceiver reports whether the method f takes the address of
+	// the value it is called on.
+	fn changesReceiver(&self, f: ast.FieldExpr) bool {
+		if val Some(es) = self.u.info.extSels.get(self.key(f.syntax())) {
+			return es.addr;
+		}
+		return match types.lookup(self.recvType(must(f.base())), must(f.field()).text()) {
+			MethodSel(m, _) => m.mut_,
+			_ => false,
+		};
+	}
+
+	// placeFirst is valueFirst for the indexes in n, a place, and for what
+	// is no place but the value one starts at: list()[i], *f().
+	fn placeFirst(&self, n: cst.Node, ch: *Changes) {
+		val e = match ast.expr(n) {
+			Some(e) => e,
+			None => {
+				self.hoistNode(n);
+				return;
+			},
+		};
+		match e {
+			Name(_) => {},
+			Paren(p) => if val Some(x) = p.inner() {
+				self.placeFirst(x.syntax(), ch);
+			},
+			Field(f) if !f.isOptional() => if val Some(b) = f.base() {
+				if !self.isPkgName(b) {
+					self.placeFirst(b.syntax(), ch);
+				}
+			},
+			Index(_) | Slice(_) => {
+				for i, c in n.children() {
+					if i == 0 {
+						self.placeFirst(c, ch);
+					} else {
+						self.valueFirst(c, ch);
+					}
+				}
+			},
+			Prefix(p) if p.op().map(o => o.text() == "*").unwrap(false) => if val Some(x) = p.operand() {
+				self.placeFirst(x.syntax(), ch);
+			},
+			_ => self.valueFirst(n, ch),
+		}
+	}
+
+	// wasFirst puts the value that x has in x += v in a temporary, if v
+	// changes it: assignOpOf writes x = it + v. (The statement's key is no
+	// expression's.)
+	fn wasFirst(&self, a: ast.AssignStmt, ch: *Changes) {
+		val x = a.targets()[0];
+		if !self.reads(x.syntax(), ch) {
+			return;
+		}
+		val t = self.typeOf(x);
+		val r = self.newTemp(t, x.syntax());
+		self.defineStmt(r, () => self.convExpr(Some(t), x, true));
+		self.lowered[self.key(a.syntax())] = r;
+	}
+
+	// reads reports whether evaluating n reads something that ch says is
+	// changed. (A function in it runs later.)
+	fn reads(&self, n: cst.Node, ch: *Changes) bool {
+		if !ch.calls && len(ch.vars) == 0 {
+			return false;
+		}
+		match n.kind() {
+			ArrowFn | FnLit | Block => return false,
+			NameExpr => {
+				if val Some(.Name(nm)) = ast.expr(n) {
+					if val Some(o) = nm.name().andThen(t => self.use(t)) {
+						if val v, ok = o.(*types.Var); ok {
+							return self.changed(v, ch, n);
+						}
+					}
+				}
+				return false;
+			},
+			PrefixExpr => if val Some(.Prefix(p)) = ast.expr(n) {
+				val op = p.op().map(o => o.text()).unwrap("");
+				if op == "&" {
+					// &x reads nothing, and &xs[i] the index.
+					return match p.operand() {
+						Some(Name(_)) => false,
+						Some(x) => self.reads(x.syntax(), ch),
+						None => false,
+					};
+				}
+				if op == "*" && ch.calls {
+					return true;
+				}
+			},
+			FieldExpr | IndexExpr | SliceExpr => if ch.calls {
+				// (A package's constant or function is no field.)
+				if val Some(.Field(f)) = ast.expr(n) {
+					if self.isPkgName(must(f.base())) {
+						return match self.fieldObj(f) {
+							Some(o) => match typeof(o) {
+								*types.Var => !o.fixed,
+								_ => false,
+							},
+							None => false,
+						};
+					}
+				}
+				return true;
+			},
+			_ => {},
+		}
+		for i in n.rawCount() {
+			if val Some(c) = n.rawNode(i) {
+				if self.reads(c, ch) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	// changed reports whether ch may change the variable v, read at n.
+	fn changed(&self, v: *types.Var, ch: *Changes, n: cst.Node) bool {
+		if ch.vars[v] {
+			return true;
+		}
+		if !ch.calls || v.fixed {
+			return false;
+		}
+		return isGlobal(v) || self.isShared(v, n);
+	}
+
+	// isShared reports whether a call may change the local v: a function
+	// in the declaration around n assigns to it, or something points to
+	// it. (The names in it are searched once.)
+	fn isShared(&self, v: *types.Var, n: cst.Node) bool {
+		var top = n;
+		for val Some(p) = top.parent() {
+			if p.parent().isNone() {
+				break;
+			}
+			top = p;
+		}
+		if val Some(s) = self.u.shared {
+			if s.at == top {
+				return s.names[v.name];
+			}
+		}
+		val s = &Shared(at: top, names: {});
+		self.searchShared(s, top, false);
+		self.u.shared = Some(s);
+		return s.names[v.name];
+	}
+
+	// changes adds to ch what evaluating n may change.
+	fn changes(&self, n: cst.Node, ch: *Changes) {
+		match n.kind() {
+			CallExpr | Element | TryExpr | EchoStmt | YieldStmt => ch.calls = true,
+			TemplateExpr => ch.calls = ch.calls || n.children().any(c => ast.expr(c).isSome()),
+			BinaryExpr => if val Some(.Binary(b)) = ast.expr(n) {
+				if b.op().map(o => o.text() == "|>").unwrap(false) {
+					ch.calls = true;
+				}
+			},
+			PrefixExpr => if val Some(.Prefix(p)) = ast.expr(n) {
+				match p.op().map(o => o.text()) {
+					Some("&") => self.changesPlace(p.operand(), ch),
+					Some("<-" | "echo") => ch.calls = true,
+					_ => {},
+				}
+			},
+			ForStmt => if val Some(.For(f)) = ast.stmt(n) {
+				ch.calls = ch.calls || f.isRange(); // (an iterator)
+			},
+			AssignStmt => if val Some(.Assign(a)) = ast.stmt(n) {
+				for t in a.targets() {
+					self.changesPlace(Some(t), ch);
+				}
+			},
+			IncDecStmt => if val Some(.IncDec(d)) = ast.stmt(n) {
+				self.changesPlace(d.target(), ch);
+			},
+			FieldExpr => if val Some(.Field(f)) = ast.expr(n) {
+				// (x.m(), which may change x.)
+				if n.parent().map(p => p.kind() == cst.NodeKind.CallExpr).unwrap(false) {
+					self.changesPlace(f.base(), ch);
+				}
+			},
+			_ => {},
+		}
+		for i in n.rawCount() {
+			if val Some(c) = n.rawNode(i) {
+				self.changes(c, ch);
+			}
+		}
+	}
+
+	// changesPlace adds the variable the place e is, or is in, to ch, and
+	// what a pointer may lead to.
+	fn changesPlace(&self, e: ?ast.Expr, ch: *Changes) {
+		match e {
+			Some(Name(nm)) => if val Some(o) = nm.name().andThen(t => self.use(t)) {
+				if val v, ok = o.(*types.Var); ok {
+					ch.vars[v] = true;
+				}
+			},
+			Some(Paren(p)) => self.changesPlace(p.inner(), ch),
+			Some(Field(f)) => {
+				ch.calls = true;
+				self.changesPlace(f.base(), ch);
+			},
+			Some(Index(x)) => {
+				ch.calls = true;
+				self.changesPlace(x.base(), ch);
+			},
+			Some(_) => ch.calls = true,
+			None => {},
+		}
+	}
+
+	// outOfOrder reports whether n is the arguments of a call that names
+	// them in another order than the parameters', and one of them calls
+	// something: they are evaluated in the order they are written in.
+	fn outOfOrder(&self, n: cst.Node) bool {
+		if !namesCalls(n) {
+			return false;
+		}
+		val c = match n.parent().andThen(p => ast.expr(p)) {
+			Some(.Call(c)) => c,
+			_ => return false,
+		};
+		val names = self.paramNames(c);
+		var at = -1;
+		for a in c.args() {
+			if val Some(l) = a.label() {
+				val i = names.findIndex(p => p == l.text() || p == l.text() + "_").unwrap(at);
+				if i < at {
+					return true;
+				}
+				at = i;
+			}
+		}
+		return false;
+	}
+
+	// paramNames returns the names of the parameters of the function c
+	// calls, or of the fields of what it makes.
+	fn paramNames(&self, c: ast.CallExpr) List<string> {
+		val callee = must(c.callee());
+		if val Some(vu) = self.variantOf(callee) {
+			if val Some(en) = enumOf(vu.enumType) {
+				return en.variants[vu.index].fields.map(f => f.name).collect();
+			}
+		}
+		val tv = self.calleeTV(callee);
+		if val s, ok = tv.typ.underlying().(*types.Struct); ok && tv.mode == check.Mode.TypeExpr {
+			return s.fields.map(f => f.name).collect();
+		}
+		if val s, ok = tv.typ.underlying().(*types.Signature); ok {
+			return s.params.map(p => p.name).collect();
+		}
+		return [];
+	}
+}
+
+// A Shared is the names in a declaration that may stand for something a
+// call can change, though it is local: a function in it assigns to it, &
+// points to it, or a method that changes it may keep it.
+struct Shared {
+	at: cst.Node,
+	names: Map<string, bool>,
+}
+
+impl B {
+	fn searchShared(&self, s: *Shared, n: cst.Node, inFn: bool) {
+		for i in n.rawCount() {
+			val c = match n.rawNode(i) {
+				Some(c) => c,
+				None => continue,
+			};
+			var apart = inFn;
+			match c.kind() {
+				ArrowFn | FnLit => apart = true,
+				AssignStmt => if inFn {
+					if val Some(.Assign(a)) = ast.stmt(c) {
+						for t in a.targets() {
+							s.root(Some(t));
+						}
+					}
+				},
+				IncDecStmt => if inFn {
+					if val Some(.IncDec(d)) = ast.stmt(c) {
+						s.root(d.target());
+					}
+				},
+				PrefixExpr => if c.hasToken(syntax.TokenKind.BitwiseAnd) {
+					if val Some(.Prefix(p)) = ast.expr(c) {
+						s.root(p.operand());
+					}
+				},
+				CallExpr => if val Some(.Call(x)) = ast.expr(c) {
+					if val Some(Field(f)) = x.callee() {
+						if val Some(b) = f.base() {
+							// (Of a type that is no pointer, as is a
+							// variable that & points to.)
+							if self.u.info.types.get(self.key(b.syntax())).map(tv => tv.mode == check.Mode.Variable && !isPointerType(tv.typ)).unwrap(false) && self.changesReceiver(f) {
+								s.root(Some(b));
+							}
+						}
+					}
+				},
+				_ => {},
+			}
+			self.searchShared(s, c, apart);
+		}
+	}
+}
+
+impl Shared {
+	fn root(&self, e: ?ast.Expr) {
+		match e {
+			Some(Name(nm)) => if val Some(t) = nm.name() {
+				self.names[t.text()] = true;
+			},
+			Some(Paren(p)) => self.root(p.inner()),
+			Some(Field(f)) => self.root(f.base()),
+			Some(Index(x)) => self.root(x.base()),
+			_ => {},
+		}
+	}
+}
+
+// namesCalls reports whether n, the arguments of a call, has two with a
+// name or more, and one that calls something: outOfOrder is asked about
+// it then.
+fn namesCalls(n: cst.Node) bool {
+	var named = 0;
+	var calls = false;
+	for c in n.children() {
+		if c.kind() == cst.NodeKind.Arg {
+			if c.hasToken(syntax.TokenKind.Colon) {
+				named++;
+			}
+			calls = calls || hasCall(c);
+		}
+	}
+	return named > 1 && calls;
+}
+
+fn isUntypedBool(t: types.Type) bool {
+	if val b, ok = t.(*types.Basic); ok {
+		return b.kind == types.BasicKind.UntypedBool;
+	}
+	return false;
+}

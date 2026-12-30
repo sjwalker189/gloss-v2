@@ -445,12 +445,10 @@ impl OrderState {
 					*ir.UnaryExpr => n.x = self.expr(n.x, nil),
 					*ir.ConvExpr => n.x = self.expr(n.x, nil),
 					*ir.BinaryExpr => {
-						n.x = self.expr(n.x, nil);
-						n.y = self.expr(n.y, nil);
+						n.x, n.y = self.pair(n.x, n.y);
 					}
 					*ir.MakeExpr => {
-						n.len = self.expr(n.len, nil);
-						n.cap = self.expr(n.cap, nil);
+						n.len, n.cap = self.pair(n.len, n.cap);
 					}
 					*ir.CallExpr => self.exprList(n.args),
 					_ => base.fatalf("unexpected call: %+v", n),
@@ -470,7 +468,9 @@ impl OrderState {
 		}
 
 		n.fun = self.expr(n.fun, nil);
+		val at = self.mark();
 		self.exprList(n.args);
+		n.fun = self.settle(n.fun, at);
 	}
 
 	// mapAssign appends n to o.out.
@@ -544,6 +544,7 @@ impl OrderState {
 					val indexLHS = n.x.(*ir.IndexExpr);
 					indexLHS.x = self.cheapExpr(indexLHS.x);
 					indexLHS.index = self.cheapExpr(indexLHS.index);
+					val at = self.mark();
 
 					val call = n.y.(*ir.CallExpr);
 					var arg0 = call.args[0];
@@ -552,12 +553,15 @@ impl OrderState {
 						arg0 = arg0.(*ir.ConvExpr).x;
 					}
 					val indexRHS = arg0.(*ir.IndexExpr);
-					indexRHS.x = indexLHS.x;
-					indexRHS.index = indexLHS.index;
 
 					self.exprList(call.args[1:]);
+					self.settlePlace(indexLHS, at, false);
+					indexRHS.x = indexLHS.x;
+					indexRHS.index = indexLHS.index;
 				} else {
+					val at = self.mark();
 					n.y = self.expr(n.y, n.x);
+					self.settlePlace(n.x, at, false);
 				}
 				self.mapAssign(n);
 				self.popTemp(t);
@@ -566,7 +570,22 @@ impl OrderState {
 				val n = n.(*ir.AssignOpStmt);
 				val t = self.markTemp();
 				n.x = self.expr(n.x, nil);
+				val at = self.mark();
 				n.y = self.expr(n.y, nil);
+				// x op= y where y changes x: x = x op y, with the x from
+				// before.
+				if self.mark() != at {
+					val end = self.mark();
+					self.settlePlace(n.x, at, false);
+					val x = self.readNow(n.x);
+					val was = self.settle(x, at + self.mark() - end); // (after its indexes)
+					if was != x {
+						val r = self.expr(typecheck.expr(ir.newBinaryExpr(n.pos(), n.asOp, was, n.y)), nil);
+						self.mapAssign(typecheck.stmt(ir.newAssignStmt(n.pos(), n.x, r)));
+						self.popTemp(t);
+						return;
+					}
+				}
 
 				if base.flag.cfg.instrumenting || n.x.op() == ir.oindexmap && (n.asOp == ir.odiv || n.asOp == ir.omod) {
 					// Rewrite m[k] op= r into m[k] = m[k] op r so
@@ -595,8 +614,9 @@ impl OrderState {
 			ir.oas2 => {
 				val n = n.(*ir.AssignListStmt);
 				val t = self.markTemp();
-				self.exprList(n.lhs);
+				val marks = self.places(n.lhs);
 				self.exprList(n.rhs);
+				self.settlePlaces(n.lhs, marks, false);
 				self.out = append(self.out, n);
 				self.popTemp(t);
 			}
@@ -604,7 +624,7 @@ impl OrderState {
 			ir.oas2FUNC => {
 				val n = n.(*ir.AssignListStmt);
 				val t = self.markTemp();
-				self.exprList(n.lhs);
+				val marks = self.places(n.lhs);
 				val call = n.rhs[0];
 				self.init(call);
 				if val ic, ok = call.(*ir.InlinedCallExpr); ok {
@@ -614,9 +634,11 @@ impl OrderState {
 					n.rhs = ic.returnVars;
 
 					self.exprList(n.rhs);
+					self.settlePlaces(n.lhs, marks, false);
 					self.out = append(self.out, n);
 				} else {
 					self.call(call);
+					self.settlePlaces(n.lhs, marks, true);
 					self.as2func(n);
 				}
 				self.popTemp(t);
@@ -630,7 +652,7 @@ impl OrderState {
 			ir.oas2DOTTYPE | ir.oas2RECV | ir.oas2MAPR => {
 				val n = n.(*ir.AssignListStmt);
 				val t = self.markTemp();
-				self.exprList(n.lhs);
+				val marks = self.places(n.lhs);
 
 				{
 					val r = n.rhs[0];
@@ -652,7 +674,9 @@ impl OrderState {
 						ir.oindexmap => {
 							val r = r.(*ir.IndexExpr);
 							r.x = self.expr(r.x, nil);
+							val at = self.mark();
 							r.index = self.expr(r.index, nil);
+							self.settlePlace(r.x, at, false);
 							// See similar conversion for OINDEXMAP below.
 							_ = mapKeyReplaceStrConv(r.index);
 							r.index = self.mapKeyTemp(r.pos(), r.x.Type(), r.index);
@@ -661,6 +685,7 @@ impl OrderState {
 					}
 				}
 
+				self.settlePlaces(n.lhs, marks, false);
 				self.as2ok(n);
 				self.popTemp(t);
 			}
@@ -700,8 +725,7 @@ impl OrderState {
 			ir.ocopy => {
 				val n = n.(*ir.BinaryExpr);
 				val t = self.markTemp();
-				n.x = self.expr(n.x, nil);
-				n.y = self.expr(n.y, nil);
+				n.x, n.y = self.pair(n.x, n.y);
 				self.out = append(self.out, n);
 				self.popTemp(t);
 			}
@@ -724,8 +748,7 @@ impl OrderState {
 			ir.odelete => {
 				val n = n.(*ir.CallExpr);
 				val t = self.markTemp();
-				n.args[0] = self.expr(n.args[0], nil);
-				n.args[1] = self.expr(n.args[1], nil);
+				n.args[0], n.args[1] = self.pair(n.args[0], n.args[1]);
 				n.args[1] = self.mapKeyTemp(n.pos(), n.args[0].Type(), n.args[1]);
 				self.out = append(self.out, n);
 				self.popTemp(t);
@@ -970,8 +993,7 @@ impl OrderState {
 			ir.osend => {
 				val n = n.(*ir.SendStmt);
 				val t = self.markTemp();
-				n.Chan = self.expr(n.Chan, nil);
-				n.value = self.expr(n.value, nil);
+				n.Chan, n.value = self.pair(n.Chan, n.value);
 				if base.flag.cfg.instrumenting {
 					// Force copying to the stack so that (chan T)(nil) <- x
 					// is still instrumented as a read of x.
@@ -1015,8 +1037,29 @@ impl OrderState {
 	// exprList orders the expression list l into o.
 	fn exprList(&self, l: ir.Nodes) {
 		val s = l;
+		if len(s) < 2 {
+			for i, _ in s {
+				s[i] = self.expr(s[i], nil);
+			}
+			return;
+		}
+		// (The marks are needed only if an operand leaves statements.)
+		val start = self.mark();
+		var marks: List<int>;
 		for i, _ in s {
 			s[i] = self.expr(s[i], nil);
+			if marks == nil && self.mark() != start {
+				marks = make(List<int>, len(s));
+				for j, _ in marks {
+					marks[j] = start;
+				}
+			}
+			if marks != nil {
+				marks[i] = self.mark();
+			}
+		}
+		if marks != nil {
+			self.settleList(s, marks);
 		}
 	}
 
@@ -1096,7 +1139,9 @@ impl OrderState {
 			ir.oindexmap => {
 				val n = n.(*ir.IndexExpr);
 				n.x = self.expr(n.x, nil);
+				val at = self.mark();
 				n.index = self.expr(n.index, nil);
+				self.settlePlace(n.x, at, false);
 				var needCopy = false;
 
 				if !n.assigned {
@@ -1235,9 +1280,15 @@ impl OrderState {
 			ir.oslice | ir.oslicearr | ir.oslicestr | ir.oslice3 | ir.oslice3ARR => {
 				val n = n.(*ir.SliceExpr);
 				n.x = self.expr(n.x, nil);
+				val at = self.mark();
 				n.low = self.cheapExpr(self.expr(n.low, nil));
+				val atLow = self.mark();
 				n.high = self.cheapExpr(self.expr(n.high, nil));
+				val atHigh = self.mark();
 				n.max = self.cheapExpr(self.expr(n.max, nil));
+				n.high = self.settle(n.high, atHigh);
+				n.low = self.settle(n.low, atLow);
+				self.settlePlace(n.x, at, false);
 				if lhs == nil || lhs.op() != ir.oname && !ir.sameSafeExpr(lhs, n.x) {
 					return self.copyExpr(n);
 				}
@@ -1283,8 +1334,7 @@ impl OrderState {
 			}
 			ir.oeq | ir.one | ir.olt | ir.ole | ir.ogt | ir.oge => {
 				val n = n.(*ir.BinaryExpr);
-				n.x = self.expr(n.x, nil);
-				n.y = self.expr(n.y, nil);
+				n.x, n.y = self.pair(n.x, n.y);
 
 				val t = n.x.Type();
 				if t.isString() {
@@ -1376,7 +1426,23 @@ impl OrderState {
 
 				return m;
 			}
+			ir.ostructlit | ir.oarraylit => {
+				self.exprList(n.(*ir.CompLitExpr).list);
+				return n;
+			}
+			ir.oindex => {
+				val n = n.(*ir.IndexExpr);
+				n.x = self.expr(n.x, nil);
+				val at = self.mark();
+				n.index = self.expr(n.index, nil);
+				self.settlePlace(n.x, at, false);
+				return n;
+			}
 			_ => {
+				if val b, ok = n.(*ir.BinaryExpr); ok {
+					b.x, b.y = self.pair(b.x, b.y);
+					return n;
+				}
 				if self.edit == nil {
 					self.edit = self.exprNoLHS; // create closure once
 				}

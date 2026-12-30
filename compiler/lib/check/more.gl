@@ -393,6 +393,10 @@ impl Checker {
 					val x = self.valueExpr(v, None);
 					_ = self.defaultOf(x, v.syntax());
 				}
+				// (A value's string method may have run.)
+				if len(t.values()) > 0 {
+					self.killNilFar();
+				}
 				return value(types.String);
 			},
 			Spread(sp) => {
@@ -762,9 +766,9 @@ impl Checker {
 	}
 
 	fn fnLit(&self, f: ast.FnLit) Operand {
-		val saved = self.closureStart();
+		val saved = self.apartStart(f.syntax());
 		val r = self.fnLit0(f);
-		self.closureEnd(saved);
+		self.apartEnd(saved);
 		return r;
 	}
 
@@ -827,12 +831,27 @@ impl Checker {
 		}
 		self.resultsNeedValues(sig.results, f.syntax());
 		val saved = self.fctx;
+		val alone = saved.isNone();
+		val names = self.namesStart(alone);
 		val outer = self.scope;
-		self.fctx = Some(&FuncCtx(results: sig.results, infer: false, inferred: None, bare: false, generator: bodyYields(f.body())));
+		val generator = bodyYields(f.body());
+		self.fctx = Some(&FuncCtx(results: sig.results, infer: false, inferred: None, bare: false, generator: generator));
 		self.scope = sc;
 		if val Some(b) = f.body() {
+			val savedLoops = self.loops;
+			self.loops = nil;
 			self.stmts(b.stmts());
+			self.loops = savedLoops;
+			val f0 = self.file.unwrap(self.files[0]);
+			val broken = !b.syntax().hasToken(syntax.TokenKind.RBrace) || f0.tree.errors().any(e => e.start >= b.syntax().start() && e.start <= b.syntax().end());
+			if len(sig.results) > 0 && !broken && !generator && !self.ends(b.stmts()) {
+				self.errorAt(f0, b.syntax().end() - 1, "missing return");
+			}
 		}
+		if alone {
+			self.finish(f.syntax());
+		}
+		self.namesEnd(names);
 		self.fctx = saved;
 		self.scope = outer;
 		return value(sig);
@@ -972,6 +991,11 @@ impl Checker {
 					return value(t);
 				}
 				*types.Struct => {
+					if val Some(n) = namedOf(t) {
+						if self.recording && n.obj.pkg == Some(self.pkg) {
+							self.info.made.push((self.keyOf(o.syntax()), (n.origin ?? n).obj));
+						}
+					}
 					var given: List<ast.Expr> = [];
 					for en in o.entries() {
 						if val Some(v) = en.value() {
@@ -1096,6 +1120,7 @@ impl Checker {
 		self.inCallee = true;
 		val f = self.expr(callee, hint);
 		self.inCallee = called;
+		self.noteStop(at, callee, f);
 		if !x.isValid() {
 			self.lookAll(args);
 			return invalid();
@@ -1134,7 +1159,6 @@ impl Checker {
 		} else {
 			r = self.calling(c, f, hint);
 		}
-		self.killNilSelectors(); // (as any call)
 		return r;
 	}
 
@@ -1201,6 +1225,9 @@ impl Checker {
 		if self.shiftedFraction(x, t, lhs.syntax()) {
 			return value(t);
 		}
+		if self.recording && types.isInterface(t) && !types.isInterface(xt) {
+			self.info.given.push((self.keyOf(at), xt, t));
+		}
 		return self.convertedConst(x, t, at);
 	}
 
@@ -1264,7 +1291,11 @@ impl Checker {
 				if self.file.isSome() && l.syntax().semis() {
 					self.labelStmt(l);
 				}
+				val w = self.wayOut(l.syntax(), None);
 				self.stmt(inner);
+				val out = common(w.out, self.behind(self.goesStmt(inner, true)));
+				self.wayEnds();
+				self.known = out ?? self.known;
 			},
 			Send(sd) => {
 				// ch <- v
@@ -1286,6 +1317,7 @@ impl Checker {
 						self.assign(x, et, v.syntax(), "send");
 					}
 				}
+				self.killNilFar(); // (others run while the task waits)
 			},
 			Go(k) => {
 				if !types.NilPointers && !self.tasks {
@@ -1297,7 +1329,11 @@ impl Checker {
 				if !types.NilPointers && !self.tasks {
 					self.error(sel.syntax(), "Gloss has no select statement: call sync.select(ch.onReceive(...), ...)");
 				}
+				val w = self.wayOut(sel.syntax(), None);
+				self.killNilFar(); // (others run while the task waits)
+				val from = self.known;
 				for c in sel.cases() {
+					self.known = from;
 					val outer = self.scope;
 					self.scope = types.newScope(Some(outer));
 					if val Some(cm) = c.comm() {
@@ -1309,7 +1345,10 @@ impl Checker {
 					}
 					self.stmts(c.body());
 					self.scope = outer;
+					w.out = common(w.out, self.behind(self.leaves(c.body())));
 				}
+				self.wayEnds();
+				self.known = w.out ?? self.known;
 			},
 			Fallthrough(f) => if self.shrunk || f.syntax().semis() {
 				self.error(f.syntax(), "Gloss has no fallthrough: join the arms' patterns (1 | 2 => ...)");
