@@ -71,7 +71,7 @@ mutWord(n):
 sayMut(n, t):
     if n is an FnDecl whose parameters
             begin with a SelfParam:
-        F <- the name of n, or "f"
+        F <- FnDecl.name of n, or "f"
         S <- the text of the SelfParam,
             without each "mut " in it
         R <- ", ..." if there are more
@@ -87,7 +87,7 @@ sayMut(n, t):
             changes its value)"
 ```
 
-TEXT is the text of the `SelfParam` as it stands. The capital letters F, S and R in the message are to be filled in, so that for `mut fn grow(self, n: int)` it says `mut fn grow(self, ...) is written fn grow(&self, ...)`. A `mut` before a parameter belongs to the `Param`, which is a node of its own.
+TEXT is the text of the `SelfParam` as it stands. The capital letters F, S and R in the message are to be filled in, so that for `mut fn grow(self, n: int)` it says `mut fn grow(self, ...) is written fn grow(&self, ...)`. `FnDecl.name` is [the view's](node-views.md#the-functions), which a word of the language can be. A `mut` before a parameter belongs to the `Param`, which is a node of its own.
 
 ## extern and foreign
 

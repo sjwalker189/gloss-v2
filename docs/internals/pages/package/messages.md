@@ -7,7 +7,7 @@ search: How the Gloss checker keeps one mistake from being reported many times, 
 
 `fn f(a: NoSuch) { g(a + 1); }` has one mistake, and could give three messages: there is no `NoSuch`, `a` cannot be added to, and `g` wants something else. A checker that reports all three is no help. The rule is:
 
-> Whoever finds a mistake says so, and gives what is wrong the type `Invalid`. Whoever meets a value of the type `Invalid` says nothing, and gives its own result this type too.
+**Whoever finds a mistake says so, and gives what is wrong the type `Invalid`. Whoever meets a value of the type `Invalid` says nothing, and gives its own result this type too.**
 
 `Invalid` is one record, a [[basic type => 2.1]] that is in no program. It fits everywhere, so no test of it fails. The rule is simple, and each function of [the checker](passes.md) has to keep it. The compiler has places where one forgot, such as a field or a method of an invalid value:
 

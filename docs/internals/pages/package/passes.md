@@ -238,7 +238,7 @@ bodies():
 
 In the running program step 3 enters `Shape`, `area` and `main` in the package's scope, and `fmt` in the file's. Step 8 gives `Shape` its two variants. Step 12 gives `area` the type `fn(s: Shape) f64`, for which `Shape` only has to be a type, and `main` the type `fn()`. Step 18 looks into `area` and then into `main`, because `a` is less than `m`. There is nothing to do in the others, and there is nothing to say.
 
-## What the order shows in
+## Where the order shows
 
 The messages are sorted at the end, so the order of the steps cannot be seen in them, with one exception. Messages of *one* place stay in the order in which they were found. [A table on the reference page](../ref/check-steps.md#a-mistake-for-each-step) has a mistake for each step, and proves the order by this exception.
 

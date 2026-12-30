@@ -17,7 +17,7 @@ A message that is not in the table is of one of these steps:
 | those under *Older forms* there, and those about attributes, # forms and `opaque` | 1, in the order of [the page on attributes](../package/attributes.md) and [the one on older forms](older-forms.md) |
 | every other | 13 to 18, the inside of functions and values |
 
-The step is that of the row's sample. It was found by running the checker on the sample beside mistakes whose steps are known, with both messages at one place.
+The link of a row leads to its rule and its sample, and the step is that of the sample. It was found by running the checker on the sample beside mistakes whose steps are known, with both messages at one place.
 
 **A message about a type as it is written** is said by whichever step reads the type, and here it stands under one of them. `struct S { a: List }` is wrong in step 8, `fn f(a: List) {}` in step 12, and `val x: List = y;` in a function in step 18, with one text. The same goes for a parameter: that of a method is read in step 10, and that of a function in step 12.
 
