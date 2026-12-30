@@ -1,0 +1,719 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The bodies of paths.gl are followed here, on the way that a list of random
+// bits gives, without the compiler and without a rule about flow. A pointer
+// that is not there, a variable without a value and an end without a result
+// are found where they happen. So whatever a rule accepts and the follower
+// fails on is a hole in the rule. The language's own order is followed: from left
+// to right. The hash of what is used is compared with that of the compiled
+// body, for the follower could be wrong too.
+
+import std.cmd.glossc.check;
+import std.fmt;
+import std.fs;
+import std.text;
+
+struct Pen {
+	v: int,
+	next: ?*Pen,
+}
+
+// A Cell is a variable: a pointer that may be absent, a result (0 if nobody
+// made it), a function or the union u.
+struct Cell {
+	opt: ?*Pen = None,
+	num: int = 0,
+	run: ?*Body = None,
+	member: bool = true, // u holds a pointer, and it is opt
+}
+
+// A Body is a function that is a value, with the scope it was made in.
+struct Body {
+	kind: string, // "stmts", "poke", "turn" (the body of a loop), "none"
+	stmts: List<*Nd> = [],
+	at: *Scope,
+	cell: ?*Cell = None,
+	turn: ?*Turn = None,
+}
+
+// A Turn is a loop over an iterator that is an arrow function.
+struct Turn {
+	out: string = "", // how the body has left it: "", "break" or "return"
+	val_: int = 0,
+}
+
+struct Scope {
+	names: Map<string, *Cell> = {},
+	up: ?*Scope = None,
+}
+
+// A Frame is a function that runs.
+struct Frame {
+	defers: List<(*Nd, *Scope)> = [],
+}
+
+struct Follower {
+	bits: u64 = 1,
+	fuel: int = 0,
+	made: int = 0,
+	hash: u64 = 0,
+	g: *Cell,
+	a: *Pen,
+	fault: string = "", // the first thing that went wrong
+	// How the walk leaves where it is: "" goes on, "break", "continue",
+	// "return" and "stop", which is a panic.
+	out: string = "",
+	to: string = "", // the label
+	val_: int = 0, // the value of a return, or of a break
+	has: bool = false,
+	why: string = "", // of the last panic
+	depth: int = 0,
+	calls: List<*Frame> = [],
+}
+
+fn newFollower(seed: u64) *Follower {
+	return &Follower(bits: seed * 2654435761 + 1, g: &Cell(), a: &Pen(v: 1, next: None));
+}
+
+impl Follower {
+	fn away(&self) bool { return self.out != ""; }
+
+	fn stop(&self, why: string) {
+		self.out = "stop";
+		self.why = why;
+	}
+
+	fn wrong(&self, what: string) {
+		if self.fault == "" {
+			self.fault = what;
+		}
+		self.stop("fails");
+	}
+
+	fn tick(&self) {
+		self.fuel++;
+		if self.fuel > 200 {
+			self.stop("fuel");
+		}
+	}
+
+	fn n(&self) int {
+		self.tick();
+		if self.away() {
+			return 0;
+		}
+		self.bits ^= self.bits << 13;
+		self.bits ^= self.bits >> 7;
+		self.bits ^= self.bits << 17;
+		return int(self.bits >> 30 % 3) + 1;
+	}
+
+	fn c(&self) bool { return self.n() == 1; }
+
+	fn use(&self, x: int) {
+		self.tick();
+		if !self.away() {
+			self.hash = self.hash * 31 + u64(x);
+		}
+	}
+
+	fn mk(&self) ?*Pen {
+		if self.c() || self.away() {
+			return None;
+		}
+		self.made++;
+		val k = self.made;
+		val none = self.c();
+		if self.away() {
+			return None;
+		}
+		val far: ?*Pen = if none { None } else { Some(&Pen(v: 60 + k % 9, next: None)) };
+		return Some(&Pen(v: 10 + k % 40, next: far));
+	}
+
+	fn cell(self, name: string, at: *Scope) *Cell {
+		if name == "G" {
+			return self.g;
+		}
+		var s = at;
+		for {
+			if val Some(c) = s.names.get(name) {
+				return c;
+			}
+			s = s.up.expect("no " + name);
+		}
+	}
+
+	// get reads a path; pen is the node that its field is of.
+	fn get(&self, p: List<string>, at: *Scope) ?*Pen {
+		if len(p) == 1 {
+			return self.cell(p[0], at).opt;
+		}
+		return self.pen(p[:len(p) - 1], at).andThen(x => x.next);
+	}
+
+	fn pen(&self, p: List<string>, at: *Scope) ?*Pen {
+		if len(p) == 1 && p[0] == "a" {
+			return Some(self.a);
+		}
+		val x = self.get(p, at);
+		if x.isNone() && !self.away() {
+			self.wrong("no pointer in " + pathText(p));
+		}
+		return x;
+	}
+
+	fn set(&self, p: List<string>, v: ?*Pen, at: *Scope) {
+		if len(p) == 1 {
+			self.cell(p[0], at).opt = v;
+		} else if val Some(x) = self.pen(p[:len(p) - 1], at) {
+			x.next = v;
+		}
+	}
+
+	fn pointer(&self, o: *Nd, at: *Scope) ?*Pen {
+		return match o.k {
+			"none" => None,
+			"mk" => self.mk(),
+			_ => self.get(o.p, at),
+		};
+	}
+
+	fn cond(&self, c: *Nd, at: *Scope) bool {
+		match c.k {
+			"ne" => return self.get(c.p, at).isSome(),
+			"eq" => return self.get(c.p, at).isNone(),
+			"not" => return !self.cond(c.a[0], at),
+			"and" => return self.cond(c.a[0], at) && !self.away() && self.cond(c.b[0], at),
+			"or" => return self.cond(c.a[0], at) || !self.away() && self.cond(c.b[0], at),
+			"cblk" => {
+				val s = inner(at);
+				self.all(c.a, s);
+				return !self.away() && self.cond(c.b[0], s);
+			},
+			_ => return self.c(),
+		}
+	}
+
+	fn value(&self, v: *Nd, at: *Scope) int {
+		val s = inner(at);
+		self.all(v.a, s);
+		if self.away() {
+			return 0;
+		}
+		if v.no {
+			self.wrong("no value");
+			return 0;
+		}
+		return self.number(v.b[0], s);
+	}
+
+	fn number(&self, e: *Nd, at: *Scope) int {
+		match e.k {
+			"v" => return self.pen(e.p, at).map(x => x.v).unwrap(0),
+			"uv" => return match self.cell("u", at).opt {
+				Some(x) => x.v,
+				None => {
+					self.wrong("u is no pointer");
+					0
+				},
+			},
+			"sum" => {
+				val x = self.number(e.a[0], at);
+				if self.away() {
+					return 0;
+				}
+				return x + self.number(e.b[0], at);
+			},
+			"ornum" => {
+				if val Some(x) = self.get(e.p, at) {
+					return x.v;
+				}
+				if !self.away() {
+					self.all(e.a, inner(at));
+				}
+				return self.a.v;
+			},
+			"nblk" => return self.value(e.a[0], at),
+			"nif" => {
+				val c = self.cond(e.a[0], at);
+				return if self.away() { 0 } else { self.value(if c { e.b[0] } else { e.b[1] }, at) };
+			},
+			"nmatch" => {
+				var one = self.n() == 1;
+				if one && !self.away() && len(e.b) > 0 {
+					one = self.cond(e.b[0], at);
+				}
+				return if self.away() { 0 } else { self.value(if one { e.a[0] } else { e.a[1] }, at) };
+			},
+			"nloop" => {
+				for {
+					self.tick();
+					if !self.away() {
+						self.all(e.a, inner(at));
+					}
+					if self.out == "break" && self.to == "" {
+						self.out = "";
+						if !self.has {
+							self.wrong("a break without a value");
+						}
+						self.has = false;
+						return self.val_;
+					}
+					if self.out == "continue" && self.to == "" {
+						self.out = "";
+					}
+					if self.away() {
+						return 0;
+					}
+				}
+			},
+			_ => return e.n,
+		}
+	}
+
+	fn all(&self, ss: List<*Nd>, at: *Scope) {
+		for s in ss {
+			if self.away() {
+				return;
+			}
+			self.stmt(s, at, "");
+		}
+	}
+
+	// loop goes round a body until test fails or something leaves. post is
+	// the last part of the head.
+	fn loop_(&self, test: fn() bool, body: List<*Nd>, post: fn(), at: *Scope, label: string) {
+		for {
+			if !test() || self.away() {
+				return;
+			}
+			self.all(body, inner(at));
+			val mine = self.to == "" || self.to == label;
+			if self.out == "break" && mine {
+				self.out = "";
+				self.to = "";
+				return;
+			}
+			if self.out == "continue" && mine {
+				self.out = "";
+				self.to = "";
+			}
+			if self.away() {
+				return;
+			}
+			post();
+		}
+	}
+
+	// call runs a function that is a value.
+	fn call(&self, b: *Body) {
+		match b.kind {
+			"poke" => if val Some(c) = b.cell {
+				c.opt = None;
+			},
+			"stmts" => {
+				self.depth++;
+				if self.depth > 100 {
+					self.stop("fuel");
+				} else {
+					self.tick();
+				}
+				if !self.away() {
+					self.function(b.stmts, inner(b.at));
+				}
+				self.depth--;
+				if self.out == "return" {
+					self.out = "";
+				}
+			},
+			_ => {},
+		}
+	}
+
+	// function runs statements, and then the defers that they have met.
+	fn function(&self, ss: List<*Nd>, at: *Scope) {
+		val f = &Frame();
+		self.calls.push(f);
+		self.all(ss, at);
+		_ = self.calls.pop();
+		for val Some(d) = f.defers.pop() {
+			val out, v = self.out, self.val_;
+			self.out = "";
+			self.function(d.0.a, inner(d.1));
+			if self.out != "stop" {
+				self.out = out;
+				self.val_ = v;
+			}
+		}
+	}
+
+	// yielded is the call y(1): it runs the body of the loop.
+	fn yielded(&self, b: *Body) bool {
+		val t = b.turn.expect("a turn");
+		self.use(1);
+		if !self.away() {
+			self.all(b.stmts, inner(b.at));
+		}
+		match self.out {
+			"" => return true,
+			"continue" => {
+				self.out = "";
+				return true;
+			},
+			"stop" => return false,
+			_ => {
+				t.out = self.out;
+				t.val_ = self.val_;
+				self.out = "";
+				return false;
+			},
+		}
+	}
+
+	fn is_(&self, s: *Nd, at: *Scope) {
+		val u = self.cell("u", at);
+		if !u.member {
+			return;
+		}
+		// (u is copied for the right side, and once more for the block.)
+		if len(s.a) > 0 {
+			val y = inner(at);
+			y.names["u"] = &Cell(opt: u.opt);
+			if !self.cond(s.a[0], y) || self.away() {
+				return;
+			}
+		}
+		val z = inner(at);
+		z.names["u"] = &Cell(opt: if u.member { u.opt } else { None });
+		self.all(s.b, z);
+	}
+
+	fn stmt(&self, s: *Nd, at: *Scope, label: string) {
+		match s.k {
+			"use" => {
+				val x = self.number(s.a[0], at);
+				if !self.away() {
+					self.use(x);
+				}
+			},
+			"show" => {
+				val x = self.cell(s.s, at).num;
+				if x == 0 {
+					self.wrong("no value in " + s.s);
+				} else {
+					self.use(x);
+				}
+			},
+			"setr" => {
+				val x = self.number(s.a[0], at);
+				if !self.away() {
+					self.cell(s.s, at).num = x;
+				}
+			},
+			"set" => {
+				// (The node that is stored into comes first.)
+				val to = if len(s.p) > 1 { self.pen(s.p[:len(s.p) - 1], at) } else { None };
+				if self.away() {
+					return;
+				}
+				val v = self.pointer(s.a[0], at);
+				if self.away() {
+					return;
+				}
+				match to {
+					Some(x) => x.next = v,
+					None => self.set(s.p, v, at),
+				}
+			},
+			"setu" => {
+				val u = self.cell("u", at);
+				u.member = s.n == 0;
+				u.opt = if s.n == 0 { Some(self.a) } else { None };
+			},
+			"wipe" => self.cell(s.s, at).opt = None,
+			"cut" => {
+				self.a.next = None;
+				self.use(1);
+			},
+			"drop" => {
+				self.g.opt = None;
+				self.use(1);
+			},
+			"dflt" => self.g.opt = None,
+			"obj" => {
+				self.g.opt = None;
+				self.use(1);
+			},
+			"note" => {
+				self.a.next = None;
+				self.use(1);
+			},
+			"panic" => self.stop("stop"),
+			"varp" => {
+				val v = self.pointer(s.a[0], at);
+				at.names[s.s] = &Cell(opt: v);
+			},
+			"varr" => {
+				val r = &Cell();
+				at.names[s.s] = r;
+				if self.c() && !self.away() {
+					r.num = 2;
+					self.use(2);
+				}
+			},
+			"addr" => {
+				val c = self.cell(s.s, at);
+				if s.n < 2 {
+					c.opt = None;
+				} else {
+					self.cell("h", at).run = Some(&Body(kind: "poke", at: at, cell: Some(c)));
+				}
+			},
+			"return" => {
+				val x = self.number(s.a[0], at);
+				if !self.away() {
+					self.out = "return";
+					self.val_ = x;
+				}
+			},
+			"returnv" => self.out = "return",
+			"break" | "continue" => {
+				self.out = s.k;
+				self.to = s.s;
+				self.has = false;
+			},
+			"breakv" => {
+				val x = self.number(s.a[0], at);
+				if !self.away() {
+					self.out = "break";
+					self.to = "";
+					self.val_ = x;
+					self.has = true;
+				}
+			},
+			"yield" => if !self.yielded(self.cell("y", at).run.expect("y")) && !self.away() {
+				self.out = "return";
+			},
+			"saved" => if val Some(b) = self.cell("keep", at).run {
+				_ = self.yielded(b);
+			},
+			"call" => if val Some(b) = self.cell(s.s, at).run {
+				self.call(b);
+			},
+			"if" => {
+				val y = inner(at);
+				if len(s.a) > 1 {
+					self.stmt(s.a[1], y, "");
+				}
+				if self.away() {
+					return;
+				}
+				val yes = self.cond(s.a[0], y);
+				if !self.away() {
+					self.all(if yes { s.b } else { s.c }, inner(y));
+				}
+			},
+			"is" => self.is_(s, at),
+			"ifval" => {
+				if len(s.a) > 0 {
+					self.all(s.a[1:], inner(at));
+				}
+				if self.away() {
+					return;
+				}
+				val v = self.mk();
+				if self.away() {
+					return;
+				}
+				val y = inner(at);
+				if v.isSome() {
+					y.names["p"] = &Cell(opt: v);
+				}
+				self.all(if v.isSome() { s.b } else { s.c }, y);
+			},
+			"match" => {
+				val k = self.n();
+				for i, arm in s.a {
+					if self.away() {
+						return;
+					}
+					if k == i + 1 && (len(arm.b) == 0 || self.cond(arm.b[0], at)) && !self.away() {
+						self.all(arm.a, inner(at));
+						return;
+					}
+				}
+			},
+			"for" => self.loop_(() => {
+				val yes = self.cond(s.a[0], at);
+				if yes && !self.away() {
+					self.tick();
+				}
+				yes
+			}, s.b, () => {}, at, label),
+			"ever" => self.loop_(() => {
+				self.tick();
+				true
+			}, s.b, () => {}, at, label),
+			"forval" => self.loop_(() => {
+				val yes = self.c();
+				if yes && !self.away() {
+					self.use(1);
+				}
+				yes
+			}, s.b, () => {}, at, label),
+			"iter" => {
+				val a = self.a;
+				var i = 0;
+				self.loop_(() => {
+					i++;
+					if i == 2 {
+						a.next = None;
+					}
+					if i < 3 {
+						self.use(i);
+					}
+					i < 3
+				}, s.b, () => {}, at, label);
+				a.next = None;
+			},
+			"for3" => {
+				val y = inner(at);
+				// (Each turn has a variable of its own, a copy of the last.)
+				y.names[s.s] = &Cell(opt: self.pointer(s.a[0], at));
+				self.loop_(() => {
+					val yes = self.cond(s.a[1], y);
+					if yes && !self.away() {
+						self.tick();
+					}
+					yes
+				}, s.b, () => {
+					val v = self.cell(s.s, y).opt;
+					match v {
+						Some(x) => y.names[s.s] = &Cell(opt: x.next),
+						None => self.wrong("no pointer in the last part"),
+					}
+				}, y, label);
+			},
+			"raw" => {
+				val t = &Turn();
+				val b = &Body(kind: "turn", stmts: s.b, at: at, turn: Some(t));
+				val y = inner(at);
+				y.names["y"] = &Cell(run: Some(b));
+				self.cell("keep", at).run = Some(b);
+				self.function(s.a, y);
+				if self.out == "return" {
+					self.out = "";
+				}
+				if !self.away() && t.out == "return" {
+					self.out = "return";
+					self.val_ = t.val_;
+				}
+			},
+			"fn" => at.names[s.s] = &Cell(run: Some(&Body(kind: "stmts", stmts: s.a, at: at))),
+			"seth" => self.cell("h", at).run = Some(&Body(kind: "stmts", stmts: s.a, at: at)),
+			"defer" => self.calls[len(self.calls) - 1].defers.push((s, at)),
+			"block" => self.all(s.a, inner(at)),
+			"label" => {
+				self.stmt(s.a[0], at, s.s);
+				if self.out == "break" && self.to == s.s {
+					self.out = "";
+					self.to = "";
+				}
+			},
+			_ => self.wrong("no way through " + s.k),
+		}
+	}
+
+	// whole runs a function of functionText, and gives what it returns or why
+	// it stops.
+	fn whole(&self, ss: List<*Nd>) string {
+		self.g.opt = self.mk();
+		self.a.next = self.mk();
+		val q = self.mk();
+		val at = &Scope();
+		at.names = {"p": &Cell(opt: q), "q": &Cell(opt: q), "r": &Cell(), "h": &Cell(), "keep": &Cell(), "u": &Cell(opt: Some(self.a))};
+		self.function(ss, at);
+		if self.out == "" {
+			self.wrong("the end is reached");
+		}
+		val said = if self.out == "return" { fmt.sprint(self.val_) } else { self.why };
+		for x in said {
+			self.hash = self.hash * 31 + u64(x);
+		}
+		self.hash = self.hash * 31;
+		return said;
+	}
+}
+
+fn inner(at: *Scope) *Scope { return &Scope(up: Some(at)); }
+
+// Each body is followed with so many lists of bits.
+const followed = 250;
+
+impl Probe {
+	// paths makes n bodies, asks the pages about each, and follows it. What the
+	// pages accept may never fail. To the file out go the bodies that the
+	// compiler accepts, each after the hash of its runs: they are compiled and
+	// run by gen/stmtsflow.gl, and must come to the same.
+	fn paths(&self, seed: u64, n: int, out: string, program: string) {
+		val m = &Paths(seed: seed * 7919 + 1, order: seed % 2 == 1);
+		for _ in 10 {
+			_ = m.next(2);
+		}
+		val rest = fs.readText(program).expect(program);
+		val first = rest.count("\n") + 1;
+		var kept = text.Builder();
+		var count: Map<string, int> = {};
+		var i = 0;
+		for i < n {
+			var bodies: List<List<*Nd>> = [];
+			for len(bodies) < madeAtOnce && i + len(bodies) < n {
+				bodies.push(m.whole());
+			}
+			var lines: List<string> = [];
+			for j, b in bodies {
+				lines.push(functionText(i + j, b));
+			}
+			val a, _ = self.look("main", [check.parseFile("paths.gl", rest + text.join(lines, "\n") + "\n")]);
+			for j, b in bodies {
+				val at = (ms: List<string>) => ms.filter(x => x.startsWith(`${first + j}:`)).map(x => x.cut(": ").unwrap(("", x)).1).collect();
+				val ours, theirs = at(a.ours), at(a.theirs);
+				if val Some(e) = ours.concat(theirs).find(x => ["expected ", "internal ", "is not used", "not defined"].any(w => x.contains(w))) {
+					fmt.println("  not meant: " + e + ": " + lines[j]);
+				}
+				var fault = "";
+				var hash: u64 = 0;
+				for k in followed {
+					val f = newFollower(u64(k));
+					_ = f.whole(b);
+					hash = hash * 31 + f.hash;
+					if fault == "" && f.fault != "" {
+						fault = `${f.fault} (list ${k})`;
+					}
+				}
+				val says = (who: string, ms: List<string>) => `${who} ${if len(ms) == 0 { "accept" } else { "refuse" }} what ${if fault == "" { "never fails" } else { "fails" }}`;
+				count[says("the pages", ours)] = count[says("the pages", ours)] + 1;
+				count[says("the compiler's rules", theirs)] = count[says("the compiler's rules", theirs)] + 1;
+				if len(ours) == 0 && fault != "" {
+					fmt.println(`  hole: ${fault}: ${lines[j]}`);
+				} else if len(ours) > 0 && fault == "" {
+					fmt.println(`  strict: ${ours[0]}: ${lines[j]}`);
+				}
+				// (The compiler forgets the default values of a field in {}.)
+				if len(theirs) == 0 && !lines[j].contains("takes({})") {
+					kept.add(`${hash} ${if len(ours) == 0 { "both" } else { "one" }} ${lines[j]}` + "\n");
+				}
+			}
+			i += len(bodies);
+		}
+		fs.write(out, kept.string()).expect(out);
+		var keys = count.keys().collect();
+		keys.sort();
+		fmt.println(`paths ${seed}: ${n} bodies; ${text.join(keys.map(k => `${k}: ${count[k]}`), "; ")}`);
+	}
+}

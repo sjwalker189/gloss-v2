@@ -34,8 +34,8 @@ package check;
 // list.
 //
 // A function in the body, and a defer's block, run at another time: they
-// start with nothing known, and in them everything counts as given away
-// that the function gives away anywhere.
+// start with nothing known, and in them a variable from outside counts as
+// given away if anything outside may change it while they run (atLarge).
 
 import std.internal.strings;
 
@@ -54,6 +54,9 @@ struct Known {
 	typ: types.Type,
 	// inFn: root is a variable of the function.
 	inFn: bool,
+	// outer: it is declared outside of the body, which runs at another
+	// time, that it is known in.
+	outer: bool = false,
 	copy: bool = false,
 }
 
@@ -83,12 +86,10 @@ struct Open {
 // A Giver is where names are given away: the names are searched for once
 // it matters.
 enum Giver {
-	// All that the function around gives away; those of it that a method
-	// may, which can be anywhere.
-	All,
-	Methods,
-	Loop(cst.Node),  // what the loop gives away anywhere in it
-	Later(cst.Node), // what a body that runs at another time changes
+	Methods,           // a method may, anywhere in the function
+	Loop(cst.Node),    // what the loop gives away anywhere in it
+	Later(cst.Node),   // what a body that runs at another time changes
+	AtLarge(cst.Node), // what may be changed while that body runs
 	Name(string),
 }
 
@@ -97,6 +98,8 @@ enum Giver {
 struct NilSaved {
 	known: List<Known>,
 	open: int,
+	apartAt: ?cst.Node,
+	apartIn: ?*types.Scope,
 }
 
 // FuncSaved is the state around a function that is in no other.
@@ -104,6 +107,8 @@ struct FuncSaved {
 	known: List<Known>,
 	open: List<Giver>,
 	openIn: ?cst.Node,
+	apartAt: ?cst.Node,
+	apartIn: ?*types.Scope,
 	ways: ?(cst.Node, Ways),
 	jumps: List<*Way>,
 }
@@ -329,6 +334,43 @@ fn givenAway(n: cst.Node, top: ?cst.Node, out: *List<Open>) {
 	}
 }
 
+// atLarge adds to out what may be changed while the body e, which runs at
+// another time, runs: of the variables around it. top is the function it
+// is in, the outermost. A defer's block runs when the rest of its function
+// is over, and all of that may have happened. A function in the body may
+// run in another task, and wait there while the one that made it goes on.
+fn atLarge(e: cst.Node, top: cst.Node, out: *List<Open>) {
+	var f = e;
+	if e.kind() == cst.NodeKind.Block {
+		givenAway(top, None, out);
+		for f != top && f.kind() != cst.NodeKind.ArrowFn && f.kind() != cst.NodeKind.FnLit {
+			f = match f.parent() {
+				Some(p) => p,
+				None => return,
+			};
+		}
+	}
+	if f != top {
+		changesAround(top, f, out);
+	}
+}
+
+// changesAround adds to out every change in n outside of f.
+fn changesAround(n: cst.Node, f: cst.Node, out: *List<Open>) {
+	for i in n.rawCount() {
+		val c = match n.rawNode(i) {
+			Some(c) if c != f => c,
+			_ => continue,
+		};
+		if (c.kind() == cst.NodeKind.ArrowFn || c.kind() == cst.NodeKind.FnLit) && (c.end() < f.start() || c.start() > f.end()) {
+			changesOf(c, c, out);
+		} else {
+			gift(c, true, None, out);
+			changesAround(c, f, out);
+		}
+	}
+}
+
 // declaredWithin reports whether name, at n, is declared before n and
 // within f.
 fn declaredWithin(n: cst.Node, name: string, f: cst.Node) bool {
@@ -462,7 +504,7 @@ impl Checker {
 			return None;
 		}
 		val sc, o = self.scope.lookupParent(rootName(e))?;
-		return Some(Known(key: k, root: o, typ: elem, inFn: self.inFunction(sc)));
+		return Some(Known(key: k, root: o, typ: elem, inFn: self.inFunction(sc), outer: self.isOuter(sc)));
 	}
 
 	// memberOf returns what the test x is T shows of the name x.
@@ -477,7 +519,7 @@ impl Checker {
 			return None;
 		}
 		val sc, o = self.scope.lookupParent(name)?;
-		return Some(Known(key: name, root: o, typ: self.typeOf(tr, self.scope), inFn: self.inFunction(sc), copy: true));
+		return Some(Known(key: name, root: o, typ: self.typeOf(tr, self.scope), inFn: self.inFunction(sc), outer: self.isOuter(sc), copy: true));
 	}
 
 	// lasting returns the members ns, which a condition showed, that the
@@ -493,6 +535,19 @@ impl Checker {
 	// block, and no file's or package's.
 	fn inFunction(&self, sc: *types.Scope) bool {
 		return sc != self.pkg.scope && !self.files.any(f => f.scope == sc) && self.isLocalScope(sc);
+	}
+
+	// isOuter reports whether sc is a scope around the body being checked
+	// that runs at another time.
+	fn isOuter(&self, sc: *types.Scope) bool {
+		var s = self.apartIn;
+		for val Some(c) = s {
+			if c == sc {
+				return true;
+			}
+			s = c.parent;
+		}
+		return false;
 	}
 
 	// behind returns what is known behind a branch just checked, which
@@ -554,28 +609,24 @@ impl Checker {
 		if !p.inFn || strings.contains(p.key, ".") {
 			return true;
 		}
+		return self.open.any(g => self.givesAway(g, p)) || p.outer && self.givesAway(Giver.AtLarge(must(self.apartAt)), p);
+	}
+
+	// givesAway reports whether p's variable is one that g gives away.
+	fn givesAway(&self, g: Giver, p: Known) bool {
 		val name = p.root.objName();
-		for g in self.open {
-			val os = match g {
-				Name(n) => {
-					if n == name {
-						return true;
-					}
-					continue;
-				},
-				All | Methods => self.opened(must(self.openIn), g),
-				Loop(n) => self.opened(n, g),
-				Later(n) => self.opened(n, g),
-			};
-			val methods = match g {
-				Methods => true,
-				_ => false,
-			};
-			if os.any(o => o.name == name && if o.by == "" { !methods } else { self.takesAddress(p.root.objType(), o.by) }) {
-				return true;
-			}
-		}
-		return false;
+		val n = match g {
+			Name(n) => return n == name,
+			Methods => must(self.openIn),
+			Loop(n) => n,
+			Later(n) => n,
+			AtLarge(n) => n,
+		};
+		val methods = match g {
+			Methods => true,
+			_ => false,
+		};
+		return self.opened(n, g).any(o => o.name == name && if o.by == "" { !methods } else { self.takesAddress(p.root.objType(), o.by) });
 	}
 
 	// opened returns what g, of the node n, gives away, searched once.
@@ -583,6 +634,7 @@ impl Checker {
 		val key = (self.keyOf(n), match g {
 			Later(_) => 1,
 			Loop(_) => 2,
+			AtLarge(_) => 3,
 			_ => 0,
 		});
 		if val Some(os) = self.openOf.get(key) {
@@ -592,6 +644,7 @@ impl Checker {
 		match g {
 			Later(_) => changesOf(n, n, &os),
 			Loop(_) => givenAway(n, Some(n), &os),
+			AtLarge(_) => atLarge(n, must(self.openIn), &os),
 			_ => givenAway(n, None, &os),
 		}
 		self.openOf[key] = os;
@@ -703,31 +756,35 @@ impl Checker {
 	}
 
 	// apartStart starts checking n, a function in the body or the block of
-	// a defer, which runs at another time: nothing is known in it, and all
-	// is given away that the function around gives away anywhere. apartEnd
+	// a defer, which runs at another time, with nothing known. apartEnd
 	// ends it.
 	fn apartStart(&self, n: cst.Node) NilSaved {
 		if n.kind() != cst.NodeKind.Block {
 			self.open.push(Giver.Later(n));
 		}
-		val saved = NilSaved(known: self.known, open: len(self.open));
+		val saved = NilSaved(known: self.known, open: len(self.open), apartAt: self.apartAt, apartIn: self.apartIn);
 		self.known = nil;
-		self.open.push(Giver.All);
+		self.apartAt = Some(n);
+		self.apartIn = Some(self.scope);
 		return saved;
 	}
 
 	fn apartEnd(&self, saved: NilSaved) {
 		self.known = saved.known;
 		self.open = self.open[:saved.open];
+		self.apartAt = saved.apartAt;
+		self.apartIn = saved.apartIn;
 	}
 
 	// funcStart starts checking n, a declared function or what stands in
 	// no function, with nothing known; funcEnd ends it.
 	fn funcStart(&self, n: cst.Node) FuncSaved {
-		val saved = FuncSaved(known: self.known, open: self.open, openIn: self.openIn, ways: self.ways, jumps: self.jumps);
+		val saved = FuncSaved(known: self.known, open: self.open, openIn: self.openIn, apartAt: self.apartAt, apartIn: self.apartIn, ways: self.ways, jumps: self.jumps);
 		self.known = nil;
 		self.open = [Giver.Methods];
 		self.openIn = Some(n);
+		self.apartAt = None;
+		self.apartIn = None;
 		self.ways = None;
 		self.jumps = nil;
 		return saved;
@@ -737,6 +794,8 @@ impl Checker {
 		self.known = saved.known;
 		self.open = saved.open;
 		self.openIn = saved.openIn;
+		self.apartAt = saved.apartAt;
+		self.apartIn = saved.apartIn;
 		self.ways = saved.ways;
 		self.jumps = saved.jumps;
 	}

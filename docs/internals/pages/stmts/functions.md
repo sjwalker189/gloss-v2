@@ -26,7 +26,8 @@ The pseudocode is written like [that of expressions](../operands/modes.md#how-to
 | `names` | the `val`s and `var`s so far, each with its token | empty |
 | `unset` | the variables that [need a value before they are read](assigned.md) | empty |
 | `paths`, `ways`, `jumps` | what [tests have shown](narrowing.md#a-list-that-walks): what is known here, what the last `&&` or `\|\|` has shown, and what `break` and `continue` take along | empty, `none`, empty |
-| `all`, `open` | the variables that [other code can change](narrowing.md#functions-and-defer) in the whole function, and at this place | what the search finds |
+| `top`, `body` | the declared function, or the arrow function that stands outside of all; the arrow function or the block of a `defer` that the walk is in | the node, `none` |
+| `open` | the variables that [other code can change](narrowing.md#functions-and-defer) from this place on | those on which a method is called that might |
 | `stored` | the left side of the assignment that is looked at | `none` |
 
 The function around is a record too, a `Function`:
@@ -79,8 +80,10 @@ begin(d):
     here.paths <- []
     here.ways <- none
     here.jumps <- []
-    here.all <- givenAway(d, none)
-    here.open <- [o for o in here.all
+    here.top <- d
+    here.body <- none
+    here.open <- [o
+        for o in givenAway(d, none)
         if o.by /= none]
 
 filled(d, sig):
@@ -306,8 +309,7 @@ declare(d, tested):
                 len(ts))]
         if kinds = []
                 and x.mode /= Invalid:
-            error(vs[0], "one value",
-                text(len(ts)), vs[0])
+            tooFew(x, vs[0], len(ts))
     else:
         for i from 0 to len(vs) - 1:
             x <- valued(vs[i], none)
@@ -353,6 +355,15 @@ kindOf(d, n, x, v, tested):
                 code(n), x.type):
         return [x.type, true]
     return [settled(x, v), false]
+
+tooFew(x, v, n):
+    if x.type is Tuple:
+        error(v, "other values",
+            text(n), v,
+            text(len(x.type.elems)))
+    else:
+        error(v, "one value",
+            text(n), v)
 
 variantOf(t, name):
     u <- under(t)
@@ -400,6 +411,9 @@ localDecl(d):
         x <- valued(vs[0], none)
         kinds <- pieces(x, vs[0],
             len(ns))
+        if kinds = []
+                and x.mode /= Invalid:
+            tooFew(x, vs[0], len(ns))
         for i from 0 to len(ns) - 1:
             k <- basic(Invalid)
             if i < len(kinds):
@@ -500,7 +514,7 @@ assign(s):
 leftSide(e, op):
     if op = "=" and code(e) = "_":
         return invalid()
-    here.stored <- e
+    here.stored <- unparen(e)
     x <- target(e)
     here.stored <- none
     return x

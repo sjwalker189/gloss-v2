@@ -650,7 +650,7 @@ What comes out depends on where the element lies:
 | a text | `Value` of type `u8` | bytes of a text never change |
 | a map | `Variable` | so that `m[k] = v` is allowed. [What else is](changing.md#what-has-a-place) is another matter |
 
-Reading a missing key gives the [[zero value => 2.3]] of the element's type. Where there is none, `m[k]` can only be stored into, and only if it is the whole left side: `(m[k]) = q` and `m[k].ink = 1` are refused with this message.
+Reading a missing key gives the [[zero value => 2.3]] of the element's type. Where there is none, `m[k]` can only be stored into, and only if it is the whole left side: `m[k].ink = 1` is refused with this message.
 
 A call hands `called` to the node under it, and an index hands nothing on. In `b.items[0]()` the call calls an element, and `b.items` is a field like any other. Whoever forgets to reset the mark at the bracket takes the method `items`, if `b` has one as well.
 
@@ -663,7 +663,7 @@ A call hands `called` to the node under it, and an index hands nothing on. In `b
 | `_ = pens[1];` | `cannot use 1 (untyped int constant) as string value in map key` |
 | `val m: Map<string, *Pen> = {}; _ = m["a"];` | `m["a"]: *Pen has no zero value, so a missing key has no value; use Map(m).get("a")` |
 | `val m: Map<string, *Pen> = {}; m["a"] = q;` | accepted |
-| `val m: Map<string, *Pen> = {}; (m["a"]) = q;` | `m["a"]: *Pen has no zero value, so a missing key has no value; use Map(m).get("a")` |
+| `val m: Map<string, *Pen> = {}; (m["a"]) = q;` | accepted |
 | `_ = n[1];` | `cannot index int` |
 
 ## A slice

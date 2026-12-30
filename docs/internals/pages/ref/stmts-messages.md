@@ -116,7 +116,7 @@ The pseudocode uses these words, and no page of its chapters defines them. The w
 | `enter()`, `leave()` | makes a new innermost scope; drops it |
 | `bring(v)`, `makeName(t, u, c, w)`, `smaller(n, t)` | puts a variable into the innermost scope; makes a variable with the name `t` and the type `u`, a constant if `c`, one that can be assigned to if `w`, and puts it there; does so for a name that [a test has made smaller](../stmts/narrowing.md#a-member-of-a-union) |
 | `declaredBy(s)` | the objects that a declaration has made |
-| `used(o)`, `inFunction(o)` | whether the object is read anywhere, which is more than being the whole left side of a plain `=`; whether it is declared in a function |
+| `used(o)`, `inFunction(o)`, `declaredIn(o, n)` | whether the object is read anywhere, which is more than being the whole left side of a plain `=`; whether it is declared in a function; whether its declaration stands in the node `n` |
 | `parameter(e, i, t)`, `unnamed1(v)`, `signature(e, ps, rs, w)`, `headOf(e)` | the parts of [the type of an arrow function](../stmts/arrows.md#the-type-of-an-arrow-function) |
 
 The second has those that other chapters teach:
