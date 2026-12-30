@@ -2418,9 +2418,14 @@ blocks, in any files of its package.
 A function whose first parameter is `self` is a **method**, called on
 a value: `v.method(a)`. `self` is that value, immutable like any
 parameter. With `&self` the method works on the variable it is called
-on and can change it; it can be called only on something that has an
-address: a variable, a field or element of one, or through a pointer.
-The address is taken by the call.
+on and can change it; it is called on something that has an address: a
+variable, a field or element of one, or through a pointer. The address
+is taken by the call. A new value, `Foo(1)` or what a call returns, is a
+variable of its own for this if the method has a result: `Foo(1).set("a")
+.inc()` makes a value in steps, and a change that the last result doesn't
+have is gone. Without a result nothing would be left of the call, and it
+is an error. A map's value `m[k]` is no such variable, whatever the method
+returns.
 
 A function without `self` is **static**, called on the type:
 `Type.static(a)`. In an `impl`, `Self` is the block's type.
@@ -4387,7 +4392,9 @@ library's codecs (`json`, `toml`, `csv`, `sql`, `config` and the
 queries and forms of `url` and `http`) name a field exactly as it is
 declared unless a tag names it: `pub Title` is `"Title"` in JSON,
 `pub url` is `"url"`, and `` pub Title: string `json:"title"` `` is
-`"title"`. The private fields of a struct are left out.
+`"title"`. The private fields of a struct are left out, and so is a field
+with the tag `` `codec:"-"` ``: decoding gives them their zero value, and
+is an error if one has none.
 
 ## Unsafe and foreign code
 
