@@ -151,7 +151,10 @@ leftOut(e, f):
     if noZero(f.typ):
         error(e, "missing field",
             f.name, f.typ)
-        return none
+    else:
+        opaqueLeft(e, f)
+
+opaqueLeft(e, f):
     q <- holdsOpaque(f.typ)
     if q /= none:
         error(e, "missing, opaque",
@@ -232,13 +235,16 @@ zeroOf(e, t):
     else if noZero(t):
         error(e, "no zero", local(t))
     else if u is Struct:
-        for f in u.fields: leftOut(e, f)
+        for f in u.fields:
+            opaqueLeft(e, f)
     return value(t)
 ```
 
 With one argument for several fields the call is a conversion: `Place(p)`. With as many arguments as fields it is a construction. For a struct of one field the two meet. `Single(one)` can mean a `Single` whose field is `one`, or `one` as a `Single`. `alike` decides for the second if the value has the same fields and does not fit the field itself.
 
 A struct that another package has marked `@open` may get more fields in its next version. In order they would then be too few, so `mayGrow` makes names necessary.
+
+`T()` asks `noZero` about the whole struct, and the fields only whether one is opaque. A struct that std declares may hold a pointer and have a zero value all the same, `text.Builder()`, and asking its fields one by one would refuse it.
 
 `measured(e)` is true inside `unsafe.sizeof` and its like, where a value is asked for its type alone and never made.
 

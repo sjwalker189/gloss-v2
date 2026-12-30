@@ -139,9 +139,10 @@ What becomes of the programs that are accepted:
 
 One right program passes the checker and is refused by the back end: `show(pair())` for a `show(v: any, u: int | string)`. The results of a call, and the elements of a spread tuple, have no nodes where the checker could note that an `int` becomes an `int | string` or a `*T` a `?*T`, and the later stage does not make the conversion by itself.
 
-Four differences have no row:
+Five differences have no row:
 
 - `T(1)` for a type `T` that is wrong gives a constant of an invalid type. Nobody sees it.
+- `unsafe.offsetof(s.memsz)` for a field that is declared as `Memsz` is no constant. Only the packages that keep Go's names may write it so.
 - The exchange for `sync.spawn` is made for the method `spawn` of a `Scope` and for `sync.spawn<int>` too, where the other function does not fit.
 - After a mistake in the type arguments, the arguments are looked at once more with the types of other parameters, in the order in which they stand. That can add a second message.
 - While a call is peeked at, `x |> Shape.Circle` is taken for right.
