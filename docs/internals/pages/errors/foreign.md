@@ -97,8 +97,9 @@ while t[i] exists:
             'export' 'fn', and t[i+3]
             is '(' or '<', and C is
             not "":
-        if t[i+3] is '(': wrapper(i)
-        append text of t[i+2] to exports
+        if t[i+3] is '<', or wrapper(i):
+            append text of t[i+2] to
+                    exports
         blank(start of t[i], end of t[i])
         i += 1
     else:
@@ -114,17 +115,17 @@ After `export` only the word itself is taken away. The next turn begins at `fn`,
 
 ### The name of std.c
 
-The program may have written `import std.c as clib;`, and then the new text has to say `clib`. So the import is looked for in the tokens, wherever it is.
+The program may have written `import std.c as clib;`, and then the new text has to say `clib`. So the import is looked for in the tokens.
 
 ```pseudo | The name of std.c in this file. The last import that fits counts.
 C <- ""
-for each i with t[i]:
+for each i with t[i-1] = 'import':
     if t[i] is a String and its text
             is "c", with the quotes:
         after <- i + 1
     else if t[i] t[i+1] t[i+2] are
-            std . c, and t[i-1] and
-            t[i+3] are no '.':
+            std . c, and t[i+3] is
+            no '.':
         after <- i + 3
     else: next i
     C <- "c"
@@ -133,7 +134,7 @@ for each i with t[i]:
         C <- the text of t[after+1]
 ```
 
-The first case is for the imports of older Gloss, `import "c";`. The second does not ask whether the word before is `import`.
+The first case is for the imports of older Gloss, `import "c";`.
 
 ### A block
 
@@ -169,15 +170,15 @@ An error is noted with the offset of the token in `src`. The messages are
 - `no foreign import LIB (foreign import LIB "system:..." names a library)`, with the text of `t[i+1]` for both LIB;
 - `a foreign block needs import std.c (C's types, and what foreign calls use)`.
 
-A block with such an error becomes blanks as a whole, so that the parser has nothing to say of it. (The blanks are lost if the file has no other foreign code and no foreign import: see [`join`](#putting-it-together).) What stands in a good block and is no function stays where it is, and the parser finds it at the top of the file. So a comment stays a comment, and a `const` in a block declares a constant.
+A block with such an error becomes blanks as a whole, so that the parser has nothing to say of it. What stands in a good block and is no function stays where it is, and the parser finds it at the top of the file. So a comment stays a comment, and a `const` in a block declares a constant.
 
 ### A function in a block
 
 ```pseudo | function(j, spec): t[j] is `fn`, t[j+2] the parenthesis. Returns the place after the function.
 name <- text of t[j+1]
 params, shut <- parameters(j + 3)
-if t[shut] does not exist:
-    return shut
+if shut = none:
+    return j + 3
 r <- shut + 1
 while t[r] is not EOF, 'fn', '}' or ';'
         and starts on the line on which
@@ -194,8 +195,7 @@ for the parameters (from, to),
     if from = to: next one
     P <- the text of src from t[from]
          up to the end of t[to-1]
-    if to - from >= 2, and t[from] is an
-            Ident, and t[from+1] no '.':
+    if named(from, to) > 0:
         append text of t[from] to names
         append P to texts
     else:
@@ -218,6 +218,8 @@ return r + 1 if t[r] is ';', else r
 
 TEXTS are the parameters with `, ` between them. `n` counts the parameters that are passed over too: `f(a: c.int, , c.int)` has a `Gloss_p2`. If no name is missing, the signature stays as it was written, and only the body is put behind it. If one is missing, all of the signature is written anew at the place of the `fn`, and what it was becomes blanks behind it.
 
+Without a closing parenthesis the function stays as it is, and the parser reports it.
+
 The result ends at the line, since in older Gloss nothing else ended it. A result on the line after the `)` is not seen.
 
 This is the *body*, on one line. The pieces in brackets are there only if R is not empty, and the middle one is there once for each name:
@@ -237,50 +239,69 @@ The variable at the end of the file holds the address of the C function. `Gloss_
 
 ### The parameters
 
-```pseudo | parameters(k): t[k] is the first token after the parenthesis. Gives pairs (from, to), t[to] being the token after the parameter, and the place of the closing parenthesis.
+```pseudo | parameters(k): t[k] is the first token after the parenthesis. Gives pairs (from, to), t[to] being the token after the parameter, and the place of the closing parenthesis, or none.
 list <- empty
 from <- k
-depth <- 0
-while t[k] exists, and not (depth = 0
-        and t[k] is ')'):
+depth, angles <- 0, 0
+while t[k] exists:
+    if t[k] is '{', '}' or ';', or
+            depth = 0 and t[k] is ']':
+        return list, none
+    if depth = 0 and t[k] is ')':
+        if k > from:
+            append (from, k) to list
+        return list, k
     if t[k] is '(' or '[':
         depth += 1
     else if t[k] is ')' or ']':
         depth -= 1
-    else if depth = 0 and t[k] is ',':
+    else if depth > 0:
+        nothing
+    else if t[k] is '<':
+        angles += 1
+    else if t[k] is '>' or '>>':
+        angles <- angles - 1 or - 2, but
+                not below 0
+    else if angles = 0 and t[k] is ',':
         append (from, k) to list
         from <- k + 1
     k += 1
-if k > from:
-    append (from, k) to list
-return list, k
+return list, none
 ```
 
-If the `)` is missing, `k` ends behind `EOF`, where no token exists.
+A brace or a `;` is in no type of C, so if one comes, the `)` is missing.
+
+```pseudo | named(from, to): how many tokens of a parameter are its name. A word is a token of the set Word.
+if to - from >= 3, and t[from] is a
+        word, and t[from+1] is ':':
+    return 2
+if to - from >= 2, and t[from] is an
+        Ident, and t[from+1] is none of
+        '.', '<' and ':':
+    return 1        -- older Gloss
+return 0
+```
 
 ### A function that C calls
 
 C knows nothing of Gloss's way to call a function. So C is given another one, which reads its arguments from where C put them, calls the function of the program, and puts the result where C looks for it. It is a value in a variable, made when the program starts.
 
-```pseudo | wrapper(i): t[i] is `export`, t[i+3] the parenthesis.
+```pseudo | wrapper(i): t[i] is `export`, t[i+3] the parenthesis. Returns whether it is a function with a body.
 name <- text of t[i+2]
 params, shut <- parameters(i + 4)
+if shut = none: return no
 b <- shut + 1
-while t[b] exists and is no '{':
+while t[b] exists and is no '{', '}' or
+        ';':
     b += 1
+if t[b] is no '{': return no
 R <- the text of src from t[shut+1] up
      to the end of t[b-1], or "" if
      b = shut + 1
 args <- empty
 for the parameters (from, to):
     if from = to: next one
-    if to - from >= 2, and t[from] is an
-            Ident, and t[from+1] no '.':
-        if t[from+1] is ':' and
-                to - from >= 3:
-            from += 2
-        else:
-            from += 1
+    from += named(from, to)
     T <- the text of src from t[from]
          up to the end of t[to-1]
     append "C.Gloss_param<T>(Gloss_fr)"
@@ -290,6 +311,7 @@ if R is not "":
     call <- "C.Gloss_return<R>(Gloss_fr,
              CALL)"
 append three declarations to added
+return yes
 ```
 
 These are the three. RET is R, or `int` if R is empty, and ARGS has `, ` between its parts.
@@ -308,10 +330,7 @@ var Gloss_export_NAME = C.Gloss_export(NAME,
 ### Putting it together
 
 ```pseudo | join. `inserts` is in the order of the text, since the functions were met in it.
-if inserts, added and libs are all
-        empty:
-    -- not out: what was made blank
-    -- comes back
+if nothing was made blank:
     the new text is src
     inserted is empty
     return
@@ -382,19 +401,20 @@ A **C type** is a number that is not complex, `bool`, a pointer, `rawptr`, `c.cs
 
 A `c.cstring` may be a foreign function's result, but not an exported one's. The last row comes from the check of calls, which looks a function up in `foreign`.
 
-## What it gets wrong
+## Where a token is not enough
 
-The rewrite works on tokens, without a grammar. So it is wrong where a token is not enough. A rebuild for its own sake can do better in each of these. One that is compared with the compiler has to do the same.
+The rewrite works on tokens, without a grammar. In these files somebody could expect something else, or make a mistake in a rebuild:
 
 {{check errors-foreign}}
 | File | In the text for the parser | Why |
 |---|---|---|
-| `import std.c; foreign import l "a"; foreign l { fn f(a: Array<c.int, 4>); }` | `a: Array<c.int, Gloss_p1: 4>`, two parameters | angle brackets are not counted, so the comma between them ends a parameter |
-| `import std.c; foreign import l "a"; foreign l { fn f(N: c.int); }` | `Gloss_p0: N: c.int` | a name with a capital is not taken for one |
-| `import std.c; foreign l { fn f(); }` | unchanged, so that the parser reports the block too | `join` gives back `src` if nothing was collected |
-| `import std.c; export fn f<T>() {}` | unchanged, and the parser reports the word `export` | the same |
-| `foreign import l "a"; foreign l { fn f(); } const x = "c";` | `c.Gloss_newCall()`, and there is no `c` | any string `"c"` is taken for the old import |
-| `import std.c; export fn f(a: c.int c.int { return 1; }` | `c.Gloss_param<c.int c.int { return 1; }>`, and errors on lines that the file does not have | the list of parameters goes on to the end of the file |
+| `import std.c; foreign import l "a"; foreign l { fn f(a: Array<c.int, 4>); }` | `fn f(a: Array<c.int, 4>) {` | the comma between angles ends no parameter |
+| `import std.c; foreign import l "a"; foreign l { fn f(N: c.int, type: c.int); }` | `Gloss_put(Gloss_call, N)`, `Gloss_put(Gloss_call, type)` | before a `:` any word is a name |
+| `import std.c; foreign l { fn f(); }` | `import std.c;` and blanks | the message is about the library, and the parser says nothing |
+| `import std.c; export fn f<T>() {}` | `fn f<T>() {}` | no wrapper, and the checker says that C cannot call it |
+| `foreign import l "a"; foreign l { fn f(); } const x = "c";` | `const x = "c";` and blanks before it | only an import names a package |
+| `import std.c; export fn f(a: c.int c.int { return 1; }` | `fn f(a: c.int c.int { return 1; }` | without a `)` there is no wrapper, and the parser says what is missing |
+| `import std.c; foreign import l "a"; foreign l { fn f(a: c.int; fn g(); }` | `fn f(a: c.int; fn g() {` | the same in a block. The next function is read again |
 
 ## Why text, and why so early
 
