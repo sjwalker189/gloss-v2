@@ -2127,7 +2127,7 @@ takes the type its use needs, which must be able to hold it: beside a
 `u64` it is a `u64`, which `-1` and `^7` are not (`x &^ 7` clears
 bits). In `1 << n` with a variable `n` the 1 takes the type of its place
 too, which must be one of whole numbers: `f64(int(1) << n)`, not
-`f64(1 << n)`. Where
+`f64(1 << n)`. In `string(1 << n)` it is an `int`. Where
 nothing gives a type, an integer constant is an `int`, a
 floating-point one an `f64`, a character a `rune`, a string a
 `string` and a boolean a `bool`.
@@ -2290,7 +2290,11 @@ gives the elements of the tuple `t` as arguments.
 
 A function with several **results** has a tuple as its result type,
 and `return a, b;` returns one. The call is used as a tuple, or its
-results are named apart: `val q, r = divmod(7, 2);`.
+results are named apart: `val q, r = divmod(7, 2);`. A call, or a
+pipeline into a function, that is the one argument of a function that
+takes several gives it each of its results: `f(divmod(7, 2))` is
+`f(3, 1)`. So it is with a function whose one parameter is variadic,
+unless that takes tuples. No default is used beside them.
 
 ```gloss
 import std.fmt;
@@ -2748,7 +2752,15 @@ fn main() {
 being `f(x, a)`, unless `_` places it: `x |> f(a, _)` is `f(a, x)`,
 and `x |> _.m(a)` is `x.m(a)`. What is piped into may be
 a method of a value, `x |> v.m(a)` being `v.m(x, a)`, and may have type
-arguments: `x |> f<int>(a)`, `x |> v.m<int>(a)`.
+arguments: `x |> f<int>(a)`, `x |> v.m<int>(a)`. `x |> T` is the
+conversion `T(x)`.
+
+A pipeline into a function is that call in everything: its defaults, its
+variadic parameter, what is inferred and converted, what must stand in an
+`unsafe` block, and the order in which the arguments are evaluated. Only,
+`x` is one value, a tuple if it is a call of several results; its type is
+known before `f`'s, so that an empty list has none; and the other
+arguments are written in order, without names and without `...`.
 
 ```gloss
 import std.fmt;
@@ -3853,8 +3865,8 @@ the compiler then works each out from the arguments, from the type
 the result is wanted as, and from the results of arrow functions
 passed to it. A struct's are worked out from the fields given, and a
 variant's from the type expected. What cannot be worked out must be
-written. Some may be written and the rest worked out, `pair<int>(1, "a")`;
-more than there are type parameters is an error.
+written. Some may be written and the rest worked out, `pair<int>(1, "a")`
+or `pair<int, _>(1, "a")`; more than there are type parameters is an error.
 
 Without a call, `first<string>` is the function for that type as a
 value, and so is a method's, `v.convert<int>`. Where a function type is

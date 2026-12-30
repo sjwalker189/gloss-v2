@@ -388,20 +388,19 @@ structOf(e, t, u):
                 e.entries[k], names[k],
                 froms[k], u, f)
                 for k in places)
-        o <- closedIn(f.typ)
-        if not there
-                and not hasDefault(t, f):
-            if noZero(t)
-                    and noZero(f.typ):
-                error(e, "missing field",
-                    f.name,
-                    noValue(f.typ))
-            else if o /= none:
-                error(e, "missing closed "
-                    + "field", f.name,
-                    closed(o,
-                        opaqueIn(o)))
+        if not there: leftOut(e, t, f)
     return value(t)
+
+leftOut(e, t, f):
+    o <- closedIn(f.typ)
+    if hasDefault(t, f): return none
+    if noZero(t) and noZero(f.typ):
+        error(e, "missing field",
+            f.name, noValue(f.typ))
+    else if o /= none:
+        error(e, "missing closed field",
+            f.name,
+            closed(o, opaqueIn(o)))
 
 -- s is the struct that is taken over, or
 -- none if that is in error
@@ -467,7 +466,9 @@ The message says what keeps a type from having a zero value:
 
 ```pseudo | What a message says of a type t for which noZero is true.
 noValue(t):
-    p <- zeroPart(t)
+    return lacking(t, zeroPart(t))
+
+lacking(t, p):
     o <- opaqueIn(p)
     if o /= none:
         return say("no zero elsewhere",

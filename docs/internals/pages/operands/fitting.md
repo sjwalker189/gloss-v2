@@ -61,11 +61,7 @@ fit(x, t, at, place):
             return none
         q <- opaqueIn(x.type)
         if q /= none
-                and u is not Interface
-                and not (u is Union
-                    and any(identical(m,
-                        x.type)
-                    for m in u.members)):
+                and not asItIs(t, x.type):
             error(at, "used as another",
                 closed(x.type, q), t,
                 place)
@@ -228,11 +224,17 @@ A type that is declared with `opaque` is an **[[opaque type]]**. It can be used 
 
 `opaqueIn(t)` is the package of the declared type `t`, if it is another one than `current` and has marked the type, and `none` otherwise. An alias is looked through. For an instance the mark is that of the generic type. The package's [[export data]] says which of its types are opaque.
 
-```pseudo | How a message about an opaque type begins. p is its package.
+```pseudo | How a message about an opaque type begins, p is its package. And whether a t holds a value of the opaque type o as what it is.
 closed(t, p):
     if iterated(t) /= none:
         return say("only a generator", t)
     return say("only its package", t, p)
+
+asItIs(t, o):
+    u <- under(t)
+    return u is Interface or u is Union
+        and any(identical(m, o)
+            for m in u.members)
 ```
 
 {{check operands-says}}

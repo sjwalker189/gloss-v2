@@ -1795,6 +1795,16 @@ impl B {
 		if len(values) == 1 && (n > 1 || n < 0 && self.multiResults(values[0]).isSome()) {
 			val v = values[0];
 			if val Some(rs) = self.multiResults(v) {
+				// (A result that becomes a union or an Option has code of
+				// its own: they are taken from a tuple of them then.)
+				for i, t in rs {
+					if val Some(dt) = dst(i) {
+						if !types.identical(t, dt) && !isTypeParam(dt) && (types.optionPointerElem(dt).isSome() || isUnion(dt)) {
+							self.spreadExprs(at, dst, values, [true]);
+							return;
+						}
+					}
+				}
 				// f() of several results, to as many destinations.
 				self.w.e.bool(true);
 				self.posOf(at);
@@ -1822,6 +1832,11 @@ impl B {
 				return;
 			}
 		}
+		self.oneByOne(dst, values);
+	}
+
+	// oneByOne writes values, each as one of the type dst gives.
+	fn oneByOne(&self, dst: fn(int) ?types.Type, values: List<ast.Expr>) {
 		self.w.e.bool(false); // N:N
 		self.w.e.len(len(values));
 		for i, v in values {
@@ -1831,9 +1846,9 @@ impl B {
 
 	// spreadExprs writes values N:N, those marked in spread (tuples)
 	// as their elements: the tuple in a temporary, its elements selected
-	// from it.
-	fn spreadExprs(&self, at: cst.Node, dst: fn(int) ?types.Type, values: List<ast.Expr>, spread: List<bool>) {
-		var n = 0;
+	// from it. recv writes the receiver of an extension method, before them.
+	fn spreadExprs(&self, at: cst.Node, dst: fn(int) ?types.Type, values: List<ast.Expr>, spread: List<bool>, recv: ?fn() = None) {
+		var n = if recv.isSome() { 1 } else { 0 };
 		for i, v in values {
 			if spread[i] {
 				n += len(self.typeOf(v).underlying().(*types.Tuple).elems);
@@ -1843,6 +1858,9 @@ impl B {
 		}
 		self.w.e.bool(false);
 		self.w.e.len(n);
+		if val Some(r) = recv {
+			r();
+		}
 		var di = 0;
 		for i, v in values {
 			if !spread[i] {
@@ -1850,17 +1868,26 @@ impl B {
 				di++;
 				continue;
 			}
-			val tt = self.typeOf(v).underlying().(*types.Tuple);
-			val k = self.w.x.glossTemps;
-			self.w.x.glossTemps++;
-			for j, et in tt.elems {
-				if val Some(dt) = dst(di) {
-					if !types.identical(et, dt) {
-						self.convHeader(v.syntax(), et, dt);
-					}
-				}
+			for el in self.elementsOf(v) {
+				self.valueAs(v.syntax(), el, dst(di) ?? el.typ);
+				di++;
+			}
+		}
+	}
+
+	// elementsOf returns the elements of the tuple v (or the results of the
+	// call v), which is written once, to a temporary: the first that is
+	// written writes it.
+	fn elementsOf(&self, v: ast.Expr) List<Access> {
+		val k = self.w.x.glossTemps;
+		self.w.x.glossTemps++;
+		var first = true;
+		var out: List<Access> = [];
+		for i, t in self.typeOf(v).underlying().(*types.Tuple).elems {
+			out.push(Access(typ: t, write: () => {
 				self.w.e.code(exprFieldVal);
-				if j == 0 {
+				if first {
+					first = false;
 					self.w.e.code(exprGlossTemp);
 					self.w.e.len(k);
 					self.posOf(v.syntax());
@@ -1870,10 +1897,35 @@ impl B {
 					self.w.e.len(k);
 				}
 				self.posOf(v.syntax());
-				self.w.ident(pkgbits.syncSelector, Some(self.w.x.cur), `F${j}`);
-				di++;
+				self.w.ident(pkgbits.syncSelector, Some(self.w.x.cur), `F${i}`);
+			}));
+		}
+		return out;
+	}
+
+	// valueAs writes a, a value without an expression of its own, as one of
+	// the type t.
+	fn valueAs(&self, at: cst.Node, a: Access, t: types.Type) {
+		if types.identical(a.typ, t) {
+			a.write();
+			return;
+		}
+		if val u, ok = t.underlying().(*types.Union); ok && !isTypeParam(t) {
+			self.unionHeader(at, t, u, u.members.findIndex(m => types.identical(m, a.typ)).expect("a member of the union"));
+			a.write();
+			return;
+		}
+		if types.isPointer(a.typ) && !isTypeParam(a.typ) {
+			if val Some(pt) = types.optionPointerElem(t) {
+				self.variantValue(at, VariantUse(enumType: t, index: self.variantIndex(t, "Some", at)), {0: (_: types.Type) => {
+					self.convHeader(at, a.typ, pt);
+					a.write();
+				}});
+				return;
 			}
 		}
+		self.convHeader(at, a.typ, t);
+		a.write();
 	}
 
 	// multiResults returns the result types of a call of a function with
@@ -1895,9 +1947,12 @@ impl B {
 		}
 		// x |> f(a), a call of f. (x |> _.m(a) is the call _.m(a).)
 		if val Binary(b) = e {
-			if must(b.op()).text() == "|>" && !strings.hasPrefix(strings.trimSpace(must(b.rhs()).syntax().text()), "_.") {
+			if must(b.op()).text() == "|>" {
 				var callee = must(b.rhs());
 				if val Call(c) = callee {
+					if check.pipedName(c).isSome() {
+						return None;
+					}
 					callee = must(c.callee());
 				}
 				val ctv = self.tv(callee);
@@ -1972,7 +2027,8 @@ impl B {
 		}
 		if val Some(d0) = dst {
 			if types.isUntyped(self.tv(e).typ) && self.tv(e).val.isNone() && !types.isUntyped(d0) {
-				val ctx = if types.isInterface(d0) { Option<types.Type>.None } else { Some(d0) };
+				// (string(1 << n) shifts an int, and is the text of that rune.)
+				val ctx = if types.isInterface(d0) { Option<types.Type>.None } else if !implicit && mayBeText(d0) { Some(defaultType(self.tv(e).typ)) } else { Some(d0) };
 				self.withCtx(ctx, () => self.convExprIn(dst, e, implicit));
 				return;
 			}
@@ -2675,6 +2731,13 @@ fn coreOf(t: types.Type) types.Type {
 		}
 	}
 	return t.underlying();
+}
+
+// mayBeText reports whether t is a string type, or a type parameter that
+// may be one.
+fn mayBeText(t: types.Type) bool {
+	val ts = if val tp, ok = types.unalias(t).(*types.TypeParam); ok { types.typeSetMembers(tp.constraint) } else { [t] };
+	return ts.any(m => if val b, ok = m.underlying().(*types.Basic); ok { b.kind == types.BasicKind.String } else { false });
 }
 
 // defaultType returns the default type of an untyped type.

@@ -338,6 +338,12 @@ is held to is in the last column.
 | `operands-says` | check | statements in that function, or a whole program, and all messages, or "accepted" | the compiler's checker, and the pseudocode |
 | `operands-steps` | fence | an expression in that function, a line each, with `TYPE <- ` before it if a type is expected | the pseudocode, run: the calls of `check` |
 | `operands-words` | check | words that the pseudocode of 2.10 takes from elsewhere | the pseudocode uses each, no page defines it, and all tables together have every such word once |
+| `callsch-says` | check | a statement of the function `ask` in `running/callsch.gl`, or a program, and the messages, or "accepted" | the checker, and the pseudocode of the pages, which `running/operands` runs |
+| `callsch-gives` | check | an expression, the type expected of it, and its mode, type, value and conversion | the same two |
+| `callsch-infers` | check | a call, the type expected of it, and its type arguments | the same two |
+| `callsch-learned` | check | the steps of the inference of the call in the first column's title, and what each finds. `expected=T`: the type expected of the call | the pseudocode, step by step, and the checker's result |
+| `callsch-messages` | check | the names and texts of messages on calls | the pseudocode uses each; an example gives each, with the checker's text |
+| `callsch-words` | check | the words that the pseudocode on calls takes from elsewhere | `running/operands/calls.gl`, each once, and the pseudocode |
 | `resolvepage-gives` | check | a package, with ` -- ` between its files, and what comes of it: lines as `{{dump declared}}` has them, and all that is said, or "accepted" | the checker, and the steps of chapters 2.7 and 2.8, which have to agree |
 | `resolvepage-messages` | check | the short name of a message, the message with its words in capitals to be filled in, and a sample | the checker; the packages made at random bring no message that is not there |
 | `resolvepage-binds` | check | a file, a name, and what the file's imports give it | the checker, and the steps of the page |

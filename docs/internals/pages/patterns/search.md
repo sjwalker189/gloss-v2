@@ -392,7 +392,7 @@ Take the arms `[]`, `[true, ...]` and `[_, ..., true]`, and the length 1. `[true
 
 ## Cost
 
-Each step removes a column or takes a pattern apart, so the depth is that of the patterns. The breadth is the danger. A type with `c` cases asks `c` questions, and with `k` columns this can be `c` to the power `k`. Here is how often `unmatched` is called for some tuples, by the lines above and without the two short cuts (`-` is a search too long for the check of the site):
+Each step removes a column or takes a pattern apart, so the depth is that of the patterns. The breadth is the danger. A type with `c` cases asks `c` questions, and with `k` columns this can be `c` to the power `k`. Here is how often `unmatched` is called for some tuples, by the lines above and without the two short cuts:
 
 {{check patterns-calls}}
 | The parts of the tuple | The arms | Calls | Without |
@@ -401,7 +401,7 @@ Each step removes a column or takes a pattern apart, so the depth is that of the
 | 10 of `bool` | `true` in one place, for each place, then `false` in all | 22 | 2,048 |
 | 4 enums of 3 variants | the same variant in two places, for each two places and each variant | 50 | 122 |
 | 5 enums of 4 variants | the same | 262 | 1,366 |
-| 6 enums of 5 variants | the same | 1,632 | - |
+| 6 enums of 5 variants | the same | 1,632 | 19,532 |
 
 The last three are hard for a reason. A value without an arm would have a different variant in each place, and there is one variant too few. Nothing in the table says so, and the search tries nearly all combinations. The question is one of those for which nobody knows a method that is quick for every table. So a compiler counts its steps, and gives up at a limit with a message that asks for an arm `_`. It must not accept the match in silence. The limit is a choice: below it the answers are the same whatever it is.
 

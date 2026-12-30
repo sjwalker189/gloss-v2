@@ -107,8 +107,12 @@ impl B {
 	}
 
 	// appendRuns writes runs[0..=k] of spreadList: runs[0] as a slice
-	// literal, and each later one appended.
-	fn appendRuns(&self, at: cst.Node, t: types.Type, elem: types.Type, runs: List<List<ast.Expr>>, spreads: List<bool>, k: int) {
+	// literal (or base, if there is one), and each later one appended.
+	fn appendRuns(&self, at: cst.Node, t: types.Type, elem: types.Type, runs: List<List<ast.Expr>>, spreads: List<bool>, k: int, base: ?ast.Expr = None) {
+		if k == 0 && base.isSome() {
+			self.convExpr(Some(t), must(base), true);
+			return;
+		}
 		if k == 0 {
 			self.w.e.code(exprCompLit);
 			self.w.e.sync(pkgbits.syncCompLit);
@@ -129,7 +133,7 @@ impl B {
 		self.w.e.sync(pkgbits.syncMultiExpr);
 		self.w.e.bool(false); // N:N
 		self.w.e.len(1 + len(runs[k]));
-		self.appendRuns(at, t, elem, runs, spreads, k - 1);
+		self.appendRuns(at, t, elem, runs, spreads, k - 1, base);
 		for e in runs[k] {
 			if spreads[k] {
 				self.convExpr(None, e, true);
@@ -154,9 +158,10 @@ impl B {
 				var elems: List<SpreadElem>;
 				for b in args {
 					match b.value() {
-						Some(Spread(sp)) => elems.push(SpreadElem(spread: true, name: "", value: must(sp.value()))),
-						Some(v) => elems.push(SpreadElem(spread: false, name: must(b.label()).text(), value: v)),
-						None => {},
+						Some(Spread(sp)) => elems.push(SpreadElem(spread: true, name: "", value: sp.value())),
+						Some(v) => elems.push(SpreadElem(spread: false, name: givenField(st, must(b.label()).text()), value: Some(v))),
+						// (:x: no expression, but the name's token.)
+						None => elems.push(SpreadElem(spread: false, name: givenField(st, must(b.label()).text()), short: b.label(), arg: Some(b.syntax()))),
 					}
 				}
 				self.spreadLit(c.syntax(), t, st, elems);
@@ -179,14 +184,7 @@ impl B {
 		var given: Map<string, ast.Arg> = {};
 		for a in args {
 			if val Some(l) = a.label() {
-				// new: sets a Go struct's New; type: a field type_.
-				var name = l.text();
-				if val Some(f) = st.fields.find(f => f.name == name) ?? st.fields.find(f => sameFirstFold(f.name, name) || f.name == name + "_") ?? st.field(name) {
-					name = f.name;
-				} else {
-					self.fail(a.syntax(), "a construction's field checking didn't resolve");
-				}
-				given[name] = a;
+				given[givenField(st, l.text())] = a;
 			}
 		}
 		var n = len(given);
@@ -205,7 +203,7 @@ impl B {
 					self.w.e.int(i);
 					match a.value() {
 						Some(v) => self.convExpr(Some(f.typ), v, true),
-						None => self.shorthandArg(a.syntax(), must(a.label()), f.typ),
+						None => self.shorthandArg(a.syntax(), a.syntax(), must(a.label()), f.typ),
 					}
 				},
 				None => if val Some(write) = self.fieldDefault(c.syntax(), t, f) {
@@ -300,7 +298,7 @@ impl B {
 	// makes: the prelude's functions of those names, which a call need
 	// not go through. (Each would be a function to compile, twice over,
 	// for every type a package wraps.)
-	fn preludeVariant(&self, c: ast.CallExpr, callee: ast.Expr) ?VariantUse {
+	fn preludeVariant(&self, c: Called, callee: ast.Expr) ?VariantUse {
 		val n = match callee {
 			Name(n) => n,
 			_ => return None,
@@ -309,8 +307,7 @@ impl B {
 		if name != "Some" && name != "Ok" && name != "Err" {
 			return None;
 		}
-		val args = c.args();
-		if len(args) != 1 || isLabeledArg(args[0]) || isSpreadValue(args[0]) || args[0].value().isNone() {
+		if len(c.args) != 1 || c.args[0].label.isSome() || c.args[0].spread() || c.args[0].value.isNone() {
 			return None;
 		}
 		val o = self.use(must(n.name()))?;
@@ -318,7 +315,7 @@ impl B {
 		if !isFunc || f.sig.recv.isSome() || !f.pkg.map(p => types.isCorePkg(p.path)).unwrap(false) {
 			return None;
 		}
-		val t = self.typeOf(ast.Expr.Call(c));
+		val t = c.typ;
 		val en = enumOf(t)?;
 		val i = en.variants.findIndex(v => v.name == name)?;
 		if len(en.variants[i].fields) != 1 {
@@ -334,14 +331,13 @@ impl B {
 		}
 		// ((f)(x) is f(x); (x.f)(y) calls the field f, never a method
 		// beside it.)
-		val inParens = must(c.callee()).syntax().kind() == cst.NodeKind.ParenExpr;
 		val callee = ast.unparen(must(c.callee()));
 		val ctv = self.calleeTV(callee);
 		val args = c.args();
 		if ctv.mode == check.Mode.TypeExpr {
 			val t = self.typeOf(ast.Expr.Call(c));
 			if val st, ok = t.underlying().(*types.Struct); ok {
-				if len(args) != 1 || isLabeledArg(args[0]) || isSpreadValue(args[0]) || !types.identical(t, self.typeOf(must(args[0].value()))) && !convertibleStruct(self.typeOf(must(args[0].value())), st) {
+				if len(args) != 1 || isLabeledArg(args[0]) || isSpreadValue(args[0]) || !self.convertsTo(must(args[0].value()), t, st) {
 					self.construct(c, t, st);
 					return;
 				}
@@ -354,7 +350,12 @@ impl B {
 				self.w.e.sync(pkgbits.syncExprs);
 				self.w.e.len(len(args));
 				for a in args {
-					self.convExpr(Some<types.Type>(types.Int), must(a.value()), true);
+					if val Some(v) = a.value() {
+						self.convExpr(Some<types.Type>(types.Int), v, true);
+					} else {
+						// (Channel<T>(:buffer))
+						self.shorthandArg(c.syntax(), a.syntax(), must(a.label()), types.Int);
+					}
 				}
 				self.rtype(t);
 				return;
@@ -375,24 +376,35 @@ impl B {
 			self.builtinCall(c);
 			return;
 		}
+		self.callOf(Called(at: c.syntax(), typ: self.typeOf(ast.Expr.Call(c)), callee: must(c.callee()), args: passedArgs(args), piped: false));
+	}
+
+	// callOf writes the call c of a function, or of a variant's
+	// constructor.
+	fn callOf(&self, c: Called) {
+		// ((f)(x) is f(x); (x.f)(y) calls the field f, never a method
+		// beside it.)
+		val inParens = c.callee.syntax().kind() == cst.NodeKind.ParenExpr;
+		val callee = ast.unparen(c.callee);
+		val ctv = self.calleeTV(callee);
 		if val Some(vu) = self.variantOf(callee) {
 			// The variant's type is the call's: its type arguments are
 			// inferred.
-			self.variantLit(c.syntax(), VariantUse(enumType: self.typeOf(ast.Expr.Call(c)), index: vu.index), args);
+			self.variantLit(c.at, VariantUse(enumType: c.typ, index: vu.index), c.args, self.givesSeveral(c));
 			return;
 		}
 		if val Some(vu) = self.preludeVariant(c, callee) {
-			self.variantLit(c.syntax(), vu, args);
+			self.variantLit(c.at, vu, c.args, false);
 			return;
 		}
 		val sig, isSig = ctv.typ.underlying().(*types.Signature);
 		if !isSig {
-			self.fail(c.syntax(), "a call of a non-function");
+			self.fail(c.at, "a call of a non-function");
 			return;
 		}
 		// x.m(...) of an extension method m: its function, of x and the
 		// arguments.
-		if val Some(f) = calledField(callee) {
+		if val Some(f) = check.calledField(callee) {
 			if val Some(es) = self.u.info.extSels.get(self.key(f.syntax())) {
 				self.extCall(c, callee, f, es);
 				return;
@@ -403,11 +415,8 @@ impl B {
 		if val Field(f) = callee {
 			if val Some(b) = f.base() {
 				if len(sig.results) == 1 && !self.isPkgName(b) && isInstance(self.recvType(b)) {
-					val tv = self.tv(ast.Expr.Call(c));
-					if tv.mode == check.Mode.Value || tv.mode == check.Mode.Variable {
-						self.w.e.code(exprReshape);
-						self.w.typ(tv.typ);
-					}
+					self.w.e.code(exprReshape);
+					self.w.typ(c.typ);
 				}
 			}
 		}
@@ -421,7 +430,7 @@ impl B {
 				val sel = types.chosen(self.recvType(base), must(f.field()).text(), !inParens);
 				if val MethodSel(m, _) = sel {
 					self.w.e.bool(true); // a method call
-					self.methodCallee(f, base, m, self.ownArgs(m, callee.syntax(), c.syntax()));
+					self.methodCallee(f, base, m, self.ownArgs(m, callee.syntax(), c.at));
 					decl = Some(Callee(f: m, decl: self.declOf(m)));
 					written = true;
 				}
@@ -440,7 +449,7 @@ impl B {
 					if !self.isPkgName(base) && (self.placeholder(base).isSome() || self.tv(base).mode != check.Mode.TypeExpr) {
 						if val MethodSel(m, _) = types.chosen(self.recvType(base), must(bf.field()).text(), true) {
 							self.w.e.bool(true); // a method call
-							self.methodCallee(bf, base, m, self.ownArgs(m, inst.syntax(), c.syntax()));
+							self.methodCallee(bf, base, m, self.ownArgs(m, inst.syntax(), c.at));
 							decl = Some(Callee(f: m, decl: self.declOf(m)));
 							written = true;
 						}
@@ -461,7 +470,7 @@ impl B {
 			if !written {
 				if val Some(o) = gobj {
 					if val g, ok = o.(*types.Func); ok && len(g.sig.tparams) > 0 {
-						val targs = self.typeArgsAt(len(g.sig.tparams), inst.syntax(), c.syntax());
+						val targs = self.typeArgsAt(len(g.sig.tparams), inst.syntax(), c.at);
 						self.w.e.bool(false); // not a method call
 						self.w.e.bool(true); // an instance
 						self.posOf(callee.syntax());
@@ -477,7 +486,7 @@ impl B {
 			if val Some(g) = self.namedFunc(te) {
 				var targs = self.u.info.instances.get(self.key(te.syntax())).unwrap(nil);
 				if len(targs) < len(g.sig.tparams) {
-					targs = targs.concat(self.u.info.instances.get(self.key(c.syntax())).unwrap(nil));
+					targs = targs.concat(self.u.info.instances.get(self.key(c.at)).unwrap(nil));
 				}
 				self.w.e.bool(false); // not a method call
 				self.w.e.bool(true); // an instance
@@ -515,20 +524,20 @@ impl B {
 						}
 					}
 					if len(targs) < len(g.sig.tparams) {
-						targs = targs.concat(self.instanceOf(c.syntax()));
+						targs = targs.concat(self.instanceOf(c.at));
 					}
 					self.funcInst(g, targs);
 				},
 				None => {
 					self.w.e.bool(false);
-					self.calleeValue(callee, sig, c.syntax());
+					self.calleeValue(callee, sig, c.at);
 				},
 			}
 		}
-		self.posOf(c.syntax());
+		self.posOf(c.at);
 		var callSig = sig;
 		if len(sig.tparams) > 0 {
-			callSig = types.Subst(params: sig.tparams, args: self.instanceOf(c.syntax())).signature(sig);
+			callSig = types.Subst(params: sig.tparams, args: self.instanceOf(c.at)).signature(sig);
 		}
 		self.args(c, callSig, decl);
 	}
@@ -588,7 +597,7 @@ impl B {
 
 	// args writes a call's arguments in its parameters' order: labeled
 	// ones by their labels, left out ones by their defaults.
-	fn args(&self, c: ast.CallExpr, sig: *types.Signature, decl: ?Callee) {
+	fn args(&self, c: Called, sig: *types.Signature, decl: ?Callee) {
 		val params = sig.params;
 		val recv = self.extRecv;
 		self.extRecv = None;
@@ -598,9 +607,9 @@ impl B {
 		var lists: List<bool>; // positional's lists spread
 		var anySpread = false;
 		var labeled: Map<string, ast.Expr> = {};
-		var shorthand: Map<string, cst.SyntaxToken> = {}; // :a
-		for a in c.args() {
-			match a.value() {
+		var shorthand: Map<string, Passed> = {}; // :a
+		for a in c.args {
+			match a.value {
 				Some(Spread(s)) => {
 					val sv = must(s.value());
 					// ...t of a tuple: its elements, as arguments.
@@ -615,7 +624,7 @@ impl B {
 					}
 					positional.push(sv);
 				},
-				Some(v) => match a.label() {
+				Some(v) => match a.label {
 					Some(l) => {
 						labeled[l.text()] = v;
 					},
@@ -625,10 +634,8 @@ impl B {
 						lists.push(false);
 					},
 				},
-				None => if a.isShorthand() {
-					if val Some(l) = a.label() {
-						shorthand[l.text()] = l;
-					}
+				None => if val Some(l) = a.label {
+					shorthand[l.text()] = a;
 				},
 			}
 		}
@@ -637,33 +644,45 @@ impl B {
 		val last = len(params) - 1;
 		val tailList = sig.variadic && hasDots && !(len(positional) == len(params) && lists[last] && lists.count(l => l) == 1);
 		if tailList && anySpread {
-			self.fail(c.syntax(), "a spread tuple with a spread list");
-		}
-		if anySpread && recv.isSome() {
-			self.fail(c.syntax(), "a spread tuple in a call of an extension method");
+			self.fail(c.at, "a spread tuple with a spread list");
 		}
 		if anySpread {
 			if len(labeled) > 0 || len(shorthand) > 0 {
-				self.fail(c.syntax(), "a spread tuple with labeled arguments");
+				self.fail(c.at, "a spread tuple with labeled arguments");
 			}
 			self.w.e.sync(pkgbits.syncMultiExpr);
-			self.spreadExprs(c.syntax(), i => {
+			self.spreadExprs(c.at, i => {
 				if sig.variadic && !hasDots && i >= len(params) - 1 {
 					return Some(must(sliceElemOf(params[len(params) - 1].typ)));
 				}
 				return Some(params[i].typ);
-			}, positional, spreads);
+			}, positional, spreads, recv);
 			self.w.e.bool(hasDots);
 			return;
 		}
 		val missingVoid = !sig.variadic && len(positional) < len(params) && params[len(positional):].concat().all(p => isVoid(p.typ));
+		val dst = (i: int) => {
+			if sig.variadic && !hasDots && i >= len(params) - 1 {
+				return Some(must(sliceElemOf(params[len(params) - 1].typ)));
+			}
+			return Some(params[i].typ);
+		};
+		// f(g()): g's results are all the arguments, and no default is
+		// used beside them.
+		if self.givesSeveral(c) {
+			if recv.isSome() {
+				self.w.e.sync(pkgbits.syncMultiExpr);
+				self.spreadExprs(c.at, dst, positional, [true], recv);
+			} else {
+				self.multiExpr(c.at, dst, positional, 2);
+			}
+			self.w.e.bool(false);
+			return;
+		}
 		if !tailList && len(labeled) == 0 && len(shorthand) == 0 && !params.any(p => p.hasDefault) && !missingVoid && recv.isNone() {
-			self.multiExpr(c.syntax(), i => {
-				if sig.variadic && !hasDots && i >= len(params) - 1 {
-					return Some(must(sliceElemOf(params[len(params) - 1].typ)));
-				}
-				return Some(params[i].typ);
-			}, positional, if sig.variadic { -1 } else { len(params) });
+			// (Any other call of several results is one value, a tuple.)
+			self.w.e.sync(pkgbits.syncMultiExpr);
+			self.oneByOne(dst, positional);
 			self.w.e.bool(hasDots);
 			return;
 		}
@@ -698,7 +717,7 @@ impl B {
 						runs[len(runs) - 1].push(positional[j]);
 					}
 				}
-				self.appendRuns(c.syntax(), p.typ, must(sliceElemOf(p.typ)), runs, runSpread, len(runs) - 1);
+				self.appendRuns(c.at, p.typ, must(sliceElemOf(p.typ)), runs, runSpread, len(runs) - 1);
 				next = len(positional);
 				break;
 			}
@@ -724,37 +743,84 @@ impl B {
 				self.convExpr(Some(p.typ), v, true);
 				continue;
 			}
-			if val Some(t) = shorthand.get(label) ?? shorthand.get(p.name) {
-				self.shorthandArg(c.syntax(), t, p.typ);
+			if val Some(a) = shorthand.get(label) ?? shorthand.get(p.name) {
+				self.shorthandArg(c.at, a.at, must(a.label), p.typ);
 				continue;
 			}
 			if isVoid(p.typ) {
 				// Ok(): a void value.
-				self.zeroValue(p.typ, c.syntax());
+				self.zeroValue(p.typ, c.at);
 				continue;
 			}
-			self.defaultArg(c.syntax(), i, p, decl);
+			self.defaultArg(c.at, i, p, decl);
 		}
 		self.w.e.bool(hasDots);
 	}
 
-	// shorthandArg writes :a, the variable a, as a value of dst.
-	fn shorthandArg(&self, at: cst.Node, t: cst.SyntaxToken, dst: types.Type) {
+	// shorthandArg writes :a, the variable a, as a value of dst. arg is its
+	// node, and at the one whose place it has.
+	fn shorthandArg(&self, at: cst.Node, arg: cst.Node, t: cst.SyntaxToken, dst: types.Type) {
 		if self.use(t).isNone() {
 			self.fail(at, `the shorthand :${t.text()}, which checking didn't resolve,`);
 		}
-		val o = must(self.use(t));
-		val src = o.objType();
-		if !types.identical(src, dst) {
-			self.convHeader(at, src, dst);
-		}
-		if val v, ok = o.(*types.Var); ok && !isGlobal(v) {
+		if val Some(r) = self.lowered.get(self.tokKey(t)) {
+			if !types.identical(r.typ, dst) {
+				self.convHeader(at, r.typ, dst);
+			}
 			self.w.e.code(exprLocal);
-			self.useLocal(v);
+			self.useLocal(r);
 			return;
 		}
-		self.w.e.code(exprGlobal);
-		self.w.obj(o, nil);
+		val o = must(self.use(t));
+		if val k, ok = o.(*types.Const); ok {
+			// (An untyped one is of the type that it becomes.)
+			var typ = k.typ;
+			if types.isUntyped(typ) {
+				typ = defaultType(typ);
+				if val b, ok = dst.underlying().(*types.Basic); ok && !isTypeParam(dst) && !types.isUntyped(b) {
+					typ = dst;
+				} else if val u, ok = dst.underlying().(*types.Union); ok && !isTypeParam(dst) {
+					typ = u.members[check.constMember(u, k.typ, k.value).expect("a member for the constant")];
+				} else if isTypeParam(dst) {
+					typ = dst;
+				}
+			}
+			self.valueAs(at, Access(typ: typ, write: () => {
+				self.w.e.code(exprConst);
+				self.posOf(at);
+				self.w.typ(typ);
+				self.w.e.value(constantAs(k.value, typ));
+			}), dst);
+			return;
+		}
+		// A generic function: the instance that dst says.
+		if val f, ok = o.(*types.Func); ok && len(f.sig.tparams) > 0 {
+			var targs = self.u.info.instances.get(self.key(arg)).unwrap([]);
+			if len(targs) != len(f.sig.tparams) {
+				self.fail(at, "a generic function's type arguments");
+			}
+			self.w.e.code(exprFuncInst);
+			self.posOf(at);
+			self.funcInst(f, targs);
+			return;
+		}
+		val a = Access(typ: o.objType(), write: () => {
+			if val v, ok = o.(*types.Var); ok && !isGlobal(v) {
+				self.w.e.code(exprLocal);
+				self.useLocal(v);
+				return;
+			}
+			self.w.e.code(exprGlobal);
+			self.w.obj(o, nil);
+		});
+		// A list where an Iterator is expected: Gloss_seqOf(list).
+		if val (Some(el), Some(_)) = (types.iteratorElem(dst), types.listElem(a.typ)) {
+			val f = must(self.preludeObj("Gloss_seqOf")).(*types.Func);
+			val pt = types.Subst(params: f.sig.tparams, args: [el]).apply(f.sig.params[0].typ);
+			self.callGeneric(f, [el], at, [() => self.valueAs(at, a, pt)]);
+			return;
+		}
+		self.valueAs(at, a, dst);
 	}
 
 	// defaultArg writes the default value of parameter i.
@@ -918,7 +984,7 @@ impl B {
 	// has.
 	fn calleeValue(&self, callee: ast.Expr, sig: *types.Signature, call: cst.Node) {
 		if len(sig.tparams) > 0 {
-			if val Some(f) = calledField(callee) {
+			if val Some(f) = check.calledField(callee) {
 				self.fieldValue(f, callee.syntax(), call);
 				return;
 			}
@@ -1143,6 +1209,25 @@ impl B {
 		// zero<T>(): T's zero value.
 		if strings.hasPrefix(name, "zero") && len(values) == 0 {
 			self.zeroValue(self.typeOf(ast.Expr.Call(c)), c.syntax());
+			return;
+		}
+		// append(xs, a, ...ys, b): as a list with spreads in it, added to xs.
+		if name == "append" && hasDots && len(values) > 2 {
+			var runs: List<List<ast.Expr>> = [[]];
+			var spreads: List<bool> = [false];
+			for a in c.args().skip(1) {
+				if val Some(Spread(sp)) = a.value() {
+					runs.push([must(sp.value())]);
+					spreads.push(true);
+				} else if len(runs) == 1 || spreads[len(spreads) - 1] {
+					runs.push([must(a.value())]);
+					spreads.push(false);
+				} else {
+					runs[len(runs) - 1].push(must(a.value()));
+				}
+			}
+			val t = self.typeOf(ast.Expr.Call(c));
+			self.appendRuns(c.syntax(), t, must(sliceElemOf(t)), runs, spreads, len(runs) - 1, Some(values[0]));
 			return;
 		}
 		// unsafe.Slice, String, StringData, SliceData, Add: unsafe's.
@@ -1397,6 +1482,36 @@ fn isLabeledArg(a: ast.Arg) bool {
 	return false;
 }
 
+// A Called is a call to write: f(a, b), or the pipeline a |> f(b).
+struct Called {
+	at: cst.Node, // the call or the pipeline, where checking recorded its instance
+	typ: types.Type,
+	callee: ast.Expr,
+	args: List<Passed>,
+	piped: bool,
+}
+
+// A Passed is an argument of a call: with a name, and no value for :a.
+struct Passed {
+	at: cst.Node,
+	value: ?ast.Expr,
+	label: ?cst.SyntaxToken,
+}
+
+impl Passed {
+	// spread reports whether it is ...v or v....
+	fn spread(self) bool {
+		if val Some(Spread(_)) = self.value {
+			return true;
+		}
+		return false;
+	}
+}
+
+fn passedArgs(args: List<ast.Arg>) List<Passed> {
+	return args.map(a => Passed(at: a.syntax(), value: a.value(), label: a.label())).collect();
+}
+
 // convertibleStruct reports whether a struct value of type t converts
 // to st: T(x) of another struct type with the same fields.
 fn convertibleStruct(t: types.Type, st: *types.Struct) bool {
@@ -1407,6 +1522,22 @@ fn convertibleStruct(t: types.Type, st: *types.Struct) bool {
 }
 
 impl B {
+	// givesSeveral reports whether c is f(g()) with g's results for its
+	// arguments, as checking says.
+	fn givesSeveral(&self, c: Called) bool {
+		return self.u.info.several.get(self.key(c.at)).unwrap(false);
+	}
+
+	// convertsTo reports whether T(x), for a struct type t of the fields st,
+	// converts x, as checking decided: x is no value of T's one field.
+	fn convertsTo(&self, x: ast.Expr, t: types.Type, st: *types.Struct) bool {
+		val xt = self.typeOf(x);
+		if len(st.fields) == 1 {
+			return check.convertsWhole(xt, st);
+		}
+		return types.identical(t, xt) || convertibleStruct(xt, st);
+	}
+
 	// typeDefaultValue writes T(), when T has a default (an enum's
 	// @default variant, a type's @default(value)), and reports whether it
 	// did: the GlossTypeDefault_T unified declares in T's package.
@@ -1639,9 +1770,9 @@ impl B {
 				var elems: List<SpreadElem>;
 				for en in entries {
 					if en.isSpread() {
-						elems.push(SpreadElem(spread: true, name: "", value: must(en.value())));
+						elems.push(SpreadElem(spread: true, name: "", value: en.value()));
 					} else {
-						elems.push(SpreadElem(spread: false, name: must(en.label()).text(), value: must(en.value())));
+						elems.push(SpreadElem(spread: false, name: givenField(st, must(en.label()).text()), value: en.value()));
 					}
 				}
 				self.spreadLit(o.syntax(), lt, st, elems);
@@ -2288,165 +2419,37 @@ impl B {
 		val x = must(b.lhs());
 		val rhs = must(b.rhs());
 		val result = self.typeOf(ast.Expr.Binary(b));
-		val text = strings.trimSpace(rhs.syntax().text());
-		if strings.hasPrefix(text, "_.") {
-			// Checking typed the pipeline, not its call: the call's type is
-			// the pipeline's.
-			if val None = self.u.info.types.get(self.key(rhs.syntax())) {
-				self.u.info.types.set(self.key(rhs.syntax()), check.TypeAndMode(typ: result, mode: check.Mode.Value, val: None));
-				self.tvOK = false;
-			}
-			val saved = self.pipe;
-			self.pipe = Some(x);
-			self.expr(rhs);
-			self.pipe = saved;
-			return;
-		}
 		var callee = rhs;
-		var extra: List<ast.Arg>;
+		var args = [Passed(at: x.syntax(), value: Some(x), label: None)];
 		if val Call(c) = rhs {
+			if check.pipedName(c).isSome() {
+				// Checking typed the pipeline, not its call: the call's type
+				// is the pipeline's.
+				if val None = self.u.info.types.get(self.key(rhs.syntax())) {
+					self.u.info.types.set(self.key(rhs.syntax()), check.TypeAndMode(typ: result, mode: check.Mode.Value, val: None));
+					self.tvOK = false;
+				}
+				val saved = self.pipe;
+				self.pipe = Some(x);
+				self.expr(rhs);
+				self.pipe = saved;
+				return;
+			}
 			callee = must(c.callee());
-			extra = c.args();
+			val more = passedArgs(c.args());
+			match more.findIndex(a => a.label.isNone() && check.isBlank(a.value)) {
+				Some(i) => {
+					more[i] = args[0];
+					args = more;
+				},
+				None => args.push(...more),
+			}
 		}
-		// (x |> (b.f) calls the function in the field f, not the method f.)
-		val inParens = callee.syntax().kind() == cst.NodeKind.ParenExpr;
-		callee = ast.unparen(callee);
-		val ctv = self.tv(callee);
-		if ctv.mode == check.Mode.TypeExpr {
+		if self.tv(ast.unparen(callee)).mode == check.Mode.TypeExpr {
 			self.convExpr(Some(result), x, false);
 			return;
 		}
-		val sigOf, ok = ctv.typ.underlying().(*types.Signature);
-		if !ok {
-			self.fail(b.syntax(), "a pipeline into a non-function");
-			return;
-		}
-		var sig = sigOf;
-		if len(sig.tparams) > 0 {
-			// (The type arguments checking inferred: the pipeline's.)
-			sig = types.Subst(params: sig.tparams, args: self.instanceOf(b.syntax())).signature(sig);
-			sig.tparams = nil;
-		}
-		// The function piped into, for its instance and its parameters'
-		// defaults: f, or v.m, the method of v's type.
-		var calleeFn = Option<*types.Func>.None;
-		var method = Option<(ast.FieldExpr, ast.Expr)>.None;
-		var ext = Option<(ast.FieldExpr, check.ExtSel)>.None;
-		var cobj = Option<types.Object>.None;
-		// (x |> f<int>: f.)
-		var named = callee;
-		if val Instantiate(inst) = callee {
-			if val Some(ib) = inst.base() {
-				named = ib;
-			}
-		}
-		if val Name(n) = named {
-			cobj = self.use(must(n.name()));
-		} else if val Field(f) = named {
-			if val Some(es) = self.u.info.extSels.get(self.key(f.syntax())) {
-				ext = Some((f, es));
-				calleeFn = Some(es.fn_);
-			} else {
-				cobj = self.fieldObj(f);
-			}
-			if cobj.isNone() && ext.isNone() {
-				if val Some(base) = f.base() {
-					if !self.isPkgName(base) && self.tv(base).mode != check.Mode.TypeExpr {
-						if val MethodSel(m, _) = types.chosen(self.recvType(base), must(f.field()).text(), !inParens) {
-							calleeFn = Some(m);
-							method = Some((f, base));
-						}
-					}
-				}
-			}
-		}
-		if val Some(o) = cobj {
-			if val g, isFn = o.(*types.Func); isFn {
-				calleeFn = Some(g);
-			}
-		}
-		var values: List<ast.Expr>;
-		val hasPlaceholder = extra.any(a => strings.trimSpace(a.syntax().text()) == "_");
-		if !hasPlaceholder {
-			values.push(x);
-		}
-		for a in extra {
-			if strings.trimSpace(a.syntax().text()) == "_" {
-				values.push(x);
-			} else {
-				values.push(must(a.value()));
-			}
-		}
-		self.w.e.code(exprCall);
-		var extRecv: types.Type = types.Invalid;
-		val generic = calleeFn.map(g => len(g.sig.tparams) > 0).unwrap(false);
-		if val Some((f, es)) = ext {
-			self.w.e.bool(false); // not a method call
-			extRecv = self.extFunc(f, es, callee.syntax(), b.syntax()).params[0].typ;
-		} else if val Some((f, base)) = method {
-			self.w.e.bool(true); // a method call
-			val m = must(calleeFn);
-			self.methodCallee(f, base, m, self.ownArgs(m, callee.syntax(), b.syntax()));
-		} else if generic {
-			self.w.e.bool(false); // not a method call
-			self.w.e.bool(true); // an instance
-			self.posOf(callee.syntax());
-			val g = must(calleeFn);
-			self.funcInst(g, self.typeArgsAt(len(g.sig.tparams), callee.syntax(), b.syntax()));
-		} else {
-			self.w.e.bool(false); // not a method call
-			self.w.e.bool(false);
-			self.calleeValue(callee, sigOf, b.syntax());
-		}
-		self.posOf(b.syntax());
-		if val Some((f, es)) = ext {
-			// The receiver, then the others.
-			val decl = Some(Callee(f: es.fn_, decl: self.declOf(es.fn_)));
-			val variadic = if sig.variadic { sliceElemOf(sig.params[len(sig.params) - 1].typ) } else { None };
-			val fixed = if sig.variadic { len(sig.params) - 1 } else { len(sig.params) };
-			self.w.e.sync(pkgbits.syncMultiExpr);
-			self.w.e.bool(false);
-			self.w.e.len(1 + max(fixed, len(values)));
-			self.extReceiver(f, es, extRecv);
-			for i in max(fixed, len(values)) {
-				if i >= len(values) {
-					self.defaultArg(b.syntax(), i, sig.params[i], decl);
-				} else if i < fixed {
-					self.convExpr(Some(sig.params[i].typ), values[i], true);
-				} else {
-					self.convExpr(variadic, values[i], true);
-				}
-			}
-			self.w.e.bool(false);
-			return;
-		}
-		if !sig.variadic && len(values) < len(sig.params) && self.multiResults(x).isNone() {
-			// x |> f(a) of an f with more parameters: their defaults.
-			val decl = calleeFn.map(g => Callee(f: g, decl: self.declOf(g)));
-			self.w.e.sync(pkgbits.syncMultiExpr);
-			self.w.e.bool(false);
-			self.w.e.len(len(sig.params));
-			for i, p in sig.params {
-				if i < len(values) {
-					self.convExpr(Some(p.typ), values[i], true);
-				} else {
-					self.defaultArg(b.syntax(), i, p, decl);
-				}
-			}
-			self.w.e.bool(false);
-			return;
-		}
-		if sig.variadic {
-			self.multiExpr(b.syntax(), i => {
-				if i >= len(sig.params) - 1 {
-					return Some(must(sliceElemOf(sig.params[len(sig.params) - 1].typ)));
-				}
-				return Some(sig.params[i].typ);
-			}, values, -1);
-		} else {
-			self.multiExpr(b.syntax(), i => Some(sig.params[i].typ), values, len(sig.params));
-		}
-		self.w.e.bool(false);
+		self.callOf(Called(at: b.syntax(), typ: result, callee: callee, args: args, piped: true));
 	}
 }
 
@@ -2483,7 +2486,29 @@ impl B {
 struct SpreadElem {
 	spread: bool,
 	name: string,
-	value: ast.Expr,
+	value: ?ast.Expr,
+	short: ?cst.SyntaxToken, // of :f
+	arg: ?cst.Node,          // :f
+}
+
+// constantAs returns the constant v as one of the type t: 2 as an f64 is a
+// fraction's constant.
+fn constantAs(v: constant.Value, t: types.Type) constant.Value {
+	if val b, ok = t.underlying().(*types.Basic); ok {
+		if b.isFloat() {
+			return constant.toFloat(v);
+		}
+		if b.isInteger() {
+			return constant.toInt(v);
+		}
+	}
+	return v;
+}
+
+// givenField returns the name of st's field that the label name gives a
+// value to: new: sets a Go struct's New, type: a field type_.
+fn givenField(st: *types.Struct, name: string) string {
+	return (st.fields.find(f => f.name == name) ?? st.fields.find(f => sameFirstFold(f.name, name) || f.name == name + "_") ?? st.field(name)).expect("a construction's field").name;
 }
 
 // spreadStruct is the struct whose fields ...v gives, v of type t: a
@@ -2509,7 +2534,7 @@ impl B {
 		self.posOf(at);
 		self.w.typ(t);
 		// The fields that no element provides have their default values.
-		val left = st.fields.filter(f => !elems.any(e => e.name == f.name || e.spread && spreadStruct(self.typeOf(e.value)).andThen(s => s.field(f.name)).isSome())).collect();
+		val left = st.fields.filter(f => !elems.any(e => e.name == f.name || e.spread && spreadStruct(self.typeOf(must(e.value))).andThen(s => s.field(f.name)).isSome())).collect();
 		var defaults: List<(*types.Var, fn())> = [];
 		for f in left {
 			if val Some(write) = self.fieldDefault(at, t, f) {
@@ -2519,13 +2544,16 @@ impl B {
 		self.w.e.len(len(elems) + len(defaults));
 		var srcStructs: List<?*types.Struct>;
 		for e in elems {
-			self.posOf(e.value.syntax());
+			self.posOf(e.value.map(v => v.syntax()).unwrap(at));
 			if e.spread {
-				self.expr(e.value);
-				srcStructs.push(spreadStruct(self.typeOf(e.value)));
+				self.expr(must(e.value));
+				srcStructs.push(spreadStruct(self.typeOf(must(e.value))));
 			} else {
 				val f = must(st.field(e.name));
-				self.convExpr(Some(f.typ), e.value, true);
+				match e.value {
+					Some(v) => self.convExpr(Some(f.typ), v, true),
+					None => self.shorthandArg(at, must(e.arg), must(e.short), f.typ),
+				}
 				srcStructs.push(None);
 			}
 		}
@@ -2724,12 +2752,12 @@ impl B {
 impl B {
 	// extCall writes x.m(...), a call of the extension method es.fn_:
 	// fn_<targs>(x, ...).
-	fn extCall(&self, c: ast.CallExpr, callee: ast.Expr, f: ast.FieldExpr, es: check.ExtSel) {
+	fn extCall(&self, c: Called, callee: ast.Expr, f: ast.FieldExpr, es: check.ExtSel) {
 		val fn_ = es.fn_;
 		self.w.e.code(exprCall);
 		self.w.e.bool(false); // not a method call
-		val sig = self.extFunc(f, es, callee.syntax(), c.syntax());
-		self.posOf(c.syntax());
+		val sig = self.extFunc(f, es, callee.syntax(), c.at);
+		self.posOf(c.at);
 		self.extRecv = Some(() => self.extReceiver(f, es, sig.params[0].typ));
 		val msig = &types.Signature(params: sig.params[1:], results: sig.results, variadic: sig.variadic);
 		self.args(c, msig, Some(Callee(f: fn_, decl: self.declOf(fn_))));
@@ -2772,19 +2800,5 @@ impl B {
 		} else {
 			self.convExpr(Some(recvType), base, true);
 		}
-	}
-}
-
-// calledField returns the x.m of a callee x.m or x.m<T>.
-fn calledField(callee: ast.Expr) ?ast.FieldExpr {
-	match callee {
-		Field(f) => return Some(f),
-		Instantiate(inst) => {
-			if val Some(Field(f)) = inst.base() {
-				return Some(f);
-			}
-			return None;
-		},
-		_ => return None,
 	}
 }

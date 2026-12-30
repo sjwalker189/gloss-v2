@@ -2,8 +2,8 @@ title: What checking leaves behind
 tab: The checker's tables
 chapter: 2.18
 place: 1
-need: Required. Eight of the thirteen tables are needed to compile the library, and five are enough for the running program.
-search: The thirteen tables of Info, in which the Gloss checker leaves the type of each expression, the object of each name, type arguments, conversions and more for the later stages. Their keys, who reads them, when an entry is made, which nodes have no entry in types, how type arguments are put together, and nine sentences that are always true.
+need: Required. Nine of the fourteen tables are needed to compile the library, and five are enough for the running program.
+search: The fourteen tables of Info, in which the Gloss checker leaves the type of each expression, the object of each name, type arguments, conversions and more for the later stages. Their keys, who reads them, when an entry is made, which nodes have no entry in types, how type arguments are put together, and nine sentences that are always true.
 
 {{dump info types in running/main.gl :: 19:3 :: 19:17 | 19:12 CallExpr area(s) -> Value f64 | What is on record for the line `total += area(s);`. The first column is the place, then come the kind of the node and its text, and after the arrow the mode and the type.}}
 
@@ -39,12 +39,13 @@ The tree is not changed. An entry is found by the node or the token that it is a
 | --- | --- |
 | `uses` | `token` |
 | `defs` | `token` |
-| `instances` | `CallExpr` `InstantiateExpr` `FieldExpr` `TypeExpr` `BinaryExpr` `NameExpr` |
+| `instances` | `CallExpr` `Arg` `InstantiateExpr` `FieldExpr` `TypeExpr` `BinaryExpr` `NameExpr` |
 | `variants` | `NameExpr` `FieldExpr` `VariantPat` |
 | `implicits` | `MatchArm` `IfStmt` `BinaryExpr` |
 | `narrowed` | `NameExpr` `FieldExpr` |
 | `scopes` | `Block` |
 | `extSels` | `FieldExpr` |
+| `several` | `CallExpr` |
 
 `types` has one for [nearly every expression and type](#nodes-without-a-type) and for [some patterns](names.md#patterns), and `implicit` for expressions, and constants in patterns, that are converted. [The next page](names.md) says which names are in `uses` and `defs`. `defaultBodies` and `defaultStubs` have functions as their keys, and `predeclared` has names.
 
@@ -62,7 +63,8 @@ What they say, and who asks:
 | `implicits` | `unified` | the variables that a test makes: in `if v is string` a second `v`, of the type `string`, for the block. [[2.16]] has them |
 | `narrowed` | `unified` | the `?*T` that a name has, where a test has shown that it is not `None`. `types` has `*T` there |
 | `scopes` | | the [scope of a function's body](entries.md#the-scope-of-a-body), by its block |
-| `extSels` | `check` `unified` | the [extension method](extension.md#the-call) that is called, the types for the parameters of its block, and what is done to the receiver |
+| `extSels` | `unified` | the [extension method](extension.md#the-call) that is called, the types for the parameters of its block, and what is done to the receiver |
+| `several` | `unified` | that the results of `g` in this call `f(g())` [are the arguments](../callsch/arguments.md#the-results-of-a-call) of `f` |
 | `defaultBodies` | `check` `unified` | for a [function with a hidden name](hidden.md#what-is-made) its declaration, and the number of its file |
 | `defaultStubs` | `unified` | for a method that [an interface has given](defaults.md#what-impl-i-for-t-adds) the function that it calls, its types, the node of the interface and the file |
 | `predeclared` | `lsp` | the `pub` functions of the package that have the name of [[one of the language => 2.2]], where the name means the latter |
@@ -161,7 +163,7 @@ A program can test these nine sentences in the tables of any correct package. Th
 3. No mode is `Invalid`.
 4. A `NameExpr` that has a type is in `uses` with its token, or in `variants`, and never in both. The one exception is the `_` in `x |> _.f()`.
 5. No token is in `uses` and in `defs`.
-6. A node with a conversion has a type, and it is the one that the conversion starts from.
+6. A node with a conversion has a type, and it is the one that the conversion starts from. The argument `:n` has none, for it is no expression: its conversion starts from the type of the `n`.
 7. In `variants` the type is an enum, and the number is one of its variants'.
 8. For a node in `narrowed` the type is `*T` where the table has `Option<*T>`.
 9. The name in the node of an `extSels` is in `uses`, and stands for the function.
@@ -174,7 +176,7 @@ The tree could have a field in each node for its type. Then a node would have ro
 
 ## What to leave out at first
 
-The running program needs `types`, `uses`, `defs`, `implicit` and `variants`. The library needs three more: `instances` for generic functions, `implicits` for tests of types, and `defaultBodies` for static functions. `narrowed`, `extSels` and `defaultStubs` are for programs that test a `?*T`, call [extension methods](extension.md) or use [defaults](defaults.md). `predeclared` and `scopes` are not needed to compile.
+The running program needs `types`, `uses`, `defs`, `implicit` and `variants`. The library needs four more: `instances` for generic functions, `implicits` for tests of types, `defaultBodies` for static functions, and `several` for `f(g())`. `narrowed`, `extSels` and `defaultStubs` are for programs that test a `?*T`, call [extension methods](extension.md) or use [defaults](defaults.md). `predeclared` and `scopes` are not needed to compile.
 
 If you write the front end alone, you may merge tables as you like: `variants` with `uses`, or `narrowed` with `implicit`. The next stage is yours too, and the first thing that another program reads is [[the unit => 3.1]].
 
