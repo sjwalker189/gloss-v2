@@ -15,7 +15,20 @@ The [[checker]]'s [[records => 2.1]] have no place for the three. A declared typ
 
 So the checker makes a plain function of each. It is put into the scope of the package under a **[[hidden name]]**, one that the program did not write. From then on it is a function like `main`. It can be [[generic]], it stands in the [[export data]], and the later stages compile it without knowing where it came from. Only two things are special: how it is declared, and how a name after a dot leads to it.
 
-The three are the **[[static functions]]**, the **[[extension methods]]** and the **[[default methods]]**. This page is about their names and the first sort. [The next](extension.md) is about the second, and [the last](defaults.md) about the third.
+The three are the **[[static functions]]**, the **[[extension methods]]** and the **[[default methods]]**. This page is about their names and the first sort. [The next](extension.md) is about the second, and [the last](defaults.md) about the third. It also has the list of [what the compiler does wrongly](defaults.md#what-the-compiler-does-wrongly) with all three. The rules in the text and the pseudocode are the right ones.
+
+The pseudocode of the three pages is [read like that of the chapter on expressions](../operands/modes.md#how-to-read-the-pseudocode). It uses these procedures of other chapters, and defines all others itself:
+
+| Word | What it gives | Where |
+| --- | --- | --- |
+| `unalias(t)`, `under(t)` | `t` without aliases; the type under `t` | [[2.4]] |
+| `Subst(params, args)`, `apply(s, t)`, `signature(s, g)` | a replacement of type parameters by types; `t` after it; the signature `g` after it | [[2.4]] |
+| `identical(a, b)`, `default(t)` | whether two types are one; the type that an untyped constant gets | [[2.3]] |
+| `allOf(i)`, `methodFor(t, m)`, `sameName(h, m)` | all methods of the interface `i`; the method that `t` has for `m`; whether the two names are one | [[2.5]] |
+| `satisfies(t, c)`, `implements(t, i)` | `ok`, or the reason why not | [[2.5]] |
+| `inConstant(e)`, `reason(e)`, `unnamed(e, x)` | the constant that `e` is a part of; why `e` cannot change; whether it is a value without a place | [2.10, on changing](../operands/changing.md) |
+| `error(at, m, ...)` | a message at the node or token, and the invalid operand | [[2.10]] |
+| the head of an `impl` block, and the signature of a function in it | whether the block is for a type of this package, its type parameters, and what `Self` is | [[2.7]] |
 
 ## The three sorts
 
@@ -154,7 +167,7 @@ If the type before the dot has arguments, they are given to the function's first
 
 With `Box` alone all parameters are [[found from the arguments => 2.12]] of the call. With `Box<int>` the operand of the dot is already a function with one parameter less, `fn<U>(v: int, u: U) (int, U)`. The table keeps what was given at the dot and what was found at the call in two entries. [How a later stage puts them together](tables.md#type-arguments) is told with the tables.
 
-**A fault.** For an alias with parameters of its own, `type Same<T> = Box<T>;`, the expression `Same.of(1)` should be an error or mean `Box.of(1)`. The checker takes the parameter `T` of the alias for the argument, accepts the call, and a later stage stops with "internal compiler error". Refuse an alias that lacks its arguments.
+An alias with parameters of its own, `type Same<T> = Box<T>;`, stands for no type until it has its arguments. `Same<int>.of(1)` is right, and `Same.of(1)` is refused.
 
 ### Two things with one name
 
@@ -163,11 +176,10 @@ With `Box` alone all parameters are [[found from the arguments => 2.12]] of the 
 | --- | --- |
 | `struct S {} impl S { fn a() {} pub fn a() {} }` | `S has two static functions named a` |
 | `struct S {} impl S { fn a(self) {} fn a() {} }` | `S has a method and a static function named a` |
-| `struct S {} impl S { fn a() {} fn a(self) {} }` | accepted |
 | `struct S { a: int } impl S { fn a() {} }` | accepted |
 | `struct S {} impl S { fn a() {} } fn f(s: S) { s.a(); }` | `has no field or method a` |
 
-The second and the third row are one program with two lines exchanged. The question is asked when a static function is declared, and a method that comes later does not ask it. Nothing goes wrong afterwards, for `S.a` finds the static function and `s.a` the method. Ask it in both places, or in neither.
+The second row holds for either order of the two. Ask when a static function is declared whether the type has such a method, and when a method is declared whether there is such a static function. A field may have the name, since `S.a` never means a field. A method that `S` gets of an interface comes later and is not asked.
 
 A static function that is refused is not declared, and its body is not looked at.
 

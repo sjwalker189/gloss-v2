@@ -163,18 +163,24 @@ added(e, x, called):
         if match(g, v) /= none]
     if found = []: return none
     if len(found) > 1:
-        return error(e.field, ambiguous)
+        return error(e.field,
+            "ambiguous", n, the paths of
+            the packages of found, v)
     s <- found[0]
     if not called:
-        return error(e.field, notCalled)
+        return error(e.field,
+            "not called", n, x.type, e)
     if s.how = "address":
-        c <- inConstant(e.base)
-        if c /= none:
-            error(e.field, constant)
+        if inConstant(e.base) /= none:
+            error(e.field, "constant",
+                n, e.base,
+                reason(e.base))
         else if unnamed(e.base, x):
-            error(e.field, noVariable)
+            error(e.field, "no place", n,
+                e.base)
         else if x.inParam:
-            error(e.field, parameter)
+            error(e.field, "parameter",
+                n, e.base)
     extSels[e] <- s
     uses[the token of e.field] <- s.fn
     g <- s.fn.sig
@@ -191,7 +197,17 @@ added(e, x, called):
 
 The operand is a function without the receiver, and whoever checks the call sees nothing special. It gives the method's own type parameters, the default values of parameters and the names of arguments their usual treatment. That the receiver is still to be put in front stands in the table [`extSels`](tables.md#the-tables), and the stage that writes the call reads it there.
 
-What is said, with the name `n`, the text of `x` and its type:
+The messages. The words in capitals are filled in with what `error` is given, in this order:
+
+| Name | Message |
+| --- | --- |
+| "ambiguous" | `N is ambiguous: PATHS both extend T with N`. `T` is `v`, the *default* type of the value. `PATHS` has a path for each method that fits, sorted by its bytes, with ` and ` between them |
+| "not called" | `N is an extension method of T: it can only be called, CODE(...)`. `T` is the type of the value *itself*, so `untyped int` for a 1 |
+| "constant" | `cannot call &self method N on CODE: WHY` |
+| "no place" | `cannot call &self method N on CODE: it isn't a variable` |
+| "parameter" | `cannot call &self method N on CODE: a parameter can't change` |
+
+`CODE` is the text of a node, as it stands in the source.
 
 {{check methods-calls}}
 | Declared | Called | The message |
@@ -204,7 +220,7 @@ What is said, with the name `n`, the text of `x` and its type:
 | `impl int { fn a(self) {} }` | `_ = Some(1)?.a()` | `?. reaches a field, or a method int declares, and a is a method added to it: write .map(v => v.a(...))` |
 | `impl int { fn a(self) {} } impl u8 { fn a(self) {} }` | `"x".a()` | `"x".a undefined (type untyped string has no field or method a): a is an extension method of int and u8` |
 
-For two methods that fit, the paths of their packages are named, sorted by their bytes. If nothing fits, `added` gives `none`, and the message is the usual one for a name that is not there. If `extensions` has found anything, the message goes on with ": n is an extension method of", and the types of all their receivers with " and " between them. Those of its own package come first, by the number `n` in their names. For the imported packages the compiler has no order: it goes through a map, and two runs may name the types in another order. Take the order of the imports, and `n` in each.
+The sixth row is given before `added` is asked, by [the rule for `?.`](../operands/parts.md#what-may-be-absent). If nothing fits, `added` gives `none`, and the message is the usual one for a name that is not there, with the value's own type. If `extensions` has found anything, the message goes on with ": n is an extension method of", and the types of all their receivers with " and " between them. Those of its own package come first, by the number `n` in their names, and then the imported packages in the order of the imports, by `n` in each.
 
 One more question comes from the chapter on [[constants => 2.10]]. `val k = 5;` is no constant if a method changes `k`:
 
@@ -237,11 +253,10 @@ A method that nobody can ever reach is a mistake. After an extension method has 
 | --- | --- |
 | `struct S {} impl List<int> { fn first(self) {} }` | `List<int> has a field or method first of its own, which x.first would find first: give this extension method another name` |
 | `struct S {} type R = S; impl S { fn a(self) {} } impl R { fn a(self) {} }` | `R has a field or method a of its own` |
-| `struct S {} type R = S; impl R { fn a(self) {} } impl S { fn a(self) {} }` | accepted |
 
 The method is declared all the same, and its body is checked. If a new version of the prelude gives lists a method `ends`, this program is refused, and does not silently do something else.
 
-The last row is a fault. When the block for `R` is read, the methods of the block below it are not known yet. The extension method is accepted and never called. Ask this question after all blocks have been read.
+Ask this question after all blocks have been read. The methods of a block that stands below are not known earlier.
 
 ## Two packages with one name
 
@@ -295,15 +310,7 @@ gloss run ./bin 2>&1 | grep -o '"a".*' || true
 
 `shout` is not there for the program, which has not imported `loud`. Nor would `whisper` be if it had, since it is private.
 
-The compiler looks once for each *name* that an import binds, and not once for each package. With two imports of one package it finds each method twice:
-
-```run fails | One package, by two names.
-cd extending
-printf 'import extending.loud; import extending.loud as l; fn main() { _ = "a".shout(); }' >bin/main.gl
-gloss run ./bin
-```
-
-It says "shout is ambiguous: acme/extending/loud and acme/extending/loud both extend string with shout". That is a fault, and "once" in `extensions` avoids it.
+A file may import one package under two names, `import extending.loud; import extending.loud as l;`. The word "once" in `extensions` is for this case: without it each method of the package would be found twice, and every call would be ambiguous.
 
 ## Why it is made so
 

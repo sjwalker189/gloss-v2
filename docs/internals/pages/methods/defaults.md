@@ -56,6 +56,8 @@ An interface that has a type parameter, `Source<T>`, passes it on: the function 
 
 The function belongs to the package of the interface, and is `pub` whether or not the interface is. Its parameters are the records of the interface's method.
 
+An interface that declares two methods of one name is in error, "duplicate method a", and only the first is in `i.methods`. "The first" in `defaults` is for this case: a body of the second then gets the signature of the first.
+
 ## What impl I for T adds
 
 ```pseudo | The first of an impl I for T that this package may write. T is the declared type, and i the interface as it stands there, perhaps an instance.
@@ -149,12 +151,13 @@ In the same way `implements` is asked about `*T` if `ptr` is true. The declarati
 | `struct S {} interface A { fn a(self) int { 1 } } interface B { A; fn a(self) int; } impl B for S {}` | `S does not implement B: missing method a` |
 | `struct S {} interface A { fn a(self) int { 1 } } interface C { fn a(self) int { 3 } } interface B { A; C; } impl B for S {}` | `S.a calls GlossIfaceDefault_A_a<S>` |
 | `struct S {} interface A { fn a(self) int { 1 } } interface C { fn a(self) int { 3 } } impl C for S {} impl A for S {}` | `S.a calls GlossIfaceDefault_C_a<S>` |
+| `struct S {} interface Src<T> { fn n(self) T; fn two(self) (T, T) { (self.n(), self.n()) } } interface Wrap<V> { Src<List<V>>; } impl Wrap<int> for S { fn n(self) List<int> { [1] } }` | `S.two calls GlossIfaceDefault_Src_two<List<int>, S>` |
 | `struct S<T> { v: T } interface Two<U> { fn one(self) U; fn both(self) (U, U) { (self.one(), self.one()) } } impl<T> Two<List<T>> for S<T> { fn one(self) List<T> { [self.v] } }` | `S<T>.both calls GlossIfaceDefault_Two_both<List<T>, S<T>>` |
 
 - The outer interface comes before those inside it, and of these the first that has the method, to the bottom of it.
 - An interface that declares a method again *without* a body takes the default away. `declaring` finds the outer interface, and there is no function for it.
 - The first `impl` that gives a method wins. For the second the type has the method already.
-- For an instance `d.targs` are the arguments of the interface where it stands inside, after substitution.
+- For an instance `d.targs` are the arguments of the interface where it stands inside, after substitution. In the row with `Wrap`, `declaring` finds `Src<List<V>>` in the declaration, and `under` of `Wrap<int>` has put the `int` in.
 
 The limit of 16 ends the search in an interface that contains itself, which [[is an error => 2.8]] that has been reported. A default in an interface that lies inside 17 others is not found.
 
@@ -168,10 +171,11 @@ A type's own method is its own if it has the name, and nothing else is asked. If
 | `struct S { a: int } interface I { fn a(self) int { 1 } } impl I for S {}` | `S.a calls GlossIfaceDefault_I_a<S>` |
 | `struct S {} interface I { fn a(self) int { 1 } } impl I for S { fn a() int { 2 } }` | `S.a calls GlossIfaceDefault_I_a<S>` |
 | `struct S {} interface I { fn a(self) int { 1 } } type J = I; impl J for S {}` | `S.a calls GlossIfaceDefault_I_a<S>` |
-| `struct S {} interface I { fn a(self) int { 1 } } type J I; impl J for S {}` | `S does not implement J: missing method a` |
 | `interface I { fn a(self) int { 1 } } impl I for int {}` | `only extend of a type of this package, as it is declared, can declare the interfaces it implements` |
 
-`A`, a field `a` and a static function `a` are none of them the method `a`. The last row but one is a gap. `type J I` makes a new type with the methods of `I`, but the function is named after `I`, and nobody looks there.
+`A`, a field `a` and a static function `a` are none of them the method `a`.
+
+`type J I;` makes a new interface with the methods of `I`, and their bodies come along. The functions are named after `I`. So the record of `J` needs a note of the interface that it was made from, and where `conform` finds no function under the name of `o`, it goes on with that one.
 
 ## With default values
 
@@ -182,6 +186,21 @@ A default method may have a parameter with a default value, `fn show(self, n: in
 `Point` in the third row of this page has a method `name`, and with a default it would have all of `Drawn`. It gets nothing, since nobody has asked. If a type got the methods of every interface that it nearly implements, then each new interface with a default would add methods to types all over the program, and to those of other packages. So a type has to ask for them, and only its own package may do so. The table of a type's methods [[is made with the type => 3.39]], once.
 
 The checks of `impl I for T` are useful without any default, too. A misspelt method is reported in the package of the type, and not where somebody passes a value for the interface.
+
+## What the compiler does wrongly
+
+These are the places where the compiler of today does otherwise than the three pages say. Each was run, and the check of the site fails when one is put right, so that its row can go:
+
+{{check methods-faults}}
+| What is right | A program | What the compiler does |
+| --- | --- | --- |
+| An alias that lacks its arguments [is refused](hidden.md#static-functions) | `struct Box<T> { v: T } impl<T> Box<T> { fn of(v: T) Self { Self(v: v) } } type Same<T> = Box<T>; fn f() { _ = Same.of(1); }` | accepted. A later stage then stops with "internal compiler error" |
+| A static function and a method of one name [are refused](hidden.md#two-things-with-one-name) in either order | `struct S {} impl S { fn a() {} fn a(self) {} }` | accepted |
+| An extension method that an own method below it hides [is refused](extension.md#what-is-refused-when-it-is-declared) | `struct S {} type R = S; impl R { fn a(self) {} } impl S { fn a(self) {} }` | accepted. It is never called |
+| A package that is imported by two names [counts once](extension.md#which-methods-are-asked) | `import kits.red; import kits.red as r; fn f(b: red.Box<int>) { b.c(); }` | `c is ambiguous: acme/kits/red and acme/kits/red both extend red.Box<int> with c` |
+| `type J I;` [has the defaults](#interfaces-inside-interfaces) of `I` | `struct S {} interface I { fn a(self) int { 1 } } type J I; impl J for S {}` | `S does not implement J: missing method a` |
+
+One more cannot be shown by a program: in the message "is an extension method of A and B" the types that come from imported packages stand in the order of a map, and two runs of the compiler may name them in different orders.
 
 ## What to leave out at first
 
