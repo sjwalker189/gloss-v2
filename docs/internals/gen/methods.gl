@@ -1,0 +1,440 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Chapter 2.17: static, extension and default methods, by the steps of
+// the pages. The types and what is asked of them (identical, apply,
+// lookup, methodFor, implements) are the compiler's: chapters 2.3 to 2.5
+// have those. methodscheck.gl compares what comes out with what the
+// checker did.
+
+import std.cmd.glossc.ast;
+import std.cmd.glossc.check;
+import std.cmd.glossc.cst;
+import std.cmd.glossc.types;
+import std.text;
+
+// The words of a name, with something between them that none has.
+fn methodsJoined(words: List<string>) string {
+	return text.join(words, if words.any(w => w.contains("_")) { "·" } else { "_" });
+}
+
+fn methodsHidden(sort: string, pub_: bool, words: List<string>) string {
+	return (if pub_ { "Gloss" } else { "gloss" }) + sort + "_" + methodsJoined(words);
+}
+
+fn methodsExtName(m: string, n: int, k: int, pub_: bool) string {
+	return (if pub_ { "GlossExt_" } else { "glossExt_" }) + `${m}_${n}_${k}`;
+}
+
+// methodsExtParts takes the name of an extension method apart: the method,
+// and how many type parameters are the block's.
+fn methodsExtParts(name: string) ?(string, int) {
+	if !name.startsWith("GlossExt_") && !name.startsWith("glossExt_") {
+		return None;
+	}
+	val a, k = name[len("GlossExt_"):].cutLast("_")?;
+	val m, _ = a.cutLast("_")?;
+	return Some((m, int.parse(k).value()?));
+}
+
+// A MethodsDecl is a function with a hidden name.
+struct MethodsDecl {
+	name: string,
+	at: int, // the offset of its name in the source
+	file: int,
+	block: int, // how many type parameters it has that are not its own
+	own: int,
+}
+
+// A MethodsWorld is a package after the checker has gone through it.
+struct MethodsWorld {
+	pkg: *types.Package,
+	info: check.Info,
+	prelude: ?*types.Package,
+}
+
+impl MethodsWorld {
+	fn typeAt(&self, file: int, n: cst.Node) ?types.Type {
+		return match self.info.types.get(check.nodeKey(file, n)) {
+			Some(tm) if tm.typ != types.Invalid => Some(tm.typ),
+			_ => None,
+		};
+	}
+
+	// base is the declared type that the name of an impl's type has.
+	fn base(&self, file: int, t: ast.NameType) ?*types.Named {
+		val path = t.path();
+		val sc = self.info.files[file].scope;
+		var o = sc.lookupParent(path[0].text()).map(p => p.1)?;
+		if len(path) == 2 {
+			val p, ok = o.(*types.PkgName);
+			if !ok {
+				return None;
+			}
+			o = p.imported.scope.lookup(path[1].text())?;
+		}
+		if val tn, ok = o.(*types.TypeName); ok && len(path) < 3 {
+			val n, ok = tn.objType().(*types.Named);
+			return if ok { Some(n) } else { None };
+		}
+		return None;
+	}
+
+	// block says whether an impl is for a type of the package as it was
+	// declared, and how many type parameters of its own it has: chapter 2.7.
+	fn block(&self, file: int, d: ast.ExtendDecl) (?*types.Named, int) {
+		val head = match d.typ() {
+			Some(t) => t,
+			None => return (None, 0),
+		};
+		var ps = d.genericParams();
+		val t = match head {
+			Name(t) => t,
+			_ => return (None, len(ps)),
+		};
+		val one = (a: ast.TypeRef) => match a {
+			Name(n) if len(n.path()) == 1 && len(n.args()) == 0 => n.path()[0].text(),
+			_ => "",
+		};
+		val args = t.args();
+		if len(ps) == len(args) && ps.all(p => p.constraint().isNone()) && text.join(ps.map(p => p.name().map(n => n.text()).unwrap("?")), " ") == text.join(args.map(a => one(a)), " ") {
+			ps = [];
+		}
+		val sc = self.info.files[file].scope;
+		val fresh = args.count(a => one(a) != "" && !ps.any(p => p.name().map(n => n.text()).unwrap("") == one(a)) && sc.lookupParent(one(a)).isNone());
+		val b = self.base(file, t);
+		if val Some(n) = b {
+			if n.obj.pkg.map(p => p == self.pkg).unwrap(false) && len(ps) == 0 && (len(args) == 0 || len(args) == len(n.tparams) && fresh == len(args)) {
+				return (b, 0);
+			}
+		}
+		return (None, len(ps) + fresh);
+	}
+
+	// declared are the functions with hidden names that the declarations of
+	// the package make: those of the interfaces, and then those of the impl
+	// blocks, by files.
+	fn declared(&self) List<MethodsDecl> {
+		var out: List<MethodsDecl> = [];
+		var exts = 0;
+		for i, f in self.info.files {
+			for d in f.root.decls() {
+				if val Interface(d) = d {
+					var seen: List<string> = [];
+					for m in d.methods() {
+						if val Some(n) = m.name() {
+							if m.body().isSome() && !seen.contains(n.text()) {
+								seen.push(n.text());
+								out.push(MethodsDecl(name: methodsHidden("IfaceDefault", true, [d.name().map(t => t.text()).unwrap(""), n.text()]), at: int(d.methods().flatMap(x => x.name().map(t => [t]).unwrap([])).find(t => t.text() == n.text()).unwrap(n).start()), file: i, block: len(d.genericParams()) + 1, own: 0));
+							}
+						}
+					}
+				}
+			}
+		}
+		for i, f in self.info.files {
+			for d in f.root.decls() {
+				val d = match d {
+					Extend(d) => d,
+					_ => continue,
+				};
+				val own, k = self.block(i, d);
+				if val Some(t) = own {
+					if types.isInterface(t) {
+						continue;
+					}
+				} else if val Some(x) = d.typ().andThen(t => self.typeAt(i, t.syntax())) {
+					if types.isInterface(x) || types.isTypeParam(x) {
+						continue;
+					}
+				} else {
+					continue;
+				}
+				for m in d.methods() {
+					val n = match m.name() {
+						Some(n) => n,
+						None => continue,
+					};
+					val params = len(m.genericParams());
+					if val Some(t) = own {
+						if m.selfParam().isSome() {
+							continue;
+						}
+						// (A second one of the name is refused.)
+						val names = [true, false].map(p => methodsHidden("Static", p, [t.obj.name, n.text()])).collect();
+						if out.any(o => names.contains(o.name)) || t.methods.any(x => x.name == n.text() && self.info.defaultStubs.get(x).isNone() && self.before(x, i, n)) {
+							continue;
+						}
+						out.push(MethodsDecl(name: methodsHidden("Static", m.isPub(), [t.obj.name, n.text()]), at: int(n.start()), file: i, block: len(t.tparams), own: params));
+					} else if m.selfParam().isSome() {
+						out.push(MethodsDecl(name: methodsExtName(n.text(), exts, k, m.isPub()), at: int(n.start()), file: i, block: k, own: params));
+						exts++;
+					}
+				}
+			}
+		}
+		return out;
+	}
+
+	// before says whether the method m stands above the token n of a file.
+	fn before(&self, m: *types.Func, file: int, n: cst.SyntaxToken) bool {
+		val at = self.info.files[file].pos(n.start());
+		val i = self.info.files.findIndex(f => f.pos(0).file == m.pos.file).unwrap(-1);
+		return i < file || i == file && (m.pos.line < at.line || m.pos.line == at.line && m.pos.col < at.col);
+	}
+
+	// static_ is the function that T.name calls.
+	fn static_(&self, t: types.Type, name: string) ?*types.Func {
+		val n, ok = types.unalias(t).(*types.Named);
+		if !ok {
+			return None;
+		}
+		val g = n.origin ?? n;
+		val p = g.obj.pkg?;
+		var o = p.scope.lookup(methodsHidden("Static", true, [g.obj.name, name]));
+		if o.isNone() && p == self.pkg {
+			o = p.scope.lookup(methodsHidden("Static", false, [g.obj.name, name]));
+		}
+		val f, isFn = (o?).(*types.Func);
+		return if isFn { Some(f) } else { None };
+	}
+
+	// extensions are the extension methods of a name that a file can call:
+	// each with how many of its type parameters are the block's.
+	fn extensions(&self, file: int, name: string) List<(*types.Func, int)> {
+		var out: List<(*types.Func, int)> = [];
+		val look = (p: *types.Package) => {
+			for n in p.scope.names() {
+				// (Those of this package that are not pub count too.)
+				if !n.startsWith("GlossExt_") && p != self.pkg {
+					continue;
+				}
+				if val Some((m, k)) = methodsExtParts(n) {
+					if m == name {
+						if val Some(o) = p.scope.lookup(n) {
+							if val f, ok = o.(*types.Func); ok {
+								out.push((f, k));
+							}
+						}
+					}
+				}
+			}
+		};
+		look(self.pkg);
+		var seen: List<*types.Package> = [];
+		for _, o in self.info.files[file].scope.elems {
+			if val p, ok = o.(*types.PkgName); ok && !seen.contains(p.imported) {
+				seen.push(p.imported);
+				look(p.imported);
+			}
+		}
+		return out;
+	}
+
+	// home is the type of the prelude that has the methods of t: chapter
+	// 2.2.
+	fn home(&self, t: types.Type) ?types.Type {
+		val p = self.prelude?;
+		val at = (name: string, args: List<types.Type>) => p.scope.lookup(name).map(o => if len(args) > 0 { types.instantiate(o.objType(), args) } else { o.objType() });
+		if val q, ok = t.(*types.Pointer); ok {
+			val u = q.elem.underlying();
+			val _, isList = u.(*types.Slice);
+			val _, isMap = u.(*types.MapType);
+			if !isList && !isMap {
+				return None;
+			}
+			val h: types.Type = &types.Pointer(elem: self.home(q.elem)?);
+			return Some(h);
+		}
+		val u = t.underlying();
+		return match typeof(u) {
+			*types.Slice => at("List", [u.elem]),
+			*types.MapType => at("Map", [u.key, u.elem]),
+			*types.Basic => at(types.preludeTypeName(u)?, []),
+			_ => None,
+		};
+	}
+
+	// owns says whether x.name is a field or a method of x's own.
+	fn owns(&self, x: types.Type, name: string) bool {
+		val has = (t: types.Type) => match types.lookup(t, name) {
+			NoSel => false,
+			_ => true,
+		};
+		return has(x) || self.home(x).map(h => has(h)).unwrap(false);
+	}
+}
+
+// A MethodsSel is an extension method that fits a value.
+struct MethodsSel {
+	fn_: *types.Func,
+	targs: List<types.Type>,
+	how: string, // "", "address" or "pointee"
+}
+
+// methodsMatch says whether the extension method f, k of whose type
+// parameters are the block's, can be called on a value of type v.
+fn methodsMatch(f: *types.Func, k: int, v: types.Type) ?MethodsSel {
+	val recv = f.sig.params[0].typ;
+	val ps = f.sig.tparams.take(k).collect();
+	if val Some(a) = methodsSolve(recv, v, ps) {
+		return Some(MethodsSel(fn_: f, targs: a, how: ""));
+	}
+	if val r, ok = types.unalias(recv).(*types.Pointer); ok {
+		return methodsSolve(r.elem, v, ps).map(a => MethodsSel(fn_: f, targs: a, how: "address"));
+	}
+	if val w, ok = types.unalias(v).(*types.Pointer); ok {
+		return methodsSolve(recv, w.elem, ps).map(a => MethodsSel(fn_: f, targs: a, how: "pointee"));
+	}
+	return None;
+}
+
+// methodsSolve gives the types that the parameters ps have to stand for if
+// recv is to be v.
+fn methodsSolve(recv: types.Type, v: types.Type, ps: List<*types.TypeParam>) ?List<types.Type> {
+	var m: Map<*types.TypeParam, types.Type> = {};
+	methodsFit(recv, v, m);
+	if ps.any(p => m.get(p).isNone()) {
+		return None;
+	}
+	val a = ps.map(p => m[p]).collect();
+	val s = types.Subst(params: ps, args: a);
+	if !types.identical(s.apply(recv), v) {
+		return None;
+	}
+	for i, p in ps {
+		if types.satisfies(a[i], s.apply(p.constraint)).isErr() {
+			return None;
+		}
+	}
+	return Some(a);
+}
+
+// methodsFit goes through p and a side by side, and notes in m what stands
+// in a where p has a type parameter.
+fn methodsFit(p: types.Type, a: types.Type, m: Map<*types.TypeParam, types.Type>) {
+	if val q, ok = p.(*types.TypeParam); ok {
+		if m.get(q).isNone() {
+			m[q] = a;
+		}
+		return;
+	}
+	val b = types.unalias(a);
+	val all = (ps: List<types.Type>, bs: List<types.Type>) => {
+		for i, x in ps {
+			if i < len(bs) {
+				methodsFit(x, bs[i], m);
+			}
+		}
+	};
+	match typeof(p) {
+		*types.Named => {
+			if val n, ok = b.(*types.Named); ok && (n.origin ?? n) == (p.origin ?? p) {
+				all(p.targs, n.targs);
+			}
+		}
+		*types.Pointer => {
+			if val q, ok = b.(*types.Pointer); ok {
+				methodsFit(p.elem, q.elem, m);
+			}
+		}
+		*types.Slice => {
+			if val q, ok = b.(*types.Slice); ok {
+				methodsFit(p.elem, q.elem, m);
+			}
+		}
+		*types.MapType => {
+			if val q, ok = b.(*types.MapType); ok {
+				all([p.key, p.elem], [q.key, q.elem]);
+			}
+		}
+		*types.Tuple => {
+			if val q, ok = b.(*types.Tuple); ok {
+				all(p.elems, q.elems);
+			}
+		}
+		*types.Array => {
+			if val q, ok = b.(*types.Array); ok {
+				methodsFit(p.elem, q.elem, m);
+				if val Some(n) = p.lenOf {
+					if m.get(n).isNone() {
+						m[n] = match q.lenOf {
+							Some(o) => o,
+							None => &types.ConstArg(value: q.len, typ: types.Int),
+						};
+					}
+				}
+			}
+		}
+		*types.Signature => {
+			if val q, ok = b.(*types.Signature); ok {
+				all(p.params.map(x => x.typ).collect(), q.params.map(x => x.typ).collect());
+				all(p.results.map(x => x.typ).collect(), q.results.map(x => x.typ).collect());
+			}
+		}
+		_ => {}
+	}
+}
+
+// A MethodsStub is a method that a type gets of an interface's default.
+struct MethodsStub {
+	method: *types.Func,
+	helper: *types.Func,
+	targs: List<types.Type>,
+}
+
+// methodsConform gives the type t the defaults of the interface it that it
+// lacks, and says whether it then has all of its methods. t is generic, and
+// self it with its own parameters.
+fn methodsConform(t: *types.Named, it: types.Type, pkg: *types.Package) (List<MethodsStub>, Result<void, string>) {
+	val iface, _ = it.underlying().(*types.Interface);
+	val self_: types.Type = if len(t.tparams) == 0 { t } else { types.instantiate(t, t.tparams.map(p => types.Type(p)).collect()) };
+	val ms = types.methodSet(iface);
+	val ptr = ms.any(m => types.methodFor(self_, m).map(h => h.mut_).unwrap(false));
+	val recv: types.Type = if ptr { &types.Pointer(elem: self_) } else { self_ };
+	var out: List<MethodsStub> = [];
+	for m in ms {
+		if types.methodFor(self_, m).isSome() {
+			continue;
+		}
+		if val Some(d) = methodsDeclaring(it, m.name, 0) {
+			val g = d.origin ?? d;
+			val name = methodsHidden("IfaceDefault", true, [g.obj.name, m.name]);
+			if val Some(o) = g.obj.pkg.andThen(p => p.scope.lookup(name)) {
+				if val h, ok = o.(*types.Func); ok {
+					val sig = &types.Signature(params: m.sig.params, results: m.sig.results, variadic: m.sig.variadic, recv: Some(&types.Var(name: "self", typ: recv, pkg: Some(pkg))));
+					val stub = &types.Func(name: m.name, sig: sig, pkg: Some(pkg), pub_: m.pub_, mut_: ptr);
+					t.methods.push(stub);
+					out.push(MethodsStub(method: stub, helper: h, targs: d.targs.concat([recv])));
+				}
+			}
+		}
+	}
+	return (out, types.implements(recv, it));
+}
+
+// methodsDeclaring is the interface, t or one inside it, whose declaration
+// has the method.
+fn methodsDeclaring(t: types.Type, name: string, depth: int) ?*types.Named {
+	if depth > 16 {
+		return None;
+	}
+	val n, ok = types.unalias(t).(*types.Named);
+	if !ok {
+		return None;
+	}
+	if val u, ok = n.underlying().(*types.Interface); ok {
+		if u.methods.any(m => m.name == name) {
+			return Some(n);
+		}
+		for e in u.embeddeds {
+			if val Some(d) = methodsDeclaring(e, name, depth + 1) {
+				return Some(d);
+			}
+		}
+	}
+	return None;
+}
