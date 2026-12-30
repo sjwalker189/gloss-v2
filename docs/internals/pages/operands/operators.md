@@ -303,12 +303,12 @@ Only a division by a constant zero of a constant is an error of the checker. `n 
 
 ## Comparisons
 
-A comparison gives a truth value, which says nothing of what is compared. So the hint of the whole goes to neither side: the left one gets none, and the right one the type of the left, or none if that is untyped. The compiler does it wrongly for the right side. If the left one is an untyped constant, it hands down the hint of the whole after all. In `if 2 == match n { ... }` it then expects the arms of the match to be of type `bool`, and refuses a program that is right. Turned round the program is accepted:
+A comparison gives a truth value, which says nothing of what is compared. So the hint of the whole goes to neither side: the left one gets none, and the right one the type of the left, or none if that is untyped. If the hint of the whole went to the right side beside an untyped constant, the arms of the match in `if 2 == match n { ... }` would be expected to be of type `bool`:
 
 {{check operands-says}}
 | In `ask` | What the compiler says |
 | --- | --- |
-| `if 2 == match n { 1 => 1, _ => 2 } {}` | `mismatched types untyped int and bool: cannot use untyped int constant as bool value` `cannot use 1 (untyped int constant) as bool value in match arm` `cannot use 2 (untyped int constant) as bool value in match arm` |
+| `if 2 == match n { 1 => 1, _ => 2 } {}` | accepted |
 | `if match n { 1 => 1, _ => 2 } == 2 {}` | accepted |
 
 If the left side is a variant that begins with a dot, or `None`, it waits for the type of the right side. The compiler tells this by the text: the first byte is a `.`, or the whole text is `None`. `(None) == near` does not wait and is refused.

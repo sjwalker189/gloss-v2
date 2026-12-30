@@ -32,6 +32,7 @@ The steps of [chapter 2.7](../resolve/order.md) and [chapter 2.8](../resolve/cir
 | `libraryOnly` | `package PATH is internal to the standard library: use std.text` | `import std.strings;` |
 | `boundTwice` | `NAME imported twice: PATH has the last segment of another import; give one of them as name` | `import std.math as x; import std.text as x;` |
 | `nameTaken` | `NAME imported twice` | `import std.math.{max}; import std.text as max;` |
+| `listedTwice` | `NAME imported twice: leave it out here, and write PACKAGE.NAME` | `import std.math.{max}; import std.slices.{max};` |
 | `noSuch` | `PATH has no NAME` | `import std.math.{Nope};` |
 | `privateName` | `NAME is not pub in PATH` | `import std.json.{Parser};` |
 | `spelled` | `write PACKAGE.NAME, not PACKAGE.WRITTEN` | `import std.math.{pi};` |
@@ -75,6 +76,8 @@ The reason after `noPackage` is the importer's, such as `can't find export data 
 | `argumentKind` | `TEXT is not a constant TYPE, which NAME is` | `struct A<N const int> {} fn f(a: A<true>) {}` |
 | `argumentNegative` | `TEXT is negative: a constant int parameter is 0 or more` | `struct A<N const int> {} const K = -1; fn f(a: A<K>) {}` |
 | `argumentOther` | `NAME is TYPE, and PARAMETER is OTHER` | `struct A<N const int> {} struct C<B const bool> { a: A<B> }` |
+| `nilConstraint` | `a constraint with ~ lists types, and nil is none: take out nil` | `fn f<T ~int \| nil>(a: T) {}` |
+| `onlyNil` | `a union of nil alone holds nothing: name a type` | `type A = nil \| nil;` |
 | `noDefault` | `only the parameters of a declared function can have default values` | `fn f(g: fn(a: int = 1)) {}` |
 | `noBody` | `only a declared interface's methods can have default bodies` | `fn f(a: interface { g() {} }) {}` |
 | `noChannel` | `Gloss has no channel types: use sync.Channel<T>` | `fn f(a: chan int) {}` |
@@ -90,6 +93,11 @@ The reason after `noPackage` is the importer's, such as `can't find export data 
 | --- | --- | --- |
 | `needsType` | `WHAT NAME needs a type: NAME: T` | `fn f(a: int, b) {}` |
 | `needsDefault` | `parameter NAME needs a default value: it follows a parameter with one` | `fn f(a: int = 1, b: int) {}` |
+| `sameTypeParameter` | `duplicate type parameter NAME` | `fn f<T, T>(a: T) {}` |
+| `listsItself` | `NAME's constraint lists NAME: a constraint says which types a parameter may be, and a parameter is none yet` | `fn f<T int \| T>(a: T) {}` |
+| `parameterOfType` | `parameter NAME has the name of a type parameter of the function: give one of them another` | `fn f<T>(T: int) {}` |
+| `sameResult` | `result NAME has the name of a parameter: give one of them another` | `fn f(a: int) (a: int) { 1 }` |
+| `sameResult`, for two results | `result NAME has the name of another result: give one of them another` | `fn f() (a: int, a: int) { panic("") }` |
 | `sameParameter` | `duplicate parameter NAME` | `fn f(a: int, a: int) {}` |
 | `afterRest` | `only the last parameter takes any number of arguments: a parameter after a ...T has nothing left to take` | `fn f(a: ...int, b: int) {}` |
 | `constraintParameter` | `NAME is a type parameter, and can't be a constraint: write the constraint it has` | `fn f<T U, U any>(a: T) {}` |
@@ -101,6 +109,7 @@ The reason after `noPackage` is the importer's, such as `can't find export data 
 | `twoDefaults` | `NAME and OTHER are both @default: an enum has one default variant` | `enum E { @default A, @default B }` |
 | `sameMethod` | `duplicate method NAME` | `interface I { f(); f(); }` |
 | `methodGeneric` | `an interface's method has no type parameters of its own: give them to the interface (interface NAME<PARAMETER>), or write METHOD as a function` | `interface I { fn f<T any>(self, x: T); }` |
+| `fieldAndMethod` | `TYPE has a field and a method named NAME: name one of them otherwise` | `struct A { f: int } impl A { fn f(self) {} }` |
 | `twoMethods` | `TYPE has two methods named NAME` | `struct A {} impl A { fn f(self) {} fn f(self) {} }` |
 | `methodCase` | `TYPE's methods NAME and OTHER differ only in the case of the first letter, and SMALL is pub: name one of them otherwise` | `struct A {} impl A { pub fn f(self) {} fn F(self) {} }` |
 | `memberCase` | `TYPE's field FIELD and method NAME differ only in the case of the first letter, and SMALL is pub: name one of them otherwise` | `struct A { pub f: int } impl A { fn F(self) {} }` |

@@ -67,7 +67,6 @@ gives(place, ps, args):
             TypeParam
         for each type parameter p in a,
                 each once, as one reads:
-                              -- fault 14
             append to edges: from
                 node(p) to q, grows,
                 a, and the place
@@ -161,10 +160,11 @@ There is a circle through `e` if a way leads from its end back to its beginning.
 | `struct A<T> { b: ?*A<int> }` | accepted |
 | `struct A<T> { b: ?*A<List<int>> }` | accepted |
 | `struct Turn<A, B> { x: ?*Turn<B, ?A> }` | `instances without end: B is Option<A> here` |
-| `type P<X> = ?*S<List<X>>; struct S<X> { a: P<X> }` | `instances without end: X is List<X> here`, and the field is lost by [fault 6](../ref/declaration-faults.md) |
+| `type P<X> = ?*S<List<X>>; struct S<X> { a: P<X> }` | `instances without end: X is List<X> here` |
 | `interface I<T> { next() I<List<T>>; }` | `instances without end: T is List<T> here` |
 | `struct A<T, N const int> { x: ?*A<T, N> }` | accepted |
 | `struct A<T> { b: ?*A<fn(T) int> }` | `instances without end: T is fn(T) int here` |
+| `struct A<T> { b: ?*A<struct { a: T }> }` | `instances without end: T is struct { a: T } here` |
 
 In the sixth row the generic alias has a parameter, and is a node like a type. The edges are noted when the alias is read, and before it is replaced. That is why `gives` is called with the alias's own parameters.
 

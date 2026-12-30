@@ -259,7 +259,7 @@ What becomes of those that are accepted:
 - **300** is 44 as a `u8`.
 - **`^x`** is refused by the back end, for the instance with `f64`.
 
-Two faults are not in the table. A comparison hands the hint of the whole to its right side, if the left one is an untyped constant, and so refuses `if 2 == match k { ... } {}`: [the page on operators](operators.md#comparisons) shows it. And one is of a later stage. `~n` passes the checker, as it should, and then the compiler stops with "the unary operator ~ not written yet". `^n` works.
+One fault is not in the table, for it is of a later stage. `~n` passes the checker, as it should, and then the compiler stops with "the unary operator ~ not written yet". `^n` works.
 
 ## How to test your own
 

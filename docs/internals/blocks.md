@@ -298,7 +298,6 @@ is held to is in the last column.
 | `consts-gives` | check | a constant expression, its type, and its value in full, "none", or "refused" and a part of the message | the checker, and the pages' evaluator |
 | `consts-near` | check | a value, and the bits of its nearest `f64` and `f32` | the same, and a program that prints them |
 | `consts-says` | check | a value, and how a message has it | the same |
-| `consts-machine` | check | a value, and how a message has it on a machine that rounds a product and a sum once, and on one that rounds twice | the pages' evaluator for both, and the checker for the machine that it runs on |
 | `consts-default` | check | the untyped types, a constant of each, and its default | the checker's types |
 | `consts-operators` | check | operators, and the kinds of constants on which they are defined | the checker, and the pages' evaluator |
 | `consts-becomes` | check | an untyped type, and the types that its constants can be stored as | the same |
@@ -308,7 +307,6 @@ is held to is in the last column.
 | `consts-computed` | check | declarations, and whether `A` is a constant or computed | the checker |
 | `consts-values` | check | declarations, and the type and the value of `A`, or a message | the checker |
 | `consts-messages` | check | a sample, the message with words in capitals, one text for a word that is there twice, and its place | the checker, with every message about 12,000 made expressions |
-| `consts-faults` | check | an expression, its value by the pages, and what the compiler does wrongly | a program that is compiled and run: it fails when the compiler is corrected |
 | `consts-steps` | fence | constant expressions, one on a line, and the operand of each of their parts | the pages' evaluator, which is held to the checker |
 | `operands-faults` | check | a program, what the compiler says of it, and what is right | the compiler's checker; and the pages' pseudocode, with the changes of `running/operands/faults.txt` for the second column and without them for the third |
 | `operands-gives` | check | an expression in the function `ask` of `running/operands.gl`, the type that is expected or nothing, and what the record has: the columns Mode, Type, Value and Conversion | the compiler's checker, and the pages' pseudocode, which is run |
@@ -319,8 +317,6 @@ is held to is in the last column.
 | `resolvepage-gives` | check | a package, with ` -- ` between its files, and what comes of it: lines as `{{dump declared}}` has them, and all that is said, or "accepted" | the checker, and the steps of chapters 2.7 and 2.8, which have to agree |
 | `resolvepage-messages` | check | the short name of a message, the message with its words in capitals to be filled in, and a sample | the checker; the packages made at random bring no message that is not there |
 | `resolvepage-binds` | check | a file, a name, and what the file's imports give it | the checker, and the steps of the page |
-| `resolvepage-faults` | check | the number of a fault, a package, and a part of what the compiler and what the steps say or have of it, or "accepted" | `glossc` run by itself, and the steps; with the one fault they have to give what the checker gives. Every number has a row |
-| `resolvepage-ends` | check | a package on which the compiler does not come back, and a part of what the steps say or have | the steps |
 | `resolvepage-held` | check | a package, a generic type of it, and the type parameters that it holds by value | the steps |
 | `resolvepage-boxed` | check | a program or package of the tree, and its boxed variants | the checker, for the whole library and the programs that test the compiler |
 | `resolveplaces-table` | check | a directory of the page's example, an import written there, and the import path | `gloss list`, and the steps of the page |

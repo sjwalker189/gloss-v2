@@ -9,7 +9,7 @@ search: How the Gloss checker works out structs, enums, interfaces, aliases, new
 
 Each line comes from one object. This page has the steps from a declaration to such an object, for every kind. They use [`typeOf`](written.md) for each type that is written. The steps are called [when the type's turn has come](order.md#the-order).
 
-"Say `sameField` at `n`" means [the message of that name](../ref/declaration-messages.md) at the first byte of `n`. If `n` is a declaration, such as a method `m`, a variant `v` or a parameter with a name, that is the first byte of its *name*, and not of the `pub`, the `fn` or the `@default` before it. If it is a type, it is the first byte of the type. Where a message has two names, the one that is being declared stands first, and the older one second. A comment such as `-- fault 11` marks a place where the compiler does otherwise, and is wrong: see [the table of faults](../ref/declaration-faults.md).
+"Say `sameField` at `n`" means [the message of that name](../ref/declaration-messages.md) at the first byte of `n`. If `n` is a declaration, such as a method `m`, a variant `v` or a parameter with a name, that is the first byte of its *name*, and not of the `pub`, the `fn` or the `@default` before it. If it is a type, it is the first byte of the type. Where a message has two names, the one that is being declared stands first, and the older one second.
 
 ```pseudo | What the declared type T is made of, by its declaration d. s is T.scope, the scope of its parameters.
 made(T, d, s):
@@ -46,7 +46,9 @@ generics(outer, d, T):
         o <- a TypeParam with p's name,
             the index i and the
             constraint any
-        insert o in s
+        insert o in s, or say
+            sameTypeParameter at p if the
+            name is there
         append o to made
     if T is a Named:
         T.tparams <- made
@@ -76,14 +78,27 @@ generics(outer, d, T):
         p's constOf <- const
     if T is an Alias:
         T.tparams <- made
+    when all types are worked out:
+        bounds(made)
     return s
+
+bounds(ps):
+    for each p of ps:
+        follow p to each parameter that
+            its constraint lists, and to
+            those that theirs list
+        if that comes back to p:
+            say listsItself at p
+            p's constraint <- any
 ```
 
 A parameter without a constraint has that of the next one that has one, so the loop goes backwards. All names are there before the first constraint is read, since a constraint may mention any of them, and `T` itself: `struct Tree<K Ordered<K>>` or `struct Node<T Linked<Node<T>>>`. This is why `T.tparams` is set so early. For an alias it is set late, and a mention of it in its own constraint is [refused](written.md#names).
 
 A constraint that is only the name of another parameter would send `underlying` from one to the next, and `<T U, U T>` in a circle. The compiler refuses every such constraint, although `<T U, U any>` would have an end.
 
-"Insert" means that a name which is there already stays. So if two parameters have one name, the second cannot be found by it. Neither these steps nor the compiler say so, and they should. An alias, a function and an [`impl`](#methods) then have only the first of the two as a parameter, for they take them from the scope, by their numbers. A struct has both.
+"Insert" means that a name which is there already stays. So if two parameters have one name, the second cannot be found by it, and that is an error. An alias, a function and an [`impl`](#methods) then have only the first of the two as a parameter, for they take them from the scope, by their numbers. A struct has both.
+
+What a constraint *lists* are [[its terms and the members of its unions => 2.5]]. A parameter may stand there, `<U int | T, T>`, but not so that it leads back to itself: `<T int | T>` says that a `T` may be whatever a `T` may be. What an interface lists is known when the types have been worked out, so the question has to wait until then. For a function it does not wait.
 
 {{check resolvepage-gives}}
 | A package | What comes of it |
@@ -114,7 +129,6 @@ fields(d, s):
                 say sameField at n
             else if d is declared with a
                     name, n is not "_",
-                              -- fault 11
                     and a field g
                     differs from n only in
                     the case of the first
@@ -219,8 +233,11 @@ signature(d, outer, self):
             and the mark hasDefault if p
             has a default value
         if the name is not "_", and one
-                before has it:
+                before has it, or self:
             say sameParameter at p's name
+        else if one of g's type
+                parameters has it:
+            say parameterOfType at p
         append v to group
         if p has a type t:
             u <- typeOf(t, s)
@@ -239,6 +256,12 @@ signature(d, outer, self):
         g.results <- one of the type self
     else:
         g.results <- results(d, s)
+        for each result with a name but
+                "_" that another result
+                before it, a parameter,
+                self or a type parameter
+                of g has:
+            say sameResult at the name
     return g
 ```
 
@@ -263,18 +286,18 @@ impl(d):
     A <- the arguments of H
     base <- the declared type that H's
         name has in f, if it is one
-                              -- fault 12
     if W has as many parameters as A, each
             without a constraint, and A is
             just their names, in order:
         W <- nothing
+        all of A are fresh, see below
     s <- generics(f, W, nothing), or a new
         scope in f if W is empty
     ps <- the parameters in s, by their
         numbers
     fresh <- each argument a of A that is
         one word, and that lookupParent(
-        s, a) does not find
+        s, a) does not find, or all of A
     if base is of this package,
             and W is empty,
             and A is empty, or has as many
@@ -285,7 +308,7 @@ impl(d):
         extend(base, d, H, fresh, ps, s)
 ```
 
-`impl<T> Box<T>` and `impl Box<T>` are the same by the first test. An argument that is an expression, as in `impl Vec<3>`, is not fresh, so that block is about the `Vec` of this one number. That an argument is "fresh" if no scope knows it is the compiler's way to tell a new name from a type. It goes wrong if the package has a type `T`: [[then `impl<T> Box<T>` is about the `Box` of this one type => 2.2]].
+`impl<T> Box<T>` and `impl Box<T>` are the same by the first test. An argument that is an expression, as in `impl Vec<3>`, is not fresh, so that block is about the `Vec` of this one number. An argument is "fresh" if no scope knows it: that tells a new name from a type. If the package has a type `T`, `impl Box<T>` is about the `Box` of this one type. In `impl<T> Box<T>` the block has declared the `T` itself, and it is about every `Box`, whatever else is called `T`.
 
 ```pseudo | A block for a type of this package. Self and the parameters go into s.
 own(T, d, H, A, s):
@@ -318,8 +341,15 @@ method(T, m, s, self):
             the small one is pub:
         say methodCase at m
         return
-    if T is a struct with such a field,
-            and the small one is pub:
+    if T is a struct with a field of this
+            name, and both are pub or
+            neither is:
+        say fieldAndMethod at m
+        return
+    if T is a struct with a field that
+            differs in the case of the
+            first letter, and the small
+            one is pub:
         say memberCase at m
         return
     append to T's methods a Func with m's
@@ -406,9 +436,11 @@ The last step is [[chapter 2.17's => 2.17]] as well. It can only be done when ev
 | `struct Box<T> { x: T } impl Box<int> { fn sum(self) int { self.x } }` | `extension sum (self: Box<int>) int` |
 | `struct Two<A, B> { a: A, b: B } impl<X> Two<X, X> { fn first(self) X { self.a } }` | `extension first <X any>(self: Two<X, X>) X` |
 | `struct S {} type R = S; impl R { fn f(self) {} }` | `extension f (self: R)` |
+| `struct Vec<N const int> { x: Array<int, N> } impl Vec<3> { fn d(self) {} }` | `extension d (self: Vec<3>)` |
+| `struct T {} struct Box<U> { x: U } impl<T> Box<T> { fn get(self) T { self.x } }` | `method Box.get self () U` |
 | `struct S { pub side: int } impl S { fn Side(self) {} fn side(self) {} }` | `S's field side and method Side differ only in the case of the first letter, and side is pub: name one of them otherwise` `method S.side self ()` |
 
-The fourth row is a trap: an alias is not the type "as it was declared", so `f` is an extension method. It can be called, but it is [[no method of an interface => 2.5]]. In the last row a field and a method have the same name, and nobody minds: `s.side` is the field, and [[the method cannot be reached => 2.5]].
+The fourth row is a trap: an alias is not the type "as it was declared", so `f` is an extension method. It can be called, but it is [[no method of an interface => 2.5]]. In the last row a `pub` field and a private method have the same name, and nobody minds: `s.side` is the field, and [[the method cannot be reached => 2.5]].
 
 ## What to leave out at first
 
@@ -418,4 +450,4 @@ Without constant parameters `generics` loses its middle, and [`constArgument`](w
 
 Write out what your version has for each name of a package, in lines like those at the top of this page, and compare it with what the released compiler has for the same package. For `pub` names that is in the [[export data]].
 
-The site's check does so with every package of the library, of the user interface and of the compiler's front end: about 5,000 fields, 3,000 functions and 3,000 methods. Correct programs do not test the messages. So it also makes 1,500 packages at random, in which eight types, a few functions and their methods are declared with every mistake of the [table](../ref/declaration-messages.md), and compares the lines and all that is said. A list of small packages has one for each rule, and says of each whether the compiler does as the steps do.
+The site's check does so with every package of the library, of the user interface and of the compiler's front end: about 5,000 fields, 3,000 functions and 3,000 methods. Correct programs do not test the messages. So it also makes 1,500 packages at random, in which eight types, a few functions and their methods are declared with every mistake of the [table](../ref/declaration-messages.md), and compares the lines and all that is said. A list of small packages has one for each rule.

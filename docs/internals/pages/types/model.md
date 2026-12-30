@@ -29,7 +29,7 @@ There are sixteen kinds. `List`, `Map` and `Array` have kinds of their own, beca
 | `Signature` | `tparams: List<*TypeParam>`, `params: List<*Var>`, `results: List<*Var>`, `variadic: bool`, `recv: ?*Var`, `given: ?*Subst` | a function or a method |
 | `Tuple` | `elems: List<Type>` | `(int, string)` |
 | `Struct` | `fields: List<*Var>` | the fields of a struct, in order |
-| `Enum` | `variants: List<*Variant>` | the variants of an enum, in order |
+| `Enum` | `variants: List<*Variant>`, `decl: ?*Enum` | the variants of an enum, in order. `decl` is there in what an instance of a generic enum is made of, and leads to the enum [as it was declared](../relations/identical.md#the-rule) |
 | `Union` | `members: List<Type>`, `hasNil: bool`, `pkg: ?*Package` | `int` or `string` or `nil`. `nil` is no member. `pkg` is the package that wrote the union, which is needed when [[unions become structs => 3.2]] |
 | `Interface` | `methods: List<*Func>`, `embeddeds: List<Type>`, `terms: List<Term>`, `comparable: bool` | an interface: its own methods, the interfaces written in it, the types that it lists as a [[constraint]], and whether it asks for `==` |
 | `Named` | `obj: *TypeName`, `under: ?Type`, `methods: List<*Func>`, `tparams: List<*TypeParam>`, `targs: List<Type>`, `origin: ?*Named` | [a type with a name](named.md) |
