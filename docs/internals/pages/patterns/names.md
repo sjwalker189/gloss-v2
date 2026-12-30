@@ -152,17 +152,31 @@ typeIn2(p, t):
         error(p, "type for a value",
             code(p), local(t), code(p))
     else:
-        ms <- under(t).members
-        x <- first(a for a in written(p)
-            if a /= none and a
-                /= basic(Invalid)
-            and not any(identical(m, a)
-                for m in ms))
-        if x /= none:
-            errorOnce(p,
-                "not one of them",
-                local(x), local(t))
+        outside(p, t)
+
+outside(p, t):
+    ms <- under(t).members
+    x <- first(a for a in written(p)
+        if a /= none
+        and a /= basic(Invalid)
+        and not any(identical(m, a)
+            for m in ms))
+    if x /= none:
+        errorOnce(p, "not one of them",
+            local(x), local(t))
+
+namesUnion(p):
+    if p is VariantPat
+            and not namesType(p)
+            or p is not VariantPat,
+                BindPat:
+        return false
+    a <- typeIn(p)
+    return a /= none
+        and unalias(a) is Union
 ```
+
+`outside` reports a type that the union does not have, of those that are [written](match.md#a-match-on-the-type) at `p`. The name of a union, `type Small = int | string`, stands for its types as an arm, as if they had been written there.
 
 ## A variant
 
@@ -477,6 +491,7 @@ A whole arm is a type. What is none is reported, and what is one gives the arm i
 onlyTypes(p, t):
     for q in alternatives([p]):
         memberOf(q, t)
+        if namesUnion(q): outside(q, t)
         if q is LiteralPat, TuplePat
                 or ListPat:
             if code(q) /= "nil":
@@ -508,7 +523,7 @@ memberOf(p, t):
         return first(m for m in ms
             if builtAs(m, p.path[0]))
     a <- typeIn(p)
-    if a = none or a is Union:
+    if a = none or unalias(a) is Union:
         return none
     m <- first(m for m in ms
         if identical(m, a)
@@ -543,10 +558,10 @@ namesType(p):
 | In `ask` | What the checker says |
 | --- | --- |
 | `match value { int => {}, string => {}, List => {}, nil => {} }` | accepted |
-| `match value { int => {}, 3 => {}, _ => {} }` | `a match on int \| string \| List<int> \| nil has type arms, and 3 is a value: match the type, and test the value in its arm` |
-| `match value { int => {}, other => {} }` | `a match on int \| string \| List<int> \| nil has type arms, and other is no type: write _ for the others (the value keeps its name)` |
-| `match value { int => {}, .string => {}, _ => {} }` | `a match on int \| string \| List<int> \| nil has type arms: write string, not .string` |
-| `match value { f64 => {}, _ => {} }` | `f64 is not one of the types of int \| string \| List<int> \| nil` |
+| `match value { int => {}, 3 => {}, _ => {} }` | `a match on Value has type arms, and 3 is a value: match the type, and test the value in its arm` |
+| `match value { int => {}, other => {} }` | `a match on Value has type arms, and other is no type: write _ for the others (the value keeps its name)` |
+| `match value { int => {}, .string => {}, _ => {} }` | `a match on Value has type arms: write string, not .string` |
+| `match value { f64 => {}, _ => {} }` | `f64 is not one of the types of Value` |
 | `match part { Some(Light.Red) => {}, Some(1) => {}, _ => {} }` | accepted |
 | `match part { Some(int) => {}, _ => {} }` | `int is a type, which only a whole arm tests for: name the value here, and match on it` |
 

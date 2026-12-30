@@ -195,10 +195,11 @@ written(p):
     if a = none:
         error(p, "no type", code(p))
         return []
-    if a is not Union: return [a]
-    if a.hasNil:
-        return a.members + [none]
-    return a.members
+    u <- unalias(a)
+    if u is not Union: return [a]
+    if u.hasNil:
+        return u.members + [none]
+    return u.members
 ```
 
 ```pseudo | The type of the value that a, a type in the arm p, stands for.
@@ -243,7 +244,7 @@ meantBy(a, p, ms, t):
 | --- | --- |
 | `match typeof(value) { int => {}, string => {}, List<int> => {}, nil => {} }` | accepted |
 | `match typeof(value) { int \| string => {}, nil => {} }` | `match typeof(value) is not exhaustive: missing case List<int>` |
-| `match typeof(value) { int => {}, f64 => {}, _ => {} }` | `f64 is not one of the types of int \| string \| List<int> \| nil` |
+| `match typeof(value) { int => {}, f64 => {}, _ => {} }` | `f64 is not one of the types of Value` |
 | `match typeof(thing) { int => {}, string => {} }` | `match typeof(thing) needs a _ arm: any has any number of types` |
 | `match typeof(thing) { int if yes => {}, _ => {} }` | `an arm of match typeof(x) has no guard when x is an interface or of a type parameter: test the condition in the arm` |
 | `match typeof(word) { string => {}, _ => {} }` | `typeof(word): string is not a union, interface or type parameter value` |

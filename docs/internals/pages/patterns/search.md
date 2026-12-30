@@ -286,7 +286,7 @@ uncovered(t, ps):
     got <- []
     for p in alternatives(ps):
         a <- none
-        if p is TypePat:
+        if p is TypePat or namesUnion(p):
             got <- got + written(p)
         else if code(p) = "nil":
             append none to got

@@ -110,7 +110,7 @@ everyType(p, x, t):
 | `match fault { 1 => {}, _ => {} }` | `cannot use 1 (untyped int constant) as error value in pattern: int does not implement error: missing method error` |
 | `match num { 1 => {}, 1.5 => {}, _ => {} }` | `cannot use 1.5 (untyped float constant) as N value in pattern: N may be int` |
 | `match one { 1 => {}, _ => {} }` | `cannot use 1 (untyped int constant) as T value in pattern: T may be any type` |
-| `match best { nil => {}, _ => {} }` | `cannot use nil (untyped nil constant) as Option<int> value in pattern: nil is not a value of Option<int>` |
+| `match best { nil => {}, _ => {} }` | accepted |
 | `match part { Some(1.5) => {}, _ => {} }` | `cannot use 1.5 (untyped float constant) as Light \| int value in pattern` |
 
 ## Constants with a name
@@ -176,7 +176,8 @@ A [[computed constant => 2.9]], `const Home = home()`, has a value that the comp
 {{check patterns-says}}
 | In `ask` | What the checker says |
 | --- | --- |
-| `match n { Limit => {}, u8.Max => {}, _ => {} }` | accepted |
+| `match small { Limit => {}, u8.Max => {}, _ => {} }` | accepted |
+| `match n { u8.Max => {}, _ => {} }` | `cannot use u8.Max (constant of type u8) as int value in pattern` |
 | `match small { Limit => {}, i8.Min => {}, _ => {} }` | `cannot use i8.Min (constant of type i8) as u8 value in pattern` |
 | `match n { Home => {}, _ => {} }` | `Home has type Point, and the value matched has type int` |
 | `match point { Home => {}, _ => {} }` | accepted |
