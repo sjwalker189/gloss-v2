@@ -671,7 +671,8 @@ it says; each is an error now, or does what docs/reference.md says.
 - New: right programs that were refused. `[10, 20][i] * 2`;
   `transmute(struct { a: i32; b: i32 }) x`; `>` and `>>` in the brackets of
   a constant argument, `Array<int, min(n >> 1, 8)>`; `if f(loop { break 1;
-  }) {}`; variables named `map` and `chan` in parentheses; and a string with
+  }) {}` and `if match a { 1 => loop { break true; }, _ => false } {}`;
+  variables named `map` and `chan` in parentheses; and a string with
   a line that starts with `#cgo_`.
 - New: an enum's static functions can be called, `Colour.parse(s)`. A
   default value of a generic struct's field may be `Some(3)`, which has
