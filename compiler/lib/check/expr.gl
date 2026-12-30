@@ -457,7 +457,7 @@ impl Checker {
 				if types.isCollectionName(o) {
 					return typeOperand(must(types.universeScope().lookup(o.name)).objType());
 				}
-				return typeOperand(o.objType());
+				return typeOperand(sameGeneric(o.objType()));
 			}
 			*types.Func => {
 				return Operand(mode: Mode.Value, typ: o.sig, val: None, obj: Some<types.Object>(o), readonly: true, inParam: false);
@@ -1149,6 +1149,10 @@ impl Checker {
 			if val u, ok = m.underlying().(*types.Union); ok {
 				if val Some(i) = constMember(u, x.typ, v) {
 					b = basicOf(u.members[i]);
+				} else if basicOf(types.defaultType(x.typ)).map(d => fits(v, d).isOk()).unwrap(false) {
+					// (One too large for its own type is said to be that.)
+					self.errorTok(o, `mismatched types ${x.typ.string()} and ${t.string()}: none of its types can hold ${v.string()}`);
+					return false;
 				}
 			}
 			if val Some(b) = b ?? basicOf(types.defaultType(x.typ)) {
@@ -1237,8 +1241,8 @@ impl Checker {
 		self.inCallee = false;
 		val x = self.expr(must(base), None);
 		self.inCallee = calleeHere;
-		if !x.isValid() || self.noOperand(x, must(base)) {
-			return invalid();
+		if !x.isValid() || self.noOperand(x, must(base)) || x.typ == types.Invalid {
+			return invalid(); // (reported)
 		}
 		if x.mode == Mode.TypeExpr {
 			self.error(i.syntax(), "Gloss writes type arguments in <>");
@@ -1359,8 +1363,8 @@ impl Checker {
 			self.error(s.syntax(), `${strings.trimSpace(s.syntax().text())} does not say where the slice ends: write x[lo:hi:max]`);
 			return invalid();
 		}
-		if !x.isValid() {
-			return x;
+		if !x.isValid() || x.typ == types.Invalid {
+			return invalid(); // (reported)
 		}
 		if val Some(m) = s.max() {
 			if isString(x.typ) {
@@ -1434,8 +1438,8 @@ impl Checker {
 		self.inCallee = false;
 		var x = self.expr(must(base), None);
 		self.inCallee = calleeHere;
-		if !x.isValid() || x.mode != Mode.PkgMode && self.noOperand(x, must(base)) {
-			return invalid();
+		if !x.isValid() || x.mode != Mode.PkgMode && (self.noOperand(x, must(base)) || x.typ == types.Invalid) {
+			return invalid(); // (reported)
 		}
 		// (1 << 70).toString(): a constant's method is its default
 		// type's, which it must fit.
@@ -1503,6 +1507,9 @@ impl Checker {
 			}
 		}
 		if x.mode == Mode.TypeExpr {
+			if self.aliasArgs(must(base).syntax(), x.typ) {
+				return invalid();
+			}
 			// i8.Max, f64.SmallestNonzero: a numeric type's constants.
 			if val b, ok = types.unalias(x.typ).(*types.Basic); ok {
 				if val Some(v) = basicConst(b, name) {
@@ -1705,6 +1712,18 @@ impl Checker {
 		}
 	}
 
+	// aliasArgs reports a generic alias t named at at without type
+	// arguments where its own type is wanted: nothing infers them. (List,
+	// Map and Array have errors of their own.)
+	fn aliasArgs(&self, at: cst.Node, t: types.Type) bool {
+		if val al, ok = t.(*types.Alias); ok && len(al.tparams) > 0 && !types.isCollectionName(al.obj) {
+			val name = strings.trimSpace(at.text());
+			self.error(at, `${name} needs type arguments: ${name}<${strings.join(al.tparams.map(tp => tp.obj.name).collect(), ", ")}>`);
+			return true;
+		}
+		return false;
+	}
+
 	// notVariable reports whether a receiver isn't a variable a mut fn
 	// could change: a call's result, a map's element.
 	fn notVariable(&self, base: ast.Expr, x: Operand) bool {
@@ -1729,7 +1748,15 @@ impl Checker {
 			PkgMode => self.error(e.syntax(), `use of package ${text} without a selector`),
 			BuiltinMode => self.error(e.syntax(), `${text} must be called`),
 			NoValue => self.error(e.syntax(), `${text} has no value`),
-			_ => return false,
+			_ => {
+				if val Some(o) = x.obj {
+					if val _, isSet = o.(*types.OverloadSet); isSet {
+						self.error(e.syntax(), `${text} must be called`);
+						return true;
+					}
+				}
+				return false;
+			},
 		}
 		return true;
 	}
@@ -1919,7 +1946,7 @@ impl Checker {
 	fn variantAt(&self, n: cst.Node, enumType: types.Type, v: *types.Variant) Operand {
 		if val Some(p) = self.opaqueOf(enumType) {
 			self.error(n, self.opaqueMsg(enumType, p, `its variant ${v.name} can't be named here`));
-			return value(enumType);
+			return if self.inCallee { invalid() } else { value(enumType) };
 		}
 		val x = self.variantValue(enumType, v);
 		if x.isValid() {
@@ -1973,6 +2000,25 @@ impl Checker {
 		val sig = &types.Signature(tparams: tparams, params: params, results: [&types.Var(name: "", typ: enumType)]);
 		return Operand(mode: Mode.Value, typ: sig, val: None, obj: None, readonly: true, inParam: false);
 	}
+}
+
+// sameGeneric is the generic type that t, a generic alias named without
+// type arguments, is another name for: Box for type Same<T> = Box<T>. Any
+// other type is itself.
+fn sameGeneric(t: types.Type) types.Type {
+	if val al, ok = t.(*types.Alias); ok && len(al.tparams) > 0 {
+		if val n, ok = types.unalias(al.rhs).(*types.Named); ok && len(n.targs) == len(al.tparams) {
+			if val Some(g) = n.origin {
+				for i, tp in al.tparams {
+					if n.targs[i] != types.Type(tp) || !types.identical(tp.constraint, g.tparams[i].constraint) {
+						return t;
+					}
+				}
+				return g;
+			}
+		}
+	}
+	return t;
 }
 
 fn basicOf(t: types.Type) ?*types.Basic {
