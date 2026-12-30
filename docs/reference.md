@@ -1324,6 +1324,13 @@ hold that were never set ([Zero values](#zero-values)). An index outside
 the list panics. `len(xs)` is the number of elements. `xs.push(v)` appends
 through a variable, and `append(xs, v...)` returns the longer list.
 
+A list that `pop`, `removeAt`, `remove`, `removeRange`, `retain`,
+`compactBy` or `clear` makes shorter keeps its storage, and gives up the
+places at its end. Another list over the same storage reads a zero value
+there, or, if the elements have none, one of the elements that the list
+has or had. That element stays in memory with the storage: `xs = []` lets
+go of both.
+
 Lists are not compared with `==`, but for a list against `nil`;
 `matches(a, b)` compares them element by element.
 

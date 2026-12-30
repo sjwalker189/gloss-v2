@@ -961,6 +961,10 @@ that it leaves without one is not affected by the first three.
   value: `first<*int>` is an error if `first` returns `T()` for an empty
   list. Return a `?T`. `val v, ok = m[k]` with `v` read where `ok` is true
   makes nothing.
+- **A list that gets shorter** (`pop`, `removeAt`, `removeRange`, `retain`,
+  `compactBy`, `clear`) leaves an element, and no pointer to nothing, in
+  the places that it gives up, for a second list that still has them. What
+  has a zero value leaves that, as before.
 - **These panic now.** `xs[:n]` with `n` beyond `len(xs)`, where the
   elements have no zero value, and in a generic function where they are
   of a type parameter's type: append instead of slicing up to the capacity.
