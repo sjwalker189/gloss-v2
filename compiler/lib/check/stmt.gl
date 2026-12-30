@@ -105,6 +105,11 @@ impl Checker {
 						self.scope = f.scope;
 						if val Some(obj) = o {
 							if val v, ok = obj.(*types.Var); ok {
+								if len(d.values()) == 0 && !types.isRuntimeLayer(self.pkg.path) {
+									if val Some(tok) = d.names().find(n => n.text() == name) {
+										self.varNeedsValue(tok, v.typ);
+									}
+								}
 								if v.typ == types.Invalid {
 									self.resolvePackageVar(v);
 								} else if !self.resolving[v] {
@@ -301,6 +306,7 @@ impl Checker {
 			var tt = x.typ;
 			if val _, isTuple = x.typ.(*types.Tuple); !isTuple && commaOk(e) && x.isValid() {
 				tt = &types.Tuple(elems: [x.typ, types.Bool]);
+				self.assignsFound("the first of the two variables", e.syntax(), x.typ);
 			}
 			self.multiTypes[key] = tt;
 			t = Some(tt);
@@ -408,7 +414,9 @@ impl Checker {
 				if p.isVariadic() {
 					self.error(dv.syntax(), "a variadic parameter can't have a default value");
 				} else if i < len(sig.params) {
+					self.inDefault = true;
 					val x = self.valueExpr(dv, Some(sig.params[i].typ));
+					self.inDefault = false;
 					// A default that isn't a constant is evaluated by each call
 					// that leaves it out; other packages call a function the
 					// package exports for it (unified), which a generic
@@ -441,11 +449,9 @@ impl Checker {
 		for r in sig.results {
 			if r.name != "" && r.name != "_" {
 				sc.insert(r);
-				if types.hasNoZero(r.typ) {
-					self.errorAt(self.file.unwrap(self.files[0]), d.syntax().start(), `named result ${r.name}: ${r.typ.string()} has no zero value`);
-				}
 			}
 		}
+		self.resultsNeedValues(sig.results, d.syntax());
 		val saved = self.fctx;
 		val savedLocals = self.locals;
 		val savedConsts = self.localConsts;
@@ -759,12 +765,15 @@ impl Checker {
 			}
 			// var a, b = f(): the call's results.
 			var multi: List<types.Type>;
+			var found = false; // v, ok = m[k]
+			var pair: List<*types.Var>;
 			if len(values) == 1 && t == types.Invalid {
 				val x = self.valueExpr(values[0], None);
 				if val tup, ok = x.typ.(*types.Tuple); ok {
 					multi = tup.elems;
 				} else if commaOk(values[0]) && x.isValid() {
 					multi = [x.typ, types.Bool];
+					found = true;
 				}
 			}
 			for i, n in names {
@@ -784,9 +793,17 @@ impl Checker {
 				self.scope.elems[n.text()] = lv; // (hiding one of its name)
 				self.recordDef(n, lv);
 				self.locals.push((lv, n));
-				if len(values) == 0 && needsAssignment(vt) {
-					self.unassigned.push(lv);
+				pair.push(lv);
+				if len(values) == 0 {
+					if needsAssignment(vt) {
+						self.unassigned.push(lv);
+					} else {
+						self.varNeedsValue(n, vt);
+					}
 				}
+			}
+			if found {
+				self.asserted(pair[0], pair.get(1), values[0]);
 			}
 			return;
 		}
@@ -807,10 +824,8 @@ impl Checker {
 				}
 			} else if isNone(vd.typ()) {
 				self.errorTok(n, `${n.text()} needs a type or a value`);
-			} else if types.hasNoZero(t) {
-				self.errorTok(n, self.noZeroMsg(t, `give ${n.text()} a value`));
-			} else if val Some(p) = self.holdsOpaque(t) {
-				self.errorTok(n, `${n.text()} needs a value: ` + self.opaqueMsg(t, p, "it has no zero value here"));
+			} else if !needsAssignment(t) {
+				self.varNeedsValue(n, t);
 			}
 			val lv = &types.Var(name: n.text(), typ: t, pkg: Some(self.pkg), pos: self.posOf(n), isVal: isConst);
 			self.hidesPackage(n);
@@ -932,15 +947,19 @@ impl Checker {
 			}
 		}
 		var declared: List<types.Type>;
+		var found = false; // val v, ok = m[k]
 		var constVals: List<?constant.Value>;
 		if len(values) == 1 && len(targets) > 1 {
 			// val a, b = f(): a tuple, or a call with several results.
+			self.foundAt = values[0].syntax().end();
 			val x = self.valueExpr(values[0], None);
+			self.foundAt = 0;
 			if val t, ok = x.typ.(*types.Tuple); ok && len(t.elems) == len(targets) {
 				declared = t.elems;
 			} else if len(targets) == 2 && x.isValid() && commaOk(values[0]) {
 				// v, ok = m[k], x.(T), <-ch
 				declared = [x.typ, types.Bool];
+				found = true;
 			} else if x.isValid() {
 				self.error(values[0].syntax(), `assignment mismatch: ${len(targets)} variables but ${values[0].syntax().text()} is one value`);
 			}
@@ -976,6 +995,7 @@ impl Checker {
 		}
 		// Names are declared after the values are checked: val x = x + 1
 		// refers to the outer x.
+		var pair: List<*types.Var>;
 		for i, t in targets {
 			if val ast.Expr.Name(n) = t {
 				if val Some(tok) = n.name() {
@@ -1011,11 +1031,17 @@ impl Checker {
 						self.scope.elems[tok.text()] = dv;
 						self.recordDef(tok, dv);
 						self.locals.push((dv, tok));
+						if i == len(pair) {
+							pair.push(dv);
+						}
 					}
 				}
 			} else {
 				self.error(t.syntax(), `cannot declare ${t.syntax().text()}`);
 			}
+		}
+		if found && len(pair) > 0 {
+			self.asserted(pair[0], pair.get(1), values[0]);
 		}
 	}
 
@@ -1088,6 +1114,9 @@ impl Checker {
 						}
 					}
 				}
+			}
+			if commaOk(values[0]) && x.isValid() {
+				self.assignsFound(strings.trimSpace(targets[0].syntax().text()), targets[0].syntax(), x.typ);
 			}
 			for t in targets {
 				self.assignEffects(t);
@@ -2017,14 +2046,6 @@ impl Checker {
 			return "variable of type " + x.typ.string();
 		}
 		return "value of type " + x.typ.string();
-	}
-
-	// noZeroMsg says t has no zero value, and what to do.
-	fn noZeroMsg(&self, t: types.Type, fix: string) string {
-		if types.isPointer(t) {
-			return `${self.localString(t)} has no zero value: ${fix}`;
-		}
-		return `${self.localString(t)} has no zero value (it holds a pointer): ${fix}`;
 	}
 
 	// cannotUse returns the error for assigning x (at) to a variable of

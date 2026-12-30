@@ -621,42 +621,142 @@ pub fn typeSetMembers(c: Type) List<Type> {
 	return nil;
 }
 
-// hasNoZero reports whether t has no zero value: it is a pointer, or holds
-// one by value (a field, an array's or a tuple's element). Outside the packages
-// ported from Go, a pointer is never nil.
+// hasNoZero reports whether t has no zero value (noZeroPart). Outside the
+// packages ported from Go, a pointer is never nil.
 pub fn hasNoZero(t: Type) bool {
-	return hasNoZeroDepth(t, 0);
+	return !NilPointers && noZeroPart(t, nil).isSome();
 }
 
-fn hasNoZeroDepth(t: Type, depth: int) bool {
-	if depth > 10 || NilPointers {
-		return false;
-	}
-	// A type of a package ported from Go has its zero value.
-	if val n, ok = unalias(t).(*Named); ok {
-		if val Some(p) = n.obj.pkg {
-			if isLegacyPkg(p.path) || !p.gloss {
-				return false;
-			}
-		}
-	}
-	{
+// noZeroPart returns the part of t that keeps it from having a zero value,
+// t itself or what it holds in place (a field, an array's or a tuple's
+// element, what an enum's first variant holds): a pointer, a Result, a
+// union without nil, or another package's opaque type, whose values only
+// that package makes. A type parameter that may be such a type is no part
+// of it, and is added to params, unless that is nil: whether t has a zero
+// value depends on its argument.
+pub fn noZeroPart(t: Type, params: ?*List<*TypeParam>) ?Type {
+	if !isTypeParam(t) {
 		val u = t.underlying();
 		match typeof(u) {
-			*Pointer => {
-				return true;
-			}
-			*Struct => {
-				return u.fields.any(f => hasNoZeroDepth(f.typ, depth + 1));
-			}
-			*Array => {
-				return u.len > 0 && hasNoZeroDepth(u.elem, depth + 1);
-			}
-			*Tuple => {
-				return u.elems.any(e => hasNoZeroDepth(e, depth + 1));
+			// (Most types, without the walk's list.)
+			*Basic | *Slice | *MapType | *Signature | *Chan | *Interface => {
+				if val n, ok = unalias(t).(*Named); ok && opaqueElsewhere(n) {
+					return Some(t);
+				}
+				return None;
 			}
 			_ => {},
 		}
+	}
+	var w = ZeroWalk(seen: nil, params: params);
+	return w.part(t);
+}
+
+// A ZeroWalk is noZeroPart's way through the types t is made of.
+struct ZeroWalk {
+	seen: List<*Named>, // those it was in, which it enters once
+	params: ?*List<*TypeParam>,
+}
+
+// zeroWalkMax is how many different types the walk enters. (One without
+// end, struct Nest<T> { rest: Nest<List<T>> }, is an error of its own.)
+const zeroWalkMax = 2000;
+
+impl ZeroWalk {
+	fn part(&self, tIn: Type) ?Type {
+		val t = unalias(tIn);
+		var legacy = false;
+		if val n, ok = t.(*Named); ok {
+			if opaqueElsewhere(n) || isResult(n) {
+				return Some(t);
+			}
+			val u, isUnion = n.underlying().(*Union);
+			if isUnion {
+				return if u.hasNil { None } else { Some(t) };
+			}
+			// (Two of one instance may be two objects.)
+			if self.seen.any(s => s == n || len(n.targs) > 0 && identical(s, n)) || len(self.seen) > zeroWalkMax {
+				return None;
+			}
+			self.seen.push(n);
+			// A type of a package ported from Go has its zero value, but for
+			// what its type arguments put in it.
+			if val Some(p) = n.obj.pkg {
+				legacy = isLegacyPkg(p.path) || !p.gloss;
+			}
+			if legacy {
+				return self.given(n);
+			}
+		} else if val tp, isParam = t.(*TypeParam); isParam {
+			if tp.constOf.isSome() {
+				return None;
+			}
+			if val _, isPtr = tp.underlying().(*Pointer); isPtr {
+				return Some(t);
+			}
+			if val Some(ps) = self.params {
+				if !(*ps).any(p => p == tp) {
+					(*ps).push(tp);
+				}
+			}
+			return None;
+		}
+		val u = t.underlying();
+		match typeof(u) {
+			*Pointer => return Some(tIn),
+			*Union => return if u.hasNil { None } else { Some(tIn) },
+			*Struct => return self.first(u.fields),
+			*Array => return if u.len != 0 || u.lenOf.isSome() { self.part(u.elem) } else { None },
+			*Tuple => {
+				for e in u.elems {
+					if val Some(p) = self.part(e) {
+						return Some(p);
+					}
+				}
+			}
+			*Enum => return if len(u.variants) > 0 { self.first(u.variants[0].fields) } else { None },
+			_ => {},
+		}
+		return None;
+	}
+
+	fn first(&self, fields: List<*Var>) ?Type {
+		for f in fields {
+			if val Some(p) = self.part(f.typ) {
+				return Some(p);
+			}
+		}
+		return None;
+	}
+
+	// given is part for a struct of a package ported from Go: only a field
+	// of a type parameter's type, as the value of a Pair<K, V>, can be what
+	// has no zero value.
+	fn given(&self, n: *Named) ?Type {
+		if len(n.targs) == 0 {
+			return None;
+		}
+		val s, ok = n.underlying().(*Struct);
+		val os, isStruct = (n.origin ?? n).underlying().(*Struct);
+		if !ok || !isStruct {
+			return None;
+		}
+		for i, f in s.fields {
+			if i < len(os.fields) && isTypeParam(os.fields[i].typ) {
+				if val Some(p) = self.part(f.typ) {
+					return Some(p);
+				}
+			}
+		}
+		return None;
+	}
+}
+
+// opaqueElsewhere reports whether n is an opaque type of a package that
+// isn't the one being checked.
+fn opaqueElsewhere(n: *Named) bool {
+	if val Some(p) = n.obj.pkg {
+		return len(p.opaque) > 0 && CurrentPkg.map(c => c != p).unwrap(true) && p.opaque[n.obj.name];
 	}
 	return false;
 }

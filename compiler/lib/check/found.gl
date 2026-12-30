@@ -1,0 +1,216 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package check;
+
+// val v, ok = x.(T): if x holds no T, ok is false and v was given nothing.
+// Where T has no zero value (types.noZeroPart), v may then be read only
+// where ok is known to be true. Both are vals, so what is known at a place
+// follows from the tests around and before it:
+//
+//	if val v, ok = x.(*T); ok { v }
+//	ok && v.f, !ok || v.f
+//	if !ok { return; } v
+//
+// No other way of the program is followed: a test of ok that the program
+// stores or passes on says nothing here.
+
+import compiler.ast;
+import compiler.cst;
+import compiler.syntax;
+import compiler.types;
+
+impl Checker {
+	// asserted gives v, the first of the two variables that at declares
+	// from e, x.(T), to ok, the second (None for _), if its type has no
+	// zero value. (An m[k] whose type has none is refused itself.)
+	fn asserted(&self, v: *types.Var, ok: ?*types.Var, e: ast.Expr) {
+		if types.NilPointers {
+			return;
+		}
+		var params: List<*types.TypeParam>;
+		if types.noZeroPart(v.typ, &params).isNone() && len(params) == 0 {
+			return;
+		}
+		if val Index(_) = e {
+			if len(params) == 0 {
+				return;
+			}
+		}
+		v.foundBy = Some(match ok {
+			Some(o) => o,
+			// (Nothing tests it.)
+			None => &types.Var(name: "_", typ: types.Bool),
+		});
+	}
+
+	// assignsFound reports name, ok = x.(T), to variables there already or
+	// to a package's, which leaves in the first a value of the type t that
+	// nothing gave it, if t has no zero value.
+	fn assignsFound(&self, name: string, at: cst.Node, t: types.Type) {
+		if val _, isTuple = t.(*types.Tuple); isTuple || name == "_" {
+			return;
+		}
+		if val Some(part) = self.blank(t) {
+			self.error(at, `${name} would have no value where the second is false: ${self.noZeroMsg(t, part, `declare the two in a function, val v, ok = ..., and give it v where ok is true`)}`);
+		}
+	}
+
+	// foundHere reports the read of v at tok unless ok, which says whether
+	// v was given a value, is known to be true there.
+	fn foundHere(&self, v: *types.Var, ok: *types.Var, tok: cst.SyntaxToken) {
+		if !self.recording {
+			return;
+		}
+		val f = self.file.unwrap(self.files[0]);
+		if ok.isVal && v.isVal && self.knownTrue(ok, nodeAt(f.tree.root(), tok)) {
+			return;
+		}
+		if val Some(part) = self.blank(v.typ) {
+			val why = if ok.name == "_" || !ok.isVal || !v.isVal {
+				`write val ${v.name}, ok = ..., and read ${v.name} where ok is true`
+			} else {
+				`read it where ${ok.name} is known to be true: if ${ok.name} { ... }, or after if !${ok.name} { return; }`
+			};
+			self.errorTok(tok, `${v.name} may have no value here: ${self.noZeroMsg(v.typ, part, why)}`);
+			// (Once for a variable.)
+			v.foundBy = None;
+		}
+	}
+
+	// knownTrue reports whether the tests around and before the node at
+	// say that ok is true there.
+	fn knownTrue(&self, ok: *types.Var, at: cst.Node) bool {
+		var n = at;
+		for val Some(p) = n.parent() {
+			match p.kind() {
+				cst.NodeKind.BinaryExpr => if val Some(ast.Expr.Binary(b)) = ast.expr(p) {
+					if val Some(l) = b.lhs() {
+						if l.syntax() != n {
+							val op = b.op().map(o => o.text()).unwrap("");
+							if op == "&&" && self.implies(l, true, ok) || op == "||" && self.implies(l, false, ok) {
+								return true;
+							}
+						}
+					}
+				},
+				cst.NodeKind.IfStmt => if val Some(ast.Stmt.If(i)) = ast.stmt(p) {
+					if val Some(c) = i.condition() {
+						if c.syntax() != n && n.start() > c.syntax().start() {
+							val inThen = i.then().map(b => b.syntax() == n).unwrap(false);
+							if self.implies(c, inThen, ok) {
+								return true;
+							}
+						}
+					}
+				},
+				cst.NodeKind.ForStmt => if val Some(ast.Stmt.For(f)) = ast.stmt(p) {
+					if val Some(c) = f.condition() {
+						if c.syntax() != n && n.start() > c.syntax().start() && self.implies(c, true, ok) {
+							return true;
+						}
+					}
+				},
+				cst.NodeKind.Block => if self.testedBefore(p, n, ok) {
+					return true;
+				},
+				cst.NodeKind.MatchArm => if val Some(g) = ast.matchArm(p).guard() {
+					if g.syntax() != n && n.start() > g.syntax().start() && self.implies(g, true, ok) {
+						return true;
+					}
+				},
+				_ => {},
+			}
+			n = p;
+		}
+		return false;
+	}
+
+	// testedBefore reports whether a statement of block before n goes on
+	// to what follows it only if ok is true: if !ok { return; }.
+	fn testedBefore(&self, block: cst.Node, n: cst.Node, ok: *types.Var) bool {
+		for j in block.rawCount() {
+			val c = match block.rawNode(j) {
+				Some(c) => c,
+				None => continue,
+			};
+			if c.start() >= n.start() {
+				return false;
+			}
+			if c.kind() != cst.NodeKind.IfStmt {
+				continue;
+			}
+			if val Some(ast.Stmt.If(i)) = ast.stmt(c) {
+				val cond = match i.condition() {
+					Some(x) => x,
+					None => continue,
+				};
+				if i.then().map(b => self.leaves(b.stmts())).unwrap(false) && self.implies(cond, false, ok) {
+					return true;
+				}
+				if i.elseBlock().map(b => self.leaves(b.stmts())).unwrap(false) && self.implies(cond, true, ok) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	// leaves reports whether list never goes on to what follows it.
+	fn leaves(&self, list: List<ast.Stmt>) bool {
+		match list.last() {
+			Some(Break(_)) | Some(Continue(_)) => return true,
+			Some(Block(b)) => return self.leaves(b.stmts()),
+			Some(If(i)) => {
+				val els = i.elseIf().map(e => self.leaves([ast.Stmt.If(e)])) ?? i.elseBlock().map(b => self.leaves(b.stmts()));
+				return els.unwrap(false) && i.then().map(b => self.leaves(b.stmts())).unwrap(false);
+			},
+			_ => return self.terminates(list),
+		}
+	}
+
+	// implies reports whether ok is true if c is truth.
+	fn implies(&self, c: ast.Expr, truth: bool, ok: *types.Var) bool {
+		match c {
+			Name(n) => {
+				if val Some(t) = n.name().filter(_ => truth) {
+					if t.text() == ok.name {
+						if val Some(o) = self.info.uses.get(self.keyOfTok(t)) {
+							if val v, isVar = o.(*types.Var); isVar {
+								return v == ok;
+							}
+						}
+					}
+				}
+			},
+			Paren(p) => return p.inner().map(x => self.implies(x, truth, ok)).unwrap(false),
+			Prefix(p) => if p.op().map(o => o.kind() == syntax.TokenKind.Bang).unwrap(false) {
+				return p.operand().map(x => self.implies(x, !truth, ok)).unwrap(false);
+			},
+			Binary(b) => {
+				val op = b.op().map(o => o.text()).unwrap("");
+				if op == "&&" && truth || op == "||" && !truth {
+					return b.lhs().map(x => self.implies(x, truth, ok)).unwrap(false) || b.rhs().map(x => self.implies(x, truth, ok)).unwrap(false);
+				}
+				if op == "||" && truth || op == "&&" && !truth {
+					return b.lhs().map(x => self.implies(x, truth, ok)).unwrap(false) && b.rhs().map(x => self.implies(x, truth, ok)).unwrap(false);
+				}
+			},
+			_ => {},
+		}
+		return false;
+	}
+}
+
+// nodeAt returns the innermost node under n with the token t in it.
+fn nodeAt(n: cst.Node, t: cst.SyntaxToken) cst.Node {
+	for i in n.rawCount() {
+		if val Some(c) = n.rawNode(i) {
+			if c.start() <= t.start() && t.end() <= c.end() {
+				return nodeAt(c, t);
+			}
+		}
+	}
+	return n;
+}

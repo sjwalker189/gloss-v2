@@ -1,0 +1,379 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package check;
+
+// Values nothing gave. Memory starts as zeros, and for most types those
+// are a value: 0, "", None, an empty list. A pointer of zeros points to
+// nothing, a Result of zeros is an Ok no one made, and a union without nil
+// of zeros its first member; an opaque type's values are its package's to
+// make. So wherever a program would come by memory that nothing was
+// written to, its type must have a zero value (types.noZeroPart): a
+// variable without a value, a field left out, make(List<T>, n), m[k] of a
+// missing key, clear(xs), and so on.
+//
+// In a generic function that is so for each type a type parameter is
+// given: T() marks T, and the instance that gives T a type without a zero
+// value is the error.
+
+import std.internal.strings;
+
+import compiler.ast;
+import compiler.cst;
+import compiler.internal.go.constant;
+import compiler.types;
+
+impl Checker {
+	// zeroless returns the part of t that keeps it from having a zero
+	// value, or None. The caller needs one: a type parameter's argument
+	// must have one from now on.
+	fn zeroless(&self, t: types.Type) ?types.Type {
+		if types.NilPointers || self.unevaluated > 0 {
+			return None;
+		}
+		var params: List<*types.TypeParam>;
+		val part = types.noZeroPart(t, &params);
+		if part.isNone() {
+			for p in params {
+				self.needsZero(p);
+			}
+		}
+		return part;
+	}
+
+	// blank is zeroless for the places where the runtime layer keeps Go's
+	// rule: a package's variable, clear, and what a literal leaves out are
+	// zeros there, pointers too.
+	fn blank(&self, t: types.Type) ?types.Type {
+		val part = self.zeroless(t)?;
+		return if types.isRuntimeLayer(self.pkg.path) { None } else { Some(part) };
+	}
+
+	// noZero says why t, whose part is the one zeroless found, has no zero
+	// value.
+	fn noZero(&self, t: types.Type, part: types.Type) string {
+		val name = self.localString(t);
+		if val Some(p) = self.opaqueOf(part) {
+			return self.opaqueMsg(part, p, "it has no zero value here");
+		}
+		if types.identical(t, part) {
+			if val u, ok = part.underlying().(*types.Union); ok && !u.hasNil {
+				return `${name} has no zero value (a union without nil)`;
+			}
+			return `${name} has no zero value`;
+		}
+		val what = if types.isResult(part) {
+			"a Result"
+		} else if types.isPointer(part) {
+			"a pointer"
+		} else {
+			`${self.localString(part)}, a union without nil`
+		};
+		if val e, ok = t.underlying().(*types.Enum); ok && len(e.variants) > 0 {
+			return `${name} has no zero value (its first variant, ${e.variants[0].name}, holds ${what})`;
+		}
+		return `${name} has no zero value (it holds ${what})`;
+	}
+
+	// noZeroMsg is noZero with what to do about it.
+	fn noZeroMsg(&self, t: types.Type, part: types.Type, fix: string) string {
+		return `${self.noZero(t, part)}: ${fix}`;
+	}
+
+	// varNeedsValue reports the variable tok of type t, declared without a
+	// value, if t has none of its own.
+	fn varNeedsValue(&self, tok: cst.SyntaxToken, t: types.Type) {
+		if val Some(part) = self.zeroless(t) {
+			if val Some(p) = self.opaqueOf(part) {
+				self.errorTok(tok, `${tok.text()} needs a value: ` + self.opaqueMsg(t, p, "it has no zero value here"));
+			} else {
+				self.errorTok(tok, self.noZeroMsg(t, part, `give ${tok.text()} a value`));
+			}
+		} else if val Some(p) = self.holdsOpaque(t) {
+			self.errorTok(tok, `${tok.text()} needs a value: ` + self.opaqueMsg(t, p, "it has no zero value here"));
+		}
+	}
+
+	// resultsNeedValues reports the named results that start without a
+	// value though their types have no zero value.
+	fn resultsNeedValues(&self, results: List<*types.Var>, at: cst.Node) {
+		for r in results {
+			if r.name != "" && r.name != "_" {
+				if val Some(part) = self.zeroless(r.typ) {
+					self.error(at, `named result ${r.name}: ${self.noZero(r.typ, part)}`);
+				}
+			}
+		}
+	}
+
+	// leftOut reports the fields of the struct type t that a construction
+	// at at leaves out, though they have neither a default nor a zero
+	// value. given reports whether it gives the field f.
+	fn leftOut(&self, at: cst.Node, t: types.Type, s: *types.Struct, given: fn(name: string) bool) {
+		if self.unevaluated > 0 {
+			return;
+		}
+		for f in s.fields {
+			if given(f.name) || self.fieldHasDefault(t, f) {
+				continue;
+			}
+			if val Some(part) = self.zeroless(f.typ) {
+				if val Some(p) = self.opaqueOf(part) {
+					self.error(at, `missing field ${f.name}: ` + self.opaqueMsg(f.typ, p, "it has no zero value here"));
+				} else {
+					self.error(at, `missing field ${f.name}: ${self.noZero(f.typ, part)}`);
+				}
+			} else if val Some(p) = self.holdsOpaque(f.typ) {
+				self.error(at, `missing field ${f.name}: ` + self.opaqueMsg(f.typ, p, "it has no zero value here"));
+			}
+		}
+	}
+
+	// emptyStruct reports T(), of the struct type t, if a field of it has
+	// neither a default nor a zero value.
+	fn emptyStruct(&self, at: cst.Node, t: types.Type, s: *types.Struct) {
+		if self.zeroless(t).isNone() {
+			return;
+		}
+		for f in s.fields {
+			if self.fieldHasDefault(t, f) {
+				continue;
+			}
+			if val Some(part) = self.zeroless(f.typ) {
+				self.error(at, self.noZeroMsg(t, part, "construct it with its fields' values"));
+				return;
+			}
+		}
+	}
+
+	// spreadGives reports whether ...v, in a construction, gives a field
+	// the name: whether v's struct has one. (Anything else that v may be
+	// has been reported.)
+	fn spreadGives(&self, v: ?ast.Expr, name: string) bool {
+		var t = match v {
+			Some(Spread(sp)) => sp.value().andThen(e => self.typeOf_(e)),
+			Some(e) => self.typeOf_(e),
+			None => None,
+		} ?? types.Invalid;
+		if val p, ok = t.underlying().(*types.Pointer); ok {
+			t = p.elem;
+		}
+		val s, ok = t.underlying().(*types.Struct);
+		return !ok || s.field(name).isSome();
+	}
+
+	// indexesFilled reports a literal at at of the array or list type t
+	// that gives the elements given by their indexes, and so leaves others
+	// out, where elem, their type, has no zero value.
+	fn indexesFilled(&self, at: cst.Node, t: types.Type, elem: types.Type, given: List<i64>) {
+		var n = i64(len(given));
+		if val a, ok = t.underlying().(*types.Array); ok {
+			n = a.len;
+		}
+		var all: Map<i64, bool> = {};
+		for i in given {
+			if i >= 0 && i < n {
+				all[i] = true;
+			}
+		}
+		if n >= 0 && i64(len(all)) == n {
+			return;
+		}
+		if val Some(part) = self.blank(elem) {
+			self.error(at, `the literal of ${self.localString(t)} leaves out elements, which have no value: ${self.noZeroMsg(elem, part, "give each index from 0 on, or write a list")}`);
+		}
+	}
+
+	// arrayFilled reports a literal at at that gives n of the array type
+	// t's elements, in all, where the others have no zero value.
+	fn arrayFilled(&self, at: cst.Node, t: types.Type, n: i64) {
+		if val a, ok = t.underlying().(*types.Array); ok && n != a.len && (a.len >= 0 || a.lenOf.isSome()) {
+			if val Some(part) = self.blank(a.elem) {
+				val all = if val Some(p) = a.lenOf { p.obj.name } else { `${a.len}` };
+				val given = if n == 0 { "no element" } else { `${n} of ${all} elements` };
+				self.error(at, `the literal of ${self.localString(t)} gives ${given}, and what it leaves out has no value: ${self.noZeroMsg(a.elem, part, `write a list of all ${all}`)}`);
+			}
+		}
+	}
+
+	// fieldHasDefault reports whether the field f of the struct type t was
+	// declared with a default value, which a construction that leaves it
+	// out gives it.
+	fn fieldHasDefault(&self, t: types.Type, f: *types.Var) bool {
+		if f.hasDefault {
+			return true;
+		}
+		if val n, ok = types.unalias(t).(*types.Named); ok {
+			if val Some(p) = n.obj.pkg {
+				return p != self.pkg && p.scope.lookup("GlossFieldDefault_" + types.joinNames(n.obj.name, f.name)).isSome();
+			}
+		}
+		return false;
+	}
+
+	// clearsElements reports clear(x), at a, of a list of type t whose
+	// elements have no zero value to be set to. (A map is emptied.)
+	fn clearsElements(&self, a: ast.Arg, t: types.Type) {
+		if val sl, ok = coreType(t).(*types.Slice); ok {
+			if val Some(part) = self.blank(sl.elem) {
+				val x = strings.trimSpace(a.syntax().text());
+				self.error(a.syntax(), `clear(${x}) sets each element to its zero value, and ${self.noZeroMsg(sl.elem, part, `write ${x} = [] for an empty list`)}`);
+			}
+		}
+	}
+
+	// isZeroConst reports whether e is the constant 0.
+	fn isZeroConst(&self, e: ast.Expr) bool {
+		if val Some(n) = self.info.types.get(self.keyOf(e.syntax())).andThen(tv => tv.val) {
+			return n.kind() == constant.Int && constant.sign(n) == 0;
+		}
+		return strings.trimSpace(e.syntax().text()) == "0";
+	}
+
+	// defaultZero reports the call at at, which leaves out p, if p is a
+	// zero value then, and its type has none: a field of a variant, or a
+	// parameter with the default A(), a type parameter's zero value.
+	fn defaultZero(&self, at: cst.Node, p: *types.Var) {
+		if !p.zeroDefault {
+			return;
+		}
+		if val Some(part) = self.zeroless(p.typ) {
+			self.error(at, `the call leaves out ${if p.name == "" { "a value" } else { p.name }}, for its zero value: ${self.noZeroMsg(p.typ, part, "give it one")}`);
+		}
+	}
+
+	// recovers has the results of the function being checked, one of whose
+	// deferred calls, k, recovers a panic, have a zero value where they are
+	// type parameters: the function then returns that. (One that is known
+	// to have none makes a panic of it: unified's noZeroResult.)
+	fn recovers(&self, k: ast.KeywordStmt) {
+		if val Some(c) = self.fctx {
+			if len(c.results) > 0 && callsRecover(k.syntax()) {
+				for r in c.results {
+					_ = self.zeroless(r.typ);
+				}
+			}
+		}
+	}
+
+	// needsZero says that a value of the type parameter p is made of
+	// zeros.
+	fn needsZero(&self, p: *types.TypeParam) {
+		// (A default A() is made by the calls that leave it out: defaultZero.)
+		if self.recording && !self.inDefault {
+			p.needsZero = true;
+		}
+	}
+
+	// givesZero records the type arguments args, given at n to the type
+	// parameters tparams, for zeroArgs to see whether one that the generic
+	// makes from nothing has a zero value.
+	fn givesZero(&self, n: cst.Node, tparams: List<*types.TypeParam>, args: List<types.Type>) {
+		if types.NilPointers {
+			return;
+		}
+		for i, a in args {
+			if i >= len(tparams) {
+				break;
+			}
+			val to = tparams[i];
+			val ours = to.obj.pkg.map(p => p == self.pkg).unwrap(false);
+			// (Another package's is marked, or never will be.)
+			if to.constOf.isSome() || !ours && !to.needsZero {
+				continue;
+			}
+			if val _, basic = a.(*types.Basic); basic {
+				continue;
+			}
+			self.zeroGiven.push(ZeroGiven(to: to, arg: a, at: n, file: self.file.unwrap(self.files[0])));
+		}
+	}
+
+	// zeroArgs reports the type arguments without a zero value that a
+	// generic makes from nothing. It comes last: what a generic does with
+	// its type parameters shows in its body, and in the bodies of those it
+	// gives them to.
+	fn zeroArgs(&self) {
+		if !self.zeroGiven.any(g => g.to.needsZero) {
+			// (Nothing does: the rule for most packages.)
+			return;
+		}
+		var parts: List<?types.Type>;
+		var params: List<List<*types.TypeParam>>;
+		for g in self.zeroGiven {
+			var ps: List<*types.TypeParam>;
+			parts.push(types.noZeroPart(g.arg, &ps));
+			params.push(ps);
+		}
+		for var more = true; more; {
+			more = false;
+			for i, g in self.zeroGiven {
+				if g.to.needsZero {
+					for p in params[i] {
+						more = more || !p.needsZero;
+						p.needsZero = true;
+					}
+				}
+			}
+		}
+		for i, g in self.zeroGiven {
+			if val Some(part) = parts[i].filter(_ => g.to.needsZero) {
+				self.file = Some(g.file);
+				self.errorOnce(g.at, `${self.noZero(g.arg, part)}, and it is given as ${g.to.obj.name} to ${genericName(g.at)}, which makes a value of ${g.to.obj.name} from nothing`);
+			}
+		}
+	}
+}
+
+// A ZeroGiven is a type given to a generic's type parameter.
+struct ZeroGiven {
+	to: *types.TypeParam,
+	arg: types.Type,
+	at: cst.Node,
+	file: *File,
+}
+
+// defers reports whether the function's body or block n defers a call: one
+// that calls recover, with recovering.
+pub fn defers(n: cst.Node, recovering: bool) bool {
+	for c in n.children() {
+		match c.kind() {
+			cst.NodeKind.ArrowFn | cst.NodeKind.FnLit => continue,
+			cst.NodeKind.DeferStmt => if !recovering || callsRecover(c) {
+				return true;
+			},
+			_ => if defers(c, recovering) {
+				return true;
+			},
+		}
+	}
+	return false;
+}
+
+fn callsRecover(n: cst.Node) bool {
+	if val Some(ast.Expr.Call(c)) = ast.expr(n) {
+		if c.callee().map(e => strings.trimSpace(e.syntax().text()) == "recover").unwrap(false) {
+			return true;
+		}
+	}
+	return n.children().any(c => callsRecover(c));
+}
+
+// genericName returns the name of the generic that at, a call or a type,
+// gives its type arguments.
+fn genericName(at: cst.Node) string {
+	val text = strings.trimSpace(at.text());
+	val end = strings.indexAny(text, "<(").unwrap(len(text));
+	return strings.trimSpace(text[:end]);
+}
+
+// indexOf returns the index the constant v is, or -1.
+fn indexOf(v: ?constant.Value) i64 {
+	if val Some(c) = v {
+		if val (i, true) = constant.int64Val(constant.toInt(c)) {
+			return i;
+		}
+	}
+	return -1;
+}
