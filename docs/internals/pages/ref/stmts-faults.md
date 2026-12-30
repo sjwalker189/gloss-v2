@@ -225,7 +225,7 @@ gloss run x.gl
 ```
 
 - `a.next.v + grow(a)` follows a pointer to nothing for this reason, if `grow` cuts the list.
-- `match n { 1 if { save(); c } => … }`, a guard with a block, stops the compiler with an internal error, "an expression not written yet". So does `if true && { save(); p == None } && q != None { }`, with "bad conversion to untyped".
+- `match n { 1 if { save(); c } => … }`, a guard with a block, stops the compiler with an internal error, "an expression not written yet". So does `if true && { save(); p == None } && q != None { }`, with "bad conversion to untyped", and `if u is *N && (c && { use(u.v); true }) { }`, with an index out of range.
 - `L: if c { break L; }` stops it too. In front of a block, a loop or a `match` the label works.
 - `var a, b = same((1, 2));` of a package, with a generic `same`, is refused by the back end: "assignment mismatch: 2 variables but same returns 1 value".
 - The body of a loop over a function runs again if that function calls it once more, also while it is running, and when the loop is over. Go stops such a program with a panic. The rules of these pages [allow for it](../stmts/losing.md#functions-and-defer).

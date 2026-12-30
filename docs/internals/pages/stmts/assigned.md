@@ -255,7 +255,7 @@ The compiler has a number of 64 bits for the set. Each variable of the list has 
 
 ## What the compiler does wrongly
 
-The compiler of today misses a way in seven cases, and then `r` is read as `Ok(0)`: behind a `for val`, a `break` below a label, a `break` that is an arm in an operand, a label before a `match`, the value of `break r`, an arrow function outside of all functions, and the 65th variable. [The programs](../ref/stmts-faults.md#variables-without-a-value) are on a page of their own.
+The compiler of today misses some ways, and then `r` is read as `Ok(0)`: before the first `;` of a head, behind a `for val`, a `break` below a label, a `break` that is an arm in an operand, a label before a `match`, the value of `break r`, an arrow function outside of all functions, and the 65th variable. [The programs](../ref/stmts-faults.md#variables-without-a-value) are on a page of their own.
 
 ## Cost
 

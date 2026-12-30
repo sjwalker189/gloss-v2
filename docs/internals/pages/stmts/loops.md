@@ -500,7 +500,7 @@ A generator has no tail, and [its `return` has no value](arrows.md#return). `cha
 
 ## What the compiler does wrongly
 
-The block of a `defer` has the loops around it in the compiler of today, and the values of `yield a, b` are not compared: [three programs](../ref/stmts-faults.md#loops-yield-and-functions-without-a-name).
+The block of a `defer` has the loops and the function around it in the compiler of today, and the values of `yield a, b` are not compared: [some programs](../ref/stmts-faults.md#loops-yield-and-functions-without-a-name).
 
 ## What can wait
 

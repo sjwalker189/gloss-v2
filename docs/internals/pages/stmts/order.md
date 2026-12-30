@@ -183,7 +183,7 @@ A call through an interface goes to a method that no name says, and so does a te
 
 ## What the compiler does wrongly
 
-The compiler of today looks into the bodies of functions, but not into default values, nor into a method of an instance, nor into one that a type has got from an interface. [Four programs](../ref/stmts-faults.md#variables-that-are-set-too-late) read a 0 so. A cycle by such a way is not reported either. And [a warning anywhere hides every cycle](../package/passes.md), for they are looked for only if nothing else was said.
+The compiler of today looks into the bodies of functions, but not into default values, nor into a method of an instance, of a type argument, or one that a type has got from an interface. [Five programs](../ref/stmts-faults.md#variables-that-are-set-too-late) read a 0 so. A cycle by such a way is not reported either. And [a warning anywhere hides every cycle](../package/passes.md), for they are looked for only if nothing else was said.
 
 ## Two stages, one rule
 
