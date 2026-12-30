@@ -103,7 +103,7 @@ The order of the search is that in which the parts are written, and it goes into
 enum Expr { Num(int), Add(Expr, Expr) }
 ```
 
-The compiler [stores such a variant behind a pointer => 2.8], and here it is an enum with a field of its own type. `seen` ends the search: a type that the search is in already, or has been in, is left out. If it has a part without `==`, the search finds that part where it met the type first.
+The compiler [[stores such a variant behind a pointer => 2.8]], and here it is an enum with a field of its own type. `seen` ends the search: a type that the search is in already, or has been in, is left out. If it has a part without `==`, the search finds that part where it met the type first.
 
 For structs and tuples it is enough to look for the same record. For an enum the question is whether an *identical* type is in `seen`. In `enum Tree<A> { Leaf(A), Two(Tree<A>) }`, each time the fields of `Tree<int>` are worked out, a new record of `Tree<int>` is made for the field.
 
@@ -111,7 +111,7 @@ The limit of 400 is for types that grow: `struct Grow<A> { next: ?Grow<List<A>> 
 
 ### Type parameters
 
-`T == T` in the body of a [[generic]] function has to be right for every type that `T` may be. That is the strict question, and `hasEq` answers it from the constraint:
+`a == b` for two values of the type `T` in the body of a [[generic]] function has to be right for every type that `T` may be. That is the strict question, and `hasEq` answers it from the constraint:
 
 ```pseudo | Whether every type that satisfies the constraint c has ==.
 hasEq(c, seen):

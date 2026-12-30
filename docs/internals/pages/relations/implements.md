@@ -103,7 +103,7 @@ static(v):
             "gloss/std/sync"]
 ```
 
-The methods of `List<int>` or `Option<int>` are [called without a table](instances.md#methods-with-parameters-of-their-own). They have no entry in the type's [[descriptor => 3.39]], so a call through an interface could not find them. The checker says that the method is missing. The types of the prelude without parameters, and all types of other packages, have such entries.
+The methods of `List<int>` or `Option<int>` are functions that the compiler calls by their names. They have no entry in the type's [[descriptor => 3.39]], so a call through an interface could not find them. The checker says that the method is missing. The types of the prelude without parameters, and all types of other packages, have such entries.
 
 ## Finding the method
 
