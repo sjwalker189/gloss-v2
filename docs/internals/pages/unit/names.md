@@ -309,8 +309,6 @@ carryNames(p):
             or not isLegacy(p.path)
     said <- own and not isCore(p.path)
     for o in p.objects:
-        if starts(o.name, "Gloss"):
-            next
         if o is Var and o.fixed:
             add("GlossFixed_" + capital(
                     o.name, o.pub), o.pos)
@@ -321,6 +319,7 @@ carryNames(p):
                     o.pos)
         if own and o.pub
                 and unsaid(o.name)
+                and not isMade(o.name)
                 and (o is Func
                 or o is OverloadSet):
             addText("GlossDeclared_"
@@ -335,6 +334,11 @@ isTest(name):
             ["Test", "Benchmark", "Fuzz",
             "Example"])
 
+isMade(name):
+    return any(starts(name, "Gloss" + w)
+            for w in ["_", "Static_",
+            "Ext_", "IfaceDefault_"])
+
 unsaid(name):
     return small(capital(name, true))
             /= name
@@ -342,7 +346,7 @@ unsaid(name):
 
 A type is written with a capital letter whether it is `pub` or not, and so are functions such as `fn TestArea()`. For what is not `pub` and has a capital, `GlossPrivate_` says so. The test functions are left out, because the command for tests calls them from a package of its own.
 
-If the name is `pub`, but `small` would not give the declared name back, `GlossDeclared_` has it.
+If the name is `pub`, but `small` would not give the declared name back, `GlossDeclared_` has it. Functions that got their name from the compiler, `isMade`, are asked for by it and need no text.
 
 ```pseudo | The same for methods and fields of a type.
 carryMembers(o, said):
@@ -426,9 +430,8 @@ Here is what a program sees of them, and of two more. Each row is a package `kit
 | --- | --- | --- |
 | `pub fn type_() int { 4 }` | `fn f() int { kit.type_() }` | `undefined: kit.type_` |
 | `fn one(n: int) int { n } fn two(s: string) int { 2 } fn Area = { one, two };` | `fn f() int { kit.area(3) }` | accepted |
-| `pub struct T {}` | `fn f() { var l = [1, 2]; l.deleteAt(0); }` | accepted |
 | `pub struct Id { URL: string }` | `fn f() { _ = kit.Id(url: "x"); }` | accepted |
 | `pub fn _id() int { 4 }` | `fn f() int { kit._id() }` | `undefined: kit._id` |
 | `pub fn unit() Result<int, ()> { Err(()) }` | `fn f() { val r: Result<int, ()> = kit.unit(); _ = r; }` | `cannot use kit.unit() (value of type Result<int, struct {}>) as Result<int, ()> value in declaration` |
 
-The second, the third and the fourth should be refused, since `Area`, `deleteAt` and `URL` are not `pub`. The last two are not in the table before, for the pseudocode does as the compiler does: a name that has no capital letter cannot be exported in this format, and `()` is not told from the empty struct.
+The second and the third should be refused, since `Area` and `URL` are not `pub`. The last two are not in the table before, for the pseudocode does as the compiler does: a name that has no capital letter cannot be exported in this format, and `()` is not told from the empty struct.
