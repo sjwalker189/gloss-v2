@@ -396,7 +396,7 @@ results(t, s):
 
 A default value belongs to a declared function, because [[the call has to find it => 2.11]]. A function type is only a form that many functions have, and each would have another value.
 
-`(int, string)` after the parameters is a list of two results, and in any other place a tuple.
+`(int, string)` after the parameters is a list of two results, and in any other place a tuple. Only results have names. `fn(int) (a: int, b: int) | nil` is a function that returns a union, so its `(a: int, b: int)` is a tuple, and [an error](../ref/diagnostics.md) for the names.
 
 ## How to test your own
 

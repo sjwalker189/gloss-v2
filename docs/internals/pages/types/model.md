@@ -156,7 +156,7 @@ A union can end with one member. `int | int` is a `Union` of `int` alone, which 
 
 That is a mistake of the compiler, and so is `nil | nil`, a union without any member that is accepted. A rebuild should return the member, or refuse the union.
 
-If the type `Invalid` is a member, it is added each time. And if the type of a member is an alias that is [made of itself](named.md#aliases), this member and all after it are only appended to both lists: `unalias` and `identical` would not come back from it.
+If a member that is written has the type `Invalid`, it is added each time, even if there is one already. The members that come out of an inner union are compared like all others, `Invalid` too: `(Missing | int) | (Gone | string)` is `Invalid | int | string`. And if the type of a member is an alias that is [made of itself](named.md#aliases), this member and all after it are only appended to both lists: `unalias` and `identical` would not come back from it.
 
 ## What is true of every type
 
