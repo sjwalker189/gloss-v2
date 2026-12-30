@@ -134,7 +134,7 @@ enumOf(t):
     return none
 ```
 
-`enumOf` looks through one pointer. An enum that [[holds itself => 2.8]] does it by pointers, and a pattern goes through them without a mark: for `enum Nat { Zero, Next(*Nat) }` one writes `Next(Next(k))`, and `k` is a `*Nat`.
+`enumOf` looks through one pointer. A `*Light` is matched like a `Light`, without a mark in the pattern. An enum that [[holds itself => 2.8]] needs no such step here: in `enum Nat { Zero, Next(Nat) }` the part has the type `Nat`, and that it lies elsewhere in memory is the later stage's affair.
 
 A type in a pattern is a whole arm, or one of its alternatives, and nothing else. Deeper inside, [the later stage](today.md) would have to test a tag in the middle of other tests:
 
