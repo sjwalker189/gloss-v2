@@ -876,9 +876,6 @@ impl Checker {
 			if val ast.Pattern.List(l) = lp {
 				els = l.elements();
 			}
-			if els.count(e => isRestPat(e)) > 1 {
-				self.error(lp.syntax(), "a list pattern can have only one ...");
-			}
 			if !tests {
 				for e in els {
 					if !isRestPat(e) && !irrefutable(e) {
@@ -2450,20 +2447,25 @@ impl Checker {
 		}
 		// match typeof(x): x's type's members, or None for an interface.
 		var members = Option<List<types.Type>>.None;
+		var unionArms: List<List<?types.Type>> = [];
 		if typeofMatch {
 			members = self.typeofMembers(must(m.subject()), subject);
-		} else if val Some(missing) = self.missingCase(subject, m.arms()) {
-			self.error(m.syntax(), `match on ${subject.string()} is not exhaustive: missing case ${missing}`);
-		} else if self.openType(subject) && !m.arms().any(a => isNone(a.guard()) && a.pattern().map(p => irrefutable(p)).unwrap(false)) {
-			self.error(m.syntax(), `match on ${subject.string()} needs a _ arm: ${subject.string()} is @open, and may gain variants`);
+		} else if isUnionValue(subject) {
+			// The arms are types.
+			unionArms = m.arms().map(a => a.pattern().map(p => self.unionArm(p, subject)).unwrap([])).collect();
+			if val Some(missing) = self.uncoveredType(subject, m.arms(), unionArms) {
+				self.error(m.syntax(), `match on ${subject.string()} is not exhaustive: missing case ${missing}`);
+			}
+		} else {
+			self.covers(m, subject);
 		}
 		if !typeofMatch {
 			self.unreachedArms(subject, m.arms());
 		}
-		var covered: List<types.Type>;
+		var covered: List<?types.Type>;
 		var result = hint;
 		var any = false;
-		for arm in m.arms() {
+		for i, arm in m.arms() {
 			val outer = self.scope;
 			self.scope = types.newScope(Some(outer));
 			val savedPaths = self.pathNarrow;
@@ -2471,10 +2473,8 @@ impl Checker {
 				// match typeof(x): the arms are types; with one, x (or the
 				// path x.f) has it in the arm.
 				val ts = self.typeofArmTypes(must(arm.pattern()), members, subject);
-				for t in ts {
-					if val Some(x) = t {
-						covered.push(x);
-					}
+				if arm.guard().isNone() {
+					covered.push(...ts);
 				}
 				if len(ts) == 1 {
 					if val Some(Some(at)) = ts.first() {
@@ -2494,26 +2494,13 @@ impl Checker {
 				}
 			} else if val Some(p) = arm.pattern() {
 				self.pattern(p, subject);
-				if isUnionType(subject) {
+				if len(unionArms) > 0 {
 					self.valueArm(p, subject);
-				}
-				// int => ..., List<JSON> => ...: a type arm, on a union.
-				if val Some(at) = self.armType(p, subject) {
-					if val Some(ast.Expr.Name(n)) = matchedName(m.subject()) {
-						if val Some(tok) = n.name() {
-							val nv = &types.Var(name: tok.text(), typ: at, pkg: Some(self.pkg), isVal: true);
-							self.scope.elems[tok.text()] = nv;
-							self.recordImplicit(arm.syntax(), nv);
-						}
-					}
-				}
-				// int => ...: the subject has the arm's type in it.
-				if val ast.Pattern.Type(tp) = p {
-					if val Some(ast.Expr.Name(n)) = matchedName(m.subject()) {
-						if val Some(tok) = n.name() {
-							val at = tp.typ().map(tr => self.typeOf(tr, self.scope)).unwrap(types.Invalid);
-							// (*A | *B => ...: of several, as A | B =>.)
-							if !(isUnionType(subject) && isUnionType(at)) {
+					// int => ..., List<JSON> => ...: the subject has the
+					// arm's type in it. (Of several it is any.)
+					if val Some(at) = armOfOne(p, unionArms[i]) {
+						if val Some(ast.Expr.Name(n)) = matchedName(m.subject()) {
+							if val Some(tok) = n.name() {
 								val nv = &types.Var(name: tok.text(), typ: at, pkg: Some(self.pkg), isVal: true);
 								self.scope.elems[tok.text()] = nv;
 								self.recordImplicit(arm.syntax(), nv);
@@ -2587,11 +2574,19 @@ impl Checker {
 			self.scope = outer;
 		}
 		if typeofMatch && !m.arms().any(a => isWildcardArm(a)) {
+			// (~int stands for every type declared from int.)
+			if types.isTypeParam(subject) && anyTilde(types.unalias(subject).(*types.TypeParam).constraint) {
+				members = None;
+			}
 			match members {
-				Some(ms) => for mt in ms {
-					if !covered.any(c => types.identical(c, mt)) {
-						self.error(m.syntax(), `match ${strings.trimSpace(must(m.subject()).syntax().text())} is not exhaustive: missing case ${self.localString(mt)}`);
-						break;
+				Some(ms) => {
+					val nils = isUnionValue(subject) && subject.underlying().(*types.Union).hasNil;
+					var left = ms.find(mt => !hasType(covered, mt)).map(mt => self.localString(mt));
+					if left.isNone() && nils && !covered.any(c => c.isNone()) {
+						left = Some("nil");
+					}
+					if val Some(l) = left {
+						self.error(m.syntax(), `match ${strings.trimSpace(must(m.subject()).syntax().text())} is not exhaustive: missing case ${l}`);
 					}
 				},
 				None => if subject != types.Invalid {
@@ -2646,6 +2641,17 @@ impl Checker {
 	// (None for nil): members of x's type, if it has them.
 	fn typeofArmTypes(&self, p: ast.Pattern, members: ?List<types.Type>, subject: types.Type) List<?types.Type> {
 		var out: List<?types.Type>;
+		if val Or(op) = p {
+			for alt in op.alternatives() {
+				out.push(...self.typeofArmTypes(alt, members, subject));
+			}
+			return out;
+		}
+		if isUnionValue(subject) {
+			if val Some(t) = self.bareCollection(p, subject) {
+				return [Some(t)];
+			}
+		}
 		for t in self.ifaceArmTypes(p) {
 			match t {
 				Some(at) => {
@@ -2657,7 +2663,13 @@ impl Checker {
 							}
 						}
 						match found {
-							Some(mt) => out.push(Some(mt)),
+							Some(mt) => {
+								if !types.identical(mt, at) {
+									// (Lowering reads the arm's type there.)
+									self.recordType(p.syntax(), typeOperand(mt));
+								}
+								out.push(Some(mt));
+							},
 							None => {
 								self.error(p.syntax(), `${self.localString(at)} is not one of the types of ${self.localString(subject)}`);
 								out.push(Some(at));
@@ -2674,7 +2686,12 @@ impl Checker {
 						out.push(Some(at));
 					}
 				},
-				None => out.push(None),
+				None => {
+					if isUnionValue(subject) && !subject.underlying().(*types.Union).hasNil {
+						self.errorOnce(p.syntax(), `nil is not one of the types of ${self.localString(subject)}`);
+					}
+					out.push(None);
+				},
 			}
 		}
 		return out;
@@ -2689,16 +2706,19 @@ impl Checker {
 			Bind(b) => {
 				if val Some(n) = b.name() {
 					// A type's name on a union is a type arm, not a name.
-					if val _, isUnion = t.underlying().(*types.Union); isUnion {
+					if isUnionValue(t) {
 						if val Some(o) = self.nameHere(n.text()) {
-							if val tn, ok = o.(*types.TypeName); ok {
-								if len(self.predecls) > 0 && self.predecls.get(n.text()).isSome() {
-									// (Lowering, which would find the
-									// package's function by the name,
-									// reads the arm's type here.)
-									self.recordType(p.syntax(), typeOperand(tn.objType()));
-								}
+							if val _, ok = o.(*types.TypeName); ok {
 								self.typeInPattern(b.syntax());
+								return;
+							}
+						}
+					}
+					// int => ... of a value whose type is a T: no new name.
+					if types.isTypeParam(t) && !withinPattern(b.syntax()) {
+						if val Some(o) = self.nameHere(n.text()) {
+							if val _, ok = o.(*types.TypeName); ok {
+								self.error(b.syntax(), `${n.text()} can't match a value of type ${self.localString(t)}: ${n.text()} is a type, and a pattern tests the value: to match on its type, write match typeof(v) { ${n.text()} => ... }`);
 								return;
 							}
 						}
@@ -2746,7 +2766,7 @@ impl Checker {
 					// (An arm of a match on a union: valueArm. Ok(()) of a
 					// Result<void, E>: void's one value.)
 					val isVoid = len(elems) == 0 && isVoidType(t);
-					if t != types.Invalid && !isVoid && (!isUnionType(t) || withinPattern(tp.syntax())) {
+					if t != types.Invalid && !isVoid && (!isUnionValue(t) || withinPattern(tp.syntax())) {
 						self.error(tp.syntax(), `cannot match ${self.localString(t)} with a tuple pattern`);
 					}
 					for e in elems {
@@ -2913,9 +2933,6 @@ impl Checker {
 		}
 	}
 
-	// missingCase returns a case the arms of a match on a value of type t
-	// don't cover: a variant of an enum, a member of a union. Arms with
-	// guards cover nothing.
 	// unreachedArms reports the arms no value gets to: one after an arm
 	// that matches every value, and one whose pattern an earlier arm
 	// has. (An arm with a guard may not match, and hides nothing.)
@@ -2946,471 +2963,6 @@ impl Checker {
 		}
 	}
 
-	fn missingCase(&self, t: types.Type, arms: List<ast.MatchArm>) ?string {
-		var pats: List<ast.Pattern>;
-		for arm in arms {
-			if val Some(_) = arm.guard() {
-				continue;
-			}
-			if val Some(p) = arm.pattern() {
-				pats.push(p);
-			}
-		}
-		return self.missingOf(t, pats);
-	}
-
-	// missingOf returns a value of type t none of the patterns matches,
-	// written as a pattern (Neg(Neg(_))), if there is one. It looks into
-	// one-field payloads, and takes a variant with several fields as
-	// covered by any arm for it whose parts it can't tell apart.
-	// missingList returns a list no list pattern matches, if there is
-	// one: lengths up to the longest pattern's are checked one by one,
-	// then the longer ones together ([_, _, ...]). For a length, the
-	// patterns may test one element position; tests of several are
-	// assumed to cover it.
-	fn missingList(&self, elem: types.Type, pats: List<ast.ListPat>) ?string {
-		var longest = 0;
-		for lp in pats {
-			val n = lp.elements().count(e => !isRestPat(e));
-			if n > longest {
-				longest = n;
-			}
-		}
-		for n in longest + 2 {
-			val open = n == longest + 1; // n or more elements
-			var rows: List<List<?ast.Pattern>>;
-			for lp in pats {
-				val els = lp.elements();
-				var restAt = -1;
-				for i, e in els {
-					if isRestPat(e) {
-						restAt = i;
-					}
-				}
-				if restAt < 0 {
-					if len(els) == n && !open {
-						rows.push(els.map(e => Some(e)).collect());
-					}
-					continue;
-				}
-				val pre = els.take(restAt).collect();
-				val suf = els.skip(restAt + 1).collect();
-				if len(pre) + len(suf) > n {
-					continue;
-				}
-				var row: List<?ast.Pattern>;
-				for e in pre {
-					row.push(Some(e));
-				}
-				for _ in n - len(pre) - len(suf) {
-					row.push(None);
-				}
-				for e in suf {
-					row.push(Some(e));
-				}
-				rows.push(row);
-			}
-			val shape = (cols: List<string>) => {
-				var all = cols.concat();
-				if open {
-					all.push("...");
-				}
-				return "[" + strings.join(all, ", ") + "]";
-			};
-			var blanks: List<string>;
-			for _ in n {
-				blanks.push("_");
-			}
-			if len(rows) == 0 {
-				return Some(shape(blanks));
-			}
-			// Covered when a row matches anything.
-			if rows.any(r => r.all(c => isNone(c) || irrefutable(must(c)))) {
-				continue;
-			}
-			// The columns some row tests.
-			var tested: List<int>;
-			for r in rows {
-				for i, c in r {
-					if val Some(p) = c {
-						if !irrefutable(p) && !tested.contains(i) {
-							tested.push(i);
-						}
-					}
-				}
-			}
-			if len(tested) != 1 {
-				continue;
-			}
-			val col = tested[0];
-			var colPats: List<ast.Pattern>;
-			for r in rows {
-				if val Some(p) = r[col] {
-					colPats.push(p);
-				}
-			}
-			if val Some(m) = self.missingOf(elem, colPats) {
-				var cols = blanks.concat();
-				cols[col] = m;
-				return Some(shape(cols));
-			}
-		}
-		return None;
-	}
-
-	fn missingOf(&self, t: types.Type, pats: List<ast.Pattern>) ?string {
-		if t == types.Invalid {
-			return None;
-		}
-		// Patterns that match anything.
-		for p in pats {
-			if self.matchesAll(p, t) {
-				return None;
-			}
-		}
-		// Lists matched by list patterns.
-		if val sl, ok = coreType(t).(*types.Slice); ok {
-			var lists: List<ast.ListPat>;
-			for p in flattenOr(pats) {
-				if val ast.Pattern.List(lp) = p {
-					lists.push(lp);
-				}
-			}
-			if len(lists) > 0 {
-				return self.missingList(sl.elem, lists);
-			}
-		}
-		// Tuples, column by column.
-		if val tt, ok = t.underlying().(*types.Tuple); ok {
-			var rows: List<List<ast.Pattern>> = [];
-			for p in flattenOr(pats) {
-				if val ast.Pattern.Tuple(tp) = p {
-					val els = tp.elements();
-					if len(els) == len(tt.elems) {
-						rows.push(els);
-					}
-				}
-			}
-			if val Some(cols) = self.missingRow(tt.elems, rows) {
-				return Some("(" + strings.join(cols, ", ") + ")");
-			}
-			return None;
-		}
-		// A bool takes true and false; another basic value a pattern
-		// that matches anything (checked above).
-		if val b, ok = t.underlying().(*types.Basic); ok {
-			if isBoolean(b) {
-				for lit in ["true", "false"] {
-					if !flattenOr(pats).any(p => isLiteral(p, lit)) {
-						return Some(lit);
-					}
-				}
-				return None;
-			}
-			return Some("_");
-		}
-		val target = derefEnum(t);
-		{
-			val u = target.underlying();
-			match typeof(u) {
-				*types.Enum => {
-					for v in u.variants {
-						var subs: List<ast.Pattern>;
-						var any = false;
-						for p in flattenOr(pats) {
-							if val ast.Pattern.Variant(vp) = p {
-								val path = vp.path();
-								if len(path) > 0 && path[len(path) - 1].text() == v.name {
-									any = true;
-									val args = vp.args();
-									if len(args) == 1 {
-										subs.push(args[0]);
-									} else if len(args) == 0 && len(vp.fields()) == 0 || args.all(a => irrefutable(a)) && vp.fields().all(f => isNone(f.pattern()) || irrefutable(must(f.pattern()))) {
-										subs.push(ast.wildcardOf(p));
-									}
-								}
-							}
-						}
-						if !any {
-							return Some(v.name);
-						}
-						if len(v.fields) == 1 && len(subs) > 0 {
-							if val Some(m) = self.missingOf(v.fields[0].typ, subs) {
-								return Some(`${v.name}(${m})`);
-							}
-						} else if len(v.fields) == 1 && len(subs) == 0 {
-							return Some(`${v.name}(_)`);
-						}
-					}
-				}
-				*types.Union => {
-					var covered: Map<string, bool> = {};
-					for p in flattenOr(pats) {
-						for name in self.coveredBy(p, t) {
-							covered[name] = true;
-						}
-					}
-					for m in u.members {
-						if !covered[m.string()] {
-							return Some(m.string());
-						}
-					}
-					if u.hasNil && !covered["nil"] {
-						return Some("nil");
-					}
-				}
-				*types.Interface | *types.Pointer | *types.Signature | *types.MapType | *types.Chan => {
-					// A value of an interface, a pointer: only an arm
-					// that matches anything covers the rest. (Code
-					// translated from Go has switches without a default.)
-					if !translatedPkg(self.pkg.path) {
-						return Some("_");
-					}
-				}
-				_ => {},
-			}
-		}
-		return None;
-	}
-
-	// missingRow returns values of the types none of the rows of
-	// patterns matches (one pattern for each), if there are some: the
-	// first column's cases (true and false, an enum's variants, or
-	// anything else), each with the rows that match it, then the rest.
-	fn missingRow(&self, ts: List<types.Type>, rows: List<List<ast.Pattern>>) ?List<string> {
-		if len(ts) == 0 {
-			if len(rows) == 0 {
-				return Some([]);
-			}
-			return None;
-		}
-		val t = ts[0];
-		val rest = ts.skip(1).collect();
-		var cases: List<string> = [];
-		if isBoolean(t) {
-			cases = ["true", "false"];
-		} else if val e, ok = derefEnum(t).underlying().(*types.Enum); ok {
-			cases = e.variants.map(v => v.name).collect();
-		}
-		if len(cases) == 0 {
-			// Values without a list of cases: the rows that match anything.
-			val left = rows.filter(r => self.matchesAll(r[0], t)).map(r => r.skip(1).collect()).collect();
-			if val Some(m) = self.missingRow(rest, left) {
-				return Some(["_"].concat(m));
-			}
-			return None;
-		}
-		for c in cases {
-			val left = rows.filter(r => self.matchesAll(r[0], t) || self.patternIs(r[0], c)).map(r => r.skip(1).collect()).collect();
-			if val Some(m) = self.missingRow(rest, left) {
-				return Some([c].concat(m));
-			}
-		}
-		return None;
-	}
-
-	// patternIs reports whether p matches the case c of a value (true,
-	// false, a variant's name), whatever its parts.
-	fn patternIs(&self, p: ast.Pattern, c: string) bool {
-		match p {
-			Literal(_) => return isLiteral(p, c),
-			Bind(_) => return ast.patternName(p) == Some(c),
-			Variant(vp) => {
-				val path = vp.path();
-				return len(path) > 0 && path[len(path) - 1].text() == c;
-			},
-			Or(op) => return op.alternatives().any(a => self.patternIs(a, c)),
-			_ => return false,
-		}
-	}
-
-	// matchesAll reports whether a pattern matches every value of type t.
-	fn matchesAll(&self, p: ast.Pattern, t: types.Type) bool {
-		match p {
-			Wildcard(_) => return true,
-			Bind(_) => {
-				if val Some(_) = self.armType(p, t) {
-					return false;
-				}
-				// A bare name that is a unit variant or a constant tests
-				// for it.
-				if val Some(n) = ast.patternName(p) {
-					if val e, ok = derefEnum(t).underlying().(*types.Enum); ok {
-						if val Some(_) = e.variant(n) {
-							return false;
-						}
-					}
-					if val Some(_) = self.constNamed(n) {
-						return false;
-					}
-					if val Some(_) = self.fixedNamed(n) {
-						return false;
-					}
-				}
-				return true;
-			},
-			Or(op) => return op.alternatives().any(a => self.matchesAll(a, t)),
-			_ => return false,
-		}
-	}
-
-	// coveredBy returns the variants (or union members) a pattern covers
-	// entirely, or "*" for all.
-	fn coveredBy(&self, p: ast.Pattern, t: types.Type) List<string> {
-		match p {
-			Wildcard(_) => return ["*"],
-			Bind(b) => {
-				if val Some(at) = self.armType(p, t) {
-					return [at.string()];
-				}
-				if val Some(n) = b.name() {
-					if val Some(_) = self.constNamed(n.text()) {
-						return [];
-					}
-					if val Some(_) = self.fixedNamed(n.text()) {
-						return [];
-					}
-				}
-				return ["*"];
-			},
-			Literal(l) => {
-				if strings.trimSpace(l.syntax().text()) == "nil" {
-					return ["nil"];
-				}
-				return [];
-			},
-			Or(op) => {
-				var out: List<string>;
-				for alt in op.alternatives() {
-					out.push(...self.coveredBy(alt, t));
-				}
-				return out;
-			},
-			Type(tp) => {
-				// (*A | *B, written as one type: each.)
-				return match tp.typ().map(tr => self.typeOf(tr, self.scope)) {
-					Some(at) => match typeof(at) {
-						*types.Union => at.members.map(m => m.string()).collect().concat(if at.hasNil { ["nil"] } else { [] }),
-						_ => [at.string()],
-					},
-					None => [],
-				};
-			},
-			Variant(vp) => {
-				if val Some(at) = self.armType(p, t) {
-					return [at.string()];
-				}
-				val path = vp.path();
-				if len(path) == 0 {
-					return [];
-				}
-				// A variant whose parts are all irrefutable covers it.
-				for a in vp.args() {
-					if !irrefutable(a) {
-						return [];
-					}
-				}
-				for fp in vp.fields() {
-					if val Some(sub) = fp.pattern() {
-						if !irrefutable(sub) {
-							return [];
-						}
-					}
-				}
-				return [path[len(path) - 1].text()];
-			},
-			_ => return [],
-		}
-	}
-
-	// armType returns the type a match arm on a union names: int,
-	// List<JSON> (the union's member of that generic type).
-	fn armType(&self, p: ast.Pattern, subject: types.Type) ?types.Type {
-		val u, ok = subject.underlying().(*types.Union);
-		if !ok {
-			return None;
-		}
-		var name = "";
-		match p {
-			Bind(b) => if val Some(n) = b.name() {
-				name = n.text();
-			},
-			Variant(vp) => {
-				val path = vp.path();
-				if len(path) == 1 {
-					name = path[0].text();
-				}
-			},
-			_ => {},
-		}
-		if name == "" {
-			return None;
-		}
-		if val Some(o) = self.nameHere(name) {
-			// List<JSON>, Map<string, JSON>: the member of the collection
-			// type, or with no type arguments the member that is a list
-			// (a map, an array).
-			if types.isCollectionName(o) {
-				if val Variant(vp) = p {
-					if val Some(args) = vp.syntax().firstChild(cst.NodeKind.GenericArgList) {
-						val nodes = args.children().filter(c => ast.typeRef(c).isSome() || ast.expr(c).isSome()).collect();
-						val t = self.collectionType(vp.path()[0], vp.syntax(), nodes, self.scope);
-						val mt = u.members.find(m => types.identical(m, t)) ?? t;
-						if t != types.Invalid && !u.members.any(m => types.identical(m, t)) {
-							self.errorOnce(p.syntax(), `${self.localString(t)} is not one of the types of ${self.localString(subject)}`);
-						}
-						// (Lowering reads the arm's type here.)
-						self.recordType(vp.syntax(), typeOperand(mt));
-						return Some(mt);
-					}
-				}
-				for m in u.members {
-					val um = types.unalias(m);
-					val _, isList = um.(*types.Slice);
-					val _, isMap = um.(*types.MapType);
-					val _, isArray = um.(*types.Array);
-					if isList && name == "List" || isMap && name == "Map" || isArray && name == "Array" {
-						self.recordType(p.syntax(), typeOperand(m));
-						return Some(m);
-					}
-				}
-				return None;
-			}
-			if val tn, ok = o.(*types.TypeName); ok {
-				val t = tn.objType();
-				for m in u.members {
-					if types.identical(m, t) {
-						// (A type parameter's name, or a local type's, is
-						// not one that lowering finds in the package.)
-						if self.pkg.scope.elems.get(name).isNone() {
-							self.recordType(p.syntax(), typeOperand(m));
-						}
-						return Some(m);
-					}
-					if val mn, ok = types.unalias(m).(*types.Named); ok {
-						if val tnn, ok2 = types.unalias(t).(*types.Named); ok2 && (mn.origin ?? mn) == (tnn.origin ?? tnn) {
-							return Some(m);
-						}
-					}
-				}
-				// (A union's name stands for its types, each an arm's.)
-				if val _, isUnion = types.unalias(t).(*types.Union); !isUnion && t != types.Invalid {
-					self.errorOnce(p.syntax(), `${self.localString(t)} is not one of the types of ${self.localString(subject)}`);
-				}
-				return Some(t);
-			}
-		}
-		// n => ...: a name that is no type. An arm of a union's match
-		// names one of its types, or is _ for the others. (Within another
-		// pattern, Some(n), it names the value.)
-		if val Bind(_) = p {
-			if name != "nil" && name != "_" && !withinPattern(p.syntax()) {
-				self.errorOnce(p.syntax(), `a match on ${self.localString(subject)} has type arms, and ${name} is no type: write _ for the others (the value keeps its name)`);
-			}
-		}
-		return None;
-	}
-
 	// valueArm reports an arm of a match on the union subject that
 	// tests for a value (3 =>, (a, b) =>, [x] =>): its arms are types.
 	fn valueArm(&self, p: ast.Pattern, subject: types.Type) {
@@ -3433,7 +2985,7 @@ impl Checker {
 	// against a value of type t: as a match's arm, but that a union's
 	// types are not asked for.
 	fn tested(&self, p: ast.Pattern, t: types.Type) {
-		if isUnionType(t) && !types.isTypeParam(t) {
+		if isUnionValue(t) {
 			for alt in flattenOr([p]) {
 				val text = strings.trimSpace(alt.syntax().text());
 				val names = match alt {
@@ -3462,7 +3014,7 @@ impl Checker {
 
 	// testName checks p, for which testsName, against a value of type t.
 	fn testName(&self, p: ast.Expr, t: types.Type) {
-		if isUnionType(t) && !types.isTypeParam(t) {
+		if isUnionValue(t) {
 			val name = strings.trimSpace(p.syntax().text());
 			self.error(p.syntax(), `${name} is a value, and a union is asked its type first: write if v == ${name}`);
 			self.valueExpr(p, None);
@@ -3522,6 +3074,18 @@ impl Checker {
 
 	fn typeWithin(&self, at: cst.Node) {
 		self.errorOnce(at, `${strings.trimSpace(at.text())} is a type, which only a whole arm tests for: name the value here, and match on it`);
+	}
+
+	// notPubConst reports the constant pkg.C that a pattern names, if the
+	// package keeps it for itself.
+	fn notPubConst(&self, path: List<cst.SyntaxToken>) {
+		if val Some((_, o)) = self.scope.lookupParent(path[0].text()) {
+			if val pn, ok = o.(*types.PkgName); ok && pn.imported.gloss {
+				if pn.imported.scope.lookup(path[1].text()).map(x => !x.isPub()).unwrap(false) {
+					self.errorTok(path[1], `${path[1].text()} is not pub in package ${pn.imported.name}`);
+				}
+			}
+		}
 	}
 
 	// namesConst reports whether path, a pattern's name, is a constant's.
@@ -3684,8 +3248,16 @@ impl Checker {
 				return false;
 			},
 		}
+		// (What is left of the path is the type and its variant: E.x.Red
+		// has a name too many.)
+		var most = 2;
+		if val Some((_, q)) = self.scope.lookupParent(path[0].text()) {
+			if val _, isPkg = q.(*types.PkgName); isPkg {
+				most = 3;
+			}
+		}
 		val tn, isType = must(o).(*types.TypeName);
-		if !isType || len(path) > 3 {
+		if !isType || len(path) > most {
 			self.error(vp.syntax(), `${text} can't match a value of type ${self.localString(et)}: a pattern tests for a literal, a constant or an enum's variant`);
 			return false;
 		}
@@ -3722,8 +3294,8 @@ impl Checker {
 		if len(path) == 0 {
 			return;
 		}
-		if val _, isUnion = t.underlying().(*types.Union); isUnion {
-			// A type arm (see armType), named as a type is.
+		if isUnionValue(t) {
+			// A type arm (see unionArm), named as a type is.
 			if strings.hasPrefix(strings.trimSpace(vp.syntax().text()), ".") {
 				val n = path[len(path) - 1].text();
 				self.error(vp.syntax(), `a match on ${t.string()} has type arms: write ${n}, not .${n}`);
@@ -3786,10 +3358,13 @@ impl Checker {
 			}
 			return;
 		}
-		val alone = len(vp.args()) == 0 && len(vp.fields()) == 0 && !(isEnum && self.isVariant(name, t));
+		// (pkg.Red is the package's constant, if it has one: it names no
+		// type before a variant.)
+		val alone = len(vp.args()) == 0 && len(vp.fields()) == 0 && (!(isEnum && self.isVariant(name, t)) || self.packageConst(vp));
 		// pkg.C, i8.Max: the constant, compared.
 		if alone && len(path) == 2 {
 			if val Some((v, kt)) = self.pathConst(path[0], name) {
+				self.notPubConst(path);
 				self.constPattern(vp.syntax(), constantOf(kt, v), t);
 				self.recordType(vp.syntax(), constantOf(patternConstType(t, kt), v));
 				return;
@@ -4405,13 +3980,15 @@ fn isPanicCall(e: ast.Expr) bool {
 impl Checker {
 	// literalPattern records a literal pattern's value, as a constant of
 	// the matched part's type t: 0, -1, "a", 'x', true.
-	// constNamed returns the constant a pattern's name denotes, if any.
+	// constNamed returns the constant a pattern's name denotes, if any,
+	// worked out: methods are checked before the package's constants.
 	// patternNamed reports whether the variant pattern vp has something
 	// to test in a value of type t, or an error says it has not.
 	fn patternNamed(&self, vp: ast.VariantPat, t: types.Type) bool {
 		val u = derefEnum(t).underlying();
 		match typeof(u) {
-			*types.Enum | *types.Tuple | *types.Struct | *types.Union => return true,
+			*types.Enum | *types.Tuple | *types.Struct => return true,
+			*types.Union => return !types.isTypeParam(t),
 			*types.Interface => {
 				// (A type's name alone has its own error; with a
 				// payload, Sq(q), it is no more a variant than any
@@ -4478,6 +4055,7 @@ impl Checker {
 	fn constNamed(&self, name: string) ?*types.Const {
 		if val Some((_, o)) = self.scope.lookupParent(name) {
 			if val k, ok = o.(*types.Const); ok {
+				self.resolvePackageConst(k);
 				return Some(k);
 			}
 			return None;
@@ -4491,6 +4069,7 @@ impl Checker {
 		}
 		if val Some((_, o)) = self.scope.lookupParent(flipCase(name)) {
 			if val k, ok = o.(*types.Const); ok && k.name != name {
+				self.resolvePackageConst(k);
 				return Some(k);
 			}
 		}
@@ -4673,6 +4252,34 @@ fn isUnionType(t: types.Type) bool {
 	return false;
 }
 
+// isUnionValue reports whether a value of type t is a union's, with a tag:
+// not one of a type parameter whose constraint is A | B.
+fn isUnionValue(t: types.Type) bool {
+	return isUnionType(t) && !types.isTypeParam(t);
+}
+
+// hasType reports whether ts has t.
+fn hasType(ts: List<?types.Type>, t: types.Type) bool {
+	return ts.any(x => x.map(x => types.identical(x, t)).unwrap(false));
+}
+
+// anyTilde reports whether the constraint c lists a ~T.
+fn anyTilde(c: types.Type) bool {
+	if val i, ok = c.underlying().(*types.Interface); ok {
+		return i.terms.any(t => t.tilde) || i.embeddeds.any(e => anyTilde(e));
+	}
+	return false;
+}
+
+// armOfOne returns the type of the arm p of a match on a union, ts, if it
+// is written as one type.
+fn armOfOne(p: ast.Pattern, ts: List<?types.Type>) ?types.Type {
+	if val Or(_) = p {
+		return None;
+	}
+	return if len(ts) == 1 { ts[0] } else { None };
+}
+
 impl Checker {
 	// ifaceArmTypes returns the types an arm of match typeof(x) of an
 	// interface names (None for nil), checking that they are types.
@@ -4685,16 +4292,7 @@ impl Checker {
 				// (Lowering reads the arm's type here.)
 				self.recordType(p.syntax(), typeOperand(t));
 				// *A | *B written as one type: its types, each an arm's.
-				if val u, ok = t.(*types.Union); ok {
-					for mt in u.members {
-						out.push(Some(mt));
-					}
-					if u.hasNil {
-						out.push(None);
-					}
-				} else {
-					out.push(Some(t));
-				}
+				out.push(...typesOfArm(t));
 			},
 			Or(op) => for alt in op.alternatives() {
 				out.push(...self.ifaceArmTypes(alt));
@@ -4707,91 +4305,243 @@ impl Checker {
 				}
 			},
 			_ => {
-				val text = strings.trimSpace(p.syntax().text());
-				val toks = p.syntax().tokens();
-				var found = Option<types.Type>.None;
-				var last = 0; // the type's name, in toks: T, or pkg.T
-				if len(toks) > 2 && toks[1].text() == "." {
-					last = 2;
-					if val Some((_, o)) = self.scope.lookupParent(toks[0].text()) {
-						if val pn, ok = o.(*types.PkgName); ok && (len(toks) == 3 || toks[3].text() == "<") {
-							val name = toks[2].text();
-							if val Some(x) = pn.imported.scope.lookup(name) {
-								if val tn, ok = x.(*types.TypeName); ok {
-									if !tn.isPub() && pn.imported.gloss {
-										self.errorTok(toks[2], `${name} is not pub in package ${pn.imported.name}`);
-										out.push(Some(types.Invalid));
-										return out;
-									}
-									self.recordUse(toks[0], pn);
-									pn.used = true;
-									self.recordUse(toks[2], tn);
-									found = Some(tn.objType());
-								}
-							}
-						}
-					}
-				} else {
-					found = self.typeCaseName(p.syntax());
-				}
-				// Node<I>, List<Node<I>>, pkg.Node<I>: instantiated.
-				if val Some(args) = p.syntax().firstChild(cst.NodeKind.GenericArgList) {
-					val nodes = args.children().filter(c => ast.typeRef(c).isSome() || ast.expr(c).isSome()).collect();
-					if val Some(t) = found {
-						var collection = false;
-						if val Some((_, o)) = self.scope.lookupParent(toks[0].text()) {
-							collection = last == 0 && types.isCollectionName(o);
-						}
-						if collection {
-							found = Some(self.collectionType(toks[0], p.syntax(), nodes, self.scope));
-						} else {
-							val want = match typeof(t) {
-								*types.Named => len(t.tparams),
-								*types.Alias => len(t.tparams),
-								_ => 0,
-							};
-							if want != len(nodes) {
-								val name = toks[last].text();
-								self.error(p.syntax(), if want == 0 {
-									`${name} is not a generic type: it takes no type arguments`
-								} else {
-									`${name} takes ${want} type ${if want == 1 { "argument" } else { "arguments" }}, not ${len(nodes)}`
-								});
-								out.push(Some(types.Invalid));
-								return out;
-							}
-							var targs: List<types.Type>;
-							val tps = constParamsOf(t);
-							for i, c in nodes {
-								if i < len(tps) && tps[i].constOf.isSome() {
-									// Vec<3>: a constant parameter's argument.
-									targs.push(self.constArg(c, self.scope, tps[i]));
-								} else if val Some(tr) = ast.typeRef(c) {
-									targs.push(self.typeOf(tr, self.scope));
-								} else {
-									targs.push(types.Invalid);
-								}
-							}
-							val inst = types.instantiate(t, targs);
-							match typeof(t) {
-								*types.Alias => self.typeArgs(p.syntax(), t.tparams, targs),
-								_ => self.instanceArgs(p.syntax(), inst),
-							}
-							found = Some(inst);
-						}
-					}
-				}
-				match found {
-					Some(t) => {
-						self.recordType(p.syntax(), typeOperand(t));
-						out.push(Some(t));
-					},
-					None => self.error(p.syntax(), `${text} is not a type`),
+				match self.typeWritten(p, false) {
+					// (The name of a union: its types.)
+					Some(t) => out.push(...typesOfArm(t)),
+					None => self.error(p.syntax(), `${strings.trimSpace(p.syntax().text())} is not a type`),
 				}
 			},
 		}
 		return out;
 	}
+
+	// typeWritten returns the type that p, a name in the arm of a match of
+	// types, says, or None if it is no type's. Lowering reads it at p. In a
+	// match on a union (inUnion) a name means there what it means in the
+	// other patterns, and List alone is a type (see unionArm).
+	fn typeWritten(&self, p: ast.Pattern, inUnion: bool) ?types.Type {
+		val toks = p.syntax().tokens();
+		if len(toks) == 0 {
+			return None;
+		}
+		var found = Option<types.Type>.None;
+		var last = 0; // the type's name, in toks: T, or pkg.T
+		if len(toks) > 2 && toks[1].text() == "." {
+			last = 2;
+			if val Some((_, o)) = self.scope.lookupParent(toks[0].text()) {
+				if val pn, ok = o.(*types.PkgName); ok && (len(toks) == 3 || toks[3].text() == "<") {
+					val name = toks[2].text();
+					if val Some(x) = pn.imported.scope.lookup(name) {
+						if val tn, ok = x.(*types.TypeName); ok {
+							if !tn.isPub() && pn.imported.gloss {
+								self.errorTok(toks[2], `${name} is not pub in package ${pn.imported.name}`);
+								return Some(types.Invalid);
+							}
+							self.recordUse(toks[0], pn);
+							pn.used = true;
+							self.recordUse(toks[2], tn);
+							found = Some(tn.objType());
+						}
+					}
+				}
+			}
+		} else if inUnion {
+			if val Some(o) = self.nameHere(toks[0].text()) {
+				if val tn, ok = o.(*types.TypeName); ok {
+					self.recordUse(toks[0], tn);
+					found = Some(tn.objType());
+				}
+			}
+		} else {
+			found = self.typeCaseName(p.syntax());
+		}
+		// Node<I>, List<Node<I>>, pkg.Node<I>: instantiated.
+		if val Some(args) = p.syntax().firstChild(cst.NodeKind.GenericArgList) {
+			val nodes = args.children().filter(c => ast.typeRef(c).isSome() || ast.expr(c).isSome()).collect();
+			var collection = false;
+			if val Some(o) = self.nameHere(toks[0].text()) {
+				collection = last == 0 && types.isCollectionName(o);
+			}
+			if collection {
+				found = Some(self.collectionType(toks[0], p.syntax(), nodes, self.scope));
+			} else if val Some(t) = found {
+				val want = match typeof(t) {
+					*types.Named => len(t.tparams),
+					*types.Alias => len(t.tparams),
+					_ => 0,
+				};
+				if want != len(nodes) {
+					val name = toks[last].text();
+					self.error(p.syntax(), if want == 0 {
+						`${name} is not a generic type: it takes no type arguments`
+					} else {
+						`${name} takes ${want} type ${if want == 1 { "argument" } else { "arguments" }}, not ${len(nodes)}`
+					});
+					return Some(types.Invalid);
+				}
+				var targs: List<types.Type>;
+				val tps = constParamsOf(t);
+				for i, c in nodes {
+					if i < len(tps) && tps[i].constOf.isSome() {
+						// Vec<3>: a constant parameter's argument.
+						targs.push(self.constArg(c, self.scope, tps[i]));
+					} else if val Some(tr) = ast.typeRef(c) {
+						targs.push(self.typeOf(tr, self.scope));
+					} else {
+						targs.push(types.Invalid);
+					}
+				}
+				val inst = types.instantiate(t, targs);
+				match typeof(t) {
+					*types.Alias => self.typeArgs(p.syntax(), t.tparams, targs),
+					_ => self.instanceArgs(p.syntax(), inst),
+				}
+				found = Some(inst);
+			}
+		}
+		if val Some(t) = found {
+			self.recordType(p.syntax(), typeOperand(t));
+		}
+		return found;
+	}
+
+	// unionArm returns the types of the union subject that an arm of a
+	// match on it names (None for nil): int, List<JSON>, pkg.T, the name
+	// of a union for all of its types, and with no type arguments the
+	// first type that is a List, or a Tree<...>. A name that is none is
+	// reported; a value (3 =>) is valueArm's.
+	fn unionArm(&self, p: ast.Pattern, subject: types.Type) List<?types.Type> {
+		val u = subject.underlying().(*types.Union);
+		var out: List<?types.Type> = [];
+		match p {
+			Or(op) => {
+				for alt in op.alternatives() {
+					out.push(...self.unionArm(alt, subject));
+				}
+				return out;
+			},
+			Literal(l) => {
+				if strings.trimSpace(l.syntax().text()) == "nil" {
+					out.push(None);
+				}
+				return out;
+			},
+			Bind(_) | Type(_) => {},
+			Variant(vp) => if vp.isImplicit() || len(vp.args()) > 0 || len(vp.fields()) > 0 {
+				return out;
+			},
+			_ => return out,
+		}
+		var written = Option<types.Type>.None;
+		val name = p.syntax().tokens().first().map(t => t.text()).unwrap("");
+		if val Type(tp) = p {
+			written = tp.typ().map(tr => self.typeOf(tr, self.scope));
+		} else if val Some(m) = self.bareCollection(p, subject) {
+			return [Some(m)];
+		} else {
+			written = self.typeWritten(p, true);
+			if val (None, Bind(_)) = (written, p) {
+				// n => ...: an arm names one of the types, or is _ for the
+				// others.
+				self.errorOnce(p.syntax(), `a match on ${self.localString(subject)} has type arms, and ${name} is no type: write _ for the others (the value keeps its name)`);
+			}
+		}
+		val t = match written {
+			Some(t) => t,
+			None => return out,
+		};
+		if t == types.Invalid {
+			return [Some(t)];
+		}
+		for x in typesOfArm(t) {
+			val m = x.andThen(a => u.members.find(m => sameArmType(m, a)));
+			if m.isNone() && (x.isSome() || !u.hasNil) {
+				self.errorOnce(p.syntax(), `${x.map(a => self.localString(a)).unwrap("nil")} is not one of the types of ${self.localString(subject)}`);
+				return [Some(types.Invalid)];
+			}
+			out.push(m);
+		}
+		// (Lowering reads the arm's type here.)
+		if len(out) == 1 && !isUnionOnly(t) {
+			self.recordType(p.syntax(), typeOperand(out[0] ?? t));
+		} else {
+			self.recordType(p.syntax(), typeOperand(t));
+		}
+		return out;
+	}
+
+	// bareCollection returns the first type of the union subject that is a
+	// list, if p is List alone, and so for Map and Array.
+	fn bareCollection(&self, p: ast.Pattern, subject: types.Type) ?types.Type {
+		val toks = p.syntax().tokens();
+		if len(toks) != 1 || p.syntax().firstChild(cst.NodeKind.GenericArgList).isSome() {
+			return None;
+		}
+		val name = toks[0].text();
+		if !self.nameHere(name).map(o => types.isCollectionName(o)).unwrap(false) {
+			return None;
+		}
+		match subject.underlying().(*types.Union).members.find(m => isBuiltAs(m, name)) {
+			Some(m) => {
+				self.recordType(p.syntax(), typeOperand(m));
+				return Some(m);
+			},
+			None => {
+				self.errorOnce(p.syntax(), `${self.localString(subject)} has no type that is ${if name == "Array" { "an" } else { "a" }} ${name}`);
+				return Some(types.Invalid);
+			},
+		}
+	}
+
+	// uncoveredType returns a type of the union subject that no arm
+	// without a guard names, if there is one. ts are the arms' types.
+	fn uncoveredType(&self, subject: types.Type, arms: List<ast.MatchArm>, ts: List<List<?types.Type>>) ?string {
+		var got: List<?types.Type> = [];
+		for i, arm in arms {
+			if arm.guard().isSome() {
+				continue;
+			}
+			if arm.pattern().map(p => self.matchesAll(p, subject)).unwrap(false) || ts[i].any(t => t == Some(types.Invalid)) {
+				return None; // (a type in error may be the one)
+			}
+			got.push(...ts[i]);
+		}
+		val u = subject.underlying().(*types.Union);
+		if val Some(m) = u.members.find(m => !hasType(got, m)) {
+			return Some(m.string());
+		}
+		return if u.hasNil && !got.any(t => t.isNone()) { Some("nil") } else { None };
+	}
+}
+
+// typesOfArm returns the types an arm that says t stands for: those of a
+// union, by its name too (None for nil).
+fn typesOfArm(t: types.Type) List<?types.Type> {
+	if val u, ok = types.unalias(t).(*types.Union); ok {
+		var out: List<?types.Type> = u.members.map(m => Some(m)).collect();
+		if u.hasNil {
+			out.push(None);
+		}
+		return out;
+	}
+	return [Some(t)];
+}
+
+fn isUnionOnly(t: types.Type) bool {
+	val _, ok = types.unalias(t).(*types.Union);
+	return ok;
+}
+
+// isBuiltAs reports whether t is a list, a map or an array, as name
+// (List, Map, Array) says.
+fn isBuiltAs(t: types.Type, name: string) bool {
+	val u = types.unalias(t);
+	return match typeof(u) {
+		*types.Slice => name == "List",
+		*types.MapType => name == "Map",
+		*types.Array => name == "Array",
+		_ => false,
+	};
 }
 
 impl Checker {
@@ -4903,7 +4653,7 @@ fn breaksTo(n: cst.Node, label: string) bool {
 // interface, which no constant has. On a union it is the constant's own
 // too, which says the member it is a value of (constMember).
 fn patternConstType(t: types.Type, kt: types.Type) types.Type {
-	if isUnionType(t) && !types.isTypeParam(t) {
+	if isUnionValue(t) {
 		return kt;
 	}
 	if types.isInterface(t) {
