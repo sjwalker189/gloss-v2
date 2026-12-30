@@ -53,6 +53,9 @@ construct(e, t):
         for a in e.args:
             if a.value /= none:
                 position(a.value)
+            else:
+                give(a, basic(Int),
+                    "argument", [])
         if n > 1:
             error(e, "one size", n)
         return value(t)
@@ -289,6 +292,11 @@ structOfArgs(e, t, u):
                 for p in t.tparams):
             args <- [found(m, p)
                 for p in t.tparams]
+            if any(names(a,
+                    basic(Invalid))
+                    for a in args):
+                lookAll(e.args)
+                return invalid()
             verify(e, t.tparams, args,
                 none)
             return construct(e,

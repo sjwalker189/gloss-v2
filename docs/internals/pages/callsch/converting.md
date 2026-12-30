@@ -41,6 +41,8 @@ conversion(e, t):
             len: lengthFor(v))
     if openArgs(t):
         x <- valued(v, none)
+        if x.mode = Invalid:
+            return invalid()
         m <- []
         unify(under(t), under(x.type), m)
         if any(found(m, p) = none
@@ -203,26 +205,36 @@ convertedTo(x, t, at):
             or kindIn(t, [UnsafePointer]):
         return value(t)
     f <- formOf(v)
+    if param(t):
+        b <- first(b for b in bs
+            if f in [Whole, Fraction]
+            and kindIn(b, numbers())
+            and fits(v, b) /= ok)
+        if b = none: return value(t)
+        why <- "overflows " + text(b)
+        if fits(v, b) = "truncated":
+            why <- "is no whole number"
+        error(at, "constant for a "
+            + "parameter", v, t, b, why)
+        return value(t)
     if bs[0].kind = String
             and f = Whole:
         return constant(t, letter(v))
-    for b in bs:
-        why <- fits(v, b)
-        if f in [Whole, Fraction]
-                and kindIn(b, numbers())
-                and why /= ok:
-            if why /= "truncated":
-                why <- "overflows "
-                    + text(t)
-            error(at, "constant does not "
-                + "convert", v, t, why)
-            return value(t)
+    why <- fits(v, bs[0])
+    if f in [Whole, Fraction]
+            and kindIn(t, numbers())
+            and why /= ok:
+        if why /= "truncated":
+            why <- "overflows " + text(t)
+        error(at, "constant does not "
+            + "convert", v, t, why)
+        return value(t)
     return constant(t, v)
 ```
 
 `u8(3)` is a constant again, and may be used where one is needed. It has to be a value of the type: a constant is not cut off or rounded to a whole number, as a variable is. `letter(v)` is the string with the one character of that number. A number that is no character gives the character `\uFFFD`.
 
-For a type parameter the constant has to fit every type that it may be. The result is a constant of the type `T`.
+For a type parameter the constant has to fit every type that it may be. The result is no constant, for each instance has a value of its own: `T(7) / T(2)` is 3 for an `int` and 3.5 for an `f64`.
 
 {{check callsch-gives}}
 | Expression | Expected | Mode | Type | Value |
@@ -230,7 +242,7 @@ For a type parameter the constant has to fit every type that it may be. The resu
 | `u8(3)` | nothing | `Constant` | `u8` | `3` |
 | `string(65)` | nothing | `Constant` | `string` | `"A"` |
 | `any(1)` | nothing | `Value` | `any` | |
-| `N(1)` | nothing | `Constant` | `N` | `1` |
+| `N(1)` | nothing | `Value` | `N` | |
 | `f64(n)` | nothing | `Value` | `f64` | |
 | `List<u8>("ab")` | nothing | `Value` | `List<u8>` | |
 
@@ -240,7 +252,7 @@ For a type parameter the constant has to fit every type that it may be. The resu
 | `_ = u8(300);` | `cannot convert 300 to u8: overflows u8` |
 | `_ = int(2.5);` | `cannot convert 2.5 to int: truncated` |
 | `_ = int(2.0);` | accepted |
-| `_ = N(1.5);` | `cannot convert 1.5 to N: truncated` |
+| `_ = N(1.5);` | `cannot convert 1.5 to N: N may be int, and 1.5 is no whole number` |
 | `_ = N("a");` | `cannot convert untyped string to N` |
 
 ## transmute

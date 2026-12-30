@@ -13,7 +13,7 @@ This chapter has five pages. This one says what is called. Then come [matching a
 
 What comes in is the node of a call and [the type that is expected](../operands/modes.md#down-and-up) of it. What goes out is [an operand](../operands/modes.md#mode-type-and-constant), as for every expression, with the notes and messages of the arguments on the way.
 
-The pseudocode is [that of 2.10](../operands/modes.md#how-to-read-the-pseudocode), continued. It uses the procedures of that chapter by their names: `expr`, `valued`, `fit`, `check`, `value`, `inOption` and others. [The reference page of this chapter](../ref/callsch-messages.md) has the text of each message and a table of the words that come from elsewhere; keep it open beside the others. The pseudocode does what is right. Where the compiler of today does something else, [the last page](testing.md#what-the-compiler-does-wrongly) says so.
+The pseudocode is [that of 2.10](../operands/modes.md#how-to-read-the-pseudocode), continued. It uses the procedures of that chapter by their names: `expr`, `valued`, `fit`, `check`, `value`, `inOption` and others. [The reference page of this chapter](../ref/callsch-messages.md) has the text of each message and a table of the words that come from elsewhere; keep it open beside the others. [The last page](testing.md) tells how to test your own.
 
 ## The forms
 
@@ -73,6 +73,15 @@ calling(c, x, hint):
         return invalid()
     if x.object is Func:
         x <- special(c, x)
+    if x.mode = PkgMode:
+        lookAll(c.args)
+        n <- x.object.name
+        if exported(current, n) /= none:
+            return error(c.at,
+                "package called, hiding",
+                n)
+        return error(c.at,
+            "package called", n)
     if x.mode = Invalid
             or noOperand(x, c.callee):
         lookAll(c.args)
@@ -144,6 +153,8 @@ The last row shows why `lookAll` is there. Even if the callee is wrong, the argu
 
 **An [[opaque type]] that is a function** cannot be called outside of its package. `Iterator` is one. In this case arrow functions among the arguments are left out, in parentheses or not. Without a type for their parameters they would only add a message.
 
+**A package.** After `import std.fmt` the name `fmt` is the package in this file, even if the program has a function `fmt` in another. `exported(current, n)` looks in the package that is being checked, so that the message can tell its author.
+
 **An Option.** `near?.left` gives [the method's type in an `Option`](../operands/parts.md#what-may-be-absent), so a call with `?.` finds an `Option` where a function should be. The call is checked as one of the function in it, with nothing expected, and what comes out is put into an `Option`, unless it is one already or there is no value. `chainedIn` asks for the `?.` itself: a variable that holds an `Option<fn(int) int>` cannot be called, for it may be `None`.
 
 The examples stand in one function with a parameter for each kind of type, as those of 2.10:
@@ -203,6 +214,7 @@ special(c, x):
             or f.pkg.path
                 /= "gloss/std/sync"
             or len(c.args) /= 1
+            or c.args[0].value = none
             or givesValue(
                 c.args[0].value):
         return x
@@ -224,7 +236,7 @@ unsafely(at, what):
 
 A [[foreign function => 1.11]] can do anything to the memory, so its call has to be in an `unsafe` block. `unsafely` is asked in the same way by [some conversions](converting.md) and [the functions of `unsafe`](builtins.md#the-functions-of-unsafe). In a file that does not import `std.unsafe` it says nothing, for without the import none of them can be named.
 
-`sync.spawn(f)` starts a [[task => 8.11]] and wants an `fn() T`. For a block that gives no value, `() => { work(); }`, the checker takes `spawnVoid` instead, whose parameter is an `fn()`. From there on it is as if the program had named that function. `givesValue` is true for everything but an arrow function, in parentheses or not, with a block in which no `return` has a value and whose last expression, if there is one, gives none.
+`sync.spawn(f)` starts a [[task => 8.11]] and wants an `fn() T`. For a block that gives no value, `() => { work(); }`, the checker takes `spawnVoid` instead, whose parameter is an `fn()`. From there on it is as if the program had named that function. `givesValue` is true for everything but an arrow function, in parentheses or not, with a block in which no `return` has a value and which does not end in an expression. Whether `{ work() }` gives a value would only be known after a look at it. It is left to `spawn`, whose `T` is `void` then, and the task is the same.
 
 ## Embedded files
 

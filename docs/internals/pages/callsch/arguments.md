@@ -84,11 +84,18 @@ inOrder(c, s, done):
     to <- code(c.callee)
     for k from 0 to len(as) - 1:
         t <- paramAt(s, k)
-        if k = len(as) - 1 and dots(as)
-                and s.variadic
-                and k >= n - 1:
+        rest <- k = len(as) - 1
+            and s.variadic
+            and k >= n - 1
+        if rest and dots(as):
             t <- s.params[n - 1].typ
-        if t /= none:
+        if t /= none and not rest
+                and as[k].value
+                is SpreadExpr:
+            look(as[k], none)
+            error(as[k],
+                "dots nowhere", as[k])
+        else if t /= none:
             give(as[k], t,
                 "argument to " + to, done)
         else:
@@ -114,7 +121,7 @@ mayMiss(p):
         and u.fields = []
 ```
 
-For `sum`, `paramAt` gives `int` for `k` = 0 by the first parameter, and `int` for every other `k` as the element of the list `rest`. `xs...` is for the list itself.
+For `sum`, `paramAt` gives `int` for `k` = 0 by the first parameter, and `int` for every other `k` as the element of the list `rest`. `xs...` is for the list itself, and makes no sense in any other place.
 
 `needed` counts how many arguments there have to be. Parameters with a default are left out from the end backwards, up to the first that has none. So is a parameter of an empty struct type, and with it `void`: `Ok()` for a `Result<void, E>` needs no value. The variadic parameter is never needed.
 
@@ -161,6 +168,7 @@ saidAlready(x, t):
 | `_ = greet();` | `not enough arguments in call to greet: have 0, want 1` |
 | `_ = sum();` | `not enough arguments in call to sum: have 0, want 1` |
 | `_ = sum(1, xs...);` | accepted |
+| `_ = add(xs..., 1);` | `xs... is for a variadic parameter, whose values the list has: here it has no meaning` |
 | `_ = f("a");` | `cannot use "a" (untyped string constant) as int value in argument to f` |
 | `nothing();` | accepted |
 
@@ -241,20 +249,28 @@ A name is compared to the letter. A variadic parameter cannot be named, for `res
 
 ## The results of a call
 
-`add(pair())` is allowed, where `pair` returns `(int, int)`. The two results are the two arguments. It is so only if the call is the one argument and the function has more than one parameter.
+`add(pair())` is allowed, where `pair` returns `(int, int)`. The two results are the two arguments. It is so only if the call is the one argument and the function takes several: it has more than one parameter, or a variadic one. So `fmt.println(pair())` writes two values.
+
+A function with a variadic parameter alone could also take the tuple as one argument. It does so if its elements are tuples, so that `pairs.push(pair())` adds one, and if the tuple is the one result of a generic function. `fmt.println(best.unwrap((0, 0)))` writes a pair in parentheses, for the `T` of `unwrap` is a pair here. `givesSeveral(v)` tells the two sorts of call apart.
 
 ```pseudo | The types that a call gives as arguments, or none. And what is checked of them.
 resultsOf(c, s):
     if len(c.args) /= 1
-            or len(s.params) < 2:
+            or len(s.params) < 2
+            and not s.variadic:
         return none
     v <- c.args[0].value
     if v is not CallExpr
             or c.args[0].known /= none:
         return none
     t <- peek(v, none)
-    if t is Tuple: return t.elems
-    return none
+    if t is not Tuple: return none
+    if len(s.params) = 1
+            and (under(paramAt(s, 0))
+                is Tuple
+            or not givesSeveral(v)):
+        return none
+    return t.elems
 
 ofSeveral(c, s, ts):
     v <- c.args[0].value
@@ -270,17 +286,13 @@ ofSeveral(c, s, ts):
             len(ts), n)
         return resultOf(s)
     for k from 0 to len(ts) - 1:
-        why <- assignable(ts[k],
-            paramAt(s, k))
-        if why /= ok:
-            error(v, "in a place", why,
-                "argument")
+        element(v, ts[k], s, k)
     return resultOf(s)
 ```
 
 `peek(v, none)` looks at the argument with `valued`'s rules and leaves nothing behind: [it is explained with inference](inference.md#peeking). It is needed here because `f(g())` with one result of `g` is a plain call with one argument.
 
-These types come out of a function, so no constant is among them, and `assignable` is enough. No conversion is noted, since there is no node for each value. So a list does not become an `Iterator` here. No default fills in for a result that is missing, either.
+[`element`](#spreads) compares each type with its parameter. These types come out of a function, so no constant is among them, and `assignable` is enough. No conversion is noted, since there is no node for each value. So a list does not become an `Iterator` here. No default fills in for a result that is missing, either.
 
 ## Spreads
 
@@ -335,15 +347,17 @@ element(v, t, s, k):
         if why /= ok:
             error(v, "in a place", why,
                 "argument")
+        else if under(t) is Union
+                and under(p) is Union
+                and not identical(t, p):
+            error(v, "union widened",
+                local(t), local(p))
 
 counted(c, s, k, lists):
     n <- len(s.params)
     if s.variadic: n <- n - 1
     if lists:
         error(c.at, "tuple and list")
-    else if isAdded(c.callee):
-        error(c.at,
-            "tuple to an added one")
     else if k < n:
         if s.params[k].hasDefault:
             error(c.at,
@@ -360,7 +374,7 @@ Three things that would make sense are refused. The later stage that writes the 
 
 - a tuple and a list in one call,
 - a default for a parameter that the tuple does not reach,
-- a tuple for a method that is [[added to a type => 2.17]].
+- a value of a union for a parameter of a larger one, `int | string` for `int | string | bool`. An argument with an expression of its own may be that.
 
 {{check callsch-says}}
 | In a function | What the checker says |
@@ -374,6 +388,6 @@ Three things that would make sense are refused. The later stage that writes the 
 
 ## Why so
 
-Matching could be done in one pass over the arguments, with one list of places that all forms fill. The reference implementation has a branch for each form instead, and so has the pseudocode, for the messages of the forms differ. Most of the reference implementation's [faults with arguments](testing.md#what-the-compiler-does-wrongly) are in what one branch knows and another does not: the count of a tuple's elements, or which parameter a name means. If you write your own, make the list of pairs of argument and parameter type first, for all forms, as [`placed`](inference.md#pairs-of-arguments-and-parameters) does it for inference, and then check each pair.
+Matching could be done in one pass over the arguments, with one list of places that all forms fill. The reference implementation has a branch for each form instead, and so has the pseudocode, for the messages of the forms differ. The danger is in what one branch knows and another does not: the count of a tuple's elements, or which parameter a name means. If you write your own, make the list of pairs of argument and parameter type first, for all forms, as [`placed`](inference.md#pairs-of-arguments-and-parameters) does it for inference, and then check each pair.
 
 The arguments are checked from left to right, and each once. The cost is one step for each argument, and by name one for each pair of argument and parameter, which are few.

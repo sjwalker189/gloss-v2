@@ -34,6 +34,15 @@ builtin(e, name, hint):
             name)
         operands(as, none)
         return invalid()
+    for i from 0 to len(as) - 1:
+        v <- as[i].value
+        if v is SpreadExpr
+                and (name /= "append"
+                or i = 0 or v.isBehind
+                and i < len(as) - 1):
+            operands(as, none)
+            return error(as[i],
+                "dots nowhere", as[i])
     if name in ["append", "make",
             "delete"]:
         return onCollection(e, name, hint)
@@ -55,7 +64,7 @@ builtin(e, name, hint):
     if name in ["len", "cap"]:
         return lengthOf(name, xs[0])
     if name in ["min", "max"]:
-        return extreme(name, xs)
+        return extreme(name, as, xs)
     if name = "copy":
         return value(basic(Int))
     if name = "recover":
@@ -295,7 +304,9 @@ oneType(name, as, xs):
             return false
     return true
 
-extreme(name, xs):
+extreme(name, as, xs):
+    if any(x.mode = Invalid for x in xs):
+        return invalid()
     t <- first(x.type for x in xs
         if not untyped(x.type))
     if t /= none: return value(t)
@@ -314,13 +325,18 @@ extreme(name, xs):
         else:
             best <- none
     if best = none:
-        return value(default(t))
+        t <- default(t)
+        for i from 0 to len(xs) - 1:
+            if noFraction(xs[i], t,
+                    as[i].value):
+                return value(t)
+        return value(t)
     return constant(t, best)
 ```
 
 The length of an array is a part of its type and so a constant, even for a variable: `Array<int, len(four)>` is a type. If the length is [[a constant parameter => 2.4]], it is known only for each instance, and the result is a plain value. `asConst(n)` is the constant of the whole number `n`, and `textIn(v)` the string that the constant `v` is. Its length is counted in bytes.
 
-`min` and `max` want one type. A typed operand gives it, and the constants have to be values of it. If all are constants, the result is one too: `max(1, 2.5)` is the untyped constant 2.5, and `max(1.0, 2)` the untyped *float* 2.
+`min` and `max` want one type. A typed operand gives it, and the constants have to be values of it. If all are constants, the result is one too: `max(1, 2.5)` is the untyped constant 2.5, and `max(1.0, 2)` the untyped *float* 2. In `max(1 << n, 2.5)` [the shift](../operands/operators.md#shifts) would have to be a fraction, and [`noFraction`](../operands/operators.md#shifts) says so.
 
 {{check callsch-gives}}
 | Expression | Expected | Mode | Type | Value |

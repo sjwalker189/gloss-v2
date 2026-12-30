@@ -758,6 +758,45 @@ it says; each is an error now, or does what docs/reference.md says.
   names; `Some<int>` and `Option<int>.Some` as values, `Option.None` where an
   option is expected, and `~x`. `type Same<T> = Box<T>` is `Box` in
   `Same.of(1)` too.
+- **A pipeline into a function is the call it stands for.** `300 |> small`
+  gave a `u8` parameter 44, `3 |> f(_, _)` gave 3 to both, `n |> abs` called
+  a foreign function outside of `unsafe`, and `x |> it` called an `Iterator`.
+  `x |> h` of a variable `h` has no defaults, as `h(x)` has none.
+- **An arrow function is compared with its parameter.** `each(xs, (x: string)
+  => ...)` for a `List<int>` was not, and more parameters than there are
+  values for them, or a type parameter that nothing gives, stopped the
+  compiler or reached the back end.
+- **Constants fit** where `matches(b, 300)` compares them with a `u8`, and
+  `max(1 << n, 2.5)` is an `f64`, which a shift is not: it was 2.
+- **Given twice or too often**: `Point(x: 1, x: 2)`, a second size for a
+  channel, a value after a tuple that fills the parameters (`add(...t, 3)`),
+  and a second type argument for a type that has one. `f<_, int>(x)` took the
+  `int` for the first.
+- **`make`** takes a type, and `make(xs, 3)` of a list `xs` is an error. For a
+  type parameter, each type it may be is a list, a map or a channel; `copy`
+  asks the same of both its arguments. `append(xs, ...s)` spreads a string `s`
+  among bytes only.
+- **An `Option` of a function** is called with `?.` only: `maybe(1)` stopped
+  the compiler. A function out of a list or a tuple has no defaults.
+- **`xs...` and `...xs`** are errors where no variadic parameter takes the
+  list, as in `len(...xs)`.
+- **`Wrap(q)`**, for a struct `Wrap` of one field, is a `Wrap` with `q` in the
+  field if `q` fits it, and converts a `q` with the same field otherwise. It
+  was refused, or the compiler converted what it had checked as a field.
+- **`xs.push(g())`** of a `List<any>`, for a `g` with several results, pushes
+  each of them, as every variadic function takes them. It pushed one tuple.
+- **`pair() |> fmt.println`** writes one value, `(1, 2)`: what is piped is one.
+- New: right calls that were refused or stopped the compiler. In a generic
+  call the arguments may have names in any order, `:name` too; an arrow
+  function may be named, or stand in parentheses; `all(1, w)` takes its type
+  from `w`; a tuple's elements and a call's results say what a type parameter
+  is, and become an `int | string` or a `?*T`, also in a variant,
+  `Rect(...t)`, and in a method added by an `impl`; `append(xs, 1, ...ys)`;
+  `Point(...p, :x)`, which lost `x`; `sync.spawn(() => { 3 })`, and one with a
+  `return` anywhere on a line. A pipeline takes a list for an `Iterator`, more
+  than one value for a variadic parameter, `v?.m(a)` and `_?.m()`, and a name
+  of several functions. Generic calls inside each other no longer take twice
+  the time to compile with each one.
 
 ## 14. A field's name in JSON is the name it is declared with (by hand)
 

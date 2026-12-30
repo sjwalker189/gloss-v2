@@ -13,6 +13,8 @@ The pages on [calls](../callsch/calls.md) and on [inference](../callsch/inferenc
 | Name | Text |
 | --- | --- |
 | opaque called | `‹1›, so it can't be called here: a for loop runs it` |
+| package called | `‹1› is an imported package here, and not a function` |
+| package called, hiding | `‹1› is an imported package here, and not a function: the import hides this package's own ‹1› in this file (give the package another name with as)` |
 | not a function | `cannot call ‹1›: not a function` |
 | foreign, no import | `calling foreign function ‹1› needs import std.unsafe and an unsafe { } block` |
 | outside of unsafe | `‹1› must be inside an unsafe { } block` |
@@ -25,7 +27,8 @@ The pages on [calls](../callsch/calls.md) and on [inference](../callsch/inferenc
 | too few values | `not enough arguments in call: have ‹1›, want ‹2›` |
 | default and tuple | `not enough arguments in call: have ‹1›, want ‹2› (‹3›'s default isn't used with a spread tuple: give it a value)` |
 | tuple and list | `a call spreads a tuple's elements or a list's, and this spreads both: take the tuple apart first (val a, b = t)` |
-| tuple to an added one | `a tuple isn't spread into the call of a method added to a type by an impl elsewhere: take the tuple apart first (val a, b = t)` |
+| union widened | `a ‹1› among several values doesn't become a ‹2›: take them apart first (val a, b = ...)` |
+| dots nowhere | `‹1› is for a variadic parameter, whose values the list has: here it has no meaning` |
 | elements have no names | `tuple variant of ‹1›: its elements have no labels` |
 | given twice | `duplicate argument ‹1›` |
 | no such parameter | `‹1› has no parameter named ‹2›` |
@@ -66,6 +69,7 @@ The pages on [calls](../callsch/calls.md) and on [inference](../callsch/inferenc
 | opaque converted | `‹1›, so it can't be converted to ‹2› here` |
 | into opaque | `‹1›, so nothing converts to it here` |
 | cannot convert | `cannot convert ‹1› to ‹2›` |
+| constant for a parameter | `cannot convert ‹1› to ‹2›: ‹2› may be ‹3›, and ‹1› ‹4›` |
 | constant does not convert | `cannot convert ‹1› to ‹2›: ‹3›` |
 | bits of a pointer | `transmute reads the bits of a value that holds no pointer, and ‹1› ‹2› one` |
 | size not known | `transmute needs two types of one size, and the size of ‹1› is not known here` |
@@ -104,8 +108,8 @@ The pseudocode of the two chapters uses these words besides [those of 2.10](../o
 | `constAt(e)` | the constant that is noted for a node, or `none` |
 | `standFor(n, x)` | from now on `piped(n)` is the operand `x` for this `_` |
 | `isVariant(c)` | whether the node has a noted variant, not of the prelude's `Option` or `Result` |
-| `isAdded(c)` | whether the node is the selection of an added method |
-| `givesValue(e)` | false for an arrow function with a block that gives no value: [the page on calls](../callsch/calls.md#foreign-functions-and-spawn) |
+| `givesSeveral(e)` | whether the function that the call `e` calls is declared with several results |
+| `givesValue(e)` | false for an arrow function with a block that has no `return` with a value and does not end in an expression: [the page on calls](../callsch/calls.md#foreign-functions-and-spawn) |
 | `inUnsafe(e)`, `importsUnsafe` | whether an `unsafe` block is around the node; whether the file imports `std.unsafe` |
 | `measured(e)` | whether the node is inside the argument of `unsafe.sizeof`, `alignof` or `offsetof` |
 | `argsAt(e)`, `functionAt(e)` | the types that are written between `<` and `>`; the generic function that a `TypeExpr` names |

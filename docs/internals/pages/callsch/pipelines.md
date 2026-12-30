@@ -110,6 +110,8 @@ miscounted(c, s):
     return true
 ```
 
+Even a name of several functions, `fn of = { ofInt, ofText }`, can stand on the right: the one is taken that the call would take.
+
 `give` has said for `x` that its place is "pipeline", so that the message does not speak of an argument that nobody sees in the brackets. The type arguments are noted at the node of the pipeline, not at the call on its right side, for that is no call: it has an argument too few.
 
 {{check callsch-says}}
@@ -192,4 +194,4 @@ This is the conversion [`T(x)`](converting.md#which-types-convert), and never a 
 
 ## Why so
 
-The parser could write `f(x, a)` into the tree in place of the pipeline, and this page would not be needed. It would have to know that `T` in `x |> T` is a type, which it cannot. And each message would show a call that the author has not written. But a pipeline can make the record that a call makes, and be checked by the same procedures. The reference implementation has a second copy of the matching and of the inference instead, and [most of its faults with pipelines](testing.md#what-the-compiler-does-wrongly) come from what this copy does not know: a constant that is too large goes through, a foreign function needs no `unsafe` block, and defaults before a variadic parameter do not count. Two copies of one rule are two rules after a while.
+The parser could write `f(x, a)` into the tree in place of the pipeline, and this page would not be needed. It would have to know that `T` in `x |> T` is a type, which it cannot. And each message would show a call that the author has not written. But a pipeline can make the record that a call makes, and be checked by the same procedures. The reference implementation had a second copy of the matching and of the inference instead, and this copy did not know all that the first one knew. A constant that was too large went through, a foreign function needed no `unsafe` block, and defaults before a variadic parameter did not count. Two copies of one rule are two rules after a while.

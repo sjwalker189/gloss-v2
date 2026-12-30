@@ -24,7 +24,13 @@ inferred(c, s, hint):
     m <- []
     ps <- placed(c, s)
     learnAll(s, ps, m, hint)
-    done <- arrows(s, ps, m)
+    done <- arrows(c, s, ps, m)
+    if done = none:
+        for a in c.args:
+            if inner(a.value)
+                    is not ArrowFn:
+                look(a, none)
+        return none
     p <- first(p for p in s.tparams
         if found(m, p) = none
         and any(names(q.typ, p)
@@ -52,6 +58,13 @@ inferred(c, s, hint):
                     if q[0] = v))
         return none
     args <- filled(s, m)
+    if any(names(t, basic(Invalid))
+            for t in args):
+        for a in c.args:
+            if not any(q[0] = a.value
+                    for q in done):
+                look(a, none)
+        return none
     instanceAt(c.node, args)
     verify(c.node, s.tparams, args,
         s.given)
@@ -106,7 +119,7 @@ fn use(f: fn(List<int>) int)
 | `each([1, 2], f)` | nothing | `int, int` | 1 and 4 |
 | `each(xs, x => 1)` | `List<f64>` | `int, f64` | 3, so the arrow function has to give an `f64` |
 
-If a parameter is not found, the type arguments have to be written, and the call is an error. There are two messages. If the type of some parameter mentions it, an argument could have told. Otherwise nothing in the call could. One case is left to [`verify`](instances.md): an untyped `nil` that was the only word on a parameter gives a message of its own there.
+If a parameter is not found, the type arguments have to be written, and the call is an error. There are two messages. If the type of some parameter mentions it, an argument could have told. Otherwise nothing in the call could. One case is left to [`verify`](instances.md): an untyped `nil` that was the only word on a parameter gives a message of its own there. And if a type argument has a part that is wrong, as in `same([unknown])`, one of the arguments was wrong. They are looked at for its message, and the call gives nothing.
 
 ## Pairs of arguments and parameters
 
@@ -241,20 +254,22 @@ An interface that is expected says nothing. `fmt.println(same(n))` expects an `a
 
 `peek(e, hint)` is `expr(e, hint)`, with everything that it leaves behind taken away again: notes, conversions, instances and messages. It returns the type if the expression is a value, and `none` if it is wrong or no value. The argument is looked at again when its parameter's type is known, and only that time counts.
 
-This has a price. The argument of a generic call may be a generic call. It is peeked at once and then checked, and so is each argument in it, both times. With each call inside a call the work doubles:
+This has a price. The argument of a generic call may be a generic call. It is peeked at once and then checked. If a peek did all that a check does, then each argument in it would be looked at both times, and with each call inside a call the work would double:
 
-| `same(same(... 1 ...))` | Times that the 1 is looked at |
+| `same(same(... 1 ...))` | Times that the 1 would be looked at |
 | --- | --: |
 | 1 call | 2 |
 | 2 calls | 4 |
 | 10 calls | 1,024 |
 
-With 18 calls the compiler of today needs a quarter of a second for this one line, and with each further call twice as long. If you want to be safe, keep the result of a peek by its node and its hint for as long as the outer call is being checked. The same hint gives the same type, since nothing that the answer rests on changes in between.
+But a peek only asks for the type of a call, and that never depends on whether the arguments fit: `resultOf` is all that comes out, right or wrong. So while something is peeked at, `give` and `look` have nothing to do, and an argument is looked at only as far as `learn` and `arrows` ask for it, once. A call inside n others is looked at n times then, and the 1 above 30 times and not a thousand million. Nothing has to be remembered from one peek to the next, so nothing can be out of date. The pseudocode shows none of this, for it changes no answer.
+
+One place still asks twice: `resultsOf` peeks at an argument that is a call, and `learn` peeks at it again. Hand the first answer on if nothing was expected the second time either. And one thing must not be taken away: [the value of a package's variable or constant](../consts/declared.md) is checked once, when somebody first needs its type. If that is during a peek, what was said of it has to stay.
 
 ## Arrow functions
 
 ```pseudo | Step 6.
-arrows(s, ps, m):
+arrows(c, s, ps, m):
     done <- []
     for q in ps:
         if inner(q[0]) is ArrowFn
@@ -267,8 +282,30 @@ arrows(s, ps, m):
                 args: filled(s, m)),
                 q[1]))
             append [q[0], x] to done
+            if surplus(inner(q[0]), q[1],
+                    x, m):
+                t <- apply(Subst(
+                    params: s.tparams,
+                    args: filled(s, m)),
+                    q[1])
+                error(q[0], "cannot use",
+                    q[0], operand(x), t,
+                    "argument to "
+                    + code(c.callee))
+                return none
             unify(q[1], x.type, m)
     return done
+
+surplus(v, t, x, m):
+    f <- under(t)
+    if f is not Signature
+            or x.mode = Invalid
+            or len(v.params)
+                <= len(f.params):
+        return false
+    if x.type.results /= []:
+        unify(t, x.type, m)
+    return true
 
 blind(v, t, s, m):
     f <- under(t)
@@ -293,7 +330,7 @@ An arrow function is not peeked at. It is checked for good, with what is known o
 - If the result type that is expected still has an unknown parameter, the body decides, and a body that gives no value makes the result `void`. That is why `each(xs, x => { save(x); })` is a `List<void>`. If the result is known, the body is compared with it, and the arrow function has this result.
 - If no function type is expected, as in `same(x => x)`, a parameter without a written type is an error there: `cannot infer the type of the arrow function's parameter: write it`.
 
-If a parameter of the arrow function has no written type, and the expected one is not known, the function is **blind**. Its body cannot be checked, and the call is stuck there. `written` looks at the parameters from `i` on, because in `(a, b: int) => a` the type after `b` is meant for both. An arrow function may leave out its last parameters, `x => 1` for an `fn(T, U) int`. It says nothing of their types either, so `blind` goes through the parameters that are expected.
+If a parameter of the arrow function has no written type, and the expected one is not known, the function is **blind**. Its body cannot be checked, and the call is stuck there. `written` looks at the parameters from `i` on, because in `(a, b: int) => a` the type after `b` is meant for both. An arrow function may leave out its last parameters, `x => 1` for an `fn(T, U) int`. It says nothing of their types either, so `blind` goes through the parameters that are expected. It may not have more of them than that. Nobody passes a value for the `y` of `each(xs, (x, y) => 1)`, so it has no type, and `surplus` ends the inference there.
 
 {{check callsch-says}}
 | In a function | What the checker says |
@@ -421,7 +458,7 @@ limits(c, p):
             for t in members(c))
 
 names(t, p):
-    if t is TypeParam: return t = p
+    if t = p: return true
     if t is Pointer, Slice or Chan:
         return names(t.elem, p)
     if t is Array:
@@ -440,7 +477,7 @@ names(t, p):
     return any(names(u, p) for u in ts)
 ```
 
-`limits` and `names` ask whether a constraint or a type is made of a given parameter. `onlyType` is for the type parameter of the code around, whose constraint is a single declared type: an `I Iterator<int>` that is given for an `S Iterator<T>`.
+`limits` and `names` ask whether a constraint or a type is made of a given parameter, and `names` is asked for `basic(Invalid)` too. `onlyType` is for the type parameter of the code around, whose constraint is a single declared type: an `I Iterator<int>` that is given for an `S Iterator<T>`.
 
 {{check callsch-learned}}
 | Step in `first([1, 2])` | The parameter's type | Matched with | Found |

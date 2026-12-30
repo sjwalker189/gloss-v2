@@ -203,7 +203,7 @@ ofNamedType(e, t, args):
 
 Fewer arguments than parameters may be written. The others stay type parameters of the result, for a call to find: `both<int>(1, "a")`. One that no parameter, no result and no constraint mentions could never be found, and is reported here.
 
-`argsAt(e)` gives the types between `<` and `>`, and for a [[constant parameter => 2.4]] the constant. `chain` is for `x?.m<int>(...)`: the method's type is taken out of its `Option`, and put back. For a `TypeExpr` the function is the one that its path names, `functionAt(e)`. A type whose name has a small letter gets here too, and is a type and no value.
+`argsAt(e)` gives the types between `<` and `>`, and for a [[constant parameter => 2.4]] the constant. A `_` at the end stands for those that are left out, `sum<int, _>(xs)`. `chain` is for `x?.m<int>(...)`: the method's type is taken out of its `Option`, and put back. For a `TypeExpr` the function is the one that its path names, `functionAt(e)`. A type whose name has a small letter gets here too, and is a type and no value.
 
 {{check callsch-says}}
 | In a function | What the checker says |
