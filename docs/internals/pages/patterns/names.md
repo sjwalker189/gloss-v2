@@ -328,6 +328,7 @@ noVariant(p, n, t):
 | `match s { Circle(r) => {}, Square(w) => {}, _ => {} }` | `Shape has no variant Square` |
 | `match light { Red(x) => {}, Green(x: y) => {}, _ => {} }` | `Red holds no value, and the pattern has 1` `Green holds no value, and the pattern names x` |
 | `match nat { Next(Next(k)) => {}, Next(Zero) => {}, Zero => {} }` | accepted |
+| `match best { Some(int) => {}, None => {} }` | accepted |
 | `match n { Circle(r) => {}, _ => {} }` | `Circle(r) can't match a value of type int: a pattern tests for a literal, a constant or an enum's variant` |
 | `match n { Shape => {}, _ => {} }` | `Shape can't match a value of type int: Shape is a type, and a pattern tests the value: to match on its type, write match typeof(v) { Shape => ... }` |
 | `match point { Point(a, b) => {}, _ => {} }` | `a pattern takes apart an enum, a tuple or a list, and this is a struct, Point: name the value and read its fields` |
