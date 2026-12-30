@@ -4441,6 +4441,14 @@ attribute without a value is `true`. Each attribute is written with its
 name: an element takes no spread, `{...props}`. `<>...</>` groups
 children without a tag of its own.
 
+What a function's attributes are given is evaluated in a function of its
+own, which calls the function, and so is what an element between its tags
+has as an attribute: a `return` or an `x?` there can't leave the function
+around the element, and is an error. So is a `return` in an attribute that
+is followed as it changes, as those of `gloss/ui`'s elements, and a
+`break`, `continue` or `yield` there or between the tags that would leave
+the loop or the function around the element. Write it before the element.
+
 ```gloss
 import std.fmt;
 import std.ui.html.*;

@@ -1214,3 +1214,10 @@ is refused.
   `b << u8(1 << n)`.
 - **`xs...` in a struct value** is an error: `Size(n...)` was `Size(n)`. The
   dots are for a function's variadic parameter: take them out.
+- **`x?` in a component's attribute**, `<Badge count={x?}/>`, and in the
+  attributes of the elements that it is given, is an error. `return` and
+  `yield` there, and a `break` or `continue` for a loop around the element,
+  stopped the compiler; `x?` did so in a function that returns a `Result`.
+  In one that returns an option it was evaluated twice, and from an element
+  within another component's tags it didn't return. Write `val count = x?;`
+  before the element.
