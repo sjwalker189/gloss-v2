@@ -578,8 +578,8 @@ index(e):
         if not stored(e)
                 and noZero(u.elem):
             error(e, "no value for a key",
-                e, u.elem, e.base,
-                e.index)
+                e, noValue(u.elem),
+                e.base, e.index)
         return variable(u.elem, false)
     p <- u
     if u is Pointer: p <- under(u.elem)
@@ -661,9 +661,9 @@ A call hands `called` to the node under it, and an index hands nothing on. In `b
 | `_ = xs[-1];` | accepted |
 | `_ = xs[1 << 70];` | `index 1180591620717411303424 overflows int` |
 | `_ = pens[1];` | `cannot use 1 (untyped int constant) as string value in map key` |
-| `val m: Map<string, *Pen> = {}; _ = m["a"];` | `m["a"]: *Pen has no zero value, so a missing key has no value; use Map(m).get("a")` |
+| `val m: Map<string, *Pen> = {}; _ = m["a"];` | `m["a"]: *Pen has no zero value, so a missing key has no value; use m.get("a"), an Option` |
 | `val m: Map<string, *Pen> = {}; m["a"] = q;` | accepted |
-| `val m: Map<string, *Pen> = {}; (m["a"]) = q;` | `m["a"]: *Pen has no zero value, so a missing key has no value; use Map(m).get("a")` |
+| `val m: Map<string, *Pen> = {}; (m["a"]) = q;` | `m["a"]: *Pen has no zero value, so a missing key has no value; use m.get("a"), an Option` |
 | `_ = n[1];` | `cannot index int` |
 
 ## A slice
@@ -697,6 +697,12 @@ slice(e):
             return error(e,
                 "slice of a value",
                 e.base)
+        why <- inMap(e.base)
+        if why /= none:
+            error(e, "slice in a map",
+                e.base, why)
+            return value(
+                Slice(elem: u.elem))
         k <- inConstant(e.base)
         if k /= none:
             return error(e,

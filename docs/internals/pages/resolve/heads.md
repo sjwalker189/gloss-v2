@@ -189,8 +189,9 @@ interface(d, s):
     i <- an Interface
     for each method m of d, in order:
         sig <- signature(m, s, no self)
-        forget which parameters of sig
-            have default values
+        if d is written in place:
+            forget which parameters of
+                sig have default values
         if m has type parameters of its
                 own, and d is declared:
             say methodGeneric at m
@@ -209,7 +210,7 @@ interface(d, s):
     return i
 ```
 
-If the interface is written in place, a default value of a parameter is `noDefault`, said at the first byte of the *value*, a method with a body is `noBody`, said at its `{`, and all methods are `pub`. A method of the interface with a body is [[a default method => 2.17]], and its head is read in the same way. In an interface the name `Self` is not known.
+A declared interface keeps the default values of its methods' parameters: [a call through it](../methods/defaults.md#with-default-values) takes them from there. If the interface is written in place, a default value of a parameter is `noDefault`, said at the first byte of the *value*, a method with a body is `noBody`, said at its `{`, and all methods are `pub`. A method of the interface with a body is [[a default method => 2.17]], and its head is read in the same way. In an interface the name `Self` is not known.
 
 Whether an `e` is a constraint such as `int | string` or another interface is not asked here. It is an `embedded` type in both cases, and the chapter on [[type sets => 2.5]] takes it apart.
 

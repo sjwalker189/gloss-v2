@@ -189,15 +189,17 @@ lacksZero(t, seen):
                     for s in seen):
             return false
         append n to seen
-        if n.pkg /= none
-                and (legacyPath(n.pkg.path)
-                    or not n.pkg.gloss):
+        k <- n.pkg
+        if k /= none
+                and (legacyPath(k.path)
+                    or not k.gloss):
             return givenZero(n, u, seen)
     if u is Pointer: return true
     if u is Struct:
         return anyLacks(u.fields, seen)
     if u is Array:
-        return u.len /= 0
+        return (u.len /= 0
+                or u.lenOf /= none)
             and lacksZero(u.elem, seen)
     if u is Tuple:
         return any(lacksZero(e, seen)
@@ -217,12 +219,12 @@ givenZero(n, u, seen):
     if len(n.targs) = 0
             or u is not Struct:
         return false
-    o <- under(n.origin ?? n)
-    if o is not Struct: return false
-    for i in [0 .. len(u.fields)]:
+    o <- under(n.origin)
+    for i from 0 to len(u.fields) - 1:
+        f <- u.fields[i]
         if param(o.fields[i].typ)
-                and lacksZero(
-                    u.fields[i].typ, seen):
+                and lacksZero(f.typ,
+                    seen):
             return true
     return false
 ```

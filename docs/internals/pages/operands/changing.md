@@ -144,7 +144,7 @@ mapValue(e):
 
 A field of a map's value is refused, because `m[k]` gives a copy: the change would be lost. The map moves its values when it grows, so it cannot give their places away.
 
-`m[k] = v` is another matter, and so `noHome` says nothing against `m[k]` itself. The address of it is refused for the same reason as that of its field, and `address` below asks `mapValue` too. The compiler accepts `&m[k]`. The pointer then goes on pointing to where the value was. For a missing key it points to [[the zero value that all maps share => 8.5]], and a program that writes there gives every map another zero.
+`m[k] = v` is another matter, and so `noHome` says nothing against `m[k]` itself. The address of it is refused for the same reason as that of its field, and `address` below asks `mapValue` too. If it were accepted, the pointer would go on pointing to where the value was. For a missing key it would point to [[the zero value that all maps share => 8.5]], and a program that writes there would give every map another zero.
 
 ## Constants and their parts
 
@@ -373,6 +373,12 @@ changing(e, x, m):
         return none
     n <- code(e.field)
     if inConstant(e.base) = none:
+        why <- inMap(e.base)
+        if why /= none:
+            error(e.field,
+                "method in a map", n,
+                e.base, why)
+            return none
         if m.sig.results = []
                 and unnamed(e.base, x):
             error(e.field,
@@ -391,14 +397,23 @@ changing(e, x, m):
             e.base, reason(e.base))
 
 unnamed(b, x):
-    if b is CallExpr: return true
-    if b is IndexExpr and under(
-            typed(b.base)) is MapType:
-        return true
-    return x.mode /= Variable
+    return b is CallExpr
+        or x.mode /= Variable
+
+inMap(e):
+    if e is ParenExpr:
+        return inMap(e.inner)
+    why <- mapValue(e)
+    if why /= none: return why
+    if e is not FieldExpr or IndexExpr:
+        return none
+    u <- coreOf(typed(e.base))
+    if u is not Struct, Array or Tuple:
+        return none
+    return inMap(e.base)
 ```
 
-A pointer is passed on as it is. For everything else the compiler takes the address of the value, so the value should be a variable. It is an error to call such a method on a parameter or a constant. On a value without a name it is an error only if the method has no result, because then the call would do nothing at all. With a result it works on a copy: `pens["a"].take()` returns a number and leaves the map as it was.
+A pointer is passed on as it is. For everything else the compiler takes the address of the value, so the value should be a variable. It is an error to call such a method on a parameter or a constant. On a value without a name it is an error only if the method has no result, because then the call would do nothing at all. With a result it works on a copy: `home().take()` returns a number, and what it changed is gone. A map's value, and what lies in one, is refused in either case. `pens["a"].take()` would leave the map as it was, and nothing in the program would show it.
 
 The two wordings are for methods of the prelude, `xs.push(1)`, and all others. `corePath` is true for `gloss/prelude` and `internal/core`.
 

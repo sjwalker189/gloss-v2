@@ -195,7 +195,20 @@ A type's own method is its own if it has the name, and nothing else is asked. If
 
 ## With default values
 
-A default method may have a parameter with a default value, `fn show(self, n: int = 3) { ... }`. The value is lost: a call `s.show()` is refused with "not enough arguments in call to s.show: have 0, want 1". A method of an interface has no default values, since the call would have to know which function it reaches. The stub has the parameters of the interface's method.
+A parameter of an interface's method may have a default value, whether the method has a body or not:
+
+```gloss-part
+interface Log {
+	fn line(self, text: string, level: int = 1);
+	fn blank(self, n: int = 3) { ... }
+}
+```
+
+The caller evaluates it, as for a function, and the type that it sees decides. A call `l.line("a")` of an `l: Log` uses the 1 of `Log`, also if the type of the value in `l` has a method `line` with another default, or with none. The same call on that type uses what is written there. For a type parameter `T Log` the method is the interface's, and so is the default. The stub that a type gets for `blank` has the parameters of the interface's method and their defaults with them.
+
+So a parameter has to know where its default is kept. In the package of the interface that is its expression, which is written into each call. For other packages the interface's package has [a `GlossDefault_Log_line_level`](../ref/carriers.md), and the package of a type with a stub has one for the stub, a `GlossDefault_Point_blank_n`, which is the same value or calls the interface's.
+
+In a generic interface a default value is a constant or `T()`, for the reason that holds for [[a generic function => 2.11]]: the name that carries it has no type parameters.
 
 ## Why it must be declared
 

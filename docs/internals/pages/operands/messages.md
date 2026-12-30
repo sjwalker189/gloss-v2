@@ -100,7 +100,7 @@ If a message has a line break in it after that, each run of white space in the w
 | no Option for ?? | `cannot use ?? on ‹1› (‹2›): not an Option` |
 | no default | `cannot use ‹1› (‹2›) as the default of ‹3› (‹4›): want ‹5› or ‹6›` |
 | type in brackets | `Gloss writes type arguments in <>` |
-| no value for a key | `‹1›: ‹2› has no zero value, so a missing key has no value; use Map(‹3›).get(‹4›)` |
+| no value for a key | `‹1›: ‹2›, so a missing key has no value; use ‹3›.get(‹4›), an Option` |
 | no elements | `cannot index ‹1›` |
 | position | `index must be an integer, not ‹1›` |
 | position too large | `index ‹1›` |
@@ -126,7 +126,14 @@ If a message has a line break in it after that, each run of white space in the w
 | map as another | `cannot use map literal as ‹1› value` |
 | struct as another | `cannot use struct value as ‹1› value` |
 | no field | `‹1› has no field ‹2›` |
-| missing field | `missing field ‹1›: ‹2› has no zero value` |
+| too few elements | `the literal of ‹1› gives ‹2›, and what it leaves out has no value: ‹3›: write a list of all ‹4›` |
+| elements left out | `the literal of ‹1› leaves out elements, which have no value: ‹2›: give each index from 0 on, or write a list` |
+| missing field | `missing field ‹1›: ‹2›` |
+| no zero | `‹1› has no zero value` |
+| no zero in a union | `‹1› has no zero value (a union without nil)` |
+| no zero first | `‹1› has no zero value (its first variant, ‹2›, holds ‹3›)` |
+| no zero inside | `‹1› has no zero value (it holds ‹2›)` |
+| no zero elsewhere | `‹1›, so it has no zero value here` |
 | missing closed field | `missing field ‹1›: ‹2›, so it has no zero value here` |
 | field without a name | `‹1› names no field: a struct value's fields are all named (name: value) or all in the struct's order` |
 | too many fields | `too many values in struct value: ‹1› has ‹2›` |
@@ -159,6 +166,8 @@ If a message has a line break in it after that, each run of white space in the w
 | shared | `cannot take the address of ‹1›: tasks and callers share the context, and a function's change of it is undone when it returns: change it by assigning to it` |
 | into a constant | `cannot take the address of ‹1›: ‹2› is a constant, and a pointer to it could change it` |
 | constant has none | `cannot take the address of ‹1›: ‹2› is a constant: point to a variable that has its value (var v = ‹2›; then &v)` |
+| method in a map | `cannot call &self method ‹1› on ‹2›: ‹3›` |
+| slice in a map | `cannot slice ‹1›, for the slice shares the array's elements: ‹2›` |
 | method of a value | `cannot call &self method ‹1› on ‹2›: it isn't a variable` |
 | method of the prelude | `cannot call &self method ‹1› on ‹2›: ‹3›` |
 | method that changes | `cannot call ‹1› (an &self method) on ‹2›: ‹3›` |
@@ -212,7 +221,8 @@ The second has those that other chapters teach:
 | `under(t)`, `unalias(t)`, `param(t)` | the type under `t`; `t` without aliases; whether it is a type parameter | [[2.4]] |
 | `untyped(t)`, `default(t)` | whether `t` is the type of an untyped constant or of `nil`; the type that it becomes | [[2.3]] |
 | `identical(a, b)`, `assignable(v, t)` | whether the types are one; `ok` or the reason why not | [[2.3]] |
-| `withoutEq(t)`, `noZero(t)` | the part of `t` that has no `==`, or `none`; whether it has no zero value | [[2.3]] |
+| `place(n)` | the constant number that the key or the label of an entry `n` is, or `none` | [[2.9]] |
+| `withoutEq(t)`, `noZero(t)`, `zeroPart(t)` | the part of `t` that has no `==`, or `none`; whether it has no zero value; the first part of it that has none, where the search of `noZero` ends with yes | [[2.3]] |
 | `members(c)`, `isMember(t, u)` | the types that a constraint lists; whether `t` is one of the union `u` | [[2.5]], [[2.3]] |
 | `lookup(t, n)`, `findMethod(t, n)` | a `Field` with `field` and `pointer`, a `Method` with `method` and `pointer`, or `none` | [[2.5]] |
 | `fieldNamed(s, n)` | the field `n` of the struct `s`, or `none`; in another spelling if there is none with this one | [[2.5]] |
@@ -236,22 +246,13 @@ The second has those that other chapters teach:
 | `narrowed(e)`, `armType(e)` | the `*T` that a test has made of a `?*T`; the type of a path in an arm of `match typeof(...)`, or `none` | [[2.16]] |
 | `open(t)`, `ofGeneric(x, t, at, place)` | whether `t` has a type parameter that is still to be found; the instance of a generic function | [[2.12]] |
 | `isParam(o)`, `isLocal(o)`, `constParam(o)` | whether `o` is a parameter or `self`; whether it is the `val` of a function; the type of a constant parameter, or `none` | [[2.2]] |
-| `legacy`, `shrunk`, `tasks`, `corePath(p)`, `basePath(p)`, `goNamedPath(p)` | what holds for the package that is checked, or for the path `p` | [the page on paths](../ref/path-rules.md) |
+| `legacy`, `shrunk`, `tasks`, `corePath(p)`, `basePath(p)`, `goNamedPath(p)`, `runtimePath(p)` | what holds for the package that is checked, or for the path `p` | [the page on paths](../ref/path-rules.md) |
 
-In the page on paths `legacy` is the column "`nil` pointers", `shrunk` the opposite of "Go's features", `tasks` is "Tasks", `goNamedPath` "Go's names", and `basePath` "Base layer".
+In the page on paths `legacy` is the column "`nil` pointers", `shrunk` the opposite of "Go's features", `tasks` is "Tasks", `goNamedPath` "Go's names", `basePath` "Base layer" and `runtimePath` "Runtime layer".
 
 ## What the compiler does wrongly
 
-This is a fault of the compiler of today. The pseudocode does what is right, so a comparison with the compiler finds this difference:
-
-{{check operands-faults}}
-| Program | What the compiler says | What is right |
-| --- | --- | --- |
-| `struct P { x: int } fn f(m: Map<string, P>) *P { &m["a"] }` | accepted | `cannot take the address of m["a"]: m["a"] is a map's value, not a variable: change a copy of it, and store that in the map` |
-
-`&m["a"]` points into the map, or to the zero value of all maps.
-
-The compiler had more of these when the pages were written, and each is easily made again. The site keeps them as programs, with the messages that are right:
+The pseudocode does what is right, and the comparison finds no place where the compiler does something else. It found sixteen when the pages were written, and each is easily made again. The site keeps them as programs, with the messages that are right:
 
 {{check operands-says}}
 | The program | What the checker says |

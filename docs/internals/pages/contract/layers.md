@@ -76,7 +76,8 @@ Some answers under different paths. The lines are whole files, but for their `pa
 | --- | --- | --- |
 | `main` | `fn f() { var p: *int; _ = p; }` | `*int has no zero value: give p a value` |
 | `errors` | `fn f() { var p: *int; _ = p; }` | accepted |
-| `main` | `var p: *int; fn f() int { return *p; }` | accepted |
+| `main` | `var p: *int; fn f() int { return *p; }` | `*int has no zero value: give p a value` |
+| `runtime` | `var p: *int; fn f() int { return *p; }` | accepted |
 | `internal/cpu` | `var p: ?*int = None;` | accepted |
 | `internal/core` | `var p: ?*int = None;` | `undefined: None` |
 | `gloss/prelude` | `var p: ?*int = None;` | `undefined: None` |

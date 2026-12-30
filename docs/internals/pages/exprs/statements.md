@@ -456,7 +456,7 @@ The table has the forms that the pseudocode reads otherwise. It refuses most. In
 | `_ = a.(type);` | `AssertExpr` | refused | `was for a switch on a type` |
 | `a, b <- c;` | `SendStmt` | refused | `Gloss sends with a method` |
 | `_ = <P {a}/>;` | `EmbeddedExpr` | refused | `gives an attribute no name` |
-| `val (a = 1; b = 2); _ = a + b;` | `DeclGroup` | refused | nothing: it compiles, by a mistake |
+| `val (a = 1; b = 2); _ = a + b;` | `DeclGroup` | refused | `a group of declarations is for package level` |
 
 Other forms are read by both and refused by the checker, `const a = 1;` in a function or `a[0::1]`.
 

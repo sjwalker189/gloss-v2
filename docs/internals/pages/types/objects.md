@@ -16,7 +16,7 @@ What a name stands for is an **[[object]]**. This page is about the records for 
 {{check types-records compiler/lib/types/objects.gl,compiler/lib/types/subst.gl objName}}
 | Object | Its fields | What it is |
 | --- | --- | --- |
-| `Var` | `name: string`, `typ: Type`, `pkg: ?*Package`, `pos: Pos`, `pub_: bool`, `isField: bool`, `isVal: bool`, `fixed: bool`, `embedded: bool`, `hasDefault: bool`, `defaultValue: ?constant.Value`, `tag: string` | a variable, a parameter, a result, a field of a struct or of a variant, and `self` |
+| `Var` | `name: string`, `typ: Type`, `pkg: ?*Package`, `pos: Pos`, `pub_: bool`, `isField: bool`, `isVal: bool`, `fixed: bool`, `embedded: bool`, `hasDefault: bool`, `zeroDefault: bool`, `defaultOf: string`, `defaultPkg: ?*Package`, `defaultValue: ?constant.Value`, `foundBy: ?*Var`, `tag: string` | a variable, a parameter, a result, a field of a struct or of a variant, and `self` |
 | `Const` | `name: string`, `typ: Type`, `pkg: ?*Package`, `pos: Pos`, `value: constant.Value`, `pub_: bool` | a constant whose value the compiler knows |
 | `Func` | `name: string`, `sig: *Signature`, `pkg: ?*Package`, `pos: Pos`, `pub_: bool`, `mut_: bool`, `goName: string` | a function or a method |
 | `OverloadSet` | `name: string`, `funcs: List<*Func>`, `pkg: ?*Package`, `pos: Pos`, `pub_: bool` | several functions with one name, `fn area = { areaOfCircle, areaOfRect }` |
@@ -34,7 +34,10 @@ The fields that need a word:
 | `isVal` | declared with `val`, or by a pattern: it cannot be assigned to. A parameter cannot either, but has no mark. The checker keeps a set of them |
 | `fixed` | a constant of a package whose value is worked out when the program starts, such as `const NotFound = errors.new("not found")`. To the rest of the compiler it is a variable that nobody may change |
 | `embedded` | a field without a name, which only packages translated from Go have. Its name is that of its type |
-| `hasDefault` | a parameter with a default value, so that a call may leave it out |
+| `hasDefault` | a parameter or a field with a default value, so that a call or a construction may leave it out |
+| `zeroDefault` | a parameter whose default is `T()`, the zero value of a type parameter, or a field of a variant, which is zero if it is left out: the type has to have a zero value then |
+| `defaultOf`, `defaultPkg` | for a parameter with a default in a method of an interface, and in the method that a type got from there: [the name](../ref/carriers.md) under which the interface's package keeps the default, and that package. Otherwise empty |
+| `foundBy` | for the `v` of `val v, ok = x.(T)`, if `T` has no zero value: the variable `ok`. `v` may be read only where that is known to be true |
 | `defaultValue` | that value, if it is a constant |
 | `tag` | the text after a field, for `std.reflect`, and in front of it sometimes [a word of the compiler's own](../ref/carriers.md#names-in-tags) |
 | `mut_` | the method takes `&self` |

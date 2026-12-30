@@ -33,7 +33,7 @@ There are sixteen kinds. `List`, `Map` and `Array` have kinds of their own, beca
 | `Union` | `members: List<Type>`, `hasNil: bool`, `pkg: ?*Package` | `int` or `string` or `nil`. `nil` is no member. `pkg` is the package that wrote the union, which is needed when [[unions become structs => 3.2]] |
 | `Interface` | `methods: List<*Func>`, `embeddeds: List<Type>`, `terms: List<Term>`, `comparable: bool` | an interface: its own methods, the interfaces written in it, the types that it lists as a [[constraint]], and whether it asks for `==` |
 | `Named` | `obj: *TypeName`, `under: ?Type`, `methods: List<*Func>`, `tparams: List<*TypeParam>`, `targs: List<Type>`, `origin: ?*Named` | [a type with a name](named.md) |
-| `TypeParam` | `obj: *TypeName`, `index: int`, `constraint: Type`, `constOf: ?Type` | [the `T` of a generic declaration](named.md#type-parameters) |
+| `TypeParam` | `obj: *TypeName`, `index: int`, `constraint: Type`, `constOf: ?Type`, `needsZero: bool` | [the `T` of a generic declaration](named.md#type-parameters) |
 | `ConstArg` | `value: i64`, `typ: Type` | [the 3 of `Vec<3>`](named.md#type-parameters). It stands where a type can stand, and no value has it |
 | `Alias` | `obj: *TypeName`, `rhs: Type`, `tparams: List<*TypeParam>` | [a second name](named.md#aliases) |
 

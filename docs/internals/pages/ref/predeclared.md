@@ -92,16 +92,16 @@ Each row was given to the checker, with the same variables.
 
 ### Elements without a value
 
-A type like `*int` has no zero value, and `make(List<*int>, 3)` is refused for that reason. Two other ways to get such elements are not:
+A type like `*int` has no zero value, and `make(List<*int>, 3)` is refused for that reason. Two other ways to get such elements are closed as well, `clear` by the checker and the slice only when the program runs:
 
 {{check predeclared-gives}}
 
 | Expression | Its type, or the error |
 | --- | --- |
-| `clear([p])` | nothing |
+| `clear([p])` | refused: `clear([p]) sets each element to its zero value, and *int has no zero value: write [p] = [] for an empty list` |
 | `make(List<*int>, 0, 3)[:3]` | List<*int> |
 
-The elements are then pointers with the address 0, and `*xs[0]` ends the program with `invalid memory address or nil pointer dereference`. A rebuild should refuse `clear` for a list of such a type, and let `xs[:n]` go up to the length only.
+`xs[:n]` may go up to the capacity for other lists. Behind the length of this one lie three pointers with the address 0, so it goes up to the length only, and the program ends with `slice bounds out of range [:3] with length 0`. In a generic function that is so for every list whose elements are of a type parameter's type, for the function does not know what they are.
 
 ## How to test your own
 

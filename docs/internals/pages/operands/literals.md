@@ -117,8 +117,31 @@ listOf(e, t, elem):
         else:
             fit(valued(v, elem), elem, v,
                 "list element")
+    filled(e, t)
     return value(t)
+
+filled(e, t):
+    u <- under(t)
+    n <- len(e.elements)
+    if u is not Array: return none
+    if n = u.len: return none
+    if not blank(u.elem): return none
+    all <- text(u.len)
+    if u.lenOf /= none:
+        all <- u.lenOf.name
+    has <- "no element"
+    if n > 0:
+        has <- text(n) + " of " + all
+            + " elements"
+    error(e, "too few elements", local(t),
+        has, noValue(u.elem), all)
+
+blank(t):
+    return noZero(t)
+        and not runtimePath(current.path)
 ```
+
+What an array gets no element for is zero, so its elements have to have a zero value then. `blank` leaves out [the runtime](../ref/path-rules.md), whose packages start with arrays of pointers that nothing has set. If the elements are of a type parameter's type, the answer waits for [[the instances => 2.3]].
 
 ### Without an expected type
 
@@ -185,6 +208,9 @@ Every element after the first typed one has to fit it, with a type of its own or
 | `_ = [nil];` | `nothing here says what type this nil is of: write the type` |
 | `val z: Array<Point, 1> = [p, p]; _ = z;` | `the list has 2 elements, and Array<Point, 1> has room for 1` |
 | `val z: List<int> \| string = [1]; _ = z;` | accepted |
+| `val z: Array<*Pen, 3> = [q]; _ = z;` | `the literal of Array<*Pen, 3> gives 1 of 3 elements, and what it leaves out has no value: *Pen has no zero value: write a list of all 3` |
+| `val z: Array<*Point, 2> = []; _ = z;` | `the literal of Array<*Point, 2> gives no element, and what it leaves out has no value: *Point has no zero value: write a list of all 2` |
+| `val z: Array<Point, 3> = [p]; _ = z;` | accepted |
 
 ### Spreads
 
@@ -317,12 +343,15 @@ structOf(e, t, u):
     named <- any(n.isSpread
         or n.label /= none
         for n in e.entries)
+    froms <- []
     for i from 0 to len(names) - 1:
         n <- e.entries[i]
         if n.isSpread:
-            spreadFields(n, t, u, names,
-                i)
+            s <- spreadFields(n, t, u,
+                names, i)
+            append s to froms
         else:
+            append none to froms
             f <- none
             if n.label /= none:
                 f <- fieldNamed(u,
@@ -346,29 +375,42 @@ structOf(e, t, u):
                 if i < len(u.fields):
                     f <- u.fields[i]
             given(n, f, t)
-    if any(n.isSpread
-            for n in e.entries):
+    if runtimePath(current.path):
         return value(t)
+    places <- []
+    for i from 0 to len(names) - 1:
+        append i to places
     for i from 0 to len(u.fields) - 1:
         f <- u.fields[i]
         there <- i < len(names)
         if named:
-            there <- any(n /= "" and
-                fieldNamed(u, n) = f
-                for n in names)
+            there <- any(gives(
+                e.entries[k], names[k],
+                froms[k], u, f)
+                for k in places)
         o <- closedIn(f.typ)
         if not there
                 and not hasDefault(t, f):
             if noZero(t)
                     and noZero(f.typ):
                 error(e, "missing field",
-                    f.name, f.typ)
+                    f.name,
+                    noValue(f.typ))
             else if o /= none:
                 error(e, "missing closed "
                     + "field", f.name,
                     closed(o,
                         opaqueIn(o)))
     return value(t)
+
+-- s is the struct that is taken over, or
+-- none if that is in error
+gives(n, name, s, u, f):
+    if n.isSpread:
+        return s = none or fieldNamed(s,
+            f.name) /= none
+    return name /= ""
+        and fieldNamed(u, name) = f
 
 several(n, what):
     if n = 1: return "1 " + what
@@ -421,6 +463,32 @@ closedIn(t):
         if closedIn(p) /= none)
 ```
 
+The message says what keeps a type from having a zero value:
+
+```pseudo | What a message says of a type t for which noZero is true.
+noValue(t):
+    p <- zeroPart(t)
+    o <- opaqueIn(p)
+    if o /= none:
+        return say("no zero elsewhere",
+            closed(p, o))
+    u <- under(t)
+    if identical(p, t):
+        if u is Union:
+            return say(
+                "no zero in a union", t)
+        return say("no zero", t)
+    what <- "a pointer"
+    if isResult(p): what <- "a Result"
+    else if under(p) is Union:
+        what <- text(p)
+            + ", a union without nil"
+    if u is Enum:
+        return say("no zero first", t,
+            u.variants[0].name, what)
+    return say("no zero inside", t, what)
+```
+
 The later stage writes the default values into each struct that leaves such a field out, however the struct is written: `{n: 1}`, `P(n: 1)` or `P(...q)`.
 
 ```pseudo | ...v, entry i of a struct value: the fields of v that have a name of the struct. names are the labels of all entries.
@@ -447,6 +515,7 @@ spreadFields(n, t, u, names, i):
             error(n, how, f.name,
                 local(g.typ),
                 local(f.typ))
+    return from
 
 copied(g, f):
     if identical(g.typ, f.typ)
@@ -499,8 +568,20 @@ indexedOf(e, t, elem):
                 n.label)
         fit(valued(n.value, elem), elem,
             n.value, "list element")
+    at <- [place(n) for n in e.entries]
+    n <- len(at)
+    if under(t) is Array:
+        n <- under(t).len
+    left <- n < 0
+    for i from 0 to n - 1:
+        if i not in at: left <- true
+    if left and blank(elem):
+        error(e, "elements left out",
+            local(t), noValue(elem))
     return value(t)
 ```
+
+`place(n)` is the number that the key or the label of an entry stands for, or `none` if it is no constant. `{1: a, 0: b}` gives both elements of a list. `{2: a}` leaves two of them without a value, and that is refused if they have no zero value.
 
 Without an expected type every entry must have a key that is written as an expression. Keys and values each get a type like the elements of a list, with one difference: here every entry is compared.
 
@@ -582,6 +663,13 @@ mapKey(at, key):
 | `val z: Point = {x: 1, 2}; _ = z;` | `2 names no field: a struct value's fields are all named (name: value) or all in the struct's order` |
 | `val z: Point = {...p, y: 2}; _ = z;` | accepted |
 | `val z: Map<string, int> = {n: 1}; _ = z;` | accepted |
+| `val z: List<int \| string> = {1: 1}; _ = z;` | `the literal of List<int \| string> leaves out elements, which have no value: int \| string has no zero value (a union without nil): give each index from 0 on, or write a list` |
+| `val z: List<*Pen> = {1: q, 0: q}; _ = z;` | accepted |
+| `struct P { at: *int, n: int } struct Q { p: P, n: int } fn f() Q { return {n: 1}; }` | `missing field p: P has no zero value (it holds a pointer)` |
+| `struct Q { r: (int, Result<int, string>), n: int } fn f() Q { return {n: 1}; }` | `missing field r: (int, Result<int, string>) has no zero value (it holds a Result)` |
+| `struct P { u: int \| string } struct Q { p: P, n: int } fn f() Q { return {n: 1}; }` | `missing field p: P has no zero value (it holds int \| string, a union without nil)` |
+| `enum E { A(at: *int), B } struct Q { e: E, n: int } fn f() Q { return {n: 1}; }` | `missing field e: E has no zero value (its first variant, A, holds a pointer)` |
+| `struct N { n: int } struct Q { n: int, at: *int } fn f(n: N) Q { return {...n}; }` | `missing field at: *int has no zero value` |
 | `val z: any = {n: 1}; _ = z;` | `cannot infer type of struct value` |
 | `_ = {[1]: 1};` | `List<int> cannot be a map's key: a key is compared with ==, which List<int> does not have` |
 | `val z: int = {"a": 1}; _ = z;` | `cannot use map literal as int value` |

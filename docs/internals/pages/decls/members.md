@@ -285,7 +285,7 @@ The parser takes much that has no meaning. What the compiler says of these comes
 | --- | --- |
 | `fn f();` | `fn f has no body` |
 | `fn f(self) {}` | `self is a method's: write fn f(self) in an impl block, impl T { ... }, or give the parameter a type` |
-| `fn f(int, b: string) {}` | accepted: `int` is a parameter's name, and its type `string` |
+| `fn f(int, b: string) {}` | `each name has its own type: write int: string, b: string` |
 | `fn f(t: (a: int, b: int)) { _ = t.0; }` | `the elements of a tuple have no names` |
 | `fn a() {} fn s = { a, () => {} };` | `() => {} is not a function of this package` |
 | `fn f<N const string>() {}` | `a constant parameter is an int or a bool, not string` |
