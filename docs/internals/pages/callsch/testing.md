@@ -5,7 +5,7 @@ place: 4
 need: Required for whoever compares a rebuild with the compiler.
 search: What the Gloss compiler of today does wrongly with calls, construction, builtins, inference and pipelines, each with a program, what it says and what is right, and how to test your own checker of calls against the compiler's record of types and instances.
 
-The pseudocode of these two chapters does what is right. The compiler of today does something else in the places below, so a comparison finds these differences and should find no others.
+The pseudocode of these two chapters does what is right. The compiler of today does something else in the places below, so a comparison finds these differences. The site's check has found no others.
 
 ## What the compiler does wrongly
 
