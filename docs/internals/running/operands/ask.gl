@@ -8,9 +8,7 @@ package main;
 // running/operands.gl. For each the answer is a line of JSON: what the
 // compiler says and has on record, and what the pages do.
 
-import std.cmd.glossc.ast;
 import std.cmd.glossc.check;
-import std.cmd.glossc.cst;
 import std.fmt;
 import std.fs;
 import std.json;
@@ -28,6 +26,7 @@ struct Answer {
 	pub ours: List<string>,
 	pub record: List<Seen>, // each expression, in the order of its end: the compiler's
 	pub differ: List<string>, // where the pages have another
+	pub names: List<string>, // the messages, by the names that the pages give them
 	pub steps: List<List<string>>, // depth, expression, what was expected, what it is
 }
 
@@ -45,61 +44,100 @@ fn asked(program: string, lines: List<string>) string {
 	return text.join(out, "");
 }
 
-fn ask(p: *PageProgram, messages: Map<string, string>, cfg: string, program: string, list: string) {
-	val src = fs.readText(program).expect(program);
-	val lines = fs.readText(list).expect(list).lines().collect();
-	val all = asked(src, lines);
-	val file = check.parseFile("ask.gl", all);
-	val w = worldOf("main", [file], importerOf(cfg));
-	val run = newRun(p, messages, w);
-	val walk = walkOf(run);
-	val first = src.count("\n") + 1;
-	var answers = lines.map(_ => Answer(theirs: [], ours: [], record: [], differ: [], steps: [])).collect();
-	val col = src[src.indexOf("fn ask<").expect("fn ask"):].indexOf("{\n" + askHere).expect("the place") + 2;
-	for d in w.diags {
-		val i = d.pos.line - first;
-		if i >= 0 && !d.warning && !d.msg.startsWith("declared and not used") {
-			answers[i].theirs.push(`${d.pos.col - col - len(fmt.sprint(i))}: ${d.msg}`);
-		}
-	}
-	w.file = 0;
-	for d in file.root.decls() {
-		if val Fn(f) = d {
-			val name = f.name().map(t => t.text()).unwrap("");
-			val i = match int.parse(name.trimPrefix("ask")) {
-				Ok(i) => if name.startsWith("ask") { i } else { continue },
-				Err(_) => continue,
-			};
-			run.found = Found();
-			run.traced = ["check"];
-			walk.steps = [];
-			walk.wrong = [];
-			walk.fnDecl(f);
-			walk.compare();
-			answers[i].differ = walk.wrong;
-			answers[i].ours = run.found.messages.map(m => {
-				val at = file.pos(u32(m.at));
-				return `${at.col - col - len(fmt.sprint(i))}: ${m.msg}`;
-			}).collect();
-			answers[i].steps = walk.steps;
-			for kn in run.found.order {
-				val k, n = kn;
-				if n.text() == "None" && n.parent().map(p => p.kind() == cst.NodeKind.ReturnStmt).unwrap(false) {
-					continue;
-				}
-				answers[i].record.push(Seen(text: n.text().trim(), is_: match w.info.types.get(k) {
-					Some(tm) => `${fmt.sprint(tm.mode).trimPrefix("Mode.")}; ${tm.typ.string().replace("main.", "")}; ${tm.val.map(v => v.exactString()).unwrap("")}`,
-					None => "nothing",
-				}, conversion: w.info.implicit.get(k).map(c => fmt.sprint(c.kind).trimPrefix("ConversionKind.")).unwrap("")));
-			}
-		}
-	}
-	for a in answers {
-		a.theirs.sort();
-		a.ours.sort();
-		fmt.println(json.encode(a));
-	}
-	covered(p, run.yes, run.no);
+// An Asking runs statements and programs, and keeps count of the steps.
+struct Asking {
+	p: *PageProgram,
+	messages: Map<string, string>,
+	cfg: string,
+	yes: List<int>,
+	no: List<int>,
 }
 
-var _: ast.Expr;
+impl Asking {
+	// look goes through what of a file one example is, and answers.
+	fn look(&self, walk: *Walk, theirs: List<string>, go: fn(), col: fn(int) string) Answer {
+		val run = walk.run;
+		run.found = Found();
+		run.said = [];
+		run.traced = ["check"];
+		walk.steps = [];
+		walk.wrong = [];
+		go();
+		walk.compare();
+		var a = Answer(theirs: theirs, ours: run.found.messages.map(m => `${col(m.at)}: ${m.msg}`).collect(), record: [], differ: walk.wrong, names: run.found.messages.map(m => m.name).collect().concat(run.said), steps: walk.steps);
+		for kn in run.found.order {
+			val k, n = kn;
+			a.record.push(Seen(text: n.text().trim(), is_: match run.world.info.types.get(k) {
+				Some(tm) => `${fmt.sprint(tm.mode).trimPrefix("Mode.")}; ${tm.typ.string().replace("main.", "")}; ${tm.val.map(v => v.exactString()).unwrap("")}`,
+				None => "nothing",
+			}, conversion: run.world.info.implicit.get(k).map(c => fmt.sprint(c.kind).trimPrefix("ConversionKind.")).unwrap("")));
+		}
+		a.theirs.sort();
+		a.ours.sort();
+		return a;
+	}
+
+	fn world(&self, name: string, src: string) (*Walk, *check.File, *World) {
+		val file = check.parseFile(name, src);
+		val w = worldOf("main", [file], importerOf(self.cfg));
+		return (walkOf(newRun(self.p, self.messages, w)), file, w);
+	}
+
+	fn count(&self, r: *Run) {
+		for i, n in r.yes {
+			self.yes[i] += n;
+			self.no[i] += r.no[i];
+		}
+	}
+
+	// program answers for a whole program on a line.
+	fn program(&self, src: string) Answer {
+		val walk, file, w = self.world("ask.gl", src);
+		val a = self.look(walk, w.diags.filter(d => !d.warning && !madeOther.any(o => d.msg.startsWith(o)) && d.msg != "function main is undeclared in the main package").map(d => `${d.pos.col}: ${d.msg}`).collect(), () => walk.through(), at => fmt.sprint(file.pos(u32(at)).col));
+		self.count(walk.run);
+		return a;
+	}
+
+	// statements answers for statements in the function ask.
+	fn statements(&self, src: string, lines: List<string>) List<Answer> {
+		val walk, file, w = self.world("ask.gl", asked(src, lines));
+		val first = src.count("\n") + 1;
+		val from = src[src.indexOf("fn ask<").expect("fn ask"):].indexOf("{\n" + askHere).expect("the place") + 2;
+		var theirs: List<List<string>> = lines.map(_ => List<string>()).collect();
+		for d in w.diags {
+			val i = d.pos.line - first;
+			if i >= 0 && !d.warning && !madeOther.any(o => d.msg.startsWith(o)) {
+				theirs[i].push(`${d.pos.col - from - len(fmt.sprint(i))}: ${d.msg}`);
+			}
+		}
+		var out: List<Answer> = [];
+		for d in file.root.decls() {
+			if val Fn(f) = d {
+				val name = f.name().map(t => t.text()).unwrap("");
+				if val Some(n) = name.cutPrefix("ask").filter(n => n != "") {
+					out.push(self.look(walk, theirs[len(out)], () => walk.fnDecl(f), at => fmt.sprint(file.pos(u32(at)).col - from - len(n))));
+				}
+			}
+		}
+		self.count(walk.run);
+		return out;
+	}
+}
+
+// ask answers for each line: "file " before a line says that it is a whole
+// program.
+fn ask(p: *PageProgram, messages: Map<string, string>, cfg: string, program: string, list: string) {
+	val a = &Asking(p: p, messages: messages, cfg: cfg, yes: p.ids.map(_ => 0).collect(), no: p.ids.map(_ => 0).collect());
+	val lines = fs.readText(list).expect(list).lines().collect();
+	val inside = a.statements(fs.readText(program).expect(program), lines.filter(l => !l.startsWith("file ")).collect());
+	var next = 0;
+	for l in lines {
+		if val Some(src) = l.cutPrefix("file ") {
+			fmt.println(json.encode(a.program(src)));
+		} else {
+			fmt.println(json.encode(inside[next]));
+			next++;
+		}
+	}
+	covered(p, a.yes, a.no);
+}
