@@ -13,6 +13,8 @@ f64 <- 3.14 * r * r
 
 This chapter is about that way: names, literals, operators, fields, lists, and what happens when a value meets the type of the place where it stands. Calls are [[the next chapter => 2.11]], and what a function's body does with its expressions is [[2.13]].
 
+Keep [the last page](messages.md) open beside the others. It has the text of every message, how an operand is described in one, and a table of all words that the pseudocode takes from elsewhere.
+
 What comes in is a node, and perhaps the type that its place expects. What goes out is a record of what the expression is, and messages. The record is also kept in a table for the stage that writes [[the unit => 3.1]], which looks at no rule of this chapter again.
 
 ## Mode, type and constant
@@ -56,6 +58,25 @@ In the source the type is `typ` and the constant `val`, since both words are tak
 
 `Invalid` is there so that one mistake gives one message. In `unknown + 1` the name is reported, and the sum becomes `Invalid` in silence. A type can be `Invalid` as well, with a mode that is not: in `fn f(x: Missing)` the parameter `x` is a `Variable` of this type. Most procedures look at the mode, and those that compare types at the type.
 
+## How to read the pseudocode
+
+The pseudocode of this chapter is a program, and the site's check runs it beside the compiler. It is written like that of [[2.3]]:
+
+| Written | Meaning |
+| --- | --- |
+| `a = b`, `a /= b` | one record or not, for types, objects and nodes. For names, numbers and modes the usual equality. A token is equal to its text |
+| `x <- E`, `x <- y with f: E` | `x` gets the value; it gets a copy of `y` whose field `f` is `E` |
+| `e is ListExpr`, `t is Slice or Array`, `o is Var` | the kind of a node, of the record of a type, of an object |
+| `none`, `x ?? y` | nothing; `x`, or `y` if `x` is `none` |
+| `first(m for m in ms if C)`, `any(C for ...)`, `all(C for ...)`, `[E for m in ms if C]` | the first one or `none`; whether it holds for one, for all; the list |
+| `append x to l` | `x` becomes the last of the list `l` |
+
+`and` and `or` look at the right side only if they must. A word that no page of the chapter defines comes from another chapter or reads the tree, and [the last page](messages.md#words-from-elsewhere) lists them all.
+
+`error(at, "name", ...)` gives a message at the beginning of the node or token `at`, and returns the invalid operand. The name in quotes is a row of [the table of messages](messages.md#the-messages), and what follows fills its holes. After `error` without `return` the checking goes on. `say("name", ...)` gives such a text back without reporting it.
+
+The pseudocode does what is right. In some places the compiler does something else, which the text says there, and [a table](messages.md#what-the-compiler-does-wrongly) has all of them.
+
 ## Down and up
 
 `None` alone says nothing. In `val best: ?int = None` it is a value of `Option<int>`, for the declaration says so. So the type that is expected of an expression goes down the tree with the question. This **[[expected type]]** is a hint and no order. `val z: u8 = "a"` looks at `"a"` with `u8` expected, gets an untyped string back, and only then compares the two. That comparison is a step of its own, [`fit`](fitting.md), and belongs to whoever knows the place.
@@ -73,7 +94,20 @@ check(e, hint, called):
     return x
 ```
 
-`narrowed` is for a `?*T` that a test has shown not to be `None`: [[2.16]] keeps the list of them, and answers here with `*T`. `note` writes the operand into the table that later stages read, by the node. An invalid one leaves no entry.
+`narrowed(e)` is for a `?*T` that a test has shown not to be `None`. [[2.16]] keeps the list of such paths, and answers here with `*T` for a name or a field that is one of them. For two nodes it answers `none` all the same: the whole left side of an assignment, and the whole operand of `&`. There the variable is meant and not the pointer in it, so in `near = None` and `&near` the name is a `?*Pen`. Nothing inside such a node is excepted, and parentheses are a node of their own. So `near` is a `*Pen` in `near.ink = 1`, and in `(near) = None` too, which is therefore refused.
+
+{{check operands-says}}
+| In a function | What the checker says |
+| --- | --- |
+| `var h = near; if h != None { h = None; }` | accepted |
+| `var h = near; if h != None { (h) = None; }` | `undefined: None` |
+| `if near != None { val z: *?*Pen = &near; _ = z; }` | accepted |
+| `if near != None { val z: **Pen = &(near); _ = z; }` | accepted |
+| `if near != None { near.ink = 1; }` | accepted |
+
+`near` is a parameter of the type `?*Pen`, and [below](#where-a-value-is-needed) are the declarations of all examples.
+
+`note` writes the operand into the table that later stages read, by the node. An invalid one leaves no entry.
 
 `called` matters in two places. A struct may have a field and a method of one name, and `x.count()` means the method. And `Circle` alone is no value, while `Circle(1.0)` is one. It holds for the node directly under the call, and not for what is inside it.
 
@@ -113,7 +147,22 @@ byForm(e, hint, called):
 
 The names of the nodes and of their parts are [those of the tree](../ref/node-views.md). If the parser has left out a part, there is a syntax error, and the parser has reported it. Every procedure then returns an invalid operand, which the pseudocode does not say each time.
 
-`elsewhere` has the calls and `|>` ([[2.11]]), type arguments as in `id<int>` ([[2.12]]), arrow functions ([[2.13]]), `if`, blocks and loops that give a value ([[2.14]]), and `match` ([[2.15]]). They get the same three arguments and return an operand as well, so a first version can leave them empty.
+`elsewhere` has all other nodes:
+
+| Node | For example | Chapter |
+| --- | --- | --- |
+| `CallExpr`, and `BinaryExpr` with `\|>` | `area(s)`, `s \|> area` | [[2.11]] |
+| `CastExpr` | `transmute(u64) r`. An older `cast(int) r` is refused | [[2.11]] |
+| `InstantiateExpr` | `id<int>` | [[2.12]] |
+| `TypeExpr` | `List<int>` | [[2.7]] |
+| `ArrowFn`, `FnLit` | `x => x + 1`, `fn(x: int) int { x }` | [[2.13]] |
+| `StmtExpr` | an `if`, a block or a loop that gives a value | [[2.14]] |
+| `MatchExpr` | `match s { ... }` | [[2.15]] |
+| `Element` | `<p>{n}</p>` | [[3.9]] |
+| `RangeExpr` | `xs` in `for x in xs`. It is no expression, and the statement looks at it | [[2.13]] |
+| `SwitchExpr`, `MatchesExpr` | forms of older Gloss, which are always refused | |
+
+They get the same three arguments and return an operand as well, so a first version can leave them empty.
 
 These make the operands:
 
@@ -175,8 +224,6 @@ noOperand(x, e):
         BuiltinMode, NoValue]
 ```
 
-`error(at, "name", ...)` gives a message at the beginning of the node or token `at`, and returns the invalid operand. The name in quotes is a row of [the table of messages](messages.md), which has all texts of this chapter, and what follows fills its holes. After `error` without `return` the checking goes on.
-
 A generic function has no type until its parameters are known, so it can be used as a value only where a function type is expected, which gives them.
 
 `shrunk` is true for all code but [the few packages that keep Go's rules](../ref/path-rules.md). `braceAfter` asks whether the next byte after `e` that is no white space is a `{`. In the head of an `if` that brace begins the block, and the author of `if Point {x: 1} == p` needs to be told:
@@ -227,7 +274,17 @@ variant(t, name):
         if v.name = name)
 ```
 
-`find` is [[the search through the scopes => 2.2]], with all its exceptions for predeclared names. A variant goes behind every name that it finds. So `None` is found by its expected type, for no scope has it, and in `None == near` the [comparison](operators.md#comparisons) has to see to it that there is one. `collection` is for `List`, `Map` and `Array`: these three give way to a variant of their name.
+```pseudo | Whether o is one of the three built-in collection types. universe(n) is the object of the universe with the name n, or none.
+collection(o):
+    if o is not TypeName or o.name not in
+            ["List", "Map", "Array"]:
+        return false
+    return o = universe(o.name)
+        or o.pkg /= none and o.pkg.path
+            = "gloss/prelude"
+```
+
+`find` is [[the search through the scopes => 2.2]], with all its exceptions for predeclared names. A variant goes behind every name that it finds. So `None` is found by its expected type, for no scope has it, and in `None == near` the [comparison](operators.md#comparisons) has to see to it that there is one. The names `List`, `Map` and `Array` give way to a variant with their name. The prelude declares a `List` and a `Map` of its own, only to give them methods, and it is these two that the search finds in a program. They stand for the types of the universe, so `meant` takes the universe's object for them. A `List` that the program itself declares, as a type or as a type parameter, is an ordinary name.
 
 `piped` is the value that `_` stands for in `x |> _.f()`, and `none` everywhere else.
 
@@ -250,8 +307,8 @@ meant(o):
         if c /= none:
             x <- value(c)
         else if collection(o):
-            x <- typeOperand(
-                builtIn(o.name))
+            x <- typeOperand(universe(
+                o.name).typ)
         else:
             x <- typeOperand(o.typ)
     else if o is Func:
@@ -304,7 +361,7 @@ template(e):
 
 `valueOf` [[reads the number, the character or the string => 2.9]]. It gives `none` for one that the lexer has refused, and for a number that is too large to keep.
 
-A template is a `string` and never a constant, even if all of its values are. In `` `total ${total}` `` nothing is expected of `total`. A constant in such a place gets its default type:
+A template is a `string` and never a constant, even if all of its values are. In `` `total ${total}` `` nothing is expected of `total`. A constant in such a place gets its default type. `fits(v, t)` says whether the number `v` is in the range of the basic type `t`, or gives the reason, and [`basicOf`](operators.md#operators-on-type-parameters) is the basic type under a type:
 
 ```pseudo | The type that an operand has where nothing gives it one. at is the node for the message.
 settled(x, at):
@@ -339,7 +396,7 @@ noNil(t, at):
 | `_ = (1, nil);` | `nothing here says what type this nil is of: write the type` |
 | `_ = unknown;` | `undefined: unknown` |
 
-In the third row `z` is a constant itself, and needs no type yet. "nil of no type" is not given a second time if it is the last message and has the same place. The others may come twice, if an expression is looked at twice.
+In the third row `z` is a constant itself, and needs no type yet. `error` leaves out one message in one case: "nil of no type" is not given if the last message so far has the same text and the same place. In `{nil: nil}` both sides ask for a type at the `{`, and one message is enough. All others may come twice, if an expression is looked at twice.
 
 ## Where the expected type comes from
 
@@ -356,21 +413,6 @@ In the third row `z` is a constant itself, and needs no type yet. "nil of no typ
 | the parts of operators, lists, tuples and objects | [the next pages](operators.md) have the rules |
 
 "Nothing" is not the same as a wrong hint. `[]` where nothing is expected is an error, and so is `[]` where an `int` is, but with another message.
-
-## How to read the pseudocode
-
-The pseudocode of this chapter is a program, and the site's check runs it beside the compiler. It is written like that of [[2.3]]:
-
-| Written | Meaning |
-| --- | --- |
-| `a = b`, `a /= b` | one record or not, for types, objects and nodes. For names, numbers and modes the usual equality. A token is equal to its text |
-| `x <- E`, `x <- y with f: E` | `x` gets the value; it gets a copy of `y` whose field `f` is `E` |
-| `e is ListExpr`, `t is Slice or Array`, `o is Var` | the kind of a node, of the record of a type, of an object |
-| `none`, `x ?? y` | nothing; `x`, or `y` if `x` is `none` |
-| `first(m for m in ms if C)`, `any(C for ...)`, `all(C for ...)`, `[E for m in ms if C]` | the first one or `none`; whether it holds for one, for all; the list |
-| `append x to l` | `x` becomes the last of the list `l` |
-
-`and` and `or` look at the right side only if they must. The words that come from other chapters are explained where they matter, and [the last page](messages.md#words-from-other-chapters) lists them all.
 
 ## Why so
 

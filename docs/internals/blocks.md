@@ -265,7 +265,9 @@ is held to is in the last column.
 | `rulesch-trace` | directive | `{{rulesch-trace FUNC PASS :: FIRST :: LAST \| CAPTION}}`: the rules that a pass applies, in their order | the second engine, whose result must be the compiler's |
 | `rulesch-tree` | directive | `{{rulesch-tree FUNC PASS \| CAPTION}}`: postorder, dominators and loops of each block | `gen/ruleschgraph.gl`, on the compiler's blocks |
 | `rulesch-set` | fence | a sparse set, changed line by line | the steps of the page |
+| `operands-faults` | check | a program, what the compiler says of it, and what is right | the compiler's checker; and the pages' pseudocode, with the changes of `running/operands/faults.txt` for the second column and without them for the third |
 | `operands-gives` | check | an expression in the function `ask` of `running/operands.gl`, the type that is expected or nothing, and what the record has: the columns Mode, Type, Value and Conversion | the compiler's checker, and the pages' pseudocode, which is run |
 | `operands-messages` | check | the names that the pseudocode of 2.10 has for messages, and their texts | the pseudocode uses each, and no other; the texts are compared with the compiler's when it is run |
 | `operands-says` | check | statements in that function, or a whole program, and all messages, or "accepted" | the compiler's checker, and the pseudocode |
 | `operands-steps` | fence | an expression in that function, a line each, with `TYPE <- ` before it if a type is expected | the pseudocode, run: the calls of `check` |
+| `operands-words` | check | words that the pseudocode of 2.10 takes from elsewhere | the pseudocode uses each, no page defines it, and all tables together have every such word once |

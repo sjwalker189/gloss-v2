@@ -40,9 +40,9 @@ fit(x, t, at, place):
                 t, x.type.tparams[0].name)
             return none
     if wholeFraction(x)
-            and basicOf(t) /= none
-            and basicOf(t).kind
-                in integers():
+            and kindIn(t, numbers())
+            and any(b.kind in integers()
+                for b in basicsOf(t)):
         holds(x, t, at, place)
         return none
     u <- under(t)
@@ -81,12 +81,12 @@ fit(x, t, at, place):
     holds(x, t, at, place)
 ```
 
-In words:
+`x` has a value: whoever calls `fit` has asked through `valued`, or has dealt with a call that gives nothing. In words:
 
 1. If something is `Invalid`, its message has been given. If `t` holds a type parameter that is [[still to be found => 2.12]], it is compared later.
 2. A constant cannot become an [opaque type](#opaque-types).
 3. A generic function takes its type arguments from the function type that is expected: `ofGeneric`, in [[2.12]].
-4. A constant like `2.0` is a whole number for a place that wants one. `assignable` alone would refuse it.
+4. A constant like `2.0` is a whole number for a place that wants one. `assignable` alone would refuse it. For a type parameter it is enough that one of its types is a whole one, if all are numbers: 2.0 is a value of the others too.
 5. A value of an enum fits where a pointer to this enum is expected. The rule was made for enums that [[hold themselves => 2.8]], and holds for all. The later stage puts the value into new memory. No other pointer takes a value.
 6. A list fits an `Iterator` of the same elements. `iterated` is the `T` of an `Iterator<T>`.
 7. Opaque types do not mix with others.
@@ -176,13 +176,14 @@ holds(x, t, at, place):
             or not untyped(x.type):
         return none
     own <- default(x.type)
-    b <- basicOf(t)
-    if b /= none:
+    bs <- basicsOf(t)
+    for b in bs:
         why <- fits(x.const, b)
         if why /= ok:
             error(at, "cannot use", at,
                 why, t, place)
-        return none
+            return none
+    if bs /= []: return none
     u <- under(t)
     if u is Union and not param(t):
         if member(u, x.type, x.const)
@@ -216,7 +217,7 @@ A place with an interface gives the constant its default type, which has to hold
 | `val z: u8 \| string = 300; _ = z;` | `cannot use 300 as u8 \| string value in declaration: none of its types can hold it` |
 | `val z: int \| string = 1 << 70; _ = z;` | `cannot use 1 << 70 (1180591620717411303424 overflows int) as int \| string value in declaration: the constant has type int there` |
 
-For a type parameter `basicOf` gives the first type of its list, and the number is compared with that one alone. With `T ~u16 | ~u8` the constant 300 is accepted as a `T`, and is 44 where `T` is a `u8`. This is a mistake. Compare it with every type, as [the operators do](operators.md#one-type-for-two-operands).
+A constant that becomes a `T` has to fit every type that the parameter `T` may be, as [beside an operator](operators.md#one-type-for-two-operands). The compiler looks at the first type of the list alone. With `T ~u16 | ~u8` it accepts 300 as a `T`, which is 44 where `T` is a `u8`, and it accepts 2.0 for `~int | ~f64` and refuses it for `~f64 | ~int`.
 
 ## Opaque types
 
@@ -224,7 +225,7 @@ A type that is declared with `opaque` is an **[[opaque type]]**. It can be used 
 
 - a value of another type where the opaque one is expected, be it one with the same type underneath,
 - an opaque value where another type is expected, except an interface, which hides nothing new,
-- making one: `T(...)`, `T.Variant` and a call of a value whose type is an opaque function type. The first and the last belong to [[2.11]].
+- making one: `T(...)`, `T.Variant`, `{...}` or a tuple where a `T` is expected, and a call of a value whose type is an opaque function type. The first and the last belong to [[2.11]].
 
 `opaqueIn(t)` is the package of the declared type `t`, if it is another one than `current` and has marked the type, and `none` otherwise. An alias is looked through. For an instance the mark is that of the generic type. The package's [[export data]] says which of its types are opaque.
 

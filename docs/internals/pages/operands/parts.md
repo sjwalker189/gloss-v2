@@ -5,7 +5,7 @@ place: 3
 need: Required.
 search: How the Gloss checker works out x.f, x[i], x[a:b], x?.f, x?, x ?? y and x.(T): what may stand before a dot, a field and a method of one name, private members, variants of an enum, bytes of a string, missing keys of a map, optional chains and the question mark, with pseudocode and messages.
 
-{{dump types main | fmt.println, Shape.Circle | All expressions of `main` as the checker has them on record. A package before a dot, a type and a variant stand beside ordinary values.}}
+{{dump types :: 237     [Shape.Circle :: $ | fmt.println, Shape.Circle | The expressions of `main` from its list on, as the checker has them on record. A package before a dot, a type and a variant stand beside ordinary values.}}
 
 A dot joins four different things. In `fmt.println` a package stands before it, in `Shape.Circle` a type, in `p.x` a value, and in `.Circle(1.0)` nothing. What comes after it is looked for in four different places, so the first question is what the operand before the dot is.
 
@@ -16,7 +16,10 @@ field(e, hint, called):
     if e.base = none:
         return dotVariant(e, hint, called)
     x <- expr(e.base, none)
-    if x.mode = Invalid: return x
+    if x.mode in [Invalid, NoValue,
+            BuiltinMode]:
+        noOperand(x, e.base)
+        return invalid()
     settled(x, e.base)
     t <- armType(e.base)
     if t /= none: x <- part(t, x.inParam)
@@ -36,6 +39,8 @@ field(e, hint, called):
             called)
     return selected(e, x, called)
 ```
+
+`noOperand` has [the messages](modes.md#where-a-value-is-needed) for `save().x`, where `save()` has no value, and for `len.x`. The compiler does not ask here, nor before a bracket, and gives a message about an "invalid type".
 
 `settled` is called for its message only: `(1 << 70).toString()` is refused, since the methods of an untyped number are those of its default type. `armType` is for `match typeof(self.state)`: in an arm that names one type, the path `self.state` has it. [[2.16]] notes the paths, and here they are asked for.
 
@@ -121,6 +126,7 @@ In words, and in this order:
 | `_ = (*Pen).take(q);` | accepted |
 | `_ = Shape.Square;` | `Shape has no variant Square` |
 | `_ = Point.area;` | `Point has no variant, method or static function area` |
+| `_ = save().x;` | `save() has no value` |
 | `_ = f64.Min;` | `f64 has no constant or static function Min: it has Max and SmallestNonzero` |
 | `_ = errors.fresh;` | `undefined: errors.fresh` |
 
@@ -186,7 +192,7 @@ A variant without fields is a value of the enum. One with fields is a function t
 
 `Maybe.Just(1)` names a generic enum without its argument. If an instance of the same enum is expected, that one is taken. Otherwise `ofParams` gives the enum with its own parameters as arguments, and the call [[finds them => 2.12]]. `chosenVariant` notes which variant the node means, by the number of the variant in the enum. The later stages need it to choose the [[tag => 3.2]].
 
-`opaqueIn` and `closed` are about [types that only their package may make](fitting.md#opaque-types).
+`opaqueIn(t)` is the package of an enum that [only its package may make](fitting.md#opaque-types), if that is another package, and `closed` begins the message about it.
 
 {{check operands-says}}
 | In `ask` | What the checker says |
@@ -313,9 +319,20 @@ function(f):
 
 `current` is the package that is checked. `gloss` is false only for packages below the prelude, and `goNamedPath` true for [those that keep Go's names](../ref/path-rules.md); between them nothing is private in this sense.
 
-A field of a parameter is a part of the parameter. If the way to it led through a pointer, it lies elsewhere, and `inParam` ends. `changing` looks at what [a method with `&self`](changing.md#methods-that-change) is called on.
+A field of a parameter is a part of the parameter. If the way to it led through a pointer, it lies elsewhere, and `inParam` ends. `changing` looks at what [a method with `&self`](changing.md#methods-that-change) is called on, and gives a message if that cannot change.
 
-A name that is found in another spelling, `p.X` for `p.x`, is reported in all these places, "write x, not X". The checking goes on with what was found. [[2.5]] has the rule.
+A name may be found though it is written in another way, `p.X` for `x`. Then the message is about that, and the checking goes on with what was found. [[2.5]] has the rule for members, and which packages are excepted, and [[2.2]] that for names. The messages stand at the name:
+
+{{check diagnostics}}
+| Program | What the compiler says |
+| --- | --- |
+| `struct P { x: int } fn f(p: P) int { p.X }` | `write x, not X: a field is written as it is declared` |
+| `struct P { x: int } fn f() P { val p: P = {X: 1}; p }` | `write x, not X: a field is written as it is declared` |
+| `fn f() { val xs = [1]; xs.Push(2); }` | `write push, not Push: a method is called by the name it is declared with` |
+| `fn twice(n: int) int { n * 2 } fn f() int { Twice(1) }` | `write twice, not Twice: a name is written as it is declared` |
+| `import std.errors; fn f() error { errors.New("a") }` | `write errors.new, not errors.New` |
+
+The pseudocode leaves them out. It is only told what was found.
 
 ```pseudo | If t is a type parameter that stands for one declared type, the type is noted. Then: nothing has the name.
 onlyOne(at, t):
@@ -429,19 +446,20 @@ coalesced(e):
 
 If `y` is an `Option` as well, the whole is one. That is how `a ?? b ?? 0` works, which [the parser reads](../exprs/operators.md) as `(a ?? b) ?? 0`.
 
-```pseudo | x?, which leaves the function if x holds no value. void is the type without a value, errorType the interface error, and results are the results of the function around, or none if they are not known yet.
+```pseudo | x?, which leaves the function if x holds no value. void is the type without a value, errorType the interface error, and results are the types of the results of the function around, or none if they are not known yet or there is no function.
 tried(e):
     x <- valued(e.value, none)
     if x.mode = Invalid: return x
     u <- under(x.type)
     v <- inOption(x.type)
     if v /= none:
-        failure(e, none)
+        failure(e, x.type, none)
         return value(v)
     err <- variant(x.type, "Err")
     good <- variant(x.type, "Ok")
     if good /= none and err /= none:
-        failure(e, errorOf(x.type))
+        failure(e, x.type,
+            errorOf(x.type))
         if len(good.fields) = 1:
             return value(
                 good.fields[0].typ)
@@ -450,29 +468,33 @@ tried(e):
             and identical(
                 u.elems[len(u.elems) - 1],
                 errorType):
-        failure(e, errorType)
+        failure(e, x.type, errorType)
         if len(u.elems) = 2:
             return value(u.elems[0])
         return value(Tuple(elems:
             u.elems[:len(u.elems) - 1]))
     if identical(x.type, errorType):
-        failure(e, errorType)
+        failure(e, x.type, errorType)
         return Operand(mode: NoValue,
             type: basic(Invalid))
     return error(e, "nothing to try",
         x.type)
 ```
 
+`open(t)` is true while a type parameter in `t` is [[still to be found => 2.12]], so that nothing can be said yet.
+
 `errors.new("a")?` has no value, so it can only be a statement of its own. The tuple is for functions with several results whose last is an error, `(int, error)`.
 
-```pseudo | Whether the function around can return what x? would return: t is the type of the error, or none for a None.
-failure(e, t):
-    if results = none: return none
+```pseudo | Whether the function around can return what x? would return. of is the type of x, and t that of the error, or none for a None.
+failure(e, of, t):
+    if results = none or open(of):
+        return none
     if results = []:
         error(e, "try without a result")
         return none
-    r <- results[len(results) - 1].typ
-    if r = basic(Invalid): return none
+    r <- results[len(results) - 1]
+    if r = basic(Invalid) or open(r):
+        return none
     if t = none:
         if inOption(r) = none:
             error(e, "try an Option", r)
@@ -508,10 +530,12 @@ errorOf(t):
 
 ## An element
 
-```pseudo | x[i]. stored(e) is true if e is the whole of what an assignment stores into.
+```pseudo | x[i]. stored(e) is true if e is the node on the left side of the assignment that is looked at, of = and of += alike.
 index(e):
     x <- expr(e.base, none)
     if x.mode = Invalid: return x
+    if noOperand(x, e.base):
+        return invalid()
     if x.mode = TypeExpr:
         return error(e,
             "type in brackets")
@@ -594,7 +618,9 @@ What comes out depends on where the element lies:
 | a text | `Value` of type `u8` | bytes of a text never change |
 | a map | `Variable` | so that `m[k] = v` is allowed. [What else is](changing.md#what-has-a-place) is another matter |
 
-Reading a missing key gives the [[zero value => 2.3]] of the element's type. Where there is none, `m[k]` can only be stored into.
+Reading a missing key gives the [[zero value => 2.3]] of the element's type. Where there is none, `m[k]` can only be stored into, and only if it is the whole left side: `(m[k]) = q` and `m[k].ink = 1` are refused with this message.
+
+A call hands `called` to the node under it, and an index hands nothing on. In `b.items[0]()` the call calls an element, and `b.items` is a field like any other. The compiler forgets to reset the mark at the bracket. If `b` has a method `items` as well, it takes that.
 
 {{check operands-says}}
 | In `ask` | What the checker says |
@@ -605,6 +631,7 @@ Reading a missing key gives the [[zero value => 2.3]] of the element's type. Whe
 | `_ = pens[1];` | `cannot use 1 (untyped int constant) as string value in map key` |
 | `val m: Map<string, *Pen> = {}; _ = m["a"];` | `m["a"]: *Pen has no zero value, so a missing key has no value; use Map(m).get("a")` |
 | `val m: Map<string, *Pen> = {}; m["a"] = q;` | accepted |
+| `val m: Map<string, *Pen> = {}; (m["a"]) = q;` | `m["a"]: *Pen has no zero value, so a missing key has no value; use Map(m).get("a")` |
 | `_ = n[1];` | `cannot index int` |
 
 ## A slice
@@ -652,7 +679,7 @@ slice(e):
     return error(e, "no slice", x.type)
 ```
 
-A slice of an array shares its elements, so the array must be somewhere: the result of a call is nowhere. A part of a [[computed constant => 2.9]] is refused, for the slice could change it. A parameter should be refused for the same reason and is not: after `a[:][0] = 9` the array `a` is another. The caller's array stays as it was.
+A slice of an array shares its elements, so the array must be somewhere: the result of a call is nowhere. A part of a [[computed constant => 2.9]] is refused, for the slice could change it. `inConstant` finds the name of such a constant, and stands on [the page about changing](changing.md#constants-and-their-parts). An array that is a parameter may be sliced, as [its address may be taken](changing.md#taking-an-address), and then `a[:][0] = 9` changes it. The caller's array stays as it was.
 
 The part with `?.` in it is for `x?.name[1:3]`. The slice of an `Option` of a text is one too. It is decided by the text of the base, and only for texts.
 

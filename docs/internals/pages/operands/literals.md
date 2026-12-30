@@ -21,8 +21,12 @@ tuple(e, hint):
     if hint /= none: u <- under(hint)
     if u is Struct
             and len(u.fields) = len(es):
+        if closedHere(e, hint, es):
+            return value(hint)
         for i from 0 to len(es) - 1:
             t <- u.fields[i].typ
+            ours(es[i], u.fields[i],
+                hint)
             fit(valued(es[i], t), t,
                 es[i], "struct value")
         return value(hint)
@@ -55,7 +59,7 @@ tuple(e, hint):
 
 Three cases are in it:
 
-- **A struct is expected**, with as many fields as the tuple has elements. Then this makes the struct, with the fields in their order: `val p: Point = (1, 2)`.
+- **A struct is expected**, with as many fields as the tuple has elements. Then this makes the struct, with the fields in their order: `val p: Point = (1, 2)`. What another package has closed or keeps private is refused, as for [an object](#a-struct), which has the two procedures `closedHere` and `ours`. The compiler forgets both here, so a tuple can write the private fields of a `time.Instant`.
 - **A tuple is expected.** Each element gets the type at its place, and takes it if it can. If all do, and none is missing, the whole has the expected type.
 - **Nothing helpful is expected.** Each element has its own type, and a constant its default one.
 
@@ -134,9 +138,8 @@ freeList(e):
             x <- valued(v, t)
             if x.mode = Invalid: s <- none
             else if t /= none:
-                if untyped(x.type):
-                    fit(x, t, v,
-                        "list element")
+                fit(x, t, v,
+                    "list element")
             else if not untyped(x.type):
                 s <- x.type
             else:
@@ -169,14 +172,13 @@ agree(a, b):
 
 Take `[1, n, 2.5]`. The 1 waits. `n` is an `int`, so the list is one of `int`: the 1 is compared with it now, and 2.5 later, which is refused. In `[1, 2.5]` no element has a type. The two agree on untyped float, whose default is `f64`.
 
-An element with a type that comes after the first one is not compared. `[n, word]` hands `int` to `word`, gets a `string` back, and calls the whole a `List<int>`. This is a serious mistake of the compiler. The next stage converts the element, so in `[n, r]` an `r` of 2.7 becomes 2 without a word, and an `n` of 65 in `[word, n]` becomes `"A"`. An implementation has to call `fit` for each later element, with a type or without.
+Every element after the first typed one has to fit it, with a type of its own or without. Here the compiler has a serious fault: it compares the untyped ones alone. `[n, r]` hands `int` to `r`, gets an `f64` back, and calls the whole a `List<int>`. The next stage then converts the element, so an `r` of 2.7 becomes 2 without a word, and an `n` of 65 in `[word, n]` becomes `"A"`.
 
 {{check operands-says}}
 | In `ask` | What the checker says |
 | --- | --- |
 | `_ = [1, n, 2.5];` | `cannot use 2.5 (untyped float constant) as int value in list element` |
 | `_ = [1, "a"];` | `cannot use "a" (untyped string constant) as int value in list element` |
-| `_ = [n, r];` | accepted |
 | `val z: List<int> = [n, r]; _ = z;` | `cannot use r (variable of type f64) as int value in list element` |
 | `_ = [];` | `cannot infer type of empty list` |
 | `_ = [nil];` | `nothing here says what type this nil is of: write the type` |
@@ -269,6 +271,9 @@ object(e, hint):
             valued(n.value, none)
         return invalid()
     if u is Struct:
+        if closedHere(e, h, [n.value
+                for n in e.entries]):
+            return value(h)
         return structOf(e, h, u)
     if u is MapType:
         return mapOf(e, h, u)
@@ -287,6 +292,18 @@ object(e, hint):
 ```
 
 An interface that is expected says nothing about the fields, so it counts as no type. If a pointer to a struct is expected, a new struct is made and pointed to.
+
+```pseudo | Whether t is a type that only another package can make. If so, the values es are looked at for their own mistakes.
+closedHere(e, t, es):
+    p <- opaqueIn(t)
+    if p = none: return false
+    error(e, "constructed", closed(t, p))
+    for v in es:
+        valued(v, none)
+    return true
+```
+
+[Opaque types](fitting.md#opaque-types) have a page of their own, with `opaqueIn` and `closed`. The compiler does not ask here: `val z: tls.SessionStore = {};` makes one, though `tls.SessionStore()` is refused.
 
 The entry `name: value` is no expression with a colon but a label, since it may name a field. An entry with any other expression before the colon, `"a": 1` or `(n): 1`, has a key.
 
@@ -328,6 +345,19 @@ structOf(e, t, u):
                 if i < len(u.fields):
                     f <- u.fields[i]
             given(n, f, t)
+    if any(n.isSpread
+            for n in e.entries):
+        return value(t)
+    for i from 0 to len(u.fields) - 1:
+        f <- u.fields[i]
+        there <- i < len(names)
+        if named:
+            there <- any(n /= "" and
+                fieldNamed(u, n) = f
+                for n in names)
+        if not there and noZero(f.typ):
+            error(e, "missing field",
+                f.name, f.typ)
     return value(t)
 
 several(n, what):
@@ -364,7 +394,7 @@ ours(at, f, t):
             f.name, t, f.pkg.name)
 ```
 
-Fields that are left out get their default or their zero value. If a field has neither, as a pointer has not, the compiler says so for `P(n: 1)`, [[the other way to write it => 2.11]], and [forgets it here](messages.md#what-the-compiler-does-wrongly).
+Fields that are left out get their default or their zero value. `noZero(t)` is true if a type has none, as a pointer has not, and such a field has to be given. The compiler asks so for `P(n: 1)`, [[the other way to write it => 2.11]], and forgets it here. The pointer then has the bits of no address, and the program stops where it is used.
 
 ```pseudo | ...v, entry i of a struct value: the fields of v that have a name of the struct. names are the labels of all entries.
 spreadFields(n, t, u, names, i):

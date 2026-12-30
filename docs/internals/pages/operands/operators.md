@@ -31,7 +31,7 @@ binary(e, hint):
         else:
             x <- valued(e.lhs, none)
             y <- valued(e.rhs,
-                beside(x, hint))
+                beside(x, none))
     else:
         x <- valued(e.lhs, hint)
         y <- valued(e.rhs,
@@ -173,7 +173,7 @@ An operand can be untyped without a constant: `1 << n`, or a comparison. Then no
 
 What `+` does with a `num` of the type `N` is not known, for `N` may be `int` or `f64`. It has to be right for both. So the question "is this a number" goes to each type that the parameter may be:
 
-```pseudo | Whether t is a basic type of one of these kinds, by the type under it, or a type parameter whose types all are.
+```pseudo | Whether t is a basic type of one of these kinds, by the type under it, or a type parameter whose types all are. A list of no types is no yes.
 kindIn(t, kinds):
     u <- under(t)
     if u is Basic: return u.kind in kinds
@@ -207,19 +207,24 @@ truths():
 
 Where one basic type is needed as an example, for a range or a machine type, there is `basicOf`:
 
-```pseudo | The basic type under t. For a type parameter the first of its list, if all are basic.
-basicOf(t):
+```pseudo | The basic type under t. For a type parameter those of its list, if all are basic. basicOf gives the first of them.
+basicsOf(t):
     u <- under(t)
-    if u is Basic: return u
-    if not param(t): return none
+    if u is Basic: return [u]
+    if not param(t): return []
     ms <- members(unalias(t).constraint)
-    if len(ms) > 0 and all(under(m)
-            is Basic for m in ms):
-        return under(ms[0])
-    return none
+    if all(under(m) is Basic
+            for m in ms):
+        return [under(m) for m in ms]
+    return []
+
+basicOf(t):
+    bs <- basicsOf(t)
+    if bs = []: return none
+    return bs[0]
 ```
 
-The first is only right for a question that has the same answer for all. The compiler uses it in two places where it has not, and [the table of its mistakes](messages.md#what-the-compiler-does-wrongly) shows what comes of it.
+The first is only right for a question that has the same answer for all. The compiler knows `basicOf` alone, and asks it in three places where the answers differ. [The table of its faults](messages.md#what-the-compiler-does-wrongly) shows what comes of it.
 
 ```pseudo | Three small helpers. rank orders the untyped numbers.
 sortOf(t):
@@ -298,10 +303,10 @@ Only a division by a constant zero of a constant is an error of the checker. `n 
 
 ## Comparisons
 
-A comparison gives a truth value without a type, so it says nothing of what it compares. The hint of the whole is therefore not handed to the left side. The right side gets the type of the left one, but if the left one is an untyped constant, `beside` hands it the hint after all. That is a mistake: in `if 2 == match k { ... }` the arms of the match are expected to be of type `bool`. Turned round the program is accepted. Hand down `none`.
+A comparison gives a truth value, which says nothing of what is compared. So the hint of the whole goes to neither side: the left one gets none, and the right one the type of the left, or none if that is untyped. The compiler does it wrongly for the right side. If the left one is an untyped constant, it hands down the hint of the whole after all. In `if 2 == match n { ... }` it then expects the arms of the match to be of type `bool`, and refuses a program that is right. Turned round the program is accepted:
 
 {{check operands-says}}
-| In `ask` | What the checker says |
+| In `ask` | What the compiler says |
 | --- | --- |
 | `if 2 == match n { 1 => 1, _ => 2 } {}` | `mismatched types untyped int and bool: cannot use untyped int constant as bool value` `cannot use 1 (untyped int constant) as bool value in match arm` `cannot use 2 (untyped int constant) as bool value in match arm` |
 | `if match n { 1 => 1, _ => 2 } == 2 {}` | accepted |
@@ -459,6 +464,9 @@ prefix(e, hint):
         return address(e, hint)
     if e.op = "*": return pointed(e)
     if e.op = "<-": return received(e)
+    if e.op in ["clone", "echo"]:
+        x <- valued(e.operand, hint)
+        return value(default(x.type))
     if e.op = "!":
         x <- valued(e.operand,
             basic(Bool))
@@ -472,9 +480,8 @@ prefix(e, hint):
     if not kindIn(x.type, ks):
         return error(e.op, need, e.op,
             x.type)
-    if e.op in ["^", "~"] and basicOf(
-            x.type).kind not in
-            integers():
+    if e.op in ["^", "~"] and not
+            kindIn(x.type, integers()):
         return error(e.op,
             "needs an integer", e.op,
             x.type)
@@ -484,7 +491,7 @@ prefix(e, hint):
         x.const, x.type), e)
 ```
 
-`&` is [the way to a pointer](changing.md#taking-an-address), and has more rules than the others together. `^` and `~` both turn all bits round.
+`&` is [the way to a pointer](changing.md#taking-an-address), and has more rules than the others together. `^` and `~` both turn all bits round. `clone xs` is a deep copy, and `echo n` prints `n` on the way. Both give a value of the operand's type, and never a constant.
 
 ```pseudo | The star, which also makes the name of a pointer type in (*Pen).take, and the arrow of a channel.
 pointed(e):
@@ -553,6 +560,7 @@ isTest(e):
 | `_ = thing is int;` | `is tests which type a union holds, and thing has type any: for an interface value, write match typeof(v) { T => ... }` |
 | `_ = -word;` | `operator - needs a number, not string` |
 | `_ = !n;` | `operator ! needs a bool, not int` |
+| `_ = clone xs;` | accepted |
 | `_ = ~r;` | `operator ~ needs an integer, not f64` |
 | `_ = *n;` | `cannot dereference int: not a pointer` |
 | `_ = n && true;` | `operator && needs bool operands, not int and untyped bool` |

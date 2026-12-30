@@ -64,7 +64,7 @@ target(e):
     return x
 ```
 
-While `e` is looked at, `stored(e)` is true, so a map may be [stored into](parts.md#an-element) whose elements have no zero value, and a `?*T` that a test has made a `*T` is an `Option` again. `x = v` does not count as a use of `x`, but `x.f = v` and `x += v` do. In an arm of `match typeof(self.state)` the path `self.state` and what begins with it cannot be assigned to: "its type is narrowed there". [[2.16]] keeps these paths.
+While `e` is looked at, `stored(e)` is true, for this node and none inside it. So a map may be [stored into](parts.md#an-element) whose elements have no zero value, and [a tested `?*T`](modes.md#down-and-up) is an `Option` again. `x = v` does not count as a use of `x`, but `x.f = v` and `x += v` do. In an arm of `match typeof(self.state)` the path `self.state` and what begins with it cannot be assigned to: "its type is narrowed there". [[2.16]] keeps these paths.
 
 If something is wrong with the left side, the right one is still looked at and compared.
 
@@ -98,7 +98,7 @@ root(e):
 
 A `Variable` is not always in a place that lasts. `home().ink` is a field of a value that is gone after the statement, and its operand is a `Variable` like that of any field. So before an assignment and before `&` one more question is asked:
 
-```pseudo | Why e, a field or an element, is in no variable, or none if it is in one. typed(b) is the type that note has written for b.
+```pseudo | Why e, a field or an element, is in no variable, or none if it is in one. typed(b) is the type that note has written for b, which has an entry whenever e has one.
 noHome(e):
     if e is ParenExpr:
         return noHome(e.inner)
@@ -126,16 +126,22 @@ noHomeIn(b):
         return none
     if b is FieldExpr: return noHome(b)
     if b is IndexExpr:
-        if under(typed(b.base))
-                is MapType:
-            return say("in a map", b)
-        return noHome(b)
+        return mapValue(b) ?? noHome(b)
     return say("a value", b)
+
+mapValue(e):
+    if e is ParenExpr:
+        return mapValue(e.inner)
+    if e is IndexExpr
+            and under(typed(e.base))
+                is MapType:
+        return say("in a map", e)
+    return none
 ```
 
 A field of a map's value is refused, because `m[k]` gives a copy: the change would be lost. The map moves its values when it grows, so it cannot give their places away.
 
-`&m[k]` itself should be refused for this reason, and the compiler accepts it. The pointer goes on pointing to where the value was. For a missing key it points to [[the zero value that all maps share => 8.5]], and a program that writes there gives every map another zero. An implementation should return the text of "in a map" for an `IndexExpr` whose base is a map, when it is asked for `&`.
+`m[k] = v` is another matter, and so `noHome` says nothing against `m[k]` itself. The address of it is refused for the same reason as that of its field, and `address` below asks `mapValue` too. The compiler accepts `&m[k]`. The pointer then goes on pointing to where the value was. For a missing key it points to [[the zero value that all maps share => 8.5]], and a program that writes there gives every map another zero.
 
 ## Constants and their parts
 
@@ -204,7 +210,7 @@ address(e, hint):
             and x.mode /= Variable:
         return error(v,
             "address of a function", v)
-    why <- noHome(v)
+    why <- noHome(v) ?? mapValue(v)
     if why /= none:
         return error(v, "no address", v,
             why)
@@ -234,8 +240,6 @@ localConstant(e):
 
 What stands after `&` need not be in memory yet. `&Point(x: 1, y: 2)` puts a new struct there, and so do `&5` and `&double(1)`. Only a field or an element has to be in a place that lasts, for a copy of it would be surprising. The type is the default one, `*int` for `&5`.
 
-While the operand of `&` is looked at, a `?*T` that a test has made a `*T` keeps its type `?*T`, as on the left of `=`.
-
 A parameter may be pointed to, and changed through the pointer. It is the function's own copy.
 
 {{check operands-says}}
@@ -248,6 +252,7 @@ A parameter may be pointed to, and changed through the pointer. It is the functi
 | `_ = &home().ink;` | `cannot take the address of home().ink: home() is a value, not a variable` |
 | `_ = &Limit;` | `cannot take the address of Limit: Limit is a constant: point to a variable that has its value (var v = Limit; then &v)` |
 | `_ = &Home.at;` | `cannot take the address of Home.at: Home is a constant, and a pointer to it could change it` |
+| `_ = &pens["a"].ink;` | `cannot take the address of pens["a"].ink: pens["a"] is a map's value, not a variable: change a copy of it, and store that in the map` |
 | `_ = &nil;` | `nothing here says what type this nil is of: write the type` |
 
 ## A constant that is pointed to
