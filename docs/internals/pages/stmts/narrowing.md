@@ -470,4 +470,4 @@ A name for each path is less than what compilers can do. A finer analysis would 
 
 ## How to test your own
 
-Make programs that walk through lists with `if`, loops, calls that cut the list, arrow functions, `defer`, `&` and blocks in conditions. Compare what your checker accepts with the compiler's, and expect the differences of the table above. Then run what yours accepts, with random answers for the other conditions. Not one may stop at a pointer that is `nil`. The site's check runs 1,500 functions.
+Make programs that walk through lists with `if`, loops, calls that cut the list, arrow functions, `defer`, `&` and blocks in conditions. Compare what your checker accepts with the compiler's, and expect the differences of the table above. Then run what yours accepts, with random answers for the other conditions. Not one may stop at a pointer that is `nil`. The site's check makes 1,500 functions and runs the 400 or so that are accepted. Chance finds few of the mistakes that are possible here, so the rest is held by the examples on [the page of faults](../ref/stmts-faults.md#pointers-to-nothing).
