@@ -83,22 +83,22 @@ while i < length of args:
             value <- args[i]
             i <- i + 1
         keep value as what name says
-    else if a is "-dependency":
-        dependency <- yes
+    else if a begins with '-', and name is
+            dependency:
+        dependency <- value is absent, or
+                is a yes of the back end
     else if a does not begin with '-', and
             ends in ".gl" or ".go":
         append a to files
 ```
 
-A flag that comes twice counts with its last value. A value may begin with `-`. A value may be empty, as in `-p=`, and is then as good as none. If one of the four is the last word and has no value, it is passed over here, and the back end reports it later.
+A yes of the back end is `1`, `t`, `T`, `TRUE`, `true` or `True`, [as for any switch](../backend/flags.md#one-struct-for-all-flags). A flag that comes twice counts with its last value. A value may begin with `-`. A value may be empty, as in `-p=`, and is then as good as none. If one of the four is the last word and has no value, it is passed over here, and the back end reports it later.
 
-`-dependency` counts only when it is written just so. The back end takes `--dependency` and `-dependency=true` for the same flag, and the front end does not. That is an oversight. The build command writes the first form.
-
-**Files come last.** The loop finds a flag after a file, and the back end does not: it stops at the first word that is no flag, and takes the rest for files. So `glossc ok.gl -p p -importcfg importcfg` is checked as the package `p`, and then compiled without a path, into a file `ok.o`, with the status 0. Refuse it in your own version.
+**Files come last.** The loop finds a flag after a file, and the back end does not: it stops at the first word that is no flag, and takes the rest for files. So `glossc ok.gl -p p -importcfg importcfg` is checked as the package `p`, and then the back end refuses the word `-p` in the list of files. It does so with every word there that begins with `-` or does not end in `.gl`.
 
 ### Response files
 
-A word `@FILE` stands for the words in a file, a **response file**. Those words may be of this form again. This is done before the loop above, over all words, those that are the value of a flag too. If the file cannot be read, the compiler [says why](#files-that-cannot-be-read) and ends with the status 1. The name of the file is taken as it stands, from the directory in which the compiler was started, also for a name that stands in another response file. Nothing stops a file that names itself: the program runs until its stack is full. In your own version stop at some depth.
+A word `@FILE` stands for the words in a file, a **response file**. Those words may be of this form again. This is done before the loop above, over all words, those that are the value of a flag too. If the file cannot be read, the compiler [says why](#files-that-cannot-be-read) and ends with the status 1. The name of the file is taken as it stands, from the directory in which the compiler was started, also for a name that stands in another response file. A file that names itself, or names one that names it, would never end. So the names of the files that are being read are kept, and if one comes again among its own words, the message is `@FILE: the file names itself among its arguments`, with the status 1.
 
 The text of the file is split at spaces, tabs, line feeds and carriage returns, unless they are quoted.
 
@@ -183,6 +183,9 @@ for each name in files, in their order:
         stop with 2
     parse text     -- never fails
 read the import configuration cfg
+if it cannot be read, or has a wrong line:
+    print "compile: " and what is wrong
+    stop with 1
 if GLOSS_ICE_TEST is set and not empty,
         and not "worker":
     panic; see below
@@ -209,7 +212,7 @@ The last point is what makes the halves separate. If the back end had to be read
 
 ### Files that cannot be read
 
-The front end reads three sorts of files, and two of them have to be there. The words of the message are not the same, because two libraries are at work.
+The words of the message are not the same for all files, because two libraries are at work.
 
 {{check tree-unread}}
 | What is wrong | For a source file | For a response file |
@@ -219,7 +222,7 @@ The front end reads three sorts of files, and two of them have to be there. The 
 | a part of its path is a file | `FILE: not a directory` | `open FILE: not a directory` |
 | it may not be read | `FILE: permission denied (reading)` | `open FILE: permission denied` |
 
-The import configuration may be missing. To the front end it is then an empty one, whatever the reason. If a compiled package that it names cannot be opened, the message for the `import` has the words of the middle column.
+For the import configuration the words of the right column follow `compile: -importcfg: `, and the status is 1. If a compiled package that it names cannot be opened, the message for the `import` has the words of the middle column.
 
 ## Where the imports are
 
@@ -233,26 +236,34 @@ importmap old/path=new/path
 ```pseudo | Reading the import configuration. Both maps are empty at the start.
 for each line, split at line feeds:
     take the white space off both its ends
+    if it is empty or begins with '#':
+        go on with the next line
     cut it at its first space into
             verb and rest
+    take the white space off both ends of
+            rest
+    if verb is none of the two below:
+        stop: unknown directive
     cut rest at its first '=' into
             name and value
-    if one of the two is not there:
-        go on with the next line
+    if there is none, or name or value
+            is empty:
+        stop: invalid, and its syntax
     if verb is "packagefile":
         packagefile[name] <- value
     if verb is "importmap":
         importmap[name] <- value
 ```
 
-White space is that of Unicode, so a no-break space goes too. Spaces beside the `=` belong to the name and to the value. If a name comes twice, the later line counts. A line of any other form is passed over, comments and empty ones too.
+White space is that of Unicode, so a no-break space goes too. Spaces beside the `=` belong to the name and to the value. If a name comes twice, the later line counts. A wrong line ends the compiler with the status 1, after the source files have been read and before they are checked.
 
-The back end reads the same file again when its turn comes, and is not so patient. It passes over empty lines and those that begin with `#`, and stops with the status 1 at any other line that is not one of the two forms. It also takes away the spaces behind the first one. So write a line with a single space, and refuse a wrong one at once in your own version.
+The back end reads the same file again when its turn comes, with the same procedure.
 
 {{check tree-configs}}
 | The first line of a file `cfg` | What the compiler says of a right package |
 | --- | --- |
 | `# made by hand` | nothing |
+| `importmap   old/path=new/path` | nothing |
 | `packagefile x` | `compile: cfg:1: invalid packagefile: syntax is "packagefile path=filename"` |
 | `importmap =y` | `compile: cfg:1: invalid importmap: syntax is "importmap old=new"` |
 | `module x=y` | `compile: cfg:1: unknown directive "module"` |
@@ -326,10 +337,11 @@ Here are a few files, all in one directory, with the import configuration of the
 | `glossc -dependency -p p -importcfg importcfg -o p.o warn.gl` | 0 | nothing | no |
 | `glossc -p p -importcfg importcfg -nosuch ok.gl` | 2 | the flag, and how it is used | yes |
 | `glossc -p p -importcfg importcfg -V ok.gl` | 0 | `glossc version gloss1.0-devel` | yes |
-| `glossc -p p notes.txt` | 3 | `<unknown line number>: internal compiler error: no -glossunit: glossc's front end writes the package's unit (please report)` | no |
+| `glossc -p p notes.txt` | 1 | `compile: notes.txt: not a Gloss file (Gloss compiles .gl files)` | no |
+| `glossc ok.gl -p p -importcfg importcfg` | 1 | `compile: -p: the flags come before the files` | no |
 | `GLOSS_ICE_TEST=1 glossc -p p -importcfg importcfg ok.gl` | 3 | `ok.gl:1:1: internal compiler error: the panic GLOSS_ICE_TEST asks for (please report)` | no |
 
-The last column is the subject of the next section. That `notes.txt` alone gives an internal error is a mistake of the compiler. A file that is neither `.gl` nor `.go` is not seen by the front end, so the back end has a file and no unit.
+The last column is the subject of the next section. A file that is neither `.gl` nor `.go` is not seen by the front end, so it is the back end that refuses `notes.txt`.
 
 ## Handing over
 
