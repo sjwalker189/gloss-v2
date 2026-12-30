@@ -52,9 +52,9 @@ The pseudocode of these two chapters does what is right. The compiler of today d
 
 What becomes of those that are accepted:
 
-- **A constant that does not fit is changed.** `300 |> small` passes 44, `T(300)` is 44 for a `u8`, and `max(1 << n, 2.5)` is 2.
-- **The compiler stops** with "internal compiler error" or with a message of the back end: for a default of a function in a list, a call of an `Option`, one argument too many after a tuple, a type parameter that is left over, `Box(nil)`, a string spread into an `int` list, a second size of a channel, and the wrong `make` and `copy`. The program is refused in the end, with words that do not help.
-- **The rest runs**, and does something. `Point(x: 1, x: 2)` takes the last. `P()` makes the opaque value that its package wanted to make alone.
+- **A constant that does not fit is changed.** `300 |> small` passes 44, `T(300)` is 44 for a `u8`, `matches(b, 300)` is true for a `b` of 44, and `max(1 << n, 2.5)` is 2.
+- **Most stop the compiler**, with "internal compiler error" or with a message of the back end: a default of a function in a variable or a list, a call of an `Option`, one argument too many after a tuple, a type parameter that is left over, a type argument too many, `Box(nil)`, a string spread into an `int` list, a second size of a channel, `make(L, 3)` and `copy(xs, two)`. The program is refused in the end, with words that do not help.
+- **Four run.** `Point(x: 1, x: 2)` takes the last `x`. `P()` makes the opaque value that its package wanted to make alone. `make(xs, 3)` takes the type of `xs`. `3 |> add(_, _)` gives 3 to both.
 
 Three faults have no row:
 

@@ -224,7 +224,7 @@ Fewer arguments than parameters may be written. The others stay type parameters 
 
 ## Two calls worked through
 
-`fmt.println(...)` in `main` has no type parameters. The running program has only one kind of generic call in it, and hides it: `for s in [...]`. So here are two calls of std's kind. First `each(xs, x => x + 1)`, where a `List<f64>` is expected:
+The running program calls no generic function, so these two calls are from the examples. First `each(xs, x => 1)`, where a `List<f64>` is expected:
 
 {{check callsch-learned expected=List<f64>}}
 | Step in `each(xs, x => 1)` | The parameter's type | Matched with | Found |

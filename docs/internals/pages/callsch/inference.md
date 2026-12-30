@@ -223,7 +223,7 @@ This has a price. The argument of a generic call may be a generic call. It is pe
 | 2 calls | 4 |
 | 10 calls | 1,024 |
 
-Programs seldom go deeper than four. If you want to be safe, keep the result of a peek by its node and its hint for as long as the outer call is being checked. The same hint gives the same type, since nothing that the answer rests on changes in between.
+With 18 calls the compiler of today needs a quarter of a second for this one line, and with each further call twice as long. If you want to be safe, keep the result of a peek by its node and its hint for as long as the outer call is being checked. The same hint gives the same type, since nothing that the answer rests on changes in between.
 
 ## Arrow functions
 

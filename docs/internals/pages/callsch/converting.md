@@ -102,7 +102,7 @@ raw(t):
     return kindIn(t, [UnsafePointer])
 ```
 
-An opaque `t` does not come here, for [`construct`](construct.md) has refused it. An opaque value goes only into its own type. A generic function has no single type to convert.
+An opaque `t` does not come here, for [`construct`](construct.md) has refused it. An opaque value converts to nothing at all, not even to `any`, though a variable of the type `any` takes it. A generic function has no single type to convert.
 
 {{check callsch-says}}
 | In a function | What the checker says |
