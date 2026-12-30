@@ -26,11 +26,27 @@ A name after a dot is no question for a scope. It is a field, a method or someth
 | a function or a method | one, in that of the file or of the `impl` | first its type parameters, then `self`, the parameters and the named results, and then what the body declares |
 | an arrow function | one | its parameters, and what the body declares, if it is a block |
 | a block in braces that is not the body of a function: in `unsafe`, `defer`, a loop, an arm, or alone | one | what it declares |
-| `if` | one for the whole statement, H. With `if val P = v` a second in it, T, for the names of `P`. In T, or else in H, one for the block after the condition. In H one for the block or the `if` after `else` | |
+| `if` | up to four, see below | the names of `P` in `if val P = v` |
 | `for` | one for the head, and in it one for the block | the names before `in`, or those of the first part of `for var i = 0; ...` |
 | an arm of a `match` | one | the names of its pattern. The guard and the body are inside |
 
-Three things in this table are easily missed.
+```pseudo | The scopes of an if in the scope outer.
+if(outer):
+    H <- a new scope in outer
+    T <- H
+    if it has the form "if val P = v":
+        T <- a new scope in H
+        in T: look at v, then enter the
+            names of P
+    else:
+        in H: look at the condition
+    look at the block after it, in a new
+        scope in T
+    look at what follows else, a block or
+        an if, in a new scope in H
+```
+
+Three things about scopes are easily missed.
 
 **The body of a function is no scope of its own.** Its variables are in one table with the parameters. So `val x = f(x)` in a function with a parameter `x` replaces the parameter. With a scope for the body what follows would see the same `x`. The difference shows only where a name is entered [with `insert`](#when-a-name-begins): a type declared in the body does not hide a parameter of its name.
 
@@ -106,7 +122,7 @@ In `match n { Limit => 1, other => 2 }` the word `Limit` is compared if it is a 
 3. If the name is found in the scopes and is a constant, it is compared.
 4. Otherwise a variable is declared, with **set**, in the scope of the arm.
 
-[[2.15]] has the rest.
+The chapter on [[patterns => 2.15]] has the rest.
 
 ## If the name is not found
 
@@ -224,7 +240,7 @@ The checker makes two tables that later stages read. **uses** has for the token 
 
 Some code is looked at twice, an arrow function for example, first to find its type and then again. Each time its scope and its objects are new. The later result replaces the earlier in both tables, so in the end they agree.
 
-A test such as `if x is int` makes a new variable `x` in the scope of the block, whose type is `int`. It is another object for the same variable, and [[2.16]] tells how later stages get back to the first.
+A test such as `if x is int` makes a new variable `x` in the scope of the block, whose type is `int`. It is another object for the same variable, and the chapter on [[narrowing => 2.16]] tells how later stages get back to the first.
 
 ## How to test your own
 

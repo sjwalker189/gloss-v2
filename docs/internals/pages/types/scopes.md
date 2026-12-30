@@ -5,14 +5,14 @@ place: 2
 need: Required. Entries that are made when they are first asked for can wait until there are packages to import.
 search: The tables in which the Gloss checker looks up names. The page gives the record of a scope, its five operations as pseudocode, entries that are read from an import only when somebody asks for them, and the chain from the innermost scope over the file, the package and the prelude to the universe.
 
-```graph | The scopes that one line of `main` is in. Each has a pointer to the one around it. A name is looked up at the top first, and then further down.
-*block : s, and other names of the loop
-body : total
-file : fmt
-package : Shape / area / main
-context : context
-prelude : Some / Option / ...
-universe : int / len / true / ...
+```graph | The scopes that one line of `main` is in. The first line in a box says which scope it is, and the second which names it has. Each has a pointer to the one around it. A name is looked up at the top first, and then further down.
+*block : the loop / s
+body : the function main / total
+file : the file / fmt
+package : the package / Shape, area, main
+context : context / context
+prelude : the prelude / Some, Option, ...
+universe : the universe / int, len, true, ...
 block -> body
 body -> file
 file -> package
@@ -90,7 +90,7 @@ In the function `lookupParent` of the source the steps of `lookup` are written o
 
 ## The chain
 
-When the checker starts on a package, it makes these scopes. [[2.6]] has the steps around it.
+When the checker starts on a package, it makes these scopes. The steps around it are in the chapter on [[checking a package => 2.6]].
 
 | Scope | How many | What is in it | Its parent |
 | --- | --- | --- | --- |

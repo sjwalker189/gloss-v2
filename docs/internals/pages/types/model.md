@@ -30,7 +30,7 @@ There are sixteen kinds. `List`, `Map` and `Array` have kinds of their own, beca
 | `Tuple` | `elems: List<Type>` | `(int, string)` |
 | `Struct` | `fields: List<*Var>` | the fields of a struct, in order |
 | `Enum` | `variants: List<*Variant>` | the variants of an enum, in order |
-| `Union` | `members: List<Type>`, `hasNil: bool`, `pkg: ?*Package` | `int` or `string` or `nil`. `nil` is no member. `pkg` is the package that wrote the union, which [[3.2]] needs |
+| `Union` | `members: List<Type>`, `hasNil: bool`, `pkg: ?*Package` | `int` or `string` or `nil`. `nil` is no member. `pkg` is the package that wrote the union, which is needed when [[unions become structs => 3.2]] |
 | `Interface` | `methods: List<*Func>`, `embeddeds: List<Type>`, `terms: List<Term>`, `comparable: bool` | an interface: its own methods, the interfaces written in it, the types that it lists as a [[constraint]], and whether it asks for `==` |
 | `Named` | `obj: *TypeName`, `under: ?Type`, `methods: List<*Func>`, `tparams: List<*TypeParam>`, `targs: List<Type>`, `origin: ?*Named` | [a type with a name](named.md) |
 | `TypeParam` | `obj: *TypeName`, `index: int`, `constraint: Type`, `constOf: ?Type` | [the `T` of a generic declaration](named.md#type-parameters) |
@@ -40,10 +40,10 @@ There are sixteen kinds. `List`, `Map` and `Array` have kinds of their own, beca
 Three small records are not types, but parts of them.
 
 - A **`Var`** is a field, a parameter or a result. For a type two of its fields matter, `name` and `typ`. A parameter of a function type may have no name, and then the name is the empty text. The [whole record](objects.md#the-records) comes with the variables of a program, for which it serves too.
-- A **`Variant`** has a `name`, a `kind`, a list of `fields`, each a `Var`, and a mark, `boxed`, that [[2.8]] sets. The kind is `Unit` for `Empty`, `TupleVariant` for `Pair(int, int)`, whose fields have no names, and `StructVariant` for `Circle(r: f64)`.
+- A **`Variant`** has a `name`, a `kind`, a list of `fields`, each a `Var`, and a mark, `boxed`, that is set for a variant which [[holds its own enum => 2.8]]. The kind is `Unit` for `Empty`, `TupleVariant` for `Pair(int, int)`, whose fields have no names, and `StructVariant` for `Circle(r: f64)`.
 - A **`Term`** is a type that a constraint lists, with a mark `tilde` for the form `~int`, which means `int` and every named type that is made from it.
 
-A `Func` is a method: a name with a `Signature`. A `TypeName` is the declaration of a name, with the package that it stands in. Both are records of [the next chapter](objects.md). A signature keeps in `recv` what a method is called on, and in `given` a note for [[2.4]].
+A `Func` is a method: a name with a `Signature`. A `TypeName` is the declaration of a name, with the package that it stands in. Both are records of [the next chapter](objects.md). A signature keeps in `recv` what a method is called on, and in `given` a note for [[substitution => 2.4]].
 
 Every type answers two questions, and the rest of the checker asks them all the time: which type is it [made from](named.md#what-a-name-stands-for), `underlying`, and [how is it written](text.md), `string`. To find out what kind a type is, the checker looks at which record it has.
 
@@ -82,7 +82,7 @@ A **basic type** is made of no others. This list is complete.
 
 Each line is one record, but for `rawptr`, which has two: a program writes the first name, and packages translated from Go the second. They are of one kind, and [[so they are one type => 2.3]].
 
-An **untyped** type is that of a constant that nothing has given a type yet. In `total += 1` the `1` is an `untyped int`, and becomes an `f64` because `total` is one. [[2.9]] is about them.
+An **untyped** type is that of a constant that nothing has given a type yet. In `total += 1` the `1` is an `untyped int`, and becomes an `f64` because `total` is one. They are taught with [[constants => 2.9]].
 
 `Invalid`, the **invalid type**, is the type of whatever is wrong. When `Shap` is not declared, the checker says so once, and the type of `s` is `Invalid`. Every later stage that meets it is silent, since the mistake has been reported. Without such a type each use of `s` would bring another message.
 
@@ -90,7 +90,7 @@ An **untyped** type is that of a constant that nothing has given a type yet. In 
 
 ## From the text to the records
 
-The checker reads a type from the tree and makes the record for it, with the parts first. How a name is looked up, and everything that can be wrong, is the subject of [[2.7]]. This is what comes out when nothing is wrong:
+The checker reads a type from the tree and makes the record for it, with the parts first. How a name is looked up, and everything that can be wrong, belongs to [[declarations => 2.7]]. This is what comes out when nothing is wrong:
 
 | Written | Record |
 | --- | --- |
@@ -157,7 +157,7 @@ If the type `Invalid` is a member, it is added each time. A union may also stand
 
 The later chapters count on these. The site's check asks them of each type that the packages of std declare or mention.
 
-1. Whoever goes from a type to its parts and comes back to it has passed a `Named` or a `TypeParam`. The other records are made after their parts, and cannot be among them. (A circle of aliases can be written. [[2.8]] refuses it.)
+1. Whoever goes from a type to its parts and comes back to it has passed a `Named` or a `TypeParam`. The other records are made after their parts, and cannot be among them. (A circle of aliases can be written. The checker [[refuses it => 2.8]].)
 2. The type that a `Named` is made from is never a `Named`, an `Alias` or a `TypeParam`. One step leads to the bottom.
 3. An instance has an `origin`, which is no instance, and as many `targs` as the origin has `tparams`. It has no `tparams` and no `methods` of its own.
 4. The last parameter of a `variadic` signature is a `Slice`.

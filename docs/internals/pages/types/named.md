@@ -26,7 +26,7 @@ So there are three sorts of `Named`. `Node` has neither parameters nor an origin
 
 Two `Named` with different declarations are different types, even if both are structs of two numbers. That is the purpose of a name.
 
-The types of a package are made in this order, which [[2.7]] gives in full:
+The types of a package are made in this order, which the chapter on [[declarations => 2.7]] gives in full:
 
 1. For each declaration of a type, in all files, make the `TypeName` and an empty `Named`, and enter the name in the package.
 2. For each of them, read what it is made of, and set `under`. The names that this meets are all there, some with an empty `under`.
@@ -73,7 +73,7 @@ unalias(t):
     return t
 ```
 
-`type Distance Meters`, where `Meters` is an `f64` with a name, has `f64` as its underlying type and not `Meters`. That is why `under` is set to `underlying` of what is written, and not to what is written. The checker must have read `Meters` for this, so it goes and reads it first, wherever it is declared. If `type A B` and `type B A` name each other, one of them is asked too early, and the answer is `Invalid`. [[2.8]] reports the circle.
+`type Distance Meters`, where `Meters` is an `f64` with a name, has `f64` as its underlying type and not `Meters`. That is why `under` is set to `underlying` of what is written, and not to what is written. The checker must have read `Meters` for this, so it goes and reads it first, wherever it is declared. If `type A B` and `type B A` name each other, one of them is asked too early, and the answer is `Invalid`. The checker looks for [[such circles => 2.8]] and reports them.
 
 The answer `Invalid` can mean "not yet". So nothing may ask for the underlying type of a name while the types of the package are being read, unless it sees to it that the name is read before. Questions that come up in this time are put on a list and asked at the end. One is whether the key of a `Map` can be compared.
 
@@ -87,7 +87,7 @@ struct Tree<T> { value: T, kids: List<Tree<T>> }
 
 Here `Tree<T>` is an instance too, whose argument is the parameter of `Tree` itself. If making an instance filled in its fields, the first would ask for the second, and that for the next, without end. So the fields are worked out when somebody asks for them, once, as in the pseudocode above, and are then kept in `under`.
 
-`replace` goes through a type and returns one in which each parameter has given way to its argument. From `struct { first: A, second: B }` it makes a new struct, with `int` and `string`. A type inside that is an instance becomes a new instance with other arguments, whose `under` is empty again. A named type without arguments is returned as it is. [[2.4]] has the rule for every record.
+`replace` goes through a type and returns one in which each parameter has given way to its argument. From `struct { first: A, second: B }` it makes a new struct, with `int` and `string`. A type inside that is an instance becomes a new instance with other arguments, whose `under` is empty again. A named type without arguments is returned as it is. The chapter on [[substitution => 2.4]] has the rule for every record.
 
 The instance of an instance does not exist. `Tree<T>` with `int` for `T` has `Tree` as its origin, never `Tree<T>`.
 
@@ -135,7 +135,7 @@ A generic alias, `type Both<T> = (T, T)`, has parameters, and it is not kept in 
 
 That a type mentions an alias before the alias is read must be possible too. The empty record is entered first, with `Invalid` in `rhs`, and filled in later. The aliases of a package are read before its other types.
 
-A program can also say `type A = A`. Then `rhs` leads back to the record itself, and `unalias` never ends. [[2.8]] finds such circles and puts `Invalid` in the place of `rhs`. Until then, while the aliases are read, nothing may follow them. The compiler does not keep to this everywhere. It hangs on a program with these three lines:
+A program can also say `type A = A`. Then `rhs` leads back to the record itself, and `unalias` never ends. The search for [[types made of themselves => 2.8]] finds such circles and puts `Invalid` in the place of `rhs`. Until then, while the aliases are read, nothing may follow them. The compiler does not keep to this everywhere. It hangs on a program with these three lines:
 
 ```text
 type A = A;

@@ -3,9 +3,9 @@ tab: Objects and packages
 chapter: 2.2
 place: 1
 need: Required. Which fields only serve messages is said in the text.
-search: The records that the Gloss checker keeps for what a program declares, called objects. The page gives the eight kinds with all their fields, which declaration makes which, what is pub, how a position is counted, and the record of a package with its side tables.
+search: The records that the Gloss checker keeps for what a program declares, called objects. The page gives the seven kinds with all their fields, which declaration makes which, what is pub, how a position is counted, and the record of a package with its side tables.
 
-{{dump scopes main | total, area, Shape | All names that `main` of the running program can use without a dot, from the inside outwards. Of the prelude and the universe a few are shown. Each line is a name and what it stands for.}}
+{{dump scopes main | total, area, Shape | The names that `main` of the running program can use without a dot, from the inside outwards. (`s` is missing, for only the loop knows it.) Of the prelude and the universe a few are shown. Each line is a name and what it stands for.}}
 
 In `total += area(s)` stand three names. `total` is a variable, `area` a function and `s` a variable again. In `s: Shape` the name is a type, and in `fmt.println` the first name is a package. Before the checker can say what `area(s)` is, it has to know which declaration the word `area` means, and what that declared.
 
@@ -52,7 +52,7 @@ The object is known by its address. Two variables named `x` are two records, and
 | `fn` | a `Func`. `fn init` makes one that gets no entry anywhere, so a package can have several |
 | `fn area = { ... }` | an `OverloadSet` |
 | a method in an `impl` block | a `Func` in the `methods` of the type |
-| `const` in a package | a `Const`, or a `Var` with `fixed` and `isVal` if the value cannot be worked out by the compiler: [[2.9]] |
+| `const` in a package | a `Const`, or a `Var` with `fixed` and `isVal` if the value [[cannot be worked out by the compiler => 2.9]] |
 | `var` in a package | a `Var` |
 | `var` in a function | a `Var` |
 | `val` in a function | a `Var` with `isVal`. If the value is a constant, a `Const`, unless `&` is used on the name somewhere |
@@ -62,7 +62,7 @@ The object is known by its address. Two variables named `x` are two records, and
 | a type parameter | a `TypeName`, whose `typ` is a `TypeParam` |
 | an import | a `PkgName`, and for `.{A, B}` and `.*` the objects of the other package themselves |
 
-At first a package's objects are nearly empty. The checker enters all of them before it looks into any declaration, so that functions can call each other and types can mention each other in any order. A `Func` gets its signature later, and a variable without a written type has the type `Invalid` until its value has been looked at. [[2.7]] has the order.
+At first a package's objects are nearly empty. The checker enters all of them before it looks into any declaration, so that functions can call each other and types can mention each other in any order. A `Func` gets its signature later, and a variable without a written type has the type `Invalid` until its value has been looked at. The chapter on [[declarations => 2.7]] has the order.
 
 `Invalid` has two meanings here, "not looked at yet" and "wrong", and they must be kept apart. The compiler does not do so for variables. It sees the type `Invalid` in a `Var` and looks for a variable of the package with this name, to work out its value. If the `Var` is a parameter whose type is wrong, it takes over the type of the variable, which has nothing to do with it:
 
@@ -120,7 +120,7 @@ The name of a package that is checked from its source comes from the first of th
 The fields from `private` on are side tables, and there are two sorts.
 
 - `open`, `opaque` and `deprecated` hold what a declaration says about itself and the records have no field for. They are filled when the package is checked, and when it is read as an import.
-- The others exist because the [[export data]] marks what is `pub` by a capital letter and so spells many names in another way than the program. They are filled only for a package that is read as an import, and serve to undo that. [[3.4]] has the rules. If the format of your export data has a field for `pub`, you need none of them.
+- The others exist because the [[export data]] marks what is `pub` by a capital letter and so spells many names in another way than the program. They are filled only for a package that is read as an import, and serve to undo that. The chapter on [[the importer => 3.4]] has the rules. If the format of your export data has a field for `pub`, you need none of them.
 
 The keys of `private`, `fixedVars` and `declaredFns` are names as the export data has them, and those of `open` and `opaque` names of types as declared. A member is written with its type before it. In `deprecated` there is always a `·` between the two, `User·name`, because this table has the names of types and functions too, and `User_name` could be one of them. In the other tables it is a `_`, or [a `·` if one of the parts has a `_`](../ref/carriers.md#where-the-parts-end).
 
