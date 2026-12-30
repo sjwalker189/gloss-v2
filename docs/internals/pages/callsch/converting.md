@@ -1,4 +1,15 @@
-```pseudo
+title: Conversions
+tab: Conversions
+chapter: 2.11
+place: 4
+need: Required are numbers, names of the same type and strings. The rest can come later.
+search: What the Gloss checker does with T(x): which expected type the value gets, which types convert, opaque types, constants that must fit, what needs an unsafe block, and transmute. With the pseudocode, and a link to the matrix of all conversions.
+
+A number does not become another kind of number by itself. `r + n` is refused for an `f64` and an `int`, and the program has to say `r + f64(n)`. The checker's part of it is small: may this be, and is the result still a constant? What the bits become is [[a matter of the back end => 3.35]].
+
+[The matrix of conversions](../ref/conversions.md) shows the answers for all pairs of types, with what the values become. This page has the rules that they come from.
+
+```pseudo | T(x) with one argument, where t is T.
 conversion(e, t):
     a <- e.args[0]
     v <- a.value
@@ -46,7 +57,13 @@ conversion(e, t):
     return converted(x, t, e, v)
 ```
 
-```pseudo
+The value is looked at with the type `T` expected, so that `List<f64>([1, 2])` and `(?int)(None)` find their types. There is one exception. `i64(match n { 1 => a, _ => b })` gives nothing to its arms, which may all be `int`, and converts what comes out. The same goes for an `if` or a block that gives a value.
+
+`Array<int, _>([1, 2, 3])` takes its length from the literal. [[2.7]] allows the `_` in this place only and gives a length below 0 for it. `lengthFor` counts the elements of a list; for an object with positions, `{0: a, 4: b}`, it is one more than the highest.
+
+For a generic type without its arguments, `Row(xs)` with `type Row<T any> List<T>`, they are found by matching what is under both types with [`unify`](inference.md#matching-two-types).
+
+```pseudo | The value x becomes a t. e is the call, v the argument.
 converted(x, t, e, v):
     bad <- basic(Invalid)
     if x.mode = Invalid
@@ -85,7 +102,23 @@ raw(t):
     return kindIn(t, [UnsafePointer])
 ```
 
-```pseudo
+An opaque `t` does not come here, for [`construct`](construct.md) has refused it. An opaque value goes only into its own type. A generic function has no single type to convert.
+
+{{check callsch-says}}
+| In a function | What the checker says |
+| --- | --- |
+| `_ = int(x: n);` | `a conversion takes one value, without a name: take out x:` |
+| `_ = int(:n);` | `a conversion takes one value, without a name: write int(n)` |
+| `_ = int(...n);` | `...n in a conversion to int, which takes one value: take out the ...` |
+| `_ = List(xs);` | `write xs, not List(xs): every list has List's methods` |
+| `_ = List<int>(xs.iter());` | `Iterator<int> is opaque: a generator makes one (a function returning Iterator<int> whose body yields), so it can't be converted to List<int> here` |
+| `_ = bool(n);` | `cannot convert int to bool` |
+| `_ = (*int)(rawptr(q));` | `converting a rawptr to a pointer must be inside an unsafe { } block` |
+| `_ = int(match n { 1 => 1.5, _ => 2.5 });` | accepted |
+
+## Which types convert
+
+```pseudo | Whether a value of the type f can be made a t.
 converts(f, t):
     if assignable(f, t) = ok: return true
     if param(f):
@@ -148,7 +181,13 @@ raws(p, t):
         or optionPointer(t) /= none)
 ```
 
-```pseudo
+The order matters for type parameters alone. `assignable` stands before them, so that a `T` converts to a `T` even if it may be anything. Every type that the parameter allows has to convert, and one that allows any type converts to nothing else. That is what `ms /= []` is for: `all` of an empty list would be true.
+
+Two instances of one generic enum convert if the type arguments make no difference to what the variants hold. `Phase<Shut>` and `Phase<Open>` can be such, where the argument is only a mark for the checker.
+
+## Constants
+
+```pseudo | The operand of the result, with its constant if there is one.
 convertedTo(x, t, at):
     v <- x.const
     bs <- basicsOf(t)
@@ -162,6 +201,7 @@ convertedTo(x, t, at):
     for b in bs:
         why <- fits(v, b)
         if f in [Whole, Fraction]
+                and kindIn(b, numbers())
                 and why /= ok:
             if why /= "truncated":
                 why <- "overflows "
@@ -172,7 +212,32 @@ convertedTo(x, t, at):
     return constant(t, v)
 ```
 
-```pseudo
+`u8(3)` is a constant again, and may be used where one is needed. It has to be a value of the type: a constant is not cut off or rounded to a whole number, as a variable is. `letter(v)` is the string with the one character of that number. A number that is no character gives the character `\uFFFD`.
+
+For a type parameter the constant has to fit every type that it may be. The result is a constant of the type `T`.
+
+{{check callsch-gives}}
+| Expression | Expected | Mode | Type | Value |
+| --- | --- | --- | --- | --- |
+| `u8(3)` | nothing | `Constant` | `u8` | `3` |
+| `string(65)` | nothing | `Constant` | `string` | `"A"` |
+| `any(1)` | nothing | `Value` | `any` | |
+| `N(1)` | nothing | `Constant` | `N` | `1` |
+| `f64(n)` | nothing | `Value` | `f64` | |
+| `List<u8>("ab")` | nothing | `Value` | `List<u8>` | |
+
+{{check callsch-says}}
+| In a function | What the checker says |
+| --- | --- |
+| `_ = u8(300);` | `cannot convert 300 to u8: overflows u8` |
+| `_ = int(2.5);` | `cannot convert 2.5 to int: truncated` |
+| `_ = int(2.0);` | accepted |
+| `_ = N(1.5);` | `cannot convert 1.5 to N: truncated` |
+| `_ = N("a");` | `cannot convert untyped string to N` |
+
+## transmute
+
+```pseudo | transmute(T) x: the same bits, read as a T.
 bits(e):
     t <- typeOf(e.typ)
     x <- valued(e.value, none)
@@ -238,3 +303,17 @@ holdsPointer(t):
             for v in u.variants)
     return true
 ```
+
+It is a node of its own, a `CastExpr`. Both types have to have one size, and neither may hold a pointer, since the [[garbage collector => 8.8]] finds pointers by their types. An untyped constant gets its default type first. `sizeOf(t)` is [[the size of a value => R.32]], and `none` where the checker does not know it: for an enum, a union, and a type parameter. For a parameter whose types all have one size `bitSize` knows better.
+
+{{check callsch-says}}
+| In a function | What the checker says |
+| --- | --- |
+| `_ = transmute(u64) r;` | accepted |
+| `_ = transmute(u32) r;` | `transmute needs two types of one size: f64 has 8 bytes, and u32 4` |
+| `_ = transmute(u64) q;` | `transmute reads the bits of a value that holds no pointer, and *int is or holds one` |
+| `_ = transmute(u64) s;` | `transmute needs two types of one size, and the size of Shape is not known here` |
+
+## Why so
+
+Conversion could have been a part of `assignable`, with a flag for "written by hand". Two relations are clearer. The one says what may happen without a word in the program, and is asked at every assignment; the other is asked in one place. `converts` begins with `assignable`, so nothing that is allowed silently is refused when it is written.

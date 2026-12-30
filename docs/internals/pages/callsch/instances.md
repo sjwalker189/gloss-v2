@@ -1,4 +1,15 @@
-```pseudo
+title: Constraints and instances
+tab: Instances of functions
+chapter: 2.12
+place: 2
+need: Required. A first version can leave out the check of constraints: it only refuses programs.
+search: What the Gloss checker does once the type arguments of a call are known: checking them against the constraints, noting the instance, a generic function used as a value where a function type is expected, and type arguments that are written, id<int>. With the pseudocode.
+
+`most<string>("a", "b")` has its type argument, but `most` compares its arguments with `>` and allows only `~int`, `~i64` and `~f64`. Whether the type arguments are allowed is asked after they are known, wherever they came from.
+
+## The constraints
+
+```pseudo | Whether the types args may stand for the parameters ps. given is what was filled in before. It stops at the first message.
 verify(at, ps, args, given):
     for i from 0 to len(args) - 1:
         if args[i] = basic(UntypedNil):
@@ -45,7 +56,24 @@ unknown(q, all):
     return a = q or a = basic(Invalid)
 ```
 
-```pseudo
+[[`satisfies` => 2.5]] says whether one type is allowed by one constraint. The constraint may mention other parameters, as `S ~List<E>` does, so the arguments are put into it first. If one that it mentions has no argument yet, nothing is said: for `first<List<int>>` alone `E` is open, and the call will ask again.
+
+{{check callsch-says}}
+| In a function | What the checker says |
+| --- | --- |
+| `_ = most("a", "b");` | `string does not satisfy interface { ~int \| ~i64 \| ~f64 } (T's constraint)` |
+| `_ = key(xs);` | `List<int> is not comparable (K's constraint)` |
+| `_ = key(any1);` | `T does not satisfy comparable: it may be a type without == (K's constraint)` |
+
+A constraint is not asked about a [[constant parameter => 2.4]], whose argument has been compared with its type before. The same message at the same place is given once: `error` leaves out a "constraint" that is the last message, as it does with ["nil of no type"](../operands/modes.md#literals).
+
+`instanceAt(e, args)` notes the type arguments at the node. This is all that a later stage gets: which function it is stands at the name, and which instance stands here. For [[types that grow without end => 2.8]] the checker also keeps, for each argument that is made of the type parameters around, which parameter it goes to.
+
+## A generic function as a value
+
+`each(xs, same<int>)` gives a function by its name and type argument. `use(size)` leaves the argument out. Here no arguments of a call can tell, but the expected type can: `use` wants an `fn(List<int>) int`.
+
+```pseudo | A generic function comes to a place of the type t, a function type. The first is what 2.10's fit calls.
 ofGeneric(x, t, at, place):
     y <- asInstance(x, t, at)
     why <- assignable(y.type, t)
@@ -90,7 +118,21 @@ earlier(n, x):
     return []
 ```
 
-```pseudo
+The two signatures are matched as types. The instance is noted at the name itself, inside of parentheses, and has all type arguments: `earlier` finds those that were written, as in `each<int>` where a function type is expected. A static method of a generic type has the type's arguments before its own.
+
+{{check callsch-says}}
+| In a function | What the checker says |
+| --- | --- |
+| `use(size);` | accepted |
+| `val z: fn(int) int = same; _ = z;` | accepted |
+| `val z: fn(int) string = same; _ = z;` | `cannot use value of type fn(x: int) int as fn(int) string value in declaration` |
+| `_ = each(xs, same);` | `cannot infer U from the arguments: write the type arguments` |
+
+The last row is a limit. While the type arguments of `each` are being found, `same` is skipped, since its own type parameters say nothing. `U` could only come from it. With a result that is expected, `val z: List<int> = each(xs, same)`, all is known.
+
+## Type arguments that are written
+
+```pseudo | id<int>, with or without a call around it. called says that a call is around it.
 instantiated(e, called):
     chain <- false
     before <- []
@@ -165,3 +207,47 @@ ofNamedType(e, t, args):
             len(args))
     return typeOperand(instance(t, args))
 ```
+
+Fewer arguments than parameters may be written. The others stay type parameters of the result, for a call to find: `both<int>(1, "a")`. One that no parameter, no result and no constraint mentions could never be found, and is reported here.
+
+`argsAt(e)` gives the types between `<` and `>`, and for a [[constant parameter => 2.4]] the constant. `chain` is for `x?.m<int>(...)`: the method's type is taken out of its `Option`, and put back. For a `TypeExpr` the function is the one that its path names, `functionAt(e)`. A type whose name has a small letter gets here too, and is a type and no value.
+
+{{check callsch-says}}
+| In a function | What the checker says |
+| --- | --- |
+| `_ = same<int, int>(1);` | `2 type arguments for 1 type parameters` |
+| `_ = same<>(1);` | `same<> gives no type arguments: write them, or leave out the <>` |
+| `_ = home<int>();` | `fn() is not generic` |
+| `_ = int<string>(1);` | `int is not a generic type: it takes no type arguments` |
+| `_ = near?.mix<int>(1, x => x);` | accepted |
+
+## Two calls worked through
+
+`fmt.println(...)` in `main` has no type parameters. The running program has only one kind of generic call in it, and hides it: `for s in [...]`. So here are two calls of std's kind. First `each(xs, x => x + 1)`, where a `List<f64>` is expected:
+
+{{check callsch-learned expected=List<f64>}}
+| Step in `each(xs, x => 1)` | The parameter's type | Matched with | Found |
+| --- | --- | --- | --- |
+| 1: the argument `xs` | `List<T>` | `List<int>` | `T` is `int` |
+| 3: the expected type | `List<U>` | `List<f64>` | `U` is `f64` |
+
+1. `placed` gives two triples, `xs` with `List<T>` and the arrow function with `fn(T) U`.
+2. `wanted` gets `U` = `f64` from the result type. The type of `xs` is no bare parameter, so this helps nobody.
+3. `peek(xs, none)` is `List<int>`. `unify` goes into the list and adds `T` = `int` to `m`.
+4. Both constraints are `any` and say nothing. The expected type adds `U` = `f64`. `late` is empty.
+5. The arrow function is not blind, as `T` is known. It is checked against `fn(int) f64`. The 1 is a constant that an `f64` can hold, so the arrow function's type is `fn(x: int) f64`. Matching it finds nothing new.
+6. `T` and `U` are both found. `instanceAt` notes `int, f64` at the call, and the signature becomes `fn(xs: List<int>, f: fn(int) f64) List<f64>`.
+7. `inOrder` checks `xs` against `List<int>`, skips the arrow function, and the result is a `List<f64>`.
+
+The second is one call in another, `Some(Some(1))`, where a `??int` is expected, that is, an `Option<Option<int>>`:
+
+{{check callsch-learned expected=??int}}
+| Step in `Some(Some(1))` | The parameter's type | Matched with | Found |
+| --- | --- | --- | --- |
+| 1: the argument `Some(1)`, peeked at with `Option<int>` | `T` | `Option<int>` | `T` is `Option<int>` |
+
+The parameter of `Some` is a bare `T`. `wanted` says that it is an `Option<int>`, so the inner call is peeked at with this type, and gives it. Without an expected type the inner 1 would still be an `int`, by step 4 of the inner call. With `??u8` expected only this way makes it a `u8`.
+
+## Why so
+
+The constraint is checked last, and takes no part in finding. `most("a", "b")` finds `string` and then refuses it. If the constraint had a say, the message would be that nothing fits, and not which type is wrong and why.

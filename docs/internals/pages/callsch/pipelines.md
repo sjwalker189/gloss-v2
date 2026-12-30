@@ -1,4 +1,13 @@
-```pseudo
+title: Pipelines
+tab: Pipelines
+chapter: 2.12
+place: 3
+need: Optional. No part of the compiler or of std needs a pipeline.
+search: How the Gloss checker treats x |> f(a): where the value goes, the placeholder _, type arguments, a conversion in a pipeline, and the messages. With the pseudocode.
+
+`3 |> double |> clamp(0, _, 5)` is `clamp(0, double(3), 5)`. The value on the left becomes the first argument, or goes where a `_` stands. The parser makes a `BinaryExpr` with the operator `|>` and two sides, and knows nothing of calls. So `clamp(0, _, 5)` is a call in the tree that is not one: it has an argument too few, and a `_` that means nothing by itself.
+
+```pseudo | lhs |> rhs. c is what the value goes into, more the arguments that are written.
 piping(e, hint):
     x <- valued(e.lhs, none)
     r <- e.rhs
@@ -48,7 +57,17 @@ placeholder(c):
     return none
 ```
 
-```pseudo
+There are three forms:
+
+| Right side | It means | Who does it |
+| --- | --- | --- |
+| `_.map(f)`, `_.map<int>(f)` | `x.map(f)` | the right side is checked as the call that it is. `standFor` keeps the operand of `x` for this `_`, and `piped(e)` [finds it](../operands/modes.md#names) |
+| `f`, `f(a)`, `v.m(a)` | `f(x)`, `f(x, a)`, `v.m(x, a)` | `intoFunction` |
+| `f64`, `Meters` | `f64(x)` | `intoType` |
+
+## Into a function
+
+```pseudo | The value x goes into a function with the signature s.
 intoFunction(e, x, s, c, more, hint):
     r <- e.rhs
     vs <- []
@@ -124,7 +143,9 @@ fitPiped(x, t, at):
             "pipeline")
 ```
 
-```pseudo
+`vs` is the list of values in the order of the parameters, with the left side in its place. From here on it goes as with [arguments in order](arguments.md#in-order), with messages of its own. Names and spreads are not allowed, since nobody could see at a glance where the value goes. `x` has been looked at already, with nothing expected, and is not looked at again; so `[] |> f` does not work, for an empty list needs to know its type.
+
+```pseudo | Type arguments, found as for a call.
 pipedInstance(e, s, vs, hint):
     m <- []
     ps <- []
@@ -152,7 +173,23 @@ pipedInstance(e, s, vs, hint):
     return instance(s, args)
 ```
 
-```pseudo
+The instance is noted at the node of the pipeline, not at the call on its right side, for there is no such call.
+
+{{check callsch-says}}
+| In a function | What the checker says |
+| --- | --- |
+| `_ = 3 \|> add(1);` | accepted |
+| `_ = 3 \|> add;` | `not enough arguments in pipeline into add: have 1 with the value piped, want 2` |
+| `_ = 3 \|> add(b: 1);` | `a pipeline's other arguments are written in order, without labels or spreads: write the call out, f(x, ...)` |
+| `_ = "a" \|> add(1);` | `cannot use untyped string constant as int value in pipeline` |
+| `_ = xs \|> each(x => fmt.sprint(x));` | accepted |
+| `_ = 3 \|> len;` | `cannot pipe into len, which is no function value: write len(...) out` |
+| `_ = 1.0 \|> Shape.Circle;` | `Shape.Circle is a variant with values, not a function: write Shape.Circle(...), or x => Shape.Circle(x) for a function that makes one` |
+| `_ = 3 \|> n;` | `cannot pipe into int: not a function` |
+
+## Into a type
+
+```pseudo | x |> T, a conversion.
 intoType(e, x, c, t, more):
     r <- e.rhs
     if more /= [] and shrunk:
@@ -200,3 +237,16 @@ intoType(e, x, c, t, more):
             e.lhs, y, t)
     return convertedTo(x, t, r)
 ```
+
+It takes what [`T(x)`](converting.md) takes, but for `rawptr`: what needs an `unsafe` block is to be seen as a call. A constant on the left gets its default type before the types are compared, and the constant itself is compared with `T` after that.
+
+{{check callsch-says}}
+| In a function | What the checker says |
+| --- | --- |
+| `_ = 300 \|> u8;` | `cannot convert 300 to u8: overflows u8` |
+| `_ = word \|> int;` | `cannot convert word (string) to int in pipeline` |
+| `_ = n \|> f64(3);` | `a pipeline into a type converts the value piped, and takes no other: write f64(...) out` |
+
+## Why so
+
+The parser could write `f(x, a)` into the tree in place of the pipeline, and this page would not be needed. It would have to know that `T` in `x |> T` is a type, which it cannot. And each message would show a call that the author has not written. The reference implementation pays for the choice with a second copy of the matching, and [nine of its faults](testing.md#what-the-compiler-does-wrongly) are in this copy alone: a constant that is too large goes through, for one. The pseudocode shares `learnAll` and `arrows` with the call, and your version should.

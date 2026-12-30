@@ -1,4 +1,22 @@
-```pseudo
+title: Making a value of a type
+tab: Construction
+chapter: 2.11
+place: 3
+need: Required. Spreads and what is said of open and opaque types can come later.
+search: What the Gloss checker does with T(...): a struct by its fields in order or by name, a spread of another struct, a generic struct whose type arguments come from the fields, an enum, a channel, a zero value, and when it is a conversion. With the pseudocode and the messages.
+
+```gloss-part
+Point(1, 2)          // the fields in order
+Point(y: 2)          // some of them by name, the others are 0
+Point(...p, x: 1)    // the fields of p, and another x
+Point()              // all 0
+Place(p)             // a value of the same fields: a conversion
+Box(1)               // Box<int>, as the field says
+```
+
+If the callee of a call is a type, the call makes a value of it. The parentheses hold the parts of the value or a value to convert, and the type says which. This page has the making, and [the next](converting.md) the conversions.
+
+```pseudo | T(...), where t is the type T.
 construct(e, t):
     p <- opaqueIn(t)
     if p /= none:
@@ -58,7 +76,30 @@ listed(t):
     return "T"
 ```
 
-```pseudo
+| The type | The parentheses hold |
+| --- | --- |
+| a struct with a type argument missing | the fields. They [give the type arguments](#type-arguments-from-the-fields) |
+| a struct | its fields, or one value to convert |
+| an enum | nothing, for the variant that is marked `@default`; or a value to convert. A variant is made by its own name |
+| a channel type with a name, `sync.Channel<int>` | nothing, or how many values wait in it: a whole number, which may be called anything, as `buffer: 1` |
+| any other | one value to convert, or nothing for the zero value |
+
+`List`, `Map` and `Array` alone are no types, and `List()` asks for the type arguments. `hasDefault(e, t)` is true for a type that is declared with `@default(value)`, and for an enum with a default variant.
+
+{{check callsch-says}}
+| In a function | What the checker says |
+| --- | --- |
+| `_ = Shape();` | `Shape has no default variant: construct one of its variants, or mark one @default` |
+| `_ = Shape(1, 2);` | `cannot construct enum Shape: construct one of its variants` |
+| `_ = Shape(1);` | `cannot convert untyped int to Shape` |
+| `_ = List();` | `List needs type arguments: List<T>` |
+| `_ = int(1, 2);` | `conversion to int takes one value` |
+| `_ = int();` | accepted |
+| `_ = (*int)();` | `*int has no zero value: a pointer points to something, &x` |
+
+## Fields by name
+
+```pseudo | One argument at least has a name or is a spread.
 byFields(e, t, u):
     ns <- [label(a) for a in e.args]
     for i from 0 to len(ns) - 1:
@@ -119,7 +160,22 @@ holdsOpaque(t):
     return none
 ```
 
-```pseudo
+[`spreadFields`](../operands/literals.md#spreads-in-a-struct), `ours` and `label` are those of the object literals `{x: 1}`, which follow the same rules. `ours` refuses a private field of another package. `fieldNamed` finds a field in [[another spelling => 2.5]] too, and `respelled` then says how it is written.
+
+A field may be left out. It gets the value of its declaration, `act: fn(int) int = x => x`, or [[its zero value => 2.3]]. The checker looks only for a field whose type has none, and the value itself is written by [[a later stage => 3.7]]. A field with an opaque type of another package is refused as well, for a zero value would be one that the package did not make. If there is a spread, nothing is asked: the fields that are not given come from it.
+
+{{check callsch-says}}
+| In a function | What the checker says |
+| --- | --- |
+| `_ = Point(x: 1);` | accepted |
+| `_ = Point(x: 1, 2);` | `Point's fields are given all in order or all by name: write this one by name` |
+| `_ = Point(x: 1, z: 2);` | `Point has no field z` |
+| `_ = Point(...spot, x: 1);` | accepted |
+| `_ = Held(n: 1);` | `missing field at: *int has no zero value` |
+
+## Fields in order
+
+```pseudo | All fields, or none. And whether one argument is a value to convert.
 inFieldOrder(e, t, u):
     n <- len(e.args)
     m <- len(u.fields)
@@ -164,7 +220,24 @@ zeroOf(e, t):
     return value(t)
 ```
 
-```pseudo
+With one argument for several fields the call is a conversion: `Place(p)`. With as many arguments as fields it is a construction. For a struct of one field the two meet. `Single(one)` can mean a `Single` whose field is `one`, or `one` as a `Single`. `alike` decides for the second if the value has the same fields and does not fit the field itself.
+
+A struct that another package has marked `@open` may get more fields in its next version. In order they would then be too few, so `mayGrow` makes names necessary.
+
+`measured(e)` is true inside `unsafe.sizeof` and its like, where a value is asked for its type alone and never made.
+
+{{check callsch-says}}
+| In a function | What the checker says |
+| --- | --- |
+| `_ = Point(1, 2, 3);` | `too many values in Point(...): it has 2 fields` |
+| `_ = Pen(1, None);` | `Pen(...) needs all 3 fields in order, or labels` |
+| `_ = Point(n);` | `cannot convert int to Point` |
+| `_ = Place(p);` | accepted |
+| `_ = Held();` | `Held has no zero value (it holds a pointer): construct it with its fields' values` |
+
+## Type arguments from the fields
+
+```pseudo | A generic struct without type arguments: Box(1).
 structOfArgs(e, t, u):
     ps <- []
     m <- []
@@ -201,3 +274,15 @@ structOfArgs(e, t, u):
     lookAll(e)
     return invalid()
 ```
+
+The fields are taken for the parameters of a function that has the struct's type parameters. [`learnAll`](inference.md#learning) finds the arguments as it does for a call, and then the call is looked at again with the full type. The type that is expected of the whole plays no part: `val z: Box<f64> = Box(1)` is refused, since `Box(1)` is a `Box<int>`. A spread says nothing of the type, for the struct may be another one with some fields of the same names.
+
+{{check callsch-says}}
+| In a function | What the checker says |
+| --- | --- |
+| `_ = Two(b: 1, a: "a");` | accepted |
+| `_ = Two(b: 1);` | `cannot infer the type arguments of Two: write them, Two<...>(...)` |
+| `_ = Box(...box);` | `cannot infer the type arguments of Box: write them, Box<...>(...)` |
+| `val z: Box<f64> = Box(1); _ = z;` | `cannot use Box(1) (value of type Box<int>) as Box<f64> value in declaration` |
+
+Methods and other fields could be given their types from this step on, but nothing else is noted here: the node of the call gets the type `Two<string, int>`, and that is all that a later stage needs.

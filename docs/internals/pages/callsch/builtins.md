@@ -1,4 +1,15 @@
-```pseudo
+title: The functions of the language
+tab: Builtins
+chapter: 2.11
+place: 5
+need: Required are len, append, make, panic, min and max. The functions of unsafe are needed by the runtime and by std.
+search: How the Gloss checker treats len, cap, append, copy, clear, delete, min, max, make, panic, print, matches, typeof, clone and the functions of std.unsafe: how many arguments, which types, the expected types, constant results, and the messages. With the pseudocode.
+
+`len` takes a string, a list, an array or a map. No declaration in Gloss can say that. So the names of [the predeclared functions](../ref/predeclared.md#the-functions) stand in the outermost scope as objects of their own kind, `Builtin`, and the checker has a rule for each. If one of these names is called, the operand of the callee has the mode `BuiltinMode`.
+
+Most of these functions are for the runtime and std. A program calls `xs.push(1)`, a method of [[the prelude => P.1]], and `append` is what this method calls.
+
+```pseudo | A call of the predeclared function name. The arguments are looked at once, with what the function expects.
 builtin(e, name, hint):
     as <- e.args
     least, most <- arity(name)
@@ -68,7 +79,20 @@ nothingBack():
         type: basic(Invalid))
 ```
 
-```pseudo
+| Function | Expected of the arguments | Result |
+| --- | --- | --- |
+| `len` `cap` | nothing | `int`, sometimes [a constant](#lengths-and-the-least-of-several) |
+| `min` `max` `clone` `echo` | the type that is expected of the call | the type of the value; for `min` and `max` see below |
+| `append` | of the list the type that is expected of the call, of the others the element's type | the list's type |
+| `delete` | of the key the type of the map's keys | no value |
+| `make` | a type, then whole numbers | the type |
+| `copy` | nothing | `int`: how many elements |
+| `matches` | of the second the type of the first | `bool` |
+| `panic` `print` `println` `clear` `close` | nothing | no value |
+| `typeof` | nothing | `any`; it stands [[in a match => 2.15]] only |
+| `new` `recover` `complex` `real` `imag` | nothing | only in [the packages that keep Go's features](../ref/path-rules.md) |
+
+```pseudo | The least and the most arguments, none for no limit.
 arity(name):
     if name in ["append", "min", "max"]:
         return 1, none
@@ -95,7 +119,11 @@ unsafeNames():
         "sliceData"]
 ```
 
-```pseudo
+`clone x` and `echo x` have [forms of their own](../operands/operators.md), and come here only with parentheses. `echo` takes any number and gives its first.
+
+## What each takes
+
+```pseudo | Whether the arguments xs are of types that the function takes, with a message for the first that is not.
 takes(name, as, xs):
     loose <- not shrunk
         or name in ["print", "println"]
@@ -174,7 +202,7 @@ ordered():
         + [F32, F64, UntypedFloat]
 ```
 
-```pseudo
+```pseudo | The words for a message, for argument i, and which forms are taken.
 wanted(name, i):
     if name in ["print", "println"]:
         return "numbers, strings, bools, "
@@ -215,7 +243,22 @@ forms(name):
     return ["list"]
 ```
 
-```pseudo
+For a type parameter the question is asked of all types that it may be. A pointer to an array counts as the array. `loose` is for packages that keep Go's features, whose code the [[back end => 3.35]] checks again, and for `print` in the runtime itself.
+
+{{check callsch-says}}
+| In a function | What the checker says |
+| --- | --- |
+| `_ = len(n);` | `len takes a string, a list, an array or a map: n (variable of type int) is not one` |
+| `_ = len(two);` | accepted |
+| `_ = cap(two);` | `cap takes a list or an array: two (variable of type L) is not one` |
+| `_ = len();` | `not enough arguments in call to len: have 0, want 1` |
+| `_ = len(x: xs);` | `the arguments of len have no names: write them in order` |
+| `_ = copy(xs, words);` | `copy takes a list of int to copy from: words (variable of type List<string>) is not one` |
+| `println(p);` | `println takes numbers, strings, bools, and what is written as a pointer (fmt.println writes any value): p (variable of type Point) is not one` |
+
+## Lengths, and the least of several
+
+```pseudo | The results of len, cap, min and max.
 lengthOf(name, x):
     u <- under(x.type)
     if u is Pointer: u <- under(u.elem)
@@ -275,7 +318,29 @@ extreme(name, xs):
     return constant(t, best)
 ```
 
-```pseudo
+The length of an array is a part of its type and so a constant, even for a variable: `Array<int, len(four)>` is a type. If the length is [[a constant parameter => 2.4]], it is known only for each instance, and the result is a plain value. `asConst(n)` is the constant of the whole number `n`, and `textIn(v)` the string that the constant `v` is. Its length is counted in bytes.
+
+`min` and `max` want one type. A typed operand gives it, and the constants have to be values of it. If all are constants, the result is one too: `max(1, 2.5)` is the untyped constant 2.5, and `max(1.0, 2)` the untyped *float* 2.
+
+{{check callsch-gives}}
+| Expression | Expected | Mode | Type | Value |
+| --- | --- | --- | --- | --- |
+| `len(four)` | nothing | `Constant` | `int` | `4` |
+| `len("abc")` | nothing | `Constant` | `int` | `3` |
+| `len(xs)` | nothing | `Value` | `int` | |
+| `max(1.0, 2)` | nothing | `Constant` | `untyped float` | `2` |
+| `min(1, w)` | nothing | `Value` | `i64` | |
+
+{{check callsch-says}}
+| In a function | What the checker says |
+| --- | --- |
+| `_ = min(n, b);` | `mismatched types int and u8 in call to min` |
+| `_ = min(n, 1.5);` | `cannot use 1.5 (untyped float constant) as int value in argument to min` |
+| `_ = min("a", 1);` | `mismatched types untyped string and untyped int in call to min` |
+
+## append, delete and make
+
+```pseudo | Functions whose second argument depends on the first.
 onCollection(e, name, hint):
     as <- e.args
     if name = "make": return made(e)
@@ -322,7 +387,9 @@ appended(e, v, elem):
             "append")
 ```
 
-```pseudo
+A spread, `...ys`, has to be a list of the same elements. A string can be spread among bytes.
+
+```pseudo | make(T, n, capacity).
 made(e):
     as <- e.args
     x <- expr(as[0].value, none)
@@ -361,7 +428,22 @@ made(e):
     return value(t)
 ```
 
-```pseudo
+`make` is the one function that takes a type. `constAt(v)` is the constant that `note` has written down for the node `v`, or `none`. A list with `n` elements needs `n` zero values, so `make(List<*int>, 3)` is refused. It is said by the text: only a size that is written `0` makes none. That the capacity is less than the length is found when the program runs.
+
+{{check callsch-says}}
+| In a function | What the checker says |
+| --- | --- |
+| `_ = append(xs, "a");` | `cannot use "a" (untyped string constant) as int value in append element` |
+| `_ = append(bytes, ...word);` | accepted |
+| `delete(m, 1);` | `cannot use 1 (untyped int constant) as string value in argument to delete` |
+| `_ = make(List<int>);` | `make(List<int>): a list is made with its length: make(List<int>, n)` |
+| `_ = make(Map<int, int>, 3, 4);` | `too many arguments in call to make: only a list has a capacity (make(List<T>, n, capacity))` |
+| `_ = make(List<*int>, 3);` | `make(List<*int>, 3): *int has no zero value; make it empty (make(List<*int>, 0, n)) and append` |
+| `_ = make(List<int>, -1);` | `-1 is negative, and make takes a number of elements` |
+
+## matches
+
+```pseudo | Whether two values are equal in depth: matches(a, b).
 matches(e):
     x <- valued(e.args[0].value, none)
     t <- default(x.type)
@@ -384,7 +466,13 @@ matches(e):
     return value(basic(Bool))
 ```
 
-```pseudo
+`matches<any>(a, b)` compares the two as `any`, so any types will do.
+
+## The functions of unsafe
+
+`unsafe.sizeof(x)` and its two relatives look at the type of `x` and at nothing else. They are constants of the type `uintptr` where the checker knows the layout: `sizeOf`, `alignOf` and `offsetOf` are [[2.1's types => R.32]] measured, and `none` for an enum or a union, whose layout is settled later, and for a type parameter. The others have to be in an [[`unsafe` block => 2.13]].
+
+```pseudo | A function of std.unsafe. raw says whether a type is rawptr.
 ofUnsafe(e, name):
     as <- e.args
     xs <- operands(as, none)
@@ -473,7 +561,17 @@ offsetIn(e, v):
     return error(v, "no field to find", v)
 ```
 
-```pseudo
+{{check callsch-says}}
+| In a function | What the checker says |
+| --- | --- |
+| `_ = unsafe.sizeof(p);` | accepted |
+| `_ = unsafe.offsetof(n);` | `unsafe.offsetof takes a field of a struct value, x.f, and n is not one` |
+| `unsafe { _ = unsafe.slice(n, 1); }` | `unsafe.slice takes a pointer to the first element, *T: n (variable of type int) is not one` |
+| `_ = unsafe.add(rawptr(q), 1);` | `pointer arithmetic, unsafe.add, must be inside an unsafe { } block` |
+
+## Go's own
+
+```pseudo | new, and the three functions for complex numbers. A program has none of them.
 newOf(e):
     x <- expr(e.args[0].value, none)
     if x.mode = Invalid: return x
@@ -490,3 +588,9 @@ ofComplex(name, t):
     if small: return value(basic(F32))
     return value(basic(F64))
 ```
+
+They are left in packages that were translated from Go. If your compiler has its own runtime, leave them out.
+
+## A function of the package with the same name
+
+A package may declare `pub fn max`. It does not hide the predeclared one inside the package: there `max(1, 2)` stays the function of the language, and other packages call `slices.max(xs)`. [[2.2]] has the rule for names. One addition belongs to calls. If the predeclared function does not take the arguments and the package's own does, the author has meant the other one, and the message says so. For this the call is checked twice, the second time as a call of the package's function, and the messages of the first are dropped if the second has fewer. A first version can leave it out. It changes a message and no result.

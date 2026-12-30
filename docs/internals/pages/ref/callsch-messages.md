@@ -1,3 +1,14 @@
+title: Messages and words of calls
+tab: Messages of calls
+chapter: R.5
+place: 3
+need: Reference. A rebuild that is to give the compiler's messages needs the first table. The words are for looking up beside the pseudocode.
+search: All messages of the Gloss checker on calls, construction, conversions, builtins, type inference and pipelines, by the names that the pseudocode uses, and the words that its pages take from other chapters.
+
+The pages on [calls](../callsch/calls.md) and on [inference](../callsch/inference.md) name a message and do not write it out. The texts are here. What fills a hole ‹1› is told on [the page for expressions](../operands/messages.md), where the messages of `fit`, `valued` and others are too.
+
+## The messages
+
 {{check callsch-messages}}
 | Name | Text |
 | --- | --- |
@@ -81,3 +92,40 @@
 | no pipe to it | `drop \|> ‹1›: every ‹2› has ‹1›'s methods` |
 | no pipe to an array | `drop \|> Array: Array needs type arguments: Array<T, N>` |
 | piped, cannot convert | `cannot convert ‹1› (‹2›) to ‹3› in pipeline` |
+
+## Words from elsewhere
+
+The pseudocode of the two chapters uses these words besides [those of 2.10](../operands/messages.md#words-from-elsewhere). These read the program, or what your checker has written down:
+
+{{check callsch-words}}
+| Word | What it gives |
+| --- | --- |
+| `peek(e, hint)` | the type of an expression, or `none`, [and nothing is left behind](../callsch/inference.md#peeking) |
+| `instanceAt(e, args)`, `instanceOf(e)` | writes the type arguments of a node down; reads them again, `[]` if there are none |
+| `constAt(e)` | the constant that is noted for a node, or `none` |
+| `standFor(n, x)` | from now on `piped(n)` is the operand `x` for this `_` |
+| `isVariant(c)` | whether the node has a noted variant, not of the prelude's `Option` or `Result` |
+| `isAdded(c)` | whether the node is the selection of an added method |
+| `givesValue(e)` | false for an arrow function with a block that gives no value: [the page on calls](../callsch/calls.md#foreign-functions-and-spawn) |
+| `inUnsafe(e)`, `importsUnsafe` | whether an `unsafe` block is around the node; whether the file imports `std.unsafe` |
+| `measured(e)` | whether the node is inside the argument of `unsafe.sizeof`, `alignof` or `offsetof` |
+| `argsAt(e)`, `functionAt(e)` | the types that are written between `<` and `>`; the generic function that a `TypeExpr` names |
+| `lengthFor(e)` | how many elements a list literal has |
+| `contents(p)` | the text of a file and `none`, or `none` and the reason |
+
+And these other chapters teach:
+
+{{check callsch-words}}
+| Word | What it gives | Where |
+| --- | --- | --- |
+| `apply(s, t)` | the type `t` with the arguments of the substitution `s` for its parameters | [[2.4]] |
+| `satisfies(t, c)` | `ok`, or why the constraint `c` does not allow `t` | [[2.5]] |
+| `withoutDefaults(s)` | the signature with `hasDefault` false for each parameter | [the page on calls](../callsch/calls.md#a-function-in-a-variable) |
+| `hasDefault(e, t)` | whether the type that is called in `e` is declared with a default value or variant | [[2.7]] |
+| `mayGrow(t)` | whether another package has marked the type `@open` | [[2.6]] |
+| `respelled(n, f)` | gives the message for a field `f` that is written `n` in another spelling | [[2.5]] |
+| `foreign(f)`, `isMethod(f)` | whether a function is foreign; whether it has a receiver | [[2.7]] |
+| `sizeOf(t)`, `alignOf(t)`, `offsetOf(t, f)` | the bytes of a value, its alignment, the place of a field; `none` if the checker does not know it | [[R.32]] |
+| `asConst(n)`, `textIn(v)`, `letter(v)`, `less(v, w)` | the constant of a whole number; the string that a constant is; the string of one character; whether `v` comes before `w` | [[2.9]] |
+
+`instance(t, args)` is used for a declared generic type here as well, and is then its [[instance]].
