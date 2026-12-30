@@ -24,34 +24,51 @@ The arms are the rows of a table. There is one column at the start, for the whol
 
 Everything else is to do this for each case of the type.
 
-```pseudo | ts are the types of the columns, and rows the lists of patterns. The answer is a list of texts, one for each column: a value that no row takes. It is none if there is no such value. In a row, none stands for _.
+```pseudo | Where the search begins. ps are the patterns of the arms without a guard, and t the type of the value. The answer is a hole, or none.
+uncovered(t, ps):
+    if t = basic(Invalid): return none
+    if isUnion(t): return untaken(t, ps)
+    return unmatched([t],
+        [[p] for p in ps])
+```
+
+A **hole** is a value that no arm takes, and is written as a pattern. `texts` has a text for each column. `open` is used only for [variants that may come later](#an-enum-that-may-grow), and is `none` otherwise. [A union](#a-union) has a search of its own.
+
+```pseudo | ts are the types of the columns, and rows the lists of patterns. The answer is a hole that no row takes, or none. In a row, none stands for _.
 unmatched(ts, rows):
-    if ts = []:
-        if rows = []: return []
+    if any(all(takesAll(r[i], ts[i])
+                for i in upTo(len(ts)))
+            for r in rows):
         return none
+    if ts = []:
+        return Hole(texts: [],
+            open: none)
     t <- ts[0]
     flat <- []
     for r in rows:
-        for q in alternatives([r[0]]):
+        qs <- [none]
+        if not takesAll(r[0], t):
+            qs <- alternatives([r[0]])
+        for q in qs:
             append [q] + r[1:] to flat
-    cs <- cases(t, [r[0] for r in flat])
-    if cs /= [] and all(
-            takesAll(r[0], t)
-            for r in flat):
-        cs <- cs[:1]
-    for c in cs:
+    tried <- false
+    for c in cases(t,
+            [r[0] for r in flat]):
         left <- []
+        named <- false
         for r in flat:
             ps <- partsFor(r[0], c, t)
             if ps /= none:
                 left <- left
                     + [ps + r[1:]]
-        w <- unmatched(
-            c.parts + ts[1:], left)
-        if w /= none:
-            k <- len(c.parts)
-            return [caseText(c, w[:k])]
-                + w[k:]
+                if not takesAll(r[0], t):
+                    named <- true
+        if named or not tried:
+            w <- unmatched(
+                c.parts + ts[1:], left)
+            if w /= none:
+                return around(c, w, t)
+        if not named: tried <- true
     return none
 
 alternatives(ps):
@@ -65,30 +82,58 @@ alternatives(ps):
     return out
 ```
 
-An alternative is a row of its own. If every row takes every value of the first column, the cases do not matter, and one of them is enough. Without this line a match on twenty bools would ask a million questions about nothing.
+An alternative is a row of its own, unless one of them takes everything. Two lines are there for speed, and without them the answers are the same:
+
+- **A row that takes everything ends the search.** This is the first question. A row that is left when there are no columns is such a row too, so the case of no columns needs no other.
+- **Of the cases that no row names, only the first is tried.** They are the variants, the constants and the lengths for which every row that is left takes the whole column. For all of them the same rows are left, so what is no hole behind the first is none behind the others.
+
+With an arm `_` at the end, the first line answers after one step wherever the arms above have not decided already. [Below](#cost) are numbers.
+
+```pseudo | Whether p takes every value of the type t.
+takesAll(p, t):
+    if p = none or p is WildcardPat:
+        return true
+    if p is OrPat:
+        return any(takesAll(q, t)
+            for q in p.alternatives)
+    if p is not BindPat: return false
+    if (isUnion(t) or param(t))
+            and named(p.name, p)
+                is TypeName:
+        return false
+    return constantOf(p, p.name) = none
+```
+
+A name takes everything if it declares, so the question [of the second page](names.md), what a name means here, returns. `(a, b)` takes every pair and yet is no such pattern. It need not be: the case of the tuple takes it apart, and then `a` and `b` are asked. `takesAll` is asked about the same pattern again and again, and its answer never changes. So work it out once for each pattern, before the search.
 
 ## The cases of a type
 
-```pseudo | The cases of t, as far as the patterns ps ask for them. parts are the types of a case's parts.
+```pseudo | The cases of t, as far as the patterns ps ask for them. parts are the types of a case's parts. rest is for lists: it is none for one length, and for "so many or more" the place of the ... in the text.
 cases(t, ps):
     if kindIn(t, truths())
             and not param(t):
         return [Case(kind: Truth,
                 name: n, parts: [],
-                open: false)
+                rest: none)
             for n in ["true", "false"]]
     e <- enumOf(t)
-    if e /= none:
-        return [Case(kind: Variant,
+    if e /= none
+            and opaqueIn(e) = none:
+        cs <- [Case(kind: Variant,
                 name: v.name,
                 parts: partsAsked(v, ps),
-                open: false)
+                rest: none)
             for v in under(e).variants]
+        if openIn(e):
+            append Case(kind: Later,
+                name: "_", parts: [],
+                rest: none) to cs
+        return cs
     if under(t) is Tuple:
         return [Case(kind: Tuple,
             name: "",
             parts: under(t).elems,
-            open: false)]
+            rest: none)]
     if coreOf(t) is Slice and any(
             p is ListPat for p in ps):
         return lengths(coreOf(t).elem,
@@ -98,7 +143,7 @@ cases(t, ps):
             Signature, MapType or Chan:
         return []
     return [Case(kind: Rest, name: "_",
-        parts: [], open: false)]
+        parts: [], rest: none)]
 
 translated():
     return legacy and not startsWith(
@@ -115,10 +160,10 @@ partsAsked(v, ps):
 | Type | Cases | Their parts |
 | --- | --- | --- |
 | `bool`, and what is declared from it | `true`, `false` | none |
-| an enum, or a pointer to one | its variants, in the order of the declaration | the parts of the variant, if a pattern names it |
+| an enum, or a pointer to one | its variants, in the order of the declaration, and if it is [`@open`](#an-enum-that-may-grow) one more, "a later variant" | the parts of the variant, if a pattern names it |
 | a tuple | one | its elements |
 | a list, if there is a list pattern | the lengths that matter, see below | the elements |
-| all others: numbers, strings, structs, interfaces, pointers, functions, maps, arrays, a part that is a union | one, "anything" | none |
+| all others: numbers, strings, structs, interfaces, pointers, functions, maps, arrays, opaque enums of another package, a part that is a union | one, "anything" | none |
 
 `translated` is true for a few packages of the toolchain and the runtime that were translated from Go, whose matches need no `_` on such types. They are those with "`nil` pointers" on [the page on paths](../ref/path-rules.md), but for the ones under `gloss/`.
 
@@ -147,6 +192,14 @@ partsFor(p, c, t):
             and p.elements = []
             and isVoid(t):
         return []
+    if c.kind = Rest and p is VariantPat
+            and enumOf(t) /= none:
+        return []
+    if c.kind = Rest and p is BindPat
+            and param(t)
+            and named(p.name, p)
+                is TypeName:
+        return []
     return none
 
 blanks(n):
@@ -166,22 +219,13 @@ inOrder(p, c, t):
     return out
 ```
 
-```pseudo | Whether p takes every value of the type t.
-takesAll(p, t):
-    if p = none or p is WildcardPat:
-        return true
-    if p is OrPat:
-        return any(takesAll(q, t)
-            for q in p.alternatives)
-    if p is not BindPat: return false
-    if isUnion(t)
-            and named(p.name, p)
-                is TypeName:
-        return false
-    return constantOf(p, p.name) = none
-```
+The last three questions are for odd cases. `()` is the one value of `void`, as in `Ok(())`. A variant of an opaque enum and a type against a `T` are [errors already](names.md#a-variant). They count as taking everything, so that no hole is reported beside them.
 
-A name takes everything if it declares, so the question [of the second page](names.md), what a name means here, returns. `(a, b)` takes every pair and yet is no such pattern. It need not be: the case of the tuple takes it apart, and then `a` and `b` are asked.
+## An enum that may grow
+
+An enum that is `@open` in another package may get more variants there, and programs that match on it should still build then. So "a variant that comes later" is a case like the others. No pattern can name it, and only one that takes everything takes it. `openIn(e)` is true for such a type.
+
+Because it is the last of the cases that no row names, it is a hole only if every variant of today has its arms. Then the hole notes the enum in `open`, and [the message](match.md#the-whole-match) says that it may grow, not that a case is missing. The rule holds at every depth: a `?Colour` needs an arm for `Some(_)`.
 
 ## How many lengths a list has
 
@@ -217,11 +261,16 @@ lengths(elem, ps):
                     n - 1 - i)
     most <- larger(fixed + 1,
         front + back)
-    return [Case(kind: Length, name: "",
+    cs <- [Case(kind: Length, name: "",
             parts: [elem
                 for i in upTo(n)],
-            open: n = most)
-        for n in upTo(most + 1)]
+            rest: none)
+        for n in upTo(most)]
+    append Case(kind: Length, name: "",
+        parts: [elem
+            for i in upTo(most)],
+        rest: most - back) to cs
+    return cs
 
 restAt(p):
     for i from 0 to len(p.elements) - 1:
@@ -238,7 +287,8 @@ elementsFor(p, c):
     n <- len(c.parts)
     i <- restAt(p)
     if i = none:
-        if len(es) = n and not c.open:
+        if len(es) = n
+                and c.rest = none:
             return es
         return none
     if len(es) - 1 > n: return none
@@ -247,61 +297,76 @@ elementsFor(p, c):
         + es[i + 1:]
 ```
 
-`most` elements or more are one case, because then no pattern of a fixed length fits, and the elements that are looked at from the front and from the back do not overlap. The case has `most` columns, and the ones in the middle stand for all others.
+`most` elements or more are one case, because then no pattern of a fixed length fits, and the elements that are looked at from the front and from the back do not overlap. The case has `most` columns, the ones that are looked at from the back last. What is between the two groups is `_` in every row, and so are the elements that a longer list has more.
 
-A search that tries more lengths than these is still right, and only slower. One length too few is a hole.
+A search that tries more lengths than these is still right, and only slower. With `front + back - 1` it accepts matches that leave a list out. With `fixed` in place of `fixed + 1` it finds the same matches wrong, but its text takes too much: for the arms `[]` and `[_]` it says `[true, ...]`, and that takes `[true]`.
 
 ## The answer as a text
 
-```pseudo | The case c as a pattern, where ws are the texts of its parts.
+```pseudo | w is a hole behind the case c of the type t. The texts of the parts of c become one text.
+around(c, w, t):
+    k <- len(c.parts)
+    o <- w.open
+    if c.kind = Later: o <- enumOf(t)
+    return Hole(
+        texts: [caseText(c, w.texts[:k])]
+            + w.texts[k:],
+        open: o)
+
 caseText(c, ws):
     if c.kind = Tuple:
         return "(" + joined(ws) + ")"
     if c.kind = Length:
-        if c.open: ws <- ws + ["..."]
+        if c.rest /= none:
+            ws <- ws[:c.rest] + ["..."]
+                + ws[c.rest:]
         return "[" + joined(ws) + "]"
     if ws = []: return c.name
     return c.name + "(" + joined(ws)
         + ")"
 ```
 
-`joined` puts `, ` between the texts. The answer is the first that is found, in the order of the cases. It is often not the only one.
+`joined` puts `, ` between the texts. The text is a pattern again, and no value that it takes has an arm. Only a `_` in the place of a number, a text or another type without cases says less: it stands for the values that no pattern names. This is why the `...` of a list stands before the elements that are looked at from the back, and not at the end. With the arms `[]` and `[..., true]` the hole is `[..., false]`. `[false, ...]` would be wrong, for it takes `[false, true]` too.
+
+The answer is the first that is found, in the order of the cases. It is often not the only one.
 
 ## A union
 
 If the value is a union, the arms are types, and a count is enough:
 
-```pseudo | A value of the type t that none of the patterns ps takes, as a text, or none. ps are those of the arms without a guard.
-uncovered(t, ps):
-    if t = basic(Invalid): return none
-    if not isUnion(t):
-        w <- unmatched([t],
-            [[p] for p in ps])
-        if w = none: return none
-        return w[0]
+```pseudo | A type of the union t that none of the patterns ps names, as a hole, or none.
+untaken(t, ps):
     if any(takesAll(p, t) for p in ps):
         return none
     got <- []
     for p in alternatives(ps):
-        a <- none
-        if p is TypePat or namesUnion(p):
-            got <- got + written(p)
-        else if code(p) = "nil":
-            append none to got
-        else: a <- memberOf(p, t)
-        if a /= none: append a to got
+        ts <- []
+        if p is TypePat or namesUnion(p)
+                or code(p) = "nil":
+            ts <- written(p)
+        else:
+            a <- memberOf(p, t)
+            if a /= none: ts <- [a]
+        if any(a /= none
+                and not has(t, a)
+                for a in ts):
+            return none
+        got <- got + ts
     for m in under(t).members:
         if not any(g /= none
                 and identical(g, m)
                 for g in got):
-            return text(m)
+            return Hole(
+                texts: [text(m)],
+                open: none)
     if under(t).hasNil
             and none not in got:
-        return "nil"
+        return Hole(texts: ["nil"],
+            open: none)
     return none
 ```
 
-In `got`, `none` stands for `nil`. [`memberOf`](names.md#where-the-value-is-a-union) and [`written`](match.md#a-match-on-the-type) are the procedures of the pages before.
+In `got`, `none` stands for `nil`. An arm with a type that the union does not have is an error of its own, and perhaps it is meant for the one that would be missing. So nothing more is said then. [`memberOf`](names.md#where-the-value-is-a-union) and [`written`](match.md#a-match-on-the-type) are the procedures of the pages before.
 
 ## By hand
 
@@ -316,25 +381,53 @@ In `got`, `none` stands for `nil`. [`memberOf`](names.md#where-the-value-is-a-un
 | `(bool, bool)` | `(true, _)`, `(_, true)` | `(false, false)` |
 | `Nat` | `Zero`, `Next(Zero)`, `Next(Next(Zero))` | `Next(Next(Next))` |
 | `Nat` | `Zero`, `Next(Zero)`, `Next(Next(k))` | |
-| `List<bool>` | `[]`, `[_]`, `[_, _]`, `[_, true, ...]`, `[..., false, _]` | `[true, false, true, true, ...]` |
+| `List<bool>` | `[]`, `[_]`, `[_, _]`, `[_, true, ...]`, `[..., false, _]` | `[true, false, ..., true, true]` |
 | `List<bool>` | `[]`, `[true, ...]`, `[_, ..., true]` | `[false]` |
+| `List<bool>` | `[]`, `[..., true]` | `[..., false]` |
 | `u8` | `0`, `1` | `_` |
 | `Value` | `int`, `string` | `List<int>` |
 | `Value` | `int \| string`, `List` | `nil` |
 
-Take the last list, and the length 1. `[true, ...]` takes `[true]`, and `[_, ..., true]` needs two elements. The table for this length has one row, `true`, and a column of type `bool`. The case `false` has no row left, and the way back puts `false` between brackets.
+Take the arms `[]`, `[true, ...]` and `[_, ..., true]`, and the length 1. `[true, ...]` takes `[true]`, and `[_, ..., true]` needs two elements. The table for this length has one row, `true`, and a column of type `bool`. The case `false` has no row left, and the way back puts `false` between brackets.
 
 ## Cost
 
-Each step removes a column or takes a pattern apart, so the depth is that of the patterns. The breadth is the danger. A type with `c` cases asks `c` questions, and with `k` columns this can be `c` to the power `k`. The problem is as hard as any in which all combinations count, and no search does it quickly for every table. Two things keep it small in programs:
+Each step removes a column or takes a pattern apart, so the depth is that of the patterns. The breadth is the danger. A type with `c` cases asks `c` questions, and with `k` columns this can be `c` to the power `k`. Here is how often `unmatched` is called for some tuples, by the lines above and without the two short cuts:
 
-- a column that no row asks about costs one question, not `c`,
-- the rows become fewer with every case, and without rows the first answer is found at once.
+{{check patterns-calls}}
+| The parts of the tuple | The arms | Calls | Without |
+| --- | --- | ---: | ---: |
+| 4 enums of 8 variants | the first variant in one place and `_` elsewhere, for each place, then `_` | 1 | 4,682 |
+| 10 of `bool` | `true` in one place, for each place, then `false` in all | 22 | 2,048 |
+| 4 enums of 3 variants | the same variant in two places, for each two places and each variant | 50 | 122 |
+| 5 enums of 4 variants | the same | 262 | 1,366 |
+| 6 enums of 5 variants | the same | 1,632 | 14,598 |
 
-What is left to fear is a match on a tuple of several large enums, with arms that each test another column. A compiler should count its steps and give up with a message after some millions. Today's has no such limit.
+The last three are hard for a reason. A value without an arm would have a different variant in each place, and there is one variant too few. Nothing in the table says so, and the search tries nearly all combinations. The question is one of those for which nobody knows a method that is quick for every table. So a compiler counts its steps, and gives up at a limit with a message that asks for an arm `_`. It must not accept the match in silence. The limit is a choice: below it the answers are the same whatever it is. In real programs the search is over soon: no match in 21 packages of the compiler and the library takes 100 calls.
 
 ## Why it is searched and not counted
 
 One could keep a set of names for each arm, and compare it with the names of the variants. This is a page shorter, and [what the compiler does today](today.md) has grown from it. It finds a forgotten variant, which is by far the most frequent mistake. But it does not see that `Rect(0, _)` leaves something out, and for each form of a type that has parts it needs a rule of its own. Each of these rules is a place for a hole. With the table there is one rule.
 
 The table is a well-known method, and there are two others. One can turn the arms into the tests that will run, and look for a way through them that ends nowhere. Then the search costs nothing extra, but the checker has to know what the later stage does. Or one can subtract each arm from the set of all values, and see what is left. This gives all missing cases at once, and needs a way to write sets of values.
+
+## How to test your own
+
+Four oracles are at hand, and each knows something else.
+
+1. **All values.** Take types with few values: `bool`, small enums, pairs, options, lists of up to six elements, and `int` with the numbers that your patterns name and one more. Make patterns at random that fit the type. Write a function that says whether a pattern takes a value: it has five lines, and needs nothing of the checker. Then try every value against every arm. If none is left, your search has to find nothing, and otherwise it has to find something. Read its answer as a pattern again: no value that it takes may have an arm, if you leave out the numbers that a pattern names.
+2. **The compiler,** for the types of names and for messages. Hold a list of a hundred patterns against forty types: alone, with a guard, in `Some(...)`, in a tuple, in `match typeof`, and in an `if val`. Most do not fit, and each says which rule has refused it. `gloss build` prints all messages of a package, with their places.
+3. **A program that runs.** Let each arm give its number, and compare it with the first arm that takes the value.
+4. **The tree.** A right search refuses no match in the packages of the library, of the runtime and of the compiler.
+
+Random arms leave a value out nearly always, and then nothing is learnt about complete matches. So go on adding arms for the values that are left, and then take one away again. **Lists need a generator of their own**, with arms like `[_, true, ...]` and `[..., false, _]` that look from both ends, and arms of a fixed length for the short lists. A search with `front + back - 1` has passed thousands of other matches.
+
+The site's check does all four with the pseudocode of these pages: on more than 1,000 matches of the tree, on more than 25,000 made ones against the compiler, and on more than 7,000 with all values, of which more than 800 are complete matches that look at a list from both ends.
+
+These are easily wrong too, and random matches seldom show them:
+
+- parts that are given by name and in another order, and a variant without its parts, `Rect`,
+- an alternative inside a pattern, `(true | false, x)`,
+- the empty tuple in `Ok(())`,
+- a constant with a small letter at any place where a new name could stand,
+- a match without any arm that counts, since all have guards.

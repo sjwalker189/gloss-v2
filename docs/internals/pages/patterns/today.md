@@ -1,9 +1,9 @@
-title: How the compiler searches today, and how to test
+title: How the compiler searches today
 tab: Today's search
 chapter: 2.15
 place: 5
 need: Optional for a rebuild that uses the exact search. Required to give the same messages as today's compiler.
-search: The search that today's Gloss compiler has instead of the exact one, the matches it accepts although some value has no arm, the right matches it refuses, its other faults with patterns, and how to test your own checker of patterns.
+search: The search that today's Gloss compiler has instead of the exact one, the matches it accepts although some value has no arm, the right matches it refuses, and its other faults with patterns.
 
 ```patterns-search now | Today's search, for a match on a `(?bool, bool)`. It counts the variants of the first column, and does not go into their parts.
 (?bool, bool)
@@ -143,7 +143,9 @@ seekList(elem, ls):
         c <- Case(kind: Length, name: "",
             parts: [elem
                 for i in upTo(n)],
-            open: n = longest + 1)
+            rest: none)
+        if n = longest + 1:
+            c <- c with rest: n
         rows <- [r for r in
             [elementsFor(p, c)
                 for p in ls]
@@ -254,37 +256,27 @@ Two faults let an arm take a value that is not its own:
 | `import std.time; fn f(x: time.Duration \| int) { match x { time.Duration => {}, int => {} } }` | `match on time.Duration \| int is not exhaustive: missing case time.Duration` | accepted |
 | `import std.post.{Card}; import std.more.post as other; fn f(x: Card \| other.Card) { match x { Card => {} } }` | accepted | `match on post.Card \| post.Card is not exhaustive: missing case post.Card` |
 | `type Few = int \| string; fn f(x: int \| string \| nil) { match x { Few => {}, nil => {} } }` | `match on int \| string \| nil is not exhaustive: missing case int` | accepted |
+| `type Few = int \| string; fn f(x: int \| string) { match typeof(x) { Few => {} } }` | `match typeof(x) is not exhaustive: missing case int` `Few is not one of the types of int \| string` | accepted |
+| `fn f(x: int \| string) { match typeof(x) { nil => {}, _ => {} } }` | accepted | `nil is not one of the types of int \| string` |
+| `fn f(x: int \| string) { match x { List => {}, _ => {} } }` | accepted | `int \| string has no type that is a List` |
+| `fn f(x: List<int> \| string) { match typeof(x) { List => {}, string => {} } }` | `match typeof(x) is not exhaustive: missing case List<int>` `List<T> is not one of the types of List<int> \| string` | accepted |
+| `fn f(x: int \| string) { match x { f64 => {} } }` | `match on int \| string is not exhaustive: missing case int` `f64 is not one of the types of int \| string` | `f64 is not one of the types of int \| string` |
+| `fn f<T any>(x: T) { match x { int => {} } }` | accepted | `int can't match a value of type T: int is a type, and a pattern tests the value: to match on its type, write match typeof(v) { int => ... }` |
+| `enum E { A(a: bool, b: bool) } fn f(x: E) { match x { A(a: true, a: false) => {}, A(a: false) => {} } }` | accepted | `duplicate argument a` |
 | `fn f(x: int \| string, y: bool) { match x { int \| f64 if y => {}, _ => {} } }` | accepted | `f64 is not one of the types of int \| string` |
 | `fn f<T int \| u8>(x: T) { match x { 3 => {}, _ => {} } }` | `a match on T has type arms, and 3 is a value: match the type, and test the value in its arm` | accepted |
 | `fn f(xs: List<int>) { match xs { [a, ...b, ...c] => {}, _ => {} } }` | accepted | `a list pattern can have only one ...` |
 | `import std.post; fn f(x: int) { match x { post.High => {}, _ => {} } }` | accepted | `High is not pub in package post` |
+| `import std.post; fn f(x: ?post.Colour) { match x { Some(Red) => {}, Some(Green) => {}, None => {} } }` | accepted | `match on Option<post.Colour> needs an arm for Some(_): post.Colour is @open, and may gain variants` |
+| `import std.post; fn f(x: post.Ticket, y: bool) { match x { z if y => {} } }` | `match on post.Ticket is not exhaustive: missing case Open` | `match on post.Ticket is not exhaustive: missing case _` |
 | `import std.post; const same = post.Colour.Red; fn f(x: post.Colour) { match x { Red => {}, Green => {}, same => {} } }` | accepted | `match on post.Colour needs a _ arm: post.Colour is @open, and may gain variants` |
 | `enum E { A, B } fn f(x: E) { match x { E.no.A => {}, _ => {} } }` | accepted | `E.no.A can't match a value of type E: a pattern tests for a literal, a constant or an enum's variant` |
 
-Three more have no place in the table:
+Two of these let values go wrong when the program runs. `int => ...` against a `T` takes every value, a text too. And `A(a: true, a: false)` counts as an arm for `a: true`, but takes nothing.
+
+Four more have no place in the table:
 
 - **Four forms stop the compiler** with "internal compiler error", in the stage after the checker: two `...` in one list pattern; `Few` as an arm, for a `type Few = int | string`; an arm with a guard and a type that the union does not have; and a constant with a small letter whose value is a variant, `const same = Light.Red`, as the first arm of a match.
 - **The search has no limit.** For a tuple `seekRow` asks for every case of every column, tested or not. A match on six values of an enum with 20 variants took four seconds, and one on seven took a minute, each with two arms that name one variant.
-- **A message can come twice** at one place, since the search looks for the types of arms too, and reports what it finds on the way. For the same reason nothing is said of a wrong type where the search does not come by, in an arm with a guard.
-
-When these are mended, this page goes, but for its last part.
-
-## How to test your own
-
-Four oracles are at hand, and each knows something else.
-
-1. **All values.** Take types with few values: `bool`, small enums, pairs, options, lists of up to six elements, and `int` with the numbers that your patterns name and one more. Make patterns at random that fit the type. Write a function that says whether a pattern takes a value: it has five lines, and needs nothing of the checker. Then try every value against every arm. If none is left, your search has to find nothing, and otherwise it has to find something. Read its answer as a pattern again: the values that it takes must be without an arm. Random arms leave a value out nearly always, so go on adding arms for the values that are left, and then take one away again.
-2. **The compiler,** for the types of names and for messages. Hold a list of a hundred patterns against forty types: alone, with a guard, in `Some(...)`, in a tuple, in `match typeof`, and in an `if val`. Most do not fit, and each says which rule has refused it. `gloss build` prints all messages of a package, with their places.
-3. **A program that runs.** Let each arm give its number, and compare it with the first arm that takes the value.
-4. **The tree.** A right search refuses no match in the packages of the library, of the runtime and of the compiler.
-
-The site's check does all four with the pseudocode of these pages: on more than 1,000 matches of the tree, on more than 25,000 made ones against the compiler, and on more than 7,000 with all values. The tree's matches are the same with the exact search and with today's. So none of them leaves a value out, and the compiler could change its search without a change to any program there.
-
-These are easily wrong, and random matches seldom show them:
-
-- a list with patterns that look from both ends, one element longer than the longest pattern,
-- parts that are given by name and in another order, and a variant without its parts, `Rect`,
-- an alternative inside a pattern, `(true | false, x)`,
-- the empty tuple in `Ok(())`,
-- a constant with a small letter at any place where a new name could stand,
-- a match without any arm that counts, since all have guards.
+- **A message can come twice** at one place, since the search looks for the types of arms too, and reports what it finds on the way. For the same reason nothing is said of a wrong type where the search does not come by, in an arm with a guard. A type in an alternative of a `match typeof` is reported at the beginning of the arm.
+- **After `match typeof(x)` with an `x` that has an error** the compiler takes `x` for an `any`, and asks for a `_` arm as well.

@@ -15,7 +15,8 @@ A type from a package `p` is written `p.Shape` where the pseudocode gives `t`, a
 | Name | Text |
 | --- | --- |
 | not exhaustive | `match on ‹1› is not exhaustive: missing case ‹2›` |
-| open enum | `match on ‹1› needs a _ arm: ‹1› is @open, and may gain variants` |
+| open enum | `match on ‹1› needs a _ arm: ‹2› is @open, and may gain variants` |
+| open enum within | `match on ‹1› needs an arm for ‹2›: ‹3› is @open, and may gain variants` |
 | after all | `this arm is never reached: the arm ‹1› before it matches every value` |
 | again | `this arm is never reached: an arm before it matches ‹1›` |
 | no condition | `non-bool ‹1› (type ‹2›) used as an arm's guard` |
@@ -25,6 +26,7 @@ A type from a package `p` is written `p.Shape` where the pseudocode gives `t`, a
 | one type | `typeof(‹1›): ‹2› is not a union, interface or type parameter value` |
 | no type | `‹1› is not a type` |
 | not one of them | `‹1› is not one of the types of ‹2›` |
+| none built so | `‹1› has no type that is ‹2›` |
 | needs arguments | `‹1› needs type arguments: ‹1›<‹2›>` |
 | asks the value | `‹1› is a value, and a union is asked its type first: write if v == ‹1›` |
 | names in an or | `the alternatives of \| bind no names, and these bind ‹1›: write an arm for each` |
@@ -44,6 +46,7 @@ A type from a package `p` is written `p.Shape` where the pseudocode gives `t`, a
 | variant of a struct | `a pattern takes apart an enum, a tuple or a list, and this is a struct, ‹1›: name the value and read its fields` |
 | too many parts | `‹1› holds ‹2›, and the pattern has ‹3›` |
 | both ways | `a payload is matched all in order or all by name: write ‹1›'s other fields by name too` |
+| given twice | `duplicate argument ‹1›` |
 | no parts | `‹1› holds no value, and the pattern names ‹2›` |
 | another case | `write ‹1›, not ‹2›: a field is written as it is declared` |
 | arguments behind | `‹1› has no variant ‹2›‹3›: type arguments go after the enum's name` |

@@ -99,6 +99,7 @@ window.siteIndex = {pages: [
 ["directory-of-tables","directory of tables","","The array by which the first bits of a hash choose one of a map's tables."],
 ["displacement","displacement","","A constant in an instruction that is added to an address."],
 ["doc-comment","doc comment","","The comment directly above a declaration, which documents it."],
+["dominance-frontier","dominance frontier","","The blocks at which the part of a function that a block dominates ends: an edge leads to them from that part,…"],
 ["dominator","dominator","dominates","A block that every way from the entry to another block goes through."],
 ["dominator-tree","dominator tree","","The blocks, each below the nearest one that dominates it."],
 ["duplicate-symbol","duplicate symbol","dupok","A symbol that several packages may define alike, of which the linker keeps one."],

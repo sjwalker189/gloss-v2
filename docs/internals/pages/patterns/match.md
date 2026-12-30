@@ -13,7 +13,7 @@ match s { Circle(r) => {}, Rect(w, h) => {}, }
 
 Then there is a question that no single arm can answer. The function returns an `f64`, whatever `s` is. If a third variant is added to `Shape`, no arm runs for it, and there is nothing to return. So the checker looks for a value that no arm takes, and refuses the match if it finds one.
 
-This chapter has both parts. This page goes through a match from the outside. [The next](names.md) says what a pattern means against a type, and [the third](values.md) what a constant does in it. [The fourth](search.md) has the search for a value without an arm. [The last](today.md) shows where the search of today's compiler is wrong, and how to test your own.
+This chapter has both parts. This page goes through a match from the outside. [The next](names.md) says what a pattern means against a type, and [the third](values.md) what a constant does in it. [The fourth](search.md) has the search for a value without an arm, and how to test your own. [The last](today.md) shows where today's compiler is wrong.
 
 What comes in is [the tree of the match](../exprs/match.md) and the scope around it. What goes out are the types of the new names, a note at each pattern that means a variant or a constant, and messages. The later stage that [[writes the tests => 3.5]] reads the notes and asks nothing again. The pseudocode is written like that of [the chapter on expressions](../operands/modes.md#how-to-read-the-pseudocode), and is run beside the compiler in the same way. Its messages stand there as names. Their texts, and all words that no page of the chapter defines, are on [a page for looking up](../ref/patterns-messages.md).
 
@@ -30,11 +30,16 @@ match(m):
         if a.guard = none]
     w <- uncovered(t, ps)
     if w /= none:
-        error(m, "not exhaustive", t, w)
-    else if openIn(t)
-            and not any(takesAll(p, t)
-                for p in ps):
-        error(m, "open enum", t)
+        n <- w.texts[0]
+        if w.open = none:
+            error(m, "not exhaustive",
+                t, n)
+        else if n = "_":
+            error(m, "open enum", t,
+                w.open)
+        else:
+            error(m, "open enum within",
+                t, n, w.open)
     unreached(t, m.arms)
     for a in m.arms:
         arm(a, s, t)
@@ -54,6 +59,11 @@ isUnion(t):
     return under(t) is Union
         and not param(t)
 
+has(t, a):
+    if a = none: return under(t).hasNil
+    return any(identical(m, a)
+        for m in under(t).members)
+
 guard(g):
     x <- valued(g, basic(Bool))
     if x.mode /= Invalid and
@@ -63,12 +73,12 @@ guard(g):
 ```
 
 1. **The subject** is looked at with no expected type. It is a value that is kept, so a constant gets [its default type](../operands/modes.md#literals): in `match 1 { n => ... }` the name `n` is an `int`.
-2. **All arms together.** `uncovered` gives a value that no arm takes, written as a pattern, or `none`. An arm with a guard is left out, for the guard may be false. `takesAll` says whether a pattern takes every value. Both are on [the page about the search](search.md).
-3. **An enum that is `@open`** in another package may get more variants there. `openIn(t)` is true for such a type. A match on it needs an arm for all others, even if today no value would come to it.
+2. **All arms together.** `uncovered` gives a value that no arm takes, or `none`. An arm with a guard is left out, for the guard may be false. `w.texts[0]` is the value, written as a pattern. Everything about it is on [the page about the search](search.md).
+3. **An enum that is `@open`** in another package may get more variants there. A match on it needs an arm for all others, even if today no value would come to it. If only this arm is missing, `w.open` is the enum, and the message says why.
 4. **Arms that nothing reaches** are reported next.
 5. **Each arm** gets a scope of its own, in the scope around the match. The names of its pattern are entered there, and its guard and its body see them. The next arm does not.
 
-The type of `s` can be a [[union => 2.1]]. Then an arm names one of its types, and `narrow` enters the name `s` again in the scope of the arm, as a `val` of this type. [[2.16]] tells more about names whose type changes. It works for a name only: in `match p.x { int => ... }` the field `p.x` keeps its type.
+`has(t, a)` asks whether the union `t` has the type `a` in it, where `none` stands for `nil`. The type of `s` can be a [[union => 2.1]]. Then an arm names one of its types, and `narrow` enters the name `s` again in the scope of the arm, as a `val` of this type. [[2.16]] tells more about names whose type changes. It works for a name only: in `match p.x { int => ... }` the field `p.x` keeps its type.
 
 The body is a statement or a value, as [the parser has decided](../exprs/match.md#the-arms). A statement is looked at [[like any other => 2.13]]. If the match is a value, the types of its arms are joined to one, which is told in [[2.14]].
 
@@ -121,8 +131,14 @@ typeMatch(m, x):
     null <- false
     for a in m.arms:
         p <- a.pattern
-        ts <- [meantBy(u, p, ms, t)
-            for u in written(p)]
+        ts <- []
+        for q in alternatives([p]):
+            b <- builtIn(q, t)
+            if b /= none: append b to ts
+            else:
+                ts <- ts + [meantBy(u,
+                        q, ms, t)
+                    for u in written(q)]
         if len(ts) = 1 and ts[0] /= none:
             if x is NameExpr:
                 narrow(a, x.name, ts[0])
@@ -154,8 +170,8 @@ typeMatch(m, x):
     if left /= none:
         error(m, "type missing", code(
             m.subject), local(left))
-    else if under(t) is Union
-            and under(t).hasNil
+    else if isUnion(t)
+            and has(t, none)
             and not null:
         error(m, "type missing", code(
             m.subject), "nil")
@@ -187,11 +203,6 @@ anyDeclared(c):
 ```pseudo | The types that an arm names, with none for nil. typeIn(p) is the type that is written at p, or none if it is no type.
 written(p):
     if p is WildcardPat: return []
-    if p is OrPat:
-        ts <- []
-        for q in p.alternatives:
-            ts <- ts + written(q)
-        return ts
     if code(p) = "nil": return [none]
     a <- none
     if p is not LiteralPat:
@@ -208,7 +219,12 @@ written(p):
 
 ```pseudo | What a type that is written in the arm p stands for.
 meantBy(a, p, ms, t):
-    if a = none: return none
+    if a = none:
+        if isUnion(t)
+                and not has(t, none):
+            error(p, "not one of them",
+                "nil", local(t))
+        return none
     if ms /= none:
         u <- first(u for u in ms
             if identical(u, a)
@@ -240,8 +256,8 @@ meantBy(a, p, ms, t):
 - **An interface can hold any number of types**, so an arm `_` has to be there. A constraint with `~int` allows every type that is declared from `int`, and an arm `int` takes the `int` alone.
 - **A name is not enough for the rest.** `other => ...` is no type, and only `_` stands for all others.
 - **A guard** is allowed on a union. Of an interface or a type parameter the later stage makes one single choice by the type, which cannot go on to the next arm when a guard fails.
-- **`nil`** is an arm of its own where the union has it.
-- **A generic type without arguments**, `Tree`, stands for the first type of the union that is a `Tree`. `unfilled(a)` are the type parameters of a generic type that has got no arguments, and `origin(a)` is the generic type of an instance.
+- **`nil`** is an arm of its own where the union has it, and an error where it has not.
+- **A generic type without arguments**, `Tree`, stands for the first type of the union that is a `Tree`. `unfilled(a)` are the type parameters of a generic type that has got no arguments, and `origin(a)` is the generic type of an instance. `List`, `Map` and `Array` have [their own rule](names.md#where-the-value-is-a-union), `builtIn`.
 - **A path** like `p.x` in `typeof(p.x)` gets the arm's type too: [[2.16]].
 
 {{check patterns-says}}

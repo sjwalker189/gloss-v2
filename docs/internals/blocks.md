@@ -329,6 +329,7 @@ is held to is in the last column.
 | `consts-messages` | check | a sample, the message with words in capitals, one text for a word that is there twice, and its place | the checker, with every message about 12,000 made expressions |
 | `consts-faults` | check | an expression, its value by the pages, and what the compiler does wrongly | a program that is compiled and run: it fails when the compiler is corrected |
 | `consts-steps` | fence | constant expressions, one on a line, and the operand of each of their parts | the pages' evaluator, which is held to the checker |
+| `patterns-calls` | check | a tuple of enums or of `bool`, the arms in one of three forms, and how often `unmatched` is called, as it is on the page and without its two short cuts | the pseudocode, run |
 | `patterns-falls` | check | the type of a value, the arms of a match, a value, and what the match gives; with `arm` a last column has what is right, an arm or "refused" | a program with all of them, which is run, and the pages' pseudocode |
 | `patterns-faults` | check | a program, what the compiler says of it, and what is right | the compiler's checker; and the pages' pseudocode, with the changes of `running/patterns/faults.txt` for the second column and without them for the third |
 | `patterns-messages` | check | the names that the pseudocode of 2.15 has for messages, and their texts | the pseudocode uses each; the texts are compared with the compiler's when it is run |
