@@ -100,8 +100,9 @@ The second and the last two are said only of files outside of Gloss's own tree. 
 | `exports` | the names of its `export fn`s | before |
 | `foreignErrors` | what is wrong with the foreign blocks, each with its offset | before |
 | `ambiguous` | names that two imports with `.*` both have, with the two packages | step 3 |
+| `otherCase` | names that an import with `.*` brings, by the other case of the first letter, each with the name as it is declared: for the message about one that is written so | step 3 |
 | `dottedPkgs` | the names of imported packages, for a warning about a variable that hides one | step 3 |
-| `lost` | names that an import of older Gloss would have given | step 3 |
+| `lost` | names that an import would have given whose package is not found, for one mistake is one message | step 3 |
 
 ## What the checker keeps
 

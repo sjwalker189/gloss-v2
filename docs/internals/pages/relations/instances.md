@@ -55,9 +55,11 @@ apply(s, t):
         return Struct(
             fields: vars(s, t.fields))
     if t is Enum:
-        return t with variants: [w with
-            fields: vars(s, w.fields)
-            for w in t.variants]
+        return t with
+            decl: t.decl ?? t,
+            variants: [w with
+                fields: vars(s, w.fields)
+                for w in t.variants]
     if t is Union:
         return t with members: applyAll(
             s, t.members)
@@ -266,13 +268,22 @@ mentions(t):
                 typesOf(t.results))
     if t is Named:
         return anyMentions(t.targs)
+    if t is Struct:
+        return
+            anyMentions(typesOf(t.fields))
+    if t is Interface:
+        return anyMentions(t.embeddeds)
+            or any(mentions(m.sig)
+                for m in t.methods)
+            or any(mentions(x.typ)
+                for x in t.terms)
     return false
 
 anyMentions(ts):
     return any(mentions(t) for t in ts)
 ```
 
-`Struct`, `Enum` and `Interface` give false. A struct without a name whose field has the type `T` is open in truth. This is a fault. The search for instances without end leaves such a type out, and then the compiler itself has no end:
+The structs and interfaces that come here are written in place, between braces, and have no name. They are easily forgotten, for nobody writes them often. But the search for instances without end relies on the answer, and without it the compiler itself has no end with this function:
 
 ```gloss-part
 fn f<T>(x: T, n: int) {
@@ -280,7 +291,7 @@ fn f<T>(x: T, n: int) {
 }
 ```
 
-With `f([x], n - 1)` in its place the checker says "instances without end". With the struct the back end makes one instance after the other and does not end. So go into the fields of a struct, and into the methods, the terms and the embedded types of an interface. An enum always has a name, and never gets here.
+An enum always has a name, and never gets here.
 
 {{check relations-answers mentions}}
 | The type | Answer |
@@ -288,7 +299,7 @@ With `f([x], n - 1)` in its place the checker says "instances without end". With
 | `Pair<int, List<T>>` | yes |
 | `Pair<int, Shape>` | no |
 | `fn(T) int` | yes |
-| `struct { a: T }` | no |
+| `struct { a: T }` | yes |
 
 ## What it costs, and what can wait
 

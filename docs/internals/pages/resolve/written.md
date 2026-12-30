@@ -11,7 +11,7 @@ A type is written with names, brackets and signs, and the tree has a node for ea
 
 The site's check works on outlines like the one above. They hold what the parser read and nothing that it did not.
 
-"Say `undefined` at `t`" means the [message of that name](../ref/declaration-messages.md) at the first byte of `t`. A comment such as `-- fault 7` marks a place where the compiler does otherwise, and is wrong: see [the table of faults](../ref/declaration-faults.md).
+"Say `undefined` at `t`" means the [message of that name](../ref/declaration-messages.md) at the first byte of `t`.
 
 ## Every kind but names
 
@@ -24,7 +24,7 @@ typeOf(t, s):
         o <- Option in the prelude
         return instance(o, [typeOf(T, s)])
     if t is (T), without a comma of its
-            own:                -- fault 7
+            own:
         return typeOf(T, s)
     if t is (T, U, ...):
         return a Tuple of the types of
@@ -81,7 +81,7 @@ nameType(t, s):
             that is a type
         unknown(t)
         return Invalid
-    need(o)                     -- fault 5
+    need(o)
     ps <- the type parameters of o
     n <- how many arguments t has
     if one of ps is a constant one, n > 0,
@@ -97,26 +97,24 @@ nameType(t, s):
         return Invalid
     if n = 0:
         if o is declared without type
-                parameters:    -- fault 10
+                parameters:
             return its type
         say needsArguments at last
         return Invalid
     if o is declared without type
-            parameters:         -- fault 9
+            parameters:
         say notGeneric at last
         return Invalid
     if o is an alias, and o.state is
             constraints:
         say aliasOfItself at last
         return Invalid
-    if o is an alias, and o.state is
-            begun:              -- fault 6
-        if not o.endless:
-            say endlessAlias at o's name
-        o.endless <- true
-        return Invalid
     if n is not len(ps):
         say wrongCount at last
+        return Invalid
+    if o is an alias, and o.state is
+            begun:
+        o.endless <- true
         return Invalid
     gives(t, ps, args)
     ask later: does each argument
@@ -131,7 +129,7 @@ arguments(ps, t, s):
                 ps[i], s)
         else if a is a type:
             append typeOf(a, s)
-        else:                   -- fault 8
+        else:
             say notType at a
             append Invalid
     return them
@@ -141,7 +139,7 @@ arguments(ps, t, s):
 
 A type parameter is a type without parameters of its own, so `T<int>` is `notGeneric`. That a type is *declared* with parameters is seen by the `<` after its name, whether they have been read or not. The names in these messages are the last word of `t` as it is written, also where it is a wrong one: `box<int, int>` for a struct `Box` gives `otherCase`, and then `box takes 1 type argument, not 2`.
 
-What an alias stands for is needed at once, and there are two times when it is not known. While its constraints are read, as in `type A<T Cmp<A<T>>> = ...`, its arguments would be put into nothing. For a struct the same is allowed, because an [[instance]] needs only the record. And while the alias itself is read, as in `type A<T> = List<A<T>>`, it is made of itself. The message about that stands [at the name of the alias](circles.md#aliases), and is given once.
+What an alias stands for is needed at once, and there are two times when it is not known. While its constraints are read, as in `type A<T Cmp<A<T>>> = ...`, its arguments would be put into nothing. For a struct the same is allowed, because an [[instance]] needs only the record. And while the alias itself is read, as in `type A<T> = List<A<T>>`, it is made of itself. That is said when it has been read, [at the name of the alias](circles.md#aliases), and once.
 
 ```pseudo | An instance of the type o.
 instance(o, args):
@@ -171,7 +169,7 @@ findType(t, s):
         if nothing was found:
             -- also if w is in f.two, and
             -- only the prelude or the
-            -- language has it: fault 2
+            -- language has it
             o <- the name of the package
                 that is w but for the case
                 of the first letter

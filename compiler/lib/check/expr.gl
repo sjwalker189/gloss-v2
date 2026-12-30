@@ -14,6 +14,9 @@ import compiler.internal.go.token;
 import compiler.syntax;
 import compiler.types;
 
+// ContextShared says why nothing may point into the context.
+const ContextShared = "tasks and callers share the context, and a function's change of it is undone when it returns: change it by assigning to it";
+
 // maxShift is a count of bits larger than any constant's.
 const maxShift = u64(1 << 17);
 
@@ -29,8 +32,13 @@ impl Checker {
 	fn expr(&self, e: ast.Expr, hint: ?types.Type) Operand {
 		val savedHint = self.hintOf;
 		self.hintOf = hint;
-		val x = self.nilNarrowed(e, self.expr0(e, hint));
+		var x = self.nilNarrowed(e, self.expr0(e, hint));
 		self.hintOf = savedHint;
+		// (A variable or a field whose type is in error, which has been
+		// said: nothing more is said of what is done with it.)
+		if x.typ == types.Invalid && (x.mode == Mode.Variable || x.mode == Mode.Value && x.obj.isNone()) {
+			x = invalid();
+		}
 		self.recordType(e.syntax(), x);
 		if val Call(c) = e {
 			self.callEffects(c);
@@ -110,6 +118,9 @@ impl Checker {
 				return invalid();
 			},
 			_ => {
+				if self.noOperand(x, e) { // (A name of several functions.)
+					return invalid();
+				}
 				// A generic function is a value once it has its type
 				// arguments: written (id<int>), or those of the function
 				// type expected here. With no type expected there are
@@ -214,7 +225,11 @@ impl Checker {
 		val isInt = kind == syntax.TokenKind.Int;
 		val v = constant.makeFromLiteral(strings.replaceAll(text, "_", ""), if isInt { token.INT } else { token.FLOAT }, 0);
 		if v.kind() == constant.Unknown {
-			self.errorOnce(at, `${text} is a larger number than the compiler keeps`);
+			// (Too near to 0, if its power is negative: the digits before
+			// it are too few to matter.)
+			val low = strings.toLower(text);
+			val small = strings.contains(low, "e-") || strings.contains(low, "p-");
+			self.errorOnce(at, `${text} is ${if small { "nearer to 0" } else { "a larger number" }} than the compiler keeps`);
 			return invalid();
 		}
 		return constantOf(if isInt { types.UntypedInt } else { types.UntypedFloat }, v);
@@ -282,7 +297,10 @@ impl Checker {
 			self.errorTok(t, "cannot use _ as a value");
 			return invalid();
 		}
-		if val Some((sc, o)) = self.scope.lookupParent(name) {
+		if val Some((sc, o)) = self.visible(self.scope, name) {
+			if self.twoGlobs(t, sc) {
+				return invalid();
+			}
 			if sc == types.universeScope() && !self.removedOk(t) {
 				return invalid();
 			}
@@ -313,7 +331,7 @@ impl Checker {
 			// the prelude's by its Go name, in a package that keeps
 			// Go's names.
 			if !self.isLocalScope(sc) && 'A' <= name[0] && name[0] <= 'Z' && self.goNamed {
-				if val Some(po) = self.pkg.scope.lookup(flipCase(name)) {
+				if val Some(po) = self.pkg.scope.lookup(types.flipCase(name)) {
 					if po.isPub() {
 						return self.objOperand(po, t);
 					}
@@ -353,7 +371,7 @@ impl Checker {
 		// letter: New for pub fn new, pp for struct Pp. The packages that
 		// keep Go's names look theirs up either way; in the others it is
 		// an error that gives the name as declared.
-		if val Some(o) = self.pkg.scope.lookup(flipCase(name)) {
+		if val Some(o) = self.pkg.scope.lookup(types.flipCase(name)) {
 			self.nameSpelled(t, o);
 			return self.objOperand(o, t);
 		}
@@ -442,19 +460,15 @@ impl Checker {
 				}
 				// A type of the package not resolved yet (T() in a constant
 				// declared before T): now.
-				if val n, isNamed = o.objType().(*types.Named); isNamed && isNone(n.under) && !self.typesDone[o] {
-					if val Some(info) = self.decls.get(o.name) {
-						val savedFile = self.file;
-						self.resolveTypeObj(o, info);
-						self.file = savedFile;
-					}
+				if !self.resolved {
+					self.needWhole(o.objType(), &{});
 				}
 				// List, Map, Array: the built-in types (the prelude's List and
 				// Map only declare their methods).
 				if types.isCollectionName(o) {
 					return typeOperand(must(types.universeScope().lookup(o.name)).objType());
 				}
-				return typeOperand(o.objType());
+				return typeOperand(sameGeneric(o.objType()));
 			}
 			*types.Func => {
 				return Operand(mode: Mode.Value, typ: o.sig, val: None, obj: Some<types.Object>(o), readonly: true, inParam: false);
@@ -480,8 +494,12 @@ impl Checker {
 		// (a, b) where a struct is expected constructs it.
 		if val Some(h) = hint {
 			if val st, ok = h.underlying().(*types.Struct); ok && len(st.fields) == len(els) {
+				if self.closedHere(t.syntax(), h, els.map(en => must(ast.expr(en))).collect()) {
+					return value(h);
+				}
 				for i, en in els {
 					val e = must(ast.expr(en));
+					self.fieldOfOurs(en, st.fields[i], h);
 					val x = self.valueExpr(e, Some(st.fields[i].typ));
 					self.assign(x, st.fields[i].typ, en, "struct value");
 				}
@@ -605,9 +623,7 @@ impl Checker {
 			if val Some(t) = elem {
 				self.assign(x, t, e.syntax(), "list element");
 			} else if val Some(t) = first {
-				if types.isUntyped(x.typ) {
-					self.assign(x, t, e.syntax(), "list element");
-				}
+				self.assign(x, t, e.syntax(), "list element");
 			} else {
 				if !types.isUntyped(x.typ) {
 					first = Some(x.typ);
@@ -763,6 +779,10 @@ impl Checker {
 					self.error(e.syntax(), `cannot take the address of ${e.syntax().text()}: ${why}`);
 					return invalid();
 				}
+				if self.contextPart(e) {
+					self.error(e.syntax(), `cannot take the address of ${e.syntax().text()}: ${ContextShared}`);
+					return invalid();
+				}
 				// (The val a constant stands for is a variable if the function
 				// takes its address, unless that is in an arm whose pattern
 				// tests the constant.)
@@ -835,7 +855,7 @@ impl Checker {
 					return invalid();
 				}
 				val bits = o.kind() != syntax.TokenKind.Minus && o.kind() != syntax.TokenKind.Plus;
-				if bits && !basicOf(x.typ).map(b => b.isInteger()).unwrap(false) {
+				if bits && !isInteger(x.typ) {
 					self.errorTok(o, `operator ${o.text()} needs an integer, not ${x.typ.string()}`);
 					return invalid();
 				}
@@ -854,10 +874,37 @@ impl Checker {
 		return self.unsupported(p.syntax(), `the prefix operator ${o.text()}`);
 	}
 
+	// shiftedFraction reports x, written at at, if it is a shift of an
+	// untyped constant by a variable, 1 << n, that would have to be a
+	// value of t, a floating-point type: the constant shifted would be
+	// one of t, and no fraction is shifted.
+	fn shiftedFraction(&self, x: Operand, t: types.Type, at: cst.Node) bool {
+		if x.mode != Mode.Value || x.val.isSome() || x.typ != types.UntypedInt {
+			return false;
+		}
+		if val b, ok = t.underlying().(*types.Basic); ok && b.isFloat() {
+			val shift = bareExpr(at);
+			val name = types.defaultType(t).string();
+			var write = "";
+			if val Some(ast.Expr.Binary(b)) = ast.expr(shift) {
+				if val (Some(l), Some(o), Some(r)) = (b.lhs(), b.op(), b.rhs()) {
+					write = `: write ${name}(int(${strings.trimSpace(bareExpr(l.syntax()).text())}) ${o.text()} ${strings.trimSpace(r.syntax().text())})`;
+				}
+			}
+			self.error(at, `${strings.trimSpace(shift.text())} can't have the type ${name}: only whole numbers are shifted${write}`);
+			return true;
+		}
+		return false;
+	}
+
 	// typedConstant returns the constant v of type t, reporting at node a
 	// typed integer constant that overflows t (0 - u64(1)): a value of
 	// type t then, so nothing else is reported.
 	fn typedConstant(&self, t: types.Type, v: constant.Value, node: cst.Node) Operand {
+		if v != nil && v.kind() == constant.Unknown {
+			self.error(node, `${strings.trimSpace(node.text())} is a larger number than the compiler keeps`);
+			return invalid();
+		}
 		if v != nil && (v.kind() == constant.Int || v.kind() == constant.Float) {
 			if val Some(bt) = basicOf(t) {
 				if bt.isFloat() && !bt.isUntyped() {
@@ -952,8 +999,9 @@ impl Checker {
 			return self.compared(x0, y0, o, kind);
 		}
 		val x = self.valueExpr(l, lh);
-		// The right operand is expected to have the left's type.
-		var rh = hint;
+		// The right operand is expected to have the left's type. (What is
+		// expected of a comparison is nothing to its operands.)
+		var rh = lh;
 		if !types.isUntyped(x.typ) && x.isValid() {
 			rh = Some(x.typ);
 		}
@@ -997,6 +1045,9 @@ impl Checker {
 		}
 		if comparison && isNilType(x.typ) && isNilType(y.typ) {
 			self.errorTok(o, `operator ${o.text()} not defined on nil: neither side says what type it is of`);
+			return invalid();
+		}
+		if self.shiftedFraction(x, y.typ, l.syntax()) || self.shiftedFraction(y, x.typ, r.syntax()) {
 			return invalid();
 		}
 		if comparison {
@@ -1139,6 +1190,10 @@ impl Checker {
 			if val u, ok = m.underlying().(*types.Union); ok {
 				if val Some(i) = constMember(u, x.typ, v) {
 					b = basicOf(u.members[i]);
+				} else if basicOf(types.defaultType(x.typ)).map(d => fits(v, d).isOk()).unwrap(false) {
+					// (One too large for its own type is said to be that.)
+					self.errorTok(o, `mismatched types ${x.typ.string()} and ${t.string()}: none of its types can hold ${v.string()}`);
+					return false;
 				}
 			}
 			if val Some(b) = b ?? basicOf(types.defaultType(x.typ)) {
@@ -1222,9 +1277,13 @@ impl Checker {
 		if val None = base {
 			return invalid();
 		}
+		// (What is called in x.fs[0]() is the element, not x.fs.)
+		val calleeHere = self.inCallee;
+		self.inCallee = false;
 		val x = self.expr(must(base), None);
-		if !x.isValid() {
-			return x;
+		self.inCallee = calleeHere;
+		if !x.isValid() || self.noOperand(x, must(base)) || x.typ == types.Invalid {
+			return invalid(); // (reported)
 		}
 		if x.mode == Mode.TypeExpr {
 			self.error(i.syntax(), "Gloss writes type arguments in <>");
@@ -1345,8 +1404,8 @@ impl Checker {
 			self.error(s.syntax(), `${strings.trimSpace(s.syntax().text())} does not say where the slice ends: write x[lo:hi:max]`);
 			return invalid();
 		}
-		if !x.isValid() {
-			return x;
+		if !x.isValid() || x.typ == types.Invalid {
+			return invalid(); // (reported)
 		}
 		if val Some(m) = s.max() {
 			if isString(x.typ) {
@@ -1420,8 +1479,8 @@ impl Checker {
 		self.inCallee = false;
 		var x = self.expr(must(base), None);
 		self.inCallee = calleeHere;
-		if !x.isValid() {
-			return x;
+		if !x.isValid() || x.mode != Mode.PkgMode && (self.noOperand(x, must(base)) || x.typ == types.Invalid) {
+			return invalid(); // (reported)
 		}
 		// (1 << 70).toString(): a constant's method is its default
 		// type's, which it must fit.
@@ -1449,7 +1508,7 @@ impl Checker {
 					}
 				}
 				if r.isValid() && !calleeHere {
-					if val MethodSel(_, _) = types.lookup(elem, name) {
+					if val MethodSel(_, _) = types.chosen(elem, name, false) {
 						// (x?.m alone would be a function that may not be
 						// there; the unit's writer has none.)
 						self.errorTok(t, `?. calls a method or reads a field, and ${name} is a method that isn't called: write ?.${name}(...), or .map(v => v.${name})`);
@@ -1489,6 +1548,9 @@ impl Checker {
 			}
 		}
 		if x.mode == Mode.TypeExpr {
+			if self.aliasArgs(must(base).syntax(), x.typ) {
+				return invalid();
+			}
 			// i8.Max, f64.SmallestNonzero: a numeric type's constants.
 			if val b, ok = types.unalias(x.typ).(*types.Basic); ok {
 				if val Some(v) = basicConst(b, name) {
@@ -1562,33 +1624,7 @@ impl Checker {
 				return invalid();
 			}
 		}
-		var sel = types.lookup(x.typ, name);
-		// x.next() calls the method next even beside a private field next.
-		if self.inCallee {
-			if val FieldSel(f, vp) = sel {
-				if val Some(m) = types.methodOf(x.typ, name) {
-					val _, isFn = f.typ.underlying().(*types.Signature);
-					if m.pub_ && !f.pub_ || !isFn {
-						sel = types.Selection.MethodSel(m, vp);
-					}
-				}
-			}
-		}
-		// A field and a method may share a name: x.next is the field,
-		// x.next() calls the method. (Names that differ in case are
-		// different names: beside a field count, x.Count is the method
-		// Count, which is what is written.)
-		if val MethodSel(m, _) = sel {
-			if !self.inCallee {
-				if val st, ok = derefStruct(x.typ).(*types.Struct); ok {
-					if val Some(fld) = st.field(name) {
-						if fld.name == name || m.name != name {
-							sel = types.Selection.FieldSel(fld, types.isPointer(x.typ));
-						}
-					}
-				}
-			}
-		}
+		var sel = types.chosen(x.typ, name, self.inCallee);
 		if val NoSel = sel {
 			// A slice or map value has the methods of the prelude's List
 			// and Map: [1, 2].map(f).
@@ -1656,6 +1692,9 @@ impl Checker {
 				return Operand(mode: Mode.Value, typ: m.sig, val: None, obj: Some<types.Object>(m), readonly: true, inParam: false);
 			},
 			NoSel => {
+				if val p, ok = types.unalias(x.typ).(*types.Pointer); ok && types.unalias(p.elem) == types.Invalid {
+					return invalid(); // (reported)
+				}
 				// An extension method of x's type.
 				if val Some(op) = self.extensionSel(f, x, t, name) {
 					return op;
@@ -1689,6 +1728,24 @@ impl Checker {
 		}
 	}
 
+	// aliasArgs reports a generic alias t named at at without type
+	// arguments where its own type is wanted: nothing infers them. (List,
+	// Map and Array have errors of their own.)
+	fn aliasArgs(&self, at: cst.Node, t: types.Type) bool {
+		if val al, ok = t.(*types.Alias); ok && len(al.tparams) > 0 && !types.isCollectionName(al.obj) {
+			self.needsArgs(at, strings.trimSpace(at.text()), al);
+			return true;
+		}
+		return false;
+	}
+
+	// needsArgs reports the generic alias al named, as name, without the
+	// type arguments it needs at at.
+	fn needsArgs(&self, at: cst.Node, name: string, al: *types.Alias) {
+		val params = if al.obj.name == "Array" { "T, N" } else { strings.join(al.tparams.map(tp => tp.obj.name).collect(), ", ") };
+		self.error(at, `${name} needs type arguments: ${name}<${params}>`);
+	}
+
 	// notVariable reports whether a receiver isn't a variable a mut fn
 	// could change: a call's result, a map's element.
 	fn notVariable(&self, base: ast.Expr, x: Operand) bool {
@@ -1713,9 +1770,48 @@ impl Checker {
 			PkgMode => self.error(e.syntax(), `use of package ${text} without a selector`),
 			BuiltinMode => self.error(e.syntax(), `${text} must be called`),
 			NoValue => self.error(e.syntax(), `${text} has no value`),
-			_ => return false,
+			_ => {
+				if val Some(o) = x.obj {
+					if val _, isSet = o.(*types.OverloadSet); isSet {
+						self.error(e.syntax(), `${text} must be called`);
+						return true;
+					}
+				}
+				return false;
+			},
 		}
 		return true;
+	}
+
+	// contextPart reports whether e is the task's context, or a field or
+	// an element of it reached without a pointer.
+	fn contextPart(&self, e: ast.Expr) bool {
+		return match e {
+			Name(n) => if val Some((_, o)) = n.name().andThen(t => self.scope.lookupParent(t.text())) {
+				if val v, ok = o.(*types.Var); ok {
+					v.name == "context" && v.pkg.map(p => p.path == types.Prelude).unwrap(false)
+				} else {
+					false
+				}
+			} else {
+				false
+			},
+			Paren(p) => p.inner().map(x => self.contextPart(x)).unwrap(false),
+			Field(f) => f.base().map(b => self.contextBase(b)).unwrap(false),
+			Index(i) => i.base().map(b => self.contextBase(b)).unwrap(false),
+			_ => false,
+		};
+	}
+
+	// contextBase is contextPart for e, of which a field or an element is
+	// wanted: what a pointer, a list or a map leads to is no part.
+	fn contextBase(&self, e: ast.Expr) bool {
+		if val Some(t) = self.typeOf_(e) {
+			if types.isPointer(t) || isSliceType(t) || isMapType(t) {
+				return false;
+			}
+		}
+		return self.contextPart(e);
 	}
 
 	// localConst returns the name of the val of a constant e is.
@@ -1872,7 +1968,7 @@ impl Checker {
 	fn variantAt(&self, n: cst.Node, enumType: types.Type, v: *types.Variant) Operand {
 		if val Some(p) = self.opaqueOf(enumType) {
 			self.error(n, self.opaqueMsg(enumType, p, `its variant ${v.name} can't be named here`));
-			return value(enumType);
+			return if self.inCallee { invalid() } else { value(enumType) };
 		}
 		val x = self.variantValue(enumType, v);
 		if x.isValid() {
@@ -1882,6 +1978,11 @@ impl Checker {
 				self.error(n, variantNoFunc(n));
 				return invalid();
 			}
+			// (With a payload the call's arguments may say it.)
+			if val gn, ok = types.unalias(enumType).(*types.Named); ok && len(gn.tparams) > 0 && len(gn.targs) == 0 && v.kind == types.VariantKind.Unit && self.isOpen(x.typ) && !self.openHint() {
+				self.error(n, `nothing here says what ${gn.tparams[0].obj.name} is: write the type arguments, ${gn.obj.qualifiedName()}<...>.${v.name}`);
+				return invalid();
+			}
 			var et = x.typ;
 			if val sig, ok = x.typ.(*types.Signature); ok && len(sig.results) == 1 {
 				et = sig.results[0].typ;
@@ -1889,6 +1990,12 @@ impl Checker {
 			self.recordVariant(n, et, v);
 		}
 		return x;
+	}
+
+	// openHint reports whether what is expected here is still to be
+	// inferred.
+	fn openHint(&self) bool {
+		return self.hintOf.map(h => self.isOpen(h)).unwrap(false);
 	}
 
 	// variantValue is the operand T.V: a value of a unit variant, or the
@@ -1928,6 +2035,25 @@ impl Checker {
 	}
 }
 
+// sameGeneric is the generic type that t, a generic alias named without
+// type arguments, is another name for: Box for type Same<T> = Box<T>. Any
+// other type is itself.
+fn sameGeneric(t: types.Type) types.Type {
+	if val al, ok = t.(*types.Alias); ok && len(al.tparams) > 0 {
+		if val n, ok = types.unalias(al.rhs).(*types.Named); ok && len(n.targs) == len(al.tparams) {
+			if val Some(g) = n.origin {
+				for i, tp in al.tparams {
+					if n.targs[i] != types.Type(tp) || !types.identical(tp.constraint, g.tparams[i].constraint) {
+						return t;
+					}
+				}
+				return g;
+			}
+		}
+	}
+	return t;
+}
+
 fn basicOf(t: types.Type) ?*types.Basic {
 	if val b, ok = t.underlying().(*types.Basic); ok {
 		return Some(b);
@@ -1941,6 +2067,26 @@ fn basicOf(t: types.Type) ?*types.Basic {
 		}
 	}
 	return None;
+}
+
+// basicsOf returns the basic types a value of type t may be: t's own, or
+// those of a type parameter, if they are all basic. None: t is of
+// another kind.
+fn basicsOf(t: types.Type) List<*types.Basic> {
+	if val b, ok = t.underlying().(*types.Basic); ok {
+		return [b];
+	}
+	var out: List<*types.Basic> = [];
+	if val tp, ok = types.unalias(t).(*types.TypeParam); ok {
+		for m in setMembers(tp.constraint) {
+			if val b, ok = m.underlying().(*types.Basic); ok {
+				out.push(b);
+			} else {
+				return [];
+			}
+		}
+	}
+	return out;
 }
 
 fn isBasicType(t: types.Type) bool {

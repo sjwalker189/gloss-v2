@@ -709,6 +709,77 @@ it says; each is an error now, or does what docs/reference.md says.
   An arrow function that ends in a call of several results is one that
   gives a tuple, where one value is expected: `xs.map(s => s.cut("=")
   .unwrap(("", "")))` was a list of the first result alone.
+- **Names that clash.** Two lists that name two things, `import
+  std.math.{max}; import std.slices.{max};`, took the first. A name that
+  two `.*` imports export was the language's or the prelude's of that name,
+  if there is one. `import std.ui.gui.*` brought `Blue` as `blue` too, which
+  `gui.blue` never was: write `Blue`. The prelude's private types (`IntType`,
+  `Text`) could be named. Two type parameters, two types of one block, a
+  result and a parameter, `self` and a parameter, a parameter and a type
+  parameter, and a field and a method that are both `pub`, or both not, can
+  no longer have one name: one of them was lost without a word.
+- **`fn main` has no parameters and no result.** `fn main(a: int) int`
+  was compiled, and `a` was whatever was there.
+- **Constraints are compared by the types they list.** A function whose `N`
+  may be an `int` or an `f64` could call one that wants a string or a
+  bool. `nil` was a value of a type parameter that may be an `int` (0).
+  `interface I { Point; }` allowed every type as a constraint. A constraint
+  that lists its own parameter, `<T int | T>`, stopped the compiler.
+- **Type arguments and unions.** `int<3>`, `Box<int, 3>` for a `Box` of one
+  parameter, `any<int>`, `nil | nil` and `~int | nil` are errors; the part
+  that means nothing was dropped.
+- **Declarations with too many values,** `const A = 1, 2;`, or with too few
+  for several names, are errors.
+- **Constants.** `-9223372036854775808 / -1` was the negative number again,
+  `string(4294967361)` was `"A"`, and `-(-u16(255.0))` was 255. The first is
+  9223372036854775808, which no `int` holds, the second `"\uFFFD"` and the
+  third an error. A result beyond 2^(2^31) was no error. `1.5 * (1 << n)`
+  is an error of the checker: write `1.5 * f64(int(1) << n)`.
+- **`impl Vec<3>`** of a `Vec<N const int>` of the package gave its methods
+  to every `Vec`.
+- **A cycle of package variables** was not reported if the package had a
+  warning, and one of them was read before it was set.
+- New: right programs that were refused, some only with certain names of
+  types. `struct A { v: Vec<3> }` before a `struct Vec<N const int>`;
+  `struct S { a: ?*Z } type Z S;`; `struct S { e: E } enum E { Leaf,
+  Node(S) }`; generic types that hold instances of each other; `impl<T>
+  Box<T>` in a package that has a type `T`; `f32` constants just below the
+  limit; `x?.size()` of a type with a private field `size` and a `pub`
+  method `size()`, or a `pub` field and a private method; and a
+  `~Option<int>` constraint.
+- `int | int` is `int`, and no type of its own.
+- **The elements of a list agree.** `[n, r]` of an `int` and an `f64` made a
+  `List<int>`, with 2.7 as 2, and a string and an `int` 65 gave `"A"`. Convert
+  one, `[f64(n), r]`, or say what the list is of, `List<any>`.
+- **A field left out of a struct value has its default value**, however the
+  value is written. `{f: 1}`, `T(...v)` and a struct declared in a function
+  gave it the zero value of its type. A field without a zero value, `at:
+  *int`, has to be given in `{...}` too, as in `T(...)`.
+- **A constant of a type parameter** fits each type it may be. `300` was taken
+  for `T ~u16 | ~u8`, and `T(7) / T(2)` was worked out once for all types.
+- **Private fields and opaque types** are closed to a tuple and to `{...}` as
+  they are to `T(...)`: `val t: time.Instant = (1, 2)` is an error.
+- **A constant that a pattern names in a method** is compared as elsewhere.
+  `K => ...`, with `K = 300`, matched the `u8` 44.
+- **The context** is changed for the function by `context.x++` and `context.x,
+  y = a, b` too, and nothing may point into it. They changed what the callers
+  and other tasks have.
+- **A template** keeps a `}` at the start of a piece, and a `\${` at the end:
+  `` `}a${x}` `` lost the first.
+- **An extension method, or a static function, of a name that the type has**
+  for a method is an error wherever it stands. Below the type's own it was
+  refused, and above it never called.
+- **Declarations of `_`** are checked: `fn _() { ... }` and `struct _ { ... }`
+  could say anything. So is the text of `@deprecated`, which is a string and
+  no template.
+- New: right programs that were refused or stopped the compiler. A guard may
+  have a `?`, an `if`, a `match` or a block, and a function that uses the
+  names of the pattern; so may a default value. `if 2 == match k { ... }`;
+  `b.items[0]()` beside a method `items`; a pointer field with a default;
+  `type J I;` with the default methods of `I`; one package imported under two
+  names; `Some<int>` and `Option<int>.Some` as values, `Option.None` where an
+  option is expected, and `~x`. `type Same<T> = Box<T>` is `Box` in
+  `Same.of(1)` too.
 
 ## 14. A field's name in JSON is the name it is declared with (by hand)
 

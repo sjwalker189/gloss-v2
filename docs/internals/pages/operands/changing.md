@@ -78,6 +78,9 @@ reason(e):
         o <- findName(root(e))
     if o is Var and isParam(o):
         if o.name = "self":
+            if under(o.typ) is Pointer:
+                return say(
+                    "self, a pointer")
             return say("self as it is")
         return say("a parameter", o.name)
     if o is Const or o is Var
@@ -214,6 +217,8 @@ address(e, hint):
     if why /= none:
         return error(v, "no address", v,
             why)
+    if ofContext(v):
+        return error(v, "shared", v)
     k <- localConstant(v)
         ?? inConstant(v)
     if k /= none:
@@ -238,6 +243,28 @@ localConstant(e):
     return none
 ```
 
+```pseudo | Whether e is the context of the task, or a part of it that is reached without a pointer.
+ofContext(e):
+    if e is ParenExpr:
+        return ofContext(e.inner)
+    if e is NameExpr:
+        o <- findName(e)
+        return o is Var
+            and o.name = "context"
+            and o.pkg /= none
+            and o.pkg.path
+                = "gloss/prelude"
+    if e is FieldExpr and e.base /= none
+            or e is IndexExpr:
+        return under(typed(e.base))
+            is not Pointer, Slice
+                or MapType
+            and ofContext(e.base)
+    return false
+```
+
+`context` looks like a variable, and [is none](../package/hooks.md#the-context): the record behind it belongs to the callers too, and to other tasks. An assignment makes a new one. A pointer into it would get around that. No type of its parts has a method with `&self`. A program can [add one](../methods/extension.md#the-call), and then a call of it is refused for the same reason.
+
 What stands after `&` need not be in memory yet. `&Point(x: 1, y: 2)` puts a new struct there, and so do `&5` and `&double(1)`. Only a field or an element has to be in a place that lasts, for a copy of it would be surprising. The type is the default one, `*int` for `&5`.
 
 A parameter may be pointed to, and changed through the pointer. It is the function's own copy.
@@ -253,6 +280,7 @@ A parameter may be pointed to, and changed through the pointer. It is the functi
 | `_ = &Limit;` | `cannot take the address of Limit: Limit is a constant: point to a variable that has its value (var v = Limit; then &v)` |
 | `_ = &Home.at;` | `cannot take the address of Home.at: Home is a constant, and a pointer to it could change it` |
 | `_ = &pens["a"].ink;` | `cannot take the address of pens["a"].ink: pens["a"] is a map's value, not a variable: change a copy of it, and store that in the map` |
+| `_ = &context.deadline;` | `cannot take the address of context.deadline: tasks and callers share the context, and a function's change of it is undone when it returns: change it by assigning to it` |
 | `_ = &nil;` | `nothing here says what type this nil is of: write the type` |
 
 ## A constant that is pointed to
@@ -385,7 +413,7 @@ The two wordings are for methods of the prelude, `xs.push(1)`, and all others. `
 | `xs.push(1);` | `cannot call &self method push on xs: parameter xs is immutable` |
 | `val ys = [1]; ys.push(2);` | accepted |
 
-In a method with `self` the receiver is a parameter like others. With `&self` it is a pointer, so `self.ink = 9` goes through it, and only `self` itself cannot be replaced.
+In a method with `self` the receiver is a parameter like others. With `&self` it is a pointer, so `self.ink = 9` goes through it, and `*self = p` replaces the whole. Only `self` itself stays what it is, and the message about `self = p` says so.
 
 ## Why parameters do not change
 

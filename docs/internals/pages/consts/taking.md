@@ -51,9 +51,7 @@ fits(v, u):
         if nearest f64 of v is too large:
             return "V overflows f64"
     if u is f32:
-        x <- nearest f64 of v
-        if x is too large, or
-           nearest f32 of x is too large:
+        if nearest f32 of v is too large:
             return "V overflows f32"
 ```
 
@@ -61,13 +59,14 @@ How `V` is written is said with [the messages](messages.md#how-a-value-is-writte
 
 A value that is not exact in an `f64` fits it. `0.1` fits, and so does `1e-400`, which becomes 0. Only what is too large is refused.
 
-**The f32 is asked by way of the f64.** The value is rounded twice, and that can go wrong. The limit is 2^128 - 2^103, half a step above `f32.Max`, and one less than it is still nearer to `f32.Max`. But the `f64` nearest to that number is the limit itself, and the limit is refused. So numbers in a small range just below it are refused too, though they could be rounded to `f32.Max`. The compiler does this, and whoever compares messages has to do it also. The number that a program gets is [rounded once](declared.md#where-the-rounding-happens).
+**Do not ask the f32 by way of the f64.** The value would be rounded twice, and that can go wrong. The limit is 2^128 - 2^103, half a step above `f32.Max`, and one less than it is still nearer to `f32.Max`. But the `f64` nearest to that number is the limit itself, and the limit is refused. The number that a program gets is [rounded once](declared.md#where-the-rounding-happens) too.
 
 {{check consts-gives}}
 | Expression | Type | Value |
 |---|---|---|
 | `f32(340282356779733642748073463979561713663)` | f32 | `340282356779733642748073463979561713663` |
-| `f32(340282356779733661637539395458142568447)` | refused | `cannot convert 340282356779733661637539395458142568447 to f32: overflows f32` |
+| `f32(340282356779733661637539395458142568447)` | f32 | `340282356779733661637539395458142568447` |
+| `f32(340282356779733661637539395458142568448)` | refused | `cannot convert 340282356779733661637539395458142568448 to f32: overflows f32` |
 | `f32(3.4028235e38)` | f32 | `340282350000000000000000000000000000000` |
 | `f64(1e-400) == 0` | untyped bool | `false` |
 | `u8(255.0)` | u8 | `255` |

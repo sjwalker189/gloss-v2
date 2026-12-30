@@ -75,7 +75,7 @@ The pseudocode of this chapter is a program, and the site's check runs it beside
 
 `error(at, "name", ...)` gives a message at the beginning of the node or token `at`, and returns the invalid operand. The name in quotes is a row of [the table of messages](messages.md#the-messages), and what follows fills its holes. After `error` without `return` the checking goes on. `say("name", ...)` gives such a text back without reporting it.
 
-The pseudocode does what is right. In some places the compiler does something else. The text says so there, and [the last page](messages.md#what-the-compiler-does-wrongly) has them all together.
+The pseudocode does what is right. In one place the compiler does something else. The text says so there, and so does [the last page](messages.md#what-the-compiler-does-wrongly).
 
 ## Down and up
 
@@ -90,6 +90,11 @@ check(e, hint, called):
     if x.mode = Invalid: return x
     p <- narrowed(e)
     if p /= none: x <- x with type: p
+    if x.type = basic(Invalid)
+            and (x.mode = Variable
+                or x.mode = Value
+                and x.object = none):
+        return invalid()
     note(e, x)
     return x
 ```
@@ -107,7 +112,7 @@ check(e, hint, called):
 
 `near` is a parameter of the type `?*Pen`, and [below](#where-a-value-is-needed) are the declarations of all examples.
 
-`note` writes the operand into the table that later stages read, by the node. An invalid one leaves no entry.
+`note` writes the operand into the table that later stages read, by the node. An invalid one leaves no entry. A variable, a field or a result whose type is in error is invalid too: its declaration has been reported, and nothing more is said of what is done with it.
 
 `called` matters in two places. A struct may have a field and a method of one name, and `x.count()` means the method. And `Circle` alone is no value, while `Circle(1.0)` is one. It holds for the node directly under the call, and not for what is inside it.
 
@@ -220,8 +225,11 @@ noOperand(x, e):
         error(e, "not called", e)
     if x.mode = NoValue:
         error(e, "no value", e)
-    return x.mode in [PkgMode,
-        BuiltinMode, NoValue]
+    if x.object is OverloadSet:
+        error(e, "not called", e)
+    return x.object is OverloadSet
+        or x.mode in [PkgMode,
+            BuiltinMode, NoValue]
 ```
 
 A generic function has no type until its parameters are known, so it can be used as a value only where a function type is expected, which gives them.
@@ -310,7 +318,8 @@ meant(o):
             x <- typeOperand(universe(
                 o.name).typ)
         else:
-            x <- typeOperand(o.typ)
+            x <- typeOperand(generic(
+                o.typ))
     else if o is Func:
         x <- function(o)
     else if o is Builtin:
@@ -328,9 +337,32 @@ typeOperand(t):
         type: t)
 ```
 
+```pseudo | A generic alias without its arguments that only gives a type another name, type Same<T> = Box<T>, is that type.
+generic(t):
+    if t is not Alias or t.tparams = []:
+        return t
+    n <- unalias(t)
+    if n is not Named
+            or n.origin = none
+            or len(n.targs)
+                /= len(t.tparams):
+        return t
+    for i from 0 to len(n.targs) - 1:
+        p <- t.tparams[i]
+        q <- n.origin.tparams[i]
+        if n.targs[i] /= p
+                or not identical(
+                    p.constraint,
+                    q.constraint):
+            return t
+    return n.origin
+```
+
+`Same.of(1)` is therefore `Box.of(1)`, and [[the call finds the argument => 2.12]]. The prelude's `Option` is such an alias, of the one in `internal/core`. An alias that says more, as `type Counted<T> = Pair<T, int>`, needs its arguments, and [the dot](parts.md#after-a-type) asks for them.
+
 A variable that is declared with `val` is a `Variable` too, but a `readonly` one: its address may be taken and its fields may change. A parameter is `inParam` besides, and so is a [[computed constant => 2.9]], which is a variable to the rest of the compiler and has the mark `fixed`. `isParam` asks a set that the checker fills as it enters the parameters of a function and `self`.
 
-A `Const` keeps the type that its declaration gave it, which is an untyped one for `const Limit = 100`. A type parameter `N const int` stands for a number, so its name is a value and no type. The last line of the chain is for a name of several functions, which only a call can use.
+A `Const` keeps the type that its declaration gave it, which is an untyped one for `const Limit = 100`. A type parameter `N const int` stands for a number, so its name is a value and no type. The last line of the chain is for a name of several functions, an `OverloadSet`, which only a call can use: `noOperand` refuses it everywhere else.
 
 A function name is a `Value`. `f = g` is refused by that alone.
 

@@ -171,14 +171,14 @@ So nothing may take a text for the type itself. Where the checker needs to know 
 
 ## Messages leave the package out
 
-In a package `kit` a message like "no arm for kit.Point" would be odd, as the programmer has written `Point`. So some messages take the text and delete every occurrence of the package's name with a dot after it. That is wrong, for the deletion does not look at where a name begins. In a package `e` the text `time.Duration` has an `e.` in it:
+In a package `kit` a message like "no arm for kit.Point" would be odd, as the programmer has written `Point`. So some messages take the text and delete the package's name with the dot after it, wherever such a name *begins*. In a package `e` the text `time.Duration` has an `e.` in it that has to stay: before it stands a letter.
 
 {{check types-finds}}
 | Program | Name | What the compiler says |
 | --- | --- | --- |
-| `package e; import std.time; fn f(u: int \| time.Duration) { match typeof(u) { int => {} } }` | `u` | refused: `missing case timDuration` |
+| `package e; import std.time; fn f(u: int \| time.Duration) { match typeof(u) { int => {} } }` | `u` | refused: `missing case time.Duration` |
 
-A rebuild should pass the package to `text`, and leave out the prefix there, where the name is known. The texts are otherwise the same.
+It is simpler to pass the package to `text`, and to leave out the prefix there, where the name is known. The texts are the same.
 
 ## How to test your own
 

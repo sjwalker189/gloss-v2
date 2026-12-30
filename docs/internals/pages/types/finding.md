@@ -73,7 +73,7 @@ Three things about scopes are easily missed.
 
 ### Type parameters of an `impl`
 
-`impl<T> Box<T>` looks as if the first `T` declared the second. The compiler has another rule. The declaring word is the argument of the type, if no declaration has this name:
+In `impl<T> Box<T>` the first `T` declares the second. In `impl Box<T>` nothing does, and then the argument of the type declares itself, if no declaration has this name:
 
 ```pseudo | The scope of impl<W> N<A> { ... }. W and A may be missing.
 impl(W, N<A>, methods):
@@ -83,7 +83,8 @@ impl(W, N<A>, methods):
         insert W in I, then look at
             their constraints
     for each a in A that is only a name:
-        if lookupParent(I, a) finds
+        if W is A, name for name, or
+                lookupParent(I, a) finds
                 nothing:
             insert a in I, as a type
                 parameter
@@ -94,13 +95,13 @@ impl(W, N<A>, methods):
 
 Such an `a` is the parameter of `N` itself under a new name, if all of A are new names and the package declares `N`. Else it is a new `TypeParam` with the constraint that `N` has at this place. What the two sorts of `impl` are for is in the chapter on [[methods => 2.5]]. In an interface there is no `Self`.
 
-If the package has a type `T`, then `impl<T> Box<T>` gives methods to the `Box` of this one type, and the compiler does not say so. That is a mistake. A rebuild should always take the names in `W` as new ones.
+If the package has a type `T`, then `impl Box<T>` gives methods to the `Box` of this one type. `impl<T> Box<T>` does not: there `T` is a new name, whatever the package declares.
 
 {{check types-finds}}
 | Program | Name | What the last use of the name is |
 | --- | --- | --- |
 | `struct Box<U> { x: U } impl<T> Box<T> { fn get(self) T { self.x } } fn f(b: Box<int>) { val x = b.get(); _ = x; }` | `x` | `int` |
-| `struct T {} struct Box<U> { x: U } impl<T> Box<T> { fn get(self) T { self.x } } fn f(b: Box<int>) { val x = b.get(); _ = x; }` | `x` | refused: `type Box<int> has no field or method get` |
+| `struct T {} struct Box<U> { x: U } impl<T> Box<T> { fn get(self) T { self.x } } fn f(b: Box<int>) { val x = b.get(); _ = x; }` | `x` | `int` |
 | `struct Box<U> { x: U } impl<T> Box<T> { fn me(self) Self { self } } fn f(b: Box<int>) { val x = b.me(); _ = x; }` | `x` | `Box<int>` |
 | `interface I { fn me(self) Self; }` | `Self` | refused: `undefined: Self` |
 
@@ -122,18 +123,18 @@ A second declaration of a name in one scope is allowed, and the new object takes
 
 Before its declaration a name is not known. The checker goes through the statements once, in their order, and what has not been entered is not found. If there is another of the same name further out, that is meant. In a package it is different: all names are entered before any body is looked at.
 
-Four sorts of names in a function are entered with `insert`, which keeps what is there: type parameters, `self` with the parameters and results, the parameters of an arrow function, and local types. For parameters two of one name are an error, "duplicate parameter". Nobody looks at the answer of `insert` in the other cases, and there the compiler is silent where it should speak:
+Three sorts of names in a function are entered with `insert`, which keeps what is there: type parameters, `self` with the parameters and results, and the parameters of an arrow function. Whoever calls `insert` has to look at its answer, for the second of two such names could not be used at all. A local type takes the place of what has its name, but this is an error too:
 
 {{check types-finds}}
 | Program | Name | What the last use of the name is |
 | --- | --- | --- |
 | `fn f() { val x = 1; _ = x; val x = "a"; _ = x; }` | `x` | `untyped string` |
 | `fn f(x: int) { val x = [x]; _ = x; }` | `x` | `List<int>` |
-| `fn f() { struct T { a: int } struct T { b: int } _ = T(b: 1); }` | `T` | refused: `T has no field b` |
-| `fn f(T: int) { struct T { a: string } _ = T; }` | `T` | `int` |
-| `fn f<T any>(T: int) { _ = T; }` | `T` | refused: `T is a type, not a value` |
+| `fn f() { struct T { a: int } struct T { b: int } _ = T(b: 1); }` | `T` | refused: `T redeclared in this block (other declaration at 1:17)` |
+| `fn f(T: int) { struct T { a: string } _ = T; }` | `T` | refused: `T redeclared in this block` |
+| `fn f<T any>(T: int) { _ = T; }` | `T` | refused: `parameter T has the name of a type parameter of the function: give one of them another` |
 
-The third program declares two types with one name in one scope, and the second does not exist for the rest of the function. A rebuild should report it, as it is reported in a package.
+The third program declares two types with one name in one scope. A variable may take the name of an older one, since that is how a value is worked on in several steps, `val x = x.trim();`. Nobody does so with a type.
 
 A local type is entered before its fields are read, so that it can mention itself. It is the one declaration in a function whose name is known in its own value.
 
