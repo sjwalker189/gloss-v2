@@ -36,7 +36,7 @@ Three packages are filled before the first byte is read, for a unit names what i
 | `unsafe` | the type `Pointer`, and `Add`, `Slice`, `SliceData`, `String` and `StringData` with `UNSAFEADD`, `UNSAFESLICE`, `UNSAFESLICEDATA`, `UNSAFESTRING` and `UNSAFESTRINGDATA` |
 | `go.runtime` | a `NAME` of the class `PFUNC` with its type, for [each function of the runtime that the compiler calls](../ref/runtime-calls.md) |
 
-The reader adds fields to [`now`](typing.md#how-to-read-the-steps): `unit`, the unit itself, three lists that are empty at first, `funcs` for the result, `bodies` and `dicts` for what is still to do, and the number `inits`, which is 0.
+The reader adds fields to [`now`](typing.md#how-to-read-the-steps): `unit`, the unit itself, three lists that are empty at first, `funcs` for the result, `bodies` and `dicts` for what is still to do, and the number `inits`, which is 0. The two chapters after this one add lists that are empty at first too: `instances`, `compiled` and `tables`, and `wanted`, `present`, `wantedValues` and `wrappers`.
 
 These words come from elsewhere:
 
@@ -64,7 +64,9 @@ These words come from elsewhere:
 | `methodSymbol(t, s)` | the symbol of a method, [see below](#objects) |
 | `isPointerEnum(fields)` | whether they are [such an enum](../backtypes/pointers.md#an-enum-that-is-one-pointer) |
 | `mangled(s, dict)` | the symbol of an instance, from that of the generic object: [see below](#objects), [[in 3.21 => 3.21]] |
-| `dictionary(...)`, `isInstance(dict)`, `shapedSignature`, `instance`, `shapeLater` | the work on generic objects, [[in 3.21 => 3.21]]. Without type arguments `mangled` gives `s`, `dictionary` an empty one and `isInstance` `false`, and the others are not called |
+| `dictionary(...)`, `isInstance(dict)`, `shapedSignature`, `instance`, `shapeLater`, `ownInstance` | the work on generic objects, [[in 3.21 => 3.21]]. Without type arguments `mangled` gives `s`, `dictionary` an empty one and `isInstance` `false`, and the others are not called |
+| `instancesOf(r)` | [reads the rest](../shapes/single.md#instances-of-an-imported-package) of the second element of `Meta` |
+| `noteType` | remembers a type for [the functions around its methods](../wrappers/methods.md). Without it the trees are the same |
 
 ## The start
 
@@ -104,6 +106,7 @@ readPublicRoot(u, imported):
                 ".inittask")
             s.def <- NAME(sym: s,
                 class: PEXTERN)
+        instancesOf(r)
 
 nameOf(u, index):
     r <- open(u, Name, index)
@@ -122,7 +125,7 @@ The order of `imports` matters for one thing: the first package that has an obje
 
 An object of another package that the unit only names has the code `ObjStub`, and is no place to read it from.
 
-The second element of `Meta` is the private root in a unit, and something else in export data. There its first value says whether the package has to be [[initialized => 3.41]]. Lists for [[inlining => 3.25]] follow it: how many bodies, with a path, a name and an element of `Body` for each, then how many instances, with the text of a name for each. They are read when the inliner starts, and the first that has a body gives it. Then the element must be at its end.
+The second element of `Meta` is the private root in a unit, and something else in export data. There its first value says whether the package has to be [[initialized => 3.41]]. Two lists follow it: how many bodies, with a path, a name and an element of `Body` for each, which are for [[inlining => 3.25]], and the first package that has a body gives it. Then how many instances of generic functions, with the text of a name for each, and with them the element must be at its end. [`instancesOf`](../shapes/single.md#instances-of-an-imported-package) reads both.
 
 ## Positions, packages, symbols
 
@@ -207,6 +210,9 @@ typeRef(r):
         index: ref(r, Type))
 
 typeOf(u, t, dict):
+    return typeAt(u, t, dict, true)
+
+typeAt(u, t, dict, keep):
     list <- u.types
     index <- t.index
     if t.derived:
@@ -219,11 +225,16 @@ typeOf(u, t, dict):
     made <- run(code(r, Types), r)
     finish(r)
     if list[t.index] = none:
+        if not keep:
+            return made
         list[t.index] <- made
+        noteType(u, dict, made)
     return list[t.index]
 ```
 
 A type without type parameters is kept for the unit. One that depends on them, `List<T>`, is another type in each instance, and is kept in the dictionary. That is the flag `derived`.
+
+Each type that is kept may also need [functions around its methods](../wrappers/methods.md#who-has-to-make-one), and `noteType` remembers it for that. The type that stands behind a declared name is read by `typeAt` with `keep` as `false`, and is neither kept nor noted.
 
 The test after `run` is for circles. While `struct Node` is read, its field may lead to the same number again, and then the inner call has already filled the slot. The first type stays, so that all have the same.
 
@@ -452,7 +463,8 @@ ObjType(r, ext, s):
     n.pragma <- int(ext)
     t.descriptor <- int(ext)
     t.pointerDescriptor <- int(ext)
-    t.under <- under(type(r))
+    t.under <- under(typeAt(r.unit,
+        typeRef(r), r.dict, false))
     if isInstance(r.dict) and
             not r.dict.shaped:
         append Later(r: r) to now.dicts
@@ -461,6 +473,8 @@ ObjType(r, ext, s):
     for i from 1 to uint(r):
         index <- ref(r, Obj)
     finish(r)
+    if not r.dict.shaped:
+        noteType(r.unit, r.dict, t)
     return n
 
 method(r, ext):
@@ -500,7 +514,7 @@ ObjFunc(r, ext, s):
     n <- declared(f.nname, s)
     finish(r)
     if isInstance(r.dict):
-        instance(r, f, m)
+        instance(r, f)
     functionExt(ext, f, m)
     return n
 
@@ -525,7 +539,7 @@ skipName(r):
 
 - A constant has its value, a variable only its type. An alias is no type of its own: it is declared after its type is read, since nothing can lead back to it. The same holds for a function, whose signature cannot name it.
 - Methods come after the type below the name is set, for their signatures may need it. Their symbol is made by `methodSymbol` of the type of the receiver without its package, in parentheses if it is a pointer, a dot, and the name: `Point.sum` or `(*Point).sum`. It belongs to the package of the receiver's type. A name that is not exported, and is of another package than that type, has the [prefix](../backtypes/types.md#names-and-packages) of its package and a dot in front.
-- `under(type(r))` can be a name again that is not finished, as in `type Ring = ...` of a type that is just being read. Then `t` [waits for it](../backtypes/types.md#named-types), and gets its fields and its size when the other does. So does whoever asks for `under` in between: the answer is the unfinished name itself, and is none of the kinds.
+- What is behind `under` can be a name again that is not finished, as in `type Ring = ...` of a type that is just being read. Then `t` [waits for it](../backtypes/types.md#named-types), and gets its fields and its size when the other does. So does whoever asks for `under` in between: the answer is the unfinished name itself, and is none of the kinds.
 - Every `init` is a function of its own, and gets a number: `init.0`, `init.1`.
 - The type of a method of [[a shared instance => 3.21]] has one parameter more.
 
@@ -615,6 +629,7 @@ readBodies():
                     isInstance(
                     f.reader.dict):
                 append f to now.funcs
+                ownInstance(f)
 ```
 
 The lists at the start are options for [[the linker => 6.1]]. The code `declOther` stands for constants and types: reading them declares them.
@@ -623,8 +638,6 @@ Two more lists belong to the result. The trees do not show them, so the pseudoco
 
 - **`externs`** gets each variable, constant and type that `declVar` and `declOther` read, in that order, but none whose name is `_`. [The loop over the package](../backend/queue.md) makes their symbols and their descriptors from it.
 - **`inits`** gets the function that `initialization` makes, if there is one, and then each `init.N` when `declFunc` reads it. [[The init task => 3.41]] calls them in this order.
-
-Each type that is read for the first time may also need [[functions around its methods => 3.22]], and is noted for that.
 
 `take` gives the last item, not the first. The order in which bodies are read shows in the order of `funcs` and in the numbers of shared names, and later steps sort where it matters. While a body is read, others may join the queue, for the body can be the first to mention an instance.
 

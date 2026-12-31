@@ -24,7 +24,8 @@ A statement says what to do, and there is little to decide. An expression has a 
 | `outerValue(n)` | the variable in `v.f[2].g`, going through structs, arrays and `CONVNOP`, but not through pointers |
 | `isOnePointer(t)` | whether `t` is [an enum without a tag](../backtypes/pointers.md#an-enum-that-is-one-pointer) |
 | `hasShape(t)` | whether `t` is [a shape](../backtypes/types.md#shapes) or made of one |
-| `curried`, `wrapped`, `withShape`, `instanceRef`, `instanceMethod`, `parameterMethod`, `derivedDescriptor`, `dictionaryWord`, `tableAt` | the work on generic functions, [[in 3.21 => 3.21]] |
+| `curried`, `wrapped`, `itsReceiver`, `instanceRef`, `instanceMethod`, `parameterMethod`, `derivedDescriptor`, `dictionaryWord`, `tableAt` | the work on generic functions, [[in 3.21 => 3.21]] |
+| `noteMethodValue` | remembers a method that is used as a value, for [the function that it needs](../wrappers/methods.md#a-method-as-a-value) |
 
 ```pseudo | The door, and the leaves.
 expression(r):
@@ -300,9 +301,11 @@ exprMethodVal(r):
     pos <- position(r)
     m, f, dict <- methodRef(r)
     if m is METHEXPR:
-        x <- withShape(x, m)
-        return value(XDOT(pos: pos, x: x,
+        x <- itsReceiver(pos, x, m)
+        n <- value(XDOT(pos: pos, x: x,
             sel: m.sel))
+        noteMethodValue(n)
+        return n
     return curried(r, pos, f, x, dict)
 
 exprMethodExpr(r):
