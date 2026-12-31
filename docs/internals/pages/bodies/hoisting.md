@@ -929,7 +929,6 @@ The pseudocode is what is right. The compiler of 1.0.0-rc.4 does something else 
 | `fn f() { if count > 5 { return; } else if val k = next(); (ask(k) ?? 0) == 7 { count = k; } }` | `index out of range [0]` | the condition of an `else if` is hoisted before its first part |
 | `fn show(u: int \| string, n: int) {} fn f() { var u = 1; val h = () => { u++; return 1; }; show(:u, n: h() + (ask(1) ?? 2)); }` | `cannot convert .t1` | the variable that `:a` names is kept, and then converted as if every type were a union |
 | `fn g(x: int \| string \| bool, n: int) {} fn f(x: int \| string) { g(:x, n: ask(1) ?? 2); }` | `a member of the union` | a kept `:a` is not widened |
-| `fn say(n: int) int { fmt.println("say", n); return n; } var a, b = say(10), say(c); var c = say(a + 1); fn init() { fmt.println(a, b, c); }` | `it prints say 1, say 10, say 1, 10 1 1` | the values of `a` and `b` have one row in the graph of needs, so `a` waits for `c` too. It should print 10 11 11 |
 
 Two more have no effect that a program can show: conversions made by `?` and `??` have the position 1:1, and names in the wrong order are not noticed for the structs of the compiler's and runtime's own packages.
 
