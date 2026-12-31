@@ -11,8 +11,11 @@ package main;
 //	the function
 //
 // and writes each heading, and what the pass has made of the function: its
-// blocks, what follows them and the numbers that are left, or "stops: " and why. GLOSS_ARCH is the
-// machine. Lines from "---" to the next heading are passed over.
+// blocks, what follows them and the numbers that are left, or "stops: " and why.
+// GLOSS_ARCH is the machine. Lines from "---" to the next heading are passed
+// over. For lowering a case has more lines, which lowering.gl explains. With
+// LOWER_SHOW set the answer is the function before and after the pass, with
+// "---" between them, as the compiler prints it.
 
 import std.fmt;
 import std.io;
@@ -34,13 +37,19 @@ import std.cmd.glossc.internal.src;
 // records that are private.
 struct FuncStart { config: rawptr, cache: rawptr, front: Array<rawptr, 2>, pass: ?*Pass }
 
+fn startOf(f: *ssa.Func) *FuncStart {
+	unsafe {
+		return (*FuncStart)(rawptr(f));
+	}
+}
+
 struct FuncNumbers { entry: rawptr, block: i32, value: i32 }
 
 struct OneEdge { b: *ssa.Block, i: int }
 
 struct OnePlace { file: i32, place: u32 }
 
-struct Front { ctxt: *obj.Link }
+struct Front { ctxt: *obj.Link, name: string }
 
 impl Front {
 	pub fn stringData(self, s: string) *obj.LSym { return self.ctxt.lookup(s); }
@@ -52,7 +61,7 @@ impl Front {
 	pub fn fatalf(self, at: src.XPos, msg: string, args: ...any) { panic(fmt.sprintf("the compiler stops: " + msg, args...)); }
 	pub fn warnl(self, at: src.XPos, msg: string, args: ...any) {}
 	pub fn debug_checknil(self) bool { return false; }
-	pub fn func(self) *ir.Func { panic("no function"); }
+	pub fn func(self) *ir.Func { return &ir.Func(lSym: self.ctxt.lookup(self.name)); }
 }
 
 struct Oracle {
@@ -68,6 +77,8 @@ fn numberOf(s: string) int { return int.parse(s[min(1, len(s)):]).expect(`"${s}"
 fn makeOracle(arch: string) *Oracle {
 	types.ptrSize, types.regSize, types.maxWidth = 8, 8, i64(1) << 50;
 	base.ctxt = obj.linknew(if arch == "arm64" { &arm64.linkarm64 } else { &x86.linkamd64 });
+	// (A file with the number 1, in which the positions of a printed function are.)
+	_ = base.ctxt.posTable.xPos(src.makePos(src.newFileBase("oracle.gl", "oracle.gl"), 1, 1));
 	types.localPkg = types.newPkg("oracle", "oracle");
 	types.builtinPkg = types.newPkg("go.builtin", "");
 	types.unsafePkg = types.newPkg("unsafe", "unsafe");
@@ -156,12 +167,6 @@ fn typesOf(lines: List<List<string>>) Map<string, *types.Type> {
 	return out;
 }
 
-// copyOf is a type that is equal to t, and another record.
-fn copyOf(t: *types.Type) *types.Type {
-	val c = *t;
-	return &c;
-}
-
 fn placeOf(s: string) src.XPos {
 	val file, at = s.cut(".").expect(`"${s}" is no position`);
 	val p = OnePlace(file: i32(int.parse(file).expect("the file of " + s)), place: u32(int.parse(at).expect("the place of " + s)));
@@ -180,21 +185,32 @@ impl Oracle {
 				typed.push(l.split(" ").collect());
 			}
 		}
-		val made = typesOf(typed);
+		val low = lines.any(l => l.startsWith("is "));
+		val made = if low { lowTypes(lines) } else { typesOf(typed) };
 		for name, t in made {
 			w.types[t] = name;
 		}
 		val quick = lines.contains("optimize");
 		base.flag.n = if quick { 0 } else { 1 };
 		val config = if quick { self.quick } else { self.plain };
-		val f = config.newFunc(Front(ctxt: base.ctxt), &make(List<ssa.Cache>, 1)[0]);
+		val f = config.newFunc(Front(ctxt: base.ctxt, name: lines.find(l => l.startsWith("func ")).map(l => l[5:]).unwrap("oracle")), &make(List<ssa.Cache>, 1)[0]);
 		f.name = "oracle";
 		val blocks: Map<int, *ssa.Block> = {};
 		val values: Map<int, *ssa.Value> = {};
 		val order: List<(*ssa.Block, List<string>)> = [];
 		val args: List<(*ssa.Value, List<string>)> = [];
 		var mostValue, mostBlock = 0, 0;
-		val auxes: Map<string, *obj.LSym> = {};
+		val auxes: Map<string, ssa.Aux> = {};
+		saidAux = {};
+		for l in lines {
+			if l.startsWith("aux ") {
+				val a = lowAux(l, made);
+				val name = l.split(" ").collect()[1];
+				auxes[name] = a;
+				w.aux[a] = numberOf(name);
+				saidAux[a] = true;
+			}
+		}
 		for l in lines {
 			val p = l.trimStart().split(" ").collect();
 			if l.startsWith("b") {
@@ -210,10 +226,10 @@ impl Oracle {
 				v.ID = ssa.ID(numberOf(p[0]));
 				v.pos = placeOf(p[3]);
 				if p[5] != "a0" {
-					val a = auxes.get(p[5]).unwrap(&obj.LSym(name: p[5]));
+					val a = auxes.get(p[5]).unwrap(ssa.Aux(&obj.LSym(name: p[5])));
 					auxes[p[5]] = a;
 					v.aux = a;
-					w.aux[ssa.Aux(a)] = numberOf(p[5]);
+					w.aux[a] = numberOf(p[5]);
 				}
 				values[numberOf(p[0])] = v;
 				mostValue = max(mostValue, numberOf(p[0]));
@@ -258,6 +274,13 @@ impl Oracle {
 					mostBlock = max(mostBlock, numberOf(p[2]));
 				}
 				"live" => for x in p[1:] { blocks.get(numberOf(x)).expect("the block " + x).flagsLiveAtEnd = true; },
+				"with" => {
+					val b = blocks.get(numberOf(p[1])).expect("the block " + p[1]);
+					b.auxInt = i64.parse(p[2]).expect(l);
+					if p[3] != "a0" {
+						b.aux = auxes.get(p[3]).expect(l);
+					}
+				}
 				"free" => self.free(f, p[1:].concat([])),
 				_ => {}
 			}
@@ -289,7 +312,9 @@ impl Oracle {
 		}
 	}
 
-	fn answer(self, pass: string, text_: string) string {
+	// answer runs a pass. With show it gives the function before and after it as
+	// the compiler prints it, else what the pass has made in the form of text.gl.
+	fn answer(self, pass: string, text_: string, show: bool = false) string {
 		var out = "";
 		fn() {
 			defer fn() {
@@ -301,11 +326,31 @@ impl Oracle {
 			val i = rangeOf(0, len(passes)).find(i => passes[i].name == pass).expect("there is no pass " + pass);
 			val w = &Writer(types: {}, aux: {});
 			val f = self.read(text_, w);
-			unsafe {
-				(*FuncStart)(rawptr(f)).pass = Some(&passes[i]);
+			val start = startOf(f);
+			if pass.contains("lower") {
+				// The passes that apply rules keep the lines of what they
+				// remove in a table, which "number lines" makes. That pass
+				// changes marks at positions too, which is taken back.
+				val was = f.blocks.map(b => b.values.map(v => (v, v.pos)).collect()).collect();
+				val n = rangeOf(0, len(passes)).find(i => passes[i].name == "number lines").expect("number lines");
+				start.pass = Some(&passes[n]);
+				val at = f.blocks.map(b => b.pos).collect();
+				passes[n].run(f);
+				for i, l in was {
+					f.blocks[i].pos = at[i];
+					for v in l {
+						v.0.pos = v.1;
+					}
+				}
 			}
+			start.pass = Some(&passes[i]);
+			val before = if show { f.string() } else { "" };
 			passes[i].run(f);
-			out = w.blocks(f) + numbersOf(f);
+			if show {
+				out = before + "---\n" + f.string();
+				return;
+			}
+			out = if pass.contains("lower") { lowAfter(w, f) } else { w.blocks(f) } + numbersOf(f);
 		}();
 		return out;
 	}
@@ -318,6 +363,6 @@ fn main() {
 		val head, body = c.cut("\n").unwrap((c, ""));
 		val before = ("\n" + body + "\n").split("\n---\n").collect()[0];
 		fmt.println("=== " + head);
-		fmt.print(o.answer(head.cut(":").map(x => x.0).unwrap(head), before));
+		fmt.print(o.answer(head.cut(":").map(x => x.0).unwrap(head), before, os.env("LOWER_SHOW").isSome()));
 	}
 }
