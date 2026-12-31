@@ -4476,7 +4476,9 @@ of interface nodes with the `gloss/ui` packages.
 The tag is a name in scope. If it names a struct type, the element
 is a value of that type with the attributes as its fields; if it
 names a function, the element is a call with the attributes as its
-labeled arguments. What is between the tags is given as the field or
+labeled arguments. A field or parameter without an attribute has its
+default value, and it is an error to leave out a parameter that has
+none. A variadic parameter gets no arguments from an element. What is between the tags is given as the field or
 parameter named `children`: text, nested elements, and `{expression}`
 for any value, or for a list whose elements are all children. An
 attribute without a value is `true`. Each attribute is written with its

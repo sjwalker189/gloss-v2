@@ -27,7 +27,7 @@ Three of them take functions, not values. The package decides when to call them,
 1. A tag is a name, or `pkg.Name`. It has to be a struct type or a function with one result, without type parameters.
 2. An attribute is a field of the struct, or a parameter of the function. If there is none of the name, one with a `_` behind it is taken: `type` is `type_`, since `type` is a word of the language. If the struct has neither, but a map `attrs`, the attribute becomes an entry of it, and `data-id` finds its place there. Else it is an error.
 3. The value has to fit the type. For an attribute without a value the type must be `bool`. If the type is an enum with the variants `Static` and `Reactive`, such as `Prop<string>`, or an `Option`, the value has to fit what is inside.
-4. A field or parameter without a default value needs an attribute. The children count as given.
+4. A parameter without a default value needs an attribute, and so does a field that has no zero value either. The children count as given, if only as an empty list. A variadic parameter gets nothing, and no attribute may name it.
 5. If there is something between the tags, a field or parameter `children` has to be a list of nodes.
 6. The type of the element is the struct, or the result of the function. A fragment has the type that its place expects.
 7. In a part that becomes a function of its own (below), `return`, `x?`, `yield`, and a `break` or `continue` of a loop outside are refused. They would leave a function that is called later, by somebody else.
@@ -179,8 +179,8 @@ If the type has `Static` and `Reactive`, a text or no value becomes a `Static`, 
 {{check arms-written}}
 | Program | The body of `f` |
 | --- | --- |
-| `fn f(n: int) Node<int> { return <Box hidden note="x" type="t" data-id="7" size={n}/>; }` | `return ‹Node<int>›(Box{1: Prop<bool>{3: 1, 1: true}, 2: n, 3: Option<string>{2: 1, 1: "x"}, 4: "t", 5: Map<string, Prop<string>>{"data-id": Prop<string>{3: 1, 1: "7"}}});` |
-| `fn f(s: string) Node<int> { return <Box id={s}/>; }` | `return ‹Node<int>›(Box{0: Prop<string>{3: 2, 2: fn() { return s; }}});` |
+| `fn f(n: int) Node<int> { return <Box hidden note="x" type="t" data-id="7" size={n}/>; }` | `return ‹Node<int>›(Box{0: Prop<string>{3: 0}, 1: Prop<bool>{3: 1, 1: true}, 2: n, 3: Option<string>{2: 1, 1: "x"}, 4: "t", 5: Map<string, Prop<string>>{"data-id": Prop<string>{3: 1, 1: "7"}}, 6: List<Node<int>>{}});` |
+| `fn f(s: string) Node<int> { return <Box id={s}/>; }` | `return ‹Node<int>›(Box{0: Prop<string>{3: 2, 2: fn() { return s; }}, 1: Prop<bool>{3: 0}, 2: 0, 3: Option<string>{2: 0}, 4: "", 5: Map<string, Prop<string>>{}, 6: List<Node<int>>{}});` |
 
 ## What is between the tags
 
@@ -249,7 +249,7 @@ So the blank in `Hello {n}` stays, since it stands at the end of the last line, 
 {{check arms-written}}
 | Program | The body of `f` |
 | --- | --- |
-| `fn f() Node<int> { return <Bare>  one\n    two  \n\n</Bare>; }` | `return ‹Node<int>›(Bare{3: List<Node<int>>{text<int>("  one two")}});` |
+| `fn f() Node<int> { return <Bare>  one\n    two  \n\n</Bare>; }` | `return ‹Node<int>›(Bare{0: false, 1: ‹any›(0), 2: "", 3: List<Node<int>>{text<int>("  one two")}});` |
 | `fn f(n: int) Node<int> { return <><Lone size={n}/> and </>; }` | `return fragment<int>(‹Node<int>›(Lone{0: n}), text<int>(" and "));` |
 
 (`\n` stands for a line break here.) An element between the tags is made at once, and converted to the node type. Anything in braces goes to `child` as a function, also an element in braces.
@@ -264,7 +264,9 @@ componentCall(b, e):
         if a /= none:
             append attributeValue(b, a,
                 p.type) to args
-        else if p.name = "children":
+        else if p.name = "children"
+                and (e.content /= []
+                or p.default = none):
             append childList(b, e, p.type)
                 to args
         else:
@@ -305,7 +307,7 @@ ownFunction(b, n, t, v):
 
 The whole call is in the function, with all attributes. So a component runs when the package makes it a part of the page, and what it sets up can be taken down with it.
 
-A parameter without an attribute gets [its default value](../bodies/calls.md), as in a call. The `children` get an empty list if there are none.
+A parameter without an attribute gets [its default value](../bodies/calls.md), as in a call. The `children` get an empty list if there are none and they have no default value.
 
 ## What runs when
 
@@ -404,9 +406,6 @@ Where the compiler does otherwise today:
 {{check arms-faults}}
 | Mistake of the compiler | Program | What happens |
 | --- | --- | --- |
-| a component is given the zero value for a parameter with a default value | `<Badge label="a"/>`, where `count: int = 7` | `count` is 0 |
-| a struct's default values are left out of an element | `<Card/>`, where `size: int = 5` | `size` is 0, but `Card()` has 5 |
-| a component without an attribute for a parameter that has no default value | `<Badge label="a"/>` | accepted, and the parameter is zero |
 | an attribute that is given twice | `<Box size={1} size={2}/>` | accepted. The last one counts, and the other is worked out too if it has to be hoisted |
 | x? between the tags of an element | `<Bare>{ask(n)?}</Bare>` | accepted, and worked out before the element |
 | return between the tags of an element | `<Bare>{if n > 2 { return 9; } else { n }}</Bare>` | the same |

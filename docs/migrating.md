@@ -1238,3 +1238,10 @@ is refused.
   function stop at a `break`. Write it as a generator, `fn visit()
   Iterator<int> { yield 1; }`, and loop over `visit()`; or call it with a
   function, `visit(n => { ...; return true; });`.
+- **What an element leaves out** has its default value, as in a call:
+  `<Badge label="a"/>` of a `fn Badge(label: string, count: int = 7)` gave a
+  `count` of 0, and `<Card/>` a field `size: int = 5` of 0. A parameter
+  without a default value has to be given: that it was 0, `""` or `None` is
+  now an error. Write the attribute, or give the parameter a default value.
+  An attribute or children for a variadic parameter are an error, too; they
+  stopped the compiler, or were lost.
