@@ -79,9 +79,7 @@ callOf(b, c):
         return extension(b, c, f,
             f.extends)
     g <- f
-    if f is InstantiateExpr
-            and f.base is FieldExpr:
-        g <- f.base
+    if f is InstantiateExpr: g <- f.base
     s <- none
     if g is FieldExpr: s <- g.selects
     if s is Method
@@ -122,9 +120,9 @@ A method of a generic type gets an `exprReshape` more around its call. The funct
 pipeline(b, e):
     to <- e.right
     f <- to
-    args <- [Arg(pos: e.left.pos,
-        value: e.left, spread: false,
-        label: none, to: none)]
+    args <- [Arg(value: e.left,
+        spread: false, label: none,
+        to: none)]
     if to is CallExpr:
         if to.onHole:
             was <- b.pipe
@@ -173,8 +171,7 @@ receiver(b, e, s):
 
 fitted(s, t):
     if isPointer(t)
-            and not s.wantsPointer
-            and t.under is not Interface:
+            and not s.wantsPointer:
         return "dereference", t.under.elem
     if s.wantsPointer
             and not isPointer(t):
@@ -240,12 +237,8 @@ An [[extension method]] is a function whose first parameter is the receiver. So 
 arguments(b, c, before):
     sig <- c.node.signature
     ps <- sig.params
-    lists <- [a for a in c.args
-        if a.spread
-        and not isTuple(b, a.value)]
     fixed <- len(ps)
-    if sig.variadic and lists = []:
-        fixed <- fixed - 1
+    if sig.variadic: fixed <- fixed - 1
     if c.node.several or any(a.spread
             and isTuple(b, a.value)
             for a in c.args):
@@ -253,15 +246,11 @@ arguments(b, c, before):
             for p in ps[:fixed]]
         n <- 0
         for a in c.args:
-            if a.spread
-                    and isTuple(b,
-                        a.value)
-                    or c.node.several:
+            if a.spread or c.node.several:
                 n <- n + len(typeOf(b,
                     a.value).under.elems)
             else: n <- n + 1
-        while len(types) < n
-                and fixed < len(ps):
+        while len(types) < n:
             append last(
                 ps).type.under.elem
                 to types
@@ -318,9 +307,7 @@ inOrder(b, c, types, atCall):
     out <- []
     for a in c.args:
         ts <- types[len(out):]
-        if a.spread
-                and isTuple(b, a.value)
-                or c.node.several:
+        if a.spread or c.node.several:
             at <- a.value.pos
             if atCall: at <- c.pos
             out <- out + elements(b,
@@ -369,7 +356,7 @@ The simple case is the loop at the end of `arguments`:
 2. For a parameter without one, the arguments with names are asked, then its default.
 3. The last parameter of a function with a rest gets all that is left. Without a spread the values are given one by one, and the back end makes the list. With one spread list and nothing else that list is handed over, without a copy, and the call is marked. If there are both, a new list is made.
 
-The other branch is for tuples. A call with several results as the only argument is [handed on](statements.md#declarations-and-assignments), `f(two())`. A spread tuple gives one argument for each of its elements. The type of the rest's elements stands in the list of types as often as they need it.
+The other branch is for tuples. A call that spreads both a tuple and a list is refused by the checker, so here each spread is a tuple. A call with several results as the only argument is [handed on](statements.md#declarations-and-assignments), `f(two())`. A spread tuple gives one argument for each of its elements. The type of the rest's elements stands in the list of types as often as they need it.
 
 The arguments come out in the order of the parameters. If names have changed the order, and it matters, [each has a variable by now](hoisting.md#the-order-of-evaluation).
 

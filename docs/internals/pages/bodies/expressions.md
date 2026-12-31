@@ -112,8 +112,7 @@ convert(b, e, t, implicit):
         return exprFuncInst(pos: e.pos,
             object: e.instance)
     from <- typed(b, e)
-    if not isUntyped(from) or isUntyped(t)
-            or e.const /= none:
+    if not isUntyped(from) or isUntyped(t):
         return convertIn(b, e, t,
             implicit)
     was <- b.context
@@ -128,7 +127,7 @@ convert(b, e, t, implicit):
 
 convertIn(b, e, t, implicit):
     v <- held(b, e)
-    if t /= none and v = none:
+    if t /= none:
         c <- constantIn(b, e, t)
         if c /= none:
             return exprConst(pos: e.pos,
@@ -395,7 +394,6 @@ binary(b, e):
             [e.right, e.left]]:
         x <- two[0]
         if two[1].isNil
-                and e.op in ["==", "!="]
                 and typeOf(b, x).under
                     is Union:
             return tagTest(binaryOp(e.op),
@@ -418,7 +416,7 @@ common(b, e):
     compares <- e.op in ["==", "!=", "<",
         "<=", ">", ">="]
     all <- typeOf(b, e)
-    if isUntyped(all) and not compares:
+    if isUntyped(all):
         all <- b.context ?? all
     x <- typeOf(b, e.left)
     if e.op in ["<<", ">>"]:
@@ -637,9 +635,7 @@ The zero value has two forms. Structs, arrays, enums, unions and tuples are a co
 unionValue(b, e, from, to):
     i <- index(default(from),
         to.under.members)
-    if e.member /= none
-            and held(b, e) = none:
-        i <- e.member
+    if e.member /= none: i <- e.member
     return unionOf(e.pos, to, i,
         conv(b, e, to.under.members[i]))
 

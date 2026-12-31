@@ -519,9 +519,7 @@ pipesFirst(b, n):
         return false
     x <- n.left
     to <- n.right
-    if held(b, x) /= none
-            or x.const /= none:
-        return false
+    if x.const /= none: return false
     before <- []
     f <- to
     if to is CallExpr:
