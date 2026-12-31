@@ -2187,7 +2187,8 @@ A constant declared without a type, like a literal, is *untyped*. An
 untyped numeric constant has no size: it is exact, however large, and
 takes the type its use needs, which must be able to hold it: beside a
 `u64` it is a `u64`, which `-1` and `^7` are not (`x &^ 7` clears
-bits). In `1 << n` with a variable `n` the 1 takes the type of its place
+bits). Beside or as a `T ~int | ~f64` it must be a value of each type that
+`T` may be: `x == 2.0` and `return 2.0` are right, and `x == 2.5` is not. In `1 << n` with a variable `n` the 1 takes the type of its place
 too, which must be one of whole numbers: `f64(int(1) << n)`, not
 `f64(1 << n)`. A `u8` can't hold the 300 of `u8(300 << n)`, or the -1 of
 `u8(-1 << n)`, whatever `n` is. In `string(1 << n)` it is an `int`. Where
