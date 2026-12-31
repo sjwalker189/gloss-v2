@@ -248,9 +248,7 @@ A variable that the checker made for a [smaller type](types.md) has no place in 
           values: values))
 ```
 
-A case with no value at all is the default, and the back end takes it when no other case fits, wherever it stands. `questions` gives an empty list for an arm that asks nothing: `_`, or a name. In a match by type an arm may have several types, of which one has to fit, so its tests are joined by `||`.
-
-An arm without tests in the plain form gets `case true`, which is what `allOf` makes of none. In a match by type `_` becomes a default. Both run the same way.
+A case with no value at all is the default, and the back end takes it when no other case fits, wherever it stands. In the keyed form and in a match by type that is what `questions` makes of `_`. In the plain form an arm without tests gets `case true`, for `allOf` makes that of none. Both run the same way. In a match by type an arm may have several types, of which one has to fit, so its tests are joined by `||`.
 
 ```pseudo | Whether to add an arm for a value that no arm takes, in a match that has not the keyed form.
 mayMiss(m, byType):
