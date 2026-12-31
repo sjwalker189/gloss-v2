@@ -118,8 +118,10 @@ expandCalls():
     for v in args:
         p <- first(p for p in fn.args
             if p.sym = v.sym)
-        stackPlace(p.offset ?? 0,
-            ptr(v.typ))
+        n <- 0
+        if not p.regs:
+            n <- p.offset - frame
+        stackPlace(n, ptr(v.typ))
         gather(entry.pos, entry, v, v,
             start, v.typ, cursor(p))
     for v in selects: select(v)
@@ -156,8 +158,6 @@ registers(call):
 
 ```pseudo | `v` is the value to use for the result, or `none` for a new one.
 gather(p, b, from, v, m, t, c):
-    if t.size = 0:
-        return build(p, b, v, Empty, t)
     q <- pieces(t)
     if q:
         l <- []
@@ -252,14 +252,12 @@ select(v):
     copyOf(s, m)
 
 unload(p, b, from, m, t, c):
-    if t.size = 0: return m
     q <- pieces(t)
     if q:
         for x in q.list:
             m <- unload(p, b, from, m,
                 x.typ, next(c, x.typ))
-            if t.kind /= ARRAY:
-                p <- marked(p, "-")
+            p <- marked(p, "-")
         return m
     w <- newValue(b, p, SelectN, t,
         [from.args[0]],
@@ -277,7 +275,6 @@ unload(p, b, from, m, t, c):
 ```pseudo | `v.args[:skip]` are the arguments that the machine wants and the source does not have: the address of the code, and for a closure also that of its data.
 spread(p, b, v, m, c):
     t <- v.typ
-    if t.size = 0: return m
     if v.op = Dereference: v.op <- Load
     if not c.regs and not canBe(t):
         a <- address(b, c.base, c.offset,
@@ -381,13 +378,13 @@ giveBack(b):
         r <- fn.results[i]
         if a.op = Dereference:
             a.op <- Load
+        home <- newValue(b, v.pos,
+            LocalAddr, ptr(r.typ),
+            [sp, m], 0, r.sym)
         if r.regs:
             m <- spread(v.pos, b, a, m,
                 cursor(r, none, 0, out))
         else if not isResult(a, r):
-            home <- newValue(b, v.pos,
-                LocalAddr, ptr(r.typ),
-                [sp, m], 0, r.sym)
             m <- spread(v.pos, b, a, m,
                 cursor(r, home))
     replace(v, out + [m], old)

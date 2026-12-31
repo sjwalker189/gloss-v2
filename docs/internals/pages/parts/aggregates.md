@@ -161,43 +161,37 @@ The values that nothing uses are kept during these rounds. The next step needs t
 
 A debugger asks for `x`, a string, and there is no value any more that is `x`. So the names are taken apart as well. `x` becomes `x.ptr` and `x.len`, and each gets the arguments of the make operations that `x` was.
 
-```pseudo | `partOfName` finds the name of a piece, and `slot` gives the one record for a variable, an offset and a type.
+```pseudo | `parts` collects the new names, and they go behind the old ones. `partOfName` finds the name of a piece, and `slot` gives the one record for a variable, an offset and a type.
 splitNames(kinds):
-    old <- names
-    names <- []
-    for s in old:
+    parts <- []
+    for s in names:
         if s.typ.kind in kinds:
-            splitName(s, kinds)
-        else if values[s]
-                and not s in names:
-            append s to names
+            splitName(s, kinds, parts)
+    if STRUCT in kinds:
+        names <- [s for s in names
+            if not s.typ.kind in kinds]
+    else: tidyNames()
+    names <- names + parts
 
-splitName(s, kinds):
+splitName(s, kinds, parts):
     q <- pieces(s.typ)
-    left <- []
-    parts <- [partOfName(s, i)
+    mine <- [partOfName(s, i)
         for i in upto(0,
             len(q.list) - 1)]
-    for p in parts:
+    for p in mine:
         if not p in values:
             values[p] <- []
+            if not p.typ.kind in kinds:
+                append p to parts
     for v in values[s]:
         if v.op = q.make:
             for i in upto(0,
-                    len(parts) - 1):
+                    len(mine) - 1):
                 append v.args[i]
-                    to values[parts[i]]
-        else: append v to left
-    values[s] <- left
-    if left and s.typ.kind in
-            [STRING, SLICE, INTER]
-            and not s in names:
-        append s to names
-    for p in parts:
+                    to values[mine[i]]
+    for p in mine:
         if p.typ.kind in kinds:
-            splitName(p, kinds)
-        else if not p in names:
-            append p to names
+            splitName(p, kinds, parts)
 
 partOfName(s, i):
     t <- s.typ
@@ -215,17 +209,37 @@ partOfName(s, i):
     if n.class /= auto or n.addrtaken:
         return slot(n, s.offset + at,
             x.typ)
-    if not s.split: s.split <- empty()
-    if not i in s.split:
-        s.split[i] <- newLocal(
-            n.link + suffix, x.typ)
-    return slot(s.split[i], 0, x.typ,
-        s, at)
+    n <- newLocal(n.link + suffix,
+        x.typ)
+    return slot(n, 0, x.typ, s, at)
 
 SUFFIXES <- {StringPtr: ".ptr",
     StringLen: ".len", SlicePtr: ".ptr",
     SliceLen: ".len", SliceCap: ".cap",
     ITab: ".itab", IData: ".data"}
+```
+
+```pseudo | What the second pass does with the old names, from the last to the first.
+tidyNames():
+    for i in downto(len(names) - 1, 0):
+        s <- names[i]
+        l <- values[s]
+        q <- pieces(s.typ)
+        if q: l <- without(l, q.make)
+        values[s] <- without(l, Invalid)
+        if not l:
+            names <- takeOut(names, i)
+
+without(l, op):
+    for i in downto(len(l) - 1, 0):
+        if l[i].op = op:
+            l <- takeOut(l, i)
+    return l
+
+takeOut(l, i):
+    n <- len(l) - 1
+    l[i] <- l[n]
+    return l[:n]
 ```
 
 - **A parameter or a result**, and any variable whose address is taken, has a place that others know. Its pieces are offsets in that place: `s+8`.

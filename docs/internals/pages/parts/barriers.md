@@ -161,7 +161,6 @@ passOn(v):
     end <- n + v.sym.size
     left <- [i for i in z.words
         if 8 * i + 8 <= n or 8 * i >= end]
-    if not left: return false
     if v in zeros
             and zeros[v].words = left:
         return false
@@ -335,7 +334,7 @@ guard(b, row, need):
     for v in [last] + behind:
         v.block <- join
     for v in row:
-        if v /= last: become(v, Invalid)
+        if v /= last: release(v)
     if check and check.uses = 0:
         become(check, Invalid)
 
