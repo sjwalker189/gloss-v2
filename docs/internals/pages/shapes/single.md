@@ -25,30 +25,30 @@ wantsMono(d, depth):
     if depth = 0:
         return false
     return any(calleeWants(d.unit,
-        i.index, d.targs, typesAt(d.unit,
+        i.index, typesAt(d.unit,
         i.args, d), depth - 1)
         for i in d.subdicts)
 
-calleeWants(u, index, implicit, explicit,
-        depth):
+calleeWants(u, index, explicit, depth):
     s, kind <- nameOf(u, index)
     if kind = "ObjStub":
         return calleeWants(s.reader.unit,
-            s.reader.index, [], explicit,
+            s.reader.index, explicit,
             depth)
     if kind /= "ObjFunc":
         return false
-    d <- dictionary(u, index, implicit,
+    d <- dictionary(u, index, [],
         explicit, false)
-    return not d.shaped and
-        wantsMono(d, depth)
+    return wantsMono(d, depth)
 ```
 
 1. A function that calls a method of a parameter has something in `methodExprs`, and is a **single instance**.
 2. A function that passes its `T` on to such a function would have to give it a dictionary. A single instance takes none. So it becomes one itself, and so does who calls that: three calls deep.
 3. A function that stands more than three calls above the method stays shared. In its shared body the next function down is shared as well, for its arguments are shapes there. All of them then work as [the pages before](calls.md) say, and call the method through the dictionary.
 
-The question is asked **only for functions**. Of a generic method with parameters of its own, [`instance`](calls.md#an-instance-is-made) sees nothing but the shared twin, since nobody asks for another. A method is reached through its type, and [`shapedMethod`](calls.md#methods) looks for it in the shared twin. For a method to stand alone, the choice would have to be made for all methods of the type at once. So `Best<Point>.offer` calls `area` through a word of its dictionary:
+None of the arguments has a shape here: `instance` asks for real ones only, and types made of them are real too.
+
+The question is asked **only for functions**. Of a generic method with parameters of its own, [`instance`](calls.md#an-instance-is-made) sees nothing but the shared twin, since nobody asks for another. (As a callee such a method counts like any function, for its object is an `ObjFunc` too. So who calls `t.with(x)` stands alone if `with` calls a method of a parameter, and gains nothing by it.) A method is reached through its type, and [`shapedMethod`](calls.md#methods) looks for it in the shared twin. For a method to stand alone, the choice would have to be made for all methods of the type at once. So `Best<Point>.offer` calls `area` through a word of its dictionary:
 
 {{table shapes-single}}
 
@@ -58,11 +58,11 @@ A deeper limit would find more functions, and each question would cost more: at 
 
 ## A constant parameter
 
-`struct Row<T any, N const int> { items: Array<T, N> }` has a parameter that is a number. The back end has only types for arguments. So the front end writes 3 as [an array of three](../backtypes/types.md) structs that no program can write, and all goes on as with types:
+`struct Row<T any, N const int> { items: Array<T, N> }` has a parameter that is a number. The back end has only types for arguments. So the front end writes 3 as an array of three structs that no program can write, with [one field called `Const$int`](../backtypes/types.md), and all goes on as with types:
 
 - The [text for symbols](../backtypes/identity.md#three-texts-of-a-type) of this array is `3`. `Row<int, 3>` is `Row[int,3]`.
 - Its shape is `go.shape.3`. Each number has its own shape, and must have: `Row<int, 3>` and `Row<int, 4>` differ in size.
-- Where a type needs the number, in `Array<T, N>`, the reader takes [the length of the argument](../reading/unit.md#types). Where the body needs it as a value, [`exprGlossConstParam`](../reading/expressions.md) makes a constant of the length. For a bool the array has the length 0 or 1.
+- Where a type needs the number, in `Array<T, N>`, the reader takes [the length of the argument](../reading/unit.md#types). Where the body needs it as a value, [`exprGlossConstParam`](../reading/expressions.md) makes a constant of the length. For a bool the array has the length 0 or 1, the field is called `Const$bool`, and the text is `false` or `true`: `Switch[true]`.
 
 Constant parameters came late to a back end that knew nothing of them. It had to learn one form of a type, one expression, and how to print the text.
 

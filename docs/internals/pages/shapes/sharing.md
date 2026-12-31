@@ -60,6 +60,7 @@ shapeOf(t, plain):
     if t.isInstance and hasShape(t):
         if u = t or t is Interface:
             return t
+    must(not unfinished(t))
     if plain and t is Pointer and
             not outside(t.elem):
         u <- Pointer(elem: basic("uint8"))
@@ -79,7 +80,7 @@ shapeOf(t, plain):
 3. The [text for symbols](../backtypes/identity.md#three-texts-of-a-type) of this type is the name, in a package `go.shape` that has no file. Equal texts are equal shapes.
 4. The first use declares the shape, as a [type with a name](../backtypes/types.md#shapes) whose underlying type is `u`. Each type of this package has the flags `typeIsShape` and `typeHasShape` from its start.
 
-The case at the top is for a type that is itself an instance of shapes, like `Best<go.shape.int>` inside the shared body of another generic. If it is still being read, `u = t`, there is nothing behind its name yet. It then stands for itself: a body is shared less often than it could be, and nothing is wrong. An interface of this kind always stands for itself, since a method in it may mention the interface.
+The case at the top is for a type that is itself an instance of shapes, like `Best<go.shape.int>` inside the shared body of another generic. If it is still being read, `u = t`, there is nothing behind its name yet. It then stands for itself: a body is shared less often than it could be, and nothing is wrong. An interface of this kind always stands for itself, since a method in it may mention the interface. An unfinished type without a shape never comes here, for [the shared twins are read later](calls.md#an-instance-is-made).
 
 `linkText` looks at names inside the type. `List<Length>` and `List<f64>` have the texts `[]main.Length` and `[]float64`, and so two shapes, though the same body would serve. The rule looks only behind the outermost name.
 
@@ -98,7 +99,7 @@ The case at the top is for a type that is itself an instance of shapes, like `Be
 | `any` | `any` | `Measured` | no | `go.shape.interface {}` |
 | `any` | `fn(int) int` | `fn(int) bool` | no | `go.shape.func(int) int` |
 
-A name has no limit: the text of a struct with many fields is long, and it stands in the symbol of every instance. `shortened` gives a text of more than 500 bytes as 64 hexadecimal digits, [its hash](../backtypes/types.md#shapes). The number can be changed with `-d=maxshapelen=N`, which has to be the same for all packages of a program.
+A name has no limit: the text of a struct with many fields is long, and it stands in the symbol of every instance. A text of 500 bytes stays as it is. For a longer one `shortened` gives [its hash](../backtypes/identity.md#the-hash) in 64 hexadecimal digits: SHA-256, with all bits of the first byte turned over. The number can be changed with `-d=maxshapelen=N`, and 0 takes the limit away. It has to be the same for all packages of a program.
 
 ## What the body may know
 
@@ -116,4 +117,11 @@ The columns count what the pseudocode of these pages makes for a package, before
 
 A call pays for sharing with one register for the address of the dictionary, and with a load for each descriptor that it uses. A call of a method of `T` pays more, since it goes through a pointer and cannot be inlined. [Single instances](single.md) are for that.
 
-**For a first version** compile every instance for its own arguments. There is then no shape, no dictionary, no door and no `.dict`; `r.dict.mono` is true everywhere, and [the names](names.md) and the reading of [the compile-time dictionary](names.md#the-dictionary-of-the-compiler) are all you need of this chapter. Such a compiler is right as long as it comes to an end: a function that calls itself with `List<T>` for `T` has no end of instances, and [[the front end refuses it => 2.8]].
+**For a first version** compile every instance for its own arguments. There is then no shape, no door and no `.dict`, and the program has no dictionaries. You need [the names](names.md), [the dictionary of the compiler](names.md#the-dictionary-of-the-compiler), and from [the page on calls](calls.md) the procedures with four changes. The site's check runs the pseudocode with them, too:
+
+1. `dictionary` sets `mono` to true in every dictionary that it makes.
+2. `instance` marks every function as single, without asking `wantsMono`.
+3. `ObjType` puts nothing into `now.dicts`.
+4. `instanceMethod` asks `objectAt` for the object itself, with `false` as the last argument, in place of the shared twin. It gives no dictionary: the answer is `none, f, none` if `recv` is `none`, and otherwise `f, f, none`.
+
+Such a compiler is right as long as it comes to an end: a function that calls itself with `List<T>` for `T` has no end of instances, and [[the front end refuses it => 2.8]].

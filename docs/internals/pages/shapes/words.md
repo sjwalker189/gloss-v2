@@ -41,6 +41,7 @@ wordsOf(d):
 
 ```pseudo | The symbol of the dictionary d, which is written at its first mention.
 dictionaryName(d):
+    must(not d.shaped)
     s <- symbolIn(d.sym.pkg,
         ".dict." + d.sym.name)
     if s.def /= none:
@@ -57,8 +58,7 @@ dictionaryName(d):
             m.method)) to words
     for i in d.subdicts:
         o <- dictionaryOf(d.unit, i.index,
-            d.targs, typesAt(d.unit,
-            i.args, d))
+            typesAt(d.unit, i.args, d))
         append linkName(o.sym) to words
     for t in d.rtypes:
         append "type:" + linkText(typeOf(
@@ -71,13 +71,12 @@ dictionaryName(d):
         to now.tables
     return n
 
-dictionaryOf(u, index, implicit,
-        explicit):
+dictionaryOf(u, index, explicit):
     s, kind <- nameOf(u, index)
     if kind = "ObjStub":
         return dictionaryOf(s.reader.unit,
-            s.reader.index, [], explicit)
-    d <- dictionary(u, index, implicit,
+            s.reader.index, explicit)
+    d <- dictionary(u, index, [],
         explicit, false)
     d.sym <- mangled(s, d)
     return dictionaryName(d)
@@ -94,7 +93,7 @@ tableName(t, iface):
 1. The symbol is that of the instance with `.dict.` in front, in the same package: `main..dict.both[main.Point]`. If it has a node, the dictionary is written, or is just being written.
 2. **The node is declared before the words are made.** Two functions that call each other have dictionaries that point at each other. The inner call of `dictionaryName` finds the node, takes its address, and goes no further.
 3. A word is a reference in the object file, of 8 bytes with the type [`R_ADDR`](../ref/relocations.md), at 8 times its number. The word `none` has no reference, and stays 0.
-4. A table for an interface has no meaning if the type is an interface too, or if the interface is empty. Both happen, for the front end writes a pair where `x` becomes an interface, whatever `T` may be. The place is kept: another instance needs it.
+4. A table for an interface has no meaning if the type is an interface too, or if the interface is empty. So does a pair whose second type is no interface at all: a loop over a `Map<K, V>` has the pairs of `K` with `K` and of `V` with `V`. The front end writes a pair wherever a value may become an interface, whatever the types are later. The place is kept: another instance needs it.
 
 The symbol is read-only, may be there more than once ([`DUPOK`](../ref/symbol-kinds.md)), and has the size of its words. A dictionary without words has the size 0, and is still passed.
 

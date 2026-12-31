@@ -61,7 +61,8 @@ These words come from elsewhere:
 | `isExported(name)` | whether the name begins with [a capital letter](../backtypes/types.md#names-and-packages) |
 | `inTree(name)` | the name of a file, with the root of the tree in it |
 | `basicNumber(n)` | [a type that is built in](../ref/unit-codes.md), by its number |
-| `methodSymbol(t, s)` | the symbol of a method, [see below](#objects) |
+| `linkText(t)` | [the text for symbols](../backtypes/identity.md#three-texts-of-a-type) of a type |
+| `prefixOf(p)` | [the prefix](../backtypes/types.md#names-and-packages) of a package |
 | `isPointerEnum(fields)` | whether they are [such an enum](../backtypes/pointers.md#an-enum-that-is-one-pointer) |
 | `mangled(s, dict)` | the symbol of an instance, from that of the generic object: [see below](#objects), [[in 3.21 => 3.21]] |
 | `dictionary(...)`, `isInstance(dict)`, `shapedSignature`, `instance`, `shapeLater`, `ownInstance` | the work on generic objects, [[in 3.21 => 3.21]]. Without type arguments `mangled` gives `s`, `dictionary` an empty one and `isInstance` `false`, and the others are not called |
@@ -121,7 +122,7 @@ nameOf(u, index):
 3. The private root names what must be compiled: the [initialization](bodies.md#package-initialization), and all functions and variables.
 4. The bodies that were met on the way are read, until there are none left.
 
-The order of `imports` matters for one thing: the first package that has an object gives its place. They are the prelude, whose path is `gloss/prelude`, then `internal/core`, and then the packages of the unit's section `Pkg` in its order, each if it has export data. An object can be in the file of a package that only uses it, for [[export data are complete => 3.42]].
+If several packages have an object, the last one gives its place. Their copies are equal, so another order gives the same trees. `imports` has the prelude, whose path is `gloss/prelude`, then `internal/core`, and then the packages of the unit's section `Pkg` in its order, each if it has export data. An object can be in the file of a package that only uses it, for [[export data are complete => 3.42]].
 
 An object of another package that the unit only names has the code `ObjStub`, and is no place to read it from.
 
@@ -538,10 +539,50 @@ skipName(r):
 ```
 
 - A constant has its value, a variable only its type. An alias is no type of its own: it is declared after its type is read, since nothing can lead back to it. The same holds for a function, whose signature cannot name it.
-- Methods come after the type below the name is set, for their signatures may need it. Their symbol is made by `methodSymbol` of the type of the receiver without its package, in parentheses if it is a pointer, a dot, and the name: `Point.sum` or `(*Point).sum`. It belongs to the package of the receiver's type. A name that is not exported, and is of another package than that type, has the [prefix](../backtypes/types.md#names-and-packages) of its package and a dot in front.
+- Methods come after the type below the name is set, for their signatures may need it. Their symbol is made by `methodSymbol`, below.
 - What is behind `under` can be a name again that is not finished, as in `type Ring = ...` of a type that is just being read. Then `t` [waits for it](../backtypes/types.md#named-types), and gets its fields and its size when the other does. So does whoever asks for `under` in between: the answer is the unfinished name itself, and is none of the kinds.
 - Every `init` is a function of its own, and gets a number: `init.0`, `init.1`.
 - The type of a method of [[a shared instance => 3.21]] has one parameter more.
+
+```pseudo | The symbol of the method s for a receiver of the type t.
+methodSymbol(t, s):
+    named <- t
+    if t is Pointer:
+        named <- t.elem
+    p <- package("go")
+    if named.sym /= none:
+        p <- named.sym.pkg
+    stars <- ""
+    last <- t
+    while last is Pointer:
+        stars <- stars + "*"
+        last <- last.elem
+    name <- linkText(t)
+    if last.sym /= none:
+        name <- stars + last.sym.name
+    if t is Pointer:
+        name <- "(" + name + ")"
+    if not isExported(s.name) and
+            s.pkg /= p:
+        name <- name + "." +
+            prefixOf(s.pkg)
+    return symbolIn(p,
+        name + "." + s.name)
+```
+
+It is the type of the receiver without its package, in parentheses if it is a pointer, then a dot and the name: `Point.sum` or `(*Point).sum`, in the package of `Point`. A name that is not exported, and is of another package than the type, has the prefix of its package in front.
+
+No program declares a method for a type without a name, but [the back end makes such functions](../wrappers/methods.md#who-has-to-make-one): for the methods of `interface { Get() int }`, of a struct with embedded fields, and of a `**T`. They are in the package `go`, which has no file. The whole text of the type is their name, with the packages of the names in it, and only what stands behind nothing but stars has none. In the object file a colon follows the `go`:
+
+{{check shapes-methods}}
+| The type of the receiver | The method | Symbol in the object file |
+| --- | --- | --- |
+| `Cat` | `name` | `main.Cat.name` |
+| `*Cat` | `name` | `main.(*Cat).name` |
+| `Box<Cat>` of `kit` | `Get` | `kit.Box[main.Cat].Get` |
+| `interface { Name() string }` | `Name` | `go:interface { Name() string }.Name` |
+| `*Pages` in the package `runtime` | `first` | `runtime.(*Pages).first` |
+| `**Pages` | `first` | `go:(**Pages).runtime.first` |
 
 ```pseudo | What the compiler alone needs to know of a function, and where its body is.
 functionExt(ext, f, m):

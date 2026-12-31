@@ -35,17 +35,15 @@ shapedSignature(f, d):
         recv <- Field(pos: t.recv.pos,
             sym: t.recv.sym,
             typ: t.recv.typ)
-    first <- Field(pos: f.pos,
+    dict <- Field(pos: f.pos,
         sym: symbolIn(f.nname.sym.pkg,
         ".dict"), typ: Pointer(
         elem: Array(len: wordsOf(d),
         elem: basic("uintptr"))))
-    s <- Func(recv: recv,
-        params: [first] +
+    return Func(recv: recv,
+        params: [dict] +
         copies(t.params),
         results: copies(t.results))
-    s.hasShape <- true
-    return s
 
 copies(list):
     return [Field(pos: p.pos, sym: p.sym,
@@ -53,9 +51,9 @@ copies(list):
         for p in list]
 ```
 
-1. **A shared instance** gets `.dict` as its first parameter. A receiver stays in front of it. The other parameters are copied, since the variables of a function are kept in the fields of its signature, and a type can belong to several. `hasShape` lets [`identical`](../backtypes/identity.md) compare this signature with one of the real types.
+1. **A shared instance** gets `.dict` as its first parameter. A receiver stays in front of it. The other parameters are copied, not shared: a function keeps the variable of each parameter in the field `nname` of its signature, and later steps look for it there. Nothing on these pages would show a shared field. The function whose parameters were declared first would lose them.
 2. **One that shares nothing** is marked, and is then a function like any other. [The next page](single.md) says which these are.
-3. **A door** needs its shared instance. That is not read at once but put off, in a list. An instance of a type can be in the middle of its own declaration here, and its shape is only known when it is complete. [`readBodies`](../reading/unit.md#the-private-root) empties this list before it reads the next body.
+3. **A door** needs its shared instance. That is not read at once but put off, in a list. The arguments can be types in the middle of their own declaration: `struct Node<T> { at: ?*Held<Node<T>> }` mentions `Held<Node<int>>` while `Node<int>` is read, and a type has no shape before it is complete. [`readBodies`](../reading/unit.md#the-private-root) empties this list before it reads the next body.
 
 An instance of a type is treated the same way by `ObjType`: it is put into `now.dicts`, and its shared twin is read later. Its methods come with it, all of them, whether anybody calls them or not.
 
@@ -138,7 +136,7 @@ instanceRef(r, pos):
         [], explicit, true)
     return w, f, addressNode(pos,
         dictionaryOf(r.unit, i.index,
-        [], explicit))
+        explicit))
 
 subdictionary(r, pos, k, t):
     return value(CONVNOP(pos: pos, typ: t,
@@ -160,7 +158,7 @@ The first value in the unit says whether the arguments depend on the parameters 
 
 `exprFuncInst` is an instance as a value, `val f = boxed<Point>;`. Outside of shared bodies that is the door, a function that needs nothing. In a shared one it is a closure, which keeps the dictionary.
 
-No function has `implicits`, for one cannot be declared in another.
+Neither a function nor a type with methods can be declared in a function. So what a body calls has no `implicits`, and `objectAt` gets an empty list for them.
 
 `objectAt` is asked for the door in the second case even if the door is only passed over, since it is what says whether the instance shares its body. So a door is compiled for each instance that a program calls, and [[the linker leaves it out => 6.5]] if nobody has taken its address.
 
@@ -197,7 +195,7 @@ instanceMethod(r, pos, recv, s, k):
         r.unit, i.index, [], explicit,
         true), s)
     d <- addressNode(pos, dictionaryOf(
-        r.unit, i.index, [], explicit))
+        r.unit, i.index, explicit))
     if recv = none:
         return none, f, d
     return methodExpr(pos, recv, s), f, d
@@ -311,8 +309,7 @@ closureOver(r, pos, t, kept, init):
             v <- keptIn(pos, x, init)
             append captured(pos, g, v)
                 to inner
-            if i = 1 and
-                    x.typ is Interface:
+            if x.typ is Interface:
                 append statement(CHECKNIL(
                     pos: pos,
                     x: ITAB(pos: pos,
@@ -328,9 +325,9 @@ unplaced(list):
 `curried` is for `b.offer` without a call: the receiver and the dictionary are computed now and kept, and the rest are parameters. `wrapped` is for `Best<Point>.offer`, where the receiver is a parameter too, and keeps the dictionary alone. The name `inner[0]` stands for the function: a function with a name needs no place in the closure, and one that came out of a dictionary does.
 
 - What is kept is put into a temporary first. The program may change `b` later, and `b.offer` has the old one.
-- The value `x.area` of an interface that is `nil` must fail where it is written, and not later where it is called. `CHECKNIL` reads the table of `x` for that. It is the second in `kept`, `i = 1`, that is a receiver.
+- The value `x.area` of an interface that is `nil` must fail where it is written, and not later where it is called. `CHECKNIL` reads the table of `x` for that. Only the receiver can be an interface: the others in `kept` are a function and a dictionary.
 - The parameters are `unplaced`: they get the position that no line of the program has.
 - Where the arguments are known, as in `main`, `b.offer` needs no closure of this kind. It becomes an ordinary [`METHVALUE`](../wrappers/methods.md#a-method-as-a-value) of the method `(*Best[main.Point]).offer`, which is the door. It looks for its method in the type of the receiver. If that is the result of a call, say `best<Point>().offer`, the function that was called is the shared one, and its result has shapes in its type. The front end knows this and puts [`exprReshape`](../reading/expressions.md#conversions) around the call, which gives it the real type back. A method with parameters of its own always takes the closure.
 - In a [single instance](single.md), `x.area` with an `x` of the type `T` is a `METHVALUE` too. If `T` is `*Point`, the method wants a `Point`, and `itsReceiver` loads it. Everywhere else the front end has written the load.
 
-**What goes wrong otherwise.** If the dictionary is passed before the receiver, a method works for no type and shows it at once. Harder to find: a mention in a shared body that asks for the door of an instance of shapes. There is none, and the dictionary of such an instance would have words with shapes in them, so let `dictionaryName` stop when an argument has a shape. That check costs nothing, and finds nearly every mistake on this page.
+**What goes wrong otherwise.** If the dictionary is passed before the receiver, a method works for no type and shows it at once. Harder to find: a mention in a shared body that asks for the door of an instance of shapes. There is none, and the dictionary of such an instance would have words with shapes in them. The `must` at the start of [`dictionaryName`](words.md#writing-one) stops there. It costs nothing, and finds nearly every mistake on this page.

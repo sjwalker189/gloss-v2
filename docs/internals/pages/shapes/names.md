@@ -17,12 +17,13 @@ These words come from elsewhere. The table serves [the page before](sharing.md) 
 | `string(r)` | the next value, a text |
 | `typeRef`, `typeOf`, `nameOf`, `selector`, `position`, `objectAt` | [the procedures of 3.19](../reading/unit.md) |
 | `symbol`, `symbolIn`, `basic`, `under`, `hasShape`, `identical`, `linkText`, `methodSymbol` | [the same as there](../reading/unit.md) |
-| `outside(t)` | whether `t` has the flag [`typeNotInHeap`](../backtypes/types.md#named-types) |
-| `shortened(s)` | `s`, or if it has more than 500 bytes, 64 hexadecimal digits: [the hash](../backtypes/types.md#shapes) |
+| `outside(t)` | whether `t` has the flag [`typeNotInHeap`](../backtypes/types.md#named-types): it is the type `nih` of `internal/runtime/sys`, or an array, a struct or a name with one in it |
+| `unfinished(t)` | whether `t` is a name whose type is [still being read](../backtypes/types.md#named-types), of the kind `TFORW` |
+| `shortened(s)` | `s`, or if it has more than 500 bytes, [its hash](../backtypes/identity.md#the-hash) in 64 hexadecimal digits. The first byte of the SHA-256 is xored with ff there: a plain hash gives another name |
 | `lastPart(s, x)` | the end of `s` from the last place where `x` begins, or `""` if it is not in `s` |
 | `without(s, x)` | `s` without `x` at its end, if it has that |
 | `behind(s, x)` | what follows `x` in `s`, which has to begin with it |
-| `linkName(s)` | the text of a symbol [in the object file](../contract/names.md#the-name-of-a-function): the prefix of its package, a dot, the name; or the name that [`linkname`](../reading/unit.md#objects) has given it |
+| `linkName(s)` | the text of a symbol [in the object file](../contract/names.md#the-name-of-a-function): the [prefix](../backtypes/types.md#names-and-packages) of its package, a dot, the name. Behind the prefix `go` stands a colon in place of the dot |
 | `instanceName(s)` | the path of the package of `s`, a byte 0, and its name |
 | `value`, `statement`, `typeNode`, `methodType`, `methodExpr`, `typeName` | [typing, 3.18](../reading/typing.md) |
 | `addressOf`, `addressNode`, `typeWord`, `whole`, `newClosure`, `captured`, `keptIn`, `after`, `fieldOf`, `declareParams` | [reading a body, 3.20](../reading/expressions.md) |
@@ -31,8 +32,6 @@ These words come from elsewhere. The table serves [the page before](sharing.md) 
 
 ```pseudo | The symbol of the instance with the dictionary d, from the symbol s of the generic object.
 mangled(s, d):
-    if not isInstance(d):
-        return s
     number <- lastPart(s.name, "·")
     method <- ""
     if number = "":
@@ -69,7 +68,7 @@ isInstance(d):
     return d /= none and d.targs /= []
 ```
 
-The arguments go behind the name of what they belong to, and that is not always the end.
+Without arguments all this gives `s` itself. With them they go behind the name of what they belong to, and that is not always the end.
 
 {{table shapes-names}}
 

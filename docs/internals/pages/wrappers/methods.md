@@ -25,13 +25,12 @@ These words come from other chapters:
 | Word | What it gives |
 | --- | --- |
 | `any`, `count` | [lists, as in 3.18](../reading/calls.md) |
-| `basic`, `linkText`, `hasShape`, `identical`, `isInstance`, `outside` | types, [as in the chapter before](../shapes/names.md) |
-| `unfinished(t)` | whether `t` is a name whose type is [still being read](../backtypes/types.md#named-types), of the kind `TFORW` |
+| `basic`, `linkText`, `hasShape`, `identical`, `isInstance`, `outside`, `unfinished` | types, [as in the chapter before](../shapes/names.md) |
 | `symbol`, `symbolIn`, `methodSymbol`, `newFunc`, `declareParams` | [symbols and functions, 3.19](../reading/unit.md#objects) and [3.20](../reading/bodies.md) |
 | `find`, `embeddedIn`, `methodExpr`, `addressOf`, `typeNode`, `value`, `statement` | [typing, 3.18](../reading/calls.md) |
 | `parameterNames`, `tailCall`, `copies` | [the door of an instance](../shapes/calls.md) |
 | `sortedByName(l)` | methods in [the order of methods](../backtypes/identity.md#the-order-of-methods) |
-| `canInline(f)` | whether the body of `f` could be put [[in place of a call => 3.25]] |
+| `canInline(f)` | whether the body of `f` can be put [[in place of a call => 3.25]]. For a function of an imported package it can if the export data gives [its cost](../reading/unit.md#objects), whatever the flags of this compile are. For one of our own the inliner has decided it by now, and with `-l` the answer is no |
 
 ## Who has to make one
 
@@ -65,9 +64,9 @@ ownPart(u, dict):
 
 A type in the export data of another package has been seen by the compile of that package, or by one before it. Its wrappers are there. The exception is a part of a generic object: with our arguments it may give a type that nobody has seen before. `ownPart` says which is which.
 
-A method value is in a body, and bodies are read here for our own part only. (With [[inlining => 3.25]] the bodies of others are read, too. Their method values have been seen, like their types: keep them in a list of their own, and begin with it.)
+A method value is in a body, and bodies are read here for our own part only. (With [[inlining => 3.25]] the bodies of others are read, too. Their method values have been seen, like their types: keep them in a list of their own, and begin with it. Each wrapper goes through the inliner too, as soon as it is made. If a method value comes to light in it, or in a closure in it, `wrapValue` makes its function at once, unless it is in `done`.)
 
-A pointer type is not noted, since the wrappers for `*Point` are made with those for `Point`. An unfinished type is noted at the end of its `ObjType`. The type that a name stands for, the `struct {...}` behind `Point`, is [read there without a note](../reading/unit.md#types), for it has no methods that the name has not.
+A pointer type is not noted, since the wrappers for `*Point` are made with those for `Point`. An unfinished type is noted at the end of its `ObjType`, and must not be before. The type can be an instance that is made here first, and be mentioned on the way by a type of another package that contains it. That mention alone would say that the others have it. The type that a name stands for, the `struct {...}` behind `Point`, is [read there without a note](../reading/unit.md#types), for it has no methods that the name has not.
 
 ```pseudo | All wrappers of a package. It runs when the bodies are read and the calls are inlined.
 makeWrappers():
@@ -79,11 +78,11 @@ makeWrappers():
         if name not in seen:
             append name to seen
             wrapType(t)
-    seen <- []
+    done <- []
     for v in now.wantedValues:
         s <- valueSymbol(v)
-        if s not in seen:
-            append s to seen
+        if s not in done:
+            append s to done
             wrapValue(v, s)
 
 wrapType(t):
@@ -120,11 +119,10 @@ wrapMethod(t, w, m):
             fun: symbol("go.runtime",
             "panicwrap").def)]))
             to f.body
-    first <- x.typ is Pointer
     if w is Pointer and
             w.elem is Pointer:
         x <- behindPointer(x)
-    passOn(f, x, m, first)
+    passOn(f, x, m)
 
 madeHere(t):
     if t = basic("error"):
@@ -158,21 +156,21 @@ behindPointer(x):
 2. For each method there is one wrapper with the type as its receiver, and one with a pointer to it. For an interface only the first makes sense. A type that lies [outside of the heap](../backtypes/types.md#named-types) needs a third, `**T`: a pointer to such a type is a plain number to the collector and cannot be the second word of an interface, so that word is the address of the pointer.
 3. Three wrappers are not made. One whose receiver is that of the method: it would be the method. One for a `T` around a method of `*T`: a copy would be changed and thrown away. And those of a type that another package declares, though it was noted here: a generic body of ours can be the first to mention it.
 4. `error` is declared by no package. The package `runtime` makes `error.Error`, whether it mentions it or not.
-5. The name is that of [the method of the pointer](../reading/unit.md#objects), `(*Point).area`, in the package of the type. If the program had declared one, there would be two functions of one name. It cannot: a type has one method of a name.
+5. The name is that of [the method of the pointer](../reading/unit.md#objects), `(*Point).area`, in the package of the type, or in the package `go` if the type has no name. If the program had declared one, there would be two functions of one name. It cannot: a type has one method of a name.
 
 A `nil` pointer in an interface has a type and no point behind it. Loading it would stop the program with a message about an address. The test in front calls `panicwrap` instead, which reads its caller's name, takes it apart at the parentheses, and says `value method main.Point.area called using nil *Point pointer`. So the form of the symbol is a promise to the runtime.
 
 ## The body
 
-```pseudo | The call. x is what the wrapper has for a receiver, and first whether it was a pointer when it came.
-passOn(f, x, m, first):
+```pseudo | The call. x is what the wrapper has for a receiver.
+passOn(f, x, m):
     want <- m.typ.recv.typ
+    first <- x.typ is Pointer
     way <- find(x.typ, m.sym).through
     for g in way:
         x <- value(XDOT(pos: now.noFile,
             x: x, sel: g.sym,
             implicit: true))
-    outer <- now.func
     now.func <- f
     if want = now.anyReceiver.typ:
         fun <- typeNode(XDOT(
@@ -212,7 +210,6 @@ passOn(f, x, m, first):
     else:
         tailCall(f, now.noFile, fun, args,
             m.typ)
-    now.func <- outer
 ```
 
 For all that a program can declare, `way` is empty, and two cases are left: an interface, whose method is called through its table, and a value behind a pointer. The rest of the procedure is for the next section.
@@ -237,11 +234,12 @@ wrapValue(v, s):
         class: PAUTOHEAP, func: f,
         isClosureVar: true, byval: true)
     append x to f.closureVars
-    passOn(f, x, v.method,
-        x.typ is Pointer)
+    passOn(f, x, v.method)
 ```
 
 The value `p.area` is a [closure](../reading/expressions.md#closures) of two parts, the address of `Point.area-fm` and a copy of `p`. The type of the receiver is that of the method, so there is nothing to load and nothing to test. All closures for one method use one function, which is why it has a symbol and is not made at the expression.
+
+`needctxt` says that the function finds its closure in the [register for it](../contract/names.md#registers-with-one-purpose), and `closureVars` is the list by which it finds `.this` there. At this stage only `-fm` functions have the mark. A function literal gets it in [[walk => 3.34]], if it is still a closure by then.
 
 ## Promoted methods
 
@@ -260,7 +258,7 @@ promoted(t):
     out <- []
     hidden <- [m.sym
         for m in membersIn(t)]
-    passed <- [t]
+    passed <- []
     level <- below(t, false)
     while level /= []:
         found <- []
@@ -285,7 +283,6 @@ promoted(t):
             if count([g for g in found if
                     g.member.sym = m.sym])
                     = 1 and
-                    m.typ is Func and
                     m.typ.recv /= none:
                 append Field(sym: m.sym,
                     typ: m.typ,
@@ -312,9 +309,9 @@ membersIn(t):
     return t.methods ?? []
 ```
 
-The search goes level by level, like [`find`](../reading/calls.md#fields-and-methods). A name that is found hides the same name further down. If it is there twice on one level, neither counts, and both hide what is below. `behindPointer` remembers whether the way went through a pointer: then even a wrapper for `T` can pass an address on that is not one of its own copy.
+The search goes level by level, like [`find`](../reading/calls.md#fields-and-methods). A name that is found hides the same name further down. If it is there twice on one level, neither counts, and both hide what is below. A field hides a method in the same way, and makes no wrapper: only a method has a receiver in its type. `passed` is there so that the search ends, for a type can contain a pointer to itself. It changes no answer, since all that a second visit could find is hidden by the first. `behindPointer` remembers whether the way went through a pointer, at any of its fields: then even a wrapper for `T` can pass an address on that is not one of its own copy.
 
-Such a wrapper can be a **jump**. If it was given a pointer and the method wants a pointer, the arguments are where the method expects them, except the first, and the wrapper has nothing to do afterwards. `TAILCALL` puts the new receiver into its register and jumps, so the wrapper needs no frame. (In the dump the call has the word `NoInline`: inlining puts it there, and it must leave a jump alone.) If the method could be inlined, that is better still, and the call is an ordinary one. A wrapper that loads a value is never a jump: it passes other arguments than it got.
+Such a wrapper can be a **jump**. If it was given a pointer and the method wants a pointer, the arguments are where the method expects them, except the first, and the wrapper has nothing to do afterwards. `TAILCALL` puts the new receiver into its register and jumps, so the wrapper needs no frame. (It is so on all three machines. In the dump the call has the word `NoInline`: inlining puts it there, and it must leave a jump alone.) If the method can be inlined, that is better still, and the call is an ordinary one. A wrapper that loads a value is never a jump: it passes other arguments than it got.
 
 ## Why the runtime must know
 
