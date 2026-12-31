@@ -26,7 +26,7 @@ Some branches have their mark from the start. The builder of the SSA marks the [
 | 2 | the end of the function |
 | 3 | the end of the program: a panic |
 
-Each block gets two of them. `near` is what the block itself has. `sure` is what the program comes to from here in any case: of the ranks of the two ways, the smaller one. A block with two panics below it is as bad as a panic. If one way is harmless, so is the block.
+Each block gets two of them. `near` is what the block itself has. `sure` is what the program comes to from here in any case: of the ranks of the two ways, the smaller one. A block with two panics below it is as bad as a panic. If one way is harmless, so is the block. A jump table, with its many ways, counts as harmless. Of a `Defer` block only the first way counts: the second is taken only after a panic was [recovered](../build/defers.md).
 
 ```pseudo | Which way out of a block is likely.
 guess():

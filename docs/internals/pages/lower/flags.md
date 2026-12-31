@@ -1,7 +1,7 @@
 title: One set of flags
 tab: One set of flags
-chapter: 4.18
-place: 2
+chapter: 4.19
+place: 3
 need: Required, also with -N: without it a branch can read the flags of another comparison.
 search: How the Gloss compiler makes sure that the condition flags of the processor hold the right comparison at every branch and selection. Which flags are kept from one block to the next, where a comparison is made again, and what is different on amd64, where the comparison may be a load.
 
@@ -15,14 +15,13 @@ A comparison leaves its answer in four bits of the processor, the [[flags]]. In 
 
 Other values have the same problem with registers, and [[4.20]] solves it by storing them on the stack. Flags are not worth storing. A comparison costs one instruction, as much as a load, so it is simply made again. The pass `flagalloc` finds the places.
 
-**In** comes a function whose blocks and values have [[their final order => 4.19]]; the pass runs after the scheduler, which this chapter does not need otherwise. **Out** goes a function in which at every place where flags are read, the last value above that has anything to do with flags is the one that is read. `live` of a block says whether flags are kept beyond its end.
+**In** comes a function whose blocks and values have [their final order](schedule.md). **Out** goes a function in which at every place where flags are read, the last value above that has anything to do with flags is the one that is read. `live` of a block says whether flags are kept beyond its end.
 
 ## Who writes the flags
 
-```pseudo | What a value has to do with the flags.
-isFlags(v):
-    return v.type.kind = "flags"
+`isFlags(v)` is [true](schedule.md#the-classes) if the type of v is `flags`.
 
+```pseudo | Whether the flags are lost after v.
 spoils(v):
     return has(v, "clobberFlags") or
         v.type.kind = "tuple" and
@@ -30,7 +29,7 @@ spoils(v):
             for p in v.type.parts)
 ```
 
-`givesFlags` of a tuple would be true as well for `ADDSflags`, which has a sum and the flags as its two results. Here such a tuple counts as a value that spoils the flags. They are there again with its `Select1`, which is a value of the type `flags` and stands directly behind it.
+[The scheduler](schedule.md#the-classes) counts a pair such as that of `ADDSflags`, a sum and the flags, among what gives flags. Here the pair counts as a value that spoils them. They are there again with its `Select1`, which is a value of the type `flags` and stands directly behind it.
 
 ## What the ends of blocks keep
 
@@ -100,32 +99,13 @@ Then `keeps` is corrected. If the end of b reads flags for its branch, there is 
 
 ## Making them again
 
-```pseudo | Which flags are needed at a place where they are not.
-findAgain(b):
-    f <- atStart(b)
-    for v in b.values:
-        for a in v.args:
-            if isFlags(a) and a /= f:
-                a.again <- true
-                f <- a
-        f <- after(v, f)
-    for c in b.controls:
-        if isFlags(c) and c /= f:
-            c.again <- true
-    if b.keeps /= none and b.keeps /= f:
-        b.keeps.again <- true
-```
-
 ```pseudo | Making them there.
 makeAgain(b, old):
     f <- atStart(b)
     values <- b.values
     b.values <- []
     for v in values:
-        if v.again and
-                memoryOf(v) /= none:
-            append v to old
-            split(v)
+        takeApart(v, old)
         for i in upto(0, len(v.args) - 1):
             a <- v.args[i]
             if isFlags(a) and a /= f:
@@ -159,10 +139,9 @@ copyFlags(v, b):
         if made[i] /= none:
             setArg(c, i, made[i])
     return c
-
-split(v):
-    stop "only amd64 has such values"
 ```
+
+Two of these steps are for amd64 alone and [explained there](#what-amd64-does-otherwise): `findAgain` and `takeApart`. On arm64 they change nothing in the result, so leave both out.
 
 f is what the flags hold while the walk goes down the block. If a value reads others, a copy of the comparison goes directly before it. If the branch does, the copy goes to the end. And if the block has promised to keep some that are not there, it makes them last of all. That copy has no user that the SSA could show: the values further down still name the original. It is not dead, and [[dead code]] must not be removed after this pass.
 
@@ -189,13 +168,38 @@ removeOld(old):
             if not v.gone]
 ```
 
-It goes on as long as one of them has no user. When a comparison goes, its arguments may be others in the list. `freeValue` [gives the numbers back](../phis/copies.md#numbers-come-back) in the order in which the values are removed. Only originals that a branch or the end of a block replaced are in the list. One whose readers were all inside of blocks may stay behind without a user, which costs an instruction, and is rare: the scheduler has put it next to its first reader.
-
-`findAgain`, `v.again` and `split` do nothing on arm64. They are for amd64.
+It goes on as long as one of them has no user. When a comparison goes, its arguments may be others in the list. The numbers of the removed values are not given out again: `freeValue` is not called here. Only originals that a branch or the end of a block replaced are in the list. One whose readers were all inside of blocks may stay behind without a user, which costs an instruction, and is rare: the scheduler has put it next to its first reader.
 
 ## What amd64 does otherwise
 
-There a comparison can have [an operand in memory](arm64.md#what-amd64-does-otherwise): `CMPQload` loads and compares. It cannot be made again further down, where memory may have changed. So before anything is copied, every comparison that will be needed again is known, which is what `findAgain` is for. `split` then takes such a value apart by [21 rules of their own](../ref/rules-amd64-late.md): `(CMPQload p x mem)` becomes `(CMPQ (MOVQload p mem) x)`. The new load is put before it, into the block's new list, and is made once. The comparison can be made again from its register.
+There a comparison can have [an operand in memory](arm64.md#what-amd64-does-otherwise): `CMPQload` loads and compares. It cannot be made again further down, where memory may have changed. So before anything is copied, every comparison that will be needed again is known, which is what `findAgain` is for:
+
+```pseudo | Which flags are needed at a place where they are not, on amd64.
+findAgain(b):
+    f <- atStart(b)
+    for v in b.values:
+        for a in v.args:
+            if isFlags(a) and a /= f:
+                a.again <- true
+                f <- a
+        f <- after(v, f)
+    for c in b.controls:
+        if isFlags(c) and c /= f:
+            c.again <- true
+    if b.keeps /= none and b.keeps /= f:
+        b.keeps.again <- true
+
+takeApart(v, old):
+    if v.again and
+            memoryOf(v) /= none:
+        append v to old
+        split(v)
+
+split(v):
+    stop "see chapter 4.17"
+```
+
+`split` takes such a value apart by [21 rules of their own](../ref/rules-amd64-late.md): `(CMPQload p x mem)` becomes `(CMPQ (MOVQload p mem) x)`. The new load is put before it, into the block's new list, and is made once. The comparison can be made again from its register.
 
 Because so many instructions of amd64 spoil the flags, the scheduler's rule that [readers come early and comparisons late](schedule.md#the-classes) matters more there.
 

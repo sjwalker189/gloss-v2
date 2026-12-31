@@ -1,7 +1,7 @@
 title: Work that every turn repeats
 tab: Moving out of loops
 chapter: 4.18
-place: 3
+place: 2
 need: Optional. It only makes loops quicker.
 search: How the Gloss compiler moves a computation out of a loop if it gives the same on every turn. Which values are bound to the loop, why addresses and loads stay, where the others go, and why only innermost loops are looked at.
 
@@ -58,7 +58,7 @@ The values that are not bound by themselves are those with the fact `earlyOk`: a
 - A division by a number that may be 0 stops the program on amd64, and it has no `earlyOk` there. On arm64 it gives 0 and could move.
 - **A pointer that is computed.** In `if i < len(l) { ... l[i] ... }` the address is right only behind the test. Computed before it, it could point behind the end of its object, into the next one, and the [[garbage collector]] would find it in a register and keep the wrong object alive, or stop the program. The kind `pointer` counts here, and no other.
 
-`Select0` and `Select1` have no `earlyOk`, but are left out of the first list on purpose: such a value goes where the operation that gives the pair goes. If that is bound, so is the `Select`, as its user.
+`Select0` and `Select1` have no `earlyOk`, but are left out of the first list on purpose: such a value goes where the operation that gives the pair goes. If that is bound, so is the `Select`, as its user. On arm64 every operation that gives a pair is bound, so the rule decides something only on amd64, for `MULQU2`, `BSFQ` and `BSRQ`.
 
 ## Where they go
 

@@ -5,9 +5,11 @@ place: 2
 need: Required: machine code has an order, and stores, loads, flags and nil checks need a correct one. How to choose among the correct ones is open to you.
 search: How the Gloss compiler puts the values of a block into the order in which they become instructions. What has to wait for what, eleven classes from phis to control values, how ties are decided, and what is removed afterwards because it only held the order.
 
-{{dump ssa at critical in running/lower.gl :: b4: :: Ret | v33 = MakeResult, v31 = Select0 | A block of `at` before the pass. The order means nothing: the result stands before what it is made of.}}
+{{dump stored at layout in running/lower.gl :: b4: :: Ret | v33 = MakeResult, v29 = LDP | A block of `at` before the pass, with its values as they stand in the list. The order means nothing: the result stands before what it is made of. (The compiler's own dump hides this. As long as values have no order it [writes them in one that can be read](../ssa/dump.md).)}}
 
 {{dump ssa at schedule in running/lower.gl :: b4: :: Ret | v29 = LDP, v18 = Select1, v31 = Select0 | Afterwards it is the order of the instructions. `LDP` loads two registers at once, and both selections stand directly behind it.}}
+
+{{code docs/internals/running/lower.gl at}}
 
 Until now a block was a set of values. What has to come first was said by the arguments alone. This made every pass before simpler, for it could put a value into a block without asking where. From here on the order counts. The [register allocator](../regalloc/walk.md) goes through each block from top to bottom, and the code generator writes the instructions in the same order.
 
@@ -18,7 +20,7 @@ A block is done by itself, in these steps: give each value a class; find for eac
 ## What has to wait
 
 - **A value waits for its arguments** in the same block. Phis wait for nothing, since they take their arguments at the ends of other blocks. A phi of a loop may take a value of its own block, which comes later.
-- **A load waits for the store that it reads**, which is its argument. It must also come before the *next* store, and no argument says so. So the next store waits for it.
+- **A load waits for the store that it reads**, which is its argument. It must also come before the *next* store, and no argument says so. So the next store waits for it. The same holds for all that takes memory and gives none, such as a nil check.
 - **What needs a checked pointer waits for the check**, because the check gives the pointer and is an argument.
 
 The second rule needs the next store for each state of memory. Within one block each state has at most one, because the states are a chain. `m.store` can be left over from another block, so its block is asked too.
@@ -110,6 +112,9 @@ classOf(v, b):
     if stepsOn(v, b): return 9
     return 7
 
+isFlags(v):
+    return v.type.kind = "flags"
+
 givesFlags(v):
     return isFlags(v) or
         v.type.kind = "tuple" and
@@ -126,13 +131,17 @@ stepsOn(v, b):
         p.args[e.index] = v
 ```
 
-`has`, `holdsMemory` and `isFlags` are [explained before](tighten.md#the-records) and [here](flags.md#who-writes-the-flags). The order of the questions counts. A value that both reads and gives flags has class 6. A store that reads flags has class 5.
+`has` and `holdsMemory` are [explained before](tighten.md#the-records). The order of the questions counts. A value that both reads and gives flags has class 6. A store that reads flags has class 5.
 
 **Class 3 must be exact**, for the results of a call are in registers that the next instruction may use. It works because classes 0 to 2 wait for nothing within the block and are all placed before the first pair is made. When the operation is placed, its selections are the only ones with a class so small. This needs all of them to be in the same block as the operation, for which [[a pass of its own => 4.13]] takes care.
 
-**Class 9.** In `count` the loop computes `i * i` and then `i + 1`. The phi `i` and the new number should share one register, so that no copy is needed at the end of the turn. That works only if nobody needs the old number after the new one is made. `stepsOn` recognizes the case: a value with one argument, which is a phi of the block behind, and the phi takes this very value on the way from here. If the phi has no other use, there is nothing to wait for.
+**Class 9.** This function counts and sums up:
 
-{{dump ssa count schedule in running/lower.gl :: b4: :: Plain | v16 = ADDconst, v14 = MADD | The body of the loop in `count`. `v8` is `i`. The product and sum come first, and then the step.}}
+{{code docs/internals/running/lower.gl count}}
+
+Its loop computes `i * i` and then `i + 1`. The phi `i` and the new number should share one register, so that no copy is needed at the end of the turn. That works only if nobody needs the old number after the new one is made. `stepsOn` recognizes the case: a value with one argument, which is a phi of the block behind, and the phi takes this very value on the way from here. If the phi has no other use, there is nothing to wait for.
+
+{{dump ssa count schedule in running/lower.gl :: b4: :: Plain | v14 = MADD, v16 = ADDconst | The body of the loop in `count`. `v8` is `i`, a phi in the head of the loop, `b2`. The product and sum come first, and then the step.}}
 
 ```pseudo | The pass.
 schedule():
@@ -154,6 +163,8 @@ schedule():
         b.values <- inOrder(b)
     for b in fn.blocks:
         unlink(b)
+    for b in fn.blocks:
+        dropAnchors(b)
 ```
 
 `used` says that some value of the same block takes this one. A control value is not counted there. If optimization is off, `used` is not set, so a debugger meets the lines more in their order.
@@ -173,8 +184,7 @@ comesBefore(x, y):
         return x.pos.file < y.pos.file
     if x.pos.place /= y.pos.place:
         return x.pos.place < y.pos.place
-    if x.op /= "Phi" and
-            len(x.args) /= len(y.args):
+    if len(x.args) /= len(y.args):
         return len(x.args) > len(y.args)
     if x.uses /= y.uses:
         return x.uses > y.uses
@@ -189,7 +199,7 @@ Only the classes are needed for correct code. The rest makes the code a little b
 
 1. Values that nobody in the block needs come later. They would only occupy a register until the end.
 2. Then [the position](../backtypes/positions.md) in the program decides, so a debugger that steps through goes forward. Positions are compared as whole numbers, with column and mark.
-3. More arguments come first: they may free more registers. This is not asked if x is a phi.
+3. More arguments come first: they may free more registers.
 4. More users come first.
 5. The constant, the type and the number decide the rest. They have no meaning. They are there because the result must not depend on chance. The same program has to give the same bytes each time it is compiled.
 
@@ -199,9 +209,9 @@ Only the classes are needed for correct code. The rest makes the code a little b
 
 ## What only held the order
 
-A nil check gives its pointer back, so that loads wait for it. Now the order is fixed, and the loads can take the pointer itself. Otherwise the allocator would think there are two pointers. The check stays, with the type `void`, which tells the allocator that it needs no register for a result.
+A nil check gives its pointer back, so that loads wait for it. Now the order is fixed, and the loads can take the pointer itself. Otherwise the allocator would think there are two pointers. The check stays, with the type `void`, which tells the allocator that it needs no register for a result. (In the steps the word `void` is the type with this kind.)
 
-`SPanchored` is the same for the stack pointer. It ties an address on the stack to a state of memory, so that the address is not computed before the stack has been made ready. It is not needed any longer, and goes. Its [number goes back](../phis/copies.md#numbers-come-back) to the front of the free ones, one after another in the order of blocks and values.
+`SPanchored` is the same for the stack pointer. It ties an address on the stack to a state of memory, so that the address is not computed before the stack has been made ready. It is not needed any longer, and goes. Its number [can be used again](../phis/copies.md#numbers-come-back), and the last one that goes is the first to be used.
 
 ```pseudo | What only held the order is taken away.
 unlink(b):
@@ -216,9 +226,14 @@ unlink(b):
         c.uses <- c.uses - 1
         a.uses <- a.uses + 1
         b.controls[i] <- a
+
+dropAnchors(b):
     for v in b.values:
         if has(v, "nilCheck"):
             v.type <- void
+    for v in b.values:
+        if v.op = "SPanchored":
+            freeValue(v)
     b.values <- [v for v in b.values
         if v.op /= "SPanchored"]
 

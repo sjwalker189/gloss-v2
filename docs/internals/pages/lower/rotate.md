@@ -1,7 +1,7 @@
 title: Turning loops round
 tab: Turning loops
 chapter: 4.19
-place: 3
+place: 4
 need: Optional. It saves one jump on each turn of a loop.
 search: How the Gloss compiler turns a loop so that its test stands at the end. Which block comes first, how loops in loops are moved together, and how a small loop is placed in one line of the cache.
 
@@ -128,7 +128,7 @@ A processor fetches instructions in lines of 64 bytes. A loop of five instructio
 2. Do nothing if s is 0 or more than 64. If the loop is entered from above, with `hot` equal to 2, do nothing if s is more than 32: there the filling is run once for each entry.
 3. If fewer than s bytes are left in the present line, fill it with instructions that do nothing.
 
-With `-N` neither the pass nor the filling is done.
+With `-N` neither the pass nor the filling is done. If the compiler is given a profile of a run, it adds 4 to `hot` in the functions that ran most, which you can leave out.
 
 ## Testing your own
 

@@ -43,7 +43,7 @@ In the source `asm` is a constant named after the instruction, `arm64.afmuld` fo
 | `commutative` | `bool` | [the rules](language.md#matching), which try both orders; the search for equal values. Speed |
 | `resultInArg0` | `bool` | the register allocator. Without it the instruction gets a register it does not write |
 | `resultNotInArgs` | `bool` | the register allocator. Without it a result overwrites an argument that is still needed |
-| `clobberFlags` | `bool` | [[4.18]]: flags are made again after such a value. An operation that gives flags as a result needs no such mark, for that says the same (only `MULQU` and `MULLU` have both) |
+| `clobberFlags` | `bool` | [[4.19]]: flags are made again after such a value. An operation that gives flags as a result needs no such mark, for that says the same (only `MULQU` and `MULLU` have both) |
 | `needIntTemp` | `bool` | the register allocator, which finds one more register |
 | `call` | `bool` | whoever removes values, for a call stays although nothing uses its result; the register allocator, the order of values and the maps of live pointers, for at a call every register is lost |
 | `tailCall` | `bool` | the same, for a call that never comes back |

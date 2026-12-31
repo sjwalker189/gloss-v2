@@ -5,9 +5,9 @@ place: 1
 need: Optional for most functions: the compiler leaves it out with -N. A function of 10,000 blocks needs it, or its registers take too long to give out.
 search: How the Gloss compiler moves a value from the block that computes it to the block that needs it. Which values may move, the lowest block above all uses, why nothing goes into a deeper loop, loads and the state of memory, and constants for phis. With the records that all steps of these chapters work on.
 
-{{dump ssa pick checkLower in running/lower.gl :: b1: :: GT | v16 = ADDconst, v12 = MOVDload | `pick` before the pass. `d` is computed in `b1`, whether anybody needs it or not.}}
+{{dump ssa pick checkLower in running/lower.gl :: b1: :: GT | v12 = MOVDload, v16 = ADDconst | `pick` before the pass. `d` is computed in `b1`, whether anybody needs it or not.}}
 
-{{dump ssa pick tighten in running/lower.gl :: b3: :: Ret | v16 = ADDconst, v12 = MOVDload | Afterwards the three values stand in `b3`, the only block that uses them. If `n` is 5 or less, none of them is computed.}}
+{{dump ssa pick tighten in running/lower.gl :: b3: :: Ret | v12 = MOVDload, v16 = ADDconst | Afterwards the three values stand in `b3`, the only block that uses them. If `n` is 5 or less, none of them is computed.}}
 
 {{code docs/internals/running/lower.gl pick}}
 
@@ -26,14 +26,14 @@ The steps of chapters 4.18 and 4.19 are one program, like [those that build SSA]
 | | `last`, `lastBlock`, `free`, `freeBlocks` | the highest [number](../phis/copies.md#numbers-come-back) that a value and a block have got, and the numbers to be used again, the next one first |
 | | `optimize` | false if the compiler was called with `-N` |
 | | `facts` | for each operation its [facts](../rulesch/table.md#an-entry), a list of words |
-| | `postorder`, `loops`, `twoWaysIn` | from [[4.4]]: the blocks in [[postorder]], [the loops](../rulesch/loops.md) in the order in which they are found, and whether some loop can be entered at two places |
+| | `postorder`, `loops`, `twoWaysIn` | from [[4.4]]: the blocks in [[postorder]], [the loops](../rulesch/loops.md) in the order in which they are found, and whether some loop can be entered at two places, which is called `two` there |
 | a block | `id`, `kind`, `pos`, `values`, `controls`, `likely` | as in [the block's record](../ssa/values.md). `likely` is 1 if the first way out is the usual one, -1 if the second is, and 0 if nobody knows |
 | | `preds`, `succs` | lists of edges |
 | | `parent`, `deep` | its [[nearest dominator => dominator]], and how many blocks are above it in that tree |
 | | `loop` | the innermost loop it is in, or none |
 | | `live`, `hot`, `size` | results: whether flags are kept beyond its end, and two marks for a loop. At first false, 0 and 0 |
 | an edge | `block`, `index` | where it leads, and its place in the list of that block that leads back |
-| a loop | `head`, `outer`, `depth`, `inner` | its first block, the loop around it, 1 for an outermost loop, and whether no loop is inside it |
+| a loop | `head`, `outer`, `depth`, `inner` | its first block, the loop around it, 1 for an outermost loop, and true if no loop is inside it |
 | a value | `id`, `op`, `type`, `auxInt`, `aux`, `args`, `block`, `pos` | as in [the value's record](../ssa/values.md) |
 | | `uses` | how many arguments and controls it is, in all blocks |
 | a type | `kind` | `memory`, `flags`, `void`, `tuple`, `pointer` for pointers and what is kept as one, else `other` |
@@ -41,7 +41,7 @@ The steps of chapters 4.18 and 4.19 are one program, like [those that build SSA]
 | | `order` | its place in [the order of types](../backtypes/identity.md#the-order-of-the-passes). Equal types have one number |
 | a position | `file`, `place` | the number of the file, and [line, column and mark](../backtypes/positions.md#the-place) as one number |
 
-Steps add fields of their own, which are `none` before. These are the facts of operations that they ask for:
+Steps add fields of their own, such as `v.moves`. A field that nobody has set is `none`, and that counts as no in a condition. These are the facts of operations that they ask for:
 
 {{check lower-facts}}
 | Fact | What it says |
@@ -53,7 +53,9 @@ Steps add fields of their own, which are `none` before. These are the facts of o
 | `fixedReg` | always in the same register: `SP`, `SB`, on arm64 `ZERO` |
 | `earlyOk` | it can be computed although the program might not need it: it cannot fault and has no effect |
 
-And these are the small steps. If a value has memory as an argument, it is always the last one. A copy takes over all of the original but its number, its block, and the mark at its position, which becomes 2: [no statement begins here](../backtypes/positions.md#the-marks).
+The facts of each operation are in two tables, and you need both: that of [the machine](../ref/ops-arm64.md) and that of [the general operations](../ref/ops-general.md), for `Phi`, `SP`, `Select0` and the others that [may stay](arm64.md#what-may-stay).
+
+And these are the small steps. If a value has memory as an argument, it is always the last one. A copy takes over all of the original but its number, its block, and the mark at its position, which becomes 2: [no statement begins here](../backtypes/positions.md#the-marks). `freeValue` is for a value that nobody uses any more: its number is the next one to be given out.
 
 ```pseudo | Small steps that the later ones use.
 has(v, fact):
@@ -96,6 +98,12 @@ copyInto(v, b):
         a.uses <- a.uses + 1
     append c to b.values
     return c
+
+freeValue(v):
+    for a in v.args:
+        a.uses <- a.uses - 1
+    v.args <- []
+    fn.free <- [v.id] + fn.free
 ```
 
 ## Which values may move
@@ -290,7 +298,7 @@ moved(b, i):
 
 The last value of the block takes the free place, so the same place is looked at again. The order of a block's values has no meaning yet, but two compilers that are to agree need the same one, as [the numbers of later copies](../phis/copies.md#numbers-come-back) can depend on it.
 
-After one round a value stands near its user. The user may have moved itself, and then the value has a better target. So there is another round until nothing moves. A chain of n values can need n rounds. In `pick` the sum moves first. The product that it takes is used only by the sum, so it follows in the second round, and the load in the third.
+After one round a value stands near its user. The user may have moved itself, and then the value has a better target. So there is another round until nothing moves. (A value that moves into a block further on in the list is met there again in the same round. It is where it should be then, and stays.) A chain of n values can need n rounds. In `pick` the sum moves first. The product that it takes is used only by the sum, so it follows in the second round, and the load in the third.
 
 All targets of a round are worked out before anything moves. A load looks at `memIn` as it was at the start: moving loads changes no state of memory.
 
