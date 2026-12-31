@@ -432,13 +432,15 @@ The names look like a detour. A field "is pub" in `Obj` would be shorter. What s
 
 A first version for its own files should have fields, and use this page as the list of what they must say.
 
-## What the format cannot say
+## Seen from another package
 
-One thing is lost on the way, and the pseudocode loses it as the compiler does. The row is a package `kit` and a package that imports it:
+Each row is a package `kit` and a package that imports it. In all of them the name in the file is not enough to know what is right:
 
 {{check unitsite-seen}}
 | In `kit` | In the other package | What the compiler says |
 | --- | --- | --- |
-| `pub fn unit() Result<int, ()> { Err(()) }` | `fn f() { val r: Result<int, ()> = kit.unit(); _ = r; }` | `cannot use kit.unit() (value of type Result<int, struct {}>) as Result<int, ()> value in declaration` |
-
-`()` is not told from the empty struct.
+| `pub fn _id() int { 4 }` | `fn f() int { kit._id() }` | accepted |
+| `pub fn type_() int { 4 }` | `fn f() int { kit.type_() }` | accepted |
+| `pub struct Page { URL: string }` | `fn f(p: kit.Page) string { p.url }` | `url is a private field of kit.Page` |
+| `fn one(n: int) int { n } fn two(s: string) int { 2 } fn Size = { one, two };` | `fn f() int { kit.size(3) }` | `size is not pub in package kit` |
+| `pub fn unit() Result<int, ()> { Err(()) }` | `fn f() { val r: Result<int, ()> = kit.unit(); _ = r; }` | accepted |
