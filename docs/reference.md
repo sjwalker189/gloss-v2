@@ -3261,25 +3261,41 @@ constant's name counts for no case, whatever its value is. Where the arms
 test so many parts in so many combinations that the compiler can't tell in
 time whether one is missing, it says so, and asks for a `_` arm.
 
-An arm that no value can get to is an error where the compiler sees
-it: an arm after one that matches every value, and an arm whose
-pattern an earlier arm without a condition already has.
+An arm that no value can get to is an error: whatever it matches, the
+arms without a condition before it match already, one of them or several
+together. The constants are compared by their values, and an arm that names
+an interface, in a `match typeof(v)`, takes every type that implements it.
+A `_` at the end is no error, though the arms before it may leave nothing:
+it stands for what is not expected. (Behind an arm that is a `_` or a bare
+name itself it is one.) Where the arms combine in too many ways to tell in
+time, nothing is said.
 
 ```gloss-error
 import std.fmt;
 
-fn main() {
-	val n = 2;
+fn show(o: ?bool, n: int) {
 	match n {
-		1 => fmt.println("one"),
+		1 | 2 => fmt.println("few"),
+		2 => fmt.println("two"),
 		_ => fmt.println("other"),
-		1 => fmt.println("one again"),
+		3 => fmt.println("three"),
+	}
+	match o {
+		Some(true) => fmt.println("yes"),
+		Some(false) => fmt.println("no"),
+		Some(b) => fmt.println(b),
+		None => fmt.println("unknown"),
+		_ => fmt.println("never"),
 	}
 }
+
+fn main() {}
 ```
 
 ```output
+this arm is never reached: the arm 1 | 2 before it matches all that it does
 this arm is never reached: the arm _ before it matches every value
+this arm is never reached: the arms before it match all that it does
 ```
 
 As a statement, an arm is an expression, a statement or a block. As

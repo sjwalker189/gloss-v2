@@ -1,0 +1,348 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package check;
+
+// Arms that no value gets to: whatever such an arm matches, one before it
+// matches already. (An arm with a guard may not, and hides nothing.)
+//
+// For the patterns of a match on a value the question is cover.gl's, asked
+// of the arms before: is there a value that this pattern takes, and none of
+// them does? The search goes the same way, column by column, but only
+// through the cases that the pattern takes. Constants count here, by their
+// values: 1 and 0x1 are one case.
+//
+// A _ that ends a match is never reported for what the arms before it leave
+// out together: it may be there for a case that cannot happen.
+
+import std.internal.strings;
+
+import compiler.ast;
+import compiler.internal.go.constant;
+import compiler.types;
+
+impl Checker {
+	// unreachedArms reports the arms of a match on a value of type t that no
+	// value gets to. It is called when the arms have been checked: the
+	// values of their constants are known. ts are the types that the arms
+	// name if it is a match on types (byType). An arm with an error of its
+	// own (wrong) says nothing.
+	fn unreachedArms(&self, t: types.Type, arms: List<ast.MatchArm>, ts: List<List<?types.Type>>, byType: bool, wrong: List<bool>) {
+		var all = "";
+		var seen: Map<string, bool>;
+		val before = Before(c: self, t: t);
+		var named: List<?types.Type> = [];
+		for i, arm in arms {
+			val p = match arm.pattern() {
+				Some(p) => p,
+				None => continue,
+			};
+			val text = strings.trimSpace(p.syntax().text());
+			if all != "" {
+				self.error(p.syntax(), `this arm is never reached: the arm ${all} before it matches every value`);
+				continue;
+			}
+			if seen[text] {
+				self.error(p.syntax(), `this arm is never reached: an arm before it matches ${text}`);
+				continue;
+			}
+			val last = i == len(arms) - 1 && isWildcardArm(arm);
+			val guarded = arm.guard().isSome();
+			if !guarded {
+				seen[text] = true;
+			}
+			if t == types.Invalid || wrong[i] {
+				continue;
+			}
+			val takesAll = if byType { hasWildcard(p) } else { self.matchesAll(p, t) };
+			if takesAll && !guarded {
+				all = text;
+			}
+			if last {
+				continue;
+			}
+			if byType {
+				if val Some(by) = self.hiddenTypes(t, named, if takesAll { None } else { Some(ts[i]) }) {
+					self.error(p.syntax(), `this arm is never reached: ${by}`);
+				} else if !guarded {
+					named.push(...ts[i]);
+				}
+				continue;
+			}
+			val q = self.coverPat(p, t, true);
+			if val Some(by) = before.hides(q) {
+				self.error(p.syntax(), `this arm is never reached: ${by}`);
+			} else if !guarded {
+				before.add(q, text);
+			}
+		}
+	}
+
+	// hiddenTypes says, of an arm of a match on types, which arms before it
+	// (they name the types got) match each of its types, ts, or None if
+	// they leave one. An arm without types takes every value.
+	fn hiddenTypes(&self, t: types.Type, got: List<?types.Type>, ts: ?List<?types.Type>) ?string {
+		val u, isUnion = t.underlying().(*types.Union);
+		var those: List<?types.Type> = [];
+		match ts {
+			Some(ts) => those = ts,
+			// (An interface's value may be of any number of types.)
+			None => {
+				if !isUnionValue(t) || !isUnion {
+					return None;
+				}
+				those = typesOfArm(u);
+			},
+		}
+		if len(those) == 0 || those.any(x => x == Some(types.Invalid)) || got.any(x => x == Some(types.Invalid)) {
+			return None; // (reported)
+		}
+		var by: ?string = None;
+		for x in those {
+			val a = match x {
+				Some(a) => a,
+				None => if got.any(g => g.isNone()) {
+					continue;
+				} else {
+					return None;
+				},
+			};
+			if hasType(got, a) {
+				continue;
+			}
+			// What has the methods of a B is matched by an arm B before.
+			// (A union's value is asked which of its types it is.)
+			if isUnionValue(t) {
+				return None;
+			}
+			match got.find(g => g.map(g => holdsAll(g, a)).unwrap(false)) {
+				Some(Some(g)) => by = Some(`the arm ${self.localString(g)} before it matches every ${self.localString(a)}`),
+				_ => return None,
+			}
+		}
+		return Some(by ?? "the arms before it match its types");
+	}
+}
+
+// hasWildcard reports whether p, an arm of a match on types, is _.
+fn hasWildcard(p: ast.Pattern) bool {
+	return match p {
+		Wildcard(_) => true,
+		Or(op) => op.alternatives().any(a => hasWildcard(a)),
+		_ => false,
+	};
+}
+
+// holdsAll reports whether i is an interface that every value of type t
+// implements.
+fn holdsAll(i: types.Type, t: types.Type) bool {
+	return types.isInterface(i) && !types.isTypeParam(i) && types.implements(t, i).isOk();
+}
+
+// Before is the arms of a match before the one that is asked of, as rows of
+// cover.gl's table, those together that may take the same values: of a match
+// with hundreds of arms, each a variant or a constant, few rows are asked.
+struct Before {
+	c: *Checker,
+	t: types.Type,
+	texts: List<(*Pat, string)> = [],
+	all: List<List<*Pat>> = [],
+	heads: Map<string, List<List<*Pat>>> = {},
+	headless: List<List<*Pat>> = [],
+	work: int = 0,
+}
+
+impl Before {
+	fn add(&self, q: *Pat, text: string) {
+		self.texts.push((q, text));
+		alternatives(q, p => {
+			self.all.push([p]);
+			match self.head(p) {
+				Some(h) => self.heads[h] = append(self.heads.get(h) ?? [], [p]),
+				None => self.headless.push([p]),
+			}
+		});
+	}
+
+	// head tells the patterns apart that take no value of each other's: of
+	// another variant, or for another constant. (None: another pattern may
+	// take what this one does.)
+	fn head(self, p: *Pat) ?string {
+		if p.kind == PatKind.Case {
+			return Some(`${p.n}`);
+		}
+		if p.kind == PatKind.Const && !hasCases(self.t) {
+			return Some("= " + p.key);
+		}
+		return None;
+	}
+
+	// hides says which arms take all that the pattern q takes, or None if
+	// they leave a value to it, or if that can't be told in time.
+	fn hides(&self, q: *Pat) ?string {
+		if len(self.all) == 0 {
+			return None;
+		}
+		var left = false;
+		alternatives(q, p => {
+			if left {
+				return;
+			}
+			val rows = match self.head(p) {
+				Some(h) => (self.heads.get(h) ?? []).concat(self.headless),
+				None => self.all,
+			};
+			val s = &Cover(c: self.c, work: self.work, limit: carefulWork);
+			left = s.reached([self.t], rows, [p]) || s.out;
+			self.work = s.work;
+		});
+		if left {
+			return None;
+		}
+		return Some(match self.texts.find(x => takes(x.0, q)) {
+			Some((_, text)) => `the arm ${text} before it matches all that it does`,
+			None => "the arms before it match all that it does",
+		});
+	}
+}
+
+// hasCases reports whether patterns can name all values of type t.
+fn hasCases(t: types.Type) bool {
+	val _, isTuple = t.underlying().(*types.Tuple);
+	val _, isList = coreType(t).(*types.Slice);
+	val _, isEnum = derefEnum(t).underlying().(*types.Enum);
+	return isTuple || isList || isEnum;
+}
+
+impl Cover {
+	// reached reports whether there are values of the types ts that the
+	// patterns q take, one for each, and none of the rows does.
+	fn reached(&self, ts0: List<types.Type>, rows0: List<List<*Pat>>, q0: List<*Pat>) bool {
+		self.work += 1 + len(rows0);
+		if self.work > self.limit {
+			self.out = true;
+			return true;
+		}
+		if len(rows0) == 0 {
+			return true;
+		}
+		if rows0.any(r => r.all(p => p.kind == PatKind.Any)) {
+			return false;
+		}
+		// First the columns where q takes one case, then one that a row asks
+		// of. (There is one: no row takes everything.)
+		val asks = (p: *Pat) => p.kind != PatKind.Any;
+		val col = q0.findIndex(p => p.kind == PatKind.Case || p.kind == PatKind.Const) ?? q0.findIndex(asks) ?? must(rows0[0].findIndex(asks));
+		val ts, q = toFront(ts0, col), toFront(q0, col);
+		val t, p = ts[0], q[0];
+		if p.kind == PatKind.Or {
+			return p.parts.any(a => self.reached(ts, rows0.map(r => toFront(r, col)).collect(), [a].concat(q[1:])));
+		}
+		var rows: List<List<*Pat>> = [];
+		for r0 in rows0 {
+			val r = toFront(r0, col);
+			alternatives(r[0], a => rows.push(if a == r[0] { r } else { [a].concat(r[1:]) }));
+		}
+		if p.kind == PatKind.Const {
+			// The value that the constant has, and, where it is one of few
+			// cases that the rows name, any of them.
+			val same = rows.filter(r => r[0].kind == PatKind.Any || r[0].kind == PatKind.Const && r[0].key == p.key && p.key != "").map(r => r[1:]).collect();
+			return self.reached(ts[1:], same, q[1:]) && (!hasCases(t) || self.reached(ts, rows, [anyPat].concat(q[1:])));
+		}
+		for c in self.casesOf(t, rows, p) {
+			if val Some(left) = c.of(q) {
+				var those: List<List<*Pat>> = [];
+				for r in rows {
+					if val Some(l) = c.of(r) {
+						those.push(l);
+					}
+				}
+				if self.reached(c.parts.concat(ts[1:]), those, left) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	// casesOf returns the cases of the type t that the pattern p and the
+	// rows' first ones tell apart. Those that none names are one.
+	fn casesOf(&self, t: types.Type, rows: List<List<*Pat>>, p: *Pat) List<CoverCase> {
+		if t != types.Invalid && isBoolean(t) && !types.isTypeParam(t) {
+			return [CoverCase(n: 0), CoverCase(n: 1)];
+		}
+		val et = derefEnum(t);
+		if val e, ok = et.underlying().(*types.Enum); ok && self.c.opaqueOf(et).isNone() {
+			var named: List<bool> = [];
+			for _ in e.variants {
+				named.push(false);
+			}
+			if p.kind == PatKind.Case {
+				named[p.n] = true;
+			}
+			for r in rows {
+				if r[0].kind == PatKind.Case {
+					named[r[0].n] = true;
+				}
+			}
+			var out: List<CoverCase> = [];
+			for i, v in e.variants {
+				if named[i] {
+					out.push(CoverCase(n: i, parts: v.fields.map(f => f.typ).collect()));
+				}
+			}
+			if len(out) < len(e.variants) || self.c.openType(et) {
+				out.push(CoverCase(n: -1));
+			}
+			return out;
+		}
+		if val tt, ok = t.underlying().(*types.Tuple); ok {
+			return [CoverCase(n: 0, parts: tt.elems)];
+		}
+		if val sl, ok = coreType(t).(*types.Slice); ok && (p.kind == PatKind.List || rows.any(r => r[0].kind == PatKind.List)) {
+			val most, _ = lengthsAsked(rows.concat([[p]]));
+			var out: List<CoverCase> = [];
+			var parts: List<types.Type> = [];
+			for n in most + 1 {
+				out.push(CoverCase(n: n, parts: parts, more: n == most));
+				parts = parts.concat([sl.elem]);
+			}
+			return out;
+		}
+		// Of any other type: a value that no pattern names.
+		return [CoverCase(n: -1)];
+	}
+}
+
+impl Checker {
+	// constPatOf is the pattern p that tests a value of type t for a
+	// constant. With keys it says which: that of a bool is a case, and any
+	// other has its value, and its type where the value may have several
+	// (1 of an int | f64).
+	fn constPatOf(&self, p: ast.Pattern, t: types.Type, keys: bool) *Pat {
+		if !keys {
+			return constPat;
+		}
+		val text = strings.trimSpace(p.syntax().text());
+		val x = match self.info.types.get(self.keyOf(p.syntax())) {
+			Some(x) => x,
+			None => return constPat,
+		};
+		val v = match x.val {
+			Some(v) => v,
+			// (nil, a computed constant, Color.Red of a union.)
+			None => return &Pat(kind: PatKind.Const, key: "= " + text),
+		};
+		if isBoolean(t) && !types.isTypeParam(t) && v.kind() == constant.Bool {
+			return &Pat(kind: PatKind.Case, n: if constant.boolVal(v) { 0 } else { 1 });
+		}
+		// (1.0 is 1.)
+		val i = if v.kind() == constant.Float { constant.toInt(v) } else { v };
+		var key = if i.kind() == constant.Int { i.exactString() } else { v.exactString() };
+		if isUnionValue(t) || types.isInterface(t) {
+			key = types.defaultType(x.typ).string() + " " + key;
+		}
+		return &Pat(kind: PatKind.Const, key: key);
+	}
+}

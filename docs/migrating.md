@@ -1221,3 +1221,10 @@ is refused.
   In one that returns an option it was evaluated twice, and from an element
   within another component's tags it didn't return. Write `val count = x?;`
   before the element.
+- **An arm of a `match` that no value gets to** is an error whenever the
+  arms before it take all that it does, by one of them or together: the `2`
+  of `1 | 2 => ..., 2 => ...`, `Some(b)` behind `Some(true)` and
+  `Some(false)`, `n =>` behind every variant, a second `int` in a `match
+  typeof(v)`, and a type behind an interface that it implements. Only an arm
+  written twice, or behind one that takes every value, was. Take the arm
+  out, or move it up if it was meant to come first. A `_` at the end stays.
