@@ -350,7 +350,8 @@ writeInterface(e, t):
         bool(e, false)
     for m in t.methods:
         writePos(e, m.pos)
-        writeName(e, m.pkg, methodName(m))
+        writeName(e, packageOf(m),
+                methodName(m))
         writeSignature(e, m.sig)
     for x in t.embeddeds:
         writeTyp(e, x)

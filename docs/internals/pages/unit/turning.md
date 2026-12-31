@@ -179,6 +179,7 @@ fields(r):
         tag <- stringOf(r)
         within <- boolOf(r)
         pub <- isCapital(name)
+                or starts(tag, 'gloss:"pub')
         shown <- name
         if pub and not isGoNamed(p.path)
                 and not starts(tag,
@@ -255,7 +256,7 @@ bare(name):
     return name
 ```
 
-A field with a capital letter is `pub`, and gets a small letter back. A name that ends in `_` keeps it, for `type_` is a common name of a field, and here the `_` is not the sign of a clash. The fields that hold a layout keep their names. The field's exported name is kept as `goName`, since the notes about names use it.
+A field with a capital letter is `pub`, and gets a small letter back. One that can have no capital, `_id`, has a note that begins with `gloss:"pub`. A name that ends in `_` keeps it, for `type_` is a common name of a field, and here the `_` is not the sign of a clash. The fields that hold a layout keep their names. The field's exported name is kept as `goName`, since the notes about names use it.
 
 In an interface the embedded types come last. Lists of types are taken over into `terms`.
 
@@ -268,8 +269,9 @@ readObject(f, n, p, name, kind):
     dict <- readDict(f, n)
     r <- elementOf(f, Obj, n, dict)
     pos <- posOf(r)
-    pub <- isCapital(name)
-            and name not in p.private
+    pub <- name in p.shown
+            or (isCapital(name)
+            and name not in p.private)
     if kind = ObjConst:
         t <- typeOf(r)
         return Const(name: name, typ: t,
@@ -404,7 +406,8 @@ method(p, name, pos, s):
     return Func(name: methodNamed(name),
             goName: name, pkg: p,
             pos: pos,
-            pub: isCapital(name), sig: s)
+            pub: isCapital(name)
+            or p = builtins(), sig: s)
 ```
 
 For a method inside, the type parameters are read once more and thrown away, and the receiver and the signature use the numbers of the *type's* dictionary, so they get the type's own parameters. For a method outside there is a dictionary of its own. Its first parameters are those of the receiver, and `d.receivers <- t.tparams` puts the type's in their place. If new ones were made, `self: Ring<T>` would have a `T` that is not the `T` of `Ring`, and `r.items` in a body would not fit the result.
@@ -417,6 +420,8 @@ readCarriers(p):
         k, rest <- cutAt(name, "_")
         if k = "GlossPrivate":
             p.private[rest] <- true
+        if k = "GlossPub":
+            p.shown[rest] <- true
         if k = "GlossPrivateMember":
             p.hidden[rest] <- true
         if k = "GlossFixed":

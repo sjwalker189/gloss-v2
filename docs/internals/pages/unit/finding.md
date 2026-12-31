@@ -117,7 +117,7 @@ The first line has the version of the compiler. The [version of the format](../p
 | Record | Fields that the reader adds |
 | --- | --- |
 | `File` | `data`, the opened container; `path`, by which it was asked for; `types`, the types that were read, by the number of their element |
-| `Package` | `objects`, by name, those that have been read; `unread`, by name, the file and the number of the others; `called`, by the name that a program uses, the exported names that it may mean; and from the additional constants `private`, `hidden`, `fixed`, `functions`, `members` and `fields` |
+| `Package` | `objects`, by name, those that have been read; `unread`, by name, the file and the number of the others; `called`, by the name that a program uses, the exported names that it may mean; and from the additional constants `private`, `shown`, `hidden`, `fixed`, `functions`, `members` and `fields` |
 
 ```pseudo | Importing. loaded has the packages whose export data was opened, known also those that were only mentioned.
 loaded <- {}
@@ -193,6 +193,7 @@ packageAt(f, n):
                 name: stringOf(r),
                 objects: {}, unread: {},
                 called: {}, private: {},
+                shown: {},
                 hidden: {}, fixed: {},
                 functions: {},
                 members: {}, fields: {})

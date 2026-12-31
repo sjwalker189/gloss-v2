@@ -44,9 +44,19 @@ methodName(m):
 isCapital(name):
     return name /= "" and name[0] >= "A"
             and name[0] <= "Z"
+
+hasNoCapital(name):
+    return not isCapital(name)
+            and (name[0] < "a"
+            or name[0] > "z")
+
+packageOf(m):
+    if m.pub and hasNoCapital(m.name):
+        return none
+    return m.pkg
 ```
 
-Three things follow. A name that begins with `_` or with a letter outside `a` to `z`, such as `_id` or `été`, stays as it is, and so it is not exported, `pub` or not. **This is a limit of the format**: another package that uses such a field is told that it is private. A method that is written with a capital, `fn String(self)`, gets a `~` behind the name, except in packages whose names are [as in Go](../ref/path-rules.md). Without the mark `String` and `string` would be the same method. And in packages of the base layer names are not changed.
+Three things follow. A name that begins with `_` or with a letter outside `a` to `z`, such as `_id` or `été`, stays as it is, and so its first letter does not say that it is `pub`. Something else has to. A field says it in its [note](turning.md#fields-and-signatures), and an object in a constant `GlossPub_`. A method is written with the package `builtin` instead of its own, `packageOf`. The back end takes a name without a capital for one of its package only, so `_put` of `kit` would not be the `_put` that a type of another package has. With `builtin` it is one name in all packages. A method that is written with a capital, `fn String(self)`, gets a `~` behind the name, except in packages whose names are [as in Go](../ref/path-rules.md). Without the mark `String` and `string` would be the same method. And in packages of the base layer names are not changed.
 
 ```pseudo | Names of objects: of methods written as functions, of types, and of all others.
 locals <- []
@@ -154,6 +164,7 @@ There are two forms. A constant with a name that says it all, such as `GlossPriv
 | --- | --- |
 | `struct Hidden {}` | `GlossPrivate_Hidden = true` `Hidden` |
 | `pub fn URL() {}` | `GlossDeclared_URL = "URL"` `URL` |
+| `pub fn _id() {}` | `GlossPub__id = true` `_id` |
 | `pub struct Page { pub url: string, pub HTML: string }` | `GlossDeclaredField_Page_HTML = "HTML"` `Page` |
 | `pub opaque struct Id { n: int }` | `GlossOpaque_Id = true` `Id` |
 | `@deprecated("use b") pub fn a() {}` | `GlossDeprecated_a = "use b"` `A` |
@@ -316,6 +327,10 @@ carryNames(p):
                 and isTest(o)):
             add("GlossPrivate_" + o.name,
                     o.pos)
+        if o.pub
+                and hasNoCapital(o.name):
+            add("GlossPub_" + o.name,
+                    o.pos)
         if own and o.pub
                 and unsaid(o.name)
                 and not isMade(o.name)
@@ -419,12 +434,11 @@ A first version for its own files should have fields, and use this page as the l
 
 ## What the format cannot say
 
-Two things are lost on the way, and the pseudocode loses them as the compiler does. Each row is a package `kit` and a package that imports it:
+One thing is lost on the way, and the pseudocode loses it as the compiler does. The row is a package `kit` and a package that imports it:
 
 {{check unitsite-seen}}
 | In `kit` | In the other package | What the compiler says |
 | --- | --- | --- |
-| `pub fn _id() int { 4 }` | `fn f() int { kit._id() }` | `undefined: kit._id` |
 | `pub fn unit() Result<int, ()> { Err(()) }` | `fn f() { val r: Result<int, ()> = kit.unit(); _ = r; }` | `cannot use kit.unit() (value of type Result<int, struct {}>) as Result<int, ()> value in declaration` |
 
-A name that has no capital letter cannot be exported in this format, and `()` is not told from the empty struct.
+`()` is not told from the empty struct.

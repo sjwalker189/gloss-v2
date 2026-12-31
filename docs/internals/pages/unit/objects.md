@@ -127,7 +127,8 @@ writeDeclared(e, t):
     for m in inside:
         e.here <- m.pos
         writePos(e, m.pos)
-        writeName(e, m.pkg, methodName(m))
+        writeName(e, packageOf(m),
+                methodName(m))
         writeTparams(e, t.tparams)
         writeParam(e, m.sig.recv)
         writeSignature(e, m.sig)
@@ -164,7 +165,7 @@ writeOwnMethod(e, m):
             <- size(m.of.tparams)
     writePos(e, m.pos)
     bool(e, true)
-    writeName(e, m.pkg, aloneName(m))
+    writeName(e, packageOf(m), aloneName(m))
     writeTparams(e, m.of.tparams)
     writeParam(e, m.sig.recv)
     writeTparams(e, m.sig.tparams)
