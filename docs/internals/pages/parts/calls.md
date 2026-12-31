@@ -471,7 +471,7 @@ The first selection found is kept, or a copy of it made beside its value. All ot
 - **`at` moved by 1 for each piece.** A string takes two registers, an empty struct none. All that comes after it is in the wrong register, and only calls with such a piece in the middle show it.
 - **A result loaded with the memory before the call.** It is mostly right, until a pass moves the load.
 - **A call that is an argument of a call.** If the builder has not computed it before, its arguments on the stack overwrite those of the outer call.
-- **A self copy that is none.** The compiler has this fault. In `isThere` it does not ask whether the argument goes into a register, `not r.regs`. For such a one its offset is 0. On amd64, where `frame` is 0, a parameter that came on the stack at offset 0 and is handed on in a register looks as if it were there already. It is then missing from the call. No source program is known that does it, for a wrapper hands on its parameters where it got them, and the check of this site shows it with a function written by hand.
+- **A self copy that is none.** If `isThere` does not ask `not r.regs`, an argument that goes into a register has the offset 0. On amd64, where `frame` is 0, a parameter that came on the stack at offset 0 looks as if it were there already, and is missing from the call. A wrapper hands on its parameters where it got them, so no program shows it; the check of this site has a function written by hand.
 
 ## Cost, and what to leave out
 
