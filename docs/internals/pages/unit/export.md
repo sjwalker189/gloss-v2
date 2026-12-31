@@ -214,9 +214,9 @@ Note that `places` is filled at the end too. For `Map<T, List<T>>` the order in 
 
 `t in types` asks for the *record*, and not whether an identical type was written. Two records with the same contents become two elements, which a reader takes for the same type. So the bytes depend on where the checker makes a new record:
 
-- **Every type that is written out in the source** is a new record: `*int`, `List<int>`, `?int`, `(int, string)`, `fn()`, `i64 | string`, `()`. So is every `Struct(...)` or `Array(...)` in the pseudocode.
+- **Every type that is written out in the source** is a new record: `*int`, `List<int>`, `?int`, `(int, string)`, `fn()`, `i64 | string`. So is every `Struct(...)` or `Array(...)` in the pseudocode.
 - **Putting in type arguments** makes new records for all that is around a parameter, each time that it is done. So each `?int` in a source is an instance of its own.
-- **A name leads to one record**: a basic type, `any`, `comparable`, `error`, `void`, a declared type that is not generic, an alias, a type parameter. `float` and `f64` are one, and so are `byte` and `u8`.
+- **A name leads to one record**: a basic type, `any`, `comparable`, `error`, `void`, which is also `()`, a declared type that is not generic, an alias, a type parameter. `float` and `f64` are one, and so are `byte` and `u8`.
 - **What is declared together shares.** `<A, B int | string>` has one constraint for both. `const C = A;` has the record of `A`.
 
 {{check unitsite-types}}
@@ -226,7 +226,8 @@ Note that `places` is filled at the end too. For `Map<T, List<T>>` the order in 
 | `fn f(a: any, b: any) {}` | `TypeNamed` |
 | `pub struct P {} fn f(a: P, b: P) {}` | `TypeStruct` `TypeNamed` |
 | `fn f(a: void, b: void) {}` | `TypeStruct` |
-| `fn f(a: (), b: ()) {}` | `TypeStruct` `TypeStruct` |
+| `fn f(a: (), b: ()) {}` | `TypeStruct` |
+| `fn f(a: (int,), b: (int,)) {}` | `TypeStruct` `Int` `TypeStruct` |
 | `pub struct S<T> { a: T, b: T, c: *T, d: *T }` | `TypeStruct` `TypeTypeParam` `TypePointer` `TypePointer` `TypeNamed` |
 | `pub struct A { p: C } pub struct C {} impl C { fn m(self, o: C) {} }` | `TypeStruct` `TypeNamed` `TypeStruct` `TypeNamed` |
 | `pub enum E { A, B }` | `TypeStruct` `TypeArray` `TypeStruct` `TypeStruct` `U8` |

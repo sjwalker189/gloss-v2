@@ -30,7 +30,8 @@ tuple(e, hint):
             fit(valued(es[i], t), t,
                 es[i], "struct value")
         return value(hint)
-    if es = []: return value(Void)
+    if len(es) = 0:
+        return value(void)
     want <- []
     if u is Tuple: want <- u.elems
     asWanted <- u is Tuple

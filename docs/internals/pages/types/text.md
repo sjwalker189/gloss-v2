@@ -67,7 +67,7 @@ length(t):
 | --- | --- |
 | `Array<int, 3>` | `Array<int, 3>` |
 | `Array<T, N>` | `Array<T, N>` |
-| `Map<string, ()>` | `Map<string, ()>` |
+| `Map<string, ()>` | `Map<string, struct {}>` |
 | `(int, string)` | `(int, string)` |
 | `(int,)` | `(int)` |
 | `nil \| int \| string` | `int \| string \| nil` |

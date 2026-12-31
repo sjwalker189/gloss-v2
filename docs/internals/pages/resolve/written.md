@@ -26,6 +26,8 @@ typeOf(t, s):
     if t is (T), without a comma of its
             own:
         return typeOf(T, s)
+    if t is ():
+        return void
     if t is (T, U, ...):
         return a Tuple of the types of
             its parts, in order
@@ -229,7 +231,7 @@ The names of the language are [in a table](../ref/predeclared.md), and those tha
 | `struct Box<T> { x: T } fn f(a: box<int, int>) {}` | `write Box, not box: a name is written as it is declared` `box takes 1 type argument, not 2` |
 | `import std.math; fn f(a: math.pi) {}` | `write math.Pi, not math.pi` `pi is not a type` |
 | `fn List() {} fn f(a: List<int>) {}` | `fn f (a: List<int>)` |
-| `fn f(a: (int), b: (int,), c: ()) {}` | `fn f (a: int, b: (int,), c: ())` |
+| `fn f(a: (int), b: (int,), c: ()) {}` | `fn f (a: int, b: (int,), c: struct { })` |
 
 A second name for a generic type has to have parameters of its own, as in the prelude's `type Option<T any> = core.Option<T>`. Without them both sides are wrong, as the third row shows.
 

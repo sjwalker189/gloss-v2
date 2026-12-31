@@ -165,7 +165,8 @@ writeOwnMethod(e, m):
             <- size(m.of.tparams)
     writePos(e, m.pos)
     bool(e, true)
-    writeName(e, packageOf(m), aloneName(m))
+    writeName(e, packageOf(m),
+            aloneName(m))
     writeTparams(e, m.of.tparams)
     writeParam(e, m.sig.recv)
     writeTparams(e, m.sig.tparams)
