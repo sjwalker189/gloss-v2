@@ -295,6 +295,7 @@ No package of the library, of the user interface or of the compiler has a boxed 
 | `enumrecursive.gl` | `Cond.Not` `Expr.Add` `Expr.Neg` `Prog.Seq` `Stmt.If` `Tree.Node` |
 | `genericvariant.gl` | `Exp.Add` `Exp.Named` |
 | `genericvariant_err.gl` | `Exp.Add` |
+| `initheldgeneric.gl` | `Tree.Fork` |
 | `instances_err.gl` | `Twice.Both` `Twice.Opt` |
 | `pubrecursive.gl` | `Expr.Add` `Expr.Let` `Tree.Node` |
 | `typeorder.gl` | `En.Node` `Ep.Two` `Graph.Start` `X2.S` `Zn.Node` |

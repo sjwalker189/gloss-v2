@@ -369,8 +369,8 @@ importcfg lines; the archive's first member and its 60-byte header; packages, ob
 *After:* 3.3  
 *Sources:* `compiler/lib/importer`, `compiler/bin/glossc/front.gl`
 
-**3.5 Writing function bodies** (required, XL, 3 pages)  
-Page 1: the full grammar of a body: every statement, expression, assignment and declaration code, scopes, locals, closures. Page 2: names, constants, calls, conversions, literals, templates. Page 3: the private root: linknames, pragmas, initialization, declarations.  
+**3.5 Writing function bodies** (required, XL, 4 pages)  
+Page 1: the writer's record, what the checker has left, locals, scopes, statements, loops, labels, functions without a name. Page 2: types and conversions, constants, names, operators, enums and unions as structs, lists, maps, objects, templates. Page 3: calls, receivers, arguments by name, defaults, construction, built-in functions. Page 4: the private root: linknames, pragmas, initialization, declarations.  
 *Watch:* No written grammar exists; noder/doc.gl stops at "TODO: Define". It must be made from writer and reader together, and checked by a decoder that consumes every byte.  
 *Test:* The unit is read by the released back end (-glossunit): the program runs, and its -W=2 trees equal the real ones.  
 *After:* 3.4  
@@ -1539,7 +1539,7 @@ A chapter teaches the shape of a table and how to read it. R.1, R.19 and R.32 ar
 | R.2 | Node kinds and views | `node-kinds` 105, `node-views` 326 | `cst/kind.gl, ast/*.gl` | kind, example, grammar rule, view and its accessors | script; rule names by hand |
 | R.3 | The grammar | `grammar-rules` 184, `grammar-sets` 26, `look-ahead` 21 | `cst/parser.gl; editor/tree-sitter-gloss/grammar.js to compare` | EBNF, plus numbered look-ahead rules | by hand; checked by generated sentences |
 | R.4 | Predeclared names, builtins, conversions | `predeclared` 60, `builtins` 32, `conversions` 19 | `types/universe.gl, check/call.gl` | name, arguments, result; from-to matrix | names by script, rules by hand |
-| R.5 | Every diagnostic | `diagnostics` 644, `diagnostic-parts` 76 | `check/*.gl, cst/parser.gl` | message text with holes, position, the rule it holds, a test that shows it | script; rule by hand |
+| R.5 | Every diagnostic | `diagnostics` 645, `diagnostic-parts` 76 | `check/*.gl, cst/parser.gl` | message text with holes, position, the rule it holds, a test that shows it | script; rule by hand |
 | R.6 | Attributes, #forms and path rules | `attributes` 18, `forms` 8, `path-rules` 158 | `check/check.gl, unified/directives.gl, types/predicates.gl` | name, where, arguments, bits; path pattern by rule | script |
 | R.7 | Export data and unit codes | `unit-codes` 83, `unit-parts` 64 | `internal/pkgbits/*.gl, unified/codes.gl, noder/codes.gl` | the byte grammar: code, then its fields in order | numbers by script, fields by hand; checked by a decoder made from the page |
 | R.8 | Names that carry declarations | `carriers` 18 | `unified/unit.gl, importer/importer.gl` | prefix, what follows, value, reader | script |

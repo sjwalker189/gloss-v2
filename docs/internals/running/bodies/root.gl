@@ -1,0 +1,299 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package unified;
+
+// The package as a record, for the pseudocode of the private root: its
+// files, its variables' values in the order they are set, its objects with
+// their attributes, and the functions that only call another.
+
+import std.cmd.glossc.ast;
+import std.cmd.glossc.check;
+import std.cmd.glossc.cst;
+import std.cmd.glossc.internal.pkgbits;
+import std.cmd.glossc.syntax;
+import std.cmd.glossc.types;
+
+// A TreeInit is one value and the variables that get it.
+struct TreeInit {
+	vars: List<*types.Var>,
+	value: ast.Expr,
+	file: int,
+}
+
+impl TreePackage {
+	// root is the record of the package.
+	pub fn root(&self) *Tree {
+		val dict = &Dict(derivedIdx: {});
+		val b = &B(over: {}, hoistMemo: {}, w: self.x.w(pkgbits.sectionBody, pkgbits.syncFuncBody, dict), u: self.u, file: 0, sig: &types.Signature(), locals: {}, closureVars: nil, temps: 0, subst: {}, lowered: {}, packing: None, pipe: None, ctxCopy: None);
+		val t = &Tree(p: self, b: b, dict: dict, nodes: {}, vars: {}, kept: {}, facts: {}, basics: {});
+		t.legacy = types.isLegacyPkg(self.pkg.path) || types.isRuntimeLayer(self.pkg.path);
+		val root = t.new("Package", _ => {});
+		root.set("path", treeText(self.pkg.path));
+		root.set("files", treeItems(self.u.info.files.map(f => {
+			val r = t.new("File", _ => {});
+			r.set("exports", treeItems(f.exports.map(n => treeText(n)).collect()));
+			return Val.Rec(r);
+		}).collect()));
+		var cgo: List<Val> = [];
+		for f in self.u.info.files {
+			for tok in syntax.tokenize(f.src) {
+				val s = f.src[tok.start:tok.start + tok.len];
+				if tok.kind == syntax.TokenKind.Comment && s.startsWith("#cgo_") {
+					cgo.push(treeText(s));
+				}
+			}
+		}
+		root.set("cgo", treeItems(cgo));
+		root.set("order", treeItems(self.order().map(i => {
+			val r = t.new("Initialization", _ => {});
+			r.set("vars", treeItems(i.vars.map(v => {
+				val x = t.variable(v);
+				_ = x.get("symbol");
+				x.set("symbol", treeText(self.pkg.path + "." + if v.name == "_" { "_" } else { exportName(v) }));
+				Val.Rec(x)
+			}).collect()));
+			r.set("value", Val.Rec(t.nodeIn(i.file, i.value.syntax())));
+			return Val.Rec(r);
+		}).collect()));
+		root.set("inits", treeItems(self.u.inits.map(f => {
+			val r = t.new("Func", _ => {});
+			r.set("symbol", treeText(self.pkg.path + ".init"));
+			r.set("generic", treeTruth(false));
+			r.set("name", treeText("init"));
+			r.set("marks", self.marks(t, f));
+			return Val.Rec(r);
+		}).collect()));
+		var names: List<Val> = [];
+		for n in self.pkg.scope.names() {
+			val o = self.pkg.scope.lookup(n).unwrap(nil);
+			if o.objName() == n {
+				names.push(Val.Rec(self.declared(t, o)));
+			}
+		}
+		root.set("names", treeItems(names));
+		t.root = Some(root);
+		return t;
+	}
+
+	// forwards are the functions that the writer made up: they only call
+	// another. A default value of a method that came with an interface's
+	// default, and the method itself.
+	pub fn forwards(&self) List<TreeBody> {
+		var out: List<TreeBody> = [];
+		for f, d in self.u.defaultCalls {
+			out.push(TreeBody(symbol: self.symbol(f), pos: posText(f.pos), open: () => self.forward(f, [], d.1, None)));
+		}
+		for f, d in self.u.info.defaultStubs {
+			val r = types.unalias(f.sig.recv.expect("a method").typ);
+			val named = (match typeof(r) {
+				*types.Pointer => types.unalias(r.elem),
+				_ => r,
+			}).(*types.Named);
+			val o = named.origin ?? named;
+			out.push(TreeBody(symbol: self.symbol(o.obj) + "." + funcGoName(f), pos: posText(f.pos), open: () => self.forward(f, o.tparams, d, Some(d.helper))));
+		}
+		return out;
+	}
+
+	fn forward(&self, f: *types.Func, tparams: List<*types.TypeParam>, d: check.DefaultStub, helper: ?*types.Func) *Tree {
+		val dict = &Dict(derivedIdx: {}, tparams: tparams);
+		val b = &B(over: {}, hoistMemo: {}, w: self.x.w(pkgbits.sectionBody, pkgbits.syncFuncBody, dict), u: self.u, file: d.file, sig: f.sig, locals: {}, closureVars: nil, temps: 0, subst: {}, lowered: {}, packing: None, pipe: None, ctxCopy: None);
+		val t = &Tree(p: self, b: b, dict: dict, nodes: {}, vars: {}, kept: {}, facts: {}, basics: {});
+		val root = t.new("Forward", _ => {});
+		val at = t.place(d.at.start());
+		root.set("at", treeText(at));
+		root.set("end", treeText(t.place(d.at.end() - 1)));
+		root.set("results", t.typesOf(f.sig.results));
+		root.set("variadic", treeTruth(f.sig.variadic));
+		var vars: List<Val> = [];
+		if val Some(r) = f.sig.recv {
+			vars.push(Val.Rec(t.variable(r)));
+		}
+		vars.push(...f.sig.params.map(v => Val.Rec(t.variable(v))).collect());
+		root.set("given", treeItems(vars));
+		val to = t.new(if helper.isSome() { "Instance" } else { "exprGlobal" }, _ => {});
+		if val Some(h) = helper {
+			var args = "";
+			for i, a in d.targs {
+				args += (if i > 0 { ", " } else { "" }) + t.text(a, false);
+			}
+			to.set("pos", treeText(at));
+			to.set("object", treeText(self.symbol(h) + if args == "" { "" } else { "<" + args + ">" }));
+		} else if val Some((g, _)) = self.u.defaultCalls.get(f) {
+			to.set("object", treeText(self.symbol(g)));
+		}
+		root.set("calls", Val.Rec(to));
+		t.root = Some(root);
+		return t;
+	}
+
+	fn declared(&self, t: *Tree, o: types.Object) *Rec {
+		val r = t.new(match typeof(o) {
+			*types.Func => "Func",
+			*types.Var => "Var",
+			*types.Const => "Const",
+			_ => "TypeName",
+		}, _ => {});
+		r.set("symbol", treeText(self.symbol(o)));
+		r.set("name", treeText(o.objName()));
+		r.set("generic", treeTruth(false));
+		r.set("marks", self.marks(t, o));
+		if val f, ok = o.(*types.Func); ok {
+			r.set("generic", treeTruth(len(f.sig.tparams) > 0));
+		}
+		if val tn, ok = o.(*types.TypeName); ok {
+			val named, isNamed = tn.objType().(*types.Named);
+			if !isNamed {
+				// (A second name for a type is no declaration of one.)
+				r.set("generic", treeTruth(true));
+				return r;
+			}
+			var constraint = false;
+			if val i, ok = named.underlying().(*types.Interface); ok {
+				constraint = !isMethodSet(i);
+			}
+			r.set("generic", treeTruth(len(named.tparams) > 0));
+			r.set("constraint", treeTruth(constraint));
+			r.set("type", Val.Rec(t.typ(named)));
+			r.set("methods", treeItems(named.methods.map(m => {
+				val x = t.new("Method", _ => {});
+				x.set("generic", treeTruth(len(m.sig.tparams) > 0));
+				x.set("selector", treeText(t.selector(m.pkg, funcGoName(m))));
+				x.set("symbol", treeText(self.symbol(o) + "." + funcGoName(m)));
+				x.set("name", treeText(m.name));
+				x.set("marks", self.marks(t, m));
+				return Val.Rec(x);
+			}).collect()));
+		}
+		return r;
+	}
+
+	// marks are the attributes that a function or variable is declared with.
+	fn marks(&self, t: *Tree, o: types.Object) Val {
+		var at: ?cst.Node = None;
+		if val f, ok = o.(*types.Func); ok {
+			at = self.u.decls.get(f).map(d => d.0.syntax());
+		} else if val v, ok = o.(*types.Var); ok {
+			for f in self.u.info.files {
+				for d in f.root.decls() {
+					if val Var(vd) = d {
+						if vd.names().map(n => n.text()).collect().contains(v.name) {
+							at = Some(vd.syntax());
+						}
+					}
+				}
+			}
+		}
+		val n = match at {
+			Some(n) => n,
+			None => return treeItems([]),
+		};
+		return treeItems(ast.attributes(n).map(a => {
+			val r = t.new("Mark", _ => {});
+			r.set("name", treeText(a.name()));
+			var text = Val.Absent;
+			if val Some(ast.Expr.Literal(l)) = a.args().first() {
+				val s = l.syntax().text();
+				text = treeText(s[1:len(s) - 1]);
+			}
+			r.set("text", text);
+			return Val.Rec(r);
+		}).collect());
+	}
+
+	// order is the order of the page "The order of initialization": a walk in
+	// depth over what each value needs, and may need.
+	fn order(&self) List<TreeInit> {
+		val info = self.u.info;
+		var inits: List<TreeInit> = [];
+		val typed = (i: int, e: ast.Expr) => info.types.get(check.nodeKey(i, e.syntax())).map(tm => tm.typ);
+		for i, f in info.files {
+			for d in f.root.decls() {
+				match d {
+					Const(cd) => {
+						val values = cd.values();
+						for j, tok in cd.names() {
+							if val Some(o) = self.pkg.scope.lookup(tok.text()) {
+								if val v, ok = o.(*types.Var); ok && v.fixed && j < len(values) {
+									inits.push(TreeInit(vars: [v], value: values[j], file: i));
+								}
+							}
+						}
+					},
+					Var(vd) => {
+						val values = vd.values();
+						if len(values) == 0 {
+							continue;
+						}
+						var vars: List<*types.Var> = [];
+						for j, tok in vd.names() {
+							if tok.text() != "_" {
+								if val Some(o) = self.pkg.scope.lookup(tok.text()) {
+									if val v, ok = o.(*types.Var); ok {
+										vars.push(v);
+									}
+								}
+								continue;
+							}
+							var t = types.Invalid;
+							if val Some(tr) = vd.typ() {
+								t = info.types.get(check.nodeKey(i, tr.syntax())).map(tm => tm.typ) ?? t;
+							} else if j < len(values) && len(values) == len(vd.names()) {
+								t = defaultType(typed(i, values[j]) ?? t);
+							} else if val Some(whole) = typed(i, values[0]) {
+								if val tt, ok = whole.(*types.Tuple); ok {
+									t = tt.elems[j];
+								}
+							}
+							vars.push(&types.Var(name: "_", typ: t, pkg: Some(self.pkg), pos: f.pos(tok.start())));
+						}
+						if len(values) == len(vars) {
+							for k, v in vars {
+								inits.push(TreeInit(vars: [v], value: values[k], file: i));
+							}
+						} else {
+							inits.push(TreeInit(vars: vars, value: values[0], file: i));
+						}
+					},
+					_ => {},
+				}
+			}
+		}
+		if len(inits) == 0 {
+			return [];
+		}
+		val g = check.initGraph(self.pkg, info);
+		val needs = (in: TreeInit, may: bool) => {
+			var out: List<int> = [];
+			g.refs(in.file, in.value.syntax(), o => {
+				if val v, ok = o.(*types.Var); ok {
+					if val Some(j) = inits.findIndex(x => x.vars.any(w => w == v)) {
+						out.push(j);
+					}
+				}
+			}, may);
+			return out;
+		};
+		val deps = inits.map(in => needs(in, false)).collect();
+		val may = if len(inits) > 1 && g.givesInterfaces() { inits.map(in => needs(in, true)).collect() } else { inits.map(_ => List<int>([])).collect() };
+		_ = check.mayFollow(deps, may, inits.map(in => in.vars.any(v => types.hasNoZero(v.typ))).collect());
+		var done: Map<int, bool> = {};
+		var out: List<TreeInit> = [];
+		var visit: fn(int) = _ => {};
+		visit = i => {
+			if !done[i] {
+				done[i] = true;
+				for j in deps[i] {
+					visit(j);
+				}
+				out.push(inits[i]);
+			}
+		};
+		for i in len(inits) {
+			visit(i);
+		}
+		return out;
+	}
+}
