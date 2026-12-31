@@ -369,8 +369,8 @@ importcfg lines; the archive's first member and its 60-byte header; packages, ob
 *After:* 3.3  
 *Sources:* `compiler/lib/importer`, `compiler/bin/glossc/front.gl`
 
-**3.5 Writing function bodies** (required, XL, 3 pages)  
-Page 1: the full grammar of a body: every statement, expression, assignment and declaration code, scopes, locals, closures. Page 2: names, constants, calls, conversions, literals, templates. Page 3: the private root: linknames, pragmas, initialization, declarations.  
+**3.5 Writing function bodies** (required, XL, 4 pages)  
+Page 1: the writer's record, what the checker has left, locals, scopes, statements, loops, labels, functions without a name. Page 2: types and conversions, constants, names, operators, enums and unions as structs, lists, maps, objects, templates. Page 3: calls, receivers, arguments by name, defaults, construction, built-in functions. Page 4: the private root: linknames, pragmas, initialization, declarations.  
 *Watch:* No written grammar exists; noder/doc.gl stops at "TODO: Define". It must be made from writer and reader together, and checked by a decoder that consumes every byte.  
 *Test:* The unit is read by the released back end (-glossunit): the program runs, and its -W=2 trees equal the real ones.  
 *After:* 3.4  
@@ -722,7 +722,7 @@ Which stores need one, a run of stores behind one test, the buffer entries, copi
 *Sources:* `compiler/lib/backend/ssa/writebarrier.gl`, `compiler/lib/backend/ssagen/nowb.gl`
 
 **4.16 Lowering to arm64** (required, L, 1 page)  
-The 1,411 rules, 508 renames and 82 late rules by group: arithmetic, constants, shifts, flags, addresses, moves, atomics, blocks. The least set: one rule for each operation.  
+The 1,411 rules, 508 renames and 82 late rules by group: arithmetic, constants, shifts, flags, addresses, moves, atomics, blocks. The least set that compiles the library: 328 lines, most of them one for each operation and size.  
 *Required or optional:* Peephole rules are optional.  
 *Test:* checkLower over std; as 4.6.  
 *After:* 4.14  
@@ -735,19 +735,19 @@ The 4,961 rules, 1,131 renames and 42 late rules of amd64 by group, in full and 
 *After:* 4.14  
 *Sources:* `docs/internals/rules/text/{AMD64,AMD64latelower,AMD64splitload}.rules`; `compiler/lib/backend/ssa/{rewriteAMD64,rewriteAMD64latelower,rewriteAMD64splitload,addressingmodes}.gl`
 
-**4.18 Moving values and flags** (required, S, 1 page)  
-Values moved near their use without growing what is live; flags computed again where they are needed; motion out of loops.  
+**4.18 Moving values** (required, S, 2 pages)  
+Values moved near their use without growing what is live; motion out of loops.  
 *Required or optional:* Motion out of loops is optional.  
 *Test:* Pass dumps.  
 *After:* 4.16, 4.4  
-*Sources:* `compiler/lib/backend/ssa/{tighten,flagalloc,licm}.gl`
+*Sources:* `compiler/lib/backend/ssa/{tighten,licm}.gl`
 
-**4.19 Layout and scheduling** (required, M, 1 page)  
-The order of blocks, likely branches, the order of values in a block by class with its ties, turning loops round.  
+**4.19 Layout, scheduling and flags** (required, M, 4 pages)  
+The order of blocks, likely branches, the order of values in a block by class with its ties, flags computed again where they are needed, turning loops round.  
 *Required or optional:* Prediction and rotation are optional.  
 *Test:* Dumps equal for std: ties must break the same way.  
 *After:* 4.18  
-*Sources:* `compiler/lib/backend/ssa/{layout,schedule,likelyadjust,looprotate}.gl`
+*Sources:* `compiler/lib/backend/ssa/{layout,schedule,likelyadjust,flagalloc,looprotate}.gl`
 
 **4.20 Register allocation** (required, XL, 3 pages)  
 Page 1: state, and the distance to each next use. Page 2: the walk over a block, choosing, evicting the farthest use, two-address operations, values made again. Page 3: where spills go, phis, and the parallel move on each edge.  
@@ -1539,8 +1539,8 @@ A chapter teaches the shape of a table and how to read it. R.1, R.19 and R.32 ar
 | R.2 | Node kinds and views | `node-kinds` 105, `node-views` 326 | `cst/kind.gl, ast/*.gl` | kind, example, grammar rule, view and its accessors | script; rule names by hand |
 | R.3 | The grammar | `grammar-rules` 184, `grammar-sets` 26, `look-ahead` 21 | `cst/parser.gl; editor/tree-sitter-gloss/grammar.js to compare` | EBNF, plus numbered look-ahead rules | by hand; checked by generated sentences |
 | R.4 | Predeclared names, builtins, conversions | `predeclared` 60, `builtins` 32, `conversions` 19 | `types/universe.gl, check/call.gl` | name, arguments, result; from-to matrix | names by script, rules by hand |
-| R.5 | Every diagnostic | `diagnostics` 644, `diagnostic-parts` 76 | `check/*.gl, cst/parser.gl` | message text with holes, position, the rule it holds, a test that shows it | script; rule by hand |
-| R.6 | Attributes, #forms and path rules | `attributes` 18, `forms` 8, `path-rules` 158 | `check/check.gl, unified/directives.gl, types/predicates.gl` | name, where, arguments, bits; path pattern by rule | script |
+| R.5 | Every diagnostic | `diagnostics` 645, `diagnostic-parts` 76 | `check/*.gl, cst/parser.gl` | message text with holes, position, the rule it holds, a test that shows it | script; rule by hand |
+| R.6 | Attributes, #forms and path rules | `attributes` 18, `forms` 8, `path-rules` 157 | `check/check.gl, unified/directives.gl, types/predicates.gl` | name, where, arguments, bits; path pattern by rule | script |
 | R.7 | Export data and unit codes | `unit-codes` 83, `unit-parts` 64 | `internal/pkgbits/*.gl, unified/codes.gl, noder/codes.gl` | the byte grammar: code, then its fields in order | numbers by script, fields by hand; checked by a decoder made from the page |
 | R.8 | Names that carry declarations | `carriers` 18 | `unified/unit.gl, importer/importer.gl` | prefix, what follows, value, reader | script |
 | R.9 | Tree operations | `tree-operations` 151, `tree-fields` 202 | `backend/ir/node.gl, node_gen.gl` | operation, struct, fields, meaning | script |

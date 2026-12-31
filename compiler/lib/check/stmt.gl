@@ -853,6 +853,16 @@ impl Checker {
 		}
 	}
 
+	// twice reports whether a declaration has the name n already, among
+	// those before it, and says so. (The first is the one that is declared.)
+	fn twice(&self, n: cst.SyntaxToken, before: Iterator<?cst.SyntaxToken>) bool {
+		if n.text() == "_" || !before.any(b => b.map(t => t.text()) == Some(n.text())) {
+			return false;
+		}
+		self.errorTok(n, `duplicate name ${n.text()} in a declaration: each variable needs a name of its own, or _`);
+		return true;
+	}
+
 	// localType declares a type in the current scope.
 	fn localType(&self, nameTok: ?cst.SyntaxToken, info: DeclInfo) {
 		if val Some(n) = nameTok {
@@ -930,6 +940,9 @@ impl Checker {
 						self.assign(x, t, values[i].syntax(), "declaration");
 					}
 				}
+				if self.twice(n, names.take(i).map(b => Some(b))) {
+					continue;
+				}
 				val lv = &types.Var(name: n.text(), typ: vt, pkg: Some(self.pkg), pos: self.posOf(n), isVal: isConst);
 				self.hidesPackage(n);
 				self.scope.elems[n.text()] = lv; // (hiding one of its name)
@@ -944,7 +957,7 @@ impl Checker {
 					}
 				}
 			}
-			if found {
+			if found && len(pair) == 2 {
 				self.asserted(pair[0], pair.get(1), values[0]);
 			}
 			// (var a, b: T = v. valueCount has the other numbers.)
@@ -1160,6 +1173,9 @@ impl Checker {
 						continue;
 					}
 					if tok.text() != "_" {
+						if self.twice(tok, targets.take(i).map(b => nameOf(b))) {
+							continue;
+						}
 						self.hidesPackage(tok);
 						if isVal && i < len(constVals) {
 							if val Some(cv) = constVals[i] {
@@ -1264,6 +1280,8 @@ impl Checker {
 					if lhs[i].isValid() {
 						if val Err(msg) = types.assignable(t, lhs[i].typ) {
 							self.error(values[0].syntax(), msg + " in assignment");
+						} else {
+							_ = self.widensAmong(values[0].syntax(), t, lhs[i].typ);
 						}
 					}
 				}
@@ -1281,7 +1299,8 @@ impl Checker {
 			if i < len(lhs) && lhs[i].isValid() {
 				hint = Some(lhs[i].typ);
 			}
-			val x = self.valueExpr(v, hint);
+			// (How far x <<= n shifts is any integer, not one of x's type.)
+			val x = self.valueExpr(v, hint.filter(_ => op != "<<=" && op != ">>="));
 			if val Some(h) = hint {
 				if op == "=" {
 					self.assign(x, h, v.syntax(), if len(targets) > 1 { "multiple assignment" } else { "assignment" });
@@ -1317,7 +1336,12 @@ impl Checker {
 				self.errorTok(o, `shift of ${x.typ.string()} by ${y.typ.string()}: both must be integers`);
 				return;
 			}
-			self.badShift(Operand(mode: Mode.Value, typ: x.typ), y, text == "<<", at);
+			if !self.badShift(Operand(mode: Mode.Value, typ: x.typ), y, text == "<<", at) {
+				self.unfitShift(y, types.Int, at);
+			}
+			return;
+		}
+		if self.unfitShift(y, x.typ, at) {
 			return;
 		}
 		val t = self.matchTypes(x, y, o);
@@ -1783,7 +1807,7 @@ impl Checker {
 		if val Some(s) = sw.subject() {
 			val x = self.valueExpr(s, None);
 			if x.isValid() {
-				subject = Some(types.defaultType(x.typ));
+				subject = Some(self.defaultOf(x, s.syntax()));
 				// switch x { case int: ... } on a union: a type switch.
 				if val _, ok = x.typ.underlying().(*types.Union); ok {
 					if val ast.Expr.Name(n) = s {
@@ -2159,6 +2183,9 @@ impl Checker {
 							self.error(values[0].syntax(), `cannot use ${values[0].syntax().text()} (value of type ${t.string()}) as ${wt.string()} value in return statement: result ${i + 1}: ${msg}`);
 							break;
 						}
+						if self.widensAmong(values[0].syntax(), et, want[i].typ) {
+							break;
+						}
 					}
 					return;
 				}
@@ -2257,6 +2284,13 @@ impl Checker {
 		}
 		val text = strings.trimSpace(at.text());
 		val desc = self.operandDesc(x);
+		// (The type of an arrow function whose parameters are too many for
+		// a call says nothing of those that are too many.)
+		if val Some(ast.Expr.Arrow(a)) = ast.expr(at).map(e => ast.unparen(e)) {
+			if val want, ok = t.underlying().(*types.Signature); ok && len(a.params()) > len(want.params) {
+				return `cannot use ${text} (a function of ${counted(len(a.params()), "parameter")}) as ${t.string()} value in ${context}: it is called with ${counted(len(want.params), "argument")}`;
+			}
+		}
 		var msg = `cannot use ${text} (${desc}) as ${t.string()} value in ${context}`;
 		if !strings.hasPrefix(why, "cannot use") {
 			msg += ": " + why;
@@ -2371,7 +2405,7 @@ impl Checker {
 			self.error(at, self.cannotUse(x, t, at, msg, context));
 			return;
 		}
-		if self.shiftedFraction(x, t, at) {
+		if self.unfitShift(x, t, at) {
 			return;
 		}
 		self.recordAssignConversion(at, x, t);
@@ -2502,6 +2536,14 @@ impl Checker {
 		val names = self.namesStart(alone);
 		val outer = self.scope;
 		self.scope = sc;
+		val arrows = self.arrows;
+		defer { self.arrows = arrows; }
+		if len(self.predecls) > 0 {
+			for p in sig.params {
+				self.arrows += p.typ.string() + ",";
+			}
+			self.arrows += ";";
+		}
 		var wantResult = Option<types.Type>.None;
 		var noResult = false;
 		if val Some(w) = want {
@@ -2565,6 +2607,9 @@ impl Checker {
 						for i, el in tt.elems {
 							if val Err(msg) = types.assignable(el, w.results[i].typ) {
 								self.error(e.syntax(), `${msg} in arrow function result`);
+								break;
+							}
+							if self.widensAmong(e.syntax(), el, w.results[i].typ) {
 								break;
 							}
 						}
@@ -2657,13 +2702,15 @@ impl Checker {
 		};
 		val asValue = !isStmt || self.valueMatch;
 		self.valueMatch = false;
+		val or = self.orOption;
+		self.orOption = None;
 		val unwanted = self.unwanted;
 		self.unwanted = false;
 		var subject = types.Invalid;
 		var typeofMatch = false;
 		if val Some(s) = m.subject() {
 			// (A constant's names bind its default type's values.)
-			subject = self.typed(types.defaultType(self.valueExpr(s, None).typ), s.syntax());
+			subject = self.typed(self.defaultOf(self.valueExpr(s, None), s.syntax()), s.syntax());
 			// match typeof(x): the arms are x's type's members.
 			if isTypeofCall(s) {
 				typeofMatch = true;
@@ -2697,7 +2744,7 @@ impl Checker {
 		var covered: List<?types.Type>;
 		// What the arms give: whether the match has a value is known
 		// once they are all checked.
-		val ctx = &TailCtx(ret: false, result: hint, any: false, need: false, what: "match arm");
+		val ctx = &TailCtx(ret: false, result: hint, or: or, any: false, need: false, what: "match arm");
 		// Each arm starts with what is known where its turn comes: the
 		// guards before it have run, and were false (narrow.gl).
 		val before = self.known;
@@ -2763,7 +2810,7 @@ impl Checker {
 					Value(e) => {
 						// (Some(v) => match v { ... }: its value is the arm's.)
 						self.valueMatch = isMatch(e);
-						val x = self.tailExpr(e, ctx.result);
+						val x = self.ctxExpr(e, ctx);
 						if x.isValid() && x.mode != Mode.NoValue {
 							ctx.any = true;
 							if val Some(t) = ctx.result {
@@ -3891,7 +3938,7 @@ fn isCallLike(x: ast.Expr) bool {
 
 // commaOk reports whether an expression can give a second, boolean value:
 // a map index, a type assertion, a receive.
-fn commaOk(e: ast.Expr) bool {
+pub fn commaOk(e: ast.Expr) bool {
 	return match e {
 		Index(_) | Assert(_) => true,
 		Prefix(p) => strings.hasPrefix(strings.trimSpace(p.syntax().text()), "<-"),
@@ -4754,17 +4801,14 @@ fn patternConstType(t: types.Type, kt: types.Type) types.Type {
 	return t;
 }
 
-// yieldsIn reports whether n (not the functions in it, nor what it defers) has a yield
-// statement: whether a body is a generator's.
+// yieldsIn reports whether n (not the functions in it, nor a block it defers) has a
+// yield statement: whether a body is a generator's.
 fn yieldsIn(n: cst.Node) bool {
 	if n.kind() == cst.NodeKind.YieldStmt {
 		return true;
 	}
 	for c in n.children() {
-		if c.kind() == cst.NodeKind.FnLit || c.kind() == cst.NodeKind.ArrowFn || c.kind() == cst.NodeKind.FnDecl || c.kind() == cst.NodeKind.DeferStmt {
-			continue;
-		}
-		if yieldsIn(c) {
+		if !ast.isApart(c) && yieldsIn(c) {
 			return true;
 		}
 	}
@@ -4777,4 +4821,9 @@ fn bodyYields(body: ?ast.Block) bool {
 		return yieldsIn(b.syntax());
 	}
 	return false;
+}
+
+// counted is no arguments, 1 argument, 2 arguments.
+fn counted(n: int, what: string) string {
+	return `${if n == 0 { "no" } else { `${n}` }} ${what}${if n == 1 { "" } else { "s" }}`;
 }

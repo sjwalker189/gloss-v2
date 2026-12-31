@@ -1196,3 +1196,28 @@ names its line.
 **Both:** the constant of `DATA x+0(SB)/1, $300` has to fit the bytes
 that it is given, and a `TEXT` with a frame or arguments of more than 1 GB
 is refused.
+
+## 16. After 1.0.0-rc.4 (by hand)
+
+- **Braces around one expression in an arm** are a block, whether the
+  `match` is a statement or a value: `return match n { 1 => { 2 }, _ => 3 };`
+  was refused, since `{ 2 }` was the value of a struct. Only a struct of one
+  field written so in an arm needs an edit: for `_ => { size }` write
+  `_ => {size: size}` or `_ => Box(size)`.
+- **A constant that a variable shifts** has to be a value of the type it
+  takes there, as every other constant: `val x: u8 = 300 << n` compiled, and
+  shifted what is left of 300 in a `u8`. Write that number, or shift an
+  `int` and convert the result: `u8(int(300) << n)`.
+- **How far a shift goes** is an `int` where nothing else gives its type. In
+  `b << (1 << n)` of a `u8` `b` the 1 was a `u8`, and for an `n` of 8 the
+  count 0. A program that relied on this has to convert the count,
+  `b << u8(1 << n)`.
+- **`xs...` in a struct value** is an error: `Size(n...)` was `Size(n)`. The
+  dots are for a function's variadic parameter: take them out.
+- **`x?` in a component's attribute**, `<Badge count={x?}/>`, and in the
+  attributes of the elements that it is given, is an error. `return` and
+  `yield` there, and a `break` or `continue` for a loop around the element,
+  stopped the compiler; `x?` did so in a function that returns a `Result`.
+  In one that returns an option it was evaluated twice, and from an element
+  within another component's tags it didn't return. Write `val count = x?;`
+  before the element.

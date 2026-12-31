@@ -63,6 +63,7 @@ If a message has a line break in it after that, each run of white space in the w
 | negative shift | `cannot shift by ‹1›: a shift's count is not negative` |
 | too long a shift | `cannot shift a constant left by ‹1›: that is more bits than the compiler keeps` |
 | shifted fraction | `‹1› can't have the type ‹2›: only whole numbers are shifted‹3›` |
+| unfit in a shift | `cannot use ‹1› as ‹2›, the type it takes in this shift: ‹3›` |
 | shift beyond u64 | `cannot shift by ‹1›: it overflows u64` |
 | not a pointer | `cannot dereference ‹1›: not a pointer` |
 | not yet a pointer | `cannot dereference ‹1›: ‹2› may be None; test it first (if ‹2› != None { ... }), or unwrap it` |
@@ -142,6 +143,7 @@ If a message has a line break in it after that, each run of white space in the w
 | spread no struct | `cannot spread ‹1› (‹2›) in ‹3›: it isn't a struct` |
 | spread, wrong type | `field ‹1› has type ‹2›, want ‹3› (set it after the spread: ‹1›: ...)` |
 | spread over it | `field ‹1› has type ‹2›, want ‹3›: the spread sets it after ‹1›: (set it after the spread)` |
+| no key given | `‹1› has no key: an entry of a map is written key: value` |
 | no key | `‹1› cannot be a map's key: a key is compared with ==, which ‹1› does not have` |
 | T as a key | `a map's key is compared with ==, which is not defined on ‹1›, which may be ‹2›: constrain it, ‹3› comparable` |
 | part as a key | `a map's key is compared with ==, which is not defined on ‹1›, as ‹2› may be ‹3›: constrain it, ‹2› comparable` |
@@ -245,6 +247,7 @@ The second has those that other chapters teach:
 | `find(e, called)`, `findName(n)`, `exported(p, n)`, `universe(n)` | the object of a name here, or `none`; the same for a token; the object of a package; the object of the universe | [[2.2]] |
 | `piped(e)`, `elsewhere(e, hint, called)` | the value that `_` stands for behind a `\|>`, or `none`; the operand of a node of another chapter | [[2.11]], [the first page](modes.md#down-and-up) |
 | `typeOf(e)` | the type that is written at the node | [[2.7]] |
+| `firstGives(e, t, whole)` | `whole` if the first value that the `if`, block, `loop` or `match` gives is an Option like it, and `t` if not | [[2.14]] |
 | `narrowed(e)`, `armType(e)` | the `*T` that a test has made of a `?*T`, or the type that a path of a union has in an arm of `match typeof(...)`; the same for a path of an interface or a type parameter's value; or `none` | [[2.16]] |
 | `open(t)`, `ofGeneric(x, t, at, place)` | whether `t` has a type parameter that is still to be found; the instance of a generic function | [[2.12]] |
 | `isParam(o)`, `isLocal(o)`, `constParam(o)` | whether `o` is a parameter or `self`; whether it is the `val` of a function; the type of a constant parameter, or `none` | [[2.2]] |

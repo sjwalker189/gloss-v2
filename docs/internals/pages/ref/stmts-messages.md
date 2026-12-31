@@ -26,6 +26,7 @@ The pages on [statements](../stmts/functions.md), [values of blocks](../stmts/va
 | one value | `assignment mismatch: ‹1› variables but ‹2› is one value` |
 | other values | `assignment mismatch: ‹1› variables but ‹2› is ‹3› values` |
 | count | `assignment mismatch: ‹1› variables but ‹2› values` |
+| same name | `duplicate name ‹1› in a declaration: each variable needs a name of its own, or _` |
 | nil to declare | `use of untyped nil in declaration: write the variable's type` |
 | constant inside | `constants are declared at package level: write val in a function` |
 | no type | `‹1› needs a type or a value` |

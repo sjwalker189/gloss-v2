@@ -119,9 +119,7 @@ A loop without a condition goes on until a `return`, a `panic` or a `break`. The
 
 ```pseudo | Whether a break in n ends s, a loop or a statement with a label. aim gives the statement that the break b ends; at is where the search has come to.
 leftBy(n, s):
-    if n is ArrowFn, FnLit, FnDecl
-            or DeferStmt:
-        return false
+    if apart(n): return false
     if n is BreakStmt
             and aim(n, n) = s:
         return true
@@ -130,8 +128,7 @@ leftBy(n, s):
 
 aim(b, at):
     up <- at.parent
-    if up = none or up is ArrowFn,
-            FnLit, FnDecl or DeferStmt:
+    if up = none or apart(at):
         return none
     if b.label = none and up is ForStmt
             and at is Block:
@@ -146,7 +143,7 @@ aim(b, at):
     return aim(b, up)
 ```
 
-`leftBy` goes into every node, expressions included. An `if`, a `match` and a block can be operands, so a `break` may stand to the right of a `val y =` or in an argument. A `select`, which only the packages that make tasks have, catches a `break` as a loop does. Its `cases` are `CaseClause`s with statements.
+[`apart(n)`](loops.md#break-and-continue) is true for a function and for the block of a `defer`. `leftBy` goes into every other node, expressions included. An `if`, a `match` and a block can be operands, so a `break` may stand to the right of a `val y =` or in an argument. A `select`, which only the packages that make tasks have, catches a `break` as a loop does. Its `cases` are `CaseClause`s with statements.
 
 {{check stmts-ends}}
 | The body of a function with the result `int` | Its end is | Why |
@@ -172,6 +169,7 @@ aim(b, at):
 | `L: for { for { break L; } }` | reached | |
 | `L: { if c { break L; } return 1; }` | reached | |
 | `for { defer { for { break; } } }` | not reached | |
+| `for { defer print(if c { break; } else { n }); }` | reached | the argument is evaluated in the loop |
 | `for { xs.forEach(x => { for { break; } }); }` | not reached | |
 | `panic("no");` | not reached | |
 | `todo "later";` | not reached | |

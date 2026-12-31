@@ -1,0 +1,395 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Running the pseudocode of the pages on function bodies (chapters 3.5 and
+// 3.6) on records of what the checker knows (tree.gl). The notation is that of
+// chapter 2.10, whose reader is used (running/operands/read.gl). What the
+// pages take from other chapters is in host.gl.
+
+import std.cmd.glossc.unified.{Items, Rec, Val};
+
+struct Run {
+	shared: ?Val = None,
+	program: *PageProgram,
+	legacy: bool,
+	basic: fn(string) ?*Rec,
+	wrong: string = "",
+	apart: string = "", // what belongs to another chapter
+	at: string = "",
+	steps: int = 0,
+	frames: int = 0,
+	no: List<int>,
+	yes: List<int>,
+	pointers: Map<string, *Rec> = {},
+}
+
+const mostSteps = 60000000;
+
+fn newRun(p: *PageProgram, legacy: bool, basic: fn(string) ?*Rec) *Run {
+	return &Run(program: p, legacy: legacy, basic: basic, no: p.ids.map(_ => 0).collect(), yes: p.ids.map(_ => 0).collect());
+}
+
+fn same(a: Val, b: Val) bool {
+	return match (a, b) {
+		(Absent, Absent) => true,
+		(Truth(x), Truth(y)) => x == y,
+		(Num(x), Num(y)) => x == y,
+		(Text(x), Text(y)) => x == y,
+		(Rec(x), Rec(y)) => x == y || x.same != "" && x.same == y.same,
+		// (A list is only ever compared with an empty one.)
+		(Items(x), Items(y)) => len(x.items) == 0 && len(y.items) == 0,
+		_ => false,
+	};
+}
+
+impl Run {
+	fn fail(&self, why: string) Val {
+		if self.wrong == "" {
+			self.wrong = why + self.at;
+		}
+		return Val.Absent;
+	}
+
+	fn ask(&self, name: string, args: List<Val>) Result<Val, string> {
+		self.wrong = "";
+		self.apart = "";
+		self.at = "";
+		self.steps = 0;
+		self.frames = 0;
+		val v = self.call(name, args);
+		return if self.wrong != "" { Err(self.wrong) } else { Ok(v) };
+	}
+
+	fn call(&self, name: string, args: List<Val>) Val {
+		if self.wrong != "" {
+			return Val.Absent;
+		}
+		val p = match self.program.procs.get(name) {
+			Some(p) => p,
+			None => return self.given(name, args),
+		};
+		if self.frames > 3000 {
+			return self.fail(`the calls of ${name} never end`);
+		}
+		// (The answer about a declaration is the same for all in it.)
+		if name == "sharedNames" {
+			if val Some(out) = self.shared {
+				return out;
+			}
+		}
+		self.frames++;
+		var vars = args.concat();
+		for len(vars) < len(p.slots) {
+			vars.push(Val.Absent);
+		}
+		val out = self.block(p.body, &vars) ?? Val.Absent;
+		self.frames--;
+		if name == "sharedNames" {
+			self.shared = Some(out);
+		}
+		if self.wrong != "" && len(self.at) < 200 {
+			self.at += " < " + name;
+			self.wrong += " < " + name;
+		}
+		return out;
+	}
+
+	fn met(&self, id: int, yes: bool) {
+		self.steps++;
+		if self.steps > mostSteps {
+			_ = self.fail(`it takes more than ${mostSteps} steps`);
+		}
+		if yes {
+			self.yes[id]++;
+		} else {
+			self.no[id]++;
+		}
+	}
+
+	// block runs steps, and gives what was returned, if anything.
+	fn block(&self, steps: List<PageStep>, vars: *List<Val>) ?Val {
+		for s in steps {
+			if self.wrong != "" {
+				return Some(Val.Absent);
+			}
+			match s {
+				Set(slots, e, id) => {
+					self.met(id, true);
+					val v = self.value(e, vars);
+					if len(slots) == 1 {
+						(*vars)[slots[0]] = v;
+					} else if val Items(l) = v {
+						if len(l.items) != len(slots) {
+							_ = self.fail(`${len(l.items)} values for ${len(slots)} variables`);
+							continue;
+						}
+						for i, x in slots {
+							(*vars)[x] = l.items[i];
+						}
+					} else {
+						_ = self.fail("one value for several variables");
+					}
+				},
+				SetField(of, name, e, id) => {
+					self.met(id, true);
+					val v = self.value(e, vars);
+					if val Rec(r) = self.value(of, vars) {
+						_ = r.get(name);
+						r.set(name, v);
+					} else {
+						_ = self.fail(`the field ${name} cannot be set`);
+					}
+				},
+				Append(e, to, id) => {
+					self.met(id, true);
+					val v = self.value(e, vars);
+					if val Items(l) = self.value(to, vars) {
+						l.items.push(v);
+					} else {
+						_ = self.fail("append to what is no list");
+					}
+				},
+				If(conds, blocks, id) => {
+					var done = false;
+					for i, c in conds {
+						val yes = self.truth(c, vars);
+						if i == 0 {
+							self.met(id, yes);
+						}
+						if yes {
+							done = true;
+							if val Some(v) = self.block(blocks[i], vars) {
+								return Some(v);
+							}
+							break;
+						}
+					}
+					if !done && len(blocks) > len(conds) {
+						if val Some(v) = self.block(blocks[len(conds)], vars) {
+							return Some(v);
+						}
+					}
+				},
+				For(slot, over, body, id) => {
+					val l = self.items(over, vars);
+					self.met(id, len(l) > 0);
+					for x in l.concat() {
+						(*vars)[slot] = x;
+						if val Some(v) = self.block(body, vars) {
+							return Some(v);
+						}
+					}
+				},
+				Count(slot, from, to, body, id) => {
+					val a, b = self.number(from, vars), self.number(to, vars);
+					self.met(id, a <= b);
+					for var i = a; i <= b; i++ {
+						(*vars)[slot] = Val.Num(i);
+						if val Some(v) = self.block(body, vars) {
+							return Some(v);
+						}
+					}
+				},
+				While(cond, body, id) => {
+					for self.wrong == "" && self.truth(cond, vars) {
+						self.met(id, true);
+						if val Some(v) = self.block(body, vars) {
+							return Some(v);
+						}
+					}
+					self.met(id, false);
+				},
+				Do(e, id) => {
+					self.met(id, true);
+					_ = self.value(e, vars);
+				},
+				Return(es, id) => {
+					self.met(id, true);
+					if len(es) == 1 {
+						return Some(self.value(es[0], vars));
+					}
+					return Some(list(es.map(e => self.value(e, vars)).collect()));
+				},
+			}
+		}
+		return None;
+	}
+
+	fn truth(&self, e: PageExpr, vars: *List<Val>) bool {
+		if val Truth(b) = self.value(e, vars) {
+			return b;
+		}
+		_ = self.fail("a condition is neither true nor false");
+		return false;
+	}
+
+	fn number(&self, e: PageExpr, vars: *List<Val>) int {
+		if val Num(n) = self.value(e, vars) {
+			return n;
+		}
+		_ = self.fail("a number is expected");
+		return 0;
+	}
+
+	fn items(&self, e: PageExpr, vars: *List<Val>) List<Val> {
+		if val Items(l) = self.value(e, vars) {
+			return l.items;
+		}
+		_ = self.fail("a list is expected");
+		return [];
+	}
+
+	fn field(&self, v: Val, name: string) Val {
+		return match v {
+			Rec(r) => match r.get(name) {
+				Some(x) => x,
+				None => self.fail(`a ${r.kind} has no ${name}`),
+			},
+			_ => self.fail(`${shown(v)} has no ${name}`),
+		};
+	}
+
+	fn value(&self, e: PageExpr, vars: *List<Val>) Val {
+		if self.wrong != "" {
+			return Val.Absent;
+		}
+		match e {
+			Local(i) => return (*vars)[i],
+			Given(name) => return if name == "legacy" { Val.Truth(self.legacy) } else { self.fail(`${name} is not given here`) },
+			Symbol(name) => return Val.Text(name),
+			Num(n) => return Val.Num(n),
+			Text(s) => return Val.Text(s),
+			Truth(b) => return Val.Truth(b),
+			Absent => return Val.Absent,
+			Field(of, name) => return self.field(self.value(of, vars), name),
+			Index(of, at) => {
+				val v = self.value(of, vars);
+				val i = self.number(at, vars);
+				return match v {
+					Items(l) => if i >= 0 && i < len(l.items) { l.items[i] } else { self.fail(`there is no item ${i}`) },
+					_ => self.fail("an index of what is no list"),
+				};
+			},
+			Cut(of, parts) => {
+				val v = self.value(of, vars);
+				val open = if val Absent = parts[1] { true } else { false };
+				val from = if val Absent = parts[0] { 0 } else { self.number(parts[0], vars) };
+				val to = if open { 0 } else { self.number(parts[1], vars) };
+				match v {
+					Items(l) => {
+						// (A list has no more items than it has.)
+						val end = if open { len(l.items) } else { min(to, len(l.items)) };
+						return list(l.items[min(from, end):end].concat());
+					},
+					Text(s) => {
+						val end = if open { len(s) } else { min(to, len(s)) };
+						return Val.Text(s[min(from, end):end]);
+					},
+					_ => return self.fail("a piece of what is no list and no text"),
+				}
+			},
+			Call(name, args) => return self.call(name, args.map(a => self.value(a, vars)).collect()),
+			Make(kind, fields) => return made(kind, fields.map(f => (f.name, self.value(f.value, vars))).collect()),
+			With(of, fields) => {
+				if val Rec(r) = self.value(of, vars) {
+					_ = r.get("");
+					val out = &Rec(kind: r.kind, same: r.same, fields: r.fields.concat());
+					for f in fields {
+						out.set(f.name, self.value(f.value, vars));
+					}
+					return Val.Rec(out);
+				}
+				return self.fail("with of what is no record");
+			},
+			Items(es) => return list(es.map(x => self.value(x, vars)).collect()),
+			Each(how, body, slot, over, cond, id) => return self.each(how, body[0], slot, over[0], cond[0], id, vars),
+			Not(x) => return Val.Truth(!self.truth(x[0], vars)),
+			Both(op, a, b, id) => return self.both(op, a[0], b[0], id, vars),
+			Is(x, no, kinds) => {
+				val v = self.value(x[0], vars);
+				val yes = match v {
+					Rec(r) => kinds.contains(r.kind),
+					_ => false,
+				};
+				return Val.Truth(yes != no);
+			},
+		}
+	}
+
+	fn each(&self, how: string, body: PageExpr, slot: int, over: PageExpr, cond: PageExpr, id: int, vars: *List<Val>) Val {
+		var out: List<Val> = [];
+		val l = self.items(over, vars);
+		for x in l.concat() {
+			if self.wrong != "" {
+				break;
+			}
+			(*vars)[slot] = x;
+			val yes = self.truth(cond, vars);
+			self.met(id, yes);
+			if !yes {
+				continue;
+			}
+			match how {
+				"list" => out.push(self.value(body, vars)),
+				"first" => return self.value(body, vars),
+				"any" => if self.truth(body, vars) {
+					return Val.Truth(true);
+				},
+				_ => if !self.truth(body, vars) {
+					return Val.Truth(false);
+				},
+			}
+		}
+		return match how {
+			"list" => list(out),
+			"first" => Val.Absent,
+			"any" => Val.Truth(false),
+			_ => Val.Truth(true),
+		};
+	}
+
+	fn both(&self, op: string, a: PageExpr, b: PageExpr, id: int, vars: *List<Val>) Val {
+		match op {
+			"and" => {
+				val yes = self.truth(a, vars) && self.truth(b, vars);
+				self.met(id, yes);
+				return Val.Truth(yes);
+			},
+			"or" => {
+				val yes = self.truth(a, vars) || self.truth(b, vars);
+				self.met(id, yes);
+				return Val.Truth(yes);
+			},
+			"??" => {
+				val v = self.value(a, vars);
+				return if val Absent = v { self.value(b, vars) } else { v };
+			},
+			_ => {},
+		}
+		val x, y = self.value(a, vars), self.value(b, vars);
+		return match op {
+			"=" => Val.Truth(same(x, y)),
+			"/=" => Val.Truth(!same(x, y)),
+			"in" => if val Items(l) = y { Val.Truth(l.items.any(i => same(x, i))) } else { self.fail("in what is no list") },
+			"+" => match (x, y) {
+				(Num(m), Num(n)) => Val.Num(m + n),
+				(Text(s), Text(t)) => Val.Text(s + t),
+				(Items(s), Items(t)) => list(s.items.concat(t.items)),
+				_ => self.fail(`+ of ${shown(x)} and ${shown(y)}`),
+			},
+			_ => match (x, y) {
+				(Num(m), Num(n)) => match op {
+					"-" => Val.Num(m - n),
+					"<" => Val.Truth(m < n),
+					">" => Val.Truth(m > n),
+					"<=" => Val.Truth(m <= n),
+					_ => Val.Truth(m >= n),
+				},
+				_ => self.fail(`${op} of ${shown(x)} and ${shown(y)}`),
+			},
+		};
+	}
+}

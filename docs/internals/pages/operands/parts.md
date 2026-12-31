@@ -466,9 +466,13 @@ coalesced(e):
             e.lhs, operand(x))
         expr(e.rhs, none)
         return invalid()
-    y <- valued(e.rhs, t)
+    y <- valued(e.rhs,
+        wanted(e.rhs, t, x.type))
     if y.mode = Invalid: return value(t)
-    if isOption(y.type):
+    if isOption(y.type)
+            and not identical(y.type, t)
+            and assignable(y.type,
+                x.type) = ok:
         return value(x.type)
     if assignable(y.type, t) /= ok:
         error(e.rhs, "no default", e.rhs,
@@ -477,22 +481,41 @@ coalesced(e):
         return value(t)
     fit(y, t, e.rhs, "?? operand")
     return value(t)
+
+wanted(e, t, whole):
+    if e is ParenExpr:
+        return wanted(e.inner, t, whole)
+    if e is StmtExpr or MatchExpr:
+        return firstGives(e, t, whole)
+    w <- code(e)
+    if w in ["None", ".None"]
+            and variant(t, "None") = none
+            or e is CallExpr
+            and (startsWith(w, "Some(")
+            or startsWith(w, ".Some(")):
+        return whole
+    return t
 ```
 
-If `y` is an `Option` as well, the whole is one. That is how `a ?? b ?? 0` works, which [the parser reads](../exprs/operators.md) as `(a ?? b) ?? 0`.
+If `y` is an `Option` as well, the whole is one. That is how `a ?? b ?? 0` works, which [the parser reads](../exprs/operators.md) as `(a ?? b) ?? 0`. If `a` holds an `Option` itself, `??int`, a `y` of the type `?int` is the value in it, and one of the type `??int` is the whole.
+
+So two types are possible for `y`, and a `None` has to be told which. `wanted` says: that of the whole, for `None` and `Some(…)`. An `if`, a block, a `loop` or a `match` has several values, and there the first one decides: [the chapter on their values](../stmts/values.md#two-types-to-choose-from) has `firstGives`.
 
 ```pseudo | x?, which leaves the function if x holds no value. void is the type without a value, errorType the interface error, and results are the types of the results of the function around, or none if they are not known yet or there is no function.
 tried(e):
     x <- valued(e.value, none)
     if x.mode = Invalid: return x
     u <- under(x.type)
+    two <- u is Enum
+        and len(u.variants) = 2
     v <- inOption(x.type)
-    if v /= none:
+    if v /= none and two:
         failure(e, x.type, none)
         return value(v)
     err <- variant(x.type, "Err")
     good <- variant(x.type, "Ok")
-    if good /= none and err /= none:
+    if good /= none and err /= none
+            and two:
         failure(e, x.type,
             errorOf(x.type))
         if len(good.fields) = 1:
@@ -561,6 +584,11 @@ errorOf(t):
 | `fn f(x: ?int) { _ = x?; }` | `? returns the failure from the function, and this function returns nothing: match on the value, or give it a default with ??` |
 | `fn f(x: Result<int, string>) Result<int, error> { val y = x?; Ok(y) }` | `? would return this string from the function, which returns Result<int, error>: its failure is a error` |
 | `fn f(x: Result<int, string>) ?int { val y = x?; Some(y) }` | `? returns the string from the function, which returns Option<int>: it must return a Result or an error` |
+| `fn f(x: ?int, s: ?string) { _ = x ?? s; }` | `cannot use s (variable of type Option<string>) as the default of x (variable of type Option<int>): want int or Option<int>` |
+| `fn f(x: ?int, c: bool) ?int { x ?? if c { Some(3) } else { None } }` | accepted |
+| `fn f(x: ?int, c: bool) int { x ?? if c { 3 } else { 4 } }` | accepted |
+| `fn f(x: ?int, c: bool) ?int { x ?? if c { Some(3) } else { 4 } }` | `cannot use 4 (untyped int constant) as Option<int> value in if value` |
+| `fn f(x: ??int, y: ?int) ?int { x ?? y }` | accepted |
 | `fn f(x: ?int) int { x ?? "a" }` | `cannot use "a" (untyped string constant) as the default of x (variable of type Option<int>): want int or Option<int>` |
 
 ## An element

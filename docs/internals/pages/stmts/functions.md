@@ -329,9 +329,18 @@ declare(d, tested):
             k <- kinds[i]
         if code(ts[i]) /= "_"
                 and not variantOf(k[0],
-                    code(ts[i])):
+                    code(ts[i]))
+                and not twice(ts, i):
             hold(ts[i].name, k[0],
                 k[1], d.isVar)
+
+twice(ns, i):
+    if code(ns[i]) = "_" or not any(
+            code(n) = code(ns[i])
+            for n in ns[:i]):
+        return false
+    error(ns[i], "same name", ns[i])
+    return true
 
 pieces(x, v, n):
     if x.type is Tuple
@@ -382,7 +391,7 @@ hold(tok, t, isConst, isVar):
 
 All values are looked at before the first name exists. In `val x = x + 1` the `x` on the right is the older one.
 
-`makeName` makes the object, with its type, its place, and the mark for a `val`, and enters it into the innermost scope. If the scope has the name already, the new object takes its place. The older one is out of reach then, and is reported if nothing has used it. An object with `isConst` is a [[constant => 2.9]] with the value of its expression, which may keep an untyped type. [`staysConstant`](../operands/changing.md#a-constant-that-is-pointed-to) says when. If the count is wrong, the names without a value get the type `Invalid`, and nothing more is said of them.
+`makeName` makes the object, with its type, its place, and the mark for a `val`, and enters it into the innermost scope. If the scope has the name already, the new object takes its place. The older one is out of reach then, and is reported if nothing has used it. Within one declaration that would lose a value, `val a, a = 1, 2`, so `twice` refuses it, and the first of the two is declared. An object with `isConst` is a [[constant => 2.9]] with the value of its expression, which may keep an untyped type. [`staysConstant`](../operands/changing.md#a-constant-that-is-pointed-to) says when. If the count is wrong, the names without a value get the type `Invalid`, and nothing more is said of them.
 
 `variantOf` is a trap that the compiler has set: `val Circle = s;` declares nothing, if `s` is a `Shape`. It is taken for a test, as in `if val Circle = s { }`, and outside of an `if` it tests nothing.
 
@@ -412,23 +421,27 @@ localDecl(d):
                 joined(ns))
     for i from 0 to len(ns) - 1:
         if i < len(vs):
-            typedName(d, ns[i], vs[i], t,
+            typedName(d, i, vs[i], t,
                 isVal)
-        else:
+        else if not twice(ns, i):
             emptyName(d, ns[i], t, vs)
     if len(vs) not in [0, len(ns)]:
         error(ns[0], "count",
             text(len(ns)),
             text(len(vs)))
 
-typedName(d, n, v, t, isVal):
+typedName(d, i, v, t, isVal):
+    n <- d.names[i]
     if d.typ = none:
         x <- valued(v, none)
-        hold(n, settled(x, v), false,
-            not isVal)
+        own <- settled(x, v)
+        if not twice(d.names, i):
+            hold(n, own, false,
+                not isVal)
         return none
     x <- valued(v, t)
     fit(x, t, v, "declaration")
+    if twice(d.names, i): return none
     keep <- isVal and len(d.names) = 1
         and code(n) /= "_"
         and x.const /= none
@@ -470,6 +483,10 @@ noStart(n, t):
 | `val a, b = 1, 2, 3; _ = (a, b);` | `assignment mismatch: 2 variables but 3 values` |
 | `val v, ok = m["a"]; _ = (v, ok);` | accepted |
 | `val a = 1; val a = "x"; _ = a;` | `declared and not used: a` |
+| `val a, a = 1, 2; _ = a;` | `duplicate name a in a declaration: each variable needs a name of its own, or _` |
+| `var a, b, a: int; _ = (a, b);` | `duplicate name a in a declaration: each variable needs a name of its own, or _` |
+| `var a, a: string = "x", 1; _ = a;` | `cannot use 1 (untyped int constant) as string value in declaration` `duplicate name a in a declaration: each variable needs a name of its own, or _` |
+| `val _, _ = 1, 2;` | accepted |
 | `var x = nil; _ = x;` | `use of untyped nil in declaration: write the variable's type` |
 | `var p: *Pen; _ = p;` | `*Pen has no zero value: give p a value` |
 | `val a: u8 = 300; _ = a;` | `cannot use 300 (300 overflows u8) as u8 value in declaration` |
@@ -537,7 +554,10 @@ store(s, lhs, i):
                 [Variable, Invalid]:
             noNil(t, v)
         return none
-    x <- valued(v, lhs[i].type)
+    h <- lhs[i].type
+    if code(s.op) in ["<<=", ">>="]:
+        h <- none
+    x <- valued(v, h)
     if s.op /= "=":
         compound(lhs[i], x, s.op, v)
     else if len(lhs) > 1:
@@ -565,6 +585,9 @@ compound(x, y, o, at):
             error(o, "shift", x.type,
                 y.type)
         else: shiftBy(y, at)
+        unfitShift(y, basic(Int), at)
+        return none
+    if unfitShift(y, x.type, at):
         return none
     t <- together(x, y, o)
     if t = basic(Invalid): return none
@@ -627,6 +650,7 @@ step(s):
 | `var a, b = 1, 2; a, b = pair(); _ = (a, b);` | `cannot use value of type string as int value in assignment` |
 | `var t = "a"; t -= "b";` | `operator - not defined on string` |
 | `var a = 1; a /= 0;` | `division by zero` |
+| `var a, m = 1.5, 2; a += 1 << m;` | `1 << m can't have the type f64: only whole numbers are shifted: write f64(int(1) << m)` |
 | `var a = 1; a <<= -1;` | `cannot shift by -1: a shift's count is not negative` |
 | `n++;` | `cannot change n: parameter n is immutable` |
 | `var t = "a"; t++;` | `t is not a number` |

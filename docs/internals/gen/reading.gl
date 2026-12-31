@@ -1,0 +1,443 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Chapters 3.18 to 3.20: typing the nodes that the back end makes, reading
+// a unit, and reading the bodies of functions. The pseudocode of the pages
+// is a program. readingread.gl reads it, readingrun.gl runs it on the units
+// that the front end writes, with what other chapters teach in
+// readinghost.gl, and readingdump.gl prints the trees that it makes as
+// glossc -W=2 does. Here they are held to what glossc prints.
+
+import std.fmt;
+import std.fs;
+import std.sync;
+import std.text;
+
+fn init() {
+	val all = ["reading-words", "reading-conversions", "reading-selectors", "reading-structs", "reading-itabs", "reading-texts", "reading-expressions", "reading-statements", "reading-cost"];
+	areas.push(Area(
+		name: "reading",
+		tables: {
+			"reading-expressions": s => readingMakes(s, "Expressions", "expressions"),
+			"reading-statements": s => readingMakes(s, "Statements", "statements"),
+			"reading-cost": readingCosts,
+		},
+		checks: {
+			"reading-words": readingElsewhere,
+			"reading-conversions": readingaskConversions,
+			"reading-selectors": readingaskSelectors,
+			"reading-structs": readingaskStructs,
+			"reading-itabs": readingaskItabs,
+			"reading-texts": readingaskTexts,
+		},
+		whole: [
+			Whole(name: "the trees of the programs in running/, by the pages and by the compiler", covers: all, run: readingPrograms),
+			Whole(name: "the operations that make a value and do nothing else, by the pages and by the compiler", covers: all, run: readingaskEffects),
+			Whole(name: "mistakes planted in the pseudocode of the pages on reading a unit", covers: all, slow: true, run: readingPlanted),
+			Whole(name: "the trees of the library, the runtime, a part of the compiler and the language tests, by the pages and by the compiler", slow: true, covers: all, run: readingTree),
+			Whole(name: "the trees of programs made at random, by the pages and by the compiler", slow: true, covers: all, run: readingMadeAll),
+		],
+	));
+}
+
+const readingPagesKept = keep<Result<*ReadingreadProgram, string>>();
+const readingFaultsKept = keep<Result<*ReadingreadProgram, string>>();
+const readingCasesKept = keep<Result<List<ReadingGiven>, string>>();
+
+// readingTexts is the text of the pages of the area.
+fn readingTexts(root: string) Result<List<(string, string)>, string> {
+	val dir = fs.join(root, "docs/internals/pages/reading");
+	var out: List<(string, string)> = [];
+	for e in fs.list(dir).collect().mapErr(e => e.error())? {
+		if val Some(n) = e.name.cutSuffix(".md") {
+			out.push(("reading/" + n, fs.readText(fs.join(dir, e.name)).mapErr(e => e.error())?));
+		}
+	}
+	return Ok(out.sortedBy((a, b) => text.compare(a.0, b.0)));
+}
+
+// readingPseudo is the pseudocode of the pages, with some lines changed.
+fn readingPseudo(root: string, changes: List<ReadingcaseChange>) Result<*ReadingreadProgram, string> {
+	val generic = fs.readText(fs.join(root, "docs/internals/running/reading/generic.txt")).mapErr(e => e.error())?;
+	return readingcaseProgram(readingcaseChanged(readingTexts(root)?, changes)?, generic);
+}
+
+fn readingRight(root: string) Result<*ReadingreadProgram, string> { return readingPagesKept.get("", () => readingPseudo(root, [])); }
+
+// readingAsCompiler is the pseudocode with the known faults of the back
+// end.
+fn readingAsCompiler(root: string) Result<*ReadingreadProgram, string> {
+	return readingFaultsKept.get("", () => readingPseudo(root, readingcaseChanges(root, "faults.txt")?));
+}
+
+// A ReadingGiven is a package to compare: its unit and imports, and the
+// trees that glossc prints of it.
+struct ReadingGiven {
+	name: string,
+	unit: ReadingCase,
+	want: List<(string, string)>,
+}
+
+// A ReadingSame is the outcome of a comparison.
+struct ReadingSame {
+	same: int,
+	wrong: List<string>,
+	yes: List<int>, // how often each step was done
+	no: List<int>, // and how often its condition did not hold
+	steps: int,
+}
+
+fn readingCompare(root: string, program: *ReadingreadProgram, g: ReadingGiven, without: int = -1, most: int = 0) ReadingSame {
+	var wrong: List<string> = [];
+	val run, funcs = match readingcaseReader(root, program, g.unit, None, without, most) {
+		Ok(x) => x,
+		Err(e) => return ReadingSame(same: 0, wrong: [`${g.name}: ${e}`], yes: program.ids.map(_ => 0).collect(), no: program.ids.map(_ => 0).collect(), steps: 0),
+	};
+	var want: Map<string, List<string>> = {};
+	for x in g.want {
+		want[x.0] = [...want.get(x.0).unwrap([]), x.1.trimEnd()];
+	}
+	val local = run.world.package(g.unit.path);
+	var same = 0;
+	var seen: Map<string, int> = {};
+	for f in funcs {
+		val name = readingdumpTitle(local, f);
+		val got = readingdumpText(run, f).trimEnd();
+		if run.wrong != "" {
+			wrong.push(`${g.name}: ${name}: ${run.wrong}`);
+			break;
+		}
+		val has = want.get(name).unwrap([]);
+		if len(has) == 0 {
+			// (Nothing is printed of a function that has no body here.)
+			if len(f.items("body")) > 0 {
+				wrong.push(`${g.name}: glossc does not have the function ${name}`);
+			}
+			continue;
+		}
+		seen[name] = seen.get(name).unwrap(0) + 1;
+		if has.contains(got) {
+			same++;
+			continue;
+		}
+		val a, b = (got.split("\n").collect(), has[0].split("\n").collect());
+		for i in max(len(a), len(b)) {
+			if a.get(i) != b.get(i) {
+				wrong.push(`${g.name}: ${name}: line ${i} of the tree is by the pages "${a.get(i).unwrap("").trim()}", and by glossc "${b.get(i).unwrap("").trim()}"`);
+				break;
+			}
+		}
+	}
+	for k, v in want {
+		// (The functions that compare values are chapter 3.30's.)
+		if seen.get(k).unwrap(0) < len(v) && !k.startsWith("type..") {
+			wrong.push(`${g.name}: the pages do not make the function ${k}`);
+		}
+	}
+	return ReadingSame(same: same, wrong: wrong, yes: run.yes, no: run.no, steps: run.steps);
+}
+
+// The machine for which the programs are compiled, whose table is on a page:
+// the site is the same wherever it is made. The packages of the tree are
+// those of the machine that runs the check.
+const readingMachine = "linux/arm64";
+
+// readingGive compiles a package with -W=2 and reads it. An importcfg has
+// what it imports. It may be one that glossc ends with an error, if it has
+// printed the trees.
+fn readingGive(s: *Site, name: string, path: string, files: List<string>, dir: string, cfg: string, std: bool, mayFail: bool = false, machine: string = readingMachine) Result<ReadingGiven, string> {
+	val into = fs.join(s.lab.dir, "reading-" + name.replace("/", "-"));
+	fs.mkdir(into).mapErr(e => e.error())?;
+	val at = fs.join(into, "importcfg");
+	fs.write(at, cfg).mapErr(e => e.error())?;
+	val flags = [...(if std { ["-std"] } else { [] }), "-W=2", ...files.map(f => fs.base(f)).collect()];
+	val c = s.lab.compiler(dir, machine, path, "", at, fs.join(into, "x.a"), flags).mergeOutput();
+	val out = (if mayFail { c.allowFailure() } else { c }).run().mapErr(e => `compiling ${name}: ${failure(e)}`)?;
+	_ = fs.remove(into, true);
+	val first = files.first().okOr("no files")?;
+	val src = fs.readText(first).mapErr(e => e.error())?;
+	val called = regexOf(`(?m)^package (\w+);`).find(src).andThen(m => m.groupAt(1)).unwrap("main");
+	return Ok(ReadingGiven(name: name, unit: readingCase(path, called, files, dir, cfg)?, want: readingDumps(out.stdout)));
+}
+
+// The programs in running/ that the quick check compares, and the paths
+// under which they are compiled: a package of the library may do what no
+// program may.
+const readingRunning = [
+	("main.gl", "main"), ("unitform.gl", "main"), ("reading.gl", "main"), ("runtimecalls.gl", "main"), ("methodsinfo.gl", "main"),
+	("reading/odd.txt", "internal/odd"), ("reading/more.txt", "cmd/glossc/backend/more"), ("reading/getg.txt", "runtime"),
+];
+
+// The language tests that come to steps which those programs do not.
+const readingLanguage = ["m1.gl", "constgeneric.gl", "methodexpr.gl", "instances.gl", "novalue.gl", "unsafe.gl", "spec_zero.gl", "genericpipe.gl", "inplace.gl", "convertparam.gl"];
+
+fn readingGivens(s: *Site) Result<List<ReadingGiven>, string> {
+	return readingCasesKept.get("", () => {
+		val dir = fs.join(s.root, "docs/internals/running");
+		var out: List<ReadingGiven> = [];
+		for r in readingRunning {
+			// (What no program may write is not in a .gl file, since other checks
+			// take all of those for programs.)
+			var file = fs.join(dir, r.0);
+			if r.0.endsWith(".txt") {
+				file = fs.join(s.lab.dir, r.0.replace("/", "").replace(".txt", ".gl"));
+				fs.write(file, fs.readText(fs.join(dir, r.0)).mapErr(e => e.error())?).mapErr(e => e.error())?;
+			}
+			out.push(readingGive(s, r.0, r.1, [file], fs.dir(file), readingImports(s)?, r.1 != "main")?);
+		}
+		val tests = fs.join(s.root, "compiler/tests");
+		for n in readingLanguage {
+			out.push(readingGive(s, n, "main", [fs.join(tests, n)], tests, readingImports(s)?, false)?);
+		}
+		return Ok(out);
+	});
+}
+
+const readingImportsKept = keep<Result<string, string>>();
+
+// readingImports is an importcfg with what the programs import.
+fn readingImports(s: *Site) Result<string, string> {
+	return readingImportsKept.get("", () => {
+		val list = s.lab.command(s.root, readingMachine, "gloss", "list", "-deps", "-export", "-f", "{{if .Export}}packagefile {{.ImportPath}}={{.Export}}{{end}}", "gloss/std/fmt", "gloss/std/unsafe", "gloss/std/math", "gloss/std/math/bits", "gloss/std/sync", "gloss/std/text").allowFailure().run().mapErr(e => "the packages that the programs import: " + failure(e))?;
+		return Ok(list.stdout);
+	});
+}
+
+fn readingShort(wrong: List<string>) List<string> { return wrong[:min(len(wrong), 20)].concat(); }
+
+// readingPrograms compares the programs of the quick check, and wants every step of
+// the pages done, and every condition with both outcomes.
+fn readingPrograms(s: *Site) Result<List<string>, string> {
+	val program = readingAsCompiler(s.root)?;
+	var wrong: List<string> = [];
+	var yes = program.ids.map(_ => 0).collect();
+	var no = program.ids.map(_ => 0).collect();
+	var same = 0;
+	for g in readingGivens(s)? {
+		val c = readingCompare(s.root, program, g);
+		wrong.push(...c.wrong);
+		same += c.same;
+		for i in len(yes) {
+			yes[i] += c.yes[i];
+			no[i] += c.no[i];
+		}
+	}
+	var never = 0;
+	for i, id in program.ids {
+		if id.startsWith("pages/generic") {
+			continue;
+		}
+		if yes[i] == 0 {
+			wrong.push(`no program of the quick check comes to this step: ${id}`);
+		} else if program.asks[i] && no[i] == 0 {
+			wrong.push(`in no program of the quick check is this not so: ${id}`);
+		}
+		never++;
+	}
+	s.notes.push(`the pseudocode of 3.18 to 3.20 makes the trees of ${same} functions as glossc does, and does each of its ${never} steps for them`);
+	return Ok(readingShort(wrong));
+}
+
+// readingPlanted makes the mistakes of planted.txt one by one. Each has to
+// show in the program that it names.
+fn readingPlanted(s: *Site) Result<List<string>, string> {
+	val faults = readingcaseChanges(s.root, "faults.txt")?;
+	val planted = readingcaseChanges(s.root, "planted.txt")?;
+	val givens = readingGivens(s)?;
+	val said = sync.mapAll(planted, c => {
+		val g = givens.find(g => g.name == c.shown).okOr(`planted.txt: there is no program ${c.shown}`)?;
+		val program = readingPseudo(s.root, [...faults, c])?;
+		return Ok<string, string>(if len(readingCompare(s.root, program, g).wrong) == 0 { `the mistake "${c.why}" does not show in ${c.shown}, but in these: ${text.join(givens.filter(g => len(readingCompare(s.root, program, g).wrong) > 0).map(g => g.name), " ")}` } else { "" });
+	}, 4)?;
+	s.notes.push(`${len(planted)} mistakes in the pseudocode of 3.18 to 3.20 are found`);
+	return Ok(said.filter(w => w != "").collect());
+}
+
+// The packages of the compiler that are compared. All others were once,
+// and take several minutes.
+const readingCompiler = ["cmd/glossc/backend/noder", "cmd/glossc/backend/types", "cmd/glossc/syntax", "cmd/glossc/internal/obj/arm64"];
+
+fn readingTree(s: *Site) Result<List<string>, string> {
+	val format = "{{if .Export}}{{.ImportPath}}!{{.Export}}!{{.Dir}}!{{.GoFiles}}!{{.ImportMap}}{{end}}";
+	val out = s.lab.command(s.root, s.lab.host, "gloss", "list", "-deps", "-export", "-f", format, "gloss/std/...", "runtime", ...readingCompiler).run().mapErr(e => "the packages of the tree: " + failure(e))?;
+	val list = (s: string) => s.trimPrefix("[").trimSuffix("]").words().collect();
+	val packages = out.stdout.lines().filter(l => l != "").map(l => l.split("!").collect()).collect();
+	val files = text.join(packages.map(p => `packagefile ${p[0]}=${p[1]}`), "\n") + "\n";
+	val wanted = packages.filter(p => p[0].startsWith("gloss/std/") || p[0] == "runtime" || readingCompiler.contains(p[0])).collect();
+	if len(wanted) < 60 {
+		return Err(`gloss list gives ${len(wanted)} packages`);
+	}
+	val tests = fs.join(s.root, "compiler/tests");
+	var jobs: List<fn() Result<?ReadingGiven, string>> = [];
+	for p in wanted {
+		jobs.push(() => {
+			// (Without the names that its assembly defines, which this does not
+			// give it, glossc ends the runtime with errors, after the trees.)
+			val maps = list(p[4]).map(m => `importmap ${m}` + "\n").collect();
+			return Ok(Some(readingGive(s, p[0], p[0], list(p[3]).map(f => fs.join(p[2], f)).collect(), p[2], files + text.join(maps, ""), true, true, s.lab.host)?));
+		});
+	}
+	for e in fs.list(tests).collect().mapErr(e => e.error())? {
+		if e.name.endsWith(".gl") && !readingLeftOut.contains(e.name) && fs.readText(fs.join(tests, e.name)).unwrap("").startsWith("// run\n") {
+			jobs.push(() => {
+				val cfg = s.lab.command(tests, s.lab.host, "gloss", "list", "-deps", "-export", "-f", "{{if .Export}}packagefile {{.ImportPath}}={{.Export}}{{end}}", e.name).run().mapErr(x => `the packages that ${e.name} imports: ${failure(x)}`)?;
+				return Ok(Some(readingGive(s, e.name, "main", [fs.join(tests, e.name)], tests, cfg.stdout, false, false, s.lab.host)?));
+			});
+		}
+	}
+	return readingMany(s, jobs, "the trees of the library, the runtime, a part of the compiler and the language tests");
+}
+
+// The language tests that are left out: constfaults.gl has numbers with
+// exponents of 2^31, whose digits this program would write out.
+const readingLeftOut = ["constfaults.gl"];
+
+// readingMany compares packages, a few at a time.
+fn readingMany(s: *Site, jobs: List<fn() Result<?ReadingGiven, string>>, what: string) Result<List<string>, string> {
+	val program = readingAsCompiler(s.root)?;
+	val all = sync.mapAll(jobs, j => {
+		if val Some(g) = j()? {
+			val c = readingCompare(s.root, program, g);
+			return Ok<(int, List<string>, int), string>((c.same, c.wrong, 1));
+		}
+		return Ok<(int, List<string>, int), string>((0, [], 0));
+	}, 6)?;
+	var same, wrong = (0, List<string>([]));
+	var packages = 0;
+	for x in all {
+		same += x.0;
+		wrong.push(...x.1);
+		packages += x.2;
+	}
+	s.notes.push(`${what}: ${same} functions of ${packages} packages are the same by the pages of 3.18 to 3.20`);
+	return Ok(readingShort(wrong));
+}
+
+// readingMadeAll compares packages that readingmade.gl makes. (glossc
+// refuses a few of them.)
+fn readingMadeAll(s: *Site) Result<List<string>, string> {
+	val dir = fs.join(s.lab.dir, "readingmade");
+	fs.mkdir(dir).mapErr(e => e.error())?;
+	val cfg = readingImports(s)?;
+	val refused = sync.guard<int>(0);
+	var jobs: List<fn() Result<?ReadingGiven, string>> = [];
+	for i in 300 {
+		jobs.push(() => {
+			val file = fs.join(dir, `made${i}.gl`);
+			fs.write(file, readingmade(i, 2)).mapErr(e => e.error())?;
+			val g = readingGive(s, `made${i}.gl`, "internal/made", [file], dir, cfg, true, true);
+			if val Ok(x) = g {
+				if len(x.want) > 0 {
+					return Ok(Some(x));
+				}
+			}
+			refused.with(n => { *n += 1; });
+			return Ok(None);
+		});
+	}
+	val wrong = readingMany(s, jobs, "programs made at random")?;
+	val n = refused.with(n => *n);
+	return Ok(if n > 30 { [...wrong, `glossc refuses ${n} of the ${len(jobs)} programs that are made at random`] } else { wrong });
+}
+
+// readingElsewhere holds {{check reading-words}}: each word that the
+// pseudocode takes from elsewhere is once in the tables, and no other.
+fn readingElsewhere(s: *Site, t: Checked) Result<List<string>, string> {
+	val used = readingForeign(s.root)?;
+	var wrong: List<string> = [];
+	val named = (rows: List<List<string>>) => rows.flatMap(r => regexOf("`(\\w+)").findAll(r[0]).map(m => m.groupAt(1).unwrap("")).collect()).collect();
+	for w in named(t.table.rows) {
+		if !used.contains(w) {
+			wrong.push(`${w} is no word that the pseudocode of 3.18 to 3.20 takes from elsewhere`);
+		}
+	}
+	val all = named(rowsOf(s.pages, "reading-words")?);
+	for w in used {
+		if all.count(x => x == w) != 1 {
+			wrong.push(`the word ${w} is ${all.count(x => x == w)} times in the tables, not once`);
+		}
+	}
+	return Ok(wrong);
+}
+
+// readingForeign is the procedures that the pseudocode of the pages calls
+// and does not define.
+fn readingForeign(root: string) Result<List<string>, string> {
+	var made: Map<string, bool> = {};
+	var out: List<string> = [];
+	val bodies = (readingTexts(root)?).map(p => {
+		return text.join(p.1.split("```pseudo").skip(1).map(b => b.cut("```").unwrap((b, "")).0), "\n");
+	}).collect();
+	for b in bodies {
+		for m in regexOf(`(?m)^(\w+)\(`).findAll(b) {
+			made[m.groupAt(1).unwrap("")] = true;
+		}
+	}
+	for b in bodies {
+		for m in regexOf(`(?:^|[^\w.])([a-z]\w*)\(`).findAll(regexOf(`"[^"]*"`).replace(b, "").replace("(", "( ")) {
+			val w = m.groupAt(1).unwrap("");
+			if made.get(w).isNone() && !out.contains(w) {
+				out.push(w);
+			}
+		}
+	}
+	return Ok(out.sortedBy((a, b) => text.compare(a, b)));
+}
+
+// readingMakes is a table of the codes of a group that the programs in
+// running/ have, and the nodes that reading each of them gives.
+fn readingMakes(s: *Site, group: string, what: string) Result<Rows, string> {
+	val program = readingAsCompiler(s.root)?;
+	val codes = (readinghostCodes(s.root)?).groups.get(group).okOr(`there are no codes ${group}`)?;
+	var seen: Map<string, Map<string, int>> = {};
+	for g in readingGivens(s)? {
+		val run, _ = readingcaseReader(s.root, program, g.unit, Some((name, args, out) => {
+			if val Some(v) = out {
+				if codes.contains(name) {
+					val k = match v {
+						Rec(r) => r.kind,
+						_ => "nothing",
+					};
+					val m = seen.get(name).unwrap({});
+					m[k] = m.get(k).unwrap(0) + 1;
+					seen[name] = m;
+				}
+			}
+		}))?;
+		if run.wrong != "" {
+			return Err(`${g.name}: ${run.wrong}`);
+		}
+	}
+	var rows: List<Row> = [];
+	for c in codes {
+		if val Some(m) = seen.get(c) {
+			val made = m.keys().collect().sortedBy((a, b) => if m[a] != m[b] { m[b] - m[a] } else { text.compare(a, b) });
+			// (exprReshape gives back the node behind it, which can be any.)
+			rows.push(Row(key: c, cells: [c, if c == "exprReshape" { "(the node behind it)" } else { text.join(made, " ") }]));
+		}
+	}
+	return Ok(Rows(what: what, columns: [column("Code", Code), column("Gives, the most frequent first", Code)], rows: rows));
+}
+
+// readingCosts is a table of what it takes to read some units.
+fn readingCosts(s: *Site) Result<Rows, string> {
+	val program = readingAsCompiler(s.root)?;
+	val folder = fs.join(s.root, "docs/internals/running");
+	var rows: List<Row> = [];
+	for g in (readingGivens(s)?).filter(g => ["main.gl", "unitform.gl", "reading.gl"].contains(g.name)).collect() {
+		val run, funcs = readingcaseReader(s.root, program, g.unit)?;
+		val opened = run.world.files.map(f => f.opened.count(n => n > 0)).collect();
+		val own = run.world.files[len(run.world.files) - 1];
+		var others = 0;
+		for n in opened[:len(opened) - 1] {
+			others += n;
+		}
+		// (The name of the file is in it, with the folder in which the tree lies.)
+		val size = len(own.b) - string(own.b).count(folder) * len(folder);
+		rows.push(Row(key: g.name, cells: [g.name, fmt.sprint(size), fmt.sprint(len(own.opened)), fmt.sprint(opened[len(opened) - 1]), fmt.sprint(others), fmt.sprint(len(funcs)), fmt.sprint(run.steps)]));
+	}
+	return Ok(Rows(what: "programs", columns: [column("Program", Code), column("Bytes of the unit", Number), column("Elements", Number), column("Opened", Number), column("Opened of imports", Number), column("Functions made", Number), column("Steps of the pseudocode", Number)], rows: rows));
+}

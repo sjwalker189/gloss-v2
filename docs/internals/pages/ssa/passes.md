@@ -87,7 +87,7 @@ A pass is **required** if some correct program would not compile without it, or 
 | `softfloat` | does nothing on the machines of Gloss | [[4.13]] |
 | `writebarrier` | the collector must see each pointer that is stored | [[4.15]] |
 | `lower`, `late lower`, `checkLower` | operations of the machine only | [[4.16]] |
-| `tighten`, `flagalloc` | a comparison stands before the branch that reads its flags | [[4.18]] |
+| `tighten`, `flagalloc` | a comparison stands before the branch that reads its flags | [[4.18]], [[4.19]] |
 | `critical` | a block for the moves on an edge | [[4.12]] |
 | `layout`, `schedule` | an order | [[4.19]] |
 | `regalloc` | places | [[4.20]] |

@@ -33,7 +33,7 @@ A name of the prelude gets into a program in one of these ways. They look in dif
 | `kit` | `struct Option { a: int } fn f(x: ?int) int { x ?? 1 } fn g(o: Option) int { o.a }` | accepted |
 | `kit` | `enum Slot { None, Some(int) } fn f(x: Slot) int { x ?? 1 }` | accepted |
 
-The last row shows a fifth way, which asks for no name of a type. `??` and the postfix `?` take any enum with the variants they need: `Some` with one field and `None`, or `Ok` and `Err`. Where only the prelude's own will do, the table below says so.
+The last row shows a fifth way, which asks for no name of a type. `??` and the postfix `?` take any enum with the variants they need: `Some` with one field and `None`, or `Ok` and `Err`. For `?` it may have no third. Where only the prelude's own will do, the table below says so.
 
 ## The names that the compiler knows
 

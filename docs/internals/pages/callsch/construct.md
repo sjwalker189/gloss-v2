@@ -51,7 +51,9 @@ construct(e, t):
         return invalid()
     if u is Chan and t is Named:
         for a in e.args:
-            if a.value /= none:
+            if a.value is SpreadExpr:
+                noDots(a)
+            else if a.value /= none:
                 position(a.value)
             else:
                 give(a, basic(Int),
@@ -198,10 +200,18 @@ inFieldOrder(e, t, u):
         error(e, "open, in order", t,
             u.fields[0].name)
     for i from 0 to n - 1:
-        ours(e.args[i], u.fields[i], t)
-        give(e.args[i], u.fields[i].typ,
-            "argument", [])
+        a <- e.args[i]
+        ours(a, u.fields[i], t)
+        if a.value is SpreadExpr:
+            noDots(a)
+        else:
+            give(a, u.fields[i].typ,
+                "argument", [])
     return value(t)
+
+noDots(a):
+    look(a, none)
+    error(a, "dots nowhere", a)
 
 alike(a, u):
     x <- peek(a.value, none)
@@ -243,7 +253,7 @@ ownLack(t, f):
         and not hasDefault(t, f)
 ```
 
-With one argument for several fields the call is a conversion: `Place(p)`. With as many arguments as fields it is a construction. For a struct of one field the two meet. `Single(one)` can mean a `Single` whose field is `one`, or `one` as a `Single`. `alike` decides for the second if the value has the same fields and does not fit the field itself.
+With one argument for several fields the call is a conversion: `Place(p)`. With as many arguments as fields it is a construction. For a struct of one field the two meet. `Single(one)` can mean a `Single` whose field is `one`, or `one` as a `Single`. No field takes a list apart, so `Single(n...)` is refused. `alike` decides for the second if the value has the same fields and does not fit the field itself.
 
 A struct that another package has marked `@open` may get more fields in its next version. In order they would then be too few, so `mayGrow` makes names necessary.
 

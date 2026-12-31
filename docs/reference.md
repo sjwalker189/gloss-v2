@@ -1392,7 +1392,7 @@ A `Map<K, V>` maps keys of type `K` to values of type `V`. `K` must
 be comparable with `==`. Like a list, a map is a reference: assigning
 one shares its entries.
 
-A map literal is `{k: v, ...}`. Its types are the expected ones, or
+A map literal is `{k: v, ...}`, and every entry has a key. Its types are the expected ones, or
 come from its entries as a list literal's do; `{}` needs a type from
 its context.
 
@@ -1501,7 +1501,8 @@ fn main() {
 ```
 
 `void` is the type with one value, `void()`: the result of a function
-that returns nothing, and the `T` of a `Result<void, E>`.
+that returns nothing, and the `T` of a `Result<void, E>`. `()`, a tuple
+of nothing, is another way to write both the type and its value.
 
 ### Structs
 
@@ -2030,8 +2031,8 @@ A `var` with a type and no value holds the zero value
 ([Zero values](#zero-values)).
 
 Several names take several values, or the elements of one tuple, such
-as the results of a call. Each `val` and `var` in a function is written by
-itself: a group, `var ( a = 1; b = 2; );`, is for package level.
+as the results of a call. No two of them are the same, but for `_`.
+Each `val` and `var` in a function is written by itself: a group, `var ( a = 1; b = 2; );`, is for package level.
 
 A `val` whose value is a constant expression is itself a constant: it
 may give an array its length. One whose address the function takes, by
@@ -2060,7 +2061,8 @@ At package level a variable is declared with `var`, optionally `pub`.
 Package-level variables are set before `main` runs, each after the
 ones its value uses, whatever order they are written in. A value
 uses a variable if it names it, or names a function of the package
-that does, whether or not the function is called then. A variable
+that does, whether or not the function is called then. In
+`var a, b = v, w` each has its own place, by its own value. A variable
 whose value uses the variable itself, or two that use each other,
 have no such order and are an error; a function `init`, which runs
 after the package's variables are set, can give such a variable its
@@ -2143,7 +2145,8 @@ takes the type its use needs, which must be able to hold it: beside a
 `u64` it is a `u64`, which `-1` and `^7` are not (`x &^ 7` clears
 bits). In `1 << n` with a variable `n` the 1 takes the type of its place
 too, which must be one of whole numbers: `f64(int(1) << n)`, not
-`f64(1 << n)`. In `string(1 << n)` it is an `int`. Where
+`f64(1 << n)`. A `u8` can't hold the 300 of `u8(300 << n)`, or the -1 of
+`u8(-1 << n)`, whatever `n` is. In `string(1 << n)` it is an `int`. Where
 nothing gives a type, an integer constant is an `int`, a
 floating-point one an `f64`, a character a `rune`, a string a
 `string` and a boolean a `bool`.
@@ -2691,7 +2694,8 @@ mismatched types int and i64
 complement. `/` drops the fraction, rounding toward zero, and `%` is
 the remainder of that division, with the sign of the left operand;
 dividing by zero panics. `x << n` and `x >> n` shift by `n` bits,
-where `n` is any integer; a shift by the type's width or more gives 0
+where `n` is any integer, of any type (in `b << (1 << m)` the 1 is an
+`int`, whatever `b` is); a shift by the type's width or more gives 0
 (or -1, shifting a negative number right, which keeps the sign), and
 a negative count panics.
 
@@ -3282,7 +3286,9 @@ As a statement, an arm is an expression, a statement or a block. As
 a value ([Blocks as values](#blocks-as-values)), the arms' values
 have one type, or all go where the context's type is expected; an arm
 that leaves (`return`, `break`, `continue`, `panic`), or a block that
-ends so, needs no value.
+ends so, needs no value. Braces around one expression are a block there
+too: `1 => { 2 }` gives 2. With a `:`, a `,` or a `...`, or with nothing
+in them, they are a struct or a map as elsewhere.
 
 ```gloss
 import std.fmt;
@@ -4225,7 +4231,7 @@ operators:
 | `x?` | an `Option` | the `Some`'s value; on `None`, the function returns `None` |
 | `x?` | a `Result` | the `Ok`'s value; on `Err(e)`, the function returns `Err(e)` |
 | `x?.f`, `x?.m()` | an `Option` | `None` when `x` is, else `Some` of the field or call; an Option inside is not wrapped again |
-| `x ?? d` | an `Option` | the `Some`'s value, else `d`, which is evaluated only then; `d` may itself be an Option |
+| `x ?? d` | an `Option` | the `Some`'s value, else `d`, which is evaluated only then; `d` may itself be an Option, and then so is the whole |
 
 `x?` may be used only in a function that can return the failure (so not
 in the value of a package variable, or a default value):
@@ -4436,6 +4442,14 @@ for any value, or for a list whose elements are all children. An
 attribute without a value is `true`. Each attribute is written with its
 name: an element takes no spread, `{...props}`. `<>...</>` groups
 children without a tag of its own.
+
+What a function's attributes are given is evaluated in a function of its
+own, which calls the function, and so is what an element between its tags
+has as an attribute: a `return` or an `x?` there can't leave the function
+around the element, and is an error. So is a `return` in an attribute that
+is followed as it changes, as those of `gloss/ui`'s elements, and a
+`break`, `continue` or `yield` there or between the tags that would leave
+the loop or the function around the element. Write it before the element.
 
 ```gloss
 import std.fmt;

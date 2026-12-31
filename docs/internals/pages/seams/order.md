@@ -275,7 +275,7 @@ The order of what is *not* equal is always right, and that of equal entries depe
 The toolchain draws random numbers for two settings that shake it. In a normal build it draws none. They are here for whoever wants to look at the same shaken build as the real compiler:
 
 - `-randlayout=N` of the linker puts the functions of a program in an order drawn with the seed N, or leaves them as they are for 0. It is there to see whether the speed of a program depends on where its functions lie. The linker calls `shuffle` once, for its list of functions without the first, if that is `go:buildid`, and without those of C objects behind it. Then it sorts the list by the kind of symbol with a stable sort.
-- `-d=ssa/check/seed=N` of the compiler shuffles the values of each block before each pass, as long as [[they are not scheduled => 4.18]], to find a pass that depends on their order. `-d=ssa/check/on` does so with the seed 0.
+- `-d=ssa/check/seed=N` of the compiler shuffles the values of each block before each pass, as long as [[they are not scheduled => 4.19]], to find a pass that depends on their order. `-d=ssa/check/on` does so with the seed 0.
 
 The generator is the one known as SplitMix64. Its state is one number of 64 bits, and the seed is the first state. A negative seed is its 64 bits without a sign. All sums and products are cut to 64 bits.
 
@@ -345,7 +345,7 @@ It was tried. In a copy of the compiler one piece was replaced by another that i
 
 The third row says for how many packages a stable sort will not do. The last one is a sort that shares nothing with the real one but that the result is in order.
 
-The heap has two users. [[Placing phis => 4.10]] has a heap only in a function of more than 500 blocks. Its entries are blocks, a deeper block in the tree of [[dominators]] comes first, and blocks of one depth are equal. The order in which the blocks come out is that in which the phis are made and get their numbers. [[Scheduling => 4.18]] has one for each block. Its comparison ends with the numbers of the two values, so no two are equal, and there any priority queue gives the same result.
+The heap has two users. [[Placing phis => 4.10]] has a heap only in a function of more than 500 blocks. Its entries are blocks, a deeper block in the tree of [[dominators]] comes first, and blocks of one depth are equal. The order in which the blocks come out is that in which the phis are made and get their numbers. [[Scheduling => 4.19]] has one for each block. Its comparison ends with the numbers of the two values, so no two are equal, and there any priority queue gives the same result.
 
 The unstable sort is called in more than forty places. Where the comparison ends with a number or a name that is there once, no two entries are equal, and any sort will do. In these places the choice of the sort could be seen in the output, each with the packages that changed when only this one sort was made stable:
 

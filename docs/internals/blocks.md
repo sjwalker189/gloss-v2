@@ -65,6 +65,13 @@ is held to is in the last column.
 | `stmts-planted` | check | a mistake in a rule of flow, and the page with the rule | `running/stmts/planted.txt`: one of 100 made bodies shows each |
 | `stmts-order` | check | variables of a package, and the order in which they are set | the pseudocode, and the program, whose values print their names |
 | `stmts-unset` | check | programs whose variable `a` needs `b`, and by what way | each is run: `a` has the value of `b` |
+| `bodies-written` | check | a function `f`, with others or alone, and its body in the unit, written as text in one line. `running/bodies/made.txt` has the declarations that it can use | the unit that the compiler writes, and the pseudocode, which `running/bodies` runs |
+| `bodies-written` | fence | such a function. What it becomes is shown below it | the same |
+| `bodies-facts` | check | the fields that the pseudocode reads of what the checker left. Several tables have each once | the pseudocode, and `running/bodies`, which makes the records |
+| `bodies-words` | check | the words that no page defines, all of them | `running/bodies/host.gl` |
+| `bodies-others` | check | the kinds of nodes that chapters 3.5 and 3.6 leave to others, or that no body has: "nowhere" in the third column | the grammar's list of kinds, the bodies of the tree, and `running/bodies/apart.txt` |
+| `bodies-elsewhere` | check | the procedures that a page takes from the other pages of 3.5 and 3.6, with a link to the page in the third column | the pseudocode |
+| `bodies-planted` | check | mistakes of `running/bodies/planted.txt` | the made programs, which show each of them |
 | `stmts-steps` | fence | `main`, or statements: each statement of the walk with the names that it declares | the pseudocode, run |
 | `stmts-paths` | fence | a function: each statement with the paths that are narrowed before it | the same |
 | `stmts-tails` | fence | a function: each last expression, what it is the value of, and the type that is wanted | the same |
@@ -117,6 +124,16 @@ is held to is in the last column.
 | `dwarf` | stage | `dwarf unit`, `dwarf lines`, `dwarf lines FUNC`, `dwarf frame`, `dwarf frame FUNC`: debug information with its bytes | an executable |
 | `function` | stage | `function FUNC`: the runtime's record of a function, and the offsets behind it | an executable for Linux |
 | `unitform` | stage | `unitform Obj NAME`, and `Body`, `ObjExt`, `ObjDict`, `Name`: an element of the unit with the fields that page R.7 gives it | the unit |
+| `unitsite-config` | check | the lines of an `importcfg` file, an import, and the file it is read from, or "refused" | `glossc`, and the pseudocode; the table shows every step of it |
+| `unitsite-fields` | check | a type, and the fields of the struct that it is laid out as | the pseudocode of 3.2, whose export data has the compiler's bytes |
+| `unitsite-names` | check | declarations, and the names (with the values of what is added) in their export data | the pseudocode of 3.3, whose export data has the compiler's bytes |
+| `unitsite-records` | check | the records that a checked package is given as, and their fields | what the pseudocode of 3.2 and 3.3 reads of the packages it is run on |
+| `unitsite-relies` | check | the files that know the layout of enums, unions and tuples | the files of the tree with one of its notes |
+| `unitsite-seen` | check | declarations of a package `kit`, those of one that imports it, and what is said of the second, or "accepted" | `glossc` |
+| `unitsite-slots` | check | declarations, the first enum's slots, and the notes of its variants | the pseudocode of 3.2, whose export data has the compiler's bytes |
+| `unitsite-types` | check | declarations, and the elements of the section `Type` in order: the code, or the kind of a basic type | the pseudocode of 3.3, whose export data has the compiler's bytes |
+| `unitsite-words` | check | the words that the pseudocode of 3.2 to 3.4 takes from elsewhere | the pseudocode uses each, no page defines it, and the table has it once |
+| `unitsite` | stage | `unitsite laid NAME`: the fields a type is laid out as; `names`: the objects of the export data; `found WORD`: what the reader finds, the lines with this word; `config`: the program's `importcfg` | the pseudocode of 3.2 to 3.4, after its export data was compared with the compiler's |
 | `look` | link | `[[look:7]]`: a look-ahead rule | `grammar/lookahead.txt` |
 | `arm64enc-case` | link | `[[arm64enc-case:27]]`: the formula of a case | the page R.21 |
 | `rule` | link | `[[rule:FnDecl]]`: a rule or a set of the grammar | `grammar/gloss.ebnf` |
@@ -333,6 +350,13 @@ is held to is in the last column.
 | `parts-pieces` | check | a kind of type, what makes a value of it, and what selects its pieces | the steps of the page |
 | `parts-topics` | check | a topic, its operations, and three counts of its rules | the text of the rules, each in one row, and `measured/parts.txt` |
 | `parts-words` | check | the words of a function in text form | `running/parts/hook.gl`, which writes them |
+| `lower-classes` | check | the classes of the scheduler: number, name in the compiler, what is in it, why | the constants in the source, in their order |
+| `lower-facts` | check | the facts of operations that the steps of 4.18 and 4.19 ask for | the steps of the pages |
+| `lower-least` | check | the parts of the least set of lowering rules, and how many lines each has | the text of the rules; `gen/lower.gl` lowers made functions with them alone |
+| `lower-left` | check | the general operations that may stay after lowering | `checkLower` in the source |
+| `lower-state` | check | the records that the steps of 4.18 and 4.19 work on, with their fields | the reader of functions, `gen/lowertext.gl`, and the steps of the pages |
+| `lower-stays` | check | the operations that `tighten` never moves | the source |
+| `stored` | stage | `{{dump stored FUNC PASS}}`: what `ssa` shows, with the values of each block as they stand in the list. The compiler prints values that have no order yet in another. PASS is one of those that `running/lower/text.gl` records | `running/lower/record.gl`, which is the compiler with that one addition |
 | `phis-kinds` | check | a pass, and the changes of blocks that it asks for, in their order | the source |
 | `phis-shapes` | check | the shapes of blocks in which other phis can be repaired, as conditions in words | the steps of the page, on the made functions of `running/phis-cases.txt` |
 | `phis-words` | check | the operations of a list; `poor`, `nomark` or `divides` says which | the source |
@@ -382,6 +406,12 @@ is held to is in the last column.
 | `resolveplaces-tree` | check | directories of the tree, and their import paths | `gloss list`, by way of all imports of the tree |
 | `declared` | stage | `{{dump declared [NAME ...]}}`: what a program declares, a line for each thing | the checker, and the steps of chapters 2.7 and 2.8 |
 | `outline` | stage | `{{dump outline [NAME ...]}}`: the declarations of a program as those steps see them | the parser |
+| `reading-conversions` | check | two types and the operation that converts the first into the second | `glossc -W=2` of a function that does it |
+| `reading-itabs` | check | what is converted to an interface, and the two words that the node gets | `glossc -W=2` of a function that does it |
+| `reading-selectors` | check | an expression with `p`, a `Point`, `q`, a `*Point`, and `s`, an interface, and its operation | `glossc -W=2` |
+| `reading-structs` | check | a function `f` that returns a closure, and the struct of the closure | the trees after walk of `glossc -W=2` |
+| `reading-texts` | check | a type, or a value of it, and how the dump of a tree writes the type | `glossc -W=2` of a function that has it |
+| `reading-words` | check | words that the pseudocode of 3.18 to 3.20 takes from elsewhere | the pseudocode uses each, no page of the area defines it, and all tables together have every such word once |
 | `resolvepage-order` | fence | a package, and the order in which its types are worked out | the steps, whose result has to be the checker's |
 | `resolvepage-walk` | fence | a package, and the questions of the walk over what types hold | the steps, whose result has to be the checker's |
 | `resolvepage-given` | fence | a package, and the graph of its type parameters | the steps, whose result has to be the checker's |

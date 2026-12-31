@@ -288,10 +288,13 @@ arrows(c, s, ps, m):
                     params: s.tparams,
                     args: filled(s, m)),
                     q[1])
-                error(q[0], "cannot use",
-                    q[0], operand(x), t,
+                many <- ofParameters(q[0])
+                error(q[0],
+                    "cannot use, why",
+                    q[0], many, t,
                     "argument to "
-                    + code(c.callee))
+                    + code(c.callee),
+                    calledWith(t))
                 return none
             unify(q[1], x.type, m)
     return done

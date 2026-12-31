@@ -236,7 +236,7 @@ address(e, hint):
                 "constant has none", v,
                 k)
     return value(Pointer(
-        elem: default(x.type)))
+        elem: settled(x, v)))
 
 localConstant(e):
     if e is ParenExpr:

@@ -148,6 +148,7 @@ The list is complete for the expressions of these pages, and for a constant wher
 | `1e-3000000000` | `CODE is nearer to 0 than the compiler keeps` | start |
 | `1.5 * (1 << n)` | `SHIFT can't have the type X: only whole numbers are shifted: write X(int(A) OP B)` | operand |
 | `var x: f64 = 1 << n` | `SHIFT can't have the type X: only whole numbers are shifted: write X(int(A) OP B)` | start |
+| `u8(300 << n)` | `cannot use CODE as X, the type it takes in this shift: V overflows T` | constant |
 | `bool(1)` | `cannot convert X to Y` | start |
 | `u8(300)` | `cannot convert V to X: overflows X` | start |
 | `u8(2.5)` | `cannot convert V to X: truncated` | start |
