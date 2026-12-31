@@ -1263,3 +1263,9 @@ is refused.
   `tls.Transport` returns `Ok()` from its `close`. The `close` of an
   `io.bufferedWriter` closes the file or connection under it, as it said
   it did; closing a `File` again is `Closed`, and closes nothing else.
+- **`x?` or `return` between an element's tags**, `<Div>{x?}</Div>`, or in an
+  attribute that is followed as it changes, is an error, as in a component's
+  attribute, and so is a `defer`. The `x` was evaluated twice, and from an
+  element within a component's tags a `None` didn't return; a `defer` ran at
+  the end of the part, not of the function. Take the value before the
+  element, `val v = x?;`, and defer there.
