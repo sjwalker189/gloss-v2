@@ -81,6 +81,8 @@ If the bases are not known to be the same, they may still belong to things that 
 | `SP` | `Addr`, `LocalAddr`, `Arg`, `ArgIntReg` or `SP` |
 | anything else | nothing |
 
+These are operations from before lowering. The rules of `lower` ask too, when addresses may already be an `ADDconst` or a `MOVDaddr`. `base` does not look through these. Two addresses can still have the same such base, or be apart by their types, but the table says no.
+
 Two `Addr` or `LocalAddr` that are not the same are of two variables. A parameter that is a pointer cannot point into this function's own [[frame]], which did not exist when it was made. It can point to a global, though.
 
 `apart` goes by the types. Both have to be pointers `*T`, not `unsafe.Pointer` and not a number, and neither T may be one that is kept off the heap. If one T is 8 bytes large and holds a pointer, and the other holds none, the two never share memory: a word is used as a pointer or it is not. Nothing else is concluded from types. A `*i64` and a `*f64` may point to one place.
@@ -161,7 +163,7 @@ Constant texts, tables and descriptions of types are [[symbols]] in the read-onl
 
 So a comparison with a short constant text becomes one with a number: `s == "Rect"` loads four bytes of `s` and compares them with 0x74636552.
 
-The text itself is a symbol by the function `fe.stringData`, which gives the same symbol for the same text. Its name is `go:string.` and the text in quotes, [or a hash of it](../ref/symbol-kinds.md) if it is long.
+The text itself is a symbol by the function `fe.stringData`, which gives the same symbol for the same text. Its name is `go:string.` and the text in quotes, up to 100 bytes. For a longer one it is `go:string..gostring.`, the length, a dot, and a hash: SHA-256 of a byte 1 and the text, the first 16 bytes of it in base64 with `=` at the end.
 
 **Fixed loads.** `isFixedLoad(v, sym, off)` is true for two more kinds of loads, and `rewriteFixedLoad` replaces them:
 

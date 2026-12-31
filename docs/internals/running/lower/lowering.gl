@@ -1,0 +1,234 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The two passes of chapter 4.16 ask more of a function than those of 4.18
+// and 4.19: what its types are, and what stands beside the arguments of an
+// operation. So their cases have more lines. This file writes and reads them:
+//
+//	is t4 pointer 8 *int64     a type: what it is, its size, its text
+//	elem t4 8 plain            what a pointer points to: its size, and
+//	                           whether pointers are in it: full or plain
+//	aux a3 symbol runtime.x    what an aux is
+//	with b3 63 a0              the auxInt and the aux of a block
+//	func time.Date.AddMonths   the function's own symbol, with its package
+
+import std.fmt;
+import std.text;
+
+import std.cmd.glossc.backend.base;
+import std.cmd.glossc.backend.ir;
+import std.cmd.glossc.backend.ssa;
+import std.cmd.glossc.backend.types;
+import std.cmd.glossc.internal.obj;
+import std.cmd.glossc.internal.objabi;
+import std.cmd.glossc.internal.src;
+
+fn isLine(w: *Writer, t: *types.Type) string {
+	val off = types.calcSizeDisabled;
+	types.calcSizeDisabled = false;
+	val name = w.types.get(t).unwrap("t0");
+	val kind = if t.isTuple() { "tuple" } else if t.isMemory() { "memory" } else if t.isResults() { "results" } else if t.isFlags() { "flags" } else if t.isVoid() { "void" } else if t.isBoolean() { "bool" } else if t.isFloat() { "float" } else if t.isPtr() { if t.elem().hasPointers() { "pointer-full" } else { "pointer" } } else if t.isPtrShaped() { "shaped" } else if t.isInteger() { if t.isSigned() { "int" } else { "uint" } } else { "other" };
+	val size = if t.isTuple() || t.isMemory() || t.isResults() || t.isFlags() || t.isVoid() { 0 } else { int(t.size()) };
+	types.calcSizeDisabled = off;
+	return `is ${name} ${kind} ${size} ${fmt.sprint(t).replace("\n", " ")}` + "\n";
+}
+
+// elemLine says what a pointer points to, which the rule about copying asks.
+fn elemLine(w: *Writer, t: *types.Type) string {
+	if !t.isPtr() {
+		return "";
+	}
+	val off = types.calcSizeDisabled;
+	types.calcSizeDisabled = false;
+	val size = t.elem().size();
+	types.calcSizeDisabled = off;
+	return `elem ${w.types.get(t).unwrap("t0")} ${size} ${if t.elem().hasPointers() { "full" } else { "plain" }}` + "\n";
+}
+
+// The symbols that were explained for this function.
+var saidAux: Map<ssa.Aux, bool> = {};
+
+// lowNew gives names to the types and symbols that are new, and says what they are.
+fn lowNew(w: *Writer, f: *ssa.Func) string {
+	var out = "";
+	var add: fn(*types.Type) = t => {};
+	val fresh: List<*types.Type> = [];
+	add = t => {
+		if w.types.get(t).isNone() {
+			w.types[t] = `t${len(w.types) + 1}`;
+			fresh.push(t);
+			if t.isTuple() {
+				add(t.fieldType(0));
+				add(t.fieldType(1));
+			}
+		}
+	};
+	val aux = (a: ssa.Aux) => {
+		if a == nil || saidAux.get(a).isSome() {
+			return;
+		}
+		saidAux[a] = true;
+		if w.aux.get(a).isNone() {
+			w.aux[a] = len(w.aux) + 1;
+		}
+		val number = w.aux.get(a).unwrap(0);
+		var says = "other " + fmt.sprint(a).replace("\n", " ");
+		if val t, ok = a.(*types.Type); ok {
+			add(t);
+			says = "type " + w.types.get(t).unwrap("");
+		} else if val s, ok = a.(*obj.LSym); ok {
+			says = "symbol " + s.name;
+			if s.Type == objabi.srodata && len(s.r) == 0 && len(s.p) <= 4096 {
+				says = "readonly " + s.name + " " + text.join(s.p.map(x => fmt.sprintf("%02x", x)), "");
+			}
+		} else if val n, ok = a.(*ir.Name); ok {
+			says = "variable " + fmt.sprint(n);
+		} else if val c, ok = a.(*ssa.AuxCall); ok {
+			says = "call " + (fmt.sprint(c));
+		}
+		out += `aux a${number} ` + says + "\n";
+	};
+	for b in f.blocks {
+		aux(b.aux);
+		for v in b.values {
+			add(v.Type);
+			aux(v.aux);
+		}
+		if b.auxInt != 0 || b.aux != nil {
+			out += `with b${b.ID} ${b.auxInt} a${if b.aux == nil { 0 } else { w.aux.get(b.aux).unwrap(0) }}` + "\n";
+		}
+	}
+	return text.join(fresh.map(t => isLine(w, t)), "") + out;
+}
+
+fn lowWhole(w: *Writer, f: *ssa.Func) string {
+	saidAux = {};
+	val all = w.whole(f);
+	var said = "";
+	for t, _ in w.types {
+		said += isLine(w, t) + elemLine(w, t);
+	}
+	return all + said + lowNew(w, f) + `func ${f.ownAux.Fn.name}` + "\n";
+}
+
+fn lowAfter(w: *Writer, f: *ssa.Func) string {
+	val said = lowNew(w, f);
+	return w.blocks(f) + said;
+}
+
+// Opaque is an aux that no rule looks into: it keeps its text.
+struct Opaque { says: string }
+
+impl Opaque {
+	pub fn canBeAnSSAAux(self) {}
+	pub fn string(self) string { return self.says; }
+}
+
+// basicTypes are the types that rules call by a name, by their text.
+fn basicTypes() Map<string, *types.Type> {
+	val out: Map<string, *types.Type> = {"mem": types.typeMem, "flags": types.typeFlags, "void": types.typeVoid, "vec128": types.typeVec128};
+	for k in [types.tbool, types.tint8, types.tuint8, types.tint16, types.tuint16, types.tint32, types.tuint32, types.tint64, types.tuint64, types.tint, types.tuint, types.tuintptr, types.tfloat32, types.tfloat64, types.tunsafeptr] {
+		out[fmt.sprint(types.types[k])] = types.types[k];
+	}
+	return out;
+}
+
+// copyOf is a type that is equal to t, and another record.
+fn copyOf(t: *types.Type) *types.Type {
+	val c = *t;
+	return &c;
+}
+
+// lowTypes makes the types of a case by its lines is, type and elem. A type of
+// another text than *T, [n]uint8 and the names of numbers is one of the same
+// size and kind: its name in the case is all that comes out again.
+fn lowTypes(lines: List<string>) Map<string, *types.Type> {
+	val out: Map<string, *types.Type> = {};
+	val known = basicTypes();
+	val bytes = (n: int) => types.newArray(types.types[types.tuint8], i64(n));
+	val elems: Map<string, (int, bool)> = {};
+	val pairs: Map<string, List<string>> = {};
+	for l in lines {
+		val p = l.split(" ").collect();
+		if p[0] == "elem" {
+			elems[p[1]] = (int.parse(p[2]).expect(l), p[3] == "full");
+		} else if p[0] == "type" && p[3] == "tuple" {
+			pairs[p[1]] = p[4:].concat([]);
+		}
+	}
+	var later: List<List<string>> = [];
+	var met: List<string> = [];
+	for l in lines {
+		val p = l.split(" ").collect();
+		if p[0] != "is" {
+			continue;
+		}
+		val says = text.join(p[4:], " ");
+		val size = int.parse(p[3]).expect(l);
+		// (Two lines are two records, also if they say the same.)
+		val twice = met.contains(says);
+		met.push(says);
+		if val Some(t) = known.get(says) {
+			out[p[1]] = if twice { copyOf(t) } else { t };
+		} else if val Some(t) = known.get(says.trimPrefix("*")) {
+			out[p[1]] = if twice { copyOf(types.newPtr(t)) } else { types.newPtr(t) };
+		} else {
+			match p[2] {
+				"pointer" | "pointer-full" => {
+					val e = elems.get(p[1]).unwrap((8, p[2] == "pointer-full"));
+					val full = types.newArray(types.newPtr(types.types[types.tuint8]), i64(e.0 / 8));
+					out[p[1]] = types.newPtr(if e.1 { full } else { bytes(e.0) });
+				}
+				"memory" => out[p[1]] = copyOf(types.newResults([types.typeMem])),
+				"shaped" => out[p[1]] = copyOf(types.types[types.tunsafeptr]),
+				"bool" => out[p[1]] = copyOf(types.types[types.tbool]),
+				"int" => out[p[1]] = copyOf(match size { 1 => types.types[types.tint8], 2 => types.types[types.tint16], 4 => types.types[types.tint32], _ => types.types[types.tint64] }),
+				"uint" => out[p[1]] = copyOf(match size { 1 => types.types[types.tuint8], 2 => types.types[types.tuint16], 4 => types.types[types.tuint32], _ => types.types[types.tuint64] }),
+				"float" => out[p[1]] = copyOf(if size == 4 { types.types[types.tfloat32] } else { types.types[types.tfloat64] }),
+				"tuple" => later.push(p),
+				_ => out[p[1]] = bytes(size),
+			}
+		}
+	}
+	for p in later {
+		val two = pairs.get(p[1]).expect("the parts of " + p[1]);
+		out[p[1]] = copyOf(types.newTuple(out.get(two[0]).expect(two[0]), out.get(two[1]).expect(two[1])));
+	}
+	return out;
+}
+
+// lowAux makes the aux of a line.
+fn lowAux(l: string, made: Map<string, *types.Type>) ssa.Aux {
+	val p = l.split(" ").collect();
+	val says = text.join(p[3:], " ");
+	match p[2] {
+		"symbol" => return base.ctxt.lookup(says),
+		"readonly" => {
+			// (A name may have blanks in it. The bytes come last.)
+			val name, hex = says.cutLast(" ").unwrap((says, ""));
+			val s = &obj.LSym(name: name);
+			s.Type = objabi.srodata;
+			for i in len(hex) / 2 {
+				s.p.push(byte(int.parse(hex[2 * i:2 * i + 2], 16).expect(l)));
+			}
+			return s;
+		}
+		"variable" => return ir.newNameAt(src.noXPos, types.localPkg.lookup(says), types.types[types.tint64]),
+		"type" => return made.get(p[3]).expect(l),
+		"call" => return &ssa.AuxCall(Fn: base.ctxt.lookup(says.trimPrefix("AuxCall{").trimSuffix("}"))),
+		_ => {}
+	}
+	if says.startsWith("{") {
+		val c = says[1:len(says) - 1].words().map(x => i64.parse(x)).collect();
+		if len(c) == 1 && c[0].isOk() {
+			return ssa.PanicBoundsC(c: c[0].unwrap(0));
+		}
+		if len(c) == 2 && c[0].isOk() && c[1].isOk() {
+			return ssa.PanicBoundsCC(cx: c[0].unwrap(0), cy: c[1].unwrap(0));
+		}
+	}
+	return Opaque(says: says);
+}

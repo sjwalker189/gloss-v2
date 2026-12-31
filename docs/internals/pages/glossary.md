@@ -205,6 +205,10 @@ A term is explained in full where it first appears. This page has a short defini
 | critical edge | | 4.12 | An edge from a block with several ways out to one with several ways in. Nothing can be put on it without a block of its own. |
 | aggregate | | 4.13 | A value of several words, such as a string or a struct. |
 | decomposition | to decompose | 4.13 | Taking an aggregate apart into single words. |
+| make operation | | 4.13 | The operation that puts an aggregate together from its pieces, such as `StringMake`. |
+| late expansion | | 4.13 | Keeping a call in the form of the source, with whole arguments, until a pass gives each word its register. |
+| general rule | | 4.14 | A rewrite rule that holds for every machine. |
+| row of stores | | 4.15 | Stores that follow each other and share one test of whether the collector marks. |
 | lowered | machine-dependent | 4.16 | Said of SSA whose operations are instructions of the machine. |
 | two-address form | | 4.17 | An instruction whose result takes the place of its first operand, as most have on amd64. |
 | addressing mode | | 4.17 | The ways in which an instruction can compute an address: a register, plus a constant, plus a scaled register. |

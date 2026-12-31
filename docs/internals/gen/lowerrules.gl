@@ -1,0 +1,244 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Cases for the rules of arm64, which running/lower/rules.txt has, a line for
+// each. This file writes them out in the form of running/lower/lowering.gl,
+// gives them to the compiler's own pass, and applies the rules of the pages to
+// the same functions with the second engine of chapter 4.6. The two have to
+// make the same. The cases with a name of words hold the table of ideas on
+// the page about lowering.
+
+import std.fs;
+import std.sync;
+import std.text;
+
+fn init() {
+	areas.push(Area(name: "lowerrules", checks: {"lower-ideas": lowerrulesIdeas}, whole: [
+		Whole(name: "rules of arm64 applied by the pages and by the compiler, each to a function made for it", covers: ["lower-ideas", "lower-least"], slow: true, run: lowerrulesCompared),
+	]));
+}
+
+// A LowerrulesCase is a function that is made for a rule.
+struct LowerrulesCase {
+	pass: string,
+	name: string,
+	text: string, // as running/lower/oracle.gl reads it
+	order: Map<int, int>, // the place of each value in its block
+}
+
+// What a type of a case is, by its text: kind, size, and for a pointer the
+// size of what it points to and whether that has pointers.
+const lowerrulesTypes = Map<string, string>({
+	"mem": "memory 0",
+	"flags": "flags 0",
+	"void": "void 0",
+	"bool": "bool 1",
+	"int8": "int 1",
+	"int16": "int 2",
+	"int32": "int 4",
+	"int64": "int 8",
+	"int": "int 8",
+	"uint8": "uint 1",
+	"uint16": "uint 2",
+	"uint32": "uint 4",
+	"uint64": "uint 8",
+	"uintptr": "uint 8",
+	"float32": "float 4",
+	"float64": "float 8",
+	"vec128": "other 16",
+	"unsafe.Pointer": "shaped 8",
+	"*uint8": "pointer 8 1 plain",
+	"*int64": "pointer 8 8 plain",
+	"*[200]uint8": "pointer 8 200 plain",
+	"**uint8": "pointer-full 8 8 full",
+	"*[2]*uint8": "pointer-full 8 16 full",
+});
+
+// The bytes of the one symbol that is read only: "abcdefg ", and 16 more.
+const lowerrulesBytes = "6162636465666720f0f1f2f3fffefdfc8081828384858687";
+
+// lowerrulesWritten writes a line of rules.txt out.
+fn lowerrulesWritten(line: string) Result<LowerrulesCase, string> {
+	val parts = line.split(" | ").collect();
+	val pass, name = parts[0].cutLast(" ").okOr(line)?;
+	var types, auxes: List<string> = [], [];
+	var kinds, said, extra, body: List<string> = [], [], [], [];
+	var most, blocks = 0, 0;
+	var order: Map<int, int> = {};
+	var typeOf: fn(string, bool) Result<string, string> = (t, whole) => Err(t);
+	// (whole: several results of a call are one type, else they are a pair.)
+	typeOf = (t: string, whole: bool) => {
+		val key = if whole { "whole " + t } else { t };
+		if val Some(i) = types.indexOf(key) {
+			return Ok(`t${i + 1}`);
+		}
+		if whole || !t.contains(",") {
+			types.push(key);
+			val n = `t${len(types)}`;
+			val w = if whole { ["memory", "0"] } else { (lowerrulesTypes.get(t).okOr(`${name}: no type ${t}`)?).words().collect() };
+			val short = match w[0] {
+				"memory" | "flags" | "void" => w[0],
+				"pointer" | "pointer-full" => "pointer",
+				_ => "other",
+			};
+			kinds.push(`type ${n} 1 ${short}`);
+			said.push(`is ${n} ${w[0]} ${w[1]} ${t}`);
+			if len(w) == 4 {
+				said.push(`elem ${n} ${w[2]} ${w[3]}`);
+			}
+			return Ok(n);
+		}
+		val both = t.split(",").map(p => typeOf(p, false)).collect();
+		val a, b = both[0]?, both[1]?;
+		types.push(key);
+		val n = `t${len(types)}`;
+		kinds.push(`type ${n} 1 tuple ${a} ${b}`);
+		said.push(`is ${n} tuple 0 ${t}`);
+		return Ok(n);
+	};
+	val auxOf = (s: string) => {
+		val l = if s == "ro" {
+			val shown = lowerrulesBytes[16:];
+			`readonly go:string."abcdefg ` + text.join(rangeOf(0, len(shown) / 2).map(i => "\\x" + shown[2 * i:2 * i + 2]), "") + `" ${lowerrulesBytes}`
+		} else if val Some(v) = s.cutPrefix("var ") {
+			"variable " + v
+		} else if val Some(t) = s.cutPrefix("type ") {
+			"type " + typeOf(t, false)?
+		} else if val Some(f) = s.cutSuffix("()") {
+			"call AuxCall{" + f + "}"
+		} else if s[0] >= '0' && s[0] <= '9' || s[0] == '-' {
+			"other {" + s + "}"
+		} else if s.startsWith("p+") {
+			"other " + s
+		} else {
+			"symbol " + s
+		};
+		if !auxes.contains(l) {
+			auxes.push(l);
+		}
+		return Ok<string, string>(`a${(auxes.indexOf(l)).unwrap(0) + 1}`);
+	};
+	for p in parts[1:] {
+		// What stands in brackets of a kind comes out first.
+		var rest = p;
+		var num, aux = "0", "a0";
+		if val Some(m) = regexOf(` \[(-?\d+)\]`).find(rest) {
+			num = m.groupAt(1).unwrap("");
+			rest = rest.replace(m.text, "");
+		}
+		if val Some(m) = regexOf(` \{([^}]*)\}`).find(rest) {
+			aux = auxOf(m.groupAt(1).unwrap(""))?;
+			rest = rest.replace(m.text, "");
+		}
+		val w = rest.words().collect();
+		if w[0].startsWith("b") {
+			val to = w.indexOf("->").unwrap(len(w));
+			val likely = if w.contains("likely") { 1 } else if w.contains("unlikely") { -1 } else { 0 };
+			val controls = w[2:to].filter(x => int.parse(x).isOk()).map(x => " v" + x);
+			body.push(`${w[0]} ${w[1]} 1.4097 ${likely}` + text.join(controls, "") + " ->" + text.join(w[min(to + 1, len(w)):].map(b => ` ${b}.0`), ""));
+			blocks++;
+			if num != "0" {
+				extra.push(`with ${w[0]} ${num} a0`);
+			}
+			continue;
+		}
+		val id = int.parse(w[0]).mapErr(_ => `${name}: ${p}`)?;
+		if w[1] == "ArgIntReg" || w[1] == "ArgFloatReg" {
+			aux = auxOf(`p+${num}`)?;
+		}
+		most = max(most, id);
+		order[id] = len(order);
+		val whole = w[1] == "MakeResult" || w[1].startsWith("CALL") || w[1].endsWith("Call");
+		body.push(`  v${id} ${w[1]} ${typeOf(w[2], whole)?} 1.4097 ${num} ${aux}` + text.join(w[3:].map(a => " v" + a), ""));
+	}
+	val lines = ["optimize", "entry b1", `last v${most} b${blocks}`, "free", ...kinds, ...body, ...said, ...enumerate(auxes).map(a => `aux a${a.0 + 1} ${a.1}`).collect(), ...extra, "func main." + name];
+	return Ok(LowerrulesCase(pass: pass, name: name, text: text.join(lines, "\n") + "\n", order: order));
+}
+
+// A LowerrulesTold is what came of a case.
+struct LowerrulesTold {
+	name: string,
+	applied: List<string>, // the rules, by the lines of rules/text
+	why: string, // what the engine and the compiler do not agree on, or ""
+}
+
+const lowerrulesKept = keep<Result<List<LowerrulesTold>, string>>();
+
+fn lowerrulesRun(s: *Site) Result<List<LowerrulesTold>, string> {
+	return lowerrulesKept.get("", () => {
+		var cases: List<LowerrulesCase> = [];
+		for l in (sourceOf(s.root, "docs/internals/running/lower/rules.txt")?).lines() {
+			if l.startsWith("lower ") || l.startsWith("late lower ") {
+				cases.push(lowerrulesWritten(l)?);
+			}
+		}
+		val asked = text.join(cases.map(c => `=== ${c.pass}: ${c.name}` + "\n" + c.text), "");
+		val out = runnerCommand(lowerProbe(s.lab, "oracle")?).dir(s.lab.dir).unsetEnv(...settings).env("GLOSS_OS", "linux").env("GLOSS_ARCH", "arm64").env("LOWER_SHOW", "1").input(asked).run().mapErr(e => "running/lower/oracle.gl: " + failure(e))?;
+		val said = lowerCases(out.stdout);
+		if len(said) != len(cases) {
+			return Err(`running/lower/oracle.gl answers ${len(said)} of ${len(cases)} cases of rules.txt`);
+		}
+		return sync.mapAll(enumerate(cases).collect(), c => {
+			val before, after = said[c.0].2.replace(" DEAD\n", "\n").cut("---\n").okOr(`running/lower/rules.txt, ${c.1.name}: ${said[c.0].2} ${c.1.text}`)?;
+			val f = ruleschreadFunc(s.root, before, c.1.name, c.1.pass, "ARM64", c.1.order)?;
+			val want = ruleschreadFunc(s.root, after, c.1.name, c.1.pass, "ARM64", {})?;
+			f.next = max(f.next, want.next) + 1;
+			f.fresh = f.next;
+			var log: List<RuleschrunStep> = [];
+			val e = &RuleschrunEngine(f: f, rules: ruleschreadRules(s.root, c.1.pass, "ARM64")?, log: Some(&log));
+			if val Err(x) = e.drive(true) {
+				return Ok(LowerrulesTold(name: c.1.name, applied: [], why: x));
+			}
+			return Ok<LowerrulesTold, string>(LowerrulesTold(name: c.1.name, applied: log.map(l => l.at + " " + l.rule).collect(), why: ruleschreadDiffer(f, want)));
+		});
+	});
+}
+
+fn lowerrulesCompared(s: *Site) Result<List<string>, string> {
+	val told = lowerrulesRun(s)?;
+	var used: Map<string, bool> = {};
+	var wrong: List<string> = [];
+	for t in told {
+		if t.why != "" {
+			wrong.push(`running/lower/rules.txt, ${t.name}: the rules of the pages do not make what the compiler makes: ${t.why}`);
+		}
+		for a in t.applied {
+			used[a] = true;
+		}
+	}
+	if len(told) < 450 || len(used) < 600 {
+		wrong.push(`${len(told)} cases apply ${len(used)} rules of arm64: that is too few`);
+	}
+	s.notes.push(`lower: ${len(told)} functions made for rules of arm64 apply ${len(used)} of them, as the compiler does`);
+	return Ok(wrong[:min(len(wrong), 5)]);
+}
+
+// {{check lower-ideas}}: each rule of the table is one of arm64, and its last
+// cell says whether it is applied if something else needs the inner value.
+// The case with the number of the row says so: in it the inner value has a
+// second user.
+fn lowerrulesIdeas(s: *Site, t: Checked) Result<List<string>, string> {
+	val rules = rulesreadFile(s.root, "ARM64")?;
+	val told = lowerrulesRun(s)?;
+	val bare = (t: string) => text.join(t.words().collect(), " ").replace("( ", "(").replace(" )", ")");
+	var wrong: List<string> = [];
+	for i, r in t.table.rows {
+		val quoted = codeOf(r[1]).first().unwrap("");
+		val rule = match rules.find(x => bare(x.text) == bare(quoted)) {
+			Some(x) => x,
+			None => {
+				wrong.push(`there is no rule ${quoted}`);
+				continue;
+			}
+		};
+		val one = told.find(c => c.name == `idea-${i + 1}`).okOr(`running/lower/rules.txt has no case idea-${i + 1}`)?;
+		val applied = one.applied.any(a => a.startsWith(`ARM64.rules:${rule.line} `));
+		if r[2] != if applied { "applied too" } else { "not applied" } {
+			wrong.push(`${quoted}: if something else needs the inner value it is ${if applied { "applied too" } else { "not applied" }}, and the table says "${r[2]}"`);
+		}
+	}
+	return Ok(wrong);
+}

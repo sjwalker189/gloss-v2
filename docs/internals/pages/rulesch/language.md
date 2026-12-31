@@ -123,6 +123,7 @@ The code in a rule is an expression of Gloss. An engine that reads the rules has
 - `-x`, `!x` and `^x`, which turns over all bits;
 - operators, from those that bind most to those that bind least: `* / % << >> & &^`, then `+ - | ^`, then `== != < <= > >=`, then `&&`, then `||`. Those of one line go from the left to the right;
 - `x.y`, `x[i]`, `f(x, y)` and `x.f(y)`. In `PanicBoundsCC(cx:c, cy:d)` the names before the colons only repeat the order;
+- `len(s)`, how many bytes a text has;
 - `i8(x)` to `u64(x)`, `f32(x)` and `f64(x)`, which convert a number, and `ValAndOff(x)`. `int` is `i64`, and `uint` is `u64`.
 
 A number written in a rule has no type of its own, and no limit. It takes that of the other operand: `1<<63` is the highest bit beside a `u64`, and beside an `f64` it is 2 to the power of 63. `/`, `%`, `>>` and `<` go by the type of the numbers, so those of a `u64` have no sign.
@@ -130,7 +131,7 @@ A number written in a rule has no type of its own, and no limit. It takes that o
 Three cases need care:
 
 - **A shift has the type of its left side alone.** The count may have any type. If the left side is a number without a type, it takes the type that the whole shift is used as: in `1<<uint(8-c)-1 < d` that is the type of `d`, for `uint(8-c)` is only a count.
-- **A count** of the whole width or more gives 0, or -1 for a negative number shifted to the right. A negative count of a type with a sign is an error, on which the compiler would stop. The conditions leave none: they ask for `c >= 0` before, or the count is made a `u64`, in which -1 is very large.
+- **A count** of the whole width or more gives 0, or -1 for a negative number shifted to the right. A negative count of a type with a sign is an error, on which the compiler would stop. Most rules leave none: they ask for `c >= 0` before, or make the count a `u64`, in which -1 is very large. A few rely on the order instead. The rule for `((x >> c) & d) << e` shifts d by e and asks for `c >= e` only. But if e is negative, a rule above it has made 0 of the whole shift.
 - **`f32(n)`** of a whole number is rounded once, to the nearest `f32`, and between two that are as near to the even one. By way of an `f64` some would be rounded twice. A floating-point number becomes a whole one only where a condition has asked before that it fits; its fraction is dropped.
 
 {{check rulesch-gives}}

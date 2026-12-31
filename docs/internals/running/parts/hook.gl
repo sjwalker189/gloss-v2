@@ -1,0 +1,490 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ssa;
+
+// Functions in SSA as text with everything that a pass can ask for (the page
+// parts/form has the form). This file is compiled into the compiler's own
+// package ssa, by the check of the pages and never by a build. With
+//
+//	PARTS_OUT=file PARTS_PASSES="opt,late opt"
+//
+// the compiler writes each function before and after those passes. With
+//
+//	PARTS_ASK=file PARTS_OUT=file
+//
+// it reads functions from a file, runs on each the pass that its first line
+// names, writes what came of it, and ends.
+
+import std.fs;
+import std.internal.strings;
+import std.os;
+import std.slices;
+
+import std.cmd.glossc.backend.abi;
+import std.cmd.glossc.backend.ir;
+import std.cmd.glossc.backend.reflectdata;
+import std.cmd.glossc.backend.types;
+import std.cmd.glossc.internal.fmt;
+import std.cmd.glossc.internal.obj;
+import std.cmd.glossc.internal.objabi;
+import std.cmd.glossc.internal.src;
+
+var partsOut = "";
+var partsFuncs: Map<string, bool>; // the functions to write, or none for all
+var partsMost = 0; // a function with more values is left out
+
+fn init() {
+	val out = os.env("PARTS_OUT").unwrap("");
+	if out == "" {
+		return;
+	}
+	partsOut = out;
+	fs.write(out, "").expect("PARTS_OUT");
+	partsFuncs = make(Map<string, bool>);
+	for f in strings.split(os.env("PARTS_FUNCS").unwrap(""), ",") {
+		if f != "" { partsFuncs[f] = true; }
+	}
+	partsMost = int.parse(os.env("PARTS_MOST").unwrap("2000")).expect("PARTS_MOST");
+	val ask = os.env("PARTS_ASK").unwrap("");
+	if ask != "" {
+		passes[0].fn_ = fn(f: *Func) {
+			partsAnswer(f, fs.readText(ask).expect("PARTS_ASK"));
+			os.exit(0);
+		};
+		return;
+	}
+	for name in strings.split(os.env("PARTS_PASSES").unwrap(""), ",") {
+		var found = false;
+		for i in len(passes) {
+			if passes[i].name != name {
+				continue;
+			}
+			found = true;
+			val real = passes[i].fn_;
+			passes[i].fn_ = fn(f: *Func) {
+				if len(partsFuncs) > 0 && !partsFuncs[f.name] || f.numValues() > partsMost {
+					real(f);
+					return;
+				}
+				val w = partsNewWriter();
+				val before = w.func_(f);
+				real(f);
+				val after = w.func_(f);
+				partsSay(fmt.sprintf("=== before %s\n", name) + before + fmt.sprintf("=== after %s\n", name) + after);
+			};
+		}
+		if !found && name != "" {
+			panic("no pass " + name);
+		}
+	}
+}
+
+fn partsSay(s: string) { fs.append(partsOut, s).expect("PARTS_OUT"); }
+
+// A PartsWriter numbers types, symbols, variables, calls and slots. The text
+// after a pass has the numbers of the one before it.
+struct PartsWriter {
+	typs: List<*types.Type>,
+	links: Map<string, int>,
+	whole: Map<int, bool>,
+	syms: List<*obj.LSym>,
+	symAt: Map<*obj.LSym, int>,
+	deep: Map<int, int>, // how far a symbol is from the function
+	vars: List<*ir.Name>,
+	varAt: Map<*ir.Name, int>,
+	calls: List<*AuxCall>,
+	callAt: Map<*AuxCall, int>,
+	slots: List<*LocalSlot>,
+	slotAt: Map<LocalSlot, int>,
+}
+
+fn partsNewWriter() *PartsWriter {
+	return &PartsWriter(
+		links: make(Map<string, int>), whole: make(Map<int, bool>), symAt: make(Map<*obj.LSym, int>), deep: make(Map<int, int>),
+		varAt: make(Map<*ir.Name, int>), callAt: make(Map<*AuxCall, int>), slotAt: make(Map<LocalSlot, int>),
+	);
+}
+
+var partsKindNames = Map<types.Kind, string>({
+	types.tint8: "INT8", types.tuint8: "UINT8", types.tint16: "INT16", types.tuint16: "UINT16", types.tint32: "INT32", types.tuint32: "UINT32", types.tint64: "INT64", types.tuint64: "UINT64",
+	types.tint: "INT", types.tuint: "UINT", types.tuintptr: "UINTPTR", types.tcomplex64: "COMPLEX64", types.tcomplex128: "COMPLEX128", types.tfloat32: "FLOAT32", types.tfloat64: "FLOAT64",
+	types.tbool: "BOOL", types.tptr: "PTR", types.tfunc: "FUNC", types.tslice: "SLICE", types.tarray: "ARRAY", types.tstruct: "STRUCT", types.tchan: "CHAN", types.tmap: "MAP", types.tinter: "INTER",
+	types.tstring: "STRING", types.tunsafeptr: "RAWPTR", types.tresults: "RESULTS", types.ttuple: "TUPLE",
+});
+
+fn partsKind(t: *types.Type) string {
+	if t == types.typeMem { return "MEM"; }
+	if t == types.typeFlags { return "FLAGS"; }
+	if t == types.typeVoid { return "VOID"; }
+	if t == types.typeVec128 { return "VEC128"; }
+	if t == types.typeInt128 { return "INT128"; }
+	val k, ok = partsKindNames[t.kind()];
+	return if ok { k } else { "OTHER" };
+}
+
+// partsNames has the names of types that were read from a text, and partsSyms
+// the lines of symbols.
+var partsNames = Map<*types.Type, string>({});
+var partsSyms = Map<*obj.LSym, string>({});
+
+// partsBare are the kinds that have no size of a program's type.
+var partsBare = List<string>(["MEM", "FLAGS", "VOID", "INT128", "VEC128", "RESULTS", "TUPLE", "OTHER"]);
+
+// partsLink is the name of a type in the whole program.
+fn partsLink(t: *types.Type) string {
+	if val s, ok = partsNames[t]; ok { return s; }
+	match partsKind(t) {
+		"MEM" => return "mem",
+		"FLAGS" => return "flags",
+		"VOID" => return "void",
+		"VEC128" => return "vec128",
+		"INT128" => return "int128",
+		"OTHER" => return fmt.sprintf("%v", t),
+		"RESULTS" | "TUPLE" => {
+			var s = "(";
+			for i in partsWidth(t) {
+				s += (if i > 0 { ", " } else { "" }) + partsLink(t.fieldType(i));
+			}
+			return s + ")";
+		}
+		_ => {}
+	}
+	if t.isPtr() && (len(partsNames) > 0 || strings.hasPrefix(t.linkString(), "*")) { return "*" + partsLink(t.elem()); }
+	return (if t.noalg() { "noalg." } else { "" }) + t.linkString();
+}
+
+fn partsWidth(t: *types.Type) int { return if t.isTuple() { 2 } else { t.numFields() }; }
+
+fn partsPos(p: src.XPos) string {
+	if !p.isKnown() {
+		return "(?)";
+	}
+	val m = if p.isStmt() == src.posIsStmt { "+" } else if p.isStmt() == src.posNotStmt { "-" } else { "" };
+	val x = if p.Lico.xlogue() != 0 { fmt.sprintf(":%d", int(p.Lico.xlogue())) } else { "" };
+	return fmt.sprintf("(%s%d:%d:%d%s)", m, p.fileIndex(), p.Lico.line(), p.Lico.col(), x);
+}
+
+impl PartsWriter {
+	// typ is the number of a type whose parts matter.
+	fn typ(&self, t: *types.Type) string {
+		val i = self.brief(t);
+		if !self.whole[i] {
+			self.whole[i] = true;
+			match partsKind(t) {
+				"PTR" | "SLICE" => _ = self.brief(t.elem()),
+				"ARRAY" => _ = if t.numElem() > 0 { self.typ(t.elem()) } else { fmt.sprintf("%d", self.brief(t.elem())) },
+				"STRUCT" | "RESULTS" | "TUPLE" => {
+					for k in partsWidth(t) { _ = self.typ(t.fieldType(k)); }
+				}
+				_ => {}
+			}
+		}
+		return fmt.sprintf("t%d", i);
+	}
+
+	// brief is the number of a type of which only the size matters.
+	fn brief(&self, t: *types.Type) int {
+		val link = partsKind(t) + " " + partsLink(t);
+		val known, ok = self.links[link];
+		if ok {
+			return known;
+		}
+		self.typs = append(self.typs, t);
+		self.links[link] = len(self.typs) - 1;
+		return len(self.typs) - 1;
+	}
+
+	fn typeRow(&self, i: int) string {
+		val t = self.typs[i];
+		val kind = partsKind(t);
+		// (Of what something only points to, nobody asks whether it is an array.)
+		var s = fmt.sprintf("type t%d %s", i, if kind == "ARRAY" && !self.whole[i] { "STRUCT" } else { kind });
+		if !partsBare.contains(kind) {
+			s += fmt.sprintf(" size %d align %d", t.size(), t.alignment());
+			if t.hasPointers() { s += " pointers"; }
+			if t.notInHeap() || t.isPtr() && t.elem().notInHeap() { s += " outside"; }
+			if isGlossValue(t) { s += " value"; }
+			if kind == "INTER" && t.isEmptyInterface() { s += " empty"; }
+		}
+		if self.whole[i] {
+			match kind {
+				"PTR" | "SLICE" => s += fmt.sprintf(" elem t%d", self.brief(t.elem())),
+				"ARRAY" => s += fmt.sprintf(" elem t%d len %d", self.brief(t.elem()), t.numElem()),
+				"STRUCT" | "RESULTS" | "TUPLE" => {
+					s += " fields [";
+					for k in partsWidth(t) {
+						s += (if k > 0 { " " } else { "" }) + self.typ(t.fieldType(k));
+						if kind == "STRUCT" { s += fmt.sprintf(":%d:%s", t.fieldOff(k), t.fieldName(k)); }
+					}
+					s += "]";
+				}
+				_ => {}
+			}
+		} else if ["PTR", "SLICE", "ARRAY", "STRUCT"].contains(kind) {
+			s += " brief";
+		}
+		return s + fmt.sprintf(" %q", partsLink(t));
+	}
+
+	fn sym(&self, y: *obj.LSym, deep: int) string {
+		val known, ok = self.symAt[y];
+		if ok {
+			return fmt.sprintf("y%d", known);
+		}
+		self.syms = append(self.syms, y);
+		val i = len(self.syms) - 1;
+		self.symAt[y] = i;
+		self.deep[i] = deep;
+		return fmt.sprintf("y%d", i);
+	}
+
+	fn symRow(&self, i: int) string {
+		val y = self.syms[i];
+		if val told, ok = partsSyms[y]; ok { return fmt.sprintf("sym y%d ", i) + told; }
+		val deep = self.deep[i];
+		var s = fmt.sprintf("sym y%d %q", i, y.name);
+		if y.Type == objabi.srodata {
+			s += " rodata";
+			if deep < 3 {
+				if len(y.p) > 0 && len(y.p) <= 4096 {
+					s += fmt.sprintf(" data %x", y.p);
+				} else if len(y.p) > 0 {
+					s += " long";
+				}
+				if len(y.r) > 0 {
+					s += " points [";
+					for k, r in y.r {
+						val to = if r.sym != nil { self.sym(r.sym, deep + 1) } else { "-" };
+						val how = if r.Type == objabi.r_ADDR || r.Type == objabi.r_WEAKADDR { "" } else { ":other" };
+						s += (if k > 0 { " " } else { "" }) + fmt.sprintf("%d:%s+%d%s", r.off, to, r.add, how);
+					}
+					s += "]";
+				}
+			}
+		}
+		if y.typeInfo() != nil && deep < 3 {
+			val t = y.typeInfo().Type.(*types.Type);
+			s += fmt.sprintf(" describes size %d ptrbytes %d hash %d kind %d", t.size(), types.ptrDataSize(t), i64(i32(types.typeHash(t))), i64(i8(reflectdata.abiKindOfType(t))));
+			if types.isDirectIface(t) && types.isComparable(t) { s += " word"; }
+			if t.isPtr() { s += " elem " + self.sym(reflectdata.typeLinksym(t.elem()), deep + 1); }
+		} else if y.itabInfo() != nil {
+			val t = y.itabInfo().Type.(*types.Type);
+			s += " itab" + (if types.isDirectIface(t) && types.isComparable(t) { " word" } else { "" });
+		}
+		return s;
+	}
+
+	fn variable(&self, n: *ir.Name) string {
+		if n == nil {
+			return "n-";
+		}
+		val known, ok = self.varAt[n];
+		if ok {
+			return fmt.sprintf("n%d", known);
+		}
+		self.vars = append(self.vars, n);
+		self.varAt[n] = len(self.vars) - 1;
+		return fmt.sprintf("n%d", len(self.vars) - 1);
+	}
+
+	fn varRow(&self, i: int) string {
+		val n = self.vars[i];
+		val class = match n.class {
+			ir.pparam => "param",
+			ir.pparamout => "result",
+			ir.pauto => "auto",
+			_ => "other",
+		};
+		val at = if n.class == ir.pparam || n.class == ir.pparamout { fmt.sprintf(" at %d", n.frameOffset()) } else { "" };
+		return fmt.sprintf("var n%d %s %s%s%s %q", i, class, self.typ(n.Type()), at, if n.addrtaken() { " addrtaken" } else { "" }, n.sym().name);
+	}
+
+	fn call(&self, c: *AuxCall) string {
+		val known, ok = self.callAt[c];
+		if ok {
+			return fmt.sprintf("c%d", known);
+		}
+		self.calls = append(self.calls, c);
+		self.callAt[c] = len(self.calls) - 1;
+		return fmt.sprintf("c%d", len(self.calls) - 1);
+	}
+
+	fn callRow(&self, i: int) string {
+		val c = self.calls[i];
+		return fmt.sprintf("call c%d %s ", i, if c.Fn != nil { self.sym(c.Fn, 0) } else { "-" }) + self.places(c.abiInfo, false);
+	}
+
+	fn places(&self, a: *abi.ABIParamResultInfo, own: bool) string {
+		val list = fn(l: List<abi.ABIParamAssignment>, out: bool) string {
+			var s = "[";
+			for i in len(l) {
+				val p = &l[i];
+				s += (if i > 0 { " " } else { "" }) + (if own { self.variable(p.name) + ":" } else { "" }) + self.typ(p.Type);
+				if len(p.registers) > 0 {
+					s += ":";
+					for k, r in p.registers {
+						val x = a.config().floatIndexFor(r);
+						s += (if k > 0 { "," } else { "" }) + (if x >= 0 { fmt.sprintf("f%d", x) } else { fmt.sprintf("i%d", int(r)) });
+					}
+				} else {
+					s += fmt.sprintf("@%d", p.offset());
+				}
+			}
+			return s + "]";
+		};
+		return fmt.sprintf("abi %d args ", int(a.config().which())) + list(a.inParams(), false) + " results " + list(a.outParams(), true);
+	}
+
+	fn slot(&self, l: *LocalSlot) string {
+		val known, ok = self.slotAt[*l];
+		if ok {
+			return fmt.sprintf("s%d", known);
+		}
+		if l.splitOf != nil { _ = self.slot(l.splitOf); }
+		self.slots = append(self.slots, l);
+		self.slotAt[*l] = len(self.slots) - 1;
+		return fmt.sprintf("s%d", len(self.slots) - 1);
+	}
+
+	fn slotRow(&self, i: int) string {
+		val l = self.slots[i];
+		val of = if l.splitOf != nil { fmt.sprintf(" of %s at %d", self.slot(l.splitOf), l.splitOffset) } else { "" };
+		return fmt.sprintf("slot s%d %s+%d %s%s", i, self.variable(l.n), l.off, self.typ(l.Type), of);
+	}
+
+	fn aux(&self, a: Aux) string {
+		if a == nil {
+			return "";
+		}
+		if val t, ok = a.(*types.Type); ok { return " {" + self.typ(t) + "}"; }
+		if val y, ok = a.(*obj.LSym); ok { return " {" + self.sym(y, 0) + "}"; }
+		if val n, ok = a.(*ir.Name); ok { return " {" + self.variable(n) + "}"; }
+		if val c, ok = a.(*AuxCall); ok { return " {" + self.call(c) + "}"; }
+		if val o, ok = a.(*AuxNameOffset); ok { return " {" + self.variable(o.name) + fmt.sprintf("+%d}", o.offset); }
+		if val s, ok = a.(StringAux); ok { return fmt.sprintf(" {%q}", string(s)); }
+		if val c, ok = a.(PanicBoundsC); ok { return fmt.sprintf(" {%d}", c.c); }
+		if val c, ok = a.(PanicBoundsCC); ok { return fmt.sprintf(" {%d %d}", c.cx, c.cy); }
+		return fmt.sprintf(" {? %v}", a);
+	}
+
+	fn value(&self, v: *Value) string {
+		var s = fmt.sprintf("  v%d = %s %s%s", v.ID, v.op.string(), self.typ(v.Type), self.aux(v.aux));
+		if v.auxInt != 0 { s += fmt.sprintf(" [%d]", v.auxInt); }
+		for a in v.args { s += fmt.sprintf(" v%d", a.ID); }
+		return s + " " + partsPos(v.pos);
+	}
+
+	fn func_(&self, f: *Func) string {
+		// (The size of a type that only something points to is not worked out
+		// yet, and may be if one function is compiled at a time.)
+		types.calcSizeDisabled = false;
+		defer fn() { types.calcSizeDisabled = true; }();
+		var body: List<string>;
+		val add = fn(s: string) { body = append(body, s + "\n"); };
+		for n in ["bool", "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "int", "uint", "uintptr", "string", "float32", "float64", "bytePtr", "uint32Ptr"] {
+			_ = self.typ(partsKnown(f.config, n));
+		}
+		_ = self.typ(types.typeMem);
+		_ = self.typ(types.typeFlags);
+		_ = self.typ(types.typeVoid);
+		add("own " + self.places(f.ownAux.abiInfo, true));
+		var names = "names [";
+		for i, l in f.names { names += (if i > 0 { " " } else { "" }) + self.slot(l); }
+		add(names + "]");
+		var shown = make(Map<LocalSlot, bool>);
+		val values = fn(l: LocalSlot) string {
+			var s = "values " + self.slot(&l) + " [";
+			for i, v in f.namedValues[l] { s += (if i > 0 { " " } else { "" }) + fmt.sprintf("v%d", v.ID); }
+			return s + "]";
+		};
+		for l in f.names {
+			if !shown[*l] {
+				shown[*l] = true;
+				add(values(*l));
+			}
+		}
+		// (A map has no order.)
+		var left: List<(string, LocalSlot)>;
+		for l, vs in f.namedValues {
+			if !shown[l] {
+				var key = fmt.sprintf("%s+%d %s", l.n.sym().name, l.off, partsLink(l.Type));
+				for v in vs { key += fmt.sprintf(" %d", v.ID); }
+				if l.splitOf != nil { key += " " + l.splitOf.string(); }
+				left = append(left, (key, l));
+			}
+		}
+		slices.sortBy(left, fn(a: (string, LocalSlot), b: (string, LocalSlot)) int { return strings.compare(a.0, b.0); });
+		for l in left { add(values(l.1)); }
+		var kept: List<int>;
+		for _, l in f.constants {
+			for v in l { kept = append(kept, int(v.ID)); }
+		}
+		slices.sort(kept);
+		var consts = "kept [";
+		for i, v in kept { consts += (if i > 0 { " " } else { "" }) + fmt.sprintf("v%d", v); }
+		add(consts + "]");
+		for b in f.blocks {
+			var s = fmt.sprintf("block b%d %s %s", b.ID, b.kind.string(), partsPos(b.pos));
+			if b == f.entry { s += " entry"; }
+			if b.likely == branchLikely { s += " likely"; }
+			if b.likely == branchUnlikely { s += " unlikely"; }
+			s += self.aux(b.aux);
+			if b.auxInt != 0 { s += fmt.sprintf(" [%d]", b.auxInt); }
+			s += " on [";
+			for i, c in b.controlValues() { s += (if i > 0 { " " } else { "" }) + fmt.sprintf("v%d", c.ID); }
+			s += "] from [";
+			for i, e in b.preds { s += (if i > 0 { " " } else { "" }) + fmt.sprintf("b%d", e.b.ID); }
+			s += "] to [";
+			for i, e in b.succs { s += (if i > 0 { " " } else { "" }) + fmt.sprintf("b%d:%d", e.b.ID, e.i); }
+			add(s + "]");
+			for v in b.values { add(self.value(v)); }
+		}
+		// What the lines above name is described after them, for each line may
+		// name more.
+		var about: List<string>;
+		var v, c, s, y, t = 0, 0, 0, 0, 0;
+		var calls, slots, vars, syms: List<string>;
+		for v < len(self.vars) || c < len(self.calls) || s < len(self.slots) || y < len(self.syms) {
+			for ; c < len(self.calls); c++ { calls = append(calls, self.callRow(c) + "\n"); }
+			for ; s < len(self.slots); s++ { slots = append(slots, self.slotRow(s) + "\n"); }
+			for ; v < len(self.vars); v++ { vars = append(vars, self.varRow(v) + "\n"); }
+			for ; y < len(self.syms); y++ { syms = append(syms, self.symRow(y) + "\n"); }
+		}
+		for ; t < len(self.typs); t++ { about = append(about, self.typeRow(t) + "\n"); }
+		about = append(about, syms...);
+		about = append(about, vars...);
+		about = append(about, calls...);
+		about = append(about, slots...);
+		var head = fmt.sprintf("func %q %s frame %d%s\n", f.name, f.config.arch, f.config.ctxt_.arch.fixedFrameSize, if types.localPkg.path == "runtime" { " runtime" } else { "" });
+		head += fmt.sprintf("ids v%d [", int(f.vid.last) + 1);
+		for var x = f.freeValues; x != nil; x = x.argstorage[0] { head += (if x != f.freeValues { " " } else { "" }) + fmt.sprintf("v%d", x.ID); }
+		head += fmt.sprintf("] b%d [", int(f.bid.last) + 1);
+		for var x = f.freeBlocks; x != nil; x = x.succstorage[0].b { head += (if x != f.freeBlocks { " " } else { "" }) + fmt.sprintf("b%d", x.ID); }
+		return head + "]\n" + strings.join(about, "") + strings.join(body, "") + "end\n";
+	}
+}
+
+fn partsKnown(c: *Config, n: string) *types.Type {
+	val t = &c.types;
+	return match n {
+		"bool" => t.bool,
+		"int8" => t.int8,
+		"int16" => t.int16,
+		"int32" => t.int32,
+		"int64" => t.int64,
+		"uint8" => t.uInt8,
+		"uint16" => t.uInt16,
+		"uint32" => t.uInt32,
+		"uint64" => t.uInt64,
+		"int" => t.int,
+		"uint" => t.uInt,
+		"uintptr" => t.uintptr,
+		"string" => t.string,
+		"float32" => t.float32,
+		"float64" => t.float64,
+		"bytePtr" => t.bytePtr,
+		_ => t.uInt32Ptr,
+	};
+}
