@@ -1,0 +1,189 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// A function of the compiler as text, in the form that gen/lowertext.gl
+// describes, and a hook around each pass. The table of the passes and the
+// lists of free numbers are the compiler's own, and private. So this file
+// takes the table by its name in the object file, and declares the records
+// again whose fields it needs: they have to agree with ssa/func.gl,
+// ssa/value.gl, ssa/block.gl and ssa/compile.gl.
+
+import std.fmt;
+import std.text;
+import std.unsafe;
+
+import std.cmd.glossc.backend.base;
+import std.cmd.glossc.backend.ssa;
+import std.cmd.glossc.backend.types;
+import std.cmd.glossc.internal.src;
+
+struct Pass {
+	name: string,
+	run: fn(*ssa.Func),
+	required: bool,
+	disabled: bool,
+	time: bool,
+	mem: bool,
+	stats: int,
+	debug: int,
+	test: int,
+	dump: Map<string, bool>,
+}
+
+@linkname("cmd/glossc/backend/ssa.passes")
+var passes: Array<Pass, 59>;
+
+const recorded = ["loop invariant", "tighten", "phi tighten", "likelyadjust", "layout", "schedule", "flagalloc", "loop rotate"];
+
+// recordPasses calls got after each run of a pass, with the function as it was
+// and as it is.
+fn recordPasses(got: fn(string, *ssa.Func, string, string)) {
+	for i in len(passes) {
+		val name, old = passes[i].name, passes[i].run;
+		if !recorded.contains(name) {
+			continue;
+		}
+		passes[i].run = fn(f: *ssa.Func) {
+			val w = Writer(types: {}, aux: {});
+			val before = w.whole(f);
+			old(f);
+			got(name, f, before, w.blocks(f));
+		};
+	}
+}
+
+struct Writer {
+	types: Map<*types.Type, string>, // the names that types have got
+	aux: Map<ssa.Aux, int>,
+}
+
+impl Writer {
+	fn whole(&self, f: *ssa.Func) string {
+		val out = &text.Builder();
+		if base.flag.n == 0 {
+			out.add("optimize\n");
+		}
+		out.add(`entry b${f.entry.ID}` + "\n");
+		val free, blocks = freeNumbers(f);
+		out.add(`last v${f.numValues() - 1} b${f.numBlocks() - 1}` + "\n");
+		if len(free) + len(blocks) > 0 {
+			out.add("free" + text.join(free.map(v => ` v${v}`), "") + text.join(blocks.map(b => ` b${b}`), "") + "\n");
+		}
+		// The types, each with its place in the order of all.
+		var all: List<*types.Type> = [];
+		var add: fn(*types.Type) = t => {};
+		add = t => {
+			if self.types.get(t).isNone() {
+				all.push(t);
+				self.types[t] = `t${len(all)}`;
+				if t.isTuple() {
+					add(t.fieldType(0));
+					add(t.fieldType(1));
+				}
+			}
+		};
+		for b in f.blocks {
+			for v in b.values {
+				add(v.Type);
+			}
+		}
+		add(types.typeVoid); // (what the scheduler gives a nil check)
+		val sorted = all.sortedBy((a, b) => int(a.compare(b)));
+		val order: Map<*types.Type, int> = {};
+		var n = 1;
+		for i, t in sorted {
+			if i > 0 && sorted[i - 1].compare(t) != types.cmPeq {
+				n++;
+			}
+			order[t] = n;
+		}
+		for t in all {
+			val kind = if t.isTuple() { `tuple ${self.types.get(t.fieldType(0)).unwrap("")} ${self.types.get(t.fieldType(1)).unwrap("")}` } else if t.isMemory() { "memory" } else if t.isFlags() { "flags" } else if t.isVoid() { "void" } else if t.isPtr() { "pointer" } else { "other" };
+			out.add(`type ${self.types.get(t).unwrap("")} ${order.get(t).unwrap(0)} ${kind}` + "\n");
+		}
+		out.add(self.blocks(f));
+		return out.string();
+	}
+
+	fn blocks(&self, f: *ssa.Func) string {
+		val out = &text.Builder();
+		var live, hot = "", "";
+		for b in f.blocks {
+			out.add(`b${b.ID} ${b.kind.string()} ${place(b.pos)} ${int(b.likely)}`);
+			for c in b.controlValues() {
+				out.add(` v${c.ID}`);
+			}
+			out.add(" ->");
+			for e in b.succs {
+				out.add(` b${e.block().ID}.${e.index()}`);
+			}
+			out.add("\n");
+			for v in b.values {
+				val aux = if v.aux == nil { 0 } else { self.aux.get(v.aux).unwrap(len(self.aux) + 1) };
+				if aux > len(self.aux) {
+					self.aux[v.aux] = aux;
+				}
+				out.add(`  v${v.ID} ${v.op.string()} ${self.types.get(v.Type).unwrap("t0")} ${place(v.pos)} ${v.auxInt} a${aux}`);
+				for a in v.args {
+					out.add(` v${a.ID}`);
+				}
+				out.add("\n");
+			}
+			if b.flagsLiveAtEnd {
+				live += ` b${b.ID}`;
+			}
+			if b.hotness != 0 {
+				hot += `hot b${b.ID} ${int(b.hotness)} ${b.loopSize}` + "\n";
+			}
+		}
+		if live != "" {
+			out.add("live" + live + "\n");
+		}
+		out.add(hot);
+		return out.string();
+	}
+}
+
+fn place(p: src.XPos) string { return `${p.fileIndex()}.${u32(p.Lico)}`; }
+
+// The ends of three records of the compiler, each from a field on that this
+// file can name.
+struct FuncEnd { slot: rawptr, freeValues: ?*ssa.Value, freeBlocks: ?*ssa.Block }
+
+struct ValueEnd { uses: i32, wasm: bool, cached: bool, next: ?*ssa.Value }
+
+struct BlockEnd { values: List<*ssa.Value>, of: *ssa.Func, next: ?*ssa.Block }
+
+// freeNumbers gives the numbers of values and of blocks that are given out again,
+// in the order in which that happens.
+fn freeNumbers(f: *ssa.Func) (List<int>, List<int>) {
+	var values: List<int> = [];
+	var blocks: List<int> = [];
+	unsafe {
+		val end = (*FuncEnd)(rawptr(&f.cloSlot));
+		var v = end.freeValues;
+		for {
+			match v {
+				Some(x) => {
+					values.push(int(x.ID));
+					v = (*ValueEnd)(rawptr(&x.uses)).next;
+				}
+				None => break,
+			}
+		}
+		var b = end.freeBlocks;
+		for {
+			match b {
+				Some(x) => {
+					blocks.push(int(x.ID));
+					b = (*BlockEnd)(rawptr(&x.values)).next;
+				}
+				None => break,
+			}
+		}
+	}
+	return values, blocks;
+}
