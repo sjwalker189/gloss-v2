@@ -27,15 +27,18 @@ These things come from other chapters:
 
 | Word | What you need to know of it | Chapter |
 | --- | --- | --- |
-| `newValue(b, pos, op, typ, args, num, sym)` | a new value at the end of block b. `num` is what the dump has in `[ ]`, 0 if it is not given; `sym` is what it has in `{ }`. The [silent operations](../build/state.md) get the mark `-` in their position | 4.2 |
-| `become(v, op, args, num, sym)` | v keeps its number, type, block and position, and is this operation from now on | 4.2 |
+| `newValue(b, pos, op, typ, args, num, sym)` | a new value at the end of block b. Its number is the one that was given back last, or else the next new one. `num` is what the dump has in `[ ]`, 0 if it is not given; `sym` is what it has in `{ }`. The [silent operations](../build/state.md) get the mark `-` in their position | 4.2 |
+| `become(v, op, args, num, sym)` | v keeps its number, type, block and position, and is this operation from now on. A constant leaves the table of constants | 4.2 |
 | `copyOf(v, w)` | v becomes a `Copy` of w and gets its type; nothing happens if they are the same | 4.2 |
 | `constant(op, typ, num)` | the one constant of this kind in the entry, made if it is missing, without a position | 4.2 |
-| `v.uses` | how many arguments and controls v is | 4.2 |
+| `release(v)` | v is in no block any more, and [its number is given back](../ssa/values.md#numbers-and-constants) | 4.2 |
+| `v.uses` | how many arguments and controls v is. A name is no use | 4.2 |
+| `entry`, `blocks`, `start`, `sp`, `sb`, `nowhere` | the first block, all blocks, the values `InitMem`, `SP` and `SB`, and the unknown position | 4.8 |
+| `marked(p, m)` | the position p with the mark m. An unknown one stays as it is | 4.6 |
 | `names`, `values` | the variables that a debugger can ask for, and the values that each one was | 4.2 |
-| `canBe(t)` | whether a variable of this type is a value at all: at most 4 fields, at most 32 bytes, or 64 for an enum or a tuple, and no array of two or more | [4.8](../build/state.md#which-variables-are-values) |
+| `canBe(t)` | whether a variable of this type is a value at all: size 0; or at most 32 bytes, 64 for an enum or a tuple, with at most 4 fields and no array of two or more. A struct that is one pointer may have more fields, of no size | [4.8](../build/state.md#which-variables-are-values) |
 | the places of arguments and results | for each one the registers of its words, or its offset on the stack | [4.1](../ssa/convention.md) |
-| `applyRules(file, keep)` | the [rounds of the rules](../rulesch/driver.md#the-rounds), until nothing changes. With `keep`, values without a use stay | 4.6 |
+| `applyRules(file, keep)` | the [rounds of the rules](../rulesch/driver.md#the-rounds), until nothing changes. With `keep`, a value without a use is passed over and stays, instead of becoming `Invalid` | 4.6 |
 
 A type has a `kind`, a `size` and an `align`. A list, an array and a pointer have an `elem`, an array a `len`, a struct its `fields`, each with `typ`, `offset` and `name`. By now an enum, a tuple and an `Option` that is not a plain pointer are structs.
 
@@ -138,9 +141,7 @@ splitPhi(v, kinds):
 
 Two passes do this, for a reason. **Structs and arrays** go first, before any optimization, in [[passes:decompose user]]. Each field is then a value like any other, and all later passes see through the struct. **Strings, lists and interfaces** stay whole until [[passes:decompose builtin]], after calls have their registers. The passes between know that a string has a length that is not negative, or that two strings are one value, and can say so of one value more easily than of two.
 
-The second pass begins with the first one's work again, to clean up after the calls: a parameter that was one `Arg` is a make operation by now. No phi of a struct was left there in any function that this page was tested with. It costs a look at each value, and it is a guard against passes between the two that make one.
-
-An array of one and a struct can stand inside one another to any depth, and so the step calls itself. A string has no aggregate inside.
+The second pass begins with the first one's work again, to clean up after the calls: a parameter that was one `Arg` is a make operation by now. It costs a look at each value.
 
 ## What the rules do
 
@@ -155,7 +156,7 @@ The order in which stores are chained is not a matter of taste. The compiler has
 
 An interface needs care where a struct meets it. A struct of one pointer is held in the second word itself, without a box. So `(IMake typ (StructMake p))` is `(IMake typ p)`, and `(IData x)` can have the type of a struct. While the argument is still a make operation, the rule for `IData` waits: the pointer inside is wanted, and a general rule brings it.
 
-The values that nothing uses are kept during these rounds. The next step needs the make operations to see which piece was which.
+The make operations that nothing uses any more are kept during these rounds, for the next step reads from them which piece was which. A `Copy` is not kept. As soon as everybody who used it uses its argument, it is `Invalid`, and after the last round every `Invalid` value goes, block by block, and gives its number back.
 
 ## Names
 
@@ -243,8 +244,11 @@ takeOut(l, i):
 ```
 
 - **A parameter or a result**, and any variable whose address is taken, has a place that others know. Its pieces are offsets in that place: `s+8`.
-- **A local variable** has no place yet. Each piece becomes a variable of its own, so that the [[frame => 4.21]] need not keep room for all of it if only one piece has to be saved. The name of a field is put behind that of the variable without a dot, `xn` for `x.n`, and nobody but a dump shows it. `split` keeps these variables, for the same piece must get the same variable each time.
+- **A local variable** has no place yet. Each piece becomes a variable of its own, so that the [[frame => 4.21]] need not keep room for all of it if only one piece has to be saved. The name of a field is put behind that of the variable without a dot, `xn` for `x.n`, and nobody but a dump shows it.
 - A value that is no make operation cannot be taken apart, for example a `Load` that was too large. For strings, lists and interfaces it stays with the old name. For structs and arrays the name goes, so nothing says any more which registers are such a parameter.
+
+- **The order** of the names is that of the registers that a dump and a debugger list, so it is a part of the result. Old names stay in front, and new ones come behind them in the order in which they were first met. A name that goes is replaced by the last one in the list, and so is a value that goes. That is why `tidyNames` walks from the end.
+- A name goes if it has no values, or only make operations. One whose values had all become `Invalid` stays, without any. This is an accident of the compiler, and it harms nobody.
 
 Nothing in the program depends on the names. If your compiler writes nothing for debuggers, leave them out.
 
@@ -256,18 +260,15 @@ Nothing in the program depends on the names. If your compiler writes nothing for
 
 1. `splitPhis` finds `v13` and makes `v18` and `v19`, one of the type `*uint8` and one of the type `int`.
 2. For `v9` it makes a `StringPtr` and a `StringLen` in `b1`, and for `v10` too. `v13` becomes `StringMake v18 v19`.
-3. The rules see `StringPtr v9`, and `v9` is `StringMake v6 v5`. So it is a copy of `v6`, and the phi `v18` gets `v6` itself. After the same for the others the phis are `Phi v6 v4` and `Phi v5 v3`. The four selections are dead, and the first round without a change drops them.
+3. The rules see `StringPtr v9`, and `v9` is `StringMake v6 v5`. So it is a copy of `v6`, and the phi `v18` gets `v6` itself. After the same for the others the phis are `Phi v6 v4` and `Phi v5 v3`. The four selections are copies that nothing uses now, and are taken out.
 4. `MakeResult` had two selections of `v13` since the pass before, and now takes `v18` and `v19`.
 5. The variable `x`, which was `v9`, `v10` and `v13`, becomes `x.ptr` with `v6`, `v4` and `v18`, and `x.len` with `v5`, `v3` and `v19`.
-
-In `area` the struct goes earlier. `s` is a `Shape`, which is `StructMake v24 v5 v4 v3` as soon as the parameters have their registers, and `late opt` makes `v3` of `StructSelect [3] v6`. No phi of a struct is in it.
 
 ## What goes wrong otherwise
 
 - **Selections in the block of the phi.** The value depends on an argument that need not have been computed on the way that was taken. The [checker](../ssa/checker.md) says that an argument does not dominate its use.
-- **New phis that are visited again.** The loop walks the values as they were. If it met the new phis, that would do no harm, but only because they are already split. The numbers would be others.
 - **A piece forgotten in a load.** `len` gets the bytes of the pointer. The program runs until the first index.
-- **An aggregate that is left.** [[Lowering => 4.16]] has no rule for `StringMake`, and the compiler stops with `not lowered: v13, StringMake`. This is the message that you will see most often. Look at who uses the value: that operation is the one without a rule.
+- **An aggregate that is left.** [[Lowering => 4.16]] has no rule for `StringMake`, and the compiler stops with `not lowered: v13, StringMake`. Look at who uses the value: that operation is the one without a rule.
 
 ## Cost, and what to leave out
 
@@ -277,6 +278,6 @@ A first version can do all of it in one pass before `opt`, and lose the rules th
 
 ## Testing your own
 
-[The text form](form.md) of a function has everything that these steps ask for, and says how two functions are compared. The check of this site takes the steps of this page from it, runs them on more than 1,000 functions as they were before each pass, counted over both machines, and compares every value and the names with what the compiler made. It also puts 17 mistakes into the steps of these pages, one at a time, and each has to show.
+[The text form](form.md) of a function has everything that these steps ask for, and says how two functions are compared. The check of this site takes the steps of this page from it, runs them on more than 1,000 functions as they were before each pass, counted over both machines, and compares every line with what the compiler made: the values in their order, their numbers and positions, the names and the free numbers. It also puts some fifty mistakes into the steps of these pages, one at a time, and a function that was made for the purpose has to show each.
 
-Functions with one aggregate each find most mistakes: a string, a list, an interface, a struct with a string in it, a struct of nothing, and a struct in an interface, each chosen by an `if`, and each carried round a loop. In a loop the phi has itself as an argument, by way of the selections. Then ask your own program after `decompose builtin` for any value whose type has `pieces` and that something needs. There must be none.
+Functions with one aggregate each find most mistakes: a string, a list, an interface, a struct with a string in it, a struct of nothing, and a struct in an interface, each chosen by an `if`, and each carried round a loop. For the names take two variables that are aggregates and one that is not, for only then the order shows. Then ask your own program after `decompose builtin` for any value whose type has `pieces` and that something needs. There must be none.

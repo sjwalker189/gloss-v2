@@ -9,6 +9,8 @@ search: The 1,656 general rewrite rules and 61 division rules of the Gloss compi
 
 The rules are read and applied by [the engine of chapter 4.6](../rulesch/language.md), their conditions are [functions of chapter 4.7](../rulesch/helpers.md), and [the reference](../ref/rules-generic.md) has all of them. What is missing is the view from above: what do 1,656 rules want? Which of them can you leave out? This page answers these two questions, and has no algorithm of its own.
 
+One warning first. Programs use few of the rules. An engine that gets each function of a library right may have most of them wrong, and [the last section](#testing-your-own) says what to do about it.
+
 A **general rule** knows nothing of a machine. It says that one row of operations gives the same as another, and that the other is better. It is applied by three passes, [[passes:opt]], [[passes:middle opt]] and [[passes:late opt]], which differ in what came before them.
 
 ## The rules that you need
@@ -67,8 +69,6 @@ The number of rules says nothing about their worth. 190 lines of the file were a
 | 851 | `(ConstString {str})` | required |
 | 728 | `(Mul64 (Const64 [c]) (Const64 [d]))` | a product of constants |
 | 479 | `(Add(64\|32\|16\|8) (Const(64\|32\|16\|8) [0]) x)` | adding 0 |
-
-Most of them clean up behind the compiler itself. No program says `p + 8 + 16`. The builder does, when it takes the address of a field of a field.
 
 ## The ideas
 
@@ -165,7 +165,9 @@ Write them in this order:
 
 ## Testing your own
 
-The rules are data, so there are two things to test, the engine and the rules. For the engine compare each pass with the compiler, as [chapter 4.6 says](../rulesch/driver.md#testing-your-own), in [the text form](form.md), which has the types and the read-only symbols that conditions ask for.
+Compare each pass with the compiler, as [chapter 4.6 says](../rulesch/driver.md#testing-your-own), in [the text form](form.md), which has the types and the read-only symbols that conditions ask for.
+
+**Functions from programs say little about single rules.** Those of three packages and hundreds of small programs use 208 of the 1,717. So `docs/internals/running/parts-rules.txt` has a function for each written rule that one could be found for, most of them three to six values long: constants at the limits of each width, the same value twice, a shift by the width and by one less, an address at two offsets. The check compares what comes out with the compiler, and then leaves out each rule once. Some function has to show it. A second sort has a rule that must **not** apply: the value has another use, a number is one too large. If you have no compiler to ask, these are still the functions to try.
 
 A rule of your own is tested against arithmetic. Write its left and right side as two functions that [[may not be inlined => 3.25]] and whose arguments are not constant, and compare them for 0, 1, -1, the smallest and the largest number and those next to them, in every width. For 8 bits take all 65,536 pairs. Turn the rule off, and the same test has to pass: otherwise it is the test that is wrong.
 

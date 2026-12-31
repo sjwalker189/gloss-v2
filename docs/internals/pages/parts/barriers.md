@@ -180,7 +180,7 @@ passOn(v):
 
 One test for each store would be right, but large. So stores that follow each other share one. For this the values of the block are put into an order in which such stores stand side by side.
 
-```pseudo | `sortBy` keeps the order of those that have the same rank, but for nil checks: those of one rank go by their positions, the smaller line first.
+```pseudo | `sortBy` keeps the order of those that have the same rank, but for nil checks: those of one rank go by their positions, the smaller file first, then line, then column.
 inOrder(l):
     used <- empty()
     chain <- []
@@ -284,7 +284,7 @@ The walk goes backwards from the last value of the block to the first:
 4. If the row has a `Move` in it, a plain store ends it at once. A `Move` may later become a call or a loop, and the stretch that cannot be interrupted should be short.
 5. `low` is the first store that needs a barrier, so plain stores at the front stay outside.
 
-`storeTwoApart` has two plain stores between two pointers, and gets one row. With a third plain store it has two rows, and then the later one is built first. This is seen in the numbers of values and of blocks.
+With a third plain store in the middle `storeTwoApart` would have two rows, and the later one would be built first.
 
 ## The new blocks
 
@@ -370,7 +370,7 @@ again(v, b, check, c, m):
 2. Load the flag, compare it with 0, and branch. The branch is `unlikely`, so that [[the layout => 4.19]] puts the slow block out of the way.
 3. Fill the slow block, as below.
 4. In `join` make a phi of the two memories, and then each store of the row again. The new ones take their memory from this phi, and their addresses and values from before.
-5. The last store of the row becomes `WBend`. All that used its memory uses that of `WBend` now, without being told.
+5. The last store of the row becomes `WBend`. All that used its memory uses that of `WBend` now, without being told. The numbers of the others are given back, in the order of the row, so the next new value has that of the last one.
 
 **The nil check** needs care. It usually stands right before the first store, and a [[later pass => 4.26]] removes it if the store itself would fault. For that they must be in one block. So if the address of the first store is a nil check with the memory of the row, it is copied into both new blocks, and the old one goes if nobody else needs it.
 
@@ -428,7 +428,7 @@ For each store of a pointer there are up to two entries: the new pointer, unless
 
 `WB` with the number n gives the address of n free entries in the buffer of this [[processor => 8.10]]. If the buffer is full, the runtime empties it first, and keeps all registers. The compiler has forms of that function for 1 to 8 entries. So a full list is written out and another begun. The stores into the buffer have no barrier: it is not in the heap, and they are stores of numbers.
 
-```pseudo | `descriptor(t)` is the symbol of the type's description, and `runtimeCall(name, n)` a call with n words in registers and no result.
+```pseudo | `descriptor(t)` is the symbol of the type's description, `type:` and the type's name. `runtimeCall(name, n)` is a call of `runtime.` name with n words of type `uintptr` in the registers from `i0` on, and no result.
 callFor(g, b, need, check, c):
     for v in need:
         if v.op /= Store:
@@ -474,11 +474,10 @@ Nothing, for a long time. A missing barrier loses an object only if the collecto
 
 - **Asking the new contents only.** The old pointer is the half that is forgotten most often. `r.a = nil` needs a barrier.
 - **Asking `isZero` with another memory**, such as the last one of the block. The object is no longer zero there, or not yet.
-- **Leaving out the old contents where the address is read-only or nil.** It would do no harm, for such a store faults. But the compiler loads them: `record` asks `isZero` and no more.
 
 ## Cost, and what to leave out
 
-In `std.http` 149 rows were made in 96 of 512 functions, on 31 December 2026. 73 of them have two entries, and 44 have one. The pass takes 0.6% of the time of all passes. One thing it could do better is seen in `newTwice`, which stores twice into the same field of a new object. The first store is removed, but a `Copy` of the memory is left in its place, and `zeros` does not look through copies. So the old pointer is loaded and told, though it is nil.
+In `std.http` 149 rows were made in 96 of 512 functions, on 31 December 2026. The pass takes 0.6% of the time of all passes. One thing it could do better is seen in `newTwice`, which stores twice into the same field of a new object. The first store is removed, but a `Copy` of the memory is left in its place, and `zeros` does not look through copies. So the old pointer is loaded and told, though it is nil.
 
 A first version with a collector that stops the program leaves all of this out, and the page can wait. After that begin with one row for each store, without `zeros`, without copies of nil checks, and with a call for every store instead of the buffer. The rest is speed. What may not be left out is the second rule at the top, about interruption.
 

@@ -48,7 +48,7 @@ roundUp(n, a):
 
 `count` is the number of registers that a type takes. It is 0 for a type without a size, 1 for a word. `at` moves on by it even where a piece is only stepped over.
 
-The offset is moved up to the alignment of the piece before and after. So the padding between fields is found again without asking the struct.
+The offset is moved up to the alignment of the piece before it and after it, although a size is a multiple of the alignment already: only the first of the two does something. So the padding between fields is found again without asking the struct.
 
 ```pseudo | `address` is the address n bytes above another. An address in the frame of a call has only one form, so that equal ones are one value.
 address(b, from, n, t):
@@ -149,7 +149,7 @@ registers(call):
 ```
 
 1. Walk all values once and make lists: the calls, the parameters, the results, the ends of the function. Nothing is rewritten in this walk except `SelectNAddr`. The memory of a call was `SelectN` with the number of its results. Now it gets the number of **registers** of its results, for that is what the call gives before its memory.
-2. Take each parameter apart in the entry. `stackPlace` is called for its side effect: it makes the address of the place on the stack, whether it is used or not. A dead value costs nothing, but its number is taken. Leave the line out if your numbers need not agree.
+2. Take each parameter apart in the entry. `stackPlace` is called for its side effect: it makes the address of the place on the stack, whether it is used or not. The compiler reckons it without the `frame`, so on arm64 it would be wrong if somebody used it. Nobody does. Leave these lines out if your numbers need not agree.
 3. Take each result of a call apart.
 4. Then the calls, with arguments that are make operations by now. Its type becomes the list of the words in registers, and the memory.
 5. Last the ends of the function, for a result may be the result of a call.
@@ -362,9 +362,9 @@ drop(v):
 
 So all stores of arguments happen before the call, in the order of the arguments, and no other call can come between them: it would use the same bytes of the frame. The builder has made sure of that, for [it computes arguments with calls in them first](../build/calls.md).
 
-In a **tail call** the function's own frame is gone when the call happens. Its arguments go into the places where this function's own parameters are, `GetCallerSP` instead of `SP`. A wrapper that hands on its parameters would copy each to itself. `isThere` finds that. The parameter must lie at just this place, and it must go to the stack.
+In a **tail call** the function's own frame is gone when the call happens. Its arguments go into the places where this function's own parameters are, `GetCallerSP` instead of `SP`. A wrapper that hands on its parameters would copy each to itself. `isThere` finds that. The parameter must lie at just this place, and it must go to the stack. It must also be one word: a string is a `StringMake` by now, and its two words are stored where they were.
 
-`replace` gives the call its new arguments. The old aggregates may be without a use then, and `drop` makes them `Invalid`, together with what only they have used. This is more than tidiness: a `Dereference` that is left would be a value that nobody may have.
+`replace` gives the call its new arguments. The old aggregates may be without a use then, and `drop` makes them `Invalid`, together with what only they have used. This is more than tidiness: a `Dereference` that is left would be a value that nobody may have. The `Invalid` ones stay in their blocks, and their numbers are not given back here.
 
 ```pseudo | `isResult` is true if the result is loaded from the very place where it has to be.
 giveBack(b):
@@ -414,7 +414,7 @@ words(t):
     return l
 ```
 
-The results of the function go the same way. A result on the stack is written to its own variable, `{~r0}`. A named result that lives in memory is there already.
+The results of the function go the same way. A result on the stack is written to its own variable, `{~r0}`. A named result that lives in memory is there already. `home` is made for each result, used or not, again for the sake of the numbers.
 
 A string among the results gives the words `*uint8` and `int`. A list gives `*uint8` as well, whatever its elements are, and an interface two pointers without a type.
 
@@ -461,13 +461,11 @@ tighten(v):
     seen[key] <- w
 ```
 
-The first selection found is kept, or a copy of it made beside its value. All others become a copy of that one. For a call this only removes doubles. A selection from a call in another block cannot be mended here, and the compiler stops: between the two the registers have been used again. What does get moved is a selection from a pair that costs nothing, such as the two halves of a product.
+The first selection found is kept, or a copy of it made beside its value. All others become a copy of that one. For a call this only removes doubles. A selection from a call in another block cannot be mended here, and the compiler stops: between the two the registers have been used again. What does get moved is a selection from a pair, such as the two halves of a product.
 
 ## What goes wrong otherwise
 
 - **`at` moved by 1 for each piece.** A string takes two registers, an empty struct none. All that comes after it is in the wrong register, and only calls with such a piece in the middle show it.
-- **A result loaded with the memory before the call.** It is mostly right, until a pass moves the load.
-- **A call that is an argument of a call.** If the builder has not computed it before, its arguments on the stack overwrite those of the outer call.
 - **A self copy that is none.** If `isThere` does not ask `not r.regs`, an argument that goes into a register has the offset 0. On amd64, where `frame` is 0, a parameter that came on the stack at offset 0 looks as if it were there already, and is missing from the call. A wrapper hands on its parameters where it got them, so no program shows it; the check of this site has a function written by hand.
 
 ## Cost, and what to leave out
@@ -483,6 +481,5 @@ Compare with the compiler by [the text form](form.md). Every parameter and resul
 - as many words as there are registers, one less and one more, with a string as the last;
 - a piece without a size as the first, in the middle, as the last, and alone;
 - a byte before an `int`, on the stack;
-- a struct of five words as a result: stored, one field of it used, and not used;
-- a struct of five words in registers as an argument, and an array;
+- a struct of five words as a result, stored and not used, and as an argument in registers; an array;
 - an interface around a struct around a pointer, with an empty field before the pointer.

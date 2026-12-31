@@ -5,7 +5,7 @@ place: 3
 need: Required for testing. Without it a pass can be compared only by reading dumps.
 search: The text form in which the Gloss guide gives a function in SSA to a pass and takes it back, with types, symbols, variables, the places of arguments, positions and free numbers. When two functions are equal whatever their numbers are, and how to test passes with it.
 
-A pass takes a function and leaves a function. So it can be tested alone: give it what the compiler's pass got, and compare what comes out. [The dump](../ssa/dump.md) is not enough for this. It does not say which type is a struct with which fields, where a call expects its arguments, or which of two calls with one name is meant. So the passes of this chapter and of [write barriers](barriers.md) are compared in a form that says it. `docs/internals/running/parts/hook.gl` writes it. It is compiled into the compiler's package `ssa` by the check of this site, never by a build.
+Read this page before the other three if you mean to write these passes. A pass takes a function and leaves a function. So it can be tested alone: give it what the compiler's pass got, and compare what comes out. [The dump](../ssa/dump.md) is not enough for this. It does not say which type is a struct with which fields, where a call expects its arguments, or which of two calls with one name is meant. So the passes of this chapter and of [write barriers](barriers.md) are compared in a form that says it. `docs/internals/running/parts/hook.gl` writes it. It is compiled into the compiler's package `ssa` by the check of this site, never by a build.
 
 ```text | `givesArray` before `expand calls`. The first 20 types are always the same, and are left out here if nothing uses them.
 === before expand calls
@@ -52,12 +52,12 @@ After each function `before` a pass stands the same one `after` it. A text in qu
 | `var` | a variable: `param`, `result`, `auto` or `other`, its type, for the first two the offset `at` from the start of the arguments, `addrtaken` if somebody has its address |
 | `call` | what a call knows: the symbol of the function or `-`, and the place of each argument and result. `t12:i0,i1` is a type in two registers, `t21@8` one on the stack at 8 bytes above the stack pointer |
 | `slot` | a variable, an offset and a type, for the names. `of` and `at` say of which other slot it is a part, and at which offset |
-| `own` | the places of the function itself, each with its variable. Here the offsets count from the start of the arguments |
+| `own` | the places of the function itself, each with its variable. Here too the offsets count from the stack pointer at the call, so they are larger than `at` of the variable by the number in `func` |
 | `names`, `values` | the variables in their order, and the values that each one was |
-| `kept` | the values that are in the table of constants |
+| `kept` | the values that are in [the table of constants](../ssa/values.md#numbers-and-constants), by number. One that becomes something else leaves it |
 | `block` | a block: its kind and position, `entry`, `likely` or `unlikely`, the values that it decides `on`, the blocks that lead `from` somewhere to it, and the ways `to` others. `b3:1` is the way into `b3` that is number 1 in its list |
 
-A line with two blanks before it is a value of the block above: number, operation, type, `{…}`, `[number]` unless it is 0, the arguments, the position. In `{…}` stands `t`, `y`, `n` or `c` with a number for a type, a symbol, a variable or a call, `n0+8` for a part of a parameter, a text in quotes, or one or two bare numbers for a failed check of bounds. A floating-point constant has its bits as a number of 64 bits with a sign.
+A line with two blanks before it is a value of the block above: number, operation, type, `{…}` if there is one, `[number]` unless it is 0, the arguments, the position. The operation `Invalid` is written `OpInvalid`. In `{…}` stands `t`, `y`, `n` or `c` with a number for a type, a symbol, a variable or a call, `n0+8` for a part of a parameter, a text in quotes, or one or two bare numbers for a failed check of bounds. A floating-point constant has its bits as a number of 64 bits with a sign.
 
 A **position** is `(?)`, or the file, the line and the column, with `+` or `-` in front if it has a [mark](../rulesch/driver.md#the-marks-for-a-debugger), and `:1` or `:2` at the end if it belongs to the [[start or end of the function => 5.8]].
 
@@ -73,22 +73,26 @@ These words can stand in a type:
 | `elem`, `len`, `fields` | what it is made of. A field is `t9:8:n`: type, offset, name |
 | `brief` | only its size and alignment are said here, for nothing asks for more |
 
+The kinds have the names of the builder. `RAWPTR` is an `unsafe.Pointer`, `RESULTS` what a call gives, with the memory last, and `TUPLE` the pair that an instruction gives. The steps also ask for `t.direct`: whether the type has pointers and is 8 bytes long.
+
 Two types are the same if kind and name are. This holds for types that a pass makes, too: `ptr(t)` has the name `*` and that of t.
 
 ### Symbols
 
-Only the [conditions of rules](../rulesch/helpers.md) ask what is in a symbol. `rodata` says that it is read-only, `data` has its bytes in hexadecimal, and `long` stands for more than 4,096 of them. `points [8:y3+0]` says that the word at byte 8 is the address of `y3`; `:other` stands behind if it is an address of another form. `describes` begins what a description of a type says, `itab` marks a table of methods, and `word` means that a value of this type stands in an interface itself.
+Only the [conditions of rules](../rulesch/helpers.md) ask what is in a symbol. `rodata` says that it is read-only, `data` has its bytes in hexadecimal, and `long` stands for more than 4,096 of them. `points [8:y3+0]` says that the word at byte 8 is the address of `y3`; `:other` stands behind if it is an address of another form. The same offset may be there twice. `itab` marks a table of methods, and `word` means that a value of this type stands in an interface itself, and can be compared.
+
+`describes` begins what [the description of a type](../ref/descriptors.md) says, for its bytes may not be written yet: `size` at offset 0, `ptrbytes` at 8, `hash` at 16 with 4 bytes, `kind` at 23 with one, and `elem` at 48 for a pointer. An address at 32, of the map of its pointers, is not in the form. A rule that asks for it can only be left out.
 
 ## When two functions are equal
 
 The numbers of values say when something was made. You may make things in another order and be right. So this is compared:
 
 1. **Blocks.** There must be as many, in the same order. For each one that can be reached: kind, `likely`, number, and the same blocks at the same places in both lists of ways.
-2. **Values that something needs.** What a block decides on is needed; calls, nil checks and marks of inlining are needed because of what they do; and so are the arguments of what is needed, which includes every store whose memory is used later. A value for a way that nobody can take is not. Everything else, such as `v7 = SB` above, is left out on both sides.
+2. **Values that something needs.** What a block decides on is needed; calls, nil checks and marks of inlining are needed because of what they do; and so are the arguments of what is needed, which includes every store whose memory is used later. A name needs nothing. A value for a way that nobody can take is not. Everything else, such as `v7 = SB` above, is left out on both sides.
 3. In each block the needed values must be the same: operation, type, number, symbol, and as arguments the values that they are paired with. Types, symbols, variables and calls are compared by what their lines say.
 4. **Names**, by the needed values that each one was. A name may still have the number of a value that is gone, and another value may have got that number since. The compiler does not take such numbers out before it uses them again, so [a name can stand at a value that it never was](../ssa/dump.md#the-names-in-parentheses). Leave out every number that is in no block before the pass.
 
-If you follow the steps to the letter, the order in the blocks is the compiler's as well, and the numbers are, too. That is worth having, for the first difference is then a line in the text. The check of this site compares the order. After rules it leaves out the marks and columns of positions, as [the second engine](../rulesch/driver.md#testing-your-own) does not know them.
+If you follow the steps to the letter, the order in the blocks is the compiler's as well, and so are the numbers and the positions. That is worth having, for the first difference is then a line in the text, and `diff` finds it. It needs the free numbers: the number that was given back last is given out first. The check of this site compares every line in this way. At first it compared names without their order, and values without columns, and two wrong orders of names went through it.
 
 ## How to test
 
@@ -104,5 +108,5 @@ It compiles the package `ssa` with two more files, writes the functions of five 
 1. Write the reader and the writer first. Read each function and write it again: the same bytes must come out.
 2. Test [the comparison](#when-two-functions-are-equal) with changed functions: another number, two arguments exchanged, a value moved to another block, one way in taken for another. Each must be said. Then renumber all values, and nothing may be said.
 3. Take the passes in the order `decompose user`, `decompose builtin`, `writebarrier`, `expand calls`, first with functions of one block.
-4. Then make functions at random, small ones and about one thing only: types with one more field than fits, stores in random order. For this chapter 38 rounds of random programs were compared, and 12,600 random functions for the barriers alone.
-5. Put a mistake into your pass on purpose, and see that the test finds it. A test that has never failed has not been tested. When the check of this site was given 17 of them, four went unseen at first: the names were not compared at all, two kinds of functions were missing, and one mistake was given to the wrong pass.
+4. Then make functions at random, small ones and about one thing only: types with one more field than fits, stores in random order. A case for each rule finds more than long random programs do: [chapter 4.14 says why](rules.md#testing-your-own).
+5. Put a mistake into your pass on purpose, and see that the test finds it. A test that has never failed has not been tested. When the check of this site was given 17 of them, four went unseen at first: the names were not compared at all, two kinds of functions were missing, and one mistake was given to the wrong pass. Let functions of your own show each mistake. One that only a function of a library shows is lost when the library changes.
