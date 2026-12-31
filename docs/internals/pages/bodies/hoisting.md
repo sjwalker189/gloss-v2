@@ -657,7 +657,7 @@ try(b, n, r):
             y: zero(bad.type, n.pos))
     i <- beginIf(b, n.pos)
     emit(b, stmtReturn(pos: n.pos,
-        values: failure(b, n.pos, bad)))
+        values: failure(b, n, bad)))
     endIf(b, i, n.pos, test, n.end)
     if r /= none:
         y <- as(b, n.pos, good.type,
@@ -687,7 +687,8 @@ joined(n, xs):
                 for x
                     in xs[:len(xs) - 1]]))
 
-failure(b, pos, bad):
+failure(b, n, bad):
+    pos <- n.pos
     rs <- b.results
     out <- [zero(t, pos)
         for t in rs[:len(rs) - 1]]
@@ -699,18 +700,27 @@ failure(b, pos, bad):
             i <- variantOf(t, "Err")
             v <- t.under.variants[i]
             f <- v.fields[0]
-            values <- [as(b, pos,
-                bad.type,
-                bad.x, f.type)]
+            values <- [passed(b, n,
+                bad, f.type)]
         x <- variantValue(b, t, i, pos,
             values)
     else:
-        x <- as(b, pos, bad.type, bad.x,
-            t)
+        x <- passed(b, n, bad, t)
     return out + [x]
+
+passed(b, n, bad, to):
+    from <- bad.type
+    if from.under is Union
+            and to.under is Union
+            and from /= to
+            and from
+                not in to.under.members:
+        return localOf(b, widened(b, n,
+            from, bad.x, to))
+    return as(b, n.pos, from, bad.x, to)
 ```
 
-`?` works on three types: a `Result`, an `Option`, and a tuple or several results whose last one is an error. For each it is known where the failure is and how it is recognised: the variant `Err`, the variant `None`, or an error that is not `nil`. The function's own result has one of these forms as well, and the other results are zeros.
+`?` works on three types: a `Result`, an `Option`, and a tuple or several results whose last one is an error. For each it is known where the failure is and how it is recognised: the variant `Err`, the variant `None`, or an error that is not `nil`. The function's own result has one of these forms as well, and the other results are zeros. An error of type `A | B` may be returned as one of `A | B | C`. That takes the statements of [`widened`](#echo-todo-and-wider-unions), before the `return`.
 
 `ask(n)?` as a statement needs no result, and `r` is `none`.
 
@@ -839,18 +849,23 @@ todo(b, n):
     return none
 
 widen(b, n, c):
-    v <- temp(b, c.from, n)
     if n is Arg:
         x <- argument(b, n.pos, n, c.from)
     else: x <- expr(b, n)
+    hold(b, n,
+        widened(b, n, c.from, x, c.to))
+    return none
+
+widened(b, n, from, x, to):
+    v <- temp(b, from, n)
     define(b, v, x)
-    r <- temp(b, c.to, n)
+    r <- temp(b, to, n)
     define(b, r, none)
-    ms <- c.from.under.members
+    ms <- from.under.members
     for k in indexes(ms):
         f <- k + 1
-        if c.from.under.hasNil: f <- f + 1
-        test <- tagTest("OEQ", c.from,
+        if from.under.hasNil: f <- f + 1
+        test <- tagTest("OEQ", from,
             f - 1,
             localOf(b, v), n.pos)
         i <- beginIf(b, n.pos)
@@ -859,12 +874,11 @@ widen(b, n, c):
             pos: n.pos,
             name: "V" + text(k + 1))
         j <- index(ms[k],
-            c.to.under.members)
+            to.under.members)
         setTo(b, r, n.pos, unionOf(n.pos,
-            c.to, j, x))
+            to, j, x))
         endIf(b, i, n.pos, test, n.end)
-    hold(b, n, r)
-    return none
+    return r
 ```
 
 `echo` prints the value of an expression with its file and line, and gives the value. `todo` panics, and so has no value that anyone can use.
@@ -921,7 +935,7 @@ The other simple way is to keep every operand, always. It is right, and it would
 
 ## Where the compiler is wrong
 
-The pseudocode is what is right. The compiler does two other things, with no effect that a program can show: conversions made by `?` and `??` have the position 1:1, and names in the wrong order are not noticed for the structs of the compiler's and runtime's own packages.
+The pseudocode is what is right. The compiler does one other thing, with no effect that a program can show: names in the wrong order are not noticed for the structs of the compiler's and runtime's own packages.
 
 ## Cost
 
