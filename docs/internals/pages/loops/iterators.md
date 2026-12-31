@@ -168,10 +168,10 @@ The new function has a writer of its own, as [every function without a name](../
 
 A function without a name in the body has a writer with `round` none again. Its `return` is its own.
 
-```graph | A loop whose body returns. The function around and the function of the body share three variables.
-f : results r1, r2 / mark done / *call of the iterator / if done: return r1, r2
+```graph | A loop whose body returns. The function of the body captures the three variables of the function around, and sets them.
+f : results r1, r2 / mark done / call of the iterator / if done: return r1, r2
 yield : the body of the loop
-f -> yield : captured
+f -> yield
 yield -> f : r1, r2, done
 ```
 
