@@ -19,7 +19,7 @@ So nothing is read in the order of the file. Reading starts at a root, and whate
 | --- | --- |
 | `Unit` | `path`, `file`, and three lists as long as their sections: `bases`, `packages`, `types`. An item is `none` until it is read |
 | `At` | where a body or an object is: `unit`, `index`, for a body also `dict` and `method` |
-| a reader `r` | `unit`, its place in the element, and `dict`, the [[dictionary => 3.21]] of the object that is being read. For a body also `func`, `locals`, `captured`, `temps`, `closures` and `dictParam` |
+| a reader `r` | `unit`, its place in the element, and `dict`, the [[dictionary => 3.21]] of the object that is being read. For a body also `func`, `locals`, `captured`, `temps`, `closures`, `dictParam`, `receiver` and `later` |
 | a symbol | `pkg`, `name`, `def`, the node that is declared under it, and `reader`, an `At` |
 
 **The symbol is the identity.** There is [one symbol](../nodes/tree.md) for a package and a name, in the whole compile. Two units that both mention `fmt.println` come to one symbol, and the second finds in `def` what the first has read.

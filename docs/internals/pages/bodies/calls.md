@@ -82,7 +82,7 @@ callOf(b, c):
     if f is InstantiateExpr: g <- f.base
     s <- none
     if g is FieldExpr: s <- g.selects
-    if s is Method
+    if s is Method and held(b, g) = none
             and g.base.mode /= "TypeExpr":
         x, to <- receiver(b, g, s)
         callee <- Bound(x: x,
@@ -113,6 +113,8 @@ isTuple(b, e):
 ```
 
 `Some`, `Ok` and `Err` are functions of the prelude, because `xs.map(Some)` has to work. A call of one with one argument is written as [the variant](expressions.md#a-value-in-an-enum) at once.
+
+A method `x.m` that is held already, for an `x` of a type parameter, [is a value in a variable](hoisting.md#the-order-of-evaluation), and called as one.
 
 A method of a generic type gets an `exprReshape` more around its call. The function that is called was compiled for the type's form, and gives its result in that form.
 

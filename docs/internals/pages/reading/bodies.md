@@ -241,7 +241,9 @@ stmtCall(r, out):
     pos <- position(r)
     n <- DEFER(pos: pos)
     n.op <- operation(r)
+    r.later <- true
     n.call <- expression(r)
+    r.later <- false
     if n is DEFER:
         n.deferAt <- optional(r)
     return n

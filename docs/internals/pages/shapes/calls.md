@@ -143,7 +143,7 @@ instanceRef(r, pos):
 subdictionary(r, pos, k, t):
     return value(CONVNOP(pos: pos, typ: t,
         x: wordAt(r, pos,
-        count(r.dict.methodExprs) + k)))
+        subdictionaryAt(r.dict, k))))
 
 exprFuncInst(r):
     pos <- position(r)
@@ -172,6 +172,7 @@ parameterMethod(r, pos, recv, s, t):
     if r.dict.mono:
         m <- methodExpr(pos, recv, s)
         return m, m, none
+    r.receiver <- receiverAt(r.dict, k)
     f <- value(CONVNOP(pos: pos,
         typ: methodType(t, recv),
         x: addressOf(pos,
@@ -229,6 +230,43 @@ There are two kinds, and they are quite different.
 
 - If the object is a type, it is among its methods.
 - A method with parameters of its own, `with<A>`, is an object by itself, for the type cannot list all its instances. The object is a function with a receiver, called `Best[go.shape.struct {...}].with[go.shape.string]`. In the tree it is a `METHEXPR` like any method, with the name `with[go.shape.string]`: what is left when the text of the type and the plain method, `Best[go.shape.struct {...}].with`, is taken from the front.
+
+## A receiver that is loaded now
+
+`x.m` with a pointer `x` and a method that takes the value is `(*x).m`: the value is loaded where `x.m` stands in the program. With known types the front end writes that load. For an `x` of the type `T` it cannot, for `T` may be a pointer or not. In a [single instance](single.md) the type is known, and [`exprCall`](../reading/expressions.md#calls) loads. In a shared body the word of the method is the method of `*Point`, a [wrapper](../wrappers/methods.md) that loads when it is called. That is too late if anything can happen before:
+
+- `val f = x.area;` calls it any time later;
+- `defer x.area();` calls it at the end of the function;
+- `x.scaled(next())` calls it when `next` has run, which may have changed what `x` points to.
+
+In these three cases, and only in them, the body asks the dictionary whether the method wants a copy, and gives the wrapper a pointer to that.
+
+```pseudo | The receiver x for a method that is called later. k is the word that says what the method takes, or none.
+ownReceiver(r, pos, x, k):
+    if k = none or
+            x.typ is not Pointer:
+        return x
+    p <- value(CONVNOP(pos: pos, typ:
+        symbol("unsafe",
+        "Pointer").def.typ, x: x))
+    c <- typeNode(CALL(pos: pos,
+        fun: symbol("go.runtime",
+        "ownReceiver").def,
+        args: [dictionaryWord(r, pos,
+        k), p], isDDD: false),
+        [Statement, Value])
+    return value(CONVNOP(pos: pos,
+        typ: x.typ, x: c))
+
+mayWrite(n):
+    return any(m is CALL, CALLFUNC,
+        CALLINTER, CALLMETH, APPEND,
+        COPY, CLEAR, DELETE, RECV,
+        RECOVER, AS, AS2, ASOP
+        for m in nodesBelow(n))
+```
+
+`runtime.ownReceiver(e, x)` is `x` if `e` is 0. Else `e` is the descriptor of an `E`: it allocates one, copies `*x` into it and returns its address. For a null pointer it stops the program, as the load would. `r.receiver` is the word of the method that `methodRef` has read last. A shape that is no pointer needs none of this, since the value itself is what is passed or kept.
 
 ## Methods and functions as values
 
@@ -331,6 +369,7 @@ unplaced(list):
 - The value `x.area` of an interface that is `nil` must fail where it is written, and not later where it is called. `CHECKNIL` reads the table of `x` for that. It is the second in `kept`, `i = 1`, that is a receiver.
 - The parameters are `unplaced`: they get the position that no line of the program has.
 - Where the arguments are known, as in `main`, `b.offer` needs no closure of this kind. It becomes an ordinary [`METHVALUE`](../wrappers/methods.md#a-method-as-a-value) of the method `(*Best[main.Point]).offer`, which is the door. It looks for its method in the type of the receiver. If that is the result of a call, say `best<Point>().offer`, the function that was called is the shared one, and its result has shapes in its type. The front end knows this and puts [`exprReshape`](../reading/expressions.md#conversions) around the call, which gives it the real type back. A method with parameters of its own always takes the closure.
-- In a [single instance](single.md), `x.area` with an `x` of the type `T` is a `METHVALUE` too. If `T` is `*Point`, the method wants a `Point`, and `itsReceiver` loads it. Everywhere else the front end has written the load.
+- In a shared body, `x.area` with an `x` of the type `T` is `curried` as well, with the receiver that `ownReceiver` gives.
+- In a [single instance](single.md) it is a `METHVALUE`. If `T` is `*Point`, the method wants a `Point`, and `itsReceiver` loads it. Everywhere else the front end has written the load.
 
 **What goes wrong otherwise.** If the dictionary is passed before the receiver, a method works for no type and shows it at once. Harder to find: a mention in a shared body that asks for the door of an instance of shapes. There is none, and the dictionary of such an instance would have words with shapes in them, so let `dictionaryName` stop when an argument has a shape. That check costs nothing, and finds nearly every mistake on this page.
