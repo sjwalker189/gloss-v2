@@ -64,7 +64,7 @@ A part that is missing, as the `T` of `*` in a broken program, is `Invalid`. The
 
 `Option` here is the prelude's own, and not whatever the name `Option` means in the file. In the prelude itself it is the one of the package.
 
-Each type that is worked out is also noted for its node, in [[the table that later stages read => 2.18]].
+Each type that is worked out is also noted for its node, in [[the table that later stages read => 2.18]], and [looked at once more](#a-constraint-is-no-value-s-type) at the end.
 
 ## Names
 
@@ -201,6 +201,8 @@ findType(t, s):
         say notPubIn at w
     else if o's name is not w:
         say spelled at w
+    if toolchains(w, p):
+        say toolchainName at w
     return o
 
 unknown(t):
@@ -217,7 +219,7 @@ unknown(t):
         say undefined at last
 ```
 
-`universeWins` is [[a procedure of the same chapter => 2.2]]: it says yes for a `pub fn` or an overloaded name of the package that is called like a type of the language, such as `pub fn int`. Which packages have `nil` pointers [follows from their paths](../ref/path-rules.md#kinds-of-packages); no program has. `unsafe` has one type, `Pointer`, and what it gives is the record that `rawptr` has in the file. With `import std.unsafe as u;`, `u.Pointer` is taken without a word, and so is `unsafe.pointer`. "Withheld" are `uintptr`, the names for complex numbers and `new`, but for the prelude and `gloss/sys`, and `uintptr` is not if a file of the package imports `std.unsafe`. "Not generic" asks for the declaration, if `o` has not been worked out: a type with a `<` after its name is generic. After `say notPubIn` the object is used all the same, so there is one message and not two.
+`toolchains` is [a question of the page on imports](names.md#when-two-imports-have-one-name). `universeWins` is [[a procedure of the same chapter => 2.2]]: it says yes for a `pub fn` or an overloaded name of the package that is called like a type of the language, such as `pub fn int`. Which packages have `nil` pointers [follows from their paths](../ref/path-rules.md#kinds-of-packages); no program has. `unsafe` has one type, `Pointer`, and what it gives is the record that `rawptr` has in the file. With `import std.unsafe as u;`, `u.Pointer` is taken without a word, and so is `unsafe.pointer`. "Withheld" are `uintptr`, the names for complex numbers and `new`, but for the prelude and `gloss/sys`, and `uintptr` is not if a file of the package imports `std.unsafe`. "Not generic" asks for the declaration, if `o` has not been worked out: a type with a `<` after its name is generic. After `say notPubIn` the object is used all the same, so there is one message and not two.
 
 The names of the language are [in a table](../ref/predeclared.md), and those that are no types, such as `len`, are found here like any other: `len is not a type`. A type of another package has one spelling only, but a function, a constant and a variable have two in the export data. So `math.pi` is found here, gives `spelled`, and then `pi is not a type`.
 
@@ -397,6 +399,42 @@ results(t, s):
 A default value belongs to a declared function, because [[the call has to find it => 2.11]]. A function type is only a form that many functions have, and each would have another value.
 
 `(int, string)` after the parameters is a list of two results, and in any other place a tuple. Only results have names. `fn(int) (a: int, b: int) | nil` is a function that returns a union, so its `(a: int, b: int)` is a tuple, and [an error](../ref/diagnostics.md) for the names.
+
+## A constraint is no value's type
+
+`interface Number { ~int | ~f64; }` says what a type parameter may stand for. No value has it as its type. What an interface lists is known when all types have been worked out, so the question is asked last, for every type that has been written.
+
+```pseudo | typeOf notes each node t that it is called with, and its result. mayLimit(t) is called for the constraint of a type parameter, for what an interface embeds, and for the type after the name in type A = T and type A T.
+constraintUses():
+    for each noted t, with its type u:
+        if limits(u), and t may not limit:
+            say constraintUsed at t
+
+mayLimit(t):
+    note that t may limit
+    if t is a union, or a type in
+            parentheses:
+        mayLimit(m) for each part m of t
+
+limits(u):
+    i <- underlying(u)
+    if u is a type parameter, or
+            i is no interface: return no
+    return i lists types,
+        or i is comparable,
+        or i embeds a type that is no
+            interface, or one e with
+            limits(e)
+```
+
+`~int` as the type of a parameter is an interface with a list too, and gets the same message. A type argument is a use as a type, as in `List<Number>`.
+
+{{check resolvepage-gives}}
+| A package | What is said |
+| --- | --- |
+| `interface Num { ~int; ~f64 } fn f<T Num>(a: T) {} fn g(a: Num) {}` | `Num is a constraint, and no value's type: it says what a type parameter may stand for, <T Num>` |
+| `fn f(a: List<comparable>) {}` | `comparable is a constraint, and no value's type: it says what a type parameter may stand for, <T comparable>` |
+| `interface Num { ~int } type Other = Num; interface More { Num }` | accepted |
 
 ## How to test your own
 

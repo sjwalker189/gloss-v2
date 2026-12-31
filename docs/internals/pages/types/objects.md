@@ -115,13 +115,14 @@ A package is no object, for the name in a program is the import's. Two files can
 | `declaredFieldNames` | the names of those fields in the export data |
 | `open` | the types marked `@open`, which may gain fields or variants in a later version |
 | `opaque` | the opaque types, whose values only this package makes |
+| `cores` | of a package that was read, the types that are declared from the prelude's `Option` or `Result`, with that name |
 | `deprecated` | for each name marked `@deprecated` what to use in its place |
 
 The name of a package that is checked from its source comes from the first of these that is there: the `package` clause of a file, in the order of the files; `main`, if a file declares a function `main`; the last part of the path, with `_` in place of `-`.
 
 The fields from `private` on are side tables, and there are two sorts.
 
-- `open`, `opaque` and `deprecated` hold what a declaration says about itself and the records have no field for. They are filled when the package is checked, and when it is read as an import.
+- `open`, `opaque`, `cores` and `deprecated` hold what a declaration says about itself and the records have no field for. They are filled when the package is checked, and when it is read as an import.
 - The others exist because the [[export data]] marks what is `pub` by a capital letter and so spells many names in another way than the program. They are filled only for a package that is read as an import, and serve to undo that. The chapter on [[the importer => 3.4]] has the rules, and how the keys of these tables are written. If the format of your export data has a field for `pub`, you need none of them.
 
 ## What to leave out at first

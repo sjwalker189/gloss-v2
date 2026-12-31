@@ -31,7 +31,7 @@ The language asks for a promise instead: on every way through the function `r` i
 ```pseudo | Whether a local of the type t, declared without a value, has to be assigned first.
 needsValue(t):
     u <- under(t)
-    return isResult(t)
+    return preludeKind(t) = "Result"
         or not param(t) and u is Union
             and not u.hasNil
 ```
@@ -111,7 +111,8 @@ lookIn(n, set, f):
             append v to f.told
             what <- "a union variable"
                 + " without nil"
-            if isResult(v.typ):
+            if preludeKind(v.typ)
+                    = "Result":
                 what <- "a Result"
                     + " variable"
             error(t, "no value yet",

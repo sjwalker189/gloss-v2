@@ -216,7 +216,7 @@ noDots(a):
 alike(a, u):
     x <- peek(a.value, none)
     return x /= none
-        and identical(under(x), u)
+        and sameButTags(under(x), u)
         and assignable(x,
             u.fields[0].typ) /= ok
 
