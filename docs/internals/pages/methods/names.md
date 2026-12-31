@@ -16,7 +16,7 @@ The names of declarations:
 {{check info-names}}
 | What | A file | In defs | In uses | In neither |
 | --- | --- | --- | --- | --- |
-| a declaration of the package. `init` has an entry each time. `_` has none | `struct P {} enum E { A } type T = P; const C = 1; var v = C; var _ = C; fn init() {} fn f() {}` | `P`, `E`, `T`, `C`, `v`, `init`, `f` | `C` | `A`, `P`, `_` |
+| a declaration of the package. `init` has an entry each time. `_` has none, in an `impl` block neither | `struct P {} enum E { A } type T = P; const C = 1; var v = C; var _ = C; fn init() {} fn f() {}` | `P`, `E`, `T`, `C`, `v`, `init`, `f` | `C` | `A`, `P`, `_` |
 | a set of functions, but not its members | `fn a(x: int) {} fn b(x: string) {} fn set = { a, b }` | `a`, `b`, `x`, `set` | | `int`, `string`, `a`, `b` |
 | a static function and an extension method. Own methods and those of an interface have none, but the parameters of all four have one | `struct P {} impl P { fn s(a: int) {} fn m(self, b: int) {} } impl int { fn e(self, c: int) {} } interface I { fn i(self, d: int); }` | `P`, `s`, `a`, `b`, `e`, `c`, `I`, `d` | | `int`, `P`, `m`, `i` |
 | a parameter of a function, also `_` and that of an `fn` literal. **A parameter of an arrow function has none**, and neither has one of a function type, of a variant, or a result with a name | `enum E { A(p: int) } fn f(_: int, g: fn(q: int)) (r: int) { val h = fn(s: int) {}; val k = (t: int) => {}; h(1); k(1); 1 }` | `E`, `f`, `_`, `g`, `h`, `s`, `k` | `h`, `k` | `A`, `p`, `int`, `q`, `r`, `t` |

@@ -56,6 +56,8 @@ An interface that has a type parameter, `Source<T>`, passes it on: the function 
 
 The function belongs to the package of the interface, and is `pub` whether or not the interface is. Its parameters are the records of the interface's method.
 
+A method named `_` is not in `i.methods`, and gets no function. Nor does any method of an `interface _ {}`. A body that such a method has is checked, with `S` and `self` as above.
+
 An interface that declares two methods of one name is in error, "duplicate method a", and only the first is in `i.methods`. "The first" in `defaults` is for this case: a body of the second then gets the signature of the first.
 
 ## What impl I for T adds
