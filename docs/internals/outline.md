@@ -701,7 +701,7 @@ Dead code with statement marks kept, one value for each constant base, splitting
 *After:* 4.3  
 *Sources:* `compiler/lib/backend/ssa/{deadcode,zcse,critical,numberlines,copyelim,shortcircuit,fuse,fuse_comparisons,trim}.gl`
 
-**4.13 Taking aggregates apart** (required, L, 1 page)  
+**4.13 Taking aggregates apart** (required, L, 3 pages)  
 Structs, calls, strings, lists and interfaces turned into single words; arguments into registers and stack; selectors moved beside what makes them.  
 *Test:* No aggregate is left before lowering; "expand calls" dumps.  
 *After:* 4.1, 4.6  

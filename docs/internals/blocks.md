@@ -328,6 +328,11 @@ is held to is in the last column.
 | `build-state` | check | the names that the steps share, by the first column | the names that the reader of the steps knows |
 | `build-words` | check | the words of a tree in text form | `running/build/tree.gl`, which writes them |
 | `buildtree` | stage | `{{dump buildtree FUNC}}`: the tree that SSA is built of, in the form of build/text | `running/build/record.gl`, which is the compiler with that one addition |
+| `parts-needed` | check | how rules begin, that every function needs to come through the lowering | the steps of 4.13 with these rules only: each function is lowered, and without any one of them some is not |
+| `parts-often` | check | how often rules were applied, how they begin, and what they do | `measured/parts.txt` |
+| `parts-pieces` | check | a kind of type, what makes a value of it, and what selects its pieces | the steps of the page |
+| `parts-topics` | check | a topic, its operations, and three counts of its rules | the text of the rules, each in one row, and `measured/parts.txt` |
+| `parts-words` | check | the words of a function in text form | `running/parts/hook.gl`, which writes them |
 | `phis-kinds` | check | a pass, and the changes of blocks that it asks for, in their order | the source |
 | `phis-shapes` | check | the shapes of blocks in which other phis can be repaired, as conditions in words | the steps of the page, on the made functions of `running/phis-cases.txt` |
 | `phis-words` | check | the operations of a list; `poor`, `nomark` or `divides` says which | the source |
