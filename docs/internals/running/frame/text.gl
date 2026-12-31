@@ -1,0 +1,187 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// A function of the compiler as text, in the form that gen/frametext.gl
+// describes, at the two places where chapter 4.21 begins. The first is in the
+// middle of a pass: the register allocator has chosen the registers and placed
+// the spills, and asks for slots. The second is behind the last pass.
+
+import std.fmt;
+import std.text;
+import std.unsafe;
+
+import std.cmd.glossc.backend.base;
+import std.cmd.glossc.backend.ir;
+import std.cmd.glossc.backend.ssa;
+import std.cmd.glossc.backend.types;
+import std.cmd.glossc.internal.src;
+
+struct Pass {
+	name: string,
+	run: fn(*ssa.Func),
+	required: bool,
+	disabled: bool,
+	time: bool,
+	mem: bool,
+	stats: int,
+	debug: int,
+	test: int,
+	dump: Map<string, bool>,
+}
+
+@linkname("cmd/glossc/backend/ssa.passes")
+var passes: Array<Pass, 59>;
+
+fn passNamed(name: string) *Pass {
+	val i = rangeOf(0, len(passes)).find(i => passes[i].name == name).expect("there is no pass " + name);
+	return &passes[i];
+}
+
+struct Writer {
+	types: List<*types.Type>, // t1 is the first
+	names: List<*ir.Name>, // n1 is the first
+	own: int, // how many of these the function has in its list
+	apart: string, // types that are the same in one way and not in another
+}
+
+fn writerOf(f: *ssa.Func, fn_: *ir.Func) *Writer {
+	val w = &Writer(types: [], names: [], own: len(fn_.dcl), apart: "");
+	for n in fn_.dcl { w.names.push(n); }
+	return w;
+}
+
+impl Writer {
+	// type_ gives a type its number. Two records of one type have the same.
+	fn type_(&self, t: *types.Type) string {
+		for i, x in self.types {
+			val same = x.compare(t) == types.cmPeq;
+			if same != (x.linkString() == t.linkString()) {
+				self.apart = x.linkString() + " and " + t.linkString();
+			}
+			if same { return `t${i + 1}`; }
+		}
+		self.types.push(t);
+		return `t${len(self.types)}`;
+	}
+
+	fn name(&self, n: *ir.Name) string {
+		for i, x in self.names {
+			if x == n { return `n${i + 1}`; }
+		}
+		self.names.push(n);
+		return `n${len(self.names)}`;
+	}
+
+	fn slot(&self, s: ssa.LocalSlot) string { return `${self.name(s.n)}+${s.off}`; }
+
+	fn home(&self, f: *ssa.Func, v: *ssa.Value) string {
+		if int(v.ID) >= len(f.regAlloc) || f.regAlloc[v.ID] == nil { return "-"; }
+		if val s, ok = f.regAlloc[v.ID].(ssa.LocalSlot); ok { return self.slot(s) + ":" + self.type_(s.Type); }
+		return "reg";
+	}
+
+	fn blocks(&self, f: *ssa.Func) string {
+		val out = &text.Builder();
+		for b in f.blocks {
+			out.add(`b${b.ID} ${b.kind.string()}`);
+			for c in b.controlValues() { out.add(` v${c.ID}`); }
+			out.add(" ->");
+			for e in b.succs { out.add(` b${e.block().ID}.${e.index()}`); }
+			out.add("\n");
+			for v in b.values {
+				var aux = "-";
+				if val n, ok = v.aux.(*ir.Name); ok { aux = self.name(n); }
+				if val n, ok = v.aux.(*ssa.AuxNameOffset); ok { aux = `${self.name(n.name)}+${n.offset}`; }
+				out.add(`  v${v.ID} ${v.op.string()} ${self.type_(v.Type)} ${place(v.pos)} ${v.auxInt} ${aux} ${self.home(f, v)}`);
+				for a in v.args { out.add(` v${a.ID}`); }
+				out.add("\n");
+			}
+		}
+		return out.string();
+	}
+
+	// named are the values of each variable, or part of one, in the order in
+	// which the function has them.
+	fn named(&self, f: *ssa.Func) string {
+		val out = &text.Builder();
+		for s in f.names {
+			out.add(`name ${self.slot(*s)}:${self.type_(s.Type)}`);
+			for v in f.namedValues[*s] { out.add(` v${v.ID}`); }
+			out.add("\n");
+		}
+		return out.string();
+	}
+
+	fn vars(&self) string {
+		val out = &text.Builder();
+		for i, n in self.names {
+			val class = match n.class {
+				ir.pparam => "param",
+				ir.pparamout => "result",
+				ir.pauto => "auto",
+				_ => "other",
+			};
+			out.add(`var n${i + 1} ${n.sym().name} ${class} ${self.type_(n.Type())} ${n.frameOffset()} ${place(n.pos())}`);
+			for w in [("inregs", n.isOutputParamInRegisters()), ("addrtaken", n.addrtaken()), ("unmergeable", n.nonMergeable()), ("deferslot", n.openDeferSlot()), ("zeroed", n.needzero()), ("absent", i >= self.own)] {
+				if w.1 { out.add(" " + w.0); }
+			}
+			out.add("\n");
+		}
+		return out.string();
+	}
+
+	fn typeLines(&self) string {
+		val out = &text.Builder();
+		for var i = 0; i < len(self.types); i++ {
+			val t = self.types[i];
+			val kind = if t.isMemory() { "memory" } else if t.isFlags() { "flags" } else if t.isVoid() { "void" } else if t.isTuple() || t.isResults() { "tuple" } else { "plain" };
+			val plain = kind == "plain";
+			out.add(`type t${i + 1} ${kind} ${if plain { t.size() } else { 0 }} ${if plain { t.alignment() } else { 0 }}${if plain && t.hasPointers() { " pointers" } else { "" }}${if plain && isFat(t) { " fat" } else { "" }} | ${t.linkString()}` + "\n");
+		}
+		return out.string();
+	}
+
+	// whole is the function, with what a step has said of it before.
+	fn whole(&self, f: *ssa.Func, more: string) string {
+		val blocks = self.blocks(f);
+		val named = self.named(f);
+		val vars = self.vars();
+		return `machine ${base.ctxt.arch.name}` + "\n" + if base.flag.n == 0 { "optimize\n" } else { "" } + self.typeLines() + vars + named + more + blocks;
+	}
+}
+
+@linkname("cmd/glossc/backend/liveness.isfat")
+fn isFat(t: *types.Type) bool;
+
+struct OnePlace { file: i32, place: u32 }
+
+fn place(p: src.XPos) string { return `${p.fileIndex()}.${u32(p.Lico)}`; }
+
+// The beginning of the compiler's record of a function.
+struct FuncStart { config: rawptr, cache: rawptr, front: ssa.Frontend, pass: ?*Pass }
+
+fn startOf(f: *ssa.Func) *FuncStart {
+	unsafe {
+		return (*FuncStart)(rawptr(f));
+	}
+}
+
+// frameOf is what the layout of the frame has made of the variables: their
+// order, with the offsets of those that are in the frame, those that are not
+// used, and the sizes.
+fn frameOf(w: *Writer, fn_: *ir.Func, size: i64, pointers: i64, align: i64) string {
+	val out = &text.Builder();
+	for n in fn_.dcl {
+		val inside = n.class == ir.pauto || n.class == ir.pparamout && n.isOutputParamInRegisters();
+		out.add(`place ${w.name(n)}${if inside { ` ${n.frameOffset()}` } else { "" }}` + "\n");
+	}
+	val more = fn_.debugInfo.(*ssa.FuncDebug).optDcl;
+	if len(more) > 0 {
+		out.add("unused" + text.join(more.map(n => " " + w.name(n)), "") + "\n");
+	}
+	out.add(`locals ${size} pointers ${pointers} align ${align}` + "\n");
+	return out.string();
+}

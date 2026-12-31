@@ -1,0 +1,320 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Chapter 4.21: places on the stack for values and variables, and the frame.
+// The pseudocode of its pages is one program, in the notation of chapter 4.8.
+// It is run on functions as the compiler had them at two places (frametext.gl),
+// and what it finds has to be what the compiler has found. The functions are
+// those of a few programs and packages, which running/frame/record.gl writes
+// down, and the made ones of running/frame/made.txt, which
+// running/frame/oracle.gl gives to the compiler's own steps.
+
+import std.fs;
+import std.sync;
+import std.text;
+
+fn init() {
+	areas.push(Area(
+		name: "frame",
+		checks: {"frame-facts": frameFactsSaid, "frame-places": framePlaces, "frame-state": frameState},
+		whole: [Whole(name: "places on the stack and frames, by the pages and by the compiler", slow: true, run: frameCompared)],
+	));
+}
+
+const frameSteps = [("slots", "slots"), ("frame", "layout")];
+
+// frameFacts are the facts of operations that the steps ask for, with the
+// flags of the operation table that they are made of.
+const frameFacts = [("address", "symEffect=addr"), ("throughArg0", "addrSinkArg0"), ("throughArg1", "addrSinkArg1")];
+
+const frameNotation = BuildreadNotation(given: ["fn"], named: [], builtins: [("len", 1), ("text", 1), ("empty", 0), ("upto", 2), ("downto", 2), ("max", 2), ("compare", 2), ("sortBy", 2)]);
+
+const frameKept = keep<Result<string, string>>();
+
+// frameProbe is one of the two programs of running/frame, compiled for this
+// machine: the recorder is glossc with one addition, and has its front.
+fn frameProbe(lab: *Lab, name: string) Result<string, string> {
+	return frameKept.get("probe " + name, () => {
+		val list = lab.command(lab.root, lab.host, "gloss", "list", "-deps", "-export", "-f", "{{if .Export}}packagefile {{.ImportPath}}={{.Export}}{{end}}", "cmd/glossc").run().mapErr(e => "the compiler's packages: " + failure(e))?;
+		val dir = fs.join(lab.dir, "frame-" + name);
+		fs.mkdir(dir).mapErr(e => e.error())?;
+		fs.write(fs.join(dir, "importcfg"), list.stdout).mapErr(e => e.error())?;
+		val shared = if lab.host.startsWith("darwin") { ["-shared"] } else { [] };
+		val pie = if lab.host.startsWith("darwin") { ["-buildmode=pie"] } else { [] };
+		val src = fs.join(lab.root, "docs/internals/running/frame");
+		val front = if name == "record" { [fs.join(lab.root, "compiler/bin/glossc/front.gl")] } else { [] };
+		lab.command(dir, lab.host, fs.join(lab.tools, "glossc"), "-p", "main", ...shared, "-importcfg", "importcfg", "-pack", "-o", "probe.a", fs.join(src, name + ".gl"), fs.join(src, "text.gl"), ...front).mergeOutput().run().mapErr(e => `compiling running/frame/${name}.gl: ` + failure(e))?;
+		// (The steps are private to their packages, and taken by their names.)
+		lab.command(dir, lab.host, fs.join(lab.tools, "glosslink"), ...pie, "-checklinkname=0", "-importcfg", "importcfg", "-o", "probe", "probe.a").mergeOutput().run().mapErr(e => `linking running/frame/${name}.gl: ` + failure(e))?;
+		return Ok(fs.join(dir, "probe"));
+	});
+}
+
+// A FrameCase is a function, and what the compiler has made of it.
+struct FrameCase {
+	step: string,
+	name: string,
+	given: string,
+	want: string,
+}
+
+// frameCases cuts a text into its cases.
+fn frameCases(all: string) List<(string, string, string)> {
+	return ("\n" + all).split("\n=== ").skip(1).map(c => {
+		val head, body = c.cut("\n").unwrap((c, ""));
+		val step, name = head.cut(": ").unwrap((head, ""));
+		(step, name, body.trimEnd() + "\n")
+	}).collect();
+}
+
+// frameRecorded are the cases of a program of running/ or of a package.
+fn frameRecorded(lab: *Lab, of: string, machine: string, plain: bool) Result<List<FrameCase>, string> {
+	var dir, path, files = "", "main", [fs.base(of)];
+	var more: List<string> = if plain { ["-N", "-l"] } else { [] };
+	if of.endsWith(".gl") {
+		dir = lab.place(of)?;
+		more.push("-importcfg", lab.imports(of, machine)?);
+	} else {
+		// (This compiles it once, which makes the files it needs.)
+		_ = lab.compilePackage(of, machine, [], [])?;
+		val name, from, names, asm = lab.packageOf(of, machine)?;
+		path = name;
+		dir = fs.join(lab.dir, "package-" + path.replace("/", "-") + "." + machine.replace("/", "."));
+		more.push("-importcfg", "importcfg", "-std", "-nolocalimports");
+		if len(asm) > 0 {
+			more.push("-symabis", "symabis");
+		}
+		files = names.map(f => fs.join(from, f)).collect();
+	}
+	val osName, arch = machine.cut("/").unwrap((machine, ""));
+	val said = runnerCommand(frameProbe(lab, "record")?, "-p", path, "-c=1", ...more, "-o", `frame-${arch}-${plain}.a`, ...files).dir(dir).unsetEnv(...settings).env("GLOSS_OS", osName).env("GLOSS_ARCH", arch).env("FRAME_PLAIN", if plain { "1" } else { "" }).env("TMPDIR", lab.dir).input("").run().mapErr(e => `the recorder, for ${of}: ` + failure(e))?;
+	return Ok(frameCases(said.stdout).map(c => {
+		val given, want = c.2.cut("---\n").unwrap((c.2, ""));
+		FrameCase(step: c.0, name: c.1, given: given, want: want)
+	}).collect());
+}
+
+// frameMade are the made cases, with what the compiler's steps make of them.
+fn frameMade(lab: *Lab) Result<List<FrameCase>, string> {
+	var out: List<FrameCase> = [];
+	for file in ["made.txt", "made-amd64.txt"] {
+		val src = sourceOf(lab.root, "docs/internals/running/frame/" + file)?;
+		val said = runnerCommand(frameProbe(lab, "oracle")?).dir(lab.dir).unsetEnv(...settings).input(src).run().mapErr(e => "running/frame/oracle.gl: " + failure(e))?;
+		val asked, answers = frameCases(src), frameCases(said.stdout);
+		if len(asked) != len(answers) {
+			return Err(`running/frame/oracle.gl answers ${len(answers)} of ${len(asked)} cases`);
+		}
+		for i, c in asked {
+			if answers[i].2.startsWith("stops: ") {
+				return Err(`running/frame/${file}: ${c.1}: the compiler ${answers[i].2}`);
+			}
+			out.push(FrameCase(step: c.0, name: "made " + c.1, given: c.2, want: answers[i].2));
+		}
+	}
+	return Ok(out);
+}
+
+// framePieces is the pseudocode of the pages.
+fn framePieces(s: *Site) List<BuildreadPiece> {
+	var out: List<BuildreadPiece> = [];
+	for p in s.pages.filter(p => p.file.startsWith("frame/")) {
+		var all = "";
+		for b in p.blocks {
+			if val Fence(info, body) = b {
+				if info.startsWith("pseudo") {
+					all += "\n" + body.trimEnd() + "\n";
+				}
+			}
+		}
+		if all != "" {
+			out.push(BuildreadPiece(page: p.file, body: all));
+		}
+	}
+	return out;
+}
+
+const frameRead = keep<Result<*BuildreadProgram, string>>();
+
+fn frameProgram(s: *Site) Result<*BuildreadProgram, string> { return frameRead.get("", () => buildread(framePieces(s), frameNotation)); }
+
+// frameTable is what the steps know of the operations of a machine.
+fn frameTable(root: string, machine: string) Result<BuildrunVal, string> {
+	val t = &BuildrunTable(keys: [], vals: [], at: {});
+	for name, e in (ssatextOps(root, machine.toUpper())?).of {
+		t.put(BuildrunVal.Text(name), buildrunItems(frameFacts.filter(f => e.flags.contains(f.1)).map(f => BuildrunVal.Text(f.0)).collect()));
+	}
+	return Ok(BuildrunVal.Table(t));
+}
+
+// frameExtra are the two functions that these pages add to the notation.
+fn frameExtra(run: *BuildRun, name: string, a: List<BuildrunVal>) ?BuildrunVal {
+	if name == "compare" {
+		return Some(BuildrunVal.Num(i64(text.compare(run.str(a[0]), run.str(a[1])))));
+	}
+	if name == "sortBy" {
+		val first = (x: BuildrunVal, y: BuildrunVal) => buildrunYes(run.callNamed(run.str(a[1]), [x, y]));
+		return Some(buildrunItems([...run.items(a[0])].sortedBy((x, y) => if first(x, y) { -1 } else if first(y, x) { 1 } else { 0 })));
+	}
+	return None;
+}
+
+// frameOne runs the steps on a function, and says what is wrong.
+fn frameOne(p: *BuildreadProgram, c: FrameCase, facts: BuildrunVal, what: string) (List<string>, *BuildRun) {
+	val run = buildrun(p);
+	run.extra = Some((name, a) => frameExtra(run, name, a));
+	val t = frametextRead(run, c.given, facts);
+	if run.wrong == "" {
+		_ = run.callNamed(frameSteps.find(x => x.0 == c.step).map(x => x.1).unwrap(""), []);
+	}
+	// (What stands in the text only for whom it helps to find a mistake.)
+	val real = (l: string) => !(l.startsWith("live ") || !c.name.startsWith("made ") && (l.startsWith("new ") || l.startsWith("share ")));
+	val got = if run.wrong != "" { "" } else if c.step == "slots" { t.slots() } else { t.frame() };
+	val said = if run.wrong != "" { ["stops: " + run.wrong] } else { got.trimEnd().split("\n").filter(real).collect() };
+	return (buildliveDiffer(`${c.step}: ${c.name} of ${what}`, said, c.want.trimEnd().split("\n").filter(real).collect()), run);
+}
+
+fn frameCompared(s: *Site) Result<List<string>, string> {
+	val p = frameProgram(s)?;
+	val asked = [
+		("running/main.gl", "linux/arm64", false), ("running/main.gl", "linux/amd64", false), ("running/main.gl", "linux/arm64", true),
+		("running/frame.gl", "linux/arm64", false), ("running/frame.gl", "linux/amd64", false), ("running/frame.gl", "linux/arm64", true),
+		("running/regalloc.gl", "linux/arm64", false), ("running/regalloc.gl", "linux/amd64", false),
+		("gloss/std/internal/strconv", "linux/arm64", false), ("gloss/std/text", "linux/arm64", false), ("gloss/std/fmt", "linux/amd64", false),
+	];
+	val real = sync.mapAll(asked, a => frameRecorded(s.lab, a.0, a.1, a.2))?;
+	val arm, amd = frameTable(s.root, "arm64")?, frameTable(s.root, "amd64")?;
+	val factsOf = (given: string) => if given.contains("machine arm64\n") { arm } else { amd };
+	var jobs: List<(string, FrameCase, BuildrunVal)> = (frameMade(s.lab)?).map(c => ("running/frame", c, factsOf(c.given))).collect();
+	for i, a in asked {
+		if len(real[i]) < 4 {
+			return Ok([`the recorder wrote ${len(real[i])} cases of ${a.0} for ${a.1}`]);
+		}
+		for c in real[i] {
+			jobs.push((`${a.0} for ${a.1}`, c, factsOf(c.given)));
+		}
+	}
+	// The runs share the program, so it has to know every field before them.
+	for m in regexOf(`"(\w+)"`).findAll(sourceOf(s.root, "docs/internals/gen/frametext.gl")?) {
+		_ = p.field(m.groupAt(1).unwrap(""));
+	}
+	// A run for each job would hold much, so only its counts are kept.
+	val yes = sync.guard(p.ids.map(_ => 0).collect());
+	val out = sync.mapAll(jobs, j => {
+		val wrong, run = frameOne(p, j.1, j.2, j.0);
+		yes.change(l => {
+			for i, n in run.yes {
+				(*l)[i] += n;
+			}
+		});
+		return Ok<List<string>, string>(wrong);
+	})?;
+	var wrong = out.flatMap(l => l).collect();
+	if len(wrong) == 0 {
+		val ran = yes.read(l => l);
+		wrong = enumerate(p.ids).filter(x => ran[x.0] == 0).map(x => `no function comes to: ${x.1}`).collect();
+	}
+	s.notes.push(`frame: ${len(jobs)} functions, each for its slots or for its frame`);
+	val some = wrong[:min(len(wrong), 12)].concat();
+	return Ok(if len(some) == len(wrong) { some } else { some.concat([`and ${len(wrong) - len(some)} more of them`]) });
+}
+
+// {{check frame-facts}}: the facts of an operation that the steps ask for, and
+// the flags of the operation table that say so.
+fn frameFactsSaid(s: *Site, t: Checked) Result<List<string>, string> {
+	var asked: List<string> = [];
+	for p in framePieces(s) {
+		for m in regexOf(`has\(\w+, "(\w+)"\)`).findAll(p.body.replace("\n", " ")) {
+			val f = m.groupAt(1).unwrap("");
+			if !asked.contains(f) {
+				asked.push(f);
+			}
+		}
+	}
+	// (The page with the table may be shown without the other.)
+	val said = t.table.rows.map(r => text.join(codeOf(r[0]), "") + " " + text.join(codeOf(r[1]), " ")).collect();
+	val want = t.table.rows.flatMap(r => codeOf(r[0])).map(f => f + " " + text.join(frameFacts.filter(x => x.0 == f).map(x => x.1), " ")).collect();
+	var wrong = differ("the facts of the operations", said, want);
+	for f in asked {
+		if frameFacts.all(x => x.0 != f) {
+			wrong.push(`a step asks for the fact ${f}, which is not given`);
+		}
+	}
+	return Ok(wrong);
+}
+
+// {{check frame-state}}: the fields of the records, by the first column: all
+// that a function comes with.
+fn frameState(s: *Site, t: Checked) Result<List<string>, string> {
+	var given, each: List<string> = [], [];
+	val src = (sourceOf(s.root, "docs/internals/gen/frametext.gl")?).cut("// slots is").unwrap(("", "")).0;
+	for m in regexOf(`put\([\w.\[\]]+, "(\w+)"`).findAll(src) {
+		val f = m.groupAt(1).unwrap("");
+		if !given.contains(f) && f != "absent" {
+			given.push(f);
+		}
+	}
+	for f in ["inregs", "addrtaken", "unmergeable", "deferslot", "zeroed"] {
+		given.push(f);
+	}
+	for f in t.table.rows.flatMap(r => codeOf(r[1])) {
+		if !each.contains(f) {
+			each.push(f);
+		}
+	}
+	var wrong = differ("the fields of the records", each.sortedBy(text.compare), given.sortedBy(text.compare));
+	// Each field that a step reads is there, or some step sets it.
+	val body = text.join(framePieces(s).map(p => p.body), "\n");
+	for m in regexOf(`\.([a-zA-Z]+)\b`).findAll(regexOf(`--.*|"[^"\n]*"`).replace(body, "")) {
+		val f = m.groupAt(1).unwrap("");
+		if !each.contains(f) && !body.contains("." + f + " <- ") && !body.contains(f + ": ") {
+			wrong.push(`a step reads the field ${f}, which nothing sets`);
+		}
+	}
+	return Ok(wrong);
+}
+
+// frameSeen are the places that the instructions of a function read and write
+// by a variable's name, with the distances from SP that are in their bytes.
+fn frameSeen(lab: *Lab, func: string, program: string, machine: string) Result<Map<string, int>, string> {
+	val ins, _ = instructionsOf(lab, Asked(stage: "asm", words: [func], machine: machine, program: program, of: "", plain: false), func)?;
+	val named = regexOf(`main\.([^\s,]+?)[-+]\d+\((?:SP|FP)\)`);
+	val out: Map<string, int> = {};
+	for x in ins {
+		if val Some(m) = named.find(x.text) {
+			val b = x.bytes.map(h => int.parse(s: h, base: 16).unwrap(0)).collect();
+			var at = -1;
+			if machine.endsWith("arm64") {
+				// A load or store of 8 bytes: the distance is in bits 21 to 10.
+				at = ((b[0] | b[1] << 8 | b[2] << 16 | b[3] << 24) >> 10 & 0xfff) * 8;
+			} else {
+				for var i = 0; i + 2 < len(b) && at < 0; i++ {
+					// ModRM with a distance of one byte, and SIB with SP alone.
+					if b[i] & 0xc7 == 0x44 && b[i + 1] == 0x24 {
+						at = b[i + 2];
+					}
+				}
+			}
+			val name = m.groupAt(1).unwrap("");
+			if out.get(name).unwrap(at) != at {
+				return Err(`${func} for ${machine} has ${name} at two places`);
+			}
+			out[name] = at;
+		}
+	}
+	return Ok(out);
+}
+
+// {{check frame-places}}: the variables of price in running/frame.gl, and their
+// distances from SP on the two machines: what the bytes of its instructions say.
+fn framePlaces(s: *Site, t: Checked) Result<List<string>, string> {
+	var wrong: List<string> = [];
+	for i, machine in ["linux/arm64", "linux/amd64"] {
+		val want = (frameSeen(s.lab, "price", "running/frame.gl", machine)?).entries().map(e => `${e.0} SP+${e.1}`).collect().sortedBy(text.compare);
+		val said = t.table.rows.map(r => text.join(codeOf(r[0]), "") + " " + text.join(codeOf(r[2 + i]), "")).collect().sortedBy(text.compare);
+		wrong.push(...differ(`the places of price for ${machine}`, said, want));
+	}
+	return Ok(wrong);
+}

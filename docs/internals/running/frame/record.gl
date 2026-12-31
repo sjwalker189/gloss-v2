@@ -1,0 +1,255 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The compiler, which also prints each function where chapter 4.21 begins, and
+// what became of it: the slots of the values, and the frame. It is compiled
+// with glossc's own front.gl, and has its command line.
+//
+// No pass begins where the slots are given. But the compiler complains to the
+// front end if the record that it uses for them is still in use. So this lends
+// it one that says so, and takes the complaint as the signal.
+
+import std.fmt;
+import std.os;
+import std.text;
+import std.unsafe;
+
+import std.cmd.glossc.backend.amd64;
+import std.cmd.glossc.backend.arm64;
+import std.cmd.glossc.backend.base;
+import std.cmd.glossc.backend.gc;
+import std.cmd.glossc.backend.ir;
+import std.cmd.glossc.backend.ssa;
+import std.cmd.glossc.backend.ssagen;
+import std.cmd.glossc.backend.types;
+import std.cmd.glossc.internal.obj;
+import std.cmd.glossc.internal.src;
+
+// The compiler's records for slots, which are private: ssa/stackalloc.gl and
+// the beginning of the one in ssa/cache.gl.
+struct UseBlock { b: ?*ssa.Block, liveout: bool }
+
+struct ValState {
+	typ: ?*types.Type,
+	spill: ?*ssa.Value,
+	needSlot: bool,
+	isArg: bool,
+	defBlock: ssa.ID,
+	useBlocks: List<UseBlock>,
+}
+
+struct SlotState {
+	f: ?*ssa.Func,
+	live: List<List<ssa.ID>>,
+	values: List<ValState>,
+	interfere: List<List<ssa.ID>>,
+	names: List<ssa.LocalSlot>,
+	counts: Array<i32, 6>,
+}
+
+struct CacheHead {
+	values: Array<ssa.Value, 2000>,
+	blocks: Array<ssa.Block, 200>,
+	locs: Array<ssa.Location, 2000>,
+	slots: ?*SlotState,
+}
+
+struct Front {
+	inner: ssa.Frontend,
+	signal: fn(),
+}
+
+impl Front {
+	pub fn stringData(self, s: string) *obj.LSym { return self.inner.stringData(s); }
+	pub fn splitSlot(self, parent: *ssa.LocalSlot, suffix: string, offset: i64, t: *types.Type) ssa.LocalSlot { return self.inner.splitSlot(parent, suffix, offset, t); }
+	pub fn syslook(self, s: string) *obj.LSym { return self.inner.syslook(s); }
+	pub fn useWriteBarrier(self) bool { return self.inner.useWriteBarrier(); }
+	pub fn func(self) *ir.Func { return self.inner.func(); }
+	pub fn logf(self, msg: string, args: ...any) { self.inner.logf(msg, args...); }
+	pub fn log(self) bool { return self.inner.log(); }
+	pub fn warnl(self, at: src.XPos, msg: string, args: ...any) { self.inner.warnl(at, msg, args...); }
+	pub fn debug_checknil(self) bool { return self.inner.debug_checknil(); }
+	pub fn fatalf(self, at: src.XPos, msg: string, args: ...any) {
+		if msg.startsWith("newStackAllocState called") {
+			self.signal();
+			return;
+		}
+		self.inner.fatalf(at, msg, args...);
+	}
+}
+
+fn hasHome(f: *ssa.Func, v: *ssa.Value) bool { return int(v.ID) < len(f.regAlloc) && f.regAlloc[v.ID] != nil; }
+
+// A Phi's way in and its argument, for the lines "stored".
+struct Before {
+	text: string,
+	blocks: List<ssa.ID>,
+	phis: Map<ssa.ID, List<(ssa.ID, ssa.ID)>>, // of a block: a way in, and the spill of the argument
+	kept: List<(ssa.ID, List<UseBlock>)>,
+	uses: Map<ssa.ID, List<ssa.ID>>, // of a spill: the blocks that read it, but for phis
+	homeless: List<(ssa.ID, *ssa.Value)>,
+}
+
+// slotsOf runs the register allocator, and gives the function as it is when the
+// slots are given, and the slot of each value then.
+fn slotsOf(f: *ssa.Func, run: fn(*ssa.Func)) (string, string) {
+	val start = startOf(f);
+	val inner = start.front;
+	val lent = &SlotState(f: Some(f), live: [], values: [], interfere: [], names: [], counts: Array<i32, 6>([0, 0, 0, 0, 0, 0]));
+	val w = writerOf(f, inner.func());
+	val at = &Before(text: "", blocks: [], phis: {}, kept: [], uses: {}, homeless: []);
+	start.front = Front(inner: inner, signal: () => {
+		start.front = inner;
+		for n in inner.func().dcl[len(w.names):] { w.names.push(n); }
+		w.own = len(w.names);
+		if w.apart != "" { panic("two types that are one, or one that is two: " + w.apart); }
+		at.text = w.whole(f, "SPILLS");
+		lent.values = make(List<ValState>, f.numValues());
+		val spill: Map<ssa.ID, ssa.ID> = {};
+		val count: Map<ssa.ID, int> = {};
+		for b in f.blocks {
+			at.blocks.push(b.ID);
+			for v in b.values {
+				for a in v.args { count[a.ID] = count.get(a.ID).unwrap(0) + 1; }
+				if !hasHome(f, v) { at.homeless.push((v.ID, v)); }
+				if v.op == ssa.opStoreReg {
+					spill[v.args[0].ID] = v.ID;
+					count[v.ID] = count.get(v.ID).unwrap(0) + 1;
+				}
+			}
+		}
+		for b in f.blocks {
+			for v in b.values {
+				if v.op == ssa.opPhi {
+					for i, a in v.args {
+						for s in [spill.get(a.ID).unwrap(0), a.ID] {
+							at.phis[b.ID] = at.phis.get(b.ID).unwrap([]).concat([(b.preds[i].block().ID, s)]);
+						}
+						if val Some(s) = spill.get(a.ID) { count[s] = count.get(s).unwrap(0) + 1; }
+					}
+				}
+				if !hasHome(f, v) && !v.Type.isMemory() && !v.Type.isVoid() && !v.Type.isFlags() {
+					// One use in the value's own block, which changes nothing, so
+					// that the compiler goes on in this list.
+					val room = make(List<UseBlock>, 2 * len(f.blocks) + 2 * count.get(v.ID).unwrap(0) + 8);
+					room[0] = UseBlock(b: Some(b), liveout: false);
+					lent.values[v.ID].useBlocks = room[:1];
+					at.kept.push((v.ID, room));
+				}
+			}
+		}
+	});
+	unsafe { (*CacheHead)(start.cache).slots = Some(lent); }
+	run(f);
+	start.front = inner;
+	if at.text == "" { panic("the slots of " + f.name + " were given without a signal"); }
+	// The lists have the ends of blocks where a value lives. Those that a phi
+	// behind such an end is the reason for are left out.
+	val ends: Map<ssa.ID, List<ssa.ID>> = {};
+	for k in at.kept {
+		var i = 1;
+		val list = k.1;
+		for b in at.blocks {
+			val here = (n: int) => n < len(list) && list[n].liveout && match list[n].b { Some(x) => x.ID == b, None => false };
+			val mine = at.phis.get(b).unwrap([]).filter(p => p.1 == k.0).collect();
+			if here(i) && !mine.any(p => p.0 == b) {
+				ends[b] = ends.get(b).unwrap([]).concat([k.0]);
+				i++;
+			}
+			for i < len(list) && match list[i].b { Some(x) => !list[i].liveout && x.ID == b || list[i].liveout && mine.any(p => p.0 == x.ID), None => false } { i++; }
+		}
+		if i < len(list) && list[i].b.isSome() { panic(`${f.name}: the uses of v${k.0} are not understood`); }
+	}
+	var spills = "";
+	for b in at.blocks {
+		if val Some(l) = ends.get(b) { spills += `stored b${b}` + text.join(l.map(v => ` v${v}`), "") + "\n"; }
+	}
+	var after = "";
+	for h in at.homeless {
+		if int(h.0) < len(f.regAlloc) {
+			if val s, ok = f.regAlloc[h.0].(ssa.LocalSlot); ok { after += `v${h.0} ${w.slot(s)}` + "\n"; }
+		}
+	}
+	return (at.text.replace("SPILLS", spills), after);
+}
+
+struct FnHead { curfn: *ir.Func, strings: rawptr, size: i64, pointers: i64, align: i64 }
+
+fn fnHead(f: *ssa.Func) *FnHead {
+	unsafe {
+		return (*Array<*FnHead, 2>)(rawptr(&startOf(f).front))[1];
+	}
+}
+
+fn main() {
+	frontEnd();
+	val asked = os.env("FRAME_FUNC").unwrap("");
+	val say = (what: string, name: string, before: string, after: string) => {
+		if asked == "" || asked == name {
+			fmt.println("=== " + what + ": " + name);
+			fmt.print(before);
+			fmt.println("---");
+			fmt.print(after);
+		}
+	};
+	val last = if os.env("FRAME_PLAIN").isSome() { "regalloc" } else { "trim" };
+	val frame = &Framed(w: None, before: "", after: "", name: "");
+	val slots = passNamed("regalloc");
+	val give = slots.run;
+	slots.run = fn(f: *ssa.Func) {
+		val before, after = slotsOf(f, give);
+		say("slots", f.name, before, after);
+		if last == "regalloc" { frame.keep(f); }
+	};
+	if last == "trim" {
+		val p = passNamed("trim");
+		val old = p.run;
+		p.run = fn(f: *ssa.Func) {
+			old(f);
+			frame.keep(f);
+		};
+	}
+	val arm = os.env("GLOSS_ARCH") == Some("arm64");
+	gc.main(fn(a: *ssagen.ArchInfo) {
+		if arm { arm64.init(a); } else { amd64.init(a); }
+		a.SSAMarkMoves = fn(s: *ssagen.State, b: *ssa.Block) { frame.look(b.Func); };
+		val pad = a.padFrame;
+		a.padFrame = fn(n: i64) i64 {
+			val to = if arm { pad(n) } else { n };
+			say("frame", frame.name, frame.before, frame.after + `args ${n - frame.size} frame ${to}` + "\n");
+			return to;
+		};
+	});
+	base.exit(0);
+}
+
+// The function whose frame is being laid out.
+struct Framed {
+	w: ?*Writer,
+	before: string,
+	after: string,
+	name: string,
+	size: i64 = 0,
+}
+
+impl Framed {
+	fn keep(&self, f: *ssa.Func) {
+		val w = writerOf(f, startOf(f).front.func());
+		self.before = w.whole(f, "");
+		self.w = Some(w);
+		self.name = f.name;
+		self.after = "";
+	}
+
+	fn look(&self, f: *ssa.Func) {
+		if val Some(w) = self.w {
+			val h = fnHead(f);
+			self.after = frameOf(w, h.curfn, h.size, h.pointers, h.align);
+			self.size = h.size;
+			self.w = None;
+		}
+	}
+}

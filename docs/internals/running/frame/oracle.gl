@@ -1,0 +1,409 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The compiler's own steps of chapter 4.21, on functions that are given as
+// text in the form of gen/frametext.gl. It reads cases
+//
+//	=== slots: any name
+//	the function
+//	=== frame: any name
+//	the function
+//
+// and writes each heading, and what the compiler makes of the function, or
+// "stops: " and why. Lines from "---" to the next heading are passed over.
+
+import std.fmt;
+import std.fs;
+import std.io;
+import std.os;
+import std.text;
+import std.unsafe;
+
+import std.cmd.glossc.backend.base;
+import std.cmd.glossc.backend.ir;
+import std.cmd.glossc.backend.ssa;
+import std.cmd.glossc.backend.ssagen;
+import std.cmd.glossc.backend.typecheck;
+import std.cmd.glossc.backend.types;
+import std.cmd.glossc.internal.obj;
+import std.cmd.glossc.internal.obj.arm64;
+import std.cmd.glossc.internal.obj.x86;
+import std.cmd.glossc.internal.src;
+
+@linkname("cmd/glossc/backend/ssa.stackalloc")
+fn stackalloc(f: *ssa.Func, spills: List<List<ssa.ID>>) List<List<ssa.ID>>;
+
+struct FnHead { curfn: *ir.Func, strings: rawptr, size: i64, pointers: i64, align: i64, log: bool }
+
+@linkname("cmd/glossc/backend/ssagen.(*Ssafn).AllocFrame")
+fn allocFrame(e: *FnHead, f: *ssa.Func);
+
+// (So that the linker has the package with allocFrame.)
+var frameOffset = ssagen.stackOffset;
+
+struct Merged { vars: List<*ir.Name>, partition: Map<*ir.Name, List<int>> }
+
+@linkname("cmd/glossc/backend/liveness.MergeLocals")
+fn mergeLocals(fn_: *ir.Func, f: *ssa.Func) ?*Merged;
+
+struct FuncNumbers { entry: rawptr, block: i32, value: i32 }
+
+struct OneEdge { b: *ssa.Block, i: int }
+
+struct Front { fn_: *ir.Func, ctxt: *obj.Link }
+
+impl Front {
+	pub fn stringData(self, s: string) *obj.LSym { return self.ctxt.lookup(s); }
+	pub fn splitSlot(self, parent: *ssa.LocalSlot, suffix: string, offset: i64, t: *types.Type) ssa.LocalSlot { return *parent; }
+	pub fn syslook(self, s: string) *obj.LSym { return self.ctxt.lookup(s); }
+	pub fn useWriteBarrier(self) bool { return true; }
+	pub fn logf(self, msg: string, args: ...any) {}
+	pub fn log(self) bool { return false; }
+	pub fn fatalf(self, at: src.XPos, msg: string, args: ...any) { panic(fmt.sprintf("the compiler stops: " + msg, args...)); }
+	pub fn warnl(self, at: src.XPos, msg: string, args: ...any) {}
+	pub fn debug_checknil(self) bool { return false; }
+	pub fn func(self) *ir.Func { return self.fn_; }
+}
+
+// Reg stands for any register: which one it is makes no difference here.
+struct Reg {}
+
+impl Reg { pub fn string(self) string { return "reg"; } }
+
+struct Machine {
+	name: string,
+	quick: *ssa.Config,
+	plain: *ssa.Config, // without optimization
+	ops: Map<string, ssa.Op>,
+	kinds: Map<string, ssa.BlockKind>,
+}
+
+fn numberOf(s: string) int { return int.parse(s[min(1, len(s)):]).expect(`"${s}" is no number of a value, a block, a type or a variable`); }
+
+fn whole(s: string) i64 { return i64.parse(s).expect(`"${s}" is no number`); }
+
+fn machineOf(name: string) *Machine {
+	types.ptrSize, types.regSize, types.maxWidth = 8, 8, i64(1) << 50;
+	base.ctxt = obj.linknew(if name == "arm64" { &arm64.linkarm64 } else { &x86.linkamd64 });
+	base.debug.mergeLocals = 1;
+	types.localPkg = types.newPkg("oracle", "oracle");
+	types.builtinPkg = types.newPkg("go.builtin", "");
+	types.unsafePkg = types.newPkg("unsafe", "unsafe");
+	typecheck.initUniverse();
+	val known = *ssa.newTypes();
+	val m = &Machine(name: name, quick: ssa.newConfig(name, known, base.ctxt, true, false), plain: ssa.newConfig(name, known, base.ctxt, false, false), ops: {}, kinds: {});
+	// The operations of amd64 stand before those of arm64, and both before the
+	// general ones.
+	var on = name == "amd64";
+	for i in int(ssa.opternUint64x8) + 1 {
+		val op = ssa.Op(i).string();
+		if op == "ADCSflags" { on = name == "arm64"; }
+		if i == 0 || i > int(ssa.opLast) || i < int(ssa.opLast) && on { m.ops[op] = ssa.Op(i); }
+	}
+	for i in int(ssa.blockFirst) + 1 {
+		val kind = ssa.BlockKind(i).string();
+		if name == "arm64" || m.kinds.get(kind).isNone() { m.kinds[kind] = ssa.BlockKind(i); }
+	}
+	return m;
+}
+
+// typeOf makes a type with the properties of a line. Its one field has the
+// number of the type in its name, so that no two are the same.
+fn typeOf(l: string) *types.Type {
+	val w = l.cut(" | ").unwrap((l, "")).0.split(" ").collect();
+	val has = (x: string) => w[5:].contains(x);
+	match w[2] {
+		"memory" => return types.typeMem,
+		"flags" => return types.typeFlags,
+		"void" => return types.typeVoid,
+		"tuple" => return types.newTuple(types.types[types.tuint8], types.types[types.tuint8]),
+		"plain" => {}
+		_ => panic("there is no such kind: " + l),
+	}
+	val size, align = whole(w[3]), whole(w[4]);
+	// (Two types of 16 bytes are kept in one register.)
+	if size == 16 && !has("fat") && !has("pointers") { return if l.endsWith("int128") { types.typeInt128 } else { types.typeVec128 }; }
+	val one = if has("pointers") { types.newPtr(types.types[types.tuint8]) } else {
+		match align { 1 => types.types[types.tuint8], 2 => types.types[types.tuint16], 4 => types.types[types.tuint32], 8 => types.types[types.tuint64], _ => panic("no type is aligned so: " + l) }
+	};
+	val field = (name: string, t: *types.Type) => types.newField(src.noXPos, types.localPkg.lookup(name + w[1]), t);
+	val fields = if !has("fat") { [field("only", one)] } else if size == align { [field("none", types.newArray(one, 0)), field("one", one)] } else { [field("all", types.newArray(one, size / align))] };
+	val t = types.newStruct(fields);
+	types.calcSize(t);
+	if t.size() != size || t.alignment() != align || t.hasPointers() != has("pointers") || isFat(t) != has("fat") { panic("no type is like that: " + l); }
+	return t;
+}
+
+fn placeOf(s: string) src.XPos {
+	val file, at = s.cut(".").expect(`"${s}" is no position`);
+	val p = OnePlace(file: i32(whole(file)), place: u32(whole(at)));
+	unsafe {
+		return *(*src.XPos)(rawptr(&p));
+	}
+}
+
+struct Given {
+	f: *ssa.Func,
+	fn_: *ir.Func,
+	w: *Writer,
+	values: List<*ssa.Value>,
+	spills: List<List<ssa.ID>>,
+}
+
+// readFor makes the function of a text.
+fn readFor(m: *Machine, text_: string) *Given {
+	val lines = text_.split("\n").filter(l => l != "").collect();
+	val fn_ = &ir.Func();
+	fn_.dcl = [];
+	fn_.debugInfo = &ssa.FuncDebug();
+	val quick = lines.contains("optimize");
+	base.flag.n = if quick { 0 } else { 1 };
+	val f = (if quick { m.quick } else { m.plain }).newFunc(Front(fn_: fn_, ctxt: base.ctxt), &make(List<ssa.Cache>, 1)[0]);
+	f.name = "oracle";
+	f.noSplit = true; // (or the place of the write barrier's flag is asked for)
+	startOf(f).pass = Some(passNamed("regalloc"));
+	val made: Map<string, *types.Type> = {};
+	val names: Map<string, *ir.Name> = {};
+	val w = &Writer(types: [], names: [], own: 0, apart: "");
+	val typed = (s: string) => made.get(s).expect("the type " + s);
+	val named = (s: string) => names.get(s).expect("the variable " + s);
+	val slot = (s: string) => {
+		val n, rest = s.cut("+").expect(`"${s}" is no slot`);
+		val off, t = rest.cut(":").expect(`"${s}" is no slot`);
+		ssa.LocalSlot(n: named(n), Type: typed(t), off: whole(off))
+	};
+	val blocks: Map<int, *ssa.Block> = {};
+	val values: Map<int, *ssa.Value> = {};
+	val order: List<(*ssa.Block, List<string>)> = [];
+	val args: List<(*ssa.Value, List<string>)> = [];
+	val all: List<*ssa.Value> = [];
+	val homes: List<(*ssa.Value, ssa.Location)> = [];
+	var most, mostBlock = 0, 0;
+	for l in lines {
+		val p = l.trimStart().split(" ").collect();
+		if l.startsWith("type ") {
+			made[p[1]] = typeOf(l);
+			w.types.push(typed(p[1]));
+		} else if l.startsWith("var ") {
+			val n = ir.newNameAt(placeOf(p[6]), &types.Sym(name: p[2], pkg: types.localPkg), typed(p[4]));
+			n.class = match p[3] { "param" => ir.pparam, "result" => ir.pparamout, "auto" => ir.pauto, "other" => ir.pautoheap, _ => panic("there is no such class: " + l) };
+			n.curfn = fn_;
+			n.setFrameOffset(whole(p[5]));
+			for x in p[7:] {
+				match x {
+					"inregs" => n.setIsOutputParamInRegisters(true),
+					"addrtaken" => n.setAddrtaken(true),
+					"unmergeable" => n.setNonMergeable(true),
+					"deferslot" => {
+						n.setOpenDeferSlot(true);
+						n.setUsed(true); // (as each is when it is made)
+					}
+					"zeroed" => n.setNeedzero(true),
+					"absent" => {}
+					_ => panic("there is no such word: " + l),
+				}
+			}
+			names[p[1]] = n;
+			w.names.push(n);
+			if !p.contains("absent") { fn_.dcl.push(n); }
+		} else if l.startsWith("b") {
+			val b = f.newBlock(m.kinds.get(p[1]).expect("the kind of block " + p[1]));
+			b.ID = ssa.ID(numberOf(p[0]));
+			blocks[numberOf(p[0])] = b;
+			mostBlock = max(mostBlock, numberOf(p[0]));
+			order.push((b, p[2:].concat([])));
+		} else if l.startsWith("  v") {
+			val v = order[len(order) - 1].0.newValue0I(src.noXPos, m.ops.get(p[1]).expect("the operation " + p[1]), typed(p[2]), whole(p[4]));
+			v.ID = ssa.ID(numberOf(p[0]));
+			v.pos = placeOf(p[3]);
+			if p[5] != "-" {
+				match p[5].cut("+") {
+					Some(x) => v.aux = &ssa.AuxNameOffset(name: named(x.0), offset: whole(x.1)),
+					None => v.aux = named(p[5]),
+				}
+			}
+			if p[6] == "reg" { homes.push((v, Reg())); } else if p[6] != "-" { homes.push((v, slot(p[6]))); }
+			values[numberOf(p[0])] = v;
+			most = max(most, numberOf(p[0]));
+			args.push((v, p[7:].concat([])));
+			all.push(v);
+		}
+	}
+	// A value that stands in no block is one that the allocator has removed.
+	val lost = f.newBlock(ssa.blockPlain);
+	f.blocks = f.blocks[:len(f.blocks) - 1];
+	mostBlock++;
+	lost.ID = ssa.ID(mostBlock);
+	val find = (s: string) => match values.get(numberOf(s)) {
+		Some(v) => v,
+		None => {
+			val v = lost.newValue0(src.noXPos, ssa.opUnknown, types.types[types.tuint8]);
+			v.ID = ssa.ID(numberOf(s));
+			most = max(most, numberOf(s));
+			values[numberOf(s)] = v;
+			v
+		}
+	};
+	for a in args {
+		for x in a.1 { a.0.addArg(find(x)); }
+	}
+	val ways: Map<string, OneEdge> = {};
+	for o in order {
+		val arrow = o.1.indexOf("->").expect("the arrow of a block");
+		for x in o.1[:arrow] { o.0.addControl(find(x)); }
+		for x in o.1[arrow + 1:] { o.0.addEdgeTo(blocks.get(numberOf(x.cut(".").expect("a way out: " + x).0)).expect("the block " + x)); }
+	}
+	for o in order {
+		for i, x in o.1[o.1.indexOf("->").unwrap(0) + 1:] {
+			val to, at = x.cut(".").expect("a way out");
+			val b = blocks.get(numberOf(to)).expect("a block");
+			val j = int(whole(at));
+			if j < 0 || j >= len(b.preds) || ways.get(x).isSome() { panic(`${to} has no way in ${at}`); }
+			ways[x] = OneEdge(b: b, i: j);
+			unsafe {
+				*(*OneEdge)(rawptr(&o.0.succs[i])) = OneEdge(b: b, i: j);
+				*(*OneEdge)(rawptr(&b.preds[j])) = OneEdge(b: o.0, i: i);
+			}
+		}
+	}
+	f.entry = order[0].0;
+	val spills = make(List<List<ssa.ID>>, mostBlock + 1);
+	for l in lines {
+		val p = l.split(" ").collect();
+		if p[0] == "name" {
+			val s = &slot(p[1]);
+			f.names.push(s);
+			f.namedValues[*s] = p[2:].map(x => find(x)).collect();
+		} else if p[0] == "stored" {
+			spills[numberOf(p[1])] = p[2:].map(x => find(x).ID).collect();
+		}
+	}
+	unsafe {
+		(*FuncNumbers)(rawptr(&f.entry)).block = i32(mostBlock);
+		(*FuncNumbers)(rawptr(&f.entry)).value = i32(most);
+	}
+	f.regAlloc = make(List<ssa.Location>, most + 1);
+	for h in homes { f.regAlloc[h.0.ID] = h.1; }
+	return &Given(f: f, fn_: fn_, w: w, values: all, spills: spills);
+}
+
+fn slots(g: *Given) string {
+	val f = g.f;
+	val without = g.values.filter(v => f.regAlloc[v.ID] == nil).collect();
+	val had = len(g.fn_.dcl);
+	val live = stackalloc(f, g.spills);
+	val out = &text.Builder();
+	for n in g.fn_.dcl[had:] {
+		out.add(`new ${g.w.name(n)} ${n.sym().name} ${g.w.type_(n.Type())} ${place(n.pos())}` + "\n");
+	}
+	for v in without {
+		if val s, ok = f.regAlloc[v.ID].(ssa.LocalSlot); ok { out.add(`v${v.ID} ${g.w.slot(s)}` + "\n"); }
+	}
+	for b in f.blocks {
+		if len(live[b.ID]) > 0 { out.add(`live b${b.ID}` + text.join(live[b.ID].map(v => ` v${v}`), "") + "\n"); }
+	}
+	return out.string();
+}
+
+// calls are the operations that become a call of a function with a frame.
+const calls = ["CALLstatic", "CALLclosure", "CALLinter", "CALLtail", "CALLtailinter"];
+
+fn frame(m: *Machine, g: *Given) string {
+	val out = &text.Builder();
+	val e = &FnHead(curfn: g.fn_, strings: nil, size: 0, pointers: 0, align: 0, log: false);
+	allocFrame(e, g.f);
+	// (Once more, with what is used known: which variables share a place.)
+	if val Some(shared) = mergeLocals(g.fn_, g.f) {
+		for n in shared.vars {
+			val l = shared.partition.get(n).unwrap([]);
+			if len(l) > 0 && shared.vars[l[0]] == n {
+				out.add("share" + text.join(l.map(i => " " + g.w.name(shared.vars[i])), "") + "\n");
+			}
+		}
+	}
+	out.add(frameOf(g.w, g.fn_, e.size, e.pointers, e.align));
+	var args = i64(0);
+	for v in g.values {
+		if calls.contains(v.op.string()) { args = max(args, v.auxInt); }
+	}
+	args = types.roundUp(args, e.align);
+	val all = args + e.size;
+	out.add(`args ${args} frame ${if m.name == "arm64" { (all + 15) / 16 * 16 } else { all }}` + "\n");
+	return out.string();
+}
+
+fn answer(m: *Machine, what: string, body: string) string {
+	var out = "";
+	fn() {
+		defer fn() {
+			val e = recover();
+			if e != nil { out = "stops: " + fmt.sprint(e).lines().collect()[0] + "\n"; }
+		}();
+		val g = readFor(m, body);
+		out = match what {
+			"slots" => slots(g),
+			"frame" => frame(m, g),
+			_ => panic("there is no step " + what),
+		};
+	}();
+	return out;
+}
+
+// casesOf cuts a text into headings, functions, and what stands behind "---".
+fn casesOf(all: string) List<(string, string, string)> {
+	return ("\n" + all).split("\n=== ").skip(1).map(c => {
+		val head, body = c.cut("\n").unwrap((c, ""));
+		val f, said = ("\n" + body + "\n").cut("\n---\n").unwrap((body, ""));
+		(head, f, said.trimEnd())
+	}).collect();
+}
+
+// The tables of a machine cannot be made twice in one process, so the cases of
+// one run are all for one: that of the first.
+fn main() {
+	val args = os.args();
+	val all = if len(args) > 1 { fs.readText(args[1]).expect(args[1]) } else { string(io.readAll(io.stdin()).unwrap([])) };
+	val cases = casesOf(all);
+	val m = machineOf(if all.contains("machine amd64\n") { "amd64" } else { "arm64" });
+	val what = args.get(0).unwrap("answer");
+	val given: Map<string, string> = {};
+	if what == "judge" {
+		for c in casesOf(fs.readText(args[2]).expect(args[2])) { given[c.0] = c.1.trimEnd(); }
+	}
+	val shown = args.get(3).map(n => int(whole(n))).unwrap(5);
+	val right: Map<string, (int, int)> = {};
+	var apart = 0;
+	for c in cases {
+		if !c.1.contains(`machine ${m.name}` + "\n") { panic("the cases of one file are for one machine: " + c.0); }
+		val step = c.0.cut(": ").unwrap((c.0, "")).0;
+		val a = answer(m, step, c.1);
+		if what != "judge" && what != "hold" {
+			fmt.println("=== " + c.0);
+			fmt.print(a);
+			continue;
+		}
+		// hold compares with what the whole compiler has made of the function,
+		// where that is known.
+		val want = if what == "hold" { text.join(a.trimEnd().split("\n").filter(l => !l.startsWith("live ") && !l.startsWith("new ") && !l.startsWith("share ")), "\n") } else { a.trimEnd() };
+		val got = if what == "hold" { c.2 } else { given.get(c.0).unwrap("no answer").trimEnd() };
+		val yes, n = right.get(step).unwrap((0, 0));
+		right[step] = (yes + if want.trimEnd() == got.trim() { 1 } else { 0 }, n + 1);
+		if want.trimEnd() != got.trim() {
+			apart++;
+			if apart <= shown {
+				fmt.println("=== " + c.0);
+				val x, y = want.split("\n").collect(), got.trim().split("\n").collect();
+				val i = rangeOf(0, max(len(x), len(y))).find(i => x.get(i) != y.get(i)).unwrap(0);
+				fmt.println(`line ${i + 1} is "${y.get(i).unwrap("")}", and right is "${x.get(i).unwrap("")}"`);
+			}
+		}
+	}
+	for step in right.keys().collect().sortedBy(text.compare) {
+		val yes, n = right.get(step).unwrap((0, 0));
+		fmt.println(`${step}: ${yes} of ${n} are right`);
+	}
+	if apart > 0 { os.exit(1); }
+}
