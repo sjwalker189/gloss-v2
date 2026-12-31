@@ -327,6 +327,9 @@ argumentAt(args, k):
 argument(b, at, a, t):
     if a.value /= none:
         return conv(b, a.value, t)
+    return nameAs(b, at, a, t)
+
+nameAs(b, at, a, t):
     v <- held(b, a)
     if v /= none:
         return as(b, at, v.type,
@@ -340,6 +343,10 @@ argument(b, at, a, t):
             type: a.type, value: a.const)
     else if o is Var and not o.global:
         x <- localOf(b, o)
+    else if o is ConstParam:
+        x <- exprGlossConstParam(pos: at,
+            parameter: o.type,
+            isBool: o.isBool)
     else:
         x <- exprGlobal(object: o.symbol)
     c <- a.implicit

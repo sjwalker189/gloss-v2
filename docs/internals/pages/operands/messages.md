@@ -143,6 +143,7 @@ If a message has a line break in it after that, each run of white space in the w
 | spread no struct | `cannot spread ‹1› (‹2›) in ‹3›: it isn't a struct` |
 | spread, wrong type | `field ‹1› has type ‹2›, want ‹3› (set it after the spread: ‹1›: ...)` |
 | spread over it | `field ‹1› has type ‹2›, want ‹3›: the spread sets it after ‹1›: (set it after the spread)` |
+| no key given | `‹1› has no key: an entry of a map is written key: value` |
 | no key | `‹1› cannot be a map's key: a key is compared with ==, which ‹1› does not have` |
 | T as a key | `a map's key is compared with ==, which is not defined on ‹1›, which may be ‹2›: constrain it, ‹3› comparable` |
 | part as a key | `a map's key is compared with ==, which is not defined on ‹1›, as ‹2› may be ‹3›: constrain it, ‹2› comparable` |

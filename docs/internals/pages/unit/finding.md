@@ -26,7 +26,7 @@ These words come from elsewhere, beside those of the pages before:
 
 The compiler does not search for packages. The [[build command => B.2]] hands it a file, the [[importcfg]], with a line for each package that it may need:
 
-{{dump unitsite config :: packagefile gloss/std/io= :: packagefile gloss/std/fmt= | gloss/std/fmt | What the build command writes for the running program: the end of its {{m unitsite.behind}} lines. The folders are left out here.}}
+{{dump unitsite config :: packagefile gloss/std/io= :: packagefile gloss/std/fmt= | gloss/std/fmt | What the build command writes for the running program: the end of its {{m unitsite.behind}} lines. The folders are left out here, and `HASH` stands for 64 hexadecimal digits.}}
 
 ```pseudo | Reading the file, and finding the archive of a path.
 readConfig(text):

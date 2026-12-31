@@ -722,7 +722,7 @@ Which stores need one, a run of stores behind one test, the buffer entries, copi
 *Sources:* `compiler/lib/backend/ssa/writebarrier.gl`, `compiler/lib/backend/ssagen/nowb.gl`
 
 **4.16 Lowering to arm64** (required, L, 1 page)  
-The 1,411 rules, 508 renames and 82 late rules by group: arithmetic, constants, shifts, flags, addresses, moves, atomics, blocks. The least set: one rule for each operation.  
+The 1,411 rules, 508 renames and 82 late rules by group: arithmetic, constants, shifts, flags, addresses, moves, atomics, blocks. The least set that compiles the library: 328 lines, most of them one for each operation and size.  
 *Required or optional:* Peephole rules are optional.  
 *Test:* checkLower over std; as 4.6.  
 *After:* 4.14  
@@ -735,19 +735,19 @@ The 4,961 rules, 1,131 renames and 42 late rules of amd64 by group, in full and 
 *After:* 4.14  
 *Sources:* `docs/internals/rules/text/{AMD64,AMD64latelower,AMD64splitload}.rules`; `compiler/lib/backend/ssa/{rewriteAMD64,rewriteAMD64latelower,rewriteAMD64splitload,addressingmodes}.gl`
 
-**4.18 Moving values and flags** (required, S, 1 page)  
-Values moved near their use without growing what is live; flags computed again where they are needed; motion out of loops.  
+**4.18 Moving values** (required, S, 2 pages)  
+Values moved near their use without growing what is live; motion out of loops.  
 *Required or optional:* Motion out of loops is optional.  
 *Test:* Pass dumps.  
 *After:* 4.16, 4.4  
-*Sources:* `compiler/lib/backend/ssa/{tighten,flagalloc,licm}.gl`
+*Sources:* `compiler/lib/backend/ssa/{tighten,licm}.gl`
 
-**4.19 Layout and scheduling** (required, M, 1 page)  
-The order of blocks, likely branches, the order of values in a block by class with its ties, turning loops round.  
+**4.19 Layout, scheduling and flags** (required, M, 4 pages)  
+The order of blocks, likely branches, the order of values in a block by class with its ties, flags computed again where they are needed, turning loops round.  
 *Required or optional:* Prediction and rotation are optional.  
 *Test:* Dumps equal for std: ties must break the same way.  
 *After:* 4.18  
-*Sources:* `compiler/lib/backend/ssa/{layout,schedule,likelyadjust,looprotate}.gl`
+*Sources:* `compiler/lib/backend/ssa/{layout,schedule,likelyadjust,flagalloc,looprotate}.gl`
 
 **4.20 Register allocation** (required, XL, 3 pages)  
 Page 1: state, and the distance to each next use. Page 2: the walk over a block, choosing, evicting the farthest use, two-address operations, values made again. Page 3: where spills go, phis, and the parallel move on each edge.  

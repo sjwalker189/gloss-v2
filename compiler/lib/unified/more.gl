@@ -758,8 +758,17 @@ impl B {
 		self.w.e.bool(hasDots);
 	}
 
-	// shorthandArg writes :a, the variable a, as a value of dst. arg is its
-	// node, and at the one whose place it has.
+	// constParam writes the constant parameter tp (N const int), of the type
+	// kind: its value in the instance.
+	fn constParam(&self, at: cst.Node, tp: *types.TypeParam, kind: types.Type) {
+		self.w.e.code(exprGlossConstParam);
+		self.posOf(at);
+		self.w.typ(tp);
+		self.w.e.bool(types.identical(kind, types.Bool));
+	}
+
+	// shorthandArg writes :a, what the name a is, as a value of dst. arg is
+	// its node, and at the one whose place it has.
 	fn shorthandArg(&self, at: cst.Node, arg: cst.Node, t: cst.SyntaxToken, dst: types.Type) {
 		if self.use(t).isNone() {
 			self.fail(at, `the shorthand :${t.text()}, which checking didn't resolve,`);
@@ -800,6 +809,12 @@ impl B {
 			self.posOf(at);
 			self.funcInst(f, targs);
 			return;
+		}
+		if val tp, isParam = o.objType().(*types.TypeParam); isParam {
+			if val Some(kt) = tp.constOf {
+				self.valueAs(at, Access(typ: kt, write: () => self.constParam(at, tp, kt)), dst);
+				return;
+			}
 		}
 		val a = Access(typ: o.objType(), write: () => {
 			if val v, ok = o.(*types.Var); ok && !isGlobal(v) {
@@ -1806,7 +1821,7 @@ impl B {
 								self.convExpr(Some(u.key), k, true);
 							},
 							// {k: v} of a map: the key is what the name k denotes.
-							None => self.labelKey(must(en.label()), u.key),
+							None => self.labelKey(en.syntax(), must(en.label()), u.key),
 						}
 						self.convExpr(Some(u.elem), v, true);
 					}
@@ -1901,16 +1916,17 @@ impl B {
 						self.posOf(k.syntax());
 						self.convExpr(None, k, true);
 					},
-					None => self.labelKey(must(en.label()), types.Int),
+					None => self.labelIndex(must(en.label())),
 				}
 			}
 			self.convExpr(Some(elem), must(en.value()), true);
 		}
 	}
 
-	// labelKey writes the key a name denotes, as in {k: v} of a map:
-	// a constant, or a variable.
-	fn labelKey(&self, tok: cst.SyntaxToken, keyType: types.Type) {
+	// labelKey writes the key that the label of the entry en denotes, as in
+	// {k: v} of a map: its text in a map of strings, or else what the name
+	// k is, as a key of the type keyType.
+	fn labelKey(&self, en: cst.Node, tok: cst.SyntaxToken, keyType: types.Type) {
 		self.pos(tok.start()); // the key's position, as for a key expression
 		if check.labelIsString(keyType, self.w.x.cur.path) {
 			self.w.e.code(exprConst);
@@ -1919,29 +1935,79 @@ impl B {
 			self.w.e.value(constant.makeString(tok.text()));
 			return;
 		}
-		var found = self.use(tok);
-		// (Checking records no use of a key's name: look it up.)
-		if found.isNone() {
-			found = self.u.info.files[self.file].scope.lookupParent(tok.text()).map(p => p.1);
+		self.shorthandArg(en, en, tok, keyType);
+	}
+
+	// namedValue returns the name in n that is a value there without being an
+	// expression: a in the argument :a, and k in the entry {k: v} of a map.
+	fn namedValue(&self, n: cst.Node) ?cst.SyntaxToken {
+		match n.kind() {
+			Arg => return if len(n.children()) == 0 { n.tokens().last() } else { None },
+			ObjectEntry => {},
+			_ => return None,
 		}
-		if found.isNone() {
-			panic("unified: a key naming nothing checking resolved: " + tok.text());
+		if val Some(ast.Expr.Object(o)) = n.parent().andThen(p => ast.expr(p)) {
+			if val m, ok = coreUnder(self.typeOf(ast.Expr.Object(o))).(*types.MapType); ok && !check.labelIsString(m.key, self.w.x.cur.path) {
+				return o.entries().find(en => en.syntax() == n).andThen(en => en.label());
+			}
 		}
-		val o = must(found);
-		if val c, ok = o.(*types.Const); ok {
-			self.w.e.code(exprConst);
-			self.pos(tok.start());
-			self.w.typ(idealType(keyType, c.value));
-			self.w.e.value(c.value);
-			return;
+		return None;
+	}
+
+	// foundConverted writes the two values of v, as in v, ok = m[k], if one of
+	// them has to be converted to what dst says, and reports whether it did.
+	fn foundConverted(&self, at: cst.Node, dst: fn(int) ?types.Type, v: ast.Expr) bool {
+		val have = List<types.Type>([self.typeOf(v), types.Bool]);
+		var converted = false;
+		var made = false; // by code of its own: a union, or an Option
+		for i, t in have {
+			if val Some(d) = dst(i) {
+				if !types.identical(t, d) {
+					converted = true;
+					made = made || !isTypeParam(d) && (isUnion(d) || types.optionPointerElem(d).isSome());
+				}
+			}
 		}
-		if val v, ok = o.(*types.Var); ok && !isGlobal(v) {
-			self.w.e.code(exprLocal);
-			self.useLocal(v);
-			return;
+		if !converted {
+			return false;
 		}
-		self.w.e.code(exprGlobal);
-		self.w.obj(o, nil);
+		if made {
+			self.w.e.bool(false); // N:N
+			self.w.e.len(2);
+			for i, el in self.elementsIn(v.syntax(), have, () => {
+				self.w.e.code(exprGlossPack);
+				self.posOf(v.syntax());
+				self.w.typ(&types.Tuple(elems: have));
+				self.expr(v);
+			}) {
+				self.valueAs(v.syntax(), el, dst(i) ?? el.typ);
+			}
+			return true;
+		}
+		self.w.e.bool(true);
+		self.posOf(at);
+		self.expr(v);
+		self.w.e.len(2);
+		for i, t in have {
+			self.w.typ(t);
+			val d = dst(i) ?? t;
+			if self.w.e.bool(!types.identical(t, d)) {
+				self.w.typ(d);
+				self.convRTTI(t, d);
+			}
+		}
+		return true;
+	}
+
+	// labelIndex writes the index that the label tok denotes, as in
+	// [N]T({k: v}): a constant.
+	fn labelIndex(&self, tok: cst.SyntaxToken) {
+		val k = must(self.use(tok)).(*types.Const);
+		self.pos(tok.start());
+		self.w.e.code(exprConst);
+		self.pos(tok.start());
+		self.w.typ(types.Int);
+		self.w.e.value(constantAs(k.value, types.Int));
 	}
 
 	// funcLit writes an arrow function or a fn literal: its body, and the

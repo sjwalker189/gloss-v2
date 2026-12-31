@@ -355,6 +355,13 @@ is held to is in the last column.
 | `escape-once` | stage | `{{dump escape-once FUNC...}}`: which variables of these functions are set once, and what is known of their values | the compiler |
 | `escape-order` | stage | `{{dump escape-order}}`: the groups of the call graph, in their order | the compiler |
 | `escape-tree` | stage | `{{dump escape-tree STEP FUNC}}`: a function in the form of callorder/text, where STEP is `loops`, `turned`, `escape` or `after`. `STEP types` has the types, the places and the functions of other packages | `running/escape/record.gl`, which is the compiler with that one addition |
+| `lower-classes` | check | the classes of the scheduler: number, name in the compiler, what is in it, why | the constants in the source, in their order |
+| `lower-facts` | check | the facts of operations that the steps of 4.18 and 4.19 ask for | the steps of the pages |
+| `lower-least` | check | the parts of the least set of lowering rules, and how many lines each has | the text of the rules; `gen/lower.gl` lowers made functions with them alone |
+| `lower-left` | check | the general operations that may stay after lowering | `checkLower` in the source |
+| `lower-state` | check | the records that the steps of 4.18 and 4.19 work on, with their fields | the reader of functions, `gen/lowertext.gl`, and the steps of the pages |
+| `lower-stays` | check | the operations that `tighten` never moves | the source |
+| `stored` | stage | `{{dump stored FUNC PASS}}`: what `ssa` shows, with the values of each block as they stand in the list. The compiler prints values that have no order yet in another. PASS is one of those that `running/lower/text.gl` records | `running/lower/record.gl`, which is the compiler with that one addition |
 | `phis-kinds` | check | a pass, and the changes of blocks that it asks for, in their order | the source |
 | `phis-shapes` | check | the shapes of blocks in which other phis can be repaired, as conditions in words | the steps of the page, on the made functions of `running/phis-cases.txt` |
 | `phis-words` | check | the operations of a list; `poor`, `nomark` or `divides` says which | the source |
@@ -404,6 +411,12 @@ is held to is in the last column.
 | `resolveplaces-tree` | check | directories of the tree, and their import paths | `gloss list`, by way of all imports of the tree |
 | `declared` | stage | `{{dump declared [NAME ...]}}`: what a program declares, a line for each thing | the checker, and the steps of chapters 2.7 and 2.8 |
 | `outline` | stage | `{{dump outline [NAME ...]}}`: the declarations of a program as those steps see them | the parser |
+| `reading-conversions` | check | two types and the operation that converts the first into the second | `glossc -W=2` of a function that does it |
+| `reading-itabs` | check | what is converted to an interface, and the two words that the node gets | `glossc -W=2` of a function that does it |
+| `reading-selectors` | check | an expression with `p`, a `Point`, `q`, a `*Point`, and `s`, an interface, and its operation | `glossc -W=2` |
+| `reading-structs` | check | a function `f` that returns a closure, and the struct of the closure | the trees after walk of `glossc -W=2` |
+| `reading-texts` | check | a type, or a value of it, and how the dump of a tree writes the type | `glossc -W=2` of a function that has it |
+| `reading-words` | check | words that the pseudocode of 3.18 to 3.20 takes from elsewhere | the pseudocode uses each, no page of the area defines it, and all tables together have every such word once |
 | `resolvepage-order` | fence | a package, and the order in which its types are worked out | the steps, whose result has to be the checker's |
 | `resolvepage-walk` | fence | a package, and the questions of the walk over what types hold | the steps, whose result has to be the checker's |
 | `resolvepage-given` | fence | a package, and the graph of its type parameters | the steps, whose result has to be the checker's |

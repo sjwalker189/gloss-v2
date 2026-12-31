@@ -506,13 +506,16 @@ tried(e):
     x <- valued(e.value, none)
     if x.mode = Invalid: return x
     u <- under(x.type)
+    two <- u is Enum
+        and len(u.variants) = 2
     v <- inOption(x.type)
-    if v /= none:
+    if v /= none and two:
         failure(e, x.type, none)
         return value(v)
     err <- variant(x.type, "Err")
     good <- variant(x.type, "Ok")
-    if good /= none and err /= none:
+    if good /= none and err /= none
+            and two:
         failure(e, x.type,
             errorOf(x.type))
         if len(good.fields) = 1:

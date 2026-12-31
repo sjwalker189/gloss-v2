@@ -196,6 +196,8 @@ interface(d, s):
         if d is written in place:
             forget which parameters of
                 sig have default values
+        if m is named "_":
+            go on with the next
         if m has type parameters of its
                 own, and d is declared:
             say methodGeneric at m
@@ -338,6 +340,7 @@ method(T, m, s, self):
     t <- self, or a Pointer to it if m
         has &self
     g <- signature(m, s, t)
+    if m is named "_": return
     if T has a method of this name:
         say twoMethods at m
         return
@@ -378,6 +381,7 @@ static(T, m, s):
         copies by the names that s has
     insert Self in s2: T with the copies
     g <- signature(m, s2, no self)
+    if m is named "_": return
     if T has a static function of this
             name:
         say twoStatics at m
@@ -415,11 +419,15 @@ extend(base, d, H, fresh, ps, s):
         t <- x, or a Pointer to it if m
             has &self
         g <- signature(m, s, t)
+        if m is named "_":
+            go on with the next
         declare a hidden function for m:
             ps, then g's own parameters;
             first a parameter self of the
             type t, then those of g
 ```
+
+A method, a static function or an extension method named `_` declares nothing, as `fn _()` of a package does, and a type may have any number of them. Its signature is worked out here, and [[its body => 2.13]] is checked like any other.
 
 What a hidden function is called and how a call finds it is told in the chapter on [[static and extension methods => 2.17]]. A static function has copies of the parameters because it is a function by itself: `Box.of(1)` has to find out its own `T`, and must not be mistaken for a function of the box that is being looked at.
 
