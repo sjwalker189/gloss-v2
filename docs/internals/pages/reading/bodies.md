@@ -383,6 +383,12 @@ readChoice(r):
         comm.y.x <- t
         body <- [comm] + body
         comm <- first
+    else if comm is AS2:
+        x <- comm.rhs[0]
+        first <- one(x.init)
+        x.init <- []
+        body <- [comm] + body
+        comm <- first
     return COMM(pos: pos, comm: comm,
         body: body)
 ```
@@ -390,7 +396,7 @@ readChoice(r):
 - **A `for` over a map** needs the map's descriptor, for the runtime walks over it. The words for a conversion serve a loop whose variable has another type than the elements.
 - **`distinctVars`** says that [[each turn has variables of its own => 3.29]].
 - **`break` and `continue`** name a label only if the source does, or if [the front end has put a loop around](../stmts/loops.md).
-- **In a `select`** the value that is received may have to be converted to an interface. That is work after the choice. So the case receives into a temporary, and the assignment goes to the start of the body.
+- **In a `select`** the value that is received may have to be converted to an interface. That is work after the choice. So the case receives into a temporary, and the assignment goes to the start of the body. In `case v, ok = <-c`, [`several`](expressions.md) has made the temporaries: the statement that it hung in front of the first value is the choice.
 
 ## Temporaries
 
