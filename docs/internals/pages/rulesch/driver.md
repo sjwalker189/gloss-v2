@@ -91,7 +91,7 @@ Some of this is easy to get wrong, and seen late:
 
 **The position.** Each value and each block has a position, for a debugger and for tracebacks. It is a file, a line, and a mark: *a stop*, if the debugger stops there, *none*, if it never does, or *not said*. (A function whose body is copied into two others gives [[positions in two files => 3.12]] here, one for each copy, although it was written in one.)
 
-A new value has the position of v, the mark as well, so there can be two stops for a while. But if the left side has an operation that [faults](../ref/ops.md#the-flags-of-an-operation) when an address is nil, it has the position of the value that this one matched, for the instruction that is made will fault in its place. If there are several, the last one in reading order counts. Nine operations, [in a table below](#the-marks-for-a-debugger), are never a stop: a new value of one of them always has the mark *none*.
+A new value has the position of v, the mark as well, so there can be two stops for a while. But if the left side has an operation that [faults](../ref/ops.md#the-flags-of-an-operation) when an address is nil, it has the position of the value that this one matched, for the instruction that is made will fault in its place. If there are several, the last one in reading order counts. (For arm64 this decides nothing. Where the left side of one of its rules has such an operation inside, the result has no new value.) Nine operations, [in a table below](#the-marks-for-a-debugger), are never a stop: a new value of one of them always has the mark *none*.
 
 ## Rules for blocks
 
@@ -163,7 +163,7 @@ The two comments are for [the debugger](#the-marks-for-a-debugger).
 
 In the test of a phi there has to be such an x: a phi that has only itself as an argument stays.
 
-To **make a value Invalid** is to give it the operation `Invalid` and to take its arguments, number and reference away, with one use less for each argument. It stays in its block until the end. Rules never fit it, as no rule has this operation.
+To **make a value Invalid** is to give it the operation `Invalid` and to take its arguments, number and reference away, with one use less for each argument. It stays in its block until the end. Rules never fit it, as no rule has this operation. The functions [`clobber` and `clobberIfDead`](helpers.md#all-functions) do the same to a value that a rule has used up. A dump writes `OpInvalid`. A function can have such values before the pass begins, and blocks of the kind `BlockInvalid`, both [left by earlier passes](../phis/joins.md). The rounds go over them like over all others, and find nothing to do.
 
 **Is memory.** A value is memory if its type is the type of [[memory => memory value]], `mem`, or if it has several results and the last of them is `mem`: a call, for example, or a load that changes memory. [The helpers](memory.md#a-load-inside-another-operation) mean the same by the word.
 
