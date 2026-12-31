@@ -1,0 +1,539 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Chapters 4.16, 4.18 and 4.19: lowering, moving values and flags, layout and
+// scheduling. The pseudocode of their pages is one program, in the notation of
+// chapter 4.8. It is run on functions as the compiler had them before each of
+// eight passes (lowertext.gl), and what it makes has to be what the compiler
+// has made. The functions are those of a few programs and packages, which
+// running/lower/record.gl writes down, and the made ones of
+// running/lower/made.txt, which running/lower/oracle.gl gives to the
+// compiler's passes.
+
+import std.fmt;
+import std.fs;
+import std.sync;
+import std.text;
+
+fn init() {
+	areas.push(Area(name: "lower", checks: {"lower-classes": lowerClasses, "lower-facts": lowerFactsSaid, "lower-left": lowerLeft, "lower-least": lowerLeastSaid, "lower-state": lowerState, "lower-stays": lowerStays}, dumps: {"stored": lowerStored}, whole: [
+		Whole(name: "the figures on moving and scheduling show what they say", run: lowerFigures),
+		Whole(name: "the rules that the page on lowering quotes", run: lowerQuoted),
+		Whole(name: "values moved, blocks laid out and values scheduled, by the pages and by the compiler", slow: true, run: lowerCompared),
+		Whole(name: "the least set of rules lowers every operation", holds: ["lower-least"], slow: true, run: lowerLeastRun),
+	]));
+}
+
+// lowerSteps are the passes, with the procedure of each.
+const lowerSteps = [("loop invariant", "hoist"), ("tighten", "tighten"), ("phi tighten", "phiTighten"), ("likelyadjust", "guess"), ("layout", "layout"), ("schedule", "schedule"), ("flagalloc", "placeFlags"), ("loop rotate", "rotate")];
+
+// lowerFacts are the facts of operations that the steps ask for.
+const lowerFacts = ["call", "clobberFlags", "earlyOk", "fixedReg", "nilCheck", "rematerializeable"];
+
+const lowerKept = keep<Result<string, string>>();
+
+// lowerProbe is one of the two programs of running/lower, compiled for this
+// machine: the recorder is glossc with one addition, and has its front.
+fn lowerProbe(lab: *Lab, name: string) Result<string, string> {
+	return lowerKept.get("probe " + name, () => {
+		val list = lab.command(lab.root, lab.host, "gloss", "list", "-deps", "-export", "-f", "{{if .Export}}packagefile {{.ImportPath}}={{.Export}}{{end}}", "cmd/glossc").run().mapErr(e => "the compiler's packages: " + failure(e))?;
+		val dir = fs.join(lab.dir, "lower-" + name);
+		fs.mkdir(dir).mapErr(e => e.error())?;
+		fs.write(fs.join(dir, "importcfg"), list.stdout).mapErr(e => e.error())?;
+		val shared = if lab.host.startsWith("darwin") { ["-shared"] } else { [] };
+		val pie = if lab.host.startsWith("darwin") { ["-buildmode=pie"] } else { [] };
+		val src = fs.join(lab.root, "docs/internals/running/lower");
+		val front = if name == "record" { [fs.join(lab.root, "compiler/bin/glossc/front.gl")] } else { [] };
+		lab.command(dir, lab.host, fs.join(lab.tools, "glossc"), "-p", "main", ...shared, "-importcfg", "importcfg", "-pack", "-o", "probe.a", fs.join(src, name + ".gl"), fs.join(src, "text.gl"), ...front).mergeOutput().run().mapErr(e => `compiling running/lower/${name}.gl: ` + failure(e))?;
+		// (The table of passes is private, and taken by its name.)
+		lab.command(dir, lab.host, fs.join(lab.tools, "glosslink"), ...pie, "-checklinkname=0", "-importcfg", "importcfg", "-o", "probe", "probe.a").mergeOutput().run().mapErr(e => `linking running/lower/${name}.gl: ` + failure(e))?;
+		return Ok(fs.join(dir, "probe"));
+	});
+}
+
+// A LowerCase is a function before a pass, and what the pass has made of it.
+struct LowerCase {
+	pass: string,
+	name: string,
+	before: string,
+	after: string,
+}
+
+// lowerCases cuts a text into its cases.
+fn lowerCases(all: string) List<(string, string, string)> {
+	return ("\n" + all).split("\n=== ").skip(1).map(c => {
+		val head, body = c.cut("\n").unwrap((c, ""));
+		val pass, name = head.cut(": ").unwrap((head, ""));
+		(pass, name, body.trimEnd() + "\n")
+	}).collect();
+}
+
+// lowerRecorded are the cases of a program of running/ or of a package.
+fn lowerRecorded(lab: *Lab, of: string, machine: string, plain: bool) Result<List<LowerCase>, string> {
+	var dir, path, files = "", "main", [fs.base(of)];
+	var more: List<string> = if plain { ["-N", "-l"] } else { [] };
+	if of.endsWith(".gl") {
+		dir = lab.place(of)?;
+		more.push("-importcfg", lab.imports(of, machine)?);
+	} else {
+		// (This compiles it once, which makes the files it needs.)
+		_ = lab.compilePackage(of, machine, [], [])?;
+		val name, from, names, asm = lab.packageOf(of, machine)?;
+		path = name;
+		dir = fs.join(lab.dir, "package-" + path.replace("/", "-") + "." + machine.replace("/", "."));
+		more.push("-importcfg", "importcfg", "-std", "-nolocalimports");
+		if len(asm) > 0 {
+			more.push("-symabis", "symabis");
+		}
+		files = names.map(f => fs.join(from, f)).collect();
+	}
+	val osName, arch = machine.cut("/").unwrap((machine, ""));
+	val said = runnerCommand(lowerProbe(lab, "record")?, "-p", path, "-c=1", ...more, "-o", `lower-${arch}-${plain}.a`, ...files).dir(dir).unsetEnv(...settings).env("GLOSS_OS", osName).env("GLOSS_ARCH", arch).env("TMPDIR", lab.dir).input("").run().mapErr(e => `the recorder, for ${of}: ` + failure(e))?;
+	return Ok(lowerCases(said.stdout).filter(c => lowerSteps.any(p => p.0 == c.0)).map(c => {
+		val before, after = c.2.cut("---\n").unwrap((c.2, ""));
+		LowerCase(pass: c.0, name: c.1, before: before, after: after)
+	}).collect());
+}
+
+// lowerMade are the made cases, with what the compiler's passes make of them.
+fn lowerMade(lab: *Lab) Result<List<LowerCase>, string> {
+	val src = sourceOf(lab.root, "docs/internals/running/lower/made.txt")?;
+	val out = runnerCommand(lowerProbe(lab, "oracle")?).dir(lab.dir).unsetEnv(...settings).env("GLOSS_OS", "linux").env("GLOSS_ARCH", "arm64").input(src).run().mapErr(e => "running/lower/oracle.gl: " + failure(e))?;
+	val asked, said = lowerCases(src), lowerCases(out.stdout);
+	if len(asked) != len(said) {
+		return Err(`running/lower/oracle.gl answers ${len(said)} of ${len(asked)} cases`);
+	}
+	return Ok(enumerate(asked).map(c => LowerCase(pass: c.1.0, name: "made " + c.1.1, before: c.1.2, after: said[c.0].2)).collect());
+}
+
+// lowerStored is {{dump stored FUNC PASS}}: what {{dump ssa}} shows, with the
+// values of each block in the order in which the function has them. As long as
+// they are not scheduled the compiler prints them in another, so that each
+// stands behind its arguments. PASS is one that the recorder knows.
+fn lowerStored(lab: *Lab, a: Asked) Result<string, string> {
+	val pass = a.rest(1);
+	val name = a.word(0);
+	val c = (lowerRecorded(lab, a.program, a.machine, a.plain)?).find(c => c.pass == pass && c.name == name).okOr(`the recorder has no ${name} after ${pass}`)?;
+	val at: Map<string, int> = {};
+	for i, l in enumerate(c.after.split("\n")) {
+		at[l.trimStart().cut(" ").unwrap((l, "")).0] = i;
+	}
+	val value = regexOf(`^\s+\([^)]*\) (v\d+) = `);
+	val placeOf = (l: string) => value.find(l).map(m => at.get(m.groupAt(1).unwrap("")).unwrap(-1));
+	var out, held: List<string> = [], [];
+	var values = 0;
+	for l in (dumpSsa(lab, a)?).split("\n") {
+		match placeOf(l) {
+			Some(i) => {
+				if i < 0 {
+					return Err(`the recorder has no value of the line ${l}`);
+				}
+				values++;
+				held.push(l);
+			}
+			None => {
+				out.push(...held.sortedBy((x, y) => placeOf(x).unwrap(0) - placeOf(y).unwrap(0)), l);
+				held = [];
+			}
+		}
+	}
+	val has = c.after.split("\n").filter(l => l.startsWith("  v")).count(_ => true);
+	if values != has {
+		return Err(`the dump of ${name} after ${pass} has ${values} values, and the recorder ${has}`);
+	}
+	return Ok(text.join(out, "\n"));
+}
+
+// lowerFigures holds the figures of these pages to what a reader sees in
+// them: two on one page are not the same, and the parts that a figure points
+// at stand in the order in which the page names them, as the captions say
+// what comes before what.
+fn lowerFigures(s: *Site) Result<List<string>, string> {
+	var wrong: List<string> = [];
+	var seen = 0;
+	for p in s.pages.filter(p => p.file.startsWith("lower/")) {
+		val shown: Map<string, string> = {};
+		for b in p.blocks {
+			if val Directive("dump", args) = b {
+				val fields = cells(args);
+				val spec = fields[0].split(" :: ").map(s => s.trim()).collect();
+				val all = s.dumpText(readAsked(spec[0])?)?;
+				val ls = if len(spec) == 1 { all.split("\n").collect() } else { linesOf(all, spec[1], spec.get(2).unwrap(""))? };
+				val body = text.join(ls, "\n");
+				seen++;
+				if val Some(other) = shown.get(body) {
+					wrong.push(`${p.file}: {{dump ${spec[0]}}} shows the same lines as {{dump ${other}}}`);
+				}
+				shown[body] = spec[0];
+				var from = 0;
+				for x in fields[1].split(", ") {
+					match ls[from:].findIndex(l => l.contains(x)) {
+						Some(i) => from += i,
+						None => wrong.push(`${p.file}: {{dump ${spec[0]}}} has ${x} before the part named before it, or not at all`),
+					}
+				}
+			}
+		}
+	}
+	if seen < 12 {
+		wrong.push(`only ${seen} figures were looked at`);
+	}
+	return Ok(wrong);
+}
+
+// lowerQuoted looks for each rule that the page on lowering quotes, in the
+// text of the rules, and for a rule about flags that are known or turned
+// round at each kind of block and each bool that reads flags.
+fn lowerQuoted(s: *Site) Result<List<string>, string> {
+	val bare = (t: string) => text.join(t.words().collect(), " ").replace("( ", "(").replace(" )", ")");
+	val rules = (rulesreadFile(s.root, "ARM64")?).concat(rulesreadFile(s.root, "ARM64latelower")?).map(r => bare(r.text)).collect();
+	var wrong: List<string> = [];
+	var seen = 0;
+	for m in regexOf("`(\\([^`]* => [^`]*)`").findAll(sourceOf(s.root, "docs/internals/pages/lower/arm64.md")?) {
+		val r = m.groupAt(1).unwrap("");
+		seen++;
+		if !rules.contains(bare(r)) {
+			wrong.push(`lower/arm64: there is no rule ${r}`);
+		}
+	}
+	if seen < 10 {
+		wrong.push(`the page on lowering quotes only ${seen} rules`);
+	}
+	// "Every reader of flags has a rule for each, with two exceptions": those of
+	// floating point have none for FlagConstant, those with noov none for
+	// InvertFlags. (CSEL and its like ask ccARM64Eval for the first.)
+	val of = (inner: string) => rules.map(r => regexOf(`^\((\w+)\s+\(${inner}\b`).find(r).map(m => m.groupAt(1).unwrap("")).unwrap("")).filter(n => n != "").collect();
+	val known, turned = of("FlagConstant"), of("InvertFlags");
+	for n in known.concat(turned) {
+		val float = n.endsWith("F") || n.startsWith("FL") || n.startsWith("FG");
+		val asks = known.contains(n) || rules.any(r => r.startsWith(`(${n} `) && r.contains("ccARM64Eval("));
+		if asks == float || turned.contains(n) == n.toLower().endsWith("noov") {
+			wrong.push(`lower/arm64: the rules for ${n} and flags are not as the page says`);
+		}
+	}
+	if len(known) < 40 {
+		wrong.push(`only ${len(known)} rules for known flags were found`);
+	}
+	return Ok(wrong);
+}
+
+// lowerPieces is the pseudocode of the pages, with what the compiler does
+// otherwise (running/lower/faults.txt).
+fn lowerPieces(s: *Site, faults: bool) Result<List<BuildreadPiece>, string> {
+	var out: List<BuildreadPiece> = [];
+	for p in s.pages.filter(p => p.file.startsWith("lower/")) {
+		var all = "";
+		for b in p.blocks {
+			if val Fence(info, body) = b {
+				if info.startsWith("pseudo") {
+					all += "\n" + body.trimEnd() + "\n";
+				}
+			}
+		}
+		if all != "" {
+			out.push(BuildreadPiece(page: p.file, body: all));
+		}
+	}
+	if !faults {
+		return Ok(out);
+	}
+	for c in (sourceOf(s.root, "docs/internals/running/lower/faults.txt")?).split("\n=== ").skip(1) {
+		val head, body = c.cut("\n").okOr("faults.txt: a change without its lines")?;
+		val page, _ = head.cut(" | ").okOr(`faults.txt: ${head}: no page`)?;
+		val was, now = ("\n" + body.trimEnd() + "\n").cut("\n---\n").okOr(`faults.txt: ${head}: no ---`)?;
+		val i = out.findIndex(p => p.page == page).okOr(`faults.txt: there is no page ${page}`)?;
+		if out[i].body.count(was + "\n") != 1 {
+			return Err(`faults.txt: ${head}: the lines are ${out[i].body.count(was + "\n")} times on the page, not once`);
+		}
+		out[i] = BuildreadPiece(page: page, body: out[i].body.replace(was + "\n", "\n" + now));
+	}
+	return Ok(out);
+}
+
+const lowerRead = keep<Result<*BuildreadProgram, string>>();
+
+fn lowerProgram(s: *Site) Result<*BuildreadProgram, string> { return lowerRead.get("", () => buildread(lowerPieces(s, true)?)); }
+
+// lowerTable is what the steps know of the operations of a machine.
+fn lowerTable(root: string, machine: string) Result<BuildrunVal, string> {
+	val t = &BuildrunTable(keys: [], vals: [], at: {});
+	for name, e in (ssatextOps(root, machine.toUpper())?).of {
+		t.put(BuildrunVal.Text(name), buildrunItems(e.flags.filter(f => lowerFacts.contains(f)).map(f => BuildrunVal.Text(f)).collect()));
+	}
+	return Ok(BuildrunVal.Table(t));
+}
+
+// lowerOne runs the steps of a pass, and says what is wrong.
+fn lowerOne(p: *BuildreadProgram, c: LowerCase, facts: BuildrunVal, what: string) (List<string>, *BuildRun) {
+	val run = buildrun(p);
+	val t = lowertextRead(run, c.before, facts);
+	if run.wrong == "" {
+		_ = run.callNamed(lowerSteps.find(x => x.0 == c.pass).map(x => x.1).unwrap(""), []);
+	}
+	// Chapter 4.17 has the values of amd64 that both read memory and compare.
+	if run.wrong.contains("see chapter 4.17") && what.endsWith("amd64") {
+		return ([], run);
+	}
+	val got = if run.wrong != "" { "stops: " + run.wrong } else { t.write().trimEnd() };
+	// Where the compiler stops, the steps have to stop too.
+	if got.startsWith("stops: ") && c.after.startsWith("stops: the compiler stops") {
+		return ([], run);
+	}
+	// What the text does not show, if that is right.
+	val astray = if run.wrong == "" && got.split("\nlast ").collect()[0] == c.after.trimEnd().split("\nlast ").collect()[0] { t.astray() } else { "" };
+	if astray != "" {
+		return ([`${c.pass}: ${c.name} of ${what}: ${astray}`], run);
+	}
+	return (buildliveDiffer(`${c.pass}: ${c.name} of ${what}`, got.split("\n").collect(), c.after.trimEnd().split("\n").collect()), run);
+}
+
+fn lowerCompared(s: *Site) Result<List<string>, string> {
+	val p = lowerProgram(s)?;
+	val asked = [
+		("running/main.gl", "linux/arm64", false), ("running/main.gl", "linux/amd64", false), ("running/main.gl", "linux/arm64", true),
+		("running/lower.gl", "linux/arm64", false), ("running/lower.gl", "linux/amd64", false), ("running/rulesch.gl", "linux/arm64", false),
+		("running/phis.gl", "linux/arm64", false), ("gloss/std/internal/strconv", "linux/arm64", false), ("gloss/std/text", "linux/arm64", false),
+		("gloss/std/internal/strconv", "linux/amd64", false),
+	];
+	val real = sync.mapAll(asked, a => lowerRecorded(s.lab, a.0, a.1, a.2))?;
+	val made = lowerMade(s.lab)?;
+	val arm, amd = lowerTable(s.root, "arm64")?, lowerTable(s.root, "amd64")?;
+	var jobs: List<(string, LowerCase, BuildrunVal)> = made.map(c => ("running/lower/made.txt", c, arm)).collect();
+	for i, a in asked {
+		if len(real[i]) < 8 {
+			return Ok([`the recorder wrote ${len(real[i])} cases of ${a.0} for ${a.1}`]);
+		}
+		for c in real[i] {
+			jobs.push((`${a.0} for ${a.1}`, c, if a.1.endsWith("arm64") { arm } else { amd }));
+		}
+	}
+	// The runs share the program, so it has to know every field before them.
+	for m in regexOf(`"(\w+)"`).findAll(sourceOf(s.root, "docs/internals/gen/lowertext.gl")?) {
+		_ = p.field(m.groupAt(1).unwrap(""));
+	}
+	// A run for each job would hold much, so only its counts are kept.
+	val yes = sync.guard(p.ids.map(_ => 0).collect());
+	val apart = sync.guard(0);
+	val out = sync.mapAll(jobs, j => {
+		val wrong, run = lowerOne(p, j.1, j.2, j.0);
+		if run.wrong.contains("see chapter 4.17") {
+			apart.change(n => { *n += 1; });
+		}
+		yes.change(l => {
+			for i, n in run.yes {
+				(*l)[i] += n;
+			}
+		});
+		return Ok<List<string>, string>(wrong);
+	})?;
+	var wrong = out.flatMap(l => l).collect();
+	if len(wrong) == 0 {
+		val ran = yes.read(l => l);
+		wrong = enumerate(p.ids).filter(x => ran[x.0] == 0 && !x.1.contains(" stop \"") && !p.ids.get(x.0 + 1).map(y => y.contains(" stop \"")).unwrap(false) && !x.1.contains(" split(v)") && !x.1.contains(" append v to old") && !x.1.contains("takeApart(v, old):")).map(x => `no function comes to: ${x.1}`).collect();
+	}
+	s.notes.push(`lower: ${len(jobs)} functions, each before and after a pass; ${apart.read(n => n)} for amd64 were set aside, which chapter 4.17 needs`);
+	// The first of each pass, so that no pass hides another.
+	val shown: Map<string, int> = {};
+	val some = wrong.filter(w => {
+		val pass = w.cut(":").unwrap((w, "")).0;
+		shown[pass] = shown.get(pass).unwrap(0) + 1;
+		shown.get(pass).unwrap(0) <= 4
+	}).collect();
+	return Ok(if len(some) == len(wrong) { some } else { some.concat([`and ${len(wrong) - len(some)} more of them`]) });
+}
+
+// {{check lower-facts}}: the facts of an operation that the steps ask for.
+fn lowerFactsSaid(s: *Site, t: Checked) Result<List<string>, string> {
+	var asked: List<string> = [];
+	for p in lowerPieces(s, false)? {
+		for m in regexOf(`has\(\w+, "(\w+)"\)`).findAll(p.body.replace("\n", " ")) {
+			val f = m.groupAt(1).unwrap("");
+			if !asked.contains(f) {
+				asked.push(f);
+			}
+		}
+	}
+	asked = asked.sortedBy(text.compare);
+	var wrong = differ("the facts that the steps ask for", t.table.rows.flatMap(r => codeOf(r[0])).collect().sortedBy(text.compare), asked);
+	wrong.push(...differ("the facts that lower.gl gives", asked, lowerFacts));
+	return Ok(wrong);
+}
+
+// lowerGiven are the fields that lowertextRead gives before the first step.
+fn lowerGiven(s: *Site) Result<List<string>, string> {
+	val src = sourceOf(s.root, "docs/internals/gen/lowertext.gl")?;
+	var out: List<string> = [];
+	for m in regexOf(`put\([\w.\[\]]+, "(\w+)"`).findAll(src) {
+		val f = m.groupAt(1).unwrap("");
+		if !out.contains(f) && f != "name" {
+			out.push(f);
+		}
+	}
+	return Ok(out.sortedBy(text.compare));
+}
+
+// {{check lower-state}}: the fields of the records, by the first column: all
+// that a function comes with.
+fn lowerState(s: *Site, t: Checked) Result<List<string>, string> {
+	val said = t.table.rows.flatMap(r => codeOf(r[1])).collect().sortedBy(text.compare);
+	var each: List<string> = [];
+	for f in said {
+		if !each.contains(f) {
+			each.push(f);
+		}
+	}
+	// Each field that a step reads is there, or some step sets it.
+	var wrong = differ("the fields of the records", each, lowerGiven(s)?);
+	val body = text.join((lowerPieces(s, false)?).map(p => p.body), "\n");
+	for m in regexOf(`\.([a-zA-Z]+)\b`).findAll(regexOf(`--.*|"[^"\n]*"`).replace(body, "")) {
+		val f = m.groupAt(1).unwrap("");
+		if !each.contains(f) && !body.contains("." + f + " <- ") && !body.contains("." + f + ", ") {
+			wrong.push(`a step reads the field ${f}, which nothing sets`);
+		}
+	}
+	return Ok(wrong);
+}
+
+// lowerBody is a function of the source without what follows it.
+fn lowerBody(src: string, from: string) string { return src.cut("\n" + from).unwrap(("", "")).1.cut("\n}\n").unwrap(("", "")).0; }
+
+// {{check lower-left}}: the general operations that checkLower lets pass.
+fn lowerLeft(s: *Site, t: Checked) Result<List<string>, string> {
+	val src = lowerBody(sourceOf(s.root, "compiler/lib/backend/ssa/lower.gl")?, "fn checkLower(");
+	val want = regexOf(`\bop([A-Z]\w*)`).findAll(src.cut("match v.op").unwrap(("", "")).1).map(m => m.groupAt(1).unwrap("")).collect().sortedBy(text.compare);
+	return Ok(differ("the general operations that stay", t.table.rows.flatMap(r => codeOf(r[0])).collect().sortedBy(text.compare), want));
+}
+
+// {{check lower-classes}}: the classes of the scheduler, in their order.
+fn lowerClasses(s: *Site, t: Checked) Result<List<string>, string> {
+	val src = sourceOf(s.root, "compiler/lib/backend/ssa/schedule.gl")?;
+	val want = regexOf(`\n\s*(score[A-Z]\w*) = \d+;`).findAll(src).map(m => m.groupAt(1).unwrap("")).collect();
+	return Ok(differ("the classes of the scheduler", t.table.rows.map(r => r[0] + " " + text.join(codeOf(r[1]), "")).collect(), enumerate(want).map(w => `${w.0} ${w.1}`).collect()));
+}
+
+// {{check lower-stays}}: the operations that tighten never moves.
+fn lowerStays(s: *Site, t: Checked) Result<List<string>, string> {
+	val src = lowerBody(sourceOf(s.root, "compiler/lib/backend/ssa/tighten.gl")?, "fn tighten(");
+	val want = regexOf(`\bop(Phi|Arg\w*|Select\w)\b`).findAll(src).map(m => m.groupAt(1).unwrap("")).collect();
+	var each: List<string> = [];
+	for w in want {
+		if !each.contains(w) {
+			each.push(w);
+		}
+	}
+	return Ok(differ("the operations that stay in their block", t.table.rows.flatMap(r => codeOf(r[0])).filter(x => x != "LoweredGetClosurePtr" && x != "nilCheck").collect().sortedBy(text.compare), each.sortedBy(text.compare)));
+}
+
+// lowerPart says which part of the least set a rule of arm64 is in, or none:
+// "general" has a general operation at its root and none of the machine on its
+// left side.
+fn lowerPart(ops: *SsatextOps, blocks: List<string>, r: RulesreadRule) string {
+	var inner: List<RulesreadTerm> = r.each.flatMap(e => e.left.args).collect();
+	var machine = false;
+	for len(inner) > 0 {
+		val t = inner[len(inner) - 1];
+		inner = inner[:len(inner) - 1].concat(t.args);
+		machine = machine || t.op != "" && lowerMachine(ops, blocks, t.op);
+	}
+	if !machine && r.roots().all(o => !lowerMachine(ops, blocks, o)) {
+		return "general";
+	}
+	if r.text.startsWith("(ADDconst [off1] (MOVDaddr") || regexOf(`^\(\w+ \[off1\] \{sym1\} \(MOVDaddr \[off2\] \{sym2\}`).find(r.text).isSome() {
+		return "addresses";
+	}
+	if regexOf(`^\(F(ADD|SUB|NEG|MUL|NMUL)[SD] (a )?\(F(NEG|MUL|NMUL)[SD] `).find(r.text).isSome() {
+		return "products";
+	}
+	if r.text.startsWith("(CMPW x (MOVDconst [c]))") {
+		return "flag";
+	}
+	return "";
+}
+
+fn lowerMachine(ops: *SsatextOps, blocks: List<string>, name: string) bool { return blocks.contains(name) || ops.of.get(name).map(e => e.machine != "").unwrap(false); }
+
+// lowerBlocks are the kinds of blocks of arm64.
+fn lowerBlocks(root: string) Result<List<string>, string> {
+	val general = ruleschreadKinds(root, "generic")?;
+	return Ok((ruleschreadKinds(root, "ARM64")?).keys().filter(k => general.get(k).isNone()).collect());
+}
+
+fn lowerParts(root: string) Result<Map<string, List<RulesreadRule>>, string> {
+	val ops, blocks = ssatextOps(root, "ARM64")?, lowerBlocks(root)?;
+	var out: Map<string, List<RulesreadRule>> = {};
+	for r in rulesreadFile(root, "ARM64")? {
+		val p = lowerPart(ops, blocks, r);
+		out[p] = out.get(p).unwrap([]).concat([r]);
+	}
+	return Ok(out);
+}
+
+// {{check lower-least}}: the parts of the least set, and how many lines each
+// has in the text of the rules.
+fn lowerLeastSaid(s: *Site, t: Checked) Result<List<string>, string> {
+	val parts = lowerParts(s.root)?;
+	val want = [("general", "general"), ("the test of the barrier", "flag"), ("variables in addresses", "addresses"), ("products and sums", "products")].map(p => `${p.0}: ${len(parts.get(p.1).unwrap([]))}`).collect().concat(["late: 1"]);
+	return Ok(differ("the least set of rules", t.table.rows.map(r => r[0] + ": " + r[1]).collect(), want));
+}
+
+// lowerLeastRun lowers functions with these rules alone, by the engine of
+// chapter 4.6, and looks for general operations that are left.
+fn lowerLeastRun(s: *Site) Result<List<string>, string> {
+	val parts = lowerParts(s.root)?;
+	val lines = ["general", "flag", "addresses", "products"].flatMap(p => parts.get(p).unwrap([]).map(r => r.line).collect()).collect();
+	val all = ruleschreadRules(s.root, "lower", "ARM64")?;
+	val some = (m: Map<string, List<RuleschrunRule>>) => {
+		var out: Map<string, List<RuleschrunRule>> = {};
+		for k, l in m {
+			out[k] = l.filter((r: RuleschrunRule) => r.at.startsWith("ARM64.rules:") && lines.contains(int.parse(r.at.trimPrefix("ARM64.rules:")).unwrap(0))).collect();
+		}
+		return out;
+	};
+	val rules = &RuleschrunRules(values: some(all.values), blocks: some(all.blocks), kinds: all.kinds);
+	val cases = enumerate(opscasesAll()).filter(c => c.0 % 4 == 0).map(c => c.1).collect();
+	val dir = opsrunPlace(s.lab, "lower-least", cases)?;
+	_ = opsrunCompile(s.lab, dir, "linux/arm64", "opscases.a", ["-d=" + text.join(cases.map(c => `ssa/writebarrier/dump=${c.name}`), ",")], [])?;
+	val stay = lowerStaying(s)?;
+	var dumps: Map<string, string> = {};
+	for e in fs.list(dir).collect().mapErr(e => e.error())? {
+		if e.name.endsWith(".dump") {
+			dumps[e.name.cut("_").unwrap((e.name, "")).0] = fs.readText(e.path).mapErr(e => e.error())?;
+		}
+	}
+	val out = sync.mapAll(cases, c => {
+		val f = match ruleschreadFunc(s.root, dumps.get(c.name).okOr(`no dump of ${c.name}`)?, c.name, "lower", "ARM64", {}) {
+			Ok(f) => f,
+			Err(_) => return Ok<string, string>("left out"),
+		};
+		f.fresh = f.next;
+		val e = &RuleschrunEngine(f: f, rules: rules);
+		if val Err(why) = e.drive(true) {
+			return Ok("left out");
+		}
+		val live = (ruleschreadLive(f)).1;
+		for b in f.blocks {
+			for v in b.values {
+				if live.get(v.id).isSome() && v.op.machine == "" && !stay.contains(v.op.name) {
+					return Ok(`${c.name}: ${v.op.name} is left, in ${c.body}`);
+				}
+			}
+		}
+		return Ok("");
+	})?;
+	val wrong = out.filter(o => o != "" && o != "left out").collect();
+	val left = out.filter(o => o == "left out").count(_ => true);
+	if left * 20 > len(cases) || len(cases) < 200 {
+		return Ok([`${left} of ${len(cases)} functions were left out: that is too many`]);
+	}
+	s.notes.push(`lower: ${len(lines)} lines of rules lower ${len(cases) - left} functions; ${left} were left out`);
+	return Ok(wrong[:min(len(wrong), 5)]);
+}
+
+// lowerStaying are the operations that the table on the page has.
+fn lowerStaying(s: *Site) Result<List<string>, string> {
+	val src = lowerBody(sourceOf(s.root, "compiler/lib/backend/ssa/lower.gl")?, "fn checkLower(");
+	return Ok(regexOf(`\bop([A-Z]\w*)`).findAll(src).map(m => m.groupAt(1).unwrap("")).collect().concat(["Copy", "Invalid"]));
+}

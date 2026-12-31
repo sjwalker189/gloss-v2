@@ -205,7 +205,7 @@ A term is explained in full where it first appears. This page has a short defini
 | lowered | machine-dependent | 4.16 | Said of SSA whose operations are instructions of the machine. |
 | two-address form | | 4.17 | An instruction whose result takes the place of its first operand, as most have on amd64. |
 | addressing mode | | 4.17 | The ways in which an instruction can compute an address: a register, plus a constant, plus a scaled register. |
-| flags | condition flags | 4.18 | The bits in which a comparison leaves its result for a branch. |
+| flags | condition flags | 4.19 | The bits in which a comparison leaves its result for a branch. |
 | rematerialization | made again | 4.20 | Computing a value again where it is needed, in place of keeping it. |
 | loop-invariant code | | 4.18 | What a loop computes in the same way on every turn. |
 | scheduling | instruction scheduling | 4.19 | Choosing the order of the values in a block. |

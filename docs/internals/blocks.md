@@ -345,6 +345,13 @@ is held to is in the last column.
 | `build-state` | check | the names that the steps share, by the first column | the names that the reader of the steps knows |
 | `build-words` | check | the words of a tree in text form | `running/build/tree.gl`, which writes them |
 | `buildtree` | stage | `{{dump buildtree FUNC}}`: the tree that SSA is built of, in the form of build/text | `running/build/record.gl`, which is the compiler with that one addition |
+| `lower-classes` | check | the classes of the scheduler: number, name in the compiler, what is in it, why | the constants in the source, in their order |
+| `lower-facts` | check | the facts of operations that the steps of 4.18 and 4.19 ask for | the steps of the pages |
+| `lower-least` | check | the parts of the least set of lowering rules, and how many lines each has | the text of the rules; `gen/lower.gl` lowers made functions with them alone |
+| `lower-left` | check | the general operations that may stay after lowering | `checkLower` in the source |
+| `lower-state` | check | the records that the steps of 4.18 and 4.19 work on, with their fields | the reader of functions, `gen/lowertext.gl`, and the steps of the pages |
+| `lower-stays` | check | the operations that `tighten` never moves | the source |
+| `stored` | stage | `{{dump stored FUNC PASS}}`: what `ssa` shows, with the values of each block as they stand in the list. The compiler prints values that have no order yet in another. PASS is one of those that `running/lower/text.gl` records | `running/lower/record.gl`, which is the compiler with that one addition |
 | `phis-kinds` | check | a pass, and the changes of blocks that it asks for, in their order | the source |
 | `phis-shapes` | check | the shapes of blocks in which other phis can be repaired, as conditions in words | the steps of the page, on the made functions of `running/phis-cases.txt` |
 | `phis-words` | check | the operations of a list; `poor`, `nomark` or `divides` says which | the source |
