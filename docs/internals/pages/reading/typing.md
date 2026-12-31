@@ -203,19 +203,9 @@ For `!(a == b)` or `a == b && c == d` the type goes down to the parts. The front
 ```pseudo | A value that is assigned, passed, returned or sent.
 assigned(n, t):
     n <- fit(n, t)
-    if t is Blank or identical(n.typ, t):
-        return n
-    op <- assignOp(n.typ, t)
-    must(op /= none)
-    c <- converted(op, n, t)
-    c.implicit <- true
-    return c
-
-converted(op, x, t):
-    c <- CONV(pos: now.place, typ: t,
-        x: x, tc: 1)
-    c.op <- op
-    return c
+    must(t is Blank or
+        identical(n.typ, t))
+    return n
 
 assignOp(s, d):
     if identical(s, d):
@@ -238,7 +228,7 @@ assignOp(s, d):
 
 There are few answers. If both have the same type, or one of them has no name and they are made alike, the bits are right already, and `CONVNOP` only changes the type. If the place is an interface, the value has to be wrapped: `CONVIFACE`. One interface becomes another also by `CONVIFACE`, even if both have the same methods, because their tables of methods are different objects. Only the interface without methods is spared, for it has no table.
 
-The reader of bodies hardly ever comes to `converted`, because the front end writes the conversions into the unit. There is one exception today: the keys of a map literal whose key type is an interface.
+The front end writes every conversion into the unit, so when a body is read, a value that is assigned has the type of its place already, and `assigned` has only to give numbers and `nil` theirs. (The back end's own function can convert there too. It is called again by later steps, which make assignments of their own.)
 
 ## Converting
 
