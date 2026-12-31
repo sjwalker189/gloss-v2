@@ -96,7 +96,6 @@ pub fn writeUnitTo(pkg: *types.Package, info: check.Info, dir: string, w: io.Wri
 		pub_.e.bool(false);
 	}
 	declareZeroNeeds(pkg);
-	declareDefaults(pkg, u);
 	declarePrivate(pkg);
 	var names: List<string>;
 	for n in pkg.scope.names() {
@@ -134,22 +133,28 @@ impl GoWriter {
 	}
 }
 
-// declareDefaults declares, in pkg's scope, the constant holding each
-// default value of a parameter of the package's functions and methods,
-// named as v1's parser names them (GlossDefault_f_p, GlossDefault_T_m_p),
-// so that other packages find them in its export data.
 // notLowerCamel reports whether the name of a pub function or method
 // isn't the one an importer makes of its exported name, which has a
-// capital letter: Div and URLPath (div, urlPath), not println.
+// capital letter: Div, URLPath and type_ (div, urlPath, type), not
+// println.
 fn notLowerCamel(name: string) bool {
-	if name == "" || strings.hasPrefix(name, "Gloss") {
+	if name == "" || isMadeName(name) {
 		return false;
 	}
-	if !('A' <= name[0] && name[0] <= 'Z') && !(len(name) > 1 && 'A' <= name[1] && name[1] <= 'Z') {
+	if !('A' <= name[0] && name[0] <= 'Z') && !(len(name) > 1 && 'A' <= name[1] && name[1] <= 'Z') && name[len(name) - 1] != '_' {
 		return false;
 	}
 	return types.normName(goName(name, true)) != name;
 }
+
+// isMadeName reports whether name, which starts with a capital letter, is
+// one that the compiler gives a declaration (GlossStatic_T_f), or one of
+// the prelude's that it calls (Gloss_str): code finds these as they are.
+fn isMadeName(name: string) bool {
+	return strings.hasPrefix(name, "Gloss") && madeNames.any(p => strings.hasPrefix(name, p));
+}
+
+const madeNames = ["Gloss_", "GlossStatic_", "GlossExt_", "GlossIfaceDefault_", "GlossDefault_", "GlossFieldDefault_", "GlossTypeDefault_"];
 
 // importedOtherwise reports whether an importer, which reads a field
 // that export data names with a capital letter as lowerCamel, would
@@ -188,11 +193,11 @@ fn declarePrivate(pkg: *types.Package) {
 	val fnsAsDeclared = asDeclared || p == types.Prelude;
 	var declared: List<(string, string, types.Pos)>;
 	for n in pkg.scope.names() {
-		if n == "" || strings.hasPrefix(n, "Gloss") {
+		if n == "" {
 			continue;
 		}
 		val capital = 'A' <= n[0] && n[0] <= 'Z';
-		if !capital && !(asDeclared && len(n) > 1 && 'A' <= n[1] && n[1] <= 'Z') {
+		if !capital && !(asDeclared && notLowerCamel(n)) {
 			continue;
 		}
 		if val Some(o) = pkg.scope.lookup(n) {
@@ -222,13 +227,13 @@ fn declarePrivate(pkg: *types.Package) {
 			}
 			match typeof(o) {
 				*types.Func => {
-					// (gloss test calls a test function by its name,
-					// pub or not.)
-					if !["Test", "Benchmark", "Fuzz", "Example"].any(p => strings.hasPrefix(n, p)) {
+					// (gloss test calls the test functions of test files
+					// by their names, pub or not.)
+					if !strings.hasSuffix(o.objPos().file, "_test.gl") || !["Test", "Benchmark", "Fuzz", "Example"].any(p => strings.hasPrefix(n, p)) {
 						marks.push(("GlossPrivate_" + n, o.objPos()));
 					}
 				}
-				*types.TypeName | *types.Var | *types.Const => {
+				*types.TypeName | *types.Var | *types.Const | *types.OverloadSet => {
 					marks.push(("GlossPrivate_" + n, o.objPos()));
 				}
 				_ => {},
@@ -236,11 +241,15 @@ fn declarePrivate(pkg: *types.Package) {
 		}
 	}
 	// A computed constant, GlossFixed_Name: export data has it as the
-	// variable it is.
+	// variable it is. And what is pub under a name that no capital letter
+	// can say so of, GlossPub_name.
 	for n in pkg.scope.names() {
 		if val Some(o) = pkg.scope.lookup(n) {
 			if val v, ok = o.(*types.Var); ok && v.fixed && o.objName() == n {
 				marks.push(("GlossFixed_" + goName(n, v.pub_), o.objPos()));
+			}
+			if types.hasNoCapital(n) && o.isPub() && o.objName() == n {
+				marks.push(("GlossPub_" + n, o.objPos()));
 			}
 		}
 	}
@@ -379,23 +388,6 @@ fn declareZeroNeeds(pkg: *types.Package) {
 	}
 }
 
-fn declareDefaults(pkg: *types.Package, u: *Unit) {
-	for f, _ in u.decls {
-		for p in f.sig.params {
-			if val Some(v) = p.defaultValue {
-				var name = "GlossDefault_" + types.joinNames(goName(f.name, f.pub_), p.name);
-				if val Some(r) = f.sig.recv {
-					name = "GlossDefault_" + types.joinNames(recvTypeName(r.typ), goName(f.name, f.pub_), p.name);
-				}
-				if pkg.scope.lookup(name).isSome() || basicConst(Some(v), p.typ).isNone() {
-					continue;
-				}
-				pkg.scope.insert(&types.Const(name: name, typ: p.typ, pkg: Some(pkg), pos: f.pos, value: constOfType(v, p.typ), pub_: true));
-			}
-		}
-	}
-}
-
 // defaultConsts declares, as v1 does, a constant GlossDefault_f_p
 // (GlossDefault_T_m_p for a method) for each default value of a
 // parameter: importers read the defaults from them. A default that isn't
@@ -409,9 +401,8 @@ fn defaultConsts(pkg: *types.Package, u: *Unit) {
 		}
 		val fd, file = d;
 		val ps = fd.params();
-		// (The function of an extension method, or of an interface's method
-		// with a body, has its receiver first.)
-		val first = if check.parseExtFunc(f.name).isSome() || u.info.defaultBodies.get(f).isSome() { 1 } else { 0 };
+		// (The function of an extension method has its receiver first.)
+		val first = if check.parseExtFunc(f.name).isSome() { 1 } else { 0 };
 		for i, p in ps {
 			if first + i >= len(f.sig.params) {
 				break;
@@ -428,7 +419,7 @@ fn defaultConsts(pkg: *types.Package, u: *Unit) {
 	}
 	// Those of interfaces' methods, and of the methods types got from them.
 	for name, d in u.info.ifaceDefaults {
-		if !strings.contains(name, "·") {
+		if !d.local {
 			carryDefault(pkg, u, name, d.value, d.file, d.param.typ, u.info.files[d.file].pos(d.value.syntax().start()));
 		}
 	}
@@ -511,13 +502,40 @@ fn carriedType(tv: check.TypeAndMode, t: types.Type) ?types.Type {
 		Some(v) => constType(v),
 		None => tv.typ,
 	};
-	// (Of a string | T: the member it is.)
-	if val u, ok = t.underlying().(*types.Union); ok && !types.isTypeParam(t) {
+	// (Which member of a string | T a constant is, a call's T decides:
+	// defaultMember. It is carried with the type it has alone.)
+	if val _, ok = t.underlying().(*types.Union); ok && !types.isTypeParam(t) {
 		if val Some(v) = tv.val {
-			own = check.constMember(u, tv.typ, v).map(j => u.members[j]) ?? own;
+			val b = types.defaultType(tv.typ);
+			own = if check.constMember(&types.Union(members: [b]), b, v).isSome() { b } else { constType(v) };
 		}
 	}
 	return if types.isUntyped(own) || types.hasTypeParams(own) { None } else { Some(own) };
+}
+
+// defaultMember returns the member of the union u that a default carried
+// with the type from, and the value v if it is a constant, is of: what it
+// is in the package that declares it, for the same type arguments.
+fn defaultMember(u: *types.Union, from: types.Type, v: ?constant.Value) int {
+	val exact = u.members.findIndex(m => types.identical(m, from));
+	if val Some(v) = v {
+		return exact ?? check.constMember(u, untypedOf(from), v).expect("a default's member");
+	}
+	return exact.expect("a default's member");
+}
+
+// untypedOf returns the type of a constant without one that has t.
+fn untypedOf(t: types.Type) types.Type {
+	if val b, ok = t.(*types.Basic); ok {
+		return match b.kind {
+			String => types.UntypedString,
+			Bool => types.UntypedBool,
+			F64 => types.UntypedFloat,
+			I32 => types.UntypedRune,
+			_ => types.UntypedInt,
+		};
+	}
+	return t;
 }
 
 // constType returns a basic type that holds v.
@@ -806,7 +824,7 @@ impl W {
 						for m in named.methods.filter(m => len(m.sig.tparams) == 0).collect() {
 							self.e.code(declMethod);
 							self.typ(named);
-							self.ident(pkgbits.syncSelector, m.pkg, funcGoName(m));
+							self.ident(pkgbits.syncSelector, methodPkg(m), funcGoName(m));
 						}
 					}
 				}
@@ -2650,7 +2668,7 @@ impl B {
 			for pair in [(x, y), (y, x)] {
 				val side, other = pair;
 				if strings.trimSpace(other.syntax().text()) == "nil" {
-					if val _, ok = self.typeOf(side).underlying().(*types.Union); ok {
+					if val u, ok = self.typeOf(side).underlying().(*types.Union); ok {
 						self.w.e.code(exprBinaryOp);
 						self.op(op);
 						self.w.e.code(exprFieldVal);
@@ -2660,7 +2678,7 @@ impl B {
 						self.posOf(b.syntax());
 						self.w.e.code(exprConst);
 						self.posOf(b.syntax());
-						self.w.typ(types.U8);
+						self.w.typ(tagTypeOf(u));
 						self.w.e.value(constant.makeInt64(0));
 						return;
 					}

@@ -1501,7 +1501,8 @@ fn main() {
 ```
 
 `void` is the type with one value, `void()`: the result of a function
-that returns nothing, and the `T` of a `Result<void, E>`.
+that returns nothing, and the `T` of a `Result<void, E>`. `()`, a tuple
+of nothing, is another way to write both the type and its value.
 
 ### Structs
 

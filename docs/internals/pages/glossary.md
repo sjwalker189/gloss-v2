@@ -110,6 +110,7 @@ A term is explained in full where it first appears. This page has a short defini
 | container | pkgbits | 3.1 | The format of units and export data: ten sections of elements that refer to one another by number. |
 | unit | | 3.1 | The file in which the front end hands a checked package to the back end. |
 | export data | | 3.3 | What a compiled package tells the packages that import it: its types, its declarations and the bodies that may be inlined. |
+| derived type | | 3.3 | In export data and the unit, a type with a type parameter in it. It belongs to one object, and is named by its place in the dictionary of that object. |
 | reference table | | 3.1 | The list at the start of an element of the container, with the other elements it refers to. |
 | varint | variable-length number | 3.1 | A number written in as few bytes as it needs, seven bits in each, the last byte below 0x80. |
 | interning | to intern | 3.1 | Keeping each text once, and naming it by its number or its address, so that equal texts are found without comparing them. |
