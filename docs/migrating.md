@@ -1279,3 +1279,8 @@ is refused.
 - **`fmt` prints an enum in a private field** as it prints one anywhere
   else: `{None}` for a `struct S { a: ?int }`, where it was `{{[] 0 0}}`, the
   slots that the enum is stored in. A test that compares such output changes.
+- **A type declared from `Result` has no zero value**, as `Result` has none:
+  with `type Parsed Result<int, string>`, a `var p: Parsed;` that is read
+  before it is assigned, a `Parsed` field that is left out and
+  `make(List<Parsed>, n)` are refused, where they gave `Ok(0)`. Give the
+  value: `var p = Parsed.Ok(0);`.

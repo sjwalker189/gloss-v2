@@ -1142,7 +1142,8 @@ element of `make(List<Options>, 2)` and `m[k]` of a missing key all hold
 zeros. `Options()` has the defaults ([Structs](#structs)).
 
 A pointer `*T`, a `sync.Channel`, a `Result` and a union without `nil`
-have no zero value, and nor has a struct, array or tuple that holds one,
+have no zero value, and nor has a type declared from one of these
+(`type Parsed Result<int, string>`), a struct, array or tuple that holds one,
 an enum whose first variant does, and an [opaque type](#opaque-types)
 outside its package, as many of the standard library are
 (`sync.Guarded`, `regex.Regex`, `net.Conn`): their functions make them. Wherever a program would come by a value of such a type
