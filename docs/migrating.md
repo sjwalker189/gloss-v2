@@ -1233,3 +1233,8 @@ is refused.
 
   To work on the copy, give it a name, `var own = x;`. A method that only
   reads should take `self`.
+- **`for x in f` of a function**, a `fn(fn(int) bool)`, is an error: a loop
+  goes over an `Iterator<T>`, as the reference said, and nothing made such a
+  function stop at a `break`. Write it as a generator, `fn visit()
+  Iterator<int> { yield 1; }`, and loop over `visit()`; or call it with a
+  function, `visit(n => { ...; return true; });`.

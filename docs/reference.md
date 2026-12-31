@@ -3213,7 +3213,8 @@ fn main() {
 
 `Iterator<T>` is [opaque](#opaque-types): generators make iterators,
 as do the prelude's `iter()` and lazy methods of lists, maps, sets and
-strings. A function value is not an iterator, an iterator is not
+strings. A function value is not an iterator, and no `for` goes over
+one: nothing would make it stop at a `break`. An iterator is not
 called, and there is no zero iterator (a variable of the type needs a
 value).
 
@@ -3241,6 +3242,22 @@ fn main() {}
 
 ```output
 Iterator<int> is opaque: a generator makes one
+```
+
+```gloss-error
+fn visit(emit: fn(int) bool) {
+	_ = emit(1) && emit(2);
+}
+
+fn main() {
+	for n in visit {
+		_ = n;
+	}
+}
+```
+
+```output
+a function is no iterator
 ```
 
 ```gloss-error

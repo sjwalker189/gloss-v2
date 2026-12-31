@@ -277,7 +277,7 @@ If the function has several results, all expressions are worked out before the f
 
 An iterator that calls the function again after it has answered `false` would run the body of a loop that is over. Such a program could print after its `break`. Languages where anyone can write the iterator by hand must guard against it: a variable holds the state of the loop, and each call of the body tests it.
 
-Gloss does not, because `Iterator<T>` is opaque. Only a [generator](generators.md) makes one, and there the compiler puts a test behind each `yield`. The checker also lets a loop go through a plain function of the form `fn(fn(int) bool)`. With one of those it is the duty of whoever writes it to stop, and nobody notices if it does not.
+Gloss does not, because `Iterator<T>` is opaque. Only a [generator](generators.md) makes one, and there the compiler puts a test behind each `yield`. A plain function of the form `fn(fn(int) bool)` could forget the answer, and [the checker lets no loop go over one](../stmts/loops.md#what-is-gone-through).
 
 ## Why so
 
@@ -305,10 +305,3 @@ For each way out, count what ran: write a generator that prints before and behin
 | a return in a loop in a loop leaves only the inner one |
 | the mark is not set |
 | results that one call gives are set one by one |
-
-One mistake of Gloss's own compiler belongs here:
-
-{{check arms-faults}}
-| Mistake of the compiler | Program | What happens |
-| --- | --- | --- |
-| a loop with one name over a function whose yield takes two different types | `for k in q { }`, with a `q` of the type `fn(fn(int, string) bool)` | an internal error |
