@@ -1,0 +1,713 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The text form of the page parts/form, and the functions that chapters
+// before 4.13 give to its steps: records for the runner of the pages'
+// pseudocode (buildrun.gl), read from the text and compared with another
+// text. running/parts/hook.gl is the compiler's side.
+
+import std.text;
+
+// partstextWords splits a line at blanks. What is in quotes or brackets is
+// one word.
+fn partstextWords(l: string) List<string> {
+	var out: List<string> = [];
+	var i = 0;
+	for i < len(l) {
+		if l[i] == ' ' {
+			i++;
+			continue;
+		}
+		var j = i;
+		var deep = 0;
+		for j < len(l) && (deep > 0 || l[j] != ' ') {
+			match l[j] {
+				'[' | '{' => deep++,
+				']' | '}' => deep--,
+				'"' => {
+					j++;
+					for j < len(l) && l[j] != '"' {
+						if l[j] == '\\' {
+							j++;
+						}
+						j++;
+					}
+				}
+				_ => {}
+			}
+			j++;
+		}
+		out.push(l[i:j]);
+		i = j;
+	}
+	return out;
+}
+
+fn partstextList(s: string) List<string> { partstextWords(s[1:len(s) - 1]) }
+
+fn partstextAfter(r: List<string>, word: string) string {
+	return r.indexOf(word).map(i => r[i + 1]).unwrap("");
+}
+
+// partstextSilent are the operations at which a debugger never stops.
+const partstextSilent = ruleschssaNoMark;
+
+// A PartstextHost is a function that steps work on.
+struct PartstextHost {
+	run: *BuildRun,
+	ops: Map<string, *RuleschssaOp>,
+	root: string,
+	rows: Map<string, List<string>> = {},
+	recs: Map<string, *BuildrunRec> = {}, // types, symbols and so on by their numbers
+	links: Map<string, *BuildrunRec> = {}, // types by their names
+	kept: Map<string, *BuildrunRec> = {}, // constants, by operation, type and number
+	next: int = 1,
+	machine: string = "", // "arm64" or "amd64"
+	name: string = "",
+	coarse: bool = false, // compare no columns, which the rule engine does not have
+}
+
+struct PartstextPiece {
+	pass: string,
+	before: List<string>,
+	after: List<string>,
+}
+
+// partstextPieces are the functions of a recording.
+fn partstextPieces(src: string) List<PartstextPiece> {
+	var out: List<PartstextPiece> = [];
+	var before: List<string> = [];
+	for piece in ("\n" + src).split("\n=== ").skip(1) {
+		val l = piece.split("\n").collect();
+		val end = l.indexOf("end").unwrap(len(l));
+		if val Some(pass) = l[0].cutPrefix("before ") {
+			before = l[1:end];
+		} else {
+			out.push(PartstextPiece(pass: l[0].trimPrefix("after "), before: before, after: l[1:end]));
+		}
+	}
+	return out;
+}
+
+fn partstextNew(p: *BuildreadProgram, root: string, machine: string) Result<*PartstextHost, string> {
+	val run = buildrun(p);
+	val h = &PartstextHost(run: run, ops: ruleschreadOps(root, if machine == "arm64" { "ARM64" } else { "AMD64" })?, root: root, machine: machine);
+	run.extra = Some((name, args) => h.builtin(name, args));
+	run.globals = make(List<BuildrunVal>, len(p.notation.given));
+	return Ok(h);
+}
+
+fn partstextNum(s: string) BuildrunVal { BuildrunVal.Num(i64.parse(s).unwrap(0)) }
+
+impl PartstextHost {
+	fn get(self, r: *BuildrunRec, name: string) BuildrunVal { return self.run.get(r, name); }
+
+	fn put(self, r: *BuildrunRec, name: string, v: BuildrunVal) { self.run.put(r, name, v); }
+
+	fn recOf(self, v: BuildrunVal) *BuildrunRec {
+		if val Rec(r) = v {
+			return r;
+		}
+		_ = self.run.fail(`${buildrunSay(v)} is no record`);
+		return &BuildrunRec(id: -1, kind: "nothing", names: [], vals: []);
+	}
+
+	fn str(self, r: *BuildrunRec, name: string) string {
+		if val Text(s) = self.get(r, name) {
+			return s;
+		}
+		return "";
+	}
+
+	fn num(self, r: *BuildrunRec, name: string) i64 {
+		if val Num(n) = self.get(r, name) {
+			return n;
+		}
+		return 0;
+	}
+
+	fn list(self, r: *BuildrunRec, name: string) List<BuildrunVal> {
+		if val List(l) = self.get(r, name) {
+			return l.items;
+		}
+		return [];
+	}
+
+	fn load(&self, l: List<string>) {
+		val w = partstextWords(l[0]);
+		self.name = text.unquote(w[1]).unwrap(w[1]);
+		for s in l {
+			val r = partstextWords(s);
+			if len(r) > 1 && !s.startsWith(" ") {
+				self.rows[r[0] + " " + r[1]] = r;
+			}
+		}
+		val run = self.run;
+		val f = run.rec("func");
+		self.put(f, "runtime", BuildrunVal.Bool(w.contains("runtime")));
+		run.setGlobal("fn", BuildrunVal.Rec(f));
+		run.setGlobal("nowhere", BuildrunVal.Text("(?)"));
+		run.setGlobal("frame", BuildrunVal.Num(i64.parse(w[4]).unwrap(0)));
+		for g in partsrunTypes {
+			run.setGlobal(g.0, BuildrunVal.Rec(self.common(g.1)));
+		}
+		var at = f;
+		val blocks: List<BuildrunVal> = [];
+		val names: List<BuildrunVal> = [];
+		val table = &BuildrunTable(keys: [], vals: [], at: {});
+		for s in l {
+			val r = partstextWords(s);
+			match r[0] {
+				"ids" => self.next = 1 << 40,
+				"own" => for w in ["args", "results"] {
+					self.put(f, w, buildrunItems(partstextList(partstextAfter(r, w)).map(x => {
+						val n, rest = x.cut(":").unwrap(("", ""));
+						val p = self.place(rest);
+						self.put(p, "sym", BuildrunVal.Rec(self.variable(n)));
+						return BuildrunVal.Rec(p);
+					}).collect()));
+				},
+				"block" => {
+					at = self.block(r[1]);
+					blocks.push(BuildrunVal.Rec(at));
+					self.put(at, "kind", BuildrunVal.Text(r[2]));
+					self.put(at, "pos", BuildrunVal.Text(r[3]));
+					self.put(at, "likely", BuildrunVal.Num(if r.contains("likely") { 1 } else if r.contains("unlikely") { -1 } else { 0 }));
+					if r.contains("entry") {
+						run.setGlobal("entry", BuildrunVal.Rec(at));
+					}
+					for w in r[4:r.indexOf("on").unwrap(4)] {
+						if w[0] == '{' {
+							self.put(at, "sym", self.aux(w));
+						} else if w[0] == '[' {
+							self.put(at, "num", partstextNum(w[1:len(w) - 1]));
+						}
+					}
+					self.put(at, "controls", buildrunItems([]));
+					self.setList(at, "controls", partstextList(partstextAfter(r, "on")).map(c => BuildrunVal.Rec(self.value(c))).collect());
+					self.put(at, "values", buildrunItems([]));
+				}
+				"names" => for x in partstextList(r[1]) {
+					names.push(BuildrunVal.Rec(self.slot(x)));
+				},
+				"values" => table.put(BuildrunVal.Rec(self.slot(r[1])), buildrunItems(partstextList(r[2]).map(x => BuildrunVal.Rec(self.value(x))).collect())),
+				_ => if s.startsWith("  ") {
+					val v = self.value(r[0]);
+					self.put(v, "op", BuildrunVal.Text(r[2]));
+					self.put(v, "typ", BuildrunVal.Rec(self.typ(r[3])));
+					self.put(v, "pos", BuildrunVal.Text(r[len(r) - 1]));
+					self.put(v, "block", BuildrunVal.Rec(at));
+					var args: List<BuildrunVal> = [];
+					for w in r[4:len(r) - 1] {
+						match w[0] {
+							'{' => self.put(v, "sym", self.aux(w)),
+							'[' => self.put(v, "num", partstextNum(w[1:len(w) - 1])),
+							_ => args.push(BuildrunVal.Rec(self.value(w))),
+						}
+					}
+					self.setList(v, "args", args);
+					if val List(l) = self.get(at, "values") {
+						l.items.push(BuildrunVal.Rec(v));
+					}
+					match r[2] {
+						"SP" => run.setGlobal("sp", BuildrunVal.Rec(v)),
+						"SB" => run.setGlobal("sb", BuildrunVal.Rec(v)),
+						"InitMem" => run.setGlobal("start", BuildrunVal.Rec(v)),
+						_ => {}
+					}
+				},
+			}
+		}
+		// The ways need all blocks.
+		for b in blocks {
+			val r = self.rows["block " + self.str(self.recOf(b), "name")];
+			for x in ["from", "to"] {
+				self.put(self.recOf(b), if x == "from" { "preds" } else { "succs" }, buildrunItems(partstextList(partstextAfter(r, x)).map(w => {
+					val e = run.rec("Edge");
+					val to, k = w.cut(":").unwrap((w, "0"));
+					self.put(e, "block", BuildrunVal.Rec(self.block(to)));
+					self.put(e, "at", partstextNum(k));
+					return BuildrunVal.Rec(e);
+				}).collect()));
+			}
+		}
+		for b in blocks {
+			for i, e in self.list(self.recOf(b), "succs") {
+				val to = self.recOf(self.get(self.recOf(e), "block"));
+				self.put(self.recOf(self.list(to, "preds")[int(self.num(self.recOf(e), "at"))]), "at", BuildrunVal.Num(i64(i)));
+			}
+		}
+		for x in l.find(s => s.startsWith("kept ")).map(s => partstextList(partstextWords(s)[1])).unwrap([]) {
+			val v = self.value(x);
+			self.kept[self.keptKey(self.str(v, "op"), self.recOf(self.get(v, "typ")), self.num(v, "num"))] = v;
+		}
+		run.setGlobal("blocks", buildrunItems(blocks));
+		run.setGlobal("names", buildrunItems(names));
+		run.setGlobal("values", BuildrunVal.Table(table));
+	}
+
+	fn keptKey(self, op: string, t: *BuildrunRec, n: i64) string { return `${op} ${t.id} ${n}`; }
+
+	// setList sets the arguments of a value or the controls of a block, and
+	// keeps the numbers of uses right.
+	fn setList(&self, r: *BuildrunRec, field: string, l: List<BuildrunVal>) {
+		for a in l {
+			self.use(a, 1);
+		}
+		for a in self.list(r, field) {
+			self.use(a, -1);
+		}
+		self.put(r, field, buildrunItems([...l]));
+	}
+
+	fn use(&self, a: BuildrunVal, n: i64) {
+		val r = self.recOf(a);
+		self.put(r, "uses", BuildrunVal.Num(self.num(r, "uses") + n));
+	}
+
+	fn keep(&self, id: string, make: fn(*BuildrunRec)) *BuildrunRec {
+		if val Some(r) = self.recs.get(id) {
+			return r;
+		}
+		val r = self.run.rec(match id[0] {
+			't' => "type",
+			'y' => "symbol",
+			'n' => "variable",
+			'c' => "call",
+			's' => "slot",
+			'b' => "block",
+			_ => "value",
+		});
+		self.recs[id] = r;
+		self.put(r, "name", BuildrunVal.Text(id));
+		make(r);
+		return r;
+	}
+
+	fn value(&self, id: string) *BuildrunRec {
+		return self.keep(id, r => {
+			self.put(r, "op", BuildrunVal.Text("Invalid"));
+			self.put(r, "num", BuildrunVal.Num(0));
+			self.put(r, "uses", BuildrunVal.Num(0));
+			self.put(r, "args", buildrunItems([]));
+		});
+	}
+
+	fn block(&self, id: string) *BuildrunRec { return self.keep(id, _ => {}); }
+
+	// typeRow is the number of a type that is always there.
+	fn typeRow(self, link: string) string {
+		for i in 20 {
+			if val Some(r) = self.rows.get(`type t${i}`) {
+				if r[len(r) - 1] == "\"" + link + "\"" {
+					return `t${i}`;
+				}
+			}
+		}
+		return "t0";
+	}
+
+	// common is a type that the steps name, in the text or not.
+	fn common(&self, link: string) *BuildrunRec {
+		for id, r in self.rows {
+			if id.startsWith("type ") && r[len(r) - 1] == text.quote(link) {
+				return self.typ(r[1]);
+			}
+		}
+		val t = self.run.rec("type");
+		self.typeAs(t, link, if link == "unsafe.Pointer" { "RAWPTR" } else { link.toUpper() }, BuildrunVal.Num(8), BuildrunVal.Num(8), link == "unsafe.Pointer");
+		return t;
+	}
+
+	fn typ(&self, id: string) *BuildrunRec {
+		return self.keep(id, t => {
+			val r = self.rows[`type ${id}`];
+			val link = text.unquote(r[len(r) - 1]).unwrap("");
+			self.typeAs(t, link, r[2], partstextNum(partstextAfter(r, "size")), partstextNum(partstextAfter(r, "align")), r.contains("pointers"));
+			for w in ["value", "empty", "brief", "outside"] {
+				if r.contains(w) {
+					self.put(t, w, BuildrunVal.Bool(true));
+				}
+			}
+			if val e = partstextAfter(r, "elem"); e != "" {
+				self.put(t, "elem", BuildrunVal.Rec(self.typ(e)));
+			}
+			if r[2] == "ARRAY" {
+				self.put(t, "len", partstextNum(partstextAfter(r, "len")));
+			}
+			val fs = partstextAfter(r, "fields");
+			if fs != "" {
+				self.put(t, "fields", buildrunItems(partstextList(fs).map(x => {
+					val p = x.split(":").collect();
+					return self.field(self.typ(p[0]), partstextNum(p.get(1).unwrap("0")), p.get(2).unwrap(""));
+				}).collect()));
+			}
+		});
+	}
+
+	fn field(&self, t: *BuildrunRec, at: BuildrunVal, name: string) BuildrunVal {
+		val f = self.run.rec("field");
+		self.put(f, "typ", BuildrunVal.Rec(t));
+		self.put(f, "offset", at);
+		self.put(f, "name", BuildrunVal.Text(name));
+		return BuildrunVal.Rec(f);
+	}
+
+	fn typeAs(&self, t: *BuildrunRec, link: string, kind: string, size: BuildrunVal, align: BuildrunVal, pointers: bool) {
+		self.put(t, "link", BuildrunVal.Text(link));
+		self.put(t, "kind", BuildrunVal.Text(kind));
+		self.put(t, "size", size);
+		self.put(t, "align", align);
+		self.put(t, "pointers", BuildrunVal.Bool(pointers));
+		val word = if val Num(n) = size { n == 8 } else { false };
+		self.put(t, "direct", BuildrunVal.Bool(pointers && word));
+		if self.links.get(link).isNone() {
+			self.links[link] = t;
+		}
+	}
+
+	fn pointerTo(&self, t: *BuildrunRec) *BuildrunRec {
+		val link = "*" + self.str(t, "link");
+		if val Some(p) = self.links.get(link) {
+			return p;
+		}
+		val p = self.run.rec("type");
+		val outside = buildrunYes(self.get(t, "outside"));
+		self.typeAs(p, link, "PTR", BuildrunVal.Num(8), BuildrunVal.Num(8), !outside);
+		self.put(p, "elem", BuildrunVal.Rec(t));
+		return p;
+	}
+
+	// together is the type of several results, or of a pair.
+	fn together(&self, kind: string, l: List<BuildrunVal>) *BuildrunRec {
+		val link = "(" + text.join(l.map(t => self.str(self.recOf(t), "link")), ", ") + ")";
+		if val Some(t) = self.links.get(link) {
+			if self.str(t, "kind") == kind {
+				return t;
+			}
+		}
+		val t = self.run.rec("type");
+		self.typeAs(t, link, kind, BuildrunVal.Num(0), BuildrunVal.Num(0), false);
+		self.put(t, "fields", buildrunItems(l.map(x => self.field(self.recOf(x), BuildrunVal.Num(0), "")).collect()));
+		return t;
+	}
+
+	fn sym(&self, id: string) *BuildrunRec {
+		return self.keep(id, r => {
+			val w = self.rows[`sym ${id}`];
+			self.put(r, "link", BuildrunVal.Text(text.unquote(w[2]).unwrap(w[2])));
+			self.put(r, "readonly", BuildrunVal.Bool(w.contains("rodata")));
+		});
+	}
+
+	fn symbolOf(&self, link: string) BuildrunVal {
+		for id, r in self.rows {
+			if id.startsWith("sym ") && r[2] == text.quote(link) {
+				return BuildrunVal.Rec(self.sym(r[1]));
+			}
+		}
+		val key = "y " + link;
+		return BuildrunVal.Rec(self.keep(key, r => {
+			self.put(r, "link", BuildrunVal.Text(link));
+			self.put(r, "readonly", BuildrunVal.Bool(false));
+		}));
+	}
+
+	fn variable(&self, id: string) *BuildrunRec {
+		return self.keep(id, r => {
+			if id == "n-" {
+				return;
+			}
+			val w = self.rows[`var ${id}`];
+			self.put(r, "class", BuildrunVal.Text(w[2]));
+			self.put(r, "typ", BuildrunVal.Rec(self.typ(w[3])));
+			self.put(r, "link", BuildrunVal.Text(text.unquote(w[len(w) - 1]).unwrap("")));
+			self.put(r, "addrtaken", BuildrunVal.Bool(w.contains("addrtaken")));
+			if val at = partstextAfter(w, "at"); at != "" {
+				self.put(r, "at", partstextNum(at));
+			}
+		});
+	}
+
+	// place is where one argument or result is: t4:i0,i1 or t6@16.
+	fn place(&self, s: string) *BuildrunRec {
+		val r = self.run.rec("place");
+		val t, regs = if val Some(p) = s.cut(":") { p } else { (s, "") };
+		val id, at = t.cut("@").unwrap((t, "0"));
+		self.put(r, "typ", BuildrunVal.Rec(self.typ(id)));
+		self.put(r, "offset", partstextNum(at));
+		self.put(r, "regs", buildrunItems(if regs == "" { [] } else { regs.split(",").map(x => BuildrunVal.Text(x)).collect() }));
+		return r;
+	}
+
+	fn call(&self, id: string) *BuildrunRec {
+		return self.keep(id, r => {
+			val w = self.rows[`call ${id}`];
+			if w[2] != "-" {
+				self.put(r, "func", BuildrunVal.Rec(self.sym(w[2])));
+			}
+			for k in ["args", "results"] {
+				self.put(r, k, buildrunItems(partstextList(partstextAfter(w, k)).map(x => BuildrunVal.Rec(self.place(x))).collect()));
+			}
+		});
+	}
+
+	fn slot(&self, id: string) *BuildrunRec {
+		val w = self.rows[`slot ${id}`];
+		val n, plus = w[2].cut("+").unwrap((w[2], "0"));
+		val of = partstextAfter(w, "of");
+		return self.slotOf(self.variable(n), i64.parse(plus).unwrap(0), self.typ(w[3]), if of == "" { None } else { Some(self.slot(of)) }, i64.parse(partstextAfter(w, "at")).unwrap(0));
+	}
+
+	fn slotOf(&self, n: *BuildrunRec, offset: i64, t: *BuildrunRec, of: ?*BuildrunRec, at: i64) *BuildrunRec {
+		val key = `s ${n.id} ${offset} ${t.id} ${of.map(o => o.id).unwrap(0)} ${at}`;
+		return self.keep(key, r => {
+			self.put(r, "sym", BuildrunVal.Rec(n));
+			self.put(r, "offset", BuildrunVal.Num(offset));
+			self.put(r, "typ", BuildrunVal.Rec(t));
+			if val Some(o) = of {
+				self.put(r, "of", BuildrunVal.Rec(o));
+			}
+			self.put(r, "at", BuildrunVal.Num(at));
+		});
+	}
+
+	fn aux(&self, w: string) BuildrunVal {
+		val x = w[1:len(w) - 1];
+		match x[0] {
+			't' => return BuildrunVal.Rec(self.typ(x)),
+			'y' => return BuildrunVal.Rec(self.sym(x)),
+			'c' => return BuildrunVal.Rec(self.call(x)),
+			'n' => {
+				if val Some((n, at)) = x.cut("+") {
+					return self.partOf(self.variable(n), i64.parse(at).unwrap(0));
+				}
+				return BuildrunVal.Rec(self.variable(x));
+			}
+			_ => return BuildrunVal.Text(x),
+		}
+	}
+
+	fn partOf(&self, n: *BuildrunRec, at: i64) BuildrunVal {
+		val r = self.run.rec("part");
+		self.put(r, "sym", BuildrunVal.Rec(n));
+		self.put(r, "offset", BuildrunVal.Num(at));
+		return BuildrunVal.Rec(r);
+	}
+
+	fn newValue(&self, b: *BuildrunRec, pos: string, op: string, t: BuildrunVal, args: List<BuildrunVal>, num: i64, sym: BuildrunVal) *BuildrunRec {
+		val v = self.value(`v${self.next}`);
+		self.next++;
+		self.put(v, "op", BuildrunVal.Text(op));
+		self.put(v, "typ", t);
+		self.put(v, "pos", BuildrunVal.Text(if partstextSilent.contains(op) { partstextMark(pos, "-") } else { pos }));
+		self.put(v, "block", BuildrunVal.Rec(b));
+		self.put(v, "num", BuildrunVal.Num(num));
+		self.put(v, "sym", sym);
+		self.setList(v, "args", args);
+		if val List(l) = self.get(b, "values") {
+			l.items.push(BuildrunVal.Rec(v));
+		}
+		return v;
+	}
+
+	// become is another operation for a value.
+	fn become(&self, v: *BuildrunRec, op: string, args: List<BuildrunVal>, num: i64, sym: BuildrunVal) {
+		val key = self.keptKey(self.str(v, "op"), self.recOf(self.get(v, "typ")), self.num(v, "num"));
+		if val Some(k) = self.kept.get(key) {
+			if k == v {
+				delete(self.kept, key);
+			}
+		}
+		self.put(v, "op", BuildrunVal.Text(op));
+		self.put(v, "num", BuildrunVal.Num(num));
+		self.put(v, "sym", sym);
+		self.setList(v, "args", args);
+	}
+
+	// say is what a number or reference is, whatever its number in the text
+	// is. known are the variables that are in the text before the pass: the
+	// numbers of the others mean nothing.
+	fn say(self, v: BuildrunVal, known: Map<string, bool>) string {
+		if val Text(s) = v {
+			return s;
+		}
+		if val Rec(r) = v {
+			return match r.kind {
+				"type" => self.link(r),
+				"symbol" => "symbol " + self.str(r, "link"),
+				"variable" => if known.get(self.str(r, "name")).isSome() { self.str(r, "name") } else { `new ${self.str(r, "class")} ${self.str(r, "link")}` },
+				"part" => `${self.say(self.get(r, "sym"), known)}+${self.num(r, "offset")}`,
+				"call" => `call ${self.say(self.get(r, "func"), known)} ${self.places(r)}`,
+				_ => r.kind,
+			};
+		}
+		return "";
+	}
+
+	fn places(self, r: *BuildrunRec) string {
+		return text.join(["args", "results"].map(k => text.join(self.list(r, k).map(p => {
+			val x = self.recOf(p);
+			return `${self.str(self.recOf(self.get(x, "typ")), "link")} ${self.num(x, "offset")} ${buildrunKey(self.get(x, "regs"))}`;
+		}), "; ")), " => ");
+	}
+
+	fn link(self, t: *BuildrunRec) string {
+		val k = self.str(t, "kind");
+		return (if k == "STRUCT" || k == "ARRAY" { "" } else { k + " " }) + self.str(t, "link");
+	}
+
+	// head is a value without its arguments.
+	fn head(self, v: *BuildrunRec, known: Map<string, bool>) string {
+		return `${self.str(v, "op")} ${self.link(self.recOf(self.get(v, "typ")))} {${self.say(self.get(v, "sym"), known)}} [${self.num(v, "num")}] ${len(self.list(v, "args"))} ${self.posOf(v)}`;
+	}
+
+	fn posOf(self, r: *BuildrunRec) string {
+		val s = self.str(r, "pos");
+		return if self.coarse { text.join(s.trimSuffix(")").split(":").take(2), ":") } else { s };
+	}
+
+	fn blockHead(self, b: *BuildrunRec, known: Map<string, bool>) string {
+		return `${self.str(b, "kind")} ${self.posOf(b)} likely ${self.num(b, "likely")} {${self.say(self.get(b, "sym"), known)}} [${self.num(b, "num")}] on ${len(self.list(b, "controls"))}`;
+	}
+
+	fn blocksOf(self) List<*BuildrunRec> { return self.run.items(self.run.global("blocks")).map(b => self.recOf(b)).collect(); }
+
+	fn ways(self, b: *BuildrunRec, field: string) List<*BuildrunRec> { return self.list(b, field).map(e => self.recOf(self.get(self.recOf(e), "block"))).collect(); }
+
+	// needed are the blocks that are reached and the values that something
+	// needs.
+	fn needed(self) (Map<int, bool>, Map<int, bool>) {
+		val reached: Map<int, bool> = {};
+		var work = [self.recOf(self.run.global("entry"))];
+		for len(work) > 0 {
+			val b = work[len(work) - 1];
+			work = work[:len(work) - 1];
+			if reached.get(b.id).isSome() {
+				continue;
+			}
+			reached[b.id] = true;
+			val to = self.ways(b, "succs");
+			work.push(...if self.str(b, "kind") == "First" { to[:1] } else { to });
+		}
+		val live: Map<int, bool> = {};
+		work = [];
+		for b in self.blocksOf() {
+			if reached.get(b.id).isSome() {
+				work.push(...self.list(b, "controls").map(c => self.recOf(c)).collect());
+				for x in self.list(b, "values") {
+					val v = self.recOf(x);
+					val op = self.str(v, "op");
+					if val Some(o) = self.ops.get(op) {
+						if o.call || o.sideEffects || o.nilCheck || op == "InlMark" {
+							work.push(v);
+						}
+					}
+				}
+			}
+		}
+		for len(work) > 0 {
+			val v = work[len(work) - 1];
+			work = work[:len(work) - 1];
+			if live.get(v.id).isSome() {
+				continue;
+			}
+			live[v.id] = true;
+			val from = if self.str(v, "op") == "Phi" { self.ways(self.recOf(self.get(v, "block")), "preds") } else { [] };
+			for i, a in self.list(v, "args") {
+				if len(from) <= i || reached.get(from[i].id).isSome() {
+					work.push(self.recOf(a));
+				}
+			}
+		}
+		return reached, live;
+	}
+
+	// differ says how this function differs from another, or "". The needed
+	// values of each block have to be the same ones in the same order.
+	fn differ(self, o: *PartstextHost, known: Map<string, bool>) string {
+		val mine, theirs = self.blocksOf(), o.blocksOf();
+		if len(mine) != len(theirs) {
+			return `${len(mine)} blocks, and not ${len(theirs)}`;
+		}
+		val reached, live = self.needed();
+		val reachedToo, liveToo = o.needed();
+		val pair: Map<int, int> = {};
+		val at: Map<int, int> = {};
+		for i, b in mine {
+			at[b.id] = theirs[i].id;
+		}
+		for i, b in mine {
+			val c = theirs[i];
+			if reached.get(b.id).isSome() != reachedToo.get(c.id).isSome() {
+				return `block ${i} is reached in one only`;
+			}
+			if reached.get(b.id).isNone() {
+				continue;
+			}
+			val x, y = self.blockHead(b, known), o.blockHead(c, known);
+			if x != y {
+				return `block ${i}: ${x}, and not ${y}`;
+			}
+			for w in ["preds", "succs"] {
+				if text.join(self.ways(b, w).map(z => `${at.get(z.id).unwrap(0)}`), " ") != text.join(o.ways(c, w).map(z => `${z.id}`), " ") {
+					return `block ${i}: other ${w}`;
+				}
+			}
+			val vs = self.list(b, "values").map(v => self.recOf(v)).filter(v => live.get(v.id).isSome()).collect();
+			val ws = o.list(c, "values").map(v => o.recOf(v)).filter(v => liveToo.get(v.id).isSome()).collect();
+			for k in max(len(vs), len(ws)) {
+				val x = if k < len(vs) { self.head(vs[k], known) } else { "nothing" };
+				val y = if k < len(ws) { o.head(ws[k], known) } else { "nothing" };
+				if x != y {
+					return `block ${i}, value ${k}: ${x}, and not ${y}`;
+				}
+				pair[vs[k].id] = ws[k].id;
+			}
+		}
+		for i, b in mine {
+			if reached.get(b.id).isNone() {
+				continue;
+			}
+			val c = theirs[i];
+			val same = (l: List<BuildrunVal>, m: List<BuildrunVal>, from: List<*BuildrunRec>) => enumerate(l).all(p => len(from) > p.0 && reached.get(from[p.0].id).isNone() || pair.get(self.recOf(p.1).id).unwrap(0) == o.recOf(m[p.0]).id);
+			if !same(self.list(b, "controls"), o.list(c, "controls"), []) {
+				return `block ${i}: another control`;
+			}
+			val ws = o.list(c, "values").map(v => o.recOf(v)).filter(v => liveToo.get(v.id).isSome()).collect();
+			var k = 0;
+			for x in self.list(b, "values") {
+				val v = self.recOf(x);
+				if live.get(v.id).isSome() {
+					if !same(self.list(v, "args"), o.list(ws[k], "args"), if self.str(v, "op") == "Phi" { self.ways(b, "preds") } else { [] }) {
+						return `block ${i}, value ${k}: ${self.head(v, known)}: other arguments`;
+					}
+					k++;
+				}
+			}
+		}
+		return "";
+	}
+
+	// variablesOf are the names of variables with the needed values that each
+	// was, in the order of the text.
+	fn variablesOf(self, live: Map<int, bool>, ids: Map<int, int>, known: Map<string, bool>) List<string> {
+		var out: List<string> = [];
+		if val Table(t) = self.run.global("values") {
+			for n in self.run.items(self.run.global("names")) {
+				val s = self.recOf(n);
+				val vs = self.run.items(t.get(n)).map(v => self.recOf(v).id).filter(i => live.get(i).isSome()).map(i => ids.get(i).unwrap(0)).collect().sortedBy((a, b) => a - b);
+				out.push(`${self.say(self.get(s, "sym"), known)}+${self.num(s, "offset")} ${self.link(self.recOf(self.get(s, "typ")))}: ${vs}`);
+			}
+		}
+		return out.sortedBy(text.compare);
+	}
+}
+
+fn partstextMark(p: string, mark: string) string {
+	val s = buildrunBare(p);
+	return if s.startsWith("(?") { s } else { "(" + mark + s[1:] };
+}
