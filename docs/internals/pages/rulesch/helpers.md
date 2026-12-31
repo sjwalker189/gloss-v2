@@ -107,7 +107,7 @@ Besides functions the code in a rule has names with a dot. An engine needs them 
 | a type | `.isInteger(` `.isSigned(` | a whole number, `uintptr` among them; one with a sign |
 | a type | `.isPtr(` `.isPtrShaped(` | `*T` alone; and `*T`, `unsafe.Pointer`, a map, a channel or a function |
 | a type | `.isBoolean(` `.isFloat(` `.isComplex(` `.isString(` `.isSlice(` `.isArray(` `.isStruct(` `.isInterface(` `.isFlags(` `.isSIMD(` | what the names say. No type of Gloss is complex |
-| a type | `.compare(` `types.cmPeq` | `t.compare(u) == types.cmPeq`: whether the back end takes the two for one type |
+| a type | `.compare(` `types.cmPeq` | `t.compare(u) == types.cmPeq`: whether the back end takes the two for one type. That is so if they are made in the same way from the same parts; a declared type is equal only to itself |
 | common types | `.uInt8` `.uInt16` `.uInt32` `.uInt64` `.int8` `.int16` `.int32` `.int64` `.int` `.uintptr` `.bool` `.float32` `.float64` `.string` `.bytePtr` `.bytePtrPtr` `.intPtr` `.float32Ptr` `.float64Ptr` `.vec128` | after `typ`: the types `u8` to `string`, then `*u8`, `**u8`, `*int`, `*f32`, `*f64`, and 16 bytes in a register for vectors |
 | common types | `types.types` `types.tuint8` `types.tuint32` `types.tuint64` | `types.types[types.tuint8]` is another way to write `typ.uInt8`, the same record |
 | common types | `types.typeFlags` `types.typeMem` | the types of flags and of memory |
@@ -285,6 +285,8 @@ The last step is why the [numbers of new values](driver.md#the-result) matter to
 *Rules* counts the rules, as written, that call a function, in the files that an ordinary program meets. A name with N stands for one function for each width, and `iN` for the type of that width. The arguments and the result have the types of the compiler's source: the rules divide and compare with them. `T` is the type of the argument, whatever whole number that is.
 
 {{table rulesch-helpers}}
+
+`canSSA(t)` is `canBe` of [the builder](../build/state.md#which-variables-are-values), ten lines that ask for the size, the number of fields and arrays: whether a value may have this type at all. Rules that make a load or a `StructMake` ask it first.
 
 ## Testing your own
 

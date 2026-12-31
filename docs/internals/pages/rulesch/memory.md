@@ -161,7 +161,7 @@ Constant texts, tables and descriptions of types are [[symbols]] in the read-onl
 
 So a comparison with a short constant text becomes one with a number: `s == "Rect"` loads four bytes of `s` and compares them with 0x74636552.
 
-The text itself is a symbol by the function `fe.stringData`, which gives the same symbol for the same text. Its name is `go:string.` and the text in quotes, [or a hash of it](../ref/symbol-kinds.md) if it is long.
+The text itself is a symbol by the function `fe.stringData`, which gives the same symbol for the same text. Its name is `go:string.` and the text in quotes, up to 100 bytes. For a longer one it is `go:string..gostring.`, the length, a dot, and a hash: SHA-256 of a byte 1 and the text, the first 16 bytes of it in base64 with `=` at the end.
 
 **Fixed loads.** `isFixedLoad(v, sym, off)` is true for two more kinds of loads, and `rewriteFixedLoad` replaces them:
 

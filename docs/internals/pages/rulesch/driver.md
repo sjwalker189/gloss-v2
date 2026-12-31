@@ -91,7 +91,7 @@ Some of this is easy to get wrong, and seen late:
 
 **The position.** Each value and each block has a position, for a debugger and for tracebacks. It is a file, a line, and a mark: *a stop*, if the debugger stops there, *none*, if it never does, or *not said*. (A function whose body is copied into two others gives [[positions in two files => 3.12]] here, one for each copy, although it was written in one.)
 
-A new value has the position of v, the mark as well, so there can be two stops for a while. But if the left side has an operation that [faults](../ref/ops.md#the-flags-of-an-operation) when an address is nil, it has the position of the value that this one matched, for the instruction that is made will fault in its place. If there are several, the last one in reading order counts. Nine operations, [in a table below](#the-marks-for-a-debugger), are never a stop: a new value of one of them always has the mark *none*.
+A new value has the position of v, the mark as well, so there can be two stops for a while. But if the left side has an operation that [faults](../ref/ops.md#the-flags-of-an-operation) when an address is nil, it has the position of the value that this one matched, for the instruction that is made will fault in its place. If there are several, the last one in reading order counts. This is said of instructions of the machine. The general `Load` and `Store` do not have the flag, so this never happens in the general rules: there a new value always has the position of v. Nine operations, [in a table below](#the-marks-for-a-debugger), are never a stop: a new value of one of them always has the mark *none*.
 
 ## Rules for blocks
 
