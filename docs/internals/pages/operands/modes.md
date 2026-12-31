@@ -406,6 +406,7 @@ settled(x, at):
     return t
 
 settledAs(x, t, at):
+    unfitShift(x, t, at)
     if x.const = none: return none
     why <- fits(x.const, basicOf(t))
     if why /= ok and contains(why,
@@ -420,7 +421,7 @@ noNil(t, at):
     return t
 ```
 
-`settled` is called wherever a value is kept without a type beside it: for `var x = 1`, an element of a tuple, `x` in `x.f`. `settledAs` compares with the type under `t`, and only a number that is too large is reported by it. All other reasons cannot come up, for the default type is made for the constant.
+`settled` is called wherever a value is kept without a type beside it: for `var x = 1`, an element of a tuple, `x` in `x.f`. `settledAs` compares with the type under `t`, and only a number that is too large is reported by it. All other reasons cannot come up, for the default type is made for the constant. [`unfitShift`](operators.md#shifts) asks the same of a shift that the program does, `(1 << 63) << n`.
 
 {{check operands-says}}
 | In a function | What the checker says |

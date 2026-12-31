@@ -68,10 +68,14 @@ fit(x, t, at, place):
             return none
     why <- assignable(x.type, t)
     if why /= ok:
+        what <- operand(x)
+        if tooMany(at, t):
+            what <- ofParameters(at)
+            why <- calledWith(t)
         error(at, unfit(x, t, why), at,
-            operand(x), t, place, why)
+            what, t, place, why)
         return none
-    if noFraction(x, t, at): return none
+    if unfitShift(x, t, at): return none
     changed(at, x, t)
     holds(x, t, at, place)
 ```
@@ -86,7 +90,7 @@ fit(x, t, at, place):
 6. A list fits an `Iterator` of the same elements. `iterated` is the `T` of an `Iterator<T>`.
 7. Opaque types do not mix with others.
 8. `assignable` decides about all that is left, and gives the reason of a refusal: [[2.3]].
-9. It allows every untyped whole number to become a fraction. For [a shift that the program does](operators.md#shifts) this is not possible.
+9. It allows every untyped whole number to become a fraction. For [a shift that the program does](operators.md#shifts) this is not possible, and a constant in a shift has to be a value of `t` as well.
 
 The order matters twice. Step 6 has to come before step 7, since `Iterator` is opaque and a list is not one. And step 4 stands before `assignable`, which would say no.
 
@@ -98,7 +102,35 @@ unfit(x, t, why):
     if startsWith(why, "cannot use"):
         return "cannot use"
     return "cannot use, why"
+
+tooMany(e, t):
+    f <- noParens(e)
+    return f is ArrowFn
+        and under(t) is Signature
+        and len(f.params)
+            > len(under(t).params)
+
+ofParameters(e):
+    return "a function of " + numbered(
+        noParens(e), "parameter")
+
+calledWith(t):
+    return "it is called with "
+        + numbered(under(t), "argument")
+
+noParens(e):
+    if e is ParenExpr:
+        return noParens(e.inner)
+    return e
+
+numbered(f, what):
+    n <- len(f.params)
+    if n = 0: return "no " + what + "s"
+    if n = 1: return "1 " + what
+    return text(n) + " " + what + "s"
 ```
+
+An arrow function may have fewer parameters than are wanted, and not more. The type of one with too many would be a poor description: the expected type says nothing of the parameters that are too many, so theirs is `Invalid`. `tooMany` gives the two numbers in its place.
 
 {{check operands-says}}
 | In `ask` | What the checker says |
@@ -108,6 +140,8 @@ unfit(x, t, why):
 | `val z: *Pen = nil; _ = z;` | `nil is not a pointer: a pointer that may be absent is Option<*Pen>` |
 | `val z: ?int = n; _ = z;` | `cannot use n (variable of type int) as Option<int> value in declaration` |
 | `val z: ?*Pen = q; _ = z;` | accepted |
+| `val z: fn(int) int = (a, b) => a; _ = z;` | `cannot use (a, b) => a (a function of 2 parameters) as fn(int) int value in declaration: it is called with 1 argument` |
+| `val z: fn() = a => {}; _ = z;` | `cannot use a => {} (a function of 1 parameter) as fn() value in declaration: it is called with no arguments` |
 | `val z: any = ask; _ = z;` | `ask is a generic function, and any doesn't say what T is: write its type arguments (ask<...>)` |
 
 ## The conversions
@@ -117,7 +151,14 @@ changed(at, x, t):
     if identical(x.type, t): return none
     u <- under(t)
     if untyped(x.type):
-        if u is Interface or Union
+        if u is Union and x.const = none
+                and x.type
+                    = basic(UntypedInt)
+                and not untyped(
+                    typed(at)):
+            convert(at, ToUnion,
+                typed(at), t)
+        else if u is Interface or Union
                 or param(t):
             convert(at, FromUntyped,
                 x.type, t)
@@ -132,6 +173,8 @@ changed(at, x, t):
         convert(at, ToOption, x.type, t)
 ```
 
+A `3 << n` in a `u8 | string` is untyped when it gets here, but [the member that it becomes](operators.md#shifts) is on record already: its note is that of a `u8`.
+
 `convert` writes the kind and both types into a table, by the node. There are seven kinds:
 
 {{check operands-gives}}
@@ -141,6 +184,7 @@ changed(at, x, t):
 | `1` | `int \| string` | `Constant` | `untyped int` | `FromUntyped` |
 | `n` | `any` | `Variable` | `int` | `ToInterface` |
 | `n` | `int \| string` | `Variable` | `int` | `ToUnion` |
+| `3 << n` | `u8 \| string` | `Value` | `u8` | `ToUnion` |
 | `q` | `?*Pen` | `Variable` | `*Pen` | `ToOption` |
 | `xs` | `Iterator<int>` | `Variable` | `List<int>` | `ToSeq` |
 | `1` | `u8` | `Constant` | `untyped int` | |

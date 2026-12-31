@@ -144,7 +144,59 @@ impl B {
 			self.fail(at, "a component of another signature");
 		}
 		val node = f.sig.results[0].typ;
-		self.kitCall(at, node, "component", [() => self.closureOf(at, node, None, b => b.elementComponentCall(e, f))]);
+		self.kitCall(at, node, "component", [() => self.closureAfter(at, node, b => {
+			b.hoistMemo = {};
+			b.hoistChildren(at, b.partsNow(e, true));
+		}, b => b.elementComponentCall(e, f))]);
+	}
+
+	// partsNow returns the attributes and children of the element e that are
+	// evaluated where it is, in order: those of a struct that aren't
+	// reactive, and the elements in it. The others are written as functions
+	// of their own, which have the statements of their blocks: a reactive
+	// attribute, {x} between the tags, and all that a component is given,
+	// whose call is one. (inside asks for what is evaluated where that call
+	// is.) A part that leaves the function around it, {f()?}, is evaluated
+	// here as well, so that it does.
+	fn partsNow(&self, e: ast.ElementExpr, inside: bool) List<cst.Node> {
+		var params: List<*types.Var> = [];
+		var component = false;
+		if val Some(tag) = e.tag() {
+			val o = self.tagObject(tag, e.syntax());
+			if val f, ok = o.(*types.Func); ok {
+				component = true;
+				params = f.sig.params;
+			} else if val st, ok = types.unalias(o.objType()).underlying().(*types.Struct); ok {
+				params = st.fields;
+			}
+		}
+		// (data-id: an entry of the map attrs.)
+		val attrs = params.find(p => p.name == "attrs").map(p => p.typ.underlying()).unwrap(types.Invalid);
+		val other = match typeof(attrs) {
+			*types.MapType => attrs.elem,
+			_ => types.Invalid,
+		};
+		var out: List<cst.Node> = [];
+		for a in e.attributes() {
+			val n = a.syntax();
+			val name = a.name().map(t => t.text()).unwrap("");
+			val p = params.find(p => p.name == name) ?? params.find(p => p.name == name + "_");
+			if !isReactive(p.map(p => p.typ).unwrap(other)) && (inside || !component) || leavesFunction(n, false) {
+				out.push(n);
+			}
+		}
+		for c in e.children() {
+			match c {
+				Text(_) => {},
+				Embedded(x) => if leavesFunction(x.syntax(), false) {
+					out.push(x.syntax());
+				},
+				Child(ce) => if inside || !component {
+					out.push(ce.syntax());
+				},
+			}
+		}
+		return out;
 	}
 
 	// elementComponentCall writes F(args...) of a component's element.
@@ -206,16 +258,16 @@ impl B {
 			}
 		};
 		if val Some(en) = enumOf(t) {
-			val si = en.variants.findIndex(v => v.name == "Static") ?? -1;
-			val ri = en.variants.findIndex(v => v.name == "Reactive") ?? -1;
-			if si >= 0 && ri >= 0 {
+			if isReactive(t) {
+				val si = must(en.variants.findIndex(v => v.name == "Static"));
+				val ri = must(en.variants.findIndex(v => v.name == "Reactive"));
 				val vt = en.variants[si].fields[0].typ;
 				val pt = must(propType(t, si));
 				match x {
 					None => self.variantValue(at, VariantUse(enumType: t, index: si), {0: (_: types.Type) => constValue(pt)}),
 					Some(v) => {
 						val rt = must(propType(t, ri));
-						self.variantValue(at, VariantUse(enumType: t, index: ri), {0: (_: types.Type) => self.closureOf(at, pt, Some(v), b => b.convExpr(Some(pt), v, true))});
+						self.variantValue(at, VariantUse(enumType: t, index: ri), {0: (_: types.Type) => self.closureOf(at, pt, v, b => b.convExpr(Some(pt), v, true))});
 						var _ = rt;
 					},
 				}
@@ -263,7 +315,7 @@ impl B {
 				},
 				Embedded(x) => {
 					val at = x.syntax();
-					out.push(() => self.kitCall(at, node, "child", [() => self.closureOf(at, types.AnyType, Some(x), b => b.convExpr(Some<types.Type>(types.AnyType), x, true))]));
+					out.push(() => self.kitCall(at, node, "child", [() => self.closureOf(at, types.AnyType, x, b => b.convExpr(Some<types.Type>(types.AnyType), x, true))]));
 				},
 				Child(ce) => {
 					out.push(() => {
@@ -337,8 +389,14 @@ impl B {
 	// closureOf writes a function literal of no parameters returning a
 	// value of type rt, written by value (with the literal's B), after
 	// hoist's statements (a switch or match it has, as statements).
-	fn closureOf(&self, at: cst.Node, rt: types.Type, hoist: ?ast.Expr, value: fn(*B)) {
-		self.closureReturning(at, [rt], hoist, b => {
+	fn closureOf(&self, at: cst.Node, rt: types.Type, hoist: ast.Expr, value: fn(*B)) {
+		self.closureAfter(at, rt, b => b.hoistIn(hoist), value);
+	}
+
+	// closureAfter is closureOf with other statements first, which before
+	// writes.
+	fn closureAfter(&self, at: cst.Node, rt: types.Type, before: fn(*B), value: fn(*B)) {
+		self.closureReturning(at, [rt], before, b => {
 			b.w.e.sync(pkgbits.syncMultiExpr);
 			b.w.e.bool(false);
 			b.w.e.len(1);
@@ -346,9 +404,9 @@ impl B {
 		});
 	}
 
-	// closureReturning is closureOf for a value of each of the types rts,
+	// closureReturning is closureAfter for a value of each of the types rts,
 	// which values writes as what is returned.
-	fn closureReturning(&self, at: cst.Node, rts: List<types.Type>, hoist: ?ast.Expr, values: fn(*B)) {
+	fn closureReturning(&self, at: cst.Node, rts: List<types.Type>, before: fn(*B), values: fn(*B)) {
 		val pos = self.u.info.files[self.file].pos(at.start());
 		val sig = &types.Signature(tparams: [], params: [], results: rts.map(rt => &types.Var(name: "", typ: rt, pkg: Some(self.w.x.cur), pos: pos)).collect(), variadic: false, recv: None);
 		val w = self.w.x.w(pkgbits.sectionBody, pkgbits.syncFuncBody, self.w.dict);
@@ -357,9 +415,7 @@ impl B {
 		b.declareParams(sig);
 		w.e.bool(true);
 		w.e.sync(pkgbits.syncStmts);
-		if val Some(h) = hoist {
-			b.hoistIn(h);
-		}
+		before(b);
 		w.e.code(stmtReturn);
 		b.posOf(at);
 		values(b);
@@ -387,13 +443,13 @@ impl B {
 	// variable's initializer has no statements to hoist v's to (x ?? y,
 	// a match).
 	fn calledClosure(&self, v: ast.Expr, t: types.Type) {
-		self.called(v.syntax(), () => self.closureOf(v.syntax(), t, Some(v), b => b.convExpr(Some(t), v, true)));
+		self.called(v.syntax(), () => self.closureOf(v.syntax(), t, v, b => b.convExpr(Some(t), v, true)));
 	}
 
 	// calledTuple writes v, a tuple of the types ts, as a call of a closure
 	// returning its elements.
 	fn calledTuple(&self, v: ast.Expr, ts: List<types.Type>) {
-		self.called(v.syntax(), () => self.closureReturning(v.syntax(), ts, Some(v), b => b.multiExpr(v.syntax(), i => Some(ts[i]), [v], len(ts))));
+		self.called(v.syntax(), () => self.closureReturning(v.syntax(), ts, b => b.hoistIn(v), b => b.multiExpr(v.syntax(), i => Some(ts[i]), [v], len(ts))));
 	}
 
 	// called writes a call of f, without arguments.
@@ -408,6 +464,30 @@ impl B {
 		self.w.e.len(0);
 		self.w.e.bool(false); // no ...
 	}
+}
+
+// isReactive reports whether an attribute of type t is written as a
+// function: a property with the variants Static(T) and Reactive(fn() T).
+fn isReactive(t: types.Type) bool {
+	if val Some(en) = enumOf(t) {
+		return en.variants.any(v => v.name == "Static") && en.variants.any(v => v.name == "Reactive");
+	}
+	return false;
+}
+
+// leavesFunction reports whether evaluating n can leave what is around it:
+// the function (a return, x?, a yield), or a loop that n is in (inLoop: the
+// loop is within what is asked about).
+fn leavesFunction(n: cst.Node, inLoop: bool) bool {
+	match n.kind() {
+		ReturnStmt | TryExpr | YieldStmt => return true,
+		ArrowFn | FnLit | FnDecl => return false,
+		BreakStmt | ContinueStmt => if !inLoop || ast.jumpStmt(n).label().isSome() {
+			return true;
+		},
+		_ => {},
+	}
+	return n.children().any(c => leavesFunction(c, inLoop || n.kind() == cst.NodeKind.ForStmt));
 }
 
 // propType returns the type of the payload of variant i of the enum t.

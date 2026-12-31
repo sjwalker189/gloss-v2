@@ -99,7 +99,9 @@ binary(op, x, y, hint):
         return x's type, no value
     if op is a comparison: hint <- none
     x <- check(x, hint)
-    if x is valid and typed:
+    if op is << or >>:
+        y <- check(y, none)
+    else if x is valid and typed:
         y <- check(y, x's type)
     else: y <- check(y, hint)
     if one is invalid: return invalid
@@ -223,6 +225,7 @@ shift(op, x, y, hint):
     if x is typed:
         return x's type, no value
     if hint is a type of whole numbers:
+        if x is no value of hint: error
         return hint, no value
     return untyped int, no value
 ```
@@ -230,6 +233,8 @@ shift(op, x, y, hint):
 The limit of 2^17 bits keeps the compiler from filling the memory for `1 << 1000000000`. It holds for one shift: `1 << 131071 << 131071` is taken. A shift to the right needs no limit, and since no value here has 2^17 bits after one shift, cutting the count off there changes nothing for it.
 
 The last lines are for `1 << n`. The value of `1` is known, and that of `n` is not, so the program has to shift, in some integer type. It is the one that `1` would have in the place of the whole: in `var x: u8 = 1 << n` the shift is one of 8 bits. This is the only use of `hint` for constants, and the reason why it is handed down. With no hint, the shift is of an untyped int that has no value, and gets the default type, `int`, where it is used.
+
+The constant has to be a value of the type that it takes: `var x: u8 = 300 << n` is an error, and so is `var x = (1 << 63) << n`. A shift without a type may get one later, in `u8(1) + (300 << n)` by the operand beside it. Then every constant that it is made of is tested at that place, here only the 300.
 
 A fraction has no bits to shift. In `var x: f64 = 1 << n` and `1.5 * (1 << n)` the 1 would have to be an `f64`, and there is no such shift. In the terms of this chapter: an untyped int without a value cannot become a fraction, typed or not. So each place where a fraction is wanted asks for such an operand first: `binary` before `common`, and `give` and `convert` after they have found that an untyped int could be stored there.
 

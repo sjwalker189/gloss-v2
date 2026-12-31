@@ -772,7 +772,8 @@ impl Constsmodel {
 		}
 		val x = self.eval(t.args[0], outer);
 		val bare = x.typ.name == "" || constsIsBare(x.typ);
-		val y = self.eval(t.args[1], if !bare { Some(x.typ) } else { outer });
+		// (How far a shift goes has a type of its own.)
+		val y = self.eval(t.args[1], if op == "<<" || op == ">>" { None } else if !bare { Some(x.typ) } else { outer });
 		if x.typ.name == "" || y.typ.name == "" {
 			return constsInvalid;
 		}
@@ -792,6 +793,10 @@ impl Constsmodel {
 				return self.error(t.opAt, `operator ${op} not defined on ${typ.name}`);
 			}
 			if !constant {
+				val int_ = ConstsType("int", "int");
+				if x.typ.name == "untyped int" && y.typ.name == "untyped int" && (self.unfit(t.args[0], int_) || self.unfit(t.args[1], int_)) {
+					return constsInvalid;
+				}
 				return constsAs(constsBare("bool"), ConstsValue.None);
 			}
 			val o = constsOrder(x.value, y.value);
@@ -824,10 +829,41 @@ impl Constsmodel {
 		return self.typed(typ, constsCalc(op, x.value, y.value, false), t);
 	}
 
-	// shifted gives an error for 1 << n, x at e, where a fraction is wanted.
+	// parts are the constants that take the type that e takes, which is made
+	// of shifts: the 2 and the 1 in 2 * (1 << n).
+	fn parts(&self, e: ConstsTree) List<ConstsTree> {
+		if !constsNone(self.eval(e, None).value) {
+			return [e];
+		}
+		val of = if e.word == "<<" || e.word == ">>" { e.args[:1] } else { e.args };
+		return of.flatMap(a => self.parts(a)).collect();
+	}
+
+	// holds reports whether the parts of e are values of t.
+	fn holds(&self, e: ConstsTree, t: ConstsType) bool {
+		return self.parts(e).all(p => constsFits(self.eval(p, None).value, t.under) == "");
+	}
+
+	// unfit gives an error for the first part of e that is no value of t.
+	fn unfit(&self, e: ConstsTree, t: ConstsType) bool {
+		for p in self.parts(e) {
+			val not = constsFits(self.eval(p, None).value, t.under);
+			if not != "" {
+				self.error(p.at, `cannot use ${self.src[p.at:p.end].trim()} as ${t.name}, the type it takes in this shift: ${not}`);
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// shifted gives an error for 1 << n, x at e, where a fraction is wanted,
+	// or a type that the constant is no value of.
 	fn shifted(&self, x: ConstsOperand, t: ConstsType, e: ConstsTree) bool {
-		if x.typ.name != "untyped int" || !constsNone(x.value) || !constsIsNumber(t) || constsIsWhole(t) {
+		if x.typ.name != "untyped int" || !constsNone(x.value) {
 			return false;
+		}
+		if constsIsWhole(t) || !constsIsNumber(t) {
+			return !constsIsBare(t) && self.unfit(e, if constsIsWhole(t) { t } else { constsDefault(x.typ) });
 		}
 		var s = e;
 		for s.what == "group" {
@@ -873,9 +909,13 @@ impl Constsmodel {
 		if !constsNone(x.value) && !constsNone(y.value) {
 			return self.typed(x.typ, constsShift(constsToWhole(x.value), left, n), t);
 		}
+		if self.shifted(y, ConstsType("int", "int"), t.args[1]) {
+			return constsInvalid;
+		}
 		if constsIsBare(x.typ) {
 			if val Some(h) = hint {
 				if constsIsWhole(h) {
+					self.unfit(t.args[0], h);
 					return constsAs(h, ConstsValue.None);
 				}
 			}
@@ -993,7 +1033,17 @@ impl Constsmodel {
 			return constsAs(o.typ, ConstsValue.None);
 		}
 		if xs.any(x => constsNone(x.value)) {
-			return constsAs(constsDefault(xs[0].typ), ConstsValue.None);
+			var typ = xs[0].typ;
+			for x in xs[1:] {
+				typ = constsWider(typ, x.typ);
+			}
+			typ = constsDefault(typ);
+			for i, x in xs {
+				if self.shifted(x, typ, t.args[i]) || !constsNone(x.value) && self.unfit(t.args[i], typ) {
+					break;
+				}
+			}
+			return constsAs(typ, ConstsValue.None);
 		}
 		var best = xs[0];
 		var typ = xs[0].typ;
@@ -1032,7 +1082,8 @@ impl Constsmodel {
 
 	// giveUnion checks that a value may be stored where one of several types
 	// is wanted, and returns the place of the one that a constant gets.
-	fn giveUnion(&self, x: ConstsOperand, members: List<ConstsType>, at: int, code: string, where: string) int {
+	fn giveUnion(&self, x: ConstsOperand, members: List<ConstsType>, e: ConstsTree, code: string, where: string) int {
+		val at = e.at;
 		val union = text.join(members.map(m => m.name), " | ");
 		if !constsIsBare(x.typ) {
 			val i = members.findIndex(m => m.name == x.typ.name).unwrap(-1);
@@ -1043,6 +1094,14 @@ impl Constsmodel {
 		}
 		if members.all(m => constsMayBe(x.typ, m) != "") {
 			self.error(at, `cannot use ${code} (${constsDescribed(x)}) as ${union} value in ${where}`);
+			return -1;
+		}
+		if x.typ.name == "untyped int" && constsNone(x.value) {
+			// A shift: of the member that its constants are values of.
+			val whole = members.filter(m => constsIsWhole(m)).collect();
+			val own = whole.filter(m => m.name == "int").collect();
+			val first = own.concat(whole).find(m => self.holds(e, m)) ?? own.concat(whole).first() ?? members.find(m => constsIsNumber(m));
+			_ = self.shifted(x, first.unwrap(constsDefault(x.typ)), e);
 			return -1;
 		}
 		val i = self.member(x, members);
@@ -1059,23 +1118,29 @@ impl Constsmodel {
 	}
 
 	// given is the type that a constant has where nothing gives it one.
-	fn given(&self, x: ConstsOperand, at: int, code: string) ConstsType {
+	fn given(&self, x: ConstsOperand, e: ConstsTree, code: string) ConstsType {
 		val t = constsDefault(x.typ);
+		if self.shifted(x, t, e) {
+			return t;
+		}
 		if constsIsBare(x.typ) {
 			val not = constsFits(x.value, t.under);
 			if not.contains("overflows") {
-				self.error(at, `constant ${not}: nothing gives ${code.trim()} another type here`);
+				self.error(e.at, `constant ${not}: nothing gives ${code.trim()} another type here`);
 			}
 		}
 		return t;
 	}
 
 	// giveAny checks that a value may be stored where any is wanted.
-	fn giveAny(&self, x: ConstsOperand, at: int, code: string, where: string) {
+	fn giveAny(&self, x: ConstsOperand, e: ConstsTree, code: string, where: string) {
 		val own = constsDefault(x.typ);
+		if self.shifted(x, own, e) {
+			return;
+		}
 		val not = constsFits(x.value, own.under);
 		if constsIsBare(x.typ) && not != "" {
-			self.error(at, `cannot use ${code} (${not}) as any value in ${where}: the constant has type ${own.name} there`);
+			self.error(e.at, `cannot use ${code} (${not}) as any value in ${where}: the constant has type ${own.name} there`);
 		}
 	}
 

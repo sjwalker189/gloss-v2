@@ -70,13 +70,15 @@ After an arm comes a comma. It may be left out before the `}`, and after an arm 
 
 **In a value** an arm is an expression, or one of the statements in `jumps`. They leave the match, or are there for what they do: `None => return,` gives no value and needs none. An assignment is possible too, since `simple` reads it. An expression alone gets no `ExprStmt` here, and is a direct child of the arm.
 
-The brace makes the greatest difference. `x => { a }` has a block in a statement. In a value it goes through `simple` to [the question](ahead.md#a-block-or-an-object) whether it is a block or an object, and is an object. So `_ => {}` gives an empty object in a value, and does nothing in a statement.
+The brace makes the greatest difference. `x => { a: b }` has a block in a statement, and a mistake in it. In a value it goes through `simple` to [the question](ahead.md#a-block-or-an-object) whether it is a block or an object, and is an object. So `_ => {}` gives an empty object in a value, and does nothing in a statement. `{ a }` is a block in both.
 
 {{check exprs-arms}}
 | Arm | In a statement | In a value |
 |---|---|---|
 | `_ => {}` | `Block` | `ObjectExpr` |
-| `_ => { a }` | `Block` | `ObjectExpr` |
+| `_ => { a }` | `Block` | `StmtExpr` |
+| `_ => { f<int, string>(a) }` | `Block` | `StmtExpr` |
+| `_ => { a, b }` | `refused` | `ObjectExpr` |
 | `_ => { a; }` | `Block` | `StmtExpr` |
 | `_ => a` | `ExprStmt` | `NameExpr` |
 | `_ => f(a, b)` | `ExprStmt` | `CallExpr` |
