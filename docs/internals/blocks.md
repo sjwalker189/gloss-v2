@@ -74,6 +74,7 @@ is held to is in the last column.
 | `bodies-planted` | check | mistakes of `running/bodies/planted.txt` | the made programs, which show each of them |
 | `arms-written` | check | a function `f` with a match, a loop over an iterator, a `yield` or an element, and its body in the unit in one line. `running/arms/made.txt` has the declarations that it can use | the unit, and the pseudocode of chapters 3.5 to 3.9, which `running/bodies` runs |
 | `arms-written` | fence | such a function. What it becomes is shown below it | the same |
+| `arms-read` | check | a body in the unit piece by piece, all together the whole of it, and what each is. `arms-read above` is of the listing above the table, `arms-read F` of the function `F` of `running/main.gl` | the unit |
 | `arms-change` | fence | `arms-change PAGE`: lines of the pseudocode on `pages/bodies/PAGE.md`, where one with `- ` before it goes, and one with `+ ` comes | the lines are on that page once, and the changed pseudocode is compared |
 | `arms-facts` | check | the fields that only the pages of 3.7 to 3.9 read of what the checker left. All tables together have each once | the pseudocode, and `running/arms`, `loops` and `elements` |
 | `arms-elsewhere` | check | the procedures that a page takes from other pages of 3.5 to 3.9, with a link to the page in the third column | the pseudocode |

@@ -9,7 +9,7 @@ place: 2
 fn f(n: int) Iterator<int> { var i = 0; for i < n { yield i; i++; } }
 ```
 
-A generator reads as if it stopped at each `yield` and went on when the next value is wanted. Nothing stops. Its body becomes a function that is given the body of [somebody's loop](iterators.md) as `yield`, and calls it for each value. While the loop's body runs, the generator waits as every caller waits for what it has called. Its variables stay where they are, on the same stack.
+A generator reads as if it stopped at each `yield` and went on when the next value is wanted. Nothing stops. Its body becomes a function that is given the body of [somebody's loop](iterators.md) as `yield`, and calls it for each value. While the loop's body runs, the generator waits as every caller does, with its variables on the same stack.
 
 `f` itself does only one thing: it makes this function and returns it. So `f(3)` runs none of the generator's body, and every loop over the result runs it from the start.
 
@@ -17,7 +17,7 @@ A generator reads as if it stopped at each `yield` and went on when the next val
 | Procedures | What they do | Page |
 | --- | --- | --- |
 | `writer`, `addLocal`, `localOf`, `bodyStmts`, `beginIf`, `endIf`, `closure` | the writer of a function without a name, its variables, the statements of a block, and an `if` | [Function bodies](../bodies/statements.md) |
-| `implicit`, `conv` | conversions | [Expressions](../bodies/expressions.md) |
+| `as`, `conv` | conversions | [Expressions](../bodies/expressions.md) |
 | `callInstance` | a call of a function of the prelude with type arguments | [Calls](../bodies/calls.md) |
 | `leave` | a way out of a function | [A loop over an iterator](iterators.md#leaving-the-function) |
 
@@ -27,7 +27,7 @@ A generator reads as if it stopped at each `yield` and went on when the next val
 | `yields` | a block | whether it is the body of a function and has a `yield`, functions inside apart |
 | `all`, `helper` | a `yield` | the `xs` of `yield ...xs`, else `none`; and which function of the prelude goes through it |
 
-`values` of a `yield` are the expressions behind it. There is one, but a yield of the base layer can have two or none.
+`values` of a `yield` are the expressions behind it. There is one, or two if the result of the generator is a function type whose yield function takes two.
 
 ## The function in the function
 
@@ -37,39 +37,39 @@ generator(b, n):
     v <- Var(name: "yield",
         type: t.under.params[0])
     f <- writer(n.pos, [], b)
-    f.emit <- v
+    f.yielder <- v
     addLocal(f, v)
     stmts <- bodyStmts(f, n)
     x <- closure(b, f, n.pos,
         "fn(" + v.type.text + ")",
         Body(stmts: stmts, end: n.end))
-    x <- implicit(n.pos, t.under, t, x)
+    x <- as(b, n.pos, t.under, x, t)
     return [stmtReturn(pos: n.pos,
         values: [x])]
 ```
 
-```arms-change statements | In `bodyStmts` of Writing a function body. When the inner body is written, `emit` is set, and the block is taken as it is.
+```arms-change statements | In `bodyStmts` of Writing a function body. When the inner body is written, `yielder` is set, and the block is taken as it is.
   bodyStmts(b, n):
-+     if n.yields and b.emit = none:
++     if n.yields and b.yielder = none:
 +         return generator(b, n)
 ```
 
-The writer's `emit` is the variable `yield`. It has no place in the source, so its declaration gets the place of the body. No name of the program can be the same, since `yield` is a [reserved word](../lexer-names.md). A loop over an iterator in a generator has a writer of its own, and hands `emit` on: a `yield` in its body calls the generator's.
+The writer's `yielder` is the variable `yield`. It has no place in the source, so its declaration gets the place of the body. No name of the program can be the same, since `yield` is a [reserved word](../lexer-names.md). A loop over an iterator in a generator has a writer of its own, and takes `yielder` over: a `yield` in its body calls the generator's.
 
-The function has the type `fn(fn(int) bool)` and the result is an `Iterator<int>`. In memory these are the same. The conversion is there because the types are two, and one is opaque.
+The function has the type `fn(fn(int) bool)` and the result is an `Iterator<int>`. In memory these are the same. The conversion is there because the types are two, and one is opaque. A function whose result is written as `fn(fn(int) bool)` is a generator too, and gets none.
 
 ## yield
 
 ```pseudo | A value is given, and if no more is wanted, the generator ends.
 yieldStmt(b, s):
-    gives <- b.emit.type.under.params
+    gives <- b.yielder.type.under.params
     if s.all /= none:
         x <- callInstance(s.helper, gives,
             s.pos,
             [conv(b, s.all, s.wants),
-                localOf(b, b.emit)])
+                localOf(b, b.yielder)])
     else:
-        to <- localOf(b, b.emit)
+        to <- localOf(b, b.yielder)
         xs <- [conv(b, s.values[i],
             gives[i])
                 for i in indexes(gives)]
