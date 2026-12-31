@@ -151,7 +151,14 @@ changed(at, x, t):
     if identical(x.type, t): return none
     u <- under(t)
     if untyped(x.type):
-        if u is Interface or Union
+        if u is Union and x.const = none
+                and x.type
+                    = basic(UntypedInt)
+                and not untyped(
+                    typed(at)):
+            convert(at, ToUnion,
+                typed(at), t)
+        else if u is Interface or Union
                 or param(t):
             convert(at, FromUntyped,
                 x.type, t)
@@ -166,6 +173,8 @@ changed(at, x, t):
         convert(at, ToOption, x.type, t)
 ```
 
+A `3 << n` in a `u8 | string` is untyped when it gets here, but [the member that it becomes](operators.md#shifts) is on record already: its note is that of a `u8`.
+
 `convert` writes the kind and both types into a table, by the node. There are seven kinds:
 
 {{check operands-gives}}
@@ -175,6 +184,7 @@ changed(at, x, t):
 | `1` | `int \| string` | `Constant` | `untyped int` | `FromUntyped` |
 | `n` | `any` | `Variable` | `int` | `ToInterface` |
 | `n` | `int \| string` | `Variable` | `int` | `ToUnion` |
+| `3 << n` | `u8 \| string` | `Value` | `u8` | `ToUnion` |
 | `q` | `?*Pen` | `Variable` | `*Pen` | `ToOption` |
 | `xs` | `Iterator<int>` | `Variable` | `List<int>` | `ToSeq` |
 | `1` | `u8` | `Constant` | `untyped int` | |

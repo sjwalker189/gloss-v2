@@ -493,7 +493,7 @@ unfitShift(x, t, at):
     u <- under(t)
     union <- u is Union and not param(t)
     if union:
-        t <- inUnion(u, at)
+        t <- intoMember(u, at)
         if t = none: return false
         u <- under(t)
     if u is not Basic
@@ -567,7 +567,7 @@ isA(c, t):
     return all(fits(x.const, b) = ok
         for b in basicsOf(t))
 
-inUnion(u, e):
+intoMember(u, e):
     ms <- [basic(Int) for m in u.members
         if identical(m, basic(Int))]
         + [m for m in u.members
