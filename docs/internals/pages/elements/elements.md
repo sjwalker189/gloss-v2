@@ -402,11 +402,3 @@ Write a package of twenty lines with a node type and the four functions, that pr
 | what a part in braces needs goes before the element |
 | an attribute with an expression is static |
 | the parts of a component are worked out where it stands |
-
-Where the compiler does otherwise today:
-
-{{check arms-faults}}
-| Mistake of the compiler | Program | What happens |
-| --- | --- | --- |
-| x? between the tags of an element | `<Bare>{ask(n)?}</Bare>` | accepted, and worked out before the element |
-| return between the tags of an element | `<Bare>{if n > 2 { return 9; } else { n }}</Bare>` | the same |

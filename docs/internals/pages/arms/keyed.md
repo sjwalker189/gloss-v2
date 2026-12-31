@@ -59,8 +59,7 @@ keyedArms(m, t):
             if v not in seen:
                 append v to seen
                 append v to new
-        if ks.all or new /= []:
-            append a with keys: new to out
+        append a with keys: new to out
     if e /= none and len(out) > 1:
         n <- len(e.under.variants)
         if n > 2 and len(seen) = n:
@@ -108,14 +107,14 @@ The match has the form if
 
 A tuple of names counts as a name: `Pair((a, b))` never fails. A computed constant has no value yet when the unit is written, so an arm with one makes the match plain.
 
-A constant that an earlier arm had is left out. The back end sorts the constants of a switch, and of two that are equal it could not say which came first. If an arm has no key left, nothing can reach it and it is dropped as a whole. The checker refuses `1 => 1, 1 => 2`, where the same text stands twice, but not what the table below has: a constant that comes again under a name, in an alternative, or in another spelling. Two constants are the same here if their values have the same text: of a whole number the decimal digits, of a string the bytes. All constants of a match have been converted to one type before, so one value has one text.
+A constant that an earlier arm had is left out. The back end sorts the constants of a switch, and of two that are equal it could not say which came first. One key is always left to an arm, since [the checker refuses](../patterns/reached.md) an arm that no value gets to. What is left out is one of several alternatives, as in the table below: a constant that comes again under a name or in another spelling. Two constants are the same here if their values have the same text: of a whole number the decimal digits, of a string the bytes. All constants of a match have been converted to one type before, so one value has one text.
 
 {{check arms-written}}
 | Program | The body of `f` |
 | --- | --- |
 | `const One = 1; fn f(n: int) int { return match n { 1 => 1, One \| 2 => 2, _ => 3 }; }` | `var .t1: int; switch var .t2 = n; .t2 { case 1: .t1 = 1; case 2: .t1 = 2; default: .t1 = 3; } return .t1;` |
-| `fn f(s: string) int { return match s { "a" \| "b" => 1, "a" => 2, _ => 0 }; }` | `var .t1: int; switch var .t2 = s; .t2 { case "a", "b": .t1 = 1; default: .t1 = 0; } return .t1;` |
-| `fn f(c: i32) int { return match c { 'a' => 1, 97 => 2, _ => 0 }; }` | `var .t1: int; switch var .t2 = c; .t2 { case 97: .t1 = 1; default: .t1 = 0; } return .t1;` |
+| `fn f(s: string) int { return match s { "a" \| "b" => 1, "b" \| "c" => 2, _ => 0 }; }` | `var .t1: int; switch var .t2 = s; .t2 { case "a", "b": .t1 = 1; case "c": .t1 = 2; default: .t1 = 0; } return .t1;` |
+| `fn f(c: i32) int { return match c { 'a' => 1, 97 \| 98 => 2, _ => 0 }; }` | `var .t1: int; switch var .t2 = c; .t2 { case 97: .t1 = 1; case 98: .t1 = 2; default: .t1 = 0; } return .t1;` |
 | `fn f(b: bool) int { return match b { true => 1, false => 2 }; }` | `var .t1: int; switch var .t2 = b; .t2 { case true: .t1 = 1; case false: .t1 = 2; } return .t1;` |
 
 ### The arm that loses its test
