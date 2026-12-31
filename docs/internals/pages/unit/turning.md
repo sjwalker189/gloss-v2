@@ -107,7 +107,7 @@ constants(t, targs):
 
 A type is asked for by a use, a bool and a number. For a derived type the number is a place in the dictionary of the object that is being read, `r.dict`, and that has the number of the element.
 
-**An element is read once.** `made` has the types of a file. For derived types this is allowed too, because an element of a derived type belongs to one object only. The value is set by `made[n] ?? t`: while the type was read, a circle through a declared type may have come here a second time and entered one, and the first stays.
+**An element is read once.** `made` has the types of a file. For derived types this is allowed too, because an element of a derived type belongs to one object only. The value is set by `made[n] ?? t`: while the type was read, a circle through a declared type may have come here a second time and entered one, and the first stays. The other is the same type, so nothing depends on which.
 
 **Each code is the reverse of its writer**, and the fields are read in the order in which they stand. In a language that does not say in which order arguments are computed, take each into a variable: `Map` has the key first, then the element.
 

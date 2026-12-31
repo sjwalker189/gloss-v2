@@ -82,7 +82,7 @@ nameOf(o):
                     + size(locals)
         return o.name
     n <- capital(o.name, o.pub)
-    if n /= o.name and isType(n):
+    if isType(n):
         return n + "_"
     return n
 
