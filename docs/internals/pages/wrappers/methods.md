@@ -26,9 +26,10 @@ These words come from other chapters:
 | --- | --- |
 | `any`, `count` | [lists, as in 3.18](../reading/calls.md) |
 | `basic`, `linkText`, `hasShape`, `identical`, `isInstance`, `outside`, `unfinished` | types, [as in the chapter before](../shapes/names.md) |
-| `symbol`, `symbolIn`, `methodSymbol`, `newFunc`, `declareParams` | [symbols and functions, 3.19](../reading/unit.md#objects) and [3.20](../reading/bodies.md) |
+| `symbol`, `symbolIn`, `package`, `isExported`, `newFunc`, `declareParams` | [symbols and functions, 3.19](../reading/unit.md#objects) and [3.20](../reading/bodies.md) |
 | `find`, `embeddedIn`, `methodExpr`, `addressOf`, `typeNode`, `value`, `statement` | [typing, 3.18](../reading/calls.md) |
 | `parameterNames`, `tailCall`, `copies` | [the door of an instance](../shapes/calls.md) |
+| `prefixOf(p)` | [the prefix](../backtypes/types.md#names-and-packages) of a package |
 | `sortedByName(l)` | methods in [the order of methods](../backtypes/identity.md#the-order-of-methods) |
 | `canInline(f)` | whether the body of `f` can be put [[in place of a call => 3.25]]. For a function of an imported package it can if the export data gives [its cost](../reading/unit.md#objects), whatever the flags of this compile are. For one of our own the inliner has decided it by now, and with `-l` the answer is no |
 
@@ -156,9 +157,51 @@ behindPointer(x):
 2. For each method there is one wrapper with the type as its receiver, and one with a pointer to it. For an interface only the first makes sense. A type that lies [outside of the heap](../backtypes/types.md#named-types) needs a third, `**T`: a pointer to such a type is a plain number to the collector and cannot be the second word of an interface, so that word is the address of the pointer.
 3. Three wrappers are not made. One whose receiver is that of the method: it would be the method. One for a `T` around a method of `*T`: a copy would be changed and thrown away. And those of a type that another package declares, though it was noted here: a generic body of ours can be the first to mention it.
 4. `error` is declared by no package. The package `runtime` makes `error.Error`, whether it mentions it or not.
-5. The name is that of [the method of the pointer](../reading/unit.md#objects), `(*Point).area`, in the package of the type, or in the package `go` if the type has no name. If the program had declared one, there would be two functions of one name. It cannot: a type has one method of a name.
+5. The name is that of the method of the pointer, `(*Point).area`: [the steps are below](#the-symbol-of-a-method). If the program had declared one, there would be two functions of one name. It cannot: a type has one method of a name.
 
 A `nil` pointer in an interface has a type and no point behind it. Loading it would stop the program with a message about an address. The test in front calls `panicwrap` instead, which reads its caller's name, takes it apart at the parentheses, and says `value method main.Point.area called using nil *Point pointer`. So the form of the symbol is a promise to the runtime.
+
+### The symbol of a method
+
+```pseudo | The symbol of the method s for a receiver of the type t.
+methodSymbol(t, s):
+    named <- t
+    if t is Pointer:
+        named <- t.elem
+    p <- package("go")
+    if named.sym /= none:
+        p <- named.sym.pkg
+    stars <- ""
+    last <- t
+    while last is Pointer:
+        stars <- stars + "*"
+        last <- last.elem
+    name <- linkText(t)
+    if last.sym /= none:
+        name <- stars + last.sym.name
+    if t is Pointer:
+        name <- "(" + name + ")"
+    if not isExported(s.name) and
+            s.pkg /= p:
+        name <- name + "." +
+            prefixOf(s.pkg)
+    return symbolIn(p,
+        name + "." + s.name)
+```
+
+It is the type of the receiver without its package, in parentheses if it is a pointer, then a dot and the name, and it is in the package of the type. A name that is not exported, and is of another package than the type, has the prefix of its package in front.
+
+No program declares a method for a type without a name, but there are wrappers for the methods of `interface { Get() int }`, of a struct with embedded fields, and of a `**T`. They are in the package `go`, which has no file. The whole text of the type is their name, with the packages of the names in it, and only what stands behind nothing but stars has none. In the object file a colon follows the `go`. (`Get~` is [how the back end writes](../relations/implements.md#which-names-are-the-same) the name of a `pub fn Get`.)
+
+{{check shapes-methods}}
+| The type of the receiver | The method | Symbol in the object file |
+| --- | --- | --- |
+| `Cat` | `name` | `main.Cat.name` |
+| `*Cat` | `name` | `main.(*Cat).name` |
+| `Box<Cat>` of `kit` | `Get~` | `kit.Box[main.Cat].Get~` |
+| `interface { Name~() string }` | `Name~` | `go:interface { Name~() string }.Name~` |
+| `*Pages` in the package `runtime` | `first` | `runtime.(*Pages).first` |
+| `**Pages` | `first` | `go:(**Pages).runtime.first` |
 
 ## The body
 
