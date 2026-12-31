@@ -1523,7 +1523,7 @@ written after `=` in its declaration, evaluated each time it is
 needed, and otherwise the zero value of its type. (In a generic struct
 it cannot depend on the type parameters, and it cannot make a value that
 needs the same default again.) The two forms do not mix. Where the context expects the struct type, the name may be left
-out: `{f: a}` or `{a, b}`.
+out: `{f: a}` or `{a, b}`, which gives every field too. `{}` is `T()`.
 
 `T(...v, f: a)` copies into the new value each field of the struct `v`
 that `T` has by the same name; later fields and spreads win over

@@ -1234,3 +1234,6 @@ is refused.
   and so was `comparable`. Write a type parameter, `fn sum<T Number>(xs:
   List<T>) T`, `any` where any value will do, or a union of the types meant,
   `int | f64`.
+- **`{a}` with fewer values than the struct has fields** is an error, as
+  `T(a)` was: `val p: Point = {1};` left `y` to its default. Name what you
+  give, `{x: 1}`.
