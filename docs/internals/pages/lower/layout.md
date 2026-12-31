@@ -197,22 +197,6 @@ A block that cannot be reached is not in the result. There is none at this point
 
 The order is `b1 b2 b8 b4 b7 b5`. The loop lies together, and only `b4` needs a jump, back to `b2`. [A later pass](rotate.md) removes that one as well.
 
-## Where the compiler differs today
-
-The steps say what is meant. In one line the compiler does something else: for a block with a call it takes `sure` from its first way out alone, and not from both. In
-
-```gloss
-if a {
-	g();
-	if !b {
-		return;
-	}
-	panic("x");
-}
-```
-
-the block with the call to `g` has the panic as one way out. If that is the first, the whole block counts as if it always ended in a panic, and `a` is thought to be unlikely. The order is worse then, and the program still right. The check of this site changes the line before it compares.
-
 ## What it costs
 
 Both passes look at each edge a fixed number of times. `newest` searches a list, but what it passes over was placed, and it can remove those from the end. `c in late` should be a mark at the block and not a search.

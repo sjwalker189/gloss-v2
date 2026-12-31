@@ -231,18 +231,6 @@ behind(a):
 
 `behind` goes through several in a row, if a checked pointer was checked again.
 
-## Where the compiler differs today
-
-The compiler compares two constants by their difference, and a difference can be too large for 64 bits. Then it wraps round, and the larger number seems smaller. With a third number between the two there is no order at all: a comes before b, b before c, and c before a. What comes out depends on how the heap moved them. This program shows it, if its three lines are written in another order each time:
-
-```gloss
-*a = 0x7000000000000001;
-*b = -0x7000000000000001;
-*c = 5;
-```
-
-The code is correct in each case. The check of this site leaves out functions that have a block with two such numbers. The usual ones are plus and minus infinity.
-
 ## Why no more is done
 
 A processor from thirty years ago stood still if a value was used directly after its load, and schedulers of that time put something in between. The processors for which Gloss compiles look for work ahead by themselves, over hundreds of instructions. What they cannot do is find more registers. So the classes think of registers and flags alone.
