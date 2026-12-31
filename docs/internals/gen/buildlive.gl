@@ -1,0 +1,293 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The compiler's side of chapters 4.8 and 4.9: the trees that its back end
+// builds SSA from, as running/build/record.gl writes them, and what it has
+// built of them before the phis are placed, from the page that
+// GLOSS_SSAFUNC writes.
+
+import std.fmt;
+import std.fs;
+import std.text;
+
+const buildliveKept = keep<Result<string, string>>();
+
+// buildliveProbe is the recorder, compiled for this machine as btypesProbe
+// compiles another probe.
+fn buildliveProbe(lab: *Lab) Result<string, string> {
+	return buildliveKept.get("probe", () => {
+		val list = lab.command(lab.root, lab.host, "gloss", "list", "-deps", "-export", "-f", "{{if .Export}}packagefile {{.ImportPath}}={{.Export}}{{end}}", "cmd/glossc").run().mapErr(e => "the compiler's packages: " + failure(e))?;
+		val dir = fs.join(lab.dir, "build");
+		fs.mkdir(dir).mapErr(e => e.error())?;
+		fs.write(fs.join(dir, "importcfg"), list.stdout).mapErr(e => e.error())?;
+		val shared = if lab.host.startsWith("darwin") { ["-shared"] } else { [] };
+		val pie = if lab.host.startsWith("darwin") { ["-buildmode=pie"] } else { [] };
+		val src = fs.join(lab.root, "docs/internals/running/build");
+		lab.command(dir, lab.host, fs.join(lab.tools, "glossc"), "-p", "main", ...shared, "-importcfg", "importcfg", "-pack", "-o", "probe.a", fs.join(src, "record.gl"), fs.join(src, "tree.gl"), fs.join(lab.root, "compiler/bin/glossc/front.gl")).mergeOutput().run().mapErr(e => "compiling the recorder: " + failure(e))?;
+		lab.command(dir, lab.host, fs.join(lab.tools, "glosslink"), ...pie, "-importcfg", "importcfg", "-o", "probe", "probe.a").mergeOutput().run().mapErr(e => "linking the recorder: " + failure(e))?;
+		return Ok(fs.join(dir, "probe"));
+	});
+}
+
+// buildliveTrees gives the trees of the functions of a program or a package,
+// each as its name and its lines. The name is what GLOSS_SSAFUNC asks for,
+// with the package: "runtime.wakep,0" is the one that assembly calls. The
+// longest function is not among them.
+fn buildliveTrees(lab: *Lab, of: string, machine: string) Result<List<(string, List<string>)>, string> {
+	val out = buildliveKept.get(`trees ${of} ${machine}`, () => {
+		var dir, path, files = "", "main", [fs.base(of)];
+		var more: List<string> = [];
+		if of.endsWith(".gl") {
+			dir = lab.place(of)?;
+			more = ["-importcfg", lab.imports(of, machine)?];
+		} else {
+			// (This compiles it once, which makes the files it needs.)
+			_ = lab.compilePackage(of, machine, [], [])?;
+			val name, from, names, asm = lab.packageOf(of, machine)?;
+			path = name;
+			dir = fs.join(lab.dir, "package-" + path.replace("/", "-") + "." + machine.replace("/", "."));
+			more = ["-importcfg", "importcfg", "-std", "-nolocalimports"];
+			if len(asm) > 0 {
+				more.push(...["-symabis", "symabis"]);
+			}
+			files = names.map(f => fs.join(from, f)).collect();
+		}
+		val osName, arch = machine.cut("/").unwrap((machine, ""));
+		val said = runnerCommand(buildliveProbe(lab)?, "-p", path, "-c=1", ...more, "-o", `trees-${arch}.a`, ...files).dir(dir).unsetEnv(...settings).env("GLOSS_OS", osName).env("GLOSS_ARCH", arch).env("TMPDIR", lab.dir).input("").run().mapErr(e => `the recorder, for ${of}: ` + failure(e))?;
+		return Ok(said.stdout);
+	})?;
+	val path = if of.endsWith(".gl") { "main" } else { (lab.packageOf(of, machine)?).0 };
+	var l: List<(string, List<string>)> = [];
+	for piece in ("\n" + out).split("\n=== ").skip(1) {
+		val ls = piece.trimEnd().split("\n").collect();
+		// (The functions for the values of a type are in "type".)
+		if ls[0].startsWith(path + ".") || ls[0].startsWith("type.") {
+			l.push((ls[0] + (if ls[2].contains(" abi0") { ",0" } else { "" }), ls[1:]));
+		}
+	}
+	return if len(l) == 0 { Err(`the recorder wrote no tree of ${of}: ${out[:min(len(out), 300)]}`) } else { Ok(l) };
+}
+
+// A BuildliveSeen is a function that somebody has built, before its phis.
+struct BuildliveSeen {
+	f: *PhistextFunc,
+	names: Map<int, List<string>>, // the variables that a value was
+}
+
+// buildliveSeen reads the text of one: its page, or the form of build/text.
+fn buildliveSeen(s: *Site, src: string, machine: string) Result<BuildliveSeen, string> {
+	val f = phisOf(s, src, machine)?;
+	val names: Map<int, List<string>> = {};
+	for l in src.split("\n") {
+		if l.startsWith("    (") && l.contains(") v") {
+			val v, of = ssatextValue(f.f.ops, l)?;
+			for n in of {
+				names[v.id] = names.get(v.id).unwrap([]).concat([n.cut("[").map(c => c.0).unwrap(n)]);
+			}
+		}
+	}
+	return Ok(BuildliveSeen(f: f, names: names));
+}
+
+// buildlivePhases is a function as the compiler built it, and with its phis.
+fn buildlivePhases(s: *Site, program: string, name: string, machine: string) Result<(BuildliveSeen, *PhistextFunc), string> {
+	val dir = fs.join(s.lab.dir, fmt.sprintf("build-%d", scratch.add(1)));
+	fs.mkdir(dir).mapErr(e => e.error())?;
+	val path = if program.endsWith(".gl") { "main" } else { (s.lab.packageOf(program, machine)?).0 };
+	val ask = [("GLOSS_SSAFUNC", name.trimPrefix(path + ".").trimPrefix("type.")), ("GLOSS_SSADIR", dir)];
+	_ = if path == "main" { s.lab.compile(program, machine, [], ask) } else { s.lab.compilePackage(program, machine, [], ask) }?;
+	var before: ?BuildliveSeen = None;
+	// (A path has directories.)
+	for e in fs.walk(dir).collect().mapErr(e => e.error())? {
+		if e.isDir() || !e.name.endsWith(".html") {
+			continue;
+		}
+		val page = fs.readText(e.path).mapErr(e => e.error())?;
+		for l in page.split("\n") {
+			if !l.contains("ssa-start-block") {
+				continue;
+			}
+			val names = regexOf(`<h2>([^<]*)`).findAll(l).map(m => m.groupAt(1).unwrap("").trim()).collect();
+			if names.contains("before insert phis") {
+				before = Some(buildliveSeen(s, phisPageText("f", l), machine)?);
+			}
+			if names.contains("start") {
+				if val Some(b) = before {
+					return Ok((b, if names.contains("before insert phis") { b.f } else { phisOf(s, phisPageText("f", l), machine)? }));
+				}
+			}
+		}
+	}
+	return Err(`the compiler wrote no page of ${name}`);
+}
+
+// buildliveSeenOf takes the text form of the pages. The numbers behind the names
+// go (the compiler's page does not have them), but to tokens they are kept.
+fn buildliveSeenOf(s: *Site, lines: List<string>, machine: string) Result<BuildliveSeen, string> {
+	var src = "f func()\n";
+	for l in lines {
+		if l.startsWith("  (") {
+			src += "  " + l + "\n";
+		} else if l.startsWith("b") {
+			src += "  " + l + "\n";
+		}
+	}
+	val seen = buildliveSeen(s, src, machine)?;
+	for l in lines {
+		val w = l.split(" ").collect();
+		if l.startsWith("  (") && len(w) > 5 && (w[5] == "ConstBool" || w[5].startsWith("Const") && w[5].endsWith("F")) {
+			// (The form has the bits of a float, and 1 for true.)
+			val n = l.lastIndexOf(" [").map(i => l[i + 2:len(l) - 1]).unwrap("0");
+			seen.f.f.value(int.parse(w[3][1:]).unwrap(0)).auxInt = i64.parse(n).unwrap(0);
+			continue;
+		}
+		if l.startsWith("name ") {
+			for v in w[2:] {
+				val k = int.parse(v[1:]).unwrap(0);
+				val n = w[1].trimSuffix(":");
+				val old = seen.names.get(k).unwrap([]);
+				if !old.contains(n) {
+					seen.names[k] = old.concat([n]);
+				}
+			}
+		} else if l.startsWith("def ") {
+			val b = int.parse(w[1][1:]).unwrap(0);
+			var m = seen.f.defs.get(b).unwrap({});
+			m[w[2]] = int.parse(w[3][1:]).unwrap(0);
+			seen.f.defs[b] = m;
+		} else if l.startsWith("start ") {
+			seen.f.starts[int.parse(w[1][1:]).unwrap(0)] = phistextPosOf(w[2][1:len(w[2]) - 1]);
+		}
+	}
+	return Ok(seen);
+}
+
+// buildliveOrder is a function's blocks with their values, in the order in
+// which they were made.
+fn buildliveOrder(p: *PhistextFunc) List<(int, List<int>)> { p.f.order.sortedBy((a, b) => a - b).map(b => (b, p.f.block(b).values.sortedBy((x, y) => x - y))).collect() }
+
+// buildliveBareName takes away the number that tells two variables of one name
+// apart, and the package of one that came with an inlined call.
+fn buildliveBareName(s: string) string { regexOf(`^\w+\.|#\d+`).replace(s, "") }
+
+// buildliveLinesOf is what somebody has built, as lines in which each value has
+// its number in the order of the blocks. The compiler gives its own hidden
+// variables names, which count for nothing.
+fn buildliveLinesOf(x: BuildliveSeen, hidden: Map<int, bool>) List<string> {
+	val p = x.f;
+	val vn: Map<int, int> = {};
+	val bn: Map<int, int> = {};
+	for i, b in buildliveOrder(p) {
+		bn[b.0] = i + 1;
+		for v in b.1 {
+			vn[v] = len(vn) + 1;
+		}
+	}
+	val vs = (l: List<int>) => text.join(l.map(v => ` v${vn.get(v) ?? 0}`), "");
+	val bs = (l: List<SsatextEdge>) => text.join(l.map(e => ` b${bn.get(e.b) ?? 0}`), "");
+	var out: List<string> = [];
+	for o in buildliveOrder(p) {
+		val b = p.f.block(o.0);
+		out.push(`b${bn.get(o.0) ?? 0}: <-${bs(b.preds)}`);
+		for id in o.1 {
+			val v = p.f.value(id);
+			var aux = v.aux.unwrap("");
+			for start in ["AuxCall{", "{[] "] {
+				if aux.startsWith(start) {
+					aux = aux[len(start):len(aux) - 1];
+				}
+			}
+			aux = if aux == "nil" { "" } else { buildlivePlain(if ["FwdRef", "Arg", "LocalAddr", "VarDef", "VarLive"].contains(v.op) { buildliveBareName(aux.trimPrefix("!")) } else { regexOf(`#\d+`).replace(aux, "").trimPrefix("!") }) };
+			if v.op == "FwdRef" && hidden.get(vn.get(id) ?? 0).isSome() {
+				aux = "hidden";
+			}
+			val names = x.names.get(id).unwrap([]).map(n => buildliveBareName(n)).collect().sortedBy(text.compare);
+			out.push(`(${buildliveLine(v.line)}) v${vn.get(id) ?? 0} = ${v.op} <${buildlivePlain(v.typ.text)}> {${aux}} [${v.auxInt}]${vs(v.args)} ${text.join(names, ",")}`);
+		}
+		out.push(`(${buildliveLine(p.placeOf(o.0).string())}) ${b.kind}${vs(b.controls)} ->${bs(b.succs)} ${b.likely}`);
+	}
+	return out;
+}
+
+// buildliveLine is a position without its brackets and the number of the
+// inlined call, which the page of a function leaves out.
+fn buildliveLine(s: string) string { return regexOf(`[()]|@\d+`).replace(s, ""); }
+
+// buildlivePlain gives a type its older name: a tree has one record for
+// it, whichever name the source has.
+fn buildlivePlain(s: string) string { return regexOf(`\bany\b`).replace(regexOf(`\bbyte\b`).replace(regexOf(`\brune\b`).replace(s, "int32"), "uint8"), "interface {}"); }
+
+// buildliveHidden are the reads of variables that no program has: the number
+// of each such read in the order of the blocks.
+fn buildliveHidden(x: BuildliveSeen) Map<int, bool> {
+	val m: Map<int, bool> = {};
+	var n = 0;
+	for o in buildliveOrder(x.f) {
+		for id in o.1 {
+			n++;
+			val v = x.f.f.value(id);
+			if v.op == "FwdRef" && v.aux.unwrap("").startsWith("!") {
+				m[n] = true;
+			}
+		}
+	}
+	return m;
+}
+
+// buildliveAgainst says how a function that was built differs from the
+// compiler's, before the phis and, once 4.10 has placed them, after.
+fn buildliveAgainst(s: *Site, program: string, name: string, machine: string, lines: List<string>) Result<List<string>, string> {
+	val real, after = buildlivePhases(s, program, name, machine)?;
+	val made = buildliveSeenOf(s, lines, machine)?;
+	val hidden = buildliveHidden(made);
+	val what = `${name} for ${machine}`;
+	val wrong = buildliveDiffer(what, buildliveLinesOf(made, hidden), buildliveLinesOf(real, hidden));
+	if len(wrong) > 0 {
+		return Ok(wrong);
+	}
+	if after == real.f {
+		return Ok([]);
+	}
+	// The compiler's function gets what its page does not show, from the
+	// one that the pages have built.
+	val old = &PhistextFunc(...*real.f, f: real.f.f.copy());
+	val ids: Map<int, int> = {};
+	val bids: Map<int, int> = {};
+	val from, to = buildliveOrder(made.f), buildliveOrder(real.f);
+	for i, b in from {
+		bids[b.0] = to[i].0;
+		for j, v in b.1 {
+			ids[v] = to[i].1[j];
+			val x = made.f.f.value(v);
+			if x.op == "FwdRef" {
+				real.f.f.value(to[i].1[j]).aux = x.aux;
+			}
+		}
+	}
+	for b, l in made.f.defs {
+		val m: Map<string, int> = {};
+		for x, v in l {
+			m[x] = ids.get(v).unwrap(0);
+		}
+		real.f.defs[bids.get(b).unwrap(0)] = m;
+	}
+	for b, at in made.f.starts {
+		real.f.starts[bids.get(b).unwrap(0)] = at;
+	}
+	phisplaceAll(real.f).mapErr(e => `${what}: placing the phis: ${e}`)?;
+	return Ok(buildliveDiffer(what + ", with its phis", phisLinesOf(real.f, old, false), phisLinesOf(after, old, false)));
+}
+
+// buildliveDiffer gives the first line that is not the same.
+fn buildliveDiffer(what: string, mine: List<string>, want: List<string>) List<string> {
+	for i in max(len(mine), len(want)) {
+		val a, b = mine.get(i).unwrap("nothing"), want.get(i).unwrap("nothing");
+		if a != b {
+			return [`${what}: the pages build ${a}, and the compiler ${b}`];
+		}
+	}
+	return [];
+}

@@ -105,7 +105,9 @@ A package is no object, for the name in a program is the import's. Two files can
 | `imports` | the packages that it imports, each once, in the order in which they are met |
 | `gloss` | whether its names are written in Gloss's way. It is not set for `unsafe`, nor for a package of the [[base layer]] that is read as an import |
 | `private` | names that begin with a capital letter and are not `pub` |
-| `privateMembers` | the same for fields and methods |
+| `shown` | names that are `pub` and begin with neither a small nor a capital letter of ASCII, such as `_id` |
+| `small` | the objects read whose name in the export data has no capital letter. The scope has an object under its small form too, and `heap` could be the constant `Heap` there |
+| `privateMembers` | names that begin with a capital letter and are not `pub`, of fields and methods |
 | `fixedVars` | constants whose value is worked out at the start |
 | `declaredFns` | how a `pub` function is written, where the export data does not say it |
 | `declaredMembers` | the same for methods |

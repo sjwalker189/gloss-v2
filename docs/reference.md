@@ -1501,7 +1501,8 @@ fn main() {
 ```
 
 `void` is the type with one value, `void()`: the result of a function
-that returns nothing, and the `T` of a `Result<void, E>`.
+that returns nothing, and the `T` of a `Result<void, E>`. `()`, a tuple
+of nothing, is another way to write both the type and its value.
 
 ### Structs
 
@@ -2060,7 +2061,8 @@ At package level a variable is declared with `var`, optionally `pub`.
 Package-level variables are set before `main` runs, each after the
 ones its value uses, whatever order they are written in. A value
 uses a variable if it names it, or names a function of the package
-that does, whether or not the function is called then. A variable
+that does, whether or not the function is called then. In
+`var a, b = v, w` each has its own place, by its own value. A variable
 whose value uses the variable itself, or two that use each other,
 have no such order and are an error; a function `init`, which runs
 after the package's variables are set, can give such a variable its

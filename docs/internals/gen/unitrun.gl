@@ -1,0 +1,659 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Running the pseudocode of chapters 3.2 to 3.4 (unitcode.gl) on records.
+// A record is a kind and named fields, as the pages have them. Nothing in
+// it says more than the description of a package does (unitdesc.gl).
+
+import std.fmt;
+import std.text;
+
+enum UnitrunVal {
+	Absent,
+	Truth(b: bool),
+	Num(n: int),
+	Text(s: string),
+	Exact(form: string, text: string), // the value of a constant (unitdescExact)
+	Items(l: *UnitrunList),
+	Dict(m: *UnitrunDict),
+	Rec(r: *UnitrunRec),
+}
+
+struct UnitrunList {
+	items: List<UnitrunVal>,
+}
+
+struct UnitrunDict {
+	have: Map<UnitrunKey, UnitrunVal>,
+}
+
+struct UnitrunKey {
+	n: int,
+	s: string,
+}
+
+struct UnitrunRec {
+	kind: string,
+	id: int, // no two records have the same
+	fields: Map<string, UnitrunVal>,
+}
+
+// A UnitrunHost is a function that the pages take from elsewhere.
+struct UnitrunHost {
+	args: int,
+	run: fn(*Unitrun, List<UnitrunVal>) UnitrunVal,
+}
+
+enum UnitrunFlow {
+	Goes,
+	Nexts,
+	Returned,
+}
+
+struct Unitrun {
+	program: *UnitcodeProgram,
+	hosts: Map<string, UnitrunHost>,
+	fields: Map<string, UnitrunVal> = {}, // what a field has where a record has none
+	globals: List<UnitrunVal> = [],
+	wrong: string = "", // a mistake of the pseudocode
+	stopped: string = "", // what it says of a wrong file
+	value: UnitrunVal = UnitrunVal.Absent,
+	steps: int = 0,
+	most: int = 400000000,
+	deep: int = 0,
+	ids: int = 1000000000,
+	// For each step how often it was made, and for each question how often
+	// the answer was no and yes.
+	no: List<int>,
+	yes: List<int>,
+	// To plant mistakes: a step that is left out, and a question whose
+	// answer is turned round.
+	skip: int = -1,
+	flip: int = -1,
+	now: int = -1, // the step that is being made
+}
+
+fn unitrunNew(program: *UnitcodeProgram, hosts: Map<string, UnitrunHost>) *Unitrun {
+	return &Unitrun(program: program, hosts: hosts, no: program.ids.map(_ => 0).collect(), yes: program.ids.map(_ => 0).collect());
+}
+
+fn unitrunItems(l: List<UnitrunVal>) UnitrunVal {
+	return UnitrunVal.Items(&UnitrunList(items: l));
+}
+
+// unitrunPairs reports whether two lists are as long, and same holds of
+// the items at each place.
+fn unitrunPairs(a: List<UnitrunVal>, b: List<UnitrunVal>, same: fn(UnitrunVal, UnitrunVal) bool) bool {
+	if len(a) != len(b) {
+		return false;
+	}
+	for i, x in a {
+		if !same(x, b[i]) {
+			return false;
+		}
+	}
+	return true;
+}
+
+fn unitrunSame(a: UnitrunVal, b: UnitrunVal) bool {
+	return match (a, b) {
+		(Absent, Absent) => true,
+		(Truth(x), Truth(y)) => x == y,
+		(Num(x), Num(y)) => x == y,
+		(Text(x), Text(y)) => x == y,
+		(Rec(x), Rec(y)) => x == y,
+		(Items(x), Items(y)) => unitrunPairs(x.items, y.items, unitrunSame),
+		(Exact(f, x), Exact(g, y)) => f == g && x == y,
+		_ => false,
+	};
+}
+
+impl Unitrun {
+	fn fail(&self, why: string) UnitrunVal {
+		if self.wrong == "" && self.stopped == "" {
+			self.wrong = if why.startsWith("pages/") || self.now < 0 { why } else { `${self.program.ids[self.now]}: ${why}` };
+		}
+		return UnitrunVal.Absent;
+	}
+
+	fn stop(&self, why: string) UnitrunVal {
+		if self.wrong == "" && self.stopped == "" {
+			self.stopped = why;
+		}
+		return UnitrunVal.Absent;
+	}
+
+	fn over(self) bool {
+		return self.wrong != "" || self.stopped != "";
+	}
+
+	fn key(&self, v: UnitrunVal) UnitrunKey {
+		return match v {
+			Rec(r) => UnitrunKey(4 * r.id + 1, ""),
+			Num(n) => UnitrunKey(4 * n + 2, ""),
+			Text(s) => UnitrunKey(0, s),
+			Items(l) => UnitrunKey(3, text.join(l.items.map(x => {
+				val k = self.key(x);
+				return `${k.n} ${len(k.s)} ${k.s}`;
+			}), " ")),
+			_ => {
+				self.fail("a map is asked for what can be no key");
+				UnitrunKey(0, "")
+			}
+		};
+	}
+
+	// start gives the globals what they begin with.
+	fn start(&self) {
+		self.globals = self.program.globals.map(_ => UnitrunVal.Absent).collect();
+		var frame: List<UnitrunVal> = [];
+		_ = self.steps_(self.program.starts, &frame);
+	}
+
+	fn global(&self, name: string) UnitrunVal {
+		return match self.program.globals.indexOf(name) {
+			Some(i) => self.globals[i],
+			None => self.fail(`there is no ${name}`),
+		};
+	}
+
+	fn setGlobal(&self, name: string, v: UnitrunVal) {
+		match self.program.globals.indexOf(name) {
+			Some(i) => self.globals[i] = v,
+			None => _ = self.fail(`there is no ${name}`),
+		}
+	}
+
+	fn call(&self, name: string, args: List<UnitrunVal>) UnitrunVal {
+		if self.over() {
+			return UnitrunVal.Absent;
+		}
+		val p = match self.program.procs.get(name) {
+			Some(p) => p,
+			None => {
+				val h = match self.hosts.get(name) {
+					Some(h) => h,
+					None => return self.fail(`there is no ${name}`),
+				};
+				return (h.run)(self, args);
+			}
+		};
+		if self.deep > 20000 {
+			return self.fail(`${name} calls itself without end`);
+		}
+		var frame = make(List<UnitrunVal>, 0, len(p.slots));
+		frame.push(...args);
+		for len(frame) < len(p.slots) {
+			frame.push(UnitrunVal.Absent);
+		}
+		self.deep++;
+		self.value = UnitrunVal.Absent;
+		val flow = self.steps_(p.body, &frame);
+		self.deep--;
+		if flow != UnitrunFlow.Returned {
+			return UnitrunVal.Absent;
+		}
+		return self.value;
+	}
+
+	fn steps_(&self, body: List<UnitcodeStep>, frame: *List<UnitrunVal>) UnitrunFlow {
+		for s in body {
+			val f = self.step(s, frame);
+			if self.over() {
+				return UnitrunFlow.Returned;
+			}
+			if f != UnitrunFlow.Goes {
+				return f;
+			}
+		}
+		return UnitrunFlow.Goes;
+	}
+
+	fn ask(&self, e: UnitcodeExpr, id: int, frame: *List<UnitrunVal>) bool {
+		return self.answer(self.truth(self.eval(e, frame), id), id);
+	}
+
+	fn answer(&self, b: bool, id: int) bool {
+		if self.over() {
+			return false;
+		}
+		val got = if id == self.flip { !b } else { b };
+		if got {
+			self.yes[id]++;
+		} else {
+			self.no[id]++;
+		}
+		return got;
+	}
+
+	fn truth(&self, v: UnitrunVal, id: int) bool {
+		if val Truth(b) = v {
+			return b;
+		}
+		self.fail(`${self.program.ids[id]}: ${unitrunShow(v)} is neither true nor false`);
+		return false;
+	}
+
+	fn step(&self, s: UnitcodeStep, frame: *List<UnitrunVal>) UnitrunFlow {
+		self.steps++;
+		if self.steps > self.most {
+			self.fail("it does not end");
+			return UnitrunFlow.Returned;
+		}
+		match s {
+			If(conds, ids, blocks) => {
+				for i, c in conds {
+					if self.ask(c, ids[i], frame) {
+						return self.steps_(blocks[i], frame);
+					}
+					if self.over() {
+						return UnitrunFlow.Returned;
+					}
+				}
+				if len(blocks) > len(conds) {
+					return self.steps_(blocks[len(conds)], frame);
+				}
+				return UnitrunFlow.Goes;
+			}
+			Set(targets, e, id) => {
+				if self.left(id) {
+					return UnitrunFlow.Goes;
+				}
+				val v = self.eval(e, frame);
+				if self.over() {
+					return UnitrunFlow.Returned;
+				}
+				if len(targets) == 1 {
+					self.assign(targets[0], v, frame, id);
+				} else if val Items(l) = v {
+					if len(l.items) != len(targets) {
+						self.at(id, `${len(targets)} names get ${len(l.items)} values`);
+						return UnitrunFlow.Returned;
+					}
+					for i, t in targets {
+						self.assign(t, l.items[i], frame, id);
+					}
+				} else {
+					self.at(id, `${len(targets)} names get one value`);
+				}
+			}
+			Append(e, to, id) => {
+				if self.left(id) {
+					return UnitrunFlow.Goes;
+				}
+				val v = self.eval(e, frame);
+				match self.eval(to, frame) {
+					Items(l) => l.items.push(v),
+					x => self.at(id, `${unitrunShow(x)} is no list`),
+				}
+			}
+			For(slot, over, body, id) => {
+				if self.left(id) {
+					return UnitrunFlow.Goes;
+				}
+				match self.eval(over, frame) {
+					Items(l) => {
+						for v in l.items.concat() {
+							(*frame)[slot] = v;
+							if self.steps_(body, frame) == UnitrunFlow.Returned {
+								return UnitrunFlow.Returned;
+							}
+						}
+					}
+					x => self.at(id, `${unitrunShow(x)} is no list`),
+				}
+			}
+			Count(slot, from, to, body, id) => {
+				if self.left(id) {
+					return UnitrunFlow.Goes;
+				}
+				val a, b = self.num(self.eval(from, frame), id), self.num(self.eval(to, frame), id);
+				for var i = a; i <= b && !self.over(); i++ {
+					(*frame)[slot] = UnitrunVal.Num(i);
+					if self.steps_(body, frame) == UnitrunFlow.Returned {
+						return UnitrunFlow.Returned;
+					}
+				}
+			}
+			While(cond, body, id) => {
+				if self.left(id) {
+					return UnitrunFlow.Goes;
+				}
+				for !self.over() && self.truth(self.eval(cond, frame), id) {
+					self.steps++;
+					if self.steps > self.most {
+						self.fail("it does not end");
+					}
+					if self.steps_(body, frame) == UnitrunFlow.Returned {
+						return UnitrunFlow.Returned;
+					}
+				}
+			}
+			Return(es, id) => {
+				if self.left(id) {
+					return UnitrunFlow.Goes;
+				}
+				val v = match len(es) {
+					0 => UnitrunVal.Absent,
+					1 => self.eval(es[0], frame),
+					_ => unitrunItems(es.map(e => self.eval(e, frame)).collect()),
+				};
+				self.value = v;
+				return UnitrunFlow.Returned;
+			}
+			Do(e, id) => {
+				if !self.left(id) {
+					_ = self.eval(e, frame);
+				}
+			}
+			Stop(e, id) => {
+				if !self.left(id) {
+					self.stop(match self.eval(e, frame) {
+						Text(t) => t,
+						x => unitrunShow(x),
+					});
+					return UnitrunFlow.Returned;
+				}
+			}
+			Next(id) => {
+				if !self.left(id) {
+					return UnitrunFlow.Nexts;
+				}
+			}
+		}
+		return UnitrunFlow.Goes;
+	}
+
+	fn left(&self, id: int) bool {
+		self.yes[id]++;
+		self.now = id;
+		return id == self.skip;
+	}
+
+	fn at(&self, id: int, why: string) {
+		self.fail(`${self.program.ids[id]}: ${why}`);
+	}
+
+	fn num(&self, v: UnitrunVal, id: int) int {
+		if val Num(n) = v {
+			return n;
+		}
+		self.at(id, `${unitrunShow(v)} is no number`);
+		return 0;
+	}
+
+	fn assign(&self, to: UnitcodeExpr, v: UnitrunVal, frame: *List<UnitrunVal>, id: int) {
+		match to {
+			Local(i) => (*frame)[i] = v,
+			Global(i) => self.globals[i] = v,
+			Field(of, name) => match self.eval(of, frame) {
+				Rec(r) => r.fields[name] = v,
+				x => self.at(id, `${unitrunShow(x)} is no record`),
+			},
+			Index(of, at) => {
+				val k = self.eval(at, frame);
+				match self.eval(of, frame) {
+					Dict(m) => m.have[self.key(k)] = v,
+					Items(l) => {
+						val i = self.num(k, id);
+						if i < 0 || i >= len(l.items) {
+							self.at(id, `the list has ${len(l.items)} items, and no ${i}`);
+							return;
+						}
+						l.items[i] = v;
+					}
+					x => self.at(id, `${unitrunShow(x)} is neither a list nor a map`),
+				}
+			}
+			_ => self.at(id, "no place to put a value"),
+		}
+	}
+
+	fn field(&self, v: UnitrunVal, name: string) UnitrunVal {
+		if val Rec(r) = v {
+			if val Some(x) = r.fields.get(name) {
+				return x;
+			}
+			return match self.fields.get(name) {
+				// (An empty list is one of its own for each record.)
+				Some(Items(_)) => {
+					val l = unitrunItems([]);
+					r.fields[name] = l;
+					l
+				}
+				Some(Dict(_)) => {
+					val m = UnitrunVal.Dict(&UnitrunDict(have: {}));
+					r.fields[name] = m;
+					m
+				}
+				Some(x) => x,
+				None => self.fail(`no record has a field ${name}`),
+			};
+		}
+		return self.fail(`${unitrunShow(v)} has no field ${name}`);
+	}
+
+	fn eval(&self, e: UnitcodeExpr, frame: *List<UnitrunVal>) UnitrunVal {
+		if self.over() {
+			return UnitrunVal.Absent;
+		}
+		match e {
+			Lit(v) => return v,
+			Local(i) => return (*frame)[i],
+			Global(i) => return self.globals[i],
+			Field(of, name) => return self.field(self.eval(of, frame), name),
+			Index(of, at) => {
+				val k = self.eval(at, frame);
+				return match self.eval(of, frame) {
+					Dict(m) => m.have.get(self.key(k)) ?? UnitrunVal.Absent,
+					Items(l) => match k {
+						Num(i) => if i >= 0 && i < len(l.items) { l.items[i] } else { self.fail(`the list has ${len(l.items)} items, and no ${i}`) },
+						_ => self.fail(`${unitrunShow(k)} is no place in a list`),
+					},
+					Text(s) => match k {
+						Num(i) => if i >= 0 && i < len(s) { UnitrunVal.Text(s[i:i + 1]) } else { self.fail(`the text "${s}" has no byte ${i}`) },
+						_ => self.fail(`${unitrunShow(k)} is no place in a text`),
+					},
+					x => self.fail(`${unitrunShow(x)} is asked for an item`),
+				};
+			}
+			Cut(of, parts) => {
+				val v = self.eval(of, frame);
+				val from = match self.eval(parts[0], frame) {
+					Num(n) => n,
+					_ => 0,
+				};
+				val to = self.eval(parts[1], frame);
+				match v {
+					Text(s) => {
+						val end = match to {
+							Num(n) => n,
+							_ => len(s),
+						};
+						// (A place behind the end is the end.)
+						return if 0 <= from && from <= end { UnitrunVal.Text(s[min(from, len(s)):min(end, len(s))]) } else { self.fail(`the text "${s}" has no part from ${from} to ${end}`) };
+					}
+					Items(l) => {
+						val end = match to {
+							Num(n) => n,
+							_ => len(l.items),
+						};
+						return if 0 <= from && from <= end && end <= len(l.items) { unitrunItems(l.items[from:end].concat()) } else { self.fail(`the list has no part from ${from} to ${end}`) };
+					}
+					x => return self.fail(`${unitrunShow(x)} has no parts`),
+				}
+			}
+			Call(name, args) => {
+				var vs = make(List<UnitrunVal>, 0, len(args));
+				for a in args {
+					vs.push(self.eval(a, frame));
+				}
+				return self.call(name, vs);
+			}
+			Make(kind, names, values) => {
+				// (The values may make records too.)
+				self.ids++;
+				val id = self.ids;
+				var fields: Map<string, UnitrunVal> = {};
+				for i, n in names {
+					fields[n] = self.eval(values[i], frame);
+				}
+				return UnitrunVal.Rec(&UnitrunRec(kind: kind, id: id, fields: fields));
+			}
+			With(of, names, values) => match self.eval(of, frame) {
+				Rec(r) => {
+					self.ids++;
+					val id = self.ids;
+					var fields: Map<string, UnitrunVal> = {};
+					for k, v in r.fields {
+						fields[k] = v;
+					}
+					for i, n in names {
+						fields[n] = self.eval(values[i], frame);
+					}
+					return UnitrunVal.Rec(&UnitrunRec(kind: r.kind, id: id, fields: fields));
+				}
+				x => return self.fail(`${unitrunShow(x)} is no record`),
+			},
+			Items(es) => {
+				var vs = make(List<UnitrunVal>, 0, len(es));
+				for x in es {
+					vs.push(self.eval(x, frame));
+				}
+				return unitrunItems(vs);
+			}
+			NewMap => return UnitrunVal.Dict(&UnitrunDict(have: {})),
+			Each(how, body, slot, over, cond, id) => {
+				val l = match self.eval(over, frame) {
+					Items(l) => l,
+					x => return self.fail(`${self.program.ids[id]}: ${unitrunShow(x)} is no list`),
+				};
+				var out: List<UnitrunVal> = [];
+				if !self.program.asks[id] {
+					self.yes[id]++;
+					if id == self.skip {
+						return unitrunItems([]);
+					}
+				}
+				for v in l.items.concat() {
+					(*frame)[slot] = v;
+					if len(cond) > 0 && !self.ask(cond[0], id, frame) {
+						continue;
+					}
+					val got = self.eval(body, frame);
+					if self.over() {
+						return UnitrunVal.Absent;
+					}
+					match how {
+						"first" => return got,
+						"any" => if self.truth(got, id) {
+							return UnitrunVal.Truth(self.answer(true, id));
+						},
+						"all" => if !self.truth(got, id) {
+							return UnitrunVal.Truth(self.answer(false, id));
+						},
+						_ => out.push(got),
+					}
+				}
+				return match how {
+					"first" => UnitrunVal.Absent,
+					"any" => UnitrunVal.Truth(self.answer(false, id)),
+					"all" => UnitrunVal.Truth(self.answer(true, id)),
+					_ => unitrunItems(out),
+				};
+			}
+			Not(x) => return match self.eval(x, frame) {
+				Truth(b) => UnitrunVal.Truth(!b),
+				v => self.fail(`not ${unitrunShow(v)}`),
+			},
+			Both(and_, a, b, id) => {
+				// The question of the number id is the left side.
+				val x = self.ask(a, id, frame);
+				if self.over() {
+					return UnitrunVal.Absent;
+				}
+				if x != and_ {
+					return UnitrunVal.Truth(x);
+				}
+				return UnitrunVal.Truth(self.truth(self.eval(b, frame), id));
+			}
+			Two(op, a, b) => return self.two(op, self.eval(a, frame), self.eval(b, frame)),
+			Else(a, b, id) => {
+				val x = self.eval(a, frame);
+				if self.answer(x != UnitrunVal.Absent, id) {
+					return x;
+				}
+				return self.eval(b, frame);
+			}
+			Is(x, no, kinds) => return match self.eval(x, frame) {
+				Rec(r) => UnitrunVal.Truth(kinds.contains(r.kind) != no),
+				Absent => UnitrunVal.Truth(no),
+				v => self.fail(`the kind of ${unitrunShow(v)} is asked for`),
+			},
+			In(x, no, over) => {
+				val v = self.eval(x, frame);
+				return match self.eval(over, frame) {
+					Items(l) => UnitrunVal.Truth(l.items.any(i => unitrunSame(i, v)) != no),
+					Dict(m) => UnitrunVal.Truth(m.have.get(self.key(v)).isSome() != no),
+					Text(s) => match v {
+						Text(p) => UnitrunVal.Truth(s.contains(p) != no),
+						_ => self.fail(`${unitrunShow(v)} is looked for in a text`),
+					},
+					o => self.fail(`${unitrunShow(v)} is looked for in ${unitrunShow(o)}`),
+				};
+			}
+			Cond(c, a, b, id) => return self.eval(if self.ask(c, id, frame) { a } else { b }, frame),
+		}
+	}
+
+	fn two(&self, op: string, a: UnitrunVal, b: UnitrunVal) UnitrunVal {
+		if self.over() {
+			return UnitrunVal.Absent;
+		}
+		match op {
+			"=" => return UnitrunVal.Truth(unitrunSame(a, b)),
+			"/=" => return UnitrunVal.Truth(!unitrunSame(a, b)),
+			_ => {},
+		}
+		return match (a, b) {
+			(Num(x), Num(y)) => match op {
+				"+" => UnitrunVal.Num(x + y),
+				"-" => UnitrunVal.Num(x - y),
+				"<" => UnitrunVal.Truth(x < y),
+				"<=" => UnitrunVal.Truth(x <= y),
+				">" => UnitrunVal.Truth(x > y),
+				_ => UnitrunVal.Truth(x >= y),
+			},
+			(Text(x), Text(y)) => match op {
+				"+" => UnitrunVal.Text(x + y),
+				"<" => UnitrunVal.Truth(x < y),
+				"<=" => UnitrunVal.Truth(x <= y),
+				">" => UnitrunVal.Truth(x > y),
+				">=" => UnitrunVal.Truth(x >= y),
+				_ => self.fail("a text minus a text"),
+			},
+			(Text(x), Num(y)) => if op == "+" { UnitrunVal.Text(x + fmt.sprint(y)) } else { self.fail(`a text ${op} a number`) },
+			(Items(x), Items(y)) => if op == "+" { unitrunItems(x.items.concat(y.items)) } else { self.fail(`a list ${op} a list`) },
+			_ => self.fail(`${unitrunShow(a)} ${op} ${unitrunShow(b)}`),
+		};
+	}
+}
+
+fn unitrunShow(v: UnitrunVal) string {
+	return match v {
+		Absent => "none",
+		Truth(b) => fmt.sprint(b),
+		Num(n) => fmt.sprint(n),
+		Text(s) => text.quote(s),
+		Exact(f, x) => `${f} ${x}`,
+		Items(l) => `[${text.join(l.items.take(6).map(i => unitrunShow(i)), ", ")}${if len(l.items) > 6 { ", ..." } else { "" }}]`,
+		Dict(m) => `a map of ${len(m.have)}`,
+		Rec(r) => r.kind + match r.fields.get("name") {
+			Some(Text(n)) => " " + n,
+			_ => "",
+		},
+	};
+}

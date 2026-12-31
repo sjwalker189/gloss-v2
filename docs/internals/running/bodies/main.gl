@@ -1,0 +1,426 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// The pseudocode of the pages on function bodies (chapters 3.5 and 3.6), run
+// beside the compiler's writer of units. The checker's trees are given to it
+// as records (tree.gl), what it makes is compared with the bodies of the unit,
+// which decode.gl reads. gen/bodies.gl compiles and starts it.
+//
+//	probe -pages FILE -importcfg FILE packages FILE  packages of the tree
+//	probe -pages FILE -importcfg FILE ask FILE       programs, a line each
+//	probe -pages FILE -importcfg FILE show FILE NAME a function of a program
+
+package main;
+
+import std.cmd.glossc.check;
+import std.cmd.glossc.importer;
+import std.cmd.glossc.types;
+import std.cmd.glossc.unified;
+import std.cmd.glossc.unified.{Items, Rec, Tree, Val};
+import std.fmt;
+import std.fs;
+import std.io;
+import std.os;
+import std.text;
+
+fn main() {
+	val args = os.args();
+	val flag = (name: string) => match args.indexOf(name) {
+		Some(i) => args[i + 1],
+		None => {
+			fmt.println("usage: probe -pages FILE -importcfg FILE MODE ...");
+			os.exit(2);
+			""
+		},
+	};
+	val program = pagesOf(flag("-pages"));
+	val p = &Probe(program: program, cfg: fs.readText(flag("-importcfg")).expect("the import configuration"), first: args.contains("-first"), yes: program.ids.map(_ => 0).collect(), no: program.ids.map(_ => 0).collect());
+	match args[4] {
+		"packages" => p.packages(args[5]),
+		"ask" => p.programs(args[5]),
+		"written" => p.written(args[5]),
+		"show" => p.show(args[5], args[6]),
+		_ => fmt.println("no mode " + args[4]),
+	}
+	p.covered();
+}
+
+// dirOf is where made programs are said to stand: the next argument, for
+// #embed, or the directory of their list.
+fn dirOf(file: string) string {
+	return match os.args().get(6) {
+		Some(d) if !d.startsWith("-") => d,
+		_ => fs.dir(file),
+	};
+}
+
+fn pagesOf(file: string) *PageProgram {
+	var pieces: List<PagePiece> = [];
+	for part in ("\n" + fs.readText(file).expect("the pages")).split("\n=== ").skip(1) {
+		val name, body = part.cut("\n").expect("a page");
+		pieces.push(PagePiece(page: name, body: body));
+	}
+	return match readPages(pieces) {
+		Ok(p) => p,
+		Err(e) => {
+			os.fail(e);
+			&PageProgram(procs: {}, ids: [], asks: [])
+		},
+	};
+}
+
+struct Probe {
+	program: *PageProgram,
+	cfg: string,
+	first: bool, // stop at the first program that differs
+	yes: List<int>,
+	no: List<int>,
+}
+
+// A Looked is a function with what is said of it.
+struct Looked {
+	symbol: string,
+	ours: Result<Val, string>,
+	theirs: Val,
+	apart: string,
+	differ: ?string,
+	names: List<string> = [], // of its receiver, parameters and results
+}
+
+struct Unit {
+	looked: List<Looked> = [],
+	diags: List<string> = [],
+	missing: List<string> = [],
+	met: Map<string, int> = {},
+	root: string = "", // how the private root differs, if it does
+	apartInits: int = 0, // values of other chapters
+	objects: int = 0, // functions and variables whose attributes were compared
+	unasked: List<string> = [], // functions of the unit that nothing asked about
+}
+
+impl Probe {
+	fn imports(&self) *importer.Importer {
+		var at: Map<string, string> = {};
+		for l in self.cfg.lines() {
+			if val Some((name, file)) = l.trimPrefix("packagefile ").cut("=") {
+				at[name] = file;
+			}
+		}
+		return importer.newImporterWith(path => match at.get(path) {
+			Some(file) => fs.open(file).map(f => {
+				val r: io.Reader = f;
+				return r;
+			}).mapErr(e => {
+				val err: error = e;
+				return err;
+			}),
+			None => Err(fmt.errorf("no export data for %s", path)),
+		});
+	}
+
+	// look checks a package, writes its unit, and has the pages write each of
+	// its functions.
+	fn look(&self, path: string, sources: List<(string, string)>, dir: string) *Unit {
+		val out = &Unit();
+		val parse = () => sources.map(s => check.parseFile(s.0, s.1)).collect();
+		val pkg, info, diags = check.checkPackage(path, parse(), self.imports());
+		out.diags = diags.filter(d => !d.warning).map(d => d.msg).collect();
+		if len(out.diags) > 0 {
+			return out;
+		}
+		// (The writer changes what the checker found: it gets its own.)
+		val pkg2, info2, _ = check.checkPackage(path, parse(), self.imports());
+		var b = io.Buffer();
+		unified.TrimPath = None;
+		unified.writeUnitTo(pkg2, info2, dir, &b);
+		val d = newDecoder(b.bytes(), path);
+		var theirs: Map<string, DecodedBody> = {};
+		var inits = 0;
+		for x in d.bodies() {
+			var name = x.symbol;
+			if name == path + ".init" {
+				name = `${name} ${inits}`;
+				inits++;
+			}
+			theirs[plain(name)] = x;
+		}
+		val tp = unified.treePackage(pkg, info, dir);
+		self.root(tp, d, out);
+		var asked: Map<string, bool> = {};
+		val made = tp.forwards();
+		for n, f in tp.bodies().concat(made) {
+			val how = if n < len(tp.bodies()) { "body" } else { "forwards" };
+			asked[plain(f.symbol)] = true;
+			val x = match theirs.get(plain(f.symbol)) {
+				Some(x) => x,
+				None => {
+					out.missing.push(f.symbol);
+					continue;
+				},
+			};
+			types.CurrentPkg = Some(pkg);
+			val t = f.open();
+			d.look = s => lookType(t, s);
+			val run = newRun(self.program, t.legacy, s => Some(t.basic(s)));
+			val ours = run.ask(how, [Val.Rec(t.root.expect("a function"))]);
+			self.add(run);
+			if run.apart != "" {
+				out.looked.push(Looked(symbol: f.symbol, ours: ours, theirs: Val.Absent, apart: run.apart, differ: None));
+				continue;
+			}
+			val body = match d.body(x) {
+				Some(b) => b,
+				None => {
+					// (Written in assembly.)
+					continue;
+				},
+			};
+			val c = &Compare();
+			if val Ok(v) = ours {
+				c.both(v, body, "");
+			}
+			out.looked.push(Looked(symbol: f.symbol, ours: ours, theirs: body, apart: run.apart, differ: c.differ, names: namesOf(t.root)));
+		}
+		for n, x in theirs {
+			if !asked[n] && d.body(x).isSome() {
+				out.unasked.push(n);
+			}
+		}
+		out.met = d.met;
+		return out;
+	}
+
+	fn add(&self, run: *Run) {
+		for i, n in run.yes {
+			self.yes[i] += n;
+			self.no[i] += run.no[i];
+		}
+	}
+
+	fn parts(&self, run: *Run, p: *Rec, theirs: Val, c: *Compare, out: *Unit) {
+		val rest = match theirs {
+			Rec(r) => r,
+			_ => return,
+		};
+		val its = (r: *Rec, name: string) => match r.get(name) {
+			Some(Items(l)) => l.items,
+			_ => [],
+		};
+		c.both(run.ask("pragmas", [Val.Rec(p)]).unwrap(Val.Absent), rest.get("pragmas").unwrap(Val.Absent), "");
+		c.both(run.ask("decls", [Val.Rec(p)]).unwrap(Val.Absent), rest.get("decls").unwrap(Val.Absent), "");
+		val inits = its(rest, "inits");
+		for i, o in its(p, "order") {
+			match run.ask("settings", [list([o])]) {
+				Ok(v) => c.both(v, list(inits[i:i + 1]), `/inits ${i}`),
+				Err(e) => if run.apart == "" {
+					out.root = e;
+				} else {
+					out.apartInits++;
+				},
+			}
+		}
+	}
+
+	// root has the pages write the private root, and what the unit says to
+	// the linker of each object.
+	fn root(&self, tp: *unified.TreePackage, d: *Decoder, out: *Unit) {
+		val t = tp.root();
+		d.look = s => lookType(t, s);
+		val run = newRun(self.program, t.legacy, s => Some(t.basic(s)));
+		val p = t.root.expect("a package");
+		val c = &Compare();
+		val theirs = d.root();
+		val ours = run.ask("root", [Val.Rec(p)]);
+		self.add(run);
+		match ours {
+			Ok(v) => c.both(v, theirs, ""),
+			Err(e) => if run.apart == "" {
+				out.root = e;
+			} else {
+				// (A value of another chapter: each by itself, and the rest.)
+				self.parts(run, p, theirs, c, out);
+			},
+		}
+		out.root = c.differ ?? out.root;
+		val one = (o: Val) => {
+			val r = match o {
+				Rec(r) => r,
+				_ => return,
+			};
+			if val Some(theirs) = d.said.get(shown(r.get("symbol").unwrap(Val.Absent))) {
+				val said = newRun(self.program, t.legacy, s => Some(t.basic(s)));
+				val c = &Compare();
+				c.both(said.ask("said", [Val.Rec(p), o]).unwrap(Val.Absent), theirs, `of ${shown(r.get("symbol").unwrap(Val.Absent))}`);
+				self.add(said);
+				out.objects++;
+				if out.root == "" {
+					out.root = c.differ ?? "";
+				}
+			}
+		};
+		if val Some(Val.Items(l)) = p.get("names") {
+			for o in l.items {
+				one(o);
+				if val Rec(r) = o {
+					if val Some(Val.Items(ms)) = r.get("methods") {
+						for m in ms.items {
+							one(m);
+						}
+					}
+				}
+			}
+		}
+	}
+
+	fn packages(&self, file: string) {
+		for l in fs.readText(file).expect("the packages").lines() {
+			val ws = l.split("\t").collect();
+			val u = self.look(ws[0], ws[1:].map(f => (f, fs.readText(f).expect(f))).collect(), fs.dir(ws[1]));
+			self.report(ws[0], u);
+		}
+	}
+
+	// programs asks about made programs. The lines before === are put before
+	// each of those after it: a function or more, or "file" and a program of
+	// its own ("file at PATH": as that package). A line that starts with a
+	// tab goes on with the one before.
+	fn programs(&self, file: string) {
+		self.each(file, (l, u) => {
+			self.report(l, u);
+			if self.first && (u.root != "" || len(u.diags) + len(u.missing) + len(u.unasked) > 0 || u.looked.any(f => f.differ.isSome() || f.apart == "" && f.ours.isErr())) {
+				os.exit(0);
+			}
+		});
+	}
+
+	fn each(&self, file: string, use: fn(string, *Unit)) {
+		self.sources(file, (l, path, src, dir) => use(l, self.look(path, [(fs.join(dir, "ask.gl"), src)], dir)));
+	}
+
+	fn sources(&self, file: string, use: fn(string, string, string, string)) {
+		val all = fs.readText(file).expect(file);
+		val world, rest = all.cut("\n===\n").unwrap(("package main;", all));
+		for l in rest.replace("\n\t", "\t").lines().filter(l => l.trim() != "") {
+			var path = "main";
+			var src = world + "\n" + l;
+			if val Some(own) = l.cutPrefix("file ") {
+				src = own;
+				if val Some(r) = own.cutPrefix("at ") {
+					val p, s = r.cut(" ").expect("a path");
+					path = p;
+					src = s;
+				}
+			}
+			val dir = dirOf(file);
+			use(l, path, src.replace("\\n", "\n"), dir);
+		}
+	}
+
+	fn report(&self, name: string, u: *Unit) {
+		val apart = u.looked.filter(f => f.apart != "").collect();
+		val wrong = u.looked.filter(f => f.apart == "" && f.ours.isErr()).collect();
+		val differ = u.looked.filter(f => f.differ.isSome()).collect();
+		fmt.println(`package ${name}: ${len(u.looked)} functions, ${len(apart)} of other chapters, ${len(wrong) + len(differ)} differ, ${len(u.missing)} missing`);
+		if len(u.diags) == 0 {
+			fmt.println(`  root: ${u.objects} objects, ${u.apartInits} values of other chapters`);
+		}
+		if u.root != "" {
+			fmt.println("  differ: the private root: " + u.root);
+		}
+		for f in u.unasked {
+			fmt.println("  missing: nobody asked for " + f);
+		}
+		for d in u.diags {
+			fmt.println("  checked: " + d);
+		}
+		for m in u.missing {
+			fmt.println("  missing: " + m);
+		}
+		for f in wrong {
+			if val Err(e) = f.ours {
+				fmt.println(`  wrong: ${f.symbol}: ${e}`);
+			}
+		}
+		for f in differ {
+			fmt.println(`  differ: ${f.symbol}: ${f.differ ?? ""}`);
+		}
+		var kinds: Map<string, int> = {};
+		for f in apart {
+			kinds[f.apart] = kinds.get(f.apart).unwrap(0) + 1;
+		}
+		for k in kinds.keys().collect().sortedBy((a, b) => if a < b { -1 } else { 1 }) {
+			fmt.println(`  apart: ${kinds[k]} ${k}`);
+		}
+		for k in u.met.keys().collect().sortedBy((a, b) => if a < b { -1 } else { 1 }) {
+			fmt.println(`  met: ${k} ${u.met[k]}`);
+		}
+	}
+
+	fn show(&self, file: string, name: string) {
+		val u = self.look("main", [(file, fs.readText(file).expect(file))], fs.dir(file));
+		for d in u.diags {
+			fmt.println("  checked: " + d);
+		}
+		for f in u.looked {
+			if f.symbol != "main." + name {
+				continue;
+			}
+			var lines: List<string> = [];
+			drawn(f.theirs, 0, &lines, "");
+			fmt.println("theirs:");
+			fmt.println(text.join(lines, "\n"));
+			lines = [];
+			match f.ours {
+				Ok(v) => drawn(v, 0, &lines, ""),
+				Err(e) => lines.push(e),
+			}
+			fmt.println("ours:");
+			fmt.println(text.join(lines, "\n"));
+			fmt.println(f.differ ?? "the same");
+		}
+	}
+
+	// written prints the functions of made programs whose names begin with f
+	// or that are main, each as the text of written.gl: program by program.
+	fn written(&self, file: string) {
+		self.each(file, (l, u) => {
+			fmt.println("program " + l);
+			for d in u.diags {
+				fmt.println("wrong " + d);
+			}
+			for f in u.looked {
+				val name = f.symbol.trimPrefix("main.");
+				if name != "f" && name != "main" && !name.startsWith("f_") {
+					continue;
+				}
+				if f.differ.isSome() || f.apart != "" || f.ours.isErr() {
+					fmt.println(`wrong ${name}: ${f.apart} ${f.differ ?? ""}`);
+				}
+				fmt.println("function " + name);
+				fmt.println(writtenBody(f.theirs, f.names.concat()));
+			}
+		});
+	}
+
+	fn covered(&self) {
+		for i, at in self.program.ids {
+			fmt.println(text.join(["step", fmt.sprint(i), fmt.sprint(self.yes[i]), fmt.sprint(self.no[i]), fmt.sprint(self.program.asks[i]), at], "\t"));
+		}
+	}
+}
+
+// lookType finds a type by its text among those of a function, and what
+// they are made of.
+fn lookType(t: *Tree, want: string) ?*Rec { return t.typeNamed(plain(want), plain); }
+
+fn namesOf(root: ?*Rec) List<string> {
+	val r = match root {
+		Some(r) => r,
+		None => return [],
+	};
+	return listed(r.get("vars").unwrap(Val.Absent)).map(v => match v {
+		Rec(x) => shown(x.get("name").unwrap(Val.Absent)),
+		_ => "",
+	}).collect();
+}

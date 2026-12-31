@@ -1,0 +1,669 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package unified;
+
+// What the checker knows of a function, as plain records: the input of the
+// pseudocode of chapters 3.5 and 3.6. This file is compiled as one more file
+// of the compiler's package unified (gen/bodies.gl), so that what the pages
+// take from other chapters is asked of the compiler itself: which field or
+// method a selector means, a type's layout, the instance of a call. A record
+// is filled when one of its fields is asked for.
+
+import std.fmt;
+
+import std.cmd.glossc.ast;
+import std.cmd.glossc.check;
+import std.cmd.glossc.cst;
+import std.cmd.glossc.internal.go.constant;
+import std.cmd.glossc.internal.pkgbits;
+import std.cmd.glossc.syntax;
+import std.cmd.glossc.types;
+
+pub struct Items {
+	pub items: List<Val>,
+}
+
+pub enum Val {
+	Absent,
+	Truth(b: bool),
+	Num(n: int),
+	Text(s: string),
+	Items(l: *Items),
+	Rec(r: *Rec),
+}
+
+// A Rec is a record: a node, a type, a variable, or what the pages make. Two
+// types are one if same is.
+pub struct Rec {
+	pub kind: string,
+	pub same: string = "",
+	pub fields: List<(string, Val)> = [],
+	pub fill: ?fn(*Rec) = None,
+	pub id: int = 0,
+}
+
+impl Rec {
+	pub fn set(&self, name: string, v: Val) {
+		for i, f in self.fields {
+			if f.0 == name {
+				self.fields[i] = (name, v);
+				return;
+			}
+		}
+		self.fields.push((name, v));
+	}
+
+	pub fn get(&self, name: string) ?Val {
+		if val Some(f) = self.fill {
+			self.fill = None;
+			f(self);
+		}
+		for f in self.fields {
+			if f.0 == name {
+				return Some(f.1);
+			}
+		}
+		return None;
+	}
+}
+
+fn treeText(s: string) Val { return Val.Text(s); }
+
+fn treeTruth(b: bool) Val { return Val.Truth(b); }
+
+fn treeItems(l: List<Val>) Val { return Val.Items(&Items(items: l)); }
+
+fn treeMaybe(r: ?*Rec) Val {
+	return match r {
+		Some(x) => Val.Rec(x),
+		None => Val.Absent,
+	};
+}
+
+// A TreePackage is a package whose functions are given as records.
+pub struct TreePackage {
+	pub pkg: *types.Package,
+	u: *Unit,
+	x: *Exporter,
+}
+
+// A TreeBody is a function: its symbol, and the record of it.
+pub struct TreeBody {
+	pub symbol: string,
+	pub pos: string,
+	pub open: fn() *Tree,
+}
+
+// treePackage does what writeUnitTo does before it writes.
+pub fn treePackage(pkg: *types.Package, info: check.Info, dir: string) *TreePackage {
+	types.CurrentPkg = Some(pkg);
+	val u = &Unit(info: info, tails: {}, decls: {}, inits: [], fieldDefaults: {}, defaultFuncs: {}, defaultCalls: {}, paths: {}, dirs: Directives(flags: {}, linknames: {}, cgo: []));
+	for i, f in info.files {
+		for d in f.root.decls() {
+			u.collect(pkg, d, i);
+		}
+	}
+	for f, df in info.defaultBodies {
+		u.decls[f] = df;
+	}
+	u.dirs = directives(u, pkg);
+	defaultConsts(pkg, u);
+	val x = &Exporter(lastBaseFile: "", lastBase: -1, pw: pkgbits.newPkgEncoder(version, SyncFrames), cur: pkg, pkgs: {}, objs: {}, typs: {}, strs: {}, bases: {}, dir: dir, builtin: false, unit: Some(u), lazy: {}, localImplicits: {}, ownFiles: {}, localGens: {});
+	declareZeroNeeds(pkg);
+	declareDefaults(pkg, u);
+	declarePrivate(pkg);
+	return &TreePackage(pkg: pkg, u: u, x: x);
+}
+
+impl TreePackage {
+	// bodies are the functions of the package that have one.
+	pub fn bodies(&self) List<TreeBody> {
+		var out: List<TreeBody> = [];
+		val add = (symbol: string, f: *types.Func, tparams: List<*types.TypeParam>) => {
+			if self.u.defaultFuncs.get(f).isNone() && self.u.decls.get(f).isNone() {
+				return;
+			}
+			out.push(TreeBody(symbol: symbol, pos: posText(f.pos), open: () => self.open(symbol, f, tparams)));
+		};
+		for i, f in self.u.inits {
+			add(`${self.pkg.path}.init ${i}`, f, []);
+		}
+		for n in self.pkg.scope.names() {
+			val o = self.pkg.scope.lookup(n).unwrap(nil);
+			if o.objName() != n {
+				continue;
+			}
+			match typeof(o) {
+				*types.Func => add(self.symbol(o), o, o.sig.tparams),
+				*types.TypeName => {
+					if val named, ok = o.objType().(*types.Named); ok {
+						for m in named.methods {
+							if isLazyMethod(m) {
+								add(self.lazySymbol(m, named), m, named.tparams.concat(m.sig.tparams));
+							} else {
+								add(self.symbol(o) + "." + funcGoName(m), m, named.tparams);
+							}
+						}
+					}
+				}
+				_ => {},
+			}
+		}
+		return out;
+	}
+
+	fn open(&self, symbol: string, f: *types.Func, tparams: List<*types.TypeParam>) *Tree {
+		val dict = &Dict(derivedIdx: {}, tparams: tparams);
+		val b = &B(over: {}, hoistMemo: {}, w: self.x.w(pkgbits.sectionBody, pkgbits.syncFuncBody, dict), u: self.u, file: 0, sig: f.sig, locals: {}, closureVars: nil, temps: 0, subst: {}, lowered: {}, packing: None, pipe: None, ctxCopy: None);
+		val t = &Tree(p: self, b: b, dict: dict, nodes: {}, vars: {}, kept: {}, facts: {}, basics: {});
+		t.legacy = types.isLegacyPkg(self.pkg.path) || types.isRuntimeLayer(self.pkg.path);
+		val root = t.new("Body", _ => {});
+		root.set("symbol", treeText(symbol));
+		root.set("pos", treeText(posText(f.pos)));
+		var vars: List<Val> = [];
+		if val Some(r) = f.sig.recv {
+			vars.push(Val.Rec(t.variable(r)));
+		}
+		for v in f.sig.params.concat(f.sig.results) {
+			vars.push(Val.Rec(t.variable(v)));
+		}
+		root.set("vars", treeItems(vars));
+		root.set("results", t.typesOf(f.sig.results));
+		root.set("block", Val.Absent);
+		root.set("value", Val.Absent);
+		if val Some((dv, file)) = self.u.defaultFuncs.get(f) {
+			b.file = file;
+			root.set("value", Val.Rec(t.node(dv.syntax())));
+		} else if val Some((d, file)) = self.u.decls.get(f) {
+			b.file = file;
+			if val Some(body) = d.body() {
+				if len(tparams) > 0 {
+					b.localTypes(body.syntax(), tparams);
+				}
+				root.set("block", Val.Rec(t.node(body.syntax())));
+			}
+		}
+		t.root = Some(root);
+		return t;
+	}
+
+	fn symbol(&self, o: types.Object) string {
+		var name = exportName(o);
+		if val tn, ok = o.(*types.TypeName); ok && tn.pkg == Some(self.pkg) {
+			if self.pkg.scope.lookup(tn.name) != Some(o) {
+				name += "·" + self.x.localGenOf(tn);
+			}
+		}
+		return match o.objPkg() {
+			Some(p) => p.path + "." + name,
+			None => name,
+		};
+	}
+
+	fn lazySymbol(&self, m: *types.Func, named: *types.Named) string {
+		return match m.pkg {
+			Some(p) => p.path + ".",
+			None => "",
+		} + self.x.lazyMethod(m, named).objName();
+	}
+}
+
+pub fn posText(p: types.Pos) string { return `${p.line}:${p.col}`; }
+
+// A Tree makes the records of one function.
+pub struct Tree {
+	p: *TreePackage,
+	b: *B,
+	dict: *Dict,
+	pub root: ?*Rec = None,
+	pub legacy: bool = false,
+	pub made: List<*Rec> = [],
+	nodes: Map<check.NodeKey, *Rec>,
+	vars: Map<*types.Var, *Rec>,
+	kept: Map<types.Type, *Rec>,
+	basics: Map<string, *Rec>,
+	facts: Map<check.NodeKey, *TreeFacts>,
+	// The types by their text (typeNamed).
+	named: Map<string, *Rec> = {},
+	queue: List<*Rec> = [],
+	next: int = 0,
+	seen: int = 0,
+	all: bool = false,
+}
+
+// TreeFacts is what a name, a selector or a call stands for. In a chain it
+// is so with the types that the parts have where the chain goes on.
+struct TreeFacts {
+	fields: List<(string, Val)> = [],
+}
+
+impl Tree {
+	fn new(&self, kind: string, fill: fn(*Rec)) *Rec {
+		// (Its fields are looked up in the file it was made for.)
+		val file = self.b.file;
+		val inFile = (r: *Rec) => {
+			val saved = self.b.file;
+			self.b.file = file;
+			self.b.tvOK = false;
+			fill(r);
+			self.b.file = saved;
+			self.b.tvOK = false;
+		};
+		val r = &Rec(kind: kind, fill: Some(inFile), id: len(self.made));
+		self.made.push(r);
+		return r;
+	}
+
+	// The types.
+
+	fn typesOf(&self, vs: List<*types.Var>) Val {
+		return treeItems(vs.map(v => Val.Rec(self.typ(v.typ))).collect());
+	}
+
+	fn typeList(&self, ts: List<types.Type>) Val {
+		return treeItems(ts.map(t => Val.Rec(self.typ(t))).collect());
+	}
+
+	// text writes a type as the unit has it. With whole, the names that stand
+	// for another type are replaced by it.
+	fn text(&self, t: types.Type, whole: bool) string {
+		val text = (x: types.Type) => self.text(x, whole);
+		val list = (xs: List<string>) => {
+			var s = "";
+			for i, x in xs {
+				s += if i > 0 { ", " + x } else { x };
+			}
+			return s;
+		};
+		return match typeof(t) {
+			*types.Basic => TreeBasics[basicKind(t)],
+			*types.Named => {
+				val o = t.origin ?? t;
+				val name = self.p.symbol(o.obj);
+				if len(t.targs) == 0 { name } else { name + "<" + list(t.targs.map(text).collect()) + ">" }
+			},
+			*types.Alias => {
+				var inScope = false;
+				if val Some(p) = t.obj.pkg {
+					if val Some(o) = p.scope.lookup(t.obj.name) {
+						inScope = o == t.obj;
+					}
+				}
+				if whole || !inScope { text(t.rhs) } else { self.p.symbol(t.obj) }
+			},
+			*types.TypeParam => `#${self.dict.tparamIndex(t)}`,
+			*types.Array => match t.lenOf {
+				Some(n) => `Array<${text(t.elem)}, ${text(n)}>`,
+				None => `Array<${text(t.elem)}, ${t.len}>`,
+			},
+			*types.ConstArg => `${t.value}`,
+			*types.Chan => "chan" + match t.dir {
+				SendOnly => "<- ",
+				RecvOnly => "-> ",
+				Both => " ",
+			} + text(t.elem),
+			*types.MapType => `Map<${text(t.key)}, ${text(t.elem)}>`,
+			*types.Pointer => "*" + text(t.elem),
+			*types.Slice => `List<${text(t.elem)}>`,
+			*types.Signature => self.signature(t, whole),
+			*types.Struct => if len(t.fields) == 0 { "void" } else { "struct{" + list(t.fields.map(f => self.selector(f.pkg ?? self.p.pkg, fieldName(f)) + " " + text(f.typ)).collect()) + "}" },
+			*types.Tuple => "(" + list(t.elems.map(text).collect()) + ")",
+			*types.Union => {
+				var s = if t.hasNil { "nil" } else { "" };
+				for m in t.members {
+					s += if s == "" { text(m) } else { " | " + text(m) };
+				}
+				s
+			},
+			*types.Interface => {
+				if t == types.AnyType || len(t.methods) == 0 && len(t.embeddeds) == 0 && len(t.terms) == 0 && !t.comparable {
+					return "any";
+				}
+				if t == types.ComparableType {
+					return "comparable";
+				}
+				var parts = t.methods.map(m => self.selector(m.pkg, funcGoName(m)) + self.signature(m.sig, whole)).collect();
+				parts.push(...t.embeddeds.map(text).collect());
+				if len(t.terms) > 0 {
+					var s = "";
+					for i, x in t.terms {
+						s += (if i > 0 { " | " } else { "" }) + (if x.tilde { "~" } else { "" }) + text(x.typ);
+					}
+					parts.push(s);
+				}
+				if t.comparable {
+					parts.push("comparable");
+				}
+				"interface{" + list(parts) + "}"
+			},
+			_ => "?" + t.string(),
+		};
+	}
+
+	fn signature(&self, s: *types.Signature, whole: bool) string {
+		var ps = "";
+		for i, p in s.params {
+			ps += (if i > 0 { ", " } else { "" }) + (if s.variadic && i == len(s.params) - 1 { "..." } else { "" }) + self.text(p.typ, whole);
+		}
+		var rs = "";
+		for i, r in s.results {
+			rs += (if i > 0 { ", " } else { "" }) + self.text(r.typ, whole);
+		}
+		return `fn(${ps})` + (if len(s.results) == 0 { "" } else if len(s.results) == 1 { " " + rs } else { ` [${rs}]` });
+	}
+
+	// selector is the name of a field or a method, with its package if the
+	// name is private to it.
+	fn selector(&self, p: ?*types.Package, name: string) string {
+		if name != "" && name[0] >= 'A' && name[0] <= 'Z' {
+			return name;
+		}
+		return match p {
+			Some(q) => q.path + "." + name,
+			None => "builtin." + name,
+		};
+	}
+
+	pub fn basic(&self, name: string) *Rec {
+		if val Some(r) = self.basics.get(name) {
+			return r;
+		}
+		val t: types.Type = match name {
+			"any" => types.AnyType,
+			"void" => types.VoidType,
+			_ => match treeBasicTypes.find(b => TreeBasics[basicKind(b)] == name) {
+				Some(b) => {
+					val x: types.Type = b;
+					x
+				},
+				None => panic("no basic type " + name),
+			},
+		};
+		val r = self.typ(t);
+		self.basics[name] = r;
+		return r;
+	}
+
+	fn typ(&self, t: types.Type) *Rec {
+		if val Some(r) = self.kept.get(t) {
+			return r;
+		}
+		val r = self.new(typeKind(t), r => self.typeFields(r, t));
+		r.same = self.text(t, true);
+		self.kept[t] = r;
+		return r;
+	}
+
+	fn typeFields(&self, r: *Rec, t: types.Type) {
+		val none = Val.Absent;
+		r.set("text", treeText(self.text(t, false)));
+		r.set("isPointer", treeTruth(isPointerType(t)));
+		r.set("name", none);
+		r.set("becomes", none);
+		r.set("args", treeItems([]));
+		r.set("origin", none);
+		r.set("package", treeText(typePkg(t).map(p => p.path).unwrap("builtin")));
+		r.set("hasMethods", treeTruth(false));
+		r.set("option", treeMaybe(types.optionPointerElem(t).map(p => self.typ(p))));
+		val lacks, may = self.b.lacksZero(t);
+		r.set("lacksZero", treeTruth(lacks));
+		r.set("mayLackZero", treeTruth(may));
+		r.set("mayBeText", treeTruth(mayBeText(t)));
+		r.set("under", Val.Rec(self.under(types.unalias(t))));
+		r.set("core", Val.Rec(if types.isTypeParam(types.unalias(t)) { self.typ(coreOf(t)) } else { self.under(types.unalias(t)) }));
+		if val n, ok = types.unalias(t).(*types.Named); ok {
+			r.set("args", self.typeList(n.targs));
+			r.set("origin", treeText(self.p.symbol((n.origin ?? n).obj)));
+			r.set("hasMethods", treeTruth(len(n.allMethods()) > 0));
+		}
+		self.shape(r, t, t);
+	}
+
+	// under is the type without its name, and of a type parameter itself. An
+	// enum's keeps the name's arguments, which its layout depends on.
+	fn under(&self, t: types.Type) *Rec {
+		val u = if types.isTypeParam(t) { t } else { t.underlying() };
+		if u == t {
+			return self.typ(t);
+		}
+		val r = self.new(typeKind(u), _ => {});
+		r.same = self.text(u, true);
+		r.fill = Some(r => {
+			self.typeFields(r, u);
+			self.shape(r, u, t);
+		});
+		return r;
+	}
+
+	// shape sets what a type has by its kind; t is the type itself, and named
+	// the one that the program says.
+	fn shape(&self, r: *Rec, t: types.Type, named: types.Type) {
+		match typeof(t) {
+			*types.Basic => {
+				r.set("name", treeText(TreeBasics[basicKind(t)]));
+				if types.isUntyped(t) && t.kind != types.BasicKind.UntypedNil {
+					r.set("becomes", treeText(TreeBasics[basicKind(types.defaultType(t).(*types.Basic))]));
+				}
+				r.set("class", treeText(if t.isFloat() { "float" } else if t.isInteger() { "whole" } else { "other" }));
+			}
+			*types.Slice => r.set("elem", Val.Rec(self.typ(t.elem))),
+			*types.Array => r.set("elem", Val.Rec(self.typ(t.elem))),
+			*types.Pointer => r.set("elem", Val.Rec(self.typ(t.elem))),
+			*types.Chan => r.set("elem", Val.Rec(self.typ(t.elem))),
+			*types.MapType => {
+				r.set("key", Val.Rec(self.typ(t.key)));
+				r.set("elem", Val.Rec(self.typ(t.elem)));
+			}
+			*types.Tuple => r.set("elems", self.typeList(t.elems)),
+			*types.Union => {
+				r.set("members", self.typeList(t.members));
+				r.set("hasNil", treeTruth(t.hasNil));
+			}
+			*types.Struct => r.set("fields", treeItems(t.fields.map(f => {
+				val x = self.new("Field", x => {
+					x.set("name", treeText(f.name));
+					x.set("type", Val.Rec(self.typ(f.typ)));
+					x.set("selector", treeText(self.selector(f.pkg ?? self.p.pkg, fieldName(f))));
+					x.set("default", treeMaybe(self.fieldDefault(named, f)));
+				});
+				return Val.Rec(x);
+			}).collect())),
+			*types.Enum => {
+				val l = layoutOf(named);
+				r.set("tagAt", Val.Num(l.tagIndex()));
+				r.set("slots", self.typeList(l.slots));
+				var variants: List<Val> = [];
+				for i, v in t.variants {
+					variants.push(Val.Rec(self.variant(named, l, i, v)));
+				}
+				r.set("variants", treeItems(variants));
+			}
+			_ => {},
+		}
+	}
+
+	fn variant(&self, named: types.Type, l: Layout, i: int, v: *types.Variant) *Rec {
+		val x = self.new("Variant", _ => {});
+		x.set("name", treeText(v.name));
+		x.set("boxed", treeTruth(l.boxed[i]));
+		x.set("payload", Val.Absent);
+		if len(v.fields) > 0 && l.boxed[i] {
+			x.set("payload", Val.Rec(self.typ(variantPayload(v))));
+		}
+		var fields: List<Val> = [];
+		for k, f in v.fields {
+			val y = self.new("Field", _ => {});
+			y.set("name", treeText(f.name));
+			y.set("type", Val.Rec(self.typ(f.typ)));
+			y.set("atoms", treeItems(l.atoms[i][k].map(a => Val.Num(a)).collect()));
+			val tuple = typeKind(variantPayload(v)) == "Tuple";
+			y.set("selector", treeText(if tuple { `F${k}` } else { self.selector(f.pkg ?? typePkg(named), fieldName(f)) }));
+			fields.push(Val.Rec(y));
+		}
+		x.set("fields", treeItems(fields));
+		return x;
+	}
+
+	fn fieldDefault(&self, t: types.Type, f: *types.Var) ?*Rec {
+		if val Some((dv, file)) = self.b.u.fieldDefaults.get(origField(t, f)) {
+			return Some(self.here(dv, file));
+		}
+		return importedFieldDefault(t, f, self.p.pkg).map(o => self.elsewhere(o));
+	}
+
+	fn here(&self, dv: ast.Expr, file: int) *Rec {
+		val r = self.new("Here", _ => {});
+		r.set("value", Val.Rec(self.nodeIn(file, dv.syntax())));
+		return r;
+	}
+
+	fn elsewhere(&self, o: types.Object) *Rec {
+		val r = self.new("Imported", _ => {});
+		r.set("symbol", treeText(self.p.symbol(o)));
+		if val k, ok = o.(*types.Const); ok {
+			r.set("type", Val.Rec(self.typ(k.typ)));
+			r.set("const", treeText(constText(k.value)));
+		} else if val f, ok = o.(*types.Func); ok {
+			r.set("type", Val.Rec(self.typ(f.sig.results[0].typ)));
+			r.set("const", Val.Absent);
+		}
+		return r;
+	}
+
+	// The variables and constants.
+
+	fn variable(&self, v: *types.Var) *Rec {
+		if val Some(r) = self.vars.get(v) {
+			return r;
+		}
+		val r = self.new("Var", r => {
+			r.set("name", treeText(v.name));
+			r.set("type", Val.Rec(self.typ(v.typ)));
+			r.set("pos", treeText(posText(v.pos)));
+			r.set("global", treeTruth(isGlobal(v)));
+			r.set("fixed", treeTruth(v.fixed));
+			r.set("symbol", treeText(if isGlobal(v) { self.p.symbol(v) } else { "" }));
+		});
+		self.vars[v] = r;
+		return r;
+	}
+
+	fn object(&self, o: types.Object) *Rec {
+		if val v, ok = o.(*types.Var); ok {
+			return self.variable(v);
+		}
+		if val tn, ok = o.(*types.TypeName); ok {
+			if val tp, isParam = tn.objType().(*types.TypeParam); isParam {
+				val r = self.new("ConstParam", _ => {});
+				r.set("type", Val.Rec(self.typ(tp)));
+				r.set("isBool", treeTruth(tp.constOf.map(k => types.identical(k, types.Bool)).unwrap(false)));
+				return r;
+			}
+		}
+		val r = self.new(match typeof(o) {
+			*types.Const => "Const",
+			*types.Func => "Func",
+			*types.Builtin => "Builtin",
+			_ => "TypeName",
+		}, _ => {});
+		r.set("symbol", treeText(self.p.symbol(o)));
+		r.set("global", treeTruth(true));
+		return r;
+	}
+
+	fn constant(&self, v: constant.Value) Val {
+		val text = (c: constant.Value) => if c.kind() == constant.Unknown { Val.Absent } else { treeText(constText(c)) };
+		val r = self.new("Constant", _ => {});
+		r.set("value", treeText(constText(v)));
+		r.set("negative", treeTruth((v.kind() == constant.Int || v.kind() == constant.Float) && constant.sign(v) < 0));
+		val number = v.kind() == constant.Int || v.kind() == constant.Float || v.kind() == constant.Complex;
+		r.set("whole", if number { text(constant.toInt(v)) } else { Val.Absent });
+		r.set("float", if number { text(constant.toFloat(v)) } else { Val.Absent });
+		return Val.Rec(r);
+	}
+}
+
+// TreeBasics are the names of the basic types by their numbers in a unit.
+pub const TreeBasics = [
+	"invalid", "bool", "int", "i8", "i16", "i32", "i64", "uint", "u8", "u16", "u32", "u64", "uintptr", "f32", "f64", "complex64", "complex128", "string", "rawptr",
+	"untyped bool", "untyped int", "untyped rune", "untyped float", "untyped complex", "untyped string", "untyped nil",
+];
+
+const treeBasicTypes = [
+	types.Bool, types.Int, types.I8, types.I16, types.I32, types.I64, types.Uint, types.U8, types.U16, types.U32, types.U64, types.Uintptr, types.F32, types.F64, types.Complex64, types.Complex128, types.String, types.UnsafePointer,
+	types.UntypedBool, types.UntypedInt, types.UntypedRune, types.UntypedFloat, types.UntypedString, types.UntypedNil,
+];
+
+fn typeKind(t: types.Type) string {
+	return match typeof(t) {
+		*types.Basic => "Basic",
+		*types.Named => "Named",
+		*types.Alias => "Alias",
+		*types.TypeParam => "TypeParam",
+		*types.Array => "Array",
+		*types.ConstArg => "ConstArg",
+		*types.Chan => "Chan",
+		*types.MapType => "MapType",
+		*types.Pointer => "Pointer",
+		*types.Slice => "Slice",
+		*types.Signature => "Signature",
+		*types.Struct => "Struct",
+		*types.Tuple => "Tuple",
+		*types.Union => "Union",
+		*types.Enum => "Enum",
+		*types.Interface => "Interface",
+		_ => "Other",
+	};
+}
+
+fn treeHex(b: List<byte>) string {
+	var n: u64 = 0;
+	if len(b) <= 7 {
+		for x in b {
+			n = n << 8 | u64(x);
+		}
+		return `${n}`;
+	}
+	var s = "0x";
+	for x in b {
+		s += fmt.sprintf("%02x", x);
+	}
+	return s;
+}
+
+// bigText writes a whole number of any size: its bytes, the highest first.
+pub fn bigText(size: string, negative: bool) string {
+	return (if negative { "-" } else { "" }) + treeHex(List<byte>(size));
+}
+
+fn constBytes(v: constant.Value) string {
+	val b = constant.Bytes(v);
+	var out: List<byte> = [];
+	for var i = len(b) - 1; i >= 0; i-- {
+		out.push(b[i]);
+	}
+	return string(out);
+}
+
+// constText writes a constant as the unit distinguishes them.
+fn constText(v: constant.Value) string {
+	return match v.kind() {
+		constant.Bool => `${constant.boolVal(v)}`,
+		constant.String => fmt.sprintf("%q", constant.stringVal(v)),
+		constant.Int => {
+			val n, exact = constant.int64Val(v);
+			if exact { `${n}` } else { bigText(constBytes(v), constant.sign(v) < 0) }
+		},
+		constant.Float => {
+			val d = constant.Denom(v);
+			if d.kind() == constant.Unknown {
+				v.ExactString()
+			} else {
+				bigText(constBytes(constant.Num(v)), constant.sign(v) < 0) + "/" + bigText(constBytes(d), false)
+			}
+		},
+		_ => v.ExactString(),
+	};
+}

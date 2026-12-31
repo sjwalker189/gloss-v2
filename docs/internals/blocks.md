@@ -65,6 +65,13 @@ is held to is in the last column.
 | `stmts-planted` | check | a mistake in a rule of flow, and the page with the rule | `running/stmts/planted.txt`: one of 100 made bodies shows each |
 | `stmts-order` | check | variables of a package, and the order in which they are set | the pseudocode, and the program, whose values print their names |
 | `stmts-unset` | check | programs whose variable `a` needs `b`, and by what way | each is run: `a` has the value of `b` |
+| `bodies-written` | check | a function `f`, with others or alone, and its body in the unit, written as text in one line. `running/bodies/made.txt` has the declarations that it can use | the unit that the compiler writes, and the pseudocode, which `running/bodies` runs |
+| `bodies-written` | fence | such a function. What it becomes is shown below it | the same |
+| `bodies-facts` | check | the fields that the pseudocode reads of what the checker left. Several tables have each once | the pseudocode, and `running/bodies`, which makes the records |
+| `bodies-words` | check | the words that no page defines, all of them | `running/bodies/host.gl` |
+| `bodies-others` | check | the kinds of nodes that chapters 3.5 and 3.6 leave to others, or that no body has: "nowhere" in the third column | the grammar's list of kinds, the bodies of the tree, and `running/bodies/apart.txt` |
+| `bodies-elsewhere` | check | the procedures that a page takes from the other pages of 3.5 and 3.6, with a link to the page in the third column | the pseudocode |
+| `bodies-planted` | check | mistakes of `running/bodies/planted.txt` | the made programs, which show each of them |
 | `stmts-steps` | fence | `main`, or statements: each statement of the walk with the names that it declares | the pseudocode, run |
 | `stmts-paths` | fence | a function: each statement with the paths that are narrowed before it | the same |
 | `stmts-tails` | fence | a function: each last expression, what it is the value of, and the type that is wanted | the same |
@@ -117,6 +124,16 @@ is held to is in the last column.
 | `dwarf` | stage | `dwarf unit`, `dwarf lines`, `dwarf lines FUNC`, `dwarf frame`, `dwarf frame FUNC`: debug information with its bytes | an executable |
 | `function` | stage | `function FUNC`: the runtime's record of a function, and the offsets behind it | an executable for Linux |
 | `unitform` | stage | `unitform Obj NAME`, and `Body`, `ObjExt`, `ObjDict`, `Name`: an element of the unit with the fields that page R.7 gives it | the unit |
+| `unitsite-config` | check | the lines of an `importcfg` file, an import, and the file it is read from, or "refused" | `glossc`, and the pseudocode; the table shows every step of it |
+| `unitsite-fields` | check | a type, and the fields of the struct that it is laid out as | the pseudocode of 3.2, whose export data has the compiler's bytes |
+| `unitsite-names` | check | declarations, and the names (with the values of what is added) in their export data | the pseudocode of 3.3, whose export data has the compiler's bytes |
+| `unitsite-records` | check | the records that a checked package is given as, and their fields | what the pseudocode of 3.2 and 3.3 reads of the packages it is run on |
+| `unitsite-relies` | check | the files that know the layout of enums, unions and tuples | the files of the tree with one of its notes |
+| `unitsite-seen` | check | declarations of a package `kit`, those of one that imports it, and what is said of the second, or "accepted" | `glossc` |
+| `unitsite-slots` | check | declarations, the first enum's slots, and the notes of its variants | the pseudocode of 3.2, whose export data has the compiler's bytes |
+| `unitsite-types` | check | declarations, and the elements of the section `Type` in order: the code, or the kind of a basic type | the pseudocode of 3.3, whose export data has the compiler's bytes |
+| `unitsite-words` | check | the words that the pseudocode of 3.2 to 3.4 takes from elsewhere | the pseudocode uses each, no page defines it, and the table has it once |
+| `unitsite` | stage | `unitsite laid NAME`: the fields a type is laid out as; `names`: the objects of the export data; `found WORD`: what the reader finds, the lines with this word; `config`: the program's `importcfg` | the pseudocode of 3.2 to 3.4, after its export data was compared with the compiler's |
 | `look` | link | `[[look:7]]`: a look-ahead rule | `grammar/lookahead.txt` |
 | `arm64enc-case` | link | `[[arm64enc-case:27]]`: the formula of a case | the page R.21 |
 | `rule` | link | `[[rule:FnDecl]]`: a rule or a set of the grammar | `grammar/gloss.ebnf` |
@@ -320,6 +337,14 @@ is held to is in the last column.
 | `info-read` | check | a table of `Info`, and the directories of `compiler/lib` that read it | the source |
 | `info-skipped` | check | why, a file, and nodes that have no entry in `types`; after "but" those that have one | the checker, and the rules of the page, which are held to all packages |
 | `info` | stage | `info TABLE`: a table of `Info`, a line for each entry | the checker |
+| `build-bounds` | check | the numbers with which a failed check of an index says what failed | the source |
+| `build-marks` | check | the marks on variables that no text of the SSA shows | how often the source sets each, and the steps of the pages |
+| `build-outside` | check | the words of a tree that the pages leave out | the words by which functions are left out of the comparison |
+| `build-procs` | check | a page, and those of its procedures that other pages use | the steps of the pages |
+| `build-ssa` | directive | `{{build-ssa FUNC [on MACHINE] [in FILE] [:: FIRST [:: LAST]] \| CAPTION}}`: what the pages build of a function, in the form of build/text. FIRST and LAST are how the lines begin, behind the position | the steps of the pages, whose result is the compiler's |
+| `build-state` | check | the names that the steps share, by the first column | the names that the reader of the steps knows |
+| `build-words` | check | the words of a tree in text form | `running/build/tree.gl`, which writes them |
+| `buildtree` | stage | `{{dump buildtree FUNC}}`: the tree that SSA is built of, in the form of build/text | `running/build/record.gl`, which is the compiler with that one addition |
 | `phis-kinds` | check | a pass, and the changes of blocks that it asks for, in their order | the source |
 | `phis-shapes` | check | the shapes of blocks in which other phis can be repaired, as conditions in words | the steps of the page, on the made functions of `running/phis-cases.txt` |
 | `phis-words` | check | the operations of a list; `poor`, `nomark` or `divides` says which | the source |

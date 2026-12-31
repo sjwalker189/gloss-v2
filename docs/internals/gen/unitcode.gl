@@ -1,0 +1,788 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The pseudocode of chapters 3.2 to 3.4 is a program. This file reads it,
+// and unitrun.gl runs it on descriptions of packages (unitdesc.gl), so what
+// is compared with the compiler is what a reader copies, line for line. The
+// page unit/enums explains the notation to its reader.
+
+import std.text;
+
+enum UnitcodeExpr {
+	Lit(v: UnitrunVal),
+	Local(slot: int),
+	Global(at: int),
+	Field(of: UnitcodeExpr, name: string),
+	Index(of: UnitcodeExpr, at: UnitcodeExpr),
+	Cut(of: UnitcodeExpr, parts: List<UnitcodeExpr>), // from and to; Absent for an open end
+	Call(name: string, args: List<UnitcodeExpr>),
+	Make(kind: string, names: List<string>, values: List<UnitcodeExpr>),
+	With(of: UnitcodeExpr, names: List<string>, values: List<UnitcodeExpr>),
+	Items(es: List<UnitcodeExpr>),
+	NewMap,
+	// how is list, first, any or all; cond has one or none.
+	Each(how: string, body: UnitcodeExpr, slot: int, over: UnitcodeExpr, cond: List<UnitcodeExpr>, id: int),
+	Not(e: UnitcodeExpr),
+	Both(and_: bool, a: UnitcodeExpr, b: UnitcodeExpr, id: int),
+	Two(op: string, a: UnitcodeExpr, b: UnitcodeExpr),
+	Else(a: UnitcodeExpr, b: UnitcodeExpr, id: int), // a ?? b
+	Is(e: UnitcodeExpr, no: bool, kinds: List<string>),
+	In(e: UnitcodeExpr, no: bool, over: UnitcodeExpr),
+	Cond(c: UnitcodeExpr, a: UnitcodeExpr, b: UnitcodeExpr, id: int),
+}
+
+enum UnitcodeStep {
+	Set(slots: List<UnitcodeExpr>, e: UnitcodeExpr, id: int),
+	Append(e: UnitcodeExpr, to: UnitcodeExpr, id: int),
+	// The conditions, and a block for each; one more block is the else. Each
+	// condition has a number of its own.
+	If(conds: List<UnitcodeExpr>, ids: List<int>, blocks: List<List<UnitcodeStep>>),
+	For(slot: int, over: UnitcodeExpr, body: List<UnitcodeStep>, id: int),
+	Count(slot: int, from: UnitcodeExpr, to: UnitcodeExpr, body: List<UnitcodeStep>, id: int),
+	While(cond: UnitcodeExpr, body: List<UnitcodeStep>, id: int),
+	Return(es: List<UnitcodeExpr>, id: int),
+	Do(e: UnitcodeExpr, id: int),
+	Stop(e: UnitcodeExpr, id: int),
+	Next(id: int), // go on with the next one of the loop
+}
+
+struct UnitcodeProc {
+	name: string,
+	page: string,
+	params: int,
+	slots: List<string>, // the names of its variables, parameters first
+	body: List<UnitcodeStep>,
+	from: int, // its steps and questions have the numbers from here
+	to: int, // up to here
+}
+
+struct UnitcodeProgram {
+	procs: Map<string, UnitcodeProc>,
+	globals: List<string>,
+	starts: List<UnitcodeStep>, // what the globals hold at the start
+	ids: List<string>, // each step and each question, by its number: where it stands
+	asks: List<bool>, // whether it is a question
+	foreign: Map<string, bool>, // the functions that no page defines
+}
+
+struct UnitcodeLine {
+	deep: int,
+	words: List<string>,
+	text: string,
+}
+
+struct UnitcodePiece {
+	page: string,
+	body: string,
+}
+
+// unitcodeFaults makes the changes of running/unit/faults.txt: what the
+// compiler does otherwise than the pages say, each the name of a page,
+// the lines on it, and after "---" those of the compiler. leave is the
+// number of one that is not made, or -1.
+fn unitcodeFaults(pieces: List<UnitcodePiece>, changes: string, leave: int = -1) Result<List<UnitcodePiece>, string> {
+	var out = pieces.concat();
+	for i, c in changes.split("\n=== ").collect()[1:] {
+		val head, rest = c.cut("\n").okOr("a fault without lines")?;
+		val page = head.cut(":").map(h => h.0).okOr(`the fault "${head}" names no page`)?;
+		val lines = rest.trimEnd() + "\n";
+		val right, real = lines.cut("---\n").okOr(`${head}: there is no ---`)?;
+		// (A piece is one block of a page, and the lines are in one of them.)
+		val on = out.filter(p => p.page == page).map(p => p.body.count(right)).collect();
+		val at = out.findIndex(p => p.page == page && p.body.contains(right)).unwrap(0);
+		if on.count(n => n > 0) != 1 || on.any(n => n > 1) {
+			return Err(`the lines of the fault "${head}" are not on the page once`);
+		}
+		if i != leave {
+			out[at].body = out[at].body.replace(right, real);
+		}
+	}
+	return Ok(out);
+}
+
+fn unitcodeNameByte(c: u8) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_';
+}
+
+fn unitcodeWords(l: string) Result<List<string>, string> {
+	var out: List<string> = [];
+	var i = 0;
+	for i < len(l) {
+		val c = l[i];
+		if c == ' ' {
+			i++;
+		} else if l[i:].startsWith("-- ") {
+			break;
+		} else if c == '"' || c == '\'' {
+			// (A string in single quotes is one with double quotes in it.)
+			val n = l[i + 1:].indexOf(l[i:i + 1]).okOr("a string without its end")?;
+			out.push(l[i:i + n + 2]);
+			i += n + 2;
+		} else if unitcodeNameByte(c) {
+			var j = i;
+			for j < len(l) && unitcodeNameByte(l[j]) {
+				j++;
+			}
+			out.push(l[i:j]);
+			i = j;
+		} else if val Some(op) = ["<-", "/=", "<=", ">=", "??"].find(o => l[i:].startsWith(o)) {
+			out.push(op);
+			i += len(op);
+		} else if "=<>+-*()[]{},:.".contains(l[i:i + 1]) {
+			out.push(l[i:i + 1]);
+			i++;
+		} else {
+			return Err(`no word of the notation begins with ${l[i:]}`);
+		}
+	}
+	return Ok(out);
+}
+
+const unitcodeGoesOn = ["and", "or", "not", "in", "is", "if", "with", "<-", "+", "-", ",", "=", "/=", "??", "to", "from", "append"];
+const unitcodeGoesBack = ["<-", "and", "or", "+", "-", "??", "=", "/=", "in", "is", "to", "with", "<", ">", "<=", ">="];
+
+// unitcodeLines puts the lines together that are one step: a line goes on
+// while a bracket is open, after an operator, and before one.
+fn unitcodeLines(p: UnitcodePiece) Result<List<UnitcodeLine>, string> {
+	var out: List<UnitcodeLine> = [];
+	var open = 0;
+	for l in p.body.lines() {
+		val words = unitcodeWords(l).mapErr(e => `pages/${p.page}.md: ${l}: ${e}`)?;
+		if len(words) == 0 {
+			continue;
+		}
+		val deep = len(l) - len(l.trimStart());
+		var more = open > 0;
+		if len(out) > 0 {
+			val last = out[len(out) - 1];
+			val end = last.words[len(last.words) - 1];
+			more = more || unitcodeGoesOn.contains(end) || unitcodeGoesBack.contains(words[0]) || len(words) > 1 && words[0] == "not" && words[1] == "in" || words[0] == "else" && last.words.contains("if") && !["if", "else"].contains(last.words[0]);
+			if more {
+				if deep <= last.deep * 4 {
+					return Err(`pages/${p.page}.md: the line "${l.trim()}" goes on with the one above and is not deeper`);
+				}
+				out[len(out) - 1].words.push(...words);
+				out[len(out) - 1].text += " " + l.trim();
+			}
+		}
+		if !more {
+			if deep % 4 != 0 {
+				return Err(`pages/${p.page}.md: the line "${l.trim()}" is ${deep} spaces deep`);
+			}
+			out.push(UnitcodeLine(deep: deep / 4, words: words, text: l.trim()));
+		}
+		open += words.count(w => w == "(" || w == "[" || w == "{") - words.count(w => w == ")" || w == "]" || w == "}");
+	}
+	return Ok(out);
+}
+
+struct UnitcodeReader {
+	page: string,
+	lines: List<UnitcodeLine>,
+	at: int = 0,
+	words: List<string> = [],
+	w: int = 0,
+	slots: List<string> = [],
+	set: List<string> = [], // the names that have a value here
+	loops: int = 0,
+	program: *UnitcodeProgram,
+	calls: List<(string, int, string)> = [],
+	wrong: string = "",
+}
+
+// unitcodeRead reads the pieces. hosts are the functions that the notation
+// gets from elsewhere, with how many arguments each takes. What is wrong is
+// said with the line.
+fn unitcodeRead(pieces: List<UnitcodePiece>, hosts: Map<string, int>) Result<*UnitcodeProgram, string> {
+	val program = &UnitcodeProgram(procs: {}, globals: [], starts: [], ids: [], asks: [], foreign: {});
+	var lines: List<List<UnitcodeLine>> = [];
+	for p in pieces {
+		val ls = unitcodeLines(p)?;
+		for l in ls {
+			if l.deep == 0 && len(l.words) > 1 && l.words[1] == "<-" {
+				if program.globals.contains(l.words[0]) {
+					return Err(`pages/${p.page}.md: ${l.words[0]} has two starts`);
+				}
+				program.globals.push(l.words[0]);
+			}
+		}
+		lines.push(ls);
+	}
+	var calls: List<(string, int, string)> = [];
+	for i, p in pieces {
+		val r = &UnitcodeReader(page: p.page, lines: lines[i], program: program);
+		for r.at < len(r.lines) {
+			r.top();
+			if r.wrong != "" {
+				return Err(`pages/${p.page}.md: ${r.wrong}, in the line "${r.lines[min(r.at, len(r.lines) - 1)].text}"`);
+			}
+		}
+		calls.push(...r.calls);
+	}
+	for c in calls {
+		val name, args, page = c;
+		val takes = program.procs.get(name).map(p => p.params) ?? hosts.get(name);
+		if takes.isNone() {
+			return Err(`pages/${page}.md calls ${name}, which nothing defines`);
+		}
+		if program.procs.get(name).isNone() {
+			program.foreign[name] = true;
+		}
+		if takes.unwrap(0) != args {
+			return Err(`pages/${page}.md calls ${name} with ${args} arguments, and it takes ${takes.unwrap(0)}`);
+		}
+	}
+	return Ok(program);
+}
+
+impl UnitcodeReader {
+	fn fail(&self, why: string) {
+		if self.wrong == "" {
+			self.wrong = why;
+		}
+		self.w = len(self.words);
+	}
+
+	fn word(self, n: int = 0) string {
+		return if self.w + n < len(self.words) { self.words[self.w + n] } else { "" };
+	}
+
+	fn has(&self, w: string) bool {
+		if self.word() == w {
+			self.w++;
+			return true;
+		}
+		return false;
+	}
+
+	fn need(&self, w: string) {
+		if !self.has(w) {
+			self.fail(`"${w}" is expected before "${self.word()}"`);
+		}
+	}
+
+	fn name(&self) string {
+		val n = self.word();
+		if n == "" || !unitcodeNameByte(n[0]) || n[0] >= '0' && n[0] <= '9' {
+			self.fail(`a name is expected before "${n}"`);
+			return "";
+		}
+		self.w++;
+		return n;
+	}
+
+	fn id(&self, asks: bool) int {
+		self.program.ids.push(`pages/${self.page}.md: ${self.lines[min(self.at, len(self.lines) - 1)].text}`);
+		self.program.asks.push(asks);
+		return len(self.program.ids) - 1;
+	}
+
+	// slot is the place of a variable, which has a value from here on.
+	fn slot(&self, name: string) int {
+		if !self.set.contains(name) {
+			self.set.push(name);
+		}
+		if val Some(i) = self.slots.indexOf(name) {
+			return i;
+		}
+		self.slots.push(name);
+		return len(self.slots) - 1;
+	}
+
+	fn top(&self) {
+		val l = self.lines[self.at];
+		if l.deep != 0 {
+			self.fail("a procedure begins at the margin");
+			return;
+		}
+		self.words = l.words;
+		self.w = 0;
+		self.slots = [];
+		self.set = [];
+		if self.word(1) == "<-" {
+			self.program.starts.push(self.step(0));
+			return;
+		}
+		val name = self.name();
+		self.need("(");
+		for self.wrong == "" && !self.has(")") {
+			_ = self.slot(self.name());
+			if self.word() != ")" {
+				self.need(",");
+			}
+		}
+		val params = len(self.slots);
+		self.need(":");
+		if self.program.procs.get(name).isSome() {
+			self.fail(`there are two procedures ${name}`);
+		}
+		if self.wrong != "" {
+			return;
+		}
+		val from = len(self.program.ids);
+		val body = self.after(0);
+		self.program.procs[name] = UnitcodeProc(name: name, page: self.page, params: params, slots: self.slots, body: body, from: from, to: len(self.program.ids));
+	}
+
+	// after reads what stands after a colon: the rest of the line, or a block
+	// that is deeper than deep. A name that gets its first value in it has
+	// none after it.
+	fn after(&self, deep: int) List<UnitcodeStep> {
+		if self.wrong != "" {
+			return [];
+		}
+		if self.w < len(self.words) {
+			return [self.step(deep)];
+		}
+		self.at++;
+		var out: List<UnitcodeStep> = [];
+		for self.wrong == "" && self.at < len(self.lines) && self.lines[self.at].deep > deep {
+			if self.lines[self.at].deep != deep + 1 {
+				self.fail("the block is too deep");
+				break;
+			}
+			self.words = self.lines[self.at].words;
+			self.w = 0;
+			out.push(self.step(deep + 1));
+		}
+		if len(out) == 0 {
+			self.fail("a block is expected");
+		}
+		return out;
+	}
+
+	fn ends(&self) {
+		if self.w < len(self.words) {
+			self.fail(`nothing is expected at "${self.word()}"`);
+		}
+		if self.wrong == "" {
+			self.at++;
+		}
+	}
+
+	fn step(&self, deep: int) UnitcodeStep {
+		if self.has("if") {
+			var conds: List<UnitcodeExpr> = [];
+			var ids: List<int> = [];
+			var blocks: List<List<UnitcodeStep>> = [];
+			val before = self.set.concat();
+			// What has a value after the if: what gets one in every block, and
+			// in those that leave the procedure it does not matter.
+			var common: ?List<string> = None;
+			var whole = false;
+			val block = () => {
+				self.set = before.concat();
+				val b = self.after(deep);
+				blocks.push(b);
+				if !unitcodeLeaves(b) {
+					val now = self.set;
+					common = Some(match common {
+						Some(c) => c.filter(n => now.contains(n)).collect(),
+						None => now,
+					});
+				}
+			};
+			for self.wrong == "" {
+				self.set = before.concat();
+				ids.push(self.id(true));
+				conds.push(self.expr());
+				self.need(":");
+				block();
+				if self.wrong != "" || self.at >= len(self.lines) || self.lines[self.at].deep != deep || self.lines[self.at].words[0] != "else" {
+					break;
+				}
+				self.words = self.lines[self.at].words;
+				self.w = 1;
+				if self.has("if") {
+					continue;
+				}
+				self.need(":");
+				block();
+				whole = true;
+				break;
+			}
+			self.set = if whole { common ?? before } else { before.concat() };
+			return UnitcodeStep.If(conds, ids, blocks);
+		}
+		val id = self.id(false);
+		if self.has("for") {
+			val name = self.name();
+			if self.has("from") {
+				val from = self.expr();
+				self.need("to");
+				val to = self.expr();
+				self.need(":");
+				val before = self.set.concat();
+				val s = self.slot(name);
+				self.loops++;
+				val body = self.after(deep);
+				self.loops--;
+				self.set = before;
+				return UnitcodeStep.Count(s, from, to, body, id);
+			}
+			self.need("in");
+			val over = self.expr();
+			self.need(":");
+			val before = self.set.concat();
+			val s = self.slot(name);
+			self.loops++;
+			val body = self.after(deep);
+			self.loops--;
+			self.set = before;
+			return UnitcodeStep.For(s, over, body, id);
+		}
+		if self.has("while") {
+			val c = self.expr();
+			self.need(":");
+			val before = self.set.concat();
+			self.loops++;
+			val body = self.after(deep);
+			self.loops--;
+			self.set = before;
+			return UnitcodeStep.While(c, body, id);
+		}
+		if self.has("next") {
+			if self.loops == 0 {
+				self.fail("next stands in a loop");
+			}
+			self.ends();
+			return UnitcodeStep.Next(id);
+		}
+		if self.has("return") {
+			var es: List<UnitcodeExpr> = [];
+			for self.w < len(self.words) {
+				es.push(self.expr());
+				if !self.has(",") {
+					break;
+				}
+			}
+			self.ends();
+			return UnitcodeStep.Return(es, id);
+		}
+		if self.has("stop") {
+			val e = self.expr();
+			self.ends();
+			return UnitcodeStep.Stop(e, id);
+		}
+		if self.has("append") {
+			val e = self.expr();
+			self.need("to");
+			val to = self.expr();
+			self.ends();
+			return UnitcodeStep.Append(e, to, id);
+		}
+		if !self.words.contains("<-") {
+			val e = self.expr();
+			self.ends();
+			match e {
+				Call(_, _) => {},
+				_ => self.fail("a step is expected"),
+			}
+			return UnitcodeStep.Do(e, id);
+		}
+		// The names before the arrow get their value after what follows it.
+		var fresh: List<string> = [];
+		var targets: List<UnitcodeExpr> = [];
+		for {
+			val next = self.word(1);
+			if next == "," || next == "<-" {
+				fresh.push(self.name());
+				targets.push(UnitcodeExpr.NewMap);
+			} else {
+				fresh.push("");
+				targets.push(self.postfix());
+			}
+			if !self.has(",") {
+				break;
+			}
+		}
+		self.need("<-");
+		val e = self.expr();
+		self.ends();
+		for i, n in fresh {
+			if n != "" {
+				targets[i] = if val Some(g) = self.program.globals.indexOf(n) { UnitcodeExpr.Global(g) } else { UnitcodeExpr.Local(self.slot(n)) };
+			}
+		}
+		return UnitcodeStep.Set(targets, e, id);
+	}
+
+	fn expr(&self) UnitcodeExpr {
+		if self.has("if") {
+			val id = self.id(true);
+			val c = self.either();
+			self.need(":");
+			val a = self.either();
+			self.need("else");
+			self.need(":");
+			return UnitcodeExpr.Cond(c, a, self.expr(), id);
+		}
+		return self.either();
+	}
+
+	fn either(&self) UnitcodeExpr {
+		var a = self.conjunction();
+		for self.has("or") {
+			val id = self.id(true);
+			a = UnitcodeExpr.Both(false, a, self.conjunction(), id);
+		}
+		return a;
+	}
+
+	fn conjunction(&self) UnitcodeExpr {
+		var a = self.negation();
+		for self.has("and") {
+			val id = self.id(true);
+			a = UnitcodeExpr.Both(true, a, self.negation(), id);
+		}
+		return a;
+	}
+
+	fn negation(&self) UnitcodeExpr {
+		if self.has("not") {
+			return UnitcodeExpr.Not(self.negation());
+		}
+		return self.comparison();
+	}
+
+	fn comparison(&self) UnitcodeExpr {
+		val a = self.sum();
+		for op in ["=", "/=", "<=", ">=", "<", ">"] {
+			if self.has(op) {
+				return UnitcodeExpr.Two(op, a, self.sum());
+			}
+		}
+		if self.has("is") {
+			val no = self.has("not");
+			var kinds = [self.name()];
+			for self.word() == "or" && self.word(1) != "" && self.word(1)[0] >= 'A' && self.word(1)[0] <= 'Z' && !["(", ".", "["].contains(self.word(2)) {
+				self.w++;
+				kinds.push(self.name());
+			}
+			for k in kinds {
+				if k[0] < 'A' || k[0] > 'Z' {
+					self.fail(`${k} is no kind of record`);
+				}
+			}
+			return UnitcodeExpr.Is(a, no, kinds);
+		}
+		if self.word() == "not" && self.word(1) == "in" {
+			self.w += 2;
+			return UnitcodeExpr.In(a, true, self.sum());
+		}
+		if self.has("in") {
+			return UnitcodeExpr.In(a, false, self.sum());
+		}
+		return a;
+	}
+
+	fn sum(&self) UnitcodeExpr {
+		var a = self.fallback();
+		for {
+			if self.has("+") {
+				a = UnitcodeExpr.Two("+", a, self.fallback());
+			} else if self.has("-") {
+				a = UnitcodeExpr.Two("-", a, self.fallback());
+			} else {
+				return a;
+			}
+		}
+	}
+
+	fn fallback(&self) UnitcodeExpr {
+		val a = self.postfix();
+		if self.has("??") {
+			val id = self.id(true);
+			return UnitcodeExpr.Else(a, self.fallback(), id);
+		}
+		return a;
+	}
+
+	fn postfix(&self) UnitcodeExpr {
+		var a = self.primary();
+		for self.wrong == "" {
+			if self.has(".") {
+				a = UnitcodeExpr.Field(a, self.name());
+			} else if self.has("[") {
+				if self.has(":") {
+					val to = self.expr();
+					self.need("]");
+					a = UnitcodeExpr.Cut(a, [UnitcodeExpr.Lit(UnitrunVal.Absent), to]);
+					continue;
+				}
+				val at = self.expr();
+				if self.has(":") {
+					val to = if self.word() == "]" { UnitcodeExpr.Lit(UnitrunVal.Absent) } else { self.expr() };
+					self.need("]");
+					a = UnitcodeExpr.Cut(a, [at, to]);
+					continue;
+				}
+				self.need("]");
+				a = UnitcodeExpr.Index(a, at);
+			} else if self.word() == "with" {
+				self.w++;
+				var names: List<string> = [];
+				var values: List<UnitcodeExpr> = [];
+				for {
+					names.push(self.name());
+					self.need(":");
+					values.push(self.sum());
+					if !(self.word() == "," && self.word(2) == ":") {
+						break;
+					}
+					self.w++;
+				}
+				a = UnitcodeExpr.With(a, names, values);
+			} else {
+				break;
+			}
+		}
+		return a;
+	}
+
+	// each reads what stands after the body of a list that is made.
+	fn each(&self, how: string, from: int, close: string) UnitcodeExpr {
+		// The variable stands after the body that uses it: the body is read
+		// again when it is known.
+		val saved = self.w;
+		var open = 0;
+		var at = from;
+		for at < len(self.words) && !(open == 0 && self.words[at] == "for") {
+			if ["(", "[", "{"].contains(self.words[at]) {
+				open++;
+			} else if [")", "]", "}"].contains(self.words[at]) {
+				open--;
+			}
+			if open < 0 {
+				break;
+			}
+			at++;
+		}
+		if at >= len(self.words) || self.words[at] != "for" {
+			self.w = saved;
+			return UnitcodeExpr.NewMap;
+		}
+		val before = self.set.concat();
+		self.w = at + 1;
+		val name = self.name();
+		self.need("in");
+		val over = self.sum();
+		val slot = self.slot(name);
+		val id = self.id(how == "any" || how == "all" || self.word() == "if");
+		val cond: List<UnitcodeExpr> = if self.has("if") { [self.either()] } else { [] };
+		self.need(close);
+		val end = self.w;
+		self.w = from;
+		val body = self.expr();
+		if self.w != at {
+			self.fail(`"for" is expected before "${self.word()}"`);
+		}
+		self.w = end;
+		self.set = before;
+		return UnitcodeExpr.Each(how, body, slot, over, cond, id);
+	}
+
+	fn primary(&self) UnitcodeExpr {
+		val w = self.word();
+		if w == "" {
+			self.fail("a value is expected");
+			return UnitcodeExpr.NewMap;
+		}
+		if w[0] == '"' || w[0] == '\'' {
+			self.w++;
+			return UnitcodeExpr.Lit(UnitrunVal.Text(w[1:len(w) - 1].replace("\\n", "\n")));
+		}
+		if w[0] >= '0' && w[0] <= '9' {
+			self.w++;
+			return UnitcodeExpr.Lit(UnitrunVal.Num(int.parse(w).unwrap(0)));
+		}
+		if self.has("(") {
+			val e = self.expr();
+			self.need(")");
+			return e;
+		}
+		if self.has("{") {
+			self.need("}");
+			return UnitcodeExpr.NewMap;
+		}
+		if self.has("[") {
+			if self.has("]") {
+				return UnitcodeExpr.Items([]);
+			}
+			match self.each("list", self.w, "]") {
+				Each(h, b, s, o, c, i) => return UnitcodeExpr.Each(h, b, s, o, c, i),
+				_ => {},
+			}
+			var es = [self.expr()];
+			for self.has(",") {
+				es.push(self.expr());
+			}
+			self.need("]");
+			return UnitcodeExpr.Items(es);
+		}
+		val n = self.name();
+		if ["true", "false"].contains(n) {
+			return UnitcodeExpr.Lit(UnitrunVal.Truth(n == "true"));
+		}
+		if n == "none" {
+			return UnitcodeExpr.Lit(UnitrunVal.Absent);
+		}
+		if self.word() == "(" {
+			self.w++;
+			if ["first", "any", "all"].contains(n) {
+				match self.each(n, self.w, ")") {
+					Each(h, b, s, o, c, i) => return UnitcodeExpr.Each(h, b, s, o, c, i),
+					_ => {},
+				}
+				self.fail(`${n} needs a "for"`);
+			}
+			if n[0] >= 'A' && n[0] <= 'Z' {
+				var names: List<string> = [];
+				var values: List<UnitcodeExpr> = [];
+				for self.wrong == "" && !self.has(")") {
+					names.push(self.name());
+					self.need(":");
+					values.push(self.expr());
+					if self.word() != ")" {
+						self.need(",");
+					}
+				}
+				return UnitcodeExpr.Make(n, names, values);
+			}
+			var args: List<UnitcodeExpr> = [];
+			for self.wrong == "" && !self.has(")") {
+				args.push(self.expr());
+				if self.word() != ")" {
+					self.need(",");
+				}
+			}
+			self.calls.push((n, len(args), self.page));
+			return UnitcodeExpr.Call(n, args);
+		}
+		if self.set.contains(n) {
+			return UnitcodeExpr.Local(self.slot(n));
+		}
+		if val Some(g) = self.program.globals.indexOf(n) {
+			return UnitcodeExpr.Global(g);
+		}
+		// A name with a capital letter is a word for itself: a section, a kind.
+		if n[0] >= 'A' && n[0] <= 'Z' {
+			return UnitcodeExpr.Lit(UnitrunVal.Text(n));
+		}
+		self.fail(`${n} has no value here`);
+		return UnitcodeExpr.NewMap;
+	}
+}
+
+// unitcodeLeaves reports whether a block does not go on with what stands
+// after it.
+fn unitcodeLeaves(b: List<UnitcodeStep>) bool {
+	return match b.last() {
+		Some(Return(_, _)) | Some(Stop(_, _)) | Some(Next(_)) => true,
+		Some(If(conds, _, blocks)) => len(blocks) > len(conds) && blocks.all(x => unitcodeLeaves(x)),
+		_ => false,
+	};
+}

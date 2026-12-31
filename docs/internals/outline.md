@@ -369,8 +369,8 @@ importcfg lines; the archive's first member and its 60-byte header; packages, ob
 *After:* 3.3  
 *Sources:* `compiler/lib/importer`, `compiler/bin/glossc/front.gl`
 
-**3.5 Writing function bodies** (required, XL, 3 pages)  
-Page 1: the full grammar of a body: every statement, expression, assignment and declaration code, scopes, locals, closures. Page 2: names, constants, calls, conversions, literals, templates. Page 3: the private root: linknames, pragmas, initialization, declarations.  
+**3.5 Writing function bodies** (required, XL, 4 pages)  
+Page 1: the writer's record, what the checker has left, locals, scopes, statements, loops, labels, functions without a name. Page 2: types and conversions, constants, names, operators, enums and unions as structs, lists, maps, objects, templates. Page 3: calls, receivers, arguments by name, defaults, construction, built-in functions. Page 4: the private root: linknames, pragmas, initialization, declarations.  
 *Watch:* No written grammar exists; noder/doc.gl stops at "TODO: Define". It must be made from writer and reader together, and checked by a decoder that consumes every byte.  
 *Test:* The unit is read by the released back end (-glossunit): the program runs, and its -W=2 trees equal the real ones.  
 *After:* 3.4  
@@ -668,14 +668,14 @@ The helpers rules call, by group: conversions of auxiliary values, packed offset
 *After:* 4.6  
 *Sources:* `compiler/lib/backend/ssa/{rewrite,magic,config}.gl`
 
-**4.8 From the tree to SSA: variables and control flow** (required, L, 1 page)  
-The builder's state, which variables can be values (four words, or eight for enums and tuples), the entry sequence, if, for, switch, jump tables, returns.  
-*Test:* -d=ssa/build/dump=area.  
+**4.8 From the tree to SSA: variables and control flow** (required, L, 4 pages)  
+Page 1: the builder's state, and which variables can be values (four words, or eight for enums and tuples). Page 2: the tree and the SSA as text. Page 3: the entry sequence and the return. Page 4: if, for, switch, jump tables.  
+*Test:* The steps of the pages run on recorded trees, against the compiler's page of a function (`GLOSS_SSAFUNC`).  
 *After:* 4.3, 3.34  
 *Sources:* `compiler/lib/backend/ssagen/{ssa,arch}.gl`
 
-**4.9 From the tree to SSA: expressions, checks, calls** (required, XL, 3 pages)  
-Page 1: operations by type, addresses, lists and strings. Page 2: bounds and nil checks, conversions that saturate, stores split for the write barrier. Page 3: calls, closures, the three kinds of defer.  
+**4.9 From the tree to SSA: expressions, checks, calls** (required, XL, 9 pages)  
+Page 1: operations by type. Page 2: addresses, nil and bounds, slices. Page 3: conversions that saturate. Page 4: stores split for the write barrier. Page 5: new objects on the heap. Page 6: calls and closures. Page 7: the three kinds of defer. Page 8: append. Page 9: type assertions.  
 *Required or optional:* Open-coded defers are optional.  
 *Test:* The first dump of every language test; the tests' output.  
 *After:* 4.8  
@@ -1539,8 +1539,8 @@ A chapter teaches the shape of a table and how to read it. R.1, R.19 and R.32 ar
 | R.2 | Node kinds and views | `node-kinds` 105, `node-views` 326 | `cst/kind.gl, ast/*.gl` | kind, example, grammar rule, view and its accessors | script; rule names by hand |
 | R.3 | The grammar | `grammar-rules` 184, `grammar-sets` 26, `look-ahead` 21 | `cst/parser.gl; editor/tree-sitter-gloss/grammar.js to compare` | EBNF, plus numbered look-ahead rules | by hand; checked by generated sentences |
 | R.4 | Predeclared names, builtins, conversions | `predeclared` 60, `builtins` 32, `conversions` 19 | `types/universe.gl, check/call.gl` | name, arguments, result; from-to matrix | names by script, rules by hand |
-| R.5 | Every diagnostic | `diagnostics` 644, `diagnostic-parts` 76 | `check/*.gl, cst/parser.gl` | message text with holes, position, the rule it holds, a test that shows it | script; rule by hand |
-| R.6 | Attributes, #forms and path rules | `attributes` 18, `forms` 8, `path-rules` 158 | `check/check.gl, unified/directives.gl, types/predicates.gl` | name, where, arguments, bits; path pattern by rule | script |
+| R.5 | Every diagnostic | `diagnostics` 645, `diagnostic-parts` 76 | `check/*.gl, cst/parser.gl` | message text with holes, position, the rule it holds, a test that shows it | script; rule by hand |
+| R.6 | Attributes, #forms and path rules | `attributes` 18, `forms` 8, `path-rules` 157 | `check/check.gl, unified/directives.gl, types/predicates.gl` | name, where, arguments, bits; path pattern by rule | script |
 | R.7 | Export data and unit codes | `unit-codes` 83, `unit-parts` 64 | `internal/pkgbits/*.gl, unified/codes.gl, noder/codes.gl` | the byte grammar: code, then its fields in order | numbers by script, fields by hand; checked by a decoder made from the page |
 | R.8 | Names that carry declarations | `carriers` 18 | `unified/unit.gl, importer/importer.gl` | prefix, what follows, value, reader | script |
 | R.9 | Tree operations | `tree-operations` 151, `tree-fields` 202 | `backend/ir/node.gl, node_gen.gl` | operation, struct, fields, meaning | script |

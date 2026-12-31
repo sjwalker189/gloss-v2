@@ -1,0 +1,514 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The text forms of a tree and of the SSA that is built from it, for the
+// runner of the pages' pseudocode (buildrun.gl). The tree's text comes from
+// docs/internals/running/build/tree.gl; the page build/state explains both
+// forms.
+
+import std.text;
+
+// buildtreeText are the words of a line: a string in quotes is one, and a
+// list in square brackets is one.
+fn buildtreeText(l: string) List<string> {
+	var out: List<string> = [];
+	var i = 0;
+	for i < len(l) {
+		if l[i] == ' ' {
+			i++;
+			continue;
+		}
+		var j = i;
+		var quoted = false;
+		var deep = 0;
+		for j < len(l) && (quoted || deep > 0 || l[j] != ' ') {
+			if quoted {
+				if l[j] == '\\' {
+					j++;
+				} else if l[j] == '"' {
+					quoted = false;
+				}
+			} else if l[j] == '"' {
+				quoted = true;
+			} else if l[j] == '[' {
+				deep++;
+			} else if l[j] == ']' {
+				deep--;
+			}
+			j++;
+		}
+		out.push(l[i:j]);
+		i = j;
+	}
+	return out;
+}
+
+fn buildtreePlain(s: string) string { return text.unquote(s).unwrap(s); }
+
+fn buildtreeInside(s: string) List<string> { return buildtreeText(s[1:len(s) - 1]); }
+
+// The sizes of the basic types that the pseudocode names, and what they are.
+const buildtreeBasics = [
+	("int", "INT", 8), ("uint8", "UINT8", 1), ("int32", "INT32", 4), ("uint32", "UINT32", 4), ("int64", "INT64", 8), ("uint64", "UINT64", 8), ("uintptr", "UINTPTR", 8), ("bool", "BOOL", 1), ("float32", "FLOAT32", 4), ("float64", "FLOAT64", 8), ("rawptr", "RAWPTR", 8),
+];
+
+// buildWanted are words of the text that are names of other things here.
+const buildtreeFlags = ["heap", "addrtaken", "temp", "unmergeable", "inregs", "nonnil", "blank", "byval", "bounded", "same", "header", "likely", "stack", "nilpanic", "reshape", "local", "inlen", "usebuf", "intrinsic", "keepcap", "named", "abi0", "runtime", "helper", "noopen", "nonilchecks", "closure", "unsafeargs"];
+
+impl BuildRun {
+	// newType is a type of a kind; what follows from the kind is set.
+	fn newType(&self, link: string, short: string, kind: string, size: i64, align: i64) *BuildrunRec {
+		val t = self.rec("type");
+		self.types[link] = t;
+		self.put(t, "link", BuildrunVal.Text(link));
+		self.put(t, "text", BuildrunVal.Text(short));
+		self.put(t, "kind", BuildrunVal.Text(kind));
+		self.put(t, "size", BuildrunVal.Num(size));
+		self.put(t, "align", BuildrunVal.Num(align));
+		self.put(t, "bits", BuildrunVal.Num(size * 8));
+		val signed = ["INT", "INT8", "INT16", "INT32", "INT64"].contains(kind);
+		val yes = BuildrunVal.Bool(true);
+		if signed {
+			self.put(t, "signed", yes);
+		}
+		if signed || ["UINT", "UINT8", "UINT16", "UINT32", "UINT64", "UINTPTR"].contains(kind) {
+			self.put(t, "integer", yes);
+		} else if kind.startsWith("FLOAT") {
+			self.put(t, "float", yes);
+		} else if kind.startsWith("COMPLEX") {
+			self.put(t, "complex", yes);
+		} else if ["PTR", "RAWPTR", "FUNC", "MAP", "CHAN"].contains(kind) {
+			self.put(t, "pointer", yes);
+		}
+		return t;
+	}
+
+	fn typeOf(&self, link: string) *BuildrunRec {
+		if val Some(t) = self.types.get(link) {
+			return t;
+		}
+		_ = self.fail(`no type ${link}`);
+		return self.rec("type");
+	}
+
+	fn pointerTo(&self, e: *BuildrunRec) *BuildrunRec {
+		val link = "*" + self.str(self.get(e, "link"));
+		if val Some(t) = self.types.get(link) {
+			// (The tree may have it without its parts.)
+			self.put(t, "elem", BuildrunVal.Rec(e));
+			return t;
+		}
+		val t = self.newType(link, "*" + self.str(self.get(e, "text")), "PTR", 8, 8);
+		self.put(t, "pointers", BuildrunVal.Bool(true));
+		self.put(t, "direct", BuildrunVal.Bool(true));
+		self.put(t, "elem", BuildrunVal.Rec(e));
+		return t;
+	}
+
+	fn several(&self, l: List<BuildrunVal>) *BuildrunRec {
+		val t = self.rec("type");
+		self.put(t, "kind", BuildrunVal.Text("RESULTS"));
+		var s = "";
+		for i, x in l {
+			if val Rec(x) = x {
+				s += (if i > 0 { "," } else { "" }) + self.str(self.get(x, "text"));
+			}
+		}
+		self.put(t, "text", BuildrunVal.Text(s));
+		return t;
+	}
+
+	// load reads the text of a tree, sets the names that the procedures
+	// share, and returns the function.
+	fn load(&self, l: List<string>, machine: string) *BuildrunRec {
+		self.globals = make(List<BuildrunVal>, len(buildreadGiven));
+		self.types = {};
+		for b in buildtreeBasics {
+			val link = if b.0 == "rawptr" { "unsafe.Pointer" } else { b.0 };
+			self.setGlobal(b.0, BuildrunVal.Rec(self.newType(link, link, b.1, i64(b.2), i64(b.2))));
+		}
+		for w in ["mem", "void"] {
+			val t = self.rec("type");
+			self.put(t, "text", BuildrunVal.Text(w));
+			self.put(t, "kind", BuildrunVal.Text(w));
+			self.setGlobal(w, BuildrunVal.Rec(t));
+		}
+		val raw = self.typeOf("unsafe.Pointer");
+		self.put(raw, "pointers", BuildrunVal.Bool(true));
+		self.put(raw, "direct", BuildrunVal.Bool(true));
+		self.setGlobal("bytePtr", BuildrunVal.Rec(self.pointerTo(self.typeOf("uint8"))));
+		self.setGlobal("deferRecord", BuildrunVal.Rec(self.newType("defer record", "runtime._defer", "STRUCT", 48, 8)));
+		self.setGlobal("machine", BuildrunVal.Text(machine));
+		self.setGlobal("frame", BuildrunVal.Num(if machine == "arm64" { 8 } else { 0 }));
+		self.setGlobal("caches", BuildrunVal.Bool(true));
+		self.setGlobal("small", BuildrunVal.Num(if machine == "arm64" { 64 } else { 16 }));
+		self.setGlobal("nowhere", BuildrunVal.Text("(?)"));
+		val zero = BuildrunVal.Nothing;
+		for g in ["lines", "blocks", "pending", "saved", "consts"] {
+			self.setGlobal(g, buildrunItems([]));
+		}
+		for g in ["vars", "reads", "labels", "breaks", "continues", "panics", "rooms", "notes"] {
+			self.setGlobal(g, BuildrunVal.Table(&BuildrunTable(keys: [], vals: [], at: {})));
+		}
+		self.setGlobal("last", BuildrunVal.Text("(?)"));
+		self.setGlobal("cur", zero);
+
+		// The types come first, since the rest names them.
+		var ts: List<*BuildrunRec> = [];
+		var parts: List<List<string>> = [];
+		for s in l {
+			if s.startsWith("type t") {
+				val w = buildtreeText(s);
+				var link = "";
+				for i, x in w {
+					if x == "link" {
+						link = buildtreePlain(w[i + 1]);
+					}
+				}
+				var short = 0;
+				for i, x in w {
+					if x[0] == '"' {
+						short = i;
+						break;
+					}
+				}
+				val t = buildtreePlain(w[short]);
+				if link == "" {
+					link = t;
+				}
+				val at = w.indexOf("size");
+				val size = if val Some(i) = at { i64.parse(w[i + 1]).unwrap(0) } else { 0 };
+				val align = if val Some(i) = at { i64.parse(w[i + 3]).unwrap(1) } else { 1 };
+				ts.push(if val Some(r) = self.types.get(link) { r } else { self.newType(link, t, w[2], size, align) });
+				parts.push(w[3:short]);
+			}
+		}
+		val typ = fn(s: string) BuildrunVal { return BuildrunVal.Rec(ts[int.parse(s[1:]).unwrap(0)]); };
+		for k, w in parts {
+			val t = ts[k];
+			for i, x in w {
+				match x {
+					"pointers" | "direct" | "empty" | "value" | "outside" => self.put(t, x, BuildrunVal.Bool(true)),
+					"elem" => self.put(t, x, typ(w[i + 1])),
+					"len" | "area" | "area0" => self.put(t, x, BuildrunVal.Num(i64.parse(w[i + 1]).unwrap(0))),
+					"params" | "results" => self.put(t, x, buildrunItems(buildtreeInside(w[i + 1]).map(y => typ(y)).collect())),
+					"inregs" => self.put(t, x, buildrunItems(buildtreeInside(w[i + 1]).map(y => BuildrunVal.Bool(y == "1")).collect())),
+					"fields" => {
+						var fs: List<BuildrunVal> = [];
+						for y in buildtreeInside(w[i + 1]) {
+							val a, b = y.cut(":").unwrap(("", ""));
+							val f = self.rec("field");
+							self.put(f, "typ", typ(a));
+							self.put(f, "offset", BuildrunVal.Num(i64.parse(b).unwrap(0)));
+							fs.push(BuildrunVal.Rec(f));
+						}
+						self.put(t, x, buildrunItems(fs));
+					}
+					_ => {},
+				}
+			}
+		}
+
+		val fn_ = self.rec("function");
+		var names: List<BuildrunVal> = [];
+		var captured: List<BuildrunVal> = [];
+		var all: List<BuildrunVal> = [];
+		val globals: Map<string, *BuildrunRec> = {};
+		// The lists that a line may add to, by its depth, and the node there.
+		var body: List<BuildrunVal> = [];
+		var over: List<*BuildrunRec> = [];
+		var lists: List<?*BuildrunList> = [];
+		var i = 0;
+		for i < len(l) && l[i] != "body" {
+			val w = buildtreeText(l[i]);
+			match w[0] {
+				"func" => {
+					self.put(fn_, "name", BuildrunVal.Text(buildtreePlain(w[1])));
+					self.put(fn_, "pos", BuildrunVal.Text(w[3]));
+					self.put(fn_, "end", BuildrunVal.Text(w[5]));
+				}
+				"flags" => self.words(fn_, w[1:], typ, all),
+				"name" => {
+					val n = self.rec("name");
+					self.put(n, "op", BuildrunVal.Text("NAME"));
+					self.put(n, "name", BuildrunVal.Text(buildtreePlain(w[2])));
+					self.put(n, "typ", typ(w[3]));
+					self.put(n, "class", BuildrunVal.Text(w[4]));
+					self.put(n, "pos", BuildrunVal.Text(w[5]));
+					self.words(n, w[6:], typ, all);
+					all.push(BuildrunVal.Rec(n));
+					if w.contains("captured") {
+						captured.push(BuildrunVal.Rec(n));
+					} else {
+						self.put(n, "number", BuildrunVal.Num(i64(len(names))));
+						names.push(BuildrunVal.Rec(n));
+					}
+				}
+				"params" | "results" => self.put(fn_, w[0], buildrunItems(w[1:].map(x => if x == "-" { BuildrunVal.Nothing } else { all[int.parse(x[1:]).unwrap(0)] }).collect())),
+				_ => {},
+			}
+			i++;
+		}
+		// (A captured variable is numbered when it is made one of the names.)
+		self.put(fn_, "names", buildrunItems(names));
+		self.put(fn_, "captured", buildrunItems(captured));
+		i++;
+		for i < len(l) && !l[i].startsWith("type t") {
+			val deep = (len(l[i]) - len(l[i].trimStart())) / 2;
+			val w = buildtreeText(l[i]);
+			i++;
+			over = over[:min(len(over), deep)];
+			lists = lists[:min(len(lists), deep)];
+			if len(w) == 1 && w[0].endsWith(":") {
+				val t = &BuildrunList(items: []);
+				self.put(over[deep - 1], w[0][:len(w[0]) - 1], BuildrunVal.List(t));
+				over.push(over[deep - 1]);
+				lists.push(Some(t));
+				continue;
+			}
+			val n = self.node(w[1:], typ, all, globals);
+			if w[0] != "-" {
+				self.put(over[deep - 1], w[0], BuildrunVal.Rec(n));
+			} else if deep == 1 {
+				body.push(BuildrunVal.Rec(n));
+			} else if val Some(t) = lists[deep - 1] {
+				t.items.push(BuildrunVal.Rec(n));
+			}
+			for len(over) < deep {
+				over.push(n);
+				lists.push(None);
+			}
+			over.push(n);
+			lists.push(None);
+		}
+		self.put(fn_, "body", buildrunItems(body));
+		self.setGlobal("fn", BuildrunVal.Rec(fn_));
+		return fn_;
+	}
+
+	fn node(&self, w: List<string>, typ: fn(string) BuildrunVal, all: List<BuildrunVal>, globals: Map<string, *BuildrunRec>) *BuildrunRec {
+		if w[0] == "NAME" && w[1][0] == 'n' {
+			if val Rec(n) = all[int.parse(w[1][1:]).unwrap(0)] {
+				return n;
+			}
+		}
+		val key = text.join(w, " ");
+		if w[0] == "NAME" {
+			if val Some(n) = globals.get(key) {
+				return n;
+			}
+		}
+		val n = self.rec(if w[0] == "NAME" { "name" } else { "node" });
+		if w[0] == "NAME" {
+			globals[key] = n;
+		}
+		self.put(n, "op", BuildrunVal.Text(w[0]));
+		if w[0] == "NAME" {
+			self.put(n, "class", BuildrunVal.Text(w[1]));
+		}
+		self.words(n, w[1:], typ, all);
+		if w[0] == "NAME" && w[1] == "func" && !w.contains("called") {
+			self.put(n, "called", self.get(n, "sym"));
+		}
+		return n;
+	}
+
+	// words sets the fields that the words of a line give.
+	fn words(&self, n: *BuildrunRec, w: List<string>, typ: fn(string) BuildrunVal, all: List<BuildrunVal>) {
+		var i = 0;
+		for i < len(w) {
+			val x = w[i];
+			val next = if i + 1 < len(w) { w[i + 1] } else { "" };
+			i++;
+			if x[0] == '(' {
+				self.put(n, "pos", BuildrunVal.Text(x));
+			} else if x[0] == '"' {
+				// (A label, or what the linker calls something.)
+				self.put(n, "sym", BuildrunVal.Text(buildtreePlain(x)));
+				self.put(n, "label", BuildrunVal.Text(x));
+			} else if x[0] == 't' && len(x) > 1 && x[1] >= '0' && x[1] <= '9' {
+				self.put(n, "typ", typ(x));
+			} else if buildtreeFlags.contains(x) {
+				self.put(n, x, BuildrunVal.Bool(true));
+			} else {
+				i++;
+				match x {
+					"int" | "bool" | "float" | "field" | "offset" | "index" | "defers" | "returns" | "captured" => self.put(n, x, BuildrunVal.Num(i64.parse(next).unwrap(0))),
+					"complex" => {
+						self.put(n, "re", BuildrunVal.Num(i64.parse(next).unwrap(0)));
+						self.put(n, "im", BuildrunVal.Num(i64.parse(w[i]).unwrap(0)));
+						i++;
+					}
+					"string" => self.put(n, x, BuildrunVal.Text(next)),
+					"descriptor" | "called" => self.put(n, x, BuildrunVal.Text(buildtreePlain(next))),
+					"slot" => self.put(n, x, typ(next)),
+					"alive" => self.put(n, x, buildrunItems(buildtreeInside(next).map(y => all[int.parse(y[1:]).unwrap(0)]).collect())),
+					"cases" => self.put(n, x, buildrunItems(buildtreeInside(next).map(y => BuildrunVal.Num(i64.parse(y).unwrap(0))).collect())),
+					"targets" => self.put(n, x, buildrunItems(buildtreeInside(next).map(y => BuildrunVal.Text(y)).collect())),
+					"regs" => {
+						var l: List<BuildrunVal> = [];
+						for y in buildtreeInside(next) {
+							val p = y.split(":").collect();
+							val r = self.rec("register");
+							self.put(r, "number", BuildrunVal.Num(i64.parse(p[0]).unwrap(0)));
+							self.put(r, "typ", typ(p[1]));
+							self.put(r, "offset", BuildrunVal.Num(i64.parse(p[2]).unwrap(0)));
+							l.push(BuildrunVal.Rec(r));
+						}
+						self.put(n, x, buildrunItems(l));
+					}
+					_ => {
+						i--;
+						if x != "func" && x != "global" && x != "blank" {
+							_ = self.fail(`the word ${x} of a tree is not known`);
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// ssa writes what was built: blocks in the order in which they were
+	// made, and values numbered in that order.
+	fn ssa(&self) List<string> {
+		var out: List<string> = [];
+		val vn: Map<int, int> = {};
+		val bn: Map<int, int> = {};
+		val hidden: Map<string, string> = {};
+		val blocks = self.items(self.global("blocks"));
+		val p = self.program;
+		val op, args, sym, typ, num, pos = p.field("op"), p.field("args"), p.field("sym"), p.field("typ"), p.field("num"), p.field("pos");
+		for i, b in blocks {
+			if val Rec(b) = b {
+				bn[b.id] = i + 1;
+				for v in self.items(self.get(b, "values")) {
+					if val Rec(v) = v {
+						vn[v.id] = len(vn) + 1;
+						if val Text("FwdRef") = v.get(op) {
+							val x = v.get(sym);
+							if val Rec(r) = x {
+								if val Text("NAME") = r.get(op) {
+									continue;
+								}
+							}
+							val k = buildrunKey(x);
+							if k != "=MEM" && hidden.get(k).isNone() {
+								hidden[k] = `!${len(hidden) + 1}`;
+							}
+						}
+					}
+				}
+			}
+		}
+		val v = fn(x: BuildrunVal) string {
+			if val Rec(r) = x {
+				return ` v${vn.get(r.id) ?? 0}`;
+			}
+			return " v?";
+		};
+		val b = fn(x: BuildrunVal) string {
+			if val Rec(r) = x {
+				return ` b${bn.get(r.id) ?? 0}`;
+			}
+			return " b?";
+		};
+		val token = fn(x: BuildrunVal) string {
+			if val Text("MEM") = x {
+				return "!mem";
+			}
+			if val Rec(r) = x {
+				if val Text("NAME") = r.get(op) {
+					return self.nameOf(r);
+				}
+			}
+			return hidden.get(buildrunKey(x)) ?? "";
+		};
+		for x in blocks {
+			if val Rec(r) = x {
+				val ways = self.items(self.get(r, "preds"));
+				out.push(b(x)[1:] + ":" + (if len(ways) > 0 { " <-" + text.join(ways.map(y => b(y)), "") } else { "" }));
+				for y in self.items(self.get(r, "values")) {
+					if val Rec(w) = y {
+						var s = "  " + self.str(w.get(pos)) + v(y) + " = " + self.str(w.get(op)) + " <";
+						if val Rec(t) = w.get(typ) {
+							s += self.str(self.get(t, "text"));
+						}
+						s += ">";
+						val a = if self.str(w.get(op)) == "FwdRef" { token(w.get(sym)) } else { self.symOf(w.get(sym)) };
+						if a != "" {
+							s += " {" + a + "}";
+						}
+						val n = self.num(w.get(num));
+						if n != 0 {
+							s += ` [${n}]`;
+						}
+						out.push(s + text.join(self.items(w.get(args)).map(z => v(z)), ""));
+					}
+				}
+				var s = "  " + self.str(self.get(r, "pos")) + " " + self.str(self.get(r, "kind"));
+				if val Rec(_) = self.get(r, "control") {
+					s += v(self.get(r, "control"));
+				}
+				val to = self.items(self.get(r, "succs"));
+				if len(to) > 0 {
+					s += " ->" + text.join(to.map(y => b(y)), "");
+				}
+				val likely = self.num(self.get(r, "likely"));
+				out.push(s + (if likely > 0 { " (likely)" } else if likely < 0 { " (unlikely)" } else { "" }));
+			}
+		}
+		if val Table(t) = self.global("notes") {
+			for i, x in t.keys {
+				out.push("name " + token(x) + ":" + text.join(self.items(t.vals[i]).map(y => v(y)), ""));
+			}
+		}
+		for x in blocks {
+			if val Rec(r) = x {
+				if val Table(t) = self.get(r, "defs") {
+					var l: List<string> = [];
+					for i, k in t.keys {
+						if token(k) != "" {
+							l.push(token(k) + v(t.vals[i]));
+						}
+					}
+					for y in l.sortedBy(text.compare) {
+						out.push("def" + b(x) + " " + y);
+					}
+				}
+				val s = self.str(self.get(r, "start"));
+				if s != "(?)" {
+					out.push("start" + b(x) + " " + s);
+				}
+			}
+		}
+		return out;
+	}
+
+	// nameOf is a name with its place among the function's names. (One that
+	// a closure holds by its address has none.)
+	fn nameOf(&self, r: *BuildrunRec) string {
+		val name = self.str(self.get(r, "name"));
+		return if val Num(n) = self.get(r, "number") { `${name}#${n}` } else { "!" + name };
+	}
+
+	fn symOf(&self, x: BuildrunVal) string {
+		match x {
+			Nothing => return "",
+			Text(s) => return s,
+			Rec(r) => match r.kind {
+				"type" => return self.str(self.get(r, "text")),
+				"Part" => {
+					if val Rec(n) = self.get(r, "x") {
+						return self.nameOf(n) + `+${self.num(self.get(r, "offset"))}`;
+					}
+				}
+				_ => return self.nameOf(r),
+			},
+			_ => {},
+		}
+		return "?";
+	}
+}

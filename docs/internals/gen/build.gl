@@ -1,0 +1,297 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The chapters 4.8 and 4.9: from the tree to SSA. The pseudocode of their
+// pages is one program. It is read (buildread.gl) and run (buildrun.gl) on
+// the trees that the compiler's back end builds from (buildtree.gl,
+// buildlive.gl), and what it makes has to be what the compiler makes.
+
+import std.fmt;
+import std.fs;
+import std.sync;
+import std.text;
+
+fn init() {
+	areas.push(Area(name: "build", checks: {"build-bounds": buildBounds, "build-marks": buildMarks, "build-outside": buildOutsideSaid, "build-procs": buildProcs, "build-state": buildState, "build-words": buildWords}, directives: {
+
+		"build-ssa": buildShowSSA,
+	}, dumps: {"buildtree": buildDumpTree}, whole: [
+		Whole(name: "SSA from trees, by the pages and by the compiler", slow: true, run: buildCompared),
+	]));
+}
+
+// buildPackages are functions of std and of the runtime that take the
+// steps which no program of ours can take.
+const buildPackages = Map<string, List<string>>({
+	"runtime": ["runtime.gorecover", "runtime.wakep,0", "runtime.init.7", "runtime.debugPinnerV1", "runtime.park_m", "runtime.setenv_c", "runtime.fadd64", "runtime.(*unwinder).next"],
+	"internal/abi": ["internal/abi.Name.IsBlank"],
+	"internal/stringslite": ["internal/stringslite.Clone"],
+	"internal/runtime/syscall/linux": ["internal/runtime/syscall/linux.Uname"],
+	"gloss/std/sync": ["gloss/std/sync.sendSystemTime"],
+	"gloss/std/os": ["gloss/std/os.SetWorkingDir"],
+});
+
+const buildMachines = ["linux/arm64", "linux/amd64"];
+
+// buildPrograms are the programs whose functions are built. The last one is
+// made for this: each of its functions is about one thing.
+const buildPrograms = ["running/main.gl", "running/phis.gl", "running/buildclosure.gl", "running/buildplain.gl", "running/buildlimit.gl", "running/buildmade.gl"];
+
+// buildOutside are the words of a tree that the pages leave to others.
+const buildOutside = [" COMPLEX", " intrinsic", "INTERFACESWITCH", "MOVE2HEAP", " usebuf", "DYNAMICDOTTYPE"];
+
+// {{check build-outside}}: the table of these words.
+fn buildOutsideSaid(s: *Site, t: Checked) Result<List<string>, string> {
+	return Ok(differ("the words that the pages leave out", t.table.rows.flatMap(r => codeOf(r[0])).collect().sortedBy(text.compare), buildOutside.map(w => w.trim()).collect().sortedBy(text.compare)));
+}
+
+const buildReadPages = keep<Result<*BuildreadProgram, string>>();
+
+// buildPieces is the pseudocode, by page.
+fn buildPieces(s: *Site) List<BuildreadPiece> {
+	var out: List<BuildreadPiece> = [];
+	for p in s.pages.filter(p => p.file.startsWith("build/")) {
+		var all = "";
+		for b in p.blocks {
+			if val Fence(info, body) = b {
+				if info.startsWith("pseudo") {
+					all += "\n" + body.trimEnd() + "\n";
+				}
+			}
+		}
+		if all != "" {
+			out.push(BuildreadPiece(page: p.file, body: all));
+		}
+	}
+	return out;
+}
+
+fn buildProgram(s: *Site) Result<*BuildreadProgram, string> {
+	return buildReadPages.get("", () => {
+		return buildread(buildPieces(s));
+	});
+}
+
+// buildMade is what the pages make of a tree.
+fn buildMade(run: *BuildRun, tree: List<string>, machine: string) Result<List<string>, string> {
+	val f = run.load(tree, machine.cut("/").map(c => c.1).unwrap(""));
+	if run.wrong == "" {
+		_ = run.callNamed("build", [BuildrunVal.Rec(f)]);
+	}
+	return if run.wrong != "" { Err(run.wrong) } else { Ok(run.ssa()) };
+}
+
+fn buildCompared(s: *Site) Result<List<string>, string> {
+	val p = buildProgram(s)?;
+	var jobs: List<(string, string, string, List<string>)> = [];
+	var asked: List<(string, string, List<string>)> = [];
+	for m in buildMachines {
+		for program in buildPrograms {
+			asked.push((program, m, []));
+		}
+		for pkg, names in buildPackages {
+			asked.push((pkg, m, names));
+		}
+	}
+	val trees = sync.mapAll(asked, a => buildliveTrees(s.lab, a.0, a.1))?;
+	for i, a in asked {
+		val program, m, names = a;
+		for n in names {
+			if !trees[i].any(t => t.0 == n) {
+				return Ok([`${n} is no function that the recorder has seen for ${m}`]);
+			}
+		}
+		for t in trees[i] {
+			if len(names) > 0 && !names.contains(t.0) {
+				continue;
+			}
+			if !buildOutside.any(w => t.1.any(l => l.contains(w))) {
+				jobs.push((program, m, t.0, t.1));
+			}
+		}
+	}
+	val out = sync.mapAll(jobs, j => {
+		val run = buildrun(p);
+		val wrong = match buildMade(run, j.3, j.1) {
+			Ok(l) => match buildliveAgainst(s, j.0, j.2, j.1, l) {
+				Ok(d) => d,
+				Err(e) => [`${j.2} for ${j.1}: ${e}`],
+			},
+			Err(e) => [`${j.2} for ${j.1}: ${e}`],
+		};
+		return Ok<(List<string>, *BuildRun), string>((wrong, run));
+	})?;
+	var wrong = out.flatMap(o => o.0).collect();
+	if len(wrong) == 0 {
+		wrong = buildIdle(p, out.map(o => o.1).collect());
+	}
+	s.notes.push(`build: ${len(jobs)} functions`);
+	return Ok(wrong);
+}
+
+// buildDumpTree is {{dump buildtree FUNC}}: a tree in the form of build/text.
+fn buildDumpTree(lab: *Lab, a: Asked) Result<string, string> {
+	val name = "main." + text.join(a.words, " ");
+	val all = buildliveTrees(lab, a.program, a.machine)?;
+	val t = all.find(t => t.0 == name).okOr(`the recorder has no ${name}`)?;
+	return Ok(text.join(t.1, "\n") + "\n");
+}
+
+// {{build-ssa FUNC [on MACHINE] [in PROGRAM] [:: FIRST [:: LAST]] | CAPTION}}:
+// what the pages build of a function, in the form of build/text. FIRST and
+// LAST are how the lines begin, behind the position.
+fn buildShowSSA(s: *Site, args: string) Shown {
+	val what, caption = args.cut(" | ").unwrap((args, ""));
+	val spec = what.split(" :: ").map(x => x.trim()).collect();
+	var words = spec[0].words().collect();
+	var machine, program = "linux/arm64", "running/main.gl";
+	for len(words) > 2 && ["on", "in"].contains(words[len(words) - 2]) {
+		if words[len(words) - 2] == "on" {
+			machine = words[len(words) - 1];
+		} else {
+			program = words[len(words) - 1];
+		}
+		words = words[:len(words) - 2].concat();
+	}
+	val lines = match buildSSAOf(s, program, "main." + text.join(words, " "), machine) {
+		Ok(l) => l,
+		Err(e) => return s.bad(`build-ssa: ${e}`),
+	};
+	val from = if len(spec) > 1 { lines.findIndex(l => buildAfter(l).startsWith(spec[1])).unwrap(-1) } else { 0 };
+	if from < 0 {
+		return s.bad(`build-ssa: ${words} has no line ${spec[1]}`);
+	}
+	val to = if len(spec) > 2 { lines[from:].findIndex(l => buildAfter(l).startsWith(spec[2])).map(i => from + i).unwrap(-1) } else { len(lines) - 1 };
+	if to < 0 {
+		return s.bad(`build-ssa: ${words} has no line ${spec[2]}`);
+	}
+	val body = text.join(lines[from:to + 1], "\n");
+	return s.listing(body, attr(body), caption);
+}
+
+// buildAfter is a line of the form without its position.
+fn buildAfter(l: string) string { return regexOf(`^\([^)]*\) `).replace(l.trim(), ""); }
+
+fn buildSSAOf(s: *Site, program: string, name: string, machine: string) Result<List<string>, string> {
+	val all = buildliveTrees(s.lab, program, machine)?;
+	val t = all.find(t => t.0 == name).okOr(`the recorder has no ${name}`)?;
+	return buildMade(buildrun(buildProgram(s)?), t.1, machine);
+}
+
+// buildFailed are the names that the source gives to the failed checks, and
+// how the page says it.
+const buildFailed = Map<string, string>({
+	"Index": "`s[x]` with x beyond the length",
+	"SliceAlen": "`s[:x]`, x beyond the length",
+	"SliceAcap": "`s[:x]`, x beyond the capacity",
+	"SliceB": "`s[x:y]`, x beyond y",
+	"Slice3Alen": "`s[i:j:x]`, x beyond the length of an array",
+	"Slice3Acap": "`s[i:j:x]`, x beyond the capacity",
+	"Slice3B": "`s[:x:y]`, x beyond y",
+	"Slice3C": "`s[x:y:k]`, x beyond y",
+	"Convert": "a list too short for the array it is taken as",
+});
+
+// {{check build-bounds}}: the numbers of the failed checks. In the source
+// the next number after each is that of the same with an unsigned number.
+fn buildBounds(s: *Site, t: Checked) Result<List<string>, string> {
+	val src = fs.readText(fs.join(s.root, "compiler/lib/backend/ssa/op.gl")).mapErr(e => e.error())?;
+	var want: List<string> = [];
+	for m in regexOf(`\n\tbounds(\w+): BoundsKind = (\d+);`).findAll(src) {
+		val name, n = m.groupAt(1).unwrap(""), int.parse(m.groupAt(2).unwrap("")).unwrap(-1);
+		if name == "KindCount" {
+			continue;
+		}
+		if n % 2 == 0 {
+			want.push(`${n}: ${buildFailed.get(name).unwrap(name)}`);
+		} else if !name.endsWith("U") {
+			want.push(`${n}: ${name} is odd, and no number without a sign`);
+		}
+	}
+	return Ok(differ("the numbers of failed checks", t.table.rows.map(r => text.join(r, ": ")).collect(), want));
+}
+
+// buildIdle are the steps and the ways of conditions that none of the
+// functions has taken: nothing would notice a mistake in one.
+fn buildIdle(p: *BuildreadProgram, runs: List<*BuildRun>) List<string> {
+	var idle: List<string> = [];
+	for i, step in p.ids {
+		if step.contains(" stop \"") {
+			continue;
+		}
+		if !runs.any(r => r.yes[i] > 0) {
+			idle.push(`no function comes to: ${step}`);
+		}
+	}
+	return idle;
+}
+
+// {{check build-state}}: the names are those that the steps share, but for
+// those that the text under the table gives.
+const buildFixed = ["sp", "sb", "start", "machine", "frame", "caches", "small", "nowhere", "int", "uint8", "int32", "uint32", "int64", "uint64", "uintptr", "bool", "float32", "float64", "rawptr", "bytePtr", "mem", "void", "deferRecord"];
+
+fn buildState(s: *Site, t: Checked) Result<List<string>, string> {
+	val said = t.table.rows.flatMap(r => codeOf(r[0])).collect().sortedBy(text.compare);
+	return Ok(differ("the state of the builder", said, buildreadGiven.filter(n => !buildFixed.contains(n)).collect().sortedBy(text.compare)));
+}
+
+// buildMarked are the marks on variables that the steps set, and what does it
+// in the source.
+const buildMarked = [("addrtaken", "setAddrtaken"), ("unmergeable", "setNonMergeable"), ("deferslot", "setOpenDeferSlot"), ("resulthome", "setIsOutputParamHeapAddr")];
+
+// {{check build-marks}}: the marks, by the first column. No text of the SSA has
+// them, so the steps have to set each as often as the source does.
+fn buildMarks(s: *Site, t: Checked) Result<List<string>, string> {
+	val src = sourceOf(s.root, "compiler/lib/backend/ssagen/ssa.gl")?;
+	val steps = text.join(buildPieces(s).map(p => p.body), "\n");
+	var wrong = differ("the marks on variables", t.table.rows.flatMap(r => codeOf(r[0])).collect(), buildMarked.map(m => m.0).collect());
+	for m in buildMarked {
+		// (The slot of a closure is for a debugger, without optimization.)
+		val want = regexOf(`(\w+)\.` + m.1 + `\(true\)`).findAll(src).filter(x => x.groupAt(1) != Some("cloSlot")).count(_ => true);
+		val made = regexOf(`\.` + m.0 + ` <- (true|i)\n`).findAll(steps).count(_ => true);
+		if made != want {
+			wrong.push(`the steps set ${m.0} ${made} times, and the source ${want} times`);
+		}
+	}
+	return Ok(wrong);
+}
+
+// {{check build-procs}}: a page, and those of its procedures that other
+// pages use.
+fn buildProcs(s: *Site, t: Checked) Result<List<string>, string> {
+	val p = buildProgram(s)?;
+	val pieces = buildPieces(s);
+	var want: List<string> = [];
+	for piece in pieces {
+		val used = p.procs.filter(x => x.page == piece.page && pieces.any(o => o.page != piece.page && regexOf("\\b" + x.name + `\(`).find(o.body).isSome())).map(x => x.name).collect().sortedBy(text.compare);
+		want.push(piece.page.trimPrefix("build/") + ": " + text.join(used, " "));
+	}
+	val said = t.table.rows.map(r => regexOf(`\((\w+)\.md\)`).find(r[0]).map(m => m.groupAt(1).unwrap("")).unwrap("?") + ": " + text.join(codeOf(r[1]).sortedBy(text.compare), " ")).collect();
+	return Ok(differ("the steps that other pages use", said, want));
+}
+
+// buildLeft are words that the text names below its tables: of a node that
+// the pages leave out, or of a function's name.
+const buildLeft = ["intrinsic", "usebuf", "keepcap", "helper", "called", "blank", "link", "complex", "header", "abi0"];
+
+fn buildWordsOf(s: string) List<string> { return regexOf(`\b[a-z]{3,}\b`).findAll(s).map(m => m.text).collect(); }
+
+// {{check build-words}}: the recorder writes each word of the tables, and
+// none that no table of the page has. The page has the tables together, so
+// each asks for all.
+fn buildWords(s: *Site, t: Checked) Result<List<string>, string> {
+	val src = sourceOf(s.root, "docs/internals/running/build/tree.gl")?;
+	val page = fs.readText(fs.join(s.root, "docs/internals/pages/build/text.md")).mapErr(e => e.error())?;
+	val written = regexOf(`"[^"\n]*"`).findAll(src).map(m => m.text.trimPrefix("\"").trimSuffix("\"")).filter(w => w.startsWith(" ")).flatMap(buildWordsOf).collect();
+	val said = t.table.rows.flatMap(r => codeOf(r[0])).flatMap(buildWordsOf).collect();
+	var wrong = said.filter(w => !src.contains(w)).map(w => `the recorder never writes "${w}"`).collect();
+	for w in written {
+		if !buildLeft.contains(w) && regexOf("`[^`\\n]*\\b" + w + "\\b").find(page).isNone() {
+			wrong.push(`the page does not have "${w}", which the recorder writes`);
+		}
+	}
+	return Ok(wrong);
+}

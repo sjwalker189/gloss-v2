@@ -1,0 +1,1058 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// A reader of the function bodies in a unit, which makes of them the records
+// that the pseudocode makes. It is written from the page R.7 alone and calls
+// nothing of the compiler's writer. What a unit does not say, whether an
+// indexed expression is a map, it asks of look, which finds a type by its text.
+
+import std.fmt;
+import std.text;
+
+import std.cmd.glossc.unified.{Items, Rec, Val, TreeBasics, bigText};
+
+const sectionString = 0;
+const sectionMeta = 1;
+const sectionPkg = 3;
+const sectionName = 4;
+const sectionType = 5;
+const sectionObj = 6;
+const sectionObjExt = 7;
+const sectionObjDict = 8;
+const sectionBody = 9;
+
+// A Reading is an element that is being read.
+struct Reading {
+	refs: List<(int, int)>,
+	at: int,
+	end: int,
+	dict: *DictOf,
+	locals: List<string> = [], // their types, for the question whether one is a map
+	captured: List<string> = [],
+	temps: Map<int, int> = {},
+}
+
+// A DictOf is the part of an object's dictionary that a body names.
+struct DictOf {
+	receivers: int = 0,
+	explicits: int = 0,
+	derived: List<int> = [],
+	methods: List<string> = [], // parameter and method
+	instances: List<string> = [],
+	rtypes: List<string> = [],
+}
+
+// A DecodedBody is a function of the unit.
+pub struct DecodedBody {
+	pub symbol: string,
+	pub pos: string,
+	element: int,
+	dict: *DictOf,
+	// The types of its receiver, parameters and results.
+	types: List<string>,
+}
+
+pub struct Decoder {
+	b: Bytes,
+	path: string,
+	ends: List<int>,
+	elems: List<int>,
+	data: int,
+	pub look: fn(string) ?*Rec,
+	e: *Reading,
+	dicts: Map<int, *DictOf> = {},
+	pkgs: Map<int, string> = {},
+	types: Map<int, string> = {},
+	pub temps: int = 0,
+	symbol: string = "",
+	// Every element code met, by name.
+	pub met: Map<string, int> = {},
+	// What the unit says to the linker about each function and variable.
+	pub said: Map<string, Val> = {},
+}
+
+pub fn newDecoder(b: Bytes, path: string) *Decoder {
+	val number = (at: int) => int(b[at]) | int(b[at + 1]) << 8 | int(b[at + 2]) << 16 | int(b[at + 3]) << 24;
+	val ends = upTo(0, 10).map(i => number(8 + 4 * i)).collect();
+	val elems = upTo(0, ends[9]).map(i => number(48 + 4 * i)).collect();
+	return &Decoder(b: b, path: path, ends: ends, elems: elems, data: 48 + 4 * len(elems), look: _ => None, e: &Reading(refs: [], at: 0, end: 0, dict: &DictOf()));
+}
+
+fn upTo(a: int, b: int) List<int> {
+	var out: List<int> = [];
+	for i in b - a {
+		out.push(a + i);
+	}
+	return out;
+}
+
+fn made(kind: string, fields: List<(string, Val)>) Val {
+	return Val.Rec(&Rec(kind: kind, fields: fields));
+}
+
+fn list(l: List<Val>) Val { return Val.Items(&Items(items: l)); }
+
+impl Decoder {
+	// open begins to read an element, and gives the one that was read before.
+	fn open(&self, section: int, i: int, dict: *DictOf) *Reading {
+		val was = self.e;
+		val abs = i + if section > 0 { self.ends[section - 1] } else { 0 };
+		self.e = &Reading(refs: [], at: self.data + if abs > 0 { self.elems[abs - 1] } else { 0 }, end: self.data + self.elems[abs], dict: dict);
+		for _ in self.uint() {
+			val k, x = self.uint(), self.uint();
+			self.e.refs.push((k, x));
+		}
+		return was;
+	}
+
+	fn close(&self, was: *Reading) {
+		self.sure(self.e.at == self.e.end, `${self.e.end - self.e.at} bytes are left`);
+		self.e = was;
+	}
+
+	fn varint(&self) u64 {
+		var n: u64 = 0;
+		var shift = 0;
+		loop {
+			self.sure(self.e.at < self.e.end, "a number after the end of the element");
+			val c = self.b[self.e.at];
+			self.e.at++;
+			n |= u64(c & 0x7f) << shift;
+			if c < 0x80 {
+				return n;
+			}
+			shift += 7;
+		}
+	}
+
+	fn uint(&self) int { return int(self.varint()); }
+
+	fn int(&self) int {
+		val u = self.varint();
+		return if u & 1 != 0 { ^int(u >> 1) } else { int(u >> 1) };
+	}
+
+	fn bool(&self) bool {
+		val c = self.b[self.e.at];
+		self.e.at++;
+		self.sure(c < 2, `${c} in place of a bool`);
+		return c == 1;
+	}
+
+	fn ref(&self, section: int) int {
+		val r = self.e.refs[self.uint()];
+		self.sure(r.0 == section, `a reference to section ${r.0}, not ${section}`);
+		return r.1;
+	}
+
+	fn string(&self) string {
+		val i = self.ref(sectionString);
+		return string(self.b[self.data + if i > 0 { self.elems[i - 1] } else { 0 }:self.data + self.elems[i]]);
+	}
+
+	fn pos(&self) Val {
+		if !self.bool() {
+			return Val.Absent;
+		}
+		_ = self.ref(2);
+		return Val.Text(`${self.uint()}:${self.uint()}`);
+	}
+
+	fn pkg(&self) string {
+		val i = self.ref(sectionPkg);
+		if val Some(p) = self.pkgs.get(i) {
+			return p;
+		}
+		val was = self.open(sectionPkg, i, self.e.dict);
+		val path = self.string();
+		if path != "builtin" && path != "unsafe" {
+			_ = self.string();
+			for _ in self.uint() {
+				_ = self.pkg();
+			}
+		}
+		self.close(was);
+		val p = if path == "" { self.path } else { path };
+		self.pkgs[i] = p;
+		return p;
+	}
+
+	fn selector(&self) string {
+		val p, name = self.pkg(), self.string();
+		return if name != "" && name[0] >= 'A' && name[0] <= 'Z' { name } else { p + "." + name };
+	}
+
+	// The names of objects, and types as text.
+
+	fn name(&self, object: int) (string, int) {
+		val was = self.open(sectionName, object, self.e.dict);
+		val p, name = self.pkg(), self.string();
+		val kind = self.uint();
+		self.close(was);
+		// (A type of a function has a number, which nothing says the use of.)
+		return (if p == "builtin" { name } else { p + "." + withoutNumber(name) }, kind);
+	}
+
+	fn object(&self) string {
+		val name, _ = self.name(self.ref(sectionObj));
+		val args = upTo(0, self.uint()).map(_ => self.typ()).collect();
+		return if len(args) == 0 { name } else { name + "<" + text.join(args, ", ") + ">" };
+	}
+
+	fn typ(&self) string {
+		return self.typeAt(if self.bool() { self.e.dict.derived[self.uint()] } else { self.ref(sectionType) });
+	}
+
+	fn typeAt(&self, i: int) string {
+		if val Some(t) = self.types.get(i) {
+			return t;
+		}
+		val was = self.open(sectionType, i, self.e.dict);
+		val t = self.typeText();
+		self.close(was);
+		self.types[i] = t;
+		return t;
+	}
+
+	fn typeText(&self) string {
+		match self.uint() {
+			0 => return TreeBasics[self.uint()],
+			1 => return self.object(),
+			2 => return "*" + self.typ(),
+			3 => return `List<${self.typ()}>`,
+			4 => {
+				val n = self.uint();
+				val t = self.typ();
+				return if t.startsWith("struct{") && t.contains("Const$") { `${n}` } else { `Array<${t}, ${n}>` };
+			},
+			5 => {
+				val dir = self.uint();
+				return "chan" + ["", "<-", "->"][dir] + " " + self.typ();
+			},
+			6 => {
+				val k = self.typ();
+				return `Map<${k}, ${self.typ()}>`;
+			},
+			7 => return self.signature(),
+			8 => return self.structText(),
+			9 => return self.interfaceText(),
+			10 => return text.join(upTo(0, self.uint()).map(_ => {
+				val tilde = self.bool();
+				(if tilde { "~" } else { "" }) + self.typ()
+			}), " | "),
+			11 => return `#${self.uint()}`,
+			12 => {
+				val n = self.typ();
+				return `Array<${self.typ()}, ${n}>`;
+			},
+			_ => panic("no such type"),
+		}
+	}
+
+	fn structText(&self) string {
+		var kind = "";
+		var fields: List<string> = [];
+		for _ in self.uint() {
+			_ = self.pos();
+			val name = self.selector();
+			val t = self.typ();
+			val tag = self.string();
+			_ = self.bool();
+			if tag == `gloss:"tuple"` {
+				kind = "tuple";
+				fields.push(t);
+			} else if tag == `gloss:"union"` {
+				kind = "union";
+			} else if kind == "union" {
+				fields.push(if name == "Nil" { "nil" } else { t });
+			} else {
+				fields.push(name + " " + t);
+			}
+		}
+		return match kind {
+			"tuple" => "(" + text.join(fields, ", ") + ")",
+			"union" => text.join(fields, " | "),
+			_ => if len(fields) == 0 { "void" } else { "struct{" + text.join(fields, ", ") + "}" },
+		};
+	}
+
+	fn interfaceText(&self) string {
+		val m, n = self.uint(), self.uint();
+		if m == 0 && n == 1 {
+			_ = self.bool();
+		}
+		var parts: List<string> = [];
+		for _ in m {
+			_ = self.pos();
+			val name = self.selector();
+			parts.push(name + self.signature());
+		}
+		for _ in n {
+			parts.push(self.typ());
+		}
+		return if len(parts) == 0 { "any" } else { "interface{" + text.join(parts, ", ") + "}" };
+	}
+
+	fn params(&self) List<string> { return self.paramNames().map(p => p.1).collect(); }
+
+	fn paramNames(&self) List<(string, string)> {
+		return upTo(0, self.uint()).map(_ => {
+			_ = self.pos();
+			_ = self.pkg();
+			val name = self.string();
+			(name, self.typ())
+		}).collect();
+	}
+
+	fn signature(&self) string {
+		val ps = self.params();
+		val rs = self.params();
+		if self.bool() {
+			ps[len(ps) - 1] = "..." + ps[len(ps) - 1];
+		}
+		return `fn(${text.join(ps, ", ")})` + if len(rs) == 0 { "" } else if len(rs) == 1 { " " + rs[0] } else { ` [${text.join(rs, ", ")}]` };
+	}
+
+	// The functions.
+
+	fn dictOf(&self, object: int) *DictOf {
+		if val Some(d) = self.dicts.get(object) {
+			return d;
+		}
+		val d = &DictOf();
+		self.dicts[object] = d;
+		val was = self.open(sectionObjDict, object, d);
+		val implicits, receivers, explicits = self.uint(), self.uint(), self.uint();
+		d.receivers = receivers;
+		d.explicits = explicits;
+		for _ in receivers + explicits {
+			if self.bool() { _ = self.uint(); } else { _ = self.ref(sectionType); }
+		}
+		for _ in self.uint() {
+			d.derived.push(self.ref(sectionType));
+		}
+		for _ in implicits + receivers + explicits {
+			_ = self.bool();
+		}
+		for _ in self.uint() {
+			val i = self.uint();
+			d.methods.push(`parameter #${i}.${self.selector()}`);
+		}
+		for _ in self.uint() {
+			d.instances.push(self.object());
+		}
+		for _ in self.uint() {
+			d.rtypes.push(self.typ());
+		}
+		for _ in self.uint() {
+			_ = self.typ();
+			_ = self.typ();
+		}
+		self.close(was);
+		return d;
+	}
+
+	fn typeParamNames(&self, n: int) {
+		for _ in n {
+			_ = self.pos();
+			_ = self.pkg();
+			_ = self.string();
+		}
+	}
+
+	// bodies are the functions and methods of the package that have a body.
+	pub fn bodies(&self) List<DecodedBody> {
+		var out: List<DecodedBody> = [];
+		for i in self.ends[sectionObj] - self.ends[sectionObj - 1] {
+			val name, kind = self.name(i);
+			if kind == 4 {
+				val ext = self.open(sectionObjExt, i, &DictOf());
+				self.toLinker(name, 0);
+				self.close(ext);
+			}
+			if kind == 3 {
+				val d = self.dictOf(i);
+				val was = self.open(sectionObj, i, d);
+				val pos = self.pos();
+				var types: List<string> = [];
+				if self.bool() {
+					// A method with type parameters of its own.
+					_ = self.selector();
+					self.typeParamNames(d.receivers);
+					_ = self.pos();
+					_ = self.pkg();
+					_ = self.string();
+					types.push(self.typ());
+				}
+				self.typeParamNames(d.explicits);
+				types.push(...self.params());
+				types.push(...self.params());
+				_ = self.bool();
+				_ = self.pos();
+				self.close(was);
+				val ext = self.open(sectionObjExt, i, d);
+				self.funcExt(name, pos, d, types, &out);
+				self.close(ext);
+			} else if kind == 2 {
+				val d = self.dictOf(i);
+				val was = self.open(sectionObj, i, d);
+				_ = self.pos();
+				self.typeParamNames(d.explicits);
+				_ = self.typ();
+				var methods: List<(string, Val, List<string>)> = [];
+				for _ in self.uint() {
+					val pos = self.pos();
+					val m = self.selector();
+					self.typeParamNames(d.explicits);
+					_ = self.pos();
+					_ = self.pkg();
+					_ = self.string();
+					var types = [self.typ()];
+					types.push(...self.params());
+					types.push(...self.params());
+					_ = self.bool();
+					_ = self.pos();
+					methods.push((name + "." + m.trimPrefix(self.path + "."), pos, types));
+				}
+				for _ in self.uint() {
+					_ = self.ref(sectionObj);
+				}
+				self.close(was);
+				val ext = self.open(sectionObjExt, i, d);
+				_ = self.int();
+				_ = self.int();
+				_ = self.int();
+				for m in methods {
+					self.funcExt(m.0, m.1, d, m.2, &out);
+				}
+				self.close(ext);
+			}
+		}
+		return out;
+	}
+
+	// toLinker reads the name for the linker, after the attributes.
+	fn toLinker(&self, name: string, flags: int) {
+		if self.int() < 0 {
+			val as_ = self.string();
+			self.said[name] = made("Said", [("flags", Val.Num(flags)), ("linkname", Val.Text(as_)), ("std", Val.Truth(self.bool()))]);
+		}
+	}
+
+	// root reads the private root.
+	pub fn root(&self) Val {
+		self.symbol = "the private root";
+		self.temps = 0;
+		val was = self.open(sectionMeta, 1, &DictOf());
+		val pragmas = upTo(0, self.uint()).map(_ => list(upTo(0, self.uint()).map(_ => Val.Text(self.string())).collect())).collect();
+		val inits = upTo(0, self.uint()).map(_ => {
+			val vars = upTo(0, self.uint()).map(_ => Val.Text(self.object())).collect();
+			made("Init", [("vars", list(vars)), ("value", self.expr())])
+		}).collect();
+		var decls: List<Val> = [];
+		loop {
+			match self.uint() {
+				0 => break,
+				1 => decls.push(made("DeclFunc", [("object", self.declared())])),
+				2 => {
+					val t = self.typ();
+					decls.push(made("DeclMethod", [("type", Val.Text(t)), ("name", Val.Text(self.selector()))]));
+				},
+				3 => {
+					val o = self.declared();
+					decls.push(made("DeclVar", [("object", o), ("embeds", Val.Num(self.uint()))]));
+				},
+				4 => decls.push(made("DeclOther", [("object", self.declared())])),
+				_ => panic("no such declaration"),
+			}
+		}
+		self.close(was);
+		return made("Root", [("pragmas", list(pragmas)), ("inits", list(inits)), ("decls", list(decls))]);
+	}
+
+	fn declared(&self) Val {
+		self.sure(self.uint() == 1, "a declaration of several names");
+		return Val.Text(self.object());
+	}
+
+	fn funcExt(&self, name: string, pos: Val, d: *DictOf, types: List<string>, out: *List<DecodedBody>) {
+		val flags = self.int();
+		self.toLinker(name, flags);
+		self.sure(!self.bool(), "an attribute of export data");
+		val body = self.ref(sectionBody);
+		out.push(DecodedBody(symbol: name, pos: shown(pos), element: body, dict: d, types: types));
+	}
+
+	// body reads a function's body; None if it has none.
+	pub fn body(&self, d: DecodedBody) ?Val {
+		self.symbol = d.symbol;
+		self.temps = 0;
+		val was = self.open(sectionBody, d.element, d.dict);
+		for t in d.types {
+			self.addLocal(t);
+		}
+		if !self.bool() {
+			self.close(was);
+			return None;
+		}
+		val stmts = self.stmts();
+		val b = made("Body", [("stmts", stmts), ("end", self.pos())]);
+		self.close(was);
+		return Some(b);
+	}
+
+	fn addLocal(&self, t: string) {
+		if self.bool() {
+			_ = self.uint();
+		}
+		self.e.locals.push(t);
+	}
+
+	fn useLocal(&self) string {
+		return if self.bool() { `local ${self.uint()}` } else { `captured ${self.uint()}` };
+	}
+
+	// The statements.
+
+	fn stmts(&self) Val {
+		var out: List<Val> = [];
+		loop {
+			val k = self.uint();
+			if k == 0 {
+				return list(out);
+			}
+			out.push(self.stmt(k));
+		}
+	}
+
+	fn is(&self, kind: string) { self.met[kind] = self.met.get(kind).unwrap(0) + 1; }
+
+	fn stmt(&self, k: int) Val {
+		val names = ["stmtEnd", "stmtLabel", "stmtBlock", "stmtExpr", "stmtSend", "stmtAssign", "stmtAssignOp", "stmtIncDec", "stmtBranch", "stmtCall", "stmtReturn", "stmtIf", "stmtFor", "stmtSwitch", "stmtSelect", "stmtGlossNoZeroResult"];
+		val kind = names[k];
+		self.is(kind);
+		val m = (fields: List<(string, Val)>) => made(kind, fields);
+		return match kind {
+			"stmtLabel" => m([("pos", self.pos()), ("label", Val.Text(self.string()))]),
+			"stmtBlock" => m([("block", self.block())]),
+			"stmtExpr" => m([("x", self.expr())]),
+			"stmtSend" => m([("pos", self.pos()), ("channel", self.expr()), ("value", self.expr())]),
+			"stmtAssign" => m([("pos", self.pos()), ("to", self.assignees()), ("values", self.multi())]),
+			"stmtAssignOp" => m([("op", self.op()), ("place", self.expr()), ("pos", self.pos()), ("value", self.expr())]),
+			"stmtIncDec" => m([("op", self.op()), ("place", self.expr()), ("pos", self.pos())]),
+			"stmtBranch" => m([("pos", self.pos()), ("op", self.op()), ("label", if self.bool() { Val.Text(self.string()) } else { Val.Absent })]),
+			"stmtCall" => {
+				val pos, op = self.pos(), self.op();
+				val call = self.expr();
+				if shown(op) == "ODEFER" {
+					self.sure(!self.bool(), "a defer of a loop's body");
+				}
+				m([("pos", pos), ("op", op), ("call", call)])
+			},
+			"stmtReturn" => m([("pos", self.pos()), ("values", self.multi())]),
+			"stmtIf" => {
+				val open, pos = self.pos(), self.pos();
+				val init = self.stmts();
+				val c = self.expr();
+				val static = self.int();
+				val then = if static >= 0 { self.block() } else { self.pos() };
+				val others = if static <= 0 { self.stmts() } else { list([]) };
+				m([("open", open), ("pos", pos), ("init", init), ("condition", c), ("static", Val.Num(static)), ("then", then), ("others", others)])
+			},
+			"stmtFor" => self.forStmt(),
+			"stmtSwitch" => self.switchStmt(),
+			"stmtGlossNoZeroResult" => m([]),
+			_ => panic("no reading of " + kind),
+		};
+	}
+
+	fn block(&self) Val {
+		val open = self.pos();
+		val stmts = self.stmts();
+		return made("Block", [("open", open), ("stmts", stmts), ("close", self.pos())]);
+	}
+
+	fn assignees(&self) Val {
+		return list(upTo(0, self.uint()).map(_ => match self.uint() {
+			0 => made("assignBlank", []),
+			1 => {
+				val pos = self.pos();
+				_ = self.pkg();
+				val name = self.string();
+				val t = self.typ();
+				self.addLocal(t);
+				made("assignDef", [("pos", pos), ("name", Val.Text(name)), ("type", Val.Text(t))])
+			},
+			2 => made("assignExpr", [("place", self.expr())]),
+			_ => panic("no such place"),
+		}).collect());
+	}
+
+	fn forStmt(&self) Val {
+		val open = self.pos();
+		if self.bool() {
+			val pos = self.pos();
+			val to = self.assignees();
+			val x = self.expr();
+			val rtype = if self.isMap(x) { Val.Text(self.rtype()) } else { Val.Absent };
+			var from: List<Val> = [];
+			if val Items(l) = to {
+				for a in l.items {
+					if val Rec(r) = a {
+						if r.kind != "assignBlank" {
+							from.push(Val.Text(self.itab()));
+						}
+					}
+				}
+			}
+			val body = self.block();
+			return made("stmtFor", [("open", open), ("pos", pos), ("to", to), ("x", x), ("rtype", rtype), ("from", list(from)), ("body", body), ("distinct", Val.Truth(self.bool()))]);
+		}
+		val pos = self.pos();
+		val init = self.stmts();
+		val c = self.optional();
+		val post = self.stmts();
+		val body = self.block();
+		return made("stmtFor", [("open", open), ("pos", pos), ("init", init), ("condition", c), ("post", post), ("body", body), ("distinct", Val.Truth(self.bool()))]);
+	}
+
+	fn switchStmt(&self) Val {
+		val open, pos = self.pos(), self.pos();
+		val init = self.stmts();
+		self.sure(!self.bool(), "a switch over types");
+		val tag = self.optional();
+		var cases: List<Val> = [];
+		for _ in self.uint() {
+			val open, pos = self.pos(), self.pos();
+			val values = self.exprs();
+			val stmts = self.stmts();
+			cases.push(made("Case", [("open", open), ("pos", pos), ("values", values), ("stmts", stmts), ("close", self.pos())]));
+		}
+		return made("stmtSwitch", [("open", open), ("pos", pos), ("init", init), ("tag", tag), ("cases", list(cases)), ("close", self.pos())]);
+	}
+
+	// The expressions.
+
+	fn optional(&self) Val { return if self.bool() { self.expr() } else { Val.Absent }; }
+
+	fn exprs(&self) Val { return list(upTo(0, self.uint()).map(_ => self.expr()).collect()); }
+
+	fn multi(&self) Val {
+		if !self.bool() {
+			return self.exprs();
+		}
+		val pos = self.pos();
+		val call = self.expr();
+		val each = upTo(0, self.uint()).map(_ => {
+			val t = self.typ();
+			var to = Val.Absent;
+			if self.bool() {
+				to = Val.Text(self.typ());
+				_ = self.itab();
+			}
+			made("Result", [("type", Val.Text(t)), ("to", to)])
+		}).collect();
+		return made("Results", [("pos", pos), ("call", call), ("each", list(each))]);
+	}
+
+	fn op(&self) Val {
+		val n = self.uint();
+		return Val.Text(opNames.get(n) ?? `op ${n}`);
+	}
+
+	fn value(&self) string {
+		if self.bool() {
+			return "(" + self.constant() + " + " + self.constant() + "i)";
+		}
+		return self.constant();
+	}
+
+	fn constant(&self) string {
+		return match self.uint() {
+			0 => `${self.bool()}`,
+			1 => fmt.sprintf("%q", self.string()),
+			2 => {
+				val u = self.varint();
+				`${if u & 1 != 0 { ^i64(u >> 1) } else { i64(u >> 1) }}`
+			},
+			3 => {
+				val s = self.string();
+				bigText(s, self.bool())
+			},
+			4 => {
+				val a = self.string();
+				val n = bigText(a, self.bool());
+				val b = self.string();
+				n + "/" + bigText(b, self.bool())
+			},
+			5 => self.string(),
+			_ => panic("no such constant"),
+		};
+	}
+
+	// rtype is a type whose descriptor is needed, itab two of them.
+	fn rtype(&self) string {
+		return if self.bool() { self.e.dict.rtypes[self.uint()] } else { self.typ() };
+	}
+
+	fn itab(&self) string {
+		val t = self.rtype();
+		_ = self.rtype();
+		if self.bool() {
+			_ = self.uint();
+		}
+		return t;
+	}
+
+	fn exprType(&self) (Val, string) {
+		val pos = self.pos();
+		if self.bool() {
+			return (pos, self.itab());
+		}
+		val t = self.rtype();
+		_ = self.bool();
+		return (pos, t);
+	}
+
+	fn funcInst(&self) string {
+		return if self.bool() { self.e.dict.instances[self.uint()] } else { self.object() };
+	}
+
+	fn method(&self) Val {
+		val recv = self.typ();
+		val t = if self.bool() { Val.Absent } else { Val.Text(self.typ()) };
+		val pos = self.pos();
+		val name = self.selector();
+		val by = if self.bool() {
+			Val.Text(self.e.dict.methods[self.uint()])
+		} else if self.bool() {
+			Val.Text(self.e.dict.instances[self.uint()])
+		} else if self.bool() {
+			Val.Text(self.object())
+		} else {
+			Val.Absent
+		};
+		return made("MethodExpr", [("recv", Val.Text(recv)), ("type", t), ("pos", pos), ("name", Val.Text(name)), ("by", by)]);
+	}
+
+	fn temp(&self, n: int) Val {
+		if val Some(k) = self.e.temps.get(n) {
+			return Val.Num(k);
+		}
+		self.temps++;
+		self.e.temps[n] = self.temps;
+		return Val.Num(self.temps);
+	}
+
+	fn expr(&self) Val {
+		val names = ["exprConst", "exprLocal", "exprGlobal", "exprCompLit", "exprFuncLit", "exprFieldVal", "exprMethodVal", "exprMethodExpr", "exprIndex", "exprSlice", "exprAssert", "exprUnaryOp", "exprBinaryOp", "exprCall", "exprConvert", "exprNew", "exprMake", "exprSizeof", "exprAlignof", "exprOffsetof", "exprZero", "exprFuncInst", "exprRecv", "exprReshape", "exprRuntimeBuiltin", "exprGlossSpreadLit", "exprGlossTransmute", "exprGlossPack", "exprGlossTemp", "exprGlossTempRef", "exprGlossStrData", "exprGlossStrLen", "exprGlossStrHeader", "exprGlossConstParam", "exprGlossSliceInLen", "exprGlossZeroless"];
+		val kind = names[self.uint()];
+		self.is(kind);
+		val m = (fields: List<(string, Val)>) => made(kind, fields);
+		return match kind {
+			"exprConst" => m([("pos", self.pos()), ("type", Val.Text(self.typ())), ("value", Val.Text(self.value()))]),
+			"exprLocal" => m([("var", Val.Text(self.useLocal()))]),
+			"exprGlobal" => m([("object", Val.Text(self.object()))]),
+			"exprCompLit" => self.compLit(),
+			"exprFuncLit" => self.funcLit(),
+			"exprFieldVal" => m([("x", self.expr()), ("pos", self.pos()), ("name", Val.Text(self.selector()))]),
+			"exprMethodVal" => {
+				val x = self.expr();
+				m([("x", x), ("pos", self.pos()), ("method", self.method())])
+			},
+			"exprMethodExpr" => {
+				val t = Val.Text(self.typ());
+				val path = upTo(0, self.uint()).map(_ => Val.Num(self.uint())).collect();
+				val how = if self.bool() { Val.Text("dereference") } else if self.bool() { Val.Text("address") } else { Val.Absent };
+				val at = self.pos();
+				val embedded = if len(path) == 0 { Val.Absent } else { list(path) };
+				m([("type", t), ("embedded", embedded), ("how", how), ("pos", at), ("method", self.method())])
+			},
+			"exprIndex" => {
+				val x, pos = self.expr(), self.pos();
+				val i = self.expr();
+				m([("x", x), ("pos", pos), ("index", i), ("rtype", if self.isMap(x) { Val.Text(self.rtype()) } else { Val.Absent })])
+			},
+			"exprSlice" | "exprGlossSliceInLen" => m([("x", self.expr()), ("pos", self.pos()), ("from", self.optional()), ("to", self.optional()), ("limit", self.optional())]),
+			"exprAssert" => {
+				val x, pos = self.expr(), self.pos();
+				val _, t = self.exprType();
+				m([("x", x), ("pos", pos), ("type", Val.Text(t)), ("from", Val.Text(self.rtype()))])
+			},
+			"exprUnaryOp" => m([("op", self.op()), ("pos", self.pos()), ("x", self.expr())]),
+			"exprBinaryOp" => m([("op", self.op()), ("x", self.expr()), ("pos", self.pos()), ("y", self.expr())]),
+			"exprCall" => self.call(),
+			"exprConvert" => {
+				val implicit, t, pos = self.bool(), self.typ(), self.pos();
+				val from = self.itab();
+				val param, same = self.bool(), self.bool();
+				m([("implicit", Val.Truth(implicit)), ("type", Val.Text(t)), ("pos", pos), ("from", Val.Text(from)), ("toParameter", Val.Truth(param)), ("identical", Val.Truth(same)), ("x", self.expr())])
+			},
+			"exprNew" => {
+				val pos = self.pos();
+				if self.bool() {
+					m([("pos", pos), ("x", self.expr())])
+				} else {
+					val _, t = self.exprType();
+					m([("pos", pos), ("type", Val.Text(t))])
+				}
+			},
+			"exprMake" => {
+				val pos = self.pos();
+				val at, t = self.exprType();
+				val sizes = self.exprs();
+				m([("pos", pos), ("type", Val.Text(t)), ("typePos", at), ("sizes", sizes), ("rtype", Val.Text(self.rtype()))])
+			},
+			"exprSizeof" | "exprAlignof" => m([("pos", self.pos()), ("of", Val.Text(self.typ()))]),
+			"exprOffsetof" => {
+				val pos, t = self.pos(), self.typ();
+				self.sure(self.uint() == 0, "a field inside another");
+				m([("pos", pos), ("of", Val.Text(t)), ("field", Val.Num(self.uint()))])
+			},
+			"exprZero" => m([("pos", self.pos()), ("type", Val.Text(self.typ()))]),
+			"exprFuncInst" => m([("pos", self.pos()), ("object", Val.Text(self.funcInst()))]),
+			"exprRecv" => {
+				val x, pos = self.expr(), self.pos();
+				for _ in self.uint() {
+					_ = self.uint();
+				}
+				val how = if self.bool() { Val.Text("dereference") } else if self.bool() { Val.Text("address") } else { Val.Absent };
+				m([("x", x), ("pos", pos), ("how", how)])
+			},
+			"exprReshape" => m([("type", Val.Text(self.typ())), ("x", self.expr())]),
+			"exprGlossSpreadLit" => self.spreadLit(),
+			"exprGlossTransmute" | "exprGlossPack" => m([("pos", self.pos()), ("type", Val.Text(self.typ())), ("x", self.expr())]),
+			"exprGlossTemp" => {
+				val n = self.uint();
+				val pos = self.pos();
+				val x = self.expr();
+				m([("number", self.temp(n)), ("pos", pos), ("x", x)])
+			},
+			"exprGlossTempRef" => m([("number", self.temp(self.uint()))]),
+			"exprGlossStrData" | "exprGlossStrLen" => m([("pos", self.pos()), ("x", self.expr())]),
+			"exprGlossStrHeader" => m([("pos", self.pos()), ("data", self.expr()), ("length", self.expr())]),
+			"exprGlossConstParam" => m([("pos", self.pos()), ("parameter", Val.Text(self.typ())), ("isBool", Val.Truth(self.bool()))]),
+			"exprGlossZeroless" => m([("pos", self.pos()), ("list", Val.Text(self.typ()))]),
+			_ => panic("no reading of " + kind),
+		};
+	}
+
+	fn call(&self) Val {
+		var callee = Val.Absent;
+		if self.bool() {
+			val x = self.expr();
+			callee = made("Bound", [("x", x), ("method", self.method())]);
+		} else if self.bool() {
+			callee = made("Instance", [("pos", self.pos()), ("object", Val.Text(self.funcInst()))]);
+		} else {
+			callee = self.expr();
+		}
+		val pos = self.pos();
+		val args = self.multi();
+		val spread = self.bool();
+		var rtype = Val.Absent;
+		if val Rec(r) = callee {
+			if r.kind == "exprGlobal" && ["append", "copy", "delete", "unsafe.Slice"].contains(shown(r.get("object").unwrap(Val.Absent))) {
+				rtype = Val.Text(self.rtype());
+			}
+		}
+		return made("exprCall", [("callee", callee), ("pos", pos), ("args", args), ("spread", Val.Truth(spread)), ("rtype", rtype)]);
+	}
+
+	fn compLit(&self) Val {
+		val pos, t = self.pos(), self.typ();
+		val rec = self.look(t).expect("the type " + t);
+		var u = under(rec);
+		if u.kind == "Pointer" {
+			u = under(part(u, "elem"));
+		}
+		if u.kind == "TypeParam" {
+			u = part(rec, "core");
+		}
+		if u.kind == "MapType" {
+			_ = self.rtype();
+		}
+		val n = self.int();
+		var parts: List<Val> = [];
+		for _ in if n < 0 { -n } else { n } {
+			if u.kind == "MapType" {
+				parts.push(made("Entry", [("pos", self.pos()), ("key", self.expr()), ("value", self.expr())]));
+			} else if u.kind == "Slice" || u.kind == "Array" {
+				var at, i = Val.Absent, Val.Absent;
+				if n < 0 && self.bool() {
+					at = self.pos();
+					i = self.expr();
+				}
+				parts.push(made("Part", [("pos", at), ("index", i), ("value", self.expr())]));
+			} else {
+				val at = self.pos();
+				val f = if n < 0 { Val.Num(self.int()) } else { Val.Absent };
+				parts.push(made("Part", [("pos", at), ("field", f), ("value", self.expr())]));
+			}
+		}
+		return made("exprCompLit", [("pos", pos), ("type", Val.Text(t)), ("parts", list(parts))]);
+	}
+
+	fn spreadLit(&self) Val {
+		val pos, t = self.pos(), self.typ();
+		val sources = upTo(0, self.uint()).map(_ => {
+			val at = self.pos();
+			made("Source", [("pos", at), ("x", self.expr())])
+		}).collect();
+		val fields = upTo(0, self.uint()).map(_ => {
+			val f, s = self.uint(), self.uint();
+			var name, from, to = Val.Absent, Val.Absent, Val.Absent;
+			if self.bool() {
+				name = Val.Text(self.selector());
+				if self.bool() {
+					to = Val.Text(self.typ());
+					from = Val.Text(self.itab());
+				}
+			}
+			made("Taken", [("field", Val.Num(f)), ("source", Val.Num(s)), ("name", name), ("from", from), ("to", to)])
+		}).collect();
+		return made("exprGlossSpreadLit", [("pos", pos), ("type", Val.Text(t)), ("sources", list(sources)), ("fields", list(fields))]);
+	}
+
+	fn funcLit(&self) Val {
+		val pos = self.pos();
+		// The types of its parameters are its first locals.
+		val at = self.e.at;
+		var given = self.paramNames();
+		given.push(...self.paramNames());
+		self.e.at = at;
+		val sig = self.signature();
+		self.sure(!self.bool(), "the body of a loop");
+		var captured: List<string> = [];
+		val captures = upTo(0, self.uint()).map(_ => {
+			val p = self.pos();
+			val v = self.useLocal();
+			captured.push(self.localType(v));
+			made("Capture", [("pos", p), ("var", Val.Text(v))])
+		}).collect();
+		val was = self.open(sectionBody, self.ref(sectionBody), self.e.dict);
+		self.e.captured = captured;
+		for t in given {
+			self.addLocal(t.1);
+		}
+		self.sure(self.bool(), "a function without a body");
+		val stmts = self.stmts();
+		val body = made("Body", [("stmts", stmts), ("end", self.pos())]);
+		self.close(was);
+		return made("exprFuncLit", [("pos", pos), ("signature", Val.Text(sig)), ("captures", list(captures)), ("body", body), ("names", list(given.map(g => Val.Text(g.0)).collect()))]);
+	}
+
+	// What an indexed expression is.
+
+	fn localType(&self, v: string) string {
+		val kind, n = v.cut(" ").unwrap(("", ""));
+		val i = int.parse(n).unwrap(0);
+		return if kind == "local" { self.e.locals[i] } else { self.e.captured[i] };
+	}
+
+	fn isMap(&self, x: Val) bool {
+		return match self.typeOf(x).andThen(t => t.get("core")) {
+			Some(Rec(r)) => r.kind == "MapType",
+			_ => false,
+		};
+	}
+
+	fn typeOf(&self, x: Val) ?*Rec {
+		val r = match x {
+			Rec(r) => r,
+			_ => return None,
+		};
+		val named = (field: string) => self.look(shown(r.get(field).unwrap(Val.Absent)));
+		return match r.kind {
+			"exprLocal" => self.look(self.localType(shown(r.get("var").unwrap(Val.Absent)))),
+			"exprFieldVal" => {
+				var t = under(self.typeOf(r.get("x").unwrap(Val.Absent))?);
+				if t.kind == "Pointer" {
+					t = under(part(t, "elem"));
+				}
+				fieldOf(t, shown(r.get("name").unwrap(Val.Absent)))
+			},
+			"exprUnaryOp" => {
+				val t = under(self.typeOf(r.get("x").unwrap(Val.Absent))?);
+				if t.kind == "Pointer" { Some(part(t, "elem")) } else { None }
+			},
+			"exprReshape" | "exprConvert" | "exprCompLit" | "exprZero" => named("type"),
+			_ => None,
+		};
+	}
+}
+
+fn withoutNumber(name: string) string {
+	// (A carrier's name, GlossDefault_f·n, has a word there.)
+	return match name.cut("·") {
+		Some((n, rest)) if int.parse(rest).isOk() => n + "·",
+		_ => name,
+	};
+}
+
+pub fn shown(v: Val) string {
+	return match v {
+		Text(s) => s,
+		Absent => "none",
+		Truth(b) => `${b}`,
+		Num(n) => `${n}`,
+		_ => "?",
+	};
+}
+
+fn part(r: *Rec, name: string) *Rec {
+	return match r.get(name) {
+		Some(Rec(x)) => x,
+		_ => panic(`a ${r.kind} without ${name}`),
+	};
+}
+
+fn under(r: *Rec) *Rec { return part(r, "under"); }
+
+// fieldOf is the type of a field, by its name in the unit.
+fn fieldOf(t: *Rec, name: string) ?*Rec {
+	val items = (r: *Rec, n: string) => match r.get(n) {
+		Some(Items(l)) => l.items,
+		_ => [],
+	};
+	val at = (l: List<Val>, i: int) => match l.get(i) {
+		Some(Rec(r)) => Some(r),
+		_ => None,
+	};
+	val short = match name.lastIndexOf(".") {
+		Some(i) => name[i + 1:],
+		None => name,
+	};
+	return match t.kind {
+		"Tuple" => at(items(t, "elems"), int.parse(short.trimPrefix("F")).unwrap(0)),
+		"Union" => at(items(t, "members"), int.parse(short.trimPrefix("V")).unwrap(1) - 1),
+		"Enum" => at(items(t, "slots"), int.parse(short.trimPrefix("_")).unwrap(0)),
+		"Struct" => {
+			for f in items(t, "fields") {
+				if val Rec(r) = f {
+					if shown(r.get("selector").unwrap(Val.Absent)) == name {
+						return Some(part(r, "type"));
+					}
+				}
+			}
+			None
+		},
+		_ => None,
+	};
+}
+
+// opNames are the operations of the back end's tree that a body names.
+const opNames = {
+	6: "OADD", 7: "OSUB", 8: "OOR", 9: "OXOR", 11: "OADDR", 12: "OANDAND", 57: "OEQ", 58: "ONE", 59: "OLT", 60: "OLE", 61: "OGE", 62: "OGT", 63: "ODEREF", 74: "OMUL", 75: "ODIV", 76: "OMOD", 77: "OLSH", 78: "ORSH", 79: "OAND", 80: "OANDNOT", 82: "ONOT", 83: "OBITNOT", 84: "OPLUS", 85: "ONEG", 86: "OOROR", 100: "ORECV", 116: "OBREAK", 118: "OCONTINUE", 119: "ODEFER", 120: "OFALL", 122: "OGOTO", 125: "OGO",
+};
+
+impl Decoder {
+	fn sure(&self, b: bool, why: string) {
+		if !b {
+			panic(`${self.symbol}: ${why}`);
+		}
+	}
+}
