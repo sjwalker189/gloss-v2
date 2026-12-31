@@ -251,7 +251,7 @@ word(n):
     return new(Const64, uintptr, [], n)
 ```
 
-`v - low` as an unsigned number is large for everything below `low`. So one comparison checks both ends.
+`v - low` as an unsigned number is large for everything below `low`. So one comparison checks both ends. The cases of a `u64` are written with a sign, so a large one is negative here. `high - low` may then wrap around, and is still the right distance.
 
 ## On the running program
 

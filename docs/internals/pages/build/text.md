@@ -60,7 +60,7 @@ Under `body` stands a node on each line, two spaces deeper than the node it belo
 | `reshape` | a call | the result has another type of the same form |
 | `nilpanic` | `DOTTYPE` | [a nil interface panics as a nil pointer does](assertions.md) |
 | `descriptor S` | `DOTTYPE` | the symbol that describes the question to the runtime |
-| `cases`, `targets` | `JUMPTABLE` | numbers in rising order, and their labels |
+| `cases`, `targets` | `JUMPTABLE` | numbers in rising order, as 64 bits with a sign, and their labels |
 | `index N` | `RESULT`, `INLMARK` | which result; which inlined call |
 
 `NAME n3` is a variable from above. `NAME func "S"` is a function with the symbol S, where `abi0` says how it takes its arguments, `helper` that the compiler itself has put in the call, and `called "S"` that the source has another name for it. Without that word `f.called` is the same as `f.sym`. `NAME global "S"` is a variable of a package, and `NAME blank` is `_`. All lines with one symbol S are the same name, so one record. A label is a text in quotes. The nodes are those of [the tree's reference](../ref/tree-operations.md).
