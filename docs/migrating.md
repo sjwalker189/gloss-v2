@@ -1245,3 +1245,7 @@ is refused.
   now an error. Write the attribute, or give the parameter a default value.
   An attribute or children for a variadic parameter are an error, too; they
   stopped the compiler, or were lost.
+- **An attribute that is given twice**, `<Box size={1} size={2}/>`, is an
+  error, as a field and an argument are: the last one counted. So are
+  `children={...}` beside something between the tags, and `attrs={...}`
+  beside an attribute that is an entry of it, as `data-id`. Take one out.

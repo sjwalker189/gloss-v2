@@ -25,7 +25,7 @@ Three of them take functions, not values. The package decides when to call them,
 ## What the checker does
 
 1. A tag is a name, or `pkg.Name`. It has to be a struct type or a function with one result, without type parameters.
-2. An attribute is a field of the struct, or a parameter of the function. If there is none of the name, one with a `_` behind it is taken: `type` is `type_`, since `type` is a word of the language. If the struct has neither, but a map `attrs`, the attribute becomes an entry of it, and `data-id` finds its place there. Else it is an error.
+2. An attribute is a field of the struct, or a parameter of the function. If there is none of the name, one with a `_` behind it is taken: `type` is `type_`, since `type` is a word of the language. If the struct has neither, but a map `attrs`, the attribute becomes an entry of it, and `data-id` finds its place there. Else it is an error. So is an attribute that gives what another has given: the same one twice, `children` beside something between the tags, or `attrs` beside `data-id`.
 3. The value has to fit the type. For an attribute without a value the type must be `bool`. If the type is an enum with the variants `Static` and `Reactive`, such as `Prop<string>`, or an `Option`, the value has to fit what is inside.
 4. A parameter without a default value needs an attribute, and so does a field that has no zero value either. The children count as given, if only as an empty list. A variadic parameter gets nothing, and no attribute may name it.
 5. If there is something between the tags, a field or parameter `children` has to be a list of nodes.
@@ -406,6 +406,5 @@ Where the compiler does otherwise today:
 {{check arms-faults}}
 | Mistake of the compiler | Program | What happens |
 | --- | --- | --- |
-| an attribute that is given twice | `<Box size={1} size={2}/>` | accepted. The last one counts, and the other is worked out too if it has to be hoisted |
 | x? between the tags of an element | `<Bare>{ask(n)?}</Bare>` | accepted, and worked out before the element |
 | return between the tags of an element | `<Bare>{if n > 2 { return 9; } else { n }}</Bare>` | the same |
