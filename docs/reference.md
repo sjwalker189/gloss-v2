@@ -1882,8 +1882,31 @@ fn main() {
 ```
 
 An interface may also list types, `~int | ~f64`, where `~T` means
-every type declared from `T`. Such an interface is only a constraint
-on a type parameter ([Generics](#generics)).
+every type declared from `T`. Such an interface, one that includes it, and
+one with `comparable` are only constraints on a type parameter
+([Generics](#generics)). A constraint is the type of no value: it is an error
+as the type of a variable, a field, a parameter, a result or an element, as a
+type argument, and in a conversion or a test. It may stand after `type`, which
+gives it another name.
+
+```gloss-error
+import std.cmp;
+
+interface Number { ~int | ~f64; }
+
+struct Range {
+	low: cmp.Ordered,
+}
+
+fn sum(xs: List<Number>) f64 { 0 }
+
+fn main() {}
+```
+
+```output
+cmp.Ordered is a constraint, and no value's type: it says what a type parameter may stand for, <T cmp.Ordered>
+Number is a constraint, and no value's type: it says what a type parameter may stand for, <T Number>
+```
 
 ### Unions
 

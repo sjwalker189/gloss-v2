@@ -1228,3 +1228,9 @@ is refused.
   typeof(v)`, and a type behind an interface that it implements. Only an arm
   written twice, or behind one that takes every value, was. Take the arm
   out, or move it up if it was meant to come first. A `_` at the end stays.
+- **A constraint is the type of no value.** `var x: cmp.Ordered;`, a field, a
+  parameter, a `List<Number>` and `v.(Number)` of an `interface Number {
+  ~int | ~f64; }` were taken for an interface that every value implements,
+  and so was `comparable`. Write a type parameter, `fn sum<T Number>(xs:
+  List<T>) T`, `any` where any value will do, or a union of the types meant,
+  `int | f64`.
