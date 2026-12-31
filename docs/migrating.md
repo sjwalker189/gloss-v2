@@ -1288,3 +1288,6 @@ is refused.
   declared from them. An enum of a program that has a `Some` and a `None`, or
   an `Ok` and an `Err`, was taken for one; match on it, or use the
   prelude's.
+- **The default values of a method `_` of an interface**, and of the methods
+  of an `interface _`, are checked as those of any other are: `interface I {
+  fn _(self, n: int = "x"); }` compiled.
