@@ -1247,3 +1247,6 @@ is refused.
   import: with `import std.text;` and a `fn text()`, the function could not
   be named in that file. Write `import std.text as texts;`, or, of a name in
   a `.{ }`, leave it out and write `text.split`.
+- **`1 << n` as a `T ~int | ~f64`** is an error, as it is as an `f64`: only
+  whole numbers are shifted, and `T` may be a type that has others. It
+  was compiled, whatever `T` was. Write `T(int(1) << n)`.
