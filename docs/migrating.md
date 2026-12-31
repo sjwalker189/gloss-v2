@@ -1255,3 +1255,11 @@ is refused.
 - **`matches(300 << n, w)`** of a `u8` `w` is an error, as `matches(w, 300
   << n)` was: 300 is no `u8`. `matches(4, w)` and `matches(1 << n, w)`,
   which were errors, compare two `u8`s.
+- **`fs.File`, `net.Conn` and `crypto/tls.Conn` are `io.Closer`s**: their
+  `close` gives a `Result<void, io.Error>`, where a `File`'s gave an
+  `fs.Error` and a `Conn`'s nothing. `f.close();` and `defer c.close();`
+  stand as they are. In a function that returns an `fs.Error`, `f.close()?`
+  is an error: write `f.close().mapErr(e => ...)?`. What implements
+  `tls.Transport` returns `Ok()` from its `close`. The `close` of an
+  `io.bufferedWriter` closes the file or connection under it, as it said
+  it did; closing a `File` again is `Closed`, and closes nothing else.
