@@ -31,7 +31,7 @@ The writer has a list `held` of pairs: a node, and the variable that has its val
 | --- | --- | --- |
 | `typeOf`, `expr`, `direct`, `conv`, `convertIn`, `isBlank` | an expression and its type | [Expressions](expressions.md) |
 | `as`, `implicit`, `default`, `zero`, `tagTest`, `payload`, `variantOf`, `variantValue`, `unionOf` | conversions, enums and unions | [Expressions](expressions.md#a-value-in-an-enum) |
-| `argument`, `callTo`, `isPointer` | an argument that may be a name only, calls by symbol, pointers | [Calls](calls.md) |
+| `nameAs`, `callTo`, `isPointer` | a name that is a value without being an expression, `:a` or the key `a` of a map, calls by symbol, pointers | [Calls](calls.md) |
 | `stmt`, `written`, `ifStmt`, `beginIf`, `endIf`, `returnValue` | statements | [Function bodies](statements.md#statements) |
 | `emit`, `begin`, `finish`, `scopeAt`, `addLocal`, `localOf` | the writer's list, scopes and locals | [Function bodies](statements.md#the-writer) |
 
@@ -171,8 +171,12 @@ hoist(b, n):
             or not needsHoist(b, n):
         return none
     if n.implicit is Widen:
+        if n is ObjectEntry:
+            widen(b, n, n.implicit)
         for x in n.children: hoist(b, x)
-        return widen(b, n, n.implicit)
+        if n is not ObjectEntry:
+            widen(b, n, n.implicit)
+        return none
     if n.echoes /= none: return echo(b, n)
     if n is BinaryExpr:
         if n.op in ["&&", "||"]
@@ -265,9 +269,11 @@ valueFirst(b, n, ch):
             ArgList, ObjectEntry,
                 Attribute
             or EmbeddedExpr:
-        if n is Arg and n.value = none:
-            if n.implicit is Widen:
-                return hoist(b, n)
+        if n.implicit is Widen:
+            hoist(b, n)
+            if n is not ObjectEntry:
+                return none
+        else if n is Arg or ObjectEntry:
             shorthandFirst(b, n, ch)
         for c in n.children:
             valueFirst(b, c, ch)
@@ -290,7 +296,7 @@ shorthandFirst(b, n, ch):
             and changed(n, ch):
         t <- n.object.type
         v <- temp(b, t, n)
-        define(b, v, argument(b, n.pos,
+        define(b, v, nameAs(b, n.pos,
             n with implicit: none, t))
         hold(b, n, v)
 ```
@@ -403,6 +409,10 @@ reads(n, ch):
     if n is NameExpr:
         return n.object is Var
             and changed(n, ch)
+    if n is Arg or ObjectEntry
+            and n.object is Var
+            and changed(n, ch):
+        return true
     if n is PrefixExpr and n.op = "&":
         return n.value is not NameExpr
             and reads(n.value, ch)
@@ -858,8 +868,8 @@ todo(b, n):
     return none
 
 widen(b, n, c):
-    if n is Arg:
-        x <- argument(b, n.pos, n, c.from)
+    if n is Arg or ObjectEntry:
+        x <- nameAs(b, n.pos, n, c.from)
     else: x <- expr(b, n)
     hold(b, n,
         widened(b, n, c.from, x, c.to))

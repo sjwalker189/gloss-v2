@@ -47,6 +47,7 @@ All that stands somewhere goes through `conv`: arguments, sides of an assignment
 | `call`, `callInstance`, `callTo`, `pipeline` | a call in the source, and two that the writer makes: of a generic function, and of one by its symbol; `x \|> f` | [Calls](calls.md) |
 | `receiver`, `fitted`, `methodOf` | the value before the dot as a method wants it; whether an address has to be taken or followed; the method | [Calls](calls.md#receivers-and-methods) |
 | `defaultOf`, `spreadLit` | the default value of a field; a struct from others | [Calls](calls.md#defaults) |
+| `nameAs` | a name that is a value without being an expression, as the key `a` in `{a: 1}` | [Calls](calls.md#the-arguments) |
 | `funcLit`, `localOf` | a function without a name; a variable by its number | [Function bodies](statements.md#functions-without-a-name) |
 | `held` | the variable that has the value, if it has been worked out before | [Hoisting](hoisting.md#the-data) |
 
@@ -748,11 +749,11 @@ object(b, e):
 keyOf(b, x, t):
     if x.key /= none:
         return conv(b, x.key, t)
-    if x.const /= none:
-        return exprConst(pos: x.keyPos,
-            type: ideal(t, x.const),
-            value: x.const.value)
-    return named(b, x)
+    if x.object /= none:
+        return nameAs(b, x.keyPos, x, t)
+    return exprConst(pos: x.keyPos,
+        type: ideal(t, x.const),
+        value: x.const.value)
 
 keyed(b, x, t):
     pos <- none
@@ -794,7 +795,7 @@ A struct in braces is written with the numbers of its fields if a field has a na
 
 What an entry without a name is depends on the type. In a struct it is the value of the field at its place, and what the variable in it is called says nothing: `{b, a}` gives the first field the value of `b`. In a list or an array it is the next element. A map has none.
 
-A name before the colon is a field in a struct. In a map whose keys are strings `{name: v}` has the key `"name"`. If the keys have another type, `name` is a constant or a variable, and the key is its value. The checker has settled this: `const` is the key in the first case and for a constant, and `object` is the variable. (In [the base layer](../ref/path-rules.md) the name is never a text.)
+A name before the colon is a field in a struct. In a map whose keys are strings `{name: v}` has the key `"name"`. If the keys have another type, `name` is a constant or a variable, and the key is its value. The checker has settled this: `object` is there if the name stands for something. Then the key is converted to the type of the keys, as an [argument `:name`](calls.md#the-arguments) is. If not, `const` is the text, or the number of a place in an array. (In [the base layer](../ref/path-rules.md) the name is never a text.)
 
 {{check bodies-written}}
 | Program | The body of `f` |
