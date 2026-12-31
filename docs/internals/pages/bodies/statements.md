@@ -273,7 +273,8 @@ declare(b, s):
     to <- [defined(b, v) for v in vars]
     types <- [none for v in vars]
     for i from 0 to len(vars) - 1:
-        if vars[i] is Var:
+        if vars[i] is Var
+                and vars[i].name /= "_":
             types <- types[:i]
                 + [vars[i].type]
                 + types[i + 1:]
@@ -283,7 +284,8 @@ declare(b, s):
     return none
 
 defined(b, v):
-    if v is not Var: return assignBlank()
+    if v is not Var or v.name = "_":
+        return assignBlank()
     addLocal(b, v)
     return assignDef(pos: v.pos,
         name: v.name, type: v.type)
