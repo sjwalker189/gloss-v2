@@ -1136,6 +1136,10 @@ A variable declared without a value holds its type's zero value:
 | an interface, a function | `nil` |
 | a union with `nil` | `nil` |
 
+So a variable of a function type or an interface may be declared without a
+value, and is `nil` until it is given one: calling it, or a method of it,
+panics.
+
 The default of a struct's field is no part of the struct's zero value:
 `var o: Options;`, a field of the type `Options` that is left out, an
 element of `make(List<Options>, 2)` and `m[k]` of a missing key all hold
@@ -2360,7 +2364,9 @@ gives the elements of the tuple `t` as arguments.
 
 A function with several **results** has a tuple as its result type,
 and `return a, b;` returns one. The call is used as a tuple, or its
-results are named apart: `val q, r = divmod(7, 2);`. A call, or a
+results are named apart: `val q, r = divmod(7, 2);`. A result that is a
+union does not become a wider one on the way, in an assignment, a `return`
+or an argument: `val a, b = f();` first, then use `a`. A call, or a
 pipeline into a function, that is the one argument of a function that
 takes several gives it each of its results: `f(divmod(7, 2))` is
 `f(3, 1)`. So it is with a function whose one parameter is variadic,
@@ -4416,7 +4422,9 @@ tasks: `send` waits until a `receive` takes the value, unless the
 channel was made with a buffer that has room. `receive` gives an
 `Option`, `None` once the channel is closed and empty, and `for v in
 channel` receives until then. `sync.select` waits on several channel
-operations at once.
+operations at once. (The `select` statement is of the runtime's own
+packages only, and a case there cannot receive into a union or a `?*T`
+that the channel's values would have to become.)
 
 Tasks share the variables they capture. Access to a shared variable
 from two tasks, one of them writing, must be guarded:
