@@ -520,15 +520,6 @@ The names of the closures count on through all values of the initialization: `in
 2. Compare it, function by function, with `glossc -W=2`, up to the first step: the parts that begin with `before devirtualize-and-inline`. A package of the library also needs `-std`.
 3. Begin with small functions with one form each. The order of the functions does not matter, the numbers of temporaries do.
 
-The compiler's own tree differs from this one in one known case:
-
-{{check reading-faults}}
-| The program | What `glossc` does |
-| --- | --- |
-| `docs/internals/running/readingfault.gl` | bad declaration of .autotmp |
-
-A `defer` whose call has a struct literal with a spread in it, as in `defer S(...s, b: "two").show();`. `glossc` keeps [the parts of the literal](calls.md#go-and-defer) one by one, and leaves the statements of the spread in the later function, where the variables of the outer one do not exist. The page has the rule that is right: a literal with statements is kept as a whole.
-
 {{check reading-words}}
 | Word | What it gives |
 | --- | --- |

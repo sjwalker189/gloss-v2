@@ -370,7 +370,6 @@ is held to is in the last column.
 | `declared` | stage | `{{dump declared [NAME ...]}}`: what a program declares, a line for each thing | the checker, and the steps of chapters 2.7 and 2.8 |
 | `outline` | stage | `{{dump outline [NAME ...]}}`: the declarations of a program as those steps see them | the parser |
 | `reading-conversions` | check | two types and the operation that converts the first into the second | `glossc -W=2` of a function that does it |
-| `reading-faults` | check | a program, and the error with which `glossc` ends for it by a fault of its own | `glossc`; the row has to go when the fault is mended |
 | `reading-itabs` | check | what is converted to an interface, and the two words that the node gets | `glossc -W=2` of a function that does it |
 | `reading-selectors` | check | an expression with `p`, a `Point`, `q`, a `*Point`, and `s`, an interface, and its operation | `glossc -W=2` |
 | `reading-structs` | check | a function `f` that returns a closure, and the struct of the closure | the trees after walk of `glossc -W=2` |
