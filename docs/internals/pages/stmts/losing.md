@@ -318,7 +318,7 @@ p = None;
 pass.send(1);
 ```
 
-No two tasks are at `p` at the same time here, so nothing is wrong with the program but the use of `p.v`. For an arrow function every assignment counts, therefore, that can run after it was made: those behind it, those in a loop around both, and all in other functions. An assignment before it does no harm, and that is the common case: `if client == None { client = Some(usual); }`, and then a function that uses `client`. For a similar reason the body of a loop is among the findings if the loop may go over an iterator. It is a function too, and the iterator can call it while something else is waiting.
+No two tasks are at `p` at the same time here, so nothing is wrong with the program but the use of `p.v`. For an arrow function every assignment counts, therefore, that can run after it was made: those behind it, those in a loop around both, and all in other functions. An assignment before it does no harm, and that is the common case: `if client == None { client = Some(usual); }`, and then a function that uses `client`. The body of a loop is among the findings if the loop may go over an iterator, for it is a function too. A generator cannot keep it, so nothing runs it when the loop is over. In [the lowest packages](../ref/path-rules.md) a loop may still go over a plain function, and that can. The rule is the same for all, so in your program it sometimes takes away more than it has to.
 
 Everything here goes by names and not by objects, for the search comes before the walk. So another variable of the same name is far as well. That is cautious, and hardly ever noticed.
 
@@ -349,7 +349,6 @@ The site's check does all four with the pseudocode of these pages. It makes 1,00
 | only a bare name is a target | this page |
 | no method changes an Option | this page |
 | a body that runs later knows only what stands before it | this page |
-| the body of a loop over an iterator is no function | this page |
 | the names of an if val hold in its else | this page |
 | S() runs nothing | this page |
 | a store changes only the path that is written | this page |
