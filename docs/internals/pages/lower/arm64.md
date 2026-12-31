@@ -14,11 +14,11 @@ This is the function of the figure:
 
 {{code docs/internals/running/lower.gl at}}
 
-**In** comes a function with general operations, each value of a type that fits a register, and with the checks and [[write barriers => write barrier]] that the language asks for. **Out** goes the same function, [[lowered]]. Every value has an operation of the machine, apart from the few below. The blocks have kinds of the machine too: `If` is gone, and `UGT` or `TBNZ` stands in its place.
+**In** comes a function with general operations, each value of a type that fits a register, and with the checks and [[write barriers => write barrier]] that the language asks for. Earlier passes may have left places that are empty: values with the operation [`OpInvalid`](../phis/joins.md) and blocks of the kind `BlockInvalid`. No rule fits them. **Out** goes the same function, [[lowered]]. Every value has an operation of the machine, apart from the few below. The blocks have kinds of the machine too: `If` is gone, and `UGT` or `TBNZ` stands in its place.
 
 ## All of it is rules
 
-The pass `lower` applies [the rules for arm64](../ref/rules-arm64.md), and [the driver](../rulesch/driver.md) goes over the function until none fits. The conditions in the rules call small functions, which [another page](../rulesch/helpers.md) has. There is no other code. The passes are three:
+The pass `lower` applies [the rules for arm64](../ref/rules-arm64.md), and [the driver](../rulesch/driver.md) goes over the function until none fits. The conditions in the rules call small functions, which [another page](../rulesch/helpers.md) has. There is no other code. The reference pages group the rules by operation. That loses nothing, for only the order among the rules of one operation counts. The passes are three:
 
 1. `lower` applies `ARM64.rules`, and after it `simdARM64.rules`, which nothing in the library needs.
 2. `late lower` applies `ARM64latelower.rules`.
@@ -28,7 +28,45 @@ The pass `addressing modes` between 1 and 2 has nothing to do on arm64. Between 
 
 A rule may give a general operation as its result. `(Div8 x y) => (DIVW (SignExt8to32 x) (SignExt8to32 y))` is half done, and the next round lowers the extensions. So one rule is enough for each operation, and widths that the machine does not have need no rules of their own for everything.
 
+One part of the driver decides nothing for arm64: the [position of a new value](../rulesch/driver.md#the-result) when the left side has an operation that faults. Here such an operation is the root, and a new value has the position of the root anyway, or the result has no new value.
+
 {{rulesch-trace middle lower in running/lower.gl | `w >> 4 & 0xff`. At first each operation becomes an instruction or two, and then they shrink to a single one, which takes 8 bits from bit 4 on.}}
+
+## The least set
+
+How few rules are enough? The question has an answer, for one can leave rules out and try. Start with these. The other rules come afterwards, those first that apply most often. The compiler was built with this set alone:
+
+{{check lower-least}}
+| Part | Lines | Which |
+| --- | --: | --- |
+| general | 284 | all with a general operation or kind of block at the root, and no operation of the machine on the left side. For most operations there is one line. `Load`, `Store`, `Zero`, `Move` and the shifts have several, by type or size |
+| the test of the barrier | 1 | `(CMPW x (MOVDconst [c])) => (CMPWconst [i32(c)] x)`. In this run only for a constant 0, since a larger one would need its [late rule](#late-rules) too |
+| variables in addresses | 22 | `(ADDconst [c] (MOVDaddr ...))`, and loads and stores whose address is a `MOVDaddr` |
+| products and sums | 20 | those that join `FADD` or `FSUB` with a product, and those that join `FNEG` with one, [below](#products-of-floating-point) |
+| late | 1 | `(ADDconst [c] x) && !isARM64addcon(c) => (ADD x (MOVDconst [c]))` |
+
+The library, the runtime and the compiler were compiled with this set. All 116 packages with tests, of the compiler and of the library, passed them. The user interfaces and one long test of the cryptography were left out. The machine code of the running program with its runtime was 28% larger than with all rules. This was tried once, on 31 December 2026, and is not repeated by the check of this site. What the check does repeat is a part of it: it lowers a quarter of its test functions with these rules, and looks for general operations that are left.
+
+Each of the small parts is there for a reason that has nothing to do with speed:
+
+- **The test of the barrier.** The compiler has to know [[between which instructions a task must not be stopped => 5.8]]. It finds the load of the barrier's flag by going back from the branch, from each value to its only argument. A comparison of two registers has two arguments, and the compiler stops with `write barrier control value has more than one argument`.
+- **Variables in addresses.** `r.x = 1` for a variable r of the [[frame]] is a store to an address. As long as the address is a value of its own, the liveness of variables on the stack sees only that somebody takes the address of r, before anything was written to it. It has to assume a read, and stops with `bad live variable at entry`. With the address inside the store it sees a write.
+- **Products and sums.** `a + x*y` in floating point is rounded once by `FMADDD`, and twice by two instructions. The last bit can differ. Without these rules only the tests of `math` failed, which compare each bit with numbers that were worked out on arm64. If you do not need the same bits, leave the rules out.
+
+### Products of floating point
+
+These are the 20 lines. Each stands there twice, with `S` at the end of all names for `f32` and with `D` for `f64`:
+
+| On the left | The result |
+| --- | --- |
+| `FADD a (FMUL x y)`, `FSUB a (FNMUL x y)` | `FMADD a x y`, which is a + x·y |
+| `FSUB a (FMUL x y)`, `FADD a (FNMUL x y)` | `FMSUB a x y`, which is a - x·y |
+| `FSUB (FMUL x y) a` | `FNMSUB a x y`, which is x·y - a |
+| `FSUB (FNMUL x y) a` | `FNMADD a x y`, which is -x·y - a |
+| `FNEG (FMUL x y)`, `FMUL (FNEG x) y` | `FNMUL x y`, which is -(x·y) |
+| `FNEG (FNMUL x y)`, `FNMUL (FNEG x) y` | `FMUL x y` |
+
+The last eight lines do not change what is rounded. They are in the set because they make the `FNMUL` that the others look for.
 
 ## From operations to instructions
 
@@ -43,6 +81,8 @@ A rule may give a general operation as its result. `(Div8 x y) => (DIVW (SignExt
 | loads | the type says the width, the kind of register, and whether the sign is copied into the upper bits | `(Load <t> ptr mem) && (is8BitInt(t) && t.isSigned()) => (MOVBload ptr mem)` |
 | clearing n bytes | up to 16 with one or two stores, which may overlap. From 17 to 191 `LoweredZero`, which becomes a row of stores, and from 192 on a loop | `(Zero [7] ptr mem) => (MOVWstore [3] ptr (MOVDconst [0]) (MOVWstore ptr (MOVDconst [0]) mem))` |
 | copying n bytes | up to 64 with loads and stores of up to 32 bytes, which may overlap too. From 65 to 191 `LoweredMove`, from 192 on a loop | `(Move [16] dst src mem) => (FMOVQstore dst (FMOVQload src mem) mem)` |
+
+**Conditions as numbers.** In `CSEL [opARM64LessThanU]` the brackets hold the [number of an operation](../ref/ops.md#the-order-of-the-numbers), that of `LessThanU`. As a value `LessThanU` makes a bool of flags. As the number of a `CSEL` it says what is asked of them: x if it holds, else y. The number is an ordinary number in `auxInt`. `CSEL0`, `CSETM`, `CSINC`, `CSINV` and `CSNEG` have one too. [Another page](../rulesch/helpers.md#flags-and-conditions) has all conditions, with the opposite of each. The four `Not...F` among them are met only as such numbers. No rule makes a value of them.
 
 In a copy with two loads, both take the memory as it was *before* the first store. So [the scheduler](schedule.md#what-has-to-wait) puts both before it, and a copy of a variable onto itself is right.
 
@@ -72,19 +112,24 @@ The check stands after dead code has been removed, because a rule can leave the 
 
 An instruction of arm64 can do more than one operation. The rules that use this have an operation of the machine at their root, and find it after the first round. [R.17](../ref/rules-arm64.md) has them all; these are the ideas.
 
-| Idea | Example | What has to hold |
+{{check lower-ideas}}
+| Idea | One of the rules | If something else needs the inner value |
 | --- | --- | --- |
-| a constant goes into the instruction | `(ADD x (MOVDconst <t> [c])) && !t.isPtr() => (ADDconst [c] x)` | the constant is no pointer. Whether it fits into an instruction is asked later |
-| a shift goes into an operand | `x + y<<3` is one `ADDshiftLL` | the shift has no other user |
-| a sum goes into an address | `(MOVDload [8] p)`, and with an index `MOVDloadidx8` | the sum of the constants fits 32 bits |
-| a comparison goes into the branch | `EQ`, `ZW` for "is 0", `TBNZ` for one bit | |
-| a comparison with 0 goes into the operation before | `x & y == 0` is `TST` | the result has no other user |
-| two operations are one | `a + x*y` is `MADD`; a shift and a mask are `UBFX` | the first has no other user |
-| the result is known | `(ADDconst [c] (MOVDconst [d]))` is a constant | |
+| a constant goes into the instruction. Whether it fits is asked later | `(ADD x (MOVDconst <t> [c])) && !t.isPtr() => (ADDconst [c] x)` | applied too |
+| a shift goes into an operand | `(ADD x0 x1:(SLLconst [c] y)) && clobberIfDead(x1) => (ADDshiftLL x0 y [c])` | applied too |
+| a sum goes into an address | `(MOVDload [off1] {sym} (ADDconst [off2] ptr) mem) && is32Bit(i64(off1)+off2) && (ptr.op != opSB \|\| !config.ctxt_.flag_dynlink) => (MOVDload [off1+i32(off2)] {sym} ptr mem)` | applied too |
+| a comparison goes into the branch | `(TBNZ [0] (GreaterThanU cc) yes no) => (UGT cc yes no)` | applied too |
+| a comparison with 0 goes into the operation before | `((Z\|NZ) sub:(SUB x y)) && sub.uses == 1 => ((EQ\|NE) (CMP x y))` | not applied |
+| a product goes into a sum | `(ADD a l:(MUL x y)) && l.uses==1 && clobber(l) => (MADD a x y)` | not applied |
+| the same in floating point | `(FADDD a (FMULD x y)) && a.block.Func.useFMA(v) => (FMADDD a x y)` | applied too |
+| a shift and a mask take a field of bits | `(MOVWUreg (SRLconst [rc] x)) && rc < 32 => (UBFX [armBFAuxInt(rc, 32)] x)` | applied too |
+| the result is known | `(ADDconst [c] (MOVDconst [d])) => (MOVDconst [c+d])` | applied too |
 
-**"No other user"** is `x.uses == 1` or `clobberIfDead(x)` in a rule. Without it the program would still be right, but the shift would be made twice, once in the sum and once for the other user. A rule that makes something worse in this way costs time in every function, and no test finds it.
+**The last column** is `x.uses == 1` in a rule, and nothing else. Where it stands, the rule wants the inner value to vanish: with another user a product would be made twice, once in the sum and once for the other. The program would still be right. The rule would make it slower, in every function that has such a sum, and no test would find that.
 
-**Flags.** A comparison gives a value of the type `flags`, which stands for the four condition bits of the processor. `LessThan` makes a bool of them, and the kind of a block `LT` a branch. If both a comparison and what reads it are changed together, two operations help that no processor has. `InvertFlags` says that the operands were exchanged: `5 < x` compares x with 5, and whoever reads the flags turns its question round. `FlagConstant` says that the result is known. Both must be gone at the end, for the code generator refuses them. So each operation and each kind of block that reads flags needs a rule for `FlagConstant` and one for `InvertFlags`. There are two exceptions. What reads flags of floating point has none for `FlagConstant`, as no rule makes one of such a comparison. The other is the kinds with `noov`.
+`clobberIfDead(x)` looks like the same question, and is none: it is always true. If x has one use, it is emptied at once. If it has more, it stays, and the shift is made twice: in a register for the others, and in the operand. All 50 rules with this function put a shift into an operand. The rule for floating point has no such condition at all, so there too the product is made twice.
+
+**Flags.** A comparison gives a value of the type `flags`, which stands for the four condition bits of the processor. `LessThan` makes a bool of them, and the kind of a block `LT` a branch. If both a comparison and what reads it are changed together, two operations help that no processor has. `InvertFlags` says that the operands were exchanged: `5 < x` compares x with 5, and whoever reads the flags turns its question round. `FlagConstant` says that the result is known. Both must be gone at the end, for the code generator refuses them. So each operation and each kind of block that reads flags needs a rule for `FlagConstant` and one for `InvertFlags`. `CSEL` and the others with a [condition as a number](#from-operations-to-instructions) do the first by a function. `(CSEL [cc] x _ flag) && ccARM64Eval(cc, flag) > 0 => x` stands for all conditions, and `ccARM64Eval` gives 0 if the flags are not known. For the second, `arm64Invert(cc)` gives the turned condition. There are two exceptions to all this. What reads flags of floating point has none for `FlagConstant`, as no rule makes one of such a comparison. The other is the kinds with `noov`.
 
 Joining a sum with the comparison with 0 after it is the most delicate part. `x + y < 0` can ask the sign of the sum, `CMN x y`. But if the sum overflows, "less than" of the processor corrects the sign, and the language wants the wrapped number. So the result is `LTnoov`, "less without the overflow", which looks at the sign alone. (`LEnoov` and `GTnoov` look at the sign and at whether the result is 0.) For `==` and `!=` there is no difference. These kinds have no rule for `InvertFlags`, because none would be right: if x - y is the smallest number, y - x is the same number, and its sign does not turn. So only the flags of a sum may be read in this way, for which the order of x and y never matters. That is why `a - x*y < 0` becomes the sum of a and -(x*y).
 
@@ -103,41 +148,6 @@ In one set with the others this rule and the first one of the table would undo e
 
 What these have in common is the question to ask of a rule of your own: does it hide something that another rule looks for? Then it is late.
 
-## The least set
-
-How few rules are enough? The question has an answer, for one can leave rules out and try. The compiler was built with these alone:
-
-{{check lower-least}}
-| Part | Lines | Which |
-| --- | --: | --- |
-| general | 284 | all with a general operation or kind of block at the root, and no operation of the machine on the left side. For most operations there is one line. `Load`, `Store`, `Zero`, `Move` and the shifts have several, by type or size |
-| the test of the barrier | 1 | `(CMPW x (MOVDconst [c])) => (CMPWconst [i32(c)] x)` |
-| variables in addresses | 22 | `(ADDconst [c] (MOVDaddr ...))`, and loads and stores whose address is a `MOVDaddr` |
-| products and sums | 20 | `FMADDD` and its relatives |
-| late | 1 | the one for `ADDconst` above |
-
-For the run the second line was limited to a constant 0, since a larger constant would need its late rule too. The library, the runtime and the compiler were compiled with this set. All 116 packages with tests, of the compiler and of the library, passed them. The user interfaces and one long test of the cryptography were left out. The machine code of the running program with its runtime was 28% larger than with all rules. This was tried once, on 31 December 2026, and is not repeated by the check of this site. What the check does repeat is a part of it: it lowers a quarter of its test functions with these rules, and looks for general operations that are left.
-
-Each of the small parts is there for a reason that has nothing to do with speed:
-
-- **The test of the barrier.** The compiler has to know [[between which instructions a task must not be stopped => 5.8]]. It finds the load of the barrier's flag by going back from the branch, from each value to its only argument. A comparison of two registers has two arguments, and the compiler stops with `write barrier control value has more than one argument`.
-- **Variables in addresses.** `r.x = 1` for a variable r of the [[frame]] is a store to an address. As long as the address is a value of its own, the liveness of variables on the stack sees only that somebody takes the address of r, before anything was written to it. It has to assume a read, and stops with `bad live variable at entry`. With the address inside the store it sees a write.
-- **Products and sums.** `a + x*y` in floating point is rounded once by `FMADDD`, and twice by two instructions. The last bit can differ. Without these rules only the tests of `math` failed, which compare each bit with numbers that were worked out on arm64. If you do not need the same bits, leave the rules out.
-
-So write the general rules first, get a program running, and add the others by how often they apply.
-
-## What amd64 does otherwise
-
-[[4.17]] has the rules for the other machine. The method is the same, and `checkLower` allows the same operations. The differences come from the machine:
-
-- **The result takes the place of an operand.** `ADDQ` computes `x = x + y`. The rules do not care: `(ADDQ x y)` is a value like any other. The operation's entry says `resultInArg0`, and [the register allocator](../regalloc/walk.md) makes a copy if x is needed afterwards.
-- **An operand can be in memory.** `(ADDQ x (MOVQload p mem))` becomes `ADDQload`. The load may move only if [no store lies between](../rulesch/memory.md#a-load-inside-another-operation).
-- **Addresses have a base, a scaled index and a constant.** There are so many forms that a pass of its own, `addressing modes`, puts them together after `lower`.
-- **Flags are easily lost.** Nearly every arithmetic instruction sets them. On arm64 an instruction sets them only if it is asked to. This makes [the next chapter](flags.md) matter more there.
-- **Shifts by 64 or more.** A mask made from a comparison with 64 takes the place of the conditional selection.
-- **Floating-point comparisons** need two tests, since a NaN shows in a flag of its own.
-- **Products and sums are not joined**, for the first processors of this kind do not have the instruction. The one rule that joins them holds only if the compiler is told that the processor is newer, with `GLOSS_AMD64=v3` or more. So `a + x*y` can differ in its last bit between the two machines.
-
 ## What it costs
 
 The rounds are the cost. In {{m rulesch.lower.functions}} functions of the library the middle number of rounds in `lower` was {{m rulesch.lower.middle}}, and the largest {{m rulesch.lower.most}}. Each round tries for each value only the rules for its operation.
@@ -154,4 +164,16 @@ gloss build -a -o /dev/null -gcflags='-d=ssa/lower/dump=at,ssa/late_lower/dump=a
 The files are named after the function and the pass. Order the values of a block as you like, and match new values by their operation, arguments and constants. [Applying rules](../rulesch/driver.md#testing-your-own) says how the numbers and the order come about, if you want them too.
 
 3. Run every general operation with random numbers and with the edges: 0, -1, the smallest number, a shift by 63, 64 and 65, a NaN. A wrong rule for a shift by 64 or for a comparison without a sign passes most programs.
-4. For each improvement, one function that it fits and one that it just does not: another user, a constant one too large.
+4. For each rule, a function made from its left side, with random numbers until it fits, and one for each part of its condition that fits but for this part: another user, a constant one too large. Compare with the compiler. In real programs most rules are never met: some 2,700 functions of the library and of test programs applied 591 of the 1,483. Made functions reach all but eight. Those eight are the rules for `EQ` and `NE` with a product: `((EQ|NE) (CMPconst [0] x) yes no) => ((Z|NZ) x yes no)` stands before them and always fits first.
+
+## What amd64 does otherwise
+
+[[4.17]] has the rules for the other machine. The method is the same, and `checkLower` allows the same operations. The differences come from the machine:
+
+- **The result takes the place of an operand.** `ADDQ` computes `x = x + y`. The rules do not care: `(ADDQ x y)` is a value like any other. The operation's entry says `resultInArg0`, and [the register allocator](../regalloc/walk.md) makes a copy if x is needed afterwards.
+- **An operand can be in memory.** `(ADDQ x (MOVQload p mem))` becomes `ADDQload`. The load may move only if [no store lies between](../rulesch/memory.md#a-load-inside-another-operation).
+- **Addresses have a base, a scaled index and a constant.** There are so many forms that a pass of its own, `addressing modes`, puts them together after `lower`.
+- **Flags are easily lost.** Nearly every arithmetic instruction sets them. On arm64 an instruction sets them only if it is asked to. This makes [the next chapter](flags.md) matter more there.
+- **Shifts by 64 or more.** A mask made from a comparison with 64 takes the place of the conditional selection.
+- **Floating-point comparisons** need two tests, since a NaN shows in a flag of its own.
+- **Products and sums are not joined**, for the first processors of this kind do not have the instruction. The one rule that joins them holds only if the compiler is told that the processor is newer, with `GLOSS_AMD64=v3` or more. So `a + x*y` can differ in its last bit between the two machines.

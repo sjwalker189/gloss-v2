@@ -250,10 +250,10 @@ Constants of whole strings, lists and interfaces are not in it. The rules make t
 
 **The upper bits are 0.** On both machines an operation of 32 bits makes the upper half of its register 0. Then an instruction that does so again can go. `zeroUpper32Bits(x, 3)` says whether the upper 32 bits of the register are known to be 0. `zeroUpper48Bits` and `zeroUpper56Bits` say the same of more bits, and are only asked on amd64.
 
-All three are false at once if the type of x has a sign and less than 8 bytes. The register allocator may store such a value on the stack and load it again, with its sign. Otherwise the operation of x decides. An empty cell is false, and so is what is not in the table:
+All three are false at once if the type of x has a sign and less than 8 bytes. The register allocator may store such a value on the stack and load it again, with its sign. Otherwise the operation of x decides. An empty cell is false, and so is what is not in the table for the machine:
 
-{{check rulesch-ops zeroUpper32Bits zeroUpper48Bits zeroUpper56Bits}}
-| Operation | 32 | 48 | 56 |
+{{check rulesch-ops AMD64 zeroUpper32Bits zeroUpper48Bits zeroUpper56Bits}}
+| Operation of amd64 | 32 | 48 | 56 |
 | --- | --- | --- | --- |
 | `MOVLconst` | yes | number 0 to 65535 | number 0 to 255 |
 | `MOVQconst` | number 0 to 2^32 - 1 | number 0 to 65535 | number 0 to 255 |
@@ -266,11 +266,19 @@ All three are false at once if the type of x has a sign and less than 8 bytes. T
 | `ADDLconst` `SUBLconst` `ANDLconst` `ORLconst` `XORLconst` | yes | | |
 | `ADDLload` `SUBLload` `ANDLload` `ORLload` `XORLload` | yes | | |
 | `NEGL` `NOTL` `SHLL` `SHRL` `SARL` `SHLLconst` `SHRLconst` `SARLconst` | yes | | |
-| `REV16W` `REVW` `RBITW` `CLZW` `EXTRWconst` `MULW` `MNEGW` `MADDW` `MSUBW` `UDIVW` `DIVW` `UMODW` `RORW` `RORWconst` | yes | | |
-| `Arg`, on amd64 alone, which loads it from the stack | 4 bytes | 2 bytes | 1 byte |
+| `Arg`, which is loaded from the stack without a sign | 4 bytes | 2 bytes | 1 byte |
 | `Phi` `Select0` `Select1` | see below | see below | see below |
 
-The three last ones are true if the second argument of the function is above 0, and the function is true of every argument of x with a number one less. Phis can use each other, so there has to be an end.
+{{check rulesch-ops ARM64 zeroUpper32Bits}}
+| Operation of arm64 | 32 |
+| --- | --- |
+| `REV16W` `REVW` `RBITW` `CLZW` `EXTRWconst` `MULW` `MNEGW` `MADDW` `MSUBW` `UDIVW` `DIVW` `UMODW` `RORW` `RORWconst` | yes |
+| `Arg` | no, whatever its size: it may be loaded with its sign |
+| `Phi` `Select0` `Select1` | see below |
+
+`MOVWload` and `MOVBload` are names on both machines. On arm64 they copy the sign, and are not in its table. Neither are its loads without a sign: rules of their own drop an extension behind those.
+
+`Phi`, `Select0` and `Select1` are true if the second argument of the function is above 0, and the function is true of every argument of x with a number one less. Phis can use each other, so there has to be an end.
 
 **An order for two operands.** `x < y` and `y > x` are the same comparison. If a function has both, one instruction should serve. So the rules bring each comparison into one order, with `canonLessThan(x, y)`:
 

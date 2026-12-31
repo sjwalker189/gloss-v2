@@ -320,7 +320,7 @@ is held to is in the last column.
 | `rulesch-expands` | check | a rule with alternatives, and the rules it stands for | the second engine's reader |
 | `rulesch-gives` | check | code as it stands in rules, and its value; the machine follows, amd64 if none does | the second engine, which is held to the compiler |
 | `rulesch-kinds` | check | what an operation keeps beside its arguments, and the types a rule sees | the rule compiler's list |
-| `rulesch-ops` | check | operations, and what each of the functions named after the check does with them; an empty cell if it does not name them | the functions in the source |
+| `rulesch-ops` | check | operations, and what each of the functions named after the check does with them; an empty cell if it does not name them. `AMD64` or `ARM64` before the functions leaves out the operations of the other machine | the functions in the source |
 | `rulesch-names` | check | what the code of a rule reads by a dot | the rules: each is there, and no other |
 | `rulesch-fit` | directive | `{{rulesch-fit FUNC PASS vN RULE \| CAPTION}}`: the search for a match, step by step | the second engine |
 | `rulesch-tour` | directive | `{{rulesch-tour FUNC PASS \| CAPTION}}`: the walk round the tree of dominators, and the table over it | `gen/ruleschgraph.gl`, on the compiler's blocks |
@@ -353,6 +353,7 @@ is held to is in the last column.
 | `lower-classes` | check | the classes of the scheduler: number, name in the compiler, what is in it, why | the constants in the source, in their order |
 | `lower-facts` | check | the facts of operations that the steps of 4.18 and 4.19 ask for | the steps of the pages |
 | `lower-least` | check | the parts of the least set of lowering rules, and how many lines each has | the text of the rules; `gen/lower.gl` lowers made functions with them alone |
+| `lower-ideas` | check | ideas, a rule of arm64 for each, and `applied too` or `not applied`: what becomes of the rule if something else needs the inner value | the text of the rules, and the case `idea-N` of `running/lower/rules.txt` for row N, which the compiler's pass and the pages' rules lower |
 | `lower-left` | check | the general operations that may stay after lowering | `checkLower` in the source |
 | `lower-state` | check | the records that the steps of 4.18 and 4.19 work on, with their fields | the reader of functions, `gen/lowertext.gl`, and the steps of the pages |
 | `lower-stays` | check | the operations that `tighten` never moves | the source |
