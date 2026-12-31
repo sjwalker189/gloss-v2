@@ -1273,3 +1273,6 @@ is refused.
   `conn.Gloss_fd()`, are an error in a program. They are `pub` for the
   compiler's sake, and never were part of the library: write
   `fmt.sprint(1)`.
+- **`pub fn size` and `pub fn size_` beside a `struct Size`**, or anything
+  called `Size_` there, are an error: the two would be linked under one
+  name, and stopped the compiler. Name one of them otherwise.

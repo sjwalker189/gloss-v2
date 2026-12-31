@@ -268,7 +268,8 @@ declared: `run` does not implement `Run`. Two functions of a package,
 or two methods of a type, whose names differ only in the case of the
 first letter cannot both be declared if the lower-case one is `pub`
 (they are exported under one name); a type and a function may differ so
-(`struct Lexer`, `pub fn lexer`).
+(`struct Lexer`, `pub fn lexer`), and then nothing else is called `Lexer_`,
+nor is a second `pub` function `lexer_`.
 
 The program goes by the same names when it runs. `v.(I)`, and an arm
 of `match typeof(v)` that names an interface, ask whether the type `v`
