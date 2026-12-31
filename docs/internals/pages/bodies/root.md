@@ -14,7 +14,6 @@ It has four parts, and [the page of codes](../ref/unit-codes.md) has their bytes
 {{check bodies-facts}}
 | Fields | Of | What they are |
 | --- | --- | --- |
-| `alone` | an object | whether its declaration declares nothing else, as `var a, b: int` does |
 | `path`, `files`, `exports`, `cgo` | the package | its import path; its files with, for each, the names of its `export fn`; the comment lines that begin with `#cgo_` |
 | `order` | the package | its variables with initial values, [in the order in which they are set](../stmts/order.md): each has `vars` and a `value` |
 | `inits` | the package | its functions `init`, in the order of the source |
@@ -116,7 +115,7 @@ said(p, o):
     name <- ""
     std <- false
     for m in o.marks:
-        if o is not Method and o.alone
+        if o is not Method
                 and m.name in
                 ["linkname",
                     "linknamestd"]:
@@ -129,7 +128,7 @@ said(p, o):
         linkname: name, std: std)
 ```
 
-This stands not in the root but with each function, in the [[section]] of objects behind the type. `@linkname("runtime.x")` gives the function another [[symbol]]. Without a text it is the usual one, which then can be used from elsewhere. [[3.17]] says what this is for. On a method both attributes do nothing, and neither do they for a declaration of several variables. The flags are the bits of [the table of attributes](../ref/unit-codes.md#attributes-as-bits), joined with `or`. They must not be added: `@nosplit` is 40 and `@nocheckptr` 32, and both together are 40.
+This stands not in the root but with each function, in the [[section]] of objects behind the type. `@linkname("runtime.x")` gives the function another [[symbol]]. Without a text it is the usual one, which then can be used from elsewhere. [[3.17]] says what this is for. On a method both attributes do nothing. The flags are the bits of [the table of attributes](../ref/unit-codes.md#attributes-as-bits), joined with `or`. They must not be added: `@nosplit` is 40 and `@nocheckptr` 32, and both together are 40.
 
 ## Pragmas
 

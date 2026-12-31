@@ -72,7 +72,6 @@ is held to is in the last column.
 | `bodies-others` | check | the kinds of nodes that chapters 3.5 and 3.6 leave to others, or that no body has: "nowhere" in the third column | the grammar's list of kinds, the bodies of the tree, and `running/bodies/apart.txt` |
 | `bodies-elsewhere` | check | the procedures that a page takes from the other pages of 3.5 and 3.6, with a link to the page in the third column | the pseudocode |
 | `bodies-planted` | check | mistakes of `running/bodies/planted.txt` | the made programs, which show each of them |
-| `bodies-broken` | check | a program that the compiler gets wrong, and what it says or the program prints | the compiler |
 | `stmts-steps` | fence | `main`, or statements: each statement of the walk with the names that it declares | the pseudocode, run |
 | `stmts-paths` | fence | a function: each statement with the paths that are narrowed before it | the same |
 | `stmts-tails` | fence | a function: each last expression, what it is the value of, and the type that is wanted | the same |

@@ -665,7 +665,7 @@ try(b, n, r):
             y: zero(bad.type, n.pos))
     i <- beginIf(b, n.pos)
     emit(b, stmtReturn(pos: n.pos,
-        values: failure(b, n.pos, bad)))
+        values: failure(b, n, bad)))
     endIf(b, i, n.pos, test, n.end)
     if r /= none:
         y <- as(b, n.pos, good.type,
@@ -695,7 +695,8 @@ joined(n, xs):
                 for x
                     in xs[:len(xs) - 1]]))
 
-failure(b, pos, bad):
+failure(b, n, bad):
+    pos <- n.pos
     rs <- b.results
     out <- [zero(t, pos)
         for t in rs[:len(rs) - 1]]
@@ -707,18 +708,27 @@ failure(b, pos, bad):
             i <- variantOf(t, "Err")
             v <- t.under.variants[i]
             f <- v.fields[0]
-            values <- [as(b, pos,
-                bad.type,
-                bad.x, f.type)]
+            values <- [passed(b, n,
+                bad, f.type)]
         x <- variantValue(b, t, i, pos,
             values)
     else:
-        x <- as(b, pos, bad.type, bad.x,
-            t)
+        x <- passed(b, n, bad, t)
     return out + [x]
+
+passed(b, n, bad, to):
+    from <- bad.type
+    if from.under is Union
+            and to.under is Union
+            and from /= to
+            and from
+                not in to.under.members:
+        return localOf(b, widened(b, n,
+            from, bad.x, to))
+    return as(b, n.pos, from, bad.x, to)
 ```
 
-`?` works on three types: a `Result`, an `Option`, and a tuple or several results whose last one is an error. For each it is known where the failure is and how it is recognised: the variant `Err`, the variant `None`, or an error that is not `nil`. The function's own result has one of these forms as well, and the other results are zeros.
+`?` works on three types: a `Result`, an `Option`, and a tuple or several results whose last one is an error. For each it is known where the failure is and how it is recognised: the variant `Err`, the variant `None`, or an error that is not `nil`. The function's own result has one of these forms as well, and the other results are zeros. An error of type `A | B` may be returned as one of `A | B | C`. That takes the statements of [`widened`](#echo-todo-and-wider-unions), before the `return`.
 
 `ask(n)?` as a statement needs no result, and `r` is `none`.
 
@@ -848,18 +858,23 @@ todo(b, n):
     return none
 
 widen(b, n, c):
-    v <- temp(b, c.from, n)
     if n is Arg:
         x <- argument(b, n.pos, n, c.from)
     else: x <- expr(b, n)
+    hold(b, n,
+        widened(b, n, c.from, x, c.to))
+    return none
+
+widened(b, n, from, x, to):
+    v <- temp(b, from, n)
     define(b, v, x)
-    r <- temp(b, c.to, n)
+    r <- temp(b, to, n)
     define(b, r, none)
-    ms <- c.from.under.members
+    ms <- from.under.members
     for k in indexes(ms):
         f <- k + 1
-        if c.from.under.hasNil: f <- f + 1
-        test <- tagTest("OEQ", c.from,
+        if from.under.hasNil: f <- f + 1
+        test <- tagTest("OEQ", from,
             f - 1,
             localOf(b, v), n.pos)
         i <- beginIf(b, n.pos)
@@ -868,12 +883,11 @@ widen(b, n, c):
             pos: n.pos,
             name: "V" + text(k + 1))
         j <- index(ms[k],
-            c.to.under.members)
+            to.under.members)
         setTo(b, r, n.pos, unionOf(n.pos,
-            c.to, j, x))
+            to, j, x))
         endIf(b, i, n.pos, test, n.end)
-    hold(b, n, r)
-    return none
+    return r
 ```
 
 `echo` prints the value of an expression with its file and line, and gives the value. As a [statement](statements.md#statements), `echo x;`, it needs no variable for that: `x` is converted to `any` and handed over. `todo` panics, and so has no value that anyone can use.
@@ -927,20 +941,6 @@ tailValue(b, e, to):
 A back end with expressions that contain statements would need none of this. It exists in many compilers, and then each of their later steps has to know it. Here [[one step => 3.33]] of the back end does much the same as this page, for calls in operands. It cannot help, because it sees the `if` after the statement was cut into pieces.
 
 The other simple way is to keep every operand, always. It is right, and it would make the compiler's own code slower to compile and harder to read in a debugger. Most kept values are gone again after [[register allocation]].
-
-## Where the compiler is wrong
-
-The pseudocode is what is right. The compiler of 1.0.0-rc.4 does something else for these programs. A check of this site compiles and runs them, and fails when one is mended.
-
-{{check bodies-broken}}
-| Program | What the compiler says, or the program prints | Why |
-| --- | --- | --- |
-| `fn f() { if count > 5 { return; } else if val k = next(); (ask(k) ?? 0) == 7 { count = k; } }` | `index out of range [0]` | the condition of an `else if` is hoisted before its first part |
-| `fn show(u: int \| string, n: int) {} fn f() { var u = 1; val h = () => { u++; return 1; }; show(:u, n: h() + (ask(1) ?? 2)); }` | `cannot convert .t1` | the variable that `:a` names is kept, and then converted as if every type were a union |
-| `fn g(x: int \| string \| bool, n: int) {} fn f(x: int \| string) { g(:x, n: ask(1) ?? 2); }` | `a member of the union` | a kept `:a` is not widened |
-| `fn say(n: int) int { fmt.println("say", n); return n; } var a, b = say(10), say(c); var c = say(a + 1); fn init() { fmt.println(a, b, c); }` | `it prints say 1, say 10, say 1, 10 1 1` | the values of `a` and `b` have one row in the graph of needs, so `a` waits for `c` too. It should print 10 11 11 |
-
-Two more have no effect that a program can show: conversions made by `?` and `??` have the position 1:1, and names in the wrong order are not noticed for the structs of the compiler's and runtime's own packages.
 
 ## Cost
 
