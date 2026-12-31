@@ -25,16 +25,16 @@ own abi 1 args [n0:t20:i0] results [n1:t9:i0]
 names [s0]
 values s0 [v6]
 kept [v10]
-block b1 Ret (+2:89:40) entry on [v14] from [] to []
+block b1 Ret (+2:97:40) entry on [v14] from [] to []
   v1 = InitMem t17 (?)
-  v6 = Arg t20 {n0} (-2:89:4)
+  v6 = Arg t20 {n0} (-2:97:4)
   v10 = Const64 t9 [1] (?)
-  v8 = NilCheck t20 v6 v1 (+2:89:50)
-  v9 = Dereference t21 v8 v1 (2:89:40)
-  v11 = StaticLECall t22 {c0} [32] v9 v10 v1 (2:89:40)
-  v12 = SelectN t17 [1] v11 (2:89:40)
-  v13 = SelectN t9 v11 (2:89:40)
-  v14 = MakeResult t22 v13 v12 (2:89:40)
+  v8 = NilCheck t20 v6 v1 (+2:97:50)
+  v9 = Dereference t21 v8 v1 (2:97:40)
+  v11 = StaticLECall t22 {c0} [32] v9 v10 v1 (2:97:40)
+  v12 = SelectN t17 [1] v11 (2:97:40)
+  v13 = SelectN t9 v11 (2:97:40)
+  v14 = MakeResult t22 v13 v12 (2:97:40)
 end
 ```
 
@@ -99,7 +99,7 @@ cd docs/internals
 gloss run ./gen -page parts/aggregates
 ```
 
-It compiles the package `ssa` with two more files, writes the functions of five programs and of `std.json` for both machines, before and after ten passes, and compares what the steps of the pages make. With `PARTS_ASK=file` the same compiler reads functions **from** a file, runs the pass that each one's first line names, and writes the result. So you can ask it about functions that no source gives you: a parameter at an odd offset, a phi with itself as an argument. A file may be written by hand, and `docs/internals/data/parts-cases.txt` has some of these.
+It compiles the package `ssa` with two more files, writes the functions of five programs and of `std.json` for both machines, before and after ten passes, and compares what the steps of the pages make. With `PARTS_ASK=file` the same compiler reads functions **from** a file, runs the pass that each one's first line names, and writes the result. So you can ask it about functions that no source gives you: a parameter at an odd offset, a phi with itself as an argument. A file may be written by hand, and `docs/internals/running/parts-cases.txt` has some of these.
 
 1. Write the reader and the writer first. Read each function and write it again: the same bytes must come out.
 2. Test [the comparison](#when-two-functions-are-equal) with changed functions: another number, two arguments exchanged, a value moved to another block, one way in taken for another. Each must be said. Then renumber all values, and nothing may be said.

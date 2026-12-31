@@ -475,7 +475,7 @@ Nothing, for a long time. A missing barrier loses an object only if the collecto
 
 - **Asking the new contents only.** The old pointer is the half that is forgotten most often. `r.a = nil` needs a barrier.
 - **Asking `isZero` with another memory**, such as the last one of the block. The object is no longer zero there, or not yet.
-- **Leaving out the old contents where the address is read-only or nil.** It would be right, and the compiler does not do it: `record` asks `isZero` and no more. The store faults anyway.
+- **Leaving out the old contents where the address is read-only or nil.** It would do no harm, for such a store faults. But the compiler loads them: `record` asks `isZero` and no more.
 
 ## Cost, and what to leave out
 

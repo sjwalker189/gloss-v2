@@ -419,18 +419,16 @@ words(t):
 
 The results of the function go the same way. A result on the stack is written to its own variable, `{~r0}`. A named result that lives in memory is there already.
 
-A string among the results gives the words `*uint8` and `int`. A list gives `*uint8` as well, whatever its elements are, and an interface two pointers without a type. This matters for a call: whoever makes the types of its results otherwise gets another text in the dump, and no other code.
+A string among the results gives the words `*uint8` and `int`. A list gives `*uint8` as well, whatever its elements are, and an interface two pointers without a type.
 
 ## An example
 
-`givesMixed(m: *Mixed, o: Odd)` calls `takesMixed(*m, o, Nothing())`. `Mixed` has a string, an `i32` and an `f32`; `Odd` has two bytes with an array of nothing between them.
+`givesMixed(m: *Mixed, o: Odd)`, in the figure at the top, calls `takesMixed(*m, o, Nothing())`. `Mixed` has a string, an `i32` and an `f32`; `Odd` has two bytes with an array of nothing between them.
 
 1. `m` is one word, and `v7` becomes `ArgIntReg {m+0} [0]`.
 2. `o` has three pieces. The first is in register `i1`. The second has no size and is `Empty`, and `at` stays. The third is in `i2`, at offset 8: the array of nothing is one of `int`, and its alignment has moved the offset. `v8` is now `StructMake v21 v22 v23`.
 3. The call has 3 + 1 words from `v12`, a load that was taken apart before, two from `v8`, and none from the empty struct. `f32` goes into `f0`, and still it stands between the others. The list has the order of the pieces, and `v.sym` knows which register each is for.
 4. `v12`, `v8` and `v10` had one use each. `v10` is gone. The others are used by their selections until the rules have run.
-
-The dump shows many dead values, such as `v20 = OffPtr <*Odd> [0] v18`: the addresses that nobody needed.
 
 With an array the place is on the stack:
 
