@@ -2,7 +2,7 @@ title: Does it outlive the function
 tab: The graph
 chapter: 3.31
 place: 1
-need: Required. The runtime does not compile without it, since it forbids allocations in many of its files.
+need: Required. The runtime does not compile without it, since many of its packages allow no variable and no closure on the heap.
 search: Escape analysis in the Gloss compiler, the problem and the graph. Which variables and allocations may stay in the frame and which go to the heap. Locations, edges weighted by dereferences, the four marks, the holes that values flow into, and the order in which a group of functions is analysed.
 
 {{escape-graph loopTwo in running/escape.gl | The graph of `for i in n { var p = keptInt; for j in n { var x = i + j; p = &x; } t += *p; }` with the results. `p = &x` lets the address of `x` flow into `p`. `x` is declared one loop deeper than `p`, so it goes to the heap. A number in brackets is a location without a name, here what each loop runs over.}}
