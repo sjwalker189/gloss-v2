@@ -244,7 +244,7 @@ behind(a):
     return a
 ```
 
-`behind` goes through several in a row, if a checked pointer was checked again.
+`behind` goes through several in a row, if a checked pointer was checked again. `unlink` is done for all blocks before the first `dropAnchors`, because a value may name one of another block, whose argument has to be there still.
 
 ## Why no more is done
 
