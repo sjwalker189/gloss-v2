@@ -137,12 +137,15 @@ A term is explained in full where it first appears. This page has a short defini
 | method wrapper | wrapper | 3.22 | A small function the compiler makes to call a method with another form of receiver. |
 | strongly connected component | SCC | 3.23 | A set of functions that can all reach one another by calls. |
 | call graph | | 3.23 | Which function calls which. |
+| strongly connected group | | 3.23 | Functions of which each can reach every other by calls. They are analysed together. |
 | devirtualization | | 3.24 | Turning a call through an interface into a direct one, where the type behind it is known. |
 | inlining | | 3.25 | Copying the body of a function to the place of a call. |
 | budget | inlining cost | 3.25 | The most that a function may cost and still be inlined, counted in nodes of its tree. |
 | profile | PGO | 3.27 | Counts from a run of the program that tell the compiler which calls are frequent. |
 | escape analysis | | 3.31 | Finding which variables may be used after their function has returned, and so cannot stay on its stack. |
 | to escape | escapes | 3.31 | Said of a value that has to live on the heap because something may refer to it after its function is gone. |
+| location | | 3.31 | In escape analysis: a variable, an allocation or a value on the way, as a place that values flow into. |
+| parameter's summary | escape note | 3.31 | What a function does with a parameter, in a few bytes: whether it reaches the heap or a result, and after how many dereferences. Callers read it in place of the body. |
 | order | | 3.33 | The step that gives temporaries to everything with an effect, so that later steps cannot change what happens first. |
 | walk | | 3.34 | The step that replaces the constructs of the language by plain operations and calls of the runtime. |
 | write barrier | | 8.18 | Code around the store of a pointer that tells the collector about it while marking is going on. |

@@ -345,6 +345,16 @@ is held to is in the last column.
 | `build-state` | check | the names that the steps share, by the first column | the names that the reader of the steps knows |
 | `build-words` | check | the words of a tree in text form | `running/build/tree.gl`, which writes them |
 | `buildtree` | stage | `{{dump buildtree FUNC}}`: the tree that SSA is built of, in the form of build/text | `running/build/record.gl`, which is the compiler with that one addition |
+| `callorder-lists` | check | the fields of a node that hold other nodes, in their order | `running/escape/tree.gl`, which writes them |
+| `callorder-words` | check | the words that a line of callorder/text can have | `running/escape/tree.gl`, which writes them |
+| `escape-graph` | directive | `{{escape-graph FUNC [in FILE] \| CAPTION}}`: the locations of a function with what flows into each, and what is known of each at the end | the steps of the pages, whose result is compared with the compiler's |
+| `escape-limits` | check | a limit by its name in the compiler, what it is, and what it is with `-smallframes` | the source |
+| `escape-marks` | check | the marks of a location, by the first column | the source |
+| `escape-says` | check | a function `fn f(...)`, and the lines that `-m` writes of it | the compiler |
+| `escape-messages` | stage | `{{dump escape-messages [WORDS]}}`: the lines of `-m`; with WORDS those that have one of them | the compiler |
+| `escape-once` | stage | `{{dump escape-once FUNC...}}`: which variables of these functions are set once, and what is known of their values | the compiler |
+| `escape-order` | stage | `{{dump escape-order}}`: the groups of the call graph, in their order | the compiler |
+| `escape-tree` | stage | `{{dump escape-tree STEP FUNC}}`: a function in the form of callorder/text, where STEP is `loops`, `turned`, `escape` or `after`. `STEP types` has the types, the places and the functions of other packages | `running/escape/record.gl`, which is the compiler with that one addition |
 | `phis-kinds` | check | a pass, and the changes of blocks that it asks for, in their order | the source |
 | `phis-shapes` | check | the shapes of blocks in which other phis can be repaired, as conditions in words | the steps of the page, on the made functions of `running/phis-cases.txt` |
 | `phis-words` | check | the operations of a list; `poor`, `nomark` or `divides` says which | the source |
