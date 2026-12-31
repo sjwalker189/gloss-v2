@@ -19,9 +19,21 @@ The [page before](enums.md) lays out one enum that is known to the last field. T
 | `enum Two<A, B> { Fst(a: A), Snd(b: B) }` | `A` `B` | `variant,1` `variant,2` |
 | `enum Ref<T> { Here(p: *T), Name(s: string, n: int) }` | `rawptr` `string` `u64` | `variant,1` `variant,2,3` |
 
-A type parameter asks for a slot of its own type, and is equal only to itself. So a `Two<int, int>` has two slots of a word, though `enum Num { Fst(a: int), Snd(b: int) }` has one. It looks like waste, and it has to be so. The code of a generic function is [[compiled once for several instances => 3.21]] or once in general form and then filled in. In both cases a `match` on `Two<A, B>` was translated when `A` and `B` were not known, with the slots 1 and 2. If the instances were laid out anew, a function that knows it has a `Two<int, int>` would look elsewhere than the generic one that built it.
+A type parameter that may be several types asks for a slot of its own type, and is equal only to itself. So a `Two<int, int>` has two slots of a word, though `enum Num { Fst(a: int), Snd(b: int) }` has one. It looks like waste, and it has to be so. The code of a generic function is [[compiled once for several instances => 3.21]] or once in general form and then filled in. In both cases a `match` on `Two<A, B>` was translated when `A` and `B` were not known, with the slots 1 and 2. If the instances were laid out anew, a function that knows it has a `Two<int, int>` would look elsewhere than the generic one that built it.
 
-`Result<T, E>` is such an enum: `Ok` in slot 1 and `Err` in slot 2, even for a `Result<string, string>`.
+If the constraint is one type, there is nothing open. `under(T)` is what this type stands for, and `slotTypes` goes on with that. The value can share a slot, and a string can be taken apart:
+
+{{check unitsite-slots}}
+| Declared | Slots | Notes of the variants |
+| --- | --- | --- |
+| `enum E<T *int> { A(p: T), B(q: *int) }` | `rawptr` | `variant,1` `variant,1` |
+| `struct P { x: i32 } enum E<T P> { A(p: T), B(q: P) }` | `{x: i32}` | `variant,1` `variant,1` |
+| `enum E<T string> { A(p: T), B(q: *int, n: int) }` | `rawptr` `u64` | `variant,1+2` `variant,1,2` |
+| `enum E<T ~string> { A(p: T), B(q: *int, n: int) }` | `T` `rawptr` `u64` | `variant,1` `variant,2,3` |
+
+With a `~` the constraint is an interface with a list of types, and the parameter has its own slot again.
+
+`Result<T, E>` has no constraints: `Ok` in slot 1 and `Err` in slot 2, even for a `Result<string, string>`.
 
 **For the writer it means:** ask for the layout of the declaration, never for that of the instance, and replace the types of the slots. If your compiler has the variants of `Two<int, int>` at hand as an enum of its own, it is easy to call `layOut` on that by mistake. All tests with one type parameter still pass.
 
@@ -64,7 +76,9 @@ If `nil` is written among the members, `int | nil`, its field comes first, whate
 
 The tag is the number of the field, counted from 0 after the tag. It has the [size of an enum's](enums.md), one byte up to 256 fields. If the value is a string, the tag of the first union in the table is 1, and `V1` holds zeros. Nothing is shared, so an `i64 | string` has 32 bytes where the enum would have 32 as well, but one with ten members has the sum of ten. This is the older of the two layouts, and unions are short. If you design your own, one layout for both is less work.
 
-The names are the same in every package, and so are the fields' packages: they belong to `builtin`. Two packages that each write `i64 | string` mean one type, and a struct type is identical to another only if the names that are not exported come from the same package.
+The names are the same in every package, and so are the fields' packages: they belong to `builtin`. The note of a member is `gloss:"variant` *without the closing quote*. The compiler writes it so, and all readers look only at how it begins.
+
+Two packages that each write `i64 | string` mean one type, and a struct type is identical to another only if the names that are not exported come from the same package.
 
 The members keep the order in which they were written, and that is why `string | i64` and `i64 | string` are [two types](../relations/identical.md). The checker lets a value of one be assigned to the other, and the back end then gets a conversion that tests the tag and builds the value anew.
 

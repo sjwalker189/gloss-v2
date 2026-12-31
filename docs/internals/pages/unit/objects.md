@@ -50,7 +50,7 @@ objectNumber(o):
     return e.number
 ```
 
-**The arguments come before the object.** `typeNumber` for each argument may begin elements, and they are begun before the object is. The object's number is entered before `writeObj` is called: a type whose method has the type as its parameter comes back here, and gets the number.
+**The arguments come before the object.** `typeNumber` for each argument may begin elements, and they are begun before the object is. The object's number is entered before `writeObj` is called: a type whose method has the type as its parameter comes back here, and gets the number. The key is the object's record. An instance has the `obj` of its generic type, so all instances lead to one object.
 
 The owner is new for each object. In `writeObject`, on the other hand, the arguments belong to the *user*: `List<T>` in a function `f<T>` is a use of `List` with a derived argument of `f`. The writer switches from one owner to the other in the middle of a type, which is why the owner is a field of the element and not a global variable.
 

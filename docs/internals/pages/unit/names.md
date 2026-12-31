@@ -16,9 +16,23 @@ place: 3
 
 The format is Go's, and in Go a name can be used from outside if it begins with a capital letter. Gloss has the word `pub`, and small letters for functions. The back end, reflection and the linker look at the letter. So the compiler writes the names of what is `pub` with a capital, and the importer turns them back.
 
-Go has no default values, no `opaque` and no static functions either. For these the package gets additional objects whose names say what they are about. [Reference R.8](../ref/carriers.md) has the table of all of them, with samples. This page has the rules by which they are made.
+Go has no default values, no `opaque` and no static functions either. For these the package gets additional objects whose names say what they are about. [Reference R.8](../ref/carriers.md) has the table of all of them, with samples. This page has the rules by which they are made. [At the end of the page](#seen-from-another-package) is what comes of them in the package that imports.
 
 ## The spelling
+
+Words that this page takes from elsewhere:
+
+{{check unitsite-words}}
+| Word | What it gives | Where |
+| --- | --- | --- |
+| `starts(s, t)`, `join(l, s)`, `upper(s)`, `lower(s)` | whether `s` begins with `t`; the texts with `s` between them; in capitals; in small letters | |
+| `sorted(m)` | the values of a map, sorted by key as bytes | |
+| `isBase(p)`, `isCore(p)`, `isGoNamed(p)`, `isLegacy(p)`, `isRuntime(p)` | what the path of a package says. `isCore` is true for `gloss/prelude` and `internal/core` and for no other | [R.6](../ref/path-rules.md) |
+| `hasTypeParams(t)`, `isUntyped(t)` | whether a type parameter is in it; whether it is the type of an untyped constant | [[2.4]], [[2.3]] |
+| `exact(f, s)` | a constant from its form and its text | [[2.9]] |
+| `asKind(v, t)` | the constant in the form of the type `t`: for a float type a whole number becomes the fraction n/1, for a whole type a fraction n/1 becomes the whole number. All else stays | [[2.9]] |
+| `typeOfValue(v)` | the type of a constant by its form alone: `bool`, `string`, `f64` for all that is not a whole number, and for a whole one `uint`, or `int` if it is negative | |
+| `memberFor(u, t, v)` | the member of the union `u` that a constant `v` of the type `t` becomes, or none | [2.9](../consts/taking.md#which-member-of-a-union) |
 
 ```pseudo | Names of fields and of methods. main and init keep theirs, since the runtime calls them by it.
 capital(name, pub):
@@ -56,7 +70,7 @@ packageOf(m):
     return m.pkg
 ```
 
-Three things follow. A name that begins with `_` or with a letter outside `a` to `z`, such as `_id` or `été`, stays as it is, and so its first letter does not say that it is `pub`. Something else has to. A field says it in its [note](turning.md#fields-and-signatures), and an object in a constant `GlossPub_`. A method is written with the package `builtin` instead of its own, `packageOf`. The back end takes a name without a capital for one of its package only, so `_put` of `kit` would not be the `_put` that a type of another package has. With `builtin` it is one name in all packages. A method that is written with a capital, `fn String(self)`, gets a `~` behind the name, except in packages whose names are [as in Go](../ref/path-rules.md). Without the mark `String` and `string` would be the same method. And in packages of the base layer names are not changed.
+Three things follow. A name that begins with `_` or with a letter outside `a` to `z`, such as `_id` or `été`, stays as it is, and so its first letter does not say that it is `pub`. Something else has to. A field says it in its [note](turning.md#fields-and-signatures), and an object in a constant `GlossPub_`. A method is written with the package `builtin` instead of its own, `packageOf`. The back end takes a name without a capital for one of its package only, so `_put` of `kit` would not be the `_put` that a type of another package has. With `builtin` it is one name in all packages. A method that is written with a capital, `fn String(self)`, gets a `~` behind the name, except in packages whose names are [as in Go](../ref/path-rules.md). Without the mark `String` and `string` would be the same method. And in packages of the base layer the names of *methods* are not changed. Those of functions, variables and fields get their capital there too.
 
 ```pseudo | Names of objects: of methods written as functions, of types, and of all others.
 locals <- []
@@ -78,7 +92,7 @@ nameOf(o):
                     + size(locals)
         return o.name
     n <- capital(o.name, o.pub)
-    if n /= o.name and isType(n):
+    if isType(n):
         return n + "_"
     return n
 
@@ -253,17 +267,19 @@ carriedType(d, t):
         return t
     own <- d.typ
     if d.value /= none:
-        own <- memberFor(under(t),
-                d.typ, d.value)
+        own <- typeOfValue(d.value)
+        if under(t) is Union:
+            own <- memberFor(under(t),
+                    d.typ, d.value)
     if isUntyped(own)
             or hasTypeParams(own):
         return none
     return own
 ```
 
-`asKind` gives the constant the form that belongs to the type: the `1` of `x: f64 = 1` becomes a float, as [[2.9]] has it.
+`asKind` gives the constant the form that belongs to the type: the `1` of `x: f64 = 1` becomes a fraction, as [[2.9]] has it.
 
-A default whose type has a type parameter cannot be a constant of this type, since the constant is no part of the generic object. `carriedType` then uses the type of the expression itself, and for a literal the type of the union in a constraint that it would become, `memberFor`. If that type is open too, nothing is written, and the parameter has to be given.
+A default whose type has a type parameter cannot be a constant of this type, since the constant is no part of the generic object. `carriedType` then looks for a type without one. For an expression that is not constant it is the expression's own. For a constant it is that of the value: `a: T = 1` with `<T ~int>` is written as a `uint`, and `-1` as an `int`. If the parameter's type is a union, `T | u8`, it is the member that the constant becomes. If the type that was found is open too, as for `a: T | string = 1` with `<T ~int>`, nothing is written. Then a call in another package has to give the parameter, though one in the same package need not.
 
 `GlossDefaultZero_` is for the default `T()`, the zero value of a type parameter. There is no value to give along: the caller's compiler knows what `T` is, and writes its zero value.
 
@@ -273,6 +289,8 @@ A default whose type has a type parameter cannot be a constant of this type, sin
 | `pub fn f(max_width: int = 80) {}` | `GlossDefault_F·max_width = 80` `F` |
 | `pub fn f(l: List<int> = [1]) {}` | `GlossDefault_F_l` `F` |
 | `pub fn f(n: ?int = None) {}` | `GlossDefault_F_n` `F` |
+| `pub fn f<T ~int>(a: T = 1) {}` | `GlossDefault_F_a = 1` `F` |
+| `pub fn f<T>(a: T \| u8 = 1) {}` | `GlossDefault_F_a = 1` `F` |
 | `pub fn f<T>(a: T = T()) {}` | `GlossDefaultZero_F_a = true` `F` |
 | `pub struct S { pub size: int = 4 }` | `GlossFieldDefault_S_size = 4` `S` |
 | `pub enum E { A, @default B }` | `E` `GlossTypeDefault_E = 1` |

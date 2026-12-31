@@ -46,12 +46,21 @@ The pseudocode of chapters 3.2 to 3.4 is one program, and the site's check runs 
 | `TypeBasic`, `Unit`, `F64` | a word with a capital letter stands for itself: a kind, a code, a section of the file |
 | `a, b <- f(x)` | `f` returns two values |
 | `l[2:]`, `s[:4]` | a part of a list or of a text, from the place 2 or up to the place 4; a place behind the end means the end |
-| `x in l`, `k in m` | whether the list has it; whether the map has the key. `m[k]` is `none` if it has not |
+| `x in l`, `k in m` | whether the list has it; whether the map has the key. `m[k]` is `none` if it has not. A record is the same key only as itself: another record with the same contents is not found |
 | `'gloss:"enum"'` | a text in which `"` is a character like others |
 | `next`, `stop "why"` | goes to the next turn of the loop; gives up with a message |
 | `-1 + 1` | numbers without limits |
 
-What stands at the margin with `<-` is a variable for the whole run. Words that no page of the three chapters defines are [listed on the last one](turning.md#words-from-elsewhere).
+What stands at the margin with `<-` is a variable for the whole run. Words that the three chapters do not define are in a table on the page that needs them first. These are the ones for the layout:
+
+{{check unitsite-words}}
+| Word | What it gives | Where |
+| --- | --- | --- |
+| `size(l)`, `upTo(n)`, `larger(a, b)` | how many; the numbers from 0 to `n - 1`; the larger number | |
+| `basic(K)` | the one record of a basic type: `basic(U8)` is the same each time | [[2.1]] |
+| `void()` | the one record of the type `void`, a struct without fields. A `Struct()` made in the pseudocode is another record | [[2.1]] |
+| `under(t)` | the type under `t`: what a declared type stands for, and what an alias does. For a type parameter it is that of its constraint | [named types](../types/named.md) |
+| `identical(a, b)`, `isComparable(t)` | whether two types are one; whether `t` has `==` | [[2.3]] |
 
 ## What a value needs
 
@@ -182,12 +191,16 @@ A boxed variant needs one slot, a `rawptr`, for the address of its values. The v
 | Declared | Slots | Notes of the variants |
 | --- | --- | --- |
 | `enum Expr { Num(n: i64), Add(a: Expr, b: Expr) }` | `u64` `rawptr` | `variant,1` `variant,*2` |
-| `enum Tree { Leaf(l: List<int>), Fork(a: Tree, b: Tree) }` | `List<int>` `rawptr` | `variant,1` `variant,*2` `_noeq` |
 | `enum Path { End, Step(s: string, rest: Path) }` | `rawptr` | `variant` `variant,*1` |
 
 A boxed variant counts as one address and no word. That is why `Num(s: string)` beside a boxed variant still stays whole.
 
-**The field that forbids `==`.** A struct can be compared if all of its fields can. A `Tree` cannot be compared, because a `Leaf` has a list and lists have no `==`. The struct has a slot of the type `List<int>`, so here the back end would see it by itself. But if the list is in a boxed variant, the struct has only its address, and addresses can be compared. The struct would then pass for comparable, for example as the key of a map behind an `any`, and two equal trees would be different keys. So if an enum has a boxed variant and [no `==`](../relations/comparable.md), it gets a field `_noeq` in front of the tag. Its type is an array of no functions: it has no size, and functions cannot be compared.
+**The field that forbids `==`.** A struct can be compared if all of its fields can. The `Tree` in the table below cannot be compared, because a `Leaf` has a list and lists have no `==`. The struct has a slot of the type `List<int>`, so here the back end would see it by itself. But if the list is in a boxed variant, the struct has only its address, and addresses can be compared. The struct would then pass for comparable, for example as the key of a map behind an `any`, and two equal trees would be different keys. So if an enum has a boxed variant and [no `==`](../relations/comparable.md), it gets a field `_noeq` in front of the tag. Its type is an array of no functions: it has no size, and functions cannot be compared.
+
+{{check unitsite-slots}}
+| Declared | Slots | Notes of the variants |
+| --- | --- | --- |
+| `enum Tree { Leaf(l: List<int>), Fork(a: Tree, b: Tree) }` | `List<int>` `rawptr` | `variant,1` `variant,*2` `_noeq` |
 
 ## The struct
 

@@ -1,6 +1,6 @@
 title: Turning export data back into types
 tab: Turning types back
-search: How the importer of the Gloss compiler reads types and objects from export data, turns the structs of enums, unions and tuples back, restores names, defaults and private marks, and why a type is registered before its fields are read; with the words that the pseudocode takes from other chapters.
+search: How the importer of the Gloss compiler reads types and objects from export data, turns the structs of enums, unions and tuples back, restores names, defaults and private marks, and why a type is registered before its fields are read.
 need: Required, with the page before.
 chapter: 3.4
 place: 2
@@ -107,13 +107,23 @@ constants(t, targs):
 
 A type is asked for by a use, a bool and a number. For a derived type the number is a place in the dictionary of the object that is being read, `r.dict`, and that has the number of the element.
 
-**An element is read once.** `made` has the types of a file. For derived types this is allowed too, because an element of a derived type belongs to one object only. The value is set by `made[n] ?? t`: while the type was read, a circle through a declared type may have come here a second time and entered one, and the first stays.
+**An element is read once.** `made` has the types of a file. For derived types this is allowed too, because an element of a derived type belongs to one object only. The value is set by `made[n] ?? t`: while the type was read, a circle through a declared type may have come here a second time and entered one, and the first stays. The other is the same type, so nothing depends on which.
 
 **Each code is the reverse of its writer**, and the fields are read in the order in which they stand. In a language that does not say in which order arguments are computed, take each into a variable: `Map` has the key first, then the element.
 
 **A use of a generic type** gives an [[instance]], which `instantiate` makes [[as it does in the checker => 2.4]]. The arguments for const parameters come as arrays, `Array<M, 4>`, and `constants` makes numbers of them where the *declaration* has a const parameter. The compiler looks at the declaration and not at the mark, because a program can give an array as an ordinary argument.
 
 A constraint's list of types, the code 10, is read as an interface with `terms`, and [the interface around it](#fields-and-signatures) takes them over.
+
+These words come from elsewhere, beside those of the pages before:
+
+{{check unitsite-words}}
+| Word | What it gives | Where |
+| --- | --- | --- |
+| `wordsOf(s)`, `cutAtLast(s, t)`, `splitAt(s, t)` | cut at white space; a list of the two texts before and after the last `t`; all pieces | |
+| `keys(m)` | the keys of a map, sorted as bytes | |
+| `instantiate(t, l)` | the instance of a generic type | [[2.4]] |
+| `valueText(v)`, `wholeNumber(v)` | the text or the number that a constant is | [[2.9]] |
 
 ## Structs that are none
 
@@ -179,7 +189,8 @@ fields(r):
         tag <- stringOf(r)
         within <- boolOf(r)
         pub <- isCapital(name)
-                or starts(tag, 'gloss:"pub')
+                or starts(tag,
+                'gloss:"pub')
         shown <- name
         if pub and not isGoNamed(p.path)
                 and not starts(tag,
@@ -258,9 +269,11 @@ bare(name):
 
 A field with a capital letter is `pub`, and gets a small letter back. One that can have no capital, `_id`, has a note that begins with `gloss:"pub`. A name that ends in `_` keeps it, for `type_` is a common name of a field, and here the `_` is not the sign of a clash. The fields that hold a layout keep their names. The field's exported name is kept as `goName`, since the notes about names use it.
 
-In an interface the embedded types come last. Lists of types are taken over into `terms`.
+In an interface the embedded types come last. Lists of types are taken over into `terms`. An embedded `comparable` stays among the `embeddeds`. The compiler's importer sets the field `comparable` in its place, which means the same to the checker.
 
 `methodNamed` takes the `~` away. A method that had none, and has a capital, gets the small form.
+
+**Packages with [Go's names](../ref/path-rules.md)** are read like this too. Their fields keep the capital, but methods and functions get the small form, though the source has `Read`. And since they write no `GlossPrivate_`, all that has a capital is `pub`. They write no `GlossPub_` either: of the names that can have no capital, only those of fields and methods can be `pub` there. The compiler's importer does the same.
 
 ## An object
 
@@ -562,31 +575,6 @@ For a [static function](../ref/carriers.md#where-the-parts-end) or an extension 
 
 This loop reads every function with a default as soon as the package is imported. That breaks the rule of reading late, for a few functions. The compiler asks for the mark when it needs it.
 
-## Words from elsewhere
-
-{{check unitsite-words}}
-| Word | What it gives | Where |
-| --- | --- | --- |
-| `size(l)`, `upTo(n)`, `larger(a, b)` | how many; the numbers from 0 to `n - 1`; the larger number | |
-| `starts(s, t)`, `ends(s, t)`, `join(l, s)`, `upper(s)`, `lower(s)` | whether `s` begins or ends with `t`; the texts with `s` between them; in capitals; in small letters | |
-| `trim(s)`, `linesOf(s)`, `wordsOf(s)` | without white space at the ends; cut at line breaks; at white space | |
-| `cutAt(s, t)`, `cutAtLast(s, t)`, `splitAt(s, t)` | two texts, before and after the first `t`, and `s` and `none` if there is none; the same with the last `t`, as a list; all pieces | |
-| `wholeOf(s)`, `keys(m)`, `sorted(m)` | the number that the digits say; the keys of a map, sorted; its values, sorted by key as bytes | |
-| `begin(k)`, `finish(e)` | begins an element, and ends it | [3.1](../pkgbits/writing.md#the-calls) |
-| `uint(e, n)`, `bool(e, b)`, `string(e, s)`, `code(e, c)`, `value(e, v)`, `ref(e, k, n)` | append a field; `value` a constant with its codes | [3.1](../pkgbits/container.md) |
-| `openData(b)`, `read(d, k, n)` | the container; the element `n` of the section `k`, to be read from the front | [3.1](../pkgbits/container.md) |
-| `uintOf(r)`, `boolOf(r)`, `stringOf(r)`, `codeOf(r, T)`, `valueOf(r)`, `refOf(r)` | the next field; `T` is the table of the code, `refOf` gives the number without the section | [3.1](../pkgbits/container.md) |
-| `inDir(d, f)` | `f` in the folder `d`, unless it begins with `/` | |
-| `bytesFor(p)`, `canImport(p)` | the bytes of the file that `fileFor` finds for the path; whether there is one | [the page before](finding.md#which-file) |
-| `basic(K)`, `void()` | the one record of a basic type; the empty struct | [[2.1]] |
-| `universe(n)`, `builtins()`, `unsafe()`, `predeclared(p, n)` | the object of a predeclared name; the packages without a file; a type of one of them | [[2.2]] |
-| `under(t)`, `instantiate(t, l)`, `hasTypeParams(t)` | the type under `t`; the instance; whether a type parameter is in it | [[2.4]] |
-| `identical(a, b)`, `isComparable(t)`, `isUntyped(t)` | whether two types are one; whether `t` has `==`; whether it is that of an untyped constant | [[2.3]] |
-| `placeOf(t, l)` | the place of a type parameter in the list | |
-| `exact(f, s)`, `asKind(v, t)`, `memberFor(c, t, v)` | a constant from its text; the constant in the form of the type `t`; the type in the list of a constraint that a literal becomes, else `t` | [[2.9]] |
-| `valueText(v)`, `wholeNumber(v)` | the text or the number that a constant is | [[2.9]] |
-| `isBase(p)`, `isCore(p)`, `isGoNamed(p)`, `isLegacy(p)`, `isRuntime(p)` | what the path of a package says | [R.6](../ref/path-rules.md) |
-
 ## Cost, and what can wait
 
 Everything is read once, so the cost is that of the objects that are asked for and of all that they lead to. A type with many methods is read as a whole. The compiler reads methods with the type too, but only their names when they are looked for.
@@ -595,7 +583,7 @@ A first version needs neither `ObjOverload`, `TypeChan` and const parameters nor
 
 ## Testing your own
 
-1. **Against yourself.** Write each package of the library, read it, and compare what you read with the records from the source. This is the most useful test, and it needs no other compiler. Compare by a text that has one line for each object, field, method and mark, with names of other packages in full. Not equal, and rightly so: places in other packages' files, the order of methods, names of the parameters in function types, and `()`.
+1. **Against yourself.** Write each package of the library, read it, and compare what you read with the records from the source. This is the most useful test, and it needs no other compiler. Compare by a text that has one line for each object, field, method and mark, with names of other packages in full. Not equal, and rightly so: places in other packages' files, the order of methods, names of the parameters in function types, `()`, and in packages with Go's names what is `pub` and the small names.
 2. **Against the compiler, by bytes.** `glossc -p P -importcfg c -o x.a files` with a front end alone gives the bytes that [the last chapter](export.md) describes. The site's check does it for all {{m unitsite.packages}} packages of the library and the compiler, for packages written for the hard cases, and for {{m unitsite.random}} made at random. The package at random is short and about *one* thing: slots, generics, names or defaults. That found more than long ones about everything.
 3. **Against the archives.** Read the export data that the *back end* has written. It has stubs in few places, objects of other packages, and elements in another order. Your reader has to give the same as for its own files.
 4. **The compiler as the reader.** Put your export data into an archive, with the header that [the page before](finding.md#which-part-of-the-file) shows, and have a package checked that imports it. The site's check gives the compiler's importer such archives, and compares what it finds with what the pseudocode finds. Choose packages that name no type of another package: [the compiler follows no stubs](finding.md#one-object-for-a-name). To go on and *compile* the importing package takes the bodies and the `ObjExt` of [[3.42]].
