@@ -4302,6 +4302,11 @@ operators:
 | `x?.f`, `x?.m()` | an `Option` | `None` when `x` is, else `Some` of the field or call; an Option inside is not wrapped again |
 | `x ?? d` | an `Option` | the `Some`'s value, else `d`, which is evaluated only then; `d` may itself be an Option, and then so is the whole |
 
+They are of the prelude's `Option` and `Result`, and of a type declared
+from one of them (`type Found ?int`). An enum of a program that has a
+`Some` and a `None` too, or an `Ok` and an `Err`, is one like any other,
+and none of the operators takes it: match on it.
+
 `x?` may be used only in a function that can return the failure (so not
 in the value of a package variable, or a default value):
 for an `Option`, one returning an `Option`; for a `Result<T, E>`, one

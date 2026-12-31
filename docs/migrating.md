@@ -1284,3 +1284,7 @@ is refused.
   before it is assigned, a `Parsed` field that is left out and
   `make(List<Parsed>, n)` are refused, where they gave `Ok(0)`. Give the
   value: `var p = Parsed.Ok(0);`.
+- **`x?`, `x?.f` and `x ?? d` are for `Option` and `Result`**, and the types
+  declared from them. An enum of a program that has a `Some` and a `None`, or
+  an `Ok` and an `Err`, was taken for one; match on it, or use the
+  prelude's.
