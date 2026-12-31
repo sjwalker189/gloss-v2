@@ -7,7 +7,24 @@ search: How the Gloss back end reads an expression from the unit and makes its n
 
 {{dump ir area before devirtualize-and-inline :: LITERAL-3.14 :: # | LITERAL-3.14 | One leaf of the tree of `area`: a constant with its type and its place.}}
 
-A statement says what to do, and there is little to decide. An expression has a value that has to be made: by a conversion that needs a descriptor, through an address that needs a variable, by a function that has to be compiled first. All of that is written in the unit, and reading is putting it into nodes.
+A statement says what to do, and there is little to decide. An expression has a value that has to be made: by a conversion that needs a descriptor, through an address that needs a variable, by a function that has to be compiled first. All of that is written in the unit, and reading is putting it into nodes. The words that the pseudocode takes from elsewhere, beside those of the pages before:
+
+{{check reading-words}}
+| Word | What it gives |
+| --- | --- |
+| `operationNumber(n)` | [an operation](../ref/tree-operations.md) by its number |
+| `size(n)` | a number without its sign |
+| `last(l)` | the last item of a list |
+| `zeroOf(t)` | `false`, `""` or 0 |
+| `canHold(t, v)` | whether the constant is of the kind of `t`: a number, a text or a bool |
+| `sizeOf(t)`, `alignOf(t)`, `offsetOf(t, k)` | [the layout](../backtypes/sizes.md) of a type, and the place of its field `k` |
+| `linkText(t)` | [the type as the symbols have it](../backtypes/types.md) |
+| `identicalStrict(a, b)` | `identical`, but a type and the shape that stands for it are two |
+| `isAddressable(n)` | whether `&n` is possible: a variable, what a pointer leads to, a field or an element of one of these, an element of a list |
+| `outerValue(n)` | the variable in `v.f[2].g`, going through structs, arrays and `CONVNOP`, but not through pointers |
+| `isOnePointer(t)` | whether `t` is [an enum without a tag](../backtypes/pointers.md#an-enum-that-is-one-pointer) |
+| `hasShape(t)` | whether `t` is [a shape](../backtypes/types.md#shapes) or made of one |
+| `curried`, `wrapped`, `withShape`, `instanceRef`, `instanceMethod`, `parameterMethod`, `derivedDescriptor`, `dictionaryWord`, `tableAt` | the work on generic functions, [[in 3.21 => 3.21]] |
 
 ```pseudo | The door, and the leaves.
 expression(r):
@@ -77,7 +94,7 @@ wordOf(pos, n):
         tc: 1, typ: basic("uintptr"))
 ```
 
-`exprLocal` gives the variable's own node, not a copy. `exprZero` is the value that a type begins with, if it is a number, a text or something that can be nil.
+`exprLocal` gives the variable's own node, not a copy. `exprZero` is the value that a type begins with, if it is a number, a text or something that can be nil. `exprOffsetof` has a path of at least one field, so the number in the unit is one less than there are fields, and the loop runs once more than it says.
 
 {{table reading-expressions}}
 
@@ -655,6 +672,31 @@ exprGlossZeroless(r):
 known(pos, yes):
     return LITERAL(pos: pos, val: yes,
         tc: 1, typ: basic("bool"))
+
+isZeroless(t):
+    if t is Pointer, Chan:
+        return true
+    if t is Array:
+        return t.len > 0 and
+            isZeroless(t.elem)
+    if t is not Struct or t.fields = []:
+        return false
+    f <- t.fields[0]
+    if f.note = 'gloss:"variants"':
+        list <- f.typ.elem.fields
+        if list = []:
+            return false
+        if count(list) = 2 and
+                list[0].sym.name = "Ok"
+                and list[1].sym.name =
+                "Err":
+            return true
+        return isZeroless(list[0].typ)
+    if f.note = 'gloss:"union"':
+        return count(t.fields) < 2 or
+            t.fields[1].sym.name /= "Nil"
+    return any(isZeroless(f.typ)
+        for f in t.fields)
 ```
 
 `&T(...)` with a literal is the address of the literal. For another value a variable is made and set, and then its address is taken: [[escape analysis => 3.31]] decides later that it lives in the heap.
@@ -749,21 +791,6 @@ The body of a closure is read at once and not queued, because the numbers of its
 
 Taking an address is a fact about the **original**. If a closure does `&n`, then `n` outside may no longer live in a register, and so the flag goes to both. Without it the outer function would keep a copy that the closure never sees.
 
-{{check reading-words}}
-| Word | What it gives |
-| --- | --- |
-| `operationNumber(n)` | [an operation](../ref/tree-operations.md) by its number |
-| `size(n)` | a number without its sign |
-| `last(l)` | the last item of a list |
-| `zeroOf(t)` | `false`, `""` or 0 |
-| `canHold(t, v)` | whether the constant is of the kind of `t`: a number, a text or a bool |
-| `sizeOf(t)`, `alignOf(t)`, `offsetOf(t, k)` | [the layout](../backtypes/sizes.md) of a type, and the place of its field `k` |
-| `linkText(t)` | [the type as the symbols have it](../backtypes/types.md) |
-| `identicalStrict(a, b)` | `identical`, but a type and the shape that stands for it are two |
-| `isAddressable(n)` | whether `&n` is possible: a variable, what a pointer leads to, a field or an element of one of these, an element of a list |
-| `outerValue(n)` | the variable in `v.f[2].g`, going through structs and arrays, but not through pointers |
-| `isOnePointer(t)`, `isZeroless(t)` | whether `t` is [an enum without a tag](../backtypes/pointers.md#an-enum-that-is-one-pointer), and whether it has no value that is all zeros |
-| `hasShape(t)` | whether `t` is made of [[shapes => 3.21]] |
-| `curried`, `wrapped`, `withShape`, `instanceRef`, `instanceMethod`, `parameterMethod`, `derivedDescriptor`, `dictionaryWord`, `tableAt` | the work on generic functions, [[in 3.21 => 3.21]] |
+`exprGlossZeroless` is a question of the prelude. When a list gets shorter, `pop` and its like put zeros in the place that is left, so that nothing is kept alive from there. That is wrong if zeros are [no value of the element's type](../ref/predeclared.md#elements-without-a-value), since another list may still see the place; then an element that stays is written there again. A pointer in Gloss is never nil, so zeros are no pointer, and what contains one in place has the same trouble. Of an enum the first variant decides, for its tag is 0. `isZeroless` sees that from [the layout](../backtypes/pointers.md): the first field of an enum has a list of the variants in its type, that of a union has the note `union`, and the variant for `nil` is called `Nil`. A `Result` counts too, though its bits would do: nobody has made that `Ok`. It is known by the names of its two variants, so an enum of a program with just these two is taken for one. An enum that is a pointer, like `?*T`, has the first variant `None`, and so has a zero.
 
-[Which types have no value that is all zeros](../ref/predeclared.md#elements-without-a-value) is a question of the prelude. The answer is a constant here, so the branch that does not apply is gone before any code is made.
+The answer is a constant here, so the branch that does not apply is gone before any code is made.

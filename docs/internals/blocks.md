@@ -374,6 +374,7 @@ is held to is in the last column.
 | `reading-itabs` | check | what is converted to an interface, and the two words that the node gets | `glossc -W=2` of a function that does it |
 | `reading-selectors` | check | an expression with `p`, a `Point`, `q`, a `*Point`, and `s`, an interface, and its operation | `glossc -W=2` |
 | `reading-structs` | check | a function `f` that returns a closure, and the struct of the closure | the trees after walk of `glossc -W=2` |
+| `reading-texts` | check | a type, or a value of it, and how the dump of a tree writes the type | `glossc -W=2` of a function that has it |
 | `reading-words` | check | words that the pseudocode of 3.18 to 3.20 takes from elsewhere | the pseudocode uses each, no page of the area defines it, and all tables together have every such word once |
 | `resolvepage-order` | fence | a package, and the order in which its types are worked out | the steps, whose result has to be the checker's |
 | `resolvepage-walk` | fence | a package, and the questions of the walk over what types hold | the steps, whose result has to be the checker's |

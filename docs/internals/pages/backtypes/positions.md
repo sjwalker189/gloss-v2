@@ -40,7 +40,7 @@ pack(line, column):
     return line << 12 | column << 4
 ```
 
-A line that is too large is given as 1,048,574, which is 2^20 - 2. **Line 1,048,574 itself loses its column too.** If a line at the limit kept its column, a later line with a smaller column would come before it in the order of places. A column of 255 means "255 or more", and is not printed.
+A line that is too large is given as 1,048,574, which is 2^20 - 2. **Line 1,048,574 itself loses its column too.** If a line at the limit kept its column, a later line with a smaller column would come before it in the order of places. A column of 255 means "255 or more", and messages do not print it. [The dump of a tree](../nodes/dump.md) does.
 
 {{check btypes-words}}
 | Line | Column | Changes | Place | Printed |

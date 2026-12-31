@@ -5,7 +5,14 @@ place: 2
 need: Required. Embedded fields can be left out: no program can have them.
 search: How the Gloss back end types a selector, a call, an assignment and a statement. Looking up fields through embedded ones, method expressions, arguments that are gathered in a list, calls with several results, the forms of an assignment to several places, select, and how go and defer are reduced to a call without arguments and without results.
 
-A call knows its operation only when its parts are known. `f(x)` can be a function, a builtin or a value of an interface, and its arguments may have to be converted, gathered in a list, or taken apart from one call with several results. All that has to be settled before [[the order of evaluation => 3.33]] is fixed. The [rules for reading the pseudocode](typing.md#how-to-read-the-steps) are on the page before.
+A call knows its operation only when its parts are known. `f(x)` can be a function, a builtin or a value of an interface, and its arguments may have to be converted, gathered in a list, or taken apart from one call with several results. All that has to be settled before [[the order of evaluation => 3.33]] is fixed. The [rules for reading the pseudocode](typing.md#how-to-read-the-steps) are on the page before, and so are most words that it takes from elsewhere. These come to them:
+
+{{check reading-words}}
+| Word | What it gives |
+| --- | --- |
+| `cut(l, a, b)` | the items of a list from place `a` up to `b`, without `b` |
+| `all`, `any`, `first` | whether all items are so, or some, and the first that is, or `none` |
+| `nodesBelow(n)` | `n` and all nodes that [a walk](../nodes/walks.md) comes to, not going into names or closures |
 
 ## Fields and methods
 
@@ -227,6 +234,15 @@ typeBuiltin(n, as):
     b.op <- op
     return typeNode(b, as)
 ```
+
+In `main` of the running program, `fmt.println` takes any number of values. It is given one, a string:
+
+{{dump ir main before devirtualize-and-inline :: CALLFUNC IsDDD :: ADDSTR string | IsDDD, SLICELIT, CONVIFACE | The call, with the list that `gatherRest` has made. The conversion to `any` stood in the unit already.}}
+
+1. `n.fun` is a name of the class `PFUNC`, so `computeFirst` does nothing.
+2. `arguments` finds one value, which is no call with several results.
+3. `passed` compares its type, `any`, with that of the elements of the last parameter. They are identical, and `assigned` gives it back.
+4. `gatherRest` puts it into a list that is marked `implicit`, and sets `isDDD`. The function has no results, so `n.typ` stays `none`.
 
 Four steps are worth a reason:
 
@@ -534,6 +550,8 @@ hold(x, w, a, n):
     return captured(pos, w, t)
 ```
 
+The arguments of a call are in `args`. An operation with one or two operands, such as `PANIC` or `COPY`, has no such field: its operands `x` and `y` are kept. A call without arguments comes to the same lines, and has neither.
+
 What cannot change need not be kept: a constant, a function that is declared, the address of a type's descriptor. In a list literal that gathers the rest of a variadic call, and in a struct literal, the elements are kept one by one, so that the literal is made by the later call and costs nothing if the function never comes to it. If the literal has statements in its `init`, they belong before the `defer`, and then the literal is kept as a whole.
 
 For a call through an interface the nil test comes now, as the language wants: `defer x.close()` with an `x` that is nil stops here and not at the end of the function.
@@ -554,10 +572,3 @@ A function value is the address of a struct. Its first field is the address of t
 3. The struct is marked as one that is never compared, so that no functions for that are made.
 
 It cannot be a list of words, because the garbage collector has to know which fields are pointers. The names are the same in every package, and so closures that capture alike share one descriptor. `byval` is not known while bodies are read: [[escape analysis => 3.31]] sets it for a variable of at most 128 bytes that is never assigned again and whose address nobody takes. So nobody may ask for this type before.
-
-{{check reading-words}}
-| Word | What it gives |
-| --- | --- |
-| `cut(l, a, b)` | the items of a list from place `a` up to `b`, without `b` |
-| `all`, `any`, `first` | whether all items are so, or some, and the first that is, or `none` |
-| `nodesBelow(n)` | `n` and all nodes that [a walk](../nodes/walks.md) comes to, not going into names or closures |

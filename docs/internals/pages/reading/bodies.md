@@ -11,7 +11,15 @@ search: How the Gloss back end reads the body of a function and makes the tree o
 
 A body is a stream of codes in the order in which the front end wrote them. There are no lengths and no offsets, so it can only be read from the first byte to the last, by a set of procedures that call each other as the forms are nested. Each reads what stands behind its code, makes a node, and has it [typed](typing.md) before it returns. So types go up from the leaves, and every node that a procedure gets is done.
 
-The code names the procedure: for `stmtIf` it is `stmtIf`. The bytes behind each code are in [the reference page](../ref/unit-codes.md), and the pseudocode reads them in that order.
+The code names the procedure: for `stmtIf` it is `stmtIf`. The bytes behind each code are in [the reference page](../ref/unit-codes.md), and the pseudocode reads them in that order. The words that it takes from elsewhere, beside those of the pages before:
+
+{{check reading-words}}
+| Word | What it gives |
+| --- | --- |
+| `freshSymbol(name)` | a symbol that no table has |
+| `isFalse(v)` | whether a constant is `false` |
+| `callsShape`, `shapeCall`, `findDictionary`, `wordOfType` | the work on generic functions, [[in 3.21 => 3.21]] |
+| `isZero(v)` | whether a constant is the number 0 |
 
 ## The body
 
@@ -194,6 +202,8 @@ stmtIncDec(r, out):
 ```
 
 A declaration in the source becomes three things: the variable in the list `dcl` of the function, a node `DCL` in the `init` of the assignment, and the assignment with the mark `def`. The `DCL` is what says at which moment the variable begins, once per turn of a loop. `x++` is `x += 1` with a constant of the type of `x`.
+
+Many positions are read and not used here: where a block or a statement starts, and where it ends. They say from which place to which a variable can be seen, and only [[the tables for debuggers => 6.17]] want that.
 
 ```pseudo | The statements that say little more than their bytes.
 stmtExpr(r, out):
@@ -390,6 +400,7 @@ readChoice(r):
 - **A `for` over a map** needs the map's descriptor, for the runtime walks over it. The words for a conversion serve a loop whose variable has another type than the elements.
 - **`distinctVars`** says that [[each turn has variables of its own => 3.29]].
 - **`break` and `continue`** name a label only if the source does, or if [the front end has put a loop around](../stmts/loops.md).
+- **`COMM`** is no operation. The node is a `CASE`, and prints as one, but [its struct](../ref/tree-operations.md#the-structs) is `CommClause`, with the field `comm` in place of a list.
 - **In a `select`** the value that is received may have to be converted to an interface. That is work after the choice. So the case receives into a temporary, and the assignment goes to the start of the body.
 
 ## Temporaries
@@ -500,6 +511,30 @@ The front end has [sorted the global variables](../stmts/order.md). Their values
 
 `var table: Map<...> = {...}` with a large literal is a lot of code that runs at every start, and often the program does not use the table. So if the value is a tree of 20 nodes or more, none of which can do anything but make a value, it goes to a function `map.init.0`. [[The linker => 6.10]] drops the call if nobody reaches the variable.
 
+```pseudo | Whether the node itself, without what is below it, can do more than make a value.
+hasEffect(n):
+    if n is DIV, MOD:
+        return n.y is not LITERAL or
+            isZero(n.y.val)
+    if n is MAKEMAP, MAKECHAN:
+        return n.len is not LITERAL or
+            not isZero(n.len.val)
+    return n is not NAME, NONAME, TYPE,
+        LITERAL, NIL, ADD, SUB, MUL, AND,
+        ANDNOT, OR, XOR, LSH, RSH, NOT,
+        BITNOT, PLUS, NEG, ANDAND, OROR,
+        EQ, NE, LT, LE, GT, GE, PAREN,
+        ADDSTR, LEN, CAP, REAL, IMAG,
+        COMPLEX, CONV, CONVNOP, CONVIFACE,
+        RUNESTR, BYTES2STR, RUNES2STR,
+        STR2BYTES, STR2RUNES, ADDR, DOT,
+        NEW, COMPLIT, ARRAYLIT, SLICELIT,
+        MAPLIT, STRUCTLIT, PTRLIT, KEY,
+        STRUCTKEY
+```
+
+The list has what is harmless, so that a new operation counts as harmful until somebody has thought about it. An index, a slice and a load through a pointer can panic, and are not in it. Nor is a closure, or a `make` of a list whatever its length.
+
 The names of the closures count on through all values of the initialization: `init.func1`, `init.func2`.
 
 ## What is not in the dump
@@ -513,6 +548,10 @@ The names of the closures count on through all values of the initialization: `in
 | `selection` of a field | [[walk => 3.34]] |
 | `keySrcRType`, `valueSrcRType` of a loop | [[walk => 3.35]] |
 | `noZeroResult`, `wrapper`, `dupok`, `PackageInit` of a function | [[walk => 3.34]], [[wrappers => 3.22]], the linker |
+| `endlineno` of a function | [[the maker of SSA => 4.8]], for what a function does at its end |
+| `outer` of a captured variable | [[inlining => 3.25]] |
+| `ABI`, `cost`, `canDelayResults` and the notes of the parameters, of a function that another compile has made | [[escape analysis => 3.31]], [[inlining => 3.25]] |
+| the lists [`externs` and `inits`](unit.md#the-private-root) | [the loop over the package](../backend/queue.md), [[the init task => 3.41]] |
 
 ## How to test yours
 
@@ -528,11 +567,3 @@ The compiler's own tree differs from this one in one known case:
 | `docs/internals/running/readingfault.gl` | bad declaration of .autotmp |
 
 A `defer` whose call has a struct literal with a spread in it, as in `defer S(...s, b: "two").show();`. `glossc` keeps [the parts of the literal](calls.md#go-and-defer) one by one, and leaves the statements of the spread in the later function, where the variables of the outer one do not exist. The page has the rule that is right: a literal with statements is kept as a whole.
-
-{{check reading-words}}
-| Word | What it gives |
-| --- | --- |
-| `freshSymbol(name)` | a symbol that no table has |
-| `isFalse(v)` | whether a constant is `false` |
-| `hasEffect(n)` | whether `n` itself can do more than make a value: calls, receives, assertions, indexes, and a division unless by a constant other than 0 |
-| `callsShape`, `shapeCall`, `findDictionary`, `wordOfType` | the work on generic functions, [[in 3.21 => 3.21]] |
