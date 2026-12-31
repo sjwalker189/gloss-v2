@@ -320,6 +320,14 @@ is held to is in the last column.
 | `info-read` | check | a table of `Info`, and the directories of `compiler/lib` that read it | the source |
 | `info-skipped` | check | why, a file, and nodes that have no entry in `types`; after "but" those that have one | the checker, and the rules of the page, which are held to all packages |
 | `info` | stage | `info TABLE`: a table of `Info`, a line for each entry | the checker |
+| `build-bounds` | check | the numbers with which a failed check of an index says what failed | the source |
+| `build-marks` | check | the marks on variables that no text of the SSA shows | how often the source sets each, and the steps of the pages |
+| `build-outside` | check | the words of a tree that the pages leave out | the words by which functions are left out of the comparison |
+| `build-procs` | check | a page, and those of its procedures that other pages use | the steps of the pages |
+| `build-ssa` | directive | `{{build-ssa FUNC [on MACHINE] [in FILE] [:: FIRST [:: LAST]] \| CAPTION}}`: what the pages build of a function, in the form of build/text. FIRST and LAST are how the lines begin, behind the position | the steps of the pages, whose result is the compiler's |
+| `build-state` | check | the names that the steps share, by the first column | the names that the reader of the steps knows |
+| `build-words` | check | the words of a tree in text form | `running/build/tree.gl`, which writes them |
+| `buildtree` | stage | `{{dump buildtree FUNC}}`: the tree that SSA is built of, in the form of build/text | `running/build/record.gl`, which is the compiler with that one addition |
 | `phis-kinds` | check | a pass, and the changes of blocks that it asks for, in their order | the source |
 | `phis-shapes` | check | the shapes of blocks in which other phis can be repaired, as conditions in words | the steps of the page, on the made functions of `running/phis-cases.txt` |
 | `phis-words` | check | the operations of a list; `poor`, `nomark` or `divides` says which | the source |

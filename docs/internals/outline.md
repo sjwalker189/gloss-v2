@@ -668,14 +668,14 @@ The helpers rules call, by group: conversions of auxiliary values, packed offset
 *After:* 4.6  
 *Sources:* `compiler/lib/backend/ssa/{rewrite,magic,config}.gl`
 
-**4.8 From the tree to SSA: variables and control flow** (required, L, 1 page)  
-The builder's state, which variables can be values (four words, or eight for enums and tuples), the entry sequence, if, for, switch, jump tables, returns.  
-*Test:* -d=ssa/build/dump=area.  
+**4.8 From the tree to SSA: variables and control flow** (required, L, 4 pages)  
+Page 1: the builder's state, and which variables can be values (four words, or eight for enums and tuples). Page 2: the tree and the SSA as text. Page 3: the entry sequence and the return. Page 4: if, for, switch, jump tables.  
+*Test:* The steps of the pages run on recorded trees, against the compiler's page of a function (`GLOSS_SSAFUNC`).  
 *After:* 4.3, 3.34  
 *Sources:* `compiler/lib/backend/ssagen/{ssa,arch}.gl`
 
-**4.9 From the tree to SSA: expressions, checks, calls** (required, XL, 3 pages)  
-Page 1: operations by type, addresses, lists and strings. Page 2: bounds and nil checks, conversions that saturate, stores split for the write barrier. Page 3: calls, closures, the three kinds of defer.  
+**4.9 From the tree to SSA: expressions, checks, calls** (required, XL, 9 pages)  
+Page 1: operations by type. Page 2: addresses, nil and bounds, slices. Page 3: conversions that saturate. Page 4: stores split for the write barrier. Page 5: new objects on the heap. Page 6: calls and closures. Page 7: the three kinds of defer. Page 8: append. Page 9: type assertions.  
 *Required or optional:* Open-coded defers are optional.  
 *Test:* The first dump of every language test; the tests' output.  
 *After:* 4.8  

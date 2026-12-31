@@ -350,7 +350,7 @@ A term is explained in full where it first appears. This page has a short defini
 | type assertion | | 8.7 | Taking a value of a certain type out of an interface, and what happens if it is another. |
 | unwinding | stack walk, traceback | 8.8 | Going from a frame to that of its caller, and so on. |
 | defer | deferred call | 8.9 | A call that is put off until the function returns. |
-| open-coded defer | | 4.9 | A deferred call that the compiler writes out at each return, with a bit that says whether it is due. |
+| open-coded defer | open defer | 4.9 | A deferred call that the compiler writes out at each return, with a bit that says whether it is due. |
 | panic | | 8.9 | The end of a task's normal run by an error, which runs the deferred calls of each frame. |
 | recover | | 8.9 | To end a panic from a deferred call. |
 | parking | to park | 8.11 | Taking a task off its thread until something wakes it. |
@@ -430,3 +430,5 @@ A term is explained in full where it first appears. This page has a short defini
 | subnormal number | denormal | 2.9 | A floating-point number near zero with fewer significant bits than the others of its type. |
 | project | | 2.7 | A directory with a `gloss.toml`, which gives it a name, `owner/name`, and lists the projects that it uses. |
 | dependency | | 2.7 | A project that another one lists in its `gloss.toml`, and whose library it may import. |
+| SSA builder | | 4.8 | The part of the back end that goes through the tree of a function once and makes values and blocks of it. |
+| forward read | | 4.8 | A value that stands for a variable which its block reads and has not set. Placing the phis replaces it. |
