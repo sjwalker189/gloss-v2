@@ -18,7 +18,7 @@ It has four parts, and [the page of codes](../ref/unit-codes.md) has their bytes
 | `path`, `files`, `exports`, `cgo` | the package | its import path; its files with, for each, the names of its `export fn`; the comment lines that begin with `#cgo_` |
 | `order` | the package | its variables with initial values, [in the order in which they are set](../stmts/order.md): each has `vars` and a `value` |
 | `inits` | the package | its functions `init`, in the order of the source |
-| `methods`, `generic`, `constraint` | an object | the methods of a type; whether it has type parameters; whether an interface can only be used as a constraint |
+| `methods`, `generic`, `constraint` | an object | the methods of a type; whether it has type parameters; whether it is a second name for `comparable` or for types with a `~` |
 | `marks` | a function | its attributes, `@name` or `@name(text)` |
 | `given` | [an added function](#functions-that-the-compiler-adds) | its parameters |
 
@@ -107,7 +107,7 @@ An expression in the root has no statements before it, so there is no place to h
 
 The list has the functions `init` first, then all names. Generic functions and types are missing: the back end has nothing to compile until someone uses them with type arguments, and then the use leads there. A constant or a type is declared without anything to do. For a type its methods follow, and the reader makes [the type's descriptor](../backtypes/types.md) with them.
 
-An alias is another name for a type and is not in the list.
+An alias is another name for a type and is not in the list. `type C comparable;` and `type D ~int;` are not in it either: they name constraints, and no value has such a type. An `interface { ~int }` is one too, but it is declared like any other interface.
 
 ## Names for the linker
 

@@ -112,7 +112,8 @@ convert(b, e, t, implicit):
         return exprFuncInst(pos: e.pos,
             object: e.instance)
     from <- typed(b, e)
-    if not isUntyped(from) or isUntyped(t):
+    if not isUntyped(from)
+            or isUntyped(t):
         return convertIn(b, e, t,
             implicit)
     was <- b.context
