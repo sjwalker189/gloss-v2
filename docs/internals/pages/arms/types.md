@@ -276,7 +276,7 @@ A function inside is a second reason. It runs at a time that nobody knows, and i
 
 ## Why so
 
-**Why a variable for each type and not one that is converted at each use?** `() => x + 1` in an arm has to capture a number. And all later stages know the type of a name from its declaration, without asking where the name is used.
+**Why a variable for each type and not one that is converted at each use?** `() => x + 1` in an arm has to capture a number, and all later stages know the type of a name from its declaration.
 
 **Why does the arm copy the member instead of reading it at each use?** The variable that was tested may change in the arm, through a pointer or by a call, and the name in the arm still has the value of the test.
 

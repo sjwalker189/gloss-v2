@@ -274,11 +274,9 @@ Gloss does not, because `Iterator<T>` is opaque. Only a [generator](generators.m
 
 **Why not a loop that asks for the next value?** Then the iterator would be an object with a state, and for a walk over a tree the state is a stack that the programmer has to keep. As a function that is given a function, the walk is two calls of itself.
 
-**What does it cost to run?** As written, a call for each value through a pointer, and the captured variables in memory. The back end [[puts the functions in line => 3.25]] where it can. After that the loop over a list's iterator is a loop again.
-
 ## Cost
 
-One more function in the unit for each loop, and all variables that the body uses become captured ones. The compiler finds `returns` when it checks the loop.
+One more function in the unit for each loop, a call for each value, and the captured variables in memory. The back end [[puts the functions in line => 3.25]] where it can, and then the loop over a list's iterator is a loop again.
 
 ## What can wait
 

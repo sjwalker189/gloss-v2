@@ -144,7 +144,7 @@ The running program's `area` has a match with a result, as its last expression. 
 
 ## Why so
 
-**Why is it the front end that chooses?** The back end would have to look at a chain of conditions and prove that all compare one value with constants, and that nothing between them has an effect. Here one look at the patterns is enough.
+**Why is it the front end that chooses?** The back end would have to prove that a chain of conditions compares one value with constants, and that nothing between them has an effect. Here one look at the patterns is enough.
 
 **Why not mix the two forms?** A match on six variants of which one has a guard is written plain as a whole. A switch over the tag with conditions inside could be faster, but an arm whose guard fails has to go on to the arms behind it, some of which may have the same tag. That needs jumps between cases, which the unit does not have.
 

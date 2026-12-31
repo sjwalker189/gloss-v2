@@ -9,7 +9,7 @@ place: 2
 fn f(p: (Shape, ?int)) int { return match p { (Rect(w, 3), Some(k)) if k > 0 => w, _ => 0 }; }
 ```
 
-A pattern is a tree, and a match needs from it two flat lists: the conditions that all have to hold, and the variables with the part of the value that each is. One walk over the pattern collects both. With each pattern goes its *path*, an expression in the unit for the part of the value that the pattern stands against: first the subject's variable, then `.t2.F0`, then `.t2.F0._1`.
+A match needs two flat lists from a pattern: the conditions that all have to hold, and the variables with the part of the value that each is. One walk over the pattern collects both. With each pattern goes its *path*, an expression in the unit for the part of the value that the pattern stands against: first the subject's variable, then `.t2.F0`, then `.t2.F0._1`.
 
 A path is not a variable and is written out every time it is used. That is safe, for it only reads fields and elements of a variable that nobody changes.
 
@@ -473,8 +473,6 @@ patternLoop(b, s):
           emit(b, rangeLoop(b, s))
 ```
 
-A `continue` in the body starts the next turn, and there `v` is worked out again, as it should be.
-
 ## val P = v
 
 `val [a, b] = xs` declares names in the block where it stands. Only a list can be taken apart so, by a pattern of names, `_` and a rest. It panics if the list has another length. (`val a, b = pair()` is no pattern but a [declaration of two names](../bodies/statements.md#declarations-and-assignments).)
@@ -527,11 +525,11 @@ The message has the patterns by their text, joined by a comma and a blank, howev
 
 **Why are the names declared after all tests, and not when they are met?** A test that fails later would leave variables that hold parts of a variant that is not there. With an address in such a slot this would even reach the garbage collector. With all tests in one condition, no name exists before the arm is chosen.
 
-**Why is the value kept, even for `if val Some(k) = opt`?** The path is written several times, once for the tag and once for each name. With a call in the value, the call would run as often. One rule for all is shorter, and a variable that is only read costs nothing in the machine code.
+**Why is the value kept, even for `if val Some(k) = opt`?** The path is written several times, once for the tag and once for each name. A call in the value would run as often.
 
 ## Cost
 
-One visit for each pattern. The path grows with the depth, and is written once for each test and each name below it, so a pattern of depth *d* gives elements in the order of *d* for each.
+One visit for each pattern. A path is written out for each test and each name, and is as long as the pattern is deep.
 
 ## What can wait
 

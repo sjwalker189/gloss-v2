@@ -9,7 +9,7 @@ place: 1
 fn f(n: int) Node<int> { return <Box id="a" size={n}>Hello {n}</Box>; }
 ```
 
-[The lexer](../lexer-modes.md) and [the parser](../exprs/operands.md) have made a node of the element, with a tag, attributes and what stands between the tags. The rest is short. A tag that is a struct is a construction, and one that is a function is a call. The compiler knows no names of tags and nothing of HTML. All that is particular to one kind of user interface is in the package that declares the *node type*.
+[The lexer](../lexer-modes.md) and [the parser](../exprs/operands.md) have made a node of the element, with a tag, attributes and what stands between the tags. A tag that is a struct is a construction, and one that is a function is a call. The compiler knows no names of tags and nothing of HTML. All that is particular to one kind of user interface is in the package that declares the *node type*.
 
 `Node<int>` above is such a type, an interface. Its package has four functions that the compiler calls by their names:
 
@@ -239,7 +239,7 @@ trimmed(ls):
     return join(out, " ")
 ```
 
-Text is written over several lines so that the source looks well, and these line breaks and blanks are not meant. The rule is that of JSX:
+The line breaks and blanks that only lay out the source are not meant. The rule is that of JSX:
 
 1. Split the text into its lines.
 2. Take the white space at the start of each line but the first, and at the end of each but the last.

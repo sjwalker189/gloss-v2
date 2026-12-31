@@ -113,7 +113,7 @@ A `return;` in a generator is a `return` of the inner function. It has no value:
 
 ## Why so
 
-**Why not a task or a state machine?** Other languages turn a generator into an object that remembers at which `yield` it is, with all variables as fields. Then the user can take one value now and one later. Here the values are pushed, and nobody can hold a half-finished generator. In return there is no object to allocate, a `defer` works, and once the back end has put both functions in line, a loop over a generator is an ordinary loop.
+**Why not a task or a state machine?** Other languages turn a generator into an object that remembers at which `yield` it is. Then the user can take one value now and one later. Here nobody can hold a half-finished generator. In return there is no object to allocate, a `defer` works, and with both functions in line the loop is an ordinary one.
 
 **What if someone wants to take values one at a time**, as a merge of two iterators does? That needs two stacks, so it is made of tasks, in a library.
 

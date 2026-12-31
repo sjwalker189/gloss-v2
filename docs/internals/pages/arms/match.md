@@ -250,7 +250,7 @@ A variable that the checker made for a [smaller type](types.md) has no place in 
 
 A case with no value at all is the default, and the back end takes it when no other case fits, wherever it stands. `questions` gives an empty list for an arm that asks nothing: `_`, or a name. In a match by type an arm may have several types, of which one has to fit, so its tests are joined by `||`.
 
-A test without an answer to give stands as `true`. That is what `allOf` makes of no tests, and `case true` is what an arm with a name gets. Only `_` in a match by type becomes a default there. Both run the same way.
+An arm without tests in the plain form gets `case true`, which is what `allOf` makes of none. In a match by type `_` becomes a default. Both run the same way.
 
 ```pseudo | Whether to add an arm for a value that no arm takes, in a match that has not the keyed form.
 mayMiss(m, byType):
@@ -413,7 +413,7 @@ The names are declared twice, since the first set lives in a case that ends befo
 
 **Why a switch, and not a chain of ifs?** The back end turns a switch without a value into such a chain. But its first part can hold the variable, and one procedure writes both forms. It has a price: a `break` in an arm means the loop around the match, and in the unit it would leave the switch. So [such a `break` gets a label](../bodies/statements.md#labels-break-and-defer).
 
-**Why no decision tree?** Compilers of functional languages often share tests between arms: if the first arm has found that the value is a `Rect`, the second need not ask. Gloss asks again. In return a match is written in one pass, an arm at a time, and the order of the guards is that of the source by itself. The keyed form removes the most frequent repetition.
+**Why no decision tree?** Compilers of functional languages often share tests between arms: if the first arm has found that the value is a `Rect`, the second need not ask. Gloss asks again. In return a match is written in one pass, and the guards run in the order of the source. The keyed form removes the most frequent repetition.
 
 ## Cost
 
@@ -425,9 +425,7 @@ Begin with the plain form and no waiting guards: `match` without its middle, `ar
 
 ## How to test your own
 
-Compare [the unit itself](../bodies/statements.md#how-to-test-your-own), element by element, with the one in the archive of the compiler, and look at the first difference. For running programs, let every guard print: `k if say(k) > 1` shows both the order of the tests and how often each runs.
-
-These were planted in the pseudocode of this chapter, and each was found by at least one of the made programs:
+[Compare the units](../bodies/statements.md#how-to-test-your-own) first. In running programs let every guard print: `k if say(k) > 1` shows both the order of the tests and how often each runs.
 
 {{check arms-planted}}
 | Mistake |
