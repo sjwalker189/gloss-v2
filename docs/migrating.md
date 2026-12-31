@@ -1243,3 +1243,7 @@ is refused.
   now says so where it is written, and also of two unnamed structs with
   other tags. Declare a `pub struct` in the one package, or make the fields
   `pub`.
+- **An import that hides a declaration of the package** is an error at the
+  import: with `import std.text;` and a `fn text()`, the function could not
+  be named in that file. Write `import std.text as texts;`, or, of a name in
+  a `.{ }`, leave it out and write `text.split`.

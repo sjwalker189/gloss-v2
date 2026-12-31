@@ -767,7 +767,26 @@ imported in two forms. When names clash, a local beats a name imported
 by `.{ }`, which beats one imported by `.*` (a local that hides an
 imported package gets a warning), and a name that two `.*` imports
 both export is an error only where it is used, also if the language has
-the name. Two things of one name in the lists of two `.{ }` are an error.
+the name. Two things of one name in the lists of two `.{ }` are an error,
+and so is a package or a name of a `.{ }` that is called as a declaration
+of the importing package is, in whichever of its files: give the package
+another name with `as`, and leave the name out of the list. (Of a `.*`, the
+package's own declaration is the one meant.)
+
+```gloss-error
+import std.math;
+import std.text.{split};
+
+fn math() int { 1 }
+fn split(s: string) string { s }
+
+fn main() {}
+```
+
+```output
+math is the name of a declaration of this package, which the import hides: write import std.math as another name
+split is the name of a declaration of this package, which the import hides: leave it out here, and write text.split
+```
 
 `gloss fmt` leaves imports as they are; `glosstool imports` writes them
 one a line in three groups, a blank line between them: the standard
