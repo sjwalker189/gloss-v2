@@ -11,7 +11,7 @@ So nothing is read in the order of the file. Reading starts at a root, and whate
 
 {{table reading-cost}}
 
-`main.gl` is the running program. Most elements that it opens are not its own: they are the types behind `fmt.println` and its arguments, and theirs. The last two columns count what the pseudocode below made and did.
+`main.gl` is the running program, compiled for Linux on arm64. The bytes are without the name of the folder in which the source lies, which is in the unit too. Most elements that it opens are not its own: they are the types behind `fmt.println` and its arguments, and theirs. The last two columns count what the pseudocode below made and did.
 
 ## What the reader keeps
 
