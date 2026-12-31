@@ -60,7 +60,7 @@ reached(x, pos):
 
 ## The keys of the arms
 
-```pseudo | The arms with their keys, or none if the match needs the plain form.
+```pseudo | The arms with their keys, or none if the match needs the plain form. Consts is what one pattern asks for: some values, or all.
 keyedArms(m, t):
     k <- switchKey(Typed(type: t,
         x: none), none)

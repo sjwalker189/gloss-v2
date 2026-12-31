@@ -41,7 +41,7 @@ A jump to a loop *outside*, `break rows`, is not in the table. [The checker](../
 
 ## The call
 
-```pseudo | A loop over an iterator. gives has the types of the values that the iterator gives at a time.
+```pseudo | A loop over an iterator. gives has the types of the values that the iterator gives at a time. A Round is a loop that is a function: the loop, the variables for the results, and the mark.
 isIterator(b, s):
     return s.over /= none
         and typeOf(b,

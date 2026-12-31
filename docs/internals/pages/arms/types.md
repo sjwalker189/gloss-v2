@@ -58,7 +58,7 @@ member(x, t, pos):
             name: "V" + text(i + 1)))
 ```
 
-`member` counts from the place of the type in the union. The [layout](../unit/sums.md) has the fields `V1`, `V2` and so on, in the order of the members, and `V0` for `nil` is never read. The tag counts from 0, but with `nil` among the members it is `nil` that has the 0, and the others move up by one.
+`member` counts from the place of the type in the union. The [layout](../unit/sums.md) has the fields `V1`, `V2` and so on, in the order of the members, and one called `Nil` that nobody reads. The tag counts from 0, but with `nil` among the members it is `nil` that has the 0, and the others move up by one.
 
 An arm for one type makes the subject's name a variable of that type. An arm for several, `string | bool`, has the subject as it was, and `_` too: nothing is `narrowed`. If the subject is an expression without a name, there is nothing to narrow either.
 
@@ -106,7 +106,7 @@ holds(x, t, pos):
             type: t, from: x.type))
 ```
 
-An interface has no tag that the front end could read. The type is behind the first word of the value, and how to compare it is [the back end's knowledge](../bodies/expressions.md). So here the unit has a switch of another sort, over the type of a value, with types in its cases. The switch gets no variable in its first part. In an arm the name is declared by an assertion, `x.(T)`, which cannot fail there.
+An interface has no tag that the front end could read. The type is behind the first word of the value, and how to compare it is [the back end's knowledge](../bodies/expressions.md). So here the unit has a switch of another sort, over the type of a value, with types in its cases. In the unit's element `over` takes the place of `tag`: it is `TypeOf`, with the place and the value. A case has `types` in place of `values`, with `none` for `nil`, and no types at all for the default. The switch gets no variable in its first part. In an arm the name is declared by an assertion, `x.(T)`, which cannot fail there.
 
 A type parameter is no interface. `match typeof(x)` with `x: T` first puts the value into an `any`, and the switch asks that.
 

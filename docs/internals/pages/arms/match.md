@@ -59,8 +59,9 @@ The records that the pseudocode makes for itself:
 
 | Record | Fields |
 | --- | --- |
-| `Plan` | what is the same for all arms of a match: `value`, the subject with its type; `byType`, whether arms name types; `keyed` and `key`, for the keyed form; `to`, the variable for the match's value, or `none`; `pos` |
+| `Plan` | what is the same for all arms of a match: `value`, the subject's variable with its type; `byType`, whether arms name types; `keyed` and `key`, for the keyed form; `to`, the variable for the match's value, or `none`; `pos` |
 | `Switch` | a switch that is being written: its `init`, `tag` or `over`, and the `cases` so far; `outer`, the list that goes on behind the case |
+| `Case` | one case of it: `pos`; `values`, the constants or conditions, of which one has to fit, or in their place [`types`](types.md); `open` and `close`, where its scope begins and ends; `stmts` |
 | `Found` | what an arm asks and names: `tests`, a list of conditions that must all hold, and `names` |
 | `Named` | a variable `var` and the `part` of the value that it is |
 | `Typed` | an element `x` and its `type` |
