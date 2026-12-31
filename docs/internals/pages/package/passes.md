@@ -101,6 +101,12 @@ check(path, files):
     take from the files' scopes each name
         that an import with .* gave, and
         that the package declares itself
+    say which other names of imports hide
+        a declaration of the package, by
+        files
+    say which declarations have the name
+        that a pub function beside a type
+        is given for the linker, by names
     -- 6 to 12: what the declarations are
     work out each alias, by names
     say which aliases are made of
@@ -129,6 +135,9 @@ check(path, files):
     -- 20
     answer the questions in late, in the
         order in which they were put
+    say which types that have been written
+        are constraints, in the order in
+        which they were read
     -- 21, 22
     test that foreign and exported
         functions have C's types, by
@@ -198,6 +207,8 @@ enter(f, N):
 ```
 
 WHAT is `constant` or `variable`, and N2 is N with a capital. PLACE is that of the first declaration, `FILE:LINE:COLUMN`, with the last part of the file's name only. For [the linker](../ref/carriers.md#how-a-name-is-spelled) a `pub fn div` is called `Div`. So beside a function or a set K that is `pub` and begins with a small letter, there may be no M that is the same but for a capital, unless M is a type.
+
+The two questions at the end of step 5 are asked when all names are entered, and [the page on order](../resolve/order.md) has them.
 
 So a constant that is `pub` and has a small letter is told of it in step 3, before it is entered in step 5. In the list of nameless declarations the constants `_` come last. Step 8 works out the types in it after all others, and step 14 looks at the rest.
 

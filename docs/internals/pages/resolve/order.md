@@ -110,7 +110,23 @@ twoCases(o):
         say twoCases at o's name
 ```
 
-A `pub fn div` is [called `Div` in the export data](../ref/carriers.md#how-a-name-is-spelled) and for the linker, and a second `Div` would be the same symbol. A type has no symbol of this name, so `pub fn point` beside `struct Point` is fine. If your compiler does not change names, you need none of this, here or [for fields and methods](heads.md#fields).
+A `pub fn div` is [called `Div` in the export data](../ref/carriers.md#how-a-name-is-spelled) and for the linker, and a second `Div` would be the same symbol. A type has no symbol of this name, so `pub fn point` beside `struct Point` is fine. But then the function has to have another one, and that is `Point_`. So nothing else may be called that:
+
+```pseudo | When all declarations are entered.
+oneSymbol():
+    for each name n that begins with a
+            small letter, by names:
+        big <- n with a capital letter
+        if n is no pub function or
+                OverloadSet, or big is
+                no type: go on
+        o <- the object big "_", or the
+            pub function n "_"
+        if there is one:
+            say oneSymbol at o's name
+```
+
+If your compiler does not change names, you need none of this, here or [for fields and methods](heads.md#fields).
 
 {{check resolvepage-gives}}
 | A package | What is said |
@@ -120,6 +136,7 @@ A `pub fn div` is [called `Div` in the export data](../ref/carriers.md#how-a-nam
 | `pub fn div() {} var Div = 1;` | `Div and div differ only in the case of the first letter, and div is pub: name one of them otherwise (other declaration at a.gl:1:8)` |
 | `fn div() {} var Div = 1;` | accepted |
 | `pub fn point() {} struct Point {}` | accepted |
+| `struct Size {} pub fn size() {} pub fn size_() {}` | `size_ and size would be linked under one name, Size_: beside the type Size, pub fn size has that one (declared at a.gl:1:23): name one of them otherwise` |
 
 ## The order
 
@@ -130,6 +147,8 @@ resolve():
         collect(f)
     enter the constants
     ownNames()
+    hiding(f) for each file f
+    oneSymbol()
     for each alias A, by names:
         need(A)
     for each other type T, by names:
@@ -141,6 +160,7 @@ resolve():
         conforms(block)
     for each name n, by names:
         value(n)
+    constraintUses()
 ```
 
 After the first line the scopes are complete, and nothing is added to them but [hidden functions](heads.md#methods). In detail:

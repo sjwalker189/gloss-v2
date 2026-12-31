@@ -56,7 +56,7 @@ It does not matter that the inner declarations are judged first. The messages ar
 | Attribute | If | The message |
 | --- | --- | --- |
 | `@linkname`, `@linknamestd` | `n` is neither an `FnDecl` nor a `VarDecl` | `@NAME names a function or a variable's symbol` |
-| | it is an `FnDecl` that is a member, see below, and the package is not in the [runtime layer](../ref/path-rules.md#kinds-of-packages) | `@NAME names the symbol of a function of the package, and this is a type's: declare a function, and call it from here` |
+| | it is an `FnDecl` that is a member, see below | `@NAME names the symbol of a function of the package, and this is a type's: declare a function, and call it from here` |
 | | it is a `VarDecl` with two names or more | `@NAME names one variable's symbol, and this declares several: declare each by itself` |
 | | there are two arguments or more | `@NAME takes the symbol's name, a string, or nothing (the package's own)` |
 | | there is one, and `stringOf` gives none for it | `@NAME takes the symbol's name as a string` |

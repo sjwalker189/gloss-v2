@@ -1,0 +1,163 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The compiler's side of chapters 4.13 to 4.15: a compiler with the files of
+// running/parts in its package ssa. It writes each function down before and
+// after the passes of these chapters, and does a pass on a function that
+// somebody has written.
+
+import std.fmt;
+import std.fs;
+import std.text;
+
+const partsliveKept = keep<Result<string, string>>();
+
+// partsliveProbe is that compiler: the package ssa, all that import it, and
+// the link, as gloss build would do them.
+fn partsliveProbe(lab: *Lab) Result<string, string> {
+	return partsliveKept.get("probe", () => {
+		val dir = fs.join(lab.dir, "parts");
+		fs.mkdir(dir).mapErr(e => e.error())?;
+		val exports = lab.command(lab.root, lab.host, "gloss", "list", "-deps", "-export", "-f", "{{if .Export}}packagefile {{.ImportPath}}={{.Export}}{{end}}", "cmd/glossc").run().mapErr(e => "the compiler's packages: " + failure(e))?;
+		val list = lab.command(lab.root, lab.host, "gloss", "list", "-deps", "-f", "{{.ImportPath}}|{{.Dir}}|{{.Imports}}|{{.GoFiles}}", "cmd/glossc").run().mapErr(e => "the compiler's packages: " + failure(e))?;
+		val shared = if lab.host.startsWith("darwin") { ["-shared"] } else { [] };
+		val pie = if lab.host.startsWith("darwin") { ["-buildmode=pie"] } else { [] };
+		var cfg = exports.stdout.trimEnd().split("\n").collect();
+		val ssa = "cmd/glossc/backend/ssa";
+		val changed: Map<string, bool> = {};
+		var last = "";
+		for l in list.stdout.trimEnd().split("\n") {
+			val w = l.split("|").collect();
+			val words = (s: string) => s[1:len(s) - 1].words().collect();
+			if w[0] != ssa && !words(w[2]).any(i => changed.get(i).isSome()) {
+				continue;
+			}
+			changed[w[0]] = true;
+			val path = if w[0] == "cmd/glossc" { "main" } else { w[0] };
+			var files = words(w[3]).map(f => fs.join(w[1], f)).collect();
+			if w[0] == ssa {
+				files.push(...["hook.gl", "ask.gl"].map(f => fs.join(lab.root, "docs/internals/running/parts", f)).collect());
+			}
+			last = w[0].replace("/", "-") + ".a";
+			fs.write(fs.join(dir, "importcfg"), text.join(cfg, "\n") + "\n").mapErr(e => e.error())?;
+			lab.command(dir, lab.host, fs.join(lab.tools, "glossc"), "-p", path, "-c=4", "-std", "-nolocalimports", ...shared, "-importcfg", "importcfg", "-pack", "-o", last, ...files).mergeOutput().run().mapErr(e => `compiling ${w[0]} with the recorder: ` + failure(e))?;
+			cfg = cfg.filter(c => !c.startsWith(`packagefile ${w[0]}=`)).collect().concat([`packagefile ${w[0]}=${fs.join(dir, last)}`]);
+		}
+		fs.write(fs.join(dir, "importcfg"), text.join(cfg, "\n") + "\n").mapErr(e => e.error())?;
+		lab.command(dir, lab.host, fs.join(lab.tools, "glosslink"), ...pie, "-importcfg", "importcfg", "-o", "probe", last).mergeOutput().run().mapErr(e => "linking the recorder: " + failure(e))?;
+		return Ok(fs.join(dir, "probe"));
+	});
+}
+
+// partsliveRun runs that compiler on a program or a package, or on an empty
+// program with functions to answer for.
+fn partsliveRun(lab: *Lab, of: string, machine: string, env: List<(string, string)>) Result<string, string> {
+	var dir, path, files = "", "main", [fs.base(of)];
+	var more: List<string> = [];
+	if of.endsWith(".gl") {
+		dir = lab.place(of)?;
+		more = ["-importcfg", lab.imports(of, machine)?];
+	} else {
+		// (This compiles it once, which makes the files it needs.)
+		_ = lab.compilePackage(of, machine, [], [])?;
+		val name, from, names, asm = lab.packageOf(of, machine)?;
+		path = name;
+		dir = fs.join(lab.dir, "package-" + path.replace("/", "-") + "." + machine.replace("/", "."));
+		more = ["-importcfg", "importcfg", "-std", "-nolocalimports"];
+		if len(asm) > 0 {
+			more.push(...["-symabis", "symabis"]);
+		}
+		files = names.map(f => fs.join(from, f)).collect();
+	}
+	val n = scratch.add(1);
+	val out = fs.join(lab.dir, fmt.sprintf("parts%d.txt", n));
+	val osName, arch = machine.cut("/").unwrap((machine, ""));
+	var c = runnerCommand(partsliveProbe(lab)?, "-p", path, "-c=1", ...more, "-o", fmt.sprintf("parts%d.a", n), ...files).dir(dir).unsetEnv(...settings).env("GLOSS_OS", osName).env("GLOSS_ARCH", arch).env("PARTS_OUT", out);
+	for kv in env {
+		c = c.env(kv.0, kv.1);
+	}
+	c.run().mapErr(e => `the recorder of passes, for ${of}: ` + failure(e))?;
+	val said = fs.readText(out).mapErr(e => e.error())?;
+	_ = fs.remove(out);
+	_ = fs.remove(fs.join(dir, fmt.sprintf("parts%d.a", n)));
+	return Ok(said);
+}
+
+// partsliveRecorded has the functions of a program or a package before and
+// after each pass.
+fn partsliveRecorded(lab: *Lab, of: string, machine: string) Result<string, string> {
+	return partsliveKept.get(`${of} ${machine}`, () => partsliveRun(lab, of, machine, [("PARTS_PASSES", text.join(partsPasses.map(p => p.0), ","))]));
+}
+
+// partsliveAnswered is what the compiler makes of functions in the text form.
+fn partsliveAnswered(lab: *Lab, machine: string, asked: string) Result<string, string> {
+	val file = fs.join(lab.dir, fmt.sprintf("asked%d.txt", scratch.add(1)));
+	fs.write(file, asked).mapErr(e => e.error())?;
+	return partsliveRun(lab, "running/main.gl", machine, [("PARTS_ASK", file)]);
+}
+
+// partsliveCases are the functions of running/parts-cases.txt or of
+// running/parts-rules.txt for a machine, in the text form: the types are at
+// the top once for all, a place on the stack is counted from the first, and
+// what is plain is left out. What a function of parts-rules.txt has beside its
+// values is the same in nearly all, and partslivePlain puts it back.
+fn partsliveCases(root: string, file: string, machine: string) Result<string, string> {
+	val parts = (sourceOf(root, "docs/internals/running/" + file)?).split("\ncase ").collect();
+	val arch = machine.cut("/").unwrap(("", machine)).1;
+	val frame = if arch == "arm64" { 8 } else { 0 };
+	var out = "";
+	for p in parts[1:] {
+		val head, body = p.cut("\n").okOr("a case without lines")?;
+		val pass, name = head.cut(" :: ").okOr(`the case ${head} has no name`)?;
+		val lines = if file == "parts-rules.txt" { partslivePlain(body.trimEnd().split("\n").collect()) } else { body.trim().split("\n").collect() };
+		var next = 1;
+		for l in lines {
+			if l.startsWith("  v") {
+				next = max(next, 1 + int.parse(l.words().collect()[0][1:]).unwrap(0));
+			}
+		}
+		val blocks = len(lines.filter(l => l.startsWith("block ")).collect());
+		val at = lines.findIndex(l => l.startsWith("block ")).unwrap(0);
+		val names: List<string> = if lines.any(l => l.startsWith("names ")) { [] } else { ["names []"] };
+		out += text.join([`=== before ${pass}`, `func "${name}" ${arch} frame ${frame}`, `ids v${next} [] b${blocks + 1} []`, parts[0].trim(), ""], "\n");
+		for l in [...lines[:at], ...names, "kept []", ...lines[at:], "end"] {
+			out += regexOf(`@\+(\d+)`).replaceWith(l, m => `@${frame + int.parse(m.groupAt(1).unwrap("0")).unwrap(0)}`) + "\n";
+		}
+	}
+	return Ok(out);
+}
+
+// partslivePlain puts back what a function of parts-rules.txt leaves out: the
+// one block, its first three values, the positions, which are all unknown,
+// and the type of the results.
+fn partslivePlain(lines: List<string>) List<string> {
+	var out: List<string> = [];
+	val typ: Map<string, string> = {"v1": "t17"};
+	var last = "";
+	val own = "own abi 1 args [] results []";
+	val start = ["  v1 = InitMem t17 (?)", "  v2 = SP t11 (?)", "  v3 = SB t11 (?)"];
+	var values: List<string> = [];
+	for l in lines {
+		if !l.startsWith("  v") {
+			if l.startsWith("block ") { values.push(l); } else { out.push(l); }
+			if l.startsWith("block b1 ") { values.push(...start); }
+			continue;
+		}
+		val w = l.words().collect();
+		last = w[0];
+		var line = l;
+		if w[2] == "MakeResult" && !w[3].startsWith("t") {
+			out.push(`type t99 RESULTS fields [${text.join(w[3:].map(a => typ.get(a).unwrap(a)), " ")}] "(results)"`);
+			line = l.replace(" MakeResult ", " MakeResult t99 ");
+		} else {
+			typ[w[0]] = w[3];
+		}
+		values.push(if line.endsWith(")") { line } else { line + " (?)" });
+	}
+	if !lines.any(l => l.startsWith("own ")) { out.push(own); }
+	if !lines.any(l => l.startsWith("block ")) { values = [`block b1 Ret (?) entry on [${last}] from [] to []`, ...start, ...values]; }
+	return [...out, ...values];
+}
