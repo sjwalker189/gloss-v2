@@ -494,7 +494,8 @@ changes(n, ch):
     if n is IncDecStmt:
         changesPlace(n.target, ch)
     if n is CallExpr
-            and n.callee is FieldExpr:
+            and n.callee is FieldExpr
+            and n.callee.base /= none:
         changesPlace(n.callee.base, ch)
     for c in n.children: changes(c, ch)
 
