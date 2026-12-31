@@ -12,9 +12,9 @@ The site's check holds this file to the tree and to the site. Every source a cha
 | --- | --: | --: | --: | --: | --: |
 | Language definition and plan (L) | 3 | 4 | 3 | 0 | 8,600 |
 | 1 Reading source | 11 | 11 | 10 | 1 | 28,800 |
-| 2 Understanding it | 18 | 23 | 18 | 0 | 61,700 |
-| 3 Lowering | 42 | 47 | 34 | 8 | 128,700 |
-| 4 SSA | 27 | 32 | 20 | 7 | 99,200 |
+| 2 Understanding it | 18 | 24 | 18 | 0 | 61,700 |
+| 3 Lowering | 42 | 52 | 34 | 8 | 128,700 |
+| 4 SSA | 27 | 47 | 20 | 7 | 99,200 |
 | 5 Machine code | 16 | 18 | 10 | 6 | 53,200 |
 | The assembler's language (A) | 3 | 3 | 3 | 0 | 7,600 |
 | 6 The executable | 20 | 22 | 13 | 7 | 57,200 |
@@ -26,7 +26,7 @@ The site's check holds this file to the tree and to the site. Every source a cha
 | Bootstrapping (Z) | 3 | 6 | 2 | 1 | 18,800 |
 | Testing and debugging each stage (T) | 6 | 6 | 6 | 0 | 13,200 |
 | Tools on the same trees (X) | 4 | 5 | 0 | 4 | 11,000 |
-| **All** | **211** | **242** | **167** | **44** | **687,900** |
+| **All** | **211** | **263** | **167** | **44** | **687,900** |
 
 ## What most threatens the aim
 
