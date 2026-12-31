@@ -921,14 +921,7 @@ The other simple way is to keep every operand, always. It is right, and it would
 
 ## Where the compiler is wrong
 
-The pseudocode is what is right. The compiler of 1.0.0-rc.4 does something else for these programs. A check of this site compiles and runs them, and fails when one is mended.
-
-{{check bodies-broken}}
-| Program | What the compiler says, or the program prints | Why |
-| --- | --- | --- |
-| `fn g(x: int \| string \| bool, n: int) {} fn f(x: int \| string) { g(:x, n: ask(1) ?? 2); }` | `a member of the union` | a kept `:a` is not widened |
-
-Two more have no effect that a program can show: conversions made by `?` and `??` have the position 1:1, and names in the wrong order are not noticed for the structs of the compiler's and runtime's own packages.
+The pseudocode is what is right. The compiler does two other things, with no effect that a program can show: conversions made by `?` and `??` have the position 1:1, and names in the wrong order are not noticed for the structs of the compiler's and runtime's own packages.
 
 ## Cost
 

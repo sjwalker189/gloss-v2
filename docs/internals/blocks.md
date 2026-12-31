@@ -71,7 +71,6 @@ is held to is in the last column.
 | `bodies-words` | check | the words that no page defines, all of them | `running/bodies/host.gl` |
 | `bodies-others` | check | the kinds of nodes that chapters 3.5 and 3.6 leave to others | the bodies of the tree |
 | `bodies-planted` | check | mistakes of `running/bodies/planted.txt` | the made programs, which show each of them |
-| `bodies-broken` | check | a program that the compiler gets wrong, and what it says or the program prints | the compiler |
 | `stmts-steps` | fence | `main`, or statements: each statement of the walk with the names that it declares | the pseudocode, run |
 | `stmts-paths` | fence | a function: each statement with the paths that are narrowed before it | the same |
 | `stmts-tails` | fence | a function: each last expression, what it is the value of, and the type that is wanted | the same |
