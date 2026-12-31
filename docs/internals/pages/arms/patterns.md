@@ -9,16 +9,15 @@ place: 2
 fn f(p: (Shape, ?int)) int { return match p { (Rect(w, 3), Some(k)) if k > 0 => w, _ => 0 }; }
 ```
 
-A pattern is a tree, and a match needs from it two flat lists: the conditions that all have to hold, and the variables with the part of the value that each is. One walk over the pattern collects both. It has the pattern in one hand and the *path* in the other, an expression in the unit for the part of the value that the pattern stands against: first the subject's variable, then `.t2.F0`, then `.t2.F0._1`.
+A match needs two flat lists from a pattern: the conditions that all have to hold, and the variables with the part of the value that each is. One walk over the pattern collects both. With each pattern goes its *path*, an expression in the unit for the part of the value that the pattern stands against: first the subject's variable, then `.t2.F0`, then `.t2.F0._1`.
 
-A path is not a variable and is written out every time it is used, so a long one appears often. It does no harm. A path only reads fields and elements of a variable that nobody changes.
+A path is not a variable and is written out every time it is used. That is safe, for it only reads fields and elements of a variable that nobody changes.
 
 {{check arms-elsewhere}}
 | Procedures | What they do | Page |
 | --- | --- | --- |
 | `typesOf`, `memberTag`, `member` | the tests of an arm that names types; the tag of a union's member; the part that holds it | [Types](types.md) |
 | `isUnion`, `declareParts` | whether a type is a union; the declarations of an arm's names | [A match](match.md) |
-| `reached` | an enum behind pointers | [The keyed form](keyed.md) |
 | `typeOf`, `conv`, `default`, `zero`, `tagTest`, `slotName`, `cast`, `as`, `implicit` | an expression, its type and its conversion; a zero value; a comparison of a tag; the name of a slot; conversions of elements | [Expressions](../bodies/expressions.md) |
 | `emit`, `begin`, `finish`, `scopeAt`, `localOf`, `stmt`, `elseOf`, `beginIf`, `endIf`, `panics` | the writer; a statement; what stands behind `else`; an `if` of the compiler's own; a call of `panic` | [Function bodies](../bodies/statements.md) |
 | `callTo` | a call by symbol | [Calls](../bodies/calls.md) |
@@ -42,23 +41,23 @@ A path is not a variable and is written out every time it is used, so a long one
 ## The walk
 
 ```pseudo | Adds to f what p asks of x, and what it names. x is a path with its type.
-found(p, a):
+found(plan, a):
     f <- Found(tests: [], names: [])
-    x <- p.value
-    if p.byType: typesOf(x, a, f)
+    x <- plan.value
+    if plan.byType: typesOf(x, a, f)
     else:
-        if p.keyed
+        if plan.keyed
                 and a.pattern.variant
                     /= none:
-            x <- reached(x, p.pos)
+            x <- reached(x, plan.pos)
         pattern(a.pattern, x, f)
     return f
 
 pattern(p, x, f):
     if p is WildcardPat: return none
     if p.var /= none:
-        append Named(var: p.var, part: x)
-            to f.names
+        append NamedPart(var: p.var,
+            part: x) to f.names
         return none
     if p is TuplePat:
         for i in indexes(p.elements):
@@ -114,7 +113,7 @@ alone(p, x):
     return allOf(f.tests, p.pos)
 ```
 
-`found` starts the walk for an arm. If the arm names [types of a union](types.md), the tests are about the tag. In the keyed form an enum behind a pointer is reached first, since the switch has done so too.
+`found` starts the walk for an arm. If the arm names [types of a union](types.md), the tests are about the tag. In the keyed form [an enum behind a pointer is reached](#a-variant) first, since the switch has done so too. The elements for that have the place of the match, `plan.pos`, and all others that of their pattern, `p.pos`.
 
 The kinds in the order of the procedure:
 
@@ -126,11 +125,12 @@ The kinds in the order of the procedure:
 | `fn f(p: (int \| string, int)) bool { return match p { ("a", _) => true, _ => false }; }` | `var .t1: bool; switch var .t2 = p; { case ((.t2.F0._tag == 1) && (.t2.F0.V2 == "a")): .t1 = true; case true: .t1 = false; } return .t1;` |
 
 - `_` asks nothing and names nothing. A name asks nothing.
-- A tuple hands its fields on. It asks nothing itself.
+- A tuple hands its fields on. It asks nothing itself. The pattern `()`, as in `Ok(())`, is a tuple without elements: its value is a `void`, which is no tuple, so nothing may ask for its parts.
 - An alternative, `1 | 2`, is one test: each side alone, joined by `||`. A name cannot stand in one, [as the checker knows](../patterns/names.md).
-- If the value is a union and the pattern is for a member's value, the tag is asked first, and then the pattern against the member. The two become one test. Without the first question `"a"` would be compared with the field of the string whatever the union holds, and an `int | string` with a 0 would be equal to `""`.
+- A union that stands in another value, as in a tuple or an `Option`, can have a pattern for a member's value. The arms of a match on the union itself name types, and there the checker refuses a value. The tag is asked first, and then the pattern against the member. The two become one test. Without the first question `"a"` would be compared with the field of the string whatever the union holds, and an `int | string` with a 0 would be equal to `""`.
 - A computed constant whose type is the union itself is compared as a whole.
-- A constant or `nil` is compared. The last case is the older `Some(x)` for a pointer, a type of the base layer: it asks for "not nil".
+- A constant or `nil` is compared.
+- The last case is `Some(x)` for an interface. It asks for "not nil", and `x` stands against the interface itself. The usual one is `if val Some(r) = recover()`: the result of `recover` is an `any`, which is `nil` if there was no panic.
 
 ```pseudo | The type that a pattern in a union is for, and a constant as a value.
 isValueOf(p, t):
@@ -158,7 +158,7 @@ If the value is an interface, `match x { 3 => … }` compares the interface with
 
 What "equal" means is the back end's matter: `OEQ` for two values of the type. For a string it is length and bytes, for an `f64` the machine's comparison, so a pattern never fits a NaN.
 
-Two lines of chapter 3.5 are added here, for complex numbers. Only the [[base layer]] has them, and only in functions with a match.
+Two procedures of chapter 3.5 grow here, for complex numbers. Only the [[base layer]] has them, and only in functions with a match.
 
 ```arms-change expressions | In `constantIn` of Expressions: the constant 0 as a complex number is `0 + 0i`.
       if u.class = "whole":
@@ -180,6 +180,22 @@ Two lines of chapter 3.5 are added here, for complex numbers. Only the [[base la
 ```
 
 ## A variant
+
+```pseudo | An enum may be behind pointers: a match on p and one on *p ask the same.
+enumAt(t):
+    while t.under is Pointer:
+        t <- t.under.elem
+    if t.under is Enum: return t
+    return none
+
+reached(x, pos):
+    while x.type.under is not Enum:
+        x <- Typed(
+            type: x.type.under.elem,
+            x: exprUnaryOp(op: "ODEREF",
+                pos: pos, x: x.x))
+    return x
+```
 
 ```pseudo | The tag, and then the values in the slots.
 variant(p, x, f):
@@ -234,7 +250,46 @@ slot(x, atom, pos):
 2. A field with two atoms is a string in two slots, address and length. `exprGlossStrHeader` makes the string of them. The length is a `u64` in its slot.
 3. Any other field has one slot. If the slot has another type, because variants share it, the value is converted. An `int` comes out of an `i64`.
 
-This happens whether or not the tag is right, wherever the path is written, and that is why the tests are in this order: `&&` asks the tag, and only then reads what it stands for.
+The slot is read wherever the path is written, whether or not the tag is right. So the tests are in this order: `&&` asks the tag, and only then reads what it stands for.
+
+### The type of the tag
+
+A tag is one byte as long as 256 numbers are enough. An enum with 257 variants has a tag of four bytes, and then the constants must have that type too. The pages of 3.5 wrote `u8` for all. These lines put it right, there and here.
+
+```pseudo | The type of the tag of an enum or a union. A union with nil has one value more.
+tagType(t):
+    if t.under is Enum:
+        n <- len(t.under.variants)
+    else: n <- len(t.under.members)
+    if t.under is Union
+            and t.under.hasNil:
+        n <- n + 1
+    if n > 256: return basic("u32")
+    return basic("u8")
+```
+
+```arms-change expressions | In `tagTest` of Expressions.
+-         pos: pos, y: small(pos, tag))
++         pos: pos, y: tagOf(t, tag, pos))
+
+- small(pos, n):
++ tagOf(t, n, pos):
+      return exprConst(pos: pos,
+-         type: basic("u8"), value: text(n))
++         type: tagType(t), value: text(n))
+```
+
+```arms-change expressions | In `variantValue`.
+-         value: small(pos, i))]
++         value: tagOf(t, i, pos))]
+```
+
+```arms-change expressions | In `unionValue`.
+-             value: small(pos, f - 1)),
++             value: tagOf(t, f - 1, pos)),
+```
+
+`nil` has the number 0 in the unions that have it, so a union of 256 types with `nil` needs the wider tag, and one of 256 without does not.
 
 ## A list
 
@@ -261,7 +316,7 @@ listPattern(p, x, f):
                     to: fromEnd(x, at,
                         len(es) - 1 - i),
                             limit: none)
-                append Named(
+                append NamedPart(
                     var: es[i].var,
                     part: Typed(
                         type: x.type,
@@ -298,9 +353,9 @@ fromEnd(x, pos, k):
 | --- | --- |
 | `fn f(xs: List<int>) int { return match xs { [] => 0, [a] => a, [a, ...mid, 9] => a + len(mid), _ => 1 }; }` | `var .t1: int; switch var .t2 = xs; { case (len(.t2) == 0): .t1 = 0; case (len(.t2) == 1): var a = .t2[0]; .t1 = a; case ((len(.t2) >= 2) && (.t2[(len(.t2) - 1)] == 9)): var a = .t2[0]; var mid = .t2[1:(len(.t2) - 1)]; .t1 = (a + len(mid)); case true: .t1 = 1; } return .t1;` |
 
-A rest, `...` or `...mid`, stands for any number of elements, also for none. Without it the length has to be equal, with it at least the number of the other patterns. The elements before it are counted from 0, and those behind it back from the length. The rest is a slice of the list and copies nothing.
+A rest, `...` or `...mid`, stands for any number of elements, also for none, and a list pattern has one at most. Without it the length has to be equal, with it at least the number of the other patterns. The elements before it are counted from 0, and those behind it back from the length. The rest is a slice of the list and copies nothing.
 
-The length is the first test, so no index can be out of range. The back end does not know that and tests each index again, unless it can prove it.
+The length is the first test, so no index can be out of range.
 
 ## Tests in a row
 
@@ -322,7 +377,7 @@ joinedBy(op, ts, pos):
         y: joinedBy(op, ts[1:], pos))
 ```
 
-`a && (b && c)` and `(a && b) && c` run alike. But a unit is compared element by element, and Gloss's nests to the right.
+`a && (b && c)` and `(a && b) && c` run alike, but in a unit they are two, and Gloss's nests to the right.
 
 ## if val
 
@@ -337,12 +392,13 @@ patternIf(b, s, open, n):
     f <- Found(tests: [], names: [])
     pattern(s.pattern, x, f)
     c <- allOf(f.tests, s.pos)
-    p <- scopeAt(b, n.pos)
+    from <- scopeAt(b, n.pos)
     outer <- begin(b)
     declareParts(b, f.names)
-    for t in n.stmts: stmt(b, t)
+    for y in n.stmts: stmt(b, y)
     stmts <- finish(b, outer)
-    then <- Block(open: p, stmts: stmts,
+    then <- Block(open: from,
+        stmts: stmts,
         close: scopeAt(b, n.end))
     if s is IfStmt: others <- elseOf(b, s)
     else:
@@ -385,7 +441,7 @@ keptValue(b, e, t):
           if s.init /= none
 ```
 
-The difference from `if`: what `v` needs is written into the first part of the `if` and not before the statement. So in `else if val …` it runs only when the tests before it have failed.
+The difference from `if`: what `v` needs is written into the first part of the `if` and not before the statement. So in `else if val …` it runs only when the tests before it have failed. It also gives another order of the variables: `keptValue` takes its own first, and those that `v` needs come behind it.
 
 ## for val
 
@@ -417,8 +473,6 @@ patternLoop(b, s):
           emit(b, rangeLoop(b, s))
 ```
 
-A `continue` in the body starts the next turn, and there `v` is worked out again, as it should be. The `break` of the else is written by the compiler and needs no label, for the loop is the nearest thing around it.
-
 ## val P = v
 
 `val [a, b] = xs` declares names in the block where it stands. Only a list can be taken apart so, by a pattern of names, `_` and a rest. It panics if the list has another length. (`val a, b = pair()` is no pattern but a [declaration of two names](../bodies/statements.md#declarations-and-assignments).)
@@ -426,7 +480,7 @@ A `continue` in the body starts the next turn, and there `v` is worked out again
 ```pseudo | The declaration. The only test there can be is the length, and it is the first.
 takeApart(b, s):
     x <- keptValue(b, s.value,
-        default(typeOf(b, s.value)))
+        typeOf(b, s.value))
     f <- Found(tests: [], names: [])
     pattern(s.pattern, x, f)
     es <- s.pattern.elements
@@ -465,19 +519,17 @@ takeApart(b, s):
 +         return takeApart(b, s)
 ```
 
-The message says what the source says. The patterns are given by their text, joined by a comma and a blank, however the source is laid out. If the list may have any length, `val [...all] = xs`, there is no test.
-
-Here a name does not stand for a part, as in a guard. It is a variable of its own. If it did stand for its part, a function that captures `a` would have nothing to capture.
+The message has the patterns by their text, joined by a comma and a blank, however the source is laid out. If the list may have any length, `val [...all] = xs`, there is no test. What the value needs has been written before the statement by `plain`, as for any declaration, so here the variable of the value gets its number after those: `keptValue` finds nothing left to hoist.
 
 ## Why so
 
 **Why are the names declared after all tests, and not when they are met?** A test that fails later would leave variables that hold parts of a variant that is not there. With an address in such a slot this would even reach the garbage collector. With all tests in one condition, no name exists before the arm is chosen.
 
-**Why is the value kept, even for `if val Some(k) = opt`?** The path is written several times, once for the tag and once for each name. If it were `opt` itself, a body that assigns to `opt` would be harmless, for the names are read first. But if the value has a call in it, it would run several times. One rule for all is shorter, and a variable that is only read costs nothing in the machine code.
+**Why is the value kept, even for `if val Some(k) = opt`?** The path is written several times, once for the tag and once for each name. A call in the value would run as often.
 
 ## Cost
 
-One visit for each pattern. The path grows with the depth, and is written once for each test and each name below it, so a pattern of depth *d* gives elements in the order of *d* for each. Patterns in the tree are rarely more than three deep.
+One visit for each pattern. A path is written out for each test and each name, and is as long as the pattern is deep.
 
 ## What can wait
 

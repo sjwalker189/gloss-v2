@@ -9,9 +9,9 @@ place: 1
 fn f(xs: Iterator<int>) int { for x in xs { if x > 9 { break; } count += x; } return count; }
 ```
 
-An iterator is no list that a loop could walk along. It is a function that gives values one after the other, and it wants to know from whoever takes them whether to go on. In Gloss's memory it is just that: `Iterator<int>` is `fn(fn(int) bool)`, a function that takes a function. The word for the inner one is *yield*. It is called for each value, and answers `true` for "the next one, please".
+An iterator is a function that gives values one after the other, and asks whoever takes them whether to go on. In memory `Iterator<int>` is `fn(fn(int) bool)`, a function that takes a function. The inner one is called *yield*. It is called for each value, and answers `true` for the next one.
 
-So the loop is turned inside out. Its body becomes the function, and the loop is one call of the iterator. This is easy while the body only runs from its start to its end. It is the ways out that need work: a `return` in the body is to leave the function `f`, but there it can only leave the function that the body has become.
+So the loop is turned inside out. Its body becomes the function, and the loop is one call of the iterator. It is the ways out of the body that need work: a `return` in it is to leave the function `f`, but there it can only leave the function that the body has become.
 
 | In the body | becomes |
 | --- | --- |
@@ -96,13 +96,9 @@ iteratorLoop(b, s):
     return none
 ```
 
-1. Take the types that the yield function gets. The type of the iterator says them.
-2. Give each a variable: the loop's, or a temporary if the loop names fewer.
-3. If something in the body returns, declare a variable for each result of the function, and one for the mark. They stand before the call and are zero.
-4. Call the iterator with the body as a function.
-5. If something in the body returns, test the mark, and leave with the results.
+Each value that the yield function gets has a variable: the loop's, or a temporary if the loop names fewer. If something in the body returns, there is a variable for each result of the function, and one for the mark. They stand before the call and are zero. Behind the call the mark is tested.
 
-All of it is in a block of its own. In the unit nothing is left that is a loop, so a label is not needed, and a `break` that would have needed one is a `return` now.
+In the unit nothing is left that is a loop, so a label is not needed, and a `break` that would have needed one is a `return` now.
 
 ```arms-change statements | In `loop` of Writing a function body, behind the lines for [a pattern](../arms/patterns.md#for-val).
 +     else if isIterator(b, s):
@@ -132,7 +128,7 @@ An iterator of pairs is one that gives tuples: `Iterator<(string, int)>` gives o
 roundOf(b, s, vars, r):
     f <- writer(s.pos, b.results, b)
     f.void <- b.void
-    f.emit <- b.emit
+    f.yielder <- b.yielder
     f.round <- r
     more <- Var(name: "",
         type: basic("bool"))
@@ -168,7 +164,7 @@ The new function has a writer of its own, as [every function without a name](../
 
 A function without a name in the body has a writer with `round` none again. Its `return` is its own.
 
-```graph | A loop whose body returns. The function of the body captures the three variables of the function around, and sets them.
+```graph | A loop whose body returns, in a function with two results. The function of the body captures the three variables of the function around, and sets them.
 f : results r1, r2 / mark done / call of the iterator / if done: return r1, r2
 yield : the body of the loop
 f -> yield
@@ -184,7 +180,7 @@ yield -> f : r1, r2, done
       label <- s.label
 ```
 
-A `break` in a loop inside of the body is about that loop, and stays. A `break` without a label in a `match` in the body is about the loop, and becomes an answer.
+A `break` in a loop inside of the body is about that loop, and stays. One in a `match` in the body is about the loop around the match, and becomes an answer.
 
 ## Leaving the function
 
@@ -237,12 +233,7 @@ leaveWith(b, n, es):
     return leave(b, n, xs)
 ```
 
-`leave` is what every way out of a function now goes through:
-
-1. Without a `round` it is a `return`.
-2. Else each value goes to its variable outside, the mark is set, and the answer is `false`. The iterator then has nothing more to do and returns. Behind the call the mark is found, and the loop leaves with the values.
-
-Step 2 may happen in a loop in a loop. The outer loop's writer has a `round` too, so its `leave` does the same once more, one level further out.
+Every way out of a function now goes through `leave`. Without a `round` it is a `return`. Else each value goes to its variable outside, the mark is set, and the answer is `false`. The iterator then returns, the mark is found behind the call, and the loop leaves with the values. In a loop in a loop the outer writer has a `round` too, so its `leave` does the same once more, one level further out.
 
 If the function has several results, all expressions are worked out before the first variable is set, as far as one can see the difference: when one call gives them all, `return two();`, they need variables in between. In `leaveWith` the variables outside are used once before the values are converted. This only fixes the order in which they are captured, and the unit has the captured variables in that order.
 
@@ -281,13 +272,11 @@ Gloss does not, because `Iterator<T>` is opaque. Only a [generator](generators.m
 
 ## Why so
 
-**Why not a loop that asks for the next value?** Then the iterator would be an object with a state, and for a walk over a tree the state is a stack that the programmer has to keep. As a function that is given a function, the walk is two calls of itself. The price is the work on this page.
-
-**What does it cost to run?** As written, a call for each value through a pointer, and the captured variables in memory. The back end [[puts the functions in line => 3.25]] where it can. After that the loop over a list's iterator is a loop again.
+**Why not a loop that asks for the next value?** Then the iterator would be an object with a state, and for a walk over a tree the state is a stack that the programmer has to keep. As a function that is given a function, the walk is two calls of itself.
 
 ## Cost
 
-One more function in the unit for each loop, and all variables that the body uses become captured ones. The compiler finds `returns` when it checks the loop.
+One more function in the unit for each loop, a call for each value, and the captured variables in memory. The back end [[puts the functions in line => 3.25]] where it can, and then the loop over a list's iterator is a loop again.
 
 ## What can wait
 

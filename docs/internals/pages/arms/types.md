@@ -9,23 +9,23 @@ place: 4
 fn f(x: int | string | bool) int { return match x { int => x + 1, string | bool => 0 }; }
 ```
 
-The arms of a match on a union name types, not patterns. They bind no new name either. In the arm `int` the name `x` itself has the type `int`. The checker calls this [[narrowing]], and to the writer it means one thing: where the source has one `x`, the unit has two or three variables, and each use of the name has to read the right one.
+The arms of a match on a union name types, not patterns. They bind no new name either. In the arm `int` the name `x` itself has the type `int`. The checker calls this [[narrowing]]. Where the source has one `x`, the unit has two or three variables, and each use of the name has to read the right one.
 
-The checker has settled that already. [For each place where a name gets a smaller type](../patterns/match.md#a-match-on-the-type) it has made a variable of its own, with the same name and the smaller type, and the uses of the name in that place point to it. So the writer declares that variable, or lets it stand for the part, and need not look at the uses at all.
+The checker has settled which. [For each place where a name gets a smaller type](../patterns/match.md#a-match-on-the-type) it has made a variable of its own, with the same name and the smaller type, and the uses of the name in that place point to it. So the writer declares that variable, or lets it stand for the part, and need not look at the uses at all.
 
 {{check arms-elsewhere}}
 | Procedures | What they do | Page |
 | --- | --- | --- |
-| `isUnion`, `beginSwitch`, `beginCase`, `endSwitch`, `armBody` | the switch, case by case | [A match](match.md) |
+| `beginSwitch`, `beginCase`, `endSwitch`, `armBody` | the switch, case by case | [A match](match.md) |
 | `tagTest`, `typeOf`, `expr`, `implicit` | a comparison of a tag; an expression and its type; a conversion | [Expressions](../bodies/expressions.md) |
 | `define`, `changes`, `changed` | a variable of the compiler; what a node can change, and whether a name is among it | [Hoisting](../bodies/hoisting.md) |
 | `scopeAt`, `begin`, `finish`, `stmt` | scopes, lists of statements, one statement | [Function bodies](../bodies/statements.md) |
-| `apart` | the functions inside of a node | [Elements](../elements/elements.md) |
+| `functionsIn` | the functions that a node makes | [Elements](../elements/elements.md#what-runs-when) |
 
 {{check arms-facts}}
 | Fields | Of | What they are |
 | --- | --- | --- |
-| `types` | an arm | the types it names, with `none` for `nil`; `none` in place of the list if it names none |
+| `types` | an arm | the types it names, with `none` for `nil`. A name for a union, `Both` with `type Both = int \| string;`, stands for all its members. `none` in place of the list if it names none |
 | `asked` | `x is T` | the type `T`, or `none` for `nil` |
 | `narrows` | an `if`, an `&&` | the names that have a smaller type in the block, or in the right side: a `Narrowed` for each |
 | `test` | a `Narrowed` | the `x is T` that shows it. Its `var` is the variable with the smaller type |
@@ -40,9 +40,9 @@ typesOf(x, a, f):
             memberTag(x.type, t), x.x,
             a.pos) to f.tests
     for v in a.narrowed:
-        append Named(var: v,
-            part: member(x, ts[0], a.pos))
-                to f.names
+        append NamedPart(var: v,
+            part: member(x, ts[0],
+                a.pos)) to f.names
 
 memberTag(u, t):
     if t = none: return 0
@@ -66,8 +66,6 @@ An arm for one type makes the subject's name a variable of that type. An arm for
 | --- | --- |
 | `fn f(x: nil \| int \| string) int { return match x { nil => 0, int => x, string if len(x) > 1 => 2, _ => 3 }; }` | `var .t1: int; switch var .t2 = x; { case (.t2._tag == 0): .t1 = 0; case (.t2._tag == 1): var x = .t2.V1; .t1 = x; case ((.t2._tag == 2) && ‹bool›((len(.t2.V2) > 1))): var x = .t2.V2; .t1 = 2; default: .t1 = 3; } return .t1;` |
 
-As in every match, the names stand for their parts while the guard is written.
-
 ## An interface
 
 ```pseudo | A match typeof of a value that is no union. The switch has the subject in over.
@@ -81,8 +79,9 @@ typeSwitch(b, m, s, r):
                 types: a.types ?? []))
         for v in a.narrowed:
             define(b, v,
-                holds(inInterface(b, s),
-                    v.type, a.pos).x)
+                asserted(
+                    inInterface(b, s),
+                    v.type, a.pos))
         armBody(b, a, r)
     endSwitch(b, w, m.end)
     return none
@@ -97,15 +96,12 @@ inInterface(b, e):
         x: implicit(e.pos, t, to,
             expr(b, e)))
 
-holds(x, t, pos):
-    if isUnion(x.type):
-        return member(x, t, pos)
-    return Typed(type: t,
-        x: exprAssert(x: x.x, pos: pos,
-            type: t, from: x.type))
+asserted(x, t, pos):
+    return exprAssert(x: x.x, pos: pos,
+        type: t, from: x.type)
 ```
 
-An interface has no tag that the front end could read. The type is behind the first word of the value, and how to compare it is [the back end's knowledge](../bodies/expressions.md). So here the unit has a switch of another sort, over the type of a value, with types in its cases. In the unit's element `over` takes the place of `tag`: it is `TypeOf`, with the place and the value. A case has `types` in place of `values`, with `none` for `nil`, and no types at all for the default. The switch gets no variable in its first part. In an arm the name is declared by an assertion, `x.(T)`, which cannot fail there.
+An interface has no tag that the front end could read. The type is behind the first word of the value, and how to compare it is the back end's knowledge. So the unit has a switch of another sort, over the type of a value, with types in its cases. In the unit's element `over` takes the place of `tag`: it is `TypeOf`, with the place and the value. A case has `types` in place of `values`, with `none` for `nil`, and no types at all for the default. The switch gets no variable in its first part. In an arm for one type the name is declared by an assertion, `x.(T)`, which cannot fail there. An arm of such a match has no guard: the checker refuses one.
 
 A type parameter is no interface. `match typeof(x)` with `x: T` first puts the value into an `any`, and the switch asks that.
 
@@ -124,9 +120,12 @@ In the last row the subject is a path, `p.x`, and there is no name that could be
 -     x <- expr(b, e)
 +     y <- inInterface(b, e)
       b.raw <- was
-+     if isUnion(y.type)
-+             or y.type.under is Interface:
-+         return holds(y, e.type, e.pos).x
++     if isUnion(y.type):
++         return member(y, e.type,
++             e.pos).x
++     if y.type.under is Interface:
++         return asserted(y, e.type,
++             e.pos)
       return exprReshape(type: e.type,
           x: payload(e.narrowed,
               variantOf(e.narrowed, "Some"),
@@ -148,8 +147,9 @@ narrowedPart(b, n):
     e <- n.test
     x <- Typed(type: typeOf(b, e.value),
         x: expr(b, e.value))
-    return Named(var: n.var,
-        part: holds(x, n.var.type, e.pos))
+    return NamedPart(var: n.var,
+        part: member(x, n.var.type,
+            e.pos))
 
 declareNarrowed(b, ns):
     for n in ns:
@@ -171,7 +171,7 @@ guardedBlock(b, s):
       if e is CastExpr:
 ```
 
-On a union, `x is T` is the comparison of the tag. (On an interface it is not allowed: `match typeof` asks that.) Behind it the name has the smaller type at two places.
+`x is T` is the comparison of the tag. The checker allows it for a union only: an interface is asked by `match typeof`. Behind it the name has the smaller type at two places.
 
 **In the block of an `if`**, `if x is int { … }`, the variable is declared at the start of the block.
 
@@ -180,7 +180,7 @@ On a union, `x is T` is the comparison of the tag. (On an interface it is not al
 +         then <- guardedBlock(b, s)
 ```
 
-**In the right side of `&&`**, `x is int && x > 1`, no variable can be declared, for this is an expression. It is the case of [the guard](match.md#names-in-a-guard) once more, and has the same answer. While the right side is written, the name stands for the part.
+**In the right side of `&&`**, `x is int && x > 1`, no variable can be declared, for this is an expression. As in [a guard](match.md#names-in-a-guard), the name stands for the part while the right side is written.
 
 ```arms-change expressions | In `binary` of Expressions.
 +     names <- b.stands
@@ -206,7 +206,7 @@ fn both(b: bool, n: int) bool { return b && n > 1; }
 fn f(x: int | string) bool { var y = x; val h = () => { y = "a"; return true; }; return y is int && both(h(), y); }
 ```
 
-If `y` stood for the part here, the program would read the number of a `y` that holds a string by then. So the right side gets a variable after all, and `&&` becomes [the `if` that it is when its right side has to be hoisted](../bodies/hoisting.md#conditions). This is one of the rare reasons to hoist an expression that has nothing in it that cannot be written.
+If `y` stood for the part here, the program would read the number of a `y` that holds a string by then. So the right side gets a variable after all, and `&&` becomes [the `if` that it is when its right side has to be hoisted](../bodies/hoisting.md#conditions).
 
 ```pseudo | Whether a name with a smaller type is used behind something that can change it, or in a function.
 needsCopy(n):
@@ -224,7 +224,7 @@ readsLate(n, e, vs, ch):
             and changed(e, ch):
         return true
     if any(usesOne(f, vs)
-            for f in apart(n)):
+            for f in functionsIn(n)):
         return true
     if n is ArrowFn or FnLit:
         ch.calls <- true
@@ -275,9 +275,9 @@ A function inside is a second reason. It runs at a time that nobody knows, and i
 
 ## Why so
 
-**Why a variable for each type and not one that is converted at each use?** Because of the closures and pointers: `() => x + 1` in an arm captures a number. And because all later stages then know the type of a name from its declaration, without asking where the name is used.
+**Why a variable for each type and not one that is converted at each use?** `() => x + 1` in an arm has to capture a number, and all later stages know the type of a name from its declaration.
 
-**Why does the arm copy the member instead of reading it at each use?** The arm may change the variable that was tested, through a pointer or by a call, and the name in the arm still has the value of the test. Nobody writes to the copy, for [the checker refuses that](../operands/changing.md#a-copy-that-a-test-has-made), and such a copy costs nothing in the machine code.
+**Why does the arm copy the member instead of reading it at each use?** The variable that was tested may change in the arm, through a pointer or by a call, and the name in the arm still has the value of the test. Nobody writes to the copy, for [the checker refuses that](../operands/changing.md#a-copy-that-a-test-has-made), and such a copy costs nothing in the machine code.
 
 ## Cost
 
@@ -296,5 +296,6 @@ Let the right side of an `&&` change the name that the left side has tested, in 
 | --- |
 | nil is counted behind the members |
 | a name is read late, behind a call that changes it |
+| a function on the right side is not asked for the name |
 | a name counts as unchanged behind every call |
 | an arm with several types asks for all of them |

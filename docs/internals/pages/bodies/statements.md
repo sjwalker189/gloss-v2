@@ -21,7 +21,7 @@ The pseudocode makes the elements as records, one for each code, with the names 
 
 - A list of values, `multiExpr`, is a list, or the record `Results` when the results of one call are given out.
 - The callee of a call is an expression, a `Bound` (a receiver and its method) or an `Instance` (a function with type arguments). In the file two bools tell which.
-- A type is the record of the type. How types, objects and dictionaries are written is the subject of [[3.3]]. A `convRTTI` or an `rtype` is the type, or the two types, that it is about.
+- A type is the record of the type, and an [[alias]] stays one: with `type Al = Point;` a `&p` of a `p: Al` has the type `*Al` in the unit, not `*Point`. For the `=` of the pseudocode the two are one type, so nothing converts one to the other. How types, objects and dictionaries are written is the subject of [[3.3]]. A `convRTTI` or an `rtype` is the type, or the two types, that it is about.
 - A block has the places where its scope opens and closes.
 
 A few records are no elements and only carry something from one procedure to another: `Typed` has an expression and its type, `Held` a node and its variable, `Into` the variable that a block's value goes to, `Return` says that it goes out of the function. Their fields are named where they are made.
@@ -79,12 +79,12 @@ The pseudocode is written like that of [the chapter on operands](../operands/mod
 | `index(x, l)` | the place of `x` in the list, or `none` |
 | `text(n)`, `join(l, s)` | the number in digits; the texts of the list with `s` between them |
 | `quoted(s)`, `unquoted(s)` | the string constant with the text `s`: the file has the bytes of `s` as they are, and the quotes are only written here to tell it from a number; the text without the quote at each end |
-| `basic(name)`, `pointerTo(t)` | the record of the type with this name; that of `*t` |
+| `basic(name)`, `pointerTo(t)` | the record of the type with this name; that of `*t`, with `t` as it is called, also if it is an alias |
 | `binaryOp(op)`, `unaryOp(op)` | the name of the back end's [operation](../ref/unit-codes.md): `OADD` for `+`, `ONOT` for `!`. As a prefix both `^` and `~` are `OBITNOT` |
 | `before(p, q)` | whether `p` is the earlier place |
 | `symbolPath(p)` | the path as it is in a symbol, by [`prefix`](../backtypes/types.md#names-and-packages) |
 | `flagBits(marks)` | the bits of [the attributes](../ref/unit-codes.md#attributes-as-bits), joined with `or`: two attributes can have a bit in common |
-| `isSpace(c)` | whether `c` is a space, a tab or the end of a line |
+| `isSpace(c)` | whether `c` is a space, a tab, a line feed or a carriage return. No other character counts |
 | `otherChapter(n)` | nothing here: a kind of node of another chapter |
 
 And these are on the next pages. For a first program each is one line: nothing is hoisted, and `conv` is `expr` with a conversion around it.
@@ -252,9 +252,9 @@ written(b, s):
 {{check bodies-others}}
 | Kind | What it is | Where |
 | --- | --- | --- |
-| `MatchExpr`, `IfPattern`, `DeclarePattern` | `match`, `if val P = x`, and `val [a, b] = xs` | [[3.7]] |
-| `IsExpr`, `AndPattern` | `x is T`, and an `&&` whose right side knows by it that `x` is a `T` | [[3.7]] |
-| `ForOther`, `YieldStmtOther` | a loop over an iterator, and `yield` | [[3.8]] |
+| `MatchExpr`, `IfPattern`, `DeclarePattern` | `match`, `if val P = x`, and `val [a, b] = xs`. On the pages of that chapter the last two are an `IfStmt` and a `DeclareStmt` with a `pattern` | [[3.7]] |
+| `IsExpr`, `AndPattern` | `x is T`, and an `&&` whose right side knows by it that `x` is a `T`: there a `BinaryExpr` with `narrows` | [[3.7]] |
+| `ForOther`, `YieldStmtOther` | a loop over an iterator, there a `ForStmt`, and `yield`, there a `YieldStmt` | [[3.8]] |
 | `Element` | `<Div>…</Div>` | [[3.9]] |
 | `TypeDecl` | a type inside of a function. Nothing is written in its place: it is an object of the package with a number behind its name | [[3.3]] |
 | `ContextName` | the word `context` | a call of the prelude's `Gloss_context`, and `Gloss_setContext` with a copy after a change |

@@ -9,7 +9,7 @@ place: 1
 fn f(n: int) Node<int> { return <Box id="a" size={n}>Hello {n}</Box>; }
 ```
 
-[The lexer](../lexer-modes.md) and [the parser](../exprs/operands.md) have made a node of the element, with a tag, attributes and what stands between the tags. The rest is short. An element is another way to write a value: a tag that is a struct is a construction, and one that is a function is a call. The compiler knows no names of tags and nothing of HTML. All that is particular to one kind of user interface is in the package that declares the *node type*.
+[The lexer](../lexer-modes.md) and [the parser](../exprs/operands.md) have made a node of the element, with a tag, attributes and what stands between the tags. A tag that is a struct is a construction, and one that is a function is a call. The compiler knows no names of tags and nothing of HTML. All that is particular to one kind of user interface is in the package that declares the *node type*.
 
 `Node<int>` above is such a type, an interface. Its package has four functions that the compiler calls by their names:
 
@@ -24,11 +24,11 @@ Three of them take functions, not values. The package decides when to call them,
 
 ## What the checker does
 
-1. A tag is a name, or `pkg.Name`. It has to be a struct type or a function with one result, without type parameters.
-2. An attribute is a field of the struct, or a parameter of the function. If there is none of the name, one with a `_` behind it is taken: `type` is `type_`, since `type` is a word of the language. If the struct has neither, but a map `attrs`, the attribute becomes an entry of it, and `data-id` finds its place there. Else it is an error. So is an attribute that gives what another has given: the same one twice, `children` beside something between the tags, or `attrs` beside `data-id`.
-3. The value has to fit the type. For an attribute without a value the type must be `bool`. If the type is an enum with the variants `Static` and `Reactive`, such as `Prop<string>`, or an `Option`, the value has to fit what is inside.
-4. A parameter without a default value needs an attribute, and so does a field that has no zero value either. The children count as given, if only as an empty list. A variadic parameter gets nothing, and no attribute may name it.
-5. If there is something between the tags, a field or parameter `children` has to be a list of nodes.
+1. A tag is a name, or `pkg.Name`. It has to be a struct type or a function with one result, and neither may have type parameters.
+2. An attribute is a field of the struct, or a parameter of the function. If there is none of the name, one with a `_` behind it is taken: `type` is `type_`, since `type` is a word of the language. If the struct has neither, but a map `attrs`, the attribute becomes an entry of it, and `data-id` finds its place there. Else it is an error. So is an attribute that gives what another has given: the same one twice, or `attrs` beside `data-id`.
+3. The value has to fit the type. For an attribute without a value the type must be `bool`. If the type is an enum with the variants `Static` and `Reactive`, such as `Prop<string>`, or with `Some` and `None`, as `Option` is, the value has to fit what is inside.
+4. A parameter without a default value needs an attribute, and so does a field that has neither a default nor a zero value, such as a `*Point`. This is [the rule of a construction](../callsch/construct.md). A parameter `children` never needs one. A variadic parameter gets nothing, and no attribute may name it.
+5. If there is something between the tags, a field or parameter `children` has to be a list of nodes, and there may be no attribute `children` as well.
 6. The type of the element is the struct, or the result of the function. A fragment has the type that its place expects.
 7. In a part that becomes a function of its own (below), `return`, `x?`, `yield`, and a `break` or `continue` of a loop outside are refused. They would leave a function that is called later, by somebody else.
 
@@ -145,7 +145,9 @@ attributeValue(b, a, t):
             return variantValue(b, t,
                 variantOf(t, "Reactive"),
                 a.pos, [x])
-    else if t.under is Enum:
+    else if t.under is Enum
+            and variantOf(t, "None")
+                /= none:
         i <- variantOf(t, "Some")
     if i /= none:
         return variantValue(b, t, i,
@@ -237,7 +239,7 @@ trimmed(ls):
     return join(out, " ")
 ```
 
-Text is written over several lines so that the source looks well, and these line breaks and blanks are not meant. The rule is that of JSX:
+The line breaks and blanks that only lay out the source are not meant. The rule is that of JSX:
 
 1. Split the text into its lines.
 2. Take the white space at the start of each line but the first, and at the end of each but the last.
@@ -252,7 +254,7 @@ So the blank in `Hello {n}` stays, since it stands at the end of the last line, 
 | `fn f() Node<int> { return <Bare>  one\n    two  \n\n</Bare>; }` | `return ‹Node<int>›(Bare{0: false, 1: ‹any›(0), 2: "", 3: List<Node<int>>{text<int>("  one two")}});` |
 | `fn f(n: int) Node<int> { return <><Lone size={n}/> and </>; }` | `return fragment<int>(‹Node<int>›(Lone{0: n}), text<int>(" and "));` |
 
-(`\n` stands for a line break here.) An element between the tags is made at once, and converted to the node type. Anything in braces goes to `child` as a function, also an element in braces.
+(`\n` stands for a line break here.) White space is what `isSpace` of [Function bodies](../bodies/statements.md) takes: a carriage return too, so that a file from Windows gives the same text, but not a no-break space. An element between the tags is made at once, and converted to the node type. Anything in braces goes to `child` as a function, also an element in braces.
 
 ## A component
 
@@ -334,7 +336,7 @@ partsNow(e, inside):
     return out + [c.value
         for c in e.content if c.isElement]
 
-apart(n):
+functionsIn(n):
     if n is ArrowFn or FnLit: return [n]
     if n is not Element: return []
     now <- partsNow(n, false)

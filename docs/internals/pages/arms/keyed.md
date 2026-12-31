@@ -1,70 +1,50 @@
 title: A match by its key
 tab: The keyed match
 search: When the Gloss compiler writes a match as a switch over a tag, a number, a string or a bool, how the keys of its arms are collected, when an arm is dropped, and when the last arm loses its test.
-need: An optimization. A first version can write every match in the plain form.
+need: An optimization. A first version can write every match in the plain form, and leave out this page.
 chapter: 3.7
 place: 3
 
-{{dump unitform Body area :: 0000 :: _tag | stmtSwitch | How the body of `area` begins. The switch has a tag, the field `_tag` of the subject's variable.}}
-
-`area` asks of one value which of two numbers its tag is. As a list of conditions, the back end would compare one after the other. As a switch over the tag, with a constant for each case, it can choose: a binary search, a table of addresses, and for strings a search by length first. So if each arm of a match asks for nothing but constants of one *key*, the match gets this form.
-
-```arms-written | The same as text.
+```arms-written | A switch over the tag of the enum. The last arm has no test.
 fn f(s: Shape) int { return match s { Circle(_) => 1, Rect(w, h) => w * h, Text(_) | Empty => 2, Pair(_, n) => n }; }
 ```
 
-The last arm has no test. This is explained below.
+As a list of conditions, the back end would compare the tag with one number after the other. As a switch over the tag, with a constant for each case, it can choose: a binary search, a table of addresses, and for strings a search by length first. So if each arm of a match asks for nothing but constants of one *key*, the match gets this form.
 
 {{check arms-elsewhere}}
 | Procedures | What they do | Page |
 | --- | --- | --- |
 | `slotName` | the name of the field for a slot or the tag | [Expressions](../bodies/expressions.md#a-value-in-an-enum) |
+| `enumAt`, `reached`, `tagType` | the enum that a type is or points to; the value there; the type of its tag | [Patterns](patterns.md#a-variant) |
 
 ## What the key is
 
-```pseudo | x is the subject. The key is an expression with its type, or none.
+```pseudo | Whether a match on a value of type t can have a key, and the key of the subject x, an expression with its type.
+hasKey(t):
+    if enumAt(t) /= none: return true
+    u <- t.under
+    return u is Basic
+        and (u.class = "whole"
+            or u.name in ["string",
+                "bool"])
+
 switchKey(x, pos):
     e <- enumAt(x.type)
-    if e /= none:
-        return Typed(type: tagType(e),
-            x: exprFieldVal(x: reached(x,
-                pos).x, pos: pos,
-                    name: slotName(e,
-                        "tag")))
-    u <- x.type.under
-    if u is Basic
-            and (u.class = "whole"
-                or u.name in ["string",
-                    "bool"]):
-        return x
-    return none
-
-enumAt(t):
-    while t.under is Pointer:
-        t <- t.under.elem
-    if t.under is Enum: return t
-    return none
-
-reached(x, pos):
-    while x.type.under is not Enum:
-        x <- Typed(
-            type: x.type.under.elem,
-            x: exprUnaryOp(op: "ODEREF",
-                pos: pos, x: x.x))
-    return x
+    if e = none: return x
+    return Typed(type: tagType(e),
+        x: exprFieldVal(x: reached(x,
+            pos).x, pos: pos,
+                name: slotName(e,
+                    "tag")))
 ```
 
-1. For an enum, the key is its tag. The enum may be behind pointers: `match *p` and `match p` ask the same, and `reached` follows them.
-2. For a whole number, a string or a `bool`, the key is the value itself.
-3. For anything else there is none. An `f64` would do, but the back end gains nothing for it. A union has a tag as well, but its arms are [written by type](types.md).
+For an enum, also one behind pointers, the key is its tag. For a whole number, a string or a `bool` it is the value itself. For anything else there is none. An `f64` would do, but the back end gains nothing for it. A union has a tag as well, but its arms are [written by type](types.md).
 
 ## The keys of the arms
 
 ```pseudo | The arms with their keys, or none if the match needs the plain form. Consts is what one pattern asks for: some values, or all.
 keyedArms(m, t):
-    k <- switchKey(Typed(type: t,
-        x: none), none)
-    if k = none
+    if not hasKey(t)
             or any(a.guard /= none
                 for a in m.arms):
         return none
@@ -81,9 +61,11 @@ keyedArms(m, t):
                 append v to new
         if ks.all or new /= []:
             append a with keys: new to out
-    if len(out) > 1 and len(seen) > 2:
-        a <- last(out)
-        a.keys <- []
+    if e /= none and len(out) > 1:
+        n <- len(e.under.variants)
+        if n > 2 and len(seen) = n:
+            a <- last(out)
+            a.keys <- []
     return out
 
 keysOf(p, isEnum):
@@ -126,75 +108,43 @@ The match has the form if
 
 A tuple of names counts as a name: `Pair((a, b))` never fails. A computed constant has no value yet when the unit is written, so an arm with one makes the match plain.
 
-A constant that an earlier arm had is left out, because the back end refuses a switch with the same constant twice. If an arm has no key left, nothing can reach it and it is dropped as a whole. Two constants are the same if their texts are: of a whole number the decimal digits, of a string the text with quotes. All constants of a match have been converted to one type before, so one value has one text.
+A constant that an earlier arm had is left out. The back end sorts the constants of a switch, and of two that are equal it could not say which came first. If an arm has no key left, nothing can reach it and it is dropped as a whole. The checker refuses `1 => 1, 1 => 2`, where the same text stands twice, but not what the table below has: a constant that comes again under a name, in an alternative, or in another spelling. Two constants are the same here if their values have the same text: of a whole number the decimal digits, of a string the bytes. All constants of a match have been converted to one type before, so one value has one text.
 
 {{check arms-written}}
 | Program | The body of `f` |
 | --- | --- |
 | `const One = 1; fn f(n: int) int { return match n { 1 => 1, One \| 2 => 2, _ => 3 }; }` | `var .t1: int; switch var .t2 = n; .t2 { case 1: .t1 = 1; case 2: .t1 = 2; default: .t1 = 3; } return .t1;` |
-| `fn f(s: string) int { return match s { "a" \| "b" => 1, _ => 0 }; }` | `var .t1: int; switch var .t2 = s; .t2 { case "a", "b": .t1 = 1; default: .t1 = 0; } return .t1;` |
+| `fn f(s: string) int { return match s { "a" \| "b" => 1, "a" => 2, _ => 0 }; }` | `var .t1: int; switch var .t2 = s; .t2 { case "a", "b": .t1 = 1; default: .t1 = 0; } return .t1;` |
+| `fn f(c: i32) int { return match c { 'a' => 1, 97 => 2, _ => 0 }; }` | `var .t1: int; switch var .t2 = c; .t2 { case 97: .t1 = 1; default: .t1 = 0; } return .t1;` |
 | `fn f(b: bool) int { return match b { true => 1, false => 2 }; }` | `var .t1: int; switch var .t2 = b; .t2 { case true: .t1 = 1; case false: .t1 = 2; } return .t1;` |
 
 ### The arm that loses its test
 
-If no arm is `_`, the checker has proved that the arms have all variants. Then the last arm needs no test: whatever is not one of the others is this one. `keyedArms` takes its keys away, and it becomes the default. With this, each value of the tag has a case, and the back end sees that the switch never goes past its end. A variable that every arm sets is then set on every way.
+If no arm is `_` and the arms have all variants of an enum, the last arm needs no test: whatever is not one of the others is this one. `keyedArms` takes its keys away, and it becomes the default. Then the back end sees that the switch never goes past its end, and that a variable which every arm sets is set on every way.
 
-It is only done if there are at least two arms and more than two different keys. For two keys, two comparisons are as good, and the tests stay as written. This is no question of being right: leave the rule out, and all programs run the same.
-
-## The type of the tag
-
-A tag is one byte as long as 256 numbers are enough. An enum with 257 variants has a tag of four bytes, and then the constants must have that type too. The pages of 3.5 wrote `u8` for all. These lines put it right, there and here.
-
-```pseudo | The type of the tag of an enum or a union. A union with nil has one value more.
-tagType(t):
-    if t.under is Enum:
-        n <- len(t.under.variants)
-    else: n <- len(t.under.members)
-    if t.under is Union
-            and t.under.hasNil:
-        n <- n + 1
-    if n > 256: return basic("u32")
-    return basic("u8")
-```
-
-```arms-change expressions | In `tagTest` of Expressions.
--         pos: pos, y: small(pos, tag))
-+         pos: pos, y: tagOf(t, tag, pos))
-
-- small(pos, n):
-+ tagOf(t, n, pos):
-      return exprConst(pos: pos,
--         type: basic("u8"), value: text(n))
-+         type: tagType(t), value: text(n))
-```
-
-```arms-change expressions | In `variantValue`.
--         value: small(pos, i))]
-+         value: tagOf(t, i, pos))]
-```
-
-```arms-change expressions | In `unionValue`.
--             value: small(pos, f - 1)),
-+             value: tagOf(t, f - 1, pos)),
-```
-
-`nil` has the number 0 in the unions that have it, so a union of 256 types with `nil` needs the wider tag, and one of 256 without does not.
+It is only done if there are at least two arms and the enum has more than two variants. `Option` and `Result` have two, and their methods are put in line one behind the other: in `x.map(f).filter(g).unwrap(0)` it is the test of each tag that lets the back end see that the next one is decided. Without this exception the chain would test one tag three times. Leave the whole rule out, and all programs run the same.
 
 ## area in full
 
-{{dump unitform Body area :: _tag :: $ | useLocal | The rest of `area`: the key and the two cases.}}
+The running program's `area` has a match with a result, as its last expression. This is the whole body, piece by piece:
 
-Read it with [the table of codes](../ref/unit-codes.md):
-
-1. The subject `s` goes into the variable `.t1`, in the first part of the switch.
-2. The tag of the switch is `exprFieldVal` with `_tag` of that variable.
-3. The first case has the constant 0. In it `r` is declared, from the slot `_0`, and the function returns `3.14 * r * r`.
-4. The second case has the constant 1. There are only two keys, so it keeps its test. `w` and `h` come from the slots `_0` and `_1`, and `Circle` and `Rect` share the first.
-5. After the switch nothing follows. The arms return, because the match is the last statement of the function: [`sendTail`](../bodies/hoisting.md#blocks-that-have-a-value) has noted it on the arms.
+{{check arms-read area}}
+| In the unit | What it is |
+| --- | --- |
+| `var .t1: f64;` | the value of the match: [a body whose value is a match](../bodies/hoisting.md#blocks-that-have-a-value) returns it from a variable |
+| `switch var .t2 = s;` | the subject, in the first part of the switch |
+| `.t2._tag {` | the key: the field `_tag` of that variable |
+| `case 0:` | `Circle` has the number 0. `Shape` has only two variants, so both arms keep their tests |
+| `var r = .t2._0;` | the first slot of the enum |
+| `.t1 = ((157/50 * r) * r);` | the arm's value. A constant is exact in the unit, and 3.14 is 157/50 |
+| `case 1:` | `Rect` |
+| `var w = .t2._0; var h = .t2._1;` | the same slot, and the second |
+| `.t1 = (w * h); }` | the arms do not return. Each sets the variable |
+| `return .t1;` | one `return` for all arms, behind the switch |
 
 ## Why so
 
-**Why is it the front end that chooses?** The back end could find out that a chain of conditions compares one value with constants, and other compilers do. It would have to look at expressions and prove that nothing between them has an effect. Here one look at the patterns is enough.
+**Why is it the front end that chooses?** The back end would have to prove that a chain of conditions compares one value with constants, and that nothing between them has an effect. Here one look at the patterns is enough.
 
 **Why not mix the two forms?** A match on six variants of which one has a guard is written plain as a whole. A switch over the tag with conditions inside could be faster, but an arm whose guard fails has to go on to the arms behind it, some of which may have the same tag. That needs jumps between cases, which the unit does not have.
 
@@ -202,18 +152,14 @@ Read it with [the table of codes](../ref/unit-codes.md):
 
 Collecting the keys visits each pattern once more, and `seen` is looked through for each key. With a list that is quadratic in the number of arms. For the few matches with hundreds of constants, keep the texts in a set.
 
-## What can wait
-
-All of this page but `reached` and the type of the tag. The plain form gives the same results.
-
 ## How to test your own
 
-Compare the two forms with each other: write every match of your test programs once more with `if true` behind an arm, which makes it plain, and print from each arm. Then the limits: an arm twice, all variants with and without `_`, two keys and three, an enum of 256 variants and one of 257.
+Compare the two forms with each other: write every match of your test programs once more with `if true` behind an arm, which makes it plain, and print from each arm. Then the limits: a constant twice, all variants with and without `_`, two variants and three, an enum of 256 variants and one of 257.
 
 {{check arms-planted}}
 | Mistake |
 | --- |
 | a constant that is there twice stays |
 | the last arm keeps its test |
-| the last arm loses its test when there are two keys |
+| the last arm loses its test when there are two variants |
 | a variant with a constant inside counts as a key |
