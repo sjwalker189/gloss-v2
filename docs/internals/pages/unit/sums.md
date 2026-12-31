@@ -33,7 +33,7 @@ If the constraint is one type, there is nothing open. `under(T)` is what this ty
 
 With a `~` the constraint is an interface with a list of types, and the parameter has its own slot again.
 
-`Result<T, E>` is such an enum: `Ok` in slot 1 and `Err` in slot 2, even for a `Result<string, string>`.
+`Result<T, E>` has no constraints: `Ok` in slot 1 and `Err` in slot 2, even for a `Result<string, string>`.
 
 **For the writer it means:** ask for the layout of the declaration, never for that of the instance, and replace the types of the slots. If your compiler has the variants of `Two<int, int>` at hand as an enum of its own, it is easy to call `layOut` on that by mistake. All tests with one type parameter still pass.
 

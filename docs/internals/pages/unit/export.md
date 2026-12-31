@@ -206,7 +206,7 @@ A record without type parameters in it has one element for the whole file. It is
 
 A type with a type parameter in it, such as `List<T>`, is different. An element of the section `Type` cannot say whose `T` it means. It has only "the parameter 0", and in another object the parameter 0 is another one. So these types are entered at their object, the *owner*: `derived` lists the numbers of the elements, and a field names a type by its place in this list, with the bool 1 before it. The list becomes a part of the [object's dictionary](objects.md#the-dictionary). Such a type is called a **[[derived type]]**.
 
-Whether a type is derived is not asked beforehand. `writeType` sets `derived` when it comes to a type parameter, and every element that names a derived type becomes derived itself. If the writer comes back to a record before it is finished, it is written a second time, and the first element of the two stays in the file with nobody naming it. That happens when a type contains itself through a declared type.
+Whether a type is derived is not asked beforehand. `writeType` sets `derived` when it comes to a type parameter, and every element that names a derived type becomes derived itself. If the writer comes back to a record before it is finished, it is written a second time. `struct A { p: C, q: C }` begins an element for the use of `C`. That writes the object `C`, and a method of `C` with a parameter `C` needs this use again, which is not entered yet. So there are two elements. The object names the inner one. The outer one is finished last and replaces it in `types`, so `p`, `q` and all that follow name that.
 
 Note that `places` is filled at the end too. For `Map<T, List<T>>` the order in `derived` is `T`, `List<T>`, `Map<T, List<T>>`: what is inside comes first.
 
@@ -228,6 +228,7 @@ Note that `places` is filled at the end too. For `Map<T, List<T>>` the order in 
 | `fn f(a: void, b: void) {}` | `TypeStruct` |
 | `fn f(a: (), b: ()) {}` | `TypeStruct` `TypeStruct` |
 | `pub struct S<T> { a: T, b: T, c: *T, d: *T }` | `TypeStruct` `TypeTypeParam` `TypePointer` `TypePointer` `TypeNamed` |
+| `pub struct A { p: C } pub struct C {} impl C { fn m(self, o: C) {} }` | `TypeStruct` `TypeNamed` `TypeStruct` `TypeNamed` |
 | `pub enum E { A, B }` | `TypeStruct` `TypeArray` `TypeStruct` `TypeStruct` `U8` |
 
 In the last row the two variants without values share the one `void()`. A compiler that need not give Gloss's bytes can use one element for all identical types. The file gets shorter, and every reader takes it.

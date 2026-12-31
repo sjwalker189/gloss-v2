@@ -19,7 +19,7 @@ These words come from elsewhere, beside those of the pages before:
 | `ends(s, t)`, `wholeOf(s)` | whether `s` ends with `t`; the number that the digits say | |
 | `openData(b)`, `read(d, k, n)` | the container; the element `n` of the section `k`, to be read from the front | [3.1](../pkgbits/container.md) |
 | `uintOf(r)`, `boolOf(r)`, `stringOf(r)`, `codeOf(r, T)`, `valueOf(r)`, `refOf(r)` | the next field; `T` is the table of the code, `refOf` gives the number without the section | [3.1](../pkgbits/container.md) |
-| `bytesFor(p)`, `canImport(p)` | the bytes of the file that `fileFor` finds for the path; whether there is one | [above](#which-file) |
+| `bytesFor(p)`, `canImport(p)` | the bytes of the file that `fileFor` finds for the path; whether there is one | [below](#which-file) |
 | `builtins()`, `unsafe()`, `predeclared(p, n)` | the two packages without a file; a type of one of them: `any`, `comparable` and `error` of `builtin`, `Pointer` of `unsafe` | [[2.2]] |
 
 ## Which file
