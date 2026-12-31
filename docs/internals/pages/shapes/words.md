@@ -101,14 +101,14 @@ The symbol is read-only, may be there more than once ([`DUPOK`](../ref/symbol-ki
 Beside the addresses each descriptor and each type of a pair has a mark without a size, `R_USEIFACE`, at the start of the symbol. It tells the linker that a value of this type may become an interface here, so that [[its methods are kept => 6.5]]. Without the marks a program that finds a method by reflection would find it gone.
 
 ```graph right | The dictionaries of the call `both(p)`. An arrow is an address in a word.
-both.1 -> boxed
-both.2 -> list
-both.3 -> type
-boxed -> type
-list -> ltype
+both.2 -> boxed
+both.3 -> list
+both.4 -> type
+boxed.2 -> type
+list.2 -> ltype
 both : .dict.both[Point] / boxed for T / boxed for List of T / descriptor of T
 boxed : .dict.boxed[Point] / descriptor of T / 0
-list : .dict.boxed[[]Point] / descriptor of T / 0
+list : .dict.boxed[[]Point] / descriptor of its T / 0
 type : type:main.Point
 ltype : type:[]main.Point
 ```

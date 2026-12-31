@@ -38,17 +38,17 @@ For `boxed(p)`, where `p` is a `Point`, there are three symbols:
 | `main..dict.boxed[main.Point]` | the **dictionary** of the instance `boxed<Point>`: read-only data |
 | `main.boxed[main.Point]` | the **door**: a function with the parameters that the program wrote. It adds the address of the dictionary and calls the first |
 
-```graph right | Two instances with one body. The dashed way through the door is for those who have only a pointer to a function.
-p -> shared.1 : with its dictionary
-s -> shared.1 : with its dictionary
-door -> shared.1
+```graph right | Two instances with one body. The way through the door is for those who have only a pointer to a function.
+p -> shared : with its dictionary
+s -> shared : with its dictionary
+door -> shared
 p : boxed(p) / + .dict.boxed[Point]
 s : boxed(s) / + .dict.boxed[Size]
 door : boxed[main.Point] / the door
 *shared : boxed[go.shape. / struct {...}]
 ```
 
-The compiler knows the dictionary at a call, and so it calls the body at once. The door is for a call that passes no dictionary: through `val f = boxed<Point>;`, through the table of an interface, or from another package. A type has a shared instance too, `Best[go.shape.struct {...}]`. It has fields and methods, and no value of the program ever has it as its type: it serves to compile the methods.
+The compiler knows the dictionary at a call, and so it calls the body at once. The door is for a call that passes no dictionary: through `val f = boxed<Point>;`, or through the table of an interface. A type has a shared instance too, `Best[go.shape.struct {...}]`. It has fields and methods, and no value of the program ever has it as its type: it serves to compile the methods.
 
 There are instances that share nothing. They are the subject of [a page of their own](single.md), and the rest of this one is about the others.
 
