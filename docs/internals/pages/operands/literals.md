@@ -548,8 +548,15 @@ mapOf(e, t, u):
             else:
                 fit(meant(o), u.key, n,
                     "map key")
-        fit(valued(n.value, u.elem),
-            u.elem, n.value, "map value")
+        if n.key /= none
+                or n.label /= none:
+            fit(valued(n.value, u.elem),
+                u.elem, n.value,
+                "map value")
+        else:
+            valued(n.value, none)
+            error(n.value, "no key given",
+                code(n.value))
     return value(t)
 
 nameIsText(key):
@@ -673,6 +680,7 @@ mapKey(at, key):
 | `struct P { u: int \| string } struct Q { p: P, n: int } fn f() Q { return {n: 1}; }` | `missing field p: P has no zero value (it holds int \| string, a union without nil)` |
 | `enum E { A(at: *int), B } struct Q { e: E, n: int } fn f() Q { return {n: 1}; }` | `missing field e: E has no zero value (its first variant, A, holds a pointer)` |
 | `struct N { n: int } struct Q { n: int, at: *int } fn f(n: N) Q { return {...n}; }` | `missing field at: *int has no zero value` |
+| `val z: Map<string, int> = {"a": 1, n}; _ = z;` | `n has no key: an entry of a map is written key: value` |
 | `val z: any = {n: 1}; _ = z;` | `cannot infer type of struct value` |
 | `_ = {[1]: 1};` | `List<int> cannot be a map's key: a key is compared with ==, which List<int> does not have` |
 | `val z: int = {"a": 1}; _ = z;` | `cannot use map literal as int value` |

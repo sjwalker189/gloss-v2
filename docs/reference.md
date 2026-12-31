@@ -1392,7 +1392,7 @@ A `Map<K, V>` maps keys of type `K` to values of type `V`. `K` must
 be comparable with `==`. Like a list, a map is a reference: assigning
 one shares its entries.
 
-A map literal is `{k: v, ...}`. Its types are the expected ones, or
+A map literal is `{k: v, ...}`, and every entry has a key. Its types are the expected ones, or
 come from its entries as a list literal's do; `{}` needs a type from
 its context.
 
