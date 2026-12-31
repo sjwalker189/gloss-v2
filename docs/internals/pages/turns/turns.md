@@ -22,10 +22,8 @@ What comes in is one function after [[inlining => 3.25]]. What goes out is the s
 ```pseudo | `nodes`, `parts` and `LISTS` are those of [the call graph](../callorder/order.md#who-calls-whom) and of [single assignment](../callorder/once.md). `outerValue` is [the variable behind a place](../nodes/walks.md#the-variable-behind-a-place).
 copyTurns(f):
     t <- Turns(f: f, leaks: empty(),
-        depth: 0, returnAt: 0, next: 1,
-        homes: empty())
+        depth: 0, returnAt: 0, next: 1)
     for n in f.body: scan(t, n)
-    if len(t.homes) > 0: moveDecls(t, f)
 
 scan(t, n):
     if n.op = CLOSURE:
@@ -40,18 +38,12 @@ scan(t, n):
         t.returnAt <- old
     else if n.op in [RANGE, FOR]
             and n.distinct:
-        loopVars <- varsOf(n)
-        for v in loopVars:
-            t.leaks[v] <- false
         t.depth <- t.depth + 1
         scanParts(t, n)
         t.depth <- t.depth - 1
         n.distinct <- none
-        kept <- [v for v in loopVars
-            if t.leaks[v]]
         if n.op = RANGE: copyRange(t, n)
-        else if len(kept) > 0:
-            copyFor(t, n, kept)
+        else: copyFor(t, n)
     else:
         scanParts(t, n)
 
@@ -61,22 +53,9 @@ scanParts(t, n):
 leak(t, v):
     if t.returnAt < t.depth:
         t.leaks[v] <- true
-
-varsOf(n):
-    if n.op = RANGE:
-        return [v
-            for v in [n.key, n.value] if v
-            and not v.blank]
-    l <- []
-    for s in n.init:
-        if s.op = AS and s.def:
-            append s.x to l
-        if s.op in LISTS and s.def:
-            l <- l + s.lhs
-    return l
 ```
 
-`leaks` is a table with an entry for each loop variable around the node that is looked at, at first `false`. A `CLOSURE` leaks the variables that it captures, and an `ADDR` the variable that it is a part of: `&p.b[2]` is an address in `p`. A cut `a[:]` of an array has an `ADDR` in it, which [the checker has put there](../ref/tree-operations.md).
+`leaks` is a table of the variables that somebody could keep. All variables may get into it, and only those of loops are asked for. A `CLOSURE` leaks the variables that it captures, and an `ADDR` the variable that it is a part of: `&p.b[2]` is an address in `p`. A cut `a[:]` of an array has an `ADDR` in it, which [the checker has put there](../ref/tree-operations.md).
 
 A loop is done after everything in it. So the loops inside have their copies already, and the copies of `i` for an inner loop's sake are seen by nobody.
 
@@ -103,13 +82,24 @@ define(t, n, v, w):
     s <- Node(op: AS, pos: n.pos,
         def: true, x: v, y: w)
     v.defn <- s
-    t.homes[v] <- s
+    s.init <- takeDecl(n, v)
     return s
+
+takeDecl(n, v):
+    for s in [n] + n.init:
+        for d in s.init:
+            if d.op = DCL and d.x = v:
+                s.init <- [c
+                    for c in s.init
+                    if c /= d]
+                return [d]
 ```
 
 The loop writes into a new variable `w`, and the first statement of the body is `var v = w;`. Everything else in the body stays as it is, and `v` is new in each turn.
 
 The value is copied after the key and put in front, so it stands first in the body. Key and value each get their own copy, or none.
+
+**The declaration goes along.** A `DCL` says where a variable begins to live, and in a loop that is where it is new. Until now it stood in the `init` of the loop. For a variable of a `for` with three parts it stands one deeper, in the `init` of the assignment there. `takeDecl` takes it out, and the assignment in the body gets it. If it stayed outside, there would be one variable for all turns after all: escape analysis asks how deep in loops the `DCL` stands, and [the builder of SSA](../build/heap.md) allocates a variable of the heap where it meets it.
 
 {{dump escape-tree turned overValues in running/turns.gl :: - RANGE :: y NAME n2 | value NAME n2, x NAME n1, y NAME n2 | `for x in l { place(&x); }` after the step. The loop sets `.autotmp_2`, and `x` is declared in the body.}}
 
@@ -147,7 +137,10 @@ for var i = 0; i < 3; i++ {      var out = 0; first = true;
 Step and condition are in the body now, so that they work on the turn's own `i`. This is seen in programs: a closure in the condition captures the variable of the turn that begins, and one in the step too.
 
 ```pseudo
-copyFor(t, n, kept):
+copyFor(t, n):
+    kept <- [v for v in varsOf(n)
+        if t.leaks[v]]
+    if len(kept) = 0: return
     before <- []
     after <- []
     outer <- empty()
@@ -180,6 +173,15 @@ copyFor(t, n, kept):
         + after
     n.cond <- none
     n.post <- none
+
+varsOf(n):
+    l <- []
+    for s in n.init:
+        if s.op = AS and s.def:
+            append s.x to l
+        if s.op in LISTS and s.def:
+            l <- l + s.lhs
+    return l
 
 firstTurn(t, n, first):
     first.defn <- Node(op: AS, pos: n.pos,
@@ -236,39 +238,6 @@ Some details decide whether it is right:
 - Statements that the step makes have the place of the loop, and constants that of the function.
 
 {{dump escape-tree turned goesOn in running/turns.gl :: - FOR :: - CALLFUNC | defines [n1], GOTO, BREAK | A loop with `if i == 1 { continue; }`. `n2` is the outer variable and `n3` says whether it is the first turn.}}
-
-## The declaration moves
-
-A `DCL` says where a variable begins to live, and in a loop that is where it is new. The one of the loop variable stood in the `init` of the loop, before the first turn. It has to go to the assignment that defines it now:
-
-```pseudo
-moveDecls(t, n):
-    n.init <- without(t, n.init)
-    n.body <- without(t, n.body)
-    n.else <- without(t, n.else)
-    if n.op = BLOCK:
-        n.list <- without(t, n.list)
-    l <- n.body
-    if n.op /= DCLFUNC: l <- parts(n)
-    for c in l: moveDecls(t, c)
-
-without(t, l):
-    kept <- []
-    for s in l:
-        home <- none
-        if s.op = DCL:
-            home <- t.homes[s.x]
-        if home:
-            home.init <- [s]
-                + (home.init ?? [])
-            t.homes[s.x] <- none
-        else: append s to kept
-    return kept
-```
-
-If it stayed outside, there would be one variable for all turns after all: escape analysis asks how deep in loops the `DCL` stands, and [the builder of SSA](../build/heap.md) allocates a variable of the heap where it meets it.
-
-The declaration stands in the `init` of the assignment in the loop's `init`: it was there in every program that the steps have been run on. A tree could have it in a list of statements before the loop as well. So all lists are gone through, as the compiler does it. The step does this once for the function, at the end.
 
 ## What it costs
 

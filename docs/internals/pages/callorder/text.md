@@ -13,12 +13,12 @@ A file has sections. Each begins with a line `=== ` and its name:
 
 | Section | What it has |
 | --- | --- |
-| `order` | the groups of [the call graph](order.md), `group f3 f1 recursive` |
+| `order` | [the groups of the call graph](order.md), in their order, each on a line: `group f3 f1`, and ` recursive` behind it if it is |
 | `loops` | the package before [the loop variables are copied](../turns/turns.md) |
 | `turned` | after it, but only the functions whose text is another one now |
 | `escape` | the package before escape analysis |
-| `once` | [the variables that are set once](once.md), asked of `escape` |
-| `says` | the messages of `-m` |
+| `once` | [which variables are set once](once.md), asked of `escape`. [Its lines](#the-answers-of-once) are below |
+| `says` | [the messages of `-m`](../escape/summary.md#the-messages), a line for each, in the order in which they are made |
 | `after` | the package after escape analysis |
 
 `end` stands last. The numbers of functions, names and types are the same in all sections.
@@ -45,12 +45,12 @@ A line `func` has the function's number, its name, its type and its place, and t
 | `nobody` | `f.nobody` | it has no body here: it is written in assembly |
 | `declared` | | only its literal or its name stands here, and somebody else compiles it. It is no function of the package |
 
-Then come its variables, a line `name` for each: the number, the name, the type, the class and the place. `param`, `result` and `auto` are variables of the function. `captive` is a closure's name for one from outside, and `of f1 n2` is that variable, for `n.of`. `of - t3` is one without a function around it, the receiver in [the function of a method value](../nodes/names.md#variables-of-a-closure).
+Then come its variables, a line `name` for each: the number, the name, the type, the class and the place. `param`, `result` and `auto` are variables of the function. `captive` is a closure's name for one from outside. The captives by their numbers are the list `captured`. Behind the place `of f1 n2` is the variable outside, for `n.of`. `of - t3` is one without a function around it, the receiver in [the function of a method value](../nodes/names.md#variables-of-a-closure).
 
 {{check callorder-words}}
 | Word | Field | Meaning |
 | --- | --- | --- |
-| `as "S"` | | a message writes the name so |
+| `as "S"` | | `moved to heap: x` writes the name so. In the messages about parameters stands the name itself |
 | `blank` | `n.blank` | it is `_` |
 | `taken` | `n.taken` | somebody takes its address |
 | `temp` | `n.temp` | the compiler has made it |
@@ -81,13 +81,12 @@ Under `body` stands a node on each line, two spaces deeper than the node it belo
 | `count N` | `SLICELIT` | `n.count`: the length of the list |
 | `spread` | a call | `n.spread`: the last argument is `l...` |
 | `alive [n1]` | a call | `n.alive`: these variables live until it returns |
-| `header`, `varlive`, `reshape` | a node made for a loop, a call that keeps a variable alive for a benchmark, a call whose result gets another type | no step here reads them |
 | `gowrap` | `CLOSURE` | `n.gowrap`: the literal is what `go` calls |
 | `transient` | an allocation | `n.transient`: [its place can be used again](../escape/summary.md#every-location) |
 
 A constant is a `LITERAL` with its sort: `bool`, `string`, `float`, `complex`, or `int` with the number, which is `n.number`. `plain` is the constant alone, and `shown` how [a message](../nodes/source-form.md#constants) writes it. `n.sort` is the word.
 
-An expression that a message can name has its text in `shown`. If a step may replace a part of it, the text has the number of that part between two bytes with the value 1, and the node that the part belongs to has `slot`, the number, and `text`: the part as it was. To print it, put in `text`, and if the part is a `LITERAL` by then, its own `shown`. For a literal that a step has made, that is `plain` if the type is `int`, `bool`, `string`, `float64` or `complex128`, and else the type with `plain` in brackets, `uint8(7)`. A rune is written as the character. The part is `x` of a `CONVIFACE`, and `cap` or else `len` of a `MAKESLICE`.
+An expression that a message can name has its text in `shown`. If a step may replace a part of it, the text has the number of that part between two bytes with the value 1, and the node that the part belongs to has `slot`, the number, and `text`: the part as it was. To print it, put in `text`, and if the part is a `LITERAL` by then, its own `shown`. For a literal that a step has made, that is `plain` if the type is `int`, `bool`, `string`, `float64` or `complex128`, and else the type with `plain` in brackets, `uint8(7)`. For a rune it is `int32(120)`. The part is `x` of a `CONVIFACE`, and `cap` or else `len` of a `MAKESLICE`.
 
 ## Writing it
 
@@ -96,11 +95,13 @@ A line has its words in this order:
 - `func`: `closure`, `in`, `keepalive`, `uintptrescapes`, `noescape`, `wrapper`, `dupok`, `init`, `nobody`, `declared`
 - `name`: `of`, `as`, `blank`, `taken`, `temp`, `lost`, `byval`, and `heap`, `stack` or `never`
 - `param`, `result`: `unnamed`, `blank`, `variadic`, `note`
-- a node: the sort and the number of a literal, `f2`, `method`, `gives`, `sel`, `count`, `by`, `header`, `spread`, `varlive`, `reshape`, `gowrap`, `alive`, `label`, `blank`, `def`, `distinct`, `plain`, `shown`, `slot`, `text`, then `heap` or `stack`, `transient` and `defines`
+- a node: the sort and the number of a literal, `f2`, `method`, `gives`, `sel`, `count`, `by`, `spread`, `gowrap`, `alive`, `label`, `blank`, `def`, `distinct`, `plain`, `shown`, `slot`, `text`, then `heap`, `stack` or `never`, `transient` and `defines`
 
 The fields of a node stand below it in the order of [`parts`](order.md#who-calls-whom): `init` first, then those with one node, then the lists. An empty list is left out.
 
-A variable that a step has made gets the next number after the greatest of its function, the captives too, and several get theirs in the order of `dcl`. The lines `name` are sorted by number. `defines` has its names in the order of `dcl`. `t0` is always `int`, and `t1` is `bool`. In a note a byte that is a sign of ASCII is written as itself, with `\` before `"` and `\`. The bytes 7 to 13 are `\a`, `\b`, `\t`, `\n`, `\v`, `\f` and `\r`, and all others two hexadecimal digits, `\x01`.
+A variable that a step has made gets the next number after the greatest of its function, the captives too, and several get theirs in the order of `dcl`. The lines `name` are sorted by number. `defines` has its names in the order of `dcl`. `t0` is always `int`, and `t1` is `bool`. `text` is written as the part is now: if it has become a `LITERAL`, that one's `shown`.
+
+Every text stands in quotes. A byte that is a sign of ASCII is written as itself, with `\` before `"` and `\`. The bytes 7 to 13 are `\a`, `\b`, `\t`, `\n`, `\v`, `\f` and `\r`, and all others two hexadecimal digits, `\x01`.
 
 ## Types and places
 
@@ -120,10 +121,22 @@ A line `type` has a number, a kind, `size` and `align`, words, and the text of t
 
 `RESULTS` is the kind of what a call with several results gives. It has no size.
 
-A place is `(K:line:column)`, and `(?)` is none. A line `place K "FILE"` has the file, and for what came by inlining `in "FILE:LINE:COLUMN"` with the outermost call. A message begins with that call, or with the place itself. A column of 0 or 255 is left out: 255 stands for every column from there on.
+A place is `(K:line:column)`, and `(?)` is none. A line `place K "FILE"` has the file, and for what came by inlining `in "FILE:LINE:COLUMN"` with the outermost call. A message begins with that call, or with the place itself, `main.gl:7:14: `. A column of 0 or 255 is left out: 255 stands for every column from there on. A message whose place is `(?)` begins with its text.
 
-`outside f4 "S" t5 path "P" notes [...]` is a function of another package. The notes are those of its parameters, the receiver first. `param` lines are made of them, without names.
+`outside f4 "S" t5 path "P" notes [...]` is a function of another package. Before `notes` can stand `keepalive`, `uintptrescapes` and `noescape`. The notes are those of its parameters, the receiver first, `""` for none. They are all that is known of `f.params` here.
+
+## The answers of `once`
+
+For each variable in `dcl` there is a line, `var f0 n1 once is LITERAL(2:14:9)`:
+
+- `once` if `defs` has something for it, and else `again`
+- `is` and what `staticValue` gives, if that is not the variable itself
+- `may` and a value, for each assignment in `calls`
+
+A value is `n1`, or `f0:n1` for a variable of another function, `f3` for a function, `global` for a global variable. Any other node is its operation and its place.
+
+The [outermost functions](once.md#when-to-ask) come in the order of the package. Behind each are the literals that stand in it, in the order of [`nodes`](order.md#who-calls-whom), and behind each literal those in it. All of them are asked of the one record of the outermost function.
 
 ## Testing your own
 
-Read every section and write it again. It has to come out byte for byte, and then the reader has lost nothing. Change nothing for the first try: `after` differs from `escape` only in the words `heap`, `stack`, `never`, `byval`, `taken`, `transient`, `gowrap`, `alive` and `note`, in the temporaries of the last pages, and in `STR2BYTESTMP`, which stands for a `STR2BYTES` that copies nothing.
+Read every section and write it again. It has to come out byte for byte, and then the reader has lost nothing. Then compare step by step. `after` differs from `escape` in the words `heap`, `stack`, `never`, `byval`, `taken`, `transient`, `gowrap`, `alive`, `text` and `note`, in `keepalive` for functions without a body, in the variables that escape analysis makes with the statements that set them, in lengths and values that have become a `LITERAL`, and in `STR2BYTESTMP`, which stands for a `STR2BYTES` that copies nothing.

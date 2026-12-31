@@ -143,7 +143,7 @@ For `p = *q` the walk starts with a hole to `p` and 0. At the `*` it is 1, and a
 
 `both` is for a value that goes to several places. It needs a location between them, since an edge has one end. If there is one hole or none, it makes no location. That is no matter of speed: a location has a depth and is a place where values stay, and with one too many some results are others.
 
-An address that flows into something that escapes settles the matter at once, without an edge.
+Two lines of `flow` only save work: what leads nowhere needs no edge, and an address that flows into something that escapes settles the matter at once.
 
 ## One group at a time
 
@@ -202,7 +202,7 @@ For each group of [the call graph](../callorder/order.md):
 5. [The graph is solved](solve.md).
 6. [The answers](summary.md) go to the nodes, and each parameter gets its summary, for the callers in later groups and in other packages.
 
-`p` is the package: `funcs`, `once`, the limits `most` and `hidden`, and `says` for the messages. `waiting` marks the functions of the group in work. For them there is no summary yet, and a call flows directly into the parameters of the callee.
+`p` is the package. It has its `funcs`, the table `once`, `says` for the messages, and two limits in bytes: `most`, 131,072, is the largest variable that a frame takes, and `hidden`, 65,536, the largest thing without a name. With [a flag](summary.md#too-large-for-the-frame) both are smaller. `waiting` marks the functions of the group in work. For them there is no summary yet, and a call flows directly into the parameters of the callee.
 
 ## What it says
 

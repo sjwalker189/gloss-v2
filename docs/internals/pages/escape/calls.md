@@ -34,8 +34,7 @@ namedFunc(x):
     return none
 
 onceFor(p, f):
-    while f.parent and not f.parent.init:
-        f <- f.parent
+    f <- outermost(f)
     if not f in p.once:
         p.once[f] <- onceOf(f)
     return p.once[f]
@@ -47,7 +46,7 @@ onceFor(p, f):
 - It is one of several, which are all known. Then the argument flows into the parameters of all of them.
 - The list is empty: nobody knows. A function that takes [numbers for addresses](#numbers-that-are-addresses) counts as unknown if it is one of several, since the call itself has to be changed for it.
 
-`onceFor` asks for the outermost function. The function that sets up the package's variables does not count as one, for its literals have nothing to do with each other.
+`onceFor` asks for [the outermost function](../callorder/once.md#when-to-ask), since a literal around the call can set the variable too.
 
 ## The arguments
 
@@ -233,8 +232,7 @@ methodValue(e, k, n):
 
 goOrDefer(e, n):
     k <- hole(e.b.heap)
-    if n.op = DEFER and e.depth = 1
-            and n.at = none:
+    if n.op = DEFER and e.depth = 1:
         k <- hole(newLoc(e, none, true))
         n.esc <- never
     f <- n.call.fun
@@ -245,30 +243,30 @@ goOrDefer(e, n):
 
 `s.area` without a call is a closure with a copy of the receiver. Nobody knows who will call it, so its results count as gone to the heap. The parameter of the receiver says whether the receiver goes further.
 
-A `defer` runs when the function returns, and its frame is still there. So a `defer` that is not in a loop keeps its closure in the frame, in a location of its own that `persists`. In a loop there can be any number of them, and each closure goes to the heap. So does what is given to `go`: the new task may run longer than this function. `n.at` stands on a `defer` in the body of a `for` over an iterator, which runs at the end of another function.
+A `defer` runs when the function returns, and its frame is still there. So a `defer` that is not in a loop keeps its closure in the frame, in a location of its own that `persists`. In a loop there can be any number of them, and each closure goes to the heap. So does what is given to `go`: the new task may run longer than this function. (In the body of a `for` over an iterator, which is a function of its own, the checker allows no `defer`.)
 
 ## Numbers that are addresses
 
 The packages below the library call the system with addresses as numbers. The garbage collector does not follow a number, and neither does the walk, but for one case: an address that is made into a number, computed with, and made into an address again in *one* expression.
 
-```pseudo | `known(x.x.pos)` is no for a node that has no place.
+```pseudo
 fromNumber(e, k, n):
+    if not n.op in [CONV, CONVNOP, PLUS,
+            NEG, BITNOT, ADD, SUB, OR,
+            XOR, MUL, DIV, MOD, AND,
+            ANDNOT, LSH, RSH]:
+        discard(e, n)
+        return
     stmts(e, n.init)
     if n.op in [CONV, CONVNOP]:
-        if n.x.typ.kind = RAWPTR:
-            expr(e, k, n.x)
-        else: discard(e, n.x)
-    else if n.op in [PLUS, NEG, BITNOT]:
-        fromNumber(e, k, n.x)
+        expr(e, k, n.x)
     else if n.op in [ADD, SUB, OR, XOR,
             MUL, DIV, MOD, AND, ANDNOT]:
         fromNumber(e, k, n.x)
         fromNumber(e, k, n.y)
-    else if n.op in [LSH, RSH]:
+    else:
         fromNumber(e, k, n.x)
         discard(e, n.y)
-    else:
-        discard(e, n)
 
 keepNumber(e, a, n, fs):
     if not any(f.keepalive for f in fs):
@@ -292,7 +290,7 @@ keepNumber(e, a, n, fs):
 
 copyOf(e, x, n):
     pos <- x.pos
-    if x.x.op /= NAME and known(x.x.pos):
+    if x.x.op /= NAME:
         pos <- x.x.pos
     v <- tempAt(e.f, pos, x.x.typ)
     newLoc(e, v, true)
@@ -305,7 +303,7 @@ copyOf(e, x, n):
     return v
 ```
 
-`fromNumber` goes down to the place where the number was made. A product can still be the address, for all one knows, so both sides are followed. The number of places for a shift cannot.
+`fromNumber` goes down to the place where the number was made. If that is another number and no pointer, `expr` finds that it can carry no address. A product can still be the address, for all one knows, so both sides are followed. The number of places for a shift cannot.
 
 The author of a function can promise something about its parameters with [an attribute](../ref/attributes.md):
 

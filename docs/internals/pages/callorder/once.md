@@ -51,13 +51,11 @@ findSets(o, f):
         if n.op = CLOSURE:
             findSets(o, n.func)
         for x in targets(n):
-            if x: setBy(o, x, n)
+            setBy(o, x, n)
 
 targets(n):
     if n.op in [AS, ASOP]: return [n.x]
     if n.op in LISTS: return n.lhs
-    if n.op = RANGE:
-        return [n.key, n.value]
     return []
 
 LISTS <- [AS2, AS2FUNC, AS2MAPR,
@@ -76,21 +74,24 @@ setBy(o, x, n):
 canonical(v):
     return v.of ?? v
 
+outermost(f):
+    while f.parent and not f.parent.init:
+        f <- f.parent
+    return f
+
 isNil(y):
-    if y = none: return true
-    while y.op = CONVNOP: y <- y.x
-    return y.op = NIL
+    return y = none or y.op = NIL
 ```
 
 `n.defn` is [the statement that defines a variable](../nodes/names.md#where-the-value-comes-from). A variable without one, `var a: int;`, is `none` in `defs` from the start. `n.taken` says that somebody takes its address: then a write can come from anywhere, and it is not entered.
 
-The second walk looks for writes. A write of the statement that defines v is no second value. Every other one is, also one of a part: after `a[1] = 3` the whole of `a` is no longer what its definition says. A name inside a literal stands for the variable outside, by `canonical`.
+The second walk looks for writes. A `RANGE` is not among them: it is the definition of the variables that it sets, and has no value of theirs. A write of the statement that defines v is no second value. Every other one is, also one of a part: after `a[1] = 3` the whole of `a` is no longer what its definition says. A name inside a literal stands for the variable outside, by `canonical`.
 
 `calls` is not lost with a second assignment, for `AS` has the value beside it. The value nil is left out, since nobody can call it. All other statements that set v, such as `f, k = pick()`, give nothing to look at, and `calls[v]` becomes `none`.
 
 {{dump escape-once once again addressOfPart setPart setInside setInside.func1 inLoop in running/callorder.gl | setPart: a again, a once is n, y once is x | What is known of the variables of some functions. In `addressOfPart` the address of a part of `a` is taken, in `setPart` a part is set, and in `setInside` the closure sets `a`. `is` has the value where there is one.}}
 
-The variables of a `for` over a value are set by the loop, which is their definition. So they are `once`, and there is no expression that gives their value. That a parameter is `once` says the same of the function's start.
+The variables of a `for` over a value are set by the loop, which is their definition. So they are `once`, and there is no expression that gives their value. That a parameter is `once` says the same of the function's start. Only the parameters of f itself are entered. Those of a literal in it have nothing in `defs`.
 
 ## The value of an expression
 
@@ -130,7 +131,7 @@ What `staticValue` gives may be used in place of the variable only where the val
 
 The answer holds for the tree as it is. A step that puts a new value into a variable has to ask again. The copy of loop variables adds assignments, and it runs before escape analysis asks. Escape analysis itself makes only new variables, each with one value.
 
-One `Once` is made for each outermost function, the first time that somebody asks. [Escape analysis](../escape/calls.md#who-is-called) keeps them in a table for the package.
+One `Once` is made for the function and all literals in it, the first time that somebody asks. `outermost` gives that function: for a literal the one that it stands in, however deep. The function that sets up the package's variables does not count as one, for its literals have nothing to do with each other. [Escape analysis](../escape/calls.md#who-is-called) keeps them in a table for the package.
 
 ## Cost
 
@@ -142,6 +143,6 @@ Two walks over a function with all its literals. To walk once for each question 
 
 ## Testing your own
 
-Write each case in the figures as a function of its own, and look at the answers. The recorder writes them behind `=== once`: a line `var f0 n1`, then `once` or `again`, then `is` and `may` with what `staticValue` and `calls` give, a node as its operation and its place, a function as its number. All variables of `dcl` are there, for the outermost functions and then for the literals in them.
+Write each case in the figures as a function of its own, and look at the answers. The recorder writes them [behind `=== once`](text.md#the-answers-of-once).
 
 Three mistakes are easy to make. A definition in the outer function and a write in a closure must meet, so ask with a literal that sets a variable. A write to `a.b[0]` counts for `a` if `b` is an array, and does not if `b` is a list. And `var f = alone; f = nil;` leaves one function to call, not none.

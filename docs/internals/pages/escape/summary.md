@@ -25,8 +25,7 @@ mustHeap(p, n):
     if n.op = CLOSURE:
         size <- closureSize(n.func)
     if n.op = METHVALUE:
-        size <- 8
-            + roundUp(n.x.typ.size, 8)
+        size <- 8 + n.x.typ.size
     if n.op = MAKESLICE:
         one <- n.typ.elem.size
         if one = 0: return true
@@ -46,7 +45,7 @@ closureSize(f):
                 + t.size
         else:
             size <- roundUp(size, 8) + 8
-    return roundUp(size, 8)
+    return size
 
 roundUp(n, a):
     return (n + a - 1) / a * a
@@ -64,7 +63,9 @@ What has exactly the limit still fits. The elements of a list with a constant si
 
 A list whose size is not known may be in the frame too: `make(List<int>, n)` does not go to the heap here if nothing else sends it there. [[Walk => 3.35]] then sets 32 bytes of the frame aside, and asks when the program runs whether the list fits. If not, it takes the heap after all. Parameters and results are never sent there for their size, since the caller has made room for them.
 
-The type of a closure is a struct with the address of the code and then the captured variables in their order, as values or as pointers of 8 bytes. A method value has the receiver behind the code.
+The type of a closure is a struct with the address of the code and then the captured variables in their order, as values or as pointers of 8 bytes. A method value has the receiver behind the code. Both sizes would be rounded up to a multiple of 8. The limit is one, so that changes nothing here.
+
+The compiler also asks whether the type has to stand at a multiple of more than 8, which no frame can promise. No type of Gloss does.
 
 ## Constants
 
@@ -81,10 +82,8 @@ useConstant(b, n, f):
         if v.op = LEN:
             x <- staticValue(o, v.x)
             if x.op = SLICELIT:
-                size
-                    <- Literal(
-                    op: LITERAL, typ: int,
-                    sort: "int",
+                size <- Node(op: LITERAL,
+                    typ: int, sort: "int",
                     number: x.count,
                     plain: text(x.count))
         if size and size.number >= 0:
@@ -92,14 +91,10 @@ useConstant(b, n, f):
             if n.cap: n.cap <- c
             else: n.len <- c
     if n.op = CONVIFACE:
-        if n.x.op = LITERAL
-                or n.x.typ.kind = INTER:
-            return
+        if n.x.op = LITERAL: return
         v <- staticValue(onceFor(b.p, f),
             n.x)
-        if v.op = LITERAL
-                and fits(n.x.typ.kind,
-                v.sort):
+        if v.op = LITERAL:
             n.x <- keepValue(n, n.x, v, f)
 
 keepValue(n, x, v, f):
@@ -109,27 +104,15 @@ keepValue(n, x, v, f):
     n.init <- (n.init ?? [])
         + [Node(op: DCL, pos: n.pos,
             x: w), w.defn]
-    return Literal(op: LITERAL,
+    return Node(op: LITERAL,
         typ: x.typ, pos: n.pos,
         sort: v.sort, number: v.number,
         plain: v.plain)
-
-fits(kind, sort):
-    if sort = "bool": return kind = BOOL
-    if sort = "string":
-        return kind = STRING
-    if sort = "int": return kind in INTS
-    return sort = "float"
-        and kind in [FLOAT32, FLOAT64]
-
-INTS <- [INT, INT8, INT16, INT32, INT64,
-    UINT, UINT8, UINT16, UINT32, UINT64,
-    UINTPTR]
 ```
 
 `val n = 8; make(List<int>, n)` is a list of a known size, if one looks, and may have all its room in the frame. So the size is asked [for its value](../callorder/once.md#the-value-of-an-expression): a constant, or the length of a list that is written out. A negative one is left as it is, since it has to fail when the program runs.
 
-In the same way `val x = 7; keptAny = x;` can use a constant in the data of the program in place of an allocation. The conversion still counts as one that escapes, but [[walk => 3.35]] makes nothing for it. The constant has to be of a sort that the type can hold.
+In the same way `val x = 7; keptAny = x;` can use a constant in the data of the program in place of an allocation. The conversion still counts as one that escapes, but [[walk => 3.35]] makes nothing for it.
 
 The old expression may do something, or fail. So it is kept, as the value of a variable that nobody reads, before the node.
 
@@ -290,17 +273,24 @@ report(b, f, p, name, out):
             [name, " does not escape"])
 ```
 
-A line of `-m` is a message with its place before it. An expression is written [as in the source](../nodes/source-form.md). Functions that the compiler has made, `wrapper` and `dupok`, say nothing of their parameters. The compiler sorts all messages by their place and drops one that is there twice in a row.
+A line of `-m` is a message with [its place](../callorder/text.md#types-and-places) before it. It is written as soon as it is made. So for each group comes first what is said during the walk, then its parameters, then its locations. Nothing is sorted, and nothing dropped that is there twice. By then every constant has been put in, and the text of an expression, [as in the source](../nodes/source-form.md), has it.
+
+A variable stands in `moved to heap` as a node, and in the messages about parameters by its name. The two differ if [the text form](../callorder/text.md#a-function) has `as`. Functions that the compiler has made, `wrapper` and `dupok`, say nothing of their parameters.
 
 {{dump escape-messages main.gl: | does not escape, escapes to heap | All that escape analysis says of the running program. The first list is in the frame. The text goes to the heap since `fmt.fprintln` hands its values on.}}
 
 ## What can be left out
 
-The first version can send everything to the heap whose address is taken: `noteOf` gives `none`, and `settle` says `heap` for each variable that is `taken` and for each allocation. Programs are right and slow. But the runtime cannot be compiled so. With the flag `-+` the compiler refuses every variable and every allocation that would go to the heap, because the allocator must not call itself. A second way is to send only the runtime through the analysis.
+The first version can send everything to the heap whose address is taken: `noteOf` gives `none`, and `settle` says `heap` for each variable that is `taken` and for each allocation. Programs are right and slow. But the runtime cannot be compiled so. The allocator must not call itself, so many of its packages are compiled with the flag `-+`, and then these are errors:
+
+- a variable that goes to the heap: `x escapes to heap, not allowed in runtime`
+- a closure with captured variables that goes there, unless it is what `go` calls: `heap-allocated closure outer.func1, not allowed in runtime`. [[Walk => 3.35]] says this one.
+
+A second way is to send only the runtime through the analysis. One more error belongs to `newLoc`, for a type that may never be in the frame or on the heap, which only the runtime has: `T is incomplete (or unallocatable); stack allocation disallowed`.
 
 The bytes 1 and 2 of the note can go if `STR2BYTES` always copies and every literal that leaves its function counts as `lost`.
 
-`-m=2` explains each decision with the way that led to it. It needs for each location the edge by which it was reached, and is left out here. So is the check of pointers for debugging, `-d=checkptr`, which changes a few rules for conversions, and an entry that a function of the runtime could once use to leak only values that are no text.
+`-m=2` explains each decision with the way that led to it. It needs for each location the edge by which it was reached, and is left out here. So is the check of pointers for debugging, `-d=checkptr`, which changes a few rules for conversions.
 
 ## Testing your own
 
@@ -312,4 +302,4 @@ The compiler shows its results in two forms: the messages of `-m`, for each pack
 
 For a package of the library `gloss build -a -gcflags=std/json=-m` does the same. Compare all lines as a set, and then the notes. A missing `does not escape` is a slow program. A missing `moved to heap` is a wrong one, so look at those first. And try the limits: a variable of exactly 131,072 bytes and one a byte larger, 254 stars and 255, six results.
 
-The site's check runs the pseudocode of all pages of these chapters on five programs, five packages of the tree and sixty made programs, and compares the order of the groups, the loops, `once`, each word of `after` and each message. It fails if a step is taken by none of them. Mistakes that are planted, one at a time, have to be noticed.
+The site's check runs the pseudocode of all pages of these chapters on programs that are written for them, on packages of the tree and on programs made at random. It compares the order of the groups, the loops, `once`, each word of `after` and each message. It fails if a step is taken by none of them, or a condition is never a no. Mistakes that are planted, one at a time, have to be noticed.

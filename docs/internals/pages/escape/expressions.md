@@ -18,10 +18,9 @@ walkFunc(b, f):
     e <- Walk(b: b, f: f, depth: 1,
         loops: empty())
     for n in nodes(f):
-        if n.op = LABEL and not n.blank:
+        if n.op = LABEL:
             e.loops[n.label] <- false
-        if n.op = GOTO
-                and n.label in e.loops:
+        if n.op = GOTO:
             e.loops[n.label] <- true
     block(e, f.body)
 
@@ -38,10 +37,9 @@ stmt(e, n):
     if n.op = BLOCK: stmts(e, n.list)
     if n.op = DCL:
         n.x.loc.depth <- e.depth
-    if n.op = LABEL and not n.blank:
+    if n.op = LABEL:
         if e.loops[n.label]:
             e.depth <- e.depth + 1
-    if n.op = CHECKNIL: discard(e, n.x)
     if n.op = RECV: discard(e, n.x)
     if n.op = IF:
         discard(e, n.cond)
@@ -82,10 +80,7 @@ stmt(e, n):
         goOrDefer(e, n)
 
 markSet(ks, n):
-    if n.op = AS and n.y = none
-            and n.x.op = NAME
-            and n.x.defn = none:
-        return
+    if n.op = AS and n.y = none: return
     for k in ks:
         v <- k.to.n
         if not (v and v.defn = n
@@ -95,11 +90,13 @@ markSet(ks, n):
 
 `e` has the batch `b`, the function `f` and the `depth`. A `DCL` gives its variable the depth of the place where it stands.
 
-A loop can also be made of a label and a jump back to it. Gloss has no `goto`, but the packages below the library do, and so do the functions that the compiler makes. `walkFunc` first looks which labels have a jump behind them in the text that leads back. Such a label makes the depth one greater until its block ends. Since a label is entered into `loops` as the walk comes to it, a jump that comes before its label is one forward, and makes no loop.
+A loop can also be made of a label and a jump back to it. Gloss has no `goto`, but the packages below the library do, and so do the functions that the compiler makes. `walkFunc` first looks which labels have a jump behind them in the text that leads back. Such a label makes the depth one greater until its block ends. A jump that comes before its label is one forward, and makes no loop: what it has put into `loops` is taken back at the label.
 
 The condition and the step of a `FOR` are one deeper than the loop. The expression of a `RANGE` is not: it is computed once.
 
 `n.init` of any node is walked before the node. These are statements that run first.
+
+What `stmt` does not name needs nothing. A `BREAK` has no value in it, and the `CHECKNIL` before a `defer` of a method of an interface looks only at a variable.
 
 `markSet` notes which variables get a second value. What defines a variable does not count, and neither does `var a: int;`, which has no value. The loop that defines a variable does count, since it sets it in every turn. So the variable of a loop would never be captured by value, if [the copy](../turns/turns.md) in the body did not define it.
 
@@ -112,8 +109,7 @@ assign(e, n, xs, ys):
         y <- none
         if i < len(ys): y <- ys[i]
         k <- ks[i]
-        if y and xs[i]
-                and isSelf(xs[i], y):
+        if y and isSelf(xs[i], y):
             saySelf(e, n)
             k <- hole(e.b.blank)
         expr(e, k, y)
@@ -186,10 +182,8 @@ An assignment to a map counts as setting the variable that holds it. The value o
 isSelf(x, y):
     if x.op in [DEREF, DOTPTR]
             and x.x.op = NAME
-            and (y.op in [SLICE, SLICE3,
-            SLICESTR]
-            or y.op in [SLICEARR,
-            SLICE3ARR] and y.x.op /= ADDR)
+            and y.op in [SLICE, SLICE3,
+            SLICESTR, SLICEARR, SLICE3ARR]
             and y.x.op in [DEREF, DOTPTR]
             and x.x = y.x.x:
         return true
@@ -314,7 +308,7 @@ THROUGH <- [DOT, DOTINTER, DOTPTR, DEREF,
     SLICE3ARR, SLICESTR, CONV, CONVNOP,
     DOTTYPE, DOTTYPE2, DYNAMICDOTTYPE,
     DYNAMICDOTTYPE2, SLICE2ARR,
-    SLICE2ARRPTR, ITAB, IDATA, SPTR,
+    SLICE2ARRPTR, SPTR,
     UNSAFEADD, UNSAFESLICE, UNSAFESTRING,
     UNSAFESTRINGDATA, UNSAFESLICEDATA]
 PLAIN <- [LITERAL, NIL, GETG, METHEXPR,

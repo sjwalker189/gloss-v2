@@ -15,7 +15,7 @@ What comes in are the functions of the package, in the order in which [they were
 
 ## The steps are a program
 
-The three chapters on [call order](order.md), [loop variables](../turns/turns.md) and [escape analysis](../escape/graph.md) are one program. The check of this site reads it from the pages, runs it on packages of the compiler and of the library, on four programs that are made for these chapters and on programs made at random, and compares everything that it says with the compiler. So it has a fixed notation:
+The three chapters on [call order](order.md), [loop variables](../turns/turns.md) and [escape analysis](../escape/graph.md) are one program. The check of this site reads it from the pages, runs it on packages of the compiler and of the library, on programs that are made for these chapters and on programs made at random, and compares everything that it says with the compiler. So it has a fixed notation:
 
 - `x <- e` sets a variable, a field or an entry of a table. `append x to l` adds to the end of a list, and everybody who holds this list sees it. A line that begins further to the right than it should, or with `and`, `or`, `+` or `<-`, continues the one above.
 - `=` compares, and `/=` is unequal. Two nodes, names, types, functions or locations are equal if they are the same record; numbers, texts and lists if their content is. `x in l` asks with this `=`, of a list or of the keys of a table.
@@ -23,7 +23,7 @@ The three chapters on [call order](order.md), [loop variables](../turns/turns.md
 - `not` is stronger than `and`, `and` stronger than `or`, and all three are weaker than a comparison. `x ?? y` is x, or y if x is `none`.
 - Numbers are integers of 64 bits with a sign. `/` drops the remainder.
 - `Kind(field: value)` makes a new record. `[f(x) for x in l if c]` is a list made from another, `l[1:]` and `l[:i]` are new lists with a part of one, and `l + m` is a new list too.
-- Words in capitals are the operations of [the tree](../nodes/tree.md) and the kinds of its types. `param`, `result`, `auto`, `captive`, `func`, `global` and `never` are words of their own.
+- Words in capitals are the operations of [the tree](../nodes/tree.md), `NAME` for `ONAME`, and the kinds of its types. `param`, `result`, `auto`, `captive`, `func`, `global` and `never` are words of their own.
 
 | Function | What it gives |
 | --- | --- |
@@ -31,7 +31,6 @@ The three chapters on [call order](order.md), [loop variables](../turns/turns.md
 | `upto(a, b)` | the numbers from a to b, both included; none if b is less than a |
 | `empty()` | a table with nothing in it |
 | `text(n)`, `power(n)` | a number in decimal digits; 2 to the power of n |
-| `known(p)` | whether the place p has a line |
 
 A function is a record with these fields. [The next page](text.md) has the text form of all this.
 
@@ -41,7 +40,7 @@ A function is a record with these fields. [The next page](text.md) has the text 
 | `params`, `results` | records with the name `n`, the type `typ` and the place `pos` |
 | `dcl` | its variables, [in their order](../nodes/names.md#the-order-of-the-variables), the parameters and results too |
 | `closure`, `parent` | it is a function literal, and the function around it |
-| `captured` | [the variables that it takes from outside](../nodes/names.md#variables-of-a-closure). For each it has a name of its own, whose field `of` is the variable |
+| `captured` | [the variables that it takes from outside](../nodes/names.md#variables-of-a-closure), in the order in which the body comes to them. For each it has a name of its own, whose field `of` is the variable |
 | `outside` | its body belongs to another package |
 
 ## Who calls whom
@@ -77,7 +76,7 @@ parts(n):
         n.y, n.key, n.index, n.value,
         n.low, n.high, n.max, n.len,
         n.cap, n.source, n.rtype, n.itab,
-        n.call, n.at]
+        n.call]
     l <- [c for c in l if c]
     l <- (n.init ?? []) + l
     for m in [n.lhs, n.rhs, n.args,
@@ -122,7 +121,7 @@ visitFunc(g, f):
     if f in g.ids: return g.ids[f]
     id <- g.count + 1
     g.ids[f] <- id
-    g.count <- id + 1
+    g.count <- id
     low <- id + 1
     append f to g.stack
     for t in callees(f):
@@ -148,12 +147,12 @@ captures(f):
 
 `ids` has the number of each function that was reached, and `stack` the functions that no group has yet. `visitFunc` returns the lowest number of all functions on the stack that f leads to.
 
-1. A new function gets the number `id`, and `low` starts at `id + 1`. The number `id + 1` belongs to nobody. That is why `count` goes on by two for each function.
+1. A new function gets the next number, `id`. `low` starts one above it, for no way back is known yet.
 2. A callee that has a number returns it. If it is on the stack, that is a way back up, and `low` falls.
 3. If `low` is not below `id`, nothing that f leads to can reach a function above f. So f and all that lies above it on the stack are a group.
 4. All functions of a group get the greatest number there is, 4,294,967,295. From now on a call of one of them does not lower anything.
 
-If `low` is `id`, some way leads back to f, and the group is `recursive`. If it is still `id + 1`, no way does. So `recursive` tells a function that calls itself from one that is alone in its group.
+If `low` is `id`, some way leads back to f, and the group is `recursive`. If it is still above, no way does. So `recursive` tells a function that calls itself from one that is alone in its group.
 
 A group has its functions in the order in which they were reached. Groups come in the order in which they are complete, and that is the order from the bottom up: before a group is taken, `visitFunc` has come back from all its callees.
 
@@ -191,4 +190,4 @@ Without groups, a step can go through the functions in any order if it assumes t
 
 Feed graphs that somebody has made up: `f0` to `f9`, each with a body that names a few others at random, and compare the groups with those of a slow method, by which two functions are in one group if each reaches the other. Then compare the order: no function may name one in a later group. Include a function that names itself, two that name each other, a literal with and one without captured variables, a literal inside a literal, and one that names the function around it.
 
-The site's check does this with the compiler's own order in place of the slow method. In the file that the recorder writes, `=== order` stands before the groups, one on a line, with ` recursive` at the end.
+The site's check does this with the compiler's own order in place of the slow method. [The next page](text.md) has the form in which it is written.

@@ -345,7 +345,6 @@ is held to is in the last column.
 | `build-state` | check | the names that the steps share, by the first column | the names that the reader of the steps knows |
 | `build-words` | check | the words of a tree in text form | `running/build/tree.gl`, which writes them |
 | `buildtree` | stage | `{{dump buildtree FUNC}}`: the tree that SSA is built of, in the form of build/text | `running/build/record.gl`, which is the compiler with that one addition |
-| `callorder-lists` | check | the fields of a node that hold other nodes, in their order | `running/escape/tree.gl`, which writes them |
 | `callorder-words` | check | the words that a line of callorder/text can have | `running/escape/tree.gl`, which writes them |
 | `escape-graph` | directive | `{{escape-graph FUNC [in FILE] \| CAPTION}}`: the locations of a function with what flows into each, and what is known of each at the end | the steps of the pages, whose result is compared with the compiler's |
 | `escape-limits` | check | a limit by its name in the compiler, what it is, and what it is with `-smallframes` | the source |
