@@ -926,7 +926,6 @@ The pseudocode is what is right. The compiler of 1.0.0-rc.4 does something else 
 {{check bodies-broken}}
 | Program | What the compiler says, or the program prints | Why |
 | --- | --- | --- |
-| `fn f() { if count > 5 { return; } else if val k = next(); (ask(k) ?? 0) == 7 { count = k; } }` | `index out of range [0]` | the condition of an `else if` is hoisted before its first part |
 | `fn show(u: int \| string, n: int) {} fn f() { var u = 1; val h = () => { u++; return 1; }; show(:u, n: h() + (ask(1) ?? 2)); }` | `cannot convert .t1` | the variable that `:a` names is kept, and then converted as if every type were a union |
 | `fn g(x: int \| string \| bool, n: int) {} fn f(x: int \| string) { g(:x, n: ask(1) ?? 2); }` | `a member of the union` | a kept `:a` is not widened |
 
