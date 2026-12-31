@@ -174,10 +174,13 @@ added(e, x, called):
         if inConstant(e.base) /= none:
             error(e.field, "constant",
                 n, e.base,
-                reason(e.base))
+                reason(e.base, false))
         else if unnamed(e.base, x):
             error(e.field, "no place", n,
                 e.base)
+        else if ofCopy(e.base) /= none:
+            error(e.field, "copy", n,
+                e.base, ofCopy(e.base))
         else if x.inParam:
             error(e.field, "parameter",
                 n, e.base)
@@ -196,7 +199,7 @@ added(e, x, called):
         signature(r, t)
 ```
 
-`default` turns an untyped constant into its [[default type => 2.9]], so `1.half()` is about an `int`. `error` reports, and gives an invalid operand, which only the first two calls of it return. `inConstant`, `unnamed` and `ofContext` are [[of the chapter on expressions => 2.10]], which asks them of the type's own methods with `&self` too. There, `unnamed` is a mistake only if the method has no result. Here it always is one.
+`default` turns an untyped constant into its [[default type => 2.9]], so `1.half()` is about an `int`. `error` reports, and gives an invalid operand, which only the first two calls of it return. `inConstant`, `unnamed`, `ofCopy` and `ofContext` are [[of the chapter on expressions => 2.10]], which asks them of the type's own methods with `&self` too. There, `unnamed` is a mistake only if the method has no result. Here it always is one.
 
 The operand is a function without the receiver, and whoever checks the call sees nothing special. It gives the method's own type parameters, the default values of parameters and the names of arguments their usual treatment. That the receiver is still to be put in front stands in the table [`extSels`](tables.md#the-tables), and the stage that writes the call reads it there.
 
@@ -207,6 +210,7 @@ The messages. The words in capitals are filled in with what `error` is given, in
 | "ambiguous" | `N is ambiguous: PATHS both extend T with N`. `T` is `v`, the *default* type of the value. `PATHS` has a path for each method that fits, sorted by its bytes, with ` and ` between them |
 | "not called" | `N is an extension method of T: it can only be called, CODE(...)`. `T` is the type of the value *itself*, so `untyped int` for a 1 |
 | "constant" | `cannot call &self method N on CODE: WHY` |
+| "copy" | `cannot call &self method N on CODE: WHY` |
 | "no place" | `cannot call &self method N on CODE: it isn't a variable` |
 | "parameter" | `cannot call &self method N on CODE: a parameter can't change` |
 | "shared" | `cannot call &self method N on CODE: tasks and callers share the context, and a function's change of it is undone when it returns: change it by assigning to it` |
@@ -220,6 +224,7 @@ The messages. The words in capitals are filled in with what `error` is given, in
 | `impl int { fn a(self) {} }` | `val f = 1.a; _ = f` | `a is an extension method of untyped int: it can only be called, 1.a(...)` |
 | `const K = 1; impl int { fn a(&self) {} }` | `K.a()` | `cannot call &self method a on K: K is a constant` |
 | `impl int { fn a(&self) int { 1 } }` | `_ = 1.a()` | `cannot call &self method a on 1: it isn't a variable` |
+| `impl int { fn a(&self) {} } fn f(p: int \| string) { var q = p; if q is int { q.a(); } }` | `f(1)` | `cannot call &self method a on q: q is a copy here, the int that the test has found in it, and the change would be lost: change a variable of your own (var own = q;), and assign to q behind the block` |
 | `impl int { fn a(&self) {} } fn f(p: int) { p.a(); }` | `f(1)` | `cannot call &self method a on p: a parameter can't change` |
 | `impl Mono { fn a(&self) {} }` | `context.deadline.a()` | `cannot call &self method a on context.deadline: tasks and callers share the context, and a function's change of it is undone when it returns: change it by assigning to it` |
 | `impl int { fn a(self) {} }` | `_ = Some(1)?.a()` | `?. reaches a field, or a method int declares, and a is a method added to it: write .map(v => v.a(...))` |

@@ -29,7 +29,6 @@ The checker has settled that already. [For each place where a name gets a smalle
 | `asked` | `x is T` | the type `T`, or `none` for `nil` |
 | `narrows` | an `if`, an `&&` | the names that have a smaller type in the block, or in the right side: a `Narrowed` for each |
 | `test` | a `Narrowed` | the `x is T` that shows it. Its `var` is the variable with the smaller type |
-| `asserts` | a field, `p.x.a` | whether `p.x` has a smaller type here because an arm says so: that `type`, with the `name` of the field `a` in it |
 
 ## A union
 
@@ -117,27 +116,23 @@ A type parameter is no interface. `match typeof(x)` with `x: T` first puts the v
 | `fn f<T any>(x: T) int { return match typeof(x) { int => x, _ => 0 }; }` | `var .t1: int; switch typeof(‹any›(x)) { case int: var x = ‹any›(x).(int); .t1 = x; default: .t1 = 0; } return .t1;` |
 | `struct Own { x: any } fn f(p: Own) int { return match typeof(p.x) { Base => p.x.a, _ => 0 }; }` | `var .t1: int; switch typeof(p.x) { case Base: .t1 = p.x.(Base).a; default: .t1 = 0; } return .t1;` |
 
-In the last row the subject is a path, `p.x`, and there is no name that could become another variable. The checker lets the arm use a field of it, `p.x.a`, and notes there what `p.x` is. The writer reads the part each time, from the path itself. It cannot have changed: an assignment to `p.x` in such an arm is refused.
+In the last row the subject is a path, `p.x`, and there is no name that could become another variable. The checker lets the arm use a field or a method of it, `p.x.a`, and notes at the node of `p.x` the type that it is declared with, as for [a `?*T` that is known to be there](../bodies/expressions.md). The writer reads the part each time, from the path itself. It cannot have changed: an assignment to `p.x` in such an arm is refused.
 
-```arms-change expressions | In `field` of Expressions: a field of a path that is known to hold a type.
-+     a <- e.asserts
-+     if a /= none:
-+         x <- holds(inInterface(b, e.base),
-+             a.type, e.base.pos)
-+         return exprFieldVal(x: x.x,
-+             pos: e.pos, name: a.name)
-      s <- e.selects
-      if s is Method
-              and e.base.mode = "TypeExpr":
-```
-
-```arms-change expressions | In `narrowedRead`: a union that is known to hold a member.
-      x <- expr(b, e)
+```arms-change expressions | In `narrowedRead`: a path that is known to hold a member of its union, or a type in its interface.
+      was <- b.raw
+      b.raw <- e
+-     x <- expr(b, e)
++     y <- inInterface(b, e)
       b.raw <- was
-+     if isUnion(e.narrowed):
-+         return holds(
-+             Typed(type: e.narrowed, x: x),
-+             e.type, e.pos).x
++     if isUnion(y.type)
++             or y.type.under is Interface:
++         return holds(y, e.type, e.pos).x
+      return exprReshape(type: e.type,
+          x: payload(e.narrowed,
+              variantOf(e.narrowed, "Some"),
+              0,
+-             x, e.pos))
++             y.x, e.pos))
 ```
 
 ## x is T
@@ -280,7 +275,7 @@ A function inside is a second reason. It runs at a time that nobody knows, and i
 
 **Why a variable for each type and not one that is converted at each use?** Because of the closures and pointers: `() => x + 1` in an arm captures a number. And because all later stages then know the type of a name from its declaration, without asking where the name is used.
 
-**Why does the arm copy the member instead of reading it at each use?** The arm may assign to the variable that was tested, through a pointer or by a call, and the name in the arm still has the value of the test. A copy that nobody writes to costs nothing in the machine code.
+**Why does the arm copy the member instead of reading it at each use?** The arm may change the variable that was tested, through a pointer or by a call, and the name in the arm still has the value of the test. Nobody writes to the copy, for [the checker refuses that](../operands/changing.md#a-copy-that-a-test-has-made), and such a copy costs nothing in the machine code.
 
 ## Cost
 
@@ -313,4 +308,3 @@ These pages say what is right. Gloss's own compiler does otherwise in some progr
 | an element behind && has a function that reads the name | `x is int && renders(<Badge label="a" count={x}/>)` | an internal error |
 | a guard has an element with a function that reads a name of the arm | `k if renders(<Badge label="q" count={k}/>) => k` | an internal error |
 | the subject of a match by type is not hoisted | `match x ?? "none" { int => 1, string => 2 }` | an internal error |
-| an if whose name is assigned to in its block | `if y is int { y = 5; }` | the 5 goes to the variable of the block, and `y` has the old value behind it. In an arm of a match the assignment is refused, and it should be here |

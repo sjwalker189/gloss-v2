@@ -352,22 +352,17 @@ lasting(ms, ps):
 
 Between the test and the copy something may still happen: `if u is int && change() { … }`, and `change` puts a `string` into `u`. The copy would be made of a value that is no `int` any more. So `ways` puts the test on [the list](#a-list-that-walks) as well, as a `Path` with `copy`, and what ends other paths ends it. The copy is made only if it is still there: that is `lasting`. Nothing else asks for these entries.
 
-`smaller(name, t)` enters a variable `name` with the type `t` into the innermost scope. It may be assigned to if the older one may. The checker writes the new object down with the node of the `if` or the `&&` that made it, in the table [[`implicits` => 2.18]]. In an arm of a `match` a type does the same for the name behind `match`: [[2.15]].
+`smaller(name, t)` enters a variable `name` with the type `t` into the innermost scope. Its `copyOf` is the older one. The checker writes the new object down with the node of the `if` or the `&&` that made it, in the table [[`implicits` => 2.18]]. In an arm of a `match` a type does the same for the name behind `match`: [[2.15]].
 
-Once the copy is made, nothing has to end this kind of narrowing. What other code does to the older variable does not reach the copy. It goes the other way too: an assignment in the block changes the copy, and behind the block the older value is back. The program below prints 5 and then 1. Whoever has written `u = 5` will not expect it, and it is the price of the copy.
+Once the copy is made, nothing has to end this kind of narrowing. What other code does to the older variable does not reach the copy. It goes the other way too: an assignment in the block would change the copy, and behind the block the older value would be back. Whoever writes `u = 5` does not expect that. So [an assignment is refused](../operands/changing.md#a-copy-that-a-test-has-made), and with it all else that could change the copy:
 
-```gloss
-import std.fmt;
-
-fn main() {
-	var u: int | string = 1;
-	if u is int {
-		u = 5;
-		fmt.println(u);
-	}
-	fmt.println(u);
-}
-```
+{{check stmts-says}}
+| In `ask` | What the checker says |
+| --- | --- |
+| `var u: int \| string = 1; if u is int { u = 5; }` | `cannot assign to u: u is a copy here, the int that the test has found in it, and the change would be lost: change a variable of your own (var own = u;), and assign to u behind the block` |
+| `var u: int \| string = 1; if u is int { u++; }` | `cannot change u: u is a copy here, the int that the test has found in it, and the change would be lost: change a variable of your own (var own = u;), and assign to u behind the block` |
+| `var u: int \| string = 1; if u is int { save(); } else { u = 5; }` | accepted |
+| `var u: int \| string = 1; for u is int && u < 3 { u = "a"; }` | accepted |
 
 Only names are narrowed by `is`. A path gets the type of [an arm of `match typeof(self.state)`](#arms-blocks-and-labels). If `self.state` is an interface, or a value of a type parameter, it has that type only where a field or a method follows, each read tests it anew when the program runs, and there may be no assignment to it or to a part of it.
 

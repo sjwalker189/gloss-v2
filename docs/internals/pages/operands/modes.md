@@ -304,6 +304,7 @@ meant(o):
     if o is Var:
         p <- isParam(o) and shrunk
             or o.fixed
+            or o.copyOf /= none
         x <- part(o.typ, p)
         if o.isVal:
             x <- x with readonly: true

@@ -1903,6 +1903,16 @@ the variable has the member type: in the block of `if v is T` and on
 the right of `v is T &&`. A `match` on a union names its member types,
 and in each arm the value has that type ([Match](#match)).
 
+The variable is a **copy** there, of the member that the test has found.
+What is written to a copy would be lost, so nothing of it can be changed
+where it has the member type: not the name, a field or an element in it,
+its address cannot be taken, nor a method called on it that takes
+`&self`. What a pointer or a list in it leads to can change. To change the
+value, change a variable of its own (`var own = v;`), and assign to `v`
+where it has the union's type again, behind the block or in an `else`. It
+is the same with a name in an arm of `match typeof(v)`, whatever the type
+of `v` is.
+
 A union with `nil` has the zero value `nil`; another has none. Unions
 of comparable types are compared with `==`.
 
@@ -1936,6 +1946,19 @@ fn main() {
 
 ```output
 #7 nobody @ada 3
+```
+
+```gloss-error
+fn main() {
+	var id: int | string = 1;
+	if id is int {
+		id += 1;
+	}
+}
+```
+
+```output
+cannot assign to id: id is a copy here, the int that the test has found in it, and the change would be lost: change a variable of your own (var own = id;), and assign to id behind the block
 ```
 
 ### Type declarations

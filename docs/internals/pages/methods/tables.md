@@ -61,7 +61,7 @@ What they say, and who asks:
 | `implicit` | `check` `unified` | the [[conversion => 2.10]] of the value to the type of its place: its kind, from, to |
 | `variants` | `check` `unified` `lsp` | the enum, and the place of the variant in it, counted from 0 |
 | `implicits` | `unified` | the variables that a test makes: in `if v is string` a second `v`, of the type `string`, for the block. [[2.16]] has them |
-| `narrowed` | `check` `lsp` `unified` | the `?*T` that a name has, where a test has shown that it is not `None`. `types` has `*T` there. For a path in [[an arm of `match typeof(x.f)` => 2.16]] it is the union, and `types` has the type of the arm |
+| `narrowed` | `check` `lsp` `unified` | the `?*T` that a name has, where a test has shown that it is not `None`. `types` has `*T` there. For a path in [[an arm of `match typeof(x.f)` => 2.16]] it is the union, the interface or the type parameter, and `types` has the type of the arm |
 | `scopes` | | the [scope of a function's body](entries.md#the-scope-of-a-body), by its block |
 | `extSels` | `check` `unified` | the [extension method](extension.md#the-call) that is called, the types for the parameters of its block, and what is done to the receiver |
 | `several` | `unified` | that the results of `g` in this call `f(g())` [are the arguments](../callsch/arguments.md#the-results-of-a-call) of `f` |
@@ -100,7 +100,7 @@ Some code is checked more than once. For `apply(x => x + 1)` the checker has to 
 
 A constant keeps the type that it has by itself. In `var total = 0.0` the entry of the `0.0` is `untyped float`, and the variable is an `f64`. Whoever writes the constant asks for the type of its place, or looks in `implicit` if that is an interface, a union or a type parameter.
 
-There is one thing that the tables do not say. In an arm of `match typeof(s.v)` for the type `int`, `s.v` is an `int`. For a *name* there would be a new variable in `implicits`. For a path with a dot there is none, and its entry in `types` has the wider type. The stage that writes units has to keep such paths in mind itself, as [[2.16]] does.
+In an arm of `match typeof(s.v)` for the type `Pen`, `s.v` is a `Pen`. For a *name* there would be a new variable in `implicits`. A path with a dot has none. Where a field or a method of it is read, `s.v.ink`, the node of `s.v` has `Pen` in `types` and the wider type in `narrowed`, and the stage that writes units takes the one out of the other.
 
 ## Nodes without a type
 
@@ -165,7 +165,7 @@ A program can test these nine sentences in the tables of any correct package. Th
 5. No token is in `uses` and in `defs`.
 6. A node with a conversion has a type, and it is the one that the conversion starts from. The argument `:n` has none, for it is no expression: its conversion starts from the type of the `n`.
 7. In `variants` the type is an enum, and the number is one of its variants'.
-8. For a node in `narrowed` the type is `*T` where the table has `Option<*T>`, and one of the types of a union where it has the union.
+8. For a node in `narrowed` the type is `*T` where the table has `Option<*T>`, and one of the types of a union where it has the union. Where it has an interface or a type parameter, it is the type that an arm names.
 9. The name in the node of an `extSels` is in `uses`, and stands for the function.
 
 ## Why tables beside the tree
@@ -176,7 +176,7 @@ The tree could have a field in each node for its type. Then a node would have ro
 
 ## What to leave out at first
 
-The running program needs `types`, `uses`, `defs`, `implicit` and `variants`. The library needs four more: `instances` for generic functions, `implicits` for tests of types, `defaultBodies` for static functions, and `several` for `f(g())`. `narrowed`, `extSels` and `defaultStubs` are for programs that test a `?*T`, call [extension methods](extension.md) or use [defaults](defaults.md). `predeclared` and `scopes` are not needed to compile.
+The running program needs `types`, `uses`, `defs`, `implicit` and `variants`. The library needs five more: `instances` for generic functions, `implicits` and `narrowed` for tests of types, `defaultBodies` for static functions, and `several` for `f(g())`. `extSels` and `defaultStubs` are for programs that call [extension methods](extension.md) or use [defaults](defaults.md). `predeclared` and `scopes` are not needed to compile.
 
 If you write the front end alone, you may merge tables as you like: `variants` with `uses`, or `narrowed` with `implicit`. The next stage is yours too, and the first thing that another program reads is [[the unit => 3.1]].
 

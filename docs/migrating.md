@@ -1221,3 +1221,15 @@ is refused.
   In one that returns an option it was evaluated twice, and from an element
   within another component's tags it didn't return. Write `val count = x?;`
   before the element.
+- **A name that a test has shown to hold a type** is a copy of what the
+  variable holds, and can no longer be changed: `if x is int { x = 5; }`
+  compiled, and behind the block `x` had its old value. So did `x += 1`,
+  `x.f = v`, `&x`, `x[:]` of an array, and a method with `&self`, in an `if`,
+  behind `&&` and in an arm of a `match` on a union or on `typeof(x)`. To
+  change the variable, assign to it where it has its own type:
+
+      val next = if x is int { x + 1 } else { 0 };
+      x = next;
+
+  To work on the copy, give it a name, `var own = x;`. A method that only
+  reads should take `self`.

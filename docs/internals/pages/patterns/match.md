@@ -78,7 +78,7 @@ guard(g):
 4. **Arms that nothing reaches** are reported next.
 5. **Each arm** gets a scope of its own, in the scope around the match. The names of its pattern are entered there, and its guard and its body see them. The next arm does not.
 
-`has(t, a)` asks whether the union `t` has the type `a` in it, where `none` stands for `nil`. The type of `s` can be a [[union => 2.1]]. Then an arm names one of its types, and `narrow` enters the name `s` again in the scope of the arm, as a `val` of this type. [[2.16]] tells more about names whose type changes. It works for a name only: in `match p.x { int => ... }` the field `p.x` keeps its type.
+`has(t, a)` asks whether the union `t` has the type `a` in it, where `none` stands for `nil`. The type of `s` can be a [[union => 2.1]]. Then an arm names one of its types, and `narrow` enters the name `s` again in the scope of the arm, as a variable of this type that [cannot be changed](../operands/changing.md#a-copy-that-a-test-has-made). [[2.16]] tells more about names whose type changes. It works for a name only: in `match p.x { int => ... }` the field `p.x` keeps its type.
 
 The body is a statement or a value, as [the parser has decided](../exprs/match.md#the-arms). A statement is looked at [[like any other => 2.13]]. If the match is a value, the types of its arms are joined to one, which is told in [[2.14]].
 

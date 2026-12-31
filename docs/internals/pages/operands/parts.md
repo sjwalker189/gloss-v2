@@ -22,7 +22,9 @@ field(e, hint, called):
         return invalid()
     settled(x, e.base)
     t <- armType(e.base)
-    if t /= none: x <- part(t, x.inParam)
+    if t /= none:
+        x <- part(t, true)
+        note(e.base, value(t))
     if e.isOptional:
         v <- inOption(x.type)
         if v /= none:
@@ -53,7 +55,7 @@ nothing(x, at):
 
 A variable whose declaration was wrong has the type `Invalid`. Its declaration has the message, and nothing is said about its fields.
 
-`settled` is called for its message only: `(1 << 70).toString()` is refused, since the methods of an untyped number are those of its default type. `armType` is for `match typeof(self.state)`: in an arm that names one type, the path `self.state` has it. This is for an interface or a value of a type parameter, whose type is tested again at each read when the program runs. If `self.state` is a union, the path is [one of those](../stmts/narrowing.md#paths) that `narrowed` knows.
+`settled` is called for its message only: `(1 << 70).toString()` is refused, since the methods of an untyped number are those of its default type. `armType` is for `match typeof(self.state)`: in an arm that names one type, the path `self.state` has it. This is for an interface or a value of a type parameter, whose type is tested again at each read when the program runs. What is read is [a copy](changing.md#a-copy-that-a-test-has-made), so nothing of it may change. The table gets the smaller type for the node of the path, and keeps the declared one [beside it](../methods/tables.md). If `self.state` is a union, the path is [one of those](../stmts/narrowing.md#paths) that `narrowed` knows.
 
 ### After a package
 
@@ -726,6 +728,12 @@ slice(e):
                 "slice of a value",
                 e.base)
         why <- inMap(e.base)
+        if why /= none:
+            error(e, "slice in a map",
+                e.base, why)
+            return value(
+                Slice(elem: u.elem))
+        why <- ofCopy(e.base)
         if why /= none:
             error(e, "slice in a map",
                 e.base, why)
