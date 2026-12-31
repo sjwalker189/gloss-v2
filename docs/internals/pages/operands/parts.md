@@ -34,7 +34,8 @@ field(e, hint, called):
             what <- "type"
         return error(e.field,
             "no Option for ?.",
-            e.base, what)
+            e.base, what,
+            ownKind(x.type))
     if x.mode = PkgMode:
         return ofPackage(e, x.object)
     if x.mode = TypeExpr:
@@ -440,19 +441,29 @@ chained(e, t, called):
 
 A result that is an `Option` already is not wrapped twice. `x?.f.g` is not a chain: the second dot stands after an `Option`, and needs a `?.` too.
 
-```pseudo | The type inside an Option: of any enum that has the variants Some, with one field, and None.
+```pseudo | The type inside an Option. preludeKind(t) is "Option" or "Result" for these types of the prelude and those declared from them, and none for all others.
 inOption(t):
-    u <- under(t)
-    if u is not Enum: return none
-    s <- variant(t, "Some")
-    if s = none
-            or variant(t, "None") = none
-            or len(s.fields) /= 1:
+    if preludeKind(t) /= "Option":
         return none
-    return s.fields[0].typ
+    v <- variant(t, "Some")
+    return v.fields[0].typ
+
+ownKind(t):
+    if preludeKind(t) /= none: return ""
+    what <- ""
+    if variant(t, "Some") /= none and
+            variant(t, "None") /= none:
+        what <- "Option"
+    else if variant(t, "Ok") /= none and
+            variant(t, "Err") /= none:
+        what <- "Result"
+    if what = "": return ""
+    return ", which is an enum of its "
+        + "own, not the prelude's "
+        + what + ": match on the value"
 ```
 
-Only the shape of the enum counts here, and not that it is the prelude's.
+A `type Found ?int` is an `Option` too. An enum of the program that has a `Some` and a `None` is none, and `ownKind` puts that behind the message.
 
 ```pseudo | x ?? y: the value in x, or y.
 coalesced(e):
@@ -463,7 +474,8 @@ coalesced(e):
     t <- inOption(x.type)
     if t = none:
         error(e.lhs, "no Option for ??",
-            e.lhs, operand(x))
+            e.lhs, operand(x),
+            ownKind(x.type))
         expr(e.rhs, none)
         return invalid()
     y <- valued(e.rhs,
@@ -474,7 +486,9 @@ coalesced(e):
             and assignable(y.type,
                 x.type) = ok:
         return value(x.type)
-    if assignable(y.type, t) /= ok:
+    if assignable(y.type, t) /= ok
+            and not (wholeFraction(y)
+            and mayBeWhole(t)):
         error(e.rhs, "no default", e.rhs,
             operand(y), e.lhs, operand(x),
             t, x.type)
@@ -506,22 +520,15 @@ tried(e):
     x <- valued(e.value, none)
     if x.mode = Invalid: return x
     u <- under(x.type)
-    two <- u is Enum
-        and len(u.variants) = 2
     v <- inOption(x.type)
-    if v /= none and two:
+    if v /= none:
         failure(e, x.type, none)
         return value(v)
-    err <- variant(x.type, "Err")
-    good <- variant(x.type, "Ok")
-    if good /= none and err /= none
-            and two:
+    if preludeKind(x.type) = "Result":
         failure(e, x.type,
             errorOf(x.type))
-        if len(good.fields) = 1:
-            return value(
-                good.fields[0].typ)
-        return value(void)
+        good <- variant(x.type, "Ok")
+        return value(good.fields[0].typ)
     if u is Tuple and len(u.elems) >= 2
             and identical(
                 u.elems[len(u.elems) - 1],
@@ -536,7 +543,7 @@ tried(e):
         return Operand(mode: NoValue,
             type: basic(Invalid))
     return error(e, "nothing to try",
-        x.type)
+        x.type, ownKind(x.type))
 ```
 
 `open(t)` is true while a type parameter in `t` is [[still to be found => 2.12]], so that nothing can be said yet.
@@ -568,11 +575,9 @@ failure(e, of, t):
             want)
 
 errorOf(t):
-    v <- variant(t, "Err")
-    if v = none
-            or variant(t, "Ok") = none
-            or len(v.fields) /= 1:
+    if preludeKind(t) /= "Result":
         return none
+    v <- variant(t, "Err")
     return v.fields[0].typ
 ```
 
@@ -584,6 +589,7 @@ errorOf(t):
 | `fn f(x: ?int) { _ = x?; }` | `? returns the failure from the function, and this function returns nothing: match on the value, or give it a default with ??` |
 | `fn f(x: Result<int, string>) Result<int, error> { val y = x?; Ok(y) }` | `? would return this string from the function, which returns Result<int, error>: its failure is a error` |
 | `fn f(x: Result<int, string>) ?int { val y = x?; Some(y) }` | `? returns the string from the function, which returns Option<int>: it must return a Result or an error` |
+| `enum Slot { None, Some(int) } fn f(x: Slot) int { x ?? 1 }` | `cannot use ?? on x (variable of type Slot): not an Option, which is an enum of its own, not the prelude's Option: match on the value` |
 | `fn f(x: ?int, s: ?string) { _ = x ?? s; }` | `cannot use s (variable of type Option<string>) as the default of x (variable of type Option<int>): want int or Option<int>` |
 | `fn f(x: ?int, c: bool) ?int { x ?? if c { Some(3) } else { None } }` | accepted |
 | `fn f(x: ?int, c: bool) int { x ?? if c { 3 } else { 4 } }` | accepted |

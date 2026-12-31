@@ -801,7 +801,7 @@ A name before the colon is a field in a struct. In a map whose keys are strings 
 | Program | The body of `f` |
 | --- | --- |
 | `fn f(xs: List<int>) List<int> { return [1, ...xs, 2, 3]; }` | `return append(append(List<int>{1}, ...xs), 2, 3);` |
-| `fn f(b: int) Point { return {b}; }` | `return Point{0: b, 1: 2};` |
+| `fn f(b: int) Point { return {x: b}; }` | `return Point{0: b, 1: 2};` |
 | `fn f(x: int, y: int) Point { return {y, x}; }` | `return Point{y, x};` |
 | `fn f(n: int) Map<int, bool> { return {n: true}; }` | `return Map<int, bool>{n: true};` |
 | `fn f(n: int) Map<string, bool> { return {n: true}; }` | `return Map<string, bool>{"n": true};` |
