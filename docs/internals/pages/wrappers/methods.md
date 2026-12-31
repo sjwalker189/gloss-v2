@@ -245,7 +245,7 @@ The value `p.area` is a [closure](../reading/expressions.md#closures) of two par
 
 {{code compiler/lib/backend/noder/reader.gl PkgReader :: struct PkgReader :: pkgbits}}
 
-A struct of Go can have a field without a name, and then has the methods of that field's type as its own. No program in Gloss can write this, but [the packages that were translated](../ref/path-rules.md) do, and the back end is one of them. For such a type the wrapper goes to the field first.
+A struct of Go can have a field without a name, an *embedded* field, and then has the methods of that field's type as its own. They are its *promoted* methods. No program in Gloss can write this, but [the packages that were translated](../ref/path-rules.md) do, and the back end is one of them. For such a type the wrapper goes to the field first.
 
 ```pseudo | The methods of a type: its own and those of its embedded fields.
 methodsOf(t):
@@ -311,7 +311,7 @@ membersIn(t):
 
 The search goes level by level, like [`find`](../reading/calls.md#fields-and-methods). A name that is found hides the same name further down. If it is there twice on one level, neither counts, and both hide what is below. A field hides a method in the same way, and makes no wrapper: only a method has a receiver in its type. `passed` is there so that the search ends, for a type can contain a pointer to itself. It changes no answer, since all that a second visit could find is hidden by the first. `behindPointer` remembers whether the way went through a pointer, at any of its fields: then even a wrapper for `T` can pass an address on that is not one of its own copy.
 
-Such a wrapper can be a **jump**. If it was given a pointer and the method wants a pointer, the arguments are where the method expects them, except the first, and the wrapper has nothing to do afterwards. `TAILCALL` puts the new receiver into its register and jumps, so the wrapper needs no frame. (It is so on all three machines. In the dump the call has the word `NoInline`: inlining puts it there, and it must leave a jump alone.) If the method can be inlined, that is better still, and the call is an ordinary one. A wrapper that loads a value is never a jump: it passes other arguments than it got.
+Such a wrapper can be a **jump**. If it was given a pointer and the method wants a pointer, the arguments are where the method expects them, except the first, and the wrapper has nothing to do afterwards. `TAILCALL` puts the new receiver into its register and jumps, so the wrapper needs no frame. (Gloss does so on all its machines. In the dump the call has the word `NoInline`: inlining puts it there, and it must leave a jump alone.) If the method can be inlined, that is better still, and the call is an ordinary one. A wrapper that loads a value is never a jump: it passes other arguments than it got.
 
 ## Why the runtime must know
 
