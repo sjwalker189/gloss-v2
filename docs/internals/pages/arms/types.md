@@ -298,12 +298,3 @@ Let the right side of an `&&` change the name that the left side has tested, in 
 | a name is read late, behind a call that changes it |
 | a name counts as unchanged behind every call |
 | an arm with several types asks for all of them |
-
-## What the compiler gets wrong
-
-These pages say what is right. Gloss's own compiler does otherwise in some programs of this chapter. The check of the site compiles each, and complains when one has been mended, so that it leaves this list:
-
-{{check arms-faults}}
-| Mistake of the compiler | Program | What happens |
-| --- | --- | --- |
-| the subject of a match by type is not hoisted | `match x ?? "none" { int => 1, string => 2 }` | an internal error |
