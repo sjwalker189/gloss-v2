@@ -1335,7 +1335,8 @@ elements: the first typed element gives the others their type, which
 they must fit, and untyped constants together take their default (`[1,
 2.5]` is a `List<f64>`).
 `[]` needs a type from its context. `...xs` inside a literal puts in
-the elements of the list `xs`.
+the elements of the list `xs`; `xs...` is only for a call's last
+argument.
 
 `xs[i]` is the element at `i`, counting from 0, and can be assigned
 to; `xs[i:j]` is the list of elements `i` up to `j`, sharing storage
@@ -2818,7 +2819,9 @@ Strings and functions are shared.
 
 `matches(a, b)` reports whether two values of one type are equal all
 the way down: lists and maps by their contents, pointers by what they
-point to. It compares types `==` cannot.
+point to. It compares types `==` cannot. The two are of one type, and a
+constant has the other's, whichever of them comes first. `matches<any>(a,
+b)` compares values of any types.
 
 ```gloss
 import std.fmt;

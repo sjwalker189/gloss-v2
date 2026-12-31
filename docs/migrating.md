@@ -1250,3 +1250,8 @@ is refused.
 - **`1 << n` as a `T ~int | ~f64`** is an error, as it is as an `f64`: only
   whole numbers are shifted, and `T` may be a type that has others. It
   was compiled, whatever `T` was. Write `T(int(1) << n)`.
+- **`[1, xs...]`** is an error: in a list literal the dots come first,
+  `[1, ...xs]`. The editor's quick fix writes it.
+- **`matches(300 << n, w)`** of a `u8` `w` is an error, as `matches(w, 300
+  << n)` was: 300 is no `u8`. `matches(4, w)` and `matches(1 << n, w)`,
+  which were errors, compare two `u8`s.
