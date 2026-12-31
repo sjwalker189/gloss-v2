@@ -84,7 +84,7 @@ tupleFields(t):
 | `(int, string)` | `F0: int` `F1: string` |
 | `(u8, (f64, f64))` | `F0: u8` `F1: (f64, f64)` |
 
-There is nothing to decide. The note is on *every* field, so that a struct that a program declares with the fields `F0` and `F1` is not taken for a tuple. `()`, the tuple of nothing, becomes the empty struct, and nothing says that it was a tuple. This is [a fault](names.md#what-the-compiler-does-wrongly) as soon as another package reads it.
+There is nothing to decide. The note is on *every* field, so that a struct that a program declares with the fields `F0` and `F1` is not taken for a tuple. `()`, the tuple of nothing, becomes the empty struct, and nothing says that it was a tuple. [Another package](names.md#what-the-format-cannot-say) reads it as one.
 
 The functions with several results of the back end are not tuples. `fn f() (int, string)` returns one value, and it is this struct.
 

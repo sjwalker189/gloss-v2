@@ -108,11 +108,11 @@ joined(parts):
             if dot: "·" else: "_")
 ```
 
-`small` is not the reverse of `capital` for every name. `ReadURL` becomes `readURL`, and `URLOf` becomes `urlOf`: of several capitals in front, the last one belongs to the next word if a small letter follows. But `URL` becomes `url`. If a program has declared `pub fn URL()`, a text has to say so.
+`small` is not the reverse of `capital` for every name. `ReadURL` becomes `readURL`, and `URLOf` becomes `urlOf`: of several capitals in front, the last one belongs to the next word if a small letter follows. But `URL` becomes `url`, and `Type_` becomes `type`. If a program has declared `pub fn URL()` or `pub fn type_()`, a text has to say so.
 
 ## What has no place
 
-```pseudo | The additional objects are made before anything is written. If there is an object of a name already, it stays.
+```pseudo | The additional objects are made before anything is written.
 added <- {}
 
 addCarriers(p):
@@ -133,9 +133,8 @@ addCarriers(p):
     p.objects <- sorted(added)
 
 carry(name, o):
-    if name not in added:
-        added[name] <- o with name: name,
-                pkg: package, pub: true
+    added[name] <- o with name: name,
+            pkg: package, pub: true
 
 add(name, pos):
     carry(name, Const(typ: basic(Bool),
@@ -414,23 +413,18 @@ A field is named with its type, and the field of a variant with type and variant
 
 ## Why not change the format
 
-The names look like a detour. A field "is pub" in `Obj` would be shorter. What spoke for them: the back end and reflection use the capital anyway, and any program that reads Go's format reads these files. A new kind of note needs no new version of the format, and a compiler that does not know it leaves it alone. The price is paid by the reader, who has to look through all names of a package when it is imported. It is also paid in mistakes: a name with a `_`, a name without a small form and two names that become one are cases that a bit does not have. Most of the next section comes from that.
+The names look like a detour. A field "is pub" in `Obj` would be shorter. What spoke for them: the back end and reflection use the capital anyway, and any program that reads Go's format reads these files. A new kind of note needs no new version of the format, and a compiler that does not know it leaves it alone. The price is paid by the reader, who has to look through all names of a package when it is imported. It is also paid in mistakes: a name with a `_`, a name without a small form and two names that become one are cases that a bit does not have. The compiler had eight mistakes of this kind until these pages were compared with it. In one of them a private field `URL` was used from outside as `url`, because the reader asked for the mark of `Url`.
 
 A first version for its own files should have fields, and use this page as the list of what they must say.
 
-## What the compiler does wrongly
+## What the format cannot say
 
-The pseudocode of the three chapters does what is right. The compiler does something else in these cases. The site's check makes these changes to the pseudocode before it compares the two:
-
-{{table unitsite-faults}}
-
-Here is what a program sees of them, and of two more. Each row is a package `kit` and a package that imports it:
+Two things are lost on the way, and the pseudocode loses them as the compiler does. Each row is a package `kit` and a package that imports it:
 
 {{check unitsite-seen}}
 | In `kit` | In the other package | What the compiler says |
 | --- | --- | --- |
-| `pub fn type_() int { 4 }` | `fn f() int { kit.type_() }` | `undefined: kit.type_` |
 | `pub fn _id() int { 4 }` | `fn f() int { kit._id() }` | `undefined: kit._id` |
 | `pub fn unit() Result<int, ()> { Err(()) }` | `fn f() { val r: Result<int, ()> = kit.unit(); _ = r; }` | `cannot use kit.unit() (value of type Result<int, struct {}>) as Result<int, ()> value in declaration` |
 
-The last two are not in the table before, for the pseudocode does as the compiler does: a name that has no capital letter cannot be exported in this format, and `()` is not told from the empty struct.
+A name that has no capital letter cannot be exported in this format, and `()` is not told from the empty struct.
