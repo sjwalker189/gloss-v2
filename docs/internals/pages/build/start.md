@@ -104,6 +104,8 @@ takeCaptured():
 setHome(x, p):
     x.home <- newName("&" + x.name,
         ptr(x.typ))
+    if x.class = result:
+        x.home.resulthome <- true
     assign(x.home, p)
 ```
 

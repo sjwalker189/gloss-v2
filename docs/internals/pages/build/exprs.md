@@ -409,7 +409,7 @@ These two come from the lowering where it knows that nobody changes the bytes me
 
 `borrow`, `MIN` and `MAX` as operations, and the shared blocks of `check` are savings. Without them the lowering makes calls or copies, or there are more blocks.
 
-`COMPLEX` numbers are no part of Gloss. The compiler still has them, for `internal/strconv`, and the pages leave them out. A call that the machine has an instruction for is [[an intrinsic => 4.11]].
+[The last table of the tree's form](text.md#what-the-chapters-leave-out) has the nodes that these pages do not build.
 
 ## Testing your own
 

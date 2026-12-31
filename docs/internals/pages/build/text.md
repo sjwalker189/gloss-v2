@@ -63,7 +63,7 @@ Under `body` stands a node on each line, two spaces deeper than the node it belo
 | `cases`, `targets` | `JUMPTABLE` | numbers in rising order, and their labels |
 | `index N` | `RESULT`, `INLMARK` | which result; which inlined call |
 
-`NAME n3` is a variable from above. `NAME func "S"` is a function with the symbol S, where `abi0` says how it takes its arguments, `helper` that the compiler itself has put in the call, and `called "S"` that the source has another name for it. Without that word `f.called` is the same as `f.sym`. `NAME global "S"` is a variable of a package, and `NAME blank` is `_`. All lines with one symbol S are the same name, so one record. A label is a text in quotes. `intrinsic`, `usebuf` and `keepcap` belong to what the chapters leave out. The nodes are those of [the tree's reference](../ref/tree-operations.md).
+`NAME n3` is a variable from above. `NAME func "S"` is a function with the symbol S, where `abi0` says how it takes its arguments, `helper` that the compiler itself has put in the call, and `called "S"` that the source has another name for it. Without that word `f.called` is the same as `f.sym`. `NAME global "S"` is a variable of a package, and `NAME blank` is `_`. All lines with one symbol S are the same name, so one record. A label is a text in quotes. The nodes are those of [the tree's reference](../ref/tree-operations.md).
 
 {{dump buildtree area :: - IF :: - LABEL | cond EQ | The tests of the `match`, from the body of `area`.}}
 
@@ -87,6 +87,18 @@ Only types that a node or a variable has are described with all words.
 Two types are the same if they have the same name in the whole program: `link`, or the text if there is no `link`. This holds for types that the steps make too. `ptr(t)` is named `*` and the name of t, and if the tree has a type of this name, it is that one. In the same way `int` is the tree's `int`. `go.shape.int`, which the code for several types has, is not `int`.
 
 The pages use the words as fields: `n.bounded`, `t.elem`. A few more follow: `t.bits` is `size` times 8, and from the kind come `t.signed`, `t.integer`, `t.float`, and `t.pointer` for `PTR`, `RAWPTR`, `FUNC`, `MAP` and `CHAN`.
+
+## What the chapters leave out
+
+A tree may have more than the steps can build. If one of these stands in it, let the builder stop with a message:
+
+{{check build-outside}}
+| Word | What it is |
+| --- | --- |
+| `COMPLEX` | in the kind of a type or in an operation: complex numbers. Gloss has none, but the compiler still knows them, for `internal/strconv` |
+| `intrinsic` | of a call: the machine has [[an instruction for it => 4.11]] |
+| `INTERFACESWITCH`, `DYNAMICDOTTYPE` | questions about types, [explained with the assertions](assertions.md#what-the-pages-leave-out) |
+| `MOVE2HEAP`, `usebuf` | a list that is built in the frame and moved to the heap [when it is returned](append.md#what-can-be-left-out) |
 
 ## The SSA
 

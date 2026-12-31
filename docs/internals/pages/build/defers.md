@@ -76,7 +76,7 @@ live(x):
 
 The product is the number of calls that the ends of the function need: every return calls every defer. Above 15 it would be too much code. The lowering sets `noopen` if a defer stands in a loop, and if there are more than 8, since one byte has a bit for each. A result on the heap would have to be copied back after the defers have run, which is not provided for.
 
-`bits` says which defers were reached. It is a value for the function's own use, and also a byte in the frame for the runtime, so each change is stored.
+`bits` says which defers were reached, and `deferslot` which bit belongs to a closure's place. The runtime finds the closures one behind the other in the frame, [in the order of the bits](state.md#marks-for-later). `bits` is a value for the function's own use, and also a byte in the frame for the runtime, so each change is stored.
 
 ```pseudo | The closure's place gets its life in the entry, because the runtime may look at it whenever a panic comes.
 record(n):
@@ -84,6 +84,7 @@ record(n):
     i <- len(saved)
     t <- n.fun.typ
     x <- newTemp(t)
+    x.deferslot <- i
     if cur /= entry:
         m <- entry.defs[MEM]
         m <- atEntry(VarDef, mem, [m], 0,

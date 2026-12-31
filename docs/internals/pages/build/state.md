@@ -13,7 +13,7 @@ Two questions come up at every step. Where is a variable now: in a value, or in 
 
 ## The steps are a program
 
-The pseudocode of the two chapters is complete. The check of this site reads it from the pages, runs it on the trees of some 490 functions for each of two machines, and compares every value with the compiler's. Each step is taken by one of them at least. In one place the compiler is wrong, and [the page says so](places.md). So the pseudocode has a fixed notation:
+The pseudocode of the two chapters is complete. The check of this site reads it from the pages, runs it on the trees of some 500 functions for each of two machines, and compares every value with the compiler's. Each step is taken by one of them at least. In one place the compiler is wrong, and [the page says so](places.md). So the pseudocode has a fixed notation:
 
 - `x <- e` sets a variable, a field or an entry of a table, and `a, b <- b, a` sets two at once. A line that begins further to the right than it should, or with `and`, `or`, `+` or `<-`, continues the line above.
 - `=` compares, and `/=` is unequal. Two nodes, names, types, blocks or values are equal if they are the same one; numbers, texts and lists if their content is. `x in l` asks with this `=`, of a list or of the keys of a table.
@@ -176,6 +176,18 @@ isValue(n):
 - **Results.** After a panic that was recovered the caller gets the results as they are in the frame. So in a function with a `defer`, results have places.
 
 The rule must agree with what [[takes the values apart => 4.13]] afterwards, which has the same four fields and one element.
+
+## Marks for later
+
+Four steps of these chapters set a mark on a variable that the SSA does not show. The frame's layout and [[the lists of live pointers => 5.3]] need them. Without them the program works until a panic or a garbage collection comes at the wrong moment.
+
+{{check build-marks}}
+| Mark | On what | What it asks for |
+| --- | --- | --- |
+| `addrtaken` | the bits of open defers, room for a list | somebody has its address, so it shares no place |
+| `unmergeable` | the record of a `defer` | it shares no place: the runtime keeps its address |
+| `deferslot` | the closure of an open defer | it is live in the whole function and is zero at the start, and in the frame these places lie side by side, in rising order of the mark |
+| `resulthome` | the home of a result on the heap | it is live and zero at the start in a function with a `defer`, for a recovery returns through it |
 
 ## Reading a variable
 
