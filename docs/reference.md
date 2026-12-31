@@ -3955,6 +3955,10 @@ A parameter whose constraint is one declared type, `I Iterator<int>`,
 stands for that type alone, and its values have that type's fields and
 methods.
 
+A `T` limited to `int | string` stands for `int` or for `string`, and not
+for the union: a value of type `T` is no `int | string`, and one of the
+union, or an `int`, is no `T`.
+
 The type arguments of a function, a type and an alias must satisfy the
 constraints, wherever they are written or worked out. A type parameter
 passed on as one (the `T` of a field `Set<T>`) must have a constraint
