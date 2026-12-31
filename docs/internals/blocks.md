@@ -328,7 +328,7 @@ is held to is in the last column.
 | `rulesch-expands` | check | a rule with alternatives, and the rules it stands for | the second engine's reader |
 | `rulesch-gives` | check | code as it stands in rules, and its value; the machine follows, amd64 if none does | the second engine, which is held to the compiler |
 | `rulesch-kinds` | check | what an operation keeps beside its arguments, and the types a rule sees | the rule compiler's list |
-| `rulesch-ops` | check | operations, and what each of the functions named after the check does with them; an empty cell if it does not name them | the functions in the source |
+| `rulesch-ops` | check | operations, and what each of the functions named after the check does with them; an empty cell if it does not name them. `AMD64` or `ARM64` before the functions leaves out the operations of the other machine | the functions in the source |
 | `rulesch-names` | check | what the code of a rule reads by a dot | the rules: each is there, and no other |
 | `rulesch-fit` | directive | `{{rulesch-fit FUNC PASS vN RULE \| CAPTION}}`: the search for a match, step by step | the second engine |
 | `rulesch-tour` | directive | `{{rulesch-tour FUNC PASS \| CAPTION}}`: the walk round the tree of dominators, and the table over it | `gen/ruleschgraph.gl`, on the compiler's blocks |
@@ -353,6 +353,19 @@ is held to is in the last column.
 | `build-state` | check | the names that the steps share, by the first column | the names that the reader of the steps knows |
 | `build-words` | check | the words of a tree in text form | `running/build/tree.gl`, which writes them |
 | `buildtree` | stage | `{{dump buildtree FUNC}}`: the tree that SSA is built of, in the form of build/text | `running/build/record.gl`, which is the compiler with that one addition |
+| `parts-needed` | check | how rules begin, that every function needs to come through the lowering | the steps of 4.13 with these rules only: each function is lowered, and without any one of them some is not |
+| `parts-often` | check | how often rules were applied, how they begin, and what they do | `measured/parts.txt` |
+| `parts-pieces` | check | a kind of type, what makes a value of it, and what selects its pieces | the steps of the page |
+| `parts-topics` | check | a topic, its operations, and three counts of its rules | the text of the rules, each in one row, and `measured/parts.txt` |
+| `parts-words` | check | the words of a function in text form | `running/parts/hook.gl`, which writes them |
+| `lower-classes` | check | the classes of the scheduler: number, name in the compiler, what is in it, why | the constants in the source, in their order |
+| `lower-facts` | check | the facts of operations that the steps of 4.18 and 4.19 ask for | the steps of the pages |
+| `lower-least` | check | the parts of the least set of lowering rules, and how many lines each has | the text of the rules; `gen/lower.gl` lowers made functions with them alone |
+| `lower-ideas` | check | ideas, a rule of arm64 for each, and `applied too` or `not applied`: what becomes of the rule if something else needs the inner value | the text of the rules, and the case `idea-N` of `running/lower/rules.txt` for row N, which the compiler's pass and the pages' rules lower |
+| `lower-left` | check | the general operations that may stay after lowering | `checkLower` in the source |
+| `lower-state` | check | the records that the steps of 4.18 and 4.19 work on, with their fields | the reader of functions, `gen/lowertext.gl`, and the steps of the pages |
+| `lower-stays` | check | the operations that `tighten` never moves | the source |
+| `stored` | stage | `{{dump stored FUNC PASS}}`: what `ssa` shows, with the values of each block as they stand in the list. The compiler prints values that have no order yet in another. PASS is one of those that `running/lower/text.gl` records | `running/lower/record.gl`, which is the compiler with that one addition |
 | `phis-kinds` | check | a pass, and the changes of blocks that it asks for, in their order | the source |
 | `phis-shapes` | check | the shapes of blocks in which other phis can be repaired, as conditions in words | the steps of the page, on the made functions of `running/phis-cases.txt` |
 | `phis-words` | check | the operations of a list; `poor`, `nomark` or `divides` says which | the source |
@@ -402,6 +415,12 @@ is held to is in the last column.
 | `resolveplaces-tree` | check | directories of the tree, and their import paths | `gloss list`, by way of all imports of the tree |
 | `declared` | stage | `{{dump declared [NAME ...]}}`: what a program declares, a line for each thing | the checker, and the steps of chapters 2.7 and 2.8 |
 | `outline` | stage | `{{dump outline [NAME ...]}}`: the declarations of a program as those steps see them | the parser |
+| `reading-conversions` | check | two types and the operation that converts the first into the second | `glossc -W=2` of a function that does it |
+| `reading-itabs` | check | what is converted to an interface, and the two words that the node gets | `glossc -W=2` of a function that does it |
+| `reading-selectors` | check | an expression with `p`, a `Point`, `q`, a `*Point`, and `s`, an interface, and its operation | `glossc -W=2` |
+| `reading-structs` | check | a function `f` that returns a closure, and the struct of the closure | the trees after walk of `glossc -W=2` |
+| `reading-texts` | check | a type, or a value of it, and how the dump of a tree writes the type | `glossc -W=2` of a function that has it |
+| `reading-words` | check | words that the pseudocode of 3.18 to 3.20 takes from elsewhere | the pseudocode uses each, no page of the area defines it, and all tables together have every such word once |
 | `resolvepage-order` | fence | a package, and the order in which its types are worked out | the steps, whose result has to be the checker's |
 | `resolvepage-walk` | fence | a package, and the questions of the walk over what types hold | the steps, whose result has to be the checker's |
 | `resolvepage-given` | fence | a package, and the graph of its type parameters | the steps, whose result has to be the checker's |

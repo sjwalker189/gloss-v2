@@ -1,0 +1,218 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Chapter 4.14: which of the general rules a compiler needs, by leaving out
+// all others, and how often each is applied.
+
+import std.sync;
+import std.text;
+
+// partsrulesFixed are the general operations that may be left when an
+// function is lowered: the list of checkLower. (arm64 lowers a part of
+// Mul64uhilo at a time.)
+const partsrulesFixed = ["SP", "SPanchored", "SB", "InitMem", "Arg", "ArgIntReg", "ArgFloatReg", "Phi", "VarDef", "VarLive", "KeepAlive", "Select0", "Select1", "SelectN", "Convert", "InlMark", "WBend", "MakeResult", "GetG", "Mul64uhilo", "Copy", "Invalid", "OpInvalid"];
+
+// partsrulesOnly are the general rules whose text begins with one of these.
+fn partsrulesOnly(root: string, machine: string, begins: List<string>) Result<*RuleschrunRules, string> {
+	val all = partsrunRules(root, "generic", machine)?;
+	val out = &RuleschrunRules(values: {}, blocks: {}, kinds: all.kinds);
+	for op, rs in all.values {
+		val left = rs.filter(r => begins.any(b => r.written.startsWith(b))).collect();
+		if len(left) > 0 {
+			out.values[op] = left;
+		}
+	}
+	return Ok(out);
+}
+
+// partsrulesLeft does the passes that take a function apart with those
+// rules only, and gives the operations that no rule of the machine is for.
+fn partsrulesLeft(root: string, p: *BuildreadProgram, x: PartstextPiece, only: *RuleschrunRules) Result<List<string>, string> {
+	val machine = partstextWords(x.before[0])[2];
+	val h = partstextNew(p, root, machine)?;
+	h.load(x.before);
+	h.only = Some(only);
+	_ = h.rules("generic", "opt", true)?;
+	for name in ["expandCalls", "decomposeBuiltin"] {
+		_ = h.run.callNamed(name, []);
+		if h.run.wrong != "" {
+			return Ok([h.run.wrong]);
+		}
+	}
+	_ = h.rules("generic", "late opt", true)?;
+	_ = h.rules(if machine == "arm64" { "ARM64" } else { "AMD64" }, "lower", true)?;
+	val _, live = h.needed();
+	var out: List<string> = [];
+	for b in h.blocksOf() {
+		for y in h.list(b, "values") {
+			val v = h.recOf(y);
+			val op = h.str(v, "op");
+			val o = h.ops.get(op).okOr("no operation " + op)?;
+			if live.get(v.id).isSome() && o.machine == "" && !partsrulesFixed.contains(op) {
+				val t = `${op} ${h.str(h.recOf(h.get(v, "typ")), "kind")}`;
+				if !out.contains(t) {
+					out.push(t);
+				}
+			}
+		}
+	}
+	return Ok(out);
+}
+
+// partsrulesNeeded holds {{check parts-needed}}: with the rules of its rows
+// alone every function comes through the lowering, and without any one of
+// them some function does not.
+fn partsrulesNeeded(s: *Site, p: *BuildreadProgram, pieces: List<PartstextPiece>) Result<List<string>, string> {
+	val rows = (rowsOf(s.pages, "parts-needed")?).map(r => codeOf(r[0])[0]).collect();
+	var wrong: List<string> = [];
+	val left = (begins: List<string>) => sync.mapAll(pieces, x => {
+		val m = partstextWords(x.before[0])[2];
+		val l = partsrulesLeft(s.root, p, x, partsrulesOnly(s.root, m, begins)?)?;
+		return Ok<string, string>(if len(l) == 0 { "" } else { `${partstextWords(x.before[0])[1]} for ${m}: ${text.join(l, ", ")}` });
+	});
+	val all = (left(rows)?).find(l => l != "");
+	if val Some(l) = all {
+		wrong.push(`the rules of parts-needed do not lower ${l}`);
+	}
+	for i, r in rows {
+		val without = (left([...rows[:i], ...rows[i + 1:]])?).filter(l => l != "").collect();
+		if len(without) == 0 {
+			wrong.push(`parts-needed: every function is lowered without ${r}`);
+		}
+	}
+	return Ok(wrong);
+}
+
+// partsrulesUnseen are the rules that the functions of running/parts-rules.txt
+// use, and without which each of them comes out the same: nothing would show a
+// mistake in such a rule.
+fn partsrulesUnseen(s: *Site, p: *BuildreadProgram, pieces: List<PartstextPiece>) Result<List<string>, string> {
+	val used = sync.mapAll(pieces, x => {
+		val h = partstextNew(p, s.root, partstextWords(x.before[0])[2])?;
+		h.load(x.before);
+		val what = (partsPasses.find(q => q.0 == x.pass).okOr("no pass " + x.pass)?).1;
+		return Ok<List<string>, string>((h.rules(what.trimSuffix(".rules"), x.pass, true)?).map(l => l.at).collect());
+	})?;
+	var by: Map<string, List<int>> = {};
+	for i, l in used {
+		for at in l {
+			val known = by.get(at).unwrap([]);
+			if !known.contains(i) { by[at] = [...known, i]; }
+		}
+	}
+	s.notes.push(`${len(by)} rules of the files are shown by functions made for them`);
+	return sync.mapAll(by.keys().collect(), at => {
+		for i in by[at] {
+			if (partsOne(s.root, p, pieces[i], at)?).0 != "" {
+				return Ok<string, string>("");
+			}
+		}
+		return Ok<string, string>(`no function shows that the rule at ${at} is left out`);
+	}).map(l => l.filter(x => x != "").collect());
+}
+
+// partsrulesPackages are what the applied rules are counted on.
+const partsrulesPackages = ["gloss/std/json", "gloss/std/regex", "gloss/std/time", "gloss/std/text", "gloss/std/http"];
+
+// partsrulesCounted applies the general rules to the functions of those
+// packages, as the compiler does, and gives for each rule how often it was.
+fn partsrulesCounted(root: string, lab: *Lab) Result<(int, Map<string, int>), string> {
+	// (The one step that the bridge to the rules asks for.)
+	val state = sourceOf(root, "docs/internals/pages/build/state.md")?;
+	val at = state.indexOf("\ncanBe(").okOr("build/state has no canBe")?;
+	val p = partstextRead([BuildreadPiece(page: "build/state", body: (state[at:].cut("\n\n").okOr("canBe has no end")?).0 + "\n")])?;
+	var times: Map<string, int> = {};
+	var functions = 0;
+	for pkg in partsrulesPackages {
+		val pieces = partstextPieces(partsliveRun(lab, pkg, "linux/arm64", [("PARTS_PASSES", "opt,middle opt,late opt")])?);
+		functions += len(pieces) / 3;
+		val logs = sync.mapAll(pieces, x => {
+			val h = partstextNew(p, root, "arm64")?;
+			h.load(x.before);
+			val log = h.rules("generic", x.pass, true)?;
+			return Ok<List<string>, string>(log.map(l => l.at).collect());
+		})?;
+		for l in logs {
+			for at in l {
+				times[at] = times.get(at).unwrap(0) + 1;
+			}
+		}
+	}
+	return Ok((functions, times));
+}
+
+fn partsrulesMeasure(root: string) Result<List<(string, string)>, string> {
+	val lab = newLab(root)?;
+	val functions, times = partsrulesCounted(root, &lab)?;
+	var out = [("parts.functions", grouped(functions))];
+	for at in times.keys().collect().sortedBy((a, b) => times[b] - times[a]) {
+		out.push((at, `${times[at]}`));
+	}
+	return Ok(out);
+}
+
+// {{check parts-topics}}: every general rule belongs to one row, and the
+// counts are those of the text and of the measurement.
+fn partsrulesTopics(s: *Site, t: Checked) Result<List<string>, string> {
+	val f = rulesOf(s, "generic")?;
+	var topics: List<List<string>> = [];
+	for r in t.table.rows {
+		var names: List<string> = [];
+		for c in codeOf(r[1]) {
+			for w in c.words() {
+				names.push(...rulesGlobs(w));
+			}
+		}
+		topics.push(names);
+	}
+	val fits = (g: string, o: string) => if g.endsWith("*") { o.startsWith(g[:len(g) - 1]) } else { g == o };
+	var wrong: List<string> = [];
+	val written = topics.map(x => 0).collect();
+	val never = topics.map(x => 0).collect();
+	val applied = topics.map(x => 0).collect();
+	for i, r in f.rules {
+		val at = enumerate(topics).filter(p => r.roots().any(o => p.1.any(g => fits(g, o)))).map(p => p.0).collect();
+		if len(at) != 1 || !r.roots().all(o => topics[at[0]].any(g => fits(g, o))) {
+			wrong.push(`${len(at)} rows have ${r.text}`);
+			continue;
+		}
+		val k = at[0];
+		written[k] += len(r.each);
+		val why = rulesNever(f, i);
+		never[k] += if why == "" { 0 } else if why.startsWith("never applies:") { len(r.each) } else { len(f.hidden[i]) };
+		applied[k] += int.parse(s.measured.get(`generic.rules:${r.line}`).unwrap("0")).unwrap(0);
+	}
+	for i, r in t.table.rows {
+		val want = [written[i], never[i], applied[i]];
+		if text.join(want.map(n => grouped(n)), " ") != text.join(r[2:5], " ") {
+			wrong.push(`${r[0]}: ${text.join(want.map(n => grouped(n)), ", ")}, not ${text.join(r[2:5], ", ")}`);
+		}
+	}
+	return Ok(wrong);
+}
+
+// {{check parts-often}}: how often a rule was applied, by the measurement.
+fn partsrulesOften(s: *Site, t: Checked) Result<List<string>, string> {
+	val f = rulesOf(s, "generic")?;
+	var wrong: List<string> = [];
+
+	for r in t.table.rows {
+		val begins = rulesreadSpaces(codeOf(r[1])[0]);
+		val l = f.rules.filter(x => x.text.startsWith(begins)).collect();
+		if len(l) == 0 {
+			wrong.push(`no rule begins ${begins}`);
+			continue;
+		}
+		var n = 0;
+		for x in l {
+			n += int.parse(s.measured.get(`generic.rules:${x.line}`).unwrap("0")).unwrap(0);
+		}
+		if r[0] != grouped(n) {
+			wrong.push(`${begins}: ${grouped(n)}, not ${r[0]}`);
+		}
+	}
+	return Ok(wrong);
+}

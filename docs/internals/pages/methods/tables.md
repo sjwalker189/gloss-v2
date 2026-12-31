@@ -47,7 +47,7 @@ The tree is not changed. An entry is found by the node or the token that it is a
 | `extSels` | `FieldExpr` |
 | `several` | `CallExpr` |
 
-`types` has one for [nearly every expression and type](#nodes-without-a-type) and for [some patterns](names.md#patterns), and `implicit` for expressions, and constants in patterns, that are converted. [The next page](names.md) says which names are in `uses` and `defs`. `defaultBodies` and `defaultStubs` have functions as their keys, and `predeclared` has names.
+`types` has one for [nearly every expression and type](#nodes-without-a-type) and for [some patterns](names.md#patterns), and `implicit` for expressions, and constants in patterns, that are converted. For `:n` and for the variable `n` in the map `{n: v}` it has one at the node around the name, which has no type on record. [The next page](names.md) says which names are in `uses` and `defs`. `defaultBodies` and `defaultStubs` have functions as their keys, and `predeclared` has names.
 
 What they say, and who asks:
 

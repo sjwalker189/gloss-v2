@@ -56,7 +56,7 @@ Then comes what is known of the node, each part after one space. A part that is 
 5. For a `CLOSURE`, `fnName(` and the symbol of its function and `)`.
 6. **The type**, [see below](#names-and-types). For a `TYPE` the word `type` stands before it.
 7. **The state of typing**, `tc(1)`, unless it is 0.
-8. **The place**, after ` # `. It begins with `+` if the place is marked as [[the start of a statement => 3.12]], or with `_` if it is marked as none. Then file, line and column, `main.gl:11:16`, the file without its directory. A node that came here by inlining has several places, with a space between: first that of the call in the function which is compiled, last the one where the node was written. A node without a place has no ` # `.
+8. **The place**, after ` # `. It begins with `+` if the place is marked as [[the start of a statement => 3.12]], or with `_` if it is marked as none. Then file, line and column, `main.gl:11:16`, the file without its directory. Here the column is always written, 0 and 255 too, which [a message leaves out](../backtypes/positions.md). A node that came here by inlining has several places, with a space between: first that of the call in the function which is compiled, last the one where the node was written. A node without a place has no ` # `.
 
 A missing part has no space either. So a node of which nothing is known is its operation alone, `CASE`.
 
@@ -146,18 +146,25 @@ Every line begins with a line break, and none ends with one. That is why the tit
 
 **A symbol** is written with its package's name and a dot, `main.r`, even if the package is the one that is compiled. A symbol whose package has no name is written alone. The name begins with a dot itself if the compiler made it, and then there are two: `main..t1`.
 
-**A type** that has a name is written like a symbol, `main.Shape`, and a predeclared one by its name alone, `float64`. These are [the names inside the compiler](../ref/predeclared.md), so `f64` is `float64` and `byte` `uint8`. Any other type is written as its kind in capitals, a hyphen, and the type:
+**A type** that has a name is written like a symbol, `main.Shape`, and a predeclared one by its name alone, `float64`. These are [the names inside the compiler](../ref/predeclared.md), so `f64` is `float64`. The front end writes a `byte` of the program as `uint8`; where the back end chooses the type itself, as for the byte `s[i]` of a string, it is `byte`. The number after [a type of a function](../backtypes/types.md#named-types), `Local·1`, is cut off. Any other type is written as its kind in capitals, a hyphen, and the type. `rawptr` is too, although it has a name:
 
+{{check reading-texts}}
 | Type | In the dump |
 | --- | --- |
 | `f64` | `float64` |
+| `byte` | `uint8` |
+| the element `s[0]` of a string | `byte` |
+| `any` | `any` |
+| `rawptr` | `UNSAFEPTR-unsafe.Pointer` |
+| `Local`, a struct in a function | `main.Local` |
 | `Shape` | `main.Shape` |
 | `List<Shape>` | `SLICE-[]Shape` |
 | `*Shape` | `PTR-*Shape` |
 | `fn(Shape) f64` | `FUNC-func(Shape) float64` |
-| `Map<string, int>` | `prelude.Map[string,int]`, or `MAP-map[string]int` once it is taken apart |
+| `Map<string, int>` | `MAP-map[string]int` |
+| what a call of `fn() (int, string)` gives | `STRUCT-struct { int; string }` |
 
-After the hyphen the type is written as in a message: there the package that is compiled is left out, so it is `[]Shape` and not `[]main.Shape`. [[3.13]] has the whole form.
+Inside the methods of a map or a list, `self` has a declared type: `prelude.Map[string,int]`. After the hyphen the type is written as in a message: there the package that is compiled is left out, so it is `[]Shape` and not `[]main.Shape`. [[3.13]] has the whole form.
 
 ## Constants
 

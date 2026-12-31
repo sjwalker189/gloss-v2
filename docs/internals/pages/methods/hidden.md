@@ -112,7 +112,7 @@ A program can use these names by writing them, for nothing forbids a name that b
 
 ## What is made
 
-The declaration of a hidden function leaves four things:
+A function named `_` gets no hidden function: only point 4 is done for it. The declaration of a hidden function leaves four things:
 
 1. A `Func` in the scope of the package. Its `sig` is the type from the table, with the receiver among the parameters. `pub` is that of the source, and always true for a default. `mut` is true for an extension method with `&self`. Its place is that of the name in the source, and it is kept for messages.
 2. For a static function and an extension method, an entry in [`defs`](tables.md#the-tables) at the token of the name. A default has none.
