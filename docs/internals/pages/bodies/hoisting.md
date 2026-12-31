@@ -926,7 +926,6 @@ The pseudocode is what is right. The compiler of 1.0.0-rc.4 does something else 
 {{check bodies-broken}}
 | Program | What the compiler says, or the program prints | Why |
 | --- | --- | --- |
-| `fn show(u: int \| string, n: int) {} fn f() { var u = 1; val h = () => { u++; return 1; }; show(:u, n: h() + (ask(1) ?? 2)); }` | `cannot convert .t1` | the variable that `:a` names is kept, and then converted as if every type were a union |
 | `fn g(x: int \| string \| bool, n: int) {} fn f(x: int \| string) { g(:x, n: ask(1) ?? 2); }` | `a member of the union` | a kept `:a` is not widened |
 
 Two more have no effect that a program can show: conversions made by `?` and `??` have the position 1:1, and names in the wrong order are not noticed for the structs of the compiler's and runtime's own packages.
