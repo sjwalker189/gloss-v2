@@ -1,0 +1,417 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Chapters 3.23, 3.29 and 3.31: the order of the call graph, variables with
+// one value, a loop variable for each turn, and escape analysis. The
+// pseudocode of their pages is one program. It is read (buildread.gl) and run
+// (buildrun.gl) on the functions as the compiler has them before each step
+// (escapelive.gl, escapetree.gl), and what it makes of them has to be what the
+// compiler makes (escaperun.gl). escapemade.gl writes more programs.
+
+import std.fmt;
+import std.fs;
+import std.sync;
+import std.text;
+
+fn init() {
+	areas.push(Area(
+		name: "escape",
+		checks: {"escape-says": escapeSaid, "escape-limits": escapeLimits, "escape-marks": escapeMarks},
+		directives: {"escape-graph": escapeGraph},
+		dumps: {"escape-tree": escapeDump, "escape-messages": escapeMessages, "escape-order": escapeOrder, "escape-once": escapeOnce},
+		whole: [
+			Whole(name: "loops, call graphs and escape analysis, by the pages and by the compiler", slow: true, run: escapeCompared),
+			Whole(name: "mistakes in the steps of escape analysis, each of which is noticed", slow: true, run: escapePlanted),
+		],
+	));
+}
+
+// escapePrograms are the programs of running/, and escapePackages those of the
+// tree that take the steps which no program of ours can take: tail calls in the
+// first, a channel that is only read in the second, parameters without a name
+// of functions without a body in the next two, a select in the fifth.
+const escapePrograms = ["running/main.gl", "running/callorder.gl", "running/turns.gl", "running/escape.gl", escapeliveOwn];
+const escapePackages = ["cmd/glossc/internal/bio", "cmd/glossc/internal/pprof", "internal/reflectlite", "cmd/glossc/internal/metrics", "gloss/std/sync", "gloss/std/os", "gloss/std/json"];
+
+// The seeds of the programs made at random, and how many functions each has.
+const escapeSeeds = 60;
+
+const escapeReadPages = keep<Result<*BuildreadProgram, string>>();
+
+// escapePieces is the pseudocode of the three chapters, by page.
+fn escapePieces(s: *Site) List<BuildreadPiece> {
+	var out: List<BuildreadPiece> = [];
+	for p in s.pages.filter(p => ["callorder/", "turns/", "escape/"].any(d => p.file.startsWith(d))) {
+		var all = "";
+		for b in p.blocks {
+			if val Fence(info, body) = b {
+				if info.startsWith("pseudo") {
+					all += "\n" + body.trimEnd() + "\n";
+				}
+			}
+		}
+		if all != "" {
+			out.push(BuildreadPiece(page: p.file, body: all));
+		}
+	}
+	return out;
+}
+
+// escapeFaults makes the changes of running/escape/faults.txt: what the
+// compiler does otherwise.
+fn escapeFaults(s: *Site, pieces: List<BuildreadPiece>) Result<List<BuildreadPiece>, string> {
+	var out = pieces.concat();
+	val src = fs.readText(fs.join(s.root, "docs/internals/running/escape/faults.txt")).mapErr(e => e.error())?;
+	for c in src.split("\n=== ").skip(1) {
+		val head, body = c.cut("\n").okOr("faults.txt: a change without its lines")?;
+		val page, _ = head.cut(" | ").okOr(`faults.txt: ${head}: no page`)?;
+		val was, now = ("\n" + body.trimEnd() + "\n").cut("\n---\n").okOr(`faults.txt: ${head}: no ---`)?;
+		val i = out.findIndex(p => p.page == page).okOr(`faults.txt: there is no page ${page}`)?;
+		if out[i].body.count(was + "\n") != 1 {
+			return Err(`faults.txt: ${head}: the lines are ${out[i].body.count(was + "\n")} times on the page, not once`);
+		}
+		out[i].body = out[i].body.replace(was + "\n", "\n" + now);
+	}
+	return Ok(out);
+}
+
+fn escapeProgram(s: *Site) Result<*BuildreadProgram, string> {
+	return escapeReadPages.get("", () => escaperunRead(escapeFaults(s, escapePieces(s))?));
+}
+
+// EscapeInput is one package as the recorder has written it.
+struct EscapeInput {
+	name: string,
+	said: string,
+	most: i64, // the greatest size of a variable in the frame
+	hidden: i64, // and of what has no name
+}
+
+const escapeInputsKept = keep<Result<List<EscapeInput>, string>>();
+
+fn escapeInputs(s: *Site) Result<List<EscapeInput>, string> {
+	return escapeInputsKept.get("", () => {
+		_ = escapeliveProbe(s.lab)?;
+		val m = "linux/arm64";
+		var jobs: List<(string, fn() Result<string, string>)> = [];
+		for p in escapePrograms.concat(escapePackages) {
+			jobs.push((p, () => escapeliveText(s.lab, p, m, [])));
+		}
+		jobs.push(("limits", () => escapeliveMade(s.lab, "limits", escapemadeLimits(), m, [])));
+		jobs.push(("limits, small frames", () => escapeliveMade(s.lab, "limitssmall", escapemadeLimits(), m, ["-smallframes"])));
+		jobs.push(("running/escape.gl, small frames", () => escapeliveText(s.lab, "running/escape.gl", m, ["-smallframes"])));
+		for i in escapeSeeds {
+			jobs.push((`made ${i + 1}`, () => escapeliveMade(s.lab, `made${i + 1}`, escapemadeProgram(i + 1, 4 + i % 9), m, [])));
+		}
+		val out = sync.mapAll(jobs, j => j.1())?;
+		var l: List<EscapeInput> = [];
+		for i, j in jobs {
+			val small = j.0.endsWith("small frames");
+			l.push(EscapeInput(name: j.0, said: out[i], most: if small { 65536 } else { 131072 }, hidden: if small { 16384 } else { 65536 }));
+		}
+		return Ok(l);
+	});
+}
+
+fn escapeCompared(s: *Site) Result<List<string>, string> {
+	val p = escapeProgram(s)?;
+	val inputs = escapeInputs(s)?;
+	val out = sync.mapAll(inputs, i => {
+		var runs: List<*BuildRun> = [];
+		val wrong = match escaperunPackage(p, i.said, i.most, i.hidden, &runs) {
+			Ok(l) => l.map(w => `${i.name}: ${w}`).collect(),
+			Err(e) => [`${i.name}: ${e}`],
+		};
+		return Ok<(List<string>, List<*BuildRun>), string>((wrong, runs));
+	})?;
+	var wrong = out.flatMap(o => o.0).collect();
+	var funcs = 0;
+	for i in inputs {
+		funcs += i.said.count("\nend\n");
+	}
+	if len(wrong) == 0 {
+		val runs = out.flatMap(o => o.1).collect();
+		for i, step in p.ids {
+			// (The steps of nodes/walks are held to the source there.)
+			if step.startsWith("pages/nodes/") {
+				continue;
+			}
+			if !runs.any(r => r.yes[i] > 0) {
+				wrong.push(`no program comes to: ${step}`);
+			} else if p.asks[i] && !runs.any(r => r.no[i] > 0) && !escapeAlways.any(a => step.contains(a)) {
+				wrong.push(`in no program is this a no: ${step}`);
+			}
+		}
+	}
+	if funcs < 5000 {
+		wrong.push(`only ${funcs} functions were compared`);
+	}
+	s.notes.push(`escape: ${len(inputs)} programs and packages`);
+	return Ok(wrong);
+}
+
+// escapeAlways are conditions that no program of the check answers with no.
+const escapeAlways = ["return sort = \"float\" and"];
+
+// escapeMistakes are changes of the pages, each with a condition or a step less.
+const escapeMistakes = [
+	("        if not captures(f):\n            visitFunc(g, f)", "        visitFunc(g, f)"),
+	("    v.defn <- s\n", ""),
+	("t.returnAt <- old", "none"),
+	("if n.op in [RANGE, FOR]:", "if false:"),
+	("d <- min(d, 254)", "d <- min(d, 255)"),
+	("if len(ks) = 1: return ks[0]", "none"),
+	("room.to.depth <- 0", "none"),
+	("if l.depth = e.depth:", "if true:"),
+	("<= 128", "<= 120"),
+	("d <- max(l.far, 0)\n                    + g.derefs", "d <- l.far + g.derefs"),
+	("upto(1, 7)", "upto(1, 6)"),
+	("root.index < 5", "root.index < 6"),
+	("        if root.persists:\n            l.persists <- true\n", ""),
+	("return size > p.hidden", "return size >= p.hidden"),
+	("return r.number > most", "return r.number >= most"),
+	("n.typ.size > p.most:", "n.typ.size >= p.most:"),
+];
+
+// escapePlanted runs the steps with one mistake each. The compiler's result has to
+// differ then.
+fn escapePlanted(s: *Site) Result<List<string>, string> {
+	val pieces = escapeFaults(s, escapePieces(s))?;
+	val inputs = (escapeInputs(s)?).filter(i => !i.name.contains("/std/") && !i.name.startsWith("cmd/")).collect();
+	val out = sync.mapAll(escapeMistakes, m => {
+		if text.join(pieces.map(p => p.body), "\n").count(m.0) != 1 {
+			return Ok<string, string>(`the line "${m.0}" is not on the pages once`);
+		}
+		val p = escaperunRead(pieces.map(p => BuildreadPiece(page: p.page, body: p.body.replace(m.0, m.1))).collect())?;
+		for i in inputs {
+			var runs: List<*BuildRun> = [];
+			match escaperunPackage(p, i.said, i.most, i.hidden, &runs) {
+				Ok(l) => {
+					if len(l) > 0 {
+						return Ok("");
+					}
+				},
+				Err(_) => return Ok(""),
+			}
+		}
+		return Ok(`with "${m.1}" for "${m.0}" the result is the same`);
+	})?;
+	return Ok(out.filter(w => w != "").collect());
+}
+
+// escapePackageOf reads the text of a step of a program for a figure.
+fn escapeStepOf(lab: *Lab, a: Asked, step: string) Result<List<string>, string> {
+	return Ok(escaperunSections(escapeliveText(lab, a.program, a.machine, [])?)?[step]);
+}
+
+fn escapeFuncOf(lines: List<string>, name: string) Result<List<string>, string> {
+	val from = lines.findIndex(l => l.startsWith("func ") && l.contains(` "${name}" `)).okOr(`the recorder has no ${name}`)?;
+	val to = lines[from:].findIndex(l => l == "end").unwrap(0);
+	return Ok(lines[from:from + to + 1]);
+}
+
+// escapeDump is {{dump escape-tree STEP FUNC}}: a function in the form of
+// callorder/text, before (loops) and after (turned) the copies of loop
+// variables, before (escape) and after (after) escape analysis. STEP FUNC types
+// has the lines of the types that it names.
+fn escapeDump(lab: *Lab, a: Asked) Result<string, string> {
+	val step = a.words[0];
+	val lines = escapeStepOf(lab, a, step)?;
+	if a.words[1] == "types" {
+		return Ok(text.join(lines.filter(l => l.startsWith("type ") || l.startsWith("place ") || l.startsWith("outside ")), "\n") + "\n");
+	}
+	return Ok(text.join(escapeFuncOf(lines, text.join(a.words[1:], " "))?, "\n") + "\n");
+}
+
+// escapeMessages is {{dump escape-messages}}: the lines of -m that escape analysis
+// and the steps around it write.
+fn escapeMessages(lab: *Lab, a: Asked) Result<string, string> {
+	val l = escapeStepOf(lab, a, "says")?;
+	return Ok(text.join(l.filter(x => len(a.words) == 0 || a.words.any(w => x.contains(w))), "\n") + "\n");
+}
+
+// escapeOrder is {{dump escape-order}}: the groups of the call graph, by names.
+fn escapeOrder(lab: *Lab, a: Asked) Result<string, string> {
+	val names: Map<string, string> = {};
+	for l in escapeStepOf(lab, a, "loops")? {
+		if l.startsWith("func ") {
+			val w = buildtreeText(l);
+			names[w[1]] = buildtreePlain(w[2]);
+		}
+	}
+	var out: List<string> = [];
+	for l in escapeStepOf(lab, a, "order")? {
+		out.push(text.join(l.words().map(w => names.get(w).unwrap(w)), " "));
+	}
+	return Ok(text.join(out, "\n") + "\n");
+}
+
+// escapeOnce is {{dump escape-once FUNC...}}: what the compiler knows of the
+// variables of some functions, by names. "is" is the value of one that is set
+// once, and "may" are those that a variable for a function can have.
+fn escapeOnce(lab: *Lab, a: Asked) Result<string, string> {
+	val names: Map<string, string> = {};
+	var at = "";
+	for l in escapeStepOf(lab, a, "escape")? {
+		val w = buildtreeText(l);
+		if l.startsWith("func ") {
+			at = w[1];
+			names[at] = buildtreePlain(w[2]);
+		} else if l.startsWith("name ") && !l.contains(" captive ") {
+			names[at + ":" + w[1]] = buildtreePlain(w[2]);
+		}
+	}
+	var out: List<string> = [];
+	for l in escapeStepOf(lab, a, "once")? {
+		val w = l.words().collect();
+		val f = names[w[1]];
+		if !a.words.contains(f) || names[w[1] + ":" + w[2]].startsWith("~r") {
+			continue;
+		}
+		var s = `${f}: ${names[w[1] + ":" + w[2]]} ${w[3]}`;
+		for x in w[4:] {
+			s += " " + names.get(x).unwrap(names.get(w[1] + ":" + x).unwrap(x));
+		}
+		out.push(s);
+	}
+	return Ok(text.join(out, "\n") + "\n");
+}
+
+// {{escape-graph FUNC [in PROGRAM] | CAPTION}}: the locations of a function
+// with what flows into each, as the pages' steps make them, and what is
+// known of each at the end. (solveGroup is run with a line more, which gives
+// the batch.)
+fn escapeGraph(s: *Site, args: string) Shown {
+	val what, caption = args.cut(" | ").unwrap((args, ""));
+	val func_, program = what.cut(" in ").map(c => (c.0.trim(), c.1.trim())).unwrap((what.trim(), "running/main.gl"));
+	return match escapeGraphOf(s, func_, program) {
+		Ok(l) => s.listing(l, attr(l), caption),
+		Err(e) => s.bad(`escape-graph: ${e}`),
+	};
+}
+
+const escapeGraphSteps = `
+graphOf(p, name):
+    p.once <- empty()
+    for g in callOrder(p.funcs):
+        for f in g.funcs:
+            if f.name = name: return graphGroup(p, g.funcs)
+        solveGroup(p, g.funcs)
+`;
+
+fn escapeGraphOf(s: *Site, name: string, program: string) Result<string, string> {
+	val pieces = escapeFaults(s, escapePieces(s))?;
+	val all = text.join(pieces.map(p => p.body), "\n");
+	val from = all.indexOf("\nsolveGroup(").okOr("the pages have no solveGroup")?;
+	val end = all[from + 1:].indexOf("\n\n").map(i => from + 1 + i).unwrap(len(all));
+	val group = all[from:end].replace("solveGroup(", "graphGroup(").trimEnd() + "\n    return b\n";
+	val p = escaperunRead(pieces.concat([BuildreadPiece(page: "graph", body: escapeGraphSteps + group)]))?;
+	val run = buildrun(p);
+	val q = escapetreeRead(run, escaperunSections(escapeliveText(s.lab, program, "linux/arm64", [])?)?["escape"])?;
+	val state = escaperunState(q, 131072, 65536);
+	val b = escapetreeRec(run.callNamed("graphOf", [BuildrunVal.Rec(state), BuildrunVal.Text(name)]));
+	if run.wrong != "" {
+		return Err(run.wrong);
+	}
+	var locs = [("heap", escapetreeRec(run.get(b, "heap"))), ("mutator", escapetreeRec(run.get(b, "mutator"))), ("callee", escapetreeRec(run.get(b, "callee")))];
+	var k = 0;
+	for v in run.items(run.get(b, "locs")) {
+		val l = escapetreeRec(v);
+		var n = "";
+		if val Rec(node) = run.get(l, "n") {
+			n = if run.str(run.get(node, "op")) == "NAME" { run.str(run.get(node, "name")) } else { escapetreeShown(q, node) };
+		} else {
+			k++;
+			n = `(${k})`;
+		}
+		// (Two may be written alike.)
+		val alike = locs.count(o => o.0 == n || o.0.startsWith(n + " #"));
+		locs.push((if alike > 0 { `${n} #${alike + 1}` } else { n }, l));
+	}
+	val nameOf = (l: *BuildrunRec) => locs.find(o => o.1 == l).map(o => o.0).unwrap("?");
+	var rows = [["Location", "depth", "what flows in", "in the end"]];
+	for l in locs {
+		val flows = run.items(run.get(l.1, "edges")).map(e => {
+			val d = run.num(run.get(escapetreeRec(e), "derefs"));
+			return (if d < 0 { "&" } else { "*".repeat(int(d)) }) + nameOf(escapetreeRec(run.get(escapetreeRec(e), "from")));
+		}).collect();
+		var marks = ["escapes", "persists", "mutates", "calls"].filter(m => buildrunYes(run.get(l.1, m))).collect();
+		if marks.contains("escapes") {
+			marks = ["escapes"];
+		}
+		if ["heap", "mutator", "callee"].contains(l.0) {
+			if len(flows) == 0 {
+				continue;
+			}
+			marks = [];
+		}
+		val depth = if val Num(d) = run.get(l.1, "depth") { fmt.sprint(d) } else { "" };
+		rows.push([l.0, depth, text.join(flows, ", "), text.join(marks, ", ")]);
+	}
+	return Ok(text.join(aligned(rows).lines().map(l => l.trimEnd()), "\n") + "\n");
+}
+
+// escapeSaidHead is what the examples of {{check escape-says}} can use.
+const escapeSaidHead = text.join([
+	"package main;",
+	"struct Pair { a: *int, b: *int }",
+	"struct Big { a: Array<int, 8193> }",
+	"var zero = 0;",
+	"var kept: *int = &zero;",
+	"var keptAny: any;",
+	"@noinline fn look(p: *int) int { return *p; }",
+	"@noinline fn keep(p: *int) { kept = p; }",
+	"@noinline fn run(f: fn() int) int { return f(); }",
+], "\n") + "\n";
+
+// {{check escape-says}}: a function, and all that -m says of it but for what
+// inlining says, without the places.
+fn escapeSaid(s: *Site, t: Checked) Result<List<string>, string> {
+	var src = escapeSaidHead;
+	val at: Map<string, int> = {};
+	for i, r in t.table.rows {
+		val name = "row" + fmt.sprint(i);
+		at[fmt.sprint(src.count("\n") + 1)] = i;
+		src += "@noinline fn " + name + inputOf(r[0]).trimPrefix("fn f") + "\n";
+	}
+	src += "fn main() {\n";
+	for i in len(t.table.rows) {
+		src += `	use(row${i});` + "\n";
+	}
+	src += "}\nfn use(a: any) {}\n";
+	val said = escaperunSections(escapeliveMade(s.lab, "says" + fmt.sprint(scratch.add(1)), src, "linux/arm64", [])?)?["says"];
+	var wrong: List<string> = [];
+	for i, r in t.table.rows {
+		val want = said.filter(l => at.get(l.split(":").collect().get(1).unwrap("")) == Some(i)).map(l => l.cut(": ").map(c => c.1).unwrap("")).collect();
+		wrong.push(...differ(`-m of ${r[0]}`, codeOf(r[1]), want));
+	}
+	return Ok(wrong);
+}
+
+// {{check escape-limits}}: each limit, with its number, from the source.
+fn escapeLimits(s: *Site, t: Checked) Result<List<string>, string> {
+	val cfg = sourceOf(s.root, "compiler/lib/backend/ir/cfg.gl")?;
+	val flags = sourceOf(s.root, "compiler/lib/backend/base/flag.gl")? + sourceOf(s.root, "compiler/lib/backend/gc/main.gl")?;
+	var wrong: List<string> = [];
+	for r in t.table.rows {
+		val name = codeOf(r[0])[0];
+		for c in [(r[1], cfg), (r[2], flags)] {
+			val n = c.0.replace(",", "").words().collect()[0];
+			val found = regexOf(name + ` = (?:i64\()?(\d+) \* 1024`).findAll(c.1).map(m => fmt.sprint(1024 * int.parse(m.groupAt(1).unwrap("")).unwrap(0))).collect();
+			if !found.contains(n) {
+				wrong.push(`${name} is ${found} in the source, and ${n} on the page`);
+			}
+		}
+	}
+	return Ok(wrong);
+}
+
+// {{check escape-marks}}: the marks of a location, by the first column.
+fn escapeMarks(s: *Site, t: Checked) Result<List<string>, string> {
+	val src = sourceOf(s.root, "compiler/lib/backend/escape/graph.gl")?;
+	val want = regexOf(`\n\tattr(\w+): LocAttr =`).findAll(src).map(m => m.groupAt(1).unwrap("").toLower()).collect();
+	return Ok(differ("the marks of a location", t.table.rows.flatMap(r => codeOf(r[0])).collect(), want));
+}

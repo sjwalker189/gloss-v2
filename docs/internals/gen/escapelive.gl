@@ -1,0 +1,116 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The compiler's side of chapters 3.23, 3.29 and 3.31: the package gc of the
+// compiler with four calls more in its main.gl, which write the functions as
+// text before and after each step (running/escape).
+
+import std.fmt;
+import std.fs;
+import std.text;
+
+const escapeliveKept = keep<Result<string, string>>();
+
+// escapeliveSteps are the calls: the end of the lines that they come behind,
+// and the step.
+const escapeliveSteps = [
+	("\tnoder.makeWrappers(typecheck.target); // must happen after inlining\n", "loops"),
+	("\t\ttransformed = append(transformed, loopvar.forCapture(fn_)...);\n\t}\n", "turned"),
+	("\tdeadlocals.funcs(typecheck.target.funcs);\n", "escape"),
+	("\tescape.funcs(typecheck.target.funcs);\n", "after"),
+];
+
+// escapeliveProbe is the recorder, compiled for this machine.
+fn escapeliveProbe(lab: *Lab) Result<string, string> {
+	return escapeliveKept.get("probe", () => {
+		val list = lab.command(lab.root, lab.host, "gloss", "list", "-deps", "-export", "-f", "{{if .Export}}packagefile {{.ImportPath}}={{.Export}}{{end}}", "cmd/glossc").run().mapErr(e => "the compiler's packages: " + failure(e))?;
+		val dir = fs.join(lab.dir, "escape");
+		fs.mkdir(dir).mapErr(e => e.error())?;
+		val own = "cmd/glossc/backend/gc";
+		var maps: List<string> = [];
+		var files: List<string> = [];
+		for l in list.stdout.lines() {
+			val path = l.trimPrefix("packagefile ").cut("=").map(c => c.0).unwrap("");
+			if path == "" || path == own {
+				continue;
+			}
+			files.push(l);
+			// (The names that the source has for these packages.)
+			if val Some(p) = path.cutPrefix("cmd/glossc/") {
+				maps.push(`importmap @/compiler/${p}=${path}`);
+			} else if val Some(p) = path.cutPrefix("gloss/std/") {
+				maps.push(`importmap ${p}=${path}`);
+			} else if ["math", "sync", "time", "sync/atomic"].contains(path) {
+				maps.push(`importmap runtime/${path}=${path}`);
+			}
+		}
+		files.push(`packagefile ${own}=${fs.join(dir, "gc.a")}`);
+		fs.write(fs.join(dir, "linkcfg"), text.join(files, "\n") + "\n").mapErr(e => e.error())?;
+		fs.write(fs.join(dir, "importcfg"), text.join(files.concat(maps), "\n") + "\n").mapErr(e => e.error())?;
+		val from = fs.join(lab.root, "compiler/lib/backend/gc");
+		var src = fs.readText(fs.join(from, "main.gl")).mapErr(e => e.error())?;
+		for step in escapeliveSteps {
+			if src.count(step.0) != 1 {
+				return Err(`the compiler's main.gl does not have the place for the step ${step.1} once`);
+			}
+			src = src.replace(step.0, step.0 + `	recordStep("${step.1}");` + "\n");
+		}
+		fs.write(fs.join(dir, "main.gl"), src).mapErr(e => e.error())?;
+		val _, _, names, _ = lab.packageOf(own, lab.host)?;
+		val shared = if lab.host.startsWith("darwin") { ["-shared"] } else { [] };
+		val pie = if lab.host.startsWith("darwin") { ["-buildmode=pie"] } else { [] };
+		val more = fs.join(lab.root, "docs/internals/running/escape");
+		val glossc = fs.join(lab.tools, "glossc");
+		lab.command(dir, lab.host, glossc, "-p", own, "-std", ...shared, "-importcfg", "importcfg", "-pack", "-o", "gc.a", "main.gl", ...names.filter(n => n != "main.gl").map(n => fs.join(from, n)).collect(), fs.join(more, "record.gl"), fs.join(more, "tree.gl")).mergeOutput().run().mapErr(e => "compiling the recorder: " + failure(e))?;
+		val bin = fs.join(lab.root, "compiler/bin/glossc");
+		lab.command(dir, lab.host, glossc, "-p", "main", ...shared, "-importcfg", "importcfg", "-pack", "-o", "probe.a", fs.join(bin, "main.gl"), fs.join(bin, "front.gl")).mergeOutput().run().mapErr(e => "compiling the recorder: " + failure(e))?;
+		lab.command(dir, lab.host, fs.join(lab.tools, "glosslink"), ...pie, "-importcfg", "linkcfg", "-o", "probe", "probe.a").mergeOutput().run().mapErr(e => "linking the recorder: " + failure(e))?;
+		return Ok(fs.join(dir, "probe"));
+	});
+}
+
+// escapeliveOwn is the program that may have what only the packages below std
+// have. It is compiled as one of them.
+const escapeliveOwn = "running/escapeodd.gl";
+
+// escapeliveText is what the recorder writes of a program or a package.
+fn escapeliveText(lab: *Lab, of: string, machine: string, flags: List<string>) Result<string, string> {
+	return escapeliveKept.get(`text ${of} ${machine} ${flags}`, () => {
+		if !of.endsWith(".gl") {
+			// (This compiles it once, which makes the files it needs.)
+			_ = lab.compilePackage(of, machine, [], [])?;
+			val path, from, names, asm = lab.packageOf(of, machine)?;
+			val dir = fs.join(lab.dir, "package-" + path.replace("/", "-") + "." + machine.replace("/", "."));
+			val abi = if len(asm) > 0 { ["-symabis", "symabis"] } else { [] };
+			return escapeliveRun(lab, of, machine, dir, [path, `${from}=>${path};${dir}=>`, "-std", "-nolocalimports", "-importcfg", "importcfg", ...abi, ...flags, ...names.map(f => fs.join(from, f)).collect()]);
+		}
+		val dir = lab.place(of)?;
+		if of == escapeliveOwn {
+			val list = lab.command(lab.root, machine, "gloss", "list", "-trimpath", "-deps", "-export", "-f", "{{if .Export}}packagefile {{.ImportPath}}={{.Export}}{{end}}", "gloss/std/os").run().mapErr(e => "the packages of std: " + failure(e))?;
+			fs.write(fs.join(dir, "importcfg"), list.stdout).mapErr(e => e.error())?;
+			return escapeliveRun(lab, of, machine, dir, ["gloss/sys/odd", dir + "=>", "-std", "-importcfg", "importcfg", ...flags, fs.base(of)]);
+		}
+		val cfg = lab.imports(of, machine)?;
+		return escapeliveRun(lab, of, machine, dir, ["main", dir + "=>", ...flags, "-importcfg", cfg, fs.base(of)]);
+	});
+}
+
+// escapeliveMade records a program that the generator has written.
+fn escapeliveMade(lab: *Lab, name: string, src: string, machine: string, flags: List<string>) Result<string, string> {
+	val cfg = lab.imports("running/main.gl", machine)?;
+	val dir = fs.join(lab.dir, "escape-" + name);
+	fs.mkdir(dir).mapErr(e => e.error())?;
+	fs.write(fs.join(dir, name + ".gl"), src).mapErr(e => e.error())?;
+	return escapeliveRun(lab, name, machine, dir, ["main", dir + "=>", ...flags, "-importcfg", fs.join(lab.place("running/main.gl")?, cfg), name + ".gl"]);
+}
+
+// escapeliveRun runs the recorder: words are the path of the package, what
+// goes from the names of files, and the rest of the command.
+fn escapeliveRun(lab: *Lab, of: string, machine: string, dir: string, words: List<string>) Result<string, string> {
+	val shared = if machine.startsWith("darwin") { ["-shared"] } else { [] };
+	val said = lab.command(dir, machine, escapeliveProbe(lab)?, "-p", words[0], "-trimpath", words[1], "-m", ...shared, "-o", fmt.sprintf("record%d.a", scratch.add(1)), ...words[2:]).env("TMPDIR", lab.dir).run().mapErr(e => `the recorder, for ${of}: ` + failure(e))?;
+	return if said.stdout.contains("\n=== end") { Ok(said.stdout) } else { Err(`the recorder, for ${of}, did not come to its end`) };
+}
