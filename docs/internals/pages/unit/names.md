@@ -32,7 +32,7 @@ Words that this page takes from elsewhere:
 | `exact(f, s)` | a constant from its form and its text | [[2.9]] |
 | `asKind(v, t)` | the constant in the form of the type `t`: for a float type a whole number becomes the fraction n/1, for a whole type a fraction n/1 becomes the whole number. All else stays | [[2.9]] |
 | `typeOfValue(v)` | the type of a constant by its form alone: `bool`, `string`, `f64` for all that is not a whole number, and for a whole one `uint`, or `int` if it is negative | |
-| `memberFor(u, t, v)` | the member of the union `u` that a constant `v` of the type `t` becomes, or none | [2.9](../consts/taking.md#which-member-of-a-union) |
+| `typeAlone(t, v)` | the type that a constant `v` of the type `t` has where nothing else decides: `t`, or for an untyped one its [[default type => 2.9]], and none if `v` is too large for that | [[2.9]] |
 
 ```pseudo | Names of fields and of methods. main and init keep theirs, since the runtime calls them by it.
 capital(name, pub):
@@ -269,8 +269,8 @@ carriedType(d, t):
     if d.value /= none:
         own <- typeOfValue(d.value)
         if under(t) is Union:
-            own <- memberFor(under(t),
-                    d.typ, d.value)
+            own <- typeAlone(d.typ,
+                    d.value) ?? own
     if isUntyped(own)
             or hasTypeParams(own):
         return none
@@ -279,7 +279,7 @@ carriedType(d, t):
 
 `asKind` gives the constant the form that belongs to the type: the `1` of `x: f64 = 1` becomes a fraction, as [[2.9]] has it.
 
-A default whose type has a type parameter cannot be a constant of this type, since the constant is no part of the generic object. `carriedType` then looks for a type without one. For an expression that is not constant it is the expression's own. For a constant it is that of the value: `a: T = 1` with `<T ~int>` is written as a `uint`, and `-1` as an `int`. If the parameter's type is a union, `T | u8`, it is the member that the constant becomes. If the type that was found is open too, as for `a: T | string = 1` with `<T ~int>`, nothing is written. Then a call in another package has to give the parameter, though one in the same package need not.
+A default whose type has a type parameter cannot be a constant of this type, since the constant is no part of the generic object. `carriedType` then looks for a type without one. For an expression that is not constant it is the expression's own. For a constant it is that of the value: `a: T = 1` with `<T ~int>` is written as a `uint`, and `-1` as an `int`. If the parameter's type is a union, it is the type that the constant has alone: for `a: T | string = 1` an `int`. The file does not say of which member the default is, for this depends on the call. `real` with `a: f64 | T = 1` takes an `int` if `T` is `int`, and an `f64` if `T` is `string`. So the caller's compiler [chooses the member](../consts/taking.md#which-member-of-a-union), when it knows `T`, as it would for the literal. If the type that was found is open, nothing is written.
 
 `GlossDefaultZero_` is for the default `T()`, the zero value of a type parameter. There is no value to give along: the caller's compiler knows what `T` is, and writes its zero value.
 
