@@ -64,7 +64,7 @@ Then come its variables, a line `name` for each: the number, the name, the type,
 
 ## A node
 
-Under `body` stands a node on each line, two spaces deeper than the node it belongs to. First comes the field that holds it, or `-` for an element of the list that is named above it. Then come the operation, the type, the place and words. A name is only a word and its number, `NAME n3`, or `NAME f2` for a function, `NAME global "S"` with its type, or `NAME blank`.
+Under `body` stands a node on each line, two spaces deeper than the node it belongs to. First comes the field that holds it, or `-` for an element of the list that is named above it. Then come the operation, the type, the place and words. A name is only a word and its number, `NAME n3`, or `NAME f1:n3` for a variable of another function than the one that is written, or `NAME f2` for a function, `NAME global "S"` with its type, or `NAME blank`.
 
 {{check callorder-words}}
 | Word | Of | Field and meaning |
@@ -82,12 +82,25 @@ Under `body` stands a node on each line, two spaces deeper than the node it belo
 | `spread` | a call | `n.spread`: the last argument is `l...` |
 | `alive [n1]` | a call | `n.alive`: these variables live until it returns |
 | `header`, `varlive`, `reshape` | a node made for a loop, a call that keeps a variable alive for a benchmark, a call whose result gets another type | no step here reads them |
-| `gowrap` | a function | the literal is what `go` calls |
+| `gowrap` | `CLOSURE` | `n.gowrap`: the literal is what `go` calls |
 | `transient` | an allocation | `n.transient`: [its place can be used again](../escape/summary.md#every-location) |
 
 A constant is a `LITERAL` with its sort: `bool`, `string`, `float`, `complex`, or `int` with the number, which is `n.number`. `plain` is the constant alone, and `shown` how [a message](../nodes/source-form.md#constants) writes it. `n.sort` is the word.
 
 An expression that a message can name has its text in `shown`. If a step may replace a part of it, the text has the number of that part between two bytes with the value 1, and the node that the part belongs to has `slot`, the number, and `text`: the part as it was. To print it, put in `text`, and if the part is a `LITERAL` by then, its own `shown`. For a literal that a step has made, that is `plain` if the type is `int`, `bool`, `string`, `float64` or `complex128`, and else the type with `plain` in brackets, `uint8(7)`. A rune is written as the character. The part is `x` of a `CONVIFACE`, and `cap` or else `len` of a `MAKESLICE`.
+
+## Writing it
+
+A line has its words in this order:
+
+- `func`: `closure`, `in`, `keepalive`, `uintptrescapes`, `noescape`, `wrapper`, `dupok`, `init`, `nobody`, `declared`
+- `name`: `of`, `as`, `blank`, `taken`, `temp`, `lost`, `byval`, and `heap`, `stack` or `never`
+- `param`, `result`: `unnamed`, `blank`, `variadic`, `note`
+- a node: the sort and the number of a literal, `f2`, `method`, `gives`, `sel`, `count`, `by`, `header`, `spread`, `varlive`, `reshape`, `gowrap`, `alive`, `label`, `blank`, `def`, `distinct`, `plain`, `shown`, `slot`, `text`, then `heap` or `stack`, `transient` and `defines`
+
+The fields of a node stand below it in the order of [`parts`](order.md#who-calls-whom): `init` first, then those with one node, then the lists. An empty list is left out.
+
+A variable that a step has made gets the next number after the greatest of its function, the captives too, and several get theirs in the order of `dcl`. The lines `name` are sorted by number. `defines` has its names in the order of `dcl`. `t0` is always `int`, and `t1` is `bool`. In a note a byte that is a sign of ASCII is written as itself, with `\` before `"` and `\`. The bytes 7 to 13 are `\a`, `\b`, `\t`, `\n`, `\v`, `\f` and `\r`, and all others two hexadecimal digits, `\x01`.
 
 ## Types and places
 

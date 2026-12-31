@@ -53,10 +53,12 @@ roundUp(n, a):
 ```
 
 {{check escape-limits}}
-| In the compiler | Bytes | With `-smallframes` | Here, and for what |
-| --- | --- | --- | --- |
-| `maxStackVarSize` | 131,072 | 65,536 | `most`: a variable, and the value of any expression |
-| `maxImplicitStackVarSize` | 65,536 | 16,384 | `hidden`: what an allocation without a name makes |
+| In the compiler | Bytes | Small |
+| --- | --- | --- |
+| `maxStackVarSize` | 131,072 | 65,536 |
+| `maxImplicitStackVarSize` | 65,536 | 16,384 |
+
+The first is `most`, for a variable and for the value of any expression. The second is `hidden`, for what an allocation without a name makes. The last column holds with the flag `-smallframes`.
 
 What has exactly the limit still fits. The elements of a list with a constant size count together: `size * number`, computed by a division so that it cannot run over. A list whose elements have no size goes to the heap.
 
