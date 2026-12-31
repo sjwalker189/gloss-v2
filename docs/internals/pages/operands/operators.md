@@ -35,18 +35,22 @@ binary(e, hint):
     else:
         h <- ofOperands(hint)
         x <- valued(e.lhs, h)
-        y <- valued(e.rhs,
-            beside(x, h))
+        h <- beside(x, h)
+        if e.op in ["<<", ">>"]:
+            h <- none
+        y <- valued(e.rhs, h)
     if x.mode = Invalid
             or y.mode = Invalid:
         return invalid()
     if e.op in ["<<", ">>"]:
         return shift(e, x, y, hint)
-    if noFraction(x, y.type, e.lhs)
-            or noFraction(y, x.type,
+    if unfitShift(x, y.type, e.lhs)
+            or unfitShift(y, x.type,
                 e.rhs):
         return invalid()
     if compares(e.op):
+        if bothShifts(e, x, y):
+            return invalid()
         return comparison(e, x, y)
     return arithmetic(e, x, y)
 
@@ -72,7 +76,7 @@ waits(e):
         or code(e) = "None"
 ```
 
-The first operand is looked at with the hint of the whole, and the second with the type of the first. If the first is an untyped constant, it says nothing, and the second gets the hint of the whole as well. So the hint of `val z: u8 = 1 << n` reaches the shift, and the type of `r` reaches a `.5` on its right.
+The first operand is looked at with the hint of the whole, and the second with the type of the first. If the first is an untyped constant, it says nothing, and the second gets the hint of the whole as well. So the hint of `val z: u8 = 1 << n` reaches the shift, and the type of `r` reaches a `.5` on its right. How far a shift goes is any whole number, and no hint is given for it: in `b << (1 << n)` the inner 1 is an `int`, though `b` is a `u8`. If `n` is 8 the count is 256, which no `u8` is.
 
 Only a hint that is an interface or a union stays behind. No operator gives such a value, for it is made by a conversion of the result. In `val x: any = 1 + (if b { 1 } else { 2 })` the branches would be converted to `any` one by one, and `+` has nothing to do with an `any`.
 
@@ -454,10 +458,13 @@ shift(e, x, y, hint):
         if count(y.const) = none:
             return error(e.rhs,
                 "shift beyond u64", e.rhs)
+    if unfitShift(y, basic(Int), e.rhs):
+        return invalid()
     if not untyped(x.type):
         return value(x.type)
     if hint /= none
             and kindIn(hint, integers()):
+        unfitPart(e.lhs, hint)
         return value(hint)
     return value(basic(UntypedInt))
 ```
@@ -476,15 +483,29 @@ If the 1 in `1 << n` is untyped and `n` no constant, the shift is done by the pr
 
 Such a shift cannot become a fraction. The 1 in `1.5 * (1 << n)` would have to be an `f64`, and no machine shifts the bits of one. So wherever an untyped operand gets its type from outside, beside another operand or in [a place of a type](fitting.md), this is asked:
 
-```pseudo | Whether x, which stands at the node at, is a whole number of the running program that would have to become a t, and t is for fractions.
-noFraction(x, t, at):
-    u <- under(t)
+```pseudo | Whether x, which stands at the node at, is a whole number of the running program that would have to become a t and cannot: t is for fractions, or too small for a constant in x.
+unfitShift(x, t, at):
     if x.mode /= Value
             or x.const /= none
-            or x.type /= basic(UntypedInt)
-            or u is not Basic
+            or x.type
+                /= basic(UntypedInt):
+        return false
+    u <- under(t)
+    union <- u is Union and not param(t)
+    if union:
+        t <- intoMember(u, at)
+        if t = none: return false
+        u <- under(t)
+    if u is not Basic
             or u.kind not in [F32, F64,
                 UntypedFloat]:
+        if untyped(t): return false
+        if not kindIn(t, numbers()):
+            t <- basic(Int)
+        if unfitPart(at, t): return true
+        if union and not identical(t,
+                basic(Int)):
+            note(at, value(t))
         return false
     e <- inside(at)
     write <- ""
@@ -508,6 +529,67 @@ inside(e):
 | `val z: f64 = 1 << n; _ = z;` | `1 << n can't have the type f64: only whole numbers are shifted: write f64(int(1) << n)` |
 | `_ = 1.5 * (1 << n);` | `1 << n can't have the type f64: only whole numbers are shifted: write f64(int(1) << n)` |
 | `_ = f64(int(1) << n) * 1.5;` | accepted |
+| `val z: u8 = 300 << n; _ = z;` | `cannot use 300 as u8, the type it takes in this shift: 300 overflows u8` |
+| `_ = b + (-1 << n);` | `cannot use -1 as u8, the type it takes in this shift: -1 overflows u8` |
+| `_ = b == 2 * (-1 << n);` | `cannot use -1 as u8, the type it takes in this shift: -1 overflows u8` |
+| `_ = b << (300 << n);` | accepted |
+| `_ = (1 << 63) << n;` | `cannot use (1 << 63) as int, the type it takes in this shift: 9223372036854775808 overflows int` |
+
+A shift takes `int` where the place says nothing of numbers, as an `any` does, and `untyped(t)` is a place beside another shift, where nothing is known yet. The constants that a shift is made of take its type, and each of them has to be a value of it:
+
+```pseudo | Gives an error for the first constant in e that takes the type t with the whole of e, and is no value of it. In 2 * (1 << n) these are the 2 and the 1, but nothing in n.
+unfitPart(e, t):
+    p <- first(c for c in partsOf(e)
+        if not isA(c, t))
+    if p = none: return false
+    x <- valued(p, none)
+    why <- first(fits(x.const, b)
+        for b in basicsOf(t)
+        if fits(x.const, b) /= ok)
+    error(p, "unfit in a shift", p, t,
+        why)
+    return true
+
+partsOf(e):
+    if valued(e, none).const /= none:
+        return [e]
+    if e is ParenExpr:
+        return partsOf(e.inner)
+    if e is PrefixExpr:
+        return partsOf(e.operand)
+    if e.op in ["<<", ">>"]:
+        return partsOf(e.lhs)
+    return partsOf(e.lhs)
+        + partsOf(e.rhs)
+
+isA(c, t):
+    x <- valued(c, none)
+    return all(fits(x.const, b) = ok
+        for b in basicsOf(t))
+
+intoMember(u, e):
+    ms <- [basic(Int) for m in u.members
+        if identical(m, basic(Int))]
+        + [m for m in u.members
+            if kindIn(m, integers())]
+    return first(m for m in ms
+        if all(isA(c, m)
+            for c in partsOf(e)))
+        ?? first(m for m in ms)
+        ?? first(m for m in u.members
+            if kindIn(m, numbers()))
+
+bothShifts(e, x, y):
+    i <- basic(UntypedInt)
+    return x.type = i and y.type = i
+        and (x.const = none
+            or y.const = none)
+        and (unfitPart(e.lhs, basic(Int))
+            or unfitPart(e.rhs,
+                basic(Int)))
+```
+
+The compiler does not look at the operands again, as `valued` does here: it has [[kept the type and the value => 2.18]] of each. In a union the shift is of the member that a constant there would be of, `int` or else the first that can hold all of its constants. `bothShifts` is for a comparison like `1 << n == 1 << m`, where neither side gives the other a type. `note` keeps the type of the member in the record, for the later stage has no other way to know it.
 
 ## Before an operand
 
@@ -519,7 +601,8 @@ prefix(e, hint):
     if e.op = "<-": return received(e)
     if e.op in ["clone", "echo"]:
         x <- valued(e.operand, hint)
-        return value(default(x.type))
+        return value(settled(x,
+            e.operand))
     if e.op = "!":
         x <- valued(e.operand,
             basic(Bool))

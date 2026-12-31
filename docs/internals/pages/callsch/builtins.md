@@ -149,8 +149,8 @@ takes(name, as, xs):
         what <- toBe(name)
         good <- true
         if name in ["print", "println"]:
-            if noNil(settled(xs[i],
-                    as[i]), as[i])
+            v <- as[i].value
+            if noNil(settled(xs[i], v), v)
                     = basic(Invalid):
                 return false
             good <- printable(t)
@@ -293,7 +293,7 @@ oneType(name, as, xs):
     for i from 0 to len(xs) - 1:
         x <- xs[i]
         if t /= none and untyped(x.type):
-            fit(x, t, as[i],
+            fit(x, t, as[i].value,
                 "argument to " + name)
         else if t /= none:
             if not identical(x.type, t):
@@ -334,8 +334,11 @@ extreme(name, as, xs):
     if best = none:
         t <- default(t)
         for i from 0 to len(xs) - 1:
-            if noFraction(xs[i], t,
-                    as[i].value):
+            if unfitShift(xs[i], t,
+                        as[i].value)
+                    or xs[i].const /= none
+                    and unfitPart(
+                        as[i].value, t):
                 return value(t)
         return value(t)
     return constant(t, best)
@@ -343,7 +346,7 @@ extreme(name, as, xs):
 
 The length of an array is a part of its type and so a constant, even for a variable: `Array<int, len(four)>` is a type. If the length is [[a constant parameter => 2.4]], it is known only for each instance, and the result is a plain value. `asConst(n)` is the constant of the whole number `n`, and `textIn(v)` the string that the constant `v` is. Its length is counted in bytes.
 
-`min` and `max` want one type. A typed operand gives it, and the constants have to be values of it. If all are constants, the result is one too: `max(1, 2.5)` is the untyped constant 2.5, and `max(1.0, 2)` the untyped *float* 2. In `max(1 << n, 2.5)` [the shift](../operands/operators.md#shifts) would have to be a fraction, and [`noFraction`](../operands/operators.md#shifts) says so.
+`min` and `max` want one type. A typed operand gives it, and the constants have to be values of it. If all are constants, the result is one too: `max(1, 2.5)` is the untyped constant 2.5, and `max(1.0, 2)` the untyped *float* 2. In `max(1 << n, 2.5)` [the shift](../operands/operators.md#shifts) would have to be a fraction, and [`unfitShift`](../operands/operators.md#shifts) says so.
 
 {{check callsch-gives}}
 | Expression | Expected | Mode | Type | Value |
@@ -507,6 +510,12 @@ ofUnsafe(e, name):
     as <- e.args
     xs <- operands(as, none)
     if name in ["sizeof", "alignof"]:
+        x <- xs[0]
+        v <- as[0].value
+        if x.mode /= Invalid
+                and noNil(settled(x, v),
+                    v) = basic(Invalid):
+            return invalid()
         n <- sizeOf(xs[0].type)
         if name = "alignof":
             n <- alignOf(xs[0].type)
@@ -597,6 +606,7 @@ offsetIn(e, v):
 | In a function | What the checker says |
 | --- | --- |
 | `_ = unsafe.sizeof(p);` | accepted |
+| `_ = unsafe.sizeof(nil);` | `nothing here says what type this nil is of: write the type` |
 | `_ = unsafe.offsetof(n);` | `unsafe.offsetof takes a field of a struct value, x.f, and n is not one` |
 | `unsafe { _ = unsafe.slice(n, 1); }` | `unsafe.slice takes a pointer to the first element, *T: n (variable of type int) is not one` |
 | `_ = unsafe.add(rawptr(q), 1);` | `pointer arithmetic, unsafe.add, must be inside an unsafe { } block` |
@@ -626,3 +636,5 @@ They are left in packages that were translated from Go. If your compiler has its
 ## A function of the package with the same name
 
 A package may declare `pub fn max`. It does not hide the predeclared one inside the package: there `max(1, 2)` stays the function of the language, and other packages call `slices.max(xs)`. [[2.2]] has the rule for names. One addition belongs to calls. If the predeclared function does not take the arguments and the package's own does, the author has meant the other one, and the message says so. For this the call is checked twice, the second time as a call of the package's function, and the messages of the first are dropped if the second has fewer. A first version can leave it out. It changes a message and no result.
+
+Whoever adds it has to take care of [the peeks](inference.md#peeking). The decision needs the errors of the arguments, so a peek at such a call has to check them after all, and a peek at a call around it does the same: the work doubles with each call around, again. Remember the decision for each of these calls until the outermost one is done, with the types of the parameters of the arrow functions around it, since those are checked again with other types. And what a call within only peeks at has no part in the decision.

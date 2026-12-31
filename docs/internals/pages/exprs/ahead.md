@@ -52,21 +52,39 @@ opensBlock():
     if next in StartsBlock: return true
     if next is 'val' or 'loop':
         return true
+    alone <- last is "=>"
     depth <- 0
+    angles <- 0
     i <- next
     while true:
-        if i is ";" and depth = 0:
-            return true
+        if depth = 0:
+            if i is ";": return true
+            if i is ":" or "..."
+                    or (i is ","
+                    and angles = 0):
+                alone <- false
+            if i is "<" and alone
+                    and (angles >= 1
+                    or (i - 1 in Name
+                    and opensTypes(i))):
+                angles <- angles + 1
+            if i is ">" or ">>":
+                if angles >= 1:
+                    angles <- angles - 1
+            if i is ">>" and angles >= 1:
+                angles <- angles - 1
         if i is "(" or "[" or "{":
             depth <- depth + 1
         if i is ")" or "]" or "}":
-            if depth = 0: return false
+            if depth = 0: return alone
             depth <- depth - 1
         if i is EOF: return false
         i <- i + 1
 ```
 
 A `;` directly inside the braces settles it, since an object has none. Without one, a word that starts a statement does: `StartsBlock` is `if`, `for`, `return`, `break`, `continue`, `defer`, `match`, `unsafe`, `var` and `const`. The rest is an object, `{ a }` too: it is the object with the entry `a`. Whoever wants the block writes `{ a; }`, which has no value, or just `a`. Brackets of all kinds are counted together here, without a look at whether they fit.
+
+**After the `=>` of an arm** a brace around one expression is a block: `1 => { 2 }`. An [arm that is a statement](match.md#the-arms) has a block there, and so has an arrow function, and nobody should have to know which kind of arm it is to read it. `alone` is true there as long as nothing shows an object: a `:`, a `...` or a `,`. The comma of `f<int, string>(x)` shows nothing, so `angles` counts the type arguments that are open. `{a, b}`, `{x: 1}` and `{}` are objects after a `=>` too.
 
 This question is asked only where a value is expected. At the start of a statement and in the places where the grammar wants a block, a `{` is one, whatever is in it.
 

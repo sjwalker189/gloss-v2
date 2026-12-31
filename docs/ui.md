@@ -839,9 +839,10 @@ pixel. The todo app's `-render file.png` draws it without a window.
 
 ## Element syntax
 
-Elements are part of the language (GLOSS.md, "Elements"). The compiler
-lowers them in the type checker (`types2/gloss_element.gl`), by the
-types of the tag's fields, before anything in them is checked:
+Elements are part of the language ([the reference](reference.md#elements)).
+The type checker (`compiler/lib/check/element.gl`) checks what is in one
+against the types of the tag's fields or parameters, and the writer of the
+package's unit (`compiler/lib/unified/element.gl`) lowers it by them:
 
 | Written | Lowered |
 |---|---|
@@ -900,5 +901,3 @@ Tags resolve by scope like any other name.
 - **Hydration.** The HTML parser must build the tree the server has:
   markup it rearranges (a `<div>` inside a `<p>`, text directly in a
   `<table>`) won't attach.
-- **Go packages.** `gloss/ui/html` imports Go's `net/http`,
-  `encoding/json` and `crypto/rand`; there are no Gloss versions yet.

@@ -100,7 +100,16 @@ calling(c, x, hint):
         why <- "not a function"
         if c.node is BinaryExpr:
             why <- "piped, no function"
-        return error(c.at, why, x.type)
+        f <- inOption(x.type)
+        if f = none or under(f) is not
+                Signature:
+            return error(c.at, why,
+                x.type)
+        why <- "perhaps none"
+        if c.node is BinaryExpr:
+            why <- "piped, perhaps"
+        return error(c.at, why, x.type,
+            c.callee)
     y <- arguments(c, under(s), none)
     if y.mode /= Value
             or isOption(y.type):
@@ -155,7 +164,7 @@ The last row shows why `lookAll` is there. Even if the callee is wrong, the argu
 
 **A package.** After `import std.fmt` the name `fmt` is the package in this file, even if the program has a function `fmt` in another. `exported(current, n)` looks in the package that is being checked, so that the message can tell its author.
 
-**An Option.** `near?.left` gives [the method's type in an `Option`](../operands/parts.md#what-may-be-absent), so a call with `?.` finds an `Option` where a function should be. The call is checked as one of the function in it, with nothing expected, and what comes out is put into an `Option`, unless it is one already or there is no value. `chainedIn` asks for the `?.` itself: a variable that holds an `Option<fn(int) int>` cannot be called, for it may be `None`.
+**An Option.** `near?.left` gives [the method's type in an `Option`](../operands/parts.md#what-may-be-absent), so a call with `?.` finds an `Option` where a function should be. The call is checked as one of the function in it, with nothing expected, and what comes out is put into an `Option`, unless it is one already or there is no value. `chainedIn` asks for the `?.` itself: a variable that holds an `Option<fn(int) int>` cannot be called, for it may be `None`, and the message says how to take the function out.
 
 The examples stand in one function with a parameter for each kind of type, as those of 2.10:
 

@@ -16,6 +16,7 @@ The pages on [calls](../callsch/calls.md) and on [inference](../callsch/inferenc
 | package called | `‹1› is an imported package here, and not a function` |
 | package called, hiding | `‹1› is an imported package here, and not a function: the import hides this package's own ‹1› in this file (give the package another name with as)` |
 | not a function | `cannot call ‹1›: not a function` |
+| perhaps none | `cannot call ‹1›: ‹2› may be None; take the function out first (if val Some(f) = ‹2› { ... })` |
 | foreign, no import | `calling foreign function ‹1› needs import std.unsafe and an unsafe { } block` |
 | outside of unsafe | `‹1› must be inside an unsafe { } block` |
 | path to embed | `#embed takes a file's path, a string literal` |
@@ -90,6 +91,7 @@ The pages on [calls](../callsch/calls.md) and on [inference](../callsch/inferenc
 | no field to find | `unsafe.offsetof takes a field of a struct value, x.f, and ‹1› is not one` |
 | piped, builtin | `cannot pipe into ‹1›, which is no function value: write ‹1›(...) out` |
 | piped, no function | `cannot pipe into ‹1›: not a function` |
+| piped, perhaps | `cannot pipe into ‹1›: ‹2› may be None; take the function out first (if val Some(f) = ‹2› { ... })` |
 | piped, in order | `a pipeline's other arguments are written in order, without labels or spreads: write the call out, f(x, ...)` |
 | piped, arity | `‹1› arguments in pipeline into ‹2›: have ‹3› with the value piped, want ‹4›` |
 | piped into a type | `a pipeline into a type converts the value piped, and takes no other: write ‹1›(...) out` |
