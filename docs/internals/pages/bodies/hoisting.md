@@ -933,10 +933,6 @@ A back end with expressions that contain statements would need none of this. It 
 
 The other simple way is to keep every operand, always. It is right, and it would make the compiler's own code slower to compile and harder to read in a debugger. Most kept values are gone again after [[register allocation]].
 
-## Where the compiler is wrong
-
-The pseudocode is what is right. The compiler does one other thing, with no effect that a program can show: names in the wrong order are not noticed for the structs of the compiler's and runtime's own packages.
-
 ## Cost
 
 Without the kept answers `needsHoist` would go over the tree below a node for each node above it. `sharedNames` goes over a declaration once, when it is first asked for. In most functions nothing is hoisted, and both are never needed.
