@@ -342,7 +342,7 @@ arguments(n, list):
     return [x]
 ```
 
-An assignment of one value to several places has four forms, and what stands on the right decides. For `v, ok = m[k]` it is a map (`AS2MAPR`), for `v, ok = <-c` a channel (`AS2RECV`), for `v, ok = x.(T)` a test of a type (`AS2DOTTYPE`), and otherwise a call (`AS2FUNC`). `assigned` marks an index of a map that is written to: [[walk => 3.34]] calls another function of the runtime for it.
+An assignment of one value to several places has four forms, and what stands on the right decides. For `v, ok = m[k]` it is a map (`AS2MAPR`), for `v, ok = <-c` a channel (`AS2RECV`), for `v, ok = x.(T)` a test of a type (`AS2DOTTYPE`), and otherwise a call (`AS2FUNC`). `written` sets a flag at an index of a map that is written to: [[walk => 3.34]] calls another function of the runtime for it.
 
 The types on both sides of a call with several results must be the same already. The front end uses temporaries wherever they are not.
 

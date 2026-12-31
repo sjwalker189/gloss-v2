@@ -320,7 +320,7 @@ parameter(r):
         typ: type(r))
 ```
 
-An enum like `?*Node` arrives as [a struct of three fields](../backtypes/pointers.md#an-enum-that-is-one-pointer): the notes about its variants, the pointer, and the tag. `isPointerEnum` finds it, and the tag is given a type without any room. An empty interface is always the one type `any`.
+An enum like `?*Node` arrives as [a struct of three fields](../backtypes/pointers.md#an-enum-that-is-one-pointer): the notes about its variants, the pointer, and the tag. `isPointerEnum` finds it, and the tag is given a type without any room. An empty interface in the unit always becomes the one type `now.anything`, which has no name. `any` itself is not written so: it comes as `TypeNamed`, with the object `any` of the package `builtin`.
 
 A union appears only as a bound of a type parameter. No value has such a type, so `leave` gives up the rest of the element. It is the only type that is not read to its end.
 
@@ -394,7 +394,7 @@ The order of the steps is what makes `Node` work:
 | the method `(*List).Push` of `List<int>` | `(*List[int]).Push[]` |
 | the method `P.w`, which has a parameter of its own | `P[int].w[string]` |
 
- A method set or a body is read again for each instance, with another dictionary. How the dictionary comes to be is told [[there => 3.21]].
+A method set or a body is read again for each instance, with another dictionary. How the dictionary comes to be is told [[there => 3.21]].
 
 ```graph right | The circle of `struct Node { next: ?*Node }`. Its last arrow ends at a symbol that has its node already.
 obj -> def, struct
