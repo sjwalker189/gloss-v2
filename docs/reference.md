@@ -1536,7 +1536,9 @@ fields are all comparable are compared with `==`, field by field.
 
 A field may be named by a keyword. `struct { ... }` without a name is
 an anonymous struct type, the same type wherever it is written with
-the same fields.
+the same fields: their names, types, tags and `pub`, in one order. A field
+that is not `pub` belongs to its package, so with one the struct is another
+type in each package that writes it.
 
 ```gloss
 import std.fmt;

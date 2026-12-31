@@ -1237,3 +1237,9 @@ is refused.
 - **`{a}` with fewer values than the struct has fields** is an error, as
   `T(a)` was: `val p: Point = {1};` left `y` to its default. Name what you
   give, `{x: 1}`.
+- **An unnamed struct with a private field** is a type of the package that
+  writes it: `val p: struct { n: int } = shapes.make();` was refused by the
+  compiler's back end, or, held in an `any`, was in no arm for it. The error
+  now says so where it is written, and also of two unnamed structs with
+  other tags. Declare a `pub struct` in the one package, or make the fields
+  `pub`.
